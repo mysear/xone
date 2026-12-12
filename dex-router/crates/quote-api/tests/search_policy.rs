@@ -28,49 +28,92 @@ async fn call(api: &Api, request: axum::http::request::Builder, body: Body) -> V
     result
 }
 
+async fn shared_pair_quote(
+    exact_out: bool,
+    reserves: [(u128, u128); 3],
+    amount: u128,
+    max_sell: u128,
+    cap: usize,
+) -> Value {
+    let mut cfg = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
+    cfg.token = "explicit-search-policy-test-credential".into();
+    cfg.config.api.quote_timeout_ms = 5000;
+    cfg.config.routing.split_parts = 4;
+    cfg.config.routing.max_splits = 2;
+    cfg.config.routing.max_allocation_evaluations = Some(cap);
+    let api = Api::new(cfg).unwrap();
+    let mut snapshot: Snapshot =
+        serde_json::from_str(include_str!("../../../test/fixtures/evm/baseline.json")).unwrap();
+    snapshot.pools.truncate(3);
+    for (i, (x, y)) in reserves.into_iter().enumerate() {
+        let pool = &mut snapshot.pools[i];
+        let left = if (i == 2) == exact_out { 31 } else { 32 };
+        pool.token0 = format!("0x{left:040x}");
+        pool.token1 = format!("0x{:040x}", left + 1);
+        pool.reserve0 = Amount(x.into());
+        pool.reserve1 = Amount(y.into());
+    }
+    bound_v2_snapshot::bind(&mut snapshot);
+    api.replica.install_baseline(snapshot).unwrap();
+    let mut request = json!({
+        "chainKey":"evm:31337", "sellToken":format!("0x{:040x}",31),
+        "buyToken":format!("0x{:040x}",33),"verification":"FAST","slippageBps":50,
+    });
+    let uri = if exact_out {
+        request["kind"] = json!("EXACT_OUT");
+        request["buyAmount"] = json!(amount.to_string());
+        request["maxSellAmount"] = json!(max_sell.to_string());
+        "/v1/quote-exact-out"
+    } else {
+        request["kind"] = json!("EXACT_IN");
+        request["sellAmount"] = json!(amount.to_string());
+        "/v1/quote"
+    };
+    call(&api, Request::post(uri), Body::from(request.to_string())).await
+}
+
+#[tokio::test]
+async fn http_large_shared_curves_reach_proportional_split_under_a_tight_budget() {
+    // 18-decimal V2 pools. The independent branches have a 1:2 reserve ratio.
+    // Replaying 20 + 40 with a 0.3% fee and updating the common 1000:1000 pool
+    // favors the larger branch first for ExactIn and the smaller for ExactOut.
+    const UNIT: u128 = 1_000_000_000_000_000_000;
+    let reserves = [100, 200, 1000].map(|r| (r * UNIT, r * UNIT));
+    for exact_out in [false, true] {
+        let quote = shared_pair_quote(exact_out, reserves, 60 * UNIT, 100 * UNIT, 16).await;
+        let search = &quote["quality"]["allocationSearch"];
+        assert_eq!(search["maxEvaluations"], 16);
+        assert!(search["evaluations"].as_u64().unwrap() <= 16, "{search}");
+        assert_eq!(search["exhaustiveWithinGrid"], true, "{search}");
+        assert_eq!(search["selectedOutsideGrid"], true, "{search}");
+        let (field, shard) = if exact_out {
+            ("requiredSellAmount", "amount_out")
+        } else {
+            ("grossBuyAmount", "amount_in")
+        };
+        let amount = quote[field].as_str().unwrap().parse::<u128>().unwrap();
+        if exact_out {
+            assert!(amount <= 81_593_881_028_761_049_341, "{amount}");
+        } else {
+            assert!(amount >= 47_368_380_751_072_535_892, "{amount}");
+        }
+        let routes = quote["routes"].as_array().unwrap();
+        assert_eq!(routes.len(), 2);
+        let assigned = routes.iter().map(|r| r[shard].as_str().unwrap().parse::<u128>().unwrap());
+        assert_eq!(assigned.sum::<u128>(), 60 * UNIT);
+    }
+}
+
 #[tokio::test]
 async fn http_replays_two_shared_routes_beyond_the_four_part_grid() {
     // Synthetic V2 curves. The best four-part quotes are 100 out and 53 in.
     // The unique integer winners use 11+42 inputs and 47+6 output targets.
     for (exact_out, reserves, expected) in [
-        (false, [(538u64, 701u64), (526, 788), (467, 760)], "101"),
+        (false, [(538, 701), (526, 788), (467, 760)], "101"),
         (true, [(300, 336), (501, 441), (650, 761)], "52"),
     ] {
-        let mut cfg = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
-        cfg.token = "explicit-search-policy-test-credential".into();
-        cfg.config.api.quote_timeout_ms = 5000;
-        cfg.config.routing.split_parts = 4;
-        cfg.config.routing.max_splits = 2;
-        cfg.config.routing.max_allocation_evaluations = Some(106);
-        let api = Api::new(cfg).unwrap();
-        let mut snapshot: Snapshot =
-            serde_json::from_str(include_str!("../../../test/fixtures/evm/baseline.json")).unwrap();
-        snapshot.pools.truncate(3);
-        for (i, (x, y)) in reserves.into_iter().enumerate() {
-            let pool = &mut snapshot.pools[i];
-            let left = if (i == 2) == exact_out { 31 } else { 32 };
-            pool.token0 = format!("0x{left:040x}");
-            pool.token1 = format!("0x{:040x}", left + 1);
-            pool.reserve0 = Amount(x.into());
-            pool.reserve1 = Amount(y.into());
-        }
-        bound_v2_snapshot::bind(&mut snapshot);
-        api.replica.install_baseline(snapshot).unwrap();
-        let mut request = json!({
-            "chainKey":"evm:31337", "sellToken":format!("0x{:040x}",31),
-            "buyToken":format!("0x{:040x}",33),"verification":"FAST","slippageBps":50,
-        });
-        let (uri, field) = if exact_out {
-            request["kind"] = json!("EXACT_OUT");
-            request["buyAmount"] = json!("53");
-            request["maxSellAmount"] = json!("1000");
-            ("/v1/quote-exact-out", "requiredSellAmount")
-        } else {
-            request["kind"] = json!("EXACT_IN");
-            request["sellAmount"] = json!("53");
-            ("/v1/quote", "grossBuyAmount")
-        };
-        let quote = call(&api, Request::post(uri), Body::from(request.to_string())).await;
+        let quote = shared_pair_quote(exact_out, reserves, 53, 1000, 106).await;
+        let field = if exact_out { "requiredSellAmount" } else { "grossBuyAmount" };
         let search = &quote["quality"]["allocationSearch"];
         assert_eq!(quote[field], expected, "{search}");
         assert_eq!(search["evaluations"], 106, "{search}");
@@ -226,7 +269,13 @@ async fn quotes_and_estimates_publish_the_same_policy_and_effective_request_limi
                 }
                 .unwrap();
                 let limits = &quote["searchPolicyLimits"];
-                assert_eq!(limits["policyVersion"], "quote-search-policy/190");
+                assert_eq!(limits["policyVersion"], "quote-search-policy/191");
+                let seeds = &limits["sharedCurveSeeds"];
+                assert_eq!(seeds["minAmountExclusive"], 128);
+                assert_eq!(seeds["maxPairs"], 4);
+                assert_eq!(seeds["maxProposalsPerPair"], 4);
+                assert_eq!(seeds["exactIn"], "SHARED_SUFFIX");
+                assert_eq!(seeds["exactOut"], "SHARED_PREFIX");
                 assert_eq!(limits["maxSharedTwoPathRefinementAtoms"], 128);
                 assert_eq!(limits["maxSharedIntegerPlans"], 4096);
                 assert_eq!(limits["offGridPendingScope"], "QUEUED_UNEVALUATED_PLANS_ONLY");

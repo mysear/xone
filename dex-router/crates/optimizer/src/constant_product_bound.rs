@@ -623,6 +623,20 @@ impl PoolIndex<'_> {
         Some(scope.has_reserve_curve() || supports_v3_reserve_curve(pool))
     }
 
+    pub(super) fn shared_branch_split(
+        &self,
+        branches: [&[Edge]; 2],
+        amount: &Amount,
+        quantity: Quantity,
+        can_continue: impl Fn() -> bool,
+    ) -> Option<BigUint> {
+        let rates = max_path_rate(&self.by_id, branches, &can_continue)?;
+        let [left, right] = rates.curves.as_slice() else {
+            return None;
+        };
+        reserve_curve_bound::equal_marginal_split(left, right, &amount.0, quantity, can_continue)
+    }
+
     pub(super) fn reserve_split_proposals<'a>(
         &self,
         paths: impl IntoIterator<Item = &'a [Edge]>,

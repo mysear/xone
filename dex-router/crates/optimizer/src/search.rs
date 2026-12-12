@@ -27,6 +27,7 @@ pub const MAX_LOCAL_SPLIT_EXPANSIONS: usize = 32;
 pub const MAX_OFF_GRID_CONFLICT_RETRIES: usize = 4;
 pub const MAX_SHARED_CAPACITY_ORDERS: usize = 8;
 pub const MAX_SHARED_PAIR_ATOMS: usize = 128;
+pub const MAX_SHARED_CURVE_PAIRS: usize = 4;
 /// Maximum number of ordered integer allocations in a small shared graph,
 /// including whole orders on split-eligible paths.
 pub const MAX_SHARED_INTEGER_PLANS: usize = 4096;
@@ -1605,6 +1606,80 @@ fn select_reserve_split_routes<'a, 'b>(
     (selected, conflicts.into_iter().collect())
 }
 
+/// Strip the common output leg for ExactIn or input leg for ExactOut.
+/// Under a single monotone fill, optimizing the independent branches would
+/// optimize the whole route. For ordered fills these are only search seeds.
+fn shared_curve_batches(
+    index: &constant_product_bound::PoolIndex<'_>,
+    routes: &[ReserveSplitRoute<'_>],
+    total: &Amount,
+    parts: usize,
+    quantity: Quantity,
+    can_continue: impl Fn() -> bool,
+) -> Vec<std::vec::IntoIter<Vec<(usize, BigUint)>>> {
+    let mut batches = Vec::new();
+    let mut groups = BTreeMap::<_, Vec<&ReserveSplitRoute<'_>>>::new();
+    let mut remaining = MAX_SHARED_CURVE_PAIRS;
+    for right in routes {
+        if !can_continue() {
+            break;
+        }
+        if !right.reserve_only || right.edges.len() < 2 {
+            continue;
+        }
+        let key = match quantity {
+            Quantity::Input => &right.edges[right.edges.len() - 1],
+            Quantity::Output => &right.edges[0],
+        };
+        let group = groups.entry(key.pool_id.as_str()).or_default();
+        for &left in group.iter() {
+            if !can_continue() {
+                return batches;
+            }
+            let common = match quantity {
+                Quantity::Input => left.edges.iter().rev().zip(right.edges.iter().rev())
+                    .take_while(|(l, r)| l == r)
+                    .count(),
+                Quantity::Output => left.edges.iter().zip(right.edges)
+                    .take_while(|(l, r)| l == r)
+                    .count(),
+            };
+            let branches = [left, right].map(|route| match quantity {
+                Quantity::Input => &route.edges[..route.edges.len() - common],
+                Quantity::Output => &route.edges[common..],
+            });
+            if common == 0 || !independent_paths_indexed(index.pools_by_id(), branches.into_iter()) {
+                continue;
+            }
+            remaining -= 1;
+            if let Some(x) = index.shared_branch_split(branches, total, quantity, &can_continue) {
+                let mut batch = Vec::new();
+                for amount in [x.clone(), x + 1u8] {
+                    if amount.is_zero() || amount >= total.0 {
+                        continue;
+                    }
+                    let remainder = &total.0 - &amount;
+                    let mut plan = vec![(left.index, amount), (right.index, remainder)];
+                    for _ in 0..2 {
+                        if !on_grid(total, parts, plan.iter().map(|(_, n)| n)) {
+                            batch.push(plan.clone());
+                        }
+                        plan.reverse();
+                    }
+                }
+                if !batch.is_empty() {
+                    batches.push(batch.into_iter());
+                }
+            }
+            if remaining == 0 {
+                return batches;
+            }
+        }
+        group.push(right);
+    }
+    batches
+}
+
 pub(super) fn off_grid_proposals<'a>(
     pools: &[Pool],
     paths: impl Iterator<Item = (usize, &'a [Edge])>,
@@ -1705,6 +1780,11 @@ pub(super) fn off_grid_proposals<'a>(
         let (selected, _) =
             select_reserve_split_routes(ordered, reserve_only, Some(path), &can_continue);
         propose(selected);
+    }
+    if total.0 > BigUint::from(MAX_SHARED_PAIR_ATOMS) {
+        batches.extend(shared_curve_batches(
+            &index, &candidates, total, limits.parts, quantity, &can_continue,
+        ));
     }
     // Give each subset one candidate before pricing more variants of any
     // subset. The caller applies the same complete replay budget to all.

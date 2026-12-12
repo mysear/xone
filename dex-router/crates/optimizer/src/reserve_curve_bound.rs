@@ -62,6 +62,56 @@ impl Quantity {
     }
 }
 
+/// Find the last integer x where the left branch is at least as attractive
+/// at x as the right at total-x. No slope quantization: even a one-atom
+/// change on a large order can switch the preferred branch. The shared
+/// segment's sequential fills and rounding still need a full replay.
+pub(super) fn equal_marginal_split(
+    left: &Curve,
+    right: &Curve,
+    total: &BigUint,
+    quantity: Quantity,
+    can_continue: impl Fn() -> bool,
+) -> Option<BigUint> {
+    // f'(x) = AB/(B+Cx)^2. For exact output the inverse derivative is
+    // AB/(A-Cx)^2, and reaching the asymptote excludes that allocation.
+    let denominator = |curve: &Curve, x: &BigUint| {
+        let term = &curve.curvature * x;
+        match quantity {
+            Quantity::Input => Some(&curve.input + term),
+            Quantity::Output => (term < curve.output).then(|| &curve.output - term),
+        }
+    };
+    let a = &left.output * &left.input;
+    let b = &right.output * &right.input;
+    let (mut low, mut high) = (BigUint::zero(), total.clone());
+    while &high - &low > BigUint::one() {
+        if !can_continue() {
+            return None;
+        }
+        let x = (&low + &high) >> 1usize;
+        let prefer_left = match (denominator(left, &x), denominator(right, &(total - &x))) {
+            (None, None) => return None,
+            (None, _) => false,
+            (_, None) => true,
+            (Some(l), Some(r)) => {
+                let dl = &a * &r * r;
+                let dr = &b * &l * l;
+                match quantity {
+                    Quantity::Input => dl >= dr,
+                    Quantity::Output => dl <= dr,
+                }
+            }
+        };
+        if prefer_left {
+            low = x;
+        } else {
+            high = x;
+        }
+    }
+    Some(low)
+}
+
 fn bracket_slopes(
     curves: &[Curve],
     max_rate: (&BigUint, &BigUint),

@@ -1336,6 +1336,16 @@ Base Aerodrome V2 与 OP Velodrome V2 波动池支持带调用者和收款人的
 
 上述小图对照不保证大额请求全局最优。下一步继续核对实际代币精度下的大额共享路径分配、费用与搜索预算。主网固定金额覆盖仍为 52/64，现场统一后补，未广播交易。
 
+### 最佳兑换量第十一轮（2026-12-12）
+
+策略 191 为大额 ExactIn 共享尾段、ExactOut 共享首段的路径增加拆单候选。超过 128 原子单位及网格份数时，取独立分支的储备曲线，用全宽整数二分寻找边际收益或成本相等的位置。最多计算 4 对路径，每对取相邻整数并尝试两种执行顺序。候选沿用原有预算，逐腿更新共享池并计费。等边际解只用于提案，不能据此声称整单全局最优。[搜索](dex-router/crates/optimizer/src/search.rs) · [策略](dex-router/crates/quote-api/src/state_policy.rs)
+
+相同 16 次评估、指定量 97 × 10¹⁸ + 17、两条分支流动性比 3∶4 的 18 位样例，ExactIn 毛输出从 78092013645791805468 升至 78094527376142375617，ExactOut 所需输入从 127725729502815842259 降至 127716892710477385918。6 位和 18 位计价的四例均命中独立可行值，按费用选择顺序并披露截断。另两例 HTTP 使用 1∶2 分支，独立按乘积不变量核对结果。[对照用例](dex-router/crates/optimizer/tests/shared_large_oracle.rs) · [旧版与新版同预算实测](integration/artifacts/local/quote-round140.ISFsKe/rmeasure140.log) · [HTTP](dex-router/crates/quote-api/tests/search_policy.rs)
+
+独立审查与验收通过。Rust 37 组 351 项通过，18 项默认忽略，5 项进程探针与远端检查点未跑。另跑 11 项归档及 2 项 OP 费用检查，12 项通过，严格原始计划检查仍因 10 项缺状态而失败，46 份成功和 10 条 NO_ROUTE 与能力报告相符。补齐状态的 EVM 56 份计划、Ethereum 双跳 4 份计划、本地 Bank 16 份报价 20 跳、三服务契约和 4 项 Python 回归通过。[统一回归](integration/artifacts/local/quote-round140.ISFsKe/rsuite140.log) · [EVM](integration/artifacts/local/quote-round140.ISFsKe/revm138.log) · [双跳](integration/artifacts/local/quote-round140.ISFsKe/rvm138.log) · [Bank](integration/artifacts/local/quote-round140.ISFsKe/rbank138.log)
+
+审查提示密集冲突图中筛选路径对的工作量可能高于等边际计算本身，后续需核对高重叠候选下的时间预算和报价质量。主网固定金额覆盖仍为 52/64，现场验收统一后补，未广播交易。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

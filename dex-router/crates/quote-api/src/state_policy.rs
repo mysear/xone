@@ -61,7 +61,7 @@ impl Api {
     }
 }
 
-const SEARCH_POLICY_VERSION: &str = "quote-search-policy/190";
+const SEARCH_POLICY_VERSION: &str = "quote-search-policy/191";
 const CANDIDATE_RESERVE_DIVISOR: u32 = 2;
 const ALLOCATION_RESERVE_DIVISOR: u32 = 4;
 const EVIDENCE_RESERVE_DIVISOR: u32 = 2;
@@ -124,6 +124,14 @@ pub(super) fn search_policy_limits(config: &xone_config::ConfigSnapshot) -> Valu
     limits["maxSharedIntegerPlans"] = xone_optimizer::MAX_SHARED_INTEGER_PLANS.into();
     limits["sharedIntegerRefinementPolicy"] =
         "AFTER_COMPLETE_GRID_WITHIN_REMAINING_EVALUATION_AND_TIME_BUDGET".into();
+    limits["sharedCurveSeeds"] = json!({
+        "policy": "EQUAL_MARGINAL_BRANCHES_BOTH_ORDERS_WITH_ORDERED_REPLAY",
+        "exactIn": "SHARED_SUFFIX",
+        "exactOut": "SHARED_PREFIX",
+        "minAmountExclusive": xone_optimizer::MAX_SHARED_PAIR_ATOMS.max(config.routing.split_parts),
+        "maxPairs": xone_optimizer::MAX_SHARED_CURVE_PAIRS,
+        "maxProposalsPerPair": 4,
+    });
     limits["offGridPendingScope"] = "QUEUED_UNEVALUATED_PLANS_ONLY".into();
     limits["capacityOrderPolicy"] = "ONE_REJECTED_EQUAL_PAIR_RETRY_PRESERVING_GRID_BUDGET".into();
     limits["maxIndependentGridReplays"] = xone_optimizer::MAX_INDEPENDENT_GRID_REPLAYS.into();
