@@ -1,4 +1,4 @@
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::{cell::Cell, collections::BTreeMap, sync::Arc, time::Instant};
 use xone_domain::{err, Pool, Result};
 use xone_execution_plan::{exact_out::ExactOutPlan, Plan};
@@ -43,8 +43,45 @@ struct Candidate<P> {
     alternate_basis: Option<Arc<P>>,
 }
 
+// These totals belong to the whole request, not to the winning candidate.
+// Count every optimizer invocation before filtering or deduplicating results.
+#[derive(Default)]
+struct SearchTotal {
+    attempts: usize,
+    work: shared_v2::SearchStats,
+}
+
+impl SearchTotal {
+    fn record(&mut self, stats: shared_v2::SearchStats) {
+        self.attempts += 1;
+        self.work.branch_evaluations += stats.branch_evaluations;
+        self.work.integer_replays += stats.integer_replays;
+        self.work.refinement_replays += stats.refinement_replays;
+        self.work.branch_truncated |= stats.branch_truncated;
+        self.work.integer_truncated |= stats.integer_truncated;
+        self.work.refinement_truncated |= stats.refinement_truncated;
+    }
+
+    fn truncated(&self) -> bool {
+        self.work.branch_truncated || self.work.integer_truncated || self.work.refinement_truncated
+    }
+
+    fn summary(&self) -> Value {
+        json!({
+            "attempts": self.attempts,
+            "branchEvaluations": self.work.branch_evaluations,
+            "branchTruncated": self.work.branch_truncated,
+            "integerReplays": self.work.integer_replays,
+            "integerTruncated": self.work.integer_truncated,
+            "refinementReplays": self.work.refinement_replays,
+            "refinementTruncated": self.work.refinement_truncated,
+        })
+    }
+}
+
 pub(super) struct SharedCandidates<P> {
     entries: [Vec<Candidate<P>>; FLOWS.len()],
+    totals: [SearchTotal; FLOWS.len()],
     pub(super) deadline_hit: bool,
 }
 
@@ -59,17 +96,22 @@ impl<P> SharedCandidates<P> {
         self.entries.iter().all(Vec::is_empty)
     }
 
+    pub(super) fn budget_exhausted(&self) -> bool {
+        self.deadline_hit || self.totals.iter().any(SearchTotal::truncated)
+    }
+
     pub(super) fn publish(self, quality: &mut Value) -> Result<BTreeMap<String, Arc<P>>> {
         // An individual template may run out of time while later templates
         // still finish. Preserve those results without hiding the truncation.
         quality["sharedRefinementDeadlineHit"] = self.deadline_hit.into();
-        if self.deadline_hit {
+        if self.budget_exhausted() {
             quality["budgetExhausted"] = true.into();
         }
         let mut bases = BTreeMap::new();
         let mut alternatives = Vec::new();
-        for (flow, candidates) in FLOWS.into_iter().zip(self.entries) {
+        for ((flow, candidates), total) in FLOWS.into_iter().zip(self.entries).zip(self.totals) {
             let field = flow.quality_field();
+            quality["sharedSearch"][field] = total.summary();
             let mut seen = std::collections::BTreeSet::new();
             for (
                 index,
@@ -116,7 +158,7 @@ fn collect<P, A>(
     selected: (&A, &str),
     alternatives: &[A],
     budget: EvidenceBudget<'_>,
-    replay: impl Fn(Flow, &A, &dyn Fn() -> bool) -> Option<shared_v2::SharedFlowQuote>,
+    replay: impl Fn(Flow, &A, &dyn Fn() -> bool) -> (Option<shared_v2::SharedFlowQuote>, shared_v2::SearchStats),
     build: impl Fn(&A) -> Result<Option<(String, P)>>,
     exact_out: bool,
 ) -> Result<SharedCandidates<P>> {
@@ -129,7 +171,8 @@ fn collect<P, A>(
             (budget.available)()
         }
     };
-    let replay_all = |allocation: &A, reserved_shares: usize| {
+    let mut totals: [SearchTotal; FLOWS.len()] = Default::default();
+    let mut replay_all = |allocation: &A, reserved_shares: usize| {
         std::array::from_fn(|index| {
             if !time_left(budget.cutoff) {
                 return None;
@@ -138,7 +181,9 @@ fn collect<P, A>(
             let remaining = budget.cutoff.saturating_duration_since(start);
             let shares = FLOWS.len() - index + reserved_shares;
             let attempt_cutoff = (start + remaining / shares as u32).min(budget.cutoff);
-            replay(FLOWS[index], allocation, &|| time_left(attempt_cutoff))
+            let (quote, stats) = replay(FLOWS[index], allocation, &|| time_left(attempt_cutoff));
+            totals[index].record(stats);
+            quote
         })
     };
     // Give the selected basis priority while reserving one share for the
@@ -188,7 +233,7 @@ fn collect<P, A>(
             }
         });
     }
-    Ok(SharedCandidates { entries, deadline_hit: deadline_hit.get() })
+    Ok(SharedCandidates { entries, totals, deadline_hit: deadline_hit.get() })
 }
 
 pub(super) fn exact_in(
@@ -205,9 +250,9 @@ pub(super) fn exact_in(
         |flow, allocation, within_budget| {
             let check = || within_budget();
             match flow {
-                Flow::Suffix => shared_v2::quote_suffix_with_budget(pools, allocation, &check),
-                Flow::Prefix => shared_v2::quote_prefix_with_budget(pools, allocation, &check),
-                Flow::Dag => shared_v2::dag::quote_exact_in_with_budget(pools, allocation, &check),
+                Flow::Suffix => shared_v2::quote_suffix_with_stats(pools, allocation, &check),
+                Flow::Prefix => shared_v2::quote_prefix_with_stats(pools, allocation, &check),
+                Flow::Dag => shared_v2::dag::quote_exact_in_with_stats(pools, allocation, &check),
             }
         },
         |allocation| {
@@ -238,9 +283,9 @@ pub(super) fn exact_out(
         |flow, allocation, within_budget| {
             let check = || within_budget();
             match flow {
-                Flow::Suffix => shared_v2::quote_suffix_exact_out_with_budget(pools, allocation, funds, &check),
-                Flow::Prefix => shared_v2::quote_prefix_exact_out_with_budget(pools, allocation, funds, &check),
-                Flow::Dag => shared_v2::dag::quote_exact_out_with_budget(pools, allocation, funds, &check),
+                Flow::Suffix => shared_v2::quote_suffix_exact_out_with_stats(pools, allocation, funds, &check),
+                Flow::Prefix => shared_v2::quote_prefix_exact_out_with_stats(pools, allocation, funds, &check),
+                Flow::Dag => shared_v2::dag::quote_exact_out_with_stats(pools, allocation, funds, &check),
             }
         },
         |allocation| {
@@ -284,11 +329,11 @@ fn slow_shared_refinement_leaves_time_for_other_templates_and_bases() {
             }
             // These amounts represent completed replays, including the
             // incumbent retained by a search whose refinement stopped.
-            Some(shared_v2::SharedFlowQuote {
+            (Some(shared_v2::SharedFlowQuote {
                 sell_amount: "10".parse::<Amount>().unwrap(),
                 buy_amount: (10 + basis).to_string().parse().unwrap(),
                 steps: Vec::new(),
-            })
+            }), shared_v2::SearchStats::default())
         },
         |basis| Ok(Some((format!("basis-{basis}"), *basis))),
         false,
@@ -313,9 +358,84 @@ fn slow_shared_refinement_leaves_time_for_other_templates_and_bases() {
 
     let complete = SharedCandidates::<()> {
         entries: std::array::from_fn(|_| Vec::new()),
+        totals: Default::default(),
         deadline_hit: false,
     };
     complete.publish(&mut quality).unwrap();
     assert_eq!(quality["sharedRefinementDeadlineHit"], false);
     assert_eq!(quality["budgetExhausted"], true);
+    assert_eq!(quality["sharedSearch"]["sharedDag"]["attempts"], 0);
+}
+
+#[test]
+fn counts_rejected_and_duplicate_attempts_before_evidence_deduplication() {
+    use std::time::Duration;
+    let start = Instant::now();
+    let result = collect(
+        (&0usize, "primary"),
+        &[1, 2, 3],
+        EvidenceBudget {
+            cutoff: start + Duration::from_secs(1),
+            now: &|| start,
+            available: &|| true,
+        },
+        |flow, &basis, _| {
+            let dag = matches!(flow, Flow::Dag);
+            let stats = shared_v2::SearchStats {
+                branch_evaluations: basis + 1,
+                branch_truncated: basis == 1 && matches!(flow, Flow::Prefix),
+                integer_replays: if dag { 3 } else { 0 },
+                integer_truncated: dag && basis == 1,
+                refinement_replays: if dag { 32 } else { 0 },
+                refinement_truncated: dag && basis == 2,
+            };
+            let candidate = (dag && basis != 1).then(|| shared_v2::SharedFlowQuote {
+                sell_amount: "12".parse().unwrap(),
+                buy_amount: "10".parse().unwrap(),
+                steps: Vec::new(),
+            });
+            (candidate, stats)
+        },
+        // Skip basis 3 before replay, as it is the selected plan.
+        |basis| Ok(Some((if *basis == 3 { "primary".into() } else { basis.to_string() }, ()))),
+        true,
+    ).unwrap();
+    assert!(result.budget_exhausted());
+    assert!(!result.deadline_hit);
+    let mut quality = json!({});
+    assert!(result.publish(&mut quality).unwrap().is_empty());
+    assert!(quality.get("sharedExecutionCandidates").is_none());
+    assert_eq!(quality["sharedDag"]["basisPlanHash"], "primary");
+    assert_eq!(quality["sharedSearch"]["sharedDag"], json!({
+        "attempts":3, "branchEvaluations":6, "branchTruncated":false,
+        "integerReplays":9, "integerTruncated":true,
+        "refinementReplays":96, "refinementTruncated":true,
+    }));
+    assert_eq!(quality["sharedSearch"]["sharedPrefix"]["branchTruncated"], true);
+    super::quote_budget::publish(&mut quality);
+    assert_eq!(quality["budgetExhausted"], true);
+    assert_eq!(quality["budgetReasons"], json!([
+        "SHARED_BRANCH_LIMIT", "SHARED_DAG_INTEGER_LIMIT", "SHARED_DAG_REFINEMENT_LIMIT"
+    ]));
+    assert!(super::state_policy::can_reuse_quote(&json!({"quality":quality})));
+}
+
+#[test]
+fn no_feasible_candidate_still_reports_the_work_limit() {
+    let mut result = SharedCandidates::<()> {
+        entries: Default::default(),
+        totals: Default::default(),
+        deadline_hit: false,
+    };
+    result.totals[0].record(shared_v2::SearchStats {
+        branch_truncated: true,
+        ..Default::default()
+    });
+    assert!(result.is_empty());
+    assert!(result.budget_exhausted());
+    let mut quality = json!({});
+    result.publish(&mut quality).unwrap();
+    super::quote_budget::publish(&mut quality);
+    assert_eq!(quality["budgetReasons"], json!(["SHARED_BRANCH_LIMIT"]));
+    assert_eq!(quality["sharedRefinementDeadlineHit"], false);
 }

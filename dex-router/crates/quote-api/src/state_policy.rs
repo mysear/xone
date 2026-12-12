@@ -67,7 +67,7 @@ impl Api {
     }
 }
 
-const SEARCH_POLICY_VERSION: &str = "quote-search-policy/193";
+const SEARCH_POLICY_VERSION: &str = "quote-search-policy/194";
 const CANDIDATE_RESERVE_DIVISOR: u32 = 2;
 const ALLOCATION_RESERVE_DIVISOR: u32 = 4;
 const EVIDENCE_RESERVE_DIVISOR: u32 = 2;
@@ -179,6 +179,10 @@ pub(super) fn search_policy_limits(config: &xone_config::ConfigSnapshot) -> Valu
         "probeTimeDivisor": xone_optimizer::cost_scoring::FEE_TOPOLOGY_PROBE_TIME_DIVISOR,
         "attemptPolicy": "AT_MOST_HALF_REMAINING_ORDINARY_ATTEMPTS_ROUNDED_UP",
         "attemptExclusions": ["SHARED_BASIS_ONLY", "ZERO_FEE_BOUND_DOMINATED"],
+    });
+    limits["sharedV2BranchSearch"] = json!({
+        "maxEvaluations": xone_optimizer::shared_v2::BRANCH_EVALUATIONS,
+        "largeBranchParts": xone_optimizer::shared_v2::LARGE_BRANCH_PARTS,
     });
     limits["sharedV2DagIntegerSearch"] = json!({
         "maxOrderAtoms": xone_optimizer::shared_v2::dag::MAX_INTEGER_FLOW_ATOMS,

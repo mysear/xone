@@ -12,6 +12,7 @@ import urllib.request
 
 from candidate_cost_http import check_adjusted_quote
 from evm_dynamic_fee_http import ROOT, check_cached_quote, require
+from joint_quote_window import quote_quality
 from native_valuation_http import prepare
 from native_valuation_vectors import digest
 
@@ -490,6 +491,18 @@ def audit_verified_identity(request, quote, proof, report):
             'verified quote ID does not commit to the evidence and execution block')
 
 
+def audit_shared_window(request, quote):
+    # Local historical banks exercise the same quality rules as the live
+    # window. Live latency and state-age gates are measured in that window.
+    observed = time.time_ns() // 1_000_000
+    sample = quote_quality(request, quote, dict(clock_skew_ms=0, max_snapshot_age_ms=observed), observed)
+    rows = sample['sharedSearch']
+    require(rows is not None, 'missing shared search counters')
+    if 'sharedDag' in quote['quality']:
+        require(rows['sharedDag']['refinementReplays'] > 0 and rows['sharedDag']['branchEvaluations'] > 0,
+                'large shared fixture omitted DAG refinement work')
+
+
 def audit_interrupted_quotes(post, request, endpoint, report, output, rewind, state_root):
     """The normal off-grid search outruns the fee budget. Its result must not be a cache hit."""
     legacy = request | {'verification': 'VERIFIED'}
@@ -499,6 +512,7 @@ def audit_interrupted_quotes(post, request, endpoint, report, output, rewind, st
     for path, body in (('/v1/quotes', unified), ('/v1/' + endpoint, legacy)):
         status, quote = post(path, body)
         require(status == 200, str(quote))
+        audit_shared_window(legacy, quote)
         ranking = quote['quality']['costRanking']
         require(ranking['optimizer']['interrupted_candidates'] > 0 and ranking['simulationBudgetExhausted']
                 and quote['quality']['allocationSearch']['offGridEvaluations'] > 0,
@@ -593,6 +607,7 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
                 return audit_interrupted_quotes(post, info[key], endpoint, report, output, rewind, node[1])
             status, quote = post('/v1/' + endpoint, info[key])
             require(status == 200, str(quote))
+            audit_shared_window(info[key], quote)
             execution_hash = audit_execution_binding(info[key], quote, report['binding']['pools'])
             (output / 'quote.json').write_text(json.dumps(quote) + '\n')
             candidate = quote['quality'][quality_field]
@@ -884,6 +899,7 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
                 require(status == 200 and verified['verification']['level'] == 'VERIFIED'
                         and verified['quoteId'] != quote['quoteId']
                         and verified['requestHash'] != quote['requestHash'], str(verified))
+                audit_shared_window(verified_request, verified)
                 require(verified['quality']['costRanking']['optimizer']['interrupted_candidates'] == 0
                         and 'PRICING_INTERRUPTED' not in verified['quality']['budgetReasons']
                         and verified['quality']['allocationSearch']['evaluations'] == 4,

@@ -8,6 +8,21 @@ use xone_routing::{evaluate_path, exact_out, Edge, Funds};
 
 pub mod dag;
 mod split;
+pub use split::{BRANCH_EVALUATIONS, LARGE_BRANCH_PARTS};
+
+/// Per-basis, per-template work. Counters include failed attempts and
+/// partial integer decision prefixes. A limit flag indicates skipped work,
+/// independent of cancellation by the caller's clock.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SearchStats {
+    pub integer_replays: usize,
+    pub integer_truncated: bool,
+    pub refinement_replays: usize,
+    pub refinement_truncated: bool,
+    /// Charged branch slots, including the merged segment for ordered grids.
+    pub branch_evaluations: usize,
+    pub branch_truncated: bool,
+}
 
 pub const CANDIDATE_VERSION: &str = "xone-shared-v2-suffix/3";
 pub const PREFIX_CANDIDATE_VERSION: &str = "xone-shared-v2-prefix/3";
@@ -42,16 +57,15 @@ impl SharedFlowQuote {
 
 pub type SharedSuffixQuote = SharedFlowQuote;
 
-#[derive(Clone, Copy)]
 enum BranchWork<'a> {
-    Search(&'a dyn Fn() -> bool),
+    Search(&'a dyn Fn() -> bool, &'a mut SearchStats),
     Replay(&'a [BigUint]),
 }
 
 impl BranchWork<'_> {
-    fn can_continue(self) -> bool {
+    fn can_continue(&self) -> bool {
         match self {
-            Self::Search(check) => check(),
+            Self::Search(check, _) => check(),
             Self::Replay(_) => true,
         }
     }
@@ -88,7 +102,17 @@ pub fn quote_suffix_with_budget(
     allocation: &Allocation,
     can_continue: &impl Fn() -> bool,
 ) -> Option<SharedSuffixQuote> {
-    suffix(pools, allocation, BranchWork::Search(can_continue))
+    quote_suffix_with_stats(pools, allocation, can_continue).0
+}
+
+pub fn quote_suffix_with_stats(
+    pools: &[Pool],
+    allocation: &Allocation,
+    can_continue: &impl Fn() -> bool,
+) -> (Option<SharedSuffixQuote>, SearchStats) {
+    let mut stats = SearchStats::default();
+    let quote = suffix(pools, allocation, BranchWork::Search(can_continue, &mut stats));
+    (quote, stats)
 }
 
 pub fn replay_suffix(pools: &[Pool], allocation: &Allocation, candidate: &SharedFlowQuote)
@@ -164,7 +188,18 @@ pub fn quote_suffix_exact_out_with_budget(
     funds: Funds<'_>,
     can_continue: &impl Fn() -> bool,
 ) -> Option<SharedSuffixQuote> {
-    suffix_exact_out(pools, allocation, funds, BranchWork::Search(can_continue))
+    quote_suffix_exact_out_with_stats(pools, allocation, funds, can_continue).0
+}
+
+pub fn quote_suffix_exact_out_with_stats(
+    pools: &[Pool],
+    allocation: &ExactOutAllocation,
+    funds: Funds<'_>,
+    can_continue: &impl Fn() -> bool,
+) -> (Option<SharedSuffixQuote>, SearchStats) {
+    let mut stats = SearchStats::default();
+    let quote = suffix_exact_out(pools, allocation, funds, BranchWork::Search(can_continue, &mut stats));
+    (quote, stats)
 }
 
 pub fn replay_suffix_exact_out(
@@ -257,7 +292,17 @@ pub fn quote_prefix_with_budget(
     allocation: &Allocation,
     can_continue: &impl Fn() -> bool,
 ) -> Option<SharedFlowQuote> {
-    prefix(pools, allocation, BranchWork::Search(can_continue))
+    quote_prefix_with_stats(pools, allocation, can_continue).0
+}
+
+pub fn quote_prefix_with_stats(
+    pools: &[Pool],
+    allocation: &Allocation,
+    can_continue: &impl Fn() -> bool,
+) -> (Option<SharedFlowQuote>, SearchStats) {
+    let mut stats = SearchStats::default();
+    let quote = prefix(pools, allocation, BranchWork::Search(can_continue, &mut stats));
+    (quote, stats)
 }
 
 pub fn replay_prefix(pools: &[Pool], allocation: &Allocation, candidate: &SharedFlowQuote)
@@ -337,7 +382,18 @@ pub fn quote_prefix_exact_out_with_budget(
     funds: Funds<'_>,
     can_continue: &impl Fn() -> bool,
 ) -> Option<SharedFlowQuote> {
-    prefix_exact_out(pools, allocation, funds, BranchWork::Search(can_continue))
+    quote_prefix_exact_out_with_stats(pools, allocation, funds, can_continue).0
+}
+
+pub fn quote_prefix_exact_out_with_stats(
+    pools: &[Pool],
+    allocation: &ExactOutAllocation,
+    funds: Funds<'_>,
+    can_continue: &impl Fn() -> bool,
+) -> (Option<SharedFlowQuote>, SearchStats) {
+    let mut stats = SearchStats::default();
+    let quote = prefix_exact_out(pools, allocation, funds, BranchWork::Search(can_continue, &mut stats));
+    (quote, stats)
 }
 
 pub fn replay_prefix_exact_out(
@@ -449,25 +505,30 @@ fn select_split(
     if original.iter().sum::<BigUint>() != amount.0 {
         return None;
     }
-    if let BranchWork::Replay(shares) = work {
-        if shares.len() != branches.len() || shares.iter().any(BigUint::is_zero)
-            || shares.iter().sum::<BigUint>() != amount.0
-        {
-            return None;
+    let (can_continue, stats) = match work {
+        BranchWork::Search(check, stats) => (check, stats),
+        BranchWork::Replay(shares) => {
+            if shares.len() != branches.len() || shares.iter().any(BigUint::is_zero)
+                || shares.iter().sum::<BigUint>() != amount.0
+            {
+                return None;
+            }
+            return replay(state, shares);
         }
-        return replay(state, shares);
-    }
-    let can_continue = || work.can_continue();
+    };
     if split::branches_share_pool(branches) {
         if !can_continue() {
             return None;
         }
+        let slots = branches.len() + 1;
+        stats.branch_evaluations += slots;
         let mut best = replay(state.clone(), original);
-        for shares in split::ordered_grid(&amount.0, branches.len()) {
+        for shares in split::ordered_grid(&amount.0, branches.len(), stats) {
             if !can_continue() {
                 return best;
             }
             if shares != original {
+                stats.branch_evaluations += slots;
                 let adjusted = replay(state.clone(), &shares);
                 best = preferred_flow(best, adjusted, funds.is_some());
             }
@@ -478,14 +539,13 @@ fn select_split(
         return None;
     }
     let basis = replay(state.clone(), original);
-    let mut remaining = split::BRANCH_EVALUATIONS;
     let Some(refined) = split::refine(
         &amount.0,
         original,
         branches,
         &state,
         funds,
-        &mut remaining,
+        stats,
         &can_continue,
     ) else {
         return basis;

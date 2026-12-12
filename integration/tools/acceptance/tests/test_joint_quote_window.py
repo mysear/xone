@@ -34,6 +34,117 @@ class QuoteWindowTest(unittest.TestCase):
                      "snapshot_floor": {"canonical_epoch": 4}, "availability": "serve",
                      "min_success_ratio": 1, "max_oracle_gap_atoms": "4", "min_oracle_matches": 1}
 
+    def test_shared_budget_accumulates_across_bases_but_not_across_search_kinds(self):
+        self.quote["searchPolicyLimits"] = dict(policyVersion="quote-search-policy/194",
+            sharedV2BranchSearch=dict(maxEvaluations=256, largeBranchParts=32),
+            sharedV2DagIntegerSearch=dict(maxOrderAtoms=32, maxReplays=64),
+            sharedV2DagRefinement=dict(maxReplays=32, policy="ROUND_ROBIN_ADAPTIVE_INTEGER_TRANSFERS"))
+        self.quote["economicPolicyHash"] = "a" * 64
+        self.quote["quality"]["candidateSearch"]["strategy"] = "REVERSE_TOKEN_BEAM_V61"
+        self.quote["searchPolicyHash"] = joint.digest(dict(version="quote-search-policy/194",
+            limits=self.quote["searchPolicyLimits"], economicPolicyHash="a" * 64,
+            exactInStrategy="FORWARD_TOKEN_BEAM_V36", exactOutStrategy="REVERSE_TOKEN_BEAM_V61"))
+        rows = {flow: dict(attempts=2, branchEvaluations=300, branchTruncated=False,
+                           integerReplays=0, integerTruncated=False, refinementReplays=0, refinementTruncated=False)
+                for flow in ("sharedPrefix", "sharedSuffix", "sharedDag")}
+        rows["sharedDag"].update(refinementReplays=64, refinementTruncated=True, integerReplays=100)
+        self.quote["quality"].update(sharedRefinementDeadlineHit=False, sharedSearch=rows,
+                                     budgetReasons=["SHARED_DAG_REFINEMENT_LIMIT"])
+        self.assertEqual(joint.audit_shared_search(self.quote), rows)
+        with self.assertRaises(ValueError):
+            joint.audit_shared_search(dict(self.quote, searchPolicyHash="b" * 64))
+        for field, value in (("attempts", 1), ("refinementReplays", 65), ("refinementReplays", 31), ("integerReplays", 129),
+                             ("branchEvaluations", 513), ("refinementTruncated", False), ("branchTruncated", 0)):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                joint.audit_shared_search({**self.quote, "quality": dict(self.quote["quality"],
+                    sharedSearch={**rows, "sharedDag": {**rows["sharedDag"], field: value}})})
+        rows["sharedSuffix"]["integerReplays"] = 1
+        with self.assertRaises(ValueError):
+            joint.audit_shared_search(self.quote)
+
+    def test_verified_alternate_on_large_graph_without_published_paths(self):
+        request = dict(chainKey="evm:1", caller="alice", recipient="bob", sellToken="A", buyToken="B",
+                       sellAmount="71", kind="EXACT_IN", verification="VERIFIED")
+        plan, basis, view = "1" * 64, "2" * 64, "3" * 64
+        protocol, adapter = "uniswap-v2-complete", "v2"
+        steps = [dict(edges=[dict(pool_id=pool, protocol=protocol, zero_for_one=True, to=token)],
+                      amountIn=debit, amountOut=credit, inputFromSteps=parents, poolStateFromSteps=[])
+                 for pool, token, debit, credit, parents in [
+                     ("one", "M", "71", "80", []), ("two", "B", "45", "21", [0]), ("three", "B", "35", "10", [0])]]
+        candidate = dict(steps=steps, sellAmount="71", buyAmount="31")
+        commitment = joint.digest(["xone-shared-v2-prefix/3", basis, candidate])
+        choice = dict(kind="SHARED_PREFIX", basisPlanHash=plan, sharedBasisPlanHash=basis, candidateHash=commitment,
+                      input="71", output="31", objectiveAtoms="31", maxSellAmount="71", minBuyAmount="30",
+                      executionBlockHash="execution", scope="GROSS_AMOUNTS", steps=steps)
+        selection = choice["selectionHash"] = joint.digest(choice)
+        alt = dict(flow="sharedPrefix", basisPlanHash=basis, candidateHash=commitment,
+                   candidate=candidate, executionSupported=None)
+        quality = self.quote["quality"]
+        quality.update(sharedPrefix=dict(candidateHash="other"), sharedExecutionCandidates=[alt],
+                       sharedBasis=dict(planHash=plan), costRanking=dict(executionSelection=choice, costAdjustmentApplied=False))
+        quality["retainedAllocationScope"].update(pathCount=17)
+        quality["candidateSearch"].update(maxCandidates=20, strategy="FORWARD_TOKEN_BEAM_V36")
+        costs = dict(executionSelectionHash=selection, quoteRankingApplied=False)
+        hops = [dict(routeIndex=i, hopIndex=0, poolId=pool, protocol=protocol, adapterVersion=adapter,
+                     protocolViewId=view) for i, pool in enumerate(("one", "two", "three"))]
+        bound = dict(planHash=plan, requestHash="request", quoteViewId="view", consumedIn="71", grossBuyAmount="31",
+                     minBuyAmount="30", refund="0", executionSelectionHash=selection)
+        binding = dict(**bound, chainKey="evm:1", caller="alice", recipient="bob", sellToken="A", buyToken="B",
+                       version="xone-execution-binding/1", mode="EXACT_IN", maxSellAmount=None, expiresAtMs=1800,
+                       steps=hops, touchedPoolIds=["one", "two", "three"], allowedProtocols=[protocol],
+                       routesHash=joint.digest(steps), costsHash=joint.digest(costs))
+        identity = dict(plan_hash=plan, request_hash="request", expires=1800, execution_binding_hash=joint.digest(binding),
+                        execution_selection_hash=selection, verified_execution_block_hash="execution",
+                        verified_evm_evidence_id="proof")
+        reference = self.quote["snapshotRef"]
+        reference["block"]["chain_key"] = "evm:1"
+        quote = dict(**bound, chainKey="evm:1", kind="EXACT_IN", sellAmount="71", quality=quality,
+                     routes=steps, routeKind="SHARED_PREFIX", snapshotRef=reference, costs=costs,
+                     protocolViewIds={protocol + "@" + adapter: view}, validity=dict(expiresAtMs=1800),
+                     searchPolicyLimits=dict(policyVersion="quote-search-policy/193"),
+                     executionBinding=binding, executionBindingHash=joint.digest(binding), quoteId=joint.digest(identity),
+                     verification=dict(level="VERIFIED", success=True, executionSelectionHash=selection, planHash=plan,
+                                       executionContextBlockHash="execution", evidenceId="proof"))
+        quote["economicPolicyHash"] = "a" * 64
+        quote["searchPolicyHash"] = joint.digest(dict(version="quote-search-policy/193",
+            limits=quote["searchPolicyLimits"], economicPolicyHash="a" * 64,
+            exactInStrategy="FORWARD_TOKEN_BEAM_V36", exactOutStrategy="REVERSE_TOKEN_BEAM_V61"))
+        sample = joint.quote_quality(request, quote, self.rule, 1200)
+        self.assertEqual(sample["sharedRetainedEdgeMembership"], "UNAVAILABLE_PATHS_NOT_PUBLISHED")
+        self.assertIsNone(sample["singleRouteImprovementAtoms"])
+        for key, value in (("mode", "EXACT_OUT"), ("expiresAtMs", 1900), ("maxSellAmount", "80"),
+                           ("steps", []), ("allowedProtocols", []), ("touchedPoolIds", [])):
+            changed = dict(binding, **{key: value})
+            changed_hash = joint.digest(changed)
+            altered = dict(quote, executionBinding=changed, executionBindingHash=changed_hash,
+                           quoteId=joint.digest(dict(identity, execution_binding_hash=changed_hash)))
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                joint.quote_quality(request, altered, self.rule, 1200)
+        alt["executionSupported"] = False
+        with self.assertRaises(ValueError):
+            joint.quote_quality(request, quote, self.rule, 1200)
+        alt["executionSupported"] = None
+        quality["retainedAllocationScope"]["pathCount"] = 16
+        with self.assertRaises(ValueError):
+            joint.quote_quality(request, quote, self.rule, 1200)
+
+    def test_shared_step_dependencies_and_physical_balances(self):
+        def step(pool, to, amount, result, origins, prior):
+            return dict(edges=[dict(pool_id=pool, to=to)], amountIn=str(amount), amountOut=str(result),
+                        inputFromSteps=origins, poolStateFromSteps=prior)
+
+        steps = [step("one", "mid", 71, 80, [], []), step("two", "mint-b", 45, 21, [0], []),
+                 step("two", "mint-b", 35, 10, [0], [1])]
+        path = steps[0]["edges"] + steps[1]["edges"]
+        self.assertEqual(joint.shared_settlement(self.request, steps, [path], "SHARED_PREFIX"), (71, 31))
+        for change in ({"amountIn": "36"}, {"amountIn": "34"}, {"poolStateFromSteps": []},
+                       {"inputFromSteps": []}, {"inputFromSteps": [2]}, {"poolStateFromSteps": [0]}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                modified = steps[:2] + [{**steps[2], **change}]
+                joint.shared_settlement(self.request, modified, [path], "SHARED_PREFIX")
+        self.assertIsNone(joint.oracle_gap({"request": self.request, "v2OracleSnapshot": {}},
+                                          {"scopeBinding": {}, "sharedRouteKind": "SHARED_PREFIX"}))
+
     def test_retained_grid_validates_atomic_parts_and_paired_orca_paths(self):
         self.quote["buyAmount"] = "3"
         scope = self.quote["quality"]["retainedAllocationScope"]

@@ -1,4 +1,4 @@
-use super::{preferred_flow, prefix_step, split, validated_state, FlowStep, SharedFlowQuote};
+use super::{preferred_flow, prefix_step, split, validated_state, FlowStep, SearchStats, SharedFlowQuote};
 use crate::{exact_out::ExactOutAllocation, Allocation};
 use num_bigint::BigUint;
 use num_traits::Zero;
@@ -181,10 +181,10 @@ impl<'a> Graph<'a> {
         shares: &mut [(usize, BigUint)],
         state: &BTreeMap<String, Pool>,
         funds: Option<Funds<'_>>,
-        remaining: &mut usize,
+        stats: &mut SearchStats,
         can_continue: &impl Fn() -> bool,
     ) {
-        if shares.len() < 2 || *remaining / shares.len() < 2 {
+        if shares.len() < 2 {
             return;
         }
         let branches = shares
@@ -211,7 +211,7 @@ impl<'a> Graph<'a> {
             &paths,
             state,
             funds,
-            remaining,
+            stats,
             can_continue,
         ) else {
             return;
@@ -276,6 +276,7 @@ fn optimize_flow(
     graph: &Graph<'_>,
     amount: &Amount,
     funds: Option<Funds<'_>>,
+    stats: &mut SearchStats,
     can_continue: &impl Fn() -> bool,
     replay: impl Fn(&mut FlowPartition<'_>) -> Option<SharedFlowQuote>,
 ) -> Option<SharedFlowQuote> {
@@ -285,20 +286,19 @@ fn optimize_flow(
         Some(graph.partition(quantity, arcs, None).collect())
     });
     let (best, exhaustive) =
-        enumerate_integer_flows(amount, baseline, exact_out, can_continue, &replay);
+        enumerate_integer_flows(amount, baseline, exact_out, stats, can_continue, &replay);
     if exhaustive || !can_continue() {
         return best;
     }
-    let mut budget = split::BRANCH_EVALUATIONS;
     let adjusted = replay(&mut |quantity, arcs, pools| {
         let mut shares: Vec<_> = graph.partition(quantity, arcs, None).collect();
-        graph.refine_branches(quantity, &mut shares, pools, funds, &mut budget, can_continue);
+        graph.refine_branches(quantity, &mut shares, pools, funds, stats, can_continue);
         Some(shares)
     });
     // A local gain still has to improve the full flow after integer
     // settlement and execution limits at the other nodes.
     let best = preferred_flow(best, adjusted, exact_out);
-    refine_flow(graph, best, exact_out, can_continue, |weights| {
+    refine_flow(graph, best, exact_out, stats, can_continue, |weights| {
         replay(&mut |quantity, arcs, _| {
             Some(graph.partition(quantity, arcs, Some(weights)).collect())
         })
@@ -311,13 +311,13 @@ fn enumerate_integer_flows(
     amount: &Amount,
     mut best: Option<SharedFlowQuote>,
     exact_out: bool,
+    stats: &mut SearchStats,
     can_continue: &impl Fn() -> bool,
     replay: impl Fn(&mut FlowPartition<'_>) -> Option<SharedFlowQuote>,
 ) -> (Option<SharedFlowQuote>, bool) {
     if amount.0 > BigUint::from(MAX_INTEGER_FLOW_ATOMS) {
         return (best, false);
     }
-    let mut complete = true;
     let mut pending = vec![Vec::<Vec<BigUint>>::new()];
     for remaining in (0..MAX_INTEGER_FLOW_REPLAYS).rev() {
         if !can_continue() {
@@ -328,6 +328,7 @@ fn enumerate_integer_flows(
         };
         let mut choices = prefix.iter();
         let mut missing = None;
+        stats.integer_replays += 1;
         let candidate = replay(&mut |quantity, arcs, _| {
             if let [arc] = arcs {
                 return Some(vec![(*arc, quantity.0.clone())]);
@@ -341,7 +342,7 @@ fn enumerate_integer_flows(
         if let Some((quantity, branches)) = missing {
             let capacity = remaining.saturating_sub(pending.len());
             let Some(splits) = split::exhaustive_splits(&quantity, branches, capacity) else {
-                complete = false;
+                stats.integer_truncated = true;
                 continue;
             };
             for shares in splits.into_iter().rev() {
@@ -353,7 +354,8 @@ fn enumerate_integer_flows(
             best = preferred_flow(best, candidate, exact_out);
         }
     }
-    (best, complete && pending.is_empty() && can_continue())
+    stats.integer_truncated |= !pending.is_empty();
+    (best, !stats.integer_truncated && can_continue())
 }
 
 // Reprice the entire graph after transferring amounts between incident arcs.
@@ -397,6 +399,7 @@ fn refine_flow(
     graph: &Graph<'_>,
     incumbent: Option<SharedFlowQuote>,
     exact_out: bool,
+    stats: &mut SearchStats,
     can_continue: &impl Fn() -> bool,
     replay: impl Fn(&[BigUint]) -> Option<SharedFlowQuote>,
 ) -> Option<SharedFlowQuote> {
@@ -431,7 +434,6 @@ fn refine_flow(
     let pairs = refinement_pairs(graph, exact_out);
     let mut steps = vec![[None::<BigUint>, None]; pairs.len()];
     let mut attempted = BTreeSet::from([weights.clone()]);
-    let mut remaining = MAX_REFINEMENT_REPLAYS;
     // Preserve single-atom probes when a full coarse sweep still fits.
     let coarse_round = usize::from(pairs.len() <= MAX_REFINEMENT_REPLAYS / 4);
     for round in 0.. {
@@ -446,7 +448,7 @@ fn refine_flow(
                 .into_iter()
                 .zip(directions.iter_mut())
             {
-                if remaining == 0 || !can_continue() {
+                if !can_continue() {
                     return best;
                 }
                 if weights[donor] <= atom {
@@ -474,7 +476,13 @@ fn refine_flow(
                 if !attempted.insert(proposal.clone()) {
                     continue;
                 }
-                remaining -= 1;
+                // Only a new, positive transfer consumes a slot. Finishing
+                // exactly at the cap is not by itself proof of skipped work.
+                if stats.refinement_replays == MAX_REFINEMENT_REPLAYS {
+                    stats.refinement_truncated = true;
+                    return best;
+                }
+                stats.refinement_replays += 1;
                 if let Some(candidate) = replay(&proposal) {
                     if best
                         .as_ref()
@@ -520,13 +528,23 @@ pub fn quote_exact_in_with_budget(
     allocation: &Allocation,
     can_continue: &impl Fn() -> bool,
 ) -> Option<SharedFlowQuote> {
-    exact_in_flow(pools, allocation, can_continue, None)
+    quote_exact_in_with_stats(pools, allocation, can_continue).0
+}
+
+pub fn quote_exact_in_with_stats(
+    pools: &[Pool],
+    allocation: &Allocation,
+    can_continue: &impl Fn() -> bool,
+) -> (Option<SharedFlowQuote>, SearchStats) {
+    let mut stats = SearchStats::default();
+    let quote = exact_in_flow(pools, allocation, can_continue, None, &mut stats);
+    (quote, stats)
 }
 
 pub fn replay_candidate_exact_in(
     pools: &[Pool], allocation: &Allocation, candidate: &SharedFlowQuote,
 ) -> Option<SharedFlowQuote> {
-    exact_in_flow(pools, allocation, &|| true, Some(candidate))
+    exact_in_flow(pools, allocation, &|| true, Some(candidate), &mut SearchStats::default())
 }
 
 fn exact_in_flow(
@@ -534,6 +552,7 @@ fn exact_in_flow(
     allocation: &Allocation,
     can_continue: &impl Fn() -> bool,
     candidate: Option<&SharedFlowQuote>,
+    stats: &mut SearchStats,
 ) -> Option<SharedFlowQuote> {
     if !can_continue() {
         return None;
@@ -566,6 +585,7 @@ fn exact_in_flow(
         &graph,
         &allocation.sell_amount,
         None,
+        stats,
         can_continue,
         replay,
     )
@@ -616,13 +636,24 @@ pub fn quote_exact_out_with_budget(
     funds: Funds<'_>,
     can_continue: &impl Fn() -> bool,
 ) -> Option<SharedFlowQuote> {
-    exact_out_flow(pools, allocation, funds, can_continue, None)
+    quote_exact_out_with_stats(pools, allocation, funds, can_continue).0
+}
+
+pub fn quote_exact_out_with_stats(
+    pools: &[Pool],
+    allocation: &ExactOutAllocation,
+    funds: Funds<'_>,
+    can_continue: &impl Fn() -> bool,
+) -> (Option<SharedFlowQuote>, SearchStats) {
+    let mut stats = SearchStats::default();
+    let quote = exact_out_flow(pools, allocation, funds, can_continue, None, &mut stats);
+    (quote, stats)
 }
 
 pub fn replay_candidate_exact_out(
     pools: &[Pool], allocation: &ExactOutAllocation, funds: Funds<'_>, candidate: &SharedFlowQuote,
 ) -> Option<SharedFlowQuote> {
-    exact_out_flow(pools, allocation, funds, &|| true, Some(candidate))
+    exact_out_flow(pools, allocation, funds, &|| true, Some(candidate), &mut SearchStats::default())
 }
 
 fn exact_out_flow(
@@ -631,6 +662,7 @@ fn exact_out_flow(
     funds: Funds<'_>,
     can_continue: &impl Fn() -> bool,
     candidate: Option<&SharedFlowQuote>,
+    stats: &mut SearchStats,
 ) -> Option<SharedFlowQuote> {
     if !can_continue() {
         return None;
@@ -669,6 +701,7 @@ fn exact_out_flow(
         &graph,
         &allocation.target_output,
         Some(funds),
+        stats,
         can_continue,
         replay,
     )
@@ -801,13 +834,16 @@ mod tests {
             assert_eq!(distinct.len(), 7 * 6 / 2 + 1);
             assert_eq!(pairs.len(), distinct.len());
             let replays = std::cell::Cell::new(0);
-            let selected = refine_flow(&graph, None, exact_out, &|| true, |weights| {
+            let mut stats = SearchStats::default();
+            let selected = refine_flow(&graph, None, exact_out, &mut stats, &|| true, |weights| {
                 replays.set(replays.get() + 1);
                 assert!(weights.iter().all(|w| !w.is_zero()));
                 None
             });
             assert!(selected.is_none());
             assert_eq!(replays.get(), MAX_REFINEMENT_REPLAYS);
+            assert_eq!(stats.refinement_replays, replays.get());
+            assert!(stats.refinement_truncated);
         }
     }
 
@@ -828,7 +864,8 @@ mod tests {
             buy_amount: "200".parse().unwrap(),
             steps: Vec::new(),
         };
-        let selected = refine_flow(&graph, None, true, &|| !expired.get(), |weights| {
+        let mut stats = SearchStats::default();
+        let selected = refine_flow(&graph, None, true, &mut stats, &|| !expired.get(), |weights| {
             assert!(!expired.get());
             if weights[first_arc] > BigUint::from(60u8) {
                 return None;
@@ -837,6 +874,7 @@ mod tests {
             Some(feasible.clone())
         });
         assert_eq!(selected, Some(feasible));
+        assert!(stats.refinement_replays > 0 && !stats.refinement_truncated);
     }
 
     #[test]
@@ -869,7 +907,8 @@ mod tests {
                 buy_amount: amount.clone(),
                 steps: Vec::new(),
             };
-            let selected = optimize_flow(&graph, &amount, funds, &can_continue, |partition| {
+            let mut stats = SearchStats::default();
+            let selected = optimize_flow(&graph, &amount, funds, &mut stats, &can_continue, |partition| {
                 partitioning.set(true);
                 let shares = partition(&amount, decision, &state);
                 partitioning.set(false);
@@ -881,6 +920,7 @@ mod tests {
             });
             assert!(expired.get());
             assert_eq!(selected, Some(baseline));
+            assert_eq!(stats, SearchStats::default());
         }
     }
 
@@ -892,7 +932,8 @@ mod tests {
         let amount: Amount = "5".parse().unwrap();
         for exact_out in [false, true] {
             let examined = RefCell::new(BTreeSet::new());
-            let (best, complete) = enumerate_integer_flows(&amount, None, exact_out, &|| true, |split| {
+            let mut stats = SearchStats::default();
+            let (best, complete) = enumerate_integer_flows(&amount, None, exact_out, &mut stats, &|| true, |split| {
                 let state = BTreeMap::new();
                 let first = split(&amount, &[0, 1], &state)?;
                 let first_share = first[0].1.to_u32()?;
@@ -909,6 +950,10 @@ mod tests {
                 })
             });
             assert!(complete);
+            // The initial decision and four inner decision prefixes each
+            // cost one replay, in addition to the 18 complete assignments.
+            assert_eq!(stats.integer_replays, 1 + 4 + 18);
+            assert!(!stats.integer_truncated);
             assert_eq!(examined.into_inner().len(), 18);
             let best = best.unwrap();
             if exact_out {
@@ -916,6 +961,47 @@ mod tests {
             } else {
                 assert_eq!(best.buy_amount.to_string(), "11");
             }
+        }
+    }
+
+    #[test]
+    fn ordered_branch_slots_count_failed_attempts_without_repricing_the_seed() {
+        let (edges, _) = path(&["a", "b"]);
+        let branches = [edges.as_slice(), edges.as_slice()];
+        let mut stats = SearchStats::default();
+        let selected = super::super::select_split(
+            BTreeMap::new(),
+            &branches,
+            &Amount(4u32.into()),
+            &[2u32.into(), 2u32.into()],
+            None,
+            super::super::BranchWork::Search(&|| true, &mut stats),
+            |_, _| None,
+        );
+        assert!(selected.is_none());
+        // Three distinct assignments, each reserving two branches and
+        // one merged segment, even when the attempted settlement fails.
+        assert_eq!(stats.branch_evaluations, 9);
+        assert!(!stats.branch_truncated);
+    }
+
+    #[test]
+    fn integer_search_distinguishes_capacity_from_scope_and_no_solution() {
+        for (units, expected_replays, truncated, complete) in [
+            (2u32, 1, false, true),   // No positive three-way partition.
+            (12, 56, false, true),    // Root plus 55 failed assignments.
+            (13, 1, true, false),     // 66 choices exceed 63 remaining slots.
+            (33, 0, false, false),    // Outside small-order search.
+        ] {
+            let amount = Amount(units.into());
+            let mut stats = SearchStats::default();
+            let result = enumerate_integer_flows(&amount, None, false, &mut stats, &|| true, |split| {
+                split(&amount, &[0, 1, 2], &BTreeMap::new())?;
+                None
+            });
+            assert_eq!(result, (None, complete));
+            assert_eq!(stats.integer_replays, expected_replays);
+            assert_eq!(stats.integer_truncated, truncated);
         }
     }
 }

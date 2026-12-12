@@ -152,6 +152,16 @@ Solana 的 finalized RPC 快照会保留已记录的停机缺口。历史交易�
 
 #### 核对共享 V2 路径图的拆单质量
 
+从 `quote-search-policy/194` 起，报价的 `quality.sharedSearch` 按 `sharedPrefix`、`sharedSuffix`、`sharedDag` 分列搜索工作量。每一列的 `attempts` 是实际尝试次数，包括没有得到可行解或最终被去重的尝试。其余计数是所有这些尝试的合计。策略上限适用于单次尝试，不能用合计值直接判断是否截断。
+
+| 计数 | 单次上限与含义 | 发生截断时的原因码 |
+|---|---|---|
+| `branchEvaluations` | 最多 256 个分支评估单位。有序网格还计入合并段。大额分支网格最多分 32 份 | `SHARED_BRANCH_LIMIT` |
+| `integerReplays` | 最多 64 次，包含探索尚未完成的分配前缀 | `SHARED_DAG_INTEGER_LIMIT` |
+| `refinementReplays` | 最多 32 次精调重放，包含未能结算的尝试 | `SHARED_DAG_REFINEMENT_LIMIT` |
+
+只要有一次尝试因次数上限裁剪工作，所属模板的 `branchTruncated`、`integerTruncated` 或 `refinementTruncated` 就会标记该原因。查看 `quality.budgetReasons` 可区分次数上限与 `SHARED_REFINEMENT_DEADLINE` 超时。未运行共享搜索的估算不提供这些计数。
+
 `searchPolicyLimits.sharedV2DagIntegerSearch` 说明小额订单的整数枚举上限。订单不超过 32 个原子单位时最多枚举 64 次，遇到分叉较多的图也可能提前用尽次数。没有完成枚举时，优化器还会在时间允许的范围内优化分支并精调分配。`searchPolicyLimits.sharedV2DagRefinement` 单独披露精调策略及最多 32 次完整重放的限制。
 
 精调轮流选择分叉，在两个方向上分别调整转移量。ExactIn 按最终到账比较，ExactOut 按满足输入上限的实际付款比较。每次改善后按实际结算更新各分叉的权重。中途耗尽预算时只保留已经完整重放的有效候选。费用排序另行比较可执行方案，以上次数都不能用来推断全局最优。

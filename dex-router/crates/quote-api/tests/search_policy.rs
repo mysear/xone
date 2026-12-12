@@ -285,7 +285,10 @@ async fn quotes_and_estimates_publish_the_same_policy_and_effective_request_limi
                 }
                 .unwrap();
                 let limits = &quote["searchPolicyLimits"];
-                assert_eq!(limits["policyVersion"], "quote-search-policy/193");
+                assert_eq!(limits["policyVersion"], "quote-search-policy/194");
+                assert_eq!(limits["sharedV2BranchSearch"], json!({
+                    "maxEvaluations":256, "largeBranchParts":32
+                }));
                 assert_eq!(limits["sharedV2DagIntegerSearch"]["maxReplays"], 64);
                 assert_eq!(limits["sharedV2DagRefinement"], json!({
                     "maxReplays":32, "policy":"ROUND_ROBIN_ADAPTIVE_INTEGER_TRANSFERS"
@@ -330,10 +333,14 @@ async fn quotes_and_estimates_publish_the_same_policy_and_effective_request_limi
                 assert_eq!(quality["allocationSearch"]["maxEvaluations"], 7);
                 if funded {
                     assert!(quality["sharedRefinementDeadlineHit"].is_boolean());
+                    for flow in ["sharedPrefix", "sharedSuffix", "sharedDag"] {
+                        assert!(quality["sharedSearch"][flow]["attempts"].is_u64());
+                    }
                     hashes.push(quote["requestHash"].as_str().unwrap().to_owned());
                 } else {
                     assert_eq!(quote["estimateOnly"], true);
                     assert!(quality.get("sharedRefinementDeadlineHit").is_none());
+                    assert!(quality.get("sharedSearch").is_none());
                 }
             }
         }

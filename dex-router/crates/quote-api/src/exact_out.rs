@@ -594,7 +594,7 @@ impl Api {
                 if commitment.allocation.required_input > commitment.allocation.input_budget
                     && shared.is_empty()
                 {
-                    return Err(err(if optimized.budget_exhausted || shared.deadline_hit || !can_refine_shared() {
+                    return Err(err(if optimized.budget_exhausted || shared.budget_exhausted() || !can_refine_shared() {
                         "BUDGET_EXHAUSTED"
                     } else {
                         "EXACT_OUT_MAX_INPUT"

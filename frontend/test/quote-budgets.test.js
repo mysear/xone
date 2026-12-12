@@ -20,6 +20,26 @@ test('older Router flags explain truncated quotes without structured reasons', (
   assert.equal(quoteBudgetText({budgetExhausted:true,budgetReasons:[]}), '计算预算');
 });
 
+test('shared search labels cumulative work across bases without treating it as a per-attempt cap', () => {
+  const quality = {
+    budgetExhausted:true,
+    sharedSearch:{
+      sharedPrefix:{attempts:2, branchEvaluations:498, branchTruncated:true},
+      sharedSuffix:{attempts:2, branchEvaluations:84, branchTruncated:false},
+      sharedDag:{attempts:3, branchEvaluations:760, branchTruncated:true,
+        integerReplays:125, integerTruncated:true, refinementReplays:72, refinementTruncated:true},
+    },
+    sharedRefinementDeadlineHit:true,
+    budgetReasons:['SHARED_REFINEMENT_DEADLINE','SHARED_BRANCH_LIMIT','SHARED_DAG_INTEGER_LIMIT','SHARED_DAG_REFINEMENT_LIMIT'],
+  };
+  const expected = '共享路线优化超时 / 共享分支评估上限（前缀累计 498 次、路径图累计 760 次）' +
+    ' / 共享路径图整数枚举上限（累计 125 次） / 共享路径图精调上限（累计 72 次）';
+  assert.equal(quoteBudgetText(quality), expected);
+  assert.equal(quoteBudgetText({...quality, budgetReasons:[]}), expected);
+  assert.equal(quoteBudgetText({...quality, budgetExhausted:false}), '');
+  assert.equal(quoteBudgetText({budgetExhausted:true, budgetReasons:['SHARED_BRANCH_LIMIT']}), '共享分支评估上限');
+});
+
 test('Retry-After accepts whole seconds and defaults to a short cooldown', () => {
   assert.equal(retryAfterSeconds('60'), 60);
   assert.equal(retryAfterSeconds('003'), 3);

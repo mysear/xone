@@ -1,3 +1,4 @@
+use super::SearchStats;
 use crate::reserve_curve_bound::{self, Curve, Quantity};
 use num_bigint::BigUint;
 use num_traits::{One, ToPrimitive, Zero};
@@ -5,8 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use xone_domain::{Amount, Pool};
 use xone_routing::{evaluate_path, exact_out, Edge, Funds};
 
-pub(super) const BRANCH_EVALUATIONS: usize = 256;
-const LARGE_BRANCH_PARTS: usize = 32;
+pub const BRANCH_EVALUATIONS: usize = 256;
+pub const LARGE_BRANCH_PARTS: usize = 32;
 
 fn split_count(parts: usize, branches: usize) -> usize {
     (1..branches).fold(1usize, |count, i| count.saturating_mul(parts - i) / i)
@@ -63,7 +64,21 @@ pub(super) fn exhaustive_splits(
     Some(integer_splits(amount, parts, branches))
 }
 
-pub(super) fn ordered_grid(amount: &BigUint, branches: usize) -> Vec<Vec<BigUint>> {
+fn grid_parts(max_parts: usize, branches: usize, rows: usize, stats: &mut SearchStats) -> Option<usize> {
+    let parts = (branches..=max_parts)
+        .rev()
+        .find(|&parts| split_count(parts, branches) <= rows);
+    if max_parts >= branches && parts != Some(max_parts) {
+        stats.branch_truncated = true;
+    }
+    parts
+}
+
+pub(super) fn ordered_grid(
+    amount: &BigUint,
+    branches: usize,
+    stats: &mut SearchStats,
+) -> Vec<Vec<BigUint>> {
     if !(2..=crate::MAX_SPLITS).contains(&branches) {
         return Vec::new();
     }
@@ -74,10 +89,7 @@ pub(super) fn ordered_grid(amount: &BigUint, branches: usize) -> Vec<Vec<BigUint
     // One complete replay for the baseline, plus one per grid row. Each
     // replay executes the branches and the merged segment.
     let rows = BRANCH_EVALUATIONS / (branches + 1) - 1;
-    let Some(parts) = (branches..=max_parts)
-        .rev()
-        .find(|&parts| split_count(parts, branches) <= rows)
-    else {
+    let Some(parts) = grid_parts(max_parts, branches, rows, stats) else {
         return Vec::new();
     };
     integer_splits(amount, parts, branches)
@@ -127,18 +139,20 @@ pub(super) fn refine(
     branches: &[&[Edge]],
     state: &BTreeMap<String, Pool>,
     funds: Option<Funds<'_>>,
-    remaining: &mut usize,
+    stats: &mut SearchStats,
     can_continue: &impl Fn() -> bool,
 ) -> Option<Vec<BigUint>> {
     let count = branches.len();
     if !can_continue()
         || !(2..=crate::MAX_SPLITS).contains(&count)
         || original.len() != count
-        || *remaining / count < 2
+        || branches_share_pool(branches)
     {
         return None;
     }
-    if branches_share_pool(branches) {
+    let remaining = BRANCH_EVALUATIONS - stats.branch_evaluations;
+    if remaining / count < 2 {
+        stats.branch_truncated = true;
         return None;
     }
     let reverse = funds.is_some();
@@ -167,7 +181,7 @@ pub(super) fn refine(
             (!output.0.is_zero()).then_some(output.0)
         }
     };
-    let available = *remaining / count - 1;
+    let available = remaining / count - 1;
     let atom_parts = amount.to_usize().filter(|&n| {
         (count..=available + count - 1).contains(&n) && split_count(n, count) <= available
     });
@@ -204,23 +218,20 @@ pub(super) fn refine(
         }
         // For large amounts, give other fork/join sites a share of the
         // graph's evaluation budget as well.
-        let grid_budget = (*remaining / count)
+        let grid_budget = (remaining / count)
             .saturating_sub(proposals.len())
             .min(LARGE_BRANCH_PARTS);
         let max_parts = amount
             .to_usize()
             .unwrap_or(usize::MAX)
             .min(LARGE_BRANCH_PARTS);
-        if let Some(parts) = (count..=max_parts)
-            .rev()
-            .find(|&parts| split_count(parts, count) <= grid_budget)
-        {
+        if let Some(parts) = grid_parts(max_parts, count, grid_budget, stats) {
             proposals.extend(integer_splits(amount, parts, count));
         }
     }
 
-    let evaluate = |proposal: &[BigUint], remaining: &mut usize| {
-        *remaining -= count;
+    let evaluate = |proposal: &[BigUint], stats: &mut SearchStats| {
+        stats.branch_evaluations += count;
         branches
             .iter()
             .zip(&branch_states)
@@ -241,11 +252,12 @@ pub(super) fn refine(
         if !can_continue() {
             return None;
         }
-        if *remaining < count {
-            break;
-        }
         if seen.insert(proposal.clone()) {
-            if let Some(objective) = evaluate(&proposal, remaining) {
+            if BRANCH_EVALUATIONS - stats.branch_evaluations < count {
+                stats.branch_truncated = true;
+                break;
+            }
+            if let Some(objective) = evaluate(&proposal, stats) {
                 if best
                     .as_ref()
                     .is_none_or(|(_, old)| improves(&objective, old))
@@ -269,14 +281,15 @@ pub(super) fn refine(
                 if !can_continue() {
                     return None;
                 }
-                if *remaining < count {
-                    break 'neighbors;
-                }
                 let mut proposal = center.clone();
                 proposal[donor] -= &atom;
                 proposal[receiver] += &atom;
                 if seen.insert(proposal.clone()) {
-                    if let Some(candidate) = evaluate(&proposal, remaining) {
+                    if BRANCH_EVALUATIONS - stats.branch_evaluations < count {
+                        stats.branch_truncated = true;
+                        break 'neighbors;
+                    }
+                    if let Some(candidate) = evaluate(&proposal, stats) {
                         if improves(&candidate, &objective) {
                             (units, objective) = (proposal, candidate);
                         }
@@ -291,6 +304,22 @@ pub(super) fn refine(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn branch_grids_report_only_capacity_limited_resolution() {
+        let mut stats = SearchStats::default();
+        assert_eq!(grid_parts(12, 3, 55, &mut stats), Some(12));
+        assert!(!stats.branch_truncated);
+        assert_eq!(grid_parts(12, 3, 54, &mut stats), Some(11));
+        assert!(stats.branch_truncated);
+
+        let mut ordered = SearchStats::default();
+        let amount = BigUint::from(1000u32);
+        assert_eq!(ordered_grid(&amount, 2, &mut ordered).len(), 31);
+        assert!(!ordered.branch_truncated);
+        assert_eq!(ordered_grid(&amount, 3, &mut ordered).len(), 55);
+        assert!(ordered.branch_truncated);
+    }
 
     #[test]
     fn three_branch_integer_splits_are_positive_unique_and_exhaustive() {

@@ -388,7 +388,7 @@ async fn single_route_winner_keeps_a_distinct_shared_prefix_candidate() {
     assert_shared_v2_flow(false, false, true).await;
 }
 
-async fn assert_shared_v2_flow(dag: bool, atomic_split: bool, direct_wins: bool) {
+fn shared_v2_snapshot(dag: bool, atomic_split: bool, direct_wins: bool, scale: u128) -> Snapshot {
     let f = data();
     let mut snapshot = source(&f);
     let address = |i: u8| format!("0x{i:040x}");
@@ -412,7 +412,7 @@ async fn assert_shared_v2_flow(dag: bool, atomic_split: bool, direct_wins: bool)
             pool.pool_id = address(id);
             pool.token0 = address(from);
             pool.token1 = address(to);
-            pool.reserve0 = reserve.parse().unwrap();
+            pool.reserve0 = (reserve.parse::<u128>().unwrap() * scale).to_string().parse().unwrap();
             pool.reserve1 = pool.reserve0.clone();
             let data = &mut *pool;
             let swap = data.v2.as_mut().unwrap().swap.as_mut().unwrap();
@@ -423,6 +423,57 @@ async fn assert_shared_v2_flow(dag: bool, atomic_split: bool, direct_wins: bool)
         .collect();
     snapshot.reference.scope_hash = scope_hash(&snapshot.pools).unwrap();
     snapshot.reference.adapter_set_hash = hash(&[&template.adapter_version]).unwrap();
+    snapshot
+}
+
+#[tokio::test]
+async fn shared_dag_work_limits_survive_unified_quote_and_cache_in_both_modes() {
+    // Scaling all the reserves and amounts preserves the two useful routes
+    // but makes the integer refinement interval exceed 32 replay attempts.
+    let scale = 1_000_000_000_000u128;
+    let snapshot = shared_v2_snapshot(true, false, false, scale);
+    let mut config = config_with_cost("0");
+    config.config.routing.max_hops = 4;
+    let api = Api::new(config).unwrap();
+    api.replica.install_baseline(snapshot).unwrap();
+    let address = |i: u8| format!("0x{i:040x}");
+    for (url, kind, key, total) in [
+        ("/v1/quote", "EXACT_IN", "sellAmount", 130_005u128),
+        ("/v1/quote-exact-out", "EXACT_OUT", "buyAmount", 60_001),
+    ] {
+        let mut body = json!({
+            "chainKey":"evm:31337", "kind":kind, "sellToken":address(1), "buyToken":address(5),
+            "caller":address(20), "recipient":address(21), "slippageBps":50, "verification":"FAST"
+        });
+        body[key] = json!((total * scale).to_string());
+        if kind == "EXACT_OUT" {
+            body["maxSellAmount"] = json!((300_000 * scale).to_string());
+        }
+        let (status, quote) = call(&api, "POST", url, body.clone(), true).await;
+        assert_eq!(status, StatusCode::OK, "{quote}");
+        let quality = &quote["quality"];
+        let dag = &quality["sharedSearch"]["sharedDag"];
+        assert!(quality["sharedDag"]["candidateHash"].is_string());
+        assert!(dag["attempts"].as_u64().unwrap() > 0);
+        assert_eq!(dag["integerReplays"], 0);
+        assert_eq!(dag["integerTruncated"], false);
+        assert!(dag["refinementReplays"].as_u64().unwrap() >= 32);
+        assert_eq!(dag["refinementTruncated"], true, "{dag}");
+        assert_eq!(quality["budgetExhausted"], true);
+        assert_eq!(quality["sharedRefinementDeadlineHit"], false);
+        assert!(quality["budgetReasons"].as_array().unwrap()
+            .contains(&json!("SHARED_DAG_REFINEMENT_LIMIT")));
+        let (status, cached) = call(&api, "POST", "/v1/quotes", unified(body), true).await;
+        assert_eq!(status, StatusCode::OK, "{cached}");
+        assert_eq!(cached["quoteId"], quote["quoteId"]);
+        assert_eq!(cached["quality"]["sharedSearch"], quality["sharedSearch"]);
+        assert_eq!(cached["quality"]["budgetReasons"], quality["budgetReasons"]);
+    }
+}
+
+async fn assert_shared_v2_flow(dag: bool, atomic_split: bool, direct_wins: bool) {
+    let snapshot = shared_v2_snapshot(dag, atomic_split, direct_wins, 1);
+    let address = |i: u8| format!("0x{i:040x}");
     let mut config = config_with_cost("0");
     if dag {
         config.config.routing.max_hops = 4;
@@ -462,7 +513,11 @@ async fn assert_shared_v2_flow(dag: bool, atomic_split: bool, direct_wins: bool)
         }
         let (status, quote) = call(&api, "POST", url, body, true).await;
         assert_eq!(status, StatusCode::OK, "{quote}");
-        let flow = &quote["quality"][if dag { "sharedDag" } else { "sharedPrefix" }];
+        let field = if dag { "sharedDag" } else { "sharedPrefix" };
+        let flow = &quote["quality"][field];
+        let stats = &quote["quality"]["sharedSearch"][field];
+        assert!(stats["attempts"].as_u64().unwrap() > 0);
+        assert!(stats["branchEvaluations"].as_u64().unwrap() > 0);
         assert_eq!(
             flow["executionSupported"], false,
             "routes: {}",

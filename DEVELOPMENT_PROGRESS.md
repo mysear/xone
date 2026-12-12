@@ -1658,6 +1658,16 @@ Avalanche C-Chain 双地址 ExactOut 支持 LFJ v2.1 与 Uniswap V3 双向多跳
 
 本地 Geth 首次与编译回归并行时，回退检查前已过期。保留 60 秒有效期，单独重跑[刷新](integration/artifacts/local/quote-round176.VirIkr/solo-refresh/report.json)和[定价中断](integration/artifacts/local/quote-round176.VirIkr/solo-interrupted/report.json)，两种金额模式均通过。四份中断报价均披露预算截断并重算，回退后 16 次请求均拒绝并返回 `409 SNAPSHOT_REORGED`。独立复审、验收通过。未向公网广播，现场验收与主网覆盖记录不变。
 
+### 最佳兑换量第四十八轮（2026-12-13）
+
+按 §13.3、§23.9 补齐共享前缀、后缀和路径图的[预算披露](dex-router/README.md#核对共享-v2-路径图的拆单质量)。`quote-search-policy/194` 在单次搜索中累计分支评估、整数枚举及精调工作量，并在 `quality.sharedSearch` 汇总所有尝试，包括无解及去重的候选。实际裁剪与时间不足分别标记。大额订单不做小额整数枚举本身不算截断。前端提示对应阶段和累计次数。
+
+[联合验收](integration/tools/acceptance/joint_quote_window.py)按共享选案的外部收付、步骤资金来源、物理池依赖和执行费用核账，避免把中间代币计入最终到账或按落选方案的费用评分。共享选案不套用原有序路径网格的收益差。保留路径超过 16 条且仅发布摘要时明确标记无法核对边的成员资格。复审和验收补齐了已验证但未定价的备选行、策略摘要、执行清单与报价 ID 的校验。
+
+[Rust 集中回归](integration/artifacts/local/quote-round177.aYsKsz/arust177.log)13 组 287 项通过、7 项默认忽略。计划投影示例编译检查、[前端 71 项](integration/artifacts/local/quote-round177.aYsKsz/aui177.log)及[联合窗口 10 项](integration/artifacts/local/quote-round177.aYsKsz/cjoint177.log)通过。[多分叉](integration/artifacts/local/quote-round177.aYsKsz/dag/report.json)两种金额模式的 VERIFIED 报价各尝试两次，合计精调 64 次并披露 `SHARED_DAG_REFINEMENT_LIMIT`，费用后目标与上轮一致。[共享前缀](integration/artifacts/local/quote-round177.aYsKsz/prefix/report.json)分支评估分别为 140、148，未误报共享分支截断。
+
+[共享后缀](integration/artifacts/local/quote-round177.aYsKsz/suffix/report.json)双向分支评估分别为 148、152。三类共六份 VERIFIED 报价经独立逐跳复算，金额、余额、费用目标和策略摘要均一致，120 个篡改样本全部拒绝。[定价中断](integration/artifacts/local/quote-round177.aYsKsz/interrupted/report.json)四份报价均重新计算，各尝试三次、累计精调 96 次，同时披露精调上限与定价中断。四组共 32 次回退请求均返回 `409 SNAPSHOT_REORGED`。独立复审与验收通过。以上为本地原版合约和 Geth 回放，现场验收与主网覆盖记录不变。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

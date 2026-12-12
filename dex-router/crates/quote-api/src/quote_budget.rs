@@ -18,6 +18,10 @@ pub(super) fn publish(quality: &mut Value) {
     let cost = &quality["costRanking"];
     let reserves = &cost["preSignatureFeeReserves"];
     let verification = &quality["verifiedExecutionSearch"];
+    let shared = &quality["sharedSearch"];
+    let branch_limit = super::shared_candidates::FLOWS
+        .iter()
+        .any(|flow| shared[flow.quality_field()]["branchTruncated"] == true);
     let pricing_interrupted = positive(&cost["optimizer"]["interrupted_candidates"]);
     let allocation_deadline = allocation["refinementDeadlineHit"] == true;
     let traversal = search["traversalLimitHit"] == true
@@ -43,6 +47,9 @@ pub(super) fn publish(quality: &mut Value) {
         ),
         ("ALLOCATION_LIMIT", allocation_limit),
         ("ALLOCATION_DEADLINE", allocation_deadline),
+        ("SHARED_BRANCH_LIMIT", branch_limit),
+        ("SHARED_DAG_INTEGER_LIMIT", shared["sharedDag"]["integerTruncated"] == true),
+        ("SHARED_DAG_REFINEMENT_LIMIT", shared["sharedDag"]["refinementTruncated"] == true),
         (
             "OPTIONAL_EVIDENCE_DEADLINE",
             quality["optionalEvidenceDeadlineHit"] == true,
@@ -85,6 +92,9 @@ mod tests {
         let mut quality = json!({
             "candidateSearch": {"maxCandidates":1, "retainedPaths":1},
             "allocationSearch": {"evaluations":7, "maxEvaluations":7, "exhaustiveWithinGrid":false},
+            "sharedSearch":{"sharedDag":{"integerReplays":64,"refinementReplays":32,
+                "branchEvaluations":256,"integerTruncated":false,"refinementTruncated":false,
+                "branchTruncated":false}},
             "costRanking": {"simulationAttempts":2, "maxSimulationPlans":2, "simulationRetryable":true,
                 "optimizer":{"interrupted_candidates":0}, "costAdjustmentApplied":false},
             "traversalBudget":{"consumedSteps":4, "maxTouchedTicks":4, "budgetExhausted":false}

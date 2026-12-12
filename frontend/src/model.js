@@ -37,6 +37,9 @@ const budgetLabels = new Map([
   ['ALLOCATION_DEADLINE', '路线分配超时'],
   ['OPTIONAL_EVIDENCE_DEADLINE', '补充证据计算超时'],
   ['SHARED_REFINEMENT_DEADLINE', '共享路线优化超时'],
+  ['SHARED_BRANCH_LIMIT', '共享分支评估上限'],
+  ['SHARED_DAG_INTEGER_LIMIT', '共享路径图整数枚举上限'],
+  ['SHARED_DAG_REFINEMENT_LIMIT', '共享路径图精调上限'],
   ['SIMULATION_LIMIT', '成本模拟次数上限'],
   ['SIMULATION_DEADLINE', '成本模拟总时限'],
   ['SIMULATION_ATTEMPT_DEADLINE', '单次成本模拟超时'],
@@ -45,12 +48,33 @@ const budgetLabels = new Map([
   ['VERIFICATION_DEADLINE', '方案验证超时'],
 ]);
 
+const sharedLimits = new Map([
+  ['SHARED_BRANCH_LIMIT', ['branchTruncated', 'branchEvaluations']],
+  ['SHARED_DAG_INTEGER_LIMIT', ['integerTruncated', 'integerReplays']],
+  ['SHARED_DAG_REFINEMENT_LIMIT', ['refinementTruncated', 'refinementReplays']],
+]);
+
 export function quoteBudgetText(quality) {
   if (quality?.budgetExhausted !== true) return '';
   const search = quality.candidateSearch;
   const dropped = search?.candidateLimitDropped;
-  const label = code => code === 'CANDIDATE_LIMIT' && Number.isSafeInteger(dropped) && dropped > 0
-    ? `候选路线数量上限（截断 ${dropped} 条）` : budgetLabels.get(code) ?? code;
+  const shared = quality.sharedSearch;
+  const flows = [['sharedPrefix','前缀'], ['sharedSuffix','后缀'], ['sharedDag','路径图']];
+  const label = code => {
+    const name = budgetLabels.get(code) ?? code;
+    if (code === 'CANDIDATE_LIMIT' && Number.isSafeInteger(dropped) && dropped > 0)
+      return `${name}（截断 ${dropped} 条）`;
+    if (!sharedLimits.has(code)) return name;
+    const [flag, count] = sharedLimits.get(code);
+    const totals = [];
+    for (const [key, scope] of flows) {
+      const row = shared?.[key];
+      if (row?.[flag] !== true || !Number.isSafeInteger(row[count]) || row[count] < 0) continue;
+      const prefix = code === 'SHARED_BRANCH_LIMIT' ? scope : '';
+      totals.push(`${prefix}累计 ${row[count]} 次`);
+    }
+    return totals.length ? `${name}（${totals.join('、')}）` : name;
+  };
   const codes = Array.isArray(quality.budgetReasons)
     ? quality.budgetReasons.filter(code => typeof code === 'string' && code.trim()) : [];
   if (codes.length) return codes.map(label).join(' / ');
@@ -65,6 +89,10 @@ export function quoteBudgetText(quality) {
   if (search?.refinementDeadlineHit || allocation?.refinementDeadlineHit) reasons.push('搜索时间上限');
   if (search?.budgetExhausted && !reasons.length) reasons.push('候选搜索预算');
   if (allocation?.budgetExhausted && !allocation.refinementDeadlineHit) reasons.push('路线分配预算');
+  if (quality.sharedRefinementDeadlineHit) reasons.push(label('SHARED_REFINEMENT_DEADLINE'));
+  for (const [code, [flag]] of sharedLimits) {
+    if (flows.some(([key]) => shared?.[key]?.[flag] === true)) reasons.push(label(code));
+  }
   if (quality.costRanking?.simulationBudgetExhausted) reasons.push('成本模拟预算');
   return reasons.join(' / ') || '计算预算';
 }

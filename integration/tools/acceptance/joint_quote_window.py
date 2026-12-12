@@ -126,7 +126,8 @@ def scope_binding(quote):
         costs = quote["costs"]
         scope["executionFeeScope"] = {"scope": ranking["scope"], "authority": ranking["authority"],
             "chainFeeCompleteness": costs["chainFeeCompleteness"],
-            "objective": ranking["optimizer"]["objective"], "token": costs["rankingObjective"]["token"]}
+            "objective": (ranking["objective"] if "executionSelectionHash" in quote
+                          else ranking["optimizer"]["objective"]), "token": costs["rankingObjective"]["token"]}
     return scope
 
 
@@ -186,6 +187,212 @@ def fetch_quote(base, token, quote, timeout):
         return response.code, value
 
 
+def audit_shared_search(quote):
+    """Counters are cumulative over all tried bases, including unsuccessful candidates."""
+    quality, limits = quote["quality"], quote["searchPolicyLimits"]
+    version = limits["policyVersion"]
+    strategies = {"EXACT_IN": "FORWARD_TOKEN_BEAM_V36", "EXACT_OUT": "REVERSE_TOKEN_BEAM_V61"}
+    require(version in ("quote-search-policy/192", "quote-search-policy/193", "quote-search-policy/194")
+            and quality["candidateSearch"]["strategy"] == strategies[quote["kind"]]
+            and quote["searchPolicyHash"] == digest(dict(version=version, limits=limits,
+                economicPolicyHash=quote["economicPolicyHash"], exactInStrategy=strategies["EXACT_IN"],
+                exactOutStrategy=strategies["EXACT_OUT"])), "invalid shared search policy commitment")
+    if version != "quote-search-policy/194":
+        require("sharedV2BranchSearch" not in limits and "sharedSearch" not in quality,
+                "legacy quote mixes different shared search policies")
+        return None
+    require(limits["sharedV2BranchSearch"] == {"maxEvaluations": 256, "largeBranchParts": 32}
+            and limits["sharedV2DagIntegerSearch"] == {"maxOrderAtoms": 32, "maxReplays": 64}
+            and limits["sharedV2DagRefinement"] == {"maxReplays": 32, "policy": "ROUND_ROBIN_ADAPTIVE_INTEGER_TRANSFERS"},
+            "wrong shared search limits")
+    rows, reasons = quality["sharedSearch"], quality["budgetReasons"]
+    require(set(rows) == {"sharedPrefix", "sharedSuffix", "sharedDag"}
+            and isinstance(reasons, list) and all(isinstance(code, str) for code in reasons)
+            and len(reasons) == len(set(reasons)) and quality["budgetExhausted"] is bool(reasons)
+            and quality["sharedRefinementDeadlineHit"] is ("SHARED_REFINEMENT_DEADLINE" in reasons),
+            "inconsistent shared search budget disclosure")
+    amount = atoms(quote["buyAmount" if quote["kind"] == "EXACT_OUT" else "sellAmount"])
+    for kind, row in rows.items():
+        attempts = integer(row["attempts"])
+        candidates = int(isinstance(quality.get(kind), dict)) + sum(
+            entry["flow"] == kind for entry in quality.get("sharedExecutionCandidates", []))
+        require(candidates <= attempts, "more shared candidates than searched bases")
+        for stage, field, cap in (("branch", "branchEvaluations", 256),
+                                  ("integer", "integerReplays", 64),
+                                  ("refinement", "refinementReplays", 32)):
+            eligible = stage == "branch" or (kind == "sharedDag" and (stage != "integer" or amount <= 32))
+            count = integer(row[field], 0, attempts * cap if eligible else 0)
+            hit = row[stage + "Truncated"]
+            require(type(hit) is bool and (not hit or count >= (cap if stage == "refinement" else 1)),
+                    "invalid shared truncation flag")
+    for flag, code in (("branchTruncated", "SHARED_BRANCH_LIMIT"),
+                       ("integerTruncated", "SHARED_DAG_INTEGER_LIMIT"),
+                       ("refinementTruncated", "SHARED_DAG_REFINEMENT_LIMIT")):
+        require(any(row[flag] for row in rows.values()) == (code in reasons),
+                "shared search reason disagrees with counters")
+    return rows
+
+
+def shared_settlement(request, steps, paths, kind):
+    """Settle only external flows. Intermediate outputs fund later steps, not the recipient."""
+    sell, buy = request["sellToken"], request["buyToken"]
+    admitted = set()
+    for path in paths or []:
+        source = sell
+        for edge in path:
+            admitted.add((source, canonical(edge)))
+            source = edge["to"]
+        require(source == buy, "retained path has wrong destination")
+    producers, last_pool, balances = {}, {}, {}
+    for i, step in enumerate(steps):
+        origins, prior = step["inputFromSteps"], step["poolStateFromSteps"]
+        for dependencies in (origins, prior):
+            require(isinstance(dependencies, list) and all(type(n) is int and 0 <= n < i for n in dependencies),
+                    "invalid shared step dependency")
+        source = steps[origins[0]]["edges"][-1]["to"] if origins else sell
+        require(source != buy and origins == producers.get(source, []), "wrong shared input sources")
+        edges = step["edges"]
+        require(isinstance(edges, list) and edges and (kind != "SHARED_DAG" or len(edges) == 1),
+                "invalid shared step path")
+        deps, token = set(), source
+        for edge in edges:
+            require(token != buy and edge["to"] != sell and edge["to"] != token
+                    and (paths is None or (token, canonical(edge)) in admitted),
+                    "shared step outside retained edge scope")
+            pool = edge["pool_id"]
+            if pool in last_pool:
+                deps.add(last_pool[pool])
+            last_pool[pool] = i
+            token = edge["to"]
+        require(prior == sorted(deps), "wrong shared pool state dependency")
+        debit, credit = atoms(step["amountIn"]), atoms(step["amountOut"])
+        balances[source] = balances.get(source, 0) - debit
+        require(debit > 0 and credit > 0 and (source == sell or balances[source] >= 0),
+                "unfunded shared step")
+        balances[token] = balances.get(token, 0) + credit
+        producers.setdefault(token, []).append(i)
+    spent, gross = -balances.pop(sell), balances.pop(buy)
+    require(not any(balances.values()), "unsettled shared intermediate tokens")
+    return spent, gross
+
+
+def audit_shared_binding(request, quote):
+    """Reconstruct the execution manifest and its quote ID from the winning steps."""
+    binding, views, steps = quote["executionBinding"], {}, []
+    for i, route in enumerate(quote["routes"]):
+        for j, edge in enumerate(route["edges"]):
+            require(len(steps) < len(binding["steps"]), "missing bound shared hop")
+            adapter = binding["steps"][len(steps)]["adapterVersion"]
+            require(isinstance(adapter, str) and adapter, "missing shared adapter")
+            key = edge["protocol"] + "@" + adapter
+            views[key] = quote["protocolViewIds"][key]
+            steps.append(dict(routeIndex=i, hopIndex=j, poolId=edge["pool_id"], protocol=edge["protocol"],
+                              adapterVersion=adapter, protocolViewId=views[key]))
+    expected = {k: request[k] for k in ("chainKey", "caller", "recipient", "sellToken", "buyToken")}
+    expected.update({k: quote[k] for k in ("planHash", "requestHash", "quoteViewId", "consumedIn",
+                                            "grossBuyAmount", "minBuyAmount", "refund", "executionSelectionHash")})
+    expected.update(version="xone-execution-binding/1", mode=quote["kind"], expiresAtMs=quote["validity"]["expiresAtMs"],
+                    maxSellAmount=quote.get("maxSellAmount"), steps=steps,
+                    touchedPoolIds=list(dict.fromkeys(step["poolId"] for step in steps)),
+                    allowedProtocols=list(dict.fromkeys(step["protocol"] for step in steps)),
+                    routesHash=digest(quote["routes"]), costsHash=digest(quote["costs"]))
+    require(quote["protocolViewIds"] == views and canonical(binding) == canonical(expected)
+            and quote["executionBindingHash"] == digest(expected) and quote["refund"] == "0",
+            "invalid shared execution binding")
+    plan = quote["planHash"]
+    choice = quote["quality"]["costRanking"]["executionSelection"]
+    identity = dict(plan_hash=plan, request_hash=quote["requestHash"], expires=expected["expiresAtMs"],
+                    execution_binding_hash=quote["executionBindingHash"], execution_selection_hash=choice["selectionHash"])
+    basis = quote["quality"].get("orderedExecution") or quote["quality"]["sharedBasis"]
+    exact_out = quote["kind"] == "EXACT_OUT"
+    require(basis["planHash"] == plan, "invalid shared quote basis")
+    if exact_out or "routeSettlements" in basis or "routeSettlementHash" in basis:
+        tag = "exact-out-route-settlement/v1" if exact_out else "exact-in-route-settlement/v1"
+        identity["route_settlement_hash"] = digest([tag, plan, basis["routeSettlements"]])
+        require(identity["route_settlement_hash"] == basis["routeSettlementHash"], "invalid basis settlements")
+    verification = quote["verification"]
+    if verification["level"] == "VERIFIED":
+        require(verification["executionSelectionHash"] == choice["selectionHash"] and verification["planHash"] == plan
+                and verification["executionContextBlockHash"] == choice["executionBlockHash"],
+                "verification does not cover shared execution")
+        identity.update(verified_execution_block_hash=verification["executionContextBlockHash"],
+                        verified_evm_evidence_id=verification["evidenceId"])
+    require(quote["quoteId"] == ("xo-" if exact_out else "") + digest(identity), "invalid shared quote ID")
+
+
+def shared_selection(request, quote, spent, gross):
+    quality, costs = quote["quality"], quote["costs"]
+    ranking = quality["costRanking"]
+    choice = ranking["executionSelection"]
+    kind = choice["kind"]
+    field, version = {"SHARED_PREFIX": ("sharedPrefix", "prefix/3"),
+                      "SHARED_SUFFIX": ("sharedSuffix", "suffix/3"),
+                      "SHARED_DAG": ("sharedDag", "dag/6")}[kind]
+    if kind == "SHARED_DAG" and quote["searchPolicyLimits"]["policyVersion"] == "quote-search-policy/192":
+        version = "dag/5"
+    steps, plan, selection = quote["routes"], quote["planHash"], quote["executionSelectionHash"]
+    require(kind == quote["routeKind"] and choice["steps"] == steps and choice["basisPlanHash"] == plan
+            and choice["selectionHash"] == costs["executionSelectionHash"] == selection
+            and selection == digest({k: v for k, v in choice.items() if k != "selectionHash"}),
+            "detached shared execution selection")
+    evidence = [quality[field]] + [row for row in quality.get("sharedExecutionCandidates", [])
+                                    if row["flow"] == field]
+    candidate, = [row for row in evidence if row["candidateHash"] == choice["candidateHash"]]
+    basis = choice["sharedBasisPlanHash"]
+    # Unpriced alternates are not preflighted during fee comparison. In
+    # that case require the independent verification bound below instead.
+    verified_alternate = (candidate is not quality[field] and candidate["executionSupported"] is None
+                          and choice["scope"] == "GROSS_AMOUNTS" and quote["verification"]["level"] == "VERIFIED"
+                          and quote["verification"]["success"] is True)
+    require((candidate["executionSupported"] is True or verified_alternate) and candidate["basisPlanHash"] == basis
+            and candidate["candidate"] == dict(steps=steps, sellAmount=choice["input"], buyAmount=choice["output"])
+            and choice["candidateHash"] == digest(["xone-shared-v2-" + version, basis, candidate["candidate"]]),
+            "invalid shared candidate commitment")
+    paths = quality.get("retainedAllocationPaths")
+    # The Router publishes the complete ordered edge list only for small graphs.
+    if paths is None:
+        integer(quality["retainedAllocationScope"]["pathCount"], 17, 256)
+        retained_path_binding([step["edges"] for step in steps])
+    require(shared_settlement(request, steps, paths, kind) == (spent, gross)
+            and choice["input"] == quote["consumedIn"] == str(spent) and choice["output"] == str(gross)
+            and choice["minBuyAmount"] == quote["minBuyAmount"] and atoms(quote["minBuyAmount"]) <= gross
+            and choice["maxSellAmount"] == quote.get("maxSellAmount", str(spent))
+            and spent <= atoms(choice["maxSellAmount"]) <= atoms(request.get("maxSellAmount", str(spent))),
+            "shared amounts or limits do not reconcile")
+    audit_shared_binding(request, quote)
+    exact_out = quote["kind"] == "EXACT_OUT"
+    amount = spent if exact_out else gross
+    priced = choice["scope"] != "GROSS_AMOUNTS"
+    require(ranking["costAdjustmentApplied"] is priced and costs["quoteRankingApplied"] is priced,
+            "shared cost policy mismatch")
+    if not priced:
+        require(choice["objectiveAtoms"] == str(amount) and "feeAtoms" not in choice,
+                "gross shared objective mismatch")
+        return None
+    fee = atoms(choice["feeAtoms"])
+    selected = str(amount + fee if exact_out else amount - fee)
+    objective = "MINIMUM_INPUT_PLUS_CANDIDATE_COST" if exact_out else "MAXIMUM_OUTPUT_MINUS_CANDIDATE_COST"
+    disclosed, adjusted = costs["rankingObjective"], quote["feeAdjustedAmount"]
+    source = costs["sourceEvidence"]
+    require(choice["scope"] in ("LOCAL_EVM_EXECUTION_FEES", "LOCAL_EVM_SHARED_EXECUTION_FEES")
+            and ranking["objective"] == objective
+            and choice["priceBookHash"] == ranking["priceBookHash"]
+            and choice["publicationRevision"] == ranking["publicationRevision"]
+            and all(source[k] == choice[k] for k in ("candidateHash", "bindingHash", "sharedBasisPlanHash",
+                                                      "priceBookHash", "publicationRevision"))
+            and source["snapshotRef"] == quote["snapshotRef"] and source["planHash"] == plan
+            and costs["gasNative"] == choice["executionFeeNative"]
+            and costs["payerNetNativeDebit"] == choice["payerNetNativeDebit"]
+            and costs["bindingHash"] == choice["bindingHash"] and adjusted["rankingApplied"] is True
+            and adjusted["baseAtoms"] == str(amount)
+            and adjusted["token"] == disclosed["token"] == request["sellToken" if exact_out else "buyToken"]
+            and adjusted["chainFeeCompleteness"] == disclosed["chainFeeCompleteness"] == costs["chainFeeCompleteness"]
+            and adjusted["feeAtoms"] == disclosed["feeAtoms"] == str(fee)
+            and adjusted["signedAmountAtoms"] == disclosed["signedAmountAtoms"] == choice["objectiveAtoms"] == selected,
+            "shared execution fee does not reconcile with the selected objective")
+    return selected
+
+
 def quote_quality(request, quote, rule, observed_ms):
     exact_out = request.get("kind") == "EXACT_OUT"
     expected_kind = "EXACT_OUT" if exact_out else "EXACT_IN"
@@ -215,28 +422,46 @@ def quote_quality(request, quote, rule, observed_ms):
     gross = atoms(quote["grossBuyAmount"])
     routes = quote["routes"]
     require(isinstance(routes, list) and routes, "missing routes")
-    require(sum(atoms(route["amount_out"]) for route in routes) == gross, "route outputs do not add up")
+    ranking = quality.get("costRanking", {})
+    shared = (quote.get("executionSelectionHash") is not None or quote.get("routeKind") is not None
+              or ranking.get("executionSelection") is not None)
+    search = None
+    limits = quote.get("searchPolicyLimits", {})
+    if (shared or "sharedSearch" in quality or (not quote.get("estimateOnly")
+            and ("sharedV2BranchSearch" in limits or limits.get("policyVersion") == "quote-search-policy/194"))):
+        search = audit_shared_search(quote)
+    if not shared:
+        require(sum(atoms(route["amount_out"]) for route in routes) == gross, "route outputs do not add up")
     if exact_out:
         spent = atoms(quote["requiredSellAmount"])
         target = atoms(request["buyAmount"])
         maximum = atoms(request["maxSellAmount"])
         require(atoms(quote["buyAmount"]) == target and gross >= target, "output target not met")
-        require(sum(atoms(route.get("target_output", route["amount_out"])) for route in routes) == target,
-                "route targets do not add up")
+        if shared:
+            require(gross == target and quote["inputBudget"] == str(maximum)
+                    and quote["outputSurplus"] == "0" and not quote["intermediateSurplus"],
+                    "shared exact output target mismatch")
+        else:
+            require(sum(atoms(route.get("target_output", route["amount_out"])) for route in routes) == target,
+                    "route targets do not add up")
         require(spent + atoms(quote["unusedInputBudget"]) == maximum, "input budget does not balance")
     else:
         spent = atoms(quote["consumedIn"])
         request_input = atoms(request["sellAmount"])
         require(atoms(quote["sellAmount"]) == request_input == spent + atoms(quote["refund"]),
                 "input amount does not balance")
-    require(sum(atoms(route["amount_in"]) for route in routes) == spent, "route inputs do not add up")
-    ranking = quality.get("costRanking", {})
+    if not shared:
+        require(sum(atoms(route["amount_in"]) for route in routes) == spent, "route inputs do not add up")
     priced = ranking.get("costAdjustmentApplied") is True
     baseline = quality.get("singleRouteBaseline")
     improvement = None
     baseline_basis = None
     fee_objective = None
-    if baseline and not priced:
+    if shared:
+        # The ordinary optimizer and its single-route baseline describe the
+        # ordered basis, not the independently selected shared transaction.
+        fee_objective = shared_selection(request, quote, spent, gross)
+    elif baseline and not priced:
         required = atoms(baseline["requiredSellAmount"])
         delivered = atoms(baseline["grossBuyAmount"])
         if exact_out:
@@ -270,7 +495,7 @@ def quote_quality(request, quote, rule, observed_ms):
     net = quote.get("netSellAmountEstimate" if exact_out else "netBuyAmountEstimate")
     scope = scope_binding(quote)
     allocation_on_grid = False
-    if scope is not None:
+    if scope is not None and not shared:
         parts = scope["retainedAllocationScope"]["gridParts"]
         total = target if exact_out else request_input
         boundaries = {total * index // parts for index in range(1, parts + 1)}
@@ -287,7 +512,7 @@ def quote_quality(request, quote, rule, observed_ms):
                 == scope["retainedAllocationScope"]["pathOrderSha256"]
                 and len(retained_paths) == scope["retainedAllocationScope"]["pathCount"],
                 "quote retained paths do not match the allocation scope")
-        if "retainedAllocationV2PoolStateSha256" in scope:
+        if "retainedAllocationV2PoolStateSha256" in scope and not shared:
             admitted = {canonical(path) for path in retained_paths}
             selected = [canonical((route if exact_out else route["path"])["edges"]) for route in routes]
             require(len(admitted) == len(retained_paths) and len(set(selected)) == len(selected)
@@ -302,13 +527,16 @@ def quote_quality(request, quote, rule, observed_ms):
             "scopeBinding": scope, "scopeSha256": None if scope is None else digest(scope),
             "retainedAllocationPaths": retained_paths,
             "allocationOnGrid": allocation_on_grid,
+            "sharedSearch": search, "sharedRouteKind": quote.get("routeKind"),
+            "sharedRetainedEdgeMembership": (None if not shared else
+                "CHECKED" if retained_paths is not None else "UNAVAILABLE_PATHS_NOT_PUBLISHED"),
             "budgetExhausted": quality["budgetExhausted"],
             "singleRouteBaselineBasis": baseline_basis,
             "singleRouteImprovementAtoms": None if improvement is None else str(improvement)}
 
 
 def oracle_gap(case, sample):
-    if sample["scopeBinding"] is None:
+    if sample["scopeBinding"] is None or sample.get("sharedRouteKind"):
         return None
     anchor = sample["snapshotRef"]
     hits = [oracle for oracle in case.get("oracles", [])
