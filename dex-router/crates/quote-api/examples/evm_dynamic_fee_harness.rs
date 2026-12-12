@@ -379,6 +379,9 @@ async fn main() {
     if use_split_bank {
         config.config.routing.max_splits = 2;
         config.config.routing.split_parts = 2;
+        if let Ok(limit) = std::env::var("XONE_ALLOCATION_EVALUATIONS") {
+            config.config.routing.max_allocation_evaluations = Some(limit.parse().unwrap());
+        }
         config.config.api.quote_timeout_ms = 60000;
     }
     if dag.is_some() {

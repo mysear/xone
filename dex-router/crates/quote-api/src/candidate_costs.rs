@@ -2039,11 +2039,16 @@ async fn compare_shared(
 }
 
 fn valuation_matches(ranking: &Value, economics: &Value) -> bool {
-    ranking["priceBookHash"].is_string()
-        && ranking["priceBookHash"] == economics["priceBookHash"]
-        && ranking["publicationRevision"]
-            .as_u64()
-            .is_some_and(|revision| economics["publicationRevision"].as_u64() == Some(revision))
+    let Ok(Some((book, revision))) = super::transaction_economics::quoted_price_identity(ranking) else {
+        return false;
+    };
+    // Legacy transaction economics omit revision zero. The ranking always
+    // pins the revision explicitly, and an explicit null is never a revision.
+    economics["priceBookHash"] == book
+        && match economics.get("publicationRevision") {
+            None => revision == 0,
+            Some(value) => value.as_u64() == Some(revision),
+        }
 }
 
 pub(super) fn recheck_ordered_fee(quote: &Value, replay: &Value, context: &Context) -> Result<()> {
@@ -3274,6 +3279,41 @@ mod tests {
             "quoteViewId":"view","snapshotRef":{"block":"source"},
             "costs":crate::cost_fallback::costs(&"7".parse().unwrap())});
         (context, ranking, quote)
+    }
+
+    #[test]
+    fn legacy_economics_require_the_same_book_and_an_explicit_zero_rank_revision() {
+        let legacy = json!({"priceBookHash":"prices"});
+        let zero = json!({"priceBookHash":"prices","publicationRevision":0});
+        assert!(valuation_matches(&zero, &legacy));
+        assert!(valuation_matches(&zero, &zero));
+        assert!(!valuation_matches(&legacy, &legacy));
+        assert!(!valuation_matches(&zero, &json!({"priceBookHash":"other"})));
+        for revision in [Value::Null, json!("0"), json!(false), json!(-1), json!(1)] {
+            let other = json!({"priceBookHash":"prices","publicationRevision":revision});
+            assert!(!valuation_matches(&zero, &other));
+            assert!(!valuation_matches(&other, &legacy));
+        }
+    }
+
+    #[test]
+    fn legacy_evm_fees_bind_both_disclosure_and_verified_replay() {
+        for exact_out in [false, true] {
+            let (context, mut ranking, mut quote) = disclosure_record(exact_out, "4");
+            ranking["scope"] = "LOCAL_EVM_TRANSACTION_EXECUTION_FEES_ONLY".into();
+            ranking["priceBookHash"] = "prices".into();
+            ranking["publicationRevision"] = 0.into();
+            ranking["selectedExecution"]["costs"]["transactionEconomics"]["priceBookHash"] = "prices".into();
+            ranking["candidateExecutions"]["plan"] = ranking["selectedExecution"].clone();
+            let input = "12".parse().unwrap();
+            let output = "10".parse().unwrap();
+            disclose(&mut quote, &ranking, &context, "plan", &input, &output).unwrap();
+            assert_eq!(quote["costs"]["sourceEvidence"]["publicationRevision"], 0);
+            quote["consumedIn"] = json!(input);
+            quote["grossBuyAmount"] = json!(output);
+            quote["quality"] = json!({"costRanking": ranking});
+            recheck_ordered_fee(&quote, &ranking["selectedExecution"], &context).unwrap();
+        }
     }
 
     #[test]

@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Normal per-candidate local worker ranking with independent original execution."""
 import copy
+from decimal import Decimal, localcontext
 from fractions import Fraction
 import json
+from math import ceil, floor
 import os
 from pathlib import Path
 import signal
@@ -19,9 +21,10 @@ from native_valuation_vectors import sign
 def assert_objective_bound(quote, request, pools, exact):
     sell, buy = request['sellToken'], request['buyToken']
 
-    def rates(token, visited, rate):
+    # Compose each path's unrounded V2 exchange as r*x/(1+c*x).
+    def curves(token, visited, rate, curvature):
         if token == buy:
-            yield rate
+            yield rate, curvature
             return
         if len(visited) == 4:
             return
@@ -33,24 +36,67 @@ def assert_objective_bound(quote, request, pools, exact):
             else:
                 continue
             if target not in visited:
-                yield from rates(target, visited | {target},
-                                 rate * Fraction(997 * int(credit), 1000 * int(debit)))
+                require(pool['token_behavior'] == 'standard' and
+                        (pool['fee_numerator'], pool['fee_denominator']) == (3, 1000),
+                        'Bound test requires standard V2 transfers and fees')
+                factor = Fraction(997, 1000 * int(debit))
+                yield from curves(target, visited | {target}, rate * factor * int(credit),
+                                  curvature + rate * factor)
 
-    path_rates = list(rates(sell, {sell}, Fraction(1)))
-    require(len(path_rates) == 2, 'Bound test graph changed')
-    best = max(path_rates)
+    paths = sorted(curves(sell, {sell}, Fraction(1), Fraction(0)))
+    require(len(paths) == 2, 'Bound test graph changed')
+    (other, _), (rate, curvature) = paths
+    amount = int(request['buyAmount' if exact else 'sellAmount'])
+    # In this corpus the faster path dominates even at the full fill. Solve
+    # the marginal price directly, independently of the router's binary search.
+    fill = amount / (rate - curvature * amount) if exact else amount
+    parts = 1 << 20
+    lower = floor(parts / (1 + curvature * fill) ** 2)
+    require(0 < lower < parts and rate * lower / parts > other,
+            'Second path contributes to the marginal-price envelope')
+
+    # The tangent with slope s has intercept r/c*(1-sqrt(s/r))^2.
+    # Evaluate both adjacent prices at high precision before rounding to atoms.
+    with localcontext() as context:
+        context.prec = 96
+        capacity = rate / curvature
+        bounds = []
+        for index in (lower, lower + 1):
+            fraction = Decimal(index) / parts
+            slope = fraction * rate.numerator / rate.denominator
+            intercept = (Decimal(capacity.numerator) / capacity.denominator
+                         * (1 - fraction.sqrt()) ** 2)
+            bounds.append((amount - intercept) / slope if exact else slope * amount + intercept)
+        limit = ceil(max(bounds)) if exact else floor(min(bounds))
     if exact:
-        target = int(quote['buyAmount']) / best
-        limit = -(-target.numerator // target.denominator)
         gap = int(quote['requiredSellAmount']) - limit
     else:
-        limit = int(int(quote['sellAmount']) * best)
         gap = limit - int(quote['grossBuyAmount'])
     require(gap >= 0 and quote['quality']['objectiveBound'] == dict(
         scope='RETAINED_STANDARD_V2_PATHS_AT_SNAPSHOT',
         objective='REQUIRED_INPUT_LOWER_BOUND' if exact else 'GROSS_OUTPUT_UPPER_BOUND',
-        candidatePaths=len(path_rates), limitAtoms=str(limit), gapAtoms=str(gap),
-    ), 'Quote bound differs from independent rational enumeration')
+        candidatePaths=len(paths), limitAtoms=str(limit), gapAtoms=str(gap),
+    ), 'Quote bound differs from independent V2 curve envelope')
+
+
+def check_fee(execution, book, request, side, mode):
+    economics = execution['costs']['transactionEconomics']
+    price = next((p['observation'] for p in book['prices']
+                  if p['observation']['token'] == request[side + 'Token']), None)
+    if price is None:
+        reason = 'AUTHORIZED_TOKEN_PRICE_UNAVAILABLE'
+    elif mode in ('stale', 'future'):
+        reason = 'NATIVE_VALUATION_TIME'
+    else:
+        debit = int(execution['costs']['payerNetNativeDebit'])
+        fee = ceil(Fraction(debit * int(price['token_atoms']), int(price['native_atoms'])))
+        if fee < 2**256:
+            require(economics[side + 'TokenFee'] == str(fee), f'{side} fee conversion differs')
+            return fee
+        reason = 'AMOUNT_OVERFLOW'
+    require(economics.get(side + 'TokenFee') is None and economics[side + 'UnavailableReason'] == reason,
+            f'{side} price availability changed')
+    return None
 
 
 def run(binary, output, corpus, *, exact=False, mode='priced', limit=16, legacy=False):
@@ -84,8 +130,28 @@ def run(binary, output, corpus, *, exact=False, mode='priced', limit=16, legacy=
             assert_objective_bound(q, request, source['pools'], exact)
             require(ranking['selectedPlanHash']==q['planHash'] and ranking['scope']=='LOCAL_EVM_TRANSACTION_EXECUTION_FEES_ONLY' and ranking['productionVerified'] is False and ranking['completeQuoteCostRanking'] is False,'Candidate scope overclaimed')
             require(q['verification']['level']=='INDICATIVE' and q['verification']['success'] is False and q['netSellAmountEstimate' if exact else 'netBuyAmountEstimate'] is None,'Local cost promoted production/full net')
-            require(optimizer['evaluated_candidates']==2 and ranking['simulationAttempts']==min(limit,2) and len(ranking['candidateExecutions'])==min(limit,2),'Candidate set/plan budget changed')
-            applied=limit>=2 and mode in ['priced','underflow']
+            # An interrupted plan is neither scored nor admitted as unpriced.
+            evaluated = min(limit, 2)
+            # The low sell-side fee leaves the two-hop input strictly below
+            # even the zero-fee direct route. Prove that pruning independently.
+            dominated = int(exact and mode in ('missing-buy', 'underflow', 'overflow'))
+            if dominated:
+                direct, = (p for p in source['pools']
+                           if {p['token0'], p['token1']} == {request['sellToken'], request['buyToken']})
+                reserves = {direct['token'+i]: int(direct['reserve'+i]) for i in ('0','1')}
+                target = int(request['buyAmount'])
+                minimum = (1000 * reserves[request['sellToken']] * target
+                           // (997 * (reserves[request['buyToken']] - target)) + 1)
+                require(len(q['routes'][0]['edges']) == 2 and
+                        int(optimizer['signed_objective_token_units']) < minimum,
+                        'Direct route was pruned without a strict zero-fee bound')
+            require(optimizer['evaluated_candidates'] == evaluated
+                    and optimizer['interrupted_candidates'] == 2 - evaluated
+                    and optimizer.get('zero_fee_dominated_candidates', 0) == dominated
+                    and ranking['simulationAttempts'] == evaluated - dominated
+                    and len(ranking['candidateExecutions']) == evaluated - dominated,
+                    'Candidate set/plan budget changed')
+            applied=mode in ['priced','underflow']
             if exact and mode in ['missing-buy','overflow']:applied=True
             require(ranking['costAdjustmentApplied']==applied,'Incomplete coverage did not uniformly fall back')
             require(ranking['simulationBudgetExhausted']==(limit<2),'Simulation truncation not disclosed')
@@ -100,19 +166,18 @@ def run(binary, output, corpus, *, exact=False, mode='priced', limit=16, legacy=
                 source=costs['sourceEvidence']
                 require(source['planHash']==q['planHash'] and source['bindingHash']==selected['bindingHash'] and source['bundleHash']==selected['bundleHash'] and source['workerHash']==selected['workerHash'] and source['quoteViewId']==q['quoteViewId'] and source['snapshotRef']==q['snapshotRef'] and source['productionVerified'] is False,'Selected quote provenance detached')
                 require(costs['quoteRankingApplied']==applied and costs['totalNativeEstimate'] is None and costs['netBuyAmountEstimate'] is None and costs['netSellAmountEstimate'] is None and costs['deductedFromQuoteOutput'] is False,'Partial fee estimate promoted complete or deducted twice')
-                valued=any(isinstance(costs['transactionEconomics'].get(side+'TokenFee'),str) for side in ['buy','sell'])
+                valued = isinstance(costs['transactionEconomics'].get('sellTokenFee' if exact else 'buyTokenFee'), str)
+                require(valued == applied, 'Fee availability changed for the ranking token')
                 require(costs['tokenValuationStatus']==('CONFIGURED_ORACLE_AUTHORIZED_WITH_PER_SIDE_AVAILABILITY' if valued else 'UNAVAILABLE'),'Per-side price availability changed')
             records=[];scored=[]
             for h,execution in ranking['candidateExecutions'].items():
                 require(execution['verification']['success'] is True,'Candidate execution mismatch')
-                economics=execution['costs']['transactionEconomics'];outcome=execution['outcome'];side='sell' if exact else 'buy'
-                price=next((p for p in book['prices'] if p['observation']['token']==(request['sellToken'] if exact else request['buyToken'])),None)
-                if price is not None and mode not in ['stale','future']:
-                    o=price['observation'];fee=(int(execution['costs']['payerNetNativeDebit'])*int(o['token_atoms'])+int(o['native_atoms'])-1)//int(o['native_atoms'])
-                    if fee<2**256:
-                        require(economics[side+'TokenFee']==str(fee),'Native conversion differs from independent integer arithmetic')
-                        score=int(outcome['actual_input_consumed'])+fee if exact else int(outcome['actual_buy_amount'])-fee
-                        scored.append((score,h,fee))
+                fees = {side: check_fee(execution, book, request, side, mode) for side in ('buy', 'sell')}
+                fee = fees['sell' if exact else 'buy']
+                if fee is not None:
+                    outcome = execution['outcome']
+                    score=int(outcome['actual_input_consumed'])+fee if exact else int(outcome['actual_buy_amount'])-fee
+                    scored.append((score,h,fee))
                 # ABI tail deadline must be the final quote deadline, never renewed.
                 calldata=execution['transaction']['data'];words=[calldata[10+i:10+i+64] for i in range(0,len(calldata)-10,64)]
                 require(int(words[4],16)==q['validity']['expiresAtMs']//1000,'Candidate/final deadline detached')
@@ -128,12 +193,25 @@ def run(binary, output, corpus, *, exact=False, mode='priced', limit=16, legacy=
                     'chainFeeCompleteness': 'LOCAL_EVM_ONLY',
                 }, 'Published objective differs from independently valued settlement')
                 # Costly two-hop route has better raw amounts; priced costs prefer direct.
-                if mode=='priced':require(len(q['routes'][0]['edges'] if exact else q['routes'][0]['path']['edges'])==1,'Fees did not reverse raw route preference')
+                if mode=='priced':
+                    edges = q['routes'][0]['edges'] if exact else q['routes'][0]['path']['edges']
+                    require(len(edges) == (1 if evaluated == 2 else 2),
+                            'Unexpected priced route for execution budget')
                 if mode=='underflow' and not exact:require(int(optimizer['signed_objective_token_units'])<0,'Negative objectives were clamped')
             else:
                 require('rankingObjective' not in costs, 'Gross fallback disclosed an adjusted objective')
                 require(len(q['routes'][0]['edges'] if exact else q['routes'][0]['path']['edges'])==2,'Uniform raw fallback dropped an unpriced candidate')
-            status,cached=call(endpoint,request);require(status==200 and cached==q,'Cached candidate quote changed')
+            status,cached=call(endpoint,request)
+            if limit < 2:
+                require(status == 200 and cached['quoteId'] != q['quoteId']
+                        and cached['validity']['expiresAtMs'] > q['validity']['expiresAtMs']
+                        and cached['quality']['costRanking']['optimizer']['interrupted_candidates'] == 1
+                        and cached['quality']['costRanking']['simulationAttempts'] == 1
+                        and all(cached[field] == q[field] for field in
+                                ('requestHash', 'quoteViewId', 'routes', 'consumedIn', 'grossBuyAmount')),
+                        'Interrupted scoring was reused or changed the allocation')
+            else:
+                require(status==200 and cached==q,'Cached candidate quote changed')
             status,evidence=call('/internal/quotes/'+q['quoteId']+'/evidence');require(status==200 and evidence['quote']==q and evidence['execution_plan']['plan_hash']==q['planHash'],'Selected quote cache/evidence binding lost')
             if ranking['selectedExecution'] is not None:
                 status,simulation=call('/v1/quotes/'+q['quoteId']+'/simulate',{})

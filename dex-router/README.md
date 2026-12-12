@@ -94,6 +94,28 @@ Solana 的 finalized RPC 快照会保留已记录的停机缺口。历史交易�
 
 `VERIFIED` 需要当前链和固定块具备已配置的独立仿真。缺少所需验证时返回 `INDEPENDENT_SIMULATION_UNAVAILABLE`。构建前复核报价有效期、规范链锚点和原验证证据。通过 `GET /internal/quotes/{id}/evidence` 可核对计划及验证记录。
 
+共享池报价的 `executionSelectionHash` 将选中的执行步骤与费用、验证证据绑定。核对 `quality.costRanking.executionSelection` 中的选择哈希、计划和执行块时，应使用实际选中的候选。计入执行费用后，其他候选可能优于最先生成的方案。交易费用证据可省略初始价格簿的版本号，此时排名必须明确记录版本 0 且价格簿哈希相同。
+
+当 `quality.costRanking.optimizer.interrupted_candidates` 大于 0 时，相同请求会重新计算。即使快照不变，也要使用新响应的报价 ID 和证据。执行块被回退后，收到 `SNAPSHOT_REORGED` 应重新获取有效报价。
+
+#### 本地复现共享池 VERIFIED
+
+在仓库根目录运行下列命令。需要已安装的参考合约依赖、Python 3.11、Go 和 Rust 工具链。示例生成两种金额模式下的共享前缀报价，并在独立本地 Geth 中回退执行块。价格来自测试数据，全程无需签名或广播交易到公网。
+
+```bash
+out=$(mktemp -d "$PWD/integration/artifacts/local/verified.XXXXXX")
+go -C integration/tools/reference/singleton-advanced/receipt-node build -mod=readonly -o "$out/geth" .
+(cd dex-router && cargo build --locked -p xone-quote-api --example evm_dynamic_fee_harness)
+node integration/tools/ci/ordered-v2-split-replay.cjs "$out/prefix.json" --compare-prefix
+for scenario in refresh interrupted; do
+  python3.11 integration/tools/acceptance/ordered_split_http.py "--shared-geth-$scenario" prefix \
+    dex-router/target/debug/examples/evm_dynamic_fee_harness "$out/prefix.json" "$out/$scenario" "$out/geth"
+done
+node frontend/test/verified-quotes.mjs "$out/refresh"
+```
+
+`refresh` 将有序分配限制在四个网格方案内，检查统一接口和旧接口能否复用完整定价的结果。`interrupted` 保留网格外搜索，检查部分定价中断后的重算。共享后缀使用 `--compare-shared-exact-in` 和 `suffix`，共享路径图使用 `--compare-dag` 和 `dag`。
+
 一个 Router 可在 `simulation.evm_profiles` 中按 `chainKey` 配置最多八个 EVM 仿真配置。每条链填写 `state_file`、`allowed_targets`，并可设置独立的 `native_valuation`。`cancun_verified` 启用该链的 Cancun 报价验证，`cancun_rpc_state` 启用同链 RPC 状态刷新。使用多链配置时，将顶层 `allowed_targets` 设为空数组，其余单链仿真字段留空。报价、仿真、构建及费用排序沿用报价所属链的配置。配置多条链后，原生币估值发布和重载的内部接口需要查询参数 `chainKey`，例如 `?chainKey=evm%3A1`。
 
 开启 RPC 状态刷新时，Router 对模板外的付款人、收款人和后继块手续费接收方按源块哈希请求账户证明，并校验所用字节码的哈希。报价、复核和构建使用同一源块状态根。状态文件仍需覆盖执行实际读到的合约存储，包括代币余额、授权与池状态的相应槽位。

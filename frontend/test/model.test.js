@@ -25,8 +25,26 @@ test('transaction quotes cannot change mode, downgrade verification or replace t
   const request={kind:'EXACT_OUT',verification:'VERIFIED'};
   const proof={level:'VERIFIED',success:true,planHash:'p',evidenceId:'e',executionContextBlockHash:'b',
     simulatorVersion:'s',executionSelectionHash:'shared'};
-  const quote={kind:request.kind,planHash:'p',executionSelectionHash:'shared',verification:proof};
+  const selection={kind:'SHARED_PREFIX',selectionHash:'shared',basisPlanHash:'p',executionBlockHash:'b'};
+  const quote={kind:request.kind,planHash:'p',executionSelectionHash:'shared',verification:proof,
+    routeKind:selection.kind,costs:{executionSelectionHash:'shared'},
+    quality:{costRanking:{executionSelection:selection}}};
   assert.ok(quoteVerificationMatches(request,quote));
+  for (const key of Object.keys(selection)) {
+    const quality={costRanking:{executionSelection:{...selection,[key]:'other'}}};
+    assert.equal(quoteVerificationMatches(request,{...quote,quality}),false,key);
+  }
+  const stripped={...quote,executionSelectionHash:undefined,verification:{...proof,executionSelectionHash:undefined},
+    quality:{}};
+  assert.equal(quoteVerificationMatches(request,stripped),false);
+  assert.equal(quoteVerificationMatches(request,{...stripped,costs:{}}),false);
+  assert.equal(quoteVerificationMatches(request,{...stripped,routeKind:undefined}),false);
+  assert.equal(quoteVerificationMatches(request,{...quote,costs:{executionSelectionHash:'other'}}),false);
+  assert.equal(quoteVerificationMatches(request,{...quote,routeKind:'SHARED_DAG'}),false);
+  assert.equal(quoteVerificationMatches(request,{...quote,quality:{}}),false);
+  const ordinary={...stripped,costs:{},routeKind:undefined};
+  assert.ok(quoteVerificationMatches(request,ordinary));
+  assert.equal(quoteVerificationMatches(request,{...ordinary,quality:quote.quality}),false);
   for (const key of Object.keys(proof)) {
     assert.equal(quoteVerificationMatches(request,{...quote,verification:{...proof,[key]:null}}),false,key);
   }

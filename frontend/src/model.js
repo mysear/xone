@@ -15,6 +15,16 @@ export function quoteVerificationMatches(fields, quote) {
   const proof = quote?.verification;
   if (!proof || quote.kind !== fields.kind) return false;
   if (fields.verification === 'FAST') return proof.level === 'INDICATIVE' && proof.success === false;
+  const selection = quote.quality?.costRanking?.executionSelection;
+  const shared = ['SHARED_PREFIX','SHARED_SUFFIX','SHARED_DAG'].includes(quote.routeKind);
+  const costSelection = quote.costs?.executionSelectionHash;
+  if (shared || selection !== undefined || costSelection !== undefined || quote.executionSelectionHash !== undefined) {
+    if (!shared || typeof quote.executionSelectionHash !== 'string' || !quote.executionSelectionHash.trim() ||
+        costSelection !== quote.executionSelectionHash || selection?.kind !== quote.routeKind ||
+        selection?.selectionHash !== quote.executionSelectionHash ||
+        selection.basisPlanHash !== quote.planHash ||
+        selection.executionBlockHash !== proof.executionContextBlockHash) return false;
+  }
   return fields.verification === 'VERIFIED' && proof.level === 'VERIFIED' && proof.success === true &&
     proof.planHash === quote.planHash && proof.executionSelectionHash === quote.executionSelectionHash &&
     [proof.planHash, proof.evidenceId, proof.simulatorVersion, proof.executionContextBlockHash]
