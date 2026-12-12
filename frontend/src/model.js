@@ -312,17 +312,18 @@ export function encodeTransactionTemplate(template) {
   return canonicalJson(template);
 }
 
-// The UI requests an ordinary unsigned template, never a verified build.
-const tridentTemplateFields=new Set([
+const templateFields=[
   'quoteId','quoteViewId','quoteKind','planHash','snapshotRef','bindingHash','executionBindingHash',
-  'executionAdapterVersion','costsHash','executorFee','routeSettlements','routeSettlementHash',
-  'binding','transaction','callerApproval','nodeObservation','independentExecutionVerified','productionReady','buildHash'
-]);
+  'executionAdapterVersion','costsHash','executorFee','binding','transaction','callerApproval',
+  'independentExecutionVerified','productionReady','buildHash'
+];
+const settlementFields=['routeSettlements','routeSettlementHash'];
+const tridentTemplateFields=new Set([...templateFields,...settlementFields,'nodeObservation']);
 
-export async function tridentBuildMatches(build,q,caller,chain) {
+function templateMatchesQuote(build,q,caller,chain,fields) {
   const b=q?.executionBinding;
-  if (!build || !b || !tridentBuildAvailable(q,chain) || q.quoteViewId!==chain.viewId ||
-      Object.keys(build).some(key=>!tridentTemplateFields.has(key)) ||
+  if (!build || !b || q.estimateOnly || q.quoteViewId!==chain.viewId ||
+      Object.keys(build).some(key=>!fields.has(key)) ||
       !q.snapshotRef?.block?.hash || !sameJson(build.snapshotRef,q.snapshotRef) || !sameJson(q.snapshotRef,chain.snapshotRef) ||
       b.version!=='xone-execution-binding/1' || b.maxSellAmount!==(q.maxSellAmount??null) ||
       b.executionSelectionHash!==null || q.executionSelectionHash!=null || !q.costs ||
@@ -332,10 +333,16 @@ export async function tridentBuildMatches(build,q,caller,chain) {
       !['EXACT_OUT','EXACT_IN'].includes(q.kind) || build.quoteId!==q.quoteId || build.quoteKind!==q.kind ||
       build.quoteViewId!==q.quoteViewId || build.planHash!==q.planHash ||
       build.executionBindingHash!==q.executionBindingHash || build.costsHash!==b.costsHash ||
-      build.executionAdapterVersion!=='xone-trident-swap/1' || !sameJson(build.executorFee,{amount:'0',recipient:null}) ||
-      build.productionReady!==false || build.independentExecutionVerified!==false ||
-      !Array.isArray(q.routeSettlements) || !sameJson(build.routeSettlements,q.routeSettlements) ||
+      !sameJson(build.executorFee,{amount:'0',recipient:null}) || build.productionReady!==false ||
+      !sameJson(build.routeSettlements,q.routeSettlements) ||
       build.routeSettlementHash!==q.routeSettlementHash || !digestHex(build.bindingHash) || !digestHex(build.buildHash)) return false;
+  return true;
+}
+
+export async function tridentBuildMatches(build,q,caller,chain) {
+  if (!tridentBuildAvailable(q,chain) || !templateMatchesQuote(build,q,caller,chain,tridentTemplateFields) ||
+      build.executionAdapterVersion!=='xone-trident-swap/1' || build.independentExecutionVerified!==false ||
+      !Array.isArray(q.routeSettlements)) return false;
   const bound=tridentBinding(q,chain);
   if (!bound || !sameJson(build.transaction,bound.transaction) ||
       !sameJson(build.binding,{...bound,binding_hash:build.bindingHash}) ||
@@ -343,6 +350,147 @@ export async function tridentBuildMatches(build,q,caller,chain) {
   const {buildHash,...body}=build;
   const [binding,template,identity]=await Promise.all([
     executionDigest([q.planHash,bound]),executionDigest(body),executionDigestsMatch(q)
+  ]);
+  return binding===build.bindingHash && template===buildHash && identity;
+}
+
+const curveNg='curve-stableswap-ng';
+const uniswapV4='uniswap-v4-advanced';
+const infinityCl='pancake-infinity-cl-advanced';
+const infinityBin='pancake-infinity-bin';
+const nativeCurrency='0x'+'0'.repeat(40);
+
+function singleBuildPool(q,chain) {
+  if (!q?.chainKey?.startsWith('evm:') || q.chainKey!==chain?.chainKey ||
+      !['EXACT_IN','EXACT_OUT'].includes(q.kind) || q.routes?.length!==1) return null;
+  const route=q.routes[0], edges=route?.path?.edges ?? route?.edges;
+  if (edges?.length!==1 || !edges[0]) return null;
+  const pool=chain.pools?.find(p=>p.poolId===edges[0].pool_id);
+  if (!pool?.available || pool.protocol!==edges[0].protocol ||
+      pool.transactionBuildEndpoint!=='/v1/quotes/{id}/build' ||
+      !pool.quoteModes?.includes(q.kind) || pool.estimateOnlyQuoteModes?.includes(q.kind)) return null;
+  if (pool.protocol===curveNg) return q.kind==='EXACT_IN' && pool.execution?.curveNg ? pool : null;
+  return [uniswapV4,infinityCl,infinityBin].includes(pool.protocol) && pool.execution?.singleton ? pool : null;
+}
+
+export function singleBuildAvailable(q,chain) {
+  return Boolean(singleBuildPool(q,chain));
+}
+
+// All three single-swap ABIs have only static arguments. Recreate every
+// word from the accepted route, its anchored pool metadata and debit limit.
+function singleTransaction(q,to,selector,words) {
+  const b=q.executionBinding;
+  const deadline=Math.floor(b.expiresAtMs/1000);
+  const payload=[...words,b.recipient,deadline].map(v=>BigInt(v).toString(16).padStart(64,'0')).join('');
+  return {
+    chain_key:q.chainKey,from:b.caller,to,data:selector+payload,
+    value:b.sellToken===nativeCurrency?(q.maxSellAmount??q.consumedIn):'0'
+  };
+}
+
+function curveBinding(pool,q,edge) {
+  const b=q.executionBinding, {executor,poolCodeSha256,assets}=pool.execution.curveNg;
+  if (!evmAddress(pool.poolId) || !evmAddress(executor) || !digestHex(poolCodeSha256) ||
+      [pool.poolId,executor].includes(b.caller) || [pool.poolId,executor].includes(b.recipient) ||
+      executor===pool.poolId || edge.from_token!==b.sellToken || !Array.isArray(assets) ||
+      !assets.every(evmAddress) || new Set(assets).size!==assets.length) return null;
+  const sell=assets.indexOf(b.sellToken), buy=assets.indexOf(b.buyToken);
+  if (sell<0 || buy<0 || sell===buy) return null;
+  return {
+    plan_hash:q.planHash,pool:pool.poolId,pool_code_sha256:poolCodeSha256,
+    sell_index:sell,buy_index:buy,input:q.consumedIn,minimum_received:q.minBuyAmount,
+    transaction:singleTransaction(q,executor,'0x090af877',[sell,buy,q.consumedIn,q.minBuyAmount])
+  };
+}
+
+function singletonBinding(pool,q,edge,input) {
+  const b=q.executionBinding, meta=pool.execution.singleton;
+  const {executor,executorCodeSha256,manager,managerCodeSha256,hooks,keyFee,parameters,
+    tickSpacing,infinity,poolStateHash,tokenCodeSha256}=meta;
+  const currencies=[pool.token0,pool.token1];
+  const tokens=currencies.filter(t=>t!==nativeCurrency);
+  if (!tokens.every(evmAddress) || pool.token0===pool.token1 ||
+      !evmAddress(executor) || !evmAddress(manager) || !(evmAddress(hooks)||hooks===nativeCurrency) ||
+      ![executorCodeSha256,managerCodeSha256,poolStateHash].every(digestHex) ||
+      !tokenCodeSha256 || tokens.length!==Object.keys(tokenCodeSha256).length ||
+      !tokens.every(t=>digestHex(tokenCodeSha256[t])) ||
+      !Number.isInteger(keyFee) || keyFee<0 || keyFee>=2**24 || typeof edge.zero_for_one!=='boolean' ||
+      (edge.zero_for_one?pool.token0:pool.token1)!==b.sellToken ||
+      (edge.zero_for_one?pool.token1:pool.token0)!==b.buyToken ||
+      (edge.from_token!=null && edge.from_token!==b.sellToken) ||
+      BigInt(input)>=(1n<<127n) || BigInt(q.minBuyAmount)>=(1n<<127n)) return null;
+  const v4=pool.protocol===uniswapV4;
+  const reserved=[manager,hooks,...currencies];
+  let key;
+  if (v4) {
+    if (infinity!==null || !Number.isInteger(tickSpacing) || tickSpacing<1 || tickSpacing>=32768) return null;
+    key=[...currencies,keyFee,tickSpacing,hooks];
+  } else {
+    if (!evmAddress(infinity?.vault) || !digestHex(infinity.vault_code_sha256) ||
+        infinity.is_bin!==(pool.protocol===infinityBin) || reserved.includes(infinity.vault) ||
+        typeof parameters!=='string' || !/^0x[0-9a-f]{64}$/.test(parameters)) return null;
+    reserved.push(infinity.vault);
+    key=[...currencies,hooks,manager,keyFee,parameters];
+  }
+  if ([executor,b.caller,b.recipient].some(v=>reserved.includes(v)) ||
+      [b.caller,b.recipient].includes(executor)) return null;
+  const words=[...key,Number(edge.zero_for_one),Number(q.kind==='EXACT_OUT'),input,q.minBuyAmount];
+  return {
+    transaction:singleTransaction(q,executor,v4?'0x31d2461f':'0xaa5397ac',words),
+    executor_code_sha256:executorCodeSha256,manager,manager_code_sha256:managerCodeSha256,
+    ...(v4?{}:{infinity}),pool_state_hash:poolStateHash,input_limit:input,output_limit:q.minBuyAmount,
+    binding_hash:''
+  };
+}
+
+export async function singleBuildMatches(build,q,caller,chain) {
+  const pool=singleBuildPool(q,chain);
+  if (!pool) return false;
+  const curve=pool.protocol===curveNg, exactOut=q.kind==='EXACT_OUT';
+  const verified=!curve && q.verification?.level==='VERIFIED';
+  const fields=new Set([...templateFields,...(exactOut?settlementFields:[])]);
+  if (!curve) {
+    fields.add('tokenCodeSha256');
+    fields.add('nativeRefund');
+  }
+  if (verified) fields.add('quoteVerificationEvidenceId');
+  if (!templateMatchesQuote(build,q,caller,chain,fields)) return false;
+  const b=q.executionBinding, route=q.routes[0], edge=(exactOut?route.edges:route.path?.edges)?.[0];
+  const version=curve?'xone-curve-ng-swap/1':pool.protocol===uniswapV4?'xone-v4-single/1':'xone-infinity-single/1';
+  const input=exactOut?q.maxSellAmount:q.consumedIn;
+  if (!edge || edge.pool_id!==pool.poolId || edge.protocol!==pool.protocol || edge.to!==b.buyToken ||
+      !quoteVerificationMatches({kind:q.kind,verification:verified?'VERIFIED':'FAST'},q) ||
+      !protocolBindingsMatch(q,chain) || !sameJson(b.touchedPoolIds,[pool.poolId]) ||
+      !sameJson(b.allowedProtocols,[pool.protocol]) ||
+      !sameJson(b.steps,[{routeIndex:0,hopIndex:0,poolId:pool.poolId,protocol:pool.protocol,
+        adapterVersion:pool.adapterVersion,protocolViewId:pool.protocolViewId}]) ||
+      build.executionAdapterVersion!==version || !evmAddress(b.caller) || !evmAddress(b.recipient) ||
+      build.independentExecutionVerified!==verified ||
+      (verified && (!q.verification.evidenceId || build.quoteVerificationEvidenceId!==q.verification.evidenceId)) ||
+      !Number.isSafeInteger(b.expiresAtMs) || !isHeight(q.snapshotRef.block.timestamp_ms) ||
+      BigInt(b.expiresAtMs)/1000n<=BigInt(q.snapshotRef.block.timestamp_ms)/1000n ||
+      ![input,q.consumedIn,q.minBuyAmount,q.grossBuyAmount].every(n=>isAmount(n)&&n!=='0') ||
+      q.refund!=='0' || route.amount_in!==q.consumedIn || route.amount_out!==q.grossBuyAmount ||
+      BigInt(input)<BigInt(q.consumedIn) || BigInt(q.minBuyAmount)>BigInt(q.grossBuyAmount) ||
+      (exactOut ? q.buyAmount!==q.minBuyAmount || q.buyAmount!==q.grossBuyAmount || !Array.isArray(q.routeSettlements)
+                : q.sellAmount!==input || q.maxSellAmount!==undefined)) return false;
+  const bound=curve?curveBinding(pool,q,edge):singletonBinding(pool,q,edge,input);
+  if (!bound || !sameJson(build.transaction,bound.transaction) ||
+      !sameJson(build.binding,curve?bound:{...bound,binding_hash:build.bindingHash}) ||
+      (!curve && !sameJson(build.tokenCodeSha256,pool.execution.singleton.tokenCodeSha256))) return false;
+  const native=b.sellToken===nativeCurrency;
+  const refund=native && exactOut?{recipient:caller,paidLimit:input,basis:'MSG_VALUE_MINUS_ACTUAL_INPUT'}:null;
+  if (!curve && !sameJson(build.nativeRefund,refund)) return false;
+  const approval=native?null:{
+    status:'UNKNOWN',scope:'CALLER_ERC20_ALLOWANCE_FOR_QUOTED_INPUT',bindingHash:build.bindingHash,
+    token:b.sellToken,owner:caller,spender:bound.transaction.to,requiredInput:input,
+    observedAllowance:null,authority:'QUOTE_PLAN',additionalApprovalNative:null
+  };
+  if (!sameJson(build.callerApproval,approval)) return false;
+  const {buildHash,...body}=build;
+  const [binding,template,identity]=await Promise.all([
+    executionDigest(curve?bound:[q.planHash,bound]),executionDigest(body),executionDigestsMatch(q)
   ]);
   return binding===build.bindingHash && template===buildHash && identity;
 }

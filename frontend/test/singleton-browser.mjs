@@ -6,6 +6,7 @@ import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import assert from 'node:assert/strict';
+import {checkQuoteOnly} from './quote-only-browser.mjs';
 const require=createRequire(import.meta.url),{chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright');
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../..');
 const output=process.env.XONE_SINGLETON_BROWSER_OUTPUT||path.join(root,'integration/artifacts/local/singleton-browser');
@@ -24,7 +25,7 @@ try{
   for(const c of service.cases){const p=c.pool,t=[p.token0,p.token1],i=c.zeroForOne?0:1,j=1-i;
    await page.selectOption('#sellToken',t[i]);await page.selectOption('#buyToken',t[j]);await page.selectOption('#quoteKind','EXACT_OUT');await page.fill('#caller','0x000000000000000000000000000000000000dead');await page.fill('#recipient','0x000000000000000000000000000000000000beef');await page.fill('#maxSell','1000000000000000000000000000000000');await page.fill('#amount',c.target);
    const response=page.waitForResponse(r=>r.url().endsWith('/v1/quote-exact-out')&&r.request().method()==='POST');await page.click('#calculateButton');const raw=await response;const q=await raw.json();assert.equal(raw.status(),200,JSON.stringify(q));assert.equal(q.requiredSellAmount,c.requiredInput);assert.equal(q.grossBuyAmount,c.target);await page.waitForFunction(({buy,sell})=>document.querySelector('[data-testid="buy-amount"]')?.textContent===buy&&document.querySelector('[data-testid="sell-amount"]')?.textContent===sell,{buy:c.target,sell:c.requiredInput});report.checks.push(`${p.protocol}_${i}_${j}_original_amounts`);
-   for(const id of ['prepareButton','downloadButton','walletSign','walletSubmit'])assert(await page.locator('#'+id).isDisabled(),id);report.checks.push(`${p.protocol}_${i}_${j}_execution_gates`);
+   await checkQuoteOnly(page,q);report.checks.push(`${p.protocol}_${i}_${j}_execution_gates`);
   }
   await page.screenshot({path:path.join(output,`${service.cases[0].pool.protocol}.png`),fullPage:true});
  }

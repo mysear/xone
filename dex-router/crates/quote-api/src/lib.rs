@@ -3429,9 +3429,10 @@ async fn quote_options(
                     backend.matches_snapshot(&v.reference, &configured.genesis_hash)
                         && (backend.covers_v3_pool(pool) || backend.covers_mixed_pool(pool))
                 });
-                let v4_template = available && v4_execution::configured(&api, pool);
-                let curve_ng_template =
-                    available && curve_ng_execution::executor(&api, pool).is_some();
+                let singleton = v4_execution::configuration(&api.config.config.api, pool);
+                let curve_ng = curve_ng_execution::executor(&api, pool);
+                let v4_template = available && singleton.is_some();
+                let curve_ng_template = available && curve_ng.is_some();
                 let trident_template = available && trident_executor.is_some();
                 let trident_local = available && trident_executor.is_some_and(|executor| {
                     api.config.config.simulation.evm_allowed_targets(&configured.key).contains(&executor.contract.address)
@@ -3491,6 +3492,16 @@ async fn quote_options(
                         ) && !configured.rpc_urls.is_empty())
                     }) {
                         entry["transactionBuildEndpoint"] = "/v1/quotes/{id}/build".into();
+                    }
+                }
+                if available {
+                    if let Some((executor, tokens)) = singleton {
+                        v4_execution::describe_executor(&mut entry["execution"], pool, executor, tokens)
+                            .map_err(failure)?;
+                    }
+                    if let Some(executor) = curve_ng {
+                        curve_ng_execution::describe_executor(&mut entry["execution"], pool, executor)
+                            .map_err(failure)?;
                     }
                 }
                 if available && trident {

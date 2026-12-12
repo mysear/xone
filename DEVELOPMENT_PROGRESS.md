@@ -1606,6 +1606,14 @@ Avalanche C-Chain 双地址 ExactOut 支持 LFJ v2.1 与 Uniswap V3 双向多跳
 
 [Rust 定向回归](integration/artifacts/local/quote-round170.ngl2a7/areg170.log)8 组 199 项通过、7 项默认忽略，扩展两跳后[库测试复跑](integration/artifacts/local/quote-round170.ngl2a7/clib170.log)150 项通过。[前端测试](integration/artifacts/local/quote-round170.ngl2a7/cui170.log)54 项、原有浏览器检查 102 项、Python 网格 11 项和三服务契约通过。未验证真实节点授权或签名广播。主网独立差分仍为 52/64，解析现场验收后置。下一轮继续核对其他可构建协议的执行器、付款限额及费用绑定。
 
+### 最佳兑换量第四十二轮（2026-12-13）
+
+按 §14.1 将 [Uniswap V4、Infinity CL 和 Bin](dex-router/crates/quote-api/src/v4_execution.rs) 的 ExactIn / ExactOut 及 [Curve StableSwap NG](dex-router/crates/quote-api/src/curve_ng_execution.rs) 的 ExactIn 接到[未签名模板下载](frontend/README.md#v4infinity-和-curve-ng-未签名交易模板)。构建前重算金额和限额，绑定执行器、池与代币、收款人、费用摘要和授权。前端独立编码并在下载前复验。原生币 ExactOut 随交易附带付款上限，差额按实际扣款退给调用者。ERC-20 授权仍标记为待确认。
+
+单池样本来自实际 HTTP 报价和本地模板构造函数。Curve NG 使用 Ethereum 26520230 的 ERC4626 固定样本核对双向金额。执行器地址为测试配置，未进行链上部署。以 solc 0.8.19 默认设置编译 Curve NG，V4 和 Infinity 使用 solc 0.8.26、viaIR、优化 200 次、无 CBOR 元数据。[三个运行时摘要](integration/artifacts/local/quote-round171.WP0h9c/acompile171.log)均与后端归一化允许值一致，[7 份 ABI 编码](integration/artifacts/local/quote-round171.WP0h9c/aabi171.log)与 Rust 交易逐字节一致。修复负例摘要未实际改变的问题后，[Node 和 Chromium](integration/artifacts/local/quote-round171.WP0h9c/btest171.log)各核对 301 个新场景及 190 个 Trident 场景。[真实页面](integration/artifacts/local/quote-round171.WP0h9c/cflow171.log)回放 7 份模板，核对下载文件、篡改及到期拒绝。
+
+[报价服务](integration/artifacts/local/quote-round171.WP0h9c/areg171.log)11 组 211 项通过、10 项默认忽略。[前端测试](integration/artifacts/local/quote-round171.WP0h9c/ball171.log)62 项通过。原有 3 组浏览器检查曾将“获取交易报价”按钮可用判为可执行，改为实际获取带地址报价并核对未配置执行器时的下载、独立模拟、签名和提交限制。6 组浏览器回归共 118 项通过，另有 11 项 Python 网格与三服务契约通过。未验证真实 RPC 或签名广播，主网独立差分仍为 52/64。下一轮重点检查 EVM 账户准备与共享路线的执行承诺，解析现场验收后置。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

@@ -1,33 +1,16 @@
 // Captured from the Rust quote/options handlers and template builder with
 // controlled node observations. Freshness is checked at the UI boundary.
 import assert from 'node:assert/strict';
-import {createHash} from 'node:crypto';
+import {hash, verifyInChromium} from './build-fixture.js';
 import {readFile} from 'node:fs/promises';
-import {createRequire} from 'node:module';
 import {resolve} from 'node:path';
 import test from 'node:test';
-import {fileURLToPath} from 'node:url';
 import {parseQuoteResponse, tridentBuildMatches} from '../src/model.js';
 
 const directory = process.env.XONE_TRIDENT_BROWSER_DIR;
 const address = '0x' + 'de'.repeat(20);
 const digest = 'ab'.repeat(32);
 const increment = n => String(BigInt(n) + 1n);
-
-function wire(value) {
-  if (typeof value === 'bigint') return value.toString();
-  if (Array.isArray(value)) return '[' + value.map(wire).join(',') + ']';
-  if (value && typeof value === 'object') {
-    return '{' + Object.keys(value).sort().map(k => JSON.stringify(k) + ':' + wire(value[k])).join(',') + '}';
-  }
-  return JSON.stringify(value);
-}
-
-function hash(value) {
-  const canonical = wire(value).replace(/[<>&\u2028\u2029]/g,
-    c => '\\u' + c.charCodeAt().toString(16).padStart(4, '0'));
-  return createHash('sha256').update(canonical).digest('hex');
-}
 
 function rehash(build) {
   build.binding.transaction = structuredClone(build.transaction);
@@ -177,30 +160,6 @@ for (const [kind, hops] of captures) {
 
 if (process.env.XONE_TRIDENT_CHROME === '1') {
   test('Chromium independently verifies Trident HTTP captures and changed templates', async () => {
-    const {chromium} = createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE || 'playwright');
-    const browser = await chromium.launch({channel: process.env.XONE_CHROME_CHANNEL || 'chrome'});
-    try {
-      const page = await browser.newPage();
-      await page.route('**/*', route => {
-        const path = new URL(route.request().url()).pathname;
-        if (path === '/') return route.fulfill({contentType: 'text/html', body: '<!doctype html>'});
-        if (/^\/src\/[a-z0-9-]+\.js$/.test(path)) {
-          return route.fulfill({path: fileURLToPath(new URL('..' + path, import.meta.url)), contentType: 'text/javascript'});
-        }
-        return route.abort();
-      });
-      await page.goto('http://127.0.0.1/');
-      for (const [kind, hops] of captures) {
-        const fixtures = await load(kind, hops);
-        const results = await page.evaluate(async raw => {
-          const model = await import('/src/model.js');
-          return Promise.all(model.parseQuoteResponse(raw).map(({input: {build, quote, caller, chain}}) =>
-            model.tridentBuildMatches(build, quote, caller, chain)));
-        }, wire(fixtures));
-        fixtures.forEach(({expected, name}, i) => assert.equal(results[i], expected, `${kind} (${hops} hops) ${name}`));
-      }
-    } finally {
-      await browser.close();
-    }
+    await verifyInChromium(captures, load, 'tridentBuildMatches');
   });
 }

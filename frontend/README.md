@@ -111,6 +111,22 @@ api:
 
 公开 `/build` 与 VERIFIED 的准入不因新增 `/prepare` 改变。准备结果只证明指定检查时刻的账户/消息满足本地模板条件，不证明交易会在将来的链状态中成交。
 
+### V4、Infinity 和 Curve NG 未签名交易模板
+
+只对当前报价视图已配置执行器的单池路线开放下载。Uniswap V4 和 Pancake Infinity CL、Bin 支持 ExactIn 与 ExactOut，Curve StableSwap NG 仅支持 ExactIn。前端从报价和池元数据重建合约调用，核对执行器、付款人、收款人、资产、限额、期限和费用。Curve NG 的买卖索引取自池的完整资产列表。
+
+ERC-20 的授权额度按最高可能扣款展示，钱包当前授权仍须另行确认。原生币不需要 ERC-20 授权。原生币 ExactOut 交易随调用发送付款上限，成交时合约将差额退回调用者。模板仅说明退款规则。下载不会签名或广播，也不能证明交易已成交。
+
+在仓库根目录复验以下样本。测试使用真实报价接口和本地模板构造函数，执行器配置用于测试，未连接链上执行器。设置 `XONE_SINGLE_CHROME=1` 可用本机 Playwright 增跑 Chromium 检查。
+
+```sh
+export XONE_SINGLE_BROWSER_DIR=$(mktemp -d "$PWD/integration/artifacts/local/single.XXXXXX")
+(cd dex-router && RUST_MIN_STACK=16777216 cargo test --locked -p xone-quote-api --lib -- v4_execution::tests curve_ng_execution::tests) &&
+node --test frontend/test/single-build.test.js
+```
+
+本机装有 Chrome 和 Playwright 时，运行 `node frontend/test/single-download-browser.mjs`。它在浏览器中加载实际页面，回放上述样本，对照下载文件并检查篡改和到期后的拒绝行为。可用 `PLAYWRIGHT_MODULE` 指定 Playwright 模块路径。
+
 ### Trident 未签名交易模板
 
 当同一报价视图的池支持 Trident 构建时，前端从 `/v1/quote-options` 读取执行器、路径依赖和 TWAP 标志，并按报价重建 `TridentShareSwap` 调用。下载前核对目标地址、收款人、池序、金额、期限、逐跳结算、费用及授权。ExactOut 的授权需要覆盖最高付款额，即使固定块模拟按预计扣款已能成功。执行器额外收费为零，池内费用和网络费仍须分别查看。
