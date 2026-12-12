@@ -79,7 +79,7 @@ python3.11 integration/tools/acceptance/bank_grid_test.py "$out/local_bank_plan_
   "$XONE_LOCAL_BANK_REPORTS/restarted-snapshot.json"
 ```
 
-`fixed_evm_capability_grid` 要求原始快照生成 46 份计划，另 10 条带地址请求必须返回 404 和 `NO_ROUTE`，仅对这些请求另取无地址估算。严格模式 `fixed_evm_plan_grid` 可用同一命令单独运行，缺计划时写出错误明细并返回非零。
+`fixed_evm_capability_grid` 要求原始快照生成 46 份计划。另 10 条带地址的 ExactOut 请求必须返回 HTTP 404 和 `NO_ROUTE`，其中 Ethereum、BSC 六条的 `reason` 为 `MISSING_V2_SWAP_STATE`，Base、OP 四条为 `MISSING_RAW_BALANCES`。仅对这些请求另取无地址估算，不允许附带报价 ID、计划或计划哈希。严格模式 `fixed_evm_plan_grid` 可用同一命令单独运行，缺计划时写出错误明细并返回非零。
 
 `fixed_volatile_plan_grid` 从同块归档合约读取 Base 和 OP 两池的双侧余额，单独生成派生快照并核验 8 份计划。派生结果不能替换原始解析记录。`local_bank_plan_grid` 核验本地 16 份计划。以上计划均为报价证据，未签名或广播。
 

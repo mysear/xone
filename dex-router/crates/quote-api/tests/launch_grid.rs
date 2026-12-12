@@ -482,9 +482,9 @@ impl Replay {
         reason: &str,
     ) -> Check<()> {
         let (status, error) = Self::post(api, request).await?;
-        if status != StatusCode::NOT_FOUND || error != json!({"error":"NO_ROUTE"}) {
+        if status != StatusCode::NOT_FOUND || error != json!({"error":"NO_ROUTE","reason":reason}) {
             return Err(format!(
-                "expected addressed ExactOut NO_ROUTE, got {status} {error}"
+                "expected addressed ExactOut NO_ROUTE for {reason}, got {status} {error}"
             ));
         }
         let mut estimate = request.clone();

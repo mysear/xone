@@ -97,6 +97,100 @@ async fn call(
 }
 
 #[tokio::test]
+async fn missing_swap_evidence_is_specific_to_the_direct_funded_pair() {
+    let f = data();
+    let mut bank = source(&f);
+    bank.reference.block.chain_key = "evm:1".into();
+    bank.pools.truncate(1);
+    let p = &mut bank.pools[0];
+    p.chain_key = "evm:1".into();
+    p.protocol = "uniswap-v2".into();
+    p.adapter_version = "uniswap-v2/1".into();
+    let v2 = p.v2.as_mut().unwrap();
+    v2.swap = None;
+    v2.factory = "0x5c69bee701ef814a2b6a3edd4b1652cb9cc5aa6f".into();
+    bank.reference.adapter_set_hash = hash(&[p.adapter_version.clone()]).unwrap();
+    let mut req = request(&f);
+    req["chainKey"] = json!(p.chain_key);
+    req["buyToken"] = json!(p.token1);
+    req["buyAmount"] = json!("1000");
+    req["maxSellAmount"] = json!("10000");
+    let setup = |mut s: Snapshot| {
+        let mut c = config_with_cost("0");
+        c.config.chains[0].key = s.reference.block.chain_key.clone();
+        let api = Api::new(c).unwrap();
+        s.reference.scope_hash = scope_hash(&s.pools).unwrap();
+        api.replica.install_baseline(s).unwrap();
+        api
+    };
+    let api = setup(bank.clone());
+    let url = "/v1/quote-exact-out";
+    assert_eq!(
+        call(&api, "POST", url, req.clone(), true).await,
+        (
+            StatusCode::NOT_FOUND,
+            json!({"error":"NO_ROUTE","reason":"MISSING_V2_SWAP_STATE"})
+        )
+    );
+    assert_eq!(
+        api.quote_exact_out(serde_json::from_value(req.clone()).unwrap())
+            .await
+            .unwrap_err()
+            .0,
+        "NO_ROUTE"
+    );
+    let (status, options) = call(&api, "GET", "/v1/quote-options", Value::Null, true).await;
+    assert_eq!(status, StatusCode::OK);
+    let chain = options["chains"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["chainKey"] == "evm:1")
+        .unwrap();
+    assert_eq!(
+        chain["pools"][0]["estimateOnlyExactOutReason"],
+        "MISSING_V2_SWAP_STATE"
+    );
+    let mut estimate = req.clone();
+    for key in ["caller", "recipient"] {
+        estimate.as_object_mut().unwrap().remove(key);
+    }
+    let (status, quote) = call(&api, "POST", url, estimate, true).await;
+    assert_eq!(status, StatusCode::OK, "{quote}");
+    assert_eq!(quote["estimateOnly"], true);
+    assert!(quote.get("quoteId").is_none());
+
+    let generic = (StatusCode::NOT_FOUND, json!({"error":"NO_ROUTE"}));
+    for (key, value) in [
+        ("sellToken", json!(format!("0x{:040x}", 33))),
+        ("recipient", req["buyToken"].clone()),
+        ("buyAmount", json!(bank.pools[0].reserve1)),
+        ("constraints", json!({"maxHops":1,"allowSources":["other"]})),
+    ] {
+        let mut other = req.clone();
+        other[key] = value;
+        assert_eq!(call(&api, "POST", url, other, true).await, generic, "{key}");
+    }
+    // Another incoming asset or a distinct reason on a parallel pair makes
+    // it unsafe to attribute the request to a single gap.
+    for direct in [false, true] {
+        let mut mixed = bank.clone();
+        let mut extra = mixed.pools[0].clone();
+        extra.pool_id = format!("0x{:040x}", 45);
+        if direct {
+            extra.v2.as_mut().unwrap().factory = format!("0x{:040x}", 46);
+        } else {
+            extra.token0 = format!("0x{:040x}", 47);
+        }
+        mixed.pools.push(extra);
+        assert_eq!(
+            call(&setup(mixed), "POST", url, req.clone(), true).await,
+            generic
+        );
+    }
+}
+
+#[tokio::test]
 async fn common_v2_prefix_replays_once_and_funds_both_branches() {
     assert_shared_v2_flow(false, false, false).await;
 }

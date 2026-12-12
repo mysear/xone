@@ -52,6 +52,18 @@ pub mod pump_amm;
 pub mod slipstream_context;
 mod slipstream_dependencies;
 mod solana_pool_accounts;
+
+/// Policy for the pool's declared token behavior only. Protocol-specific
+/// checks still apply, including independently modeled Token-2022 extensions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TokenCapability {
+    Allowed,
+    SimulationOnly,
+    Blocked,
+    Unknown,
+}
+
 /// Known unavailable pool IDs for candidate selection; the source bank stays complete.
 pub fn unavailable_pool_reasons<'a>(
     pools: impl IntoIterator<Item = &'a Pool>,
@@ -74,7 +86,7 @@ pub fn unavailable_pool_reasons<'a>(
         let reason =
             if protocols::protocol(&pool.protocol).is_none() && pool.protocol != "fixture-cpmm" {
                 Some("PROTOCOL_MATH_UNSUPPORTED")
-            } else if pool.token_behavior != "standard" {
+            } else if pool.token_capability() != TokenCapability::Allowed {
                 Some("TOKEN_BEHAVIOR_UNSUPPORTED")
             } else {
                 None
@@ -339,6 +351,18 @@ pub struct PoolData {
     pub token_behavior: String,
 }
 impl Pool {
+    /// A simulation-only classification requires actual execution context
+    /// and balance deltas. It never admits the pool to ordinary route math.
+    pub fn token_capability(&self) -> TokenCapability {
+        match self.token_behavior.as_str() {
+            "standard" => TokenCapability::Allowed,
+            "simulation-only" | "fee-on-transfer" | "tax" | "transfer-fee" | "rebase"
+            | "rebasing" => TokenCapability::SimulationOnly,
+            "blocked" | "paused" | "blacklisted" => TokenCapability::Blocked,
+            _ => TokenCapability::Unknown,
+        }
+    }
+
     pub fn into_data(self) -> PoolData {
         Arc::unwrap_or_clone(self.0)
     }

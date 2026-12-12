@@ -1430,6 +1430,14 @@ WP09、WP12 的正反向邻接、池拓扑和来源索引改用持久化有序�
 
 路由工作区全目标检查、三服务契约、4 项 Python 回归、独立复审与验收通过。[统一回归](integration/artifacts/local/quote-round148.Sgp3ah/bverify148.log) 39 组 376 项通过、20 项默认忽略。下一步按 WP10、WP11 对照解析快照与报价入口，检查完整交换状态的准入、缺失原因披露，以及真实收款与非标准代币的支持边界。
 
+### 最佳兑换量第二十轮（2026-12-12）
+
+WP10、WP11 的[带地址 ExactOut 诊断](dex-router/crates/routing/src/exact_out.rs)复用本次搜索的视图。仅在目标入边均为同因受限的直连池、无候选且搜索未截断时，HTTP 404 `NO_ROUTE` 附加缺状态原因。保留直接 Rust 调用错误码。池级查询及 ExactIn、ExactOut 报价和估算披露[代币行为限制](dex-router/README.md#代币行为和-exactout-状态限制)。声明仅限仿真、禁止或未知的池仍不能进入普通报价。
+
+[本地 REVM](dex-router/crates/simulation/tests/evm_fixture.rs)执行合成输出代币按 0、25、100、10000 基点扣税的转账。路由器均返回毛额，仿真按收款人前后余额复算，只有零税匹配计划。仅验证少收识别，未开放税币交易，未验证真实动态税、重定基准或代理升级。三服务契约、4 项 Python 回归、路由构建、解析器 domain 检查和独立复核通过。[统一回归](integration/artifacts/local/quote-round149.w6C6uW/asuite149.log) 43 组 456 项通过、2 项失败、36 项忽略。修正 Prague 历史账户表示及 V2 路径结构校验负例，[复跑受影响三组](integration/artifacts/local/quote-round149.w6C6uW/crepair149.log) 57 项通过，原两项失败消除。
+
+[固定窗口](integration/artifacts/local/quote-round149.w6C6uW/bevm138.log)额外运行 11 项，10 项通过。严格原始计划仍失败，46 份成功，Ethereum 与 BSC 缺完整交换状态 6 条，Base 与 OP 缺实测余额 4 条。逐条核对 HTTP 原因、无地址估算及同块证明。派生快照补齐后 56 份计划与离线 VM 吻合，拒绝 8 项篡改。双跳 4 份、有序拆单 4 份、费用候选 192 次、80 份策略哈希和本地 Bank 16 份 20 跳原生数学通过。主网固定金额覆盖仍为 52/64。下一步打通现有解析器完整交换状态配置和固定窗口回放，区分正常进程产出、历史原件及派生数据。现场验收后补。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

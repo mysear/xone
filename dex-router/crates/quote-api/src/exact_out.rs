@@ -144,8 +144,30 @@ pub(super) struct ExactOutCached {
     pub(super) quote_verification_evidence: Option<Value>,
     pub(super) evm_preparation: Option<evm_preparation::Prepared>,
 }
+fn missing_state(error: &xone_domain::Error) -> bool {
+    use xone_routing::exact_out::{MISSING_RAW_BALANCES, MISSING_V2_SWAP_STATE};
+    matches!(
+        error.0.as_str(),
+        MISSING_V2_SWAP_STATE | MISSING_RAW_BALANCES
+    )
+}
+
 impl Api {
     pub async fn quote_exact_out(&self, request: ExactOutRequest) -> Result<Value> {
+        // Preserve the public Rust error contract. HTTP additionally exposes
+        // the reason from the very same search, without a second state read.
+        self.quote_exact_out_detailed(request)
+            .await
+            .map_err(|error| {
+                if missing_state(&error) {
+                    err("NO_ROUTE")
+                } else {
+                    error
+                }
+            })
+    }
+
+    async fn quote_exact_out_detailed(&self, request: ExactOutRequest) -> Result<Value> {
         request.validate()?;
         if request.caller.is_empty() {
             return self
@@ -343,6 +365,9 @@ impl Api {
                             ))
                     },
                 )?;
+                if let Some(reason) = candidates.missing_direct_state {
+                    return Err(err(reason));
+                }
                 let expires = now_ms()
                     .checked_add(routing.quote_ttl_ms)
                     .ok_or_else(|| err("TIMESTAMP_OVERFLOW"))?;
@@ -676,6 +701,7 @@ impl Api {
                 "expansions": candidates.expansions, "pathEvaluations": candidates.evaluations});
         objective_bounds.publish(&mut quality);
         super::publish_history_gap_quality(&view, &mut quality);
+        super::token_behavior::publish(&view, &mut quality);
         quality["optionalEvidenceDeadlineHit"] = optional_evidence_deadline_hit.into();
         quality["quoteTimeoutMs"] = self.config.config.api.quote_timeout_ms.into();
         if let Some(usage) = traversal_usage {
@@ -889,14 +915,21 @@ pub(super) async fn quote(
     api.metrics.requests.fetch_add(1, Ordering::Relaxed);
     let request: ExactOutRequest = serde_json::from_slice(&body)
         .map_err(|_| failure(err("INVALID_REQUEST_AMOUNT_MUST_BE_STRING")))?;
-    match api.quote_exact_out(request).await {
+    match api.quote_exact_out_detailed(request).await {
         Ok(value) => {
             api.metrics.succeeded.fetch_add(1, Ordering::Relaxed);
             Ok(Json(value))
         }
         Err(error) => {
             api.metrics.failed.fetch_add(1, Ordering::Relaxed);
-            Err(failure(error))
+            if missing_state(&error) {
+                Err((
+                    StatusCode::NOT_FOUND,
+                    Json(json!({"error":"NO_ROUTE", "reason":error.0})),
+                ))
+            } else {
+                Err(failure(error))
+            }
         }
     }
 }

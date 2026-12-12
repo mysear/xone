@@ -80,6 +80,12 @@ Ethereum 主网 Osaka、BPO1 和 BPO2 使用声明 `osaka` 的状态文件，并
 
 开发配置使用显式明文连接，生产模板启用 Kafka mTLS。真实 ISR、多区故障和发布验收记录见上层进度文档。`VERIFIED` 仍需独立执行后端。
 
+## 代币行为和 ExactOut 状态限制
+
+`GET /v1/quote-options` 的每个池都有 `tokenBehaviorCapability`。它描述快照中的池级声明，实际可用性还取决于 `available`、交易方向和协议检查。只有 `standard` 标为 `allowed`。转账税和重定基准等声明标为 `simulation-only`，暂停或黑名单标为 `blocked`，无法识别的声明标为 `unknown`。后三类均不进入普通报价，成功报价及无地址估算在 `quality.tokenBehaviorRestrictions` 按池列出限制。仅限仿真表示需要真实交易上下文和余额差验证，不授予仿真或执行资格。
+
+已识别的 V2 池若只能估算 ExactOut，`estimateOnlyExactOutReason` 可指明缺完整交换状态（`MISSING_V2_SWAP_STATE`）或缺实测余额（`MISSING_RAW_BALANCES`）。带地址请求没有候选、所有目标入边均为同一原因受限的直连池且搜索未截断时，HTTP 404 的 `NO_ROUTE` 响应附加对应 `reason`。多种原因并存时不作单一归因。无地址估算不能用于执行。
+
 ## 报价视图预算
 
 启动时从路由配置的 `api.quote_view_budget` 加载预算。升级旧版手写配置时，需在 `api` 下加入以下字段。四项均为正整数，单链上限不得超过对应总量。解析服务配置不能带该字段。

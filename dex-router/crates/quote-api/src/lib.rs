@@ -21,6 +21,7 @@ mod shared_candidates;
 mod signed_op_comparison;
 mod solana_simulation;
 mod solana_valuation;
+mod token_behavior;
 mod transaction_economics;
 mod transaction_lifecycle;
 mod trident_execution;
@@ -1255,6 +1256,7 @@ impl Api {
             .collect();
         let mut response = json!({"kind":"EXACT_IN","protocolViewIds":protocol_view_ids,"requestHash":request_hash,"chainKey":request.chain_key,"snapshotRef":view.reference,"ownerService":view.reference.owner_service,"onlineGeneration":view.reference.online_generation,"scopeHash":view.reference.scope_hash,"quoteViewId":view.view_id,"graphVersion":view.graph_version,"engineVersion":"xone-router/0.1","economicPolicyHash":self.config.economic_hash,"configRelease":self.config.release,"sellAmount":request.sell_amount,"consumedIn":plan.allocation.sell_amount,"refund":plan.allocation.refund,"grossBuyAmount":plan.allocation.gross_buy_amount,"minBuyAmount":plan.min_buy_amount,"netBuyAmountEstimate":Value::Null,"costs":cost_fallback::costs(&self.config.config.routing.route_activation_cost),"routes":plan.allocation.routes,"planHash":plan.plan_hash,"verification":{"level":"INDICATIVE","success":false,"reason":"INDEPENDENT_SIMULATION_UNAVAILABLE"},"validity":{"expiresAtMs":expires,"canonicalEpoch":view.reference.canonical_epoch},"quality":{"costRanking":cost_fallback::ranking(false),"budgetExhausted":exhausted,"candidateScope":candidate_scope,"excludedPools":excluded_pools,"source":view.source,"historyIndependent":true,"optimalityClaim":"HEURISTIC_WITHIN_SCOPE","allocationSearch":{"evaluations":optimizer_evaluations,"exhaustiveWithinGrid":grid_exhaustive,"budgetExhausted":allocation_exhausted},"expansions":expansions}});
         publish_history_gap_quality(&view, &mut response["quality"]);
+        token_behavior::publish(&view, &mut response["quality"]);
         response["quality"]["candidateSearch"] = candidate_search;
         if let Some(settlements) = route_settlements {
             response["routeSettlements"] = settlements;
@@ -3363,12 +3365,18 @@ async fn quote_options(
                     "exactOutRequiresFirstHop": quote_modes.contains("EXACT_OUT")
                         && xone_routing::exact_out::curve_ng_uses_external_state(pool),
                     "estimateOnlyQuoteModes": estimate_only_quote_modes,
+                    "tokenBehaviorCapability": pool.token_capability(),
                     "directions": directions,
                     "available": available,
                     "unavailableReason": reason,
                     "transactionBuildEndpoint":(v4_template || curve_ng_template || trident_template).then_some("/v1/quotes/{id}/build"),
                     "execution": {"evmIndependentLocalSimulation":evm_local || trident_local,"evmPreparation":evm_preparation,"evmPreparationEndpoint":if evm_preparation{Some("/v1/quotes/{id}/prepare-evm")}else{None},"quote": available, "preparation": available && capability.execution_preparation && !configured.rpc_urls.is_empty(), "unsignedPlan": available && capability.unsigned_transaction && !configured.rpc_urls.is_empty(), "rpcSimulation": available && capability.rpc_simulation && !configured.rpc_urls.is_empty(), "createDestinationAta":available && capability.account_creation && !configured.rpc_urls.is_empty(), "wrapSourceSol": available && capability.native_funding && !configured.rpc_urls.is_empty() && (pool.token0 == xone_domain::pump_amm::WSOL || pool.token1 == xone_domain::pump_amm::WSOL), "unwrapDestinationSol": available && capability.native_funding && !configured.rpc_urls.is_empty() && (pool.token0 == xone_domain::pump_amm::WSOL || pool.token1 == xone_domain::pump_amm::WSOL), "walletSubmission":wallet_submission,"receiptTracking":api.receipts.is_some(),"independentLocalSimulation":local_sbf,"simulation": false},
                 });
+                if estimate_only_quote_modes.contains(&"EXACT_OUT") {
+                    if let Some(reason) = xone_routing::exact_out::missing_funded_state(pool) {
+                        entry["estimateOnlyExactOutReason"] = reason.into();
+                    }
+                }
                 entry["execution"]["solanaAtomicRoutePreparation"] = (available
                     && configured.key.starts_with("solana:")
                     && !configured.rpc_urls.is_empty()

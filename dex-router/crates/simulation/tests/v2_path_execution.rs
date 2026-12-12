@@ -845,18 +845,30 @@ fn exact_in_path_rehashed_cycles_wrong_endpoints_and_later_hop_identities_reject
         }
         plan.plan_hash=hash(&serde_json::json!({"context":plan.context,"snapshot":plan.snapshot,
             "allocation":plan.allocation,"min_buy_amount":plan.min_buy_amount,"economic_policy_hash":plan.economic_policy_hash})).unwrap();
-        if mode != 8 {
-            xone_execution_plan::verify_plan_hash(&plan).unwrap();
+        // Rehashing cannot bypass structural checks. Direction and physical
+        // pool identity, however, require the bank supplied at binding time.
+        let expected = match mode {
+            0 | 1 | 3 | 4 => "EXACT_IN_INVALID_ALLOCATION_PATH",
+            2 => "EXECUTION_PATH_MISMATCH",
+            5 => "EXECUTION_FACTORY_MISMATCH",
+            6 => "V2_SWAP_SNAPSHOT_BANK",
+            7 => "V2_SWAP_TOKEN_BEHAVIOR",
+            8 => "EXACT_IN_INVALID_ALLOCATION",
+            _ => unreachable!(),
+        };
+        let verified = xone_execution_plan::verify_plan_hash(&plan);
+        if matches!(mode, 0 | 1 | 3 | 4 | 8) {
+            assert_eq!(verified.unwrap_err().0, expected, "{mode}");
+        } else {
+            verified.unwrap();
         }
-        assert!(
-            xone_execution_plan::bind_v2_execution(
-                &plan,
-                &pools,
-                &b.executor,
-                std::slice::from_ref(&b.executor.target)
-            )
-            .is_err(),
-            "{mode}"
-        );
+        let rejected = xone_execution_plan::bind_v2_execution(
+            &plan,
+            &pools,
+            &b.executor,
+            std::slice::from_ref(&b.executor.target),
+        )
+        .unwrap_err();
+        assert_eq!(rejected.0, expected, "{mode}");
     }
 }

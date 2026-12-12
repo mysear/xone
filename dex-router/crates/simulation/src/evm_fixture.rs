@@ -214,13 +214,25 @@ fn prague_history_writes_the_parent_slot_and_rejects_later_forks() {
     })).unwrap();
     let slot = (target, U256::from(1));
     let other_slot = (target, U256::from(2));
+    // Use the same detached runtime representation as FixtureState::to_image.
+    let code = Bytes::from(hex::decode(&HISTORY_STORAGE_CODE[2..]).unwrap());
+    let code_hash = keccak256(&code);
+    let account = AccountInfo {
+        nonce: 1,
+        code_hash,
+        code: None,
+        ..Default::default()
+    };
     let mut data = core::ImageData {
-        accounts: BTreeMap::from([(target, Some(AccountInfo::default()))]),
+        accounts: BTreeMap::from([(target, Some(account))]),
+        bytecodes: BTreeMap::from([(code_hash, code)]),
         storage: BTreeMap::from([(other_slot, U256::from(7))]),
         ..Default::default()
     };
     let incomplete = Arc::new(core::StateImage::new(data.clone()).unwrap());
-    assert!(apply_block_hash_history(&fixture, incomplete).is_err());
+    let missing = apply_block_hash_history(&fixture, incomplete).unwrap_err();
+    assert_eq!(missing.code, SimulationInvalidFixture);
+    assert_eq!(missing.phase, "history_storage");
     data.storage.insert(slot, U256::ZERO);
     let pre = Arc::new(core::StateImage::new(data).unwrap());
     let post = apply_block_hash_history(&fixture, pre.clone()).unwrap();
@@ -228,7 +240,9 @@ fn prague_history_writes_the_parent_slot_and_rejects_later_forks() {
     assert_eq!(pre.data().storage[&slot], U256::ZERO);
     assert_eq!(post.data().storage[&other_slot], U256::from(7));
     fixture.execution_environment.timestamp = MAINNET_OSAKA;
-    assert!(apply_block_hash_history(&fixture, pre.clone()).is_err());
+    let wrong_fork = apply_block_hash_history(&fixture, pre.clone()).unwrap_err();
+    assert_eq!(wrong_fork.code, SimulationEnvironmentMismatch);
+    assert_eq!(wrong_fork.phase, "history_storage");
     fixture.execution_environment.fork = "osaka".into();
     assert_eq!(apply_block_hash_history(&fixture, pre).unwrap().data().storage[&slot], U256::from_be_bytes([0xab; 32]));
 }

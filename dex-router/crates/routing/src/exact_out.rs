@@ -68,6 +68,9 @@ impl ExactOutPathQuote {
 }
 #[derive(Clone, Debug)]
 pub struct ExactOutSearchResult {
+    /// Only populated when the same missing evidence blocks every possible
+    /// final edge, all of which must be direct pairs of the requested tokens.
+    pub missing_direct_state: Option<&'static str>,
     pub candidate_limit_dropped: usize,
     pub search_work_limit_hit: bool,
     pub pool_limit_hit: bool,
@@ -183,6 +186,77 @@ pub fn estimate_only_pool(pool: &Pool) -> bool {
             || pool.stable.as_ref().and_then(|s| s.raw_balances()).is_none();
     }
     estimate_only_protocol(&pool.protocol)
+}
+
+pub const MISSING_V2_SWAP_STATE: &str = "MISSING_V2_SWAP_STATE";
+pub const MISSING_RAW_BALANCES: &str = "MISSING_RAW_BALANCES";
+
+/// Diagnostic for admitted reserve snapshots. Never promote the legacy
+/// protocol or infer observed balances from the reserves.
+pub fn missing_funded_state(pool: &Pool) -> Option<&'static str> {
+    use xone_domain::v2_swap;
+    use xone_protocol_math::aerodrome::{VELODROME_VOLATILE_PROFILE, VOLATILE_PROFILE};
+    if pool.token_behavior != "standard"
+        || pool.reserve0.0.is_zero()
+        || pool.reserve1.0.is_zero()
+        || pool.token0 >= pool.token1
+        || pool.pool_id == pool.token0
+        || pool.pool_id == pool.token1
+        || [&pool.pool_id, &pool.token0, &pool.token1]
+            .iter()
+            .any(|&address| {
+                address == xone_domain::singleton::ZERO_ADDRESS
+                    || xone_domain::protocols::validate_address(address).is_err()
+            })
+    {
+        return None;
+    }
+    // Keep these deployment identities aligned with the Go parser's
+    // v2_state_proof and op_stack_v2_state_proof profiles.
+    let external =
+        |address: &str| address != pool.pool_id && address != pool.token0 && address != pool.token1;
+    match (pool.chain_key.as_str(), pool.protocol.as_str()) {
+        ("evm:1", "uniswap-v2") | ("evm:56", "pancake-v2") => {
+            let pair = pool.v2.as_ref()?;
+            let identity = if pool.protocol == "pancake-v2" {
+                pair.factory == v2_swap::PANCAKE_FACTORY
+                    && pair.code_sha256 == v2_swap::PANCAKE_PAIR_CODE_SHA256
+                    && (pool.fee_numerator, pool.fee_denominator) == (25, 10000)
+            } else {
+                pair.factory == "0x5c69bee701ef814a2b6a3edd4b1652cb9cc5aa6f"
+                    && pair.code_sha256 == v2_swap::PAIR_CODE_SHA256
+                    && (pool.fee_numerator, pool.fee_denominator) == (3, 1000)
+            };
+            (identity
+                && pair.swap.is_none()
+                && external(&pair.factory)
+                && pool.reserve0.0.bits() <= 112
+                && pool.reserve1.0.bits() <= 112)
+                .then_some(MISSING_V2_SWAP_STATE)
+        }
+        ("evm:8453", VOLATILE_PROFILE) | ("evm:10", VELODROME_VOLATILE_PROFILE) => {
+            let state = pool.stable.as_ref()?;
+            let (factory, implementation) = if pool.protocol == VOLATILE_PROFILE {
+                (
+                    "0x420dd381b31aef6683db6b902084cb0ffece40da",
+                    "0xa4e46b4f701c62e14df11b48dce76a7d793cd6d7",
+                )
+            } else {
+                (
+                    "0xf1046053aa5682b4f9a81b5481394da16be5ff5a",
+                    "0x95885af5492195f0754be71ad1545fe81364e531",
+                )
+            };
+            (state.factory == factory
+                && external(factory)
+                && state.implementation == implementation
+                && external(implementation)
+                && state.raw_balance0.is_none()
+                && state.raw_balance1.is_none())
+            .then_some(MISSING_RAW_BALANCES)
+        }
+        _ => None,
+    }
 }
 
 pub fn estimate_only_protocol(protocol: &str) -> bool {
@@ -1220,6 +1294,9 @@ fn search_candidates(
         result.traversal_limit_hit |= traversal.is_some_and(|phase| phase.exhausted);
         result.traversal = traversal;
         result.budget_exhausted |= result.traversal_limit_hit;
+        if result.budget_exhausted {
+            result.missing_direct_state = None;
+        }
         result
     })
 }
@@ -1260,9 +1337,36 @@ fn search_candidates_inner(
     for (pool_id, reason) in xone_domain::unavailable_pool_reasons(pools.iter())? {
         excluded.entry(pool_id).or_insert(reason);
     }
+    let mut missing_direct_state = None;
+    let mut missing_edges = 0;
+    let mut conflicting_pair = false;
     for p in pools {
         execution.check_budget()?;
-        if let Some(reason) = exclude(p) {
+        let exclusion = exclude(p);
+        if let Some(funds) = funds.filter(|_| {
+            (p.token0 == sell && p.token1 == buy) || (p.token1 == sell && p.token0 == buy)
+        }) {
+            let reason = missing_funded_state(p).filter(|_| {
+                exclusion.is_none()
+                    && !excluded.contains_key(&p.pool_id)
+                    && output
+                        < if p.token0 == sell {
+                            &p.reserve1
+                        } else {
+                            &p.reserve0
+                        }
+                    && ![funds.sender, funds.recipient]
+                        .iter()
+                        .any(|a| a.eq_ignore_ascii_case(sell) || a.eq_ignore_ascii_case(buy))
+            });
+            if reason.is_none() || (missing_edges > 0 && reason != missing_direct_state) {
+                conflicting_pair = true;
+            } else {
+                missing_direct_state = reason;
+                missing_edges += 1;
+            }
+        }
+        if let Some(reason) = exclusion {
             excluded
                 .entry(p.pool_id.clone())
                 .or_insert_with(|| reason.into());
@@ -2129,6 +2233,11 @@ fn search_candidates_inner(
     }
     execution.check_deadline()?;
     Ok(ExactOutSearchResult {
+        missing_direct_state: missing_direct_state.filter(|_| {
+            !conflicting_pair
+                && candidates.is_empty()
+                && missing_edges == graph.incoming_edges(buy).len()
+        }),
         candidate_limit_dropped,
         search_work_limit_hit: search_work_limit_hit || repricing_limit_hit.get(),
         pool_limit_hit,

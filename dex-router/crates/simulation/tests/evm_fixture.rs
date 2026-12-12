@@ -437,6 +437,92 @@ fn actual_balances_not_quotes_and_probe_nonce_changes_are_discarded() {
     assert_eq!(out.usage.executions, 13);
     assert_eq!(out.receipt_hash.len(), 64);
 }
+// This local token control burns floor(amount * bps / 10000) on transfer.
+// Use a funded router to isolate the output transfer from the swap formula.
+fn taxed_output_token(bps: u16) -> Vec<u8> {
+    let mut transfer = vec![
+        0x60, 36, 0x35, 0x33, 0x54, 0x03, 0x33, 0x55, // balances[caller] -= amount
+        0x61, 0x27, 0x10, 0x60, 36, 0x35, 0x61, // denominator, amount, PUSH2 bps
+    ];
+    transfer.extend(bps.to_be_bytes());
+    transfer.extend([
+        0x02, 0x04, 0x60, 36, 0x35, 0x03, // amount - (amount * bps / 10000)
+        0x60, 4, 0x35, 0x54, 0x01, 0x60, 4, 0x35, 0x55, // balances[to] += net
+    ]);
+    transfer.extend(ret(&[num(1)]));
+    dispatch(
+        vec![
+            (
+                "balanceOf(address)",
+                vec![0x60, 4, 0x35, 0x54, 0x5f, 0x52, 0x60, 32, 0x5f, 0xf3],
+            ),
+            ("transfer(address,uint256)", transfer),
+        ],
+        vec![0x5f, 0x5f, 0xfd],
+    )
+}
+
+#[test]
+fn transfer_tax_is_measured_even_when_the_router_returns_the_gross_quote() {
+    for bps in [0u16, 25, 100, 10_000] {
+        let mut c = case(0, false);
+        let gross: u64 = c
+            .bound
+            .plan
+            .allocation
+            .gross_buy_amount
+            .to_string()
+            .parse()
+            .unwrap();
+        let mut swap = vec![];
+        set_balance(&mut swap, TOKEN0, CALLER, 90_000);
+        let mut sel = [0; 32];
+        sel[..4].copy_from_slice(&selector("transfer(address,uint256)"));
+        for (offset, word) in [(0, sel), (4, addr_word(RECIPIENT)), (36, num(gross))] {
+            swap.push(0x7f);
+            swap.extend(word);
+            swap.extend([0x60, offset, 0x52]);
+        }
+        swap.extend([0x5f, 0x5f, 0x60, 68, 0x5f, 0x5f, 0x73]);
+        swap.extend(hex::decode(&TOKEN1[2..]).unwrap());
+        // Revert if the token call fails, even for the 100% burn case.
+        swap.extend([
+            0x62, 1, 0x86, 0xa0, 0xf1, 0x58, 0x60, 8, 0x01, 0x57, 0x5f, 0x5f, 0xfd, 0x5b,
+        ]);
+        let reported = [num(32), num(2), num(10_000), num(gross)];
+        swap.extend(ret(&reported));
+        let router = dispatch(vec![("factory()", ret(&[addr_word(FACTORY)]))], swap);
+        for row in &mut c.fixture.accounts {
+            if row.address == ROUTER {
+                row.code = format!("0x{}", hex::encode(&router));
+            } else if row.address == TOKEN1 {
+                row.code = format!("0x{}", hex::encode(taxed_output_token(bps)));
+                row.storage.push(StorageEntry {
+                    slot: format!("0x{}", hex::encode(addr_word(ROUTER))),
+                    value: format!("0x{}", hex::encode(num(gross))),
+                });
+            }
+        }
+        rebind_control(&mut c);
+        let out = run(&c).unwrap();
+        let net = gross - gross * u64::from(bps) / 10_000;
+        assert_eq!(out.execution.status, EvmStatus::Success);
+        assert_eq!(
+            out.execution.output,
+            format!("0x{}", hex::encode(reported.concat()))
+        );
+        assert_eq!(out.actual_input_consumed.to_string(), "10000");
+        assert_eq!(out.balances.recipient_buy_before.to_string(), "7");
+        assert_eq!(
+            out.balances.recipient_buy_after.to_string(),
+            (7 + net).to_string()
+        );
+        assert_eq!(out.actual_buy_amount.to_string(), net.to_string());
+        assert_eq!(out.matches_plan, bps == 0);
+        assert!(!out.verified);
+    }
+}
+
 #[test]
 fn ordinary_revert_keeps_actual_gas_nonce_and_zero_deltas() {
     let out = run(&case(5, true)).unwrap();
