@@ -17,6 +17,8 @@ const solc = require(path.join(stable, 'solc07'));
 const {defaultAbiCoder: abi, keccak256, sha256, hexZeroPad} = ethers.utils;
 const dir = path.resolve(process.argv[2]);
 const binary = path.resolve(process.argv[3]);
+const split = process.argv[4]==='--split';
+assert(process.argv.length===4 || (split && process.argv.length===5),'unexpected arguments');
 const save = (name, data) => fs.writeFileSync(path.join(dir, name), JSON.stringify(data)+'\n', {flag:'wx'});
 const artifact = (pkg, name, digest) => {
   const raw = fs.readFileSync(path.join(sdk,pkg,'artifacts/contracts',name+'.sol',name+'.json'));
@@ -76,7 +78,7 @@ contract ApprovedToken is ReferenceToken {
     assert.equal(await pool.fee(),fee);
     await mined(pool.initialize((1n<<96n).toString()));
     await mined(caller.register(addr(pool)));
-    await mined(caller.mintPosition(addr(pool),-600,600,'1000000000000',{gasLimit:12000000}));
+    await mined(caller.mintPosition(addr(pool),-600,600,split?'1000000000':'1000000000000',{gasLimit:12000000}));
     pools.set(fee,pool);
   }
   assert.notEqual(addr(pools.get(500)),addr(pools.get(3000)));
@@ -153,11 +155,10 @@ contract ApprovedToken is ReferenceToken {
   return {h,from,recipient,tokens,router,sell,buy,context,pools};
 }
 
-const {checkRanking}=require('./arbitrum_v3_oracle.cjs');
+const {checkRanking,checkSplitRanking}=require('./arbitrum_v3_oracle.cjs');
 const {once}=require('node:events');
 
-function decodeSwap(router, data) {
-  const {name,args:[params]}=router.interface.parseTransaction({data});
+function decodeSwap({name,args:[params]}) {
   assert(['exactInput','exactOutput'].includes(name));
   const exactOut=name==='exactOutput';
   const packed=params.path;
@@ -167,6 +168,16 @@ function decodeSwap(router, data) {
   assert([500,3000].includes(fee));
   return {fee,exactOut,sell:exactOut?last:first,buy:exactOut?first:last,
     recipient:params.recipient.toLowerCase(),amount:String(exactOut?params.amountOut:params.amountIn)};
+}
+
+function decodePlan(router,data) {
+  const tx=router.interface.parseTransaction({data});
+  if(tx.name!=='multicall') return [decodeSwap(tx)];
+  assert(split);
+  assert.equal(tx.args[0].length,2);
+  const legs=tx.args[0].map(data=>decodeSwap(router.interface.parseTransaction({data})));
+  assert.notEqual(legs[0].fee,legs[1].fee);
+  return legs;
 }
 
 function feeServer({h,from,router,context}, scenario) {
@@ -193,9 +204,13 @@ function feeServer({h,from,router,context}, scenario) {
       const [to,creation,calldata]=iface.decodeFunctionData('gasEstimateL1Component',params[0].data);
       assert.equal(to.toLowerCase(),addr(router));
       assert.equal(creation,false);
-      const swap=decodeSwap(router,calldata);
-      const gas=scenario.expensive && swap.fee===500?250000n:posterGas;
-      scenario.calls.set(calldata,{...swap,gas:String(gas)});
+      const legs=decodePlan(router,calldata);
+      let gas=posterGas;
+      if(scenario.expensive) {
+        if(split && legs.length===2) gas=1200000n;
+        if(!split && legs[0].fee===500) gas=250000n;
+      }
+      scenario.calls.set(calldata,{legs,gas:String(gas)});
       result=iface.encodeFunctionResult('gasEstimateL1Component',[gas,sourceFee,10n**9n]);
     }
     res.setHeader('content-type','application/json');
@@ -210,8 +225,8 @@ function feeServer({h,from,router,context}, scenario) {
   });
 }
 
-// Replay both candidates independently, always restoring the same initial bank.
-async function executeCandidate(provider,setup,tokens,candidate,fee) {
+// Replay every candidate independently, always restoring the same initial bank.
+async function executeCandidate(provider,setup,tokens,candidate,legs) {
   const {from,recipient,router,context,pools}=setup;
   const {transaction,outcome,costs}=candidate;
   assert.equal(transaction.from,from);
@@ -224,32 +239,45 @@ async function executeCandidate(provider,setup,tokens,candidate,fee) {
     const tx=await provider.getSigner(0).sendTransaction({to:addr(router),data:transaction.data,gasLimit:context.gas_limit});
     const receipt=await tx.wait();
     assert.equal(receipt.status,1);
-    const pool=pools.get(fee);
-    const swaps=receipt.logs.filter(log=>log.topics[0]===pool.interface.getEventTopic('Swap'));
-    assert.deepEqual(swaps.map(log=>log.address.toLowerCase()),[addr(pool)]);
+    const iface=pools.get(500).interface;
+    const swaps=receipt.logs.filter(log=>log.topics[0]===iface.getEventTopic('Swap'));
+    assert.deepEqual(swaps.map(log=>log.address.toLowerCase()),legs.map(l=>addr(pools.get(l.fee))));
+    const executed=swaps.map((log,index)=>{
+      const {fee,amount,exactOut}=legs[index];
+      const {amount0,amount1,recipient:to}=iface.parseLog(log).args;
+      assert.equal(to.toLowerCase(),recipient);
+      const [deltaIn,deltaOut]=addr(tokens[0])===setup.sell?[amount0,amount1]:[amount1,amount0];
+      assert(deltaIn.gt(0)&&deltaOut.lt(0));
+      const input=deltaIn.toString(),output=deltaOut.mul(-1).toString();
+      assert.equal(exactOut?output:input,amount);
+      return {fee,amount,input,output};
+    });
     const after=await balances();
     const input=before[0].sub(after[0]).toString(),output=after[1].sub(before[1]).toString();
     const gasUnits=receipt.gasUsed.toString();
     const debit=String(BigInt(context.gas_price)*BigInt(gasUnits));
+    assert.equal(executed.reduce((n,l)=>n+BigInt(l.input),0n),BigInt(input));
+    assert.equal(executed.reduce((n,l)=>n+BigInt(l.output),0n),BigInt(output));
     assert.equal(input,outcome.actual_input_consumed);
     assert.equal(output,outcome.actual_buy_amount);
     assert.equal(gasUnits,costs.gasUnits);
     assert.equal(debit,costs.payerNetNativeDebit);
-    return {fee,pool:addr(pool),input,output,gasUnits,debit,ganacheReceipt:receipt.transactionHash};
+    const single=legs.length===1?{fee:legs[0].fee,pool:addr(pools.get(legs[0].fee))}:{};
+    return {...single,legs:executed,input,output,gasUnits,debit,ganacheReceipt:receipt.transactionHash};
   } finally {
     assert(await provider.send('evm_revert',[snap]));
   }
 }
 
 async function replay(provider, setup, scenario, ready, exactOut, reverse) {
-  const {parseQuoteResponse,quoteFeesMatch,arbitrumCommitmentMatches}=await import('../../../frontend/src/model.js');
+  const {parseQuoteResponse,quoteFeesMatch,arbitrumCommitmentMatches,quoteBudgetText}=await import('../../../frontend/src/model.js');
   const {from,recipient,router}=setup;
   const tokens=reverse?[...setup.tokens].reverse():setup.tokens;
   const [sell,buy]=tokens.map(addr);
   const mode=exactOut?'EXACT_OUT':'EXACT_IN';
   const direction=reverse?'ONE_FOR_ZERO':'ZERO_FOR_ONE';
-  const {single,expensive,calls}=scenario;
-  const amount=single?'1000000':'85000';
+  const {single,expensive,calls,budget}=scenario;
+  const amount=split?'3000000':single?'1000000':'85000';
   const prefix=(single?'':scenario.name+'-')+direction+'-'+mode;
   calls.clear();
   async function post(endpoint, body, reject=false) {
@@ -272,8 +300,34 @@ async function replay(provider, setup, scenario, ready, exactOut, reverse) {
   const q=await post('/v1/quotes',req);
   // Only the original quote may establish coverage, never the follow-up simulation.
   const inquiries=new Map(calls);
-  const expected=single?[3000]:[500,3000];
-  assert.deepEqual([...inquiries.values()].map(i=>i.fee).sort((a,b)=>a-b),expected,prefix+' fee inquiries');
+  const cost=q.quality.costRanking;
+  const budgetText=quoteBudgetText(q.quality);
+  // Finishing exactly at the cap does not itself prove a candidate was skipped.
+  const truncated=cost.unavailableReasons.MAX_SIMULATION_PLANS>0;
+  assert.equal(q.quality.budgetReasons.includes('SIMULATION_LIMIT'),truncated);
+  assert.equal(budgetText.includes('成本模拟次数上限'),truncated);
+  assert.equal(cost.simulationBudgetExhausted,truncated);
+  if(truncated) {
+    assert.equal(q.quality.budgetExhausted,true);
+    assert.equal(cost.simulationAttempts,cost.maxSimulationPlans);
+  }
+  if(split) {
+    assert.equal(q.quality.allocationSearch.configuredMaxSplits,2);
+    assert.equal(q.quality.allocationSearch.splitParts,4);
+    assert.equal(cost.maxSimulationPlans,budget?1:16);
+    assert.equal(cost.simulationAttempts,inquiries.size);
+    assert.match(q.quality.optimalityClaim,/^ARBITRUM_ESTIMATED_FEE_OBJECTIVE_WITHIN_EVALUATED_/);
+    if(budget) {
+      assert.equal(inquiries.size,1);
+      assert(truncated);
+    } else {
+      assert([...inquiries.values()].some(i=>i.legs.length===2),'split was never priced');
+      assert([...inquiries.values()].some(i=>i.legs.length===1 && i.legs[0].fee===500),'missing baseline');
+    }
+  } else {
+    const expected=single?[3000]:[500,3000];
+    assert.deepEqual([...inquiries.values()].map(i=>i.legs[0].fee).sort((a,b)=>a-b),expected,prefix+' fee inquiries');
+  }
   const endpoint='/v1/quotes/'+q.quoteId+'/simulate';
   const sim=await post(endpoint,{});
   const verifiedQuoteError=await post('/v1/quotes',{...req,verification:'VERIFIED'},true);
@@ -293,10 +347,13 @@ async function replay(provider, setup, scenario, ready, exactOut, reverse) {
   assert.equal(sim.outcome.actual_input_consumed,q.consumedIn);
   assert.equal(sim.outcome.actual_buy_amount,q.grossBuyAmount);
   assert.equal(exactOut?q.grossBuyAmount:q.consumedIn,amount);
-  const fee=decodeSwap(router,sim.transaction.data).fee;
-  assert.equal(fee,single||expensive?3000:500);
-  assert.equal(q.routes.length,1);
-  assert.deepEqual((q.routes[0].path??q.routes[0]).edges.map(e=>e.pool_id),[addr(setup.pools.get(fee))]);
+  const selected=decodePlan(router,sim.transaction.data);
+  const fee=selected.length===1?selected[0].fee:undefined;
+  if(split) {
+    assert.equal(selected.length,expensive||budget?1:2);
+    if(expensive||budget) assert.equal(fee,500);
+  } else assert.equal(fee,single||expensive?3000:500);
+  assert.deepEqual(q.routes.map(r=>(r.path??r).edges.map(e=>e.pool_id)),selected.map(l=>[addr(setup.pools.get(l.fee))]));
   assert(inquiries.has(sim.transaction.data));
   assert.equal(sim.transaction.to,addr(router));
   assert.equal(sim.costs.l1DataNative,String(sourceFee*posterGas));
@@ -308,30 +365,36 @@ async function replay(provider, setup, scenario, ready, exactOut, reverse) {
 
   const {candidateExecutions,selectedPlanHash}=q.quality.costRanking;
   assert.equal(candidateExecutions[selectedPlanHash].transaction.data,sim.transaction.data);
-  assert.equal(Object.keys(candidateExecutions).length,expected.length);
+  assert.equal(Object.keys(candidateExecutions).length,inquiries.size);
   const baseline=new Map(),candidates=[];
   for(const [planHash,candidate] of Object.entries(candidateExecutions)) {
     const data=candidate.transaction.data;
     const inquiry=inquiries.get(data);
     assert(inquiry,'missing quote-time inquiry');
-    const tier=inquiry.fee;
-    assert(!baseline.has(tier));
-    const gas=expensive&&tier===500?'250000':'321';
-    assert.deepEqual(inquiry,{fee:tier,exactOut,sell,buy,recipient,amount,gas});
+    inquiries.delete(data);
+    const {legs,gas}=inquiry;
+    assert.equal(legs.reduce((n,l)=>n+BigInt(l.amount),0n),BigInt(amount));
+    for(const leg of legs) {
+      assert(BigInt(leg.amount)>0n);
+      assert.deepEqual(leg,{fee:leg.fee,exactOut,sell,buy,recipient,amount:leg.amount});
+    }
     const costs=candidate.costs;
     assert.deepEqual(costs.arbitrumFeeEstimate.anchor,setup.h);
     assert.equal(costs.arbitrumFeeEstimate.gasEstimateForL1,gas);
     assert.equal(costs.l1DataNative,String(sourceFee*BigInt(gas)));
-    const receipt=await executeCandidate(provider,setup,tokens,candidate,tier);
-    baseline.set(tier,receipt.debit);
+    const receipt=await executeCandidate(provider,setup,tokens,candidate,legs);
+    if(!split) baseline.set(receipt.fee,receipt.debit);
     candidates.push({...receipt,planHash,posterGas:gas,calldataHash:keccak256(data)});
   }
-  const winner=candidates.find(c=>c.fee===fee);
+  assert.equal(inquiries.size,0);
+  const winner=candidates.find(c=>c.planHash===selectedPlanHash);
   assert.equal(winner.input,q.consumedIn);
   assert.equal(winner.output,q.grossBuyAmount);
-  const ranking=single?undefined:checkRanking({q,sim,req,reverse,fee,expensive,sourceFee,baseline});
+  const ranking=split?checkSplitRanking({q,sim,req,reverse,sourceFee,candidates,expensive,budget})
+    :single?undefined:checkRanking({q,sim,req,reverse,fee,expensive,sourceFee,baseline});
   return {scenario:scenario.name,mode,direction,verifiedQuoteError,verifiedSimulationError,frontendFeesMatched:true,
-    input:q.consumedIn,output:q.grossBuyAmount,feeAtoms:q.feeAdjustedAmount.feeAtoms,
+    input:q.consumedIn,output:q.grossBuyAmount,feeAtoms:q.feeAdjustedAmount.feeAtoms,budgetText,
+    attempts:cost.simulationAttempts,budgetReasons:q.quality.budgetReasons,selectedPlanHash,
     posterWei:sim.costs.l1DataNative,ganacheReceipt:winner.ganacheReceipt,fee,candidates,ranking};
 }
 
@@ -351,28 +414,36 @@ async function main(){
     const config=JSON.parse(fs.readFileSync(path.join(root,'dex-router/config/config-test.yaml')));
     config.chains=[{...config.chains[0],key:chain,genesis_hash:genesis,rpc_urls:[rpc]}];
     config.api.quote_timeout_ms=60000;
-    Object.assign(config.routing,{quote_ttl_ms:60000,max_splits:1,max_state_age_ms:300000});
+    const fixtureLifetimeMs=split?600000:300000;
+    Object.assign(config.routing,{quote_ttl_ms:60000,max_splits:1,max_state_age_ms:fixtureLifetimeMs});
+    if(split) Object.assign(config.routing,{max_splits:2,split_parts:4});
     const prices=JSON.parse(execFileSync('python3.11',['-c',`
 from native_valuation_vectors import policy,sign
 import json,sys
-h,tokens=json.load(sys.stdin)
+h,tokens,lifetime=json.load(sys.stdin)
 a={k:h[k] for k in ('chain_key','genesis_hash','block_number','block_hash','parent_hash')}
 a['timestamp_ms']=h['timestamp']*1000
 p=[policy(h['chain_key'],h['genesis_hash'],t) for t in tokens]
-for i in p: i.update(max_age_ms=300000,max_validity_ms=300000)
-print(json.dumps([p,[sign(i,a,1,10**10,until=a['timestamp_ms']+300000) for i in p]]))
-`],{cwd:__dirname,input:JSON.stringify([h,[sell,buy]])}));
+for i in p: i.update(max_age_ms=lifetime,max_validity_ms=lifetime)
+print(json.dumps([p,[sign(i,a,1,10**10,until=a['timestamp_ms']+lifetime) for i in p]]))
+`],{cwd:__dirname,input:JSON.stringify([h,[sell,buy],fixtureLifetimeMs])}));
     save('prices.json',{schema_version:1,prices:prices[1]});
     Object.assign(config.simulation,{backend:'revm-fixture',state_file:path.join(dir,'bundle.json'),
       allowed_targets:[addr(router)],max_state_bytes:8388608,max_state_reads:8192,
       max_instructions:2000000,max_memory_bytes:67108864,timeout_ms:30000,concurrency:1,
-      candidate_cost_max_plans:4,arbitrum_fee_rpc_url:rpc,
+      candidate_cost_max_plans:split?16:4,arbitrum_fee_rpc_url:rpc,
       native_valuation:{observations_file:path.join(dir,'prices.json'),policies:prices[0]}});
     save('config-test.yaml',config);
     const rows=[];
-    for(const name of ['single','equal','expensive']) {
+    const scenarios=split?['split','expensive','budget']:['single','equal','expensive'];
+    for(const name of scenarios) {
       // Restart the API between fee schedules to avoid cross-schedule cache hits.
-      Object.assign(scenario,{name,single:name==='single',expensive:name==='expensive'});
+      Object.assign(scenario,{name,single:name==='single',expensive:name==='expensive',budget:name==='budget'});
+      if(scenario.budget) {
+        fs.renameSync(path.join(dir,'config-test.yaml'),path.join(dir,'full-config-test.yaml'));
+        config.simulation.candidate_cost_max_plans=1;
+        save('config-test.yaml',config);
+      }
       const child=spawn(binary,scenario.single?[dir,'3000']:[dir],{stdio:'inherit'});
       await once(child,'spawn');
       try {

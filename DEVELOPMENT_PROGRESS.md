@@ -1774,6 +1774,14 @@ Avalanche C-Chain 双地址 ExactOut 支持 LFJ v2.1 与 Uniswap V3 双向多跳
 
 [Rust 回归](integration/artifacts/local/quote-round190.6VSErt/asuite190.log) 5 组 214 项通过、13 项忽略。[前端费用](integration/artifacts/local/quote-round190.6VSErt/afront190.log) 5 项通过。修复费用模拟服务断言失败时的子进程清理，[故障复验](integration/artifacts/local/quote-round190.6VSErt/cleanup190.log)确认返回 500、保留原始错误且没有遗留回放 API 进程。独立复审通过。
 
+### 最佳兑换量第六十二轮（2026-12-13）
+
+按 §13.1–13.6 增加[双池拆单与预算回放](dex-router/README.md#复跑双池拆单与预算截断)。[首次回放](integration/artifacts/local/quote-round191.04Pnhp/aarb191.log)发现 16 次候选仿真仍可能中断网格外精调。改为按实际中断计数、仿真次数、截断原因和前端文字交叉验证。达到上限本身不代表有遗漏。
+
+[拆单回放](integration/artifacts/local/quote-round191.04Pnhp/arb-b/report.json) 12 组报价、132 笔候选、252 条兑换腿。固定输入或输出 3000000，四组同数据费报价均选拆单。只提高拆单数据费后均选 500 档整单。仿真预算仅一次时也选该整单。全部 12 组均有尚未评估的方案，接口和前端均披露截断。原合约逐腿日志和余额差与计划一致，已执行候选中无更优净额。[原场景](integration/artifacts/local/quote-round191.04Pnhp/arb-legacy/report.json) 12 组 20 笔通过，[前端费用及预算](integration/artifacts/local/quote-round191.04Pnhp/afront191.log) 9 项通过。独立复审和本地验收通过。
+
+[整数域分析](integration/artifacts/local/quote-round191.04Pnhp/bound.json)按单池单调性排除无法改善毛额的区间，独立全枚举核对每方向每模式 3000001 种整数分配。双向 ExactIn 最大毛输出 2991050，ExactOut 最小毛输入 3008993。16 次预算内毛额最佳候选分别为 2991049、3008994，均差 1 个原子单位。下一步改进取整附近的候选生成，保留原预算及实际费用排序。本轮未改变生产优化器，未验证全域净额最优或主网费用，未广播交易。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

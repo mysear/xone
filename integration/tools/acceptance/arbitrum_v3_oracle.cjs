@@ -3,13 +3,12 @@
 const assert = require('node:assert/strict');
 
 const Q96 = 1n << 96n;
-const liquidity = 10n ** 12n;
 const million = 1_000_000n;
 const ceil = (n, d) => (n + d - 1n) / d;
 
 // Both pools start at price 1 with the same liquidity between ticks -600 and
 // +600. Use the token deltas of one V3 price step, rounding against the trader.
-function swap(amount, reverse, exactOut, fee) {
+function swap(amount, reverse, exactOut, fee, liquidity) {
   const retained = million - BigInt(fee);
   const scaled = liquidity * Q96;
   let next;
@@ -22,7 +21,8 @@ function swap(amount, reverse, exactOut, fee) {
       : ceil(scaled * Q96, scaled + paid * Q96);
   }
   const delta = reverse ? next - Q96 : Q96 - next;
-  assert(delta > 0n && delta * 10000n < Q96, 'outside the one-step fixture range');
+  // A 1% move in sqrt price remains strictly inside the initialized boundaries.
+  assert(delta > 0n && delta * 100n < Q96, 'outside the one-step fixture range');
   if (exactOut) {
     const paid = reverse ? ceil(liquidity * delta, Q96) : ceil(scaled * delta, Q96 * next);
     return {input:ceil(paid * million, retained), output:amount};
@@ -45,7 +45,7 @@ function checkRanking({q,sim,req,reverse,fee,expensive,sourceFee,baseline}) {
   const executions = Object.entries(ranking.candidateExecutions);
   assert.equal(executions.length, 2);
   const candidates = [500,3000].map(tier => {
-    const {input,output} = swap(amount,reverse,exactOut,tier);
+    const {input,output} = swap(amount,reverse,exactOut,tier,10n ** 12n);
     const gross = exactOut ? input : output;
     const localWei = BigInt(baseline.get(tier));
     assert(localWei > 0n);
@@ -85,4 +85,108 @@ function checkRanking({q,sim,req,reverse,fee,expensive,sourceFee,baseline}) {
   return {grossWinner:low.tier,netWinner:winner.tier,candidates};
 }
 
-module.exports = {checkRanking};
+function checkSplitRanking({q,sim,req,reverse,sourceFee,candidates,expensive,budget}) {
+  assert.equal(sourceFee,20_006_000n);
+  assert(['EXACT_IN','EXACT_OUT'].includes(req.mode));
+  const exactOut = req.mode === 'EXACT_OUT';
+  const amount = BigInt(exactOut ? req.buyAmount : req.sellAmount);
+  assert.equal(amount,3_000_000n);
+  const {costRanking:ranking,allocationSearch:search} = q.quality;
+  assert.equal(search.splitParts,4);
+  assert.equal(search.configuredMaxSplits,2);
+  assert.equal(ranking.costAdjustmentApplied,true);
+  assert.equal(ranking.objective,exactOut ? 'MINIMUM_INPUT_PLUS_CANDIDATE_COST'
+    : 'MAXIMUM_OUTPUT_MINUS_CANDIDATE_COST');
+  assert.match(q.quality.optimalityClaim,
+    /^ARBITRUM_ESTIMATED_FEE_OBJECTIVE_WITHIN_EVALUATED_(ALLOCATIONS|ORDERED_GRID)$/);
+  // Finishing exactly at the cap is not by itself an interrupted search.
+  const interrupted = ranking.optimizer.interrupted_candidates ?? 0;
+  assert(Number.isSafeInteger(interrupted) && interrupted >= 0);
+  const truncated = interrupted > 0;
+  if (budget) assert(truncated, 'one attempt must leave a competing plan unevaluated');
+  assert.equal(ranking.maxSimulationPlans,budget ? 1 : 16);
+  assert.equal(ranking.simulationAttempts,candidates.length);
+  assert(ranking.simulationAttempts <= ranking.maxSimulationPlans);
+  if (truncated) assert.equal(ranking.simulationAttempts,ranking.maxSimulationPlans);
+  assert.equal(ranking.unavailableReasons.MAX_SIMULATION_PLANS ?? 0,interrupted);
+  assert.equal(ranking.simulationBudgetExhausted,truncated);
+  assert.equal(q.quality.budgetExhausted,truncated);
+  assert.deepEqual(q.quality.budgetReasons,truncated ? ['SIMULATION_LIMIT','PRICING_INTERRUPTED'] : []);
+  assert.equal(candidates.length,Object.keys(ranking.candidateExecutions).length);
+  const better = (a,b) => exactOut ? BigInt(a) < BigInt(b) : BigInt(a) > BigInt(b);
+  const quote = (n,tier) => swap(n,reverse,exactOut,tier,10n ** 9n);
+  const gross = ({input,output}) => exactOut ? input : output;
+  // Independent pools make leg order immaterial for gross amounts. The two
+  // orders need not cost the same, so only rank fees from executed calldata.
+  const grid = [0n,1n,2n,3n,4n].map(parts => {
+    const low = amount * parts / 4n;
+    const high = amount - low;
+    const value = (low ? gross(quote(low,500)) : 0n) + (high ? gross(quote(high,3000)) : 0n);
+    return {amount500:String(low),gross:String(value)};
+  });
+  const bestGrid = grid.reduce((a,b) => better(b.gross,a.gross) ? b : a);
+  assert(better(bestGrid.gross,grid[0].gross) && better(bestGrid.gross,grid[4].gross));
+
+  const scores = candidates.map(candidate => {
+    const {planHash,legs} = candidate;
+    assert(legs.length === 1 || legs.length === 2);
+    assert.equal(new Set(legs.map(l=>l.fee)).size,legs.length);
+    let input = 0n, output = 0n;
+    for (const leg of legs) {
+      assert([500,3000].includes(leg.fee));
+      const expected = quote(BigInt(leg.amount),leg.fee);
+      assert.equal(leg.input,String(expected.input));
+      assert.equal(leg.output,String(expected.output));
+      input += expected.input;
+      output += expected.output;
+    }
+    assert.equal(exactOut ? output : input,amount);
+    assert.equal(candidate.input,String(input));
+    assert.equal(candidate.output,String(output));
+    const gas = expensive && legs.length === 2 ? 1_200_000n : 321n;
+    const localWei = BigInt(candidate.gasUnits) * 20_000_000n;
+    const posterWei = sourceFee * gas;
+    const feeAtoms = ceil(localWei + posterWei,10n ** 10n);
+    const net = exactOut ? input + feeAtoms : output - feeAtoms;
+    const {costs} = ranking.candidateExecutions[planHash];
+    assert.equal(candidate.debit,String(localWei));
+    assert.equal(candidate.posterGas,String(gas));
+    assert.equal(costs.payerNetNativeDebit,String(localWei));
+    assert.equal(costs.l1DataNative,String(posterWei));
+    assert.equal(costs.estimatedPayerNetNativeDebit,String(localWei + posterWei));
+    return {planHash,amount500:legs.find(l=>l.fee===500)?.amount ?? '0',
+      gross:String(gross({input,output})),feeAtoms:String(feeAtoms),net:String(net)};
+  });
+  const winner = scores.find(s=>s.planHash===q.planHash);
+  assert(winner && ranking.selectedPlanHash===q.planHash);
+  assert(scores.every(s=>!better(s.net,winner.net)), 'better executed allocation was discarded');
+  const selected = candidates.find(c=>c.planHash===q.planHash);
+  assert.equal(q.routes.length,selected.legs.length);
+  for (const [i,leg] of selected.legs.entries()) {
+    assert.equal(q.routes[i].amount_in,leg.input);
+    assert.equal(q.routes[i].amount_out,leg.output);
+  }
+  assert.equal(q.consumedIn,selected.input);
+  assert.equal(q.grossBuyAmount,selected.output);
+  assert.equal(q.refund,'0');
+  assert.equal(sim.costs.payerNetNativeDebit,selected.debit);
+  assert.equal(sim.costs.l1DataNative,String(sourceFee*BigInt(selected.posterGas)));
+  assert.equal(q.feeAdjustedAmount.baseAtoms,winner.gross);
+  assert.equal(q.feeAdjustedAmount.feeAtoms,winner.feeAtoms);
+  assert.equal(q.feeAdjustedAmount.signedAmountAtoms,winner.net);
+  assert.equal(q.feeAdjustedAmount.token,exactOut ? req.sellToken : req.buyToken);
+  if (budget) {
+    assert.equal(scores.length,1);
+    assert.equal(winner.amount500,String(amount));
+  } else {
+    assert(scores.some(s=>!better(bestGrid.gross,s.gross)), 'missed the grid leader');
+    assert(scores.some(s=>s.amount500===String(amount)), 'missing direct baseline');
+    assert.equal(selected.legs.length,expensive ? 1 : 2);
+    if (expensive) assert.equal(selected.legs[0].fee,500);
+    assert(scores.some(s=>better(winner.net,s.net) &&
+      (expensive ? better(s.gross,winner.gross) : s.amount500===String(amount))));
+  }
+  return {grid,bestGrid,netWinner:winner.planHash,scores};
+}
+
+module.exports = {checkRanking,checkSplitRanking,swap};
