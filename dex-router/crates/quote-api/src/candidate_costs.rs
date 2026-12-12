@@ -24,6 +24,8 @@ use xone_optimizer::cost_scoring::{fee_adjusted_objective, CandidateCost, CostRa
 use xone_state_replica::QuoteView;
 
 mod shared_baseline;
+#[cfg(test)]
+mod busy_regression;
 pub(super) use shared_baseline::verify as verify_shared_baseline;
 
 fn candidate_fee_cutoff(
@@ -159,7 +161,7 @@ pub(crate) struct Model {
     max_plans: usize,
     shared_plan_reserve: usize,
     shared_candidates_available: bool,
-    ordinary_fee_budget_exhausted: bool,
+    ordinary_fee_cutoff_reason: Option<&'static str>,
     view: Arc<QuoteView>,
     runtime: tokio::runtime::Handle,
     cancelled: Arc<AtomicBool>,
@@ -220,7 +222,7 @@ impl Model {
             max_plans,
             shared_plan_reserve: 0,
             shared_candidates_available: false,
-            ordinary_fee_budget_exhausted: false,
+            ordinary_fee_cutoff_reason: None,
             view,
             runtime: tokio::runtime::Handle::current(),
             cancelled,
@@ -245,9 +247,9 @@ impl Model {
         *self.unavailable.entry(reason.into()).or_default() += 1;
         Ok(CandidateCost::Unavailable)
     }
-    fn budget_exhausted(&mut self, reason: &str) -> Result<CandidateCost> {
+    fn budget_exhausted(&mut self, reason: &'static str) -> Result<CandidateCost> {
         *self.unavailable.entry(reason.into()).or_default() += 1;
-        self.ordinary_fee_budget_exhausted = true;
+        self.ordinary_fee_cutoff_reason = Some(reason);
         Ok(if self.shared_candidates_available {
             CandidateCost::SharedBasisAfterFeeBudget
         } else {
@@ -351,6 +353,16 @@ impl Model {
                     Ok(CandidateCost::Interrupted)
                 }
             }
+            // A timed-out job may still hold the worker permit during cleanup.
+            // Stop at admission failure rather than invalidate previously priced
+            // FAST EVM plans. A genuinely unpriced plan still needs raw ranking.
+            "SIMULATION_BUSY"
+                if self.solana_api.is_none()
+                    && self.ordinary_fee_bounds.as_ref().is_some_and(|b| b.best.is_some())
+                    && self.unavailable.keys().all(|code| code == "SIMULATION_ATTEMPT_DEADLINE") =>
+            {
+                self.budget_exhausted("SIMULATION_BUSY")
+            }
             code if executor_outside_scope(code) || retryable_worker_absence(code) => {
                 self.missing(code)
             }
@@ -427,7 +439,7 @@ impl Model {
             return Ok(CandidateCost::ZeroFeeBoundDominated);
         }
         let shared_basis_after_fee_budget =
-            self.ordinary_fee_budget_exhausted && self.shared_candidates_available;
+            self.ordinary_fee_cutoff_reason.is_some() && self.shared_candidates_available;
         if shared_basis_after_fee_budget && !retain_pending {
             return Ok(CandidateCost::SharedBasisAfterFeeBudget);
         }
@@ -782,12 +794,16 @@ impl Model {
             "additionalOperationsIncluded":false,"productionVerified":false,
             "maxSimulationPlans":self.max_plans,
             "sharedSimulationPlansReserved":self.shared_plan_reserve,
-            "sharedSearchContinuedAfterFeeBudget":self.ordinary_fee_budget_exhausted && self.shared_candidates_available,
+            "sharedSearchContinuedAfterFeeBudget":self.ordinary_fee_cutoff_reason.is_some() && self.shared_candidates_available,
             "simulationAttempts":self.attempts,"simulationAttemptDeadlineHits":self.attempt_deadline_hits,
             "simulationBudgetExhausted":deadline_hit || self.attempt_deadline_hits > 0 || self.unavailable.contains_key("MAX_SIMULATION_PLANS"),
             "simulationDeadlineHit":deadline_hit,"simulationRetryable":retryable,"unavailableReasons":self.unavailable,
             "selectedPlanHash":selected_hash,"selectedExecution":self.evidence.get(selected_hash),
             "candidateExecutions":self.evidence});
+        if self.ordinary_fee_cutoff_reason == Some("SIMULATION_BUSY") {
+            value["simulationBudgetExhausted"] = true.into();
+            value["simulationBusyCutoff"] = true.into();
+        }
         if self.view.reference.block.chain_key == "evm:42161" {
             value["scope"] = ARBITRUM_RANKING.into();
             value["authority"] = "LOCAL_EVM_AND_CONFIGURED_NITRO_NODE_AND_ORACLE_QUORUM".into();

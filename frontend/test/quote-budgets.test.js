@@ -13,6 +13,20 @@ test('quote budgets preserve Router order, unknown codes and candidate counts', 
   assert.equal(quoteBudgetText(undefined), '');
 });
 
+test('a busy worker interrupts pricing without implying the plan cap was reached', () => {
+  const costRanking = {simulationRetryable:true, unavailableReasons:{SIMULATION_BUSY:1}};
+  const quality = {
+    budgetExhausted:true,
+    budgetReasons:['SIMULATION_BUSY','PRICING_INTERRUPTED'],
+    costRanking:{...costRanking, simulationBudgetExhausted:true, costAdjustmentApplied:true},
+  };
+  assert.equal(quoteBudgetText(quality), '成本模拟资源繁忙 / 成本计价中断');
+  assert.equal(quoteBudgetText({
+    budgetExhausted:false, budgetReasons:[],
+    costRanking:{...costRanking, simulationBudgetExhausted:false, costAdjustmentApplied:false},
+  }), '');
+});
+
 test('older Router flags explain truncated quotes without structured reasons', () => {
   assert.equal(quoteBudgetText({
     budgetExhausted:true, traversalBudget:{budgetExhausted:true}, costRanking:{simulationBudgetExhausted:true},

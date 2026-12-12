@@ -153,6 +153,23 @@ test('shared comparisons preserve signed one-atom differences and ignore the ord
   }
 });
 
+test('busy workers preserve a priced ranking only when the quote carries its fee evidence', () => {
+  for (const out of [false,true]) {
+    const q = sample(out);
+    const request = {...fields,kind:q.kind};
+    Object.assign(q.quality.costRanking, {simulationRetryable:true, unavailableReasons:{SIMULATION_BUSY:1}});
+    assert(quoteFeesMatch(request,q));
+    assert.equal(Object.fromEntries(quoteFeeRows(q))['报价排序依据'], '计入已折算的网络费');
+    q.feeAdjustedAmount = null;
+    q.unavailableReason = 'SELECTED_EXECUTION_FEE_UNAVAILABLE';
+    q.costs = {quoteRankingApplied:false};
+    assert.equal(quoteFeesMatch(request,q),false);
+    q.quality.costRanking.costAdjustmentApplied = false;
+    assert(quoteFeesMatch(request,q));
+    assert.equal(Object.fromEntries(quoteFeeRows(q))['报价排序依据'],undefined);
+  }
+});
+
 test('partial objectives preserve negative output and over-uint256 input without changing settlement', () => {
   for (const out of [false,true]) {
     const q = sample(out);

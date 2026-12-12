@@ -41,6 +41,7 @@ const budgetLabels = new Map([
   ['SHARED_DAG_INTEGER_LIMIT', '共享路径图整数枚举上限'],
   ['SHARED_DAG_REFINEMENT_LIMIT', '共享路径图精调上限'],
   ['SIMULATION_LIMIT', '成本模拟次数上限'],
+  ['SIMULATION_BUSY', '成本模拟资源繁忙'],
   ['SIMULATION_DEADLINE', '成本模拟总时限'],
   ['SIMULATION_ATTEMPT_DEADLINE', '单次成本模拟超时'],
   ['PRICING_INTERRUPTED', '成本计价中断'],

@@ -69,6 +69,7 @@ pub(super) fn publish(quality: &mut Value) {
             cost["simulationDeadlineHit"] == true || cost["sharedSimulationDeadlineHit"] == true,
         ),
         ("SIMULATION_ATTEMPT_DEADLINE", attempt_timed_out(cost)),
+        ("SIMULATION_BUSY", cost["simulationBusyCutoff"] == true),
         ("PRICING_INTERRUPTED", pricing_interrupted),
         (
             "VERIFICATION_LIMIT",
@@ -102,6 +103,22 @@ mod tests {
         publish(&mut quality);
         assert_eq!(quality["budgetExhausted"], false);
         assert_eq!(quality["budgetReasons"], json!([]));
+    }
+
+    #[test]
+    fn busy_only_marks_a_cut_when_it_stopped_cost_ranking() {
+        let mut quality = json!({
+            "costRanking": {"unavailableReasons":{"SIMULATION_BUSY":1},"simulationRetryable":true}
+        });
+        publish(&mut quality);
+        assert_eq!(quality["budgetExhausted"], false);
+        assert_eq!(quality["budgetReasons"], json!([]));
+
+        quality["costRanking"]["simulationBusyCutoff"] = true.into();
+        quality["costRanking"]["optimizer"] = json!({"interrupted_candidates":1});
+        publish(&mut quality);
+        assert_eq!(quality["budgetExhausted"], true);
+        assert_eq!(quality["budgetReasons"], json!(["SIMULATION_BUSY","PRICING_INTERRUPTED"]));
     }
 
     #[test]

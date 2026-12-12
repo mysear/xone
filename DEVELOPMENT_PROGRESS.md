@@ -1792,6 +1792,16 @@ Avalanche C-Chain 双地址 ExactOut 支持 LFJ v2.1 与 Uniswap V3 双向多跳
 
 [Rust 回归](integration/artifacts/local/quote-round192.m5eQS9/asuite192.log) 19 组 353 项通过、7 项忽略。[专项复验](integration/artifacts/local/quote-round192.m5eQS9/afocus192.log) 3 项通过，含新增非单位价格和大整数方向检查。[两种离线计划校验器](integration/artifacts/local/quote-round192.m5eQS9/aproj192.log)编译通过。[联合窗口与前端](integration/artifacts/local/quote-round192.m5eQS9/achecks192.log)分别通过 12 和 71 项，另验历史报价 2 份并拒绝 76 个变异。[四批对照](integration/artifacts/local/quote-round192.m5eQS9/bcompare192.log)覆盖两批各 56 条 EVM 和两批各 16 条本地 Bank 报价，样本有重复。金额、限额、路径、分配和快照与旧版一致。未验证实际 Nitro 费用，未广播交易。
 
+### 最佳兑换量第六十四轮（2026-12-13）
+
+按 §13.1、§13.3 修复[普通 EVM 快速报价](dex-router/crates/quote-api/src/candidate_costs.rs)在部分方案计价后遇到仿真繁忙时丢弃净额排序的问题。复算[上一轮原始报价](integration/artifacts/local/quote-round192.m5eQS9/arb-a/expensive-ONE_FOR_ZERO-EXACT_IN-quote.json)的九个已计价候选，按毛额选中的拆单净到账 2988206，已有整单可到账 2989259，相差 1053 个原子单位。
+
+在已有可比较计价且没有真正缺价的情况下，遇到 `SIMULATION_BUSY` 就停止当前有序候选计价。此前的单次超时不影响已得分的候选。保留共享搜索所需的分配，标记本次结果不可复用。[预算原因](dex-router/crates/quote-api/src/quote_budget.rs)与[前端](frontend/src/model.js)单独说明资源繁忙和计价中断。首次即繁忙、缺价、Solana 及 VERIFIED 原有处理保持不变。
+
+[确定性回归](dex-router/crates/quote-api/src/candidate_costs/busy_regression.rs)用相同毛额和费用构造候选，向真实优化器依次提供两次计价、一次超时和一次繁忙，两种模式均在第 4 次停止。ExactIn 净到账 2989259，ExactOut 对照用例含费支出 3010810。测试直接调用仿真失败处理逻辑，未在 Arbitrum HTTP 路径重新制造并发争用。
+
+[Rust 集中回归](integration/artifacts/local/quote-round193.blQTQq/asuite193.log) 12 组 311 项通过，7 项忽略。[前端和联合窗口](integration/artifacts/local/quote-round193.blQTQq/afront193.log)分别通过 73 项和 12 项，另验两份历史报价并拒绝 76 个变异。独立复审通过，独立单线程复验 5 项通过，与集中回归用例重复。未向公网广播交易。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)
