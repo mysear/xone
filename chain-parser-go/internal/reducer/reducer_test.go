@@ -57,6 +57,53 @@ func TestPositionBoundaryMismatchRejectsCommitEvenAfterSwap(t *testing.T) {
 	}
 }
 
+func TestPancakeV2ParentTransitionsUseCoveredDecoderAndNativeFee(t *testing.T) {
+	parent := baseline(t)
+	parent.Reference.Block.ChainKey = "evm:56"
+	parent.Reference.Block.TimestampMS = 1000
+	parent.Pools = []domain.Pool{{
+		ChainKey: "evm:56", PoolID: "pair", Protocol: "pancake-v2", Reserve0: "1000000", Reserve1: "1000000",
+		V2: &domain.V2State{Factory: domain.BNBSmartChainPancakeV2Factory, CodeSHA256: domain.PancakeV2PairCodeSHA256,
+			Swap: &domain.V2SwapState{BlockTimestampLast: 1, Price0CumulativeLast: "0", Price1CumulativeLast: "0"}},
+	}}
+	child := clone(parent)
+	block := &child.Reference.Block
+	block.ParentHash = block.Hash
+	block.Hash = "0x" + strings.Repeat("c", 64)
+	block.Number++
+	block.TimestampMS = 2000
+	blocks := []domain.FactBlock{{Block: *block}}
+	clock := child.Pools[0].V2.Swap
+	clock.RawBalance0 = "1000001"
+	decoder := domain.NativeBNBV2SwapDecoder + domain.PairLiquidityDecoderSuffix
+	if err := validateV2ParentTransitions(parent, child, blocks, decoder); err != nil {
+		t.Fatal(err)
+	}
+	clock.Price0CumulativeLast = "1"
+	for _, version := range []string{domain.NativeBNBV2SwapDecoder, domain.LegacyV2SwapDecoder + domain.PairLiquidityDecoderSuffix} {
+		if err := validateV2ParentTransitions(parent, child, blocks, version); err != nil {
+			t.Fatal("uncovered decoder", err)
+		}
+	}
+	if err := validateV2ParentTransitions(parent, child, blocks, decoder); err == nil || err.Error() != "FACT_V2_COMPLETE_POST_CLOCK" {
+		t.Fatal("unobserved price accepted", err)
+	}
+	clock.BlockTimestampLast = 2
+	clock.Price0CumulativeLast = domain.Amount(new(big.Int).Lsh(big.NewInt(1), 112).String())
+	clock.Price1CumulativeLast = clock.Price0CumulativeLast
+	child.Pools[0].Reserve0, child.Pools[0].Reserve1 = "1010000", "990124"
+	blocks[0].Liquidity = []domain.LiquidityFact{{PoolID: "pair", Kind: "SYNC", Amount0: "1010000", Amount1: "990124", LogIndex: 1}}
+	blocks[0].Swaps = []domain.SwapFact{{PoolID: "pair", Amount0In: "10000", Amount1In: "0", Amount0Out: "0", Amount1Out: "9876", LogIndex: 2}}
+	if err := validateV2ParentTransitions(parent, child, blocks, decoder); err != nil {
+		t.Fatal(err)
+	}
+	child.Pools[0].Reserve1 = "990123"
+	blocks[0].Liquidity[0].Amount1, blocks[0].Swaps[0].Amount1Out = "990123", "9877"
+	if err := validateV2ParentTransitions(parent, child, blocks, domain.NativeBNBPancakeSwapDecoder+domain.PairLiquidityDecoderSuffix); err == nil || err.Error() != "V2_COMPLETE_SWAP_INVARIANT" {
+		t.Fatal("overpayment accepted", err)
+	}
+}
+
 func TestCompleteV2CommitBindsFirstSwapAndAccumulatorToParent(t *testing.T) {
 	address := func(digit string) string { return "0x" + strings.Repeat(digit, 40) }
 	parent := baseline(t)

@@ -23,22 +23,33 @@ func (batch *accountProofBatch) verifyProvenTokenBalance(reader *Adapter, token,
 }
 
 func (batch *accountProofBatch) verifyProvenTokenBalanceFrom(reader *Adapter, token, owner string, expected domain.Amount, expectedCodeSHA, caller string, allowPush0 bool) error {
+	actual, err := batch.readProvenTokenBalanceFrom(reader, token, owner, expectedCodeSHA, caller, allowPush0)
+	if err != nil {
+		return err
+	}
+	if actual != expected {
+		return errors.New("V2_COMPLETE_TOKEN_PROOF_BALANCE")
+	}
+	return nil
+}
+
+func (batch *accountProofBatch) readProvenTokenBalanceFrom(reader *Adapter, token, owner string, expectedCodeSHA, caller string, allowPush0 bool) (domain.Amount, error) {
 	ctx := batch.ctx
 	account, err := batch.read(token, nil)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if !account.Account.Exists {
-		return errors.New("V2_COMPLETE_TOKEN_PROOF_ACCOUNT")
+		return "", errors.New("V2_COMPLETE_TOKEN_PROOF_ACCOUNT")
 	}
 	code, err := batch.readProvenViewCode(reader, token, account.Account.CodeHash)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if expectedCodeSHA != "" {
 		digest := sha256.Sum256(code)
 		if hex.EncodeToString(digest[:]) != expectedCodeSHA {
-			return errors.New("STATE_VIEW_TOKEN_CODE")
+			return "", errors.New("STATE_VIEW_TOKEN_CODE")
 		}
 	}
 	var delegate *committedViewDelegate
@@ -46,17 +57,17 @@ func (batch *accountProofBatch) verifyProvenTokenBalanceFrom(reader *Adapter, to
 	if batch.adapter.Chain.Key == "evm:10" && token == opUSDCAddress {
 		delegate, err = batch.opUSDCDelegate(reader, code, slots)
 		if err != nil {
-			return err
+			return "", err
 		}
 	} else if batch.adapter.Chain.Key == "evm:43114" {
 		delegate, err = batch.avalancheTokenDelegate(reader, token, code, slots)
 		if err != nil {
-			return err
+			return "", err
 		}
 	} else if batch.adapter.Chain.Key == "evm:8453" && token == baseUSDCAddress {
 		delegate, err = batch.readPinnedTokenDelegate(reader, token, code, slots, baseUSDCProxy)
 		if err != nil {
-			return err
+			return "", err
 		}
 	}
 	input := append(common.FromHex("0x70a08231"), common.LeftPadBytes(common.FromHex(owner), 32)...)
@@ -65,38 +76,35 @@ func (batch *accountProofBatch) verifyProvenTokenBalanceFrom(reader *Adapter, to
 			common.HexToAddress(caller), allowPush0)
 		if missing == nil {
 			if err != nil {
-				return err
+				return "", err
 			}
 			actual, err := domain.AmountFromBytes(output)
 			if err != nil {
-				return err
+				return "", err
 			}
-			if actual != expected {
-				return errors.New("V2_COMPLETE_TOKEN_PROOF_BALANCE")
-			}
-			return ctx.Err()
+			return actual, ctx.Err()
 		}
 		if len(slots) >= committedViewSlots {
-			return errors.New("V2_COMPLETE_TOKEN_PROOF_SLOT_LIMIT")
+			return "", errors.New("V2_COMPLETE_TOKEN_PROOF_SLOT_LIMIT")
 		}
 		// A sealed empty storage root proves zero without a separate key request.
 		value, e := account.StorageValue(missing.Hex())
 		if e != nil {
 			proof, e := batch.read(token, []string{missing.Hex()})
 			if e != nil {
-				return e
+				return "", e
 			}
 			if proof.Account.CodeHash != account.Account.CodeHash || proof.Account.StorageRoot != account.Account.StorageRoot {
-				return errors.New("V2_COMPLETE_TOKEN_PROOF_CHANGED")
+				return "", errors.New("V2_COMPLETE_TOKEN_PROOF_CHANGED")
 			}
 			value, e = proof.StorageValue(missing.Hex())
 			if e != nil {
-				return e
+				return "", e
 			}
 		}
 		slots[*missing] = common.HexToHash(value)
 	}
-	return errors.New("V2_COMPLETE_TOKEN_PROOF_SLOT_LIMIT")
+	return "", errors.New("V2_COMPLETE_TOKEN_PROOF_SLOT_LIMIT")
 }
 
 func (batch *accountProofBatch) readProvenViewCode(reader *Adapter, address, codeHash string) ([]byte, error) {

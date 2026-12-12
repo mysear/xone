@@ -1224,6 +1224,11 @@ fn step_rate(pool: &Pool, edge: &Edge) -> Option<(BigUint, BigUint, Scope)> {
     let (fee_factor, fee_denominator, scope) = match pool.protocol.as_str() {
         "uniswap-v2" | "sushiswap-v2" | "pancake-v1" | "pancake-v2" => {
             pool.validate().ok()?;
+            if pool.v2.as_ref().and_then(|v| v.swap.as_ref()).is_some_and(|state|
+                state.raw_balance0 != pool.reserve0 || state.raw_balance1 != pool.reserve1)
+            {
+                return None;
+            }
             let scope = match pool.protocol.as_str() {
                 "pancake-v1" => Scope::WithSupportedV2,
                 "pancake-v2" => Scope::WithPancakeV2,

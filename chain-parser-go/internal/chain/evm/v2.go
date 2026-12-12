@@ -33,7 +33,7 @@ func verifyPairReserveEvents(ctx context.Context, logs iter.Seq2[uint64, Log], p
 		amounts := [2]domain.Amount{pool.Reserve0, pool.Reserve1}
 		if profile, ok := domain.Protocol(pool.Protocol); ok && profile.Family == "v2" {
 			state := reserveState{amounts: amounts, topic: v2SyncTopic, width: 112}
-			if pool.Protocol == domain.V2CompleteProtocol && pool.V2 != nil {
+			if pool.V2 != nil {
 				state.clock = pool.V2.Swap
 			}
 			scope[pool.PoolID] = state

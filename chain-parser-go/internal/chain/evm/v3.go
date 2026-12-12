@@ -195,7 +195,7 @@ func verifyV3PriceEvents(ctx context.Context, logs iter.Seq2[uint64, Log], pools
 }
 
 func verifyReceiptPoolTransitions(ctx context.Context, chain config.Chain, groups ...[]Receipt) error {
-	if err := verifyCompleteV2ReceiptTransitions(ctx, chain.Pools, groups...); err != nil {
+	if err := verifyCompleteV2ReceiptTransitions(ctx, chain, groups...); err != nil {
 		return err
 	}
 	scope := make(map[string]*v3ReceiptReplay)

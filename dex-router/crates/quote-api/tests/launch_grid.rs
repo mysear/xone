@@ -9,6 +9,7 @@ use std::{
     collections::BTreeSet,
     env,
     fs::{self, File},
+    io::Write,
     path::{Path, PathBuf},
 };
 use tower::ServiceExt;
@@ -76,10 +77,43 @@ enum Mode {
     Plans,
     Capabilities,
     DerivedVolatile,
+    DerivedPairs,
+    Enriched,
 }
 
+impl Mode {
+    fn derives(self, id: &str) -> bool {
+        (matches!(self, Self::DerivedVolatile | Self::Enriched) && volatile::IDS.contains(&id))
+            || (matches!(self, Self::DerivedPairs | Self::Enriched) && pairs::IDS.contains(&id))
+    }
+
+    fn derived_count(self) -> usize {
+        match self {
+            Self::DerivedVolatile => volatile::IDS.len(),
+            Self::DerivedPairs => pairs::IDS.len(),
+            Self::Enriched => volatile::IDS.len() + pairs::IDS.len(),
+            _ => 0,
+        }
+    }
+}
+
+#[path = "launch_grid/pairs.rs"]
+mod pairs;
 #[path = "launch_grid/volatile.rs"]
 mod volatile;
+
+fn derivative(original: &Value, source: &str) -> Check<Value> {
+    let mut snapshot = original.clone();
+    snapshot["source"] = source.into();
+    for key in ["online_generation", "journal_seq"] {
+        snapshot["reference"][key] = original["reference"][key]
+            .as_u64()
+            .and_then(|n| n.checked_add(1))
+            .ok_or_else(|| format!("invalid original {key}"))?
+            .into();
+    }
+    Ok(snapshot)
+}
 
 // Each id is independently pinned to a chain, profile and physical pool in replay_evm.
 // A complete snapshot must exercise the ordinary plan path even under this mode.
@@ -214,8 +248,16 @@ impl Replay {
         if self.mode == Mode::Capabilities && (self.gaps.len() != 10 || plans != 46) {
             self.errors.push(json!({"error":"expected 46 plans and 10 addressed rejections in the pinned archives"}));
         }
+        if self.mode.derived_count() > 0 {
+            if self.derived.len() != self.mode.derived_count()
+                || plans != expected
+                || self.cells.len() != expected
+            {
+                self.errors
+                    .push(json!({"error":"incomplete derived plan grid"}));
+            }
+        }
         let output = PathBuf::from(env::var_os("XONE_GRID_OUTPUT").expect("new JSON output path"));
-        let file = File::create_new(output).expect("refuse to replace existing evidence");
         let mut report = json!({
             "source":source, "offline":true, "production":false, "freshness_claimed":false,
             "expected_requests":expected, "rows":self.rows, "errors":self.errors,
@@ -228,12 +270,16 @@ impl Replay {
                 report["capability_replay"] = true.into();
                 report["missing_execution_plans"] = json!(self.gaps);
             }
-            if self.mode == Mode::DerivedVolatile {
+            if self.mode.derived_count() > 0 {
                 report["derived_snapshots"] = json!(self.derived);
                 report["parser_output"] = false.into();
             }
         }
-        serde_json::to_writer_pretty(file, &report).unwrap();
+        let bytes = serde_json::to_vec_pretty(&report).expect("serialize grid report");
+        File::create_new(output)
+            .expect("refuse to replace existing evidence")
+            .write_all(&bytes)
+            .expect("write grid report");
         assert!(
             self.errors.is_empty(),
             "replay errors: {}",
@@ -350,7 +396,7 @@ impl Replay {
         }
         if let Some(old) = expected {
             for field in ["snapshotRef", "kind", sold, "grossBuyAmount"] {
-                if self.mode == Mode::DerivedVolatile && field == "snapshotRef" {
+                if self.mode.derived_count() > 0 && field == "snapshotRef" {
                     // Both references are checked against their own snapshots.
                     continue;
                 }
@@ -448,15 +494,17 @@ impl Replay {
             return Err("missing or inconsistent forward VM evidence".into());
         }
         let derived;
-        let snapshot = if self.mode == Mode::DerivedVolatile {
-            if self.balances.is_none() {
-                self.balances = Some(volatile::Evidence::read()?);
-            }
-            derived = self.balances.as_ref().unwrap().derive(
-                id,
-                snapshot,
-                &hex::encode(Sha256::digest(&bytes)),
-            )?;
+        let first_row = self.rows.len();
+        let snapshot = if self.mode.derives(id) {
+            let sha = hex::encode(Sha256::digest(&bytes));
+            derived = if pairs::IDS.contains(&id) {
+                pairs::derive(id, snapshot, &sha)?
+            } else {
+                if self.balances.is_none() {
+                    self.balances = Some(volatile::Evidence::read()?);
+                }
+                self.balances.as_ref().unwrap().derive(id, snapshot, &sha)?
+            };
             self.derived.push(derived.clone());
             &derived["snapshot"]
         } else {
@@ -521,6 +569,12 @@ impl Replay {
                 );
             }
         }
+        if self.mode.derived_count() > 0 {
+            for row in &mut self.rows[first_row..] {
+                row["archive_id"] = id.into();
+                row["derived_snapshot"] = self.mode.derives(id).into();
+            }
+        }
         Ok(())
     }
 }
@@ -547,6 +601,18 @@ async fn fixed_evm_capability_grid() {
 #[ignore = "requires archived token balance proofs and a new derived plan output path"]
 async fn fixed_volatile_plan_grid() {
     replay_evm(Mode::DerivedVolatile).await;
+}
+
+#[tokio::test]
+#[ignore = "requires archived V2 swap proofs and a new derived plan output path"]
+async fn fixed_pair_plan_grid() {
+    replay_evm(Mode::DerivedPairs).await;
+}
+
+#[tokio::test]
+#[ignore = "requires both archived pair and volatile balance proofs and a new output path"]
+async fn fixed_enriched_plan_grid() {
+    replay_evm(Mode::Enriched).await;
 }
 
 async fn replay_evm(mode: Mode) {
@@ -656,7 +722,7 @@ async fn replay_evm(mode: Mode) {
         ),
     ];
     for (id, chain, protocol, pool_id, vm) in ids {
-        if mode == Mode::DerivedVolatile && !volatile::IDS.contains(&id) {
+        if matches!(mode, Mode::DerivedVolatile | Mode::DerivedPairs) && !mode.derives(id) {
             continue;
         }
         if let Err(error) = replay
@@ -666,14 +732,13 @@ async fn replay_evm(mode: Mode) {
             replay.errors.push(json!({"id":id,"error":error}));
         }
     }
-    if mode == Mode::DerivedVolatile {
-        replay.finish(
-            "LOCAL_DERIVED_VOLATILE_BALANCE_REPLAY",
-            volatile::IDS.len() * 4,
-        );
-    } else {
-        replay.finish("FIXED_EVM_PARSER_ARCHIVE", ids.len() * 4);
-    }
+    let (source, pools) = match mode {
+        Mode::DerivedVolatile => ("LOCAL_DERIVED_VOLATILE_BALANCE_REPLAY", volatile::IDS.len()),
+        Mode::DerivedPairs => ("LOCAL_DERIVED_V2_SWAP_REPLAY", pairs::IDS.len()),
+        Mode::Enriched => ("LOCAL_ENRICHED_EVM_PLAN_REPLAY", ids.len()),
+        _ => ("FIXED_EVM_PARSER_ARCHIVE", ids.len()),
+    };
+    replay.finish(source, pools * 4);
 }
 
 async fn replay_local_bank(directory: &Path, replay: &mut Replay) -> Check<()> {

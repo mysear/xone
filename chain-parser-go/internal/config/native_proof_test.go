@@ -108,6 +108,18 @@ func TestPancakeV2StateProofRequiresOfficialBNBScope(t *testing.T) {
 	if err := c.Validate("chain-parser-go"); err != nil {
 		t.Fatal(err)
 	}
+	if chain.PancakeV2SwapState {
+		t.Fatal("swap state must be opt-in")
+	}
+	chain.PancakeV2SwapState = true
+	chain.PancakeV2StateProof = false
+	if err := c.Validate("chain-parser-go"); err == nil || err.Error() != "CONFIG_PANCAKE_V2_SWAP_STATE" {
+		t.Fatal("allowed swap state without proofs", err)
+	}
+	chain.PancakeV2StateProof = true
+	if err := c.Validate("chain-parser-go"); err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
 		name   string
 		change func(*Chain)

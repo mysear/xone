@@ -188,6 +188,11 @@ func SnapshotToProto(s Snapshot) (*pb.OnlineSnapshot, error) {
 		}
 		var v2 *pb.V2State
 		if p.V2 != nil {
+			if p.V2.Swap != nil {
+				if e = p.Validate(); e != nil {
+					return nil, e
+				}
+			}
 			if e = p.V2.Validate(); e != nil {
 				return nil, e
 			}

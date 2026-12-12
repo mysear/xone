@@ -271,7 +271,11 @@ pub(super) fn evaluate<'a>(
                 )
             })
             .collect();
-        Some(hash(&("xone-retained-v2-pool-state/1", rows))?)
+        if pools.iter().any(|pool| pool.has_pancake_v2_swap()) {
+            Some(hash(&("xone-retained-v2-pool-state/2", pools))?)
+        } else {
+            Some(hash(&("xone-retained-v2-pool-state/1", rows))?)
+        }
     } else {
         None
     };

@@ -1855,6 +1855,15 @@ fn evaluate_path_in_place(
     let mut native_second = None;
     for (hop, e) in path.iter().enumerate() {
         let pool = pools.get(&e.pool_id).ok_or_else(|| err("MISSING_POOL"))?;
+        if pool.has_pancake_v2_swap() && funds.is_some_and(|f| {
+            [f.sender, f.recipient].into_iter().any(|address| {
+                [&pool.token0[..], &pool.token1, &pool.pool_id, xone_domain::v2_swap::PANCAKE_FACTORY,
+                    xone_domain::singleton::ZERO_ADDRESS]
+                    .into_iter().any(|account| account.eq_ignore_ascii_case(address))
+            })
+        }) {
+            return Err(err("EXACT_IN_EXECUTION_ACCOUNT_ALIAS"));
+        }
         let solana = pool.chain_key.starts_with("solana:");
         if solana && amount.0.bits() > 64 {
             return Err(err("EXACT_IN_SOLANA_AMOUNT_WIDTH"));

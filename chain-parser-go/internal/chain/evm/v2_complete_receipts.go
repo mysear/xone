@@ -19,11 +19,15 @@ func VerifyNativeV2QuietTransition(chain config.Chain, parent, child []domain.Po
 	if chain.BlockIntegrity != ChainNativeCommitmentsV2 {
 		return nil
 	}
-	return verifyV2QuietTransitions(parent, child, []domain.FactBlock{facts}, completeV2Pool)
+	return verifyV2QuietTransitions(parent, child, []domain.FactBlock{facts}, func(pool *domain.Pool) bool {
+		// Repair records without complete native receipts predate the
+		// Pancake projection, so the absence of a Sync there proves nothing.
+		return pool.Protocol == domain.V2CompleteProtocol && completeV2Pool(pool)
+	})
 }
 
 func completeV2Pool(pool *domain.Pool) bool {
-	return pool.Protocol == domain.V2CompleteProtocol && pool.V2 != nil && pool.V2.Swap != nil
+	return pool.HasPancakeV2Swap() || pool.Protocol == domain.V2CompleteProtocol && pool.V2 != nil && pool.V2.Swap != nil
 }
 
 func verifyNativeV2Window(chain config.Chain, parent, child []domain.Pool, blocks []domain.FactBlock) error {
@@ -92,7 +96,7 @@ func verifyV2QuietTransitions(parent, child []domain.Pool, blocks []domain.FactB
 			}
 			return errors.New("V2_NATIVE_RESERVES_CHANGED_WITHOUT_SYNC")
 		}
-		if !completeV2Pool(pool) {
+		if !completeV2Pool(pool) || !completeV2Pool(prior) {
 			continue
 		}
 		// Raw ERC-20 balances and the bank reference can advance independently.
@@ -131,16 +135,18 @@ func decodePairSync(log Log, width int) (pairReserves, error) {
 // Qualify original Pair transitions before either online or historical
 // projection. Reserves before the first Sync may require an earlier state;
 // every later Sync supplies a committed boundary for the next swap.
-func verifyCompleteV2ReceiptTransitions(ctx context.Context, pools []config.PoolConfig, groups ...[]Receipt) error {
+func verifyCompleteV2ReceiptTransitions(ctx context.Context, chain config.Chain, groups ...[]Receipt) error {
 	type transition struct {
-		before pairReserves
-		after  pairReserves
-		burned *big.Int
+		protocol string
+		before   pairReserves
+		after    pairReserves
+		burned   *big.Int
 	}
 	pairs := make(map[string]transition)
-	for _, pool := range pools {
-		if pool.Protocol == domain.V2CompleteProtocol && pool.V2 != nil && pool.V2.ExpectedCodeSHA256 == domain.V2CompletePairCodeSHA256 {
-			pairs[strings.ToLower(pool.ID)] = transition{}
+	for _, pool := range chain.Pools {
+		if pool.Protocol == domain.V2CompleteProtocol && pool.V2 != nil && pool.V2.ExpectedCodeSHA256 == domain.V2CompletePairCodeSHA256 ||
+			nativeBNBSwapScope(chain) && chain.PancakeV2StateProof && chain.PancakeV2SwapState && pool.IsBNBSmartChainPancakeV2Pool() {
+			pairs[strings.ToLower(pool.ID)] = transition{protocol: pool.Protocol}
 		}
 	}
 	if len(pairs) == 0 {
@@ -174,7 +180,7 @@ func verifyCompleteV2ReceiptTransitions(ctx context.Context, pools []config.Pool
 					if err != nil {
 						return err
 					}
-					pairs[id] = transition{before: state.after, after: reserves, burned: lpBurns[id]}
+					pairs[id] = transition{protocol: state.protocol, before: state.after, after: reserves, burned: lpBurns[id]}
 					delete(lpBurns, id)
 				case V2SwapTopic, pairMintTopic, pairBurnTopic:
 					// Pair._update emits Sync immediately before Swap, Mint or Burn.
@@ -184,7 +190,7 @@ func verifyCompleteV2ReceiptTransitions(ctx context.Context, pools []config.Pool
 					var err error
 					switch topic {
 					case V2SwapTopic:
-						err = verifyCompleteV2Swap(log, state.before, state.after)
+						err = verifyCompleteV2Swap(state.protocol, log, state.before, state.after)
 					case pairMintTopic:
 						if i < 2 || !completeV2LPMint(receipt.Logs[i-2], id) {
 							return errors.New("V2_COMPLETE_LP_MINT_REQUIRED")
@@ -263,7 +269,7 @@ func verifyCompleteV2Liquidity(log Log, before, after pairReserves, burned *big.
 	return nil
 }
 
-func verifyCompleteV2Swap(log Log, before, after pairReserves) error {
+func verifyCompleteV2Swap(protocol string, log Log, before, after pairReserves) error {
 	if !completeV2PairEventABI(log, 3, 128) {
 		return errors.New("V2_COMPLETE_SWAP_ABI")
 	}
@@ -280,5 +286,5 @@ func verifyCompleteV2Swap(log Log, before, after pairReserves) error {
 			return err
 		}
 	}
-	return domain.ValidateV2CompleteSwapReserves(before, after, amounts)
+	return domain.ValidateV2CompleteSwapReserves(protocol, before, after, amounts)
 }

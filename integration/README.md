@@ -83,6 +83,27 @@ python3.11 integration/tools/acceptance/bank_grid_test.py "$out/local_bank_plan_
 
 `fixed_volatile_plan_grid` 从同块归档合约读取 Base 和 OP 两池的双侧余额，单独生成派生快照并核验 8 份计划。派生结果不能替换原始解析记录。`local_bank_plan_grid` 核验本地 16 份计划。以上计划均为报价证据，未签名或广播。
 
+### 补齐同块状态后的 EVM 计划对照
+
+接续上节使用 `fixed_evm_capability_grid.json` 与 `XONE_GRID_BALANCES`。从仓库根目录运行。
+
+```sh
+tools=integration/tools/acceptance
+export XONE_GRID_PAIRS="$out/pairs.json"
+node "$tools/grid_v2_balances.cjs" --pairs "$XONE_GRID_REPORTS" "$XONE_GRID_PAIRS" &&
+(
+  cd dex-router || exit 1
+  for mode in fixed_pair_plan_grid fixed_enriched_plan_grid
+  do
+    XONE_GRID_OUTPUT="$out/$mode.json" cargo test --locked -p xone-quote-api --test launch_grid "$mode" -- --ignored --exact || exit 1
+  done
+) &&
+python3.11 "$tools/grid_parity.py" "$out/fixed_evm_capability_grid.json" "$XONE_GRID_REPORTS" "$out/plan-vm.json" --run &&
+python3.11 "$tools/enriched_grid_test.py" "$out/fixed_enriched_plan_grid.json" "$out/fixed_evm_capability_grid.json" "$out/plan-vm.json"
+```
+
+三池回放读取代币余额、储备、最后更新时间、累计价格和锁。两份 Ethereum 归档缺少池的工厂存储槽，使用已固定的创建代码哈希、工厂和代币顺序复算 CREATE2 地址。BSC 读取池的工厂地址。完整回放保留 9 个原始池快照，另对这 3 个池及 Base、OP 两个波动池生成带独立标记的派生快照。结果只用于离线对照，不能代替正常解析进程出具的快照。
+
 ## 逐链状态年龄上限
 
 三个服务的配置文件都支持在 `chains` 的单条链上填写 `max_state_age_ms`。单位为毫秒，取值为 1 到 315360000000 的整数。省略时沿用全局值，显式填写 `null` 或 0 会导致配置校验失败。

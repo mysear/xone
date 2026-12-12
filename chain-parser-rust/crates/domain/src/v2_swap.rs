@@ -1,4 +1,4 @@
-//! Original Uniswap V2 Pair.swap state, separate from legacy reserve-only models.
+//! Complete Uniswap V2 and BSC Pancake V2 Pair.swap state.
 use crate::{err, protocols, wire, Amount, Pool, Result};
 use serde::{Deserialize, Serialize};
 pub const PROFILE: &str = "uniswap-v2-complete";
@@ -7,6 +7,11 @@ pub const PAIR_CODE_SHA256: &str =
     "8b5db55fa9ab3b9527508d4abe0b39eb588bf310270c8e04b3f38214e8ba63b4";
 pub const FACTORY_CODE_SHA256: &str =
     "3abc53f12a9cb8ae37ebfada9efc261c1ab4c2759d161e341a49bf67df3f8321";
+pub const PANCAKE_FACTORY: &str = "0xca143ce32fe78f1f7019d7d551a6402fc5350c73";
+pub const PANCAKE_PAIR_CODE_SHA256: &str =
+    "ab89a0244c7e5a86aa8e1673b4c5b825db93bc406c7934e923ebb0a7c4548ac7";
+pub const PANCAKE_FACTORY_CODE_SHA256: &str =
+    "74aa65f879c1865d63680e869d990a43a151431b52836929dd0d166e4f056f7f";
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct V2SwapState {
@@ -22,6 +27,14 @@ pub struct V2SwapState {
     pub bank_unix_timestamp: u64,
 }
 impl V2SwapState {
+    pub fn swap_fee(&self) -> Result<(u32, u32)> {
+        match self.factory_code_sha256.as_str() {
+            FACTORY_CODE_SHA256 => Ok((3, 1000)),
+            PANCAKE_FACTORY_CODE_SHA256 => Ok((25, 10000)),
+            _ => Err(err("V2_SWAP_FACTORY_CODE")),
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         for value in [
             &self.raw_balance0,
@@ -36,9 +49,7 @@ impl V2SwapState {
         if !self.unlocked {
             return Err(err("V2_SWAP_LOCKED"));
         }
-        if self.factory_code_sha256 != FACTORY_CODE_SHA256 {
-            return Err(err("V2_SWAP_FACTORY_CODE"));
-        }
+        self.swap_fee()?;
         let digest = self
             .bank_block_hash
             .strip_prefix("0x")
@@ -107,8 +118,15 @@ impl V2SwapState {
     }
 }
 impl Pool {
+    pub fn has_pancake_v2_swap(&self) -> bool {
+        self.protocol == "pancake-v2"
+            && self.chain_key == "evm:56"
+            && self.v2.as_ref().is_some_and(|v| v.swap.is_some())
+    }
+
     pub(crate) fn validate_v2_complete(&self) -> Result<()> {
-        if self.protocol != PROFILE {
+        let pancake = self.has_pancake_v2_swap();
+        if self.protocol != PROFILE && !pancake {
             if self.v2.as_ref().is_some_and(|v| v.swap.is_some()) {
                 return Err(err("V2_SWAP_PROFILE_MISMATCH"));
             }
@@ -122,7 +140,24 @@ impl Pool {
             .swap
             .as_ref()
             .ok_or_else(|| err("V2_SWAP_STATE_REQUIRED"))?;
-        if v.code_sha256 != PAIR_CODE_SHA256 {
+        let (pair_code, factory_code) = if pancake {
+            if v.factory != PANCAKE_FACTORY
+                || [&self.pool_id, &self.token0, &self.token1]
+                    .into_iter()
+                    .any(|a| a == &v.factory)
+                || self.pool_id == self.token0
+                || self.pool_id == self.token1
+            {
+                return Err(err("V2_SWAP_ADDRESS"));
+            }
+            (PANCAKE_PAIR_CODE_SHA256, PANCAKE_FACTORY_CODE_SHA256)
+        } else {
+            (PAIR_CODE_SHA256, FACTORY_CODE_SHA256)
+        };
+        if s.factory_code_sha256 != factory_code {
+            return Err(err("V2_SWAP_FACTORY_CODE"));
+        }
+        if v.code_sha256 != pair_code {
             return Err(err("V2_SWAP_PAIR_CODE"));
         }
         if self.token_behavior != "standard" {

@@ -3,9 +3,9 @@ package config
 import "xone/chain-parser-go/internal/domain"
 
 const EthereumUniswapV2Factory = "0x5c69bee701ef814a2b6a3edd4b1652cb9cc5aa6f"
-const BNBSmartChainPancakeV2Factory = "0xca143ce32fe78f1f7019d7d551a6402fc5350c73"
-const PancakeV2FactoryCodeSHA256 = "74aa65f879c1865d63680e869d990a43a151431b52836929dd0d166e4f056f7f"
-const PancakeV2PairCodeSHA256 = "ab89a0244c7e5a86aa8e1673b4c5b825db93bc406c7934e923ebb0a7c4548ac7"
+const BNBSmartChainPancakeV2Factory = domain.BNBSmartChainPancakeV2Factory
+const PancakeV2FactoryCodeSHA256 = domain.PancakeV2FactoryCodeSHA256
+const PancakeV2PairCodeSHA256 = domain.PancakeV2PairCodeSHA256
 const ArbitrumSushiV2FactorySHA256 = "ac64b67a48884da66006b81bf9f3c9507b8faf085eee24bbe5a79396b080e15c"
 
 func (c Chain) validUniswapV2StateProof() bool {

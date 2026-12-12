@@ -403,6 +403,7 @@ type Chain struct {
 	V2CompleteJournal      bool                  `json:"uniswap_v2_complete_journal,omitempty"`
 	UniswapV2StateProof    bool                  `json:"uniswap_v2_state_proof,omitempty"`
 	PancakeV2StateProof    bool                  `json:"pancake_v2_state_proof,omitempty"`
+	PancakeV2SwapState     bool                  `json:"pancake_v2_swap_state,omitempty"`
 	UniswapV3Journal       bool                  `json:"uniswap_v3_journal,omitempty"`
 	UniswapV3StateProof    bool                  `json:"uniswap_v3_state_proof,omitempty"`
 	UniswapV3SwapFees      bool                  `json:"uniswap_v3_swap_fees,omitempty"`
@@ -887,6 +888,9 @@ func (c Config) Validate(expected string) error {
 		}
 		if ch.PancakeV2StateProof && (expected != "chain-parser-go" || c.Service.Mode != "rpc" || !ch.validPancakeV2StateProof()) {
 			return errors.New("CONFIG_PANCAKE_V2_STATE_PROOF")
+		}
+		if ch.PancakeV2SwapState && !ch.PancakeV2StateProof {
+			return errors.New("CONFIG_PANCAKE_V2_SWAP_STATE")
 		}
 		if ch.SushiV2StateProof && (expected != "chain-parser-go" || c.Service.Mode != "rpc" || !ch.validSushiV2StateProof()) {
 			return errors.New("CONFIG_SUSHISWAP_V2_STATE_PROOF")

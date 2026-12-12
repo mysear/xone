@@ -70,15 +70,7 @@ impl Evidence {
         {
             return Err("balance proof does not match the incomplete archived snapshot".into());
         }
-        let mut snapshot = original.clone();
-        snapshot["source"] = "local-derived-volatile-balance-replay".into();
-        for key in ["online_generation", "journal_seq"] {
-            snapshot["reference"][key] = original["reference"][key]
-                .as_u64()
-                .and_then(|n| n.checked_add(1))
-                .ok_or_else(|| format!("invalid original {key}"))?
-                .into();
-        }
+        let mut snapshot = super::derivative(original, "local-derived-volatile-balance-replay")?;
         for key in ["raw_balance0", "raw_balance1"] {
             let raw = row[key]
                 .as_str()

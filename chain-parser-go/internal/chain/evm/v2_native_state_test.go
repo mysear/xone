@@ -6,6 +6,7 @@ import (
 	"math/big"
 	"testing"
 
+	"github.com/ethereum/go-ethereum/common"
 	"xone/chain-parser-go/internal/config"
 	"xone/chain-parser-go/internal/domain"
 )
@@ -50,6 +51,62 @@ func TestNativeUniswapV2ReadUsesCommittedReservesAndIdentity(t *testing.T) {
 			}
 			if f.getterReads.Load() != 0 {
 				t.Fatal("proved state used a pool getter or fetched code")
+			}
+		})
+	}
+}
+
+// Use the shared Pair storage layout and a synthetic header with real trie
+// proofs. Deployment admission is checked separately in config and domain.
+func TestNativePairSwapReadsProvenClocksAndUnsyncedBalances(t *testing.T) {
+	for _, fault := range []string{"", "committed-token-balance", "missing-token-storage", "missing-price", "wrong-anchor"} {
+		t.Run(fault, func(t *testing.T) {
+			f := newV2ProofBank(t, fault)
+			a := f.adapter(t, fault)
+			ctx := t.Context()
+			block, err := a.Block(ctx, fmt.Sprintf("0x%x", f.bank.StateAnchor.Number))
+			if err != nil {
+				t.Fatal(err)
+			}
+			block, _, err = a.ReadQualifiedReceipts(ctx, block, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			reader, err := a.nativeStateReader(ctx, block)
+			if err != nil {
+				t.Fatal(err)
+			}
+			p := f.bank.Pool
+			batch := accountProofBatch{adapter: a, block: block, ctx: ctx}
+			keys := []string{"0x8", "0x9", "0xa"}
+			if fault == "missing-price" {
+				keys = keys[:2]
+			}
+			pair, err := batch.read(p.PoolID, keys)
+			if err != nil {
+				t.Fatal(err)
+			}
+			packed, err := pair.StorageValue(evmSlotWord(8).Hex())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if fault == "wrong-anchor" {
+				batch.block.Hash = block.ParentHash
+			}
+			got, err := batch.readNativePairSwap(reader, pair, p, common.HexToHash(packed))
+			if fault != "" && fault != "committed-token-balance" {
+				if err == nil || got != nil {
+					t.Fatal("incomplete swap accepted", got)
+				}
+				return
+			}
+			want := *p.V2.Swap
+			want.FactoryCodeSHA256 = ""
+			if fault == "committed-token-balance" {
+				want.RawBalance0 = domain.Amount(new(big.Int).Add(want.RawBalance0.Big(), big.NewInt(1)).String())
+			}
+			if err != nil || got == nil || *got != want {
+				t.Fatal("unexpected proven swap", err, got, want)
 			}
 		})
 	}

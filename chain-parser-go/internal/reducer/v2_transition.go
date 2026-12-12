@@ -9,6 +9,7 @@ import (
 )
 
 type v2ReplayPair struct {
+	protocol   string
 	reserves   [2]*big.Int
 	cumulative [2]*big.Int
 	timestamp  uint32
@@ -32,24 +33,37 @@ func validateV2ParentTransitions(parent, child domain.Snapshot, blocks []domain.
 	if !strings.Contains(decoder, domain.PairLiquidityDecoderSuffix) || len(blocks) == 0 {
 		return nil
 	}
+	base, _ := domain.SplitTridentSwapDecoder(domain.SettlementDecoderBase(decoder))
+	bsc := base == domain.NativeBNBV2SwapDecoder || base == domain.NativeBNBPancakeSwapDecoder
+	covered := func(pool domain.Pool) bool {
+		if bsc && pool.HasPancakeV2Swap() {
+			return true
+		}
+		return pool.Protocol == domain.V2CompleteProtocol && pool.V2 != nil && pool.V2.Swap != nil
+	}
 	known := make(map[string]domain.Pool)
 	for _, pool := range parent.Pools {
-		if pool.Protocol == domain.V2CompleteProtocol && pool.V2 != nil && pool.V2.Swap != nil {
+		if covered(pool) {
 			known[pool.PoolID] = pool
 		}
 	}
 	pairs := make(map[string]*v2ReplayPair)
 	for _, pool := range child.Pools {
 		prior, ok := known[pool.PoolID]
-		if !ok || pool.Protocol != domain.V2CompleteProtocol || pool.V2 == nil || pool.V2.Swap == nil {
+		if !ok || !covered(pool) {
 			continue
 		}
-		if prior.Token0 != pool.Token0 || prior.Token1 != pool.Token1 || prior.V2.Factory != pool.V2.Factory ||
-			prior.V2.CodeSHA256 != domain.V2CompletePairCodeSHA256 || pool.V2.CodeSHA256 != prior.V2.CodeSHA256 {
+		expectedCode := domain.V2CompletePairCodeSHA256
+		if pool.HasPancakeV2Swap() {
+			expectedCode = domain.PancakeV2PairCodeSHA256
+		}
+		if prior.Protocol != pool.Protocol || prior.Token0 != pool.Token0 || prior.Token1 != pool.Token1 || prior.V2.Factory != pool.V2.Factory ||
+			prior.V2.CodeSHA256 != expectedCode || pool.V2.CodeSHA256 != prior.V2.CodeSHA256 {
 			return errors.New("FACT_V2_COMPLETE_POOL_IDENTITY")
 		}
 		clock := prior.V2.Swap
 		pairs[pool.PoolID] = &v2ReplayPair{
+			protocol:   pool.Protocol,
 			reserves:   [2]*big.Int{prior.Reserve0.Big(), prior.Reserve1.Big()},
 			cumulative: [2]*big.Int{clock.Price0CumulativeLast.Big(), clock.Price1CumulativeLast.Big()},
 			timestamp:  clock.BlockTimestampLast,
@@ -95,7 +109,8 @@ func validateV2ParentTransitions(parent, child domain.Snapshot, blocks []domain.
 			}
 		}
 		for _, swap := range block.Swaps {
-			if pairs[swap.PoolID] == nil {
+			pair := pairs[swap.PoolID]
+			if pair == nil {
 				continue
 			}
 			sync := syncs[swap.LogIndex-1]
@@ -103,15 +118,18 @@ func validateV2ParentTransitions(parent, child domain.Snapshot, blocks []domain.
 				return errors.New("FACT_V2_COMPLETE_SYNC_REQUIRED")
 			}
 			amounts := [4]*big.Int{swap.Amount0In.Big(), swap.Amount1In.Big(), swap.Amount0Out.Big(), swap.Amount1Out.Big()}
-			if err := domain.ValidateV2CompleteSwapReserves(sync.before, sync.after, amounts); err != nil {
+			if err := domain.ValidateV2CompleteSwapReserves(pair.protocol, sync.before, sync.after, amounts); err != nil {
 				return err
 			}
 		}
 	}
 	for _, pool := range child.Pools {
 		pair := pairs[pool.PoolID]
-		if pair == nil || !pair.observed {
+		if pair == nil || (!pair.observed && !pool.HasPancakeV2Swap()) {
 			continue
+		}
+		if !pair.observed && (pool.Reserve0.String() != pair.reserves[0].String() || pool.Reserve1.String() != pair.reserves[1].String()) {
+			return errors.New("V2_COMPLETE_RESERVES_CHANGED_WITHOUT_SYNC")
 		}
 		// ValidateFacts already compares the final Sync against the reserves.
 		clock := pool.V2.Swap

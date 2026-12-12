@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use xone_domain::{
     err,
     facts::{FactBatch, LiquidityFact},
-    v2_swap::{V2SwapState, PAIR_CODE_SHA256, PROFILE},
+    v2_swap::{V2SwapState, PAIR_CODE_SHA256, PANCAKE_PAIR_CODE_SHA256, PROFILE},
     Amount, Pool, Result,
 };
 
@@ -12,7 +12,8 @@ struct PairReplay<'a> {
     reserves: [&'a Amount; 2],
     clock: V2SwapState,
     child_clock: &'a V2SwapState,
-    observed: bool,
+    check_clock: bool,
+    child_reserves: [&'a Amount; 2],
 }
 
 struct Sync<'a> {
@@ -46,26 +47,37 @@ fn preceding_sync<'a, 'b>(
 
 /// Replay already validated facts from a committed parent to its child.
 pub fn validate_parent_receipts(parent: &[Pool], child: &[Pool], facts: &FactBatch) -> Result<()> {
-    if !facts.decoder_version.contains("+pair-liquidity/1") || facts.blocks.is_empty() {
+    let mut versions = facts.decoder_version.split('+');
+    let base = versions.next().unwrap_or_default();
+    if !versions.any(|v| v == "pair-liquidity/1") || facts.blocks.is_empty() {
         return Ok(());
     }
     let known: BTreeMap<_, _> = parent
         .iter()
-        .filter(|pool| pool.protocol == PROFILE)
+        .filter(|pool| pool.protocol == PROFILE || pool.has_pancake_v2_swap())
         .map(|pool| (pool.pool_id.as_str(), pool))
         .collect();
     let mut pairs = BTreeMap::new();
-    for pool in child.iter().filter(|pool| pool.protocol == PROFILE) {
+    for pool in child
+        .iter()
+        .filter(|pool| pool.protocol == PROFILE || pool.has_pancake_v2_swap())
+    {
         let Some(prior) = known.get(pool.pool_id.as_str()) else {
             continue;
         };
         let mismatch = || err("FACT_V2_COMPLETE_POOL_IDENTITY");
         let before = prior.v2.as_ref().ok_or_else(mismatch)?;
         let after = pool.v2.as_ref().ok_or_else(mismatch)?;
-        if prior.token0 != pool.token0
+        let code = if pool.has_pancake_v2_swap() {
+            PANCAKE_PAIR_CODE_SHA256
+        } else {
+            PAIR_CODE_SHA256
+        };
+        if prior.protocol != pool.protocol
+            || prior.token0 != pool.token0
             || prior.token1 != pool.token1
             || before.factory != after.factory
-            || before.code_sha256 != PAIR_CODE_SHA256
+            || before.code_sha256 != code
             || after.code_sha256 != before.code_sha256
         {
             return Err(mismatch());
@@ -76,7 +88,17 @@ pub fn validate_parent_receipts(parent: &[Pool], child: &[Pool], facts: &FactBat
                 reserves: [&prior.reserve0, &prior.reserve1],
                 clock: before.swap.as_ref().ok_or_else(mismatch)?.clone(),
                 child_clock: after.swap.as_ref().ok_or_else(mismatch)?,
-                observed: false,
+                // A quiet block constrains only pairs in the decoder's scope.
+                check_clock: match base {
+                    "evm-v2-swap/2" | "bsc-pancake-swaps/1" => pool.has_pancake_v2_swap(),
+                    "ethereum-uniswap-v2-swap/1"
+                    | "uniswap-v2-v3-swaps/1"
+                    | "op-stack-v2-v3-swaps/1"
+                    | "base-slipstream-swaps/1"
+                    | "arbitrum-sushiswap-v2-swaps/1" => pool.protocol == PROFILE,
+                    _ => false,
+                },
+                child_reserves: [&pool.reserve0, &pool.reserve1],
             },
         );
     }
@@ -101,7 +123,7 @@ pub fn validate_parent_receipts(parent: &[Pool], child: &[Pool], facts: &FactBat
                     reserves_valid(reserves)?;
                     update_price_accumulators(&mut pair.clock, pair.reserves, timestamp);
                     pair.reserves = reserves;
-                    pair.observed = true;
+                    pair.check_clock = true;
                     syncs.insert(event.log_index, sync);
                 }
                 "MINT" | "BURN" => {
@@ -129,9 +151,9 @@ pub fn validate_parent_receipts(parent: &[Pool], child: &[Pool], facts: &FactBat
             }
         }
         for swap in &block.swaps {
-            if !pairs.contains_key(swap.pool_id.as_str()) {
+            let Some(pair) = pairs.get(swap.pool_id.as_str()) else {
                 continue;
-            }
+            };
             let sync = preceding_sync(
                 &syncs,
                 &swap.pool_id,
@@ -143,6 +165,7 @@ pub fn validate_parent_receipts(parent: &[Pool], child: &[Pool], facts: &FactBat
                 sync.before,
                 [&swap.amount0_out, &swap.amount1_out],
                 sync.reserves(),
+                pair.clock.swap_fee()?,
             )?;
             if incoming0 != swap.amount0_in || incoming1 != swap.amount1_in {
                 return Err(err("FACT_V2_COMPLETE_SWAP_INPUT"));
@@ -150,8 +173,12 @@ pub fn validate_parent_receipts(parent: &[Pool], child: &[Pool], facts: &FactBat
         }
     }
 
-    // The facts validator already binds the final Sync to the child reserves.
-    for pair in pairs.values().filter(|pair| pair.observed) {
+    // Without Sync, transfers can change token balances but never the pair's
+    // stored reserves, last-update timestamp or cumulative prices.
+    for pair in pairs.values().filter(|pair| pair.check_clock) {
+        if pair.reserves != pair.child_reserves {
+            return Err(err("V2_SYNC_RESERVE_MISMATCH"));
+        }
         if pair.clock.block_timestamp_last != pair.child_clock.block_timestamp_last
             || pair.clock.price0_cumulative_last != pair.child_clock.price0_cumulative_last
             || pair.clock.price1_cumulative_last != pair.child_clock.price1_cumulative_last

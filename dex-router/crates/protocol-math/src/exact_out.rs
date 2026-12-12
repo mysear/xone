@@ -110,7 +110,7 @@ pub fn quote_exact_out(pool: &Pool, output: &Amount, zero: bool) -> Result<Exact
     if matches!(
         pool.protocol.as_str(),
         "uniswap-v2" | "sushiswap-v2" | "pancake-v1" | "pancake-v2"
-    ) {
+    ) && !pool.has_pancake_v2_swap() {
         return v2_reserve_exact_out(pool, output, zero);
     }
     if crate::aerodrome::supports_exact_out(&pool.protocol) {
@@ -292,7 +292,7 @@ pub fn quote_exact_out(pool: &Pool, output: &Amount, zero: bool) -> Result<Exact
             next_pool: q.next_pool,
         });
     }
-    if pool.protocol != v2_swap::PROFILE {
+    if pool.protocol != v2_swap::PROFILE && !pool.has_pancake_v2_swap() {
         return Err(err("EXACT_OUT_PROTOCOL_UNSUPPORTED"));
     }
     let source = pool

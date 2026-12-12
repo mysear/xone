@@ -1,4 +1,4 @@
-//! Fixed original core-1.0.1 Router amount-out and Pair.swap settlement.
+//! Original Uniswap and Pancake V2 router amounts and Pair.swap settlement.
 //! Source-bank metadata is immutable. Explicit-clock transitions are derived
 //! contract writes, not a new canonical bank; routing uses one current-bank clock.
 use crate::Swap;
@@ -64,7 +64,8 @@ pub fn settle_swap(
     {
         return Err(err("V2_SWAP_EXECUTION_TIME"));
     }
-    let [amount0_in, amount1_in] = swap_inputs(reserves, outputs, balances_after)?;
+    let [amount0_in, amount1_in] =
+        swap_inputs(reserves, outputs, balances_after, source.swap_fee()?)?;
     let mut next = source.clone();
     next.raw_balance0 = balances_after[0].clone();
     next.raw_balance1 = balances_after[1].clone();
@@ -84,6 +85,7 @@ fn swap_inputs(
     reserves: [&Amount; 2],
     outputs: [&Amount; 2],
     balances_after: [&Amount; 2],
+    (fee, scale): (u32, u32),
 ) -> Result<[Amount; 2]> {
     for value in outputs.iter().chain(balances_after.iter()) {
         if value.0.bits() > 256 {
@@ -111,20 +113,11 @@ fn swap_inputs(
     if incoming0.is_zero() && incoming1.is_zero() {
         return Err(err("V2_SWAP_INPUT_REQUIRED"));
     }
-    let thousand = BigUint::from(1000u16);
-    let three = BigUint::from(3u8);
-    let adjusted0 = sub(
-        &mul(&balances_after[0].0, &thousand)?,
-        &mul(&incoming0, &three)?,
-    )?;
-    let adjusted1 = sub(
-        &mul(&balances_after[1].0, &thousand)?,
-        &mul(&incoming1, &three)?,
-    )?;
-    let target = mul(
-        &mul(&reserves[0].0, &reserves[1].0)?,
-        &BigUint::from(1_000_000u32),
-    )?;
+    let scale = BigUint::from(scale);
+    let fee = BigUint::from(fee);
+    let adjusted0 = sub(&mul(&balances_after[0].0, &scale)?, &mul(&incoming0, &fee)?)?;
+    let adjusted1 = sub(&mul(&balances_after[1].0, &scale)?, &mul(&incoming1, &fee)?)?;
+    let target = mul(&mul(&reserves[0].0, &reserves[1].0)?, &(&scale * &scale))?;
     if mul(&adjusted0, &adjusted1)? < target {
         return Err(err("V2_SWAP_INVARIANT"));
     }
@@ -178,9 +171,10 @@ pub fn quote_transition(
     } else {
         (reserves[1], reserves[0])
     };
-    let weighted = mul(&input.0, &BigUint::from(997u16))?;
+    let (fee, scale) = source.swap_fee()?;
+    let weighted = mul(&input.0, &BigUint::from(scale - fee))?;
     let numerator = mul(&weighted, &rout.0)?;
-    let denominator = add(&mul(&rin.0, &BigUint::from(1000u16))?, &weighted)?;
+    let denominator = add(&mul(&rin.0, &BigUint::from(scale))?, &weighted)?;
     let output = Amount(numerator / denominator);
     let zero = Amount::zero();
     let (out0, out1, balance0, balance1) = if zero_for_one {
@@ -226,7 +220,7 @@ fn quote_exact_in_with_clock(
     execution_timestamp: Option<u64>,
 ) -> Result<Swap> {
     pool.validate()?;
-    if pool.protocol != PROFILE {
+    if pool.protocol != PROFILE && !pool.has_pancake_v2_swap() {
         return Err(err("V2_SWAP_PROFILE_MISMATCH"));
     }
     let source = pool
@@ -272,7 +266,7 @@ pub fn quote_exact_out(
     execution_timestamp: u64,
 ) -> Result<Swap> {
     pool.validate()?;
-    if pool.protocol != PROFILE {
+    if pool.protocol != PROFILE && !pool.has_pancake_v2_swap() {
         return Err(err("V2_SWAP_PROFILE_MISMATCH"));
     }
     let source = pool
@@ -294,8 +288,9 @@ pub fn quote_exact_out(
     if reserve_in.0.is_zero() || output.0 >= reserve_out.0 {
         return Err(err("EXACT_OUT_LIQUIDITY_BOUND"));
     }
-    let numerator = &reserve_in.0 * &output.0 * BigUint::from(1000u16);
-    let denominator = (&reserve_out.0 - &output.0) * BigUint::from(997u16);
+    let (fee, scale) = source.swap_fee()?;
+    let numerator = &reserve_in.0 * &output.0 * scale;
+    let denominator = (&reserve_out.0 - &output.0) * (scale - fee);
     if numerator.bits() > 256 || denominator.bits() > 256 {
         return Err(err("EXACT_OUT_UINT256_OVERFLOW"));
     }

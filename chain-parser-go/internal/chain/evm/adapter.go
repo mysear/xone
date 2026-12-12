@@ -644,7 +644,7 @@ func (a *Adapter) readPoolsAt(ctx context.Context, b RawBlock, ref domain.BlockR
 		} else if (a.Chain.UniswapV2StateProof && p.Protocol == "uniswap-v2") ||
 			(a.Chain.PancakeV2StateProof && p.Protocol == "pancake-v2") ||
 			(a.Chain.SushiV2StateProof && p.Protocol == "sushiswap-v2") {
-			pool, e = a.readNativeV2State(ctx, b, p, profile)
+			pool, e = a.readNativeV2State(ctx, stateReader, b, p, profile)
 		} else {
 			pool, e = stateReader.readV2(ctx, p, anchor)
 		}

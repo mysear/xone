@@ -2,6 +2,7 @@ package evm
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"math/big"
 
@@ -50,7 +51,7 @@ func nativeV2ProofDeployment(chain config.Chain, pool config.PoolConfig) (native
 	}
 }
 
-func (a *Adapter) readNativeV2State(ctx context.Context, block RawBlock, p config.PoolConfig, profile domain.ProtocolProfile) (_ domain.Pool, err error) {
+func (a *Adapter) readNativeV2State(ctx context.Context, reader *Adapter, block RawBlock, p config.PoolConfig, profile domain.ProtocolProfile) (_ domain.Pool, err error) {
 	deployment, err := nativeV2ProofDeployment(a.Chain, p)
 	if err != nil {
 		return domain.Pool{}, err
@@ -85,7 +86,12 @@ func (a *Adapter) readNativeV2State(ctx context.Context, block RawBlock, p confi
 	}
 	// The pinned Pair runtimes store factory, token0, token1, packed reserves and
 	// blockTimestampLast, and the reentrancy lock in slots 5, 6, 7, 8 and 12.
-	pair, err := batch.read(p.ID, []string{"0x5", "0x6", "0x7", "0x8", "0xc"})
+	keys := []string{"0x5", "0x6", "0x7", "0x8", "0xc"}
+	swap := p.Protocol == "pancake-v2" && a.Chain.PancakeV2SwapState
+	if swap {
+		keys = append(keys, "0x9", "0xa")
+	}
+	pair, err := batch.read(p.ID, keys)
 	if err != nil {
 		return domain.Pool{}, err
 	}
@@ -114,5 +120,46 @@ func (a *Adapter) readNativeV2State(ctx context.Context, block RawBlock, p confi
 		FeeNumerator: p.FeeNumerator, FeeDenominator: p.FeeDenominator,
 		AdapterVersion: profile.AdapterVersion, TokenBehavior: "standard",
 		V2: &domain.V2State{Factory: deployment.factory, CodeSHA256: p.V2.ExpectedCodeSHA256}}
+	if swap {
+		pool.V2.Swap, err = batch.readNativePairSwap(reader, pair, pool, packed)
+		if err != nil {
+			return domain.Pool{}, err
+		}
+		pool.V2.Swap.FactoryCodeSHA256 = config.PancakeV2FactoryCodeSHA256
+	}
 	return pool, pool.Validate()
+}
+
+// Pair identity, both factory mappings and the lock were authenticated by
+// readNativeV2State. Read both token ledgers at that same block. Unsolicited
+// transfers can change either balance without changing the stored reserves.
+func (batch *accountProofBatch) readNativePairSwap(reader *Adapter, pair VerifiedContractAccountCommitment, pool domain.Pool, packed common.Hash) (*domain.V2SwapState, error) {
+	ref, err := blockReference(pool.ChainKey, batch.block)
+	if err != nil {
+		return nil, err
+	}
+	if reader == nil || reader.Client == nil || batch.anchor == nil || batch.anchor.Height != ref.Number || batch.anchor.BlockHash != ref.Hash {
+		return nil, errors.New("PANCAKE_V2_SWAP_STATE_ANCHOR")
+	}
+	state := &domain.V2SwapState{
+		BlockTimestampLast: binary.BigEndian.Uint32(packed[:4]), Unlocked: true,
+		BankBlockNumber: ref.Number,
+		BankBlockHash:   ref.Hash, BankUnixTimestamp: ref.TimestampMS / 1000,
+	}
+	for i, price := range []*domain.Amount{&state.Price0CumulativeLast, &state.Price1CumulativeLast} {
+		raw, err := pair.StorageValue(evmSlotWord(uint64(9 + i)).Hex())
+		if err != nil {
+			return nil, err
+		}
+		*price = domain.Amount(common.HexToHash(raw).Big().String())
+	}
+	state.RawBalance0, err = batch.readProvenTokenBalanceFrom(reader, pool.Token0, pool.PoolID, "", pool.PoolID, false)
+	if err != nil {
+		return nil, err
+	}
+	state.RawBalance1, err = batch.readProvenTokenBalanceFrom(reader, pool.Token1, pool.PoolID, "", pool.PoolID, false)
+	if err != nil {
+		return nil, err
+	}
+	return state, nil
 }

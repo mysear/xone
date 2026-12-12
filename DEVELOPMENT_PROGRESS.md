@@ -1302,6 +1302,18 @@ Base Aerodrome V2 与 OP Velodrome V2 波动池支持带调用者和收款人的
 
 后续核对 Ethereum 和 BSC 的完整 V2 状态及计划。现场验收统一后补，本轮未签名或广播。
 
+### 最佳兑换量第八轮（2026-12-12）
+
+按第 13、15、24 节补齐 Ethereum 两个 Uniswap V2 池和 BSC Pancake V2 单池计划。Go 原生 BSC 解析新增可选 `pancake_v2_swap_state`，要求已启用 `pancake_v2_state_proof`，默认关闭。固定工厂、运行代码、注册关系和费用，读取同块双侧余额、锁、储备时间和累计价格。Rust 报价按 25/10000 及原路由取整规则推进完整池状态。带地址 ExactOut 只允许完整 BSC 单池。仅储备池仍只能给出无地址 ExactOut 估算。搜索策略升至 188，能力模型升至 41。
+
+原始 14 池仍为 46 份计划、10 条带地址 ExactOut 拒绝。9 池沿用原快照，5 池另用同块证据补齐，合计生成 56 份带地址计划，逐条绑定请求、快照、金额和计划摘要，输入输出与离线 VM 对照均相差零原子单位。拒绝 5 项篡改。另用 Go 原合约历史回放核对 Rust 的完整成交后池状态。派生结果不替代原始解析记录。主网固定金额覆盖仍为 52/64 格。Solana 本地 16 份计划、20 跳通过原生对照，能力模型 40 与 41 不能混用。[复跑方法](integration/README.md#补齐同块状态后的-evm-计划对照) · [计划对照](integration/artifacts/local/quote-round137.hAeQI7/vm_b.log) · [成交后状态](integration/artifacts/local/quote-round137.hAeQI7/afterstate.log)
+
+独立复审发现并修复 Go 和 Rust 地址别名、完整回执覆盖下的累计价格和无 Sync 状态校验差异。允许代币余额独立变化。重编后 Rust 37 组共 333 项通过，18 项默认忽略。另跑 11 项，10 项通过，原始严格计划检查按预期报告 10 条拒绝。余下 7 项进程、费用和远端检查点用例本轮未运行。三服务契约与 Python 网格测试通过。[Rust 回归](integration/artifacts/local/quote-round137.hAeQI7/rustfinal.log) · [Go 定向回归](integration/artifacts/local/quote-round137.hAeQI7/gofinal.log) · [原始严格检查](integration/artifacts/local/quote-round137.hAeQI7/bfixed_evm_plan_grid.json)
+
+补跑整数拆单、V2 数学及候选搜索 27 项全部通过。Go 全库首轮服务包触及 10 分钟上限，其他包通过或无测试。修正后受影响的 6 包定向回归通过。最终服务包按名称分四组重跑，历史回放用例触发内部超时，原时间限制下单独复跑通过。汇总 270 个顶层用例，261 通过、9 跳过。[拆单与候选](integration/artifacts/local/quote-round137.hAeQI7/oracle137.log) · [服务包分组](integration/artifacts/local/quote-round137.hAeQI7/service137.log) · [历史回放复验](integration/artifacts/local/quote-round137.hAeQI7/historyretry.log)
+
+下一步用高度 26511767 的两个 Ethereum 池对照双向双跳报价、逐腿状态及输入限额，并继续核对共享拆单和小图穷举。现场主网和故障域统一后补。未签名或广播。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

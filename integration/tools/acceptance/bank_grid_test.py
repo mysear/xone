@@ -7,6 +7,8 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
+from bank_grid_parity import VIEWS_40, VIEWS_41
+
 
 def verify(directory, name, grid, snapshot, *, expected_error=None):
     source = directory / f'{name}.json'
@@ -43,6 +45,14 @@ def main():
     with TemporaryDirectory() as temp:
         directory = Path(temp)
         verify(directory, 'baseline', grid, snapshot)
+
+        altered = deepcopy(grid)
+        views = altered['rows'][mixed]['response']['protocolViewIds']
+        key = next(iter(views))
+        protocol = key.split('@')[0]
+        views[key] = (VIEWS_40 if views[key] == VIEWS_41[protocol] else VIEWS_41)[protocol]
+        verify(directory, 'mixed-versions', altered, snapshot,
+               expected_error='mixed or unknown protocol view generation')
 
         altered = deepcopy(grid)
         altered['rows'][single[0]]['response']['snapshotRef']['online_generation'] += 1
@@ -121,7 +131,7 @@ def main():
             altered = deepcopy(grid)
             altered['rows'][mixed]['execution_plan'] = {}
             verify(directory, 'mixed-mode', altered, snapshot, expected_error='unexpected plan in estimate grid')
-    print(f'Verified 16 local Bank quotes and rejected {15 if plans else 7} isolated mutations.')
+    print(f'Verified 16 local Bank quotes and rejected {16 if plans else 8} isolated mutations.')
 
 
 if __name__ == '__main__':

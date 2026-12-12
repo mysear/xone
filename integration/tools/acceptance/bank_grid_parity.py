@@ -17,10 +17,15 @@ REQUESTS = '2533a078d806580a031fa1ae0cb54172230bf3a03b3ac63f7f79066bdc57c7ec'
 QUOTE_VIEW = 'd3e8d53e9bbda727aeb51c5cdc5b4022f1b7f61cb263bdd61547d2d33589d5f3'
 CALLER = '9SNtBf6xU8NtKksWQcw4pHqhNguzuc5jvjg68gzTQmso'
 RECIPIENT = '4pKpaEbYfLmCba11Zz9o1V2Ter2FR1mdoeaQ1abjqXxE'
-VIEWS = {
+VIEWS_40 = {
     'orca-whirlpools-static': '195de8146b44fabf8024a470fdf480fc030b485e203dadfdc6a3f1d0289121c2',
     'raydium-cpmm-creator': 'ad9a830a07abdc11c778c43a86ad99c8fefc062a84aaaecb76a113474c7ddcd7',
     'raydium-clmm-static': '25e4f20122a0c7655b0b1f3384f40ec2f91960cda5e9a734b9323806179b79fb',
+}
+VIEWS_41 = {
+    'orca-whirlpools-static': '45e6cd3418c47b4c4e0f8214daa0a6c48437b28c8b8f2da3e1d84e52c3c0e078',
+    'raydium-cpmm-creator': '578caec325da71eb6cbbedd444e7a82e0a3a2ac91b7437f8cf1c99c4515041c3',
+    'raydium-clmm-static': '9bc0e6820d2c53afae23723850a5e5e20d4612a3f3bf26f7964107b85cff47f4',
 }
 FAILURES = INVALID + (subprocess.SubprocessError, RuntimeError)
 
@@ -53,6 +58,13 @@ def validate_grid(grid, snapshot):
         templates.append([req, row.get('request_source_ref'), row['reference_kind']])
     require(canonical(sorted(templates, key=canonical)) == REQUESTS,
             'missing, duplicate or altered fixed request')
+    # Protocol view commitments include the capability version. Select one
+    # complete generation for the whole run, never a per-protocol fallback.
+    observed = {view for row in rows for view in row['response']['protocolViewIds'].values()}
+    for version, views in ((41, VIEWS_41), (40, VIEWS_40)):
+        if observed == set(views.values()):
+            return version, views
+    raise ValueError('mixed or unknown protocol view generation')
 
 
 def bind_plan(req, q, plan):
@@ -81,7 +93,7 @@ def bind_plan(req, q, plan):
     require(canonical(commitment) == plan['plan_hash'] == q['planHash'], 'plan hash mismatch')
 
 
-def bind(row, snapshot, pools):
+def bind(row, snapshot, pools, generation):
     req, q = row['request'], row['response']
     require(row['http_status'] == 200 and 'error' not in q and 'error' not in row
             and canonical(q['snapshotRef']) == canonical(snapshot['reference'])
@@ -110,7 +122,7 @@ def bind(row, snapshot, pools):
                 and tokens[i:i+2] == (pair if zero else pair[::-1])
                 and edge['to'] == tokens[i+1] and edge.get('from_token', tokens[i]) == tokens[i],
                 'pool, tokens or direction mismatch')
-        views[pool['protocol'] + '@' + pool['adapter_version']] = VIEWS[pool['protocol']]
+        views[pool['protocol'] + '@' + pool['adapter_version']] = generation[pool['protocol']]
     require(q['protocolViewIds'] == views, 'protocol view mismatch')
     return route, path
 
@@ -161,8 +173,8 @@ def amounts(req, q, route, path, *, planned):
     return values
 
 
-def compare(row, snapshot, pools, oracle, case):
-    route, path = bind(row, snapshot, pools)
+def compare(row, snapshot, pools, oracle, case, generation):
+    route, path = bind(row, snapshot, pools, generation)
     req, edges = row['request'], path['edges']
     actual = amounts(req, row['response'], route, path, planned='execution_plan' in row)
     if 'execution_plan' in row:
@@ -193,7 +205,8 @@ def evaluate(bank, snapshot_path):
     try:
         grid, report['grid_sha256'] = read(bank)
         snapshot, report['snapshot_sha256'] = read(snapshot_path)
-        validate_grid(grid, snapshot)
+        version, generation = validate_grid(grid, snapshot)
+        report['capabilities_version'] = f'xone-protocol-capabilities/{version}'
         report['plan_replay'] = grid.get('plan_replay', False)
         pools = {p['pool_id']: p for p in snapshot['pools']}
         oracle = Oracle()
@@ -202,7 +215,7 @@ def evaluate(bank, snapshot_path):
             case = dict(index=index)
             cases.append(case)
             try:
-                compare(row, snapshot, pools, oracle, case)
+                compare(row, snapshot, pools, oracle, case, generation)
                 report['matched_rows'] += 1
                 report['matched_hops'] += len(case['hops'])
             except FAILURES as exc:

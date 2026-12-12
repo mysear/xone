@@ -196,7 +196,7 @@ func TestV2CompleteOriginalSwapFactsKeepBothDonatedInputs(t *testing.T) {
 			V2: &config.V2PoolConfig{ExpectedCodeSHA256: domain.V2CompletePairCodeSHA256}}
 		before := Receipt{Logs: []Log{{Address: p.ID, Topics: []string{v2SyncTopic},
 			Data: fmt.Sprintf("0x%064x%064x", c.Pool.Reserve0.Big(), c.Pool.Reserve1.Big())}}}
-		if err := verifyCompleteV2ReceiptTransitions(t.Context(), []config.PoolConfig{p}, []Receipt{before}, []Receipt{c.Evidence.Receipt}); err != nil {
+		if err := verifyCompleteV2ReceiptTransitions(t.Context(), config.Chain{Pools: []config.PoolConfig{p}}, []Receipt{before}, []Receipt{c.Evidence.Receipt}); err != nil {
 			t.Fatalf("original V2 receipt transition %s: %v", c.Name, err)
 		}
 		facts, e := DecodeSwapFacts(ref, []Receipt{c.Evidence.Receipt}, []config.PoolConfig{p})
@@ -241,7 +241,7 @@ func TestV2CompleteOriginalSwapFactsKeepBothDonatedInputs(t *testing.T) {
 					broken.Logs[i].Address = c.Pool.Token0
 				}
 			}
-			if err := verifyCompleteV2ReceiptTransitions(t.Context(), []config.PoolConfig{p}, []Receipt{before, broken}); err == nil || err.Error() != "V2_COMPLETE_EVENT_SYNC_REQUIRED" {
+			if err := verifyCompleteV2ReceiptTransitions(t.Context(), config.Chain{Pools: []config.PoolConfig{p}}, []Receipt{before, broken}); err == nil || err.Error() != "V2_COMPLETE_EVENT_SYNC_REQUIRED" {
 				t.Fatalf("another contract's Sync was accepted: %v", err)
 			}
 		}
@@ -256,12 +256,43 @@ func TestV2CompleteOriginalSwapFactsKeepBothDonatedInputs(t *testing.T) {
 		}
 		p := config.PoolConfig{ID: bank.Cases[0].Pool.PoolID, Protocol: domain.V2CompleteProtocol,
 			V2: &config.V2PoolConfig{ExpectedCodeSHA256: domain.V2CompletePairCodeSHA256}}
-		if err := verifyCompleteV2ReceiptTransitions(t.Context(), []config.PoolConfig{p}, []Receipt{tx.Receipt}); err != nil {
+		if err := verifyCompleteV2ReceiptTransitions(t.Context(), config.Chain{Pools: []config.PoolConfig{p}}, []Receipt{tx.Receipt}); err != nil {
 			t.Fatalf("original Pair mint: %v", err)
 		}
 		return
 	}
 	t.Fatal("original Pair mint receipt missing")
+}
+
+func TestPancakeV2CompleteReceiptFeeAndQuietClock(t *testing.T) {
+	pair := "0x" + strings.Repeat("12", 20)
+	cfg := config.PoolConfig{ID: pair, Protocol: "pancake-v2", FeeNumerator: 25, FeeDenominator: 10000,
+		Token0: "0x" + strings.Repeat("22", 20), Token1: "0x" + strings.Repeat("33", 20),
+		V2: &config.V2PoolConfig{ExpectedFactory: config.BNBSmartChainPancakeV2Factory, ExpectedCodeSHA256: config.PancakeV2PairCodeSHA256}}
+	chain := config.Chain{Key: "evm:56", BlockIntegrity: ChainNativeCommitmentsV2, PancakeV2StateProof: true, PancakeV2SwapState: true, Pools: []config.PoolConfig{cfg}}
+	sync := func(a, b uint64) Log {
+		return Log{Address: pair, Topics: []string{v2SyncTopic}, Data: fmt.Sprintf("0x%064x%064x", a, b)}
+	}
+	for _, out := range []uint64{9876, 9877} {
+		swap := Log{Address: pair, Topics: []string{V2SwapTopic, pairZeroTopic, pairZeroTopic},
+			Data: fmt.Sprintf("0x%064x%064x%064x%064x", 10000, 0, 0, out)}
+		receipts := []Receipt{{Logs: []Log{sync(1000000, 1000000), sync(1010000, 1000000-out), swap}}}
+		err := verifyReceiptPoolTransitions(t.Context(), chain, receipts)
+		if out == 9876 && err != nil || out == 9877 && (err == nil || err.Error() != "V2_COMPLETE_SWAP_INVARIANT") {
+			t.Fatal(out, err)
+		}
+	}
+	parent := domain.Pool{ChainKey: chain.Key, PoolID: cfg.ID, Protocol: cfg.Protocol, Token0: cfg.Token0, Token1: cfg.Token1,
+		V2: &domain.V2State{Factory: cfg.V2.ExpectedFactory, CodeSHA256: cfg.V2.ExpectedCodeSHA256, Swap: &domain.V2SwapState{}}}
+	child := parent.Clone()
+	child.V2.Swap.RawBalance1 = "123"
+	if err := verifyNativeV2Window(chain, []domain.Pool{parent}, []domain.Pool{child}, []domain.FactBlock{{}}); err != nil {
+		t.Fatal(err)
+	}
+	child.V2.Swap.BlockTimestampLast++
+	if err := verifyNativeV2Window(chain, []domain.Pool{parent}, []domain.Pool{child}, []domain.FactBlock{{}}); err == nil || err.Error() != "V2_COMPLETE_CLOCK_CHANGED_WITHOUT_SYNC" {
+		t.Fatal("unobserved clock change accepted", err)
+	}
 }
 
 func TestV2CompleteReceiptTransitionsRejectImpossibleSwap(t *testing.T) {
@@ -283,7 +314,7 @@ func TestV2CompleteReceiptTransitionsRejectImpossibleSwap(t *testing.T) {
 	} {
 		swap.Data = fmt.Sprintf("0x%064x%064x%064x%064x", test.reported, 0, 0, 50)
 		after := Receipt{Logs: []Log{sync(1001, 950), swap}}
-		err := verifyCompleteV2ReceiptTransitions(context.Background(), pools, []Receipt{before, after})
+		err := verifyCompleteV2ReceiptTransitions(context.Background(), config.Chain{Pools: pools}, []Receipt{before, after})
 		if err == nil || err.Error() != test.want {
 			t.Fatalf("input %d: want %s, got %v", test.reported, test.want, err)
 		}

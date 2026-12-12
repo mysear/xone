@@ -14,11 +14,20 @@ const V2CompleteProtocol = "uniswap-v2-complete"
 const V2CompleteAdapterVersion = "uniswap-v2/core-1.0.1-full-swap-1"
 const V2CompletePairCodeSHA256 = "8b5db55fa9ab3b9527508d4abe0b39eb588bf310270c8e04b3f38214e8ba63b4"
 const V2CompleteFactoryCodeSHA256 = "3abc53f12a9cb8ae37ebfada9efc261c1ab4c2759d161e341a49bf67df3f8321"
+const BNBSmartChainPancakeV2Factory = "0xca143ce32fe78f1f7019d7d551a6402fc5350c73"
+const PancakeV2FactoryCodeSHA256 = "74aa65f879c1865d63680e869d990a43a151431b52836929dd0d166e4f056f7f"
+const PancakeV2PairCodeSHA256 = "ab89a0244c7e5a86aa8e1673b4c5b825db93bc406c7934e923ebb0a7c4548ac7"
 
 // ValidateV2CompleteSwapReserves checks the original Pair's swap invariant.
 // The first receipt-only observation can lack an opening Sync; the reducer
 // supplies the committed parent's reserves when they are available.
-func ValidateV2CompleteSwapReserves(before, after [2]*big.Int, amounts [4]*big.Int) error {
+func ValidateV2CompleteSwapReserves(protocol string, before, after [2]*big.Int, amounts [4]*big.Int) error {
+	profile, ok := Protocol(protocol)
+	if !ok || (protocol != V2CompleteProtocol && protocol != "pancake-v2") {
+		return errors.New("V2_SWAP_PROFILE_MISMATCH")
+	}
+	fee := new(big.Int).SetUint64(profile.FeeNumerator)
+	denominator := new(big.Int).SetUint64(profile.FeeDenominator)
 	for _, amount := range amounts {
 		if amount == nil || amount.Sign() < 0 || amount.BitLen() > 112 {
 			return errors.New("V2_COMPLETE_SWAP_AMOUNT_WIDTH")
@@ -43,11 +52,11 @@ func ValidateV2CompleteSwapReserves(before, after [2]*big.Int, amounts [4]*big.I
 		if in.Cmp(amounts[i]) != 0 {
 			return errors.New("V2_COMPLETE_SWAP_RESERVE_DELTA")
 		}
-		adjusted[i] = new(big.Int).Mul(after[i], big.NewInt(1000))
-		adjusted[i].Sub(adjusted[i], new(big.Int).Mul(in, big.NewInt(3)))
+		adjusted[i] = new(big.Int).Mul(after[i], denominator)
+		adjusted[i].Sub(adjusted[i], new(big.Int).Mul(in, fee))
 	}
 	invariant := new(big.Int).Mul(before[0], before[1])
-	invariant.Mul(invariant, big.NewInt(1_000_000))
+	invariant.Mul(invariant, new(big.Int).Mul(denominator, denominator))
 	if new(big.Int).Mul(adjusted[0], adjusted[1]).Cmp(invariant) < 0 {
 		return errors.New("V2_COMPLETE_SWAP_INVARIANT")
 	}
@@ -145,7 +154,7 @@ func (s V2SwapState) Validate() error {
 	if !s.Unlocked {
 		return errors.New("V2_SWAP_LOCKED")
 	}
-	if s.FactoryCodeSHA256 != V2CompleteFactoryCodeSHA256 {
+	if s.FactoryCodeSHA256 != V2CompleteFactoryCodeSHA256 && s.FactoryCodeSHA256 != PancakeV2FactoryCodeSHA256 {
 		return errors.New("V2_SWAP_FACTORY_CODE")
 	}
 	if len(s.BankBlockHash) != 66 || !strings.HasPrefix(s.BankBlockHash, "0x") || s.BankBlockHash != strings.ToLower(s.BankBlockHash) || strings.Trim(s.BankBlockHash[2:], "0") == "" {
@@ -159,8 +168,13 @@ func (s V2SwapState) Validate() error {
 	}
 	return nil
 }
+func (p Pool) HasPancakeV2Swap() bool {
+	return p.ChainKey == "evm:56" && p.Protocol == "pancake-v2" && p.V2 != nil && p.V2.Swap != nil
+}
+
 func validateCompleteV2Pool(p Pool) error {
-	if p.Protocol != V2CompleteProtocol {
+	pancake := p.HasPancakeV2Swap()
+	if !pancake && p.Protocol != V2CompleteProtocol {
 		if p.V2 != nil && p.V2.Swap != nil {
 			return errors.New("V2_SWAP_PROFILE_MISMATCH")
 		}
@@ -169,8 +183,22 @@ func validateCompleteV2Pool(p Pool) error {
 	if p.V2 == nil || p.V2.Swap == nil {
 		return errors.New("V2_SWAP_STATE_REQUIRED")
 	}
-	if p.V2.CodeSHA256 != V2CompletePairCodeSHA256 {
+	pairCode, factoryCode := V2CompletePairCodeSHA256, V2CompleteFactoryCodeSHA256
+	if pancake {
+		if p.V2.Factory != BNBSmartChainPancakeV2Factory {
+			return errors.New("PANCAKE_V2_SWAP_DEPLOYMENT")
+		}
+		if p.PoolID == p.Token0 || p.PoolID == p.Token1 || p.PoolID == p.V2.Factory ||
+			p.Token0 == p.V2.Factory || p.Token1 == p.V2.Factory {
+			return errors.New("V2_SWAP_ADDRESS")
+		}
+		pairCode, factoryCode = PancakeV2PairCodeSHA256, PancakeV2FactoryCodeSHA256
+	}
+	if p.V2.CodeSHA256 != pairCode {
 		return errors.New("V2_SWAP_PAIR_CODE")
+	}
+	if p.V2.Swap.FactoryCodeSHA256 != factoryCode {
+		return errors.New("V2_SWAP_FACTORY_CODE")
 	}
 	if p.TokenBehavior != "standard" {
 		return errors.New("V2_SWAP_TOKEN_BEHAVIOR")

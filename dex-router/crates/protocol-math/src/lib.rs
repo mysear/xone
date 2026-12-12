@@ -58,7 +58,7 @@ pub fn quote_exact_in(pool: &Pool, input: &Amount, zero_for_one: bool) -> Result
         return trident_constant_product::quote_pool(pool, input, zero_for_one, false);
     }
     let profile = xone_domain::protocols::protocol(&pool.protocol);
-    if pool.protocol == xone_domain::v2_swap::PROFILE {
+    if pool.protocol == xone_domain::v2_swap::PROFILE || pool.has_pancake_v2_swap() {
         return v2_complete::quote_exact_in(pool, input, zero_for_one);
     }
     if pool.protocol == xone_domain::pancake_bsc_lm::PROFILE {

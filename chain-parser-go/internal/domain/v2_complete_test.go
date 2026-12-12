@@ -62,6 +62,61 @@ func TestV2CompleteUnsyncedFullWidthWireAndLegacyIsolation(t *testing.T) {
 		}
 	}
 }
+func TestPancakeV2SwapWireBindsDeploymentAndBlock(t *testing.T) {
+	s := completeV2Snapshot()
+	p := &s.Pools[0]
+	p.Protocol, p.ChainKey = "pancake-v2", "evm:56"
+	p.AdapterVersion, p.FeeNumerator, p.FeeDenominator = "pancake-v2/core-1", 25, 10000
+	p.V2.Factory, p.V2.CodeSHA256 = BNBSmartChainPancakeV2Factory, PancakeV2PairCodeSHA256
+	p.V2.Swap.FactoryCodeSHA256 = PancakeV2FactoryCodeSHA256
+	s.Reference.Block.ChainKey = p.ChainKey
+	s.Reference.ScopeHash, _ = ScopeHash(s.Pools)
+	s.Reference.AdapterSetHash, _ = Hash([]string{p.AdapterVersion})
+	wire, err := SnapshotToProto(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	back, err := SnapshotFromProto(wire)
+	if err != nil || !reflect.DeepEqual(s, back) {
+		t.Fatal("lost Pancake swap state", err)
+	}
+	for name, mutate := range map[string]func(*Pool){
+		"chain":             func(p *Pool) { p.ChainKey = "evm:1" },
+		"factory":           func(p *Pool) { p.V2.Factory = p.Token0 },
+		"pool as token0":    func(p *Pool) { p.PoolID = p.Token0 },
+		"pool as token1":    func(p *Pool) { p.PoolID = p.Token1 },
+		"pool as factory":   func(p *Pool) { p.PoolID = p.V2.Factory },
+		"token0 as factory": func(p *Pool) { p.Token0, p.Token1 = p.V2.Factory, "0x"+strings.Repeat("f", 40) },
+		"token1 as factory": func(p *Pool) { p.Token1 = p.V2.Factory },
+		"duplicate tokens":  func(p *Pool) { p.Token1 = p.Token0 },
+		"runtime":           func(p *Pool) { p.V2.CodeSHA256 = V2CompletePairCodeSHA256 },
+		"factory hash":      func(p *Pool) { p.V2.Swap.FactoryCodeSHA256 = V2CompleteFactoryCodeSHA256 },
+		"fee":               func(p *Pool) { p.FeeNumerator = 30 },
+		"lock":              func(p *Pool) { p.V2.Swap.Unlocked = false },
+		"balance":           func(p *Pool) { p.V2.Swap.RawBalance1 = "" },
+	} {
+		candidate := p.Clone()
+		mutate(&candidate)
+		if candidate.Validate() == nil {
+			t.Fatal("invalid Pancake pool admitted", name)
+		}
+		bad := s
+		bad.Pools = []Pool{candidate}
+		if _, err := SnapshotToProto(bad); err == nil {
+			t.Fatal("invalid Pancake pool serialized", name)
+		}
+	}
+	uni := completeV2Example()
+	uni.V2.Swap.FactoryCodeSHA256 = PancakeV2FactoryCodeSHA256
+	if uni.Validate() == nil {
+		t.Fatal("Pancake factory allowed on Uniswap")
+	}
+	(*wire.Pools[0].V2.Swap.BankBlockNumber)++
+	if _, err = SnapshotFromProto(wire); err == nil || err.Error() != "V2_SWAP_SNAPSHOT_BANK" {
+		t.Fatal("unbound swap state", err)
+	}
+}
+
 func TestV2CompleteRejectsMissingUnknownWidthsCodesLocksAndBankConflict(t *testing.T) {
 	mutations := map[string]func(*Pool){"missing": func(p *Pool) { p.V2.Swap = nil }, "pair": func(p *Pool) { p.V2.CodeSHA256 = strings.Repeat("a", 64) }, "factory": func(p *Pool) { p.V2.Swap.FactoryCodeSHA256 = strings.Repeat("a", 64) }, "locked": func(p *Pool) { p.V2.Swap.Unlocked = false }, "reserve": func(p *Pool) { p.Reserve0 = Amount(new(big.Int).Lsh(big.NewInt(1), 112).String()) }, "raw": func(p *Pool) { p.V2.Swap.RawBalance0 = Amount(new(big.Int).Lsh(big.NewInt(1), 256).String()) }, "hash": func(p *Pool) { p.V2.Swap.BankBlockHash = "0x00" }, "time": func(p *Pool) { p.V2.Swap.BankUnixTimestamp = ^uint64(0) }, "behavior": func(p *Pool) { p.TokenBehavior = "fee-on-transfer" }, "adapter": func(p *Pool) { p.AdapterVersion = "uniswap-v2/1" }}
 	for name, mutate := range mutations {

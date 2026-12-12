@@ -160,22 +160,25 @@ fn balancer_static_estimate(protocol: &str) -> bool {
     )
 }
 
-/// Funded volatile quotes require the pair's two observed balances. Their
-/// reserves alone cannot determine the inputs inferred by the swap invariant.
-pub fn volatile_pair_profile(chain: &str, protocol: &str) -> bool {
+/// These funded quotes require observed pair balances and a direct route.
+pub fn single_pair_profile(chain: &str, protocol: &str) -> bool {
     use xone_protocol_math::aerodrome::{VELODROME_VOLATILE_PROFILE, VOLATILE_PROFILE};
-    matches!((chain, protocol), ("evm:8453", VOLATILE_PROFILE) | ("evm:10", VELODROME_VOLATILE_PROFILE))
+    matches!((chain, protocol), ("evm:8453", VOLATILE_PROFILE) | ("evm:10", VELODROME_VOLATILE_PROFILE) | ("evm:56", "pancake-v2"))
 }
 
 pub fn funded_single_route_only(edges: &[Edge]) -> bool {
     edges.iter().any(|edge| {
         edge.protocol == xone_domain::trident::PROFILE
+            || edge.protocol == "pancake-v2"
             || xone_protocol_math::aerodrome::supports_exact_out(&edge.protocol)
     })
 }
 
 pub fn estimate_only_pool(pool: &Pool) -> bool {
-    if volatile_pair_profile(&pool.chain_key, &pool.protocol) {
+    if pool.protocol == "pancake-v2" {
+        return !pool.has_pancake_v2_swap() || pool.validate().is_err();
+    }
+    if single_pair_profile(&pool.chain_key, &pool.protocol) {
         return pool.token_behavior != "standard"
             || pool.stable.as_ref().and_then(|s| s.raw_balances()).is_none();
     }
@@ -751,11 +754,11 @@ fn replay_exact_out_attempt(
         }
         if funds.is_some()
             && (estimate_only_pool(pool)
-                || (edges.len() != 1 && xone_protocol_math::aerodrome::supports_exact_out(&pool.protocol)))
+                || (edges.len() != 1 && single_pair_profile(&pool.chain_key, &pool.protocol)))
         {
             return Err(err("EXACT_OUT_PROTOCOL_UNSUPPORTED"));
         }
-        if volatile_pair_profile(&pool.chain_key, &pool.protocol)
+        if single_pair_profile(&pool.chain_key, &pool.protocol)
             && funds.is_some_and(|f| [f.sender, f.recipient].into_iter().any(|address| {
                 address.eq_ignore_ascii_case(&pool.token0) || address.eq_ignore_ascii_case(&pool.token1)
             }))

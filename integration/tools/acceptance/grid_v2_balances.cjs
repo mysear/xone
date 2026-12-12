@@ -18,11 +18,57 @@ const iface = new ethers.utils.Interface([
   'function token0() view returns (address)',
   'function token1() view returns (address)',
   'function balanceOf(address) view returns (uint256)',
+  'function factory() view returns (address)',
+  'function getReserves() view returns (uint112,uint112,uint32)',
+  'function price0CumulativeLast() view returns (uint256)',
+  'function price1CumulativeLast() view returns (uint256)',
 ]);
 const samples = {
   'base-aerodrome-v2': ['aerodrome-v2-volatile', '0xcdac0d6c6c59727a65f871236188350531885c43'],
   'optimism-velodrome-v2': ['velodrome-v2-volatile', '0xf4f2657ae744354baca871e56775e5083f7276ab'],
 };
+const pairs = {
+  'ethereum-uniswap-v2': ['uniswap-v2', '0xb4e16d0168e52d35cacd2c6185b44281ec28c9dc'],
+  'ethereum-uniswap-v2-dai-weth': ['uniswap-v2', '0xa478c2975ab1ea89e8196811f51a7b7ade33eb11'],
+  'bsc-pancake-v2': ['pancake-v2', '0x16b9a82891338f9ba80e2d6970fdda79d1eb0dae'],
+};
+
+async function pairState(p, block, code, slots, view, values) {
+  const {factory, code_sha256} = p.v2;
+  const factoryHash = code.get(factory);
+  let factorySource;
+  if (p.protocol === 'uniswap-v2') {
+    assert.equal(p.chain_key, 'evm:1');
+    assert.equal(factoryHash, '3abc53f12a9cb8ae37ebfada9efc261c1ab4c2759d161e341a49bf67df3f8321');
+    // Neither Ethereum prestate captured slot 5. Bind the pair to the factory
+    // via the core 1.0.1 creation hash pinned in reference/v2-complete.
+    const salt = ethers.utils.solidityKeccak256(['address', 'address'], [p.token0, p.token1]);
+    const init = '0x96e8ac4277198ff8b6f785478aa9a39f403cb768dd02cbee326c3e7da348845f';
+    assert.equal(ethers.utils.getCreate2Address(factory, salt, init).toLowerCase(), p.pool_id);
+    factorySource = 'CREATE2';
+  } else {
+    assert.equal(p.chain_key, 'evm:56');
+    assert.equal(factoryHash, '74aa65f879c1865d63680e869d990a43a151431b52836929dd0d166e4f056f7f');
+    assert.equal((await view(p.pool_id, 'factory')).toLowerCase(), factory);
+    factorySource = 'PAIR_GETTER';
+  }
+  const [r0, r1, timestamp] = await view(p.pool_id, 'getReserves');
+  assert.deepEqual([r0.toString(), r1.toString()], [p.reserve0, p.reserve1]);
+  // Both pinned pair runtimes guard swap using the non-public unlocked slot.
+  const lock = p.pool_id + ':' + word(12);
+  assert.equal(slots.get(lock), word(1), 'missing proof or locked pair');
+  return {
+    factory, factory_source: factorySource, code_sha256, reserve0: p.reserve0, reserve1: p.reserve1,
+    lock_storage: {[lock]: slots.get(lock)},
+    swap: {
+      raw_balance0: values[0], raw_balance1: values[1], block_timestamp_last: timestamp,
+      price0_cumulative_last: (await view(p.pool_id, 'price0CumulativeLast')).toString(),
+      price1_cumulative_last: (await view(p.pool_id, 'price1CumulativeLast')).toString(),
+      unlocked: true, factory_code_sha256: factoryHash, bank_block_number: block.number_or_slot,
+      bank_block_hash: block.hash, bank_unix_timestamp: block.timestamp_ms / 1000,
+    },
+  };
+}
 
 async function balances(directory, id) {
   const reportBytes = fs.readFileSync(path.join(directory, id, 'report.json'));
@@ -32,7 +78,7 @@ async function balances(directory, id) {
   const {pools, reference: {block}} = report.parser_baseline.body;
   assert.equal(pools.length, 1);
   const [p] = pools;
-  assert.deepEqual([p.protocol, p.pool_id], samples[id]);
+  assert.deepEqual([p.protocol, p.pool_id], samples[id] ?? pairs[id]);
   assert.equal(report.profile, p.protocol);
   assert.equal(p.chain_key, 'evm:' + d.chain_id);
   assert.equal(block.chain_key, p.chain_key);
@@ -55,7 +101,7 @@ async function balances(directory, id) {
     targets.clear();
     const data = iface.encodeFunctionData(name, args);
     const result = await rpc('eth_call', {to, data, gas: '0xb71b00'}, 'latest');
-    assert(ethers.utils.isHexString(result, 32), name);
+    assert(ethers.utils.isHexString(result, name === 'getReserves' ? 96 : 32), name);
     assert(executed.has(to), 'missing execution trace ' + to);
     for (const addr of targets) assert(executed.has(addr), 'missing call code ' + addr);
     for (const addr of executed) assert(code.has(addr), 'unproven runtime ' + addr);
@@ -66,7 +112,8 @@ async function balances(directory, id) {
       code_sha256: Object.fromEntries([...executed].map(addr => [addr, code.get(addr)])),
       storage: Object.fromEntries([...reads].map(key => [key, slots.get(key)])),
     });
-    return iface.decodeFunctionResult(name, result)[0];
+    const decoded = iface.decodeFunctionResult(name, result);
+    return name === 'getReserves' ? decoded : decoded[0];
   }
 
   try {
@@ -81,8 +128,8 @@ async function balances(directory, id) {
         if (BigInt(value)) await rpc('evm_setAccountStorageAt', addr, word(key), word(value));
       }
     }
-    assert.equal(code.get(p.pool_id), p.stable.code_sha256);
-    assert.equal(code.get(p.stable.implementation), p.stable.implementation_code_sha256);
+    assert.equal(code.get(p.pool_id), (pairs[id] ? p.v2 : p.stable).code_sha256);
+    if (samples[id]) assert.equal(code.get(p.stable.implementation), p.stable.implementation_code_sha256);
     raw.on('ganache:vm:tx:step', ({data}) => {
       executed.add(address(data.codeAddress));
       const op = data.opcode.name;
@@ -96,13 +143,14 @@ async function balances(directory, id) {
     for (const key of ['token0', 'token1']) {
       const token = (await view(p.pool_id, key)).toLowerCase();
       assert.equal(token, p[key]);
-      assert(executed.has(p.stable.implementation), 'missing pool implementation');
+      if (samples[id]) assert(executed.has(p.stable.implementation), 'missing pool implementation');
       values.push((await view(token, 'balanceOf', p.pool_id)).toString());
     }
     return {
       archive_id: id, block_hash: block.hash, state_root: d.block.stateRoot, pool: p.pool_id,
       token0: p.token0, token1: p.token1, raw_balance0: values[0], raw_balance1: values[1],
       archive_sha256: archiveSha256(id), report_sha256: sha(reportBytes), traces,
+      ...(pairs[id] ? await pairState(p, block, code, slots, view, values) : {}),
     };
   } finally {
     await raw.disconnect();
@@ -110,10 +158,12 @@ async function balances(directory, id) {
 }
 
 async function main(args) {
-  assert.equal(args.length, 2, 'usage: node grid_v2_balances.cjs ARCHIVE_REPORT_ROOT NEW_OUT');
+  const pairMode = args[0] === '--pairs';
+  if (pairMode) args.shift();
+  assert.equal(args.length, 2, 'usage: node grid_v2_balances.cjs [--pairs] ARCHIVE_REPORT_ROOT NEW_OUT');
   const [directory, output] = args;
   const rows = [];
-  for (const id of Object.keys(samples)) rows.push(await balances(directory, id));
+  for (const id of Object.keys(pairMode ? pairs : samples)) rows.push(await balances(directory, id));
   fs.writeFileSync(output, JSON.stringify({rows}) + '\n', {flag: 'wx'});
 }
 

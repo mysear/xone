@@ -585,6 +585,7 @@ impl Api {
             ("aerodrome-v2-volatile", "SINGLE_POOL_OBSERVED_BALANCES"),
             ("velodrome-v2-volatile", "SINGLE_POOL_OBSERVED_BALANCES"),
             ("pancake-v1", "WALLET_FREE_SIMPLE_PATH"),
+            ("pancake-v2", xone_protocol_math::capabilities::PANCAKE_V2_SCOPE),
             ("pancake-v3-bsc-lm-v4", "SINGLE_POOL_EXTERNAL_CALLBACK_FUNDING"),
             ("pancake-v3-lm-context", "SINGLE_POOL_EXTERNAL_CALLBACK_FUNDING"),
             ("aerodrome-slipstream", "WALLET_FREE_SINGLE_POOL_OR_BASE_MIXED_SIMPLE_PATH"),
