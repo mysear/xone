@@ -1155,6 +1155,12 @@ Agave 4.5.0 固定补丁把 `ReplayLoopTiming` 改为单调时钟。首次立即
 
 切断备用侧时，导出器收到拒绝，旧原件逐字节保留。同一次请求中 B 的连接断开，A 返回 HTTP 503，该拒绝有两个同时发生的条件。链路恢复后 30 秒内未取得新的联合授权，期间 A 转入备用，B 通过接管锚点验证。夹具在备用侧恢复检查超时，未进入另一侧断联、删除和续提。Linux 复验仍需按实际写入角色取证。主网覆盖保持 `13/16`。 [断联留存](integration/artifacts/local/parser-round120/linux-old-bank-phased/standby-outage-retained.json) · [桥逐侧记录](integration/artifacts/local/parser-round120/linux-old-bank-phased/bridge.log) · [运行日志](integration/artifacts/local/parser-round120/linux-old-bank-phased.run.log)
 
+### 解析阶段第一百二十一轮（2026-12-12）
+
+Linux 旧 Bank 夹具按实际 mTLS 水位识别写入副本和备用副本，故障前锁定物理链路和写入代次。独立回放接受主备互换，拒绝双主、双备，以及第 120 轮存活侧同请求返回 503 的样本。独立审查发现仅凭 HTTP 200、水位及 JSON 可读性不足以证明存活侧有效。桥在首个副本失败时可能提前结束校验，须对同次请求中成功读取的原始响应单独执行完整校验。
+
+实跑中槽 `24、39、59、76` 的交易均达到 finalized。Linux 客体记录八次墙钟回退，最大约 112 毫秒。捕获精确提交前，Agave 的 Gossip 循环在 `cluster_info.rs:1618` 再次因无符号减法溢出而退出。未进入双侧断联、删除和续提。 [进程诊断](integration/artifacts/local/parser-round121/linux-old-bank-roles/native-validator.tail.log) · [时钟观测](integration/artifacts/local/parser-round121/linux-old-bank-roles/guest-clock-observations.json)
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)
