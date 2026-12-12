@@ -31,6 +31,19 @@ out=$(mktemp -d "$PWD/integration/artifacts/local/quote-grid.XXXXXX")
 
 在 `same_snapshot_matrix` 中，每个链与协议组合要求同一快照、池、协议版本及代币对的双向 ExactIn 和 ExactOut 单池报价。严格模式缺格时仍输出明细并返回非零。上述本地 Bank 不计入 Solana 主网，单用这两份报告预期仍缺主网 12 格。现场启动器 `launch_quote_windows.py` 也支持同名开关。金额对照需另看每条回放的 `reference_kind`。只有 `ARCHIVED_VM_FORWARD_OUTPUT` 对照归档原合约正向结果，`LOCALNET_PREVIOUS_ROUTER` 仅对照同 Bank 的旧 Router，`ROUTER_ONLY` 没有独立金额证明。
 
+### EVM 原合约金额对照
+
+生成上述 `evm.json` 后可单独执行。使用 Python 3.11、Node 22 和 `integration/.runtime/stable-reference/node_modules` 中的 ethers 5.8.0、Ganache 7.9.2、solc 0.8.19，依赖锁见 `integration/tools/reference/stable-models`。保留固定回放的原始目录名和仓库内归档。
+
+```sh
+tools=integration/tools/acceptance
+python3.11 "$tools/grid_parity.py" "$out/evm.json" "$XONE_GRID_REPORTS" "$out/parity.json" --run
+```
+
+`--run` 在本地并行执行三个引擎，结果和日志写入新目录 `parity.json.evidence/`。重复运行需换输出名。将 `--run` 换为已有的 `v2.json v3.json lfj.json` 三个文件路径仅比较文件，不能取得本次执行凭证。汇总按原子单位分别核对输入、输出，要求 14 个池各有四条记录。Ethereum 两个 Uniswap V2 池分别验收，按链和协议族去重后合计 52 格。
+
+V2 用池合约检查报价与相邻一个原子单位的成交边界。V3 用池合约执行带符号的交换量，核对回调与余额。两者使用本地标准代币模型。LFJ 只调用池的 `getSwapIn` 和 `getSwapOut`。结果仅适用于固定历史输入，不证明真实代币转账、当前流动性或主网交易执行。
+
 ## 逐链状态年龄上限
 
 三个服务的配置文件都支持在 `chains` 的单条链上填写 `max_state_age_ms`。单位为毫秒，取值为 1 到 315360000000 的整数。省略时沿用全局值，显式填写 `null` 或 0 会导致配置校验失败。
