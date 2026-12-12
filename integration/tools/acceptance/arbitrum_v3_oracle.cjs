@@ -85,7 +85,7 @@ function checkRanking({q,sim,req,reverse,fee,expensive,sourceFee,baseline}) {
   return {grossWinner:low.tier,netWinner:winner.tier,candidates};
 }
 
-function checkSplitRanking({q,sim,req,reverse,sourceFee,candidates,expensive,budget}) {
+function checkSplitRanking({q,sim,req,reverse,sourceFee,candidates,expensive,budget,contention,maxPlans}) {
   assert.equal(sourceFee,20_006_000n);
   assert(['EXACT_IN','EXACT_OUT'].includes(req.mode));
   const exactOut = req.mode === 'EXACT_OUT';
@@ -103,15 +103,34 @@ function checkSplitRanking({q,sim,req,reverse,sourceFee,candidates,expensive,bud
   const interrupted = ranking.optimizer.interrupted_candidates ?? 0;
   assert(Number.isSafeInteger(interrupted) && interrupted >= 0);
   const truncated = interrupted > 0;
+  const busy = contention === 'busy';
+  if (contention !== undefined) {
+    assert(busy || contention === 'recovered');
+    assert(expensive && !budget);
+    assert.equal(maxPlans,6);
+    assert.equal(interrupted,1);
+    assert.equal(ranking.optimizer.priced_candidates,candidates.length);
+    assert.equal(ranking.optimizer.unavailable_candidates,0);
+    assert.equal(ranking.simulationRetryable,busy);
+    assert.equal(ranking.simulationBusyCutoff ?? false,busy);
+    assert.equal(ranking.simulationAttemptDeadlineHits,0);
+    assert.equal(ranking.simulationDeadlineHit,false);
+    assert.deepEqual(ranking.unavailableReasons,busy ? {SIMULATION_BUSY:1} : {MAX_SIMULATION_PLANS:1});
+  } else {
+    assert.equal(maxPlans,undefined);
+  }
   if (budget) assert(truncated, 'one attempt must leave a competing plan unevaluated');
-  assert.equal(ranking.maxSimulationPlans,budget ? 1 : 16);
-  assert.equal(ranking.simulationAttempts,candidates.length);
+  assert.equal(ranking.maxSimulationPlans,maxPlans ?? (budget ? 1 : 16));
+  // Admission failure consumes one attempt but never produces a mined candidate.
+  assert.equal(ranking.simulationAttempts,candidates.length + Number(busy));
   assert(ranking.simulationAttempts <= ranking.maxSimulationPlans);
-  if (truncated) assert.equal(ranking.simulationAttempts,ranking.maxSimulationPlans);
-  assert.equal(ranking.unavailableReasons.MAX_SIMULATION_PLANS ?? 0,interrupted);
+  if (busy) assert(ranking.simulationAttempts < maxPlans);
+  else if (truncated) assert.equal(ranking.simulationAttempts,ranking.maxSimulationPlans);
+  assert.equal(ranking.unavailableReasons.MAX_SIMULATION_PLANS ?? 0,busy ? 0 : interrupted);
   assert.equal(ranking.simulationBudgetExhausted,truncated);
   assert.equal(q.quality.budgetExhausted,truncated);
-  assert.deepEqual(q.quality.budgetReasons,truncated ? ['SIMULATION_LIMIT','PRICING_INTERRUPTED'] : []);
+  const reason = busy ? 'SIMULATION_BUSY' : 'SIMULATION_LIMIT';
+  assert.deepEqual(q.quality.budgetReasons,truncated ? [reason,'PRICING_INTERRUPTED'] : []);
   assert.equal(candidates.length,Object.keys(ranking.candidateExecutions).length);
   const better = (a,b) => exactOut ? BigInt(a) < BigInt(b) : BigInt(a) > BigInt(b);
   const quote = (n,tier) => swap(n,reverse,exactOut,tier,10n ** 9n);
@@ -179,12 +198,19 @@ function checkSplitRanking({q,sim,req,reverse,sourceFee,candidates,expensive,bud
     assert.equal(scores.length,1);
     assert.equal(winner.amount500,String(amount));
   } else {
-    assert(scores.some(s=>!better(bestGrid.gross,s.gross)), 'missed the grid leader');
+    // A forced early cutoff need only expose the gross/net reversal.
+    if (contention === undefined)
+      assert(scores.some(s=>!better(bestGrid.gross,s.gross)), 'missed the grid leader');
     assert(scores.some(s=>s.amount500===String(amount)), 'missing direct baseline');
     assert.equal(selected.legs.length,expensive ? 1 : 2);
     if (expensive) assert.equal(selected.legs[0].fee,500);
-    assert(scores.some(s=>better(winner.net,s.net) &&
-      (expensive ? better(s.gross,winner.gross) : s.amount500===String(amount))));
+    if (contention !== undefined) {
+      assert.equal(ranking.optimizer.signed_objective_token_units,winner.net);
+      assert.equal(ranking.optimizer.selected_cost_token_units,winner.feeAtoms);
+    }
+    assert(scores.some((s,i)=>better(winner.net,s.net) &&
+      (expensive ? candidates[i].legs.length===2 && better(s.gross,winner.gross)
+        : s.amount500===String(amount))));
   }
   return {grid,bestGrid,netWinner:winner.planHash,scores};
 }

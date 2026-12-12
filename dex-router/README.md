@@ -281,6 +281,26 @@ node integration/tools/acceptance/arbitrum_v3_split_bound.cjs "$out/split/report
 
 `report.json` 比较实际执行过的候选净额。`bound.json` 利用各池兑换量的单调性，按区间排除无法改善当前毛额的分配，覆盖从 0 到 3000000 的整数分配。`selected` 是报价选中的方案，`bestExecuted` 是已执行候选中毛额最佳的方案，`gapAtoms` 为其与全部分配毛额最优值的差。费用可能使毛额较差的方案胜出，未执行的分配没有实测 Gas，不能据此推断全局净额最优。
 
+#### 复跑仿真繁忙与恢复
+
+在仓库根目录执行，依赖同上。脚本只在回环地址启动服务。控制仿真名额的接口只编入 Rust 测试程序。
+
+```bash
+out=$(mktemp -d)
+(cd dex-router && cargo build --locked -p xone-quote-api --example arbitrum_v3_harness)
+(cd dex-router && cargo test --locked -p xone-quote-api --lib --no-run --message-format=json-render-diagnostics) > "$out/build.jsonl"
+driver=$(python3.11 - "$out/build.jsonl" <<'PY'
+import json, sys
+rows = map(json.loads, open(sys.argv[1]))
+binary, = [r["executable"] for r in rows if r.get("executable") and r["target"]["name"] == "xone_quote_api" and r["profile"]["test"]]
+print(binary)
+PY
+)
+node integration/tools/acceptance/arbitrum_v3.cjs "$out/busy" dex-router/target/debug/examples/arbitrum_v3_harness --busy "$driver"
+```
+
+测试程序在第三次费用查询返回前排队占用唯一仿真名额。第四次尝试遇到繁忙时，报价要保留已计价候选中净额最优的方案。释放名额后，在原报价有效期内向同一服务重发相同请求，核对请求摘要、快照视图、报价标识以及重新发出的询费。查看 `$out/busy/report.json` 中的 `busy` 和 `recovered` 两组记录。恢复后仍有六次仿真上限。此场景单独验证名额争用，未要求后台任务先超时。
+
 状态文件可用 `v3_executor` 绑定原版 Uniswap V3 SwapRouter。填写 `target`、`code_sha256`、`factory`、`factory_code_sha256` 和按代币地址索引的 `token_code_sha256`，并将 `target` 列入所属链的 `allowed_targets`。状态文件需覆盖调用方、收款结算涉及的账户、执行块费用接收方以及 Router、工厂、池和代币的相关代码与存储。该入口在支持的 Cancun、Prague 或 Osaka 后继块上执行标准 ERC-20 的同工厂 ExactIn 和 ExactOut。拆单使用原版 `multicall`，各腿按计划顺序执行，最多八腿且每腿最多八跳。`routeLimits` 按腿列出整数化的最大输入和最低输出。调用方需要现有授权，`VERIFIED` 报价还需规范节点复算同一笔交易的结算、日志和费用。 [SwapRouter 接口](https://github.com/Uniswap/v3-periphery/blob/main/contracts/interfaces/ISwapRouter.sol) · [Multicall 实现](https://github.com/Uniswap/v3-periphery/blob/main/contracts/base/Multicall.sol)
 
 Ethereum 主网的 Prague 历史区间可在 `evm:1` 配置 `prague_verified` 和可选的 `prague_rpc_state`。状态文件需声明 `prague` 执行环境，并提供 Beacon Roots 和历史哈希合约在源块的状态。支持已有 V2 有序和共享执行模型。Router 在本地重放前应用两项系统写入，独立节点验证沿用同一源块与规范后继块。 [Prague 执行规范](https://ethereum.github.io/execution-specs/src/ethereum/forks/prague/index.html) · [历史哈希系统合约](https://eips.ethereum.org/EIPS/eip-2935)

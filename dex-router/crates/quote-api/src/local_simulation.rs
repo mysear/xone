@@ -42,6 +42,11 @@ use xone_simulation::{
     worker_op::OpReceiptCommitment,
 };
 
+#[cfg(test)]
+mod arbitrum_busy;
+#[cfg(test)]
+mod arbitrum_fixture;
+
 pub(crate) enum SharedCandidate {
     Dag(String),
     Prefix(String),

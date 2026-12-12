@@ -1802,6 +1802,14 @@ Avalanche C-Chain 双地址 ExactOut 支持 LFJ v2.1 与 Uniswap V3 双向多跳
 
 [Rust 集中回归](integration/artifacts/local/quote-round193.blQTQq/asuite193.log) 12 组 311 项通过，7 项忽略。[前端和联合窗口](integration/artifacts/local/quote-round193.blQTQq/afront193.log)分别通过 73 项和 12 项，另验两份历史报价并拒绝 76 个变异。独立复审通过，独立单线程复验 5 项通过，与集中回归用例重复。未向公网广播交易。
 
+### 最佳兑换量第六十五轮（2026-12-13）
+
+用[仅测试构建启用的驱动](dex-router/crates/quote-api/src/local_simulation/arbitrum_busy.rs)和[本地 HTTP 回放](dex-router/README.md#复跑仿真繁忙与恢复)验证上轮修改。第三次费用查询返回前，测试进程在实际仿真信号量上排队。第四个候选尝试获取名额时返回繁忙。释放后，在原报价过期前向同一服务重发相同请求，无重启、无快照替换。回放控制了争用时点，没有重现超时后自然清理的时序。
+
+[四组繁忙和恢复报价](integration/artifacts/local/quote-round194.y8FQyD/arb-a/report.json)共 8 份，36 笔候选、64 条兑换腿。繁忙时完成 3 笔计价，返回 `SIMULATION_BUSY` 与 `PRICING_INTERRUPTED`。恢复后请求和视图摘要保持一致，重新询费 6 笔，达到次数上限后返回 `SIMULATION_LIMIT` 与 `PRICING_INTERRUPTED`。双向 ExactIn 扣费后到账 2989245、2989259，ExactOut 含费支出 3010824、3010812。所有结果均保留实际计价候选中净额最优的整单。独立验收复算交易数据、逐腿金额和费用，并确认前端拒绝 8 份篡改。
+
+[原单路径](integration/artifacts/local/quote-round194.y8FQyD/arb-legacy/report.json) 12 份、20 笔，[原拆单](integration/artifacts/local/quote-round194.y8FQyD/arb-split/report.json) 12 份、132 笔均通过。16 次预算下四组已执行最佳毛额与[整数域对照](integration/artifacts/local/quote-round194.y8FQyD/bound.json)一致，单次预算仍存在差距。[Rust 专项](integration/artifacts/local/quote-round194.y8FQyD/tests194.log) 12 项通过，默认忽略的驱动在[争用回放](integration/artifacts/local/quote-round194.y8FQyD/aarb194.log)中单独通过。独立审查与验收通过。所有合约执行均在本地，使用测试价本和模拟 L1 费用，未广播交易。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

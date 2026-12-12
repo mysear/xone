@@ -17,8 +17,10 @@ const solc = require(path.join(stable, 'solc07'));
 const {defaultAbiCoder: abi, keccak256, sha256, hexZeroPad} = ethers.utils;
 const dir = path.resolve(process.argv[2]);
 const binary = path.resolve(process.argv[3]);
-const split = process.argv[4]==='--split';
-assert(process.argv.length===4 || (split && process.argv.length===5),'unexpected arguments');
+const contentionTest=process.argv[4]==='--busy';
+const split = process.argv[4]==='--split'||contentionTest;
+assert(process.argv.length===4 || (split && process.argv.length===(contentionTest?6:5)),'unexpected arguments');
+const busyPlans=6;
 const save = (name, data) => fs.writeFileSync(path.join(dir, name), JSON.stringify(data)+'\n', {flag:'wx'});
 const artifact = (pkg, name, digest) => {
   const raw = fs.readFileSync(path.join(sdk,pkg,'artifacts/contracts',name+'.sol',name+'.json'));
@@ -180,6 +182,13 @@ function decodePlan(router,data) {
   return legs;
 }
 
+async function control(ready,action) {
+  const response=await fetch(ready.url+'/test/'+action,{
+    method:'POST',redirect:'error',signal:AbortSignal.timeout(10000)
+  });
+  assert.equal(response.status,204,action+' '+await response.text());
+}
+
 function feeServer({h,from,router,context}, scenario) {
   const iface = new ethers.utils.Interface(['function gasEstimateL1Component(address,bool,bytes) view returns(uint64,uint256,uint256)']);
   async function respond(req,res) {
@@ -211,6 +220,12 @@ function feeServer({h,from,router,context}, scenario) {
         if(!split && legs[0].fee===500) gas=250000n;
       }
       scenario.calls.set(calldata,{legs,gas:String(gas)});
+      // The current worker still owns the sole permit until we return the fee.
+      // Queue a competing permit holder before the next candidate can start.
+      if(scenario.arm && scenario.calls.size===3) {
+        await control(scenario.arm,'arm');
+        scenario.arm=null;
+      }
       result=iface.encodeFunctionResult('gasEstimateL1Component',[gas,sourceFee,10n**9n]);
     }
     res.setHeader('content-type','application/json');
@@ -269,16 +284,16 @@ async function executeCandidate(provider,setup,tokens,candidate,legs) {
   }
 }
 
-async function replay(provider, setup, scenario, ready, exactOut, reverse) {
-  const {parseQuoteResponse,quoteFeesMatch,arbitrumCommitmentMatches,quoteBudgetText}=await import('../../../frontend/src/model.js');
-  const {from,recipient,router}=setup;
+async function captureQuote(setup, scenario, ready, exactOut, reverse, contention) {
+  const {parseQuoteResponse}=await import('../../../frontend/src/model.js');
+  const {from,recipient}=setup;
   const tokens=reverse?[...setup.tokens].reverse():setup.tokens;
   const [sell,buy]=tokens.map(addr);
   const mode=exactOut?'EXACT_OUT':'EXACT_IN';
   const direction=reverse?'ONE_FOR_ZERO':'ZERO_FOR_ONE';
-  const {single,expensive,calls,budget}=scenario;
+  const {single,calls}=scenario;
   const amount=split?'3000000':single?'1000000':'85000';
-  const prefix=(single?'':scenario.name+'-')+direction+'-'+mode;
+  const prefix=(single?'':(contention??scenario.name)+'-')+direction+'-'+mode;
   calls.clear();
   async function post(endpoint, body, reject=false) {
     const r=await fetch(ready.url+endpoint,{method:'POST',headers:{'content-type':'application/json'},
@@ -297,16 +312,33 @@ async function replay(provider, setup, scenario, ready, exactOut, reverse) {
   }
   const req={chainKey:chain,mode,caller:from,recipient,sellToken:sell,buyToken:buy,verification:'FAST',slippageBps:50,
     ...(exactOut?{buyAmount:amount,maxSellAmount:String(BigInt(amount)*11n/10n)}:{sellAmount:amount})};
+  if(contention==='busy') scenario.arm=ready;
+  const startedAtMs=Date.now();
   const q=await post('/v1/quotes',req);
   // Only the original quote may establish coverage, never the follow-up simulation.
   const inquiries=new Map(calls);
+  return {q,req,inquiries,post,tokens,mode,direction,prefix,reverse,exactOut,amount,contention,startedAtMs};
+}
+
+async function replay(provider,setup,scenario,ready,record) {
+  const {quoteFeesMatch,arbitrumCommitmentMatches,quoteBudgetText}=await import('../../../frontend/src/model.js');
+  const {q,req,inquiries,post,tokens,mode,direction,prefix,reverse,exactOut,amount,contention,startedAtMs}=record;
+  const {router,recipient}=setup;
+  const {sellToken:sell,buyToken:buy}=req;
+  const {single,expensive,budget}=scenario;
   const cost=q.quality.costRanking;
   const budgetText=quoteBudgetText(q.quality);
+  const busy=contention==='busy';
+  const priced=inquiries.size;
+  if(contention) {
+    assert.equal(budgetText,(busy?'成本模拟资源繁忙':'成本模拟次数上限')+' / 成本计价中断');
+    assert.equal(priced,busy?3:busyPlans);
+  }
   // Finishing exactly at the cap does not itself prove a candidate was skipped.
   const truncated=cost.unavailableReasons.MAX_SIMULATION_PLANS>0;
   assert.equal(q.quality.budgetReasons.includes('SIMULATION_LIMIT'),truncated);
   assert.equal(budgetText.includes('成本模拟次数上限'),truncated);
-  assert.equal(cost.simulationBudgetExhausted,truncated);
+  assert.equal(cost.simulationBudgetExhausted,truncated||busy);
   if(truncated) {
     assert.equal(q.quality.budgetExhausted,true);
     assert.equal(cost.simulationAttempts,cost.maxSimulationPlans);
@@ -314,8 +346,8 @@ async function replay(provider, setup, scenario, ready, exactOut, reverse) {
   if(split) {
     assert.equal(q.quality.allocationSearch.configuredMaxSplits,2);
     assert.equal(q.quality.allocationSearch.splitParts,4);
-    assert.equal(cost.maxSimulationPlans,budget?1:16);
-    assert.equal(cost.simulationAttempts,inquiries.size);
+    assert.equal(cost.maxSimulationPlans,contention?busyPlans:budget?1:16);
+    assert.equal(cost.simulationAttempts,priced+Number(busy));
     assert.match(q.quality.optimalityClaim,/^ARBITRUM_ESTIMATED_FEE_OBJECTIVE_WITHIN_EVALUATED_/);
     if(budget) {
       assert.equal(inquiries.size,1);
@@ -390,12 +422,35 @@ async function replay(provider, setup, scenario, ready, exactOut, reverse) {
   const winner=candidates.find(c=>c.planHash===selectedPlanHash);
   assert.equal(winner.input,q.consumedIn);
   assert.equal(winner.output,q.grossBuyAmount);
-  const ranking=split?checkSplitRanking({q,sim,req,reverse,sourceFee,candidates,expensive,budget})
+  const ranking=split?checkSplitRanking({q,sim,req,reverse,sourceFee,candidates,expensive,budget,
+    ...(contention?{contention,maxPlans:busyPlans}:{})})
     :single?undefined:checkRanking({q,sim,req,reverse,fee,expensive,sourceFee,baseline});
-  return {scenario:scenario.name,mode,direction,verifiedQuoteError,verifiedSimulationError,frontendFeesMatched:true,
+  return {scenario:contention??scenario.name,mode,direction,verifiedQuoteError,verifiedSimulationError,frontendFeesMatched:true,
+    ...(contention?{requestHash:q.requestHash,quoteId:q.quoteId,priced,startedAtMs,
+      expiresAtMs:q.validity.expiresAtMs,unavailableReasons:cost.unavailableReasons}:{}),
     input:q.consumedIn,output:q.grossBuyAmount,feeAtoms:q.feeAdjustedAmount.feeAtoms,budgetText,
     attempts:cost.simulationAttempts,budgetReasons:q.quality.budgetReasons,selectedPlanHash,
     posterWei:sim.costs.l1DataNative,ganacheReceipt:winner.ganacheReceipt,fee,candidates,ranking};
+}
+
+async function quotePair(setup,scenario,ready,exactOut,reverse) {
+  const first=await captureQuote(setup,scenario,ready,exactOut,reverse,contentionTest?'busy':undefined);
+  if(!contentionTest) return [first];
+  assert.equal(scenario.arm,null,'did not queue the competing worker');
+  await control(ready,'held');
+  await control(ready,'release');
+  // Reissue before simulating either quote. The original must still be valid
+  // when the retry starts, and neither a new snapshot nor a restart may help.
+  assert(Date.now()<first.q.validity.expiresAtMs,'busy quote expired before retry');
+  const next=await captureQuote(setup,scenario,ready,exactOut,reverse,'recovered');
+  assert(next.startedAtMs<first.q.validity.expiresAtMs);
+  assert.deepEqual(next.req,first.req);
+  assert.match(first.q.requestHash,/^[0-9a-f]{64}$/);
+  assert.equal(next.q.requestHash,first.q.requestHash);
+  assert.equal(next.q.quoteViewId,first.q.quoteViewId);
+  assert.notEqual(next.q.quoteId,first.q.quoteId);
+  assert(next.inquiries.size>first.inquiries.size,'no fresh pricing after releasing admission');
+  return [first,next];
 }
 
 async function main(){
@@ -431,11 +486,11 @@ print(json.dumps([p,[sign(i,a,1,10**10,until=a['timestamp_ms']+lifetime) for i i
     Object.assign(config.simulation,{backend:'revm-fixture',state_file:path.join(dir,'bundle.json'),
       allowed_targets:[addr(router)],max_state_bytes:8388608,max_state_reads:8192,
       max_instructions:2000000,max_memory_bytes:67108864,timeout_ms:30000,concurrency:1,
-      candidate_cost_max_plans:split?16:4,arbitrum_fee_rpc_url:rpc,
+      candidate_cost_max_plans:contentionTest?busyPlans:split?16:4,arbitrum_fee_rpc_url:rpc,
       native_valuation:{observations_file:path.join(dir,'prices.json'),policies:prices[0]}});
     save('config-test.yaml',config);
     const rows=[];
-    const scenarios=split?['split','expensive','budget']:['single','equal','expensive'];
+    const scenarios=contentionTest?['expensive']:split?['split','expensive','budget']:['single','equal','expensive'];
     for(const name of scenarios) {
       // Restart the API between fee schedules to avoid cross-schedule cache hits.
       Object.assign(scenario,{name,single:name==='single',expensive:name==='expensive',budget:name==='budget'});
@@ -444,7 +499,10 @@ print(json.dumps([p,[sign(i,a,1,10**10,until=a['timestamp_ms']+lifetime) for i i
         config.simulation.candidate_cost_max_plans=1;
         save('config-test.yaml',config);
       }
-      const child=spawn(binary,scenario.single?[dir,'3000']:[dir],{stdio:'inherit'});
+      const child=contentionTest
+        ?spawn(path.resolve(process.argv[5]),['--ignored','--exact','local_simulation::arbitrum_busy::serve','--nocapture'],
+          {stdio:'inherit',env:{...process.env,XONE_ARB_BUSY_DIR:dir,XONE_ARB_BUSY_WORKER:binary}})
+        :spawn(binary,scenario.single?[dir,'3000']:[dir],{stdio:'inherit'});
       await once(child,'spawn');
       try {
         const file=path.join(dir,'ready.json');
@@ -454,9 +512,19 @@ print(json.dumps([p,[sign(i,a,1,10**10,until=a['timestamp_ms']+lifetime) for i i
           await delay(100);
         }
         const ready=JSON.parse(fs.readFileSync(file));
+        assert.match(ready.url,/^http:\/\/127\.0\.0\.1:\d+$/);
         fs.renameSync(file,path.join(dir,name+'-ready.json'));
         for(const reverse of [false,true]) {
-          for(const exactOut of [false,true]) rows.push(await replay(provider,setup,scenario,ready,exactOut,reverse));
+          for(const exactOut of [false,true]) {
+            const records=await quotePair(setup,scenario,ready,exactOut,reverse);
+            for(const record of records) rows.push(await replay(provider,setup,scenario,ready,record));
+          }
+        }
+        if(contentionTest) {
+          const [exit]=await Promise.all([
+            once(child,'exit',{signal:AbortSignal.timeout(15000)}), control(ready,'shutdown')
+          ]);
+          assert.deepEqual(exit,[0,null]);
         }
       } finally {
         if(child.exitCode===null && child.signalCode===null) {
