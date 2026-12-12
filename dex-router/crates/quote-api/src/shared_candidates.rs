@@ -60,6 +60,12 @@ impl<P> SharedCandidates<P> {
     }
 
     pub(super) fn publish(self, quality: &mut Value) -> Result<BTreeMap<String, Arc<P>>> {
+        // An individual template may run out of time while later templates
+        // still finish. Preserve those results without hiding the truncation.
+        quality["sharedRefinementDeadlineHit"] = self.deadline_hit.into();
+        if self.deadline_hit {
+            quality["budgetExhausted"] = true.into();
+        }
         let mut bases = BTreeMap::new();
         let mut alternatives = Vec::new();
         for (flow, candidates) in FLOWS.into_iter().zip(self.entries) {
@@ -299,4 +305,17 @@ fn slow_shared_refinement_leaves_time_for_other_templates_and_bases() {
         assert_eq!(candidates[0].basis_hash, "basis-2");
         assert_eq!(candidates[2].basis_hash, "primary");
     }
+    let mut quality = serde_json::json!({"budgetExhausted": false});
+    result.publish(&mut quality).unwrap();
+    assert_eq!(quality["sharedRefinementDeadlineHit"], true);
+    assert_eq!(quality["budgetExhausted"], true);
+    assert_eq!(quality["sharedSuffix"]["basisPlanHash"], "basis-2");
+
+    let complete = SharedCandidates::<()> {
+        entries: std::array::from_fn(|_| Vec::new()),
+        deadline_hit: false,
+    };
+    complete.publish(&mut quality).unwrap();
+    assert_eq!(quality["sharedRefinementDeadlineHit"], false);
+    assert_eq!(quality["budgetExhausted"], true);
 }

@@ -105,6 +105,66 @@ fn record(s: &Snapshot, kind: &str) -> Record {
 }
 
 #[test]
+fn writer_handoff_fences_old_records_but_revokes_ancestors_only_at_a_barrier() {
+    let mut s = snapshot();
+    let chain = s.reference.block.chain_key.clone();
+    let replica = Replica::new(vec![(chain.clone(), "chain-parser-go".into(), 1)]);
+    replica.install_baseline(s.clone()).unwrap();
+    let old = replica.view(&chain).unwrap();
+    let advance = |s: &mut Snapshot| {
+        s.reference.journal_seq += 1;
+        let block = &mut s.reference.block;
+        block.number_or_slot += 1;
+        block.parent_hash = block.hash.clone();
+        block.hash = format!("0x{:064x}", block.number_or_slot);
+    };
+    advance(&mut s);
+    s.reference.writer_epoch += 1;
+    let mut wrong = s.clone();
+    wrong.reference.owner_assignment_version += 1;
+    assert_eq!(
+        replica.apply(record(&wrong, "BLOCK_COMMIT")).unwrap_err().0,
+        "OWNER_MISMATCH"
+    );
+    wrong = s.clone();
+    wrong.reference.block.parent_hash = "unrelated".into();
+    assert_eq!(
+        replica.apply(record(&wrong, "BLOCK_COMMIT")).unwrap_err().0,
+        "BLOCK_CONTINUITY"
+    );
+    assert!(old.is_valid());
+    replica.apply(record(&s, "BLOCK_COMMIT")).unwrap();
+    let handoff = replica.view(&chain).unwrap();
+    assert!(handoff.continues_after_writer_change(&old));
+    assert!(!old.continues_after_writer_change(&handoff));
+
+    advance(&mut s);
+    let mut fenced = s.clone();
+    fenced.reference.writer_epoch = old.reference.writer_epoch;
+    assert_eq!(
+        replica.apply(record(&fenced, "BLOCK_COMMIT")).unwrap_err().0,
+        "WRITER_FENCED"
+    );
+    replica.apply(record(&s, "BLOCK_COMMIT")).unwrap();
+    let head = replica.view(&chain).unwrap();
+    assert!(head.continues_after_writer_change(&old));
+    assert!(old.protocol_views.values().all(|view| view.is_valid()));
+
+    s.reference.journal_seq += 1;
+    s.reference.canonical_epoch += 1;
+    replica.apply(record(&s, "REORG_BEGIN")).unwrap();
+    for view in [&old, &handoff, &head] {
+        assert!(!view.is_valid());
+        assert!(view.protocol_views.values().all(|part| !part.is_valid()));
+    }
+    s.reference.journal_seq += 1;
+    s.reference.block.hash = "replacement".into();
+    replica.apply(record(&s, "REORG_COMMIT")).unwrap();
+    assert!(!replica.view(&chain).unwrap().continues_after_writer_change(&old));
+    assert!(!old.is_valid());
+}
+
+#[test]
 fn journal_conflict_requires_a_newer_checkpoint() {
     let baseline = snapshot();
     let chain = baseline.reference.block.chain_key.clone();

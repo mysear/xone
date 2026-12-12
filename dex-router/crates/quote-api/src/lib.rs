@@ -618,7 +618,8 @@ impl Api {
             || current.reference.online_generation != v.reference.online_generation
             || current.reference.canonical_epoch != v.reference.canonical_epoch
             || current.reference.scope_hash != v.reference.scope_hash
-            || current.reference.writer_epoch != v.reference.writer_epoch
+            || (current.reference.writer_epoch != v.reference.writer_epoch
+                && !current.continues_after_writer_change(v))
             || current.reference.owner_service != v.reference.owner_service
             || current.reference.owner_assignment_version != v.reference.owner_assignment_version
             || current.reference.adapter_set_hash != v.reference.adapter_set_hash
@@ -3755,6 +3756,50 @@ mod recovery_tests {
     use super::*;
     use crate::evm_snapshot::snapshot;
     use xone_kafka_transport::{KafkaProducer, Unit};
+
+    #[tokio::test]
+    async fn quote_survives_a_continuous_writer_handoff_but_not_a_checkpoint_jump() {
+        let config = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
+        let api = Api::new(config).unwrap();
+        let initial = snapshot(1);
+        let chain = &initial.reference.block.chain_key;
+        let mut next = snapshot(2);
+        next.reference.block.number_or_slot = initial.reference.block.number_or_slot + 1;
+        next.reference.online_generation = initial.reference.online_generation;
+        next.reference.writer_epoch += 1;
+        api.replica.install_baseline(initial.clone()).unwrap();
+        let old = api.replica.view(chain).unwrap();
+        api.replica
+            .apply(xone_domain::Record {
+                reference: next.reference.clone(),
+                kind: "BLOCK_COMMIT".into(),
+                normalized_facts: None,
+                record_id: "writer-handoff".into(),
+                payload_hash: xone_domain::hash(&next.pools).unwrap(),
+                pools: next.pools.clone(),
+            })
+            .unwrap();
+        api.check_view(&old).unwrap();
+        let current = api.replica.view(chain).unwrap();
+        assert_ne!(current.view_id, old.view_id);
+        assert_eq!(old.reference, initial.reference);
+
+        // An independently loaded checkpoint has the same metadata but no
+        // journal continuity from this request's view.
+        let other = Api::new(api.config.as_ref().clone()).unwrap();
+        other.replica.restore_owner_checkpoint(next.clone()).unwrap();
+        assert_eq!(other.check_view(&old).unwrap_err().0, "SNAPSHOT_REORGED");
+        api.check_view(&current).unwrap();
+        next.reference.journal_seq += 1;
+        next.reference.writer_epoch += 1;
+        next.reference.block.number_or_slot += 1;
+        next.reference.block.parent_hash = next.reference.block.hash;
+        next.reference.block.hash = format!("0x{:064x}", 3);
+        api.replica.restore_owner_checkpoint(next).unwrap();
+        for view in [&old, &current] {
+            assert_eq!(api.check_view(view).unwrap_err().0, "SNAPSHOT_REORGED");
+        }
+    }
 
     #[tokio::test]
     async fn per_chain_age_caps_recovery_and_quote_readiness_independently() {

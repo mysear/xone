@@ -213,7 +213,7 @@ struct Selection {
 fn bad() -> xone_domain::Error {
     err("PREPARATION_ACCOUNT_INVALID")
 }
-fn select(api: &Api, id: &str) -> Result<local_simulation::Selection> {
+pub(super) fn select(api: &Api, id: &str) -> Result<local_simulation::Selection> {
     if let Some(c) = api
         .cache
         .lock()
@@ -231,6 +231,183 @@ fn select(api: &Api, id: &str) -> Result<local_simulation::Selection> {
         .cloned()
         .ok_or_else(|| err("UNKNOWN_QUOTE"))?;
     Ok(local_simulation::Selection::ExactOut(c))
+}
+
+// These adapters prepare the ordered plan only. A selected shared execution
+// can retain that plan as a comparison basis with different amounts/limits.
+pub(super) fn check_ordered_quote(
+    api: &Api,
+    id: &str,
+    cached: &local_simulation::Selection,
+) -> Result<()> {
+    let q = cached.response();
+    if q.get("executionSelectionHash").is_some()
+        || q["quality"]["orderedExecutionAvailable"] == false
+    {
+        return Err(err("EXECUTION_ADAPTER_UNSUPPORTED"));
+    }
+    if cached.expires() <= now_ms() {
+        return Err(err("QUOTE_EXPIRED"));
+    }
+    let (snapshot, request_hash, amounts_match) = match cached {
+        local_simulation::Selection::ExactIn(c) => {
+            let a = &c.plan.allocation;
+            (
+                &c.plan.snapshot,
+                &c.request_hash,
+                q["kind"] == "EXACT_IN"
+                    && c.plan.economic_policy_hash == api.config.economic_hash
+                    && q["sellAmount"] == (&a.sell_amount.0 + &a.refund.0).to_string()
+                    && q["consumedIn"] == a.sell_amount.to_string()
+                    && q["refund"] == a.refund.to_string()
+                    && q["grossBuyAmount"] == a.gross_buy_amount.to_string()
+                    && q["minBuyAmount"] == c.plan.min_buy_amount.to_string(),
+            )
+        }
+        local_simulation::Selection::ExactOut(c) => {
+            let a = &c.plan.allocation;
+            (
+                &c.plan.snapshot,
+                &c.request_hash,
+                q["kind"] == "EXACT_OUT"
+                    && c.plan.economic_policy_hash == api.config.economic_hash
+                    && q["requiredSellAmount"] == a.required_input.to_string()
+                    && q["consumedIn"] == a.required_input.to_string()
+                    && q["inputBudget"] == a.input_budget.to_string()
+                    && q["unusedInputBudget"] == a.unused_input_budget.to_string()
+                    && q["refund"] == "0"
+                    && q["maxSellAmount"] == c.plan.max_sell_amount.to_string()
+                    && q["buyAmount"] == a.target_output.to_string()
+                    && q["grossBuyAmount"] == a.gross_output().to_string()
+                    && q["minBuyAmount"] == c.plan.min_buy_amount.to_string(),
+            )
+        }
+    };
+    if !amounts_match
+        || q["quoteId"] != id
+        || q["requestHash"] != request_hash.as_str()
+        || q["planHash"] != cached.plan_hash()
+        || q["chainKey"] != cached.context().chain_key
+        || q["quoteViewId"] != cached.view().view_id
+        || q["snapshotRef"] != json!(snapshot)
+        || snapshot != &cached.view().reference
+        || q["validity"]["expiresAtMs"] != cached.expires()
+        || cached.expires() != cached.context().deadline_ms
+        || q["economicPolicyHash"] != api.config.economic_hash
+        || q["searchPolicyHash"] != api.search_policy_hash()?
+    {
+        return Err(err("QUOTE_EXECUTION_BINDING_MISMATCH"));
+    }
+    api.check_quote_prices(q)
+}
+
+#[tokio::test]
+async fn ordered_preparation_rejects_changed_quote_and_shared_selection() {
+    use xone_domain::{protocols::V2State, v2_swap};
+    let mut cfg = xone_config::load(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../../config/config-test.yaml"),
+        "dex-router",
+    )
+    .unwrap();
+    cfg.token = "ordered-preparation-binding-test".into();
+    let api = Api::new(cfg).unwrap();
+    let mut snapshot: xone_domain::Snapshot =
+        serde_json::from_str(include_str!("../../../test/fixtures/evm/baseline.json")).unwrap();
+    snapshot.pools.truncate(1);
+    let address = |n: u64| format!("0x{n:040x}");
+    // Funded ExactOut requires the complete pair state, not a reserve-only estimate.
+    let pool = &mut snapshot.pools[0];
+    pool.token0 = address(10);
+    pool.token1 = address(11);
+    pool.protocol = v2_swap::PROFILE.into();
+    pool.adapter_version = v2_swap::ADAPTER.into();
+    let block = &snapshot.reference.block;
+    pool.v2 = Some(V2State {
+        factory: address(14),
+        code_sha256: v2_swap::PAIR_CODE_SHA256.into(),
+        swap: Some(v2_swap::V2SwapState {
+            raw_balance0: pool.reserve0.clone(),
+            raw_balance1: pool.reserve1.clone(),
+            block_timestamp_last: (block.timestamp_ms / 1000) as u32,
+            price0_cumulative_last: Amount::zero(),
+            price1_cumulative_last: Amount::zero(),
+            unlocked: true,
+            factory_code_sha256: v2_swap::FACTORY_CODE_SHA256.into(),
+            bank_block_number: block.number_or_slot,
+            bank_block_hash: block.hash.clone(),
+            bank_unix_timestamp: block.timestamp_ms / 1000,
+        }),
+    });
+    snapshot.reference.adapter_set_hash = xone_domain::hash(&[v2_swap::ADAPTER]).unwrap();
+    snapshot.reference.scope_hash = xone_domain::scope_hash(&snapshot.pools).unwrap();
+    api.replica.install_baseline(snapshot).unwrap();
+    for exact in [false, true] {
+        let mut request = json!({
+            "chainKey":"evm:31337","sellToken":address(10),"buyToken":address(11),
+            "caller":address(12),"recipient":address(13),"slippageBps":50,"verification":"FAST"
+        });
+        let quote = if exact {
+            request["kind"] = "EXACT_OUT".into();
+            request["buyAmount"] = "100".into();
+            request["maxSellAmount"] = "1000".into();
+            api.quote_exact_out(serde_json::from_value(request).unwrap())
+                .await
+                .unwrap()
+        } else {
+            request["kind"] = "EXACT_IN".into();
+            request["sellAmount"] = "100".into();
+            api.quote(serde_json::from_value(request).unwrap())
+                .await
+                .unwrap()
+        };
+        let id = quote["quoteId"].as_str().unwrap();
+        let selected = select(&api, id).unwrap();
+        check_ordered_quote(&api, id, &selected).unwrap();
+        let mut stale = selected.clone();
+        match &mut stale {
+            local_simulation::Selection::ExactIn(c) => c.plan.economic_policy_hash.clear(),
+            local_simulation::Selection::ExactOut(c) => c.plan.economic_policy_hash.clear(),
+        }
+        assert_eq!(
+            check_ordered_quote(&api, id, &stale).unwrap_err().0,
+            "QUOTE_EXECUTION_BINDING_MISMATCH"
+        );
+        for field in [
+            "quoteViewId",
+            "snapshotRef",
+            "requestHash",
+            "planHash",
+            "economicPolicyHash",
+            "searchPolicyHash",
+            "validity",
+            "grossBuyAmount",
+            "minBuyAmount",
+            if exact {
+                "unusedInputBudget"
+            } else {
+                "sellAmount"
+            },
+            if exact { "maxSellAmount" } else { "consumedIn" },
+            "executionSelectionHash",
+        ] {
+            let mut changed = selected.clone();
+            let response = match &mut changed {
+                local_simulation::Selection::ExactIn(c) => &mut c.response,
+                local_simulation::Selection::ExactOut(c) => &mut c.response,
+            };
+            response[field] = "changed".into();
+            let expected = if field == "executionSelectionHash" {
+                "EXECUTION_ADAPTER_UNSUPPORTED"
+            } else {
+                "QUOTE_EXECUTION_BINDING_MISMATCH"
+            };
+            assert_eq!(
+                check_ordered_quote(&api, id, &changed).unwrap_err().0,
+                expected,
+                "{field}"
+            );
+        }
+    }
 }
 
 fn select_exact_in(c: &Cached) -> Result<Selection> {
@@ -572,7 +749,7 @@ pub(super) async fn prepare(
         .try_acquire_owned()
         .map_err(|_| failure(err("RATE_LIMITED")))?;
     let cached = select(&api, &id).map_err(failure)?;
-    api.check_quote_prices(cached.response()).map_err(failure)?;
+    check_ordered_quote(&api, &id, &cached).map_err(failure)?;
     let deadline = Instant::now()
         + Duration::from_millis(api.config.config.api.quote_timeout_ms.clamp(1000, 15000));
     if cached

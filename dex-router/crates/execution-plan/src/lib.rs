@@ -60,6 +60,7 @@ pub fn build(
     policy: &str,
 ) -> Result<Plan> {
     let minimum = validate_plan(context, allocation, snapshot)?;
+    validate_policy(policy)?;
     let hash = hash(
         &serde_json::json!({"context":context,"snapshot":snapshot,"allocation":allocation,"min_buy_amount":minimum,"economic_policy_hash":policy}),
     )?;
@@ -73,6 +74,22 @@ pub fn build(
     })
 }
 
+fn validate_policy(policy: &str) -> Result<()> {
+    if policy.trim().is_empty() {
+        return Err(err("INVALID_ECONOMIC_POLICY"));
+    }
+    Ok(())
+}
+
+// Historical quote contexts can still be committed. Encoding a call must
+// reject a deadline already expired at the referenced state.
+fn validate_evm_deadline(context: &Context, snapshot: &SnapshotRef) -> Result<()> {
+    if context.deadline_ms <= snapshot.block.timestamp_ms {
+        return Err(err("INVALID_EXECUTION_DEADLINE"));
+    }
+    Ok(())
+}
+
 /// Check an allocation against the same rules used to make its commitment.
 pub fn validate_candidate(context: &Context, allocation: &Allocation, snapshot: &SnapshotRef) -> Result<()> {
     validate_plan(context, allocation, snapshot).map(|_| ())
@@ -80,8 +97,8 @@ pub fn validate_candidate(context: &Context, allocation: &Allocation, snapshot: 
 
 fn validate_plan(context: &Context, allocation: &Allocation, snapshot: &SnapshotRef) -> Result<Amount> {
     if context.chain_key != snapshot.block.chain_key
-        || context.caller.is_empty()
-        || context.recipient.is_empty()
+        || context.caller.trim().is_empty()
+        || context.recipient.trim().is_empty()
         || context.sell_token == context.buy_token
         || context.slippage_bps > 10000
     {
@@ -130,13 +147,15 @@ fn validate_plan(context: &Context, allocation: &Allocation, snapshot: &Snapshot
             || path.tokens.len() != path.edges.len() + 1
             || path.tokens.first() != Some(&context.sell_token)
             || path.tokens.last() != Some(&context.buy_token)
-            || !path.tokens.iter().all(|token| tokens.insert(token))
+            || !path.tokens.iter().all(|token| !token.trim().is_empty() && tokens.insert(token))
             || !path
                 .edges
                 .iter()
                 .zip(path.tokens.windows(2))
                 .all(|(edge, pair)| {
-                    pools.insert(&edge.pool_id)
+                    !edge.pool_id.trim().is_empty()
+                        && !edge.protocol.trim().is_empty()
+                        && pools.insert(&edge.pool_id)
                         && edge.to == pair[1]
                         && edge.from_token.as_ref().is_none_or(|from| from == &pair[0])
                 })
@@ -191,6 +210,15 @@ fn address(s: &str) -> Result<[u8; 20]> {
     .map_err(|_| err("INVALID_EVM_ADDRESS"))?;
     b.try_into().map_err(|_| err("INVALID_EVM_ADDRESS"))
 }
+
+fn v2_address(value: &str) -> Result<[u8; 20]> {
+    let bytes = address(value)?;
+    if bytes == [0; 20] {
+        return Err(err("ZERO_EVM_ADDRESS"));
+    }
+    Ok(bytes)
+}
+
 fn word(v: &BigUint) -> Result<[u8; 32]> {
     Amount::checked(v.clone())?.to_be_bytes()
 }
@@ -201,9 +229,6 @@ pub fn evm_transaction(plan: &Plan, target: &str, allowlist: &[String]) -> Resul
     if !allowlist.iter().any(|v| v.eq_ignore_ascii_case(target)) {
         return Err(err("EXECUTION_TARGET_NOT_ALLOWED"));
     }
-    address(target)?;
-    address(&plan.context.caller)?;
-    let recipient = address(&plan.context.recipient)?;
     if !plan.context.chain_key.starts_with("evm:")
         || plan.allocation.routes.len() != 1
         || plan.allocation.refund != Amount::zero()
@@ -225,6 +250,11 @@ pub fn evm_transaction(plan: &Plan, target: &str, allowlist: &[String]) -> Resul
     if !(legacy || complete) {
         return Err(err("EXECUTION_ADAPTER_UNSUPPORTED"));
     }
+    xone_domain::validate_chain(&plan.context.chain_key)?;
+    validate_evm_deadline(&plan.context, &plan.snapshot)?;
+    v2_address(target)?;
+    v2_address(&plan.context.caller)?;
+    let recipient = v2_address(&plan.context.recipient)?;
     let mut data = vec![0x38, 0xed, 0x17, 0x39];
     data.extend(word(&route.amount_in.0)?);
     data.extend(word(&plan.min_buy_amount.0)?);
@@ -235,7 +265,7 @@ pub fn evm_transaction(plan: &Plan, target: &str, allowlist: &[String]) -> Resul
     data.extend(word(&BigUint::from(route.path.tokens.len()))?);
     for token in &route.path.tokens {
         data.extend([0u8; 12]);
-        data.extend(address(token)?);
+        data.extend(v2_address(token)?);
     }
     Ok(Transaction {
         chain_key: plan.context.chain_key.clone(),

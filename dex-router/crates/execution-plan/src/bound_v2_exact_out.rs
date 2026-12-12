@@ -92,9 +92,7 @@ pub(crate) fn validate_evm_scope(
                 .ok_or_else(|| err("PREPARATION_EVM_SOURCE_HASH"))?,
         )?;
     }
-    if context.deadline_ms <= snapshot.block.timestamp_ms {
-        return Err(err("INVALID_EXECUTION_DEADLINE"));
-    }
+    crate::validate_evm_deadline(context, snapshot)?;
     Snapshot {
         reference: snapshot.clone(),
         pools: pools.to_vec(),

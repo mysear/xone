@@ -58,6 +58,7 @@ pub fn build(
     policy: &str,
 ) -> Result<ExactOutPlan> {
     let maximum = validate_plan(context, allocation, snapshot)?;
+    crate::validate_policy(policy)?;
     let minimum = allocation.target_output.clone();
     let commitment = hash(&serde_json::json!({"engine": ENGINE, "context": context,
         "snapshot": snapshot, "allocation": allocation, "min_buy_amount": minimum,
@@ -205,18 +206,25 @@ fn validate_plan(context: &Context, allocation: &ExactOutAllocation, snapshot: &
             && (solana
                 || allocation.routes.len() != 1
                 || route.edges.len() > 8
-                || route.edges.iter().any(|edge| edge.protocol != xone_domain::trident::PROFILE)
-                || (route.edges.len() > 1
-                    && (route.amount_units.len() != route.edges.len() + 1
-                        || route.amount_units.iter().enumerate().any(|(i, unit)| {
-                            let expected = if i == 0 || i == route.edges.len() {
-                                "token-atom"
-                            } else {
-                                "bentobox-share"
-                            };
-                            unit != expected
-                        }))))
+                || route.edges.iter().any(|edge| edge.protocol != xone_domain::trident::PROFILE))
         {
+            return Err(err("EXACT_OUT_INVALID_PLAN"));
+        }
+        // An omitted unit vector denotes an all-token path. Only Trident
+        // internal hops settle shares, and these must be explicit.
+        let valid_units = if route.amount_units.is_empty() {
+            !trident || route.edges.len() <= 1
+        } else {
+            route.amount_units.len() == route.amounts.len()
+                && route.amount_units.iter().enumerate().all(|(i, unit)| {
+                    if trident && i > 0 && i < route.edges.len() {
+                        unit == "bentobox-share"
+                    } else {
+                        unit == "token-atom"
+                    }
+                })
+        };
+        if !valid_units {
             return Err(err("EXACT_OUT_INVALID_PLAN"));
         }
         xone_routing::validate_orca_two_hop_edges(&route.edges)?;
@@ -375,6 +383,9 @@ fn validate_plan(context: &Context, allocation: &ExactOutAllocation, snapshot: &
             return Err(err("EXACT_OUT_INVALID_PLAN"));
         }
         for edge in &route.edges {
+            if edge.pool_id.trim().is_empty() {
+                return Err(err("EXACT_OUT_INVALID_PLAN"));
+            }
             if xone_domain::protocols::curve_exact_out(&edge.protocol)
                 && edge.pool_id != route.factory
             {

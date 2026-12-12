@@ -346,7 +346,27 @@ fn split_rejects_recommitted_stale_leg_order_and_wrong_amounts() {
                     if reorder {
                         p.allocation.routes.reverse()
                     } else {
-                        p.allocation.routes[1].path.amount_out = Amount::zero()
+                        p.allocation.routes[1].path.amount_out = Amount::zero();
+                        assert_eq!(
+                            build(
+                                &p.context,
+                                &p.allocation,
+                                &p.snapshot,
+                                &p.economic_policy_hash,
+                            )
+                            .unwrap_err()
+                            .0,
+                            "EXACT_IN_INVALID_ALLOCATION"
+                        );
+                        // Preserve totals and leg/path agreement while moving
+                        // one atom between legs. Only ordered replay catches it.
+                        let routes = &mut p.allocation.routes;
+                        assert!(routes[0].amount_out.0 > 1u8.into());
+                        routes[0].amount_out.0 -= 1u8;
+                        routes[1].amount_out.0 += 1u8;
+                        for route in routes {
+                            route.path.amount_out = route.amount_out.clone();
+                        }
                     }
                     *p = build(
                         &p.context,

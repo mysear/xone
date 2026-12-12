@@ -74,6 +74,128 @@ fn legacy_encoder_rejects_mutated_plan_commitment() {
     assert!(evm_transaction(&plan, ROUTER, &[ROUTER.into()]).is_err());
 }
 
+#[test]
+fn v2_encoder_checks_the_recommitted_deadline_and_nonzero_addresses() {
+    let (plan, pools) = fixture(false);
+    let encode = |plan: &Plan, target: &str| evm_transaction(plan, target, &[target.into()]);
+    encode(&plan, ROUTER).unwrap();
+    let timestamp = plan.snapshot.block.timestamp_ms;
+    for deadline in [0, timestamp - 1, timestamp] {
+        let mut stale = plan.clone();
+        stale.context.deadline_ms = deadline;
+        recommit(&mut stale);
+        assert_eq!(
+            encode(&stale, ROUTER).unwrap_err().0,
+            "INVALID_EXECUTION_DEADLINE"
+        );
+        assert_eq!(
+            bind(&stale, &pools).unwrap_err().0,
+            "INVALID_EXECUTION_DEADLINE"
+        );
+    }
+    let zero = xone_domain::singleton::ZERO_ADDRESS;
+    assert_eq!(encode(&plan, zero).unwrap_err().0, "ZERO_EVM_ADDRESS");
+    for key in ["caller", "recipient", "token"] {
+        let mut invalid = plan.clone();
+        match key {
+            "caller" => invalid.context.caller = zero.into(),
+            "recipient" => invalid.context.recipient = zero.into(),
+            _ => {
+                invalid.context.sell_token = zero.into();
+                invalid.allocation.routes[0].path.tokens[0] = zero.into();
+            }
+        }
+        recommit(&mut invalid);
+        assert_eq!(encode(&invalid, ROUTER).unwrap_err().0, "ZERO_EVM_ADDRESS");
+    }
+}
+
+#[test]
+fn plan_rejects_blank_economic_policy_and_missing_route_identifiers() {
+    let (plan, _) = fixture(false);
+    assert_eq!(
+        build(&plan.context, &plan.allocation, &plan.snapshot, " ")
+            .unwrap_err()
+            .0,
+        "INVALID_ECONOMIC_POLICY"
+    );
+    for key in ["pool", "protocol", "token"] {
+        let mut changed = plan.clone();
+        let path = &mut changed.allocation.routes[0].path;
+        match key {
+            "pool" => path.edges[0].pool_id.clear(),
+            "protocol" => path.edges[0].protocol.clear(),
+            _ => {
+                changed.context.sell_token.clear();
+                path.tokens[0].clear();
+            }
+        }
+        assert_eq!(
+            validate_candidate(&changed.context, &changed.allocation, &changed.snapshot)
+                .unwrap_err()
+                .0,
+            "EXACT_IN_INVALID_ALLOCATION_PATH"
+        );
+    }
+}
+
+#[test]
+fn exact_out_units_must_describe_each_amount_and_only_trident_can_use_shares() {
+    use xone_optimizer::exact_out::ExactOutAllocation;
+    use xone_routing::exact_out::ExactOutPathQuote;
+
+    let (plan, _) = fixture(false);
+    let mut route = plan.allocation.routes[0].clone();
+    route.path.edges[0].protocol = xone_domain::v2_swap::PROFILE.into();
+    let mut allocation = ExactOutAllocation {
+        required_input: route.amount_in.clone(),
+        target_output: route.amount_out.clone(),
+        input_budget: route.amount_in.clone(),
+        unused_input_budget: Amount::zero(),
+        gross_buy_amount: None,
+        routes: vec![ExactOutPathQuote {
+            edges: route.path.edges,
+            tokens: route.path.tokens,
+            amounts: vec![route.amount_in.clone(), route.amount_out.clone()],
+            amount_units: vec![],
+            amount_in: route.amount_in,
+            amount_out: route.amount_out,
+            target_output: None,
+            split_seed_output: None,
+            intermediate_surplus: Default::default(),
+            intermediate_transfer_fees: Default::default(),
+            factory: FACTORY.into(),
+        }],
+    };
+    let make = |a: &ExactOutAllocation, policy: &str| {
+        exact_out::build(&plan.context, a, &plan.snapshot, policy)
+    };
+    assert_eq!(
+        make(&allocation, "").unwrap_err().0,
+        "INVALID_ECONOMIC_POLICY"
+    );
+    make(&allocation, "policy").unwrap();
+    allocation.routes[0].amount_units = vec!["token-atom".into(); 2];
+    make(&allocation, "policy").unwrap();
+    for units in [
+        vec!["token-atom"],
+        vec!["token-atom", "bentobox-share"],
+        vec!["token-atom"; 3],
+    ] {
+        allocation.routes[0].amount_units = units.into_iter().map(String::from).collect();
+        assert_eq!(
+            make(&allocation, "policy").unwrap_err().0,
+            "EXACT_OUT_INVALID_PLAN"
+        );
+    }
+    allocation.routes[0].amount_units.clear();
+    allocation.routes[0].edges[0].pool_id.clear();
+    assert_eq!(
+        make(&allocation, "policy").unwrap_err().0,
+        "EXACT_OUT_INVALID_PLAN"
+    );
+}
+
 fn executor() -> ExecutorIdentity {
     ExecutorIdentity {
         target: ROUTER.into(),
@@ -196,8 +318,28 @@ fn consistent_optional_from_token_is_checked_and_supported() {
     recommit(&mut plan);
     bind(&plan, &pools).unwrap();
     plan.allocation.routes[0].path.edges[0].from_token = Some(TOKEN1.into());
-    recommit(&mut plan);
-    assert!(bind(&plan, &pools).is_err());
+    assert_eq!(
+        build(
+            &plan.context,
+            &plan.allocation,
+            &plan.snapshot,
+            &plan.economic_policy_hash,
+        )
+        .unwrap_err()
+        .0,
+        "EXACT_IN_INVALID_ALLOCATION_PATH"
+    );
+    // A matching digest supplied by an external producer cannot bypass the
+    // path validation performed again at the binding boundary.
+    plan.plan_hash = hash(&serde_json::json!({
+        "context": plan.context, "snapshot": plan.snapshot, "allocation": plan.allocation,
+        "min_buy_amount": plan.min_buy_amount, "economic_policy_hash": plan.economic_policy_hash,
+    }))
+    .unwrap();
+    assert_eq!(
+        bind(&plan, &pools).unwrap_err().0,
+        "EXACT_IN_INVALID_ALLOCATION_PATH"
+    );
 }
 
 #[test]

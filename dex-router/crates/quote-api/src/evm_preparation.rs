@@ -119,118 +119,75 @@ pub(super) async fn prepare(
         .clone()
         .try_acquire_owned()
         .map_err(|_| failure(err("RATE_LIMITED")))?;
-    let exact_in = api
-        .cache
-        .lock()
-        .map_err(|_| failure(err("CACHE_LOCK")))?
-        .get(&id)
-        .cloned();
-    let (view, context, capture, kind, quote, deadline, pancake) = if let Some(cached) = exact_in {
-        if cached.response["quality"]["orderedExecutionAvailable"] == false {
-            return Err(failure(err("EXECUTION_ADAPTER_UNSUPPORTED")));
-        }
-        current(&api, &cached.view, &cached.plan.context).map_err(failure)?;
-        api.check_quote_prices(&cached.response).map_err(failure)?;
-        let pancake = cached
-            .plan
-            .allocation
-            .routes
-            .iter()
-            .flat_map(|route| &route.path.edges)
-            .any(|edge| edge.protocol == pancake_v3::PROFILE);
-        let cfg = config(&api, &cached.plan.context.chain_key, pancake).map_err(failure)?;
-        let deadline = started + Duration::from_millis(cfg.timeout_ms);
-        api.check_cached_state_policy(&cached.view, &cached.response, deadline)
-            .await
-            .map_err(failure)?;
-        let capture = if pancake {
-            let bound =
-                pancake_v3::bind_exact_in(&cached.plan, &cached.view.pools, &cfg.token_code_sha256)
-                    .map_err(failure)?;
-            evm_rpc::prepare(&cfg, Bound::PancakeV3(&bound), &cached.view.pools, request).await
-        } else {
-            let bound = bind_v2_execution(
-                &cached.plan,
-                &cached.view.pools,
-                &cfg.executor,
-                std::slice::from_ref(&cfg.executor.target),
-            )
-            .map_err(failure)?;
-            evm_rpc::prepare(&cfg, Bound::ExactIn(&bound), &cached.view.pools, request).await
-        }
-        .map_err(failure)?;
-        (
-            cached.view,
-            cached.plan.context,
-            capture,
+    let selected = preparation::select(&api, &id).map_err(failure)?;
+    preparation::check_ordered_quote(&api, &id, &selected).map_err(failure)?;
+    current(&api, selected.view(), selected.context()).map_err(failure)?;
+    let view = selected.view();
+    let context = selected.context();
+    let quote = selected.response();
+    let (kind, pancake) = match &selected {
+        local_simulation::Selection::ExactIn(c) => (
             "EXACT_IN",
-            cached.response,
-            deadline,
-            pancake,
-        )
-    } else {
-        let cached = api
-            .exact_out_cache
-            .lock()
-            .map_err(|_| failure(err("CACHE_LOCK")))?
-            .get(&id)
-            .cloned()
-            .ok_or_else(|| failure(err("UNKNOWN_QUOTE")))?;
-        if cached.response["quality"]["orderedExecutionAvailable"] == false {
-            return Err(failure(err("EXECUTION_ADAPTER_UNSUPPORTED")));
-        }
-        current(&api, &cached.view, &cached.plan.context).map_err(failure)?;
-        api.check_quote_prices(&cached.response).map_err(failure)?;
-        let pancake = cached
-            .plan
-            .allocation
-            .routes
-            .iter()
-            .flat_map(|route| &route.edges)
-            .any(|edge| edge.protocol == pancake_v3::PROFILE);
-        let cfg = config(&api, &cached.plan.context.chain_key, pancake).map_err(failure)?;
-        let deadline = started + Duration::from_millis(cfg.timeout_ms);
-        api.check_cached_state_policy(&cached.view, &cached.response, deadline)
-            .await
-            .map_err(failure)?;
-        let capture = if pancake {
-            let bound = pancake_v3::bind_exact_out(
-                &cached.plan,
-                &cached.view.pools,
-                &cfg.token_code_sha256,
-            )
-            .map_err(failure)?;
-            evm_rpc::prepare(&cfg, Bound::PancakeV3(&bound), &cached.view.pools, request).await
-        } else {
-            let bound = bind_v2_exact_out_execution(
-                &cached.plan,
-                &cached.view.pools,
-                &cfg.executor,
-                std::slice::from_ref(&cfg.executor.target),
-            )
-            .map_err(failure)?;
-            evm_rpc::prepare(&cfg, Bound::ExactOut(&bound), &cached.view.pools, request).await
-        }
-        .map_err(failure)?;
-        (
-            cached.view,
-            cached.plan.context,
-            capture,
+            c.plan
+                .allocation
+                .routes
+                .iter()
+                .flat_map(|r| &r.path.edges)
+                .any(|edge| edge.protocol == pancake_v3::PROFILE),
+        ),
+        local_simulation::Selection::ExactOut(c) => (
             "EXACT_OUT",
-            cached.response,
-            deadline,
-            pancake,
-        )
+            c.plan
+                .allocation
+                .routes
+                .iter()
+                .flat_map(|r| &r.edges)
+                .any(|edge| edge.protocol == pancake_v3::PROFILE),
+        ),
     };
-    api.check_cached_state_policy(&view, &quote, deadline)
+    let cfg = config(&api, &context.chain_key, pancake).map_err(failure)?;
+    let deadline = started + Duration::from_millis(cfg.timeout_ms);
+    api.check_cached_state_policy(view, quote, deadline)
         .await
         .map_err(failure)?;
-    current(&api, &view, &context).map_err(failure)?;
+    let allowed = std::slice::from_ref(&cfg.executor.target);
+    let capture = match &selected {
+        local_simulation::Selection::ExactIn(c) if pancake => {
+            let bound = pancake_v3::bind_exact_in(&c.plan, &view.pools, &cfg.token_code_sha256)
+                .map_err(failure)?;
+            evm_rpc::prepare(&cfg, Bound::PancakeV3(&bound), &view.pools, request).await
+        }
+        local_simulation::Selection::ExactOut(c) if pancake => {
+            let bound = pancake_v3::bind_exact_out(&c.plan, &view.pools, &cfg.token_code_sha256)
+                .map_err(failure)?;
+            evm_rpc::prepare(&cfg, Bound::PancakeV3(&bound), &view.pools, request).await
+        }
+        local_simulation::Selection::ExactIn(c) => {
+            let bound =
+                bind_v2_execution(&c.plan, &view.pools, &cfg.executor, allowed).map_err(failure)?;
+            evm_rpc::prepare(&cfg, Bound::ExactIn(&bound), &view.pools, request).await
+        }
+        local_simulation::Selection::ExactOut(c) => {
+            let bound = bind_v2_exact_out_execution(&c.plan, &view.pools, &cfg.executor, allowed)
+                .map_err(failure)?;
+            evm_rpc::prepare(&cfg, Bound::ExactOut(&bound), &view.pools, request).await
+        }
+    }
+    .map_err(failure)?;
+    api.check_cached_state_policy(view, quote, deadline)
+        .await
+        .map_err(failure)?;
+    current(&api, view, context).map_err(failure)?;
     let component = if kind == "EXACT_OUT" && !pancake {
         &capture.result["component"]["preparation"]
     } else {
         &capture.result["component"]
     };
+    if component["plan_hash"] != quote["planHash"]
+        || component["snapshot_hash"] != hash(&view.reference).map_err(failure)?
+    {
+        return Err(failure(err("PREPARATION_EVM_OBSERVATION_BINDING")));
+    }
     let mut result = json!({"schemaVersion":1,"quoteId":id,"quoteKind":kind,"quoteViewId":view.view_id,
         "snapshotRef":view.reference,"ready":component["ready"],"blockers":component["blockers"],
         "unsignedTransaction":component["unsigned_transaction"],"transaction":component["rpc_transaction"],
@@ -253,7 +210,7 @@ pub(super) async fn prepare(
         "CONFIGURED_RPC_OBSERVATION",
     );
     result["preparationHash"] = hash(&result).map_err(failure)?.into();
-    current(&api, &view, &context).map_err(failure)?;
+    current(&api, view, context).map_err(failure)?;
     // The independent execution worker only accepts the Router02 preparation.
     let stored = if result["ready"] == true && !pancake {
         let input = xone_simulation::worker::WorkerPreparation {
@@ -284,6 +241,9 @@ pub(super) async fn prepare(
         let cached = cache
             .get_mut(&id)
             .ok_or_else(|| failure(err("UNKNOWN_QUOTE")))?;
+        if component["plan_hash"] != cached.plan.plan_hash || cached.view.view_id != view.view_id {
+            return Err(failure(err("QUOTE_STATE_CHANGED")));
+        }
         current(&api, &cached.view, &cached.plan.context).map_err(failure)?;
         api.check_quote_prices(&cached.response).map_err(failure)?;
         let old = std::mem::replace(&mut cached.evm_preparation, stored);
@@ -295,6 +255,9 @@ pub(super) async fn prepare(
         let cached = cache
             .get_mut(&id)
             .ok_or_else(|| failure(err("UNKNOWN_QUOTE")))?;
+        if component["plan_hash"] != cached.plan.plan_hash || cached.view.view_id != view.view_id {
+            return Err(failure(err("QUOTE_STATE_CHANGED")));
+        }
         current(&api, &cached.view, &cached.plan.context).map_err(failure)?;
         api.check_quote_prices(&cached.response).map_err(failure)?;
         let old = std::mem::replace(&mut cached.evm_preparation, stored);

@@ -34,6 +34,17 @@ impl QuoteView {
     pub fn is_valid(&self) -> bool {
         self.valid.load(Ordering::Acquire)
     }
+
+    /// Only checked, continuous journal commits inherit the same revocation
+    /// flag. Matching scope and a larger writer epoch alone prove no ancestry.
+    pub fn continues_after_writer_change(&self, previous: &Self) -> bool {
+        self.reference.writer_epoch > previous.reference.writer_epoch
+            && self.reference.journal_seq > previous.reference.journal_seq
+            && self.reference.block.number_or_slot > previous.reference.block.number_or_slot
+            && Arc::ptr_eq(&self.valid, &previous.valid)
+            && self.is_valid()
+    }
+
     pub fn protocol_bindings<'a>(
         &self,
         pool_ids: impl IntoIterator<Item = &'a str>,
@@ -433,8 +444,9 @@ impl Replica {
             return Err(err("REANCHOR_REQUIRED"));
         }
         let quote_capability_changed = graph.adjacency.is_empty() != old.graph.adjacency.is_empty();
-        let writer_changed = r.reference.writer_epoch != old.reference.writer_epoch;
-        let invalidate_old = is_reorg || writer_changed || admission_changed || quote_capability_changed;
+        // A writer handoff on a verified child fences old writes, not quotes
+        // from its ancestors. Keep one revocation flag across that boundary.
+        let invalidate_old = is_reorg || admission_changed || quote_capability_changed;
         let valid = if invalidate_old {
             // A complete canonical unit still advances the reader when no
             // quote edges are admitted. view() keeps that bank non-ready;

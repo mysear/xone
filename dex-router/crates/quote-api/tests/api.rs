@@ -6,6 +6,8 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 use xone_domain::Snapshot;
 use xone_quote_api::{Api, QuoteRequest};
+#[path = "support/bound_v2_snapshot.rs"]
+mod bound_v2_snapshot;
 fn config() -> xone_config::ConfigSnapshot {
     let mut cfg = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
     cfg.token = "explicit-api-test-credential-123456".into();
@@ -228,7 +230,22 @@ async fn actual_quote_uses_three_physical_routes_and_reports_grid_search() {
     assert_eq!(quote["routes"].as_array().unwrap().len(), 3);
     assert_eq!(quote["consumedIn"], "903");
     assert_eq!(quote["refund"], "0");
-    assert_eq!(quote["grossBuyAmount"], "690");
+    // Six grid parts peak at 690. The finer integer allocation reaches 692.
+    let swap = |x: u128| 997 * x * 1000 / (1_000_000 + 997 * x);
+    let best = |parts: u128| {
+        (0..=parts)
+            .flat_map(|a| (a..=parts).map(move |b| (903 * a / parts, 903 * b / parts)))
+            .map(|(a, b)| swap(a) + swap(b - a) + swap(903 - b))
+            .max()
+            .unwrap()
+    };
+    assert_eq!(best(6), 690);
+    assert_eq!(best(903), 692);
+    assert_eq!(quote["grossBuyAmount"], "692");
+    assert_eq!(
+        quote["quality"]["allocationSearch"]["selectedOutsideGrid"],
+        true
+    );
     assert_eq!(
         quote["quality"]["allocationSearch"]["exhaustiveWithinGrid"],
         true
@@ -416,14 +433,18 @@ async fn normal_quotes_and_estimates_publish_retained_amount_bound_stops() {
         pool.reserve0 = "1000".parse().unwrap();
         pool.reserve1 = reserve.parse().unwrap();
     }
-    snapshot.reference.scope_hash = xone_domain::scope_hash(&snapshot.pools).unwrap();
+    bound_v2_snapshot::bind(&mut snapshot);
     api.replica.install_baseline(snapshot).unwrap();
     for funded in [false, true] {
         for exact_out in [false, true] {
             let mut body = request();
             body["sellToken"] = json!(sell);
             body["buyToken"] = json!(buy);
-            if !funded {
+            if funded {
+                // The default request uses the two pair addresses as wallets.
+                body["caller"] = json!(format!("0x{:040x}", 51));
+                body["recipient"] = json!(format!("0x{:040x}", 52));
+            } else {
                 body.as_object_mut().unwrap().remove("caller");
                 body.as_object_mut().unwrap().remove("recipient");
             }
@@ -471,7 +492,7 @@ async fn normal_quotes_and_estimates_publish_retained_amount_bound_stops() {
 
 #[tokio::test]
 async fn graph_bound_covers_paths_discarded_by_the_candidate_limit() {
-    use xone_domain::{protocols::V2State, v2_swap, Amount};
+    use xone_domain::Amount;
 
     let mut cfg = config();
     cfg.config.routing.max_candidates = 1;
@@ -491,26 +512,8 @@ async fn graph_bound_covers_paths_discarded_by_the_candidate_limit() {
         pool.token1 = format!("0x{token1:040x}");
         pool.reserve0 = Amount(reserve0.into());
         pool.reserve1 = Amount(reserve1.into());
-        pool.protocol = v2_swap::PROFILE.into();
-        pool.adapter_version = v2_swap::ADAPTER.into();
-        pool.v2 = Some(V2State {
-            factory: format!("0x{:040x}", 41),
-            code_sha256: v2_swap::PAIR_CODE_SHA256.into(),
-            swap: Some(v2_swap::V2SwapState {
-                raw_balance0: pool.reserve0.clone(),
-                raw_balance1: pool.reserve1.clone(),
-                block_timestamp_last: (snapshot.reference.block.timestamp_ms / 1000) as u32,
-                price0_cumulative_last: Amount::zero(),
-                price1_cumulative_last: Amount::zero(),
-                unlocked: true,
-                factory_code_sha256: v2_swap::FACTORY_CODE_SHA256.into(),
-                bank_block_number: snapshot.reference.block.number_or_slot,
-                bank_block_hash: snapshot.reference.block.hash.clone(),
-                bank_unix_timestamp: snapshot.reference.block.timestamp_ms / 1000,
-            }),
-        });
     }
-    snapshot.reference.adapter_set_hash = xone_domain::hash(&[v2_swap::ADAPTER]).unwrap();
+    bound_v2_snapshot::bind(&mut snapshot);
     api.replica.install_baseline(snapshot).unwrap();
 
     let swap = |(rin, rout): (u128, u128), amount, exact_out| {
@@ -560,6 +563,10 @@ async fn graph_bound_covers_paths_discarded_by_the_candidate_limit() {
                 body.as_object_mut().unwrap().remove("caller");
                 body.as_object_mut().unwrap().remove("recipient");
             }
+            // Relax both deep routes to the better zero-size marginal rate.
+            // Keep the shallow pool's curvature and round only the sum.
+            let rate = 997u128 * 997 * 1505;
+            let scale = 1000u128 * 1000 * 1500;
             let (uri, selected_key, expected_objective, limit) = if exact_out {
                 body["kind"] = json!("EXACT_OUT");
                 body.as_object_mut().unwrap().remove("sellAmount");
@@ -569,7 +576,13 @@ async fn graph_bound_covers_paths_discarded_by_the_candidate_limit() {
                     "/v1/quote-exact-out",
                     "requiredSellAmount",
                     "REQUIRED_INPUT_LOWER_BOUND",
-                    (amount * 100_000).div_ceil(149_550),
+                    (0..150)
+                        .map(|y| {
+                            let d = (150 - y) * 997;
+                            ((amount - y) * scale * d + 100_000 * y * rate).div_ceil(rate * d)
+                        })
+                        .min()
+                        .unwrap(),
                 )
             } else {
                 body["sellAmount"] = json!(amount.to_string());
@@ -577,7 +590,13 @@ async fn graph_bound_covers_paths_discarded_by_the_candidate_limit() {
                     "/v1/quote",
                     "grossBuyAmount",
                     "GROSS_OUTPUT_UPPER_BOUND",
-                    amount * 149_550 / 100_000,
+                    (0..=amount)
+                        .map(|x| {
+                            let d = 100_000 + 997 * x;
+                            ((amount - x) * rate * d + x * 149_550 * scale) / (scale * d)
+                        })
+                        .max()
+                        .unwrap(),
                 )
             };
             let response = api

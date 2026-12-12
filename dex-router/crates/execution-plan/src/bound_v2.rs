@@ -64,10 +64,7 @@ pub struct BoundEvmExecution {
 
 pub(super) fn nonzero_address(value: &str) -> Result<()> {
     protocols::validate_address(value)?;
-    if crate::address(value)? == [0u8; 20] {
-        return Err(err("ZERO_EVM_ADDRESS"));
-    }
-    Ok(())
+    crate::v2_address(value).map(|_| ())
 }
 
 pub(super) fn code_hash(value: &str) -> Result<()> {
@@ -116,9 +113,7 @@ pub fn bind_v2_execution(
     }
     code_hash(&executor.code_sha256)?;
     code_hash(&executor.factory_code_sha256)?;
-    if context.deadline_ms == 0 || context.deadline_ms < plan.snapshot.block.timestamp_ms {
-        return Err(err("INVALID_EXECUTION_DEADLINE"));
-    }
+    crate::validate_evm_deadline(context, &plan.snapshot)?;
     for block_hash in [&plan.snapshot.block.hash, &plan.snapshot.block.parent_hash] {
         code_hash(
             block_hash

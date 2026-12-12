@@ -61,6 +61,11 @@ impl Api {
     }
 }
 
+const SEARCH_POLICY_VERSION: &str = "quote-search-policy/186";
+const CANDIDATE_RESERVE_DIVISOR: u32 = 2;
+const ALLOCATION_RESERVE_DIVISOR: u32 = 4;
+const EVIDENCE_RESERVE_DIVISOR: u32 = 2;
+
 pub(super) fn search_policy_limits(config: &xone_config::ConfigSnapshot) -> Value {
     let config = &config.config;
     let mut limits = json!({
@@ -107,6 +112,15 @@ pub(super) fn search_policy_limits(config: &xone_config::ConfigSnapshot) -> Valu
         "evmCandidateCostAttemptTimeoutMs": candidate_costs::fee_attempt_timeout_ms(&config.simulation, false),
         "solanaCandidateCostAttemptTimeoutMs": candidate_costs::fee_attempt_timeout_ms(&config.simulation, true),
     });
+    limits["policyVersion"] = SEARCH_POLICY_VERSION.into();
+    // Each stage reserves a fraction of the time left when that stage starts.
+    limits["remainingTimeReserveDivisors"] = json!({
+        "candidateRefinement": CANDIDATE_RESERVE_DIVISOR,
+        "allocationRefinement": ALLOCATION_RESERVE_DIVISOR,
+        "optionalEvidence": EVIDENCE_RESERVE_DIVISOR,
+    });
+    limits["sharedPairOrderPolicy"] = "REVERSE_SAME_ATOMIC_AMOUNTS_DURING_TRUNCATED_REFINEMENT".into();
+    limits["capacityOrderPolicy"] = "ONE_REJECTED_EQUAL_PAIR_RETRY_PRESERVING_GRID_BUDGET".into();
     limits["maxIndependentGridReplays"] = xone_optimizer::MAX_INDEPENDENT_GRID_REPLAYS.into();
     limits["independentGridReplayPolicy"] = xone_optimizer::INDEPENDENT_GRID_REPLAY_POLICY.into();
     limits["solanaAtomicPacketAdmission"] =
@@ -135,6 +149,7 @@ pub(super) fn search_policy_limits(config: &xone_config::ConfigSnapshot) -> Valu
         "maxProbes": xone_optimizer::cost_scoring::MAX_FEE_TOPOLOGY_PROBES,
         "probeTimeDivisor": xone_optimizer::cost_scoring::FEE_TOPOLOGY_PROBE_TIME_DIVISOR,
         "attemptPolicy": "AT_MOST_HALF_REMAINING_ORDINARY_ATTEMPTS_ROUNDED_UP",
+        "attemptExclusions": ["SHARED_BASIS_ONLY", "ZERO_FEE_BOUND_DOMINATED"],
     });
     limits["sharedV2DagIntegerSearch"] = json!({
         "maxOrderAtoms": xone_optimizer::shared_v2::dag::MAX_INTEGER_FLOW_ATOMS,
@@ -145,7 +160,7 @@ pub(super) fn search_policy_limits(config: &xone_config::ConfigSnapshot) -> Valu
 
 pub(super) fn search_policy_hash(config: &xone_config::ConfigSnapshot) -> Result<String> {
     hash(&json!({
-        "version": "quote-search-policy/185",
+        "version": SEARCH_POLICY_VERSION,
         "economicPolicyHash": config.economic_hash,
         "limits": search_policy_limits(config),
         "exactInStrategy": xone_routing::EXACT_IN_SEARCH_STRATEGY,
@@ -155,18 +170,18 @@ pub(super) fn search_policy_hash(config: &xone_config::ConfigSnapshot) -> Result
 
 pub(super) fn candidate_refinement_cutoff(request_deadline: Instant) -> Instant {
     let remaining = request_deadline.saturating_duration_since(Instant::now());
-    request_deadline - remaining / 2
+    request_deadline - remaining / CANDIDATE_RESERVE_DIVISOR
 }
 
 pub(super) fn allocation_refinement_cutoff(request_deadline: Instant) -> Instant {
     let remaining = request_deadline.saturating_duration_since(Instant::now());
     // Leave a share for sealing the plan, checking the source and responding.
-    request_deadline - remaining / 4
+    request_deadline - remaining / ALLOCATION_RESERVE_DIVISOR
 }
 
 pub(super) fn optional_evidence_cutoff(request_deadline: Instant) -> Instant {
     let remaining = request_deadline.saturating_duration_since(Instant::now());
-    request_deadline - remaining / 2
+    request_deadline - remaining / EVIDENCE_RESERVE_DIVISOR
 }
 
 pub(super) fn optional_evidence_budget_available(cancelled: &AtomicBool, cutoff: Instant) -> bool {
