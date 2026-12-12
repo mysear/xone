@@ -6,6 +6,9 @@ use xone_optimizer::{
 };
 use xone_routing::{Budget, SearchControl, SearchExecution};
 
+mod flight;
+pub(super) use flight::Flights;
+
 pub(super) fn validate_addresses(
     chain_key: &str,
     caller: &str,
@@ -28,16 +31,20 @@ pub(super) fn validate_addresses(
     Ok(funded)
 }
 
+#[derive(Serialize)]
 enum Amounts {
     ExactIn { sell: Amount },
     ExactOut { buy: Amount, max_sell: Amount },
 }
 
+#[derive(Serialize)]
 pub(super) struct Estimate {
     sell_token: String,
     buy_token: String,
     constraints: Option<Constraints>,
     state_policy: Option<StatePolicy>,
+    slippage_bps: u16,
+    verification: String,
     amounts: Amounts,
 }
 
@@ -48,6 +55,8 @@ impl From<QuoteRequest> for Estimate {
             buy_token: request.buy_token,
             constraints: request.constraints,
             state_policy: request.state_policy,
+            slippage_bps: request.slippage_bps,
+            verification: request.verification,
             amounts: Amounts::ExactIn {
                 sell: request.sell_amount,
             },
@@ -62,6 +71,8 @@ impl From<ExactOutRequest> for Estimate {
             buy_token: request.buy_token,
             constraints: request.constraints,
             state_policy: request.state_policy,
+            slippage_bps: request.slippage_bps,
+            verification: request.verification,
             amounts: Amounts::ExactOut {
                 buy: request.buy_amount,
                 max_sell: request.max_sell_amount,
@@ -78,32 +89,30 @@ impl Api {
         deadline: Instant,
     ) -> Result<Value> {
         self.check_view(&view)?;
-        let routing = self.config.config.routing.clone();
-        let limits = request.limits(&routing)?;
-        let permit = self.acquire_quote_capacity(&view.reference.block.chain_key)?;
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let _cancel = CancelOnDrop(cancelled.clone());
+        let config = self.config.clone();
+        let limits = request.limits(&config.config.routing)?;
+        let traversal = state_policy::quote_traversal_counter();
+        let key = flight::Key::new(&request, &view, &config, traversal.as_deref())?;
         let worker_view = view.clone();
         let policy = request.state_policy.take();
-        let traversal_consumed = state_policy::quote_traversal_counter();
-        let task = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            calculate_with_limits(
-                request,
-                &worker_view,
-                &routing,
-                limits,
-                &cancelled,
-                deadline,
-                None,
-                traversal_consumed.as_deref(),
-            )
-        });
-        let mut response =
-            tokio::time::timeout(deadline.saturating_duration_since(Instant::now()), task)
-                .await
-                .map_err(|_| err("BUDGET_EXHAUSTED"))?
-                .map_err(|_| err("COMPUTE_TASK_FAILED"))??;
+        let flight = self.estimate_flights.subscribe(
+            key,
+            &self.metrics,
+            || self.acquire_quote_capacity(&view.reference.block.chain_key),
+            move |cancelled, consumed| {
+                calculate_with_limits(
+                    request,
+                    &worker_view,
+                    &config.config.routing,
+                    limits,
+                    cancelled,
+                    deadline,
+                    None,
+                    Some(consumed),
+                )
+            },
+        )?;
+        let mut response = flight.wait(deadline, traversal.as_deref()).await?;
         self.check_view(&view)?;
         response["economicPolicyHash"] = json!(self.config.economic_hash);
         response["searchPolicyHash"] = json!(self.search_policy_hash()?);

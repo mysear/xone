@@ -1694,6 +1694,14 @@ Avalanche C-Chain 双地址 ExactOut 支持 LFJ v2.1 与 Uniswap V3 双向多跳
 
 [集中回归](integration/artifacts/local/quote-round180.HvY3nZ/bsuite180.log) 18 组 Rust 通过 351 项，忽略 7 项。示例编译检查、12 项 Python 测试、/195 与 /196 历史报价和篡改拒绝验证通过。并发首测遇到单次仿真超时及共享池报价在重组断言前过期。保持时限不变，串行复跑直连和 [Geth 双向共享池重组](integration/artifacts/local/quote-round180.HvY3nZ/dag-final/report.json)通过。前端复验 6 份报价并拒绝 228 次篡改。独立审查与验收通过本轮范围，未验证主网负载表现。主网固定金额覆盖仍为 52/64，现场验收后补。
 
+### 最佳兑换量第五十二轮（2026-12-13）
+
+按 §15.5、WP16 补齐[免地址估算合并](dex-router/crates/quote-api/src/estimate/flight.rs)。同实例重叠请求在报价视图、配置、完整估算参数和遍历起点一致时共享一次数学计算。每个请求仍独立鉴权、计入请求配额、累计遍历消耗、核对视图和状态策略。计算沿用首个请求的截止时间，后加入者也可能随其超时。最后一位等待者退出时通知取消，计算退出时回收名额。估算结果不进入持久缓存，不生成可执行报价编号。[运行指标与限制](dex-router/README.md#免地址估算的并发合并)
+
+[旧版 7d70c71c](integration/artifacts/local/quote-round181.TW8nJz/abase181.log)在单计算名额下对重复请求返回 HTTP 429。[新版 HTTP 验收](dex-router/crates/quote-api/tests/estimate_flight.rs)双向各 8 个相同请求均返回成功，每组启动一次计算，合并 7 次。改变金额、付款上限或推进视图后不能借用旧计算。放行后，两个快照卖出 100 分别收到 90、181，买入 100 分别需支付 112、53，与独立整数复算一致。
+
+[集中回归](integration/artifacts/local/quote-round181.TW8nJz/asuite181.log) 13 组 217 项通过、7 项忽略，[格式调整后复验](integration/artifacts/local/quote-round181.TW8nJz/final181.log)通过。独立验收重复双向并发 5 轮，取消、错误恢复和遍历预算隔离 20 轮均通过，代码复审通过。覆盖本地受控并发，未测主网峰值和尾延迟。主网固定金额仍为 52/64，现场验收后补。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

@@ -367,6 +367,8 @@ pub struct Metrics {
     pub succeeded: AtomicU64,
     pub failed: AtomicU64,
     pub rate_limited: AtomicU64,
+    pub estimate_started: AtomicU64,
+    pub estimate_joined: AtomicU64,
     quote_chain_capacity_rejected: AtomicU64,
     quote_global_capacity_rejected: AtomicU64,
     pub(crate) refresh_retries: AtomicU64,
@@ -416,6 +418,7 @@ pub struct Api {
     evm_preparation_budget: Arc<Semaphore>,
     receipts: Option<Arc<Mutex<execution_receipts::Journal>>>,
     flights: Arc<BTreeMap<String, Vec<AsyncMutex<()>>>>,
+    estimate_flights: Arc<estimate::Flights>,
     rate: Arc<Mutex<(u64, u64)>>,
     pub metrics: Arc<Metrics>,
 }
@@ -556,6 +559,7 @@ impl Api {
             evm_preparation_budget: Arc::new(Semaphore::new(32 * 1024 * 1024)),
             receipts,
             flights: Arc::new(flights),
+            estimate_flights: Arc::default(),
             rate: Arc::new(Mutex::new((0, 0))),
             metrics: Arc::new(Metrics::default()),
         })
@@ -3778,9 +3782,13 @@ async fn metrics(State(api): State<Api>) -> String {
     let simulation = format!("xone_simulation_started_total {}\nxone_simulation_success_total {}\nxone_simulation_failed_total {}\nxone_simulation_busy_total {}\n", api.metrics.simulation_started.load(Ordering::Relaxed),api.metrics.simulation_success.load(Ordering::Relaxed),api.metrics.simulation_failed.load(Ordering::Relaxed),api.metrics.simulation_busy.load(Ordering::Relaxed));
     let capacity = format!(
         "xone_quote_compute_capacity_rejected_total{{scope=\"chain\"}} {}\n\
-         xone_quote_compute_capacity_rejected_total{{scope=\"process\"}} {}\n",
+         xone_quote_compute_capacity_rejected_total{{scope=\"process\"}} {}\n\
+         xone_quote_estimate_started_total {}\n\
+         xone_quote_estimate_joined_total {}\n",
         api.metrics.quote_chain_capacity_rejected.load(Ordering::Relaxed),
         api.metrics.quote_global_capacity_rejected.load(Ordering::Relaxed),
+        api.metrics.estimate_started.load(Ordering::Relaxed),
+        api.metrics.estimate_joined.load(Ordering::Relaxed),
     );
     api.recovery_prometheus() + &simulation + &capacity + &format!("xone_quote_requests_total {}\nxone_quote_success_total {}\nxone_quote_failed_total {}\nxone_quote_rate_limited_total {}\nxone_quote_refresh_retries_total {}\nxone_log_dropped_total {}\n",api.metrics.requests.load(Ordering::Relaxed),api.metrics.succeeded.load(Ordering::Relaxed),api.metrics.failed.load(Ordering::Relaxed),api.metrics.rate_limited.load(Ordering::Relaxed),api.metrics.refresh_retries.load(Ordering::Relaxed),api.logger.counters.dropped.load(Ordering::Relaxed))
 }
