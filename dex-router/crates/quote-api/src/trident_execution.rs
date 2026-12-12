@@ -3,6 +3,33 @@ use axum::Json;
 use std::time::Instant;
 use xone_domain::{hash, Pool};
 use xone_execution_plan::trident;
+use xone_execution_preparation::evm_rpc::TridentObservation;
+
+// ABI of TridentShareSwap. The runtime identity is pinned separately by the
+// configured contract digest and verify_trident_executor's immutable checks.
+const ADAPTER_VERSION: &str = "xone-trident-swap/1";
+
+pub(super) fn describe_executor(
+    execution: &mut Value,
+    pool: &Pool,
+    executor: &trident::Executor,
+) -> Result<()> {
+    let state = pool.trident_constant_product.as_ref()
+        .ok_or_else(|| err("TRIDENT_EXECUTION_POOL"))?;
+    execution["tridentExecutor"] = json!(executor);
+    execution["tridentTwap"] = state.twap.into();
+    execution["tridentPoolHash"] = hash(pool)?.into();
+    let mut codes = json!({});
+    codes[&pool.pool_id] = json!(state.pool_code_sha256);
+    for (token, identity) in [&pool.token0, &pool.token1].into_iter().zip(&state.tokens) {
+        codes[token] = json!(identity.token_code_sha256);
+        if let Some(implementation) = &identity.implementation {
+            execution["tridentTokenImplementations"][token] = json!(implementation);
+        }
+    }
+    execution["tridentCodeDependencies"] = codes;
+    Ok(())
+}
 
 pub(super) fn executor<'a>(
     config: &'a xone_config::Api,
@@ -162,11 +189,6 @@ pub(super) async fn build(
                 || Instant::now() < deadline,
             )?.ok_or_else(|| err("BUDGET_EXHAUSTED"))?;
             let digest = super::exact_in_settlement_hash(&quote.plan.plan_hash, &settlements)?;
-            if quote.response.get("routeSettlements").is_some_and(|stored| stored != &settlements)
-                || quote.response.get("routeSettlementHash").is_some_and(|stored| stored != &digest)
-            {
-                return Err(err("EXECUTION_ALLOCATION_MISMATCH"));
-            }
             let bound = trident::bind_exact_in(&quote.plan, &quote.view.pools, executor)?;
             Ok((bound, (settlements, digest)))
         })?;
@@ -177,7 +199,7 @@ pub(super) async fn build(
             quote.expires,
             &quote.plan.plan_hash,
             bound,
-            Some(settlement),
+            settlement,
         )
     } else if let Some(quote) = &exact_out {
         let allocation = &quote.plan.allocation;
@@ -209,11 +231,6 @@ pub(super) async fn build(
             }
             let settlements = super::exact_out::route_settlements(&replay)?;
             let digest = super::exact_out::settlement_hash(&quote.plan.plan_hash, &settlements)?;
-            if quote.response.get("routeSettlements").is_some_and(|stored| stored != &settlements)
-                || quote.response.get("routeSettlementHash").is_some_and(|stored| stored != &digest)
-            {
-                return Err(err("EXECUTION_ALLOCATION_MISMATCH"));
-            }
             let bound = trident::bind_exact_out(&quote.plan, &quote.view.pools, executor)?;
             Ok((bound, (settlements, digest)))
         })?;
@@ -224,7 +241,7 @@ pub(super) async fn build(
             quote.expires,
             &quote.plan.plan_hash,
             bound,
-            Some(settlement),
+            settlement,
         )
     } else {
         return Ok(None);
@@ -243,6 +260,7 @@ pub(super) async fn build(
     };
     check()?;
     super::execution_binding::verify(id, view, context, plan_hash, response)?;
+    check_order(response, plan_hash, &bound, &settlement)?;
     api.check_cached_state_policy(view, response, deadline)
         .await?;
     let chain = api
@@ -287,11 +305,43 @@ pub(super) async fn build(
     api.check_cached_state_policy(view, response, deadline)
         .await?;
     check()?;
+    template(response, &bound, observation).map(Some)
+}
+
+fn check_order(
+    quote: &Value,
+    plan_hash: &str,
+    bound: &trident::BoundTridentSwap,
+    settlement: &(Value, String),
+) -> Result<()> {
+    // Trident always records share/asset units, including one-hop ExactIn.
+    // Require the emitted quote's own settlement, not just a replay fallback.
+    let limit = if bound.exact_out { "maxSellAmount" } else { "sellAmount" };
+    if quote["routeSettlements"] != settlement.0
+        || quote["routeSettlementHash"] != settlement.1
+        || quote["planHash"] != plan_hash
+        || quote["kind"] != if bound.exact_out { "EXACT_OUT" } else { "EXACT_IN" }
+        || quote[limit] != json!(bound.input)
+        || quote["minBuyAmount"] != json!(bound.min_output)
+        || quote["consumedIn"] != json!(bound.quoted_input)
+        || quote["grossBuyAmount"] != json!(bound.quoted_output)
+        || quote["refund"] != "0"
+    {
+        return Err(err("EXECUTION_ALLOCATION_MISMATCH"));
+    }
+    Ok(())
+}
+
+fn template(
+    quote: &Value,
+    bound: &trident::BoundTridentSwap,
+    observation: TridentObservation,
+) -> Result<Value> {
     let binding_hash = &bound.binding_hash;
     let approval = super::evm_approval::Requirement {
-        token: context.sell_token.clone(),
-        owner: context.caller.clone(),
-        spender: bound.executor.contract.address.clone(),
+        token: bound.sell_token.clone(),
+        owner: bound.transaction.from.clone(),
+        spender: bound.transaction.to.clone(),
         input: bound.input.clone(),
     }
     .disclose(
@@ -299,17 +349,21 @@ pub(super) async fn build(
         binding_hash,
         "BLOCK_HASH_PINNED_RPC",
     );
+    // The pinned executor sends all proceeds to the recipient and charges
+    // no additional transfer. Pool pricing and chain costs remain separate.
     let mut result = json!({
-        "quoteId": id, "quoteViewId": view.view_id, "quoteKind": if bound.exact_out { "EXACT_OUT" } else { "EXACT_IN" },
-        "planHash": plan_hash, "snapshotRef": view.reference, "bindingHash": binding_hash,
+        "quoteId": quote["quoteId"], "quoteViewId": quote["quoteViewId"], "quoteKind": quote["kind"],
+        "planHash": quote["planHash"], "snapshotRef": quote["snapshotRef"], "bindingHash": binding_hash,
+        "executionBindingHash": quote["executionBindingHash"], "executionAdapterVersion": ADAPTER_VERSION,
+        "costsHash": quote["executionBinding"]["costsHash"], "executorFee":{"amount":"0","recipient":null},
+        "routeSettlements": quote["routeSettlements"], "routeSettlementHash": quote["routeSettlementHash"],
         "binding": bound, "transaction": bound.transaction, "callerApproval": approval,
         "nodeObservation": observation,
         "independentExecutionVerified": false, "productionReady": false,
     });
-    if let Some((settlements, digest)) = settlement {
-        result["routeSettlements"] = settlements;
-        result["routeSettlementHash"] = digest.into();
-    }
     result["buildHash"] = hash(&result)?.into();
-    Ok(Some(result))
+    Ok(result)
 }
+
+#[cfg(test)]
+mod tests;

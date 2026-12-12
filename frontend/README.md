@@ -111,6 +111,18 @@ api:
 
 公开 `/build` 与 VERIFIED 的准入不因新增 `/prepare` 改变。准备结果只证明指定检查时刻的账户/消息满足本地模板条件，不证明交易会在将来的链状态中成交。
 
+### Trident 未签名交易模板
+
+当同一报价视图的池支持 Trident 构建时，前端从 `/v1/quote-options` 读取执行器、路径依赖和 TWAP 标志，并按报价重建 `TridentShareSwap` 调用。下载前核对目标地址、收款人、池序、金额、期限、逐跳结算、费用及授权。ExactOut 的授权需要覆盖最高付款额，即使固定块模拟按预计扣款已能成功。执行器额外收费为零，池内费用和网络费仍须分别查看。
+
+在仓库根目录运行以下命令可用当前 Rust 报价和构建代码生成双向样本，再交给前端复验。样本中的节点观察值受控，命令不签名也不广播。设置 `XONE_TRIDENT_CHROME=1` 可额外运行 Chromium 检查，需要本机可用的 Playwright。
+
+```sh
+export XONE_TRIDENT_BROWSER_DIR=$(mktemp -d "$PWD/integration/artifacts/local/trident.XXXXXX")
+(cd dex-router && RUST_MIN_STACK=16777216 cargo test --locked -p xone-quote-api --lib trident_execution::tests) &&
+node --test frontend/test/trident-build.test.js
+```
+
 ## 测试
 
 ```bash

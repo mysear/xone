@@ -3494,6 +3494,10 @@ async fn quote_options(
                     }
                 }
                 if available && trident {
+                    if let Some(executor) = trident_executor {
+                        trident_execution::describe_executor(&mut entry["execution"], pool, executor)
+                            .map_err(failure)?;
+                    }
                     let (numerator, denominator) =
                         xone_protocol_math::trident_constant_product::spot_price(pool)
                             .map_err(failure)?;

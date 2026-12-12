@@ -1598,6 +1598,14 @@ Avalanche C-Chain 双地址 ExactOut 支持 LFJ v2.1 与 Uniswap V3 双向多跳
 
 [报价服务定向回归](integration/artifacts/local/quote-round169.jC8SYk/arust169.log)11 组 196 项通过、21 项默认忽略。BSC 参考测试首次缺少 4 份本地源码，按原采集记录恢复并逐份核对 SHA-256。[三服务契约及参考测试](integration/artifacts/local/quote-round169.jC8SYk/bchecks169.log)和独立复审验收通过。本轮未扩大主网独立差分覆盖，仍为 52/64。接下来优先补齐报价到实际执行器之间的协议编码、授权及费用去向核验。解析现场验收后置，未向主网提交交易。
 
+### 最佳兑换量第四十一轮（2026-12-13）
+
+按 §14.1 补齐 [Trident 报价到未签名交易模板](dex-router/crates/quote-api/src/trident_execution.rs)的核验。报价选项按池给出执行器及依赖、代理实现、TWAP 标志和池状态摘要。构建时复核逐跳结算、实际扣款、最小到账、最高付款与报价承诺，分别披露执行器额外费用为零和报价费用摘要。ExactOut 使用最高付款额检查授权。前端从报价与同一视图的池信息重建 ABI 参数和绑定摘要，展示及下载前核对模板，按合约的整秒期限拦截过期交易。
+
+[单跳和两跳双向样本](frontend/README.md#trident-未签名交易模板)使用本地测试链、真实 HTTP 报价与选项接口、生产模板构造函数及受控节点观察。第二跳反向且启用 TWAP，独立核对中间 BentoBox 份额和最小输入。用 solc 0.8.19 编译仓库合约，运行时代码归一化摘要与允许值一致，[四笔 ABI 编码](integration/artifacts/local/quote-round170.ngl2a7/bmultiabi170.log)均逐字节一致。[Node 和 Chromium](integration/artifacts/local/quote-round170.ngl2a7/bmulticlient170.log)各检查 190 个场景，包括重算摘要后替换收款人、授权上限、池序、费用和 TWAP 标志。
+
+[Rust 定向回归](integration/artifacts/local/quote-round170.ngl2a7/areg170.log)8 组 199 项通过、7 项默认忽略，扩展两跳后[库测试复跑](integration/artifacts/local/quote-round170.ngl2a7/clib170.log)150 项通过。[前端测试](integration/artifacts/local/quote-round170.ngl2a7/cui170.log)54 项、原有浏览器检查 102 项、Python 网格 11 项和三服务契约通过。未验证真实节点授权或签名广播。主网独立差分仍为 52/64，解析现场验收后置。下一轮继续核对其他可构建协议的执行器、付款限额及费用绑定。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

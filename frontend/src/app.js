@@ -1,5 +1,5 @@
 import {createWalletRegistry,connectWallet,signPreparedTransaction} from './wallet.js';
-import {executionBindingMatches, executionBindingRows, headPolicy, encodeQuoteRequest, parseQuoteResponse, quoteFreshnessMatches, quoteFreshnessRows, quoteRequest, quoteStateMessage, quoteBudgetText, retryAfterSeconds, quoteVerificationMatches, quoteFeesMatch, quoteFeeRows, quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, tridentBuildAvailable, tridentBuildMatches, estimateCandidatePools, poolQuoteModes, poolCombinationText, poolSnapshotPath, poolSnapshotMatches, snapshotView, snapshotHistoryGaps, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, solanaAtomicPreparationAvailable, solanaAtomicPreparationMatches, solanaAtomicSimulationAvailable, evmPreparationPools, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=execution-binding';
+import {executionBindingMatches, executionBindingRows, headPolicy, encodeQuoteRequest, parseQuoteResponse, quoteFreshnessMatches, quoteFreshnessRows, quoteRequest, quoteStateMessage, quoteBudgetText, retryAfterSeconds, quoteVerificationMatches, quoteFeesMatch, quoteFeeRows, quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, tridentBuildAvailable, tridentBuildMatches, encodeTransactionTemplate, estimateCandidatePools, poolQuoteModes, poolCombinationText, poolSnapshotPath, poolSnapshotMatches, snapshotView, snapshotHistoryGaps, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, solanaAtomicPreparationAvailable, solanaAtomicPreparationMatches, solanaAtomicSimulationAvailable, evmPreparationPools, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=trident-binding';
 const $ = id => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 const state = {metadata:{chains:[]}, optionsSeq:0, quoteSeq:0, prepareSeq:0, estimating:false, estimate:null, quote:null, preparation:null, transactionTemplate:null, independent:null, independentAbort:null, timer:null, debounce:null, optionsAbort:null, quoteAbort:null, prepareAbort:null};
@@ -26,6 +26,10 @@ function chain() {return state.metadata.chains.find(c => c.chainKey === $('chain
 function fill(id, values, wanted=$(id).value) {
   $(id).replaceChildren(...values.map(v => new Option(typeof v==='string'?v:v.label, typeof v==='string'?v:v.value)));
   if ([...$(id).options].some(o=>o.value===wanted)) $(id).value=wanted;
+}
+function templateExpired(q) {
+  // Trident calldata uses whole seconds, even when the quote has subsecond TTL.
+  return Date.now()>=Math.floor(q.validity.expiresAtMs/1000)*1000;
 }
 function resetPreparation(message='') {
   ++state.prepareSeq;
@@ -84,7 +88,7 @@ async function request(path, {isCurrent, quoteChainKey, ...options}={}, keepRaw=
   const token=$('apiToken').value.trim();
   const response=await fetch(`${base()}${path}`, {...options, redirect:'error', headers:{...(token?{Authorization:`Bearer ${token}`} : {}), ...(options.body?{'Content-Type':'application/json'}:{}), ...options.headers}});
   const raw=await response.text(); let body;
-  try {body=quoteChainKey && response.ok ? parseQuoteResponse(raw) : JSON.parse(raw);} catch {
+  try {body=(quoteChainKey || path==='/v1/quote-options') && response.ok ? parseQuoteResponse(raw) : JSON.parse(raw);} catch {
     if (response.status!==429) throw new Error(`Router 返回非 JSON 响应（HTTP ${response.status}）`);
   }
   if (response.status===429) {
@@ -490,12 +494,14 @@ $('prepareButton').addEventListener('click',async()=>{
     if (tridentBuildAvailable(q,chain())) {
       $('preparation').textContent='正在构建交易模板并核对报价区块…';
       const template=await request(`/v1/quotes/${encodeURIComponent(q.quoteId)}/build`,{
-        method:'POST',body:'{}',signal:controller.signal
+        method:'POST',body:'{}',signal:controller.signal,quoteChainKey:q.chainKey
       });
       if (!current()) return;
+      const matches=await tridentBuildMatches(template,q,caller.toLowerCase(),chain());
+      if (!current() || state.quote!==q) return;
       validateQuoteView(q);
-      if (Date.now()>=q.validity.expiresAtMs) throw new Error('QUOTE_EXPIRED');
-      if (!tridentBuildMatches(template,q,caller.toLowerCase())) throw new Error('交易模板与当前报价不一致');
+      if (templateExpired(q)) throw new Error('QUOTE_EXPIRED');
+      if (!matches) throw new Error('交易模板与当前报价不一致');
       state.transactionTemplate=template;
       $('downloadButton').textContent='下载交易模板';
       $('downloadButton').disabled=false;
@@ -508,7 +514,7 @@ $('prepareButton').addEventListener('click',async()=>{
         approval.status==='APPROVAL_REQUIRED'?`需要授权 ${approval.requiredInput} 最小单位给 ${approval.spender}`:'授权状态待确认';
       const simulationText=simulation?` · 模拟扣款 ${simulation.spent}，到账 ${simulation.received}（最小单位）`:'';
       const gasText=gasEstimate?` · Gas 估算 ${gasEstimate.gasUnits}，基础费估算 ${gasEstimate.estimatedBaseFee} 原生最小单位`:'';
-      $('preparation').textContent=`交易模板可下载 · 区块 ${template.snapshotRef.block.number_or_slot} · ${approvalText}${simulationText}${gasText}`;
+      $('preparation').textContent=`交易模板可下载 · 区块 ${template.snapshotRef.block.number_or_slot} · 执行器 ${approval.spender} · 最高扣款 ${approval.requiredInput} 最小单位 · ${approvalText} · 执行器不另收费${simulationText}${gasText}`;
       return;
     }
     if (!preparationAvailable(q)) {
@@ -578,10 +584,13 @@ $('independentButton').addEventListener('click',async()=>{
   state.independentAbort?.abort();state.independentAbort=new AbortController();state.independent=null;resetWalletSigning();$('independentButton').disabled=true;
   try{
     if(template){
+      if(templateExpired(q)){invalidateExecution('交易模板已过期，请重新检查');return;}
       const evidence=await request(`/v1/quotes/${encodeURIComponent(q.quoteId)}/simulate`,{
-        method:'POST',body:JSON.stringify({checkTridentSourceState:true}),signal:state.independentAbort.signal
+        method:'POST',body:JSON.stringify({checkTridentSourceState:true}),signal:state.independentAbort.signal,quoteChainKey:q.chainKey
       });
       if(!current()||state.transactionTemplate!==template)return;
+      if(templateExpired(q)){invalidateExecution('交易模板已过期，请重新检查');return;}
+      validateQuoteView(q);
       const tx=evidence.transaction, expected=template.transaction;
       if(evidence.quoteId!==q.quoteId||evidence.quoteKind!==q.kind||evidence.bindingHash!==template.bindingHash||
         evidence.quoteViewId!==q.quoteViewId||evidence.planHash!==q.planHash||
@@ -591,7 +600,8 @@ $('independentButton').addEventListener('click',async()=>{
         evidence.sourceAccountProofs?.blockHash!==q.snapshotRef.block.hash) {
         throw new Error('本地模拟证据与当前交易模板不一致');
       }
-      if(evidence.verification?.success!==true)throw new Error('本地执行结果与报价不一致');
+      if(evidence.verification?.success!==true || evidence.outcome?.actual_input_consumed!==q.consumedIn ||
+          evidence.outcome?.actual_buy_amount!==q.grossBuyAmount)throw new Error('本地执行结果与报价不一致');
       $('preparation').textContent=`账户证明检查与本地执行通过 · 实际输入 ${evidence.outcome.actual_input_consumed} · 到账 ${evidence.outcome.actual_buy_amount}（最小单位） · 本地执行费 ${evidence.fees.evmFeeWei} wei`;
       return;
     }
@@ -614,11 +624,25 @@ $('independentButton').addEventListener('click',async()=>{
   }catch(e){if(seq===state.quoteSeq&&preparationSeq===state.prepareSeq&&e.name!=='AbortError'){$('preparation').textContent=`独立模拟失败：${e.message}`;state.independent=null;}}
   finally{if(seq===state.quoteSeq&&preparationSeq===state.prepareSeq)$('independentButton').disabled=false;}
 });
-$('downloadButton').addEventListener('click',()=>{
-  const template=state.transactionTemplate;
-  if ((!state.preparation?.ready && !template) || !state.quote) return;
-  if (Date.now()>=state.quote.validity.expiresAtMs) {invalidateExecution('交易报价已过期，请重新检查'); return;}
-  const url=URL.createObjectURL(new Blob([JSON.stringify(template||state.preparation,null,2)],{type:'application/json'})); const a=document.createElement('a'); a.href=url;a.download=`xone-${template?'template':'unsigned'}-${state.quote.quoteId}.json`;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+$('downloadButton').addEventListener('click',async()=>{
+  const template=state.transactionTemplate,q=state.quote;
+  if ((!state.preparation?.ready && !template) || !q) return;
+  if (template) {
+    try {
+      const ok=await tridentBuildMatches(template,q,$('caller').value.trim().toLowerCase(),chain());
+      if (state.quote!==q || state.transactionTemplate!==template) return;
+      validateQuoteView(q);
+      if (!ok) throw new Error('交易模板与当前报价不一致');
+    } catch (e) {
+      if (state.quote===q && state.transactionTemplate===template) invalidateExecution(e.message);
+      return;
+    }
+  }
+  if (template?templateExpired(q):Date.now()>=q.validity.expiresAtMs) {invalidateExecution('交易报价已过期，请重新检查'); return;}
+  const payload=template?encodeTransactionTemplate(template):JSON.stringify(state.preparation,null,2);
+  const url=URL.createObjectURL(new Blob([payload],{type:'application/json'}));
+  const a=document.createElement('a');
+  a.href=url;a.download=`xone-${template?'template':'unsigned'}-${q.quoteId}.json`;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
 });
 $('chainKey').addEventListener('change',()=>{
   clearQuoteAmounts(true, true);

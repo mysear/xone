@@ -223,20 +223,128 @@ export function tridentBuildAvailable(quote, chain) {
       !(pool.estimateOnlyQuoteModes || []).includes(quote.kind)));
 }
 
-export function tridentBuildMatches(build, quote, caller) {
-  const tx = build?.transaction;
-  const boundTx = build?.binding?.transaction;
-  const approval = build?.callerApproval;
-  const block = quote?.snapshotRef?.block;
-  return Boolean(block?.hash && build?.quoteId === quote.quoteId && build.quoteKind === quote.kind &&
-    build.quoteViewId === quote.quoteViewId && build.planHash === quote.planHash &&
-    build.snapshotRef?.block?.hash === block.hash &&
-    /^[0-9a-f]{64}$/.test(build.bindingHash) && build.binding?.binding_hash === build.bindingHash &&
-    tx?.chain_key === quote.chainKey && tx.from === caller && /^0x[0-9a-f]{40}$/.test(tx.to) &&
-    /^0x(?:[0-9a-f]{2})+$/.test(tx.data) && tx.value === '0' &&
-    boundTx?.chain_key === tx.chain_key && boundTx.from === tx.from && boundTx.to === tx.to &&
-    boundTx.data === tx.data && boundTx.value === tx.value &&
-    approval?.bindingHash === build.bindingHash && approval.owner === caller && approval.spender === tx.to);
+const evmAddress = value => typeof value==='string' && /^0x[0-9a-f]{40}$/.test(value) && BigInt(value)!==0n;
+const digestHex = value => typeof value==='string' && /^[0-9a-f]{64}$/.test(value);
+const sameJson = (a,b) => canonicalJson(a)===canonicalJson(b);
+
+// Rebuild both Trident entry points from the accepted quote and the matching
+// snapshot's pool metadata. Never take target, pool order or TWAP flags from tx.
+function tridentBinding(q,chain) {
+  const b=q.executionBinding, exactOut=q.kind==='EXACT_OUT', route=q.routes[0];
+  const input=exactOut?q.maxSellAmount:q.consumedIn;
+  if (![b.caller,b.recipient,b.sellToken,b.buyToken].every(evmAddress) ||
+      ![input,q.minBuyAmount,q.consumedIn,q.grossBuyAmount].every(n=>isAmount(n)&&n!=='0') ||
+      !Number.isSafeInteger(b.expiresAtMs) || b.expiresAtMs<=0 ||
+      BigInt(input)<BigInt(q.consumedIn) || BigInt(q.grossBuyAmount)<BigInt(q.minBuyAmount) ||
+      q.refund!=='0' || route.amount_in!==q.consumedIn || route.amount_out!==q.grossBuyAmount ||
+      (exactOut ? q.minBuyAmount!==q.buyAmount : q.sellAmount!==input)) return null;
+  const edges=exactOut?route.edges:route.path?.edges;
+  if (!Array.isArray(edges) || !edges.length || edges.length>8) return null;
+  const pools=new Map(chain.pools.map(p=>[p.poolId,p]));
+  const executor=pools.get(edges[0]?.pool_id)?.execution?.tridentExecutor;
+  if (!executor || (exactOut && (executor.exact_out!==true || route.factory!==executor.factory?.address))) return null;
+  const contracts=[executor.contract,executor.factory,executor.master_deployer,executor.bento_box];
+  if (contracts.some(c=>!evmAddress(c?.address)||!digestHex(c.code_sha256))) return null;
+  const reserved=new Set(contracts.map(c=>c.address));
+  if (reserved.size!==4 || reserved.has(b.caller) || reserved.has(b.recipient)) return null;
+  const words=[224,b.sellToken,b.buyToken,input,q.minBuyAmount,b.recipient,Math.floor(b.expiresAtMs/1000),edges.length];
+  const hashes=[], dependencies={}, implementations=new Map(), seen=new Set([b.sellToken]);
+  let token=b.sellToken;
+  for (const edge of edges) {
+    const pool=pools.get(edge.pool_id), meta=pool?.execution;
+    if (!meta || !sameJson(meta.tridentExecutor,executor) || typeof meta.tridentTwap!=='boolean' ||
+        !digestHex(meta.tridentPoolHash) || ![pool.poolId,pool.token0,pool.token1].every(evmAddress) ||
+        reserved.has(pool.poolId) || pool.poolId===b.caller || pool.poolId===b.recipient ||
+        typeof edge.zero_for_one!=='boolean') return null;
+    const [from,to]=edge.zero_for_one?[pool.token0,pool.token1]:[pool.token1,pool.token0];
+    if (from!==token || (edge.from_token!=null && edge.from_token!==from) || edge.to!==to || seen.has(to)) return null;
+    seen.add(to);
+    token=to;
+    for (const address of [pool.poolId,from,to]) {
+      const digest=meta.tridentCodeDependencies?.[address];
+      if (!digestHex(digest) || (dependencies[address] && dependencies[address]!==digest)) return null;
+      dependencies[address]=digest;
+    }
+    for (const address of [from,to]) {
+      const impl=meta.tridentTokenImplementations?.[address];
+      if (impl!==undefined && (!evmAddress(impl?.address) || !digestHex(impl.code_sha256))) return null;
+      if (implementations.has(address) && !sameJson(implementations.get(address),impl)) return null;
+      implementations.set(address,impl);
+    }
+    hashes.push(meta.tridentPoolHash);
+    words.push(pool.poolId,Number(meta.tridentTwap));
+  }
+  if (token!==b.buyToken) return null;
+  const data=(exactOut?'0x2c12ea13':'0x31326eda')+words.map(n=>BigInt(n).toString(16).padStart(64,'0')).join('');
+  const proxies=[...implementations].filter(([,impl])=>impl!==undefined);
+  return {
+    transaction:{chain_key:q.chainKey,from:b.caller,to:executor.contract.address,data,value:'0'},
+    executor,sell_token:b.sellToken,pool_state_hashes:hashes,code_dependencies:dependencies,
+    ...(proxies.length?{token_implementations:Object.fromEntries(proxies)}:{}),
+    input,min_output:q.minBuyAmount,quoted_input:q.consumedIn,quoted_output:q.grossBuyAmount,
+    ...(exactOut?{exact_out:true}:{}),binding_hash:''
+  };
+}
+
+function tridentObservationMatches(build,bound) {
+  const obs=build.nodeObservation;
+  if (!isAmount(obs?.allowance) || !isAmount(obs.balance) || Object.keys(obs).length!==4) return false;
+  // Approval covers the maximum debit. A pinned simulation only needs the
+  // smaller quoted input, so it can succeed even when approval is required.
+  const sufficient=BigInt(obs.allowance)>=BigInt(bound.input);
+  const tx=bound.transaction;
+  if (!sameJson(build.callerApproval,{
+    status:sufficient?'SUFFICIENT':'APPROVAL_REQUIRED',scope:'CALLER_ERC20_ALLOWANCE_FOR_QUOTED_INPUT',
+    bindingHash:build.bindingHash,token:bound.sell_token,owner:tx.from,spender:tx.to,
+    requiredInput:bound.input,observedAllowance:obs.allowance,authority:'BLOCK_HASH_PINNED_RPC',
+    additionalApprovalNative:sufficient?'0':null
+  })) return false;
+  const funded=[obs.allowance,obs.balance].every(n=>BigInt(n)>=BigInt(bound.quoted_input));
+  if (!sameJson(obs.simulation,funded?{spent:bound.quoted_input,received:bound.quoted_output}:null)) return false;
+  const gas=obs.gasEstimate;
+  return gas===null || (funded && gas?.blockHash===build.snapshotRef.block.hash && Object.keys(gas).length===4 &&
+    isHeight(gas.gasUnits) && gas.gasUnits>=21000 && isAmount(gas.baseFeePerGas) &&
+    isAmount(gas.estimatedBaseFee) && BigInt(gas.estimatedBaseFee)===BigInt(gas.gasUnits)*BigInt(gas.baseFeePerGas));
+}
+
+// Preserve integer precision on download, including u64 block metadata.
+export function encodeTransactionTemplate(template) {
+  return canonicalJson(template);
+}
+
+// The UI requests an ordinary unsigned template, never a verified build.
+const tridentTemplateFields=new Set([
+  'quoteId','quoteViewId','quoteKind','planHash','snapshotRef','bindingHash','executionBindingHash',
+  'executionAdapterVersion','costsHash','executorFee','routeSettlements','routeSettlementHash',
+  'binding','transaction','callerApproval','nodeObservation','independentExecutionVerified','productionReady','buildHash'
+]);
+
+export async function tridentBuildMatches(build,q,caller,chain) {
+  const b=q?.executionBinding;
+  if (!build || !b || !tridentBuildAvailable(q,chain) || q.quoteViewId!==chain.viewId ||
+      Object.keys(build).some(key=>!tridentTemplateFields.has(key)) ||
+      !q.snapshotRef?.block?.hash || !sameJson(build.snapshotRef,q.snapshotRef) || !sameJson(q.snapshotRef,chain.snapshotRef) ||
+      b.version!=='xone-execution-binding/1' || b.maxSellAmount!==(q.maxSellAmount??null) ||
+      b.executionSelectionHash!==null || q.executionSelectionHash!=null || !q.costs ||
+      ['chainKey','planHash','requestHash','quoteViewId','consumedIn','grossBuyAmount','minBuyAmount','refund']
+        .some(key=>typeof q[key]!=='string'||q[key]!==b[key]) ||
+      b.caller!==caller || b.expiresAtMs!==q.validity?.expiresAtMs || b.mode!==q.kind ||
+      !['EXACT_OUT','EXACT_IN'].includes(q.kind) || build.quoteId!==q.quoteId || build.quoteKind!==q.kind ||
+      build.quoteViewId!==q.quoteViewId || build.planHash!==q.planHash ||
+      build.executionBindingHash!==q.executionBindingHash || build.costsHash!==b.costsHash ||
+      build.executionAdapterVersion!=='xone-trident-swap/1' || !sameJson(build.executorFee,{amount:'0',recipient:null}) ||
+      build.productionReady!==false || build.independentExecutionVerified!==false ||
+      !Array.isArray(q.routeSettlements) || !sameJson(build.routeSettlements,q.routeSettlements) ||
+      build.routeSettlementHash!==q.routeSettlementHash || !digestHex(build.bindingHash) || !digestHex(build.buildHash)) return false;
+  const bound=tridentBinding(q,chain);
+  if (!bound || !sameJson(build.transaction,bound.transaction) ||
+      !sameJson(build.binding,{...bound,binding_hash:build.bindingHash}) ||
+      !tridentObservationMatches(build,bound)) return false;
+  const {buildHash,...body}=build;
+  const [binding,template,identity]=await Promise.all([
+    executionDigest([q.planHash,bound]),executionDigest(body),executionDigestsMatch(q)
+  ]);
+  return binding===build.bindingHash && template===buildHash && identity;
 }
 export function estimateCandidatePools(quote, chain) {
   const ids = quote?.quality?.candidatePoolIds ?? quote?.quality?.candidateSearch?.candidatePoolIds;
@@ -533,6 +641,11 @@ export async function executionBindingMatches(fields,q,chain) {
   if (index!==b.steps.length || views.size!==Object.keys(q.protocolViewIds).length ||
       JSON.stringify([...protocols])!==JSON.stringify(b.allowedProtocols) ||
       JSON.stringify([...touched])!==JSON.stringify(b.touchedPoolIds)) return false;
+  return executionDigestsMatch(q);
+}
+
+async function executionDigestsMatch(q) {
+  const b=q.executionBinding;
   if (!globalThis.crypto?.subtle) throw new Error('核对交易计划需要 HTTPS 或本机浏览器环境');
   const [routes,costs,binding]=await Promise.all([q.routes,q.costs,b].map(executionDigest));
   return routes===b.routesHash && costs===b.costsHash && binding===q.executionBindingHash && quoteIdentityMatches(q);
