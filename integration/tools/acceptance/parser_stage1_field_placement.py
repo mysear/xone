@@ -3,7 +3,7 @@
 from pathlib import Path
 
 from parser_field_evidence import digest, fields, matches, require, uint
-from parser_field_placement import KUBE_FIELDS, NODE_FIELDS, POD_FIELDS, identifier, window
+from parser_field_placement import KUBE_FIELDS, NODE_FIELDS, POD_FIELDS, ROLES as PARSER_ROLES, identifier, window
 from parser_field_router import approved_input, replay_router_consumption, snapshot_key
 from parser_field_sampler import MAX_POLICY_BYTES, pinned_json
 from parser_kubernetes_placement import ROUTER_ROLES, ROUTER_SCOPE
@@ -19,6 +19,7 @@ APPROVAL_FIELDS = {'version', 'scope', 'manifest_sha256', 'parser_capture_sha256
 WORKLOAD_FIELDS = POD_FIELDS - {'mount_path', 'claim_name', 'claim_uid', 'pv_name', 'pv_uid', 'csi_driver',
                                 'volume_handle', 'attachment_uid'}
 UNIQUE_WORKLOAD_KEYS = ('pod_uid', 'pod_ip', 'container_id', 'node_uid', 'provider_id', 'boot_id', 'zone')
+NODE_IDENTITIES = ('node_name', 'node_uid', 'provider_id', 'boot_id')
 NS_PER_MS = 1_000_000
 
 
@@ -63,6 +64,29 @@ def node_domains(document, cluster, instances):
     require(first['region'] == second['region'] and all(first[key] != second[key] for key in ('host_id', 'zone_id')),
             'STAGE1_REPLICA_SHARED_PROVIDER_DOMAIN')
     return domains
+
+
+def compare_node_inventories(placement, instances, domains):
+    parsers = placement.get('parser_nodes')
+    parser_domains = placement.get('domains')
+    require(fields(parsers, set(PARSER_ROLES)) and fields(parser_domains, set(PARSER_ROLES)),
+            'STAGE1_REPLICA_PARSER_PLACEMENT')
+    for side, parser in parsers.items():
+        physical = parser_domains[side]
+        require(isinstance(parser, dict) and isinstance(physical, dict)
+                and all(identifier(parser.get(key)) for key in (*NODE_IDENTITIES, 'region', 'zone'))
+                and all(identifier(physical.get(key)) for key in ('region', 'host_id', 'zone_id')),
+                'STAGE1_REPLICA_PARSER_PLACEMENT')
+        for role, router in instances.items():
+            domain = domains[role]
+            require(domain['region'] == physical['region'] == parser['region'], 'STAGE1_REPLICA_REGION')
+            # A shared worker must have one identity in both inventories. Distinct
+            # VMs may share a physical host, but that host belongs to one zone.
+            if any(parser[key] == router[key] for key in NODE_IDENTITIES):
+                require(all(parser[key] == router[key] for key in (*NODE_IDENTITIES, 'zone'))
+                        and physical['host_id'] == domain['host_id'], 'STAGE1_REPLICA_NODE_CONFLICT')
+            if physical['host_id'] == domain['host_id']:
+                require(physical['zone_id'] == domain['zone_id'], 'STAGE1_REPLICA_NODE_CONFLICT')
 
 
 def bind_workloads(instances, before, after, inventory, routers, approval):
@@ -115,8 +139,7 @@ def verify_replica_placement(approval_path, pin, *, capture, parser_release, uni
     instances = workloads(before, cluster)
     require(instances == workloads(after, cluster), 'STAGE1_REPLICA_PLACEMENT_CHANGED')
     domains = node_domains(inventory, cluster, instances)
-    require({domain['region'] for domain in domains.values()}
-            == {domain['region'] for domain in placement['domains'].values()}, 'STAGE1_REPLICA_REGION')
+    compare_node_inventories(placement, instances, domains)
     second_plan, second_pin = approved_input(root, approval['second_router'])
     require(second_pin != first['approval_sha256'], 'STAGE1_REPLICA_ROUTER_REUSED')
     second_router = replay_router_consumption(second_plan, second_pin, capture, parser_release, units, sides, candidate,
@@ -141,5 +164,5 @@ def verify_replica_placement(approval_path, pin, *, capture, parser_release, uni
                 router_approvals={role: result[0]['approval_sha256'] for role, result in routers.items()},
                 inventory_sha256={key: approval[key]['sha256'] for key in ('before', 'after', 'infrastructure')},
                 router_domains=domains, parser_cluster_id=placement['cluster_id'],
-                parser_nodes=placement.get('parser_nodes', {}), parser_domains=placement['domains'],
+                parser_nodes=placement['parser_nodes'], parser_domains=placement['domains'],
                 parser_container_ids=placement.get('container_ids', {}))

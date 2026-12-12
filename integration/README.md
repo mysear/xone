@@ -455,6 +455,8 @@ python3.11 -B integration/tools/acceptance/parser_field_slo.py \
 
 用 `parser_field_release.py takeover --replica-placement APPROVAL SHA256` 纳入这个验收。批准使用 `scope: FIELD_PARSER_ROUTER_REPLICA_PLACEMENT_APPROVAL`，绑定候选清单、接管采样、事件、nonce、Parser 放置批准和第一台 Router 批准。以 `{path, sha256}` 固定第二台 Router 批准、采样前后两份 Kubernetes 快照及独立 Provider Node 清单。Node 原件使用 `INDEPENDENT_ROUTER_NODE_INVENTORY`，逐台记录 `provider_id`、`host_id`、`region`、`zone` 和 `zone_id`。两台 Router 必须用各自进程和容器读到同一物理 Topic UUID 和三个已提交检查点。首批八条链全部通过才关闭副本放置待验项。
 
+同一集群的 Parser 与 Router 可以在同一节点运行。对两份清单中重复出现的节点，核对 Kubernetes 节点身份、云实例、内核启动标识、物理主机和可用区。若同一实例在两份清单中分属不同可用区，需核查采集时间和提供商记录，再复验故障期间的副本放置。
+
 #### Kafka 与 PostgreSQL 恢复原件
 
 现场接管 v2 用例可分别增加 `kafka_recovery` 和 `postgres_recovery` 的批准摘要，输入中使用同名路径字段。单独复验时，给 `parser_field_release.py takeover` 增加 `--kafka-recovery APPROVAL SHA256` 或 `--postgres-recovery APPROVAL SHA256`，并保留同次获批的 Writer 检查点、日志区间和 Router 原件。

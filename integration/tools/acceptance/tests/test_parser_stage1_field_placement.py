@@ -31,8 +31,7 @@ class Stage1ReplicaPlacementTests(unittest.TestCase):
                                    observation=dict(event_id='event-1', chain_key=CHAIN),
                                    placement=dict(scope='FIELD_PARSER_PLACEMENT', parser_placement_verified=True,
                                                   parser_kv_mount_verified=True, approval_sha256=PARSER_PLACEMENT,
-                                                  cluster_id=CLUSTER, domains={'old': {'region': 'region-1'},
-                                                                               'new': {'region': 'region-1'}}))
+                                                  cluster_id=CLUSTER, domains={}, parser_nodes={}))
         self.capture = {'event': {'nonce': '4' * 32}}
         self.instances = {}
         self.nodes = []
@@ -48,6 +47,14 @@ class Stage1ReplicaPlacementTests(unittest.TestCase):
                 container_restart_count=0, container_started_unix_ns=800_000_000,
             )
             self.nodes.append(dict(node, host_id=f'host-{index}', zone_id=f'canonical-zone-{index}'))
+            side = 'old' if index == 1 else 'new'
+            placement = self.parser_release['placement']
+            placement['parser_nodes'][side] = dict(
+                node, namespace='xone', pod_name=f'parser-{index}', pod_uid=f'parser-uid-{index}', container='parser',
+                container_id='containerd://' + str(index + 2) * 64, node_name=f'worker-{index}',
+                node_uid=f'node-{index}', boot_id=boot)
+            placement['domains'][side] = dict(region='region-1', host_id=f'host-{index}', zone_id=f'canonical-zone-{index}',
+                                              disk_id=f'disk-{index}', storage_domain=f'storage-{index}')
             receipt = dict(container_id=container, observation_unix_ns=[850_000_000, 851_000_000],
                            process=dict(boot_id=boot, pid_namespace=index, namespace_pid=index, start_ticks=index,
                                         network_namespace=index, socket_inode=index))
@@ -122,4 +129,44 @@ class Stage1ReplicaPlacementTests(unittest.TestCase):
     def test_after_snapshot_cannot_precede_last_observation(self):
         self.after['observation_unix_ns'] = [1_290_000_000, 1_450_000_000]
         with self.assertRaisesRegex(ValueError, 'INVENTORY_WINDOW'):
+            self.verify()
+
+    def test_same_node_cannot_report_a_different_host_or_physical_zone(self):
+        for key in ('host_id', 'zone_id'):
+            with self.subTest(key=key), patch.dict(self.nodes[0], {key: 'different'}):
+                with self.assertRaisesRegex(ValueError, 'REPLICA_NODE_CONFLICT'):
+                    self.verify()
+        self.parser_release['placement']['parser_nodes']['new']['zone'] = 'different'
+        with self.assertRaisesRegex(ValueError, 'REPLICA_NODE_CONFLICT'):
+            self.verify()
+
+    def test_four_independent_nodes_can_report_separate_domains(self):
+        placement = self.parser_release['placement']
+        for index, side in enumerate(('old', 'new'), 3):
+            placement['parser_nodes'][side].update(
+                node_name=f'worker-{index}', node_uid=f'node-{index}', provider_id=f'provider://instance-{index}',
+                boot_id=f'{index:08d}-dead-beef-dead-123456789abc', zone=f'zone-{index}')
+            placement['domains'][side].update(host_id=f'host-{index}', zone_id=f'canonical-zone-{index}')
+        self.assertEqual(self.verify()['verdict'], 'PASS')
+
+    def test_distinct_nodes_may_share_a_host_only_in_the_same_zone(self):
+        placement = self.parser_release['placement']
+        old = placement['parser_nodes']['old']
+        old.update(node_name='worker-3', node_uid='node-3', provider_id='provider://instance-3',
+                   boot_id='00000003-dead-beef-dead-123456789abc')
+        self.assertEqual(self.verify()['verdict'], 'PASS')
+        self.nodes[0]['zone_id'] = 'canonical-zone-3'
+        with self.assertRaisesRegex(ValueError, 'REPLICA_NODE_CONFLICT'):
+            self.verify()
+        self.nodes[0]['host_id'] = 'host-3'
+        old['zone'] = 'zone-3'
+        self.assertEqual(self.verify()['verdict'], 'PASS')
+        for key in ('node_name', 'node_uid', 'provider_id', 'boot_id'):
+            with self.subTest(key=key), patch.dict(old, {key: self.instances['first'][key]}):
+                with self.assertRaisesRegex(ValueError, 'REPLICA_NODE_CONFLICT'):
+                    self.verify()
+
+    def test_missing_parser_nodes_cannot_establish_independence(self):
+        del self.parser_release['placement']['parser_nodes']
+        with self.assertRaisesRegex(ValueError, 'REPLICA_PARSER_PLACEMENT'):
             self.verify()
