@@ -178,7 +178,7 @@ def enclosing_path(base, *paths):
     return absolute_path(base) and all(absolute_path(path) and PurePosixPath(path).is_relative_to(base) for path in paths)
 
 
-def verify_pod_mount(pod, actor, pvc, mount_path, uid, gid):
+def verify_pod_mount(pod, actor, pvc, mount_path, uid, gid, *, exchange_dirs):
     require(pod['metadata']['uid'] == actor['pod_uid'] and pod['spec']['nodeName'] == actor['node_name']
             and pod['metadata']['namespace'] == pvc['metadata']['namespace'] and pod['status']['phase'] == 'Running',
             'STAGE1_SOLANA_RWX_POD_BINDING')
@@ -192,6 +192,16 @@ def verify_pod_mount(pod, actor, pvc, mount_path, uid, gid):
               and mount['mountPath'] == mount_path and not mount.get('readOnly', False)]
     require(len(mounts) == 1 and not mounts[0].get('subPath') and not mounts[0].get('subPathExpr'),
             'STAGE1_SOLANA_RWX_POD_MOUNT')
+    # A nested mount can hide the shared manifests or just their retention locks.
+    for other in container['volumeMounts']:
+        if other is mounts[0]:
+            continue
+        require(isinstance(other['mountPath'], str), 'STAGE1_SOLANA_RWX_POD_MOUNT')
+        path = PurePosixPath(other['mountPath'])
+        require(absolute_path(str(path)), 'STAGE1_SOLANA_RWX_POD_MOUNT')
+        if path.is_relative_to(mount_path):
+            require(not any(path.is_relative_to(directory) or PurePosixPath(directory).is_relative_to(path)
+                            for directory in exchange_dirs), 'STAGE1_SOLANA_RWX_MOUNT_SHADOWED')
     pod_security = pod['spec'].get('securityContext', {})
     container_security = container.get('securityContext', {})
     effective_uid = container_security.get('runAsUser', pod_security.get('runAsUser'))
@@ -323,6 +333,7 @@ def verify_topology(kubernetes, provider, plan, report, placement, window, appro
                 and all(row[a] == pv['spec']['csi'][b] for a, b in (('csi_driver', 'driver'), ('volume_handle', 'volumeHandle'))),
                 'STAGE1_SOLANA_RWX_CSI_BINDING')
         actor_results = {}
+        volume_dirs = set()
         for role in ROLES:
             approved = plan['volumes'][source]['actors'][role]
             observed = report['volumes'][source]['actor_observations'][role]['mount']
@@ -337,6 +348,9 @@ def verify_topology(kubernetes, provider, plan, report, placement, window, appro
                     and identifier(observed['fstype'])
                     and all('rw' in observed[key].split(',') for key in ('options', 'super_options')),
                     'STAGE1_SOLANA_RWX_MOUNT_BINDING')
+            exchange_dirs = (approved['manifest_dir'], approved['probe_dir'])
+            volume_dirs.add(tuple(PurePosixPath(path).relative_to(actor['mount_path']) for path in exchange_dirs))
+            require(len(volume_dirs) == 1, 'STAGE1_SOLANA_RWX_VOLUME_DIRECTORIES')
             node = nodes[actor['node_name']]
             labels, spec = node['metadata']['labels'], node['spec']
             physical_node = physical[spec['providerID']]
@@ -347,7 +361,7 @@ def verify_topology(kubernetes, provider, plan, report, placement, window, appro
                     and all(actual[key] == physical_node[key] for key in ('region', 'zone'))
                     and physical_node['zone_id'] in row['zone_ids'], 'STAGE1_SOLANA_RWX_NODE_BINDING')
             verify_pod_mount(pods[(actor['namespace'], actor['pod_name'])], actor, pvc, actor['mount_path'],
-                             approved['uid'], plan['volumes'][source]['gid'])
+                             approved['uid'], plan['volumes'][source]['gid'], exchange_dirs=exchange_dirs)
             helpers.add(actor['pod_uid'])
             workload = actor['workload']
             require(fields(workload, {'namespace', 'pod_name', 'pod_uid', 'container', 'node_name', 'manifest_dir'})
@@ -355,7 +369,7 @@ def verify_topology(kubernetes, provider, plan, report, placement, window, appro
                     'STAGE1_SOLANA_RWX_WORKLOAD_CONFIG')
             workload_pod = pods[(workload['namespace'], workload['pod_name'])]
             running = verify_pod_mount(workload_pod, workload, pvc, actor['mount_path'],
-                                       approved['uid'], plan['volumes'][source]['gid'])
+                                       approved['uid'], plan['volumes'][source]['gid'], exchange_dirs=(approved['manifest_dir'],))
             if role in identities:
                 side = identities[role]
                 parser = parser_nodes[side]

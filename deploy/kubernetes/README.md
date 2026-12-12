@@ -50,6 +50,8 @@ python3 deploy/kubernetes/render.py --plan "$XONE_DEPLOYMENT_PLAN" > xone-stage1
 
 使用交换卷锁取证工具的部署可在每份现有 PVC 挂载根下预置 `manifests/` 和 `probes/` 两个兄弟目录，两者均使用批准的交换 GID、组读写遍历权限与 setgid。两个 Parser 的主、备 `manifest_directory` 分别指向 `/run/xone-bank/primary/manifests` 和 `/run/xone-bank/backup/manifests`。相应 Agave 导出器的 `XONE_BANK_SOURCE_CONFIG` 也将 `manifest_directory` 指向其挂载视图中的同一个 `manifests/`，探针计划使用同卷 `probes/`。渲染的挂载根和现有部署默认布局保持原样。已在挂载根存放原件的部署，只在获批的迁移窗口协同变更双方配置并验证保留的原件与锁 inode。
 
+同一 PVC 的三个参与方可以使用不同的绝对挂载点，但清单目录和探针目录相对卷根的路径须分别一致。核对每个辅助容器的清单和探针目录，以及 Parser 和 Agave 业务容器的清单目录。不要用其他卷覆盖这些路径或其内部文件，尤其是 `manifests/.xone-retention-locks/`。否则探针与业务进程可能在不同文件系统上加锁。
+
 使用固定到相应 Parser 或 Agave 节点、具备相同 UID/GID 与同一 PVC 挂载视图的获批辅助 Pod 运行 peer。辅助 Pod 提供 Python 和取证脚本，也可从相同节点的受控 SSH 入口运行。 [共享卷锁取证命令与计划格式](../solana/README.md#共享卷锁取证)
 
 ## 现场复核

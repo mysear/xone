@@ -62,6 +62,9 @@ class SolanaBankRwx(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
+        self.build_fixture()
+
+    def build_fixture(self, **parser_view):
         self.manifest, self.targets, self.capture = 'a' * 64, 'b' * 64, 'c' * 64
         self.start = 100_000_000_000
         self.clock = [100]
@@ -95,7 +98,7 @@ class SolanaBankRwx(unittest.TestCase):
                              preflight_window_unix_ns=between, source_transition_approval_sha256='3' * 64, exporters={})
         self.runtimes = {}
         self.add_nodes()
-        self.add_volumes()
+        self.add_volumes(parser_view)
         self.write_approval()
 
     def add_nodes(self):
@@ -128,12 +131,9 @@ class SolanaBankRwx(unittest.TestCase):
         pod['spec']['volumes'].append(dict(name=source, persistentVolumeClaim=dict(claimName=source)))
         pod['spec']['containers'][0]['volumeMounts'].append(dict(name=source, mountPath=mount_path))
 
-    def add_volumes(self):
+    def add_volumes(self, parser_view):
         peers = {}
         for index, source in enumerate(SOURCES, 1):
-            mount_path = f'/exchange/{source}'
-            mount = dict(point=mount_path, source=f'nfs:/{source}', root='/', fstype='nfs4',
-                         options='rw,nosuid', super_options='rw')
             uid, pv_uid, handle = f'pvc-{source}', f'pv-uid-{source}', f'nfs.example#/{source}#banks'
             self.kube['pvcs'].append(dict(kind='PersistentVolumeClaim', metadata=dict(namespace='test', name=source, uid=uid),
                                           spec=dict(volumeName=source, accessModes=['ReadWriteMany']), status=dict(phase='Bound')))
@@ -152,8 +152,13 @@ class SolanaBankRwx(unittest.TestCase):
             effects = {'value': b'', 'holder': None}
             for role_index, role in enumerate(ROLES):
                 node = role_index % 2
+                view = parser_view if (source, role) == ('primary', 'parser-a') else {}
+                mount_path = view.get('mount_path', f'/exchange/{source}')
+                mount = dict(point=mount_path, source=f'nfs:/{source}', root='/', fstype='nfs4',
+                             options='rw,nosuid', super_options='rw')
                 plan_actor = dict(node=f'node-{node}', zone=f'zone-{node}', boot_id=self.boots[node], uid=501,
-                                  command=['approved-peer'], manifest_dir=f'{mount_path}/manifests', probe_dir=f'{mount_path}/probes')
+                                  command=['approved-peer'], manifest_dir=mount_path + '/' + view.get('manifest', 'manifests'),
+                                  probe_dir=mount_path + '/' + view.get('probe', 'probes'))
                 self.plan['volumes'][source]['actors'][role] = plan_actor
                 report['actors'][role] = {k: v for k, v in plan_actor.items() if k != 'command'}
                 workload = (dict(pod_name=f'parser-{node}', pod_uid=f'parser-uid-{node}') if role != 'exporter'
@@ -214,6 +219,39 @@ class SolanaBankRwx(unittest.TestCase):
 
     def test_site_replays_approved_raw_topology_and_locks(self):
         self.assertEqual(self.verify()['verdict'], 'PASS')
+
+    def test_nested_mount_cannot_replace_exchange_data_or_locks(self):
+        for pod_name, path in (
+                ('parser-0', 'manifests'), ('parser-1', 'manifests/.xone-retention-locks'),
+                ('exporter-primary', 'manifests/.xone-retention-locks/00.lock'),
+                ('helper-parser-a-primary', 'probes/'), ('helper-exporter-primary', './manifests'),
+                ('parser-0', ''), ('parser-0', 'manifests-old')):
+            with self.subTest(pod=pod_name, path=path):
+                spec = next(p['spec'] for p in self.kube['pods'] if p['metadata']['name'] == pod_name)
+                mounts = spec['containers'][0]['volumeMounts']
+                spec['volumes'].append(dict(name='local', emptyDir={}))
+                mounts.append(dict(name='local', mountPath=f'/exchange/primary/{path}'))
+                try:
+                    self.write_approval()
+                    if path == 'manifests-old':
+                        self.assertEqual(self.verify()['verdict'], 'PASS')
+                    else:
+                        with self.assertRaisesRegex(ValueError, 'STAGE1_SOLANA_RWX_MOUNT_SHADOWED'):
+                            self.verify()
+                finally:
+                    spec['volumes'].pop()
+                    mounts.pop()
+
+    def test_same_directories_with_a_different_mount_point(self):
+        self.build_fixture(mount_path='/different')
+        self.assertEqual(self.verify()['verdict'], 'PASS')
+
+    def test_all_clients_must_use_same_volume_relative_directories(self):
+        for changed in (dict(manifest='private'), dict(probe='private')):
+            with self.subTest(changed=changed):
+                self.build_fixture(**changed)
+                with self.assertRaisesRegex(ValueError, 'STAGE1_SOLANA_RWX_VOLUME_DIRECTORIES'):
+                    self.verify()
 
     def test_missing_approval_or_verified_placement_inconclusive(self):
         self.assertEqual(self.verify(present=False)['verdict'], 'INCONCLUSIVE')
