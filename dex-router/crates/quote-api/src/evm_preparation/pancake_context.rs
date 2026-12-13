@@ -223,6 +223,21 @@ pub(super) async fn check(
         server.metrics.simulation_started.load(Ordering::Relaxed),
         before + 1
     );
+    // A successful replay without a proven child must invalidate the previous
+    // review for this same cached preparation, even when the swap is unchanged.
+    let review_path = path.replace("/simulate-evm", "/review-evm");
+    let body = json!({"simulationReviewHash":evidence["simulationReviewHash"]});
+    assert_eq!(
+        post(&server, &review_path, &body, true).await.0,
+        StatusCode::OK
+    );
+    let matching = configured(api, &expected, worker);
+    let (status, local) = post(&matching, path, &json!({}), true).await;
+    assert_eq!(status, StatusCode::OK, "{:?}", local["error"]);
+    assert!(local.get("simulationReviewHash").is_none());
+    let (status, rejected) = post(&server, &review_path, &body, true).await;
+    assert!(!status.is_success());
+    assert_eq!(rejected["error"], "EVM_PREPARATION_REVIEW_MISMATCH");
     let mut output = refreshed.clone();
     output["chain"] = chain;
     output["evidence"] = evidence;

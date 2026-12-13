@@ -68,6 +68,11 @@ pub(super) async fn check(
     assert_eq!(prepared["ready"], true);
     let digest = prepared["preparationHash"].as_str().unwrap();
     let path = format!("/v1/quotes/{id}/preparations/{digest}/simulate-evm");
+    let review_path = format!("/v1/quotes/{id}/preparations/{digest}/review-evm");
+    let wrong = json!({"simulationReviewHash":"a".repeat(64)});
+    let (status, rejected) = post(&server, &review_path, &wrong, true).await;
+    assert!(!status.is_success());
+    assert_eq!(rejected["error"], "EVM_PREPARATION_REVIEW_MISMATCH");
     let request = json!({"checkPancakeSourceState":true,"checkPancakeSourceHeader":true,
         "refreshPancakeSourceState":true,"refreshPancakeBlockContext":true,
         "discoverPancakeStorage":true});
@@ -155,6 +160,94 @@ pub(super) async fn check(
     pancake_revm::compare_settlement(&out, row, quote["kind"] == "EXACT_OUT");
     // A new quote may change the deadline and thus the intrinsic gas.
     check_fees(&out, row, &case["prepared"], &prepared);
+    let review_hash = hash(&json!({
+        "quoteId":id, "apiPreparationHash":digest,
+        "commitmentHash":evidence["preparedExecution"]["commitment_hash"],
+        "bundleHash":evidence["bundleHash"], "workerHash":evidence["workerHash"],
+        "sourceAccountProofs":evidence["sourceAccountProofs"]
+    }))
+    .unwrap();
+    assert_eq!(evidence["simulationReviewHash"], review_hash);
+    let body = json!({"simulationReviewHash":review_hash});
+    assert_eq!(
+        post(&server, &review_path, &body, false).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    for invalid in [
+        json!({}),
+        json!([review_hash]),
+        json!({"simulationReviewHash":"A".repeat(64)}),
+        json!({"simulationReviewHash":review_hash,"persistBinding":true}),
+    ] {
+        let (status, rejected) = post(&server, &review_path, &invalid, true).await;
+        assert!(!status.is_success());
+        assert_eq!(rejected["error"], "EVM_PREPARATION_REQUEST_INVALID");
+    }
+    let (status, rejected) = post(&server, &review_path, &wrong, true).await;
+    assert!(!status.is_success());
+    assert_eq!(rejected["error"], "EVM_PREPARATION_REVIEW_MISMATCH");
+    let mut changed = server.clone();
+    Arc::make_mut(&mut changed.config)
+        .config
+        .simulation
+        .timeout_ms += 1;
+    let (status, rejected) = post(&changed, &review_path, &body, true).await;
+    assert!(!status.is_success());
+    assert_eq!(rejected["error"], "QUOTE_EXECUTION_BINDING_MISMATCH");
+    let (status, review) = post(&server, &review_path, &body, true).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        review,
+        json!({"quoteId":id,"apiPreparationHash":digest,
+        "simulationReviewHash":review_hash,"productionReady":false,"submitted":false})
+    );
+    assert_eq!(
+        post(&server, &review_path, &body, true).await,
+        (StatusCode::OK, review.clone())
+    );
+    // Reproduce an identical preparation deterministically. A fresh HTTP
+    // capture would normally include a different observedAtMs.
+    let selected = preparation::select(&server, id).unwrap();
+    let original = selected.prepared().unwrap();
+    let replacement = Prepared::store(
+        &server,
+        original.hash.clone(),
+        original.rpc_hash.clone(),
+        (*original.input).clone(),
+    )
+    .unwrap();
+    assert!(!original.same_entry(&replacement));
+    match selected {
+        local_simulation::Selection::ExactIn(_) => {
+            server
+                .cache
+                .lock()
+                .unwrap()
+                .get_mut(id)
+                .unwrap()
+                .evm_preparation = Some(replacement);
+        }
+        local_simulation::Selection::ExactOut(_) => {
+            server
+                .exact_out_cache
+                .lock()
+                .unwrap()
+                .get_mut(id)
+                .unwrap()
+                .evm_preparation = Some(replacement);
+        }
+    }
+    let (status, rejected) = post(&server, &review_path, &body, true).await;
+    assert!(!status.is_success());
+    assert_eq!(rejected["error"], "EVM_PREPARATION_REVIEW_MISMATCH");
+    assert_eq!(
+        server.metrics.simulation_started.load(Ordering::Relaxed),
+        before + 1
+    );
+    assert_eq!(
+        (rpc.hint_reads(), rpc.child_reads(), rpc.proof_reads()),
+        (8, 2, 8)
+    );
     json!({"quote":quote, "chain":chain, "prepared":prepared,
-        "request":case["request"], "fees":case["fees"], "evidence":evidence})
+        "request":case["request"], "fees":case["fees"], "evidence":evidence,"review":review})
 }

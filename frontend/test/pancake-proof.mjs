@@ -40,6 +40,14 @@ for(const {quote,chain,request,fees,prepared,evidence,mode} of rows){
   assert.equal(await matches(plain,false,true),false);
   rejected+=2;
   const flip=s=>s.slice(0,-1)+(s.endsWith('0')?'1':'0');
+  assert.equal(await matches({...evidence,simulationReviewHash:context?undefined:'f'.repeat(64)}),false);
+  rejected++;
+  if(context){
+    for(const key of ['simulationReviewHash','bundleHash','workerHash']){
+      assert.equal(await matches({...evidence,[key]:flip(evidence[key])}),false);
+      rejected++;
+    }
+  }
   const authority=header?'RPC_OBSERVED_HEADER_STATE_ROOT':'HASH_VERIFIED_HEADER_STATE_ROOT';
   if(code){
     assert.equal(chain.pools[0].execution.pancakePreparedCodeRequired,true);

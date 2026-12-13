@@ -1,5 +1,5 @@
 import {createWalletRegistry,connectWallet,signPreparedTransaction} from './wallet.js';
-import {pancakeTrackedPageMatches, pancakeReceiptRequest, pancakeReceiptText, pancakeRegistration, pancakeRegisteredPoolsMatch, evmRegistrationRecord, observationMatches, evmRegistrationFees, evmRegistrationRequest, evmRegistrationPreview, evmRegistrationRequestSigned, evmRegistrationResult, evmTrackedPageMatches, evmReceiptText, evmReceiptStates, receiptStates as states, trackedPageMatches, trackedReceiptMatches, executionBindingMatches, executionBindingRows, headPolicy, encodeQuoteRequest, parseQuoteResponse, quoteFreshnessMatches, quoteFreshnessRows, quoteRequest, quoteStateMessage, quoteBudgetText, retryAfterSeconds, quoteVerificationMatches, quoteFeesMatch, quoteFeeRows, sharedSingleRouteRows, orderedSingleRouteRows, solanaSingleRouteRows, quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, tridentBuildAvailable, tridentBuildMatches, singleBuildAvailable, singleBuildMatches, encodeTransactionTemplate, estimateCandidatePools, poolQuoteModes, poolCombinationText, poolSnapshotPath, poolSnapshotMatches, snapshotView, snapshotHistoryGaps, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, solanaPreparationMatches, solanaPriorityText, solanaAtomicPreparationAvailable, solanaAtomicPreparationMatches, solanaAtomicSimulationAvailable, preparedSignatureRequest, preparedSignatureMatches, evmPreparationPools, evmPreparationMatches, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=pancake-code';
+import {pancakeTrackedPageMatches, pancakeReceiptRequest, pancakeReceiptText, pancakeRegistration, pancakeRegisteredPoolsMatch, evmRegistrationRecord, observationMatches, evmRegistrationFees, evmRegistrationRequest, evmRegistrationPreview, evmRegistrationRequestSigned, evmRegistrationResult, evmTrackedPageMatches, evmReceiptText, evmReceiptStates, receiptStates as states, trackedPageMatches, trackedReceiptMatches, executionBindingMatches, executionBindingRows, headPolicy, encodeQuoteRequest, parseQuoteResponse, quoteFreshnessMatches, quoteFreshnessRows, quoteRequest, quoteStateMessage, quoteBudgetText, retryAfterSeconds, quoteVerificationMatches, quoteFeesMatch, quoteFeeRows, sharedSingleRouteRows, orderedSingleRouteRows, solanaSingleRouteRows, quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, tridentBuildAvailable, tridentBuildMatches, singleBuildAvailable, singleBuildMatches, encodeTransactionTemplate, estimateCandidatePools, poolQuoteModes, poolCombinationText, poolSnapshotPath, poolSnapshotMatches, snapshotView, snapshotHistoryGaps, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, solanaPreparationMatches, solanaPriorityText, solanaAtomicPreparationAvailable, solanaAtomicPreparationMatches, solanaAtomicSimulationAvailable, preparedSignatureRequest, preparedSignatureMatches, evmPreparationPools, evmPreparationMatches, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=pancake-review';
 const $ = id => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 const state = {metadata:{chains:[]}, optionsSeq:0, quoteSeq:0, prepareSeq:0, estimating:false, estimate:null, quote:null, preparation:null, transactionTemplate:null, independent:null, independentAbort:null, timer:null, debounce:null, optionsAbort:null, quoteAbort:null, prepareAbort:null};
@@ -634,6 +634,7 @@ async function prepareTrade(reviewFees=false){
         $('preparedRegisterOption').hidden=!pancakeRegistration(q,prepared,chain());
         $('preparedWallet').hidden=$('preparedRegisterOption').hidden;
         $('preparedVerify').hidden=false;
+        preparedWalletControls();
       }
       const limits=`预计输入 ${prepared.requiredInput} · 最高扣款 ${prepared.inputLimit} 最小单位 · 授权对象 ${prepared.callerApproval.spender}`;
       $('preparation').textContent=prepared.ready?`EVM账户检查通过 · 固定块 ${prepared.snapshotRef.block.number_or_slot} · ${limits} · 最高网络费预留 ${prepared.maxNetworkFee} wei · nonce ${BigInt(prepared.transaction.nonce)} · 可下载待签名交易。链特定费用与生产资格仍待验证。`:`EVM资金条件未满足：${prepared.blockers.join(', ')}。\n${limits}。授权或余额改变后请重新准备。`;
@@ -684,12 +685,22 @@ async function prepareTrade(reviewFees=false){
 }
 $('prepareButton').addEventListener('click',()=>prepareTrade());
 let preparedPending=null,preparedWallet=null;
+function walletReviewMode(){
+  const mode=$('pancakeSourceMode').value;
+  return !$('pancakeProofOption').hidden && ['context','discovery'].includes(mode)?mode:null;
+}
 function preparedWalletControls(){
   const connected=!!preparedWallet?.account;
   $('preparedWalletConnect').disabled=!!preparedPending && !preparedWallet?.pending;
   $('preparedWalletConnect').textContent=preparedWallet?'断开 BSC 钱包':'连接 BSC 钱包';
   const trust=$('preparedWalletTrust');
-  trust.disabled=!!preparedPending || !connected || !!$('preparedHash').value || !!$('preparedWire').value;
+  const mode=walletReviewMode(),review=$('preparedWalletReview');
+  const needsSimulation=mode && !state.independent?.simulationReviewHash;
+  review.hidden=!mode;
+  review.textContent=!mode?'':needsSimulation
+    ?'当前模式要求先通过独立本地模拟，再确认钱包签名。'
+    :'签名前将通过钱包节点复核模拟所用的下一块，并向 Router 确认模拟摘要仍然有效。';
+  trust.disabled=!!preparedPending || !connected || !!needsSimulation || !!$('preparedHash').value || !!$('preparedWire').value;
   if(trust.disabled) trust.checked=false;
   $('preparedWalletSign').disabled=trust.disabled || !trust.checked;
   $('preparedWalletSign').textContent=$('preparedRegister').checked?'钱包签名、核签并登记':'钱包签名并核签';
@@ -725,7 +736,7 @@ $('preparedWalletConnect').addEventListener('click',async()=>{
     const provider=window.ethereum;
     if(!window.isSecureContext || !provider?.request || !provider.on || !provider.removeListener)
       throw new Error();
-    const {connectPancakeWallet,signPancakeTransaction}=await import('./evm-wallet.js?v=pancake-wallet');
+    const {connectPancakeWallet,signPancakeTransaction}=await import('./evm-wallet.js?v=pancake-review');
     if(preparedWallet!==wallet) return;
     const {account,chainKey}=await connectPancakeWallet(provider);
     if(preparedWallet!==wallet) return;
@@ -801,9 +812,12 @@ async function verifyPrepared(wallet){
   const trust=$(wallet?'preparedWalletTrust':'preparedTrust');
   if(!q || !p?.ready || panel.hidden || !panel.open || preparedPending || !trust.checked || trust.disabled) return;
   const connection=connectionRevision,controller=new AbortController();
+  const mode=walletReviewMode(),evidence=state.independent;
+  if(wallet && mode && !evidence?.simulationReviewHash) return;
   const current=()=>preparedPending===controller && connection===connectionRevision &&
     connection.key===connectionKey() && q===state.quote && p===state.preparation && !controller.signal.aborted &&
-    (!wallet || (panel.open && preparedWallet===wallet && window.ethereum===wallet.provider));
+    (!wallet || (panel.open && preparedWallet===wallet && window.ethereum===wallet.provider &&
+      mode===walletReviewMode() && evidence===state.independent));
   let hash=$('preparedHash').value,wire=$('preparedWire').value;
   const register=$('preparedRegister').checked;
   if(register && $('preparedRegisterOption').hidden) return;
@@ -819,8 +833,11 @@ async function verifyPrepared(wallet){
     if((wallet || register) && !registration) throw new Error();
     if(wallet){
       if(!registrationRouter()) throw new Error();
+      const simulation=mode?{mode,evidence}:null;
       const signed=await wallet.signPancakeTransaction(wallet.provider,
-        {prepared:p,quote:q,chain:chain(),fields:preparedEvmFields(),fees:evmFees()},current);
+        {prepared:p,quote:q,chain:chain(),fields:preparedEvmFields(),fees:evmFees(),simulation},current,
+        body=>request(`/v1/quotes/${encodeURIComponent(q.quoteId)}/preparations/${encodeURIComponent(p.preparationHash)}/review-evm`,
+          {isCurrent:current,signal:controller.signal,method:'POST',body:JSON.stringify(body)}));
       if(!current()) return;
       await checkPreparation(p,q);
       if(!current()) return;
@@ -847,7 +864,8 @@ async function verifyPrepared(wallet){
     status.textContent=`签名和交易模板一致 · 付款人 ${response.signer} · 交易哈希 ${hash} · ${outcome} · 未广播。`;
   }catch{
     // Never render a remote error that could echo the signed transaction.
-    if(current()) status.textContent=signing?'钱包预检或签名未完成，请检查账户、网络、授权和余额，或使用手动核签。':
+    if(current()) status.textContent=signing && mode?'钱包预检、模拟复查或签名未完成，请重新取价并核对模拟结果。':
+      signing?'钱包预检或签名未完成，请检查账户、网络、授权和余额，或使用手动核签。':
       register?'核签或登记结果未确认，请检查交易信息和日志配置，并读取跟踪首页复查。':
       '核签未通过，请核对哈希、签名账户、交易原文和报价有效期。';
   }finally{
@@ -861,10 +879,16 @@ async function verifyPrepared(wallet){
   }
 }
 
+function resetPancakeWalletReview(){
+  if(preparedWallet?.pending) disconnectPreparedWallet('模拟条件已变化，请重新连接并确认。');
+  $('preparedWalletTrust').checked=false;
+  preparedWalletControls();
+}
 $('pancakeSourceMode').addEventListener('change',()=>{
   if ($('pancakeProofOption').hidden) return;
   state.independentAbort?.abort();
   state.independent=null;
+  resetPancakeWalletReview();
   $('independentButton').disabled=false;
   $('preparation').textContent='模拟模式已变化，请重新运行独立本地模拟。';
 });
@@ -883,6 +907,7 @@ $('independentButton').addEventListener('click',async()=>{
     !controller.signal.aborted&&mode===sourceMode();
   if(Date.now()>=q.validity.expiresAtMs){invalidateExecution('交易报价已过期，请重新检查');return;}
   state.independentAbort?.abort();state.independentAbort=controller;state.independent=null;resetWalletSigning();$('independentButton').disabled=true;
+  if (!$('pancakeProofOption').hidden) resetPancakeWalletReview();
   if (!$('pancakeProofOption').hidden) $('preparation').textContent=proof?'正在核对账户和存储证明并模拟交易…':'正在模拟交易…';
   try{
     if(template){
@@ -932,6 +957,7 @@ $('independentButton').addEventListener('click',async()=>{
       validateQuoteView(q);
       if(!matches)throw new Error('独立模拟证据与当前EVM交易不一致');
       state.independent=evidence;
+      preparedWalletControls();
       if (!$('pancakeProofOption').hidden) {
         const summary=evidence.sourceAccountProofs;
         const source=header?'Router 已核对报价区块头哈希，未验证共识和最终性':'未独立验证区块头';

@@ -247,6 +247,28 @@ describes execution against `PROVIDED_LOCAL_STATE`. Its fee scope is
 `LOCAL_EVM_ONLY` and `verified` stays false. It grants no production
 qualification and does not submit a transaction.
 
+### Recheck a Pancake simulation before wallet signing
+
+Successful prepared Pancake simulations with a verified successor header
+return `simulationReviewHash`. Compute the canonical SHA-256 digest of the
+object containing `quoteId`, `apiPreparationHash`, `commitmentHash` (from
+`preparedExecution.commitment_hash`), `bundleHash`, `workerHash` and the
+entire `sourceAccountProofs` object. Compare it with the returned digest.
+
+After the wallet checks the chain and the reviewed transaction, an
+administrator can call
+`POST /v1/quotes/{id}/preparations/{hash}/review-evm` on the same Router
+with the single JSON field `simulationReviewHash`. Use the API preparation
+hash in the path. Check the echoed quote ID, preparation hash and review
+hash. Both `productionReady` and `submitted` must be false.
+
+The Router checks the current cached preparation and its most recent
+simulation. Replacing the preparation invalidates the review even if the
+new transaction bytes are identical. A subsequent successful simulation
+without a verified successor clears the review. If the check fails, obtain
+a fresh simulation before requesting a signature. This read-only check
+neither reserves chain state nor guarantees execution.
+
 ### Verify an externally signed EVM preparation
 
 For a ready Router02 or Pancake V3 preparation, an administrator can call

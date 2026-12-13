@@ -1604,6 +1604,13 @@ export async function evmPreparedEvidenceMatches(quote,preparation,evidence,unsi
   if (!checkPancakeSourceState && (checkPancakeSourceHeader||evidence.sourceAccountProofs!==undefined)) return false;
   if (!pancake) return !checkPancakeSourceState;
   try {
+    if (refreshPancakeBlockContext) {
+      if (!digestHex(evidence.simulationReviewHash) || evidence.simulationReviewHash!==await executionDigest({
+        quoteId:quote.quoteId,apiPreparationHash:preparation.preparationHash,
+        commitmentHash:result.commitment_hash,bundleHash:evidence.bundleHash,
+        workerHash:evidence.workerHash,sourceAccountProofs:evidence.sourceAccountProofs
+      })) return false;
+    } else if (evidence.simulationReviewHash!==undefined) return false;
     const pools=chain?evmPreparationPools(quote,chain):[];
     const preparedCode=evidence.sourceAccountProofs?.preparedCode;
     if (pools[0]?.execution?.pancakePreparedCodeRequired===true) {

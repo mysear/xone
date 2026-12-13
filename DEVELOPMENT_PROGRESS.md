@@ -2398,6 +2398,12 @@ Base 双池与 Avalanche 单池、双跳核签请求支持 `persistBinding`。�
 
 [统一回放](integration/artifacts/local/execution-round67.KZSvpL/firstvm275.log)从无文件配置初始化独立 Router 实例并重新报价。[四组导出](integration/artifacts/local/execution-round67.KZSvpL/firstvm275/pancake-rpc.json)每笔核验 5 份代码、8 个账户和 36 个槽，金额、代币余额与空账户模板参考一致，按新截止时间独立复算交易费用。16 项模式、授权、证明与重组异常在执行前被拒。[配置](integration/artifacts/local/execution-round67.KZSvpL/firstconfig275.log)15 项、[API](integration/artifacts/local/execution-round67.KZSvpL/firstapi275.log)223 项通过，API 默认忽略 9 项，另跑交易专项通过。[前端](integration/artifacts/local/execution-round67.KZSvpL/firstunit275.log)139 项通过，证明专项 28 组通过、拒绝 1340 项异常，[Chrome 拦截回放](integration/artifacts/local/execution-round67.KZSvpL/firstvm275-proof-browser/proof-browser.json)28 组通过。仍需配置 BSC 准备策略和节点，使用本地 Shanghai 规则，未验主网节点兼容性、共识或实际结算。
 
+### 真实兑换第六十八轮（2026-12-13）
+
+[BSC 钱包签名前复查](dex-router/crates/execution-preparation/README.md#recheck-a-pancake-simulation-before-wallet-signing)绑定报价、准备实例、执行承诺、执行程序、输入及来源证明。跨块和自动补槽模式下，[页面](frontend/README.md#使用-bsc-浏览器钱包)在签名前用钱包节点交叉核对模拟所用的后继区块，再通过管理员只读接口 `review-evm` 复查当前摘要。成功的低级别模拟或替换准备实例会清除旧摘要，切换模式或重试模拟会清除页面确认。原手动核签流程保留。
+
+[统一回放](integration/artifacts/local/execution-round68.AD9YnA/finalvm276.log)独立复算 16 组摘要、确认 12 组未提供后继证明的结果没有摘要，核对[4 份复查回执](integration/artifacts/local/execution-round68.AD9YnA/finalvm276/pancake-rpc.json)，40 项异常检查通过。[API](integration/artifacts/local/execution-round68.AD9YnA/finalapi276.log)223 项通过、9 项默认忽略，另跑交易专项通过，[准备与配额](integration/artifacts/local/execution-round68.AD9YnA/finalextra276.log)12 项、[前端](integration/artifacts/local/execution-round68.AD9YnA/firstunit276.log)139 项通过。证明专项 28 组通过并拒绝 1416 项异常。[Chrome 拦截回放](integration/artifacts/local/execution-round68.AD9YnA/finalvm276-proof-browser/proof-browser.json)28 组通过，4 组无文件场景中错误后继和错误摘要均未触发模拟钱包提示。未连接真实钱包、广播或验证主网结算。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

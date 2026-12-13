@@ -67,6 +67,7 @@
             <label id="preparedRegisterOption" class="auto-refresh" hidden><input id="preparedRegister" type="checkbox" autocomplete="off" /> 核签后登记 BSC 交易哈希和报价条款，其他管理员也能查看</label>
             <fieldset id="preparedWallet" hidden>
               <legend>浏览器钱包 · Pancake V3</legend>
+              <p id="preparedWalletReview" class="details" aria-live="polite" hidden></p>
               <button type="button" id="preparedWalletConnect" class="secondary">连接 BSC 钱包</button>
               <p id="preparedWalletStatus" class="details" aria-live="polite"></p>
               <p class="details">签名前将通过钱包节点复查余额、授权、费用和模拟收付。请核对付款人、收款人和限额。仅请求签名，不广播。</p>
@@ -219,6 +220,6 @@
       <div id="poolTable" class="pool-table"></div>
     </section>
   </main>
-  <script src="src/app.js?v=pancake-code" type="module"></script>
+  <script src="src/app.js?v=pancake-review" type="module"></script>
 </body>
 </html>

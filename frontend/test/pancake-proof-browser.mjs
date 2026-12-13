@@ -5,6 +5,7 @@ import {createRequire} from 'node:module';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {parseQuoteResponse} from '../src/model.js';
+import {pancakeWalletProvider} from './pancake-wallet-rpc.js';
 
 const {chromium}=createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE||'playwright');
 const frontend=fileURLToPath(new URL('../',import.meta.url));
@@ -19,7 +20,7 @@ for(const mode of ['proof','header','refresh','context','discovery','code','rpc'
 const browser=await chromium.launch({headless:true,channel:process.env.XONE_CHROME_CHANNEL||'chrome'});
 const errors=[],results=[];
 try{
-  for(const {chain,request,quote,prepared,evidence,mode} of cases){
+  for(const {chain,request,quote,prepared,evidence,mode,review} of cases){
     const code=mode==='code'||mode==='rpc',discovery=mode==='discovery'||code,context=mode==='context'||discovery,header=mode!=='proof',refresh=mode==='refresh'||context;
     const page=await browser.newPage({viewport:{width:390,height:844},locale:'zh-CN'});
     page.setDefaultTimeout(8000);
@@ -29,6 +30,8 @@ try{
     const target=base+'/preparations/'+prepared.preparationHash+'/simulate-evm';
     const {sourceAccountProofs:proof,...plain}=evidence;
     const calls=[];
+    const reviews=[];
+    let reviewed=review && {...review,simulationReviewHash:'0'.repeat(64)};
     let response=plain;
     const reply=(route,value)=>route.fulfill({contentType:'application/json',
       body:JSON.stringify(value,(_,v)=>typeof v==='bigint'?JSON.rawJSON(v.toString()):v)});
@@ -36,11 +39,16 @@ try{
       const req=route.request(),url=new URL(req.url()),name=url.pathname;
       if(url.origin===origin){
         if(name==='/favicon.ico')return route.fulfill({status:204});
-        if(['/', '/src/app.js','/src/model.js','/src/wallet.js','/src/keccak.js','/src/styles.css'].includes(name))
+        if(['/', '/src/app.js','/src/model.js','/src/wallet.js','/src/evm-wallet.js','/src/keccak.js','/src/styles.css'].includes(name))
           return route.fulfill({path:path.join(frontend,name==='/'?'index.html':name)});
         if(name==='/v1/quote-options') return reply(route,{chains:[chain],limits:{maxHops:1}});
         if(req.method()==='POST' && name==='/v1/quotes') return reply(route,quote);
         if(req.method()==='POST' && name===base+'/prepare-evm') return reply(route,prepared);
+        if(review && req.method()==='POST' && name===target.replace('simulate-evm','review-evm') &&
+            req.headers().authorization==='Bearer local-admin'){
+          reviews.push(req.postDataJSON());
+          return reply(route,reviewed);
+        }
         if(req.method()==='POST' && name===target && req.headers().authorization==='Bearer local-admin'){
           calls.push(req.postData()===null?null:req.postDataJSON());
           return reply(route,await response);
@@ -50,6 +58,11 @@ try{
       return route.abort();
     });
     await page.addInitScript(origin=>sessionStorage.setItem('xone-api-token:'+origin,'local-admin'),origin);
+    if(mode==='rpc'){
+      assert(review);
+      const {transaction,snapshotRef:{block},rpcObservations}=prepared;
+      await page.addInitScript(pancakeWalletProvider,{prepared:{transaction,snapshotRef:{block},rpcObservations},install:true});
+    }
     await page.goto(origin+'/?api='+encodeURIComponent(origin));
     await page.waitForFunction(()=>document.querySelector('#healthBadge').textContent==='已连接');
     await page.uncheck('#autoRefresh');
@@ -75,6 +88,12 @@ try{
       await choice.selectOption(mode);
     }
     if(context){
+      if(mode==='rpc'){
+        await page.click('#preparedVerify summary');
+        await page.click('#preparedWalletConnect');
+        await page.locator('#preparedWalletStatus').filter({hasText:request.caller}).waitFor();
+        assert(await page.isDisabled('#preparedWalletTrust'));
+      }
       const options=await choice.evaluate(s=>[...s.options].filter(o=>!o.disabled).map(o=>o.value));
       assert.deepEqual(options,discovery?['discovery']:
         chain.pools[0].execution.pancakeStorageDiscovery===true?['context','discovery']:['context']);
@@ -123,6 +142,37 @@ try{
     if(context) wanted.refreshPancakeBlockContext=true;
     if(discovery) wanted.discoverPancakeStorage=true;
     assert.deepEqual(calls,context?(canSwitch?[wanted,wanted,wanted]:[wanted,wanted]):[null,wanted,wanted,wanted]);
+    if(mode==='rpc'){
+      const c=proof.executionContext,trust=page.locator('#preparedWalletTrust');
+      const attempt=async()=>{
+        await trust.check();
+        await page.click('#preparedWalletSign');
+        // The mock records a prompt but never returns a signature.
+        await page.locator('#preparedStatus').filter({hasText:'模拟复查或签名未完成'}).waitFor();
+      };
+      const prompts=()=>page.evaluate(()=>window.ethereum.signed.length);
+      await attempt();
+      assert.equal(await prompts(),0);
+      assert.equal(reviews.length,0);
+      await page.evaluate(c=>{
+        const hex=x=>'0x'+BigInt(x).toString(16);
+        Object.assign(window.ethereum.head,{hash:c.blockHash,timestamp:hex(c.timestamp),gasLimit:hex(c.gasLimit),
+          baseFeePerGas:hex(c.baseFee),mixHash:c.prevrandao,miner:c.coinbase});
+      },c);
+      await attempt();
+      assert.equal(await prompts(),0);
+      const reviewBody={simulationReviewHash:evidence.simulationReviewHash};
+      assert.deepEqual(reviews,[reviewBody]);
+      reviewed=review;
+      await attempt();
+      assert.deepEqual(reviews,[reviewBody,reviewBody]);
+      assert.equal(await prompts(),1);
+      await trust.check();
+      response=plain;
+      await simulate();
+      await status.filter({hasText:'独立模拟失败'}).waitFor();
+      assert(await trust.isDisabled() && !await trust.isChecked());
+    }
     if(!context){
       await choice.selectOption('local');
       assert.match(await status.textContent(),/模拟模式已变化/);
@@ -131,7 +181,7 @@ try{
     await page.fill('#evmGasLimit','499999');
     assert(await choice.isHidden());
     assert.equal(await choice.inputValue(),'local');
-    results.push({kind:quote.kind,forward:request.sellToken===chain.pools[0].token0,header,refresh,context,discovery,code,fileless:mode==='rpc',requests:calls.length});
+    results.push({kind:quote.kind,forward:request.sellToken===chain.pools[0].token0,header,refresh,context,discovery,code,fileless:mode==='rpc',requests:calls.length,reviews:reviews.length});
     await page.close();
   }
   assert.deepEqual(errors,[]);

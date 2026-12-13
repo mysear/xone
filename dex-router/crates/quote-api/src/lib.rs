@@ -742,6 +742,10 @@ impl Api {
                 post(evm_preparation::simulate),
             )
             .route(
+                "/v1/quotes/{id}/preparations/{hash}/review-evm",
+                post(evm_preparation::review),
+            )
+            .route(
                 "/v1/quotes/{id}/preparations/{hash}/verify-evm",
                 post(evm_preparation::verify),
             )
@@ -3373,6 +3377,9 @@ fn publish_simulation(
             &mut current.shared_node_evidence,
             &mut current.shared_op_evidence,
         )?;
+        if let Some(prepared) = &mut current.evm_preparation {
+            prepared.record_review(&response);
+        }
     }
     if response["verification"]["success"] == true {
         api.metrics
@@ -3432,6 +3439,9 @@ fn publish_exact_out_simulation(
             &mut current.shared_node_evidence,
             &mut current.shared_op_evidence,
         )?;
+        if let Some(prepared) = &mut current.evm_preparation {
+            prepared.record_review(&response);
+        }
     }
     if response["verification"]["success"] == true {
         api.metrics

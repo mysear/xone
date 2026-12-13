@@ -11,6 +11,7 @@ mod tests;
 // Keep the RPC block commitment with the exact funding, fees and template
 // whose hash the user reviewed. Charge both to the same cache reservation.
 #[derive(serde::Serialize)]
+#[cfg_attr(test, derive(Clone))]
 struct Payload {
     input: WorkerPreparation,
     pancake_state_root: Option<String>,
@@ -56,6 +57,7 @@ fn prepared_contracts(
 pub(super) struct Prepared {
     pub hash: String,
     pub rpc_hash: String,
+    review_hash: Option<String>,
     input: Arc<Payload>,
     _budget: Arc<tokio::sync::OwnedSemaphorePermit>,
 }
@@ -102,6 +104,7 @@ impl Prepared {
         Ok(Self {
             hash,
             rpc_hash,
+            review_hash: None,
             input: Arc::new(input),
             _budget: Arc::new(permit),
         })
@@ -120,6 +123,15 @@ impl Prepared {
 
     pub(super) fn same_entry(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.input, &other.input)
+    }
+
+    // Called under the quote cache lock after both the instance and the
+    // execution evidence have passed publication checks. A less complete
+    // prepared simulation supersedes the previous review, too.
+    pub(super) fn record_review(&mut self, response: &Value) {
+        if self.input.pancake_state_root.is_some() && response.get("apiPreparationHash").is_some() {
+            self.review_hash = response["simulationReviewHash"].as_str().map(str::to_owned);
+        }
     }
 }
 fn current(api: &Api, view: &QuoteView, context: &Context) -> Result<()> {
@@ -476,6 +488,12 @@ struct VerifyRequest {
     persist_binding: bool,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ReviewRequest {
+    simulation_review_hash: String,
+}
+
 fn checked_preparation(api: &Api, id: &str, digest: &str) -> Result<local_simulation::Selection> {
     let selected = preparation::select(api, id)?;
     preparation::check_ordered_quote(api, id, &selected)?;
@@ -484,6 +502,73 @@ fn checked_preparation(api: &Api, id: &str, digest: &str) -> Result<local_simula
         return Err(err("EVM_PREPARATION_UNKNOWN_OR_REPLACED"));
     }
     Ok(selected)
+}
+
+/// Recheck the exact simulation selected for wallet review. This endpoint
+/// neither accepts a signature nor grants permission to send a transaction.
+pub(super) async fn review(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Path((id, digest)): Path<(String, String)>,
+    request: axum::extract::Request,
+) -> std::result::Result<Json<Value>, HttpError> {
+    api.admit_admin(&headers, crate::Bucket::Quote)?;
+    let _permit = api
+        .permits
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| failure(err("RATE_LIMITED")))?;
+    let settings = &api.config.config.api;
+    let deadline = Instant::now() + Duration::from_millis(settings.quote_timeout_ms);
+    let body: ReviewRequest = read_preparation_request(request, deadline, settings.max_body_bytes).await?;
+    let review = body.simulation_review_hash;
+    if review.len() != 64 || !review.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(failure(err("EVM_PREPARATION_REQUEST_INVALID")));
+    }
+    let checked = || {
+        let selected = checked_preparation(&api, &id, &digest).map_err(failure)?;
+        if selected.prepared().and_then(|p| p.review_hash.as_ref()) != Some(&review) {
+            return Err(failure(err("EVM_PREPARATION_REVIEW_MISMATCH")));
+        }
+        Ok(selected)
+    };
+    let selected = checked()?;
+    api.check_cached_state_policy(selected.view(), selected.response(), deadline)
+        .await
+        .map_err(failure)?;
+    // A policy HEAD read can outlive the quote or a concurrent re-preparation
+    // with identical bytes and a fresh cache entry.
+    let latest = checked()?;
+    if !matches!((selected.prepared(), latest.prepared()), (Some(a), Some(b)) if a.same_entry(b)) {
+        return Err(failure(err("EVM_PREPARATION_UNKNOWN_OR_REPLACED")));
+    }
+    if Instant::now() >= deadline {
+        return Err(failure(err("BUDGET_EXHAUSTED")));
+    }
+    Ok(Json(json!({
+        "quoteId":id, "apiPreparationHash":digest, "simulationReviewHash":review,
+        "productionReady":false, "submitted":false
+    })))
+}
+
+async fn read_preparation_request<T: serde::de::DeserializeOwned>(
+    request: axum::extract::Request,
+    deadline: Instant,
+    max_body_bytes: usize,
+) -> std::result::Result<T, HttpError> {
+    let invalid = || failure(err("EVM_PREPARATION_REQUEST_INVALID"));
+    let body = tokio::time::timeout_at(
+        deadline.into(),
+        axum::body::to_bytes(request.into_body(), max_body_bytes),
+    )
+    .await
+    .map_err(|_| failure(err("BUDGET_EXHAUSTED")))?
+    .map_err(|_| invalid())?;
+    // Serde otherwise accepts positional arrays for named structs.
+    if body.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+        return Err(invalid());
+    }
+    serde_json::from_slice(&body).map_err(|_| invalid())
 }
 
 /// Authenticate the external signature against the exact cached wire. Neither
@@ -502,19 +587,7 @@ pub(super) async fn verify(
         .map_err(|_| failure(err("RATE_LIMITED")))?;
     let settings = &api.config.config.api;
     let deadline = Instant::now() + Duration::from_millis(settings.quote_timeout_ms);
-    let invalid = || failure(err("EVM_PREPARATION_REQUEST_INVALID"));
-    let body = tokio::time::timeout_at(
-        deadline.into(),
-        axum::body::to_bytes(request.into_body(), settings.max_body_bytes),
-    )
-    .await
-    .map_err(|_| failure(err("BUDGET_EXHAUSTED")))?
-    .map_err(|_| invalid())?;
-    // Serde otherwise accepts positional arrays for named structs.
-    if body.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
-        return Err(invalid());
-    }
-    let request: VerifyRequest = serde_json::from_slice(&body).map_err(|_| invalid())?;
+    let request: VerifyRequest = read_preparation_request(request, deadline, settings.max_body_bytes).await?;
     let selected = checked_preparation(&api, &id, &digest).map_err(failure)?;
     let prepared = selected
         .prepared()
@@ -528,6 +601,7 @@ pub(super) async fn verify(
     )
     .map_err(failure)?;
     let registration = if request.persist_binding {
+        let invalid = || failure(err("EVM_PREPARATION_REQUEST_INVALID"));
         if prepared.input.pancake_state_root.is_none() {
             return Err(invalid());
         }
@@ -906,6 +980,14 @@ pub(super) async fn simulate(
     response["apiPreparationHash"] = prepared.hash.into();
     response["rpcPreparationHash"] = prepared.rpc_hash.into();
     if let Some(proofs) = proofs {
+        if options.refresh_pancake_block_context && proofs["executionContext"].is_object() {
+            response["simulationReviewHash"] = hash(&json!({
+                "quoteId":id, "apiPreparationHash":response["apiPreparationHash"],
+                "commitmentHash":response["preparedExecution"]["commitment_hash"],
+                "bundleHash":response["bundleHash"], "workerHash":response["workerHash"],
+                "sourceAccountProofs":proofs,
+            })).map_err(failure)?.into();
+        }
         response["sourceAccountProofs"] = proofs;
     }
     match cached {

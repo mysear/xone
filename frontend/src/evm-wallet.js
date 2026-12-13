@@ -1,5 +1,5 @@
 import {evmRegistrationPreview,evmRegistrationRequestSigned,evmPreparationMatches,
-  evmPreparationPools,preparedSignatureRequest} from './model.js?v=pancake-registration';
+  evmPreparationPools,evmPreparedEvidenceMatches,preparedSignatureRequest} from './model.js?v=pancake-review';
 import {keccak256} from './keccak.js';
 
 async function request(provider,method,params=[]){
@@ -188,7 +188,7 @@ async function checkPancakePool(pinned,from,pool){
 
 // The Router preparation binds the quote block. Use the wallet's canonical
 // tip for spendability and the swap result, then re-read both heights.
-async function pancakePreflight(provider,prepared,quote,pool,expiresAtMs,checkCurrent){
+async function pancakePreflight(provider,prepared,quote,pool,expiresAtMs,checkCurrent,context){
   const tx=prepared.transaction,snapshot=quote.snapshotRef.block;
   const {executor,tokenCodeSha256,pancakePoolCodeSha256}=pool.execution.evmRouter;
   const height=BigInt(snapshot.number_or_slot);
@@ -204,6 +204,19 @@ async function pancakePreflight(provider,prepared,quote,pool,expiresAtMs,checkCu
   checkCurrent();
   checkAnchor(origin,anchor);
   const number=rpcInteger(head?.number),time=rpcInteger(head.timestamp);
+  function checkChild(child){
+    verify(rpcInteger(child?.number)===height+1n && child.hash===context.blockHash &&
+      child.parentHash===anchor.hash && child.miner===context.coinbase && child.mixHash===context.prevrandao &&
+      rpcInteger(child.timestamp)===BigInt(context.timestamp) && rpcInteger(child.gasLimit)===BigInt(context.gasLimit) &&
+      rpcInteger(child.baseFeePerGas,256)===BigInt(context.baseFee));
+  }
+  if(context){
+    verify(number>=height+1n && time>=BigInt(context.timestamp));
+    checkChild(await block(quantity(height+1n)));
+    if(number===height+1n) checkChild(head);
+    if(number===height+2n) verify(head.parentHash===context.blockHash);
+    checkCurrent();
+  }
   verify([head.hash,head.parentHash,head.stateRoot].every(v=>typeof v==='string' && /^0x[0-9a-f]{64}$/.test(v) && BigInt(v)!==0n) &&
     head.hash!==head.parentHash && (number!==height || headerFields.every(k=>head[k]===reference[k])) &&
     head.hash!==genesis.hash && number>=height && (number===height)===(head.hash===anchor.hash) &&
@@ -238,13 +251,17 @@ async function pancakePreflight(provider,prepared,quote,pool,expiresAtMs,checkCu
   ]);
   checkCurrent();
   checkAnchor(originAgain,anchorAgain);
+  if(context){
+    checkChild(number===height+1n?canonical:await block(quantity(height+1n)));
+    checkCurrent();
+  }
   verify([...headerFields,'gasLimit']
     .every(k=>canonical?.[k]===head[k]) && rpcInteger(pendingAgain)===BigInt(tx.nonce));
   return {blockHash:head.hash,blockNumber:String(number)};
 }
 
-export async function signPancakeTransaction(provider,build,current){
-  const {prepared,quote,fields,chain,fees}=structuredClone(build);
+export async function signPancakeTransaction(provider,build,current,reviewSimulation){
+  const {prepared,quote,fields,chain,fees,simulation}=structuredClone(build);
   const expiresAtMs=Math.floor(quote.validity.expiresAtMs/1000)*1000;
   const tx=prepared.transaction;
   let timedOut=false,timer;
@@ -265,9 +282,23 @@ export async function signPancakeTransaction(provider,build,current){
       await evmPreparationMatches(prepared,quote,fields,chain,fees));
     const pools=evmPreparationPools(quote,chain);
     verify(pools.length===1 && pools[0].protocol==='pancake-v3');
+    if(simulation){
+      verify(typeof reviewSimulation==='function' && ['context','discovery'].includes(simulation.mode));
+      verify(await evmPreparedEvidenceMatches(quote,prepared,simulation.evidence,
+        await runtimeDigest(prepared.unsignedTransaction),true,true,true,true,simulation.mode==='discovery',chain));
+      checkCurrent();
+    }
     await checkWallet();
-    const block=await pancakePreflight(provider,prepared,quote,pools[0],expiresAtMs,checkCurrent);
+    const block=await pancakePreflight(provider,prepared,quote,pools[0],expiresAtMs,checkCurrent,
+      simulation?.evidence.sourceAccountProofs.executionContext);
     await checkWallet();
+    if(simulation){
+      const {simulationReviewHash}=simulation.evidence;
+      const response=await reviewSimulation({simulationReviewHash});
+      checkCurrent();
+      verify(response?.quoteId===quote.quoteId && response.apiPreparationHash===prepared.preparationHash &&
+        response.simulationReviewHash===simulationReviewHash && response.productionReady===false && response.submitted===false);
+    }
     return block;
   }
   // Signing can take longer than state reads. Bound both by the calldata
