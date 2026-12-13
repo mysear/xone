@@ -172,6 +172,26 @@ Base 和 Optimism 另需配置费用预言机的代码摘要。节点检查使�
 
 复验依赖[本地 Jovian 合约归档](#base-双池整单执行回放)，使用受控的 L1Block 参数。预言机代码摘要只覆盖预部署地址的运行码。若部署使用代理，还需独立核实代理背后的实现与参数来源。报告中的预留金额仅适用于指定快照。签名、费率和收录区块变化都可能影响实际费用。隔离链回执只扣除本地执行费，未验证主网最终扣费。
 
+#### 临时钱包签名与隔离链结算
+
+沿用上述两个工具、网格和固定回放目录。运行以下命令时无需提供钱包或密钥。
+
+```sh
+(cd dex-router &&
+  cargo build --locked -p xone-execution-plan --example direct_v2 &&
+  cargo build --locked -p xone-execution-preparation --example direct_v2_prepare &&
+  cargo build --locked -p xone-simulation --example direct_v2_signed) &&
+node integration/tools/acceptance/direct_v2.cjs \
+  "$PWD/dex-router/target/debug/examples/direct_v2" \
+  "$out/fixed_enriched_plan_grid.json" "$XONE_GRID_REPORTS" "$out/direct-v2-signed.json" \
+  "$PWD/dex-router/target/debug/examples/direct_v2_prepare" \
+  "$PWD/dex-router/target/debug/examples/direct_v2_signed"
+```
+
+测试程序在内存中创建临时钱包。两个 Rust 回放工具先分别检查原计划，再用临时付款地址重新构建计划和交易绑定。要求原收款人、输入与输出数量、调用数据和池状态保持一致，付款人变化后计划摘要和绑定摘要必须更新。
+
+签名核验工具通过标准输入接收本次准备记录和已签交易，核对签名人、交易哈希和完整 Type 2 签名载荷。隔离链使用原始签名字节执行。Base 与 Optimism 的费用复算使用受控 Jovian 参数，按已签字节计算 L1 数据费，和未签名阶段的预留值分开记录。该测试不能证明公网已收录交易或已收取这些费用。
+
 ### 八链固定单池金额与计划复验
 
 保留上文 EVM 网格目录为 `evm`，将 Solana 分槽归档使用 `--quote-only --bound-grid` 生成的目录设为 `bound`。两者须采用同一搜索策略版本。沿用前文的 Python 3.11、VM 依赖、固定账户目录与归档路径，从仓库根目录运行。

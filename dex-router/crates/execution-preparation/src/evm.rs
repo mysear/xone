@@ -163,16 +163,24 @@ pub fn intrinsic_gas_lower_bound(data: &str) -> Result<u64> {
             .sum::<u64>())
 }
 
-pub(crate) fn unsigned(tx: &Eip1559Transaction) -> Result<String> {
+/// Encode the exact signing payload; fee policy and payer authorization
+/// are checked separately by the preparation and signature verifiers.
+pub fn unsigned(tx: &Eip1559Transaction) -> Result<String> {
+    if tx.data.len() > 2 + 2 * 128 * 1024 {
+        return Err(err("PREPARATION_EVM_DATA_LIMIT"));
+    }
+    if [&tx.max_fee_per_gas, &tx.max_priority_fee_per_gas, &tx.value]
+        .iter()
+        .any(|amount| amount.0.bits() > 256)
+    {
+        return Err(err("AMOUNT_OVERFLOW"));
+    }
     let data = hex::decode(
         tx.data
             .strip_prefix("0x")
             .ok_or_else(|| err("PREPARATION_EVM_DATA"))?,
     )
     .map_err(|_| err("PREPARATION_EVM_DATA"))?;
-    if data.len() > 128 * 1024 {
-        return Err(err("PREPARATION_EVM_DATA_LIMIT"));
-    }
     let mut fields = Vec::new();
     for item in [
         &word(tx.chain_id),

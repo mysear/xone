@@ -1,5 +1,8 @@
 //! Replay one archived plan against a loopback-only, read-only RPC fixture.
 //! Executor and code pins come from stdin, never from the quote or the RPC.
+#[path = "../../execution-plan/examples/direct_v2/replay.rs"]
+mod replay;
+
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{env, fs, io};
@@ -104,15 +107,17 @@ fn cell(grid: &Value, index: usize) -> Result<(SplitPlan, Snapshot), &'static st
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), &'static str> {
     let args: Vec<_> = env::args().collect();
-    let [_, grid, index, url] = args.as_slice() else {
+    let [_, grid, index, url, extra @ ..] = args.as_slice() else {
         return Err("expected grid.json index loopback_url and stdin {config,fees}");
     };
+    let caller = replay::replay_caller(extra)?;
     let input: Input =
         serde_json::from_reader(io::stdin().lock()).map_err(|_| "INVALID_REPLAY_INPUT")?;
     let config = replay_config(input.config, url)?;
     let grid: Value = serde_json::from_slice(&fs::read(grid).map_err(|_| "REPLAY_GRID_READ")?)
         .map_err(|_| "INVALID_REPLAY_GRID")?;
-    let (plan, snapshot) = cell(&grid, index.parse().map_err(|_| "INVALID_REPLAY_INDEX")?)?;
+    let index = index.parse().map_err(|_| "INVALID_REPLAY_INDEX")?;
+    let (plan, snapshot) = cell(&grid, index)?;
     let now_ms = snapshot.reference.block.timestamp_ms;
     let mut report = json!({
         "scope":"HISTORICAL_DIRECT_V2_LOOPBACK",
@@ -120,6 +125,19 @@ async fn main() -> Result<(), &'static str> {
         "op_fee_estimate_only":matches!(snapshot.reference.block.chain_key.as_str(), "evm:10" | "evm:8453"),
         "op_l1_fee_verified":false, "signed":false, "submitted":false
     });
+    let plan = if let Some(caller) = caller {
+        let (rebuilt, _, archived) = replay::replan(
+            &plan,
+            &snapshot,
+            &config.executor,
+            &grid["rows"][index]["response"],
+            caller,
+        )?;
+        report["original_plan_hash"] = archived.plan_hash.into();
+        rebuilt
+    } else {
+        plan
+    };
     let result = prepare_replay(&config, &plan, &snapshot.pools, input.fees, now_ms).await;
     report["ok"] = result.is_ok().into();
     match result {

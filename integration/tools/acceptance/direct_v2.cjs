@@ -10,6 +10,7 @@ const {createHash} = require('node:crypto');
 const {execFileSync} = require('node:child_process');
 const {archiveSha256, candidate, compile, prestate} = require('./grid_v2.cjs');
 const {prepareSwap} = require('./direct_v2_rpc.cjs');
+const {submitSigned} = require('./direct_v2_signed.cjs');
 const {installOracle} = require('./base_fee_oracle.cjs');
 const root = path.resolve(__dirname, '../../..');
 const runtime = require('node:module').createRequire(path.join(root, 'integration/.runtime/stable-reference/package.json'));
@@ -46,7 +47,8 @@ contract DirectLedger {
 
 async function execute(contracts, d, p, reference, row, binding, prepare) {
   const {transaction: tx, recipient, deadline, index} = binding;
-  const {caller: from, sellToken: sell, buyToken: buy} = row.request;
+  const {caller, sellToken: sell, buyToken: buy} = row.request;
+  const from = prepare?.wallet?.address.toLowerCase() ?? caller;
   const {pool_id: pool} = p;
   const {zero, exactIn, dx, dy} = candidate(row, p, reference);
   const budget = exactIn ? dx : BigInt(row.request.maxSellAmount);
@@ -67,7 +69,12 @@ async function execute(contracts, d, p, reference, row, binding, prepare) {
   assert.equal(tx.value, '0');
   assert.equal(recipient, row.request.recipient);
   assert.equal(tx.data, encode(dx, dy, deadline));
-  assert.equal(binding.plan_hash, row.response.planHash);
+  if (prepare?.wallet) {
+    assert.notEqual(from, caller);
+    assert.equal(binding.original_plan_hash, row.response.planHash);
+    assert.notEqual(binding.original_plan_hash, binding.plan_hash);
+    assert.notEqual(binding.original_binding_hash, binding.binding_hash);
+  } else assert.equal(binding.plan_hash, row.response.planHash);
   assert(BigInt(deadline) >= BigInt(d.block.timestamp));
   const provider = ganache.provider({
     chain: {chainId: Number(d.chain_id), hardfork: 'shanghai', time: new Date(Number(BigInt(d.block.timestamp)) * 1000)},
@@ -88,8 +95,16 @@ async function execute(contracts, d, p, reference, row, binding, prepare) {
     const result = await rpc('eth_call', {to, data: abi.encodeFunctionData(name, args)}, 'latest');
     return abi.decodeFunctionResult(name, result);
   }
+  let signed;
   async function send(to, data, success = true, prepared) {
-    const hash = await rpc('eth_sendTransaction', prepared ?? {from, to, data, gas: '0x1e8480'});
+    let hash;
+    if (prepared && prepare.wallet) {
+      assert(success && !signed);
+      signed = await submitSigned(prepare, rpc, reference.block);
+      hash = signed.transaction_hash;
+    } else {
+      hash = await rpc('eth_sendTransaction', prepared ?? {from, to, data, gas: '0x1e8480'});
+    }
     const receipt = await rpc('eth_getTransactionReceipt', hash);
     assert.equal(receipt.transactionHash, hash);
     assert.equal(receipt.status, success ? '0x1' : '0x0', 'unexpected status for ' + data.slice(0, 10));
@@ -167,6 +182,7 @@ async function execute(contracts, d, p, reference, row, binding, prepare) {
     await write(sell, 'seed', from, budget);
     assert.equal(await balance(sell, from), budget);
     const preflight = approved => prepareSwap({...prepare, rpc, p, binding, reference, approved, dx, oracle,
+      capture: prepare.wallet ? value => { prepare.captured = value; } : undefined,
       tokenHash: digest('0x' + contracts.DirectLedger.evm.deployedBytecode.object)});
     const unapproved = prepare ? await preflight(false) : undefined;
     await settle('NO_ALLOWANCE', tx.data, false);
@@ -176,7 +192,9 @@ async function execute(contracts, d, p, reference, row, binding, prepare) {
     await settle('POOL_BOUNDARY', exactIn ? encode(dx, dy + 1n, deadline) : encode(dx - 1n, dy, deadline), false);
     const ready = prepare ? await preflight(true) : undefined;
     await settle('BOUND_SWAP', tx.data, true, ready?.transaction);
+    if (signed) assert.equal(signed.settled.execution_fee, String(attempts.at(-1).fee_wei));
     return {index, kind: row.request.kind, zero_for_one: zero, plan_hash: binding.plan_hash,
+      signed, original_plan_hash: binding.original_plan_hash, original_binding_hash: binding.original_binding_hash,
       preflight: prepare ? {unapproved, ...ready} : undefined,
       binding_hash: binding.binding_hash, calldata_sha256: digest(tx.data), amount_in: dx, amount_out: dy,
       input_budget: budget, unused_input_budget: unused, remaining_allowance: attempts.at(-1).after.allowance, attempts};
@@ -185,12 +203,14 @@ async function execute(contracts, d, p, reference, row, binding, prepare) {
   }
 }
 
-async function main([example, input, directory, output, binary]) {
+async function main([example, input, directory, output, binary, verifier]) {
   const source = fs.readFileSync(path.join(root, 'dex-router/evm/DirectV2Swap.sol'), 'utf8');
   const contracts = compile(source + ledger);
   const executorHash = digest('0x' + contracts.DirectV2Swap.evm.deployedBytecode.object);
   const raw = fs.readFileSync(input), grid = JSON.parse(raw);
-  const bindings = JSON.parse(execFileSync(example, [input, directory, executor, executorHash], {encoding: 'utf8'}));
+  const wallet = verifier ? ethers.Wallet.createRandom() : undefined;
+  const override = wallet ? ['--replay-caller', wallet.address.toLowerCase()] : [];
+  const bindings = JSON.parse(execFileSync(example, [input, directory, executor, executorHash, ...override], {encoding: 'utf8'}));
   assert.equal(bindings.length, 12);
   assert.equal(new Set(bindings.map(b => b.index)).size, 12);
   const pools = [];
@@ -206,7 +226,7 @@ async function main([example, input, directory, output, binary]) {
     const poolId = archived[0].pool_id;
     const account = d.deployments.find(a => a.address.toLowerCase() === poolId);
     assert(account && account.code !== '0x');
-    const prepare = binary ? {binary, input, executor, executorHash,
+    const prepare = binary ? {binary, input, executor, executorHash, wallet, verifier,
       poolCodes: {[poolId]: digest(account.code)}} : null;
     const derived = grid.derived_snapshots.filter(item => item.archive_id === id);
     assert.equal(derived.length, 1);
@@ -225,7 +245,7 @@ async function main([example, input, directory, output, binary]) {
       const row = grid.rows[binding.index];
       if (row.archive_id !== id) continue;
       assert.equal(row.derived_snapshot, true);
-      rows.push(await execute(contracts, d, p, snapshot.reference, row, binding, prepare));
+      rows.push(await execute(contracts, d, p, snapshot.reference, row, binding, prepare && {...prepare}));
     }
     assert.equal(rows.length, 4, id);
     assert.equal(new Set(rows.map(r => r.kind + '/' + r.zero_for_one)).size, 4, id);
@@ -233,6 +253,8 @@ async function main([example, input, directory, output, binary]) {
       block_hash: d.expected_block_hash, pool: p.pool_id, code_sha256: (p.stable ?? p.v2).code_sha256, rows});
   }
   const result = {scope: 'ISOLATED_GANACHE_ORIGINAL_PAIRS_MODEL_ERC20', public_submission: false,
+    signing: verifier ? {verifier_sha256: sha(fs.readFileSync(verifier)), temporary_caller: wallet.address.toLowerCase(),
+      synthetic_jovian_deposit: true, raw_transaction_destination: 'IN_PROCESS_GANACHE_ONLY'} : undefined,
     preparation: binary ? {binary_sha256: sha(fs.readFileSync(binary)), synthetic_block_mapping: true,
       synthetic_genesis: true, op_fee_model: 'JOVIAN_IMPLEMENTATIONS_CONTROLLED_L1BLOCK',
       op_receipt_fees_verified: false, production_verified: false} : undefined,

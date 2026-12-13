@@ -322,7 +322,7 @@ pub(crate) fn authenticated_lfj_call(
         .map_err(|_| err("LFJ_SINGLE_SIGNED_MISMATCH"))
 }
 
-fn canonical(value: &str, max: usize) -> Option<Vec<u8>> {
+pub(crate) fn canonical(value: &str, max: usize) -> Option<Vec<u8>> {
     let body = value.strip_prefix("0x")?;
     if body.len() > max * 2 || body.bytes().any(|b| b.is_ascii_uppercase()) {
         return None;

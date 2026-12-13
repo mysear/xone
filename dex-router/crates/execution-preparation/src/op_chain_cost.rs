@@ -245,6 +245,18 @@ pub struct PayerCost {
 }
 
 impl ChainCost {
+    pub fn l1_data_fee(&self) -> &Amount {
+        &self.l1_data_fee
+    }
+
+    pub fn operator_fee(&self) -> &Amount {
+        &self.operator_fee
+    }
+
+    pub fn gross_charge(&self) -> &Amount {
+        &self.gross_charge
+    }
+
     pub fn maximum_funding(&self) -> &Amount {
         &self.maximum_funding
     }

@@ -2580,6 +2580,13 @@ Base 和 Optimism 的 DirectV2 交易准备把 L1 数据费预留及运营商费
 - [三链回放](integration/artifacts/local/execution-round93.bliZQM/f93vm/direct-v2.json)复核 8 笔 Base/OP 费用和 4 笔 BSC 交易。12 笔成交、36 次回滚、168 次拒绝、44 次非就绪通过。[交易准备](integration/artifacts/local/execution-round93.bliZQM/f93prep.log) 75 项通过、12 项忽略，[Base 双池回归](integration/artifacts/local/execution-round93.bliZQM/f93base.log) 2 项通过。
 - [费用复验](integration/README.md#复验签名前的节点检查)采用归档 Jovian 运行码及受控 L1Block 参数。预部署地址代码校验不证明代理实现与参数来源，主网实际扣费、签名后复算与结算仍待验证。
 
+### 真实兑换第九十四轮（2026-12-14）
+
+DirectV2Swap 增加签名后模板核验、提交前和成交后费用复算。两个回放工具分别核验原网格，再为内存临时钱包重建计划，保持金额、收款人、池状态和调用数据一致。核对付款人、签名、交易哈希、完整 Type 2 载荷及期限。Base 和 Optimism 按已签字节计算 L1 数据费，并按 Gas 上限和实际用量分别计算运营商费用。
+
+- [签名回放](integration/artifacts/local/execution-round94.ZkHfk7/g94signed/direct-v2.json)三链双向 ExactIn、ExactOut 共 12 组隔离链提交和成交，9 个不同交易哈希。三对用例在重置后的 VM 中产生相同的固定收支、调用和 nonce。104 次签名及费用等异常拒绝。原始网格和[原付款人预检回放](integration/artifacts/local/execution-round94.ZkHfk7/g94vm/direct-v2.json)通过。执行计划、交易准备和仿真相关 Rust 测试 115 项通过、30 项忽略。
+- [复验方法](integration/README.md#临时钱包签名与隔离链结算)。签名核验限提交前及成功回执。既有 36 次回滚仍用隔离账户发起。OP 存款和费用参数为受控输入，实际收录、已签交易回滚核账和公网结算待验。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

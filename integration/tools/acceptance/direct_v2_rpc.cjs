@@ -46,7 +46,7 @@ async function opEstimate(oracle, rpc, block, wire) {
     oracle_code_sha256: oracle.code_sha256}};
 }
 
-async function prepareSwap({binary, input, executor, executorHash, poolCodes, rpc, p, binding, reference, approved, dx, tokenHash, oracle}) {
+async function prepareSwap({binary, input, executor, executorHash, poolCodes, rpc, p, binding, reference, approved, dx, tokenHash, oracle, capture}) {
   const {transaction: tx, index} = binding;
   const genesis = await rpc('eth_getBlockByNumber', '0x0', false);
   const pinned = await rpc('eth_getBlockByNumber', 'latest', false);
@@ -189,7 +189,8 @@ async function prepareSwap({binary, input, executor, executorHash, poolCodes, rp
     oracleControls = new Set();
     const budget = op ? op.total - (test === 'opBudget' ? 1n : 0n) : BigInt(fees.max_network_fee);
     const request = {...fees, max_network_fee: String(budget)};
-    const run = promisify(execFile)(binary, [input, String(index), url], {timeout: 20000});
+    const override = capture ? ['--replay-caller', tx.from] : [];
+    const run = promisify(execFile)(binary, [input, String(index), url, ...override], {timeout: 20000});
     run.child.stdin.end(JSON.stringify({config: permissions, fees: request}));
     const {stdout} = await run;
     if (unexpected) throw unexpected;
@@ -206,6 +207,7 @@ async function prepareSwap({binary, input, executor, executorHash, poolCodes, rp
     }
     assert.equal(report.ok, true, test + ': ' + report.error);
     const {result, observations} = report.preparation;
+    if (capture) assert.equal(report.original_plan_hash, binding.original_plan_hash);
     assert.equal(result.binding_hash, binding.binding_hash);
     assert.equal(result.plan_hash, binding.plan_hash);
     assert.equal(result.required_input, String(dx));
@@ -242,6 +244,7 @@ async function prepareSwap({binary, input, executor, executorHash, poolCodes, rp
     const {gasLimit, ...rest} = unsigned;
     assert.deepEqual(result.rpc_transaction, {...rest, type: '0x2', chainId: quantity(chainId), gas: gasLimit,
       from: tx.from, value: '0x0'});
+    if (capture && test === 'valid') capture({preparation: report.preparation, unsigned});
     return {transaction: result.rpc_transaction, preparation_hash: result.preparation_hash,
       pinned_vm_block: pinned.hash, reads: counts, simulations, op_fees: result.op_fees};
   }

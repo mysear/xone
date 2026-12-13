@@ -1,4 +1,7 @@
 //! Export the committed grid plans to the offline DirectV2Swap VM driver.
+#[path = "direct_v2/replay.rs"]
+mod replay;
+
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, env, error::Error, fs, path::Path};
@@ -16,11 +19,16 @@ const IDS: [&str; 3] = [
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = env::args().collect();
-    let [_, grid, reports, target, code_sha256] = args.as_slice() else {
+    let [_, grid, reports, target, code_sha256, extra @ ..] = args.as_slice() else {
         return Err("expected grid.json reports_dir executor executor_code_sha256".into());
     };
+    let caller = replay::replay_caller(extra)?;
     let grid: Value = serde_json::from_slice(&fs::read(grid)?)?;
-    if grid["source"] != "LOCAL_ENRICHED_EVM_PLAN_REPLAY" || grid["errors"] != json!([]) {
+    if grid["source"] != "LOCAL_ENRICHED_EVM_PLAN_REPLAY"
+        || grid["errors"] != json!([])
+        || grid["offline"] != true
+        || grid["production"] != false
+    {
         return Err("expected a complete local enriched grid".into());
     }
     let snapshots = grid["derived_snapshots"]
@@ -84,12 +92,20 @@ fn main() -> Result<(), Box<dyn Error>> {
             target: target.clone(),
             code_sha256: code_sha256.clone(),
         };
-        let bound = bind(
-            &plan,
-            &snapshot.pools,
-            &executor,
-            snapshot.reference.block.timestamp_ms,
-        )?;
+        let (bound, archived) = if let Some(caller) = caller {
+            let (_, bound, archived) = replay::replan(&plan, &snapshot, &executor, q, caller)?;
+            (bound, Some(archived))
+        } else {
+            (
+                bind(
+                    &plan,
+                    &snapshot.pools,
+                    &executor,
+                    snapshot.reference.block.timestamp_ms,
+                )?,
+                None,
+            )
+        };
         if q["consumedIn"] != bound.amount_in.to_string()
             || q["grossBuyAmount"] != bound.amount_out.to_string()
             || !cells.insert((
@@ -100,11 +116,16 @@ fn main() -> Result<(), Box<dyn Error>> {
         {
             return Err("amount mismatch or duplicate cell".into());
         }
-        results.push(json!({
+        let mut result = json!({
             "index":index, "transaction":bound.transaction, "recipient":ctx.recipient,
             "deadline":((ctx.deadline_ms - 1)/1000).to_string(), "plan_hash":bound.plan_hash,
             "binding_hash":bound.binding_hash, "pool_state_hash":bound.pool_state_hash,
-        }));
+        });
+        if let Some(archived) = archived {
+            result["original_plan_hash"] = archived.plan_hash.into();
+            result["original_binding_hash"] = archived.binding_hash.into();
+        }
+        results.push(result);
     }
     if cells.len() != 12 {
         return Err("expected both directions and quote kinds on all three chains".into());
