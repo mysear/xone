@@ -106,16 +106,26 @@ api:
 
 同一池同时支持原路由器与 DirectV2 时，默认使用原路由器。勾选「使用 DirectV2 单池执行器」后重新准备交易。仅支持 DirectV2 的池无需勾选。变更费用、账户或执行器后，需重新准备。
 
-ExactOut 的实际支出决定所需余额和授权。未用预算留在付款人账户。Base 和 Optimism 的费用预留包含执行费上限、L1 数据费上限和运营商费用，L1 估算值不再重复计入。页面复算预留总额，预言机读数来自节点。下载前核对收款人、执行器、授权对象和金额。下载的 JSON 是待签名交易，页面不会通过此流程请求签名或广播。固定块预检不能证明交易最终成交。
+ExactOut 的实际支出决定所需余额和授权。未用预算留在付款人账户。Base 和 Optimism 的费用预留包含执行费上限、L1 数据费上限和运营商费用，L1 估算值不再重复计入。页面复算预留总额，预言机读数来自节点。下载前核对收款人、执行器、授权对象和金额。下载待签名 JSON 无需连接钱包。固定块预检不能证明交易最终成交。
+
+#### 可选的钱包复查与仅签名
+
+1. 准备通过后，点击「用钱包节点复查 DirectV2」。钱包节点会收到付款人、收款人和交易调用数据。页面核对链与区块、合约运行码、资金、授权和费用，并调用 `eth_call`。这一步无需签名。
+2. 核对交易条款后，勾选确认框，点击「钱包仅签名并下载」。钱包必须支持 `eth_signTransaction`，付款账户必须匹配。页面会在签名前后复查状态，在本地核对签名字节和签名人。钱包拒绝或不支持时流程停止，不会改用发送交易的接口。
+3. 下载的已签名原文可被持有人广播。请妥善保管，不要贴入聊天、日志或问题报告。取消页面操作不能撤回钱包已经生成的签名。页面不上传签名，也不广播交易。
 
 从仓库根目录复验前端与 Rust 接口的一致性。需要本机 Chrome 和 Playwright；如果 Playwright 未安装在默认模块路径，请设置 `PLAYWRIGHT_MODULE` 指向模块目录。
 
 ```sh
 export XONE_DIRECT_V2_FIXTURE_DIR="$(mktemp -d "$PWD/integration/artifacts/local/direct-v2-ui.XXXXXX")"
+export XONE_DIRECT_V2_TEST_CALLER=0x7e1798b1c51220c458bd32fe70dec467716d74fb
 (cd dex-router && RUST_MIN_STACK=16777216 cargo test --locked -p xone-quote-api --lib direct_v2_preparation) &&
-node --test frontend/test/direct-v2-preparation.test.js &&
-node frontend/test/direct-v2-preparation-browser.mjs
+node --test frontend/test/direct-v2-*.test.js &&
+node frontend/test/direct-v2-preparation-browser.mjs &&
+node frontend/test/direct-v2-wallet-browser.mjs
 ```
+
+这里的地址仅供本地模拟钱包测试，请勿转入资产。测试需要仓库已有的合约归档、系统 `tar` 和本地 EVM 测试环境的 ethers。每次重新导出请使用新目录。签名测试不会连接用户钱包。
 
 ### Meteora 交易准备
 

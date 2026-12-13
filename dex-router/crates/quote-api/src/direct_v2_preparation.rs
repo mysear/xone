@@ -64,6 +64,23 @@ fn executor(key: &str, cfg: &xone_config::DirectV2PreparationConfig) -> Executor
 // Publish only the pins needed to check this pool's preflight in either direction.
 pub(super) fn describe_router(api: &Api, pool: &Pool) -> Result<Value> {
     let missing = || err("EVM_PREPARATION_NOT_CONFIGURED");
+    let chain = api
+        .config
+        .config
+        .chains
+        .iter()
+        .find(|chain| chain.key == pool.chain_key)
+        .ok_or_else(missing)?;
+    let (factory, implementation, implementation_hash) = if pool.protocol == "pancake-v2" {
+        (&pool.v2.as_ref().ok_or_else(missing)?.factory, None, None)
+    } else {
+        let state = pool.stable.as_ref().ok_or_else(missing)?;
+        (
+            &state.factory,
+            Some(&state.implementation),
+            Some(&state.implementation_code_sha256),
+        )
+    };
     let cfg = api
         .config
         .config
@@ -80,6 +97,10 @@ pub(super) fn describe_router(api: &Api, pool: &Pool) -> Result<Value> {
     };
     Ok(json!({
         "executor": executor(&pool.chain_key, cfg),
+        "genesisHash": chain.genesis_hash,
+        "factory": factory,
+        "implementation": implementation,
+        "implementationCodeSha256": implementation_hash,
         "poolStateHash": hash(pool)?,
         "poolCodeSha256": cfg.pool_code_sha256.get(&pool.pool_id).ok_or_else(missing)?,
         "factoryCodeSha256": cfg.factory_code_sha256,

@@ -1,5 +1,6 @@
 import {evmRegistrationPreview,evmRegistrationRequestSigned,evmPreparationMatches,v3BuildMatches,v3ReceiptWire,encodeTransactionTemplate,
-  evmPreparationPools,evmPreparedEvidenceMatches,preparedReviewMatches,preparedSignatureRequest} from './model.js?v=v3-receipt';
+  evmPreparationPools,evmPreparedEvidenceMatches,preparedReviewMatches,preparedSignatureRequest,
+  directV2PreparationMatches,directV2PreparationPool} from './model.js?v=direct-v2-preflight';
 import {keccak256,v3WireHash} from './keccak.js?v=v3-receipt';
 
 async function request(provider,method,params=[]){
@@ -278,10 +279,25 @@ export async function verifyRouter02Wallet(provider,p,q,fields,chain,fees,curren
   return timedPreflight(provider,router02Preflight,[p,q,fields,chain,fees],q.validity.expiresAtMs,current);
 }
 
+export async function verifyDirectV2Wallet(provider,p,q,fields,chain,fees,current){
+  return timedPreflight(provider,directV2Preflight,[p,q,fields,chain,fees],q.validity.expiresAtMs,current);
+}
+
+export async function signDirectV2Wallet(provider,p,q,fields,chain,fees,current){
+  return signPreparedWallet(provider,p,q,fields,chain,fees,current,true);
+}
+
+export async function signRouter02Wallet(provider,p,q,fields,chain,fees,current){
+  return signPreparedWallet(provider,p,q,fields,chain,fees,current,false);
+}
+
 // Only the explicit sign action may request accounts. The wallet prompt can
 // outlive a balance, allowance or nonce, so repeat the pinned checks before
-// releasing the signature for Router verification.
-export async function signRouter02Wallet(provider,p,q,fields,chain,fees,current){
+// releasing the signature.
+async function signPreparedWallet(provider,p,q,fields,chain,fees,current,direct){
+  const preflight=direct?directV2Preflight:router02Preflight;
+  const matches=direct?directV2PreparationMatches:evmPreparationMatches;
+  const adapter=direct?'direct-v2/1':'uniswap-v2-router02/1.1.0-beta.0';
   const snapshot=structuredClone([p,q,fields,chain,fees]);
   const [prepared,quote]=snapshot,tx=prepared.transaction;
   const expires=quote.validity.expiresAtMs;
@@ -299,7 +315,7 @@ export async function signRouter02Wallet(provider,p,q,fields,chain,fees,current)
   }
   async function review(node,connect,check,deadline){
     await wallet(check,connect);
-    const block=await router02Preflight(node,...snapshot,check,deadline);
+    const block=await preflight(node,...snapshot,check,deadline);
     await wallet(check);
     return block;
   }
@@ -308,16 +324,114 @@ export async function signRouter02Wallet(provider,p,q,fields,chain,fees,current)
     const response=await request(node,'eth_signTransaction',[structuredClone(tx)]);
     check();
     const signed=signedResult(response);
-    await preparedSignatureRequest(prepared,signed.transactionHash,signed.signedTransaction);
+    if(direct){
+      const {verifyDirectV2Signer}=await import('./direct-v2-signer.js');
+      verify(await verifyDirectV2Signer(prepared,signed.transactionHash,signed.signedTransaction));
+    }else{
+      await preparedSignatureRequest(prepared,signed.transactionHash,signed.signedTransaction);
+    }
     return signed;
   }
-  verify(prepared.ready===true && prepared.executionAdapterVersion==='uniswap-v2-router02/1.1.0-beta.0' &&
-    tx?.type==='0x2' && active() && await evmPreparationMatches(...snapshot));
+  verify(prepared.ready===true && prepared.executionAdapterVersion===adapter &&
+    tx?.type==='0x2' && active() && await matches(...snapshot));
   const before=await timedPreflight(provider,review,[true],expires,active);
   const signed=await timedPreflight(provider,sign,[],expires,active,60000);
   const after=await timedPreflight(provider,review,[false],expires,active);
   verify(BigInt(after.number)>BigInt(before.number) || (after.number===before.number && after.hash===before.hash));
   return signed;
+}
+
+const directDeployments={
+  'evm:56':['0xca143ce32fe78f1f7019d7d551a6402fc5350c73',null],
+  'evm:8453':['0x420dd381b31aef6683db6b902084cb0ffece40da','0xa4e46b4f701c62e14df11b48dce76a7d793cd6d7'],
+  'evm:10':['0xf1046053aa5682b4f9a81b5481394da16be5ff5a','0x95885af5492195f0754be71ad1545fe81364e531']
+};
+const directOracle='0x420000000000000000000000000000000000000f';
+const directWord=n=>BigInt(n).toString(16).padStart(64,'0');
+
+// Repeat the three OP oracle reads with the *unsigned* envelope. Never
+// disclose a signed transaction to the provider in an eth_call.
+async function directFees(pinned,p,anchor){
+  const payload=p.unsignedTransaction.slice(2),size=payload.length/2;
+  const read=async(signature,args)=>{
+    const encoded=Array.from(new TextEncoder().encode(signature),n=>n.toString(16).padStart(2,'0')).join('');
+    const data=keccak256('0x'+encoded).slice(0,10)+args;
+    return tokenQuantity(await pinned('eth_call',{from:p.caller,to:directOracle,data}));
+  };
+  const [estimate,upper,operator]=await Promise.all([
+    read('getL1Fee(bytes)',directWord(32)+directWord(size)+payload.padEnd(Math.ceil(size/32)*64,'0')),
+    read('getL1FeeUpperBound(uint256)',directWord(size)),
+    read('getOperatorFee(uint256)',directWord(p.transaction.gas))
+  ]);
+  const fees=p.opFees;
+  verify(estimate<=upper && upper<=BigInt(fees.l1_fee_upper_bound) && operator<=BigInt(fees.operator_fee));
+  if(anchor) verify(estimate===BigInt(fees.l1_data_fee) && upper===BigInt(fees.l1_fee_upper_bound) &&
+    operator===BigInt(fees.operator_fee));
+}
+
+async function directV2Preflight(provider,p,q,fields,chain,fees,check,expiresAtMs){
+  verify(p.ready===true && await directV2PreparationMatches(p,q,fields,chain,fees));
+  check();
+  const pool=directV2PreparationPool(q,chain),meta=pool.execution.directV2Router;
+  const [factory,implementation]=directDeployments[q.chainKey];
+  const tx=p.transaction,{from,to}=tx,snapshot=q.snapshotRef.block;
+  const height=BigInt(snapshot.number_or_slot),quotedTime=BigInt(snapshot.timestamp_ms);
+  verify(height>0n && snapshot.chain_key===q.chainKey && [snapshot.hash,snapshot.parent_hash,meta.genesisHash].every(validHash) &&
+    snapshot.hash!==snapshot.parent_hash && snapshot.hash!==meta.genesisHash &&
+    meta.factory===factory && meta.implementation===implementation &&
+    (implementation!==null || meta.implementationCodeSha256===null));
+  const block=tag=>request(provider,'eth_getBlockByNumber',[tag,false]);
+  const references=()=>Promise.all([request(provider,'eth_chainId'),block('0x0'),block(quantity(height))]);
+  const [[id,origin,anchor],head]=await Promise.all([references(),block('latest')]);
+  check();
+  const same=(a,b)=>['number','hash','parentHash','timestamp','baseFeePerGas','stateRoot','gasLimit'].every(k=>a?.[k]===b[k]);
+  const number=rpcInteger(head.number),time=rpcInteger(head.timestamp);
+  verify(rpcInteger(id)===BigInt(tx.chainId) && origin.number==='0x0' && origin.hash===meta.genesisHash &&
+    rpcInteger(anchor.number)===height && anchor.hash===snapshot.hash && anchor.parentHash===snapshot.parent_hash &&
+    rpcInteger(anchor.timestamp)*1000n===quotedTime && validHash(anchor.stateRoot) &&
+    rpcInteger(anchor.baseFeePerGas,256)===BigInt(p.fundingObservation.base_fee_per_gas) &&
+    rpcInteger(anchor.gasLimit)>=BigInt(tx.gas) && [head.hash,head.parentHash,head.stateRoot].every(validHash) &&
+    head.hash!==head.parentHash && head.hash!==origin.hash && number>=height &&
+    (number===height)===(head.hash===anchor.hash) && (number!==height || same(head,anchor)) &&
+    (number===height+1n)===(head.parentHash===anchor.hash) && quotedTime<=time*1000n &&
+    time*1000n<BigInt(expiresAtMs) && (q.validity.maxBlock==null || number<=BigInt(q.validity.maxBlock)) &&
+    rpcInteger(head.baseFeePerGas,256)<=BigInt(tx.maxFeePerGas) && rpcInteger(head.gasLimit)>=BigInt(tx.gas));
+  const pending=()=>request(provider,'eth_getTransactionCount',[from,'pending']);
+  const pins=[
+    [to,meta.executor.code_sha256],[factory,meta.factoryCodeSha256],[pool.poolId,meta.poolCodeSha256],
+    [pool.token0,meta.tokenCodeSha256[pool.token0]],[pool.token1,meta.tokenCodeSha256[pool.token1]]
+  ];
+  if(implementation) pins.push([implementation,meta.implementationCodeSha256],[directOracle,meta.opOracleCodeSha256]);
+  verify(new Set(pins.map(([address])=>address)).size===pins.length);
+  async function review(header,quoted){
+    const pinned=pinnedReader(provider,header.hash);
+    const token=data=>pinned('eth_call',{from,to:fields.sellToken,data});
+    const [code,nonce,native,funds,approval,owner]=await Promise.all([
+      pinned('eth_getCode',from),pinned('eth_getTransactionCount',from),pinned('eth_getBalance',from),
+      token('0x70a08231'+directWord(from)),token('0xdd62ed3e'+directWord(from)+directWord(to)),
+      pinned('eth_call',{from,to:pool.poolId,data:'0xc45a0155'}),
+      ...pins.map(async([address,digest])=>verify(await runtimeDigest(await pinned('eth_getCode',address))===digest))
+    ]);
+    check();
+    const balance=rpcInteger(native,256),amount=tokenQuantity(funds),allowance=tokenQuantity(approval);
+    verify(code==='0x' && rpcInteger(nonce)===BigInt(tx.nonce) && tokenQuantity(owner)===BigInt(factory) &&
+      balance>=BigInt(p.maxNetworkFee) && amount>=BigInt(p.requiredInput) && allowance>=BigInt(p.requiredInput));
+    const f=p.fundingObservation;
+    if(quoted) verify(balance===BigInt(f.native_balance) && amount===BigInt(f.token_balance) && allowance===BigInt(f.allowance));
+    if(implementation) await directFees(pinned,p,quoted);
+    check();
+    verify(await pinned('eth_call',tx)==='0x');
+    check();
+  }
+  verify(rpcInteger(await pending())===BigInt(tx.nonce));
+  check();
+  await review(anchor,true);
+  if(number!==height) await review(head,false);
+  const [[network,genesis,reference],canonical,last]=await Promise.all([references(),block(quantity(number)),pending()]);
+  check();
+  verify(network===id && genesis.number===origin.number && genesis.hash===origin.hash &&
+    same(reference,anchor) && same(canonical,head) && rpcInteger(last)===BigInt(tx.nonce));
+  return {number:String(number),hash:head.hash,spent:q.consumedIn,received:q.grossBuyAmount};
 }
 
 async function router02Preflight(provider,p,q,fields,chain,fees,check,expiresAtMs){

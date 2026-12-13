@@ -21,6 +21,9 @@ button:disabled{opacity:.45;cursor:not-allowed}.toolbar{flex-wrap:wrap}.executio
 #poolSnapshotJson { overflow: auto; max-height: 22rem; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; }
 #evmFeeOptions { border: 1px solid var(--border, #2b3e62); border-radius: 12px; padding: 14px; margin: 0 0 14px; }
 #evmFeeOptions legend { padding: 0 6px; }
+#directV2SignPanel { min-width: 0; border: 1px solid #344b79; padding: 12px; border-radius: 10px; }
+#directV2SignPanel .auto-refresh { white-space: normal; align-items: flex-start; }
+#directV2WalletReview .details { white-space: pre-wrap; overflow-wrap: anywhere; }
 
 #evmHistory, #evmRegistration, #preparedVerify, #pancakeReceipt { margin-top: 14px; }
 #evmRegistration .auto-refresh, #preparedVerify .auto-refresh { white-space: normal; align-items: flex-start; }

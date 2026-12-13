@@ -24,7 +24,30 @@ use xone_execution_plan::pancake_v3::GENESIS;
 const PAIR: &str = "0x16b9a82891338f9ba80e2d6970fdda79d1eb0dae";
 const A: &str = "0x55d398326f99059ff775485246999027b3197955";
 const B: &str = "0xbb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c";
-const CALLER: &str = "0x0000000000000000000000000000000000000033";
+// Only fixture exports may opt into an ephemeral test wallet's public address.
+fn caller() -> &'static str {
+    static ADDRESS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ADDRESS.get_or_init(|| {
+        let default = "0x0000000000000000000000000000000000000033";
+        if std::env::var_os("XONE_DIRECT_V2_FIXTURE_DIR").is_none() {
+            return default.into();
+        }
+        let address =
+            std::env::var("XONE_DIRECT_V2_TEST_CALLER").unwrap_or_else(|_| default.into());
+        xone_domain::protocols::validate_address(&address).unwrap();
+        assert!(![
+            A,
+            B,
+            PAIR,
+            EXECUTOR,
+            RECIPIENT,
+            PANCAKE_FACTORY,
+            xone_domain::singleton::ZERO_ADDRESS
+        ]
+        .contains(&address.as_str()));
+        address
+    })
+}
 const RECIPIENT: &str = "0x0000000000000000000000000000000000000034";
 const EXECUTOR: &str = "0x0000000000000000000000000000000000000035";
 const TENANT: &str = "controlled-direct-v2-quote-only";
@@ -96,7 +119,7 @@ impl Node {
         let to = call["to"].as_str().unwrap();
         let data = call["data"].as_str().unwrap();
         if to == EXECUTOR {
-            assert_eq!(call["from"], CALLER);
+            assert_eq!(call["from"], caller());
             assert!(data.starts_with("0x8fa8cf48"));
             self.swaps.push(call.clone());
             if let Some(change) = self.on_swap.take() {
@@ -117,14 +140,14 @@ impl Node {
             (A | B, _) if data == format!("0x70a08231{}", address_word(PAIR)) => {
                 format!("{:064x}", if to == A { 1_000_000 } else { 2_000_000 })
             }
-            (A, _) if data == format!("0x70a08231{}", address_word(CALLER)) => {
+            (A, _) if data == format!("0x70a08231{}", address_word(caller())) => {
                 format!("{:064x}", 50_000)
             }
             (A, _)
                 if data
                     == format!(
                         "0xdd62ed3e{}{}",
-                        address_word(CALLER),
+                        address_word(caller()),
                         address_word(EXECUTOR)
                     ) =>
             {
@@ -160,7 +183,7 @@ async fn rpc(State(node): State<Arc<Mutex<Node>>>, Json(req): Json<Value>) -> Js
             PAIR => json!(node.pair),
             A | B => json!("0x6001"),
             EXECUTOR => json!("0x6002"),
-            CALLER => json!("0x"),
+            address if address == caller() => json!("0x"),
             _ => panic!("unknown code address"),
         },
         "eth_getStorageAt" => json!(format!("0x{:064x}", 1)),
@@ -218,7 +241,7 @@ fn api(s: Snapshot, url: String, configured: bool) -> Api {
 }
 
 async fn quote(api: &Api, exact_out: bool) -> Value {
-    let mut request = json!({"chainKey":"evm:56","caller":CALLER,"recipient":RECIPIENT,"sellToken":A,
+    let mut request = json!({"chainKey":"evm:56","caller":caller(),"recipient":RECIPIENT,"sellToken":A,
         "buyToken":B,"slippageBps":50,"verification":"FAST","constraints":{"maxHops":1}});
     if exact_out {
         request["kind"] = "EXACT_OUT".into();
@@ -308,10 +331,15 @@ async fn options(api: &Api, token: &str, visible: bool) -> Value {
                 digest(&[0x60, 6])
             );
         }
+        let deployment = xone_routing::exact_out::volatile_deployment(chain);
         assert_eq!(
             execution["directV2Router"],
             json!({
                 "executor":{"chain_key":chain,"target":cfg.executor,"code_sha256":cfg.executor_code_sha256},
+                "genesisHash":config.chains[0].genesis_hash,
+                "factory":deployment.map_or(PANCAKE_FACTORY, |d| d.0),
+                "implementation":deployment.map(|d| d.1),
+                "implementationCodeSha256":pair.stable.as_ref().map(|state| &state.implementation_code_sha256),
                 "poolStateHash":hash(pair).unwrap(),
                 "poolCodeSha256":cfg.pool_code_sha256[&pair.pool_id],
                 "factoryCodeSha256":cfg.factory_code_sha256,
@@ -338,7 +366,7 @@ fn export_frontend(options: &Value, quote: &Value, fees: &Value, ready: &Value, 
     assert!(dir.is_absolute() && dir.is_dir());
     let chain = &options["chains"][0];
     let binding = &quote["executionBinding"];
-    let mut fields = json!({"chainKey":chain["chainKey"],"caller":CALLER,"recipient":RECIPIENT,
+    let mut fields = json!({"chainKey":chain["chainKey"],"caller":caller(),"recipient":RECIPIENT,
         "sellToken":binding["sellToken"],"buyToken":binding["buyToken"],"kind":quote["kind"],
         "slippageBps":50,"verification":"FAST","constraints":{"maxHops":1}});
     if quote["kind"] == "EXACT_OUT" {

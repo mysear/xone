@@ -51,6 +51,8 @@ function templateValidator(q) {
   return null;
 }
 function resetPreparation(message='') {
+  clearDirectV2Review();
+  $('directV2WalletReview').hidden=true;
   resetRouter02Review();
   clearPreparedVerification();
   ++state.prepareSeq;
@@ -639,10 +641,12 @@ async function prepareTrade(reviewFees=false){
       if (!current() || state.quote!==q) return;
       await checkDirectV2(direct,q);
       if (!current() || state.quote!==q) return;
-      // Keep this read-only result out of the wallet, registration and worker paths.
+      // Keep DirectV2 separate from registration and simulation worker state.
       $('preparation').textContent=directV2Text(direct);
       state.directV2=direct;
       $('downloadButton').disabled=!direct.ready;
+      $('directV2WalletReview').hidden=!direct.ready;
+      $('directV2WalletCheck').disabled=!direct.ready;
       return;
     }
     const validateTemplate=templateValidator(q);
@@ -1193,6 +1197,116 @@ $('pancakeSourceMode').addEventListener('change',()=>{
   $('independentButton').disabled=false;
   $('preparation').textContent='模拟模式已变化，请重新运行独立本地模拟。';
 });
+let directV2Review=null;
+function clearDirectV2Review(message=''){
+  const old=directV2Review;
+  directV2Review=null;
+  if(old) for(const event of walletEvents){
+    try{old.provider.removeListener(event,old.listener(event));}
+    catch{ /* Old callbacks are bound to the invalidated review. */ }
+  }
+  $('directV2WalletCheck').disabled=!state.directV2?.ready;
+  $('directV2WalletStatus').textContent=message;
+  $('directV2Cancel').hidden=true;
+  $('directV2Terms').textContent='';
+  $('directV2Consent').checked=false;
+  $('directV2Consent').disabled=true;
+  $('directV2Sign').disabled=true;
+  $('directV2SignPanel').hidden=true;
+}
+function cancelDirectV2(){
+  if(directV2Review) clearDirectV2Review('已取消本次操作。如钱包仍在等待确认，请在钱包中拒绝请求。');
+}
+for(const id of ['apiBase','apiToken']) $(id).addEventListener('input',cancelDirectV2);
+window.addEventListener('pagehide',cancelDirectV2);
+$('directV2Cancel').addEventListener('click',cancelDirectV2);
+$('directV2WalletCheck').addEventListener('click',async()=>{
+  const q=state.quote,p=state.directV2,provider=window.ethereum,connection=connectionRevision;
+  if(!q || !p?.ready || $('directV2WalletReview').hidden || $('directV2WalletCheck').disabled) return;
+  clearDirectV2Review();
+  if(templateExpired(q)) return invalidateExecution('交易报价已过期，请重新检查');
+  if(!window.isSecureContext || !provider?.request || !provider.on || !provider.removeListener){
+    $('directV2WalletStatus').textContent='请在安全连接下使用支持网络和账户变更通知的浏览器钱包。';
+    return;
+  }
+  const current=()=>directV2Review===review && window.ethereum===provider && state.directV2===p &&
+    state.quote===q && connectionRevision===connection && connectionKey()===connection.key &&
+    !$('directV2WalletReview').hidden && q.quoteViewId===chain()?.viewId && useDirectV2(q) && !templateExpired(q);
+  const changed=()=>{
+    if(directV2Review===review) clearDirectV2Review('钱包或报价状态已变化，请重新复查。');
+  };
+  // Connecting for signing may announce the requested account.
+  const accountsChanged=accounts=>{
+    if(!review.signing || !Array.isArray(accounts) || typeof accounts[0]!=='string' ||
+        accounts[0].toLowerCase()!==p.transaction.from) changed();
+  };
+  const review={q,p,provider,current,changed,listener:event=>event==='accountsChanged'?accountsChanged:changed};
+  directV2Review=review;
+  $('directV2WalletCheck').disabled=true;
+  $('directV2Cancel').hidden=false;
+  $('directV2WalletStatus').textContent='正在用钱包节点只读复查 DirectV2…';
+  try{
+    for(const event of walletEvents){
+      provider.on(event,review.listener(event));
+      if(!current()) throw new Error();
+    }
+    await checkDirectV2(p,q);
+    const {verifyDirectV2Wallet}=await import('./evm-wallet.js?v=direct-v2-wallet');
+    if(!current()) throw new Error();
+    const result=await verifyDirectV2Wallet(provider,p,q,preparedEvmFields(),chain(),evmFees(),current);
+    await checkDirectV2(p,q);
+    if(!current()) throw new Error();
+    $('directV2WalletStatus').textContent=`钱包节点复查通过 · 区块 ${result.number} · ${result.hash}。模拟结果不能证明实际成交。未签名、未广播。`;
+    $('directV2Terms').textContent=[
+      q.chainKey+' · 执行器 '+p.transaction.to,
+      '付款人 '+p.caller+' · 收款人 '+p.recipient,
+      '卖出 '+p.requiredInput+' × '+p.fundingObservation.sell_token,
+      '买入 '+p.grossBuyAmount+' × '+q.executionBinding.buyToken+'（最小单位）',
+      '网络费预算 '+p.feeContext.max_network_fee+' wei · nonce '+p.feeContext.nonce,
+      '报价截止 '+new Date(p.deadlineMs).toISOString()
+    ].join('\n');
+    review.passed=true;
+    $('directV2WalletCheck').disabled=false;
+    $('directV2Consent').disabled=false;
+    $('directV2SignPanel').hidden=false;
+  }catch{
+    if(directV2Review===review) clearDirectV2Review('钱包节点复查未通过，请检查网络、授权、余额和费用后重试。');
+  }
+});
+$('directV2Consent').addEventListener('change',()=>{
+  const review=directV2Review;
+  $('directV2Sign').disabled=!review?.passed || !review.current() || !$('directV2Consent').checked;
+});
+$('directV2Sign').addEventListener('click',async()=>{
+  const review=directV2Review;
+  if(!review?.passed || $('directV2SignPanel').hidden || !$('directV2Consent').checked || $('directV2Sign').disabled) return;
+  const {provider,p,q,current}=review;
+  if(!current()) return review.changed();
+  review.passed=false;
+  review.signing=true;
+  $('directV2WalletCheck').disabled=true;
+  $('directV2Consent').checked=false;
+  $('directV2Consent').disabled=true;
+  $('directV2Sign').disabled=true;
+  $('directV2WalletStatus').textContent='正在复核交易并请求钱包仅签名…';
+  try{
+    await checkDirectV2(p,q);
+    const {signDirectV2Wallet}=await import('./evm-wallet.js?v=direct-v2-wallet');
+    if(!current()) throw new Error();
+    const signed=await signDirectV2Wallet(provider,p,q,preparedEvmFields(),chain(),evmFees(),current);
+    await checkDirectV2(p,q);
+    if(!current()) throw new Error();
+    const link=document.createElement('a');
+    link.download='xone-direct-v2-'+signed.transactionHash+'.txt';
+    const url=URL.createObjectURL(new Blob([signed.signedTransaction],{type:'text/plain'}));
+    try{link.href=url;link.click();}
+    finally{setTimeout(()=>URL.revokeObjectURL(url),1000);}
+    if(directV2Review===review) clearDirectV2Review(`签名核验通过 · 已请求下载 · 交易哈希 ${signed.transactionHash}。未上传、未广播，请妥善保管签名文件。`);
+  }catch{
+    if(directV2Review===review) clearDirectV2Review('钱包复查、仅签名或签名核验未通过。请检查账户和钱包支持情况后重新复查。');
+  }
+});
+
 let router02Review=null;
 function resetRouter02Review(){
   router02Review?.detach();
@@ -1957,6 +2071,7 @@ $('apiToken').addEventListener('change',connectionChanged);
 let nextPoll=Date.now()+10000;
 state.timer=setInterval(()=>{
   const now=Date.now();
+  if(directV2Review && !directV2Review.current()) directV2Review.changed();
   if(router02Review && router02Review.provider!==window.ethereum) router02Review.changed();
   if(router02ReceiptReview && router02ReceiptReview.provider!==window.ethereum) router02ReceiptReview.changed();
   if(router02Signing && !router02Signing.current()) discardRouter02Signature();

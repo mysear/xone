@@ -1,0 +1,228 @@
+// All HTTP responses come from the local fixture export. Only the isolated
+// test provider obtains the signature, never a server or real wallet.
+import assert from 'node:assert/strict';
+import {createRequire} from 'node:module';
+import {readFile} from 'node:fs/promises';
+import {join} from 'node:path';
+import {fileURLToPath} from 'node:url';
+import {isDeepStrictEqual} from 'node:util';
+import {directV2Codes} from './direct-v2-codes.js';
+import {encodeTransactionTemplate, parseQuoteResponse, quoteRequest} from '../src/model.js';
+
+const require=createRequire(import.meta.url);
+const {chromium}=require(process.env.PLAYWRIGHT_MODULE || 'playwright');
+const {ethers}=require('../../integration/.runtime/stable-reference/node_modules/ethers');
+const dir=process.env.XONE_DIRECT_V2_FIXTURE_DIR;
+assert(dir, 'Set XONE_DIRECT_V2_FIXTURE_DIR to the local test wallet export');
+const wallet=new ethers.Wallet(ethers.utils.id('xone-direct-v2-local-fixture-only'));
+const other=ethers.Wallet.createRandom();
+const origin='http://127.0.0.1:8080';
+const oracle='0x420000000000000000000000000000000000000f';
+const quantity=n=>'0x'+BigInt(n).toString(16);
+const word=n=>'0x'+BigInt(n).toString(16).padStart(64,'0');
+const abi=new ethers.utils.Interface([
+  'function getL1Fee(bytes)', 'function getL1FeeUpperBound(uint256)', 'function getOperatorFee(uint256)'
+]);
+
+function providerFor(ready,chain){
+  const {transaction:tx,fundingObservation:f,opFees,poolId}=ready;
+  const pool=chain.pools.find(p=>p.poolId===poolId);
+  const meta=pool.execution.directV2Router;
+  const code={...directV2Codes(chain),[tx.from]:'0x'};
+  const b=ready.snapshotRef.block;
+  const block={number:quantity(b.number_or_slot),hash:b.hash,parentHash:b.parent_hash,
+    timestamp:quantity(BigInt(b.timestamp_ms)/1000n),baseFeePerGas:quantity(f.base_fee_per_gas),
+    gasLimit:'0x1c9c380',stateRoot:word(7)};
+  const calls=new Map([
+    ['0x70a08231'+word(tx.from).slice(2),word(f.token_balance)],
+    ['0xdd62ed3e'+word(tx.from).slice(2)+word(tx.to).slice(2),word(f.allowance)]
+  ]);
+  const fees=opFees && new Map([
+    [abi.encodeFunctionData('getL1Fee',[ready.unsignedTransaction]),word(opFees.l1_data_fee)],
+    [abi.encodeFunctionData('getL1FeeUpperBound',[(ready.unsignedTransaction.length-2)/2]),word(opFees.l1_fee_upper_bound)],
+    [abi.encodeFunctionData('getOperatorFee',[tx.gas]),word(opFees.operator_fee)]
+  ]);
+  const state={mode:'valid',methods:[],failed:false,signs:0,simulations:0};
+  async function respond(method,[arg,pin]){
+    state.methods.push(method);
+    if(method==='eth_chainId') return tx.chainId;
+    if(method==='eth_accounts'||method==='eth_requestAccounts') return [tx.from];
+    if(method==='eth_getBlockByNumber'){
+      if(arg==='0x0') return {number:arg,hash:meta.genesisHash};
+      assert(arg==='latest'||arg===block.number);
+      return block;
+    }
+    if(method==='eth_signTransaction'){
+      assert(isDeepStrictEqual(arg,tx));
+      state.signs++;
+      const signer=state.mode==='wrongSigner'?other:wallet;
+      const unsigned=ethers.utils.parseTransaction(ready.unsignedTransaction);
+      const raw=await signer.signTransaction({type:2,chainId:unsigned.chainId,nonce:unsigned.nonce,
+        gasLimit:unsigned.gasLimit,maxFeePerGas:unsigned.maxFeePerGas,maxPriorityFeePerGas:unsigned.maxPriorityFeePerGas,
+        to:unsigned.to,value:unsigned.value,data:unsigned.data,accessList:unsigned.accessList});
+      if(state.mode==='cancel') await new Promise(resolve=>{state.release=resolve;});
+      return raw;
+    }
+    if(method==='eth_getTransactionCount' && pin==='pending'){
+      assert(arg===tx.from);
+      return state.mode==='nonce' && state.signs>state.beforeSign ? quantity(BigInt(tx.nonce)+1n):tx.nonce;
+    }
+    assert(['eth_getCode','eth_getBalance','eth_getTransactionCount','eth_call'].includes(method));
+    assert(pin.requireCanonical===true);
+    if(pin.blockHash!==b.hash) return null;
+    if(method==='eth_getCode') {
+      assert(Object.hasOwn(code,arg));
+      return code[arg];
+    }
+    if(method==='eth_getBalance') return quantity(f.native_balance);
+    if(method==='eth_getTransactionCount') return tx.nonce;
+    if(arg.to===poolId && arg.data==='0xc45a0155') return word(meta.factory);
+    if(arg.to===f.sell_token && calls.has(arg.data)){
+      if(state.mode==='approval' && arg.data.startsWith('0xdd62ed3e')) return word(0);
+      return calls.get(arg.data);
+    }
+    if(arg.to===oracle && fees?.has(arg.data)) return fees.get(arg.data);
+    assert(isDeepStrictEqual(arg,tx));
+    state.simulations++;
+    return '0x';
+  }
+  state.respond=async ({method,params})=>{
+    try{return await respond(method,params);}
+    catch{state.failed=true;throw new Error('Unexpected wallet request');}
+  };
+  return state;
+}
+
+async function exercise(browser,name){
+  const {options,fields,q,fees,ready,blocked,now}=parseQuoteResponse(await readFile(join(dir,name+'.json'),'utf8'));
+  assert(fields.caller===wallet.address.toLowerCase(),'Re-export with XONE_DIRECT_V2_TEST_CALLER set to the fixture wallet');
+  const page=await browser.newPage({locale:'zh-CN',acceptDownloads:true});
+  const mock=providerFor(ready,options.chains[0]);
+  let answer=ready,downloads=0,unexpected=false;
+  page.setDefaultTimeout(9000);
+  page.on('pageerror',()=>{unexpected=true;});
+  page.on('download',()=>{downloads++;});
+  await page.clock.setFixedTime(new Date(now));
+  await page.exposeFunction('walletRPC',mock.respond);
+  await page.addInitScript(()=>{
+    const listeners=new Map();
+    window.ethereum={
+      on(event,fn){
+        if(!listeners.has(event)) listeners.set(event,new Set());
+        listeners.get(event).add(fn);
+      },
+      removeListener(event,fn){listeners.get(event)?.delete(fn);},
+      emit(event,value){listeners.get(event)?.forEach(fn=>fn(value));},
+      async request(req){
+        const value=await window.walletRPC(req);
+        if(value===null) throw Object.assign(new Error('unknown block'),{code:-32000});
+        return value;
+      }
+    };
+  });
+  const preparePath='/v1/quotes/'+encodeURIComponent(q.quoteId)+'/prepare-direct-v2';
+  const json=value=>({contentType:'application/json',body:encodeTransactionTemplate(value)});
+  await page.route('**/*',async route=>{
+    const req=route.request(),url=new URL(req.url()),path=url.pathname;
+    if(url.origin===origin && req.method()==='GET'){
+      if(path==='/'||/^\/src\/[\w-]+\.(?:js|css)$/.test(path))
+        return route.fulfill({path:fileURLToPath(new URL('..'+(path==='/'?'/index.html':path),import.meta.url))});
+      if(path==='/favicon.ico') return route.fulfill({status:204});
+      if(path==='/v1/quote-options') return route.fulfill(json(options));
+    }
+    if(url.origin===origin && req.method()==='POST' && (path==='/v1/quotes'||path===preparePath)){
+      const quote=path==='/v1/quotes';
+      if(isDeepStrictEqual(req.postDataJSON(),quote?quoteRequest(fields).body:fees))
+        return route.fulfill(json(quote?q:answer));
+    }
+    unexpected=true;
+    return route.abort();
+  });
+  const status=text=>page.locator('#directV2WalletStatus').filter({hasText:text}).waitFor();
+  async function review(){
+    mock.mode='valid';
+    const start=mock.methods.length,simulations=mock.simulations;
+    await page.click('#directV2WalletCheck');
+    await status('复查通过');
+    assert(mock.simulations>simulations);
+    assert(!mock.methods.slice(start).some(m=>['eth_accounts','eth_requestAccounts','eth_signTransaction'].includes(m)));
+    assert(await page.isDisabled('#directV2Sign'));
+  }
+  async function sign(mode){
+    mock.mode=mode;
+    mock.beforeSign=mock.signs;
+    await page.check('#directV2Consent');
+    await page.click('#directV2Sign');
+  }
+  try{
+    await page.goto(origin+'/');
+    await page.uncheck('#autoQuote');
+    await page.uncheck('#autoRefresh');
+    for(const id of ['chainKey','sellToken','buyToken']) await page.selectOption('#'+id,fields[id]);
+    await page.selectOption('#quoteKind',fields.kind);
+    await page.selectOption('#quoteVerification',fields.verification);
+    await page.fill('#maxHops','1');
+    await page.fill('#amount',fields.sellAmount??fields.buyAmount);
+    if(fields.maxSellAmount) await page.fill('#maxSell',fields.maxSellAmount);
+    for(const id of ['caller','recipient']) await page.fill('#'+id,fields[id]);
+    await page.fill('#evmFeeBudget',fees.max_network_fee);
+    await page.click('#prepareButton');
+    await page.locator('#directV2WalletCheck:enabled').waitFor();
+    assert.equal(mock.methods.length,0);
+    await review();
+    await page.evaluate(()=>window.ethereum.emit('chainChanged','0x1'));
+    assert(await page.isHidden('#directV2SignPanel'));
+    await review();
+    await sign('wrongSigner');
+    await status('未通过');
+    assert.equal(mock.signs,1);
+    await review();
+    await sign('nonce');
+    await status('未通过');
+    assert.equal(mock.signs,2);
+    await review();
+    await sign('approval');
+    await status('未通过');
+    assert.equal(mock.signs,2);
+    await review();
+    await sign('cancel');
+    for(let i=0;!mock.release && i<200;i++) await new Promise(resolve=>setTimeout(resolve,25));
+    assert(mock.release);
+    await page.click('#directV2Cancel');
+    mock.release();
+    await status('已取消');
+    assert.equal(mock.signs,3);
+    await review();
+    assert.equal(downloads,0);
+    const [file]=await Promise.all([page.waitForEvent('download'),sign('valid')]);
+    try{
+      const raw=await readFile(await file.path(),'utf8');
+      const hash=ethers.utils.keccak256(raw);
+      const decoded=ethers.utils.parseTransaction(raw);
+      assert(decoded.from.toLowerCase()===fields.caller && decoded.hash===hash);
+      assert(decoded.data===ready.transaction.data && decoded.to.toLowerCase()===ready.transaction.to);
+      assert(file.suggestedFilename()==='xone-direct-v2-'+hash+'.txt');
+      assert(!(await page.textContent('body')).includes(raw));
+    }finally{await file.delete();}
+    await status('签名核验通过');
+    assert.equal(mock.signs,4);
+    answer=blocked;
+    await page.click('#prepareButton');
+    await page.locator('#preparation').filter({hasText:'EVM_APPROVAL_REQUIRED'}).waitFor();
+    assert(await page.isHidden('#directV2WalletReview'));
+    assert.equal(downloads,1);
+    assert(!mock.failed && !unexpected);
+    console.log(name,'verified read-only review, chain change, wrong signer, nonce, approval, cancel, local download and blocker');
+  }catch{
+    // Never include a raw provider response, download contents or diagnostics.
+    throw new Error(name+' wallet test failed at '+mock.mode+' after '+mock.signs+' signature requests; last method '+mock.methods.at(-1));
+  }finally{
+    mock.release?.();
+    await page.close();
+  }
+}
+
+const browser=await chromium.launch({headless:true, channel:process.env.XONE_CHROME_CHANNEL || 'chrome'});
+try{
+  for(const name of ['56-forward-EXACT_IN','8453-forward-EXACT_OUT','10-reverse-EXACT_OUT']) await exercise(browser,name);
+}finally{await browser.close();}

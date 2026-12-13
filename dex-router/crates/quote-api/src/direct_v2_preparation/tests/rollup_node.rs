@@ -31,13 +31,13 @@ impl Rollup {
         let to = input["to"].as_str().unwrap();
         let data = input["data"].as_str().unwrap();
         if to == EXECUTOR {
-            assert_eq!(input["from"], CALLER);
+            assert_eq!(input["from"], caller());
             assert!(data.starts_with("0x8fa8cf48"));
             self.swaps.push(input.clone());
             return json!("0x");
         }
         if to == ORACLE {
-            assert_eq!(input["from"], CALLER);
+            assert_eq!(input["from"], caller());
             let fee = if data.starts_with(&selector("getL1Fee(bytes)")) {
                 assert_eq!(self.oracle.len() % 3, 0);
                 assert_eq!(&data[10..74], format!("{:064x}", 32));
@@ -78,14 +78,14 @@ impl Rollup {
             (A | B, _) if data == format!("0x70a08231{}", address_word(PAIR)) => {
                 format!("{:064x}", if to == A { 1000000 } else { 2000000 })
             }
-            (A | B, _) if data == format!("0x70a08231{}", address_word(CALLER)) => {
+            (A | B, _) if data == format!("0x70a08231{}", address_word(caller())) => {
                 format!("{:064x}", 50000)
             }
             (A | B, _)
                 if data
                     == format!(
                         "0xdd62ed3e{}{}",
-                        address_word(CALLER),
+                        address_word(caller()),
                         address_word(EXECUTOR)
                     ) =>
             {
@@ -207,7 +207,7 @@ pub(super) async fn start(chain: &str) -> (Api, Arc<Mutex<Rollup>>, tokio::task:
         (A, "0x6001".into()),
         (B, "0x6001".into()),
         (EXECUTOR, "0x6002".into()),
-        (CALLER, "0x".into()),
+        (caller(), "0x".into()),
         (ORACLE, "0x6006".into()),
     ]
     .into();

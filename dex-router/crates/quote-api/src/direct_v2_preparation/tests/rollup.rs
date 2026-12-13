@@ -16,7 +16,7 @@ fn budget(limit: u64) -> Value {
 }
 
 async fn rollup_quote(api: &Api, chain: &str, sell: &str, buy: &str, exact_out: bool) -> Value {
-    let mut request = json!({"chainKey":chain,"caller":CALLER,"recipient":RECIPIENT,
+    let mut request = json!({"chainKey":chain,"caller":caller(),"recipient":RECIPIENT,
         "sellToken":sell,"buyToken":buy,"slippageBps":50,"verification":"FAST",
         "constraints":{"maxHops":1}});
     if exact_out {
