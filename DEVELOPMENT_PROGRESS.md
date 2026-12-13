@@ -1852,6 +1852,14 @@ Avalanche C-Chain 双地址 ExactOut 支持 LFJ v2.1 与 Uniswap V3 双向多跳
 
 [本地 Geth 双向回放](integration/artifacts/local/quote-round199.NvIN0M/ageth199.log) 与归档样本合计 4 份共享执行报价均通过前端校验，拒绝 152 份不匹配输入。有限搜索仍可能遗漏最优路径，本轮未做主网现场验收。
 
+### 最佳兑换量第七十一轮（2026-12-13）
+
+按 §13.2、WP12 修复每跳池数受限时直达池占满名额、优价多跳无法参选的问题。[旧版回放](integration/artifacts/local/quote-round200.oKzgzI/bbase200.log) 16 项通过，新增竞争用例在正向断言失败。策略 /202 在每跳上限至少为 2 时允许续路在原预算内试算。按已完成的共同前缀或后缀从深到浅筛选，保留可支付的全额直达，再比较整条路径的实际金额和分片汇率。没有全额方案时保留续路参与容量检查。上限 1 仍优先全额直达。
+
+[受控 V2 用例](dex-router/crates/routing/tests/token_beam.rs) 中，输入 1,000 时最佳直达收 996，两跳收 1,199。输出 1,000 时最佳直达需 1,005，两跳需 834。均为原子单位毛额。覆盖池顺序、共同前后缀、较差和禁用续路。独立审查发现初稿可能在无全额路径时丢失可拼满订单的续路，修订后用同一池状态执行 250 与 750 两份，输入合计 53,126。
+
+[最终 Rust 回归](integration/artifacts/local/quote-round200.oKzgzI/bsuite200.log) 371 项通过、11 项忽略。[四个网格](integration/artifacts/local/quote-round200.oKzgzI/agrid200.log) 56 份 EVM、16 份本地 Bank 报价与计划和上版金额、限额、分配、路径、快照一致，Python 18 项通过。离线原合约与 Bank 数学核对通过。Geth 并行回放分别出现报价过期和限流，保留原时限和断言，[错开 Rust 回归后复跑](integration/artifacts/local/quote-round200.oKzgzI/cgeth200.log) 双向均通过，前端连同归档共核对 4 份报价，拒绝 152 份错配输入。独立复审与验收通过。未证明高负载 SLO 或全局最优。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

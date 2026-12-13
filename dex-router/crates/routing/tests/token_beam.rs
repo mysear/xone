@@ -668,6 +668,60 @@ fn per_hop_limit_leaves_a_continuation_when_direct_pools_only_fill_shards() {
 }
 
 #[test]
+fn per_hop_limit_preserves_the_only_fillable_exact_out_shard_pair() {
+    // Together the two best-rate pools hold only 800 units of BUY. Even
+    // the two-hop route cannot fill 1,000 on its own.
+    let mut pools = [
+        pool_with_reserves(10, SELL, BUY, 100, 400),
+        pool_with_reserves(11, SELL, BUY, 100, 400),
+        pool(12, SELL, MID, 1_000_000),
+        pool_with_reserves(13, MID, BUY, 10_000, 900),
+    ];
+    pools[1].v2.as_mut().unwrap().factory = "0x00000000000000000000000000000000000000fb".into();
+    let output = Amount(1_000u64.into());
+    let max_input = Amount(3_000_000u64.into());
+    let search = exact_out::search_with_refinement_cutoff(
+        &Graph::build(&pools).unwrap(),
+        &pools,
+        (SELL, BUY),
+        (&output, &max_input),
+        Budget {
+            split_parts: 4,
+            max_hops: 2,
+            max_candidates: 8,
+            max_expansions: 256,
+        },
+        SearchExecution {
+            max_pools_per_hop: Some(2),
+            control: None,
+            funds: Some(FUNDS),
+        },
+        Instant::now() + Duration::from_secs(10),
+    )
+    .unwrap();
+    assert!(search.pool_limit_hit && search.budget_exhausted);
+    assert_eq!(search.candidates.len(), 2);
+    let mut state = pools.into_iter().map(|p| (p.pool_id.clone(), p)).collect();
+    let mut sold = Amount::zero();
+    let mut bought = Amount::zero();
+    for (hops, target, required) in [(1, 250u64, 168u64), (2, 750, 52_958)] {
+        let path = search
+            .candidates
+            .iter()
+            .find(|p| p.edges.len() == hops)
+            .unwrap();
+        let target = Amount(target.into());
+        let quote = exact_out::evaluate_path(&mut state, &path.edges, &target, FUNDS).unwrap();
+        assert_eq!(quote.amount_out, target);
+        assert_eq!(quote.amount_in, Amount(required.into()));
+        sold.0 += quote.amount_in.0;
+        bought.0 += quote.amount_out.0;
+    }
+    assert_eq!(bought, output);
+    assert!(sold <= max_input);
+}
+
+#[test]
 fn per_hop_limit_keeps_the_measured_best_continuation_in_both_directions() {
     const NEXT: &str = "0x0000000000000000000000000000000000000005";
     const REVERSE_DEAD_END: &str = "0x0000000000000000000000000000000000000004";
@@ -690,12 +744,12 @@ fn per_hop_limit_keeps_the_measured_best_continuation_in_both_directions() {
     }
 }
 
-fn limited_continuation(
+fn capped_search(
     pools: &[Pool],
     max_hops: usize,
     max_expansions: usize,
     excluded: &[Pool],
-    expected_ids: &[u8],
+    limit: usize,
 ) -> (xone_routing::SearchResult, exact_out::ExactOutSearchResult) {
     let graph = Graph::build(pools).unwrap();
     let exclude = |pool: &Pool| {
@@ -711,7 +765,7 @@ fn limited_continuation(
         max_expansions,
     };
     let execution = || SearchExecution {
-        max_pools_per_hop: Some(1),
+        max_pools_per_hop: Some(limit),
         control: None,
         funds: Some(FUNDS),
     };
@@ -741,6 +795,18 @@ fn limited_continuation(
     )
     .unwrap();
     assert!(input.expansions <= max_expansions && output.expansions <= max_expansions);
+    (input, output)
+}
+
+fn limited_continuation(
+    pools: &[Pool],
+    max_hops: usize,
+    max_expansions: usize,
+    excluded: &[Pool],
+    expected_ids: &[u8],
+) -> (xone_routing::SearchResult, exact_out::ExactOutSearchResult) {
+    let (input, output) = capped_search(pools, max_hops, max_expansions, excluded, 1);
+    let amount = Amount(1000u64.into());
     assert_eq!(input.candidates.len(), 1);
     assert_eq!(output.candidates.len(), 1);
     for edges in [&input.candidates[0].edges, &output.candidates[0].edges] {
@@ -752,6 +818,102 @@ fn limited_continuation(
     assert_eq!(input.candidates[0].amount_in, amount);
     assert_eq!(output.candidates[0].output_target(), &amount);
     (input, output)
+}
+
+#[test]
+fn full_direct_pools_compete_with_completed_continuations_at_the_same_hop() {
+    const INNER: &str = "0x0000000000000000000000000000000000000004";
+    // At the root, after a common prefix (forward), and before a common
+    // suffix (reverse), the two direct pools can fill every slot.
+    for (from, via, to, hops) in [
+        (SELL, MID, BUY, 2),
+        (MID, INNER, BUY, 3),
+        (SELL, MID, INNER, 3),
+    ] {
+        for (limit, last_reserve, blocked, keep_via) in [
+            (2, 1_100_000, false, true),
+            (1, 1_100_000, false, false),
+            (2, 1_100_000, true, false),
+            (2, 700_000, false, false),
+        ] {
+            let mut pools = vec![
+                pool(10, from, to, 1_000_000),
+                pool(11, from, to, 900_000),
+                pool(12, from, via, 1_100_000),
+                if via < to {
+                    pool(13, via, to, last_reserve)
+                } else {
+                    pool_with_reserves(13, to, via, last_reserve, 1_000_000)
+                },
+            ];
+            let excluded = if blocked {
+                vec![pools[3].clone()]
+            } else {
+                vec![]
+            };
+            let mut expected = vec![vec![10]];
+            if limit == 2 {
+                expected.push(if keep_via { vec![12, 13] } else { vec![11] });
+            }
+            if from != SELL {
+                pools.push(pool(14, SELL, from, 1_000_000));
+                for path in &mut expected {
+                    path.insert(0, 14);
+                }
+            }
+            if to != BUY {
+                pools.push(pool(15, BUY, to, 1_000_000));
+                for path in &mut expected {
+                    path.push(15);
+                }
+            }
+            for _ in 0..pools.len() {
+                let (forward, reverse) = capped_search(&pools, hops, 64, &excluded, limit);
+                // Only the direction facing a terminal pair has a direct fallback.
+                if to == BUY {
+                    assert_eq!(forward.candidates.len(), limit);
+                    if keep_via {
+                        assert!(forward.pool_limit_hit && forward.budget_exhausted);
+                    }
+                }
+                if from == SELL {
+                    assert_eq!(reverse.candidates.len(), limit);
+                    if keep_via {
+                        assert!(reverse.pool_limit_hit && reverse.budget_exhausted);
+                    }
+                }
+                for path in &expected {
+                    let ids: Vec<_> = path.iter().map(|id| format!("0x{id:040x}")).collect();
+                    let matches =
+                        |edges: &[xone_routing::Edge]| edges.iter().map(|e| &e.pool_id).eq(&ids);
+                    // Independent integer V2 amounts in execution and reverse order.
+                    let reserves = path.iter().map(|id| match id {
+                        11 => 900_000,
+                        12 => 1_100_000,
+                        13 => last_reserve,
+                        _ => 1_000_000,
+                    });
+                    let out = reserves
+                        .clone()
+                        .fold(1000u64, |a, y| a * 997 * y / (1_000_000_000 + a * 997));
+                    let required = reserves
+                        .rev()
+                        .fold(1000u64, |a, y| 1_000_000_000 * a / ((y - a) * 997) + 1);
+                    if to == BUY {
+                        assert!(forward.candidates.iter().any(|p| matches(&p.edges)
+                            && p.amount_in == Amount(1000u64.into())
+                            && p.amount_out == Amount(out.into())));
+                    }
+                    if from == SELL {
+                        assert!(reverse.candidates.iter().any(|p| matches(&p.edges)
+                            && p.output_target() == &Amount(1000u64.into())
+                            && p.amount_in == Amount(required.into())));
+                    }
+                }
+                pools.rotate_left(1);
+            }
+        }
+    }
 }
 
 #[test]

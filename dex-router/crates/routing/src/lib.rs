@@ -498,7 +498,7 @@ pub struct SearchResult {
     pub max_labels_per_token: usize,
     pub dropped_labels: usize,
 }
-pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V39";
+pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V40";
 pub const MAX_CAPACITY_REFINEMENT_PROBES: usize = 4;
 pub const CANDIDATE_PAIR_PROBE_POLICY: &str = "BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_AND_GAPS";
 const CAPACITY_REFINEMENT_CUTOFF: &str = "CAPACITY_REFINEMENT_CUTOFF";
@@ -1621,6 +1621,104 @@ struct ContinuationProbe<'a> {
     full_amount: Option<&'a Amount>,
     rate: Option<(&'a Amount, &'a Amount)>,
     native_only: bool,
+}
+
+// Probe one continuation even when terminal pools fill a multi-pool beam.
+// This is a provisional slot: only complete paths compete for the final cap.
+fn continuation_slots(limit: usize, terminals: usize, full_terminal: bool) -> usize {
+    if limit == 1 && full_terminal {
+        0
+    } else {
+        limit - terminals.min(limit - 1)
+    }
+}
+
+// Resolve deeper hops first so a discarded child cannot win its parent's
+// slot. Compare only end-to-end amounts, never different intermediate mints.
+fn retain_completed_pools<T, Q>(
+    candidates: &mut Vec<T>,
+    execution: &SearchExecution<'_>,
+    reverse: bool,
+    edges: impl Fn(&T) -> &[Edge],
+    full: impl Fn(&T) -> Option<&Q>,
+    compare_full: impl Fn(&Q, &Q) -> std::cmp::Ordering,
+    compare_probe: impl Fn(&T, &T) -> std::cmp::Ordering,
+) -> Result<bool> {
+    let Some(limit) = execution.max_pools_per_hop else {
+        return Ok(false);
+    };
+    if candidates.len() <= limit {
+        return Ok(false);
+    }
+    let mut keep = vec![true; candidates.len()];
+    let hops = candidates.iter().map(|p| edges(p).len()).max().unwrap_or(0);
+    for depth in (0..hops).rev() {
+        execution.check_deadline()?;
+        let mut groups = BTreeMap::new();
+        for (index, candidate) in candidates.iter().enumerate() {
+            let path = edges(candidate);
+            if !keep[index] || path.len() <= depth {
+                continue;
+            }
+            let step = |i: usize| &path[if reverse { path.len() - 1 - i } else { i }];
+            // Pairing an Orca hop can change the instruction flag on a
+            // previous edge, but does not create another physical pool slot.
+            let prefix = (0..depth)
+                .map(|i| {
+                    let e = step(i);
+                    (&e.pool_id, &e.from_token, &e.to)
+                })
+                .collect::<Vec<_>>();
+            groups
+                .entry(prefix)
+                .or_insert_with(Vec::new)
+                .push((index, &step(depth).pool_id, path.len() == depth + 1));
+        }
+        for mut group in groups.into_values().filter(|g| g.len() > limit) {
+            execution.check_deadline()?;
+            let best = |terminal_only: bool| {
+                group
+                    .iter()
+                    .filter(|(_, _, terminal)| !terminal_only || *terminal)
+                    .filter_map(|&(i, pool, terminal)| {
+                        full(&candidates[i]).map(|quote| (quote, pool, terminal))
+                    })
+                    .min_by(|a, b| compare_full(a.0, b.0).then_with(|| b.2.cmp(&a.2)))
+                    .map(|row| row.1)
+            };
+            let mut selected = BTreeSet::new();
+            // Keep the best direct fallback, then the best whole order if
+            // it improves on that fallback. Remaining slots compete by rate.
+            selected.extend(best(true));
+            if selected.len() < limit {
+                selected.extend(best(false));
+            }
+            if selected.len() < limit {
+                group.sort_by(|a, b| compare_probe(&candidates[a.0], &candidates[b.0]));
+                // Without a fundable whole order, fast terminal shards may
+                // lack enough combined capacity. Keep a completed continuation
+                // available for the subsequent split-capacity check.
+                if selected.is_empty() {
+                    if let Some((_, pool, _)) = group.iter().find(|row| !row.2) {
+                        selected.insert(*pool);
+                    }
+                }
+                for &(_, pool, _) in &group {
+                    if selected.len() == limit {
+                        break;
+                    }
+                    selected.insert(pool);
+                }
+            }
+            for (i, pool, _) in group {
+                keep[i] = selected.contains(pool);
+            }
+        }
+    }
+    let limited = keep.contains(&false);
+    let mut keep = keep.into_iter();
+    candidates.retain(|_| keep.next() == Some(true));
+    Ok(limited)
 }
 
 fn retain_continuation_pools<'a>(
@@ -2864,10 +2962,7 @@ fn search_candidates_inner(
         reverse: false,
         remaining: budget.max_expansions,
     };
-    let mut hop_group = 0;
-    let mut continuation_counts = BTreeMap::new();
     'search: while let Some(PathPrefix { tokens, edges, .. }) = queue.pop_front() {
-        hop_group += 1;
         execution.check_deadline()?;
         let mut continuations = Vec::new();
         let mut terminal_pools = BTreeSet::new();
@@ -2908,10 +3003,7 @@ fn search_candidates_inner(
             if tokens.contains(&e.to) || edges.iter().any(|p| p.pool_id == e.pool_id) {
                 continue;
             }
-            if execution
-                .max_pools_per_hop
-                .is_some_and(|limit| e.to != buy && full_terminal && terminal_pools.len() >= limit)
-            {
+            if execution.max_pools_per_hop == Some(1) && e.to != buy && full_terminal {
                 pool_limit_hit = true;
                 continue;
             }
@@ -3143,7 +3235,7 @@ fn search_candidates_inner(
                             terminal_pools.insert(e.pool_id.as_str());
                         }
                         full_terminal |= path.amount_in == *input;
-                        found.push((path, probe_out, probe_in, hop_group, false));
+                        found.push((path, probe_out, probe_in));
                     }
                     if exhausted || refinement_deadline_hit {
                         break 'search;
@@ -3186,8 +3278,6 @@ fn search_candidates_inner(
             break;
         }
         let retained = execution.max_pools_per_hop.map(|limit| {
-            // Partial terminal pools leave space for one continuation.
-            let terminal_slots = if full_terminal { limit } else { limit - 1 };
             let (retained, limited) = retain_continuation_pools(
                 continuations.iter().map(|(edge, prefix)| {
                     let score = prefix.score.as_ref();
@@ -3203,11 +3293,10 @@ fn search_candidates_inner(
                             && can_continue_as_native_pair(&prefix.edges, &edge.to),
                     }
                 }),
-                limit - terminal_pools.len().min(terminal_slots),
+                continuation_slots(limit, terminal_pools.len(), full_terminal),
                 false,
             );
             pool_limit_hit |= limited;
-            continuation_counts.insert(hop_group, retained.len());
             retained
         });
         for (edge, prefix) in continuations {
@@ -3308,46 +3397,15 @@ fn search_candidates_inner(
         }
     }
     execution.check_deadline()?;
-    if let Some(limit) = execution.max_pools_per_hop {
-        // Reserve a single full-order fallback per hop. The remaining slots
-        // compare split-size rates even when a path can also fill the order.
-        let mut full_by_group = BTreeMap::<usize, usize>::new();
-        for (index, candidate) in found.iter().enumerate() {
-            if candidate.0.amount_in == *input
-                && full_by_group
-                    .get(&candidate.3)
-                    .is_none_or(|&best| found[best].0.amount_out < candidate.0.amount_out)
-            {
-                full_by_group.insert(candidate.3, index);
-            }
-        }
-        for index in full_by_group.into_values() {
-            found[index].4 = true;
-        }
-        found.sort_by(|a, b| {
-            a.3.cmp(&b.3)
-                .then_with(|| b.4.cmp(&a.4))
-                .then_with(|| compare_output_rates((&a.1, &a.2), (&b.1, &b.2)))
-        });
-        let mut group = 0;
-        let mut retained = BTreeSet::new();
-        found.retain(|candidate| {
-            if group != candidate.3 {
-                group = candidate.3;
-                retained.clear();
-            }
-            let pool_id = &candidate.0.edges.last().expect("complete path").pool_id;
-            let terminal_limit =
-                limit - continuation_counts.get(&candidate.3).copied().unwrap_or(0);
-            if retained.len() < terminal_limit || retained.contains(pool_id) {
-                retained.insert(pool_id.clone());
-                true
-            } else {
-                pool_limit_hit = true;
-                false
-            }
-        });
-    }
+    pool_limit_hit |= retain_completed_pools(
+        &mut found,
+        &execution,
+        false,
+        |candidate| &candidate.0.edges,
+        |candidate| (candidate.0.amount_in == *input).then_some(&candidate.0),
+        |a, b| b.amount_out.cmp(&a.amount_out),
+        |a, b| compare_output_rates((&a.1, &a.2), (&b.1, &b.2)),
+    )?;
     if found.is_empty() {
         execution.check_budget()?;
         if exhausted

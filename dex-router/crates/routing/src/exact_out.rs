@@ -18,7 +18,7 @@ use xone_domain::{err, pancake_bsc_lm::PROFILE as BSC_LM, Amount, Pool, Result};
 use xone_domain::slipstream_context::PROFILE as SLIPSTREAM;
 use xone_domain::lfj::PROFILE as LFJ;
 
-pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V64";
+pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V65";
 pub const MAX_SHARED_CURVE_REPRICINGS: usize = 4;
 pub const SHARED_CURVE_REPRICING_LIMIT: &str = "EXACT_OUT_SHARED_CURVE_REPRICING_LIMIT";
 
@@ -2108,14 +2108,11 @@ fn search_candidates_inner(
     let mut full_quote_over_input_limit = false;
     let mut signed_limit_hit = false;
     let mut split_rate_budget = crate::SplitRateProbeBudget::default();
-    let mut hop_group = 0;
-    let mut continuation_counts = BTreeMap::new();
     enum Continuation {
         Priced(ExactOutPathQuote, Option<ExactOutPathQuote>),
         NativeOnly(Vec<Edge>, Vec<String>),
     }
     'search: while let Some((token, edges, tokens, requires_native_pair)) = queue.pop_front() {
-        hop_group += 1;
         execution.check_deadline()?;
         let mut continuations = Vec::new();
         let mut terminal_pools = BTreeSet::new();
@@ -2196,10 +2193,7 @@ fn search_candidates_inner(
             if requires_native_pair && !can_pair {
                 continue;
             }
-            if execution
-                .max_pools_per_hop
-                .is_some_and(|limit| from != sell && full_terminal && terminal_pools.len() >= limit)
-            {
+            if execution.max_pools_per_hop == Some(1) && from != sell && full_terminal {
                 pool_limit_hit = true;
                 continue;
             }
@@ -2460,7 +2454,7 @@ fn search_candidates_inner(
                         }
                         full_terminal |= fundable_full.is_some();
                         let whole = if fundable_full.is_some() { full } else { None };
-                        candidates.push((hop_group, candidate, whole, false, rate_probe));
+                        candidates.push((candidate, whole, rate_probe));
                     }
                     if stop_after_full {
                         refinement_deadline_hit = true;
@@ -2505,7 +2499,6 @@ fn search_candidates_inner(
             break;
         }
         let retained = execution.max_pools_per_hop.map(|limit| {
-            let terminal_slots = if full_terminal { limit } else { limit - 1 };
             let (retained, limited) = crate::retain_continuation_pools(
                 continuations.iter().map(|(from, edge, continuation)| {
                     let (full_amount, rate) = match continuation {
@@ -2523,11 +2516,10 @@ fn search_candidates_inner(
                         native_only: rate.is_none(),
                     }
                 }),
-                limit - terminal_pools.len().min(terminal_slots),
+                crate::continuation_slots(limit, terminal_pools.len(), full_terminal),
                 true,
             );
             pool_limit_hit |= limited;
-            continuation_counts.insert(hop_group, retained.len());
             retained
         });
         for (from, edge, continuation) in continuations {
@@ -2613,61 +2605,32 @@ fn search_candidates_inner(
         }
     }
     execution.check_deadline()?;
-    if let Some(limit) = execution.max_pools_per_hop {
-        let mut full_by_group = BTreeMap::<usize, usize>::new();
-        for (index, (group, _, whole, _, _)) in candidates.iter().enumerate() {
-            if let Some(whole) = whole {
-                if full_by_group.get(group).is_none_or(|&best| {
-                    candidates[best].2.as_ref().is_some_and(|old| {
-                        compare_input_rates(whole, old).is_lt()
-                    })
-                }) {
-                    full_by_group.insert(*group, index);
-                }
-            }
-        }
-        for index in full_by_group.into_values() {
-            candidates[index].3 = true;
-        }
+    if execution.max_pools_per_hop.is_some() {
         let fundable_probe = |candidate: &ExactOutPathQuote| {
             refinement.is_none_or(|(_, max_input)| &candidate.amount_in <= max_input)
         };
-        candidates.sort_by(|a, b| {
-            a.0.cmp(&b.0)
-                .then_with(|| b.3.cmp(&a.3))
-                .then_with(|| fundable_probe(&b.1).cmp(&fundable_probe(&a.1)))
-                .then_with(|| compare_input_rates(a.4.as_ref().unwrap_or(&a.1), b.4.as_ref().unwrap_or(&b.1)))
-        });
-        let mut group = 0;
-        let mut retained = BTreeSet::new();
-        candidates.retain(|(candidate_group, candidate, _, _, _)| {
-            if group != *candidate_group {
-                group = *candidate_group;
-                retained.clear();
-            }
-            let pool_id = &candidate.edges[0].pool_id;
-            let terminal_limit = limit
-                - continuation_counts
-                    .get(&*candidate_group)
-                    .copied()
-                    .unwrap_or(0);
-            if retained.len() < terminal_limit || retained.contains(pool_id) {
-                retained.insert(pool_id.clone());
-                true
-            } else {
-                pool_limit_hit = true;
-                false
-            }
-        });
+        pool_limit_hit |= crate::retain_completed_pools(
+            &mut candidates,
+            &execution,
+            true,
+            |candidate| &candidate.0.edges,
+            |candidate| candidate.1.as_ref(),
+            compare_input_rates,
+            |a, b| {
+                fundable_probe(&b.0).cmp(&fundable_probe(&a.0)).then_with(|| {
+                    compare_input_rates(a.2.as_ref().unwrap_or(&a.0), b.2.as_ref().unwrap_or(&b.0))
+                })
+            },
+        )?;
         fallback = candidates
             .iter()
-            .filter_map(|(_, _, whole, _, _)| whole.as_ref())
+            .filter_map(|(_, whole, _)| whole.as_ref())
             .min_by(|a, b| compare_input_rates(a, b))
             .cloned();
     }
     let mut candidates: Vec<_> = candidates
         .into_iter()
-        .map(|(_, quote, whole, _, rate)| {
+        .map(|(quote, whole, rate)| {
             // A small shard can have a better rate without being a capacity
             // limit. Rank by that probe, but preserve the full fill already
             // priced within the cap for pair selection and single-route seeds.

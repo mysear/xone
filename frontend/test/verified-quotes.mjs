@@ -13,7 +13,8 @@ async function check(dir, kind) {
   const read = async file => JSON.parse(await readFile(join(dir, file), 'utf8'));
   const quote = parseQuoteResponse(await readFile(join(dir,'verified-quote.json'),'utf8'));
   const policy = quote.searchPolicyLimits?.policyVersion;
-  const reachable = policy === 'quote-search-policy/201';
+  const compete = policy === 'quote-search-policy/202';
+  const reachable = compete || policy === 'quote-search-policy/201';
   const feeRounding = reachable || policy === 'quote-search-policy/200';
   const curveSeeded = feeRounding || policy === 'quote-search-policy/199';
   const fundableDirect = curveSeeded || policy === 'quote-search-policy/198';
@@ -36,8 +37,9 @@ async function check(dir, kind) {
     });
     assert.equal(quote.searchPolicyLimits.finalCandidateRetentionPolicy,
       'KEEP_FULL_FALLBACK_AND_SPLIT_COVER_THEN_BEST_FUNDABLE_FULL_DIRECT');
-    const exactInStrategy = reachable ? 'FORWARD_TOKEN_BEAM_V39' : 'FORWARD_TOKEN_BEAM_V38';
-    const exactOutStrategy = reachable ? 'REVERSE_TOKEN_BEAM_V64' : 'REVERSE_TOKEN_BEAM_V63';
+    const [exactInStrategy,exactOutStrategy] = compete ? ['FORWARD_TOKEN_BEAM_V40','REVERSE_TOKEN_BEAM_V65']
+      : reachable ? ['FORWARD_TOKEN_BEAM_V39','REVERSE_TOKEN_BEAM_V64']
+      : ['FORWARD_TOKEN_BEAM_V38','REVERSE_TOKEN_BEAM_V63'];
     assert.equal(quote.quality.candidateSearch.strategy, kind === 'EXACT_OUT' ? exactOutStrategy : exactInStrategy);
     assert.equal(quote.searchPolicyHash,hash({version:policy,limits:quote.searchPolicyLimits,
       economicPolicyHash:quote.economicPolicyHash,exactInStrategy,exactOutStrategy}));

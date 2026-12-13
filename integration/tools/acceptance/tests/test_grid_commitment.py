@@ -130,14 +130,17 @@ class EvmCommitmentTest(unittest.TestCase):
         sign()
         self.assertEqual(q, self.grid['rows'][0]['response'])
         original = limits['policyVersion']
-        if original in ('quote-search-policy/200', 'quote-search-policy/201'):
+        versions = ('quote-search-policy/200', 'quote-search-policy/201', 'quote-search-policy/202')
+        if original in versions:
             # These revisions have identical limits, but not interchangeable
             # strategy IDs, even when all downstream commitments are rebuilt.
-            limits['policyVersion'] = ('quote-search-policy/200' if original == 'quote-search-policy/201'
-                                       else 'quote-search-policy/201')
-            sign()
-            with self.assertRaisesRegex(ValueError, 'search policy'):
-                verify(grid, self.cap, self.cap_sha, self.vm)
+            for other in versions:
+                if other == original:
+                    continue
+                limits['policyVersion'] = other
+                sign()
+                with self.assertRaisesRegex(ValueError, 'search policy'):
+                    verify(grid, self.cap, self.cap_sha, self.vm)
             limits['policyVersion'] = original
         limits['maxHops'] += 1
         sign()

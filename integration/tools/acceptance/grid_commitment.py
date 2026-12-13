@@ -34,9 +34,11 @@ PROCESS_LIMITS = '3cfbc4797cca5e507f9328d23ea541bb1b9171486794d02e94ff7e0b5867a0
 def _request_hash(req, q, out, process):
     limits = q['searchPolicyLimits']
     version = limits['policyVersion']
-    _require(version in {f'quote-search-policy/{i}' for i in range(192, 202)}, 'search version')
+    _require(version in {f'quote-search-policy/{i}' for i in range(192, 203)}, 'search version')
     revision = int(version.split('/')[1])
-    if revision >= 201:
+    if revision == 202:
+        forward, reverse = 'FORWARD_TOKEN_BEAM_V40', 'REVERSE_TOKEN_BEAM_V65'
+    elif revision == 201:
         forward, reverse = 'FORWARD_TOKEN_BEAM_V39', 'REVERSE_TOKEN_BEAM_V64'
     elif revision >= 198:
         forward, reverse = 'FORWARD_TOKEN_BEAM_V38', 'REVERSE_TOKEN_BEAM_V63'

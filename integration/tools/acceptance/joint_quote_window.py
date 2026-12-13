@@ -187,7 +187,7 @@ def fetch_quote(base, token, quote, timeout):
         return response.code, value
 
 
-V3_FEE_ROUNDING_POLICIES = ("quote-search-policy/200", "quote-search-policy/201")
+V3_FEE_ROUNDING_POLICIES = ("quote-search-policy/200", "quote-search-policy/201", "quote-search-policy/202")
 CURVE_SEEDED_POLICIES = ("quote-search-policy/199", *V3_FEE_ROUNDING_POLICIES)
 FUNDABLE_DIRECT_POLICIES = ("quote-search-policy/198", *CURVE_SEEDED_POLICIES)
 FEE_SEED_POLICIES = ("quote-search-policy/197", *FUNDABLE_DIRECT_POLICIES)
@@ -212,9 +212,12 @@ def audit_shared_search(quote):
     else:
         require("singleRouteCostSeedOrder" not in limits, "legacy policy claims fee seed order")
     if version in FUNDABLE_DIRECT_POLICIES:
-        strategies = ({"EXACT_IN": "FORWARD_TOKEN_BEAM_V39", "EXACT_OUT": "REVERSE_TOKEN_BEAM_V64"}
-                      if version == "quote-search-policy/201" else
-                      {"EXACT_IN": "FORWARD_TOKEN_BEAM_V38", "EXACT_OUT": "REVERSE_TOKEN_BEAM_V63"})
+        if version == "quote-search-policy/202":
+            strategies = {"EXACT_IN": "FORWARD_TOKEN_BEAM_V40", "EXACT_OUT": "REVERSE_TOKEN_BEAM_V65"}
+        elif version == "quote-search-policy/201":
+            strategies = {"EXACT_IN": "FORWARD_TOKEN_BEAM_V39", "EXACT_OUT": "REVERSE_TOKEN_BEAM_V64"}
+        else:
+            strategies = {"EXACT_IN": "FORWARD_TOKEN_BEAM_V38", "EXACT_OUT": "REVERSE_TOKEN_BEAM_V63"}
         require(limits.get("finalCandidateRetentionPolicy") ==
                 "KEEP_FULL_FALLBACK_AND_SPLIT_COVER_THEN_BEST_FUNDABLE_FULL_DIRECT",
                 "invalid direct retention policy")
