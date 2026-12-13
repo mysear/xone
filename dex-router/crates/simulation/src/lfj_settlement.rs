@@ -13,7 +13,6 @@ use xone_execution_preparation::{evm_native_cost, evm_rpc::LfjFees};
 
 mod ledger;
 mod mixed;
-pub use mixed::reconcile_mixed;
 
 /// Maximum number of complete signed swap observations accepted per local replay.
 pub const MAX_BLOCK_ORDERS: usize = 256;
@@ -174,8 +173,6 @@ struct Leg<'a> {
     executor: &'a str,
     recipient: &'a str,
     sell_x: bool,
-    input: &'a Amount,
-    output: &'a Amount,
 }
 
 fn check_log(
@@ -213,7 +210,12 @@ fn check_log(
 
 // Match the v2.1 decoder in chain-parser-go. Each bin credits the input
 // net of protocol fees, with X in the low half of each packed word.
-fn swaps(receipt: &Value, logs: &[Value], swap: &Leg<'_>, next_log: &mut u64) -> Result<()> {
+fn swaps(
+    receipt: &Value,
+    logs: &[Value],
+    swap: &Leg<'_>,
+    next_log: &mut u64,
+) -> Result<(Amount, Amount)> {
     let (mut spent, mut received) = (0u128, 0u128);
     let mut previous = None;
     for log in logs {
@@ -263,10 +265,10 @@ fn swaps(receipt: &Value, logs: &[Value], swap: &Leg<'_>, next_log: &mut u64) ->
             .checked_add(amount(2, !swap.sell_x)?)
             .ok_or_else(bad)?;
     }
-    if Amount(spent.into()) != *swap.input || Amount(received.into()) != *swap.output {
+    if spent == 0 || received == 0 {
         return Err(bad());
     }
-    Ok(())
+    Ok((Amount(spent.into()), Amount(received.into())))
 }
 
 /// An externally signed order in the same position as its transaction in the block.
@@ -284,27 +286,57 @@ pub fn reconcile(
     signed: &str,
     observation: &Value,
 ) -> Result<Value> {
-    let order = Order {
-        binding,
-        fees,
-        signed,
-    };
+    isolated(
+        Order {
+            binding,
+            fees,
+            signed,
+        },
+        observation,
+        false,
+    )
+}
+
+/// Reconcile an isolated two-hop order. Even ExactIn must reproduce the
+/// fixed quote as neither pool has been updated by an earlier transaction.
+pub fn reconcile_mixed(
+    binding: &Value,
+    fees: &LfjFees,
+    signed: &str,
+    observation: &Value,
+) -> Result<Value> {
+    isolated(
+        Order {
+            binding,
+            fees,
+            signed,
+        },
+        observation,
+        true,
+    )
+}
+
+fn isolated(order: Order<'_>, observation: &Value, mixed: bool) -> Result<Value> {
     let mut reports = check(
         &[order],
         observation,
         std::slice::from_ref(observation),
         true,
+        mixed,
     )
     .map_err(|_| bad())?;
     reports.pop().ok_or_else(bad)
 }
 
-/// Reconcile a complete local block containing only signed LFJ orders. Each
+/// Reconcile a local block of single-pool LFJ or two-hop LFJ/V3 orders. Each
 /// row projects the same block boundary balances onto the addresses it uses.
 /// Unknown or omitted transactions cannot be attributed to a swap.
 pub fn reconcile_block(orders: &[Order<'_>], observation: &Value) -> Result<Vec<Value>> {
     let rows = observation["rows"].as_array().ok_or_else(bad)?;
-    check(orders, observation, rows, false).map_err(|_| bad())
+    let mixed = orders
+        .first()
+        .is_some_and(|order| order.binding.get("lfj_first").is_some());
+    check(orders, observation, rows, false, mixed).map_err(|_| bad())
 }
 
 struct Cursor<'a> {
@@ -316,6 +348,7 @@ struct Cursor<'a> {
 
 struct Execution {
     swap: Swap,
+    intermediate: Option<mixed::Intermediate>,
     nonce: u64,
     success: bool,
     cost: evm_native_cost::NativeCost,
@@ -413,6 +446,7 @@ impl<'a> Cursor<'a> {
         self.index += 1;
         Ok(Execution {
             swap,
+            intermediate: None,
             nonce,
             success,
             cost,
@@ -426,6 +460,7 @@ fn check(
     observation: &Value,
     rows: &[Value],
     single: bool,
+    mixed: bool,
 ) -> Result<Vec<Value>> {
     if orders.len() != rows.len() || orders.len() > MAX_BLOCK_ORDERS {
         return Err(bad());
@@ -433,39 +468,48 @@ fn check(
     let block = &observation["block"];
     let mut cursor = Cursor::new(block, orders.len())?;
     let mut executions = Vec::with_capacity(rows.len());
+    let mut traded = false;
     for (order, row) in orders.iter().zip(rows) {
         for key in ["executor", "pool_state_hashes"] {
             if order.binding[key] != orders[0].binding[key] {
                 return Err(bad());
             }
         }
-        let swap = decode(order.binding)?;
-        let receipt = &row["receipt"];
-        let nonce = authenticated_lfj_call(
-            &swap.tx,
-            order.fees,
-            text(&receipt["transactionHash"])?,
-            order.signed,
-        )?
-        .nonce;
-        let execution = cursor.execute(swap, nonce, order.fees, &row["transaction"], receipt)?;
-        if execution.success {
-            let swap = &execution.swap;
-            let leg = Leg {
-                pool: PAIR,
-                executor: &swap.tx.to,
-                recipient: &swap.recipient,
-                sell_x: swap.sell_x,
-                input: &swap.input,
-                output: &swap.output,
-            };
-            swaps(
-                receipt,
-                receipt["logs"].as_array().ok_or_else(bad)?,
-                &leg,
-                &mut cursor.next_log,
-            )?;
-        }
+        let execution = if mixed {
+            mixed::execute(order, row, &mut cursor, traded)?
+        } else {
+            let swap = decode(order.binding)?;
+            let receipt = &row["receipt"];
+            let nonce = authenticated_lfj_call(
+                &swap.tx,
+                order.fees,
+                text(&receipt["transactionHash"])?,
+                order.signed,
+            )?
+            .nonce;
+            let execution =
+                cursor.execute(swap, nonce, order.fees, &row["transaction"], receipt)?;
+            if execution.success {
+                let swap = &execution.swap;
+                let leg = Leg {
+                    pool: PAIR,
+                    executor: &swap.tx.to,
+                    recipient: &swap.recipient,
+                    sell_x: swap.sell_x,
+                };
+                let (spent, received) = swaps(
+                    receipt,
+                    receipt["logs"].as_array().ok_or_else(bad)?,
+                    &leg,
+                    &mut cursor.next_log,
+                )?;
+                if spent != swap.input || received != swap.output {
+                    return Err(bad());
+                }
+            }
+            execution
+        };
+        traded |= execution.success;
         executions.push(execution);
         // Ganache may expose transaction-local indices in its receipt RPC.
         // If preserved separately, check them in addition to global eth_getLogs order.
@@ -522,6 +566,14 @@ impl Execution {
         });
         if let Some(i) = index {
             report["transactionIndex"] = json!(i.to_string());
+        }
+        if let Some(mid) = &self.intermediate {
+            if index.is_some() {
+                report["scope"] = json!("LOCAL_LFJ_V3_BLOCK");
+            }
+            report["intermediateDelivered"] = json!(mid.delivered);
+            report["intermediateSpent"] = json!(mid.spent);
+            report["intermediateSurplus"] = json!(mid.surplus);
         }
         report
     }

@@ -14,6 +14,7 @@ const {ethers} = runtime('ethers');
 const {compile} = require('./base_execution.cjs');
 const {address, word, codeHash} = require('./grid_v3.cjs');
 const {mapping, packed} = require('./grid_lfj.cjs');
+const {mineOrders} = require('./lfj_receipts.cjs');
 const target = '0x0000000000000000000000000000000000002230';
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 const witnessHash = 'c6b4cc972c7831a8b38fc4a74e8a46cc73e7646f79a01212490f0b6070e060b8';
@@ -134,8 +135,8 @@ async function replaySigned(orders, compiled, last, vm) {
     const storage = async (token, slot) => decimal(await rpc('eth_getStorageAt', token, slot, 'latest'));
     const balance = (token, account) => storage(token, mapping(account, 0));
     const root = await rpc('eth_getBlockByNumber', 'latest', false);
-    const isolated = [], owners = new Set();
-    assert.equal(orders.length, 4);
+    const cases = [], owners = new Set();
+    assert.equal(orders.length, 5);
     for (const [i, {latest, signedTransaction}] of orders.entries()) {
         const first = i % 2 === 0, exactIn = i >= 2;
         const {binding, callerNativeBalance, callerBalance, callerApproval} = latest;
@@ -181,8 +182,7 @@ async function replaySigned(orders, compiled, last, vm) {
             assert.equal(await storage(lb, word(5)), String(reserves));
             return point;
         }
-        async function mine(success) {
-            const checkpoint = await rpc('evm_snapshot');
+        async function fund(success) {
             const allowance = success ? dx : dx - 1n;
             await set(sell, mapping(owner, 0), callerBalance.observedBalance);
             await set(sell, allowanceSlot, allowance);
@@ -195,39 +195,101 @@ async function replaySigned(orders, compiled, last, vm) {
                 firstSell: String(first ? s.raw_reserve0 : liquidity), firstMid: String(first ? s.raw_reserve1 : liquidity),
                 secondMid: String(first ? liquidity : s.raw_reserve1), secondBuy: String(first ? liquidity : s.raw_reserve0),
             });
-            resetTrace();
-            await rpc('miner_stop');
-            assert.equal(await rpc('eth_sendRawTransaction', signedTransaction), tx.hash);
-            await rpc('evm_mine', s.timestamp + 2);
-            const block = await rpc('eth_getBlockByNumber', 'latest', false);
-            assert.deepEqual(block.transactions, [tx.hash]);
-            assert.equal(BigInt(block.timestamp), BigInt(s.timestamp + 2));
-            const receipt = await rpc('eth_getTransactionReceipt', tx.hash);
-            const transaction = await rpc('eth_getTransactionByHash', tx.hash);
-            for (const key of ['r', 's', 'v', 'yParity', 'raw']) delete transaction[key];
-            assert.equal(receipt.status, success ? '0x1' : '0x0');
-            assert.equal(receipt.blockHash, block.hash);
-            if (success) checkTrace();
-            const after = await balances();
-            const fee = BigInt(receipt.gasUsed) * BigInt(receipt.effectiveGasPrice);
-            const expected = {...before, nonce: '10', native: String(BigInt(before.native) - fee)};
-            if (success) {
-                const mid = BigInt(binding.mid_input), gross = BigInt(binding.mid_delivered);
-                const dy = BigInt(binding.expected_output);
-                Object.assign(expected, {payerSell: String(BigInt(before.payerSell) - dx), allowance: '0',
-                    recipientBuy: String(dy), payerMid: String(gross - mid),
-                    firstSell: String(BigInt(before.firstSell) + dx), firstMid: String(BigInt(before.firstMid) - gross),
-                    secondMid: String(BigInt(before.secondMid) + mid), secondBuy: String(BigInt(before.secondBuy) - dy)});
-            }
-            assert.deepEqual(after, expected);
-            await rpc('miner_start');
-            assert(await rpc('evm_revert', checkpoint));
-            assert.equal((await rpc('eth_getBlockByNumber', 'latest', false)).hash, root.hash);
-            return {block, transaction, receipt, before, after};
         }
-        isolated.push({success: await mine(true), revert: await mine(false)});
+        cases.push({first, exactIn, recipient, binding, dx, buy, balances, fund, hash: tx.hash, signedTransaction});
     }
-    return {isolated};
+    assert.equal(new Set(cases.map(c => c.recipient)).size, 1);
+    assert(!owners.has(cases[0].recipient));
+
+    // Decode actual hop amounts. A prior fill changes the V3 price, so
+    // an ExactIn can differ from its isolated quote on the shared branch.
+    function fill(c, receipt, isolated) {
+        const {first, exactIn, binding, dx} = c;
+        const logs = receipt.logs;
+        const uni = first ? logs.at(-1) : logs[0];
+        assert.equal(uni.address, v3);
+        const [delta0, delta1] = ethers.utils.defaultAbiCoder.decode(['int256', 'int256'], uni.data)
+            .map(n => BigInt(n.toString()));
+        let paid = 0n, sent = 0n;
+        const mask = (1n << 128n) - 1n;
+        for (const log of first ? logs.slice(0, -1) : logs.slice(1)) {
+            assert.equal(log.address, lb);
+            const words = log.data.slice(2).match(/.{64}/g).map(h => BigInt('0x' + h));
+            assert.equal(words.length, 6);
+            const input = words[1] + words[5]; // net bin input plus protocol share
+            paid += first ? input & mask : input >> 128n;
+            sent += first ? words[2] >> 128n : words[2] & mask;
+        }
+        const [spent, gross, mid, dy] = first ? [paid, sent, delta1, -delta0] : [delta0, -delta1, paid, sent];
+        assert.equal(spent, dx);
+        assert(mid > 0n && gross >= mid && dy >= BigInt(binding.min_output));
+        if (exactIn) assert.equal(gross, mid);
+        if (!exactIn || isolated) {
+            assert.equal(gross, BigInt(binding.mid_delivered));
+            assert.equal(mid, BigInt(binding.mid_input));
+            assert.equal(dy, BigInt(binding.expected_output));
+        }
+        return {gross, mid, dy};
+    }
+
+    async function mine(indices, short) {
+        const checkpoint = await rpc('evm_snapshot');
+        const pending = new Map();
+        for (const i of indices) {
+            const c = cases[i], success = i !== short;
+            await c.fund(success);
+            pending.set(c.hash, {c, success});
+        }
+        assert.equal(pending.size, indices.length);
+        resetTrace();
+        const {block, rows} = await mineOrders(rpc, pending, s.timestamp + 2);
+        const received = {[btc]: 0n, [usdt]: 0n};
+        let lbBtc = BigInt(s.raw_reserve0), lbUsd = BigInt(s.raw_reserve1);
+        let uniUsdt = liquidity, uniUsd = liquidity;
+        for (const {transaction, receipt} of rows) {
+            const item = pending.get(transaction.hash);
+            if (!item.success) continue;
+            const {c} = item;
+            const {gross, mid, dy} = fill(c, receipt, rows.length === 1);
+            item.refund = gross - mid;
+            received[c.buy] += dy;
+            lbBtc += c.first ? c.dx : -dy;
+            lbUsd += c.first ? -gross : mid;
+            uniUsdt += c.first ? -dy : c.dx;
+            uniUsd += c.first ? mid : -gross;
+        }
+        if (rows.length > 1 || indices[0] !== short) checkTrace();
+        for (const {transaction, receipt, before, after} of rows) {
+            const {c, success, refund} = pending.get(transaction.hash);
+            const fee = BigInt(receipt.gasUsed) * BigInt(receipt.effectiveGasPrice);
+            assert.deepEqual(after, {...before, nonce: '10', native: String(BigInt(before.native) - fee),
+                recipientBuy: String(received[c.buy]),
+                firstSell: String(c.first ? lbBtc : uniUsdt), firstMid: String(c.first ? lbUsd : uniUsd),
+                secondMid: String(c.first ? uniUsd : lbUsd), secondBuy: String(c.first ? uniUsdt : lbBtc),
+                ...(success ? {payerSell: String(BigInt(before.payerSell) - c.dx),
+                    allowance: '0', payerMid: String(refund)} : {})});
+        }
+        await rpc('miner_start');
+        assert(await rpc('evm_revert', checkpoint));
+        assert.equal((await rpc('eth_getBlockByNumber', 'latest', false)).hash, root.hash);
+        return {block, rows};
+    }
+    async function single(i, success) {
+        const {block, rows: [{transaction, receipt, before, after}]} = await mine([i], success ? null : i);
+        return {block, transaction, receipt, before, after};
+    }
+    const isolated = [];
+    for (const i of cases.keys()) {
+        isolated.push({success: await single(i, true), revert: await single(i, false)});
+    }
+    const blocks = [
+        await mine([0, 2, 3, 4, 1], 1),
+        await mine([1, 3, 2, 4, 0], 0),
+    ];
+    assert.equal(blocks[0].block.number, blocks[1].block.number);
+    assert.notEqual(blocks[0].block.hash, blocks[1].block.hash);
+    assert.notDeepEqual(blocks[0].block.transactions, blocks[1].block.transactions);
+    return {isolated, blocks};
 }
 
 async function run(raw, orders, last, compiled, signed) {
@@ -426,7 +488,7 @@ async function main() {
 
 main().catch(error => {
     if (process.argv[2] === '--signed') {
-        const at = error.stack?.match(/lfj_v3\.cjs:\d+:\d+/);
+        const at = error.stack?.match(/lfj_(?:v3|receipts)\.cjs:\d+:\d+/);
         console.error('LFJ/V3 signed replay failed', at?.[0] || '');
     } else console.error(error);
     process.exitCode = 1;

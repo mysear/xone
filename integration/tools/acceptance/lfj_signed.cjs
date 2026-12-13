@@ -11,6 +11,7 @@ const {compile} = require('./base_execution.cjs');
 const {withLfjArchive, mapping, packed} = require('./grid_lfj.cjs');
 const {prepare, target} = require('./lfj_execution.cjs');
 const {word} = require('./grid_v3.cjs');
+const {mineOrders} = require('./lfj_receipts.cjs');
 const decimal = value => String(BigInt(value === '0x' ? 0 : value));
 
 async function replay(orders, archive) {
@@ -85,53 +86,21 @@ async function replay(orders, archive) {
             await c.fund(success);
             pending.set(c.hash, {c, success});
         }
-        for (const item of pending.values()) item.before = await item.c.balances();
+        assert.equal(pending.size, indices.length);
         reads.clear();
         writes.length = 0;
         executed.clear();
-        // Mine at the preflight clock. Equal tips do not prescribe ordering.
-        await rpc('miner_stop');
-        for (const {c} of pending.values()) {
-            assert.equal(await rpc('eth_sendRawTransaction', c.signedTransaction), c.hash);
-        }
-        await rpc('evm_mine', s.timestamp + 2);
-        const block = await rpc('eth_getBlockByNumber', 'latest', false);
-        assert.equal(BigInt(block.timestamp), BigInt(s.timestamp + 2));
-        assert.equal(block.transactions.length, indices.length);
-        assert.deepEqual(new Set(block.transactions), new Set(pending.keys()));
+        const {block, rows} = await mineOrders(rpc, pending, s.timestamp + 2);
         assert(executed.has(id) && executed.has(s.implementation));
         for (const key of reads) assert(installed.has(key), 'unarchived LFJ read');
-        const logs = await rpc('eth_getLogs', {fromBlock: block.number, toBlock: block.number});
-        let offset = 0;
-        const rows = [];
         const pool = {...reserve}, received = {[x]: 0n, [y]: 0n};
-        for (const hash of block.transactions) {
-            const {c, success, before} = pending.get(hash);
-            const receipt = await rpc('eth_getTransactionReceipt', hash);
-            const transaction = await rpc('eth_getTransactionByHash', hash);
-            for (const key of ['r', 's', 'v', 'yParity', 'raw']) delete transaction[key];
-            assert.equal(receipt.blockHash, block.hash);
-            assert.equal(receipt.status, success ? '0x1' : '0x0');
-            assert.equal(receipt.logs.length > 0, success);
-            // Ganache numbers receipt logs within a transaction. Keep those
-            // indices and use block-wide logs only after matching every field.
-            const receiptLogIndices = receipt.logs.map(log => log.logIndex);
-            receipt.logs = receipt.logs.map((log, local) => {
-                const global = logs[offset];
-                assert.equal(BigInt(log.logIndex), BigInt(local));
-                assert.equal(BigInt(global.logIndex), BigInt(offset++));
-                assert.deepEqual(log, {...global, logIndex: log.logIndex});
-                return global;
-            });
+        for (const {c, success} of pending.values()) {
             if (success) {
                 pool[c.sell] += c.dx;
                 pool[c.buy] -= c.dy;
                 received[c.buy] += c.dy;
             }
-            const after = await c.balances();
-            rows.push({transaction, receipt, before, after, receiptLogIndices});
         }
-        assert.equal(offset, logs.length);
         // The same recipient and pair see the aggregate movement of all
         // successful trades, even when this particular payer's call reverted.
         for (const {transaction, receipt, before, after} of rows) {
@@ -179,7 +148,7 @@ async function main() {
 
 main().catch(error => {
     // Provider and decoding exceptions may include raw request parameters.
-    const locations = String(error.stack).match(/lfj_signed\.cjs:\d+:\d+/g) || [];
+    const locations = String(error.stack).match(/lfj_(?:signed|receipts)\.cjs:\d+:\d+/g) || [];
     console.error('Local LFJ replay failed', locations.slice(0, 4).join(' '));
     process.exitCode = 1;
 });

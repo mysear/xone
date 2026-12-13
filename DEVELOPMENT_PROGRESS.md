@@ -2076,6 +2076,16 @@ Avalanche BTC.b 与 USDT 经 USDC 的双向 ExactIn 和 ExactOut 已接入[本�
 
 沿用第十七轮归档和受控代币。以上是隔离的单交易区块，尚未验证双跳多笔共享池结算和恢复。未向外部节点提交交易，现场验收后置，生产准入关闭。
 
+### 真实兑换第十九轮（2026-12-13）
+
+Avalanche 双跳路线已接入[共享池整块核账](dex-router/crates/simulation/src/lfj_settlement/mixed.rs)和[本地结算日志](dex-router/crates/quote-api/src/execution_receipts/lfj.rs)。在同块已有成功成交后，ExactIn 根据实际两池事件、签名最低到账量和整块余额核算。ExactOut 继续严格核对指定金额和退款。双跳日志版本 4 保存中间交付、支出和退款，单池继续使用版本 3。
+
+[五笔签名交易专项](integration/artifacts/local/execution-round19.sHBfUl/fresh227.log)先隔离执行，再从相同池快照生成两个同高度分支，分别减少不同付款人的授权。每块四笔成功、一笔回滚。第五笔输入 331,500 个 BTC.b 最小单位，报价 100,045,268，按实际出块顺序的两次到账为 100,045,260 和 100,045,270 个 USDT 最小单位。独立 Q96 复算一致。两个分支分别退回 239 和 0 个 USDC 最小单位。隔离执行拒绝 265 次改动，整块拒绝 50 次。三次日志修订覆盖两次分支替换、冲突拒绝、重试、重启、截断恢复和损坏拒绝。[旧版模板](integration/artifacts/local/execution-round19.sHBfUl/old227.log)、[单池](integration/artifacts/local/execution-round19.sHBfUl/single227.log)和 [Base 双池](integration/artifacts/local/execution-round19.sHBfUl/base227.log)兼容复验通过。
+
+[统一回归](integration/artifacts/local/execution-round19.sHBfUl/regress227.log)通过 310 项，失败 0 项，默认忽略 36 项，本轮相关专项已另跑。
+
+沿用受控代币和归档池，日志按高度独立核账，未证明跨高度父子关系、主网收录或终局。未向外部节点提交交易，生产准入关闭。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

@@ -1,6 +1,6 @@
 use super::{
-    bad, check_log, data, decimal, evm_native_cost, hash, intrinsic, json, number, swaps, text,
-    Amount, Cursor, Execution, Leg, LfjFees, Result, Swap, Value,
+    bad, check_log, data, intrinsic, number, swaps, text, Amount, Cursor, Execution, Leg, Order,
+    Result, Swap, Value,
 };
 use crate::op_transaction::authenticated_lfj_v3_call;
 use revm::primitives::U256;
@@ -8,30 +8,36 @@ use xone_domain::v3;
 use xone_execution_plan::lfj_v3::BoundSwap;
 use xone_execution_preparation::evm_rpc::validate_lfj_v3_binding;
 
-const LFJ: &str = "0x2d8c887a9b691f2b185d76cb3f7408163bc6717d";
-const UNI: &str = "0x804226ca4edb38e7ef56d16d16e92dc3223347a0";
+pub(super) const LFJ: &str = "0x2d8c887a9b691f2b185d76cb3f7408163bc6717d";
+pub(super) const UNI: &str = "0x804226ca4edb38e7ef56d16d16e92dc3223347a0";
 
-/// Reconcile a single signed LFJ/V3 order against a trusted fixed snapshot.
-/// Both hops must match the quote even for ExactIn. Live ExactIn contracts
-/// allow different fills down to minOut, which this replay does not attest.
-pub fn reconcile_mixed(
-    binding: &Value,
-    fees: &LfjFees,
-    signed: &str,
-    observation: &Value,
-) -> Result<Value> {
-    check(binding, fees, signed, observation).map_err(|_| bad())
+pub(super) struct Intermediate {
+    pub(super) delivered: Amount,
+    pub(super) spent: Amount,
+    pub(super) surplus: Amount,
 }
 
-fn check(binding: &Value, fees: &LfjFees, signed: &str, row: &Value) -> Result<Value> {
-    let bound: BoundSwap = serde_json::from_value(binding.clone()).map_err(|_| bad())?;
-    let block = &row["block"];
+pub(super) fn execute(
+    order: &Order<'_>,
+    row: &Value,
+    cursor: &mut Cursor<'_>,
+    traded: bool,
+) -> Result<Execution> {
+    let bound: BoundSwap = serde_json::from_value(order.binding.clone()).map_err(|_| bad())?;
+    let block = cursor.block;
     let receipt = &row["receipt"];
-    let mut cursor = Cursor::new(block, 1)?;
     let (recipient, deadline) = validate_lfj_v3_binding(&bound, number(&block["timestamp"])?)?;
     let tx = &bound.transaction;
-    let nonce =
-        authenticated_lfj_v3_call(tx, fees, text(&receipt["transactionHash"])?, signed)?.nonce;
+    let nonce = authenticated_lfj_v3_call(
+        tx,
+        order.fees,
+        text(&receipt["transactionHash"])?,
+        order.signed,
+    )?
+    .nonce;
+    // validate_lfj_v3_binding verified the selector and exact ABI length.
+    let abi = hex::decode(&tx.data[2..]).map_err(|_| bad())?;
+    let exact_in = abi.len() == 4 + 6 * 32;
     let swap = Swap {
         tx: tx.clone(),
         recipient,
@@ -39,60 +45,87 @@ fn check(binding: &Value, fees: &LfjFees, signed: &str, row: &Value) -> Result<V
         input: bound.max_input.clone(),
         output: bound.expected_output.clone(),
         deadline,
-        intrinsic: intrinsic(&hex::decode(&tx.data[2..]).map_err(|_| bad())?),
+        intrinsic: intrinsic(&abi),
     };
-    let execution = cursor.execute(swap, nonce, fees, &row["transaction"], receipt)?;
-    if execution.success {
-        events(&bound, &execution.swap, receipt, &mut cursor.next_log)?;
-    }
-    cursor.finish()?;
-    balances(&bound, &execution, row)?;
-    let mut report = execution.report(binding, block, &hash(row)?, None);
-    for (key, amount) in [
-        ("intermediateDelivered", &bound.mid_delivered),
-        ("intermediateSpent", &bound.mid_input),
-        ("intermediateSurplus", &bound.intermediate_surplus),
-    ] {
-        report[key] = if execution.success {
-            json!(amount)
-        } else {
-            json!("0")
-        };
-    }
-    Ok(report)
+    let mut execution = cursor.execute(swap, nonce, order.fees, &row["transaction"], receipt)?;
+    execution.intermediate = Some(if execution.success {
+        events(
+            &bound,
+            &mut execution.swap,
+            receipt,
+            &mut cursor.next_log,
+            traded && exact_in,
+        )?
+    } else {
+        Intermediate {
+            delivered: Amount::zero(),
+            spent: Amount::zero(),
+            surplus: Amount::zero(),
+        }
+    });
+    Ok(execution)
 }
 
-fn events(bound: &BoundSwap, swap: &Swap, receipt: &Value, next: &mut u64) -> Result<()> {
+fn events(
+    bound: &BoundSwap,
+    swap: &mut Swap,
+    receipt: &Value,
+    next: &mut u64,
+    reprice: bool,
+) -> Result<Intermediate> {
     let logs = receipt["logs"].as_array().ok_or_else(bad)?;
     let first = Leg {
         pool: if bound.lfj_first { LFJ } else { UNI },
         executor: &swap.tx.to,
         recipient: &swap.tx.to,
         sell_x: true,
-        input: &swap.input,
-        output: &bound.mid_delivered,
     };
     let second = Leg {
         pool: if bound.lfj_first { UNI } else { LFJ },
         executor: &swap.tx.to,
         recipient: &swap.recipient,
         sell_x: false,
-        input: &bound.mid_input,
-        output: &swap.output,
     };
     // A V3 swap emits exactly one Swap. LFJ emits one per crossed bin.
-    if bound.lfj_first {
+    let ((paid, delivered), (spent, received)) = if bound.lfj_first {
         let (last, bins) = logs.split_last().ok_or_else(bad)?;
-        swaps(receipt, bins, &first, next)?;
-        v3_swap(receipt, last, &second, next)
+        (
+            swaps(receipt, bins, &first, next)?,
+            v3_swap(receipt, last, &second, next)?,
+        )
     } else {
         let (head, bins) = logs.split_first().ok_or_else(bad)?;
-        v3_swap(receipt, head, &first, next)?;
-        swaps(receipt, bins, &second, next)
+        (
+            v3_swap(receipt, head, &first, next)?,
+            swaps(receipt, bins, &second, next)?,
+        )
+    };
+    // Only ExactIn after a successful swap can diverge from this snapshot.
+    // In that case all USDC from the first leg must fund the second leg.
+    if paid != swap.input
+        || received < bound.min_output
+        || (reprice && delivered != spent)
+        || (!reprice
+            && (delivered != bound.mid_delivered
+                || spent != bound.mid_input
+                || received != bound.expected_output))
+    {
+        return Err(bad());
     }
+    swap.output = received;
+    Ok(Intermediate {
+        delivered,
+        spent,
+        surplus: bound.intermediate_surplus.clone(),
+    })
 }
 
-fn v3_swap(receipt: &Value, log: &Value, leg: &Leg<'_>, next: &mut u64) -> Result<()> {
+fn v3_swap(
+    receipt: &Value,
+    log: &Value,
+    leg: &Leg<'_>,
+    next: &mut u64,
+) -> Result<(Amount, Amount)> {
     check_log(
         receipt,
         log,
@@ -107,9 +140,11 @@ fn v3_swap(receipt: &Value, log: &Value, leg: &Leg<'_>, next: &mut u64) -> Resul
     } else {
         (sent, paid)
     };
-    if paid != leg.input.to_be_bytes()?
-        || U256::from_be_slice(sent).wrapping_neg()
-            != U256::from_be_bytes(leg.output.to_be_bytes()?)
+    let paid = Amount::from_be_bytes(paid)?;
+    let sent =
+        Amount::from_be_bytes(&U256::from_be_slice(sent).wrapping_neg().to_be_bytes::<32>())?;
+    if !(1..=128).contains(&paid.0.bits())
+        || !(1..=128).contains(&sent.0.bits())
         || raw[96..112] != [0; 16]
     {
         return Err(bad());
@@ -127,46 +162,5 @@ fn v3_swap(receipt: &Value, log: &Value, leg: &Leg<'_>, next: &mut u64) -> Resul
     {
         return Err(bad());
     }
-    Ok(())
-}
-
-fn balances(bound: &BoundSwap, execution: &Execution, row: &Value) -> Result<()> {
-    let before = |name: &str| decimal(&row["before"][name]);
-    let after = |name: &str| decimal(&row["after"][name]);
-    let native = before("native")?;
-    evm_native_cost::validate_maximum_funding(&execution.cost, &native)?;
-    if before("nonce")? != Amount(execution.nonce.into())
-        || after("nonce")? != Amount(execution.nonce.checked_add(1).ok_or_else(bad)?.into())
-        || native.0 != after("native")?.0 + &execution.cost.execution_fee.0
-        || before("executorMid")? != after("executorMid")?
-    {
-        return Err(bad());
-    }
-    if execution.success {
-        if before("allowance")? != bound.max_input || after("allowance")? != Amount::zero() {
-            return Err(bad());
-        }
-        // The full first-hop delivery must fit before spending or refunding it.
-        Amount::checked(before("executorMid")?.0 + &bound.mid_delivered.0)?;
-    } else if before("allowance")? != after("allowance")? {
-        return Err(bad());
-    }
-    let zero = Amount::zero();
-    for (name, credit, amount) in [
-        ("payerSell", false, &bound.max_input),
-        ("firstSell", true, &bound.max_input),
-        ("firstMid", false, &bound.mid_delivered),
-        ("secondMid", true, &bound.mid_input),
-        ("secondBuy", false, &bound.expected_output),
-        ("recipientBuy", true, &bound.expected_output),
-        ("payerMid", true, &bound.intermediate_surplus),
-    ] {
-        let change = if execution.success { amount } else { &zero };
-        let (a, b) = (before(name)?, after(name)?);
-        let (higher, lower) = if credit { (b, a) } else { (a, b) };
-        if higher.0 != lower.0 + &change.0 {
-            return Err(bad());
-        }
-    }
-    Ok(())
+    Ok((paid, sent))
 }

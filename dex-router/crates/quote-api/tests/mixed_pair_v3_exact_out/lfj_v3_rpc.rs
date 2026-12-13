@@ -20,7 +20,6 @@ pub(super) async fn verify(api: &Api, rows: &mut [Value], runtime: &str) {
     assert_eq!(rows.len(), 4, "RPC replay requires XONE_LFJ_V3_BOTH=1");
     let target = rows[0]["build"]["transaction"]["to"].as_str().unwrap();
     let archive = rpc::Archive::read(target, runtime, true);
-    let mut cases = Vec::new();
     for (index, row) in rows.iter_mut().enumerate() {
         row["rpc"] = archive
             .verify(
@@ -31,8 +30,20 @@ pub(super) async fn verify(api: &Api, rows: &mut [Value], runtime: &str) {
                 rpc::Order::Fixed(index),
             )
             .await;
+    }
+    // The four small calls can round to the same output under both orders.
+    // A larger ExactIn stays in the same LFJ bin and V3 liquidity interval
+    // but exposes the price impact of earlier trades in the block.
+    let mut larger = rows[2]["request"].clone();
+    larger["sellAmount"] = json!("331500");
+    let mut cases = Vec::new();
+    for (index, mut req) in rows
+        .iter()
+        .map(|row| row["request"].clone())
+        .chain([larger])
+        .enumerate()
+    {
         let (key, caller) = signed::identity();
-        let mut req = row["request"].clone();
         req["caller"] = json!(caller);
         let q = if req["kind"] == "EXACT_IN" {
             api.quote(serde_json::from_value(req.clone()).unwrap())
@@ -42,15 +53,20 @@ pub(super) async fn verify(api: &Api, rows: &mut [Value], runtime: &str) {
                 .await
         }
         .unwrap();
-        for name in [
-            "kind",
-            "consumedIn",
-            "grossBuyAmount",
-            "minBuyAmount",
-            "intermediateSurplus",
-            "outputSurplus",
-        ] {
-            assert_eq!(q[name], row["response"][name]);
+        if let Some(row) = rows.get(index) {
+            for name in [
+                "kind",
+                "consumedIn",
+                "grossBuyAmount",
+                "minBuyAmount",
+                "intermediateSurplus",
+                "outputSurplus",
+            ] {
+                assert_eq!(q[name], row["response"][name]);
+            }
+        } else {
+            assert_eq!(q["consumedIn"], "331500");
+            assert_eq!(q["grossBuyAmount"], "100045268");
         }
         let template = build(api, &q, json!({}), StatusCode::OK).await;
         assert_eq!(template["transaction"]["from"], caller);
@@ -64,8 +80,8 @@ pub(super) async fn verify(api: &Api, rows: &mut [Value], runtime: &str) {
             )
             .await;
     }
-    assert_eq!(cases.len(), rows.len());
-    println!("LFJ/V3: four funding, simulation and latest checks, four ephemeral signatures, changed proxies, head, nonce, output, refund and permission rejections");
+    assert_eq!(cases.len(), rows.len() + 1);
+    println!("LFJ/V3: four fixed orders, five ephemeral signatures, changed proxies, head, nonce, output, refund and permission rejections");
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../../integration/tools/acceptance/lfj_v3.cjs");
     let window = PathBuf::from(std::env::var_os("XONE_AVALANCHE_WINDOW").unwrap());

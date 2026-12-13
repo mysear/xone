@@ -16,7 +16,7 @@ mod block;
 
 pub(super) fn run(script: &OsStr, reports: &Path, cases: &[Case]) {
     let mixed = cases[0].latest["executionAdapterVersion"] == "xone-lfj-v3/1";
-    assert_eq!(cases.len(), if mixed { 4 } else { 6 });
+    assert_eq!(cases.len(), if mixed { 5 } else { 6 });
     let cap = if mixed {
         signed::MIXED_CAP
     } else {
@@ -150,10 +150,8 @@ pub(super) fn run(script: &OsStr, reports: &Path, cases: &[Case]) {
                 report["nativeFee"], report["spent"], report["received"]);
         }
     }
-    if !mixed {
-        let blocks = replay["blocks"].as_array().unwrap();
-        block::check(cases, &fees, blocks);
-    }
+    let blocks = replay["blocks"].as_array().unwrap();
+    block::check(cases, &fees, blocks, mixed);
 }
 
 fn quantity(value: &Value) -> u64 {

@@ -178,6 +178,8 @@ ExactIn 调用 `executeExactIn`，把第一跳实际收到的 USDC 全部投入�
 
 本地回放可用 `xone_simulation::lfj_settlement::reconcile_mixed` 核对单笔签名交易。调用方提供可信的报价绑定、费用上限和本地虚拟机观测。成功时，两池事件和余额变动须与固定快照报价逐项一致，包括 ExactIn 的中间量和最终实收。合约允许在最低到账量以上成交，固定快照核账的判据更严格。回滚时核对费用和 nonce，并确认代币及授权没有变化。该结果无法证明主网收录或终局。
 
+整块回放使用 `reconcile_block`，同一块内的订单须使用相同的执行器及池快照。双跳路线的首笔成功交易仍须匹配快照。之后的 ExactIn 以两池事件中的实际成交量核对中间币流向与最终到账，仍须满足签名中的最低到账量。ExactOut 按签名中的指定金额和退款核对。每行的 `before`、`after` 记录区块首尾余额，按账户与代币合并后验证。用 `LfjReplayJournal` 保存核账摘要，按高度和修订号处理重复记录及同高度区块替换。日志不验证区块间的父子关系。
+
 旧版执行器仅支持 ExactOut。启用 ExactIn 前需部署含 `executeExactIn` 的新版合约，并同时更新 `target`、`code_sha256` 和目标白名单。模板构建阶段不会读取节点上的运行时代码。
 
 Base 的 `aerodrome-slipstream-context` 池可与表中的 Base 池组合。动态费用按调用者的原始地址计算，缺少相应费用记录时该池不能参与报价。共享池按执行顺序更新价格、奖励和预言机观测。组合报价在 `quality.pathPolicy` 中标为 `BASE_SLIPSTREAM_SINGLE_ROUTE_ORIGIN_BOUND_EXTERNAL_CALLBACK_FUNDING` 或 `BASE_SLIPSTREAM_ORDERED_ROUTES_ORIGIN_BOUND_EXTERNAL_CALLBACK_FUNDING`。

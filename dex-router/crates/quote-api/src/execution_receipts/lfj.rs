@@ -42,6 +42,57 @@ struct Report {
     native_fee: Amount,
     effective_gas_price: Amount,
     transaction_index: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_amount"
+    )]
+    intermediate_delivered: Option<Amount>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_amount"
+    )]
+    intermediate_spent: Option<Amount>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_amount"
+    )]
+    intermediate_surplus: Option<Amount>,
+}
+
+// Old single-pair entries omit these fields. Explicit null is not an amount.
+fn present_amount<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<Amount>, D::Error> {
+    Amount::deserialize(d).map(Some)
+}
+
+impl Report {
+    fn validate_route(&self, version: u32) -> Result<()> {
+        match (
+            version,
+            self.scope.as_str(),
+            &self.intermediate_delivered,
+            &self.intermediate_spent,
+            &self.intermediate_surplus,
+        ) {
+            (3, "LOCAL_LFJ_BLOCK", None, None, None) => Ok(()),
+            (4, "LOCAL_LFJ_V3_BLOCK", Some(delivered), Some(spent), Some(surplus))
+                if delivered.0.bits() <= 128
+                    && delivered.0 == &spent.0 + &surplus.0
+                    && match self.status.as_str() {
+                        "SUCCEEDED" => spent != &Amount::zero(),
+                        "REVERTED" => delivered == &Amount::zero(),
+                        _ => false,
+                    } =>
+            {
+                Ok(())
+            }
+            _ => Err(err(CORRUPT)),
+        }
+    }
 }
 
 fn digest(value: &str) -> bool {
@@ -73,8 +124,7 @@ impl Record {
 
     fn validate(&self) -> Result<u64> {
         let height = decimal(&self.block_number)?;
-        if self.schema_version != 3
-            || height == 0
+        if height == 0
             || !hex_hash(&self.block_hash)
             || !(1..=MAX_BLOCK_ORDERS).contains(&self.reports.len())
         {
@@ -83,10 +133,10 @@ impl Record {
         let mut seen = BTreeSet::new();
         let mut total_gas = 0u64;
         for (i, r) in self.reports.iter().enumerate() {
+            r.validate_route(self.schema_version)?;
             let gas = decimal(&r.gas_used)?;
             total_gas = total_gas.checked_add(gas).ok_or_else(|| err(CORRUPT))?;
-            if r.scope != "LOCAL_LFJ_BLOCK"
-                || r.finalized
+            if r.finalized
                 || r.block_hash != self.block_hash
                 || r.transaction_index != i.to_string()
                 || !hex_hash(&r.transaction_hash)
@@ -185,7 +235,11 @@ impl LfjReplayJournal {
             return Err(err("RECEIPT_JOURNAL_LIMIT"));
         }
         let record = Record {
-            schema_version: 3,
+            schema_version: if reports[0]["scope"] == "LOCAL_LFJ_V3_BLOCK" {
+                4
+            } else {
+                3
+            },
             revision: expected_revision
                 .checked_add(1)
                 .ok_or_else(|| err(CONFLICT))?,
