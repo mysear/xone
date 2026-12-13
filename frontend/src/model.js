@@ -1488,16 +1488,28 @@ export function evmPreparedSimulationAvailable(quote,chain) {
     (quote.chainKey==='evm:56'&&pools.length===1&&pools[0].protocol==='pancake-v3'&&
       pools[0].execution?.pancakeBlockContextRefresh===true));
 }
-function router02ReturnMatches(q,tx) {
+function router02ExecutionMatches(q,p,{execution:tx,matches_plan,actual_input_consumed:debit,actual_buy_amount:credit}) {
   const route=q.routes[0],path=route.path??route;
   if (q.routes.length!==1 || !path.edges.length || path.tokens.length!==path.edges.length+1 ||
-      !path.edges.every(edge=>['uniswap-v2','uniswap-v2-complete'].includes(edge.protocol))) return false;
+      !path.edges.every(edge=>['uniswap-v2','uniswap-v2-complete'].includes(edge.protocol)) ||
+      !isHeight(tx.gas_refunded) || typeof tx.output!=='string' || !/^0x(?:[0-9a-f]{2})*$/.test(tx.output)) return false;
+  if (!matches_plan) {
+    // The worker classifies return bytes independently of execution status.
+    // For failed plans only the balance probes establish actual token amounts.
+    const classification=tx.output==='0x'?'EMPTY':
+      tx.output.length===258 && tx.output.startsWith('0x'+abiWord(32)+abiWord(2))?'ABI_UINT256_ARRAY_2':'OPAQUE';
+    if (tx.return_classification!==classification) return false;
+    if (tx.status==='SUCCESS') return tx.halt_reason===null;
+    if (debit!=='0' || credit!=='0' || tx.gas_refunded!==0) return false;
+    if (tx.status==='REVERT') return tx.halt_reason===null;
+    return tx.status==='HALT' && typeof tx.halt_reason==='string' && tx.halt_reason.trim().length>0 &&
+      tx.output==='0x' && BigInt(tx.gas_used)===BigInt(p.feeContext.gas_limit);
+  }
   // Router02 returns one amount per token. ExactIn quotes only bind the
   // endpoints, whereas ExactOut also supplies the full intermediate vector.
   const count=path.tokens.length;
-  if (tx.return_classification!==(count===2?'ABI_UINT256_ARRAY_2':'OPAQUE') ||
-      typeof tx.output!=='string' || tx.output.length!==2+(2+count)*64 ||
-      !/^0x[0-9a-f]+$/.test(tx.output) || !tx.output.startsWith('0x'+abiWord(32)+abiWord(count)+abiWord(q.consumedIn)) ||
+  if (tx.status!=='SUCCESS' || tx.halt_reason!==null || tx.return_classification!==(count===2?'ABI_UINT256_ARRAY_2':'OPAQUE') ||
+      tx.output.length!==2+(2+count)*64 || !tx.output.startsWith('0x'+abiWord(32)+abiWord(count)+abiWord(q.consumedIn)) ||
       !tx.output.endsWith(abiWord(q.grossBuyAmount))) return false;
   if (q.kind==='EXACT_OUT') return route.amounts.length===count && route.amounts.every(isAmount) &&
     tx.output==='0x'+[32,count,...route.amounts].map(abiWord).join('');
@@ -1545,9 +1557,11 @@ function router02CostsMatch(q,p,e,{gas,price,cost,burned,returned,same}) {
 // additionally commits to an outer envelope containing the output target.
 async function preparedWorkerMatches(q,p,e,pancake) {
   const {commitment_hash,...payload}=e.preparedExecution;
-  const {execution:tx,native_fees:native,balances,observations}=e.outcome;
+  const {execution:tx,native_fees:native,balances,observations,actual_input_consumed:debit,actual_buy_amount:credit}=e.outcome;
   const f=p.fundingObservation,fee=p.feeContext;
   const nested=!pancake && q.kind==='EXACT_OUT';
+  const divergentExactIn=!pancake && q.kind==='EXACT_IN' && tx.status==='SUCCESS' &&
+    e.outcome.matches_plan===false && e.verification.success===false;
   if (!digestHex(payload.preparation_hash) || (nested ? !digestHex(payload.exact_out_preparation_hash) :
       payload.exact_out_preparation_hash!==undefined) || e.bindingHash!==p.bindingHash ||
       !sameJson(e.executor,p.binding.executor)||!sameJson(e.transaction,p.binding.transaction)||
@@ -1555,15 +1569,16 @@ async function preparedWorkerMatches(q,p,e,pancake) {
       e.verification.level!=='LOCAL_EVM_EXECUTED'||e.verification.verified!==false||
       e.outcome.authority!==e.authority||e.outcome.plan_validation!=='BOUND_REVALIDATED'||
       e.outcome.signed_transaction_hash!==undefined||e.outcome.refund!=='0'||
-      e.outcome.unused_input_budget!==(q.kind==='EXACT_OUT'?String(BigInt(p.inputLimit)-BigInt(q.consumedIn)):undefined)||
-      tx.status!=='SUCCESS'||![e.bundleHash,e.workerHash,e.outcome.source_fixture_hash,e.outcome.receipt_hash,
+      !isAmount(debit)||!isAmount(credit)||(!divergentExactIn && BigInt(debit)>BigInt(p.inputLimit))||
+      e.outcome.unused_input_budget!==(q.kind==='EXACT_OUT'?String(BigInt(p.inputLimit)-BigInt(debit)):undefined)||
+      ![e.bundleHash,e.workerHash,e.outcome.source_fixture_hash,e.outcome.receipt_hash,
         tx.post_state_digest].every(digestHex)||
       commitment_hash!==await executionDigest(payload)) return false;
   if (pancake) {
     if (q.chainKey!=='evm:56'||p.executionAdapterVersion!=='pancake-v3/bsc-official-swap-router-single-1'||
         p.component.preparation!==undefined||e.productionReady!==false||e.independentExecutionVerified!==false||
         e.outcome.simulator_version!=='provided-local-state/pancake-v3-shanghai-v1'||
-        tx.return_classification!=='ABI_UINT256'||!digestHex(tx.logs_hash)||
+        tx.status!=='SUCCESS'||tx.return_classification!=='ABI_UINT256'||!digestHex(tx.logs_hash)||
         tx.output!=='0x'+abiWord(p.binding.quoted_result)) return false;
   } else {
     const version=e.outcome.simulator_version;
@@ -1572,9 +1587,9 @@ async function preparedWorkerMatches(q,p,e,pancake) {
         e.executor.adapter_version!==p.executionAdapterVersion || e.simulationReviewHash!==undefined ||
         ![e.productionReady,e.independentExecutionVerified,e.signed,e.submitted].every(v=>v===undefined||v===false) ||
         ['approval','allowance_reset','wrap','op_fees'].some(key=>key in e.outcome) ||
-        !/^0x[0-9a-f]{40}$/.test(e.executionCoinbase) || tx.halt_reason!==null || !isHeight(tx.gas_refunded) ||
+        !/^0x[0-9a-f]{40}$/.test(e.executionCoinbase) ||
         (atomic ? !digestHex(tx.logs_hash) : version!=='provided-local-state/shanghai-v2'||tx.logs_hash!==undefined) ||
-        !router02ReturnMatches(q,tx) || !router02ObservationsMatch(q,p,e.outcome)) return false;
+        !router02ExecutionMatches(q,p,e.outcome) || !router02ObservationsMatch(q,p,e.outcome)) return false;
   }
   const nonce=BigInt(fee.nonce),gas=tx.gas_used;
   if (q.chainKey!=='evm:'+fee.chain_id || !sameJson(e.transactionContext,{chain_id:BigInt(fee.chain_id),nonce,gas_limit:BigInt(fee.gas_limit),
@@ -1603,8 +1618,8 @@ async function preparedWorkerMatches(q,p,e,pancake) {
     (same?native.coinbase_before===native.caller_before&&native.coinbase_after===native.caller_after:
       BigInt(native.coinbase_after)-BigInt(native.coinbase_before)===cost-burned)&&
     balances.caller_sell_before===f.token_balance&&
-    BigInt(balances.caller_sell_before)-BigInt(balances.caller_sell_after)===BigInt(q.consumedIn)&&
-    BigInt(balances.recipient_buy_after)-BigInt(balances.recipient_buy_before)===BigInt(q.grossBuyAmount);
+    BigInt(balances.caller_sell_before)-BigInt(balances.caller_sell_after)===BigInt(debit)&&
+    BigInt(balances.recipient_buy_after)-BigInt(balances.recipient_buy_before)===BigInt(credit);
 }
 
 // The Router checks the trie proofs. The browser can check their reported
@@ -1646,29 +1661,51 @@ function pancakeSourceMatches(quote,preparation,evidence,checkHeader,refresh,con
     Number.isSafeInteger(proof.storageSlots)&&proof.storageSlots>0&&proof.storageSlots<=65536;
 }
 
-export async function evmPreparedEvidenceMatches(quote,preparation,evidence,unsignedHash,checkPancakeSourceState=false,checkPancakeSourceHeader=false,refreshPancakeSourceState=false,refreshPancakeBlockContext=false,discoverPancakeStorage=false,chain) {
-  const kind=quote?.kind||'EXACT_IN';
-  const route=quote?.routes?.[0];
-  const pancake=(route?.path??route)?.edges?.[0]?.protocol==='pancake-v3';
+function preparedEnvelopeMatches(quote,preparation,evidence,unsignedHash,pancake,success) {
+  const kind=quote?.kind;
   const nested=kind==='EXACT_OUT'&&!pancake;
   const component=nested?preparation?.component?.preparation:preparation?.component;
   const result=evidence?.preparedExecution;
-  if (!(quote && preparation?.ready && result && /^[0-9a-f]{64}$/.test(unsignedHash)
+  return (kind==='EXACT_IN'||kind==='EXACT_OUT') && preparation?.ready===true && !!result && digestHex(unsignedHash)
     && evidence.quoteKind===kind && evidence.quoteId===quote.quoteId && evidence.planHash===quote.planHash
     && evidence.quoteViewId===quote.quoteViewId && preparation.quoteViewId===quote.quoteViewId
     && evidence.apiPreparationHash===preparation.preparationHash
     && evidence.rpcPreparationHash===preparation.rpcPreparation?.rpc_preparation_hash
     && result.preparation_hash===component?.preparation_hash && result.unsigned_transaction_hash===unsignedHash
     && (!nested||result.exact_out_preparation_hash===preparation.component?.exact_out_preparation_hash)
-    && evidence.verification?.success===true && evidence.verified===false
+    && evidence.verification?.success===success && evidence.verified===false
     && evidence.authority==='PROVIDED_LOCAL_STATE' && evidence.fees?.chainFeeCompleteness==='LOCAL_EVM_ONLY'
-    && result.simulation?.verified===false && result.simulation?.matches_plan===true
+    && result.simulation?.verified===false && result.simulation.matches_plan===success
     && preparation.requiredInput===quote.consumedIn
     && preparation.inputLimit===(kind==='EXACT_OUT'?quote.maxSellAmount:quote.consumedIn)
-    && result.simulation?.actual_input_consumed===quote.consumedIn
-    && evidence.outcome?.actual_input_consumed===quote.consumedIn
-    && evidence.outcome?.actual_buy_amount===quote.grossBuyAmount
-    && result.simulation?.actual_buy_amount===quote.grossBuyAmount)) return false;
+    && (!success || (result.simulation.actual_input_consumed===quote.consumedIn
+      && result.simulation.actual_buy_amount===quote.grossBuyAmount));
+}
+
+// A reconciled failure is diagnostic only. Never promote it to signing evidence.
+export async function router02FailureText(q,p,e,unsignedHash) {
+  try {
+    if (!preparedEnvelopeMatches(q,p,e,unsignedHash,false,false) || e.sourceAccountProofs!==undefined ||
+        !await preparedWorkerMatches(q,p,e,false)) return '';
+    const {execution,actual_input_consumed:debit,actual_buy_amount:credit,unused_input_budget:unused}=e.outcome;
+    const reason=execution.status==='REVERT'?'交易回滚（REVERT）':
+      execution.status==='HALT'?'执行中止（HALT）':'执行结果与计划不符';
+    const excess=BigInt(debit)-BigInt(p.inputLimit);
+    const budget=q.kind==='EXACT_OUT'?' · 未用输入预算 '+unused:
+      excess>0n?' · 警告，超出输入上限 '+excess+'（最小单位）':'';
+    return `本地 EVM 模拟未通过 · ${reason} · 实际输入 ${debit} / 到账 ${credit}（最小单位）${budget}`+
+      ` · Gas ${execution.gas_used} · 执行费 ${e.fees.evmFeeWei} wei · 付款人原生币净支出 ${e.costs.payerNetNativeDebit} wei · 仅为本地模拟，未广播`;
+  } catch (error) {
+    if (error instanceof TypeError || error instanceof RangeError || error instanceof SyntaxError) return '';
+    throw error;
+  }
+}
+
+export async function evmPreparedEvidenceMatches(quote,preparation,evidence,unsignedHash,checkPancakeSourceState=false,checkPancakeSourceHeader=false,refreshPancakeSourceState=false,refreshPancakeBlockContext=false,discoverPancakeStorage=false,chain) {
+  const route=quote?.routes?.[0];
+  const pancake=(route?.path??route)?.edges?.[0]?.protocol==='pancake-v3';
+  const result=evidence?.preparedExecution;
+  if (!preparedEnvelopeMatches(quote,preparation,evidence,unsignedHash,pancake,true)) return false;
   if (![checkPancakeSourceState,checkPancakeSourceHeader,refreshPancakeSourceState,refreshPancakeBlockContext,discoverPancakeStorage].every(v=>typeof v==='boolean')) return false;
   if (discoverPancakeStorage&&!refreshPancakeBlockContext) return false;
   if (refreshPancakeBlockContext&&!refreshPancakeSourceState) return false;

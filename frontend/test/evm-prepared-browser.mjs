@@ -28,6 +28,7 @@ assert.equal(sha(await readFile(source)),sha(await readFile(binary)));
 const child=spawn(binary,[infoFile,origin],{cwd:root,env:{...process.env,XONE_EVM_PREPARED_HTTP:'bank'},stdio:['ignore','pipe','pipe']});
 const log=createWriteStream(path.join(output,'harness.log'));child.stdout.pipe(log);child.stderr.pipe(log);
 const report={passed:false,checks:[],rejected:{},scope:'RETAINED_ORIGINAL_BANK_RPC_PREPARED_ACTUAL_BROWSER_WORKER',publicTransactionsSubmitted:false,production_ready:false};let browser,page;
+const diagnostics=[];
 const encode=value=>JSON.stringify(value,(_,v)=>typeof v==='bigint'?JSON.rawJSON(v.toString()):v);
 const increment=value=>String(BigInt(value)+1n);
 function recommit(e){
@@ -40,7 +41,6 @@ async function checkMutations(kind,response,evidence){
  const {commitment_hash,...payload}=evidence.preparedExecution;
  assert.equal(hash(payload),commitment_hash);
  assert.deepEqual(payload.simulation,evidence.outcome);
- const rejected=report.rejected[kind]=[];
  const digest='00'.repeat(32);
  const envelope={
   commitment:e=>e.preparedExecution.commitment_hash=digest,
@@ -77,11 +77,15 @@ async function checkMutations(kind,response,evidence){
   budget:e=>e.outcome.unused_input_budget=increment(e.outcome.unused_input_budget??'0'),
   allowance_call:e=>e.outcome.observations.find(o=>o.phase==='caller_allowance_before').calldata='0x'
  };
- const url=response.url();
- const headers={'access-control-allow-origin':origin,'content-type':'application/json'};
  const success=await page.textContent('#preparation');
  assert.equal(success.match(/本地EVM独立执行通过/g)?.length,1);
  assert(!success.includes('独立模拟失败'));
+ await checkReplays(kind,response,evidence,envelope,committed,success);
+}
+async function checkReplays(kind,response,evidence,envelope,committed,expected){
+ const rejected=report.rejected[kind]=[];
+ const url=response.url();
+ const headers={'access-control-allow-origin':origin,'content-type':'application/json'};
  let body,loading;
  const intercept=async route=>{
   if(route.request().method()!=='POST') return route.continue();
@@ -108,9 +112,73 @@ async function checkMutations(kind,response,evidence){
    assert.equal(await replay(changed,name),'独立模拟失败：独立模拟证据与当前EVM交易不一致',kind+' '+name);
    rejected.push(name);
   }
-  assert.equal(await replay(evidence,'restored'),success);
+  assert.equal(await replay(evidence,'restored'),expected);
   report.checks.push(`${kind}_valid_retry_replaces_previous_failure`);
  }finally{await page.unroute(url,intercept);}
+}
+async function simulateWithGas(kind,gas){
+ await page.fill('#evmGasLimit',String(gas));
+ assert(await page.isDisabled('#independentButton') && await page.isDisabled('#downloadButton'));
+ const post=suffix=>page.waitForResponse(r=>r.url().endsWith(suffix)&&r.request().method()==='POST');
+ const funded=post('/v1/quotes'),prepared=post('/prepare-evm');
+ await page.click('#prepareButton');
+ const read=async pending=>{
+  const response=await pending;
+  assert.equal(response.status(),200);
+  return parseQuoteResponse(await response.text());
+ };
+ const q=await read(funded),p=await read(prepared);
+ assert.equal(q.kind,kind);
+ assert.equal(p.quoteId,q.quoteId);
+ assert.equal(p.ready,true);
+ assert.equal(BigInt(p.feeContext.gas_limit),BigInt(gas));
+ await page.waitForFunction(()=>!document.querySelector('#independentButton').disabled);
+ const simulated=post('/simulate-evm');
+ await page.click('#independentButton');
+ const e=await read(simulated);
+ assert.equal(e.quoteId,q.quoteId);
+ assert.equal(e.apiPreparationHash,p.preparationHash);
+ assert.equal(e.preparedExecution.unsigned_transaction_hash,sha(Buffer.from(p.unsignedTransaction.slice(2),'hex')));
+ await page.waitForFunction(()=>!document.querySelector('#independentButton').disabled);
+ return {q,p,e,response:await simulated,display:await page.textContent('#preparation')};
+}
+async function checkLowGas(kind,gas,status){
+ const {q,p,e,response,display}=await simulateWithGas(kind,gas);
+ const {execution:tx,native_fees:native,balances}=e.outcome;
+ const {commitment_hash,...payload}=e.preparedExecution;
+ assert.equal(hash(payload),commitment_hash);
+ assert.deepEqual(payload.simulation,e.outcome);
+ assert.equal(e.verification.success,false);
+ assert.equal(tx.status,status);
+ assert.equal(e.outcome.matches_plan,false);
+ assert.equal(e.outcome.actual_input_consumed,'0');
+ assert.equal(e.outcome.actual_buy_amount,'0');
+ assert.equal(balances.caller_sell_before,balances.caller_sell_after);
+ assert.equal(balances.recipient_buy_before,balances.recipient_buy_after);
+ assert.equal(e.outcome.unused_input_budget,kind==='EXACT_OUT'?p.inputLimit:undefined);
+ const fee=BigInt(tx.gas_used)*BigInt(e.fees.gasPriceWei);
+ const net=BigInt(native.caller_before)-BigInt(native.caller_after);
+ assert(fee>0n && fee===net);
+ assert.equal(e.fees.evmFeeWei,String(fee));
+ const reason=status==='REVERT'?'交易回滚（REVERT）':'执行中止（HALT）';
+ const budget=kind==='EXACT_OUT'?' · 未用输入预算 '+p.inputLimit:'';
+ assert.equal(display,'本地 EVM 模拟未通过 · '+reason+' · 实际输入 0 / 到账 0（最小单位）'+budget+
+  ' · Gas '+tx.gas_used+' · 执行费 '+fee+' wei · 付款人原生币净支出 '+net+' wei · 仅为本地模拟，未广播');
+ assert(await page.isDisabled('#walletSign') && await page.isDisabled('#walletSubmit'));
+ const key=kind+'-'+status,file=key+'.json';
+ // Omit the RPC transcript. Keep the unsigned bytes, amounts and worker receipt for independent checks.
+ const {rpcObservations,...publicPreparation}=p;
+ await writeFile(path.join(output,file),encode({quote:q,prepared:publicPreparation,evidence:e,display})+'\n');
+ diagnostics.push(file);
+ await checkReplays(key,response,e,{
+  fee:x=>x.fees.evmFeeWei=increment(x.fees.evmFeeWei),
+  success:x=>x.verification.success=true
+ },{
+  credit:x=>x.outcome.actual_buy_amount='1',
+  debit:x=>x.outcome.balances.caller_sell_after='0',
+  budget:x=>x.outcome.unused_input_budget=increment(x.outcome.unused_input_budget??'0')
+ },display);
+ report.checks.push(key+'_preserves_fee_and_zero_token_transfers');
 }
 report.harnessSha256=sha(await readFile(binary));
 try{
@@ -139,7 +207,7 @@ try{
   assert.equal(bound.status(),200,JSON.stringify(q));
   assert.equal(bound.request().postDataJSON().mode,kind);
   assert.equal(q.kind,kind);
-  const pr=await prepared;const p=await pr.json();assert.equal(pr.status(),200,JSON.stringify(p));assert.equal(p.ready,true);currentPreparation=p;
+  const pr=await prepared;const p=await pr.json();assert.equal(pr.status(),200,JSON.stringify(p));assert.equal(p.ready,true);
   await page.waitForFunction(()=>!document.querySelector('#independentButton').disabled);report.checks.push(`${kind}_runtime_bank_enables_prepared_independent_action`);
   const simulated=page.waitForResponse(r=>r.url().endsWith('/simulate-evm')&&r.request().method()==='POST');await page.click('#independentButton');const sr=await simulated;const raw=await sr.text();assert.equal(sr.status(),200,raw);const evidence=parseQuoteResponse(raw);
   assert.equal(evidence.apiPreparationHash,p.preparationHash);assert.equal(evidence.planHash,q.planHash);assert.equal(evidence.quoteViewId,q.quoteViewId);
@@ -159,6 +227,15 @@ try{
   await writeFile(path.join(output,`${kind}-evidence.json`),raw+'\n');await page.screenshot({path:path.join(output,`${kind}-desktop.png`),fullPage:true});
   await checkMutations(kind,sr,evidence);
   report.checks.push(`${kind}_contradictory_execution_and_recommitted_receipts_rejected`);
+  await checkLowGas(kind,50000,'REVERT');
+  // Leave only a small amount over the intrinsic calldata cost so the
+  // caller exhausts gas before a nested token transfer can revert.
+  await checkLowGas(kind,23200,'HALT');
+  const restored=await simulateWithGas(kind,500000);
+  currentPreparation=restored.p;
+  assert.equal(restored.e.verification.success,true);
+  assert(restored.display.includes('本地EVM独立执行通过') && !restored.display.includes('模拟未通过'));
+  report.checks.push(kind+'_normal_gas_recovers_after_failed_execution');
  }
  report.checks.push('changed_unsigned_wire_digest_is_rejected_by_browser');
  // Re-prepare after editing fees; the old UI result and transaction cannot survive the change.
@@ -169,7 +246,7 @@ try{
  await page.setViewportSize({width:390,height:844});await page.screenshot({path:path.join(output,'mobile-complete.png'),fullPage:true});
  assert(await page.locator('#evmFeeOptions').isVisible());report.checks.push('mobile_layout_keeps_fee_and_result_details_visible');
  report.artifacts={};
- for(const file of ['EXACT_IN-evidence.json','EXACT_OUT-evidence.json','EXACT_IN-desktop.png','EXACT_OUT-desktop.png','mobile-complete.png'])report.artifacts[file]=sha(await readFile(path.join(output,file)));
+ for(const file of ['EXACT_IN-evidence.json','EXACT_OUT-evidence.json','EXACT_IN-desktop.png','EXACT_OUT-desktop.png','mobile-complete.png',...diagnostics])report.artifacts[file]=sha(await readFile(path.join(output,file)));
  report.passed=true;
 }catch(error){report.error=String(error.stack||error);if(page)await page.screenshot({path:path.join(output,'failure.png'),fullPage:true}).catch(()=>{});throw error;}
 finally{await writeFile(path.join(output,'report.json'),JSON.stringify(report,null,2)+'\n');await browser?.close();child.kill('SIGTERM');server.close();log.end();await rm(temp,{recursive:true,force:true});}

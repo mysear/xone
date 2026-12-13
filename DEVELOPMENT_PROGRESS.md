@@ -2426,6 +2426,12 @@ BSC 钱包返回签名后再次核对后继区块与模拟摘要。核签与登�
 
 [API 与集成](integration/artifacts/local/execution-round71.j0KLzN/f71rust.log)224＋12 项通过，9 项默认忽略。[前端](integration/artifacts/local/execution-round71.j0KLzN/f71unit.log)143 项通过。初轮 BSC 回放期间重新构建导致执行程序身份检查失败，固定终版构建后[签名 VM 专项](integration/artifacts/local/execution-round71.j0KLzN/f71bsc.log)通过 4 次兑换和 4 次授权回滚。均为受控本地环境，未在主网广播，生产准入关闭。
 
+### 真实兑换第七十二轮（2026-12-13）
+
+[Router02 失败核账](frontend/README.md#router02-独立本地模拟)区分交易回滚、执行中止和执行结果偏离计划。页面核对交易、余额、授权、费用和未用预算后才显示本地失败收付及付款人原生币净支出。失败结果不写入成功模拟记录。复审发现 ExactIn 已执行但超额扣款会被隐藏，现按实测余额列出超出上限的数额，仍判定失败。超额 1 个原子单位与其他计划偏差使用合成测试。
+
+[五档 Gas 回放](integration/artifacts/local/execution-round72.tUllxY/f72range.log)中，ExactIn 和 ExactOut 在 23,200 和 30,000 Gas 下中止，50,000 和 100,000 下回滚，125,000 下成功。8 次失败均无代币收付，模拟费用与余额一致。[本地 Chrome](integration/artifacts/local/execution-round72.tUllxY/f72router/report.json)完成 23 项流程检查、拒绝 78 项变异，正常 Gas 重试恢复。[前端](integration/artifacts/local/execution-round72.tUllxY/f72unit.log)146 项通过，BSC 模拟浏览器回归 28 组通过。未连接个人钱包或在主网广播，生产准入关闭。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

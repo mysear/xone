@@ -142,7 +142,9 @@ unset XONE_API_EVM_PREPARATION_DIR
 
 Router 配置了匹配的本地执行状态时，准备完成后点击「独立本地模拟」。页面会重算执行承诺，核对待签名交易、交易返回金额、付款人与收款人的余额变化、授权额度和执行费。ExactOut 按输入上限检查授权，未用预算留在付款账户。模拟使用本地上海规则，费用只涵盖本地 EVM 执行，不能据此判断链上最终扣款。
 
-在仓库根目录运行以下命令可用本地 Router、执行进程和 Chrome 验证两种报价模式。需要 Playwright 和 Chrome。若 Playwright 安装在项目外，请将 `PLAYWRIGHT_MODULE` 指向其模块目录。
+模拟未通过时，页面区分交易回滚、执行中止和执行结果偏离计划。只有回执与本次准备、余额及费用相符时，页面才显示本地模拟的收付与费用。回滚和中止时应无代币收付，仍会消耗模拟 Gas。ExactIn 模拟若出现额外扣款，页面会列出超出输入上限的数量，单位为输入代币的最小单位。ExactOut 的未用预算无需退款。若证据不一致，请重新检查交易准备和本地执行状态。模拟不会广播交易或产生链上扣款。
+
+在仓库根目录运行以下命令可用本地 Router、执行进程和 Chrome 验证两种报价模式、低 Gas 回滚与正常重试。需要 Playwright 和 Chrome。若 Playwright 安装在项目外，请将 `PLAYWRIGHT_MODULE` 指向其模块目录。
 
 ```sh
 export CARGO_TARGET_DIR="$PWD/dex-router/target"

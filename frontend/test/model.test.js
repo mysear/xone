@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
-import {parseQuoteResponse} from '../src/model.js';
+import {parseQuoteResponse,router02FailureText} from '../src/model.js';
 import {hash} from './build-fixture.js';
 import {router02Evidence} from './router02-evidence.js';
 import {poolCombinationText, poolSnapshotMatches, poolSnapshotPath, quoteRequest, quoteVerificationMatches} from '../src/model.js';
@@ -175,6 +175,14 @@ test('EVM independent simulation requires every selected pool runtime and retain
  assert.equal(evmPreparedSimulationAvailable(q,chain),true);
  assert.equal(evmPreparedSimulationAvailable(q,{...chain,pools:[{...pool,execution:{evmPreparation:true}}]}),false);
 });
+function changeRouterMeasurement(evidence,change){
+ const edited=structuredClone(evidence),prep=edited.preparedExecution;
+ change(prep.simulation);
+ edited.outcome=structuredClone(prep.simulation);
+ delete prep.commitment_hash;
+ prep.commitment_hash=hash(prep);
+ return edited;
+}
 for(const kind of ['in','out']) test('Router02 exact-'+kind+' requires complete worker evidence and funding',async()=>{
  const form=parseQuoteResponse(await readFile(new URL('./evm-preparation/exact-'+kind+'.json',import.meta.url),'utf8'));
  const {prepared:p,quote}=form;
@@ -182,6 +190,7 @@ for(const kind of ['in','out']) test('Router02 exact-'+kind+' requires complete 
  const digest=evidence.preparedExecution.unsigned_transaction_hash;
  const matches=e=>evmPreparedEvidenceMatches(quote,p,e,digest);
  assert.equal(await matches(evidence),true);
+ assert.equal(await router02FailureText(quote,p,evidence,digest),'');
  assert.equal(await evmPreparedEvidenceMatches(quote,{...p,inputLimit:'5'},evidence,digest),false);
  assert.equal(await evmPreparedEvidenceMatches(quote,p,evidence,'00'.repeat(32)),false);
  for(const key of ['quoteId','quoteViewId','apiPreparationHash','rpcPreparationHash','bindingHash','planHash']){
@@ -217,12 +226,92 @@ for(const kind of ['in','out']) test('Router02 exact-'+kind+' requires complete 
   s=>s.execution.sender_nonce_after++,
   s=>s.unused_input_budget='1'
  ]){
-  const edited=structuredClone(evidence),prep=edited.preparedExecution;
-  change(prep.simulation);
-  edited.outcome=structuredClone(prep.simulation);
-  delete prep.commitment_hash;
-  prep.commitment_hash=hash(prep);
-  assert.equal(await matches(edited),false,String(change));
+  assert.equal(await matches(changeRouterMeasurement(evidence,change)),false,String(change));
+ }
+});
+for(const kind of ['in','out']) test('Router02 exact-'+kind+' reconciles failed execution separately from success',async()=>{
+ const form=parseQuoteResponse(await readFile(new URL('./evm-preparation/exact-'+kind+'.json',import.meta.url),'utf8'));
+ const {prepared:p,quote:q}=form;
+ for(const [failure,reason] of [['REVERT','交易回滚'],['HALT','执行中止'],['MISMATCH','执行结果与计划不符']]){
+  const evidence=router02Evidence(form,failure);
+  const digest=evidence.preparedExecution.unsigned_transaction_hash;
+  const explain=e=>router02FailureText(q,p,e,digest);
+  const text=await explain(evidence);
+  const debit=failure==='MISMATCH'?BigInt(q.consumedIn)-1n:0n;
+  const credit=failure==='MISMATCH'?BigInt(q.grossBuyAmount)-1n:0n;
+  const gas=evidence.outcome.execution.gas_used,fee=BigInt(gas)*BigInt(evidence.fees.gasPriceWei);
+  for(const part of [reason,`实际输入 ${debit} / 到账 ${credit}`,`Gas ${gas}`,`执行费 ${fee} wei`,
+      `付款人原生币净支出 ${fee} wei`,'未广播']){
+   assert(text.includes(part),failure+' missing '+part);
+  }
+  if(kind==='out') assert(text.includes(`未用输入预算 ${BigInt(q.maxSellAmount)-debit}`));
+  else assert(!text.includes('未用输入预算'));
+  assert(!text.includes('OutOfGas'));
+  assert.equal(await evmPreparedEvidenceMatches(q,p,evidence,digest),false);
+  assert.equal(await router02FailureText(q,p,evidence,'00'.repeat(32)),'');
+  if(failure==='MISMATCH'){
+   // The measured transfers reconcile, but could not survive a revert.
+   const reverted=changeRouterMeasurement(evidence,s=>Object.assign(s.execution,
+    {status:'REVERT',output:'0x',return_classification:'EMPTY',gas_refunded:0}));
+   assert.equal(await explain(reverted),'');
+  }
+  for(const change of [
+   e=>e.verification.success=true,
+   e=>e.productionReady=true,
+   e=>e.apiPreparationHash='00'.repeat(32),
+   e=>e.costs.callerApproval.observedAllowance='0',
+   e=>e.costs.payerNetNativeDebit='0',
+   e=>e.fees.evmFeeWei='0',
+   e=>e.outcome.execution.gas_used++
+  ]){
+   const edited=structuredClone(evidence);
+   change(edited);
+   assert.equal(await explain(edited),'',String(change));
+  }
+  // Even a consistent public commitment cannot justify contradictory measurements.
+  for(const change of [
+   s=>s.matches_plan=true,
+   s=>s.execution.status='OTHER',
+   s=>s.execution.halt_reason=failure==='HALT'?null:'untrusted',
+   s=>s.execution.return_classification='OPAQUE',
+   s=>s.execution.sender_nonce_after++,
+   s=>s.native_fees.caller_after='0',
+   s=>s.observations.find(o=>o.phase==='caller_allowance_before').output='0x'+'0'.repeat(64),
+   s=>s.balances.caller_sell_after='0',
+   s=>s.balances.recipient_buy_after='1',
+   s=>s.unused_input_budget='1',
+   s=>s.refund='1'
+  ]) assert.equal(await explain(changeRouterMeasurement(evidence,change)),'',String(change));
+ }
+});
+test('Router02 reports a measured ExactIn overcharge only as a failure diagnostic',async()=>{
+ for(const kind of ['in','out']){
+  const form=parseQuoteResponse(await readFile(new URL('./evm-preparation/exact-'+kind+'.json',import.meta.url),'utf8'));
+  const {prepared:p,quote:q}=form;
+  const debit=BigInt(p.inputLimit)+1n;
+  // The nominal ABI amounts are unchanged. The caller's balance proves an extra debit.
+  const failed=changeRouterMeasurement(router02Evidence(form),s=>{
+   s.matches_plan=false;
+   s.actual_input_consumed=String(debit);
+   const after=BigInt(s.balances.caller_sell_before)-debit;
+   s.balances.caller_sell_after=String(after);
+   s.observations.find(o=>o.phase==='caller_sell_after').output='0x'+after.toString(16).padStart(64,'0');
+   if(kind==='out') s.unused_input_budget='-1';
+  });
+  failed.verification.success=false;
+  const digest=failed.preparedExecution.unsigned_transaction_hash;
+  assert.equal(await evmPreparedEvidenceMatches(q,p,failed,digest),false);
+  const text=await router02FailureText(q,p,failed,digest);
+  if(kind==='out'){
+   assert.equal(text,'');
+   continue;
+  }
+  assert(text.includes('执行结果与计划不符') && text.includes('超出输入上限 1（最小单位）'));
+  assert(text.includes(`实际输入 ${debit} / 到账 ${q.grossBuyAmount}`));
+  const inconsistent=changeRouterMeasurement(failed,s=>{
+   s.observations.find(o=>o.phase==='caller_sell_after').output='0x'+'0'.repeat(64);
+  });
+  assert.equal(await router02FailureText(q,p,inconsistent,digest),'');
  }
 });
 test('addressed ExactOut candidates require the matching chain, protocol and pool result', () => {

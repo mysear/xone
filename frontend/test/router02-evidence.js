@@ -6,12 +6,16 @@ import {hash} from './build-fixture.js';
 const word=n=>BigInt(n).toString(16).padStart(64,'0');
 const balance=account=>'0x70a08231'+word(account);
 
-export function router02Evidence({prepared:p,quote:q}){
+export function router02Evidence({prepared:p,quote:q},failure){
   const {fundingObservation:f,feeContext:fee,bindingHash}=p;
   const exactOut=q.kind==='EXACT_OUT',component=exactOut?p.component.preparation:p.component;
   const {buyToken,recipient}=q.executionBinding;
-  const balances={caller_sell_before:f.token_balance,caller_sell_after:String(BigInt(f.token_balance)-BigInt(q.consumedIn)),
-    recipient_buy_before:'0',recipient_buy_after:q.grossBuyAmount};
+  const rolledBack=failure==='REVERT'||failure==='HALT';
+  // A completed call can still diverge from the quoted amounts.
+  const measured=value=>rolledBack?'0':failure==='MISMATCH'?String(BigInt(value)-1n):value;
+  const debit=measured(q.consumedIn),credit=measured(q.grossBuyAmount);
+  const balances={caller_sell_before:f.token_balance,caller_sell_after:String(BigInt(f.token_balance)-BigInt(debit)),
+    recipient_buy_before:'0',recipient_buy_after:credit};
   const probe=(phase,target,calldata,amount)=>({phase,target,calldata,output:'0x'+word(amount),
     usage:{executions:1,gas_used:25000,input_bytes:(calldata.length-2)/2,instructions:100,reads:3,read_bytes:128}});
   const observations=[
@@ -22,17 +26,19 @@ export function router02Evidence({prepared:p,quote:q}){
     probe('recipient_buy_after',buyToken,balance(recipient),balances.recipient_buy_after)
   ];
   // Same next-block base fee and gas usage as the loopback worker captures.
-  const nonce=Number(fee.nonce),gas=exactOut?104574:104566,base=226958867n;
+  const nonce=Number(fee.nonce),base=226958867n;
+  const gas=failure==='HALT'?Number(fee.gas_limit):failure==='REVERT'?49986:exactOut?104574:104566;
   const price=base+BigInt(fee.max_priority_fee_per_gas),charge=price*BigInt(gas),burn=base*BigInt(gas);
   const reserve=BigInt(fee.max_fee_per_gas)*BigInt(fee.gas_limit),coinbase='0x'+'6'.repeat(40);
   const authority='PROVIDED_LOCAL_STATE',chainFeeCompleteness='LOCAL_EVM_ONLY';
-  const simulation={verified:false,matches_plan:true,authority,plan_validation:'BOUND_REVALIDATED',
+  const simulation={verified:false,matches_plan:!failure,authority,plan_validation:'BOUND_REVALIDATED',
     simulator_version:'provided-local-state/shanghai-v2',source_fixture_hash:hash('fixture'),receipt_hash:hash('receipt'),
-    actual_input_consumed:q.consumedIn,actual_buy_amount:q.grossBuyAmount,refund:'0',balances,observations,
-    ...(exactOut?{unused_input_budget:String(BigInt(q.maxSellAmount)-BigInt(q.consumedIn))}:{}),
-    execution:{status:'SUCCESS',gas_used:gas,gas_refunded:2800,halt_reason:null,post_state_digest:hash('post'),
-      sender_nonce_before:nonce,sender_nonce_after:nonce+1,return_classification:'ABI_UINT256_ARRAY_2',
-      output:'0x'+[32,2,q.consumedIn,q.grossBuyAmount].map(word).join('')},
+    actual_input_consumed:debit,actual_buy_amount:credit,refund:'0',balances,observations,
+    ...(exactOut?{unused_input_budget:String(BigInt(q.maxSellAmount)-BigInt(debit))}:{}),
+    execution:{status:rolledBack?failure:'SUCCESS',gas_used:gas,gas_refunded:rolledBack?0:2800,
+      halt_reason:failure==='HALT'?'OutOfGas(Basic)':null,post_state_digest:hash('post'),
+      sender_nonce_before:nonce,sender_nonce_after:nonce+1,return_classification:rolledBack?'EMPTY':'ABI_UINT256_ARRAY_2',
+      output:rolledBack?'0x':'0x'+[32,2,debit,credit].map(word).join('')},
     native_fees:{caller_before:f.native_balance,caller_after:String(BigInt(f.native_balance)-charge),
       coinbase_before:'0',coinbase_after:String(charge-burn),effective_gas_price:String(price),
       execution_fee:String(charge),base_fee_burned:String(burn),priority_fee_paid:String(charge-burn)},
@@ -62,7 +68,7 @@ export function router02Evidence({prepared:p,quote:q}){
     executionBaseFee:String(base),workerHash:hash('worker'),bundleHash:hash('bundle'),
     transactionContext:{chain_id:Number(fee.chain_id),nonce,gas_limit:Number(fee.gas_limit),gas_price:fee.max_fee_per_gas,
       max_priority_fee_per_gas:fee.max_priority_fee_per_gas},
-    verification:{success:true,level:'LOCAL_EVM_EXECUTED',verified:false},outcome:structuredClone(simulation),
+    verification:{success:!failure,level:'LOCAL_EVM_EXECUTED',verified:false},outcome:structuredClone(simulation),
     verified:false,authority,costs,preparedExecution,
     fees:{chainFeeCompleteness,evmGasUsed:gas,gasPriceWei:String(price),evmFeeWei:String(charge)}};
 }
