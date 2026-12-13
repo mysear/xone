@@ -1,0 +1,49 @@
+import assert from 'node:assert/strict';
+import {reviewRouter02Receipt} from '../src/router02-receipt.js';
+
+const flip=s=>s.slice(0,-1)+(s.endsWith('0')?'1':'0');
+const increment=s=>'0x'+(BigInt(s)+1n).toString(16);
+
+// Use fresh copies so even the negative controls cannot alter the receipt
+// used for the independent balance checks in the settlement VM.
+export async function checkRouter02Receipt(p,q,hash,tx,receipt,block){
+  const result=await reviewRouter02Receipt(p,q,hash,tx,receipt,block);
+  const rejected=[];
+  async function reject(name,change){
+    const copy=structuredClone({tx,receipt,block});
+    change(copy,copy.receipt.logs);
+    await assert.rejects(reviewRouter02Receipt(p,q,hash,copy.tx,copy.receipt,copy.block),name);
+    rejected.push(name);
+  }
+  await reject('wrongSigner',({tx})=>tx.from=flip(tx.from));
+  await reject('wrongNonce',({tx})=>tx.nonce=increment(tx.nonce));
+  await reject('wrongCalldata',({tx})=>tx.input=flip(tx.input));
+  await reject('wrongSignature',({tx})=>tx.r=flip(tx.r));
+  await reject('wrongReceipt',({receipt:r})=>r.transactionHash=flip(hash));
+  await reject('wrongBlock',({block:b})=>b.transactions[0]=flip(hash));
+  await reject('wrongFee',({receipt:r})=>r.effectiveGasPrice=increment(r.effectiveGasPrice));
+  await reject('wrongCumulativeGas',({receipt:r})=>r.cumulativeGasUsed=increment(r.cumulativeGasUsed));
+  await reject('wrongStatus',({receipt:r})=>r.status=r.status==='0x1'?'0x0':'0x1');
+  if(result.status==='SUCCESS'){
+    await reject('expired',({block:b})=>b.timestamp=increment(BigInt(q.validity.expiresAtMs)/1000n));
+    await reject('removed',(_,logs)=>logs[0].removed=true);
+    await reject('wrongLogHash',(_,logs)=>logs[0].transactionHash=flip(hash));
+    await reject('wrongIndex',(_,logs)=>logs[1].logIndex=logs[0].logIndex);
+    await reject('wrongInput',(_,logs)=>logs[0].data=flip(logs[0].data));
+    await reject('extraTransfer',(_,logs)=>logs.push(logs[0]));
+    await reject('wrongRecipient',(_,logs)=>logs.at(-3).topics[2]=flip(logs.at(-3).topics[2]));
+    for(let i=0;i<result.amounts.length-1;i++){
+      const at=1+3*i;
+      await reject('transfer'+i,(_,logs)=>logs[at].data=flip(logs[at].data));
+      await reject('pool'+i,(_,logs)=>logs[at+2].address=flip(logs[at+2].address));
+      await reject('router'+i,(_,logs)=>logs[at+2].topics[1]=flip(logs[at+2].topics[1]));
+      await reject('reserves'+i,(_,logs)=>logs[at+1].data='0x'+'0'.repeat(128));
+      await reject('amount'+i,(_,logs)=>logs[at+2].data=flip(logs[at+2].data));
+      await reject('order'+i,(_,logs)=>{
+        [logs[at],logs[at+1]]=[logs[at+1],logs[at]];
+        [logs[at].logIndex,logs[at+1].logIndex]=[logs[at+1].logIndex,logs[at].logIndex];
+      });
+    }
+  }else await reject('revertedWithLog',(_,logs)=>logs.push({}));
+  return {...result,rejected};
+}

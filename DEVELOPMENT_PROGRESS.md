@@ -2531,6 +2531,13 @@ Router02 独立本地模拟通过后，用户可以逐次授权浏览器钱包�
 - [单跳](integration/artifacts/local/execution-round86.nT4uWy/g86router/report.json)两种模式和[二跳](integration/artifacts/local/execution-round86.nT4uWy/g86IN2r/report.json)、[三跳](integration/artifacts/local/execution-round86.nT4uWy/g86OUT3f/report.json)双向 8 组均通过回环核签和下载比对，每组检查 8 类签名拒绝场景。单跳在低 Gas 测试后用重新准备的交易核签。前端单测 159 项、交易准备回归 28 项、V3 见证和浏览器回放 8 组通过。
 - 仅使用隔离测试账户。钱包节点状态来自留存数据和受控回放，多跳区块头沿用上一轮的合成字段。未登记或广播，未验证外部钱包和实际链上结算。
 
+### 真实兑换第八十七轮（2026-12-14）
+
+Router02 新增隔离结算验收。浏览器完成钱包签名与回环核签后，验收程序读取一次性下载的原始字节，在无内置账户的本地 Ganache 重建留存账户、代码和存储。对同一笔交易分别执行正常成交与超过截止时间的回滚分支。核账模块重建交易哈希，检查每跳 Transfer、Sync 和 Swap 的顺序、地址与金额，根据储备反算标准 V2 兑换量，再用账户余额变化交叉核对扣款、到账、未用额度和 Gas 费。
+
+- [单跳](integration/artifacts/local/execution-round87.TnPLYl/f87router/report.json)两种模式及[二跳](integration/artifacts/local/execution-round87.TnPLYl/f87IN2r/report.json)、[三跳](integration/artifacts/local/execution-round87.TnPLYl/f87OUT3f/report.json)双向共 10 笔、20 个隔离分支通过。392 次错误输入被拒绝。只签名模式 27 项、前端单测 159 项及 97 项原件校验通过。[复验命令](frontend/README.md#router02-浏览器签名后的隔离结算)
+- 仅覆盖标准 V2 事件和单交易区块。结算由显式启用的隔离验收程序执行，页面不广播。重建环境的区块头和费用仅代表本地执行，外部节点和实际链上结算待验。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

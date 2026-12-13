@@ -9,7 +9,7 @@ const ganache=require('../../integration/.runtime/stable-reference/node_modules/
 
 // The two original corpora use different public test accounts. Keep signing
 // inside a disposable local provider and never give the page a private key.
-export async function checkRouter02Signing(page,q,p,pathCase){
+export async function checkRouter02Signing(page,q,p,pathCase,localSettlement=false){
  const tx=p.transaction,api=new URL(page.url()).searchParams.get('api');
  assert.match(api,/^http:\/\/127\.0\.0\.1:\d+$/);
  assert.equal(BigInt(tx.chainId),31337n);
@@ -129,14 +129,28 @@ export async function checkRouter02Signing(page,q,p,pathCase){
    }
   }
   const [file]=await Promise.all([page.waitForEvent('download'),page.click(download)]);
+  let downloaded;
   try{
    assert.equal(file.suggestedFilename(),'xone-router02-'+digest+'.txt');
-   assert((await readFile(await file.path(),'utf8'))===wire);
+   downloaded=await readFile(await file.path(),'utf8');
+   assert(downloaded===wire && ethers.utils.keccak256(downloaded)===digest);
   }finally{await file.delete();}
   assert(downloads===1 && await page.isDisabled(download) && await page.isDisabled('#walletSubmit'));
   assert.equal(await page.evaluate(()=>window.routerSigningListeners()),0);
   await page.click('#preparedVerify summary');
-  return {rejected,result:{transactionHash:digest,preparationHash:p.preparationHash,
+  let settlement;
+  if(localSettlement===true){
+   wire=null;
+   try{
+    const {settleRouter02}=await import('./router02-settle-vm.mjs');
+    settlement=await settleRouter02(q,p,downloaded,digest);
+   }catch(error){
+    // Provider errors may embed the complete signed transaction.
+    const locations=String(error?.stack).match(/router02-[a-z-]+\.m?js:\d+:\d+/g)??[];
+    throw Error('Isolated Router02 settlement failed '+locations.slice(0,6).join(' '));
+   }finally{downloaded=null;}
+  }
+  return {rejected,settlement,result:{transactionHash:digest,preparationHash:p.preparationHash,
    verified,downloads,initialAccountEventAccepted:true,accountChangeInvalidated:true,submitted:false}};
  }finally{
   active=false;

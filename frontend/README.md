@@ -181,6 +181,30 @@ done
 
 路径样本保留了账户、存储、池储备和成交金额。原件缺少交易前的完整区块头，回环 RPC 在测试中补齐头字段，使用执行区块的基础费。浏览器钱包接口回放受控数据。这些检查仅用于验证交易准备、执行模拟和钱包复核的一致性，不能证明公网节点状态。
 
+#### Router02 浏览器签名后的隔离结算
+
+完成上节构建后，在仓库根目录执行以下命令。需要本地 Ganache 和上述浏览器依赖。不要连接个人钱包或使用真实资金。
+
+```sh
+(
+set -e
+out=$(mktemp -d "$PWD/integration/artifacts/local/router02-settlement.XXXXXX")
+unset XONE_EVM_PATH_CASE
+XONE_EVM_PREPARED_BROWSER_OUTPUT="$out/single" node frontend/test/evm-prepared-browser.mjs --local-settlement
+for mode in EXACT_IN EXACT_OUT; do
+  for hops in 2 3; do
+    for reverse in false true; do
+      id="$mode-$hops-$reverse"
+      XONE_EVM_PATH_CASE="$id" XONE_EVM_PREPARED_BROWSER_OUTPUT="$out/$id" \
+        node frontend/test/evm-prepared-browser.mjs --local-settlement
+    done
+  done
+done
+)
+```
+
+页面只负责签名请求、核验与下载。指定 `--local-settlement` 后，独立测试程序读取下载的原始字节，在隔离链上重建样本账户和合约状态，分别运行成交与回滚分支。核对交易哈希、逐跳事件、付款人扣款、收款人到账、未用额度及 Gas 费。重建环境的区块头与原成交区块不同，链上费用按本次执行的回执核算。两个分支互相隔离，均不向公网提交。
+
 ### EVM 外部钱包核签
 
 管理员可在「交易回执」中展开「EVM 外部钱包核签」，处理 Base V3 双池拆单和 Avalanche LFJ 单池或双跳。请使用受信任的 Router。远程连接使用 HTTPS，本机回环地址可用 HTTP。

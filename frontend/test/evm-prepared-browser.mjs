@@ -13,6 +13,8 @@ import {parseQuoteResponse} from '../src/model.js';
 import {checkRouter02Signing} from './router02-sign-browser.mjs';
 const require=createRequire(import.meta.url),{chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright');
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../..');
+const localSettlement=process.argv[2]==='--local-settlement';
+assert(process.argv.length===(localSettlement?3:2),'Expected no arguments or --local-settlement');
 const caseId=process.env.XONE_EVM_PATH_CASE;
 let pathCase;
 if(caseId!==undefined){
@@ -274,10 +276,43 @@ async function checkRouterWallet(kind,q,p,e){
  assert(await page.isDisabled('#walletSign') && await page.isDisabled('#walletSubmit'));
  report.rejected[kind+'_wallet']=rejected;
  report.checks.push(kind+'_router02_pinned_wallet_matches_worker_and_rejects_conflicts');
- const signed=await checkRouter02Signing(page,q,p,Boolean(pathCase));
+ assert.equal(e.apiPreparationHash,p.preparationHash);
+ assert.equal(e.quoteId,q.quoteId);
+ assert.equal(e.preparedExecution.unsigned_transaction_hash,sha(Buffer.from(p.unsignedTransaction.slice(2),'hex')));
+ const signed=await checkRouter02Signing(page,q,p,Boolean(pathCase),localSettlement);
  report.rejected[kind+'_sign']=signed.rejected;
  (report.signatures??={})[kind]=signed.result;
  report.checks.push(kind+'_router02_sign_only_verified_and_downloaded_once');
+ if(localSettlement){
+  const {transactionHash,preparationHash}=signed.result;
+  const vm=signed.settlement;
+  assert.equal(preparationHash,p.preparationHash);
+  assert.equal(vm.chainId,31337);
+  assert.equal(vm.transactionHash,transactionHash);
+  for(const branch of [vm.success,vm.reverted]){
+   assert.equal(branch.transactionHash,transactionHash);
+   assert.equal(branch.nonceBefore,String(BigInt(p.transaction.nonce)));
+   assert.equal(branch.nonceAfter,String(BigInt(p.transaction.nonce)+1n));
+   assert.equal(branch.duplicateBlocked,true);
+   assert(BigInt(branch.feeWei)>0n && BigInt(branch.feeWei)<=BigInt(p.maxNetworkFee));
+   assert.equal(branch.unusedInput,String(BigInt(p.inputLimit)-BigInt(branch.spent)));
+  }
+  assert.notEqual(vm.success.blockHash,vm.reverted.blockHash);
+  assert.equal(vm.success.status,'SUCCESS');
+  assert.equal(vm.success.spent,spent);
+  assert.equal(vm.success.received,received);
+  assert.deepEqual(vm.success.amounts,amounts);
+  assert.equal(vm.reverted.status,'REVERTED');
+  assert.equal(vm.reverted.spent,'0');
+  assert.equal(vm.reverted.received,'0');
+  // Single-hop signing follows the low-gas recovery. Retain the actual
+  // worker result for that preparation, not just the initial simulation.
+  const evidenceFile=kind+'-settlement-worker.json';
+  await writeFile(path.join(output,evidenceFile),encode(e)+'\n');
+  diagnostics.push(evidenceFile);
+  (report.localSettlements??={})[kind]={preparationHash,evidenceFile,...vm};
+  report.checks.push(kind+'_browser_download_executed_in_isolated_success_and_revert_snapshots');
+ }
 }
 async function simulateWithGas(kind,gas){
  await page.fill('#evmGasLimit',String(gas));
