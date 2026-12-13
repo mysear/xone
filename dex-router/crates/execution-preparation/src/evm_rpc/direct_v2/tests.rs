@@ -1,5 +1,29 @@
 use super::*;
 
+#[test]
+fn base_token_versions_are_required_independently_of_receipt_layouts() {
+    assert!(admitted_runtime(8453, BASE_USDC, BASE_USDC_SHA));
+    assert!(admitted_runtime(8453, BASE_WETH, BASE_WETH_SHA));
+    let other = "a".repeat(64);
+    assert!(!admitted_runtime(8453, BASE_USDC, &other));
+    assert!(!admitted_runtime(8453, BASE_WETH, &other));
+    assert!(!admitted_runtime(8453, IMPLEMENTATION, BASE_USDC_SHA));
+    for chain in [10, 56] {
+        assert!(!admitted_runtime(chain, BASE_USDC, BASE_USDC_SHA));
+        assert!(admitted_runtime(chain, BASE_WETH, &other));
+    }
+    let word = format!("0x{:0>64}", &IMPLEMENTATION[2..]);
+    address_result(&json!(word), IMPLEMENTATION).unwrap();
+    for invalid in [
+        IMPLEMENTATION.to_owned(),
+        format!("0x01{}", &word[4..]),
+        format!("{word}00"),
+        format!("0x{:0>64}", &BASE_USDC[2..]),
+    ] {
+        assert!(address_result(&json!(invalid), IMPLEMENTATION).is_err());
+    }
+}
+
 fn amount(n: u64) -> Amount {
     Amount(n.into())
 }

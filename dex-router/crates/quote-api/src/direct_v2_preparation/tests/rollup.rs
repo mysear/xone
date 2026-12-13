@@ -133,6 +133,24 @@ async fn both_rollups_bind_fee_calls_to_the_complete_type_two_envelope() {
                 assert_eq!(ready["transaction"]["data"], data);
                 assert_eq!(ready["unsignedTransaction"], wire);
                 assert_eq!(ready["component"]["unsigned_transaction"], wire);
+                if b == USDC {
+                    use rollup_node::ProxyFault::*;
+                    for (fault, error) in [
+                        (Pointer, "EVM_RPC_CONTRACT_IDENTITY"),
+                        (Padding, "EVM_RPC_CONTRACT_IDENTITY"),
+                        (Code, "EVM_RPC_CODE_CHANGED"),
+                        (UnpinnedStorage, "EVM_RPC_HASH_SELECTOR_IGNORED"),
+                        (UnpinnedCode, "EVM_RPC_HASH_SELECTOR_IGNORED"),
+                    ] {
+                        node.lock().unwrap().proxy_fault = Some(fault);
+                        let (status, rejected) = prepare(&api, id, true, &budget(TOTAL)).await;
+                        assert!(!status.is_success());
+                        assert_eq!(rejected["error"], error);
+                        assert!(rejected["unsignedTransaction"].is_null());
+                        assert!(rejected["transaction"].is_null());
+                    }
+                    node.lock().unwrap().proxy_fault = None;
+                }
                 if std::env::var_os("XONE_DIRECT_V2_FIXTURE_DIR").is_some() {
                     node.lock().unwrap().allowance = spend - 1;
                     let (status, blocked) = prepare(&api, id, true, &budget(TOTAL)).await;

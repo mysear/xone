@@ -319,12 +319,13 @@ async function checkSigningHead(provider,before,canonical,check){
   const advance=rpcInteger(canonical.number)-BigInt(before.number);
   if(advance===0n){
     verify(before.hash===canonical.hash);
-    return;
+    return canonical;
   }
   verify(advance>0n && canonical.hash!==before.hash && (advance===1n)===(canonical.parentHash===before.hash));
   const prior=await request(provider,'eth_getBlockByNumber',[quantity(before.number),false]);
   check();
   verify(rpcInteger(prior?.number)===BigInt(before.number) && prior.hash===before.hash);
+  return prior;
 }
 
 async function signWithReview(provider,review,sign,expires,current){
@@ -409,6 +410,9 @@ async function directFees(pinned,p,anchor){
 
 async function directV2Preflight(provider,p,q,fields,chain,fees,check,expiresAtMs,before){
   verify(p.ready===true && await directV2PreparationMatches(p,q,fields,chain,fees));
+  const [{checkDirectTokenVersion},{sameExecutionHeader:same}]=await Promise.all([
+    import('./direct-v2-receipt.js?v=direct-v2-version'),import('./evm-block-transactions.js')
+  ]);
   check();
   const pool=directV2PreparationPool(q,chain),meta=pool.execution.directV2Router;
   const [factory,implementation]=directDeployments[q.chainKey];
@@ -422,7 +426,6 @@ async function directV2Preflight(provider,p,q,fields,chain,fees,check,expiresAtM
   const references=()=>Promise.all([request(provider,'eth_chainId'),block('0x0'),block(quantity(height))]);
   const [[id,origin,anchor],head]=await Promise.all([references(),block('latest')]);
   check();
-  const same=(a,b)=>['number','hash','parentHash','timestamp','baseFeePerGas','stateRoot','gasLimit'].every(k=>a?.[k]===b[k]);
   const number=rpcInteger(head.number),time=rpcInteger(head.timestamp);
   verify(rpcInteger(id)===BigInt(tx.chainId) && origin.number==='0x0' && origin.hash===meta.genesisHash &&
     rpcInteger(anchor.number)===height && anchor.hash===snapshot.hash && anchor.parentHash===snapshot.parent_hash &&
@@ -444,11 +447,18 @@ async function directV2Preflight(provider,p,q,fields,chain,fees,check,expiresAtM
   async function review(header,quoted){
     const pinned=pinnedReader(provider,header.hash);
     const token=data=>pinned('eth_call',{from,to:fields.sellToken,data});
+    async function checkCode([address,digest]){
+      const code=await pinned('eth_getCode',address);
+      verify(await runtimeDigest(code)===digest);
+      check();
+      if(address===pool.token0 || address===pool.token1)
+        await checkDirectTokenVersion(tx.chainId,address,code,header.stateRoot,pinned,check);
+    }
     const [code,nonce,native,funds,approval,owner]=await Promise.all([
       pinned('eth_getCode',from),pinned('eth_getTransactionCount',from),pinned('eth_getBalance',from),
       token('0x70a08231'+directWord(from)),token('0xdd62ed3e'+directWord(from)+directWord(to)),
       pinned('eth_call',{from,to:pool.poolId,data:'0xc45a0155'}),
-      ...pins.map(async([address,digest])=>verify(await runtimeDigest(await pinned('eth_getCode',address))===digest))
+      ...pins.map(checkCode)
     ]);
     check();
     const balance=rpcInteger(native,256),amount=tokenQuantity(funds),allowance=tokenQuantity(approval);
@@ -469,7 +479,10 @@ async function directV2Preflight(provider,p,q,fields,chain,fees,check,expiresAtM
   check();
   verify(network===id && genesis.number===origin.number && genesis.hash===origin.hash &&
     same(reference,anchor) && same(canonical,head) && rpcInteger(last)===BigInt(tx.nonce));
-  await checkSigningHead(provider,before,canonical,check);
+  const prior=await checkSigningHead(provider,before,canonical,check);
+  if(before)verify(same(before.anchor,anchor) && same(before.head,prior));
+  // Only the internal first pass of signWithReview needs to retain headers.
+  if(before===null)return {number:String(number),hash:head.hash,anchor,head};
   return {number:String(number),hash:head.hash,spent:q.consumedIn,received:q.grossBuyAmount};
 }
 
@@ -1146,7 +1159,7 @@ function reviewDirectV2Providers(providers,archive,hash,current,previous){
       executor:{...meta.executor,factory:meta.factory,factory_code_sha256:meta.factoryCodeSha256},
       transactionContext:{...p.feeContext,gas_price:p.feeContext.max_fee_per_gas}};
     const proof={genesis_hash:meta.genesisHash,base_fee_per_gas:p.fundingObservation.base_fee_per_gas};
-    const {reviewDirectV2Block,directReceiptFields,checkTokenStorage}=await import('./direct-v2-receipt.js?v=direct-v2-proxy');
+    const {reviewDirectV2Block,directReceiptFields,checkTokenStorage}=await import('./direct-v2-receipt.js?v=direct-v2-version');
     const inspect=(provider,observe)=>inspectEvmReceipt(provider,template,q,hash,check,observe,proof,async observation=>{
       const {parent,mined,index,receipt,before,after}=observation;
       const account=async(block,state)=>{

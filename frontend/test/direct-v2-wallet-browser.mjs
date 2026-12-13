@@ -8,7 +8,7 @@ import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {isDeepStrictEqual} from 'node:util';
 import {baseTokens,directV2Cases,directV2Codes} from './direct-v2-codes.js';
-import {ledger,receiptFees} from './direct-v2-ledger.js';
+import {ledger,proxyState,receiptFees} from './direct-v2-ledger.js';
 import {encodeTransactionTemplate, parseQuoteResponse, quoteRequest} from '../src/model.js';
 
 const require=createRequire(import.meta.url);
@@ -35,6 +35,12 @@ function providerFor(ready,chain){
   const block={number:quantity(b.number_or_slot),hash:b.hash,parentHash:b.parent_hash,
     timestamp:quantity(BigInt(b.timestamp_ms)/1000n),baseFeePerGas:quantity(f.base_fee_per_gas),
     gasLimit:'0x1c9c380',stateRoot:word(7),transactions:[]};
+  const base=chain.chainKey==='evm:8453';
+  const original=base && proxyState(ethers.utils,code,1);
+  if(base)block.stateRoot=original.stateRoot;
+  const changed=base && proxyState(ethers.utils,code,2,{pointerValue:BigInt(baseTokens.implementation)+1n});
+  const successor=base && {...block,number:quantity(BigInt(block.number)+1n),hash:word(119),parentHash:block.hash,
+    timestamp:quantity(BigInt(block.timestamp)+1n),stateRoot:changed.stateRoot};
   const calls=new Map([
     ['0x70a08231'+word(tx.from).slice(2),word(f.token_balance)],
     ['0xdd62ed3e'+word(tx.from).slice(2)+word(tx.to).slice(2),word(f.allowance)]
@@ -45,7 +51,9 @@ function providerFor(ready,chain){
     [abi.encodeFunctionData('getOperatorFee',[tx.gas]),word(opFees.operator_fee)]
   ]);
   const state={mode:'valid',methods:[],failed:false,signs:0,simulations:0};
-  async function respond(method,[arg,pin]){
+  async function respond(method,params){
+    const arg=params[0],pin=params.at(-1);
+    const upgraded=base && state.mode==='upgrade' && state.signs>state.beforeSign;
     state.methods.push(method);
     if(method==='eth_chainId') return tx.chainId;
     if(method==='eth_getTransactionByHash'||method==='eth_getTransactionReceipt'){
@@ -55,6 +63,7 @@ function providerFor(ready,chain){
     if(method==='eth_accounts'||method==='eth_requestAccounts') return [tx.from];
     if(method==='eth_getBlockByNumber'){
       if(arg==='0x0') return {number:arg,hash:meta.genesisHash};
+      if(upgraded && (arg==='latest'||arg===successor.number))return successor;
       assert(arg==='latest'||arg===block.number);
       return block;
     }
@@ -73,9 +82,25 @@ function providerFor(ready,chain){
       assert(arg===tx.from);
       return state.mode==='nonce' && state.signs>state.beforeSign ? quantity(BigInt(tx.nonce)+1n):tx.nonce;
     }
-    assert(['eth_getCode','eth_getBalance','eth_getTransactionCount','eth_call'].includes(method));
+    assert(['eth_getCode','eth_getBalance','eth_getTransactionCount','eth_call','eth_getProof'].includes(method));
     assert(pin.requireCanonical===true);
-    if(pin.blockHash!==b.hash) return null;
+    const advanced=upgraded && pin.blockHash===successor.hash;
+    if(!advanced && pin.blockHash!==b.hash){
+      if(state.mode==='ignoredProxy' && method==='eth_getProof' && arg===baseTokens.usdc){
+        state.injected=true;
+        return original.proof(arg,params[1]);
+      }
+      return null;
+    }
+    if(method==='eth_getProof'){
+      assert(base);
+      if(state.mode==='missingLogic' && arg===baseTokens.implementation){
+        state.injected=true;
+        return {};
+      }
+      if(advanced && arg===baseTokens.usdc)state.injected=true;
+      return (advanced?changed:original).proof(arg,params[1]);
+    }
     if(method==='eth_getCode') {
       assert(Object.hasOwn(code,arg));
       return code[arg];
@@ -111,6 +136,7 @@ async function exercise(browser,name){
   const {options,fields,q,fees,ready,blocked,now}=parseQuoteResponse(await readFile(join(dir,name+'.json'),'utf8'));
   assert(fields.caller===wallet.address.toLowerCase(),'Re-export with XONE_DIRECT_V2_TEST_CALLER set to the fixture wallet');
   const [chain,direction,mode]=name.split('-');
+  const base=chain==='8453';
   assert(q.chainKey==='evm:'+chain && q.kind===mode && fields.kind===mode);
   const pool=options.chains[0].pools[0];
   assert(fields.sellToken===(direction==='forward'?pool.token0:pool.token1));
@@ -166,6 +192,7 @@ async function exercise(browser,name){
     await page.click('#directV2WalletCheck');
     await status('复查通过');
     assert(mock.simulations>simulations);
+    assert.equal(mock.methods.slice(start).filter(m=>m==='eth_getProof').length,base?4:0);
     assert(!mock.methods.slice(start).some(m=>['eth_accounts','eth_requestAccounts','eth_signTransaction'].includes(m)));
     assert(await page.isDisabled('#directV2Sign'));
   }
@@ -213,6 +240,17 @@ async function exercise(browser,name){
     mock.release();
     await status('已取消');
     assert.equal(mock.signs,3);
+    if(base){
+      for(const fault of ['missingLogic','ignoredProxy','upgrade']){
+        await review();
+        mock.injected=false;
+        await sign(fault);
+        await status('未通过');
+        assert(mock.injected);
+        assert.equal(mock.signs,fault==='upgrade'?4:3);
+        assert.equal(downloads,0);
+      }
+    }
     await review();
     assert.equal(downloads,0);
     const [file]=await Promise.all([page.waitForEvent('download'),sign('valid')]);
@@ -239,7 +277,7 @@ async function exercise(browser,name){
         assert(parseQuoteResponse(buffer.toString()).transactionHash===hash);
       }finally{await archive.delete();}
     }finally{await file.delete();}
-    assert.equal(mock.signs,4);
+    assert.equal(mock.signs,base?5:4);
     answer=blocked;
     await page.click('#prepareButton');
     await page.locator('#preparation').filter({hasText:'EVM_APPROVAL_REQUIRED'}).waitFor();
@@ -264,7 +302,6 @@ async function exercise(browser,name){
     assert(!mock.methods.slice(calls).some(m=>['eth_accounts','eth_requestAccounts','eth_signTransaction'].includes(m)));
     mock.mode='dual receipt';
     const code={...directV2Codes(options.chains[0]),[fields.caller]:'0x'};
-    const base=chain==='8453';
     const proofContracts=[fields.sellToken,fields.buyToken,...(base?[baseTokens.implementation]:[])];
     const make=(revert=false,payerCharges=charges,logicCode)=>ledger(ethers.utils,{ready,fields,options},signed,code,charges,
       {side:true,revert,payerCharges,flagged:base,logicCode});

@@ -1,4 +1,4 @@
-import {keccak256} from './keccak.js';
+import {keccak256,v3WireHash} from './keccak.js';
 import {checkEvmBlockReceipts} from './evm-wallet.js';
 import {checkedType2Fee} from './router02-receipt.js';
 import {opFeeFields} from './v3-op-fees.js';
@@ -10,6 +10,7 @@ const topic=text=>keccak256('0x'+Array.from(text,c=>c.charCodeAt(0).toString(16)
 const transfer=topic('Transfer(address,address,uint256)');
 const approval=topic('Approval(address,address,uint256)');
 const fees=topic('Fees(address,uint256,uint256)');
+const upgraded=topic('Upgraded(address)');
 const word=n=>BigInt(n).toString(16).padStart(64,'0');
 const indexed=a=>'0x'+word(a);
 const address=a=>typeof a==='string' && /^0x[0-9a-f]{40}$/.test(a) && BigInt(a)!==0n;
@@ -31,6 +32,28 @@ const pointer='0x7050c9e0f4ca769c69bd3a8ef740bc37934f8e2c036e5a723fd8ee048ed3f8c
 const implementation='0x2ce6311ddae708829bc0784c967b7d77d19fd779';
 const implementationCode='0x11b75a237997ab8328f65b2d5a55c10f0346d0a175741ed42ddf4f2c66b9e873';
 
+function checkTokenRuntime(chainId,token,codeHash){
+  const base=chainId==='0x2105',usdc=base && token===baseUsdc;
+  if(base && token===baseWeth)verify(codeHash===wethCode);
+  // The known proxy must never fall back to a direct mapping on another chain or address.
+  verify(usdc===(codeHash===usdcCode));
+  return usdc;
+}
+
+// The administrator's digest for the proxy alone cannot identify the logic
+// running behind it. Check the fixed deployment even without a balance layout.
+export async function checkDirectTokenVersion(chainId,token,code,stateRoot,pinned,check){
+  if(!checkTokenRuntime(chainId,token,v3WireHash(code)))return;
+  const [proof,logic,runtime]=await Promise.all([
+    pinned('eth_getProof',token,[pointer]),pinned('eth_getProof',implementation,[]),
+    pinned('eth_getCode',implementation)
+  ]);
+  check();
+  verify(verifyEvmStorageProof(stateRoot,token,proof,usdcCode,new Map([[pointer,BigInt(implementation)]])) &&
+    verifyEvmContractProof(stateRoot,implementation,logic,implementationCode) &&
+    v3WireHash(runtime)===implementationCode);
+}
+
 // eth_getProof takes physical keys; the storage trie hashes those keys again.
 const mappingSlot=(owner,slot)=>keccak256('0x'+word(owner)+word(slot));
 export async function checkTokenStorage(p,binding,meta,stateRoot,state,getProof,check){
@@ -46,10 +69,8 @@ export async function checkTokenStorage(p,binding,meta,stateRoot,state,getProof,
       Number.isInteger(n) && n>=0 && n<=0xffffffff));
     const sell=token===sellToken,slots=new Map(),balances=new Set();
     const codeHash=sell?state.sellCodeHash:state.buyCodeHash;
-    const base=p.transaction.chainId==='0x2105',usdc=base && token===baseUsdc;
-    if(base && token===baseWeth)verify(codeHash===wethCode && balanceSlot===3 && allowanceSlot===4);
-    // The known proxy must never fall back to a direct mapping on another chain or address.
-    verify(usdc===(codeHash===usdcCode));
+    const usdc=checkTokenRuntime(p.transaction.chainId,token,codeHash);
+    if(p.transaction.chainId==='0x2105' && token===baseWeth)verify(balanceSlot===3 && allowanceSlot===4);
     if(usdc)verify(balanceSlot===9 && allowanceSlot===10);
     function expect(key,value){
       verify(!slots.has(key) || slots.get(key)===value);
@@ -231,6 +252,11 @@ export async function reviewDirectV2Block(p,q,hash,observation,check){
     verifyEvmAccountProof(block.stateRoot,caller,minedProof,after)===true);
   await checkInclusion({chainId:t.chainId,block,fullBlock,rows,index,signedHex},check);
   check();
+  // A temporary upgrade followed by a rollback can leave both endpoint
+  // proofs unchanged. Check the authenticated receipts of all transactions.
+  if(t.chainId==='0x2105' && tokens.includes(baseUsdc)){
+    verify(!rows.some(row=>row.logs.some(log=>log.address===baseUsdc && log.topics[0]===upgraded)));
+  }
   if(!pancake){
     // checkEvmBlockReceipts binds all receipt positions to block.transactions.
     const first=rows[0];

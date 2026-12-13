@@ -9,6 +9,20 @@ const word=n=>'0x'+BigInt(n).toString(16).padStart(64,'0');
 const data=values=>'0x'+values.map(x=>word(x).slice(2)).join('');
 const feeRecipient='0x0000000000000000000000000000000000000040';
 
+// Give each observed block a distinct state root, even when its proxy is unchanged.
+export function proxyState(utils,code,marker,{pointerValue,logicCode}={}){
+  const {usdc,pointer,implementation}=baseTokens;
+  const {stateRoot,sell:proxy,buy:logic}=accountState(utils,feeRecipient,'0x0',marker,[
+    [usdc,[[pointer,pointerValue??BigInt(implementation)]],code[usdc]],
+    [implementation,[],logicCode??code[implementation]]
+  ]);
+  return {stateRoot,proof(address,keys){
+    assert([usdc,implementation].includes(address));
+    assert.deepEqual(keys,address===usdc?[pointer]:[]);
+    return address===usdc?proxy:logic;
+  }};
+}
+
 // Use the actual test wallet bytes before the simulated RPC reconstructs tx fields.
 // Only the resulting charge observations go into this in-memory receipt.
 export function receiptFees(raw,gasPrice=400000){
@@ -22,7 +36,7 @@ export function receiptFees(raw,gasPrice=400000){
 export function ledger(utils,{ready:p,fields,options},signed,code,charges,
   {revert=false,side=false,pending,lag=false,operatorOracle,depositRates=charges,payerCharges=charges,
     parentOfParent=p.snapshotRef.block.hash,buyOffset=0n,flagged=false,
-    pointerValue=BigInt(baseTokens.implementation),logicCode,allowanceBit=false}={}){
+    pointerValue=BigInt(baseTokens.implementation),logicCode,allowanceBit=false,upgradeEmitter}={}){
   const {id}=utils;
   const {caller,recipient,poolId,opFees:op,transaction:t,fundingObservation:f}=p;
   const {sellToken:sell,buyToken:buy}=fields;
@@ -119,6 +133,10 @@ export function ledger(utils,{ready:p,fields,options},signed,code,charges,
     const row={...receipt,transactionHash:neighbor.hash,transactionIndex:quantity(rows.length),from:neighbor.from,to:sell,
       gasUsed:quantity(50000),cumulativeGasUsed:block.gasUsed,status:'0x1',logs:[]};
     emit(row,sell,transfer,[neighbor.from,caller],[7n]);
+    if(upgradeEmitter){
+      emit(row,upgradeEmitter,'Upgraded(address)',[neighbor.from],[]);
+      emit(row,upgradeEmitter,'Upgraded(address)',[baseTokens.implementation],[]);
+    }
     rows.push(row);
   }
   if(!pending)sealBlock(utils,block,transactions,rows,op);

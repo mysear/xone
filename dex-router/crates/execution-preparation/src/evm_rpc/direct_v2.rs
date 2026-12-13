@@ -42,6 +42,43 @@ pub struct AllowancePolicy {
 
 const POLICY_ERROR: &str = "EVM_RPC_ALLOWANCE_POLICY";
 
+// Base 63,180,533. The proxy runtime alone does not identify the code
+// handling transfers. These checks also apply when receipt layouts are absent.
+const BASE_USDC: &str = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913";
+const BASE_USDC_SHA: &str = "98d785fcb1bf847f287adc2310759fd94cc13e754b974bc72131382e8266f607";
+const BASE_WETH: &str = "0x4200000000000000000000000000000000000006";
+const BASE_WETH_SHA: &str = "667c900c2c6da80d452501a9c6332e046384a0c438c3334ce6f71c86dd7b8735";
+const IMPLEMENTATION_SLOT: &str =
+    "0x7050c9e0f4ca769c69bd3a8ef740bc37934f8e2c036e5a723fd8ee048ed3f8c3";
+const IMPLEMENTATION: &str = "0x2ce6311ddae708829bc0784c967b7d77d19fd779";
+const IMPLEMENTATION_SHA: &str = "dcb3b7ca28662970d0a7cdad420e529fb837d7bf8a246b1a680c20e153db79e8";
+
+fn admitted_runtime(chain: u64, token: &str, pin: &str) -> bool {
+    match (chain, token) {
+        (8453, BASE_USDC) => pin == BASE_USDC_SHA,
+        (8453, BASE_WETH) => pin == BASE_WETH_SHA,
+        _ => pin != BASE_USDC_SHA,
+    }
+}
+
+async fn verify_base_usdc(rpc: &mut Rpc, control: &Value) -> Result<()> {
+    rpc.require_unknown_block(
+        "eth_getStorageAt",
+        json!([BASE_USDC, IMPLEMENTATION_SLOT, control]),
+    )
+    .await?;
+    let word = rpc
+        .call(
+            "eth_getStorageAt",
+            json!([BASE_USDC, IMPLEMENTATION_SLOT, rpc.anchor]),
+        )
+        .await?;
+    address_result(&word, IMPLEMENTATION)?;
+    rpc.require_unknown_block("eth_getCode", json!([IMPLEMENTATION, control]))
+        .await?;
+    rpc.code(IMPLEMENTATION, IMPLEMENTATION_SHA, false).await
+}
+
 fn valid_pin(token: &str, pin: &str) -> bool {
     xone_domain::protocols::validate_address(token).is_ok()
         && token[2..].bytes().any(|b| b != b'0')
@@ -305,9 +342,12 @@ async fn run(
             let pin = config
                 .token_code_sha256
                 .get(token)
-                .filter(|s| digest(s))
+                .filter(|s| digest(s) && admitted_runtime(chain, token, s))
                 .ok_or_else(|| err("EVM_RPC_TOKEN_NOT_ADMITTED"))?;
             rpc.code(token, pin, false).await?;
+            if chain == 8453 && token == BASE_USDC {
+                verify_base_usdc(&mut rpc, &control).await?;
+            }
         }
         verify_pool(&mut rpc, pool, &config.factory_code_sha256).await?;
         let (funding, fees) = capture_funding(

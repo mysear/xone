@@ -139,6 +139,15 @@ for(const name of directV2Cases){
       await assert.rejects(read(token));
       if(base){
         const {implementation,pointer,usdc}=baseTokens;
+        // A restored pointer at block end cannot clear the authenticated
+        // upgrade events in a neighbouring transaction.
+        const upgraded=upgradeEmitter=>make({revert,side:true,upgradeEmitter});
+        const restored=upgraded(usdc),unrelated=upgraded(other);
+        assert.equal(restored.block.stateRoot,unrelated.block.stateRoot);
+        assert.notEqual(restored.block.receiptsRoot,unrelated.block.receiptsRoot);
+        assert.equal((await read(unrelated)).status,revert?'REVERTED':'SUCCESS');
+        await assert.rejects(read(restored));
+        await assert.rejects(witness(restored,upgraded(usdc)));
         const flagged=make({revert,flagged:true});
         const proxy=fields.sellToken===usdc?'sell':'buy';
         for(const state of [flagged.tokens.before,flagged.tokens.after]){

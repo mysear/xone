@@ -4,6 +4,17 @@ use super::*;
 use xone_routing::exact_out::volatile_deployment;
 
 const ORACLE: &str = "0x420000000000000000000000000000000000000f";
+const LOGIC: &str = "0x2ce6311ddae708829bc0784c967b7d77d19fd779";
+const POINTER: &str = "0x7050c9e0f4ca769c69bd3a8ef740bc37934f8e2c036e5a723fd8ee048ed3f8c3";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ProxyFault {
+    Pointer,
+    Padding,
+    Code,
+    UnpinnedStorage,
+    UnpinnedCode,
+}
 
 pub(super) fn tokens(chain: &str) -> [&'static str; 2] {
     if chain == "evm:8453" && std::env::var_os("XONE_DIRECT_V2_FIXTURE_DIR").is_some() {
@@ -13,9 +24,9 @@ pub(super) fn tokens(chain: &str) -> [&'static str; 2] {
     }
 }
 
-fn token_runtimes(tokens: [&str; 2]) -> [String; 2] {
+fn token_runtimes(tokens: [&str; 2]) -> [String; 3] {
     if tokens == [A, B] {
-        return ["0x6001".into(), "0x6001".into()];
+        return ["0x6001".into(), "0x6001".into(), String::new()];
     }
     let path = std::env::var_os("XONE_BASE_PRESTATE").expect("set XONE_BASE_PRESTATE for export");
     let input: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
@@ -24,7 +35,7 @@ fn token_runtimes(tokens: [&str; 2]) -> [String; 2] {
         input["block"]["hash"],
         "0x1dfa68bc932bef7579dc936e2f1f1a4a836016701d1aa47c430fc76ef2617484"
     );
-    tokens.map(|address| {
+    [WETH, USDC, LOGIC].map(|address| {
         let mut matches = input["deployments"]
             .as_array()
             .unwrap()
@@ -45,6 +56,7 @@ pub(super) struct Rollup {
     pub(super) allowance: u64,
     pub(super) native: u64,
     pub(super) bad_code: bool,
+    pub(super) proxy_fault: Option<ProxyFault>,
     pub(super) low_bound: bool,
     pub(super) changed_fee: bool,
     pub(super) swaps: Vec<Value>,
@@ -148,12 +160,28 @@ async fn rpc(State(state): State<Arc<Mutex<Rollup>>>, Json(req): Json<Value>) ->
     let params = &req["params"];
     if matches!(
         method,
-        "eth_call" | "eth_getCode" | "eth_getBalance" | "eth_getTransactionCount"
+        "eth_call"
+            | "eth_getCode"
+            | "eth_getBalance"
+            | "eth_getTransactionCount"
+            | "eth_getStorageAt"
     ) {
-        let anchor = &params[1];
+        let anchor = if method == "eth_getStorageAt" {
+            assert_eq!(node.tokens, [WETH, USDC]);
+            assert_eq!(params[0], USDC);
+            assert_eq!(params[1], POINTER);
+            &params[2]
+        } else {
+            &params[1]
+        };
         if method != "eth_getTransactionCount" || anchor != "pending" {
             assert_eq!(anchor["requireCanonical"], true);
-            if anchor["blockHash"] != node.header["hash"] {
+            let ignore = match node.proxy_fault {
+                Some(ProxyFault::UnpinnedStorage) => method == "eth_getStorageAt",
+                Some(ProxyFault::UnpinnedCode) => method == "eth_getCode" && params[0] == LOGIC,
+                _ => false,
+            };
+            if anchor["blockHash"] != node.header["hash"] && !ignore {
                 return Json(
                     json!({"jsonrpc":"2.0","id":req["id"],"error":{"code":-32000,"message":"unknown block"}}),
                 );
@@ -168,6 +196,17 @@ async fn rpc(State(state): State<Arc<Mutex<Rollup>>>, Json(req): Json<Value>) ->
         "eth_getBlockByNumber" => {
             assert_eq!(params[0], node.header["number"]);
             node.header.clone()
+        }
+        "eth_getStorageAt" => {
+            let word = match node.proxy_fault {
+                Some(ProxyFault::Pointer) => address_word(WETH),
+                Some(ProxyFault::Padding) => format!("01{}", &address_word(LOGIC)[2..]),
+                _ => address_word(LOGIC),
+            };
+            json!(format!("0x{word}"))
+        }
+        "eth_getCode" if params[0] == LOGIC && node.proxy_fault == Some(ProxyFault::Code) => {
+            json!("0x6008")
         }
         "eth_getCode" if node.bad_code && params[0] == ORACLE => json!("0x6007"),
         "eth_getCode" => json!(node.code[params[0].as_str().unwrap()]),
@@ -218,14 +257,14 @@ pub(super) async fn start(chain: &str) -> (Api, Arc<Mutex<Rollup>>, tokio::task:
     );
     let pair_hash = digest(&hex::decode(&pair).unwrap());
     let [a, b] = tokens(chain);
-    let [code_a, code_b] = token_runtimes([a, b]);
+    let [code_a, code_b, logic] = token_runtimes([a, b]);
     let pins = [(a, &code_a), (b, &code_b)]
         .map(|(address, runtime)| {
             let bytes = hex::decode(runtime.strip_prefix("0x").unwrap()).unwrap();
             (address.to_owned(), digest(&bytes))
         })
         .into();
-    let code = [
+    let mut code = std::collections::BTreeMap::from([
         (
             factory,
             runtime(id, height, "factory", factory, factory_hash),
@@ -246,8 +285,10 @@ pub(super) async fn start(chain: &str) -> (Api, Arc<Mutex<Rollup>>, tokio::task:
         (EXECUTOR, "0x6002".into()),
         (caller(), "0x".into()),
         (ORACLE, "0x6006".into()),
-    ]
-    .into();
+    ]);
+    if b == USDC {
+        code.insert(LOGIC, logic);
+    }
     let mut s = snapshot();
     let block = &mut s.reference.block;
     block.chain_key = chain.into();
@@ -277,6 +318,7 @@ pub(super) async fn start(chain: &str) -> (Api, Arc<Mutex<Rollup>>, tokio::task:
         allowance: 50000,
         native: 1_000_000_000_000_000_000,
         bad_code: false,
+        proxy_fault: None,
         low_bound: false,
         changed_fee: false,
         swaps: vec![],

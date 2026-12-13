@@ -98,6 +98,16 @@ Base token layouts use the deployed code at block 63,180,533.
 | WETH `0x4200000000000000000000000000000000000006` | `667c900c2c6da80d452501a9c6332e046384a0c438c3334ce6f71c86dd7b8735` | 3 / 4 |
 | USDC `0x833589fcd6edb6e08f4c7c32d4f71b54bda02913` | `98d785fcb1bf847f287adc2310759fd94cc13e754b974bc72131382e8266f607` | 9 / 10 |
 
+DirectV2 preparation requires both Base runtime pins above whenever those
+tokens appear on either side, even without receipt layouts. For USDC, the
+Router also checks the full 32-byte implementation pointer and the deployed
+implementation SHA-256
+`dcb3b7ca28662970d0a7cdad420e529fb837d7bf8a246b1a680c20e153db79e8`.
+It requests both values at the canonical quote hash and requires the provider
+to reject an unknown block hash for each read. These RPC observations rely on
+the configured node. The same proxy runtime cannot be admitted as a plain
+token at a different address or on another chain.
+
 For Base USDC the browser verifies the proxy pointer at
 `0x7050c9e0f4ca769c69bd3a8ef740bc37934f8e2c036e5a723fd8ee048ed3f8c3`
 and the implementation account at `0x2ce6311ddae708829bc0784c967b7d77d19fd779`

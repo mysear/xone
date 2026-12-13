@@ -6,7 +6,8 @@ import {createRequire} from 'node:module';
 import {verifyDirectV2Wallet,signDirectV2Wallet} from '../src/evm-wallet.js';
 import {parseQuoteResponse} from '../src/model.js';
 import {keccak256} from '../src/keccak.js';
-import {directV2Codes} from './direct-v2-codes.js';
+import {baseTokens,directV2Codes} from './direct-v2-codes.js';
+import {proxyState} from './direct-v2-ledger.js';
 
 const dir=process.env.XONE_DIRECT_V2_FIXTURE_DIR;
 const hex=n=>'0x'+BigInt(n).toString(16);
@@ -21,6 +22,12 @@ for(const chainId of [56,10,8453]){
       await readFile(join(dir,chainId+'-forward-EXACT_OUT.json'),'utf8'));
     t.mock.method(Date,'now',()=>now);
     const [chain]=options.chains,code=directV2Codes(chain);
+    const base=chainId===8453;
+    const {usdc,implementation}=baseTokens;
+    const baseState=(marker,opts)=>{
+      const {ethers}=createRequire(import.meta.url)('../../integration/.runtime/stable-reference/node_modules/ethers');
+      return proxyState(ethers.utils,code,marker,opts);
+    };
     const meta=chain.pools[0].execution.directV2Router;
     const f=p.fundingObservation,b=q.snapshotRef.block;
     const anchor={number:hex(b.number_or_slot),timestamp:hex(b.timestamp_ms/1000),hash:b.hash,
@@ -35,54 +42,91 @@ for(const chainId of [56,10,8453]){
     ]);
     const successor={...head,number:hex(BigInt(head.number)+1n),timestamp:hex(BigInt(head.timestamp)+2n),
       hash:'0x'+word(120),parentHash:head.hash};
+    const states=new Map();
+    if(base)for(const [i,h] of [anchor,head,successor].entries()){
+      const state=baseState(i+1);
+      h.stateRoot=state.stateRoot;
+      states.set(h.hash,state);
+    }
     async function run(fault,wire){
       const simulated=[],oracleCalls=[];
+      const proofs=[],logicReads=[],views=new Map(states);
       let connects=0,prompts=0,priorReads=0,successorReads=0;
       let injected=false;
+      const replace=fault==='duringSign'?successor:head;
+      if(['changedPointer','highPointer','changedCode','duringSign'].includes(fault)){
+        const pointerValue=BigInt(implementation)+(fault==='highPointer'?1n<<255n:1n);
+        views.set(replace.hash,baseState(4,fault==='changedCode'?{logicCode:'0x6008'}:{pointerValue}));
+      }
+      function observed(h){
+        if(!base || states.get(h.hash)===views.get(h.hash))return h;
+        injected=true;
+        return {...h,stateRoot:views.get(h.hash).stateRoot};
+      }
       const change=(when,bad,original)=>{
         if(when!==fault) return original;
         injected=true;
         return bad;
       };
       const provider={async request({method,params=[]}){
-        const [arg,tag]=params;
+        const arg=params[0],tag=params.at(-1);
         if(method==='eth_requestAccounts') connects++;
         if(method==='eth_accounts'||method==='eth_requestAccounts') return [p.caller];
         if(method==='eth_signTransaction'){
           assert.deepEqual(arg,p.transaction);
           prompts++;
+          // Keep both proofs valid under the revised anchor. Only the
+          // comparison with the pre-signing observation can reject it.
+          if(fault==='anchorRoot')views.set(anchor.hash,views.get(head.hash));
           return wire;
         }
         if(method==='eth_chainId') return hex(chainId);
         if(method==='eth_getBlockByNumber'){
           if(arg==='0x0') return {number:arg,hash:change('genesis','0x'+word(42),meta.genesisHash)};
-          if(arg===anchor.number) return anchor;
+          if(arg===anchor.number) return observed(anchor);
           if(prompts){
             if(arg==='latest'||arg===successor.number){
-              const next=change('wrongParent',{...successor,parentHash:'0x'+word(42)},successor);
+              const next=change('wrongParent',{...successor,parentHash:'0x'+word(42)},observed(successor));
               if(arg==='latest') return change('rollback',anchor,next);
               successorReads++;
               return change('newHeadReorg',{...next,hash:'0x'+word(43)},next);
             }
             if(arg===head.number){
               priorReads++;
-              return change('displaced',{...head,hash:'0x'+word(42)},head);
+              return change('displaced',{...head,hash:'0x'+word(42)},change('priorRoot',{...head,stateRoot:successor.stateRoot},head));
             }
           }
-          if(arg==='latest') return head;
-          if(arg===head.number) return change('reorg',{...head,hash:'0x'+word(42)},head);
+          if(arg==='latest') return observed(head);
+          if(arg===head.number) return change('reorg',{...head,hash:'0x'+word(42)},observed(head));
         }
         if(method==='eth_getTransactionCount' && tag==='pending') return hex(f.pending_nonce);
         assert.equal(tag.requireCanonical,true);
         const latest=tag.blockHash===head.hash || tag.blockHash===successor.hash;
         if(!latest && tag.blockHash!==anchor.hash){
           if(fault==='ignoredHash' && method==='eth_call') return change(fault,'0x');
+          if(method==='eth_getProof' && fault===(arg===usdc?'ignoredProxy':'ignoredLogic'))
+            return change(fault,views.get(anchor.hash).proof(arg,params[1]));
+          if(method==='eth_getCode' && arg===implementation && fault==='ignoredCode')
+            return change(fault,code[arg]);
           throw Object.assign(new Error('unknown block'),{code:-32000});
+        }
+        if(method==='eth_getProof'){
+          assert(base);
+          proofs.push([tag.blockHash,arg]);
+          const proof=views.get(tag.blockHash).proof(arg,params[1]);
+          if(!latest && arg===usdc)return change('missingProxy',null,proof);
+          if(latest && arg===implementation)
+            return change('staleLogic',views.get(anchor.hash).proof(arg,params[1]),proof);
+          return proof;
         }
         if(method==='eth_getTransactionCount') return hex(f.pending_nonce);
         if(method==='eth_getBalance') return hex(f.native_balance);
         if(method==='eth_getCode'){
           if(arg===fields.caller) return '0x';
+          if(arg===implementation){
+            logicReads.push(tag.blockHash);
+            return change('logicRuntime','0x6008',code[arg]);
+          }
           if(latest && arg===p.executor.target) return change('executor','0x6008',code[arg]);
           return code[arg];
         }
@@ -109,6 +153,11 @@ for(const chainId of [56,10,8453]){
         }
         assert.fail('Unexpected RPC method or parameters '+method);
       }};
+      function checkProofs(){
+        const hashes=base?simulated:[];
+        assert.deepEqual(logicReads,hashes);
+        assert.deepEqual(proofs.sort(),hashes.flatMap(h=>[[h,usdc],[h,implementation]]).sort());
+      }
       if(wire){
         const signed=signDirectV2Wallet(provider,p,q,fields,chain,fees,()=>true);
         if(fault){
@@ -117,6 +166,7 @@ for(const chainId of [56,10,8453]){
         }else{
           assert((await signed).signedTransaction===wire);
           assert.deepEqual(simulated,[anchor.hash,head.hash,anchor.hash,successor.hash]);
+          checkProofs();
           assert(priorReads>0);
           assert(successorReads>=1);
         }
@@ -131,6 +181,7 @@ for(const chainId of [56,10,8453]){
       }else{
         assert.equal((await review).hash,head.hash);
         assert.deepEqual(simulated,[anchor.hash,head.hash]);
+        checkProofs();
         const calls=p.opFees?[...feeCalls.keys()]:[];
         assert.deepEqual(oracleCalls,[...calls,...calls]);
       }
@@ -138,6 +189,8 @@ for(const chainId of [56,10,8453]){
     await run();
     for(const fault of ['genesis','reorg','ignoredHash','executor','revoked','revert']) await run(fault);
     if(p.opFees) for(const fault of ['upper','operator','estimate']) await run(fault);
+    if(base)for(const fault of ['changedPointer','highPointer','changedCode','ignoredProxy','ignoredLogic',
+      'ignoredCode','missingProxy','staleLogic','logicRuntime'])await run(fault);
     if(p.caller!=='0x0000000000000000000000000000000000000033'){
       const {ethers}=createRequire(import.meta.url)('../../integration/.runtime/stable-reference/node_modules/ethers');
       const wallet=new ethers.Wallet(ethers.utils.id('xone-direct-v2-local-fixture-only'));
@@ -146,6 +199,7 @@ for(const chainId of [56,10,8453]){
         ethers.utils.parseTransaction(p.unsignedTransaction);
       const wire=await wallet.signTransaction({type,chainId,nonce,gasLimit,maxFeePerGas,maxPriorityFeePerGas,to,value,data,accessList});
       for(const fault of [null,'rollback','displaced','wrongParent','newHeadReorg']) await run(fault,wire);
+      if(base)for(const fault of ['anchorRoot','priorRoot','duringSign'])await run(fault,wire);
     }
   });
 }
