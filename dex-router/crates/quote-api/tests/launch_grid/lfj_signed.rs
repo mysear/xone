@@ -120,7 +120,10 @@ pub(super) async fn verify(
         request(key, latest, 10, cap),
         request(key, latest, 9, cap + 1),
     ];
+    let before = crate::signed_binding::saved(api);
     for wrong in &rejected {
+        let mut wrong = wrong.clone();
+        wrong["persistBinding"] = json!(true);
         let error = build(
             api,
             q,
@@ -137,6 +140,15 @@ pub(super) async fn verify(
             }
         );
     }
+    assert!(crate::signed_binding::saved(api) == before);
+    let mut persist = signed.clone();
+    persist["persistBinding"] = json!(true);
+    let body = json!({"checkLfjSigned":persist});
+    let registered = build(api, q, body.clone(), StatusCode::OK).await;
+    let saved = crate::signed_binding::registered(api, &before, &signed, &registered);
+    let retry = build(api, q, body, StatusCode::OK).await;
+    assert_eq!(retry["signedEnvelope"], registered["signedEnvelope"]);
+    assert!(crate::signed_binding::saved(api) == saved);
     let captured = serde_json::to_string(&*log.lock().unwrap())
         .unwrap()
         .to_ascii_lowercase();

@@ -146,16 +146,57 @@ async fn reject(api: &Api, obs: Observation, binding: &Value, modes: [Scenario; 
     );
 }
 
-pub(super) async fn check(api: &Api, archive: &Archive, cases: &[Case], rows: &[Value]) {
+pub(super) async fn check(
+    api: &Api,
+    archive: &Archive,
+    cases: &[Case],
+    rows: &[Value],
+    signed_journal: &std::path::Path,
+) {
     for (case, row) in cases.iter().zip(rows) {
-        let obs = observation(archive, case, &row["success"]);
+        let obs = Arc::new(observation(archive, case, &row["success"]));
         let body = json!({"transactionHash":obs.receipt["transactionHash"],
             "binding":case.latest["binding"], "checkPending":true, "checkWitness":true});
-        let (status, result) = query(api, Arc::new(obs), [Pending; 2], body, None).await;
+        let (status, result) = query(api, obs.clone(), [Pending; 2], body, None).await;
         assert_eq!(status, 200, "{}", result["error"]);
         assert_eq!(result["witness"]["matched"], true);
         verify(case, &result);
+        let body = json!({"transactionHash":obs.receipt["transactionHash"], "persist":true,
+            "bindingHash":case.latest["bindingHash"], "checkPending":true, "checkWitness":true});
+        let before = fs::read(signed_journal).unwrap();
+        let mut altered = body.clone();
+        altered["bindingHash"] = json!("ab".repeat(32));
+        let (status, error) = query(
+            api,
+            obs.clone(),
+            [Pending; 2],
+            altered,
+            Some(signed_journal),
+        )
+        .await;
+        assert_eq!(status, 409);
+        assert_eq!(error["error"], "RECEIPT_JOURNAL_CONFLICT");
+        assert!(fs::read(signed_journal).unwrap() == before);
+        for (mode, expected) in [(Pending, "PENDING"), (Found, "SUCCESS")] {
+            let (status, result) = query(
+                api,
+                obs.clone(),
+                [mode; 2],
+                body.clone(),
+                Some(signed_journal),
+            )
+            .await;
+            assert_eq!(status, 200, "{}", result["error"]);
+            crate::signed_binding::recovered(&result, &case.latest, expected);
+        }
+        assert!(!fs::read_to_string(signed_journal)
+            .unwrap()
+            .contains(&obs.raw[obs.raw.len() - 48..]));
     }
+    println!(
+        "LFJ signed build: {} pending and included swaps restored from hashes only",
+        cases.len()
+    );
     let case = &cases[0];
     let binding = &case.latest["binding"];
     let build = || observation(archive, case, &rows[0]["success"]);

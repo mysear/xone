@@ -8,6 +8,8 @@ use xone_quote_api::Api;
 mod base_receipt;
 #[path = "mixed_pair_v3_exact_out/lfj_v3_rpc.rs"]
 mod lfj_v3_rpc;
+#[path = "launch_grid/signed_binding.rs"]
+mod signed_binding;
 
 const CHAINS: [&str; 3] = ["evm:8453", "evm:10", "evm:56"];
 const POLICY: &str = "MIXED_PAIR_V3_SINGLE_ROUTE_EXTERNAL_CALLBACK_FUNDING";
@@ -1482,13 +1484,15 @@ async fn verify_base_signed(
     bad_binding["bindingHash"] = json!("ab".repeat(32));
     let mut bad_hash = signed.clone();
     bad_hash["transactionHash"] = json!(format!("0x{}", "cd".repeat(32)));
-    for changed in [
+    let before = signed_binding::saved(api);
+    for mut changed in [
         bad_binding,
         bad_hash,
         request(&bad_signature),
         request(&sign_base_fixture(key, build, 10, 600_000)),
         request(&sign_base_fixture(key, build, 9, 600_001)),
     ] {
+        changed["persistBinding"] = json!(true);
         base_post(
             api,
             q,
@@ -1498,6 +1502,15 @@ async fn verify_base_signed(
         )
         .await;
     }
+    assert!(signed_binding::saved(api) == before);
+    let mut persist = signed.clone();
+    persist["persistBinding"] = json!(true);
+    let body = json!({"checkBaseSigned":persist});
+    let registered = base_post(api, q, body.clone(), 200, None).await;
+    let saved = signed_binding::registered(api, &before, &signed, &registered);
+    let retry = base_post(api, q, body, 200, None).await;
+    assert_eq!(retry["signedEnvelope"], registered["signedEnvelope"]);
+    assert!(signed_binding::saved(api) == saved);
     println!("synthetic Base {}: signed L1 fee {l1}, gross {}, maximum {}, funded {funded}, 7 rejected builds", q["kind"], cost["gross_charge"], cost["maximum_funding"]);
 }
 
@@ -1539,6 +1552,8 @@ async fn synthetic_base_signed_split() {
         Some(&executor),
     );
     for exact_out in [false, true] {
+        let journal = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+        let builder = signed_binding::builder(&api, &journal);
         let mut req = request(BASE, false);
         req["caller"] = json!(caller);
         req["sellToken"] = json!(first.token0);
@@ -1546,7 +1561,8 @@ async fn synthetic_base_signed_split() {
         let q = if exact_out {
             req["buyAmount"] = json!("1500000000");
             req["maxSellAmount"] = json!("2000000000000000000");
-            api.quote_exact_out(serde_json::from_value(req).unwrap())
+            builder
+                .quote_exact_out(serde_json::from_value(req).unwrap())
                 .await
                 .unwrap()
         } else {
@@ -1555,13 +1571,14 @@ async fn synthetic_base_signed_split() {
             fields.remove("maxSellAmount");
             req["kind"] = json!("EXACT_IN");
             req["sellAmount"] = json!("900000000000000000");
-            api.quote(serde_json::from_value(req).unwrap())
+            builder
+                .quote(serde_json::from_value(req).unwrap())
                 .await
                 .unwrap()
         };
-        let build = base_post(&api, &q, json!({}), 200, None).await;
+        let build = base_post(&builder, &q, json!({}), 200, None).await;
         let measured = base_rpc_build(
-            &api,
+            &builder,
             &q,
             compiled["runtime"].as_str().unwrap(),
             &build,
@@ -1570,7 +1587,8 @@ async fn synthetic_base_signed_split() {
             Some(&key),
         )
         .await;
-        base_receipt::verify(&api, &q, &compiled["runtime"], &measured, &key).await;
+        drop(builder);
+        base_receipt::verify(&api, &q, &compiled["runtime"], &measured, &key, &journal).await;
     }
 }
 

@@ -73,7 +73,7 @@ struct Settlement {
 }
 
 pub(super) struct History {
-    latest: Record,
+    pub(super) latest: Record,
     // Retain evidence even when a transaction temporarily disappears.
     pending_hash: Option<String>,
     blocks: BTreeMap<String, (Settlement, Option<String>)>,
@@ -316,12 +316,18 @@ impl Journal {
 
     pub(super) fn restore_lfj_external(&mut self, record: Record) -> Result<()> {
         let key = record.key()?;
+        let registered = self
+            .matches_build("evm:43114", &key.0, &record.genesis_hash, &record.binding)
+            .map_err(|_| err(CORRUPT))?;
         let history = self.lfj_external.get(&key);
         if history.is_some_and(|h| h.latest.revision == record.revision)
             || (record.revision, record.reorganizations)
                 != record.next(history).map_err(|_| err(CORRUPT))?
         {
             return Err(err(CORRUPT));
+        }
+        if history.is_none() && registered {
+            self.unobserved_builds -= 1;
         }
         self.install_external(key, record);
         Ok(())
@@ -400,6 +406,8 @@ impl Journal {
             inclusion: Inclusion::from_result(result)?,
         };
         let key = record.key()?;
+        let registered =
+            self.matches_build("evm:43114", &key.0, &record.genesis_hash, &record.binding)?;
         let history = self.lfj_external.get(&key);
         if history.map_or(0, |h| h.latest.revision) != expected_revision {
             return Err(err(CONFLICT));
@@ -416,12 +424,16 @@ impl Journal {
             }
             record.finality = Some(old.clone());
         }
-        if history.is_none() && self.record_count() >= MAX_RECORDS {
+        let first = history.is_none();
+        if first && !registered && self.record_count() >= MAX_RECORDS {
             return Err(err("RECEIPT_JOURNAL_LIMIT"));
         }
         (record.revision, record.reorganizations) = record.next(history)?;
         if record.revision != expected_revision {
             self.append(&record)?;
+            if first && registered {
+                self.unobserved_builds -= 1;
+            }
             self.install_external(key, record.clone());
         }
         Ok(record)

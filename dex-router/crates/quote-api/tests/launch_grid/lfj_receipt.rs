@@ -784,7 +784,13 @@ async fn verify(
     }
 }
 
-pub(super) async fn check(api: &Api, archive: &Archive, cases: &[Case], rows: &[Value]) {
+pub(super) async fn check(
+    api: &Api,
+    archive: &Archive,
+    cases: &[Case],
+    rows: &[Value],
+    signed_journal: &std::path::Path,
+) {
     use Scenario::*;
     for (case, row) in cases.iter().zip(rows) {
         verify(api, archive, case, &row["success"], Found, None).await;
@@ -831,7 +837,7 @@ pub(super) async fn check(api: &Api, archive: &Archive, cases: &[Case], rows: &[
         verify(api, archive, &cases[0], &rows[0]["success"], s, prefix).await;
     }
     accounts::check(api, archive, cases, rows).await;
-    pending::check(api, archive, cases, rows).await;
+    pending::check(api, archive, cases, rows, signed_journal).await;
     proofs::check(api, archive, cases, rows).await;
     println!(
         "LFJ receipt HTTP: {} successes and reverts, absence, paired witness and {} rejections",

@@ -168,6 +168,10 @@ Avalanche C-Chain 的 WAVAX/USDC v2.1 池 `0xd446eb1660f766d533beceef890df7a69d2
 
 管理员可单独提交 `checkLfjSigned` 对象，传入上述费率对象 `fees`、构建结果中的 `bindingHash`、交易哈希 `transactionHash` 和外部签名交易 `signedTransaction`。服务在本地恢复签名账户，将 Avalanche 类型 2 交易的签名载荷与重新复查得到的未签名交易逐字节比较。成功时返回 `signedEnvelope` 核验结果。服务不会把原始签名交易发给 RPC 或在响应中回传。单节点复查无法保证节点同步或交易上链时状态不变，仍需独立验证和提交前复查。接口不代签、不广播。
 
+如需在服务重启后继续跟踪交易，可在 `checkLfjSigned` 或 `checkBaseSigned` 对象内加入 `"persistBinding":true`。先配置 `api.transaction_receipt_journal`，并确认所有读取该文件的实例均支持版本 11。核签成功且 `signedEnvelope.bindingPersisted` 为真时，服务已经保存链、创世块哈希、报价 ID、交易哈希和兑换绑定。此步骤不会广播交易，也不会生成节点观测记录。
+
+外部钱包提交后，首次查询对应链的回执接口即可发送 `{"transactionHash":"0x…","bindingHash":"…","persist":true,"checkPending":true}`，无需重传完整绑定。服务从日志恢复绑定，再查询节点。响应中的 `bindingSource` 为 `SIGNED_BUILD` 时，`quoteId` 指向本地核签时使用的报价。该标记只说明绑定来源，交易收录、结算和最终性仍须另行核对。
+
 Avalanche 的 BTC.b 与 USDT 可经 USDC 构建双向两跳 ExactIn 和 ExactOut 交易。仅支持 LFJ 池 `0x2d8c887a9b691f2b185d76cb3f7408163bc6717d` 和 Uniswap V3 池 `0x804226ca4edb38e7ef56d16d16e92dc3223347a0`。在 `api.lfj_v3_execution` 的 `evm:43114` 条目配置 [LfjV3Swap](evm/LfjV3Swap.sol) 的 `target` 与 `code_sha256`，并将地址加入模拟目标白名单。该地址需与单池执行器分开。默认关闭。
 
 向 `POST /v1/quotes/{id}/build` 提交 `{}` 获取 `xone-lfj-v3/1` 未签名模板。[构建器](crates/execution-plan/src/lfj_v3.rs) 重新计算两跳收付，仅要求授权实际输入。ExactOut 的 `binding.mid_delivered` 为第一跳交付量，`binding.mid_input` 为第二跳用量，差额转回 `intermediateSurplusRecipient` 指定的付款人。末跳超额随全部输出转给收款人。
@@ -240,6 +244,8 @@ Base 的 `aerodrome-slipstream-context` 池可与表中的 Base 池组合。动�
 `opFees` 保留未签名估算。`signedEnvelope.fees` 在固定块首笔 L1 属性交易符合 Jovian 格式时，使用完整签名字节重算 L1 数据费，并按估算 Gas 量核对运营费。可比较 `cost.gross_charge`、`cost.maximum_funding` 和 `nativeBalanceCoversMaximum`，分别查看预计总费用、按上限计算的资金需求及余额是否覆盖该值。结果仍依赖节点数据与指定费用模型，不证明分叉适用性、区块最终性或已发生的扣款。
 
 外部钱包提交交易后，管理员可向 `POST /v1/transactions/base-split/receipt` 发送交易哈希 `transactionHash` 和构建响应中保存的完整 `binding` 对象。查询无需原报价缓存。请从可信记录取回原始绑定，调用者提供的摘要只能检查内容一致性，无法证明报价来源。
+
+若在 `checkBaseSigned` 内启用了 `persistBinding` 并确认保存成功，可直接按上文的交易哈希和绑定摘要查询，无需等待首次回执写入后再重启。
 
 默认情况下，节点尚未返回回执时，`status` 为 `NOT_OBSERVED`，交易仍可能在等待打包。查到回执后，服务核对区块头、交易根、回执根、签名和执行器调用，按实际 Gas 用量与区块首笔 L1 属性交易复算费用。`SUCCESS` 返回双池逐腿转账、总收付和未用输入额度，未用额度留在付款人账户。`REVERTED` 仍计交易费用。核验不一致或查询时发生区块替换会报错。接口不会提交交易。默认结果来自单个节点，不能确认最终性。
 

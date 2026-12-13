@@ -562,6 +562,7 @@ pub(super) async fn verify(
     runtime: &Value,
     build: &Value,
     key: &secp256k1::SecretKey,
+    signed_journal: &std::path::Path,
 ) {
     use Case::*;
     let original = sign_base_fixture(key, build, 9, 600_000);
@@ -750,6 +751,7 @@ pub(super) async fn verify(
         wire: &original,
         genesis: &genesis,
     };
+    pending::handoff(api, &mock, signed_journal).await;
     pending::verify(api, &mock, key).await;
     witness::verify(api, mock).await;
     println!(

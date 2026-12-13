@@ -12,8 +12,10 @@ use xone_execution_plan::Context;
 mod base;
 mod lfj;
 mod lfj_external;
+mod signed_build;
 pub(crate) use base::BaseRecord;
 pub use lfj::LfjReplayJournal;
+pub(crate) use signed_build::SignedBuild;
 
 const MAX_RECORDS: usize = 4096;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -92,6 +94,7 @@ enum StoredReceipt {
     Lfj(lfj::Record),
     LfjBranch(lfj::Branch),
     LfjExternal(lfj_external::Record),
+    SignedBuild(SignedBuild),
 }
 pub struct Journal {
     file: File,
@@ -101,6 +104,9 @@ pub struct Journal {
     lfj_blocks: BTreeMap<String, String>,
     lfj_chain: lfj::Chain,
     lfj_external: BTreeMap<(String, String), lfj_external::History>,
+    signed_builds: BTreeMap<(String, String), SignedBuild>,
+    // Registration and the matching receipt occupy one logical slot.
+    unobserved_builds: usize,
     sequence: u64,
     last_hash: String,
     max_pending: usize,
@@ -114,6 +120,7 @@ impl Journal {
             + self.lfj_records.len()
             + self.lfj_chain.len()
             + self.lfj_external.len()
+            + self.unobserved_builds
     }
     pub fn open(path: &Path, max_pending: usize) -> Result<Self> {
         if !(1..=256).contains(&max_pending) {
@@ -180,6 +187,8 @@ impl Journal {
             lfj_blocks: BTreeMap::new(),
             lfj_chain: lfj::Chain::default(),
             lfj_external: BTreeMap::new(),
+            signed_builds: BTreeMap::new(),
+            unobserved_builds: 0,
             sequence: 0,
             last_hash: "0".repeat(64),
             max_pending,
@@ -218,6 +227,7 @@ impl Journal {
                 StoredReceipt::Lfj(r) => journal.restore_lfj(r)?,
                 StoredReceipt::LfjBranch(r) => journal.restore_lfj_branch(r)?,
                 StoredReceipt::LfjExternal(r) => journal.restore_lfj_external(r)?,
+                StoredReceipt::SignedBuild(r) => journal.restore_signed_build(r)?,
             }
             if journal.record_count() > MAX_RECORDS {
                 return Err(err("RECEIPT_JOURNAL_LIMIT"));
@@ -509,16 +519,7 @@ mod tests {
         (binding, obs)
     }
 
-    #[test]
-    fn external_lfj_reopens_with_solana_and_base_and_rejects_stale_writer() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("mixed");
-        let mut journal = Journal::open(&path, 1).unwrap();
-        let intent = receipt();
-        journal.reserve(intent.clone()).unwrap();
-        let (base, prior) = base_observation("base");
-        journal.base_record(&base, &prior, false, 0).unwrap();
-
+    fn lfj_observation(prior: &Value) -> (Value, Value) {
         // Same transaction hash as Base, but an independently committed
         // WAVAX -> USDC ExactIn call. The production binding decoder runs
         // both when recording and on restart.
@@ -541,13 +542,81 @@ mod tests {
             "output_surplus":"0","exact_out":false,"plan_hash":"c".repeat(64),"binding_hash":""
         });
         binding["binding_hash"] = hash(&("lfj-single/1", &binding)).unwrap().into();
-        let tx = prior["transactionHash"].as_str().unwrap();
         let id = binding["binding_hash"].as_str().unwrap();
         let mut absent = prior.clone();
         absent["chainKey"] = json!("evm:43114");
         absent["genesisHash"] = json!(format!("0x{}", "12".repeat(32)));
         absent["bindingHash"] = json!(id);
         absent["balancesVerified"] = json!(false);
+        (binding, absent)
+    }
+
+    #[test]
+    fn signed_build_and_observation_share_one_slot_in_either_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, prior) = base_observation("base");
+        let (binding, absent) = lfj_observation(&prior);
+        let tx = absent["transactionHash"].as_str().unwrap();
+        let genesis = absent["genesisHash"].as_str().unwrap();
+        let quote = "a".repeat(64);
+        let chain = "evm:43114";
+        let register =
+            |j: &mut Journal| j.register_signed_build(chain, genesis, tx, &quote, &binding);
+        for first in [true, false] {
+            let path = dir.path().join(first.to_string());
+            let mut j = Journal::open(&path, 1).unwrap();
+            if first {
+                register(&mut j).unwrap();
+                assert_eq!(j.record_count(), 1);
+                assert!(j
+                    .lfj_external_load(tx, binding["binding_hash"].as_str().unwrap())
+                    .unwrap()
+                    .is_none());
+                let mut wrong = absent.clone();
+                wrong["genesisHash"] = prior["genesisHash"].clone();
+                assert!(j.lfj_external_record(&binding, &wrong, false, 0).is_err());
+            }
+            j.lfj_external_record(&binding, &absent, false, 0).unwrap();
+            assert!(j
+                .register_signed_build(
+                    chain,
+                    prior["genesisHash"].as_str().unwrap(),
+                    tx,
+                    &quote,
+                    &binding
+                )
+                .is_err());
+            register(&mut j).unwrap();
+            assert_eq!((j.record_count(), j.sequence), (1, 2));
+            drop(j);
+            let mut j = Journal::open(&path, 1).unwrap();
+            register(&mut j).unwrap();
+            assert!(j
+                .register_signed_build(chain, genesis, tx, &"b".repeat(64), &binding)
+                .is_err());
+            assert_eq!(j.signed_build(chain, tx).unwrap().unwrap().quote_id, quote);
+            assert_eq!((j.record_count(), j.sequence), (1, 2));
+            let mut invalid = j.signed_build(chain, tx).unwrap().unwrap();
+            invalid.transaction_hash = format!("0x{}", "cc".repeat(32));
+            invalid.binding["min_output"] = json!("1");
+            j.append(&invalid).unwrap();
+            drop(j);
+            assert!(matches!(Journal::open(&path, 1), Err(e) if e.0 == "RECEIPT_JOURNAL_CORRUPT"));
+        }
+    }
+
+    #[test]
+    fn external_lfj_reopens_with_solana_and_base_and_rejects_stale_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mixed");
+        let mut journal = Journal::open(&path, 1).unwrap();
+        let intent = receipt();
+        journal.reserve(intent.clone()).unwrap();
+        let (base, prior) = base_observation("base");
+        journal.base_record(&base, &prior, false, 0).unwrap();
+        let (binding, absent) = lfj_observation(&prior);
+        let tx = prior["transactionHash"].as_str().unwrap();
+        let id = binding["binding_hash"].as_str().unwrap();
         journal
             .lfj_external_record(&binding, &absent, false, 0)
             .unwrap();

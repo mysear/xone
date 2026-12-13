@@ -26,6 +26,8 @@ mod ordered;
 mod ordered_fees;
 #[path = "launch_grid/process.rs"]
 mod process;
+#[path = "launch_grid/signed_binding.rs"]
+mod signed_binding;
 #[path = "launch_grid/verify.rs"]
 mod verify;
 

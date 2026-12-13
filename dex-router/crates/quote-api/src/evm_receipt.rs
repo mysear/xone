@@ -17,11 +17,57 @@ mod native_simulation;
 mod rpc_fixture;
 mod source_state;
 mod transactions;
+pub(crate) use base_settlement::validate_binding as validate_base_binding;
 pub(super) use native_simulation::{
     compare as compare_simulation, recheck as recheck_simulation_context,
 };
 pub(super) use rpc_fixture::refresh as refresh_simulation_fixture;
 pub(super) use source_state::{verify_trident_accounts, verify_trident_execution_context};
+
+// A registered hash is tied to a single build even when this particular
+// observation is read-only. A hash-only request can precede the first receipt.
+fn signed_binding(
+    api: &Api,
+    chain: &str,
+    tx: &str,
+    id: Option<&str>,
+    binding: &Value,
+) -> Result<Option<crate::execution_receipts::SignedBuild>> {
+    let Some(journal) = &api.receipts else {
+        return Ok(None);
+    };
+    let Some(build) = journal
+        .lock()
+        .map_err(|_| err("RECEIPT_LOCK"))?
+        .signed_build(chain, tx)?
+    else {
+        return Ok(None);
+    };
+    if !api
+        .config
+        .config
+        .chains
+        .iter()
+        .any(|c| c.key == chain && c.genesis_hash == build.genesis_hash)
+    {
+        return Err(err("EVM_RPC_WRONG_GENESIS"));
+    }
+    if id.is_some_and(|digest| build.binding["binding_hash"] != digest)
+        || (!binding.is_null() && *binding != build.binding)
+    {
+        return Err(err("RECEIPT_JOURNAL_CONFLICT"));
+    }
+    Ok(Some(build))
+}
+
+// Annotate only after node comparison and journal validation. This is local
+// provenance, not an independent verification of the quote or settlement.
+fn annotate_build(result: &mut Value, build: Option<crate::execution_receipts::SignedBuild>) {
+    if let Some(build) = build {
+        result["bindingSource"] = json!("SIGNED_BUILD");
+        result["quoteId"] = json!(build.quote_id);
+    }
+}
 
 #[derive(RlpEncodable)]
 struct Withdrawal {

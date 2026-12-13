@@ -2146,6 +2146,12 @@ Avalanche LFJ 单池与双跳[外部回执接口](dex-router/crates/quote-api/sr
 
 [Base ExactIn 和 ExactOut 专项](integration/artifacts/local/execution-round26.9nGZhQ/base234.log)均验证单节点和双节点、篡改、查询期间出现回执、重启、原回执消失及重新打包后回滚。[两档八单历史池回放](integration/artifacts/local/execution-round26.9nGZhQ/replayrun234.log)的 Ganache 与 REVM 结果一致，独立复核逐腿收付、授权变化与预算余量。[Avalanche 单池](integration/artifacts/local/execution-round26.9nGZhQ/single234.log) 6 组和[双跳](integration/artifacts/local/execution-round26.9nGZhQ/fresh234.log) 5 组通过。[统一回归](integration/artifacts/local/execution-round26.9nGZhQ/regress234.log)通过 331 项，失败 0 项，默认忽略 36 项，相关专项另跑。节点与签名均为本地受控验收，未广播交易，现场验收待补。
 
+### 真实兑换第二十七轮（2026-12-13）
+
+Base 双池与 Avalanche 单池、双跳核签请求支持 `persistBinding`。最终核签通过后在[版本 11 日志](dex-router/crates/quote-api/src/execution_receipts/signed_build.rs)保存链、创世块哈希、交易哈希、报价 ID 和兑换绑定，登记与后续回执共用一个记录名额。服务重启后首次查询即可按交易哈希、绑定摘要和 `persist:true` 恢复，重新读取节点并核对。响应 `bindingSource=SIGNED_BUILD` 仅说明本地登记来源，不提升报价、广播或最终性标记。
+
+[Base](integration/artifacts/local/execution-round27.51s2Si/base235.log) 2 笔、[Avalanche 单池](integration/artifacts/local/execution-round27.51s2Si/single235.log) 6 笔和[双跳](integration/artifacts/local/execution-round27.51s2Si/fresh235.log) 5 笔均从空缓存恢复待打包和已收录状态。另检查错误摘要、核签失败不写入、重复登记幂等、登记与观测顺序、损坏日志拒绝和签名原文保护。[旧模板](integration/artifacts/local/execution-round27.51s2Si/old235.log)兼容通过。[统一回归](integration/artifacts/local/execution-round27.51s2Si/regress235.log)通过 332 项，失败 0 项，默认忽略 36 项，相关专项单独运行。使用受控节点与临时签名，未对外广播，现场验收后补。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

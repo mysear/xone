@@ -38,6 +38,8 @@ pub(super) async fn verify(api: &Api, rows: &mut [Value], runtime: &str) {
     // but exposes the price impact of earlier trades in the block.
     let mut larger = rows[2]["request"].clone();
     larger["sellAmount"] = json!("331500");
+    let journal = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+    let builder = crate::signed_binding::builder(api, &journal);
     let mut cases = Vec::new();
     for (index, mut req) in rows
         .iter()
@@ -48,10 +50,12 @@ pub(super) async fn verify(api: &Api, rows: &mut [Value], runtime: &str) {
         let (key, caller) = signed::identity();
         req["caller"] = json!(caller);
         let q = if req["kind"] == "EXACT_IN" {
-            api.quote(serde_json::from_value(req.clone()).unwrap())
+            builder
+                .quote(serde_json::from_value(req.clone()).unwrap())
                 .await
         } else {
-            api.quote_exact_out(serde_json::from_value(req.clone()).unwrap())
+            builder
+                .quote_exact_out(serde_json::from_value(req.clone()).unwrap())
                 .await
         }
         .unwrap();
@@ -70,11 +74,11 @@ pub(super) async fn verify(api: &Api, rows: &mut [Value], runtime: &str) {
             assert_eq!(q["consumedIn"], "331500");
             assert_eq!(q["grossBuyAmount"], "100045268");
         }
-        let template = build(api, &q, json!({}), StatusCode::OK).await;
+        let template = build(&builder, &q, json!({}), StatusCode::OK).await;
         assert_eq!(template["transaction"]["from"], caller);
         archive
             .verify(
-                api,
+                &builder,
                 &req,
                 &q,
                 &template,
@@ -82,11 +86,12 @@ pub(super) async fn verify(api: &Api, rows: &mut [Value], runtime: &str) {
             )
             .await;
     }
+    drop(builder);
     assert_eq!(cases.len(), rows.len() + 1);
     println!("LFJ/V3: four fixed orders, five ephemeral signatures, changed proxies, head, nonce, output, refund and permission rejections");
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../../integration/tools/acceptance/lfj_v3.cjs");
     let window = PathBuf::from(std::env::var_os("XONE_AVALANCHE_WINDOW").unwrap());
     let observations = signed_vm::run(script.as_os_str(), &window, &cases);
-    receipt::check(api, &archive, &cases, &observations).await;
+    receipt::check(api, &archive, &cases, &observations, &journal).await;
 }

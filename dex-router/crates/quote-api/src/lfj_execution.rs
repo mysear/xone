@@ -121,6 +121,11 @@ pub(super) async fn build(
         return Err(failure(err("SNAPSHOT_REORGED")));
     }
     check().map_err(failure)?;
+    if let Mode::Signed(request) = mode {
+        request
+            .register(api, CHAIN, &response, deadline, check)
+            .map_err(failure)?;
+    }
     Ok(Some(response))
 }
 
@@ -510,6 +515,9 @@ fn template(
                         "transactionHash":request.transaction_hash, "signatureVerified":true,
                         "templateMatched":true, "scope":"LOCAL_TYPE_2_ENVELOPE",
                     });
+                    if request.persist_binding {
+                        result["signedEnvelope"]["bindingPersisted"] = json!(true);
+                    }
                 }
             }
         }

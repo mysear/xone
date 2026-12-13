@@ -50,7 +50,7 @@ struct Swap {
     deadline: u64,
 }
 
-pub(super) fn validate_binding(binding: &Value) -> Result<()> {
+pub(crate) fn validate_binding(binding: &Value) -> Result<()> {
     let tx = &binding["transaction"];
     let data = receipt_bytes::<{ 4 + 9 * 32 }>(&tx["data"])?;
     let target = receipt_bytes::<20>(&tx["to"])?;

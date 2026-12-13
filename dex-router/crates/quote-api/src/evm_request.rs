@@ -1,4 +1,6 @@
+use super::{Api, Instant, Value};
 use serde::{de, Deserialize};
+use xone_domain::{err, Result};
 use xone_execution_preparation::evm_rpc::BaseSplitFees;
 
 #[derive(Deserialize)]
@@ -9,6 +11,52 @@ pub(super) struct SignedRequest {
     pub(super) binding_hash: String,
     pub(super) transaction_hash: String,
     pub(super) signed_transaction: String,
+    #[serde(default)]
+    pub(super) persist_binding: bool,
+}
+
+impl SignedRequest {
+    // Called only after the signed template, fees and cached quote have been
+    // checked. Never serialize this request into the receipt journal.
+    pub(super) fn register(
+        &self,
+        api: &Api,
+        chain: &str,
+        response: &Value,
+        deadline: Instant,
+        check: impl Fn() -> Result<()>,
+    ) -> Result<()> {
+        if !self.persist_binding {
+            return Ok(());
+        }
+        let genesis = &api
+            .config
+            .config
+            .chains
+            .iter()
+            .find(|c| c.key == chain)
+            .ok_or_else(|| err("PREPARATION_RPC_NOT_CONFIGURED"))?
+            .genesis_hash;
+        let mut journal = api
+            .receipts
+            .as_ref()
+            .ok_or_else(|| err("RECEIPT_JOURNAL_UNAVAILABLE"))?
+            .lock()
+            .map_err(|_| err("RECEIPT_LOCK"))?;
+        if Instant::now() >= deadline {
+            return Err(err("BUDGET_EXHAUSTED"));
+        }
+        check()?;
+        journal.register_signed_build(
+            chain,
+            genesis,
+            &self.transaction_hash,
+            response["quoteId"]
+                .as_str()
+                .ok_or_else(|| err("INVALID_BUILD_REQUEST"))?,
+            &response["binding"],
+        )
+    }
 }
 
 // The fields are optional by omission only. Reject explicit null and
@@ -66,6 +114,11 @@ mod tests {
             signed.replace(fees, "null"),
             signed.replace(fees, r#"["600000","7","5"]"#),
             signed.replace(r#""wire""#, r#""wire","signedTransaction":"other""#),
+            signed.replace(r#""wire""#, r#""wire","persistBinding":null"#),
+            signed.replace(
+                r#""wire""#,
+                r#""wire","persistBinding":false,"persistBinding":true"#,
+            ),
             signed.replace(r#""wire""#, r#""wire","unexpected":true"#),
         ] {
             assert!(serde_json::from_str::<BuildRequest>(&invalid).is_err());

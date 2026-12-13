@@ -212,12 +212,14 @@ pub(super) async fn replay() -> Check<()> {
         rows.push(row);
     }
     if let Some(archive) = &archive {
+        let journal = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+        let builder = crate::signed_binding::builder(&api, &journal);
         let mut cases = Vec::new();
         for row in &rows {
             let (key, caller) = signed::identity();
             let mut req = row["request"].clone();
             req["caller"] = json!(caller);
-            let (status, q) = Replay::post(&api, &req).await?;
+            let (status, q) = Replay::post(&builder, &req).await?;
             assert_eq!(status, StatusCode::OK, "{q}");
             for field in [
                 "kind",
@@ -228,11 +230,11 @@ pub(super) async fn replay() -> Check<()> {
             ] {
                 assert_eq!(q[field], row["response"][field], "{field}");
             }
-            let template = build(&api, &q, json!({}), StatusCode::OK).await;
+            let template = build(&builder, &q, json!({}), StatusCode::OK).await;
             assert_eq!(template["transaction"]["from"], caller);
             archive
                 .verify(
-                    &api,
+                    &builder,
                     &req,
                     &q,
                     &template,
@@ -240,11 +242,12 @@ pub(super) async fn replay() -> Check<()> {
                 )
                 .await;
         }
+        drop(builder);
         assert_eq!(cases.len(), 6);
         println!("LFJ: six latest-head preflights and six ephemeral signed type-2 checks, including cross-bin and surplus ExactOut");
         if let Some(script) = vm {
             let observations = signed_vm::run(&script, &reports, &cases);
-            receipt::check(&api, archive, &cases, &observations).await;
+            receipt::check(&api, archive, &cases, &observations, &journal).await;
         }
     }
     let file = File::create_new(env::var_os("XONE_GRID_OUTPUT").ok_or("missing output")?)

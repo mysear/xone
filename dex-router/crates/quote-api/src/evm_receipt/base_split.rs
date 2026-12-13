@@ -147,8 +147,15 @@ async fn observe(api: &Api, request: ReceiptRequest, deadline: Instant) -> Resul
         mut check_pending,
         persist,
     } = request;
+    let registered = super::signed_binding(
+        api,
+        BASE,
+        &transaction_hash,
+        binding_hash.as_deref(),
+        &binding,
+    )?;
     if !persist {
-        return query(
+        let mut result = query(
             api,
             &transaction_hash,
             &mut binding,
@@ -156,7 +163,12 @@ async fn observe(api: &Api, request: ReceiptRequest, deadline: Instant) -> Resul
             check_witness,
             check_pending,
         )
-        .await;
+        .await?;
+        super::annotate_build(
+            &mut result,
+            super::signed_binding(api, BASE, &transaction_hash, None, &binding)?,
+        );
+        return Ok(result);
     }
     let journal = api
         .receipts
@@ -184,6 +196,9 @@ async fn observe(api: &Api, request: ReceiptRequest, deadline: Instant) -> Resul
         check_balances |= record.check_balances;
         check_pending |= record.check_pending;
         record.revision
+    } else if let Some(build) = registered {
+        binding = build.binding;
+        0
     } else if recovered {
         return Err(err("RECEIPT_NOT_FOUND"));
     } else {
@@ -213,6 +228,7 @@ async fn observe(api: &Api, request: ReceiptRequest, deadline: Instant) -> Resul
         return Err(err("SIMULATION_TIMEOUT"));
     }
     let saved = journal.base_record(&binding, &result, check_balances, revision)?;
+    super::annotate_build(&mut result, journal.signed_build(BASE, &transaction_hash)?);
     if let Some(point) = checkpoint {
         result["witnessCheckpoint"] = point;
     }

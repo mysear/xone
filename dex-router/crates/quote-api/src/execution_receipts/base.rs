@@ -180,12 +180,23 @@ impl BaseRecord {
 impl Journal {
     pub(super) fn restore_base(&mut self, record: BaseRecord) -> Result<()> {
         let key = record.key()?;
+        let registered = self
+            .matches_build(
+                "evm:8453",
+                &key.0,
+                block_hash(&record.observation["genesisHash"])?,
+                &record.binding,
+            )
+            .map_err(|_| err(CORRUPT))?;
         let old = self.base_records.get(&key);
         if old.is_some_and(|old| record.revision == old.revision)
             || (record.revision, record.reorganizations)
                 != record.next(old).map_err(|_| err(CORRUPT))?
         {
             return Err(err(CORRUPT));
+        }
+        if old.is_none() && registered {
+            self.unobserved_builds -= 1;
         }
         self.base_records.insert(key, record);
         Ok(())
@@ -230,11 +241,17 @@ impl Journal {
             observation,
         };
         let key = record.key()?;
+        let registered = self.matches_build(
+            "evm:8453",
+            &key.0,
+            block_hash(&record.observation["genesisHash"])?,
+            &record.binding,
+        )?;
         let old = self.base_load(&key.0, &key.1)?;
         if old.as_ref().map_or(0, |r| r.revision) != expected_revision {
             return Err(err(CONFLICT));
         }
-        if old.is_none() && self.record_count() >= MAX_RECORDS {
+        if old.is_none() && !registered && self.record_count() >= MAX_RECORDS {
             return Err(err("RECEIPT_JOURNAL_LIMIT"));
         }
         if record.pending_hash.is_none() {
@@ -243,6 +260,9 @@ impl Journal {
         (record.revision, record.reorganizations) = record.next(old.as_ref())?;
         if record.revision != expected_revision {
             self.append(&record)?;
+            if old.is_none() && registered {
+                self.unobserved_builds -= 1;
+            }
             self.base_records.insert(key, record.clone());
         }
         Ok(record)

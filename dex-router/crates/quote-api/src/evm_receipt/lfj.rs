@@ -91,8 +91,26 @@ async fn observe(api: &Api, mut request: ReceiptRequest, deadline: Instant) -> R
     request.check_witness |= request.check_finality;
     request.check_state_proof |= request.check_token_proof;
     request.check_balances |= request.check_state_proof;
+    let registered = super::signed_binding(
+        api,
+        CHAIN,
+        &request.transaction_hash,
+        request.binding_hash.as_deref(),
+        &request.binding,
+    )?;
     if !request.persist {
-        return query_nodes(api, &request, None).await;
+        let mut result = query_nodes(api, &request, None).await?;
+        super::annotate_build(
+            &mut result,
+            super::signed_binding(
+                api,
+                CHAIN,
+                &request.transaction_hash,
+                None,
+                &request.binding,
+            )?,
+        );
+        return Ok(result);
     }
     let journal = api
         .receipts
@@ -132,6 +150,9 @@ async fn observe(api: &Api, mut request: ReceiptRequest, deadline: Instant) -> R
         request.check_pending |= old.check_pending;
         request.check_finality |= old.finality.is_some();
         old.revision
+    } else if let Some(build) = registered {
+        request.binding = build.binding;
+        0
     } else if recovered {
         return Err(err("RECEIPT_NOT_FOUND"));
     } else {
@@ -146,6 +167,10 @@ async fn observe(api: &Api, mut request: ReceiptRequest, deadline: Instant) -> R
     }
     let saved =
         journal.lfj_external_record(&request.binding, &result, request.check_balances, revision)?;
+    super::annotate_build(
+        &mut result,
+        journal.signed_build(CHAIN, &request.transaction_hash)?,
+    );
     result["journal"] = json!({"revision":saved.revision,"reorganizations":saved.reorganizations,
         "checkFinality":saved.finality.is_some(),"checkStateProof":saved.check_state_proof,
         "checkTokenProof":saved.check_token_proof,"checkPending":saved.check_pending,

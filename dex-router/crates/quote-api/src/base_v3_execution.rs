@@ -190,6 +190,11 @@ pub(super) async fn build(
         return Err(failure(err("SNAPSHOT_REORGED")));
     }
     check().map_err(failure)?;
+    if let Mode::Signed(request) = mode {
+        request
+            .register(api, BASE, &response, deadline, check)
+            .map_err(failure)?;
+    }
     Ok(Some(response))
 }
 
@@ -345,6 +350,9 @@ fn template(
     });
     if let Some(envelope) = signed_envelope {
         result["signedEnvelope"] = envelope;
+        if matches!(mode, Mode::Signed(request) if request.persist_binding) {
+            result["signedEnvelope"]["bindingPersisted"] = json!(true);
+        }
     }
     if matches!(mode, Mode::Simulation(_) | Mode::Signed(_)) {
         let o = observed.ok_or_else(|| err("BASE_V3_SPLIT_SIMULATION_INCOMPLETE"))?;

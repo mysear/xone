@@ -108,6 +108,30 @@ fn request(mock: &Mock<'_>) -> Value {
         "binding":mock.build["binding"],"checkPending":true})
 }
 
+pub(super) async fn handoff(api: &Api, mock: &Mock<'_>, path: &Path) {
+    let body = json!({"transactionHash":format!("{:#x}",keccak256(mock.wire)),
+        "bindingHash":mock.build["bindingHash"],"persist":true,"checkPending":true,"checkWitness":true});
+    let before = fs::read(path).unwrap();
+    let mut altered = body.clone();
+    altered["bindingHash"] = json!("aa".repeat(32));
+    let (status, error) = query(api, mock, [Pending; 2], &altered, Some(path)).await;
+    assert_eq!(status, 409);
+    assert_eq!(error["error"], "RECEIPT_JOURNAL_CONFLICT");
+    assert!(fs::read(path).unwrap() == before);
+    for (mode, expected) in [(Pending, "PENDING"), (Success, "SUCCESS")] {
+        let (status, result) = query(api, mock, [mode; 2], &body, Some(path)).await;
+        assert_eq!(status, 200, "{}", result["error"]);
+        crate::signed_binding::recovered(&result, mock.build, expected);
+    }
+    assert!(!fs::read_to_string(path)
+        .unwrap()
+        .contains(&hex::encode(&mock.wire[mock.wire.len() - 32..])));
+    println!(
+        "Base signed build {}: restored pending and included from hashes only",
+        mock.q["kind"]
+    );
+}
+
 pub(super) async fn verify(api: &Api, mock: &Mock<'_>, key: &secp256k1::SecretKey) {
     let mut body = request(mock);
     let (status, result) = query(api, mock, [Pending; 2], &body, None).await;
