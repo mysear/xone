@@ -232,6 +232,14 @@ Raydium CPMM执行准备（阶段63）：经典SPL已有输入/输出账户可�
 
 配置项：api.transaction_submission_enabled、transaction_receipt_journal、transaction_submission_chains、transaction_max_pending，并要求solana_runtime_manifest。签名或视图/账户变化会清空发送资格。状态可能为处理中、已确认、最终确认、失败、过期、未知或回执不符；刷新页面恢复最后签名查询，不自动重签/重发。受控模拟银行不代表可在公网交易或生产资格。
 
+#### 找回 Solana 交易
+
+浏览器丢失最后一笔签名时，管理员可在「交易回执」中展开「找回 Solana 交易」。确认 Router 地址和 Solana 链标识后，点击「查询首页」。列表来自该 Router 的本地提交日志，可能包含其他钱包的记录。请按签名、币种和收款方核对交易。
+
+每页按签名升序显示最多 5 笔。默认列出仍可核对的交易，包括已过期记录。要找回已最终确认、执行失败或回执不符的记录，勾选「含终态交易」后重新查询。查询和翻页只读日志，「刷新本页」会让 Router 向节点复查可更新的交易。单笔复查失败时，该行保留查询前的记录，可选中后单独刷新回执。刷新会改变列表中的待核对项，需要重新遍历时请从首页开始。
+
+该入口调用 [Solana 交易查询接口](../dex-router/README.md#重启后找回-solana-交易)，不会请求钱包签名或广播。可用 `node test/receipt-history-browser.mjs` 运行本地浏览器测试。联调脚本 `node test/native-economics-browser.mjs` 还会在受控交易执行后清除会话内的签名记录，从 Router 日志找回原交易并核对收付与费用。
+
 复验：`make -C ../integration wallet-lifecycle-current-check`，测试钱包和loopback RPC只在显式联调harness启用；未保存用户私钥，必要代码之外的银行/运行时/日志仍不提交。
 
 

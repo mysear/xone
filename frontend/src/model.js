@@ -1069,6 +1069,57 @@ function budgetInstruction(tag,value,size) {
 
 // Rebuild the backend's legacy single-signer message so hidden or reordered
 // budget instructions cannot override the displayed fee.
+function solanaBytes(key, size) {
+  if (typeof key!=='string' || key.length>Math.ceil(size*8/Math.log2(58))) return null;
+  let n=0n;
+  for (const c of key) {
+    const digit='123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz'.indexOf(c);
+    if (digit<0) return null;
+    n=n*58n+BigInt(digit);
+  }
+  const raw=[];
+  for (;n;n>>=8n) raw.unshift(Number(n&255n));
+  raw.unshift(...Array(key.match(/^1*/)[0].length).fill(0));
+  return raw.length===size ? raw : null;
+}
+
+export const receiptStates=Object.freeze({
+  SUBMITTING:'正在发送或结果待核对', SUBMITTED:'RPC已接受，等待链上确认',
+  UNKNOWN:'发送或链上状态不明确，按签名查询', PROCESSED:'已处理，等待确认',
+  RECEIPT_PENDING:'链上状态已返回，等待回执校验', CONFIRMED:'已确认，等待最终确认',
+  FINALIZED:'已最终确认', FAILED:'链上执行失败', EXPIRED:'有效期已过且当前节点未观察到签名',
+  SETTLEMENT_MISMATCH:'链上回执或收付不一致'
+});
+
+export function trackedReceiptMatches(r,chainKey) {
+  if (!r || r.chainKey!==chainKey || !solanaBytes(r.signature,64) ||
+      typeof r.state!=='string' || !Object.hasOwn(receiptStates,r.state) ||
+      r.signed!==true || r.sendAttempted!==true || r.productionReady!==false ||
+      ![r.quoteId,r.recipient,r.sellToken,r.buyToken].every(v=>typeof v==='string' && v.length>0) ||
+      !Number.isSafeInteger(r.createdAtMs) || !Number.isSafeInteger(r.updatedAtMs) ||
+      r.createdAtMs<0 || r.updatedAtMs<r.createdAtMs || r.updatedAtMs>8640000000000000 ||
+      'signedTransaction' in r || 'preparation' in r) return false;
+  if (['CONFIRMED','FINALIZED'].includes(r.state)) {
+    const s=r.settlement;
+    return !r.failureFee && s?.verified===true && [s.actualInput,s.actualOutput,s.feeLamports].every(unsigned64);
+  }
+  return r.settlement==null;
+}
+
+export function trackedPageMatches(page,{chainKey,limit,after='',refresh,activeOnly}) {
+  if (page?.chainKey!==chainKey || page.productionReady!==false ||
+      !Array.isArray(page.items) || page.items.length>limit) return false;
+  let cursor=after;
+  for (const item of page.items) {
+    const r=item?.receipt;
+    if (!trackedReceiptMatches(r,chainKey) || r.signature<=cursor ||
+        (activeOnly && !refresh && ['FINALIZED','FAILED','SETTLEMENT_MISMATCH'].includes(r.state)) ||
+        ('error' in item && (!refresh || typeof item.error!=='string' || !/^[A-Z_]{1,80}$/.test(item.error)))) return false;
+    cursor=r.signature;
+  }
+  return page.nextAfter===null || (page.items.length===limit && page.nextAfter===cursor);
+}
+
 function solanaMessageMatches(p,caller,message) {
   const instructions=p.instructions;
   if (!Array.isArray(instructions) || instructions.length>8) return false;
@@ -1095,17 +1146,8 @@ function solanaMessageMatches(p,caller,message) {
   }
   if (all.size>38 || instructions.some(ix=>writable.has(ix.programId))) return false;
   const pubkey=key=>{
-    if (typeof key!=='string' || key.length>44) throw new Error('Solana 地址无效');
-    let n=0n;
-    for (const c of key) {
-      const digit='123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz'.indexOf(c);
-      if (digit<0) throw new Error('Solana 地址无效');
-      n=n*58n+BigInt(digit);
-    }
-    const raw=[];
-    for (;n;n>>=8n) raw.unshift(Number(n&255n));
-    raw.unshift(...Array(key.match(/^1*/)[0].length).fill(0));
-    if (raw.length!==32) throw new Error('Solana 地址长度无效');
+    const raw=solanaBytes(key,32);
+    if (!raw) throw new Error('Solana 地址无效');
     return raw;
   };
   const readonly=[...all].filter(key=>!writable.has(key)).sort();

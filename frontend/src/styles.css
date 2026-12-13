@@ -19,3 +19,13 @@ button:disabled{opacity:.45;cursor:not-allowed}.toolbar{flex-wrap:wrap}.executio
 #poolSnapshotJson { overflow: auto; max-height: 22rem; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; }
 #evmFeeOptions { border: 1px solid var(--border, #2b3e62); border-radius: 12px; padding: 14px; margin: 0 0 14px; }
 #evmFeeOptions legend { padding: 0 6px; }
+
+#receiptHistory summary { cursor: pointer; color: #7dd3fc; font-size: 14px; }
+#receiptHistory .history-filters { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 0 14px; }
+#receiptHistory .history-filters label:first-child { flex: 1 1 190px; min-width: 0; }
+#receiptHistory .auto-refresh { min-height: 36px; }
+#historyItems { list-style: none; padding: 0; margin: 0; }
+#historyItems li { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; padding: 12px 0; border-top: 1px solid #26385e; }
+#historyItems li > span { flex: 1 1 210px; min-width: 0; overflow-wrap: anywhere; font-size: 13px; color: #b9c6e2; }
+#historyItems .history-open { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+#historyItems .history-open[aria-pressed="true"] { box-shadow: inset 0 0 0 1px #7dd3fc; }

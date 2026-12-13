@@ -108,6 +108,33 @@ try {
     }
     await page.screenshot({path:path.join(output,entry.name+'-execution.png'),fullPage:true});
     const stats=await(await fetch(`${info.api}/test/wallet-stats`,{method:'POST'})).json();await page.reload();await page.waitForFunction(()=>document.querySelector('#transactionReceipt').textContent.includes('已最终确认'),null,{timeout:30000});assert(await page.locator('#transactionReceipt').isVisible());assert(await page.locator('#receiptRefresh').isVisible());assert((await page.locator('#transactionReceipt').innerText()).includes(entry.expect));assert.deepEqual(await(await fetch(`${info.api}/test/wallet-stats`,{method:'POST'})).json(),stats);checks.push(`${entry.name}_reload_preserves_net_without_resend`);
+    // Lose the browser's signature list, keeping only the Router configuration.
+    // The existing acceptance audit requires the exact legacy checks array.
+    await page.evaluate(()=>{
+      for(const key of Object.keys(sessionStorage)) {
+        if(key.startsWith('xone-last-transaction:'))sessionStorage.removeItem(key);
+      }
+    });
+    await page.reload();
+    await page.waitForFunction(()=>document.querySelector('#healthBadge').textContent==='已连接');
+    assert(await page.isDisabled('#receiptRefresh'));
+    await page.click('#receiptHistory summary');
+    await page.fill('#historyChain',b.pool.chain_key);
+    await page.check('#historyAll');
+    const tracked=page.waitForResponse(r=>r.url()===entry.api+'/v1/transactions/solana/tracked'&&r.request().method()==='POST');
+    await page.click('#historyLoad');
+    const list=await tracked;
+    assert.equal(list.status(),200);
+    const {items}=await list.json();
+    const index=items.findIndex(item=>item.receipt.signature===sent.signature);
+    assert(index>=0,entry.name+' missing from the Router journal');
+    assert.deepEqual(items[index].receipt,receipt);
+    await page.locator('#historyItems .history-open').nth(index).click();
+    const recovered=await page.innerText('#transactionReceipt');
+    assert(recovered.includes(sent.signature)&&recovered.includes(entry.expect));
+    assert(recovered.includes('RPC回执网络费 5000 lamports'));
+    assert.deepEqual(await(await fetch(`${info.api}/test/wallet-stats`,{method:'POST'})).json(),stats);
+    (report.recoveredFromJournal??=[]).push(entry.name);
     await page.screenshot({path:path.join(output,entry.name+'.png'),fullPage:true});
   }
   await page.setViewportSize({width:390,height:844});assert(await page.locator('#transactionReceipt').isVisible());await page.screenshot({path:path.join(output,'mobile.png'),fullPage:true});assert(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth));checks.push('economics_mobile_no_horizontal_overflow');assert.deepEqual(errors,[]);report.passed=true;

@@ -1,5 +1,5 @@
 import {createWalletRegistry,connectWallet,signPreparedTransaction} from './wallet.js';
-import {executionBindingMatches, executionBindingRows, headPolicy, encodeQuoteRequest, parseQuoteResponse, quoteFreshnessMatches, quoteFreshnessRows, quoteRequest, quoteStateMessage, quoteBudgetText, retryAfterSeconds, quoteVerificationMatches, quoteFeesMatch, quoteFeeRows, sharedSingleRouteRows, orderedSingleRouteRows, solanaSingleRouteRows, quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, tridentBuildAvailable, tridentBuildMatches, singleBuildAvailable, singleBuildMatches, encodeTransactionTemplate, estimateCandidatePools, poolQuoteModes, poolCombinationText, poolSnapshotPath, poolSnapshotMatches, snapshotView, snapshotHistoryGaps, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, solanaPreparationMatches, solanaPriorityText, solanaAtomicPreparationAvailable, solanaAtomicPreparationMatches, solanaAtomicSimulationAvailable, evmPreparationPools, evmPreparationMatches, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=ordered-comparison';
+import {receiptStates as states, trackedPageMatches, trackedReceiptMatches, executionBindingMatches, executionBindingRows, headPolicy, encodeQuoteRequest, parseQuoteResponse, quoteFreshnessMatches, quoteFreshnessRows, quoteRequest, quoteStateMessage, quoteBudgetText, retryAfterSeconds, quoteVerificationMatches, quoteFeesMatch, quoteFeeRows, sharedSingleRouteRows, orderedSingleRouteRows, solanaSingleRouteRows, quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, tridentBuildAvailable, tridentBuildMatches, singleBuildAvailable, singleBuildMatches, encodeTransactionTemplate, estimateCandidatePools, poolQuoteModes, poolCombinationText, poolSnapshotPath, poolSnapshotMatches, snapshotView, snapshotHistoryGaps, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, solanaPreparationMatches, solanaPriorityText, solanaAtomicPreparationAvailable, solanaAtomicPreparationMatches, solanaAtomicSimulationAvailable, evmPreparationPools, evmPreparationMatches, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=solana-history';
 const $ = id => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 const state = {metadata:{chains:[]}, optionsSeq:0, quoteSeq:0, prepareSeq:0, estimating:false, estimate:null, quote:null, preparation:null, transactionTemplate:null, independent:null, independentAbort:null, timer:null, debounce:null, optionsAbort:null, quoteAbort:null, prepareAbort:null};
@@ -7,15 +7,28 @@ const walletState={wallets:[],connection:null,unsubscribe:null,signed:null,recei
 const apiBase = $('apiBase');
 const maxHopsInput = $('maxHops');
 let preferredMaxHops = maxHopsInput.defaultValue;
-apiBase.value = params.get('api') || localStorage.getItem('xone-api-base') || 'http://127.0.0.1:8080';
-localStorage.removeItem('xone-api-token');
+// Site storage is optional. In particular a blocked write cannot decide
+// whether a wallet submission was sent or whether to send it again.
+function saveSession(key,value) {
+  try {sessionStorage.setItem(key,value);} catch { /* Keep the in-memory state. */ }
+}
+let storedBase;
+try {
+  storedBase=localStorage.getItem('xone-api-base');
+  localStorage.removeItem('xone-api-token');
+} catch { /* Storage disabled. */ }
+apiBase.value = params.get('api') || storedBase || 'http://127.0.0.1:8080';
 function base() {
   const url = new URL(apiBase.value);
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) throw new Error('Router 地址必须是 HTTP(S) 地址');
   return url.href.replace(/\/$/, '');
 }
-function tokenKey() { return `xone-api-token:${base()}`; }
-try {$('apiToken').value = sessionStorage.getItem(tokenKey()) || '';} catch {}
+function restoreToken() {
+  $('apiToken').value='';
+  try { $('apiToken').value=sessionStorage.getItem(`xone-api-token:${base()}`) || ''; }
+  catch { /* A new Router starts without a token if storage is unavailable. */ }
+}
+restoreToken();
 function badge(id, text, kind='muted') { $(id).textContent=text; $(id).className=`badge ${kind}`; }
 function error(message='') { $('error').textContent=message; }
 function clearQuoteAmounts(amountChanged, maxSellChanged) {
@@ -86,10 +99,12 @@ function renderCooldown() {
   notice.textContent=seconds>0 ? `Router 限流，请等待 ${seconds} 秒再试。不会自动重发本次请求。` : '';
 }
 function connectionKey() {return apiBase.value+'\n'+$('apiToken').value;}
-let connectionRevision={key:connectionKey()};
+let connectionRevision={key:connectionKey(),address:apiBase.value};
 class QuoteStateError extends Error {}
 async function request(path, {isCurrent, quoteChainKey, ...options}={}, keepRaw=false) {
   const connection=connectionRevision;
+  // A text input can change before blur commits the new Router and its token.
+  if (connection.key!==connectionKey()) throw new Error('请先确认 Router 地址和令牌');
   const token=$('apiToken').value.trim();
   const response=await fetch(`${base()}${path}`, {...options, redirect:'error', headers:{...(token?{Authorization:`Bearer ${token}`} : {}), ...(options.body?{'Content-Type':'application/json'}:{}), ...options.headers}});
   const raw=await response.text(); let body;
@@ -248,6 +263,7 @@ function schedule() {
   },700);
 }
 async function loadOptions(silent=false) {
+  if (connectionRevision.key!==connectionKey()) return;
   if (silent && (state.optionsLoading || coolingDown())) return;
   state.optionsLoading=true;
   const seq=++state.optionsSeq; state.optionsAbort?.abort(); state.optionsAbort=new AbortController();
@@ -281,8 +297,8 @@ async function loadOptions(silent=false) {
     );
     if (changed || sellChanged || buyChanged || kindChanged || oldHops!==maxHopsInput.value) {invalidate('报价条件已更新，请重新计算'); schedule();}
     if (!next?.ready) invalidate('当前链未就绪，等待解析状态恢复');
-    localStorage.setItem('xone-api-base', address);
-    sessionStorage.setItem(`xone-api-token:${address}`, credential);
+    try {localStorage.setItem('xone-api-base', address);} catch { /* Storage disabled. */ }
+    saveSession(`xone-api-token:${address}`, credential);
     const pageUrl = new URL(location.href);
     if (pageUrl.searchParams.has('api') && pageUrl.searchParams.get('api') !== address) {
       pageUrl.searchParams.set('api', address);
@@ -755,20 +771,22 @@ $('flipButton').addEventListener('click',()=>{
 $('refreshButton').addEventListener('click',()=>loadOptions());
 $('autoQuote').addEventListener('change',()=>{$('autoQuote').checked?schedule():clearTimeout(state.debounce);});
 function connectionChanged() {
+  if(apiBase.value!==connectionRevision.address) restoreToken();
   const next=connectionKey();
   if (next===connectionRevision.key) return;
-  connectionRevision={key:next};
+  connectionRevision={key:next,address:apiBase.value};
   retryAt=0;
   renderCooldown();
   error('');
   clearReceiptContext();
+  resetHistory();
   state.optionsAbort?.abort();
   invalidate();
   state.metadata={chains:[]};
   tokens();
   loadOptions();
 }
-apiBase.addEventListener('change',()=>{try {$('apiToken').value=sessionStorage.getItem(tokenKey())||'';} catch {}connectionChanged();});
+apiBase.addEventListener('change',connectionChanged);
 $('apiToken').addEventListener('change',connectionChanged);
 // Poll metadata every ten seconds and check quote expiry every second.
 let nextPoll=Date.now()+10000;
@@ -832,32 +850,180 @@ $('walletSign').addEventListener('click',async()=>{
 });
 $('confirmSubmission').addEventListener('change',refreshWalletActions);
 function showReceipt(receipt){
-  walletState.receipt=receipt;$('receiptRefresh').disabled=false;if(receipt.signed===true)$('walletStatus').textContent='该签名已有发送记录，执行状态见下方回执。';
-  const settlement=!receipt.failureFee&&['CONFIRMED','FINALIZED'].includes(receipt.state)?receipt.settlement:null;const states={SUBMITTING:'正在发送或结果待核对',SUBMITTED:'RPC已接受，等待链上确认',UNKNOWN:'发送或链上状态不明确，按签名查询',PROCESSED:'已处理，等待确认',RECEIPT_PENDING:'链上状态已返回，等待回执校验',CONFIRMED:'已确认，等待最终确认',FINALIZED:'已最终确认',FAILED:'链上执行失败',EXPIRED:'有效期已过且当前节点未观察到签名',SETTLEMENT_MISMATCH:'链上回执或收付不一致'};
+  walletState.receipt=receipt;
+  $('receiptRefresh').disabled=false;
+  if(!walletState.historical && receipt.signed===true && !walletState.signed && !walletState.signing)
+    $('walletStatus').textContent='该签名已有发送记录，执行状态见下方回执。';
+  const settlement=!receipt.failureFee&&['CONFIRMED','FINALIZED'].includes(receipt.state)?receipt.settlement:null;
   $('transactionReceipt').textContent=`${states[receipt.state]||receipt.state} · ${receipt.chainKey}${receipt.sellToken&&receipt.buyToken?' · 交易 '+receipt.sellToken+' → '+receipt.buyToken:''}${receipt.quoteId?' · 回执报价 '+receipt.quoteId:''} · 收款 ${receipt.recipient} · 签名 ${receipt.signature}${settlement?.verified?' · 实际输入 '+settlement.actualInput+' / 到账 '+settlement.actualOutput+' · 费用 '+settlement.feeLamports+' lamports'+(settlement.actualPersistentRentLamports!==undefined?' · 实际账户租金 '+settlement.actualPersistentRentLamports+' lamports':'')+(settlement.payerLamportDelta!==undefined?' · 用户SOL净变动 '+settlement.payerLamportDelta+' lamports':''):''}${receipt.error?' · '+(receipt.error.code||JSON.stringify(receipt.error)):''}`;
   if(settlement?.verified&&!receipt.failureFee&&['CONFIRMED','FINALIZED'].includes(receipt.state))$('transactionReceipt').textContent+=nativeEconomicsText(settlement,receipt,true);
   $('transactionReceipt').textContent+=failedFeeText(receipt);
+  if(walletState.historical) $('transactionReceipt').prepend('历史回执 · ');
 }
 function clearReceiptContext(){
+  journalView.single?.abort();
+  journalView.single=null;
+  walletState.historical=false;
   ++walletState.receiptSeq;clearTimeout(walletState.timer);walletState.receipt=null;walletState.receiptBase=null;$('receiptRefresh').disabled=true;
   $('transactionReceipt').textContent='当前 Router 暂无已提交交易回执。';
   const connection=walletState.connection;
   $('walletStatus').textContent=connection?`已连接 ${connection.wallet.name} · ${connection.account.address} · ${connection.chain}`:'先完成独立模拟，再由钱包用户确认签名。';
 }
 async function refreshReceipt(automatic=false){
-  const receipt=walletState.receipt;if(!receipt?.signature)return;
+  const receipt=walletState.receipt;
+  if(!receipt?.signature || (walletState.historical && historyBusy()))return;
   const address=base(),seq=++walletState.receiptSeq;clearTimeout(walletState.timer);
-  const current=()=>seq===walletState.receiptSeq&&walletState.receiptBase===address&&walletState.receipt?.signature===receipt.signature;
+  const current=()=>seq===walletState.receiptSeq&&walletState.receiptBase===address&&walletState.receipt?.signature===receipt.signature&&connectionRevision.key===connectionKey();
   if (automatic && coolingDown()) {
     // Defer an existing read-only poll. Failed requests never schedule a retry.
     walletState.timer=setTimeout(()=>{if(current())refreshReceipt(true);},Math.min(60000,Math.ceil(retryAt-performance.now())));
     return;
   }
-  try{const next=await request(`/v1/transactions/${encodeURIComponent(receipt.signature)}`,{isCurrent:current});if(!current()||base()!==address)return;showReceipt(next);
-    if(!['FINALIZED','FAILED','EXPIRED','SETTLEMENT_MISMATCH'].includes(next.state)){walletState.timer=setTimeout(()=>{if(current())refreshReceipt(true);},2000);}
-  }catch(e){if(!current())return;$('transactionReceipt').textContent=`回执查询未完成：${e.message} · 签名 ${receipt.signature}。可手动刷新；不会重复广播。`;if(!automatic)clearTimeout(walletState.timer);}
+  // A selected journal record has one writer at a time, including page refresh.
+  const single=walletState.historical ? new AbortController() : null;
+  const timeout=single && setTimeout(()=>single.abort(),65000);
+  if(single){journalView.single=single;historyControls();}
+  try{
+    const next=await request(`/v1/transactions/${encodeURIComponent(receipt.signature)}`,{isCurrent:current,signal:single?.signal});
+    if(!current()||base()!==address)return;
+    if(next?.signature!==receipt.signature || (walletState.historical &&
+        (!trackedReceiptMatches(next,receipt.chainKey) || next.quoteId!==receipt.quoteId)))
+      throw new Error('回执与所选交易不一致');
+    showReceipt(next);
+    if(single){
+      const selected=$('historyItems').querySelector('[aria-pressed="true"]');
+      if(selected){
+        selected.parentElement.replaceWith(historyRow({receipt:next},address,true));
+        historyStatus('已更新所选回执');
+      }
+    }
+    if(!walletState.historical && !['FINALIZED','FAILED','EXPIRED','SETTLEMENT_MISMATCH'].includes(next.state)){walletState.timer=setTimeout(()=>{if(current())refreshReceipt(true);},2000);}
+  }catch(e){
+    if(!current())return;
+    $('transactionReceipt').textContent=`回执查询未完成：${e.message} · 签名 ${receipt.signature}。可手动刷新；不会重复广播。`;
+  }finally{
+    clearTimeout(timeout);
+    if(single && journalView.single===single){journalView.single=null;historyControls();}
+  }
 }
 $('receiptRefresh').addEventListener('click',()=>refreshReceipt());
+
+// The server journal belongs to the administrator, not the connected wallet.
+// Keep the current page in memory and leave the last submitted signature alone.
+const journalView={cursors:[],next:null,pending:null,single:null};
+function historyBusy(){return Boolean(journalView.pending || journalView.single || walletState.submitting);}
+function historyControls(){
+  const busy=historyBusy();
+  if(walletState.historical) $('receiptRefresh').disabled=busy;
+  $('historyLoad').disabled=busy;
+  $('historyPrev').disabled=busy || journalView.cursors.length<2;
+  $('historyNext').disabled=busy || !journalView.next;
+  $('historyRefresh').disabled=busy || !journalView.cursors.length;
+  for(const button of $('historyItems').querySelectorAll('button')) button.disabled=busy;
+}
+function resetHistory(){
+  journalView.pending?.abort();
+  journalView.pending=null;
+  journalView.cursors=[];
+  journalView.next=null;
+  $('historyItems').replaceChildren();
+  $('historyStatus').textContent='点击查询首页，读取当前 Router 的本地记录。';
+  historyControls();
+}
+function isSelected(receipt){
+  return walletState.historical && walletState.receipt.signature===receipt.signature &&
+    walletState.receipt.chainKey===receipt.chainKey;
+}
+function showHistorical({receipt,error}){
+  showReceipt(receipt);
+  if(error) $('transactionReceipt').prepend(`刷新失败（${error}），显示本地快照 · `);
+}
+function historyStatus(message){
+  const list=$('historyItems');
+  const failed=list.querySelectorAll('li[data-failed]').length;
+  const count=list.childElementCount;
+  $('historyStatus').textContent=`第 ${journalView.cursors.length} 页 · ${count ? count+' 笔记录' : '暂无记录'} · ${message}`+
+    (failed?` · ${failed} 笔刷新失败，保留原记录`:'');
+}
+function historyAddress(text){
+  return text.length>12 ? text.slice(0,6)+'…'+text.slice(-6) : text;
+}
+function historyRow(item,address,refreshed){
+  const {receipt,error}=item;
+  const li=document.createElement('li'), info=document.createElement('span');
+  const date=new Date(receipt.updatedAtMs).toLocaleString('zh-CN',{hour12:false});
+  const source=error ? `刷新失败（${error}），显示本地快照` :
+    refreshed && !['FINALIZED','FAILED','SETTLEMENT_MISMATCH'].includes(receipt.state) ? '已复查' : '日志记录';
+  if(error) li.dataset.failed=error;
+  const stateLabel=document.createElement('strong');
+  stateLabel.textContent=states[receipt.state];
+  info.append(stateLabel,` · ${source}`,
+    document.createElement('br'),`更新于 ${date}`,
+    document.createElement('br'),`交易 ${historyAddress(receipt.sellToken)} → ${historyAddress(receipt.buyToken)}`,
+    document.createElement('br'),`收款 ${historyAddress(receipt.recipient)}`,
+    document.createElement('br'),`签名 ${receipt.signature}`);
+  const button=document.createElement('button');
+  button.type='button';
+  button.className='history-open secondary';
+  button.textContent='查看回执';
+  button.setAttribute('aria-pressed',String(Boolean(isSelected(receipt))));
+  button.addEventListener('click',()=>{
+    if(historyBusy() || connectionRevision.key!==connectionKey() || !li.isConnected) return;
+    ++walletState.receiptSeq;
+    clearTimeout(walletState.timer);
+    walletState.receiptBase=address;
+    walletState.historical=true;
+    $('historyItems').querySelector('[aria-pressed="true"]')?.setAttribute('aria-pressed','false');
+    button.setAttribute('aria-pressed','true');
+    showHistorical(item);
+    $('transactionReceipt').scrollIntoView({block:'nearest'});
+  });
+  li.append(info,button);
+  return li;
+}
+async function loadHistory(cursors,refresh=false){
+  if(historyBusy() || !cursors.length || connectionRevision.key!==connectionKey()) return;
+  const status=$('historyStatus'), chainKey=$('historyChain').value.trim();
+  if(coolingDown()){status.textContent='Router 正在限流，请稍后重试。';return;}
+  if(!/^solana:[a-zA-Z0-9._-]+$/.test(chainKey)){status.textContent='请输入有效的 Solana 链标识。';return;}
+  const controller=new AbortController(), connection=connectionRevision;
+  const current=()=>journalView.pending===controller && connection===connectionRevision && connection.key===connectionKey();
+  journalView.pending=controller;
+  historyControls();
+  status.textContent=refresh?'正在逐笔复查…':'正在读取日志…';
+  const timeout=setTimeout(()=>controller.abort(),65000);
+  try{
+    const address=base();
+    const params={chainKey,activeOnly:!$('historyAll').checked,limit:5,refresh,after:cursors.at(-1)};
+    const page=await request('/v1/transactions/solana/tracked',{
+      method:'POST',body:JSON.stringify(params),signal:controller.signal,isCurrent:current
+    });
+    if(!current()) return;
+    if(!trackedPageMatches(page,params)) throw new Error('回执列表与查询条件不一致');
+    const selected=page.items.find(item=>isSelected(item.receipt));
+    if(selected){
+      if(selected.receipt.quoteId!==walletState.receipt.quoteId) throw new Error('所选交易的报价不一致');
+      showHistorical(selected);
+    }
+    $('historyItems').replaceChildren(...page.items.map(item=>historyRow(item,address,refresh)));
+    journalView.cursors=cursors;
+    journalView.next=page.nextAfter;
+    historyStatus(refresh?'复查完成':'本地快照');
+  }catch(e){
+    if(current()) status.textContent=`查询失败（${e.name==='AbortError'?'超时':e.message}）`+
+      (journalView.cursors.length?'，仍显示上次查询结果。':'');
+  }finally{
+    clearTimeout(timeout);
+    if(journalView.pending===controller){journalView.pending=null;historyControls();}
+  }
+}
+$('historyChain').addEventListener('input',resetHistory);
+$('historyAll').addEventListener('change',resetHistory);
+$('historyLoad').addEventListener('click',()=>loadHistory([undefined]));
+$('historyRefresh').addEventListener('click',()=>loadHistory(journalView.cursors,true));
+$('historyNext').addEventListener('click',()=>loadHistory([...journalView.cursors,journalView.next]));
+$('historyPrev').addEventListener('click',()=>loadHistory(journalView.cursors.slice(0,-1)));
+
 function resumeReceipt(){
   const address=base();if(walletState.receiptBase===address)return;clearReceiptContext();walletState.receiptBase=address;
   try{const signature=sessionStorage.getItem(`xone-last-transaction:${address}`);if(signature){walletState.receipt={signature};$('receiptRefresh').disabled=false;refreshReceipt(true);}}catch{}
@@ -867,11 +1033,34 @@ $('walletSubmit').addEventListener('click',async()=>{
   const connection=connectionRevision;
   const q=state.quote,p=state.preparation,signed=walletState.signed,address=base();if(!q||!p||!signed||!$('confirmSubmission').checked||walletState.submitting)return;
   if(Date.now()>=q.validity.expiresAtMs){invalidateExecution('交易报价已过期，请重新检查');return;}
-  walletState.submitting=true;refreshWalletActions();
-  try{sessionStorage.setItem(`xone-last-transaction:${address}`,signed.signature);const receipt=await request(`/v1/quotes/${encodeURIComponent(q.quoteId)}/preparations/${encodeURIComponent(p.preparationHash)}/submit`,{method:'POST',body:JSON.stringify({signedTransaction:signed.signedTransaction,evidenceHash:signed.evidenceHash,confirm:true})});
-    if(connection!==connectionRevision || base()!==address)return;sessionStorage.setItem(`xone-last-transaction:${address}`,receipt.signature);showReceipt(receipt);resetWalletSigning();await refreshReceipt(true);
-  }catch(e){if(connection===connectionRevision && base()===address){walletState.receipt={signature:signed.signature};sessionStorage.setItem(`xone-last-transaction:${address}`,signed.signature);$('transactionReceipt').textContent=`发送结果待查询：${e.message} · 签名 ${signed.signature}，不会自动重复广播`;$('receiptRefresh').disabled=false;resetWalletSigning();}}
-  finally{walletState.submitting=false;refreshWalletActions();}
+  walletState.submitting=true;
+  refreshWalletActions();
+  journalView.single?.abort();
+  journalView.single=null;
+  resetHistory();
+  ++walletState.receiptSeq;
+  clearTimeout(walletState.timer);
+  walletState.historical=false;
+  walletState.receipt=null;
+  walletState.receiptBase=address;
+  $('receiptRefresh').disabled=true;
+  $('transactionReceipt').textContent=`正在提交 · 签名 ${signed.signature}`;
+  saveSession(`xone-last-transaction:${address}`,signed.signature);
+  try{
+    const receipt=await request(`/v1/quotes/${encodeURIComponent(q.quoteId)}/preparations/${encodeURIComponent(p.preparationHash)}/submit`,{method:'POST',body:JSON.stringify({signedTransaction:signed.signedTransaction,evidenceHash:signed.evidenceHash,confirm:true})});
+    if(connection!==connectionRevision || base()!==address)return;
+    if(receipt?.signature!==signed.signature)throw new Error('回执签名不一致');
+    resetWalletSigning();
+    showReceipt(receipt);
+    await refreshReceipt(true);
+  }catch(e){
+    if(connection===connectionRevision && base()===address){
+      walletState.receipt={signature:signed.signature};
+      $('transactionReceipt').textContent=`发送结果待查询：${e.message} · 签名 ${signed.signature}，不会自动重复广播`;
+      $('receiptRefresh').disabled=false;
+      resetWalletSigning();
+    }
+  }finally{walletState.submitting=false;refreshWalletActions();historyControls();}
 });
 
 loadOptions();

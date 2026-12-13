@@ -2226,6 +2226,12 @@ Base 双池与 Avalanche 单池、双跳核签请求支持 `persistBinding`。�
 
 [恢复专项](integration/artifacts/local/execution-round39.SYcY8E/serial247.log)覆盖两笔受控签名、提交结果不明、重启找回、逐项限流及超时、迟到响应、终态恢复与发送次数。初次租户夹具缺失管理员认证配置，已修复。[并行回归](integration/artifacts/local/execution-round39.SYcY8E/regress247.log)中失败手续费及两项费用比较未通过，其中两项记录到 SBF 运行超时。保持原超时和断言，[最终串行回归](integration/artifacts/local/execution-round39.SYcY8E/final247.log)通过 361 项，失败 0 项，默认忽略 36 项。验证使用本地 RPC 和 SBF，未向主网广播。
 
+### 真实兑换第四十轮（2026-12-13）
+
+[钱包页面](frontend/README.md#找回-solana-交易)接入 Solana 提交日志。管理员可在浏览器丢失签名记录后，按链分页找回历史交易、逐页复核或单笔刷新。每页最多五笔，默认仅列可复查记录。历史回执与当前钱包的签名、确认操作分离，查询不会触发广播。复审发现禁用会话存储后切换 Router 会沿用旧令牌，已改为先清空再按地址读取，并阻止连接编辑期间发起请求。单笔更新同步列表状态与失败计数。
+
+[前端单测](integration/artifacts/local/execution-round40.xcuBks/finalunit248.log)通过 81 项。[受控浏览器](integration/artifacts/local/execution-round40.xcuBks/finalhistory248/result.json)覆盖分页、错误隔离、迟到响应、禁用会话存储和连接切换，9 次列表请求、1 次单查、0 次广播。[本地 Router 联调](integration/artifacts/local/execution-round40.xcuBks/finalnative248/result.json)通过 16 项检查，另从日志找回五笔原程序执行的交易，逐笔核对签名、收付、网络费和发送次数。[失败费用与对照交易](integration/artifacts/local/execution-round40.xcuBks/finalfailed248/result.json)通过 13 项检查。仅使用本地受控钱包和节点，未向主网广播。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)
