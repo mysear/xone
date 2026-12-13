@@ -3,6 +3,7 @@ import {readFile} from 'node:fs/promises';
 import {createRequire} from 'node:module';
 import {isDeepStrictEqual} from 'node:util';
 import {downloadReview,reviewSettlement} from './router02-review-browser.mjs';
+import {foreignRouter02Wire} from './router02-receipt.mjs';
 
 const require=createRequire(import.meta.url);
 const {ethers}=require('../../integration/.runtime/stable-reference/node_modules/ethers');
@@ -46,6 +47,11 @@ export async function checkRouter02Signing(page,q,p,pathCase,localSettlement=fal
   await page.exposeFunction(binding,async payload=>{
    try{
     assert(active && !wire && isDeepStrictEqual(payload,[tx]));
+    if(mode==='foreignSigner'){
+     wire=await foreignRouter02Wire(p);
+     digest=ethers.utils.keccak256(wire);
+     return wire;
+    }
     wire=await vm.request({method:'eth_signTransaction',params:payload});
     const parsed=ethers.utils.parseTransaction(wire);
     assert(parsed.from.toLowerCase()===tx.from && parsed.chainId===31337 && parsed.type===2);
@@ -63,7 +69,7 @@ export async function checkRouter02Signing(page,q,p,pathCase,localSettlement=fal
   const terms=await page.textContent('#router02SignTerms');
   for(const value of [q.kind,tx.to,q.executionBinding.recipient,p.inputLimit,q.minBuyAmount,p.maxNetworkFee])
    assert(terms.includes(value));
-  const rejected=['emptyAccounts','wrongAccount','allowance','tamper','cancel','changed','staleNonce','wrongHash'];
+  const rejected=['emptyAccounts','wrongAccount','allowance','tamper','foreignSigner','cancel','changed','staleNonce','wrongHash'];
   for(const scenario of [...rejected,'invalidate','download']){
    mode=scenario;
    wire=digest=null;

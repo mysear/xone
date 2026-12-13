@@ -1,8 +1,21 @@
 import assert from 'node:assert/strict';
+import {createRequire} from 'node:module';
 import {reviewRouter02Block} from '../src/router02-receipt.js';
 
+const {ethers}=createRequire(import.meta.url)('../../integration/.runtime/stable-reference/node_modules/ethers');
 const flip=s=>s.slice(0,-1)+(s.endsWith('0')?'1':'0');
 const increment=s=>'0x'+(BigInt(s)+1n).toString(16);
+
+export async function foreignRouter02Wire(p){
+  const other=ethers.Wallet.createRandom();
+  const {type,chainId,to,value,data,nonce,gasLimit,maxFeePerGas,maxPriorityFeePerGas,accessList}=
+    ethers.utils.parseTransaction(p.unsignedTransaction);
+  const call={type,chainId,to,value,data,nonce,gasLimit,maxFeePerGas,maxPriorityFeePerGas,accessList};
+  assert(ethers.utils.serializeTransaction(call)===p.unsignedTransaction);
+  const wire=await other.signTransaction(call);
+  assert(ethers.utils.parseTransaction(wire).from.toLowerCase()!==p.transaction.from);
+  return wire;
+}
 
 // Use fresh copies so even the negative controls cannot alter the receipt
 // used for the independent balance checks in the settlement VM.
@@ -12,6 +25,21 @@ export async function checkRouter02Receipt(p,q,hash,tx,receipt,block,rows,before
   assert.equal(result.transactionIndex,String(index));
   assert.equal(result.transactionCount,rows.length);
   const rejected=[];
+  // Keep the reported sender and every transaction reference consistent.
+  // Only recovering the key from the signed envelope exposes the mismatch.
+  const foreign=ethers.utils.parseTransaction(await foreignRouter02Wire(p));
+  const forged=structuredClone({tx,receipt,block,rows});
+  assert(foreign.from.toLowerCase()!==forged.tx.from);
+  Object.assign(forged.tx,{hash:foreign.hash,v:'0x'+foreign.v.toString(16),r:foreign.r,s:foreign.s});
+  if(forged.tx.yParity!=null)forged.tx.yParity=forged.tx.v;
+  forged.block.transactions[index]=foreign.hash;
+  for(const row of [forged.receipt,forged.rows[index]]){
+    row.transactionHash=foreign.hash;
+    for(const log of row.logs)log.transactionHash=foreign.hash;
+  }
+  await assert.rejects(reviewRouter02Block(p,q,foreign.hash,forged.tx,forged.receipt,forged.block,
+    forged.rows,before,after),/签名人/);
+  rejected.push('forgedPayer');
   async function reject(name,change,independentRow=false){
     const copy=structuredClone({tx,receipt,block,before,after});
     copy.rows=structuredClone(rows);

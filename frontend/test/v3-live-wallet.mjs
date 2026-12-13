@@ -12,7 +12,7 @@ import {v3WireHash} from '../src/keccak.js';
 
 const frontend=fileURLToPath(new URL('../',import.meta.url));
 const assets=new Set(['/','/src/app.js','/src/model.js','/src/wallet.js',
-  '/src/evm-wallet.js','/src/keccak.js','/src/styles.css']);
+  '/src/evm-wallet.js','/src/evm-signer.js','/src/keccak.js','/src/styles.css']);
 const methods=new Set(['eth_requestAccounts','eth_accounts','eth_chainId','eth_getBlockByNumber',
   'eth_getBalance','eth_getTransactionCount','eth_call','eth_getCode','eth_signTransaction']);
 

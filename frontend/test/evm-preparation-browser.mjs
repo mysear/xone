@@ -13,6 +13,7 @@ const output=process.env.XONE_EVM_RPC_BROWSER_OUTPUT||path.join(root,'integratio
 await mkdir(output,{recursive:true});const infoFile=path.join(output,'info.json');await rm(infoFile,{force:true});
 const {ethers}=require(path.join(root,'integration/.runtime/stable-reference/node_modules/ethers'));
 const allowed={'/':'index.html','/src/app.js':'src/app.js','/src/model.js':'src/model.js','/src/wallet.js':'src/wallet.js','/src/styles.css':'src/styles.css','/src/keccak.js':'src/keccak.js'};
+allowed['/src/evm-signer.js']='src/evm-signer.js';
 const server=createServer(async(req,res)=>{try{const file=allowed[new URL(req.url,'http://local').pathname];if(!file){res.writeHead(404);return res.end();}res.setHeader('Content-Type',file.endsWith('.js')?'application/javascript':file.endsWith('.css')?'text/css':'text/html');res.end(await readFile(path.join(root,'frontend',file)));}catch{res.writeHead(500);res.end();}});
 await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));const origin=`http://127.0.0.1:${server.address().port}`;
 const target=process.env.CARGO_TARGET_DIR||path.join(root,'dex-router/target');
@@ -126,6 +127,9 @@ try{
   assert.equal(chainId,31337);
   const template={type,chainId,to,value,data,nonce,gasLimit,maxFeePerGas,maxPriorityFeePerGas,accessList};
   const url=info.api+'/v1/quotes/'+encodeURIComponent(q.quoteId)+'/preparations/'+prep.preparationHash+'/verify-evm';
+  let verificationRequests=0;
+  const countChecks=req=>{if(req.url()===url && req.method()==='POST')verificationRequests++;};
+  page.on('request',countChecks);
   const submitSignature=async signer=>{
     const wire=await signer.signTransaction(template);
     const digest=ethers.utils.keccak256(wire);
@@ -133,21 +137,23 @@ try{
     await page.fill('#preparedWire',wire);
     assert(await page.isDisabled('#preparedCheck'));
     await page.check('#preparedTrust');
-    const response=page.waitForResponse(r=>r.url()===url && r.request().method()==='POST');
+    const response=signer===wallet? page.waitForResponse(r=>r.url()===url && r.request().method()==='POST'):
+      page.locator('#preparedStatus').filter({hasText:'核签未通过'}).waitFor();
     await page.click('#preparedCheck');
     const raw=await response;
     assert((await page.inputValue('#preparedWire'))==='');
     assert(!await page.isChecked('#preparedTrust'));
-    assert(!(await raw.text()).includes(wire));
+    if(raw)assert(!(await raw.text()).includes(wire));
     return raw;
   };
   await page.click('#preparedVerify summary');
   assert(await page.isHidden('#preparedRegisterOption'));
   assert(await page.isHidden('#preparedRegister'));
-  const deniedSignature=await submitSignature(other);
-  assert(deniedSignature.status()>=400 && deniedSignature.status()<500);
-  await page.locator('#preparedStatus').filter({hasText:'核签未通过'}).waitFor();
+  await submitSignature(other);
+  assert.equal(verificationRequests,0);
   const verifiedSignature=await submitSignature(wallet);
+  page.off('request',countChecks);
+  assert.equal(verificationRequests,1);
   assert.equal(verifiedSignature.status(),200);
   const signatureResult=await verifiedSignature.json();
   assert.equal(signatureResult.signer,caller);

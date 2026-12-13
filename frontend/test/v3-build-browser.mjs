@@ -20,7 +20,7 @@ const options=await load('quote-options.json');
 const {rows}=JSON.parse(await load('report.json'));
 assert.equal(rows.length,4);
 const {fixture}=JSON.parse(await load('bundle.json'));
-const {utils}=createRequire(import.meta.url)('../../integration/.runtime/stable-reference/node_modules/ethers');
+const {utils,Wallet}=createRequire(import.meta.url)('../../integration/.runtime/stable-reference/node_modules/ethers');
 const quantity=n=>'0x'+BigInt(n).toString(16);
 const word=n=>utils.defaultAbiCoder.encode(['uint256'],[n]);
 const output=values=>values.length===1?word(values[0]):utils.defaultAbiCoder.encode(['bytes[]'],[values.map(word)]);
@@ -177,7 +177,11 @@ async function signOnlyChecks(page,template,probe,wire,digest,archive){
   assert(await page.isDisabled(download));
   assert(await page.isDisabled(sign));
   assert(await page.isVisible('#v3SignTerms'));
-  await page.evaluate(({wire,digest,tx})=>{
+  const other=new Wallet(utils.id('xone-v3-test-only-wrong-payer'));
+  assert(other.address.toLowerCase()!==t.from);
+  const wrongWire=await other.signTransaction({chainId:c.chain_id,nonce:c.nonce,gasLimit:c.gas_limit,
+    gasPrice:BigInt(c.gas_price),to:t.to,data:t.data,value:0});
+  await page.evaluate(({wire,digest,tx,wrongWire})=>{
     const previous=window.ethereum.request;
     const log=window.signLog={prompt:0,accounts:0,invalid:false};
     const handlers=new Map();
@@ -202,6 +206,7 @@ async function signOnlyChecks(page,template,probe,wire,digest,archive){
         if(fault==='unsupported')throw Object.assign(Error('unsupported'),{code:4200});
         if(fault==='switch')window.walletFault='switched';
         if(fault==='tamper')return wire+'00';
+        if(fault==='wrong-payer')return wrongWire;
         return {raw:wire,hash:digest};
       }
     };
@@ -209,7 +214,7 @@ async function signOnlyChecks(page,template,probe,wire,digest,archive){
       window.walletFault='switched';
       for(const handler of [...(handlers.get('accountsChanged')??[])])handler([tx.to]);
     };
-  },{wire,digest,tx});
+  },{wire,digest,tx,wrongWire});
   let downloads=0;
   page.on('download',file=>{if(!file.suggestedFilename().endsWith('.json'))downloads++;});
   const run=async(fault,expectedPrompts,expectedRouter)=>{
@@ -221,7 +226,7 @@ async function signOnlyChecks(page,template,probe,wire,digest,archive){
     await page.waitForFunction(()=>!document.querySelector('#independentButton').disabled &&
       /签名核验(通过|失败)/.test(document.querySelector('#v3WalletStatus').textContent));
     const text=await page.textContent('#v3WalletStatus');
-    assert(!text.includes(wire));
+    assert(!text.includes(wire) && !text.includes(wrongWire));
     assert(text.includes(fault?'签名核验失败':'签名核验通过'));
     assert(!await page.isChecked(trust));
     assert(await page.isDisabled(sign));
@@ -240,8 +245,9 @@ async function signOnlyChecks(page,template,probe,wire,digest,archive){
   await run('unsupported',1,2);
   await run('switch',2,2);
   await run('tamper',3,2);
-  await run('router',4,3);
-  await run(null,5,4);
+  await run('wrong-payer',4,2);
+  await run('router',5,3);
+  await run(null,6,4);
   assert.equal(downloads,0);
   const downloaded=page.waitForEvent('download');
   await page.click(download);
@@ -252,7 +258,7 @@ async function signOnlyChecks(page,template,probe,wire,digest,archive){
   }finally{await file.delete();}
   assert(await page.isDisabled(download));
   await archive(digest);
-  await run(null,6,5);
+  await run(null,7,5);
   await page.evaluate(()=>window.changeV3Account());
   assert(await page.isDisabled(download));
   assert.equal(downloads,1);
@@ -563,7 +569,7 @@ try{
       const json=body=>route.fulfill({contentType:'application/json',body});
       if(url.origin===origin && req.method()==='GET'){
         if(name==='/favicon.ico')return route.fulfill({status:204});
-        if(['/', '/src/app.js','/src/model.js','/src/wallet.js','/src/evm-wallet.js','/src/keccak.js','/src/styles.css'].includes(name))
+        if(['/', '/src/app.js','/src/model.js','/src/wallet.js','/src/evm-wallet.js','/src/evm-signer.js','/src/keccak.js','/src/styles.css'].includes(name))
           return route.fulfill({path:path.join(frontend,name==='/'?'index.html':name)});
         if(name==='/v1/quote-options')return json(metadata);
       }

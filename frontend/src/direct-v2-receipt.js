@@ -1,7 +1,6 @@
 import {keccak256} from './keccak.js';
 import {checkEvmBlockReceipts} from './evm-wallet.js';
 import {checkedType2Fee} from './router02-receipt.js';
-import {verifyDirectV2Signer} from './direct-v2-signer.js';
 import {opFeeFields} from './v3-op-fees.js';
 import {directOpCharges} from './direct-v2-op-fees.js';
 
@@ -138,10 +137,7 @@ export async function reviewDirectV2Block(p,q,hash,tx,receipt,block,rows,before,
     p.inputLimit===(exactOut?q.maxSellAmount:q.sellAmount) && (exactOut?output===BigInt(q.buyAmount):output>=BigInt(q.minBuyAmount)) &&
     t.data==='0x8fa8cf48'+[p.poolId,sellToken,buyToken,recipient,input,output,deadline].map(word).join(''));
   let signedHex;
-  const execution=await checkedType2Fee(p,hash,tx,receipt,block,async (prepared,id,wire)=>{
-    await verifyDirectV2Signer(prepared,id,wire);
-    signedHex=wire;
-  });
+  const execution=await checkedType2Fee(p,hash,tx,receipt,block,wire=>{signedHex=wire;});
   const index=Number(integer(receipt.transactionIndex,64));
   checkEvmBlockReceipts(block,rows,receipt,index);
   const fields=['balance','nonce','allowance','sell','buy','poolIn','poolOut','heldIn','heldOut'];

@@ -1079,7 +1079,13 @@ async function downloadRouter02(receipt){
       const digest=await receiptDigest(await blob.arrayBuffer());
       if(!item.current()) throw new Error();
       $('router02ReceiptDigest').textContent=digest;
-    }else blob=new Blob([item.wire],{type:'text/plain'});
+    }else{
+      const {verifyPreparedSigner}=await import('./model.js?v=v3-chain-scope');
+      if(!item.current()) throw new Error();
+      await verifyPreparedSigner(state.preparation,item.hash,item.wire);
+      if(!item.current()) throw new Error();
+      blob=new Blob([item.wire],{type:'text/plain'});
+    }
     const a=document.createElement('a');
     const url=URL.createObjectURL(blob);
     a.href=url;
@@ -1473,9 +1479,11 @@ $('v3SignedDownload').addEventListener('click',async()=>{
       Promise.all(['eth_accounts','eth_chainId'].map(method=>item.provider.request({method,params:[]}))),
       new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error()),5000);})
     ]);
+    const {checkedV3Wire}=await import('./evm-wallet.js?v=v3-chain-scope');
     if(item!==v3Download || !item.current() || !Array.isArray(accounts) ||
         accounts[0]?.toLowerCase()!==item.caller || typeof network!=='string' ||
-        network.toLowerCase()!==item.network) throw new Error();
+        network.toLowerCase()!==item.network ||
+        checkedV3Wire(state.transactionTemplate,item.wire)!==item.transactionHash) throw new Error();
     const a=document.createElement('a');
     const url=URL.createObjectURL(new Blob([item.wire],{type:'text/plain'}));
     a.href=url;a.download='xone-v3-'+item.transactionHash+'.txt';

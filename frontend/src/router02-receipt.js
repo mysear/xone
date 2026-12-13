@@ -1,5 +1,5 @@
 import {keccak256} from './keccak.js';
-import {preparedSignatureRequest,v3ReceiptWire} from './model.js';
+import {verifyPreparedSigner,v3ReceiptWire} from './model.js';
 import {checkEvmBlockReceipts,checkEvmBlockBalances} from './evm-wallet.js';
 
 const topic=text=>keccak256('0x'+Array.from(text,c=>c.charCodeAt(0).toString(16)).join(''));
@@ -19,7 +19,7 @@ function integer(value,bits=64){
 
 // The caller supplies a previously verified preparation and signed hash.
 // Reconstruct the signed bytes, including the access list and fee caps.
-export async function checkedType2Fee(p,hash,tx,r,block,verifySignature=preparedSignatureRequest){
+export async function checkedType2Fee(p,hash,tx,r,block,observeWire){
   const t=p.transaction;
   const index=integer(r.transactionIndex),height=integer(block.number);
   verify(digest(hash) && digest(block.hash) && height>0n && Array.isArray(block.transactions) &&
@@ -43,7 +43,9 @@ export async function checkedType2Fee(p,hash,tx,r,block,verifySignature=prepared
     [tx.r,tx.s].every(x=>typeof x==='string' && /^0x[0-9a-f]{1,64}$/.test(x)));
   const transactionContext={chain_id:t.chainId,nonce:t.nonce,gas_limit:t.gas,
     gas_price:t.maxFeePerGas,max_priority_fee_per_gas:t.maxPriorityFeePerGas};
-  await verifySignature(p,hash,v3ReceiptWire({transaction:t,transactionContext},v,tx.r,tx.s));
+  const wire=v3ReceiptWire({transaction:t,transactionContext},v,tx.r,tx.s);
+  await verifyPreparedSigner(p,hash,wire);
+  if(observeWire) observeWire(wire);
   return used*effective;
 }
 

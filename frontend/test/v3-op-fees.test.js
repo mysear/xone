@@ -70,8 +70,10 @@ test('V3 OP receipt credits overlapping beneficiary and fee vault roles only onc
 });
 
 test('V3 OP signed envelopes cannot exceed the pre-signing byte and funding limits',()=>{
-  const wire=v3ReceiptWire(template,0,128n,1n),bytes=(wire.length-2)/2;
-  const withCap=patch=>({...template,preSignatureFeeReserve:{...template.preSignatureFeeReserve,
+  // ethers v5 recoverAddress for the canonical type 2 payload, parity 0.
+  const transaction={...template.transaction,from:'0x14dbaeefdba73f71f624c59f54fbad3148607b15'};
+  const wire=v3ReceiptWire(template,0,129n,1n),bytes=(wire.length-2)/2;
+  const withCap=patch=>({...template,transaction,preSignatureFeeReserve:{...template.preSignatureFeeReserve,
     maximumSignedEnvelopeBytes:bytes,...patch}});
   assert.match(checkedV3Wire(withCap({}),wire),/^0x[0-9a-f]{64}$/);
   assert.throws(()=>checkedV3Wire(withCap({maximumSignedEnvelopeBytes:bytes-1}),wire));

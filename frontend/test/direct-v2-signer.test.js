@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {verifyDirectV2Signer} from '../src/direct-v2-signer.js';
+import {verifyPreparedSigner as verifyDirectV2Signer} from '../src/model.js';
 import {keccak256} from '../src/keccak.js';
 
 // Independent ethers v5 recoverAddress(keccak256(serializeTransaction(tx)),

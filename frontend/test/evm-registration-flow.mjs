@@ -9,7 +9,7 @@ import {parseQuoteResponse} from '../src/model.js';
 const {chromium}=createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE||'playwright');
 const origin='http://127.0.0.1:18476',token='local-registration-flow';
 const assets=new Set(['/index.html','/src/app.js','/src/model.js','/src/styles.css',
-  '/src/wallet.js','/src/evm-wallet.js','/src/keccak.js']);
+  '/src/wallet.js','/src/evm-wallet.js','/src/keccak.js','/src/evm-signer.js']);
 const encode=value=>JSON.stringify(value,(_,v)=>typeof v==='bigint'?JSON.rawJSON(v.toString()):v);
 
 // Only this observation is synthetic. The separate Rust recovery sequence

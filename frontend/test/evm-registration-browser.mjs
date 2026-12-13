@@ -41,7 +41,7 @@ try {
         return route.fulfill({contentType:'application/javascript',
           body:source+'\nwindow.seedQuote=q=>{state.quote=q;};'});
       }
-      if(['/', '/src/model.js','/src/wallet.js','/src/evm-wallet.js','/src/keccak.js','/src/styles.css'].includes(name))
+      if(['/', '/src/model.js','/src/wallet.js','/src/evm-wallet.js','/src/keccak.js','/src/evm-signer.js','/src/styles.css'].includes(name))
         return route.fulfill({path:path.join(frontend,name==='/'?'index.html':name)});
       if(name==='/v1/quote-options'||name==='/alt/v1/quote-options')
         return route.fulfill({json:{chains:[base,avax].map(chainKey=>({chainKey,ready:true,pools:[],

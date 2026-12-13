@@ -1,5 +1,4 @@
-import {keccak256} from './keccak.js';
-import {preparedSignatureRequest} from './model.js?v=direct-v2-preflight';
+import {keccak256,v3WireHash} from './keccak.js?v=v3-receipt';
 
 // SEC 2 secp256k1. Recovery only, with public inputs. These BigInt
 // operations are variable-time and must never be used with private keys.
@@ -47,7 +46,7 @@ function recover(unsigned,parity,r,s){
   if((y&1n)!==parity) y=P-y;
   const R=[r,y], inverse=power(r,N-2n,N);
   // Q = (s/r) R - (digest/r) G. The curve's cofactor is one.
-  const a=s*inverse%N, b=(N-BigInt(keccak256(unsigned))%N)*inverse%N;
+  const a=s*inverse%N, b=(N-BigInt(v3WireHash(unsigned))%N)*inverse%N;
   let point=infinity;
   for(let bit=1n<<255n;bit;bit>>=1n){
     point=twice(point);
@@ -62,27 +61,10 @@ function recover(unsigned,parity,r,s){
   return '0x'+digest.slice(-40);
 }
 
-export async function verifyDirectV2Signer(prepared,transactionHash,signedTransaction){
-  const unsigned=prepared.unsignedTransaction, payer=prepared.transaction?.from;
-  // Validate canonical RLP, the nine unsigned fields, parity, low-s and
-  // transaction hash before reading the signature from the checked suffix.
-  await preparedSignatureRequest(prepared,transactionHash,signedTransaction);
-  const header=wire=>wire[5]==='8'?8:10;
-  let offset=header(signedTransaction)+unsigned.length-header(unsigned);
-  const parity=signedTransaction.slice(offset,offset+2)==='01'?1n:0n;
-  offset+=2;
-  function scalar(){
-    const tag=parseInt(signedTransaction.slice(offset,offset+2),16);
-    if(tag<128) {
-      offset+=2;
-      return BigInt(tag);
-    }
-    offset+=2;
-    const size=2*(tag-128);
-    offset+=size;
-    return BigInt('0x'+signedTransaction.slice(offset-size,offset));
+// The caller binds the canonical envelope to its expected transaction hash.
+export function verifyEvmSigner(unsigned,payer,parity,r,s){
+  if((parity!==0n && parity!==1n) || r<=0n || r>=N || s<=0n || s>N/2n ||
+      !payer || recover(unsigned,parity,r,s)!==payer){
+    throw new Error('钱包签名人与付款人不一致。');
   }
-  const address=recover(unsigned,parity,scalar(),scalar());
-  if(!address || address!==payer) throw new Error('钱包签名人与付款人不一致。');
-  return true;
 }

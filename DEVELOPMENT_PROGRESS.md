@@ -2723,6 +2723,14 @@ DirectV2 在浏览器内重建并核签完整 Type 2 交易。Base 按 Jovian �
 
 测试使用本地钱包和模拟回执，未广播交易。价格和系数仍取自 RPC，未证明主网价格来源、节点独立性或真实链上结算。
 
+### 真实兑换第一百一十三轮（2026-12-14）
+
+标准 V3、Router02 和 DirectV2 共用本地签名恢复。浏览器对传统 EIP-155 交易重建带链 ID 的签名消息，对 Type 2 交易重建包含访问列表的签名消息。签名人与付款人不符时，在向 Router 提交原文前停止。标准 V3 和 Router02 延迟下载前再次核签。待打包及已收录交易也从签名恢复付款人，拒绝两个节点一致伪报的发送人。
+
+前端单测 205 项通过。独立验收使用 ethers 对照 144 组 V3 和 80 组 Router02、DirectV2 签名样本，正确付款人通过，错误付款人被拒绝。标准 V3 回放包括 [Base 和 OP 16 组](integration/artifacts/local/execution-round113.jNGpRL/g113paired/replay/report.json)、[Ethereum、Polygon、Avalanche 12 组](integration/artifacts/local/execution-round113.jNGpRL/f113portable/replay/report.json)和 Arbitrum 单池及拆单各 4 组。Router02 单池 2 组、两跳和三跳双向 ExactIn、ExactOut 共 8 组通过隔离结算。[DirectV2 12 组](integration/artifacts/local/execution-round113.jNGpRL/f113signBrowser/direct-v2-handoff.json)通过回归。旧并发用例的占位签名被本地拒绝，换用真实测试钱包签名后复验通过。
+
+上述检查使用本地测试钱包、历史回放或模拟节点，未向公网广播。签名恢复验证了交易授权，实际收录、独立故障域和主网结算仍待现场验收。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

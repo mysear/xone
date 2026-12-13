@@ -5,7 +5,7 @@ import {readFile} from 'node:fs/promises';
 import {resolve} from 'node:path';
 import {hash} from './build-fixture.js';
 import {encodeTransactionTemplate,evmPreparationMatches,evmRouterBindingMatches,parseQuoteResponse,
-  preparedSignatureRequest,preparedSignatureMatches} from '../src/model.js';
+  preparedSignatureRequest,preparedSignatureMatches,v3ReceiptWire} from '../src/model.js';
 import {keccak256} from '../src/keccak.js';
 
 const directory=process.env.XONE_API_EVM_PREPARATION_DIR;
@@ -21,13 +21,22 @@ async function load(tag) {
 for(const tag of ['exact-in','exact-out']){
   test(tag+' prepared signature binds the wire, digest, signer and verification-only response',async()=>{
     const {prepared:p}=await load(tag);
-    // Synthetic RLP scalars exercise structure only. The browser test signs
-    // the actual download and verifies recovery through the loopback Router.
+    // The loopback fixtures use the public test address for G. For this
+    // synthetic vector R=G too, so s=z+x(G), negating when normalizing s.
+    assert.equal(p.transaction.from,'0x7e5f4552091a69125d5dfcb7b8c2659029395bdf');
+    const n=0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
+    const r=0x79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798n;
+    const s=(BigInt(keccak256(p.unsignedTransaction))+r)%n;
+    const t=p.transaction;
+    const template={transaction:t,transactionContext:{chain_id:t.chainId,nonce:t.nonce,gas_limit:t.gas,
+      gas_price:t.maxFeePerGas,max_priority_fee_per_gas:t.maxPriorityFeePerGas}};
+    const signedTransaction=v3ReceiptWire(template,s>n/2n?1n:0n,r,s>n/2n?n-s:s);
     const payload=p.unsignedTransaction.slice(p.unsignedTransaction.startsWith('0x02f9')?10:8);
-    const body=payload+'80a0'+'11'.repeat(32)+'a0'+'22'.repeat(32);
-    const signedTransaction='0x02f9'+(body.length/2).toString(16).padStart(4,'0')+body;
     const transactionHash=keccak256(signedTransaction);
-    assert.deepEqual(await preparedSignatureRequest(p,transactionHash,signedTransaction),{transactionHash,signedTransaction});
+    const request=await preparedSignatureRequest(p,transactionHash,signedTransaction);
+    assert(request.transactionHash===transactionHash && request.signedTransaction===signedTransaction);
+    const foreign=v3ReceiptWire(template,s>n/2n?0n:1n,r,s>n/2n?n-s:s);
+    await assert.rejects(preparedSignatureRequest(p,keccak256(foreign),foreign),/签名人/);
     await assert.rejects(preparedSignatureRequest(p,transactionHash,signedTransaction,true));
     await assert.rejects(preparedSignatureRequest({...p,ready:false},transactionHash,signedTransaction));
     await assert.rejects(preparedSignatureRequest(p,flip(transactionHash),signedTransaction));

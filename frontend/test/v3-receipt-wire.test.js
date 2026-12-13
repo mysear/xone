@@ -4,8 +4,15 @@ import {v3ReceiptWire} from '../src/model.js';
 import {keccak256,v3WireHash} from '../src/keccak.js';
 import {checkedV3Wire,signV3Template,v3SwapAmounts} from '../src/evm-wallet.js';
 
-// Generated independently using ethers v5 utils.serializeTransaction(tx,
-// {r:pad32(0x80),s:pad32(1),v:27+parity}) and utils.keccak256. No signer.
+// ethers v5 serializeTransaction and recoverAddress on the unsigned digest.
+// Synthetic on-curve r=129 and s=1 exercise both RLP scalar encodings.
+const recovered=[
+  ['0xbf373740f551c513aedb5a043d6f822f87aa15a6','0x94c4c6643cacce57a00c394c6cf9890584dfc9c31afd7bc6aaaa969ece2db388'],
+  ['0xba8096ee8012c43c6e9312daa4f06118e8dc7afc','0x473aa5426b4533ca896d12bddb43eeed432cc9877b8bb44e180e1a2165ee68ed'],
+  ['0x456cae42975c392a234278c813c6b12206ed3f2c','0xed64412906432be0c9375f08336d29012a87d2b975ac4e33ba3179e7297c2462'],
+  ['0x7bb13d8ef7da69859987b3c53c37a1a8df472bfe','0xb51e32409ddefbe26a6040ab547fb7ac67a75e37c23abdc76f8ba25610c1f1b1']
+];
+// Preserve byte-for-byte boundary cases with r=128, which is off-curve.
 const vectors=[
   [false,0,'0xe8808401312d008316e360941212121212121212121212121212121212121212808083014985818001',
     '0x23dff7cbe067349a1c688282a60f2e0be3f3e260a8e813860f81e866083e2184'],
@@ -23,21 +30,29 @@ for(const [typed,parity,expected,hash] of vectors){
     const transactionContext={chain_id:42161,nonce:parity?128:0,gas_price:'20000000',gas_limit:1500000};
     if(typed) transactionContext.max_priority_fee_per_gas='0';
     const v=typed?parity:2*transactionContext.chain_id+35+parity;
-    const wire=v3ReceiptWire({transaction,transactionContext},v,128n,1n);
-    assert.equal(wire,expected.replace('*',data));
-    assert.equal(v3WireHash(wire),hash);
+    const offCurve=v3ReceiptWire({transaction,transactionContext},v,128n,1n);
+    assert.equal(offCurve,expected.replace('*',data));
+    assert.equal(v3WireHash(offCurve),hash);
+    const [from,digest]=recovered[Number(typed)*2+parity];
+    transaction.from=from;
     const template={transaction,transactionContext};
-    assert.equal(checkedV3Wire(template,wire),hash);
+    assert.throws(()=>checkedV3Wire(template,offCurve));
+    const wire=v3ReceiptWire(template,v,129n,1n);
+    assert.equal(checkedV3Wire(template,wire),digest);
+    assert.throws(()=>checkedV3Wire(template,v3ReceiptWire(template,v,129n,2n)));
+    assert.throws(()=>checkedV3Wire(template,v3ReceiptWire(template,v+(parity?-1:1),129n,1n)));
     const altered=patch=>({...template,transactionContext:{...transactionContext,...patch}});
     for(const wrong of [
       altered({chain_id:1}),altered({nonce:7}),altered({gas_limit:21000}),altered({gas_price:'20000001'}),
       altered({max_priority_fee_per_gas:'1'}),
+      {...template,transaction:{...transaction,from:undefined}},
+      {...template,transaction:{...transaction,from:transaction.to}},
       {...template,transaction:{...transaction,to:'0x'+'21'.repeat(20)}},
       {...template,transaction:{...transaction,data:transaction.data+'00'}}
     ])assert.throws(()=>checkedV3Wire(wrong,wire));
     for(const bad of [wire+'00',wire.slice(0,-2),v3ReceiptWire(template,v,0n,1n),
       v3ReceiptWire(template,v,1n,1n<<255n),v3ReceiptWire(template,typed?2:27,128n,1n),
-      wire.slice(0,-6)+'81808101'])assert.throws(()=>checkedV3Wire(template,bad));
+      wire.slice(0,-6)+'81818101'])assert.throws(()=>checkedV3Wire(template,bad));
   });
 }
 

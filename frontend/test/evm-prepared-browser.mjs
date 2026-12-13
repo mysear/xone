@@ -29,6 +29,7 @@ const allowed={'/':'index.html','/src/app.js':'src/app.js','/src/model.js':'src/
 allowed['/src/evm-wallet.js']='src/evm-wallet.js';
 allowed['/src/router02-receipt.js']='src/router02-receipt.js';
 allowed['/src/keccak.js']='src/keccak.js';
+allowed['/src/evm-signer.js']='src/evm-signer.js';
 const server=createServer(async(req,res)=>{try{const file=allowed[new URL(req.url,'http://local').pathname];if(!file){res.writeHead(404);return res.end();}res.setHeader('Content-Type',file.endsWith('.js')?'application/javascript':file.endsWith('.css')?'text/css':'text/html');res.end(await readFile(path.join(root,'frontend',file)));}catch{res.writeHead(500);res.end();}});
 await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));const origin=`http://127.0.0.1:${server.address().port}`;
 const target=process.env.CARGO_TARGET_DIR||path.join(root,'integration/.runtime/design-review-target');
@@ -296,6 +297,7 @@ async function checkRouterWallet(kind,q,p,e){
   for(const [i,branch] of branches.entries()){
    const expired=i%2===1,multi=i>=2;
    assert.equal(branch.transactionHash,transactionHash);
+   assert(branch.rejected.includes('forgedPayer'));
    assert.equal(branch.transactionIndex,multi?'1':'0');
    assert.equal(branch.transactionCount,multi?3:1);
    assert.equal(branch.nonceBefore,String(BigInt(p.transaction.nonce)));

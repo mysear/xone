@@ -57,7 +57,7 @@ try{
       const req=route.request(),url=new URL(req.url()),name=url.pathname;
       if(url.origin===origin){
         if(name==='/favicon.ico')return route.fulfill({status:204});
-        if(['/', '/src/app.js','/src/model.js','/src/wallet.js','/src/evm-wallet.js','/src/keccak.js','/src/styles.css'].includes(name))
+        if(['/', '/src/app.js','/src/model.js','/src/wallet.js','/src/evm-wallet.js','/src/keccak.js','/src/evm-signer.js','/src/styles.css'].includes(name))
           return route.fulfill({path:path.join(frontend,name==='/'?'index.html':name)});
         if(name==='/v1/quote-options') return reply(route,{chains:[chain],limits:{maxHops:1}});
         if(req.method()==='POST' && name==='/v1/quotes') return reply(route,quote);

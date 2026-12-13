@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import {createRequire} from 'node:module';
 import {reviewV3Receipt,reviewV3Witness,signV3Template} from '../src/evm-wallet.js';
 
-const {utils}=createRequire(import.meta.url)('../../integration/.runtime/stable-reference/node_modules/ethers');
+const {utils,Wallet}=createRequire(import.meta.url)('../../integration/.runtime/stable-reference/node_modules/ethers');
 const hex=n=>'0x'+BigInt(n).toString(16);
 const word=n=>'0x'+BigInt.asUintN(256,BigInt(n)).toString(16).padStart(64,'0');
 const current=()=>true;
@@ -45,8 +45,22 @@ export async function checkOpV3Wallet({bundle,chain,quote,build,signedTransactio
   const limit=BigInt(build.approvalForMaximumInput.requiredInput),reserve=BigInt(r.maximumTotalFeeNative);
   const receipt={...ref,from:t.from,to:t.to,contractAddress:null,type:tx.type,gasUsed:used,
     cumulativeGasUsed:used,effectiveGasPrice:price,l1Fee:hex(opFees.l1DataFeeWei),operatorFee:hex(opFees.operatorFeeWei)};
-  function node({sign=false,reverted=false,short=false,advance=false,extra={},txExtra={},debit=opFees.payerNetDebitWei,changeLast=false}={}){
-    const row={...receipt,status:reverted?'0x0':'0x1',logs:reverted?[]:[swap],...extra};
+  // Keep the reviewed transaction intact. Both peers report the expected
+  // payer even though a second local account signed the same call.
+  const other=new Wallet(utils.id('xone-v3-test-only-wrong-payer'));
+  const wrongWire=await other.signTransaction({
+    chainId:c.chain_id,nonce:c.nonce,gasLimit:c.gas_limit,to:t.to,data:t.data,value:0,
+    ...(tx.type==='0x2'?{type:2,maxFeePerGas:BigInt(c.gas_price),maxPriorityFeePerGas:BigInt(c.max_priority_fee_per_gas),
+      accessList:[]}:{gasPrice:BigInt(c.gas_price)})
+  });
+  const wrong=utils.parseTransaction(wrongWire);
+  assert(wrong.from===other.address && wrong.from.toLowerCase()!==t.from && wrong.hash!==transactionHash);
+  const wrongTx={...tx,hash:wrong.hash,r:wrong.r,s:wrong.s,v:hex(wrong.v),
+    ...(tx.type==='0x2'?{yParity:hex(wrong.v)}:{})};
+  function node({sign=false,wrongPayer=false,pending=false,reverted=false,short=false,advance=false,extra={},txExtra={},debit=opFees.payerNetDebitWei,changeLast=false}={}){
+    const hash=wrongPayer?wrong.hash:transactionHash;
+    const row={...receipt,transactionHash:hash,status:reverted?'0x0':'0x1',
+      logs:reverted?[]:[{...swap,transactionHash:hash}],...extra};
     const calls=[];
     let prompted=false,reads=0;
     return {calls,async request({method,params:[arg,pin]}){
@@ -56,16 +70,19 @@ export async function checkOpV3Wallet({bundle,chain,quote,build,signedTransactio
       if(method==='eth_signTransaction' && sign){
         assert.deepEqual(arg,build.rpcTransaction);
         prompted=true;
-        return signedTransaction;
+        return wrongPayer?wrongWire:signedTransaction;
       }
       if(method==='eth_getBlockByNumber'){
         if(arg==='0x0') return origin;
+        if(pending && (arg===source.number || arg==='latest')) return {...source,transactions:[]};
         if(arg===source.number) return source;
         if(arg==='latest' && sign && !(advance && prompted)) return source;
-        if([mined.number,'latest','finalized'].includes(arg)) return mined;
+        if([mined.number,'latest','finalized'].includes(arg)) return {...mined,transactions:[hash]};
       }
-      if(method==='eth_getTransactionByHash' && arg===transactionHash) return {...tx,...txExtra};
-      if(method==='eth_getTransactionReceipt' && arg===transactionHash)
+      if(method==='eth_getTransactionByHash' && arg===hash) return {...(wrongPayer?wrongTx:tx),
+        ...(pending?{blockHash:null,blockNumber:null,transactionIndex:null,gasPrice:hex(c.gas_price)}:{}),...txExtra};
+      if(method==='eth_getTransactionReceipt' && arg===hash && pending) return null;
+      if(method==='eth_getTransactionReceipt' && arg===hash)
         return changeLast && reads++>0?{...row,l1GasPrice:'0x1'}:row;
       if(method==='eth_getTransactionCount' && pin==='pending') return hex(c.nonce);
       assert(pin?.requireCanonical);
@@ -90,6 +107,9 @@ export async function checkOpV3Wallet({bundle,chain,quote,build,signedTransactio
   assert(signed.transactionHash===transactionHash && signed.signedTransaction===signedTransaction);
   assert.equal(wallet.calls.filter(k=>k==='eth_signTransaction').length,1);
   assert(!wallet.calls.some(k=>k.startsWith('eth_send')));
+  const deceptive=node({sign:true,wrongPayer:true});
+  await assert.rejects(sign(deceptive));
+  assert(deceptive.calls.includes('eth_signTransaction'));
   const insufficient=node({sign:true,short:true});
   await assert.rejects(sign(insufficient));
   assert(!insufficient.calls.includes('eth_signTransaction'));
@@ -98,8 +118,35 @@ export async function checkOpV3Wallet({bundle,chain,quote,build,signedTransactio
   assert(moved.calls.includes('eth_signTransaction'));
   const paired=(left,right)=>reviewV3Witness(left,right,build,quote,chain,transactionHash,current);
   const single=p=>reviewV3Receipt(p,build,quote,chain,transactionHash,current);
+  const pending=wrongPayer=>node({pending:true,wrongPayer});
+  const seen=await paired(pending(false),pending(false));
+  assert.equal(seen.status,'PENDING');
+  assert.equal(seen.observation,'SEEN_PENDING');
+  // Both nodes agree on an unmined hash and the spoofed tx.from. Only
+  // recovery from the pending signature distinguishes the actual payer.
+  const peers=[pending(true),pending(true)];
+  // Template checks run independently. Hold each reply until both requests
+  // arrive so the first rejection cannot cancel the slower peer's lookup.
+  let release;
+  const ready=new Promise(resolve=>{release=resolve;});
+  for(const peer of peers){
+    const read=peer.request;
+    peer.request=async payload=>{
+      const result=await read(payload);
+      if(payload.method==='eth_getTransactionByHash'){
+        if(peers.every(p=>p.calls.includes(payload.method))) release();
+        await ready;
+      }
+      return result;
+    };
+  }
+  await assert.rejects(reviewV3Witness(...peers,build,quote,chain,wrong.hash,current),/签名人与付款人不一致/);
+  for(const peer of peers) assert(peer.calls.includes('eth_getTransactionByHash'));
   const observations={};
   for(const reverted of [false,true]){
+    const forged=()=>node({wrongPayer:true,reverted});
+    await assert.rejects(reviewV3Receipt(forged(),build,quote,chain,wrong.hash,current));
+    await assert.rejects(reviewV3Witness(forged(),forged(),build,quote,chain,wrong.hash,current));
     const one=await single(node({reverted}));
     const two=await paired(node({reverted}),node({reverted}));
     assert.deepEqual(two,{...one,coverage:'COVERED',prior:null,checkpoint:{number:String(e.block_number),hash:e.block_hash}});

@@ -62,7 +62,7 @@ try{
     const req=route.request(),url=new URL(req.url()),name=url.pathname;
     if(url.origin===origin){
       if(name==='/favicon.ico')return route.fulfill({status:204});
-      if(['/', '/src/app.js','/src/model.js','/src/wallet.js','/src/evm-wallet.js','/src/keccak.js','/src/styles.css'].includes(name))
+      if(['/', '/src/app.js','/src/model.js','/src/wallet.js','/src/evm-wallet.js','/src/keccak.js','/src/evm-signer.js','/src/styles.css'].includes(name))
         return route.fulfill({path:path.join(frontend,name==='/'?'index.html':name)});
       if(name==='/v1/quote-options'||name==='/alt/v1/quote-options')
         return respond(route,{chains:[form.chain],limits:{maxHops:1}});
@@ -356,8 +356,14 @@ try{
   const {quote:q,prepared:p}=form;
   const prefix=quotePath+'/preparations/'+p.preparationHash;
   verifyPath=prefix+'/verify-evm';
-  const payload=p.unsignedTransaction.slice(10)+'800101';
-  form.wire='0x02f9'+(payload.length/2).toString(16).padStart(4,'0')+payload;
+  // This Router02 fixture uses the public local account of the single-hop VM.
+  const {ethers}=createRequire(import.meta.url)('../../integration/.runtime/stable-reference/node_modules/ethers');
+  const payer=new ethers.Wallet(ethers.utils.hexZeroPad('0x01',32));
+  const {type,chainId,to,value,data,nonce,gasLimit,maxFeePerGas,maxPriorityFeePerGas,accessList}=
+    ethers.utils.parseTransaction(p.unsignedTransaction);
+  assert(chainId===31337 && payer.address.toLowerCase()===p.transaction.from);
+  form.wire=await payer.signTransaction({type,chainId,to,value,data,nonce,gasLimit,maxFeePerGas,maxPriorityFeePerGas,accessList});
+  await preparedSignatureRequest(p,keccak256(form.wire),form.wire);
   form.verified={quoteId:q.quoteId,preparationHash:p.preparationHash,signer:p.transaction.from,
     signatureVerified:true,templateMatched:true,submitted:false,productionReady:false};
   const simulation=router02Evidence(form);

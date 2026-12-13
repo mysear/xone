@@ -1,7 +1,8 @@
-import {evmRegistrationPreview,evmRegistrationRequestSigned,evmPreparationMatches,v3BuildMatches,v3ReceiptWire,encodeTransactionTemplate,isOpV3Chain,
+import {evmRegistrationPreview,evmRegistrationRequestSigned,evmPreparationMatches,v3BuildMatches,v3ReceiptWire,v3SigningWire,encodeTransactionTemplate,isOpV3Chain,
   evmPreparationPools,evmPreparedEvidenceMatches,preparedReviewMatches,preparedSignatureRequest,
   directV2PreparationMatches,directV2ArchivedPreparationMatches,directV2PreparationPool} from './model.js?v=v3-chain-scope';
 import {keccak256,v3WireHash} from './keccak.js?v=v3-receipt';
+import {verifyEvmSigner} from './evm-signer.js';
 
 async function request(provider,method,params=[]){
   try{
@@ -329,12 +330,7 @@ async function signPreparedWallet(provider,p,q,fields,chain,fees,current,direct)
     const response=await request(node,'eth_signTransaction',[structuredClone(tx)]);
     check();
     const signed=signedResult(response);
-    if(direct){
-      const {verifyDirectV2Signer}=await import('./direct-v2-signer.js');
-      verify(await verifyDirectV2Signer(prepared,signed.transactionHash,signed.signedTransaction));
-    }else{
-      await preparedSignatureRequest(prepared,signed.transactionHash,signed.signedTransaction);
-    }
+    await preparedSignatureRequest(prepared,signed.transactionHash,signed.signedTransaction);
     return signed;
   }
   verify(prepared.ready===true && prepared.executionAdapterVersion===adapter &&
@@ -512,11 +508,15 @@ async function router02Preflight(provider,p,q,fields,chain,fees,check,expiresAtM
   return {number:String(number),hash:head.hash,spent:q.consumedIn,received:q.grossBuyAmount};
 }
 
-const order=0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
+function verifyTransactionSigner(template,v,r,s){
+  const ctx=template.transactionContext;
+  const parity=ctx.max_priority_fee_per_gas===undefined?v-2n*BigInt(ctx.chain_id)-35n:v;
+  verifyEvmSigner(v3SigningWire(template),template.transaction.from,parity,r,s);
+}
 
 // Only extract the signature suffix. Re-encoding the entire reviewed call
 // checks every field, the list length and canonical RLP before disclosure.
-// The Router separately recovers the signing account.
+// Verify the signing account locally before passing bytes to the Router.
 export function checkedV3Wire(template,wire){
   verify(typeof wire==='string' && wire.length<=262146 && /^0x(?:[0-9a-f]{2})+$/i.test(wire));
   wire=wire.toLowerCase();
@@ -547,9 +547,8 @@ export function checkedV3Wire(template,wire){
     return value;
   }
   const v=scalar(),r=scalar(),s=scalar();
-  const parity=typed?v:v-2n*BigInt(ctx.chain_id)-35n;
-  verify(cursor===wire.length && (parity===0n || parity===1n) && r>0n && r<order && s>0n && s<=order/2n &&
-    v3ReceiptWire(template,v,r,s)===wire);
+  verify(cursor===wire.length && v3ReceiptWire(template,v,r,s)===wire);
+  verifyTransactionSigner(template,v,r,s);
   return v3WireHash(wire);
 }
 
@@ -640,7 +639,8 @@ function checkV3Transaction(template,tx,hash){
       tx.maxFeePerGas==null && tx.accessList==null && (v===chain*2n+35n || v===chain*2n+36n));
   }
   verify([tx.r,tx.s].every(x=>typeof x==='string' && /^0x[0-9a-f]{1,64}$/.test(x) && BigInt(x)>0n) &&
-    BigInt(tx.r)<order && BigInt(tx.s)<=order/2n && v3WireHash(v3ReceiptWire(template,v,tx.r,tx.s))===tx.hash);
+    v3WireHash(v3ReceiptWire(template,v,tx.r,tx.s))===tx.hash);
+  verifyTransactionSigner(template,v,BigInt(tx.r),BigInt(tx.s));
 }
 
 function v3ReceiptFee(template,tx,receipt,block){
@@ -880,10 +880,6 @@ async function inspectMissingV3Receipt(provider,template,hash,check,observe,anch
       verify(nonce===expected && tx.blockHash===null && tx.blockNumber===null && tx.transactionIndex===null &&
         rpcInteger(tx.gasPrice,256)===BigInt(c.gas_price));
       checkV3Transaction(template,tx,hash);
-      if(template.directV2){
-        const {verifyDirectV2Signer}=await import('./direct-v2-signer.js');
-        verify(await verifyDirectV2Signer(template.directV2,hash,v3ReceiptWire(template,BigInt(tx.v),tx.r,tx.s)));
-      }
     }
     return {nonce,observation:tx!==null?'SEEN_PENDING':nonce>expected?'NONCE_CONSUMED':'UNKNOWN'};
   };

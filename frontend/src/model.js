@@ -1593,16 +1593,25 @@ function unsignedEvmWire(tx) {
   return '0x02'+rlp(fields.map(hex=>rlp(hex)).join('')+'c0',192);
 }
 
-// Recreate the mined bytes from the reviewed fields and the RPC signature.
-// Only legacy EIP-155 and type 2 with an empty access list are supported.
-export function v3ReceiptWire({transaction:t,transactionContext:c},v,r,s){
+function v3Wire({transaction:t,transactionContext:c},suffix){
   const typed=c.max_priority_fee_per_gas!==undefined;
   const numbers=typed?[c.chain_id,c.nonce,c.max_priority_fee_per_gas,c.gas_price,c.gas_limit]:
     [c.nonce,c.gas_price,c.gas_limit];
   const fields=[...numbers.map(rlpInteger),t.to.slice(2),rlpInteger(t.value),t.data.slice(2)];
   const body=fields.map(hex=>rlp(hex)).join('')+(typed?'c0':'')+
-    [v,r,s].map(value=>rlp(rlpInteger(value))).join('');
+    suffix.map(value=>rlp(rlpInteger(value))).join('');
   return (typed?'0x02':'0x')+rlp(body,192);
+}
+
+// Legacy EIP-155 appends the chain ID and two empty fields to the preimage.
+// Type 2 already includes the chain ID and ends in an empty access list.
+export function v3SigningWire(template){
+  const c=template.transactionContext;
+  return v3Wire(template,c.max_priority_fee_per_gas===undefined?[c.chain_id,0,0]:[]);
+}
+
+export function v3ReceiptWire(template,v,r,s){
+  return v3Wire(template,[v,r,s]);
 }
 
 function routerTransaction(q,pools) {
@@ -2504,7 +2513,7 @@ export function evmRegistrationRecord(build,transactionHash){
 }
 
 // All supported calls exceed 55 bytes. Compare the original nine RLP
-// fields byte for byte. Router separately recovers the signer and hashes the wire.
+// fields byte for byte. Return the canonical signature for local recovery.
 function registrationPayload(wire){
   registrationCheck(typeof wire==='string' && wire.length<=2050 && /^0x02f[89](?:[0-9a-f]{2})+$/.test(wire));
   const offset=wire[5]==='8'?8:10;
@@ -2518,6 +2527,7 @@ async function checkSignedFields(unsigned,signed,transactionHash){
   registrationCheck(actual.startsWith(payload));
   let suffix=actual.slice(payload.length);
   registrationCheck(['80','01'].includes(suffix.slice(0,2)));
+  const parity=suffix.slice(0,2)==='01'?1n:0n,scalars=[];
   suffix=suffix.slice(2);
   const order=0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
   for(const limit of [order-1n,order/2n]){
@@ -2528,11 +2538,22 @@ async function checkSignedFields(unsigned,signed,transactionHash){
     const value=suffix.slice(0,size*2);
     registrationCheck(value.length===size*2 && !value.startsWith('00') && (tag!==129 || parseInt(value,16)>=128) &&
       BigInt('0x'+value)<=limit);
+    scalars.push(BigInt('0x'+value));
     suffix=suffix.slice(size*2);
   }
   registrationCheck(suffix==='');
   const {keccak256}=await import('./keccak.js');
   registrationCheck(keccak256(signed)===transactionHash);
+  return [parity,...scalars];
+}
+
+export async function verifyPreparedSigner(p,transactionHash,signedTransaction){
+  registrationCheck(p?.ready===true && p.transaction?.type==='0x2' && evmHash(transactionHash));
+  const unsigned=p.unsignedTransaction,payer=p.transaction.from;
+  const signature=await checkSignedFields(unsigned,signedTransaction,transactionHash);
+  const {verifyEvmSigner}=await import('./evm-signer.js');
+  verifyEvmSigner(unsigned,payer,...signature);
+  return true;
 }
 
 export function preparedReviewMatches(p,simulationReviewHash,response){
@@ -2546,7 +2567,11 @@ export async function preparedSignatureRequest(p,transactionHash,signedTransacti
   registrationCheck(simulationReviewHash===undefined || digestHex(simulationReviewHash));
   registrationCheck(typeof persistBinding==='boolean' && ((!persistBinding && simulationReviewHash===undefined) || (p.transaction.chainId==='0x38' &&
     p.transaction.to==='0x1b81d678ffb9c0263b24a97847620c99d213eb14' && p.binding?.context?.chain_key==='evm:56')));
-  await checkSignedFields(p.unsignedTransaction,signedTransaction,transactionHash);
+  if(['uniswap-v2-router02/1.1.0-beta.0','direct-v2/1'].includes(p.executionAdapterVersion)){
+    await verifyPreparedSigner(p,transactionHash,signedTransaction);
+  }else{
+    await checkSignedFields(p.unsignedTransaction,signedTransaction,transactionHash);
+  }
   return {transactionHash,signedTransaction,...(persistBinding?{persistBinding}:{}),
     ...(simulationReviewHash===undefined?{}:{simulationReviewHash})};
 }
