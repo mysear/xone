@@ -46,7 +46,7 @@ async function opEstimate(oracle, rpc, block, wire) {
     oracle_code_sha256: oracle.code_sha256}};
 }
 
-async function prepareSwap({binary, input, executor, executorHash, poolCodes, rpc, p, binding, reference, approved, dx, tokenHash, oracle, capture}) {
+async function prepareSwap({binary, input, executor, executorHash, poolCodes, rpc, p, binding, reference, expectedFunding, dx, tokenHash, oracle, capture}) {
   const {transaction: tx, index} = binding;
   const genesis = await rpc('eth_getBlockByNumber', '0x0', false);
   const pinned = await rpc('eth_getBlockByNumber', 'latest', false);
@@ -213,6 +213,11 @@ async function prepareSwap({binary, input, executor, executorHash, poolCodes, rp
     assert.equal(result.required_input, String(dx));
     assert(!result.submitted && !result.signed && !result.independent_production_verification);
     assert.equal(result.ready, !blocker);
+    const {funding} = report.preparation;
+    if (test === 'valid') {
+      assert.equal(funding.token_balance, String(expectedFunding.payer));
+      assert.equal(funding.allowance, String(expectedFunding.allowance));
+    }
     if (op && (!blocker || test === 'opNative')) {
       assert.deepEqual(oracleReads, new Set(Object.keys(op.calls)));
       assert(codeReads.has(oracle.address));
@@ -234,6 +239,9 @@ async function prepareSwap({binary, input, executor, executorHash, poolCodes, rp
       assert.deepEqual(result.blockers, [blocker]);
       assert.equal(simulations, 0);
       for (const key of ['transaction', 'rpc_transaction', 'unsigned_transaction']) assert.equal(result[key], null);
+      if (test === 'valid') return {blocker, pinned_vm_block: pinned.hash, token_balance: funding.token_balance,
+        allowance: funding.allowance, required_input: result.required_input, ready: result.ready,
+        simulations, unsigned_transaction: result.unsigned_transaction, preparation_hash: result.preparation_hash};
       return blocker;
     }
     assert.equal(simulations, 1);
@@ -249,7 +257,7 @@ async function prepareSwap({binary, input, executor, executorHash, poolCodes, rp
       pinned_vm_block: pinned.hash, reads: counts, simulations, op_fees: result.op_fees};
   }
   try {
-    if (!approved) return await observe('valid', 'EVM_APPROVAL_REQUIRED');
+    if (expectedFunding.blocker) return await observe('valid', expectedFunding.blocker);
     const rejected = {};
     const absent = '0x00000000000000000000000000000000000bad00';
     assert.equal(await rpc('eth_getCode', absent, pinned.number), '0x');

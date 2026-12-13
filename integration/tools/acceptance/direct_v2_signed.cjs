@@ -45,7 +45,7 @@ async function signedDataFee(rpc, wire) {
   return scaled(matches[0]) * 16000000001n / 1000000000000n;
 }
 
-async function submitSigned({wallet, verifier, captured}, rpc, block, state, revoke, context) {
+async function submitSigned({wallet, verifier, captured}, rpc, block, state, revoke, {inputBudget, ...context}) {
   let phase = 'sign';
   try {
     const {preparation, unsigned} = captured;
@@ -125,6 +125,8 @@ async function submitSigned({wallet, verifier, captured}, rpc, block, state, rev
       return {...Object.fromEntries(values), blockHash: hash};
     }
     const initial = await balances(original);
+    assert.equal(initial.payer, funding.token_balance);
+    assert.equal(initial.allowance, funding.allowance);
     assert(BigInt(initial.allowance) > 0n);
     async function reverted(expired) {
       phase = expired ? 'expired' : 'revoked';
@@ -188,21 +190,31 @@ async function submitSigned({wallet, verifier, captured}, rpc, block, state, rev
     const spent = BigInt(initial.payer) - BigInt(after.payer);
     const received = BigInt(after.recipient) - BigInt(initial.recipient);
     const debit = BigInt(receipt.gasUsed) * BigInt(receipt.effectiveGasPrice);
+    const budget = BigInt(inputBudget);
+    assert(spent > 0n && spent <= budget && received > 0n);
+    assert.equal(BigInt(initial.allowance) - BigInt(after.allowance), spent);
+    assert.equal(after.heldIn, initial.heldIn);
+    assert.equal(after.heldOut, initial.heldOut);
     assert.equal(verified.status, 'SETTLED');
     assert.equal(verified.spent, String(spent));
     assert.equal(verified.received, String(received));
-    assert.equal(verified.unused_budget, after.payer);
+    assert.equal(verified.unused_budget, String(budget - spent));
+    assert.equal(verified.remaining_allowance, after.allowance);
+    assert.equal(verified.payer_balance_after, after.payer);
+    assert.equal(verified.recipient_balance_after, after.recipient);
     assert.equal(verified.pool_fee, String(BigInt(initial.poolIn) + spent - BigInt(after.poolIn)));
     assert.equal(verified.native_debit, String(debit));
     assert.equal(settled.execution_fee, String(debit));
     assert.equal(BigInt(initial.native) - BigInt(after.native), debit);
     assert.equal(BigInt(after.nonce), BigInt(initial.nonce) + 1n);
     phase = 'settlement-negatives';
-    const failures = checkSettlementNegatives(check, patch);
+    const failures = checkSettlementNegatives(check, patch, budget);
     // Retain logs and balance evidence without the signed transaction or its signature fields.
     const settlement = {transaction_hash: hash, status: receipt.status, block_time: patch.block_time,
       block_number: header.number, parent_hash: header.parentHash, before: initial, after,
       spent: verified.spent, received: verified.received, unused_budget: verified.unused_budget,
+      remaining_allowance: verified.remaining_allowance, payer_balance_after: verified.payer_balance_after,
+      recipient_balance_after: verified.recipient_balance_after,
       pool_fee: verified.pool_fee, fee_recipient: context.fee_recipient,
       native_debit: verified.native_debit, effective_gas_price: String(BigInt(receipt.effectiveGasPrice)),
       logs: receipt.logs, logs_bloom: receipt.logsBloom, rejected: failures};

@@ -30,7 +30,11 @@ pub struct Settled {
     pub status: &'static str,
     pub spent: Amount,
     pub received: Amount,
+    /// Unused plan limit, independent of wallet balance and approval.
     pub unused_budget: Amount,
+    pub remaining_allowance: Amount,
+    pub payer_balance_after: Amount,
+    pub recipient_balance_after: Amount,
     /// Input moved out of the pair, zero for Pancake's retained fee.
     pub pool_fee: Amount,
     pub native_debit: Amount,
@@ -99,23 +103,20 @@ impl SettlementEvidence {
         let (before, after) = (&execution.before, &execution.after);
         let forward = ctx.sell_token == pool.token0;
         let ordered = |a, b| if forward { [a, b] } else { [b, a] };
-        // DirectLedger is funded and approved for the entire budget, and
-        // decrements even max allowance. No refund transfer is expected.
+        // The pair receives the full input before transferring any fee.
+        let credited = Amount::checked(&before.pool_in.0 + &spent.0)?;
+        // DirectLedger decrements even max allowance. Compare exact sums
+        // against uint256 observations without subtracting untrusted balances.
         if before.native != funding.native_balance
             || before.payer != funding.token_balance
             || before.allowance != funding.allowance
-            || before.payer != *budget
-            || before.allowance != *budget
-            || before.recipient != zero
-            || before.held_in != zero
-            || before.held_out != zero
             || ordered(&before.pool_in, &before.pool_out) != [&pool.reserve0, &pool.reserve1]
-            || after.payer != unused_budget
-            || after.allowance != unused_budget
-            || after.recipient != received
-            || after.held_in != zero
-            || after.held_out != zero
-            || &before.pool_in.0 + &spent.0 != &after.pool_in.0 + &pool_fee.0
+            || before.payer.0 != &after.payer.0 + &spent.0
+            || before.allowance.0 != &after.allowance.0 + &spent.0
+            || after.recipient.0 != &before.recipient.0 + &received.0
+            || after.held_in != before.held_in
+            || after.held_out != before.held_out
+            || credited.0 != &after.pool_in.0 + &pool_fee.0
             || before.pool_out.0 != &after.pool_out.0 + &received.0
         {
             return Err(err(MISMATCH));
@@ -183,6 +184,9 @@ impl SettlementEvidence {
             spent,
             received,
             unused_budget,
+            remaining_allowance: after.allowance.clone(),
+            payer_balance_after: after.payer.clone(),
+            recipient_balance_after: after.recipient.clone(),
             pool_fee,
         })
     }

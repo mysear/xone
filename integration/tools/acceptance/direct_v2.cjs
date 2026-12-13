@@ -53,6 +53,10 @@ async function execute(contracts, d, p, reference, row, binding, prepare) {
   const {zero, exactIn, dx, dy} = candidate(row, p, reference);
   const budget = exactIn ? dx : BigInt(row.request.maxSellAmount);
   const unused = budget - dx;
+  // A quote limit neither funds the account nor sets its approval.
+  const walletFunding = prepare?.funding === 'wallet';
+  const payer = walletFunding ? dx + 101n : budget;
+  const allowance = walletFunding ? dx + (zero ? 0n : 37n) : budget;
   const removedFee = p.stable ? dx * BigInt(p.fee_numerator) / BigInt(p.fee_denominator) : 0n;
   if (!exactIn) {
     assert.equal(row.response.inputBudget, String(budget));
@@ -113,7 +117,7 @@ async function execute(contracts, d, p, reference, row, binding, prepare) {
       const feeBalance = () => feeRecipient ? amount('latest', sell, 'balanceOf', feeRecipient) : 0n;
       const start = await feeBalance();
       const context = {pool: p, plan: binding.replay_plan, executor_sha256: prepare.executorHash,
-        fee_recipient: feeRecipient};
+        fee_recipient: feeRecipient, inputBudget: budget};
       signed = await submitSigned(prepare, rpc, reference.block, state, revoke, context);
       const end = await feeBalance();
       assert.equal(end - start, removedFee);
@@ -165,8 +169,9 @@ async function execute(contracts, d, p, reference, row, binding, prepare) {
       assert.deepEqual(after, before);
       assert.deepEqual(r.logs, []);
     } else {
-      assert.deepEqual(after, {payer: unused, recipient: dy, poolIn: before.poolIn + dx - removedFee,
-        poolOut: before.poolOut - dy, allowance: unused, heldIn: 0n, heldOut: 0n});
+      assert.deepEqual(after, {payer: before.payer - dx, recipient: before.recipient + dy,
+        poolIn: before.poolIn + dx - removedFee, poolOut: before.poolOut - dy,
+        allowance: before.allowance - dx, heldIn: before.heldIn, heldOut: before.heldOut});
       assert(r.logs.some(log => log.address === pool));
       for (const [address, source, target, value] of [[sell, from, pool, dx], [buy, pool, recipient, dy]]) {
         const transfers = r.logs.filter(log => log.address === address).map(log => token.parseLog(log).args);
@@ -197,25 +202,44 @@ async function execute(contracts, d, p, reference, row, binding, prepare) {
       assert.equal(raw, p['reserve' + i]);
       await write(address, 'seed', pool, raw);
     }
-    // The synthetic ledger decrements even a uint256-max approval. Check
-    // that the unspent budget stays with the payer, without a refund leg.
-    await write(sell, 'seed', from, budget);
-    assert.equal(await amount('latest', sell, 'balanceOf', from), budget);
-    const preflight = approved => prepareSwap({...prepare, rpc, p, binding, reference, approved, dx, oracle,
+    const holdings = walletFunding ? {recipient: 103n, heldIn: 107n, heldOut: 109n} :
+      {recipient: 0n, heldIn: 0n, heldOut: 0n};
+    if (walletFunding) {
+      await write(buy, 'seed', recipient, holdings.recipient);
+      await write(sell, 'seed', executor, holdings.heldIn);
+      await write(buy, 'seed', executor, holdings.heldOut);
+    }
+    await write(sell, 'seed', from, payer);
+    const preflight = expectedFunding => prepareSwap({...prepare, rpc, p, binding, reference, expectedFunding, dx, oracle,
       capture: prepare.wallet ? value => { prepare.captured = value; } : undefined,
       tokenHash: digest('0x' + contracts.DirectLedger.evm.deployedBytecode.object)});
-    const unapproved = prepare ? await preflight(false) : undefined;
+    const unapproved = prepare ? await preflight({payer, allowance: 0n, blocker: 'EVM_APPROVAL_REQUIRED'}) : undefined;
     await settle('NO_ALLOWANCE', tx.data, false);
-    await write(sell, 'approve', executor, budget);
-    assert.equal(await amount('latest', sell, 'allowance', from, executor), budget);
+    let shortAllowance, shortBalance;
+    if (walletFunding) {
+      // Change actual ledger storage through token calls. Each observation
+      // is short by one atom in only one field, with no RPC fault injection.
+      await write(sell, 'approve', executor, dx - 1n);
+      shortAllowance = await preflight({payer, allowance: dx - 1n, blocker: 'EVM_APPROVAL_REQUIRED'});
+    }
+    await write(sell, 'approve', executor, allowance);
+    if (walletFunding) {
+      await write(sell, 'seed', from, dx - 1n);
+      shortBalance = await preflight({payer: dx - 1n, allowance, blocker: 'INSUFFICIENT_EVM_TOKEN_BALANCE'});
+      await write(sell, 'seed', from, payer);
+    }
+    const {poolIn, poolOut, ...funded} = await state();
+    assert.deepEqual(funded, {payer, allowance, ...holdings});
+    assert.deepEqual((zero ? [poolIn, poolOut] : [poolOut, poolIn]).map(String), [p.reserve0, p.reserve1]);
     await settle('EXPIRED', encode(dx, dy, 0), false);
     await settle('POOL_BOUNDARY', exactIn ? encode(dx, dy + 1n, deadline) : encode(dx - 1n, dy, deadline), false);
-    const ready = prepare ? await preflight(true) : undefined;
+    const ready = prepare ? await preflight({payer, allowance}) : undefined;
     await settle('BOUND_SWAP', tx.data, true, ready?.transaction);
     if (signed) assert.equal(signed.settled.execution_fee, String(attempts.at(-1).fee_wei));
     return {index, kind: row.request.kind, zero_for_one: zero, plan_hash: binding.plan_hash,
       signed, original_plan_hash: binding.original_plan_hash, original_binding_hash: binding.original_binding_hash,
-      preflight: prepare ? {unapproved, ...ready} : undefined,
+      preflight: prepare ? {unapproved: unapproved.blocker, short_allowance: shortAllowance,
+        short_balance: shortBalance, ...ready} : undefined,
       binding_hash: binding.binding_hash, calldata_sha256: digest(tx.data), amount_in: dx, amount_out: dy,
       input_budget: budget, unused_input_budget: unused, remaining_allowance: attempts.at(-1).after.allowance, attempts};
   } finally {
@@ -224,6 +248,9 @@ async function execute(contracts, d, p, reference, row, binding, prepare) {
 }
 
 async function main([example, input, directory, output, binary, verifier]) {
+  const funding = process.env.XONE_DIRECT_V2_FUNDING ?? 'budget';
+  assert(['wallet', 'budget'].includes(funding), 'invalid XONE_DIRECT_V2_FUNDING');
+  if (funding === 'wallet') assert(binary && verifier, 'wallet funding requires signed replay');
   const source = fs.readFileSync(path.join(root, 'dex-router/evm/DirectV2Swap.sol'), 'utf8');
   const contracts = compile(source + ledger);
   const executorHash = digest('0x' + contracts.DirectV2Swap.evm.deployedBytecode.object);
@@ -246,7 +273,7 @@ async function main([example, input, directory, output, binary, verifier]) {
     const poolId = archived[0].pool_id;
     const account = d.deployments.find(a => a.address.toLowerCase() === poolId);
     assert(account && account.code !== '0x');
-    const prepare = binary ? {binary, input, executor, executorHash, wallet, verifier,
+    const prepare = binary ? {binary, input, executor, executorHash, wallet, verifier, funding,
       poolCodes: {[poolId]: digest(account.code)}} : null;
     const derived = grid.derived_snapshots.filter(item => item.archive_id === id);
     assert.equal(derived.length, 1);
@@ -272,7 +299,7 @@ async function main([example, input, directory, output, binary, verifier]) {
     pools.push({archive_id: id, archive_sha256: archiveSha256(id), report_sha256: sha(reportBytes),
       block_hash: d.expected_block_hash, pool: p.pool_id, code_sha256: (p.stable ?? p.v2).code_sha256, rows});
   }
-  const result = {scope: 'ISOLATED_GANACHE_ORIGINAL_PAIRS_MODEL_ERC20', public_submission: false,
+  const result = {scope: 'ISOLATED_GANACHE_ORIGINAL_PAIRS_MODEL_ERC20', public_submission: false, funding,
     signing: verifier ? {verifier_sha256: sha(fs.readFileSync(verifier)), temporary_caller: wallet.address.toLowerCase(),
       synthetic_jovian_deposit: true, raw_transaction_destination: 'IN_PROCESS_GANACHE_ONLY'} : undefined,
     preparation: binary ? {binary_sha256: sha(fs.readFileSync(binary)), synthetic_block_mapping: true,

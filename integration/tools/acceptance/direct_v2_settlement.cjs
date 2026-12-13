@@ -6,7 +6,7 @@ const flip = hex => hex.slice(0, -1) + (hex.endsWith('0') ? '1' : '0');
 // Keep changed values representable, including a fully funded uint256 account.
 const different = value => String(BigInt(value) === 0n ? 1n : BigInt(value) - 1n);
 
-function checkSettlementNegatives(check, patch) {
+function checkSettlementNegatives(check, patch, budget) {
   const {settlement} = patch;
   const {receipt, block, parent, transaction, before, after} = settlement;
   const rejected = {};
@@ -52,6 +52,24 @@ function checkSettlementNegatives(check, patch) {
     for (const key of ['payer', 'recipient', 'poolIn', 'poolOut', 'heldIn', 'heldOut',
       'allowance', 'native', 'nonce']) {
       change(group, {[key]: different(snapshot[key])});
+    }
+  }
+  // Preserve the observed delta while replacing the authenticated funding.
+  const max = (1n << 256n) - 1n;
+  for (const key of ['payer', 'allowance']) {
+    const start = BigInt(before[key]), end = BigInt(after[key]);
+    function replace(name, value) {
+      reject(name + '.' + key, {settlement: {...settlement,
+        before: {...before, [key]: String(value)}, after: {...after, [key]: String(value - (start - end))}}});
+    }
+    if (start < max || end > 0n) replace('shifted', start < max ? start + 1n : start - 1n);
+    if (start !== budget) replace('budgetAsFunding', budget);
+  }
+  // Keep token totals unchanged while moving the executor's funds to a user.
+  for (const [held, user] of [['heldIn', 'payer'], ['heldOut', 'recipient']]) {
+    if (BigInt(after[held]) > 0n && BigInt(after[user]) < max) {
+      reject('diverted.' + held, {settlement: {...settlement, after: {...after,
+        [held]: String(BigInt(after[held]) - 1n), [user]: String(BigInt(after[user]) + 1n)}}});
     }
   }
   const {pool, plan, executor_sha256} = settlement;
