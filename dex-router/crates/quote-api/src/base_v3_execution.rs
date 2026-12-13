@@ -1,4 +1,4 @@
-//! Unsigned Base split template. A fixed-block funding read is not execution evidence.
+//! Unsigned Base split template with optional fixed-block RPC observations.
 use super::{
     evm_approval, exact_out, failure, load_simulation_quote, local_simulation::Selection, now_ms,
     Api, HttpError,
@@ -10,6 +10,13 @@ use xone_execution_plan::base_v3_split::{self, BoundSwap, Executor};
 use xone_execution_preparation::evm_rpc::{self, BaseSplitObservation};
 
 const BASE: &str = "evm:8453";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mode {
+    Template,
+    Funding,
+    Simulation,
+}
 
 fn matches_routes(cached: &Selection) -> bool {
     match cached {
@@ -24,7 +31,7 @@ pub(super) async fn build(
     api: &Api,
     id: &str,
     deadline: Instant,
-    check_funding: bool,
+    mode: Mode,
 ) -> std::result::Result<Option<Value>, HttpError> {
     let config = &api.config.config;
     let Some(executor) = config.api.base_v3_split_execution.get(BASE) else {
@@ -73,7 +80,9 @@ pub(super) async fn build(
     let bound = api
         .replay_for_build(deadline, || bind(&cached, &executor))
         .map_err(failure)?;
-    let observation = if check_funding {
+    let observation = if mode == Mode::Template {
+        None
+    } else {
         api.check_cached_state_policy(view, quote, deadline)
             .await
             .map_err(failure)?;
@@ -90,7 +99,28 @@ pub(super) async fn build(
             .clone()
             .try_acquire_owned()
             .map_err(|_| failure(err("RATE_LIMITED")))?;
-        Some(
+        let observed = if mode == Mode::Simulation {
+            let (input, output) = match &cached {
+                Selection::ExactIn(c) => {
+                    let a = &c.plan.allocation;
+                    (&a.sell_amount, &a.gross_buy_amount)
+                }
+                Selection::ExactOut(c) => {
+                    let a = &c.plan.allocation;
+                    (&a.required_input, &a.target_output)
+                }
+            };
+            evm_rpc::simulate_base_v3_split(
+                url,
+                &chain.genesis_hash,
+                &view.reference,
+                &bound,
+                input,
+                output,
+                deadline,
+            )
+            .await
+        } else {
             evm_rpc::observe_base_v3_split(
                 url,
                 &chain.genesis_hash,
@@ -99,12 +129,10 @@ pub(super) async fn build(
                 deadline,
             )
             .await
-            .map_err(failure)?,
-        )
-    } else {
-        None
+        };
+        Some(observed.map_err(failure)?)
     };
-    let response = template(quote, &bound, observation.as_ref()).map_err(failure)?;
+    let response = template(quote, &bound, observation.as_ref(), mode).map_err(failure)?;
     api.check_cached_state_policy(view, quote, deadline)
         .await
         .map_err(failure)?;
@@ -182,6 +210,7 @@ fn template(
     q: &Value,
     bound: &BoundSwap,
     observed: Option<&BaseSplitObservation>,
+    mode: Mode,
 ) -> Result<Value> {
     let authority = if observed.is_some() {
         "FIXED_BLOCK_RPC"
@@ -232,6 +261,23 @@ fn template(
         "verified":false, "ready":false, "productionReady":false, "independentExecutionVerified":false,
         "requiresSignature":true, "signed":false, "submitted":false, "blockers":blockers,
     });
+    if mode == Mode::Simulation {
+        let o = observed.ok_or_else(|| err("BASE_V3_SPLIT_SIMULATION_INCOMPLETE"))?;
+        let simulation = o.simulation.as_ref();
+        let funded = o.balance >= a.amount && o.allowance >= a.amount;
+        if o.latest.is_none() || simulation.is_some() != funded {
+            return Err(err("BASE_V3_SPLIT_SIMULATION_INCOMPLETE"));
+        }
+        result["baseSimulation"] = json!({
+            "status": if funded { "SUCCEEDED" } else { "SKIPPED" },
+            "reason": (!funded).then_some("INSUFFICIENT_FUNDING"),
+            "blockHash": q["snapshotRef"]["block"]["hash"],
+            "spent": simulation.map(|s| &s.spent),
+            "received": simulation.map(|s| &s.received),
+            "gasEstimate": o.gas_estimate,
+            "latest": o.latest,
+        });
+    }
     result["buildHash"] = hash(&result)?.into();
     Ok(result)
 }

@@ -787,10 +787,10 @@ async fn check_base_grid(max_evaluations: Option<usize>, output: &str) {
                 assert_eq!(build["callerApproval"]["status"], "UNKNOWN");
                 assert_eq!(build["callerBalance"]["status"], "UNKNOWN");
                 if let Some(runtime) = compiled.as_ref().and_then(|v| v["runtime"].as_str()) {
-                    let funding = base_funding(&api, q, runtime, executor.target.clone()).await;
-                    assert_eq!(funding["binding"], build["binding"]);
-                    assert_eq!(funding["transaction"], build["transaction"]);
+                    let funding = base_rpc_build(&api, q, runtime, &build, false).await;
+                    let simulation = base_rpc_build(&api, q, runtime, &build, true).await;
                     row["fundingBuild"] = funding;
+                    row["simulationBuild"] = simulation;
                 }
                 row["build"] = build;
             }
@@ -875,6 +875,14 @@ async fn rejected_base_builds(api: &Api, q: &Value) {
     base_post(
         api,
         q,
+        json!({"checkBaseSimulation":true}),
+        422,
+        Some("PREPARATION_RPC_NOT_CONFIGURED"),
+    )
+    .await;
+    base_post(
+        api,
+        q,
         json!({"checkBaseFunding":true}),
         422,
         Some("PREPARATION_RPC_NOT_CONFIGURED"),
@@ -884,6 +892,9 @@ async fn rejected_base_builds(api: &Api, q: &Value) {
         json!({"checkEvmSimulation":true}),
         json!({"checkBaseFunding":true,"checkEvmSimulation":true}),
         json!({"checkBaseFunding":true,"sharedDagCandidateHash":"a".repeat(64)}),
+        json!({"checkBaseSimulation":true,"checkBaseFunding":true}),
+        json!({"checkBaseSimulation":true,"checkEvmSimulation":true}),
+        json!({"checkBaseSimulation":true,"executionSelectionHash":"a".repeat(64)}),
     ] {
         base_post(api, q, body, 400, Some("INVALID_BUILD_REQUEST")).await;
     }
@@ -914,8 +925,19 @@ async fn rejected_base_builds(api: &Api, q: &Value) {
 }
 
 // Only the pool archive is historical. Funding and executor deployment are local fixtures.
-async fn base_funding(api: &Api, q: &Value, runtime: &str, target: String) -> Value {
+async fn base_rpc_build(
+    api: &Api,
+    q: &Value,
+    runtime: &str,
+    build: &Value,
+    simulate: bool,
+) -> Value {
     use axum::{routing::post, Json, Router};
+    use std::sync::{
+        atomic::{AtomicU8, Ordering},
+        Arc,
+    };
+    let target = build["transaction"]["to"].as_str().unwrap().to_owned();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut checked = api.clone();
     let chain = &mut std::sync::Arc::make_mut(&mut checked.config).config.chains[0];
@@ -927,7 +949,7 @@ async fn base_funding(api: &Api, q: &Value, runtime: &str, target: String) -> Va
     let number = format!("0x{:x}", block["number_or_slot"].as_u64().unwrap());
     let header = json!({"number":number,"hash":hash,"parentHash":block["parent_hash"],
         "timestamp":format!("0x{:x}",block["timestamp_ms"].as_u64().unwrap()/1000),
-        "stateRoot":format!("0x{}","cd".repeat(32)), "baseFeePerGas":"0x1"});
+        "stateRoot":format!("0x{}","cd".repeat(32)), "baseFeePerGas":"0x3", "gasLimit":"0x1c9c380"});
     let runtime = runtime.to_owned();
     let caller = q["executionBinding"]["caller"].clone();
     let owner_word = format!("{:0>64}", &caller.as_str().unwrap()[2..]);
@@ -935,11 +957,21 @@ async fn base_funding(api: &Api, q: &Value, runtime: &str, target: String) -> Va
     let balance_call = format!("0x70a08231{owner_word}");
     let token = q["executionBinding"]["sellToken"].clone();
     let required: u128 = q["consumedIn"].as_str().unwrap().parse().unwrap();
-    let allowance = if q["kind"] == "EXACT_OUT" {
+    let received: u128 = q["grossBuyAmount"].as_str().unwrap().parse().unwrap();
+    let allowance = if simulate || q["kind"] == "EXACT_OUT" {
         required
     } else {
         0
     };
+    let tx = json!({"from":caller,"to":target,"value":"0x0","gas":"0x4c4b40",
+        "data":build["transaction"]["data"]});
+    const CALL: u8 = 1;
+    const GAS: u8 = 2;
+    const GAS_CONTROL: u8 = 4;
+    const LATEST: u8 = 8;
+    const CALL_CONTROL: u8 = 16;
+    let seen = Arc::new(AtomicU8::new(0));
+    let observed = seen.clone();
     let stub = Router::new().route(
         "/",
         post(move |Json(req): Json<Value>| async move {
@@ -951,7 +983,24 @@ async fn base_funding(api: &Api, q: &Value, runtime: &str, target: String) -> Va
                     json!({"number":"0x0","hash":genesis})
                 }
                 "eth_getBlockByNumber" if params[0] == number => header,
-                "eth_getCode" | "eth_call" if params[1]["blockHash"] != hash => {
+                "eth_getBlockByNumber" if params[0] == "latest" => {
+                    observed.fetch_or(LATEST, Ordering::Relaxed);
+                    header
+                }
+                "eth_getCode" | "eth_call" | "eth_estimateGas"
+                    if params[1]["blockHash"] != hash =>
+                {
+                    if req["method"] == "eth_estimateGas" || params[0]["to"] == target {
+                        assert_eq!(params[0], tx);
+                        assert_eq!(params[1]["requireCanonical"], true);
+                        assert_eq!(params[1]["blockHash"].as_str().unwrap().len(), 66);
+                        let control = if req["method"] == "eth_estimateGas" {
+                            GAS_CONTROL
+                        } else {
+                            CALL_CONTROL
+                        };
+                        observed.fetch_or(control, Ordering::Relaxed);
+                    }
                     response["error"] = json!({"code":-32000,"message":"unknown block"});
                     return Json(response);
                 }
@@ -960,6 +1009,14 @@ async fn base_funding(api: &Api, q: &Value, runtime: &str, target: String) -> Va
                     match method {
                         "eth_getCode" if params[0] == target => json!(runtime),
                         "eth_getCode" if params[0] == caller => json!("0x"),
+                        "eth_call" if params[0] == tx => {
+                            observed.fetch_or(CALL, Ordering::Relaxed);
+                            json!(format!("0x{required:064x}{received:064x}"))
+                        }
+                        "eth_estimateGas" if params[0] == tx => {
+                            observed.fetch_or(GAS, Ordering::Relaxed);
+                            json!("0x7a120")
+                        }
                         "eth_call" if params[0]["to"] == token && params[0]["from"] == caller => {
                             let amount = if params[0]["data"] == allowance_call {
                                 allowance
@@ -977,8 +1034,45 @@ async fn base_funding(api: &Api, q: &Value, runtime: &str, target: String) -> Va
         }),
     );
     let server = tokio::spawn(async move { axum::serve(listener, stub).await.unwrap() });
-    let result = base_post(&checked, q, json!({"checkBaseFunding":true}), 200, None).await;
+    let request = if simulate {
+        json!({"checkBaseSimulation":true})
+    } else {
+        json!({"checkBaseFunding":true})
+    };
+    let result = base_post(&checked, q, request, 200, None).await;
+    if simulate {
+        assert_eq!(
+            seen.load(Ordering::Relaxed),
+            CALL | GAS | CALL_CONTROL | GAS_CONTROL | LATEST
+        );
+        let sim = &result["baseSimulation"];
+        assert_eq!(sim["status"], "SUCCEEDED");
+        assert_eq!(sim["spent"], q["consumedIn"]);
+        assert_eq!(sim["received"], q["grossBuyAmount"]);
+        assert_eq!(sim["blockHash"], block["hash"]);
+        assert_eq!(
+            sim["latest"],
+            json!({"number":block["number_or_slot"],"hash":block["hash"],"isSnapshot":true})
+        );
+        assert_eq!(sim["gasEstimate"]["estimatedBaseFee"], "1500000");
+    } else {
+        assert_eq!(seen.load(Ordering::Relaxed), 0);
+        assert!(result.get("baseSimulation").is_none());
+        if allowance == 0 {
+            let skipped =
+                base_post(&checked, q, json!({"checkBaseSimulation":true}), 200, None).await;
+            assert_eq!(seen.load(Ordering::Relaxed), LATEST);
+            let sim = &skipped["baseSimulation"];
+            assert_eq!(sim["status"], "SKIPPED");
+            assert_eq!(sim["reason"], "INSUFFICIENT_FUNDING");
+            for key in ["spent", "received", "gasEstimate"] {
+                assert_eq!(sim.get(key), Some(&Value::Null));
+            }
+        }
+    }
     server.abort();
+    assert_eq!(result["binding"], build["binding"]);
+    assert_eq!(result["transaction"], build["transaction"]);
     assert_eq!(result["deploymentVerified"], true);
     assert_eq!(
         result["callerBalance"]["observedBalance"],

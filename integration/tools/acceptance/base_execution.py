@@ -13,7 +13,8 @@ from grid_v3 import write_new
 
 def http_binding(row, key):
     q, expected, result = row['response'], row['bound'], row[key]
-    funded = key == 'fundingBuild'
+    simulated = key == 'simulationBuild'
+    funded = key in ('fundingBuild', 'simulationBuild')
     authority = 'FIXED_BLOCK_RPC' if funded else 'QUOTE_PLAN'
     require(result['buildHash'] == canonical({k: v for k, v in result.items() if k != 'buildHash'})
             and result['binding'] == expected and result['bindingHash'] == expected['binding_hash']
@@ -29,7 +30,7 @@ def http_binding(row, key):
                                                   'productionReady', 'independentExecutionVerified')),
             'Base HTTP execution claims')
     a, approval, balance = expected['allowance'], result['callerApproval'], result['callerBalance']
-    approved = funded and q['kind'] == 'EXACT_OUT'
+    approved = simulated or (funded and q['kind'] == 'EXACT_OUT')
     status = ('SUFFICIENT' if approved else 'APPROVAL_REQUIRED') if funded else 'UNKNOWN'
     require(all(r['authority'] == authority and r['requiredInput'] == a['amount']
                 and r['token'] == a['token'] and r['owner'] == a['owner'] for r in (approval, balance))
@@ -40,6 +41,27 @@ def http_binding(row, key):
             and balance['status'] == ('SUFFICIENT' if funded else 'UNKNOWN')
             and balance['observedBalance'] == (a['amount'] if funded else None),
             'Base HTTP funding disclosure')
+    blockers = {'INDEPENDENT_EXECUTION_REQUIRED', 'OP_FEES_UNKNOWN', 'LIVE_STATE_CHECK_REQUIRED'}
+    if not funded:
+        blockers.update(('DEPLOYMENT_UNVERIFIED', 'CALLER_BALANCE_REQUIRED'))
+    if not approved:
+        blockers.add('CALLER_ALLOWANCE_REQUIRED')
+    require(isinstance(result['blockers'], list) and set(result['blockers']) == blockers,
+            'Base HTTP execution blockers')
+    if simulated:
+        block = q['snapshotRef']['block']
+        sim = result['baseSimulation']
+        # This RPC fixture checks the L2 component only. The VM checks the actual token flows.
+        require(sim['status'] == 'SUCCEEDED' and sim['reason'] is None
+                and sim['blockHash'] == block['hash']
+                and sim['spent'] == q['consumedIn'] and sim['received'] == q['grossBuyAmount']
+                and sim['latest']['isSnapshot'] is True and sim['latest']['hash'] == block['hash']
+                and sim['latest']['number'] == block['number_or_slot']
+                and sim['gasEstimate'] == dict(blockHash=block['hash'], gasUnits=500000,
+                                                baseFeePerGas='3', estimatedBaseFee='1500000'),
+                'Base HTTP simulated settlement, head or gas mismatch')
+    else:
+        require('baseSimulation' not in result, 'Base unexpected simulation claim')
     return dict(result['binding'], transaction=result['transaction'])
 
 
@@ -62,11 +84,14 @@ def archive_job(grid, archive, *, require_http=False):
     for row, (request, q) in zip(grid['rows'], cases, strict=True):
         out = request['kind'] == 'EXACT_OUT'
         if require_http:
-            require('build' in row and 'fundingBuild' in row, 'Base HTTP evidence required')
+            require({'build', 'fundingBuild', 'simulationBuild'} <= row.keys(), 'Base HTTP evidence required')
         bound = http_binding(row, 'build') if 'build' in row else row['bound']
         if 'fundingBuild' in row:
             require('build' in row and http_binding(row, 'fundingBuild') == bound,
                     'Base funding check changed transaction')
+        if 'simulationBuild' in row:
+            require('build' in row and http_binding(row, 'simulationBuild') == bound,
+                    'Base simulation changed transaction')
         dx, dy = q['consumedIn'], q['grossBuyAmount']
         allowance = dict(token=request['sellToken'], owner=request['caller'],
                          spender=bound['executor']['target'], amount=dx)
@@ -105,6 +130,11 @@ def verify(grid, archive, *, require_http=False):
             row.update(http_build_hash=source['build']['buildHash'])
         if 'fundingBuild' in source:
             row.update(mock_funding_build_hash=source['fundingBuild']['buildHash'])
+        if 'simulationBuild' in source:
+            sim = source['simulationBuild']['baseSimulation']
+            require(sim['spent'] == row['spent'] and sim['received'] == row['received'],
+                    'Base mock RPC settlement disagrees with VM')
+            row.update(mock_simulation_build_hash=source['simulationBuild']['buildHash'])
     return dict(result, scope='BASE_ARCHIVED_ATOMIC_SPLIT', block=job['block'], pool_sources=proofs,
                 synthetic_erc20=True, executor_deployed_on_chain=False, production=False,
                 transactions_submitted=False, passed=True)
@@ -112,7 +142,8 @@ def verify(grid, archive, *, require_http=False):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--require-http', action='store_true', help='Require default and mock-funded HTTP builds')
+    parser.add_argument('--require-http', action='store_true',
+                        help='Require default, mock-funded and mock-simulated HTTP builds')
     for name in ('grid', 'archive', 'output'):
         parser.add_argument(name, type=Path)
     args = parser.parse_args()

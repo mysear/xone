@@ -1940,6 +1940,14 @@ Base 63,180,533 复查了 35 份压缩归档与 21 份同存储根 JSON。Uniswa
 
 [统一回归](integration/artifacts/local/execution-round2.4Pqtu7/suite210.log)与[双向 HTTP 回放](integration/artifacts/local/execution-round2.4Pqtu7/final210.log)合计 267 项通过、0 项失败。默认忽略 15 项，其中两项归档网格已显式通过。[常规](integration/artifacts/local/execution-round2.4Pqtu7/final/base-grid-exec.json)与[低预算](integration/artifacts/local/execution-round2.4Pqtu7/final/limited-exec.json)共 8 单，普通和资金检查两次构建的交易一致，原池回放完成 16 次回调、40 次拒绝检查。资金及部署采用本地 RPC 桩，代币和反向费用累计槽沿用第一轮模型。仍需独立仿真、OP 费用及最新状态复核。未签名、未广播。
 
+### 真实兑换第三轮（2026-12-13）
+
+[Base 构建接口](dex-router/crates/quote-api/src/base_v3_execution.rs) 增加独立请求选项 `checkBaseSimulation`。在报价区块确认执行器代码、普通账户、余额和授权后，以原交易调用者及完整调用数据执行 [RPC 仿真](dex-router/crates/execution-preparation/src/evm_rpc.rs)。收付须逐原子符合原计划。余额或授权未覆盖最大输入时跳过执行。查询链头并复核原块，区分链头推进和同高换块。整个流程最多 15 次 RPC，执行调用限制 500 万 Gas。实际交易和 Gas 估算分别检查节点是否拒绝随机区块哈希。
+
+复审发现估算下界漏掉调用数据，旧构建复现后改用已有的逐字节成本计算。四字节非零测试输入拒绝 21000 和 21063，接受 21064。估算不可证时基础费保持未知。初次并发编译期间有一单报价过期，保持时限重新生成后[两档网格和固定块测试](integration/artifacts/local/execution-round3.LIySAt/checked211.log)通过。[常规](integration/artifacts/local/execution-round3.LIySAt/checked/base-grid-exec.json)与[低预算](integration/artifacts/local/execution-round3.LIySAt/checked/limited-exec.json)共 8 单核对三种 HTTP 构建、原池整单收付、16 次回调和 40 次预期拒绝。[变异检查](integration/artifacts/local/execution-round3.LIySAt/mut211.log)覆盖改写收付、区块哈希、链头、估算、状态和原因后重算构建摘要的 56 例，均拒绝。
+
+[最终统一回归](integration/artifacts/local/execution-round3.LIySAt/final211.log) 269 项通过、0 项失败、15 项默认忽略，其中两项已在上述网格显式通过。RPC 响应和资金部署采用本地桩，原池回放沿用第一轮受控代币及费用累计槽模型。仅计算 L2 基础费估算，尚需核实 Base 适用分叉、L1 数据费、运营费、优先费与独立执行结果。未签名、未广播。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

@@ -2420,6 +2420,8 @@ fn shared_dag_evidence(
 struct BuildRequest {
     #[serde(default, rename = "checkBaseFunding")]
     check_base_funding: bool,
+    #[serde(default, rename = "checkBaseSimulation")]
+    check_base_simulation: bool,
     #[serde(default, rename = "checkEvmSimulation")]
     check_evm_simulation: bool,
     #[serde(default, rename = "sharedSuffixCandidateHash")]
@@ -2456,11 +2458,21 @@ async fn build_transaction(
     let explicit_candidate = request.shared_prefix_candidate_hash.is_some()
         || request.shared_suffix_candidate_hash.is_some()
         || request.shared_dag_candidate_hash.is_some();
-    if request.check_base_funding {
-        if explicit_candidate || request.execution_selection_hash.is_some() || request.check_evm_simulation {
+    if request.check_base_funding || request.check_base_simulation {
+        if (request.check_base_funding && request.check_base_simulation)
+            || explicit_candidate
+            || request.execution_selection_hash.is_some()
+            || request.check_evm_simulation
+        {
             return Err(failure(err("INVALID_BUILD_REQUEST")));
         }
-        return base_v3_execution::build(&api, &id, deadline, true).await?
+        let mode = if request.check_base_simulation {
+            base_v3_execution::Mode::Simulation
+        } else {
+            base_v3_execution::Mode::Funding
+        };
+        return base_v3_execution::build(&api, &id, deadline, mode)
+            .await?
             .map(Json)
             .ok_or_else(|| failure(err("EXECUTION_ADAPTER_UNSUPPORTED")));
     }
@@ -2639,7 +2651,9 @@ async fn build_transaction(
         return Ok(Json(response));
     }
     if !shared && !verified_router && !request.check_evm_simulation {
-        if let Some(response) = base_v3_execution::build(&api, &id, deadline, false).await? {
+        if let Some(response) =
+            base_v3_execution::build(&api, &id, deadline, base_v3_execution::Mode::Template).await?
+        {
             return Ok(Json(response));
         }
     }

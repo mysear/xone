@@ -15,10 +15,27 @@ use xone_execution_plan::{
 };
 
 #[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BaseSplitObservation {
     pub allowance: Amount,
     pub balance: Amount,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub simulation: Option<SwapSimulation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gas_estimate: Option<SwapGasEstimate>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest: Option<BaseSplitHead>,
 }
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BaseSplitHead {
+    pub number: u64,
+    pub hash: String,
+    pub is_snapshot: bool,
+}
+
+const BASE_SPLIT_GAS_LIMIT: u64 = 5_000_000;
 
 /// Observe funding at the bound Base block. This does not simulate the swap
 /// or authorize signing, and it never sends the prepared transaction.
@@ -27,6 +44,48 @@ pub async fn observe_base_v3_split(
     genesis_hash: &str,
     snapshot: &SnapshotRef,
     bound: &xone_execution_plan::base_v3_split::BoundSwap,
+    deadline: Instant,
+) -> Result<BaseSplitObservation> {
+    base_split_rpc(url, genesis_hash, snapshot, bound, None, deadline).await
+}
+
+/// Compare the executor's fixed-block return values against the quoted
+/// settlement. A later head does not change the block used for the call.
+pub async fn simulate_base_v3_split(
+    url: &str,
+    genesis_hash: &str,
+    snapshot: &SnapshotRef,
+    bound: &xone_execution_plan::base_v3_split::BoundSwap,
+    quoted_input: &Amount,
+    quoted_output: &Amount,
+    deadline: Instant,
+) -> Result<BaseSplitObservation> {
+    if *quoted_input == Amount::zero()
+        || *quoted_output == Amount::zero()
+        || *quoted_input > bound.max_input
+        || *quoted_output < bound.min_output
+        || (!bound.exact_out && *quoted_input != bound.max_input)
+        || (bound.exact_out && *quoted_output != bound.min_output)
+    {
+        return Err(err("BASE_V3_SPLIT_SIMULATION_AMOUNT_MISMATCH"));
+    }
+    base_split_rpc(
+        url,
+        genesis_hash,
+        snapshot,
+        bound,
+        Some((quoted_input, quoted_output)),
+        deadline,
+    )
+    .await
+}
+
+async fn base_split_rpc(
+    url: &str,
+    genesis_hash: &str,
+    snapshot: &SnapshotRef,
+    bound: &xone_execution_plan::base_v3_split::BoundSwap,
+    quote: Option<(&Amount, &Amount)>,
     deadline: Instant,
 ) -> Result<BaseSplitObservation> {
     let tx = &bound.transaction;
@@ -67,7 +126,7 @@ pub async fn observe_base_v3_split(
     let mut rpc = Rpc {
         client,
         url: url.into(),
-        max_calls: 10,
+        max_calls: if quote.is_some() { 15 } else { 10 },
         bytes_left: 1024 * 1024,
         anchor: json!({"blockHash": snapshot.block.hash, "requireCanonical": true}),
         caller: tx.from.clone(),
@@ -77,7 +136,8 @@ pub async fn observe_base_v3_split(
     if deadline <= now {
         return Err(err("EVM_RPC_TIMEOUT"));
     }
-    tokio::time::timeout_at(deadline.min(now + Duration::from_secs(5)).into(), async {
+    let rpc_deadline = deadline.min(now + Duration::from_secs(5));
+    tokio::time::timeout_at(rpc_deadline.into(), async {
         if uint64(&rpc.call("eth_chainId", json!([])).await?)? != 8453 {
             return Err(err("EVM_RPC_WRONG_CHAIN"));
         }
@@ -98,11 +158,7 @@ pub async fn observe_base_v3_split(
                 json!([{"from":tx.from,"to":auth.token,"data":allowance_data}, control]),
             ),
         ] {
-            match rpc.exchange(method, params).await? {
-                Err(RpcFailure::UnknownBlock) => {}
-                Err(RpcFailure::Other) => return Err(err("EVM_RPC_METHOD_FAILED")),
-                Ok(_) => return Err(err("EVM_RPC_HASH_SELECTOR_IGNORED")),
-            }
+            rpc.require_unknown_block(method, params).await?;
         }
         rpc.code(&tx.to, &bound.executor.code_sha256, false).await?;
         rpc.code(&tx.from, "", true).await?;
@@ -114,16 +170,101 @@ pub async fn observe_base_v3_split(
             &rpc.contract(&auth.token, &format!("0x70a08231{caller}")).await?,
             Some(32),
         )?)?;
+        let mut observation = BaseSplitObservation {
+            allowance,
+            balance,
+            simulation: None,
+            gas_estimate: None,
+            latest: None,
+        };
+        if let Some((quoted_input, quoted_output)) = quote {
+            if observation.allowance >= bound.max_input && observation.balance >= bound.max_input {
+                let call = json!({
+                    "from": tx.from, "to": tx.to, "data": tx.data, "value": "0x0",
+                    "gas": format!("0x{BASE_SPLIT_GAS_LIMIT:x}"),
+                });
+                rpc.require_unknown_block("eth_call", json!([call, control])).await?;
+                let result = rpc.call("eth_call", json!([call, rpc.anchor])).await?;
+                let output = data(&result, Some(64))?;
+                let spent = Amount::from_be_bytes(&output[..32])?;
+                let received = Amount::from_be_bytes(&output[32..])?;
+                if &spent != quoted_input || &received != quoted_output {
+                    return Err(err("BASE_V3_SPLIT_SIMULATION_AMOUNT_MISMATCH"));
+                }
+                observation.simulation = Some(SwapSimulation { spent, received });
+                let remaining = rpc_deadline.saturating_duration_since(Instant::now());
+                observation.gas_estimate = tokio::time::timeout(
+                    (remaining / 2).min(Duration::from_secs(1)),
+                    base_split_gas_estimate(&mut rpc, &call, &header, snapshot, &control),
+                )
+                .await
+                .ok()
+                .flatten();
+            }
+            observation.latest = Some(base_split_head(&mut rpc, &header, snapshot).await?);
+        }
         let after = rpc.header(snapshot).await?;
         if after["stateRoot"] != header["stateRoot"]
             || after["baseFeePerGas"] != header["baseFeePerGas"]
+            || (quote.is_some() && after["gasLimit"] != header["gasLimit"])
         {
             return Err(err("EVM_RPC_BLOCK_CHANGED"));
         }
-        Ok(BaseSplitObservation { allowance, balance })
+        Ok(observation)
     })
     .await
     .map_err(|_| err("EVM_RPC_TIMEOUT"))?
+}
+
+async fn base_split_head(
+    rpc: &mut Rpc,
+    header: &Value,
+    snapshot: &SnapshotRef,
+) -> Result<BaseSplitHead> {
+    let latest = rpc.call("eth_getBlockByNumber", json!(["latest", false])).await?;
+    let number = uint64(&latest["number"])?;
+    let hash = latest["hash"]
+        .as_str()
+        .filter(|h| h.strip_prefix("0x").is_some_and(digest))
+        .ok_or_else(|| err("EVM_RPC_BLOCK_CHANGED"))?;
+    let is_snapshot = number == snapshot.block.number_or_slot;
+    if number < snapshot.block.number_or_slot
+        || is_snapshot != (hash == snapshot.block.hash)
+        || (is_snapshot && ["stateRoot", "parentHash", "timestamp", "baseFeePerGas", "gasLimit"]
+            .iter()
+            .any(|key| latest[*key] != header[*key]))
+        || (number.checked_sub(1) == Some(snapshot.block.number_or_slot)
+            && latest["parentHash"] != snapshot.block.hash)
+    {
+        return Err(err("EVM_RPC_BLOCK_CHANGED"));
+    }
+    Ok(BaseSplitHead { number, hash: hash.to_owned(), is_snapshot })
+}
+
+// Only the L2 base-fee component. No priority fee, L1 data fee or operator fee.
+async fn base_split_gas_estimate(
+    rpc: &mut Rpc,
+    call: &Value,
+    header: &Value,
+    snapshot: &SnapshotRef,
+    control: &Value,
+) -> Option<SwapGasEstimate> {
+    let limit = uint64(&header["gasLimit"]).ok()?.min(BASE_SPLIT_GAS_LIMIT);
+    let minimum = evm::intrinsic_gas_lower_bound(call["data"].as_str()?).ok()?;
+    let base_fee_per_gas = quantity(&header["baseFeePerGas"]).ok()?;
+    let estimate = rpc.call("eth_estimateGas", json!([call, rpc.anchor])).await.ok()?;
+    let gas_units = uint64(&estimate).ok()?;
+    if !(minimum..=limit).contains(&gas_units) {
+        return None;
+    }
+    rpc.require_unknown_block("eth_estimateGas", json!([call, control])).await.ok()?;
+    let estimated_base_fee = Amount::checked(&base_fee_per_gas.0 * gas_units).ok()?;
+    Some(SwapGasEstimate {
+        block_hash: snapshot.block.hash.clone(),
+        gas_units,
+        base_fee_per_gas,
+        estimated_base_fee,
+    })
 }
 
 #[derive(Debug, Serialize)]
@@ -136,19 +277,22 @@ pub struct TridentObservation {
 }
 
 #[derive(Debug, Serialize)]
-pub struct TridentSimulation {
+pub struct SwapSimulation {
     pub spent: Amount,
     pub received: Amount,
 }
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct TridentGasEstimate {
+pub struct SwapGasEstimate {
     pub block_hash: String,
     pub gas_units: u64,
     pub base_fee_per_gas: Amount,
     pub estimated_base_fee: Amount,
 }
+
+pub use SwapGasEstimate as TridentGasEstimate;
+pub use SwapSimulation as TridentSimulation;
 
 pub async fn verify_trident_executor(
     url: &str,
@@ -705,6 +849,14 @@ struct Rpc {
     observations: Vec<RpcObservation>,
 }
 impl Rpc {
+    async fn require_unknown_block(&mut self, method: &str, params: Value) -> Result<()> {
+        match self.exchange(method, params).await? {
+            Err(RpcFailure::UnknownBlock) => Ok(()),
+            Err(RpcFailure::Other) => Err(err("EVM_RPC_METHOD_FAILED")),
+            Ok(_) => Err(err("EVM_RPC_HASH_SELECTOR_IGNORED")),
+        }
+    }
+
     async fn exchange(
         &mut self,
         method: &str,

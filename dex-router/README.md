@@ -164,6 +164,10 @@ Base 的 `aerodrome-slipstream-context` 池可与表中的 Base 池组合。动�
 
 单独提交 `{"checkBaseFunding":true}` 时，Base 必须配置唯一 RPC。服务按报价区块核对执行器代码、调用者账户类型、输入代币余额和授权。检查结果仅代表该节点在固定块的观察。即使余额和授权都充足，仍需独立执行验证、OP 费用估算和最新状态复核，`ready` 仍为 `false`。[本地整单回放](../integration/README.md#base-双池整单执行回放) 使用受控代币，不证明主网部署。
 
+单独提交 `{"checkBaseSimulation":true}` 会先完成上述资金检查。余额和授权覆盖最大输入时，服务用原调用者和交易数据在报价区块调用执行器，逐项核对返回的输入和输出。资金不足时 `baseSimulation.status` 为 `SKIPPED`。执行成功时可从 `spent` 和 `received` 读取原子量。该节点返回的执行器收付值仍需独立核账。
+
+`baseSimulation.latest.isSnapshot` 只说明查询链头时它是否仍是报价区块。链头推进后，结果仍对应原报价区块。`baseSimulation.gasEstimate` 为空表示缺少可校验的固定块估计。有值时 `estimatedBaseFee` 按估算的 Gas 量乘以该块的基础费计算，不含优先费、L1 数据费和运营费。仿真成功也不会开放签名或广播。
+
 BSC 上的 LM 池也可与普通 Pancake V3 组成同工厂多跳或拆单。组合报价校验池的部署、快照时间和 MasterChef 公共参数，按池维护奖励与迁移状态。仅使用 V3 的 LM 组合在 `quality.pathPolicy` 中标为 `SIMPLE_PATH_SINGLE_FACTORY_EXTERNAL_CALLBACK_FUNDING` 或 `ORDERED_SINGLE_FACTORY_EXTERNAL_CALLBACK_FUNDING`。独立 LM 单池报价沿用原有策略。
 
 各工厂分别按链和协议校验。同工厂路线的 `factory` 为对应工厂地址，跨工厂路线的 `factory` 为空。多条路线共享池时，必须按返回顺序使用更新后的池状态。未涉及 Slipstream 的 V2/V3 混合组合在 `quality.pathPolicy` 中为各参与协议标记相同的范围，单路为 `MIXED_PAIR_V3_SINGLE_ROUTE_EXTERNAL_CALLBACK_FUNDING`，拆单为 `MIXED_PAIR_V3_ORDERED_ROUTES_EXTERNAL_CALLBACK_FUNDING`。此类报价假设 V3 回调由外部提供资金，未接入下文的 `mixed_executor`。请勿据此推断交易已可签名或广播。
