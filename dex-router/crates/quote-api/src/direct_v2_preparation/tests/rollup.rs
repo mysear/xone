@@ -115,7 +115,7 @@ fn check_reserve(response: &Value) {
 async fn both_rollups_bind_fee_calls_to_the_complete_type_two_envelope() {
     for (chain, chain_id) in [("evm:8453", 8453), ("evm:10", 10)] {
         let (api, node, server) = rollup_node::start(chain).await;
-        options(&api, &api.config.token, true).await;
+        let catalog = options(&api, &api.config.token, true).await;
         node.lock().unwrap().native = TOTAL;
         for (sell, buy) in [(A, B), (B, A)] {
             for exact_out in [false, true] {
@@ -152,6 +152,13 @@ async fn both_rollups_bind_fee_calls_to_the_complete_type_two_envelope() {
                 assert_eq!(ready["transaction"]["data"], data);
                 assert_eq!(ready["unsignedTransaction"], wire);
                 assert_eq!(ready["component"]["unsigned_transaction"], wire);
+                if std::env::var_os("XONE_DIRECT_V2_FIXTURE_DIR").is_some() {
+                    node.lock().unwrap().allowance = spend - 1;
+                    let (status, blocked) = prepare(&api, id, true, &budget(TOTAL)).await;
+                    assert_eq!(status, StatusCode::OK);
+                    assert_eq!(blocked["blockers"], json!(["EVM_APPROVAL_REQUIRED"]));
+                    export_frontend(&catalog, &q, &budget(TOTAL), &ready, &blocked);
+                }
                 let mut n = node.lock().unwrap();
                 assert_eq!(n.swaps.len(), 1);
                 assert_eq!(n.swaps.pop().unwrap()["data"], data);

@@ -2629,6 +2629,13 @@ DirectV2Swap 按卖出代币地址和运行码摘要配置最大授权规则。�
 - [接口复验](integration/artifacts/local/execution-round100.mkuqwb/g100unit.log)覆盖 Base 和 Optimism 双方向 ExactIn、ExactOut 共 8 组，独立编码未签名 Type 2 交易和三次费用调用，核对预留与准备摘要。两链各验证预算不足、原生余额不足、授权不足、预言机代码变化、L1 上界异常和池费率变化。相关单测 10 项通过、1 项忽略，[原接口集成](integration/artifacts/local/execution-round100.mkuqwb/f100integration.log) 6 项通过，Router 构建通过。
 - 本机 HTTP 测试读取归档工厂与实现运行码，区块、余额、预言机费率和调用结果为受控输入。未向公网广播，实际收录和扣费仍待验。
 
+### 真实兑换第一百零一轮（2026-12-14）
+
+[前端交易准备](frontend/README.md#directv2-单池预检与下载)接入 DirectV2。管理员可从三链单池报价查看预留费用、成交金额、未用预算和授权，下载前再次校验执行器、收款人、签名载荷及准备摘要。同池同时支持两种执行器时默认保留原路由。DirectV2 本轮只提供预检和下载。
+
+- Rust 接口 6 项通过，导出 10 组就绪与阻断样本。[前端测试](integration/artifacts/local/execution-round101.Q0DRK4/g101web.log) 170 项通过，无跳过。[Chrome 验收](integration/artifacts/local/execution-round101.Q0DRK4/g101browser.log)覆盖三链及双入口共 4 个场景，验证下载内容、改费失效、授权不足与过期阻断。[原路由回归](integration/artifacts/local/execution-round101.Q0DRK4/g101legacy/report.json) 28 项通过。
+- 浏览器使用本机接口样本，预言机读数由模拟节点提供。未连接真实钱包、签名或广播，公网实际执行及结算仍待验收。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

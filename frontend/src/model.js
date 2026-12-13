@@ -1634,6 +1634,125 @@ export async function evmRouterBindingMatches(binding,q,fields,chain) {
   return Boolean(await checkedRouter(binding,q,fields,chain));
 }
 
+const directV2Profiles = new Map([
+  ['evm:56','pancake-v2'], ['evm:8453','aerodrome-v2-volatile'], ['evm:10','velodrome-v2-volatile']
+]);
+const runtimeDigest = value => digestHex(value) && value!=='0'.repeat(64);
+
+// Keep this capability separate from Router02 and its simulation/signing paths.
+export function directV2PreparationPool(q,chain) {
+  if (!q?.quoteId || q.estimateOnly || q.executionSelectionHash!=null || q.quality?.orderedExecutionAvailable===false ||
+      !directV2Profiles.has(q.chainKey) || chain?.chainKey!==q.chainKey || chain.viewId!==q.quoteViewId ||
+      !Array.isArray(chain.pools) || !Array.isArray(q.routes) || q.routes.length!==1) return null;
+  const route=q.routes[0], path=q.kind==='EXACT_IN'?route?.path:route;
+  if (!['EXACT_IN','EXACT_OUT'].includes(q.kind) || !Array.isArray(path?.edges) || path.edges.length!==1) return null;
+  const edge=path.edges[0], b=q.executionBinding;
+  if (!b || edge?.protocol!==directV2Profiles.get(q.chainKey) || typeof edge.zero_for_one!=='boolean') return null;
+  const matches=chain.pools.filter(p=>p?.poolId===edge.pool_id);
+  if (matches.length!==1) return null;
+  const pool=matches[0], e=pool.execution, meta=e?.directV2Router, executor=meta?.executor;
+  if (pool.available!==true || pool.protocol!==edge.protocol || e?.directV2Preparation!==true ||
+      e.directV2PreparationEndpoint!=='/v1/quotes/{id}/prepare-direct-v2' || executor?.chain_key!==q.chainKey ||
+      ![pool.poolId,pool.token0,pool.token1,executor.target,b.caller,b.recipient].every(evmAddress) ||
+      new Set([pool.poolId,pool.token0,pool.token1,executor.target]).size!==4 ||
+      [b.caller,b.recipient].some(a=>[pool.poolId,pool.token0,pool.token1,executor.target].includes(a)) ||
+      ![meta.poolStateHash,meta.poolCodeSha256,meta.factoryCodeSha256,executor.code_sha256].every(runtimeDigest)) return null;
+  if (q.chainKey==='evm:56') {
+    if (meta.opOracleCodeSha256!==null ||
+        meta.poolCodeSha256!=='ab89a0244c7e5a86aa8e1673b4c5b825db93bc406c7934e923ebb0a7c4548ac7' ||
+        meta.factoryCodeSha256!=='74aa65f879c1865d63680e869d990a43a151431b52836929dd0d166e4f056f7f') return null;
+  } else if (!runtimeDigest(meta.opOracleCodeSha256)) return null;
+  const tokens=edge.zero_for_one?[pool.token0,pool.token1]:[pool.token1,pool.token0];
+  if (!Array.isArray(path.tokens) || path.tokens.length!==2 || !tokens.every((t,i)=>t===path.tokens[i] &&
+      runtimeDigest(meta.tokenCodeSha256?.[t]) && ['DECREMENT','PRESERVE_MAX'].includes(meta.allowanceModes?.[t])) ||
+      b.sellToken!==tokens[0] || b.buyToken!==tokens[1] || edge.to!==tokens[1] ||
+      (edge.from_token!=null && edge.from_token!==tokens[0])) return null;
+  return pool;
+}
+
+async function directV2Funding(p,fees,transaction,snapshotHash,meta,sellToken,spend) {
+  const f=p.fundingObservation, nonce=f?.pending_nonce;
+  if (!isAmount(nonce) || BigInt(nonce)>=maxU64) return null;
+  const {native_balance,token_balance,allowance,base_fee_per_gas}=f;
+  const {gas_limit,max_fee_per_gas,max_priority_fee_per_gas,max_network_fee}=fees;
+  const {chain_key,from,to,data,value}=transaction;
+  if (![native_balance,token_balance,allowance,base_fee_per_gas,gas_limit,max_fee_per_gas,
+      max_priority_fee_per_gas,max_network_fee].every(isAmount) ||
+      !sameJson(f,{snapshot_hash:snapshotHash,caller:from,sell_token:sellToken,spender:to,
+        pending_nonce:nonce,native_balance,token_balance,allowance,base_fee_per_gas})) return null;
+  const intrinsic=intrinsicGas(data), chain_id=chain_key.slice(4);
+  const feeContext={chain_id,nonce,gas_limit,max_fee_per_gas,max_priority_fee_per_gas,max_network_fee};
+  let reserve=BigInt(gas_limit)*BigInt(max_fee_per_gas);
+  if (BigInt(gas_limit)<intrinsic || BigInt(gas_limit)>15000000n || reserve>BigInt(max_network_fee) ||
+      BigInt(max_fee_per_gas)<BigInt(max_priority_fee_per_gas) || BigInt(max_fee_per_gas)<BigInt(base_fee_per_gas)) return null;
+  const blockers=[];
+  if (BigInt(native_balance)<reserve) blockers.push('INSUFFICIENT_EVM_FEE_BALANCE');
+  if (BigInt(token_balance)<BigInt(spend)) blockers.push('INSUFFICIENT_EVM_TOKEN_BALANCE');
+  const sufficient=BigInt(allowance)>=BigInt(spend);
+  if (!sufficient) blockers.push('EVM_APPROVAL_REQUIRED');
+  // The node only consults the OP oracle after the initial funding checks.
+  let opFees=null;
+  if (chain_key!=='evm:56' && !blockers.length) {
+    const {l1_data_fee,l1_fee_upper_bound,operator_fee}=p.opFees??{};
+    if (![l1_data_fee,l1_fee_upper_bound,operator_fee].every(isAmount) ||
+        BigInt(l1_data_fee)>BigInt(l1_fee_upper_bound)) return null;
+    const execution_reserve=String(reserve);
+    reserve+=BigInt(l1_fee_upper_bound)+BigInt(operator_fee);
+    if (reserve>BigInt(max_network_fee)) return null;
+    if (BigInt(native_balance)<reserve) blockers.push('INSUFFICIENT_EVM_FEE_BALANCE');
+    opFees={execution_reserve,l1_data_fee,l1_fee_upper_bound,operator_fee,total_reserve:String(reserve),
+      oracle_code_sha256:meta.opOracleCodeSha256,fee_context_hash:await executionDigest(feeContext)};
+  }
+  const ready=!blockers.length;
+  const tx=ready?{chain_id,nonce,gas_limit,max_fee_per_gas,max_priority_fee_per_gas,from,to,data,value}:null;
+  const rpc=ready?{type:'0x2',chainId:evmQuantity(chain_id),nonce:evmQuantity(nonce),gas:evmQuantity(gas_limit),
+    maxFeePerGas:evmQuantity(max_fee_per_gas),maxPriorityFeePerGas:evmQuantity(max_priority_fee_per_gas),
+    from,to,value:'0x0',data,accessList:[]}:null;
+  return {sufficient,ready,blockers,maxNetworkFee:String(reserve),feeContext,opFees,tx,rpc,
+    wire:ready?unsignedEvmWire(tx):null,intrinsic};
+}
+
+export async function directV2PreparationMatches(p,q,fields,chain,fees) {
+  const pool=directV2PreparationPool(q,chain), expires=q?.validity?.expiresAtMs;
+  if (!pool || !p || !fields || !fees || !Number.isSafeInteger(expires) || Date.now()>=expires ||
+      !sameJson(chain.snapshotRef,q.snapshotRef) || !await executionBindingMatches(fields,q,chain)) return false;
+  const route=q.routes[0], exactOut=q.kind==='EXACT_OUT', spend=q.consumedIn, receive=q.grossBuyAmount;
+  const budget=exactOut?q.inputBudget:q.sellAmount, limit=exactOut?q.maxSellAmount:q.sellAmount;
+  const unused=String(BigInt(budget)-BigInt(spend));
+  if (q.refund!=='0' || spend==='0' || receive==='0' || route.amount_in!==spend || route.amount_out!==receive ||
+      (exactOut && (receive!==q.buyAmount || q.unusedInputBudget!==unused || !sameJson(route.amounts,[spend,receive])))) return false;
+  const meta=pool.execution.directV2Router, executor=meta.executor;
+  const {caller,recipient,sellToken,buyToken}=fields;
+  // The plan expires exclusively; the contract accepts the deadline second inclusively.
+  const words=[pool.poolId,sellToken,buyToken,recipient,spend,receive,Math.floor((expires-1)/1000)];
+  const transaction={chain_key:q.chainKey,from:caller,to:executor.target,value:'0',data:'0x8fa8cf48'+words.map(abiWord).join('')};
+  const bound={transaction,executor,pool_id:pool.poolId,pool_state_hash:meta.poolStateHash,
+    plan_hash:q.planHash,amount_in:spend,amount_out:receive,binding_hash:''};
+  const bindingHash=await executionDigest(['direct-v2/1',bound]), snapshotHash=await executionDigest(q.snapshotRef);
+  const funding=await directV2Funding(p,fees,transaction,snapshotHash,meta,sellToken,spend);
+  if (!funding) return false;
+  const {sufficient,ready,blockers,maxNetworkFee,feeContext,opFees,tx,rpc,wire,intrinsic}=funding;
+  const allowancePolicy={token:sellToken,code_sha256:meta.tokenCodeSha256[sellToken],mode:meta.allowanceModes[sellToken]};
+  const callerApproval={status:sufficient?'SUFFICIENT':'APPROVAL_REQUIRED',scope:'CALLER_ERC20_ALLOWANCE_FOR_QUOTED_INPUT',
+    bindingHash,token:sellToken,owner:caller,spender:executor.target,requiredInput:spend,
+    observedAllowance:p.fundingObservation.allowance,authority:'CONFIGURED_RPC_OBSERVATION',additionalApprovalNative:sufficient?'0':null};
+  const component={schema_version:1,plan_hash:q.planHash,binding_hash:bindingHash,snapshot_hash:snapshotHash,
+    funding_observation_hash:await executionDigest(p.fundingObservation),ready,blockers,required_input:spend,
+    max_network_fee:maxNetworkFee,intrinsic_gas_lower_bound:String(intrinsic),transaction:tx,rpc_transaction:rpc,
+    unsigned_transaction:wire,required_signers:[caller],signed:false,submitted:false,independent_production_verification:false,
+    allowance_policy:allowancePolicy,...(opFees?{op_fees:opFees}:{})};
+  component.preparation_hash=await executionDigest(component);
+  const expected={schemaVersion:1,quoteId:q.quoteId,quoteKind:q.kind,quoteViewId:q.quoteViewId,snapshotRef:q.snapshotRef,
+    planHash:q.planHash,executionBindingHash:q.executionBindingHash,costsHash:q.executionBinding.costsHash,
+    executionAdapterVersion:'direct-v2/1',bindingHash,poolId:pool.poolId,poolStateHash:meta.poolStateHash,
+    caller,recipient,executor,deadlineMs:expires,requiredInput:spend,inputLimit:limit,inputBudget:budget,
+    unusedInputBudget:unused,grossBuyAmount:receive,callerApproval,allowancePolicy,ready,blockers,requiredSigners:[caller],
+    transaction:rpc,unsignedTransaction:wire,fundingObservation:p.fundingObservation,feeContext,maxNetworkFee,opFees,component,
+    signed:false,submitted:false,independentExecutionVerified:false,chainFeesComplete:false,productionReady:false};
+  const preparationHash=await executionDigest(expected);
+  return Date.now()<expires && sameJson(p,{...expected,preparationHash});
+}
+
 export async function evmPreparationMatches(p,q,fields,chain,fees) {
   const router=await checkedRouter(p?.binding,q,fields,chain);
   if (!router || p.bindingHash!==p.binding.binding_hash) return false;

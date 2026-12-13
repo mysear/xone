@@ -100,6 +100,25 @@ api:
 
 ## 执行准备
 
+### DirectV2 单池预检与下载
+
+管理员可在已配置的 BSC Pancake V2、Base Aerodrome V2 和 Optimism Velodrome V2 波动池上准备交易。先确认 [Router 的执行器和代币配置](../dex-router/crates/execution-preparation/README.md#prepare-a-directv2swap-transaction)，再填写付款人、收款人、兑换量和费用上限。页面使用当前报价请求 `POST /v1/quotes/{id}/prepare-direct-v2`。
+
+同一池同时支持原路由器与 DirectV2 时，默认使用原路由器。勾选「使用 DirectV2 单池执行器」后重新准备交易。仅支持 DirectV2 的池无需勾选。变更费用、账户或执行器后，需重新准备。
+
+ExactOut 的实际支出决定所需余额和授权。未用预算留在付款人账户。Base 和 Optimism 的费用预留包含执行费上限、L1 数据费上限和运营商费用，L1 估算值不再重复计入。页面复算预留总额，预言机读数来自节点。下载前核对收款人、执行器、授权对象和金额。下载的 JSON 是待签名交易，页面不会通过此流程请求签名或广播。固定块预检不能证明交易最终成交。
+
+从仓库根目录复验前端与 Rust 接口的一致性。需要本机 Chrome 和 Playwright；如果 Playwright 未安装在默认模块路径，请设置 `PLAYWRIGHT_MODULE` 指向模块目录。
+
+```sh
+export XONE_DIRECT_V2_FIXTURE_DIR="$(mktemp -d "$PWD/integration/artifacts/local/direct-v2-ui.XXXXXX")"
+(cd dex-router && RUST_MIN_STACK=16777216 cargo test --locked -p xone-quote-api --lib direct_v2_preparation) &&
+node --test frontend/test/direct-v2-preparation.test.js &&
+node frontend/test/direct-v2-preparation-browser.mjs
+```
+
+### Meteora 交易准备
+
 当前 `/v1/quotes/{quoteId}/prepare` 支持已验证的 Meteora 单池 ExactIn/ExactOut 模板。Router 对自身配置的链 RPC 发出只读请求，检查：
 
 - genesis、finalized 账户批次、minContextSlot、Clock、program/code 版本；

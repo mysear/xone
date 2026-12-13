@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>XONE Quote Playground</title>
-  <link rel="stylesheet" href="src/styles.css?v=v3-local-template" />
+  <link rel="stylesheet" href="src/styles.css?v=direct-v2-preflight" />
 </head>
 <body>
   <main class="shell">
@@ -46,6 +46,7 @@
           <option value="VERIFIED">VERIFIED · 要求独立验证，不可用时拒绝报价</option>
         </select></label>
         <label class="auto-refresh v3-template" hidden><input id="v3LocalTemplate" type="checkbox" /> 本地模拟并构建 Uniswap V3 交易模板（使用服务端模拟费率，可选钱包签名，不广播）</label>
+        <label class="auto-refresh v3-template" hidden><input id="directV2Choice" type="checkbox" /> 使用 DirectV2 单池执行器（仅准备和下载）。不选时使用原路由器。</label>
         <fieldset id="evmFeeOptions" hidden><legend>EVM交易费用上限</legend><label>Gas上限<input id="evmGasLimit" value="500000" inputmode="numeric" /></label><label>最高Gas单价（wei）<input id="evmMaxFee" value="3000000000" inputmode="numeric" /></label><label>优先费上限（wei）<input id="evmPriorityFee" value="1000000000" inputmode="numeric" /></label><label>最高网络费预算（wei）<input id="evmFeeBudget" value="1500000000000000" inputmode="numeric" /></label></fieldset><label>输入账户（可选：Token 默认 ATA，原生 SOL 默认用户）<input id="sourceAccount" autocomplete="off" /></label><label>输出账户（可选：Token 默认 ATA，原生 SOL 默认用户）<input id="destinationAccount" autocomplete="off" /></label><label class="auto-refresh"><input id="createDestinationAta" type="checkbox" /> 缺失收款 ATA 时加入创建指令（按 Token 扩展计租金）</label><label class="auto-refresh"><input id="wrapSourceSol" type="checkbox" /> 输入为 WSOL 时用 SOL 补足余额</label><label class="auto-refresh"><input id="refundWrappedSource" type="checkbox" /> 用独立临时WSOL输入账户，兑换后收回余量和租金</label><label class="auto-refresh"><input id="unwrapDestinationSol" type="checkbox" /> 将本次收到的WSOL解包为SOL（调用方即收款方）</label><label class="auto-refresh"><input id="simulatePreparation" type="checkbox" /> 只读模拟并核对实际到账</label>
         <div id="router02WalletReview" hidden>
           <p class="details">向钱包节点发送付款人、收款人和完整 Router02 交易数据，检查余额、授权与费用并模拟兑换。不连接账户、不签名、不广播。</p>
@@ -298,6 +299,6 @@
       <div id="poolTable" class="pool-table"></div>
     </section>
   </main>
-  <script src="src/app.js?v=router02-witness" type="module"></script>
+  <script src="src/app.js?v=direct-v2-preflight" type="module"></script>
 </body>
 </html>

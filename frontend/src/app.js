@@ -1,5 +1,5 @@
 import {createWalletRegistry,connectWallet,signPreparedTransaction} from './wallet.js';
-import {pancakeTrackedPageMatches, pancakeReceiptRequest, pancakeReceiptText, pancakeRegistration, pancakeRegisteredPoolsMatch, evmRegistrationRecord, observationMatches, evmRegistrationFees, evmRegistrationRequest, evmRegistrationPreview, evmRegistrationRequestSigned, evmRegistrationResult, evmTrackedPageMatches, evmReceiptText, evmReceiptStates, receiptStates as states, trackedPageMatches, trackedReceiptMatches, executionBindingMatches, executionBindingRows, headPolicy, encodeQuoteRequest, parseQuoteResponse, quoteFreshnessMatches, quoteFreshnessRows, quoteRequest, quoteStateMessage, quoteBudgetText, retryAfterSeconds, quoteVerificationMatches, quoteFeesMatch, quoteFeeRows, sharedSingleRouteRows, orderedSingleRouteRows, solanaSingleRouteRows, quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, v3BuildAvailable, v3BuildMatches, tridentBuildAvailable, tridentBuildMatches, singleBuildAvailable, singleBuildMatches, encodeTransactionTemplate, estimateCandidatePools, poolQuoteModes, poolCombinationText, poolSnapshotPath, poolSnapshotMatches, snapshotView, snapshotHistoryGaps, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, solanaPreparationMatches, solanaPriorityText, solanaAtomicPreparationAvailable, solanaAtomicPreparationMatches, solanaAtomicSimulationAvailable, preparedReviewMatches, preparedSignatureRequest, preparedSignatureMatches, evmPreparationPools, evmPreparationMatches, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, router02FailureText, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=v3-receipt';
+import {pancakeTrackedPageMatches, pancakeReceiptRequest, pancakeReceiptText, pancakeRegistration, pancakeRegisteredPoolsMatch, evmRegistrationRecord, observationMatches, evmRegistrationFees, evmRegistrationRequest, evmRegistrationPreview, evmRegistrationRequestSigned, evmRegistrationResult, evmTrackedPageMatches, evmReceiptText, evmReceiptStates, receiptStates as states, trackedPageMatches, trackedReceiptMatches, executionBindingMatches, executionBindingRows, headPolicy, encodeQuoteRequest, parseQuoteResponse, quoteFreshnessMatches, quoteFreshnessRows, quoteRequest, quoteStateMessage, quoteBudgetText, retryAfterSeconds, quoteVerificationMatches, quoteFeesMatch, quoteFeeRows, sharedSingleRouteRows, orderedSingleRouteRows, solanaSingleRouteRows, quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, v3BuildAvailable, v3BuildMatches, tridentBuildAvailable, tridentBuildMatches, singleBuildAvailable, singleBuildMatches, encodeTransactionTemplate, estimateCandidatePools, poolQuoteModes, poolCombinationText, poolSnapshotPath, poolSnapshotMatches, snapshotView, snapshotHistoryGaps, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, solanaPreparationMatches, solanaPriorityText, solanaAtomicPreparationAvailable, solanaAtomicPreparationMatches, solanaAtomicSimulationAvailable, preparedReviewMatches, preparedSignatureRequest, preparedSignatureMatches, directV2PreparationPool, directV2PreparationMatches, evmPreparationPools, evmPreparationMatches, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, router02FailureText, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=direct-v2-preflight';
 const $ = id => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 const state = {metadata:{chains:[]}, optionsSeq:0, quoteSeq:0, prepareSeq:0, estimating:false, estimate:null, quote:null, preparation:null, transactionTemplate:null, independent:null, independentAbort:null, timer:null, debounce:null, optionsAbort:null, quoteAbort:null, prepareAbort:null};
@@ -58,6 +58,7 @@ function resetPreparation(message='') {
   state.prepareAbort?.abort();
   state.independentAbort?.abort();
   state.preparation=null;
+  state.directV2=null;
   state.transactionTemplate=null;
   $('downloadButton').textContent='下载待签名交易';
   state.independent=null;
@@ -228,7 +229,15 @@ function renderPools() {
     const combination = poolCombinationText(pool, c.chainKey);
     return esc(poolQuoteModes(pool)) + (combination ? `<br><small>${esc(combination)}</small>` : '');
   };
-  $('poolTable').innerHTML=pools.length?`<table><thead><tr><th>协议</th><th>池快照</th><th>Adapter</th><th>协议视图 / 能力</th><th>Token0</th><th>Token1</th><th>报价模式</th><th>状态</th><th>Pool</th></tr></thead><tbody>${pools.map(p=>`<tr><td>${esc(p.protocol)}</td><td>${snapshotButton(p)}</td><td>${esc(p.adapterVersion)}</td><td>${esc(p.protocolViewId||'—')}<br>${esc(p.capabilities?.modelVersion||'—')}<br>${esc((p.execution?.preparation||p.execution?.evmPreparation)?'可准备待签名交易':p.execution?.v3LocalBuild?'可本地模拟 V3 交易模板':p.capabilities?.executionBlocker||'执行未接入')}</td><td>${esc(p.token0)}</td><td>${esc(p.token1)}</td><td>${modesCell(p)}</td><td>${esc(p.available?'可用':p.unavailableReason||'不可用')}</td><td>${esc(p.poolId)}</td></tr>`).join('')}</tbody></table>`:'<p class="muted">当前链没有已发布池。</p>';
+  const executionLabel = pool => {
+    const e=pool.execution;
+    if (pool.available && e?.directV2Preparation===true) {
+      return e.evmPreparation?'可准备待签名交易（原路由器或 DirectV2）':'可准备待签名交易（DirectV2 单池）';
+    }
+    if (e?.preparation || e?.evmPreparation) return '可准备待签名交易';
+    return e?.v3LocalBuild?'可本地模拟 V3 交易模板':pool.capabilities?.executionBlocker||'执行未接入';
+  };
+  $('poolTable').innerHTML=pools.length?`<table><thead><tr><th>协议</th><th>池快照</th><th>Adapter</th><th>协议视图 / 能力</th><th>Token0</th><th>Token1</th><th>报价模式</th><th>状态</th><th>Pool</th></tr></thead><tbody>${pools.map(p=>`<tr><td>${esc(p.protocol)}</td><td>${snapshotButton(p)}</td><td>${esc(p.adapterVersion)}</td><td>${esc(p.protocolViewId||'—')}<br>${esc(p.capabilities?.modelVersion||'—')}<br>${esc(executionLabel(p))}</td><td>${esc(p.token0)}</td><td>${esc(p.token1)}</td><td>${modesCell(p)}</td><td>${esc(p.available?'可用':p.unavailableReason||'不可用')}</td><td>${esc(p.poolId)}</td></tr>`).join('')}</tbody></table>`:'<p class="muted">当前链没有已发布池。</p>';
 }
 function modes() {
   const evm=chain()?.chainKey?.startsWith('evm:')===true;
@@ -241,6 +250,12 @@ function modes() {
   v3.closest('label').hidden=!showV3;
   if (!showV3) v3.checked=false;
   $('evmFeeOptions').hidden=!evm || v3.checked;
+  const direct=$('directV2Choice');
+  const dual=evm && !v3.checked && chain().pools?.some(p=>p.available &&
+    p.execution?.directV2Preparation===true && p.execution.evmPreparation===true &&
+    [p.token0,p.token1].includes($('sellToken').value) && [p.token0,p.token1].includes($('buyToken').value));
+  direct.closest('label').hidden=!dual;
+  if(!dual) direct.checked=false;
   for(const id of ['sourceAccount','destinationAccount','createDestinationAta','wrapSourceSol','refundWrappedSource','unwrapDestinationSol','simulatePreparation']) $(id).closest('label').hidden=evm||atomic;
   document.querySelector('.wallet-panel').hidden=evm;
   const c=chain(); const exactOut=(c?.pools||[]).some(p=>p.available && (p.quoteModes||[]).includes('EXACT_OUT'));
@@ -288,6 +303,12 @@ function v3Capabilities(metadata) {
     .filter(pool=>pool.available && pool.execution?.v3LocalBuild)
     .map(pool=>[pool.poolId,pool.transactionBuildEndpoint,pool.quoteModes,pool.estimateOnlyQuoteModes,pool.execution.v3LocalBuild,pool.execution.v3SignedCheck]));
 }
+function directV2Capabilities(metadata) {
+  return encodeTransactionTemplate((metadata?.pools??[])
+    .filter(p=>p.available && p.execution?.directV2Preparation)
+    .map(p=>[p.poolId,p.protocol,p.token0,p.token1,p.execution.evmPreparation,
+      p.execution.directV2PreparationEndpoint,p.execution.directV2Router]));
+}
 async function loadOptions(silent=false) {
   if (connectionRevision.key!==connectionKey()) return;
   if (silent && (state.optionsLoading || coolingDown())) return;
@@ -313,7 +334,8 @@ async function loadOptions(silent=false) {
     // A backend can revoke local execution without changing the pool view.
     // Compare before tokens() resets hidden controls, and cancel any pending quote.
     const v3Changed=$('v3LocalTemplate').checked && v3Capabilities(old)!==v3Capabilities(next);
-    const changed=v3Changed || oldId!==next?.viewId || chainChanged || old?.ready!==next?.ready || !protocolBindingsMatch(state.estimate,next) || !protocolBindingsMatch(state.quote,next);
+    const changed=v3Changed || directV2Capabilities(old)!==directV2Capabilities(next) ||
+      oldId!==next?.viewId || chainChanged || old?.ready!==next?.ready || !protocolBindingsMatch(state.estimate,next) || !protocolBindingsMatch(state.quote,next);
     const oldSell=$('sellToken').value, oldBuy=$('buyToken').value, oldHops=maxHopsInput.value;
     const oldKind=$('quoteKind').value;
     tokens(); badge('healthBadge','已连接','ok');
@@ -359,6 +381,34 @@ function preparedEvmFields(){
   return {...makeRequest(),caller:$('caller').value.trim(),recipient:$('recipient').value.trim(),
     verification:$('quoteVerification').value};
 }
+function useDirectV2(q) {
+  const pool=q && directV2PreparationPool(q,chain());
+  return Boolean(pool && (!pool.execution.evmPreparation || $('directV2Choice').checked));
+}
+async function checkDirectV2(p,q) {
+  if (!useDirectV2(q) || !await directV2PreparationMatches(p,q,preparedEvmFields(),chain(),evmFees())) {
+    throw new Error('DirectV2 交易准备与当前报价、账户或费用不一致');
+  }
+  validateQuoteView(q);
+  if (templateExpired(q)) throw new Error('DirectV2 交易已过期，请重新检查');
+}
+function directV2Text(p) {
+  const op=p.opFees;
+  const summary=p.ready?'核验通过，可下载待签名交易':'准备受阻 · '+p.blockers.join(', ')+'。请核实余额和授权后重新准备';
+  const fees=op
+    ? '执行费预留 '+op.execution_reserve+' wei · L1 数据费估算 '+op.l1_data_fee+' wei（预留上限 '+op.l1_fee_upper_bound+' wei） · 运营商费用 '+op.operator_fee+' wei'
+    : p.executor.chain_key==='evm:56'?'仅预留执行费':'L1 数据费和运营商费用尚未取得';
+  return [
+    'DirectV2 · '+summary+' · 未签名、未广播',
+    p.executor.chain_key+' · 固定块 '+p.snapshotRef.block.number_or_slot+' · 执行器 '+p.executor.target,
+    '付款人 '+p.caller+' · 收款人 '+p.recipient,
+    '成交时扣款 '+p.requiredInput+' · 预计到账 '+p.grossBuyAmount+' · 未用预算 '+p.unusedInputBudget+'（代币最小单位）',
+    '已授权 '+p.callerApproval.observedAllowance+' · 所需授权 '+p.callerApproval.requiredInput+
+      (p.allowancePolicy.mode==='PRESERVE_MAX'?' · 最大授权保持不变，有限授权逐笔扣减':' · 授权逐笔扣减'),
+    fees+' · 当前预留 '+p.maxNetworkFee+' wei',
+    '仅核对节点预检结果，尚未独立验证执行和实际链上费用。'
+  ].join('\n');
+}
 async function checkPreparation(prepared,q) {
   if (q.chainKey.startsWith('solana:')) {
     if (!await solanaPreparationMatches(prepared,q,$('caller').value.trim())) {
@@ -374,14 +424,14 @@ async function checkPreparation(prepared,q) {
   if (templateExpired(q)) throw new Error('EVM交易已过期，请重新检查');
 }
 function preparationAvailable(q=state.quote) {
-  return Boolean(q&&(evmPreparationPools(q,chain()).length ||
+  return Boolean(q&&(directV2PreparationPool(q,chain()) || evmPreparationPools(q,chain()).length ||
     solanaAtomicPreparationAvailable(q,chain()) || singlePreparationPool(q,chain())?.execution?.preparation));
 }
 function updateExecutionButton() {
   const button=$('prepareButton');
   button.disabled=state.estimating || !chain()?.ready;
   const quote=state.quote||state.estimate;
-  button.textContent=$('v3LocalTemplate').checked?'模拟并构建 V3 模板':templateValidator(quote)?'构建交易模板':
+  button.textContent=$('v3LocalTemplate').checked?'模拟并构建 V3 模板':useDirectV2(quote)?'准备 DirectV2 交易':templateValidator(quote)?'构建交易模板':
     preparationAvailable(quote)?'检查执行账户':'获取交易报价';
 }
 function showQuoteStateFailure(message) {
@@ -543,6 +593,7 @@ $('quoteForm').addEventListener('submit',async event=>{
 async function prepareTrade(reviewFees=false){
   if (coolingDown()) return;
   const requestedV3=$('v3LocalTemplate').checked;
+  const requestedDirect=$('directV2Choice').checked;
   clearTimeout(state.debounce);
   $('stateNotice').textContent='';
   invalidateExecution('正在获取交易报价…');
@@ -577,6 +628,21 @@ async function prepareTrade(reviewFees=false){
       reg('Quote').value=q.quoteId;
       $('preparation').textContent='已获取交易报价，请在 EVM 外部钱包核签面板复查。';
       await registrationAction(false);
+      return;
+    }
+    if (!requestedV3 && (requestedDirect || useDirectV2(q))) {
+      if (!useDirectV2(q)) throw new Error('当前报价路线不支持 DirectV2 单池交易准备。');
+      $('preparation').textContent='正在核对 DirectV2 交易、授权和费用…';
+      const direct=await request(`/v1/quotes/${encodeURIComponent(q.quoteId)}/prepare-direct-v2`,{
+        method:'POST',body:JSON.stringify(evmFees()),signal:controller.signal,quoteChainKey:q.chainKey
+      });
+      if (!current() || state.quote!==q) return;
+      await checkDirectV2(direct,q);
+      if (!current() || state.quote!==q) return;
+      // Keep this read-only result out of the wallet, registration and worker paths.
+      $('preparation').textContent=directV2Text(direct);
+      state.directV2=direct;
+      $('downloadButton').disabled=!direct.ready;
       return;
     }
     const validateTemplate=templateValidator(q);
@@ -722,7 +788,9 @@ async function prepareTrade(reviewFees=false){
         return showQuoteStateFailure(e.message);
       }
       let message=e.name==='AbortError'?'获取交易报价超时':e.message;
-      if (e.message==='EXACT_OUT_MAX_INPUT') {
+      if (e.message==='PREPARATION_EVM_FEE_BUDGET' && useDirectV2(state.quote) && state.quote.chainKey!=='evm:56') {
+        message='网络费预算不足（PREPARATION_EVM_FEE_BUDGET）。请核对执行费、L1 数据费上限和运营商费用后重新准备。';
+      } else if (e.message==='EXACT_OUT_MAX_INPUT') {
         message='当前搜索范围内，达到目标买入量所需的卖出量超过输入上限。';
       } else if (e.message==='NO_ROUTE') {
         const pools = chain()?.pools || [];
@@ -1774,15 +1842,18 @@ v3Check.addEventListener('click',async()=>{
   }
 });
 $('downloadButton').addEventListener('click',async()=>{
-  const template=state.transactionTemplate,q=state.quote,prepared=state.preparation;
+  const template=state.transactionTemplate,q=state.quote,direct=state.directV2;
+  const prepared=direct??state.preparation;
+  const current=()=>state.quote===q && (direct?state.directV2:state.preparation)===prepared;
   if ((!prepared?.ready && !template) || !q) return;
   const evm=!template && q.chainKey.startsWith('evm:');
   if (!template) {
     try {
-      await checkPreparation(prepared,q);
-      if (state.quote!==q || state.preparation!==prepared) return;
+      if (direct) await checkDirectV2(direct,q);
+      else await checkPreparation(prepared,q);
+      if (!current()) return;
     } catch (e) {
-      if (state.quote===q && state.preparation===prepared) invalidateExecution(e.message);
+      if (current()) invalidateExecution(e.message);
       return;
     }
   }
@@ -1806,6 +1877,7 @@ $('downloadButton').addEventListener('click',async()=>{
 });
 $('chainKey').addEventListener('change',()=>{
   $('v3LocalTemplate').checked=false;
+  $('directV2Choice').checked=false;
   clearQuoteAmounts(true, true);
   error('');
   invalidate();
@@ -1831,6 +1903,7 @@ for (const id of ['sellToken','buyToken','quoteKind','amount','maxSell','slippag
 for (const id of ['caller','recipient']) $(id).addEventListener('input',()=>invalidateExecution('交易地址已变化，请重新检查'));
 $('quoteVerification').addEventListener('change',()=>invalidateExecution('验证方式已变化，请重新获取交易报价'));
 $('v3LocalTemplate').addEventListener('change',()=>invalidateExecution('模拟方式已变化，请重新获取交易报价'));
+$('directV2Choice').addEventListener('change',()=>invalidateExecution('执行器已变化，请重新获取交易报价'));
 for (const id of ['sourceAccount','destinationAccount','createDestinationAta','simulatePreparation','wrapSourceSol','refundWrappedSource','unwrapDestinationSol','evmGasLimit','evmMaxFee','evmPriorityFee','evmFeeBudget']) $(id).addEventListener('input',()=>{
   modes();
   resetPreparation('执行准备参数已变化，请重新检查');
@@ -1893,7 +1966,7 @@ state.timer=setInterval(()=>{
     if ($('autoRefresh').checked&&!document.hidden) loadOptions(true);
   }
   if (state.quote && (now>=state.quote.validity.expiresAtMs ||
-      ((!$('preparedVerify').hidden || !$('router02WalletReview').hidden || state.transactionTemplate) && templateExpired(state.quote)))) invalidateExecution('交易报价已过期，请重新检查');
+      ((!$('preparedVerify').hidden || !$('router02WalletReview').hidden || state.transactionTemplate || state.directV2) && templateExpired(state.quote)))) invalidateExecution('交易报价已过期，请重新检查');
 },1000);
 function resetWalletSigning(){
   walletState.signed=null;$('confirmSubmission').checked=false;$('confirmSubmission').disabled=true;$('walletSign').disabled=true;$('walletSubmit').disabled=true;

@@ -266,7 +266,7 @@ fn fees() -> Value {
     json!({"gas_limit":"500000","max_fee_per_gas":"3000000000","max_priority_fee_per_gas":"1000000000","max_network_fee":"1500000000000000"})
 }
 
-async fn options(api: &Api, token: &str, visible: bool) {
+async fn options(api: &Api, token: &str, visible: bool) -> Value {
     let req = Request::get("/v1/quote-options")
         .header("authorization", format!("Bearer {token}"))
         .body(Body::empty())
@@ -325,6 +325,49 @@ async fn options(api: &Api, token: &str, visible: bool) {
         assert!(execution.get("directV2PreparationEndpoint").is_none());
         assert!(execution.get("directV2Router").is_none());
     }
+    data
+}
+
+// Keep the real API digests and deadlines intact. Frontend replay uses
+// the recorded time, and cannot request a clock override from the Router.
+fn export_frontend(options: &Value, quote: &Value, fees: &Value, ready: &Value, blocked: &Value) {
+    let Some(directory) = std::env::var_os("XONE_DIRECT_V2_FIXTURE_DIR") else {
+        return;
+    };
+    let dir = std::path::Path::new(&directory);
+    assert!(dir.is_absolute() && dir.is_dir());
+    let chain = &options["chains"][0];
+    let binding = &quote["executionBinding"];
+    let mut fields = json!({"chainKey":chain["chainKey"],"caller":CALLER,"recipient":RECIPIENT,
+        "sellToken":binding["sellToken"],"buyToken":binding["buyToken"],"kind":quote["kind"],
+        "slippageBps":50,"verification":"FAST","constraints":{"maxHops":1}});
+    if quote["kind"] == "EXACT_OUT" {
+        fields["buyAmount"] = "10000".into();
+        fields["maxSellAmount"] = "50000".into();
+    } else {
+        fields["sellAmount"] = "10000".into();
+    }
+    assert_eq!(ready["ready"], true);
+    assert_eq!(blocked["ready"], false);
+    let now = crate::now_ms();
+    assert!(now < quote["validity"]["expiresAtMs"].as_u64().unwrap());
+    let fixture = json!({"options":options,"fields":fields,"q":quote,
+        "fees":fees,"ready":ready,"blocked":blocked,"now":now});
+    let id = chain["chainKey"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("evm:")
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    let direction = if binding["sellToken"] == A {
+        "forward"
+    } else {
+        "reverse"
+    };
+    let name = format!("{id}-{direction}-{}.json", quote["kind"].as_str().unwrap());
+    let file = std::fs::File::create_new(dir.join(name)).unwrap();
+    serde_json::to_writer(file, &fixture).unwrap();
 }
 
 #[tokio::test]
@@ -467,6 +510,7 @@ async fn discards_ready_wire_if_quote_or_view_changes_during_rpc() {
 #[tokio::test]
 async fn prepares_exact_spend_and_blocks_insufficient_approval() {
     let (api, node, server) = loopback().await;
+    let catalog = options(&api, &api.config.token, true).await;
     for exact_out in [false, true] {
         let q = quote(&api, exact_out).await;
         let id = q["quoteId"].as_str().unwrap();
@@ -503,6 +547,7 @@ async fn prepares_exact_spend_and_blocks_insufficient_approval() {
             .remove("preparationHash")
             .unwrap();
         assert_eq!(digest, hash(&ready).unwrap());
+        ready["preparationHash"] = digest;
         assert!(ready["unsignedTransaction"].is_string());
         let deadline = (ready["deadlineMs"].as_u64().unwrap() - 1) / 1000;
         let data = format!(
@@ -523,6 +568,7 @@ async fn prepares_exact_spend_and_blocks_insufficient_approval() {
         assert_eq!(status, StatusCode::OK, "{:?}", blocked["error"]);
         assert_eq!(blocked["ready"], false);
         assert_eq!(blocked["blockers"], json!(["EVM_APPROVAL_REQUIRED"]));
+        export_frontend(&catalog, &q, &fees(), &ready, &blocked);
         assert!(blocked["transaction"].is_null() && blocked["unsignedTransaction"].is_null());
         assert!(node.lock().unwrap().swaps.is_empty());
     }
