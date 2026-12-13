@@ -123,12 +123,22 @@ pub struct PancakeV3PreparationConfig {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct DirectV2TokenStorageLayout {
+    pub code_sha256: String,
+    pub balance_slot: u32,
+    pub allowance_slot: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DirectV2PreparationConfig {
     pub executor: String,
     pub executor_code_sha256: String,
     pub token_code_sha256: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub max_allowance_code_sha256: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub token_storage_layouts: BTreeMap<String, DirectV2TokenStorageLayout>,
     pub pool_code_sha256: BTreeMap<String, String>,
     pub factory_code_sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -190,6 +200,10 @@ impl DirectV2PreparationConfig {
                 .max_allowance_code_sha256
                 .iter()
                 .any(|(token, pin)| self.token_code_sha256.get(token) != Some(pin))
+            || self.token_storage_layouts.iter().any(|(token, layout)| {
+                self.token_code_sha256.get(token) != Some(&layout.code_sha256)
+                    || layout.balance_slot == layout.allowance_slot
+            })
         {
             return Err(invalid());
         }

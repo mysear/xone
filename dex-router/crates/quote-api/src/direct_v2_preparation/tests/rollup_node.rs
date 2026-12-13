@@ -260,6 +260,7 @@ pub(super) async fn start(chain: &str) -> (Api, Arc<Mutex<Rollup>>, tokio::task:
             ]
             .into(),
             max_allowance_code_sha256: Default::default(),
+            token_storage_layouts: layouts(),
             pool_code_sha256: [(PAIR.into(), pair_hash)].into(),
             factory_code_sha256: factory_hash.into(),
             op_oracle_code_sha256: Some(digest(&[0x60, 6])),

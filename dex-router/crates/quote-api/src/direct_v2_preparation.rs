@@ -88,6 +88,16 @@ pub(super) fn describe_router(api: &Api, pool: &Pool) -> Result<Value> {
         .direct_v2_preparation
         .get(&pool.chain_key)
         .ok_or_else(missing)?;
+    let mut layouts = json!({});
+    for token in [&pool.token0, &pool.token1] {
+        if let Some(layout) = cfg.token_storage_layouts.get(token) {
+            layouts[token.as_str()] = json!({
+                "codeSha256": layout.code_sha256,
+                "balanceSlot": layout.balance_slot,
+                "allowanceSlot": layout.allowance_slot
+            });
+        }
+    }
     let mode = |token: &str| {
         if cfg.max_allowance_code_sha256.contains_key(token) {
             direct_v2::AllowanceMode::PreserveMax
@@ -109,6 +119,7 @@ pub(super) fn describe_router(api: &Api, pool: &Pool) -> Result<Value> {
             (pool.token0.as_str()): cfg.token_code_sha256.get(&pool.token0).ok_or_else(missing)?,
             (pool.token1.as_str()): cfg.token_code_sha256.get(&pool.token1).ok_or_else(missing)?,
         },
+        "tokenStorageLayouts": layouts,
         "allowanceModes": {
             (pool.token0.as_str()): mode(&pool.token0),
             (pool.token1.as_str()): mode(&pool.token1),

@@ -80,7 +80,22 @@ deployments.
 | `factory_code_sha256` | Pool factory runtime digest |
 | `pool_code_sha256`, `token_code_sha256` | Address-to-runtime-digest maps for admitted pools and tokens |
 | `max_allowance_code_sha256` | Optional subset of token pins that preserve maximum allowance |
+| `token_storage_layouts` | Optional token address map for DirectV2 receipt balance and allowance proofs |
 | `op_oracle_code_sha256` | Required on Base and Optimism, omitted on BSC |
+
+Each `token_storage_layouts` entry needs a `code_sha256` equal to the
+same address's `token_code_sha256` pin and two distinct unsigned 32-bit
+integers, `balance_slot` and `allowance_slot`. Use the Solidity mapping
+base slots for `balances[owner]` and `allowances[owner][spender]` from
+the reviewed runtime. Both must store plain uint256 values directly.
+Exclude proxies, packed balances, rebasing tokens and custom key schemes.
+The test exports use synthetic layouts and do not establish mainnet slots.
+
+The pool descriptor publishes only its configured assets under
+`execution.directV2Router.tokenStorageLayouts`, keyed by token address
+with `codeSha256`, `balanceSlot` and `allowanceSlot`. Omitting layouts
+keeps preparation available. Browser verification of mined transactions
+requires both layouts and a node providing historical storage proofs.
 
 For an eligible pool, the administrator's `/v1/quote-options` entry
 advertises `execution.directV2Preparation` and

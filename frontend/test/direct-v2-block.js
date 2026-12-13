@@ -26,15 +26,72 @@ function bytes(n){
   return hex==='0'?'0x':'0x'+hex.padStart(hex.length+hex.length%2,'0');
 }
 
-// A single EOA occupies this synthetic state trie. The entire hashed address
-// fits in the (even-length) leaf path. Freeze the bytes before mutating RPCs.
-export function accountState({keccak256,RLP},address,nonce,funds){
-  const storageHash=keccak256('0x80'),codeHash=keccak256('0x');
-  const account=RLP.encode([bytes(nonce),bytes(funds),storageHash,codeHash]);
-  const leaf=RLP.encode(['0x20'+keccak256(address).slice(2),account]);
-  const proof={address,nonce,balance:'0x'+funds.toString(16),codeHash,storageHash,
-    accountProof:[leaf],storageProof:[]};
-  return {stateRoot:keccak256(leaf),proof};
+// Build a small secure trie with ethers. A missing key follows the same path
+// as existing keys until the first empty branch or divergent compact path.
+function secureTrie({keccak256,RLP},entries){
+  const nodes=new Map();
+  function build(rows,depth){
+    if(!rows.length)return '0x';
+    const first=rows[0][0];
+    let end=depth;
+    while(end<64 && rows.every(([key])=>key[end]===first[end]))end++;
+    let node;
+    if(rows.length===1 || end>depth){
+      const leaf=rows.length===1,path=first.slice(depth,end);
+      const flag=(leaf?2:0)+path.length%2;
+      node=['0x'+flag+(path.length%2?'':'0')+path,leaf?rows[0][1]:build(rows,end)];
+    }else{
+      node=Array(17).fill('0x');
+      for(const nibble of new Set(rows.map(([key])=>key[depth]))){
+        node[parseInt(nibble,16)]=build(rows.filter(([key])=>key[depth]===nibble),depth+1);
+      }
+    }
+    const wire=RLP.encode(node),hash=keccak256(wire);
+    if(depth && wire.length<66)return node;
+    nodes.set(hash,{node,wire});
+    return hash;
+  }
+  const path=k=>keccak256(k).slice(2);
+  const root=build(entries.map(([k,v])=>[path(k),v]),0);
+  function proof(key){
+    const out=[];
+    let ref=root,rest=path(key);
+    while(ref!=='0x'){
+      let node=ref;
+      if(!Array.isArray(ref)){
+        const item=nodes.get(ref);
+        out.push(item.wire);
+        node=item.node;
+      }
+      if(node.length===17){
+        ref=node[parseInt(rest[0],16)];
+        rest=rest.slice(1);
+      }else{
+        const flag=Number(node[0][2]),prefix=node[0].slice(flag%2?3:4);
+        if(flag>=2 || !rest.startsWith(prefix))break;
+        rest=rest.slice(prefix.length);
+        ref=node[1];
+      }
+    }
+    return out;
+  }
+  return {root:root==='0x'?keccak256('0x80'):root,proof};
+}
+
+export function accountState(utils,address,nonce,funds,tokens){
+  const {keccak256,RLP}=utils;
+  const accounts=[{address,nonce,balance:'0x'+funds.toString(16),codeHash:keccak256('0x'),
+    storageHash:keccak256('0x80'),storageProof:[]}];
+  for(const [token,slots] of tokens){
+    const tree=secureTrie(utils,slots.filter(([,n])=>n!==0n).map(([k,n])=>[k,RLP.encode(bytes(n))]));
+    const storageProof=slots.map(([key,n])=>({key,value:'0x'+n.toString(16),proof:tree.proof(key)}));
+    accounts.push({address:token,nonce:'0x1',balance:'0x0',codeHash:keccak256('0x6001'),
+      storageHash:tree.root,storageProof});
+  }
+  const state=secureTrie(utils,accounts.map(a=>[a.address,
+    RLP.encode([bytes(a.nonce),bytes(a.balance),a.storageHash,a.codeHash])]));
+  for(const a of accounts)a.accountProof=state.proof(a.address);
+  return {stateRoot:state.root,proof:accounts[0],sell:accounts[1],buy:accounts[2]};
 }
 
 function transactionBody(t){

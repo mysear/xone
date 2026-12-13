@@ -4,7 +4,7 @@ import {checkedType2Fee} from './router02-receipt.js';
 import {opFeeFields} from './v3-op-fees.js';
 import {directOpCharges} from './direct-v2-op-fees.js';
 import {evmHeaderHash} from './evm-block-roots.js';
-import {verifyEvmAccountProof} from './evm-account-proof.js';
+import {verifyEvmAccountProof,verifyEvmStorageProof} from './evm-account-proof.js';
 
 const topic=text=>keccak256('0x'+Array.from(text,c=>c.charCodeAt(0).toString(16)).join(''));
 const transfer=topic('Transfer(address,address,uint256)');
@@ -20,6 +20,40 @@ function verify(ok){
 function integer(value,bits=256){
   verify(typeof value==='string' && value.length<=bits/4+2 && /^0x(?:0|[1-9a-f][0-9a-f]*)$/.test(value));
   return BigInt(value);
+}
+
+// The archived, runtime-pinned layout describes direct Solidity mappings.
+// eth_getProof takes physical keys; the storage trie hashes those keys again.
+const mappingSlot=(owner,slot)=>keccak256('0x'+word(owner)+word(slot));
+export async function checkTokenStorage(p,binding,meta,stateRoot,state,getProof,check){
+  const {sellToken,buyToken,caller,recipient}=binding;
+  const executor=p.executor.target;
+  const layouts=meta.tokenStorageLayouts;
+  verify(layouts && Object.keys(layouts).length===2);
+  await Promise.all([sellToken,buyToken].map(async token=>{
+    const layout=layouts[token];
+    verify(layout && Object.keys(layout).length===3 && layout.codeSha256===meta.tokenCodeSha256[token]);
+    const {balanceSlot,allowanceSlot}=layout;
+    verify(balanceSlot!==allowanceSlot && [balanceSlot,allowanceSlot].every(n=>
+      Number.isInteger(n) && n>=0 && n<=0xffffffff));
+    const sell=token===sellToken,slots=new Map();
+    function expect(key,value){
+      verify(!slots.has(key) || slots.get(key)===value);
+      slots.set(key,value);
+    }
+    const balance=(owner,value)=>expect(mappingSlot(owner,balanceSlot),value);
+    balance(sell?caller:recipient,sell?state.sell:state.buy);
+    balance(executor,sell?state.heldIn:state.heldOut);
+    balance(p.poolId,sell?state.poolIn:state.poolOut);
+    if(sell){
+      expect(mappingSlot(executor,mappingSlot(caller,allowanceSlot)),state.allowance);
+      if(p.opFees)balance(state.feeRecipient,state.feeBalance);
+    }
+    const proof=await getProof(token,[...slots.keys()]);
+    check();
+    const codeHash=sell?state.sellCodeHash:state.buyCodeHash;
+    verify(verifyEvmStorageProof(stateRoot,token,proof,codeHash,slots)===true);
+  }));
 }
 
 async function checkInclusion(payload,check){

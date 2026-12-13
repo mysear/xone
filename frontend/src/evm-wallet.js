@@ -738,15 +738,26 @@ async function v3BlockBalances(provider,template,binding,blockHash){
   const funds=(token,owner)=>pinned('eth_call',{from,to:token,data:'0x70a08231'+paddedAddress(owner)});
   const pins=[[to,executor.code_sha256],[executor.factory,executor.factory_code_sha256],
     ...Object.entries(template.codeDependencies)];
+  const tokenHashes=new Map();
+  async function checkCode([address,digest]){
+    const code=await pinned('eth_getCode',address);
+    verify(await runtimeDigest(code)===digest);
+    // Hash the exact same bytes for the account leaf. Runtime code can be
+    // much larger than the wallet's single-transaction keccak256 limit.
+    if(template.directV2 && (address===binding.sellToken || address===binding.buyToken))
+      tokenHashes.set(address,v3WireHash(code));
+  }
   const [nonce,balance,sell,buy,caller]=await Promise.all([
     pinned('eth_getTransactionCount',from),pinned('eth_getBalance',from),
     funds(binding.sellToken,from),funds(binding.buyToken,binding.recipient),pinned('eth_getCode',from),
-    ...pins.map(async([address,digest])=>verify(await runtimeDigest(await pinned('eth_getCode',address))===digest))
+    ...pins.map(checkCode)
   ]);
   verify(caller==='0x');
   const state={nonce:rpcInteger(nonce),balance:rpcInteger(balance,256),sell:tokenQuantity(sell),buy:tokenQuantity(buy)};
   if(!template.directV2) return state;
   const {poolId,opFees}=template.directV2,{sellToken,buyToken}=binding;
+  state.sellCodeHash=tokenHashes.get(sellToken);
+  state.buyCodeHash=tokenHashes.get(buyToken);
   const call=(target,data)=>pinned('eth_call',{from,to:target,data}).then(tokenQuantity);
   const [allowance,heldIn,heldOut,poolIn,poolOut,factory]=await Promise.all([
     call(sellToken,'0xdd62ed3e'+directWord(from)+directWord(to)),
@@ -1135,12 +1146,19 @@ function reviewDirectV2Providers(providers,archive,hash,current,previous){
       executor:{...meta.executor,factory:meta.factory,factory_code_sha256:meta.factoryCodeSha256},
       transactionContext:{...p.feeContext,gas_price:p.feeContext.max_fee_per_gas}};
     const proof={genesis_hash:meta.genesisHash,base_fee_per_gas:p.fundingObservation.base_fee_per_gas};
-    const {reviewDirectV2Block,directReceiptFields}=await import('./direct-v2-receipt.js?v=direct-v2-account');
+    const {reviewDirectV2Block,directReceiptFields,checkTokenStorage}=await import('./direct-v2-receipt.js?v=direct-v2-storage');
     const inspect=(provider,observe)=>inspectEvmReceipt(provider,template,q,hash,check,observe,proof,async observation=>{
-      const {parent,mined,index,receipt,after}=observation;
-      const account=block=>pinnedReader(provider,block.hash)('eth_getProof',p.caller,[]);
+      const {parent,mined,index,receipt,before,after}=observation;
+      const account=async(block,state)=>{
+        const pinned=pinnedReader(provider,block.hash);
+        const getProof=(address,keys)=>pinned('eth_getProof',address,keys);
+        const [payer]=await Promise.all([
+          getProof(p.caller,[]),checkTokenStorage(p,q.executionBinding,meta,block.stateRoot,state,getProof,check)
+        ]);
+        return payer;
+      };
       const [fullBlock,parentProof,minedProof]=await Promise.all([
-        request(provider,'eth_getBlockByHash',[mined.hash,true]),account(parent),account(mined)
+        request(provider,'eth_getBlockByHash',[mined.hash,true]),account(parent,before),account(mined,after)
       ]);
       check();
       let deposit;

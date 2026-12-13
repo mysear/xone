@@ -2,9 +2,10 @@ import {keccak256} from './keccak.js';
 import {rlp} from './model.js?v=v3-chain-scope';
 
 const emptyCode=keccak256('0x');
+const emptyTrie=keccak256('0x80');
 const fields=['address','balance','nonce','codeHash','storageHash','accountProof','storageProof'];
 function verify(ok){
-  if(!ok)throw Error('付款人账户证明与区块状态根或核账余额不一致。');
+  if(!ok)throw Error('账户或存储证明与区块状态根或核账记录不一致。');
 }
 function bytes(value,size){
   verify(typeof value==='string' && value.length===2+size*2 && /^0x[0-9a-f]+$/.test(value));
@@ -17,8 +18,8 @@ function integer(value,observed,bits){
   return rlp(hex==='0'?'':hex.padStart(hex.length+hex.length%2,'0'));
 }
 
-// A world-state leaf contains two 32-byte hashes, so even the shortest
-// descendant is referenced by hash. Only a flat list of strings is valid.
+// Decode only the RLP forms possible in a secure trie. Inline descendants
+// are nested lists shorter than 32 bytes, never separate proof entries.
 function decodeNode(raw){
   const header=parseInt(raw.slice(0,2),16);
   verify(header>=192 && header<=249);
@@ -27,7 +28,15 @@ function decodeNode(raw){
   const parts=[];
   for(let i=0;i<body.length;){
     const tag=parseInt(body.slice(i,i+2),16);
-    verify(parts.length<17 && tag<=184);
+    verify(parts.length<17);
+    if(tag>=192){
+      const end=i+2*(tag-192+1);
+      verify(end-i<64 && end<=body.length);
+      parts.push(decodeNode(body.slice(i,end)));
+      i=end;
+      continue;
+    }
+    verify(tag<=184);
     const start=i+(tag<128?0:tag<184?2:4);
     const size=tag<128?1:tag<184?tag-128:parseInt(body.slice(i+2,i+4),16);
     const end=start+size*2;
@@ -39,44 +48,109 @@ function decodeNode(raw){
   return parts;
 }
 
-export function verifyEvmAccountProof(stateRoot,address,proof,state){
-  bytes(address,20);
-  verify(proof && Object.keys(proof).length===fields.length && fields.every(k=>Object.hasOwn(proof,k)) &&
-    proof.address===address && proof.codeHash===emptyCode &&
-    Array.isArray(proof.storageProof) && proof.storageProof.length===0);
-  const account=rlp(integer(proof.nonce,state.nonce,64n)+integer(proof.balance,state.balance,256n)+
-    rlp(bytes(proof.storageHash,32))+rlp(emptyCode.slice(2)),192);
-  const nodes=proof.accountProof;
-  let path=keccak256(address).slice(2),expected=bytes(stateRoot,32),afterExtension=false;
+function validateNode(parts,remaining,storage,afterExtension){
+  function child(ref,depth,extension){
+    if(Array.isArray(ref)){
+      verify(storage);
+      validateNode(ref,depth,storage,extension);
+    }else verify(ref.length===64);
+  }
+  if(parts.length===17){
+    verify(remaining>0 && parts[16]==='' && parts.filter(Boolean).length>=2);
+    for(const ref of parts)if(ref!=='')child(ref,remaining-1,false);
+    return;
+  }
+  const [compact,value]=parts;
+  verify(!afterExtension && parts.length===2 && typeof compact==='string' && compact.length>=2);
+  const flag=parseInt(compact[0],16);
+  verify(flag<=3 && (flag%2===1 || compact[1]==='0'));
+  const segment=compact.slice(flag%2===1?1:2);
+  if(flag>=2){
+    verify(segment.length===remaining && typeof value==='string');
+    if(storage){
+      // The trie stores RLP(unsigned integer). Zero is represented by absence.
+      const payload=value.length===2?value:value.slice(2);
+      verify(payload.length>0 && payload.length<=64 && !payload.startsWith('00') && rlp(payload)===value);
+    }
+  }else{
+    verify(segment.length>0 && segment.length<remaining);
+    child(value,remaining-segment.length,true);
+  }
+  return segment;
+}
+
+function verifyPath(root,key,nodes,wanted,storage){
+  let path=keccak256(key).slice(2),ref=bytes(root,32),afterExtension=false,i=0;
   // At most one step per key nibble plus a leaf. The largest branch is
   // 16 RLP-encoded hashes, an empty value and a three-byte list prefix.
-  verify(Array.isArray(nodes) && nodes.length>0 && nodes.length<=65);
-  for(let i=0;i<nodes.length;i++){
-    const wire=nodes[i];
-    verify(Object.hasOwn(nodes,i) && typeof wire==='string' && wire.length<=2+532*2 &&
-      /^0x(?:[0-9a-f]{2})+$/.test(wire) && keccak256(wire).slice(2)===expected);
-    const parts=decodeNode(wire.slice(2));
+  verify(Array.isArray(nodes) && nodes.length<=65);
+  if(root===emptyTrie){
+    verify(wanted===null && nodes.length===0);
+    return;
+  }
+  while(ref!==''){
+    let parts=ref;
+    if(!Array.isArray(ref)){
+      const wire=nodes[i];
+      verify(Object.hasOwn(nodes,i) && typeof wire==='string' && wire.length<=2+532*2 &&
+        (i===0 || wire.length>=66) && /^0x(?:[0-9a-f]{2})+$/.test(wire) && keccak256(wire).slice(2)===ref);
+      parts=decodeNode(wire.slice(2));
+      i++;
+    }
+    const segment=validateNode(parts,path.length,storage,afterExtension);
     if(parts.length===17){
-      verify(path.length>0 && parts[16]==='' && parts.every(p=>!p || p.length===64) &&
-        parts.filter(Boolean).length>=2);
-      expected=parts[parseInt(path[0],16)];
-      verify(expected!=='');
+      ref=parts[parseInt(path[0],16)];
       path=path.slice(1);
       afterExtension=false;
       continue;
     }
-    verify(!afterExtension && parts.length===2 && parts[0].length>=2);
-    const [compact,value]=parts,flag=parseInt(compact[0],16);
-    verify(flag<=3 && (flag%2===1 || compact[1]==='0'));
-    const segment=compact.slice(flag%2===1?1:2);
-    if(flag>=2){
-      verify(i===nodes.length-1 && segment===path && value===account);
-      return true;
+    if(!path.startsWith(segment))break;
+    if(segment===path){
+      verify(i===nodes.length && parts[1]===wanted);
+      return;
     }
-    verify(segment.length>0 && segment.length<path.length && path.startsWith(segment) && value.length===64);
-    expected=value;
+    ref=parts[1];
     path=path.slice(segment.length);
     afterExtension=true;
   }
-  verify(false);
+  verify(i===nodes.length && wanted===null);
+}
+
+function verifyAccount(stateRoot,address,proof,codeHash,state,slotCount){
+  bytes(address,20);
+  verify(proof && Object.keys(proof).length===fields.length && fields.every(k=>Object.hasOwn(proof,k)) &&
+    proof.address===address && proof.codeHash===codeHash &&
+    Array.isArray(proof.storageProof) && proof.storageProof.length===slotCount);
+  const account=rlp(integer(proof.nonce,state.nonce,64n)+integer(proof.balance,state.balance,256n)+
+    rlp(bytes(proof.storageHash,32))+rlp(bytes(codeHash,32)),192);
+  verifyPath(stateRoot,address,proof.accountProof,account,false);
+}
+
+export function verifyEvmAccountProof(stateRoot,address,proof,state){
+  verifyAccount(stateRoot,address,proof,emptyCode,state,0);
+  return true;
+}
+
+function quantity(value){
+  verify(typeof value==='string' && /^0x(?:0|[1-9a-f][0-9a-f]{0,63})$/.test(value));
+  return BigInt(value);
+}
+
+export function verifyEvmStorageProof(stateRoot,address,proof,codeHash,slots){
+  verify(proof && codeHash!==emptyCode && slots instanceof Map && slots.size>0 && slots.size<=16);
+  verifyAccount(stateRoot,address,proof,codeHash,
+    {balance:quantity(proof.balance),nonce:quantity(proof.nonce)},slots.size);
+  const remaining=new Map(slots);
+  for(const row of proof.storageProof){
+    verify(row && Object.keys(row).length===3 && ['key','value','proof'].every(k=>Object.hasOwn(row,k)));
+    const key=typeof row.key==='string' && row.key.length===66?row.key:
+      '0x'+quantity(row.key).toString(16).padStart(64,'0');
+    bytes(key,32);
+    const value=remaining.get(key);
+    verify(remaining.delete(key));
+    const encoded=integer(row.value,value,256n);
+    verifyPath(proof.storageHash,key,row.proof,value===0n?null:encoded,true);
+  }
+  verify(remaining.size===0);
+  return true;
 }

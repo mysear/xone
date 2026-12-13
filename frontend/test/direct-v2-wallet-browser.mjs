@@ -307,7 +307,7 @@ async function exercise(browser,name){
         'L1 数据费 '+l1FeeWei+' wei','运营费 '+operatorFeeWei+' wei',
         '交易根 '+peer.block.transactionsRoot,'收据根 '+peer.block.receiptsRoot,
         '父块状态根 '+peer.parent.stateRoot,'收录块状态根 '+peer.block.stateRoot,
-        '付款人原生余额与 nonce 已验证，代币余额及授权仍依赖节点查询']) assert(summary.includes(expected));
+        '付款人原生余额与 nonce、代币余额及授权已验证']) assert(summary.includes(expected));
       if(!ready.opFees && !revert) assert(summary.includes('BSC Pancake 手续费留在池内'));
       if(ready.opFees){
         assert(summary.includes('L1 属性交易 '+peer.deposit.hash));
@@ -315,7 +315,9 @@ async function exercise(browser,name){
       }else assert(!summary.includes('L1 属性交易'));
       for(const view of [mock.mined,peer]){
         assert.deepEqual([...view.proofReads].sort(),[view.parent.hash,view.block.hash].sort());
-        assert.equal(view.methods.filter(m=>m==='eth_getProof').length,4);
+        assert.equal(view.methods.filter(m=>m==='eth_getProof').length,12);
+        assert.deepEqual(view.tokenReads.slice().sort(),[fields.sellToken,fields.buyToken].flatMap(token=>
+          [[token,view.parent.hash],[token,view.block.hash]]).sort());
         assert(view.methods.includes('eth_getBlockReceipts'));
         assert(view.methods.includes('eth_getBlockByHash'));
         assert(view.methods.filter(m=>m==='eth_getTransactionReceipt').length>=2);
@@ -339,7 +341,17 @@ async function exercise(browser,name){
     }
     await page.click('#directV2ReceiptCheck');
     await receipt.filter({hasText:'双节点核账未通过'}).waitFor();
-    assert(!(await receipt.textContent()).includes('付款人原生余额与 nonce 已验证'));
+    assert(!(await receipt.textContent()).includes('代币余额及授权已验证'));
+    mock.mode='agreed shifted allowances';
+    mock.mined=make();
+    peer=make();
+    for(const view of [mock.mined,peer]){
+      view.before.allowance++;
+      view.after.allowance++;
+    }
+    await page.click('#directV2ReceiptCheck');
+    await receipt.filter({hasText:'双节点核账未通过'}).waitFor();
+    assert(!(await receipt.textContent()).includes('代币余额及授权已验证'));
     mock.mined=make();
     peer=make();
     peer.after.buy++;
@@ -354,6 +366,12 @@ async function exercise(browser,name){
     assert.equal(success.transactionsRoot,reverted.transactionsRoot);
     assert.notEqual(success.receiptsRoot,reverted.receiptsRoot);
     assert.notEqual(success.blockHash,reverted.blockHash);
+    mock.mode='reverted swap with wrong token proof key';
+    peer.tokens.after.buy.storageProof[0].key=word(77);
+    await page.click('#directV2ReceiptCheck');
+    await receipt.filter({hasText:'双节点核账未通过'}).waitFor();
+    assert(!(await receipt.textContent()).includes('REVERTED'));
+    peer=make(true);
     mock.mode='reverted swap with displaced payer proof';
     peer.proofs.after.accountProof=peer.proofs.before.accountProof;
     await page.click('#directV2ReceiptCheck');

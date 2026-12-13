@@ -20,7 +20,7 @@ export function receiptFees(raw,gasPrice=400000){
 
 export function ledger(utils,{ready:p,fields,options},signed,code,charges,
   {revert=false,side=false,pending,lag=false,operatorOracle,depositRates=charges,payerCharges=charges,
-    parentOfParent=p.snapshotRef.block.hash}={}){
+    parentOfParent=p.snapshotRef.block.hash,buyOffset=0n}={}){
   const {id}=utils;
   const {caller,recipient,poolId,opFees:op,transaction:t,fundingObservation:f}=p;
   const {sellToken:sell,buyToken:buy}=fields;
@@ -39,8 +39,24 @@ export function ledger(utils,{ready:p,fields,options},signed,code,charges,
   // Keep the quoted snapshot immutable. A separate canonical parent commits
   // the initial account independently of the post-inclusion proof.
   const funds=BigInt(f.native_balance),nextNonce=quantity(BigInt(t.nonce)+1n);
-  const initial=accountState(utils,caller,t.nonce,funds);
-  const final=accountState(utils,caller,nextNonce,funds-total);
+  const after={sell:BigInt(f.token_balance)-spent+(side?7n:0n),buy:received+buyOffset,
+    allowance:BigInt(f.allowance)-spent,balance:funds-total,
+    poolIn:poolIn+spent-fee,poolOut:poolOut-received,fee,heldIn:0n,heldOut:0n};
+  const before={sell:BigInt(f.token_balance),buy:buyOffset,allowance:BigInt(f.allowance),
+    balance:funds,poolIn,poolOut,fee:0n,heldIn:0n,heldOut:0n};
+  // Independent of the layout supplied by discovery. These synthetic contracts
+  // use balance/allowance mappings at (0,1) and (3,4), respectively.
+  const slot=(owner,index)=>utils.keccak256(utils.defaultAbiCoder.encode(['address','uint256'],[owner,index]));
+  const [input,output]=orient(0,3);
+  const sellKeys=[slot(caller,input),slot(t.to,input),slot(poolId,input),slot(t.to,slot(caller,input+1))];
+  if(op)sellKeys.push(slot(feeRecipient,input));
+  const buyKeys=[slot(recipient,output),slot(t.to,output),slot(poolId,output)];
+  const zip=(keys,values)=>keys.map((k,i)=>[k,values[i]]);
+  const accounts=(state,nonce)=>accountState(utils,caller,nonce,state.balance,[
+    [sell,zip(sellKeys,[state.sell,state.heldIn,state.poolIn,state.allowance,state.fee])],
+    [buy,zip(buyKeys,[state.buy,state.heldOut,state.poolOut])]
+  ]);
+  const initial=accounts(before,t.nonce),final=accounts(after,nextNonce);
   const parent={...anchor,number:quantity(BigInt(anchor.number)+1n),timestamp:quantity(BigInt(anchor.timestamp)+1n),
     parentHash:parentOfParent,stateRoot:initial.stateRoot};
   sealBlock(utils,parent,[],[],op);
@@ -93,13 +109,9 @@ export function ledger(utils,{ready:p,fields,options},signed,code,charges,
   }
   if(!pending)sealBlock(utils,block,transactions,rows,op);
   const full={...block,transactions:pending?[]:structuredClone(transactions)};
-  const after={sell:BigInt(f.token_balance)-spent+(side?7n:0n),buy:received,
-    allowance:BigInt(f.allowance)-spent,balance:funds-total,
-    poolIn:poolIn+spent-fee,poolOut:poolOut-received,fee,heldIn:0n,heldOut:0n};
-  const before={sell:BigInt(f.token_balance),buy:0n,allowance:BigInt(f.allowance),
-    balance:funds,poolIn,poolOut,fee:0n,heldIn:0n,heldOut:0n};
-  const methods=[],operatorReads=[],proofReads=[];
+  const methods=[],operatorReads=[],proofReads=[],tokenReads=[];
   const proofs={before:initial.proof,after:final.proof};
+  const tokens={before:initial,after:final};
   const provider={async request({method,params}){
     const [arg,pin,at]=params;
     methods.push(method);
@@ -126,9 +138,15 @@ export function ledger(utils,{ready:p,fields,options},signed,code,charges,
       return !pending||pending==='SEEN_PENDING'?tx:null;
     if(method==='eth_getProof'){
       assert(!pending);
-      assert.deepEqual(params,[caller,[],{blockHash:at.blockHash,requireCanonical:true}]);
+      assert([caller,sell,buy].includes(arg));
+      const keys=arg===caller?[]:arg===sell?sellKeys:buyKeys;
+      assert.deepEqual(params,[arg,keys,{blockHash:at.blockHash,requireCanonical:true}]);
       if(![parent.hash,block.hash].includes(at.blockHash))
         throw Object.assign(new Error('unknown block'),{code:-32000});
+      if(arg!==caller){
+        tokenReads.push([arg,at.blockHash]);
+        return (at.blockHash===parent.hash?initial:final)[arg===sell?'sell':'buy'];
+      }
       proofReads.push(at.blockHash);
       return at.blockHash===parent.hash?proofs.before:proofs.after;
     }
@@ -160,5 +178,6 @@ export function ledger(utils,{ready:p,fields,options},signed,code,charges,
     }
     throw new Error('Unexpected RPC '+method);
   }};
-  return {provider,tx,receipt,rows,before,after,total,methods,operatorReads,proofReads,proofs,block,full,anchor,parent,deposit};
+  return {provider,tx,receipt,rows,before,after,total,methods,operatorReads,proofReads,proofs,tokens,tokenReads,
+    block,full,anchor,parent,deposit};
 }

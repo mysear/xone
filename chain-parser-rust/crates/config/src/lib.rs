@@ -2,8 +2,9 @@ mod checkpoint_store;
 pub use checkpoint_store::{CheckpointBudget, CheckpointRetention, CheckpointStore};
 mod evm_preparation;
 pub use evm_preparation::{
-    BaseV3SplitExecutor, DirectV2PreparationConfig, EvmPreparationConfig, InfinityExecutionConfig,
-    LfjSingleExecutor, PancakeV3PreparationConfig, V4ExecutionConfig,
+    BaseV3SplitExecutor, DirectV2PreparationConfig, DirectV2TokenStorageLayout,
+    EvmPreparationConfig, InfinityExecutionConfig, LfjSingleExecutor, PancakeV3PreparationConfig,
+    V4ExecutionConfig,
 };
 mod lfj;
 mod kafka;

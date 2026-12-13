@@ -47,6 +47,21 @@ for(const name of directV2Cases){
     const read=(state,pkg=archive,hash=signed.hash)=>reviewDirectV2WalletReceipt(state.provider,pkg,hash,()=>true);
     const witness=(primary,peer,previous=null)=>reviewDirectV2Witness(
       primary.provider,peer.provider,archive,signed.hash,()=>true,previous);
+    const legacy=structuredClone(archive);
+    delete legacy.chain.pools[0].execution.directV2Router.tokenStorageLayouts;
+    assert.equal((await read(make({pending:'SEEN_PENDING'}),legacy)).status,'PENDING');
+    await assert.rejects(read(make(),legacy));
+    await assert.rejects(read(make({revert:true}),legacy));
+    for(const mutate of [
+      m=>{delete m[fields.buyToken];},
+      m=>{m[fields.sellToken].codeSha256='1'.repeat(64);},
+      m=>{m[fields.sellToken].allowanceSlot=m[fields.sellToken].balanceSlot;},
+      m=>{m[fields.buyToken].balanceSlot=0x100000000;}
+    ]){
+      const changed=structuredClone(archive);
+      mutate(changed.chain.pools[0].execution.directV2Router.tokenStorageLayouts);
+      await assert.rejects(read(make(),changed));
+    }
     const left=make({side:true}),right=make({side:true});
     const position={blockNumber:String(BigInt(left.block.number)),blockHash:left.block.hash};
     const prior={...position,blockHash:word(102)};
@@ -62,7 +77,9 @@ for(const name of directV2Cases){
     assert.deepEqual(covered.checkpoint,{number:position.blockNumber,hash:position.blockHash});
     for(const s of [left,right]){
       assert.deepEqual([...s.proofReads].sort(),[s.parent.hash,s.block.hash].sort());
-      assert.equal(s.methods.filter(m=>m==='eth_getProof').length,4);
+      assert.equal(s.methods.filter(m=>m==='eth_getProof').length,12);
+      assert.deepEqual(s.tokenReads.slice().sort(),[fields.sellToken,fields.buyToken].flatMap(token=>
+        [[token,s.parent.hash],[token,s.block.hash]]).sort());
       assert(s.methods.includes('eth_getBlockReceipts'));
       assert(s.methods.includes('eth_getBlockByHash'));
       assert(s.methods.filter(m=>m==='eth_getTransactionReceipt').length>=2);
@@ -85,6 +102,15 @@ for(const name of directV2Cases){
       await assert.rejects(read(detached));
       for(const mutate of [
         s=>{s.before.balance++;s.after.balance++;},
+        s=>{s.before.sell++;s.after.sell++;},
+        s=>{s.before.allowance++;s.after.allowance++;},
+        s=>{s.before.poolOut++;s.after.poolOut++;},
+        s=>{s.tokens.before.buy.storageProof[0].key=word(77);},
+        s=>{s.tokens.after.sell.storageProof[3].value=quantity(s.after.allowance+1n);},
+        s=>{s.tokens.after.sell.storageProof[1].proof=[];},
+        s=>{s.tokens.after.buy.codeHash=word(37);},
+        s=>{s.tokens.before.sell.accountProof=s.tokens.after.sell.accountProof;},
+        ...(p.opFees?[s=>{s.before.fee++;s.after.fee++;}]:[]),
         s=>{s.proofs.before.accountProof=[];},
         s=>{s.proofs.after.accountProof=s.proofs.before.accountProof;},
         s=>{s.proofs.after.nonce=s.proofs.before.nonce;},
@@ -102,10 +128,13 @@ for(const name of directV2Cases){
       };
       await assert.rejects(witness(make({revert}),unsupported));
       const unpinned=make({revert}),request=unpinned.provider.request;
-      unpinned.provider.request=async req=>req.method==='eth_getProof'
-        ?(req.params[2].blockHash===unpinned.parent.hash?unpinned.proofs.before:unpinned.proofs.after)
-        :request(req);
+      unpinned.provider.request=async req=>req.method==='eth_getProof' && req.params[0]===p.caller
+        ?(req.params[2].blockHash===unpinned.parent.hash?unpinned.proofs.before:unpinned.proofs.after):request(req);
       await assert.rejects(read(unpinned));
+      const token=make({revert}),query=token.provider.request;
+      token.provider.request=async req=>req.method==='eth_getProof' && req.params[0]===fields.sellToken
+        ?(req.params[2].blockHash===token.parent.hash?token.tokens.before.sell:token.tokens.after.sell):query(req);
+      await assert.rejects(read(token));
     }
     const drift=make(),original=drift.provider.request;
     let parentReads=0;
@@ -116,12 +145,16 @@ for(const name of directV2Cases){
     };
     await assert.rejects(read(drift));
     assert(parentReads>=2);
-    // Equally shifted balances still reconcile locally. The two readings must agree absolutely.
+    // Preserving the delta cannot replace a proof. An independent valid pair
+    // of roots with shifted balances still disagrees with the first provider.
     const shifted=make();
     shifted.before.buy++;
     shifted.after.buy++;
-    assert.equal((await read(shifted)).status,'SUCCESS');
+    await assert.rejects(read(shifted));
     await assert.rejects(witness(make(),shifted));
+    const alternate=make({buyOffset:1n});
+    assert.equal((await read(alternate)).status,'SUCCESS');
+    await assert.rejects(witness(make(),alternate));
     const neighbor=make({side:true});
     neighbor.rows.at(-1).from='0x0000000000000000000000000000000000000042';
     await assert.rejects(read(neighbor));

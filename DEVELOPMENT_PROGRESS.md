@@ -2809,6 +2809,12 @@ BSC、Base 与 Optimism 的 DirectV2 成交和回滚均按父块、收录块哈�
 
 [内存链验收](integration/tools/acceptance/direct_v2_account_proof.mjs)覆盖 32 个账户的 64 份证明，拒绝 392 组错误输入。独立 EthereumJS 对照通过 275 份证明，拒绝 3,208 组变异。Rust 准备测试 6 项、前端 237 项和浏览器准备流程 12 组通过。[钱包回放](integration/artifacts/local/execution-round125.d1S3j7/final-handoff/direct-v2-handoff.json)覆盖 12 组成功和回滚。仅验证所观察区块头下的付款人账户，代币余额及授权仍依赖节点查询。未独立证明共识或主网最终性，未向公网广播。
 
+### 真实兑换第一百二十六轮（2026-12-14）
+
+BSC、Base 与 Optimism 的 DirectV2 已收录核账按[配置中的代币布局](dex-router/crates/execution-preparation/README.md)计算物理存储键。每个节点在父块和收录块核验付款人、收款人、执行器、池及 OP 手续费接收方的相关代币余额和付款人对执行器的卖币授权。代码摘要、账户证明、存储证明和合约查询必须相符，零值需证明该槽不存在。缺少布局的旧包仍可查待处理状态，不能通过已收录核账。
+
+[存储复验](integration/tools/acceptance/direct_v2_storage_proof.mjs)通过 Base 63,180,533 的 14 槽和内存链 24 槽，拒绝 177 组变异。独立 EthereumJS 对照覆盖 165 个存在槽、395 个缺失槽，拒绝 1,155 组变异。归档 WETH 运行码在本地两地址对照通过 32 次读取和 32 次拒绝。Rust 配置与准备共 28 项、前端 240 项和浏览器准备 12 组通过。[钱包回放](integration/artifacts/local/execution-round126.mV87bI/handoff/direct-v2-handoff.json)覆盖三链双向 ExactIn、ExactOut 的成功及回滚。测试布局为受控样本，仅支持经配置确认的非代理直接映射。USDC 历史存储证明不代表代理已准入。未独立证明共识或主网最终性，未向公网广播。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

@@ -52,6 +52,22 @@ const RECIPIENT: &str = "0x0000000000000000000000000000000000000034";
 const EXECUTOR: &str = "0x0000000000000000000000000000000000000035";
 const TENANT: &str = "controlled-direct-v2-quote-only";
 
+// Synthetic direct mappings for the controlled wallet replay only.
+fn layouts() -> std::collections::BTreeMap<String, xone_config::DirectV2TokenStorageLayout> {
+    [(A, 0, 1), (B, 3, 4)]
+        .map(|(token, balance_slot, allowance_slot)| {
+            (
+                token.into(),
+                xone_config::DirectV2TokenStorageLayout {
+                    code_sha256: digest(&[0x60, 1]),
+                    balance_slot,
+                    allowance_slot,
+                },
+            )
+        })
+        .into()
+}
+
 fn snapshot() -> Snapshot {
     let mut s: Snapshot =
         serde_json::from_str(include_str!("../../../../test/fixtures/evm/baseline.json")).unwrap();
@@ -240,6 +256,7 @@ fn api(s: Snapshot, url: String, configured: bool) -> Api {
                 ]
                 .into(),
                 max_allowance_code_sha256: [(A.into(), digest(&[0x60, 1]))].into(),
+                token_storage_layouts: layouts(),
                 pool_code_sha256: [(PAIR.into(), PANCAKE_PAIR_CODE_SHA256.into())].into(),
                 factory_code_sha256: PANCAKE_FACTORY_CODE_SHA256.into(),
                 op_oracle_code_sha256: None,
@@ -357,6 +374,10 @@ async fn options(api: &Api, token: &str, visible: bool) -> Value {
                 "factoryCodeSha256":cfg.factory_code_sha256,
                 "opOracleCodeSha256":cfg.op_oracle_code_sha256,
                 "tokenCodeSha256":pins,
+                "tokenStorageLayouts":{
+                    (A):{"codeSha256":digest(&[0x60,1]),"balanceSlot":0,"allowanceSlot":1},
+                    (B):{"codeSha256":digest(&[0x60,1]),"balanceSlot":3,"allowanceSlot":4}
+                },
                 "allowanceModes":modes
             })
         );
@@ -426,6 +447,14 @@ async fn catalog_requires_matching_pool_and_admin() {
     let other = format!("0x{:040x}", 90);
     cfg.token_code_sha256
         .insert(other.clone(), digest(&[0x60, 3]));
+    cfg.token_storage_layouts.insert(
+        other.clone(),
+        xone_config::DirectV2TokenStorageLayout {
+            code_sha256: digest(&[0x60, 3]),
+            balance_slot: 8,
+            allowance_slot: 9,
+        },
+    );
     cfg.max_allowance_code_sha256
         .insert(other, digest(&[0x60, 3]));
     options(&configured, &configured.config.token, true).await;

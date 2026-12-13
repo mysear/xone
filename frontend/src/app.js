@@ -1279,7 +1279,7 @@ $('directV2WalletCheck').addEventListener('click',async()=>{
       if(!current()) throw new Error();
     }
     await checkDirectV2(p,q);
-    const {verifyDirectV2Wallet}=await import('./evm-wallet.js?v=direct-v2-account');
+    const {verifyDirectV2Wallet}=await import('./evm-wallet.js?v=direct-v2-storage');
     if(!current()) throw new Error();
     const result=await verifyDirectV2Wallet(provider,p,q,preparedEvmFields(),chain(),evmFees(),current);
     await checkDirectV2(p,q);
@@ -1333,7 +1333,7 @@ $('directV2Sign').addEventListener('click',async()=>{
   $('directV2WalletStatus').textContent='正在复核交易并请求钱包仅签名…';
   try{
     await checkDirectV2(p,q);
-    const {signDirectV2Wallet,directV2ReviewPackage}=await import('./evm-wallet.js?v=direct-v2-account');
+    const {signDirectV2Wallet,directV2ReviewPackage}=await import('./evm-wallet.js?v=direct-v2-storage');
     if(!current()) throw new Error();
     const signed=await signDirectV2Wallet(provider,p,q,preparedEvmFields(),chain(),evmFees(),current);
     if(!current()) throw new Error();
@@ -1917,7 +1917,7 @@ function bindReceiptReview(prefix){
       const pack=parseQuoteResponse(new TextDecoder('utf-8',{fatal:true}).decode(bytes));
       if(pack.transactionHash!==hash) throw new Error();
       const {reviewRouter02WalletReceipt,reviewRouter02Witness,reviewDirectV2WalletReceipt,reviewDirectV2Witness}=
-        await import('./evm-wallet.js?v=direct-v2-account');
+        await import('./evm-wallet.js?v=direct-v2-storage');
       if(!current()) throw new Error();
       matched=true;
       status.textContent=options?'正在向两个节点核账并检查 finalized 标签…':'正在向钱包节点查询回执与历史状态…';
@@ -1936,7 +1936,7 @@ function bindReceiptReview(prefix){
             ' · 执行费 '+r.executionFeeWei+' wei · L1 数据费 '+r.l1FeeWei+' wei · 运营费 '+r.operatorFeeWei+' wei':'')+
           (direct?' · 交易根 '+r.transactionsRoot+' · 收据根 '+r.receiptsRoot+
             ' · 父块状态根 '+r.parentStateRoot+' · 收录块状态根 '+r.stateRoot+
-            ' · 付款人原生余额与 nonce 已验证，代币余额及授权仍依赖节点查询。':'')+
+            ' · 付款人原生余额与 nonce、代币余额及授权已验证。':'')+
           (direct && r.attributesTransactionHash?' · L1 属性交易 '+r.attributesTransactionHash+
             ' · 来源哈希 '+r.attributesSourceHash:'')+
           (options?witnessSummary(r):' · 尚未确认最终性。');

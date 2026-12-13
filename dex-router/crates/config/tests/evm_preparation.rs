@@ -72,6 +72,43 @@ fn direct_v2_requires_one_pinned_chain_and_the_matching_oracle_policy() {
 }
 
 #[test]
+fn direct_v2_storage_layouts_require_distinct_slots_and_matching_token_pins() {
+    let token = "0x0000000000000000000000000000000000000010";
+    let other = "0x0000000000000000000000000000000000000099";
+    let mut source = serde_json::to_value(direct_v2()).unwrap();
+    assert!(source.get("token_storage_layouts").is_none());
+    let layout = json!({"code_sha256":"22".repeat(32),"balance_slot":0,"allowance_slot":u32::MAX});
+    source["token_storage_layouts"] = json!({(token):layout});
+    let valid: xone_config::DirectV2PreparationConfig =
+        serde_json::from_value(source.clone()).unwrap();
+    valid.validate("evm:56").unwrap();
+    assert_eq!(serde_json::to_value(valid).unwrap(), source);
+    for (field, value) in [
+        ("balance_slot", json!(-1)),
+        ("allowance_slot", json!(1u64 << 32)),
+        ("balance_slot", json!("0")),
+        ("proxy", json!(true)),
+    ] {
+        let mut bad = source.clone();
+        bad["token_storage_layouts"][token][field] = value;
+        assert!(serde_json::from_value::<xone_config::DirectV2PreparationConfig>(bad).is_err());
+    }
+    for layouts in [
+        json!({(other):layout}),
+        json!({(token):{"code_sha256":"33".repeat(32),"balance_slot":0,"allowance_slot":1}}),
+        json!({(token):{"code_sha256":"22".repeat(32),"balance_slot":1,"allowance_slot":1}}),
+    ] {
+        source["token_storage_layouts"] = layouts;
+        let bad: xone_config::DirectV2PreparationConfig =
+            serde_json::from_value(source.clone()).unwrap();
+        assert_eq!(
+            bad.validate("evm:56").unwrap_err().0,
+            "DIRECT_V2_PREPARATION_CONFIG"
+        );
+    }
+}
+
+#[test]
 fn direct_v2_checks_runtime_pins_aliases_and_allowance_subset() {
     let mut p = direct_v2();
     assert!(p.max_allowance_code_sha256.is_empty());
