@@ -176,6 +176,8 @@ ExactIn 调用 `executeExactIn`，把第一跳实际收到的 USDC 全部投入�
 
 组合路线也可单独使用上述 `checkLfjFunding`、`checkLfjSimulation`、`checkLfjLatest` 或管理员专用的 `checkLfjSigned`。按报价中的池顺序选用执行器。节点检查包括两座池、工厂、LFJ 实现及三种代币的代码，还会读取 USDC 和 USDT 代理槽并核对实现。成功的仿真须返回与报价一致的卖出量、到账量和退回付款人的 USDC 最小单位数。最后一项见 `lfjSimulation.intermediateSurplus`，跳过仿真时为空。核签会比对相应方法的完整调用数据和最新 nonce。检查结果仅反映单个节点的状态，`ready` 仍为 `false`，不会自动提交交易。
 
+本地回放可用 `xone_simulation::lfj_settlement::reconcile_mixed` 核对单笔签名交易。调用方提供可信的报价绑定、费用上限和本地虚拟机观测。成功时，两池事件和余额变动须与固定快照报价逐项一致，包括 ExactIn 的中间量和最终实收。合约允许在最低到账量以上成交，固定快照核账的判据更严格。回滚时核对费用和 nonce，并确认代币及授权没有变化。该结果无法证明主网收录或终局。
+
 旧版执行器仅支持 ExactOut。启用 ExactIn 前需部署含 `executeExactIn` 的新版合约，并同时更新 `target`、`code_sha256` 和目标白名单。模板构建阶段不会读取节点上的运行时代码。
 
 Base 的 `aerodrome-slipstream-context` 池可与表中的 Base 池组合。动态费用按调用者的原始地址计算，缺少相应费用记录时该池不能参与报价。共享池按执行顺序更新价格、奖励和预言机观测。组合报价在 `quality.pathPolicy` 中标为 `BASE_SLIPSTREAM_SINGLE_ROUTE_ORIGIN_BOUND_EXTERNAL_CALLBACK_FUNDING` 或 `BASE_SLIPSTREAM_ORDERED_ROUTES_ORIGIN_BOUND_EXTERNAL_CALLBACK_FUNDING`。

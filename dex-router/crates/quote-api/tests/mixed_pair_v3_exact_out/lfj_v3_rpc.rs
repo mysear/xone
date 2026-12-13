@@ -10,6 +10,8 @@ mod http;
 mod rpc;
 #[path = "../launch_grid/lfj_signed.rs"]
 mod signed;
+#[path = "../launch_grid/lfj_signed_vm.rs"]
+mod signed_vm;
 use self::http::{build, build_as};
 
 pub(super) const TENANT: &str = signed::TENANT;
@@ -64,4 +66,8 @@ pub(super) async fn verify(api: &Api, rows: &mut [Value], runtime: &str) {
     }
     assert_eq!(cases.len(), rows.len());
     println!("LFJ/V3: four funding, simulation and latest checks, four ephemeral signatures, changed proxies, head, nonce, output, refund and permission rejections");
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../integration/tools/acceptance/lfj_v3.cjs");
+    let window = PathBuf::from(std::env::var_os("XONE_AVALANCHE_WINDOW").unwrap());
+    signed_vm::run(script.as_os_str(), &window, &cases);
 }

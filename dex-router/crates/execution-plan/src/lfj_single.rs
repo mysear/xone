@@ -26,7 +26,8 @@ pub struct Executor {
     pub code_sha256: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Allowance {
     pub token: String,
     pub owner: String,

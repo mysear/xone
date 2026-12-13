@@ -15,7 +15,7 @@ use xone_domain::{lfj::LfjState, singleton::ZERO_ADDRESS};
 use xone_execution_plan::{lfj_single::BoundSwap, Transaction};
 
 mod mixed;
-pub use mixed::observe_lfj_v3;
+pub use mixed::{observe_lfj_v3, validate_lfj_v3_binding};
 
 const CHAIN: &str = "evm:43114";
 const PAIR: &str = "0xd446eb1660f766d533beceef890df7a69d26f7d1";

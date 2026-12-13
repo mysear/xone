@@ -9,37 +9,62 @@ use std::{
     process::{Command, Stdio},
 };
 use xone_execution_preparation::evm_rpc::LfjFees;
-use xone_simulation::lfj_settlement::reconcile;
+use xone_simulation::lfj_settlement::{reconcile, reconcile_mixed};
 
 #[path = "lfj_block.rs"]
 mod block;
 
 pub(super) fn run(script: &OsStr, reports: &Path, cases: &[Case]) {
-    let mut child = Command::new("node")
-        .arg(script)
+    let mixed = cases[0].latest["executionAdapterVersion"] == "xone-lfj-v3/1";
+    assert_eq!(cases.len(), if mixed { 4 } else { 6 });
+    let cap = if mixed {
+        signed::MIXED_CAP
+    } else {
+        signed::SINGLE_CAP
+    };
+    let mut command = Command::new("node");
+    command.arg(script);
+    if mixed {
+        command.arg("--signed");
+    }
+    let mut child = command
         .arg(reports)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
         .expect("start LFJ signed VM");
     serde_json::to_writer(child.stdin.take().unwrap(), cases).unwrap();
     let output = child.wait_with_output().unwrap();
-    assert!(output.status.success(), "LFJ signed VM failed");
+    for stream in [&output.stdout, &output.stderr] {
+        let text = String::from_utf8_lossy(stream).to_ascii_lowercase();
+        for case in cases {
+            let wire = &case.signed_transaction;
+            assert!(
+                !text.contains(&wire[wire.len() - 48..]),
+                "signature leaked by VM"
+            );
+        }
+    }
+    assert!(
+        output.status.success(),
+        "LFJ signed VM failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let replay: Value = serde_json::from_slice(&output.stdout).unwrap();
     let observations = replay["isolated"].as_array().unwrap();
     assert_eq!(observations.len(), cases.len());
-    let stdout = std::str::from_utf8(&output.stdout)
-        .unwrap()
-        .to_ascii_lowercase();
-    let fees: LfjFees = serde_json::from_value(signed::fees(signed::SINGLE_CAP)).unwrap();
+    let fees: LfjFees = serde_json::from_value(signed::fees(cap)).unwrap();
     for (index, (case, pair)) in cases.iter().zip(observations).enumerate() {
         let wire = &case.signed_transaction;
-        assert!(!stdout.contains(&wire[2..]));
         for (key, success) in [("success", true), ("revert", false)] {
             let observed = &pair[key];
             let binding = &case.latest["binding"];
-            let report = reconcile(binding, &fees, wire, observed)
+            let settle = if mixed { reconcile_mixed } else { reconcile };
+            let report = settle(binding, &fees, wire, observed)
                 .unwrap_or_else(|e| panic!("LFJ case {index} {key}: {}", e.0));
+            let other = &cases[(index + 1) % cases.len()].signed_transaction;
+            assert!(settle(binding, &fees, other, observed).is_err());
             let receipt = &observed["receipt"];
             let before = &observed["before"];
             let tx_hash = keccak256(hex::decode(&wire[2..]).unwrap());
@@ -77,7 +102,7 @@ pub(super) fn run(script: &OsStr, reports: &Path, cases: &[Case]) {
             if success {
                 assert_eq!(report["spent"], case.latest["lfjSimulation"]["spent"]);
                 assert_eq!(report["received"], case.latest["lfjSimulation"]["received"]);
-                if index == 4 {
+                if !mixed && index == 4 {
                     let bins: Vec<_> = receipt["logs"]
                         .as_array()
                         .unwrap()
@@ -93,43 +118,101 @@ pub(super) fn run(script: &OsStr, reports: &Path, cases: &[Case]) {
                 assert_eq!(report["spent"], "0");
                 assert_eq!(report["received"], "0");
             }
-            let rejected = reject_changes(binding, &fees, wire, observed);
+            if mixed {
+                assert_eq!(before["executorMid"], "997");
+                assert_eq!(observed["after"]["executorMid"], "997");
+                for (field, amount) in [
+                    ("intermediateDelivered", &binding["mid_delivered"]),
+                    ("intermediateSpent", &binding["mid_input"]),
+                    (
+                        "intermediateSurplus",
+                        &case.latest["lfjSimulation"]["intermediateSurplus"],
+                    ),
+                ] {
+                    assert_eq!(
+                        report[field],
+                        if success {
+                            amount.as_str().unwrap()
+                        } else {
+                            "0"
+                        }
+                    );
+                }
+                println!(
+                    "LFJ/V3 case {index} {key}: mid delivered={}, spent={}, refunded={}",
+                    report["intermediateDelivered"],
+                    report["intermediateSpent"],
+                    report["intermediateSurplus"]
+                );
+            }
+            let rejected = 1 + reject_changes(binding, &fees, wire, observed, mixed);
             println!("LFJ signed VM case {index} {key}: gas={gas}, fee={}, spent={}, received={}, {rejected} changes rejected",
                 report["nativeFee"], report["spent"], report["received"]);
         }
     }
-    let blocks = replay["blocks"].as_array().unwrap();
-    block::check(cases, &fees, blocks);
+    if !mixed {
+        let blocks = replay["blocks"].as_array().unwrap();
+        block::check(cases, &fees, blocks);
+    }
 }
 
 fn quantity(value: &Value) -> u64 {
     u64::from_str_radix(value.as_str().unwrap().strip_prefix("0x").unwrap(), 16).unwrap()
 }
 
-fn reject_changes(binding: &Value, fees: &LfjFees, wire: &str, observed: &Value) -> usize {
+fn reject_changes(
+    binding: &Value,
+    fees: &LfjFees,
+    wire: &str,
+    observed: &Value,
+    mixed: bool,
+) -> usize {
+    let settle = if mixed { reconcile_mixed } else { reconcile };
     let mut count = 0;
     let mut reject = |plan: &Value, limits: &LfjFees, altered: &Value, field: &str| {
         assert!(
-            reconcile(plan, limits, wire, altered).is_err(),
+            settle(plan, limits, wire, altered).is_err(),
             "accepted changed {field}"
         );
         count += 1;
     };
-    let mut changed = binding.clone();
-    changed["allowance"]["amount"] = json!("1");
-    changed["binding_hash"] = json!("");
-    changed["binding_hash"] = json!(xone_domain::hash(&("lfj-single/1", &changed)).unwrap());
-    reject(&changed, fees, observed, "rehashed allowance");
+    let domain = if mixed { "lfj-v3/1" } else { "lfj-single/1" };
+    let fields: &[&str] = if mixed {
+        &[
+            "/allowance/amount",
+            "/mid_input",
+            "/mid_delivered",
+            "/intermediate_surplus",
+        ]
+    } else {
+        &["/allowance/amount"]
+    };
+    for field in fields {
+        let mut changed = binding.clone();
+        *changed.pointer_mut(field).unwrap() = json!("1");
+        changed["binding_hash"] = json!("");
+        changed["binding_hash"] = json!(xone_domain::hash(&(domain, &changed)).unwrap());
+        reject(&changed, fees, observed, field);
+    }
     let mut limits = fees.clone();
     limits.gas_limit += 1;
     reject(binding, &limits, observed, "gas limit");
     if observed["receipt"]["status"] == "0x1" {
-        let mut altered = observed.clone();
-        let log = &mut altered["receipt"]["logs"][0];
-        let mut data = hex::decode(&log["data"].as_str().unwrap()[2..]).unwrap();
-        data[63] ^= 1;
-        log["data"] = json!(format!("0x{}", hex::encode(data)));
-        reject(binding, fees, &altered, "Swap input");
+        let logs = observed["receipt"]["logs"].as_array().unwrap();
+        if mixed {
+            assert!(logs.len() >= 2);
+            let mut altered = observed.clone();
+            altered["receipt"]["logs"].as_array_mut().unwrap().reverse();
+            reject(binding, fees, &altered, "Swap order");
+        }
+        for i in 0..logs.len() {
+            let mut altered = observed.clone();
+            let log = &mut altered["receipt"]["logs"][i];
+            let mut data = hex::decode(&log["data"].as_str().unwrap()[2..]).unwrap();
+            data[63] ^= 1;
+            log["data"] = json!(format!("0x{}", hex::encode(data)));
+            reject(binding, fees, &altered, "Swap amount");
+        }
     }
     for (path, replacement) in [
         ("/block/transactions", json!([])),
@@ -157,15 +240,22 @@ fn reject_changes(binding: &Value, fees: &LfjFees, wire: &str, observed: &Value)
         *field = replacement;
         reject(binding, fees, &altered, path);
     }
-    for key in [
-        "nonce",
-        "native",
-        "allowance",
-        "payerSell",
-        "recipientBuy",
-        "poolSell",
-        "poolBuy",
-    ] {
+    let pool_fields: &[&str] = if mixed {
+        &[
+            "payerMid",
+            "executorMid",
+            "firstSell",
+            "firstMid",
+            "secondMid",
+            "secondBuy",
+        ]
+    } else {
+        &["poolSell", "poolBuy"]
+    };
+    for &key in ["nonce", "native", "allowance", "payerSell", "recipientBuy"]
+        .iter()
+        .chain(pool_fields)
+    {
         let mut altered = observed.clone();
         let balance = altered["after"][key]
             .as_str()

@@ -8,7 +8,7 @@ use crate::{
     lfj_single::{Allowance, Executor},
     verify_plan_hash, word, Context, Plan, Transaction,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use tiny_keccak::{Hasher, Keccak};
 use xone_domain::{err, hash, lfj, Amount, Pool, Result, SnapshotRef};
@@ -22,7 +22,8 @@ const USDC: &str = "0xb97ef9ef8734c71904d8002f8b6bc66dd9c48a6e";
 const UNSUPPORTED: &str = "EXECUTION_ADAPTER_UNSUPPORTED";
 const MISMATCH: &str = "EXECUTION_QUOTE_MISMATCH";
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BoundSwap {
     pub transaction: Transaction,
     pub executor: Executor,

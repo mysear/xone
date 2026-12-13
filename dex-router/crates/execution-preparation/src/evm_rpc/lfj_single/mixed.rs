@@ -47,8 +47,30 @@ pub(super) async fn check_deployments(rpc: &mut Rpc, usdc: &Value, control: &Val
     rpc.code(USDT_IMPL, USDT_IMPL_SHA, false).await
 }
 
-fn validate_call(bound: &BoundSwap, timestamp: u64) -> Result<u64> {
+/// Check a trusted binding against its own commitment, allowance and ABI.
+/// Returns the recipient and expiry. Pool state still needs a separate witness.
+pub fn validate_lfj_v3_binding(bound: &BoundSwap, timestamp: u64) -> Result<(String, u64)> {
     let tx = &bound.transaction;
+    let auth = &bound.allowance;
+    let mut canonical = serde_json::to_value(bound).map_err(|_| err("HASH_ENCODING"))?;
+    canonical["binding_hash"] = "".into();
+    if tx.chain_key != CHAIN
+        || bound.pool_state_hashes.len() != 2
+        || [PAIR, UNI]
+            .iter()
+            .any(|id| !bound.pool_state_hashes.get(*id).is_some_and(|h| digest(h)))
+        || !digest(&bound.plan_hash)
+        || hash(&("lfj-v3/1", canonical))? != bound.binding_hash
+        || !digest(&bound.executor.code_sha256)
+        || tx.to != bound.executor.target
+        || tx.value != Amount::zero()
+        || auth.owner != tx.from
+        || auth.spender != tx.to
+        || auth.token != if bound.lfj_first { BTC } else { USDT }
+        || auth.amount != bound.max_input
+    {
+        return Err(err(INVALID));
+    }
     let exact_out = tx.data.starts_with(&selector(
         "execute(bool,address,address,uint256,uint256,uint256,uint256,uint256,uint256)",
     ));
@@ -119,7 +141,7 @@ fn validate_call(bound: &BoundSwap, timestamp: u64) -> Result<u64> {
     {
         return Err(err(INVALID));
     }
-    Ok(expiry)
+    Ok((recipient, expiry))
 }
 
 fn validate<'a>(
@@ -146,10 +168,7 @@ fn validate<'a>(
     let block = &snapshot.block;
     let tx = &bound.transaction;
     let auth = &bound.allowance;
-    let mut canonical = serde_json::to_value(bound).map_err(|_| err("HASH_ENCODING"))?;
-    canonical["binding_hash"] = "".into();
     if block.chain_key != CHAIN
-        || tx.chain_key != CHAIN
         || !block.hash.strip_prefix("0x").is_some_and(digest)
         || !block.parent_hash.strip_prefix("0x").is_some_and(digest)
         || state.block_number != block.number_or_slot
@@ -179,16 +198,6 @@ fn validate<'a>(
         || core.code_sha256 != UNI_SHA
         || core.factory != UNI_FACTORY
         || core.factory_code_sha256 != UNI_FACTORY_SHA
-        || bound.pool_state_hashes.len() != 2
-        || !digest(&bound.plan_hash)
-        || hash(&("lfj-v3/1", canonical))? != bound.binding_hash
-        || !digest(&bound.executor.code_sha256)
-        || tx.to != bound.executor.target
-        || tx.value != Amount::zero()
-        || auth.owner != tx.from
-        || auth.spender != tx.to
-        || auth.token != if bound.lfj_first { BTC } else { USDT }
-        || auth.amount != bound.max_input
     {
         return Err(err(INVALID));
     }
@@ -201,7 +210,7 @@ fn validate<'a>(
         surplus: Some(&bound.intermediate_surplus),
         pair,
         state,
-        expiry: validate_call(bound, state.timestamp)?,
+        expiry: validate_lfj_v3_binding(bound, state.timestamp)?.1,
     })
 }
 

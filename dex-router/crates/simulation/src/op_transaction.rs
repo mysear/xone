@@ -276,6 +276,15 @@ pub fn authenticate_lfj_v3(
     expected_hash: &str,
     signed: &str,
 ) -> Result<String> {
+    authenticated_lfj_v3_call(tx, fees, expected_hash, signed).map(|call| call.signing)
+}
+
+pub(crate) fn authenticated_lfj_v3_call(
+    tx: &xone_execution_plan::Transaction,
+    fees: &xone_execution_preparation::evm_rpc::LfjFees,
+    expected_hash: &str,
+    signed: &str,
+) -> Result<AuthenticatedCall> {
     let mismatch = || err("LFJ_V3_SIGNED_MISMATCH");
     let data = tx.data.strip_prefix("0x").ok_or_else(mismatch)?;
     let hex_len = |words: usize| 2 * (4 + words * 32);
@@ -294,9 +303,7 @@ pub fn authenticate_lfj_v3(
     if !data.starts_with(&selector) {
         return Err(mismatch());
     }
-    authenticate_bound_call(tx, fees, expected_hash, signed, 43114, words)
-        .map(|call| call.signing)
-        .map_err(|_| mismatch())
+    authenticate_bound_call(tx, fees, expected_hash, signed, 43114, words).map_err(|_| mismatch())
 }
 
 pub(crate) struct AuthenticatedCall {

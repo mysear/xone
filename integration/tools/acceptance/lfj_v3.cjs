@@ -77,7 +77,160 @@ function archive(block, pair) {
     return {read, slots};
 }
 
-async function run(raw, orders, last, compiled) {
+// Ganache otherwise uses a temporary directory even for an in-process chain.
+// Provide the binary LevelDOWN operations used by this fresh, unforked VM.
+function memoryStore() {
+    const {AbstractLevelDOWN, AbstractIterator} = runtime('ganache/node_modules/abstract-leveldown');
+    const entries = new Map();
+    const id = key => Buffer.from(key).toString('hex');
+    class Store extends AbstractLevelDOWN {
+        _get(key, options, done) {
+            const value = entries.get(id(key));
+            if (!value) return super._get(key, options, done);
+            this._nextTick(done, null, Buffer.from(value));
+        }
+        _put(key, value, options, done) {
+            entries.set(id(key), Buffer.from(value));
+            this._nextTick(done);
+        }
+        _del(key, options, done) {
+            entries.delete(id(key));
+            this._nextTick(done);
+        }
+        _batch(ops, options, done) {
+            for (const {type, key, value} of ops) {
+                if (type === 'put') entries.set(id(key), Buffer.from(value));
+                else if (type === 'del') entries.delete(id(key));
+                else throw new Error('Unsupported batch operation');
+            }
+            this._nextTick(done);
+        }
+        _iterator(opts) {
+            const rows = [...entries].filter(([key]) =>
+                (opts.gte === undefined || key >= id(opts.gte)) && (opts.gt === undefined || key > id(opts.gt)) &&
+                (opts.lte === undefined || key <= id(opts.lte)) && (opts.lt === undefined || key < id(opts.lt)));
+            rows.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+            if (opts.reverse) rows.reverse();
+            const iterator = new AbstractIterator(this);
+            let index = 0;
+            iterator._next = done => {
+                if (index === rows.length || index === opts.limit) return this._nextTick(done);
+                const [key, value] = rows[index++];
+                this._nextTick(done, null, opts.keys ? Buffer.from(key, 'hex') : undefined,
+                    opts.values ? Buffer.from(value) : undefined);
+            };
+            return iterator;
+        }
+    }
+    return new Store();
+}
+
+// Only the disposable in-process provider receives the temporary envelopes.
+// Never include the signature in the output or in error diagnostics.
+async function replaySigned(orders, compiled, last, vm) {
+    const {rpc, set, checkTrace, resetTrace, seed, liquidity} = vm;
+    const [{pool_id: v3, token0: usdt}, {pool_id: lb, token0: btc, token1: usd, lfj: s}] = last.pools;
+    const decimal = value => String(BigInt(value === '0x' ? 0 : value));
+    const storage = async (token, slot) => decimal(await rpc('eth_getStorageAt', token, slot, 'latest'));
+    const balance = (token, account) => storage(token, mapping(account, 0));
+    const root = await rpc('eth_getBlockByNumber', 'latest', false);
+    const isolated = [], owners = new Set();
+    assert.equal(orders.length, 4);
+    for (const [i, {latest, signedTransaction}] of orders.entries()) {
+        const first = i % 2 === 0, exactIn = i >= 2;
+        const {binding, callerNativeBalance, callerBalance, callerApproval} = latest;
+        assert.equal(latest.authority, 'LATEST_BLOCK_RPC');
+        assert.equal(latest.lfjSimulation.quoteBlockHash, last.reference.block.hash);
+        assert.equal(latest.quoteKind, exactIn ? 'EXACT_IN' : 'EXACT_OUT');
+        assert.equal(binding.lfj_first, first);
+        assert.deepEqual(binding.executor, compiled.config);
+        const tx = ethers.utils.parseTransaction(signedTransaction);
+        const {type, chainId, nonce, to, value, data, gasLimit, maxFeePerGas, maxPriorityFeePerGas, accessList} = tx;
+        assert.equal(type, 2);
+        assert.equal(chainId, 43114);
+        assert.equal(nonce, 9);
+        assert.equal(to.toLowerCase(), target);
+        assert(value.isZero());
+        assert.deepEqual(accessList, []);
+        assert.equal(ethers.utils.serializeTransaction({type, chainId, nonce, to, value, data,
+            gasLimit, maxFeePerGas, maxPriorityFeePerGas, accessList}), latest.lfjFees.unsignedTransaction);
+        const owner = tx.from.toLowerCase();
+        assert(!owners.has(owner));
+        owners.add(owner);
+        assert.deepEqual(binding.transaction, {chain_key: 'evm:43114', from: owner, to: target, value: '0', data});
+        const [direction, caller, dest, input] = compiled.abi.decodeFunctionData(exactIn ? 'executeExactIn' : 'execute', data);
+        const recipient = dest.toLowerCase(), dx = BigInt(input.toString());
+        assert.equal(direction, first);
+        assert.equal(caller.toLowerCase(), owner);
+        assert.equal(recipient, latest.recipient);
+        assert.equal(binding.max_input, String(dx));
+        assert.equal(callerApproval.observedAllowance, String(dx));
+        assert.equal(callerNativeBalance, '1000000000000000000');
+        const [sell, buy, a, b] = first ? [btc, usdt, lb, v3] : [usdt, btc, v3, lb];
+        const allowanceSlot = mapping(target, mapping(owner, 1));
+        async function balances() {
+            const point = {
+                nonce: decimal(await rpc('eth_getTransactionCount', owner, 'latest')),
+                native: decimal(await rpc('eth_getBalance', owner, 'latest')),
+                payerSell: await balance(sell, owner), recipientBuy: await balance(buy, recipient),
+                allowance: await storage(sell, allowanceSlot), payerMid: await balance(usd, owner),
+                executorMid: await balance(usd, target), firstSell: await balance(sell, a),
+                firstMid: await balance(usd, a), secondMid: await balance(usd, b), secondBuy: await balance(buy, b),
+            };
+            const reserves = first ? packed(point.firstSell, point.firstMid) : packed(point.secondBuy, point.secondMid);
+            assert.equal(await storage(lb, word(5)), String(reserves));
+            return point;
+        }
+        async function mine(success) {
+            const checkpoint = await rpc('evm_snapshot');
+            const allowance = success ? dx : dx - 1n;
+            await set(sell, mapping(owner, 0), callerBalance.observedBalance);
+            await set(sell, allowanceSlot, allowance);
+            await rpc('evm_setAccountNonce', owner, '0x9');
+            await rpc('evm_setAccountBalance', owner, ethers.utils.hexValue(BigInt(callerNativeBalance)));
+            const before = await balances();
+            assert.deepEqual(before, {
+                nonce: '9', native: callerNativeBalance, payerSell: callerBalance.observedBalance,
+                recipientBuy: '0', allowance: String(allowance), payerMid: '0', executorMid: String(seed),
+                firstSell: String(first ? s.raw_reserve0 : liquidity), firstMid: String(first ? s.raw_reserve1 : liquidity),
+                secondMid: String(first ? liquidity : s.raw_reserve1), secondBuy: String(first ? liquidity : s.raw_reserve0),
+            });
+            resetTrace();
+            await rpc('miner_stop');
+            assert.equal(await rpc('eth_sendRawTransaction', signedTransaction), tx.hash);
+            await rpc('evm_mine', s.timestamp + 2);
+            const block = await rpc('eth_getBlockByNumber', 'latest', false);
+            assert.deepEqual(block.transactions, [tx.hash]);
+            assert.equal(BigInt(block.timestamp), BigInt(s.timestamp + 2));
+            const receipt = await rpc('eth_getTransactionReceipt', tx.hash);
+            const transaction = await rpc('eth_getTransactionByHash', tx.hash);
+            for (const key of ['r', 's', 'v', 'yParity', 'raw']) delete transaction[key];
+            assert.equal(receipt.status, success ? '0x1' : '0x0');
+            assert.equal(receipt.blockHash, block.hash);
+            if (success) checkTrace();
+            const after = await balances();
+            const fee = BigInt(receipt.gasUsed) * BigInt(receipt.effectiveGasPrice);
+            const expected = {...before, nonce: '10', native: String(BigInt(before.native) - fee)};
+            if (success) {
+                const mid = BigInt(binding.mid_input), gross = BigInt(binding.mid_delivered);
+                const dy = BigInt(binding.expected_output);
+                Object.assign(expected, {payerSell: String(BigInt(before.payerSell) - dx), allowance: '0',
+                    recipientBuy: String(dy), payerMid: String(gross - mid),
+                    firstSell: String(BigInt(before.firstSell) + dx), firstMid: String(BigInt(before.firstMid) - gross),
+                    secondMid: String(BigInt(before.secondMid) + mid), secondBuy: String(BigInt(before.secondBuy) - dy)});
+            }
+            assert.deepEqual(after, expected);
+            await rpc('miner_start');
+            assert(await rpc('evm_revert', checkpoint));
+            assert.equal((await rpc('eth_getBlockByNumber', 'latest', false)).hash, root.hash);
+            return {block, transaction, receipt, before, after};
+        }
+        isolated.push({success: await mine(true), revert: await mine(false)});
+    }
+    return {isolated};
+}
+
+async function run(raw, orders, last, compiled, signed) {
     const {config, runtime, abi, token} = compiled;
     const [uni, pair] = last.pools;
     const {pool_id: lb, lfj: s, token0: btc, token1: usd} = pair;
@@ -136,6 +289,16 @@ async function run(raw, orders, last, compiled) {
         }
         if (data.opcode.name === 'SSTORE') writes.set(account + word(data.stack.at(-1)), BigInt(data.stack.at(-2)));
     });
+    function resetTrace() {
+        reads.clear();
+        writes.clear();
+        executed.clear();
+    }
+    function checkTrace() {
+        for (const addr of [lb, s.implementation, v3]) assert(executed.has(addr));
+        for (const key of reads) assert(installed.has(key) || modeled.some(k => v3 + k === key), 'unknown slot ' + key);
+    }
+    if (signed) return replaySigned(orders, compiled, last, {rpc, set, checkTrace, resetTrace, seed, liquidity});
     const rows = [];
     for (const [index, {request: req, response: q, build, rpc: evidence}] of orders.entries()) {
         const first = index % 2 === 0;
@@ -186,15 +349,12 @@ async function run(raw, orders, last, compiled) {
         await assert.rejects(call(data), /revert/);
         await set(usd, mapping(lb, 0), s.raw_reserve1);
         const boundary = exactIn ? await call(encode({4: dy})) : undefined;
-        reads.clear();
-        writes.clear();
-        executed.clear();
+        resetTrace();
         const result = evidence ? await rpc('eth_call', evidence.call[0], 'latest') : await call(build.transaction.data);
         if (exactIn) assert.equal(result, boundary);
         const observed = abi.decodeFunctionResult(method, result).map(String);
         assert.deepEqual(observed, [dx, dy, refund].map(String));
-        for (const addr of [lb, s.implementation, v3]) assert(executed.has(addr));
-        for (const key of reads) assert(installed.has(key) || modeled.some(k => v3 + k === key), 'unknown slot ' + key);
+        checkTrace();
         const balance = (token, account, n) => assert.equal(writes.get(token + mapping(account, 0)), n);
         balance(sell, caller, budget - dx);
         assert.equal(writes.get(sell + allowance), 0n);
@@ -223,28 +383,39 @@ async function main() {
     if (process.argv.length === 3 && process.argv[2] === '--runtime') return console.log(compiled.runtime);
     if (process.argv.length === 3 && process.argv[2] === '--compile') return console.log(JSON.stringify(compiled.config));
     if (process.env.XONE_LFJ_V3_RUNTIME) assert.equal(process.env.XONE_LFJ_V3_RUNTIME, compiled.runtime);
-    assert.equal(process.argv.length, 5);
     const [quotes, window, output] = process.argv.slice(2);
-    const inputs = [quotes, window].map(file => fs.readFileSync(file));
+    const signed = quotes === '--signed';
+    assert.equal(process.argv.length, signed ? 4 : 5);
+    const windowBytes = fs.readFileSync(window);
+    const quoteBytes = signed ? null : fs.readFileSync(quotes);
     // Hash the original JSON with Python to preserve wide integers.
-    execFileSync('python3.11', ['-c', [
+    // Keep signed orders out of subprocesses, including Python diagnostics.
+    execFileSync('python3.11', ['-c', (signed ? [
+        'import json, sys',
+        'from grid_avalanche_paths import canonical, require, REFERENCE, BLOCK_POOLS',
+        'last = json.load(sys.stdin)["successors"][-1]',
+        'ref = last["reference"]',
+        'require(canonical(ref) == REFERENCE and canonical([ref["block"], last["pools"]]) == BLOCK_POOLS, "unexpected snapshot")',
+    ] : [
         'import json, os, sys',
         'from grid_avalanche_paths import verify_window',
         'orders, snapshot = json.load(sys.stdin)',
         'verify_window(orders, snapshot["successors"][-1], require_build=True, require_both=os.getenv("XONE_LFJ_V3_BOTH") == "1")',
-    ].join('\n')], {
+    ]).join('\n')], {
         cwd: __dirname,
-        input: Buffer.concat([Buffer.from('['), inputs[0], Buffer.from(','), inputs[1], Buffer.from(']')]),
+        input: signed ? windowBytes : Buffer.concat([Buffer.from('['), quoteBytes, Buffer.from(','), windowBytes, Buffer.from(']')]),
     });
-    const [orders, report] = inputs.map(data => JSON.parse(data));
-    const last = report.successors.at(-1);
+    const orders = JSON.parse(signed ? fs.readFileSync(0) : quoteBytes);
+    const last = JSON.parse(windowBytes).successors.at(-1);
     const raw = ganache.provider({logging: {quiet: true}, wallet: {deterministic: true},
+        ...(signed ? {database: {db: memoryStore()}} : {}),
         chain: {chainId: 43114, hardfork: 'shanghai', time: new Date(last.reference.block.timestamp_ms)},
         miner: {timestampIncrement: 0}});
     try {
-        const result = await run(raw, orders, last, compiled);
-        result.quotes_sha256 = sha(inputs[0]);
-        result.window_sha256 = sha(inputs[1]);
+        const result = await run(raw, orders, last, compiled, signed);
+        if (signed) return process.stdout.write(JSON.stringify(result));
+        result.quotes_sha256 = sha(quoteBytes);
+        result.window_sha256 = sha(windowBytes);
         fs.writeFileSync(output, JSON.stringify(result, null, 2) + '\n', {flag: 'wx'});
         console.log('Verified ' + result.rows.length + ' original LFJ/V3 swaps including intermediate balances and ' +
             result.rows.reduce((n, row) => n + row.rejected.length, 0) + ' rejected calls.');
@@ -253,4 +424,10 @@ async function main() {
     }
 }
 
-main().catch(error => { console.error(error); process.exitCode = 1; });
+main().catch(error => {
+    if (process.argv[2] === '--signed') {
+        const at = error.stack?.match(/lfj_v3\.cjs:\d+:\d+/);
+        console.error('LFJ/V3 signed replay failed', at?.[0] || '');
+    } else console.error(error);
+    process.exitCode = 1;
+});
