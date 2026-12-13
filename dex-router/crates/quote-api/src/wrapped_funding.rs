@@ -363,9 +363,9 @@ pub(super) fn bind(
     seq: Option<&xone_simulation::evm_fixture::WrapSequence>,
 ) -> Result<Option<Commitment>> {
     let bad = || err("SIMULATION_WRAP_SOURCE");
-    // Standalone V3 has its own binding and no V2 funding plan.
-    // check_v3_binding separately enforces exclusive worker modes.
-    if req.v3.is_some() {
+    // Standalone and prepared V3 swaps each check their own exclusive
+    // binding. Neither accepts a V2 wrap source or a wrap sequence.
+    if req.v3.is_some() || req.pancake_v3.is_some() {
         return if source.is_none() && seq.is_none() {
             Ok(None)
         } else {

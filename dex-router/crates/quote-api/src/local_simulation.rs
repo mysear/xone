@@ -23,6 +23,7 @@ use xone_domain::{err, hash, Amount, Result};
 #[cfg(test)]
 use xone_execution_plan::ExecutorIdentity;
 use xone_execution_plan::{
+    pancake_v3,
     ordered_v2::{self, SplitPlan},
     BoundEvmExactOutExecution, BoundEvmExecution, Transaction,
 };
@@ -30,12 +31,12 @@ use xone_simulation::{
     evm_fixture::{
         FixtureState, NativeFeeMeasurements, SimulationBudget, TransactionContext,
         MIXED_V2_V3_SIMULATOR_VERSION, SINGLETON_SIMULATOR_VERSION, TRIDENT_SIMULATOR_VERSION,
-        ARBITRUM_V3_SIMULATOR_VERSION, V3_SWAP_SIMULATOR_VERSION,
+        ARBITRUM_V3_SIMULATOR_VERSION, PANCAKE_V3_SIMULATOR_VERSION, V3_SWAP_SIMULATOR_VERSION,
     },
     revm_backend::StateImage,
     worker::{
         executable_sha256, LocalSimulationBundle, SignedEvmTransaction, SingletonOrder,
-        WorkerMixed, WorkerOpUser, WorkerPreparation, WorkerRequest, WorkerResponse, WorkerSharedDag,
+        WorkerMixed, WorkerOpUser, WorkerPancakeV3, WorkerPreparation, WorkerRequest, WorkerResponse, WorkerSharedDag,
         WorkerSharedPrefix, WorkerSharedSuffix, WorkerSingleton, WorkerSplit, WorkerTrident, WorkerV3,
         MAX_WORKER_INPUT_BYTES, MAX_WORKER_OUTPUT_BYTES, WORKER_PROTOCOL,
     },
@@ -456,6 +457,7 @@ impl StandaloneCommitment {
         match self.simulator_version {
             V3_SWAP_SIMULATOR_VERSION | ARBITRUM_V3_SIMULATOR_VERSION => Some("v3_caller_allowance_before"),
             MIXED_V2_V3_SIMULATOR_VERSION => Some("mixed_caller_allowance_before"),
+            PANCAKE_V3_SIMULATOR_VERSION => Some("pancake_caller_allowance_before"),
             _ => None,
         }
     }
@@ -646,7 +648,26 @@ impl PreparedExecution {
         let mut standalone_commitment = None;
         let v3 = request.check_v3_binding().map_err(|_| Failure::new("SIMULATION_WORKER_BINDING", "v3_swap"))?;
         let mixed = request.check_mixed_binding().map_err(|_| Failure::new("SIMULATION_WORKER_BINDING", "mixed_swap"))?;
-        let (binding_hash, transaction, executor, quote_kind) = if let Some((mixed, bound)) = mixed {
+        let pancake = request.check_pancake_binding()
+            .map_err(|_| Failure::new("SIMULATION_WORKER_BINDING", "pancake_v3"))?;
+        let (binding_hash, transaction, executor, quote_kind) = if let Some((order, bound)) = pancake {
+            let (context, _, kind) = order.plan.scope();
+            approval = Some(crate::evm_approval::Requirement {
+                token: context.sell_token.clone(),
+                owner: context.caller.clone(),
+                spender: bound.transaction().to.clone(),
+                input: bound.required_input().clone(),
+            });
+            standalone_commitment = Some(StandaloneCommitment {
+                simulator_version: PANCAKE_V3_SIMULATOR_VERSION,
+                context: context.clone(),
+                fixture_hash: hash(&request.fixture).map_err(|_| Failure::new("SIMULATION_WORKER_BINDING", "fixture"))?,
+                budget: request.budget.clone(),
+                signed_transaction_hash: None,
+                route_limits: None,
+            });
+            (bound.binding_hash().to_owned(), bound.transaction().clone(), json!(bound.executor()), kind)
+        } else if let Some((mixed, bound)) = mixed {
             let (context, _, kind) = mixed.plan.scope();
             let input = Amount::checked(bound.legs.iter().map(|leg| &leg.quoted_input.0).sum())
                 .map_err(|_| Failure::new("SIMULATION_WORKER_BINDING", "mixed_swap"))?;
@@ -906,6 +927,42 @@ impl LocalSimulation {
     pub(crate) fn fixture(&self) -> &xone_simulation::evm_fixture::FixtureState {
         &self.bundle.fixture
     }
+    #[cfg(test)]
+    pub(crate) fn set_test_worker(&mut self, path: PathBuf) {
+        self.worker_sha256 = executable_sha256(&path).unwrap();
+        self.worker_path = path;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prepared_request(
+        &self,
+        config: &ConfigSnapshot,
+        cached: &Selection,
+        prepared: WorkerPreparation,
+    ) -> WorkerRequest {
+        self.worker_request(config, cached, Some(prepared), None, None, 20_000).unwrap()
+    }
+
+    pub(super) fn covers_pancake_pool(
+        &self,
+        pool: &xone_domain::Pool,
+        tokens: &BTreeMap<String, String>,
+    ) -> bool {
+        let Some(executor) = &self.bundle.executor else { return false; };
+        self.uses_pancake_router()
+            && pancake_v3::supports_pool(pool, tokens)
+            && self.fixture_code_matches(&executor.target, &executor.code_sha256)
+            && self.fixture_code_matches(&executor.factory, &executor.factory_code_sha256)
+            && pool.v3.as_ref().is_some_and(|v| self.fixture_code_matches(&pool.pool_id, &v.code_sha256))
+            && [&pool.token0, &pool.token1].into_iter()
+                .all(|token| self.fixture_code_matches(token, &tokens[token]))
+    }
+    pub(super) fn uses_pancake_router(&self) -> bool {
+        self.bundle.executor.as_ref().is_some_and(|executor| {
+            self.fixture().state_anchor.chain_key == pancake_v3::CHAIN
+                && executor.target == pancake_v3::ROUTER
+        })
+    }
     pub(super) fn verified_route_scope<'a>(
         &self,
         config: &ConfigSnapshot,
@@ -1096,6 +1153,37 @@ impl LocalSimulation {
         }
         let allowed = sim.evm_allowed_targets(&anchor.chain_key);
         let env = &bundle.fixture.execution_environment;
+        let pinned = pancake_v3::executor();
+        if let Some(executor) = bundle.executor.as_ref().filter(|e| {
+            e.adapter_version == pinned.adapter_version
+                || (anchor.chain_key == pancake_v3::CHAIN && e.target == pinned.target)
+        }) {
+            if hash(executor)? != hash(&pinned)?
+                || config.config.api.pancake_v3_preparation.is_none()
+                || anchor.chain_key != pancake_v3::CHAIN
+                || anchor.genesis_hash != pancake_v3::GENESIS
+                || anchor.state_root.is_none()
+                || anchor.base_fee_per_gas.is_none()
+                || anchor.block_number.checked_add(1) != Some(env.block_number)
+                || env.parent_hash != anchor.block_hash
+                || env.block_hash == anchor.block_hash
+                || env.timestamp < anchor.timestamp
+                || !bundle.fixture.block_hashes.iter().any(|entry| {
+                    entry.number == anchor.block_number && entry.hash == anchor.block_hash
+                })
+                || env.chain_id != 56
+                || bundle.transaction_context.chain_id != 56
+                || env.fork != "shanghai"
+                || env.parent_beacon_block_root.is_some()
+                || bundle.v3_executor.is_some() || bundle.mixed_executor.is_some()
+                || bundle.split_executor.is_some() || bundle.shared_suffix_executor.is_some()
+                || bundle.shared_prefix_executor.is_some() || bundle.shared_dag_executor.is_some()
+                || bundle.wrap_replay.is_some() || bundle.approval_replay.is_some()
+                || bundle.op_attributes_calldata.is_some()
+            {
+                return Err(err("SIMULATION_STATE_EXECUTOR_MODE"));
+            }
+        }
         // Never accept an Ethereum environment with invented beacon fields
         // as the local V3 execution model for Arbitrum One. The fixture
         // image separately validates both headers and the pinned genesis.
@@ -1821,6 +1909,28 @@ impl LocalSimulation {
     ) -> std::result::Result<WorkerRequest, Failure> {
         self.validate_price_identity(cached)?;
         let allowed = config.config.simulation.evm_allowed_targets(&cached.context().chain_key);
+        let pancake = if cached.paths().iter().flat_map(|edges| edges.iter())
+            .any(|edge| edge.protocol == pancake_v3::PROFILE)
+        {
+            let unsupported = || Failure::new("EXECUTION_ADAPTER_UNSUPPORTED", "pancake_v3");
+            let cfg = config.config.api.pancake_v3_preparation.as_ref().ok_or_else(unsupported)?;
+            if prepared.is_none() || signed.is_some() || shared_candidate.is_some()
+                || !allowed.iter().any(|target| target == pancake_v3::ROUTER)
+            {
+                return Err(unsupported());
+            }
+            let order = WorkerPancakeV3 {
+                plan: cached.standalone_order(),
+                token_code_sha256: cfg.token_code_sha256.clone(),
+            };
+            let bound = order.bind(&cached.view().pools).map_err(|_| unsupported())?;
+            if !self.covers_pancake_pool(bound.pool(), &cfg.token_code_sha256) {
+                return Err(unsupported());
+            }
+            Some(order)
+        } else {
+            None
+        };
         let mixed = if shared_candidate.is_none() { self.mixed_order(cached, allowed) } else { None };
         let v3 = if shared_candidate.is_none() && mixed.is_none() {
             self.v3_order(cached, allowed).map_err(|e| Failure::new(&e.0, "binding"))?
@@ -1879,7 +1989,9 @@ impl LocalSimulation {
         if signed_op_supported && self.has_op_source() && signed.is_none() {
             return Err(Failure::new("SIMULATION_OP_SIGNATURE_REQUIRED_OR_UNSUPPORTED", "op_authentication"));
         }
-        let (bound, exact_out_bound) = if split.is_some()
+        let (bound, exact_out_bound) = if pancake.is_some() {
+            (None, None)
+        } else if split.is_some()
             || singleton.is_some()
             || trident.is_some()
             || v3.is_some()
@@ -1956,6 +2068,7 @@ impl LocalSimulation {
                 .unwrap_or_else(|| self.bundle.transaction_context.clone())
         };
         let request = WorkerRequest {
+            pancake_v3: pancake,
             mixed,
             v3,
             trident,
@@ -2608,7 +2721,7 @@ fn diagnostic_response(
                 ));
             }
         }
-        let evidence = requirement.disclose(
+        let mut evidence = requirement.disclose(
             allowance.as_ref(),
             &commitment.binding_hash,
             if allowance.is_some() {
@@ -2617,6 +2730,9 @@ fn diagnostic_response(
                 "UNAVAILABLE"
             },
         );
+        if outcome["simulator_version"] == PANCAKE_V3_SIMULATOR_VERSION {
+            evidence["scope"] = "CALLER_ERC20_ALLOWANCE_FOR_INPUT_LIMIT".into();
+        }
         costs["approvalNative"] = evidence["additionalApprovalNative"].clone();
         costs["callerApproval"] = evidence;
     }
@@ -3624,6 +3740,7 @@ mod tests {
         )
         .unwrap();
         let request = WorkerRequest {
+            pancake_v3: None,
             mixed: None,
             v3: None,
             trident: None,
@@ -3990,6 +4107,7 @@ mod tests {
         )
         .unwrap();
         let request = WorkerRequest {
+            pancake_v3: None,
             mixed: None,
             v3: None,
             trident: None,

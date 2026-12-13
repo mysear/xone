@@ -1422,10 +1422,7 @@ async fn resolve(
             clock_ms(),
         )?),
         Bound::PancakeV3(b) => {
-            let prepared = evm::prepare_bound(
-                b.context(), b.snapshot(), b.plan_hash(), b.binding_hash(), b.transaction(),
-                b.required_input(), &observed, &fees, clock_ms(),
-            )?;
+            let prepared = evm::prepare_pancake_v3(b, &observed, &fees, clock_ms())?;
             if prepared.ready {
                 let tx = b.transaction();
                 let result = rpc.call("eth_call", json!([{

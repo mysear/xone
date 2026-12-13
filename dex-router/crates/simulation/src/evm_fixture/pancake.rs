@@ -3,6 +3,7 @@
 use super::*;
 use v3_storage::{observation_word, pack, pack_amount, pack_cumulative};
 use xone_execution_plan::pancake_v3::{self, BoundSwap};
+use xone_execution_preparation::evm::FundingObservation;
 
 pub const PANCAKE_V3_SIMULATOR_VERSION: &str = "provided-local-state/pancake-v3-shanghai-v1";
 const LM_SLOT: u64 = 0x10008;
@@ -186,7 +187,11 @@ fn balances(
             "allowance(address,address)",
             &[address_word(&c.caller)?, address_word(router)?],
         ),
-        phase,
+        if phase == "pancake_before" {
+            "pancake_caller_allowance_before"
+        } else {
+            "pancake_caller_allowance_after"
+        },
         32,
     )?;
     Ok(Balances {
@@ -282,6 +287,17 @@ pub fn simulate_pancake_v3(
     budget: &SimulationBudget,
     control: core::ExecutionControl,
 ) -> Result<SimulationOutcome> {
+    simulate_pancake_v3_with_funding(bound, fixture, tx, budget, control, None)
+}
+
+pub(crate) fn simulate_pancake_v3_with_funding(
+    bound: &BoundSwap<'_>,
+    fixture: &FixtureState,
+    tx: &TransactionContext,
+    budget: &SimulationBudget,
+    control: core::ExecutionControl,
+    funding: Option<&FundingObservation>,
+) -> Result<SimulationOutcome> {
     control_check(&control, "pancake")?;
     fixture.validate_snapshot_environment(bound.snapshot(), "shanghai")?;
     let source = &fixture.state_anchor;
@@ -347,7 +363,7 @@ pub fn simulate_pancake_v3(
         op: None,
         op_fees: None,
     };
-    replay(&mut runner, bound, fixture, pre, call).map_err(|error| {
+    replay(&mut runner, bound, fixture, pre, call, funding).map_err(|error| {
         // Runner errors already carry telemetry. Attach the same cumulative
         // cost to pure validation failures, including post-execution checks.
         if error.usage == BudgetUsage::default() {
@@ -364,6 +380,7 @@ fn replay(
     fixture: &FixtureState,
     pre: Arc<core::StateImage>,
     call: TxEnv,
+    funding: Option<&FundingObservation>,
 ) -> Result<SimulationOutcome> {
     let tx = runner.tx;
     let payer = pre
@@ -387,6 +404,15 @@ fn replay(
     }
     check_pool(runner, &pre, bound, fixture.state_anchor.timestamp)?;
     let before = balances(runner, &pre, bound, "pancake_before")?;
+    if let Some(observed) = funding {
+        if amount(&observed.allowance)? != before.allowance
+            || amount(&observed.token_balance)? != before.sell
+            || amount(&observed.native_balance)? != payer.balance
+            || observed.pending_nonce != payer.nonce
+        {
+            return Err(mismatch("prepared_funding"));
+        }
+    }
     let limit = amount(bound.required_input())?;
     if before.allowance < limit || before.sell < limit {
         return Err(mismatch("input_limit"));

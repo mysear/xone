@@ -2350,6 +2350,12 @@ Base 双池与 Avalanche 单池、双跳核签请求支持 `persistBinding`。�
 
 [统一专项](integration/artifacts/local/execution-round59.5bpPri/finalvm267.log)双向 ExactIn 和 ExactOut 共 4 笔的输出、实扣、实收、日志摘要、Gas、费用和 nonce 一致，[独立核账摘要](integration/artifacts/local/execution-round59.5bpPri/finalvm267/pancake-revm.json)区分 ExactOut 未用预算 51 和实际退款 0。36 项异常均按预期分类拒绝，另有 Ganache 4 笔授权不足回滚、钱包 24 次拒签。[模拟库](integration/artifacts/local/execution-round59.5bpPri/finalsim267.log)25 项通过、6 项默认忽略，[Pancake 常规](integration/artifacts/local/execution-round59.5bpPri/finalrust267.log)5 项及[浏览器](integration/artifacts/local/execution-round59.5bpPri/finalvm267-browser/result.json)回归通过。
 
+### 真实兑换第六十轮（2026-12-13）
+
+[Router 已准备交易模拟接口](dex-router/crates/execution-preparation/README.md#simulate-a-prepared-bsc-pancake-v3-swap)支持 BSC Pancake V3 单池双向 ExactIn 和 ExactOut。缓存保留准备输入和 RPC 状态根，派发前复查原报价策略、来源与费用，发布前检查准备实例仍有效。独立进程重建原交易、复算准备和资金授权，父进程核对回执与金额。修复 V2 包装资金分支误拒绝 Pancake V3 的问题。[前端](frontend/src/model.js)按实际签名模板核对本地执行结果，ExactOut 以交易上限扣减实耗，保留 Router02 双层准备格式。
+
+[统一验收](integration/artifacts/local/execution-round60.kqT4vn/verifiedvm268.log)通过 HTTP 处理器派发 4 次真实 dex-router 子进程，结果与 Ganache 一致。直接调用进程校验逻辑拒绝 20 项变异，接口另拒绝 2 个错锚、1 个策略变化、4 个未授权和 4 个已替换准备。前端专项 4 组通过、120 项篡改被拒。[Chrome](integration/artifacts/local/execution-round60.kqT4vn/verifiedvm268/acceptance-chrome.json)以实际导出响应回放 4 次按钮操作。常规回归通过 [API 222 项](integration/artifacts/local/execution-round60.kqT4vn/confirmapi268.log)、[模拟库 25 项](integration/artifacts/local/execution-round60.kqT4vn/firstsim268.log)、[准备库 18 项](integration/artifacts/local/execution-round60.kqT4vn/firstprep268.log)和[前端 139 项](integration/artifacts/local/execution-round60.kqT4vn/finalunit268.log)。默认忽略项未计入，历史 OP 向量未复跑。专项使用 180 秒报价有效期、受控 Shanghai 状态和测试代币，未验证 BSC 主网状态证明、实际分叉或最终性，生产准入关闭。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

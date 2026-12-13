@@ -11,6 +11,8 @@ mod pancake_observation;
 mod pancake_revm;
 #[path = "pancake_rpc.rs"]
 mod pancake_rpc;
+#[path = "pancake_worker.rs"]
+mod pancake_worker;
 use pancake_rpc::Mode;
 
 async fn post(api: &Api, uri: &str, payload: &Value, authorized: bool) -> (StatusCode, Value) {
@@ -186,6 +188,7 @@ async fn bound_quote(
 // Keep the original tick ledger and amounts, derive its CREATE2 address using
 // the BSC deployer, and initialize fee/oracle accumulators at the test block.
 async fn pancake_preparations(with_vm: bool) {
+    let worker = std::env::var_os("XONE_PANCAKE_WORKER").filter(|_| with_vm);
     let vectors: Value =
         serde_json::from_str(include_str!("../../../../test/contracts/v3-exact-out.json")).unwrap();
     let case = vectors["cases"]
@@ -243,6 +246,13 @@ async fn pancake_preparations(with_vm: bool) {
     let mut config = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
     config.token = "pancake-controlled-preparation-test".into();
     config.config.routing.max_state_age_ms = 315360000000;
+    if worker.is_some() {
+        // Keep the actual preparations alive across the Ganache subprocess
+        // and the four independently supervised simulation subprocesses.
+        config.config.routing.quote_ttl_ms = 180_000;
+        // Candidate fee timeouts participate in searchPolicyHash even for FAST.
+        config.config.simulation.timeout_ms = 20_000;
+    }
     if with_vm {
         // This fixture runs all receipt controls in one rate window.
         config.config.api.requests_per_minute = 480;
@@ -260,20 +270,7 @@ async fn pancake_preparations(with_vm: bool) {
     });
     let api = Api::new(config).unwrap();
     api.replica.install_baseline(snapshot).unwrap();
-    let response = api
-        .handler()
-        .oneshot(
-            HttpRequest::builder()
-                .uri("/v1/quote-options")
-                .header("authorization", format!("Bearer {}", api.config.token))
-                .body(axum::body::Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let options: Value =
-        serde_json::from_slice(&to_bytes(response.into_body(), 1 << 20).await.unwrap()).unwrap();
-    let chain = &options["chains"][0];
+    let chain = &pancake_worker::chain_options(&api).await;
     let router = &chain["pools"][0]["execution"]["evmRouter"];
     assert_eq!(router["pancakePoolHash"], hash(&pool).unwrap());
     let (key, caller) = prepared_signing::identity();
@@ -326,17 +323,6 @@ async fn pancake_preparations(with_vm: bool) {
             let (quote, binding) = bound_quote(&api, &request, &tokens, router).await;
             let id = quote["quoteId"].as_str().unwrap();
             let prepare = format!("/v1/quotes/{id}/prepare-evm");
-            let capture = |prepared: &Value, state: &str| {
-                if let Some(dir) = std::env::var_os("XONE_PANCAKE_PREP_DIR") {
-                    let kind = if exact_out { "out" } else { "in" };
-                    let file = std::fs::File::create_new(
-                        std::path::PathBuf::from(dir)
-                            .join(format!("pancake-{kind}-{direction}-{state}.json")),
-                    )
-                    .unwrap();
-                    serde_json::to_writer(file,&json!({"quote":quote,"request":request,"chain":chain,"fees":fees,"prepared":prepared})).unwrap();
-                }
-            };
             rpc.expect(&quote, &binding, Mode::Ready);
             let before = rpc.swap_calls();
             let (status, p) = post(&api, &prepare, &fees, true).await;
@@ -351,7 +337,7 @@ async fn pancake_preparations(with_vm: bool) {
             assert_eq!(p["transaction"]["data"], binding["transaction"]["data"]);
             assert_eq!(p["productionReady"], false);
             let selected = preparation::select(&api, id).unwrap();
-            assert!(selected.prepared().unwrap().worker_input().is_err());
+            assert!(selected.prepared().unwrap().worker_input().component == p["component"]);
             let digest = p["preparationHash"].as_str().unwrap();
             let path = format!("/v1/quotes/{id}/preparations/{digest}/verify-evm");
             let signed = prepared_signing::signed_request(&p, &key);
@@ -367,38 +353,23 @@ async fn pancake_preparations(with_vm: bool) {
             "transactionHash":signed["transactionHash"],"signer":caller,
             "signatureVerified":true,"templateMatched":true,"submitted":false,"productionReady":false})
             );
+            let case = json!({
+                "quote":quote, "prepared":p, "recipient":request["recipient"],
+                "chain":chain, "request":request, "fees":fees,
+                "signedTransaction":signed["signedTransaction"],
+                "transactionHash":verified["transactionHash"]
+            });
             if let Some(registrations) = registrations.as_mut() {
-                let case = json!({
-                    "quote":quote, "prepared":p, "recipient":request["recipient"],
-                    "chain":chain, "request":request, "fees":fees,
-                    "signedTransaction":signed["signedTransaction"],
-                    "transactionHash":verified["transactionHash"]
-                });
                 registrations
                     .register(&api, &rpc, &path, &signed, &verified, &case)
                     .await;
-                // The next preparation invalidates this cache entry. Keep the
-                // original Rust plan and view outside the Node round trip.
+                // Keep the original Rust plan and view outside the Node round trip.
                 selections.push(selected);
-                cases.push(case);
             }
-            rpc.expect(&quote, &binding, Mode::Allowance);
-            let before = rpc.swap_calls();
-            let (status, blocked) = post(&api, &prepare, &fees, true).await;
-            assert_eq!(status, StatusCode::OK, "{:?}", blocked["error"]);
-            assert_eq!(blocked["ready"], false);
-            assert_eq!(blocked["blockers"], json!(["EVM_APPROVAL_REQUIRED"]));
-            assert_eq!(
-                blocked["rpcPreparation"]["rpc_observation"]["sameCalldataReturnChecked"],
-                false
-            );
-            assert!(blocked["unsignedTransaction"].is_null() && blocked["transaction"].is_null());
-            assert_eq!(rpc.swap_calls(), before);
-            let (status, expired) = post(&api, &path, &signed, true).await;
-            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-            assert_eq!(expired["error"], "EVM_PREPARATION_UNKNOWN_OR_REPLACED");
-            capture(&p, "ready");
-            capture(&blocked, "allowance");
+            if worker.is_none() {
+                invalidate(&api, &rpc, &case, direction).await;
+            }
+            cases.push(case);
             if direction != "forward" {
                 continue;
             }
@@ -421,6 +392,17 @@ async fn pancake_preparations(with_vm: bool) {
         let report = run_vm(&json!({"pool":pool,"timestamp":ts/1000,"cases":cases,"wallet":true}));
         check_vm_report(&report, &cases, &pool);
         pancake_revm::check(&selections, &tokens, &cases, &report);
+        if let Some(path) = worker {
+            pancake_worker::check(
+                &api,
+                &rpc,
+                &cases,
+                &report,
+                &pool,
+                std::path::Path::new(&path),
+            )
+            .await;
+        }
         eprintln!("Pancake prepared VM passed 4 signed swaps and 4 allowance reverts");
         eprintln!("Pancake wallet preflight accepted 4 signatures and rejected 24 state changes");
         // Receipt lookup must work independently of the quote and preparation.
@@ -429,5 +411,45 @@ async fn pancake_preparations(with_vm: bool) {
         let witness = pancake_rpc::serve(&pool, &reference, codes, base_fee).await;
         pancake_observation::check(&api, &rpc, &witness, &pool, &report, &cases, registrations)
             .await;
+    }
+}
+
+async fn invalidate(api: &Api, rpc: &pancake_rpc::Rpc, case: &Value, direction: &str) {
+    let quote = &case["quote"];
+    let p = &case["prepared"];
+    let id = quote["quoteId"].as_str().unwrap();
+    let digest = p["preparationHash"].as_str().unwrap();
+    let prepare = format!("/v1/quotes/{id}/prepare-evm");
+    let path = format!("/v1/quotes/{id}/preparations/{digest}/verify-evm");
+    let signed = json!({"signedTransaction":case["signedTransaction"],"transactionHash":case["transactionHash"]});
+    rpc.expect(quote, &p["binding"], Mode::Allowance);
+    let before = rpc.swap_calls();
+    let (status, blocked) = post(api, &prepare, &case["fees"], true).await;
+    assert_eq!(status, StatusCode::OK, "{:?}", blocked["error"]);
+    assert_eq!(blocked["ready"], false);
+    assert_eq!(blocked["blockers"], json!(["EVM_APPROVAL_REQUIRED"]));
+    assert_eq!(
+        blocked["rpcPreparation"]["rpc_observation"]["sameCalldataReturnChecked"],
+        false
+    );
+    assert!(blocked["unsignedTransaction"].is_null() && blocked["transaction"].is_null());
+    assert_eq!(rpc.swap_calls(), before);
+    let (status, expired) = post(api, &path, &signed, true).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(expired["error"], "EVM_PREPARATION_UNKNOWN_OR_REPLACED");
+    if let Some(dir) = std::env::var_os("XONE_PANCAKE_PREP_DIR") {
+        let kind = if quote["kind"] == "EXACT_OUT" {
+            "out"
+        } else {
+            "in"
+        };
+        for (state, prepared) in [("ready", p), ("allowance", &blocked)] {
+            let file = std::fs::File::create_new(
+                std::path::PathBuf::from(&dir)
+                    .join(format!("pancake-{kind}-{direction}-{state}.json")),
+            )
+            .unwrap();
+            serde_json::to_writer(file,&json!({"quote":quote,"request":case["request"],"chain":case["chain"],"fees":case["fees"],"prepared":prepared})).unwrap();
+        }
     }
 }

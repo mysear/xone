@@ -164,7 +164,7 @@ test('EVM preparation requires every exact route pool and keeps fee budgets in s
  for(const args of [['20999','0','0','0'],['21000','1','2','42000'],['21000','2','1','1'],['21000','1e10','0','1000000000000']]) assert.throws(()=>evmFeeRequest(...args));
 });
 
-test('EVM independent simulation requires every selected pool runtime and retains authority boundaries',()=>{
+test('EVM independent simulation requires every selected pool runtime and retains authority boundaries',async()=>{
  const pool={poolId:'pool',protocol:'uniswap-v2-complete',available:true,execution:{evmPreparation:true,evmIndependentLocalSimulation:true}};
  const q={chainKey:'evm:1',kind:'EXACT_IN',quoteId:'q',planHash:'plan',quoteViewId:'view',grossBuyAmount:'9',routes:[{edges:[{pool_id:'pool',protocol:pool.protocol}]}]};
  const chain={chainKey:'evm:1',pools:[pool]};
@@ -180,16 +180,16 @@ test('EVM independent simulation requires every selected pool runtime and retain
   const evidence={quoteKind:kind,quoteId:'q',planHash:'plan',quoteViewId:'view',apiPreparationHash:'api',rpcPreparationHash:'rpc',
     verification:{success:true},outcome:simulation,verified:false,authority:'PROVIDED_LOCAL_STATE',fees:{chainFeeCompleteness:'LOCAL_EVM_ONLY'},
     preparedExecution:{preparation_hash:'component',unsigned_transaction_hash:hash,exact_out_preparation_hash:'outer',simulation}};
-  assert.equal(evmPreparedEvidenceMatches(quote,p,evidence,hash),true);
-  assert.equal(evmPreparedEvidenceMatches(quote,p,{...evidence,outcome:{...simulation,actual_input_consumed:'4'}},hash),false);
-  assert.equal(evmPreparedEvidenceMatches(quote,{...p,inputLimit:'5'},evidence,hash),false);
+  assert.equal(await evmPreparedEvidenceMatches(quote,p,evidence,hash),true);
+  assert.equal(await evmPreparedEvidenceMatches(quote,p,{...evidence,outcome:{...simulation,actual_input_consumed:'4'}},hash),false);
+  assert.equal(await evmPreparedEvidenceMatches(quote,{...p,inputLimit:'5'},evidence,hash),false);
   for(const field of ['quoteId','quoteViewId','apiPreparationHash','rpcPreparationHash']){
-   assert.equal(evmPreparedEvidenceMatches(quote,p,{...evidence,[field]:'other'},hash),false);
+   assert.equal(await evmPreparedEvidenceMatches(quote,p,{...evidence,[field]:'other'},hash),false);
   }
-  assert.equal(evmPreparedEvidenceMatches(quote,p,evidence,'00'.repeat(32)),false);
-  assert.equal(evmPreparedEvidenceMatches(quote,p,{...evidence,verified:true},hash),false);
-  assert.equal(evmPreparedEvidenceMatches(quote,p,{...evidence,authority:'PUBLIC_VERIFIED'},hash),false);
-  assert.equal(evmPreparedEvidenceMatches(quote,p,{...evidence,preparedExecution:{...evidence.preparedExecution,
+  assert.equal(await evmPreparedEvidenceMatches(quote,p,evidence,'00'.repeat(32)),false);
+  assert.equal(await evmPreparedEvidenceMatches(quote,p,{...evidence,verified:true},hash),false);
+  assert.equal(await evmPreparedEvidenceMatches(quote,p,{...evidence,authority:'PUBLIC_VERIFIED'},hash),false);
+  assert.equal(await evmPreparedEvidenceMatches(quote,p,{...evidence,preparedExecution:{...evidence.preparedExecution,
     simulation:{...simulation,actual_buy_amount:'10'}}},hash),false);
  }
 });

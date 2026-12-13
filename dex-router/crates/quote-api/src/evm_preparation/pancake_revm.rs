@@ -113,7 +113,7 @@ pub(super) fn check(
     eprintln!("Pancake REVM matched 4 swaps, logs, gas, fees and balance pairs; rejected {rejected} controls");
 }
 
-fn compare(out: &SimulationOutcome, row: &Value, exact_out: bool) {
+pub(super) fn compare(out: &SimulationOutcome, row: &Value, exact_out: bool) {
     let mined = &row["mined"];
     let before = &mined["before"];
     let after = &mined["after"];
@@ -162,6 +162,46 @@ fn mapping(address: &str, slot: [u8; 32]) -> [u8; 32] {
     hex::decode_to_slice(&address[2..], &mut bytes[12..32]).unwrap();
     bytes[32..].copy_from_slice(&slot);
     keccak256(bytes).into()
+}
+
+pub(super) fn worker_controls(request: &xone_simulation::worker::WorkerRequest) {
+    use xone_simulation::evm_fixture::SimulationErrorCode::SimulationBindingMismatch;
+    let mut changed = request.clone();
+    changed.allowed_targets.clear();
+    assert!(changed.check_pancake_binding().is_err());
+    let mut changed = request.clone();
+    changed.prepared = None;
+    assert!(changed.check_pancake_binding().is_err());
+    let reject = |changed: &xone_simulation::worker::WorkerRequest| {
+        let error = changed
+            .simulate_prepared_pancake_v3(Default::default())
+            .unwrap()
+            .expect_err("modified preparation");
+        assert_eq!(error.code, SimulationBindingMismatch);
+    };
+    let mut changed = request.clone();
+    changed.prepared.as_mut().unwrap().funding.token_balance = Amount::zero();
+    reject(&changed);
+    let mut changed = request.clone();
+    changed.prepared.as_mut().unwrap().component["unsigned_transaction"] = "0x02".into();
+    reject(&changed);
+
+    // This alternative allowance still covers the swap. It must nevertheless
+    // match the exact observation bound into the preparation.
+    let mut changed = request.clone();
+    let input = &request.prepared.as_ref().unwrap().funding;
+    let mut one = [0; 32];
+    one[31] = 1;
+    let key = mapping(&input.spender, mapping(&input.caller, one));
+    let token = account(&mut changed.fixture, &input.sell_token);
+    let allowance = token
+        .storage
+        .iter_mut()
+        .find(|s| s.slot == format!("0x{}", hex::encode(key)))
+        .unwrap();
+    assert_eq!(allowance.value, format!("0x{:064x}", input.allowance.0));
+    allowance.value = format!("0x{:064x}", &input.allowance.0 + 1u32);
+    reject(&changed);
 }
 
 fn controls(

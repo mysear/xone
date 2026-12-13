@@ -1479,17 +1479,67 @@ export function evmPreparedSimulationAvailable(quote,chain) {
   const pools=evmPreparationPools(quote,chain);
   return pools.length>0 && pools.every(p=>p.execution?.evmIndependentLocalSimulation===true);
 }
-export function evmPreparedEvidenceMatches(quote,preparation,evidence,unsignedHash) {
+// Both Pancake directions use the same flat preparation. Router02 ExactOut
+// additionally commits to an outer envelope containing the output target.
+async function pancakeWorkerMatches(q,p,e) {
+  const {commitment_hash,...payload}=e.preparedExecution;
+  const {execution:tx,native_fees:native,balances,observations}=e.outcome;
+  const f=p.fundingObservation,fee=p.feeContext;
+  if (q.chainKey!=='evm:56'||p.executionAdapterVersion!=='pancake-v3/bsc-official-swap-router-single-1'||
+      p.component.preparation!==undefined||!digestHex(p.component.preparation_hash)||
+      payload.exact_out_preparation_hash!==undefined||e.bindingHash!==p.bindingHash||
+      !sameJson(e.executor,p.binding.executor)||!sameJson(e.transaction,p.binding.transaction)||
+      !sameJson(e.snapshotRef,q.snapshotRef)||!sameJson(e.outcome,payload.simulation)||
+      e.verification.level!=='LOCAL_EVM_EXECUTED'||e.verification.verified!==false||
+      e.productionReady!==false||e.independentExecutionVerified!==false||
+      e.outcome.authority!==e.authority||e.outcome.plan_validation!=='BOUND_REVALIDATED'||
+      e.outcome.simulator_version!=='provided-local-state/pancake-v3-shanghai-v1'||
+      e.outcome.signed_transaction_hash!==undefined||e.outcome.refund!=='0'||
+      e.outcome.unused_input_budget!==(q.kind==='EXACT_OUT'?String(BigInt(p.inputLimit)-BigInt(q.consumedIn)):undefined)||
+      tx.status!=='SUCCESS'||tx.return_classification!=='ABI_UINT256'||
+      tx.output!=='0x'+BigInt(p.binding.quoted_result).toString(16).padStart(64,'0')||
+      ![e.bundleHash,e.workerHash,e.outcome.source_fixture_hash,e.outcome.receipt_hash,
+        tx.logs_hash,tx.post_state_digest].every(digestHex)||
+      commitment_hash!==await executionDigest(payload)) return false;
+  const nonce=BigInt(fee.nonce),gas=tx.gas_used;
+  if (!sameJson(e.transactionContext,{chain_id:56,nonce,gas_limit:BigInt(fee.gas_limit),
+        gas_price:fee.max_fee_per_gas,max_priority_fee_per_gas:fee.max_priority_fee_per_gas})||
+      !isHeight(tx.sender_nonce_before)||!isHeight(tx.sender_nonce_after)||
+      BigInt(tx.sender_nonce_before)!==nonce||BigInt(tx.sender_nonce_after)!==nonce+1n||
+      !Number.isSafeInteger(gas)||gas<=0||BigInt(gas)>BigInt(fee.gas_limit)||
+      !isAmount(e.executionBaseFee)||!Object.values(native).every(isAmount)||
+      !Object.values(balances).every(isAmount)) return false;
+  const base=BigInt(e.executionBaseFee),cap=BigInt(fee.max_fee_per_gas);
+  const bid=base+BigInt(fee.max_priority_fee_per_gas);
+  const price=bid<cap?bid:cap,cost=BigInt(gas)*price,burned=BigInt(gas)*base;
+  const allowance=observations.filter(o=>o.phase==='pancake_caller_allowance_before');
+  return base<=cap&&e.fees.evmGasUsed===gas&&e.fees.gasPriceWei===String(price)&&
+    e.fees.evmFeeWei===String(cost)&&native.effective_gas_price===String(price)&&
+    native.execution_fee===String(cost)&&native.base_fee_burned===String(burned)&&
+    native.priority_fee_paid===String(cost-burned)&&native.caller_before===f.native_balance&&
+    BigInt(native.caller_before)-BigInt(native.caller_after)===cost&&
+    BigInt(native.coinbase_after)-BigInt(native.coinbase_before)===cost-burned&&
+    balances.caller_sell_before===f.token_balance&&
+    BigInt(balances.caller_sell_before)-BigInt(balances.caller_sell_after)===BigInt(q.consumedIn)&&
+    BigInt(balances.recipient_buy_after)-BigInt(balances.recipient_buy_before)===BigInt(q.grossBuyAmount)&&
+    allowance.length===1&&allowance[0].target===f.sell_token&&
+    allowance[0].output==='0x'+BigInt(f.allowance).toString(16).padStart(64,'0');
+}
+
+export async function evmPreparedEvidenceMatches(quote,preparation,evidence,unsignedHash) {
   const kind=quote?.kind||'EXACT_IN';
-  const component=kind==='EXACT_OUT'?preparation?.component?.preparation:preparation?.component;
+  const route=quote?.routes?.[0];
+  const pancake=(route?.path??route)?.edges?.[0]?.protocol==='pancake-v3';
+  const nested=kind==='EXACT_OUT'&&!pancake;
+  const component=nested?preparation?.component?.preparation:preparation?.component;
   const result=evidence?.preparedExecution;
-  return Boolean(quote && preparation?.ready && result && /^[0-9a-f]{64}$/.test(unsignedHash)
+  if (!(quote && preparation?.ready && result && /^[0-9a-f]{64}$/.test(unsignedHash)
     && evidence.quoteKind===kind && evidence.quoteId===quote.quoteId && evidence.planHash===quote.planHash
     && evidence.quoteViewId===quote.quoteViewId && preparation.quoteViewId===quote.quoteViewId
     && evidence.apiPreparationHash===preparation.preparationHash
     && evidence.rpcPreparationHash===preparation.rpcPreparation?.rpc_preparation_hash
     && result.preparation_hash===component?.preparation_hash && result.unsigned_transaction_hash===unsignedHash
-    && (kind!=='EXACT_OUT'||result.exact_out_preparation_hash===preparation.component?.exact_out_preparation_hash)
+    && (!nested||result.exact_out_preparation_hash===preparation.component?.exact_out_preparation_hash)
     && evidence.verification?.success===true && evidence.verified===false
     && evidence.authority==='PROVIDED_LOCAL_STATE' && evidence.fees?.chainFeeCompleteness==='LOCAL_EVM_ONLY'
     && result.simulation?.verified===false && result.simulation?.matches_plan===true
@@ -1498,7 +1548,14 @@ export function evmPreparedEvidenceMatches(quote,preparation,evidence,unsignedHa
     && result.simulation?.actual_input_consumed===quote.consumedIn
     && evidence.outcome?.actual_input_consumed===quote.consumedIn
     && evidence.outcome?.actual_buy_amount===quote.grossBuyAmount
-    && result.simulation?.actual_buy_amount===quote.grossBuyAmount);
+    && result.simulation?.actual_buy_amount===quote.grossBuyAmount)) return false;
+  if (!pancake) return true;
+  try {
+    return await pancakeWorkerMatches(quote,preparation,evidence);
+  } catch (error) {
+    if (error instanceof TypeError || error instanceof RangeError || error instanceof SyntaxError) return false;
+    throw error;
+  }
 }
 
 // Display the evaluated transaction's economics without promoting the FAST quote.

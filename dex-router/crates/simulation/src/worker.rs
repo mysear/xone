@@ -18,7 +18,7 @@ use std::{
 };
 use xone_domain::{err, Pool, Result, SnapshotRef};
 use xone_execution_plan::{
-    exact_out::ExactOutPlan, mixed_v2_v3, v3_swap, v4_single, BoundEvmExactOutExecution, BoundEvmExecution,
+    exact_out::ExactOutPlan, mixed_v2_v3, pancake_v3, v3_swap, v4_single, BoundEvmExactOutExecution, BoundEvmExecution,
     Context, ExecutorIdentity, Plan,
 };
 use xone_execution_preparation::evm::{
@@ -201,6 +201,8 @@ pub fn historical_op_fork(
 #[serde(deny_unknown_fields)]
 pub struct WorkerRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pancake_v3: Option<WorkerPancakeV3>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mixed: Option<WorkerMixed>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub v3: Option<WorkerV3>,
@@ -236,6 +238,59 @@ pub struct WorkerRequest {
     pub timeout_ms: u64,
 }
 impl WorkerRequest {
+    pub fn check_pancake_binding(
+        &self,
+    ) -> Result<Option<(&WorkerPancakeV3, pancake_v3::BoundSwap<'_>)>> {
+        let Some(swap) = &self.pancake_v3 else { return Ok(None); };
+        let invalid = || err("SIMULATION_WORKER_BINDING");
+        let prepared = self.prepared.as_ref().ok_or_else(invalid)?;
+        if self.op_user.is_some()
+            || self.mixed.is_some()
+            || self.v3.is_some()
+            || self.trident.is_some()
+            || self.singleton.is_some()
+            || self.direct_wrap.is_some()
+            || self.split.is_some()
+            || self.shared_suffix.is_some()
+            || self.shared_prefix.is_some()
+            || self.shared_dag.is_some()
+            || self.bound.is_some()
+            || self.exact_out_bound.is_some()
+            || self.expected_genesis_hash != pancake_v3::GENESIS
+            || self.fixture.state_anchor.genesis_hash != pancake_v3::GENESIS
+            || self.fixture.state_anchor.chain_key != pancake_v3::CHAIN
+            || self.fixture.execution_environment.chain_id != 56
+            || self.fixture.execution_environment.fork != "shanghai"
+            || self.transaction_context.chain_id != 56
+            || !self.allowed_targets.iter().any(|target| target == pancake_v3::ROUTER)
+            || xone_domain::hash(&self.transaction_context)?
+                != xone_domain::hash(&prepared.transaction_context())?
+        {
+            return Err(invalid());
+        }
+        Ok(Some((swap, swap.bind(&self.pools)?)))
+    }
+
+    /// Use the same validation path for in-process audits and the isolated worker.
+    /// Invalid worker messages fail before execution. Bank or simulation failures
+    /// carry a structured error with the worker's resource usage.
+    pub fn simulate_prepared_pancake_v3(
+        &self,
+        control: ExecutionControl,
+    ) -> Result<evm_fixture::Result<PreparedSimulation>> {
+        let invalid = || err("SIMULATION_WORKER_BINDING");
+        let (_, bound) = self.check_pancake_binding()?.ok_or_else(invalid)?;
+        let prepared = self.prepared.as_ref().ok_or_else(invalid)?;
+        let component: Preparation = serde_json::from_value(prepared.component.clone())
+            .map_err(|_| invalid())?;
+        if serde_json::to_value(&component).map_err(|_| invalid())? != prepared.component {
+            return Err(invalid());
+        }
+        Ok(crate::prepared_evm::simulate_prepared_pancake_v3(
+            &bound, self, prepared, &component, control,
+        ))
+    }
+
     pub(crate) fn shared_source(&self) -> Result<Option<evm_fixture::BoundSource<'_>>> {
         use evm_fixture::BoundSource;
         let invalid = || err("SIMULATION_WORKER_BINDING");
@@ -304,7 +359,8 @@ impl WorkerRequest {
     }
 
     fn admits_concentrated(&self, target: &String) -> bool {
-        !(self.trident.is_some()
+        !(self.pancake_v3.is_some()
+            || self.trident.is_some()
             || self.singleton.is_some()
             || self.direct_wrap.is_some()
             || self.split.is_some()
@@ -406,6 +462,25 @@ impl StandaloneSwapOrder {
     }
 }
 pub type SingletonOrder = StandaloneSwapOrder;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerPancakeV3 {
+    pub plan: StandaloneSwapOrder,
+    pub token_code_sha256: BTreeMap<String, String>,
+}
+impl WorkerPancakeV3 {
+    pub fn bind<'a>(&'a self, pools: &'a [Pool]) -> Result<pancake_v3::BoundSwap<'a>> {
+        match &self.plan {
+            StandaloneSwapOrder::ExactIn(plan) => {
+                pancake_v3::bind_exact_in(plan, pools, &self.token_code_sha256)
+            }
+            StandaloneSwapOrder::ExactOut(plan) => {
+                pancake_v3::bind_exact_out(plan, pools, &self.token_code_sha256)
+            }
+        }
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -557,7 +632,7 @@ pub fn run_stdio() -> Result<()> {
     let v3 = request.check_v3_binding()?;
     let shared = request.shared_source()?;
     let op_context = if let Some(op) = &request.op_user {
-        if request.prepared.is_some() {
+        if request.prepared.is_some() || request.pancake_v3.is_some() {
             return Err(err("SIMULATION_WORKER_OP_BINDING"));
         }
         let caller = match (&request.bound, &request.exact_out_bound, &mixed, &v3, request.op_split()?, &shared) {
@@ -582,7 +657,9 @@ pub fn run_stdio() -> Result<()> {
     } else {
         None
     };
-    let result = if let Some((mixed, bound)) = mixed {
+    let result = if request.pancake_v3.is_some() {
+        request.simulate_prepared_pancake_v3(control)?.map(Completed::Prepared)
+    } else if let Some((mixed, bound)) = mixed {
         let (context, snapshot, _) = mixed.plan.scope();
         evm_fixture::simulate_concentrated_swap(
             evm_fixture::ConcentratedSwap::Mixed(&bound),

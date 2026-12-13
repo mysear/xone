@@ -4,15 +4,15 @@ use xone_execution_plan::{
     bind_v2_exact_out_execution, bind_v2_execution, pancake_v3, ExecutorIdentity,
 };
 use xone_execution_preparation::evm_rpc::{self, Bound, Request, RpcConfig};
+use xone_simulation::worker::WorkerPreparation;
 #[cfg(test)]
 mod tests;
-// Only Router02 has an independent execution worker. The Pancake binding
-// and unsigned template share the same cache budget and replacement policy.
+// Keep the RPC block commitment with the exact funding, fees and template
+// whose hash the user reviewed. Charge both to the same cache reservation.
 #[derive(serde::Serialize)]
-#[serde(untagged)]
-enum Payload {
-    Router(Box<xone_simulation::worker::WorkerPreparation>),
-    Pancake { wire: String, binding_hash: String },
+struct Payload {
+    input: WorkerPreparation,
+    pancake_state_root: Option<String>,
 }
 
 #[derive(Clone)]
@@ -27,9 +27,17 @@ impl Prepared {
         api: &Api,
         hash: String,
         rpc_hash: String,
-        input: xone_simulation::worker::WorkerPreparation,
+        input: WorkerPreparation,
     ) -> Result<Self> {
-        Self::store(api, hash, rpc_hash, Payload::Router(Box::new(input)))
+        Self::store(
+            api,
+            hash,
+            rpc_hash,
+            Payload {
+                input,
+                pancake_state_root: None,
+            },
+        )
     }
 
     fn store(api: &Api, hash: String, rpc_hash: String, input: Payload) -> Result<Self> {
@@ -53,25 +61,18 @@ impl Prepared {
     }
 
     fn unsigned(&self) -> Result<&str> {
-        match self.input.as_ref() {
-            Payload::Pancake { wire, .. } => Ok(wire),
-            Payload::Router(input) => {
-                let component = input
-                    .component
-                    .get("preparation")
-                    .unwrap_or(&input.component);
-                component["unsigned_transaction"]
-                    .as_str()
-                    .ok_or_else(|| err("EVM_PREPARATION_UNKNOWN_OR_REPLACED"))
-            }
-        }
+        let component = &self.worker_input().component;
+        component.get("preparation").unwrap_or(component)["unsigned_transaction"]
+            .as_str()
+            .ok_or_else(|| err("EVM_PREPARATION_UNKNOWN_OR_REPLACED"))
     }
 
-    fn worker_input(&self) -> Result<&xone_simulation::worker::WorkerPreparation> {
-        match self.input.as_ref() {
-            Payload::Router(input) => Ok(input),
-            Payload::Pancake { .. } => Err(err("EVM_PREPARATION_UNKNOWN_OR_REPLACED")),
-        }
+    fn worker_input(&self) -> &WorkerPreparation {
+        &self.input.input
+    }
+
+    pub(super) fn same_entry(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.input, &other.input)
     }
 }
 fn current(api: &Api, view: &QuoteView, context: &Context) -> Result<()> {
@@ -344,22 +345,30 @@ pub(super) async fn prepare(
         };
         let digest = field(&result["preparationHash"])?;
         let rpc_hash = field(&capture.result["rpc_preparation_hash"])?;
+        let input = WorkerPreparation {
+            funding: capture.funding,
+            fees: capture.fees,
+            component: capture.result["component"].clone(),
+        };
         let prepared = if pancake {
+            let anchor = capture
+                .observations
+                .iter()
+                .find(|row| {
+                    row.method == "eth_getBlockByNumber"
+                        && row.result["hash"] == view.reference.block.hash
+                })
+                .ok_or_else(|| failure(err("PREPARATION_EVM_OBSERVATION_BINDING")))?;
             Prepared::store(
                 &api,
                 digest,
                 rpc_hash,
-                Payload::Pancake {
-                    wire: field(&result["unsignedTransaction"])?,
-                    binding_hash: field(&result["bindingHash"])?,
+                Payload {
+                    input,
+                    pancake_state_root: Some(field(&anchor.result["stateRoot"])?),
                 },
             )
         } else {
-            let input = xone_simulation::worker::WorkerPreparation {
-                funding: capture.funding,
-                fees: capture.fees,
-                component: capture.result["component"].clone(),
-            };
             Prepared::retain(&api, digest, rpc_hash, input)
         };
         Some(prepared.map_err(failure)?)
@@ -462,9 +471,12 @@ pub(super) async fn verify(
     )
     .map_err(failure)?;
     let registration = if request.persist_binding {
-        let Payload::Pancake { binding_hash, .. } = prepared.input.as_ref() else {
+        if prepared.input.pancake_state_root.is_none() {
             return Err(invalid());
-        };
+        }
+        let binding_hash = prepared.worker_input().component["binding_hash"]
+            .as_str()
+            .ok_or_else(invalid)?;
         let swap = evm_receipt::pancake::registration_swap(
             &request.transaction_hash,
             caller,
@@ -497,10 +509,7 @@ pub(super) async fn verify(
         None => None,
     };
     let latest = checked_preparation(&api, &id, &digest).map_err(failure)?;
-    if latest
-        .prepared()
-        .is_none_or(|p| !Arc::ptr_eq(&p.input, &prepared.input))
-    {
+    if latest.prepared().is_none_or(|p| !p.same_entry(prepared)) {
         return Err(failure(err("EVM_PREPARATION_UNKNOWN_OR_REPLACED")));
     }
     if Instant::now() >= deadline {
@@ -517,6 +526,47 @@ pub(super) async fn verify(
             .map_err(failure)?;
     }
     Ok(Json(response))
+}
+
+// The child supplies its own receipt and hashes. In addition to checking
+// their internal consistency, compare the result to the parent's RPC funding
+// observation, exact unsigned bytes and the amounts from the cached quote.
+fn check_pancake_outcome(prepared: &Prepared, quote: &Value, response: &Value) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let bad = || err("SIMULATION_WORKER_PROTOCOL");
+    let input = prepared.worker_input();
+    let envelope = prepared.unsigned()?.strip_prefix("0x").ok_or_else(bad)?;
+    let wire_hash = hex::encode(Sha256::digest(hex::decode(envelope).map_err(|_| bad())?));
+    let replay = &response["preparedExecution"];
+    let out = &response["outcome"];
+    let amount = |v: &Value| serde_json::from_value::<Amount>(v.clone()).map_err(|_| bad());
+    let debit = amount(&quote["consumedIn"])?;
+    let credit = amount(&quote["grossBuyAmount"])?;
+    let limit = amount(&input.component["required_input"])?;
+    let balances = &out["balances"];
+    let exact_out = quote["kind"] == "EXACT_OUT";
+    let returned = if exact_out { &debit } else { &credit };
+    if response["bindingHash"] != input.component["binding_hash"]
+        || response["quoteKind"] != quote["kind"]
+        || replay["unsigned_transaction_hash"] != wire_hash
+        || response["verification"]["success"] != true
+        || out["execution"]["output"] != format!("0x{}", hex::encode(returned.to_be_bytes()?))
+        || out["actual_input_consumed"] != quote["consumedIn"]
+        || out["actual_buy_amount"] != quote["grossBuyAmount"]
+        || out["refund"] != "0"
+        || out["native_fees"]["caller_before"] != json!(input.funding.native_balance)
+        || response["costs"]["callerApproval"]["observedAllowance"]
+            != json!(input.funding.allowance)
+        || balances["caller_sell_before"] != json!(input.funding.token_balance)
+        || amount(&balances["caller_sell_after"])?.0 + &debit.0 != input.funding.token_balance.0
+        || amount(&balances["recipient_buy_before"])?.0 + &credit.0
+            != amount(&balances["recipient_buy_after"])?.0
+        || (exact_out && amount(&out["unused_input_budget"])?.0 + &debit.0 != limit.0)
+        || (!exact_out && (!out["unused_input_budget"].is_null() || debit != limit))
+    {
+        return Err(bad());
+    }
+    Ok(())
 }
 
 /// Explicitly execute the cached RPC-prepared transaction in the configured local bank.
@@ -582,7 +632,18 @@ pub(super) async fn simulate(
         .filter(|p| p.hash == preparation_hash)
         .cloned()
         .ok_or_else(|| failure(err("EVM_PREPARATION_UNKNOWN_OR_REPLACED")))?;
-    let input = prepared.worker_input().map_err(failure)?;
+    let input = prepared.worker_input();
+    if let Some(root) = &prepared.input.pancake_state_root {
+        // Revalidate the policy and execution commitments before spending
+        // a worker slot, even when the preparation digest still matches.
+        preparation::check_ordered_quote(&api, &id, &cached).map_err(failure)?;
+        let anchor = &backend.fixture().state_anchor;
+        if anchor.state_root.as_ref() != Some(root)
+            || anchor.base_fee_per_gas.as_ref() != Some(&input.funding.base_fee_per_gas)
+        {
+            return Err(failure(err("SIMULATION_ANCHOR_MISMATCH")));
+        }
+    }
     api.check_cached_state_policy(cached.view(), cached.response(), deadline)
         .await
         .map_err(failure)?;
@@ -613,6 +674,14 @@ pub(super) async fn simulate(
         .map_err(failure)?;
     current(&api, cached.view(), cached.context()).map_err(failure)?;
     api.check_quote_prices(cached.response()).map_err(failure)?;
+    if prepared.input.pancake_state_root.is_some() {
+        check_pancake_outcome(&prepared, cached.response(), &response).map_err(failure)?;
+        response["productionReady"] = false.into();
+        response["independentExecutionVerified"] = false.into();
+    }
+    if Instant::now() >= deadline {
+        return Err(failure(err("SIMULATION_TIMEOUT")));
+    }
     response["apiPreparationHash"] = prepared.hash.into();
     response["rpcPreparationHash"] = prepared.rpc_hash.into();
     match cached {

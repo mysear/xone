@@ -3357,7 +3357,10 @@ fn publish_simulation(
             return Err(failure(err("SNAPSHOT_REORGED")));
         }
         if let Some(expected) = response.get("apiPreparationHash") {
-            if current.evm_preparation.as_ref().map(|p| p.hash.as_str()) != expected.as_str() {
+            if current.evm_preparation.as_ref().is_none_or(|p| {
+                Some(p.hash.as_str()) != expected.as_str()
+                    || cached.evm_preparation.as_ref().is_none_or(|old| !p.same_entry(old))
+            }) {
                 return Err(failure(err("EVM_PREPARATION_REPLACED")));
             }
         }
@@ -3413,7 +3416,10 @@ fn publish_exact_out_simulation(
             return Err(failure(err("SNAPSHOT_REORGED")));
         }
         if let Some(expected) = response.get("apiPreparationHash") {
-            if current.evm_preparation.as_ref().map(|p| p.hash.as_str()) != expected.as_str() {
+            if current.evm_preparation.as_ref().is_none_or(|p| {
+                Some(p.hash.as_str()) != expected.as_str()
+                    || cached.evm_preparation.as_ref().is_none_or(|old| !p.same_entry(old))
+            }) {
                 return Err(failure(err("EVM_PREPARATION_REPLACED")));
             }
         }
@@ -3567,14 +3573,24 @@ async fn quote_options(
                                 && p.token_code_sha256.contains_key(&pool.token1)
                                 && pool.v2.as_ref().is_some_and(|v| v.factory == p.factory)
                         });
-                let evm_local = evm_preparation
+                let router_local = evm_preparation
                     && evm_backend.is_some_and(|backend| {
-                        backend.matches_snapshot(&v.reference, &configured.genesis_hash)
+                        !backend.uses_pancake_router()
+                            && backend.matches_snapshot(&v.reference, &configured.genesis_hash)
                     });
-                let evm_preparation = admission.is_admin() && (evm_preparation || (available
-                    && api.config.config.api.pancake_v3_preparation.as_ref().is_some_and(|cfg| {
-                        xone_execution_plan::pancake_v3::supports_pool(pool, &cfg.token_code_sha256)
-                    })));
+                let pancake = api.config.config.api.pancake_v3_preparation.as_ref().filter(|cfg| {
+                    admission.is_admin() && available
+                        && configured.key == xone_execution_plan::pancake_v3::CHAIN
+                        && xone_execution_plan::pancake_v3::supports_pool(pool, &cfg.token_code_sha256)
+                });
+                let pancake_local = pancake.is_some_and(|cfg| {
+                    evm_backend.is_some_and(|backend| {
+                        backend.matches_snapshot(&v.reference, &configured.genesis_hash)
+                            && backend.covers_pancake_pool(pool, &cfg.token_code_sha256)
+                    })
+                });
+                let evm_local = router_local || pancake_local;
+                let evm_preparation = admission.is_admin() && (evm_preparation || pancake.is_some());
                 let concentrated_local = available && evm_backend.is_some_and(|backend| {
                     backend.matches_snapshot(&v.reference, &configured.genesis_hash)
                         && (backend.covers_v3_pool(pool) || backend.covers_mixed_pool(pool))
@@ -3620,6 +3636,10 @@ async fn quote_options(
                 if evm_preparation {
                     entry["execution"]["evmRouter"] =
                         evm_preparation::describe_router(&api, pool).map_err(failure)?;
+                }
+                if pancake_local {
+                    entry["execution"]["localSimulationModel"] =
+                        xone_simulation::evm_fixture::PANCAKE_V3_SIMULATOR_VERSION.into();
                 }
                 if estimate_only_quote_modes.contains(&"EXACT_OUT") {
                     if let Some(reason) = xone_routing::exact_out::missing_funded_state(pool) {

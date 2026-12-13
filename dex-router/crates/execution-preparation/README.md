@@ -59,6 +59,28 @@ The runtime capability `execution.evmPreparation` is separate from the qualified
 Solana preparation and wallet interfaces. Unsupported pools or missing configured
 code identities fail closed; funding/approval blockers return no unsigned wire.
 
+### Simulate a prepared BSC Pancake V3 swap
+
+After `prepare-evm` returns `ready: true`, send an authenticated administrator
+`POST /v1/quotes/{id}/preparations/{hash}/simulate-evm` with an empty body
+to the same Router. Use the API `preparationHash` for `{hash}`. This call
+requires no signature. A new preparation, expired quote or replaced view
+can invalidate the cached transaction.
+
+The Router needs a matching `revm-fixture` source for `evm:56` in addition
+to `api.pancake_v3_preparation`. Pin the Pancake V3 executor in the state
+bundle and allow its target in the simulation configuration. Supply the
+account and storage reads for the quoted swap, including explicit zeros.
+The local Shanghai execution block must extend the quote block. The RPC
+state root must match the supplied anchor. This comparison does not prove
+that the account data belongs to that root.
+
+Check `apiPreparationHash`, `rpcPreparationHash`, `bindingHash` and
+`preparedExecution` against the reviewed transaction. A successful result
+describes execution against `PROVIDED_LOCAL_STATE`. Its fee scope is
+`LOCAL_EVM_ONLY` and `verified` stays false. It grants no production
+qualification and does not submit a transaction.
+
 ### Verify an externally signed EVM preparation
 
 For a ready Router02 or Pancake V3 preparation, an administrator can call
@@ -79,8 +101,8 @@ check reports blockers. After cache loss or expiry, obtain a fresh quote and
 review the new preparation before signing.
 
 The endpoint neither stores nor broadcasts the signed bytes. It does not
-refresh balances, allowance or nonce, attest chain-specific fees, enable a
-simulation worker for Pancake, or establish settlement.
+refresh balances, allowance or nonce, attest chain-specific fees, run the
+independent simulation, or establish settlement.
 
 For a prepared BSC Pancake V3 single-pool swap, add the optional boolean
 `persistBinding` to register the verified terms in the Router's local
@@ -167,3 +189,17 @@ Both engines use Shanghai rules for this controlled comparison. The fixture
 uses the quote's synthetic source block and a child execution environment.
 It does not prove a BSC state root or reproduce the BSC mainnet fork rules.
 The HTTP preparation and production verification flags remain unchanged.
+
+To include the HTTP handler and a separate Router worker process, run from
+the repository root with a fresh directory. The worker receives the plan,
+the pinned local state, funding and the unsigned preparation. It does not
+need the signed transaction used in the Ganache comparison.
+
+```sh
+export XONE_PANCAKE_PREP_DIR="$(mktemp -d)"
+export XONE_PANCAKE_WORKER="$PWD/dex-router/target/debug/dex-router"
+(cd dex-router && cargo build --locked -p dex-router --bin dex-router &&
+  cargo test --locked -p xone-quote-api --lib -- \
+    evm_preparation::tests::pancake_prepared_signed_vm --ignored --exact --nocapture) &&
+  node frontend/test/pancake-worker.mjs
+```

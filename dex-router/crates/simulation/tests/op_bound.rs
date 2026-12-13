@@ -628,6 +628,7 @@ fn signed_worker_request(c: &Case) -> xone_simulation::worker::WorkerRequest {
     use xone_simulation::worker::*;
     let e = c.op.transaction.environment();
     WorkerRequest {
+        pancake_v3: None,
         mixed: None,
         v3: None,
         trident: None,
@@ -751,7 +752,8 @@ fn actual_signed_op_worker_rejects_envelope_context_state_and_mode_substitutions
         .unwrap();
     let c = make(&bank::corpus()["cases"][0], r, 2, false);
     let source = serde_json::to_value(signed_worker_request(&c)).unwrap();
-    for mode in 0..17 {
+    assert!(source.get("pancake_v3").is_none());
+    for mode in 0..18 {
         let mut q = source.clone();
         match mode {
             0 => q["transaction_context"]["nonce"] = 0.into(),
@@ -780,6 +782,10 @@ fn actual_signed_op_worker_rejects_envelope_context_state_and_mode_substitutions
             13 => q["budget"]["max_input_bytes"] = 1.into(),
             14 => q["op_user"]["attributes_calldata"] = format!("0x{}", "00".repeat(261)).into(),
             15 => q["transaction_context"]["chain_id"] = 8453.into(),
+            16 => q["pancake_v3"] = json!({
+                "plan":StandaloneSwapOrder::ExactIn(Box::new(c.bound.plan.clone())),
+                "token_code_sha256":{}
+            }),
             _ => q["bound"]["transaction"]["from"] = format!("0x{}", "11".repeat(20)).into(),
         }
         let output = invoke_worker(&binary, &q);

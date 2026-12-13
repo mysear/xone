@@ -215,8 +215,29 @@ pub fn prepare(
         now_ms,
     )
 }
+/// Pancake V3 binds both directions to the same flat preparation schema.
+/// BoundSwap is constructed only by the checked single-pool plan binders.
+pub fn prepare_pancake_v3(
+    bound: &xone_execution_plan::pancake_v3::BoundSwap<'_>,
+    observed: &FundingObservation,
+    fees: &FeeContext,
+    now_ms: u64,
+) -> Result<Preparation> {
+    prepare_bound(
+        bound.context(),
+        bound.snapshot(),
+        bound.plan_hash(),
+        bound.binding_hash(),
+        bound.transaction(),
+        bound.required_input(),
+        observed,
+        fees,
+        now_ms,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(super) fn prepare_bound(
+fn prepare_bound(
     context: &xone_execution_plan::Context,
     snapshot: &xone_domain::SnapshotRef,
     plan_hash: &str,

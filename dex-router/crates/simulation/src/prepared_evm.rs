@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 use std::{io::Write, sync::atomic::Ordering, time::Instant};
 use xone_domain::{hash, Pool};
 use xone_execution_plan::{BoundEvmExactOutExecution, BoundEvmExecution};
+use xone_execution_plan::pancake_v3;
 use xone_execution_preparation::evm::{
     self, ExactOutPreparation, FeeContext, FundingObservation, Preparation,
 };
@@ -35,7 +36,9 @@ pub struct PreparedExactOutExecution<'a> {
 enum PreparedSource<'a> {
     ExactIn(PreparedExecution<'a>),
     ExactOut(PreparedExactOutExecution<'a>),
+    PancakeV3(&'a pancake_v3::BoundSwap<'a>, CommonInput<'a>),
 }
+#[derive(Clone, Copy)]
 struct CommonInput<'a> {
     pools: &'a [Pool],
     allowed_targets: &'a [String],
@@ -46,6 +49,7 @@ struct CommonInput<'a> {
 impl PreparedSource<'_> {
     fn common(&self) -> CommonInput<'_> {
         match self {
+            Self::PancakeV3(_, input) => *input,
             Self::ExactIn(i) => CommonInput {
                 pools: i.pools,
                 allowed_targets: i.allowed_targets,
@@ -64,6 +68,7 @@ impl PreparedSource<'_> {
     }
     fn data(&self) -> &str {
         match self {
+            Self::PancakeV3(bound, _) => &bound.transaction().data,
             Self::ExactIn(i) => &i.bound.transaction.data,
             Self::ExactOut(i) => &i.bound.transaction.data,
         }
@@ -139,6 +144,28 @@ pub fn simulate_prepared_exact_out(
 ) -> evm_fixture::Result<PreparedSimulation> {
     simulate_source(PreparedSource::ExactOut(input), fixture, budget, control)
 }
+pub(crate) fn simulate_prepared_pancake_v3(
+    bound: &pancake_v3::BoundSwap<'_>,
+    request: &crate::worker::WorkerRequest,
+    prepared: &crate::worker::WorkerPreparation,
+    component: &Preparation,
+    control: ExecutionControl,
+) -> evm_fixture::Result<PreparedSimulation> {
+    let input = CommonInput {
+        pools: &request.pools,
+        allowed_targets: &request.allowed_targets,
+        funding: &prepared.funding,
+        fees: &prepared.fees,
+        preparation: component,
+    };
+    simulate_source(
+        PreparedSource::PancakeV3(bound, input),
+        &request.fixture,
+        &request.budget,
+        control,
+    )
+}
+
 fn simulate_source(
     source: PreparedSource<'_>,
     fixture: &FixtureState,
@@ -166,6 +193,7 @@ fn simulate_source(
         limit: budget.max_fixture_json_bytes,
     };
     match &source {
+        PreparedSource::PancakeV3(_, i) => serde_json::to_writer(&mut counter, i.preparation),
         PreparedSource::ExactIn(i) => serde_json::to_writer(&mut counter, i.preparation),
         PreparedSource::ExactOut(i) => serde_json::to_writer(&mut counter, i.preparation),
     }
@@ -189,6 +217,11 @@ fn simulate_source(
         return Err(mismatch());
     }
     let (expected, exact_out_preparation_hash) = match &source {
+        PreparedSource::PancakeV3(bound, _) => (
+            evm::prepare_pancake_v3(bound, input.funding, input.fees, now)
+                .map_err(|_| mismatch())?,
+            None,
+        ),
         PreparedSource::ExactIn(i) => (
             evm::prepare(
                 i.bound,
@@ -238,6 +271,14 @@ fn simulate_source(
     };
     check_control(&control)?;
     let simulation = match &source {
+        PreparedSource::PancakeV3(bound, _) => evm_fixture::simulate_pancake_v3_with_funding(
+            bound,
+            fixture,
+            &context,
+            budget,
+            control.clone(),
+            Some(input.funding),
+        ),
         PreparedSource::ExactIn(i) => evm_fixture::simulate_bound_with_funding(
             i.bound,
             input.pools,
