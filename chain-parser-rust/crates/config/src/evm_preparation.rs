@@ -12,6 +12,44 @@ pub(super) fn valid_digest(value: &str) -> bool {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct BaseV3SplitExecutor {
+    pub target: String,
+    pub code_sha256: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LfjSingleExecutor {
+    pub target: String,
+    pub code_sha256: String,
+}
+
+fn valid_contract(target: &str, code_sha256: &str) -> bool {
+    target != xone_domain::singleton::ZERO_ADDRESS
+        && xone_domain::protocols::validate_address(target).is_ok()
+        && valid_digest(code_sha256)
+}
+
+impl LfjSingleExecutor {
+    pub fn validate(&self) -> Result<()> {
+        if !valid_contract(&self.target, &self.code_sha256) {
+            return Err(err("LFJ_SINGLE_EXECUTION_CONFIG"));
+        }
+        Ok(())
+    }
+}
+
+impl BaseV3SplitExecutor {
+    pub fn validate(&self) -> Result<()> {
+        if !valid_contract(&self.target, &self.code_sha256) {
+            return Err(err("BASE_V3_SPLIT_EXECUTION_CONFIG"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct V4ExecutionConfig {
     pub executor: String,
     pub executor_code_sha256: String,
@@ -81,6 +119,82 @@ pub struct PancakeV3PreparationConfig {
     pub timeout_ms: u64,
     pub max_calls: usize,
     pub max_response_bytes: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectV2PreparationConfig {
+    pub executor: String,
+    pub executor_code_sha256: String,
+    pub token_code_sha256: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub max_allowance_code_sha256: BTreeMap<String, String>,
+    pub pool_code_sha256: BTreeMap<String, String>,
+    pub factory_code_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op_oracle_code_sha256: Option<String>,
+}
+
+pub(super) fn valid_direct_v2_chain(chain: &crate::Chain) -> bool {
+    let [rpc] = chain.rpc_urls.as_slice() else {
+        return false;
+    };
+    let Ok(url) = url::Url::parse(rpc) else {
+        return false;
+    };
+    chain
+        .genesis_hash
+        .strip_prefix("0x")
+        .is_some_and(valid_digest)
+        && (url.scheme() == "https"
+            || (url.scheme() == "http" && url.host_str() == Some("127.0.0.1")))
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.fragment().is_none()
+}
+
+impl DirectV2PreparationConfig {
+    pub fn validate(&self, chain: &str) -> Result<()> {
+        use xone_domain::v2_swap::{
+            PANCAKE_FACTORY, PANCAKE_FACTORY_CODE_SHA256, PANCAKE_PAIR_CODE_SHA256,
+        };
+        let invalid = || err("DIRECT_V2_PREPARATION_CONFIG");
+        let reserved = match (chain, self.op_oracle_code_sha256.as_deref()) {
+            ("evm:56", None) if self.factory_code_sha256 == PANCAKE_FACTORY_CODE_SHA256 => {
+                PANCAKE_FACTORY
+            }
+            ("evm:10" | "evm:8453", Some(pin)) if valid_digest(pin) => {
+                "0x420000000000000000000000000000000000000f"
+            }
+            _ => return Err(invalid()),
+        };
+        if !valid_contract(&self.executor, &self.executor_code_sha256)
+            || self.executor == reserved
+            || !valid_digest(&self.factory_code_sha256)
+            || !(2..=128).contains(&self.token_code_sha256.len())
+            || !(1..=128).contains(&self.pool_code_sha256.len())
+            || self
+                .token_code_sha256
+                .iter()
+                .chain(&self.pool_code_sha256)
+                .any(|(address, digest)| {
+                    !valid_contract(address, digest)
+                        || address == &self.executor
+                        || address == reserved
+                })
+            || self.pool_code_sha256.iter().any(|(pool, digest)| {
+                self.token_code_sha256.contains_key(pool)
+                    || (chain == "evm:56" && digest != PANCAKE_PAIR_CODE_SHA256)
+            })
+            || self
+                .max_allowance_code_sha256
+                .iter()
+                .any(|(token, pin)| self.token_code_sha256.get(token) != Some(pin))
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
 }
 
 impl PancakeV3PreparationConfig {

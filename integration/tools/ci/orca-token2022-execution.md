@@ -12,6 +12,7 @@ From the repository root, run the following commands with a deployment capture i
 
 ```sh
 python3.11 integration/tools/ci/orca-token2022-execution-bank.py deployment-capture.json /tmp/orca-token2022-execution-bank.json
+XONE_SOLANA_PYTHON_PATH="$PWD/integration/artifacts/local/r01-solana-rebuild/python" \
 XONE_ORCA_TOKEN2022_BANK=/tmp/orca-token2022-execution-bank.json \
   cargo +1.90.0 test --manifest-path dex-router/Cargo.toml \
   -p xone-execution-preparation --test orca_token2022 -- --ignored

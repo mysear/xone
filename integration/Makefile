@@ -6,7 +6,15 @@ build fmt-check lint unit:
 	$(MAKE) -C ../chain-parser-go $@
 	$(MAKE) -C ../chain-parser-rust $@
 	$(MAKE) -C ../dex-router $@
+.PHONY: router-evm-fixtures router-evm-runtime
 unit check contract-test: parser-source-fixtures
+contract-test: router-evm-fixtures
+unit check log-redaction-test log-pressure-test reducer-replay-test reorg-test fencing-test: router-evm-runtime
+router-evm-runtime: router-evm-fixtures
+	python3 -B ../dex-router/test/tools/install_evm_runtime.py
+router-evm-fixtures:
+	python3 -B tools/ci/evm-execution-fetch.py
+	python3 -B tools/ci/prepare_router_evm.py
 parser-source-fixtures:
 	python3 -B tools/acceptance/restore_parser_source_fixtures.py
 check: progress-document-test

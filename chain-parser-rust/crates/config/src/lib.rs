@@ -2,7 +2,8 @@ mod checkpoint_store;
 pub use checkpoint_store::{CheckpointBudget, CheckpointRetention, CheckpointStore};
 mod evm_preparation;
 pub use evm_preparation::{
-    EvmPreparationConfig, InfinityExecutionConfig, PancakeV3PreparationConfig, V4ExecutionConfig,
+    BaseV3SplitExecutor, DirectV2PreparationConfig, EvmPreparationConfig, InfinityExecutionConfig,
+    LfjSingleExecutor, PancakeV3PreparationConfig, V4ExecutionConfig,
 };
 mod lfj;
 mod kafka;
@@ -134,6 +135,8 @@ pub struct Api {
     pub checkpoint_peer: Option<CheckpointPeerListener>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub evm_preparation: BTreeMap<String, EvmPreparationConfig>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub direct_v2_preparation: BTreeMap<String, DirectV2PreparationConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pancake_v3_preparation: Option<PancakeV3PreparationConfig>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -147,6 +150,27 @@ pub struct Api {
     /// Chain key -> Trident constant-product factory address -> share executor.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub trident_execution: BTreeMap<String, BTreeMap<String, xone_domain::trident::Executor>>,
+    /// Optional unsigned Base WETH/USDC split preparation, keyed by chain.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub base_v3_split_execution: BTreeMap<String, BaseV3SplitExecutor>,
+    /// Optional Base single-pool Slipstream executor, distinct from the split executor.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub base_slipstream_execution: BTreeMap<String, BaseV3SplitExecutor>,
+    /// Optional unsigned Avalanche LBPair v2.1 execution, keyed by chain.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub lfj_single_execution: BTreeMap<String, LfjSingleExecutor>,
+    /// Optional Avalanche LFJ and Uniswap V3 two-hop ExactOut executor.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub lfj_v3_execution: BTreeMap<String, LfjSingleExecutor>,
+    /// Optional second RPC used only for cross-checking Base split observations.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub base_receipt_witness_rpc: String,
+    /// Optional second RPC for Avalanche LFJ receipt observations.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub lfj_receipt_witness_rpc: String,
+    /// Optional second RPC for BSC Pancake V3 receipt observations.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pancake_receipt_witness_rpc: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub solana_runtime_manifest: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -161,6 +185,8 @@ pub struct Api {
     pub cors_allowed_origins: Vec<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub auth_token: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tenants: BTreeMap<String, TenantPolicy>,
     pub max_body_bytes: usize,
     pub requests_per_minute: u64,
     #[serde(default)]
@@ -169,6 +195,92 @@ pub struct Api {
     pub quote_concurrency: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quote_view_budget: Option<QuoteViewBudgetConfig>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TenantPolicy {
+    pub auth_token: String,
+    pub allowed_chains: Vec<String>,
+    pub allowed_sources: Vec<String>,
+    #[serde(default = "default_liquidity_sources")]
+    pub allowed_liquidity_sources: Vec<String>,
+    pub allowed_modes: Vec<String>,
+    pub allowed_verifications: Vec<String>,
+    pub quote_requests_per_minute: u64,
+    pub simulation_requests_per_minute: u64,
+}
+
+fn default_liquidity_sources() -> Vec<String> {
+    vec!["local-amm".into()]
+}
+
+impl std::fmt::Debug for TenantPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TenantPolicy")
+            .field("allowed_chains", &self.allowed_chains)
+            .field("allowed_sources", &self.allowed_sources)
+            .field("allowed_liquidity_sources", &self.allowed_liquidity_sources)
+            .field("allowed_modes", &self.allowed_modes)
+            .field("allowed_verifications", &self.allowed_verifications)
+            .field("quote_requests_per_minute", &self.quote_requests_per_minute)
+            .field(
+                "simulation_requests_per_minute",
+                &self.simulation_requests_per_minute,
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+fn valid_state_token(value: &str) -> bool {
+    (24..=8192).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_graphic())
+}
+
+impl Config {
+    fn validate_tenants(&self, expected: &str) -> Result<()> {
+        use std::collections::BTreeSet;
+        let api = &self.api;
+        if api.tenants.is_empty() {
+            return Ok(());
+        }
+        let invalid = || err("TENANT_POLICY_INVALID");
+        if expected != "dex-router" || !valid_state_token(&api.auth_token) || api.tenants.len() > 1024
+        {
+            return Err(invalid());
+        }
+        let chains: BTreeSet<_> = self.chains.iter().map(|c| c.key.as_str()).collect();
+        let mut tokens = BTreeSet::from([&api.auth_token]);
+        tokens.extend(api.checkpoint_peer.iter().map(|peer| &peer.auth_token));
+        tokens.extend(self.journal.checkpoint_peer_auth_tokens.values());
+        tokens.extend(self.journal.source_auth_tokens.values());
+        fn allowed(values: &[String], valid: impl Fn(&str) -> bool) -> bool {
+            let mut seen = BTreeSet::new();
+            !values.is_empty() && values.iter().all(|v| valid(v) && seen.insert(v))
+        }
+        fn sources(values: &[String]) -> bool {
+            values.len() <= 256
+                && allowed(values, |v| {
+                    (1..=256).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_graphic())
+                })
+        }
+        for (id, policy) in &api.tenants {
+            if !(1..=64).contains(&id.len())
+                || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                || !valid_state_token(&policy.auth_token)
+                || !tokens.insert(&policy.auth_token)
+                || policy.quote_requests_per_minute == 0
+                || policy.simulation_requests_per_minute == 0
+                || !allowed(&policy.allowed_chains, |v| chains.contains(v))
+                || !sources(&policy.allowed_sources)
+                || !sources(&policy.allowed_liquidity_sources)
+                || !allowed(&policy.allowed_modes, |v| matches!(v, "EXACT_IN" | "EXACT_OUT"))
+                || !allowed(&policy.allowed_verifications, |v| matches!(v, "FAST" | "VERIFIED"))
+            {
+                return Err(invalid());
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -240,6 +352,8 @@ impl Routing {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Simulation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arbitrum_fee_rpc_url: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub evm_profiles: BTreeMap<String, EvmSimulationProfile>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -276,7 +390,10 @@ pub struct Simulation {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EvmSimulationProfile {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub state_file: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pancake_prepared_rpc: bool,
     pub allowed_targets: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cancun_verified: bool,
@@ -907,6 +1024,68 @@ impl YellowstoneConfig {
     }
 }
 
+/// Reject obvious operator overlap. Distinct hosts do not establish independent
+/// infrastructure. Only a pair of loopback endpoints may use plaintext.
+pub fn validate_base_receipt_witness(primary: &str, witness: &str) -> Result<()> {
+    validate_receipt_witness(primary, witness, "BASE_RECEIPT_WITNESS_CONFIG")
+}
+
+pub fn validate_lfj_receipt_witness(primary: &str, witness: &str) -> Result<()> {
+    validate_receipt_witness(primary, witness, "LFJ_RECEIPT_WITNESS_CONFIG")
+}
+
+pub fn validate_pancake_receipt_witness(primary: &str, witness: &str) -> Result<()> {
+    validate_receipt_witness(primary, witness, "PANCAKE_RECEIPT_WITNESS_CONFIG")
+}
+
+pub fn validate_solana_receipt_witness(primary: &str, witness: &str) -> Result<()> {
+    validate_receipt_witness(primary, witness, "RECEIPT_WITNESS_NOT_DISTINCT")
+}
+
+fn validate_receipt_witness(primary: &str, witness: &str, code: &'static str) -> Result<()> {
+    let invalid = || err(code);
+    let parse = |endpoint: &str| {
+        let url = url::Url::parse(endpoint).map_err(|_| invalid())?;
+        let port = url
+            .port_or_known_default()
+            .filter(|p| *p != 0)
+            .ok_or_else(invalid)?;
+        if !matches!(url.scheme(), "https" | "http")
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.fragment().is_some()
+            || endpoint.contains('\\')
+            || endpoint
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+            || !endpoint.split_once("://").is_some_and(|(_, rest)| {
+                let authority = rest.split(['/', '?']).next().unwrap_or_default();
+                !authority.is_empty() && !authority.contains('@')
+            })
+        {
+            return Err(invalid());
+        }
+        let loopback = match url.host().ok_or_else(invalid)? {
+            url::Host::Domain(host) => host.trim_end_matches('.') == "localhost",
+            url::Host::Ipv4(ip) => ip.is_loopback(),
+            url::Host::Ipv6(ip) => ip
+                .to_ipv4_mapped()
+                .map_or(ip.is_loopback(), |v| v.is_loopback()),
+        };
+        Ok((loopback, port))
+    };
+    let (local, port) = parse(primary)?;
+    let (other_local, other_port) = parse(witness)?;
+    if local && other_local {
+        return (port != other_port).then_some(()).ok_or_else(invalid);
+    }
+    let operator = |endpoint| mainnet_witness_operator(endpoint, true).map_err(|_| invalid());
+    if operator(primary)? == operator(witness)? {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 fn mainnet_witness_operator(endpoint: &str, witness: bool) -> Result<String> {
     let invalid = || err("YELLOWSTONE_FINALIZED_WITNESS_INDEPENDENCE");
     let url = url::Url::parse(endpoint).map_err(|_| invalid())?;
@@ -1200,9 +1379,18 @@ fn check_role_schema(value: &serde_json::Value, expected: &str) -> Result<()> {
             has_key(
                 &value["api"],
                 &[
+                    "direct_v2_preparation",
                     "pancake_v3_preparation",
                     "trident_execution",
+                    "base_v3_split_execution",
+                    "base_slipstream_execution",
+                    "lfj_single_execution",
+                    "lfj_v3_execution",
+                    "base_receipt_witness_rpc",
+                    "lfj_receipt_witness_rpc",
+                    "pancake_receipt_witness_rpc",
                     "quote_view_budget",
+                    "tenants",
                 ],
             ) || has_key(
                 &value["routing"],
@@ -1211,7 +1399,14 @@ fn check_role_schema(value: &serde_json::Value, expected: &str) -> Result<()> {
                     "max_pools_per_hop",
                     "max_allocation_evaluations",
                 ],
-            )
+            ) || has_key(&value["simulation"], &["arbitrum_fee_rpc_url"])
+                || value["simulation"]["evm_profiles"]
+                    .as_object()
+                    .is_some_and(|profiles| {
+                        profiles
+                            .values()
+                            .any(|profile| has_key(profile, &["pancake_prepared_rpc"]))
+                    })
         }
         "dex-router" => {
             has_key(
@@ -1290,7 +1485,62 @@ mod role_schema_tests {
                 "dex-router",
             ),
             (
+                json!({"api": {"direct_v2_preparation": {}}}),
+                "chain-parser-rust",
+                "dex-router",
+            ),
+            (
+                json!({"simulation": {"arbitrum_fee_rpc_url": null}}),
+                "chain-parser-rust",
+                "dex-router",
+            ),
+            (
+                json!({"simulation": {"evm_profiles": {"evm:56": {"pancake_prepared_rpc": false}}}}),
+                "chain-parser-rust",
+                "dex-router",
+            ),
+            (
                 json!({"api": {"trident_execution": {}}}),
+                "chain-parser-rust",
+                "dex-router",
+            ),
+            (
+                json!({"api": {"lfj_single_execution": {}}}),
+                "chain-parser-rust",
+                "dex-router",
+            ),
+            (
+                json!({"api": {"lfj_v3_execution": {}}}),
+                "chain-parser-rust",
+                "dex-router",
+            ),
+            (
+                json!({"api": {"base_v3_split_execution": {}}}),
+                "chain-parser-rust",
+                "dex-router",
+            ),
+            (
+                json!({"api": {"base_slipstream_execution": {}}}),
+                "chain-parser-rust",
+                "dex-router",
+            ),
+            (
+                json!({"api": {"pancake_receipt_witness_rpc": ""}}),
+                "chain-parser-rust",
+                "dex-router",
+            ),
+            (
+                json!({"api": {"lfj_receipt_witness_rpc": ""}}),
+                "chain-parser-rust",
+                "dex-router",
+            ),
+            (
+                json!({"api": {"base_receipt_witness_rpc": ""}}),
+                "chain-parser-rust",
+                "dex-router",
+            ),
+            (
+                json!({"api": {"tenants": {}}}),
                 "chain-parser-rust",
                 "dex-router",
             ),
@@ -1352,6 +1602,17 @@ pub fn load(path: impl AsRef<Path>, expected: &str) -> Result<ConfigSnapshot> {
         .as_object_mut()
         .ok_or_else(|| err("CONFIG_SCHEMA_MISMATCH"))?
         .remove("auth_token");
+    if let Some(tenants) = public_api
+        .get_mut("tenants")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        for policy in tenants.values_mut() {
+            policy
+                .as_object_mut()
+                .ok_or_else(|| err("CONFIG_SCHEMA_MISMATCH"))?
+                .remove("auth_token");
+        }
+    }
     if let Some(peer) = public_api
         .get_mut("checkpoint_peer")
         .and_then(serde_json::Value::as_object_mut)
@@ -1530,6 +1791,16 @@ impl Config {
                 return Err(err("EVM_PREPARATION_CONFIG"));
             }
         }
+        for (key, preparation) in &self.api.direct_v2_preparation {
+            preparation.validate(key)?;
+            if expected != "dex-router"
+                || !self.chains.iter().any(|chain| {
+                    &chain.key == key && evm_preparation::valid_direct_v2_chain(chain)
+                })
+            {
+                return Err(err("DIRECT_V2_PREPARATION_CONFIG"));
+            }
+        }
         if let Some(preparation) = &self.api.pancake_v3_preparation {
             preparation.validate()?;
             if expected != "dex-router"
@@ -1597,6 +1868,104 @@ impl Config {
             {
                 return Err(err("CURVE_NG_EXECUTION_CONFIG"));
             }
+        }
+        for (entries, error) in [
+            (&self.api.lfj_single_execution, "LFJ_SINGLE_EXECUTION_CONFIG"),
+            (&self.api.lfj_v3_execution, "LFJ_V3_EXECUTION_CONFIG"),
+        ] {
+            for (chain, executor) in entries {
+                if expected != "dex-router"
+                    || chain != "evm:43114"
+                    || executor.validate().is_err()
+                    || !self.chains.iter().any(|c| &c.key == chain)
+                    || !self.simulation.evm_allowed_targets(chain).contains(&executor.target)
+                {
+                    return Err(err(error));
+                }
+            }
+        }
+        if let (Some(single), Some(mixed)) = (
+            self.api.lfj_single_execution.get("evm:43114"),
+            self.api.lfj_v3_execution.get("evm:43114"),
+        ) {
+            if single.target == mixed.target {
+                return Err(err("LFJ_V3_EXECUTION_CONFIG"));
+            }
+        }
+        for (executors, code) in [
+            (
+                &self.api.base_v3_split_execution,
+                "BASE_V3_SPLIT_EXECUTION_CONFIG",
+            ),
+            (
+                &self.api.base_slipstream_execution,
+                "BASE_SLIPSTREAM_EXECUTION_CONFIG",
+            ),
+        ] {
+            for (chain, executor) in executors {
+                if expected != "dex-router"
+                    || chain != "evm:8453"
+                    || executor.validate().is_err()
+                    || !self.chains.iter().any(|c| &c.key == chain)
+                    || !self
+                        .simulation
+                        .evm_allowed_targets(chain)
+                        .contains(&executor.target)
+                {
+                    return Err(err(code));
+                }
+            }
+        }
+        if let (Some(single), Some(split)) = (
+            self.api.base_slipstream_execution.get("evm:8453"),
+            self.api.base_v3_split_execution.get("evm:8453"),
+        ) {
+            if single.target == split.target {
+                return Err(err("BASE_SLIPSTREAM_EXECUTION_CONFIG"));
+            }
+        }
+        for (key, witness, enabled, code) in [
+            (
+                "evm:56",
+                &self.api.pancake_receipt_witness_rpc,
+                self.api.pancake_v3_preparation.is_some(),
+                "PANCAKE_RECEIPT_WITNESS_CONFIG",
+            ),
+            (
+                "evm:8453",
+                &self.api.base_receipt_witness_rpc,
+                self.api.base_v3_split_execution.contains_key("evm:8453")
+                    || self.api.base_slipstream_execution.contains_key("evm:8453"),
+                "BASE_RECEIPT_WITNESS_CONFIG",
+            ),
+            (
+                "evm:43114",
+                &self.api.lfj_receipt_witness_rpc,
+                self.api.lfj_single_execution.contains_key("evm:43114")
+                    || self.api.lfj_v3_execution.contains_key("evm:43114"),
+                "LFJ_RECEIPT_WITNESS_CONFIG",
+            ),
+        ] {
+            if witness.is_empty() {
+                continue;
+            }
+            let invalid = || err(code);
+            let chain = self
+                .chains
+                .iter()
+                .find(|c| c.key == key)
+                .ok_or_else(invalid)?;
+            if expected != "dex-router"
+                || !enabled
+                || chain.rpc_urls.len() != 1
+                || !chain
+                    .genesis_hash
+                    .strip_prefix("0x")
+                    .is_some_and(evm_preparation::valid_digest)
+            {
+                return Err(invalid());
+            }
+            validate_receipt_witness(&chain.rpc_urls[0], witness, code)?;
         }
         for (chain, factories) in &self.api.trident_execution {
             if expected != "dex-router"
@@ -1676,9 +2045,7 @@ impl Config {
             return Err(fail());
         }
         let j = &self.journal;
-        let valid_state_token = |value: &str| {
-            (24..=8192).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_graphic())
-        };
+        self.validate_tenants(expected)?;
         if self.api.tls.is_some()
             && (expected != "chain-parser-rust" || !valid_state_token(&self.api.auth_token))
         {
@@ -1908,6 +2275,23 @@ impl Config {
         {
             return Err(fail());
         }
+        if let Some(endpoint) = &sim.arbitrum_fee_rpc_url {
+            let url = url::Url::parse(endpoint).map_err(|_| fail())?;
+            if expected != "dex-router"
+                || sim.backend != "revm-fixture"
+                || !matches!(url.scheme(), "http" | "https")
+                || !url.has_host()
+                || !url.username().is_empty()
+                || url.password().is_some()
+                || url.fragment().is_some()
+                || !self.chains.iter().any(|chain| {
+                    chain.key == "evm:42161" && chain.rpc_urls.contains(endpoint)
+                })
+                || (!sim.evm_profiles.is_empty() && !sim.evm_profiles.contains_key("evm:42161"))
+            {
+                return Err(fail());
+            }
+        }
         if sim.candidate_cost_max_plans > 0
             && (expected != "dex-router"
                 || sim.backend != "revm-fixture"
@@ -1993,6 +2377,25 @@ impl Config {
             let mut journals = std::collections::BTreeSet::new();
             for (key, profile) in &sim.evm_profiles {
                 let chain = self.chains.iter().find(|chain| chain.key == *key).ok_or_else(fail)?;
+                if profile.pancake_prepared_rpc {
+                    // The preparation policy above already pins BSC genesis and a single RPC.
+                    if key != "evm:56"
+                        || self.api.pancake_v3_preparation.is_none()
+                        || !profile.state_file.is_empty()
+                        || profile.allowed_targets.as_slice()
+                            != ["0x1b81d678ffb9c0263b24a97847620c99d213eb14"]
+                        || profile.cancun_verified
+                        || profile.cancun_rpc_state
+                        || profile.prague_verified
+                        || profile.prague_rpc_state
+                        || profile.osaka_verified
+                        || profile.osaka_rpc_state
+                        || profile.native_valuation.is_some()
+                    {
+                        return Err(fail());
+                    }
+                    continue;
+                }
                 if !key.starts_with("evm:")
                     || !valid_evm_state_file(&profile.state_file)
                     || !valid_evm_targets(&profile.allowed_targets)

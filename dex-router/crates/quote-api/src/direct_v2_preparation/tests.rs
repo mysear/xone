@@ -77,15 +77,26 @@ fn digest(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-// Reuse the checked-in deployment evidence. The factory embeds the pair
-// creation code, including the complete runtime. Pin both before serving.
+fn deployment_record(id: &str, block: u64, name: &str) -> Value {
+    let archive = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test/fixtures/deployment-catalog/evidence")
+        .join(format!("{id}-exact-source-{block}.tar.gz"));
+    // The original archive retains its capture-time member names.
+    let member = format!("integration/test/source/deployment-catalog/metadata-exact/{id}/{name}");
+    let output = Command::new("tar")
+        .arg("-xOf")
+        .arg(archive)
+        .arg(member)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "missing {id} evidence for {name}");
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+// The factory embeds the pair creation code, including the complete runtime.
+// Pin both before serving.
 fn runtimes() -> (String, String) {
-    let artifact=Command::new("tar").args(["-xOf",
-        "../../../integration/test/source/deployment-catalog/evidence/bsc-pancake-v2-exact-source-136183024.tar.gz",
-        "integration/test/source/deployment-catalog/metadata-exact/bsc-pancake-v2/compiled-artifact.json"
-    ]).output().unwrap();
-    assert!(artifact.status.success());
-    let compiled: Value = serde_json::from_slice(&artifact.stdout).unwrap();
+    let compiled = deployment_record("bsc-pancake-v2", 136183024, "compiled-artifact.json");
     let bytes = hex::decode(
         compiled["evm"]["deployedBytecode"]["object"]
             .as_str()

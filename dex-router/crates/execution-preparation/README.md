@@ -424,6 +424,7 @@ template and never need the random payer's key.
 
 ```sh
 export XONE_PANCAKE_PREP_DIR="$(mktemp -d)"
+export XONE_PANCAKE_SIGNED_VM="$PWD/integration/tools/acceptance/pancake_prepared_vm.cjs"
 (cd dex-router && cargo test --locked -p xone-quote-api --lib -- \
   evm_preparation::tests::pancake_prepared_signed_vm --ignored --exact --nocapture) &&
   node frontend/test/pancake-preparation.mjs
@@ -474,6 +475,7 @@ need the signed transaction used in the Ganache comparison.
 
 ```sh
 export XONE_PANCAKE_PREP_DIR="$(mktemp -d)"
+export XONE_PANCAKE_SIGNED_VM="$PWD/integration/tools/acceptance/pancake_prepared_vm.cjs"
 export XONE_PANCAKE_WORKER="$PWD/dex-router/target/debug/dex-router"
 (cd dex-router && cargo build --locked -p dex-router --bin dex-router &&
   cargo test --locked -p xone-quote-api --lib -- \

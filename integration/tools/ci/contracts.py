@@ -6,6 +6,8 @@ import json
 import os
 import re
 
+from prepare_router_evm import router_evm_files
+
 root = Path(__file__).resolve().parents[3]
 services = ['chain-parser-go', 'chain-parser-rust', 'dex-router']
 checked = []
@@ -72,6 +74,11 @@ check_copy(root / 'integration/test/solana/rayclmm-seed-base.json', root / 'chai
 check_copy(root / 'integration/test/solana/rayclmm-dynamic-base.json', root / 'chain-parser-rust/test/fixtures/solana/rayclmm-dynamic-base.json')
 
 # Pinned source and derived EVM harness stay local to the Router's standalone tests.
+for source, target in router_evm_files():
+    if target.resolve() != target:
+        raise SystemExit(f'Nonlocal Router fixture: {target.relative_to(root)}')
+    check_copy(source, target)
+
 for name in ['Pool.sol', 'Reference.sol']:
     check_copy(root / 'integration/tools/reference/velodrome-v2' / name,
                root / 'dex-router/test/fixtures/velodrome-v2' / name)

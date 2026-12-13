@@ -1379,6 +1379,7 @@ fn check_role_schema(value: &serde_json::Value, expected: &str) -> Result<()> {
             has_key(
                 &value["api"],
                 &[
+                    "direct_v2_preparation",
                     "pancake_v3_preparation",
                     "trident_execution",
                     "base_v3_split_execution",
@@ -1398,7 +1399,14 @@ fn check_role_schema(value: &serde_json::Value, expected: &str) -> Result<()> {
                     "max_pools_per_hop",
                     "max_allocation_evaluations",
                 ],
-            )
+            ) || has_key(&value["simulation"], &["arbitrum_fee_rpc_url"])
+                || value["simulation"]["evm_profiles"]
+                    .as_object()
+                    .is_some_and(|profiles| {
+                        profiles
+                            .values()
+                            .any(|profile| has_key(profile, &["pancake_prepared_rpc"]))
+                    })
         }
         "dex-router" => {
             has_key(
@@ -1473,6 +1481,21 @@ mod role_schema_tests {
         let documents = [
             (
                 json!({"routing": {"max_touched_ticks": null}}),
+                "chain-parser-rust",
+                "dex-router",
+            ),
+            (
+                json!({"api": {"direct_v2_preparation": {}}}),
+                "chain-parser-rust",
+                "dex-router",
+            ),
+            (
+                json!({"simulation": {"arbitrum_fee_rpc_url": null}}),
+                "chain-parser-rust",
+                "dex-router",
+            ),
+            (
+                json!({"simulation": {"evm_profiles": {"evm:56": {"pancake_prepared_rpc": false}}}}),
                 "chain-parser-rust",
                 "dex-router",
             ),

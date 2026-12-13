@@ -146,12 +146,7 @@ async fn rpc(State(state): State<Arc<Mutex<Rollup>>>, Json(req): Json<Value>) ->
 }
 
 fn runtime(id: &str, block: u64, contract: &str, address: &str, expected: &str) -> String {
-    let output=Command::new("tar").arg("-xOf")
-        .arg(format!("../../../integration/test/source/deployment-catalog/evidence/{id}-exact-source-{block}.tar.gz"))
-        .arg(format!("integration/test/source/deployment-catalog/metadata-exact/{id}/{contract}-code.json"))
-        .output().unwrap();
-    assert!(output.status.success());
-    let row: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let row = deployment_record(id, block, &format!("{contract}-code.json"));
     assert_eq!(row["params"], json!([address, format!("0x{block:x}")]));
     let code = row["response"]["result"].as_str().unwrap();
     assert_eq!(

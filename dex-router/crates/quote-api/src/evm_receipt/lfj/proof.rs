@@ -90,7 +90,7 @@ pub(super) async fn check(
 fn archived_coreth_accounts_require_the_successor_state_root() {
     use std::{path::Path, process::Command};
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(
-        "../../../chain-parser-go/test/fixtures/native-state-proof/testdata/avalanche-99656725.json.gz",
+        "../../test/fixtures/native-state-proof/testdata/avalanche-99656725.json.gz",
     );
     let bytes = Command::new("gzip").arg("-dc").arg(path).output().unwrap();
     assert!(bytes.status.success());

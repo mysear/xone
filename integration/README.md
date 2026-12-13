@@ -15,6 +15,14 @@
 - `artifacts/local/`：本地报告和日志，不进入版本控制。
 - `.runtime/`：测试基础设施数据和依赖缓存，不进入版本控制。
 
+## Router 独立测试数据
+
+在仓库根目录执行 `make -C integration router-evm-fixtures`，将固定部署归档、Avalanche 状态证明和 Uniswap V2 原件复制到 Router 本地测试目录。首次缺少原件时从 npm 下载并核验锁定摘要。已有缓存可离线复用，内容冲突时停止。
+
+`make -C integration unit` 和 `make -C integration check` 先执行 `router-evm-runtime`。它准备上述副本并检查 Router 本地 Node 依赖。首次安装在临时目录运行锁定的 `npm ci --prefer-offline`，优先复用 npm 缓存。已有依赖与清单冲突时停止并保留原文件。参见 [Router 独立测试说明](../dex-router/README.md#独立复现有序拆单)。
+
+`make -C integration contract-test` 会先准备这些副本。直接执行 `python3 integration/tools/ci/contracts.py` 只检查副本，不生成或修复数据。
+
 ## 固定快照报价回放
 
 从仓库根目录运行。将 `XONE_GRID_REPORTS` 设为固定 EVM 回放输出目录的绝对路径，包含 14 个样本子目录和各自的 `report.json`。将 `XONE_LOCAL_BANK_REPORTS` 设为本地三协议 Bank 归档目录的绝对路径，包含 `restarted-snapshot.json` 和 `restarted-quotes.json`。两组输入可分别运行。测试拒绝覆盖已有输出，调试构建使用 16 MiB 线程栈。
@@ -395,6 +403,7 @@ Ethereum、Polygon、Avalanche 和 Arbitrum 的标准 V3 路径使用本地 Gana
   export XONE_AVALANCHE_WITNESS="$archive/avalanche-pool-witness.json"
   export XONE_AVALANCHE_RPC="$archive/record/lfj-rpc-1.json.gz"
   export XONE_AVALANCHE_OUTPUT="$out/quotes.json"
+  export XONE_LFJ_V3_SIGNED_VM="$tools/lfj_v3.cjs"
   export XONE_LFJ_V3_BOTH=1
   XONE_LFJ_V3_EXECUTOR_JSON="$(node "$tools/lfj_v3.cjs" --compile)"
   XONE_LFJ_V3_RUNTIME="$(node "$tools/lfj_v3.cjs" --runtime)"

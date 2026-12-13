@@ -196,7 +196,7 @@ async fn pancake_router_binds_both_single_directions() {
 }
 
 #[tokio::test]
-#[ignore = "requires the local Pancake pool artifact and isolated Node EVM"]
+#[ignore = "requires the local Pancake pool artifact and XONE_PANCAKE_SIGNED_VM"]
 async fn pancake_prepared_signed_vm() {
     pancake_preparations(true).await;
 }
@@ -206,8 +206,13 @@ async fn pancake_prepared_signed_vm() {
 fn run_vm(input: &Value) -> Value {
     use std::io::Write;
     use std::process::{Command, Stdio};
-    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../integration/tools/acceptance/pancake_prepared_vm.cjs");
+    let script = std::path::PathBuf::from(
+        std::env::var_os("XONE_PANCAKE_SIGNED_VM").expect("missing XONE_PANCAKE_SIGNED_VM"),
+    );
+    assert!(
+        script.is_absolute(),
+        "XONE_PANCAKE_SIGNED_VM must be absolute"
+    );
     let mut child = Command::new("node")
         .arg(script)
         .env_remove("NODE_OPTIONS")

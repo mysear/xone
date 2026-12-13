@@ -87,7 +87,7 @@ impl Archive {
             return Self::mixed(target, runtime);
         }
         let catalog = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../integration/test/source/deployment-catalog");
+            .join("../../test/fixtures/deployment-catalog");
         let output = Command::new("tar").arg("-xOzf")
             .arg(catalog.join("evidence/avalanche-lfj-v21-101598757.tar.gz"))
             .arg("integration/test/source/deployment-catalog/evm-continuation-v2/avalanche-lfj-anchor.EbsiIkbo/prestate-evidence.json")
@@ -138,7 +138,7 @@ impl Archive {
         assert_eq!(header["baseFeePerGas"], "0x5d21dba00");
         let mut code = json!({});
         let catalog = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../chain-parser-go/test/fixtures/native-contract-storage/testdata");
+            .join("../../test/fixtures/native-contract-storage/testdata");
         for (source, addresses) in [
             ("window", &[USDT, USDT_IMPL][..]),
             (

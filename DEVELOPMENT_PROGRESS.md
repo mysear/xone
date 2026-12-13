@@ -2,7 +2,7 @@
 
 更新日期为 2026-12-14。设计基线为 [XONE_SYSTEM_DESIGN.md](XONE_SYSTEM_DESIGN.md) v2.3。
 
-本文件只记录项目进度、已完成范围、剩余功能及验证结果。后续进度只更新本文件；测试原始数据、JSON报告和校验规则由集成工具维护，不再嵌入进度文档。标为「本地输出」的路径由相应复验命令生成。
+本文件只记录项目进度、已完成范围、剩余功能及验证结果。后续进度只更新本文件；测试原始数据、JSON报告和校验规则由集成工具维护，不再嵌入进度文档。标为「本地输出」的路径由相应复验命令生成。「历史路径」保留原报告位置，2026-12-14 整理时本机缺少这些文件，不能据此复验或认定当前版本通过。
 
 状态：`PARTIAL_LOCAL`为部分实现并完成本地验证，`LOCAL_SCOPE_VERIFIED`为注明范围通过本地验收，`NOT_STARTED`为未开始；只有完整设计验收通过才可记为`ACCEPTED`。截至阶段256，26 个工作包完整验收为 0，25 个为 `PARTIAL_LOCAL`，WP22 为 `NOT_STARTED`。生产准入关闭。VERIFIED 报价已通过配置启用的 Cancun 固定块单池本地验收。
 
@@ -231,11 +231,11 @@ Rust 正常 Yellowstone 测试首跑 38 通过、3 失败、5 忽略。三处夹
 
 ### 解析阶段集中验收第十三轮（2026-12-08）
 
-从清洁提交 `78916bda` 的独立源码目录构建七个解析候选产物，使用 Go 1.26.1、Rust 1.90.0 和本机 macOS SDK 26.5，Rust 采用 `dev` 构建。清单记录源码树、依赖锁、编译器和各角色实际文件摘要。构建过程复核源码与工具链未变化，三个 Go 产物同时核对嵌入的提交。普通 Rust Parser 的配置检查通过。 [候选清单](integration/artifacts/local/parser-round13.BB40lW1e/candidate/manifest.json)
+从清洁提交 `78916bda` 的独立源码目录构建七个解析候选产物，使用 Go 1.26.1、Rust 1.90.0 和本机 macOS SDK 26.5，Rust 采用 `dev` 构建。清单记录源码树、依赖锁、编译器和各角色实际文件摘要。构建过程复核源码与工具链未变化，三个 Go 产物同时核对嵌入的提交。普通 Rust Parser 的配置检查通过。 候选清单（历史路径 `integration/artifacts/local/parser-round13.BB40lW1e/candidate/manifest.json`）
 
 汇总器一次解析实际使用的候选与归档路径，离线子进程读取原 `capture.json` 时直接核对摘要，受控故障报告再与候选角色摘要逐项比较。Solana 在线采集可固定实际 Parser、审计器、配置及池目录，并在新 v3 归档完成后记录；旧归档保留原始记录和原有事实验证。27 项定向回归通过，实际候选的错误清单摘要及用普通 Go Parser 代替离线验收程序均在启动前被拒。 [构建与验收入口](integration/README.md#首批链区块解析窗口)
 
-用这一个候选复验七个留存 EVM 窗口、BSC 持久 owner 签名样本及本机 PostgreSQL/Kafka 故障演练，逐项通过。七个窗口的原始归档摘要、发布池和重启结果与先前证据吻合，五种实际执行角色的文件均与候选清单一致。备主接管实测 8,278 毫秒。后续验收接线修正仅涉及 integration 测试工具，三服务和共享协议源码仍与候选提交一致。 [候选验收汇总](integration/artifacts/local/parser-round13.BB40lW1e/candidate-stage1/summary.json)
+用这一个候选复验七个留存 EVM 窗口、BSC 持久 owner 签名样本及本机 PostgreSQL/Kafka 故障演练，逐项通过。七个窗口的原始归档摘要、发布池和重启结果与先前证据吻合，五种实际执行角色的文件均与候选清单一致。备主接管实测 8,278 毫秒。后续验收接线修正仅涉及 integration 测试工具，三服务和共享协议源码仍与候选提交一致。 候选验收汇总（历史路径 `integration/artifacts/local/parser-round13.BB40lW1e/candidate-stage1/summary.json`）
 
 严格窗口覆盖维持 12/16。同案独立末态与重启覆盖 12/13 个 EVM 组合。Base Slipstream 仍需能为两个旧锚提供原生账户与储存证明的已授权归档；三个 Solana 组合仍需在同一主网节点上提供 Yellowstone 和冻结 Bank，另提供独立 finalized 见证与批准的池名单及交接范围。现场发布来源、物理故障域和主网 SLO 继续单独验收。
 
@@ -253,17 +253,17 @@ Solana Bank 导出器枚举 `.request` 后若其中一个会话正常注销，�
 
 Solana Bank 导出在保护引用不可用、链身份不匹配或接收端拒绝回收时保留旧文件，当前导出和留存重放共用目录预算。导出保留会话续约余量，在容量接近上限时重新计数，并优先补发接收端缺少的最早父子过渡。目录满时停止新增文件，已验证的 Bank 留在有界缓存，容量恢复后可在留存父子范围内补发。超限目录可在会话准入前进行一次有界回收。实际删除继续要求当前同链授权、已提交槽位、同源文件身份以及无在途、持久引用或本地留存保护。 [导出与回收说明](chain-parser-rust/docs/normal-yellowstone-recovery.md)
 
-Bank 导出器 24 项通过。回归使用本机 TCP 模拟引用接口，验证 HTTP 503、异链及拒绝授权时的保留与导出，覆盖并发续约、超限回收和只腾出一个位置时先补前序 Bank。受保护、跨源、未提交和留存的文件仍可用，重放核对了父 Bank 及原始写入版本。跳槽跨度超预算时拒绝该过渡，下一次冻结可从已验证父状态导出合格后继。 [本轮 Bank 回归](integration/artifacts/local/parser-round15.HwAQD7oJ/bank-source-reviewed.log)
+Bank 导出器 24 项通过。回归使用本机 TCP 模拟引用接口，验证 HTTP 503、异链及拒绝授权时的保留与导出，覆盖并发续约、超限回收和只腾出一个位置时先补前序 Bank。受保护、跨源、未提交和留存的文件仍可用，重放核对了父 Bank 及原始写入版本。跳槽跨度超预算时拒绝该过渡，下一次冻结可从已验证父状态导出合格后继。 本轮 Bank 回归（历史路径 `integration/artifacts/local/parser-round15.HwAQD7oJ/bank-source-reviewed.log`）
 
-使用同一轮编译的 `source-evidence-rust` 复验正常 Yellowstone owner，41 项通过，5 项需独立 Router 或真实 Agave 环境而跳过。正常 gRPC 导入、主备接管和封存离线复验通过。首批严格窗口仍为 12/16，Base Slipstream 固定锚与 Solana 三个组合的主网取证继续按原退出条件推进。引用查询当前使用单次读取超时，整体耗时仍需另行验证。 [正常 owner 回归](integration/artifacts/local/parser-round15.HwAQD7oJ/normal-yellowstone-reviewed.log)
+使用同一轮编译的 `source-evidence-rust` 复验正常 Yellowstone owner，41 项通过，5 项需独立 Router 或真实 Agave 环境而跳过。正常 gRPC 导入、主备接管和封存离线复验通过。首批严格窗口仍为 12/16，Base Slipstream 固定锚与 Solana 三个组合的主网取证继续按原退出条件推进。引用查询当前使用单次读取超时，整体耗时仍需另行验证。 正常 owner 回归（历史路径 `integration/artifacts/local/parser-round15.HwAQD7oJ/normal-yellowstone-reviewed.log`）
 
 ### 解析阶段集中验收第十六轮（2026-12-08）
 
 Solana Bank 导出器为回收引用查询设置 100 毫秒单调总期限，连接、分段写出、读到完整响应及解析共用预算。接收端持续发送小分片也不会延长授权期限。超时保留旧证明，并在容量允许时继续发布。同步读取本机常规令牌文件的耗时计入期限，该文件 I/O 仍由本地存储决定。 [查询与导出说明](chain-parser-rust/docs/normal-yellowstone-recovery.md)
 
-Agave 原生回调只检查 Observer 是否安装，会话准入在冻结入口完成一次。目录超限时，准入如果已回收文件，导出复用重新盘点的目录，单次冻结至多发起一次引用查询。针对固定 Agave v4.3.0 核对 12 份上游文件与补丁的摘要，干跑通过。Bank 导出器 27 项通过，覆盖慢分片后仍连续发布、及时授权回收同一旧文件、超限冻结只建立一次连接及原生冷启动的首次范围准入。 [补丁预检](integration/artifacts/local/parser-round16.zwNE50A5/agave-patch-check.log) · [Bank 复验](integration/artifacts/local/parser-round16.zwNE50A5/bank-source.log)
+Agave 原生回调只检查 Observer 是否安装，会话准入在冻结入口完成一次。目录超限时，准入如果已回收文件，导出复用重新盘点的目录，单次冻结至多发起一次引用查询。针对固定 Agave v4.3.0 核对 12 份上游文件与补丁的摘要，干跑通过。Bank 导出器 27 项通过，覆盖慢分片后仍连续发布、及时授权回收同一旧文件、超限冻结只建立一次连接及原生冷启动的首次范围准入。 补丁预检（历史路径 `integration/artifacts/local/parser-round16.zwNE50A5/agave-patch-check.log`） · Bank 复验（历史路径 `integration/artifacts/local/parser-round16.zwNE50A5/bank-source.log`）
 
-修正 Raydium CPMM 与 CLMM 联验夹具中 Clock 和 manifest 的时间不一致，保留原双向金额、费率变更、两跳路径和快照引用断言。用本轮 Parser 与审计器、源码无差异且摘要已复核的第十三轮 Router 产物，集中通过 44 项正常 Yellowstone 与 Router 联验，其中包括三项 Router 快照消费。另两项需要完整补丁版 Agave 和 Yellowstone 插件构建，本轮只完成固定源码补丁预检。严格主网窗口仍为 12/16，Base Slipstream 固定证明、Solana 三个组合的主网同节点证据以及现场发布验收继续按原退出条件推进。 [联验结果](integration/artifacts/local/parser-round16.zwNE50A5/yellowstone-router-final.log) · [Router 摘要](integration/artifacts/local/parser-round16.zwNE50A5/router-pin.log)
+修正 Raydium CPMM 与 CLMM 联验夹具中 Clock 和 manifest 的时间不一致，保留原双向金额、费率变更、两跳路径和快照引用断言。用本轮 Parser 与审计器、源码无差异且摘要已复核的第十三轮 Router 产物，集中通过 44 项正常 Yellowstone 与 Router 联验，其中包括三项 Router 快照消费。另两项需要完整补丁版 Agave 和 Yellowstone 插件构建，本轮只完成固定源码补丁预检。严格主网窗口仍为 12/16，Base Slipstream 固定证明、Solana 三个组合的主网同节点证据以及现场发布验收继续按原退出条件推进。 联验结果（历史路径 `integration/artifacts/local/parser-round16.zwNE50A5/yellowstone-router-final.log`） · Router 摘要（历史路径 `integration/artifacts/local/parser-round16.zwNE50A5/router-pin.log`）
 
 ### 解析阶段集中验收第十七轮（2026-12-08）
 
@@ -279,9 +279,9 @@ Agave 原生回调只检查 Observer 是否安装，会话准入在冻结入口�
 
 隔离复制第十七轮三协议 Owner 封存段。示例配置指向不存在的在线导出与目录路径，审计器只读重放 212 条 Yellowstone 帧及 100 个 V5 Bank。槽 53–100 的 48 个 Bank 逐槽与线上留档的区块哈希、父哈希及清单摘要一致。槽 99→100 的相邻 Bank 校验通过。保留原封存摘要和文件长度，只改副本中槽 99 清单的 lamports，审计器以 `WAL_NATIVE_MANIFEST_DIGEST` 拒绝。把另一份副本中的槽 99 清单移至封存目录之外后，指定封存段以 `WAL_NATIVE_MANIFEST_INVENTORY` 被拒绝。 [离线核验汇总](integration/artifacts/local/parser-round18.vJegtdxb/detached-audit-summary.json) · [双 Bank 复验](integration/artifacts/local/parser-round18.vJegtdxb/sealed-pair.json) · [篡改检查](integration/artifacts/local/parser-round18.vJegtdxb/tampered-manifest-result.json) · [缺件检查](integration/artifacts/local/parser-round18.vJegtdxb/missing-sealed-manifest-result.json)
 
-首次三协议对槽 55–117 共 63 个 Bank 续订，在槽 100 封存，90 秒等待结束时 Owner 已继续提交到槽 111，已持久捕获槽 112。探针轮询采用 150 秒总上限和 45 秒公开提交停滞上限，保留实际日志与目标槽位。主网吞吐和 SLO 继续单独验收。 [首轮复跑日志](integration/artifacts/local/parser-round18.vJegtdxb/three.log)
+首次三协议对槽 55–117 共 63 个 Bank 续订，在槽 100 封存，90 秒等待结束时 Owner 已继续提交到槽 111，已持久捕获槽 112。探针轮询采用 150 秒总上限和 45 秒公开提交停滞上限，保留实际日志与目标槽位。主网吞吐和 SLO 继续单独验收。 首轮复跑日志（历史路径 `integration/artifacts/local/parser-round18.vJegtdxb/three.log`）
 
-最终两项真实用例均通过，同一测试程序及验证器、插件与 Router 摘要在运行前后一致。双协议逐槽核对 46–78 的 33 个 Bank 和槽 77 的实际写入，重启后发布槽 153。三协议从槽 55 恢复至 115，在前一会话封存槽 100 后继续逐槽核对至 115，验证槽 114 的实际写入与重启后槽 296 的快照。Router 四个阶段各通过 12 项报价检查。新封存段单独离线复验 210 条帧和 100 个 V5 Bank，并核对本次联验槽 55–100 的 46 个 Bank。 [双协议联验](integration/artifacts/local/parser-round18.vJegtdxb/final/two.log) · [三协议联验](integration/artifacts/local/parser-round18.vJegtdxb/final/three.log) · [固定输入](integration/artifacts/local/parser-round18.vJegtdxb/final/inputs-before.sha256) · [本轮封存复验](integration/artifacts/local/parser-round18.vJegtdxb/detached-current/summary.json)
+最终两项真实用例均通过，同一测试程序及验证器、插件与 Router 摘要在运行前后一致。双协议逐槽核对 46–78 的 33 个 Bank 和槽 77 的实际写入，重启后发布槽 153。三协议从槽 55 恢复至 115，在前一会话封存槽 100 后继续逐槽核对至 115，验证槽 114 的实际写入与重启后槽 296 的快照。Router 四个阶段各通过 12 项报价检查。新封存段单独离线复验 210 条帧和 100 个 V5 Bank，并核对本次联验槽 55–100 的 46 个 Bank。 双协议联验（历史路径 `integration/artifacts/local/parser-round18.vJegtdxb/final/two.log`） · 三协议联验（历史路径 `integration/artifacts/local/parser-round18.vJegtdxb/final/three.log`） · 固定输入（历史路径 `integration/artifacts/local/parser-round18.vJegtdxb/final/inputs-before.sha256`） · [本轮封存复验](integration/artifacts/local/parser-round18.vJegtdxb/detached-current/summary.json)
 
 Base 本轮排查了 90 份相关压缩归档和 160 份旧运行文件。首锚 `48157126` 已有区块头、整块回执与工厂代码，仍缺绑定原状态根的 MessagePasser 账户证明。末态 `48157130` 缺原池及依赖合约的账户和储存证明，旧窗后继区块头与回执包也需补齐。严格主网窗口仍为 12/16，Solana 三组同节点主网及现场发布验收按原退出条件推进。
 
@@ -291,7 +291,7 @@ Solana 主网正常配置、只解析采集和复验同时核对 finalized RPC �
 
 只解析捕获固定两个 Bank 的原始创世哈希及区块响应摘要。严格汇总对同范围和交接证据均检查这四个摘要，并核对独立提供的 `capture.json` 摘要。旧捕获仍可普通复验，严格复验可用独立 finalized RPC 新取证。负例覆盖同运营方的地址别名、语义相同但字节被替换的响应以及清单缺少外部摘要。 [严格汇总](integration/tools/acceptance/launch_parser_windows.py)
 
-本轮构建 Rust Parser 和离线审计器。最终 Rust 配置 9 项、正常 Yellowstone 与 Router 联验 44 项、Python 55 项通过。Rust 默认并发首跑有 8 项失败，涉及重连、提交时序及归档读取。降为两路并发后这些用例通过。三项 Router 联验在显式提供测试配置后通过。第十八轮的封存段用本轮审计器再次核对 210 条帧和 100 个 Bank，槽 100 的选定报告一致。 [Rust 复验](integration/artifacts/local/parser-round19.V97g9e19/rust-test-reviewed.log) · [Python 复验](integration/artifacts/local/parser-round19.V97g9e19/python-final.log) · [封存复验](integration/artifacts/local/parser-round19.V97g9e19/sealed-recheck-summary.json)
+本轮构建 Rust Parser 和离线审计器。最终 Rust 配置 9 项、正常 Yellowstone 与 Router 联验 44 项、Python 55 项通过。Rust 默认并发首跑有 8 项失败，涉及重连、提交时序及归档读取。降为两路并发后这些用例通过。三项 Router 联验在显式提供测试配置后通过。第十八轮的封存段用本轮审计器再次核对 210 条帧和 100 个 Bank，槽 100 的选定报告一致。 Rust 复验（历史路径 `integration/artifacts/local/parser-round19.V97g9e19/rust-test-reviewed.log`） · Python 复验（历史路径 `integration/artifacts/local/parser-round19.V97g9e19/python-final.log`） · [封存复验](integration/artifacts/local/parser-round19.V97g9e19/sealed-recheck-summary.json)
 
 Base 与 Tenderly 分别提供固定后继块 `48157127–48157130` 的块体和整块回执。两源独立重算区块头哈希、交易及回执 trie，核对父哈希、顺序、Bloom、Gas 及末块原 Slipstream 池的 Swap。四块分别有 156、141、122、156 笔回执。原始 16 份响应和离线复算入口已入库，从入库包解封复验通过。原窗继续缺 MessagePasser 与原池依赖的历史 MPT，以及同窗口正常 Parser 的重启复验。新试探的两家归档端点也未返回首锚账户证明。 [Base 后继块证据](integration/test/source/deployment-catalog/README.md#base-slipstream-固定后继块)
 
@@ -309,7 +309,7 @@ Base 固定窗口按证明首节点的 Keccak 哈希排查 93 个原始文件及
 
 新增 Parser 状态采集和离线复验入口。采集固定每链政策、单个 Parser 实例、候选配置、批准范围及独立 RPC，留存原始请求与响应。复验核对创世指纹、配置及确认层级、同位置规范块、状态年龄、见证水位及两次 ready 的 writer epoch 和 journal 序号。EVM 在 `latest` 和 `safe` 下复读初次见证头。Solana 根据独立 `blockHeight` 计算生产块差，单列槽位差并校验跳槽。报告给出合格、错误 ready、未就绪及证据不足。 [采集和复验命令](integration/README.md#解析现场状态采样)
 
-27 项测试通过。正常 Go 和 Rust Parser 在受控的 EVM 与 Solana RPC 环境各取得 2 个合格样本。停止 Parser 和 RPC 后，原材料离线复验得出完全一致的报告。保留审批摘要并更改捕获文件的字节，两个用例均被拒绝。Solana 首轮夹具的见证未提供实际块高，结果为证据不足，补齐受控账本的块高后通过。 [测试结果](integration/artifacts/local/parser-round21.ilPdEIFA/reviewed.log) · [证据摘要](integration/artifacts/local/parser-round21.ilPdEIFA/verification.json)
+27 项测试通过。正常 Go 和 Rust Parser 在受控的 EVM 与 Solana RPC 环境各取得 2 个合格样本。停止 Parser 和 RPC 后，原材料离线复验得出完全一致的报告。保留审批摘要并更改捕获文件的字节，两个用例均被拒绝。Solana 首轮夹具的见证未提供实际块高，结果为证据不足，补齐受控账本的块高后通过。 测试结果（历史路径 `integration/artifacts/local/parser-round21.ilPdEIFA/reviewed.log`） · [证据摘要](integration/artifacts/local/parser-round21.ilPdEIFA/verification.json)
 
 严格主网窗口仍为 12/16。Base 固定窗口历史状态与重启、Solana 同节点主网连续 Bank 与范围交接，以及现场真实运行来源、物理故障域和主网 SLO 继续按阶段退出条件认证。
 
@@ -317,17 +317,17 @@ Base 固定窗口按证明首节点的 Keccak 哈希排查 93 个原始文件及
 
 新增同一单调时钟下的 Parser 双实例接管采集与离线复验。工具在旧主合格、新主未就绪之后发出事件标记，以同次运行的故障回执关联采样。新引用须超过故障前及接管前出现的旧 `writer_epoch` 和 journal 序号。旧实例失联单独计数，读隔离须在恢复可达后核对链级状态、基线和 Bootstrap，新实例随后再次核对合格状态。首次合格与完整读接管分别报告从事件标记到相应观测完成的保守上界。现场真实执行、发布与故障域证据继续按原验收条件核对。 [采集与复验](integration/README.md#解析接管状态复验)
 
-49 项定向回归与 3 项进程联验通过。受控 PostgreSQL／Kafka 双 Go Parser 演练实际暂停并恢复旧进程。暂停期间记录 10 次不可达，恢复后旧实例明确拒绝当前态。新主首次合格上界 8,413 毫秒，完整读接管上界 13,702 毫秒。停止进程后从原证据复算出相同报告，并核对暂停与恢复凭据来自同一进程。正常 Go 和 Rust 单实例采样回归通过，所用既有二进制的摘要在运行前后一致。 [进程联验](integration/artifacts/local/parser-round22.JIvWAOa8/process.log) · [接管报告](integration/artifacts/local/parser-round22.JIvWAOa8/observations/takeover/report.json)
+49 项定向回归与 3 项进程联验通过。受控 PostgreSQL／Kafka 双 Go Parser 演练实际暂停并恢复旧进程。暂停期间记录 10 次不可达，恢复后旧实例明确拒绝当前态。新主首次合格上界 8,413 毫秒，完整读接管上界 13,702 毫秒。停止进程后从原证据复算出相同报告，并核对暂停与恢复凭据来自同一进程。正常 Go 和 Rust 单实例采样回归通过，所用既有二进制的摘要在运行前后一致。 进程联验（历史路径 `integration/artifacts/local/parser-round22.JIvWAOa8/process.log`） · [接管报告](integration/artifacts/local/parser-round22.JIvWAOa8/observations/takeover/report.json)
 
 Base Slipstream 固定用例的只解析采集按原 RPC 来源和区块哈希复用 `48157127–48157130` 八份整块回执。复验要求封存包摘要及同源请求和响应匹配，按高度的新块响应继续核对封存的身份、承诺根及有序交易。实际从 Base 与 Tenderly 完成后继块预取，每源分别核对 156、141、122、156 笔回执。原窗历史 MPT 与正常 Parser 重启、Solana 主网同节点 Bank 和范围交接、现场发布条件继续验收。严格主网窗口仍为 12/16。 [Base 实际预取](integration/artifacts/local/parser-round22.JIvWAOa8/base-live-prefetch.json)
 
 ### 解析阶段集中验收第二十三轮（2026-12-08）
 
-由同一源码提交 `41d83396` 构建 7 个本地候选程序。七个 EVM 窗口双路复验全部通过，每个窗口均重启重放并核对两份独立状态。汇总用时 524 秒，12 个组合符合严格回放及独立状态要求。BSC 复验使用已固定信任根和提交 ID 的留存 owner 签名样本，新取样在公开 RPC 查询 finalized 块时超时。本机故障演练通过，接管记录 7,898 毫秒。 [集中验收](integration/artifacts/local/parser-round23.yl3mGR1W/stage1/summary.json) · [源码、耗时及缺项](integration/artifacts/local/parser-round23.yl3mGR1W/stage1-execution.json)
+由同一源码提交 `41d83396` 构建 7 个本地候选程序。七个 EVM 窗口双路复验全部通过，每个窗口均重启重放并核对两份独立状态。汇总用时 524 秒，12 个组合符合严格回放及独立状态要求。BSC 复验使用已固定信任根和提交 ID 的留存 owner 签名样本，新取样在公开 RPC 查询 finalized 块时超时。本机故障演练通过，接管记录 7,898 毫秒。 集中验收（历史路径 `integration/artifacts/local/parser-round23.yl3mGR1W/stage1/summary.json`） · [源码、耗时及缺项](integration/artifacts/local/parser-round23.yl3mGR1W/stage1-execution.json)
 
 正常 Go 与 Rust 进程采样通过。双 Go 接管首次启动遇到 Kafka 事务初始化失败，独立重跑通过，首次合格及读接管观测上界分别为 9,193 和 14,197 毫秒。本地 Rust 候选复核 Solana 封存段的 210 条记录和 100 个原生 Bank。Go 和 Rust 的本地明文配置检查通过，直接连接 PostgreSQL 或 Kafka 的 TLS 配置均被候选拒绝，生产传输与访问控制继续按设计验收。 [接管报告](integration/artifacts/local/parser-round23.yl3mGR1W/candidate-observations-retest/takeover/report.json) · [Bank 复验](integration/artifacts/local/parser-round23.yl3mGR1W/candidate-solana-sealed.json) · [传输配置结果](integration/artifacts/local/parser-round23.yl3mGR1W/transport-config-final.json)
 
-集中复验后修复 Rust PostgreSQL 会话关闭后无法恢复的问题。旧客户端关闭时，同一控制面对象共享一次限时握手，调用超时或取消后其他调用可继续等候。每个 SQL 操作只发送一次，原租约、所有权及提交校验继续生效。两个隔离 PostgreSQL 回归通过，覆盖终止原会话、取消首个等待者、并发复用新连接、读回原提交及拒绝旧租约。集中复验所用候选来自修复前的提交。 [重连实现](chain-parser-rust/crates/control/src/lib.rs) · [数据库回归](integration/artifacts/local/parser-round23.yl3mGR1W/rust-control-final.log)
+集中复验后修复 Rust PostgreSQL 会话关闭后无法恢复的问题。旧客户端关闭时，同一控制面对象共享一次限时握手，调用超时或取消后其他调用可继续等候。每个 SQL 操作只发送一次，原租约、所有权及提交校验继续生效。两个隔离 PostgreSQL 回归通过，覆盖终止原会话、取消首个等待者、并发复用新连接、读回原提交及拒绝旧租约。集中复验所用候选来自修复前的提交。 [重连实现](chain-parser-rust/crates/control/src/lib.rs) · 数据库回归（历史路径 `integration/artifacts/local/parser-round23.yl3mGR1W/rust-control-final.log`）
 
 解析封版仍需 Base Slipstream 固定 `48157125–48157130` 原窗的历史状态证明及正常 owner 重启，Solana 三个主网组合的同节点 Bank、独立 finalized 与范围交接，及现场发布、物理故障域和主网 SLO。先完成这些独立项并复用已锁定的窗口；阶段封版时再用合并后的同一候选跑严格汇总。兑换量计算及真实兑换按阶段顺序推进。
 
@@ -335,9 +335,9 @@ Base Slipstream 固定用例的只解析采集按原 RPC 来源和区块哈希�
 
 Go、Rust 的 PostgreSQL 控制面支持显式 `verify-full`，从挂载文件读取 CA 与客户端证书。两个解析器都在发送 PostgreSQL 启动消息之前确认服务端请求了客户端证书。Rust 断链后沿用原验证配置。Kafka 的写入、恢复回读、Go 只读分析和 Router 的正常读取及检查点回读均接入 `SSL` 配置。保留显式开发明文配置，生产配置拒绝混用明文开关。 [配置说明](README.md#kafka--postgresql-集成)
 
-本机隔离 PostgreSQL／Kafka 的 14 项真实基础设施检查通过。验证了证书请求、服务端名称、角色对应以及 Kafka 两主题的读写隔离。三份正常服务二进制通过受控 RPC 进程联验。Go owner 从块 100 的 journal 序号 1 推进到块 102 的序号 3，Rust owner 从 slot `474982170` 的序号 1 推进到 `474982171` 的序号 2，Router 前后均匹配两个 owner 的提交引用。Rust 另在终止真实 PostgreSQL 会话后重连，核对新旧会话都具有客户端证书身份并读回原提交。 [基础设施结果](integration/artifacts/local/parser-round24.eQk4Ic1Q/tls-fixture.log) · [三进程证据](integration/artifacts/local/parser-round24.eQk4Ic1Q/parser-tls-process-final.json) · [TLS 重连回归](integration/artifacts/local/parser-round24.eQk4Ic1Q/rust-tls-reconnect.log)
+本机隔离 PostgreSQL／Kafka 的 14 项真实基础设施检查通过。验证了证书请求、服务端名称、角色对应以及 Kafka 两主题的读写隔离。三份正常服务二进制通过受控 RPC 进程联验。Go owner 从块 100 的 journal 序号 1 推进到块 102 的序号 3，Rust owner 从 slot `474982170` 的序号 1 推进到 `474982171` 的序号 2，Router 前后均匹配两个 owner 的提交引用。Rust 另在终止真实 PostgreSQL 会话后重连，核对新旧会话都具有客户端证书身份并读回原提交。 基础设施结果（历史路径 `integration/artifacts/local/parser-round24.eQk4Ic1Q/tls-fixture.log`） · [三进程证据](integration/artifacts/local/parser-round24.eQk4Ic1Q/parser-tls-process-final.json) · TLS 重连回归（历史路径 `integration/artifacts/local/parser-round24.eQk4Ic1Q/rust-tls-reconnect.log`）
 
-同步 Rust Parser 与 Router 共有的 Solana 独立见证校验，把 PostgreSQL 凭据预检放在 Rust Parser 入口。共享源码检查和 342 项合约文件核对通过。同步后重新构建两个 Rust 服务，配置回归及三进程联验通过。Go 控制面、配置、日志传输、服务和分析五个包的回归也全部通过。 [共享契约检查](integration/artifacts/local/parser-round24.eQk4Ic1Q/shared-contracts-final.log) · [Go 回归](integration/artifacts/local/parser-round24.eQk4Ic1Q/go-final-test.log)
+同步 Rust Parser 与 Router 共有的 Solana 独立见证校验，把 PostgreSQL 凭据预检放在 Rust Parser 入口。共享源码检查和 342 项合约文件核对通过。同步后重新构建两个 Rust 服务，配置回归及三进程联验通过。Go 控制面、配置、日志传输、服务和分析五个包的回归也全部通过。 共享契约检查（历史路径 `integration/artifacts/local/parser-round24.eQk4Ic1Q/shared-contracts-final.log`） · Go 回归（历史路径 `integration/artifacts/local/parser-round24.eQk4Ic1Q/go-final-test.log`）
 
 本轮验收范围为本地生产连接配置。现场 Broker 仍须强制客户端证书并按 topic、事务 ID 配权，启用 Router 同行检查点时使用 HTTPS。已核定的严格主网组合仍为 12/16，Base Slipstream、Solana 同节点主网证据及独立故障域和主网 SLO 仍待封版验收。
 
@@ -345,7 +345,7 @@ Go、Rust 的 PostgreSQL 控制面支持显式 `verify-full`，从挂载文件�
 
 Go 与 Rust 正常 Parser 支持使用 mTLS 的私有 HTTP 状态入口，保留 `/internal/` 的 Bearer 鉴权。Router 使用显式 CA 和客户端证书取数，按批准地址验证 HTTPS 身份并选取令牌。owner 与同行检查点分别选客户端，同行请求使用独立的授权地址。Solana Bank 回读保留原配置地址选择凭据，允许 HTTPS 默认端口的规范化。 [生产配置](README.md#kafka--postgresql-集成) · [本地复验命令](integration/README.md#生产连接本地复验)
 
-三进程联验通过。两个 Parser 均在握手拒绝无客户端证书，并拒绝主机名不符及无 Bearer 的访问。授权客户端获得实际 Bootstrap。Router 两链均以 `OWNER_CHECKPOINT_AND_KAFKA` 冷启动恢复，随后读到与 owner 一致的后继引用。Go 启动和配置包、Rust 慢握手与关闭、Router 地址边界与令牌回归，以及共享契约检查均通过。 [三进程证据](integration/artifacts/local/parser-round25.mvpydHMx/owner-http-mtls-final.json) · [Rust listener 回归](integration/artifacts/local/parser-round25.mvpydHMx/rust-listener-test.log) · [Router 凭据回归](integration/artifacts/local/parser-round25.mvpydHMx/router-source-test.log)
+三进程联验通过。两个 Parser 均在握手拒绝无客户端证书，并拒绝主机名不符及无 Bearer 的访问。授权客户端获得实际 Bootstrap。Router 两链均以 `OWNER_CHECKPOINT_AND_KAFKA` 冷启动恢复，随后读到与 owner 一致的后继引用。Go 启动和配置包、Rust 慢握手与关闭、Router 地址边界与令牌回归，以及共享契约检查均通过。 [三进程证据](integration/artifacts/local/parser-round25.mvpydHMx/owner-http-mtls-final.json) · Rust listener 回归（历史路径 `integration/artifacts/local/parser-round25.mvpydHMx/rust-listener-test.log`） · Router 凭据回归（历史路径 `integration/artifacts/local/parser-round25.mvpydHMx/router-source-test.log`）
 
 此次覆盖现用的 Parser HTTP 入口及 Router 作为客户端的 owner 状态通道。设计中的 gRPC `StateControl`、Router 同行服务端 mTLS 及现场故障域和 SLO 仍待完成。此轮未取得 Base 固定历史证明或 Solana 同节点主网 Bank 的新增输入，严格主网覆盖仍为 12/16。
 
@@ -353,27 +353,27 @@ Go 与 Rust 正常 Parser 支持使用 mTLS 的私有 HTTP 状态入口，保留
 
 共享 Protobuf 契约新增私有 gRPC `StateControl` 的水位、检查点和池范围任务。Go 与 Rust 正常 Parser 使用独立私网监听、双向 TLS、Bearer 鉴权与消息限额，并复用已有 owner 门禁及范围发布流程。Router 接入直接 owner 检查点的 gRPC 路径，仍按既有规则校验 Kafka 游标、引用和所有权。 [接口契约](common/protoc/proto/dex/v1/state_control.proto) · [本地复验命令](integration/README.md#生产连接本地复验)
 
-两种语言的生成契约、共享文件检查、Go 定向回归和 Rust 私网监听及范围回归通过。三进程最终联验核对两个 gRPC 检查点的完整 protobuf 内容与 HTTPS Bootstrap 一致，并覆盖无证书、错误主机名、无 Bearer、未知链和代际前置条件。Go 实际返回已准入池范围，Rust 受控 RPC 样本明确拒绝缺少版本化来源的范围任务。Router 两链均从 `OWNER_STATE_CONTROL_AND_KAFKA` 恢复，并继续消费与 owner 一致的后继。 [最终证据](integration/artifacts/local/parser-round26.Nkk9rW6F/state-control-exact.json) · [Rust 回归](integration/artifacts/local/parser-round26.Nkk9rW6F/rust-targeted-tests.log)
+两种语言的生成契约、共享文件检查、Go 定向回归和 Rust 私网监听及范围回归通过。三进程最终联验核对两个 gRPC 检查点的完整 protobuf 内容与 HTTPS Bootstrap 一致，并覆盖无证书、错误主机名、无 Bearer、未知链和代际前置条件。Go 实际返回已准入池范围，Rust 受控 RPC 样本明确拒绝缺少版本化来源的范围任务。Router 两链均从 `OWNER_STATE_CONTROL_AND_KAFKA` 恢复，并继续消费与 owner 一致的后继。 [最终证据](integration/artifacts/local/parser-round26.Nkk9rW6F/state-control-exact.json) · Rust 回归（历史路径 `integration/artifacts/local/parser-round26.Nkk9rW6F/rust-targeted-tests.log`）
 
-一次三进程联验中 Go 链恢复超时，未定位到原因。增加状态码记录后，使用同一批服务二进制的两次后续联验均通过。本轮未新增 Base 固定历史证明或 Solana 同节点主网 Bank，严格主网覆盖仍为 12/16。Router 同行服务端 mTLS、现场故障域及主网 SLO 仍待验收。 [超时记录](integration/artifacts/local/parser-round26.Nkk9rW6F/state-control-verified.log) · [通过的首次复验](integration/artifacts/local/parser-round26.Nkk9rW6F/state-control-recovery.json)
+一次三进程联验中 Go 链恢复超时，未定位到原因。增加状态码记录后，使用同一批服务二进制的两次后续联验均通过。本轮未新增 Base 固定历史证明或 Solana 同节点主网 Bank，严格主网覆盖仍为 12/16。Router 同行服务端 mTLS、现场故障域及主网 SLO 仍待验收。 超时记录（历史路径 `integration/artifacts/local/parser-round26.Nkk9rW6F/state-control-verified.log`） · [通过的首次复验](integration/artifacts/local/parser-round26.Nkk9rW6F/state-control-recovery.json)
 
 ### 解析阶段集中验收第二十七轮（2026-12-08）
 
 Router 同行检查点使用独立私网地址、双向 TLS 和专用 Bearer。Kafka SSL 下，公共 API 关闭同行检查点路由，出站按同行地址使用专有 CA、客户端证书及令牌。冷启动仍从 Kafka 的已提交记录查证完整引用及游标，随后接续日志。Router 与 Rust Parser 共用有界 TLS 握手监听器。 [配置说明](README.md#kafka--postgresql-集成) · [复验入口](integration/README.md#生产连接本地复验)
 
-首轮联验在 Kafka 核验失败。诊断确认读取已提交检查点和后续重放都收到 `BrokerTransportFailure`。Rust 消费者在收到非致命的重连通知时保留原游标和事务组装，继续执行既有水位校验和截止时间。同行核验使用 Router 的 `quote.peer-checkpoint` 消费组。 [失败诊断](integration/artifacts/local/parser-round27.B5OrckOi/router-peer-mtls-diagnostic.log)
+首轮联验在 Kafka 核验失败。诊断确认读取已提交检查点和后续重放都收到 `BrokerTransportFailure`。Rust 消费者在收到非致命的重连通知时保留原游标和事务组装，继续执行既有水位校验和截止时间。同行核验使用 Router 的 `quote.peer-checkpoint` 消费组。 失败诊断（历史路径 `integration/artifacts/local/parser-round27.B5OrckOi/router-peer-mtls-diagnostic.log`）
 
 最终四进程联验通过。未配置 owner 地址的备用 Router 对 EVM 和 Solana 均记录 `PEER_CHECKPOINT_AND_KAFKA`，停止同行后经 Kafka 分别从 `100` 跟进至 `102`、从 `474982170` 跟进至 `474982171`，完整引用与各自 owner 一致。验收同时核对无证书、错误主机名、无令牌及误用其他令牌的拒绝、公共路由 404，以及轮换两类同行令牌后公开配置哈希保持一致。核验了三个被测二进制的摘要。 [最终证据](integration/artifacts/local/parser-round27.B5OrckOi/router-peer-mtls-reconnect.json)
 
-路由鉴权、慢握手和 Kafka 定向回归通过。Kafka 用例将两个真实提交的引用和游标交叉配对，冷 Router 保持未就绪，配对纠正后才恢复。首批严格主网覆盖仍为 12/16。固定 Base Slipstream 窗口的历史证明和重启、Solana 三组的同节点冻结 Bank 与 Yellowstone 和独立 finalized 见证，以及现场独立故障域和主网 SLO 仍待验收。 [配对回归](integration/artifacts/local/parser-round27.B5OrckOi/router-reconnect-kafka-retention.test.log)
+路由鉴权、慢握手和 Kafka 定向回归通过。Kafka 用例将两个真实提交的引用和游标交叉配对，冷 Router 保持未就绪，配对纠正后才恢复。首批严格主网覆盖仍为 12/16。固定 Base Slipstream 窗口的历史证明和重启、Solana 三组的同节点冻结 Bank 与 Yellowstone 和独立 finalized 见证，以及现场独立故障域和主网 SLO 仍待验收。 配对回归（历史路径 `integration/artifacts/local/parser-round27.B5OrckOi/router-reconnect-kafka-retention.test.log`）
 
 ### 解析阶段集中验收第二十八轮（2026-12-08）
 
 现场状态采样和接管采集接入 Parser 的 HTTPS 双向 TLS。接管按旧主和备主分别配置受信 CA 与客户端证书，两端的 Bearer 仅用于各自 Parser。独立 RPC 见证沿用单独的 HTTPS 客户端。现场政策要求 HTTPS，离线复验仍使用原政策和采集证据。 [采集入口](integration/README.md#解析现场状态采样) · [接管入口](integration/README.md#解析接管状态复验)
 
-Rust 的已提交状态读取要求本地引用的 `writer_epoch` 与 PostgreSQL 当前持有租约一致。隔离 PostgreSQL 16 回归在连接重建后成功核对原引用，并拒绝仅修改写入代际的引用。 [读门禁](chain-parser-rust/crates/control/src/lib.rs) · [数据库回归](integration/artifacts/local/parser-round28.hGlISWJ8/control-writer-fence-reconnect.test.log)
+Rust 的已提交状态读取要求本地引用的 `writer_epoch` 与 PostgreSQL 当前持有租约一致。隔离 PostgreSQL 16 回归在连接重建后成功核对原引用，并拒绝仅修改写入代际的引用。 [读门禁](chain-parser-rust/crates/control/src/lib.rs) · 数据库回归（历史路径 `integration/artifacts/local/parser-round28.hGlISWJ8/control-writer-fence-reconnect.test.log`）
 
-基于最终 Rust 构建的双实例 mTLS 联验通过。首次合格上界为 12,651 毫秒，完整读接管上界为 21,100 毫秒。旧主恢复可达后，链状态、基线和 Bootstrap 均返回 503，新主保持合格。停止服务后复验得到同一报告。Go 复用已核验摘要的正常二进制，两次 mTLS 样本均合格并离线复验。定向检查覆盖客户端证书和 Bearer 隔离、代理和重定向防护、错误 CA 和主机名以及缺少 SAN 的拒绝。 [Rust 接管](integration/artifacts/local/parser-round28.hGlISWJ8/final-captures/takeover-rust/report.json) · [Go 采样](integration/artifacts/local/parser-round28.hGlISWJ8/captures/evm-mtls/report.json) · [构建摘要](integration/artifacts/local/parser-round28.hGlISWJ8/final-service-binaries.json)
+基于最终 Rust 构建的双实例 mTLS 联验通过。首次合格上界为 12,651 毫秒，完整读接管上界为 21,100 毫秒。旧主恢复可达后，链状态、基线和 Bootstrap 均返回 503，新主保持合格。停止服务后复验得到同一报告。Go 复用已核验摘要的正常二进制，两次 mTLS 样本均合格并离线复验。定向检查覆盖客户端证书和 Bearer 隔离、代理和重定向防护、错误 CA 和主机名以及缺少 SAN 的拒绝。 Rust 接管（历史路径 `integration/artifacts/local/parser-round28.hGlISWJ8/final-captures/takeover-rust/report.json`） · [Go 采样](integration/artifacts/local/parser-round28.hGlISWJ8/captures/evm-mtls/report.json) · [构建摘要](integration/artifacts/local/parser-round28.hGlISWJ8/final-service-binaries.json)
 
 本轮证明正常 Parser 在本地 PostgreSQL 与 Kafka 下的接管、读隔离和采样。跨故障域的生产部署、备用解析器持续消费并维护私有 KV、主网 SLO、固定 Base 历史证明与 Solana 三组同节点证据继续按设计验收。严格主网覆盖仍为 12/16。
 
@@ -383,7 +383,7 @@ Rust 的已提交状态读取要求本地引用的 `writer_epoch` 与 PostgreSQL
 
 正常 Go 和 Rust Parser 增加备用实例的 Kafka 已提交状态镜像。控制面确认同一链和 assignment 下存在其他有效租约后，备用实例有界续读已提交单元，在自己的 Pebble 或 RocksDB 同步持久化完整单元与后继游标。重新启动时从 Kafka 核对原单元，保留重组与撤权记录。镜像与当前可服务状态及写事务准备记录分开。晋升沿用 PostgreSQL 租约、Kafka 写者隔离和当前基线验证。 [运行配置](README.md#kafka--postgresql-集成) · [复验命令](integration/README.md#备用-parser-持久跟读复验)
 
-最终正常二进制的双链 mTLS 联验通过。两个备主自身 RPC 返回 503 时都持久化了两笔新提交，恢复 RPC 并保留状态重启后各核对游标 `11`，随后接续至 `15`。两者均在晋升前拒绝读取，晋升后以更高的写入代际提交到游标 `19`。旧主恢复可达后仍拒绝基线和 Bootstrap。Go 核对连续区块提交，Rust RPC 核对 finalized Bank 基线和代际推进。隔离 PostgreSQL 定向回归、镜像重启与撤权屏障回归及共享契约检查均通过。 [最终联验](integration/artifacts/local/parser-round29.VBoWH2Jq/final-captures/standby-follow/report.json) · [候选摘要](integration/artifacts/local/parser-round29.VBoWH2Jq/final-candidate-binaries.json)
+最终正常二进制的双链 mTLS 联验通过。两个备主自身 RPC 返回 503 时都持久化了两笔新提交，恢复 RPC 并保留状态重启后各核对游标 `11`，随后接续至 `15`。两者均在晋升前拒绝读取，晋升后以更高的写入代际提交到游标 `19`。旧主恢复可达后仍拒绝基线和 Bootstrap。Go 核对连续区块提交，Rust RPC 核对 finalized Bank 基线和代际推进。隔离 PostgreSQL 定向回归、镜像重启与撤权屏障回归及共享契约检查均通过。 最终联验（历史路径 `integration/artifacts/local/parser-round29.VBoWH2Jq/final-captures/standby-follow/report.json`） · [候选摘要](integration/artifacts/local/parser-round29.VBoWH2Jq/final-candidate-binaries.json)
 
 首批严格主网覆盖仍为 12/16。Base Slipstream 固定窗口历史证明与重启、Solana 三组同节点主网证据、现场独立故障域、同一生产发布构建及主网 SLO 仍待验收。
 
@@ -413,7 +413,7 @@ HTTPS Parser 采样留存实际响应连接的服务端证书摘要、对端 IP 
 
 首批解析汇总接入独立固定清单的 Base Slipstream 活跃窗口。复用真实创池 `13899892` 和连续主网块 `67579267–67579269` 的留存响应，从空目录重跑历史准入、同锚重启、Swap 与独立末态核验。旧 `48157125–48157130` 固定回归保留独立门槛。 [活跃窗口和固定回归入口](integration/README.md#首批链区块解析窗口)
 
-本轮用同一新构建的 Go 验收二进制复验全部 EVM 窗口。首批窗口覆盖从 12/16 达到 13/16，七条 EVM 链的 13 个组合均通过同案重启与双独立来源的状态核验。活跃 Slipstream 复现两块连续提交、三笔指定 Swap 及末块 52 项状态字段。BSC 留存的正常 owner 签名回执复验通过；汇总无回放失败。 [汇总报告](integration/artifacts/local/parser-round33.yjI58V2z/stage1/summary.json) · [活跃窗口报告](integration/artifacts/local/parser-round33.yjI58V2z/stage1/08-slipstream-active-history-follow/replay/report.json)
+本轮用同一新构建的 Go 验收二进制复验全部 EVM 窗口。首批窗口覆盖从 12/16 达到 13/16，七条 EVM 链的 13 个组合均通过同案重启与双独立来源的状态核验。活跃 Slipstream 复现两块连续提交、三笔指定 Swap 及末块 52 项状态字段。BSC 留存的正常 owner 签名回执复验通过；汇总无回放失败。 汇总报告（历史路径 `integration/artifacts/local/parser-round33.yjI58V2z/stage1/summary.json`） · 活跃窗口报告（历史路径 `integration/artifacts/local/parser-round33.yjI58V2z/stage1/08-slipstream-active-history-follow/replay/report.json`）
 
 解析仍待封版。三组 Solana 主网窗口及范围交接仍需同节点冻结 Bank 和 Yellowstone、独立 finalized 见证，旧 Slipstream 固定回归仍缺 `48157126` 的 MessagePasser 账户证明和 `48157130` 的池及依赖状态证明。本批集中复验了 EVM 窗口，现场独立故障域、生产构建来源和主网 SLO 继续按阶段门槛验收。
 
@@ -421,7 +421,7 @@ HTTPS Parser 采样留存实际响应连接的服务端证书摘要、对端 IP 
 
 Solana parser-only 采集和回放将每个 Bank 绑定到正常 owner 实际发布的主源或配置内备用源，并核对原生 WAL、归档和独立 finalized 见证。首批严格汇总对池名单和前后范围审批要求独立文件摘要，只有交接后的范围已通过同范围双 Bank 复验才计入交接验收。三种协议可由同一份符合条件的主网双 Bank 覆盖。 [同节点采集和复验](chain-parser-rust/docs/normal-yellowstone-recovery.md#offline-verification-of-a-sealed-segment) · [严格汇总参数](integration/README.md#首批链区块解析窗口)
 
-定向回归覆盖合法备用源、未知来源、源指纹篡改、旧主源封存兼容、缺失审批以及无关范围交接。正常 Rust owner 的主备切换联验通过。本地 V5 原生封存的 99、100 两个 Bank 均重新核验 212 条 WAL 帧、37 个账户和三种协议的池状态，并生成到实际来源的绑定。 [主备联验](integration/artifacts/local/parser-round34.ES3de2Dx/owner-failover.log) · [三协议来源绑定](integration/artifacts/local/parser-round34.ES3de2Dx/verified-local-source-pins.json)
+定向回归覆盖合法备用源、未知来源、源指纹篡改、旧主源封存兼容、缺失审批以及无关范围交接。正常 Rust owner 的主备切换联验通过。本地 V5 原生封存的 99、100 两个 Bank 均重新核验 212 条 WAL 帧、37 个账户和三种协议的池状态，并生成到实际来源的绑定。 主备联验（历史路径 `integration/artifacts/local/parser-round34.ES3de2Dx/owner-failover.log`） · [三协议来源绑定](integration/artifacts/local/parser-round34.ES3de2Dx/verified-local-source-pins.json)
 
 补丁版 Agave 与 Yellowstone 在同一进程的本地联验通过，正常 Parser 连续发布槽 `1–3`，断流回放至 `36`，同账本重启后发布 `143`。Python 54 项定向测试、进度文档及共享契约检查通过。首批主网覆盖仍为 13/16。Solana 三组及范围交接仍缺主网同节点采集、独立 finalized 见证和独立批准的池名单。旧 Slipstream 固定回归和各项生产现场门槛继续验收。 [本地验证器联验](integration/artifacts/local/parser-round34.ES3de2Dx/native-validator-summary.json)
 
@@ -429,13 +429,13 @@ Solana parser-only 采集和回放将每个 Bank 绑定到正常 owner 实际发
 
 Solana owner 将范围交接的前后发布来源与正规提交同批持久化。认证接口按 journal 序号取回交接和两条原始记录。即使普通 Bank 已覆盖实时基线，采集器也可找回批准的两侧范围，继续核对原生归档、交接证书和独立 finalized 见证。 [交接采集与复验](chain-parser-rust/docs/normal-yellowstone-recovery.md#offline-verification-of-a-sealed-segment)
 
-在受控正常 owner 测试中，槽 `104` 覆盖实时基线后，认证接口仍返回槽 `102→103` 的交接和原始发布见证。Python 使用同一份 Rust 接口响应复验批准范围和 journal，拒绝重复游标。Rust 正常 owner 的 41 项用例和 Python 56 项用例通过，Parser 与离线审计器用 Rust 1.90.0 重编通过。首批主网覆盖为 13/16，Solana 三组及范围交接仍需主网同节点采集、独立见证和批准范围。 [正常 owner 复验](integration/artifacts/local/parser-round35.zrJuW7qn/normal-owner.log) · [跨语言回执复验](integration/artifacts/local/parser-round35.zrJuW7qn/collector-receipt-verification.json)
+在受控正常 owner 测试中，槽 `104` 覆盖实时基线后，认证接口仍返回槽 `102→103` 的交接和原始发布见证。Python 使用同一份 Rust 接口响应复验批准范围和 journal，拒绝重复游标。Rust 正常 owner 的 41 项用例和 Python 56 项用例通过，Parser 与离线审计器用 Rust 1.90.0 重编通过。首批主网覆盖为 13/16，Solana 三组及范围交接仍需主网同节点采集、独立见证和批准范围。 正常 owner 复验（历史路径 `integration/artifacts/local/parser-round35.zrJuW7qn/normal-owner.log`） · [跨语言回执复验](integration/artifacts/local/parser-round35.zrJuW7qn/collector-receipt-verification.json)
 
 ### 解析阶段集中验收第三十六轮
 
 新增首批八链常态解析 SLO 汇总。每条链用原始现场采样和实际进程回执复验同一候选构建。使用独立批准的分链政策核对状态年龄、块差和最低合格样本数，再核对八链实际共同 UTC 窗口、最大采样间隔和错误 ready。缺失、未就绪或证据不足的尝试继续计入分母。接管、恢复和独立故障域继续由各自的现场证据验收。 [八链常态 SLO](integration/README.md#首批八链解析常态-slo)
 
-受控八链夹具用真实复验程序核对原始采样、审批和回执，独立入口和首批汇总均得到相同的 522 毫秒共同观测期。定向回归覆盖串行采样、样本间隔过大、缺链、单链错误就绪以及候选和政策摘要不符。正常 Go 和 Rust Parser 的本地采集及离线复验也通过。首批主网解析覆盖为 13/16。正式常态 SLO 仍需获批八链同窗采样和生产实例回执，全面运行 SLO 仍需真实接管与资源余量记录。 [受控八链复验](integration/artifacts/local/parser-round36.nAy4WiQV/eight-chain-fixture-slo.json) · [正常进程复验](integration/artifacts/local/parser-round36.nAy4WiQV/process.log)
+受控八链夹具用真实复验程序核对原始采样、审批和回执，独立入口和首批汇总均得到相同的 522 毫秒共同观测期。定向回归覆盖串行采样、样本间隔过大、缺链、单链错误就绪以及候选和政策摘要不符。正常 Go 和 Rust Parser 的本地采集及离线复验也通过。首批主网解析覆盖为 13/16。正式常态 SLO 仍需获批八链同窗采样和生产实例回执，全面运行 SLO 仍需真实接管与资源余量记录。 [受控八链复验](integration/artifacts/local/parser-round36.nAy4WiQV/eight-chain-fixture-slo.json) · 正常进程复验（历史路径 `integration/artifacts/local/parser-round36.nAy4WiQV/process.log`）
 
 ### 解析阶段集中验收第三十七轮
 
@@ -449,7 +449,7 @@ Go EVM 和 Rust Solana 正常进程均通过 PostgreSQL、mTLS Kafka 和接管 S
 
 Go EVM 与 Rust Solana 的正常进程均通过受控 mTLS Kafka 联验及离线逐条复验。两次的物理范围都是 `[0, 7)`，完整提交序号为 `1`、`2`，Kafka 生产者 `(ID, epoch)` 均从 `(0, 0)` 切换到 `(0, 1)`。截断新侧 COMMIT 的实物负例被拒绝且不生成报告。Python 现场验收通过 43 项，默认跳过 5 项可选现场测试，本轮另开启了上述两项进程测试。 [双实现区间复验](integration/artifacts/local/parser-round38.XVFhJgep/committed-journal-intervals.json)
 
-Go 单包回归耗尽 `internal/service` 的默认十分钟预算，其他包通过。服务包分 23 组复验，两个触发用例时限的测试随即隔离串行复验通过。合计列出的 266 项中通过 257 项，按本机环境条件跳过 9 项。后续全量回归优先使用仓库已有的分组入口，给依赖严格响应时限的用例预留隔离复验。 [全量日志](integration/artifacts/local/parser-round38.XVFhJgep/go-all.log) · [服务包分组](integration/artifacts/local/parser-round38.XVFhJgep/go-service-shards.log) · [隔离复验](integration/artifacts/local/parser-round38.XVFhJgep/go-service-isolated-retry.log)
+Go 单包回归耗尽 `internal/service` 的默认十分钟预算，其他包通过。服务包分 23 组复验，两个触发用例时限的测试随即隔离串行复验通过。合计列出的 266 项中通过 257 项，按本机环境条件跳过 9 项。后续全量回归优先使用仓库已有的分组入口，给依赖严格响应时限的用例预留隔离复验。 全量日志（历史路径 `integration/artifacts/local/parser-round38.XVFhJgep/go-all.log`） · 服务包分组（历史路径 `integration/artifacts/local/parser-round38.XVFhJgep/go-service-shards.log`） · 隔离复验（历史路径 `integration/artifacts/local/parser-round38.XVFhJgep/go-service-isolated-retry.log`）
 
 主网解析覆盖仍为 13/16。复核现有配置和归档后，剩余的 Raydium CPMM、Raydium CLMM 和 Orca 可共用一对获批的连续主网 Bank，前提是两块均覆盖三协议的获批池范围，并附同节点 Yellowstone、冻结 Bank 及独立 finalized 见证。当前还需获批生产候选的接管回执、新检查点之后的持续写入、物理故障域和八链共同窗口 SLO。 [Solana 取证条件](integration/README.md#首批链区块解析窗口)
 
@@ -497,7 +497,7 @@ Go Parser 的 Pebble 致命错误保留 `STATE_STORE_FATAL` 和立即退出行�
 
 Go Parser 在投影配置和争抢租约前检查本地存储是否可承担写入，停止本地 standby 后先复核持久待提交记录，再初始化会实施 fencing 的 Kafka producer。Rust 正常 RPC Parser 遇到写入结果不确定时先关闭旧写者并重开本地存储，复用同一待提交对账流程。对账失败保留未就绪状态，以便下次重试继续核对。正常撤权与 Yellowstone 路径沿用现有恢复流程。
 
-Go 的两项定向回归通过，覆盖已关闭或提交结果不确定的存储拒绝写者准入。Rust 的正常 RPC 用例验证重开后能提交新基线，并确认冲突待提交记录在两次重试中均保留且接口返回 503。Rust Solana ingest 最终整包回归 108 项通过、3 项忽略。首次并行回归中的健康 RPC 夹具超时已通过调整该用例的请求预算处理。 [Go 回归](integration/artifacts/local/parser-round44.cmrE8swu/go-storage-gate.log) · [Rust 整包回归](integration/artifacts/local/parser-round44.cmrE8swu/rust-solana-final.log)
+Go 的两项定向回归通过，覆盖已关闭或提交结果不确定的存储拒绝写者准入。Rust 的正常 RPC 用例验证重开后能提交新基线，并确认冲突待提交记录在两次重试中均保留且接口返回 503。Rust Solana ingest 最终整包回归 108 项通过、3 项忽略。首次并行回归中的健康 RPC 夹具超时已通过调整该用例的请求预算处理。 Go 回归（历史路径 `integration/artifacts/local/parser-round44.cmrE8swu/go-storage-gate.log`） · Rust 整包回归（历史路径 `integration/artifacts/local/parser-round44.cmrE8swu/rust-solana-final.log`）
 
 本地 Linux 双 Go Parser 使用 mTLS PostgreSQL 和 Kafka。旧主在区块 `100` 发布后收到原生 `commit/EFBIG` 并以状态码 `1` 退出。备主以更高写者代际发布区块 `102`。旧主从原锁 inode 对应的状态库重启后，其状态为未就绪，基线及检查点返回 503。新主继续提交区块 `103`，独立观察器复核同一 Kafka 已提交区间没有旧主的后续写入。 [双进程验收报告](integration/artifacts/local/parser-round44.cmrE8swu/live-storage-takeover-r3/summary.json) · [复验入口](integration/README.md#点验实际使用的链状态库)
 
@@ -507,9 +507,9 @@ Go 的两项定向回归通过，覆盖已关闭或提交结果不确定的存�
 
 旧 Base Slipstream 固定窗口先点验两个历史状态根。对块 `48157126` 的 MessagePasser 账户和块 `48157130` 的池账户及一个储存槽，分别按高度和规范块哈希向 10 个公开 RPC 发出 40 次 `eth_getProof`，均未得到所需证明。留存结果包含历史证明窗口限制、状态缺失、访问限制和服务错误。后续取证需要能读取这些历史状态根的归档节点，或可重放到相应高度的历史状态库。原始后继块体和回执归档继续用于执行承诺复验。 [请求与响应摘要](integration/artifacts/local/parser-round45.TQauGbUh/base-proof-preflight/summary.json) · [原始后继块归档](integration/test/source/deployment-catalog/README.md#base-slipstream-固定后继块)
 
-Go 在分配 Kafka 写者的新基线前对照已提交水位，拒绝低于该水位的 finalized 高度，并在普通重锚拒绝同高度身份冲突。定向测试和正常 Linux 双进程用例通过。区块 `100` 已提交后，旧主触发 WAL `EFBIG` 退出，备主的 RPC 仍报区块 `99`。备主记录 `FINALIZED_BASELINE_BEHIND`，保持未就绪，基线和检查点返回 503。源推进后，备主发布 `102` 并继续提交 `103`。独立观察器核对 Kafka 仅有这三次提交，旧主同库重启后继续被隔离。Linux 夹具遇到墙钟误序后可重新采单个回执，成功样本仍需满足原始时间边界。 [Go 定向回归](integration/artifacts/local/parser-round45.TQauGbUh/go-reorg-final.log) · [Linux 接管报告](integration/artifacts/local/parser-round45.TQauGbUh/live-storage-takeover-final-r3/summary.json)
+Go 在分配 Kafka 写者的新基线前对照已提交水位，拒绝低于该水位的 finalized 高度，并在普通重锚拒绝同高度身份冲突。定向测试和正常 Linux 双进程用例通过。区块 `100` 已提交后，旧主触发 WAL `EFBIG` 退出，备主的 RPC 仍报区块 `99`。备主记录 `FINALIZED_BASELINE_BEHIND`，保持未就绪，基线和检查点返回 503。源推进后，备主发布 `102` 并继续提交 `103`。独立观察器核对 Kafka 仅有这三次提交，旧主同库重启后继续被隔离。Linux 夹具遇到墙钟误序后可重新采单个回执，成功样本仍需满足原始时间边界。 Go 定向回归（历史路径 `integration/artifacts/local/parser-round45.TQauGbUh/go-reorg-final.log`） · [Linux 接管报告](integration/artifacts/local/parser-round45.TQauGbUh/live-storage-takeover-final-r3/summary.json)
 
-Rust 普通 finalized RPC 路径在创世指纹和候选状态通过校验后打开写者。接管发现更高的已提交锚点时，必须重新读取同槽身份或校验向前的祖先连续性。失败即关闭新写者，提交前再核对已提交锚点。本地间隙在待提交记录对账后读取，新间隙从已验证锚点计算。Rust 库回归 109 项通过、4 项列入独立环境测试。 [Rust 回归](integration/artifacts/local/parser-round45.TQauGbUh/rust-solana-final.log)
+Rust 普通 finalized RPC 路径在创世指纹和候选状态通过校验后打开写者。接管发现更高的已提交锚点时，必须重新读取同槽身份或校验向前的祖先连续性。失败即关闭新写者，提交前再核对已提交锚点。本地间隙在待提交记录对账后读取，新间隙从已验证锚点计算。Rust 库回归 109 项通过、4 项列入独立环境测试。 Rust 回归（历史路径 `integration/artifacts/local/parser-round45.TQauGbUh/rust-solana-final.log`）
 
 新增的 Rust 独立环境用例使用真实 PostgreSQL 和 Kafka，通过 `read_committed` 复读核对空盘备主接管。Kafka 水位为槽 `103` 时，落后的槽 `100`、同槽身份冲突及祖先不一致的较新候选均被拒绝。匹配原锚点后取得新写者代际，随后推进到槽 `106` 并保留 `104–105` 的历史缺口。 [Rust 接管报告](integration/artifacts/local/parser-round45.TQauGbUh/rust-authority-summary.json)
 
@@ -523,7 +523,7 @@ Go 和 Rust 在安装 Kafka 写者及处理待提交记录前核对 `read_commit
 
 真实本地 Go、PostgreSQL 和 Kafka 联验通过。完全裁剪同一 topic 后，最早和最新 offset 均为 `8`。空盘备主取得租约后报告 `JOURNAL_COMMITTED_FLOOR_MISSING` 并退出。Kafka 偏移和 PostgreSQL 提交序号 `2` 保持原值。使用原 KV 重启后，正常 owner 对齐 finalized 区块 `102`，发布序号 `3` 的基线，独立观察器复核了实际启用的 Kafka `read_committed` 检查点。 [Go 接管记录](integration/artifacts/local/parser-round46/go-kafka-retention-final/summary.json) · [复验入口](integration/README.md#kafka-日志裁剪后的接管)
 
-真实本地 Rust、PostgreSQL 和 Kafka 联验通过。旧主提交后，空盘备主连接另一个全新 topic，正常启动入口拒绝接管。`read_committed` 复读确认新 topic 为空，旧 topic 尾端未变。Go 定向回归、Rust Solana 库 111 项回归及 Kafka transport 3 项回归通过。完全裁剪后保留不确定待提交记录的分支由水位门禁的定向用例覆盖。 [Rust 接管记录](integration/artifacts/local/parser-round46/rust-authority-summary.json) · [Rust 库回归](integration/artifacts/local/parser-round46/rust-solana-final.log)
+真实本地 Rust、PostgreSQL 和 Kafka 联验通过。旧主提交后，空盘备主连接另一个全新 topic，正常启动入口拒绝接管。`read_committed` 复读确认新 topic 为空，旧 topic 尾端未变。Go 定向回归、Rust Solana 库 111 项回归及 Kafka transport 3 项回归通过。完全裁剪后保留不确定待提交记录的分支由水位门禁的定向用例覆盖。 [Rust 接管记录](integration/artifacts/local/parser-round46/rust-authority-summary.json) · Rust 库回归（历史路径 `integration/artifacts/local/parser-round46/rust-solana-final.log`）
 
 首批主网解析覆盖仍为 13/16。Solana 三组主网同节点证据、旧 Slipstream 窗口状态证明、独立故障域和八链同窗 SLO 继续按解析封版条件核对。
 
@@ -533,19 +533,19 @@ Go 和 Rust 在安装 Kafka 写者及处理待提交记录前核对 `read_commit
 
 两项 Go 正常 owner 进程联验使用独立 PostgreSQL 和真实 Kafka。同名替换 topic 获得新 Topic ID 后，被写入并裁空至旧最大 offset `8`。原 KV 重启取得租约，报告 `JOURNAL_TOPIC_ID_CHANGED` 并退出。原绑定和 PostgreSQL 提交序号 `2` 不变，替换 topic 保持 `8/8`。同一 Topic ID 的裁剪对照中，空盘仍被拒绝，原 KV 正常恢复 finalized 区块 `102` 并发布序号 `3` 的基线。 [同名重建](integration/artifacts/local/parser-round47/go-kafka-replacement/summary.json) · [同 topic 裁剪](integration/artifacts/local/parser-round47/go-same-topic-retention/summary.json)
 
-Rust 在正常写者和执行恢复扫描的客户端上核对同一原生 Topic ID。真实 Kafka 用例独立比较 Kafka 管理命令的 UUID 与 Rust 客户端结果，普通 finalized RPC 写者通过真实 PostgreSQL/Kafka 接管回归。Rust Solana 库 112 项及 Kafka transport 3 项常规用例通过。Rust 本轮的真实验收覆盖原生 UUID 与正常接管。同名重建反例由 Go 正常 owner 用例验收。 [Rust 联验](integration/artifacts/local/parser-round47/rust-authority-summary.json) · [Rust 库回归](integration/artifacts/local/parser-round47/rust-solana-final.log)
+Rust 在正常写者和执行恢复扫描的客户端上核对同一原生 Topic ID。真实 Kafka 用例独立比较 Kafka 管理命令的 UUID 与 Rust 客户端结果，普通 finalized RPC 写者通过真实 PostgreSQL/Kafka 接管回归。Rust Solana 库 112 项及 Kafka transport 3 项常规用例通过。Rust 本轮的真实验收覆盖原生 UUID 与正常接管。同名重建反例由 Go 正常 owner 用例验收。 [Rust 联验](integration/artifacts/local/parser-round47/rust-authority-summary.json) · Rust 库回归（历史路径 `integration/artifacts/local/parser-round47/rust-solana-final.log`）
 
 首批主网解析覆盖仍为 13/16。Solana 三组主网证据、旧 Slipstream 窗口证明、独立故障域和八链同窗 SLO 继续按阶段退出条件核对。
 
 ### 解析阶段集中验收第四十八轮（2026-12-09）
 
-从 `dff78ad1` 的隔离发布构建取出 Go Parser 验收和 BSC 来源审计二进制，用前次记录的原始归档及摘要并行复验七条 EVM 链。八个窗口均通过正常 owner 重启和双源末态核验，首批主网解析覆盖为 13/16。活跃 Slipstream 复验两次连续提交、三笔指定 Swap 和 52 项状态字段。BSC 正常 owner 留存提交的签名样本复验通过，检查了 983 票。本轮没有重新采集这些主网窗口。 [归档复验汇总](integration/artifacts/local/parser-round48/stage1-mainnet/summary.json)
+从 `dff78ad1` 的隔离发布构建取出 Go Parser 验收和 BSC 来源审计二进制，用前次记录的原始归档及摘要并行复验七条 EVM 链。八个窗口均通过正常 owner 重启和双源末态核验，首批主网解析覆盖为 13/16。活跃 Slipstream 复验两次连续提交、三笔指定 Swap 和 52 项状态字段。BSC 正常 owner 留存提交的签名样本复验通过，检查了 983 票。本轮没有重新采集这些主网窗口。 归档复验汇总（历史路径 `integration/artifacts/local/parser-round48/stage1-mainnet/summary.json`）
 
-`dff78ad1` 的七个发布产物已完成隔离构建。逐项核对了发布清单和文件摘要，并确认归档复验实际使用的两个 Go 可执行文件与同一清单完全一致。下述新增 Solana 采集代码用本轮工作树独立验证。 [受控构建清单](integration/artifacts/local/parser-round48/candidate/manifest.json) · [归档复验构建核对](integration/artifacts/local/parser-round48/candidate-evm-binding.json)
+`dff78ad1` 的七个发布产物已完成隔离构建。逐项核对了发布清单和文件摘要，并确认归档复验实际使用的两个 Go 可执行文件与同一清单完全一致。下述新增 Solana 采集代码用本轮工作树独立验证。 受控构建清单（历史路径 `integration/artifacts/local/parser-round48/candidate/manifest.json`） · [归档复验构建核对](integration/artifacts/local/parser-round48/candidate-evm-binding.json)
 
 Solana 普通原生发布在同一持久写批次保存最近一对符合条件的父子 Bank 凭据。采集器通过认证接口取得配对及两条原始 journal，无需恰好轮询到两次提交。采集包固定 journal 摘要，离线复验将两条记录与原生封存重放和独立 finalized RPC 逐项核对。旧 Parser 缺少接口时沿用原来的基线轮询。
 
-正常 Yellowstone 受控进程用例在两个 Bank 均已发布后才启动 HTTP 读取，认证接口返回两条准确提交，未认证请求返回 401。持久层回归覆盖后续提交、状态库重开、撤权和 journal 保留边界。Rust 库 113 项、采集与构建绑定的 Python 18 项通过。 [正常发布回归](integration/artifacts/local/parser-round48/rust-native-source-final.log) · [Rust 库回归](integration/artifacts/local/parser-round48/rust-pair-lib-final.log) · [采集复验](integration/artifacts/local/parser-round48/python-native-pair-final.log)
+正常 Yellowstone 受控进程用例在两个 Bank 均已发布后才启动 HTTP 读取，认证接口返回两条准确提交，未认证请求返回 401。持久层回归覆盖后续提交、状态库重开、撤权和 journal 保留边界。Rust 库 113 项、采集与构建绑定的 Python 18 项通过。 正常发布回归（历史路径 `integration/artifacts/local/parser-round48/rust-native-source-final.log`） · Rust 库回归（历史路径 `integration/artifacts/local/parser-round48/rust-pair-lib-final.log`） · 采集复验（历史路径 `integration/artifacts/local/parser-round48/python-native-pair-final.log`）
 
 封版仍需要三个 Solana 主网组合的同节点 Bank 和独立 finalized 见证、原 Slipstream 固定窗口状态证明、独立故障域和主网八链同窗 SLO。
 
@@ -553,13 +553,13 @@ Solana 普通原生发布在同一持久写批次保存最近一对符合条件�
 
 现场接管新增一个 EC2 节点停启验收入口。工具将获批的原始 EC2 状态观测和 CloudTrail 管理事件绑定到本次采集 ACK、部署放置、实际 KV 挂载及 Kafka 已提交区间。复验要求目标旧节点在备主首次合格后仍处于停止状态。旧节点恢复后，四条已认证响应须来自同一获批的重新启动进程，且其 IPv4 属于原 EC2 实例。校验同时拒绝已确认停机区间内旧主仍返回 HTTP、额外启动和替换目标。 [现场验收入口](integration/README.md#核验-ec2-节点停启)
 
-现场验证器回归 73 项通过、5 项跳过。回归使用保留响应和原始格式夹具验证输入绑定、时序、错误目标、旧 boot ID 及不完整的证据。当前工作区没有获批的 EC2 或 Kubernetes 现场环境。节点停启入口已完成验证器联验，尚无实际 AWS 停启回执。磁盘、可用区及幸存 Kafka、PostgreSQL、RPC、归档与 Router 的余量仍需独立现场验收。首批主网解析覆盖仍为 13/16。 [现场验证器回归](integration/artifacts/local/parser-round49/field-verifiers-final.log)
+现场验证器回归 73 项通过、5 项跳过。回归使用保留响应和原始格式夹具验证输入绑定、时序、错误目标、旧 boot ID 及不完整的证据。当前工作区没有获批的 EC2 或 Kubernetes 现场环境。节点停启入口已完成验证器联验，尚无实际 AWS 停启回执。磁盘、可用区及幸存 Kafka、PostgreSQL、RPC、归档与 Router 的余量仍需独立现场验收。首批主网解析覆盖仍为 13/16。 现场验证器回归（历史路径 `integration/artifacts/local/parser-round49/field-verifiers-final.log`）
 
 ### 解析阶段集中验收第五十轮（2026-12-09）
 
 现场验收新增 EBS 数据卷摘除和复挂。Linux 从实际持有链 KV 锁的挂载设备读取 NVMe 卷 ID，并与 Kubernetes CSI 卷及独立放置结果核对。接管复验绑定原始 AWS 管理事件、两台运行中的实例和两份独立数据卷，确认旧卷在 ACK 前已脱离、备主首次就绪后仍脱离，之后同卷复挂到原实例。备主附加时间须持续一致，旧主返回时仍拒绝读取，并继续核验新主的 Kafka 已提交记录。 [EBS 现场验收入口](integration/README.md#核验-ebs-数据卷摘除和复挂)
 
-解析验收工具集中运行 120 项，106 项通过、14 项按条件跳过。首跑发现放置快照被同名挂载变量覆盖，修复后全组通过。错卷、根卷、未完成摘除、备主附加变化、提前接管、旧节点重启和旧主返回前结束审计均有针对性回归。验收采用原始格式夹具，真实 EBS 摘除回执、磁盘 I/O 故障、可用区故障和存活服务余量仍需现场记录。本轮未新增主网组合，解析封版覆盖仍为 13/16。 [集中回归日志](integration/artifacts/local/parser-round50/parser-verifiers-final.log)
+解析验收工具集中运行 120 项，106 项通过、14 项按条件跳过。首跑发现放置快照被同名挂载变量覆盖，修复后全组通过。错卷、根卷、未完成摘除、备主附加变化、提前接管、旧节点重启和旧主返回前结束审计均有针对性回归。验收采用原始格式夹具，真实 EBS 摘除回执、磁盘 I/O 故障、可用区故障和存活服务余量仍需现场记录。本轮未新增主网组合，解析封版覆盖仍为 13/16。 集中回归日志（历史路径 `integration/artifacts/local/parser-round50/parser-verifiers-final.log`）
 
 ### 解析阶段集中验收第五十一轮（2026-12-09）
 
@@ -573,7 +573,7 @@ Base 固定窗口新增四个公开归档入口的八次精确证明探查，分
 
 Router 在现有私有 mTLS 监听器返回已就绪视图、实际应用的 Kafka 游标和历史缺口。现场复验将原始响应绑定同一候选的 Router 进程、私有证书和获批配置，再与独立 Kafka 已提交区间核对故障前、备主接管后和旧主返回后的完整快照引用及 next offset。检查拒绝区间内无对应提交的就绪引用、游标错配、历史缺口差异和就绪引用回退。Router 回执覆盖实际配置的 topic 名、分区和游标，物理 topic UUID 取自独立 Kafka 记录。 [现场采集与复验](integration/README.md#核验-router-接管前后实际消费的引用)
 
-解析验收工具回归 123 项通过、14 项按条件跳过。Router 私有入口的 2 项 Rust 定向回归通过，涵盖鉴权、同一活跃视图的实际游标、不匹配及撤权。 [Python 回归](integration/artifacts/local/parser-round52/python-final.log) · [Rust 回归](integration/artifacts/local/parser-round52/rust-acceptance.log)
+解析验收工具回归 123 项通过、14 项按条件跳过。Router 私有入口的 2 项 Rust 定向回归通过，涵盖鉴权、同一活跃视图的实际游标、不匹配及撤权。 Python 回归（历史路径 `integration/artifacts/local/parser-round52/python-final.log`） · Rust 回归（历史路径 `integration/artifacts/local/parser-round52/rust-acceptance.log`）
 
 本机真实 PostgreSQL、Kafka 和双 Router 联验通过六项故障检查。保留并复核了 19 条私有 mTLS 原始响应。备主接管后两侧应用序号 6、next offset 23，旧主恢复可达时保持相同引用，随后推进到序号 8、next offset 31。仅连接失权旧主的空状态 Router 返回 503，开放新主来源后恢复到同一引用。分叉撤权和替代提交亦通过，两台 Router 最终读取 next offset 43。受控接管观测为 8313 毫秒。联验使用本轮重建的 Router、第 48 轮正常 Go Parser 和独立 Rust 受控来源。首批主网解析覆盖仍为 13/16，实际现场 Router、独立故障域和存活服务容量仍待取证。 [真实本机联验原件](integration/artifacts/local/parser-round52/local-router-takeover.json)
 
@@ -581,9 +581,9 @@ Router 在现有私有 mTLS 监听器返回已就绪视图、实际应用的 Kaf
 
 Router 按链固定当前进程首个已验收 Kafka topic 的原生 UUID。消费批次进入在线视图前须复核 UUID。检测到同名 topic 重建时撤下受影响链的就绪视图和旧游标，其他链独立消费。来自 owner、同伴和远端目录的旧格式检查点在已知 UUID 的 broker 上须按完整快照和精确游标核对同一已提交单元。测试修正了目标锚点之前有不完整记录导致的冷恢复失败，目标锚点和其后尾窗继续分别验证完整性与连续性。现场 v2 回执可与独立 Kafka 已提交区间核对原生 UUID，v1 仍支持完整引用和游标。 [Router 接管取证](integration/README.md#核验-router-接管前后实际消费的引用)
 
-在隔离的真实 Kafka 3.9.1 中重建同名 topic，写回字节相同的检查点及可正常续读的后继提交。原 Router 拒绝新 UUID 和旧游标，受影响链返回 503，另一条链继续提交并就绪。另有 5 项原生 Kafka 回归通过，涵盖旧游标过期后的新锚恢复、私有同行恢复、远端尾窗、慢链隔离和 Solana 留存边界。Python 回归 125 项通过、14 项按条件跳过，Rust Kafka 与同行接口定向回归共 6 项通过。 [同名重建](integration/artifacts/local/parser-round53/kafka_topic_identity-final.log) · [留存及恢复](integration/artifacts/local/parser-round53/kafka_retention-final.log)
+在隔离的真实 Kafka 3.9.1 中重建同名 topic，写回字节相同的检查点及可正常续读的后继提交。原 Router 拒绝新 UUID 和旧游标，受影响链返回 503，另一条链继续提交并就绪。另有 5 项原生 Kafka 回归通过，涵盖旧游标过期后的新锚恢复、私有同行恢复、远端尾窗、慢链隔离和 Solana 留存边界。Python 回归 125 项通过、14 项按条件跳过，Rust Kafka 与同行接口定向回归共 6 项通过。 同名重建（历史路径 `integration/artifacts/local/parser-round53/kafka_topic_identity-final.log`） · 留存及恢复（历史路径 `integration/artifacts/local/parser-round53/kafka_retention-final.log`）
 
-Router 库全组首次运行有 3 项失败。两个缓存定时用例随后在保留的本轮前二进制和当前二进制上串行通过。计算 worker 忙碌时的报价降级用例在两个二进制上均重现，按计算阶段跟踪。 [全组结果](integration/artifacts/local/parser-round53/rust-router.log) · [本轮前复验](integration/artifacts/local/parser-round53/rust-timing-before.log) · [当前复验](integration/artifacts/local/parser-round53/rust-timing-current.log)
+Router 库全组首次运行有 3 项失败。两个缓存定时用例随后在保留的本轮前二进制和当前二进制上串行通过。计算 worker 忙碌时的报价降级用例在两个二进制上均重现，按计算阶段跟踪。 全组结果（历史路径 `integration/artifacts/local/parser-round53/rust-router.log`） · 本轮前复验（历史路径 `integration/artifacts/local/parser-round53/rust-timing-before.log`） · 当前复验（历史路径 `integration/artifacts/local/parser-round53/rust-timing-current.log`）
 
 重新构建的正常 Router 通过两组进程联验。真实本机 PostgreSQL、Kafka 接管保留 19 条 mTLS 响应，其中 14 条就绪回执均带有同一原生 UUID，覆盖旧主复返、新主推进、冷启动和分叉替代。另在双向 TLS Kafka、Parser 状态接口和 Router 私有同行监听器上通过正常 Go、Rust 和 Router 恢复联验。首批主网解析覆盖仍为 13/16，现场独立故障域、容量和八链同窗仍待取证。 [正常 Router 接管原件](integration/artifacts/local/parser-round53/normal-router-takeover.json) · [双向 TLS 联验](integration/artifacts/local/parser-round53/router-peer-mtls.json)
 
@@ -591,13 +591,13 @@ Router 库全组首次运行有 3 项失败。两个缓存定时用例随后在�
 
 Anza 的主网版本下限已升至 Agave v4.4.1。本轮移植同进程冻结 Bank 观察器，固定官方 Agave v4.4.1 与 Yellowstone v17.0.2+solana.4.4.1。两者使用 Rust 1.98.1 并锁定同一份 Geyser ABI 5.0.0；Parser 使用的两份 proto 与旧版本字节一致。安装入口校验两份上游提交与关键文件摘要，原生补丁包含固定 Cargo 锁文件增量。保留 v4.3.0 以复验历史归档。 [Anza 主网版本要求](https://github.com/anza-xyz/agave/wiki/Feature-Gate-Tracker-Schedule) · [安装和联验入口](chain-parser-rust/crates/bank-source/README.md)
 
-补丁版 Agave v4.4.1 和匹配插件在真实本地验证节点的同一进程运行。本轮重建的双协议 Parser 联验连续发布槽 `1–3`，断流后逐槽复核 `41–73`，账户写入在 `72`，同账本重启后发布 `140`。三协议测试使用留存 Parser 测试产物和本轮重建的 Router，覆盖 Raydium CPMM、Raydium CLMM 和 Orca，逐槽复核 `54–105`，账户写入在 `104`，重启后发布 `251`。Router 在初次发布、回放和重启后各通过 12 项接口检查，撤权期间 12 项均返回 503。动态 Gossip 端口允许两个本机验证节点独立启动。 [双协议结果](integration/artifacts/local/parser-round54/native-localnet-retry.log) · [三协议结果](integration/artifacts/local/parser-round54/native-three-protocols-dynamic.log)
+补丁版 Agave v4.4.1 和匹配插件在真实本地验证节点的同一进程运行。本轮重建的双协议 Parser 联验连续发布槽 `1–3`，断流后逐槽复核 `41–73`，账户写入在 `72`，同账本重启后发布 `140`。三协议测试使用留存 Parser 测试产物和本轮重建的 Router，覆盖 Raydium CPMM、Raydium CLMM 和 Orca，逐槽复核 `54–105`，账户写入在 `104`，重启后发布 `251`。Router 在初次发布、回放和重启后各通过 12 项接口检查，撤权期间 12 项均返回 503。动态 Gossip 端口允许两个本机验证节点独立启动。 双协议结果（历史路径 `integration/artifacts/local/parser-round54/native-localnet-retry.log`） · 三协议结果（历史路径 `integration/artifacts/local/parser-round54/native-three-protocols-dynamic.log`）
 
 首批解析汇总可以按同一候选和获批窗口复验进程暂停、EC2 停启与 EBS 摘挂三类现场接管。逐案从原始证据核对旧主拒绝、Kafka 写入继续推进、Router 同原生 topic UUID 下的恢复和获批时限。获批用例在观测区间内的结论单列。独立可用区演练、故障时容量和八链同窗仍需现场验收。 [复验入口](integration/README.md#同一候选的现场接管复验)
 
 接管复验拒绝在故障确认前已报告备主就绪的窗口，包括独立见证超时的观测。共享 Kafka 实现同步保留生产侧 Topic UUID 栅栏、Parser 暖恢复的事务与连续性复验，以及 Router 的原生 UUID 和精确检查点复验。 [接管时序](integration/tools/acceptance/parser_field_takeover.py) · [Kafka 传输](chain-parser-rust/crates/kafka-transport/src/lib.rs)
 
-解析定向 Python 回归 277 项通过、8 项按条件跳过。修复三协议归档测试误读另一份 legacy CPMM 归档、历史容量见证测试接口漂移和本地归档子进程等待余量。两个 Rust Kafka 传输包各有 36 项通过，真实 Kafka 联验另通过 7 项。Bank 观察器 27 项通过，三服务共享契约和权限边界检查通过。初次跨阶段 Python 全量运行还有 9 项失败、182 项错误及 19 项跳过，包括当时的本轮测试夹具、历史归档及固定 Node 工具缺失和计算或执行阶段回归。已修复的解析用例纳入上述定向复验。 [解析定向结果](integration/artifacts/local/parser-round54/python-parser-final.log) · [真实 Kafka](integration/artifacts/local/parser-round54/transport-native-final.log) · [首次全量结果](integration/artifacts/local/parser-round54/python-all.log)
+解析定向 Python 回归 277 项通过、8 项按条件跳过。修复三协议归档测试误读另一份 legacy CPMM 归档、历史容量见证测试接口漂移和本地归档子进程等待余量。两个 Rust Kafka 传输包各有 36 项通过，真实 Kafka 联验另通过 7 项。Bank 观察器 27 项通过，三服务共享契约和权限边界检查通过。初次跨阶段 Python 全量运行还有 9 项失败、182 项错误及 19 项跳过，包括当时的本轮测试夹具、历史归档及固定 Node 工具缺失和计算或执行阶段回归。已修复的解析用例纳入上述定向复验。 解析定向结果（历史路径 `integration/artifacts/local/parser-round54/python-parser-final.log`） · 真实 Kafka（历史路径 `integration/artifacts/local/parser-round54/transport-native-final.log`） · 首次全量结果（历史路径 `integration/artifacts/local/parser-round54/python-all.log`）
 
 本轮把已同步的 Solana 节点查验、上游兼容性核对和接管证据审查并行前移。版本下限已经改变，应先确认节点能产生同一进程的两种原始取证输入，再预约主网窗口；同一对父子 Bank 覆盖三种协议，动态范围交接单独采集。Base 仅在来源能返回两个旧锚点的精确证明后重跑固定窗口。主网组合仍为 13/16，当前开发继续聚焦解析封版。
 
@@ -605,7 +605,7 @@ Anza 的主网版本下限已升至 Agave v4.4.1。本轮移植同进程冻结 B
 
 现场复验加入 AWS FIS 可用区网络隔离用例。以同一候选的独立放置和进程回执绑定主备，核对实际完成的实验及目标子网、四阶段 ACL 关联和 IPv4/IPv6 双向规则，复验隔离时旧主不可达、新主合格、网络恢复后原旧主仍拒绝读取，以及 Kafka 持续提交和 Router 实际消费。现场汇总的 v2 批准分别固定 Parser 首次合格、Router 恢复及完整演练的时限，可单独判定恢复速度和演练完成。 [现场复验说明](integration/README.md#核验工作负载-vpc-内的可用区网络隔离) · [AWS FIS 网络动作](https://docs.aws.amazon.com/fis/latest/userguide/fis-actions-reference.html#aws-network-disrupt-connectivity)
 
-解析相关集中回归 293 项通过、8 项按条件跳过，共享契约和服务权限边界检查通过。新增用例覆盖漏报目标、跳过执行、双栈优先规则、复用实验、旧主在隔离时仍建立 TLS、恢复到不同运行实例，以及单独收紧 Parser 恢复上限。 [集中回归](integration/artifacts/local/parser-round55/python-parser.log) · [契约检查](integration/artifacts/local/parser-round55/contracts.log)
+解析相关集中回归 293 项通过、8 项按条件跳过，共享契约和服务权限边界检查通过。新增用例覆盖漏报目标、跳过执行、双栈优先规则、复用实验、旧主在隔离时仍建立 TLS、恢复到不同运行实例，以及单独收紧 Parser 恢复上限。 集中回归（历史路径 `integration/artifacts/local/parser-round55/python-parser.log`） · 契约检查（历史路径 `integration/artifacts/local/parser-round55/contracts.log`）
 
 验收工具覆盖获批工作负载 VPC 中经过子网边界的流量。实际 AWS 演练原件、幸存服务容量、八链同窗、Solana 主网同节点取证和 Base 固定窗口的两组证明仍待收齐。主网严格组合为 13/16，继续推进解析阶段。 [封版待办](DEVELOPMENT_PROGRESS.md#按业务流依次交付的开发计划2026-12-08)
 
@@ -613,7 +613,7 @@ Anza 的主网版本下限已升至 Agave v4.4.1。本轮移植同进程冻结 B
 
 解析现场容量复验将可用区隔离期间两次独立 Kafka `read_committed` 尾部点验、对应 Parser 状态、Router 原生 Topic UUID 及实际游标，与同一候选的 Linux cgroup v2 采样对齐。用前后原生提交区间测量规范单元及速率下界，核对备用 Parser 与幸存 Router 的进程身份、CPU、内存和节流，避免把回放积压误算为新增写入。按用例批准采样间隔、持续时间、最低提交速率和资源上界。 [容量采集与复验](integration/README.md#核验可用区隔离期间的提交与资源余量)
 
-解析定向回归 320 项通过、8 项按条件跳过。新增用例覆盖历史或错序尾部、隔离窗口越界、Router 游标及就绪状态不符、吞吐不足、共享 cgroup、祖先配额与内存事件、计数器回退及采样不足。共享契约和服务边界检查通过。 [集中回归](integration/artifacts/local/parser-round56/python-parser.log) · [契约检查](integration/artifacts/local/parser-round56/contracts.log)
+解析定向回归 320 项通过、8 项按条件跳过。新增用例覆盖历史或错序尾部、隔离窗口越界、Router 游标及就绪状态不符、吞吐不足、共享 cgroup、祖先配额与内存事件、计数器回退及采样不足。共享契约和服务边界检查通过。 集中回归（历史路径 `integration/artifacts/local/parser-round56/python-parser.log`） · 契约检查（历史路径 `integration/artifacts/local/parser-round56/contracts.log`）
 
 在本机 Linux VM 上给受控监听进程设置 0.75 CPU 与 96 MiB 限额。宿主机原始采集发现 `cpu.stat` 的 `core_sched.force_idle_usec` 计数器格式问题，修正后使用同一原始采集复验通过，使用了 3 个样本。此联验覆盖真实 Linux 文件和采集路径。 [原始采集](integration/artifacts/local/parser-round56/cgroup-vm.axL2EE/capture.json) · [离线复验](integration/artifacts/local/parser-round56/cgroup-vm.axL2EE/synthetic-verification.json)
 
@@ -631,7 +631,7 @@ Anza 的主网版本下限已升至 Agave v4.4.1。本轮移植同进程冻结 B
 
 修复现场同窗和接管共用的 ready 复验。初次状态和复查状态分别绑定独立规范块，窗口内推进到新位置时采集精确高度或槽位的见证。相同写者与日志序号出现相互冲突的引用时记为错误 ready。留存旧采样继续可重放，缺少推进位置见证时记为证据不足。 [采集和复验](integration/README.md#解析现场状态采样)
 
-Python 解析验收运行 345 项，337 项通过，默认跳过 8 项。另启用的 5 项正常 Parser 与接管进程用例均通过，其中 Go mTLS 用例用当前源码重建后通过。两个本地 HTTP 端点同次联验证实 EVM 和 Solana 推进可复验，EVM 后置引用冲突判失败、缺少见证判证据不足，四组原始采样的离线结果均一致。共享契约和服务边界通过。 [进程原件](integration/artifacts/local/parser-round58/normal-captures) · [推进见证结果](integration/artifacts/local/parser-round58/live-transport.log)
+Python 解析验收运行 345 项，337 项通过，默认跳过 8 项。另启用的 5 项正常 Parser 与接管进程用例均通过，其中 Go mTLS 用例用当前源码重建后通过。两个本地 HTTP 端点同次联验证实 EVM 和 Solana 推进可复验，EVM 后置引用冲突判失败、缺少见证判证据不足，四组原始采样的离线结果均一致。共享契约和服务边界通过。 [进程原件](integration/artifacts/local/parser-round58/normal-captures) · 推进见证结果（历史路径 `integration/artifacts/local/parser-round58/live-transport.log`）
 
 Base 旧窗口对四个此前未试的公开端点各预检一次。两个返回超出证明窗口，一个无该高度状态，一个返回 HTTP 403。四个均未返回 `48157126` 的证明，后续改用覆盖固定锚点的历史 trie 归档输入。Solana 的现有同节点原生验收来自本地网，主网 Bank、批准池及独立终局响应仍待收集。首批主网解析覆盖仍为 13/16。 [Base 预检原始判定](integration/artifacts/local/parser-round58/base-fixed-preflight.D5x0Kv/summary.json)
 
@@ -639,7 +639,7 @@ Base 旧窗口对四个此前未试的公开端点各预检一次。两个返回
 
 增加同一候选的严格阶段验收入口。直接复验窗口原件、EVM 双源状态摘要、Solana 冻结 Bank 与已提交 journal、BSC 持久 owner 样本、受控故障和现场实际取证。八链同窗及现场接管分别复验时序、独立见证和错误 ready；Router 的原生消费证据保留三段快照引用、Topic UUID、物理游标和已核对的历史缺口。在同一策略内，日志水位回退、相同日志序号的冲突引用和代际回退均记为错误 ready。 [统一验收](integration/README.md#解析阶段统一验收)
 
-用留存候选 `dff78ad1` 和本地固定的原件摘要，实际复验 Base 的 Aerodrome V2、活跃 Slipstream 及 Uniswap V3 三个组合，以及一个 BSC 持久 owner 样本。严格入口在部分复验通过时返回非零并报告 `INCONCLUSIVE`。Python 解析验收运行 366 项，358 项通过、8 项默认跳过。上一轮留存的五份本地 Go/Rust 进程及接管采样全数离线复验通过，错误 ready 为零。共享契约和服务边界检查通过。 [严格入口复验报告](integration/artifacts/local/parser-round59/strict-retained/summary.json)
+用留存候选 `dff78ad1` 和本地固定的原件摘要，实际复验 Base 的 Aerodrome V2、活跃 Slipstream 及 Uniswap V3 三个组合，以及一个 BSC 持久 owner 样本。严格入口在部分复验通过时返回非零并报告 `INCONCLUSIVE`。Python 解析验收运行 366 项，358 项通过、8 项默认跳过。上一轮留存的五份本地 Go/Rust 进程及接管采样全数离线复验通过，错误 ready 为零。共享契约和服务边界检查通过。 严格入口复验报告（历史路径 `integration/artifacts/local/parser-round59/strict-retained/summary.json`）
 
 统一报告仍明确列出外部缺项。Solana 主网三组、Base 固定证明、生产八链同窗、真实故障和依赖全链路、可由 Router 重新载入的完整快照仍待正式验收。解析主网覆盖保持 13/16。
 
@@ -647,7 +647,7 @@ Base 旧窗口对四个此前未试的公开端点各预检一次。两个返回
 
 新增从只读 Kafka 提交观察导出原生 JournalUnit 的入口。Router 按独立摘要核对 owner 的完整原始检查点及对应 JournalUnit，使用正常解码、复原和图初始化重载。阶段验收把解析窗口或现场后续提交与同一候选的 Router 载入结果绑定，保存实际可重放的清单和快照、Kafka 物理游标、版本池身份和历史缺口，逐组合记录资格。 [快照交付](integration/README.md#解析阶段统一验收)
 
-本地正常 Go、Rust Parser 和 Router 完成双链采集。直接留存 Uniswap V2 与 Raydium CPMM Creator 的原始 OwnerBootstrap 字节，夹具生成本地规范清单，并从真实 Kafka 以 `read_committed` 导出两个对应单元。新构建 Router 独立重载两份快照，各自核对到物理游标 3。交换两个单元的负例均被拒绝，阶段入口保留原始加载文件并将本地证据记为证据不足。Go 两个相关包、Rust 快照 3 项回归及 Python 362 项回归通过，8 项可选测试跳过。共享契约和服务边界通过。 [原始采集](integration/artifacts/local/parser-round60/dual-owner/capture-summary.json) · [实际重载](integration/artifacts/local/parser-round60/replay-native.log)
+本地正常 Go、Rust Parser 和 Router 完成双链采集。直接留存 Uniswap V2 与 Raydium CPMM Creator 的原始 OwnerBootstrap 字节，夹具生成本地规范清单，并从真实 Kafka 以 `read_committed` 导出两个对应单元。新构建 Router 独立重载两份快照，各自核对到物理游标 3。交换两个单元的负例均被拒绝，阶段入口保留原始加载文件并将本地证据记为证据不足。Go 两个相关包、Rust 快照 3 项回归及 Python 362 项回归通过，8 项可选测试跳过。共享契约和服务边界通过。 [原始采集](integration/artifacts/local/parser-round60/dual-owner/capture-summary.json) · 实际重载（历史路径 `integration/artifacts/local/parser-round60/replay-native.log`）
 
 主网解析覆盖仍为 13/16。正式交接需同候选的获批主网检查点、独立窗口和现场证据，Solana 三组、Base 固定证明、生产故障域与八链同窗仍待验收。
 
@@ -673,7 +673,7 @@ Go Parser 将最终原生正文复查选中的端点指纹和原始 RPC result �
 
 统一验收能核对三个 Kafka 事务提交的原生游标、生产者、正文来源和规范父子关系。采集端发布版本、物理故障域、回执来源及池状态仍由各自的现场与状态核验确定。
 
-从独立固定的两份 Polygon 主网响应回放正常 Go Parser，使用本地真实 PostgreSQL 与 Kafka。主端点提交 `98088499`，其后对完整正文请求返回 503。备用端点连续提交 `98088500–98088501`，三份原生 Kafka 单元均为同一写者 epoch 和事务生产者，原生 next offset 为 7、11、15。三次私有 mTLS 回执的原始正文与各监听器提供的字节一致，统一正文来源复验通过。联验另用一个受控监听器重放主归档的回执见证。两监听器的初次用例在缺少第二份合格回执见证时拒绝提交 `98088500`，沿用既有双源校验。 [终版联验证据](integration/artifacts/local/parser-round63/normal-polygon-failover-final/report.json) [统一来源复验](integration/artifacts/local/parser-round63/stage1-body-verification/result.json)
+从独立固定的两份 Polygon 主网响应回放正常 Go Parser，使用本地真实 PostgreSQL 与 Kafka。主端点提交 `98088499`，其后对完整正文请求返回 503。备用端点连续提交 `98088500–98088501`，三份原生 Kafka 单元均为同一写者 epoch 和事务生产者，原生 next offset 为 7、11、15。三次私有 mTLS 回执的原始正文与各监听器提供的字节一致，统一正文来源复验通过。联验另用一个受控监听器重放主归档的回执见证。两监听器的初次用例在缺少第二份合格回执见证时拒绝提交 `98088500`，沿用既有双源校验。 [终版联验证据](integration/artifacts/local/parser-round63/normal-polygon-failover-final/report.json) 统一来源复验（历史路径 `integration/artifacts/local/parser-round63/stage1-body-verification/result.json`）
 
 离线负控拒绝错误回执摘要、同高度的错误写者引用、重钉但无效的交易根，以及重钉但非规范的 JournalUnit。Go EVM、reducer 全套和五项服务定向回归通过。Python 解析与入口回归共 250 项通过，14 项可选测试跳过。共享契约、生成类型和服务边界通过。首批主网解析覆盖仍为 13/16，现场封版仍需生产候选的 Solana 三组、Base 固定窗口、独立故障域及八链同窗 SLO。
 
@@ -779,7 +779,7 @@ Solana 空盘从当前属主的真实 Kafka 已提交尾部接收归档固定点
 
 现场接管复验接入 Kafka broker 与 KRaft 控制器的原生观测。可用区证据将 broker 和 voter 绑定到各自物理实例及同一物理 Topic，核对隔离期间的领导权变更、已提交日志进展以及恢复后的 ISR 和仲裁追平。PostgreSQL 复验独立核对同一系统的主备提升、timeline 与 WAL 连续性，以及隔离备份恢复后只读暂停的目标位置。两类结果分别绑定同候选、事件和已复验日志摘要，八链齐备才关闭对应待验项。 [依赖恢复验收](integration/README.md#kafka-与-postgresql-恢复原件)
 
-受控环境使用真实 Kafka 3.9.1 动态 KRaft 读取控制器和分区，并核对已提交尾部。真实 PostgreSQL 通过证书校验连接，获得系统、timeline、WAL 与租约原件。本机观测验证了采集和解析入口。现场独立故障域、实际提升与备份恢复原件仍待采集，主网严格覆盖维持 13/16。 [Kafka 原生验证](integration/artifacts/local/parser-round75/native-kafka-final.log) · [PostgreSQL 原生验证](integration/artifacts/local/parser-round75/native-postgres.log)
+受控环境使用真实 Kafka 3.9.1 动态 KRaft 读取控制器和分区，并核对已提交尾部。真实 PostgreSQL 通过证书校验连接，获得系统、timeline、WAL 与租约原件。本机观测验证了采集和解析入口。现场独立故障域、实际提升与备份恢复原件仍待采集，主网严格覆盖维持 13/16。 Kafka 原生验证（历史路径 `integration/artifacts/local/parser-round75/native-kafka-final.log`） · PostgreSQL 原生验证（历史路径 `integration/artifacts/local/parser-round75/native-postgres.log`）
 
 ### 解析阶段集中验收第七十六轮（2026-12-09）
 
@@ -787,11 +787,11 @@ Router 为实际通过 HTTPS 读取的检查点 manifest 和 payload 记录版�
 
 进程退出和本地磁盘错误各有独立验证。验收核对旧主的 Linux PIDFD 自然或外部退出观测，或原 EBS 块设备的内核写入、刷新错误，并核对旧主返回后的隔离状态及备主和 Router 的提交。Go 和 Rust 运行时均须分别覆盖两种场景。 [进程和块设备证据](integration/tools/acceptance/parser_field_terminal_fault.py)
 
-Python 定向回归 133 项通过，1 项按默认条件跳过。Router 定向回归 13 项及本地真实 Kafka 上的旧检查点追尾回归通过，Router 二进制构建成功。隔离 Linux 上的被动 PIDFD 采集证实被观察进程自然退出。生成类型、共享契约和服务边界检查通过。现场 S3 请求、生产旧主退出、物理磁盘 I/O、可用区故障与八链同窗 SLO 原件仍待核验，主网严格覆盖维持 13/16。 [字段回归](integration/artifacts/local/parser-round76/field-tests.log) · [真实 Kafka 追尾](integration/artifacts/local/parser-round76/router-native-archive.log) · [Linux 退出观测](integration/artifacts/local/parser-round76/native-pidfd.log)
+Python 定向回归 133 项通过，1 项按默认条件跳过。Router 定向回归 13 项及本地真实 Kafka 上的旧检查点追尾回归通过，Router 二进制构建成功。隔离 Linux 上的被动 PIDFD 采集证实被观察进程自然退出。生成类型、共享契约和服务边界检查通过。现场 S3 请求、生产旧主退出、物理磁盘 I/O、可用区故障与八链同窗 SLO 原件仍待核验，主网严格覆盖维持 13/16。 字段回归（历史路径 `integration/artifacts/local/parser-round76/field-tests.log`） · 真实 Kafka 追尾（历史路径 `integration/artifacts/local/parser-round76/router-native-archive.log`） · Linux 退出观测（历史路径 `integration/artifacts/local/parser-round76/native-pidfd.log`）
 
 ### 解析阶段集中验收第七十七轮（2026-12-09）
 
-封版入口接入已观测的 AWS 可用区事故。复验绑定账号专属原件、受损旧实例、实际 AZ 和原始时钟窗口，核对隔离期间 Router 位于幸存区、Kafka 推进、PostgreSQL 租约以及依赖和资源余量，并核对旧节点恢复后的拒权。同一事故可复用到不同链的独立原始采样，同链同事故只计一次。FIS 子网隔离保持原有复验路径。199 项 Python 定向回归通过，1 项按默认条件跳过。生成类型、共享契约和三服务边界检查通过。真实 AWS 现场事故验收仍需获批原件。 [事故证据入口](integration/README.md#已观测可用区事故) · [集中回归](integration/artifacts/local/parser-round77/field-tests.log)
+封版入口接入已观测的 AWS 可用区事故。复验绑定账号专属原件、受损旧实例、实际 AZ 和原始时钟窗口，核对隔离期间 Router 位于幸存区、Kafka 推进、PostgreSQL 租约以及依赖和资源余量，并核对旧节点恢复后的拒权。同一事故可复用到不同链的独立原始采样，同链同事故只计一次。FIS 子网隔离保持原有复验路径。199 项 Python 定向回归通过，1 项按默认条件跳过。生成类型、共享契约和三服务边界检查通过。真实 AWS 现场事故验收仍需获批原件。 [事故证据入口](integration/README.md#已观测可用区事故) · 集中回归（历史路径 `integration/artifacts/local/parser-round77/field-tests.log`）
 
 Base 的三个新增归档来源在固定两高度共返回六次证明窗口超限。两块状态根已核对。本次读取到的官方快照清单未提供最早可证明高度，已知较早清单返回 404。旧窗口的正常 owner 重启仍需覆盖原高度的 EIP-1186 原件。 [Base 预检原件](integration/artifacts/local/parser-round77/base/summary.json)
 
@@ -801,13 +801,13 @@ Solana 已核对留存的同节点原件及严格入口。主网三组合可共�
 
 Go 和 Rust 正常 owner 的租约、当前快照和发布授权同时校验同一 PostgreSQL 会话可写。仍连通的只读旧会话失去授权，已确认只读的连接退出使用，后续操作从可写端点取连接。已发送的写入按原结果返回，只有调用方的下一次操作才会重新发起。Go 采集器通过显式观察接口读取检查点和依赖原件。 [PostgreSQL 取证与配置](integration/README.md#kafka-与-postgresql-恢复原件)
 
-真实 PostgreSQL 16 联验中，Go 和 Rust 均拒绝仍在恢复的物理热备。已打开的会话转只读后，两端都验证了读权威撤销、失败写入未重放及新连接恢复。停止隔离主库并提升同一物理备库后，重复验证两端可提交。Go mTLS 测试和 Rust 8 项控制面测试通过。Go 正常 owner 验证失权后的 HTTP 读取限制，Rust 正常 owner 使用晋升后的库以及真实 Kafka 完成发布、撤权、重启与恢复。共享协议、契约及服务边界通过。现场切换和灾备验收仍需同候选原件，主网严格覆盖仍为 13/16。 [Go 控制面](integration/artifacts/local/parser-round78/go-control.log) · [Rust 控制面](integration/artifacts/local/parser-round78/rust-control.log) · [物理晋升](integration/artifacts/local/parser-round78/acceptance/physical/promotion.json) · [Go 正常 owner](integration/artifacts/local/parser-round78/go-owner.log) · [Rust 正常 owner](integration/artifacts/local/parser-round78/rust-owner.log)
+真实 PostgreSQL 16 联验中，Go 和 Rust 均拒绝仍在恢复的物理热备。已打开的会话转只读后，两端都验证了读权威撤销、失败写入未重放及新连接恢复。停止隔离主库并提升同一物理备库后，重复验证两端可提交。Go mTLS 测试和 Rust 8 项控制面测试通过。Go 正常 owner 验证失权后的 HTTP 读取限制，Rust 正常 owner 使用晋升后的库以及真实 Kafka 完成发布、撤权、重启与恢复。共享协议、契约及服务边界通过。现场切换和灾备验收仍需同候选原件，主网严格覆盖仍为 13/16。 Go 控制面（历史路径 `integration/artifacts/local/parser-round78/go-control.log`） · Rust 控制面（历史路径 `integration/artifacts/local/parser-round78/rust-control.log`） · 物理晋升（历史路径 `integration/artifacts/local/parser-round78/acceptance/physical/promotion.json`） · Go 正常 owner（历史路径 `integration/artifacts/local/parser-round78/go-owner.log`） · Rust 正常 owner（历史路径 `integration/artifacts/local/parser-round78/rust-owner.log`）
 
 ### 解析阶段集中验收第七十九轮（2026-12-09）
 
 Router 可从已载入的 QuoteView 导出原始池状态。EVM 交付快照按该块哈希和两个独立来源的原始响应逐池复核协议必需字段。较新现场快照同时核对已验证的 Kafka 提交及同 Topic 的来源拓扑。Solana 交付与独立冻结 Bank 已验证的完整原始 Unit、Topic UUID 及物理区间精确对齐。交付目录保留 manifest、Bootstrap、Kafka 观察回执和 Unit 四份原件。 [统一验收和状态采集](integration/README.md#解析阶段统一验收)
 
-使用提交 `e83ef7cf` 重新编译同一组 Go 验收二进制。八个留存主网窗口的同例重启和双源状态通过，独立 BSC 签名 owner 回执通过，严格主网矩阵仍为 13/16。随后将本次重放产生的 15 个池在本地编码后交给本轮 Router，八组的解码值均与原始双源证据一致。受控样本在相同引用和池身份下同时改动 Bootstrap 和 Unit 的价格，独立状态校验拒绝。Go 和 Rust 两份留存本地真实 Kafka 检查点的四份原件已逐个复验和复制。Python 99 项、Rust 检查点 6 项、Router 构建、共享契约与服务边界通过。 [主网矩阵](integration/artifacts/local/parser-round79/replay/stage1-mainnet/summary.json) · [交付联验](integration/artifacts/local/parser-round79/checked-router-delivery.json)
+使用提交 `e83ef7cf` 重新编译同一组 Go 验收二进制。八个留存主网窗口的同例重启和双源状态通过，独立 BSC 签名 owner 回执通过，严格主网矩阵仍为 13/16。随后将本次重放产生的 15 个池在本地编码后交给本轮 Router，八组的解码值均与原始双源证据一致。受控样本在相同引用和池身份下同时改动 Bootstrap 和 Unit 的价格，独立状态校验拒绝。Go 和 Rust 两份留存本地真实 Kafka 检查点的四份原件已逐个复验和复制。Python 99 项、Rust 检查点 6 项、Router 构建、共享契约与服务边界通过。 主网矩阵（历史路径 `integration/artifacts/local/parser-round79/replay/stage1-mainnet/summary.json`） · [交付联验](integration/artifacts/local/parser-round79/checked-router-delivery.json)
 
 Base 旧窗在本仓历史和留存原件中倒查状态 trie 根。检查 35 个 Git 证据对象和 9,320 个留存文件，两个老状态根均未匹配。此轮确认过的其他高度原生证明继续保留，旧窗仍需覆盖原高度的归档来源。Solana 三个主网组合、现场故障和八链同窗 SLO 原件仍待补齐。 [旧状态根审计](integration/artifacts/local/parser-round79/base/trie-scan.json)
 
@@ -815,7 +815,7 @@ Base 旧窗在本仓历史和留存原件中倒查状态 trie 根。检查 35 �
 
 新增首批八链的 Kubernetes 候选部署入口。每链在两个可用区分别放置 Parser 和 Router 副本。Parser 使用独立持久卷，Router 使用独立临时卷。Parser 探针检查 mTLS，启动和存活与接流就绪分开。三个服务按声明校验单链、owner 和创世指纹，拒绝同运行时的 Secret 串链。启动时将 Pod 名和 UID 分别绑定消费和租约身份，在内存卷以 `0400` 保存 PostgreSQL DSN。 [部署与配置](deploy/kubernetes/README.md)
 
-最终候选清单的 80 个对象通过 Kubernetes v1.34.1 OpenAPI 离线校验，16 组跨区放置与 32 个工作负载的链身份核对通过。重复 Secret、错误创世指纹及同区部署负例被拒绝。三个正常服务二进制的 13 项配置检查及启动脚本的 6 项检查通过。隔离 Linux 容器中的 12 个实际 mTLS 探针用例、20 个既有放置测试，以及共享协议、契约和服务边界通过。 [清单校验](integration/artifacts/local/parser-round80/acceptance/final/schema-report.json) · [放置及链身份](integration/artifacts/local/parser-round80/acceptance/final/placement-report.json) · [探针](integration/artifacts/local/parser-round80/mtls-probe/result.json) · [正常服务](integration/artifacts/local/parser-round80/acceptance/native-startup-report.json) · [启动器](integration/artifacts/local/parser-round80/acceptance/launcher-report.json)
+最终候选清单的 80 个对象通过 Kubernetes v1.34.1 OpenAPI 离线校验，16 组跨区放置与 32 个工作负载的链身份核对通过。重复 Secret、错误创世指纹及同区部署负例被拒绝。三个正常服务二进制的 13 项配置检查及启动脚本的 6 项检查通过。隔离 Linux 容器中的 12 个实际 mTLS 探针用例、20 个既有放置测试，以及共享协议、契约和服务边界通过。 清单校验（历史路径 `integration/artifacts/local/parser-round80/acceptance/final/schema-report.json`） · 放置及链身份（历史路径 `integration/artifacts/local/parser-round80/acceptance/final/placement-report.json`） · [探针](integration/artifacts/local/parser-round80/mtls-probe/result.json) · 正常服务（历史路径 `integration/artifacts/local/parser-round80/acceptance/native-startup-report.json`） · 启动器（历史路径 `integration/artifacts/local/parser-round80/acceptance/launcher-report.json`）
 
 本轮为本地候选部署验证。集群准入、实际调度、CSI 跨区能力和获批故障演练仍待现场取证。Solana Bank 交换的两份 PVC 必须都支持跨区并发使用，并在获批单区故障时保持存活区可挂载。保留的主网组合仍为 13/16。Solana 三个主网组合、Base 旧窗证明、现场独立故障域及八链同窗 SLO 继续作为解析封版待办。
 
@@ -825,9 +825,9 @@ Base 旧窗在本仓历史和留存原件中倒查状态 trie 根。检查 35 �
 
 现场容量采样增加 Kubernetes 容器原件。正常健康探针与候选进程处于同一 PID 命名空间时，其开销计入实际容器的 CPU 和内存。采样前后核对容器叶组和候选进程，复验用已核对的新主 Pod、状态卷及 Router 运行时收据约束容器身份。普通进程的既有单进程原件继续可复验。 [容量采集与复验](integration/README.md#核验可用区隔离期间的提交与资源余量)
 
-82 项容量、放置及封版回归通过。隔离 Linux 容器内的四次实际容量采样都与探针类子进程重叠，容器模式采集和离线验证通过，单进程模式拒绝。另一次采集检测到主机时钟跳变，判定窗口证据不足。候选打包验证三种上下文的文件摘要及四项负例，用固定 Debian 基础镜像实际构建并运行 Go 打包夹具。 [回归日志](integration/artifacts/local/parser-round81/capacity-placement-tests.log) · [实测容器容量](integration/artifacts/local/parser-round81/cgroup-native/result.json) · [打包验收](integration/artifacts/local/parser-round81/stage-candidate-test/run-final/result.json)
+82 项容量、放置及封版回归通过。隔离 Linux 容器内的四次实际容量采样都与探针类子进程重叠，容器模式采集和离线验证通过，单进程模式拒绝。另一次采集检测到主机时钟跳变，判定窗口证据不足。候选打包验证三种上下文的文件摘要及四项负例，用固定 Debian 基础镜像实际构建并运行 Go 打包夹具。 回归日志（历史路径 `integration/artifacts/local/parser-round81/capacity-placement-tests.log`） · [实测容器容量](integration/artifacts/local/parser-round81/cgroup-native/result.json) · [打包验收](integration/artifacts/local/parser-round81/stage-candidate-test/run-final/result.json)
 
-从 `36bdd404` 构建的真实 Linux Polygon Parser 以 UID 65532 经部署启动器运行。使用留存主网块 `98088498`、本地隔离的 mTLS Kafka 和 PostgreSQL，以及该块的独立 RPC 原件。三种生成的健康探针通过，两次采样合格且错误就绪为零。替换 TLS 对端地址被拒绝，监听进程前后原件与离线复验一致。 [部署到现场采样入口的本地联验](integration/artifacts/local/parser-round81/acceptance/live-first/compatibility.json)
+从 `36bdd404` 构建的真实 Linux Polygon Parser 以 UID 65532 经部署启动器运行。使用留存主网块 `98088498`、本地隔离的 mTLS Kafka 和 PostgreSQL，以及该块的独立 RPC 原件。三种生成的健康探针通过，两次采样合格且错误就绪为零。替换 TLS 对端地址被拒绝，监听进程前后原件与离线复验一致。 部署到现场采样入口的本地联验（历史路径 `integration/artifacts/local/parser-round81/acceptance/live-first/compatibility.json`）
 
 本轮未发现可新增计入的主网同节点 Bank、Base 固定状态证明或真实现场批准原件。主网覆盖仍为 13/16，Solana 三组及范围交接、Base 旧证明、实际跨区故障和八链同窗 SLO 待封版。
 
@@ -835,15 +835,15 @@ Base 旧窗在本仓历史和留存原件中倒查状态 trie 根。检查 35 �
 
 Kubernetes 候选打包校验 ELF 程序头中的实际 GNU 加载器。使用 Debian 基础镜像内的加载器检查动态依赖，在生成的镜像中保留实际系统包版本。候选构建允许指定 Rustup 工具链目录，并继续记录实际 Cargo 和 rustc 的版本与摘要。 [候选镜像打包](deploy/kubernetes/README.md#打包同一候选)
 
-第一轮断网 Linux 构建在原生 librdkafka 编译时因缺少 libcurl 头文件失败。两个 Rust 镜像构建阶段明确安装该依赖，Linux 候选构建器在正式检出和编译前检查 OpenSSL 和 libcurl 头。补齐头文件后的实际 Linux 预检查通过。 [首次构建错误](integration/artifacts/local/parser-round82/bootstrap/f10-release-build-attempt1.log) · [头文件预检](integration/artifacts/local/parser-round82/linux-native-header-preflight.log)
+第一轮断网 Linux 构建在原生 librdkafka 编译时因缺少 libcurl 头文件失败。两个 Rust 镜像构建阶段明确安装该依赖，Linux 候选构建器在正式检出和编译前检查 OpenSSL 和 libcurl 头。补齐头文件后的实际 Linux 预检查通过。 首次构建错误（历史路径 `integration/artifacts/local/parser-round82/bootstrap/f10-release-build-attempt1.log`） · 头文件预检（历史路径 `integration/artifacts/local/parser-round82/linux-native-header-preflight.log`）
 
-24 项候选清单、发布和现场放置回归通过。隔离 Debian BuildKit 构建验证了动态 ELF 与静态 ELF 的非 root 启动，镜像内软件包记录与独立查询逐字节一致。外来 ELF 加载器在生成上下文时被拒绝，缺失共享库在构建镜像时被拒绝。 [回归日志](integration/artifacts/local/parser-round82/manifest-release-tests.log) · [镜像用例](integration/artifacts/local/parser-round82/elf-loader-fixture/run-zig/result.json)
+24 项候选清单、发布和现场放置回归通过。隔离 Debian BuildKit 构建验证了动态 ELF 与静态 ELF 的非 root 启动，镜像内软件包记录与独立查询逐字节一致。外来 ELF 加载器在生成上下文时被拒绝，缺失共享库在构建镜像时被拒绝。 回归日志（历史路径 `integration/artifacts/local/parser-round82/manifest-release-tests.log`） · [镜像用例](integration/artifacts/local/parser-round82/elf-loader-fixture/run-zig/result.json)
 
-在断网 Linux/amd64 环境中，从冻结提交 `8dbe393c` 构建全部七个 release 候选产物。Go 1.26.10 与 Rust 1.90.0 的工具链核对通过。产物导出后独立验证了每项可执行文件的 ELF 平台、大小及摘要。候选清单 SHA-256 为 `e93b77411154a0e99c5706896fe7c2c7dacc3a638ec41b07976c86a844e8944c`。 [候选清单](integration/artifacts/local/parser-round82/linux-build/manifest.json) · [导出核对](integration/artifacts/local/parser-round82/linux-build-verification.json) · [完整构建](integration/artifacts/local/parser-round82/bootstrap/f10-release-build.log)
+在断网 Linux/amd64 环境中，从冻结提交 `8dbe393c` 构建全部七个 release 候选产物。Go 1.26.10 与 Rust 1.90.0 的工具链核对通过。产物导出后独立验证了每项可执行文件的 ELF 平台、大小及摘要。候选清单 SHA-256 为 `e93b77411154a0e99c5706896fe7c2c7dacc3a638ec41b07976c86a844e8944c`。 候选清单（历史路径 `integration/artifacts/local/parser-round82/linux-build/manifest.json`） · [导出核对](integration/artifacts/local/parser-round82/linux-build-verification.json) · 完整构建（历史路径 `integration/artifacts/local/parser-round82/bootstrap/f10-release-build.log`）
 
-三个实际候选服务已分别打包到 Debian 运行镜像。镜像中的二进制与启动器摘要通过构建时复验。两个 Rust 服务的动态依赖均可解析，三个服务均以 UID/GID 65532 断网运行本机配置检查并通过。保留本地镜像清单及实际系统包清单的摘要。 [候选镜像联验](integration/artifacts/local/parser-round82/actual-release-images/actual-release-image-smoke.json) · [本地镜像摘要](integration/artifacts/local/parser-round82/actual-release-images/local-image-digests.json)
+三个实际候选服务已分别打包到 Debian 运行镜像。镜像中的二进制与启动器摘要通过构建时复验。两个 Rust 服务的动态依赖均可解析，三个服务均以 UID/GID 65532 断网运行本机配置检查并通过。保留本地镜像清单及实际系统包清单的摘要。 候选镜像联验（历史路径 `integration/artifacts/local/parser-round82/actual-release-images/actual-release-image-smoke.json`） · 本地镜像摘要（历史路径 `integration/artifacts/local/parser-round82/actual-release-images/local-image-digests.json`）
 
-同一 Linux 候选重放 Arbitrum 主网留存窗口，重启后在块 `527279496` 的完整引用和池状态与双源见证一致。候选 Router 加载匹配的留存检查点，两个池的完整状态与本次解析逐值一致。Router 同时成功载入留存的 Go 和 Rust Kafka 检查点，拒绝跨端 JournalUnit 和错误摘要。 [同候选解析与 Router 联验](integration/artifacts/local/parser-round82/acceptance/live-owned/result.json)
+同一 Linux 候选重放 Arbitrum 主网留存窗口，重启后在块 `527279496` 的完整引用和池状态与双源见证一致。候选 Router 加载匹配的留存检查点，两个池的完整状态与本次解析逐值一致。Router 同时成功载入留存的 Go 和 Rust Kafka 检查点，拒绝跨端 JournalUnit 和错误摘要。 同候选解析与 Router 联验（历史路径 `integration/artifacts/local/parser-round82/acceptance/live-owned/result.json`）
 
 主网组合仍保留 13/16。三个 Solana 主网组合及范围交接、Base 旧窗状态证明、实际跨区故障和八链同窗 SLO 仍待封版。
 
@@ -851,9 +851,9 @@ Kubernetes 候选打包校验 ELF 程序头中的实际 GNU 加载器。使用 D
 
 双源状态见证增加 Uniswap V3 和 Pancake V3 已发布的协议费率、全局和逐 tick 费用增长、协议费用余额及 Oracle。复用定位到相同区块哈希的槽位、位图和 tick 原始响应。快照携带额外状态时，核对实际原合约 getter 返回的头部、累积值和各 tick 状态。原有核心状态窗口继续复用既有原件。 [状态见证](integration/tools/acceptance/parser_pool_witness.py)
 
-67 项解析见证、快照、封版与 RPC 定向回归通过。本地对照将没有原始见证的 V3 费用状态加入同一 Bootstrap 和 JournalUnit。候选 Router 可加载这组内部一致的原件，旧独立复验曾接受它，本轮规则拒绝。扩展回归中的报价夹具因缺少 `tokens` 字段报错，在上一提交上复现，归入兑换量阶段。 [回归日志](integration/artifacts/local/parser-round83/witness-seal-tests.log) · [完整负例](integration/artifacts/local/parser-round83/delivery/advanced/advanced-result.json) · [报价基线复现](integration/artifacts/local/parser-round83/baseline-quotes-test.log)
+67 项解析见证、快照、封版与 RPC 定向回归通过。本地对照将没有原始见证的 V3 费用状态加入同一 Bootstrap 和 JournalUnit。候选 Router 可加载这组内部一致的原件，旧独立复验曾接受它，本轮规则拒绝。扩展回归中的报价夹具因缺少 `tokens` 字段报错，在上一提交上复现，归入兑换量阶段。 回归日志（历史路径 `integration/artifacts/local/parser-round83/witness-seal-tests.log`） · [完整负例](integration/artifacts/local/parser-round83/delivery/advanced/advanced-result.json) · 报价基线复现（历史路径 `integration/artifacts/local/parser-round83/baseline-quotes-test.log`）
 
-使用第八十二轮的同一 Linux release 候选在断网容器中重放八个 EVM 留存窗口，重启和双源末态通过，另行复核了 BSC 签名终局与持久 owner 原件。Router 解码的八份留存复验快照与本轮解析的完整引用及 16 份池状态逐值一致，独立 RPC 原件覆盖其中 15 份。改动价格的对照快照被独立见证拒绝。 [解析矩阵](integration/artifacts/local/parser-round83/mainnet-replay/live/stage1-mainnet/summary.json) · [Router 状态比对](integration/artifacts/local/parser-round83/delivery/run/result.json)
+使用第八十二轮的同一 Linux release 候选在断网容器中重放八个 EVM 留存窗口，重启和双源末态通过，另行复核了 BSC 签名终局与持久 owner 原件。Router 解码的八份留存复验快照与本轮解析的完整引用及 16 份池状态逐值一致，独立 RPC 原件覆盖其中 15 份。改动价格的对照快照被独立见证拒绝。 解析矩阵（历史路径 `integration/artifacts/local/parser-round83/mainnet-replay/live/stage1-mainnet/summary.json`） · [Router 状态比对](integration/artifacts/local/parser-round83/delivery/run/result.json)
 
 同一 Linux 候选的 Rust 证据工具重建本地 Agave 冻结 Bank 槽位 `5–6`。两份原始 Kafka Unit 各自与 Bank、父账户和保留 finalized 响应核对一致，物理下一个游标分别为 `3` 和 `7`。候选 Router 从逐字节嵌入原始 Snapshot 的复验封套载入两份状态，状态结果与原始 Unit 及 Bank 复核一致。此用例使用本地账本，复验封套由留存 Unit 派生。 [原生双 Bank 和 Router 联验](integration/artifacts/local/parser-round83/solana-rehearsal/result.json)
 
@@ -865,13 +865,13 @@ Kubernetes 候选打包校验 ELF 程序头中的实际 GNU 加载器。使用 D
 
 同一 Linux release 候选在隔离 PostgreSQL 和 Kafka 上执行了六项本地故障检查。实际接管耗时 9.658 秒。源停顿时旧作用域撤销，同盘重启保留历史缺口，备用写者接管后发布后续块。旧主恢复运行后仍遭隔离。两个 Router 的 19 条私有观测中有 14 条就绪与 5 条撤权拒绝。两台 Router 在相同引用下游标一致，分叉替换最终提交到本地块 `108`，共同下一游标为 `43`。候选进程文件、工具摘要和报告生成窗口均通过核对。 [真实本地故障报告](integration/artifacts/local/parser-round84/local-faults/run/fault-report.json) · [本轮执行记录](integration/artifacts/local/parser-round84/local-faults/run/runner.json)
 
-69 项候选清单、解析封版、快照与 Router 定向回归通过。独立复验确认同候选本地故障检查通过，主网窗口保留 13/16，候选回放汇总为 `INCONCLUSIVE`。Solana 三个主网组合及范围交接、Base Slipstream 旧窗证明、现场跨区故障和八链同窗 SLO 仍待封版。 [独立复验](integration/artifacts/local/parser-round84/acceptance/independent-result.json) · [定向回归](integration/artifacts/local/parser-round84/acceptance/regressions.log)
+69 项候选清单、解析封版、快照与 Router 定向回归通过。独立复验确认同候选本地故障检查通过，主网窗口保留 13/16，候选回放汇总为 `INCONCLUSIVE`。Solana 三个主网组合及范围交接、Base Slipstream 旧窗证明、现场跨区故障和八链同窗 SLO 仍待封版。 独立复验（历史路径 `integration/artifacts/local/parser-round84/acceptance/independent-result.json`） · 定向回归（历史路径 `integration/artifacts/local/parser-round84/acceptance/regressions.log`）
 
 ### 解析阶段集中验收第八十五轮（2026-12-09）
 
 独立 finalized 头或可按父哈希直接核实的父块证实首次响应错误时，SLO 计入错误 ready，即使 Parser 复查已更正或转为未就绪。`latest`、`safe` 和缺少直接祖先证据的历史锚点保留相应复查判定。八链采集预检按批准的采样数、最大间隔和时钟不确定性拒绝无法覆盖共同区间或窗口两端的安排。 [原始响应复验](integration/tools/acceptance/parser_field_evidence.py) · [采集预检](integration/tools/acceptance/parser_field_slo_collect.py)
 
-集中运行 332 项 Parser 采集、现场证据和封版回归，318 项通过，14 项按 Linux 或显式环境条件跳过。EVM 错误初次响应随后更正、Solana 跨跳槽父块冲突后不可用、合法时钟窗口和不可达日程均通过。 [回归日志](integration/artifacts/local/parser-round85/field-regressions.log)
+集中运行 332 项 Parser 采集、现场证据和封版回归，318 项通过，14 项按 Linux 或显式环境条件跳过。EVM 错误初次响应随后更正、Solana 跨跳槽父块冲突后不可用、合法时钟窗口和不可达日程均通过。 回归日志（历史路径 `integration/artifacts/local/parser-round85/field-regressions.log`）
 
 本轮未收到新增封版原件，主网组合仍为 13/16。部署审查确认 Solana Bank 外接导出器只支持本地引用读取，正式部署的两套 Rust Parser 通过 mTLS 分别暴露各自状态。长期回收需要同时保护两个实例保留的引用，并用当前写者已提交槽位约束候选文件。现有目录预算和人工授权保留流程继续适用。此项归入解析阶段，同三组合主网取证、旧 Slipstream 证明、跨区故障和八链 SLO 一起保留在解析排期。 [导出器回收约束](chain-parser-rust/docs/normal-yellowstone-recovery.md#wal-checkpoint-and-whole-segment-retention) · [部署契约](deploy/kubernetes/README.md)
 
@@ -879,11 +879,11 @@ Kubernetes 候选打包校验 ELF 程序头中的实际 GNU 加载器。使用 D
 
 实现 Solana 主备共享交换卷回收。新的普通、预热与发现会话在原件读取期间保持共享锁，导出器持排他锁获取两套 Parser 的实时保护集合，并用 PostgreSQL 核实的当前写者原生提交槽位限制删除。旧单副本接口在共享模式下停止授予回收权限。已完成归档的终态审计记录释放共享原件，未决发布、当前快照、活动 WAL 和待归档交接仍保留。 [部署与回收入口](deploy/solana/README.md) · [保护集合](chain-parser-rust/crates/solana-ingest/src/owner_scope.rs)
 
-最终 Rust 回归 220 项通过、12 项需要另启运行环境的用例跳过。真实双 mTLS 桥 3 项通过，覆盖身份错配、单侧失联、切换写者和恢复授权。原生导出器用例实际验证排他锁阻挡并发读取、保护引用保留及满足回收条件后的删除。Agave `4.4.1` 已使用固定静态依赖重链，复用 Yellowstone 插件和受控账本环境。 [Rust 回归](integration/artifacts/local/parser-round86/rust-final-regressions.log) · [双 mTLS 回归](integration/artifacts/local/parser-round86/bridge-regressions.log) · [Agave 构建](integration/artifacts/local/parser-round86/agave-rebuild-retained-rocksdb.log)
+最终 Rust 回归 220 项通过、12 项需要另启运行环境的用例跳过。真实双 mTLS 桥 3 项通过，覆盖身份错配、单侧失联、切换写者和恢复授权。原生导出器用例实际验证排他锁阻挡并发读取、保护引用保留及满足回收条件后的删除。Agave `4.4.1` 已使用固定静态依赖重链，复用 Yellowstone 插件和受控账本环境。 Rust 回归（历史路径 `integration/artifacts/local/parser-round86/rust-final-regressions.log`） · 双 mTLS 回归（历史路径 `integration/artifacts/local/parser-round86/bridge-regressions.log`） · Agave 构建（历史路径 `integration/artifacts/local/parser-round86/agave-rebuild-retained-rocksdb.log`）
 
 在受控 Agave、Yellowstone 与 TLS PostgreSQL/Kafka 上，两个正常 Rust Parser 的 mTLS 响应核对通过。桥在 16.876 ms 内返回 slot `6` 的已提交水位和两侧共 6 个保护哈希，前后的双副本响应验证了精确并集。分别暂停两个 Parser 时桥拒绝授权，恢复后重新授权。当前写者 journal seq `8`、writer epoch `1` 的引用与 PostgreSQL 租约、Kafka `read_committed` 的物理区间 `[28,31)` 和 Rust 来源复验一致。 [桥接权限独立复验](integration/artifacts/local/parser-round86/shared-native-final/verified-shared-reference-authority.json) · [Kafka 与写者原件](integration/artifacts/local/parser-round86/shared-native-final/writer-checkpoint.json)
 
-原生联验脚本最后一项误将导出文件原始字节摘要与 Parser 的规范化 JSON 摘要比较，在留存文件前退出。已纠正复验脚本，本次没有留存该 Bank 的导出原件用于独立摘要复验。正常路径的回收权限已在本地实测，原生回收用例验证了实际删除。跨节点共享卷锁、长时间主网运行和现场跨区故障仍待验，首批主网覆盖保持 13/16。 [联验完整结果](integration/artifacts/local/parser-round86/shared-native-final/observed-result.json) · [原始运行日志](integration/artifacts/local/parser-round86/shared-native-final.log)
+原生联验脚本最后一项误将导出文件原始字节摘要与 Parser 的规范化 JSON 摘要比较，在留存文件前退出。已纠正复验脚本，本次没有留存该 Bank 的导出原件用于独立摘要复验。正常路径的回收权限已在本地实测，原生回收用例验证了实际删除。跨节点共享卷锁、长时间主网运行和现场跨区故障仍待验，首批主网覆盖保持 13/16。 [联验完整结果](integration/artifacts/local/parser-round86/shared-native-final/observed-result.json) · 原始运行日志（历史路径 `integration/artifacts/local/parser-round86/shared-native-final.log`）
 
 ### 解析阶段集中验收第八十七轮（2026-12-09）
 
@@ -891,7 +891,7 @@ Kubernetes 候选打包校验 ELF 程序头中的实际 GNU 加载器。使用 D
 
 修复跨 UID 的交换卷文件权限。共享模式在原子发布前将请求和 Bank 文件设为 `0640`，锁目录和分片分别使用 `02770`、`0660`。启动器继续以 `umask 077` 保护私有凭据。隔离 Linux 上两个不同 UID 通过同一 GID 互读实际请求和导出文件，组外读取和直接打开对方文件写入均被拒绝。旧 `0600` 文件无法跨 UID 读取。共享锁持有期间拒绝另一 UID 的排他锁，释放后排他锁成功。 [Linux 双 UID 验证](integration/artifacts/local/parser-round87/linux-two-uid/report.json) · [部署权限](deploy/solana/README.md)
 
-在 `umask 077` 下集中运行导出器、Parser 请求原子置换和正常 Yellowstone 回归。73 项通过，5 项需要 Router 二进制的用例跳过。 [导出器回归](integration/artifacts/local/parser-round87/bank-regressions.log) · [请求发布回归](integration/artifacts/local/parser-round87/registration-regressions.log) · [Yellowstone 回归](integration/artifacts/local/parser-round87/yellowstone-regressions.log)
+在 `umask 077` 下集中运行导出器、Parser 请求原子置换和正常 Yellowstone 回归。73 项通过，5 项需要 Router 二进制的用例跳过。 导出器回归（历史路径 `integration/artifacts/local/parser-round87/bank-regressions.log`） · 请求发布回归（历史路径 `integration/artifacts/local/parser-round87/registration-regressions.log`） · Yellowstone 回归（历史路径 `integration/artifacts/local/parser-round87/yellowstone-regressions.log`）
 
 已部署副本的发布回执和 Kafka 原始 Unit 可只读取得。严格 Solana 封版仍需把同一实际副本的运行身份、留存 WAL 和这些发布原件合成可复验采集。现行归档封装会启动隔离 owner，部署采集接法归入当前解析阶段。物理共享卷和首批主网组合覆盖待同候选现场验收，当前仍为 13/16。 [Solana 归档入口](integration/tools/acceptance/r01_public_catalog_solana_bank.py) · [Kafka 双 Bank 复验](integration/tools/acceptance/parser_stage1_solana_retained_pair.py)
 
@@ -899,7 +899,7 @@ Kubernetes 候选打包校验 ELF 程序头中的实际 GNU 加载器。使用 D
 
 已部署 Solana Parser 可通过只读入口采集连续 Bank 或范围交接。采集核对运行进程及监听器、实际 mTLS 对端、前后公开配置摘要和正式发布回执，只复制对应的封存 WAL。离线入口复验这些原件及候选审计器，重新核对确定的池范围、原生 v5 回执及独立 finalized 响应。采集包使用可移植配置投影，真实 Kafka Topic UUID 在独立留存 Unit 复验时再次核对。 [已部署采集入口](integration/README.md#首批链区块解析窗口) · [只读绑定与封存复制](integration/tools/acceptance/parser_solana_deployed.py)
 
-集中 Python 回归共 373 项通过，14 项按环境条件跳过。定向覆盖真实 mTLS、拒绝其他证书及物理 Topic UUID、超窗响应、候选与配置错配、owner 分配版本错配和跨封存段选择。保留的 R65 version 3 归档使用原 Rust 审计器离线复验通过，slot `5–6`、两池精确范围及 Kafka writer 发布均保持一致。 [Parser 回归](integration/artifacts/local/parser-round88/parser-regressions-final.log) · [Solana 回归](integration/artifacts/local/parser-round88/solana-regressions-final.log) · [旧归档复验](integration/artifacts/local/parser-round88/legacy-r65-replay/evidence.json)
+集中 Python 回归共 373 项通过，14 项按环境条件跳过。定向覆盖真实 mTLS、拒绝其他证书及物理 Topic UUID、超窗响应、候选与配置错配、owner 分配版本错配和跨封存段选择。保留的 R65 version 3 归档使用原 Rust 审计器离线复验通过，slot `5–6`、两池精确范围及 Kafka writer 发布均保持一致。 Parser 回归（历史路径 `integration/artifacts/local/parser-round88/parser-regressions-final.log`） · Solana 回归（历史路径 `integration/artifacts/local/parser-round88/solana-regressions-final.log`） · [旧归档复验](integration/artifacts/local/parser-round88/legacy-r65-replay/evidence.json)
 
 本地用真实回环 mTLS 和 R65 留存的 WAL、原始 RPC 响应及 Kafka 已提交 Unit 完成只读采集和封装，停止采集端后执行离线复验。原 Rust 审计器核对两份 v5 Bank，严格 Kafka 复验匹配物理 Topic UUID 及区间 `[0,3)`、`[4,7)`。25 份原始输入摘要一致，产物未留存凭据。Linux 进程原件由夹具生成，仍需实际 Linux 副本和主网同节点验收。主网覆盖保持 13/16。 [本地链路验收报告](integration/artifacts/local/parser-round88/composed-attachment-final/report.json)
 
@@ -907,7 +907,7 @@ Kubernetes 候选打包校验 ELF 程序头中的实际 GNU 加载器。使用 D
 
 部署 Solana Parser 使用通配地址时，原采集分别核对监听 PID 和 TLS 对端，无法证明两者属于同一副本。新版本在每次 mTLS 握手后、发送 bearer 前，使用内核中的已连接 TCP 四元组、socket inode 及 `/proc/PID/fd` 核对实际响应进程。离线逐条复验两次公开配置和正式发布的连接归属。旧版部署附件可保留为离线证据，严格候选封版要求重新采集连接归属。 [Linux 进程取证](integration/tools/acceptance/parser_runtime_receipt.py) · [严格复验](integration/tools/acceptance/parser_stage1_replay.py)
 
-macOS 上集中回归 379 项通过、15 项按环境条件跳过。隔离 Linux 的 6 项运行身份回归全部通过，补验了 macOS 跳过的真实 accepted socket 用例。R88 留存的部署附件仍可复验原始 Bank，报告明确标记连接归属未验证。 [Parser 回归](integration/artifacts/local/parser-round89/parser-regressions.log) · [Solana 回归](integration/artifacts/local/parser-round89/solana-regressions.log) · [Linux 回归](integration/artifacts/local/parser-round89/runtime-linux-final.log) · [旧附件复验](integration/artifacts/local/parser-round89/v1-replay/evidence.json)
+macOS 上集中回归 379 项通过、15 项按环境条件跳过。隔离 Linux 的 6 项运行身份回归全部通过，补验了 macOS 跳过的真实 accepted socket 用例。R88 留存的部署附件仍可复验原始 Bank，报告明确标记连接归属未验证。 Parser 回归（历史路径 `integration/artifacts/local/parser-round89/parser-regressions.log`） · Solana 回归（历史路径 `integration/artifacts/local/parser-round89/solana-regressions.log`） · Linux 回归（历史路径 `integration/artifacts/local/parser-round89/runtime-linux-final.log`） · [旧附件复验](integration/artifacts/local/parser-round89/v1-replay/evidence.json)
 
 隔离 Linux 的两个实际监听进程可分别取得进程原件。错传持有通配监听的 PID 时，mTLS 完成后、HTTP 及 bearer 发送前即拒绝。使用正确 PID 采集，停止监听端后用原始 R65 WAL、RPC 响应和 Kafka Unit 复验。Linux Rust 审计器核对 slot `5–6`、物理 Topic 与两条已提交记录，25 项原件摘要一致。首轮搬运生成的 macOS 元数据被严格原件清单拒绝，使用无附加文件的搬运方式后复验通过。TLS 服务为受控回放夹具，Linux 内核进程证据为实际观测。现场主网副本与其余解析门槛仍待验，主网覆盖为 13/16。 [Linux 链路报告](integration/artifacts/local/parser-round89/linux-accepted-socket-clean-transfer/evidence/report.json) · [错传 PID 原件](integration/artifacts/local/parser-round89/linux-accepted-socket-clean-transfer/evidence/wrong-pid-outcome.json)
 
@@ -917,7 +917,7 @@ macOS 上集中回归 379 项通过、15 项按环境条件跳过。隔离 Linux
 
 使用本轮重建的正常 Rust Parser、隔离 PostgreSQL/Kafka 和两条受控 Yellowstone 流联验。主源连续发布 `100–101`，切源后备用源接续 `102–103`。观察器实取 `101/102/103` 的三份尾端回执，writer epoch 为 `1/2/2`，对应同一物理 Topic 的 `[4,7)`、`[12,15)`、`[16,19)`。三份 JournalUnit 与独立点验逐字节一致，错误 Topic UUID 被拒绝。该联验使用 v1 Bank 夹具，独立 finalized 原件与八链现场仍待验，主网覆盖保持 13/16。 [真实本地尾端原件](integration/artifacts/local/parser-round90/live-solana-source-tips-anonymous-volume/report.json)
 
-Go 三个受影响包通过，Python 381 项通过、15 项跳过。Rust 两线程集中复验 165 项通过、12 项忽略，另将真实 PG/Kafka 切换用例独立运行。默认并发的首跑出现恢复用例超时，两线程复验使用同一批次二进制通过。 [Go 回归](integration/artifacts/local/parser-round90/go-parser-regressions-final.log) · [Python 回归](integration/artifacts/local/parser-round90/parser-regressions-final.log) · [Python Solana 回归](integration/artifacts/local/parser-round90/solana-regressions.log) · [Rust 单元](integration/artifacts/local/parser-round90/rust-lib-serial.log) · [Rust Yellowstone](integration/artifacts/local/parser-round90/rust-yellowstone-serial.log)
+Go 三个受影响包通过，Python 381 项通过、15 项跳过。Rust 两线程集中复验 165 项通过、12 项忽略，另将真实 PG/Kafka 切换用例独立运行。默认并发的首跑出现恢复用例超时，两线程复验使用同一批次二进制通过。 Go 回归（历史路径 `integration/artifacts/local/parser-round90/go-parser-regressions-final.log`） · Python 回归（历史路径 `integration/artifacts/local/parser-round90/parser-regressions-final.log`） · Python Solana 回归（历史路径 `integration/artifacts/local/parser-round90/solana-regressions.log`） · Rust 单元（历史路径 `integration/artifacts/local/parser-round90/rust-lib-serial.log`） · Rust Yellowstone（历史路径 `integration/artifacts/local/parser-round90/rust-yellowstone-serial.log`）
 
 ### 解析阶段集中验收第九十一轮（2026-12-09）
 
@@ -925,13 +925,13 @@ Go 三个受影响包通过，Python 381 项通过、15 项跳过。Rust 两线�
 
 正常 Rust Parser 在隔离 PostgreSQL/Kafka 和两条受控 Yellowstone 流中发布 v5 Bank。主源 `100–101`、备用源 `102–103` 的正式发布、封存 WAL、独立回环 finalized RPC 原始响应和同一物理 Topic 四条 `read_committed` Unit 均完成复验。原始物理区间为 `[0,3)`、`[4,7)`、`[12,15)`、`[16,19)`，三份实时尾端回执与相应 Unit 一致。切源边界 `101→102` 的账户承诺一致。以该组原件构造父账户摘要不符的反例，严格核验拒绝；原样提交到主网链条件也被拒绝。两组 Bank 使用本地零交易夹具，现场主网覆盖仍为 13/16。 [双来源验收报告](integration/artifacts/local/parser-round91/live-native-dual-source-final/report.json) · [账户边界反例](integration/artifacts/local/parser-round91/live-native-dual-source-final/scope-and-parent-negative.json)
 
-集中回归为 Rust 165 项通过、12 项忽略，Python 384 项通过、15 项跳过。首次本地联验在夹具读取归档版本字段时退出，将版本断言改为对准重建 Bank 的记录后，完整链路通过。 [Rust Yellowstone](integration/artifacts/local/parser-round91/rust-yellowstone-regressions.log) · [Rust 单元](integration/artifacts/local/parser-round91/rust-lib-regressions.log) · [Parser 回归](integration/artifacts/local/parser-round91/parser-regressions.log) · [Solana 回归](integration/artifacts/local/parser-round91/solana-regressions-final.log)
+集中回归为 Rust 165 项通过、12 项忽略，Python 384 项通过、15 项跳过。首次本地联验在夹具读取归档版本字段时退出，将版本断言改为对准重建 Bank 的记录后，完整链路通过。 Rust Yellowstone（历史路径 `integration/artifacts/local/parser-round91/rust-yellowstone-regressions.log`） · Rust 单元（历史路径 `integration/artifacts/local/parser-round91/rust-lib-regressions.log`） · Parser 回归（历史路径 `integration/artifacts/local/parser-round91/parser-regressions.log`） · Solana 回归（历史路径 `integration/artifacts/local/parser-round91/solana-regressions-final.log`）
 
 ### 解析阶段集中验收第九十二轮（2026-12-09）
 
 Base 固定 Slipstream 窗口接入可独立交付的 EIP-1186 证明包。归档运营方提供原始请求和响应及文件摘要，专用 Base RPC 继续提供身份和能力探测，原有双源提供区块和回执。采集保留原始证明包及来源摘要，离线同时比对原包和留存 RPC 响应，独立见证校验主机及规范化运营方。正常 Go owner 继续以各块的固定状态根验证账户和存储证明。 [采集和重放说明](integration/README.md#base-aerodrome-slipstream-swap)
 
-集中回归通过证明包 6 项、工厂代理 16 项、Parser 338 项（另有 15 项按条件跳过）及 Go EVM 和 service 的 Slipstream、MessagePasser 用例。用活跃窗口 `67579267–67579269` 的 93 个真实 Base 证明响应复验导入、录制和离线重放。实测发现同一池跨批次的总槽位超过单次请求上限，修正后保留逐次请求限制，完整导入并逐项比对原始节点及值。全量 Python 探查在旧兑换准备夹具 `phase58-ata-preparation.json` 缺失后停止，未用于本轮验收结论。 [真实响应复验](integration/artifacts/local/parser-round92/retained-base-proof-smoke.log) · [Parser 回归](integration/artifacts/local/parser-round92/parser-regressions.log)
+集中回归通过证明包 6 项、工厂代理 16 项、Parser 338 项（另有 15 项按条件跳过）及 Go EVM 和 service 的 Slipstream、MessagePasser 用例。用活跃窗口 `67579267–67579269` 的 93 个真实 Base 证明响应复验导入、录制和离线重放。实测发现同一池跨批次的总槽位超过单次请求上限，修正后保留逐次请求限制，完整导入并逐项比对原始节点及值。全量 Python 探查在旧兑换准备夹具 `phase58-ata-preparation.json` 缺失后停止，未用于本轮验收结论。 真实响应复验（历史路径 `integration/artifacts/local/parser-round92/retained-base-proof-smoke.log`） · Parser 回归（历史路径 `integration/artifacts/local/parser-round92/parser-regressions.log`）
 
 `48157125–48157130` 固定窗口仍缺归档原件。`48157126` 和 `48157130` 用于先确认节点能力，中间各块也要提供正常 owner 请求的证明。活跃窗口已有独立通过记录，主网组合覆盖仍为 13/16。阶段继续按区块解析、最佳兑换量计算和真实兑换顺序交付。
 
@@ -941,13 +941,13 @@ Base 固定 Slipstream 窗口接入可独立交付的 EIP-1186 证明包。归�
 
 隔离 Linux 通过实际 mTLS 连接运行八个采集进程，使用受控 Parser 状态与见证响应。原调度在同一 UTC 修复、本地 220 ms 时钟误差预算和相同采集政策下得到 48 个合格样本，共同窗口仅 101 ms。新调度得到 48 个合格样本，八条链共同窗口 4,485 ms，超过本地批准的 3,800 ms。另一次 5 ms 预算的测试环境出现时钟跳变，离线复验按原限制拒绝。现场仍需同一候选的主网采样与独立故障域原件，主网覆盖保持 13/16。 [新调度](integration/artifacts/local/parser-round93/slo-rehearsal/planned-bounded-clock/result.json) · [旧调度对照](integration/artifacts/local/parser-round93/slo-rehearsal/legacy-cadence/result.json)
 
-合并后集中运行 Parser 与封版入口回归，364 项通过，15 项按条件跳过。 [Parser 回归](integration/artifacts/local/parser-round93/parser-regressions.log) · [封版入口回归](integration/artifacts/local/parser-round93/stage1-launch-regressions.log)
+合并后集中运行 Parser 与封版入口回归，364 项通过，15 项按条件跳过。 Parser 回归（历史路径 `integration/artifacts/local/parser-round93/parser-regressions.log`） · 封版入口回归（历史路径 `integration/artifacts/local/parser-round93/stage1-launch-regressions.log`）
 
 ### 解析阶段集中验收第九十四轮（2026-12-09）
 
 八链常态 SLO 的严格封版绑定实际接收连接的候选 Parser 进程。每条链在 Linux owner 节点按同一预先批准窗口采集。采集器在 mTLS 握手后、发送 HTTP 前核对已连接 TCP 四元组和进程持有的 socket。离线逐响应对照同一 PID、启动代次、网络命名空间和前后候选回执，并拒绝复用同一 socket 证据。旧采样保留独立复验路径，缺少连接归属的链在封版逐链列出。 [现场采集说明](integration/README.md#首批八链解析常态-slo)
 
-隔离 Linux 中两个 mTLS 夹具在不同网络命名空间监听同一通配端口，两个进程都通过旧监听回执检查。实际采样器指向 A 并指定 B 的 PID 时，在发送 HTTP 和 Bearer 前拒绝。指定 A 得到 HTTP 200，离线以 A 的真实前后回执核验通过，以 B 的前后回执复验同一响应时拒绝。Parser 和封版入口回归共 370 项通过、15 项按条件跳过。现场同一候选的八链 SLO、独立故障域及链上原件仍待验，主网覆盖为 13/16。 [Linux 原始证据](integration/artifacts/local/parser-round94/product-sampler/result.json) · [Parser 回归](integration/artifacts/local/parser-round94/parser-regressions.log) · [封版入口回归](integration/artifacts/local/parser-round94/stage1-launch-regressions.log)
+隔离 Linux 中两个 mTLS 夹具在不同网络命名空间监听同一通配端口，两个进程都通过旧监听回执检查。实际采样器指向 A 并指定 B 的 PID 时，在发送 HTTP 和 Bearer 前拒绝。指定 A 得到 HTTP 200，离线以 A 的真实前后回执核验通过，以 B 的前后回执复验同一响应时拒绝。Parser 和封版入口回归共 370 项通过、15 项按条件跳过。现场同一候选的八链 SLO、独立故障域及链上原件仍待验，主网覆盖为 13/16。 [Linux 原始证据](integration/artifacts/local/parser-round94/product-sampler/result.json) · Parser 回归（历史路径 `integration/artifacts/local/parser-round94/parser-regressions.log`） · 封版入口回归（历史路径 `integration/artifacts/local/parser-round94/stage1-launch-regressions.log`）
 
 ### 解析阶段集中验收第九十五轮（2026-12-09）
 
@@ -955,7 +955,7 @@ EVM 来源切换的三份正文原件，以及 Router 的消费和归档恢复�
 
 隔离 Linux 使用不同网络命名空间的同端口 mTLS 夹具，通过正常命令采集 EVM 正文、Router 消费及归档响应各三条。九条响应与留存的原始正文逐字节一致，均通过连接归属复验。七次错 PID 连接均未发送 HTTP 或 Bearer，离线将正确响应配给错误进程也被拒绝。一次复跑因测试机墙钟调整造成前后回执间隔不足，复验按原界限拒绝，增大夹具取证间隔后复跑通过。本次链上响应及 Kafka 原件来自留存窗口，现场同候选八链 SLO、独立故障域和剩余主网证据仍待验，主网覆盖为 13/16。 [Linux 原件](integration/artifacts/local/parser-round95/netns-final/result.json)
 
-集中回归 380 项通过、15 项按条件跳过。 [Parser 回归](integration/artifacts/local/parser-round95/parser-regressions.log) · [封版入口回归](integration/artifacts/local/parser-round95/stage1-launch-regressions.log)
+集中回归 380 项通过、15 项按条件跳过。 Parser 回归（历史路径 `integration/artifacts/local/parser-round95/parser-regressions.log`） · 封版入口回归（历史路径 `integration/artifacts/local/parser-round95/stage1-launch-regressions.log`）
 
 ### 解析阶段集中验收第九十六轮（2026-12-09）
 
@@ -963,13 +963,13 @@ EVM 来源切换的三份正文原件，以及 Router 的消费和归档恢复�
 
 隔离 Linux 运行同端口不同网络命名空间的两个 mTLS 端点、独立 HTTPS RPC 及两条实际标准输入输出采样链路。旧进程退出后实录五次不可达，新的 PID 返场后拒绝私有读取。新主以更高写者代次从 `101` 继续到 `102`。最终首次合格观测上界为 2,091 ms，完整交接观测上界为 5,122 ms。正确返场 PID 的原始响应通过复验，退出前的 PID 被拒绝，离线重放与采集报告一致。一次复跑在故障确认之后中止，具体原因尚未确认，下一轮同构建诊断复跑通过。本次使用受控状态和本地进程，现场跨节点连接、真实 Kafka 和 PostgreSQL 及独立故障域仍待验，主网覆盖为 13/16。 [本地接管原件](integration/artifacts/local/parser-round96/stdio-final-diagnostic/result.json) · [未完成的复跑](integration/artifacts/local/parser-round96/stdio-final/verify.log)
 
-集中回归 395 项通过、15 项按条件跳过，另对毫秒取整的时钟对齐独立重复 20 次全部通过。 [Parser 回归](integration/artifacts/local/parser-round96/parser-regressions.log) · [封版入口回归](integration/artifacts/local/parser-round96/stage1-launch-regressions.log) · [时钟复验](integration/artifacts/local/parser-round96/clock-repetition.log)
+集中回归 395 项通过、15 项按条件跳过，另对毫秒取整的时钟对齐独立重复 20 次全部通过。 Parser 回归（历史路径 `integration/artifacts/local/parser-round96/parser-regressions.log`） · 封版入口回归（历史路径 `integration/artifacts/local/parser-round96/stage1-launch-regressions.log`） · 时钟复验（历史路径 `integration/artifacts/local/parser-round96/clock-repetition.log`）
 
 ### 解析阶段集中验收第九十七轮（2026-12-09）
 
 主备接管新增 `--probe-old-owner`。协调器在故障前从旧主已核验的响应取得实际 IP 和端口，并成功直连一次。旧主观察器失联时，只有同一端点的独立 TCP 检查失败才生成带原始探测的不可达样本。回环与链路本地地址不适用。端点可连时重新启动观察器、核对原策略与端点并校时；旧主返场仍使用实际 HTTPS 和进程归属证据。v3 原件逐条绑定失败探测及原始采样。 [接管取证说明](integration/README.md#解析接管状态复验)
 
-实测还复现了跨进程毫秒取整边界。工作侧记录的一个请求区间长 9 ms，协调器记录长 8 ms。校准按取整范围求交，映射后的端点保持在协调器实际发送和收回之间，原始 UTC 保留。该实测向量已加入回归。集中回归 412 项通过，15 项按条件跳过。 [Parser 回归](integration/artifacts/local/parser-round97/parser-regressions.log) · [封版入口回归](integration/artifacts/local/parser-round97/stage1-launch-regressions.log)
+实测还复现了跨进程毫秒取整边界。工作侧记录的一个请求区间长 9 ms，协调器记录长 8 ms。校准按取整范围求交，映射后的端点保持在协调器实际发送和收回之间，原始 UTC 保留。该实测向量已加入回归。集中回归 412 项通过，15 项按条件跳过。 Parser 回归（历史路径 `integration/artifacts/local/parser-round97/parser-regressions.log`） · 封版入口回归（历史路径 `integration/artifacts/local/parser-round97/stage1-launch-regressions.log`）
 
 隔离 Linux 实际断开旧主和观察器后，确认五次直连 TCP 拒绝；旧主和观察器各自重启后恢复采样，旧主拒绝私有读取，新主从 `101` 推进到 `102`。封存原件离线复验一致，改写目标 IP 的反例被拒绝。仅断开观察器时，旧主保持可连及 mTLS 就绪，协调器中止并保留原因。联验使用本地受控服务与真实连接，现场物理故障域、同一候选八链 SLO 和剩余主网原件仍待验，主网覆盖为 13/16。 [联合故障原件](integration/artifacts/local/parser-round97/combined-quantized/result.json) · [仅观察器故障对照](integration/artifacts/local/parser-round97/management-only-quantized/result.json)
 
@@ -981,7 +981,7 @@ Kafka 区间采集可留存经过 COMMIT 摘要核对的所有规范 Unit。候�
 
 隔离 Linux 上，正常 Go Parser 在 WAL 写入 `EFBIG` 后退出，备主接管，旧主用原 KV 重启后仍拒绝私有读取。正常 Router 在同一物理 Topic 上核对区块 `100`、`102`、`103` 和游标 `3`、`7`、`11`。11 组 mTLS 采样核对实际接收进程。新观察器从这次真实 PostgreSQL/Kafka 演练留存三个原始 Unit，断网复验通过，改变一个副本字节后按摘要拒绝。生产 Go Parser 和 Router 使用此前留存的 Linux 构建，链 RPC 使用受控源，现场同一候选构建仍待验。 [实际接管报告](integration/artifacts/local/parser-round98/native-unit-final/summary.json) · [离线副本复验](integration/artifacts/local/parser-round98/native-unit-offline/verify.log)
 
-Python 集中回归 414 项通过，15 项按条件跳过。Go 的取证、控制和日志包回归通过。既有 PostgreSQL TLS 测试夹具偶尔误接异步取消连接，限定两条预期测试地址后，控制包重复 100 次通过。主网覆盖保持 13/16。 [Parser 回归](integration/artifacts/local/parser-round98/parser-regressions.log) · [封版入口回归](integration/artifacts/local/parser-round98/stage1-launch-regressions.log) · [Go 回归](integration/artifacts/local/parser-round98/go-regressions.log)
+Python 集中回归 414 项通过，15 项按条件跳过。Go 的取证、控制和日志包回归通过。既有 PostgreSQL TLS 测试夹具偶尔误接异步取消连接，限定两条预期测试地址后，控制包重复 100 次通过。主网覆盖保持 13/16。 Parser 回归（历史路径 `integration/artifacts/local/parser-round98/parser-regressions.log`） · 封版入口回归（历史路径 `integration/artifacts/local/parser-round98/stage1-launch-regressions.log`） · Go 回归（历史路径 `integration/artifacts/local/parser-round98/go-regressions.log`）
 
 ### 解析阶段集中验收第九十九轮（2026-12-09）
 
@@ -991,23 +991,23 @@ Python 集中回归 414 项通过，15 项按条件跳过。Go 的取证、控�
 
 新版 Go 观察器与 R91 留存的 Rust 进程及审计器在本地真实 PostgreSQL、Kafka 上完成 Solana v5 切源联验。主源末槽 `101`、备用源首槽 `102` 和后续槽 `103` 的实时原件与单独采集的留存 Bank 对逐字节一致。Rust 审计器复验两对 WAL、受控 finalized 响应和跨源账户连续性，错误 Topic UUID 被拒绝。 [Solana 切源报告](integration/artifacts/local/parser-round99/live-solana-physical-unit-f10/report.json)
 
-Go 取证、控制和日志包回归通过，Python 集中回归 415 项通过、15 项按条件跳过。Base 固定窗口未取得新增原始证明，Solana 仍缺主网同节点 Bank 和对应原件，完整部署、跨区故障和八链同窗 SLO 仍待同候选验收。主网覆盖保持 13/16。 [Go 回归](integration/artifacts/local/parser-round99/go-regressions.log) · [Parser 回归](integration/artifacts/local/parser-round99/parser-regressions.log) · [封版入口回归](integration/artifacts/local/parser-round99/stage1-launch-regressions.log)
+Go 取证、控制和日志包回归通过，Python 集中回归 415 项通过、15 项按条件跳过。Base 固定窗口未取得新增原始证明，Solana 仍缺主网同节点 Bank 和对应原件，完整部署、跨区故障和八链同窗 SLO 仍待同候选验收。主网覆盖保持 13/16。 Go 回归（历史路径 `integration/artifacts/local/parser-round99/go-regressions.log`） · Parser 回归（历史路径 `integration/artifacts/local/parser-round99/parser-regressions.log`） · 封版入口回归（历史路径 `integration/artifacts/local/parser-round99/stage1-launch-regressions.log`）
 
 ### 解析阶段集中验收第一百轮（2026-12-09）
 
 EVM 切源现场验收使用带原始 Unit 目录的 v3 批准，由候选 Go 审计器复验完整 Kafka 区间和三次实际进程响应。Solana 切源点使用 v3 回执，留存双 Bank 使用带逐条 COMMIT 摘要的 v2 回执。Router 快照交付的尾端取证同样使用 v3。旧版证据仍可诊断回放，相应原件门槛需要本轮格式的数据。 [封版说明](integration/README.md#解析阶段统一验收)
 
-使用留存的 Polygon 正文数据，在隔离 Linux 的实际 Go Parser、TLS PostgreSQL 和 Kafka 上完成 `98088499–98088501` 主备切源。新版观察器单点取得的三个原始 Unit 与区间导出逐字节相同，三个正文响应均绑定实际接收进程。首块的真实 Bootstrap 与 Kafka Unit 完整快照和物理游标 `7` 一致。该联验使用 R99 Parser 和本轮审计器，尚无获批现场的候选构建和快照归档清单。 [Polygon 切源报告](integration/artifacts/local/parser-round100/polygon-v3-live/controlled-stage1-v3-result.json) · [Bootstrap 复核](integration/artifacts/local/parser-round100/compare-live-bootstrap.log)
+使用留存的 Polygon 正文数据，在隔离 Linux 的实际 Go Parser、TLS PostgreSQL 和 Kafka 上完成 `98088499–98088501` 主备切源。新版观察器单点取得的三个原始 Unit 与区间导出逐字节相同，三个正文响应均绑定实际接收进程。首块的真实 Bootstrap 与 Kafka Unit 完整快照和物理游标 `7` 一致。该联验使用 R99 Parser 和本轮审计器，尚无获批现场的候选构建和快照归档清单。 [Polygon 切源报告](integration/artifacts/local/parser-round100/polygon-v3-live/controlled-stage1-v3-result.json) · Bootstrap 复核（历史路径 `integration/artifacts/local/parser-round100/compare-live-bootstrap.log`）
 
-受控 Solana v5 切源使用本轮观察器、R91 留存的 Rust 测试进程和审计器，以及实际 PostgreSQL 和 Kafka。三个 v3 尾端与两组 v2 留存回执的 COMMIT 摘要、原始 Unit 和跨源账户连续性通过。旧尾端回执仍可诊断重放，复验保留原件缺项。旧编译测试进程单独读取派生 v2 点回执，验收保留未经改写的 v3 原件。新版 Rust 测试断言通过单独编译和运行，完整测试程序因需要重建原生依赖而沿用留存构建。 [Solana 切源报告](integration/artifacts/local/parser-round100/native-solana-payloads-final/report.json) · [Rust 断言检查](integration/artifacts/local/parser-round100/rust-checkpoint-assertion.log)
+受控 Solana v5 切源使用本轮观察器、R91 留存的 Rust 测试进程和审计器，以及实际 PostgreSQL 和 Kafka。三个 v3 尾端与两组 v2 留存回执的 COMMIT 摘要、原始 Unit 和跨源账户连续性通过。旧尾端回执仍可诊断重放，复验保留原件缺项。旧编译测试进程单独读取派生 v2 点回执，验收保留未经改写的 v3 原件。新版 Rust 测试断言通过单独编译和运行，完整测试程序因需要重建原生依赖而沿用留存构建。 [Solana 切源报告](integration/artifacts/local/parser-round100/native-solana-payloads-final/report.json) · Rust 断言检查（历史路径 `integration/artifacts/local/parser-round100/rust-checkpoint-assertion.log`）
 
-Go 取证、控制和日志包回归通过，Python 集中回归 422 项通过、15 项按条件跳过。本轮未取得 Base 两个固定高度的归档证明、Solana 主网同节点 Bank 和获批现场原件，主网覆盖保持 13/16。 [Go 回归](integration/artifacts/local/parser-round100/go-regressions.log) · [Parser 回归](integration/artifacts/local/parser-round100/parser-regressions.log) · [封版入口回归](integration/artifacts/local/parser-round100/stage1-launch-regressions.log)
+Go 取证、控制和日志包回归通过，Python 集中回归 422 项通过、15 项按条件跳过。本轮未取得 Base 两个固定高度的归档证明、Solana 主网同节点 Bank 和获批现场原件，主网覆盖保持 13/16。 Go 回归（历史路径 `integration/artifacts/local/parser-round100/go-regressions.log`） · Parser 回归（历史路径 `integration/artifacts/local/parser-round100/parser-regressions.log`） · 封版入口回归（历史路径 `integration/artifacts/local/parser-round100/stage1-launch-regressions.log`）
 
 ### 解析阶段集中验收第一百零一轮（2026-12-09）
 
 留存 Polygon 原始数据回放中，使用 R82 同一 Linux 发布清单的正常 Go Parser 和 Router 完成快照交付。Parser 通过实际私有 mTLS 连接生成 `manifest.json` 和 `bootstrap.pb`。独立的 R100 观察器从实际 Kafka 保存块 `98088501` 的 v3 回执及原始 Unit，BEGIN 偏移 `12`、下一游标 `15` 与整个区间的后继端一致。Router 用原始文件恢复一个池的快照和图，拒绝篡改一个字节的 Unit 副本。该结果为受控环境，同版证明覆盖两个运行组件。 [原始归档交付报告](integration/artifacts/local/parser-round101/polygon-native-archive/original-checkpoint/result.json) · [原始区间比对](integration/artifacts/local/parser-round101/polygon-native-archive/original-checkpoint/verified-physical-interval-binding.json)
 
-WP08 组合故障已在实际 PostgreSQL 16 和 Kafka 3.9.1 上复现。正常 Go owner 发布受控块 `100` 并在退出时撤权，PG 保留序号 `2`。原 Topic UUID 保持一致，删除保留记录后，Kafka 最早偏移和已提交末端均为 `8`。两个受控 EVM 端点从不同 HTTP 连接返回相同的 finalized 块 `280` 和池状态。空盘正常 Go Parser 获取新租约后以 `JOURNAL_COMMITTED_FLOOR_MISSING` 中止，物理日志和 PG 提交水位未推进。Rust 正常启动路径也有相同的提交下界检查。 [复现报告](integration/artifacts/local/parser-round101/wp08-cold-empty/report.json) · [正常服务启动日志](integration/artifacts/local/parser-round101/wp08-cold-empty/cold-parser.log)
+WP08 组合故障已在实际 PostgreSQL 16 和 Kafka 3.9.1 上复现。正常 Go owner 发布受控块 `100` 并在退出时撤权，PG 保留序号 `2`。原 Topic UUID 保持一致，删除保留记录后，Kafka 最早偏移和已提交末端均为 `8`。两个受控 EVM 端点从不同 HTTP 连接返回相同的 finalized 块 `280` 和池状态。空盘正常 Go Parser 获取新租约后以 `JOURNAL_COMMITTED_FLOOR_MISSING` 中止，物理日志和 PG 提交水位未推进。Rust 正常启动路径也有相同的提交下界检查。 复现报告（历史路径 `integration/artifacts/local/parser-round101/wp08-cold-empty/report.json`） · 正常服务启动日志（历史路径 `integration/artifacts/local/parser-round101/wp08-cold-empty/cold-parser.log`）
 
 后续同轮实现 Go 和 Rust 的空盘恢复时，需核对最后一个完整提交引用与实际 Topic UUID，以及其物理游标到裁剪后稳定末端的关系，排除 Kafka 已提交而 PostgreSQL 未投影的中断窗口。复验使用本次删除保留记录的场景，并保留缺原件、重建 Topic 和中断窗口的拒绝对照。 [设计 §18.3](XONE_SYSTEM_DESIGN.md#183-丢盘重启与恢复场景) · [设计 WP08](XONE_SYSTEM_DESIGN.md#2810-wp08当前基线归档与head_first空盘恢复)
 
@@ -1021,15 +1021,15 @@ Go 和 Rust 正常 owner 在 PostgreSQL 提交投影中同时保存完整引用�
 
 同一冻结改动的 Rust 正常 writer 在实际 PostgreSQL 和 Kafka 上，从全部过期至物理边界 `12` 的同一 Topic 恢复。空盘实例在受控 finalized RPC 上从旧撤权槽 `106`、序号 `3`、写者代次 `1` 交接，发布槽 `109`、序号 `4`、写者代次 `2`，保留历史缺口 `104–105` 并新增 `107–108`。独立读取的 PostgreSQL 最终撤权序号为 `5`、游标为 `19`，Kafka 末端为 `20`。已导入的 Solana 历史缺口归档与过期提交位置的兼容性有两个定向单测覆盖。 [Rust 空盘实测](integration/artifacts/local/parser-round102/acceptance-final/rust-authority/report.json) · [归档边界用例](integration/artifacts/local/parser-round102/acceptance-final/rust-archive.log)
 
-独立审查发现的两项问题修复后复核通过。Rust 在核对已提交位置后再验证导入归档，Go 要求恢复投影明确保存历史缺口。最终 Go 控制、日志、取证和服务定向回归通过。修复前 Go 服务全包运行在 10 分钟总时限退出，当时的用例随后在定向批次通过。Python 两批共 422 项通过、15 项按条件跳过。主网组合仍为 13/16，Solana、Base 固定窗口和现场原件继续按封版表推进。 [Go 服务回归](integration/artifacts/local/parser-round102/acceptance-final/go-service.log) · [Parser 回归](integration/artifacts/local/parser-round102/parser-regressions.log) · [封版入口回归](integration/artifacts/local/parser-round102/stage1-launch-regressions.log)
+独立审查发现的两项问题修复后复核通过。Rust 在核对已提交位置后再验证导入归档，Go 要求恢复投影明确保存历史缺口。最终 Go 控制、日志、取证和服务定向回归通过。修复前 Go 服务全包运行在 10 分钟总时限退出，当时的用例随后在定向批次通过。Python 两批共 422 项通过、15 项按条件跳过。主网组合仍为 13/16，Solana、Base 固定窗口和现场原件继续按封版表推进。 [Go 服务回归](integration/artifacts/local/parser-round102/acceptance-final/go-service.log) · Parser 回归（历史路径 `integration/artifacts/local/parser-round102/parser-regressions.log`） · 封版入口回归（历史路径 `integration/artifacts/local/parser-round102/stage1-launch-regressions.log`）
 
 ### 解析阶段集中验收第一百零三轮（2026-12-09）
 
-从 `755ea3f7` 重建正常 Rust Parser、审计器和包含当前 Bank 导出代码的 Agave 4.4.1 验证器，复用已固定的 Yellowstone 插件。实际 mTLS PostgreSQL 16 和 Kafka 3.9.1 上，旧 writer 最终撤权位于槽 `19`、序号 `27`、写者代次 `3`、应用游标 `107`。原 Topic UUID 保持一致，Kafka 保留日志全部裁剪至最早偏移及末端 `108`。空盘备主在写者代次 `4` 发布原生 Bank `63` 和 `64`，序号为 `28` 和 `29`。PostgreSQL 最终投影保留缺口 `1–1` 并登记 `20–62`。离线复验核对了两次运行的冻结 Bank、WAL、finalized 见证和原始 Kafka 发布证据。 [原生空盘恢复报告](integration/artifacts/local/parser-round103/native-03/report.json) · [恢复后 PostgreSQL 投影](integration/artifacts/local/parser-round103/native-03/recovered-physical-floor.json) · [二进制固定摘要](integration/artifacts/local/parser-round103/native-binaries/agave-and-plugin.sha256)
+从 `755ea3f7` 重建正常 Rust Parser、审计器和包含当前 Bank 导出代码的 Agave 4.4.1 验证器，复用已固定的 Yellowstone 插件。实际 mTLS PostgreSQL 16 和 Kafka 3.9.1 上，旧 writer 最终撤权位于槽 `19`、序号 `27`、写者代次 `3`、应用游标 `107`。原 Topic UUID 保持一致，Kafka 保留日志全部裁剪至最早偏移及末端 `108`。空盘备主在写者代次 `4` 发布原生 Bank `63` 和 `64`，序号为 `28` 和 `29`。PostgreSQL 最终投影保留缺口 `1–1` 并登记 `20–62`。离线复验核对了两次运行的冻结 Bank、WAL、finalized 见证和原始 Kafka 发布证据。 [原生空盘恢复报告](integration/artifacts/local/parser-round103/native-03/report.json) · [恢复后 PostgreSQL 投影](integration/artifacts/local/parser-round103/native-03/recovered-physical-floor.json) · 二进制固定摘要（历史路径 `integration/artifacts/local/parser-round103/native-binaries/agave-and-plugin.sha256`）
 
 该结果来自受控本地网。旧缓存验证器曾恢复写入，随后因 `NATIVE_SOURCE_FINAL_BYTES_MISMATCH` 无法封存。重建版本完成了两段采集和重放，同一运行的验证器日志也记录了持续的同类拒绝。主网覆盖仍为 13/16，继续等待 Solana 同节点 Bank 和独立见证、Base 固定窗口证明，以及获批现场原件。 [旧缓存对照](integration/artifacts/local/parser-round103/native-old-diagnostic/independent-pg-witness.json) · [重建版验证器日志](integration/artifacts/local/parser-round103/native-03/validator-internal-tail.log)
 
-Bank 导出器将缺少原生回调的状态变化标为不完整过渡，保存同一冻结 Bank 的精确账户状态。该 Bank 不生成过渡证明，也不会在重放时补造写入。下一次完整过渡可引用该父状态。实际收到的原生回调与冻结字节冲突时继续拒绝导出。独立审查通过，冻结代码的 31 项 Rust 测试通过，覆盖缺失过渡、随后恢复和真实冲突拒绝。 [独立测试](integration/artifacts/local/parser-round103/independent-unit.log)
+Bank 导出器将缺少原生回调的状态变化标为不完整过渡，保存同一冻结 Bank 的精确账户状态。该 Bank 不生成过渡证明，也不会在重放时补造写入。下一次完整过渡可引用该父状态。实际收到的原生回调与冻结字节冲突时继续拒绝导出。独立审查通过，冻结代码的 31 项 Rust 测试通过，覆盖缺失过渡、随后恢复和真实冲突拒绝。 独立测试（历史路径 `integration/artifacts/local/parser-round103/independent-unit.log`）
 
 修复后的独立联验将同一 Topic 的日志全部裁剪至 `40`。空盘备主在写者代次 `2` 发布槽 `93–94`，保留旧缺口 `1–1` 并登记 `8–90`。备主退出后，验证器由 finalized 槽 `115` 推进至 `127`，期间 PostgreSQL 提交投影保持过期且不变。第三个空盘实例在同一 Topic 上发布槽 `129–130`，序号 `21–22`、写者代次 `4`。三段 Bank、WAL 和 Kafka 发布证据均通过离线复验。验证器记录 35 次不完整账户写入跳过，整份本地日志未报告原生回调与冻结字节冲突。首轮联验的窗口观测调用未通过工具的 RPC 方法检查，改用现有只读入口后完成全程。 [全程报告](integration/artifacts/local/parser-round103/native-fixed-independent-retry/report.json) · [无活跃写者窗口](integration/artifacts/local/parser-round103/native-fixed-independent-retry/unowned-validator-window.json) · [验证器日志](integration/artifacts/local/parser-round103/native-fixed-independent-retry/validator-internal-tail.log)
 
@@ -1037,7 +1037,7 @@ Bank 导出器将缺少原生回调的状态变化标为不完整过渡，保存
 
 从 `13e3d030` 重建正常 Go Parser 和 Router，在实际 PostgreSQL 16、Kafka 3.9.1 和同一受控 EVM 链的两个 RPC 端点上验证同时停机、两端空盘和 Kafka 日志完全过保留。旧写者退出时撤权序号为 `2`。原物理 Topic 保持一致，裁剪后的起始偏移、稳定末端和高水位均为 `8`。先启动空盘 Router，在 Parser 缺席时健康检查与私有 mTLS 副本证据入口均返回 `503`，Kafka 与 PostgreSQL 水位未推进。
 
-从启动空盘 Parser 计时，`780` 毫秒时发布 finalized 块 `280`，序号 `3`、写者代次 `2`、在线代次 `2`、应用游标 `11`。`1831` 毫秒时 Router 的 mTLS 原始回执核对出同一快照、物理 Topic UUID、游标、单池图和历史缺口 `1–99`、`101–279`。无需同伴副本或归档，两端随后在同一在线代次跟到块 `281`、序号 `4`、游标 `15`。该结果覆盖本地受控的解析状态和图交接。 [联合恢复报告](integration/artifacts/local/parser-round104/joint-cold/report.json) · [同一源码版本的二进制摘要](integration/artifacts/local/parser-round104/binaries/binaries.sha256)
+从启动空盘 Parser 计时，`780` 毫秒时发布 finalized 块 `280`，序号 `3`、写者代次 `2`、在线代次 `2`、应用游标 `11`。`1831` 毫秒时 Router 的 mTLS 原始回执核对出同一快照、物理 Topic UUID、游标、单池图和历史缺口 `1–99`、`101–279`。无需同伴副本或归档，两端随后在同一在线代次跟到块 `281`、序号 `4`、游标 `15`。该结果覆盖本地受控的解析状态和图交接。 [联合恢复报告](integration/artifacts/local/parser-round104/joint-cold/report.json) · 同一源码版本的二进制摘要（历史路径 `integration/artifacts/local/parser-round104/binaries/binaries.sha256`）
 
 Alchemy 的 Base API 文档演示对 `48157126` 的 MessagePasser 与 `48157130` 的池存储槽均返回该块状态不可用，finalized 对照返回证明窗口限制。旧窗口仍需能核对这两个历史根的获批归档。主网覆盖保持 `13/16`，Solana 同节点 Bank 和生产现场验收按封版表继续推进。 [演示入口](https://www.alchemy.com/docs/chains/base/base-api-endpoints/eth-get-proof) · [预检观察](integration/artifacts/local/parser-round104/base-proof/documented-demo-observations.json)
 
@@ -1045,23 +1045,23 @@ Alchemy 的 Base API 文档演示对 `48157126` 的 MessagePasser 与 `48157130`
 
 使用 `c92bb434` 的正常 Rust Parser、Router 和审计器，复用已固定的 Agave 4.4.1 与 Yellowstone，在受控 Solana 本地网和实际 PostgreSQL 16、Kafka 3.9.1 上通过联合空盘恢复。原写者在槽 `6`、序号 `8`、应用游标 `31` 撤权。原物理 Topic 的起始偏移、稳定末端和高水位裁剪后均为 `32`。Parser 与 Router 的新状态目录均为空。先启动 Router，在 Parser 缺席时健康检查与私有 mTLS 副本证据返回 `503`，两次 PostgreSQL 和 Kafka 观测相同。
 
-启动空盘 Parser 后，Router 首次就绪观测位于槽 `43`，耗时 `5651` 毫秒。随后取得连续原生 Bank `76–77` 的独立证据，序号为 `27–28`，Kafka 应用游标为 `107` 与 `111`。保留的 Kafka 原始 Unit、正常 Router 私有回执及 Rust 源审计结果逐项核对快照引用、原 Topic UUID、双池图和历史缺口 `7–41`、`53–73`，finalized RPC 见证核对块及父块。该结果覆盖本地受控的 Solana 解析状态及图交接。 [联合恢复报告](integration/artifacts/local/parser-round105/joint-cold-retry/report.json) · [二进制固定摘要](integration/artifacts/local/parser-round105/binaries/binaries.sha256)
+启动空盘 Parser 后，Router 首次就绪观测位于槽 `43`，耗时 `5651` 毫秒。随后取得连续原生 Bank `76–77` 的独立证据，序号为 `27–28`，Kafka 应用游标为 `107` 与 `111`。保留的 Kafka 原始 Unit、正常 Router 私有回执及 Rust 源审计结果逐项核对快照引用、原 Topic UUID、双池图和历史缺口 `7–41`、`53–73`，finalized RPC 见证核对块及父块。该结果覆盖本地受控的 Solana 解析状态及图交接。 [联合恢复报告](integration/artifacts/local/parser-round105/joint-cold-retry/report.json) · 二进制固定摘要（历史路径 `integration/artifacts/local/parser-round105/binaries/binaries.sha256`）
 
-首轮已记录热阶段的连续原生 Bank，停机与流重锚交错时未满足验收脚本的撤权断言。复验先保存完整的过期 PostgreSQL 投影，再核对可用于恢复的提交类型、引用、游标和物理边界，实际观测到撤权提交。主网覆盖仍为 `13/16`，Solana 主网同节点 Bank、Base 固定窗口证明和获批现场原件继续按封版表推进。 [首轮诊断](integration/artifacts/local/parser-round105/joint-cold.log) · [复验旧提交投影](integration/artifacts/local/parser-round105/joint-cold-retry/old-pg-physical-floor.json)
+首轮已记录热阶段的连续原生 Bank，停机与流重锚交错时未满足验收脚本的撤权断言。复验先保存完整的过期 PostgreSQL 投影，再核对可用于恢复的提交类型、引用、游标和物理边界，实际观测到撤权提交。主网覆盖仍为 `13/16`，Solana 主网同节点 Bank、Base 固定窗口证明和获批现场原件继续按封版表推进。 首轮诊断（历史路径 `integration/artifacts/local/parser-round105/joint-cold.log`） · [复验旧提交投影](integration/artifacts/local/parser-round105/joint-cold-retry/old-pg-physical-floor.json)
 
 另行从无网络构建容器导出先前固定在 `c3d5f558` 的 Linux `amd64` 发布构建，核对同一清单中的七个 ELF 可执行文件和各角色摘要。该构建的 Go 审计器与 Router 在另一个无网络容器中复验留存的 Polygon `98088501` 检查点及三条原始 Kafka Unit。Router 恢复至游标 `15`，拒绝末尾多一个字节的 Unit。原始采集使用 `8dbe393c`，本次离线复验使用 `c3d5f558`。该证据覆盖留存输入的发布构建回放。 [Linux 构建清单复核](integration/artifacts/local/parser-round105/linux-candidate-export/verification.json) · [离线回放报告](integration/artifacts/local/parser-round105/linux-checkpoint-replay-retry/report.json)
 
 ### 解析阶段集中验收第一百零六轮（2026-12-11）
 
-在断网 Linux `amd64` 容器中，用上一版固定候选 `c3d5f558` 回放 56 份留存原件。八个 EVM 窗口均通过重启回放和独立池状态核对，复验覆盖既有 13 个链与协议组合。BSC 正常 owner 原始终局回执也通过。严格验收仍缺 Solana 同节点 Bank 及范围交接、Base 旧 Slipstream 固定窗口，以及现场故障演练和同窗 SLO。此次证据采用既有主网原件，主网覆盖保持 `13/16`。 [回放报告](integration/artifacts/local/parser-round106/mainnet-replay/live/result.json) · [输入预检](integration/artifacts/local/parser-round106/mainnet-replay/live/preflight.json)
+在断网 Linux `amd64` 容器中，用上一版固定候选 `c3d5f558` 回放 56 份留存原件。八个 EVM 窗口均通过重启回放和独立池状态核对，复验覆盖既有 13 个链与协议组合。BSC 正常 owner 原始终局回执也通过。严格验收仍缺 Solana 同节点 Bank 及范围交接、Base 旧 Slipstream 固定窗口，以及现场故障演练和同窗 SLO。此次证据采用既有主网原件，主网覆盖保持 `13/16`。 回放报告（历史路径 `integration/artifacts/local/parser-round106/mainnet-replay/live/result.json`） · 输入预检（历史路径 `integration/artifacts/local/parser-round106/mainnet-replay/live/preflight.json`）
 
-同轮将干净提交 `930beaa8` 固定为新的 Linux 发布构建输入。隔离容器沿用上一版的工具链和依赖缓存，重新核对了提交、源码树和两套 Rust 工作区的锁定依赖。首次预检无法调用 `rustc`，改用固定工具链的绝对路径后，离线依赖检查通过，发布构建开始。启动时已观测到实际 Go 编译进程，候选清单仍待产出和复验。 [源码核对](integration/artifacts/local/parser-round106/linux-preflight.log) · [构建启动日志](integration/artifacts/local/parser-round106/linux-current-build-start.log)
+同轮将干净提交 `930beaa8` 固定为新的 Linux 发布构建输入。隔离容器沿用上一版的工具链和依赖缓存，重新核对了提交、源码树和两套 Rust 工作区的锁定依赖。首次预检无法调用 `rustc`，改用固定工具链的绝对路径后，离线依赖检查通过，发布构建开始。启动时已观测到实际 Go 编译进程，候选清单仍待产出和复验。 源码核对（历史路径 `integration/artifacts/local/parser-round106/linux-preflight.log`） · 构建启动日志（历史路径 `integration/artifacts/local/parser-round106/linux-current-build-start.log`）
 
 ### 解析阶段集中验收第一百零七轮（2026-12-11）
 
 使用 `c92bb434` 的固定运行工件复验 Solana 共享 Bank 卷。该提交到本轮开始时只有进度文档变更。两台正常 Parser 的 mTLS 回复通过独立核对，桥在任一副本失联时拒绝授权。热阶段还核对了槽 `6`、序号 `6` 的 Kafka 原始 Unit，范围为 `[20, 23)`。 [提交回执](integration/artifacts/local/parser-round107/shared-native-pressure-headroom/writer-checkpoint.json)
 
-压力夹具曾因测试门控暂缓回收而积压至 879 份 manifest。修正夹具 HTTP 响应并扩大目录预算后，末次清单有 1451 份原生 manifest、102 个槽位，验证器日志未报告目录预算超限或冻结字节冲突。运行中的一次观测显示，达到槽龄和提交水位条件的旧文件仍被联合引用保护。该时点的原始桥回复未留存，最终超时原因仍待复验。实际断联保留、授权后删除及删除后继续提交均未完成验收。复验先记录旧原件的 WAL 归档结果、保护引用释放与同一时点的桥水位，再进入回收对照。 [试跑输出](integration/artifacts/local/parser-round107/shared-native-pressure-headroom.log) · [末次原件清单](integration/artifacts/local/parser-round107/shared-native-pressure-headroom/last-manifest-inventory.json)
+压力夹具曾因测试门控暂缓回收而积压至 879 份 manifest。修正夹具 HTTP 响应并扩大目录预算后，末次清单有 1451 份原生 manifest、102 个槽位，验证器日志未报告目录预算超限或冻结字节冲突。运行中的一次观测显示，达到槽龄和提交水位条件的旧文件仍被联合引用保护。该时点的原始桥回复未留存，最终超时原因仍待复验。实际断联保留、授权后删除及删除后继续提交均未完成验收。复验先记录旧原件的 WAL 归档结果、保护引用释放与同一时点的桥水位，再进入回收对照。 试跑输出（历史路径 `integration/artifacts/local/parser-round107/shared-native-pressure-headroom.log`） · [末次原件清单](integration/artifacts/local/parser-round107/shared-native-pressure-headroom/last-manifest-inventory.json)
 
 两套本地 Linux 虚拟机读取了同一测试文件。其中一侧的 virtiofs 挂载为只读，打开读写锁文件时失败，跨节点互斥仍需现场验证。固定于 `930beaa8` 的隔离发布构建继续编译原生依赖。主网覆盖保持 `13/16`。 [双虚拟机预检](integration/artifacts/local/parser-round107/two-vm-lock-preflight.json)
 
@@ -1073,9 +1073,9 @@ Alchemy 的 Base API 文档演示对 `48157126` 的 MessagePasser 与 `48157130`
 
 ### 解析阶段集中验收第一百零九轮（2026-12-11）
 
-`930beaa8` 的隔离 Linux `amd64` 发布构建成功退出。七个 ELF 工件逐项核对了构建容器与导出文件的大小和 SHA-256。候选源码树、Go 与 Rust 工具链、锁文件及三个 Go 工件的内嵌提交均通过复核。发布 manifest 的 SHA-256 为 `959de98522d8c3ae64c87e83b2b820666cddb80c80472fec2274c4831abb7bea`。 [工件复核](integration/artifacts/local/parser-round109/candidate-verification.json) · [构建日志](integration/artifacts/local/parser-round109/build-v2.log)
+`930beaa8` 的隔离 Linux `amd64` 发布构建成功退出。七个 ELF 工件逐项核对了构建容器与导出文件的大小和 SHA-256。候选源码树、Go 与 Rust 工具链、锁文件及三个 Go 工件的内嵌提交均通过复核。发布 manifest 的 SHA-256 为 `959de98522d8c3ae64c87e83b2b820666cddb80c80472fec2274c4831abb7bea`。 [工件复核](integration/artifacts/local/parser-round109/candidate-verification.json) · 构建日志（历史路径 `integration/artifacts/local/parser-round109/build-v2.log`）
 
-在 `--network=none` 的 Linux 容器用该候选回放 56 份固定原件。八个 EVM 窗口的重启与独立池状态均通过，BSC 正常 owner 原始终局回执通过。严格覆盖保持 `13/16`。Solana 主网同节点 Bank 与范围交接、Base 旧固定窗口及现场证据仍待验收。 [回放报告](integration/artifacts/local/parser-round109/mainnet-replay/result.json) · [独立复核](integration/artifacts/local/parser-round109/archive-replay-verification.json)
+在 `--network=none` 的 Linux 容器用该候选回放 56 份固定原件。八个 EVM 窗口的重启与独立池状态均通过，BSC 正常 owner 原始终局回执通过。严格覆盖保持 `13/16`。Solana 主网同节点 Bank 与范围交接、Base 旧固定窗口及现场证据仍待验收。 回放报告（历史路径 `integration/artifacts/local/parser-round109/mainnet-replay/result.json`） · [独立复核](integration/artifacts/local/parser-round109/archive-replay-verification.json)
 
 ### 解析阶段集中验收第一百一十轮（2026-12-11）
 
@@ -1083,7 +1083,7 @@ Alchemy 的 Base API 文档演示对 `48157126` 的 MessagePasser 与 `48157130`
 
 分别切断桥到每个 Parser 的 mTLS 链路，两次选中的 exporter 请求均收到拒绝，槽 `3` 原件的摘要保持一致。写入副本断联时，同一请求中的备用副本返回 200。备用副本断联时，写入副本在拒绝的前后均直接返回 200，但在同一请求中返回了 503，因此该次拒绝同时存在两项条件。恢复两条链路后，在夹具短暂停送 Yellowstone 下游字节的两秒窗口内，实际 exporter 收到新鲜双侧授权并删除原件。授权响应保护的 154 份在盘原件均逐文件复核通过。恢复数据流后，同一个物理 Kafka Topic 发布了槽 `55`、序号 `89` 的新原生提交，偏移为 `[352,355)`，并与 PostgreSQL 检查点相符。 [桥的逐侧响应](integration/artifacts/local/parser-round110/live-link-mtls/bridge.log) · [后续提交](integration/artifacts/local/parser-round110/live-link-mtls/continued/writer-checkpoint.json)
 
-中间试跑分别遇到检查点推进、健康授权与 exporter 回收请求错位，以及 Python 诊断包装器递归。最终试跑采用精确检查点取证、实际 mTLS 链路断开和通过双端 mTLS 冒烟验证的旁路诊断，生产代码无改动。本地 Agave 验收沿用固定的 macOS 工件，其 XONE 源码与第 109 轮 Linux 候选之间只有进度文档差异。主网解析仍为 `13/16`，跨节点共享卷、Solana 主网同节点 Bank 与范围交接、Base 旧固定窗口和现场验收仍待完成。 [未删除样本](integration/artifacts/local/parser-round110/live-checkpoint-fenced.log) · [诊断冒烟](integration/artifacts/local/parser-round110/smoke-bridge-mtls.json) · [最终工件来源](integration/artifacts/local/parser-round110/live-link-mtls/provenance.json)
+中间试跑分别遇到检查点推进、健康授权与 exporter 回收请求错位，以及 Python 诊断包装器递归。最终试跑采用精确检查点取证、实际 mTLS 链路断开和通过双端 mTLS 冒烟验证的旁路诊断，生产代码无改动。本地 Agave 验收沿用固定的 macOS 工件，其 XONE 源码与第 109 轮 Linux 候选之间只有进度文档差异。主网解析仍为 `13/16`，跨节点共享卷、Solana 主网同节点 Bank 与范围交接、Base 旧固定窗口和现场验收仍待完成。 未删除样本（历史路径 `integration/artifacts/local/parser-round110/live-checkpoint-fenced.log`） · [诊断冒烟](integration/artifacts/local/parser-round110/smoke-bridge-mtls.json) · [最终工件来源](integration/artifacts/local/parser-round110/live-link-mtls/provenance.json)
 
 ### 解析阶段现场输入预检第一百一十一轮（2026-12-11）
 
@@ -1110,9 +1110,9 @@ Anza 已发布 Agave `v4.5.0`。两个 Solana 主网公开 RPC 返回的 gossip 
 
 ### 解析阶段第一百一十四轮（2026-12-11）
 
-上一轮启动的当前源码签名集成测试退出 `0`。Rust 1.90.0 编译测试入口，使用第 113 轮固定 Agave 4.5.0 和 Yellowstone 工件。槽 `8` 的签名、原生写入及 finalized 余额一致；断线期间槽 `18` 的签名与补回的写入一致，目标账户增加 `765,432` lamports。对槽 `17–20` 独立重算排序签名、核心与完整回执摘要，均与冻结 Bank 原件一致。重启后槽 `60` 的块哈希与父哈希也通过 finalized RPC 核对。 [当前源码验收报告](integration/artifacts/local/parser-round114/agave45-current-signed-stream.json) · [测试日志](integration/artifacts/local/parser-round113/acceptance-native-stream.log)
+上一轮启动的当前源码签名集成测试退出 `0`。Rust 1.90.0 编译测试入口，使用第 113 轮固定 Agave 4.5.0 和 Yellowstone 工件。槽 `8` 的签名、原生写入及 finalized 余额一致；断线期间槽 `18` 的签名与补回的写入一致，目标账户增加 `765,432` lamports。对槽 `17–20` 独立重算排序签名、核心与完整回执摘要，均与冻结 Bank 原件一致。重启后槽 `60` 的块哈希与父哈希也通过 finalized RPC 核对。 [当前源码验收报告](integration/artifacts/local/parser-round114/agave45-current-signed-stream.json) · 测试日志（历史路径 `integration/artifacts/local/parser-round113/acceptance-native-stream.log`）
 
-准备了独立 Linux `amd64` 构建容器，固定 Bookworm 镜像摘要并复制上一轮两个源码树，副本的补丁摘要逐一一致。源码只读绑定，构建输出写入单独目录。构建入口等待官方摘要验证的 Rust 1.99.1 组件与 Debian 依赖，随后按锁文件编译 Yellowstone 和 validator。Linux 运行验收、主网同节点 Bank、真实跨区卷和故障演练仍待取证，主网覆盖保持 `13/16`。现场共享卷试验使用同一挂载上的独立目录，避免消耗活跃 manifest 根目录的条目预算，也避免变更已有锁文件的 inode。 [Linux 构建容器](integration/artifacts/local/parser-round114/linux-scratch/container.inspect) · [构建日志](integration/artifacts/local/parser-round114/linux-scratch/build.log) · [共享卷要求](deploy/solana/README.md)
+准备了独立 Linux `amd64` 构建容器，固定 Bookworm 镜像摘要并复制上一轮两个源码树，副本的补丁摘要逐一一致。源码只读绑定，构建输出写入单独目录。构建入口等待官方摘要验证的 Rust 1.99.1 组件与 Debian 依赖，随后按锁文件编译 Yellowstone 和 validator。Linux 运行验收、主网同节点 Bank、真实跨区卷和故障演练仍待取证，主网覆盖保持 `13/16`。现场共享卷试验使用同一挂载上的独立目录，避免消耗活跃 manifest 根目录的条目预算，也避免变更已有锁文件的 inode。 Linux 构建容器（历史路径 `integration/artifacts/local/parser-round114/linux-scratch/container.inspect`） · 构建日志（历史路径 `integration/artifacts/local/parser-round114/linux-scratch/build.log`） · [共享卷要求](deploy/solana/README.md)
 
 ### 解析阶段第一百一十五轮（2026-12-11）
 
@@ -1120,17 +1120,17 @@ Anza 已发布 Agave `v4.5.0`。两个 Solana 主网公开 RPC 返回的 gossip 
 
 六项新增 Linux 单测通过，三项既有 mTLS 桥接测试单独复跑通过。独立验收在 Linux ext4 对两份测试卷各复核 12 组有向锁测试，检查原始记录中的锁持有窗口和三个参与方回读。已知两客体 VirtioFS 在临时目录丢失 setgid 时拒绝继续，并清理本次自建目录。跨卷别名在六方只读核对后拒绝，探针创建次数为零。同机伪造现场条件与错误计划摘要均被拒绝。真实跨物理节点、可用区与提供商存储身份仍需现场原件。 [独立复核](integration/artifacts/local/parser-round115/rwx-independent.wNsSGj/rwx-v2-independent.json)
 
-Linux 构建的首轮工具链解包在宿主挂载遇到 `utime` 权限错误。改用隔离容器内部文件系统后，Rust 1.99.1 安装完成，Yellowstone 的 Linux x86-64 ELF 动态库编译成功。Agave validator 编译已启动，工件配对及同进程启动仍待验证。解析主网覆盖保持 `13/16`。 [Linux 构建日志](integration/artifacts/local/parser-round114/linux-scratch/build-r115.log) · [Yellowstone 编译日志](integration/artifacts/local/parser-round114/linux-scratch/yellowstone-build-r115.log)
+Linux 构建的首轮工具链解包在宿主挂载遇到 `utime` 权限错误。改用隔离容器内部文件系统后，Rust 1.99.1 安装完成，Yellowstone 的 Linux x86-64 ELF 动态库编译成功。Agave validator 编译已启动，工件配对及同进程启动仍待验证。解析主网覆盖保持 `13/16`。 Linux 构建日志（历史路径 `integration/artifacts/local/parser-round114/linux-scratch/build-r115.log`） · Yellowstone 编译日志（历史路径 `integration/artifacts/local/parser-round114/linux-scratch/yellowstone-build-r115.log`）
 
 ### 解析阶段第一百一十六轮（2026-12-11）
 
 Solana 主备 Bank 交换卷证据已纳入严格解析封版。使用独立固定摘要的现场批准包重放两卷的原始锁事务及观测时间，绑定主网候选、Solana 来源切换、同一现场故障案例、已验证的 Parser Pod 与容器、实际 Agave 导出进程及 Yellowstone 映射、两份 RWX PVC/CSI 卷和独立提供商故障域。探针的 UID/GID 须与挂载该卷的实际工作负载一致。缺证据时严格封版保持 `INCONCLUSIVE`，报告列出缺项。普通回放和本地组件测试仍可独立执行。 [封版入口](integration/tools/acceptance/launch_parser_windows.py) · [证明包要求](integration/README.md#解析阶段统一验收)
 
-67 项受影响的 Python 测试及六项 Linux 采集器测试通过。独立验收用已固定的 Linux 候选实际执行 CLI，缺卷批准包的严格模式退出 `1`，普通模式退出 `0`。12 项验证器单测和 17 项独立变体核对覆盖导出器冒用、来源互换、同一导出进程复用、Parser sidecar 替代、UID/GID、卷身份与锁原件篡改，以及有效 NFS CSI 卷标识。通过路径使用合成批准包验证逻辑，真实现场批准包尚未交付。 [受影响单测](integration/artifacts/local/parser-round116/focused-unit.log) · [独立变体验收](integration/artifacts/local/parser-round116/rwx-seal-independent.lKM15g/v2-mutations.json) · [严格 CLI 汇总](integration/artifacts/local/parser-round116/rwx-seal-independent.lKM15g/v2-strict-no-rwx/summary.json)
+67 项受影响的 Python 测试及六项 Linux 采集器测试通过。独立验收用已固定的 Linux 候选实际执行 CLI，缺卷批准包的严格模式退出 `1`，普通模式退出 `0`。12 项验证器单测和 17 项独立变体核对覆盖导出器冒用、来源互换、同一导出进程复用、Parser sidecar 替代、UID/GID、卷身份与锁原件篡改，以及有效 NFS CSI 卷标识。通过路径使用合成批准包验证逻辑，真实现场批准包尚未交付。 受影响单测（历史路径 `integration/artifacts/local/parser-round116/focused-unit.log`） · [独立变体验收](integration/artifacts/local/parser-round116/rwx-seal-independent.lKM15g/v2-mutations.json) · [严格 CLI 汇总](integration/artifacts/local/parser-round116/rwx-seal-independent.lKM15g/v2-strict-no-rwx/summary.json)
 
-全量 Python 套件未完成。抽出的九条失败或错误在当前版本和干净基线中均复现，涉及既有协议夹具或运行依赖，其中 Curve 用例在两个环境中缺少的依赖不同。 [当前对照](integration/artifacts/local/parser-round116/broad-current-exact.log) · [基线对照](integration/artifacts/local/parser-round116/broad-baseline-exact.log)
+全量 Python 套件未完成。抽出的九条失败或错误在当前版本和干净基线中均复现，涉及既有协议夹具或运行依赖，其中 Curve 用例在两个环境中缺少的依赖不同。 当前对照（历史路径 `integration/artifacts/local/parser-round116/broad-current-exact.log`） · 基线对照（历史路径 `integration/artifacts/local/parser-round116/broad-baseline-exact.log`）
 
-第 115 轮的 Linux validator 构建持续运行。已在同一 Linux 容器核对 Yellowstone 动态库的 ELF 格式、`_create_plugin` 导出符号及动态链接库。validator 及同进程验收未完成，解析主网覆盖保持 `13/16`。 [Agave 编译日志](integration/artifacts/local/parser-round114/linux-scratch/agave-build-r115.log)
+第 115 轮的 Linux validator 构建持续运行。已在同一 Linux 容器核对 Yellowstone 动态库的 ELF 格式、`_create_plugin` 导出符号及动态链接库。validator 及同进程验收未完成，解析主网覆盖保持 `13/16`。 Agave 编译日志（历史路径 `integration/artifacts/local/parser-round114/linux-scratch/agave-build-r115.log`）
 
 ### 解析阶段第一百一十七轮（2026-12-11）
 
@@ -1138,15 +1138,15 @@ Solana 主备 Bank 交换卷证据已纳入严格解析封版。使用独立固�
 
 Linux 上采集器 10 项测试和 Solana 封版相关 28 项测试通过。独立验收在真实 Linux 进程上核对监听器、动态库映射及账户身份，复现同字节替换 inode、配置投影相同但原始字节改变、锁报告与来源角色不一致等拒绝场景，并检查输出脱敏。严格站点消费者用于单测的输入为合成证据。 [独立报告](integration/artifacts/local/parser-round117/exporter-runtime-independent-v2.json)
 
-已预检 Linux 版正常 Parser 采集与离线回放夹具。它固定已验收的 R109 Linux Parser、审计器和 Kafka 观察器，兼容当前 v2 物理提交回执并保留错误 Topic 负例。Linux validator 构建仍在编译 RocksDB，实际验收待工件产出。解析主网覆盖保持 `13/16`。 [夹具入口](integration/artifacts/local/parser-round117/r65_linux.py) · [validator 构建日志](integration/artifacts/local/parser-round114/linux-scratch/agave-build-r115.log)
+已预检 Linux 版正常 Parser 采集与离线回放夹具。它固定已验收的 R109 Linux Parser、审计器和 Kafka 观察器，兼容当前 v2 物理提交回执并保留错误 Topic 负例。Linux validator 构建仍在编译 RocksDB，实际验收待工件产出。解析主网覆盖保持 `13/16`。 [夹具入口](integration/artifacts/local/parser-round117/r65_linux.py) · validator 构建日志（历史路径 `integration/artifacts/local/parser-round114/linux-scratch/agave-build-r115.log`）
 
 ### 解析阶段集中验收第一百一十八轮（2026-12-11）
 
-Agave 4.5.0 与 Yellowstone 18 候选的 Linux `x86_64` 构建成功。两份 ELF 的动态依赖均可解析。validator 和插件的 SHA-256 分别为 `b4946933068da646b4240a56470c6d8bb2f08a49bd36c75ec597283f3782de76` 和 `abb871088589743b7fc6b2c2792b051883040c7e29707e8e6afbadb806d66e40`。构建容器的默认 seccomp 拒绝 `io_uring`，Agave 在初始化账本时退出。同一对工件改在 Linux 客体的私有网络命名空间启动，仅启用回环且无外部路由。独立复核确认同一 validator 进程映射已固定的插件并持有 Geyser 监听 socket，两个 finalized 槽 `1→2` 的原始 RPC 响应及父子哈希一致。两个槽没有交易。 [构建日志](integration/artifacts/local/parser-round114/linux-scratch/agave-build-r115.log) · [首次启动诊断](integration/artifacts/local/parser-round114/linux-scratch/r116-agave-preflight-diagnostic/retained-validator.log) · [隔离启动证据](integration/artifacts/local/parser-round114/linux-scratch/r117-agave-preflight-guest-offline/)
+Agave 4.5.0 与 Yellowstone 18 候选的 Linux `x86_64` 构建成功。两份 ELF 的动态依赖均可解析。validator 和插件的 SHA-256 分别为 `b4946933068da646b4240a56470c6d8bb2f08a49bd36c75ec597283f3782de76` 和 `abb871088589743b7fc6b2c2792b051883040c7e29707e8e6afbadb806d66e40`。构建容器的默认 seccomp 拒绝 `io_uring`，Agave 在初始化账本时退出。同一对工件改在 Linux 客体的私有网络命名空间启动，仅启用回环且无外部路由。独立复核确认同一 validator 进程映射已固定的插件并持有 Geyser 监听 socket，两个 finalized 槽 `1→2` 的原始 RPC 响应及父子哈希一致。两个槽没有交易。 构建日志（历史路径 `integration/artifacts/local/parser-round114/linux-scratch/agave-build-r115.log`） · 首次启动诊断（历史路径 `integration/artifacts/local/parser-round114/linux-scratch/r116-agave-preflight-diagnostic/retained-validator.log`） · 隔离启动证据（历史路径 `integration/artifacts/local/parser-round114/linux-scratch/r117-agave-preflight-guest-offline/`）
 
 正常 Linux Rust Parser 在真实 mTLS Kafka 和 PostgreSQL 上提交本地链 `1→2` 的 v5 原生 Bank。绑定第 109 轮发布候选，独立冷回放与现场结果一致。Go 观察器读取同一物理 Kafka Topic 的两份原始 Unit，区间为 `[0,3)` 和 `[4,7)`。Rust 审计器逐份核验，错误 Topic ID 被拒绝。该试验的 finalized RPC 与 Yellowstone 来自同一台本地 validator。 [采集与回放](integration/artifacts/local/parser-round117/r65-linux-guest-verified/capture-report.json) · [Kafka 原件及负例](integration/artifacts/local/parser-round117/r65-linux-guest-verified/retained-pair-result.json) · [原件独立复核](integration/artifacts/local/parser-round117/r65-linux-independent-check.json)
 
-在相同 Linux 工件上原样复跑第 110 轮旧 Bank 夹具，五次精确检查点均提交成功但未含交易。同次运行的 Agave `solReplayStage` 在 `BlockAborted(78)` 后于 `core/src/replay_stage.rs:600` 发生减法溢出，夹具退出 `1`，尚未进入保留、删除及续提步骤。第 110 轮的 macOS 证据仍有效。主网覆盖保持 `13/16`。Solana 同节点主网 Bank、独立 finalized 见证及范围交接、Base 旧固定窗口、跨节点共享卷与多故障域仍需对应原件。 [旧 Bank 试跑结果](integration/artifacts/local/parser-round117/linux-old-bank.run.log) · [Agave 原始诊断](integration/artifacts/local/parser-round117/linux-old-bank/native-validator.tail.log)
+在相同 Linux 工件上原样复跑第 110 轮旧 Bank 夹具，五次精确检查点均提交成功但未含交易。同次运行的 Agave `solReplayStage` 在 `BlockAborted(78)` 后于 `core/src/replay_stage.rs:600` 发生减法溢出，夹具退出 `1`，尚未进入保留、删除及续提步骤。第 110 轮的 macOS 证据仍有效。主网覆盖保持 `13/16`。Solana 同节点主网 Bank、独立 finalized 见证及范围交接、Base 旧固定窗口、跨节点共享卷与多故障域仍需对应原件。 旧 Bank 试跑结果（历史路径 `integration/artifacts/local/parser-round117/linux-old-bank.run.log`） · [Agave 原始诊断](integration/artifacts/local/parser-round117/linux-old-bank/native-validator.tail.log)
 
 ### 解析阶段第一百一十九轮（2026-12-11）
 
@@ -1156,15 +1156,15 @@ Agave 4.5.0 固定补丁把 `ReplayLoopTiming` 改为单调时钟。首次立即
 
 旧 Bank 夹具在两副本就绪后增加有界的本地签名交易注入。先按签名状态锁定槽位，再捕获该槽位的实际写入副本检查点。后续以 finalized RPC 核对签名、原生账户写入、父子哈希及三个有序摘要。R113 的带签名原件通过交叉核对，错误槽位、父块和摘要均被拒绝。原第 110 轮归档、断联、删除和继续提交判据继续适用。 [验收适配器](integration/artifacts/local/parser-round119/r110_linux_signed.py)
 
-修正后的 Linux validator 使用同一隔离工具链离线构建，通过已固定的预编译 RocksDB 静态库重新链接，显式链接系统 C++ 运行库。ELF 和动态依赖通过核对，validator SHA-256 为 `97624ad608ce3e8802aabf8d5dd38082fe3c2b1b1a21bcf1a776894528f22bdc`，Yellowstone 工件摘要与第 118 轮相同。以这对工件重新运行正常 Linux Parser，原生槽 `4→5` 的 mTLS Kafka 采集、离线 WAL 回放和两份原始 Unit 核验均通过，错误物理 Topic 继续被拒绝。 [构建日志](integration/artifacts/local/parser-round114/linux-scratch/agave-build-r119-v3.log) · [采集与回放](integration/artifacts/local/parser-round117/r65-linux-clock-v3/capture-report.json) · [Kafka 正负例](integration/artifacts/local/parser-round117/r65-linux-clock-v3/retained-pair-result.json)
+修正后的 Linux validator 使用同一隔离工具链离线构建，通过已固定的预编译 RocksDB 静态库重新链接，显式链接系统 C++ 运行库。ELF 和动态依赖通过核对，validator SHA-256 为 `97624ad608ce3e8802aabf8d5dd38082fe3c2b1b1a21bcf1a776894528f22bdc`，Yellowstone 工件摘要与第 118 轮相同。以这对工件重新运行正常 Linux Parser，原生槽 `4→5` 的 mTLS Kafka 采集、离线 WAL 回放和两份原始 Unit 核验均通过，错误物理 Topic 继续被拒绝。 构建日志（历史路径 `integration/artifacts/local/parser-round114/linux-scratch/agave-build-r119-v3.log`） · [采集与回放](integration/artifacts/local/parser-round117/r65-linux-clock-v3/capture-report.json) · [Kafka 正负例](integration/artifacts/local/parser-round117/r65-linux-clock-v3/retained-pair-result.json)
 
-旧 Bank 联验取得八个本地空投签名。独立复查 118 次状态查询，第八笔交易在槽 `208` 确认。确认时原 writer A 已丢失写入租约，B 已验证接管锚点，固定从 A 读取的夹具未取得对应的精确提交。最终清单保有该槽的 WAL 暂存 Bank，联验在归档和断联步骤前退出。同次试跑再次记录墙钟回退，Gossip 线程稍后在另一处墙钟减法发生溢出。 [旧 Bank 运行日志](integration/artifacts/local/parser-round119/linux-old-bank-signed.run.log) · [签名确认原件](integration/artifacts/local/parser-round119/linux-old-bank-signed/signed-old-bank-rpc/127-getSignatureStatuses.json) · [Agave 诊断](integration/artifacts/local/parser-round119/linux-old-bank-signed/native-validator.tail.log)
+旧 Bank 联验取得八个本地空投签名。独立复查 118 次状态查询，第八笔交易在槽 `208` 确认。确认时原 writer A 已丢失写入租约，B 已验证接管锚点，固定从 A 读取的夹具未取得对应的精确提交。最终清单保有该槽的 WAL 暂存 Bank，联验在归档和断联步骤前退出。同次试跑再次记录墙钟回退，Gossip 线程稍后在另一处墙钟减法发生溢出。 旧 Bank 运行日志（历史路径 `integration/artifacts/local/parser-round119/linux-old-bank-signed.run.log`） · [签名确认原件](integration/artifacts/local/parser-round119/linux-old-bank-signed/signed-old-bank-rpc/127-getSignatureStatuses.json) · [Agave 诊断](integration/artifacts/local/parser-round119/linux-old-bank-signed/native-validator.tail.log)
 
 ### 解析阶段第一百二十轮（2026-12-12）
 
 分阶段 Linux 联验先由 A 捕获带签名的旧 Bank，再启动 B，并在归档和故障测试前验证两副本身份。槽 `21` 的原生写入与 finalized 交易一致，目标账户增加 `1,234,567` lamports。物理 Kafka 分区 0 的偏移为 `[88,91)`。封闭 WAL 核验 50 帧，记录 49 个后续 Bank ID，双侧联合授权水位达到槽 `244`。 [签名原件](integration/artifacts/local/parser-round120/linux-old-bank-phased/signed-old-bank.json) · [提交检查点](integration/artifacts/local/parser-round120/linux-old-bank-phased/old/writer-checkpoint.json) · [WAL 审计](integration/artifacts/local/parser-round120/linux-old-bank-phased/sealed-wal-audit.json)
 
-切断备用侧时，导出器收到拒绝，旧原件逐字节保留。同一次请求中 B 的连接断开，A 返回 HTTP 503，该拒绝有两个同时发生的条件。链路恢复后 30 秒内未取得新的联合授权，期间 A 转入备用，B 通过接管锚点验证。夹具在备用侧恢复检查超时，未进入另一侧断联、删除和续提。Linux 复验仍需按实际写入角色取证。主网覆盖保持 `13/16`。 [断联留存](integration/artifacts/local/parser-round120/linux-old-bank-phased/standby-outage-retained.json) · [桥逐侧记录](integration/artifacts/local/parser-round120/linux-old-bank-phased/bridge.log) · [运行日志](integration/artifacts/local/parser-round120/linux-old-bank-phased.run.log)
+切断备用侧时，导出器收到拒绝，旧原件逐字节保留。同一次请求中 B 的连接断开，A 返回 HTTP 503，该拒绝有两个同时发生的条件。链路恢复后 30 秒内未取得新的联合授权，期间 A 转入备用，B 通过接管锚点验证。夹具在备用侧恢复检查超时，未进入另一侧断联、删除和续提。Linux 复验仍需按实际写入角色取证。主网覆盖保持 `13/16`。 [断联留存](integration/artifacts/local/parser-round120/linux-old-bank-phased/standby-outage-retained.json) · [桥逐侧记录](integration/artifacts/local/parser-round120/linux-old-bank-phased/bridge.log) · 运行日志（历史路径 `integration/artifacts/local/parser-round120/linux-old-bank-phased.run.log`）
 
 ### 解析阶段第一百二十一轮（2026-12-12）
 
@@ -1174,21 +1174,21 @@ Linux 旧 Bank 夹具按实际 mTLS 水位识别写入副本和备用副本，�
 
 ### 解析阶段第一百二十二轮（2026-12-12）
 
-Agave 4.5.0 的 Gossip 主循环改用单调时钟计算联系信息跟踪、保存、推送和轮次休眠间隔。保留首次刷新及后续严格大于阈值的判断。更新上游源码与补丁摘要，固定源码安装预检、实际应用、三项计时测试和独立审查通过。Linux 离线构建成功，validator SHA-256 为 `e6c69c2263141910f42abe7d1c933cb88e979523c4a1ddb232f502ffcdb6f0a7`。 [源码固定记录](chain-parser-rust/crates/bank-source/agave-4.5.0/source-pin.json) · [Linux 构建](integration/artifacts/local/parser-round114/linux-scratch/agave-build-r122.log)
+Agave 4.5.0 的 Gossip 主循环改用单调时钟计算联系信息跟踪、保存、推送和轮次休眠间隔。保留首次刷新及后续严格大于阈值的判断。更新上游源码与补丁摘要，固定源码安装预检、实际应用、三项计时测试和独立审查通过。Linux 离线构建成功，validator SHA-256 为 `e6c69c2263141910f42abe7d1c933cb88e979523c4a1ddb232f502ffcdb6f0a7`。 [源码固定记录](chain-parser-rust/crates/bank-source/agave-4.5.0/source-pin.json) · Linux 构建（历史路径 `integration/artifacts/local/parser-round114/linux-scratch/agave-build-r122.log`）
 
 联验诊断器独立对每份可读响应执行生产桥的完整校验，再按同次请求核对实例、角色、来源及写入代次。首侧断联时，真实留存的存活侧响应通过，错误链、实例、保护引用和代次等输入均被拒绝。首轮实跑采样记录十次墙钟回退，未复现 Gossip 溢出。候选提交在捕获前推进，检查点观察器拒绝过期提交，最终等待超时。 [诊断器](integration/artifacts/local/parser-round122/observe_validated.py) · [首轮捕获](integration/artifacts/local/parser-round122/linux-old-bank-validated/old-checkpoint-attempt-001/retry.json)
 
-同一构建的第二次试跑在槽 `16` 取得签名 Bank、Kafka 序号 `17`、偏移 `[64,67)` 及 50 帧封闭 WAL。独立逐次核对备用侧断联时的请求 `001` 和写入侧断联时的请求 `000`，两次均由另一侧在同请求内返回有效 200，拒绝删除且原件与归档摘要一致。两次恢复均重新取得双侧授权。最后一次授权水位为槽 `88`，终态盘点中旧原件已消失，209 份受保护原件摘要一致。写入最终联合证据时共享目录返回权限错误，删除时序和续提证据不完整。 [双侧断联证据](integration/artifacts/local/parser-round122/linux-old-bank-validated-b/) · [中断位置](integration/artifacts/local/parser-round122/linux-old-bank-validated-b.run.log)
+同一构建的第二次试跑在槽 `16` 取得签名 Bank、Kafka 序号 `17`、偏移 `[64,67)` 及 50 帧封闭 WAL。独立逐次核对备用侧断联时的请求 `001` 和写入侧断联时的请求 `000`，两次均由另一侧在同请求内返回有效 200，拒绝删除且原件与归档摘要一致。两次恢复均重新取得双侧授权。最后一次授权水位为槽 `88`，终态盘点中旧原件已消失，209 份受保护原件摘要一致。写入最终联合证据时共享目录返回权限错误，删除时序和续提证据不完整。 [双侧断联证据](integration/artifacts/local/parser-round122/linux-old-bank-validated-b/) · 中断位置（历史路径 `integration/artifacts/local/parser-round122/linux-old-bank-validated-b.run.log`）
 
-后续将临时证书和验收输出改为 Linux 客体本地磁盘。槽 `17` 的试跑获准删除时，授权内的 8 个保护哈希与删除前盘点没有交集，未通过受保护文件保留检查。另一组试跑在故障注入阶段等待存活侧有效水位超时。 [授权原文](integration/artifacts/local/parser-round122/linux-old-bank-validated-d/healthy-exporter-014.response) · [存活侧检查](integration/artifacts/local/parser-round122/linux-old-bank-validated-e.run.log)
+后续将临时证书和验收输出改为 Linux 客体本地磁盘。槽 `17` 的试跑获准删除时，授权内的 8 个保护哈希与删除前盘点没有交集，未通过受保护文件保留检查。另一组试跑在故障注入阶段等待存活侧有效水位超时。 [授权原文](integration/artifacts/local/parser-round122/linux-old-bank-validated-d/healthy-exporter-014.response) · 存活侧检查（历史路径 `integration/artifacts/local/parser-round122/linux-old-bank-validated-e.run.log`）
 
-第三组客体磁盘试跑完成两次断联保留和恢复，释放旧文件锁前的一秒联合授权检查超时。下一轮仅在锁仍持有时重试新鲜授权，实际释放后继续按原条件核验物理删除、受保护文件和后继提交。解析主网覆盖保持 `13/16`。 [释放前拒绝记录](integration/artifacts/local/parser-round122/linux-old-bank-validated-f.run.log)
+第三组客体磁盘试跑完成两次断联保留和恢复，释放旧文件锁前的一秒联合授权检查超时。下一轮仅在锁仍持有时重试新鲜授权，实际释放后继续按原条件核验物理删除、受保护文件和后继提交。解析主网覆盖保持 `13/16`。 释放前拒绝记录（历史路径 `integration/artifacts/local/parser-round122/linux-old-bank-validated-f.run.log`）
 
 ### 解析阶段第一百二十三轮（2026-12-12）
 
 在旧 Bank 锁仍持有时，夹具最多尝试五次新鲜联合授权，每次下行暂停上限两秒，仅接受第一秒内完成、且与删除前盘点中其他受保护原件有交集的授权。两次之间恢复转发至少两秒。释放后禁止重试。独立审查和八个离线场景通过。 [验收夹具](integration/artifacts/local/parser-round123/r110_linux_drains.py)
 
-首次联验锁定槽 `17`。备用侧断联前写入代次为 18，断联期间 74 份请求中唯一可验证的写入响应已是代次 42，跨代样本被拒绝。第二次联验遇到响应时间顺序校验失败，同一时间段客体墙钟回退约 95 毫秒。 [首次结果](integration/artifacts/local/parser-round123/linux-old-bank-drains.run.log) · [第二次时钟记录](integration/artifacts/local/parser-round123/linux-old-bank-drains-b/guest-clock-observations.json)
+首次联验锁定槽 `17`。备用侧断联前写入代次为 18，断联期间 74 份请求中唯一可验证的写入响应已是代次 42，跨代样本被拒绝。第二次联验遇到响应时间顺序校验失败，同一时间段客体墙钟回退约 95 毫秒。 首次结果（历史路径 `integration/artifacts/local/parser-round123/linux-old-bank-drains.run.log`） · [第二次时钟记录](integration/artifacts/local/parser-round123/linux-old-bank-drains-b/guest-clock-observations.json)
 
 第三次 Linux 联验通过，报告 SHA-256 为 `d9cfed7166a97a172f0cb779b03e695b87a4d6085d8735122bd111f5b6aefdef`。签名 Bank 槽 `11` 由 A 提交，序号 `12`，Kafka 区间 `[44,47)`。封闭 WAL 归档及两次断联后的原件摘要均为 `ad117f640ae8d08578db25e3bda639e45e4108b1cd0ca57f1886280e6396ccd2`。记录 49 个更新的 Bank 后，写入角色已转至 B。依次切断备用侧 A 和写入侧 B，两次拒绝均在同一次请求内核对了存活侧，写入代次为 22。 [签名交易](integration/artifacts/local/parser-round123/linux-old-bank-drains-c/signed-old-bank.json) · [完整报告](integration/artifacts/local/parser-round123/linux-old-bank-drains-c/report.json)
 
@@ -1198,9 +1198,9 @@ Agave 4.5.0 的 Gossip 主循环改用单调时钟计算联系信息跟踪、保
 
 第 109 轮 Linux 候选首次运行本地故障验收时已生成 Router 消费记录，但 PostgreSQL 在宿主机留下仅容器数据库用户可读的 `pgdata`，普通用户清理失败。Docker 夹具改用随容器删除的匿名卷，保留原生 PostgreSQL 的目录管理方式。独立审查及三项定向测试通过。 [首次运行日志](integration/artifacts/local/parser-round124/linux-fault-seal/supplemental-01-live-local-parser-faults/verify.log)
 
-同一候选重跑六项受控故障检查全部通过，接管耗时 9725 毫秒。两个 Router 的 Kafka 分区 0 游标依次为 11、19、23、31、43，旧主恢复时保持 23，冷重启保持 31。撤权和分叉期间受影响范围均返回 503。独立验收核对了 19 条响应、三个进程的二进制摘要、临时运行目录和 Docker 卷清单。该次仅运行故障项，严格检查 `live_local_faults=true`。 [故障报告](integration/artifacts/local/parser-round124/linux-fault-fixed/supplemental-01-live-local-parser-faults/fault-report.json) · [Router 原件](integration/artifacts/local/xone-reorg-xi08nbco/router-consumption.json)
+同一候选重跑六项受控故障检查全部通过，接管耗时 9725 毫秒。两个 Router 的 Kafka 分区 0 游标依次为 11、19、23、31、43，旧主恢复时保持 23，冷重启保持 31。撤权和分叉期间受影响范围均返回 503。独立验收核对了 19 条响应、三个进程的二进制摘要、临时运行目录和 Docker 卷清单。该次仅运行故障项，严格检查 `live_local_faults=true`。 [故障报告](integration/artifacts/local/parser-round124/linux-fault-fixed/supplemental-01-live-local-parser-faults/fault-report.json) · Router 原件（历史路径 `integration/artifacts/local/xone-reorg-xi08nbco/router-consumption.json`）
 
-随后以同一候选清单 `959de98522d8c3ae64c87e83b2b820666cddb80c80472fec2274c4831abb7bea` 和 56 份固定输入统一复验。八个 EVM 窗口、BSC 已提交 owner 样本和本地故障检查均通过，接管耗时 9549 毫秒。主网回放覆盖 `13/16`。本次未执行 `rust-source-evidence`，候选执行记录不全。Solana 三协议同节点主网 Bank、独立见证与范围交接、Base 旧固定窗口仍缺原件，跨节点共享卷、多故障域及八链同窗仍待现场验收。严格命令退出 1，结论为 `INCONCLUSIVE`，继续停留在解析阶段。汇总 SHA-256 为 `e942bbc3a4cb29846b2c523c227e209b8052961e3f1397fdc40c055438c3b5c5`。 [统一验收汇总](integration/artifacts/local/parser-round124/stage1-mainnet/summary.json)
+随后以同一候选清单 `959de98522d8c3ae64c87e83b2b820666cddb80c80472fec2274c4831abb7bea` 和 56 份固定输入统一复验。八个 EVM 窗口、BSC 已提交 owner 样本和本地故障检查均通过，接管耗时 9549 毫秒。主网回放覆盖 `13/16`。本次未执行 `rust-source-evidence`，候选执行记录不全。Solana 三协议同节点主网 Bank、独立见证与范围交接、Base 旧固定窗口仍缺原件，跨节点共享卷、多故障域及八链同窗仍待现场验收。严格命令退出 1，结论为 `INCONCLUSIVE`，继续停留在解析阶段。汇总 SHA-256 为 `e942bbc3a4cb29846b2c523c227e209b8052961e3f1397fdc40c055438c3b5c5`。 统一验收汇总（历史路径 `integration/artifacts/local/parser-round124/stage1-mainnet/summary.json`）
 
 ### 解析阶段第一百二十五轮（2026-12-12）
 
@@ -1228,7 +1228,7 @@ Solana 严格回放此前只按交接后的池范围匹配双 Bank 记录。用�
 
 Go 的配置、服务和 EVM 包通过回归，独立审查发现的配置大小写别名已修复并复验。两套 Rust 配置对照 Go 新导出的旧配置及三个链级上限，公开摘要和经济配置摘要一致。同步此前缺失的 Kafka 完全过期游标校验公共实现，三服务契约检查通过。隔离 PostgreSQL 和 Kafka 补验七项 Rust 写入恢复场景，涵盖游标过期、缺口跨重启、接管、旧代撤权和慢副本。
 
-真实 Kafka 与独立 Router 联验首次在恢复旧检查点时返回 `NO_QUOTE_CAPABLE_SCOPE`。旧夹具把仅供归档的 CPMM 版本用于报价。改用当前已准入的 Raydium CPMM 测试账户，逐槽重新解码金库余额和时钟，保持生产准入规则不变。复验从槽 100、序号 3 的检查点恢复到槽 102、序号 5、分区 0 游标 15。独立 Router 的报价引用与目标一致，ExactIn 输入 1000、输出 1782。使用本地受控数据，报价级别为 `INDICATIVE`。 [恢复与报价记录](integration/artifacts/local/parser-round128/independent-router.json) · [写入恢复记录](integration/artifacts/local/parser-round128/writer-recovery.log)
+真实 Kafka 与独立 Router 联验首次在恢复旧检查点时返回 `NO_QUOTE_CAPABLE_SCOPE`。旧夹具把仅供归档的 CPMM 版本用于报价。改用当前已准入的 Raydium CPMM 测试账户，逐槽重新解码金库余额和时钟，保持生产准入规则不变。复验从槽 100、序号 3 的检查点恢复到槽 102、序号 5、分区 0 游标 15。独立 Router 的报价引用与目标一致，ExactIn 输入 1000、输出 1782。使用本地受控数据，报价级别为 `INDICATIVE`。 [恢复与报价记录](integration/artifacts/local/parser-round128/independent-router.json) · 写入恢复记录（历史路径 `integration/artifacts/local/parser-round128/writer-recovery.log`）
 
 Router 报价库补齐仿真繁忙测试所需的签名估值输入，独立复验 ExactIn 和 ExactOut 均保留原金额并拒绝缓存降级结果。默认并发下 5 个 `cache_gc` 用例报 `QUOTE_EXPIRED`，原因尚未确定。双线程全库重跑 126 项通过、7 项忽略，其中 4 项恢复相关用例另行联验通过，其余 3 项本轮未执行。
 
@@ -1252,17 +1252,17 @@ Raydium CPMM 标准 SPL 池按净储备、交易费和输入侧或输出侧 crea
 
 [固定回放入口](dex-router/crates/quote-api/tests/launch_grid.rs) 与[严格矩阵](integration/tools/acceptance/quote_window_coverage.py) 已接入。主网固定快照单池方向覆盖 **52/64**。七条 EVM 链的 14 个池各跑 4 个方向与模式组合，Ethereum 两池属于同一协议族，按 13 个组合计。56 条报价中 14 条正向 ExactIn 与归档原合约输出相差零原子单位，其余 42 条仅验证当前 Router。Solana 本地槽 296 三协议另过 12 个单池格和 4 条双跳路径，原始请求中仅 1 条有同槽旧报价可对照。主网严格检查按预期失败，缺 Solana 主网 12 格，留待现场统一补验。
 
-Rust 15 组回归 227 项通过、9 项默认忽略，其中两项固定回放已单独运行通过。Python 13 项通过。独立复验拒绝跨代、HTTP 失败、错币和重复方向。调试构建使用 16 MiB 线程栈，资金与准备回归加载本地 solders 0.29.0。[复跑方法](integration/README.md#固定快照报价回放) · [本地矩阵](integration/artifacts/local/quote-round131.fyNb8t/matrix.json)
+Rust 15 组回归 227 项通过、9 项默认忽略，其中两项固定回放已单独运行通过。Python 13 项通过。独立复验拒绝跨代、HTTP 失败、错币和重复方向。调试构建使用 16 MiB 线程栈，资金与准备回归加载本地 solders 0.29.0。[复跑方法](integration/README.md#固定快照报价回放) · 本地矩阵（历史路径 `integration/artifacts/local/quote-round131.fyNb8t/matrix.json`）
 
 后续优先补 EVM 反向和 ExactOut 原合约金额对照、Solana 本地原程序对照，再核对多跳及共享池的净费用排序与预算。方向覆盖与金额一致性分别记录。
 
 ### 最佳兑换量第三轮（2026-12-12）
 
-七条 EVM 链在固定快照上重新生成 56 条 HTTP 报价。14 个池各验证双向 ExactIn、ExactOut，原合约对照从 14 条补至 56 条，输入和输出差值均为零原子单位。按链与协议族去重覆盖 **52/64** 格。Solana 主网 12 格留待现场统一补验。[复跑方法](integration/README.md#evm-原合约金额对照) · [本地逐条差值](integration/artifacts/local/quote-round132.TFjMe2/final.json)
+七条 EVM 链在固定快照上重新生成 56 条 HTTP 报价。14 个池各验证双向 ExactIn、ExactOut，原合约对照从 14 条补至 56 条，输入和输出差值均为零原子单位。按链与协议族去重覆盖 **52/64** 格。Solana 主网 12 格留待现场统一补验。[复跑方法](integration/README.md#evm-原合约金额对照) · 本地逐条差值（历史路径 `integration/artifacts/local/quote-round132.TFjMe2/final.json`）
 
 V2 20 条核对可成交金额和相邻原子单位拒绝，V3 32 条核对交换返回值与回调账本，均使用模拟标准代币。Slipstream 补入归档的费率上下文并按原始调用来源执行。V3 有 14 条缺反向累计手续费槽，用原合约 getter 确认非定价槽后按零初始化并逐条记录。LFJ 4 条核对归档合约报价函数。以上只验证固定输入的池内金额，未重新验证完整状态树或真实转账。
 
-独立复跑 56 条全部通过。V2 五池和 V3 全部 32 条篡改反例、LFJ 一单位差异、重复证据均被拒绝。Python 17 项及跨服务契约检查通过。静态复审未发现阻断。[独立报告](integration/artifacts/local/accept132.6gx9I6/p.json)
+独立复跑 56 条全部通过。V2 五池和 V3 全部 32 条篡改反例、LFJ 一单位差异、重复证据均被拒绝。Python 17 项及跨服务契约检查通过。静态复审未发现阻断。独立报告（历史路径 `integration/artifacts/local/accept132.6gx9I6/p.json`）
 
 下一步对照 Solana 本地三协议的 12 个单池格与 4 条双跳路径。槽 296 的程序账户为占位数据，须将原协议数学结果与完整 SBF 回放分开报告。多跳共享池、费用净额排序和预算继续按设计核对。
 
@@ -1270,7 +1270,7 @@ V2 20 条核对可成交金额和相邻原子单位拒绝，V3 32 条核对交�
 
 重新构建 Raydium CPMM、Raydium CLMM 和 Orca Whirlpools 的原生参考程序，在本地槽 296 的重启快照重新生成 16 条 Router HTTP 报价。双向 ExactIn 与 ExactOut 各 6 条单池、2 条双跳。20 跳直接调用协议对应模式的原生函数，逐跳金额差值全为零，模拟金库变化与输入输出一致。双跳覆盖 CPMM 与 Orca 的两个方向。此快照的程序账户为占位数据，没有执行 SBF、CPI 或真实代币转账。主网仍为 52/64 格。
 
-独立验收复算 16 条并拒绝快照和方向篡改。新增回归覆盖代际、重复请求、输入上限、剩余预算、双跳中间量和单池输出六项篡改。Python 另有 17 项及跨服务契约检查通过。[复跑方法](integration/README.md#solana-本地-bank-原协议金额对照) · [逐跳对照](integration/artifacts/local/quote-round133.FAWSd9/final.json) · [独立报告](integration/artifacts/local/accept133.xnr6kA/report.json)
+独立验收复算 16 条并拒绝快照和方向篡改。新增回归覆盖代际、重复请求、输入上限、剩余预算、双跳中间量和单池输出六项篡改。Python 另有 17 项及跨服务契约检查通过。[复跑方法](integration/README.md#solana-本地-bank-原协议金额对照) · 逐跳对照（历史路径 `integration/artifacts/local/quote-round133.FAWSd9/final.json`） · 独立报告（历史路径 `integration/artifacts/local/accept133.xnr6kA/report.json`）
 
 后续按第 13、24 节核对共享池拆单与多跳、实际费用净额排序、预算截断及质量披露。主网和故障域现场验收集中后补。
 
@@ -1280,7 +1280,7 @@ ExactIn 和 ExactOut 在网格预算不足且启用细化时，按每条路线�
 
 [共享前缀整数穷举](dex-router/crates/optimizer/tests/shared_fee_oracle.rs) 在总量 17 的两条多跳路线上对两种模式各验证 34 个有序方案，逐跳更新共享储备。零费用时拆单胜出，每跳费用为 3 时单路胜出。6 次评估时核对已见最优和截断披露。[费用不可用的 HTTP 回归](dex-router/crates/quote-api/tests/cost_fallback.rs) 独立穷举 903 输入的 409,060 种分配，毛输出最优为 692，高于六份网格的 690。ExactOut 原合约 39 个网格方案中 38 个可行，另对 1 个网格外候选逐跳复算所需输入，按净成本共同排名。
 
-统一回归 20 组 286 项通过、9 项默认忽略。复审补齐反序重试的网格外额度检查，总量 100、三份网格在 7 次上限内保留 6 个网格候选和 1 次被拒的网格外回放。修复后复验优化器 96 项，跨包和固定回放 55 项，涉及重复用例，分别统计。独立复审和验收通过，跨服务契约检查通过。重新生成的 [EVM 56 条](integration/artifacts/local/quote-round134.qD30lS/evm_parity.json) 和 [Solana 本地 16 条](integration/artifacts/local/quote-round134.qD30lS/local_parity.json) 金额对照全部一致。下一步按第 24 节核对报价到兑换计划的绑定和预算披露，保留现场验收缺口。
+统一回归 20 组 286 项通过、9 项默认忽略。复审补齐反序重试的网格外额度检查，总量 100、三份网格在 7 次上限内保留 6 个网格候选和 1 次被拒的网格外回放。修复后复验优化器 96 项，跨包和固定回放 55 项，涉及重复用例，分别统计。独立复审和验收通过，跨服务契约检查通过。重新生成的 EVM 56 条（历史路径 `integration/artifacts/local/quote-round134.qD30lS/evm_parity.json`） 和 Solana 本地 16 条（历史路径 `integration/artifacts/local/quote-round134.qD30lS/local_parity.json`） 金额对照全部一致。下一步按第 24 节核对报价到兑换计划的绑定和预算披露，保留现场验收缺口。
 
 ### 最佳兑换量第六轮（2026-12-12）
 
@@ -1288,7 +1288,7 @@ ExactIn 和 ExactOut 在网格预算不足且启用细化时，按每条路线�
 
 通用计划补齐经济策略、路径身份和 ExactOut 逐跳单位校验。V2 绑定拒绝已到期计划，普通准备入口核对缓存报价、快照、计划、限额、有效期和活动策略，禁止将共享胜者的有序对照方案当作选中交易。搜索策略更新为 `quote-search-policy/186`，记录各阶段预留比例、同量反序和费用预算规则，共享模板细化超时汇入总截断标记。
 
-31 组统一回归初跑 338 项通过，7 项失败，18 项默认忽略。修正测试中的不完整池状态、旧网格预期和提前拒绝的反例后，受影响组全部通过，独立复跑 54 项通过。额外运行 9 项本地 V2 交易回放、2 项 OP 费用比较和 2 项固定回放，均通过。另 5 项为进程探针及依赖外部服务或导出的检查点场景，本轮未运行。跨服务契约检查通过。[定向回归](integration/artifacts/local/quote-round135.F19TXm/repair.log) · [策略验收](integration/artifacts/local/quote-round135.F19TXm/policy.log) · [V2 执行](integration/artifacts/local/quote-round135.F19TXm/orderedTestsRun.log) · [OP 费用](integration/artifacts/local/quote-round135.F19TXm/optests.log)
+31 组统一回归初跑 338 项通过，7 项失败，18 项默认忽略。修正测试中的不完整池状态、旧网格预期和提前拒绝的反例后，受影响组全部通过，独立复跑 54 项通过。额外运行 9 项本地 V2 交易回放、2 项 OP 费用比较和 2 项固定回放，均通过。另 5 项为进程探针及依赖外部服务或导出的检查点场景，本轮未运行。跨服务契约检查通过。定向回归（历史路径 `integration/artifacts/local/quote-round135.F19TXm/repair.log`） · 策略验收（历史路径 `integration/artifacts/local/quote-round135.F19TXm/policy.log`） · V2 执行（历史路径 `integration/artifacts/local/quote-round135.F19TXm/orderedTestsRun.log`） · OP 费用（历史路径 `integration/artifacts/local/quote-round135.F19TXm/optests.log`）
 
 固定 EVM 56 条和 Solana 本地 16 条金额对照仍全部一致。主网覆盖维持 52/64。后续继续核对剩余协议的计划与执行验证覆盖，现场主网及独立故障域另验。未广播真实交易。
 
@@ -1298,7 +1298,7 @@ Base Aerodrome V2 与 OP Velodrome V2 波动池支持带调用者和收款人的
 
 原始 EVM 归档 56 条金额均通过离线 VM 对照，46 条生成计划。严格计划回放仍有 10 条 ExactOut 返回 NO_ROUTE。Base 和 OP 的 4 条缺双侧余额，Ethereum 和 BSC 的 6 条缺 V2 swap 状态。单独复原 Base 和 OP 同块代币余额后，派生快照 8 条双向报价均生成计划，金额和路径与原归档一致。未替换解析原件，主网金额覆盖仍为 52/64。本地 Solana Bank 的 16 份计划、20 跳通过原生数学对照。
 
-统一回归 24 组共 296 项通过，14 项默认忽略。其中 7 项归档检查另跑，6 项通过，严格计划检查保留上述 10 条缺口。其余 7 项进程、费用和远端检查点用例本轮未跑。跨服务契约和 4 项 Python 网格测试通过。独审后固定双侧余额证据全文摘要，单数位篡改被拒绝。修正 Bank 验收脚本对预算和滑点上限的区分后，计划与估算分别拒绝 15、7 项篡改。[统一回归](integration/artifacts/local/quote-round136.J2Ce8B/suite.log) · [严格计划](integration/artifacts/local/quote-round136.J2Ce8B/afixed_evm_plan_grid.json) · [派生计划](integration/artifacts/local/quote-round136.J2Ce8B/bfixed_volatile_plan_grid.json) · [Bank 对照](integration/artifacts/local/quote-round136.J2Ce8B/bankfinal.log)
+统一回归 24 组共 296 项通过，14 项默认忽略。其中 7 项归档检查另跑，6 项通过，严格计划检查保留上述 10 条缺口。其余 7 项进程、费用和远端检查点用例本轮未跑。跨服务契约和 4 项 Python 网格测试通过。独审后固定双侧余额证据全文摘要，单数位篡改被拒绝。修正 Bank 验收脚本对预算和滑点上限的区分后，计划与估算分别拒绝 15、7 项篡改。统一回归（历史路径 `integration/artifacts/local/quote-round136.J2Ce8B/suite.log`） · 严格计划（历史路径 `integration/artifacts/local/quote-round136.J2Ce8B/afixed_evm_plan_grid.json`） · 派生计划（历史路径 `integration/artifacts/local/quote-round136.J2Ce8B/bfixed_volatile_plan_grid.json`） · Bank 对照（历史路径 `integration/artifacts/local/quote-round136.J2Ce8B/bankfinal.log`）
 
 后续核对 Ethereum 和 BSC 的完整 V2 状态及计划。现场验收统一后补，本轮未签名或广播。
 
@@ -1306,11 +1306,11 @@ Base Aerodrome V2 与 OP Velodrome V2 波动池支持带调用者和收款人的
 
 按第 13、15、24 节补齐 Ethereum 两个 Uniswap V2 池和 BSC Pancake V2 单池计划。Go 原生 BSC 解析新增可选 `pancake_v2_swap_state`，要求已启用 `pancake_v2_state_proof`，默认关闭。固定工厂、运行代码、注册关系和费用，读取同块双侧余额、锁、储备时间和累计价格。Rust 报价按 25/10000 及原路由取整规则推进完整池状态。带地址 ExactOut 只允许完整 BSC 单池。仅储备池仍只能给出无地址 ExactOut 估算。搜索策略升至 188，能力模型升至 41。
 
-原始 14 池仍为 46 份计划、10 条带地址 ExactOut 拒绝。9 池沿用原快照，5 池另用同块证据补齐，合计生成 56 份带地址计划，逐条绑定请求、快照、金额和计划摘要，输入输出与离线 VM 对照均相差零原子单位。拒绝 5 项篡改。另用 Go 原合约历史回放核对 Rust 的完整成交后池状态。派生结果不替代原始解析记录。主网固定金额覆盖仍为 52/64 格。Solana 本地 16 份计划、20 跳通过原生对照，能力模型 40 与 41 不能混用。[复跑方法](integration/README.md#补齐同块状态后的-evm-计划对照) · [计划对照](integration/artifacts/local/quote-round137.hAeQI7/vm_b.log) · [成交后状态](integration/artifacts/local/quote-round137.hAeQI7/afterstate.log)
+原始 14 池仍为 46 份计划、10 条带地址 ExactOut 拒绝。9 池沿用原快照，5 池另用同块证据补齐，合计生成 56 份带地址计划，逐条绑定请求、快照、金额和计划摘要，输入输出与离线 VM 对照均相差零原子单位。拒绝 5 项篡改。另用 Go 原合约历史回放核对 Rust 的完整成交后池状态。派生结果不替代原始解析记录。主网固定金额覆盖仍为 52/64 格。Solana 本地 16 份计划、20 跳通过原生对照，能力模型 40 与 41 不能混用。[复跑方法](integration/README.md#补齐同块状态后的-evm-计划对照) · 计划对照（历史路径 `integration/artifacts/local/quote-round137.hAeQI7/vm_b.log`） · 成交后状态（历史路径 `integration/artifacts/local/quote-round137.hAeQI7/afterstate.log`）
 
-独立复审发现并修复 Go 和 Rust 地址别名、完整回执覆盖下的累计价格和无 Sync 状态校验差异。允许代币余额独立变化。重编后 Rust 37 组共 333 项通过，18 项默认忽略。另跑 11 项，10 项通过，原始严格计划检查按预期报告 10 条拒绝。余下 7 项进程、费用和远端检查点用例本轮未运行。三服务契约与 Python 网格测试通过。[Rust 回归](integration/artifacts/local/quote-round137.hAeQI7/rustfinal.log) · [Go 定向回归](integration/artifacts/local/quote-round137.hAeQI7/gofinal.log) · [原始严格检查](integration/artifacts/local/quote-round137.hAeQI7/bfixed_evm_plan_grid.json)
+独立复审发现并修复 Go 和 Rust 地址别名、完整回执覆盖下的累计价格和无 Sync 状态校验差异。允许代币余额独立变化。重编后 Rust 37 组共 333 项通过，18 项默认忽略。另跑 11 项，10 项通过，原始严格计划检查按预期报告 10 条拒绝。余下 7 项进程、费用和远端检查点用例本轮未运行。三服务契约与 Python 网格测试通过。Rust 回归（历史路径 `integration/artifacts/local/quote-round137.hAeQI7/rustfinal.log`） · Go 定向回归（历史路径 `integration/artifacts/local/quote-round137.hAeQI7/gofinal.log`） · 原始严格检查（历史路径 `integration/artifacts/local/quote-round137.hAeQI7/bfixed_evm_plan_grid.json`）
 
-补跑整数拆单、V2 数学及候选搜索 27 项全部通过。Go 全库首轮服务包触及 10 分钟上限，其他包通过或无测试。修正后受影响的 6 包定向回归通过。最终服务包按名称分四组重跑，历史回放用例触发内部超时，原时间限制下单独复跑通过。汇总 270 个顶层用例，261 通过、9 跳过。[拆单与候选](integration/artifacts/local/quote-round137.hAeQI7/oracle137.log) · [服务包分组](integration/artifacts/local/quote-round137.hAeQI7/service137.log) · [历史回放复验](integration/artifacts/local/quote-round137.hAeQI7/historyretry.log)
+补跑整数拆单、V2 数学及候选搜索 27 项全部通过。Go 全库首轮服务包触及 10 分钟上限，其他包通过或无测试。修正后受影响的 6 包定向回归通过。最终服务包按名称分四组重跑，历史回放用例触发内部超时，原时间限制下单独复跑通过。汇总 270 个顶层用例，261 通过、9 跳过。拆单与候选（历史路径 `integration/artifacts/local/quote-round137.hAeQI7/oracle137.log`） · 服务包分组（历史路径 `integration/artifacts/local/quote-round137.hAeQI7/service137.log`） · 历史回放复验（历史路径 `integration/artifacts/local/quote-round137.hAeQI7/historyretry.log`）
 
 下一步用高度 26511767 的两个 Ethereum 池对照双向双跳报价、逐腿状态及输入限额，并继续核对共享拆单和小图穷举。现场主网和故障域统一后补。未签名或广播。
 
@@ -1320,9 +1320,9 @@ Base Aerodrome V2 与 OP Velodrome V2 波动池支持带调用者和收款人的
 
 独立穷举 700 个候选。四等分网格在 61 单位共享后缀例中 ExactIn 输出从 37 改善为 38，ExactOut 输入从 119 降到 118。共享前缀例分别从 59 到 60、64 到 62。121 次评估标记截断，122 次完成。53 单位完整池 HTTP 两例也与穷举一致，输出 101、输入 52。
 
-在高度 26511767 合成同块双池快照，验证 DAI 与 USDC 经 WETH 双向双跳的 4 份计划。原池代码配合标准代币模型串联成交，逐腿核对 8 跳、8 个相邻原子拒绝、两个少一单位输入上限及 13 项篡改。独审后补齐独立结算重建及摘要验证。[复跑方法](integration/README.md#ethereum-同块双跳对照) · [离线 VM](integration/artifacts/local/quote-round138.sziGmZ/multihop-vm.json)
+在高度 26511767 合成同块双池快照，验证 DAI 与 USDC 经 WETH 双向双跳的 4 份计划。原池代码配合标准代币模型串联成交，逐腿核对 8 跳、8 个相邻原子拒绝、两个少一单位输入上限及 13 项篡改。独审后补齐独立结算重建及摘要验证。[复跑方法](integration/README.md#ethereum-同块双跳对照) · 离线 VM（历史路径 `integration/artifacts/local/quote-round138.sziGmZ/multihop-vm.json`）
 
-修正策略字段引发的宏展开上限及验证脚本读取未序列化字段的问题。统一 Rust 24 组共 319 项通过，18 项默认忽略。另跑 11 项归档检查，10 项通过，原始严格计划仍缺 10 条，与能力报告逐条吻合。其余 7 项进程、费用和远端检查点用例未跑。补齐状态后的 EVM 56 份计划和本地 Bank 16 份计划金额复验通过，主网金额覆盖仍为 52/64。三服务契约及 4 项 Python 网格测试通过。[统一回归](integration/artifacts/local/quote-round138.sziGmZ/rr138.log) · [EVM](integration/artifacts/local/quote-round138.sziGmZ/revm138.log) · [Bank](integration/artifacts/local/quote-round138.sziGmZ/rbank138.log)
+修正策略字段引发的宏展开上限及验证脚本读取未序列化字段的问题。统一 Rust 24 组共 319 项通过，18 项默认忽略。另跑 11 项归档检查，10 项通过，原始严格计划仍缺 10 条，与能力报告逐条吻合。其余 7 项进程、费用和远端检查点用例未跑。补齐状态后的 EVM 56 份计划和本地 Bank 16 份计划金额复验通过，主网金额覆盖仍为 52/64。三服务契约及 4 项 Python 网格测试通过。统一回归（历史路径 `integration/artifacts/local/quote-round138.sziGmZ/rr138.log`） · EVM（历史路径 `integration/artifacts/local/quote-round138.sziGmZ/revm138.log`） · Bank（历史路径 `integration/artifacts/local/quote-round138.sziGmZ/rbank138.log`）
 
 下一步继续核对共享池多路径下的净费用排序、候选预算与质量披露。现场验收后补，未签名或广播。
 
@@ -1330,9 +1330,9 @@ Base Aerodrome V2 与 OP Velodrome V2 波动池支持带调用者和收款人的
 
 策略 190 将共享池整数补扫扩展到多条候选。网格完成后，在剩余时间和评估预算内枚举合法拆分及执行顺序，跳过网格与已尝试方案。按可拆路径数、仅限首笔的路径数、金额和拆单上限预估规模，最多 4096 个有序方案。两条可拆路径仍有 128 原子单位上限。超过规模时继续使用已有网格与局部优化。接口披露这些条件，`offGridPending` 只统计已排队且未评估的方案，不代表所有未搜索组合。
 
-独立验收穷举 3474 个方案，核对四组优化器与两组 HTTP 样例。三路径 HTTP 两例各有 39 个网格点、819 个整数方案。相对四等分网格，ExactIn 最多收到 32 而网格为 30，ExactOut 最少付出 13 而网格为 14。限 100 次评估时网格已完成，整体搜索仍标记截断。带路径激活费的四组最优路径数分别从 3、3、2、2 降至 1、2、1、1。另在本地 OP 费用回放核对执行费和 rollup 费对路径排名的影响。[独立穷举](dex-router/crates/optimizer/tests/shared_multi_oracle.rs) · [HTTP 预算](dex-router/crates/quote-api/tests/search_policy.rs) · [OP 对照](integration/artifacts/local/quote-round139.IJgpzb/nop139.log)
+独立验收穷举 3474 个方案，核对四组优化器与两组 HTTP 样例。三路径 HTTP 两例各有 39 个网格点、819 个整数方案。相对四等分网格，ExactIn 最多收到 32 而网格为 30，ExactOut 最少付出 13 而网格为 14。限 100 次评估时网格已完成，整体搜索仍标记截断。带路径激活费的四组最优路径数分别从 3、3、2、2 降至 1、2、1、1。另在本地 OP 费用回放核对执行费和 rollup 费对路径排名的影响。[独立穷举](dex-router/crates/optimizer/tests/shared_multi_oracle.rs) · [HTTP 预算](dex-router/crates/quote-api/tests/search_policy.rs) · OP 对照（历史路径 `integration/artifacts/local/quote-round139.IJgpzb/nop139.log`）
 
-独立审查与验收通过。Rust 25 组 323 项通过，18 项默认忽略。另跑 11 项归档检查和 2 项 OP 费用检查，12 项通过，严格原始计划仍有 10 条缺状态的预期拒绝，逐条匹配能力报告。5 项进程探针及远端检查点本轮未跑。EVM 56 份补齐状态的计划、Ethereum 双跳 4 份计划、本地 Bank 16 份计划均通过复验。三服务契约与 4 项 Python 网格测试通过。[统一回归](integration/artifacts/local/quote-round139.IJgpzb/nsuite139.log) · [EVM](integration/artifacts/local/quote-round139.IJgpzb/nevm138.log) · [双跳](integration/artifacts/local/quote-round139.IJgpzb/nvm139.log) · [Bank](integration/artifacts/local/quote-round139.IJgpzb/nbank138.log)
+独立审查与验收通过。Rust 25 组 323 项通过，18 项默认忽略。另跑 11 项归档检查和 2 项 OP 费用检查，12 项通过，严格原始计划仍有 10 条缺状态的预期拒绝，逐条匹配能力报告。5 项进程探针及远端检查点本轮未跑。EVM 56 份补齐状态的计划、Ethereum 双跳 4 份计划、本地 Bank 16 份计划均通过复验。三服务契约与 4 项 Python 网格测试通过。统一回归（历史路径 `integration/artifacts/local/quote-round139.IJgpzb/nsuite139.log`） · EVM（历史路径 `integration/artifacts/local/quote-round139.IJgpzb/nevm138.log`） · 双跳（历史路径 `integration/artifacts/local/quote-round139.IJgpzb/nvm139.log`） · Bank（历史路径 `integration/artifacts/local/quote-round139.IJgpzb/nbank138.log`）
 
 上述小图对照不保证大额请求全局最优。下一步继续核对实际代币精度下的大额共享路径分配、费用与搜索预算。主网固定金额覆盖仍为 52/64，现场统一后补，未广播交易。
 
@@ -1340,9 +1340,9 @@ Base Aerodrome V2 与 OP Velodrome V2 波动池支持带调用者和收款人的
 
 策略 191 为大额 ExactIn 共享尾段、ExactOut 共享首段的路径增加拆单候选。超过 128 原子单位及网格份数时，取独立分支的储备曲线，用全宽整数二分寻找边际收益或成本相等的位置。最多计算 4 对路径，每对取相邻整数并尝试两种执行顺序。候选沿用原有预算，逐腿更新共享池并计费。等边际解只用于提案，不能据此声称整单全局最优。[搜索](dex-router/crates/optimizer/src/search.rs) · [策略](dex-router/crates/quote-api/src/state_policy.rs)
 
-相同 16 次评估、指定量 97 × 10¹⁸ + 17、两条分支流动性比 3∶4 的 18 位样例，ExactIn 毛输出从 78092013645791805468 升至 78094527376142375617，ExactOut 所需输入从 127725729502815842259 降至 127716892710477385918。6 位和 18 位计价的四例均命中独立可行值，按费用选择顺序并披露截断。另两例 HTTP 使用 1∶2 分支，独立按乘积不变量核对结果。[对照用例](dex-router/crates/optimizer/tests/shared_large_oracle.rs) · [旧版与新版同预算实测](integration/artifacts/local/quote-round140.ISFsKe/rmeasure140.log) · [HTTP](dex-router/crates/quote-api/tests/search_policy.rs)
+相同 16 次评估、指定量 97 × 10¹⁸ + 17、两条分支流动性比 3∶4 的 18 位样例，ExactIn 毛输出从 78092013645791805468 升至 78094527376142375617，ExactOut 所需输入从 127725729502815842259 降至 127716892710477385918。6 位和 18 位计价的四例均命中独立可行值，按费用选择顺序并披露截断。另两例 HTTP 使用 1∶2 分支，独立按乘积不变量核对结果。[对照用例](dex-router/crates/optimizer/tests/shared_large_oracle.rs) · 旧版与新版同预算实测（历史路径 `integration/artifacts/local/quote-round140.ISFsKe/rmeasure140.log`） · [HTTP](dex-router/crates/quote-api/tests/search_policy.rs)
 
-独立审查与验收通过。Rust 37 组 351 项通过，18 项默认忽略，5 项进程探针与远端检查点未跑。另跑 11 项归档及 2 项 OP 费用检查，12 项通过，严格原始计划检查仍因 10 项缺状态而失败，46 份成功和 10 条 NO_ROUTE 与能力报告相符。补齐状态的 EVM 56 份计划、Ethereum 双跳 4 份计划、本地 Bank 16 份报价 20 跳、三服务契约和 4 项 Python 回归通过。[统一回归](integration/artifacts/local/quote-round140.ISFsKe/rsuite140.log) · [EVM](integration/artifacts/local/quote-round140.ISFsKe/revm138.log) · [双跳](integration/artifacts/local/quote-round140.ISFsKe/rvm138.log) · [Bank](integration/artifacts/local/quote-round140.ISFsKe/rbank138.log)
+独立审查与验收通过。Rust 37 组 351 项通过，18 项默认忽略，5 项进程探针与远端检查点未跑。另跑 11 项归档及 2 项 OP 费用检查，12 项通过，严格原始计划检查仍因 10 项缺状态而失败，46 份成功和 10 条 NO_ROUTE 与能力报告相符。补齐状态的 EVM 56 份计划、Ethereum 双跳 4 份计划、本地 Bank 16 份报价 20 跳、三服务契约和 4 项 Python 回归通过。统一回归（历史路径 `integration/artifacts/local/quote-round140.ISFsKe/rsuite140.log`） · EVM（历史路径 `integration/artifacts/local/quote-round140.ISFsKe/revm138.log`） · 双跳（历史路径 `integration/artifacts/local/quote-round140.ISFsKe/rvm138.log`） · Bank（历史路径 `integration/artifacts/local/quote-round140.ISFsKe/rbank138.log`）
 
 审查提示密集冲突图中筛选路径对的工作量可能高于等边际计算本身，后续需核对高重叠候选下的时间预算和报价质量。主网固定金额覆盖仍为 52/64，现场验收统一后补，未广播交易。
 
@@ -1350,11 +1350,11 @@ Base Aerodrome V2 与 OP Velodrome V2 波动池支持带调用者和收款人的
 
 高重叠路径按共享端点分组，组内累计 8 条后建立物理池与边深度索引，每 64 条用一个位集。分叉后复用物理池的路径对提前排除，保留原来的候选顺序、独立性复核、4 对上限及整单计费。原有策略 191 的候选范围和预算不变。[实现](dex-router/crates/optimizer/src/search.rs) · [密集图与跨字边界](dex-router/crates/optimizer/src/search/dense_tests.rs)
 
-对照 60d0d99f，在同机、相同编译参数下交替运行新旧筛选各 8 次。256 条路径、双向全冲突及末条可用四组，筛选耗时中位数从 190.5–321.9 毫秒降至 1.8–2.3 毫秒。全冲突的截止检查从 32896 降至 284 次，末条可用从 32712 降至 354 次，仍按原顺序给出 4 对。旧版在相同候选核对后超出新工作量阈值。耗时仅覆盖筛选函数，受本机并行任务影响，不能推算 HTTP 延迟。[同机记录](integration/artifacts/local/quote-round141.Ah2pLt/stiming141.log)
+对照 60d0d99f，在同机、相同编译参数下交替运行新旧筛选各 8 次。256 条路径、双向全冲突及末条可用四组，筛选耗时中位数从 190.5–321.9 毫秒降至 1.8–2.3 毫秒。全冲突的截止检查从 32896 降至 284 次，末条可用从 32712 降至 354 次，仍按原顺序给出 4 对。旧版在相同候选核对后超出新工作量阈值。耗时仅覆盖筛选函数，受本机并行任务影响，不能推算 HTTP 延迟。同机记录（历史路径 `integration/artifacts/local/quote-round141.Ah2pLt/stiming141.log`）
 
-独立差分覆盖 2–16 跳、双向 2611200 对，715375 对可配候选及顺序一致。补测跨 64 位边界的 7 个有效位置通过。另以 32 条冲突路径和末尾独立分支核对两种方向的 3 跳报价，64 次评估预算内通过连续储备、净额和截断核对。[报价账本](dex-router/crates/optimizer/tests/shared_large_oracle.rs) · [跨字复验](integration/artifacts/local/quote-round141.Ah2pLt/snew141.log)
+独立差分覆盖 2–16 跳、双向 2611200 对，715375 对可配候选及顺序一致。补测跨 64 位边界的 7 个有效位置通过。另以 32 条冲突路径和末尾独立分支核对两种方向的 3 跳报价，64 次评估预算内通过连续储备、净额和截断核对。[报价账本](dex-router/crates/optimizer/tests/shared_large_oracle.rs) · 跨字复验（历史路径 `integration/artifacts/local/quote-round141.Ah2pLt/snew141.log`）
 
-独立审查与验收通过。Rust 37 组 353 项通过，18 项默认忽略，补充跨字边界后定向复验 2 项通过，5 项进程探针与远端检查点未跑。另跑 11 项归档与 2 项 OP 费用检查，12 项通过，严格原始计划仍为 46 份成功、10 条缺状态拒绝，逐条核对一致。EVM 补齐状态 56 份计划、Ethereum 双跳 4 份、本地 Bank 16 份 20 跳、三服务契约与 4 项 Python 回归通过。[统一回归](integration/artifacts/local/quote-round141.Ah2pLt/ssuite141.log) · [EVM](integration/artifacts/local/quote-round141.Ah2pLt/sevm138.log) · [双跳](integration/artifacts/local/quote-round141.Ah2pLt/svm138.log) · [Bank](integration/artifacts/local/quote-round141.Ah2pLt/sbank138.log)
+独立审查与验收通过。Rust 37 组 353 项通过，18 项默认忽略，补充跨字边界后定向复验 2 项通过，5 项进程探针与远端检查点未跑。另跑 11 项归档与 2 项 OP 费用检查，12 项通过，严格原始计划仍为 46 份成功、10 条缺状态拒绝，逐条核对一致。EVM 补齐状态 56 份计划、Ethereum 双跳 4 份、本地 Bank 16 份 20 跳、三服务契约与 4 项 Python 回归通过。统一回归（历史路径 `integration/artifacts/local/quote-round141.Ah2pLt/ssuite141.log`） · EVM（历史路径 `integration/artifacts/local/quote-round141.Ah2pLt/sevm138.log`） · 双跳（历史路径 `integration/artifacts/local/quote-round141.Ah2pLt/svm138.log`） · Bank（历史路径 `integration/artifacts/local/quote-round141.Ah2pLt/sbank138.log`）
 
 下一步核对 ExactIn 共享首段与 ExactOut 共享尾段的大额分配，处理共享池对分支可分金额的影响。主网覆盖仍为 52/64，现场验收统一后补，未广播交易。
 
@@ -1362,31 +1362,31 @@ Base Aerodrome V2 与 OP Velodrome V2 波动池支持带调用者和收款人的
 
 策略 192 补充大额 ExactIn 共享首段和 ExactOut 共享尾段。按共享储备曲线估算分支点的中间量，按边际收益或成本分配，再对每个执行顺序分别反算首笔。第二笔取用户指定量的精确余数。每个候选仍按整数逐跳更新共享池并计费。原方向优先，两类共用 4 对路径上限，每对至多 4 个提案。混合回归验证原方向取 3 对后另一方向只能取 1 对。[实现](dex-router/crates/optimizer/src/search.rs) · [预算](dex-router/crates/optimizer/src/search/dense_tests.rs) · [HTTP](dex-router/crates/quote-api/tests/search_policy.rs)
 
-同一组指定量 97 × 10¹⁸ + 17、16 次评估、3∶4 分支的 18 位样例，ExactIn 毛输出由 78070782531207343198 提升至 78102458098788998680，ExactOut 输入由 127766734772026396426 降至 127738056570431031397。首轮反向拆单在分数交点将第二分支的份额向上取整，多付 2 个原子单位。已分别对两个方向的首笔向下取整并测试邻点，取消原测试的 3 原子容差。6 位和 18 位的四个样例均命中独立账本的可行值，核对逐跳、执行顺序、费用净额和截断。该可行值不构成全局最优证明。[独立账本](dex-router/crates/optimizer/tests/shared_mapped_oracle.rs) · [旧版](integration/artifacts/local/quote-round142.DVQEpG/tbase142.log) · [修复前](integration/artifacts/local/quote-round142.DVQEpG/tcand142.log) · [修复后](integration/artifacts/local/quote-round142.DVQEpG/tcand142fin.log)
+同一组指定量 97 × 10¹⁸ + 17、16 次评估、3∶4 分支的 18 位样例，ExactIn 毛输出由 78070782531207343198 提升至 78102458098788998680，ExactOut 输入由 127766734772026396426 降至 127738056570431031397。首轮反向拆单在分数交点将第二分支的份额向上取整，多付 2 个原子单位。已分别对两个方向的首笔向下取整并测试邻点，取消原测试的 3 原子容差。6 位和 18 位的四个样例均命中独立账本的可行值，核对逐跳、执行顺序、费用净额和截断。该可行值不构成全局最优证明。[独立账本](dex-router/crates/optimizer/tests/shared_mapped_oracle.rs) · 旧版（历史路径 `integration/artifacts/local/quote-round142.DVQEpG/tbase142.log`） · 修复前（历史路径 `integration/artifacts/local/quote-round142.DVQEpG/tcand142.log`） · 修复后（历史路径 `integration/artifacts/local/quote-round142.DVQEpG/tcand142fin.log`）
 
-独立审查与验收通过。Rust 38 组 359 项通过，18 项默认忽略，5 项进程探针与远端检查点未跑。另跑 11 项归档和 2 项 OP 费用检查，12 项通过。严格原始计划仍为 46 份成功、10 条缺状态拒绝，逐条与能力报告一致。EVM 补齐状态 56 份计划、Ethereum 双跳 4 份、本地 Bank 16 份 20 跳、三服务契约和 4 项 Python 回归通过。[统一回归](integration/artifacts/local/quote-round142.DVQEpG/tsuite142.log) · [EVM](integration/artifacts/local/quote-round142.DVQEpG/tevm138.log) · [双跳](integration/artifacts/local/quote-round142.DVQEpG/tvm138.log) · [Bank](integration/artifacts/local/quote-round142.DVQEpG/tbank138.log)
+独立审查与验收通过。Rust 38 组 359 项通过，18 项默认忽略，5 项进程探针与远端检查点未跑。另跑 11 项归档和 2 项 OP 费用检查，12 项通过。严格原始计划仍为 46 份成功、10 条缺状态拒绝，逐条与能力报告一致。EVM 补齐状态 56 份计划、Ethereum 双跳 4 份、本地 Bank 16 份 20 跳、三服务契约和 4 项 Python 回归通过。统一回归（历史路径 `integration/artifacts/local/quote-round142.DVQEpG/tsuite142.log`） · EVM（历史路径 `integration/artifacts/local/quote-round142.DVQEpG/tevm138.log`） · 双跳（历史路径 `integration/artifacts/local/quote-round142.DVQEpG/tvm138.log`） · Bank（历史路径 `integration/artifacts/local/quote-round142.DVQEpG/tbank138.log`）
 
 下一步按 WP13、WP14 核对大额拆单从报价、计划绑定到独立合约回放的一致性。主网覆盖仍为 52/64，现场验收统一后补，未广播交易。
 
 ### 最佳兑换量第十四轮（2026-12-12）
 
-新增 [大额有序拆单合约回放](integration/README.md#大额有序拆单合约回放)。在同一本地 Ganache 初始状态，双向分别指定卖出或买入 1000 个 18 位标准代币。HTTP FAST 每组用满 16 次分配评估，缓存计划经 `ordered_v2::bind` 生成交易，原样执行到 OrderedV2Split、原版 Router02 和 V2 池。独立复算交易数据、计划哈希、池序、限额、收款人和期限。4 笔交易共 8 条路径、20 次换池，逐次事件、共享储备和账户收支与整数账本一致。收紧限额一原子、过期、授权少一原子的 12 笔交易全部回滚，另拒绝 48 项篡改。[报价导出](dex-router/crates/quote-api/tests/launch_grid/ordered.rs) · [独立账本](integration/tools/acceptance/ordered_large_grid.cjs) · [合约证据](integration/artifacts/local/quote-round143-final.uzjlS2/ordered.json)
+新增 [大额有序拆单合约回放](integration/README.md#大额有序拆单合约回放)。在同一本地 Ganache 初始状态，双向分别指定卖出或买入 1000 个 18 位标准代币。HTTP FAST 每组用满 16 次分配评估，缓存计划经 `ordered_v2::bind` 生成交易，原样执行到 OrderedV2Split、原版 Router02 和 V2 池。独立复算交易数据、计划哈希、池序、限额、收款人和期限。4 笔交易共 8 条路径、20 次换池，逐次事件、共享储备和账户收支与整数账本一致。收紧限额一原子、过期、授权少一原子的 12 笔交易全部回滚，另拒绝 48 项篡改。[报价导出](dex-router/crates/quote-api/tests/launch_grid/ordered.rs) · [独立账本](integration/tools/acceptance/ordered_large_grid.cjs) · 合约证据（历史路径 `integration/artifacts/local/quote-round143-final.uzjlS2/ordered.json`）
 
 与同状态下两个单路及六个有序四等分方案中的最佳结果相比，正反方向 ExactIn 分别多收 1258925188749135266、726405679803065313 原子，ExactOut 分别少付 1595546919521058662、2826913089685721097 原子。Gas 单独记录，不推断扣费后全局最优或主网成交。
 
-初审发现测试入口在加载配置后才覆盖链和拆单参数，计划承诺了原配置的经济策略摘要。现已统一在加载前设置参数，旧归档回放也已修正。重新生成 EVM 56 份、Ethereum 双跳 4 份、本地 Bank 16 份和有序拆单 4 份计划，全部 80 份独立复算策略摘要通过。[摘要复核](integration/artifacts/local/quote-round143-final.uzjlS2/vaudit143.log) · [复跑报告](integration/artifacts/local/quote-round143-final.uzjlS2/docordered.json)
+初审发现测试入口在加载配置后才覆盖链和拆单参数，计划承诺了原配置的经济策略摘要。现已统一在加载前设置参数，旧归档回放也已修正。重新生成 EVM 56 份、Ethereum 双跳 4 份、本地 Bank 16 份和有序拆单 4 份计划，全部 80 份独立复算策略摘要通过。摘要复核（历史路径 `integration/artifacts/local/quote-round143-final.uzjlS2/vaudit143.log`） · 复跑报告（历史路径 `integration/artifacts/local/quote-round143-final.uzjlS2/docordered.json`）
 
-独立复审和验收通过。Rust 38 组 359 项通过，19 项默认忽略。另跑 12 项回放和 2 项 OP 费用检查，13 项通过，严格原始计划仍为 46 份成功、10 条缺状态拒绝，逐条与能力报告一致。5 项进程探针及远端检查点未跑。旧版有序拆单固定语料、三服务契约和 4 项 Python 回归通过。[统一回归](integration/artifacts/local/quote-round143-final.uzjlS2/vsuite143.log) · [EVM](integration/artifacts/local/quote-round143-final.uzjlS2/vevm138.log) · [Bank](integration/artifacts/local/quote-round143-final.uzjlS2/vbank138.log)
+独立复审和验收通过。Rust 38 组 359 项通过，19 项默认忽略。另跑 12 项回放和 2 项 OP 费用检查，13 项通过，严格原始计划仍为 46 份成功、10 条缺状态拒绝，逐条与能力报告一致。5 项进程探针及远端检查点未跑。旧版有序拆单固定语料、三服务契约和 4 项 Python 回归通过。统一回归（历史路径 `integration/artifacts/local/quote-round143-final.uzjlS2/vsuite143.log`） · EVM（历史路径 `integration/artifacts/local/quote-round143-final.uzjlS2/vevm138.log`） · Bank（历史路径 `integration/artifacts/local/quote-round143-final.uzjlS2/vbank138.log`）
 
 下一步按 WP13、WP14 和 WP16 核对同状态下单路与拆单的实际执行费用、净额排序与质量披露。主网覆盖仍为 52/64，现场验收后补，未向公共网络广播。
 
 ### 最佳兑换量第十五轮（2026-12-12）
 
-[同快照计费回放](integration/README.md#同快照执行费用与净额对照) 用本地执行收据给实际优化器的候选回调计费。四组双向 ExactIn / ExactOut 各有低估值、高估值、无估值三种场景。每组 16 次完整评估，均披露截断。192 次候选评估对应 64 笔不同交易。复用收据要求交易相同，反向校验禁止不同交易共用哈希。独立复算有序池状态、交易输入输出、实际 Gas、单路基线及净额，132 项篡改全部拒绝。[Rust 回调](dex-router/crates/quote-api/tests/launch_grid/ordered_fees.rs) · [独立核对](integration/tools/acceptance/ordered_fee_grid.cjs) · [回放报告](integration/artifacts/local/quote-round144.czq4Hs/final-fees.json)
+[同快照计费回放](integration/README.md#同快照执行费用与净额对照) 用本地执行收据给实际优化器的候选回调计费。四组双向 ExactIn / ExactOut 各有低估值、高估值、无估值三种场景。每组 16 次完整评估，均披露截断。192 次候选评估对应 64 笔不同交易。复用收据要求交易相同，反向校验禁止不同交易共用哈希。独立复算有序池状态、交易输入输出、实际 Gas、单路基线及净额，132 项篡改全部拒绝。[Rust 回调](dex-router/crates/quote-api/tests/launch_grid/ordered_fees.rs) · [独立核对](integration/tools/acceptance/ordered_fee_grid.cjs) · 回放报告（历史路径 `integration/artifacts/local/quote-round144.czq4Hs/final-fees.json`）
 
 兑换交易固定 1 gwei，已预授权。每 wei 折 1 个计价币原子单位时，四组均选拆单，较最佳单路多收或少付约 22.69–49.14 个计价币。折 1000000 个原子单位时均选单路。缺少估值时保留原币费用，按原始收付选择，净额为空。两档折算仅用于制造可复验的排名变化，未接入行情或修改生产 HTTP 策略。
 
-独立复审与验收通过。Rust 38 组 359 项通过，20 项默认忽略。另跑 13 项回放和 2 项 OP 费用检查，14 项通过。严格原始计划仍为 46 份成功、10 条缺状态拒绝，逐条核对一致。5 项进程探针及远端检查点未跑。EVM 补齐状态 56 份计划、Ethereum 双跳 4 份、本地 Bank 16 份 20 跳及有序拆单 4 份 20 跳复验通过，80 份策略哈希全部吻合。三服务契约、4 项 Python 回归和原有拆单固定语料通过。[统一回归](integration/artifacts/local/quote-round144.czq4Hs/wsuite143.log) · [策略核对](integration/artifacts/local/quote-round144.czq4Hs/waudit143.log)
+独立复审与验收通过。Rust 38 组 359 项通过，20 项默认忽略。另跑 13 项回放和 2 项 OP 费用检查，14 项通过。严格原始计划仍为 46 份成功、10 条缺状态拒绝，逐条核对一致。5 项进程探针及远端检查点未跑。EVM 补齐状态 56 份计划、Ethereum 双跳 4 份、本地 Bank 16 份 20 跳及有序拆单 4 份 20 跳复验通过，80 份策略哈希全部吻合。三服务契约、4 项 Python 回归和原有拆单固定语料通过。统一回归（历史路径 `integration/artifacts/local/quote-round144.czq4Hs/wsuite143.log`） · 策略核对（历史路径 `integration/artifacts/local/quote-round144.czq4Hs/waudit143.log`）
 
 下一步推进 WP09 的报价视图增量共享与旧版本内存预算，核对慢请求、连续更新、重组及跨链隔离。主网固定金额覆盖仍为 52/64，现场验收统一后补，未向公共网络广播。
 
@@ -1394,7 +1394,7 @@ Base Aerodrome V2 与 OP Velodrome V2 波动池支持带调用者和收款人的
 
 WP09 增加[报价视图预算](dex-router/README.md#报价视图预算)。报价和缓存按发布版本计数，池集合和图按共享引用去重。连续发布 H+1、H+2 或重组时，仍有慢请求持有的旧版本继续计费，撤销后无法继续用于报价。超限先清过期或已撤销缓存，无法腾出名额时返回 503。等待刷新和重试前释放旧引用。[副本实现](dex-router/crates/state-replica/src/retention.rs) · [并发及重组用例](dex-router/crates/state-replica/tests/view_budget.rs)
 
-独立审查与验收通过，工作区全目标检查通过。[首批回归](integration/artifacts/local/quote-round145.fRudpF/xsuite145.log) 48 组 420 项通过，首次构建遗漏最后加入的等待刷新测试。[重新构建后复跑报价库](integration/artifacts/local/quote-round145.fRudpF/ylib145.log) 132 项通过，替换原 131 项后合计 421 项通过，20 项默认忽略。另跑 15 项，14 项通过，严格原始计划仍为 46 份成功、10 条缺状态拒绝，逐条与能力清单一致。5 项进程探针及远端检查点未跑。补齐状态的 EVM 56 份、Ethereum 双跳 4 份、本地 Bank 16 份及有序拆单 4 份回放通过，[80 份策略哈希](integration/artifacts/local/quote-round145.fRudpF/xaudit143.log) 一致。三服务契约、4 项 Python 回归及 192 次候选计费对照通过。
+独立审查与验收通过，工作区全目标检查通过。首批回归（历史路径 `integration/artifacts/local/quote-round145.fRudpF/xsuite145.log`） 48 组 420 项通过，首次构建遗漏最后加入的等待刷新测试。重新构建后复跑报价库（历史路径 `integration/artifacts/local/quote-round145.fRudpF/ylib145.log`） 132 项通过，替换原 131 项后合计 421 项通过，20 项默认忽略。另跑 15 项，14 项通过，严格原始计划仍为 46 份成功、10 条缺状态拒绝，逐条与能力清单一致。5 项进程探针及远端检查点未跑。补齐状态的 EVM 56 份、Ethereum 双跳 4 份、本地 Bank 16 份及有序拆单 4 份回放通过，80 份策略哈希（历史路径 `integration/artifacts/local/quote-round145.fRudpF/xaudit143.log`） 一致。三服务契约、4 项 Python 回归及 192 次候选计费对照通过。
 
 下一步按设计 §26.1 接入版本化启动配置，推进局部池变更的增量共享。目前仅池集合完全相同才复用整组，字节估算未完整覆盖拓扑与索引，尚未验证现场内存峰值。主网固定金额覆盖仍为 52/64，现场验收统一后补，未向公共网络广播。
 
@@ -1406,7 +1406,7 @@ WP09 的[报价视图预算](dex-router/README.md#报价视图预算)已接入 d
 
 统一回归修正 Orca、Raydium 测试池的金库、地址和共享代币精度。Orca 双跳优先报告中间代币证据不一致，计费前仍拒绝共享可写金库。Singleton ExactOut 按方向复算费用边界，逐项核对原网格及容量拒绝，逐路验证 HTTP 分配在网格外严格降低输入。网格外结果使用本地协议数学复算，未做外部合约对照。
 
-两个工作区全目标检查、三服务契约、Go 配置、4 项 Python 回归和独立复审验收通过。[路由首轮](integration/artifacts/local/quote-round146.yUUanM/dsuite146.log) 136 组 769 项通过、13 项失败，修正后[复跑失败组](integration/artifacts/local/quote-round146.yUUanM/gfixed146.log)，[超时用例按原限额串行通过](integration/artifacts/local/quote-round146.yUUanM/ftimeout146.log)。含新增冲突用例，按名称去重共 783 项通过。[解析器](integration/artifacts/local/quote-round146.yUUanM/dpsuite146.log) 22 组 431 项通过。共 39 项默认忽略，另跑 17 项，其中 16 项通过，严格原窗口计划仍为 46 份成功、10 条缺状态拒绝，逐条匹配。其余 22 项涉及独立进程、Kafka、数据库、合约或验证器等条件，未跑。80 份策略哈希一致，主网固定金额覆盖仍为 52/64。现场验收后补，未向公共网络广播。
+两个工作区全目标检查、三服务契约、Go 配置、4 项 Python 回归和独立复审验收通过。路由首轮（历史路径 `integration/artifacts/local/quote-round146.yUUanM/dsuite146.log`） 136 组 769 项通过、13 项失败，修正后复跑失败组（历史路径 `integration/artifacts/local/quote-round146.yUUanM/gfixed146.log`），超时用例按原限额串行通过（历史路径 `integration/artifacts/local/quote-round146.yUUanM/ftimeout146.log`）。含新增冲突用例，按名称去重共 783 项通过。解析器（历史路径 `integration/artifacts/local/quote-round146.yUUanM/dpsuite146.log`） 22 组 431 项通过。共 39 项默认忽略，另跑 17 项，其中 16 项通过，严格原窗口计划仍为 46 份成功、10 条缺状态拒绝，逐条匹配。其余 22 项涉及独立进程、Kafka、数据库、合约或验证器等条件，未跑。80 份策略哈希一致，主网固定金额覆盖仍为 52/64。现场验收后补，未向公共网络广播。
 
 下一步推进双计算副本独立恢复与报价连续性回放，核对单副本重建期间健康副本的输出、慢读者释放及预算压力。
 
@@ -1414,37 +1414,37 @@ WP09 的[报价视图预算](dex-router/README.md#报价视图预算)已接入 d
 
 WP09 按链串行构图并一次发布，其他链及已有合格视图可继续报价。权威基线切换规范链或准入范围、失去全部可报价边时撤销旧视图。即使首个基线构建失败也保留恢复下限，拒绝旧来源、旧检查点回退及同序号内容冲突。复用未变池拓扑、顺序与来源索引，私有索引按图计入预算。拓扑变化仍涉及顶层映射复制。[发布与撤销](dex-router/crates/state-replica/src/publication_tests.rs) · [图存储](dex-router/crates/routing/src/graph_storage.rs) · [双副本及预算压力](dex-router/crates/quote-api/tests/dual_replica.rs)
 
-[本地双副本进程回放](integration/artifacts/local/quote-round147.tohazw/epeer147/r04-peer-recovery-normal-process.json)使用受控 V2 数据、Go 解析进程、两个 Rust 路由进程及运行中的 PostgreSQL 和 Kafka。正常撤销后及失去全部来源时冷副本均返回 503。Go 被强停后，冷副本从健康副本恢复，首次合格快照 1204 ms，首次成功报价 1208 ms。恢复前、等待检查点、恢复副本及恢复后的健康副本共四次取样，快照和视图一致，ExactIn 卖 10000 得 17945，ExactOut 买 10003 需 5574。仅为 FAST 指示性报价。
+本地双副本进程回放（历史路径 `integration/artifacts/local/quote-round147.tohazw/epeer147/r04-peer-recovery-normal-process.json`）使用受控 V2 数据、Go 解析进程、两个 Rust 路由进程及运行中的 PostgreSQL 和 Kafka。正常撤销后及失去全部来源时冷副本均返回 503。Go 被强停后，冷副本从健康副本恢复，首次合格快照 1204 ms，首次成功报价 1208 ms。恢复前、等待检查点、恢复副本及恢复后的健康副本共四次取样，快照和视图一致，ExactIn 卖 10000 得 17945，ExactOut 买 10003 需 5574。仅为 FAST 指示性报价。
 
 初次金额通过的回放出现 RPC_RECORDING_FAILED 和重复接管，底层原因未确定，该轮不计通过。增加退出状态、锚点和两段日志审计，复跑仅在重启时接管序号 2，写入代际 1 到 2。复跑保留原始记录，静态头轮询 5 秒，归档回收延后到 180 秒，两个存储服务各使用 256 MiB 临时卷。未验证归档并发、存储重启持久性及跨节点故障。
 
-[路由回归](integration/artifacts/local/quote-round147.tohazw/dfinal147.log) 27 组 340 项通过、20 项忽略。三服务契约、4 项 Python 回归通过。本轮另跑 11 项固定样本及篡改测试，10 项通过，严格原窗口计划测试仍失败，46 份成功及 10 个 NO_ROUTE 与缺失清单逐项匹配。固定 EVM 离线 VM 核对 56 份计划，主网固定金额覆盖仍为 52/64。Solana 本地 Bank 16 份计划仅验证原生数学。下一步推进大型图增量更新与多副本预算压力，现场验收后补。
+路由回归（历史路径 `integration/artifacts/local/quote-round147.tohazw/dfinal147.log`） 27 组 340 项通过、20 项忽略。三服务契约、4 项 Python 回归通过。本轮另跑 11 项固定样本及篡改测试，10 项通过，严格原窗口计划测试仍失败，46 份成功及 10 个 NO_ROUTE 与缺失清单逐项匹配。固定 EVM 离线 VM 核对 56 份计划，主网固定金额覆盖仍为 52/64。Solana 本地 Bank 16 份计划仅验证原生数学。下一步推进大型图增量更新与多副本预算压力，现场验收后补。
 
 ### 最佳兑换量第十九轮（2026-12-12）
 
 WP09、WP12 的正反向邻接、池拓扑和来源索引改用持久化有序树，同序更新复用池排名。1024 池中替换一个池的代币，四棵树各自复用超过 80% 的键对象，增量结果与重建一致。另测同时增删、重排和流动性归零后的遍历次序。该比例仅描述测试数据的结构共享。发布仍校验所有池，图变化时重新估算图大小。[图索引对照](dex-router/crates/routing/src/graph_storage.rs)
 
-[报价视图计费](dex-router/crates/state-replica/src/retention.rs)按链增量记录池载荷、池集合和图的引用，拒绝时不新增计费项。新集合准入和末次释放仍需遍历该集合，统计不再重复扫描所有在用池。64 轮交错释放及拒绝与全量重算一致。[1024 池双副本](dex-router/crates/state-replica/tests/large_graph_pressure.rs)首次因夹具使用旧范围哈希失败，按实际池 ID 重算后通过。两副本推进至 H+4，固定两个旧版本的副本连续三次触发字节限额，健康副本继续报价，释放旧读者后受压副本恢复。[单进程测试峰值 RSS](integration/artifacts/local/quote-round148.Sgp3ah/brebuild148.log)为 51,499,008 字节。该值包含测试及两份合成数据，非生产容量上限。准入估算不含账本自身等开销。
+[报价视图计费](dex-router/crates/state-replica/src/retention.rs)按链增量记录池载荷、池集合和图的引用，拒绝时不新增计费项。新集合准入和末次释放仍需遍历该集合，统计不再重复扫描所有在用池。64 轮交错释放及拒绝与全量重算一致。[1024 池双副本](dex-router/crates/state-replica/tests/large_graph_pressure.rs)首次因夹具使用旧范围哈希失败，按实际池 ID 重算后通过。两副本推进至 H+4，固定两个旧版本的副本连续三次触发字节限额，健康副本继续报价，释放旧读者后受压副本恢复。单进程测试峰值 RSS（历史路径 `integration/artifacts/local/quote-round148.Sgp3ah/brebuild148.log`）为 51,499,008 字节。该值包含测试及两份合成数据，非生产容量上限。准入估算不含账本自身等开销。
 
-[固定样本](integration/artifacts/local/quote-round148.Sgp3ah/cevm138.log)在补齐交换状态后，EVM 离线 VM 核对 56 份计划。严格原窗口仍失败，46 份成功，另 10 条 ExactOut 的 NO_ROUTE 与缺状态清单一致。Ethereum 和 BSC 缺 V2 交换状态，Base 和 OP 缺原始余额。双跳 4 份、拆单 4 份、费用候选 192 次、80 份策略哈希及本地 Bank 原生数学 16 份 20 跳均通过。主网固定金额覆盖仍为 52/64，现场验收后补。
+固定样本（历史路径 `integration/artifacts/local/quote-round148.Sgp3ah/cevm138.log`）在补齐交换状态后，EVM 离线 VM 核对 56 份计划。严格原窗口仍失败，46 份成功，另 10 条 ExactOut 的 NO_ROUTE 与缺状态清单一致。Ethereum 和 BSC 缺 V2 交换状态，Base 和 OP 缺原始余额。双跳 4 份、拆单 4 份、费用候选 192 次、80 份策略哈希及本地 Bank 原生数学 16 份 20 跳均通过。主网固定金额覆盖仍为 52/64，现场验收后补。
 
-路由工作区全目标检查、三服务契约、4 项 Python 回归、独立复审与验收通过。[统一回归](integration/artifacts/local/quote-round148.Sgp3ah/bverify148.log) 39 组 376 项通过、20 项默认忽略。下一步按 WP10、WP11 对照解析快照与报价入口，检查完整交换状态的准入、缺失原因披露，以及真实收款与非标准代币的支持边界。
+路由工作区全目标检查、三服务契约、4 项 Python 回归、独立复审与验收通过。统一回归（历史路径 `integration/artifacts/local/quote-round148.Sgp3ah/bverify148.log`） 39 组 376 项通过、20 项默认忽略。下一步按 WP10、WP11 对照解析快照与报价入口，检查完整交换状态的准入、缺失原因披露，以及真实收款与非标准代币的支持边界。
 
 ### 最佳兑换量第二十轮（2026-12-12）
 
 WP10、WP11 的[带地址 ExactOut 诊断](dex-router/crates/routing/src/exact_out.rs)复用本次搜索的视图。仅在目标入边均为同因受限的直连池、无候选且搜索未截断时，HTTP 404 `NO_ROUTE` 附加缺状态原因。保留直接 Rust 调用错误码。池级查询及 ExactIn、ExactOut 报价和估算披露[代币行为限制](dex-router/README.md#代币行为和-exactout-状态限制)。声明仅限仿真、禁止或未知的池仍不能进入普通报价。
 
-[本地 REVM](dex-router/crates/simulation/tests/evm_fixture.rs)执行合成输出代币按 0、25、100、10000 基点扣税的转账。路由器均返回毛额，仿真按收款人前后余额复算，只有零税匹配计划。仅验证少收识别，未开放税币交易，未验证真实动态税、重定基准或代理升级。三服务契约、4 项 Python 回归、路由构建、解析器 domain 检查和独立复核通过。[统一回归](integration/artifacts/local/quote-round149.w6C6uW/asuite149.log) 43 组 456 项通过、2 项失败、36 项忽略。修正 Prague 历史账户表示及 V2 路径结构校验负例，[复跑受影响三组](integration/artifacts/local/quote-round149.w6C6uW/crepair149.log) 57 项通过，原两项失败消除。
+[本地 REVM](dex-router/crates/simulation/tests/evm_fixture.rs)执行合成输出代币按 0、25、100、10000 基点扣税的转账。路由器均返回毛额，仿真按收款人前后余额复算，只有零税匹配计划。仅验证少收识别，未开放税币交易，未验证真实动态税、重定基准或代理升级。三服务契约、4 项 Python 回归、路由构建、解析器 domain 检查和独立复核通过。统一回归（历史路径 `integration/artifacts/local/quote-round149.w6C6uW/asuite149.log`） 43 组 456 项通过、2 项失败、36 项忽略。修正 Prague 历史账户表示及 V2 路径结构校验负例，复跑受影响三组（历史路径 `integration/artifacts/local/quote-round149.w6C6uW/crepair149.log`） 57 项通过，原两项失败消除。
 
-[固定窗口](integration/artifacts/local/quote-round149.w6C6uW/bevm138.log)额外运行 11 项，10 项通过。严格原始计划仍失败，46 份成功，Ethereum 与 BSC 缺完整交换状态 6 条，Base 与 OP 缺实测余额 4 条。逐条核对 HTTP 原因、无地址估算及同块证明。派生快照补齐后 56 份计划与离线 VM 吻合，拒绝 8 项篡改。双跳 4 份、有序拆单 4 份、费用候选 192 次、80 份策略哈希和本地 Bank 16 份 20 跳原生数学通过。主网固定金额覆盖仍为 52/64。下一步打通现有解析器完整交换状态配置和固定窗口回放，区分正常进程产出、历史原件及派生数据。现场验收后补。
+固定窗口（历史路径 `integration/artifacts/local/quote-round149.w6C6uW/bevm138.log`）额外运行 11 项，10 项通过。严格原始计划仍失败，46 份成功，Ethereum 与 BSC 缺完整交换状态 6 条，Base 与 OP 缺实测余额 4 条。逐条核对 HTTP 原因、无地址估算及同块证明。派生快照补齐后 56 份计划与离线 VM 吻合，拒绝 8 项篡改。双跳 4 份、有序拆单 4 份、费用候选 192 次、80 份策略哈希和本地 Bank 16 份 20 跳原生数学通过。主网固定金额覆盖仍为 52/64。下一步打通现有解析器完整交换状态配置和固定窗口回放，区分正常进程产出、历史原件及派生数据。现场验收后补。
 
 ### 最佳兑换量第二十一轮（2026-12-12）
 
 [正常进程回放](integration/README.md#用正常解析进程复验五个-v2-池)在 Base 63180533 和 OP 160113647 以池地址调用两侧代币的余额查询。Go 正常解析进程读取同块 RPC 并通过 HTTP 开发日志交付快照，Rust 路由进程双向 ExactIn、ExactOut 共 8 条报价和同快照重建计划均与离线 VM 吻合。未替换原始报告，也未将派生快照作为解析输入。
 
-[逐请求核对](integration/artifacts/local/quote-round150.4geWD5/final-comparison.json)覆盖 **50/56** 份 EVM 计划，含原有完整池 36 份、本轮进程 8 份和另三池原有 ExactIn 6 份。严格进程网格仅接纳四项齐全的池，44/56，整体未通过。Ethereum 26511767 的两池和 BSC 136159243 的一池仍缺工厂双向注册映射证明，共影响 6 条 ExactOut。[所需同块证明](integration/artifacts/local/quote-round150.4geWD5/final-process/parser-fields.json)列出地址和存储槽。补件入口核对原区块状态根与双向映射，未取得这三池的真实补件。主网固定金额覆盖仍为 52/64，现场统一补验。
+逐请求核对（历史路径 `integration/artifacts/local/quote-round150.4geWD5/final-comparison.json`）覆盖 **50/56** 份 EVM 计划，含原有完整池 36 份、本轮进程 8 份和另三池原有 ExactIn 6 份。严格进程网格仅接纳四项齐全的池，44/56，整体未通过。Ethereum 26511767 的两池和 BSC 136159243 的一池仍缺工厂双向注册映射证明，共影响 6 条 ExactOut。所需同块证明（历史路径 `integration/artifacts/local/quote-round150.4geWD5/final-process/parser-fields.json`）列出地址和存储槽。补件入口核对原区块状态根与双向映射，未取得这三池的真实补件。主网固定金额覆盖仍为 52/64，现场统一补验。
 
-Go 两包定向检查、三服务契约、[Rust 回归](integration/artifacts/local/quote-round150.4geWD5/btests150.log) 8 组 172 项通过、21 项默认忽略。网格及普通进程 Python 测试 23 项通过。合成工厂证明双向正例及 6 项篡改拒绝通过，BSC 102 条回执逐笔与批量一致。另跑旧聚合验收，缺原始 `evm-normal-v4/sealed-inputs.json`，清单校验未通过。下一步继续最佳兑换量协议数学和共享池路由，缺少的现场证明单独跟踪。
+Go 两包定向检查、三服务契约、Rust 回归（历史路径 `integration/artifacts/local/quote-round150.4geWD5/btests150.log`） 8 组 172 项通过、21 项默认忽略。网格及普通进程 Python 测试 23 项通过。合成工厂证明双向正例及 6 项篡改拒绝通过，BSC 102 条回执逐笔与批量一致。另跑旧聚合验收，缺原始 `evm-normal-v4/sealed-inputs.json`，清单校验未通过。下一步继续最佳兑换量协议数学和共享池路由，缺少的现场证明单独跟踪。
 
 ### 最佳兑换量第二十二轮（2026-12-12）
 
@@ -1452,7 +1452,7 @@ Base Aerodrome V2 和 OP Velodrome V2 的波动池现在支持带双地址的 Ex
 
 [双向竞争用例](dex-router/crates/quote-api/tests/volatile_exact_out.rs)在两链合成快照上买入 1000 个最小单位，正向两跳支付 185，直连 495，反向直连支付 1993，两跳 3787。独立复算与择优一致。Base 两个交替方向的 8 跳窗口通过，9 跳拒绝且状态不变。尚未验证主网多跳成交，带双地址的波动池不开放混合协议和拆单。
 
-[统一回归](integration/artifacts/local/quote-round151.fvWbIs/bsuite151.log) 45 组 469 项通过、37 项默认忽略。[修复后复跑](integration/artifacts/local/quote-round151.fvWbIs/efinalsuite151.log) 13 组 76 项通过、14 项默认忽略。三服务契约与 11 项 Python 网格检查通过。补齐状态后的 56 份 EVM 计划与离线 VM 金额一致，另验 Ethereum 4 份多跳计划及本地 Bank 16 份报价。原始严格网格仍为 46/56，缺 4 份余额和 6 份 V2 交换状态，计入上轮正常进程回放为 50/56。现场验收继续单列，下一步扩展完整状态下的 V2 多跳报价和共享池分配。
+统一回归（历史路径 `integration/artifacts/local/quote-round151.fvWbIs/bsuite151.log`） 45 组 469 项通过、37 项默认忽略。修复后复跑（历史路径 `integration/artifacts/local/quote-round151.fvWbIs/efinalsuite151.log`） 13 组 76 项通过、14 项默认忽略。三服务契约与 11 项 Python 网格检查通过。补齐状态后的 56 份 EVM 计划与离线 VM 金额一致，另验 Ethereum 4 份多跳计划及本地 Bank 16 份报价。原始严格网格仍为 46/56，缺 4 份余额和 6 份 V2 交换状态，计入上轮正常进程回放为 50/56。现场验收继续单列，下一步扩展完整状态下的 V2 多跳报价和共享池分配。
 
 ### 最佳兑换量第二十三轮（2026-12-12）
 
@@ -1460,7 +1460,7 @@ BSC Pancake V2 的双地址 ExactOut 报价支持同一工厂最多 8 跳。每�
 
 [双向合成快照](dex-router/crates/quote-api/tests/pancake_v2_swap.rs)买入 1000 个最小单位，正向两跳 252→502→1000 优于直连支付 502，反向直连支付 2008 优于两跳支付 4035。独立枚举复算一致。8 跳成功，9 跳及跨块路径拒绝且不改池状态。尚未验证 BSC 主网多跳交易。
 
-[统一回归](integration/artifacts/local/quote-round152.SpqIB4/bsuite152.log) 47 组 474 项通过、38 项默认忽略。三服务契约和 11 项 Python 网格测试通过。能力版本 42 触发本地 Bank 旧版摘要拒绝，补入独立重算的协议视图摘要后，[40–42 版本回归](integration/artifacts/local/quote-round152.SpqIB4/dbankcompat152.log)及新版计划各匹配 16 份报价、20 跳。离线 VM 对照补齐状态的 56 份 EVM 计划一致。另验 4 份 Ethereum 多跳、4 组有序拆单和 192 个费用候选。原始严格网格仍为 46/56，计入正常进程回放为 50/56，余 6 份需同块注册证明。下一步补完整状态下共享池的有序分配，现场统一补验。
+统一回归（历史路径 `integration/artifacts/local/quote-round152.SpqIB4/bsuite152.log`） 47 组 474 项通过、38 项默认忽略。三服务契约和 11 项 Python 网格测试通过。能力版本 42 触发本地 Bank 旧版摘要拒绝，补入独立重算的协议视图摘要后，40–42 版本回归（历史路径 `integration/artifacts/local/quote-round152.SpqIB4/dbankcompat152.log`）及新版计划各匹配 16 份报价、20 跳。离线 VM 对照补齐状态的 56 份 EVM 计划一致。另验 4 份 Ethereum 多跳、4 组有序拆单和 192 个费用候选。原始严格网格仍为 46/56，计入正常进程回放为 50/56，余 6 份需同块注册证明。下一步补完整状态下共享池的有序分配，现场统一补验。
 
 ### 最佳兑换量第二十四轮（2026-12-12）
 
@@ -1468,7 +1468,7 @@ BSC 完整状态 Pancake V2 双地址 ExactOut 已接入有序拆单。后续路
 
 [合成快照穷举](dex-router/crates/quote-api/tests/pancake_v2_swap.rs)买入 20 时，每组比较两条单路和 38 种有序整数分配。共享前缀、共享后缀、独立路线的最低支付分别从 39、38、31 降到 34、33、27。买入 60 时，两条单路都无法成交。20 格搜索从网格最优 186 改善到 183，与 60 格穷举一致。独立验收及最终复审通过，尚未验证 BSC 主网拆单成交。
 
-[统一回归](integration/artifacts/local/quote-round153.4ObyuF/bsuite153.log) 58 组 524 项通过、37 项默认忽略。[修复后回归](integration/artifacts/local/quote-round153.4ObyuF/esuite153f.log) 19 组 297 项通过、21 项默认忽略。三服务契约及 11 项 Python 网格测试通过。另验有序拆单 4 组、费用候选 192 个及 64 次执行。补齐状态的 56 份 EVM 计划金额与离线 VM 一致，原始严格网格仍为 46/56，含正常进程回放为 50/56。本地 Bank 数学匹配 16 份计划、20 跳。下一步扩展 Base 和 OP 实测余额波动池的共享池有序分配，现场统一补验。
+统一回归（历史路径 `integration/artifacts/local/quote-round153.4ObyuF/bsuite153.log`） 58 组 524 项通过、37 项默认忽略。修复后回归（历史路径 `integration/artifacts/local/quote-round153.4ObyuF/esuite153f.log`） 19 组 297 项通过、21 项默认忽略。三服务契约及 11 项 Python 网格测试通过。另验有序拆单 4 组、费用候选 192 个及 64 次执行。补齐状态的 56 份 EVM 计划金额与离线 VM 一致，原始严格网格仍为 46/56，含正常进程回放为 50/56。本地 Bank 数学匹配 16 份计划、20 跳。下一步扩展 Base 和 OP 实测余额波动池的共享池有序分配，现场统一补验。
 
 ### 最佳兑换量第二十五轮（2026-12-12）
 
@@ -1476,7 +1476,7 @@ Base Aerodrome V2 和 OP Velodrome V2 波动池的双地址 ExactOut 已支持�
 
 [双链合成快照](dex-router/crates/quote-api/tests/volatile_exact_out.rs)买入 40 时，共享前缀、共享后缀及独立路线的最低支付分别从 94、77、70 降至 70、59、57。共享后缀先按长路买 19、再按短路买 21 支付 59，反序支付 72。买入 96 仅拆单可行，最低支付 298。独立整数复算、代码审查与本地验收通过，尚未验证主网拆单成交。
 
-[统一回归](integration/artifacts/local/quote-round154.0RmfRH/bsuite154.log) 30 组 344 项通过、21 项默认忽略，三服务契约及 11 项 Python 网格检查通过。另验 4 组有序拆单、192 个费用候选和 64 次执行。补齐状态的 56 份 EVM 计划与离线 VM 金额一致，本地 Bank 数学匹配 16 份报价、20 跳。原始严格网格仍为 46/56，计入正常进程回放后为 50/56。下一步继续核对首批协议的多跳与跨协议组合缺口，现场统一补验。
+统一回归（历史路径 `integration/artifacts/local/quote-round154.0RmfRH/bsuite154.log`） 30 组 344 项通过、21 项默认忽略，三服务契约及 11 项 Python 网格检查通过。另验 4 组有序拆单、192 个费用候选和 64 次执行。补齐状态的 56 份 EVM 计划与离线 VM 金额一致，本地 Bank 数学匹配 16 份报价、20 跳。原始严格网格仍为 46/56，计入正常进程回放后为 50/56。下一步继续核对首批协议的多跳与跨协议组合缺口，现场统一补验。
 
 ### 最佳兑换量第二十六轮（2026-12-12）
 
@@ -1484,7 +1484,7 @@ Base Aerodrome V2 和 OP Velodrome V2 波动池的双地址 ExactOut 已支持�
 
 [三链合成快照](dex-router/crates/quote-api/tests/mixed_pair_v3_exact_out.rs)买入 1000 时，Base 和 OP 正向混合路径支付 497，反向支付 2000。BSC 分别支付 505 和 2016。与双向均需 1005 的直连 V3 比较，三链均正向选混合、反向选直连。独立复算与逐跳报价一致。Base 和 BSC 的 8 跳交替路径通过，9 跳及 BSC 异块输入拒绝且状态不变。
 
-[统一回归](integration/artifacts/local/quote-round155.JLB7sj/bsuite155.log) 41 组 368 项通过，21 项默认忽略。三服务契约、11 项 Python 网格检查、独立审查和本地验收通过。补齐状态后 56 份 EVM 计划与离线 VM 金额一致，本地 Bank 匹配 16 份报价、20 跳。原始严格网格仍为 46/56，计入此前正常进程回放后为 50/56。BSC 固定网格的 V3 样本属于 LM，未纳入本轮混合路径。下一步扩展混合路径的有序拆单与共享池分配。现场统一补验。
+统一回归（历史路径 `integration/artifacts/local/quote-round155.JLB7sj/bsuite155.log`） 41 组 368 项通过，21 项默认忽略。三服务契约、11 项 Python 网格检查、独立审查和本地验收通过。补齐状态后 56 份 EVM 计划与离线 VM 金额一致，本地 Bank 匹配 16 份报价、20 跳。原始严格网格仍为 46/56，计入此前正常进程回放后为 50/56。BSC 固定网格的 V3 样本属于 LM，未纳入本轮混合路径。下一步扩展混合路径的有序拆单与共享池分配。现场统一补验。
 
 ### 最佳兑换量第二十七轮（2026-12-12）
 
@@ -1492,7 +1492,7 @@ Base、OP 和 BSC 双地址 ExactOut 可将目标分给纯 V2、普通 V3 和混
 
 [三链双向合成快照](dex-router/crates/quote-api/tests/mixed_pair_v3_exact_out.rs)共 18 组，每组枚举 80 个有序整数分配。买入 40 时，独立分配最低支付 37，共享 V3 为 41。共享 V2 时 Base 和 OP 正反向分别为 39 和 38，BSC 均为 44。买入 400 万的用例独立按 Q96 计算连续两笔价格和费用，确认第二笔按更新后的价格计费。重叠候选组独立计数为 70，与优化器一致。
 
-[统一回归](integration/artifacts/local/quote-round156.2S5Oxn/bsuite156.log) 41 组 370 项通过，21 项默认忽略。独立审查及本地验收、三服务契约和 11 项 Python 网格检查通过。复验 4 组有序拆单、192 个费用候选及 64 次执行。补齐状态的 56 份 EVM 计划与离线 VM 金额一致，本地 Bank 数学匹配 16 份报价、20 跳。原始严格网格仍为 46/56，计入正常进程回放后为 50/56。下一步处理 BSC 首批固定样本涉及的 Pancake V3 LM 混合路径，现场统一补验。
+统一回归（历史路径 `integration/artifacts/local/quote-round156.2S5Oxn/bsuite156.log`） 41 组 370 项通过，21 项默认忽略。独立审查及本地验收、三服务契约和 11 项 Python 网格检查通过。复验 4 组有序拆单、192 个费用候选及 64 次执行。补齐状态的 56 份 EVM 计划与离线 VM 金额一致，本地 Bank 数学匹配 16 份报价、20 跳。原始严格网格仍为 46/56，计入正常进程回放后为 50/56。下一步处理 BSC 首批固定样本涉及的 Pancake V3 LM 混合路径，现场统一补验。
 
 ### 最佳兑换量第二十八轮（2026-12-12）
 
@@ -1500,7 +1500,7 @@ BSC 双地址 ExactOut 可将 Pancake V3 LM 与完整 Pancake V2、普通 Pancak
 
 [共享池回归](dex-router/crates/optimizer/tests/exact_out.rs)用两条不同前缀连续访问同一 LM 池，逐笔对照合约向量的输入和完整池状态。[双向回放](dex-router/crates/quote-api/tests/mixed_pair_v3_exact_out.rs)使用 BSC 区块 136166651 的归档 LM 和合成 V2。以最小单位计，正向为 279073 → 502 → 1000，反向为 7 → 3 → 1000，均与独立复算一致。该组合未验证同块真实双池成交。
 
-[统一回归与修复后复验](integration/artifacts/local/quote-round157.bQIyJk/summary.json)共 59 组 438 项通过，22 项默认忽略，另单独执行上述归档回放通过。独立复审、专项验收、三服务契约和 11 项 Python 检查通过。补齐状态的 56 份 EVM 计划与离线 VM 一致，本地 Bank 数学匹配 16 份报价、20 跳。原始严格网格仍为 46/56，合并正常进程回放后为 50/56。下一步推进 Base Slipstream 上下文池组合报价，现场验收统一后补。
+统一回归与修复后复验（历史路径 `integration/artifacts/local/quote-round157.bQIyJk/summary.json`）共 59 组 438 项通过，22 项默认忽略，另单独执行上述归档回放通过。独立复审、专项验收、三服务契约和 11 项 Python 检查通过。补齐状态的 56 份 EVM 计划与离线 VM 一致，本地 Bank 数学匹配 16 份报价、20 跳。原始严格网格仍为 46/56，合并正常进程回放后为 50/56。下一步推进 Base Slipstream 上下文池组合报价，现场验收统一后补。
 
 ### 最佳兑换量第二十九轮（2026-12-12）
 
@@ -1508,7 +1508,7 @@ Base 双地址 ExactOut 可组合 Slipstream 上下文池、Uniswap V3 和 Aerod
 
 [同块拆单](dex-router/crates/quote-api/tests/mixed_pair_v3_exact_out.rs)使用 Base 区块 63180533 的 WETH/USDC 两池归档，从同块原件计算 Uniswap V3 工厂代码哈希。[离线 VM](integration/tools/acceptance/grid_base_split.py)按计划逐笔核对。买入 1500 USDC 时拆单需 902086695030525672 wei，最佳单路需 902166038383335893 wei，少付 79343352810221 wei，未计交易费用。买入 2000 USDC 时两笔拆单共 1202840485560765327 wei，均与 VM 一致。Uniswap V3 全额单路缺观测槽 `0x1573` 证明，该目标仅核对拆单，未验证相对单路节省额。回调和代币账本使用离线测试合约，未签名或广播。
 
-[统一回归](integration/artifacts/local/quote-round158.A2EU4k/bsuite158.log)共 64 组 455 项通过、23 项默认忽略。[修复后复验](integration/artifacts/local/quote-round158.A2EU4k/ffinalsuite158.log)19 组 261 项通过，另单独执行两项归档用例。独立复审与专项验收通过。补齐状态的 56 份计划与 EVM 金额一致，本地 Bank 数学匹配 16 份报价、20 跳。原始严格网格仍为 46/56，合并正常进程回放为 50/56。下一步推进 Avalanche LFJ 与 Uniswap V3 组合报价，现场验收后补。
+统一回归（历史路径 `integration/artifacts/local/quote-round158.A2EU4k/bsuite158.log`）共 64 组 455 项通过、23 项默认忽略。修复后复验（历史路径 `integration/artifacts/local/quote-round158.A2EU4k/ffinalsuite158.log`）19 组 261 项通过，另单独执行两项归档用例。独立复审与专项验收通过。补齐状态的 56 份计划与 EVM 金额一致，本地 Bank 数学匹配 16 份报价、20 跳。原始严格网格仍为 46/56，合并正常进程回放为 50/56。下一步推进 Avalanche LFJ 与 Uniswap V3 组合报价，现场验收后补。
 
 ### 最佳兑换量第三十轮（2026-12-13）
 
@@ -1516,13 +1516,13 @@ Avalanche C-Chain 双地址 ExactOut 支持 LFJ v2.1 与 Uniswap V3 双向多跳
 
 [同块归档回放](dex-router/crates/quote-api/tests/mixed_pair_v3_exact_out.rs)使用正常 Go 解析器重启后的区块 32617510。两份归档见证各 94 条响应，核对两座池的状态一致。V3 工厂代码哈希按 Go 部署配置补入。[独立整数复算](integration/tools/acceptance/grid_avalanche_paths.py)覆盖本样本的 LFJ 活跃价格桶和 V3 当前流动性区间。正向支付 3315，第一跳交付 1000845，第二跳使用 1000606，余 239，最终收到 1000000。反向为 303375 → 303496 → 1000。金额单位均为对应代币的最小单位。该组合未验证 VM 或真实成交。
 
-[统一回归](integration/artifacts/local/quote-round159.qloOlB/bsuite159.log)共 39 组 376 项通过，24 项默认忽略。修订后的混合报价测试 10 项及 3 项归档回放通过。独立复审与验收通过，20 次篡改均被拒绝。三服务契约、11 项 Python 检查与 Rust 解析器域测试通过。补齐状态的 56 份 EVM 计划与离线 VM 金额一致，本地 Bank 数学匹配 16 份报价、20 跳。原始严格网格仍为 46/56，计入正常进程回放后为 50/56。下一步统一核对协议能力目录、报价披露和部署限制，现场验收后补。
+统一回归（历史路径 `integration/artifacts/local/quote-round159.qloOlB/bsuite159.log`）共 39 组 376 项通过，24 项默认忽略。修订后的混合报价测试 10 项及 3 项归档回放通过。独立复审与验收通过，20 次篡改均被拒绝。三服务契约、11 项 Python 检查与 Rust 解析器域测试通过。补齐状态的 56 份 EVM 计划与离线 VM 金额一致，本地 Bank 数学匹配 16 份报价、20 跳。原始严格网格仍为 46/56，计入正常进程回放后为 50/56。下一步统一核对协议能力目录、报价披露和部署限制，现场验收后补。
 
 ### 最佳兑换量第三十一轮（2026-12-13）
 
 [协议能力目录 43](dex-router/crates/protocol-math/src/capabilities.rs)列出 Base、OP、BSC 和 Avalanche 共 8 个协议的双地址 ExactOut 组合条件。协议视图按链收窄。[链能力接口](dex-router/crates/quote-api/src/chain_capabilities.rs)新增授权 `GET /v1/chains`，返回本地报价头、就绪状态和协议视图摘要。配置确认策略单列，视图缺少独立最终性证据时返回 `UNKNOWN`。`/v1/quote-options` 和前端分别展示每个池的多跳及有序拆单候选资格。每跳最多保留一座池时关闭拆单，保留允许的多跳。最终选路以实际报价为准，未扩大执行权限。
 
-[统一回归](integration/artifacts/local/quote-round160.to8Hpi/bsuite160.log)初次发现工厂负例使用同一地址却声明不同字节码，已改成独立部署。[受影响的 6 组复验](integration/artifacts/local/quote-round160.to8Hpi/fsuiteFinal160.log)通过 169 项，按测试组以最新结果汇总 30 组共 299 项通过、24 项默认忽略。另跑 3 项归档、28 项前端测试、三服务契约及 11 项 Python 测试。Chrome 复核 Base、Avalanche 和 BSC 三份回放的 6 座池，其中 BSC 配对池为合成数据。独立复审与验收通过。
+统一回归（历史路径 `integration/artifacts/local/quote-round160.to8Hpi/bsuite160.log`）初次发现工厂负例使用同一地址却声明不同字节码，已改成独立部署。受影响的 6 组复验（历史路径 `integration/artifacts/local/quote-round160.to8Hpi/fsuiteFinal160.log`）通过 169 项，按测试组以最新结果汇总 30 组共 299 项通过、24 项默认忽略。另跑 3 项归档、28 项前端测试、三服务契约及 11 项 Python 测试。Chrome 复核 Base、Avalanche 和 BSC 三份回放的 6 座池，其中 BSC 配对池为合成数据。独立复审与验收通过。
 
 [Bank 校验](integration/tools/acceptance/bank_grid_test.py)从固定快照重建 40–43 版协议视图，160 次错配均被拒绝，本地数学复算 16 份计划、20 跳一致。补齐状态的 56 份 EVM 计划与离线 VM 金额一致。原始严格网格仍为 46/56，计入正常进程回放为 50/56。下一步按 §15.1 补齐指定池已提交状态查询及与报价视图的绑定。现场、主网全量及真实成交仍待验收。
 
@@ -1530,15 +1530,15 @@ Avalanche C-Chain 双地址 ExactOut 支持 LFJ v2.1 与 Uniswap V3 双向多跳
 
 按 §15.1 新增[指定池状态查询](dex-router/crates/quote-api/src/pool_state.rs) `GET /v1/pools/{id}`，返回已提交的块身份、池状态、状态哈希、报价和协议视图 ID。跨链同名池要求指定链，序列化后再次核对视图和歧义。重组暂存状态不对外提供，整链无报价边时沿用链未就绪规则。[前端](frontend/src/app.js)按当前链和两个视图 ID 查询，展示和复制原始 JSON，切链时清空。
 
-独立评审和验收通过。[三组归档](integration/artifacts/local/quote-round161.yohrpC/pools/)共 6 座池，池状态哈希、协议状态哈希和协议视图 ID 重算一致，其中 BSC 配对池为合成数据。前端拒绝 72 份错配响应，Chrome 回放验证原文复制、冲突恢复和切链清理。
+独立评审和验收通过。三组归档（历史路径 `integration/artifacts/local/quote-round161.yohrpC/pools/`）共 6 座池，池状态哈希、协议状态哈希和协议视图 ID 重算一致，其中 BSC 配对池为合成数据。前端拒绝 72 份错配响应，Chrome 回放验证原文复制、冲突恢复和切链清理。
 
-[统一回归](integration/artifacts/local/quote-round161.yohrpC/bsuite161.log)17 组 Rust 测试通过 268 项、默认忽略 24 项。另跑 3 项归档及 11 项网格，只有原始严格网格未通过，46/56 成功，其余 6 项缺 V2 交换状态、4 项缺原始余额，逐项与能力报告相符。计入此前正常进程回放仍为 50/56。补齐状态的 56 份计划与离线 VM 金额一致，本地 Bank 数学复算 16 份计划、20 跳一致。前端 30 项、Python 11 项和三服务契约检查通过。下一步补齐 §15.1 统一报价入口 `POST /v1/quotes`，明确区分 FAST 和 VERIFIED。现场验收后置。
+统一回归（历史路径 `integration/artifacts/local/quote-round161.yohrpC/bsuite161.log`）17 组 Rust 测试通过 268 项、默认忽略 24 项。另跑 3 项归档及 11 项网格，只有原始严格网格未通过，46/56 成功，其余 6 项缺 V2 交换状态、4 项缺原始余额，逐项与能力报告相符。计入此前正常进程回放仍为 50/56。补齐状态的 56 份计划与离线 VM 金额一致，本地 Bank 数学复算 16 份计划、20 跳一致。前端 30 项、Python 11 项和三服务契约检查通过。下一步补齐 §15.1 统一报价入口 `POST /v1/quotes`，明确区分 FAST 和 VERIFIED。现场验收后置。
 
 ### 最佳兑换量第三十三轮（2026-12-13）
 
 按 §15.1–15.2 新增[统一交易报价入口](dex-router/crates/quote-api/src/unified_quote.rs) `POST /v1/quotes`。双地址请求显式指定 `mode` 和 `verification`，拒绝重复字段、混用两种金额和数字金额。ExactIn 与 ExactOut 复用原有报价引擎、限流、缓存和状态检查。[前端](frontend/src/app.js)保留无地址估算，交易报价支持选择 FAST 或 VERIFIED，切换后撤销旧报价及准备结果。
 
-[统一回归](integration/artifacts/local/quote-round162.kQ1eJl/bsuite162.log)21 组 Rust 通过 285 项，默认忽略 24 项。前端 32 项、Python 11 项、三服务契约、独立评审和验收通过。Chrome 三组检查分别通过 [69](integration/artifacts/local/quote-round162.kQ1eJl/bchrome162.log)、[24](integration/artifacts/local/quote-round162.kQ1eJl/evm/report.json)、[9](integration/artifacts/local/quote-round162.kQ1eJl/evmb/report.json) 项。普通 EVM 运行环境首次请求 VERIFIED 返回 422，核对配置后[复验](integration/artifacts/local/quote-round162.kQ1eJl/dnegative162.log)两种模式的新旧接口均明确拒绝，未降级。准备后独立执行通过不计为 VERIFIED 报价成功。
+统一回归（历史路径 `integration/artifacts/local/quote-round162.kQ1eJl/bsuite162.log`）21 组 Rust 通过 285 项，默认忽略 24 项。前端 32 项、Python 11 项、三服务契约、独立评审和验收通过。Chrome 三组检查分别通过 69（历史路径 `integration/artifacts/local/quote-round162.kQ1eJl/bchrome162.log`）、24（历史路径 `integration/artifacts/local/quote-round162.kQ1eJl/evm/report.json`）、9（历史路径 `integration/artifacts/local/quote-round162.kQ1eJl/evmb/report.json`） 项。普通 EVM 运行环境首次请求 VERIFIED 返回 422，核对配置后复验（历史路径 `integration/artifacts/local/quote-round162.kQ1eJl/dnegative162.log`）两种模式的新旧接口均明确拒绝，未降级。准备后独立执行通过不计为 VERIFIED 报价成功。
 
 3 项归档通过，11 项网格仅原始严格网格未通过，仍为 46/56，缺 V2 交换状态 6 项、原始余额 4 项。计入此前正常进程回放为 50/56。补齐状态后 56 份 EVM 计划与离线 VM 一致，本地 Bank 数学复算 16 份计划、20 跳一致。下一步用支持独立验证的本地环境核对统一入口 VERIFIED 双模式成功响应、证据绑定和状态失效。现场验收后置。
 
@@ -1546,25 +1546,25 @@ Avalanche C-Chain 双地址 ExactOut 支持 LFJ v2.1 与 Uniswap V3 双向多跳
 
 按 §15.1–15.5 在本地 Geth Cancun 与独立 EVM 仿真中验收统一入口。首轮三组 FAST 均因旧版交易费用证据省略初始版本号失败。[费用校验](dex-router/crates/quote-api/src/candidate_costs.rs)现在仅在排名显式绑定同一价格簿的版本 0 时接受该省略，拒绝空值、错版及跨簿匹配。前端对 VERIFIED 共享路径交叉核对执行选择、费用、计划和执行块。
 
-[本轮回放](integration/artifacts/local/quote-round163.G1NXsT/finalaudit163.log)覆盖共享前缀、后缀及路径图，各跑 ExactIn 和 ExactOut。四个有序网格方案完成定价时，6 份报价与旧接口及缓存全响应一致。原配置下候选定价中断，相同请求重新计算出 12 份报价。独立复核全部 18 份 VERIFIED 的证据、区块、源状态根和金额。回退执行块后 48 次请求全部返回 409 `SNAPSHOT_REORGED`。验收中发现共享路径图的备选费用更低，已逐一重放已定价备选并按净目标校验实际赢家。[复跑说明](dex-router/README.md#本地复现共享池-verified)
+本轮回放（历史路径 `integration/artifacts/local/quote-round163.G1NXsT/finalaudit163.log`）覆盖共享前缀、后缀及路径图，各跑 ExactIn 和 ExactOut。四个有序网格方案完成定价时，6 份报价与旧接口及缓存全响应一致。原配置下候选定价中断，相同请求重新计算出 12 份报价。独立复核全部 18 份 VERIFIED 的证据、区块、源状态根和金额。回退执行块后 48 次请求全部返回 409 `SNAPSHOT_REORGED`。验收中发现共享路径图的备选费用更低，已逐一重放已定价备选并按净目标校验实际赢家。[复跑说明](dex-router/README.md#本地复现共享池-verified)
 
-[候选费用验收](integration/artifacts/local/quote-round163.G1NXsT/cost-v4/report.json)独立核对有限储备边界、双侧费用、预算中断和零费用下界剪枝，16 个场景及 27 次原合约执行回放通过。价格簿 0–2 版发布回放通过。[Rust](integration/artifacts/local/quote-round163.G1NXsT/drust163.log)通过 169 项、默认忽略 7 项，前端 32 项、Chrome 102 项、三服务契约与 Python 11 项通过。前端另拒绝 102 次归档变造。独立复审和验收通过。使用测试价格和本地链，未签发公网交易。下一步按 §15.3 核对实际可扣除费用、净额及无法估算原因的披露。现场验收后置。
+候选费用验收（历史路径 `integration/artifacts/local/quote-round163.G1NXsT/cost-v4/report.json`）独立核对有限储备边界、双侧费用、预算中断和零费用下界剪枝，16 个场景及 27 次原合约执行回放通过。价格簿 0–2 版发布回放通过。Rust（历史路径 `integration/artifacts/local/quote-round163.G1NXsT/drust163.log`）通过 169 项、默认忽略 7 项，前端 32 项、Chrome 102 项、三服务契约与 Python 11 项通过。前端另拒绝 102 次归档变造。独立复审和验收通过。使用测试价格和本地链，未签发公网交易。下一步按 §15.3 核对实际可扣除费用、净额及无法估算原因的披露。现场验收后置。
 
 ### 最佳兑换量第三十五轮（2026-12-13）
 
 按 §13.1、§15.3 补齐[报价费用披露](dex-router/crates/quote-api/src/cost_fallback.rs)。最终选路后，ExactIn 从收款量扣减已知费用，ExactOut 在实际消耗输入上加计费用。顶层 `feeAdjustedAmount` 提供计价币、最小单位基数、费用、有符号金额、估值时间、覆盖范围及是否参与排序。完整净额缺失时返回 `unavailableReason`。无可靠价格时保留原币费用，免地址估算单独标识。[前端](frontend/src/model.js)按选中的共享执行方案核对资金，区分节点执行费、本地付款人净支出、原币本金和包装本金，拒绝跨快照证据。
 
-[16 个费用场景](integration/artifacts/local/quote-round164.MkbkV7/candidate_cost-final/report.json)涵盖 8 个正值、2 个负值、6 个无法折算的结果。另验[三版价格簿](integration/artifacts/local/quote-round164.MkbkV7/price_publication-final/report.json)的 6 份报价，两组合计 37 次原合约回放。[共享路径](integration/artifacts/local/quote-round164.MkbkV7/auditAll164.log)的 6 份 VERIFIED 报价通过费用与证据核对，24 次执行块回退后的请求均返回 409。补齐状态后 56 份 EVM 计划与离线 VM 金额一致，本地 Bank 16 份计划、20 跳数学一致。
+16 个费用场景（历史路径 `integration/artifacts/local/quote-round164.MkbkV7/candidate_cost-final/report.json`）涵盖 8 个正值、2 个负值、6 个无法折算的结果。另验三版价格簿（历史路径 `integration/artifacts/local/quote-round164.MkbkV7/price_publication-final/report.json`）的 6 份报价，两组合计 37 次原合约回放。共享路径（历史路径 `integration/artifacts/local/quote-round164.MkbkV7/auditAll164.log`）的 6 份 VERIFIED 报价通过费用与证据核对，24 次执行块回退后的请求均返回 409。补齐状态后 56 份 EVM 计划与离线 VM 金额一致，本地 Bank 16 份计划、20 跳数学一致。
 
-[并行回归](integration/artifacts/local/quote-round164.MkbkV7/bsuite164.log)中出现 SBF 超时和费用仿真预算中断，未放宽时限或断言。错开费用回放并[单线程复验 Solana](integration/artifacts/local/quote-round164.MkbkV7/isolated164.log)后，按测试组最新结果汇总 25 组 Rust 通过 303 项、默认忽略 24 项。前端 37 项、Chrome 102 项、Python 11 项、三服务契约及独立复审和验收通过。未验证峰值性能、全链费用完整性或主网成交。下一步按 §13.3、§15.4 核对预算中断时的可用结果、超时原因及重试提示。现场验收后置。
+并行回归（历史路径 `integration/artifacts/local/quote-round164.MkbkV7/bsuite164.log`）中出现 SBF 超时和费用仿真预算中断，未放宽时限或断言。错开费用回放并单线程复验 Solana（历史路径 `integration/artifacts/local/quote-round164.MkbkV7/isolated164.log`）后，按测试组最新结果汇总 25 组 Rust 通过 303 项、默认忽略 24 项。前端 37 项、Chrome 102 项、Python 11 项、三服务契约及独立复审和验收通过。未验证峰值性能、全链费用完整性或主网成交。下一步按 §13.3、§15.4 核对预算中断时的可用结果、超时原因及重试提示。现场验收后置。
 
 ### 最佳兑换量第三十六轮（2026-12-13）
 
 按 §13.3、§15.4 在[最终选案](dex-router/crates/quote-api/src/quote_budget.rs)后统一汇总 ExactIn、ExactOut、免地址估算与 VERIFIED 的 `quality.budgetReasons`。有截断原因时 `budgetExhausted` 为真。细化超时后仍有待评估方案，不能据此断定次数也已用尽。单次仿真或共享细化超时的报价不复用。HTTP 429 通过跨域可读的 `Retry-After` 返回距下个分钟窗口的整秒数，并发繁忙时建议等待 1 秒。[页面](frontend/src/app.js)展示原因与倒计时，暂停报价和自动轮询，区分计算超时与池状态遍历上限。
 
-[16 个费用场景](integration/artifacts/local/quote-round165.62Iywu/candidate_cost/report.json)完成 27 次原合约回放。两例同时报告仿真次数耗尽与计价中断，其余 14 例原因列表为空。[本地 Geth 共享方案](integration/artifacts/local/quote-round165.62Iywu/k-dag/report.json)两种方向的统一接口、旧接口与缓存均返回相同的分配和验证限制，重组后 8 次旧快照请求均被拒绝。共享前缀、共享后缀和共享路径图各跑两种方向，两次请求哈希相同、报价编号不同，12 份中断报价均披露仿真次数、计价中断与验证次数三项原因，重组后另 24 次请求均返回 409。
+16 个费用场景（历史路径 `integration/artifacts/local/quote-round165.62Iywu/candidate_cost/report.json`）完成 27 次原合约回放。两例同时报告仿真次数耗尽与计价中断，其余 14 例原因列表为空。本地 Geth 共享方案（历史路径 `integration/artifacts/local/quote-round165.62Iywu/k-dag/report.json`）两种方向的统一接口、旧接口与缓存均返回相同的分配和验证限制，重组后 8 次旧快照请求均被拒绝。共享前缀、共享后缀和共享路径图各跑两种方向，两次请求哈希相同、报价编号不同，12 份中断报价均披露仿真次数、计价中断与验证次数三项原因，重组后另 24 次请求均返回 409。
 
-首次编译发现 4 处测试仍引用旧错误类型，修复后[15 组 Rust 回归](integration/artifacts/local/quote-round165.62Iywu/bsuite165.log)通过 230 项，默认忽略 27 项。另跑 4 组网格，56 份 EVM 方案与离线 VM 金额一致，本地 Solana Bank 原生数学复算通过 16 份、20 跳。前端单测 40 项、Chrome 102 项及另计 4 个模拟场景、Python 11 项、三服务契约及独立复审和验收通过。未进行主网交易或现场验收。下一步核对 §15.4 链未就绪时的状态水位及过期快照处理。
+首次编译发现 4 处测试仍引用旧错误类型，修复后15 组 Rust 回归（历史路径 `integration/artifacts/local/quote-round165.62Iywu/bsuite165.log`）通过 230 项，默认忽略 27 项。另跑 4 组网格，56 份 EVM 方案与离线 VM 金额一致，本地 Solana Bank 原生数学复算通过 16 份、20 跳。前端单测 40 项、Chrome 102 项及另计 4 个模拟场景、Python 11 项、三服务契约及独立复审和验收通过。未进行主网交易或现场验收。下一步核对 §15.4 链未就绪时的状态水位及过期快照处理。
 
 ### 最佳兑换量第三十七轮（2026-12-13）
 
@@ -1572,91 +1572,91 @@ Avalanche C-Chain 双地址 ExactOut 支持 LFJ v2.1 与 Uniswap V3 双向多跳
 
 [快照等待](dex-router/crates/quote-api/src/state_policy.rs)覆盖未传 `statePolicy` 的请求。等待释放旧视图，保留原截止时间、遍历预算和一次重算机会。观察到 HEAD 时先跳过仍低于最低可用高度的中间版本，重算后再次核对 HEAD。写入方正常接管须有连续提交证明。独立审查发现短预算可能整段睡到截止，已按剩余时间缩短轮询，并验证 80 毫秒预算内首次休眠后发布新版本可恢复。
 
-[统一回归](integration/artifacts/local/quote-round166.fjj66g/bsuite165.log)覆盖 28 组 Rust 测试，291 项通过、27 项默认忽略。独立复验状态水位、过期等待与接管 15 项。前端单测 42 项、Chrome 102 项及另计 7 个模拟场景、Python 11 项与三服务契约通过。另跑 4 组网格，56 份 EVM 方案与离线 VM 一致，本地 Solana Bank 原生数学复算通过 16 份、20 跳。现场验收仍后置，未提交主网交易。下一步核对 §15.3 成功报价的状态年龄、观测头与最终性披露，以及缓存命中时的有效期与高度约束。
+统一回归（历史路径 `integration/artifacts/local/quote-round166.fjj66g/bsuite165.log`）覆盖 28 组 Rust 测试，291 项通过、27 项默认忽略。独立复验状态水位、过期等待与接管 15 项。前端单测 42 项、Chrome 102 项及另计 7 个模拟场景、Python 11 项与三服务契约通过。另跑 4 组网格，56 份 EVM 方案与离线 VM 一致，本地 Solana Bank 原生数学复算通过 16 份、20 跳。现场验收仍后置，未提交主网交易。下一步核对 §15.3 成功报价的状态年龄、观测头与最终性披露，以及缓存命中时的有效期与高度约束。
 
 ### 最佳兑换量第三十八轮（2026-12-13）
 
 按 §15.3、§15.5 补齐[在线报价状态](dex-router/README.md#核对成功报价的状态与期限)。ExactIn、ExactOut、免地址估算及缓存命中按响应时间更新 `stateAgeMs`。未请求 HEAD 时观测字段为空，没有独立最终性证据时返回 `UNKNOWN`。有地址报价按快照高度或 slot 加允许落后量确定 `validity.maxBlock`，上限取 u64 最大值。查询 HEAD 后复查高度绑定和到期时间，拒绝查询期间过期的计划。免地址估算保留无交易有效期语义。[页面](frontend/src/model.js)可选填 HEAD 允许落后量，修改后撤销旧报价和执行资格。
 
-首轮测试暴露 V2 夹具未对齐整秒、并发和跨链缓存断言比较动态年龄的问题。修复后分别按请求窗口核验年龄，其余字段保持严格一致。并行回放中出现报价到期和计价中断，未放宽时限或断言。错开重跑[共享前缀](integration/artifacts/local/quote-round167.oAiel7/r-prefix/report.json)、[后缀](integration/artifacts/local/quote-round167.oAiel7/r-suffix/report.json)及[共享路径图](integration/artifacts/local/quote-round167.oAiel7/r-dag/report.json)，双向 6 组 VERIFIED 报价的统一接口、旧接口和缓存只差快照年龄，重组后 24 次旧快照请求均返回 409。前端拒绝 144 份错配证据。[16 个费用场景](integration/artifacts/local/quote-round167.oAiel7/candidate_cost/report.json)和[6 份价格发布报价](integration/artifacts/local/quote-round167.oAiel7/price_pass/report.json)共 37 次原合约回放。
+首轮测试暴露 V2 夹具未对齐整秒、并发和跨链缓存断言比较动态年龄的问题。修复后分别按请求窗口核验年龄，其余字段保持严格一致。并行回放中出现报价到期和计价中断，未放宽时限或断言。错开重跑共享前缀（历史路径 `integration/artifacts/local/quote-round167.oAiel7/r-prefix/report.json`）、后缀（历史路径 `integration/artifacts/local/quote-round167.oAiel7/r-suffix/report.json`）及共享路径图（历史路径 `integration/artifacts/local/quote-round167.oAiel7/r-dag/report.json`），双向 6 组 VERIFIED 报价的统一接口、旧接口和缓存只差快照年龄，重组后 24 次旧快照请求均返回 409。前端拒绝 144 份错配证据。16 个费用场景（历史路径 `integration/artifacts/local/quote-round167.oAiel7/candidate_cost/report.json`）和6 份价格发布报价（历史路径 `integration/artifacts/local/quote-round167.oAiel7/price_pass/report.json`）共 37 次原合约回放。
 
-[统一回归](integration/artifacts/local/quote-round167.oAiel7/bsuite165.log)按[状态](integration/artifacts/local/quote-round167.oAiel7/ffix167.log)、[并发](integration/artifacts/local/quote-round167.oAiel7/fpair167.log)和[跨链](integration/artifacts/local/quote-round167.oAiel7/fmanaged167.log)复验后的各组最新结果统计，Rust 23 组 253 项通过、27 项默认忽略。另跑 4 组网格和 5 项原合约与 HTTP 结算检查。[本地单池回放](integration/artifacts/local/quote-round167.oAiel7/csingleton167.log)通过 24 份未签名和 24 份签名 HTTP 回放、24 份 Geth 交易索引回执，分别拒绝 24 份缺失状态和 nonce 错误。 前端单测 45 项、Chrome 102 项及 9 个模拟场景、Python 11 项、三服务契约及独立复审和验收通过。未广播主网交易，现场验收后置。下一步按 §14.1 核对最终选案与兑换计划中的协议、物理池顺序、费用和适配器版本绑定。
+统一回归（历史路径 `integration/artifacts/local/quote-round167.oAiel7/bsuite165.log`）按状态（历史路径 `integration/artifacts/local/quote-round167.oAiel7/ffix167.log`）、并发（历史路径 `integration/artifacts/local/quote-round167.oAiel7/fpair167.log`）和跨链（历史路径 `integration/artifacts/local/quote-round167.oAiel7/fmanaged167.log`）复验后的各组最新结果统计，Rust 23 组 253 项通过、27 项默认忽略。另跑 4 组网格和 5 项原合约与 HTTP 结算检查。本地单池回放（历史路径 `integration/artifacts/local/quote-round167.oAiel7/csingleton167.log`）通过 24 份未签名和 24 份签名 HTTP 回放、24 份 Geth 交易索引回执，分别拒绝 24 份缺失状态和 nonce 错误。 前端单测 45 项、Chrome 102 项及 9 个模拟场景、Python 11 项、三服务契约及独立复审和验收通过。未广播主网交易，现场验收后置。下一步按 §14.1 核对最终选案与兑换计划中的协议、物理池顺序、费用和适配器版本绑定。
 
 ### 最佳兑换量第三十九轮（2026-12-13）
 
 按 §14.1 将[最终执行方案](dex-router/crates/quote-api/src/execution_binding.rs)与有地址 ExactIn、ExactOut 的报价编号绑定。FAST、VERIFIED 选案后按最终路线记录调用者、收款人、币种、成交限额、退款、期限、协议视图、池适配器版本及每一步物理池顺序。重复访问保留，路线与费用分别计算摘要。缓存命中和默认构建等入口复核原始编号。前端独立重算摘要，复审后补齐对当前滑点、资金依赖最长路径和最高付款的检查。免地址估算不附执行绑定。
 
-[完整报价服务回归](integration/artifacts/local/quote-round168.rYi7AK/bsuite168.log)发现三类 Balancer 报价低于旧四等分网格。修复测试后保留 55 个原始报价点对照，[逐腿回放](integration/README.md#balancer-exactout-网格外报价回放)按实际输出调用固定版本 StableMath 或池 onSwap，核对输入、余额和守恒。[11 组目标共 19 腿](integration/artifacts/local/quote-round168.rYi7AK/balancer-replay.json)，8 组网格外方案节省约 0.045% 至 0.054% 的输入，3 组持平，未计链上执行费，未验证完整 Vault 结算。按[四组复验](integration/artifacts/local/quote-round168.rYi7AK/foracle168.log)及其余组最新结果汇总，Rust 70 组 378 项通过、43 项默认忽略。另跑 4 组固定网格和[大额拆单](integration/artifacts/local/quote-round168.rYi7AK/ordered.json)，4 笔交易核对 20 次换池、12 次预期回滚和 68 份错配。
+完整报价服务回归（历史路径 `integration/artifacts/local/quote-round168.rYi7AK/bsuite168.log`）发现三类 Balancer 报价低于旧四等分网格。修复测试后保留 55 个原始报价点对照，[逐腿回放](integration/README.md#balancer-exactout-网格外报价回放)按实际输出调用固定版本 StableMath 或池 onSwap，核对输入、余额和守恒。11 组目标共 19 腿（历史路径 `integration/artifacts/local/quote-round168.rYi7AK/balancer-replay.json`），8 组网格外方案节省约 0.045% 至 0.054% 的输入，3 组持平，未计链上执行费，未验证完整 Vault 结算。按四组复验（历史路径 `integration/artifacts/local/quote-round168.rYi7AK/foracle168.log`）及其余组最新结果汇总，Rust 70 组 378 项通过、43 项默认忽略。另跑 4 组固定网格和大额拆单（历史路径 `integration/artifacts/local/quote-round168.rYi7AK/ordered.json`），4 笔交易核对 20 次换池、12 次预期回滚和 68 份错配。
 
-共享路径图首次并行回放遇到报价到期。保持原时限错开重跑[共享前缀](integration/artifacts/local/quote-round168.rYi7AK/v-prefix/report.json)、[后缀](integration/artifacts/local/quote-round168.rYi7AK/v-suffix/report.json)和[共享路径图](integration/artifacts/local/quote-round168.rYi7AK/v-dag/report.json)，6 份双向 VERIFIED 报价仅快照年龄随缓存更新，重组后拒绝 24 次旧快照请求，前端拒绝 192 份错配。 前端单测 49 项、Chrome 102 项及另计 11 个模拟场景、Python 11 项、三服务契约和独立复审验收通过。56 份 EVM 方案与离线 VM 一致，本地 Solana Bank 数学复算 16 份、20 跳一致。未向主网提交交易。池适配器版本不能代替实际执行器证明，尚需按协议核对交易编码、授权与费用去向。下一轮优先处理 13 个历史计划投影工具仍按旧请求及报价编号格式校验的问题，保留原始归档，现场验收后置。
+共享路径图首次并行回放遇到报价到期。保持原时限错开重跑共享前缀（历史路径 `integration/artifacts/local/quote-round168.rYi7AK/v-prefix/report.json`）、后缀（历史路径 `integration/artifacts/local/quote-round168.rYi7AK/v-suffix/report.json`）和共享路径图（历史路径 `integration/artifacts/local/quote-round168.rYi7AK/v-dag/report.json`），6 份双向 VERIFIED 报价仅快照年龄随缓存更新，重组后拒绝 24 次旧快照请求，前端拒绝 192 份错配。 前端单测 49 项、Chrome 102 项及另计 11 个模拟场景、Python 11 项、三服务契约和独立复审验收通过。56 份 EVM 方案与离线 VM 一致，本地 Solana Bank 数学复算 16 份、20 跳一致。未向主网提交交易。池适配器版本不能代替实际执行器证明，尚需按协议核对交易编码、授权与费用去向。下一轮优先处理 13 个历史计划投影工具仍按旧请求及报价编号格式校验的问题，保留原始归档，现场验收后置。
 
 ### 最佳兑换量第四十轮（2026-12-13）
 
 13 个历史执行计划工具共用[报价核验](dex-router/test/tools/quote_commitment.rs)，复算请求、搜索策略、协议视图、路线金额、结算和执行绑定。LFJ 与 Slipstream 的 4 个原合约回放脚本同步更新。首轮发现 7 个 ExactIn 单跳样本均被误拒，已按优化器实际生成的轨迹决定是否要求逐路结算，ExactOut 保持强制校验。复审后补齐价格簿和发布版本的成对检查、虚构净额拒绝。工具缺少独立核验 Solana 预备消息费用所需的 Bank 证据，遇到这类费用绑定会明确拒绝。
 
-[固定快照回放](integration/README.md#固定快照报价与执行计划回放)从 HTTP 报价和证据接口取得 13 份当前方案。另有 13 份重建旧格式和 78 份错配，[104 项](integration/artifacts/local/quote-round169.jC8SYk/final/report.json)全部通过，[独立复跑](integration/artifacts/local/quote-round169.jC8SYk/independent/report.json)报告逐字节一致，额外 130 次篡改均被拒绝。另验两份真实旧 Pump 归档共 10 条，已有对照的一份投影与原输出逐字节一致。[本地原合约回放](integration/artifacts/local/quote-round169.jC8SYk/bfinalnative169.log)核对 LFJ、Slipstream 双向共 4 笔，另验 [17 项异常输入](integration/artifacts/local/quote-round169.jC8SYk/bfinalguards169.log)。
+[固定快照回放](integration/README.md#固定快照报价与执行计划回放)从 HTTP 报价和证据接口取得 13 份当前方案。另有 13 份重建旧格式和 78 份错配，104 项（历史路径 `integration/artifacts/local/quote-round169.jC8SYk/final/report.json`）全部通过，独立复跑（历史路径 `integration/artifacts/local/quote-round169.jC8SYk/independent/report.json`）报告逐字节一致，额外 130 次篡改均被拒绝。另验两份真实旧 Pump 归档共 10 条，已有对照的一份投影与原输出逐字节一致。本地原合约回放（历史路径 `integration/artifacts/local/quote-round169.jC8SYk/bfinalnative169.log`）核对 LFJ、Slipstream 双向共 4 笔，另验 17 项异常输入（历史路径 `integration/artifacts/local/quote-round169.jC8SYk/bfinalguards169.log`）。
 
-[报价服务定向回归](integration/artifacts/local/quote-round169.jC8SYk/arust169.log)11 组 196 项通过、21 项默认忽略。BSC 参考测试首次缺少 4 份本地源码，按原采集记录恢复并逐份核对 SHA-256。[三服务契约及参考测试](integration/artifacts/local/quote-round169.jC8SYk/bchecks169.log)和独立复审验收通过。本轮未扩大主网独立差分覆盖，仍为 52/64。接下来优先补齐报价到实际执行器之间的协议编码、授权及费用去向核验。解析现场验收后置，未向主网提交交易。
+报价服务定向回归（历史路径 `integration/artifacts/local/quote-round169.jC8SYk/arust169.log`）11 组 196 项通过、21 项默认忽略。BSC 参考测试首次缺少 4 份本地源码，按原采集记录恢复并逐份核对 SHA-256。三服务契约及参考测试（历史路径 `integration/artifacts/local/quote-round169.jC8SYk/bchecks169.log`）和独立复审验收通过。本轮未扩大主网独立差分覆盖，仍为 52/64。接下来优先补齐报价到实际执行器之间的协议编码、授权及费用去向核验。解析现场验收后置，未向主网提交交易。
 
 ### 最佳兑换量第四十一轮（2026-12-13）
 
 按 §14.1 补齐 [Trident 报价到未签名交易模板](dex-router/crates/quote-api/src/trident_execution.rs)的核验。报价选项按池给出执行器及依赖、代理实现、TWAP 标志和池状态摘要。构建时复核逐跳结算、实际扣款、最小到账、最高付款与报价承诺，分别披露执行器额外费用为零和报价费用摘要。ExactOut 使用最高付款额检查授权。前端从报价与同一视图的池信息重建 ABI 参数和绑定摘要，展示及下载前核对模板，按合约的整秒期限拦截过期交易。
 
-[单跳和两跳双向样本](frontend/README.md#trident-未签名交易模板)使用本地测试链、真实 HTTP 报价与选项接口、生产模板构造函数及受控节点观察。第二跳反向且启用 TWAP，独立核对中间 BentoBox 份额和最小输入。用 solc 0.8.19 编译仓库合约，运行时代码归一化摘要与允许值一致，[四笔 ABI 编码](integration/artifacts/local/quote-round170.ngl2a7/bmultiabi170.log)均逐字节一致。[Node 和 Chromium](integration/artifacts/local/quote-round170.ngl2a7/bmulticlient170.log)各检查 190 个场景，包括重算摘要后替换收款人、授权上限、池序、费用和 TWAP 标志。
+[单跳和两跳双向样本](frontend/README.md#trident-未签名交易模板)使用本地测试链、真实 HTTP 报价与选项接口、生产模板构造函数及受控节点观察。第二跳反向且启用 TWAP，独立核对中间 BentoBox 份额和最小输入。用 solc 0.8.19 编译仓库合约，运行时代码归一化摘要与允许值一致，四笔 ABI 编码（历史路径 `integration/artifacts/local/quote-round170.ngl2a7/bmultiabi170.log`）均逐字节一致。Node 和 Chromium（历史路径 `integration/artifacts/local/quote-round170.ngl2a7/bmulticlient170.log`）各检查 190 个场景，包括重算摘要后替换收款人、授权上限、池序、费用和 TWAP 标志。
 
-[Rust 定向回归](integration/artifacts/local/quote-round170.ngl2a7/areg170.log)8 组 199 项通过、7 项默认忽略，扩展两跳后[库测试复跑](integration/artifacts/local/quote-round170.ngl2a7/clib170.log)150 项通过。[前端测试](integration/artifacts/local/quote-round170.ngl2a7/cui170.log)54 项、原有浏览器检查 102 项、Python 网格 11 项和三服务契约通过。未验证真实节点授权或签名广播。主网独立差分仍为 52/64，解析现场验收后置。下一轮继续核对其他可构建协议的执行器、付款限额及费用绑定。
+Rust 定向回归（历史路径 `integration/artifacts/local/quote-round170.ngl2a7/areg170.log`）8 组 199 项通过、7 项默认忽略，扩展两跳后库测试复跑（历史路径 `integration/artifacts/local/quote-round170.ngl2a7/clib170.log`）150 项通过。前端测试（历史路径 `integration/artifacts/local/quote-round170.ngl2a7/cui170.log`）54 项、原有浏览器检查 102 项、Python 网格 11 项和三服务契约通过。未验证真实节点授权或签名广播。主网独立差分仍为 52/64，解析现场验收后置。下一轮继续核对其他可构建协议的执行器、付款限额及费用绑定。
 
 ### 最佳兑换量第四十二轮（2026-12-13）
 
 按 §14.1 将 [Uniswap V4、Infinity CL 和 Bin](dex-router/crates/quote-api/src/v4_execution.rs) 的 ExactIn / ExactOut 及 [Curve StableSwap NG](dex-router/crates/quote-api/src/curve_ng_execution.rs) 的 ExactIn 接到[未签名模板下载](frontend/README.md#v4infinity-和-curve-ng-未签名交易模板)。构建前重算金额和限额，绑定执行器、池与代币、收款人、费用摘要和授权。前端独立编码并在下载前复验。原生币 ExactOut 随交易附带付款上限，差额按实际扣款退给调用者。ERC-20 授权仍标记为待确认。
 
-单池样本来自实际 HTTP 报价和本地模板构造函数。Curve NG 使用 Ethereum 26520230 的 ERC4626 固定样本核对双向金额。执行器地址为测试配置，未进行链上部署。以 solc 0.8.19 默认设置编译 Curve NG，V4 和 Infinity 使用 solc 0.8.26、viaIR、优化 200 次、无 CBOR 元数据。[三个运行时摘要](integration/artifacts/local/quote-round171.WP0h9c/acompile171.log)均与后端归一化允许值一致，[7 份 ABI 编码](integration/artifacts/local/quote-round171.WP0h9c/aabi171.log)与 Rust 交易逐字节一致。修复负例摘要未实际改变的问题后，[Node 和 Chromium](integration/artifacts/local/quote-round171.WP0h9c/btest171.log)各核对 301 个新场景及 190 个 Trident 场景。[真实页面](integration/artifacts/local/quote-round171.WP0h9c/cflow171.log)回放 7 份模板，核对下载文件、篡改及到期拒绝。
+单池样本来自实际 HTTP 报价和本地模板构造函数。Curve NG 使用 Ethereum 26520230 的 ERC4626 固定样本核对双向金额。执行器地址为测试配置，未进行链上部署。以 solc 0.8.19 默认设置编译 Curve NG，V4 和 Infinity 使用 solc 0.8.26、viaIR、优化 200 次、无 CBOR 元数据。三个运行时摘要（历史路径 `integration/artifacts/local/quote-round171.WP0h9c/acompile171.log`）均与后端归一化允许值一致，7 份 ABI 编码（历史路径 `integration/artifacts/local/quote-round171.WP0h9c/aabi171.log`）与 Rust 交易逐字节一致。修复负例摘要未实际改变的问题后，Node 和 Chromium（历史路径 `integration/artifacts/local/quote-round171.WP0h9c/btest171.log`）各核对 301 个新场景及 190 个 Trident 场景。真实页面（历史路径 `integration/artifacts/local/quote-round171.WP0h9c/cflow171.log`）回放 7 份模板，核对下载文件、篡改及到期拒绝。
 
-[报价服务](integration/artifacts/local/quote-round171.WP0h9c/areg171.log)11 组 211 项通过、10 项默认忽略。[前端测试](integration/artifacts/local/quote-round171.WP0h9c/ball171.log)62 项通过。原有 3 组浏览器检查曾将“获取交易报价”按钮可用判为可执行，改为实际获取带地址报价并核对未配置执行器时的下载、独立模拟、签名和提交限制。6 组浏览器回归共 118 项通过，另有 11 项 Python 网格与三服务契约通过。未验证真实 RPC 或签名广播，主网独立差分仍为 52/64。下一轮重点检查 EVM 账户准备与共享路线的执行承诺，解析现场验收后置。
+报价服务（历史路径 `integration/artifacts/local/quote-round171.WP0h9c/areg171.log`）11 组 211 项通过、10 项默认忽略。前端测试（历史路径 `integration/artifacts/local/quote-round171.WP0h9c/ball171.log`）62 项通过。原有 3 组浏览器检查曾将“获取交易报价”按钮可用判为可执行，改为实际获取带地址报价并核对未配置执行器时的下载、独立模拟、签名和提交限制。6 组浏览器回归共 118 项通过，另有 11 项 Python 网格与三服务契约通过。未验证真实 RPC 或签名广播，主网独立差分仍为 52/64。下一轮重点检查 EVM 账户准备与共享路线的执行承诺，解析现场验收后置。
 
 ### 最佳兑换量第四十三轮（2026-12-13）
 
 [V2 固定块准备](dex-router/crates/quote-api/src/evm_preparation.rs)按 ExactOut 可扣上限检查余额和授权，保留预计扣款。补齐 Pancake V3 双向路由绑定。[页面](frontend/README.md#固定块-evm-待签名交易复验)在下载和模拟前核对费用、调用者、固定块、池状态、ABI 和待签名字节。独立验收发现重算外层摘要后仍可替换 V2 池摘要或提前资金观测时间，已绑定同一视图的全量池摘要并补齐时序检查。[五份样本](frontend/test/evm-preparation)与新导出一致，独立编码核对 5 份调用数据和 2 笔待签名交易，拒绝 100 个变异样本。
 
-[共享路线构建](dex-router/crates/quote-api/src/router_build.rs)区分最终选案与显式备选，分别披露模拟扣款授权和可扣上限授权。首轮共享前缀回放在检查重组前报价过期。错开编译后，保持原有效期，本地 Geth 前缀、后缀、路径图双向共 6 组各 7 场景通过。独立复算 12 份构建承诺，24 次重组拒绝和 [192 个前端不一致用例](integration/artifacts/local/quote-round172.jn9TsX/bvverified172.log)通过。
+[共享路线构建](dex-router/crates/quote-api/src/router_build.rs)区分最终选案与显式备选，分别披露模拟扣款授权和可扣上限授权。首轮共享前缀回放在检查重组前报价过期。错开编译后，保持原有效期，本地 Geth 前缀、后缀、路径图双向共 6 组各 7 场景通过。独立复算 12 份构建承诺，24 次重组拒绝和 192 个前端不一致用例（历史路径 `integration/artifacts/local/quote-round172.jn9TsX/bvverified172.log`）通过。
 
-[报价服务](integration/artifacts/local/quote-round172.jn9TsX/breg172.log)8 组 204 项通过、7 项忽略。[执行组件](integration/artifacts/local/quote-round172.jn9TsX/acomponent172.log)29 项通过、1 项忽略，另通过 95 项互操作、4 项 Python 检查。[前端](integration/artifacts/local/quote-round172.jn9TsX/ball171.log)67 项及浏览器 26、9、69、7 项通过。三服务契约及 11 项 Python 回归通过。Pancake V3 仅验证受控绑定与编码，OP 模板仅做本地单元核验。未签名或广播。主网独立差分仍为 52/64。下一轮按第二阶段退出条件核对剩余计算代码和 Solana 12 格的本地证据，解析现场验收后置。
+报价服务（历史路径 `integration/artifacts/local/quote-round172.jn9TsX/breg172.log`）8 组 204 项通过、7 项忽略。执行组件（历史路径 `integration/artifacts/local/quote-round172.jn9TsX/acomponent172.log`）29 项通过、1 项忽略，另通过 95 项互操作、4 项 Python 检查。前端（历史路径 `integration/artifacts/local/quote-round172.jn9TsX/ball171.log`）67 项及浏览器 26、9、69、7 项通过。三服务契约及 11 项 Python 回归通过。Pancake V3 仅验证受控绑定与编码，OP 模板仅做本地单元核验。未签名或广播。主网独立差分仍为 52/64。下一轮按第二阶段退出条件核对剩余计算代码和 Solana 12 格的本地证据，解析现场验收后置。
 
 ### 最佳兑换量第四十四轮（2026-12-13）
 
-按 §14.1、§23.1–23.3 增加 [Solana 三协议分槽复验](integration/README.md#solana-分槽归档与原-sbf-金额对照)。在本地使用同一对常规 Parser 和 Router 构建，读取 2026-11-28 归档的账户、Clock 和区块。Raydium CPMM、Raydium CLMM、Orca 分别使用 slot 474982169、474981912、474982187。CLMM 使用当前 tick 附近三个连续数组。[免地址估算](integration/artifacts/local/quote-round173.T4KgvA/final-free-verified.json)与[带地址计划](integration/artifacts/local/quote-round173.T4KgvA/final-bound-verified.json)各覆盖双向 ExactIn、ExactOut 共 12 格，原 SBF 金额差为零。复验计划的付款上限、最低收款、调用者、收款人和执行摘要。原程序运行于受控 LiteSVM，未执行 Router 生成的生产指令，未广播交易。
+按 §14.1、§23.1–23.3 增加 [Solana 三协议分槽复验](integration/README.md#solana-分槽归档与原-sbf-金额对照)。在本地使用同一对常规 Parser 和 Router 构建，读取 2026-11-28 归档的账户、Clock 和区块。Raydium CPMM、Raydium CLMM、Orca 分别使用 slot 474982169、474981912、474982187。CLMM 使用当前 tick 附近三个连续数组。免地址估算（历史路径 `integration/artifacts/local/quote-round173.T4KgvA/final-free-verified.json`）与带地址计划（历史路径 `integration/artifacts/local/quote-round173.T4KgvA/final-bound-verified.json`）各覆盖双向 ExactIn、ExactOut 共 12 格，原 SBF 金额差为零。复验计划的付款上限、最低收款、调用者、收款人和执行摘要。原程序运行于受控 LiteSVM，未执行 Router 生成的生产指令，未广播交易。
 
-复审发现改动估算的逐跳交付量、未用预算或报价视图并重算 HTTP 摘要后仍可通过。已复算结算、预算、程序地址和快照视图并重新采集复验。首轮负例启动早于 Orca 文件写完，待三份文件齐全后复跑通过。[常规进程回归](integration/artifacts/local/quote-round173.T4KgvA/creg173.log)79 项和[网格回归](integration/artifacts/local/quote-round173.T4KgvA/cfinalextra173.log)14 项全部通过，含带地址 156 个篡改用例，三服务契约通过。独立审查与验收通过。[本地槽 296](integration/artifacts/local/quote-round173.T4KgvA/alocal173.log)估算和计划各 12 格与 4 条双跳路径，各 20 跳原生数学零差，分别拒绝 11、20 个变异。
+复审发现改动估算的逐跳交付量、未用预算或报价视图并重算 HTTP 摘要后仍可通过。已复算结算、预算、程序地址和快照视图并重新采集复验。首轮负例启动早于 Orca 文件写完，待三份文件齐全后复跑通过。常规进程回归（历史路径 `integration/artifacts/local/quote-round173.T4KgvA/creg173.log`）79 项和网格回归（历史路径 `integration/artifacts/local/quote-round173.T4KgvA/cfinalextra173.log`）14 项全部通过，含带地址 156 个篡改用例，三服务契约通过。独立审查与验收通过。本地槽 296（历史路径 `integration/artifacts/local/quote-round173.T4KgvA/alocal173.log`）估算和计划各 12 格与 4 条双跳路径，各 20 跳原生数学零差，分别拒绝 11、20 个变异。
 
 三个主网归档属于不同 slot，仍缺同节点冻结 Bank 和独立见证。严格主网覆盖维持 52/64，现场验收后置。下一轮优先核对 Solana 多跳与拆单在原程序下的实际结算和扣费后排名。
 
 ### 最佳兑换量第四十五轮（2026-12-13）
 
-按 §14、§23 用受控双池执行原 Raydium CPMM 和 SPL Token 程序。首次 HTTP 两跳与拆单均返回 `NATIVE_ECONOMICS_INVALID`。[SBF worker](dex-router/crates/simulation/workers/solana_sbf.py) 在检查中间账户和金库时将消息网络费覆盖为最后一笔代币代扣费。已分开这两个变量，保留费用与余额校验。重新编译后，[两跳和拆单双模式](integration/artifacts/local/quote-round174.pWWexP/bfocus174.log)均通过。ExactIn、ExactOut 按整笔消息计一次 5,000 lamports。两跳核对中间账户原有余额、VERIFIED 与准备结果的交易摘要；拆单核对两条路径合计和两个单池对照的净额。
+按 §14、§23 用受控双池执行原 Raydium CPMM 和 SPL Token 程序。首次 HTTP 两跳与拆单均返回 `NATIVE_ECONOMICS_INVALID`。[SBF worker](dex-router/crates/simulation/workers/solana_sbf.py) 在检查中间账户和金库时将消息网络费覆盖为最后一笔代币代扣费。已分开这两个变量，保留费用与余额校验。重新编译后，两跳和拆单双模式（历史路径 `integration/artifacts/local/quote-round174.pWWexP/bfocus174.log`）均通过。ExactIn、ExactOut 按整笔消息计一次 5,000 lamports。两跳核对中间账户原有余额、VERIFIED 与准备结果的交易摘要；拆单核对两条路径合计和两个单池对照的净额。
 
 [选案复核](dex-router/crates/quote-api/src/solana_simulation/route_binding.rs)增加路径边界、逐跳金额和 Orca 原生两跳中间转账费检查。费用排序披露前按同一 Bank、请求目标、估值版本及有效期复算各成功候选的净额，拒绝遗漏更优候选。受控样本的第二个池由测试构造，所有消息的网络费相同，未据此证明不同费率下排名反转或主网同 Bank。严格主网覆盖仍为 52/64。[复跑说明](dex-router/README.md#solana-多跳与拆单的费用复核)
 
-修复后[报价服务](integration/artifacts/local/quote-round174.pWWexP/bbatch174.log)13 组通过 200 项，默认忽略 7 项。[执行准备与模拟器](integration/artifacts/local/quote-round174.pWWexP/bdeps174.log)通过 34 项，默认忽略 6 项。[三服务契约和 14 项网格回归](integration/artifacts/local/quote-round174.pWWexP/aextra174.log)通过，独立复审与验收通过。长测中 Orca 准备组耗时 552.84 秒，Raydium CLMM 准备组耗时 350.75 秒。抽样发现费用计算和账户摘要绑定重复序列化快照。后续按相同样本衡量复用成本，并继续核对不同费用下的净额排序。
+修复后报价服务（历史路径 `integration/artifacts/local/quote-round174.pWWexP/bbatch174.log`）13 组通过 200 项，默认忽略 7 项。执行准备与模拟器（历史路径 `integration/artifacts/local/quote-round174.pWWexP/bdeps174.log`）通过 34 项，默认忽略 6 项。三服务契约和 14 项网格回归（历史路径 `integration/artifacts/local/quote-round174.pWWexP/aextra174.log`）通过，独立复审与验收通过。长测中 Orca 准备组耗时 552.84 秒，Raydium CLMM 准备组耗时 350.75 秒。抽样发现费用计算和账户摘要绑定重复序列化快照。后续按相同样本衡量复用成本，并继续核对不同费用下的净额排序。
 
 ### 最佳兑换量第四十六轮（2026-12-13）
 
 按 §12.8、§14、§23 增加可选的 `simulation.solana_compute_unit_price_micro_lamports`，默认零保留原消息。非零时按[交易计算预算](dex-router/crates/execution-preparation/src/swap_budget.rs)生成限额和单价指令，整笔消息向上取整一次。Raydium CPMM 每段 20 万 CU，最高 140 万，经典 Raydium CLMM 和 Orca 使用 140 万。未支持的候选不能按零费用参与竞选。报价、VERIFIED、准备、前端签名前复核与本地 SBF 执行核对同一笔费用。[复跑说明](dex-router/README.md#solana-多跳与拆单的费用复核)
 
-[同一受控 Bank 的双池对照](integration/artifacts/local/quote-round175.6VIG6t/bfinal175.log)中，ExactIn 拆单多收 1,028,247 lamports，额外费用从 1,028,246 调至 1,028,248 后选案由拆单切到单池。ExactOut 拆单少付 1,136,634 lamports，额外费用在该值上下各 1 时同样切换。Orca 和 Raydium CLMM 的 ExactOut 实扣均为 5,010 lamports。第二个 CPMM 池由测试构造，未向公网广播，严格主网覆盖仍为 52/64，解析现场验收后补。
+同一受控 Bank 的双池对照（历史路径 `integration/artifacts/local/quote-round175.6VIG6t/bfinal175.log`）中，ExactIn 拆单多收 1,028,247 lamports，额外费用从 1,028,246 调至 1,028,248 后选案由拆单切到单池。ExactOut 拆单少付 1,136,634 lamports，额外费用在该值上下各 1 时同样切换。Orca 和 Raydium CLMM 的 ExactOut 实扣均为 5,010 lamports。第二个 CPMM 池由测试构造，未向公网广播，严格主网覆盖仍为 52/64，解析现场验收后补。
 
-账户快照冻结后复用摘要和 JSON 长度，保留同槽同长度篡改检查。[本机调试构建交替对照](integration/artifacts/local/quote-round175.6VIG6t/bbench175.log)每次处理 24 份快照，新旧各两次，平均耗时 17.58 秒降至 12.62 秒，CPU 时间减少 36.8%。该结果仅适用于缓存淘汰用例。
+账户快照冻结后复用摘要和 JSON 长度，保留同槽同长度篡改检查。本机调试构建交替对照（历史路径 `integration/artifacts/local/quote-round175.6VIG6t/bbench175.log`）每次处理 24 份快照，新旧各两次，平均耗时 17.58 秒降至 12.62 秒，CPU 时间减少 36.8%。该结果仅适用于缓存淘汰用例。
 
-[报价服务](integration/artifacts/local/quote-round175.6VIG6t/acore175.log)并行运行时两项超时，保留原超时限制串行重跑原生费用组 7/7 通过，合计 186 项通过、16 项默认忽略。[配置、领域、执行准备与模拟](integration/artifacts/local/quote-round175.6VIG6t/adeps175.log)通过 53 项、默认忽略 7 项。解析 Rust 23 项、Go 配置、三服务契约、Python 16 项、前端 70 项及浏览器 69 项通过。[原生费用浏览器](integration/artifacts/local/quote-round175.6VIG6t/cfinalnative175.log)按 Bank 独立复算后 16 项通过，包装 SOL 输入含费 19,263 lamports，押金 2,039,280 单列。独立复审与验收通过。
+报价服务（历史路径 `integration/artifacts/local/quote-round175.6VIG6t/acore175.log`）并行运行时两项超时，保留原超时限制串行重跑原生费用组 7/7 通过，合计 186 项通过、16 项默认忽略。配置、领域、执行准备与模拟（历史路径 `integration/artifacts/local/quote-round175.6VIG6t/adeps175.log`）通过 53 项、默认忽略 7 项。解析 Rust 23 项、Go 配置、三服务契约、Python 16 项、前端 70 项及浏览器 69 项通过。原生费用浏览器（历史路径 `integration/artifacts/local/quote-round175.6VIG6t/cfinalnative175.log`）按 Bank 独立复算后 16 项通过，包装 SOL 输入含费 19,263 lamports，押金 2,039,280 单列。独立复审与验收通过。
 
 ### 最佳兑换量第四十七轮（2026-12-13）
 
 按 §13.4、§13.5、§23.9 改进[共享 V2 路径图](dex-router/crates/optimizer/src/shared_v2/dag.rs)的整数分配。分叉轮流试探，两个方向各自缩小转移步长，改善后按实际结算重设权重，保留完整可行方案。精调仍最多重放 32 次，和小额整数枚举的 64 次分别披露。搜索策略更新为 `quote-search-policy/193`，共享候选更新为 `xone-shared-v2-dag/6`。[复跑说明](dex-router/README.md#核对共享-v2-路径图的拆单质量)
 
-[同厂五池样本](dex-router/crates/optimizer/tests/dag_refinement_oracle.rs)固定 4,096 个原子单位，在[旧版 bcf81b83](integration/artifacts/local/quote-round176.VirIkr/bbase176.log)与[新版](integration/artifacts/local/quote-round176.VirIkr/bsuite176.log)上使用同一对照。ExactIn 到账 269,320 → 269,843，穷举最大值 269,856。ExactOut 付款 862,221 → 844,417，穷举最小值 844,272。差距分别为 13 和 145 个原子单位，仅针对该固定拓扑的正整数分配。逐跳整数算术、输入输出、余数、余额守恒和选案重放均一致。
+[同厂五池样本](dex-router/crates/optimizer/tests/dag_refinement_oracle.rs)固定 4,096 个原子单位，在旧版 bcf81b83（历史路径 `integration/artifacts/local/quote-round176.VirIkr/bbase176.log`）与新版（历史路径 `integration/artifacts/local/quote-round176.VirIkr/bsuite176.log`）上使用同一对照。ExactIn 到账 269,320 → 269,843，穷举最大值 269,856。ExactOut 付款 862,221 → 844,417，穷举最小值 844,272。差距分别为 13 和 145 个原子单位，仅针对该固定拓扑的正整数分配。逐跳整数算术、输入输出、余数、余额守恒和选案重放均一致。
 
-审查发现非对称分配共用步长时会漏掉紧上限下的可行解，已改为按方向独立收缩。目标 1,100、上限 1,091,500,000 的样本中，直达份额仅 85 至 90 可行，新增回归通过。[原 Router 对照](integration/tools/ci/ordered-v2-split-replay.cjs)按完整路径计价，包含汇合后的取整。集中回归 16 组 306 项通过，默认忽略 29 项，其中[独立进程重放与原版交易回执](integration/artifacts/local/quote-round176.VirIkr/bbank176.log)两项另行启用并通过。全部计划投影示例编译检查通过。
+审查发现非对称分配共用步长时会漏掉紧上限下的可行解，已改为按方向独立收缩。目标 1,100、上限 1,091,500,000 的样本中，直达份额仅 85 至 90 可行，新增回归通过。[原 Router 对照](integration/tools/ci/ordered-v2-split-replay.cjs)按完整路径计价，包含汇合后的取整。集中回归 16 组 306 项通过，默认忽略 29 项，其中独立进程重放与原版交易回执（历史路径 `integration/artifacts/local/quote-round176.VirIkr/bbank176.log`）两项另行启用并通过。全部计划投影示例编译检查通过。
 
-本地 Geth 首次与编译回归并行时，回退检查前已过期。保留 60 秒有效期，单独重跑[刷新](integration/artifacts/local/quote-round176.VirIkr/solo-refresh/report.json)和[定价中断](integration/artifacts/local/quote-round176.VirIkr/solo-interrupted/report.json)，两种金额模式均通过。四份中断报价均披露预算截断并重算，回退后 16 次请求均拒绝并返回 `409 SNAPSHOT_REORGED`。独立复审、验收通过。未向公网广播，现场验收与主网覆盖记录不变。
+本地 Geth 首次与编译回归并行时，回退检查前已过期。保留 60 秒有效期，单独重跑刷新（历史路径 `integration/artifacts/local/quote-round176.VirIkr/solo-refresh/report.json`）和定价中断（历史路径 `integration/artifacts/local/quote-round176.VirIkr/solo-interrupted/report.json`），两种金额模式均通过。四份中断报价均披露预算截断并重算，回退后 16 次请求均拒绝并返回 `409 SNAPSHOT_REORGED`。独立复审、验收通过。未向公网广播，现场验收与主网覆盖记录不变。
 
 ### 最佳兑换量第四十八轮（2026-12-13）
 
@@ -1664,89 +1664,89 @@ Avalanche C-Chain 双地址 ExactOut 支持 LFJ v2.1 与 Uniswap V3 双向多跳
 
 [联合验收](integration/tools/acceptance/joint_quote_window.py)按共享选案的外部收付、步骤资金来源、物理池依赖和执行费用核账，避免把中间代币计入最终到账或按落选方案的费用评分。共享选案不套用原有序路径网格的收益差。保留路径超过 16 条且仅发布摘要时明确标记无法核对边的成员资格。复审和验收补齐了已验证但未定价的备选行、策略摘要、执行清单与报价 ID 的校验。
 
-[Rust 集中回归](integration/artifacts/local/quote-round177.aYsKsz/arust177.log)13 组 287 项通过、7 项默认忽略。计划投影示例编译检查、[前端 71 项](integration/artifacts/local/quote-round177.aYsKsz/aui177.log)及[联合窗口 10 项](integration/artifacts/local/quote-round177.aYsKsz/cjoint177.log)通过。[多分叉](integration/artifacts/local/quote-round177.aYsKsz/dag/report.json)两种金额模式的 VERIFIED 报价各尝试两次，合计精调 64 次并披露 `SHARED_DAG_REFINEMENT_LIMIT`，费用后目标与上轮一致。[共享前缀](integration/artifacts/local/quote-round177.aYsKsz/prefix/report.json)分支评估分别为 140、148，未误报共享分支截断。
+Rust 集中回归（历史路径 `integration/artifacts/local/quote-round177.aYsKsz/arust177.log`）13 组 287 项通过、7 项默认忽略。计划投影示例编译检查、前端 71 项（历史路径 `integration/artifacts/local/quote-round177.aYsKsz/aui177.log`）及联合窗口 10 项（历史路径 `integration/artifacts/local/quote-round177.aYsKsz/cjoint177.log`）通过。多分叉（历史路径 `integration/artifacts/local/quote-round177.aYsKsz/dag/report.json`）两种金额模式的 VERIFIED 报价各尝试两次，合计精调 64 次并披露 `SHARED_DAG_REFINEMENT_LIMIT`，费用后目标与上轮一致。共享前缀（历史路径 `integration/artifacts/local/quote-round177.aYsKsz/prefix/report.json`）分支评估分别为 140、148，未误报共享分支截断。
 
-[共享后缀](integration/artifacts/local/quote-round177.aYsKsz/suffix/report.json)双向分支评估分别为 148、152。三类共六份 VERIFIED 报价经独立逐跳复算，金额、余额、费用目标和策略摘要均一致，120 个篡改样本全部拒绝。[定价中断](integration/artifacts/local/quote-round177.aYsKsz/interrupted/report.json)四份报价均重新计算，各尝试三次、累计精调 96 次，同时披露精调上限与定价中断。四组共 32 次回退请求均返回 `409 SNAPSHOT_REORGED`。独立复审与验收通过。以上为本地原版合约和 Geth 回放，现场验收与主网覆盖记录不变。
+共享后缀（历史路径 `integration/artifacts/local/quote-round177.aYsKsz/suffix/report.json`）双向分支评估分别为 148、152。三类共六份 VERIFIED 报价经独立逐跳复算，金额、余额、费用目标和策略摘要均一致，120 个篡改样本全部拒绝。定价中断（历史路径 `integration/artifacts/local/quote-round177.aYsKsz/interrupted/report.json`）四份报价均重新计算，各尝试三次、累计精调 96 次，同时披露精调上限与定价中断。四组共 32 次回退请求均返回 `409 SNAPSHOT_REORGED`。独立复审与验收通过。以上为本地原版合约和 Geth 回放，现场验收与主网覆盖记录不变。
 
 ### 最佳兑换量第四十九轮（2026-12-13）
 
 按 §13.1、§13.6、§23.9 补齐[共享选案的单路线费用对照](dex-router/crates/quote-api/src/candidate_costs/shared_baseline.rs)。`quote-search-policy/195` 保留有序优化器的原始对照，另由 `quality.sharedSingleRouteComparison` 给出最终共享交易相对同一请求下本地已评估单路线的带符号差额。复用已执行的单路线，核对快照、调用方、收款方、计划、池顺序、价格簿及费用。将对照摘要写入选案费用证据。未定价、缺少可比单路线时不展示差额。即使最终交易通过独立验证，对照本身仍是本地执行证据。
 
-[多分叉](integration/artifacts/local/quote-round178.v99X7j/dag/report.json)的 ExactIn 有序方案扣费后多收 487805993782389273，实际胜出的共享方案多收 804267537277866678。ExactOut 有序方案少付 624482046964095391，最终共享方案少付 1026002264254098381，均以对应代币的最小单位计。[联合窗口](integration/tools/acceptance/joint_quote_window.py)对可识别的原版 Router02 单路线逐一复算，按最终选案统计差额，保留验证回退导致的负值。
+多分叉（历史路径 `integration/artifacts/local/quote-round178.v99X7j/dag/report.json`）的 ExactIn 有序方案扣费后多收 487805993782389273，实际胜出的共享方案多收 804267537277866678。ExactOut 有序方案少付 624482046964095391，最终共享方案少付 1026002264254098381，均以对应代币的最小单位计。[联合窗口](integration/tools/acceptance/joint_quote_window.py)对可识别的原版 Router02 单路线逐一复算，按最终选案统计差额，保留验证回退导致的负值。
 
-[Rust 5 组](integration/artifacts/local/quote-round178.v99X7j/arust178.log)198 项通过、7 项默认忽略，前端 72 项、Python 11 项及投影示例编译检查通过。[前端兼容回放](integration/artifacts/local/quote-round178.v99X7j/auiverify178.log)覆盖新旧各六份 VERIFIED 报价。本地 Geth 覆盖[共享前缀](integration/artifacts/local/quote-round178.v99X7j/prefix/report.json)、[共享后缀](integration/artifacts/local/quote-round178.v99X7j/suffix/report.json)、多分叉和[定价中断](integration/artifacts/local/quote-round178.v99X7j/interrupted/report.json)。[16 份报价](integration/artifacts/local/quote-round178.v99X7j/acompare178.log)路线及实际收付与上轮一致，按原池储备、Router 返回和执行费用独立复算通过。384 个篡改样本全部拒绝，32 次回退检查均返回 `409 SNAPSHOT_REORGED`。独立复审与验收通过。其他协议未按此批 Router02 样本证明单路径最优性，主网现场验收仍后置。
+Rust 5 组（历史路径 `integration/artifacts/local/quote-round178.v99X7j/arust178.log`）198 项通过、7 项默认忽略，前端 72 项、Python 11 项及投影示例编译检查通过。前端兼容回放（历史路径 `integration/artifacts/local/quote-round178.v99X7j/auiverify178.log`）覆盖新旧各六份 VERIFIED 报价。本地 Geth 覆盖共享前缀（历史路径 `integration/artifacts/local/quote-round178.v99X7j/prefix/report.json`）、共享后缀（历史路径 `integration/artifacts/local/quote-round178.v99X7j/suffix/report.json`）、多分叉和定价中断（历史路径 `integration/artifacts/local/quote-round178.v99X7j/interrupted/report.json`）。16 份报价（历史路径 `integration/artifacts/local/quote-round178.v99X7j/acompare178.log`）路线及实际收付与上轮一致，按原池储备、Router 返回和执行费用独立复算通过。384 个篡改样本全部拒绝，32 次回退检查均返回 `409 SNAPSHOT_REORGED`。独立复审与验收通过。其他协议未按此批 Router02 样本证明单路径最优性，主网现场验收仍后置。
 
 ### 最佳兑换量第五十轮（2026-12-13）
 
 按 §13.1–13.3、§23.9 修复紧候选上限下按毛额裁剪导致费用后较优直达被挤掉的问题。[正向搜索](dex-router/crates/routing/src/lib.rs)和[反向搜索](dex-router/crates/routing/src/exact_out.rs)在最终截断时先保最佳整单及完整拆单种子，剩余名额中缺少可整单直达时，用已测得的最佳可行直达替换末个未受保护的候选。ExactOut 同时核对付款上限。保留截断计数，不增加探测次数。策略为 `quote-search-policy/196`、正向 V37 和反向 V62。无剩余名额、可用直达未被发现或更早已被过滤时仍可能漏解。
 
-[旧版 c4de6603 对照](integration/artifacts/local/quote-round179.Fz8yVR/abase179.log)四个新增用例中三个失败。[原版 Router02 复验](integration/artifacts/local/quote-round179.Fz8yVR/direct-http/report.json)固定同一块的五池三路线，候选上限为二。两条两跳路线的毛额均好于直达。每种金额模式均保留毛额最优的两跳和直达，披露裁剪一条。固定燃气价格，按测试价格簿将原生币费用换算为目标代币，比例 1:1 时两跳胜出，30000:1 时直达胜出。高估值样本中，ExactIn 相比毛额最优路线净多收 1072600066703258476 个买入币原子单位，ExactOut 净少付 4478118657569695252 个卖出币原子单位。该比例是本地受控输入，不代表市场价格。
+旧版 c4de6603 对照（历史路径 `integration/artifacts/local/quote-round179.Fz8yVR/abase179.log`）四个新增用例中三个失败。原版 Router02 复验（历史路径 `integration/artifacts/local/quote-round179.Fz8yVR/direct-http/report.json`）固定同一块的五池三路线，候选上限为二。两条两跳路线的毛额均好于直达。每种金额模式均保留毛额最优的两跳和直达，披露裁剪一条。固定燃气价格，按测试价格簿将原生币费用换算为目标代币，比例 1:1 时两跳胜出，30000:1 时直达胜出。高估值样本中，ExactIn 相比毛额最优路线净多收 1072600066703258476 个买入币原子单位，ExactOut 净少付 4478118657569695252 个卖出币原子单位。该比例是本地受控输入，不代表市场价格。
 
-[集中回归](integration/artifacts/local/quote-round179.Fz8yVR/asuite179.log)18 组 Rust 347 项通过、7 项默认忽略。新增四例均通过，含双模式费用临界点上下各一个原子单位、唯一名额、付款上限及拆单保护。[联合验收单测](integration/artifacts/local/quote-round179.Fz8yVR/ajoint179.log)12 项、投影示例编译检查、[双向 Geth 共享回放](integration/artifacts/local/quote-round179.Fz8yVR/dag/report.json)与[前端六份新旧报价](integration/artifacts/local/quote-round179.Fz8yVR/afront179.log)均通过。独立复核六份报价的策略与路径摘要，30 个篡改样本全部拒绝。未广播公网交易，主网覆盖及现场待验项不变。
+集中回归（历史路径 `integration/artifacts/local/quote-round179.Fz8yVR/asuite179.log`）18 组 Rust 347 项通过、7 项默认忽略。新增四例均通过，含双模式费用临界点上下各一个原子单位、唯一名额、付款上限及拆单保护。联合验收单测（历史路径 `integration/artifacts/local/quote-round179.Fz8yVR/ajoint179.log`）12 项、投影示例编译检查、双向 Geth 共享回放（历史路径 `integration/artifacts/local/quote-round179.Fz8yVR/dag/report.json`）与前端六份新旧报价（历史路径 `integration/artifacts/local/quote-round179.Fz8yVR/afront179.log`）均通过。独立复核六份报价的策略与路径摘要，30 个篡改样本全部拒绝。未广播公网交易，主网覆盖及现场待验项不变。
 
 ### 最佳兑换量第五十一轮（2026-12-13）
 
 按 §13.1–13.4、§23.9 补齐候选保留之后的计费顺序。路径保留上限、分配评估上限和执行计费上限各自生效。首批整单可比较名额取拆单预留后的整单名额、评估上限和计费上限三者最小值。当名额至少为二且最佳可行直连排在名额外时，[ExactIn](dex-router/crates/optimizer/src/search.rs) 和 [ExactOut](dex-router/crates/optimizer/src/exact_out.rs) 保持毛额最佳在前，将该直连调到第二位。仅调整有限计费排序，不额外请求仿真。策略 `quote-search-policy/197` 披露 `singleRouteCostSeedOrder`。预算耗尽仍可能错过未计费方案。
 
-[旧版 fba9e428 对照](integration/artifacts/local/quote-round180.HvY3nZ/bbase180.log)在三条路径保留、两次计费及三次计费但仅两次评估时均先取两条多跳。新版[双向回归](dex-router/crates/optimizer/tests/candidate_costs.rs)覆盖这两种上限、单名额、充足名额、部分输入及超出付款上限的直连。
+旧版 fba9e428 对照（历史路径 `integration/artifacts/local/quote-round180.HvY3nZ/bbase180.log`）在三条路径保留、两次计费及三次计费但仅两次评估时均先取两条多跳。新版[双向回归](dex-router/crates/optimizer/tests/candidate_costs.rs)覆盖这两种上限、单名额、充足名额、部分输入及超出付款上限的直连。
 
-[原版 Router02 回放](integration/artifacts/local/quote-round180.HvY3nZ/direct-final/report.json)在同一五池快照下核对两种金额模式、两种估值和两组预算，共 8 个 HTTP 场景、12 次独立执行回放。按原合约六份交易回执枚举三条路线，低估值两跳胜出，高估值直连胜出。保留三条且限两次计费时，低估值下两条路线由零费用界排除，高估值下披露 `SIMULATION_LIMIT` 和 `PRICING_INTERRUPTED`，再次请求重新计费，净额一致。测试价格为受控输入。
+原版 Router02 回放（历史路径 `integration/artifacts/local/quote-round180.HvY3nZ/direct-final/report.json`）在同一五池快照下核对两种金额模式、两种估值和两组预算，共 8 个 HTTP 场景、12 次独立执行回放。按原合约六份交易回执枚举三条路线，低估值两跳胜出，高估值直连胜出。保留三条且限两次计费时，低估值下两条路线由零费用界排除，高估值下披露 `SIMULATION_LIMIT` 和 `PRICING_INTERRUPTED`，再次请求重新计费，净额一致。测试价格为受控输入。
 
-[集中回归](integration/artifacts/local/quote-round180.HvY3nZ/bsuite180.log) 18 组 Rust 通过 351 项，忽略 7 项。示例编译检查、12 项 Python 测试、/195 与 /196 历史报价和篡改拒绝验证通过。并发首测遇到单次仿真超时及共享池报价在重组断言前过期。保持时限不变，串行复跑直连和 [Geth 双向共享池重组](integration/artifacts/local/quote-round180.HvY3nZ/dag-final/report.json)通过。前端复验 6 份报价并拒绝 228 次篡改。独立审查与验收通过本轮范围，未验证主网负载表现。主网固定金额覆盖仍为 52/64，现场验收后补。
+集中回归（历史路径 `integration/artifacts/local/quote-round180.HvY3nZ/bsuite180.log`） 18 组 Rust 通过 351 项，忽略 7 项。示例编译检查、12 项 Python 测试、/195 与 /196 历史报价和篡改拒绝验证通过。并发首测遇到单次仿真超时及共享池报价在重组断言前过期。保持时限不变，串行复跑直连和 Geth 双向共享池重组（历史路径 `integration/artifacts/local/quote-round180.HvY3nZ/dag-final/report.json`）通过。前端复验 6 份报价并拒绝 228 次篡改。独立审查与验收通过本轮范围，未验证主网负载表现。主网固定金额覆盖仍为 52/64，现场验收后补。
 
 ### 最佳兑换量第五十二轮（2026-12-13）
 
 按 §15.5、WP16 补齐[免地址估算合并](dex-router/crates/quote-api/src/estimate/flight.rs)。同实例重叠请求在报价视图、配置、完整估算参数和遍历起点一致时共享一次数学计算。每个请求仍独立鉴权、计入请求配额、累计遍历消耗、核对视图和状态策略。计算沿用首个请求的截止时间，后加入者也可能随其超时。最后一位等待者退出时通知取消，计算退出时回收名额。估算结果不进入持久缓存，不生成可执行报价编号。[运行指标与限制](dex-router/README.md#免地址估算的并发合并)
 
-[旧版 7d70c71c](integration/artifacts/local/quote-round181.TW8nJz/abase181.log)在单计算名额下对重复请求返回 HTTP 429。[新版 HTTP 验收](dex-router/crates/quote-api/tests/estimate_flight.rs)双向各 8 个相同请求均返回成功，每组启动一次计算，合并 7 次。改变金额、付款上限或推进视图后不能借用旧计算。放行后，两个快照卖出 100 分别收到 90、181，买入 100 分别需支付 112、53，与独立整数复算一致。
+旧版 7d70c71c（历史路径 `integration/artifacts/local/quote-round181.TW8nJz/abase181.log`）在单计算名额下对重复请求返回 HTTP 429。[新版 HTTP 验收](dex-router/crates/quote-api/tests/estimate_flight.rs)双向各 8 个相同请求均返回成功，每组启动一次计算，合并 7 次。改变金额、付款上限或推进视图后不能借用旧计算。放行后，两个快照卖出 100 分别收到 90、181，买入 100 分别需支付 112、53，与独立整数复算一致。
 
-[集中回归](integration/artifacts/local/quote-round181.TW8nJz/asuite181.log) 13 组 217 项通过、7 项忽略，[格式调整后复验](integration/artifacts/local/quote-round181.TW8nJz/final181.log)通过。独立验收重复双向并发 5 轮，取消、错误恢复和遍历预算隔离 20 轮均通过，代码复审通过。覆盖本地受控并发，未测主网峰值和尾延迟。主网固定金额仍为 52/64，现场验收后补。
+集中回归（历史路径 `integration/artifacts/local/quote-round181.TW8nJz/asuite181.log`） 13 组 217 项通过、7 项忽略，格式调整后复验（历史路径 `integration/artifacts/local/quote-round181.TW8nJz/final181.log`）通过。独立验收重复双向并发 5 轮，取消、错误恢复和遍历预算隔离 20 轮均通过，代码复审通过。覆盖本地受控并发，未测主网峰值和尾延迟。主网固定金额仍为 52/64，现场验收后补。
 
 ### 最佳兑换量第五十三轮（2026-12-13）
 
 按 §15.5 和 WP16 将带地址 ExactIn、ExactOut 的哈希前缀分片锁替换为[按链和完整请求哈希协调](dex-router/crates/quote-api/src/quote_flight.rs)。缓存判断和登记在同一临界区完成，只有获得计算名额才登记。阻塞计算持有登记到退出，等待者受各自的截止时间约束，醒来后重新核对缓存。不同请求的有效 FAST 缓存无需等待其他计算。需要复核的 VERIFIED 命中仍申请名额并独立核验证据。[并发与缓存说明](dex-router/README.md#带地址报价的并发与缓存)
 
-[旧版 13a54d05 对照](integration/artifacts/local/quote-round182.f9j0AQ/abase182.log)将同链单名额计算暂停后，不同金额的有效缓存命中等待 2 秒超时。[新版 HTTP 用例](dex-router/crates/quote-api/tests/quote_flight.rs)覆盖双向缓存命中且有效期不变、同键等待复用、异键有名额时并行及容量耗尽返回 429。独立重复 3 次通过，整数枚举核对卖出 100、101 分别得到 90、91，买入 100、101 最少支付 112、113。
+旧版 13a54d05 对照（历史路径 `integration/artifacts/local/quote-round182.f9j0AQ/abase182.log`）将同链单名额计算暂停后，不同金额的有效缓存命中等待 2 秒超时。[新版 HTTP 用例](dex-router/crates/quote-api/tests/quote_flight.rs)覆盖双向缓存命中且有效期不变、同键等待复用、异键有名额时并行及容量耗尽返回 429。独立重复 3 次通过，整数枚举核对卖出 100、101 分别得到 90、91，买入 100、101 最少支付 112、113。
 
-[集中回归](integration/artifacts/local/quote-round182.f9j0AQ/asuite182.log) 14 组共 218 项通过，7 项忽略。[本地 Geth 双向共享池回放](integration/artifacts/local/quote-round182.f9j0AQ/dag/report.json)验证统一与旧版接口复用 VERIFIED 报价、执行证据绑定和重组拒绝。独立审查和验收通过本轮范围。同键 VERIFIED 复核结束会唤醒所有等待者，热点并发下的锁竞争和尾延迟待实测。主网固定金额覆盖仍为 52/64，现场验收后补。
+集中回归（历史路径 `integration/artifacts/local/quote-round182.f9j0AQ/asuite182.log`） 14 组共 218 项通过，7 项忽略。本地 Geth 双向共享池回放（历史路径 `integration/artifacts/local/quote-round182.f9j0AQ/dag/report.json`）验证统一与旧版接口复用 VERIFIED 报价、执行证据绑定和重组拒绝。独立审查和验收通过本轮范围。同键 VERIFIED 复核结束会唤醒所有等待者，热点并发下的锁竞争和尾延迟待实测。主网固定金额覆盖仍为 52/64，现场验收后补。
 
 ### 最佳兑换量第五十四轮（2026-12-13）
 
 按 WP16 处理同键 VERIFIED 复核反复唤醒所有等待者的问题。[按链和完整键排队](dex-router/crates/quote-api/src/quote_flight.rs)，计算退出后先还计算许可再交接下一位。等待者重新核对截止时间、缓存和复核所需的计算容量。被选中后取消或超时会继续交接。每链不同队列数受 `quote_concurrency` 限制，已归还许可但尚有等待者时仍算一个队列。达到上限会拒绝新键计算，保留无关 FAST 缓存命中。
 
-[固定调度对照](dex-router/crates/quote-api/src/quote_flight/contention.rs)给 64 位等待者各自的唤醒计数器，每轮变更缓存并轮询当次被唤醒的任务。[旧版 60d23a96](integration/artifacts/local/quote-round183.dfB6Ct/abase183.log)共 2,080 次，[新版](integration/artifacts/local/quote-round183.dfB6Ct/final183.log)共 64 次，仍逐个获取新缓存及复核许可。该差值只代表此调度下的唤醒次数。[集中回归](integration/artifacts/local/quote-round183.dfB6Ct/asuite183.log) 10 组通过 211 项，7 项忽略。补充队列表满的边界用例后，6 项并发复验全部通过，独立重复 8 轮通过。
+[固定调度对照](dex-router/crates/quote-api/src/quote_flight/contention.rs)给 64 位等待者各自的唤醒计数器，每轮变更缓存并轮询当次被唤醒的任务。旧版 60d23a96（历史路径 `integration/artifacts/local/quote-round183.dfB6Ct/abase183.log`）共 2,080 次，新版（历史路径 `integration/artifacts/local/quote-round183.dfB6Ct/final183.log`）共 64 次，仍逐个获取新缓存及复核许可。该差值只代表此调度下的唤醒次数。集中回归（历史路径 `integration/artifacts/local/quote-round183.dfB6Ct/asuite183.log`） 10 组通过 211 项，7 项忽略。补充队列表满的边界用例后，6 项并发复验全部通过，独立重复 8 轮通过。
 
-[本地 Geth 双向回放](integration/artifacts/local/quote-round183.dfB6Ct/dag/report.json)启用 `XONE_VERIFIED_BURST=1`，每种模式从统一和旧版接口各并发发起两次同键 VERIFIED 缓存请求。四个客户端请求共同重叠时间分别为 26.71 和 28.09 毫秒。8 项均成功，耗时 27.05–104.00 毫秒，报价、期限及证据一致，按响应时点更新状态年龄。重组后旧报价和构建均拒绝。样本不足以推算主网 P99。固定金额主网覆盖仍为 52/64，现场验收后补。
+本地 Geth 双向回放（历史路径 `integration/artifacts/local/quote-round183.dfB6Ct/dag/report.json`）启用 `XONE_VERIFIED_BURST=1`，每种模式从统一和旧版接口各并发发起两次同键 VERIFIED 缓存请求。四个客户端请求共同重叠时间分别为 26.71 和 28.09 毫秒。8 项均成功，耗时 27.05–104.00 毫秒，报价、期限及证据一致，按响应时点更新状态年龄。重组后旧报价和构建均拒绝。样本不足以推算主网 P99。固定金额主网覆盖仍为 52/64，现场验收后补。
 
 ### 最佳兑换量第五十五轮（2026-12-13）
 
-按 §14.1、§15.5、§23.9 修复固定金额回放只检查部分报价字段的问题。[离线复算](integration/tools/acceptance/grid_commitment.py)从固定 FAST 请求、快照、金额和路径重建搜索策略、请求摘要、计划、执行绑定、逐跳结算及报价编号。原始和派生 EVM 网格、常规进程和本地 Bank 分别校验适用的完整路线、协议视图和配置。独立审查发现整组替换协议视图、更改 ExactOut 工厂或改写搜索上限后重算下游摘要仍能通过，已补齐固定样本约束。[旧版 f06f7088](integration/artifacts/local/quote-round184.wsrLDH/bbase184.log)接受 40 个变异，新版全部拒绝。[20 项网格测试及三服务契约](integration/artifacts/local/quote-round184.wsrLDH/btests184.log)通过。
+按 §14.1、§15.5、§23.9 修复固定金额回放只检查部分报价字段的问题。[离线复算](integration/tools/acceptance/grid_commitment.py)从固定 FAST 请求、快照、金额和路径重建搜索策略、请求摘要、计划、执行绑定、逐跳结算及报价编号。原始和派生 EVM 网格、常规进程和本地 Bank 分别校验适用的完整路线、协议视图和配置。独立审查发现整组替换协议视图、更改 ExactOut 工厂或改写搜索上限后重算下游摘要仍能通过，已补齐固定样本约束。旧版 f06f7088（历史路径 `integration/artifacts/local/quote-round184.wsrLDH/bbase184.log`）接受 40 个变异，新版全部拒绝。20 项网格测试及三服务契约（历史路径 `integration/artifacts/local/quote-round184.wsrLDH/btests184.log`）通过。
 
-[原合约金额对照](integration/artifacts/local/quote-round184.wsrLDH/plan-vm.json) 56 条金额一致。原始 46 份计划和补齐同块状态后的 56 份计划均通过绑定复验。按[常规进程证据](integration/artifacts/local/quote-round184.wsrLDH/final-comparison.json)可核对 50/56 份，含 Base 与 OP 本次进程回放 8 份。Ethereum 两个 Uniswap V2 池和 BSC Pancake V2 池缺工厂双向证明，严格检查按预期返回非零。派生结果不填补这 6 份缺口。
+原合约金额对照（历史路径 `integration/artifacts/local/quote-round184.wsrLDH/plan-vm.json`） 56 条金额一致。原始 46 份计划和补齐同块状态后的 56 份计划均通过绑定复验。按常规进程证据（历史路径 `integration/artifacts/local/quote-round184.wsrLDH/final-comparison.json`）可核对 50/56 份，含 Base 与 OP 本次进程回放 8 份。Ethereum 两个 Uniswap V2 池和 BSC Pancake V2 池缺工厂双向证明，严格检查按预期返回非零。派生结果不填补这 6 份缺口。
 
-[本地 Bank](integration/artifacts/local/quote-round184.wsrLDH/bank-final.json) 16 条计划、20 跳与原生数学一致。[Solana 分槽复验](integration/artifacts/local/quote-round184.wsrLDH/final-bound-verified.json) 12 格与受控原 SBF 程序核对通过，不代表同一冻结 Bank 或生产指令已执行。[严格主网矩阵](integration/artifacts/local/quote-round184.wsrLDH/matrix.json)仍为 52/64。未广播交易。
+本地 Bank（历史路径 `integration/artifacts/local/quote-round184.wsrLDH/bank-final.json`） 16 条计划、20 跳与原生数学一致。Solana 分槽复验（历史路径 `integration/artifacts/local/quote-round184.wsrLDH/final-bound-verified.json`） 12 格与受控原 SBF 程序核对通过，不代表同一冻结 Bank 或生产指令已执行。严格主网矩阵（历史路径 `integration/artifacts/local/quote-round184.wsrLDH/matrix.json`）仍为 52/64。未广播交易。
 
 ### 最佳兑换量第五十六轮（2026-12-13）
 
 修复双向路由按分片价格裁剪时遗漏整单优价直达池的问题。在保留整单后备路线和完整拆单组合后，优先用可替换的直达名额保留整单最优且满足输入上限的直达池，不增加候选预算。搜索策略升至 /198，保留历史报价复验。
 
-[旧版 e2007930](integration/artifacts/local/quote-round185.z6LIVZ/bbase185.log)两项新增回归均失败。独立整数枚举比较四条单路和任意两路的所有非零切分。固定 10,000 原子单位、每跳成本 500 时，ExactIn 净收从 9,232 增至 9,371，ExactOut 总付从 10,769 降至 10,632。每跳成本 200 时两跳路线仍胜出。该结果仅覆盖指定样本，另一共享池样本在现有搜索预算下仍比穷举少收 13 或多付 145 个原子单位。
+旧版 e2007930（历史路径 `integration/artifacts/local/quote-round185.z6LIVZ/bbase185.log`）两项新增回归均失败。独立整数枚举比较四条单路和任意两路的所有非零切分。固定 10,000 原子单位、每跳成本 500 时，ExactIn 净收从 9,232 增至 9,371，ExactOut 总付从 10,769 降至 10,632。每跳成本 200 时两跳路线仍胜出。该结果仅覆盖指定样本，另一共享池样本在现有搜索预算下仍比穷举少收 13 或多付 145 个原子单位。
 
-[Rust 回归](integration/artifacts/local/quote-round185.z6LIVZ/asuite185.log) 18 组 362 项通过、7 项忽略。[固定 EVM 原合约](integration/artifacts/local/quote-round185.z6LIVZ/avm185.log) 56 条及[本地 Bank](integration/artifacts/local/quote-round185.z6LIVZ/abank185.log) 16 条共 20 跳分别通过金额对照。[本地 Geth 跨块及并发复验](integration/artifacts/local/quote-round185.z6LIVZ/ageth185.log)通过。[新版](integration/artifacts/local/quote-round185.z6LIVZ/afront185.log)与[历史版](integration/artifacts/local/quote-round185.z6LIVZ/afrontold185.log)前端复验各通过 6 份报价、拒绝 228 个变异。现场验收另行补齐，未广播交易。
+Rust 回归（历史路径 `integration/artifacts/local/quote-round185.z6LIVZ/asuite185.log`） 18 组 362 项通过、7 项忽略。固定 EVM 原合约（历史路径 `integration/artifacts/local/quote-round185.z6LIVZ/avm185.log`） 56 条及本地 Bank（历史路径 `integration/artifacts/local/quote-round185.z6LIVZ/abank185.log`） 16 条共 20 跳分别通过金额对照。本地 Geth 跨块及并发复验（历史路径 `integration/artifacts/local/quote-round185.z6LIVZ/ageth185.log`）通过。新版（历史路径 `integration/artifacts/local/quote-round185.z6LIVZ/afront185.log`）与历史版（历史路径 `integration/artifacts/local/quote-round185.z6LIVZ/afrontold185.log`）前端复验各通过 6 份报价、拒绝 228 个变异。现场验收另行补齐，未广播交易。
 
 ### 最佳兑换量第五十七轮（2026-12-13）
 
 按 §13.4、§13.5、§23.9 改进[共享 V2 路径图](dex-router/crates/optimizer/src/shared_v2/dag.rs)的嵌套分叉分配。串联曲线与并联等效储备用来估计边际相等的位置。上层取整会影响后续多跳，按子树高度分配交点附近的试算次数。曲线试算最多用 16 次，和自适应精调合计最多 32 次，始终以完整整数重放决定是否采用。无可行初始解时继续按原顺序寻找能满足付款上限的分配。搜索策略升至 /199，路径图候选升至 /7。[本地复跑](dex-router/README.md#核对共享-v2-路径图的拆单质量)
 
-[旧版 34b2a42f](integration/artifacts/local/quote-round186.jXzBjM/cbase186.log)在相同的五池测试中有三项未达到穷举值。初版等深分支已达最优，不等深 ExactIn 却比旧版少收 4 个原子单位，已调整预算分配并将四项验收全部收紧为零差。[最终结果](integration/artifacts/local/quote-round186.jXzBjM/bfocus186.log)与独立穷举 34,991,738 种正整数分配一致。固定 4,096 个原子单位，等深 ExactIn 到账 269,843 → 269,856，ExactOut 付款 844,417 → 844,272。不等深 ExactIn 到账 275,386 → 275,395，ExactOut 付款仍为 794,301。四项均使用 66 个分支评估单位和 32 次精调，均披露预算截断。零差仅适用于上述固定拓扑和输入。
+旧版 34b2a42f（历史路径 `integration/artifacts/local/quote-round186.jXzBjM/cbase186.log`）在相同的五池测试中有三项未达到穷举值。初版等深分支已达最优，不等深 ExactIn 却比旧版少收 4 个原子单位，已调整预算分配并将四项验收全部收紧为零差。最终结果（历史路径 `integration/artifacts/local/quote-round186.jXzBjM/bfocus186.log`）与独立穷举 34,991,738 种正整数分配一致。固定 4,096 个原子单位，等深 ExactIn 到账 269,843 → 269,856，ExactOut 付款 844,417 → 844,272。不等深 ExactIn 到账 275,386 → 275,395，ExactOut 付款仍为 794,301。四项均使用 66 个分支评估单位和 32 次精调，均披露预算截断。零差仅适用于上述固定拓扑和输入。
 
-[最终 Rust 回归](integration/artifacts/local/quote-round186.jXzBjM/bsuite186.log) 17 组 339 项通过，7 项忽略。[网格与联合窗口](integration/artifacts/local/quote-round186.jXzBjM/cchecks186.log) 32 项通过。[原合约金额](integration/artifacts/local/quote-round186.jXzBjM/cvm186.log) 56 条与[本地 Bank](integration/artifacts/local/quote-round186.jXzBjM/cbank186.log) 16 条、20 跳复算一致。[两批网格逐字段对比](integration/artifacts/local/quote-round186.jXzBjM/ccompare186.log)只有配置发布标识、时间和相关绑定摘要变化。并行运行时 Geth 回退检查前报价已过期，保持有效期不变，[单独复跑](integration/artifacts/local/quote-round186.jXzBjM/cgeth186.log)两种金额模式的跨块刷新、并发缓存和回退检查均通过。[新版](integration/artifacts/local/quote-round186.jXzBjM/cfront186.log)和[历史版](integration/artifacts/local/quote-round186.jXzBjM/afrontold186.log)前端各通过 6 份报价并拒绝 228 个变异。未向公网广播交易，现场验收范围不变。
+最终 Rust 回归（历史路径 `integration/artifacts/local/quote-round186.jXzBjM/bsuite186.log`） 17 组 339 项通过，7 项忽略。网格与联合窗口（历史路径 `integration/artifacts/local/quote-round186.jXzBjM/cchecks186.log`） 32 项通过。原合约金额（历史路径 `integration/artifacts/local/quote-round186.jXzBjM/cvm186.log`） 56 条与本地 Bank（历史路径 `integration/artifacts/local/quote-round186.jXzBjM/cbank186.log`） 16 条、20 跳复算一致。两批网格逐字段对比（历史路径 `integration/artifacts/local/quote-round186.jXzBjM/ccompare186.log`）只有配置发布标识、时间和相关绑定摘要变化。并行运行时 Geth 回退检查前报价已过期，保持有效期不变，单独复跑（历史路径 `integration/artifacts/local/quote-round186.jXzBjM/cgeth186.log`）两种金额模式的跨块刷新、并发缓存和回退检查均通过。新版（历史路径 `integration/artifacts/local/quote-round186.jXzBjM/cfront186.log`）和历史版（历史路径 `integration/artifacts/local/quote-round186.jXzBjM/afrontold186.log`）前端各通过 6 份报价并拒绝 228 个变异。未向公网广播交易，现场验收范围不变。
 
 ### 最佳兑换量第五十八轮（2026-12-13）
 
 按 §13.1、§23.9 和 WP18 接入 [Arbitrum One 数据费估计](dex-router/crates/quote-api/src/arbitrum_fee.rs)。显式配置 `simulation.arbitrum_fee_rpc_url` 后向该链配置中的指定节点查询 [NodeInterface](https://github.com/OffchainLabs/nitro-contracts/blob/main/src/node-interface/NodeInterface.sol)。按源块 H 的规范哈希、调用方、目标、交易数据与费用上下文请求，核对链、块头和基础费。L1 数据费估计与本地 H+1 仿真的付款人净扣款相加后统一换算，原扣款和估计值分别披露。未配置、超时或锚不符时不以本地执行费替代合计参与排序。估计证据随费用摘要绑定，前端复算调用数据与金额。审查发现预备交易的费用标识可能不兼容，已将预备交易和签名重放排除，独立复审和验收通过。
 
-[双向受控样本](dex-router/crates/quote-api/src/candidate_costs.rs)采用一比一估值，两候选本地扣款均为 3，数据费各为 6、1。ExactIn 净收从 9、7 变为 3、6，ExactOut 总付从 13、15 变为 19、16，两种模式都改选第二条。[初次 Rust 回归](integration/artifacts/local/quote-round187.Bs7Yo5/asuite187.log) 14 组 247 项通过、8 项忽略。[兼容性修正后复验](integration/artifacts/local/quote-round187.Bs7Yo5/bsuite187.log) 6 组 195 项通过、7 项忽略，包含前一批的相关用例。[前端](integration/artifacts/local/quote-round187.Bs7Yo5/afront187.log) 71 项和[网格与联合窗口](integration/artifacts/local/quote-round187.Bs7Yo5/achecks187.log) 32 项通过。[原合约](integration/artifacts/local/quote-round187.Bs7Yo5/avm187.log) 56 条及[本地 Bank](integration/artifacts/local/quote-round187.Bs7Yo5/abank187.log) 16 条、20 跳金额一致。
+[双向受控样本](dex-router/crates/quote-api/src/candidate_costs.rs)采用一比一估值，两候选本地扣款均为 3，数据费各为 6、1。ExactIn 净收从 9、7 变为 3、6，ExactOut 总付从 13、15 变为 19、16，两种模式都改选第二条。初次 Rust 回归（历史路径 `integration/artifacts/local/quote-round187.Bs7Yo5/asuite187.log`） 14 组 247 项通过、8 项忽略。兼容性修正后复验（历史路径 `integration/artifacts/local/quote-round187.Bs7Yo5/bsuite187.log`） 6 组 195 项通过、7 项忽略，包含前一批的相关用例。前端（历史路径 `integration/artifacts/local/quote-round187.Bs7Yo5/afront187.log`） 71 项和网格与联合窗口（历史路径 `integration/artifacts/local/quote-round187.Bs7Yo5/achecks187.log`） 32 项通过。原合约（历史路径 `integration/artifacts/local/quote-round187.Bs7Yo5/avm187.log`） 56 条及本地 Bank（历史路径 `integration/artifacts/local/quote-round187.Bs7Yo5/abank187.log`） 16 条、20 跳金额一致。
 
 节点费用测试使用本地模拟服务。V3 仿真仍依赖已有 EVM 分叉环境，完整 Nitro 执行适配及真实节点同块端到端核验尚未完成。上述结果不计入主网费用或真实成交验收，未广播交易。
 
@@ -1756,147 +1756,147 @@ Avalanche C-Chain 双地址 ExactOut 支持 LFJ v2.1 与 Uniswap V3 双向多跳
 
 [准入检查](dex-router/crates/quote-api/src/tenant.rs)覆盖统一与旧版双向报价、免地址估算、结果复用、构建和仿真。按链、快照来源、流动性来源、金额方向和验证级别限制访问。同高度替换快照来源时，旧报价的构建和仿真同时要求原来源与当前来源获准。链和池查询在可见范围内过滤、判断重名。审查发现不可用链的错误响应仍可能返回未获准来源的区块水位，已对双向错误响应补充来源检查，同时按租户策略过滤报价选项和可用操作。
 
-[综合回归](integration/artifacts/local/quote-round188.8OSjEL/asuite188.log) 21 组 289 项通过、7 项忽略。[修正后复验](integration/artifacts/local/quote-round188.8OSjEL/bsuite188.log) 8 组 227 项通过、7 项忽略，两批有重复用例。独立验收复跑[租户 HTTP](dex-router/crates/quote-api/tests/tenant_quota.rs) 6 项、私有副本 1 项、配置 2 项，全部通过。独立复审通过。现场验收另行补齐，未广播交易。
+综合回归（历史路径 `integration/artifacts/local/quote-round188.8OSjEL/asuite188.log`） 21 组 289 项通过、7 项忽略。修正后复验（历史路径 `integration/artifacts/local/quote-round188.8OSjEL/bsuite188.log`） 8 组 227 项通过、7 项忽略，两批有重复用例。独立验收复跑[租户 HTTP](dex-router/crates/quote-api/tests/tenant_quota.rs) 6 项、私有副本 1 项、配置 2 项，全部通过。独立复审通过。现场验收另行补齐，未广播交易。
 
 ### 最佳兑换量第六十轮（2026-12-13）
 
 [Arbitrum One V3 本地估算](dex-router/README.md#复跑-arbitrum-one-v3-本地估算)接入普通 V3 报价和仿真。区分 L2 状态高度、执行高度和合约读取的 L1 高度，允许直接后继区块与源块同秒。修复普通 V3 意外进入 V2 包装资金检查的问题。前端复核费用承诺并标示估算，不能据此升级为 VERIFIED 或准备签名。
 
-[归档核对](integration/artifacts/local/quote-round189.PngkYa/aarchive189.log)复算了 528150485 和 528150486 的区块头哈希。[四格回放](integration/artifacts/local/quote-round189.PngkYa/arb-c/report.json)另用受控状态、原版 V3 合约、模拟 L1 费用节点和测试价本。双向 ExactIn 输入 1000000 均得到 996999，扣费后分别为 996709、996729。ExactOut 输出 1000000 均需输入 1003012，含费分别为 1003304、1003286。独立整数复算、API、模拟余额差和 Ganache 合约执行的毛额一致。前端接受四份费用承诺并拒绝篡改，八次强制独立验证均返回 `INDEPENDENT_SIMULATION_UNAVAILABLE`。未验证 Nitro 主网状态或真实费用，未广播交易。
+归档核对（历史路径 `integration/artifacts/local/quote-round189.PngkYa/aarchive189.log`）复算了 528150485 和 528150486 的区块头哈希。四格回放（历史路径 `integration/artifacts/local/quote-round189.PngkYa/arb-c/report.json`）另用受控状态、原版 V3 合约、模拟 L1 费用节点和测试价本。双向 ExactIn 输入 1000000 均得到 996999，扣费后分别为 996709、996729。ExactOut 输出 1000000 均需输入 1003012，含费分别为 1003304、1003286。独立整数复算、API、模拟余额差和 Ganache 合约执行的毛额一致。前端接受四份费用承诺并拒绝篡改，八次强制独立验证均返回 `INDEPENDENT_SIMULATION_UNAVAILABLE`。未验证 Nitro 主网状态或真实费用，未广播交易。
 
-[初次回归](integration/artifacts/local/quote-round189.PngkYa/asuite189.log)暴露两项测试问题。报价过期用例给缓存创建预留一秒，再等待过期。Prague 已受支持，补测缺失和错误费用上下文在读状态前被拒绝，正确上下文执行成功。[最终 Rust 回归](integration/artifacts/local/quote-round189.PngkYa/csuite189.log) 14 组 311 项通过、41 项忽略。[前端](integration/artifacts/local/quote-round189.PngkYa/afront189.log) 71 项通过。独立复审和本地验收通过。单池回放尚未覆盖同币对不同费率池的净额竞争。
+初次回归（历史路径 `integration/artifacts/local/quote-round189.PngkYa/asuite189.log`）暴露两项测试问题。报价过期用例给缓存创建预留一秒，再等待过期。Prague 已受支持，补测缺失和错误费用上下文在读状态前被拒绝，正确上下文执行成功。最终 Rust 回归（历史路径 `integration/artifacts/local/quote-round189.PngkYa/csuite189.log`） 14 组 311 项通过、41 项忽略。前端（历史路径 `integration/artifacts/local/quote-round189.PngkYa/afront189.log`） 71 项通过。独立复审和本地验收通过。单池回放尚未覆盖同币对不同费率池的净额竞争。
 
 ### 最佳兑换量第六十一轮（2026-12-13）
 
 按 §13.1–13.3 对同币对多池的费用排序做[双池对照](dex-router/README.md#复跑-arbitrum-one-v3-本地估算)。在相同快照中部署费率 500 和 3000 的两个原版 V3 池。用正常 HTTP 报价逐条核对询费交易数据，分别执行获选与未获选的候选，在每笔后恢复 Ganache 快照。按回执 Gas 用量和测试单价计算本地费用，再计入模拟 L1 数据费。[独立计算](integration/tools/acceptance/arbitrum_v3_oracle.cjs)逐笔核对双池的毛额、费用、净额和获选计划。
 
-[最终回放](integration/artifacts/local/quote-round190.6VSErt/arb-b/report.json)覆盖单池基线和两组双池报价，共 12 格、20 笔本地执行。固定输入或输出 85000，双向毛额最优均为 500 档。数据费相同时四格都选 500 档。仅将该档的模拟 L1 Gas 从 321 提至 250000 后，四格都选 3000 档。相对继续用 500 档，ExactIn 双向多得 287、288 个原子单位，ExactOut 少付 286、287 个原子单位。此项验证限定为单路径、两池、测试价本和本地模拟费用，未核对真实 Nitro 费用或广播交易。
+最终回放（历史路径 `integration/artifacts/local/quote-round190.6VSErt/arb-b/report.json`）覆盖单池基线和两组双池报价，共 12 格、20 笔本地执行。固定输入或输出 85000，双向毛额最优均为 500 档。数据费相同时四格都选 500 档。仅将该档的模拟 L1 Gas 从 321 提至 250000 后，四格都选 3000 档。相对继续用 500 档，ExactIn 双向多得 287、288 个原子单位，ExactOut 少付 286、287 个原子单位。此项验证限定为单路径、两池、测试价本和本地模拟费用，未核对真实 Nitro 费用或广播交易。
 
-[Rust 回归](integration/artifacts/local/quote-round190.6VSErt/asuite190.log) 5 组 214 项通过、13 项忽略。[前端费用](integration/artifacts/local/quote-round190.6VSErt/afront190.log) 5 项通过。修复费用模拟服务断言失败时的子进程清理，[故障复验](integration/artifacts/local/quote-round190.6VSErt/cleanup190.log)确认返回 500、保留原始错误且没有遗留回放 API 进程。独立复审通过。
+Rust 回归（历史路径 `integration/artifacts/local/quote-round190.6VSErt/asuite190.log`） 5 组 214 项通过、13 项忽略。前端费用（历史路径 `integration/artifacts/local/quote-round190.6VSErt/afront190.log`） 5 项通过。修复费用模拟服务断言失败时的子进程清理，故障复验（历史路径 `integration/artifacts/local/quote-round190.6VSErt/cleanup190.log`）确认返回 500、保留原始错误且没有遗留回放 API 进程。独立复审通过。
 
 ### 最佳兑换量第六十二轮（2026-12-13）
 
-按 §13.1–13.6 增加[双池拆单与预算回放](dex-router/README.md#复跑双池拆单与预算截断)。[首次回放](integration/artifacts/local/quote-round191.04Pnhp/aarb191.log)发现 16 次候选仿真仍可能中断网格外精调。改为按实际中断计数、仿真次数、截断原因和前端文字交叉验证。达到上限本身不代表有遗漏。
+按 §13.1–13.6 增加[双池拆单与预算回放](dex-router/README.md#复跑双池拆单与预算截断)。首次回放（历史路径 `integration/artifacts/local/quote-round191.04Pnhp/aarb191.log`）发现 16 次候选仿真仍可能中断网格外精调。改为按实际中断计数、仿真次数、截断原因和前端文字交叉验证。达到上限本身不代表有遗漏。
 
-[拆单回放](integration/artifacts/local/quote-round191.04Pnhp/arb-b/report.json) 12 组报价、132 笔候选、252 条兑换腿。固定输入或输出 3000000，四组同数据费报价均选拆单。只提高拆单数据费后均选 500 档整单。仿真预算仅一次时也选该整单。全部 12 组均有尚未评估的方案，接口和前端均披露截断。原合约逐腿日志和余额差与计划一致，已执行候选中无更优净额。[原场景](integration/artifacts/local/quote-round191.04Pnhp/arb-legacy/report.json) 12 组 20 笔通过，[前端费用及预算](integration/artifacts/local/quote-round191.04Pnhp/afront191.log) 9 项通过。独立复审和本地验收通过。
+拆单回放（历史路径 `integration/artifacts/local/quote-round191.04Pnhp/arb-b/report.json`） 12 组报价、132 笔候选、252 条兑换腿。固定输入或输出 3000000，四组同数据费报价均选拆单。只提高拆单数据费后均选 500 档整单。仿真预算仅一次时也选该整单。全部 12 组均有尚未评估的方案，接口和前端均披露截断。原合约逐腿日志和余额差与计划一致，已执行候选中无更优净额。原场景（历史路径 `integration/artifacts/local/quote-round191.04Pnhp/arb-legacy/report.json`） 12 组 20 笔通过，前端费用及预算（历史路径 `integration/artifacts/local/quote-round191.04Pnhp/afront191.log`） 9 项通过。独立复审和本地验收通过。
 
-[整数域分析](integration/artifacts/local/quote-round191.04Pnhp/bound.json)按单池单调性排除无法改善毛额的区间，独立全枚举核对每方向每模式 3000001 种整数分配。双向 ExactIn 最大毛输出 2991050，ExactOut 最小毛输入 3008993。16 次预算内毛额最佳候选分别为 2991049、3008994，均差 1 个原子单位。下一步改进取整附近的候选生成，保留原预算及实际费用排序。本轮未改变生产优化器，未验证全域净额最优或主网费用，未广播交易。
+整数域分析（历史路径 `integration/artifacts/local/quote-round191.04Pnhp/bound.json`）按单池单调性排除无法改善毛额的区间，独立全枚举核对每方向每模式 3000001 种整数分配。双向 ExactIn 最大毛输出 2991050，ExactOut 最小毛输入 3008993。16 次预算内毛额最佳候选分别为 2991049、3008994，均差 1 个原子单位。下一步改进取整附近的候选生成，保留原预算及实际费用排序。本轮未改变生产优化器，未验证全域净额最优或主网费用，未广播交易。
 
 ### 最佳兑换量第六十三轮（2026-12-13）
 
 按 §13.1、§13.4–13.6 改进[独立双池 V3 取整](dex-router/crates/optimizer/src/search/v3_rounding.rs)。保留原曲线种子，对两条独立的单跳 Uniswap V3 或 Pancake V3 路径，先利用活跃流动性和价格推算整数费用变化处的金额。ExactIn 按总输入量分配，ExactOut 先估算扣费后进入池子的输入量，再反推每腿输出量。每对池最多看四个边界，最多补两个候选，仍由完整重放和原预算决定取舍。策略升至 `quote-search-policy/200`，Rust、前端与 Python 校验保留旧版兼容。[复跑方法](dex-router/README.md#复跑双池拆单与预算截断)
 
-[双池对照](integration/artifacts/local/quote-round192.m5eQS9/boundlog192.log)保持上轮的仿真预算和费用条件。[正常复跑](integration/artifacts/local/quote-round192.m5eQS9/arb-b/report.json)通过 12 组、132 笔本地候选执行。双向同费场景中，ExactIn 输出 2991050，ExactOut 输入 3008993，均达到[整数域最佳毛额](integration/artifacts/local/quote-round192.m5eQS9/bound.json)。扣费后四组各改善 1 个原子单位。拆单加费或只允许一次仿真时，获选整单的净额与上轮相同。16 次和 1 次预算均发生截断，不能证明全域净额最优。
+双池对照（历史路径 `integration/artifacts/local/quote-round192.m5eQS9/boundlog192.log`）保持上轮的仿真预算和费用条件。正常复跑（历史路径 `integration/artifacts/local/quote-round192.m5eQS9/arb-b/report.json`）通过 12 组、132 笔本地候选执行。双向同费场景中，ExactIn 输出 2991050，ExactOut 输入 3008993，均达到整数域最佳毛额（历史路径 `integration/artifacts/local/quote-round192.m5eQS9/bound.json`）。扣费后四组各改善 1 个原子单位。拆单加费或只允许一次仿真时，获选整单的净额与上轮相同。16 次和 1 次预算均发生截断，不能证明全域净额最优。
 
-[初次回放](integration/artifacts/local/quote-round192.m5eQS9/aarb192.log)暴露另一项待修复的费用排序问题。[高费反向 ExactIn](integration/artifacts/local/quote-round192.m5eQS9/arb-a/expensive-ONE_FOR_ZERO-EXACT_IN-quote.json)有一次仿真超时、六次繁忙，九个成功定价的方案中整单净额为 2989259。系统按毛额回退到拆单，净额为 2988206，差 1053 个原子单位。下一轮优先修复资源繁忙时丢失已定价最优候选的问题，保留真正缺价时的回退。正常复跑未触发该故障。
+初次回放（历史路径 `integration/artifacts/local/quote-round192.m5eQS9/aarb192.log`）暴露另一项待修复的费用排序问题。高费反向 ExactIn（历史路径 `integration/artifacts/local/quote-round192.m5eQS9/arb-a/expensive-ONE_FOR_ZERO-EXACT_IN-quote.json`）有一次仿真超时、六次繁忙，九个成功定价的方案中整单净额为 2989259。系统按毛额回退到拆单，净额为 2988206，差 1053 个原子单位。下一轮优先修复资源繁忙时丢失已定价最优候选的问题，保留真正缺价时的回退。正常复跑未触发该故障。
 
-[Rust 回归](integration/artifacts/local/quote-round192.m5eQS9/asuite192.log) 19 组 353 项通过、7 项忽略。[专项复验](integration/artifacts/local/quote-round192.m5eQS9/afocus192.log) 3 项通过，含新增非单位价格和大整数方向检查。[两种离线计划校验器](integration/artifacts/local/quote-round192.m5eQS9/aproj192.log)编译通过。[联合窗口与前端](integration/artifacts/local/quote-round192.m5eQS9/achecks192.log)分别通过 12 和 71 项，另验历史报价 2 份并拒绝 76 个变异。[四批对照](integration/artifacts/local/quote-round192.m5eQS9/bcompare192.log)覆盖两批各 56 条 EVM 和两批各 16 条本地 Bank 报价，样本有重复。金额、限额、路径、分配和快照与旧版一致。未验证实际 Nitro 费用，未广播交易。
+Rust 回归（历史路径 `integration/artifacts/local/quote-round192.m5eQS9/asuite192.log`） 19 组 353 项通过、7 项忽略。专项复验（历史路径 `integration/artifacts/local/quote-round192.m5eQS9/afocus192.log`） 3 项通过，含新增非单位价格和大整数方向检查。两种离线计划校验器（历史路径 `integration/artifacts/local/quote-round192.m5eQS9/aproj192.log`）编译通过。联合窗口与前端（历史路径 `integration/artifacts/local/quote-round192.m5eQS9/achecks192.log`）分别通过 12 和 71 项，另验历史报价 2 份并拒绝 76 个变异。四批对照（历史路径 `integration/artifacts/local/quote-round192.m5eQS9/bcompare192.log`）覆盖两批各 56 条 EVM 和两批各 16 条本地 Bank 报价，样本有重复。金额、限额、路径、分配和快照与旧版一致。未验证实际 Nitro 费用，未广播交易。
 
 ### 最佳兑换量第六十四轮（2026-12-13）
 
-按 §13.1、§13.3 修复[普通 EVM 快速报价](dex-router/crates/quote-api/src/candidate_costs.rs)在部分方案计价后遇到仿真繁忙时丢弃净额排序的问题。复算[上一轮原始报价](integration/artifacts/local/quote-round192.m5eQS9/arb-a/expensive-ONE_FOR_ZERO-EXACT_IN-quote.json)的九个已计价候选，按毛额选中的拆单净到账 2988206，已有整单可到账 2989259，相差 1053 个原子单位。
+按 §13.1、§13.3 修复[普通 EVM 快速报价](dex-router/crates/quote-api/src/candidate_costs.rs)在部分方案计价后遇到仿真繁忙时丢弃净额排序的问题。复算上一轮原始报价（历史路径 `integration/artifacts/local/quote-round192.m5eQS9/arb-a/expensive-ONE_FOR_ZERO-EXACT_IN-quote.json`）的九个已计价候选，按毛额选中的拆单净到账 2988206，已有整单可到账 2989259，相差 1053 个原子单位。
 
 在已有可比较计价且没有真正缺价的情况下，遇到 `SIMULATION_BUSY` 就停止当前有序候选计价。此前的单次超时不影响已得分的候选。保留共享搜索所需的分配，标记本次结果不可复用。[预算原因](dex-router/crates/quote-api/src/quote_budget.rs)与[前端](frontend/src/model.js)单独说明资源繁忙和计价中断。首次即繁忙、缺价、Solana 及 VERIFIED 原有处理保持不变。
 
 [确定性回归](dex-router/crates/quote-api/src/candidate_costs/busy_regression.rs)用相同毛额和费用构造候选，向真实优化器依次提供两次计价、一次超时和一次繁忙，两种模式均在第 4 次停止。ExactIn 净到账 2989259，ExactOut 对照用例含费支出 3010810。测试直接调用仿真失败处理逻辑，未在 Arbitrum HTTP 路径重新制造并发争用。
 
-[Rust 集中回归](integration/artifacts/local/quote-round193.blQTQq/asuite193.log) 12 组 311 项通过，7 项忽略。[前端和联合窗口](integration/artifacts/local/quote-round193.blQTQq/afront193.log)分别通过 73 项和 12 项，另验两份历史报价并拒绝 76 个变异。独立复审通过，独立单线程复验 5 项通过，与集中回归用例重复。未向公网广播交易。
+Rust 集中回归（历史路径 `integration/artifacts/local/quote-round193.blQTQq/asuite193.log`） 12 组 311 项通过，7 项忽略。前端和联合窗口（历史路径 `integration/artifacts/local/quote-round193.blQTQq/afront193.log`）分别通过 73 项和 12 项，另验两份历史报价并拒绝 76 个变异。独立复审通过，独立单线程复验 5 项通过，与集中回归用例重复。未向公网广播交易。
 
 ### 最佳兑换量第六十五轮（2026-12-13）
 
 用[仅测试构建启用的驱动](dex-router/crates/quote-api/src/local_simulation/arbitrum_busy.rs)和[本地 HTTP 回放](dex-router/README.md#复跑仿真繁忙与恢复)验证上轮修改。第三次费用查询返回前，测试进程在实际仿真信号量上排队。第四个候选尝试获取名额时返回繁忙。释放后，在原报价过期前向同一服务重发相同请求，无重启、无快照替换。回放控制了争用时点，没有重现超时后自然清理的时序。
 
-[四组繁忙和恢复报价](integration/artifacts/local/quote-round194.y8FQyD/arb-a/report.json)共 8 份，36 笔候选、64 条兑换腿。繁忙时完成 3 笔计价，返回 `SIMULATION_BUSY` 与 `PRICING_INTERRUPTED`。恢复后请求和视图摘要保持一致，重新询费 6 笔，达到次数上限后返回 `SIMULATION_LIMIT` 与 `PRICING_INTERRUPTED`。双向 ExactIn 扣费后到账 2989245、2989259，ExactOut 含费支出 3010824、3010812。所有结果均保留实际计价候选中净额最优的整单。独立验收复算交易数据、逐腿金额和费用，并确认前端拒绝 8 份篡改。
+四组繁忙和恢复报价（历史路径 `integration/artifacts/local/quote-round194.y8FQyD/arb-a/report.json`）共 8 份，36 笔候选、64 条兑换腿。繁忙时完成 3 笔计价，返回 `SIMULATION_BUSY` 与 `PRICING_INTERRUPTED`。恢复后请求和视图摘要保持一致，重新询费 6 笔，达到次数上限后返回 `SIMULATION_LIMIT` 与 `PRICING_INTERRUPTED`。双向 ExactIn 扣费后到账 2989245、2989259，ExactOut 含费支出 3010824、3010812。所有结果均保留实际计价候选中净额最优的整单。独立验收复算交易数据、逐腿金额和费用，并确认前端拒绝 8 份篡改。
 
-[原单路径](integration/artifacts/local/quote-round194.y8FQyD/arb-legacy/report.json) 12 份、20 笔，[原拆单](integration/artifacts/local/quote-round194.y8FQyD/arb-split/report.json) 12 份、132 笔均通过。16 次预算下四组已执行最佳毛额与[整数域对照](integration/artifacts/local/quote-round194.y8FQyD/bound.json)一致，单次预算仍存在差距。[Rust 专项](integration/artifacts/local/quote-round194.y8FQyD/tests194.log) 12 项通过，默认忽略的驱动在[争用回放](integration/artifacts/local/quote-round194.y8FQyD/aarb194.log)中单独通过。独立审查与验收通过。所有合约执行均在本地，使用测试价本和模拟 L1 费用，未广播交易。
+原单路径（历史路径 `integration/artifacts/local/quote-round194.y8FQyD/arb-legacy/report.json`） 12 份、20 笔，原拆单（历史路径 `integration/artifacts/local/quote-round194.y8FQyD/arb-split/report.json`） 12 份、132 笔均通过。16 次预算下四组已执行最佳毛额与整数域对照（历史路径 `integration/artifacts/local/quote-round194.y8FQyD/bound.json`）一致，单次预算仍存在差距。Rust 专项（历史路径 `integration/artifacts/local/quote-round194.y8FQyD/tests194.log`） 12 项通过，默认忽略的驱动在争用回放（历史路径 `integration/artifacts/local/quote-round194.y8FQyD/aarb194.log`）中单独通过。独立审查与验收通过。所有合约执行均在本地，使用测试价本和模拟 L1 费用，未广播交易。
 
 ### 最佳兑换量第六十六轮（2026-12-13）
 
 修复慢报价持有旧视图时，局部更新也按两张完整图计费的问题。[图存储估算](dex-router/crates/routing/src/storage.rs) 按实际分配区分共享与独立重建的内容。[副本](dex-router/crates/state-replica/src/retention.rs) 在链内对同一份正反向邻接列表、拓扑、来源集合及池顺序只计一次，最后一个引用释放后清账。索引键值和分项数组仍按图估算。此处验证的是报价准入额度，未测进程 RSS。
 
-[1,024 池对照](dex-router/crates/state-replica/tests/large_graph_pressure.rs) 让一个池失去流动性，确认两版共享 2,045 条出边。各自从两个单版本估算之和扣除共享池载荷和共享出边内联大小，得到各版测试上限。[旧版 b545c43a](integration/artifacts/local/quote-round195.tbJHqN/abase195.log) 计费 18,028,026 字节，超过上限 17,815,346。[本轮](integration/artifacts/local/quote-round195.tbJHqN/asuite195.log) 计费 16,388,337 字节，低于上限 17,799,549。同一额度下整图替换被拒一次，另一链正常报价，释放旧读者后可重新准入，全部释放后计费归零。
+[1,024 池对照](dex-router/crates/state-replica/tests/large_graph_pressure.rs) 让一个池失去流动性，确认两版共享 2,045 条出边。各自从两个单版本估算之和扣除共享池载荷和共享出边内联大小，得到各版测试上限。旧版 b545c43a（历史路径 `integration/artifacts/local/quote-round195.tbJHqN/abase195.log`） 计费 18,028,026 字节，超过上限 17,815,346。本轮（历史路径 `integration/artifacts/local/quote-round195.tbJHqN/asuite195.log`） 计费 16,388,337 字节，低于上限 17,799,549。同一额度下整图替换被拒一次，另一链正常报价，释放旧读者后可重新准入，全部释放后计费归零。
 
-统一回归 279 项通过、8 项默认忽略。[四组离线回放](integration/artifacts/local/quote-round195.tbJHqN/agrid195.log) 单独通过，56 个固定 EVM 请求及 16 个本地 Bank 请求各跑报价和计划两种模式，[比对](integration/artifacts/local/quote-round195.tbJHqN/acompare195.log) 金额、交易边界、路由、分配和快照一致。现场验收留待后续。
+统一回归 279 项通过、8 项默认忽略。四组离线回放（历史路径 `integration/artifacts/local/quote-round195.tbJHqN/agrid195.log`） 单独通过，56 个固定 EVM 请求及 16 个本地 Bank 请求各跑报价和计划两种模式，比对（历史路径 `integration/artifacts/local/quote-round195.tbJHqN/acompare195.log`） 金额、交易边界、路由、分配和快照一致。现场验收留待后续。
 
 ### 最佳兑换量第六十七轮（2026-12-13）
 
 修复 [Solana FAST 候选计价](dex-router/crates/quote-api/src/candidate_costs.rs) 在部分候选已计价、下一笔 SBF 仿真繁忙时退回毛额排序的问题。已成功计价且没有真正缺价时，停止继续仿真，按已计价结果选取净额最优的方案。[接口](dex-router/crates/quote-api/src/quote_budget.rs) 单列 `SBF_SIMULATION_BUSY` 和 `PRICING_INTERRUPTED`，[前端](frontend/src/model.js) 显示 Solana 成本模拟资源繁忙。首笔繁忙、真实缺价、VERIFIED 证据要求仍按原规则处理。
 
-[同一 Bank 双池争用回放](integration/artifacts/local/quote-round196.m4wrrr/abank196.log) 在本地运行原 Raydium CPMM 和 SPL Token 程序。另一请求占用唯一 SBF 名额时，ExactIn 和 ExactOut 都计价三笔。释放后重发原请求均计价四笔。单路径网络费 1,205,000 lamports，拆单 2,405,000。[复算](integration/artifacts/local/quote-round196.m4wrrr/acalc196.log) 确认整单 ExactIn 净得 67,589,799，比拆单多 171,753。ExactOut 含费支出 74,753,387，繁忙时比拆单少 63,367，恢复后少 63,366。仅覆盖本地样本和已计价候选，未广播交易。
+同一 Bank 双池争用回放（历史路径 `integration/artifacts/local/quote-round196.m4wrrr/abank196.log`） 在本地运行原 Raydium CPMM 和 SPL Token 程序。另一请求占用唯一 SBF 名额时，ExactIn 和 ExactOut 都计价三笔。释放后重发原请求均计价四笔。单路径网络费 1,205,000 lamports，拆单 2,405,000。复算（历史路径 `integration/artifacts/local/quote-round196.m4wrrr/acalc196.log`） 确认整单 ExactIn 净得 67,589,799，比拆单多 171,753。ExactOut 含费支出 74,753,387，繁忙时比拆单少 63,367，恢复后少 63,366。仅覆盖本地样本和已计价候选，未广播交易。
 
-[优化器和报价接口](integration/artifacts/local/quote-round196.m4wrrr/asuite196.log) 与上述 SBF 回放合计 274 项通过、8 项默认忽略。[前端](integration/artifacts/local/quote-round196.m4wrrr/afront196.log) 74 项通过。[复跑说明](dex-router/README.md#solana-多跳与拆单的费用复核)。
+优化器和报价接口（历史路径 `integration/artifacts/local/quote-round196.m4wrrr/asuite196.log`） 与上述 SBF 回放合计 274 项通过、8 项默认忽略。前端（历史路径 `integration/artifacts/local/quote-round196.m4wrrr/afront196.log`） 74 项通过。[复跑说明](dex-router/README.md#solana-多跳与拆单的费用复核)。
 
 ### 最佳兑换量第六十八轮（2026-12-13）
 
 按 §23.9 补齐 [Solana 拆单与单路径的费用后对照](dex-router/crates/quote-api/src/candidate_costs/solana_baseline.rs)。按同一 Bank 上各候选的模拟收付与整笔消息费用复算，筛出已成功计价的最佳单路径，多跳单路径也参与比较。拆单胜出时，报价 ID 绑定比较结果、两份计划哈希及执行证据哈希。[前端](frontend/src/model.js) 复核后显示多收或少付的最小单位数。单路径胜出、没有可比单路径或整批按毛额排序时不显示收益。
 
-[本地 Raydium 双池原程序回放](integration/artifacts/local/quote-round197.RQOaMr/abank197.log) 固定金额 5,000,000。无优先费时 ExactIn 拆单多收 1,028,247，ExactOut 少付 1,136,634。把额外优先费设在毛额差下方 1 lamport 时，ExactIn 净得 67,761,554，单路径 67,761,553。ExactOut 含费支出 74,690,019，单路径 74,690,020。把额外优先费提高 2 lamports，两种模式都改选单路径。费用 slot 超前时保留毛额回退。仅对本次已执行的候选成立，未广播交易。
+本地 Raydium 双池原程序回放（历史路径 `integration/artifacts/local/quote-round197.RQOaMr/abank197.log`） 固定金额 5,000,000。无优先费时 ExactIn 拆单多收 1,028,247，ExactOut 少付 1,136,634。把额外优先费设在毛额差下方 1 lamport 时，ExactIn 净得 67,761,554，单路径 67,761,553。ExactOut 含费支出 74,690,019，单路径 74,690,020。把额外优先费提高 2 lamports，两种模式都改选单路径。费用 slot 超前时保留毛额回退。仅对本次已执行的候选成立，未广播交易。
 
-[报价组件](integration/artifacts/local/quote-round197.RQOaMr/asuite197.log) 与上述回放合计 220 项通过、8 项默认忽略。[前端](integration/artifacts/local/quote-round197.RQOaMr/afront197.log) 77 项通过。[联调](integration/artifacts/local/quote-round197.RQOaMr/abridge197.log) 用接口返回的 6 份实际报价检查前端费用和执行绑定，拒绝 28 份变异。链与池展示元数据从报价执行步骤构造。[复跑说明](dex-router/README.md#solana-多跳与拆单的费用复核)。
+报价组件（历史路径 `integration/artifacts/local/quote-round197.RQOaMr/asuite197.log`） 与上述回放合计 220 项通过、8 项默认忽略。前端（历史路径 `integration/artifacts/local/quote-round197.RQOaMr/afront197.log`） 77 项通过。联调（历史路径 `integration/artifacts/local/quote-round197.RQOaMr/abridge197.log`） 用接口返回的 6 份实际报价检查前端费用和执行绑定，拒绝 28 份变异。链与池展示元数据从报价执行步骤构造。[复跑说明](dex-router/README.md#solana-多跳与拆单的费用复核)。
 
 ### 最佳兑换量第六十九轮（2026-12-13）
 
 按 §23.9 补齐 [普通 EVM 拆单与单路径的费用后对照](dex-router/crates/quote-api/src/candidate_costs/shared_baseline.rs)。直接使用同批仿真中已成功计价的最佳单路径，不额外占用仿真次数。对照包含单路径计划、实际收付、费用、双方执行摘要及净额差，通过费用摘要绑定到报价 ID。[前端](frontend/src/model.js) 核对两份执行原件、估值和选案。仅覆盖本地交换执行费与 Arbitrum L1 数据费估计。共享执行保留原有对照，单路获选、缺价或独立验证回退后无可比依据时不发布普通拆单收益。
 
-[本地 Arbitrum 双池原合约回放](integration/artifacts/local/quote-round198.aAq0Ty/split/report.json) 12 份报价、132 笔候选。按 ZERO_FOR_ONE、ONE_FOR_ZERO 排列，ExactIn 净额多收 1,332、1,347 个原子单位，ExactOut 少付 1,359、1,371 个。提高拆单数据费或仿真上限仅为一次时，均选单路径。[原单路](integration/artifacts/local/quote-round198.aAq0Ty/legacy/report.json) 12 份、20 笔和[繁忙恢复](integration/artifacts/local/quote-round198.aAq0Ty/busy/report.json) 8 份、36 笔均通过。[整数域对照](integration/artifacts/local/quote-round198.aAq0Ty/bound.json) 显示 16 次预算内最佳已执行毛额均达到样本最优，单次预算仍有差距。使用模拟费用节点和测试价本，未证明全局净额最优，未广播交易。
+本地 Arbitrum 双池原合约回放（历史路径 `integration/artifacts/local/quote-round198.aAq0Ty/split/report.json`） 12 份报价、132 笔候选。按 ZERO_FOR_ONE、ONE_FOR_ZERO 排列，ExactIn 净额多收 1,332、1,347 个原子单位，ExactOut 少付 1,359、1,371 个。提高拆单数据费或仿真上限仅为一次时，均选单路径。原单路（历史路径 `integration/artifacts/local/quote-round198.aAq0Ty/legacy/report.json`） 12 份、20 笔和繁忙恢复（历史路径 `integration/artifacts/local/quote-round198.aAq0Ty/busy/report.json`） 8 份、36 笔均通过。整数域对照（历史路径 `integration/artifacts/local/quote-round198.aAq0Ty/bound.json`） 显示 16 次预算内最佳已执行毛额均达到样本最优，单次预算仍有差距。使用模拟费用节点和测试价本，未证明全局净额最优，未广播交易。
 
-[首次 V2 回放](integration/artifacts/local/quote-round198.aAq0Ty/av2198.log) 发现旧脚本只接受第一份共享后缀，且按四个网格方案固定执行次数。[修订校验](integration/tools/acceptance/ordered_split_http.py) 核对候选摘要后按计划哈希找到相应后缀，并逐项核账网格外分配、剪枝和预算中断。[普通 V2](integration/artifacts/local/quote-round198.aAq0Ty/v2b/report.json) 16 份报价、196 笔候选通过。两种金额模式在 16 次预算下分别多收 838648603889999804、少付 982762220334391751 个原子单位。[前端联调](integration/artifacts/local/quote-round198.aAq0Ty/bv2bridge198.log) 用执行步骤构造链和池元数据，拒绝 42 份变异。
+首次 V2 回放（历史路径 `integration/artifacts/local/quote-round198.aAq0Ty/av2198.log`） 发现旧脚本只接受第一份共享后缀，且按四个网格方案固定执行次数。[修订校验](integration/tools/acceptance/ordered_split_http.py) 核对候选摘要后按计划哈希找到相应后缀，并逐项核账网格外分配、剪枝和预算中断。普通 V2（历史路径 `integration/artifacts/local/quote-round198.aAq0Ty/v2b/report.json`） 16 份报价、196 笔候选通过。两种金额模式在 16 次预算下分别多收 838648603889999804、少付 982762220334391751 个原子单位。前端联调（历史路径 `integration/artifacts/local/quote-round198.aAq0Ty/bv2bridge198.log`） 用执行步骤构造链和池元数据，拒绝 42 份变异。
 
-包装原生币前 16 个场景通过，末两组出现仿真超时和繁忙，导致一次报价无已计价候选。[按原预算复跑](integration/artifacts/local/quote-round198.aAq0Ty/bretrywrap198.log) 两组双向共 4 个场景全部通过，未调整生产超时，仍需关注繁忙时的可用性。Rust 301 项通过、8 项忽略，前端 78 项通过。独立审查及验收通过。
+包装原生币前 16 个场景通过，末两组出现仿真超时和繁忙，导致一次报价无已计价候选。按原预算复跑（历史路径 `integration/artifacts/local/quote-round198.aAq0Ty/bretrywrap198.log`） 两组双向共 4 个场景全部通过，未调整生产超时，仍需关注繁忙时的可用性。Rust 301 项通过、8 项忽略，前端 78 项通过。独立审查及验收通过。
 
 ### 最佳兑换量第七十轮（2026-12-13）
 
-每跳只允许一个池时，局部报价领先但剩余跳数内无法连通的分支会挤掉可用路径。[基线复现](integration/artifacts/local/quote-round199.NvIN0M/abase199.log) 在两项新增用例的 ExactIn 阶段报预算耗尽。[正向](dex-router/crates/routing/src/lib.rs)和[反向](dex-router/crates/routing/src/exact_out.rs)搜索现在先检查拓扑，排除回环、复用池和禁用池。每次搜索共用一份额外边检查额度，上限取 max_expansions，未知分支保留。策略升级到 /201，跨语言校验仍可复核 /200 归档。
+每跳只允许一个池时，局部报价领先但剩余跳数内无法连通的分支会挤掉可用路径。基线复现（历史路径 `integration/artifacts/local/quote-round199.NvIN0M/abase199.log`） 在两项新增用例的 ExactIn 阶段报预算耗尽。[正向](dex-router/crates/routing/src/lib.rs)和[反向](dex-router/crates/routing/src/exact_out.rs)搜索现在先检查拓扑，排除回环、复用池和禁用池。每次搜索共用一份额外边检查额度，上限取 max_expansions，未知分支保留。策略升级到 /201，跨语言校验仍可复核 /200 归档。
 
-[统一回归](integration/artifacts/local/quote-round199.NvIN0M/asuite199.log) Rust 360 项通过、8 项忽略，其中路由专项 15 项通过，覆盖双向、2 至 4 跳、池顺序变化、禁用桥接池和额度耗尽。另显式运行 4 个离线网格目标，Python 18 项通过。[与既有基线对照](integration/artifacts/local/quote-round199.NvIN0M/acompare199.log) 的 56 份 EVM 和 16 份本地 Bank 报价及计划，金额、限额、分配、路径和快照均一致。[离线 EVM 原合约](integration/artifacts/local/quote-round199.NvIN0M/avm199.log) 核对 52 个链与协议组合，[Solana 本地数学](integration/artifacts/local/quote-round199.NvIN0M/abank199.log) 核对 20 跳，后者未执行 SBF。独立审查与验收通过。
+统一回归（历史路径 `integration/artifacts/local/quote-round199.NvIN0M/asuite199.log`） Rust 360 项通过、8 项忽略，其中路由专项 15 项通过，覆盖双向、2 至 4 跳、池顺序变化、禁用桥接池和额度耗尽。另显式运行 4 个离线网格目标，Python 18 项通过。与既有基线对照（历史路径 `integration/artifacts/local/quote-round199.NvIN0M/acompare199.log`） 的 56 份 EVM 和 16 份本地 Bank 报价及计划，金额、限额、分配、路径和快照均一致。离线 EVM 原合约（历史路径 `integration/artifacts/local/quote-round199.NvIN0M/avm199.log`） 核对 52 个链与协议组合，Solana 本地数学（历史路径 `integration/artifacts/local/quote-round199.NvIN0M/abank199.log`） 核对 20 跳，后者未执行 SBF。独立审查与验收通过。
 
-[本地 Geth 双向回放](integration/artifacts/local/quote-round199.NvIN0M/ageth199.log) 与归档样本合计 4 份共享执行报价均通过前端校验，拒绝 152 份不匹配输入。有限搜索仍可能遗漏最优路径，本轮未做主网现场验收。
+本地 Geth 双向回放（历史路径 `integration/artifacts/local/quote-round199.NvIN0M/ageth199.log`） 与归档样本合计 4 份共享执行报价均通过前端校验，拒绝 152 份不匹配输入。有限搜索仍可能遗漏最优路径，本轮未做主网现场验收。
 
 ### 最佳兑换量第七十一轮（2026-12-13）
 
-按 §13.2、WP12 修复每跳池数受限时直达池占满名额、优价多跳无法参选的问题。[旧版回放](integration/artifacts/local/quote-round200.oKzgzI/bbase200.log) 16 项通过，新增竞争用例在正向断言失败。策略 /202 在每跳上限至少为 2 时允许续路在原预算内试算。按已完成的共同前缀或后缀从深到浅筛选，保留可支付的全额直达，再比较整条路径的实际金额和分片汇率。没有全额方案时保留续路参与容量检查。上限 1 仍优先全额直达。
+按 §13.2、WP12 修复每跳池数受限时直达池占满名额、优价多跳无法参选的问题。旧版回放（历史路径 `integration/artifacts/local/quote-round200.oKzgzI/bbase200.log`） 16 项通过，新增竞争用例在正向断言失败。策略 /202 在每跳上限至少为 2 时允许续路在原预算内试算。按已完成的共同前缀或后缀从深到浅筛选，保留可支付的全额直达，再比较整条路径的实际金额和分片汇率。没有全额方案时保留续路参与容量检查。上限 1 仍优先全额直达。
 
 [受控 V2 用例](dex-router/crates/routing/tests/token_beam.rs) 中，输入 1,000 时最佳直达收 996，两跳收 1,199。输出 1,000 时最佳直达需 1,005，两跳需 834。均为原子单位毛额。覆盖池顺序、共同前后缀、较差和禁用续路。独立审查发现初稿可能在无全额路径时丢失可拼满订单的续路，修订后用同一池状态执行 250 与 750 两份，输入合计 53,126。
 
-[最终 Rust 回归](integration/artifacts/local/quote-round200.oKzgzI/bsuite200.log) 371 项通过、11 项忽略。[四个网格](integration/artifacts/local/quote-round200.oKzgzI/agrid200.log) 56 份 EVM、16 份本地 Bank 报价与计划和上版金额、限额、分配、路径、快照一致，Python 18 项通过。离线原合约与 Bank 数学核对通过。Geth 并行回放分别出现报价过期和限流，保留原时限和断言，[错开 Rust 回归后复跑](integration/artifacts/local/quote-round200.oKzgzI/cgeth200.log) 双向均通过，前端连同归档共核对 4 份报价，拒绝 152 份错配输入。独立复审与验收通过。未证明高负载 SLO 或全局最优。
+最终 Rust 回归（历史路径 `integration/artifacts/local/quote-round200.oKzgzI/bsuite200.log`） 371 项通过、11 项忽略。四个网格（历史路径 `integration/artifacts/local/quote-round200.oKzgzI/agrid200.log`） 56 份 EVM、16 份本地 Bank 报价与计划和上版金额、限额、分配、路径、快照一致，Python 18 项通过。离线原合约与 Bank 数学核对通过。Geth 并行回放分别出现报价过期和限流，保留原时限和断言，错开 Rust 回归后复跑（历史路径 `integration/artifacts/local/quote-round200.oKzgzI/cgeth200.log`） 双向均通过，前端连同归档共核对 4 份报价，拒绝 152 份错配输入。独立复审与验收通过。未证明高负载 SLO 或全局最优。
 
 ### 最佳兑换量第七十二轮（2026-12-13）
 
-按 WP12、WP13 补齐候选截断前的小额拆单试算。两个大池 A、C 与小池 B 竞争两个名额时，均分、四分点和端点可能都不适合 B。[旧版运行](integration/artifacts/local/quote-round201.G56Olp/abase201.log) 的新用例在 ExactIn 未找到 B 时失败。策略 /203 在候选即将被裁剪时，对原试算后的可行区间从两端追加 1/8、1/16 偏移，复用试算缓存和现有预算，保留已验证的最佳分配。
+按 WP12、WP13 补齐候选截断前的小额拆单试算。两个大池 A、C 与小池 B 竞争两个名额时，均分、四分点和端点可能都不适合 B。旧版运行（历史路径 `integration/artifacts/local/quote-round201.G56Olp/abase201.log`） 的新用例在 ExactIn 未找到 B 时失败。策略 /203 在候选即将被裁剪时，对原试算后的可行区间从两端追加 1/8、1/16 偏移，复用试算缓存和现有预算，保留已验证的最佳分配。
 
 [三池回归](dex-router/crates/routing/tests/token_beam.rs) 双向均保留 A+B，分配合计 10,000。轮换池顺序后结果仍优于 A+C 的 10,001 种整数分配，只有一个名额时仍保留整单 A。独立穷举三对池，A+C 最佳收 9,894、付 10,108。以 B 分得 625 为例，A+B 收 9,932、付 10,072。这是独立复算的探点，距两池最优仍分别差 5、7 个原子单位，未宣称报价达到全局最优。
 
-[Rust 回归与四组快照](integration/artifacts/local/quote-round201.G56Olp/asuite201.log) 常规 372 项通过、11 项忽略，另显式运行的 4 项通过，金额、限额、路径、分配和快照与上版一致。首次 Python 校验缺少尚未生成的 VM 报告。[改按依赖顺序复验](integration/artifacts/local/quote-round201.G56Olp/aparity201.log) 56 份 EVM 离线原合约、16 份本地 Bank 数学核对及 Python 18 项均通过。[Geth 与前端联验](integration/artifacts/local/quote-round201.G56Olp/ageth201.log) 含归档共 4 份报价通过，拒绝 152 份错配输入。独立复审和验收通过，现场验收后置。
+Rust 回归与四组快照（历史路径 `integration/artifacts/local/quote-round201.G56Olp/asuite201.log`） 常规 372 项通过、11 项忽略，另显式运行的 4 项通过，金额、限额、路径、分配和快照与上版一致。首次 Python 校验缺少尚未生成的 VM 报告。改按依赖顺序复验（历史路径 `integration/artifacts/local/quote-round201.G56Olp/aparity201.log`） 56 份 EVM 离线原合约、16 份本地 Bank 数学核对及 Python 18 项均通过。Geth 与前端联验（历史路径 `integration/artifacts/local/quote-round201.G56Olp/ageth201.log`） 含归档共 4 份报价通过，拒绝 152 份错配输入。独立复审和验收通过，现场验收后置。
 
 ### 最佳兑换量第七十三轮（2026-12-13）
 
-[八链固定单池复验](integration/README.md#八链固定单池金额与计划复验) 统一复核 8 条链、16 个组合。以 `ebbbf0fb` 的 Router 和 Parser 构建运行，搜索策略为 /203。[离线报告](integration/artifacts/local/quote-round202.Wneqvn/matrix.json) 独立重放原合约与受控原 SBF，17 个池的 68 份带地址计划收付差额均为零原子单位。两个 Ethereum V2 池分别核对，按协议去重后覆盖 64/64 格。每个池在同一高度、块哈希、报价视图和策略下核对两个方向的 ExactIn 与 ExactOut。
+[八链固定单池复验](integration/README.md#八链固定单池金额与计划复验) 统一复核 8 条链、16 个组合。以 `ebbbf0fb` 的 Router 和 Parser 构建运行，搜索策略为 /203。离线报告（历史路径 `integration/artifacts/local/quote-round202.Wneqvn/matrix.json`） 独立重放原合约与受控原 SBF，17 个池的 68 份带地址计划收付差额均为零原子单位。两个 Ethereum V2 池分别核对，按协议去重后覆盖 64/64 格。每个池在同一高度、块哈希、报价视图和策略下核对两个方向的 ExactIn 与 ExactOut。
 
-Solana 免地址和带地址报价现分别重算搜索策略与实际预算。首次历史复验发现带地址报价可省略顶层代币字段，修正后仍要求请求、估算、执行绑定与路径一致，顶层有值时也必须相符。[历史 /197](integration/artifacts/local/quote-round202.Wneqvn/historical.json) 的 12 格通过。独立审查、验收通过，跨版本复核 216 份计划并拒绝 648 份预算错配。将 /197 与 /203 实际原件混用时，[统一复验拒绝通过](integration/artifacts/local/quote-round202.Wneqvn/mixed-final.json)。
+Solana 免地址和带地址报价现分别重算搜索策略与实际预算。首次历史复验发现带地址报价可省略顶层代币字段，修正后仍要求请求、估算、执行绑定与路径一致，顶层有值时也必须相符。历史 /197（历史路径 `integration/artifacts/local/quote-round202.Wneqvn/historical.json`） 的 12 格通过。独立审查、验收通过，跨版本复核 216 份计划并拒绝 648 份预算错配。将 /197 与 /203 实际原件混用时，统一复验拒绝通过（历史路径 `integration/artifacts/local/quote-round202.Wneqvn/mixed-final.json`）。
 
-EVM 涉及五个同块补充状态的派生快照，Solana 三个池使用不同槽位。[原同快照覆盖检查](integration/artifacts/local/quote-round202.Wneqvn/strict.json) 仍为 52/64，未通过。离线结果不计入现场验收，未证明跨池净额最优、实际生产指令执行或多链峰值性能。
+EVM 涉及五个同块补充状态的派生快照，Solana 三个池使用不同槽位。原同快照覆盖检查（历史路径 `integration/artifacts/local/quote-round202.Wneqvn/strict.json`） 仍为 52/64，未通过。离线结果不计入现场验收，未证明跨池净额最优、实际生产指令执行或多链峰值性能。
 
 ### 最佳兑换量第七十四轮（2026-12-13）
 
 [Base 同块双池](integration/README.md#base-同块双池拆单对照) 增加双向 ExactIn、ExactOut 的带地址计划与原池合约回放。针对独立直达的 Slipstream 上下文池和 Uniswap V3，使用当前流动性、平方根价格和调用者对应费率，估算两池边际收益相等的拆分点并考虑整数费用边界。每对最多增加两个候选，进入原预算逐笔重算，不用于证明金额上界。策略 /204 披露 32 条候选腿、32 对池、每对 4 个舍入边界和 2 个候选的上限。
 
-[旧版](integration/artifacts/local/quote-round203.3RmjqP/abase203.log)在常规预算下已能通过局部细化超过 98/2 对照。以 Base 63,180,533 及相同调用者、收款人和 20 份配置对比，[新版常规预算](integration/artifacts/local/quote-round203.3RmjqP/base-grid-vm.json) 卖出 350 USDC 时多收 50,682,974 wei，其余三格持平。[旧版 12 次评估](integration/artifacts/local/quote-round203.3RmjqP/aoldlimited203.log) 反向两格仍选单池。[新版同预算](integration/artifacts/local/quote-round203.3RmjqP/limited-vm.json) 四格均拆单并披露 ALLOCATION_LIMIT。卖出 0.9 WETH 多收 15 个 USDC 原子单位，买入 1,500 USDC 少付 14,250,966,899 wei。卖出 350 USDC 多收 14,268,314,099 wei，买入 0.21 WETH 少付 21 个 USDC 原子单位。以上均为相对旧版的毛额差，未扣网络费。
+旧版（历史路径 `integration/artifacts/local/quote-round203.3RmjqP/abase203.log`）在常规预算下已能通过局部细化超过 98/2 对照。以 Base 63,180,533 及相同调用者、收款人和 20 份配置对比，新版常规预算（历史路径 `integration/artifacts/local/quote-round203.3RmjqP/base-grid-vm.json`） 卖出 350 USDC 时多收 50,682,974 wei，其余三格持平。旧版 12 次评估（历史路径 `integration/artifacts/local/quote-round203.3RmjqP/aoldlimited203.log`） 反向两格仍选单池。新版同预算（历史路径 `integration/artifacts/local/quote-round203.3RmjqP/limited-vm.json`） 四格均拆单并披露 ALLOCATION_LIMIT。卖出 0.9 WETH 多收 15 个 USDC 原子单位，买入 1,500 USDC 少付 14,250,966,899 wei。卖出 350 USDC 多收 14,268,314,099 wei，买入 0.21 WETH 少付 21 个 USDC 原子单位。以上均为相对旧版的毛额差，未扣网络费。
 
 两档 8 份计划的 32 次受控 VM 调用核对逐腿金额及两条整单路线。反向 Uniswap V3 的 8 次调用缺费用累计槽 0x2，经 getter 定位后按已有回放规则置零，未验证累计费用状态。代币账本和回调为测试合约，未签名广播。另有 2,000 USDC 旧样本缺整单观测槽证明，仍只核对两腿。初次校验发现协议视图摘要沿用旧能力模型，已按 /43 能力、池状态与父视图重新核对并修正。
 
-[统一回归](integration/artifacts/local/quote-round203.3RmjqP/asuite203.log) Rust 386 项通过、16 项默认忽略，另启用 Base 归档 3 项和固定网格 4 项通过。Python 网格和联合验收 19 项通过，两档 Base 变异测试各 4 项通过。[八链离线矩阵](integration/artifacts/local/quote-round203.3RmjqP/matrix.json) 68 份计划、64 格通过。[Geth 和前端](integration/artifacts/local/quote-round203.3RmjqP/ageth203.log) 含历史版本共 4 份共享报价通过，拒绝 152 份错配输入。独立复审、验收通过，主网现场验收后置。
+统一回归（历史路径 `integration/artifacts/local/quote-round203.3RmjqP/asuite203.log`） Rust 386 项通过、16 项默认忽略，另启用 Base 归档 3 项和固定网格 4 项通过。Python 网格和联合验收 19 项通过，两档 Base 变异测试各 4 项通过。八链离线矩阵（历史路径 `integration/artifacts/local/quote-round203.3RmjqP/matrix.json`） 68 份计划、64 格通过。Geth 和前端（历史路径 `integration/artifacts/local/quote-round203.3RmjqP/ageth203.log`） 含历史版本共 4 份共享报价通过，拒绝 152 份错配输入。独立复审、验收通过，主网现场验收后置。
 
 ### 最佳兑换量第七十五轮（2026-12-13）
 
 [普通 V3 双池分配](dex-router/crates/optimizer/src/search/v3_rounding.rs) 在两条独立直达的 Uniswap V3 或 Pancake V3 路径之间，先用当前价格、活跃流动性和费率求等边际分配，再比较整数费用边界，保留原窗口上界曲线给出的候选。策略 /205 每对最多增加一个中心，沿用四个费用边界、两个邻居和整单评估预算。原数学上界保持不变。
 
-[双向构造回归](integration/artifacts/local/quote-round204.HFkJrl/av3204.log) 将第一池在当前区间外的流动性提高至区间内的 100 倍。两池费率分别为 3000 和 500 ppm，订单为 200 亿原子单位。每格只评估 12 次，与包含全部单池选择的 20 份网格比较，两方向 ExactIn 毛收款均从 19,895,907,275 提高到 19,895,999,598，ExactOut 支出均从 20,105,093,473 降到 20,104,997,294。独立复算与活跃中心及网格金额一致。此处没有计入网络费或证明全局最优。
+双向构造回归（历史路径 `integration/artifacts/local/quote-round204.HFkJrl/av3204.log`） 将第一池在当前区间外的流动性提高至区间内的 100 倍。两池费率分别为 3000 和 500 ppm，订单为 200 亿原子单位。每格只评估 12 次，与包含全部单池选择的 20 份网格比较，两方向 ExactIn 毛收款均从 19,895,907,275 提高到 19,895,999,598，ExactOut 支出均从 20,105,093,473 降到 20,104,997,294。独立复算与活跃中心及网格金额一致。此处没有计入网络费或证明全局最优。
 
 [以太坊双跳](integration/README.md#ethereum-同块双跳对照) 在 26,511,767 同块派生快照上，对 USDC 经 WETH 到 DAI 及反向保留零滑点四单，增加 37 基点的六单。核对带地址的报价、执行计划、逐跳结算、未花预算及收款。回放使用原池合约，代币账本和限额检查由测试合约提供，未签名或广播。
 
 Base 63,180,533 复查了 35 份压缩归档与 21 份同存储根 JSON。Uniswap V3 的 0x2 和 0x1573 路径仍缺证明节点，不能据此认定值为零。第七十四轮注明的回放范围保持不变。
 
-[统一验收](integration/artifacts/local/quote-round204.HFkJrl/agrid204.log) 核对 56 条 EVM 原池回放和 16 条 Solana 本地 Bank 原生数学记录，分别覆盖 52、12 格。Solana 本地核对不计入主网验收。[双跳回放](integration/artifacts/local/quote-round204.HFkJrl/crust204.log) 10 份计划、20 次交换、20 次相邻拒绝、6 个保护边界和 21 个变异通过。旧版 /192 的四笔计划仍能复核，严格模式拒绝缺失六笔的报告。[Base 四格](integration/artifacts/local/quote-round204.HFkJrl/dbase204.log) 在并行编译时两次出现 QUOTE_EXPIRED，编译后以同一测试二进制及原五秒有效期通过，未调整生产参数。[路由、优化器与报价服务回归](integration/artifacts/local/quote-round204.HFkJrl/asuite204.log) 387 项通过，16 项忽略，0 项失败。独立代码审查和验收均通过。
+统一验收（历史路径 `integration/artifacts/local/quote-round204.HFkJrl/agrid204.log`） 核对 56 条 EVM 原池回放和 16 条 Solana 本地 Bank 原生数学记录，分别覆盖 52、12 格。Solana 本地核对不计入主网验收。双跳回放（历史路径 `integration/artifacts/local/quote-round204.HFkJrl/crust204.log`） 10 份计划、20 次交换、20 次相邻拒绝、6 个保护边界和 21 个变异通过。旧版 /192 的四笔计划仍能复核，严格模式拒绝缺失六笔的报告。Base 四格（历史路径 `integration/artifacts/local/quote-round204.HFkJrl/dbase204.log`） 在并行编译时两次出现 QUOTE_EXPIRED，编译后以同一测试二进制及原五秒有效期通过，未调整生产参数。路由、优化器与报价服务回归（历史路径 `integration/artifacts/local/quote-round204.HFkJrl/asuite204.log`） 387 项通过，16 项忽略，0 项失败。独立代码审查和验收均通过。
 
 ### 最佳兑换量第七十六轮（2026-12-13）
 
@@ -1904,7 +1904,7 @@ Base 63,180,533 复查了 35 份压缩归档与 21 份同存储根 JSON。Uniswa
 
 [四池三路线](dex-router/crates/optimizer/src/search/v3_rounding/portfolio_tests.rs) 比较两条直达和一条双跳。200 亿原子单位的订单每格评估 16 次，与 20 份网格全部 231 种分配相比，两个方向的 ExactIn 均从 19,911,844,798 增至 19,912,106,977，ExactOut 均从 20,088,862,230 降至 20,088,591,949。独立整数复算确认网格最优分配为 10%、70%、20%。以上是构造样本的毛额差，不含网络费，不代表主网收益或全局最优。
 
-[统一回归](integration/artifacts/local/quote-round206.IacFTF/suite206.log) 396 项通过，30 项忽略，0 项失败。审查追加不同价格、深度和费率的双跳顺序反例，修复测试夹具所有权错误后[定向复验](integration/artifacts/local/quote-round206.IacFTF/fixopt206.log) 8 项通过。[跨链本地回放](integration/artifacts/local/quote-round206.IacFTF/grid206.log) 核对 EVM 52 格、Solana 本地 Bank 12 格，[以太坊双跳](integration/artifacts/local/quote-round206.IacFTF/eth206.log) 10 份计划通过。独立复核 154 条报价的策略披露，代码复审与验收无阻断。主网和部署现场范围不变。
+统一回归（历史路径 `integration/artifacts/local/quote-round206.IacFTF/suite206.log`） 396 项通过，30 项忽略，0 项失败。审查追加不同价格、深度和费率的双跳顺序反例，修复测试夹具所有权错误后定向复验（历史路径 `integration/artifacts/local/quote-round206.IacFTF/fixopt206.log`） 8 项通过。跨链本地回放（历史路径 `integration/artifacts/local/quote-round206.IacFTF/grid206.log`） 核对 EVM 52 格、Solana 本地 Bank 12 格，以太坊双跳（历史路径 `integration/artifacts/local/quote-round206.IacFTF/eth206.log`） 10 份计划通过。独立复核 154 条报价的策略披露，代码复审与验收无阻断。主网和部署现场范围不变。
 
 ### 最佳兑换量第七十七轮（2026-12-13）
 
@@ -1912,25 +1912,25 @@ Base 63,180,533 复查了 35 份压缩归档与 21 份同存储根 JSON。Uniswa
 
 [独立复算](dex-router/crates/optimizer/src/search/v3_rounding/shared_tests.rs) 在构造的 200 亿原子单位订单上检查两种执行顺序、共享池逐次价格与金额守恒。每格评估 16 次，与 19 种拆分的两种顺序及两种整单报价相比，共享尾段 ExactIn 多收 90,269、ExactOut 少付 86,495，共享首段分别多收 65,757、少付 98,411 个原子单位。此比较为毛额，未计入网络费。
 
-[八链单池矩阵](integration/artifacts/local/quote-round207.dza9kX/matrix.json) 以 /207 核对 68 份带地址计划，16 个组合的双向 ExactIn 和 ExactOut 共 64 格与 EVM 原池合约及 Solana 原程序比较，输入输出差均为零。[Solana 三个归档](integration/artifacts/local/quote-round207.dza9kX/verified.json) 来自不同槽位，不覆盖同节点冻结 Bank、现场时效或真实交易。[以太坊双跳](integration/artifacts/local/quote-round207.dza9kX/eth207.log) 10 份计划与 6 个保护边界通过。[Base 双池](integration/artifacts/local/quote-round207.dza9kX/base207.log) 四格及四项变异测试通过，受控回调及缺失累计费用槽的限制沿用第七十四轮。[集中回归](integration/artifacts/local/quote-round207.dza9kX/suite207.log) 342 项通过，27 项默认忽略，0 项失败。独立审查与验收通过。
+八链单池矩阵（历史路径 `integration/artifacts/local/quote-round207.dza9kX/matrix.json`） 以 /207 核对 68 份带地址计划，16 个组合的双向 ExactIn 和 ExactOut 共 64 格与 EVM 原池合约及 Solana 原程序比较，输入输出差均为零。Solana 三个归档（历史路径 `integration/artifacts/local/quote-round207.dza9kX/verified.json`） 来自不同槽位，不覆盖同节点冻结 Bank、现场时效或真实交易。以太坊双跳（历史路径 `integration/artifacts/local/quote-round207.dza9kX/eth207.log`） 10 份计划与 6 个保护边界通过。Base 双池（历史路径 `integration/artifacts/local/quote-round207.dza9kX/base207.log`） 四格及四项变异测试通过，受控回调及缺失累计费用槽的限制沿用第七十四轮。集中回归（历史路径 `integration/artifacts/local/quote-round207.dza9kX/suite207.log`） 342 项通过，27 项默认忽略，0 项失败。独立审查与验收通过。
 
 下一轮按第二阶段退出条件汇总同一版本的原始回放，复核共享池执行顺序、费用计价及相对整单的净额、预算截断和执行计划交接。现场验收仍单列。
 
 ### 最佳兑换量第七十八轮（2026-12-13）
 
-[统一交接入口](integration/README.md#最佳兑换量本地交接验收) 按策略 /207 复核[90 份报价](integration/artifacts/local/quote-round208.AFelRL/handoff.json)。68 份带地址单池计划覆盖八链 16 个组合 64 格，重新执行 EVM 原合约与 Solana 原程序，输入和输出差均为零。另核对 Ethereum 双跳 10 份、Base 双池 1,000 与 12 次预算各 4 份、本地 Geth 共享池 FAST 与 VERIFIED 双模式 4 份。跨组核对报价编号、计划和执行绑定的唯一性。Solana 普通 Router 与 Geth 测试程序分别记录摘要，EVM 测试网格按策略与固定原件核对。
+[统一交接入口](integration/README.md#最佳兑换量本地交接验收) 按策略 /207 复核90 份报价（历史路径 `integration/artifacts/local/quote-round208.AFelRL/handoff.json`）。68 份带地址单池计划覆盖八链 16 个组合 64 格，重新执行 EVM 原合约与 Solana 原程序，输入和输出差均为零。另核对 Ethereum 双跳 10 份、Base 双池 1,000 与 12 次预算各 4 份、本地 Geth 共享池 FAST 与 VERIFIED 双模式 4 份。跨组核对报价编号、计划和执行绑定的唯一性。Solana 普通 Router 与 Geth 测试程序分别记录摘要，EVM 测试网格按策略与固定原件核对。
 
 [共享池复核](integration/tools/acceptance/handoff_shared.py) 检查五步交易的调用数据、合并顺序、池储备、收付余额、过期限制及区块回退后拒绝。初审发现未选方案身份可被改写，已增加 VERIFIED 备选的节点仿真。显式回放使用刷新后的同一状态根，避免初始模型余额与节点相差 1 wei。[费用复算](integration/tools/acceptance/handoff_costs.py) 按本地价格和实际原生币扣款折算，FAST 和 VERIFIED 结果一致。相对已计价单路，ExactIn 多收 804267537277866678，ExactOut 少付 1026002264254098381 个原子单位，后者两条共享方案净额相同。分配与共享细化预算已触顶，VERIFIED 另披露验证次数限制，不宣称全局最优。
 
-[12 项交接测试](integration/artifacts/local/quote-round208.AFelRL/tests208.log) 与前端两份报价及 76 个变异通过。Solana 分槽、Base 受控代币和回调及缺失累计费用槽等限制沿用上轮。该报告不证明生产执行、真实广播、主网时效或八链同窗 SLO。下一阶段按 §14 核对报价到交易准备的适配范围、资金与授权及独立执行验证，优先检查仍依赖外部回调的路线。
+12 项交接测试（历史路径 `integration/artifacts/local/quote-round208.AFelRL/tests208.log`） 与前端两份报价及 76 个变异通过。Solana 分槽、Base 受控代币和回调及缺失累计费用槽等限制沿用上轮。该报告不证明生产执行、真实广播、主网时效或八链同窗 SLO。下一阶段按 §14 核对报价到交易准备的适配范围、资金与授权及独立执行验证，优先检查仍依赖外部回调的路线。
 
 ### 真实兑换第一轮（2026-12-13）
 
 [Base 双池执行器](dex-router/evm/BaseV3Split.sol) 支持固定 WETH/USDC 两池的双向 ExactIn 和 ExactOut。[交易准备](dex-router/crates/execution-plan/src/base_v3_split.rs) 校验原计划、池部署、费率来源、调用者和收款人，重算两腿后生成未签名调用、授权需求和池状态摘要。普通账户直接发起，按分配顺序依次由当前池回调扣款。审查发现整秒过期边界，现将排他的毫秒期限换算为最后可用整秒，覆盖整秒、非整秒、零值和到期拒绝。
 
-[本地整单验收](integration/README.md#base-双池整单执行回放) 将两份 Base 高度 63,180,533 原池归档合并到同一 VM。对[常规](integration/artifacts/local/execution-round1.ZeQtqa/final/base-grid-exec.json)及[12 次评估](integration/artifacts/local/execution-round1.ZeQtqa/final/limited-exec.json)两档 8 笔交易，16 次回调的收付与第二阶段逐腿结果一致，未用预算留在调用者账户。40 次合约拒绝检查覆盖授权不足、过期、调用者不匹配、限额越界一个原子及非预期回调。独立复验另拒绝 40 个重新计算摘要的变异。
+[本地整单验收](integration/README.md#base-双池整单执行回放) 将两份 Base 高度 63,180,533 原池归档合并到同一 VM。对常规（历史路径 `integration/artifacts/local/execution-round1.ZeQtqa/final/base-grid-exec.json`）及12 次评估（历史路径 `integration/artifacts/local/execution-round1.ZeQtqa/final/limited-exec.json`）两档 8 笔交易，16 次回调的收付与第二阶段逐腿结果一致，未用预算留在调用者账户。40 次合约拒绝检查覆盖授权不足、过期、调用者不匹配、限额越界一个原子及非预期回调。独立复验另拒绝 40 个重新计算摘要的变异。
 
-本轮为合约和交易编码的本地验收。回放使用受控代币及授权，四笔反向调用仍按上轮的 0x2 费用累计槽零值模型处理。尚未配置部署、接入 HTTP 交易准备与仿真进程，未签名或广播。[回归](integration/artifacts/local/execution-round1.ZeQtqa/reg209.log) 245 项通过、22 项默认忽略、0 项失败，独立审查与验收通过。归档时间 1795826482 超出 [Base 分叉支持范围](dex-router/crates/simulation/src/revm_backend/execute.rs)，下一轮先对接 HTTP 未签名交易准备，明确资金、授权与 OP 费用未验证，保持不可提交。
+本轮为合约和交易编码的本地验收。回放使用受控代币及授权，四笔反向调用仍按上轮的 0x2 费用累计槽零值模型处理。尚未配置部署、接入 HTTP 交易准备与仿真进程，未签名或广播。回归（历史路径 `integration/artifacts/local/execution-round1.ZeQtqa/reg209.log`） 245 项通过、22 项默认忽略、0 项失败，独立审查与验收通过。归档时间 1795826482 超出 [Base 分叉支持范围](dex-router/crates/simulation/src/revm_backend/execute.rs)，下一轮先对接 HTTP 未签名交易准备，明确资金、授权与 OP 费用未验证，保持不可提交。
 
 ### 真实兑换第二轮（2026-12-13）
 
@@ -1938,23 +1938,23 @@ Base 63,180,533 复查了 35 份压缩归档与 21 份同存储根 JSON。Uniswa
 
 单独请求 `checkBaseFunding` 时，[固定块读取](dex-router/crates/execution-preparation/src/evm_rpc.rs) 校验链、创世块、报价区块、执行器代码和调用账户，再按哈希读取余额与授权并复核区块。复审后随机块探针仅接受明确的区块不存在响应，拒绝限流、内部错误、错误码不符和含糊消息。修正未配置时的拒绝断言，保留原有 ExactIn 缺少独立仿真和 ExactOut 缺少适配器两种错误。
 
-[统一回归](integration/artifacts/local/execution-round2.4Pqtu7/suite210.log)与[双向 HTTP 回放](integration/artifacts/local/execution-round2.4Pqtu7/final210.log)合计 267 项通过、0 项失败。默认忽略 15 项，其中两项归档网格已显式通过。[常规](integration/artifacts/local/execution-round2.4Pqtu7/final/base-grid-exec.json)与[低预算](integration/artifacts/local/execution-round2.4Pqtu7/final/limited-exec.json)共 8 单，普通和资金检查两次构建的交易一致，原池回放完成 16 次回调、40 次拒绝检查。资金及部署采用本地 RPC 桩，代币和反向费用累计槽沿用第一轮模型。仍需独立仿真、OP 费用及最新状态复核。未签名、未广播。
+统一回归（历史路径 `integration/artifacts/local/execution-round2.4Pqtu7/suite210.log`）与双向 HTTP 回放（历史路径 `integration/artifacts/local/execution-round2.4Pqtu7/final210.log`）合计 267 项通过、0 项失败。默认忽略 15 项，其中两项归档网格已显式通过。常规（历史路径 `integration/artifacts/local/execution-round2.4Pqtu7/final/base-grid-exec.json`）与低预算（历史路径 `integration/artifacts/local/execution-round2.4Pqtu7/final/limited-exec.json`）共 8 单，普通和资金检查两次构建的交易一致，原池回放完成 16 次回调、40 次拒绝检查。资金及部署采用本地 RPC 桩，代币和反向费用累计槽沿用第一轮模型。仍需独立仿真、OP 费用及最新状态复核。未签名、未广播。
 
 ### 真实兑换第三轮（2026-12-13）
 
 [Base 构建接口](dex-router/crates/quote-api/src/base_v3_execution.rs) 增加独立请求选项 `checkBaseSimulation`。在报价区块确认执行器代码、普通账户、余额和授权后，以原交易调用者及完整调用数据执行 [RPC 仿真](dex-router/crates/execution-preparation/src/evm_rpc.rs)。收付须逐原子符合原计划。余额或授权未覆盖最大输入时跳过执行。查询链头并复核原块，区分链头推进和同高换块。整个流程最多 15 次 RPC，执行调用限制 500 万 Gas。实际交易和 Gas 估算分别检查节点是否拒绝随机区块哈希。
 
-复审发现估算下界漏掉调用数据，旧构建复现后改用已有的逐字节成本计算。四字节非零测试输入拒绝 21000 和 21063，接受 21064。估算不可证时基础费保持未知。初次并发编译期间有一单报价过期，保持时限重新生成后[两档网格和固定块测试](integration/artifacts/local/execution-round3.LIySAt/checked211.log)通过。[常规](integration/artifacts/local/execution-round3.LIySAt/checked/base-grid-exec.json)与[低预算](integration/artifacts/local/execution-round3.LIySAt/checked/limited-exec.json)共 8 单核对三种 HTTP 构建、原池整单收付、16 次回调和 40 次预期拒绝。[变异检查](integration/artifacts/local/execution-round3.LIySAt/mut211.log)覆盖改写收付、区块哈希、链头、估算、状态和原因后重算构建摘要的 56 例，均拒绝。
+复审发现估算下界漏掉调用数据，旧构建复现后改用已有的逐字节成本计算。四字节非零测试输入拒绝 21000 和 21063，接受 21064。估算不可证时基础费保持未知。初次并发编译期间有一单报价过期，保持时限重新生成后两档网格和固定块测试（历史路径 `integration/artifacts/local/execution-round3.LIySAt/checked211.log`）通过。常规（历史路径 `integration/artifacts/local/execution-round3.LIySAt/checked/base-grid-exec.json`）与低预算（历史路径 `integration/artifacts/local/execution-round3.LIySAt/checked/limited-exec.json`）共 8 单核对三种 HTTP 构建、原池整单收付、16 次回调和 40 次预期拒绝。变异检查（历史路径 `integration/artifacts/local/execution-round3.LIySAt/mut211.log`）覆盖改写收付、区块哈希、链头、估算、状态和原因后重算构建摘要的 56 例，均拒绝。
 
-[最终统一回归](integration/artifacts/local/execution-round3.LIySAt/final211.log) 269 项通过、0 项失败、15 项默认忽略，其中两项已在上述网格显式通过。RPC 响应和资金部署采用本地桩，原池回放沿用第一轮受控代币及费用累计槽模型。仅计算 L2 基础费估算，尚需核实 Base 适用分叉、L1 数据费、运营费、优先费与独立执行结果。未签名、未广播。
+最终统一回归（历史路径 `integration/artifacts/local/execution-round3.LIySAt/final211.log`） 269 项通过、0 项失败、15 项默认忽略，其中两项已在上述网格显式通过。RPC 响应和资金部署采用本地桩，原池回放沿用第一轮受控代币及费用累计槽模型。仅计算 L2 基础费估算，尚需核实 Base 适用分叉、L1 数据费、运营费、优先费与独立执行结果。未签名、未广播。
 
 ### 真实兑换第四轮（2026-12-13）
 
 [Base 双池费用估算](dex-router/crates/execution-preparation/src/evm_rpc/base_split_fees.rs) 接入 [HTTP 构建](dex-router/README.md)。单独提交 `checkBaseFees`，指定 Gas 上限、最高费率与优先费率上限。固定块读取 nonce、原生币余额及授权，按相同的 EIP-1559 参数执行和估算，并向 GasPriceOracle 查询未签名交易的 L1 数据费和估算 Gas 对应的运营费。最多 23 次 RPC。返回四项费用、总计、原生币余额是否覆盖估算及未签名交易。金额溢出、节点忽略哈希、估算无法核实或定价失败时拒绝出具费用。
 
-[本地验收](integration/artifacts/local/execution-round4.OrvdH5/final212.log) 在[常规](integration/artifacts/local/execution-round4.OrvdH5/final/base-grid-exec.json)和[低预算](integration/artifacts/local/execution-round4.OrvdH5/final/limited-exec.json)两档 8 单核对 32 份 HTTP 构建、16 次回调和 40 次预期拒绝。ethers 独立编码 type 2 交易及两次费用调用，用[原版 Jovian 运行码](integration/tools/acceptance/base_fee_oracle.cjs)重算 L1 数据费和运营费。测试将 ExactIn 余额从 300 万调到 500 万 wei，覆盖 420 万执行费预留但仍低于费用总计，旧余额结果被新版校验拒绝。同步重跑后 ExactIn 全部提示原生币不足，ExactOut 全部覆盖估算。另拒绝 112 份篡改费用相关字段并重新计算摘要的结果。
+本地验收（历史路径 `integration/artifacts/local/execution-round4.OrvdH5/final212.log`） 在常规（历史路径 `integration/artifacts/local/execution-round4.OrvdH5/final/base-grid-exec.json`）和低预算（历史路径 `integration/artifacts/local/execution-round4.OrvdH5/final/limited-exec.json`）两档 8 单核对 32 份 HTTP 构建、16 次回调和 40 次预期拒绝。ethers 独立编码 type 2 交易及两次费用调用，用[原版 Jovian 运行码](integration/tools/acceptance/base_fee_oracle.cjs)重算 L1 数据费和运营费。测试将 ExactIn 余额从 300 万调到 500 万 wei，覆盖 420 万执行费预留但仍低于费用总计，旧余额结果被新版校验拒绝。同步重跑后 ExactIn 全部提示原生币不足，ExactOut 全部覆盖估算。另拒绝 112 份篡改费用相关字段并重新计算摘要的结果。
 
-[统一回归](integration/artifacts/local/execution-round4.OrvdH5/suite212.log) 272 项通过、0 项失败，15 项默认忽略，其中两项已在上述归档网格显式通过。独立验收按 RLP、ABI 与 FastLZ 复核费用输入和 L1 费用。当前结果为固定块 RPC 估算。受控 Jovian 费率、模拟 Gas、nonce 和余额无法证明该高度适用的主网分叉及实际扣款。仍需独立执行、签名后费用核对、最新状态和结算验收。未签名或广播。
+统一回归（历史路径 `integration/artifacts/local/execution-round4.OrvdH5/suite212.log`） 272 项通过、0 项失败，15 项默认忽略，其中两项已在上述归档网格显式通过。独立验收按 RLP、ABI 与 FastLZ 复核费用输入和 L1 费用。当前结果为固定块 RPC 估算。受控 Jovian 费率、模拟 Gas、nonce 和余额无法证明该高度适用的主网分叉及实际扣款。仍需独立执行、签名后费用核对、最新状态和结算验收。未签名或广播。
 
 ### 真实兑换第五轮（2026-12-13）
 
@@ -1962,25 +1962,25 @@ Base 63,180,533 复查了 35 份压缩归档与 21 份同存储根 JSON。Uniswa
 
 [签名后费用](dex-router/crates/execution-preparation/src/evm_rpc/base_split_signed.rs) 在最多 24 次 RPC 内核对首笔 L1 属性交易的位置、来源、类型、哈希及 Jovian 编码。先核对未签名估算和运营费与同块预言机一致，再按实际签名字节压缩长度及估算 Gas 计算费用、最高资金需求和预计退款。复审后签名模式按签名后的最高资金需求判断余额，补测与未签名估算方向相反的两种情况。
 
-首次测试因管理员配置未同步被拒绝。修正夹具后，[合成签名与原池回放](integration/artifacts/local/execution-round5.L9qDO3/final213.log)通过，两笔一次性本地身份的 ExactIn 和 ExactOut 分别检验资金不足和充足，14 次异常请求全部拒绝。原始归档调用者保持不变，[常规](integration/artifacts/local/execution-round5.L9qDO3/base-grid-exec.json)与[低预算](integration/artifacts/local/execution-round5.L9qDO3/limited-exec.json)共 8 单及 32 份 HTTP 结果通过。独立核对 deposit 来源哈希和交易哈希，另对[历史 OP/Base 签名转换](integration/artifacts/local/execution-round5.L9qDO3/op213.log)执行 9 项回归，涉及 448 个历史场景和 64 个 OP Jovian 场景。
+首次测试因管理员配置未同步被拒绝。修正夹具后，合成签名与原池回放（历史路径 `integration/artifacts/local/execution-round5.L9qDO3/final213.log`）通过，两笔一次性本地身份的 ExactIn 和 ExactOut 分别检验资金不足和充足，14 次异常请求全部拒绝。原始归档调用者保持不变，常规（历史路径 `integration/artifacts/local/execution-round5.L9qDO3/base-grid-exec.json`）与低预算（历史路径 `integration/artifacts/local/execution-round5.L9qDO3/limited-exec.json`）共 8 单及 32 份 HTTP 结果通过。独立核对 deposit 来源哈希和交易哈希，另对历史 OP/Base 签名转换（历史路径 `integration/artifacts/local/execution-round5.L9qDO3/op213.log`）执行 9 项回归，涉及 448 个历史场景和 64 个 OP Jovian 场景。
 
-[统一回归](integration/artifacts/local/execution-round5.L9qDO3/suite213.log) 307 项通过、0 项失败、25 项默认忽略，其中两项网格和一项合成签名已显式通过。费用采用受控 Jovian 参数和估算 Gas。历史参考场景验证共用执行和费用逻辑，尚未证明 Base 双池交易在该高度的实际分叉、独立执行或结算。未使用真实用户签名，未广播。
+统一回归（历史路径 `integration/artifacts/local/execution-round5.L9qDO3/suite213.log`） 307 项通过、0 项失败、25 项默认忽略，其中两项网格和一项合成签名已显式通过。费用采用受控 Jovian 参数和估算 Gas。历史参考场景验证共用执行和费用逻辑，尚未证明 Base 双池交易在该高度的实际分叉、独立执行或结算。未使用真实用户签名，未广播。
 
 ### 真实兑换第六轮（2026-12-13）
 
-[本地 REVM 执行](dex-router/crates/simulation/src/base_split_replay.rs) 在 Base 63,180,533 固定样本上独立编码交易，核对执行器、双池、依赖和测试账本的运行代码，按 Shanghai 规则执行原池双腿，检查执行器无残留写入。逐单核对 64 字节返回、付款人扣款、收款人到账、两池收付、授权和未用预算，记录初始镜像及存储变化摘要。镜像导出还检查首次写入前未读取的原池槽。复审增加原始网格 SHA-256 和每单四份 HTTP 构建摘要复算。旧命令因缺少新增的 `XONE_BASE_REVM_GRID` 中止，补入原文件后[上一轮网格](integration/artifacts/local/execution-round6.YPGGrW/old214.log)和[新生成网格](integration/artifacts/local/execution-round6.YPGGrW/audit214.log)均通过。
+[本地 REVM 执行](dex-router/crates/simulation/src/base_split_replay.rs) 在 Base 63,180,533 固定样本上独立编码交易，核对执行器、双池、依赖和测试账本的运行代码，按 Shanghai 规则执行原池双腿，检查执行器无残留写入。逐单核对 64 字节返回、付款人扣款、收款人到账、两池收付、授权和未用预算，记录初始镜像及存储变化摘要。镜像导出还检查首次写入前未读取的原池槽。复审增加原始网格 SHA-256 和每单四份 HTTP 构建摘要复算。旧命令因缺少新增的 `XONE_BASE_REVM_GRID` 中止，补入原文件后上一轮网格（历史路径 `integration/artifacts/local/execution-round6.YPGGrW/old214.log`）和新生成网格（历史路径 `integration/artifacts/local/execution-round6.YPGGrW/audit214.log`）均通过。
 
-[常规](integration/artifacts/local/execution-round6.YPGGrW/base-grid-audited.json)和[低预算](integration/artifacts/local/execution-round6.YPGGrW/limited-audited.json)共 8 单与 Ganache 对照，实际收付与预算一致，76 次异常检查通过。上一轮网格另复跑 8 单，新旧镜像、结算和存储变化摘要逐项相同。独立验收复算两批共 64 份 HTTP 摘要。另有[两档报价承诺检查](integration/artifacts/local/execution-round6.YPGGrW/py214.log)和[8 份变异](integration/artifacts/local/execution-round6.YPGGrW/mutation214.log)，覆盖同步篡改网格摘要、交易、预算和响应金额。
+常规（历史路径 `integration/artifacts/local/execution-round6.YPGGrW/base-grid-audited.json`）和低预算（历史路径 `integration/artifacts/local/execution-round6.YPGGrW/limited-audited.json`）共 8 单与 Ganache 对照，实际收付与预算一致，76 次异常检查通过。上一轮网格另复跑 8 单，新旧镜像、结算和存储变化摘要逐项相同。独立验收复算两批共 64 份 HTTP 摘要。另有两档报价承诺检查（历史路径 `integration/artifacts/local/execution-round6.YPGGrW/py214.log`）和8 份变异（历史路径 `integration/artifacts/local/execution-round6.YPGGrW/mutation214.log`），覆盖同步篡改网格摘要、交易、预算和响应金额。
 
 反向四单仍缺 Uniswap 累计费用槽 2 的历史值。明确置零后，分别将该槽改为 1 和 256 位无符号最大值，8 次额外重放的收付、授权及剩余预算未变，存储变化摘要不同。未声明该槽时严格读取拒绝。该结果仅覆盖受控 ERC20 账本和指定的历史原池，不能证明主网实际费用状态、OP 分叉、历史成交或真实链上结算。
 
-[统一回归](integration/artifacts/local/execution-round6.YPGGrW/suite214.log) 344 项通过、0 项失败，25 项默认忽略，其中两档网格与合成签名已显式运行通过。未签署或广播真实交易。
+统一回归（历史路径 `integration/artifacts/local/execution-round6.YPGGrW/suite214.log`） 344 项通过、0 项失败，25 项默认忽略，其中两档网格与合成签名已显式运行通过。未签署或广播真实交易。
 
 ### 真实兑换第七轮（2026-12-13）
 
 [Base 双池回执查询](dex-router/crates/quote-api/src/evm_receipt/base_split.rs) 支持管理员用交易哈希与原始构建绑定核账，无需缓存报价。核对单一节点的链、创世块、Jovian 格式区块头、完整交易根和回执根、执行器代码摘要及查询前后的区块身份。[核账逻辑](dex-router/crates/quote-api/src/evm_receipt/base_settlement.rs) 恢复签名人、解码实际调用，按池序核对四笔 Transfer、逐腿指定量、总收付与未用输入上限。未观测单列，回滚仍按实际 Gas 与已承诺的 L1 属性交易核费。独立评审发现首版合成块把数据占用量填成零，已按 Jovian 逐笔取整并核对回执和区块总量，加入三种篡改检查。
 
-[最终专项](integration/artifacts/local/execution-round7.HtARsF/final215.log) 通过 3 项，含 WETH 换 USDC 的 ExactIn 和 ExactOut 各 16 个空缓存回执场景。[归档回放](integration/artifacts/local/execution-round7.HtARsF/fresh215.log) 两档八单通过 Ganache 和 REVM 对照，Python 两档各 4 项通过。[统一回归](integration/artifacts/local/execution-round7.HtARsF/suite215.log) 351 项通过，0 失败，25 项默认忽略，其中上述 3 项专项已另跑通过。
+最终专项（历史路径 `integration/artifacts/local/execution-round7.HtARsF/final215.log`） 通过 3 项，含 WETH 换 USDC 的 ExactIn 和 ExactOut 各 16 个空缓存回执场景。归档回放（历史路径 `integration/artifacts/local/execution-round7.HtARsF/fresh215.log`） 两档八单通过 Ganache 和 REVM 对照，Python 两档各 4 项通过。统一回归（历史路径 `integration/artifacts/local/execution-round7.HtARsF/suite215.log`） 351 项通过，0 失败，25 项默认忽略，其中上述 3 项专项已另跑通过。
 
 本轮采用测试签名与合成节点回执。绑定由查询方提供，单节点观测不能证明原报价来源、分叉适用性、最终性或真实余额变化。未广播。后续仍需独立余额核对、交易状态持久化与恢复、其他链和协议的执行适配及获准现场验收。
 
@@ -1990,13 +1990,13 @@ Base 63,180,533 复查了 35 份压缩归档与 21 份同存储根 JSON。Uniswa
 
 [本地回执日志](dex-router/crates/quote-api/src/execution_receipts/base.rs) 支持 `persist:true`。按交易与绑定哈希恢复，校验创世块、重新查询节点、拒绝并发旧写与余额核对降级。相同观测不重复写入。服务能读取旧 Solana 日志，旧版本不能读取混合日志。观测丢失或直接换块计数包含节点索引暂时缺失。
 
-[专项验收](integration/artifacts/local/execution-round8.2RUx1A/fresh216.log) 包含两种模式共 70 个合成回执场景，其中 38 个涉及日志和余额。归档两档八单通过 Ganache 和 REVM 对照，Python 两档各 4 项通过。[相关模块回归](integration/artifacts/local/execution-round8.2RUx1A/suite216.log) 255 项通过，0 失败，16 项默认忽略，其中 3 项专项另跑通过。余额与回执来自同一模拟节点，尚需独立来源及最终性、其他链和协议适配与现场验收。未广播。
+专项验收（历史路径 `integration/artifacts/local/execution-round8.2RUx1A/fresh216.log`） 包含两种模式共 70 个合成回执场景，其中 38 个涉及日志和余额。归档两档八单通过 Ganache 和 REVM 对照，Python 两档各 4 项通过。相关模块回归（历史路径 `integration/artifacts/local/execution-round8.2RUx1A/suite216.log`） 255 项通过，0 失败，16 项默认忽略，其中 3 项专项另跑通过。余额与回执来自同一模拟节点，尚需独立来源及最终性、其他链和协议适配与现场验收。未广播。
 
 ### 真实兑换第九轮（2026-12-13）
 
 [Base 双节点核账](dex-router/crates/quote-api/src/evm_receipt/base_split.rs) 支持 `checkWitness:true`。第二端点由 `api.base_receipt_witness_rpc` 配置。两端分别校验链、区块、交易和回执根、执行器、签名、费用与交易前后余额，再比对完整观测。两端 `finalized` 标签取较低高度核对公共区块。复审发现首版未处理相邻父哈希矛盾，已对目标块和两个标签逐对检查同高哈希和相邻父哈希。日志支持升级至双源，拒绝恢复时降级，已有覆盖结论后拒绝交易消失、换块及标签覆盖回退。
 
-[最终专项](integration/artifacts/local/execution-round9.OUAWcx/final217.log) 3 项通过，WETH 换 USDC 两种模式共 122 个合成回执场景，含 52 个双 RPC 场景。[归档回放](integration/artifacts/local/execution-round9.OUAWcx/fresh217.log) 两档八单通过 Ganache、REVM 和两档各 4 项 Python 检查。[相关模块回归](integration/artifacts/local/execution-round9.OUAWcx/suite217.log) 276 项通过，0 失败，16 项默认忽略，其中 3 项专项另跑通过。
+最终专项（历史路径 `integration/artifacts/local/execution-round9.OUAWcx/final217.log`） 3 项通过，WETH 换 USDC 两种模式共 122 个合成回执场景，含 52 个双 RPC 场景。归档回放（历史路径 `integration/artifacts/local/execution-round9.OUAWcx/fresh217.log`） 两档八单通过 Ganache、REVM 和两档各 4 项 Python 检查。相关模块回归（历史路径 `integration/artifacts/local/execution-round9.OUAWcx/suite217.log`） 276 项通过，0 失败，16 项默认忽略，其中 3 项专项另跑通过。
 
 本轮使用两个本地 HTTP 服务。标签高度覆盖仅代表节点声明，未逐块证明非相邻区块的祖先关系，不能证明独立故障域或 L1 最终性。未广播。其他链和协议执行适配、真实资金结算和现场验收仍待完成。
 
@@ -2004,7 +2004,7 @@ Base 63,180,533 复查了 35 份压缩归档与 21 份同存储根 JSON。Uniswa
 
 [Avalanche LFJ 单池执行器](dex-router/evm/LfjSingleSwap.sol)、[计划绑定](dex-router/crates/execution-plan/src/lfj_single.rs)与 [HTTP 构建](dex-router/crates/quote-api/src/lfj_execution.rs) 覆盖 WAVAX/USDC v2.1 指定池双向 ExactIn 和 ExactOut。执行器要求固定输入，核对原池身份、含协议费的储备与付款人和收款人余额。ExactOut 要求执行时反推输入仍与原计划一致，按实际输入授权，取整余量归收款人。配置默认关闭。
 
-[原池整单复验](integration/README.md#avalanche-lfj-单池交易回放) 使用 Avalanche 101,598,757 归档。六单执行和 42 次拒绝检查通过。购买 135 个 USDC 原子单位时支付 115848223420940 个 WAVAX 原子单位，跨越 8375828 与 8372483 两个价格档。反向支付 134 个 USDC 原子单位，目标 16343038735307，交付 16343038735308 个 WAVAX 原子单位。复审补齐[归档与计划摘要复算](integration/tools/acceptance/lfj_commitment.py)，[复跑](integration/artifacts/local/execution-round10.Vk3PGE/audit218run.log)与[首轮结果](integration/artifacts/local/execution-round10.Vk3PGE/fresh218.log)一致。新增 3 项与原有 7 项 Python 检查通过，原 LFJ 报价及 Base 四单复跑通过。首次回归中单测借用冲突已修复，[最终回归](integration/artifacts/local/execution-round10.Vk3PGE/regress218.log) 378 项通过、0 失败、29 项默认忽略，其中 LFJ 整单专项另跑通过。
+[原池整单复验](integration/README.md#avalanche-lfj-单池交易回放) 使用 Avalanche 101,598,757 归档。六单执行和 42 次拒绝检查通过。购买 135 个 USDC 原子单位时支付 115848223420940 个 WAVAX 原子单位，跨越 8375828 与 8372483 两个价格档。反向支付 134 个 USDC 原子单位，目标 16343038735307，交付 16343038735308 个 WAVAX 原子单位。复审补齐[归档与计划摘要复算](integration/tools/acceptance/lfj_commitment.py)，复跑（历史路径 `integration/artifacts/local/execution-round10.Vk3PGE/audit218run.log`）与首轮结果（历史路径 `integration/artifacts/local/execution-round10.Vk3PGE/fresh218.log`）一致。新增 3 项与原有 7 项 Python 检查通过，原 LFJ 报价及 Base 四单复跑通过。首次回归中单测借用冲突已修复，最终回归（历史路径 `integration/artifacts/local/execution-round10.Vk3PGE/regress218.log`） 378 项通过、0 失败、29 项默认忽略，其中 LFJ 整单专项另跑通过。
 
 执行环境为 Ganache Shanghai、原池克隆与实现及受控代币账本。尚未验证主网部署、实际授权与资金、原生币费用和真实结算。LFJ 与 V3 组合执行及其他链和协议适配仍待完成。未签名或广播。
 
@@ -2012,7 +2012,7 @@ Base 63,180,533 复查了 35 份压缩归档与 21 份同存储根 JSON。Uniswa
 
 [LFJ 固定块观察](dex-router/crates/execution-preparation/src/evm_rpc/lfj_single.rs) 接入 HTTP 构建。单独提交 `checkLfjFunding:true` 或 `checkLfjSimulation:true`，检查链与创世块、规范区块、执行器和原池部署、USDC 代理槽与实现代码、调用者类型、余额与授权。资金不足时跳过仿真，成功时要求 64 字节收付结果与交易计划一致，包含超额到账。披露链头与可核验的 Gas 估计。复审已补同高同哈希下毫秒时间戳冲突拒绝。
 
-[最终专项](integration/artifacts/local/execution-round11.tJrv8h/final219.log) 六笔订单、12 份 RPC 构建摘要与原池 Ganache 执行一致，42 次异常调用拒绝、3 项 Python 绑定与 10 项 Base RPC 复验通过。把到账从 134 改为 133 并重算构建摘要后，[核账仍拒绝](integration/artifacts/local/execution-round11.tJrv8h/mutation219.log)。[相关模块回归](integration/artifacts/local/execution-round11.tJrv8h/regress219.log) 277 项通过、0 失败、29 项默认忽略，其中 LFJ 专项已另跑通过。
+最终专项（历史路径 `integration/artifacts/local/execution-round11.tJrv8h/final219.log`） 六笔订单、12 份 RPC 构建摘要与原池 Ganache 执行一致，42 次异常调用拒绝、3 项 Python 绑定与 10 项 Base RPC 复验通过。把到账从 134 改为 133 并重算构建摘要后，核账仍拒绝（历史路径 `integration/artifacts/local/execution-round11.tJrv8h/mutation219.log`）。相关模块回归（历史路径 `integration/artifacts/local/execution-round11.tJrv8h/regress219.log`） 277 项通过、0 失败、29 项默认忽略，其中 LFJ 专项已另跑通过。
 
 使用归档字节码、本地 RPC 桩和受控代币。500,000 Gas 为测试输入，基础费估算不代表实际总费用。尚需最新状态复查、签名与真实结算验收、LFJ 与 V3 组合及其他协议适配。本轮未签名或广播。
 
@@ -2020,7 +2020,7 @@ Base 63,180,533 复查了 35 份压缩归档与 21 份同存储根 JSON。Uniswa
 
 [LFJ 单池构建](dex-router/crates/quote-api/src/lfj_execution.rs) 新增 `checkLfjLatest` 与管理员专用 `checkLfjSigned`。[节点复查](dex-router/crates/execution-preparation/src/evm_rpc/lfj_single.rs) 按单节点最新块哈希核对部署、资金、授权、执行收付和 Gas，检查报价块与链头、两次 pending nonce，区分费用估计与 AVAX 最大资金需求。外部类型 2 交易在本地恢复签名者，签名载荷须与新建交易完全一致。不回显或转发签名原文。
 
-修复测试租户配置缺少管理员身份后，[专项复验](integration/artifacts/local/execution-round12.B2F7OM/final220.log) 通过六笔最新块预检、两笔临时身份验签、固定块原池六单及 42 次异常拒绝和 3 项 Python 测试。独立重建六笔类型 2 编码和费用。总费用增加 1 wei 并重算摘要后仍被[拒绝](integration/artifacts/local/execution-round12.B2F7OM/mutation220.log)。[旧网格](integration/artifacts/local/execution-round12.B2F7OM/prev220.log) 和 [Base 双向签名](integration/artifacts/local/execution-round12.B2F7OM/base220.log) 通过。[统一回归](integration/artifacts/local/execution-round12.B2F7OM/regress220.log) 309 项通过、0 失败、36 项默认忽略，含上述另跑的 LFJ 和 Base 专项。
+修复测试租户配置缺少管理员身份后，专项复验（历史路径 `integration/artifacts/local/execution-round12.B2F7OM/final220.log`） 通过六笔最新块预检、两笔临时身份验签、固定块原池六单及 42 次异常拒绝和 3 项 Python 测试。独立重建六笔类型 2 编码和费用。总费用增加 1 wei 并重算摘要后仍被拒绝（历史路径 `integration/artifacts/local/execution-round12.B2F7OM/mutation220.log`）。旧网格（历史路径 `integration/artifacts/local/execution-round12.B2F7OM/prev220.log`） 和 Base 双向签名（历史路径 `integration/artifacts/local/execution-round12.B2F7OM/base220.log`） 通过。统一回归（历史路径 `integration/artifacts/local/execution-round12.B2F7OM/regress220.log`） 309 项通过、0 失败、36 项默认忽略，含上述另跑的 LFJ 和 Base 专项。
 
 最新块为模拟节点证据，Ganache 原池执行使用固定块。未使用真实资金或广播。仍需独立执行最新交易、回执与结算核对、LFJ 与 V3 组合和其他协议适配。现场验收后置。
 
@@ -2028,7 +2028,7 @@ Base 63,180,533 复查了 35 份压缩归档与 21 份同存储根 JSON。Uniswa
 
 [临时签名联验](dex-router/crates/quote-api/tests/launch_grid/lfj_signed_vm.rs) 为六笔 LFJ 订单分别重新报价、核对签名，经标准输入将同一交易交给[进程内 Ganache](integration/tools/acceptance/lfj_signed.cjs)。按模拟下一块的时间执行归档池，分别从足额授权与少一个原子单位的授权出发。[单交易块核账](dex-router/crates/simulation/src/lfj_settlement.rs) 核对签名和交易参数、回执、逐档 Swap 事件含协议费、代币与池余额、授权、nonce 和实际 Gas 扣费。
 
-[专项](integration/artifacts/local/execution-round13.UZxFrU/fresh221.log) 六笔成功、六笔回滚、210 次篡改拒绝。跨档成交 135 个 USDC 原子单位，反向 ExactOut 多收 1 个 WAVAX 原子单位。回滚均只扣网络费，代币收付为零。固定块原池六单、42 次异常拒绝和 3 项 Python 验证通过。[旧版模板](integration/artifacts/local/execution-round13.UZxFrU/legacy221.log) 与 [Base 双向签名回执](integration/artifacts/local/execution-round13.UZxFrU/base221.log) 复验通过。[统一回归](integration/artifacts/local/execution-round13.UZxFrU/regress221.log) 309 项通过、0 失败、36 项默认忽略，含上述另跑的两项专项。
+专项（历史路径 `integration/artifacts/local/execution-round13.UZxFrU/fresh221.log`） 六笔成功、六笔回滚、210 次篡改拒绝。跨档成交 135 个 USDC 原子单位，反向 ExactOut 多收 1 个 WAVAX 原子单位。回滚均只扣网络费，代币收付为零。固定块原池六单、42 次异常拒绝和 3 项 Python 验证通过。旧版模板（历史路径 `integration/artifacts/local/execution-round13.UZxFrU/legacy221.log`） 与 Base 双向签名回执（历史路径 `integration/artifacts/local/execution-round13.UZxFrU/base221.log`） 复验通过。统一回归（历史路径 `integration/artifacts/local/execution-round13.UZxFrU/regress221.log`） 309 项通过、0 失败、36 项默认忽略，含上述另跑的两项专项。
 
 使用受控代币和本地出块的实际费用，未向外部节点发送签名原文。核账限定隔离单交易块。真实网络的交易包含性、最终性、多交易块余额归因、回执恢复及 LFJ 与 V3 组合仍待推进。现场验收后置。
 
@@ -2036,7 +2036,7 @@ Base 63,180,533 复查了 35 份压缩归档与 21 份同存储根 JSON。Uniswa
 
 [LFJ 整块核账](dex-router/crates/simulation/src/lfj_settlement.rs) 按实际交易顺序合并[共享账户与池余额](dex-router/crates/simulation/src/lfj_settlement/ledger.rs)，逐笔验证签名、事件序号、累计 Gas、nonce 和费用。[本地回执日志](dex-router/crates/quote-api/src/execution_receipts/lfj.rs) 按高度保存整块核账摘要，使用修订号防止旧结果覆盖，不写入签名原文。
 
-[专项复验](integration/artifacts/local/execution-round14.YEd0xD/final222.log) 修正 Ganache 恢复挖矿多出空块的问题，逐次回退后核对起点高度和哈希。同六笔临时签名订单在两个同高区块分别 1 成功 5 回滚、4 成功 2 回滚，收付与费用一致。隔离单笔和整块分别拒绝 210 和 36 次变异。日志验证三次修订、两次同高替换、重启后拒绝篡改旧分支、无效末笔不落盘、恢复未写完的末行及拒绝完整损坏记录。原池六单、42 次异常拒绝、3 项 Python 和 [Base 双向签名](integration/artifacts/local/execution-round14.YEd0xD/base222.log) 通过。[统一回归](integration/artifacts/local/execution-round14.YEd0xD/regress222.log) 309 项通过、0 失败、36 项默认忽略，LFJ 与 Base 上述专项已另跑。
+专项复验（历史路径 `integration/artifacts/local/execution-round14.YEd0xD/final222.log`） 修正 Ganache 恢复挖矿多出空块的问题，逐次回退后核对起点高度和哈希。同六笔临时签名订单在两个同高区块分别 1 成功 5 回滚、4 成功 2 回滚，收付与费用一致。隔离单笔和整块分别拒绝 210 和 36 次变异。日志验证三次修订、两次同高替换、重启后拒绝篡改旧分支、无效末笔不落盘、恢复未写完的末行及拒绝完整损坏记录。原池六单、42 次异常拒绝、3 项 Python 和 Base 双向签名（历史路径 `integration/artifacts/local/execution-round14.YEd0xD/base222.log`） 通过。统一回归（历史路径 `integration/artifacts/local/execution-round14.YEd0xD/regress222.log`） 309 项通过、0 失败、36 项默认忽略，LFJ 与 Base 上述专项已另跑。
 
 仅覆盖受控完整 LFJ 区块，同一执行器和报价池状态，最多 256 笔，持久化另受单条 65,536 字节上限约束。未验证任意主网混合交易块、分叉选择或最终性。LFJ 与 V3 组合仍待开发，现场验收后置。
 
@@ -2044,7 +2044,7 @@ Base 63,180,533 复查了 35 份压缩归档与 21 份同存储根 JSON。Uniswa
 
 [两跳执行器](dex-router/evm/LfjV3Swap.sol) 和 [计划绑定](dex-router/crates/execution-plan/src/lfj_v3.rs) 支持 Avalanche BTC.b 与 USDT 经 USDC 双向 ExactOut。独立配置 `api.lfj_v3_execution` 默认关闭。[HTTP 构建](dex-router/crates/quote-api/src/lfj_execution.rs) 只返回未签名模板，固定两座池、两跳收付、授权、付款人和收款人。中间余额退还付款人，末跳全额交付收款人。
 
-[同块专项](integration/artifacts/local/execution-round15.DXj5dP/fresh223.log) 使用高度 32,617,510 的解析器快照与两份归档见证。[原池执行](integration/artifacts/local/execution-round15.DXj5dP/final-vm.json) 正向支付 3315，第一跳交付 1000845，第二跳使用 1000606，退回 239，最终到账 1000000。反向 303375 → 303496 → 1000，无中间余量。20 次异常调用被拒绝。验收发现仅重算执行绑定自身的摘要不足，改为独立重建请求、逐跳执行绑定及报价编号，[复验](integration/artifacts/local/execution-round15.DXj5dP/final223.log) 通过，另验 48 次同步重算摘要的篡改全部被拒绝。[原报价](integration/artifacts/local/execution-round15.DXj5dP/legacy223.log)、[LFJ 单池](integration/artifacts/local/execution-round15.DXj5dP/single223.log) 和 [Base 双池](integration/artifacts/local/execution-round15.DXj5dP/base223.log) 专项通过。[统一回归](integration/artifacts/local/execution-round15.DXj5dP/regress223.log) 303 项通过、0 失败、29 项默认忽略，含上述另跑的专项。
+同块专项（历史路径 `integration/artifacts/local/execution-round15.DXj5dP/fresh223.log`） 使用高度 32,617,510 的解析器快照与两份归档见证。原池执行（历史路径 `integration/artifacts/local/execution-round15.DXj5dP/final-vm.json`） 正向支付 3315，第一跳交付 1000845，第二跳使用 1000606，退回 239，最终到账 1000000。反向 303375 → 303496 → 1000，无中间余量。20 次异常调用被拒绝。验收发现仅重算执行绑定自身的摘要不足，改为独立重建请求、逐跳执行绑定及报价编号，复验（历史路径 `integration/artifacts/local/execution-round15.DXj5dP/final223.log`） 通过，另验 48 次同步重算摘要的篡改全部被拒绝。原报价（历史路径 `integration/artifacts/local/execution-round15.DXj5dP/legacy223.log`）、LFJ 单池（历史路径 `integration/artifacts/local/execution-round15.DXj5dP/single223.log`） 和 Base 双池（历史路径 `integration/artifacts/local/execution-round15.DXj5dP/base223.log`） 专项通过。统一回归（历史路径 `integration/artifacts/local/execution-round15.DXj5dP/regress223.log`） 303 项通过、0 失败、29 项默认忽略，含上述另跑的专项。
 
 使用受控代币，V3 费用累计槽 1 和 2 置零，仅验当前价格区间。未广播。组合路线的 ExactIn、节点预检、签名和实际结算仍待推进。现场验收后置。
 
@@ -2052,7 +2052,7 @@ Base 63,180,533 复查了 35 份压缩归档与 21 份同存储根 JSON。Uniswa
 
 Avalanche BTC.b 与 USDT 经 USDC 的双向组合路线已接入 [ExactIn 计划绑定](dex-router/crates/execution-plan/src/lfj_v3.rs)、[HTTP 构建](dex-router/crates/quote-api/src/lfj_execution.rs) 与 [executeExactIn](dex-router/evm/LfjV3Swap.sol)。执行时第一跳实收全部用于第二跳，最终到账按最低数量保护，任一步未花完输入即回滚。原 ExactOut 接口保留。旧部署需要更换含新方法的合约并更新配置。
 
-[高度 32,617,510 的四单原池回放](integration/artifacts/local/execution-round16.KhkNHt/vm.json) 验证 ExactIn 双向最小单位收付为 3315 → 1000845 → 1000239 和 303375 → 303496 → 1000。50 个基点滑点下最低到账为 995237 和 995。最低值等于实际到账可执行，高一个单位回滚。四笔均保留执行器预有的 997 个 USDC 最小单位。[专项](integration/artifacts/local/execution-round16.KhkNHt/fresh224.log) 拒绝 40 次异常调用，独立验收另拒绝 58 次重算摘要的篡改和 2 次缺单、乱序。[双向 ExactOut](integration/artifacts/local/execution-round16.KhkNHt/old224.log) 和 [LFJ 单池](integration/artifacts/local/execution-round16.KhkNHt/single224.log) 兼容复验通过。[统一回归](integration/artifacts/local/execution-round16.KhkNHt/regress224.log) 303 项通过、0 失败、29 项默认忽略，含上述另跑的专项。
+高度 32,617,510 的四单原池回放（历史路径 `integration/artifacts/local/execution-round16.KhkNHt/vm.json`） 验证 ExactIn 双向最小单位收付为 3315 → 1000845 → 1000239 和 303375 → 303496 → 1000。50 个基点滑点下最低到账为 995237 和 995。最低值等于实际到账可执行，高一个单位回滚。四笔均保留执行器预有的 997 个 USDC 最小单位。专项（历史路径 `integration/artifacts/local/execution-round16.KhkNHt/fresh224.log`） 拒绝 40 次异常调用，独立验收另拒绝 58 次重算摘要的篡改和 2 次缺单、乱序。双向 ExactOut（历史路径 `integration/artifacts/local/execution-round16.KhkNHt/old224.log`） 和 LFJ 单池（历史路径 `integration/artifacts/local/execution-round16.KhkNHt/single224.log`） 兼容复验通过。统一回归（历史路径 `integration/artifacts/local/execution-round16.KhkNHt/regress224.log`） 303 项通过、0 失败、29 项默认忽略，含上述另跑的专项。
 
 采用归档原池、受控代币和零值 V3 费用累计槽，未验证真实部署或广播。组合路线的节点预检、签名和结算仍待推进。现场验收后置。
 
@@ -2060,9 +2060,9 @@ Avalanche BTC.b 与 USDT 经 USDC 的双向组合路线已接入 [ExactIn 计划
 
 Avalanche LFJ 与 Uniswap V3 双向组合路线接入[节点预检](dex-router/crates/execution-preparation/src/evm_rpc/lfj_single/mixed.rs)和[管理员验签](dex-router/crates/quote-api/src/lfj_execution.rs)。两种订单均检查报价块、两池及相关部署、资金、授权、最新链头、费用和待处理 nonce。仿真返回值逐项核对卖出量、实收量及中间 USDC 退款，签名绑定完整方法和参数。
 
-[四单专项](integration/artifacts/local/execution-round17.bEdtxl/final225.log)以临时身份核签，另用[原池调用](integration/artifacts/local/execution-round17.bEdtxl/vm.json)验证四笔成交结果与 40 次异常拒绝。首轮回放缺少 LFJ 池代码，改从同块两份见证核对后补入。独立验收复算交易、费用、239 个 USDC 最小单位退款及执行器原有的 997 个单位，拒绝 60 次改动。原[双向 ExactOut](integration/artifacts/local/execution-round17.bEdtxl/old225.log)、[LFJ 单池](integration/artifacts/local/execution-round17.bEdtxl/single225.log)和 [Base 双池](integration/artifacts/local/execution-round17.bEdtxl/base225.log)均通过。
+四单专项（历史路径 `integration/artifacts/local/execution-round17.bEdtxl/final225.log`）以临时身份核签，另用原池调用（历史路径 `integration/artifacts/local/execution-round17.bEdtxl/vm.json`）验证四笔成交结果与 40 次异常拒绝。首轮回放缺少 LFJ 池代码，改从同块两份见证核对后补入。独立验收复算交易、费用、239 个 USDC 最小单位退款及执行器原有的 997 个单位，拒绝 60 次改动。原双向 ExactOut（历史路径 `integration/artifacts/local/execution-round17.bEdtxl/old225.log`）、LFJ 单池（历史路径 `integration/artifacts/local/execution-round17.bEdtxl/single225.log`）和 Base 双池（历史路径 `integration/artifacts/local/execution-round17.bEdtxl/base225.log`）均通过。
 
-[统一回归](integration/artifacts/local/execution-round17.bEdtxl/regress225.log)通过 310 项，失败 0 项，默认忽略 36 项，其中本轮相关专项已单独执行。
+统一回归（历史路径 `integration/artifacts/local/execution-round17.bEdtxl/regress225.log`）通过 310 项，失败 0 项，默认忽略 36 项，其中本轮相关专项已单独执行。
 
 报价及池状态来自高度 32,617,510，USDT 代理、实现和 V3 工厂代码来自高度 99,661,976。资金、授权、最新链头和费用估计由测试服务提供。原池调用使用受控代币与零值 V3 费用累计槽。组合路线签名交易的本地执行及结算待补，未广播，生产准入关闭。
 
@@ -2070,9 +2070,9 @@ Avalanche LFJ 与 Uniswap V3 双向组合路线接入[节点预检](dex-router/c
 
 Avalanche BTC.b 与 USDT 经 USDC 的双向 ExactIn 和 ExactOut 已接入[本地双跳核账](dex-router/crates/simulation/src/lfj_settlement/mixed.rs)。[执行回放](integration/tools/acceptance/lfj_v3.cjs)在进程内数据库中对每笔临时签名交易分别设置足额授权和少一个最小单位的授权。核账复用交易绑定、签名、费用和 LFJ 事件验证，并核对 V3 事件、两池收付、付款人退款和执行器余额。固定快照要求两跳金额与报价精确一致。
 
-[签名专项](integration/artifacts/local/execution-round18.mvDQvg/fresh226.log)四笔成功、四笔回滚，拒绝 212 次异常改动。正向 ExactOut 退回 239 个 USDC 最小单位，其他三笔无退款。执行器原有的 997 个单位保持不变。回滚只消耗网络费并递增 nonce。独立验收另用临时身份复跑八个场景，核对 11 项账户与余额数据、两池事件及费用。[旧版双向模板](integration/artifacts/local/execution-round18.mvDQvg/old226.log)、[LFJ 单池](integration/artifacts/local/execution-round18.mvDQvg/single226.log)和 [Base 双池](integration/artifacts/local/execution-round18.mvDQvg/base226.log)均通过。
+签名专项（历史路径 `integration/artifacts/local/execution-round18.mvDQvg/fresh226.log`）四笔成功、四笔回滚，拒绝 212 次异常改动。正向 ExactOut 退回 239 个 USDC 最小单位，其他三笔无退款。执行器原有的 997 个单位保持不变。回滚只消耗网络费并递增 nonce。独立验收另用临时身份复跑八个场景，核对 11 项账户与余额数据、两池事件及费用。旧版双向模板（历史路径 `integration/artifacts/local/execution-round18.mvDQvg/old226.log`）、LFJ 单池（历史路径 `integration/artifacts/local/execution-round18.mvDQvg/single226.log`）和 Base 双池（历史路径 `integration/artifacts/local/execution-round18.mvDQvg/base226.log`）均通过。
 
-[统一回归](integration/artifacts/local/execution-round18.mvDQvg/regress226.log)通过 310 项，失败 0 项，默认忽略 36 项，本轮相关专项已另跑。
+统一回归（历史路径 `integration/artifacts/local/execution-round18.mvDQvg/regress226.log`）通过 310 项，失败 0 项，默认忽略 36 项，本轮相关专项已另跑。
 
 沿用第十七轮归档和受控代币。以上是隔离的单交易区块，尚未验证双跳多笔共享池结算和恢复。未向外部节点提交交易，现场验收后置，生产准入关闭。
 
@@ -2080,9 +2080,9 @@ Avalanche BTC.b 与 USDT 经 USDC 的双向 ExactIn 和 ExactOut 已接入[本�
 
 Avalanche 双跳路线已接入[共享池整块核账](dex-router/crates/simulation/src/lfj_settlement/mixed.rs)和[本地结算日志](dex-router/crates/quote-api/src/execution_receipts/lfj.rs)。在同块已有成功成交后，ExactIn 根据实际两池事件、签名最低到账量和整块余额核算。ExactOut 继续严格核对指定金额和退款。双跳日志版本 4 保存中间交付、支出和退款，单池继续使用版本 3。
 
-[五笔签名交易专项](integration/artifacts/local/execution-round19.sHBfUl/fresh227.log)先隔离执行，再从相同池快照生成两个同高度分支，分别减少不同付款人的授权。每块四笔成功、一笔回滚。第五笔输入 331,500 个 BTC.b 最小单位，报价 100,045,268，按实际出块顺序的两次到账为 100,045,260 和 100,045,270 个 USDT 最小单位。独立 Q96 复算一致。两个分支分别退回 239 和 0 个 USDC 最小单位。隔离执行拒绝 265 次改动，整块拒绝 50 次。三次日志修订覆盖两次分支替换、冲突拒绝、重试、重启、截断恢复和损坏拒绝。[旧版模板](integration/artifacts/local/execution-round19.sHBfUl/old227.log)、[单池](integration/artifacts/local/execution-round19.sHBfUl/single227.log)和 [Base 双池](integration/artifacts/local/execution-round19.sHBfUl/base227.log)兼容复验通过。
+五笔签名交易专项（历史路径 `integration/artifacts/local/execution-round19.sHBfUl/fresh227.log`）先隔离执行，再从相同池快照生成两个同高度分支，分别减少不同付款人的授权。每块四笔成功、一笔回滚。第五笔输入 331,500 个 BTC.b 最小单位，报价 100,045,268，按实际出块顺序的两次到账为 100,045,260 和 100,045,270 个 USDT 最小单位。独立 Q96 复算一致。两个分支分别退回 239 和 0 个 USDC 最小单位。隔离执行拒绝 265 次改动，整块拒绝 50 次。三次日志修订覆盖两次分支替换、冲突拒绝、重试、重启、截断恢复和损坏拒绝。旧版模板（历史路径 `integration/artifacts/local/execution-round19.sHBfUl/old227.log`）、单池（历史路径 `integration/artifacts/local/execution-round19.sHBfUl/single227.log`）和 Base 双池（历史路径 `integration/artifacts/local/execution-round19.sHBfUl/base227.log`）兼容复验通过。
 
-[统一回归](integration/artifacts/local/execution-round19.sHBfUl/regress227.log)通过 310 项，失败 0 项，默认忽略 36 项，本轮相关专项已另跑。
+统一回归（历史路径 `integration/artifacts/local/execution-round19.sHBfUl/regress227.log`）通过 310 项，失败 0 项，默认忽略 36 项，本轮相关专项已另跑。
 
 沿用受控代币和归档池，日志按高度独立核账，未证明跨高度父子关系、主网收录或终局。未向外部节点提交交易，生产准入关闭。
 
@@ -2090,9 +2090,9 @@ Avalanche 双跳路线已接入[共享池整块核账](dex-router/crates/simulat
 
 Avalanche LFJ 本地回放增加[连续分支日志](dex-router/crates/quote-api/src/execution_receipts/lfj/branch.rs)。通过 `record_branch` 在同一修订号下追加或替换连续交易块，核对父哈希、高度、交易唯一性和共享账户首尾余额。父块替换时同时撤销旧后代，重启后恢复当前分支。单高度接口保留。连续分支使用独立日志，单批含校验字段最多 64 KiB，文件上限 16 MiB。
 
-[两个分支的连续区块专项](integration/artifacts/local/execution-round20.HT49Zr/fresh228.log)使用同一父块和五笔临时签名交易。每条分支第一块两笔 ExactOut 成功，第二块两笔 ExactIn 成功、一笔回滚。第二块的两笔到账为 100,045,262 和 1,000,232 个 USDT 最小单位，独立验收按上一块的最终池价复算一致。五次日志修订、两次替换、旧子块移除、重启和截断恢复通过。错误父哈希、断高、成环、重复交易、余额断裂和末笔回执损坏均被拒绝。[旧版模板](integration/artifacts/local/execution-round20.HT49Zr/old228.log)、[LFJ 单池](integration/artifacts/local/execution-round20.HT49Zr/single228.log)和 [Base 双池](integration/artifacts/local/execution-round20.HT49Zr/base228.log)复验通过。
+两个分支的连续区块专项（历史路径 `integration/artifacts/local/execution-round20.HT49Zr/fresh228.log`）使用同一父块和五笔临时签名交易。每条分支第一块两笔 ExactOut 成功，第二块两笔 ExactIn 成功、一笔回滚。第二块的两笔到账为 100,045,262 和 1,000,232 个 USDT 最小单位，独立验收按上一块的最终池价复算一致。五次日志修订、两次替换、旧子块移除、重启和截断恢复通过。错误父哈希、断高、成环、重复交易、余额断裂和末笔回执损坏均被拒绝。旧版模板（历史路径 `integration/artifacts/local/execution-round20.HT49Zr/old228.log`）、LFJ 单池（历史路径 `integration/artifacts/local/execution-round20.HT49Zr/single228.log`）和 Base 双池（历史路径 `integration/artifacts/local/execution-round20.HT49Zr/base228.log`）复验通过。
 
-[统一回归](integration/artifacts/local/execution-round20.HT49Zr/regress228.log)通过 310 项，失败 0 项，默认忽略 36 项，本轮相关专项已另跑。
+统一回归（历史路径 `integration/artifacts/local/execution-round20.HT49Zr/regress228.log`）通过 310 项，失败 0 项，默认忽略 36 项，本轮相关专项已另跑。
 
 以上仅覆盖受控本地交易块，不证明主网收录或终局。后续推进 Avalanche 外部交易回执与独立核账。未广播，生产准入关闭。
 
@@ -2100,9 +2100,9 @@ Avalanche LFJ 本地回放增加[连续分支日志](dex-router/crates/quote-api
 
 新增管理员只读接口 [POST /v1/transactions/lfj/receipt](dex-router/crates/quote-api/src/evm_receipt/lfj.rs)，覆盖 Avalanche LFJ 单池和双跳的外部类型 2 交易。按配置核对链、创世块、执行器代码、交易及回执承诺、签名、调用参数、Gas 和费用。根据 ERC-20 转账与两池事件核对实际收付及中间退款。可用 `api.lfj_receipt_witness_rpc` 增加第二节点复核。Helicon 后按[首个后继结算头](dex-router/crates/quote-api/src/evm_receipt/lfj/coreth.rs)核验完整窗口的回执根和 Bloom。
 
-[单池](integration/artifacts/local/execution-round21.R8yFwU/resingle229.log)与[双跳](integration/artifacts/local/execution-round21.R8yFwU/fresh229.log)受控 HTTP 专项合计 11 笔成功、11 笔回滚、2 次未收录、2 次双节点非首笔查询和 1 次两非空块延迟结算通过，拒绝 32 个异常场景。首轮编译遗漏请求类型的 Default 约束，已修复。复审后增加了邻块篡改与目标块单独回执根拒绝。[旧版模板](integration/artifacts/local/execution-round21.R8yFwU/old229.log)及 [Base 双池](integration/artifacts/local/execution-round21.R8yFwU/rebase229.log)通过。
+单池（历史路径 `integration/artifacts/local/execution-round21.R8yFwU/resingle229.log`）与双跳（历史路径 `integration/artifacts/local/execution-round21.R8yFwU/fresh229.log`）受控 HTTP 专项合计 11 笔成功、11 笔回滚、2 次未收录、2 次双节点非首笔查询和 1 次两非空块延迟结算通过，拒绝 32 个异常场景。首轮编译遗漏请求类型的 Default 约束，已修复。复审后增加了邻块篡改与目标块单独回执根拒绝。旧版模板（历史路径 `integration/artifacts/local/execution-round21.R8yFwU/old229.log`）及 Base 双池（历史路径 `integration/artifacts/local/execution-round21.R8yFwU/rebase229.log`）通过。
 
-[统一回归](integration/artifacts/local/execution-round21.R8yFwU/regress229.log)含配置测试，通过 327 项，失败 0 项，默认忽略 36 项，本轮相关专项已另跑。
+统一回归（历史路径 `integration/artifacts/local/execution-round21.R8yFwU/regress229.log`）含配置测试，通过 327 项，失败 0 项，默认忽略 36 项，本轮相关专项已另跑。
 
 本地专项用原池执行结果补入受控代币事件并重新计算承诺。独立验收另核对三组 Avalanche 归档的 25 个区块头及 11 笔交易，未将这些归档作为本接口的真实成交样本。尚需补独立余额核对、外部回执持久化与恢复、现场及终局验收。未广播，生产准入关闭。
 
@@ -2110,9 +2110,9 @@ Avalanche LFJ 本地回放增加[连续分支日志](dex-router/crates/quote-api
 
 Avalanche 外部回执接口新增[独立余额核对](dex-router/crates/quote-api/src/evm_receipt/lfj/balances.rs)和[版本 6 持久化](dex-router/crates/quote-api/src/execution_receipts/lfj_external.rs)。`checkBalances` 按交易索引查询实际收付、池余额、AVAX 费用、nonce、USDC 退款和执行器余额。启用 `persist` 后，可用交易及绑定摘要恢复并重新查询，保留已启用的见证和余额核验要求。日志保存未签名绑定、结算及证据摘要。执行块或 Helicon 结算锚被替换、回执消失及重新出现均有复验。
 
-[单池](integration/artifacts/local/execution-round22.qXmveH/resingle230.log)及[双跳](integration/artifacts/local/execution-round22.qXmveH/final230.log)通过 11 组成功与回滚、2 个非末笔用例和 16 个余额异常拒绝，分别验证 8 次及 7 次日志修订。修复了测试辅助方法的可见范围及交换交易顺序后重算交易根的问题。[旧模板](integration/artifacts/local/execution-round22.qXmveH/old230.log)和 [Base](integration/artifacts/local/execution-round22.qXmveH/rebase230.log)兼容复验通过。
+单池（历史路径 `integration/artifacts/local/execution-round22.qXmveH/resingle230.log`）及双跳（历史路径 `integration/artifacts/local/execution-round22.qXmveH/final230.log`）通过 11 组成功与回滚、2 个非末笔用例和 16 个余额异常拒绝，分别验证 8 次及 7 次日志修订。修复了测试辅助方法的可见范围及交换交易顺序后重算交易根的问题。旧模板（历史路径 `integration/artifacts/local/execution-round22.qXmveH/old230.log`）和 Base（历史路径 `integration/artifacts/local/execution-round22.qXmveH/rebase230.log`）兼容复验通过。
 
-[统一回归](integration/artifacts/local/execution-round22.qXmveH/regress230.log)通过 328 项，失败 0 项，默认忽略 36 项，本轮相关专项已另跑。Solana、Base、LFJ 共用日志重启及陈旧修订拒绝测试通过。
+统一回归（历史路径 `integration/artifacts/local/execution-round22.qXmveH/regress230.log`）通过 328 项，失败 0 项，默认忽略 36 项，本轮相关专项已另跑。Solana、Base、LFJ 共用日志重启及陈旧修订拒绝测试通过。
 
 本轮余额来自受控节点的交易前后观测，未完成独立状态树证明、真实主网交易和终局验收。未对外广播，生产准入关闭。
 
@@ -2120,9 +2120,9 @@ Avalanche 外部回执接口新增[独立余额核对](dex-router/crates/quote-a
 
 Avalanche LFJ 外部回执新增两项独立检查。`checkStateProof` 开启余额核对，按 [Coreth 账户证明](dex-router/crates/quote-api/src/evm_receipt/lfj/proof.rs)验证付款人原生余额、nonce 和执行器代码哈希，仅适用于执行块末笔且该块位于结算窗口末尾。`checkFinality` 开启双节点复核，核对[结算头至两个 finalized 头的父哈希链](dex-router/crates/quote-api/src/evm_receipt/lfj/coreth.rs)及共同高度。每节点最多 64 个后继高度，额外预算 16 MiB，超限拒绝。版本 7 日志保留首次共同高度与哈希或账户证明摘要，兼容版本 6。
 
-[单池](integration/artifacts/local/execution-round23.4tp5CU/resingle231.log)与[双跳](integration/artifacts/local/execution-round23.4tp5CU/final231.log)覆盖成功、回滚、两个选项独立及组合启用、重启防降级、分叉、错误账户叶、覆盖不足及超限拒绝。[旧模板](integration/artifacts/local/execution-round23.4tp5CU/old231.log)和 [Base](integration/artifacts/local/execution-round23.4tp5CU/base231.log)兼容通过。独立验收复算了 99,656,725 至 99,656,733 的 9 个区块头，Rust 用后继结算状态根验证 9 个存在账户并拒绝将 2 个缺失账户作为存在账户。
+单池（历史路径 `integration/artifacts/local/execution-round23.4tp5CU/resingle231.log`）与双跳（历史路径 `integration/artifacts/local/execution-round23.4tp5CU/final231.log`）覆盖成功、回滚、两个选项独立及组合启用、重启防降级、分叉、错误账户叶、覆盖不足及超限拒绝。旧模板（历史路径 `integration/artifacts/local/execution-round23.4tp5CU/old231.log`）和 Base（历史路径 `integration/artifacts/local/execution-round23.4tp5CU/base231.log`）兼容通过。独立验收复算了 99,656,725 至 99,656,733 的 9 个区块头，Rust 用后继结算状态根验证 9 个存在账户并拒绝将 2 个缺失账户作为存在账户。
 
-[统一回归](integration/artifacts/local/execution-round23.4tp5CU/regress231.log)通过 329 项，失败 0 项，默认忽略 36 项，本轮相关专项已另跑。
+统一回归（历史路径 `integration/artifacts/local/execution-round23.4tp5CU/regress231.log`）通过 329 项，失败 0 项，默认忽略 36 项，本轮相关专项已另跑。
 
 代币余额仍来自受控节点观测，未将历史归档中有矛盾的存储槽作为余额证据。双节点标签覆盖不代表共识证明，顶层 `finalized` 保持为假。未对外广播或进行主网成交验收。
 
@@ -2132,91 +2132,91 @@ Avalanche LFJ 单池和双跳外部回执新增 `checkTokenProof`，自动开启
 
 独立复算 99,661,976 至 99,661,982 的 7 个区块头、5 个账户、2 个代理槽及 12 条归档余额，其中 WAVAX 6 条、USDC 和 USDT 各 3 条，含一条零余额缺失证明。BTC.b 仅在受控环境验证存储证明。交易前余额仍由节点提供。
 
-[单池](integration/artifacts/local/execution-round24.nNVw5N/resingle232.log) 6 组与[双跳](integration/artifacts/local/execution-round24.nNVw5N/final232.log) 5 组均覆盖成交、回滚、证据篡改、重启和日志升级。首次单池失败暴露模拟资金直接取最大卖出预算的问题。修正合成 USDC 资金上限并复验两代实现对最高位的不同处理，报价预算和授权保持不变。[旧模板](integration/artifacts/local/execution-round24.nNVw5N/old232.log)和 [Base](integration/artifacts/local/execution-round24.nNVw5N/base232.log) 兼容通过。[统一回归](integration/artifacts/local/execution-round24.nNVw5N/regress232.log)通过 330 项，失败 0 项，默认忽略 36 项，相关专项已单独运行。未对外广播，现场验收后补。
+单池（历史路径 `integration/artifacts/local/execution-round24.nNVw5N/resingle232.log`） 6 组与双跳（历史路径 `integration/artifacts/local/execution-round24.nNVw5N/final232.log`） 5 组均覆盖成交、回滚、证据篡改、重启和日志升级。首次单池失败暴露模拟资金直接取最大卖出预算的问题。修正合成 USDC 资金上限并复验两代实现对最高位的不同处理，报价预算和授权保持不变。旧模板（历史路径 `integration/artifacts/local/execution-round24.nNVw5N/old232.log`）和 Base（历史路径 `integration/artifacts/local/execution-round24.nNVw5N/base232.log`） 兼容通过。统一回归（历史路径 `integration/artifacts/local/execution-round24.nNVw5N/regress232.log`）通过 330 项，失败 0 项，默认忽略 36 项，相关专项已单独运行。未对外广播，现场验收后补。
 
 ### 真实兑换第二十五轮（2026-12-13）
 
 Avalanche LFJ 单池与双跳[外部回执接口](dex-router/crates/quote-api/src/evm_receipt/lfj.rs)新增可选 `checkPending`。未查到回执时核对节点交易元数据和[签名原文](dex-router/crates/simulation/src/lfj_settlement/receipt.rs)，复查回执后区分 `NOT_OBSERVED` 与 `PENDING`。查询中出现回执、证据不一致或要求强证明却缺失回执时拒绝。版本 9 日志保留检查开关和待打包摘要，兼容版本 6 至 8，不写签名原文。
 
-[单池](integration/artifacts/local/execution-round25.LClL8P/single233.log) 6 组和[双跳](integration/artifacts/local/execution-round25.LClL8P/fresh233.log) 5 组本地临时签名通过双节点核对。另验签名替换、绑定错配、交易字段篡改、竞态、重启、重复观测去重、原回执消失及重新打包后回滚。[Base](integration/artifacts/local/execution-round25.LClL8P/base233.log) 和[旧模板](integration/artifacts/local/execution-round25.LClL8P/old233.log)兼容通过。[统一回归](integration/artifacts/local/execution-round25.LClL8P/regress233.log)通过 330 项，失败 0 项，默认忽略 36 项，相关专项另跑。待打包状态仅表示节点观测，未广播交易，主网验收后补。
+单池（历史路径 `integration/artifacts/local/execution-round25.LClL8P/single233.log`） 6 组和双跳（历史路径 `integration/artifacts/local/execution-round25.LClL8P/fresh233.log`） 5 组本地临时签名通过双节点核对。另验签名替换、绑定错配、交易字段篡改、竞态、重启、重复观测去重、原回执消失及重新打包后回滚。Base（历史路径 `integration/artifacts/local/execution-round25.LClL8P/base233.log`） 和旧模板（历史路径 `integration/artifacts/local/execution-round25.LClL8P/old233.log`）兼容通过。统一回归（历史路径 `integration/artifacts/local/execution-round25.LClL8P/regress233.log`）通过 330 项，失败 0 项，默认忽略 36 项，相关专项另跑。待打包状态仅表示节点观测，未广播交易，主网验收后补。
 
 ### 真实兑换第二十六轮（2026-12-13）
 
 [Base 双池回执](dex-router/crates/quote-api/src/evm_receipt/base_split.rs)新增可选 `checkPending`。与 Avalanche [共用待打包查询和回执复查](dex-router/crates/quote-api/src/evm_receipt/transactions.rs)，分别验证签名与兑换参数。Base 通过签名原文核对链 ID 8453、付款人、执行器、双池调用和 Gas 下限。双节点模式下继续核对公共检查点，待打包交易不计作已确认。版本 10 日志兼容 Base 版本 2，保留检查开关和首次待打包签名字段摘要，不保存交易原文。
 
-[Base ExactIn 和 ExactOut 专项](integration/artifacts/local/execution-round26.9nGZhQ/base234.log)均验证单节点和双节点、篡改、查询期间出现回执、重启、原回执消失及重新打包后回滚。[两档八单历史池回放](integration/artifacts/local/execution-round26.9nGZhQ/replayrun234.log)的 Ganache 与 REVM 结果一致，独立复核逐腿收付、授权变化与预算余量。[Avalanche 单池](integration/artifacts/local/execution-round26.9nGZhQ/single234.log) 6 组和[双跳](integration/artifacts/local/execution-round26.9nGZhQ/fresh234.log) 5 组通过。[统一回归](integration/artifacts/local/execution-round26.9nGZhQ/regress234.log)通过 331 项，失败 0 项，默认忽略 36 项，相关专项另跑。节点与签名均为本地受控验收，未广播交易，现场验收待补。
+Base ExactIn 和 ExactOut 专项（历史路径 `integration/artifacts/local/execution-round26.9nGZhQ/base234.log`）均验证单节点和双节点、篡改、查询期间出现回执、重启、原回执消失及重新打包后回滚。两档八单历史池回放（历史路径 `integration/artifacts/local/execution-round26.9nGZhQ/replayrun234.log`）的 Ganache 与 REVM 结果一致，独立复核逐腿收付、授权变化与预算余量。Avalanche 单池（历史路径 `integration/artifacts/local/execution-round26.9nGZhQ/single234.log`） 6 组和双跳（历史路径 `integration/artifacts/local/execution-round26.9nGZhQ/fresh234.log`） 5 组通过。统一回归（历史路径 `integration/artifacts/local/execution-round26.9nGZhQ/regress234.log`）通过 331 项，失败 0 项，默认忽略 36 项，相关专项另跑。节点与签名均为本地受控验收，未广播交易，现场验收待补。
 
 ### 真实兑换第二十七轮（2026-12-13）
 
 Base 双池与 Avalanche 单池、双跳核签请求支持 `persistBinding`。最终核签通过后在[版本 11 日志](dex-router/crates/quote-api/src/execution_receipts/signed_build.rs)保存链、创世块哈希、交易哈希、报价 ID 和兑换绑定，登记与后续回执共用一个记录名额。服务重启后首次查询即可按交易哈希、绑定摘要和 `persist:true` 恢复，重新读取节点并核对。响应 `bindingSource=SIGNED_BUILD` 仅说明本地登记来源，不提升报价、广播或最终性标记。
 
-[Base](integration/artifacts/local/execution-round27.51s2Si/base235.log) 2 笔、[Avalanche 单池](integration/artifacts/local/execution-round27.51s2Si/single235.log) 6 笔和[双跳](integration/artifacts/local/execution-round27.51s2Si/fresh235.log) 5 笔均从空缓存恢复待打包和已收录状态。另检查错误摘要、核签失败不写入、重复登记幂等、登记与观测顺序、损坏日志拒绝和签名原文保护。[旧模板](integration/artifacts/local/execution-round27.51s2Si/old235.log)兼容通过。[统一回归](integration/artifacts/local/execution-round27.51s2Si/regress235.log)通过 332 项，失败 0 项，默认忽略 36 项，相关专项单独运行。使用受控节点与临时签名，未对外广播，现场验收后补。
+Base（历史路径 `integration/artifacts/local/execution-round27.51s2Si/base235.log`） 2 笔、Avalanche 单池（历史路径 `integration/artifacts/local/execution-round27.51s2Si/single235.log`） 6 笔和双跳（历史路径 `integration/artifacts/local/execution-round27.51s2Si/fresh235.log`） 5 笔均从空缓存恢复待打包和已收录状态。另检查错误摘要、核签失败不写入、重复登记幂等、登记与观测顺序、损坏日志拒绝和签名原文保护。旧模板（历史路径 `integration/artifacts/local/execution-round27.51s2Si/old235.log`）兼容通过。统一回归（历史路径 `integration/artifacts/local/execution-round27.51s2Si/regress235.log`）通过 332 项，失败 0 项，默认忽略 36 项，相关专项单独运行。使用受控节点与临时签名，未对外广播，现场验收后补。
 
 ### 真实兑换第二十八轮（2026-12-13）
 
 管理员可用 [POST /v1/transactions/evm/tracked](dex-router/crates/quote-api/src/evm_receipt/tracked.rs) 按链分页找回通过 `persistBinding` 登记的交易，无需预先保存交易哈希。默认只读本地摘要，未观测显示 `REGISTERED`。显式启用 `refresh` 后逐笔核对节点并保存，保留已有见证和证明要求。旧观测与本次结果分开返回。每笔刷新单独计入配额，局部失败单列错误，批次中断后按最后已尝试的交易哈希续查。
 
-[Base](integration/artifacts/local/execution-round28.F15ODk/finalbase236.log) 两笔验证重启找回、待打包、见证冲突和成交。[Avalanche 单池](integration/artifacts/local/execution-round28.F15ODk/finalsingle236.log) 6 笔及[双跳](integration/artifacts/local/execution-round28.F15ODk/finalfresh236.log) 5 笔全部分页找回，每组前两笔验证失败隔离、限流续查和状态更新。[旧模板](integration/artifacts/local/execution-round28.F15ODk/old236.log)兼容通过。[最终统一回归](integration/artifacts/local/execution-round28.F15ODk/finalreg236.log)通过 335 项，失败 0 项，默认忽略 36 项，相关专项另跑。首笔前及中途超时由判定函数单测覆盖。仅使用本地受控节点，未广播交易，现场验收后补。
+Base（历史路径 `integration/artifacts/local/execution-round28.F15ODk/finalbase236.log`） 两笔验证重启找回、待打包、见证冲突和成交。Avalanche 单池（历史路径 `integration/artifacts/local/execution-round28.F15ODk/finalsingle236.log`） 6 笔及双跳（历史路径 `integration/artifacts/local/execution-round28.F15ODk/finalfresh236.log`） 5 笔全部分页找回，每组前两笔验证失败隔离、限流续查和状态更新。旧模板（历史路径 `integration/artifacts/local/execution-round28.F15ODk/old236.log`）兼容通过。最终统一回归（历史路径 `integration/artifacts/local/execution-round28.F15ODk/finalreg236.log`）通过 335 项，失败 0 项，默认忽略 36 项，相关专项另跑。首笔前及中途超时由判定函数单测覆盖。仅使用本地受控节点，未广播交易，现场验收后补。
 
 ### 真实兑换第二十九轮（2026-12-13）
 
 [Base 双池签名执行](integration/tools/acceptance/base_signed.cjs)使用 63,180,533 的归档池与依赖合约，将已通过构建核签的临时交易经标准输入送入内存 Ganache。WETH 与 USDC 双向各一笔 ExactIn 和 ExactOut，每笔分别在足额和少一个最小单位授权下执行。[Rust 独立核账](dex-router/crates/quote-api/tests/mixed_pair_v3_exact_out/base_signed_vm.rs)核对签名哈希、两腿池事件与余额、四条实际转账事件、预算余量、授权、nonce 和执行费。第二腿因授权不足失败时核对第一腿写入全部回退。临时钱包沿用原调用者已归档的零值费率槽，资金、代币账本及执行器由本地设置。
 
-[四笔八次签名执行](integration/artifacts/local/execution-round29.qyD6Rk/signed237.log)通过，独立复算八次执行费均为实际 Gas 用量乘以 7 wei。此处采用 Shanghai 规则，Base L1 数据费和运营费由[受控 Jovian 双向回执](integration/artifacts/local/execution-round29.qyD6Rk/base237.log)另验。[两档八单历史池双引擎回放](integration/artifacts/local/execution-round29.qyD6Rk/replayrun237.log)通过。[统一回归](integration/artifacts/local/execution-round29.qyD6Rk/regress237.log)通过 335 项，失败 0 项，默认忽略 36 项，相关专项另跑。未向外部节点广播，现场成交与主网费用验收待补。
+四笔八次签名执行（历史路径 `integration/artifacts/local/execution-round29.qyD6Rk/signed237.log`）通过，独立复算八次执行费均为实际 Gas 用量乘以 7 wei。此处采用 Shanghai 规则，Base L1 数据费和运营费由受控 Jovian 双向回执（历史路径 `integration/artifacts/local/execution-round29.qyD6Rk/base237.log`）另验。两档八单历史池双引擎回放（历史路径 `integration/artifacts/local/execution-round29.qyD6Rk/replayrun237.log`）通过。统一回归（历史路径 `integration/artifacts/local/execution-round29.qyD6Rk/regress237.log`）通过 335 项，失败 0 项，默认忽略 36 项，相关专项另跑。未向外部节点广播，现场成交与主网费用验收待补。
 
 ### 真实兑换第三十轮（2026-12-13）
 
 [Base 双池回执核账](dex-router/crates/quote-api/src/evm_receipt/base_settlement.rs)现在按每腿的输出转账、输入转账和池 Swap 事件顺序复核签名计划、执行器、收款人、方向及金额，成交与回滚均检查 Gas 下限。与 Avalanche [共用 V3 事件解析](dex-router/crates/simulation/src/lfj_settlement/mixed.rs)，校验价格与活跃 tick，拒绝两份执行器均无法达到的最低平方根价格及越界 tick。LFJ 保留原有 128 位金额限制。
 
-[四笔双向签名交易](integration/artifacts/local/execution-round30.OZ09Y8/signed238.log)的 8 个成交与回滚分支用实测日志及 Gas 重建受控 Jovian 区块，重启后通过回执 HTTP 接口核账。接口结果与本地 VM 的逐腿收付、授权消耗及执行费相符。另按受控参数复算 L1 数据费、运营费和预扣额减总费的退款。该项用执行前后账本独立对照，未启用节点余额查询。[合成回执](integration/artifacts/local/execution-round30.OZ09Y8/base238.log)四种组合各覆盖 21 个拒绝场景。[Avalanche 单池](integration/artifacts/local/execution-round30.OZ09Y8/single238.log)、[双跳](integration/artifacts/local/execution-round30.OZ09Y8/fresh238.log)和[旧模板](integration/artifacts/local/execution-round30.OZ09Y8/old238.log)兼容通过。[最终统一回归](integration/artifacts/local/execution-round30.OZ09Y8/finalreg238.log)通过 338 项，失败 0 项，默认忽略 36 项，相关专项另跑。未向外部节点广播，主网费用和成交验收待补。
+四笔双向签名交易（历史路径 `integration/artifacts/local/execution-round30.OZ09Y8/signed238.log`）的 8 个成交与回滚分支用实测日志及 Gas 重建受控 Jovian 区块，重启后通过回执 HTTP 接口核账。接口结果与本地 VM 的逐腿收付、授权消耗及执行费相符。另按受控参数复算 L1 数据费、运营费和预扣额减总费的退款。该项用执行前后账本独立对照，未启用节点余额查询。合成回执（历史路径 `integration/artifacts/local/execution-round30.OZ09Y8/base238.log`）四种组合各覆盖 21 个拒绝场景。Avalanche 单池（历史路径 `integration/artifacts/local/execution-round30.OZ09Y8/single238.log`）、双跳（历史路径 `integration/artifacts/local/execution-round30.OZ09Y8/fresh238.log`）和旧模板（历史路径 `integration/artifacts/local/execution-round30.OZ09Y8/old238.log`）兼容通过。最终统一回归（历史路径 `integration/artifacts/local/execution-round30.OZ09Y8/finalreg238.log`）通过 338 项，失败 0 项，默认忽略 36 项，相关专项另跑。未向外部节点广播，主网费用和成交验收待补。
 
 ### 真实兑换第三十一轮（2026-12-13）
 
 [Base 双池回执](dex-router/crates/quote-api/src/evm_receipt/base_settlement/pool_audit.rs)新增可选 `checkPoolBalances`，同时启用付款人、收款人及费用账户核对。逐池检查两种代币收付，核对执行器余额不变及授权按实际支出扣减或维持最大额度，回滚时检查余额和额度不变。[日志](dex-router/crates/quote-api/src/execution_receipts/base.rs)兼容版本 2 和 10，升级为版本 12 或 13 后在恢复时保留逐池检查。
 
-[签名回放](integration/artifacts/local/execution-round31.AFYbZl/finalsigned239.log)通过双向 ExactIn、ExactOut 共 4 笔成交和 4 笔授权不足回滚。节点夹具使用 Ganache 实测代币余额、授权、日志和 Gas，原生币账户按受控 Jovian 参数单独建模。[合成回执](integration/artifacts/local/execution-round31.AFYbZl/finalbase239.log)覆盖池间错账、执行器余额异常、授权扣减错误、恢复和双源分歧。首次并发运行错误 nonce 用例返回节点不可用，原版单独复跑通过，具体原因未确认。模拟节点改为主动关闭连接并补充失败诊断，两组专项复验通过。[Avalanche 单池](integration/artifacts/local/execution-round31.AFYbZl/single239.log)和[双跳](integration/artifacts/local/execution-round31.AFYbZl/fresh239.log)通过。[统一回归](integration/artifacts/local/execution-round31.AFYbZl/regress239.log)通过 340 项，失败 0 项，默认忽略 36 项，相关专项另跑。未向外部节点广播，现场验收待补。
+签名回放（历史路径 `integration/artifacts/local/execution-round31.AFYbZl/finalsigned239.log`）通过双向 ExactIn、ExactOut 共 4 笔成交和 4 笔授权不足回滚。节点夹具使用 Ganache 实测代币余额、授权、日志和 Gas，原生币账户按受控 Jovian 参数单独建模。合成回执（历史路径 `integration/artifacts/local/execution-round31.AFYbZl/finalbase239.log`）覆盖池间错账、执行器余额异常、授权扣减错误、恢复和双源分歧。首次并发运行错误 nonce 用例返回节点不可用，原版单独复跑通过，具体原因未确认。模拟节点改为主动关闭连接并补充失败诊断，两组专项复验通过。Avalanche 单池（历史路径 `integration/artifacts/local/execution-round31.AFYbZl/single239.log`）和双跳（历史路径 `integration/artifacts/local/execution-round31.AFYbZl/fresh239.log`）通过。统一回归（历史路径 `integration/artifacts/local/execution-round31.AFYbZl/regress239.log`）通过 340 项，失败 0 项，默认忽略 36 项，相关专项另跑。未向外部节点广播，现场验收待补。
 
 ### 真实兑换第三十二轮（2026-12-13）
 
 [已登记交易批量复查](dex-router/crates/quote-api/src/evm_receipt/tracked.rs)支持随 `refresh:true` 传入 `checks`，从首次批量观测直接开启余额和见证核对。Base 可加逐池核账，Avalanche 可加终局、账户和代币证明。沿用单笔回执的检查依赖和日志恢复。拒绝只读查询附带检查、未知项、空值及跨链选项。检查要求按交易成功写入，失败重试和翻页时应重新指定。
 
-[Base 双向四组](integration/artifacts/local/execution-round32.Jk7SUF/signed240.log)均从登记记录批量开启待打包双节点逐池核账，重启后拒绝见证节点在两池间错分一个原子单位，保留原日志，节点恢复一致后成功入账。[Avalanche 单池](integration/artifacts/local/execution-round32.Jk7SUF/single240.log)和[双跳](integration/artifacts/local/execution-round32.Jk7SUF/fresh240.log)分别覆盖余额和账户证明异常、显式关闭或省略选项后仍拒绝错误代币证明和不足的终局证据，单笔复查确认全部开关保留。[统一回归](integration/artifacts/local/execution-round32.Jk7SUF/regress240.log)通过 341 项，失败 0 项，默认忽略 36 项，相关专项另跑。本地受控回放未向外部节点广播，现场验收待补。
+Base 双向四组（历史路径 `integration/artifacts/local/execution-round32.Jk7SUF/signed240.log`）均从登记记录批量开启待打包双节点逐池核账，重启后拒绝见证节点在两池间错分一个原子单位，保留原日志，节点恢复一致后成功入账。Avalanche 单池（历史路径 `integration/artifacts/local/execution-round32.Jk7SUF/single240.log`）和双跳（历史路径 `integration/artifacts/local/execution-round32.Jk7SUF/fresh240.log`）分别覆盖余额和账户证明异常、显式关闭或省略选项后仍拒绝错误代币证明和不足的终局证据，单笔复查确认全部开关保留。统一回归（历史路径 `integration/artifacts/local/execution-round32.Jk7SUF/regress240.log`）通过 341 项，失败 0 项，默认忽略 36 项，相关专项另跑。本地受控回放未向外部节点广播，现场验收待补。
 
 ### 真实兑换第三十三轮（2026-12-13）
 
 [Base 单笔与批量回执](dex-router/crates/quote-api/src/evm_receipt/base_split/finality.rs)可用 `checkFinality` 要求双节点余额核对及连续区块头验证。两端从回执到各自的 `finalized` 标签逐块核对父哈希和两秒间隔，复查标签进展、重叠区间及规范头。[版本 14 日志](dex-router/crates/quote-api/src/execution_receipts/base.rs)保存首次读取时两端较低的公共头，后续核对旧锚并允许推进。每端距回执最多 64 个高度，累计额外证据上限 16 MiB，超限保留旧记录并返回错误。
 
-[Base 四组双向回放](integration/artifacts/local/execution-round33.Rt9Ndy/finalsigned241.log)验证回滚、批量启用、重启与锚点推进，拒绝相同断链、时间错位、规范头分歧、绕过旧锚的连续分叉、标签回退及跨度超限。[Avalanche 单池](integration/artifacts/local/execution-round33.Rt9Ndy/single241.log)和[双跳](integration/artifacts/local/execution-round33.Rt9Ndy/fresh241.log)通过。[统一回归](integration/artifacts/local/execution-round33.Rt9Ndy/regress241.log)通过 342 项，失败 0 项，默认忽略 36 项。补充边界用例后[报价服务单测复验](integration/artifacts/local/execution-round33.Rt9Ndy/finallib241.log)通过 210 项，忽略 8 项，包含累计预算恰满及再多一个字节。受控节点回放仅验证标签覆盖与链路一致性，未独立验证 L1 最终性，未对外广播。
+Base 四组双向回放（历史路径 `integration/artifacts/local/execution-round33.Rt9Ndy/finalsigned241.log`）验证回滚、批量启用、重启与锚点推进，拒绝相同断链、时间错位、规范头分歧、绕过旧锚的连续分叉、标签回退及跨度超限。Avalanche 单池（历史路径 `integration/artifacts/local/execution-round33.Rt9Ndy/single241.log`）和双跳（历史路径 `integration/artifacts/local/execution-round33.Rt9Ndy/fresh241.log`）通过。统一回归（历史路径 `integration/artifacts/local/execution-round33.Rt9Ndy/regress241.log`）通过 342 项，失败 0 项，默认忽略 36 项。补充边界用例后报价服务单测复验（历史路径 `integration/artifacts/local/execution-round33.Rt9Ndy/finallib241.log`）通过 210 项，忽略 8 项，包含累计预算恰满及再多一个字节。受控节点回放仅验证标签覆盖与链路一致性，未独立验证 L1 最终性，未对外广播。
 
 ### 真实兑换第三十四轮（2026-12-13）
 
 [Base 账户证明](dex-router/crates/quote-api/src/evm_receipt/base_split/proof.rs)通过单笔或批量 `checkStateProof` 启用。按规范区块哈希读取执行后账户证明，以 Jovian 头的状态根核对付款人 nonce、全部原生币账户余额及执行器代码哈希。仅支持块内末笔，自动核对余额，可与双节点、逐池和严格终局核验组合。[版本 15 日志](dex-router/crates/quote-api/src/execution_receipts/base.rs)支持旧记录升级，重启后继续要求证明并拒绝同块替换。
 
-[Base 双向四组](integration/artifacts/local/execution-round34.Hdjjuv/signed242.log)覆盖成交、回滚、付款人兼受益人、非末笔、无回执、损坏证明和证明有效但与账本不符的余额、nonce、代码。批量复查重启后见证节点证明错误时未改写日志。独立复算 8 组受控费用和原生币账户收支一致。[Avalanche 单池](integration/artifacts/local/execution-round34.Hdjjuv/single242.log)和[双跳](integration/artifacts/local/execution-round34.Hdjjuv/fresh242.log)通过。[统一回归](integration/artifacts/local/execution-round34.Hdjjuv/regress242.log)通过 344 项，失败 0 项，默认忽略 36 项。证明使用本地受控账户树，未向外部节点广播。Base 交易前余额、代币余额与授权仍为节点读数，主网现场验收待补。
+Base 双向四组（历史路径 `integration/artifacts/local/execution-round34.Hdjjuv/signed242.log`）覆盖成交、回滚、付款人兼受益人、非末笔、无回执、损坏证明和证明有效但与账本不符的余额、nonce、代码。批量复查重启后见证节点证明错误时未改写日志。独立复算 8 组受控费用和原生币账户收支一致。Avalanche 单池（历史路径 `integration/artifacts/local/execution-round34.Hdjjuv/single242.log`）和双跳（历史路径 `integration/artifacts/local/execution-round34.Hdjjuv/fresh242.log`）通过。统一回归（历史路径 `integration/artifacts/local/execution-round34.Hdjjuv/regress242.log`）通过 344 项，失败 0 项，默认忽略 36 项。证明使用本地受控账户树，未向外部节点广播。Base 交易前余额、代币余额与授权仍为节点读数，主网现场验收待补。
 
 ### 真实兑换第三十五轮（2026-12-13）
 
 [Base 代币存储证明](dex-router/crates/quote-api/src/evm_receipt/base_settlement/token_proof.rs)通过单笔或批量 `checkTokenProof` 开启，并自动要求账户证明与逐池核账。从同一块尾状态根核对付款人卖币、收款人买币、两池和执行器的代币余额以及剩余授权。固定 WETH 和 USDC 代码哈希，验证 USDC 代理指向、实现账户与代码哈希。版本 16 日志支持同块升级、恢复及防降级。
 
-[原合约读取](integration/artifacts/local/execution-round35.LQvXUF/layout243.log)在本地执行归档的 WETH、USDC 代理及实现字节码，12 项余额和授权读取通过。独立验收复核归档高度 63180533 的 3 份账户及 5 份存储证明。[Base 双向四组](integration/artifacts/local/execution-round35.LQvXUF/signed243.log)验证成交、回滚、代理及存储异常、重启与双节点复查。签名回放使用本地代币账本和受控状态树。[Avalanche 单池](integration/artifacts/local/execution-round35.LQvXUF/single243.log)和[双跳](integration/artifacts/local/execution-round35.LQvXUF/fresh243.log)通过。[统一回归](integration/artifacts/local/execution-round35.LQvXUF/regress243.log)通过 345 项，失败 0 项，默认忽略 36 项。仅支持块内末笔，交易前读数仍依赖节点，未向外部节点广播，现场验收待补。
+原合约读取（历史路径 `integration/artifacts/local/execution-round35.LQvXUF/layout243.log`）在本地执行归档的 WETH、USDC 代理及实现字节码，12 项余额和授权读取通过。独立验收复核归档高度 63180533 的 3 份账户及 5 份存储证明。Base 双向四组（历史路径 `integration/artifacts/local/execution-round35.LQvXUF/signed243.log`）验证成交、回滚、代理及存储异常、重启与双节点复查。签名回放使用本地代币账本和受控状态树。Avalanche 单池（历史路径 `integration/artifacts/local/execution-round35.LQvXUF/single243.log`）和双跳（历史路径 `integration/artifacts/local/execution-round35.LQvXUF/fresh243.log`）通过。统一回归（历史路径 `integration/artifacts/local/execution-round35.LQvXUF/regress243.log`）通过 345 项，失败 0 项，默认忽略 36 项。仅支持块内末笔，交易前读数仍依赖节点，未向外部节点广播，现场验收待补。
 
 ### 真实兑换第三十六轮（2026-12-13）
 
-[Base 签名回放](integration/tools/acceptance/base_signed.cjs)改用归档 WETH、USDC 代理和实现合约。加载前验证高度 63180533 的区块头、3 份账户和 14 个存储槽证明。[原合约读取](integration/artifacts/local/execution-round36.EHH3Qe/finallayout244.log)通过 12 项。池储备对应的代币余额、临时钱包资金和授权仍由测试设置。[Rust 独立核验](dex-router/crates/quote-api/tests/mixed_pair_v3_exact_out/base_signed_proofs.rs)从本地父子区块头验证交易根、回执根及执行前后的代币账户和存储证明。首次回滚回执根不符，经最小复现和独立编码确认 Ganache 7.9.2 将失败状态编码成单字节 `0x00`。该处理仅用于本地 Ganache 回滚回执，生产及 Jovian 标准编码保持不变。
+[Base 签名回放](integration/tools/acceptance/base_signed.cjs)改用归档 WETH、USDC 代理和实现合约。加载前验证高度 63180533 的区块头、3 份账户和 14 个存储槽证明。原合约读取（历史路径 `integration/artifacts/local/execution-round36.EHH3Qe/finallayout244.log`）通过 12 项。池储备对应的代币余额、临时钱包资金和授权仍由测试设置。[Rust 独立核验](dex-router/crates/quote-api/tests/mixed_pair_v3_exact_out/base_signed_proofs.rs)从本地父子区块头验证交易根、回执根及执行前后的代币账户和存储证明。首次回滚回执根不符，经最小复现和独立编码确认 Ganache 7.9.2 将失败状态编码成单字节 `0x00`。该处理仅用于本地 Ganache 回滚回执，生产及 Jovian 标准编码保持不变。
 
-[最终签名回放](integration/artifacts/local/execution-round36.EHH3Qe/clean244.log)通过双向 ExactIn、ExactOut 共 4 笔成交和 4 笔授权少一个原子单位的回滚。[两套未签名网格](integration/artifacts/local/execution-round36.EHH3Qe/replay244.log)保留简化代币账本，Ganache 与 REVM 复算一致。[统一回归](integration/artifacts/local/execution-round36.EHH3Qe/regress244.log)通过 345 项，失败 0 项，默认忽略 36 项。本轮只验证受控环境的交易前后证明，生产回执接口的交易前读数仍依赖节点，未向外部节点广播，现场结算待验。
+最终签名回放（历史路径 `integration/artifacts/local/execution-round36.EHH3Qe/clean244.log`）通过双向 ExactIn、ExactOut 共 4 笔成交和 4 笔授权少一个原子单位的回滚。两套未签名网格（历史路径 `integration/artifacts/local/execution-round36.EHH3Qe/replay244.log`）保留简化代币账本，Ganache 与 REVM 复算一致。统一回归（历史路径 `integration/artifacts/local/execution-round36.EHH3Qe/regress244.log`）通过 345 项，失败 0 项，默认忽略 36 项。本轮只验证受控环境的交易前后证明，生产回执接口的交易前读数仍依赖节点，未向外部节点广播，现场结算待验。
 
 ### 真实兑换第三十七轮（2026-12-13）
 
 [Avalanche 单池与双跳回执](dex-router/crates/quote-api/src/evm_receipt/lfj/balances.rs)新增单笔及批量 `checkAllowance`。复用 [Base 授权规则](dex-router/crates/quote-api/src/evm_receipt/allowance.rs)，核对执行前后卖币授权、实际扣减、无限额度保持及回滚不变。与 `checkTokenProof` 同时启用时，从 Coreth 结算状态根验证剩余额度。版本 17 日志分开保存授权与余额摘要，同块升级保留已有证据，重启后继续检查。
 
-[归档合约](integration/artifacts/local/execution-round37.Myy5mS/layout245.log)中 WAVAX、BTC.b、两版 USDC 和 USDT 的 30 次授权读取符合预期。[单池六组](integration/artifacts/local/execution-round37.Myy5mS/single245.log)和[双跳五组](integration/artifacts/local/execution-round37.Myy5mS/fresh245.log)的成交及回滚分支通过，覆盖证明有效但授权错误、批量升级与见证失败不写盘。独立复算 22 笔执行费一致。[Base 签名回放](integration/artifacts/local/execution-round37.Myy5mS/signed245.log)四组通过。[统一回归](integration/artifacts/local/execution-round37.Myy5mS/regress245.log)通过 347 项，失败 0 项，默认忽略 36 项。授权证明限于结算窗口末块的末笔，执行前额度仍为节点读数。使用受控账本及本地回放，未向外部节点广播，主网现场验收待补。
+归档合约（历史路径 `integration/artifacts/local/execution-round37.Myy5mS/layout245.log`）中 WAVAX、BTC.b、两版 USDC 和 USDT 的 30 次授权读取符合预期。单池六组（历史路径 `integration/artifacts/local/execution-round37.Myy5mS/single245.log`）和双跳五组（历史路径 `integration/artifacts/local/execution-round37.Myy5mS/fresh245.log`）的成交及回滚分支通过，覆盖证明有效但授权错误、批量升级与见证失败不写盘。独立复算 22 笔执行费一致。Base 签名回放（历史路径 `integration/artifacts/local/execution-round37.Myy5mS/signed245.log`）四组通过。统一回归（历史路径 `integration/artifacts/local/execution-round37.Myy5mS/regress245.log`）通过 347 项，失败 0 项，默认忽略 36 项。授权证明限于结算窗口末块的末笔，执行前额度仍为节点读数。使用受控账本及本地回放，未向外部节点广播，主网现场验收待补。
 
 ### 真实兑换第三十八轮（2026-12-13）
 
 [Avalanche 签名回放](dex-router/crates/quote-api/tests/launch_grid/lfj_signed_vm.rs)增加归档代币合约执行。同一笔签名在简化模型与归档合约分别执行，核对实际支出、到账、中间币退款、授权、余额和各自执行费。[回执接口测试](dex-router/crates/quote-api/tests/launch_grid/lfj_receipt_proofs.rs)按原顺序使用合约产生的完整日志。每笔成功交易另改动一次转账金额并重算回执根，接口均拒绝。
 
-[单池六组](integration/artifacts/local/execution-round38.QO45nB/single246.log)和[双跳五组](integration/artifacts/local/execution-round38.QO45nB/fresh246.log)均通过成交与授权少一个原子单位时的回滚检查，覆盖双节点核账、余额和授权证明。另验证 82 次调用拒绝、3 项 Python 测试和[30 次授权读取](integration/artifacts/local/execution-round38.QO45nB/layout246.log)。独立验收另核对 60 项余额与授权读数。[统一回归](integration/artifacts/local/execution-round38.QO45nB/regress246.log)通过 347 项，失败 0 项，默认忽略 36 项。资金、授权、代理指向和 Coreth 证明由本地环境设置，USDT 代码取自另一份归档。未恢复完整主网状态，未向外部节点广播。
+单池六组（历史路径 `integration/artifacts/local/execution-round38.QO45nB/single246.log`）和双跳五组（历史路径 `integration/artifacts/local/execution-round38.QO45nB/fresh246.log`）均通过成交与授权少一个原子单位时的回滚检查，覆盖双节点核账、余额和授权证明。另验证 82 次调用拒绝、3 项 Python 测试和30 次授权读取（历史路径 `integration/artifacts/local/execution-round38.QO45nB/layout246.log`）。独立验收另核对 60 项余额与授权读数。统一回归（历史路径 `integration/artifacts/local/execution-round38.QO45nB/regress246.log`）通过 347 项，失败 0 项，默认忽略 36 项。资金、授权、代理指向和 Coreth 证明由本地环境设置，USDT 代码取自另一份归档。未恢复完整主网状态，未向外部节点广播。
 
 ### 真实兑换第三十九轮（2026-12-13）
 
@@ -2224,185 +2224,185 @@ Base 双池与 Avalanche 单池、双跳核签请求支持 `persistBinding`。�
 
 [日志更新](dex-router/crates/quote-api/src/execution_receipts.rs)比较查询前的完整快照，迟到的提交和查询响应不会覆盖并发写入的新结果。重复观测和仅过期高度增加不追加日志，保留首次过期证据。重新查到交易时仍更新。日志仍限本机单实例，容量上限 16 MiB。
 
-[恢复专项](integration/artifacts/local/execution-round39.SYcY8E/serial247.log)覆盖两笔受控签名、提交结果不明、重启找回、逐项限流及超时、迟到响应、终态恢复与发送次数。初次租户夹具缺失管理员认证配置，已修复。[并行回归](integration/artifacts/local/execution-round39.SYcY8E/regress247.log)中失败手续费及两项费用比较未通过，其中两项记录到 SBF 运行超时。保持原超时和断言，[最终串行回归](integration/artifacts/local/execution-round39.SYcY8E/final247.log)通过 361 项，失败 0 项，默认忽略 36 项。验证使用本地 RPC 和 SBF，未向主网广播。
+恢复专项（历史路径 `integration/artifacts/local/execution-round39.SYcY8E/serial247.log`）覆盖两笔受控签名、提交结果不明、重启找回、逐项限流及超时、迟到响应、终态恢复与发送次数。初次租户夹具缺失管理员认证配置，已修复。并行回归（历史路径 `integration/artifacts/local/execution-round39.SYcY8E/regress247.log`）中失败手续费及两项费用比较未通过，其中两项记录到 SBF 运行超时。保持原超时和断言，最终串行回归（历史路径 `integration/artifacts/local/execution-round39.SYcY8E/final247.log`）通过 361 项，失败 0 项，默认忽略 36 项。验证使用本地 RPC 和 SBF，未向主网广播。
 
 ### 真实兑换第四十轮（2026-12-13）
 
 [钱包页面](frontend/README.md#找回-solana-交易)接入 Solana 提交日志。管理员可在浏览器丢失签名记录后，按链分页找回历史交易、逐页复核或单笔刷新。每页最多五笔，默认仅列可复查记录。历史回执与当前钱包的签名、确认操作分离，查询不会触发广播。复审发现禁用会话存储后切换 Router 会沿用旧令牌，已改为先清空再按地址读取，并阻止连接编辑期间发起请求。单笔更新同步列表状态与失败计数。
 
-[前端单测](integration/artifacts/local/execution-round40.xcuBks/finalunit248.log)通过 81 项。[受控浏览器](integration/artifacts/local/execution-round40.xcuBks/finalhistory248/result.json)覆盖分页、错误隔离、迟到响应、禁用会话存储和连接切换，9 次列表请求、1 次单查、0 次广播。[本地 Router 联调](integration/artifacts/local/execution-round40.xcuBks/finalnative248/result.json)通过 16 项检查，另从日志找回五笔原程序执行的交易，逐笔核对签名、收付、网络费和发送次数。[失败费用与对照交易](integration/artifacts/local/execution-round40.xcuBks/finalfailed248/result.json)通过 13 项检查。仅使用本地受控钱包和节点，未向主网广播。
+前端单测（历史路径 `integration/artifacts/local/execution-round40.xcuBks/finalunit248.log`）通过 81 项。受控浏览器（历史路径 `integration/artifacts/local/execution-round40.xcuBks/finalhistory248/result.json`）覆盖分页、错误隔离、迟到响应、禁用会话存储和连接切换，9 次列表请求、1 次单查、0 次广播。本地 Router 联调（历史路径 `integration/artifacts/local/execution-round40.xcuBks/finalnative248/result.json`）通过 16 项检查，另从日志找回五笔原程序执行的交易，逐笔核对签名、收付、网络费和发送次数。失败费用与对照交易（历史路径 `integration/artifacts/local/execution-round40.xcuBks/finalfailed248/result.json`）通过 13 项检查。仅使用本地受控钱包和节点，未向主网广播。
 
 ### 真实兑换第四十一轮（2026-12-13）
 
 [找回 EVM 交易](frontend/README.md#找回-evm-交易)接入 Base 双池与 Avalanche LFJ 单池、双跳已登记交易。管理员可按链读取日志、翻页、批量刷新、从最后已尝试的交易续查，或按单笔绑定核对收付与退款。单笔展示区分登记、待打包、未观察、成交和回滚。前端用整数核对两链费用，关联状态与代币证明的收录块、状态根和 Avalanche 锚点。证明本身由 Router 校验。
 
-[前端单测](integration/artifacts/local/execution-round41.i0DZfz/finalunit249.log)通过 87 项。[EVM 浏览器](integration/artifacts/local/execution-round41.i0DZfz/finalevm249/result.json)和 [Solana 浏览器](integration/artifacts/local/execution-round41.i0DZfz/finalhistory249/result.json)采用受控响应，均未触发广播。[Base](integration/artifacts/local/execution-round41.i0DZfz/finalbase249.log)、[Avalanche 单池](integration/artifacts/local/execution-round41.i0DZfz/finalsingle249.log)和[双跳](integration/artifacts/local/execution-round41.i0DZfz/finalmixed249.log)签名专项通过。本地 Router 返回的 6 组普通响应和 6 组带证明响应通过[前端契约检查](frontend/test/evm-history-contract.mjs)。独立验收另验证 96 项断言。签名和节点数据仅用于本地回放，外部钱包广播及主网结算待现场验收。
+前端单测（历史路径 `integration/artifacts/local/execution-round41.i0DZfz/finalunit249.log`）通过 87 项。EVM 浏览器（历史路径 `integration/artifacts/local/execution-round41.i0DZfz/finalevm249/result.json`）和 Solana 浏览器（历史路径 `integration/artifacts/local/execution-round41.i0DZfz/finalhistory249/result.json`）采用受控响应，均未触发广播。Base（历史路径 `integration/artifacts/local/execution-round41.i0DZfz/finalbase249.log`）、Avalanche 单池（历史路径 `integration/artifacts/local/execution-round41.i0DZfz/finalsingle249.log`）和双跳（历史路径 `integration/artifacts/local/execution-round41.i0DZfz/finalmixed249.log`）签名专项通过。本地 Router 返回的 6 组普通响应和 6 组带证明响应通过[前端契约检查](frontend/test/evm-history-contract.mjs)。独立验收另验证 96 项断言。签名和节点数据仅用于本地回放，外部钱包广播及主网结算待现场验收。
 
 ### 真实兑换第四十二轮（2026-12-13）
 
 [EVM 外部钱包核签](frontend/README.md#evm-外部钱包核签)支持 Base V3 双池与 Avalanche LFJ 单池、双跳。选用当前报价时，页面在下载前核对付款人、收款人、代币、金额和期限。仅输入报价 ID 时需手工对照原报价。默认只核签，显式选择登记后可在日志中找回。Base 核签后复算费用、退款及最高资金需求，余额不足时提示。Avalanche 要求余额覆盖最高预留。
 
-[前端单测](integration/artifacts/local/execution-round42.tGZb9M/finalunit250.log)通过 95 项。[核签](integration/artifacts/local/execution-round42.tGZb9M/finalregister250/result.json)、[EVM 找回](integration/artifacts/local/execution-round42.tGZb9M/finalevm250/result.json)和 [Solana 找回](integration/artifacts/local/execution-round42.tGZb9M/finalhistory250/result.json)三组受控浏览器回归均通过，广播 0 次。[Base](integration/artifacts/local/execution-round42.tGZb9M/finalbase250.log)、[Avalanche 单池](integration/artifacts/local/execution-round42.tGZb9M/finalsingle250.log)和[双跳](integration/artifacts/local/execution-round42.tGZb9M/finalmixed250.log)本地联调通过 15 组核签登记检查，每组均拒绝替换原报价收款人，另通过 12 组历史回执检查。示例报价有效期 5 秒，人工核签可能超时。真实钱包操作、广播和主网结算待现场验收。
+前端单测（历史路径 `integration/artifacts/local/execution-round42.tGZb9M/finalunit250.log`）通过 95 项。核签（历史路径 `integration/artifacts/local/execution-round42.tGZb9M/finalregister250/result.json`）、EVM 找回（历史路径 `integration/artifacts/local/execution-round42.tGZb9M/finalevm250/result.json`）和 Solana 找回（历史路径 `integration/artifacts/local/execution-round42.tGZb9M/finalhistory250/result.json`）三组受控浏览器回归均通过，广播 0 次。Base（历史路径 `integration/artifacts/local/execution-round42.tGZb9M/finalbase250.log`）、Avalanche 单池（历史路径 `integration/artifacts/local/execution-round42.tGZb9M/finalsingle250.log`）和双跳（历史路径 `integration/artifacts/local/execution-round42.tGZb9M/finalmixed250.log`）本地联调通过 15 组核签登记检查，每组均拒绝替换原报价收款人，另通过 12 组历史回执检查。示例报价有效期 5 秒，人工核签可能超时。真实钱包操作、广播和主网结算待现场验收。
 
 ### 真实兑换第四十三轮（2026-12-13）
 
 [EVM 外部钱包核签](frontend/README.md#evm-外部钱包核签)增加浏览器钱包连接和仅签名。可在取价前连接。当前报价复查通过且付款人、网络匹配后，由用户点击请求钱包签名。页面核对 type 2 交易字段和签名编码，计算交易哈希，回填后仍需单独确认才能发送给 Router。钱包不支持仅签名时保留手工流程，没有广播回退。
 
-[前端单测](integration/artifacts/local/execution-round43.DJn7J9/finalunit251.log)通过 103 项。[核签](integration/artifacts/local/execution-round43.DJn7J9/finalregister251/result.json)、[EVM 找回](integration/artifacts/local/execution-round43.DJn7J9/finalevm251/result.json)、[Solana 找回](integration/artifacts/local/execution-round43.DJn7J9/finalhistory251/result.json)三组受控浏览器检查通过，广播 0 次。[Base](integration/artifacts/local/execution-round43.DJn7J9/finalbase251.log)、[Avalanche 单池](integration/artifacts/local/execution-round43.DJn7J9/finalsingle251.log)和[双跳](integration/artifacts/local/execution-round43.DJn7J9/finalmixed251.log)通过 15 组钱包参数、交易哈希与登记检查及 12 组回执检查。独立验收另对照 0 至 1024 字节的 Keccak-256 结果并验证 12 项过期拒绝。浏览器注入受控当前报价，历史回放固定时钟。真实钱包兼容性、5 秒期限内完成操作及主网结算待现场验收。
+前端单测（历史路径 `integration/artifacts/local/execution-round43.DJn7J9/finalunit251.log`）通过 103 项。核签（历史路径 `integration/artifacts/local/execution-round43.DJn7J9/finalregister251/result.json`）、EVM 找回（历史路径 `integration/artifacts/local/execution-round43.DJn7J9/finalevm251/result.json`）、Solana 找回（历史路径 `integration/artifacts/local/execution-round43.DJn7J9/finalhistory251/result.json`）三组受控浏览器检查通过，广播 0 次。Base（历史路径 `integration/artifacts/local/execution-round43.DJn7J9/finalbase251.log`）、Avalanche 单池（历史路径 `integration/artifacts/local/execution-round43.DJn7J9/finalsingle251.log`）和双跳（历史路径 `integration/artifacts/local/execution-round43.DJn7J9/finalmixed251.log`）通过 15 组钱包参数、交易哈希与登记检查及 12 组回执检查。独立验收另对照 0 至 1024 字节的 Keccak-256 结果并验证 12 项过期拒绝。浏览器注入受控当前报价，历史回放固定时钟。真实钱包兼容性、5 秒期限内完成操作及主网结算待现场验收。
 
 ### 真实兑换第四十四轮（2026-12-13）
 
 [EVM 外部钱包核签](frontend/README.md#evm-外部钱包核签)新增「获取报价并复查费用」。选择与主表单一致的交易网络并预填费率，一次点击即可获取新报价、核对执行绑定并复查费用。签名及发送给 Router 仍需分别确认。保留已有报价的手动操作路径。
 
-[表单回放](frontend/test/evm-registration-flow.mjs)直接加载原页面，从选择币对到确认登记，逐步核对请求体、钱包调用及交易哈希。[Base 双池 4 笔](integration/artifacts/local/execution-round44.mNp8HW/firstbase252.log)、[Avalanche 单池 6 笔](integration/artifacts/local/execution-round44.mNp8HW/firstsingle252.log)和[双跳 5 笔](integration/artifacts/local/execution-round44.mNp8HW/firstmixed252.log)全部通过，另通过 12 组历史回执检查。使用本地 Router 响应、受控时钟和模拟钱包，不代表真实网络能在 5 秒内完成。
+[表单回放](frontend/test/evm-registration-flow.mjs)直接加载原页面，从选择币对到确认登记，逐步核对请求体、钱包调用及交易哈希。Base 双池 4 笔（历史路径 `integration/artifacts/local/execution-round44.mNp8HW/firstbase252.log`）、Avalanche 单池 6 笔（历史路径 `integration/artifacts/local/execution-round44.mNp8HW/firstsingle252.log`）和双跳 5 笔（历史路径 `integration/artifacts/local/execution-round44.mNp8HW/firstmixed252.log`）全部通过，另通过 12 组历史回执检查。使用本地 Router 响应、受控时钟和模拟钱包，不代表真实网络能在 5 秒内完成。
 
-[前端单测](integration/artifacts/local/execution-round44.mNp8HW/finalunit252.log)通过 103 项。[核签浏览器](integration/artifacts/local/execution-round44.mNp8HW/finalregister252/result.json)覆盖跨链、费率无效、重复点击、迟到请求和报价错误显示，复审修复了快照过旧及报价失效时错误被覆盖的问题。[EVM 找回](integration/artifacts/local/execution-round44.mNp8HW/firstevm252/result.json)和 [Solana 找回](integration/artifacts/local/execution-round44.mNp8HW/firsthistory252/result.json)回归通过。未广播。
+前端单测（历史路径 `integration/artifacts/local/execution-round44.mNp8HW/finalunit252.log`）通过 103 项。核签浏览器（历史路径 `integration/artifacts/local/execution-round44.mNp8HW/finalregister252/result.json`）覆盖跨链、费率无效、重复点击、迟到请求和报价错误显示，复审修复了快照过旧及报价失效时错误被覆盖的问题。EVM 找回（历史路径 `integration/artifacts/local/execution-round44.mNp8HW/firstevm252/result.json`）和 Solana 找回（历史路径 `integration/artifacts/local/execution-round44.mNp8HW/firsthistory252/result.json`）回归通过。未广播。
 
 ### 真实兑换第四十五轮（2026-12-13）
 
 [核对本笔回执](frontend/README.md#evm-外部钱包核签)允许登记成功后按原交易哈希和绑定摘要查询，报价到期后仍可复查。页面保留公开核账字段，核对待打包交易的 nonce 和 Gas 参数、成交限额、费用、Base 两腿顺序与金额、Avalanche 中间币，并显示实际与预计收付的差额。直接查询与列表刷新按两链日志规则拒绝版本倒退和重组次数不符的记录。
 
-[前端单测](integration/artifacts/local/execution-round45.4ei9wC/finalunit253.log)通过 110 项。[登记与直查](integration/artifacts/local/execution-round45.4ei9wC/finalregister253/result.json)、[EVM 列表](integration/artifacts/local/execution-round45.4ei9wC/finalevm253/result.json)、[Solana 找回](integration/artifacts/local/execution-round45.4ei9wC/finalhistory253/result.json)三组浏览器检查通过。独立验收枚举 314 种合法和 226 种非法版本变化，结果符合预期。
+前端单测（历史路径 `integration/artifacts/local/execution-round45.4ei9wC/finalunit253.log`）通过 110 项。登记与直查（历史路径 `integration/artifacts/local/execution-round45.4ei9wC/finalregister253/result.json`）、EVM 列表（历史路径 `integration/artifacts/local/execution-round45.4ei9wC/finalevm253/result.json`）、Solana 找回（历史路径 `integration/artifacts/local/execution-round45.4ei9wC/finalhistory253/result.json`）三组浏览器检查通过。独立验收枚举 314 种合法和 226 种非法版本变化，结果符合预期。
 
-首次单池回放因浏览器启动延迟导致登记重试过期。调整测试顺序，在启动浏览器前完成登记幂等检查，未延长报价期限。[Base 4 笔](integration/artifacts/local/execution-round45.4ei9wC/finalbase253.log)、[Avalanche 单池 6 笔](integration/artifacts/local/execution-round45.4ei9wC/finalsingle253.log)、[双跳 5 笔](integration/artifacts/local/execution-round45.4ei9wC/finalmixed253.log)终版全部通过。浏览器用受控响应验证过期后直查，Router 重启回放另将同一批登记摘要与 15 组待打包、15 组成交及 12 组普通和带证明回执对照。仅本地合成交易，外部钱包提交与主网结算待现场验收。
+首次单池回放因浏览器启动延迟导致登记重试过期。调整测试顺序，在启动浏览器前完成登记幂等检查，未延长报价期限。Base 4 笔（历史路径 `integration/artifacts/local/execution-round45.4ei9wC/finalbase253.log`）、Avalanche 单池 6 笔（历史路径 `integration/artifacts/local/execution-round45.4ei9wC/finalsingle253.log`）、双跳 5 笔（历史路径 `integration/artifacts/local/execution-round45.4ei9wC/finalmixed253.log`）终版全部通过。浏览器用受控响应验证过期后直查，Router 重启回放另将同一批登记摘要与 15 组待打包、15 组成交及 12 组普通和带证明回执对照。仅本地合成交易，外部钱包提交与主网结算待现场验收。
 
 ### 真实兑换第四十六轮（2026-12-13）
 
 [Router 登记日志](dex-router/README.md)版本 12 保存核签时的预计收付、nonce、Gas 参数与校验摘要。单笔回执从登记记录和交易绑定重建 `registrationReview`，列表不返回这些字段。[找回 EVM 交易](frontend/README.md#找回-evm-交易)在页面刷新或 Router 重启后仍能对照原始条件核账，并标明数据来源。本页预览与恢复信息同时存在时必须一致。旧版 11 记录仍可读取，不补造历史预览。写入版本 12 前须升级所有日志读取器。
 
-[Rust 定向测试](integration/artifacts/local/execution-round46.fv2QVt/firstrust254.log)33 项、[前端单测](integration/artifacts/local/execution-round46.fv2QVt/firstunit254.log)116 项通过。[EVM 找回](integration/artifacts/local/execution-round46.fv2QVt/firstevm254/result.json)、[核签直查](integration/artifacts/local/execution-round46.fv2QVt/firstregister254/result.json)、[Solana 找回](integration/artifacts/local/execution-round46.fv2QVt/firsthistory254/result.json)三组浏览器回归通过。[Base 4 笔](integration/artifacts/local/execution-round46.fv2QVt/firstbase254.log)、[Avalanche 单池 6 笔](integration/artifacts/local/execution-round46.fv2QVt/firstsingle254.log)和[双跳 5 笔](integration/artifacts/local/execution-round46.fv2QVt/firstmixed254.log)的登记预览与恢复结果逐项一致。移除客户端本地预览后，15 组待打包、15 组成交及 12 组普通和带证明回执均通过。只使用本地合成交易，外部钱包广播与主网结算待现场验收。
+Rust 定向测试（历史路径 `integration/artifacts/local/execution-round46.fv2QVt/firstrust254.log`）33 项、前端单测（历史路径 `integration/artifacts/local/execution-round46.fv2QVt/firstunit254.log`）116 项通过。EVM 找回（历史路径 `integration/artifacts/local/execution-round46.fv2QVt/firstevm254/result.json`）、核签直查（历史路径 `integration/artifacts/local/execution-round46.fv2QVt/firstregister254/result.json`）、Solana 找回（历史路径 `integration/artifacts/local/execution-round46.fv2QVt/firsthistory254/result.json`）三组浏览器回归通过。Base 4 笔（历史路径 `integration/artifacts/local/execution-round46.fv2QVt/firstbase254.log`）、Avalanche 单池 6 笔（历史路径 `integration/artifacts/local/execution-round46.fv2QVt/firstsingle254.log`）和双跳 5 笔（历史路径 `integration/artifacts/local/execution-round46.fv2QVt/firstmixed254.log`）的登记预览与恢复结果逐项一致。移除客户端本地预览后，15 组待打包、15 组成交及 12 组普通和带证明回执均通过。只使用本地合成交易，外部钱包广播与主网结算待现场验收。
 
 ### 真实兑换第四十七轮（2026-12-13）
 
 [钱包节点复查](frontend/README.md#钱包节点复查)在用户点击仅签名后核对报价块、执行器代码、nonce、余额、费用和模拟收付。按钱包最新区块哈希固定读取，四种读取另用未知哈希检查节点是否忽略区块选择器，Avalanche 还核对 Router 的复查高度。校验失败不请求签名。Base 的 L1 数据费及运营费使用签名前估算，核签后仍需核对最高资金需求。手工下载路径不经过钱包节点复查。
 
-[前端单测](integration/artifacts/local/execution-round47.tHE4XS/finalunit255.log)123 项通过。[核签](integration/artifacts/local/execution-round47.tHE4XS/finalregister255/result.json)、[EVM 找回](integration/artifacts/local/execution-round47.tHE4XS/finalevm255/result.json)及 [Solana 找回](integration/artifacts/local/execution-round47.tHE4XS/finalhistory255/result.json)浏览器检查通过。独立验收的 110 个异常场景均未触发签名或广播。[Base 双池](integration/artifacts/local/execution-round47.tHE4XS/finalbase255.log)、[Avalanche 单池](integration/artifacts/local/execution-round47.tHE4XS/finalsingle255.log)、[双跳](integration/artifacts/local/execution-round47.tHE4XS/finalmixed255.log)通过 15 笔表单回放和 42 项恢复核账。钱包节点使用受控响应，执行器代码来自本地编译。Base 固定输入成功路径模拟后续区块余额已补足。真实钱包兼容性、5 秒时限、独立节点见证和主网结算待现场验证。
+前端单测（历史路径 `integration/artifacts/local/execution-round47.tHE4XS/finalunit255.log`）123 项通过。核签（历史路径 `integration/artifacts/local/execution-round47.tHE4XS/finalregister255/result.json`）、EVM 找回（历史路径 `integration/artifacts/local/execution-round47.tHE4XS/finalevm255/result.json`）及 Solana 找回（历史路径 `integration/artifacts/local/execution-round47.tHE4XS/finalhistory255/result.json`）浏览器检查通过。独立验收的 110 个异常场景均未触发签名或广播。Base 双池（历史路径 `integration/artifacts/local/execution-round47.tHE4XS/finalbase255.log`）、Avalanche 单池（历史路径 `integration/artifacts/local/execution-round47.tHE4XS/finalsingle255.log`）、双跳（历史路径 `integration/artifacts/local/execution-round47.tHE4XS/finalmixed255.log`）通过 15 笔表单回放和 42 项恢复核账。钱包节点使用受控响应，执行器代码来自本地编译。Base 固定输入成功路径模拟后续区块余额已补足。真实钱包兼容性、5 秒时限、独立节点见证和主网结算待现场验证。
 
 ### 真实兑换第四十八轮（2026-12-13）
 
 [本地 VM 回放](integration/tools/acceptance/evm_wallet_vm.cjs)从临时签名交易还原调用参数，与页面共用[签名前状态复查](frontend/src/evm-wallet.js)。按本地块哈希与高度核对执行器代码、余额、nonce 及合约模拟收付，再与本地打包结果对照。Base 固定输入另在快照内补足费用，复查后恢复原始余额和父区块。钱包单独提示原生币余额不足。
 
-[Base 双池](integration/artifacts/local/execution-round48.ME37VN/firstbase256.log)、[Avalanche 单池](integration/artifacts/local/execution-round48.ME37VN/firstsingle256.log)和[双跳](integration/artifacts/local/execution-round48.ME37VN/firstmixed256.log)共验证 15 笔成功、15 笔授权少一个原子单位时回滚、2 次余额不足拦截，另通过 15 笔表单回放和 42 项恢复核账。[前端单测](integration/artifacts/local/execution-round48.ME37VN/firstunit256.log)125 项通过，[核签](integration/artifacts/local/execution-round48.ME37VN/firstregister256/result.json)、[EVM 找回](integration/artifacts/local/execution-round48.ME37VN/firstevm256/result.json)和 [Solana 找回](integration/artifacts/local/execution-round48.ME37VN/firsthistory256/result.json)浏览器检查通过。浏览器使用受控节点，本地 VM 由适配器将块哈希转为高度。真实钱包、节点原生区块选择器、时限及主网结算待现场验收，未向外部网络广播。
+Base 双池（历史路径 `integration/artifacts/local/execution-round48.ME37VN/firstbase256.log`）、Avalanche 单池（历史路径 `integration/artifacts/local/execution-round48.ME37VN/firstsingle256.log`）和双跳（历史路径 `integration/artifacts/local/execution-round48.ME37VN/firstmixed256.log`）共验证 15 笔成功、15 笔授权少一个原子单位时回滚、2 次余额不足拦截，另通过 15 笔表单回放和 42 项恢复核账。前端单测（历史路径 `integration/artifacts/local/execution-round48.ME37VN/firstunit256.log`）125 项通过，核签（历史路径 `integration/artifacts/local/execution-round48.ME37VN/firstregister256/result.json`）、EVM 找回（历史路径 `integration/artifacts/local/execution-round48.ME37VN/firstevm256/result.json`）和 Solana 找回（历史路径 `integration/artifacts/local/execution-round48.ME37VN/firsthistory256/result.json`）浏览器检查通过。浏览器使用受控节点，本地 VM 由适配器将块哈希转为高度。真实钱包、节点原生区块选择器、时限及主网结算待现场验收，未向外部网络广播。
 
 ### 真实兑换第四十九轮（2026-12-13）
 
 [已准备交易核签](dex-router/crates/execution-preparation/README.md#verify-an-externally-signed-evm-preparation)接入 Router02 与 Pancake V3 的 ExactIn 和 ExactOut。[前端](frontend/README.md#核验已准备的-evm-交易签名)在用户确认后向当前 Router 提交外部已签名交易供核对。管理员接口复查报价、状态策略和准备缓存，核对交易哈希、恢复付款人并逐字节比较 type 2 签名载荷。不会持久化已签名原文、登记或广播。核签不刷新资金授权，不表示生产准入。
 
-[前端](integration/artifacts/local/execution-round49.WCuNaA/firstunit257.log)127 项、[接口及权限](integration/artifacts/local/execution-round49.WCuNaA/firstapi257.log)13 项、[签名](integration/artifacts/local/execution-round49.WCuNaA/finalauth257.log)7 项通过，依赖归档原件的 1 项忽略。[浏览器联调](integration/artifacts/local/execution-round49.WCuNaA/firstharness257/report.json)通过 28 项，含临时钱包签署两种方向下载的 V2 本地交易、拒绝错误签名人和费用变更失效。独立验收拒绝 44 个报告篡改反例。[既有登记回归](integration/artifacts/local/execution-round49.WCuNaA/firstregister257/result.json)通过。Pancake V3 使用实际绑定调用数据、合成费用和注入的仅核签缓存，BSC 节点资金读取到准备的完整联调及真实结算仍待验证。
+前端（历史路径 `integration/artifacts/local/execution-round49.WCuNaA/firstunit257.log`）127 项、接口及权限（历史路径 `integration/artifacts/local/execution-round49.WCuNaA/firstapi257.log`）13 项、签名（历史路径 `integration/artifacts/local/execution-round49.WCuNaA/finalauth257.log`）7 项通过，依赖归档原件的 1 项忽略。浏览器联调（历史路径 `integration/artifacts/local/execution-round49.WCuNaA/firstharness257/report.json`）通过 28 项，含临时钱包签署两种方向下载的 V2 本地交易、拒绝错误签名人和费用变更失效。独立验收拒绝 44 个报告篡改反例。既有登记回归（历史路径 `integration/artifacts/local/execution-round49.WCuNaA/firstregister257/result.json`）通过。Pancake V3 使用实际绑定调用数据、合成费用和注入的仅核签缓存，BSC 节点资金读取到准备的完整联调及真实结算仍待验证。
 
 ### 真实兑换第五十轮（2026-12-13）
 
 [Pancake V3 本地联调](dex-router/crates/execution-preparation/README.md#pancake-v3-local-replay)已移除核签缓存注入。两种代币方向的 ExactIn 与 ExactOut 都经过账户读取、同一调用数据复查、HTTP 准备和临时签名核验。授权少一个原子单位时不返回交易并撤销旧准备。Router02 和 Pancake V3 现在要求五类未知块查询明确返回区块不存在。前端新增池代码及状态摘要核对，验证创世块、路由与工厂身份、双向查池、零 LM、手续费与预言机读取。
 
-[接口与前端联调](integration/artifacts/local/execution-round50.n3XrbW/firstapi258.log)通过 2 项 Rust 测试和 8 份导出样本，拒绝 356 份篡改。独立验收解码 4 份待签名交易，另拒绝 32 份变造。[RPC 回归](integration/artifacts/local/execution-round50.n3XrbW/firstrpc258.log)4 项、[前端单测](integration/artifacts/local/execution-round50.n3XrbW/firstunit258.log)127 项、[V2 浏览器](integration/artifacts/local/execution-round50.n3XrbW/firstharness258/report.json)28 项与[登记回归](integration/artifacts/local/execution-round50.n3XrbW/firstregister258/result.json)通过。BSC Router 与 Factory 代码来自公共节点只读查询并核对摘要，池、资金和调用结果由本地 RPC 构造。WBNB 路由余额异常仅验证 HTTP 映射。未在本轮执行 BSC 合约或广播交易，真实节点全程核对与结算仍待现场验收。
+接口与前端联调（历史路径 `integration/artifacts/local/execution-round50.n3XrbW/firstapi258.log`）通过 2 项 Rust 测试和 8 份导出样本，拒绝 356 份篡改。独立验收解码 4 份待签名交易，另拒绝 32 份变造。RPC 回归（历史路径 `integration/artifacts/local/execution-round50.n3XrbW/firstrpc258.log`）4 项、前端单测（历史路径 `integration/artifacts/local/execution-round50.n3XrbW/firstunit258.log`）127 项、V2 浏览器（历史路径 `integration/artifacts/local/execution-round50.n3XrbW/firstharness258/report.json`）28 项与登记回归（历史路径 `integration/artifacts/local/execution-round50.n3XrbW/firstregister258/result.json`）通过。BSC Router 与 Factory 代码来自公共节点只读查询并核对摘要，池、资金和调用结果由本地 RPC 构造。WBNB 路由余额异常仅验证 HTTP 映射。未在本轮执行 BSC 合约或广播交易，真实节点全程核对与结算仍待现场验收。
 
 ### 真实兑换第五十一轮（2026-12-13）
 
 [Pancake V3 已签交易回放](dex-router/crates/execution-preparation/README.md#signed-pancake-v3-execution-in-a-local-vm)把临时签名经 Router 核验后送入本地 Ganache。固定 Router、Factory 运行码和[归档池代码](integration/tools/acceptance/pancake_prepared_pool.cjs)参与执行。池代码仅按测试交易对替换构造不可变量。准备阶段绑定同一套运行码，[本地打包](integration/tools/acceptance/pancake_prepared_vm.cjs)核对合约读取、模拟返回、交易事件、收付、授权、nonce 和实际网络费。测试使用受控 ERC-20 账本、无 LM 池状态和本地时间，未向外部网络广播。
 
-[虚拟机专项](integration/artifacts/local/execution-round51.w8q3ji/firstvm259.log)双向 ExactIn 各支付 10000、收到 9969，双向 ExactOut 各支付 10032、收到 10000，预算剩余 51，均为原子单位。4 笔授权低于实际扣款一个单位的同交易回放全部回滚，核对写入槽位恢复与 gas 扣费。专项及[常规接口回归](integration/artifacts/local/execution-round51.w8q3ji/firstapi259.log)各通过 8 个导出样本并拒绝 356 个变造样本。[前端](integration/artifacts/local/execution-round51.w8q3ji/firstcheck259.log)127 项通过。BSC 主网状态、链特定费用、真实结算及最终性仍待现场验收。
+虚拟机专项（历史路径 `integration/artifacts/local/execution-round51.w8q3ji/firstvm259.log`）双向 ExactIn 各支付 10000、收到 9969，双向 ExactOut 各支付 10032、收到 10000，预算剩余 51，均为原子单位。4 笔授权低于实际扣款一个单位的同交易回放全部回滚，核对写入槽位恢复与 gas 扣费。专项及常规接口回归（历史路径 `integration/artifacts/local/execution-round51.w8q3ji/firstapi259.log`）各通过 8 个导出样本并拒绝 356 个变造样本。前端（历史路径 `integration/artifacts/local/execution-round51.w8q3ji/firstcheck259.log`）127 项通过。BSC 主网状态、链特定费用、真实结算及最终性仍待现场验收。
 
 ### 真实兑换第五十二轮（2026-12-13）
 
 [BSC 单池回执接口](dex-router/README.md#查询-bsc-pancake-v3-单池回执)和[前端查询](frontend/README.md#查询-bsc-单池回执)支持管理员在报价缓存清空后按交易哈希复查。Router 在当前配置与池目录下核对原始签名、双向限额、合约代码、打包块、事件及累计耗气，重读区块和回执。页面区分未观察到、处理中、成交和回滚，可带入最近核签哈希。授权事件只允许输入转账前后的一条匹配记录。单节点事件金额没有独立余额或最终性证明，未广播交易。
 
-[本地 VM 与接口](integration/artifacts/local/execution-round52.gGctCd/splitvm260.log)清空报价后匹配 16 份四态观察、12 个授权与耗气对照并拒绝 96 个异常响应。成交与回滚来自本地打包，其他状态由测试节点构造。[浏览器](integration/artifacts/local/execution-round52.gGctCd/splitvm260-browser/result.json)核对 16 份回执、迟到结果取消和费用异常，独立验收拒绝 176 个变造样本。[前端](integration/artifacts/local/execution-round52.gGctCd/finalcheck260.log)132 项与[登记回归](integration/artifacts/local/execution-round52.gGctCd/finalregister260/result.json)通过。并行测试曾两次在授权撤销检查时报价过期。将各故障注入改用独立报价，保留 5 秒期限和正常核签至撤销的同一报价后，[两轮](integration/artifacts/local/execution-round52.gGctCd/splitapi260.log)[并发回归](integration/artifacts/local/execution-round52.gGctCd/verifyapi260.log)均通过 34 项。
+本地 VM 与接口（历史路径 `integration/artifacts/local/execution-round52.gGctCd/splitvm260.log`）清空报价后匹配 16 份四态观察、12 个授权与耗气对照并拒绝 96 个异常响应。成交与回滚来自本地打包，其他状态由测试节点构造。浏览器（历史路径 `integration/artifacts/local/execution-round52.gGctCd/splitvm260-browser/result.json`）核对 16 份回执、迟到结果取消和费用异常，独立验收拒绝 176 个变造样本。前端（历史路径 `integration/artifacts/local/execution-round52.gGctCd/finalcheck260.log`）132 项与登记回归（历史路径 `integration/artifacts/local/execution-round52.gGctCd/finalregister260/result.json`）通过。并行测试曾两次在授权撤销检查时报价过期。将各故障注入改用独立报价，保留 5 秒期限和正常核签至撤销的同一报价后，两轮（历史路径 `integration/artifacts/local/execution-round52.gGctCd/splitapi260.log`）并发回归（历史路径 `integration/artifacts/local/execution-round52.gGctCd/verifyapi260.log`）均通过 34 项。
 
 ### 真实兑换第五十三轮（2026-12-13）
 
 [BSC Pancake V3 回执](dex-router/README.md#查询-bsc-pancake-v3-单池回执)与[查询页面](frontend/README.md#查询-bsc-单池回执)新增可选余额和授权核对，默认关闭。已打包交易按区块哈希和交易序号读取交易前与下一笔交易前的状态，末笔使用块末状态。核对付款人、收款人、池、Router 的收付、授权、网络费和 nonce。回滚时要求代币和授权不变。仅属单节点观察，真实 BSC 追踪接口兼容性、独立执行证明和最终性留待后续，未向主网广播。
 
-[本地 VM 与接口](integration/artifacts/local/execution-round53.LRKb0C/firstvm261.log)使用 8 份成交与回滚快照，模拟非末笔交易和追踪接口，拒绝 84 个核账异常。[浏览器](integration/artifacts/local/execution-round53.LRKb0C/firstvm261-browser/result.json)覆盖 16 份基础回执和 8 份核账结果。[前端](integration/artifacts/local/execution-round53.LRKb0C/firstcheck261.log)134 项、[接口回归](integration/artifacts/local/execution-round53.LRKb0C/firstapi261.log)34 项和[登记流程](integration/artifacts/local/execution-round53.LRKb0C/firstregister261/result.json)通过。独立验收逐项复算 8 份结果，页面模型拒绝 200 个异常组合。
+本地 VM 与接口（历史路径 `integration/artifacts/local/execution-round53.LRKb0C/firstvm261.log`）使用 8 份成交与回滚快照，模拟非末笔交易和追踪接口，拒绝 84 个核账异常。浏览器（历史路径 `integration/artifacts/local/execution-round53.LRKb0C/firstvm261-browser/result.json`）覆盖 16 份基础回执和 8 份核账结果。前端（历史路径 `integration/artifacts/local/execution-round53.LRKb0C/firstcheck261.log`）134 项、接口回归（历史路径 `integration/artifacts/local/execution-round53.LRKb0C/firstapi261.log`）34 项和登记流程（历史路径 `integration/artifacts/local/execution-round53.LRKb0C/firstregister261/result.json`）通过。独立验收逐项复算 8 份结果，页面模型拒绝 200 个异常组合。
 
 ### 真实兑换第五十四轮（2026-12-13）
 
 [BSC 单池回执](dex-router/README.md#查询-bsc-pancake-v3-单池回执)和[查询页面](frontend/README.md#查询-bsc-单池回执)新增双节点复核和 finalized 覆盖检查，均默认关闭。双端分别核对交易、块内位置、事件和可选余额。对已打包交易可检查两个节点的 finalized 标签，沿父哈希链连接交易块与两端检查点，报告初次读取的较低高度是否已覆盖。允许重读时同链前进，总跨度上限 32 块。结果仍为节点观察，主网节点兼容性、独立故障域与共识证明未验收。
 
-[双节点专项](integration/artifacts/local/execution-round54.J6micB/firstvm262.log)以本地 VM 成交及回滚为基础，两个模拟 RPC 覆盖 16 份四态观察、8 份核账及标签结果、0 和 32 块边界、标签前进与 13 个异常、2 个配置或选项错误。[浏览器](integration/artifacts/local/execution-round54.J6micB/firstvm262-browser/result.json)、[登记流程](integration/artifacts/local/execution-round54.J6micB/finalregister262/result.json)、[前端](integration/artifacts/local/execution-round54.J6micB/finalcheck262.log)136 项、[接口](integration/artifacts/local/execution-round54.J6micB/firstapi262.log)34 项与[配置](integration/artifacts/local/execution-round54.J6micB/firstconfig262.log)24 项通过。独立验收复算 8 份检查点，已覆盖和未覆盖各 4 份。页面接受 40 个合法边界组合，拒绝 200 个异常组合。
+双节点专项（历史路径 `integration/artifacts/local/execution-round54.J6micB/firstvm262.log`）以本地 VM 成交及回滚为基础，两个模拟 RPC 覆盖 16 份四态观察、8 份核账及标签结果、0 和 32 块边界、标签前进与 13 个异常、2 个配置或选项错误。浏览器（历史路径 `integration/artifacts/local/execution-round54.J6micB/firstvm262-browser/result.json`）、登记流程（历史路径 `integration/artifacts/local/execution-round54.J6micB/finalregister262/result.json`）、前端（历史路径 `integration/artifacts/local/execution-round54.J6micB/finalcheck262.log`）136 项、接口（历史路径 `integration/artifacts/local/execution-round54.J6micB/firstapi262.log`）34 项与配置（历史路径 `integration/artifacts/local/execution-round54.J6micB/firstconfig262.log`）24 项通过。独立验收复算 8 份检查点，已覆盖和未覆盖各 4 份。页面接受 40 个合法边界组合，拒绝 200 个异常组合。
 
 ### 真实兑换第五十五轮（2026-12-13）
 
 [BSC 回执跟踪](dex-router/README.md#保存和找回-bsc-回执)复用交易日志，版本 18 保存交易哈希、检查项、状态、版本、重组计数及回执和余额摘要。按版本防止并发覆盖，拒绝同块矛盾、降低检查要求、已覆盖交易换块或失去覆盖。重启时重新校验历史分支。[页面](frontend/README.md#找回-bsc-跟踪记录)按哈希分页，带入检查选项后默认只读，显式保存才写入。旧版读取器须先升级。未保存签名原文，未向主网发送交易。
 
-[本地双节点与 VM](integration/artifacts/local/execution-round55.ImitPT/finalvm263.log)模拟 4 次分叉，重开日志后找回 5 笔记录，10 次冲突均拒绝。评审发现非零块误用创世哈希会导致整页不可读，已在回执与日志恢复入口修复并补验。首次专项误将未配置日志的响应断言为 HTTP 400，按既有错误映射修正为 422。[接口及日志](integration/artifacts/local/execution-round55.ImitPT/finalapi263.log)36 项、[前端](integration/artifacts/local/execution-round55.ImitPT/firstcheck263.log)138 项、[登记](integration/artifacts/local/execution-round55.ImitPT/firstregister263/result.json)与[浏览器找回](integration/artifacts/local/execution-round55.ImitPT/finalvm263-browser/result.json)通过。独立验收逐笔比对两页数据，页面拒绝 140 个异常组合。
+本地双节点与 VM（历史路径 `integration/artifacts/local/execution-round55.ImitPT/finalvm263.log`）模拟 4 次分叉，重开日志后找回 5 笔记录，10 次冲突均拒绝。评审发现非零块误用创世哈希会导致整页不可读，已在回执与日志恢复入口修复并补验。首次专项误将未配置日志的响应断言为 HTTP 400，按既有错误映射修正为 422。接口及日志（历史路径 `integration/artifacts/local/execution-round55.ImitPT/finalapi263.log`）36 项、前端（历史路径 `integration/artifacts/local/execution-round55.ImitPT/firstcheck263.log`）138 项、登记（历史路径 `integration/artifacts/local/execution-round55.ImitPT/firstregister263/result.json`）与浏览器找回（历史路径 `integration/artifacts/local/execution-round55.ImitPT/finalvm263-browser/result.json`）通过。独立验收逐笔比对两页数据，页面拒绝 140 个异常组合。
 
 ### 真实兑换第五十六轮（2026-12-13）
 
 [BSC 核签登记](dex-router/crates/execution-preparation/README.md#verify-an-externally-signed-evm-preparation)新增可选 `persistBinding`。版本 19 日志将交易哈希与原报价、计划、准备及执行绑定摘要、预计收付和签名条款关联。可在已观察的版本 18 记录上补登记，保留历史，重复登记不追加，拒绝换绑。评审发现等待日志锁时模板可能被替换，已在取得锁后复核报价、模板身份和期限。[页面](frontend/README.md#核验已准备的-evm-交易签名)默认只核签，勾选登记后须重新确认，找回时按原条款核对实际收付。日志不保存签名原文，未广播主网交易。
 
-[本地 VM](integration/artifacts/local/execution-round56.dKtXxg/finalvm264.log)覆盖双向 ExactIn、ExactOut 共 4 笔登记，清空报价缓存并重开日志，成交后再次恢复。[浏览器](integration/artifacts/local/execution-round56.dKtXxg/finalvm264-browser/result.json)使用模拟接口验证主动登记和回执复查。[接口及日志](integration/artifacts/local/execution-round56.dKtXxg/finalapi264.log)37 项、[交易准备](integration/artifacts/local/execution-round56.dKtXxg/finalrouter264.log)6 项、[前端](integration/artifacts/local/execution-round56.dKtXxg/finalcheck264.log)139 项、[Router02 浏览器](integration/artifacts/local/execution-round56.dKtXxg/firstharness264/report.json)28 项和[原登记流程](integration/artifacts/local/execution-round56.dKtXxg/firstregister264/result.json)通过。独立验收逐笔复算 4 份交易调用参数及余额，核对 16 份只读回执，拒绝 136 个变造响应。
+本地 VM（历史路径 `integration/artifacts/local/execution-round56.dKtXxg/finalvm264.log`）覆盖双向 ExactIn、ExactOut 共 4 笔登记，清空报价缓存并重开日志，成交后再次恢复。浏览器（历史路径 `integration/artifacts/local/execution-round56.dKtXxg/finalvm264-browser/result.json`）使用模拟接口验证主动登记和回执复查。接口及日志（历史路径 `integration/artifacts/local/execution-round56.dKtXxg/finalapi264.log`）37 项、交易准备（历史路径 `integration/artifacts/local/execution-round56.dKtXxg/finalrouter264.log`）6 项、前端（历史路径 `integration/artifacts/local/execution-round56.dKtXxg/finalcheck264.log`）139 项、Router02 浏览器（历史路径 `integration/artifacts/local/execution-round56.dKtXxg/firstharness264/report.json`）28 项和原登记流程（历史路径 `integration/artifacts/local/execution-round56.dKtXxg/firstregister264/result.json`）通过。独立验收逐笔复算 4 份交易调用参数及余额，核对 16 份只读回执，拒绝 136 个变造响应。
 
 ### 真实兑换第五十七轮（2026-12-13）
 
 [BSC 浏览器钱包](frontend/README.md#使用-bsc-浏览器钱包)接入已准备的 Pancake V3 单池交易，连接付款账户后须单独确认将签名原文交给当前 Router 核签，可选登记，保留手工入口。签名前按钱包节点最新块复核报价锚点、五份合约代码、余额、授权、交易计数、费用和模拟金额。评审发现报价后可能启用流动性挖矿合约，已在最新块补查 `lmPool()`、存储槽及双向工厂映射。请求仅签名，未调用广播方法。
 
-复用[第 56 轮导出](integration/artifacts/local/execution-round56.dKtXxg/finalvm264)执行[钱包专项](integration/artifacts/local/execution-round57.63jPNV/finalwallet265.log)，双向 ExactIn 和 ExactOut 通过 4 组，拒绝 156 个异常样本。[浏览器](integration/artifacts/local/execution-round57.63jPNV/finalbrowser265/result.json)模拟两次钱包签名，覆盖仅核签和核签登记，Router02 隐藏该入口。[前端](integration/artifacts/local/execution-round57.63jPNV/finalcheck265.log)139 项、准备响应 8 组与 356 项异常拒绝、[Base 和 Avalanche 登记回归](integration/artifacts/local/execution-round57.63jPNV/finalregister265/result.json)通过。使用模拟钱包和拦截的 Router 响应，真实钱包与主网节点兼容性待现场验收。独立验收以 ethers 重编码查询，28 个池状态异常均在请求签名前被拒绝。
+复用第 56 轮导出（历史路径 `integration/artifacts/local/execution-round56.dKtXxg/finalvm264`）执行钱包专项（历史路径 `integration/artifacts/local/execution-round57.63jPNV/finalwallet265.log`），双向 ExactIn 和 ExactOut 通过 4 组，拒绝 156 个异常样本。浏览器（历史路径 `integration/artifacts/local/execution-round57.63jPNV/finalbrowser265/result.json`）模拟两次钱包签名，覆盖仅核签和核签登记，Router02 隐藏该入口。前端（历史路径 `integration/artifacts/local/execution-round57.63jPNV/finalcheck265.log`）139 项、准备响应 8 组与 356 项异常拒绝、Base 和 Avalanche 登记回归（历史路径 `integration/artifacts/local/execution-round57.63jPNV/finalregister265/result.json`）通过。使用模拟钱包和拦截的 Router 响应，真实钱包与主网节点兼容性待现场验收。独立验收以 ethers 重编码查询，28 个池状态异常均在请求签名前被拒绝。
 
 ### 真实兑换第五十八轮（2026-12-13）
 
 [BSC 钱包预检](frontend/test/pancake-wallet-vm.mjs)与[本地合约执行](integration/tools/acceptance/pancake_prepared_vm.cjs)在同一 Ganache 状态下复验。测试钱包逐字段核对请求后返回本次 Rust 已核验的临时签名，成功路径直接用返回的交易在隔离 VM 中成交。拒签后的回滚验证复用此前成功路径的签名。创世块、报价锚点、时钟和代币账本受控，按哈希读取经测试适配器核对规范块后转换到块高。未接入个人钱包或向外广播，主网钱包、节点原生 EIP-1898 和最终性留待现场验收。
 
-[统一验收](integration/artifacts/local/execution-round58.gWYFa5/finalvm266.log)双向 ExactIn、ExactOut 共 4 笔成交、4 笔授权不足回滚、24 次拒签。覆盖 nonce、双向工厂映射、LM、授权和余额。ExactOut 实扣 10032、上限 10083，单独降低余额或授权至 10082 时模拟仍成功，签名请求为零。独立核对 8 份回执和 4 份登记一致。[Rust 常规](integration/artifacts/local/execution-round58.gWYFa5/finalrust266.log)5 项、[前端](integration/artifacts/local/execution-round58.gWYFa5/finalcheck266.log)139 项、[钱包模拟](integration/artifacts/local/execution-round58.gWYFa5/finalwallet266.log)4 组成功和 156 项拒绝、[浏览器回归](integration/artifacts/local/execution-round58.gWYFa5/finalvm266-browser/result.json)通过。
+统一验收（历史路径 `integration/artifacts/local/execution-round58.gWYFa5/finalvm266.log`）双向 ExactIn、ExactOut 共 4 笔成交、4 笔授权不足回滚、24 次拒签。覆盖 nonce、双向工厂映射、LM、授权和余额。ExactOut 实扣 10032、上限 10083，单独降低余额或授权至 10082 时模拟仍成功，签名请求为零。独立核对 8 份回执和 4 份登记一致。Rust 常规（历史路径 `integration/artifacts/local/execution-round58.gWYFa5/finalrust266.log`）5 项、前端（历史路径 `integration/artifacts/local/execution-round58.gWYFa5/finalcheck266.log`）139 项、钱包模拟（历史路径 `integration/artifacts/local/execution-round58.gWYFa5/finalwallet266.log`）4 组成功和 156 项拒绝、浏览器回归（历史路径 `integration/artifacts/local/execution-round58.gWYFa5/finalvm266-browser/result.json`）通过。
 
 ### 真实兑换第五十九轮（2026-12-13）
 
 新增 [Pancake V3 单池 REVM 执行](dex-router/crates/simulation/src/evm_fixture/pancake.rs)。[验收程序](dex-router/crates/quote-api/src/evm_preparation/pancake_revm.rs)从 Rust 原报价计划重建交易，使用 Ganache 成交前的账户、合约和显式存储槽独立执行。核对双向工厂映射、无 LM、费用、预言机、tick 与位图、资金、授权、成交事件和池余额。余额或授权不足时保留已发生的读取和 Gas 用量。两套引擎共用受控 Shanghai 规则和测试代币，来源标记为 `PROVIDED_LOCAL_STATE`，不证明 BSC 主网状态。当前交付为模拟库和跨引擎验收，尚未接入 Router 在线独立执行进程，生产准入关闭。
 
-[统一专项](integration/artifacts/local/execution-round59.5bpPri/finalvm267.log)双向 ExactIn 和 ExactOut 共 4 笔的输出、实扣、实收、日志摘要、Gas、费用和 nonce 一致，[独立核账摘要](integration/artifacts/local/execution-round59.5bpPri/finalvm267/pancake-revm.json)区分 ExactOut 未用预算 51 和实际退款 0。36 项异常均按预期分类拒绝，另有 Ganache 4 笔授权不足回滚、钱包 24 次拒签。[模拟库](integration/artifacts/local/execution-round59.5bpPri/finalsim267.log)25 项通过、6 项默认忽略，[Pancake 常规](integration/artifacts/local/execution-round59.5bpPri/finalrust267.log)5 项及[浏览器](integration/artifacts/local/execution-round59.5bpPri/finalvm267-browser/result.json)回归通过。
+统一专项（历史路径 `integration/artifacts/local/execution-round59.5bpPri/finalvm267.log`）双向 ExactIn 和 ExactOut 共 4 笔的输出、实扣、实收、日志摘要、Gas、费用和 nonce 一致，独立核账摘要（历史路径 `integration/artifacts/local/execution-round59.5bpPri/finalvm267/pancake-revm.json`）区分 ExactOut 未用预算 51 和实际退款 0。36 项异常均按预期分类拒绝，另有 Ganache 4 笔授权不足回滚、钱包 24 次拒签。模拟库（历史路径 `integration/artifacts/local/execution-round59.5bpPri/finalsim267.log`）25 项通过、6 项默认忽略，Pancake 常规（历史路径 `integration/artifacts/local/execution-round59.5bpPri/finalrust267.log`）5 项及浏览器（历史路径 `integration/artifacts/local/execution-round59.5bpPri/finalvm267-browser/result.json`）回归通过。
 
 ### 真实兑换第六十轮（2026-12-13）
 
 [Router 已准备交易模拟接口](dex-router/crates/execution-preparation/README.md#simulate-a-prepared-bsc-pancake-v3-swap)支持 BSC Pancake V3 单池双向 ExactIn 和 ExactOut。缓存保留准备输入和 RPC 状态根，派发前复查原报价策略、来源与费用，发布前检查准备实例仍有效。独立进程重建原交易、复算准备和资金授权，父进程核对回执与金额。修复 V2 包装资金分支误拒绝 Pancake V3 的问题。[前端](frontend/src/model.js)按实际签名模板核对本地执行结果，ExactOut 以交易上限扣减实耗，保留 Router02 双层准备格式。
 
-[统一验收](integration/artifacts/local/execution-round60.kqT4vn/verifiedvm268.log)通过 HTTP 处理器派发 4 次真实 dex-router 子进程，结果与 Ganache 一致。直接调用进程校验逻辑拒绝 20 项变异，接口另拒绝 2 个错锚、1 个策略变化、4 个未授权和 4 个已替换准备。前端专项 4 组通过、120 项篡改被拒。[Chrome](integration/artifacts/local/execution-round60.kqT4vn/verifiedvm268/acceptance-chrome.json)以实际导出响应回放 4 次按钮操作。常规回归通过 [API 222 项](integration/artifacts/local/execution-round60.kqT4vn/confirmapi268.log)、[模拟库 25 项](integration/artifacts/local/execution-round60.kqT4vn/firstsim268.log)、[准备库 18 项](integration/artifacts/local/execution-round60.kqT4vn/firstprep268.log)和[前端 139 项](integration/artifacts/local/execution-round60.kqT4vn/finalunit268.log)。默认忽略项未计入，历史 OP 向量未复跑。专项使用 180 秒报价有效期、受控 Shanghai 状态和测试代币，未验证 BSC 主网状态证明、实际分叉或最终性，生产准入关闭。
+统一验收（历史路径 `integration/artifacts/local/execution-round60.kqT4vn/verifiedvm268.log`）通过 HTTP 处理器派发 4 次真实 dex-router 子进程，结果与 Ganache 一致。直接调用进程校验逻辑拒绝 20 项变异，接口另拒绝 2 个错锚、1 个策略变化、4 个未授权和 4 个已替换准备。前端专项 4 组通过、120 项篡改被拒。Chrome（历史路径 `integration/artifacts/local/execution-round60.kqT4vn/verifiedvm268/acceptance-chrome.json`）以实际导出响应回放 4 次按钮操作。常规回归通过 API 222 项（历史路径 `integration/artifacts/local/execution-round60.kqT4vn/confirmapi268.log`）、模拟库 25 项（历史路径 `integration/artifacts/local/execution-round60.kqT4vn/firstsim268.log`）、准备库 18 项（历史路径 `integration/artifacts/local/execution-round60.kqT4vn/firstprep268.log`）和前端 139 项（历史路径 `integration/artifacts/local/execution-round60.kqT4vn/finalunit268.log`）。默认忽略项未计入，历史 OP 向量未复跑。专项使用 180 秒报价有效期、受控 Shanghai 状态和测试代币，未验证 BSC 主网状态证明、实际分叉或最终性，生产准入关闭。
 
 ### 真实兑换第六十一轮（2026-12-13）
 
 [BSC 已准备交易模拟](dex-router/crates/execution-preparation/README.md#simulate-a-prepared-bsc-pancake-v3-swap)增加可选 `checkPancakeSourceState`。[Router](dex-router/crates/quote-api/src/evm_receipt/source_state.rs)在派发前核验节点返回的账户存在性、nonce、余额、代码哈希和全部声明存储槽的 EIP-1186 证明，重读源块并复查准备实例。限制 RPC 次数、累计响应字节数和耗时。[页面](frontend/README.md#使用-bsc-浏览器钱包)勾选后要求证据与报价和准备区块一致，切换时取消之前的请求。空请求仍只做本地模拟。
 
-[统一专项](integration/artifacts/local/execution-round61.fcjeEY/firstvm269.log)在原受控报价头下使用 Ganache 成交前状态根重新准备，4 笔交易模板不变，每笔验证 8 个账户、39 个存储槽。[执行证据](integration/artifacts/local/execution-round61.fcjeEY/firstvm269/pancake-proof.json)的进程摘要、金额、余额和费用经独立复算一致。20 项账户、存储及重组异常和 2 项预算超限均未派发。前端证明专项 4 组通过、60 项异常被拒，[Chrome](integration/artifacts/local/execution-round61.fcjeEY/firstvm269-proof-browser/proof-browser.json)拦截回放覆盖未勾选、请求后缺证、切换选项和正确返回。[API](integration/artifacts/local/execution-round61.fcjeEY/firstapi269.log)222 项、[前端](integration/artifacts/local/execution-round61.fcjeEY/firstunit269.log)139 项通过。证明只对应 RPC 提供的状态根，区块头、主网分叉与最终性仍待验证。
+统一专项（历史路径 `integration/artifacts/local/execution-round61.fcjeEY/firstvm269.log`）在原受控报价头下使用 Ganache 成交前状态根重新准备，4 笔交易模板不变，每笔验证 8 个账户、39 个存储槽。执行证据（历史路径 `integration/artifacts/local/execution-round61.fcjeEY/firstvm269/pancake-proof.json`）的进程摘要、金额、余额和费用经独立复算一致。20 项账户、存储及重组异常和 2 项预算超限均未派发。前端证明专项 4 组通过、60 项异常被拒，Chrome（历史路径 `integration/artifacts/local/execution-round61.fcjeEY/firstvm269-proof-browser/proof-browser.json`）拦截回放覆盖未勾选、请求后缺证、切换选项和正确返回。API（历史路径 `integration/artifacts/local/execution-round61.fcjeEY/firstapi269.log`）222 项、前端（历史路径 `integration/artifacts/local/execution-round61.fcjeEY/firstunit269.log`）139 项通过。证明只对应 RPC 提供的状态根，区块头、主网分叉与最终性仍待验证。
 
 ### 真实兑换第六十二轮（2026-12-13）
 
 [BSC 已准备交易模拟](dex-router/crates/execution-preparation/README.md#simulate-a-prepared-bsc-pancake-v3-swap)支持同时请求 `checkPancakeSourceState` 和 `checkPancakeSourceHeader`。[Router](dex-router/crates/quote-api/src/evm_receipt/source_state.rs)在账户证明前后两次重算区块头哈希，与报价和准备实例绑定。单独请求头校验会被拒绝。[页面](frontend/README.md#使用-bsc-浏览器钱包)切换时撤销旧请求，拒绝降级证据。保留原有空请求和仅账户证明模式。
 
-[历史向量](dex-router/test/fixtures/bsc/execution-header.json)取自 BSC 136139735。独立复算[19 份历史记录](integration/artifacts/local/execution-round62.kjRkU0/firstarchive270.log)覆盖 11 个区块。[统一回放](integration/artifacts/local/execution-round62.kjRkU0/firstvm270.log)使用 Ganache 成交前状态根和独立编码的受控区块头，双向定入、定出 4 组重新报价，每组核验 8 个账户、39 个槽，24 项异常在派发前被拒。[强模式证据](integration/artifacts/local/execution-round62.kjRkU0/firstvm270/pancake-header.json)经独立复算，区块、交易、余额与费用一致。[API](integration/artifacts/local/execution-round62.kjRkU0/firstapi270.log)223 项通过、9 项默认忽略，另单跑已准备交易专项通过。[前端](integration/artifacts/local/execution-round62.kjRkU0/firstunit270.log)139 项通过，证明专项 8 组通过、拒绝 152 项异常，[Chrome 拦截回放](integration/artifacts/local/execution-round62.kjRkU0/firstvm270-proof-browser/proof-browser.json)覆盖两种证明模式。尚未验证主网共识、最终性和真实分叉执行，未广播交易。
+[历史向量](dex-router/test/fixtures/bsc/execution-header.json)取自 BSC 136139735。独立复算19 份历史记录（历史路径 `integration/artifacts/local/execution-round62.kjRkU0/firstarchive270.log`）覆盖 11 个区块。统一回放（历史路径 `integration/artifacts/local/execution-round62.kjRkU0/firstvm270.log`）使用 Ganache 成交前状态根和独立编码的受控区块头，双向定入、定出 4 组重新报价，每组核验 8 个账户、39 个槽，24 项异常在派发前被拒。强模式证据（历史路径 `integration/artifacts/local/execution-round62.kjRkU0/firstvm270/pancake-header.json`）经独立复算，区块、交易、余额与费用一致。API（历史路径 `integration/artifacts/local/execution-round62.kjRkU0/firstapi270.log`）223 项通过、9 项默认忽略，另单跑已准备交易专项通过。前端（历史路径 `integration/artifacts/local/execution-round62.kjRkU0/firstunit270.log`）139 项通过，证明专项 8 组通过、拒绝 152 项异常，Chrome 拦截回放（历史路径 `integration/artifacts/local/execution-round62.kjRkU0/firstvm270-proof-browser/proof-browser.json`）覆盖两种证明模式。尚未验证主网共识、最终性和真实分叉执行，未广播交易。
 
 ### 真实兑换第六十三轮（2026-12-13）
 
 [BSC 已准备交易模拟](dex-router/crates/execution-preparation/README.md#simulate-a-prepared-bsc-pancake-v3-swap)增加 `refreshPancakeSourceState`。同时开启账户和区块头校验后，[Router](dex-router/crates/quote-api/src/evm_preparation.rs)以准备实例锁定的状态根核验同一批证明，刷新本次请求专用副本的余额、nonce 和已声明存储值。完成资金与 nonce 比对后重建执行输入，不改共享模板。[前端](frontend/README.md#使用-bsc-浏览器钱包)可选择本地模拟、账户证明、区块头与账户证明、刷新并模拟，拒绝缺失或降级的证据。
 
-[统一回放](integration/artifacts/local/execution-round63.vS0Q1C/firstvm271.log)覆盖双向定入、定出，故意替换模板状态根、调用者余额和 nonce、代币槽值。[4 组刷新结果](integration/artifacts/local/execution-round63.vS0Q1C/firstvm271/pancake-refresh.json)与[原正确模板](integration/artifacts/local/execution-round63.vS0Q1C/firstvm271/pancake-header.json)的输入摘要、交易、收据、余额和费用一致。28 项异常与隔离检查均未派发。[API](integration/artifacts/local/execution-round63.vS0Q1C/firstapi271.log)223 项通过、9 项默认忽略，已准备交易专项另跑通过。[前端](integration/artifacts/local/execution-round63.vS0Q1C/firstunit271.log)139 项通过，证明专项 12 组通过、拒绝 288 项异常，[Chrome 拦截回放](integration/artifacts/local/execution-round63.vS0Q1C/firstvm271-proof-browser/proof-browser.json)12 组通过。仍要求模板已绑定报价区块，地址、合约代码、槽范围和子块环境需预先配置。未广播交易或验证主网结算。
+统一回放（历史路径 `integration/artifacts/local/execution-round63.vS0Q1C/firstvm271.log`）覆盖双向定入、定出，故意替换模板状态根、调用者余额和 nonce、代币槽值。4 组刷新结果（历史路径 `integration/artifacts/local/execution-round63.vS0Q1C/firstvm271/pancake-refresh.json`）与原正确模板（历史路径 `integration/artifacts/local/execution-round63.vS0Q1C/firstvm271/pancake-header.json`）的输入摘要、交易、收据、余额和费用一致。28 项异常与隔离检查均未派发。API（历史路径 `integration/artifacts/local/execution-round63.vS0Q1C/firstapi271.log`）223 项通过、9 项默认忽略，已准备交易专项另跑通过。前端（历史路径 `integration/artifacts/local/execution-round63.vS0Q1C/firstunit271.log`）139 项通过，证明专项 12 组通过、拒绝 288 项异常，Chrome 拦截回放（历史路径 `integration/artifacts/local/execution-round63.vS0Q1C/firstvm271-proof-browser/proof-browser.json`）12 组通过。仍要求模板已绑定报价区块，地址、合约代码、槽范围和子块环境需预先配置。未广播交易或验证主网结算。
 
 ### 真实兑换第六十四轮（2026-12-13）
 
 [BSC 已准备交易模拟](dex-router/crates/execution-preparation/README.md#simulate-a-prepared-bsc-pancake-v3-swap)新增 `refreshPancakeBlockContext`，要求同时开启状态刷新及两项证明校验。[Router](dex-router/crates/quote-api/src/evm_receipt/source_state.rs)支持从旧块模板重建报价区块 H 的状态锚和直接后继 H+1 的执行环境，核验父子关系、毫秒时间顺序，证明前后复算两份区块头，按需补上新出块地址的账户证明。复用同一请求预算，丢弃模板的历史区块哈希。[页面](frontend/README.md#使用-bsc-浏览器钱包)在模板与报价不同块时仅开放跨块刷新。
 
-[统一回放](integration/artifacts/local/execution-round64.sozblL/finalvm272.log)使用受控父子头和 Ganache 状态，4 组旧块模板重建通过，32 项异常与隔离检查未派发。[导出结果](integration/artifacts/local/execution-round64.sozblL/finalvm272/pancake-context.json)与同块参考的交易、金额、余额和费用一致，执行环境变化后重新计算状态、收据和执行承诺摘要。[API](integration/artifacts/local/execution-round64.sozblL/finalapi272.log)223 项通过、9 项默认忽略，另跑交易专项通过。[前端](integration/artifacts/local/execution-round64.sozblL/firstunit272.log)139 项通过，证明专项 16 组通过、拒绝 504 项异常，[Chrome 拦截回放](integration/artifacts/local/execution-round64.sozblL/finalvm272-proof-browser/proof-browser.json)16 组通过。仍需预配置合约代码和存储读取范围，且节点已有 H+1。执行沿用本地 Shanghai 规则，未验主网共识、实际交易排序与结算。
+统一回放（历史路径 `integration/artifacts/local/execution-round64.sozblL/finalvm272.log`）使用受控父子头和 Ganache 状态，4 组旧块模板重建通过，32 项异常与隔离检查未派发。导出结果（历史路径 `integration/artifacts/local/execution-round64.sozblL/finalvm272/pancake-context.json`）与同块参考的交易、金额、余额和费用一致，执行环境变化后重新计算状态、收据和执行承诺摘要。API（历史路径 `integration/artifacts/local/execution-round64.sozblL/finalapi272.log`）223 项通过、9 项默认忽略，另跑交易专项通过。前端（历史路径 `integration/artifacts/local/execution-round64.sozblL/firstunit272.log`）139 项通过，证明专项 16 组通过、拒绝 504 项异常，Chrome 拦截回放（历史路径 `integration/artifacts/local/execution-round64.sozblL/finalvm272-proof-browser/proof-browser.json`）16 组通过。仍需预配置合约代码和存储读取范围，且节点已有 H+1。执行沿用本地 Shanghai 规则，未验主网共识、实际交易排序与结算。
 
 ### 真实兑换第六十五轮（2026-12-13）
 
 [BSC 已准备交易模拟](dex-router/crates/execution-preparation/README.md#simulate-a-prepared-bsc-pancake-v3-swap)可在跨块刷新时启用 `discoverPancakeStorage`。[Router](dex-router/crates/quote-api/src/evm_receipt/source_state/discovery.rs)合并模板、Pancake 合约布局、交易和七次余额与授权查询的访问列表，补齐调用者、收款人及出块地址，按报价区块状态根核验账户与存储证明。访问列表只提供槽键，不修改交易。[页面](frontend/README.md#使用-bsc-浏览器钱包)在固定合约缺少存储槽时仅开放自动补槽。
 
-[统一回放](integration/artifacts/local/execution-round65.Cnnz4L/firstvm273.log)使用 Ganache 成交读取轨迹及测试代币布局模拟节点访问列表。[双向定入、定出四组](integration/artifacts/local/execution-round65.Cnnz4L/firstvm273/pancake-discovery.json)从五个合约代码、零预填槽开始，每组核验 8 个账户、36 个槽，与 39 槽参考的执行、金额、余额和费用一致。24 项异常与隔离检查未派发。[API](integration/artifacts/local/execution-round65.Cnnz4L/firstapi273.log)223 项通过、9 项默认忽略，[模拟库](integration/artifacts/local/execution-round65.Cnnz4L/firstsim273.log)25 项通过、6 项默认忽略，另跑交易专项通过。[前端](integration/artifacts/local/execution-round65.Cnnz4L/firstunit273.log)139 项通过，证明专项 20 组通过、拒绝 780 项异常，[Chrome 拦截回放](integration/artifacts/local/execution-round65.Cnnz4L/firstvm273-proof-browser/proof-browser.json)20 组通过。仍需固定合约代码和 H+1，实际节点访问列表兼容性、主网共识及结算待验。
+统一回放（历史路径 `integration/artifacts/local/execution-round65.Cnnz4L/firstvm273.log`）使用 Ganache 成交读取轨迹及测试代币布局模拟节点访问列表。双向定入、定出四组（历史路径 `integration/artifacts/local/execution-round65.Cnnz4L/firstvm273/pancake-discovery.json`）从五个合约代码、零预填槽开始，每组核验 8 个账户、36 个槽，与 39 槽参考的执行、金额、余额和费用一致。24 项异常与隔离检查未派发。API（历史路径 `integration/artifacts/local/execution-round65.Cnnz4L/firstapi273.log`）223 项通过、9 项默认忽略，模拟库（历史路径 `integration/artifacts/local/execution-round65.Cnnz4L/firstsim273.log`）25 项通过、6 项默认忽略，另跑交易专项通过。前端（历史路径 `integration/artifacts/local/execution-round65.Cnnz4L/firstunit273.log`）139 项通过，证明专项 20 组通过、拒绝 780 项异常，Chrome 拦截回放（历史路径 `integration/artifacts/local/execution-round65.Cnnz4L/firstvm273-proof-browser/proof-browser.json`）20 组通过。仍需固定合约代码和 H+1，实际节点访问列表兼容性、主网共识及结算待验。
 
 ### 真实兑换第六十六轮（2026-12-13）
 
 [BSC 空账户模板](dex-router/crates/execution-preparation/README.md#reuse-code-from-the-rpc-preparation)允许将 `fixture.accounts` 设为 `[]`，沿用自动补槽模式。[Router](dex-router/crates/quote-api/src/evm_preparation.rs)仅在此配置下缓存本次准备在报价区块按哈希读取的路由器、工厂、池和两种代币代码，核验固定摘要并计入共享缓存预算。模拟时使用准备实例的交易参数、代码和已证明状态。非空模板不自动替换代码。[页面](frontend/README.md#使用-bsc-浏览器钱包)核验五份代码及其准备实例。
 
-[统一回放](integration/artifacts/local/execution-round66.ln7QaM/firstvm274.log)的[四组空模板](integration/artifacts/local/execution-round66.ln7QaM/firstvm274/pancake-code.json)均核验 8 个账户和 36 个槽。独立复算 20 份代码摘要、交易和执行承诺，交易、余额与费用和预填代码模板一致。24 项代码、证明、预算与隔离异常在派发前被拒。[API](integration/artifacts/local/execution-round66.ln7QaM/firstapi274.log)223 项通过、9 项默认忽略，另跑交易专项通过。[前端](integration/artifacts/local/execution-round66.ln7QaM/firstunit274.log)139 项通过，证明专项 24 组通过、拒绝 1080 项异常，[Chrome 拦截回放](integration/artifacts/local/execution-round66.ln7QaM/firstvm274-proof-browser/proof-browser.json)24 组通过。仍需有效的 BSC 模板外层配置、代码摘要和 H+1，本地 Shanghai 回放未验证真实主网节点兼容性或链上结算。
+统一回放（历史路径 `integration/artifacts/local/execution-round66.ln7QaM/firstvm274.log`）的四组空模板（历史路径 `integration/artifacts/local/execution-round66.ln7QaM/firstvm274/pancake-code.json`）均核验 8 个账户和 36 个槽。独立复算 20 份代码摘要、交易和执行承诺，交易、余额与费用和预填代码模板一致。24 项代码、证明、预算与隔离异常在派发前被拒。API（历史路径 `integration/artifacts/local/execution-round66.ln7QaM/firstapi274.log`）223 项通过、9 项默认忽略，另跑交易专项通过。前端（历史路径 `integration/artifacts/local/execution-round66.ln7QaM/firstunit274.log`）139 项通过，证明专项 24 组通过、拒绝 1080 项异常，Chrome 拦截回放（历史路径 `integration/artifacts/local/execution-round66.ln7QaM/firstvm274-proof-browser/proof-browser.json`）24 组通过。仍需有效的 BSC 模板外层配置、代码摘要和 H+1，本地 Shanghai 回放未验证真实主网节点兼容性或链上结算。
 
 ### 真实兑换第六十七轮（2026-12-13）
 
 [BSC 无文件模拟](dex-router/crates/execution-preparation/README.md#run-without-a-state-file)允许在 `simulation.evm_profiles` 的 `evm:56` 条目开启 `pancake_prepared_rpc`，无需状态文件、初始区块或预填交易参数。仅支持指定路由器及完整证明与存储发现请求。[Router](dex-router/crates/quote-api/src/local_simulation.rs)共享执行程序身份与并发限制，按请求从报价、交易准备、H 与 H+1 区块头和账户证明构建执行输入。原文件模式保留。
 
-[统一回放](integration/artifacts/local/execution-round67.KZSvpL/firstvm275.log)从无文件配置初始化独立 Router 实例并重新报价。[四组导出](integration/artifacts/local/execution-round67.KZSvpL/firstvm275/pancake-rpc.json)每笔核验 5 份代码、8 个账户和 36 个槽，金额、代币余额与空账户模板参考一致，按新截止时间独立复算交易费用。16 项模式、授权、证明与重组异常在执行前被拒。[配置](integration/artifacts/local/execution-round67.KZSvpL/firstconfig275.log)15 项、[API](integration/artifacts/local/execution-round67.KZSvpL/firstapi275.log)223 项通过，API 默认忽略 9 项，另跑交易专项通过。[前端](integration/artifacts/local/execution-round67.KZSvpL/firstunit275.log)139 项通过，证明专项 28 组通过、拒绝 1340 项异常，[Chrome 拦截回放](integration/artifacts/local/execution-round67.KZSvpL/firstvm275-proof-browser/proof-browser.json)28 组通过。仍需配置 BSC 准备策略和节点，使用本地 Shanghai 规则，未验主网节点兼容性、共识或实际结算。
+统一回放（历史路径 `integration/artifacts/local/execution-round67.KZSvpL/firstvm275.log`）从无文件配置初始化独立 Router 实例并重新报价。四组导出（历史路径 `integration/artifacts/local/execution-round67.KZSvpL/firstvm275/pancake-rpc.json`）每笔核验 5 份代码、8 个账户和 36 个槽，金额、代币余额与空账户模板参考一致，按新截止时间独立复算交易费用。16 项模式、授权、证明与重组异常在执行前被拒。配置（历史路径 `integration/artifacts/local/execution-round67.KZSvpL/firstconfig275.log`）15 项、API（历史路径 `integration/artifacts/local/execution-round67.KZSvpL/firstapi275.log`）223 项通过，API 默认忽略 9 项，另跑交易专项通过。前端（历史路径 `integration/artifacts/local/execution-round67.KZSvpL/firstunit275.log`）139 项通过，证明专项 28 组通过、拒绝 1340 项异常，Chrome 拦截回放（历史路径 `integration/artifacts/local/execution-round67.KZSvpL/firstvm275-proof-browser/proof-browser.json`）28 组通过。仍需配置 BSC 准备策略和节点，使用本地 Shanghai 规则，未验主网节点兼容性、共识或实际结算。
 
 ### 真实兑换第六十八轮（2026-12-13）
 
 [BSC 钱包签名前复查](dex-router/crates/execution-preparation/README.md#recheck-a-pancake-simulation-before-wallet-signing)绑定报价、准备实例、执行承诺、执行程序、输入及来源证明。跨块和自动补槽模式下，[页面](frontend/README.md#使用-bsc-浏览器钱包)在签名前用钱包节点交叉核对模拟所用的后继区块，再通过管理员只读接口 `review-evm` 复查当前摘要。成功的低级别模拟或替换准备实例会清除旧摘要，切换模式或重试模拟会清除页面确认。原手动核签流程保留。
 
-[统一回放](integration/artifacts/local/execution-round68.AD9YnA/finalvm276.log)独立复算 16 组摘要、确认 12 组未提供后继证明的结果没有摘要，核对[4 份复查回执](integration/artifacts/local/execution-round68.AD9YnA/finalvm276/pancake-rpc.json)，40 项异常检查通过。[API](integration/artifacts/local/execution-round68.AD9YnA/finalapi276.log)223 项通过、9 项默认忽略，另跑交易专项通过，[准备与配额](integration/artifacts/local/execution-round68.AD9YnA/finalextra276.log)12 项、[前端](integration/artifacts/local/execution-round68.AD9YnA/firstunit276.log)139 项通过。证明专项 28 组通过并拒绝 1416 项异常。[Chrome 拦截回放](integration/artifacts/local/execution-round68.AD9YnA/finalvm276-proof-browser/proof-browser.json)28 组通过，4 组无文件场景中错误后继和错误摘要均未触发模拟钱包提示。未连接真实钱包、广播或验证主网结算。
+统一回放（历史路径 `integration/artifacts/local/execution-round68.AD9YnA/finalvm276.log`）独立复算 16 组摘要、确认 12 组未提供后继证明的结果没有摘要，核对4 份复查回执（历史路径 `integration/artifacts/local/execution-round68.AD9YnA/finalvm276/pancake-rpc.json`），40 项异常检查通过。API（历史路径 `integration/artifacts/local/execution-round68.AD9YnA/finalapi276.log`）223 项通过、9 项默认忽略，另跑交易专项通过，准备与配额（历史路径 `integration/artifacts/local/execution-round68.AD9YnA/finalextra276.log`）12 项、前端（历史路径 `integration/artifacts/local/execution-round68.AD9YnA/firstunit276.log`）139 项通过。证明专项 28 组通过并拒绝 1416 项异常。Chrome 拦截回放（历史路径 `integration/artifacts/local/execution-round68.AD9YnA/finalvm276-proof-browser/proof-browser.json`）28 组通过，4 组无文件场景中错误后继和错误摘要均未触发模拟钱包提示。未连接真实钱包、广播或验证主网结算。
 
 ### 真实兑换第六十九轮（2026-12-13）
 
@@ -2778,6 +2778,12 @@ Solana 钱包在向 Router 发送签名交易前，核对报价标识、独立�
 Solana 双池 CPMM 多跳与拆单覆盖 ExactIn 和 ExactOut。提交前核对中间账户期初余额和代币程序，回执按实际余额变化单列中间币余量与租金，拒绝动用原有中间币。页面在待确认和历史翻页时持续核对签名对应的执行计划。四组本地用例覆盖重复提交、两次重启和最终确认。第二池为合成数据，独立虚拟机使用相同初始状态，未向公网发交易，主网验收仍待补齐。
 
 本轮 Rust 82 项、前端 221 项、独立向量 44 项通过。[通用浏览器](integration/artifacts/local/execution-round120.cX1ZQw/g120browser/result.json)、[原生收支](integration/artifacts/local/execution-round120.cX1ZQw/g120native-economics-browser/result.json)和[失败费用](integration/artifacts/local/execution-round120.cX1ZQw/g120failed-fee-browser/result.json)合计 184 项通过，另验钱包和[历史翻页](integration/artifacts/local/execution-round120.cX1ZQw/g120receipt-history-browser/result.json)。已清理隔离构建与临时快照。全仓路径检查仍受基线中 `lfj_v3_rpc.rs:94` 跨项目引用阻塞。
+
+### 真实兑换第一百二十一轮（2026-12-14）
+
+修复上轮发现的跨项目测试路径。Router 常规回放使用本地归档、固定合约与依赖，专项回放由调用者显式指定外部驱动。两个入口共用有序拆单实现，4 个案例的输出逐字节一致。集成入口按需准备 17 项资源，空目录离线安装、重复运行和拒绝覆盖已修改副本均通过。同步两个 Rust 服务的配置定义，解析器拒绝显式传入 Router 专属的直接 V2 准备、Arbitrum 费用及 Pancake 模拟配置。
+
+只带 Router 和公共库的隔离副本与原解析器分别验证，本轮 [Router 主批次](integration/artifacts/local/execution-round121.mIZ6xh/rustB121.log)、解析器配置及三个单独执行的签名回放共通过 182 项 Rust 测试。Pancake 前端接受 8 项、拒绝 356 项。LFJ 单池及 LFJ/V3 多跳分别验证 6 笔、4 笔兑换，拒绝 82 次异常调用。Orca Token-2022 在受控 Bank 覆盖 24 组正常及失败场景。协议生成一致性、三服务边界与全仓契约检查通过，覆盖 342 份合约向量、54 份测试资源和 182 份公共来源文件。未执行公网广播，现场验收与生产准入仍待完成。
 
 ### 第八十轮交付效率复盘（2026-12-09）
 

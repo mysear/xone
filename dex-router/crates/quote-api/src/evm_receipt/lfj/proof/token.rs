@@ -294,7 +294,7 @@ fn archived_coreth_token_proofs_at_99661976() {
     use std::{path::Path, process::Command};
     let load = |suffix: &str| -> Value {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../chain-parser-go/test/fixtures/native-contract-storage/testdata")
+            .join("../../test/fixtures/native-contract-storage/testdata")
             .join(format!("avalanche-99661976{suffix}.json.gz"));
         let bytes = Command::new("gzip").arg("-dc").arg(path).output().unwrap();
         assert!(bytes.status.success());

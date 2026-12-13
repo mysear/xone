@@ -5,18 +5,21 @@ use xone_execution_plan::{build, exact_out, ordered_v2::*, Context};
 use xone_optimizer::{evaluate_allocation, exact_out as optimizer_out, AllocatedRoute};
 use xone_routing::{Edge, Funds, PathQuote};
 
+fn replay_command() -> Command {
+    let mut command = Command::new("node");
+    command
+        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+        .arg("test/tools/ordered-v2-split-replay.cjs");
+    command
+}
+
 fn fixture(i: usize) -> (SplitPlan, Vec<Pool>, SplitExecutor, Value) {
     static BANK: OnceLock<Value> = OnceLock::new();
     let bank = BANK.get_or_init(|| {
         let bytes = if let Some(path) = std::env::var_os("XONE_ORDERED_V2_REPORT") {
             std::fs::read(path).unwrap()
         } else {
-            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-            let run = Command::new("node")
-                .current_dir(root)
-                .arg("integration/tools/ci/ordered-v2-split-replay.cjs")
-                .output()
-                .unwrap();
+            let run = replay_command().output().unwrap();
             assert!(
                 run.status.success(),
                 "{}",
@@ -223,7 +226,6 @@ fn shared_exact_out_binds_actual_payment_when_its_ordered_basis_exceeds_the_budg
 }
 
 fn shared_replay_report(flow: &str) -> Value {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     let report = std::env::temp_dir().join(format!(
         "xone-shared-{flow}-{}-{}.json",
         std::process::id(),
@@ -232,9 +234,7 @@ fn shared_replay_report(flow: &str) -> Value {
             .unwrap()
             .as_nanos()
     ));
-    let run = Command::new("node")
-        .current_dir(root)
-        .arg("integration/tools/ci/ordered-v2-split-replay.cjs")
+    let run = replay_command()
         .arg(&report)
         .arg(format!("--shared-{flow}"))
         .output()

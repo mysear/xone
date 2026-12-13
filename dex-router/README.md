@@ -373,6 +373,23 @@ Solana 的 finalized RPC 快照会保留已记录的停机缺口。历史交易�
 
 在 `dex-router` 目录运行 `cargo test --locked -p xone-optimizer --test dag_refinement_oracle -- --nocapture`，可查看五池图在分支等深和不等深时的双向报价、穷举最优值、相差的原子单位数和搜索计数，并复查付款上限很紧时能否找到可行方案。
 
+#### 独立复现有序拆单
+
+在仓库根目录准备一次固定合约和依赖清单。若尚未缓存 Uniswap V2 原件，先执行 `python3 integration/tools/ci/evm-execution-fetch.py`。
+
+```sh
+python3 integration/tools/ci/prepare_router_evm.py
+```
+
+以下命令在 `dex-router` 目录运行。独立构建时随服务分发已准备的 `test/fixtures/evm-execution`，保留目录层级。npm 安装使用锁定的 ethers 5.8.0、Ganache 7.9.2 和 solc 0.8.26。回放在进程内部署原合约并校验输出，无需访问主网。
+
+```sh
+python3 -B test/tools/install_evm_runtime.py
+cargo test --locked -p xone-execution-plan --test ordered_v2
+```
+
+跨服务的大额和费用网格继续使用 `integration/tools/ci/ordered-v2-split-replay.cjs`，两个入口共用同一回放实现。
+
 #### 本地复现共享池 VERIFIED
 
 在仓库根目录运行下列命令。需要已安装的参考合约依赖、Python 3.11、Go 和 Rust 工具链。示例生成两种金额模式下的共享前缀报价，并在独立本地 Geth 中回退执行块。价格来自测试数据，全程无需签名或广播交易到公网。

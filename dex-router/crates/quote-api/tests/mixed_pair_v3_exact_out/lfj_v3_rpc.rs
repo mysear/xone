@@ -90,8 +90,13 @@ pub(super) async fn verify(api: &Api, rows: &mut [Value], runtime: &str) {
     drop(builder);
     assert_eq!(cases.len(), rows.len() + 1);
     println!("LFJ/V3: four fixed orders, five ephemeral signatures, changed proxies, head, nonce, output, refund and permission rejections");
-    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../integration/tools/acceptance/lfj_v3.cjs");
+    let script = PathBuf::from(
+        std::env::var_os("XONE_LFJ_V3_SIGNED_VM").expect("missing XONE_LFJ_V3_SIGNED_VM"),
+    );
+    assert!(
+        script.is_absolute(),
+        "XONE_LFJ_V3_SIGNED_VM must be absolute"
+    );
     let window = PathBuf::from(std::env::var_os("XONE_AVALANCHE_WINDOW").unwrap());
     let observations = signed_vm::run(script.as_os_str(), &window, &cases);
     receipt::check(api, &archive, &cases, &observations, &journal).await;
