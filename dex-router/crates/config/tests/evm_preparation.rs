@@ -174,6 +174,40 @@ fn lfj_single_requires_a_configured_avalanche_target_and_digest() {
 }
 
 #[test]
+fn lfj_v3_is_an_independent_avalanche_executor() {
+    let mut c = config();
+    assert!(serde_json::to_value(&c).unwrap()["api"]
+        .get("lfj_v3_execution")
+        .is_none());
+    let executor = xone_config::LfjSingleExecutor {
+        target: "0x0000000000000000000000000000000000002230".into(),
+        code_sha256: "cd".repeat(32),
+    };
+    let chain = "evm:43114";
+    let reject = |c: &Config| {
+        assert_eq!(
+            c.validate("dex-router").unwrap_err().0,
+            "LFJ_V3_EXECUTION_CONFIG"
+        )
+    };
+    c.api
+        .lfj_v3_execution
+        .insert(chain.into(), executor.clone());
+    reject(&c);
+    c.chains[0].key = chain.into();
+    reject(&c);
+    c.simulation.allowed_targets.push(executor.target.clone());
+    c.validate("dex-router").unwrap();
+    c.api
+        .lfj_single_execution
+        .insert(chain.into(), executor.clone());
+    reject(&c);
+    c.api.lfj_single_execution.clear();
+    c.api.lfj_v3_execution.get_mut(chain).unwrap().code_sha256 = "00".repeat(32);
+    reject(&c);
+}
+
+#[test]
 fn base_split_is_optional_and_only_uses_the_base_target_list() {
     let mut c = config();
     let mut value = serde_json::to_value(&c).unwrap();

@@ -154,6 +154,9 @@ pub struct Api {
     /// Optional unsigned Avalanche LBPair v2.1 execution, keyed by chain.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub lfj_single_execution: BTreeMap<String, LfjSingleExecutor>,
+    /// Optional Avalanche LFJ and Uniswap V3 two-hop ExactOut executor.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub lfj_v3_execution: BTreeMap<String, LfjSingleExecutor>,
     /// Optional second RPC used only for cross-checking Base split observations.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub base_receipt_witness_rpc: String,
@@ -1350,6 +1353,7 @@ fn check_role_schema(value: &serde_json::Value, expected: &str) -> Result<()> {
                     "trident_execution",
                     "base_v3_split_execution",
                     "lfj_single_execution",
+                    "lfj_v3_execution",
                     "base_receipt_witness_rpc",
                     "quote_view_budget",
                     "tenants",
@@ -1446,6 +1450,11 @@ mod role_schema_tests {
             ),
             (
                 json!({"api": {"lfj_single_execution": {}}}),
+                "chain-parser-rust",
+                "dex-router",
+            ),
+            (
+                json!({"api": {"lfj_v3_execution": {}}}),
                 "chain-parser-rust",
                 "dex-router",
             ),
@@ -1779,14 +1788,27 @@ impl Config {
                 return Err(err("CURVE_NG_EXECUTION_CONFIG"));
             }
         }
-        for (chain, executor) in &self.api.lfj_single_execution {
-            executor.validate()?;
-            if expected != "dex-router"
-                || chain != "evm:43114"
-                || !self.chains.iter().any(|c| &c.key == chain)
-                || !self.simulation.evm_allowed_targets(chain).contains(&executor.target)
-            {
-                return Err(err("LFJ_SINGLE_EXECUTION_CONFIG"));
+        for (entries, error) in [
+            (&self.api.lfj_single_execution, "LFJ_SINGLE_EXECUTION_CONFIG"),
+            (&self.api.lfj_v3_execution, "LFJ_V3_EXECUTION_CONFIG"),
+        ] {
+            for (chain, executor) in entries {
+                if expected != "dex-router"
+                    || chain != "evm:43114"
+                    || executor.validate().is_err()
+                    || !self.chains.iter().any(|c| &c.key == chain)
+                    || !self.simulation.evm_allowed_targets(chain).contains(&executor.target)
+                {
+                    return Err(err(error));
+                }
+            }
+        }
+        if let (Some(single), Some(mixed)) = (
+            self.api.lfj_single_execution.get("evm:43114"),
+            self.api.lfj_v3_execution.get("evm:43114"),
+        ) {
+            if single.target == mixed.target {
+                return Err(err("LFJ_V3_EXECUTION_CONFIG"));
             }
         }
         for (chain, executor) in &self.api.base_v3_split_execution {

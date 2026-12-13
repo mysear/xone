@@ -2040,6 +2040,14 @@ Base 63,180,533 复查了 35 份压缩归档与 21 份同存储根 JSON。Uniswa
 
 仅覆盖受控完整 LFJ 区块，同一执行器和报价池状态，最多 256 笔，持久化另受单条 65,536 字节上限约束。未验证任意主网混合交易块、分叉选择或最终性。LFJ 与 V3 组合仍待开发，现场验收后置。
 
+### 真实兑换第十五轮（2026-12-13）
+
+[两跳执行器](dex-router/evm/LfjV3Swap.sol) 和 [计划绑定](dex-router/crates/execution-plan/src/lfj_v3.rs) 支持 Avalanche BTC.b 与 USDT 经 USDC 双向 ExactOut。独立配置 `api.lfj_v3_execution` 默认关闭。[HTTP 构建](dex-router/crates/quote-api/src/lfj_execution.rs) 只返回未签名模板，固定两座池、两跳收付、授权、付款人和收款人。中间余额退还付款人，末跳全额交付收款人。
+
+[同块专项](integration/artifacts/local/execution-round15.DXj5dP/fresh223.log) 使用高度 32,617,510 的解析器快照与两份归档见证。[原池执行](integration/artifacts/local/execution-round15.DXj5dP/final-vm.json) 正向支付 3315，第一跳交付 1000845，第二跳使用 1000606，退回 239，最终到账 1000000。反向 303375 → 303496 → 1000，无中间余量。20 次异常调用被拒绝。验收发现仅重算执行绑定自身的摘要不足，改为独立重建请求、逐跳执行绑定及报价编号，[复验](integration/artifacts/local/execution-round15.DXj5dP/final223.log) 通过，另验 48 次同步重算摘要的篡改全部被拒绝。[原报价](integration/artifacts/local/execution-round15.DXj5dP/legacy223.log)、[LFJ 单池](integration/artifacts/local/execution-round15.DXj5dP/single223.log) 和 [Base 双池](integration/artifacts/local/execution-round15.DXj5dP/base223.log) 专项通过。[统一回归](integration/artifacts/local/execution-round15.DXj5dP/regress223.log) 303 项通过、0 失败、29 项默认忽略，含上述另跑的专项。
+
+使用受控代币，V3 费用累计槽 1 和 2 置零，仅验当前价格区间。未广播。组合路线的 ExactIn、节点预检、签名和实际结算仍待推进。现场验收后置。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

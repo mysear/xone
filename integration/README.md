@@ -225,6 +225,30 @@ done
 
 本地回放日志按高度保存核账结果，复验重复写入、同高度替换、重启及末行写入中断。签名原文不写入网格或日志。多笔核账要求块内全部交易均为同一执行器的已绑定 LFJ 订单，最多 256 笔。日志单条记录含换行最多 65,536 字节，超过限制时整块拒绝写入。本地替换测试无法证明主网交易包含性、分叉选择或最终性。
 
+### Avalanche LFJ 与 Uniswap V3 两跳执行回放
+
+使用 Avalanche 连续解析窗口结束于高度 32,617,510 的归档。将 `archive` 指向含见证和录制 RPC 的同一轮目录。从仓库根目录执行。
+
+```sh
+(
+  set -e
+  archive="$PWD/integration/artifacts/local/avalanche-907e8990.uBXpUz"
+  tools="$PWD/integration/tools/acceptance"
+  out="$(mktemp -d "$PWD/integration/artifacts/local/lfj-v3.XXXXXX")"
+  export XONE_AVALANCHE_WINDOW="$archive/launch-recheck/01-avalanche-lfj-follow/replay/report.json"
+  export XONE_AVALANCHE_WITNESS="$archive/avalanche-pool-witness.json"
+  export XONE_AVALANCHE_RPC="$archive/record/lfj-rpc-1.json.gz"
+  export XONE_AVALANCHE_OUTPUT="$out/quotes.json"
+  XONE_LFJ_V3_EXECUTOR_JSON="$(node "$tools/lfj_v3.cjs" --compile)"
+  export XONE_LFJ_V3_EXECUTOR_JSON RUST_MIN_STACK=16777216
+  (cd dex-router && cargo test --locked -p xone-quote-api --test mixed_pair_v3_exact_out -- archived_avalanche_lfj_v3_multihop --ignored --exact --nocapture)
+  python3.11 "$tools/grid_avalanche_paths.py" "$XONE_AVALANCHE_OUTPUT" "$XONE_AVALANCHE_WINDOW" "$out/math.json" --require-build
+  node "$tools/lfj_v3.cjs" "$XONE_AVALANCHE_OUTPUT" "$XONE_AVALANCHE_WINDOW" "$out/vm.json"
+)
+```
+
+两笔 ExactOut 分别以 BTC.b 和 USDT 付款，中间币为 USDC。独立整数复算限定于归档 LFJ 活跃价格档和 V3 当前流动性区间。正向第一跳交付 1,000,845，第二跳使用 1,000,606，余下 239 个 USDC 最小单位退回付款人。反向第一跳全部交给第二跳。两笔均按最小单位核对授权、扣款和最终到账。回放使用受控代币。V3 费用累计槽 1、2 未归档，回放时按零值建模，仅验证未跨初始化 tick 的成交金额。V3 工厂摘要取自部署目录，无法据此证明线上部署、网络费或主网结算。
+
 ### Base 双池整单执行回放
 
 沿用上节环境变量 `XONE_BASE_PRESTATE`、`XONE_GRID_REPORTS` 和 `RUST_MIN_STACK`。从仓库根目录运行。此步骤编译专用执行合约，并在同一虚拟机中恢复 Base 高度 63,180,533 的两个池，使用 Rust 绑定的原始交易数据执行两腿。

@@ -6,7 +6,10 @@ use super::{
 use serde_json::{json, Value};
 use std::time::Instant;
 use xone_domain::{err, hash, Result};
-use xone_execution_plan::lfj_single::{self, BoundSwap, Executor};
+use xone_execution_plan::{
+    lfj_single::{self, BoundSwap, Executor},
+    lfj_v3,
+};
 use xone_execution_preparation::evm_rpc::{self, LfjFees, LfjObservation};
 
 const CHAIN: &str = "evm:43114";
@@ -46,21 +49,36 @@ pub(super) async fn build(
     mode: Mode<'_>,
 ) -> std::result::Result<Option<Value>, HttpError> {
     let config = &api.config.config;
-    let Some(executor) = config.api.lfj_single_execution.get(CHAIN) else {
+    let single = config.api.lfj_single_execution.get(CHAIN);
+    let mixed = config.api.lfj_v3_execution.get(CHAIN);
+    if single.is_none() && mixed.is_none() {
         return Ok(None);
-    };
+    }
     let cached = load_simulation_quote(api, id)?;
     let ctx = cached.context();
     let view = cached.view();
     let q = cached.response();
     if ctx.chain_key != CHAIN
-        || !matches_route(&cached)
         || q.get("executionSelectionHash").is_some()
         || q["verification"]["level"] != "INDICATIVE"
         || q["verification"]["success"] != false
     {
         return Ok(None);
     }
+    let combined = match &cached {
+        Selection::ExactOut(c)
+            if matches!(mode, Mode::Template)
+                && matches!(c.plan.allocation.routes.as_slice(), [r] if lfj_v3::matches_route(&r.edges)) =>
+        {
+            Some(c)
+        }
+        _ => None,
+    };
+    let executor = match (combined, mixed, single) {
+        (Some(_), Some(executor), _) => executor,
+        (None, _, Some(executor)) if matches_route(&cached) => executor,
+        _ => return Ok(None),
+    };
     executor.validate().map_err(failure)?;
     if !config
         .simulation
@@ -89,8 +107,36 @@ pub(super) async fn build(
         target: executor.target.clone(),
         code_sha256: executor.code_sha256.clone(),
     };
+    let response = if let Some(c) = combined {
+        api.replay_for_build(deadline, || mixed_template(c, &executor))
+            .map_err(failure)?
+    } else {
+        single_build(api, &cached, &executor, deadline, mode, &check).await?
+    };
+    api.check_cached_state_policy(view, q, deadline)
+        .await
+        .map_err(failure)?;
+    let current = load_simulation_quote(api, id)?;
+    if current.plan_hash() != cached.plan_hash() || current.view().view_id != view.view_id {
+        return Err(failure(err("SNAPSHOT_REORGED")));
+    }
+    check().map_err(failure)?;
+    Ok(Some(response))
+}
+
+async fn single_build(
+    api: &Api,
+    cached: &Selection,
+    executor: &Executor,
+    deadline: Instant,
+    mode: Mode<'_>,
+    check: impl Fn() -> Result<()>,
+) -> std::result::Result<Value, HttpError> {
+    let config = &api.config.config;
+    let view = cached.view();
+    let q = cached.response();
     let bound = api
-        .replay_for_build(deadline, || bind(&cached, &executor))
+        .replay_for_build(deadline, || bind(cached, executor))
         .map_err(failure)?;
     let observation = if matches!(mode, Mode::Template) {
         None
@@ -169,16 +215,76 @@ pub(super) async fn build(
         }
         Some(observed)
     };
-    let response = template(q, &bound, observation.as_ref(), mode).map_err(failure)?;
-    api.check_cached_state_policy(view, q, deadline)
-        .await
-        .map_err(failure)?;
-    let current = load_simulation_quote(api, id)?;
-    if current.plan_hash() != cached.plan_hash() || current.view().view_id != view.view_id {
-        return Err(failure(err("SNAPSHOT_REORGED")));
+    template(q, &bound, observation.as_ref(), mode).map_err(failure)
+}
+
+fn check_exact_out(c: &exact_out::ExactOutCached) -> Result<()> {
+    let q = &c.response;
+    let plan = &c.plan;
+    let a = &plan.allocation;
+    let settlements = exact_out::route_settlements(a)?;
+    if plan.snapshot != c.view.reference
+        || q["kind"] != "EXACT_OUT"
+        || q["economicPolicyHash"] != plan.economic_policy_hash
+        || q["requiredSellAmount"] != json!(a.required_input)
+        || q["buyAmount"] != json!(a.target_output)
+        || q["inputBudget"] != json!(a.input_budget)
+        || q["unusedInputBudget"] != json!(a.unused_input_budget)
+        || q["maxSellAmount"] != json!(plan.max_sell_amount)
+        || q["routes"] != json!(a.routes)
+        || q["intermediateSurplus"] != json!(a.intermediate_surplus()?)
+        || q["routeSettlements"] != settlements
+        || q["routeSettlementHash"] != exact_out::settlement_hash(&plan.plan_hash, &settlements)?
+    {
+        return Err(err("EXECUTION_ALLOCATION_MISMATCH"));
     }
-    check().map_err(failure)?;
-    Ok(Some(response))
+    Ok(())
+}
+
+fn mixed_template(c: &exact_out::ExactOutCached, executor: &Executor) -> Result<Value> {
+    check_exact_out(c)?;
+    let q = &c.response;
+    let ctx = &c.plan.context;
+    let bound = lfj_v3::bind_exact_out(&c.plan, &c.view.pools, executor, now_ms())?;
+    if q["consumedIn"] != json!(bound.max_input)
+        || q["grossBuyAmount"] != json!(bound.expected_output)
+        || q["minBuyAmount"] != json!(bound.min_output)
+        || q["outputSurplus"] != json!(bound.output_surplus)
+        || q["refund"] != "0"
+        || q["planHash"] != bound.plan_hash
+        || q["snapshotRef"] != json!(c.view.reference)
+        || q["quoteViewId"] != c.view.view_id
+        || q["chainKey"] != CHAIN
+    {
+        return Err(err("EXECUTION_ALLOCATION_MISMATCH"));
+    }
+    let a = &bound.allowance;
+    let approval = evm_approval::Requirement {
+        token: a.token.clone(),
+        owner: a.owner.clone(),
+        spender: a.spender.clone(),
+        input: a.amount.clone(),
+    }
+    .disclose(None, &bound.binding_hash, "QUOTE_PLAN");
+    let mut result = json!({
+        "quoteId":q["quoteId"], "quoteKind":q["kind"], "quoteViewId":q["quoteViewId"],
+        "snapshotRef":q["snapshotRef"], "planHash":bound.plan_hash,
+        "executionBindingHash":q["executionBindingHash"], "costsHash":q["executionBinding"]["costsHash"],
+        "routeSettlementHash":q["routeSettlementHash"], "executionAdapterVersion":"xone-lfj-v3/1",
+        "binding":bound, "bindingHash":bound.binding_hash, "transaction":bound.transaction,
+        "intermediateSurplus":q["intermediateSurplus"], "intermediateSurplusRecipient":ctx.caller,
+        "outputSurplus":bound.output_surplus, "recipient":ctx.recipient,
+        "authority":"QUOTE_PLAN", "deploymentVerified":false, "callerApproval":approval,
+        "callerBalance":{"owner":a.owner, "token":a.token, "requiredInput":a.amount,
+            "status":"UNKNOWN", "observedBalance":null, "authority":"QUOTE_PLAN"},
+        "executorFee":{"amount":"0","recipient":null},
+        "verified":false, "ready":false, "productionReady":false, "independentExecutionVerified":false,
+        "requiresSignature":true, "signed":false, "submitted":false,
+        "blockers":["INDEPENDENT_EXECUTION_REQUIRED","DEPLOYMENT_UNVERIFIED","CALLER_BALANCE_REQUIRED",
+            "CALLER_APPROVAL_REQUIRED","NATIVE_FEES_UNVERIFIED"]
+    });
+    result["buildHash"] = hash(&result)?.into();
+    Ok(result)
 }
 
 fn bind(cached: &Selection, executor: &Executor) -> Result<BoundSwap> {
@@ -207,25 +313,8 @@ fn bind(cached: &Selection, executor: &Executor) -> Result<BoundSwap> {
             lfj_single::bind_exact_in(plan, &view.pools, executor, now_ms())?
         }
         Selection::ExactOut(c) => {
-            let plan = &c.plan;
-            let a = &plan.allocation;
-            let settlements = exact_out::route_settlements(a)?;
-            if plan.snapshot != view.reference
-                || q["kind"] != "EXACT_OUT"
-                || q["economicPolicyHash"] != plan.economic_policy_hash
-                || q["requiredSellAmount"] != json!(a.required_input)
-                || q["buyAmount"] != json!(a.target_output)
-                || q["inputBudget"] != json!(a.input_budget)
-                || q["unusedInputBudget"] != json!(a.unused_input_budget)
-                || q["maxSellAmount"] != json!(plan.max_sell_amount)
-                || q["routes"] != json!(a.routes)
-                || q["routeSettlements"] != settlements
-                || q["routeSettlementHash"]
-                    != exact_out::settlement_hash(&plan.plan_hash, &settlements)?
-            {
-                return Err(mismatch());
-            }
-            let bound = lfj_single::bind_exact_out(plan, &view.pools, executor, now_ms())?;
+            check_exact_out(c)?;
+            let bound = lfj_single::bind_exact_out(&c.plan, &view.pools, executor, now_ms())?;
             if q["outputSurplus"] != json!(bound.output_surplus) {
                 return Err(mismatch());
             }
