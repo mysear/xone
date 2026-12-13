@@ -222,7 +222,7 @@ async function main([input, directory, output]) {
   if (errors.length) process.exitCode = 1;
 }
 
-module.exports = {prestate, archiveSha256: id => archives[id][1], compile, source, invariantError};
+module.exports = {prestate, archiveSha256: id => archives[id][1], compile, source, invariantError, candidate};
 
 if (require.main === module) main(process.argv.slice(2)).catch(err => {
   console.error(err.stack.slice(0, 1000));

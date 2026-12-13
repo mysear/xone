@@ -8,6 +8,7 @@ use xone_domain::Amount;
 pub(super) const IDS: [&str; 2] = ["base-aerodrome-v2", "optimism-velodrome-v2"];
 // Exact grid_v2_balances.cjs output, including both balanceOf traces and final newline.
 const BALANCES_SHA256: &str = "facdcab63e488c1856e18bfb86a6a76a8f8a69790c12aac58dc9d00ef4a4b597";
+const REPLAY_SHA256: &str = "a4bc3fb9305b4a717dde27aaf294d2256b10397f2f1da3275c44fb6dfb88cc0c";
 // Original complete prestate archives pinned by grid_v2.cjs.
 const ARCHIVES: [&str; 2] = [
     "7cebc5ad5be98ac816a1feede42825351ce84af2e84b4b95e6fa82fbb5a39798",
@@ -28,7 +29,10 @@ impl Evidence {
 
     fn parse(bytes: &[u8]) -> Check<Self> {
         let digest = hex::encode(Sha256::digest(bytes));
-        if digest != BALANCES_SHA256 {
+        let replay = digest != BALANCES_SHA256;
+        if replay
+            && super::normalized_proof_digest(bytes, IDS.len()).as_deref() != Some(REPLAY_SHA256)
+        {
             return Err("archived balance evidence SHA256 mismatch".into());
         }
         let value: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
@@ -42,6 +46,9 @@ impl Evidence {
                 .is_some_and(|errors| errors != &json!([]))
         {
             return Err("expected exactly two successful archived balance proofs".into());
+        }
+        if replay {
+            super::verify_replayed_reports(&value, &IDS)?;
         }
         Ok(Self {
             digest,

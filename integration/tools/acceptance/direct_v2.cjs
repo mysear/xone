@@ -1,0 +1,218 @@
+#!/usr/bin/env node
+'use strict';
+
+// Local execution only. The pair, its implementation and factory come from H.
+// Approval, funding and ERC20 transfers use isolated standard-token ledgers.
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const {createHash} = require('node:crypto');
+const {execFileSync} = require('node:child_process');
+const {archiveSha256, candidate, compile, prestate} = require('./grid_v2.cjs');
+const root = path.resolve(__dirname, '../../..');
+const runtime = require('node:module').createRequire(path.join(root, 'integration/.runtime/stable-reference/package.json'));
+const {ethers} = runtime('ethers');
+const ganache = runtime('ganache');
+const sha = bytes => createHash('sha256').update(bytes).digest('hex');
+const digest = hex => sha(ethers.utils.arrayify(hex));
+const executor = '0x00000000000000000000000000000000000d1ec7';
+const ids = ['bsc-pancake-v2', 'base-aerodrome-v2', 'optimism-velodrome-v2'];
+const ledger = `
+contract DirectLedger {
+    mapping(address => uint256) public balanceOf;
+    mapping(address => mapping(address => uint256)) public allowance;
+    event Transfer(address indexed from, address indexed to, uint256 amount);
+    function seed(address who, uint256 value) external { balanceOf[who] = value; }
+    function approve(address spender, uint256 value) external returns (bool) {
+        allowance[msg.sender][spender] = value;
+        return true;
+    }
+    function transfer(address to, uint256 amount) external returns (bool) {
+        return move(msg.sender, to, amount);
+    }
+    function transferFrom(address from, address to, uint256 amount) external returns (bool) {
+        allowance[from][msg.sender] -= amount;
+        return move(from, to, amount);
+    }
+    function move(address from, address to, uint256 amount) private returns (bool) {
+        balanceOf[from] -= amount;
+        balanceOf[to] += amount;
+        emit Transfer(from, to, amount);
+        return true;
+    }
+}`;
+
+async function execute(contracts, d, p, reference, row, binding) {
+  const {transaction: tx, recipient, deadline, index} = binding;
+  const {caller: from, sellToken: sell, buyToken: buy} = row.request;
+  const {pool_id: pool} = p;
+  const {zero, exactIn, dx, dy} = candidate(row, p, reference);
+  const budget = exactIn ? dx : BigInt(row.request.maxSellAmount);
+  const unused = budget - dx;
+  if (!exactIn) {
+    assert.equal(row.response.inputBudget, String(budget));
+    assert.equal(row.response.unusedInputBudget, String(unused));
+    assert(dx <= BigInt(row.response.maxSellAmount) && BigInt(row.response.maxSellAmount) <= budget);
+  }
+  const iface = new ethers.utils.Interface(contracts.DirectV2Swap.abi);
+  const token = new ethers.utils.Interface(contracts.DirectLedger.abi);
+  const pair = new ethers.utils.Interface(contracts.Pair.abi);
+  const encode = (x, y, expiry) => iface.encodeFunctionData('swap',
+    [pool, sell, buy, recipient, x, y, expiry]);
+  assert.equal(tx.chain_key, p.chain_key);
+  assert.equal(tx.from, from);
+  assert.equal(tx.to, executor);
+  assert.equal(tx.value, '0');
+  assert.equal(recipient, row.request.recipient);
+  assert.equal(tx.data, encode(dx, dy, deadline));
+  assert.equal(binding.plan_hash, row.response.planHash);
+  assert(BigInt(deadline) >= BigInt(d.block.timestamp));
+  const provider = ganache.provider({
+    chain: {chainId: Number(d.chain_id), hardfork: 'shanghai', time: new Date(Number(BigInt(d.block.timestamp)) * 1000)},
+    miner: {timestampIncrement: 0}, wallet: {totalAccounts: 0, unlockedAccounts: [from]}, logging: {quiet: true},
+  });
+  const rpc = (method, ...params) => provider.request({method, params});
+  const word = hex => ethers.utils.hexZeroPad(hex, 32);
+  async function restore(address, expected) {
+    const account = d.deployments.find(a => a.address.toLowerCase() === address);
+    assert(account && account.code !== '0x', address);
+    assert.equal(digest(account.code), expected);
+    await rpc('evm_setAccountCode', address, account.code);
+    for (const {key, value} of account.proof.storageProof)
+      await rpc('evm_setAccountStorageAt', address, word(key), word(value));
+  }
+  async function call(to, name, ...args) {
+    const abi = to === pool ? pair : token;
+    const result = await rpc('eth_call', {to, data: abi.encodeFunctionData(name, args)}, 'latest');
+    return abi.decodeFunctionResult(name, result);
+  }
+  async function send(to, data, success = true) {
+    const hash = await rpc('eth_sendTransaction', {from, to, data, gas: '0x1e8480'});
+    const receipt = await rpc('eth_getTransactionReceipt', hash);
+    assert.equal(receipt.transactionHash, hash);
+    assert.equal(receipt.status, success ? '0x1' : '0x0', 'unexpected status for ' + data.slice(0, 10));
+    assert(BigInt(receipt.gasUsed) < 2000000n);
+    return receipt;
+  }
+  const write = (to, name, ...args) => send(to, token.encodeFunctionData(name, args));
+  const amount = async (to, name, ...args) => BigInt((await call(to, name, ...args))[0].toString());
+  const balance = (to, who) => amount(to, 'balanceOf', who);
+  const state = async () => {
+    const reserves = (await call(pool, 'getReserves')).slice(0, 2).map(n => BigInt(n.toString()));
+    const poolIn = await balance(sell, pool), poolOut = await balance(buy, pool);
+    assert.deepEqual(reserves, zero ? [poolIn, poolOut] : [poolOut, poolIn]);
+    return {poolIn, poolOut, payer: await balance(sell, from), recipient: await balance(buy, recipient),
+      allowance: await amount(sell, 'allowance', from, executor),
+      heldIn: await balance(sell, executor), heldOut: await balance(buy, executor)};
+  };
+  const attempts = [];
+  async function settle(name, data, success) {
+    const before = await state();
+    const nonce = async () => BigInt(await rpc('eth_getTransactionCount', from, 'latest'));
+    const native = async () => BigInt(await rpc('eth_getBalance', from, 'latest'));
+    const start = await native(), sequence = await nonce();
+    const r = await send(executor, data, success);
+    const after = await state();
+    const fee = BigInt(r.gasUsed) * BigInt(r.effectiveGasPrice);
+    assert.equal(start - await native(), fee);
+    assert.equal(await nonce(), sequence + 1n);
+    assert(fee > 0n);
+    if (!success) {
+      assert.deepEqual(after, before);
+      assert.deepEqual(r.logs, []);
+    } else {
+      const removedFee = p.stable ? dx * BigInt(p.fee_numerator) / BigInt(p.fee_denominator) : 0n;
+      assert.deepEqual(after, {payer: unused, recipient: dy, poolIn: before.poolIn + dx - removedFee,
+        poolOut: before.poolOut - dy, allowance: unused, heldIn: 0n, heldOut: 0n});
+      assert(r.logs.some(log => log.address === pool));
+      for (const [address, source, target, value] of [[sell, from, pool, dx], [buy, pool, recipient, dy]]) {
+        const transfers = r.logs.filter(log => log.address === address).map(log => token.parseLog(log).args);
+        assert.equal(transfers.filter(t => t.from.toLowerCase() === source && t.to.toLowerCase() === target &&
+          BigInt(t.amount.toString()) === value).length, 1);
+      }
+    }
+    attempts.push({name, status: r.status, hash: r.transactionHash, before, after, nonce: sequence,
+      gas_used: BigInt(r.gasUsed), effective_gas_price: BigInt(r.effectiveGasPrice), fee_wei: fee});
+  }
+  try {
+    const meta = p.v2 ?? p.stable;
+    await restore(pool, meta.code_sha256);
+    if (p.stable) {
+      await restore(meta.implementation, meta.implementation_code_sha256);
+      await restore(meta.factory, meta.factory_code_sha256);
+    }
+    await rpc('evm_setAccountBalance', from, '0x56bc75e2d63100000');
+    await rpc('evm_setAccountCode', executor, '0x' + contracts.DirectV2Swap.evm.deployedBytecode.object);
+    for (const i of [0, 1]) {
+      const address = p['token' + i];
+      assert.equal((await call(pool, 'token' + i))[0].toLowerCase(), address);
+      await rpc('evm_setAccountCode', address, '0x' + contracts.DirectLedger.evm.deployedBytecode.object);
+      const raw = (p.stable ?? p.v2.swap)['raw_balance' + i];
+      assert.equal(raw, p['reserve' + i]);
+      await write(address, 'seed', pool, raw);
+    }
+    // The synthetic ledger decrements even a uint256-max approval. Check
+    // that the unspent budget stays with the payer, without a refund leg.
+    await write(sell, 'seed', from, budget);
+    assert.equal(await balance(sell, from), budget);
+    await settle('NO_ALLOWANCE', tx.data, false);
+    await write(sell, 'approve', executor, budget);
+    assert.equal(await amount(sell, 'allowance', from, executor), budget);
+    await settle('EXPIRED', encode(dx, dy, 0), false);
+    await settle('POOL_BOUNDARY', exactIn ? encode(dx, dy + 1n, deadline) : encode(dx - 1n, dy, deadline), false);
+    await settle('BOUND_SWAP', tx.data, true);
+    return {index, kind: row.request.kind, zero_for_one: zero, plan_hash: binding.plan_hash,
+      binding_hash: binding.binding_hash, calldata_sha256: digest(tx.data), amount_in: dx, amount_out: dy,
+      input_budget: budget, unused_input_budget: unused, remaining_allowance: attempts.at(-1).after.allowance, attempts};
+  } finally {
+    await provider.disconnect();
+  }
+}
+
+async function main([example, input, directory, output]) {
+  const source = fs.readFileSync(path.join(root, 'dex-router/evm/DirectV2Swap.sol'), 'utf8');
+  const contracts = compile(source + ledger);
+  const executorHash = digest('0x' + contracts.DirectV2Swap.evm.deployedBytecode.object);
+  const raw = fs.readFileSync(input), grid = JSON.parse(raw);
+  const bindings = JSON.parse(execFileSync(example, [input, directory, executor, executorHash], {encoding: 'utf8'}));
+  assert.equal(bindings.length, 12);
+  assert.equal(new Set(bindings.map(b => b.index)).size, 12);
+  const pools = [];
+  for (const id of ids) {
+    const reportBytes = fs.readFileSync(path.join(directory, id, 'report.json'));
+    const report = JSON.parse(reportBytes);
+    assert.equal(report.id, id);
+    const d = await prestate(id, report);
+    const derived = grid.derived_snapshots.filter(item => item.archive_id === id);
+    assert.equal(derived.length, 1);
+    const {snapshot, original_snapshot_ref, pair_evidence, balance_evidence} = derived[0];
+    assert.deepEqual(original_snapshot_ref, report.parser_baseline.body.reference);
+    assert.deepEqual(snapshot.reference.block, original_snapshot_ref.block);
+    assert.equal((pair_evidence ?? balance_evidence).report_sha256, sha(reportBytes));
+    assert.equal(snapshot.pools.length, 1);
+    const p = snapshot.pools[0];
+    assert.equal(p.chain_key, 'evm:' + d.chain_id);
+    assert.equal(p.protocol, report.profile);
+    assert.equal(p.token_behavior, 'standard');
+    const rows = [];
+    for (const binding of bindings) {
+      const row = grid.rows[binding.index];
+      if (row.archive_id !== id) continue;
+      assert.equal(row.derived_snapshot, true);
+      rows.push(await execute(contracts, d, p, snapshot.reference, row, binding));
+    }
+    assert.equal(rows.length, 4, id);
+    assert.equal(new Set(rows.map(r => r.kind + '/' + r.zero_for_one)).size, 4, id);
+    pools.push({archive_id: id, archive_sha256: archiveSha256(id), report_sha256: sha(reportBytes),
+      block_hash: d.expected_block_hash, pool: p.pool_id, code_sha256: (p.stable ?? p.v2).code_sha256, rows});
+  }
+  const result = {scope: 'ISOLATED_GANACHE_ORIGINAL_PAIRS_MODEL_ERC20', public_submission: false,
+    grid_sha256: sha(raw), executor_sha256: executorHash, source_sha256: sha(source), ledger_sha256: sha(ledger), pools};
+  fs.writeFileSync(output, JSON.stringify(result, (_, v) => typeof v === 'bigint' ? String(v) : v) + '\n', {flag: 'wx'});
+  console.log(JSON.stringify({pools: pools.length, swaps: bindings.length, reverts: bindings.length * 3}));
+}
+
+main(process.argv.slice(2)).catch(err => {
+  console.error(err.stack.slice(0, 1000));
+  process.exitCode = 1;
+});

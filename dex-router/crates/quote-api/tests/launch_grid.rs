@@ -168,6 +168,128 @@ mod pairs;
 #[path = "launch_grid/volatile.rs"]
 mod volatile;
 
+// Same canonical [reference, pools, request, recipient delta] pins as
+// integration/tools/acceptance/grid_parity.py. Run paths and logs can change
+// the full report digest, but none of these fixed regression inputs may move.
+fn report_facts(report: &Value) -> Check<String> {
+    let body = &report["parser_baseline"]["body"];
+    let mut facts = json!([
+        body["reference"],
+        body["pools"],
+        report["quote_request"],
+        report["original_VM_recipient_delta"]
+    ]);
+    facts.sort_all_objects();
+    Ok(hex::encode(Sha256::digest(
+        serde_json::to_vec(&facts).map_err(|e| e.to_string())?,
+    )))
+}
+
+fn verify_report_bytes(id: &str, bytes: &[u8], row: &Value, pin: &str) -> Check<()> {
+    let report: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    if row["archive_id"] != id
+        || report["id"] != id
+        || row["report_sha256"] != hex::encode(Sha256::digest(bytes))
+        || report_facts(&report)? != pin
+    {
+        return Err(format!("fixed VM report mismatch: {id}"));
+    }
+    Ok(())
+}
+
+// Pin every byte of the proof, including row order and execution traces,
+// except the 64 digits of each report digest. Each digit is checked against
+// the current report separately, even for rows not used by the current plan.
+fn normalized_proof_digest(bytes: &[u8], count: usize) -> Option<String> {
+    let mut bytes = bytes.to_vec();
+    let key = br#""report_sha256":""#;
+    let mut rest = bytes.as_mut_slice();
+    for _ in 0..count {
+        let start = rest.windows(key.len()).position(|w| w == key)? + key.len();
+        let digits = rest.get_mut(start..start + 64)?;
+        if !digits
+            .iter()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+        {
+            return None;
+        }
+        digits.fill(b'0');
+        rest = &mut rest[start + 64..];
+    }
+    Some(hex::encode(Sha256::digest(bytes)))
+}
+
+fn verify_replayed_reports(data: &Value, ids: &[&str]) -> Check<()> {
+    let root = PathBuf::from(env::var_os("XONE_GRID_REPORTS").ok_or("missing XONE_GRID_REPORTS")?);
+    for &id in ids {
+        let pin = match id {
+            "ethereum-uniswap-v2" => {
+                "cb97b6a903197dcb4ac6332165856d2f276572528430f4f75255336e52c1ecce"
+            }
+            "ethereum-uniswap-v2-dai-weth" => {
+                "90ba1de9ce4d25842d31546e21a6809b72b66b13625120de3abbae19ddb61f44"
+            }
+            "bsc-pancake-v2" => "2abb13b399db8837c33a6c718d7c77363398520cea85b7ec426d3b0d2f43f16a",
+            "base-aerodrome-v2" => {
+                "3eeb3edcfcef87bafd1daee322f90392b0c4fdab29545dc23c428cd8d3f62213"
+            }
+            "optimism-velodrome-v2" => {
+                "3b542251754405b061ef38fb22aec4e3d561ae67ff99bacef7e1d157cba86f83"
+            }
+            _ => return Err("unknown fixed V2 report".into()),
+        };
+        let row = data["rows"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|r| r["archive_id"] == id))
+            .ok_or("missing fixed V2 proof row")?;
+        let bytes = fs::read(root.join(id).join("report.json")).map_err(|e| e.to_string())?;
+        verify_report_bytes(id, &bytes, row, pin)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn replay_pins_only_ignore_report_digest_digits() {
+    let proof = |digest: &str, value: u64| {
+        serde_json::to_vec(&json!({"report_sha256":digest,"raw_balance0":value})).unwrap()
+    };
+    let old = normalized_proof_digest(&proof(&"ab".repeat(32), 7), 1).unwrap();
+    assert_eq!(
+        old,
+        normalized_proof_digest(&proof(&"cd".repeat(32), 7), 1).unwrap()
+    );
+    assert_ne!(
+        old,
+        normalized_proof_digest(&proof(&"cd".repeat(32), 8), 1).unwrap()
+    );
+    assert!(normalized_proof_digest(&proof(&"zz".repeat(32), 7), 1).is_none());
+}
+
+#[test]
+fn replay_checks_full_report_and_independent_semantic_commitment() {
+    let mut report = json!({"id":"sample","parser_baseline":{"body":{"reference":{"height":1},"pools":[{"reserve0":"5"}]}},
+        "quote_request":{"sellAmount":"1"},"original_VM_recipient_delta":"2"});
+    let pin = report_facts(&report).unwrap();
+    let row = |v: &Value| json!({"archive_id":"sample","report_sha256":hex::encode(Sha256::digest(v.to_string()))});
+    let check = |v: &Value, evidence: &Value| {
+        verify_report_bytes("sample", v.to_string().as_bytes(), evidence, &pin)
+    };
+    let old = row(&report);
+    report["log"] = "new run".into();
+    assert!(check(&report, &old).is_err());
+    check(&report, &row(&report)).unwrap();
+    for path in [
+        "/parser_baseline/body/reference/height",
+        "/parser_baseline/body/pools/0/reserve0",
+        "/quote_request/sellAmount",
+        "/original_VM_recipient_delta",
+    ] {
+        let mut changed = report.clone();
+        *changed.pointer_mut(path).unwrap() = "3".into();
+        assert!(check(&changed, &row(&changed)).is_err());
+    }
+}
+
 fn derivative(original: &Value, source: &str) -> Check<Value> {
     let mut snapshot = original.clone();
     snapshot["source"] = source.into();

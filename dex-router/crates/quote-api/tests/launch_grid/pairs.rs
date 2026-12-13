@@ -12,9 +12,12 @@ pub(super) const IDS: [&str; 3] = [
 ];
 // Entire grid_v2_balances.cjs --pairs output, including traces and report digests.
 const PAIRS_SHA256: &str = "0519adab043eeab79fdfa101bc1755e08ca5fba703e3c9c25af42cb40dad4ad4";
+const REPLAY_SHA256: &str = "1d1ff1e384b61f4a24965ff5496f877b323ce5f097bb24fa7368c8c3b7454255";
 
 fn parse(bytes: &[u8]) -> Check<Value> {
-    if hex::encode(Sha256::digest(bytes)) != PAIRS_SHA256 {
+    let replay = hex::encode(Sha256::digest(bytes)) != PAIRS_SHA256;
+    if replay && super::normalized_proof_digest(bytes, IDS.len()).as_deref() != Some(REPLAY_SHA256)
+    {
         return Err("archived pair evidence SHA256 mismatch".into());
     }
     let data: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
@@ -27,12 +30,16 @@ fn parse(bytes: &[u8]) -> Check<Value> {
     {
         return Err("unexpected pair inventory".into());
     }
+    if replay {
+        super::verify_replayed_reports(&data, &IDS)?;
+    }
     Ok(data)
 }
 
 pub(super) fn derive(id: &str, original: &Value, report_sha256: &str) -> Check<Value> {
     let path = env::var_os("XONE_GRID_PAIRS").ok_or("missing XONE_GRID_PAIRS")?;
-    let data = parse(&fs::read(path).map_err(|e| e.to_string())?)?;
+    let bytes = fs::read(path).map_err(|e| e.to_string())?;
+    let data = parse(&bytes)?;
     let index = IDS
         .iter()
         .position(|s| *s == id)
@@ -67,7 +74,7 @@ pub(super) fn derive(id: &str, original: &Value, report_sha256: &str) -> Check<V
     }
     Ok(
         json!({"archive_id":id,"original_snapshot_ref":original["reference"],
-        "pair_evidence_sha256":PAIRS_SHA256,"pair_evidence":row,"snapshot":snapshot}),
+        "pair_evidence_sha256":hex::encode(Sha256::digest(&bytes)),"pair_evidence":row,"snapshot":snapshot}),
     )
 }
 

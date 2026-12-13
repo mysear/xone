@@ -1,5 +1,6 @@
 pub mod base_v3_split;
 pub mod curve_ng;
+pub mod direct_v2;
 pub mod exact_out;
 pub mod lfj_single;
 pub mod lfj_v3;

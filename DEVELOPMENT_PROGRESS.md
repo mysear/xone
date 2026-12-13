@@ -2559,6 +2559,13 @@ Router02 核账包支持可选第二只读 RPC。两端独立核对原交易、�
 - [单跳](integration/artifacts/local/execution-round90.sQRGIH/g90router/report.json)、[二跳](integration/artifacts/local/execution-round90.sQRGIH/f90IN2r/report.json)、[三跳](integration/artifacts/local/execution-round90.sQRGIH/f90OUT3f/report.json)共 20 个双节点成交与回滚分支、60 次无回执检查、84 次异常拒绝通过，包括双方余额净额相同但绝对值不符，以及仅相邻回执费用不同。159 项前端单测与 V3 单池、拆单回归通过。
 - 第二节点通过浏览器拦截模拟，与钱包共用同一隔离链。区块高度、重组和 finalized 标签为模拟数据。真实独立故障域、链上结算及共识最终性仍待验证。
 
+### 真实兑换第九十一轮（2026-12-14）
+
+为 BSC Pancake V2、Base Aerodrome V2 和 Optimism Velodrome V2 波动池增加单池 DirectV2Swap 执行器与 Rust 计划绑定。复算付款人、收款人、池状态、方向、金额和期限。按计划固定收支，ExactOut 未用预算留在付款账户。新回放保留旧证明摘要校验，另对每次生成的原报告核验字节摘要及固定区块、池、请求和原始到账金额，锁定余额证明其余内容。
+
+- [14 份固定回放](integration/artifacts/local/execution-round91.6WW3jr/r01-public-execution91-6WW3jr/fixed-replay-report.json)重建 [56 份计划](integration/artifacts/local/execution-round91.6WW3jr/fixed_enriched_plan_grid.json)。[三链执行](integration/artifacts/local/execution-round91.6WW3jr/g91vm/direct-v2.json)覆盖双向 ExactIn 和 ExactOut 共 12 笔成交、36 次未授权、过期或相邻不可成交金额回滚。逐笔复核付款、到账、剩余授权、池储备、费用和 nonce。执行计划测试 50 项通过、9 项忽略，网格和负例另 12 项通过。
+- [复验方法](integration/README.md#三链-v2-单池执行回放)。隔离 Ganache 复用归档池代码，标准代币账本与资金授权为模拟。执行器地址和代码摘要由回放工具提供，生产白名单、真实代币、钱包签名及公网结算尚待接入和验证。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

@@ -121,6 +121,30 @@ python3.11 "$tools/enriched_grid_test.py" "$out/fixed_enriched_plan_grid.json" "
 
 三池回放读取代币余额、储备、最后更新时间、累计价格和锁。两份 Ethereum 归档缺少池的工厂存储槽，使用已固定的创建代码哈希、工厂和代币顺序复算 CREATE2 地址。BSC 读取池的工厂地址。完整回放保留 9 个原始池快照，另对这 3 个池及 Base、OP 两个波动池生成带独立标记的派生快照。结果只用于离线对照，不能代替正常解析进程出具的快照。
 
+### 三链 V2 单池执行回放
+
+若需恢复上游 14 份报告，先准备固定归档和本地构建的解析器、Router。选择尚不存在的输出目录，从仓库根目录运行以下命令，再按上面两节生成余额证明和计划网格。
+
+```sh
+export XONE_GRID_REPORTS="$out/r01-public-direct-v2"
+python3.11 -B integration/tools/acceptance/r01_fixed_evm_replay.py \
+  --out "$XONE_GRID_REPORTS" --parser-bin chain-parser-go/bin/chain-parser-go \
+  --router-bin dex-router/target/debug/dex-router
+```
+
+使用上节的 `fixed_enriched_plan_grid.json` 和同一份 `XONE_GRID_REPORTS`。在仓库根目录执行，输出文件必须尚不存在。
+
+```sh
+(cd dex-router && cargo build --locked -p xone-execution-plan --example direct_v2) &&
+node integration/tools/acceptance/direct_v2.cjs \
+  "$PWD/dex-router/target/debug/examples/direct_v2" \
+  "$out/fixed_enriched_plan_grid.json" "$XONE_GRID_REPORTS" "$out/direct-v2.json"
+```
+
+回放覆盖 BSC Pancake V2、Base Aerodrome V2 和 Optimism Velodrome V2 的波动池。每池分别执行两个方向的 ExactIn 和 ExactOut。Rust 按计划复算固定输入与输出，生成 DirectV2Swap 调用。ExactOut 只转入实际需要的数量，未用预算留在付款账户。合约直接从付款人向池付款，收款人直接从池取得输出。池状态变化导致固定金额无法成交时，调用回滚。
+
+回放从归档恢复池代码与状态，使用隔离 Ganache 的账户和标准代币测试账本。核查成交、未授权、过期和相邻不可成交金额，报告保留执行器、网格和归档摘要。此流程不证明真实代币行为、生产执行器部署、外部钱包核签或公网结算。
+
 ### 八链固定单池金额与计划复验
 
 保留上文 EVM 网格目录为 `evm`，将 Solana 分槽归档使用 `--quote-only --bound-grid` 生成的目录设为 `bound`。两者须采用同一搜索策略版本。沿用前文的 Python 3.11、VM 依赖、固定账户目录与归档路径，从仓库根目录运行。
