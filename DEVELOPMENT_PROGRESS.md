@@ -2412,6 +2412,12 @@ BSC 钱包返回签名后再次核对后继区块与模拟摘要。核签与登�
 
 按要求清理历史测试输出、临时账本、编译缓存和旧测试程序共 1376 个路径。清理前后 Git 工作区状态与差异摘要一致。保留本轮验收记录、固定夹具、发布程序以及运行中的断联测试。部分旧记录指向的本地临时产物已删除，复验需重新生成。
 
+### 真实兑换第七十轮（2026-12-13）
+
+[手动核签](frontend/README.md#核验已准备的-evm-交易签名)在 BSC 下一块和自动补槽模式中先向 Router 复查模拟摘要，核签和登记须返回同一摘要。复查期间重新模拟或过期时不再发送签名原文。Base 双池及 Avalanche LFJ 使用同一套 type 2 字段和 Keccak-256 核对逻辑，哈希不符在浏览器内拒绝。独立审查发现普通 Router02 手动核签可能因并发模拟丢弃结果，已修正并覆盖模拟先完成、核签后返回的顺序。
+
+[前端单测](integration/artifacts/local/execution-round70.Fl4Jpc/finalunit.log)141 项通过。[Base 与 Avalanche](integration/artifacts/local/execution-round70.Fl4Jpc/finalevm.log)各拒绝一次错误哈希，未向 Router 发送原文。[回执与并发核签](integration/artifacts/local/execution-round70.Fl4Jpc/finalreceipt.log)通过。[BSC 浏览器](integration/artifacts/local/execution-round70.Fl4Jpc/finalproof.log)28 组中，4 组无文件模式各复查 14 次、核签 5 次，含登记摘要缺失与不符拒绝。12 组普通模式保留手动核签，另外 12 组只验证模拟。使用受控浏览器和上轮本地 VM 导出，未接入真实钱包，未广播。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

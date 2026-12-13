@@ -74,6 +74,7 @@
               <label class="auto-refresh"><input id="preparedWalletTrust" type="checkbox" autocomplete="off" disabled /> 我已核对交易和上方 Router 地址，同意钱包签名后将签名原文发送给该 Router 核签</label>
               <button type="button" id="preparedWalletSign" disabled>钱包签名并核签</button>
             </fieldset>
+            <p id="preparedManualReview" class="details" aria-live="polite" hidden></p>
             <label>交易哈希<input id="preparedHash" autocomplete="off" spellcheck="false" maxlength="66" /></label>
             <label>已签名交易原文<input id="preparedWire" type="password" autocomplete="off" spellcheck="false" maxlength="2050" /></label>
             <label class="auto-refresh"><input id="preparedTrust" type="checkbox" /> 我已核对网络、收付、费用和 Router 地址，同意发送原文供核签</label>
@@ -220,6 +221,6 @@
       <div id="poolTable" class="pool-table"></div>
     </section>
   </main>
-  <script src="src/app.js?v=pancake-review-binding" type="module"></script>
+  <script src="src/app.js?v=pancake-manual-review" type="module"></script>
 </body>
 </html>

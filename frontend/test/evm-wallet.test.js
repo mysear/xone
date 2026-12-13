@@ -3,14 +3,9 @@ import test from 'node:test';
 import {connectEvmWallet,signEvmTransaction,verifyEvmWalletState} from '../src/evm-wallet.js';
 import {keccak256} from '../src/keccak.js';
 import {evmRegistrationPreview} from '../src/model.js';
-import {registrationFixture} from './evm-registration-fixture.js';
+import {hashes,registrationFixture} from './evm-registration-fixture.js';
 import {walletReads,walletRead} from './evm-wallet-rpc.js';
 
-// Fixed reference digests from js-sha3, independent of the browser implementation.
-const hashes={
-  'evm:8453':'0xe0a44197683ed9adb3c07fd6e575094a778ee1a1f0977bff7809fa4f3cd6df50',
-  'evm:43114':'0x789614480183e32138802c821ba56aaba6176f696da3b2a08e4fefe6f53980a6'
-};
 test('Ethereum Keccak-256 vectors and padding at the 136-byte rate',()=>{
   assert.equal(keccak256('0x'),'0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470');
   assert.equal(keccak256('0x616263'),'0x4e03657aea45a94fc7d47ba826c8d667c0d1e6e33a64a036ec44f58fa12d6c45');

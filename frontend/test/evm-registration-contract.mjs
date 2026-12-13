@@ -97,7 +97,7 @@ try {
   }
   for(const [persist,response] of [[false,checked],[true,registered]]){
     step='signed request';
-    const body=evmRegistrationRequestSigned(build,...args,transactionHash,signedTransaction,persist);
+    const body=await evmRegistrationRequestSigned(build,...args,transactionHash,signedTransaction,persist);
     const key=base?'checkBaseSigned':'checkLfjSigned';
     assert(isDeepStrictEqual(body,{[key]:{...signed,persistBinding:persist}}));
     step='verification';

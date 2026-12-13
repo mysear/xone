@@ -5,10 +5,9 @@ import {createRequire} from 'node:module';
 import {isDeepStrictEqual} from 'node:util';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {registrationFixture} from './evm-registration-fixture.js';
+import {hashes,registrationFixture} from './evm-registration-fixture.js';
 import {walletReads,walletRead} from './evm-wallet-rpc.js';
 import {directObservation} from './evm-registration-flow.mjs';
-import {keccak256} from '../src/keccak.js';
 
 const {chromium}=createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE||'playwright');
 const frontend=fileURLToPath(new URL('../',import.meta.url));
@@ -138,6 +137,13 @@ try {
     const f=registrationFixture(chain);
     await page.setViewportSize({width,height:950});
     await build(f);
+    const before=requests;
+    await confirm({...f,transactionHash:hashes[chain===base?avax:base]},chain===avax);
+    await field('Verify').click();
+    await page.waitForFunction(()=>document.querySelector('#evmRegStatus').textContent.includes('与模板不符'));
+    assert.equal(requests,before);
+    assert.equal(unexpected,0);
+    assert(!await field('Wire').inputValue() && !await field('Trust').isChecked());
     await verify(f,chain===avax);
     assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
     await panel.screenshot({path:path.join(output,name+'.png')});
@@ -320,10 +326,7 @@ try {
   await page.waitForFunction(()=>document.querySelector('#evmRegWire').value.length>0);
   const head=walletRead(reads,'eth_getBlockByNumber',['latest',false]);
   assert((await field('Status').innerText()).includes(head.hash));
-  const walletFixture=structuredClone(f);
-  walletFixture.transactionHash=keccak256(f.signedTransaction);
-  walletFixture.verified.signedEnvelope.transactionHash=walletFixture.transactionHash;
-  await verify(walletFixture,false,false,true);
+  await verify(f,false,false,true);
   for(const [event,data] of [['accountsChanged',[]],['chainChanged','0xa86a']]){
     if(event==='chainChanged')await connect();
     await build(f,true);
@@ -355,7 +358,7 @@ try {
     walletSigned:1,walletRefused:1,lateWalletResultsRejected:2,pastedIdSigningDisabled:true,
     directReceiptReads:4,receiptMismatchRejected:true,lateReceiptCancelled:true,
     quoteInputGuards:true,quoteErrorsPreserved:2,lateQuoteRejected:true,duplicateBlocked:true,
-    hashReconfirmation:true,routerReset:true,expired:true,broadcasts:0};
+    hashMismatchesRejectedLocally:2,hashReconfirmation:true,routerReset:true,expired:true,broadcasts:0};
   await writeFile(path.join(output,'result.json'),JSON.stringify(report,null,2));
   console.log(JSON.stringify(report));
 }finally{

@@ -1,5 +1,6 @@
 /** Replay the sanitized HTTP observations exported by pancake_prepared_signed_vm. */
 import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
 import {mkdir,readFile,writeFile} from 'node:fs/promises';
 import {createRequire} from 'node:module';
 import path from 'node:path';
@@ -52,7 +53,8 @@ try{
   page.on('pageerror',error=>errors.push(error.message));
   await page.clock.setFixedTime(new Date(form.quote.validity.expiresAtMs-2500));
   let quotePath='/v1/quotes/'+form.quote.quoteId;
-  const verifyPath=quotePath+'/preparations/'+form.prepared.preparationHash+'/verify-evm';
+  let verifyPath=quotePath+'/preparations/'+form.prepared.preparationHash+'/verify-evm';
+  let verificationGate;
   const respond=(route,value)=>route.fulfill({contentType:'application/json',
     body:JSON.stringify(value,(_,v)=>typeof v==='bigint'?JSON.rawJSON(v.toString()):v)});
   let reply,historyReply;
@@ -72,6 +74,10 @@ try{
         if(body.signedTransaction!==form.wire || body.transactionHash!==transactionHash ||
           req.headers().authorization!=='Bearer '+token) return route.abort();
         signatureCalls.push(body.persistBinding);
+        if(verificationGate){
+          if(body.persistBinding!==undefined || body.simulationReviewHash!==undefined) return route.abort();
+          await verificationGate;
+        }
         const {tracking,...response}=form.verified;
         if(body.persistBinding) response.tracking={...tracking,transactionHash};
         return respond(route,{...response,transactionHash});
@@ -344,6 +350,25 @@ try{
   // A Router02 preparation still permits only the original manual verification flow.
   form=parseQuoteResponse(await readFile(new URL('./evm-preparation/exact-in.json',import.meta.url),'utf8'));
   quotePath='/v1/quotes/'+form.quote.quoteId;
+  // Intercept a local simulation completing while Router02 verification waits.
+  // The manual verification has no simulation commitment in this mode.
+  for(const pool of form.chain.pools) pool.execution.evmIndependentLocalSimulation=true;
+  const {quote:q,prepared:p}=form;
+  const prefix=quotePath+'/preparations/'+p.preparationHash;
+  verifyPath=prefix+'/verify-evm';
+  const payload=p.unsignedTransaction.slice(10)+'800101';
+  form.wire='0x02f9'+(payload.length/2).toString(16).padStart(4,'0')+payload;
+  form.verified={quoteId:q.quoteId,preparationHash:p.preparationHash,signer:p.transaction.from,
+    signatureVerified:true,templateMatched:true,submitted:false,productionReady:false};
+  const simulation={verified:false,matches_plan:true,actual_input_consumed:q.consumedIn,actual_buy_amount:q.grossBuyAmount};
+  const unsignedHash=createHash('sha256').update(Buffer.from(p.unsignedTransaction.slice(2),'hex')).digest('hex');
+  await page.route(origin+prefix+'/simulate-evm',route=>respond(route,{
+    quoteKind:q.kind,quoteId:q.quoteId,planHash:q.planHash,quoteViewId:q.quoteViewId,
+    apiPreparationHash:p.preparationHash,rpcPreparationHash:p.rpcPreparation.rpc_preparation_hash,
+    verification:{success:true},outcome:simulation,verified:false,authority:'PROVIDED_LOCAL_STATE',
+    fees:{chainFeeCompleteness:'LOCAL_EVM_ONLY',evmFeeWei:'1'},
+    preparedExecution:{preparation_hash:p.component.preparation_hash,unsigned_transaction_hash:unsignedHash,simulation}
+  }));
   await page.clock.setFixedTime(new Date(form.quote.validity.expiresAtMs-2500));
   await page.goto(origin+'/?api='+encodeURIComponent(origin));
   await page.waitForFunction(()=>document.querySelector('#healthBadge').textContent==='已连接');
@@ -356,6 +381,20 @@ try{
   await page.click('#prepareButton');
   await page.click('#preparedVerify summary');
   assert(await submit.isVisible() && await connect.isHidden() && await register.isHidden());
+  let finishVerification;
+  verificationGate=new Promise(resolve=>{finishVerification=resolve;});
+  await page.fill('#preparedHash',keccak256(form.wire));
+  await page.fill('#preparedWire',form.wire);
+  await trust.check();
+  const verifying=page.waitForRequest(origin+verifyPath);
+  await submit.click();
+  await verifying;
+  await page.click('#independentButton');
+  await page.locator('#preparation').filter({hasText:'本地EVM独立执行通过'}).waitFor();
+  assert(await trust.isDisabled());
+  finishVerification();
+  await page.locator('#preparedStatus').filter({hasText:'本次未登记'}).waitFor();
+  assert(await trust.isEnabled() && !await trust.isChecked() && !await page.inputValue('#preparedWire'));
   assert.equal(await page.evaluate(()=>window.ethereum.methods.length),0);
   assert.deepEqual(errors,[]);
   assert.deepEqual(unexpected,[]);
@@ -363,7 +402,7 @@ try{
     balanceObservations:balances.length,missingBalancesRejected:true,witnessObservations:witnessed.length,
     witnessMismatchRejected:true,trackedPages:tracked.pages.length,restored:tracked.receipts.length,
     registeredQuotes:bindings.length,registrationOptIn:true,invalidCursorRejected:true,cancelledRequests:6,
-    walletSignatures:2,router02WalletHidden:true,broadcasts:0};
+    walletSignatures:2,router02WalletHidden:true,router02ConcurrentVerification:true,broadcasts:0};
   await writeFile(path.join(output,'result.json'),JSON.stringify(report,null,2)+'\n');
   console.log(JSON.stringify(report));
 }finally{

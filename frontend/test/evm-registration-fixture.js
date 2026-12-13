@@ -1,11 +1,16 @@
 import {createHash} from 'node:crypto';
 import {fixtureRuntime} from './evm-wallet-rpc.js';
 
+// Fixed reference digests from js-sha3, independent of the browser implementation.
+export const hashes={
+  'evm:8453':'0xe0a44197683ed9adb3c07fd6e575094a778ee1a1f0977bff7809fa4f3cd6df50',
+  'evm:43114':'0x789614480183e32138802c821ba56aaba6176f696da3b2a08e4fefe6f53980a6'
+};
 const codeHash=createHash('sha256').update(Buffer.from(fixtureRuntime.slice(2),'hex')).digest('hex');
 // Synthetic envelope shape only. Rust integration uses locally signed fixtures.
 export function registrationFixture(chainKey='evm:8453'){
   const base=chainKey==='evm:8453';
-  const quoteId='xo-'+'1'.repeat(64),bindingHash='2'.repeat(64),transactionHash='0x'+'3'.repeat(64);
+  const quoteId='xo-'+'1'.repeat(64),bindingHash='2'.repeat(64),transactionHash=hashes[chainKey];
   const fees={gasLimit:'600000',maxFeePerGas:'7',maxPriorityFeePerGas:'5'};
   const owner='0x'+'4'.repeat(40),to='0x'+'5'.repeat(40),recipient='0x'+'6'.repeat(40);
   const token=base?'0x4200000000000000000000000000000000000006':'0xb31f66aa3c1e785363f0875a1b74e27b85fd66c7';

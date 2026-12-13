@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {evmRegistrationRequest,evmRegistrationPreview,evmRegistrationRequestSigned,evmRegistrationResult} from '../src/model.js';
-import {registrationFixture} from './evm-registration-fixture.js';
+import {hashes,registrationFixture} from './evm-registration-fixture.js';
+import {keccak256} from '../src/keccak.js';
 
 for(const chain of ['evm:8453','evm:43114']){
   const base=chain==='evm:8453';
@@ -30,7 +31,7 @@ for(const chain of ['evm:8453','evm:43114']){
       assert.throws(()=>evmRegistrationPreview(bad,...args,quote));
     }
   });
-  test(chain+' binds the review and explicit external registration to the same transaction',()=>{
+  test(chain+' binds the review and explicit external registration to the same transaction',async()=>{
     const {result,verified,fees,quoteId,transactionHash,signedTransaction}=registrationFixture(chain);
     const args=[chain,quoteId,fees];
     assert.deepEqual(evmRegistrationRequest(...args),{[base?'checkBaseFees':'checkLfjLatest']:fees});
@@ -39,7 +40,7 @@ for(const chain of ['evm:8453','evm:43114']){
     assert(preview.text.includes('9007199254740997'));
     assert(preview.text.includes('0x'+'6'.repeat(40)));
     for(const persist of [true,false]){
-      const body=evmRegistrationRequestSigned(result,...args,transactionHash,signedTransaction,persist);
+      const body=await evmRegistrationRequestSigned(result,...args,transactionHash,signedTransaction,persist);
       const terms=body[base?'checkBaseSigned':'checkLfjSigned'];
       assert.equal(terms.persistBinding,persist);
       assert.equal(terms.bindingHash,preview.bindingHash);
@@ -51,14 +52,23 @@ for(const chain of ['evm:8453','evm:43114']){
       assert.throws(()=>evmRegistrationResult(verified,result,...args,transactionHash,!persist));
     }
   });
-  test(chain+' rejects foreign calls, noncanonical signatures and altered fee or identity observations',()=>{
+  test(chain+' rejects mismatched hashes before verification or registration',async()=>{
+    const {result,fees,quoteId,transactionHash,signedTransaction}=registrationFixture(chain);
+    const otherHash=hashes[base?'evm:43114':'evm:8453'];
+    const otherSignature=signedTransaction.slice(0,-2)+'23';
+    for(const persist of [false,true]){
+      await assert.rejects(evmRegistrationRequestSigned(result,chain,quoteId,fees,otherHash,signedTransaction,persist));
+      await assert.rejects(evmRegistrationRequestSigned(result,chain,quoteId,fees,transactionHash,otherSignature,persist));
+    }
+  });
+  test(chain+' rejects foreign calls, noncanonical signatures and altered fee or identity observations',async()=>{
     const {result,verified,fees,quoteId,transactionHash,signedTransaction:wire}=registrationFixture(chain);
     const args=[chain,quoteId,fees];
     for(const changed of [wire.slice(0,-2),wire+'00',wire.replace('0x02','0x03'),
         wire.replace('09050783','0a050783'),wire.replace('c080a0','c180a0'),
         wire.replace('c080a0','c002a0'),wire.replace('c080a011','c080a000'),wire.slice(0,-64)+'ff'.repeat(32)]){
       assert(changed!==wire);
-      assert.throws(()=>evmRegistrationRequestSigned(result,...args,transactionHash,changed,true));
+      await assert.rejects(evmRegistrationRequestSigned(result,...args,keccak256(changed),changed,true));
     }
     for(const change of [r=>r.quoteId='a'.repeat(64),r=>r.transaction.chain_key='evm:1',
         r=>r.callerApproval.requiredInput='1',r=>r.binding.max_input='2',r=>r.submitted=true,

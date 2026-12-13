@@ -10,6 +10,23 @@ import {pancakeWalletProvider} from './pancake-wallet-rpc.js';
 const {chromium}=createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE||'playwright');
 const frontend=fileURLToPath(new URL('../',import.meta.url));
 const origin='http://127.0.0.1:18479';
+// Only synthetic RLP values are used. Keep the wire out of logs and fixtures.
+async function manualCheck(page,prepared,register=false){
+  await page.evaluate(async unsigned=>{
+    const {keccak256}=await import('/src/keccak.js');
+    const payload=unsigned.slice(10)+'800101';
+    const wire='0x02f9'+(payload.length/2).toString(16).padStart(4,'0')+payload;
+    for(const [id,value] of [['preparedHash',keccak256(wire)],['preparedWire',wire]]){
+      const input=document.getElementById(id);
+      if(input.disabled) throw Error('manual input unavailable');
+      input.value=value;
+      input.dispatchEvent(new Event('input',{bubbles:true}));
+    }
+  },prepared.unsignedTransaction);
+  if(register) await page.check('#preparedRegister');
+  await page.check('#preparedTrust');
+  await page.click('#preparedCheck');
+}
 const cases=[];
 for(const mode of ['proof','header','refresh','context','discovery','code','rpc']){
   const name='pancake-'+mode+'.json';
@@ -20,7 +37,7 @@ for(const mode of ['proof','header','refresh','context','discovery','code','rpc'
 const browser=await chromium.launch({headless:true,channel:process.env.XONE_CHROME_CHANNEL||'chrome'});
 const errors=[],results=[];
 try{
-  for(const {chain,request,quote,prepared,evidence,mode,review,verified:verification} of cases){
+  for(const {chain,request,quote,prepared,evidence,mode,review,verified:verification,registered} of cases){
     const code=mode==='code'||mode==='rpc',discovery=mode==='discovery'||code,context=mode==='context'||discovery,header=mode!=='proof',refresh=mode==='refresh'||context;
     const page=await browser.newPage({viewport:{width:390,height:844},locale:'zh-CN'});
     page.setDefaultTimeout(8000);
@@ -32,6 +49,7 @@ try{
     const calls=[];
     const reviews=[],verifications=[];
     let reviewed=review && {...review,simulationReviewHash:'0'.repeat(64)};
+    let registration=registered;
     let response=plain;
     const reply=(route,value)=>route.fulfill({contentType:'application/json',
       body:JSON.stringify(value,(_,v)=>typeof v==='bigint'?JSON.rawJSON(v.toString()):v)});
@@ -47,12 +65,18 @@ try{
         if(review && req.method()==='POST' && name===target.replace('simulate-evm','review-evm') &&
             req.headers().authorization==='Bearer local-admin'){
           reviews.push(req.postDataJSON());
-          return reply(route,reviews.length===3?{...review,simulationReviewHash:'0'.repeat(64)}:reviewed);
+          return reply(route,reviews.length===3?{...review,simulationReviewHash:'0'.repeat(64)}:await reviewed);
         }
-        if(verification && req.method()==='POST' && name===target.replace('simulate-evm','verify-evm') &&
+        if(req.method()==='POST' && name===target.replace('simulate-evm','verify-evm') &&
             req.headers().authorization==='Bearer local-admin'){
-          const {transactionHash,simulationReviewHash,persistBinding}=req.postDataJSON();
+          const {transactionHash,simulationReviewHash,persistBinding,signedTransaction}=req.postDataJSON();
+          if(!signedTransaction) errors.push('missing synthetic transaction');
           verifications.push({simulationReviewHash,persistBinding});
+          if(persistBinding) return reply(route,{...registration,transactionHash,
+            tracking:{...registration.tracking,transactionHash}});
+          if(!context) return reply(route,{quoteId:quote.quoteId,preparationHash:prepared.preparationHash,
+            transactionHash,signer:prepared.transaction.from,signatureVerified:true,templateMatched:true,
+            submitted:false,productionReady:false});
           return reply(route,{...verification,transactionHash});
         }
         if(req.method()==='POST' && name===target && req.headers().authorization==='Bearer local-admin'){
@@ -99,6 +123,7 @@ try{
         await page.click('#preparedWalletConnect');
         await page.locator('#preparedWalletStatus').filter({hasText:request.caller}).waitFor();
         assert(await page.isDisabled('#preparedWalletTrust'));
+        assert(await page.isDisabled('#preparedTrust') && await page.isDisabled('#preparedCheck'));
       }
       const options=await choice.evaluate(s=>[...s.options].filter(o=>!o.disabled).map(o=>o.value));
       assert.deepEqual(options,discovery?['discovery']:
@@ -203,8 +228,51 @@ try{
       assert.equal(reviews.length,7);
       assert.equal(verifications.length,1);
       assert(await trust.isDisabled() && !await trust.isChecked());
+      assert(await page.isDisabled('#preparedTrust'));
+      response=evidence;
+      await simulate();
+      await status.filter({hasText:'本地EVM独立执行通过'}).waitFor();
+      const outcome=text=>page.locator('#preparedStatus').filter({hasText:text}).waitFor();
+      reviewed={...review,simulationReviewHash:'0'.repeat(64)};
+      await manualCheck(page,prepared);
+      await outcome('模拟复查未通过');
+      assert.equal(verifications.length,1);
+      reviewed=review;
+      await manualCheck(page,prepared);
+      await outcome('本次未登记');
+      assert.deepEqual(verifications[1],{...reviewBody,persistBinding:undefined});
+      for(const mutation of ['missing','wrong','valid']){
+        registration=structuredClone(registered);
+        const binding=registration.tracking.registration;
+        if(mutation==='missing') delete binding.simulationReviewHash;
+        if(mutation==='wrong') binding.simulationReviewHash='0'.repeat(64);
+        await manualCheck(page,prepared,true);
+        await outcome(mutation==='valid'?'已登记，可读取跟踪首页复查':'核签或登记结果未确认');
+      }
+      assert.deepEqual(verifications.slice(2),Array(3).fill({...reviewBody,persistBinding:true}));
+      // Hold review open. Even an identical simulation invalidates consent.
+      for(const expire of [false,true]){
+        let release;
+        reviewed=new Promise(resolve=>{release=resolve;});
+        const started=page.waitForRequest(origin+target.replace('simulate-evm','review-evm'));
+        await manualCheck(page,prepared);
+        await started;
+        if(expire) await page.clock.setFixedTime(new Date(quote.validity.expiresAtMs));
+        else await simulate();
+        release(review);
+        if(expire) await page.locator('#preparedVerify').waitFor({state:'hidden'});
+        else await status.filter({hasText:'本地EVM独立执行通过'}).waitFor();
+        assert(!await page.isChecked('#preparedTrust') && await page.isDisabled('#preparedCheck'));
+        assert.equal(verifications.length,5);
+      }
+      assert.deepEqual(reviews,Array(14).fill(reviewBody));
     }
     if(!context){
+      await page.click('#preparedVerify summary');
+      await manualCheck(page,prepared);
+      await page.locator('#preparedStatus').filter({hasText:'本次未登记'}).waitFor();
+      assert.deepEqual(reviews,[]);
+      assert.deepEqual(verifications,[{simulationReviewHash:undefined,persistBinding:undefined}]);
       await choice.selectOption('local');
       assert.match(await status.textContent(),/模拟模式已变化/);
       await choice.selectOption('refresh');
@@ -212,7 +280,7 @@ try{
     await page.fill('#evmGasLimit','499999');
     assert(await choice.isHidden());
     assert.equal(await choice.inputValue(),'local');
-    results.push({kind:quote.kind,forward:request.sellToken===chain.pools[0].token0,header,refresh,context,discovery,code,fileless:mode==='rpc',requests:calls.length,reviews:reviews.length});
+    results.push({kind:quote.kind,forward:request.sellToken===chain.pools[0].token0,header,refresh,context,discovery,code,fileless:mode==='rpc',requests:calls.length,reviews:reviews.length,verifications:verifications.length});
     await page.close();
   }
   assert.deepEqual(errors,[]);

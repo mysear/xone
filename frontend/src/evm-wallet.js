@@ -1,5 +1,5 @@
 import {evmRegistrationPreview,evmRegistrationRequestSigned,evmPreparationMatches,
-  evmPreparationPools,evmPreparedEvidenceMatches,preparedSignatureRequest} from './model.js?v=pancake-review-binding';
+  evmPreparationPools,evmPreparedEvidenceMatches,preparedReviewMatches,preparedSignatureRequest} from './model.js?v=pancake-manual-review';
 import {keccak256} from './keccak.js';
 
 async function request(provider,method,params=[]){
@@ -301,8 +301,7 @@ export async function signPancakeTransaction(provider,build,current,reviewSimula
     const {simulationReviewHash}=simulation.evidence;
     const response=await reviewSimulation({simulationReviewHash});
     checkCurrent();
-    verify(response?.quoteId===quote.quoteId && response.apiPreparationHash===prepared.preparationHash &&
-      response.simulationReviewHash===simulationReviewHash && response.productionReady===false && response.submitted===false);
+    verify(preparedReviewMatches(prepared,simulationReviewHash,response));
   }
   // Signing can take longer than state reads. Bound both by the calldata
   // deadline and never move from a timed-out preflight to a wallet prompt.
@@ -392,7 +391,8 @@ export async function signEvmTransaction(provider,build,current){
   const signed=signedResult(response);
   // Reuse the registration checks for all nine type-2 fields and canonical
   // signature encoding. Router still recovers the signer before registration.
-  evmRegistrationRequestSigned(result,chainKey,quoteId,fees,signed.transactionHash,signed.signedTransaction,false);
+  await evmRegistrationRequestSigned(result,chainKey,quoteId,fees,signed.transactionHash,signed.signedTransaction,false);
+  checkCurrent();
   await checkWallet();
   checkCurrent();
   return {...signed,...block};
