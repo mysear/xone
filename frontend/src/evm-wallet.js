@@ -1,5 +1,5 @@
-import {evmRegistrationPreview,evmRegistrationRequestSigned,evmPreparationMatches,
-  evmPreparationPools,evmPreparedEvidenceMatches,preparedReviewMatches,preparedSignatureRequest} from './model.js?v=pancake-manual-review';
+import {evmRegistrationPreview,evmRegistrationRequestSigned,evmPreparationMatches,v3BuildMatches,
+  evmPreparationPools,evmPreparedEvidenceMatches,preparedReviewMatches,preparedSignatureRequest} from './model.js?v=v3-local-template';
 import {keccak256} from './keccak.js';
 
 async function request(provider,method,params=[]){
@@ -167,6 +167,101 @@ function signedResult(response){
 function tokenQuantity(value){
   verify(typeof value==='string' && /^0x[0-9a-f]{64}$/i.test(value));
   return BigInt(value);
+}
+
+// SwapRouter returns one uint256 per swap. Comparing the canonical bytes[]
+// encoding also rejects aliases, gaps and trailing data in multicall results.
+function v3ReturnData(template){
+  const word=value=>BigInt(value).toString(16).padStart(64,'0');
+  const amounts=template.legs.map(leg=>template.quoteKind==='EXACT_OUT'?leg.quoted_input:leg.quoted_output);
+  if(amounts.length===1) return '0x'+word(amounts[0]);
+  const offsets=amounts.map((_,i)=>32*amounts.length+64*i);
+  return '0x'+[32,amounts.length,...offsets,...amounts.flatMap(amount=>[32,amount])].map(word).join('');
+}
+
+async function v3Preflight(provider,template,quote,chain,checkCurrent,expiresAtMs){
+  const {transaction:{from,to,data},transactionContext:ctx,executor,costs}=template;
+  verify(await v3BuildMatches(template,quote,from,chain));
+  checkCurrent();
+  const snapshot=quote.snapshotRef.block,proof=costs.arbitrumFeeEstimate?.anchor;
+  const isHash=h=>typeof h==='string' && /^0x[0-9a-f]{64}$/.test(h) && BigInt(h)!==0n;
+  verify(snapshot.chain_key===quote.chainKey && Number.isSafeInteger(snapshot.number_or_slot) &&
+    snapshot.number_or_slot>0 && Number.isSafeInteger(snapshot.timestamp_ms) && snapshot.timestamp_ms>0 &&
+    isHash(snapshot.hash) && isHash(snapshot.parent_hash) && snapshot.hash!==snapshot.parent_hash);
+  const height=BigInt(snapshot.number_or_slot);
+  const block=tag=>request(provider,'eth_getBlockByNumber',[tag,false]);
+  const references=()=>Promise.all([
+    request(provider,'eth_chainId'),block('0x0'),block(quantity(height))
+  ]);
+  const [[id,origin,anchor],head]=await Promise.all([references(),block('latest')]);
+  checkCurrent();
+  verify(rpcInteger(id)===BigInt(ctx.chain_id) && rpcInteger(origin?.number)===0n && isHash(origin.hash) &&
+    rpcInteger(anchor?.number)===height && anchor.hash===snapshot.hash && anchor.hash!==origin.hash &&
+    anchor.parentHash===snapshot.parent_hash && rpcInteger(anchor.timestamp)*1000n===BigInt(snapshot.timestamp_ms) &&
+    isHash(anchor.stateRoot) && (!proof || (origin.hash===proof.genesis_hash && anchor.stateRoot===proof.state_root &&
+      rpcInteger(anchor.baseFeePerGas,256)===BigInt(proof.base_fee_per_gas))));
+  const number=rpcInteger(head?.number),time=rpcInteger(head.timestamp);
+  const fields=['number','hash','parentHash','timestamp','stateRoot','baseFeePerGas'];
+  verify([head.hash,head.parentHash,head.stateRoot].every(isHash) && head.hash!==head.parentHash &&
+    head.hash!==origin.hash && number>=height && (number===height)===(head.hash===anchor.hash) &&
+    (number!==height || fields.every(k=>head[k]===anchor[k])) &&
+    (number!==height+1n || head.parentHash===anchor.hash) && time>=rpcInteger(anchor.timestamp) &&
+    time*1000n<BigInt(expiresAtMs) && (quote.validity.maxBlock==null || number<=BigInt(quote.validity.maxBlock)) &&
+    rpcInteger(head.baseFeePerGas,256)<=BigInt(ctx.gas_price) && rpcInteger(head.gasLimit)>=BigInt(ctx.gas_limit));
+
+  const tx={from,to,data,value:'0x0',gas:quantity(ctx.gas_limit),nonce:quantity(ctx.nonce),chainId:quantity(ctx.chain_id)};
+  if(ctx.max_priority_fee_per_gas===undefined) tx.gasPrice=quantity(ctx.gas_price);
+  else Object.assign(tx,{type:'0x2',maxFeePerGas:quantity(ctx.gas_price),
+    maxPriorityFeePerGas:quantity(ctx.max_priority_fee_per_gas)});
+  const pinned=pinnedReader(provider,head.hash);
+  const pending=()=>request(provider,'eth_getTransactionCount',[from,'pending']);
+  const readToken=data=>pinned('eth_call',{from,to:quote.executionBinding.sellToken,data});
+  const word=address=>address.slice(2).padStart(64,'0');
+  const pins=[[to,executor.code_sha256],[executor.factory,executor.factory_code_sha256],
+    ...Object.entries(template.codeDependencies)];
+  const [nonce,next,balance,code,funds,allowance,output]=await Promise.all([
+    pinned('eth_getTransactionCount',from),pending(),pinned('eth_getBalance',from),pinned('eth_getCode',from),
+    readToken('0x70a08231'+word(from)),readToken('0xdd62ed3e'+word(from)+word(to)),pinned('eth_call',tx),
+    ...pins.map(async([address,digest])=>verify(await runtimeDigest(await pinned('eth_getCode',address))===digest))
+  ]);
+  checkCurrent();
+  const limit=BigInt(template.approvalForMaximumInput.requiredInput),expected=v3ReturnData(template);
+  const reserve=BigInt(ctx.gas_limit)*BigInt(ctx.gas_price)+BigInt(costs.l1DataNative??0);
+  verify(code==='0x' && rpcInteger(nonce)===BigInt(ctx.nonce) && rpcInteger(next)===BigInt(ctx.nonce) &&
+    rpcInteger(balance,256)>=reserve && tokenQuantity(funds)>=limit && tokenQuantity(allowance)>=limit &&
+    typeof output==='string' && output.length===expected.length && output.toLowerCase()===expected);
+  const [[network,genesis,reference],canonical,last]=await Promise.all([references(),block(quantity(number)),pending()]);
+  checkCurrent();
+  verify(network===id && genesis?.number===origin.number && genesis.hash===origin.hash &&
+    fields.every(k=>reference?.[k]===anchor[k]) && [...fields,'gasLimit'].every(k=>canonical?.[k]===head[k]) &&
+    rpcInteger(last)===BigInt(ctx.nonce));
+  return {number:String(number),hash:head.hash};
+}
+
+// Read-only EIP-1193 check. Never request accounts or promote the downloaded
+// template to a signed, ready or independently settled transaction.
+export async function verifyV3WalletTemplate(provider,template,quote,chain,current){
+  const expiresAtMs=Math.floor(quote.validity.expiresAtMs/1000)*1000;
+  let timer,closed=false;
+  function checkCurrent(){
+    if(closed || current()!==true || !Number.isSafeInteger(expiresAtMs) || Date.now()>=expiresAtMs)
+      throw new Error('交易已变化或过期，请重新复查。');
+  }
+  checkCurrent();
+  const snapshot=structuredClone([template,quote,chain]);
+  try{
+    const result=await Promise.race([
+      v3Preflight(provider,...snapshot,checkCurrent,expiresAtMs),
+      new Promise((_,reject)=>{
+        timer=setTimeout(()=>reject(new Error('钱包节点复查超时，请重新取价。')),Math.min(10000,expiresAtMs-Date.now()));
+      })
+    ]);
+    checkCurrent();
+    return result;
+  }finally{
+    closed=true;
+    clearTimeout(timer);
+  }
 }
 
 // The LM hook and factory mappings can change without changing bytecode.

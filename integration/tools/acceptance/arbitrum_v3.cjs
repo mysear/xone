@@ -355,7 +355,7 @@ async function checkComparisonView(q,req,comparison) {
   return {...comparison,frontendMutationsRejected:Object.keys(mutations)};
 }
 
-async function verifyBuild(setup,ready,record,sim,winner) {
+async function verifyBuild(provider,setup,ready,record,sim,winner) {
   const {v3BuildAvailable,v3BuildMatches}=await import('../../../frontend/src/model.js');
   const {hash}=await import('../../../frontend/test/build-fixture.js');
   const {q,req,post,exactOut,prefix}=record;
@@ -449,7 +449,11 @@ async function verifyBuild(setup,ready,record,sim,winner) {
     if(name!=='buildHash') changed.buildHash=hash(changed);
     assert.equal(await v3BuildMatches(changed,q,from,view),false,name);
   }
-  return {prefix,buildHash,conflicts,mutationsRejected:Object.keys(mutations),callerMismatchRejected:true};
+  const {reviewV3InVm}=await import('../../../frontend/test/v3-wallet-vm.mjs');
+  const wallet=await reviewV3InVm(provider,build,q,view);
+  const returns=build.legs.map(leg=>abi.encode(['uint256'],[exactOut?leg.quoted_input:leg.quoted_output]));
+  assert.equal(wallet.output,returns.length===1?returns[0]:abi.encode(['bytes[]'],[returns]));
+  return {prefix,buildHash,conflicts,mutationsRejected:Object.keys(mutations),callerMismatchRejected:true,wallet};
 }
 
 async function replay(provider,setup,scenario,ready,record) {
@@ -560,7 +564,7 @@ async function replay(provider,setup,scenario,ready,record) {
   const comparison=checkOrderedComparison(q,req,candidates,ranking?.scores);
   const orderedComparison=await checkComparisonView(q,req,comparison);
   return {scenario:contention??scenario.name,mode,direction,verifiedQuoteError,verifiedSimulationError,frontendFeesMatched:true,
-    orderedComparison,build:checkBuild?await verifyBuild(setup,ready,record,sim,winner):undefined,
+    orderedComparison,build:checkBuild?await verifyBuild(provider,setup,ready,record,sim,winner):undefined,
     ...(contention?{requestHash:q.requestHash,quoteId:q.quoteId,priced,startedAtMs,
       expiresAtMs:q.validity.expiresAtMs,unavailableReasons:cost.unavailableReasons}:{}),
     input:q.consumedIn,output:q.grossBuyAmount,feeAtoms:q.feeAdjustedAmount.feeAtoms,budgetText,

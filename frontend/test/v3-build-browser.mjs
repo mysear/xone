@@ -16,6 +16,110 @@ const load=file=>readFile(path.join(dir,file),'utf8');
 const options=await load('quote-options.json');
 const {rows}=JSON.parse(await load('report.json'));
 assert.equal(rows.length,4);
+const {fixture}=JSON.parse(await load('bundle.json'));
+const {utils}=createRequire(import.meta.url)('../../integration/.runtime/stable-reference/node_modules/ethers');
+const quantity=n=>'0x'+BigInt(n).toString(16);
+const word=n=>utils.defaultAbiCoder.encode(['uint256'],[n]);
+const output=values=>values.length===1?word(values[0]):utils.defaultAbiCoder.encode(['bytes[]'],[values.map(word)]);
+
+// Use the original runtime bytes and independent ABI encoding. Block headers,
+// account reads and the EIP-1898 wallet transport are controlled test data.
+async function walletChecks(page,b){
+  const button='#independentButton',status='#v3WalletStatus';
+  assert.match(await page.textContent(button),/钱包节点只读复核/);
+  await page.click(button);
+  await page.waitForFunction(()=>document.querySelector('#v3WalletStatus').textContent.includes('未检测到钱包节点'));
+  const {execution_environment:e,state_anchor:a,accounts}=fixture;
+  const {transaction:t,transactionContext:c,approvalForMaximumInput:p}=b;
+  const header=(h,baseFee)=>({number:quantity(h.block_number),hash:h.block_hash,
+    parentHash:h.parent_hash,timestamp:quantity(h.timestamp),baseFeePerGas:quantity(baseFee),
+    stateRoot:h.state_root??'0x'+'a'.repeat(64),gasLimit:quantity(e.gas_limit)});
+  const tx={from:t.from,to:t.to,data:t.data,value:quantity(t.value),gas:quantity(c.gas_limit),
+    gasPrice:quantity(c.gas_price),nonce:quantity(c.nonce),chainId:quantity(c.chain_id)};
+  const amounts=b.legs.map(l=>BigInt(b.quoteKind==='EXACT_IN'?l.quoted_output:l.quoted_input));
+  const changed=amounts.slice();
+  changed[0]++;
+  if(changed.length>1)changed[1]--; // Same total must not hide a per-leg mismatch.
+  const data={
+    genesis:{number:'0x0',hash:a.genesis_hash},anchor:header(a,a.base_fee_per_gas),head:header(e,e.base_fee),
+    code:Object.fromEntries(accounts.map(account=>[account.address,account.code])),
+    tx,token:p.token,owner:t.from,router:t.to,
+    balanceOf:'0x70a08231'+word(t.from).slice(2),
+    allowance:'0xdd62ed3e'+word(t.from).slice(2)+word(t.to).slice(2),
+    enough:word(p.requiredInput),short:word(BigInt(p.requiredInput)-1n),
+    native:quantity(BigInt(c.gas_limit)*BigInt(c.gas_price)+BigInt(b.costs.l1DataNative)),
+    expired:quantity(Math.ceil(b.expiresAtMs/1000)),ok:output(amounts),wrong:output(changed)
+  };
+  await page.evaluate(d=>{
+    const log=window.walletLog={bad:[],calls:[],pins:[],controls:[],codes:[],blocks:[]};
+    const fail=method=>{log.bad.push(method);throw new Error('Unexpected wallet request');};
+    window.ethereum={request:async({method,params=[]})=>{
+      const fault=window.walletFault;
+      const [arg,pin]=params;
+      if(method==='eth_chainId')return fault==='chain'?'0x1':d.tx.chainId;
+      if(method==='eth_getBlockByNumber'){
+        log.blocks.push(arg);
+        if(pin!==false)return fail(method);
+        if(arg==='0x0')return d.genesis;
+        if(arg===d.anchor.number)return fault==='anchor'?{...d.anchor,hash:d.genesis.hash}:d.anchor;
+        if(arg===d.head.number && fault==='reorg')return {...d.head,hash:d.genesis.hash};
+        if(arg==='latest'||arg===d.head.number)return fault==='expired'?{...d.head,timestamp:d.expired}:d.head;
+        return fail(method);
+      }
+      if(!['eth_getCode','eth_getBalance','eth_getTransactionCount','eth_call'].includes(method))return fail(method);
+      if(method==='eth_getTransactionCount'&&pin==='pending'&&arg===d.owner)
+        return fault==='pending'?'0x0':d.tx.nonce;
+      if(pin?.requireCanonical!==true)return fail(method);
+      if(pin.blockHash!==d.head.hash){
+        log.controls.push(method);
+        if(fault==='ignore-'+method)return '0x0';
+        throw Object.assign(new Error('unknown block'),{code:-32001});
+      }
+      log.pins.push(method);
+      if(method==='eth_getCode'){
+        log.codes.push(arg);
+        if(!Object.hasOwn(d.code,arg))return fail(method);
+        return fault==='code'&&arg===d.router?'0x00':d.code[arg];
+      }
+      if(method==='eth_getBalance'&&arg===d.owner)return fault==='native'?'0x0':d.native;
+      if(method==='eth_getTransactionCount'&&arg===d.owner)return fault==='nonce'?'0x0':d.tx.nonce;
+      if(method==='eth_call'&&arg.from===d.owner){
+        if(arg.to===d.token&&arg.data===d.allowance)return fault==='allowance'?d.short:d.enough;
+        if(arg.to===d.token&&arg.data===d.balanceOf)return fault==='balance'?d.short:d.enough;
+        if(arg.to===d.router&&arg.data===d.tx.data){
+          log.calls.push(arg);
+          if(fault==='wrong')return d.wrong;
+          if(fault==='trailing')return d.ok+'00';
+          return d.ok;
+        }
+      }
+      return fail(method);
+    }};
+  },data);
+  const run=async fault=>{
+    await page.evaluate(value=>{window.walletFault=value;},fault);
+    await page.click(button);
+    await page.waitForFunction(()=>!document.querySelector('#independentButton').disabled);
+    const text=await page.textContent(status);
+    assert.match(text,fault?/钱包节点只读复核失败/:/钱包节点只读复核通过/,(fault||'valid')+' '+text);
+    assert(await page.isEnabled('#downloadButton'));
+    return text;
+  };
+  const text=await run(null);
+  assert(text.includes(String(e.block_number))&&text.includes(e.block_hash));
+  const log=await page.evaluate(()=>window.walletLog);
+  assert.deepEqual(log.calls,[tx]);
+  for(const addr of [t.from,t.to,b.executor.factory,...Object.keys(b.codeDependencies)])assert(log.codes.includes(addr));
+  for(const tag of ['0x0',data.anchor.number,'latest',data.head.number])assert(log.blocks.includes(tag));
+  const methods=['eth_getBalance','eth_getCode','eth_getTransactionCount','eth_call'];
+  for(const method of methods)assert(log.pins.includes(method)&&log.controls.includes(method));
+  const faults=['chain','anchor','expired','reorg','pending','nonce','code','native','allowance','balance',
+    'wrong','trailing',...methods.map(method=>'ignore-'+method)];
+  for(const fault of faults)await run(fault);
+  assert.deepEqual(await page.evaluate(()=>window.walletLog.bad),[]);
+  return {head:data.head.hash,readOnly:true,rejected:faults};
+}
+
 const results=[];
 const browser=await chromium.launch({channel:process.env.XONE_CHROME_CHANNEL||'chrome'});
 try{
@@ -40,7 +144,7 @@ try{
       const json=body=>route.fulfill({contentType:'application/json',body});
       if(url.origin===origin && req.method()==='GET'){
         if(name==='/favicon.ico')return route.fulfill({status:204});
-        if(['/', '/src/app.js','/src/model.js','/src/wallet.js','/src/keccak.js','/src/styles.css'].includes(name))
+        if(['/', '/src/app.js','/src/model.js','/src/wallet.js','/src/evm-wallet.js','/src/keccak.js','/src/styles.css'].includes(name))
           return route.fulfill({path:path.join(frontend,name==='/'?'index.html':name)});
         if(name==='/v1/quote-options')return json(metadata);
       }
@@ -80,6 +184,7 @@ try{
     const status=await prepare();
     assert.match(status,/V3 本地模拟通过/);
     assert.match(status,/未签名、未广播/);
+    const wallet=await walletChecks(page,template);
     const downloaded=page.waitForEvent('download');
     await page.click('#downloadButton');
     const file=await downloaded;
@@ -118,7 +223,7 @@ try{
     assert(await page.isEnabled('#prepareButton'));
     assert.equal(requests.length,5);
     assert.deepEqual(unexpected,[]);
-    results.push({prefix,buildHash,downloadMatched:true,invalidated:true,revocationAborted:true});
+    results.push({prefix,buildHash,downloadMatched:true,invalidated:true,revocationAborted:true,wallet});
     await page.close();
   }
   const report={passed:true,intercepted:true,results};

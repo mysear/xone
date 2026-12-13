@@ -63,6 +63,9 @@ function resetPreparation(message='') {
   resetWalletSigning();
   $('downloadButton').disabled=true;
   $('independentButton').disabled=true;
+  $('independentButton').textContent='独立本地模拟';
+  $('v3WalletReview').hidden=true;
+  $('v3WalletStatus').textContent='';
   $('pancakeProofOption').hidden=true;
   $('pancakeSourceMode').value='local';
   $('preparation').textContent=message;
@@ -587,7 +590,9 @@ async function prepareTrade(reviewFees=false){
       $('downloadButton').textContent='下载交易模板';
       $('downloadButton').disabled=false;
       if (localV3) {
-        $('independentButton').disabled=true;
+        $('v3WalletReview').hidden=false;
+        $('independentButton').textContent='发送交易到钱包节点只读复核';
+        $('independentButton').disabled=false;
         const {transaction,approvalForMaximumInput,routeLimits,fees,costs}=template;
         const limits=routeLimits.map((leg,i)=>`路线 ${i+1} 最高扣款 ${leg.maxInput}、最低到账 ${leg.minOutput}`).join(' · ');
         const posting=costs.l1DataNative==null?'':` · L1 数据费估计 ${costs.l1DataNative} wei`;
@@ -951,10 +956,59 @@ $('pancakeSourceMode').addEventListener('change',()=>{
   $('independentButton').disabled=false;
   $('preparation').textContent='模拟模式已变化，请重新运行独立本地模拟。';
 });
+// A wallet read is optional. It never grants signing rights or changes the
+// local template, including when the provider rejects the pinned call.
+async function reviewV3Template(q,template){
+  const button=$('independentButton'),status=$('v3WalletStatus');
+  if(button.disabled || $('v3WalletReview').hidden) return;
+  if(templateExpired(q)) return invalidateExecution('交易模板已过期，请重新检查');
+  const controller=new AbortController();
+  state.independentAbort?.abort();
+  state.independentAbort=controller;
+  const current=()=>!controller.signal.aborted && state.quote===q && state.transactionTemplate===template;
+  let provider,changed=false;
+  const onChange=()=>{changed=true;};
+  const checkCurrent=()=>current() && !changed && window.ethereum===provider && !templateExpired(q) &&
+    templateValidator(q)===v3BuildMatches && q.quoteViewId===chain()?.viewId &&
+    template.transaction.from===$('caller').value.trim().toLowerCase();
+  button.disabled=true;
+  status.textContent='正在向钱包节点只读复核交易…';
+  try{
+    provider=window.ethereum;
+    if(!window.isSecureContext || typeof provider?.request!=='function'){
+      status.textContent='未检测到钱包节点，请在安全连接下使用浏览器钱包。';
+      return;
+    }
+    validateQuoteView(q);
+    if(provider.on && provider.removeListener){
+      for(const event of walletEvents) provider.on(event,onChange);
+    }
+    const {verifyV3WalletTemplate}=await import('./evm-wallet.js?v=v3-wallet-review');
+    if(!checkCurrent()) throw new Error('交易条件已变化');
+    const block=await verifyV3WalletTemplate(provider,template,q,chain(),checkCurrent);
+    if(!checkCurrent()) throw new Error('交易条件已变化');
+    validateQuoteView(q);
+    status.textContent=`钱包节点只读复核通过 · 区块 ${block.number} · ${block.hash} · 仅适用于该区块，未签名、未广播，完整链费仍需核实。`;
+  }catch{
+    if(current()) status.textContent='钱包节点只读复核失败，请检查网络、节点支持、交易限额和资金条件。下载文件仅为本地模板。';
+  }finally{
+    if(provider?.on && provider.removeListener){
+      for(const event of walletEvents){
+        try{provider.removeListener(event,onChange);}
+        catch{ /* An obsolete listener can only invalidate its own read. */ }
+      }
+    }
+    if(current()){
+      if(templateExpired(q)) invalidateExecution('交易模板已过期，请重新检查');
+      else button.disabled=false;
+    }
+  }
+}
 $('independentButton').addEventListener('click',async()=>{
   if (coolingDown()) return;
   const q=state.quote,p=state.preparation,template=state.transactionTemplate;
   const seq=state.quoteSeq,preparationSeq=state.prepareSeq;
+  if(q && template && !$('v3WalletReview').hidden) return reviewV3Template(q,template);
   if(!q||(!template&&!p?.ready)||(template&&!tridentBuildAvailable(q,chain())))return;
   const sourceMode=()=>$('pancakeProofOption').hidden?'local':$('pancakeSourceMode').value;
   const mode=sourceMode();
@@ -1161,7 +1215,7 @@ state.timer=setInterval(()=>{
     if ($('autoRefresh').checked&&!document.hidden) loadOptions(true);
   }
   if (state.quote && (now>=state.quote.validity.expiresAtMs ||
-      (!$('preparedVerify').hidden && templateExpired(state.quote)))) invalidateExecution('交易报价已过期，请重新检查');
+      ((!$('preparedVerify').hidden || state.transactionTemplate) && templateExpired(state.quote)))) invalidateExecution('交易报价已过期，请重新检查');
 },1000);
 function resetWalletSigning(){
   walletState.signed=null;$('confirmSubmission').checked=false;$('confirmSubmission').disabled=true;$('walletSign').disabled=true;$('walletSubmit').disabled=true;
