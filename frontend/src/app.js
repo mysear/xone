@@ -1,4 +1,4 @@
-import {createWalletRegistry,connectWallet,signPreparedTransaction} from './wallet.js';
+import {createWalletRegistry,connectWallet,signPreparedTransaction,walletConnectionMatches} from './wallet.js';
 import {pancakeTrackedPageMatches, pancakeReceiptRequest, pancakeReceiptText, pancakeRegistration, pancakeRegisteredPoolsMatch, evmRegistrationRecord, observationMatches, evmRegistrationFees, evmRegistrationRequest, evmRegistrationPreview, evmRegistrationRequestSigned, evmRegistrationResult, evmTrackedPageMatches, evmReceiptText, evmReceiptStates, receiptStates as states, trackedPageMatches, receiptUpdateMatches, solanaReceiptSource, executionBindingMatches, executionBindingRows, headPolicy, encodeQuoteRequest, parseQuoteResponse, quoteFreshnessMatches, quoteFreshnessRows, quoteRequest, quoteStateMessage, quoteBudgetText, retryAfterSeconds, quoteVerificationMatches, quoteFeesMatch, quoteFeeRows, sharedSingleRouteRows, orderedSingleRouteRows, solanaSingleRouteRows, quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, v3BuildAvailable, v3BuildMatches,isOpV3Chain,v3SignedFeesMatch, tridentBuildAvailable, tridentBuildMatches, singleBuildAvailable, singleBuildMatches, encodeTransactionTemplate, estimateCandidatePools, poolQuoteModes, poolCombinationText, poolSnapshotPath, poolSnapshotMatches, snapshotView, snapshotHistoryGaps, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, solanaPreparationMatches, solanaPriorityText, solanaAtomicPreparationAvailable, solanaAtomicPreparationMatches, solanaAtomicSimulationAvailable, preparedReviewMatches, preparedSignatureRequest, preparedSignatureMatches, directV2PreparationPool, directV2PreparationMatches, evmPreparationPools, evmPreparationMatches, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, router02FailureText, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=v3-chain-scope';
 const $ = id => document.getElementById(id);
 const params = new URLSearchParams(location.search);
@@ -2073,6 +2073,10 @@ $('downloadButton').addEventListener('click',async()=>{
   a.href=url;a.download=`xone-${template?'template':'unsigned'}-${q.quoteId}.json`;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
 });
 $('chainKey').addEventListener('change',()=>{
+  if(walletState.connection || walletState.connecting){
+    disconnectWallet();
+    $('walletStatus').textContent='网络已改变，请重新连接钱包。';
+  }
   $('v3LocalTemplate').checked=false;
   $('directV2Choice').checked=false;
   clearQuoteAmounts(true, true);
@@ -2164,10 +2168,12 @@ state.timer=setInterval(()=>{
     nextPoll=now+10000;
     if ($('autoRefresh').checked&&!document.hidden) loadOptions(true);
   }
+  if(walletState.signed) refreshWalletActions();
   if (state.quote && (now>=state.quote.validity.expiresAtMs ||
       ((!$('preparedVerify').hidden || !$('router02WalletReview').hidden || state.transactionTemplate || state.directV2) && templateExpired(state.quote)))) invalidateExecution('交易报价已过期，请重新检查');
 },1000);
 function resetWalletSigning(){
+  if(walletState.signed) $('walletStatus').textContent='本次签名已从页面清除。';
   walletState.signed=null;$('confirmSubmission').checked=false;$('confirmSubmission').disabled=true;$('walletSign').disabled=true;$('walletSubmit').disabled=true;
 }
 function submissionAvailable(){
@@ -2175,46 +2181,106 @@ function submissionAvailable(){
   return edges.length>0 && edges.every(edge=>(chain()?.pools||[]).some(pool=>
     pool.poolId===edge.pool_id && pool.protocol===edge.protocol && pool.execution?.walletSubmission===true));
 }
+function selectedWallet(){
+  return walletState.wallets[$('walletSelect').selectedIndex];
+}
+function walletSigningReady(){
+  const {quote:q,preparation:p,independent:e}=state,connection=walletState.connection;
+  const caller=$('caller').value.trim();
+  return Boolean(connection && connection.wallet===selectedWallet() && q?.chainKey.startsWith('solana:') &&
+    connectionRevision.key===connectionKey() && q.chainKey===$('chainKey').value && q.quoteViewId===chain()?.viewId &&
+    q.executionBinding?.caller===caller && walletConnectionMatches(connection,q.chainKey,caller) &&
+    p?.ready===true && e?.success===true && p.quoteId===q.quoteId && e.quoteId===q.quoteId &&
+    e.preparationHash===p.preparationHash && e.planHash===q.planHash && e.quoteViewId===q.quoteViewId &&
+    Date.now()<q.validity.expiresAtMs && submissionAvailable());
+}
 function refreshWalletActions(){
-  const connected=walletState.connection,q=state.quote,p=state.preparation;
-  const valid=Boolean(q&&p?.ready&&state.independent?.success&&Date.now()<q.validity.expiresAtMs&&connected?.account.address===$('caller').value.trim()&&submissionAvailable());
-  $('walletSign').disabled=!valid||walletState.signing||walletState.submitting;const signed=valid&&walletState.signed?.preparationHash===p?.preparationHash;
-  $('confirmSubmission').disabled=!signed;$('walletSubmit').disabled=!signed||!$('confirmSubmission').checked||walletState.submitting;
+  const valid=walletSigningReady(),signed=walletState.signed;
+  if(signed && (!valid || !signed.isCurrent())) resetWalletSigning();
+  $('walletSign').disabled=!valid||walletState.signing||walletState.submitting;
+  $('confirmSubmission').disabled=!walletState.signed||walletState.signing||walletState.submitting;
+  $('walletSubmit').disabled=$('confirmSubmission').disabled||!$('confirmSubmission').checked;
+}
+let walletConnectSeq=0;
+function disconnectWallet(){
+  ++walletConnectSeq;
+  walletState.connecting=false;
+  const unsubscribe=walletState.unsubscribe;
+  walletState.connection=null;
+  walletState.unsubscribe=null;
+  resetWalletSigning();
+  unsubscribe?.();
 }
 function renderWallets(wallets){
-  walletState.wallets=wallets;const wanted=$('walletSelect').value;
+  const wanted=selectedWallet();
+  walletState.wallets=wallets;
   $('walletSelect').replaceChildren(...(wallets.length?wallets.map((wallet,i)=>new Option(String(wallet.name||'Wallet').slice(0,128),String(i))):[new Option('未发现钱包','')]));
-  if(wallets.some((_,i)=>String(i)===wanted))$('walletSelect').value=wanted;$('walletConnect').disabled=!wallets.length;
+  if(wallets.includes(wanted)) $('walletSelect').selectedIndex=wallets.indexOf(wanted);
+  else if(wanted){
+    disconnectWallet();
+    $('walletStatus').textContent='钱包已断开，请重新连接';
+  }
+  $('walletConnect').disabled=!wallets.length;
 }
 createWalletRegistry(window,renderWallets);
-$('walletSelect').addEventListener('change',()=>{walletState.unsubscribe?.();walletState.connection=null;resetWalletSigning();$('walletStatus').textContent='钱包已改变，请重新连接';});
+$('walletSelect').addEventListener('change',()=>{disconnectWallet();$('walletStatus').textContent='钱包已改变，请重新连接';});
 $('walletConnect').addEventListener('click',async()=>{
+  disconnectWallet();
+  const seq=walletConnectSeq,wallet=selectedWallet(),key=$('chainKey').value;
+  const current=()=>walletConnectSeq===seq && selectedWallet()===wallet && $('chainKey').value===key;
+  walletState.connecting=true;
+  $('walletStatus').textContent='正在连接钱包…';
   try{
-    const wallet=walletState.wallets[Number($('walletSelect').value)];if(!wallet)throw new Error('未发现可用钱包');
-    const connection=await connectWallet(wallet,$('chainKey').value);walletState.unsubscribe?.();walletState.connection=connection;resetWalletSigning();
+    const connection=await connectWallet(wallet,key);
+    if(!current())return;
+    walletState.connection=connection;
     const changed=$('caller').value.trim()!==connection.account.address;$('caller').value=connection.account.address;if(changed)invalidateExecution('钱包调用方已改变，请重新检查');
-    walletState.unsubscribe=wallet.features['standard:events']?.on('change',()=>{walletState.connection=null;invalidateExecution('钱包账户或链已改变，请重新连接并检查');$('walletStatus').textContent='钱包状态已改变';});
+    walletState.unsubscribe=wallet.features['standard:events']?.on('change',()=>{
+      if(walletState.connection!==connection)return;
+      disconnectWallet();
+      invalidateExecution('钱包账户或链已改变，请重新连接并检查');
+      $('walletStatus').textContent='钱包状态已改变';
+    });
     $('walletStatus').textContent=`已连接 ${wallet.name} · ${connection.account.address} · ${connection.chain}`;refreshWalletActions();
-  }catch(e){walletState.connection=null;resetWalletSigning();$('walletStatus').textContent=e.message;}
+  }catch{if(current()){disconnectWallet();$('walletStatus').textContent='钱包连接失败，请检查账户、网络和签名能力。';}}
+  finally{if(seq===walletConnectSeq) walletState.connecting=false;}
 });
 $('walletSign').addEventListener('click',async()=>{
-  if (coolingDown()) return;
+  if(coolingDown() || walletState.signing || walletState.submitting)return;
+  resetWalletSigning();
+  if(!walletSigningReady())return;
   const q=state.quote,p=state.preparation,evidence=state.independent,connection=walletState.connection,seq=state.quoteSeq,preparationSeq=state.prepareSeq;
-  const isCurrent=()=>seq===state.quoteSeq && preparationSeq===state.prepareSeq &&
-    walletState.connection===connection && state.preparation===p;
-  if(!q||!p||!connection||walletState.signing||walletState.submitting)return;walletState.signing=true;$('walletSign').disabled=true;
+  const router=connectionRevision,{quoteId,planHash,quoteViewId}=q,{expiresAtMs}=q.validity;
+  const {preparationHash,unsignedTransaction}=p,{evidenceHash}=evidence;
+  const selected=()=>seq===state.quoteSeq && preparationSeq===state.prepareSeq && connectionRevision===router &&
+    state.quote===q && state.independent===evidence && walletState.connection===connection && state.preparation===p;
+  const isCurrent=()=>selected() && walletSigningReady() && q.quoteId===quoteId && q.planHash===planHash &&
+    q.quoteViewId===quoteViewId && q.validity.expiresAtMs===expiresAtMs && p.preparationHash===preparationHash &&
+    p.unsignedTransaction===unsignedTransaction && evidence.evidenceHash===evidenceHash;
+  walletState.signing=true;
+  const pending='正在核对交易与钱包签名…';
+  $('walletStatus').textContent=pending;
   try{
     await checkPreparation(p,q);
     if(!isCurrent() || coolingDown()) return;
-    const signed=await signPreparedTransaction(connection,{chainKey:q.chainKey,caller:$('caller').value.trim(),planHash:q.planHash,quoteViewId:q.quoteViewId,expiresAtMs:q.validity.expiresAtMs},p,evidence);
+    const signed=await signPreparedTransaction(connection,{chainKey:q.chainKey,caller:$('caller').value.trim(),quoteId,planHash,quoteViewId,expiresAtMs},p,evidence,isCurrent);
     if(!isCurrent() || coolingDown()) return;
-    const verified=await request(`/v1/quotes/${encodeURIComponent(q.quoteId)}/preparations/${encodeURIComponent(p.preparationHash)}/verify-signature`,{isCurrent,method:'POST',body:JSON.stringify({signedTransaction:signed.signedTransaction,evidenceHash:signed.evidenceHash})});
+    // Never echo an upstream error body from a request containing the signed wire.
+    const verified=await request(`/v1/quotes/${encodeURIComponent(quoteId)}/preparations/${encodeURIComponent(preparationHash)}/verify-signature`,{
+      isCurrent,method:'POST',signal:AbortSignal.timeout(30000),body:JSON.stringify({signedTransaction:signed.signedTransaction,evidenceHash})
+    }).catch(()=>{throw new Error('Router 核签未完成，请检查连接和交易有效期。');});
     if(!isCurrent())return;
-    if(Date.now()>=q.validity.expiresAtMs)throw new Error('签名校验返回时报价已过期，请重新计算');
-    if(verified.preparationHash!==p.preparationHash||verified.evidenceHash!==signed.evidenceHash||verified.signed!==true||verified.submitted!==false)throw new Error('签名校验结果与当前交易不一致');
-    walletState.signed={...signed,signature:verified.signature,transactionSha256:verified.transactionSha256};$('walletStatus').textContent=`签名和消息字节校验通过，尚未广播 · ${verified.signature}`;refreshWalletActions();
-  }catch(e){if(isCurrent()){resetWalletSigning();$('walletStatus').textContent=`签名未完成：${e.message}`;}}
-  finally{walletState.signing=false;refreshWalletActions();}
+    if(verified?.signed!==true || verified.submitted!==false ||
+        ['signature','transactionSha256','messageSha256','preparationHash','evidenceHash'].some(k=>verified[k]!==signed[k]))
+      throw new Error('签名校验结果与当前交易不一致');
+    walletState.signed={...signed,isCurrent};
+    $('walletStatus').textContent=`签名和消息字节校验通过，尚未广播 · ${signed.signature}`;
+  }catch(e){if(selected()){$('walletStatus').textContent=`签名未完成：${e.message}`;}}
+  finally{
+    if($('walletStatus').textContent===pending) $('walletStatus').textContent='签名已中止，请重新检查报价和钱包。';
+    walletState.signing=false;
+    refreshWalletActions();
+  }
 });
 $('confirmSubmission').addEventListener('change',refreshWalletActions);
 function showReceipt(receipt){
@@ -2413,8 +2479,16 @@ function resumeReceipt(){
 $('walletSubmit').addEventListener('click',async()=>{
   if (coolingDown()) return;
   const connection=connectionRevision;
-  const q=state.quote,p=state.preparation,signed=walletState.signed,address=base();if(!q||!p||!signed||!$('confirmSubmission').checked||walletState.submitting)return;
+  const q=state.quote,p=state.preparation,signed=walletState.signed,address=base();
+  if(!q||!p||!signed||!$('confirmSubmission').checked||walletState.signing||walletState.submitting)return;
   if(Date.now()>=q.validity.expiresAtMs){invalidateExecution('交易报价已过期，请重新检查');return;}
+  if(!signed.isCurrent()){
+    resetWalletSigning();
+    $('walletStatus').textContent='钱包、交易或模拟证据已变化，请重新检查。';
+    return;
+  }
+  // Consume the confirmation once, even if the Router changes mid-request.
+  resetWalletSigning();
   walletState.submitting=true;
   refreshWalletActions();
   journalView.single?.abort();
@@ -2432,7 +2506,9 @@ $('walletSubmit').addEventListener('click',async()=>{
   const intent={signature:signed.signature,chainKey:q.chainKey,quoteId:q.quoteId,caller,recipient,sellToken,buyToken,
     transactionSha256:signed.transactionSha256,preparationHash:signed.preparationHash,evidenceHash:signed.evidenceHash};
   try{
-    const receipt=await request(`/v1/quotes/${encodeURIComponent(q.quoteId)}/preparations/${encodeURIComponent(p.preparationHash)}/submit`,{method:'POST',body:JSON.stringify({signedTransaction:signed.signedTransaction,evidenceHash:signed.evidenceHash,confirm:true})});
+    const receipt=await request(`/v1/quotes/${encodeURIComponent(q.quoteId)}/preparations/${encodeURIComponent(p.preparationHash)}/submit`,{
+      method:'POST',signal:AbortSignal.timeout(65000),body:JSON.stringify({signedTransaction:signed.signedTransaction,evidenceHash:signed.evidenceHash,confirm:true})
+    }).catch(()=>{throw new Error('未收到有效的 Router 提交响应');});
     if(connection!==connectionRevision || base()!==address)return;
     if(!receiptUpdateMatches(intent,receipt))
       throw new Error('回执与提交交易不一致');

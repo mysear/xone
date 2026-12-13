@@ -73,7 +73,7 @@ try {
   assert.equal(Object.hasOwn(estimateRequest, 'recipient'), false);
   const protocolView = report.metadata.chains.find(c => c.chainKey === 'solana:mainnet-beta').protocolViews[0];
   assert.equal(protocolView.ready, true);
-  assert.match(protocolView.capabilities.modelVersion, /^xone-protocol-capabilities\/[1-9]\d*$/);
+  assert.equal(protocolView.capabilities.modelVersion,'xone-protocol-capabilities/43');
   assert.equal(q.protocolViewIds[`${b.pool.protocol}@${b.pool.adapter_version}`], protocolView.viewId);
   checks.push('protocol_quote_view_and_versioned_capabilities_match_quote');
   assert((await page.locator('.route').innerText()).includes(b.pool.pool_id));assert((await page.locator('#result').innerText()).includes('solana:mainnet-beta / 300000000'));checks.push('real_exact_out_original_amount_and_route_snapshot_display');

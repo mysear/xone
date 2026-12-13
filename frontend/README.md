@@ -469,7 +469,11 @@ Raydium CPMM执行准备（阶段63）：经典SPL已有输入/输出账户可�
 生成测试manifest：`python3 integration/tools/ci/solana-sbf-runtime-manifests.py`（在项目根目录执行），需已有固定原银行/运行时；复验`make -C ../integration solana-independent-current-check`。
 
 
-钱包生命周期（阶段65）：安装支持Wallet Standard只签名功能的钱包后，可连接当前Solana链账户。必须先报价、准备并完成独立本地模拟；“仅请求签名”由用户在钱包确认，服务再验证消息未变和Ed25519签名。还需单独勾选币种/数量/收款确认才能广播；发送默认关闭、按链显式配置。
+### Solana 钱包签名与提交
+
+连接支持 Wallet Standard 仅签名功能的钱包，完成报价、交易准备和独立本地模拟后，点击「仅请求签名」。请在钱包中核对后确认。浏览器要求安全上下文和支持 Ed25519 的 Web Crypto，核对单签交易的付款人、钱包公钥和原始消息后在本地验签。无法完成本地校验时，页面不会把签名交易发送给 Router。
+
+本地验签通过后，页面会将已签名交易发送给当前 Router 复核。请只连接受信任的 Router，持有完整签名交易的人可以广播它。页面核对返回的签名、消息和整笔交易的 SHA-256 摘要以及准备和模拟证据标识。重新签名时须重新确认币种、数量和收款方，提交由单独操作触发。发送默认关闭，按链显式配置。页面清除签名不能撤销钱包已生成的签名。
 
 配置项：api.transaction_submission_enabled、transaction_receipt_journal、transaction_submission_chains、transaction_max_pending，并要求solana_runtime_manifest。签名或视图/账户变化会清空发送资格。状态可能为处理中、已确认、最终确认、失败、过期、未知或回执不符；刷新页面恢复最后签名查询，不自动重签/重发。受控模拟银行不代表可在公网交易或生产资格。
 

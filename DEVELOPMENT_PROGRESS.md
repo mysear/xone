@@ -2761,6 +2761,12 @@ Base 和 OP 历史标准 V3 模板绑定原始 L1 属性。浏览器从属性、
 
 LFJ 的旧报告整份摘要仍未匹配，严格默认校验拒绝。采用第 115 轮固定输入方式复核[本轮 LFJ 执行](integration/artifacts/local/execution-round117.waWvwq/g117archive/lfj-exec.json)，6 笔兑换、42 个拒绝场景和 7 项专项通过，不代表恢复了原报告。
 
+### 真实兑换第一百一十八轮（2026-12-14）
+
+Solana 钱包在向 Router 发送签名交易前，核对报价标识、独立模拟证据中的未签名交易摘要、单签付款人和原始消息，使用浏览器 Web Crypto 验证 Ed25519。核签响应的签名、消息和交易摘要必须与本地一致。切换账户、钱包注销、重新签名、报价过期或证据变化会取消旧确认。提交只消费一次确认，回执异常按本地签名查询，不自动重发。
+
+独立复核发现签名函数遗漏调用上下文的报价 ID，已修复并复验 13 组。更新五个浏览器脚本的协议版本断言，与当前 Router 的 /43 一致。前端 218 项通过。[通用流程](integration/artifacts/local/execution-round118.1mjQy2/g118browser/result.json)、[原生币收支](integration/artifacts/local/execution-round118.1mjQy2/g118native-economics-browser/result.json)、[失败费用](integration/artifacts/local/execution-round118.1mjQy2/g118failed-fee-browser/result.json)、[Orca](integration/artifacts/local/execution-round118.1mjQy2/g118orca-execution-browser/result.json) 与[动态费率](integration/artifacts/local/execution-round118.1mjQy2/g118orca-adaptive-execution-browser/result.json)、[Raydium CLMM](integration/artifacts/local/execution-round118.1mjQy2/g118rayclmm-execution-browser/result.json) 与[扩展场景](integration/artifacts/local/execution-round118.1mjQy2/g118rayclmm-advanced-execution-browser/result.json) 合计 696 项检查通过。154 份受控签名回执中，151 份最终结算核对通过，另 3 份预期失败并记录费用。使用本地 Router、受控钱包和隔离 RPC，未广播至公网。真实钱包兼容性、主网最终性和现场准入仍待验收。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)
