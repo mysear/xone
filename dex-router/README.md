@@ -187,7 +187,7 @@ Avalanche C-Chain 的 WAVAX/USDC v2.1 池 `0xd446eb1660f766d533beceef890df7a69d2
 Base 的 `checkPoolBalances` 自动开启余额核对。成交或回滚时检查两池、执行器和授权额度。`checkTokenProof` 会同时开启逐池核账和账户证明。指定 `checkStateProof` 或 `checkTokenProof` 时，交易必须是块内末笔。若要核对从回执到两端终局标签的连续区块头，可同时指定 `checkFinality`。仅在两端标签均已覆盖交易且处于下述验证范围内时使用。
 
 ```json
-{"chainKey":"evm:43114","refresh":true,"checks":{"checkFinality":true,"checkTokenProof":true}}
+{"chainKey":"evm:43114","refresh":true,"checks":{"checkFinality":true,"checkTokenProof":true,"checkAllowance":true}}
 ```
 
 Avalanche 的 `checkFinality` 自动开启双节点复核，`checkTokenProof` 自动开启 `checkStateProof`，后者开启余额核对。证明和终局检查沿用单笔回执的适用范围，尚无回执时会失败。仅查询日志时请省略 `checks`。传入 `null`、未知字段或其他链的专属字段会返回 `INVALID_RECEIPT_REQUEST`。
@@ -220,13 +220,17 @@ ExactIn 调用 `executeExactIn`，把第一跳实际收到的 USDC 全部投入�
 
 请求中指定 `"checkBalances":true` 时，节点须支持带交易索引的 `debug_traceCall`。服务按执行区块哈希读取交易前状态。非末笔使用下一笔交易前的状态作为执行后状态，末笔使用同一区块的最终余额。Helicon 下仍按执行块查询。核对付款人 nonce、AVAX 扣费、代币支出、收款人实收及池余额。双跳还核对 USDC 退款和执行器余额。结果见 `settlement.balances`，其中 `tokens` 按代币和账户地址索引。余额来自节点观测，未验证状态树证明。
 
+Avalanche 单笔查询或批量复查可指定 `"checkAllowance":true`，同时开启余额核对。服务按相同的交易前后位置读取付款人对执行器的卖币授权。结果见 `settlement.balances.allowance`，其中 `DECREMENTED` 表示按实际支出扣减，`UNLIMITED_UNCHANGED` 表示授权维持 uint256 最大值，`REVERTED_UNCHANGED` 表示回滚后额度未变。其他变动会导致核账失败。
+
+同时开启 `checkTokenProof` 时，服务还会从代币账户的存储根验证执行后的剩余额度，结果见 `tokenProof.allowance`。该组合沿用下述块尾和结算窗口限制。交易前的额度仍来自节点读数。持久化后，单笔恢复与批量复查继续执行已开启的授权检查。
+
 如需执行后账户证明，指定 `"checkStateProof":true`。此选项自动开启余额核对，仅适用于交易是执行块末笔、且该块是结算窗口最后一块的情况。节点须支持按规范区块哈希读取 `eth_getProof`。服务按 Coreth 五字段账户编码核对付款人的 AVAX 余额、nonce 及执行器代码哈希。Helicon 下使用后继结算头的状态根。结果见 `stateProof`。
 
 如需同时验证代币余额，指定 `"checkTokenProof":true`。此选项自动开启 `checkStateProof` 和 `checkBalances`，沿用上述末笔与窗口限制。节点还须提供 Coreth 分区后的物理存储槽证明。服务从同一状态根核对代币账户、代理指向及实现代码哈希，逐项验证 `settlement.balances.tokens` 中的执行后余额。结果见 `tokenProof.tokens`。仅支持已固化的 WAVAX、BTC.b、USDC 和 USDT 合约版本。未知版本或证明不完整时请求失败。交易前余额仍来自节点观测。
 
 指定 `"checkFinality":true` 会自动开启双节点复核。两端须分别提供从回执结算头到各自 `finalized` 头的连续父哈希链，在共同高度确认哈希一致，并在返回前复查。每端最多验证结算头后的 64 个高度，额外证据预算 16 MiB。超限返回 `EVM_NODE_RECEIPT_BODY_LIMIT`。成功时 `finality.finalizedTagCoversAnchor` 为真。该字段表示双节点标签覆盖，顶层 `finalized` 仍为假，没有独立验证共识。要求状态证明或终局核验时，查不到回执会返回错误。
 
-配置 `api.transaction_receipt_journal` 后，可在首次查询时提交完整 `binding` 和 `"persist":true`。重启后用 `{"transactionHash":"0x…","bindingHash":"…","persist":true}` 恢复原绑定并重新查询节点。已开启的待打包、余额、见证、账户证明、代币存储证明与终局标签核对会继续执行，包括上述距离限制。启用代币存储证明后使用版本 8，按结算头保存代币证明结果的摘要。启用待打包核对后使用版本 9，保存该选项及待打包观测摘要，仍可读取版本 6 至 8。重复的相同观测不追加记录。日志与 Base 和 Solana 共用文件锁及 16 MiB 容量，启用前应确保所有读取此文件的版本均支持该格式。LFJ 记录不保存签名交易原文。
+配置 `api.transaction_receipt_journal` 后，可在首次查询时提交完整 `binding` 和 `"persist":true`。重启后用 `{"transactionHash":"0x…","bindingHash":"…","persist":true}` 恢复原绑定并重新查询节点。已开启的待打包、余额、见证、账户证明、代币存储证明与终局标签核对会继续执行，包括上述距离限制。启用代币存储证明后使用版本 8，按结算头保存代币证明结果的摘要。启用待打包核对后使用版本 9，保存该选项及待打包观测摘要，仍可读取版本 6 至 8。开启授权核对后使用版本 17，按执行区块保存授权变化的独立摘要。重复的相同观测不追加记录。日志与 Base 和 Solana 共用文件锁及 16 MiB 容量，启用前应确保所有读取此文件的版本均支持该格式。LFJ 记录不保存签名交易原文。
 
 Base 的 `aerodrome-slipstream-context` 池可与表中的 Base 池组合。动态费用按调用者的原始地址计算，缺少相应费用记录时该池不能参与报价。共享池按执行顺序更新价格、奖励和预言机观测。组合报价在 `quality.pathPolicy` 中标为 `BASE_SLIPSTREAM_SINGLE_ROUTE_ORIGIN_BOUND_EXTERNAL_CALLBACK_FUNDING` 或 `BASE_SLIPSTREAM_ORDERED_ROUTES_ORIGIN_BOUND_EXTERNAL_CALLBACK_FUNDING`。
 

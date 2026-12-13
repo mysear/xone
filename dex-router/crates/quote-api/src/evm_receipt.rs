@@ -9,6 +9,7 @@ use xone_domain::{singleton::ZERO_ADDRESS, Amount};
 use xone_execution_plan::Context;
 use xone_simulation::evm_fixture::{EvmStatus, FixtureState, SimulationOutcome};
 
+mod allowance;
 mod ancestors;
 mod base_settlement;
 pub(super) mod base_split;
@@ -18,6 +19,7 @@ mod rpc_fixture;
 mod source_state;
 pub(super) mod tracked;
 mod transactions;
+pub(crate) use allowance::allowance_behavior;
 pub(crate) use base_settlement::{validate_binding as validate_base_binding, validate_token_proof};
 pub(super) use native_simulation::{
     compare as compare_simulation, recheck as recheck_simulation_context,

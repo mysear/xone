@@ -26,13 +26,15 @@ pub(crate) struct Record {
     pub reorganizations: u64,
     pub check_balances: bool,
     pub check_witness: bool,
-    // Omit inactive extensions to preserve schema 6 through 8 entry hashes.
+    // Omit inactive extensions to preserve schema 6 through 9 entry hashes.
     #[serde(default, skip_serializing_if = "disabled")]
     pub check_state_proof: bool,
     #[serde(default, skip_serializing_if = "disabled")]
     pub check_token_proof: bool,
     #[serde(default, skip_serializing_if = "disabled")]
     pub check_pending: bool,
+    #[serde(default, skip_serializing_if = "disabled")]
+    pub check_allowance: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -50,6 +52,8 @@ struct Inclusion {
     anchor_hash: String,
     commitment_hash: String,
     balances_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    allowance_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     state_proof_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -76,8 +80,14 @@ pub(super) struct History {
     pub(super) latest: Record,
     // Retain evidence even when a transaction temporarily disappears.
     pending_hash: Option<String>,
-    blocks: BTreeMap<String, (Settlement, Option<String>)>,
+    blocks: BTreeMap<String, BlockEvidence>,
     anchors: BTreeMap<String, AnchorEvidence>,
+}
+
+struct BlockEvidence {
+    settlement: Settlement,
+    balances: Option<String>,
+    allowance: Option<String>,
 }
 
 struct AnchorEvidence {
@@ -87,16 +97,59 @@ struct AnchorEvidence {
 }
 
 impl Inclusion {
-    fn from_result(result: &Value) -> Result<Option<Self>> {
+    fn from_result(binding: &Value, result: &Value) -> Result<Option<Self>> {
         if result["status"] == "NOT_OBSERVED" || result["status"] == "PENDING" {
             return Ok(None);
         }
         let commitment = &result["receiptCommitment"];
         let mut settlement = result["settlement"].clone();
-        let balances = settlement
+        let mut balances = settlement
             .as_object_mut()
             .ok_or_else(|| err(CORRUPT))?
             .remove("balances");
+        // A same-block upgrade must preserve the old balance and token proof
+        // digests. The proven allowance is the very same post-state word
+        // bound by the separate execution-block allowance digest.
+        let take = |value: &mut Option<Value>| value.as_mut()?.as_object_mut()?.remove("allowance");
+        let allowance = take(&mut balances);
+        let mut token_proof = result.get("tokenProof").cloned();
+        let proved = take(&mut token_proof);
+        let settlement: Settlement =
+            serde_json::from_value(settlement).map_err(|_| err(CORRUPT))?;
+        if let Some(a) = &allowance {
+            let bad = || err(CORRUPT);
+            let before: Amount = a["before"]
+                .as_str()
+                .ok_or_else(bad)?
+                .parse()
+                .map_err(|_| bad())?;
+            let after: Amount = a["after"]
+                .as_str()
+                .ok_or_else(bad)?
+                .parse()
+                .map_err(|_| bad())?;
+            let behavior = crate::evm_receipt::allowance_behavior(
+                &before,
+                &after,
+                &settlement.spent,
+                settlement.status == "REVERTED",
+            )
+            .map_err(|_| bad())?;
+            let bound = &binding["allowance"];
+            let expected = serde_json::json!({"token":bound["token"], "owner":bound["owner"],
+                "spender":bound["spender"], "after":after});
+            if a.as_object().map(|m| m.len()) != Some(6)
+                || ["token", "owner", "spender"]
+                    .iter()
+                    .any(|k| a[*k] != bound[*k])
+                || a["behavior"] != behavior
+                || (token_proof.is_some() && proved.as_ref() != Some(&expected))
+            {
+                return Err(bad());
+            }
+        } else if proved.is_some() {
+            return Err(err(CORRUPT));
+        }
         Ok(Some(Self {
             block_hash: result["blockHash"]
                 .as_str()
@@ -113,9 +166,10 @@ impl Inclusion {
                 &result["transactionIndex"],
             ))?,
             balances_hash: balances.as_ref().map(hash).transpose()?,
+            allowance_hash: allowance.as_ref().map(hash).transpose()?,
             state_proof_hash: result.get("stateProof").map(hash).transpose()?,
-            token_proof_hash: result.get("tokenProof").map(hash).transpose()?,
-            settlement: serde_json::from_value(settlement).map_err(|_| err(CORRUPT))?,
+            token_proof_hash: token_proof.as_ref().map(hash).transpose()?,
+            settlement,
         }))
     }
 
@@ -128,6 +182,8 @@ impl Inclusion {
             || !digest(&self.commitment_hash)
             || self.balances_hash.is_some() != record.check_balances
             || self.balances_hash.as_deref().is_some_and(|v| !digest(v))
+            || self.allowance_hash.is_some() != record.check_allowance
+            || self.allowance_hash.as_deref().is_some_and(|v| !digest(v))
             || self.state_proof_hash.is_some() != record.check_state_proof
             || self.state_proof_hash.as_deref().is_some_and(|v| !digest(v))
             || self.token_proof_hash.is_some() != record.check_token_proof
@@ -187,8 +243,10 @@ impl Record {
         }
     }
 
-    fn schema(state: bool, tokens: bool, finality: bool, pending: bool) -> u32 {
-        if pending {
+    fn schema(state: bool, tokens: bool, finality: bool, pending: bool, allowance: bool) -> u32 {
+        if allowance {
+            17
+        } else if pending {
             9
         } else if tokens {
             8
@@ -206,6 +264,7 @@ impl Record {
                 self.check_token_proof,
                 self.finality.is_some(),
                 self.check_pending,
+                self.check_allowance,
             )
             || ((self.check_state_proof || self.finality.is_some()) && self.inclusion.is_none())
             || self
@@ -213,7 +272,7 @@ impl Record {
                 .as_deref()
                 .is_some_and(|h| !self.check_pending || self.inclusion.is_some() || !digest(h))
             || (self.check_token_proof && !self.check_state_proof)
-            || (self.check_state_proof && !self.check_balances)
+            || ((self.check_state_proof || self.check_allowance) && !self.check_balances)
             || self
                 .finality
                 .as_ref()
@@ -244,6 +303,7 @@ impl Record {
         if self.binding != old.binding
             || self.genesis_hash != old.genesis_hash
             || (old.check_balances && !self.check_balances)
+            || (old.check_allowance && !self.check_allowance)
             || (old.check_witness && !self.check_witness)
             || (old.check_state_proof && !self.check_state_proof)
             || (old.check_token_proof && !self.check_token_proof)
@@ -257,9 +317,10 @@ impl Record {
             return Err(err(CONFLICT));
         }
         if let Some(info) = &self.inclusion {
-            if let Some((checkpoint, balances)) = history.blocks.get(&info.block_hash) {
-                if checkpoint != &info.settlement
-                    || (balances.is_some() && balances != &info.balances_hash)
+            if let Some(block) = history.blocks.get(&info.block_hash) {
+                if block.settlement != info.settlement
+                    || (block.balances.is_some() && block.balances != info.balances_hash)
+                    || (block.allowance.is_some() && block.allowance != info.allowance_hash)
                 {
                     return Err(err(CONFLICT));
                 }
@@ -280,6 +341,7 @@ impl Record {
             && self.pending_hash == old.pending_hash
             && self.check_pending == old.check_pending
             && old.check_balances == self.check_balances
+            && old.check_allowance == self.check_allowance
             && old.check_witness == self.check_witness
             && old.finality == self.finality
         {
@@ -310,7 +372,11 @@ impl Journal {
         if let Some(info) = &record.inclusion {
             history.blocks.insert(
                 info.block_hash.clone(),
-                (info.settlement.clone(), info.balances_hash.clone()),
+                BlockEvidence {
+                    settlement: info.settlement.clone(),
+                    balances: info.balances_hash.clone(),
+                    allowance: info.allowance_hash.clone(),
+                },
             );
             history.anchors.insert(
                 info.anchor_hash.clone(),
@@ -353,11 +419,29 @@ impl Journal {
             .map(|h| h.latest.clone()))
     }
 
+    #[cfg(test)]
     pub(crate) fn lfj_external_record(
         &mut self,
         binding: &Value,
         result: &Value,
         check_balances: bool,
+        expected_revision: u64,
+    ) -> Result<Record> {
+        self.lfj_external_record_with_allowance(
+            binding,
+            result,
+            check_balances,
+            false,
+            expected_revision,
+        )
+    }
+
+    pub(crate) fn lfj_external_record_with_allowance(
+        &mut self,
+        binding: &Value,
+        result: &Value,
+        check_balances: bool,
+        check_allowance: bool,
         expected_revision: u64,
     ) -> Result<Record> {
         if !self.healthy {
@@ -394,10 +478,12 @@ impl Journal {
                 check_token_proof,
                 finality.is_some(),
                 check_pending,
+                check_allowance,
             ),
             check_state_proof,
             check_token_proof,
             check_pending,
+            check_allowance,
             pending_hash,
             finality,
             revision: 0,
@@ -413,7 +499,7 @@ impl Journal {
                 .as_str()
                 .ok_or_else(|| err(CORRUPT))?
                 .into(),
-            inclusion: Inclusion::from_result(result)?,
+            inclusion: Inclusion::from_result(binding, result)?,
         };
         let key = record.key()?;
         let registered =

@@ -1,7 +1,9 @@
 //! Independently observe the transaction boundaries at one canonical hash.
 //! Even under SAE these reads refer to the execution block, not the later
 //! header committing a window of receipts. They are not account proofs.
-use super::super::{balance, settlement_balances, Amount, BalancePoint, Context};
+use super::super::{
+    allowance, allowance_behavior, balance, settlement_balances, Amount, BalancePoint, Context,
+};
 use super::{err, json, quantity_u64, Api, Result, Value, CHAIN, MISMATCH};
 use futures_util::future::try_join_all;
 use xone_simulation::lfj_settlement::receipt_accounts;
@@ -12,6 +14,7 @@ pub(super) async fn check(
     receipt: &Value,
     binding: &Value,
     settlement: &Value,
+    check_allowance: bool,
 ) -> Result<Value> {
     let bad = || err(MISMATCH);
     let hash = block["hash"].as_str().ok_or_else(bad)?;
@@ -103,11 +106,26 @@ pub(super) async fn check(
     for (token, owner, start, end) in extra {
         tokens[token][owner] = json!({"before":start, "after":end});
     }
-    Ok(json!({
+    let mut result = json!({
         "payerNativeBefore":native0, "payerNativeAfter":native1,
         "nonceBefore":nonce, "nonceAfter":next,
         "callerSellBefore":sell0, "callerSellAfter":sell1,
         "recipientBuyBefore":buy0, "recipientBuyAfter":buy1,
         "tokens":tokens,
-    }))
+    });
+    if check_allowance {
+        let (initial, remaining) =
+            allowance::read(api, context, &accounts.executor, before, after).await?;
+        let behavior = allowance_behavior(
+            &initial,
+            &remaining,
+            &spent,
+            settlement["status"] == "REVERTED",
+        )?;
+        result["allowance"] = json!({
+            "token":accounts.sell, "owner":context.caller, "spender":accounts.executor,
+            "before":initial, "after":remaining, "behavior":behavior,
+        });
+    }
+    Ok(result)
 }

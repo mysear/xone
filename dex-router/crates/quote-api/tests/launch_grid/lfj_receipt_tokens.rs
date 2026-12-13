@@ -46,9 +46,30 @@ fn storage(entries: Vec<(B256, U256)>) -> (B256, Value) {
     (root, json!(proofs))
 }
 
+fn allowance_slot(allowance: &Value) -> B256 {
+    let index = match allowance["token"].as_str().unwrap() {
+        BTC => 1,
+        WAVAX => 4,
+        USDC => 10,
+        USDT => 52,
+        _ => panic!("unknown allowance token"),
+    };
+    let mut mapping = [0u8; 64];
+    mapping[12..32]
+        .copy_from_slice(&hex::decode(&allowance["owner"].as_str().unwrap()[2..]).unwrap());
+    mapping[63] = index;
+    // Partition only the final nested slot. The intermediate hash remains intact.
+    let inner = keccak256(mapping);
+    mapping[32..].copy_from_slice(inner.as_slice());
+    mapping[12..32]
+        .copy_from_slice(&hex::decode(&allowance["spender"].as_str().unwrap()[2..]).unwrap());
+    keccak256(mapping)
+}
+
 pub(super) fn contracts<'a>(
     archive: &'a Archive,
     tokens: &'a Value,
+    allowance: &Value,
     s: Scenario,
 ) -> Vec<Contract<'a>> {
     let mut result = Vec::new();
@@ -74,6 +95,13 @@ pub(super) fn contracts<'a>(
                 value |= U256::from(1) << 255;
             }
             entries.push((keccak256(mapping), value));
+        }
+        if allowance["token"] == token.as_str() {
+            let mut value = U256::from_str_radix(allowance["after"].as_str().unwrap(), 10).unwrap();
+            if s == Scenario::WrongAllowanceLeaf {
+                value += U256::from(1);
+            }
+            entries.push((allowance_slot(allowance), value));
         }
         if let Some((key, implementation)) = proxy {
             let mut pointer = U256::from_str_radix(&implementation[2..], 16).unwrap();
@@ -109,10 +137,19 @@ pub(super) fn contracts<'a>(
     result
 }
 
-pub(super) fn select(account: &mut Value, args: &Value, s: Scenario) {
+pub(super) fn select(account: &mut Value, args: &Value, s: Scenario, allowance: &Value) {
     use Scenario::*;
     let proofs = account["storageProof"].as_array_mut().unwrap();
     let keys = args[1].as_array().unwrap();
+    // Proof upgrades query the very same block, adding only the allowance key.
+    if args[0] == allowance["token"] {
+        let mut key = allowance_slot(allowance);
+        key[0] &= 0xfe;
+        let slot = json!(format!("{key:#x}"));
+        if !keys.contains(&slot) {
+            proofs.retain(|entry| entry["key"] != slot);
+        }
+    }
     assert_eq!(keys.len(), proofs.len());
     assert!(proofs.iter().all(|p| keys.contains(&p["key"])));
     if args[0] != USDC {

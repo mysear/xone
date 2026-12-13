@@ -161,7 +161,7 @@ async fn tracked_checks(
     let obs = Arc::new(obs);
     let primary = serve(obs.clone(), Found).await;
     let enable = json!({"checkTokenProof":true,"checkFinality":true});
-    let disabled = json!({"checkBalances":false,"checkWitness":false,
+    let disabled = json!({"checkBalances":false,"checkWitness":false,"checkAllowance":false,
         "checkStateProof":false,"checkTokenProof":false,"checkFinality":false});
     // The first hash is still REGISTERED. Reject invalid upgrades both
     // before and after a successful refresh, reopening the journal each time.
@@ -175,7 +175,10 @@ async fn tracked_checks(
             Some(json!({"checkStateProof":true,"checkWitness":true})),
         ),
         (Found, Some(enable)),
-        (AlteredStorageNode, Some(disabled)),
+        (BadAllowance, Some(json!({"checkAllowance":true}))),
+        (Found, Some(json!({"checkAllowance":true}))),
+        (BadAllowance, Some(disabled)),
+        (AlteredStorageNode, None),
         (ShortFinality, None),
         (Found, None),
     ] {
@@ -183,6 +186,7 @@ async fn tracked_checks(
         let fresh = tracked::reopen(api, path, genesis, &primary.url, &witness.url);
         let before = fs::read(path).unwrap();
         let mut request = json!({"refresh":true,"limit":1});
+        let upgrade = checks.as_ref().is_some_and(|c| c["checkAllowance"] == true);
         if let Some(checks) = checks {
             request["checks"] = checks;
         }
@@ -194,18 +198,21 @@ async fn tracked_checks(
             assert_eq!(result["error"], "EVM_NODE_RECEIPT_MISMATCH", "{mode:?}");
         } else {
             assert_eq!(result["status"], "SUCCESS", "{mode:?} {}", result["error"]);
-            assert_eq!(result["revision"], 1);
+            let revision = if item["status"] == "REGISTERED" { 1 } else { 2 };
+            assert_eq!(result["revision"], revision);
         }
-        if mode != Found || item["status"] == "SUCCESS" {
+        if mode != Found || (item["status"] == "SUCCESS" && !upgrade) {
             assert!(fs::read(path).unwrap() == before);
         }
     }
     let resume = json!({"transactionHash":obs.receipt["transactionHash"],
         "bindingHash":case.latest["bindingHash"], "persist":true});
-    let (status, result) = query(api, obs, [Found; 2], resume, Some(path)).await;
+    let (status, result) = query(api, obs.clone(), [Found; 2], resume, Some(path)).await;
     assert_eq!(status, 200, "{}", result["error"]);
-    assert_eq!(result["journal"]["revision"], 1);
+    assert_eq!(result["journal"]["revision"], 2);
+    obs.accounts.verify_allowance(&result);
     for flag in [
+        "checkAllowance",
         "checkBalances",
         "checkWitness",
         "checkFinality",
@@ -216,7 +223,7 @@ async fn tracked_checks(
     ] {
         assert_eq!(result["journal"][flag], true, "{flag}");
     }
-    println!("LFJ tracked checks: dual finality, state and token proofs retained after restart");
+    println!("LFJ tracked checks: dual finality, state, token and allowance proofs retained after restart");
 }
 
 async fn tracked_swaps(

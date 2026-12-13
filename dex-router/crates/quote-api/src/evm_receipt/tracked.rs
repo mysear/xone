@@ -45,6 +45,7 @@ pub(super) struct BaseChecks {
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct LfjChecks {
     pub check_balances: bool,
+    pub check_allowance: bool,
     pub check_witness: bool,
     pub check_finality: bool,
     pub check_state_proof: bool,
@@ -247,6 +248,9 @@ fn checks_require_a_unique_object_and_a_matching_refresh() {
     let base = json!({"checkPoolBalances":false});
     assert!(page_checks("evm:8453", true, base.clone()).is_ok());
     assert!(page_checks("evm:43114", true, base).is_err());
+    let lfj = json!({"checkAllowance":false});
+    assert!(page_checks("evm:43114", true, lfj.clone()).is_ok());
+    assert!(page_checks("evm:8453", true, lfj).is_err());
 }
 
 #[test]

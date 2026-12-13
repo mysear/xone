@@ -84,11 +84,22 @@ fn physical(mut slot: B256) -> B256 {
     slot
 }
 
-fn balance_key(owner: &str, slot: u8) -> Result<B256> {
+fn mapping(owner: &str, slot: B256) -> Result<B256> {
     let mut key = [0; 64];
     key[12..32].copy_from_slice(&receipt_bytes::<20>(&json!(owner))?);
-    key[63] = slot;
-    Ok(physical(keccak256(&key).into()))
+    key[32..].copy_from_slice(slot.as_slice());
+    Ok(keccak256(&key).into())
+}
+
+fn balance_key(owner: &str, slot: u8) -> Result<B256> {
+    Ok(physical(mapping(owner, U256::from(slot).into())?))
+}
+
+fn allowance_key(owner: &str, spender: &str, slot: u8) -> Result<B256> {
+    // The first hash is the nested mapping's Solidity seed. Coreth only
+    // partitions the final SLOAD address.
+    let inner = mapping(owner, U256::from(slot).into())?;
+    Ok(physical(mapping(spender, inner)?))
 }
 
 fn storage(root: B256, proofs: &Value, key: B256) -> Result<B256> {
@@ -115,6 +126,7 @@ struct Plan<'a> {
     token: &'a str,
     layout: Layout,
     keys: BTreeMap<B256, &'a str>,
+    allowance: Option<(B256, U256)>,
 }
 
 impl<'a> Plan<'a> {
@@ -135,7 +147,26 @@ impl<'a> Plan<'a> {
             token,
             layout,
             keys,
+            allowance: None,
         })
+    }
+
+    fn include_allowance(&mut self, observation: &Value) -> Result<()> {
+        let bad = || err(MISMATCH);
+        // In all supported layouts the nested allowance mapping follows
+        // the balances mapping. No packed balance flags apply to allowances.
+        let key = allowance_key(
+            observation["owner"].as_str().ok_or_else(bad)?,
+            observation["spender"].as_str().ok_or_else(bad)?,
+            self.layout.balances + 1,
+        )?;
+        if self.keys.contains_key(&key) || self.layout.proxy.map(physical) == Some(key) {
+            return Err(bad());
+        }
+        let after = U256::from_str_radix(observation["after"].as_str().ok_or_else(bad)?, 10)
+            .map_err(|_| bad())?;
+        self.allowance = Some((key, after));
+        Ok(())
     }
 
     fn slots(&self) -> Vec<String> {
@@ -143,12 +174,15 @@ impl<'a> Plan<'a> {
             .keys()
             .copied()
             .chain(self.layout.proxy.map(physical))
+            .chain(self.allowance.map(|(key, _)| key))
             .map(|key| format!("{key:#x}"))
             .collect()
     }
 
     fn verify(&self, root: B256, proof: &Value) -> Result<(Value, Option<Delegate>)> {
-        let count = self.keys.len() + usize::from(self.layout.proxy.is_some());
+        let count = self.keys.len()
+            + usize::from(self.layout.proxy.is_some())
+            + usize::from(self.allowance.is_some());
         let leaf = account(root, &json!(self.token), proof, count)?;
         if leaf.code_hash != self.layout.code {
             return Err(err(MISMATCH));
@@ -156,6 +190,11 @@ impl<'a> Plan<'a> {
         // Every requested key is distinct and the response length is exact.
         // Looking up each key tolerates reordering but rejects duplicates.
         let read = |key| storage(leaf.storage_root, &proof["storageProof"], key);
+        if let Some((key, expected)) = self.allowance {
+            if U256::from_be_bytes(read(key)?.0) != expected {
+                return Err(err(MISMATCH));
+            }
+        }
         let implementation = self
             .layout
             .proxy
@@ -193,8 +232,12 @@ pub(in super::super) async fn tokens(api: &Api, proof: &Proof, balances: &Value)
             json!([address, slots, {"blockHash":proof.block["hash"],"requireCanonical":true}]),
         )
     };
+    let allowance = balances.get("allowance");
     let checks = observed.iter().map(|(token, owners)| async move {
-        let plan = Plan::new(token, owners)?;
+        let mut plan = Plan::new(token, owners)?;
+        if let Some(observation) = allowance.filter(|a| a["token"] == token.as_str()) {
+            plan.include_allowance(observation)?;
+        }
         let response = read(token, plan.slots()).await?;
         let (after, implementation) = plan.verify(root, &response).map_err(|_| bad())?;
         if let Some(d) = implementation {
@@ -214,10 +257,36 @@ pub(in super::super) async fn tokens(api: &Api, proof: &Proof, balances: &Value)
         Ok((token, after))
     });
     let tokens: BTreeMap<_, _> = try_join_all(checks).await?.into_iter().collect();
-    Ok(
-        json!({"stateRoot":proof.state_root, "anchorHash":proof.commitment["anchorHash"],
-        "blockHash":proof.block["hash"], "tokens":tokens}),
-    )
+    let mut result = json!({"stateRoot":proof.state_root, "anchorHash":proof.commitment["anchorHash"],
+        "blockHash":proof.block["hash"], "tokens":tokens});
+    if let Some(a) = allowance {
+        if !observed.contains_key(a["token"].as_str().ok_or_else(bad)?) {
+            return Err(bad());
+        }
+        result["allowance"] = json!({"token":a["token"],"owner":a["owner"],
+            "spender":a["spender"],"after":a["after"]});
+    }
+    Ok(result)
+}
+
+#[test]
+fn allowance_uses_unpartitioned_mapping_seed_and_full_width_amount() {
+    let owner = "0x1111111111111111111111111111111111111111";
+    let spender = "0x2222222222222222222222222222222222222222";
+    let balances = json!({(owner):{"after":"0"}});
+    let mut plan = Plan::new(USDC, &balances).unwrap();
+    plan.include_allowance(&json!({"owner":owner,"spender":spender,"after":U256::MAX.to_string()}))
+        .unwrap();
+    // ABI-encoded slot 10 yields an inner hash starting 0x03 and an outer
+    // hash starting 0xd3, of which only the latter gets the Coreth mask.
+    assert_eq!(
+        plan.allowance,
+        Some((
+            b256!("d2cdd44d7d7ece8c5edc9108997693ec601b7c3096f834862b79eeb60139b9f7"),
+            U256::MAX
+        ))
+    );
+    assert_eq!(plan.slots().len(), 3);
 }
 
 #[test]

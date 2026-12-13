@@ -14,6 +14,7 @@ const UNI: &str = "0x804226ca4edb38e7ef56d16d16e92dc3223347a0";
 
 pub(super) struct Balances {
     pub(super) tokens: Value,
+    pub(super) allowance: Value,
     native: [u128; 2],
     owner: String,
     sell: String,
@@ -66,6 +67,9 @@ impl Balances {
         let fee = u128::from(number(&r["gasUsed"])) * u128::from(number(&r["effectiveGasPrice"]));
         Self {
             tokens,
+            allowance: json!({"token":sell,"owner":owner,"spender":executor,
+                "before":row["before"]["allowance"],"after":row["after"]["allowance"],
+                "behavior":if r["status"]=="0x1" {"DECREMENTED"} else {"REVERTED_UNCHANGED"}}),
             native: [start, start - fee],
             owner: owner.into(),
             sell: sell.into(),
@@ -111,14 +115,40 @@ impl Balances {
             "debug_traceCall" | "eth_call" => {
                 let call = &p[0];
                 let token = call["to"].as_str().unwrap();
-                let suffix = call["data"]
-                    .as_str()
-                    .unwrap()
+                let data = call["data"].as_str().unwrap();
+                let key = if after { "after" } else { "before" };
+                let out = |value: BigUint| {
+                    let word = format!("0x{value:064x}");
+                    if trace {
+                        assert_eq!(p[2]["tracer"], "callTracer");
+                        json!({"output":word})
+                    } else {
+                        json!(word)
+                    }
+                };
+                if data.starts_with("0xdd62ed3e") {
+                    assert_eq!(token, self.sell);
+                    assert_eq!(call["from"], self.owner);
+                    assert_eq!(
+                        data,
+                        format!(
+                            "0xdd62ed3e{:0>64}{:0>64}",
+                            &self.owner[2..],
+                            &self.executor[2..]
+                        )
+                    );
+                    let observed = self.allowance[key]
+                        .as_str()
+                        .unwrap()
+                        .parse::<BigUint>()
+                        .unwrap();
+                    return out(observed + u32::from(after && s == BadAllowance));
+                }
+                let suffix = data
                     .strip_prefix("0x70a08231000000000000000000000000")
                     .unwrap();
                 assert_eq!(suffix.len(), 40);
                 let who = format!("0x{suffix}");
-                let key = if after { "after" } else { "before" };
                 let mut balance = self.tokens[token][&who][key]
                     .as_str()
                     .unwrap()
@@ -135,13 +165,7 @@ impl Balances {
                 if changed && (after || s == Shifted) {
                     balance += 1u32;
                 }
-                let out = format!("0x{balance:064x}");
-                if trace {
-                    assert_eq!(p[2]["tracer"], "callTracer");
-                    json!({"output":out})
-                } else {
-                    json!(out)
-                }
+                out(balance)
             }
             _ => panic!("unexpected LFJ account RPC {method}"),
         }
@@ -155,6 +179,20 @@ impl Balances {
         assert_eq!(balances["nonceAfter"], 10);
         assert_eq!(balances["payerNativeBefore"], self.native[0].to_string());
         assert_eq!(balances["payerNativeAfter"], self.native[1].to_string());
+    }
+
+    pub(super) fn verify_allowance(&self, result: &Value) {
+        assert_eq!(
+            result["settlement"]["balances"]["allowance"],
+            self.allowance
+        );
+        if let Some(proof) = result.get("tokenProof") {
+            let mut expected = self.allowance.clone();
+            let summary = expected.as_object_mut().unwrap();
+            summary.remove("before");
+            summary.remove("behavior");
+            assert_eq!(proof["allowance"], expected);
+        }
     }
 }
 
@@ -177,11 +215,14 @@ async fn exercise(
     cfg.chains[0].genesis_hash = format!("0x{}", "ab".repeat(32));
     cfg.api.lfj_receipt_witness_rpc = witness.url.clone();
     let body = json!({"transactionHash":obs.receipt["transactionHash"],"binding":cases[0].latest["binding"],
-        "checkBalances":true,"checkWitness":matches!(s,Followed|Shifted)});
+        "checkBalances":!matches!(s, Followed | BadAllowance),
+        "checkAllowance":matches!(s, Followed | BadAllowance),
+        "checkWitness":matches!(s,Followed|Shifted)});
     let (status, value) = request(&fresh, &body, &fresh.config.token, &obs.raw).await;
     if s == Followed {
         assert_eq!(status, 200, "{s:?} {}", value["error"]);
         obs.accounts.verify(&value);
+        obs.accounts.verify_allowance(&value);
         assert_eq!(value["witness"]["matched"], true);
     } else {
         assert_eq!(status, 422, "{s:?} {}", value["error"]);
@@ -321,7 +362,14 @@ async fn journal(api: &Api, archive: &Archive, case: &Case, row: &Value) {
 pub(super) async fn check(api: &Api, archive: &Archive, cases: &[Case], rows: &[Value]) {
     use Scenario::*;
     let mut scenarios = vec![
-        Followed, BadNative, BadNonce, BadSell, BadBuy, BadReserve, Shifted,
+        Followed,
+        BadNative,
+        BadNonce,
+        BadSell,
+        BadBuy,
+        BadReserve,
+        Shifted,
+        BadAllowance,
     ];
     if cases[0].latest["binding"].get("lfj_first").is_some() {
         scenarios.extend([BadRefund, BadExecutor]);
@@ -330,6 +378,7 @@ pub(super) async fn check(api: &Api, archive: &Archive, cases: &[Case], rows: &[
         exercise(api, archive, cases, rows, s, &rows[0]["success"]).await;
     }
     exercise(api, archive, cases, rows, BadBuy, &rows[0]["revert"]).await;
-    println!("LFJ independent account reads: {} success/revert pairs, non-last transaction and {} rejections",cases.len(),scenarios.len());
+    exercise(api, archive, cases, rows, BadAllowance, &rows[0]["revert"]).await;
+    println!("LFJ independent account reads: {} success/revert pairs, non-last transaction and {} rejections",cases.len(),scenarios.len()+1);
     journal(api, archive, &cases[0], &rows[0]).await;
 }

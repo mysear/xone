@@ -270,6 +270,8 @@ LFJ 单池和双跳签名专项还会用临时交易验证 `POST /v1/transaction
 
 单池和双跳专项的 `checkTokenProof` 用例根据本地 VM 执行后的余额构造分区存储树，用归档运行码绑定合约和代理实现，覆盖成功、回滚、篡改和重启。可在 dex-router 目录单独运行 `cargo test --offline --locked -p xone-quote-api --lib archived_coreth_token_proofs_at_99661976`，用 99,661,982 的结算状态根核对 99,661,976 的 6 条 WAVAX、3 条 USDC 和 3 条 USDT 归档余额，含零余额。BTC.b 的存储证明仅在受控双跳用例验证。
 
+开启 `checkAllowance` 后，单池和双跳专项会检查实际扣减、回滚后授权不变和重启后保留检查。与 `checkTokenProof` 组合时，还要验证卖币的剩余授权。测试树只对嵌套映射的最终键应用 Coreth 分区规则。使用上述 `XONE_AVALANCHE_RPC` 环境变量，在仓库根目录运行 `node integration/tools/acceptance/lfj_allowance_layout.cjs` 可独立复核存储位置。脚本在本地 Ganache 加载归档合约，写入测试值后通过 WAVAX、BTC.b、两个 USDC 版本及 USDT 的 `allowance` 方法读取。该检查验证合约布局，未验证主网钱包的实际授权。
+
 同一组临时签名还用于 `checkPending` 用例。模拟两个节点对同一笔尚未打包交易的观测，分别篡改签名原文、交易字段与绑定，检查获取原文期间回执出现、双节点状态不一致和强证明缺少回执时的错误。日志恢复用例按未见交易、待打包、成交、失去原回执、重新打包后回滚的顺序复查同一个哈希。仅失去已观察到的回执才计入这组用例的重组次数。
 
 验签登记专项由 Avalanche 单池、双跳和下文 Base 双池的签名用例共同执行。测试在核签请求中开启 `persistBinding`，检查失败时日志不变、重试不重复追加、日志不含签名原文。在首次查询回执前关闭构建服务，再用空报价缓存和原日志启动查询服务。只提交交易哈希和绑定摘要，验证错误摘要被拒绝，并从待打包跟踪到已收录。检查 `SIGNED_BUILD` 对应原报价 ID，且没有将登记视为广播或最终性证据。

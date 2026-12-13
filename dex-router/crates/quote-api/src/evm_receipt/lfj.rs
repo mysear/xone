@@ -42,6 +42,8 @@ struct ReceiptRequest {
     #[serde(default)]
     check_balances: bool,
     #[serde(default)]
+    check_allowance: bool,
+    #[serde(default)]
     check_witness: bool,
     #[serde(default)]
     check_finality: bool,
@@ -99,6 +101,7 @@ pub(super) async fn refresh(
         persist: true,
         check_pending: true,
         check_balances: checks.check_balances,
+        check_allowance: checks.check_allowance,
         check_witness: checks.check_witness,
         check_finality: checks.check_finality,
         check_state_proof: checks.check_state_proof,
@@ -111,7 +114,7 @@ pub(super) async fn refresh(
 async fn observe(api: &Api, mut request: ReceiptRequest, deadline: Instant) -> Result<Value> {
     request.check_witness |= request.check_finality;
     request.check_state_proof |= request.check_token_proof;
-    request.check_balances |= request.check_state_proof;
+    request.check_balances |= request.check_state_proof || request.check_allowance;
     let registered = super::signed_binding(
         api,
         CHAIN,
@@ -165,6 +168,7 @@ async fn observe(api: &Api, mut request: ReceiptRequest, deadline: Instant) -> R
             return Err(err("LFJ_RECEIPT_BINDING_MISMATCH"));
         }
         request.check_balances |= old.check_balances;
+        request.check_allowance |= old.check_allowance;
         request.check_witness |= old.check_witness;
         request.check_state_proof |= old.check_state_proof;
         request.check_token_proof |= old.check_token_proof;
@@ -186,8 +190,13 @@ async fn observe(api: &Api, mut request: ReceiptRequest, deadline: Instant) -> R
     if Instant::now() >= deadline {
         return Err(err("SIMULATION_TIMEOUT"));
     }
-    let saved =
-        journal.lfj_external_record(&request.binding, &result, request.check_balances, revision)?;
+    let saved = journal.lfj_external_record_with_allowance(
+        &request.binding,
+        &result,
+        request.check_balances,
+        request.check_allowance,
+        revision,
+    )?;
     super::annotate_build(
         &mut result,
         journal.signed_build(CHAIN, &request.transaction_hash)?,
@@ -196,6 +205,9 @@ async fn observe(api: &Api, mut request: ReceiptRequest, deadline: Instant) -> R
         "checkFinality":saved.finality.is_some(),"checkStateProof":saved.check_state_proof,
         "checkTokenProof":saved.check_token_proof,"checkPending":saved.check_pending,
         "checkBalances":saved.check_balances,"checkWitness":saved.check_witness,"recovered":recovered});
+    if saved.check_allowance {
+        result["journal"]["checkAllowance"] = json!(true);
+    }
     Ok(result)
 }
 
@@ -326,8 +338,15 @@ async fn query(
     let mut settlement = reconcile_receipt(&proof.block, &receipt, &proof.wire, &request.binding)
         .map_err(|_| err(MISMATCH))?;
     if request.check_balances {
-        settlement["balances"] =
-            balances::check(api, &proof.block, &receipt, &request.binding, &settlement).await?;
+        settlement["balances"] = balances::check(
+            api,
+            &proof.block,
+            &receipt,
+            &request.binding,
+            &settlement,
+            request.check_allowance,
+        )
+        .await?;
         result["balancesVerified"] = json!(true);
     }
     if request.check_state_proof {

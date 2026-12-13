@@ -2206,6 +2206,12 @@ Base 双池与 Avalanche 单池、双跳核签请求支持 `persistBinding`。�
 
 [最终签名回放](integration/artifacts/local/execution-round36.EHH3Qe/clean244.log)通过双向 ExactIn、ExactOut 共 4 笔成交和 4 笔授权少一个原子单位的回滚。[两套未签名网格](integration/artifacts/local/execution-round36.EHH3Qe/replay244.log)保留简化代币账本，Ganache 与 REVM 复算一致。[统一回归](integration/artifacts/local/execution-round36.EHH3Qe/regress244.log)通过 345 项，失败 0 项，默认忽略 36 项。本轮只验证受控环境的交易前后证明，生产回执接口的交易前读数仍依赖节点，未向外部节点广播，现场结算待验。
 
+### 真实兑换第三十七轮（2026-12-13）
+
+[Avalanche 单池与双跳回执](dex-router/crates/quote-api/src/evm_receipt/lfj/balances.rs)新增单笔及批量 `checkAllowance`。复用 [Base 授权规则](dex-router/crates/quote-api/src/evm_receipt/allowance.rs)，核对执行前后卖币授权、实际扣减、无限额度保持及回滚不变。与 `checkTokenProof` 同时启用时，从 Coreth 结算状态根验证剩余额度。版本 17 日志分开保存授权与余额摘要，同块升级保留已有证据，重启后继续检查。
+
+[归档合约](integration/artifacts/local/execution-round37.Myy5mS/layout245.log)中 WAVAX、BTC.b、两版 USDC 和 USDT 的 30 次授权读取符合预期。[单池六组](integration/artifacts/local/execution-round37.Myy5mS/single245.log)和[双跳五组](integration/artifacts/local/execution-round37.Myy5mS/fresh245.log)的成交及回滚分支通过，覆盖证明有效但授权错误、批量升级与见证失败不写盘。独立复算 22 笔执行费一致。[Base 签名回放](integration/artifacts/local/execution-round37.Myy5mS/signed245.log)四组通过。[统一回归](integration/artifacts/local/execution-round37.Myy5mS/regress245.log)通过 347 项，失败 0 项，默认忽略 36 项。授权证明限于结算窗口末块的末笔，执行前额度仍为节点读数。使用受控账本及本地回放，未向外部节点广播，主网现场验收待补。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

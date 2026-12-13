@@ -30,7 +30,7 @@ impl Evidence {
         );
         let mut account = self.accounts[args[0].as_str().unwrap()].clone();
         assert!(account.is_object());
-        tokens::select(&mut account, args, s);
+        tokens::select(&mut account, args, s, &obs.accounts.allowance);
         if s == Scenario::AlteredProof && args[0] == obs.receipt["from"] {
             account["accountProof"][0] = json!("0xc0");
         }
@@ -103,7 +103,7 @@ pub(super) fn attach(obs: &mut Observation, archive: &Archive, row: &Value, s: S
     };
     let mut accounts = json!({});
     let mut leaves = Vec::new();
-    let contracts = tokens::contracts(archive, &obs.accounts.tokens, s);
+    let contracts = tokens::contracts(archive, &obs.accounts.tokens, &obs.accounts.allowance, s);
     let base = [
         (
             caller,
@@ -288,6 +288,7 @@ async fn independent_checks(api: &Api, obs: &Arc<Observation>, binding: &Value) 
             assert_eq!(journal["revision"], 1);
             assert_eq!(journal["recovered"], recovered);
             assert_eq!(journal["checkTokenProof"], tokens);
+            assert!(journal.get("checkAllowance").is_none());
             if tokens {
                 verify_tokens(obs, &result);
             } else {
@@ -344,6 +345,20 @@ pub(super) async fn check(api: &Api, archive: &Archive, cases: &[Case], rows: &[
     }
     let obs = Arc::new(build(Found, sample));
     independent_checks(api, &obs, &case.latest["binding"]).await;
+    // Commit the wrong remaining allowance under an otherwise valid root.
+    // Balance-only proofs still succeed at this root.
+    let bad = Arc::new(build(WrongAllowanceLeaf, sample));
+    let mut b = body(&bad);
+    b["checkTokenProof"] = json!(true);
+    let (status, result) = query(api, bad.clone(), [Found; 2], b.clone(), None).await;
+    assert_eq!(status, 200, "{}", result["error"]);
+    verify_tokens(&bad, &result);
+    assert!(result["tokenProof"].get("allowance").is_none());
+    assert!(result["settlement"]["balances"].get("allowance").is_none());
+    b["checkAllowance"] = json!(true);
+    let (status, result) = query(api, bad, [Found; 2], b, None).await;
+    assert_eq!(status, 422);
+    assert_eq!(result["error"], "EVM_NODE_RECEIPT_MISMATCH");
     // Set the same bit in every USDC word while leaving balanceOf unchanged.
     // The two archived implementations interpret it differently.
     let high = Arc::new(build(UsdcHighBit, sample));
@@ -380,19 +395,21 @@ pub(super) async fn check(api: &Api, archive: &Archive, cases: &[Case], rows: &[
         assert_eq!(status, 422, "{s:?} {}", result["error"]);
         assert_eq!(result["error"], "EVM_NODE_RECEIPT_MISMATCH", "{s:?}");
     }
-    for (case, row) in cases.iter().zip(rows).skip(1) {
+    for (case, row) in cases.iter().zip(rows) {
         for outcome in ["success", "revert"] {
             let mut branch = mined(archive, case, &row[outcome], Found, None);
             attach(&mut branch, archive, &row[outcome], Found);
             let branch = Arc::new(branch);
             let b = json!({"transactionHash":branch.receipt["transactionHash"],
-                "binding":case.latest["binding"], "checkTokenProof":true});
+                "binding":case.latest["binding"], "checkTokenProof":true, "checkAllowance":true});
             let (status, result) = query(api, branch.clone(), [Found; 2], b, None).await;
             assert_eq!(status, 200, "{outcome} {}", result["error"]);
             verify_proof(&branch, &result);
             verify_tokens(&branch, &result);
+            branch.accounts.verify_allowance(&result);
         }
     }
+    println!("LFJ allowance proofs: {} success/revert pairs and a valid trie with wrong allowance checked", cases.len());
     if obs.child.is_some() {
         // Query the first execution in a multi-block window. Even a valid
         // account path at its terminal root cannot certify an earlier state.

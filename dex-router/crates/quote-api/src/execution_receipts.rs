@@ -710,6 +710,81 @@ mod tests {
     }
 
     #[test]
+    fn external_lfj_allowance_upgrade_preserves_prior_evidence_and_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lfj");
+        let mut j = Journal::open(&path, 1).unwrap();
+        let (binding, mut result) = lfj_observation(&base_observation("base").1);
+        result["pending"] = json!({"nonce":"9"});
+        result["status"] = json!("PENDING");
+        j.lfj_external_record(&binding, &result, true, 0).unwrap();
+        j.lfj_external_record_with_allowance(&binding, &result, true, true, 1)
+            .unwrap();
+        drop(j);
+        let mut j = Journal::open(&path, 1).unwrap();
+        let old = j
+            .lfj_external_load(
+                result["transactionHash"].as_str().unwrap(),
+                binding["binding_hash"].as_str().unwrap(),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(old.check_pending && old.check_allowance);
+        assert_eq!(old.revision, 2);
+        assert!(j.lfj_external_record(&binding, &result, true, 2).is_err());
+        result["pending"] = Value::Null;
+        result["status"] = json!("SUCCESS");
+        result["blockHash"] = json!(format!("0x{}", "ab".repeat(32)));
+        result["receiptCommitment"] = json!({"anchorHash":result["blockHash"]});
+        result["settlement"] = json!({"status":"SUCCESS","spent":"100000000000000",
+            "received":"134","nonce":"9","gasUsed":"146474","effectiveGasPrice":"100000007",
+            "nativeFee":"14647401025318","intermediateDelivered":"0","intermediateSpent":"0",
+            "intermediateSurplus":"0","balances":{"nonceAfter":10}});
+        result["stateProof"] = json!({"nonceAfter":10});
+        result["tokenProof"] = json!({"tokens":{}});
+        let path = dir.path().join("upgrade");
+        let mut j = Journal::open(&path, 1).unwrap();
+        j.lfj_external_record(&binding, &result, true, 0).unwrap();
+        let a = &binding["allowance"];
+        let mut allowance = json!({"token":a["token"],"owner":a["owner"],
+            "spender":a["spender"],"after":"0"});
+        result["tokenProof"]["allowance"] = allowance.clone();
+        allowance["before"] = a["amount"].clone();
+        allowance["behavior"] = json!("DECREMENTED");
+        result["settlement"]["balances"]["allowance"] = allowance;
+        let mut changed = result.clone();
+        changed["tokenProof"]["tokens"] = json!({"changed":{}});
+        assert!(j
+            .lfj_external_record_with_allowance(&binding, &changed, true, true, 1)
+            .is_err());
+        let mut changed = result.clone();
+        changed["settlement"]["balances"]["nonceAfter"] = json!(11);
+        assert!(j
+            .lfj_external_record_with_allowance(&binding, &changed, true, true, 1)
+            .is_err());
+        j.lfj_external_record_with_allowance(&binding, &result, true, true, 1)
+            .unwrap();
+        drop(j);
+        let mut j = Journal::open(&path, 1).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let repeated = j
+            .lfj_external_record_with_allowance(&binding, &result, true, true, 2)
+            .unwrap();
+        assert_eq!(repeated.revision, 2);
+        result["tokenProof"]["allowance"]["after"] = json!("1");
+        assert!(j
+            .lfj_external_record_with_allowance(&binding, &result, true, true, 2)
+            .is_err());
+        result["settlement"]["balances"]["allowance"]["before"] = json!("100000000000001");
+        result["settlement"]["balances"]["allowance"]["after"] = json!("1");
+        assert!(
+            matches!(j.lfj_external_record_with_allowance(&binding,&result,true,true,2),
+            Err(e) if e.0 == "RECEIPT_JOURNAL_CONFLICT")
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
     fn external_lfj_reopens_with_solana_and_base_and_rejects_stale_writer() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mixed");

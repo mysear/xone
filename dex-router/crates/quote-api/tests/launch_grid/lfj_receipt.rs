@@ -63,6 +63,8 @@ enum Scenario {
     TargetOnly,
     Followed,
     BadNative,
+    BadAllowance,
+    WrongAllowanceLeaf,
     BadNonce,
     BadSell,
     BadBuy,
