@@ -192,6 +192,10 @@ ExactIn 调用 `executeExactIn`，把第一跳实际收到的 USDC 全部投入�
 
 `NOT_OBSERVED` 表示未查到回执。成交时 `SUCCESS` 的收付依据 ERC-20 转账与两侧对应的池事件，双跳中间退款见 `settlement.intermediateSurplus`。`REVERTED` 的收付为零，仍按签名中的费率上限、区块基础费和实际 Gas 核算费用。事件核账不提供独立账户余额证明。接口不提交交易，也不将调用方提供的绑定认定为已验证报价。
 
+请求中指定 `"checkBalances":true` 时，节点须支持带交易索引的 `debug_traceCall`。服务按执行区块哈希读取交易前状态。非末笔使用下一笔交易前的状态作为执行后状态，末笔使用同一区块的最终余额。Helicon 下仍按执行块查询。核对付款人 nonce、AVAX 扣费、代币支出、收款人实收及池余额。双跳还核对 USDC 退款和执行器余额。结果见 `settlement.balances`，其中 `tokens` 按代币和账户地址索引。余额来自节点观测，未验证状态树证明。
+
+配置 `api.transaction_receipt_journal` 后，可在首次查询时提交完整 `binding` 和 `"persist":true`。重启后用 `{"transactionHash":"0x…","bindingHash":"…","persist":true}` 恢复原绑定并重新查询节点。已开启的余额核对和双节点复核会继续执行。重复的相同观测不追加记录。日志与 Base 和 Solana 共用文件锁及 16 MiB 容量，启用前应确保所有读取此文件的版本均支持该格式。LFJ 记录不保存签名交易原文。
+
 Base 的 `aerodrome-slipstream-context` 池可与表中的 Base 池组合。动态费用按调用者的原始地址计算，缺少相应费用记录时该池不能参与报价。共享池按执行顺序更新价格、奖励和预言机观测。组合报价在 `quality.pathPolicy` 中标为 `BASE_SLIPSTREAM_SINGLE_ROUTE_ORIGIN_BOUND_EXTERNAL_CALLBACK_FUNDING` 或 `BASE_SLIPSTREAM_ORDERED_ROUTES_ORIGIN_BOUND_EXTERNAL_CALLBACK_FUNDING`。
 
 其中 Base WETH/USDC 的指定 Slipstream 和 Uniswap V3 两条直达路线可用 [base_v3_split](crates/execution-plan/src/base_v3_split.rs) 生成 [BaseV3Split](evm/BaseV3Split.sol) 的未签名交易和授权额度。仅限普通账户本人调用，使用计划指定的收款人和顺序。合约按秒检查期限，编码最后一个严格早于报价到期毫秒的整秒。

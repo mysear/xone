@@ -5,6 +5,8 @@ use super::{
     signed::{Case, TENANT},
     Api,
 };
+#[path = "lfj_receipt_accounts.rs"]
+mod accounts;
 #[path = "../common/receipt_wire.rs"]
 mod wire;
 use alloy_primitives::keccak256;
@@ -52,6 +54,17 @@ enum Scenario {
     Delayed,
     ChangedNeighbor,
     TargetOnly,
+    Followed,
+    BadNative,
+    BadNonce,
+    BadSell,
+    BadBuy,
+    BadReserve,
+    BadRefund,
+    BadExecutor,
+    Shifted,
+    Replacement,
+    NewAnchor,
 }
 
 fn number(v: &Value) -> u64 {
@@ -129,16 +142,20 @@ fn transfer(token: &str, from: &str, to: &str, value: &Value) -> Value {
     json!({"address":token,"topics":[format!("{:#x}",keccak256(b"Transfer(address,address,uint256)")),topic(from),topic(to)],"data":format!("0x{amount:064x}")})
 }
 
+fn recipient(b: &Value) -> String {
+    let abi = bytes(&b["transaction"]["data"]);
+    let offset = if b.get("lfj_first").is_some() { 2 } else { 3 };
+    format!(
+        "0x{}",
+        hex::encode(&abi[16 + 32 * offset..36 + 32 * offset])
+    )
+}
+
 fn events(case: &Case, receipt: &Value, s: Scenario) -> Vec<Value> {
     let b = &case.latest["binding"];
     let owner = b["transaction"]["from"].as_str().unwrap();
     let executor = b["transaction"]["to"].as_str().unwrap();
-    let abi = bytes(&b["transaction"]["data"]);
-    let offset = if b.get("lfj_first").is_some() { 2 } else { 3 };
-    let recipient = &format!(
-        "0x{}",
-        hex::encode(&abi[16 + 32 * offset..36 + 32 * offset])
-    );
+    let recipient = &recipient(b);
     let sell = b["allowance"]["token"].as_str().unwrap();
     let pool_events = receipt["logs"].as_array().unwrap();
     let mut logs = Vec::new();
@@ -222,6 +239,7 @@ fn events(case: &Case, receipt: &Value, s: Scenario) -> Vec<Value> {
 }
 
 struct Observation {
+    accounts: accounts::Balances,
     block: Value,
     child: Option<Value>,
     window: Option<Window>,
@@ -349,19 +367,36 @@ fn mined(
     }
     let mut raw = case.signed_transaction.clone();
     wires.push(bytes(&json!(raw)));
-    block["transactionsRoot"] = json!(root(&wires));
-    if s == WrongTransactionRoot {
-        block["transactionsRoot"] = bad.clone();
-    }
     if s == WrongWire {
         raw = "0x02".into();
     }
     hashes.push(tx_hash.clone());
+    if s == Followed {
+        let (other, _) = prior.as_mut().unwrap();
+        other["transactionIndex"] = hex_num(1);
+        r["transactionIndex"] = hex_num(0);
+        block["gasUsed"] = r["cumulativeGasUsed"].clone();
+        other["cumulativeGasUsed"] = block["gasUsed"].clone();
+        r["cumulativeGasUsed"] = hex_num(gas);
+        receipt_root = json!(root(&[receipt_wire(&mut r), receipt_wire(other)]));
+        wires.reverse();
+        hashes.reverse();
+    }
+    block["transactionsRoot"] = if s == WrongTransactionRoot {
+        bad.clone()
+    } else {
+        json!(root(&wires))
+    };
     block["transactions"] = json!(hashes);
     block["parentHash"] = original;
     block["number"] = hex_num(height);
     block["timestamp"] = hex_num(time);
-    block["gasUsed"] = r["cumulativeGasUsed"].clone();
+    if s != Followed {
+        block["gasUsed"] = r["cumulativeGasUsed"].clone();
+    }
+    if s == Replacement {
+        block["stateRoot"] = json!(format!("0x{}", "aa".repeat(32)));
+    }
     if hel {
         // SAE header gas is not the sum of this execution block's receipts.
         block["gasUsed"] = archive.header["gasUsed"].clone();
@@ -410,6 +445,9 @@ fn mined(
             next["logsBloom"] = json!(format!("0x{}", "00".repeat(256)));
         }
         next["receiptsRoot"] = receipt_root;
+        if s == NewAnchor {
+            next["stateRoot"] = json!(format!("0x{}", "55".repeat(32)));
+        }
         commit(&mut next);
         next
     });
@@ -420,6 +458,7 @@ fn mined(
     };
     assert!(code.is_string());
     Observation {
+        accounts: accounts::Balances::new(case, obs, &r),
         block,
         child,
         window: None,
@@ -483,6 +522,7 @@ fn respond(obs: &Observation, s: Scenario, count: &AtomicUsize, req: Value) -> J
         "eth_getBlockReceipts" => {
             assert_eq!(params, &json!([block["hash"]]));
             match &obs.previous {
+                Some((r, _)) if s == Followed => json!([obs.receipt, r]),
                 Some((r, _)) => json!([r, obs.receipt]),
                 None => json!([obs.receipt]),
             }
@@ -509,7 +549,7 @@ fn respond(obs: &Observation, s: Scenario, count: &AtomicUsize, req: Value) -> J
             );
             obs.code.clone()
         }
-        other => panic!("unexpected LFJ RPC {other}"),
+        method => obs.accounts.respond(obs, s, method, params),
     };
     Json(json!({"jsonrpc":"2.0","id":req["id"],"result":result}))
 }
@@ -529,6 +569,28 @@ async fn serve(obs: Arc<Observation>, s: Scenario) -> Node {
     );
     let task = tokio::spawn(async move { axum::serve(listener, stub).await.unwrap() });
     Node { url, reads, task }
+}
+
+async fn request(fresh: &Api, body: &Value, token: &str, wire: &str) -> (u16, Value) {
+    let response = fresh
+        .handler()
+        .oneshot(
+            Request::post("/v1/transactions/lfj/receipt")
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    let value: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 1 << 20).await.unwrap()).unwrap();
+    assert!(!value
+        .to_string()
+        .to_ascii_lowercase()
+        .contains(&wire[wire.len() - 48..]));
+    (status, value)
 }
 
 async fn verify(
@@ -562,6 +624,7 @@ async fn verify(
     let mut body = json!({
         "transactionHash":obs.receipt["transactionHash"],
         "binding":case.latest["binding"],
+        "checkBalances":s==Found,
         "checkWitness":witness.is_some()||s==MissingWitness
     });
     if s == WrongBinding {
@@ -572,25 +635,7 @@ async fn verify(
     } else {
         fresh.config.token.as_str()
     };
-    let response = fresh
-        .handler()
-        .oneshot(
-            Request::post("/v1/transactions/lfj/receipt")
-                .header("authorization", format!("Bearer {token}"))
-                .header("content-type", "application/json")
-                .body(Body::from(body.to_string()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let status = response.status().as_u16();
-    let value: Value =
-        serde_json::from_slice(&to_bytes(response.into_body(), 1 << 20).await.unwrap()).unwrap();
-    let wire = &case.signed_transaction;
-    assert!(!value
-        .to_string()
-        .to_ascii_lowercase()
-        .contains(&wire[wire.len() - 48..]));
+    let (status, value) = request(&fresh, &body, token, &case.signed_transaction).await;
     let (expected, error) = match s {
         Observer => (403, "TENANT_POLICY_DENIED"),
         WrongGenesis => (422, "EVM_RPC_WRONG_GENESIS"),
@@ -613,11 +658,15 @@ async fn verify(
         "broadcast",
         "verified",
         "quoteVerified",
-        "balancesVerified",
     ] {
         assert_eq!(value[key], false, "{s:?} {key}");
     }
     assert_eq!(value["transactionHash"], obs.receipt["transactionHash"]);
+    if s == Found {
+        obs.accounts.verify(&value);
+    } else {
+        assert_eq!(value["balancesVerified"], false);
+    }
     if s == Absent {
         assert_eq!(value["status"], "NOT_OBSERVED");
         assert!(value["settlement"].is_null());
@@ -732,6 +781,7 @@ pub(super) async fn check(api: &Api, archive: &Archive, cases: &[Case], rows: &[
         let prefix = (s == Paired).then_some((&cases[1], &rows[1]["revert"]));
         verify(api, archive, &cases[0], &rows[0]["success"], s, prefix).await;
     }
+    accounts::check(api, archive, cases, rows).await;
     println!(
         "LFJ receipt HTTP: {} successes and reverts, absence, paired witness and {} rejections",
         cases.len(),

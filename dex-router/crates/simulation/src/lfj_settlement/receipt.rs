@@ -36,6 +36,34 @@ fn route(binding: &Value) -> Result<Route> {
     }
 }
 
+/// Addresses for independent account reads, derived from the authenticated
+/// call layout and pinned pools even for a reverted swap with no logs.
+pub struct ReceiptAccounts {
+    pub caller: String,
+    pub recipient: String,
+    pub executor: String,
+    pub sell: &'static str,
+    pub buy: &'static str,
+    pub first: &'static str,
+    pub last: &'static str,
+    pub intermediate: Option<&'static str>,
+}
+
+pub fn receipt_accounts(binding: &Value) -> Result<ReceiptAccounts> {
+    let Route { swap, mixed } = route(binding).map_err(|_| bad())?;
+    let pools = ledger::route(swap.sell_x, mixed.is_some());
+    Ok(ReceiptAccounts {
+        caller: swap.tx.from,
+        recipient: swap.recipient,
+        executor: swap.tx.to,
+        sell: pools.sell,
+        buy: pools.buy,
+        first: pools.first,
+        last: pools.last,
+        intermediate: mixed.is_some().then_some(USDC),
+    })
+}
+
 /// Check the self-contained call and commitment before making any RPC.
 pub fn validate_receipt_binding(binding: &Value) -> Result<()> {
     route(binding).map(drop).map_err(|_| bad())

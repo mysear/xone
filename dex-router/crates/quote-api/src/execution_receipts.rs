@@ -11,6 +11,7 @@ use xone_domain::{err, hash, Result};
 use xone_execution_plan::Context;
 mod base;
 mod lfj;
+mod lfj_external;
 pub(crate) use base::BaseRecord;
 pub use lfj::LfjReplayJournal;
 
@@ -90,6 +91,7 @@ enum StoredReceipt {
     Base(BaseRecord),
     Lfj(lfj::Record),
     LfjBranch(lfj::Branch),
+    LfjExternal(lfj_external::Record),
 }
 pub struct Journal {
     file: File,
@@ -98,6 +100,7 @@ pub struct Journal {
     lfj_records: BTreeMap<u64, lfj::Record>,
     lfj_blocks: BTreeMap<String, String>,
     lfj_chain: lfj::Chain,
+    lfj_external: BTreeMap<(String, String), lfj_external::History>,
     sequence: u64,
     last_hash: String,
     max_pending: usize,
@@ -106,7 +109,11 @@ pub struct Journal {
 }
 impl Journal {
     fn record_count(&self) -> usize {
-        self.records.len() + self.base_records.len() + self.lfj_records.len() + self.lfj_chain.len()
+        self.records.len()
+            + self.base_records.len()
+            + self.lfj_records.len()
+            + self.lfj_chain.len()
+            + self.lfj_external.len()
     }
     pub fn open(path: &Path, max_pending: usize) -> Result<Self> {
         if !(1..=256).contains(&max_pending) {
@@ -172,6 +179,7 @@ impl Journal {
             lfj_records: BTreeMap::new(),
             lfj_blocks: BTreeMap::new(),
             lfj_chain: lfj::Chain::default(),
+            lfj_external: BTreeMap::new(),
             sequence: 0,
             last_hash: "0".repeat(64),
             max_pending,
@@ -209,6 +217,7 @@ impl Journal {
                 StoredReceipt::Base(r) => journal.restore_base(r)?,
                 StoredReceipt::Lfj(r) => journal.restore_lfj(r)?,
                 StoredReceipt::LfjBranch(r) => journal.restore_lfj_branch(r)?,
+                StoredReceipt::LfjExternal(r) => journal.restore_lfj_external(r)?,
             }
             if journal.record_count() > MAX_RECORDS {
                 return Err(err("RECEIPT_JOURNAL_LIMIT"));
@@ -498,6 +507,100 @@ mod tests {
             "blockHash":null,"blockNumber":null,"transactionIndex":null,
             "status":"NOT_OBSERVED","settlement":null});
         (binding, obs)
+    }
+
+    #[test]
+    fn external_lfj_reopens_with_solana_and_base_and_rejects_stale_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mixed");
+        let mut journal = Journal::open(&path, 1).unwrap();
+        let intent = receipt();
+        journal.reserve(intent.clone()).unwrap();
+        let (base, prior) = base_observation("base");
+        journal.base_record(&base, &prior, false, 0).unwrap();
+
+        // Same transaction hash as Base, but an independently committed
+        // WAVAX -> USDC ExactIn call. The production binding decoder runs
+        // both when recording and on restart.
+        let selector = alloy_primitives::keccak256(
+            b"execute(bool,bool,address,address,uint256,uint256,uint256)",
+        );
+        let mut data = format!("0x{}", hex::encode(&selector[..4]));
+        for word in [0u64, 1, 101, 102, 100_000_000_000_000, 130, 1_800_000_000] {
+            data.push_str(&format!("{word:064x}"));
+        }
+        let payer = format!("0x{:040x}", 101);
+        let target = format!("0x{:040x}", 103);
+        let mut binding = json!({
+            "transaction":{"chain_key":"evm:43114","from":payer,"to":target,"value":"0","data":data},
+            "executor":{"target":target,"code_sha256":"a".repeat(64)},
+            "allowance":{"owner":payer,"spender":target,"amount":"100000000000000",
+                "token":"0xb31f66aa3c1e785363f0875a1b74e27b85fd66c7"},
+            "pool_state_hashes":{"0xd446eb1660f766d533beceef890df7a69d26f7d1":"b".repeat(64)},
+            "min_output":"130","max_input":"100000000000000","expected_output":"134",
+            "output_surplus":"0","exact_out":false,"plan_hash":"c".repeat(64),"binding_hash":""
+        });
+        binding["binding_hash"] = hash(&("lfj-single/1", &binding)).unwrap().into();
+        let tx = prior["transactionHash"].as_str().unwrap();
+        let id = binding["binding_hash"].as_str().unwrap();
+        let mut absent = prior.clone();
+        absent["chainKey"] = json!("evm:43114");
+        absent["genesisHash"] = json!(format!("0x{}", "12".repeat(32)));
+        absent["bindingHash"] = json!(id);
+        absent["balancesVerified"] = json!(false);
+        journal
+            .lfj_external_record(&binding, &absent, false, 0)
+            .unwrap();
+        let first = journal.lfj_external_load(tx, id).unwrap().unwrap();
+        let slow = journal.lfj_external_load(tx, id).unwrap().unwrap();
+        assert_eq!(first.revision, slow.revision);
+        let mut mined = absent.clone();
+        mined["status"] = json!("SUCCESS");
+        mined["blockHash"] = json!(format!("0x{}", "ab".repeat(32)));
+        mined["blockNumber"] = json!("0x10");
+        mined["transactionIndex"] = json!("0x0");
+        mined["receiptCommitment"] = json!({"kind":"coreth","anchorHash":mined["blockHash"],
+            "windowStart":"0x10","windowEnd":"0x10","anchorNumber":"0x10",
+            "receiptsRoot":format!("0x{}", "cd".repeat(32))});
+        mined["settlement"] = json!({"status":"SUCCESS","spent":"100000000000000",
+            "received":"134","nonce":"9","gasUsed":"146474","effectiveGasPrice":"100000007",
+            "nativeFee":"14647401025318","intermediateDelivered":"0","intermediateSpent":"0",
+            "intermediateSurplus":"0"});
+        journal
+            .lfj_external_record(&binding, &mined, false, first.revision)
+            .unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert!(matches!(
+            journal.lfj_external_record(&binding, &absent, false, slow.revision),
+            Err(e) if e.0 == "RECEIPT_JOURNAL_CONFLICT"
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        drop(journal);
+        let mut restored = Journal::open(&path, 1).unwrap();
+        assert_eq!(
+            restored.get(&intent.signature).unwrap().state,
+            State::Submitting
+        );
+        let base_id = prior["bindingHash"].as_str().unwrap();
+        assert_eq!(
+            restored
+                .base_load(tx, base_id)
+                .unwrap()
+                .unwrap()
+                .observation,
+            prior
+        );
+        let loaded = restored.lfj_external_load(tx, id).unwrap().unwrap();
+        assert_eq!(loaded.binding, binding);
+        assert_eq!((loaded.revision, loaded.reorganizations), (2, 0));
+        assert_eq!(
+            restored
+                .lfj_external_record(&binding, &mined, false, 2)
+                .unwrap()
+                .revision,
+            2
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 
     #[test]

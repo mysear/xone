@@ -1,7 +1,7 @@
-//! Observe an externally submitted Avalanche swap. No signing, submission,
-//! storage or finality claim. The caller supplies the execution binding.
+//! Observe an externally submitted Avalanche swap. Optional journal recovery
+//! restores the binding, never a cached answer or a finality claim.
 use super::{
-    base_split::{binding_value, digest},
+    base_split::{binding_digest, binding_value, digest},
     err, json, quantity_u64, receipt_hex, rpc, Api, Result, Value,
 };
 use crate::{
@@ -22,6 +22,7 @@ use std::{
 use xone_config::LfjSingleExecutor;
 use xone_simulation::lfj_settlement::{reconcile_receipt, validate_receipt_binding};
 
+mod balances;
 mod coreth;
 const CHAIN: &str = "evm:43114";
 const INVALID: &str = "INVALID_RECEIPT_REQUEST";
@@ -31,8 +32,14 @@ const MISMATCH: &str = "EVM_NODE_RECEIPT_MISMATCH";
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ReceiptRequest {
     transaction_hash: String,
-    #[serde(deserialize_with = "binding_value")]
+    #[serde(default, deserialize_with = "binding_value")]
     binding: Value,
+    #[serde(default, deserialize_with = "binding_digest")]
+    binding_hash: Option<String>,
+    #[serde(default)]
+    persist: bool,
+    #[serde(default)]
+    check_balances: bool,
     #[serde(default)]
     check_witness: bool,
 }
@@ -52,6 +59,10 @@ pub(crate) async fn receipt(
         .transaction_hash
         .strip_prefix("0x")
         .is_some_and(digest)
+        || match &request.binding_hash {
+            Some(id) => !request.persist || !request.binding.is_null() || !digest(id),
+            None => request.binding.is_null(),
+        }
     {
         return Err(failure(err(INVALID)));
     }
@@ -60,14 +71,70 @@ pub(crate) async fn receipt(
         .clone()
         .try_acquire_owned()
         .map_err(|_| failure(err("RATE_LIMITED")))?;
-    tokio::time::timeout_at(deadline.into(), observe(&api, &request))
+    tokio::time::timeout_at(deadline.into(), observe(&api, request, deadline))
         .await
         .map_err(|_| simulation_failure(Failure::new("SIMULATION_TIMEOUT", "lfj_receipt")))?
         .map(Json)
         .map_err(failure)
 }
 
-async fn observe(api: &Api, request: &ReceiptRequest) -> Result<Value> {
+async fn observe(api: &Api, mut request: ReceiptRequest, deadline: Instant) -> Result<Value> {
+    if !request.persist {
+        return query_nodes(api, &request).await;
+    }
+    let journal = api
+        .receipts
+        .as_ref()
+        .ok_or_else(|| err("RECEIPT_JOURNAL_UNAVAILABLE"))?;
+    let id = request
+        .binding_hash
+        .as_deref()
+        .or_else(|| request.binding["binding_hash"].as_str())
+        .filter(|id| digest(id))
+        .ok_or_else(|| err("LFJ_RECEIPT_BINDING_MISMATCH"))?;
+    let previous = journal
+        .lock()
+        .map_err(|_| err("RECEIPT_LOCK"))?
+        .lfj_external_load(&request.transaction_hash, id)?;
+    let recovered = request.binding_hash.is_some();
+    let revision = if let Some(old) = previous {
+        if !api
+            .config
+            .config
+            .chains
+            .iter()
+            .any(|c| c.key == CHAIN && c.genesis_hash == old.genesis_hash)
+        {
+            return Err(err("EVM_RPC_WRONG_GENESIS"));
+        }
+        if recovered {
+            request.binding = old.binding;
+        } else if request.binding != old.binding {
+            return Err(err("LFJ_RECEIPT_BINDING_MISMATCH"));
+        }
+        request.check_balances |= old.check_balances;
+        request.check_witness |= old.check_witness;
+        old.revision
+    } else if recovered {
+        return Err(err("RECEIPT_NOT_FOUND"));
+    } else {
+        0
+    };
+    // Never hold the file lock's mutex across the RPC calls. A concurrent
+    // refresh must still match our revision when we commit the observation.
+    let mut result = query_nodes(api, &request).await?;
+    let mut journal = journal.lock().map_err(|_| err("RECEIPT_LOCK"))?;
+    if Instant::now() >= deadline {
+        return Err(err("SIMULATION_TIMEOUT"));
+    }
+    let saved =
+        journal.lfj_external_record(&request.binding, &result, request.check_balances, revision)?;
+    result["journal"] = json!({"revision":saved.revision,"reorganizations":saved.reorganizations,
+        "checkBalances":saved.check_balances,"checkWitness":saved.check_witness,"recovered":recovered});
+    Ok(result)
+}
+
+async fn query_nodes(api: &Api, request: &ReceiptRequest) -> Result<Value> {
     let config = &api.config.config;
     let binding = &request.binding;
     let executors = if binding.get("lfj_first").is_some() {
@@ -171,8 +238,13 @@ async fn query(
     if bytes.is_empty() || hex::encode(Sha256::digest(&bytes)) != executor.code_sha256 {
         return Err(err(MISMATCH));
     }
-    let settlement = reconcile_receipt(&proof.block, &receipt, &proof.wire, &request.binding)
+    let mut settlement = reconcile_receipt(&proof.block, &receipt, &proof.wire, &request.binding)
         .map_err(|_| err(MISMATCH))?;
+    if request.check_balances {
+        settlement["balances"] =
+            balances::check(api, &proof.block, &receipt, &request.binding, &settlement).await?;
+        result["balancesVerified"] = json!(true);
+    }
     proof.recheck(api).await?;
     result["status"] = settlement["status"].clone();
     result["settlement"] = settlement;

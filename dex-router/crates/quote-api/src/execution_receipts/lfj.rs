@@ -98,20 +98,20 @@ impl Report {
     }
 }
 
-fn digest(value: &str) -> bool {
+pub(super) fn digest(value: &str) -> bool {
     value.len() == 64
         && value
             .bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
-fn hex_hash(value: &str) -> bool {
+pub(super) fn hex_hash(value: &str) -> bool {
     value
         .strip_prefix("0x")
         .is_some_and(|v| digest(v) && v.bytes().any(|b| b != b'0'))
 }
 
-fn decimal(value: &str) -> Result<u64> {
+pub(super) fn decimal(value: &str) -> Result<u64> {
     value
         .parse::<u64>()
         .ok()

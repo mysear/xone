@@ -41,7 +41,7 @@ struct ReceiptRequest {
     persist: bool,
 }
 
-fn binding_digest<'de, D: de::Deserializer<'de>>(
+pub(super) fn binding_digest<'de, D: de::Deserializer<'de>>(
     d: D,
 ) -> std::result::Result<Option<String>, D::Error> {
     String::deserialize(d).map(Some)

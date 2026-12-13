@@ -2106,6 +2106,16 @@ Avalanche LFJ 本地回放增加[连续分支日志](dex-router/crates/quote-api
 
 本地专项用原池执行结果补入受控代币事件并重新计算承诺。独立验收另核对三组 Avalanche 归档的 25 个区块头及 11 笔交易，未将这些归档作为本接口的真实成交样本。尚需补独立余额核对、外部回执持久化与恢复、现场及终局验收。未广播，生产准入关闭。
 
+### 真实兑换第二十二轮（2026-12-13）
+
+Avalanche 外部回执接口新增[独立余额核对](dex-router/crates/quote-api/src/evm_receipt/lfj/balances.rs)和[版本 6 持久化](dex-router/crates/quote-api/src/execution_receipts/lfj_external.rs)。`checkBalances` 按交易索引查询实际收付、池余额、AVAX 费用、nonce、USDC 退款和执行器余额。启用 `persist` 后，可用交易及绑定摘要恢复并重新查询，保留已启用的见证和余额核验要求。日志保存未签名绑定、结算及证据摘要。执行块或 Helicon 结算锚被替换、回执消失及重新出现均有复验。
+
+[单池](integration/artifacts/local/execution-round22.qXmveH/resingle230.log)及[双跳](integration/artifacts/local/execution-round22.qXmveH/final230.log)通过 11 组成功与回滚、2 个非末笔用例和 16 个余额异常拒绝，分别验证 8 次及 7 次日志修订。修复了测试辅助方法的可见范围及交换交易顺序后重算交易根的问题。[旧模板](integration/artifacts/local/execution-round22.qXmveH/old230.log)和 [Base](integration/artifacts/local/execution-round22.qXmveH/rebase230.log)兼容复验通过。
+
+[统一回归](integration/artifacts/local/execution-round22.qXmveH/regress230.log)通过 328 项，失败 0 项，默认忽略 36 项，本轮相关专项已另跑。Solana、Base、LFJ 共用日志重启及陈旧修订拒绝测试通过。
+
+本轮余额来自受控节点的交易前后观测，未完成独立状态树证明、真实主网交易和终局验收。未对外广播，生产准入关闭。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)
