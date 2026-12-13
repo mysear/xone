@@ -1868,6 +1868,14 @@ Avalanche C-Chain 双地址 ExactOut 支持 LFJ v2.1 与 Uniswap V3 双向多跳
 
 [Rust 回归与四组快照](integration/artifacts/local/quote-round201.G56Olp/asuite201.log) 常规 372 项通过、11 项忽略，另显式运行的 4 项通过，金额、限额、路径、分配和快照与上版一致。首次 Python 校验缺少尚未生成的 VM 报告。[改按依赖顺序复验](integration/artifacts/local/quote-round201.G56Olp/aparity201.log) 56 份 EVM 离线原合约、16 份本地 Bank 数学核对及 Python 18 项均通过。[Geth 与前端联验](integration/artifacts/local/quote-round201.G56Olp/ageth201.log) 含归档共 4 份报价通过，拒绝 152 份错配输入。独立复审和验收通过，现场验收后置。
 
+### 最佳兑换量第七十三轮（2026-12-13）
+
+[八链固定单池复验](integration/README.md#八链固定单池金额与计划复验) 统一复核 8 条链、16 个组合。以 `ebbbf0fb` 的 Router 和 Parser 构建运行，搜索策略为 /203。[离线报告](integration/artifacts/local/quote-round202.Wneqvn/matrix.json) 独立重放原合约与受控原 SBF，17 个池的 68 份带地址计划收付差额均为零原子单位。两个 Ethereum V2 池分别核对，按协议去重后覆盖 64/64 格。每个池在同一高度、块哈希、报价视图和策略下核对两个方向的 ExactIn 与 ExactOut。
+
+Solana 免地址和带地址报价现分别重算搜索策略与实际预算。首次历史复验发现带地址报价可省略顶层代币字段，修正后仍要求请求、估算、执行绑定与路径一致，顶层有值时也必须相符。[历史 /197](integration/artifacts/local/quote-round202.Wneqvn/historical.json) 的 12 格通过。独立审查、验收通过，跨版本复核 216 份计划并拒绝 648 份预算错配。将 /197 与 /203 实际原件混用时，[统一复验拒绝通过](integration/artifacts/local/quote-round202.Wneqvn/mixed-final.json)。
+
+EVM 涉及五个同块补充状态的派生快照，Solana 三个池使用不同槽位。[原同快照覆盖检查](integration/artifacts/local/quote-round202.Wneqvn/strict.json) 仍为 52/64，未通过。离线结果不计入现场验收，未证明跨池净额最优、实际生产指令执行或多链峰值性能。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

@@ -9,6 +9,7 @@ import unittest
 sys.path.append(str(Path(__file__).resolve().parents[1]))
 import bank_grid_parity as bank
 from enriched_grid_test import canonical, verify
+from grid_commitment import verify_search_policy
 from grid_parity import digest, read
 
 
@@ -35,6 +36,28 @@ class EvmCommitmentTest(unittest.TestCase):
         vm = root / 'plan-vm.json'
         cls.vm, _ = read(vm if vm.exists() else root / 'finalvm.json')
         verify(cls.grid, cls.cap, cls.cap_sha, cls.vm)
+
+    def test_policy_without_addressed_identity(self):
+        for kind in ('EXACT_IN', 'EXACT_OUT'):
+            row = next(r for r in self.grid['rows'] if r['request']['kind'] == kind)
+            req, quote = row['request'], row['response']
+            fields = ('kind', 'quality', 'searchPolicyLimits', 'searchPolicyHash', 'economicPolicyHash')
+            estimate = {k: deepcopy(quote[k]) for k in fields}
+            self.assertEqual(verify_search_policy(req, estimate), quote['searchPolicyHash'])
+            with self.assertRaisesRegex(ValueError, 'fixed search limits'):
+                verify_search_policy(req, estimate, profile='process')
+            with self.assertRaisesRegex(ValueError, 'unknown search profile'):
+                verify_search_policy(req, estimate, profile='test')
+            opposite = 'EXACT_OUT' if kind == 'EXACT_IN' else 'EXACT_IN'
+            with self.assertRaisesRegex(ValueError, 'quote direction'):
+                verify_search_policy(dict(req, kind=opposite), estimate)
+            for field in ('maxHops', 'maxPathEvaluations', 'maxCandidateEvaluations', 'probeParts'):
+                with self.subTest(kind=kind, field=field):
+                    changed = deepcopy(estimate)
+                    candidate = changed['quality']['candidateSearch']
+                    candidate[field] = float(candidate[field])
+                    with self.assertRaisesRegex(ValueError, 'effective search limits'):
+                        verify_search_policy(req, changed)
 
     def test_fixed_quote_ids_and_rehashed_bindings(self):
         for kind in ('EXACT_IN', 'EXACT_OUT'):

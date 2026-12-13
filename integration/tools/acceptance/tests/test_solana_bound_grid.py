@@ -28,6 +28,8 @@ def changes(proof, out):
     yield proof, 'price_current', False
     yield quote, 'quoteId', 'f' * 64
     yield quote, 'requestHash', '0' * 64
+    yield quote, 'sellToken', quote['executionBinding']['buyToken']
+    yield quote, 'buyToken', quote['executionBinding']['sellToken']
     yield quote, limit, str(int(quote[limit]) + 1)
     yield quote['snapshotRef']['block'], 'number_or_slot', 0
     yield quote['costs'], 'changed', True
@@ -62,6 +64,27 @@ class BoundGridTests(unittest.TestCase):
                     minimum_amount_out=1, a_to_b=forward, exact_out=15000 if out else None)
                 args = fixture, native, req, process.recorded_http_body(row['response'])
                 self.assertIs(check_bound_cell(*args, recorded=row['bound']), row['bound'])
+                opposite_key = 'address_free_quotes' if out else 'address_free_exact_out_quotes'
+                opposite = record[opposite_key][index]['response']['body']['quality']['candidateSearch']
+                for side in ('estimate', 'bound', 'both'):
+                    for field, value in (('strategy', opposite['strategy']), ('maxHops', 2),
+                                         ('maxExpansions', 999), ('policyVersion', 'quote-search-policy/0'),
+                                         ('maxSplits', 2)):
+                        with self.subTest(mode=req['kind'], forward=forward, side=side, policy=field):
+                            estimate = copy.deepcopy(args[-1])
+                            changed = copy.deepcopy(row['bound'])
+                            quote = changed['evidence']['body']['quote']
+                            for name, body in (('estimate', estimate), ('bound', quote)):
+                                if side in (name, 'both'):
+                                    target = (body['searchPolicyLimits'] if field in ('policyVersion', 'maxSplits')
+                                              else body['quality']['candidateSearch'])
+                                    self.assertNotEqual(target[field], value)
+                                    target[field] = value
+                            changed['response']['body'] = quote
+                            repack_http(changed['response'])
+                            repack_http(changed['evidence'])
+                            with self.assertRaises(VerificationError):
+                                check_bound_cell(fixture, native, req, estimate, recorded=changed)
                 for i in range(len(list(changes(row['bound']['evidence']['body'], out)))):
                     changed = copy.deepcopy(row['bound'])
                     proof = changed['evidence']['body']

@@ -655,8 +655,21 @@ def verify_quote_grid(directory, *, bank_directory=BANK_DIRECTORY, catalog=CATAL
                 if bound_grid:
                     bound = row['bound']
                     quote = bound['response']['body']
-                    cells[-1].update({k: quote[k] for k in ('quoteId', 'planHash', 'executionBindingHash')})
-                    cells[-1]['evidence_body_sha256'] = bound['evidence']['body_sha256']
+                    cells[-1].update({k: quote[k] for k in ('quoteId', 'planHash', 'executionBindingHash',
+                                                            'searchPolicyHash', 'chainKey', 'quoteViewId')})
+                    # The specified side comes from the fixed request. The
+                    # other side was matched to a fresh SBF replay above.
+                    exact_out = q['kind'] == 'EXACT_OUT'
+                    cells[-1].update(
+                        policyVersion=quote['searchPolicyLimits']['policyVersion'],
+                        protocol=SPECS[label][1],
+                        direction='ZERO_FOR_ONE' if q['sellToken'] == fixture.manifest['pool']['mint_a']
+                        else 'ONE_FOR_ZERO',
+                        reference_amount_in=str(row['native_amount_in']) if exact_out else row['request']['sellAmount'],
+                        reference_amount_out=row['request']['buyAmount'] if exact_out else str(row['native_amount_out']),
+                        evidence_body_sha256=bound['evidence']['body_sha256'])
+    if bound_grid:
+        require(len({cell['searchPolicyHash'] for cell in cells}) == 1, 'grid-mixed-search-policies')
     return {'scope': 'FIXED_PUBLIC_ACCOUNTS_CONTROLLED_SBF', 'cells': cells, 'matched_cells': len(cells),
             'bound_cells': len(cells) if bound_grid else 0, 'fresh_original_SBF_execution': True,
             'binaries': {alias: pin['sha256'] for alias, pin in records[0]['binaries'].items()},

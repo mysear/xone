@@ -2,6 +2,7 @@
 import re
 
 from bank_grid_parity import amounts, bind_plan, canonical
+from grid_commitment import verify_search_policy
 from r01_public_catalog_solana_process import CHAIN, SPECS, read_http, recorded_http_body
 from r01_public_catalog_solana_rebuild import VerificationError, require
 
@@ -52,8 +53,17 @@ def _verify_plan(fixture, native, req, estimate, q, evidence):
             and q['verification']['level'] == 'INDICATIVE' and q['verification']['success'] is False
             and q['chainKey'] == req['chainKey'] == CHAIN and q['kind'] == req['kind'],
             'bound-grid-quote-mode')
-    for key in ('chainKey', 'kind', 'snapshotRef', 'quoteViewId', 'graphVersion', 'protocolViewIds',
-                'economicPolicyHash', 'searchPolicyHash', 'routes'):
+    # Reconstruct each policy, including the effective limits disclosed for
+    # this request. Matching two unverified hashes cannot establish those limits.
+    for response in (q, estimate):
+        verify_search_policy(req, response, profile='solana')
+    # Bound quotes need not repeat the execution binding's mint pair at the
+    # top level. When present, those fields must agree with the fixed request.
+    for key in ('sellToken', 'buyToken'):
+        require(estimate[key] == req[key] == q['executionBinding'][key]
+                and (key not in q or q[key] == req[key]), 'bound-grid-token:' + key)
+    for key in ('chainKey', 'kind', 'snapshotRef', 'quoteViewId', 'graphVersion',
+                'protocolViewIds', 'economicPolicyHash', 'searchPolicyHash', 'searchPolicyLimits', 'routes'):
         require(canonical(q[key]) == canonical(estimate[key]), 'bound-grid-estimate-mismatch:' + key)
     block = q['snapshotRef']['block']
     require(block['chain_key'] == CHAIN and block['number_or_slot'] == fixture.slot

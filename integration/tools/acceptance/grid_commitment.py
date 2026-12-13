@@ -31,7 +31,12 @@ GRID_LIMITS = '78e86a6f99703ca89bac35c267a25c1b89cd09f5bfe628597655bd1bd1c10371'
 PROCESS_LIMITS = '3cfbc4797cca5e507f9328d23ea541bb1b9171486794d02e94ff7e0b5867a0bd'
 
 
-def _request_hash(req, q, out, process):
+def verify_search_policy(req, q, *, profile='grid'):
+    """Check the fixed search policy even on address-free estimates lacking a request hash."""
+    _require(profile in ('grid', 'process', 'solana'), 'unknown search profile')
+    if profile == 'solana':
+        _require(req['chainKey'] == q['chainKey'] == 'solana:mainnet-beta', 'Solana archive chain')
+    _require(req['kind'] in ('EXACT_IN', 'EXACT_OUT') and q['kind'] == req['kind'], 'quote direction')
     limits = q['searchPolicyLimits']
     version = limits['policyVersion']
     _require(version in {f'quote-search-policy/{i}' for i in range(192, 204)}, 'search version')
@@ -48,8 +53,7 @@ def _request_hash(req, q, out, process):
         forward, reverse = 'FORWARD_TOKEN_BEAM_V37', 'REVERSE_TOKEN_BEAM_V62'
     else:
         forward, reverse = 'FORWARD_TOKEN_BEAM_V36', 'REVERSE_TOKEN_BEAM_V61'
-    strategy = reverse if out else forward
-    engine = 'xone-router-exact-out/0.1' if out else 'xone-router/0.1'
+    strategy = reverse if req['kind'] == 'EXACT_OUT' else forward
     base = dict(limits)
     del base['policyVersion']
     if revision >= 203:
@@ -75,25 +79,36 @@ def _request_hash(req, q, out, process):
         _require(_hash(limits.get(key)) == _hash(expected) if revision >= first else key not in limits, key)
         if first > 192:
             base.pop(key, None)
-    _require(_hash(base) == (PROCESS_LIMITS if process else GRID_LIMITS), 'fixed search limits')
+    _require(_hash(base) == (GRID_LIMITS if profile == 'grid' else PROCESS_LIMITS), 'fixed search limits')
     candidate = q['quality']['candidateSearch']
     hops = (req.get('constraints') or {}).get('maxHops', limits['maxHops'])
+    effective = {key: limits[key] for key in ('maxCandidates', 'maxExpansions', 'maxPoolsPerHop')}
+    effective.update(maxHops=hops, maxCandidateEvaluations=limits['maxExpansions'],
+                     maxPathEvaluations=limits['maxExpansions'],
+                     probeParts=1 if limits['maxSplits'] == 1 else limits['splitParts'])
     _require(type(hops) is int and 0 < hops <= limits['maxHops']
-             and candidate['maxHops'] == hops and q['quality']['quoteTimeoutMs'] == limits['quoteTimeoutMs']
-             and all(candidate[k] == limits[k] for k in ('maxCandidates', 'maxExpansions', 'maxPoolsPerHop')),
+             and _hash(q['quality']['quoteTimeoutMs']) == _hash(limits['quoteTimeoutMs'])
+             and _hash({k: candidate[k] for k in effective}) == _hash(effective),
              'effective search limits')
     policy = q['economicPolicyHash']
     search = _hash(dict(version=version, economicPolicyHash=policy, limits=limits,
                         exactInStrategy=forward, exactOutStrategy=reverse))
-    _require(q['engineVersion'] == engine and q['quality']['candidateSearch']['strategy'] == strategy
-             and q['searchPolicyHash'] == search, 'search policy')
+    _require(candidate['strategy'] == strategy and q['searchPolicyHash'] == search, 'search policy')
+    return search
+
+
+def _request_hash(req, q, out, process):
+    search = verify_search_policy(req, q, profile='process' if process else 'grid')
+    engine = 'xone-router-exact-out/0.1' if out else 'xone-router/0.1'
+    _require(q['engineVersion'] == engine, 'quote engine')
     # Serde emits a null constraints field even when the wire request omitted it.
     normalized = dict(req)
     normalized.setdefault('constraints', None)
     if normalized.get('statePolicy') is None:
         normalized.pop('statePolicy', None)
-    identity = _hash(dict(request=normalized, view_id=q['quoteViewId'], policy=policy,
-                          engine=engine, candidate_search=strategy, search_policy_hash=search))
+    identity = _hash(dict(request=normalized, view_id=q['quoteViewId'], policy=q['economicPolicyHash'],
+                          engine=engine, candidate_search=q['quality']['candidateSearch']['strategy'],
+                          search_policy_hash=search))
     _require(q['requestHash'] == identity, 'request hash')
     return identity
 

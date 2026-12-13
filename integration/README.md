@@ -121,6 +121,22 @@ python3.11 "$tools/enriched_grid_test.py" "$out/fixed_enriched_plan_grid.json" "
 
 三池回放读取代币余额、储备、最后更新时间、累计价格和锁。两份 Ethereum 归档缺少池的工厂存储槽，使用已固定的创建代码哈希、工厂和代币顺序复算 CREATE2 地址。BSC 读取池的工厂地址。完整回放保留 9 个原始池快照，另对这 3 个池及 Base、OP 两个波动池生成带独立标记的派生快照。结果只用于离线对照，不能代替正常解析进程出具的快照。
 
+### 八链固定单池金额与计划复验
+
+保留上文 EVM 网格目录为 `evm`，将 Solana 分槽归档使用 `--quote-only --bound-grid` 生成的目录设为 `bound`。两者须采用同一搜索策略版本。沿用前文的 Python 3.11、VM 依赖、固定账户目录与归档路径，从仓库根目录运行。
+
+```sh
+result=$(mktemp -d "$PWD/integration/artifacts/local/fixed-matrix.XXXXXXXX")
+python3.11 integration/tools/acceptance/fixed_quote_matrix.py \
+  --evm-grid-dir "$evm" --evm-reports "$XONE_GRID_REPORTS" \
+  --solana-bound "$bound" --catalog "$catalog" --bank-directory "$bank_directory" \
+  --output "$result/matrix.json"
+```
+
+工具重新执行 EVM 原合约及受控 Solana 原程序，复核带地址计划与收付原子量。每个池须在同一快照和策略下覆盖两个方向的 ExactIn、ExactOut。两份 Ethereum V2 池样本在报告中均保留，按链和协议去重。成功时 `passed` 为真，68 份计划覆盖 64 格。缺项或证据冲突时返回非零，检查 `missing` 和 `errors`。每次使用新输出路径，保留相邻的 VM 执行证据目录。
+
+结果仅覆盖固定单池样本。EVM 有五份派生快照，Solana 三个池使用不同 slot。现场同一冻结 Bank、生产交易指令、实时性能和跨池最优性仍需分别验证。
+
 ### 复核固定报价与执行计划的绑定
 
 `grid_commitment.py` 仅适用于上述固定 FAST 样本。离线核验会从请求、快照和已核对的路径重算搜索策略、计划、执行绑定、逐跳结算和报价编号。验收同时检查固定样本的协议视图和完整路线，防止改动工厂、步骤顺序或调用者后重新计算摘要。固定样本或能力版本变化时，应先用原始归档和独立执行结果核对差异，再更新对应摘要。验证摘要本身无法证明来源、主网新鲜度或真实成交。
