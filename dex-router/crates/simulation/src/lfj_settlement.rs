@@ -1,7 +1,6 @@
-//! Accounting for local LFJ swaps and two-hop LFJ/V3 replays.
-//! The modeled tokens emit no events. The pair's per-bin Swap events,
-//! signed transaction and before/after balances must all agree. The caller
-//! supplies trusted binding and VM observations, not proofs of inclusion.
+//! Accounting for LFJ swaps and two-hop LFJ/V3 routes. Local replays use
+//! modeled tokens and before/after balances. External receipts require the
+//! actual ERC20 events and an independently checked block commitment.
 use crate::op_transaction::authenticated_lfj_call;
 use revm::primitives::keccak256;
 use serde_json::{json, Value};
@@ -14,6 +13,8 @@ use xone_execution_preparation::{evm_native_cost, evm_rpc::LfjFees};
 
 mod ledger;
 mod mixed;
+mod receipt;
+pub use receipt::{reconcile_receipt, validate_receipt_binding};
 
 /// Maximum number of complete signed swap observations accepted per local replay.
 pub const MAX_BLOCK_ORDERS: usize = 256;
@@ -183,14 +184,26 @@ fn check_log(
     signature: &[u8],
     next_log: &mut u64,
 ) -> Result<()> {
+    indexed_log(
+        receipt,
+        log,
+        (leg.pool, leg.executor, leg.recipient),
+        signature,
+        next_log,
+    )
+}
+
+fn indexed_log(
+    receipt: &Value,
+    log: &Value,
+    (address, from, to): (&str, &str, &str),
+    signature: &[u8],
+    next_log: &mut u64,
+) -> Result<()> {
     let topic = keccak256(signature);
     let indexed = |s: &str| format!("0x{:0>64}", &s[2..]);
-    let topics = json!([
-        format!("{topic:#x}"),
-        indexed(leg.executor),
-        indexed(leg.recipient)
-    ]);
-    if log["address"] != leg.pool
+    let topics = json!([format!("{topic:#x}"), indexed(from), indexed(to)]);
+    if log["address"] != address
         || log["topics"] != topics
         || log.get("removed").is_some_and(|v| v != false)
         || number(&log["logIndex"])? != *next_log

@@ -49,7 +49,9 @@ fn binding_digest<'de, D: de::Deserializer<'de>>(
 
 // build.binding contains only objects, strings and booleans. Reject duplicate
 // keys before converting to Value, including in the nested transaction.
-fn binding_value<'de, D: de::Deserializer<'de>>(d: D) -> std::result::Result<Value, D::Error> {
+pub(super) fn binding_value<'de, D: de::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Value, D::Error> {
     struct Binding;
     impl<'de> de::DeserializeSeed<'de> for Binding {
         type Value = Value;
@@ -63,7 +65,7 @@ fn binding_value<'de, D: de::Deserializer<'de>>(d: D) -> std::result::Result<Val
     impl<'de> de::Visitor<'de> for Binding {
         type Value = Value;
         fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("a Base split binding")
+            f.write_str("an execution binding")
         }
         fn visit_str<E: de::Error>(self, s: &str) -> std::result::Result<Value, E> {
             Ok(s.into())
@@ -127,7 +129,7 @@ pub(crate) async fn receipt(
         })
 }
 
-fn digest(s: &str) -> bool {
+pub(super) fn digest(s: &str) -> bool {
     s.len() == 64
         && s.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))

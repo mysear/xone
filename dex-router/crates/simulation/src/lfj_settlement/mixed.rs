@@ -26,7 +26,7 @@ pub(super) fn execute(
     let bound: BoundSwap = serde_json::from_value(order.binding.clone()).map_err(|_| bad())?;
     let block = cursor.block;
     let receipt = &row["receipt"];
-    let (recipient, deadline) = validate_lfj_v3_binding(&bound, number(&block["timestamp"])?)?;
+    let (swap, exact_in) = decode(&bound, number(&block["timestamp"])?)?;
     let tx = &bound.transaction;
     let nonce = authenticated_lfj_v3_call(
         tx,
@@ -35,18 +35,6 @@ pub(super) fn execute(
         order.signed,
     )?
     .nonce;
-    // validate_lfj_v3_binding verified the selector and exact ABI length.
-    let abi = hex::decode(&tx.data[2..]).map_err(|_| bad())?;
-    let exact_in = abi.len() == 4 + 6 * 32;
-    let swap = Swap {
-        tx: tx.clone(),
-        recipient,
-        sell_x: bound.lfj_first,
-        input: bound.max_input.clone(),
-        output: bound.expected_output.clone(),
-        deadline,
-        intrinsic: intrinsic(&abi),
-    };
     let mut execution = cursor.execute(swap, nonce, order.fees, &row["transaction"], receipt)?;
     execution.intermediate = Some(if execution.success {
         events(
@@ -64,6 +52,22 @@ pub(super) fn execute(
         }
     });
     Ok(execution)
+}
+
+pub(super) fn decode(bound: &BoundSwap, timestamp: u64) -> Result<(Swap, bool)> {
+    let (recipient, deadline) = validate_lfj_v3_binding(bound, timestamp)?;
+    // validate_lfj_v3_binding verified the selector and exact ABI length.
+    let abi = hex::decode(&bound.transaction.data[2..]).map_err(|_| bad())?;
+    let swap = Swap {
+        tx: bound.transaction.clone(),
+        recipient,
+        sell_x: bound.lfj_first,
+        input: bound.max_input.clone(),
+        output: bound.expected_output.clone(),
+        deadline,
+        intrinsic: intrinsic(&abi),
+    };
+    Ok((swap, abi.len() == 4 + 6 * 32))
 }
 
 fn events(
@@ -100,7 +104,17 @@ fn events(
             swaps(receipt, bins, &second, next)?,
         )
     };
-    // Only ExactIn after a successful swap can diverge from this snapshot.
+    settle(bound, swap, reprice, (paid, delivered), (spent, received))
+}
+
+pub(super) fn settle(
+    bound: &BoundSwap,
+    swap: &mut Swap,
+    reprice: bool,
+    (paid, delivered): (Amount, Amount),
+    (spent, received): (Amount, Amount),
+) -> Result<Intermediate> {
+    // Only ExactIn can diverge from the fixed snapshot.
     // In that case all USDC from the first leg must fund the second leg.
     if paid != swap.input
         || received < bound.min_output
@@ -120,7 +134,7 @@ fn events(
     })
 }
 
-fn v3_swap(
+pub(super) fn v3_swap(
     receipt: &Value,
     log: &Value,
     leg: &Leg<'_>,

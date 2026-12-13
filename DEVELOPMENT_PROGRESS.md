@@ -2096,6 +2096,16 @@ Avalanche LFJ 本地回放增加[连续分支日志](dex-router/crates/quote-api
 
 以上仅覆盖受控本地交易块，不证明主网收录或终局。后续推进 Avalanche 外部交易回执与独立核账。未广播，生产准入关闭。
 
+### 真实兑换第二十一轮（2026-12-13）
+
+新增管理员只读接口 [POST /v1/transactions/lfj/receipt](dex-router/crates/quote-api/src/evm_receipt/lfj.rs)，覆盖 Avalanche LFJ 单池和双跳的外部类型 2 交易。按配置核对链、创世块、执行器代码、交易及回执承诺、签名、调用参数、Gas 和费用。根据 ERC-20 转账与两池事件核对实际收付及中间退款。可用 `api.lfj_receipt_witness_rpc` 增加第二节点复核。Helicon 后按[首个后继结算头](dex-router/crates/quote-api/src/evm_receipt/lfj/coreth.rs)核验完整窗口的回执根和 Bloom。
+
+[单池](integration/artifacts/local/execution-round21.R8yFwU/resingle229.log)与[双跳](integration/artifacts/local/execution-round21.R8yFwU/fresh229.log)受控 HTTP 专项合计 11 笔成功、11 笔回滚、2 次未收录、2 次双节点非首笔查询和 1 次两非空块延迟结算通过，拒绝 32 个异常场景。首轮编译遗漏请求类型的 Default 约束，已修复。复审后增加了邻块篡改与目标块单独回执根拒绝。[旧版模板](integration/artifacts/local/execution-round21.R8yFwU/old229.log)及 [Base 双池](integration/artifacts/local/execution-round21.R8yFwU/rebase229.log)通过。
+
+[统一回归](integration/artifacts/local/execution-round21.R8yFwU/regress229.log)含配置测试，通过 327 项，失败 0 项，默认忽略 36 项，本轮相关专项已另跑。
+
+本地专项用原池执行结果补入受控代币事件并重新计算承诺。独立验收另核对三组 Avalanche 归档的 25 个区块头及 11 笔交易，未将这些归档作为本接口的真实成交样本。尚需补独立余额核对、外部回执持久化与恢复、现场及终局验收。未广播，生产准入关闭。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

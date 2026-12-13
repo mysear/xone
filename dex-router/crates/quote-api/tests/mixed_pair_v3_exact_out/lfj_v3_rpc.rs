@@ -6,6 +6,8 @@ use xone_quote_api::Api;
 
 #[path = "../launch_grid/lfj_http.rs"]
 mod http;
+#[path = "../launch_grid/lfj_receipt.rs"]
+mod receipt;
 #[path = "../launch_grid/lfj_rpc.rs"]
 mod rpc;
 #[path = "../launch_grid/lfj_signed.rs"]
@@ -85,5 +87,6 @@ pub(super) async fn verify(api: &Api, rows: &mut [Value], runtime: &str) {
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../../integration/tools/acceptance/lfj_v3.cjs");
     let window = PathBuf::from(std::env::var_os("XONE_AVALANCHE_WINDOW").unwrap());
-    signed_vm::run(script.as_os_str(), &window, &cases);
+    let observations = signed_vm::run(script.as_os_str(), &window, &cases);
+    receipt::check(api, &archive, &cases, &observations).await;
 }

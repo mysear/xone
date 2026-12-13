@@ -8,6 +8,8 @@ use std::{env, fs::File, path::PathBuf, sync::Arc};
 use xone_domain::Snapshot;
 use xone_execution_plan::{exact_out::ExactOutPlan, lfj_single, Plan};
 
+#[path = "lfj_receipt.rs"]
+mod receipt;
 #[path = "lfj_rpc.rs"]
 mod rpc;
 #[path = "lfj_signed.rs"]
@@ -241,7 +243,8 @@ pub(super) async fn replay() -> Check<()> {
         assert_eq!(cases.len(), 6);
         println!("LFJ: six latest-head preflights and six ephemeral signed type-2 checks, including cross-bin and surplus ExactOut");
         if let Some(script) = vm {
-            signed_vm::run(&script, &reports, &cases);
+            let observations = signed_vm::run(&script, &reports, &cases);
+            receipt::check(&api, archive, &cases, &observations).await;
         }
     }
     let file = File::create_new(env::var_os("XONE_GRID_OUTPUT").ok_or("missing output")?)

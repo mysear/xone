@@ -16,8 +16,8 @@ const MIXED_PAIR: &str = "0x2d8c887a9b691f2b185d76cb3f7408163bc6717d";
 const NATIVE: u64 = 1_000_000_000_000_000_000;
 
 pub(super) struct Archive {
-    header: Value,
-    code: Arc<Value>,
+    pub(super) header: Value,
+    pub(super) code: Arc<Value>,
     implementation: String,
 }
 

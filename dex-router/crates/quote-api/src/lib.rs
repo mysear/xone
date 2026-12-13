@@ -712,6 +712,10 @@ impl Api {
                 get(transaction_lifecycle::receipt),
             )
             .route(
+                "/v1/transactions/lfj/receipt",
+                post(evm_receipt::lfj::receipt),
+            )
+            .route(
                 "/v1/transactions/base-split/receipt",
                 post(evm_receipt::base_split::receipt),
             )
@@ -2138,6 +2142,7 @@ fn failure(e: xone_domain::Error) -> HttpError {
         | "QUOTE_HEAD_UNAVAILABLE"
         | "PREPARATION_BLOCK_UNAVAILABLE"
         | "BASE_RECEIPT_WITNESS_CONFIG"
+        | "LFJ_RECEIPT_WITNESS_CONFIG"
         | "CHECKPOINT_PEER_UNAVAILABLE"
         | "ARCHIVE_RECOVERY_EVIDENCE_UNAVAILABLE"
         | "NATIVE_VALUATION_DURABLE_UNAVAILABLE"
@@ -2163,6 +2168,7 @@ fn failure(e: xone_domain::Error) -> HttpError {
         | "LFJ_GAS_UNAVAILABLE"
         | "LFJ_FUNDING_REQUIRED"
         | "BASE_V3_SPLIT_BINDING_MISMATCH"
+        | "LFJ_RECEIPT_BINDING_MISMATCH"
         | "INDEPENDENT_SIMULATION_UNAVAILABLE"
         | "SIMULATION_FAILED"
         | "EXECUTION_SELECTION_HASH_MISMATCH"

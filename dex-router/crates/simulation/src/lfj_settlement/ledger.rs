@@ -19,20 +19,20 @@ enum Slot<'a> {
 use Slot::*;
 type Ledger<'a> = BTreeMap<Slot<'a>, Amount>;
 
-struct Route {
-    sell: &'static str,
-    buy: &'static str,
-    first: &'static str,
-    last: &'static str,
+pub(super) struct Route {
+    pub(super) sell: &'static str,
+    pub(super) buy: &'static str,
+    pub(super) first: &'static str,
+    pub(super) last: &'static str,
 }
 
-fn route(execution: &Execution) -> Route {
-    let (x, y, a, b) = if execution.intermediate.is_some() {
+pub(super) fn route(sell_x: bool, mixed: bool) -> Route {
+    let (x, y, a, b) = if mixed {
         (BTC, USDT, LFJ, UNI)
     } else {
         (WAVAX, USDC, PAIR, PAIR)
     };
-    if execution.swap.sell_x {
+    if sell_x {
         Route {
             sell: x,
             buy: y,
@@ -59,7 +59,7 @@ fn snapshot<'a>(executions: &'a [Execution], rows: &[Value], boundary: &str) -> 
             buy,
             first,
             last,
-        } = route(execution);
+        } = route(swap.sell_x, execution.intermediate.is_some());
         let mut project = |name: &str, slot: Slot<'a>| -> Result<()> {
             let amount = decimal(&row[boundary][name])?;
             if matches!(slot, Balance(PAIR | LFJ, _)) && amount.0.bits() > 128 {
@@ -140,7 +140,7 @@ pub(super) fn reconcile(
             buy,
             first,
             last,
-        } = route(execution);
+        } = route(swap.sell_x, execution.intermediate.is_some());
         let allowance = ledger.get_mut(&Allowance(payer, sell)).ok_or_else(bad)?;
         if *allowance != swap.input {
             return Err(bad());

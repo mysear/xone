@@ -160,6 +160,9 @@ pub struct Api {
     /// Optional second RPC used only for cross-checking Base split observations.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub base_receipt_witness_rpc: String,
+    /// Optional second RPC for Avalanche LFJ receipt observations.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub lfj_receipt_witness_rpc: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub solana_runtime_manifest: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1013,7 +1016,15 @@ impl YellowstoneConfig {
 /// Reject obvious operator overlap. Distinct hosts do not establish independent
 /// infrastructure. Only a pair of loopback endpoints may use plaintext.
 pub fn validate_base_receipt_witness(primary: &str, witness: &str) -> Result<()> {
-    let invalid = || err("BASE_RECEIPT_WITNESS_CONFIG");
+    validate_receipt_witness(primary, witness, "BASE_RECEIPT_WITNESS_CONFIG")
+}
+
+pub fn validate_lfj_receipt_witness(primary: &str, witness: &str) -> Result<()> {
+    validate_receipt_witness(primary, witness, "LFJ_RECEIPT_WITNESS_CONFIG")
+}
+
+fn validate_receipt_witness(primary: &str, witness: &str, code: &'static str) -> Result<()> {
+    let invalid = || err(code);
     let parse = |endpoint: &str| {
         let url = url::Url::parse(endpoint).map_err(|_| invalid())?;
         let port = url
@@ -1355,6 +1366,7 @@ fn check_role_schema(value: &serde_json::Value, expected: &str) -> Result<()> {
                     "lfj_single_execution",
                     "lfj_v3_execution",
                     "base_receipt_witness_rpc",
+                    "lfj_receipt_witness_rpc",
                     "quote_view_budget",
                     "tenants",
                 ],
@@ -1460,6 +1472,11 @@ mod role_schema_tests {
             ),
             (
                 json!({"api": {"base_v3_split_execution": {}}}),
+                "chain-parser-rust",
+                "dex-router",
+            ),
+            (
+                json!({"api": {"lfj_receipt_witness_rpc": ""}}),
                 "chain-parser-rust",
                 "dex-router",
             ),
@@ -1821,15 +1838,32 @@ impl Config {
                 return Err(err("BASE_V3_SPLIT_EXECUTION_CONFIG"));
             }
         }
-        if !self.api.base_receipt_witness_rpc.is_empty() {
-            let invalid = || err("BASE_RECEIPT_WITNESS_CONFIG");
+        for (key, witness, enabled, code) in [
+            (
+                "evm:8453",
+                &self.api.base_receipt_witness_rpc,
+                self.api.base_v3_split_execution.contains_key("evm:8453"),
+                "BASE_RECEIPT_WITNESS_CONFIG",
+            ),
+            (
+                "evm:43114",
+                &self.api.lfj_receipt_witness_rpc,
+                self.api.lfj_single_execution.contains_key("evm:43114")
+                    || self.api.lfj_v3_execution.contains_key("evm:43114"),
+                "LFJ_RECEIPT_WITNESS_CONFIG",
+            ),
+        ] {
+            if witness.is_empty() {
+                continue;
+            }
+            let invalid = || err(code);
             let chain = self
                 .chains
                 .iter()
-                .find(|c| c.key == "evm:8453")
+                .find(|c| c.key == key)
                 .ok_or_else(invalid)?;
             if expected != "dex-router"
-                || !self.api.base_v3_split_execution.contains_key("evm:8453")
+                || !enabled
                 || chain.rpc_urls.len() != 1
                 || !chain
                     .genesis_hash
@@ -1838,7 +1872,7 @@ impl Config {
             {
                 return Err(invalid());
             }
-            validate_base_receipt_witness(&chain.rpc_urls[0], &self.api.base_receipt_witness_rpc)?;
+            validate_receipt_witness(&chain.rpc_urls[0], witness, code)?;
         }
         for (chain, factories) in &self.api.trident_execution {
             if expected != "dex-router"

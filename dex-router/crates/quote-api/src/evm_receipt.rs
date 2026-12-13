@@ -12,6 +12,7 @@ use xone_simulation::evm_fixture::{EvmStatus, FixtureState, SimulationOutcome};
 mod ancestors;
 mod base_settlement;
 pub(super) mod base_split;
+pub(super) mod lfj;
 mod native_simulation;
 mod rpc_fixture;
 mod source_state;
@@ -92,7 +93,7 @@ fn verify_execution_header(block: &Value, fork: &str) -> Result<()> {
     if header_fork(block) != layout {
         return Err(err("EVM_NODE_RECEIPT_MISMATCH"));
     }
-    verify_header_hash(block, tail_len, tail_len, Some(32))
+    verify_header_hash(block, &EXECUTION_HEADER_TAIL[..tail_len], tail_len, Some(32))
 }
 
 fn execution_header_layout(fork: &str) -> &str {
@@ -119,12 +120,12 @@ fn verify_bor_header(block: &Value) -> Result<()> {
         .iter()
         .rposition(|(field, _)| !block[*field].is_null())
         .map_or(0, |last| last + 1);
-    verify_header_hash(block, tail_len, 0, None)
+    verify_header_hash(block, &EXECUTION_HEADER_TAIL[..tail_len], 0, None)
 }
 
 fn verify_header_hash(
     block: &Value,
-    tail_len: usize,
+    tail: &[(&str, Option<usize>)],
     required_tail: usize,
     extra_data_limit: Option<usize>,
 ) -> Result<()> {
@@ -132,7 +133,7 @@ fn verify_header_hash(
     let mut payload = Vec::new();
     for (index, &(field, length)) in EXECUTION_HEADER_FIELDS
         .iter()
-        .chain(&EXECUTION_HEADER_TAIL[..tail_len])
+        .chain(tail)
         .enumerate()
     {
         if index >= EXECUTION_HEADER_FIELDS.len() + required_tail && block[field].is_null() {
@@ -235,6 +236,22 @@ fn committed_receipt<'a>(
     target: &str,
     fork: &str,
 ) -> Result<(usize, &'a Value)> {
+    let encoded = encode_receipts(block, transactions, receipts, fork)?;
+    verify_receipt_root(block, &encoded)?;
+    let mut matching = transactions.iter().enumerate().filter(|(_, tx)| **tx == target);
+    let (index, _) = matching.next().ok_or_else(|| err("EVM_NODE_RECEIPT_MISMATCH"))?;
+    if matching.next().is_some() {
+        return Err(err("EVM_NODE_RECEIPT_MISMATCH"));
+    }
+    Ok((index, &receipts[index]))
+}
+
+fn encode_receipts(
+    block: &Value,
+    transactions: &[Value],
+    receipts: &Value,
+    fork: &str,
+) -> Result<Vec<(u8, ReceiptPayload)>> {
     let bad = || err("EVM_NODE_RECEIPT_MISMATCH");
     let receipts = receipts.as_array().ok_or_else(bad)?;
     if receipts.len() != transactions.len() {
@@ -242,7 +259,6 @@ fn committed_receipt<'a>(
     }
     let mut previous_gas = 0;
     let mut log_index = 0;
-    let mut found = None;
     let mut encoded = Vec::with_capacity(receipts.len());
     for (index, (receipt, transaction)) in receipts.iter().zip(transactions).enumerate() {
         let status = quantity_u64(&receipt["status"])?;
@@ -251,6 +267,7 @@ fn committed_receipt<'a>(
         let deposit = fork == "base-jovian" && kind == 0x7e;
         let supported = match fork {
             "base-jovian" => matches!(kind, 0..=2 | 4 | 0x7e),
+            "coreth" | "coreth-sae" => kind <= 3,
             _ => kind <= match execution_header_layout(fork) { "prague" => 4, "cancun" => 3, _ => 2 },
         };
         let cumulative_gas = quantity_u64(&receipt["cumulativeGasUsed"])?;
@@ -270,9 +287,6 @@ fn committed_receipt<'a>(
             return Err(bad());
         }
         previous_gas = cumulative_gas;
-        if transaction == target && found.replace((index, receipt)).is_some() {
-            return Err(bad());
-        }
         let logs = receipt["logs"]
             .as_array()
             .ok_or_else(bad)?
@@ -314,18 +328,23 @@ fn committed_receipt<'a>(
             },
         ));
     }
-    let root = ordered_trie_root_with_encoder(&encoded, |(kind, receipt), output| {
+    if fork != "coreth-sae" && previous_gas != quantity_u64(&block["gasUsed"])? {
+        return Err(bad());
+    }
+    Ok(encoded)
+}
+
+fn verify_receipt_root(block: &Value, encoded: &[(u8, ReceiptPayload)]) -> Result<()> {
+    let root = ordered_trie_root_with_encoder(encoded, |(kind, receipt), output| {
         if *kind != 0 {
             output.push(*kind);
         }
         receipt.encode(output);
     });
-    if previous_gas != quantity_u64(&block["gasUsed"])?
-        || block["receiptsRoot"] != format!("{root:#x}")
-    {
-        return Err(bad());
+    if block["receiptsRoot"] != format!("{root:#x}") {
+        return Err(err("EVM_NODE_RECEIPT_MISMATCH"));
     }
-    found.ok_or_else(bad)
+    Ok(())
 }
 
 pub(super) async fn compare(

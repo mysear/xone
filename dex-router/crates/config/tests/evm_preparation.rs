@@ -133,6 +133,51 @@ fn base_witness_rejects_known_aliases_and_only_allows_local_plaintext_pairs() {
 }
 
 #[test]
+fn lfj_witness_needs_a_distinct_source_and_either_avalanche_executor() {
+    let mut c = config();
+    assert!(c.api.lfj_receipt_witness_rpc.is_empty());
+    assert!(serde_json::to_value(&c.api)
+        .unwrap()
+        .get("lfj_receipt_witness_rpc")
+        .is_none());
+    let reject = |c: &Config| {
+        assert_eq!(
+            c.validate("dex-router").unwrap_err().0,
+            "LFJ_RECEIPT_WITNESS_CONFIG"
+        );
+    };
+    c.api.lfj_receipt_witness_rpc = "https://rpc.blastapi.io".into();
+    c.chains[0].key = "evm:43114".into();
+    c.chains[0].rpc_urls = vec!["https://primary.example".into()];
+    c.chains[0].genesis_hash = format!("0x{}", "ab".repeat(32));
+    reject(&c);
+    let executor = xone_config::LfjSingleExecutor {
+        target: "0x0000000000000000000000000000000000002180".into(),
+        code_sha256: "ab".repeat(32),
+    };
+    c.simulation.allowed_targets.push(executor.target.clone());
+    c.api
+        .lfj_single_execution
+        .insert("evm:43114".into(), executor.clone());
+    c.validate("dex-router").unwrap();
+    c.api.lfj_single_execution.clear();
+    c.api.lfj_v3_execution.insert("evm:43114".into(), executor);
+    c.validate("dex-router").unwrap();
+    for urls in [
+        vec![],
+        vec!["https://RPC.BLASTAPI.IO./x".into()],
+        vec!["https://avalanche.alchemy.com".into()],
+        vec!["https://a.example".into(), "https://b.example".into()],
+    ] {
+        let mut changed = c.clone();
+        changed.chains[0].rpc_urls = urls;
+        reject(&changed);
+    }
+    c.chains[0].genesis_hash = format!("0x{}", "00".repeat(32));
+    reject(&c);
+}
+
+#[test]
 fn lfj_single_requires_a_configured_avalanche_target_and_digest() {
     let mut c = config();
     let mut value = serde_json::to_value(&c).unwrap();

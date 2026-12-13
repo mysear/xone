@@ -186,6 +186,12 @@ ExactIn 调用 `executeExactIn`，把第一跳实际收到的 USDC 全部投入�
 
 旧版执行器仅支持 ExactOut。启用 ExactIn 前需部署含 `executeExactIn` 的新版合约，并同时更新 `target`、`code_sha256` 和目标白名单。模板构建阶段不会读取节点上的运行时代码。
 
+管理员可调用 `POST /v1/transactions/lfj/receipt` 查询外部钱包已提交的 Avalanche LFJ 单池或 LFJ/V3 双跳交易。请求中传入交易哈希 `transactionHash` 和构建响应中的完整 `binding`。服务从节点读取原始交易，核对签名、执行器、调用参数、交易根和回执根。可在 `api.lfj_receipt_witness_rpc` 配置另一节点并在请求中指定 `"checkWitness":true`。不同节点地址本身无法证明运营商或故障域独立。
+
+`receiptCommitment` 给出回执承诺的来源。早期 Coreth 区块使用自身的回执根。Helicon 激活后，`coreth-sae` 使用首个覆盖目标高度的后继结算头，核对 `windowStart` 至 `windowEnd` 的完整回执序列与日志 Bloom，并在返回前重查目标块和结算头。每个节点最多向后查询 32 个高度，结算窗口最多 16 块、4,096 笔交易，证据预算 16 MiB。证据不足或超限时返回错误。执行器代码来自按交易区块哈希读取的节点结果，不构成账户状态证明。
+
+`NOT_OBSERVED` 表示未查到回执。成交时 `SUCCESS` 的收付依据 ERC-20 转账与两侧对应的池事件，双跳中间退款见 `settlement.intermediateSurplus`。`REVERTED` 的收付为零，仍按签名中的费率上限、区块基础费和实际 Gas 核算费用。事件核账不提供独立账户余额证明。接口不提交交易，也不将调用方提供的绑定认定为已验证报价。
+
 Base 的 `aerodrome-slipstream-context` 池可与表中的 Base 池组合。动态费用按调用者的原始地址计算，缺少相应费用记录时该池不能参与报价。共享池按执行顺序更新价格、奖励和预言机观测。组合报价在 `quality.pathPolicy` 中标为 `BASE_SLIPSTREAM_SINGLE_ROUTE_ORIGIN_BOUND_EXTERNAL_CALLBACK_FUNDING` 或 `BASE_SLIPSTREAM_ORDERED_ROUTES_ORIGIN_BOUND_EXTERNAL_CALLBACK_FUNDING`。
 
 其中 Base WETH/USDC 的指定 Slipstream 和 Uniswap V3 两条直达路线可用 [base_v3_split](crates/execution-plan/src/base_v3_split.rs) 生成 [BaseV3Split](evm/BaseV3Split.sol) 的未签名交易和授权额度。仅限普通账户本人调用，使用计划指定的收款人和顺序。合约按秒检查期限，编码最后一个严格早于报价到期毫秒的整秒。

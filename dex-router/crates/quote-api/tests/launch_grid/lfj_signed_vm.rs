@@ -14,7 +14,7 @@ use xone_simulation::lfj_settlement::{reconcile, reconcile_mixed};
 #[path = "lfj_block.rs"]
 mod block;
 
-pub(super) fn run(script: &OsStr, reports: &Path, cases: &[Case]) {
+pub(super) fn run(script: &OsStr, reports: &Path, cases: &[Case]) -> Vec<Value> {
     let mixed = cases[0].latest["executionAdapterVersion"] == "xone-lfj-v3/1";
     assert_eq!(cases.len(), if mixed { 5 } else { 6 });
     let cap = if mixed {
@@ -151,6 +151,7 @@ pub(super) fn run(script: &OsStr, reports: &Path, cases: &[Case]) {
         }
     }
     block::check(cases, &fees, &replay, mixed);
+    observations.clone()
 }
 
 fn quantity(value: &Value) -> u64 {
