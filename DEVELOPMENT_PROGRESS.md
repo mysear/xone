@@ -2024,6 +2024,14 @@ Base 63,180,533 复查了 35 份压缩归档与 21 份同存储根 JSON。Uniswa
 
 最新块为模拟节点证据，Ganache 原池执行使用固定块。未使用真实资金或广播。仍需独立执行最新交易、回执与结算核对、LFJ 与 V3 组合和其他协议适配。现场验收后置。
 
+### 真实兑换第十三轮（2026-12-13）
+
+[临时签名联验](dex-router/crates/quote-api/tests/launch_grid/lfj_signed_vm.rs) 为六笔 LFJ 订单分别重新报价、核对签名，经标准输入将同一交易交给[进程内 Ganache](integration/tools/acceptance/lfj_signed.cjs)。按模拟下一块的时间执行归档池，分别从足额授权与少一个原子单位的授权出发。[单交易块核账](dex-router/crates/simulation/src/lfj_settlement.rs) 核对签名和交易参数、回执、逐档 Swap 事件含协议费、代币与池余额、授权、nonce 和实际 Gas 扣费。
+
+[专项](integration/artifacts/local/execution-round13.UZxFrU/fresh221.log) 六笔成功、六笔回滚、210 次篡改拒绝。跨档成交 135 个 USDC 原子单位，反向 ExactOut 多收 1 个 WAVAX 原子单位。回滚均只扣网络费，代币收付为零。固定块原池六单、42 次异常拒绝和 3 项 Python 验证通过。[旧版模板](integration/artifacts/local/execution-round13.UZxFrU/legacy221.log) 与 [Base 双向签名回执](integration/artifacts/local/execution-round13.UZxFrU/base221.log) 复验通过。[统一回归](integration/artifacts/local/execution-round13.UZxFrU/regress221.log) 309 项通过、0 失败、36 项默认忽略，含上述另跑的两项专项。
+
+使用受控代币和本地出块的实际费用，未向外部节点发送签名原文。核账限定隔离单交易块。真实网络的交易包含性、最终性、多交易块余额归因、回执恢复及 LFJ 与 V3 组合仍待推进。现场验收后置。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

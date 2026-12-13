@@ -1,5 +1,6 @@
 pub mod base_split_replay;
 pub mod evm_fixture;
+pub mod lfj_settlement;
 pub mod op_transaction;
 pub mod prepared_evm;
 pub mod revm_backend;

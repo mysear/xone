@@ -204,6 +204,7 @@ done
   tools="$PWD/integration/tools/acceptance"
   out="$(mktemp -d "$PWD/integration/artifacts/local/lfj-swap.XXXXXX")"
   export XONE_GRID_OUTPUT="$out/lfj-grid.json"
+  export XONE_LFJ_SIGNED_VM="$tools/lfj_signed.cjs"
   XONE_LFJ_EXECUTOR_JSON="$(node "$tools/lfj_execution.cjs" --compile-with-runtime)"
   export XONE_LFJ_EXECUTOR_JSON RUST_MIN_STACK=16777216
   (cd dex-router && cargo test --locked -p xone-quote-api --test launch_grid -- fixed_lfj_execution_grid --ignored --exact --nocapture)
@@ -214,9 +215,13 @@ done
 
 每笔订单从同一池状态开始，使用 HTTP 返回的调用数据执行原池 `swap`，核对 64 字节返回值、付款人扣款、收款人到账、池储备和剩余授权。双向 ExactIn 与 ExactOut 四单以外，再检查买入 135 个 USDC 原子单位时跨价格档，以及反向 ExactOut 多到账 1 个 WAVAX 原子单位。每单验证授权不足、超期、身份错配、限额或输入变化、两侧任一代币额外转入池的拒绝行为。
 
-`--require-http` 要求六笔交易各附资金和仿真两份构建结果，检查其摘要并将捕获的调用交给本地 VM。RPC 测试服务读取归档区块、池和代币代码、USDC 代理实现槽及实现代码，使用受控余额、授权及 500,000 Gas 估计。仿真返回值由测试服务提供，再与原池执行收付对照。归档基础费乘以测试 Gas 估计只用于复核计算。未测得主网实际 Gas 消耗。只需复验旧版模板时，将编译选项换为 `--compile` 并省略 `--require-latest`。
+`--require-http` 要求六笔交易各附资金和仿真两份构建结果，检查其摘要并将捕获的调用交给本地 VM。RPC 测试服务读取归档区块、池和代币代码、USDC 代理实现槽及实现代码，使用受控余额、授权及 500,000 Gas 估计。仿真返回值由测试服务提供，再与原池执行收付对照。归档基础费乘以测试 Gas 估计只用于复核计算。未测得主网实际 Gas 消耗。只需复验旧版模板时，取消设置 `XONE_LFJ_SIGNED_VM`，将编译选项换为 `--compile` 并省略 `--require-latest`。
 
 `--require-latest` 还要求每笔具备模拟下一块的预检结果。用 ethers 独立编码类型 2 交易，比对 nonce、费用、调用和区块选择器。Rust 专项另用临时账户检查签名与管理员权限。下一块使用受控区块头及归档池状态，不能证明主网最新状态。复验仅有资金和固定块仿真的旧网格时使用 `--require-http`。
+
+设置 `XONE_LFJ_SIGNED_VM` 时，Rust 专项还会为六笔订单分别生成临时付款人，用新身份重新报价并核验签名。通过标准输入将这些测试交易交给隔离的 Ganache 进程。每笔分别从足额授权和少一个原子单位的授权开始，检查成功和回滚两种回执。核账使用本地出块的实际 Gas 和基础费。模拟 RPC 的预估值、Ganache 的实际扣费和主网费用须分别看待。
+
+该实验复用归档池、受控代币和模拟下一块的时间，虚拟机自行生成区块哈希与高度。每个区块只放入一笔交易，便于对照交易前后的余额、授权与 nonce。签名原文不写入网格。此步骤无法证明主网交易包含性或最终性。
 
 ### Base 双池整单执行回放
 

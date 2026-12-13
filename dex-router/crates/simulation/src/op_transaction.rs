@@ -253,6 +253,7 @@ pub fn authenticate_base_split(
     signed: &str,
 ) -> Result<(Vec<u8>, String)> {
     authenticate_bound_call(tx, fees, expected_hash, signed, 8453, 9)
+        .map(|call| (call.wire, call.signing))
         .map_err(|_| err("BASE_V3_SPLIT_SIGNED_MISMATCH"))
 }
 
@@ -264,8 +265,22 @@ pub fn authenticate_lfj_single(
     expected_hash: &str,
     signed: &str,
 ) -> Result<String> {
+    authenticated_lfj_call(tx, fees, expected_hash, signed).map(|call| call.signing)
+}
+
+pub(crate) struct AuthenticatedCall {
+    wire: Vec<u8>,
+    signing: String,
+    pub(crate) nonce: u64,
+}
+
+pub(crate) fn authenticated_lfj_call(
+    tx: &xone_execution_plan::Transaction,
+    fees: &xone_execution_preparation::evm_rpc::LfjFees,
+    expected_hash: &str,
+    signed: &str,
+) -> Result<AuthenticatedCall> {
     authenticate_bound_call(tx, fees, expected_hash, signed, 43114, 7)
-        .map(|(_, unsigned)| unsigned)
         .map_err(|_| err("LFJ_SINGLE_SIGNED_MISMATCH"))
 }
 
@@ -276,7 +291,7 @@ fn authenticate_bound_call(
     signed: &str,
     chain_id: u64,
     abi_words: usize,
-) -> Result<(Vec<u8>, String)> {
+) -> Result<AuthenticatedCall> {
     const MAX_BYTES: usize = 512;
     fn canonical(value: &str, max: usize) -> Option<Vec<u8>> {
         let body = value.strip_prefix("0x")?;
@@ -318,7 +333,11 @@ fn authenticate_bound_call(
     {
         return Err(invalid());
     }
-    Ok((wire, format!("0x{}", hex::encode(signing))))
+    Ok(AuthenticatedCall {
+        wire,
+        signing: format!("0x{}", hex::encode(signing)),
+        nonce: env.nonce.ok_or_else(invalid)?,
+    })
 }
 
 pub fn authenticate_evm_user(

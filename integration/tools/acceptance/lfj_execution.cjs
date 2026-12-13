@@ -79,9 +79,7 @@ function verifyRpc(rpc, build, dx, dy, budget, header) {
     return hashes;
 }
 
-async function run(grid, compiled, archive, requireHttp) {
-    const {transport, pool, pair, snapshot, installed, archiveDigest, sourceDigest, reportDigest} = archive;
-    const {config, abi, runtime, token} = compiled;
+async function prepare({transport, pool}, {runtime, token}) {
     const {token0: x, token1: y, pool_id: id, lfj: s} = pool;
     const rpc = (method, ...params) => transport.request({method, params});
     const set = (asset, key, n) => rpc('evm_setAccountStorageAt', asset, key, word(n));
@@ -102,6 +100,14 @@ async function run(grid, compiled, archive, requireHttp) {
             writes.push([account, word(data.stack.at(-1)), BigInt(data.stack.at(-2))]);
         }
     });
+    return {rpc, set, reserve, reads, writes, executed};
+}
+
+async function run(grid, compiled, archive, requireHttp) {
+    const {pool, pair, snapshot, installed, archiveDigest, sourceDigest, reportDigest} = archive;
+    const {config, abi, token} = compiled;
+    const {token0: x, token1: y, pool_id: id, lfj: s} = pool;
+    const {rpc, set, reserve, reads, writes, executed} = await prepare(archive, compiled);
     const bins = new Map(s.bins.map(b => [mapping(b.id, 7), b.id]));
     const rows = [], combinations = new Set(), bindings = new Set();
     for (const {request, response: q, build, rpc: measured} of grid.rows) {
@@ -240,7 +246,9 @@ async function main() {
         result.rows.reduce((n, row) => n + row.rejected.length, 0) + ' rejected calls.');
 }
 
-main().catch(error => {
+module.exports = {prepare, target};
+
+if (require.main === module) main().catch(error => {
     console.error(error.stack.slice(0, 1800), error.data || '');
     process.exitCode = 1;
 });

@@ -1,6 +1,6 @@
 //! One-shot loopback RPC with pinned archived bytecode. Funding and execution
 //! responses are modeled; the separate Ganache pass checks the exact calls.
-use super::{build, signed, Api, Arc, PathBuf, StatusCode, Value};
+use super::{build, signed, signed_vm, Api, Arc, PathBuf, StatusCode, Value};
 use axum::{routing::post, Json, Router};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -18,7 +18,7 @@ pub(super) struct Archive {
 
 pub(super) enum Order<'a> {
     Fixed(usize),
-    Synthetic(&'a secp256k1::SecretKey),
+    Synthetic(&'a secp256k1::SecretKey, &'a mut Vec<signed_vm::Case>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -112,7 +112,7 @@ impl Archive {
         req: &Value,
         q: &Value,
         template: &Value,
-        order: Order<'_>,
+        mut order: Order<'_>,
     ) -> Value {
         use Case::*;
         let simulation = json!({"checkLfjSimulation":true});
@@ -150,7 +150,7 @@ impl Archive {
         } else {
             &req["sellAmount"]
         };
-        let mut checks = if matches!(order, Order::Synthetic(_)) {
+        let mut checks = if matches!(order, Order::Synthetic(..)) {
             vec![Latest]
         } else {
             vec![Funding, Simulation, Latest]
@@ -377,8 +377,8 @@ impl Archive {
                 },
             )
             .await;
-            if let Order::Synthetic(key) = order {
-                signed::verify(&checked, q, key, &result, &calls).await;
+            if let Order::Synthetic(key, cases) = &mut order {
+                cases.push(signed::verify(&checked, q, key, &result, &calls).await);
                 server.abort();
                 continue;
             }

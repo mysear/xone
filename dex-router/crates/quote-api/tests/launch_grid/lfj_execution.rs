@@ -13,6 +13,8 @@ use xone_execution_plan::{exact_out::ExactOutPlan, lfj_single, Plan};
 mod rpc;
 #[path = "lfj_signed.rs"]
 mod signed;
+#[path = "lfj_signed_vm.rs"]
+mod signed_vm;
 
 const CHAIN: &str = "evm:43114";
 const ID: &str = "avalanche-lfj-v21";
@@ -137,6 +139,10 @@ pub(super) async fn replay() -> Check<()> {
             compiled["runtime"].as_str().expect("compiled LFJ runtime"),
         )
     });
+    let vm = env::var_os("XONE_LFJ_SIGNED_VM");
+    if vm.is_some() && archive.is_none() {
+        return Err("signed LFJ execution requires --compile-with-runtime".into());
+    }
     // Start with the four requests verified in the eight-chain handoff.
     let mut reference = Replay {
         mode: Mode::Plans,
@@ -237,23 +243,39 @@ pub(super) async fn replay() -> Check<()> {
         rows.push(row);
     }
     if let Some(archive) = &archive {
-        for i in [0, 5] {
+        let mut cases = Vec::new();
+        for row in &rows {
             let (key, caller) = signed::identity();
-            let mut req = rows[i]["request"].clone();
+            let mut req = row["request"].clone();
             req["caller"] = json!(caller);
             let (status, q) = Replay::post(&api, &req).await?;
             assert_eq!(status, StatusCode::OK, "{q}");
-            assert_eq!(q["kind"], if i == 0 { "EXACT_IN" } else { "EXACT_OUT" });
-            if i == 5 {
-                assert_eq!(q["outputSurplus"], "1");
+            for field in [
+                "kind",
+                "consumedIn",
+                "grossBuyAmount",
+                "minBuyAmount",
+                "outputSurplus",
+            ] {
+                assert_eq!(q[field], row["response"][field], "{field}");
             }
             let template = build(&api, &q, json!({}), StatusCode::OK).await;
             assert_eq!(template["transaction"]["from"], caller);
             archive
-                .verify(&api, &req, &q, &template, rpc::Order::Synthetic(&key))
+                .verify(
+                    &api,
+                    &req,
+                    &q,
+                    &template,
+                    rpc::Order::Synthetic(&key, &mut cases),
+                )
                 .await;
         }
-        println!("LFJ: six latest-head preflights and two ephemeral signed type-2 checks, including surplus ExactOut");
+        assert_eq!(cases.len(), 6);
+        println!("LFJ: six latest-head preflights and six ephemeral signed type-2 checks, including cross-bin and surplus ExactOut");
+        if let Some(script) = vm {
+            signed_vm::run(&script, &reports, &cases);
+        }
     }
     let file = File::create_new(env::var_os("XONE_GRID_OUTPUT").ok_or("missing output")?)
         .map_err(|e| e.to_string())?;

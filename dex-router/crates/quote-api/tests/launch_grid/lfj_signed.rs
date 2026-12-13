@@ -1,5 +1,5 @@
 //! Only synthetic callers ever sign. Never persist the key or signed wire.
-use super::{build, build_as, Api, StatusCode, Value};
+use super::{build, build_as, signed_vm, Api, StatusCode, Value};
 use alloy_primitives::keccak256;
 use alloy_rlp::Encodable;
 use ring::rand::{SecureRandom, SystemRandom};
@@ -70,7 +70,7 @@ pub(super) async fn verify(
     key: &SecretKey,
     latest: &Value,
     log: &Mutex<Vec<Value>>,
-) {
+) -> signed_vm::Case {
     let cap = 10_000_000_000;
     let signed = request(key, latest, 9, cap);
     let body = json!({"checkLfjSigned":signed});
@@ -122,5 +122,9 @@ pub(super) async fn verify(
             !captured.contains(&wire[wire.len() - 48..]),
             "signature leaked to RPC"
         );
+    }
+    signed_vm::Case {
+        latest: latest.clone(),
+        signed_transaction: signed["signedTransaction"].as_str().unwrap().into(),
     }
 }
