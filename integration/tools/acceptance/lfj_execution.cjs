@@ -79,21 +79,27 @@ function verifyRpc(rpc, build, dx, dy, budget, header) {
     return hashes;
 }
 
-async function prepare({transport, pool}, {runtime, token}) {
+async function prepare({transport, pool}, {runtime, token}, archived) {
     const {token0: x, token1: y, pool_id: id, lfj: s} = pool;
     const rpc = (method, ...params) => transport.request({method, params});
     const set = (asset, key, n) => rpc('evm_setAccountStorageAt', asset, key, word(n));
     const reserve = {[x]: BigInt(s.raw_reserve0), [y]: BigInt(s.raw_reserve1)};
     await rpc('evm_setAccountCode', target, runtime);
+    if (archived) {
+        for (const contract of archived.contracts) {
+            await rpc('evm_setAccountCode', contract.address, contract.code);
+            for (const [key, value] of contract.storage) await set(contract.address, key, value);
+        }
+    }
     for (const asset of [x, y]) {
-        await rpc('evm_setAccountCode', asset, token);
-        await set(asset, mapping(id, 0), reserve[asset]);
+        if (!archived) await rpc('evm_setAccountCode', asset, token);
+        await set(asset, archived ? archived.balanceSlot(asset, id) : mapping(id, 0), reserve[asset]);
     }
     const reads = new Set(), writes = [], executed = new Set();
     transport.on('ganache:vm:tx:step', ({data}) => {
         const account = address(data.address);
+        if (account === id || archived) executed.add(address(data.codeAddress));
         if (account === id) {
-            executed.add(address(data.codeAddress));
             if (data.opcode.name === 'SLOAD') reads.add(word(data.stack.at(-1)));
         }
         if (data.opcode.name === 'SSTORE') {

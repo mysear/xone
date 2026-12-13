@@ -1,5 +1,5 @@
-//! Supply synthetic, recommitted Avalanche headers and ERC20 logs around
-//! the in-memory Ganache fills. Never send the raw signature to the API.
+//! Recommit Ganache fills under synthetic Avalanche headers. Only the model
+//! needs synthetic ERC20 logs. Never send the raw signature to the API.
 use super::{
     rpc::Archive,
     signed::{Case, TENANT},
@@ -37,6 +37,7 @@ const WAVAX: &str = "0xb31f66aa3c1e785363f0875a1b74e27b85fd66c7";
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Scenario {
     Found,
+    Archived,
     Absent,
     Pending,
     PendingRace,
@@ -371,7 +372,7 @@ fn mined(
     let price = number(&block["baseFeePerGas"]) + 100_000_000;
     r["effectiveGasPrice"] = hex_num(if s == WrongFee { price + 1 } else { price });
     r["blockNumber"] = hex_num(height);
-    if r["status"] == "0x1" {
+    if s != Archived && r["status"] == "0x1" {
         r["logs"] = json!(events(case, &r, s));
     }
     // Keep the target behind a genuine reverted call for the paired check.
@@ -736,6 +737,10 @@ async fn verify(
         assert_eq!(value["witness"]["matched"], true);
         assert_eq!(value["witness"]["sources"], 2);
     }
+    verify_settlement(&obs, case, &value, s);
+}
+
+fn verify_settlement(obs: &Observation, case: &Case, value: &Value, s: Scenario) {
     let success = obs.receipt["status"] == "0x1";
     let binding = &case.latest["binding"];
     let result = &value["settlement"];
@@ -795,9 +800,11 @@ pub(super) async fn check(
 ) {
     use Scenario::*;
     for (case, row) in cases.iter().zip(rows) {
+        proofs::check_archived(api, archive, case, &row["archived"]).await;
         verify(api, archive, case, &row["success"], Found, None).await;
         verify(api, archive, case, &row["revert"], Found, None).await;
     }
+    println!("LFJ archived ERC20 HTTP: {} success/revert pairs, allowance and state proofs checked, altered transfers rejected", cases.len());
     let mut scenarios = vec![
         Absent,
         Paired,

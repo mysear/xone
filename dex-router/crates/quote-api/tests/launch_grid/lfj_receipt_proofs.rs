@@ -318,6 +318,46 @@ async fn independent_checks(api: &Api, obs: &Arc<Observation>, binding: &Value) 
     }
 }
 
+pub(super) async fn check_archived(api: &Api, archive: &Archive, case: &Case, pair: &Value) {
+    use Scenario::*;
+    let build = |row: &Value| {
+        let mut obs = mined(archive, case, row, Archived, None);
+        attach(&mut obs, archive, row, Found);
+        Arc::new(obs)
+    };
+    let body = json!({
+        "transactionHash":pair["success"]["receipt"]["transactionHash"],
+        "binding":case.latest["binding"], "checkFinality":true,
+        "checkTokenProof":true, "checkAllowance":true
+    });
+    for outcome in ["success", "revert"] {
+        let obs = build(&pair[outcome]);
+        let (status, result) = query(api, obs.clone(), [Found; 2], body.clone(), None).await;
+        assert_eq!(status, 200, "archived {outcome} {}", result["error"]);
+        assert_eq!(result["transactionHash"], body["transactionHash"]);
+        super::verify_settlement(&obs, case, &result, Archived);
+        verify(&obs, &result, false);
+        obs.accounts.verify_allowance(&result);
+    }
+    // Recommit the altered amount so the receipt root still authenticates:
+    // the event stream itself must disagree with the signed fill.
+    let mut changed = pair["success"].clone();
+    let transfer = format!("{:#x}", keccak256(b"Transfer(address,address,uint256)"));
+    let log = changed["receipt"]["logs"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|log| log["topics"][0] == transfer)
+        .unwrap();
+    let mut amount = bytes(&log["data"]);
+    amount[31] ^= 1;
+    log["data"] = json!(format!("0x{}", hex::encode(amount)));
+    let (status, result) = query(api, build(&changed), [Found; 2], body, None).await;
+    assert_eq!(status, 422);
+    assert_eq!(result["error"], "EVM_NODE_RECEIPT_MISMATCH");
+    assert!(result["settlement"].is_null());
+}
+
 pub(super) async fn check(api: &Api, archive: &Archive, cases: &[Case], rows: &[Value]) {
     use Scenario::*;
     let case = &cases[0];

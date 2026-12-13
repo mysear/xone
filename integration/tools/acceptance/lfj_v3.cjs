@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 'use strict';
 
-// Historical price state and pool runtimes, controlled ERC20s, no network.
+// Historical pools, controlled balances, model and archived ERC20s, no network.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -129,11 +129,11 @@ function memoryStore() {
 // Only the disposable in-process provider receives the temporary envelopes.
 // Never include the signature in the output or in error diagnostics.
 async function replaySigned(orders, compiled, last, vm) {
-    const {rpc, set, checkTrace, resetTrace, seed, liquidity} = vm;
+    const {rpc, set, checkTrace, resetTrace, seed, liquidity, archived, balanceKey, allowanceKey} = vm;
     const [{pool_id: v3, token0: usdt}, {pool_id: lb, token0: btc, token1: usd, lfj: s}] = last.pools;
     const decimal = value => String(BigInt(value === '0x' ? 0 : value));
     const storage = async (token, slot) => decimal(await rpc('eth_getStorageAt', token, slot, 'latest'));
-    const balance = (token, account) => storage(token, mapping(account, 0));
+    const balance = (token, account) => storage(token, balanceKey(token, account));
     const root = await rpc('eth_getBlockByNumber', 'latest', false);
     const cases = [], owners = new Set();
     assert.equal(orders.length, 5);
@@ -168,7 +168,7 @@ async function replaySigned(orders, compiled, last, vm) {
         assert.equal(callerApproval.observedAllowance, String(dx));
         assert.equal(callerNativeBalance, '1000000000000000000');
         const [sell, buy, a, b] = first ? [btc, usdt, lb, v3] : [usdt, btc, v3, lb];
-        const allowanceSlot = mapping(target, mapping(owner, 1));
+        const allowanceSlot = allowanceKey(sell, owner, target);
         async function balances() {
             const point = {
                 nonce: decimal(await rpc('eth_getTransactionCount', owner, 'latest')),
@@ -184,7 +184,7 @@ async function replaySigned(orders, compiled, last, vm) {
         }
         async function fund(success) {
             const allowance = success ? dx : dx - 1n;
-            await set(sell, mapping(owner, 0), callerBalance.observedBalance);
+            await set(sell, balanceKey(sell, owner), callerBalance.observedBalance);
             await set(sell, allowanceSlot, allowance);
             await rpc('evm_setAccountNonce', owner, '0x9');
             await rpc('evm_setAccountBalance', owner, ethers.utils.hexValue(BigInt(callerNativeBalance)));
@@ -205,7 +205,8 @@ async function replaySigned(orders, compiled, last, vm) {
     // an ExactIn can differ from its isolated quote on the shared branch.
     function fill(c, receipt, isolated) {
         const {first, exactIn, binding, dx} = c;
-        const logs = receipt.logs;
+        // Decode the pool events separately, retaining all native token logs in the receipt.
+        const logs = archived ? receipt.logs.filter(log => log.address === lb || log.address === v3) : receipt.logs;
         const uni = first ? logs.at(-1) : logs[0];
         assert.equal(uni.address, v3);
         const [delta0, delta1] = ethers.utils.defaultAbiCoder.decode(['int256', 'int256'], uni.data)
@@ -224,6 +225,21 @@ async function replaySigned(orders, compiled, last, vm) {
         assert.equal(spent, dx);
         assert(mid > 0n && gross >= mid && dy >= BigInt(binding.min_output));
         if (exactIn) assert.equal(gross, mid);
+        if (archived) {
+            const transfer = ethers.utils.id('Transfer(address,address,uint256)');
+            const flows = receipt.logs.filter(log => log.topics[0] === transfer)
+                .map(log => [log.address, ...log.topics.slice(1), log.data]);
+            const [a, b] = first ? [lb, v3] : [v3, lb];
+            const owner = binding.transaction.from;
+            // V3 pays out before collecting the callback input. LFJ is prepaid.
+            const incoming = [first ? btc : usdt, word(owner), word(a), word(dx)];
+            const delivered = [usd, word(a), word(target), word(gross)];
+            const onward = [usd, word(target), word(b), word(mid)];
+            const outgoing = [c.buy, word(b), word(c.recipient), word(dy)];
+            const expected = first ? [incoming, delivered, outgoing, onward] : [delivered, incoming, onward, outgoing];
+            if (gross > mid) expected.push([usd, word(target), word(owner), word(gross - mid)]);
+            assert.deepEqual(flows, expected);
+        }
         if (!exactIn || isolated) {
             assert.equal(gross, BigInt(binding.mid_delivered));
             assert.equal(mid, BigInt(binding.mid_input));
@@ -295,6 +311,7 @@ async function replaySigned(orders, compiled, last, vm) {
     for (const i of cases.keys()) {
         isolated.push({success: await single(i, true), revert: await single(i, false)});
     }
+    if (archived) return isolated;
     const blocks = [
         await mine([0, 2, 3, 4, 1], 1),
         await mine([1, 3, 2, 4, 0], 0),
@@ -327,7 +344,7 @@ async function replaySigned(orders, compiled, last, vm) {
     return {isolated, blocks, chains};
 }
 
-async function run(raw, orders, last, compiled, signed) {
+async function run(raw, orders, last, compiled, signed, archived) {
     const {config, runtime, abi, token} = compiled;
     const [uni, pair] = last.pools;
     const {pool_id: lb, lfj: s, token0: btc, token1: usd} = pair;
@@ -367,21 +384,34 @@ async function run(raw, orders, last, compiled, signed) {
     // fee accumulators are missing, but do not drive the swap amounts.
     const modeled = [1, 2].map(word);
     await rpc('evm_setAccountCode', target, runtime);
-    for (const asset of [btc, usdt, usd]) await rpc('evm_setAccountCode', asset, token);
+    const layout = archived ? require('./lfj_allowance_layout.cjs') : null;
+    const balanceKey = layout ? layout.balanceSlot : (_, owner) => mapping(owner, 0);
+    const allowanceKey = layout ? layout.allowanceSlot : (_, owner, spender) => mapping(spender, mapping(owner, 1));
+    const accounts = layout ? layout.tokenAccounts('mixed') : [];
+    if (archived) {
+        for (const {address, code, storage} of accounts) {
+            await rpc('evm_setAccountCode', address, code);
+            for (const [key, value] of storage) await set(address, key, value);
+        }
+    } else {
+        for (const asset of [btc, usdt, usd]) await rpc('evm_setAccountCode', asset, token);
+    }
     const liquidity = 1n << 160n;
-    for (const asset of [usdt, usd]) await set(asset, mapping(v3, 0), liquidity);
-    await set(btc, mapping(lb, 0), s.raw_reserve0);
-    await set(usd, mapping(lb, 0), s.raw_reserve1);
+    for (const asset of [usdt, usd]) await set(asset, balanceKey(asset, v3), liquidity);
+    await set(btc, balanceKey(btc, lb), s.raw_reserve0);
+    await set(usd, balanceKey(usd, lb), s.raw_reserve1);
     // A pre-existing balance must never subsidize or enlarge the second hop.
     const seed = 997n;
-    await set(usd, mapping(target, 0), seed);
+    await set(usd, balanceKey(usd, target), seed);
     assert.equal(BigInt((await rpc('eth_getBlockByNumber', 'latest', false)).timestamp), BigInt(s.timestamp));
 
     const reads = new Set(), writes = new Map(), executed = new Set();
     raw.on('ganache:vm:tx:step', ({data}) => {
         const account = address(data.address);
-        if (account === lb || account === v3) {
+        if (account === lb || account === v3 || (archived && (account === btc || account === usd || account === usdt))) {
             executed.add(address(data.codeAddress));
+        }
+        if (account === lb || account === v3) {
             if (data.opcode.name === 'SLOAD') reads.add(account + word(data.stack.at(-1)));
         }
         if (data.opcode.name === 'SSTORE') writes.set(account + word(data.stack.at(-1)), BigInt(data.stack.at(-2)));
@@ -393,9 +423,11 @@ async function run(raw, orders, last, compiled, signed) {
     }
     function checkTrace() {
         for (const addr of [lb, s.implementation, v3]) assert(executed.has(addr));
+        for (const {address} of accounts) assert(executed.has(address));
         for (const key of reads) assert(installed.has(key) || modeled.some(k => v3 + k === key), 'unknown slot ' + key);
     }
-    if (signed) return replaySigned(orders, compiled, last, {rpc, set, checkTrace, resetTrace, seed, liquidity});
+    if (signed) return replaySigned(orders, compiled, last,
+        {rpc, set, checkTrace, resetTrace, seed, liquidity, archived, balanceKey, allowanceKey});
     const rows = [];
     for (const [index, {request: req, response: q, build, rpc: evidence}] of orders.entries()) {
         const first = index % 2 === 0;
@@ -504,21 +536,27 @@ async function main() {
     });
     const orders = JSON.parse(signed ? fs.readFileSync(0) : quoteBytes);
     const last = JSON.parse(windowBytes).successors.at(-1);
-    const raw = ganache.provider({logging: {quiet: true}, wallet: {deterministic: true},
-        ...(signed ? {database: {db: memoryStore()}} : {}),
-        chain: {chainId: 43114, hardfork: 'shanghai', time: new Date(last.reference.block.timestamp_ms)},
-        miner: {timestampIncrement: 0}});
-    try {
-        const result = await run(raw, orders, last, compiled, signed);
-        if (signed) return process.stdout.write(JSON.stringify(result));
-        result.quotes_sha256 = sha(quoteBytes);
-        result.window_sha256 = sha(windowBytes);
-        fs.writeFileSync(output, JSON.stringify(result, null, 2) + '\n', {flag: 'wx'});
-        console.log('Verified ' + result.rows.length + ' original LFJ/V3 swaps including intermediate balances and ' +
-            result.rows.reduce((n, row) => n + row.rejected.length, 0) + ' rejected calls.');
-    } finally {
-        await raw.disconnect();
+    async function execute(archived) {
+        const raw = ganache.provider({logging: {quiet: true}, wallet: {deterministic: true},
+            ...(signed ? {database: {db: memoryStore()}} : {}),
+            chain: {chainId: 43114, hardfork: 'shanghai', time: new Date(last.reference.block.timestamp_ms)},
+            miner: {timestampIncrement: 0}});
+        try {
+            return await run(raw, orders, last, compiled, signed, archived);
+        } finally {
+            await raw.disconnect();
+        }
     }
+    const result = await execute(false);
+    if (signed) {
+        result.archived = await execute(true);
+        return process.stdout.write(JSON.stringify(result));
+    }
+    result.quotes_sha256 = sha(quoteBytes);
+    result.window_sha256 = sha(windowBytes);
+    fs.writeFileSync(output, JSON.stringify(result, null, 2) + '\n', {flag: 'wx'});
+    console.log('Verified ' + result.rows.length + ' original LFJ/V3 swaps including intermediate balances and ' +
+        result.rows.reduce((n, row) => n + row.rejected.length, 0) + ' rejected calls.');
 }
 
 main().catch(error => {

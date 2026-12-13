@@ -12,12 +12,14 @@ const {withLfjArchive, mapping, packed} = require('./grid_lfj.cjs');
 const {prepare, target} = require('./lfj_execution.cjs');
 const {word} = require('./grid_v3.cjs');
 const {mineOrders} = require('./lfj_receipts.cjs');
+const {tokenAccounts, balanceSlot, allowanceSlot} = require('./lfj_allowance_layout.cjs');
 const decimal = value => String(BigInt(value === '0x' ? 0 : value));
+const transfer = ethers.utils.id('Transfer(address,address,uint256)');
 
-async function replay(orders, archive) {
-    const compiled = compile('LfjSingleSwap', target);
+async function replay(orders, archive, compiled, archived) {
     const {pool: {token0: x, token1: y, pool_id: id, lfj: s}, installed, snapshot} = archive;
-    const {rpc, set, reserve, reads, writes, executed} = await prepare(archive, compiled);
+    const {rpc, set, reserve, reads, writes, executed} = await prepare(archive, compiled, archived);
+    const balanceKey = archived ? balanceSlot : (_, holder) => mapping(holder, 0);
     const storage = async (address, key) => decimal(await rpc('eth_getStorageAt', address, key, 'latest'));
     const cases = [];
     for (const {latest, signedTransaction} of orders) {
@@ -46,15 +48,15 @@ async function replay(orders, archive) {
         assert.equal(latest.callerApproval.observedAllowance, String(dx));
         assert.equal(latest.callerNativeBalance, '1000000000000000000');
         assert(budget >= dx);
-        const payerSlot = mapping(owner, 0), recipientSlot = mapping(recipient, 0);
-        const allowanceSlot = mapping(target, mapping(owner, 1)), poolSlot = mapping(id, 0);
+        const payerSlot = balanceKey(sell, owner), recipientSlot = balanceKey(buy, recipient);
+        const approval = archived ? allowanceSlot(sell, owner, target) : mapping(target, mapping(owner, 1));
         async function balances() {
             const point = {
                 nonce: decimal(await rpc('eth_getTransactionCount', owner, 'latest')),
                 native: decimal(await rpc('eth_getBalance', owner, 'latest')),
                 payerSell: await storage(sell, payerSlot), recipientBuy: await storage(buy, recipientSlot),
-                poolSell: await storage(sell, poolSlot), poolBuy: await storage(buy, poolSlot),
-                allowance: await storage(sell, allowanceSlot),
+                poolSell: await storage(sell, balanceKey(sell, id)), poolBuy: await storage(buy, balanceKey(buy, id)),
+                allowance: await storage(sell, approval),
             };
             const reserves = zero ? packed(point.poolSell, point.poolBuy) : packed(point.poolBuy, point.poolSell);
             assert.equal(await storage(id, word(5)), String(reserves));
@@ -62,7 +64,7 @@ async function replay(orders, archive) {
         }
         async function fund(success) {
             await set(sell, payerSlot, budget);
-            await set(sell, allowanceSlot, success ? dx : dx - 1n);
+            await set(sell, approval, success ? dx : dx - 1n);
             await rpc('evm_setAccountNonce', owner, '0x9');
             await rpc('evm_setAccountBalance', owner, ethers.utils.hexValue(BigInt(latest.callerNativeBalance)));
             assert.deepEqual(await balances(), {nonce: '9', native: latest.callerNativeBalance,
@@ -92,6 +94,8 @@ async function replay(orders, archive) {
         executed.clear();
         const {block, rows} = await mineOrders(rpc, pending, s.timestamp + 2);
         assert(executed.has(id) && executed.has(s.implementation));
+        // Both balanceOf calls precede transferFrom even on the short-allowance branch.
+        if (archived) for (const {address} of archived.contracts) assert(executed.has(address));
         for (const key of reads) assert(installed.has(key), 'unarchived LFJ read');
         const pool = {...reserve}, received = {[x]: 0n, [y]: 0n};
         for (const {c, success} of pending.values()) {
@@ -106,6 +110,17 @@ async function replay(orders, archive) {
         for (const {transaction, receipt, before, after} of rows) {
             const {c, success} = pending.get(transaction.hash);
             const fee = BigInt(receipt.gasUsed) * BigInt(receipt.effectiveGasPrice);
+            if (archived) {
+                assert(BigInt(receipt.gasUsed) < BigInt(transaction.gas));
+                assert.equal(BigInt(receipt.effectiveGasPrice), BigInt(transaction.gasPrice));
+                if (success) {
+                    const transfers = receipt.logs.filter(log => log.topics[0] === transfer);
+                    assert.deepEqual(transfers.map(({address, topics, data}) => [address, topics, data]), [
+                        [c.sell, [transfer, word(c.owner), word(id)], word(c.dx)],
+                        [c.buy, [transfer, word(id), word(c.recipient)], word(c.dy)],
+                    ]);
+                }
+            }
             assert.deepEqual(after, {...before, nonce: '10', native: String(BigInt(before.native) - fee),
                 recipientBuy: String(received[c.buy]), poolSell: String(pool[c.sell]), poolBuy: String(pool[c.buy]),
                 ...(success ? {payerSell: String(BigInt(before.payerSell) - c.dx), allowance: '0'} : {})});
@@ -127,6 +142,7 @@ async function replay(orders, archive) {
     for (const i of cases.keys()) {
         isolated.push({success: await single(i, true), revert: await single(i, false)});
     }
+    if (archived) return isolated;
     // Preserve the active bin for the cross-bin fill on one branch. On
     // the other, exact-output and reverse orders all use the active bin.
     const blocks = [
@@ -142,7 +158,11 @@ async function main() {
     assert.equal(process.argv.length, 3);
     const orders = JSON.parse(fs.readFileSync(0, 'utf8'));
     assert(Array.isArray(orders) && orders.length === 6);
-    const rows = await withLfjArchive(process.argv[2], archive => replay(orders, archive));
+    const compiled = compile('LfjSingleSwap', target);
+    const rows = await withLfjArchive(process.argv[2], archive => replay(orders, archive, compiled));
+    // Use a fresh provider so no synthetic token storage survives into this run.
+    const archived = {contracts: tokenAccounts('single'), balanceSlot};
+    rows.archived = await withLfjArchive(process.argv[2], archive => replay(orders, archive, compiled, archived));
     process.stdout.write(JSON.stringify(rows));
 }
 

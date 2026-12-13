@@ -23,13 +23,36 @@ const fiat = '0x30dfe0469803bce76f8f62ac24b18d33d3d6ffe6';
 const earlier = '0xa3fa3d254bf6af295b5b22cc6730b04144314890';
 const tether = '0xba2a995bd4ab9e605454ccef88169352cd5f75a6';
 
-function accounts() {
+const balanceIndices = new Map([[wavax, 3], [btc, 0], [usdc, 9], [usdt, 51]]);
+const slot = (addr, base) => ethers.utils.keccak256(
+  ethers.utils.defaultAbiCoder.encode(['address','uint256'], [addr, base]));
+const balanceSlot = (token, owner) => slot(owner, balanceIndices.get(token));
+const allowanceSlot = (token, owner, spender) => slot(spender, slot(owner, balanceIndices.get(token) + 1));
+
+function tokenAccounts(route) {
+  assert(['single', 'mixed', 'all'].includes(route));
   const catalog = 'integration/test/source/deployment-catalog/';
   const archive = JSON.parse(execFileSync('tar', ['-xOzf',
     path.join(root, catalog, 'evidence/avalanche-lfj-v21-101598757.tar.gz'),
     catalog + 'evm-continuation-v2/avalanche-lfj-anchor.EbsiIkbo/prestate-evidence.json'],
   {maxBuffer: 16 * 1024 * 1024}));
   const original = address => archive.deployments.find(d => d.address === address).code;
+  function account(address, code, digest, storage = []) {
+    const codeHash = '0x' + digest;
+    assert.equal(ethers.utils.keccak256(code), codeHash);
+    return {address, code, codeHash, storage};
+  }
+  const contracts = [
+    account(usdc, original(usdc), '7140a935aa3bb55d334d6d325fea277e47674770b10823feefa6f8b2c58af5fc',
+      [[fiatSlot, route === 'mixed' ? earlier : fiat]]),
+  ];
+  if (route !== 'mixed') {
+    contracts.push(
+      account(wavax, original(wavax), 'be0979d9ff9e744b48d32e81fd67db0d32dfc74120989df9b7b1588e2aff8597'),
+      account(fiat, original(fiat), '4ff47fa5d29bc7c2d76a746ea8b176d9509b49dd16d974a186d94af41ecf6d62'),
+    );
+  }
+  if (route === 'single') return contracts;
   const gzip = file => JSON.parse(gunzipSync(fs.readFileSync(file)));
   const rpc = gzip(process.env.XONE_AVALANCHE_RPC);
   const blockHash = rpc['["eth_getBlockByNumber",["0x1f1b426",false]]'].hash;
@@ -37,12 +60,9 @@ function accounts() {
   const recorded = gzip(path.join(root,
     'chain-parser-go/test/fixtures/native-contract-storage/testdata/avalanche-99661976-window-state.json.gz'));
   const window = address => JSON.parse(recorded[address + '-eth_getCode'].response).result;
-  const account = (address, code, digest, storage = []) => ({address, code, codeHash:'0x' + digest, storage});
   return [
-    account(wavax, original(wavax), 'be0979d9ff9e744b48d32e81fd67db0d32dfc74120989df9b7b1588e2aff8597'),
+    ...contracts,
     account(btc, mixed(btc), '953e52cc9e49cef1765949fbd27c080c820d2162078ce033e1b080867c9e4bd6'),
-    account(usdc, original(usdc), '7140a935aa3bb55d334d6d325fea277e47674770b10823feefa6f8b2c58af5fc', [[fiatSlot, fiat]]),
-    account(fiat, original(fiat), '4ff47fa5d29bc7c2d76a746ea8b176d9509b49dd16d974a186d94af41ecf6d62'),
     account(earlier, mixed(earlier), '0d7dde7ac21a8d1bb72a85526e6e68a3de96e7a24504e0dfe7f95287920569ce'),
     account(usdt, window(usdt), 'fc1ea81db44e2de921b958dc92da921a18968ff3f3465bd475fb86dd1af03986', [[tetherSlot, tether]]),
     account(tether, window(tether), '48e8de4f461df8825adf6a95d8961532f1845662de2c6c92868dc5b473124b54'),
@@ -53,11 +73,8 @@ async function main() {
   const owner = '0x0000000000000000000000000000000000001234';
   const spender = '0x0000000000000000000000000000000000002010';
   const abi = new ethers.utils.Interface(['function allowance(address,address) view returns (uint256)']);
-  const slot = (addr, base) => ethers.utils.keccak256(
-    ethers.utils.defaultAbiCoder.encode(['address','uint256'], [addr, base]));
   const block = {chain_key:'evm:43114', timestamp_ms:1700000000000};
-  const contracts = accounts();
-  for (const a of contracts) assert.equal(ethers.utils.keccak256(a.code), a.codeHash);
+  const contracts = tokenAccounts('all');
   await withArchive({pools:[], accounts:contracts, block, origin:owner}, {}, async ({rpc, view}) => {
     const check = async (token, index) => {
       const key = slot(spender, slot(owner, index));
@@ -77,7 +94,9 @@ async function main() {
   console.log('Avalanche WAVAX, BTC.b, USDC (two versions) and USDT: 30 allowance reads matched.');
 }
 
-main().catch(error => {
+module.exports = {tokenAccounts, balanceSlot, allowanceSlot};
+
+if (require.main === module) main().catch(error => {
   console.error(error.message);
   process.exitCode = 1;
 });

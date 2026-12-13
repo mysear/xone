@@ -52,10 +52,12 @@ pub(super) fn run(script: &OsStr, reports: &Path, cases: &[Case]) -> Vec<Value> 
         String::from_utf8_lossy(&output.stderr)
     );
     let replay: Value = serde_json::from_slice(&output.stdout).unwrap();
-    let observations = replay["isolated"].as_array().unwrap();
+    let mut observations = replay["isolated"].as_array().unwrap().clone();
+    let archived = replay["archived"].as_array().unwrap();
+    assert_eq!(archived.len(), cases.len());
     assert_eq!(observations.len(), cases.len());
     let fees: LfjFees = serde_json::from_value(signed::fees(cap)).unwrap();
-    for (index, (case, pair)) in cases.iter().zip(observations).enumerate() {
+    for (index, (case, pair)) in cases.iter().zip(&mut observations).enumerate() {
         let wire = &case.signed_transaction;
         for (key, success) in [("success", true), ("revert", false)] {
             let observed = &pair[key];
@@ -63,6 +65,24 @@ pub(super) fn run(script: &OsStr, reports: &Path, cases: &[Case]) -> Vec<Value> 
             let settle = if mixed { reconcile_mixed } else { reconcile };
             let report = settle(binding, &fees, wire, observed)
                 .unwrap_or_else(|e| panic!("LFJ case {index} {key}: {}", e.0));
+            let original = &archived[index][key];
+            let projected = pool_view(original, observed);
+            let actual = settle(binding, &fees, wire, &projected)
+                .unwrap_or_else(|e| panic!("LFJ archived case {index} {key}: {}", e.0));
+            for field in [
+                "transactionHash",
+                "status",
+                "spent",
+                "received",
+                "intermediateDelivered",
+                "intermediateSpent",
+                "intermediateSurplus",
+            ] {
+                assert_eq!(
+                    actual[field], report[field],
+                    "archived {index} {key} {field}"
+                );
+            }
             let other = &cases[(index + 1) % cases.len()].signed_transaction;
             assert!(settle(binding, &fees, other, observed).is_err());
             let receipt = &observed["receipt"];
@@ -149,9 +169,70 @@ pub(super) fn run(script: &OsStr, reports: &Path, cases: &[Case]) -> Vec<Value> 
             println!("LFJ signed VM case {index} {key}: gas={gas}, fee={}, spent={}, received={}, {rejected} changes rejected",
                 report["nativeFee"], report["spent"], report["received"]);
         }
+        pair["archived"] = archived[index].clone();
     }
     block::check(cases, &fees, &replay, mixed);
-    observations.clone()
+    observations
+}
+
+// The isolated reconciler expects only pool logs. Preserve the complete
+// receipt separately for the HTTP checks, including the original log order.
+fn pool_view(original: &Value, model: &Value) -> Value {
+    let receipt = &original["receipt"];
+    assert_eq!(original["block"]["timestamp"], model["block"]["timestamp"]);
+    assert_eq!(original["before"], model["before"]);
+    let mut expected = model["after"].clone();
+    let fee = u128::from(quantity(&receipt["gasUsed"]))
+        * u128::from(quantity(&receipt["effectiveGasPrice"]));
+    let native = original["before"]["native"]
+        .as_str()
+        .unwrap()
+        .parse::<u128>()
+        .unwrap();
+    expected["native"] = json!(native.checked_sub(fee).unwrap().to_string());
+    assert_eq!(original["after"], expected);
+
+    let transfer = format!("{:#x}", keccak256(b"Transfer(address,address,uint256)"));
+    let approval = format!("{:#x}", keccak256(b"Approval(address,address,uint256)"));
+    let mut pools = Vec::new();
+    let mut transfers = 0;
+    let logs = receipt["logs"].as_array().unwrap();
+    for (i, log) in logs.iter().enumerate() {
+        assert_eq!(quantity(&log["logIndex"]), i as u64);
+        if let Some(removed) = log.get("removed") {
+            assert_eq!(removed, false);
+        }
+        for field in [
+            "blockHash",
+            "blockNumber",
+            "transactionHash",
+            "transactionIndex",
+        ] {
+            assert_eq!(log[field], receipt[field]);
+        }
+        if log["topics"][0] == transfer {
+            transfers += 1;
+        } else if log["topics"][0] == approval {
+            let remaining = original["after"]["allowance"]
+                .as_str()
+                .unwrap()
+                .parse::<u128>()
+                .unwrap();
+            assert_eq!(log["data"], format!("0x{remaining:064x}"));
+        } else {
+            let mut event = log.clone();
+            event["logIndex"] = json!(format!("0x{:x}", pools.len()));
+            pools.push(event);
+        }
+    }
+    if receipt["status"] == "0x1" {
+        assert!(transfers >= 2);
+    } else {
+        assert!(logs.is_empty());
+    }
+    let mut view = original.clone();
+    view["receipt"]["logs"] = json!(pools);
+    view
 }
 
 fn quantity(value: &Value) -> u64 {
