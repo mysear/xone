@@ -2146,7 +2146,8 @@ fn failure(e: xone_domain::Error) -> HttpError {
         | "NATIVE_VALUATION_QUOTE_PRICE_CHANGED"
         | "NATIVE_VALUATION_REVISION_ROLLBACK_OR_CONFLICT"
         | "PREPARATION_PROGRAM_CHANGED" => StatusCode::CONFLICT,
-        "INDEPENDENT_SIMULATION_UNAVAILABLE"
+        "BASE_V3_SPLIT_SIGNED_MISMATCH"
+        | "INDEPENDENT_SIMULATION_UNAVAILABLE"
         | "SIMULATION_FAILED"
         | "EXECUTION_SELECTION_HASH_MISMATCH"
         | "EXECUTION_ADAPTER_UNSUPPORTED"
@@ -2425,9 +2426,15 @@ struct BuildRequest {
     #[serde(
         default,
         rename = "checkBaseFees",
-        deserialize_with = "base_v3_execution::fee_request"
+        deserialize_with = "base_v3_execution::optional_object"
     )]
     check_base_fees: Option<xone_execution_preparation::evm_rpc::BaseSplitFees>,
+    #[serde(
+        default,
+        rename = "checkBaseSigned",
+        deserialize_with = "base_v3_execution::optional_object"
+    )]
+    check_base_signed: Option<base_v3_execution::SignedRequest>,
     #[serde(default, rename = "checkEvmSimulation")]
     check_evm_simulation: bool,
     #[serde(default, rename = "sharedSuffixCandidateHash")]
@@ -2452,6 +2459,9 @@ async fn build_transaction(
     let admission = api.admit(&headers, Bucket::Simulation)?;
     let mut request: BuildRequest =
         read_execution_request(&api, request, deadline, "INVALID_BUILD_REQUEST").await?;
+    if request.check_base_signed.is_some() && !admission.is_admin() {
+        return Err(failure(err("TENANT_POLICY_DENIED")));
+    }
     admission.check_cached(&api, &id)?;
     if !valid_shared_candidate_request([
         request.shared_prefix_candidate_hash.as_deref(),
@@ -2469,11 +2479,13 @@ async fn build_transaction(
         request.check_base_funding,
         request.check_base_simulation,
         request.check_base_fees.as_ref(),
+        request.check_base_signed.as_ref(),
     ) {
-        (false, false, None) => None,
-        (true, false, None) => Some(Mode::Funding),
-        (false, true, None) => Some(Mode::Simulation(None)),
-        (false, false, Some(fees)) => Some(Mode::Simulation(Some(fees))),
+        (false, false, None, None) => None,
+        (true, false, None, None) => Some(Mode::Funding),
+        (false, true, None, None) => Some(Mode::Simulation(None)),
+        (false, false, Some(fees), None) => Some(Mode::Simulation(Some(fees))),
+        (false, false, None, Some(signed)) => Some(Mode::Signed(signed)),
         _ => return Err(failure(err("INVALID_BUILD_REQUEST"))),
     };
     if let Some(mode) = base_mode {

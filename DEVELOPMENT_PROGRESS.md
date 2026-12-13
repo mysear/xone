@@ -1956,6 +1956,16 @@ Base 63,180,533 复查了 35 份压缩归档与 21 份同存储根 JSON。Uniswa
 
 [统一回归](integration/artifacts/local/execution-round4.OrvdH5/suite212.log) 272 项通过、0 项失败，15 项默认忽略，其中两项已在上述归档网格显式通过。独立验收按 RLP、ABI 与 FastLZ 复核费用输入和 L1 费用。当前结果为固定块 RPC 估算。受控 Jovian 费率、模拟 Gas、nonce 和余额无法证明该高度适用的主网分叉及实际扣款。仍需独立执行、签名后费用核对、最新状态和结算验收。未签名或广播。
 
+### 真实兑换第五轮（2026-12-13）
+
+[管理员构建接口](dex-router/crates/quote-api/src/base_v3_execution.rs) 支持 `checkBaseSigned`。校验双池绑定摘要、[签名人和完整 type 2 交易](dex-router/crates/simulation/src/op_transaction.rs)，用固定块 nonce 和原计划重建未签名载荷并逐字节比较。原始签名只在本地使用，不发送给 RPC。返回的交易模板仍未签名，签名核验结果单列在 `signedEnvelope`。
+
+[签名后费用](dex-router/crates/execution-preparation/src/evm_rpc/base_split_signed.rs) 在最多 24 次 RPC 内核对首笔 L1 属性交易的位置、来源、类型、哈希及 Jovian 编码。先核对未签名估算和运营费与同块预言机一致，再按实际签名字节压缩长度及估算 Gas 计算费用、最高资金需求和预计退款。复审后签名模式按签名后的最高资金需求判断余额，补测与未签名估算方向相反的两种情况。
+
+首次测试因管理员配置未同步被拒绝。修正夹具后，[合成签名与原池回放](integration/artifacts/local/execution-round5.L9qDO3/final213.log)通过，两笔一次性本地身份的 ExactIn 和 ExactOut 分别检验资金不足和充足，14 次异常请求全部拒绝。原始归档调用者保持不变，[常规](integration/artifacts/local/execution-round5.L9qDO3/base-grid-exec.json)与[低预算](integration/artifacts/local/execution-round5.L9qDO3/limited-exec.json)共 8 单及 32 份 HTTP 结果通过。独立核对 deposit 来源哈希和交易哈希，另对[历史 OP/Base 签名转换](integration/artifacts/local/execution-round5.L9qDO3/op213.log)执行 9 项回归，涉及 448 个历史场景和 64 个 OP Jovian 场景。
+
+[统一回归](integration/artifacts/local/execution-round5.L9qDO3/suite213.log) 307 项通过、0 项失败、25 项默认忽略，其中两项网格和一项合成签名已显式通过。费用采用受控 Jovian 参数和估算 Gas。历史参考场景验证共用执行和费用逻辑，尚未证明 Base 双池交易在该高度的实际分叉、独立执行或结算。未使用真实用户签名，未广播。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

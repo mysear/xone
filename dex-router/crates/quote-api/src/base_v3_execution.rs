@@ -17,29 +17,46 @@ pub(super) enum Mode<'a> {
     Template,
     Funding,
     Simulation(Option<&'a BaseSplitFees>),
+    Signed(&'a SignedRequest),
 }
 
-// Missing opts out. Require an object when present, including duplicate-key
-// checks from the fee type, without accepting Serde's positional array form.
-pub(super) fn fee_request<'de, D: de::Deserializer<'de>>(
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct SignedRequest {
+    #[serde(deserialize_with = "object")]
+    fees: BaseSplitFees,
+    binding_hash: String,
+    transaction_hash: String,
+    signed_transaction: String,
+}
+
+// The fields are optional by omission only. Reject explicit null and
+// positional arrays while retaining duplicate-key checks on nested objects.
+pub(super) fn optional_object<'de, T: Deserialize<'de>, D: de::Deserializer<'de>>(
     deserializer: D,
-) -> std::result::Result<Option<BaseSplitFees>, D::Error> {
-    struct Fees;
-    impl<'de> de::Visitor<'de> for Fees {
-        type Value = BaseSplitFees;
+) -> std::result::Result<Option<T>, D::Error> {
+    object(deserializer).map(Some)
+}
+
+fn object<'de, T: Deserialize<'de>, D: de::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<T, D::Error> {
+    struct Object<T>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> de::Visitor<'de> for Object<T> {
+        type Value = T;
 
         fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("a Base fee request object")
+            f.write_str("a Base request object")
         }
 
         fn visit_map<M: de::MapAccess<'de>>(
             self,
             map: M,
         ) -> std::result::Result<Self::Value, M::Error> {
-            BaseSplitFees::deserialize(de::value::MapAccessDeserializer::new(map))
+            T::deserialize(de::value::MapAccessDeserializer::new(map))
         }
     }
-    deserializer.deserialize_map(Fees).map(Some)
+    deserializer.deserialize_map(Object(std::marker::PhantomData))
 }
 
 fn matches_routes(cached: &Selection) -> bool {
@@ -123,7 +140,7 @@ pub(super) async fn build(
             .clone()
             .try_acquire_owned()
             .map_err(|_| failure(err("RATE_LIMITED")))?;
-        let observed = if let Mode::Simulation(fees) = mode {
+        let observed = if matches!(mode, Mode::Simulation(_) | Mode::Signed(_)) {
             let (input, output) = match &cached {
                 Selection::ExactIn(c) => {
                     let a = &c.plan.allocation;
@@ -134,7 +151,40 @@ pub(super) async fn build(
                     (&a.required_input, &a.target_output)
                 }
             };
-            if let Some(fees) = fees {
+            if let Mode::Signed(request) = mode {
+                let mismatch = || failure(err("BASE_V3_SPLIT_SIGNED_MISMATCH"));
+                if request.binding_hash != bound.binding_hash {
+                    return Err(mismatch());
+                }
+                let (wire, unsigned) = xone_simulation::op_transaction::authenticate_base_split(
+                    &bound.transaction,
+                    &request.fees,
+                    &request.transaction_hash,
+                    &request.signed_transaction,
+                )
+                .map_err(failure)?;
+                let observed = evm_rpc::estimate_signed_base_v3_split(
+                    url,
+                    &chain.genesis_hash,
+                    &view.reference,
+                    &bound,
+                    input,
+                    output,
+                    &request.fees,
+                    &wire,
+                    deadline,
+                )
+                .await
+                .map_err(failure)?;
+                if observed
+                    .fees
+                    .as_ref()
+                    .is_none_or(|f| f.unsigned_transaction != unsigned)
+                {
+                    return Err(mismatch());
+                }
+                Ok(observed)
+            } else if let Mode::Simulation(Some(fees)) = mode {
                 evm_rpc::estimate_base_v3_split(
                     url,
                     &chain.genesis_hash,
@@ -244,6 +294,11 @@ fn bind(cached: &Selection, executor: &Executor) -> Result<BoundSwap> {
     Ok(bound)
 }
 
+// Signing can change the compressed transaction length in either direction.
+fn needs_native_balance(unsigned_covered: bool, signed_maximum_covered: Option<bool>) -> bool {
+    !signed_maximum_covered.unwrap_or(unsigned_covered)
+}
+
 fn template(
     q: &Value,
     bound: &BoundSwap,
@@ -273,13 +328,30 @@ fn template(
         None => "UNKNOWN",
     };
     let mut blockers = vec!["INDEPENDENT_EXECUTION_REQUIRED"];
-    let op_fees = if matches!(mode, Mode::Simulation(Some(_))) {
+    let mut signed_envelope = None;
+    let op_fees = if matches!(mode, Mode::Simulation(Some(_)) | Mode::Signed(_)) {
         let estimate = observed
             .filter(|o| o.simulation.is_some() && o.gas_estimate.is_some())
             .and_then(|o| o.fees.as_ref())
             .ok_or_else(|| err("BASE_V3_SPLIT_SIMULATION_INCOMPLETE"))?;
         blockers.push("OP_FEES_UNVERIFIED");
-        if !estimate.native_balance_covers_estimate {
+        let signed_maximum_covered = if let Mode::Signed(request) = mode {
+            let fees = observed
+                .and_then(|o| o.signed_fees.as_ref())
+                .ok_or_else(|| err("BASE_V3_SPLIT_SIMULATION_INCOMPLETE"))?;
+            signed_envelope = Some(json!({
+                "transactionHash":request.transaction_hash, "signatureVerified":true,
+                "templateMatched":true, "feeModel":"JOVIAN", "feeStatus":"ESTIMATED",
+                "feeAuthority":authority, "fees":fees,
+            }));
+            Some(fees.native_balance_covers_maximum)
+        } else {
+            None
+        };
+        if needs_native_balance(
+            estimate.native_balance_covers_estimate,
+            signed_maximum_covered,
+        ) {
             blockers.push("CALLER_NATIVE_BALANCE_REQUIRED");
         }
         json!({"status":"ESTIMATED","authority":authority,"estimate":estimate})
@@ -310,7 +382,10 @@ fn template(
         "verified":false, "ready":false, "productionReady":false, "independentExecutionVerified":false,
         "requiresSignature":true, "signed":false, "submitted":false, "blockers":blockers,
     });
-    if matches!(mode, Mode::Simulation(_)) {
+    if let Some(envelope) = signed_envelope {
+        result["signedEnvelope"] = envelope;
+    }
+    if matches!(mode, Mode::Simulation(_) | Mode::Signed(_)) {
         let o = observed.ok_or_else(|| err("BASE_V3_SPLIT_SIMULATION_INCOMPLETE"))?;
         let simulation = o.simulation.as_ref();
         let funded = o.balance >= a.amount && o.allowance >= a.amount;
@@ -329,4 +404,37 @@ fn template(
     }
     result["buildHash"] = hash(&result)?.into();
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::BuildRequest;
+    use super::needs_native_balance;
+
+    #[test]
+    fn signed_maximum_supersedes_unsigned_estimate_for_funding() {
+        assert!(!needs_native_balance(false, Some(true)));
+        assert!(needs_native_balance(true, Some(false)));
+        assert!(needs_native_balance(false, None));
+        assert!(!needs_native_balance(true, None));
+    }
+
+    #[test]
+    fn signed_request_requires_unambiguous_objects() {
+        let valid = r#"{"checkBaseSigned":{"fees":{"gasLimit":"600000","maxFeePerGas":"7","maxPriorityFeePerGas":"5"},"bindingHash":"binding","transactionHash":"hash","signedTransaction":"wire"}}"#;
+        assert!(serde_json::from_str::<BuildRequest>(valid)
+            .unwrap()
+            .check_base_signed
+            .is_some());
+        for invalid in [
+            r#"{"checkBaseSigned":null}"#.to_owned(),
+            r#"{"checkBaseSigned":[{"gasLimit":"600000","maxFeePerGas":"7","maxPriorityFeePerGas":"5"},"binding","hash","wire"]}"#.to_owned(),
+            valid.replace(r#"{"gasLimit":"600000","maxFeePerGas":"7","maxPriorityFeePerGas":"5"}"#, r#"["600000","7","5"]"#),
+            valid.replace(r#""binding""#, r#""binding","bindingHash":"other""#),
+            valid.replace(r#""600000""#, r#""600000","gasLimit":"700000""#),
+            valid.replace(r#""wire""#, r#""wire","unexpected":true"#),
+        ] {
+            assert!(serde_json::from_str::<BuildRequest>(&invalid).is_err());
+        }
+    }
 }

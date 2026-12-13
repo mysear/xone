@@ -112,7 +112,7 @@ fn integer(value: &Amount) -> Vec<u8> {
         .position(|v| *v != 0)
         .map_or(Vec::new(), |n| full[n..].to_vec())
 }
-fn rlp_length(length: usize, short: u8, long: u8) -> Vec<u8> {
+pub(crate) fn rlp_length(length: usize, short: u8, long: u8) -> Vec<u8> {
     if length < 56 {
         return vec![short + length as u8];
     }
@@ -126,7 +126,7 @@ fn rlp_length(length: usize, short: u8, long: u8) -> Vec<u8> {
     out.extend_from_slice(bytes);
     out
 }
-fn rlp_string(value: &[u8]) -> Vec<u8> {
+pub(crate) fn rlp_string(value: &[u8]) -> Vec<u8> {
     if value.len() == 1 && value[0] < 0x80 {
         return value.to_vec();
     }

@@ -243,6 +243,69 @@ pub fn authenticate_user(
     Ok(authenticated)
 }
 
+/// Check a wallet's type-2 envelope against the bound split before reading
+/// state. The caller must still compare the returned signing payload with
+/// the exact transaction rebuilt using the fixed-block nonce.
+pub fn authenticate_base_split(
+    tx: &xone_execution_plan::Transaction,
+    fees: &xone_execution_preparation::evm_rpc::BaseSplitFees,
+    expected_hash: &str,
+    signed: &str,
+) -> Result<(Vec<u8>, String)> {
+    // The fixed executor takes nine ABI words and an empty access list.
+    const MAX_BYTES: usize = 512;
+    let mismatch = || err("BASE_V3_SPLIT_SIGNED_MISMATCH");
+    fn canonical(value: &str, max: usize) -> Option<Vec<u8>> {
+        let body = value.strip_prefix("0x")?;
+        if body.len() > max * 2 || body.bytes().any(|b| b.is_ascii_uppercase()) {
+            return None;
+        }
+        hex::decode(body).ok()
+    }
+    let wire = canonical(signed, MAX_BYTES).ok_or_else(mismatch)?;
+    let hash = canonical(expected_hash, 32).ok_or_else(mismatch)?;
+    let caller = canonical(&tx.from, 20).ok_or_else(mismatch)?;
+    let to = canonical(&tx.to, 20).ok_or_else(mismatch)?;
+    if tx.chain_key != "evm:8453"
+        || tx.value != xone_domain::Amount::zero()
+        || wire.first() != Some(&2)
+        || hash.len() != 32
+        || caller.len() != 20
+        || to.len() != 20
+    {
+        return Err(mismatch());
+    }
+    let user = authenticate_user(
+        8453,
+        B256::from_slice(&hash),
+        Address::from_slice(&caller),
+        &wire,
+        MAX_BYTES,
+    )
+    .map_err(|_| mismatch())?;
+    let env = user.environment();
+    if env.transact_to != TxKind::Call(Address::from_slice(&to))
+        || !env.access_list.is_empty()
+        || !env.value.is_zero()
+        || env.data.len() != 4 + 9 * 32
+        || tx.data != format!("0x{}", hex::encode(&env.data))
+        || env.gas_limit != fees.gas_limit
+        || env.gas_price.to_be_bytes::<32>() != fees.max_fee_per_gas.to_be_bytes()?
+        || env.gas_priority_fee.map(|p| p.to_be_bytes::<32>())
+            != Some(fees.max_priority_fee_per_gas.to_be_bytes()?)
+    {
+        return Err(mismatch());
+    }
+    // authenticate_user has checked the canonical twelve-field type-2 list.
+    let fields = children(node(&wire[1..])?.0, 12)?;
+    let payload = fields[..9]
+        .iter()
+        .flat_map(|item| item.encoded.iter().copied())
+        .collect::<Vec<_>>();
+    let unsigned = format!("0x02{}", hex::encode(rlp_list(&payload)));
+    Ok((wire, unsigned))
+}
+
 pub fn authenticate_evm_user(
     chain_id: u64,
     expected_hash: B256,

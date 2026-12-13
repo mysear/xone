@@ -6,6 +6,7 @@ use xone_quote_api::Api;
 
 const CHAINS: [&str; 3] = ["evm:8453", "evm:10", "evm:56"];
 const POLICY: &str = "MIXED_PAIR_V3_SINGLE_ROUTE_EXTERNAL_CALLBACK_FUNDING";
+const BASE_TENANT: &str = "base-split-regression-test-observer";
 
 fn address(id: usize) -> String {
     format!("0x{id:040x}")
@@ -46,6 +47,21 @@ fn configured_snapshot(
     cfg.config.api.quote_timeout_ms = 30000;
     if let Some(executor) = executor {
         assert_eq!(chain, BASE);
+        cfg.token = "base-split-regression-test-operator".into();
+        cfg.config.api.auth_token.clone_from(&cfg.token);
+        cfg.config.api.tenants.insert(
+            "observer".into(),
+            xone_config::TenantPolicy {
+                auth_token: BASE_TENANT.into(),
+                allowed_chains: vec![BASE.into()],
+                allowed_sources: vec![snapshot.source.clone()],
+                allowed_liquidity_sources: vec!["local-amm".into()],
+                allowed_modes: vec!["EXACT_IN".into(), "EXACT_OUT".into()],
+                allowed_verifications: vec!["FAST".into()],
+                quote_requests_per_minute: 60,
+                simulation_requests_per_minute: 30,
+            },
+        );
         cfg.config
             .simulation
             .allowed_targets
@@ -788,12 +804,20 @@ async fn check_base_grid(max_evaluations: Option<usize>, output: &str) {
                 assert_eq!(build["callerApproval"]["status"], "UNKNOWN");
                 assert_eq!(build["callerBalance"]["status"], "UNKNOWN");
                 if let Some(runtime) = compiled.as_ref().and_then(|v| v["runtime"].as_str()) {
-                    let funding = base_rpc_build(&api, q, runtime, &build, false, None).await;
-                    let simulation = base_rpc_build(&api, q, runtime, &build, true, None).await;
+                    let funding = base_rpc_build(&api, q, runtime, &build, false, None, None).await;
+                    let simulation =
+                        base_rpc_build(&api, q, runtime, &build, true, None, None).await;
                     if let Some(server) = &oracle {
-                        let fees =
-                            base_rpc_build(&api, q, runtime, &build, true, Some(server.clone()))
-                                .await;
+                        let fees = base_rpc_build(
+                            &api,
+                            q,
+                            runtime,
+                            &build,
+                            true,
+                            Some(server.clone()),
+                            None,
+                        )
+                        .await;
                         row["feeBuild"] = fees;
                         row["oracleCalls"] =
                             json!(std::mem::take(&mut server.lock().unwrap().calls));
@@ -827,6 +851,17 @@ async fn check_base_grid(max_evaluations: Option<usize>, output: &str) {
 }
 
 async fn base_post(api: &Api, q: &Value, body: Value, status: u16, error: Option<&str>) -> Value {
+    base_post_as(api, q, body, status, error, &api.config.token).await
+}
+
+async fn base_post_as(
+    api: &Api,
+    q: &Value,
+    body: Value,
+    status: u16,
+    error: Option<&str>,
+    token: &str,
+) -> Value {
     use axum::{
         body::{to_bytes, Body},
         http::Request,
@@ -837,7 +872,7 @@ async fn base_post(api: &Api, q: &Value, body: Value, status: u16, error: Option
         .handler()
         .oneshot(
             Request::post(format!("/v1/quotes/{id}/build"))
-                .header("authorization", format!("Bearer {}", api.config.token))
+                .header("authorization", format!("Bearer {token}"))
                 .header("content-type", "application/json")
                 .body(Body::from(body.to_string()))
                 .unwrap(),
@@ -847,6 +882,12 @@ async fn base_post(api: &Api, q: &Value, body: Value, status: u16, error: Option
     let actual = response.status().as_u16();
     let mut value: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 4 << 20).await.unwrap()).unwrap();
+    if let Some(wire) = body["checkBaseSigned"]["signedTransaction"].as_str() {
+        assert!(
+            !value.to_string().contains(&wire[2..]),
+            "response exposed signed bytes"
+        );
+    }
     assert_eq!(actual, status, "build error: {}", value["error"]);
     if let Some(code) = error {
         assert_eq!(value["error"], code);
@@ -877,7 +918,7 @@ async fn base_post(api: &Api, q: &Value, body: Value, status: u16, error: Option
         assert_eq!(value["requiresSignature"], true);
         assert_eq!(
             value["opFees"]["status"],
-            if body.get("checkBaseFees").is_some() {
+            if body.get("checkBaseFees").is_some() || body.get("checkBaseSigned").is_some() {
                 "ESTIMATED"
             } else {
                 "UNKNOWN"
@@ -1027,6 +1068,7 @@ async fn base_rpc_build(
     build: &Value,
     simulate: bool,
     oracle: Option<std::sync::Arc<std::sync::Mutex<FeeOracle>>>,
+    signer: Option<&secp256k1::SecretKey>,
 ) -> Value {
     use axum::{routing::post, Json, Router};
     use std::sync::{
@@ -1043,7 +1085,9 @@ async fn base_rpc_build(
     let block = &q["snapshotRef"]["block"];
     let hash = block["hash"].clone();
     let number = format!("0x{:x}", block["number_or_slot"].as_u64().unwrap());
+    let deposit = base_deposit(&hash, &number);
     let header = json!({"number":number,"hash":hash,"parentHash":block["parent_hash"],
+        "transactions":[deposit["hash"]],
         "timestamp":format!("0x{:x}",block["timestamp_ms"].as_u64().unwrap()/1000),
         "stateRoot":format!("0x{}","cd".repeat(32)), "baseFeePerGas":"0x3", "gasLimit":"0x1c9c380"});
     let runtime = runtime.to_owned();
@@ -1084,9 +1128,23 @@ async fn base_rpc_build(
     const CALL_CONTROL: u8 = 16;
     let seen = Arc::new(AtomicU8::new(0));
     let observed = seen.clone();
+    let signed_calls = signer.is_some();
+    let forbidden = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let forbidden_rpc = forbidden.clone();
     let stub = Router::new().route(
         "/",
         post(move |Json(req): Json<Value>| async move {
+            if signed_calls {
+                let body = req.to_string();
+                assert!(
+                    !forbidden_rpc
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|wire| body.contains(wire)),
+                    "signed bytes sent to RPC"
+                );
+            }
             let params = &req["params"];
             let mut response = json!({"jsonrpc":"2.0","id":req["id"]});
             if matches!(
@@ -1105,6 +1163,10 @@ async fn base_rpc_build(
             }
             response["result"] = match req["method"].as_str().unwrap() {
                 "eth_chainId" => json!("0x2105"),
+                "eth_getTransactionByBlockHashAndIndex" if signed_calls => {
+                    assert_eq!(params, &json!([hash, "0x0"]));
+                    deposit
+                }
                 "eth_getBlockByNumber" if params[0] == "0x0" => {
                     json!({"number":"0x0","hash":genesis})
                 }
@@ -1225,6 +1287,9 @@ async fn base_rpc_build(
             }
         }
     }
+    if let Some(key) = signer {
+        verify_base_signed(&checked, q, &result, key, &forbidden).await;
+    }
     server.abort();
     assert_eq!(result["binding"], build["binding"]);
     assert_eq!(result["transaction"], build["transaction"]);
@@ -1238,6 +1303,247 @@ async fn base_rpc_build(
         allowance.to_string()
     );
     result
+}
+
+// A synthetic Jovian L1-info deposit. Its L1 and operator parameters match
+// base_fee_oracle.cjs, not a claim about Base block 63180533's fee history.
+fn base_deposit(hash: &Value, number: &str) -> Value {
+    json!({
+        "blockHash":hash, "blockNumber":number, "transactionIndex":"0x0",
+        "hash":"0x723e3479f3f98e61665606e7504d5825af234b650f10548e26a9a0727af269d4",
+        "sourceHash":"0x9c53a2c26ce018b188ff047117ee61b8d0763372b32fc0586e3b59fa819fe7bc",
+        "from":"0xdeaddeaddeaddeaddeaddeaddeaddeaddead0001",
+        "to":"0x4200000000000000000000000000000000000015",
+        "gas":"0xf4240","type":"0x7e","value":"0x0",
+        "input":concat!("0x3db6be2b000f424000000001000000000000000000000000000000010000000000000001",
+            "00000000000000000000000000000000000000000000000000000000000003e8",
+            "0000000000000000000000000000000000000000000000000000000000000001",
+            "1111111111111111111111111111111111111111111111111111111111111111",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "0000000100000000000000110001")
+    })
+}
+
+fn sign_base_fixture(key: &secp256k1::SecretKey, build: &Value, nonce: u64, gas: u64) -> Vec<u8> {
+    use alloy_primitives::keccak256;
+    use alloy_rlp::Encodable;
+    use secp256k1::{Message, Secp256k1};
+    let envelope = |fields: &[u8]| {
+        let mut out = vec![2];
+        alloy_rlp::Header {
+            list: true,
+            payload_length: fields.len(),
+        }
+        .encode(&mut out);
+        out.extend_from_slice(fields);
+        out
+    };
+    let mut fields = Vec::new();
+    for n in [8453, nonce, 5, 7, gas] {
+        n.encode(&mut fields);
+    }
+    let bytes = |k: &str| hex::decode(&build["transaction"][k].as_str().unwrap()[2..]).unwrap();
+    bytes("to").as_slice().encode(&mut fields);
+    0u64.encode(&mut fields);
+    bytes("data").as_slice().encode(&mut fields);
+    fields.push(0xc0);
+    let unsigned = envelope(&fields);
+    if (nonce, gas) == (9, 600_000) {
+        assert_eq!(
+            build["opFees"]["estimate"]["unsignedTransaction"],
+            format!("0x{}", hex::encode(&unsigned))
+        );
+    }
+    let message = Message::from_digest(keccak256(unsigned).into());
+    let (id, signature) = Secp256k1::new()
+        .sign_ecdsa_recoverable(&message, key)
+        .serialize_compact();
+    u8::try_from(id.to_i32()).unwrap().encode(&mut fields);
+    for n in signature.chunks_exact(32) {
+        n[n.iter().position(|b| *b != 0).unwrap()..].encode(&mut fields);
+    }
+    envelope(&fields)
+}
+
+async fn verify_base_signed(
+    api: &Api,
+    q: &Value,
+    build: &Value,
+    key: &secp256k1::SecretKey,
+    forbidden: &std::sync::Mutex<Vec<String>>,
+) {
+    use alloy_primitives::keccak256;
+    use sha2::{Digest, Sha256};
+    use xone_execution_preparation::op_packed_cost::{
+        data_cost, decode_packed_attributes, DataFeeRule,
+    };
+    let request = |wire: &[u8]| {
+        let encoded = hex::encode(wire);
+        forbidden.lock().unwrap().push(encoded.clone());
+        json!({"fees":base_fee_request(),"bindingHash":build["bindingHash"],
+            "transactionHash": format!("{:#x}",keccak256(wire)), "signedTransaction":format!("0x{encoded}")})
+    };
+    let wire = sign_base_fixture(key, build, 9, 600_000);
+    let signed = request(&wire);
+    let body = json!({"checkBaseSigned":signed});
+    base_post_as(api, q, json!({}), 200, None, BASE_TENANT).await;
+    base_post_as(
+        api,
+        q,
+        body.clone(),
+        403,
+        Some("TENANT_POLICY_DENIED"),
+        BASE_TENANT,
+    )
+    .await;
+    base_post(
+        api,
+        q,
+        json!({"checkBaseSigned":signed,"checkBaseFees":base_fee_request()}),
+        400,
+        Some("INVALID_BUILD_REQUEST"),
+    )
+    .await;
+    let checked = base_post(api, q, body, 200, None).await;
+    assert_eq!(checked["opFees"], build["opFees"]);
+    assert_eq!(checked["transaction"], build["transaction"]);
+    let proof = &checked["signedEnvelope"];
+    assert_eq!(proof["transactionHash"], signed["transactionHash"]);
+    assert_eq!(proof["signatureVerified"], true);
+    assert_eq!(proof["templateMatched"], true);
+    assert_eq!(proof["feeModel"], "JOVIAN");
+    assert_eq!(proof["feeStatus"], "ESTIMATED");
+    assert_eq!(proof["feeAuthority"], "FIXED_BLOCK_RPC");
+    let deposit = base_deposit(&Value::Null, "0x1");
+    let attrs = hex::decode(&deposit["input"].as_str().unwrap()[2..]).unwrap();
+    let params = decode_packed_attributes(&attrs).unwrap();
+    let l1 = data_cost(&params, DataFeeRule::Fjord, &wire, wire.len())
+        .unwrap()
+        .l1_data_fee_native
+        .to_string()
+        .parse::<u64>()
+        .unwrap();
+    let cost = &proof["fees"]["cost"];
+    assert_eq!(proof["fees"]["depositHash"], deposit["hash"]);
+    assert_eq!(
+        cost["encoded_transaction_sha256"],
+        hex::encode(Sha256::digest(&wire))
+    );
+    assert_eq!(
+        cost["attributes_sha256"],
+        hex::encode(Sha256::digest(&attrs))
+    );
+    assert_eq!(cost["l1_data_fee"], l1.to_string());
+    assert_eq!(cost["operator_fee"], "50000017");
+    assert_eq!(cost["gross_charge"], (l1 + 53_500_017).to_string());
+    assert_eq!(cost["maximum_funding"], (l1 + 64_200_017).to_string());
+    assert_eq!(cost["total_gas_refund"], "10700000");
+    let funded = q["kind"] == "EXACT_OUT";
+    assert_eq!(proof["fees"]["nativeBalanceCoversMaximum"], funded);
+    assert_eq!(
+        checked["blockers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b == "CALLER_NATIVE_BALANCE_REQUIRED"),
+        !funded
+    );
+
+    let mut bad_signature = wire.clone();
+    *bad_signature.last_mut().unwrap() ^= 1;
+    let mut bad_binding = signed.clone();
+    bad_binding["bindingHash"] = json!("ab".repeat(32));
+    let mut bad_hash = signed.clone();
+    bad_hash["transactionHash"] = json!(format!("0x{}", "cd".repeat(32)));
+    for changed in [
+        bad_binding,
+        bad_hash,
+        request(&bad_signature),
+        request(&sign_base_fixture(key, build, 10, 600_000)),
+        request(&sign_base_fixture(key, build, 9, 600_001)),
+    ] {
+        base_post(
+            api,
+            q,
+            json!({"checkBaseSigned":changed}),
+            422,
+            Some("BASE_V3_SPLIT_SIGNED_MISMATCH"),
+        )
+        .await;
+    }
+    println!("synthetic Base {}: signed L1 fee {l1}, gross {}, maximum {}, funded {funded}, 7 rejected builds", q["kind"], cost["gross_charge"], cost["maximum_funding"]);
+}
+
+#[tokio::test]
+#[ignore = "requires Base archive, XONE_BASE_SPLIT_EXECUTOR_JSON and XONE_BASE_FEE_ORACLE"]
+async fn synthetic_base_signed_split() {
+    use ring::rand::{SecureRandom, SystemRandom};
+    use secp256k1::{Secp256k1, SecretKey};
+    let mut random = [0; 32];
+    SystemRandom::new().fill(&mut random).unwrap();
+    let key = SecretKey::from_slice(&random).unwrap();
+    let public = key.public_key(&Secp256k1::new()).serialize_uncompressed();
+    let caller = format!(
+        "0x{}",
+        hex::encode(&alloy_primitives::keccak256(&public[1..])[12..])
+    );
+    let compiled: Value =
+        serde_json::from_str(&std::env::var("XONE_BASE_SPLIT_EXECUTOR_JSON").unwrap()).unwrap();
+    let executor = serde_json::from_value(compiled["config"].clone()).unwrap();
+    let oracle = FeeOracle::start(std::env::var_os("XONE_BASE_FEE_ORACLE").unwrap());
+    // Only this local test substitutes the fee origin for an ephemeral account.
+    let (_, [mut first, other], block) = base_archive(20, Some(12), None);
+    let state = first.slipstream_context.as_mut().unwrap();
+    let origin = state
+        .origins
+        .iter_mut()
+        .find(|o| o.origin == state.view_origin)
+        .unwrap();
+    origin.origin.clone_from(&caller);
+    state.view_origin.clone_from(&caller);
+    let mut snapshot = baseline(BASE);
+    snapshot.reference.block = serde_json::from_value(block).unwrap();
+    let api = configured_snapshot(
+        snapshot,
+        vec![first.clone(), other],
+        2,
+        20,
+        Some(12),
+        Some(&executor),
+    );
+    for exact_out in [false, true] {
+        let mut req = request(BASE, false);
+        req["caller"] = json!(caller);
+        req["sellToken"] = json!(first.token0);
+        req["buyToken"] = json!(first.token1);
+        let q = if exact_out {
+            req["buyAmount"] = json!("1500000000");
+            req["maxSellAmount"] = json!("2000000000000000000");
+            api.quote_exact_out(serde_json::from_value(req).unwrap())
+                .await
+                .unwrap()
+        } else {
+            let fields = req.as_object_mut().unwrap();
+            fields.remove("buyAmount");
+            fields.remove("maxSellAmount");
+            req["kind"] = json!("EXACT_IN");
+            req["sellAmount"] = json!("900000000000000000");
+            api.quote(serde_json::from_value(req).unwrap())
+                .await
+                .unwrap()
+        };
+        let build = base_post(&api, &q, json!({}), 200, None).await;
+        base_rpc_build(
+            &api,
+            &q,
+            compiled["runtime"].as_str().unwrap(),
+            &build,
+            true,
+            Some(oracle.clone()),
+            Some(&key),
+        )
+        .await;
+    }
 }
 
 fn base_binding(

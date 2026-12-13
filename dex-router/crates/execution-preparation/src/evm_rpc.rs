@@ -15,7 +15,9 @@ use xone_execution_plan::{
 };
 
 mod base_split_fees;
+mod base_split_signed;
 pub use base_split_fees::{estimate_base_v3_split, BaseSplitFeeEstimate, BaseSplitFees};
+pub use base_split_signed::{estimate_signed_base_v3_split, BaseSplitSignedFees};
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -30,6 +32,8 @@ pub struct BaseSplitObservation {
     pub latest: Option<BaseSplitHead>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fees: Option<BaseSplitFeeEstimate>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signed_fees: Option<BaseSplitSignedFees>,
 }
 
 #[derive(Debug, Serialize)]
@@ -83,9 +87,11 @@ async fn base_split_rpc(
     snapshot: &SnapshotRef,
     bound: &xone_execution_plan::base_v3_split::BoundSwap,
     quote: Option<(&Amount, &Amount)>,
-    fees: Option<&BaseSplitFees>,
+    fee_request: Option<(&BaseSplitFees, Option<&[u8]>)>,
     deadline: Instant,
 ) -> Result<BaseSplitObservation> {
+    let fees = fee_request.map(|(fees, _)| fees);
+    let signed_wire = fee_request.and_then(|(_, wire)| wire);
     if let Some((quoted_input, quoted_output)) = quote {
         if *quoted_input == Amount::zero()
             || *quoted_output == Amount::zero()
@@ -136,6 +142,7 @@ async fn base_split_rpc(
         client,
         url: url.into(),
         max_calls: match (fees, quote) {
+            (Some(_), _) if signed_wire.is_some() => 24,
             (Some(_), _) => 23,
             (_, Some(_)) => 15,
             _ => 10,
@@ -190,6 +197,7 @@ async fn base_split_rpc(
             gas_estimate: None,
             latest: None,
             fees: None,
+            signed_fees: None,
         };
         if let Some((quoted_input, quoted_output)) = quote {
             if observation.allowance >= bound.max_input && observation.balance >= bound.max_input {
@@ -224,7 +232,13 @@ async fn base_split_rpc(
                 if let Some(tx) = envelope {
                     let gas = observation.gas_estimate.as_ref()
                         .ok_or_else(|| err("BASE_V3_SPLIT_GAS_UNAVAILABLE"))?;
-                    observation.fees = Some(base_split_fees::estimate(&mut rpc, tx, gas, &control).await?);
+                    let estimate = base_split_fees::estimate(&mut rpc, tx, gas, &control).await?;
+                    if let Some(wire) = signed_wire {
+                        observation.signed_fees = Some(base_split_signed::reconcile(
+                            &mut rpc, snapshot, &header, &estimate, wire,
+                        ).await?);
+                    }
+                    observation.fees = Some(estimate);
                 }
             } else if fees.is_some() {
                 return Err(err("BASE_V3_SPLIT_FUNDING_REQUIRED"));
@@ -235,6 +249,7 @@ async fn base_split_rpc(
         if after["stateRoot"] != header["stateRoot"]
             || after["baseFeePerGas"] != header["baseFeePerGas"]
             || (quote.is_some() && after["gasLimit"] != header["gasLimit"])
+            || (signed_wire.is_some() && after["transactions"][0] != header["transactions"][0])
         {
             return Err(err("EVM_RPC_BLOCK_CHANGED"));
         }

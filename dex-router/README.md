@@ -178,6 +178,19 @@ Base 的 `aerodrome-slipstream-context` 池可与表中的 Base 池组合。动�
 
 `totalFee` 为基础费、有效优先费、L1 数据费和运营费之和，单位为 wei。优先费率取请求上限和最高费率扣除基础费率后剩余空间的较小值。L1 数据费和运营费分别由同块 GasPriceOracle 对未签名交易和估算 Gas 量计算。`nativeBalanceCoversEstimate` 仅比较该块余额与估算值，未考虑待处理交易和签名后的实际费用。结果不保证余额足以广播，仍需独立验证费用和交易执行。
 
+管理员可在报价有效期内向同一接口单独提交 `checkBaseSigned` 对象，核对外部钱包已经签名的 Base 双池交易。请求中不要包含私钥。四个必填字段如下。
+
+| 字段 | 来源 |
+|---|---|
+| `fees` | 上次 `checkBaseFees` 的三个费率和 Gas 参数 |
+| `bindingHash` | 原构建响应中的双池交易绑定摘要 |
+| `transactionHash` | 完整签名交易的 Keccak-256 哈希，带 `0x` 的小写十六进制 |
+| `signedTransaction` | 外部钱包签名的 type 2 交易，带 `0x` 的小写十六进制 |
+
+服务恢复签名人，验证链、目标、金额、调用数据、空访问列表和费率，再以报价区块的 nonce 重建未签名交易并逐字节核对。签名原文仅供本地校验，不提交给 RPC 或写入响应。顶层 `signed` 和 `requiresSignature` 描述返回的未签名模板，`signedEnvelope.signatureVerified` 和 `templateMatched` 描述用户提交的签名。
+
+`opFees` 保留未签名估算。`signedEnvelope.fees` 在固定块首笔 L1 属性交易符合 Jovian 格式时，使用完整签名字节重算 L1 数据费，并按估算 Gas 量核对运营费。可比较 `cost.gross_charge`、`cost.maximum_funding` 和 `nativeBalanceCoversMaximum`，分别查看预计总费用、按上限计算的资金需求及余额是否覆盖该值。结果仍依赖节点数据与指定费用模型，不证明分叉适用性、区块最终性或已发生的扣款。
+
 BSC 上的 LM 池也可与普通 Pancake V3 组成同工厂多跳或拆单。组合报价校验池的部署、快照时间和 MasterChef 公共参数，按池维护奖励与迁移状态。仅使用 V3 的 LM 组合在 `quality.pathPolicy` 中标为 `SIMPLE_PATH_SINGLE_FACTORY_EXTERNAL_CALLBACK_FUNDING` 或 `ORDERED_SINGLE_FACTORY_EXTERNAL_CALLBACK_FUNDING`。独立 LM 单池报价沿用原有策略。
 
 各工厂分别按链和协议校验。同工厂路线的 `factory` 为对应工厂地址，跨工厂路线的 `factory` 为空。多条路线共享池时，必须按返回顺序使用更新后的池状态。未涉及 Slipstream 的 V2/V3 混合组合在 `quality.pathPolicy` 中为各参与协议标记相同的范围，单路为 `MIXED_PAIR_V3_SINGLE_ROUTE_EXTERNAL_CALLBACK_FUNDING`，拆单为 `MIXED_PAIR_V3_ORDERED_ROUTES_EXTERNAL_CALLBACK_FUNDING`。此类报价假设 V3 回调由外部提供资金，未接入下文的 `mixed_executor`。请勿据此推断交易已可签名或广播。

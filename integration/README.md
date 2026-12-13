@@ -209,7 +209,7 @@ done
   XONE_BASE_SPLIT_EXECUTOR_JSON=$(node "$tools/base_execution.cjs" --compile-with-runtime)
   export XONE_BASE_SPLIT_EXECUTOR_JSON
   (cd dex-router && cargo test --locked -p xone-quote-api --test mixed_pair_v3_exact_out -- \
-    archived_base_bidirectional --ignored --nocapture --test-threads=1)
+    archived_base_bidirectional synthetic_base_signed_split --ignored --nocapture --test-threads=1)
   for sample in base-grid limited
   do
     python3.11 "$tools/base_execution.py" "$out/$sample.json" "$XONE_GRID_REPORTS" "$out/$sample-exec.json" --require-http
@@ -220,6 +220,8 @@ done
 `--require-http` 要求每单均提供普通构建、固定块资金检查、固定块仿真和费用估算四份 HTTP 结果。资金检查使用本地 RPC 桩，ExactIn 模拟零授权，ExactOut 模拟足额授权。仿真使用足额授权的桩，测试链头和 Gas 估算披露。虚拟机使用相同的 HTTP 交易数据执行原池合约，逐项核对收付与桩返回的金额。
 
 [费用参考工具](tools/acceptance/base_fee_oracle.cjs) 使用本地 `integration/.runtime/design-review/op-karst-reference/source/optimism-60360273aada79572fe2212497de578ad2fa249b/op-node/rollup/derive/jovian_upgrade_transactions.go` 中的 GasPriceOracle 和 L1Block 字节码。测试使用受控 Jovian 参数，验证费用输入编码与计算。测试的 Gas、费率、nonce、账户余额和分叉选择不代表 Base 历史区块的真实费用环境。
+
+`synthetic_base_signed_split` 单独使用测试身份和对应的 Slipstream 费率上下文，离线验证签名与原模板是否匹配。归档网格继续使用原始调用者。签名用例不计入两档八单的历史池回放，也不触发广播。
 
 仅覆盖 WETH 与 USDC 的两个固定池以及普通账户直接调用。执行者和 Slipstream 费率对应的交易发起者必须一致。授权对象为该执行合约，ExactIn 按指定卖出量授权，ExactOut 按最高可支付金额授权。合约按计划顺序执行，每次只允许当前池回调扣款，未用输入留在调用者账户。代币余额、授权和执行器地址为本地模型，未部署到主网。
 

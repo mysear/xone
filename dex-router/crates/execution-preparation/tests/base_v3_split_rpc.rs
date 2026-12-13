@@ -8,8 +8,8 @@ use xone_execution_plan::{
     Transaction,
 };
 use xone_execution_preparation::evm_rpc::{
-    estimate_base_v3_split, observe_base_v3_split, simulate_base_v3_split, BaseSplitFees,
-    BaseSplitObservation,
+    estimate_base_v3_split, estimate_signed_base_v3_split, observe_base_v3_split,
+    simulate_base_v3_split, BaseSplitFees, BaseSplitObservation,
 };
 
 const TOKEN: &str = "0x4200000000000000000000000000000000000006";
@@ -50,7 +50,7 @@ fn reply(q: Value, fault: &str, simulate: bool) -> Value {
             assert_eq!(p, &json!(["0x0", false]));
             json!({"number":"0x0","hash":block(if fault=="genesis" {2} else {1})})
         }
-        3 | 10..=23 if q["method"] == "eth_getBlockByNumber" => {
+        3 | 10..=24 if q["method"] == "eth_getBlockByNumber" => {
             assert_eq!(q["method"], "eth_getBlockByNumber");
             let latest = p[0] == "latest";
             let changed = !latest && id > 3;
@@ -63,6 +63,12 @@ fn reply(q: Value, fault: &str, simulate: bool) -> Value {
             let mut head = json!({"number":"0x2a","timestamp":"0x1","baseFeePerGas":"0x5","parentHash":block(41),
                 "gasLimit":"0x1c9c380","stateRoot":block(if changed && fault=="root" {8} else {9}),
                 "hash":block(if changed && fault=="reorg" {43} else {42})});
+            if fault.starts_with("signed") {
+                head["transactions"] = json!([DEPOSIT]);
+                if changed && fault == "signed_header" {
+                    head["transactions"][0] = json!(block(88));
+                }
+            }
             if latest {
                 match fault {
                     "advanced" | "fork" => {
@@ -159,8 +165,38 @@ fn reply(q: Value, fault: &str, simulate: bool) -> Value {
 const WIRE: &str =
     "0x02e6822105090507830186a0942222222222222222222222222222222222222222808412345678c0";
 
+// Independently encoded with ethers using domain 1 and the OP deposit RLP.
+const DEPOSIT: &str = "0x723e3479f3f98e61665606e7504d5825af234b650f10548e26a9a0727af269d4";
+const ATTRIBUTES: &str = "0x3db6be2b000f42400000000100000000000000000000000000000001000000000000000100000000000000000000000000000000000000000000000000000000000003e80000000000000000000000000000000000000000000000000000000000000001111111111111111111111111111111111111111111111111111111111111111100000000000000000000000000000000000000000000000000000000000000000000000100000000000000110001";
+
 fn fee_reply(q: Value, fault: &str) -> Value {
     let id = q["id"].as_u64().unwrap();
+    if id == 22 && fault.starts_with("signed") {
+        assert_eq!(q["method"], "eth_getTransactionByBlockHashAndIndex");
+        assert_eq!(q["params"], json!([block(42), "0x0"]));
+        let mut deposit = json!({
+            "blockHash":block(42), "blockNumber":"0x2a", "hash":DEPOSIT,
+            "sourceHash":"0x9c53a2c26ce018b188ff047117ee61b8d0763372b32fc0586e3b59fa819fe7bc",
+            "from":"0xdeaddeaddeaddeaddeaddeaddeaddeaddead0001", "to":"0x4200000000000000000000000000000000000015",
+            "gas":"0xf4240", "type":"0x7e", "transactionIndex":"0x0", "value":"0x0", "input":ATTRIBUTES
+        });
+        match fault {
+            "signed_source" => deposit["sourceHash"] = json!(block(1)),
+            "signed_other_block" => deposit["blockHash"] = json!(block(7)),
+            "signed_position" => deposit["transactionIndex"] = json!("0x1"),
+            "signed_mint" => deposit["mint"] = json!("0x1"),
+            "signed_system" => deposit["isSystemTx"] = json!(true),
+            "signed_hash" => deposit["hash"] = json!(block(7)),
+            "signed_input" => {
+                deposit["input"] = json!(ATTRIBUTES.replacen("000f4240", "000f4241", 1))
+            }
+            "signed_selector" => {
+                deposit["input"] = json!(ATTRIBUTES.replacen("3db6be2b", "098999be", 1))
+            }
+            _ => {}
+        }
+        return json!({"id":id,"jsonrpc":"2.0","result":deposit});
+    }
     if !(10..=21).contains(&id) {
         return reply(q, fault, true);
     }
@@ -229,8 +265,14 @@ fn fee_reply(q: Value, fault: &str) -> Value {
         (17, "short_balance") => json!("0x70099"),
         (17, _) => json!("0x7009a"),
         (19, "overflow") => json!(block(255)),
+        (19, f) if f.starts_with("signed") && f != "signed_l1" => {
+            json!(format!("0x{:064x}", 1_600_000))
+        }
         (19, _) => json!(format!("0x{:064x}", 123)),
         (21, "malformed") => json!("0x1f"),
+        (21, f) if f.starts_with("signed") && f != "signed_operator" => {
+            json!(format!("0x{:064x}", 6_553_617))
+        }
         (21, _) => json!(format!("0x{:064x}", 31)),
         _ => json!("0x0"),
     };
@@ -312,7 +354,23 @@ async fn run(
     let url = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let deadline = Instant::now() + Duration::from_secs(if fault == "expired" { 0 } else { 5 });
-    let result = if let Some(fees) = fees {
+    let result = if fault.starts_with("signed") {
+        // The HTTP layer verifies signatures. This synthetic compressed input
+        // reaches the Fjord minimum and must never appear in any RPC request.
+        let wire = [2u8; 106];
+        estimate_signed_base_v3_split(
+            &url,
+            &block(1),
+            &snapshot,
+            &bound,
+            &Amount(10u64.into()),
+            &Amount(2u64.into()),
+            &fees.unwrap(),
+            &wire,
+            deadline,
+        )
+        .await
+    } else if let Some(fees) = fees {
         estimate_base_v3_split(
             &url,
             &block(1),
@@ -363,6 +421,43 @@ fn fee_caps_are_strict_decimal_strings() {
         let mut input = fee_input();
         input[key] = value;
         assert!(serde_json::from_value::<BaseSplitFees>(input).is_err());
+    }
+}
+
+#[tokio::test]
+async fn signed_cost_requires_the_same_deposit_and_oracle_inputs() {
+    let input = || serde_json::from_value(fee_input()).unwrap();
+    let result = run("signed", true, Some(input())).await.unwrap();
+    let estimate = result.signed_fees.unwrap();
+    assert_eq!(estimate.deposit_hash, DEPOSIT);
+    assert!(!estimate.native_balance_covers_maximum);
+    let cost = json!(estimate.cost);
+    assert_eq!(cost["gross_charge"], "8612369");
+    assert_eq!(cost["maximum_funding"], "12300017");
+    for fault in [
+        "signed_source",
+        "signed_other_block",
+        "signed_position",
+        "signed_mint",
+        "signed_system",
+        "signed_hash",
+        "signed_input",
+        "signed_selector",
+        "signed_l1",
+        "signed_operator",
+        "signed_header",
+    ] {
+        let expected = match fault {
+            "signed_operator" | "signed_l1" => "BASE_V3_SPLIT_ORACLE_MISMATCH",
+            "signed_selector" => "OP_PACKED_ATTRIBUTES_ABI",
+            "signed_header" => "EVM_RPC_BLOCK_CHANGED",
+            _ => "BASE_V3_SPLIT_DEPOSIT_MISMATCH",
+        };
+        assert_eq!(
+            run(fault, true, Some(input())).await.unwrap_err().0,
+            expected,
+            "{fault}"
+        );
     }
 }
 

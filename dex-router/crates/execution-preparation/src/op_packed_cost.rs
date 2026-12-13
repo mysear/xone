@@ -163,6 +163,15 @@ pub fn data_cost(
     })
 }
 
+/// Fjord GasPriceOracle.getL1Fee compresses the unsigned envelope and
+/// adds a fixed signature allowance. Signed wire accounting omits that pad.
+pub(crate) fn unsigned_fjord_oracle_fee(p: &PackedParameters, wire: &[u8]) -> Result<Amount> {
+    if wire.is_empty() || wire.len() > MAX_ENCODED_BYTES {
+        return Err(err("OP_PACKED_TRANSACTION_BYTES"));
+    }
+    native_fee(p, scaled_da_size(fastlz_len(wire) + 68), 1_000_000_000_000)
+}
+
 fn scaled_da_size(fastlz_bytes: u64) -> u64 {
     (836_500 * fastlz_bytes)
         .saturating_sub(42_585_600)

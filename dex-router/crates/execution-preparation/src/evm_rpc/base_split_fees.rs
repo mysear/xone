@@ -64,7 +64,7 @@ pub async fn estimate_base_v3_split(
         snapshot,
         bound,
         Some((quoted_input, quoted_output)),
-        Some(fees),
+        Some((fees, None)),
         deadline,
     )
     .await
