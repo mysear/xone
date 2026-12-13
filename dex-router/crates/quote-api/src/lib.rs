@@ -724,6 +724,10 @@ impl Api {
                 post(evm_receipt::tracked::page),
             )
             .route(
+                "/v1/transactions/solana/tracked",
+                post(transaction_lifecycle::tracked::page),
+            )
+            .route(
                 "/v1/quotes/{id}/preparations/{hash}/simulate-evm",
                 post(evm_preparation::simulate),
             )

@@ -472,7 +472,7 @@ fn priority_message_fee(encoded: &str) -> (u32, u64) {
     (units, u64::try_from(priority + 5_000).unwrap())
 }
 
-async fn rpc(State(b): State<Bank>, Json(q): Json<Value>) -> Json<Value> {
+pub(super) async fn rpc(State(b): State<Bank>, Json(q): Json<Value>) -> Json<Value> {
     let method = q["method"].as_str().unwrap();
     b.calls.lock().unwrap().push(method.into());
     b.requests.lock().unwrap().push(q.clone());

@@ -482,6 +482,20 @@ Ethereum 主网 Osaka、BPO1 和 BPO2 使用声明 `osaka` 的状态文件，并
 
 配置历史 OP 仿真、授权原生币估值和至少两个候选的比较预算后，先用 `POST /v1/quotes/{id}/simulate` 的 `signedOpTransaction` 为各候选保存同一快照的签名仿真结果，再调用 `POST /v1/quotes/{id}/compare-signed-op`，请求体为 `{"alternateQuoteIds":["<其他报价 ID>"]}`。各报价须有相同的调用方、收款方、买卖币、滑点和订单金额约束。结果返回 `preferredQuoteId`、逐候选费用、交易与回执摘要及 `comparisonHash`。范围为请求列出的本地已签名交易的链费，授权或资金准备等额外操作另行评估。
 
+### 重启后找回 Solana 交易
+
+配置 `api.transaction_receipt_journal` 后，管理员可通过 `POST /v1/transactions/solana/tracked` 找回本地已登记的提交意图。即使钱包未收到提交响应，也可从首页开始查找。查询不会发送或重发交易。
+
+```json
+{"chainKey":"solana:mainnet-beta","limit":10,"activeOnly":true,"refresh":false}
+```
+
+服务按当前配置的链标识和创世哈希筛选记录，按签名字符串升序返回。默认只读本地日志，每页 10 笔，最多 50 笔。下一页请求将 `nextAfter` 的非空值传给 `after`，保留其他查询条件。每页独立读取，遍历期间新增的交易可在下一次从首页查询时找回。
+
+默认保留可复查的交易，包括过期后仍可能从历史记录查到的 `EXPIRED`。设置 `"activeOnly":false` 还会列出 `FINALIZED`、`FAILED` 和 `SETTLEMENT_MISMATCH`。设置 `"refresh":true` 时，每页最多 10 笔，逐笔复用 `GET /v1/transactions/{signature}` 的核账逻辑。终态交易直接返回日志结果。
+
+查看 `items[].receipt` 获取交易状态和结算信息。若该项带有 `error`，返回的是读取本页时的记录，可按签名单独重试。每次刷新消耗仿真配额，整页共享超时预算。并发写入时保留先写入的新记录，迟到的响应无法覆盖它。重复观察到相同结果时不追加日志，`updatedAtMs` 表示上次状态或证据变更时间。
+
 ## 范围与证据
 
 完整功能与未完成条件记录于上层 DEVELOPMENT_PROGRESS.md（唯一项目进度记录）。HTTP日志、重启和合成数据只能证明本地实现，不能替代Kafka事务、PG租约、真实链/协议数学、独立执行、多区HA及容量验收。

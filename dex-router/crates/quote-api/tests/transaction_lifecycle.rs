@@ -1,5 +1,7 @@
 #[path = "support/execution_bank.rs"]
 mod execution_bank;
+#[path = "transaction_lifecycle/tracked.rs"]
+mod tracked;
 use axum::{
     body::{to_bytes, Body},
     http::{Request, StatusCode},
@@ -308,6 +310,10 @@ async fn wallet_submission_requires_signature_evidence_confirmation_and_durable_
             _ => "FINALIZED",
         };
         assert_eq!(receipt["state"], expected, "{mode}: {receipt}");
+        if mode == "expire_after_send" {
+            let page = tracked::page(&api, json!({})).await;
+            assert_eq!(page["items"][0]["receipt"], receipt);
+        }
         if matches!(mode, "ready" | "send_uncertain") {
             assert_eq!(receipt["settlement"]["verified"], true);
             assert_eq!(receipt["settlement"]["actualInput"], "1502");

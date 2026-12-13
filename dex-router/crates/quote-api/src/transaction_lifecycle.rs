@@ -4,6 +4,9 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use execution_receipts::{Journal, Receipt, State as TransactionState};
 use sha2::{Digest, Sha256};
 use xone_execution_plan::solana_signed::{verify, SignedTransaction};
+
+pub(crate) mod tracked;
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct SubmissionRequest {
@@ -478,6 +481,7 @@ pub(crate) async fn submit(
     }
     // A durable SUBMITTING intent precedes this call. An uncertain result is
     // reconciled by signature; never automatically send it again.
+    let prior = receipt.clone();
     let response=rpc(&api,&receipt.context.chain_key,&receipt.preparation,"sendTransaction",json!([STANDARD.encode(raw),{"encoding":"base64","skipPreflight":false,"preflightCommitment":"confirmed","maxRetries":0,"minContextSlot":preflight.minimum_send_slot}])).await;
     receipt.updated_at_ms = now_ms();
     match response {
@@ -493,11 +497,11 @@ pub(crate) async fn submit(
             receipt.error = Some(json!({"code":error.0}));
         }
     }
-    journal(&api)
+    let receipt = journal(&api)
         .map_err(failure)?
         .lock()
         .map_err(|_| failure(err("RECEIPT_LOCK")))?
-        .update(receipt.clone())
+        .update_solana_if_current(&prior, receipt)
         .map_err(failure)?;
     Ok(Json(receipt.public()))
 }
@@ -842,46 +846,58 @@ pub(crate) async fn receipt(
     Path(signature): Path<String>,
 ) -> std::result::Result<Json<Value>, HttpError> {
     api.admit_admin(&headers, crate::Bucket::Quote)?;
-    let mut record = journal(&api)
+    let record = journal(&api)
         .map_err(failure)?
         .lock()
         .map_err(|_| failure(err("RECEIPT_LOCK")))?
         .get(&signature)
         .ok_or_else(|| failure(err("RECEIPT_NOT_FOUND")))?;
-    if matches!(
-        record.state,
-        TransactionState::Finalized
-            | TransactionState::Failed
-            | TransactionState::SettlementMismatch
-    ) {
-        return Ok(Json(record.public()));
+    let current = refresh(&api, &record).await.map_err(failure)?;
+    Ok(Json(current.public()))
+}
+
+async fn transaction_metadata(api: &Api, record: &Receipt, status: &str) -> Result<Value> {
+    rpc(
+        api,
+        &record.context.chain_key,
+        &record.preparation,
+        "getTransaction",
+        json!([record.signature, {"encoding":"base64","commitment":status,"maxSupportedTransactionVersion":0}]),
+    ).await
+}
+
+// Both single and paginated reconciliation operate on a snapshot, never
+// holding the journal lock while waiting for the node.
+async fn refresh(api: &Api, prior: &Receipt) -> Result<Receipt> {
+    if !prior.state.refreshable() {
+        return Ok(prior.clone());
     }
+    let mut record = prior.clone();
+    let signature = &prior.signature;
     genesis(
-        &api,
+        api,
         &record.context.chain_key,
         &record.preparation,
         &record.genesis_hash,
     )
-    .await
-    .map_err(failure)?;
-    let minimum_slot = receipt_minimum_slot(&record).map_err(failure)?;
+    .await?;
+    let minimum_slot = receipt_minimum_slot(&record)?;
     let response = rpc(
-        &api,
+        api,
         &record.context.chain_key,
         &record.preparation,
         "getSignatureStatuses",
         json!([[signature],{"searchTransactionHistory":true}]),
     )
-    .await
-    .map_err(failure)?;
+    .await?;
     let status_context_slot = response["context"]["slot"]
         .as_u64()
         .filter(|slot| *slot >= minimum_slot)
-        .ok_or_else(|| failure(err("RECEIPT_STALE_RPC")))?;
+        .ok_or_else(|| err("RECEIPT_STALE_RPC"))?;
     let values = response["value"]
         .as_array()
         .filter(|v| v.len() == 1)
-        .ok_or_else(|| failure(err("TRANSACTION_RPC_INVALID")))?;
+        .ok_or_else(|| err("TRANSACTION_RPC_INVALID"))?;
     let value = &values[0];
     record.updated_at_ms = now_ms();
     record.settlement = None;
@@ -890,20 +906,19 @@ pub(crate) async fn receipt(
     record.slot = None;
     if value.is_null() {
         let height = rpc(
-            &api,
+            api,
             &record.context.chain_key,
             &record.preparation,
             "getBlockHeight",
             json!([{"commitment":"confirmed","minContextSlot":minimum_slot}]),
         )
-        .await
-        .map_err(failure)?
+        .await?
         .as_u64()
-        .ok_or_else(|| failure(err("TRANSACTION_RPC_INVALID")))?;
+        .ok_or_else(|| err("TRANSACTION_RPC_INVALID"))?;
         record.state = if height
             > record.preparation["lastValidBlockHeight"]
                 .as_u64()
-                .ok_or_else(|| failure(err("TRANSACTION_RPC_INVALID")))?
+                .ok_or_else(|| err("TRANSACTION_RPC_INVALID"))?
         {
             TransactionState::Expired
         } else {
@@ -914,24 +929,24 @@ pub(crate) async fn receipt(
         let status = value["confirmationStatus"]
             .as_str()
             .filter(|v| ["processed", "confirmed", "finalized"].contains(v))
-            .ok_or_else(|| failure(err("TRANSACTION_RPC_INVALID")))?;
+            .ok_or_else(|| err("TRANSACTION_RPC_INVALID"))?;
         record.confirmation_status = Some(status.into());
         record.slot = Some(
             value["slot"]
                 .as_u64()
                 .filter(|slot| (minimum_slot..=status_context_slot).contains(slot))
-                .ok_or_else(|| failure(err("RECEIPT_STALE_RPC")))?,
+                .ok_or_else(|| err("RECEIPT_STALE_RPC"))?,
         );
         record.error = None;
         let onchain_error = value
             .get("err")
-            .ok_or_else(|| failure(err("TRANSACTION_RPC_INVALID")))?;
+            .ok_or_else(|| err("TRANSACTION_RPC_INVALID"))?;
         if !onchain_error.is_null() {
             record.state = TransactionState::ReceiptPending;
             record.error =
                 Some(json!({"code":"ONCHAIN_TRANSACTION_FAILED","detail":onchain_error}));
             if status != "processed" {
-                let tx=rpc(&api,&record.context.chain_key,&record.preparation,"getTransaction",json!([signature,{"encoding":"base64","commitment":status,"maxSupportedTransactionVersion":0}])).await.map_err(failure)?;
+                let tx = transaction_metadata(api, prior, status).await?;
                 if tx.is_null() {
                     record.error.as_mut().unwrap()["feeVerificationError"] =
                         "RECEIPT_META_MISSING".into();
@@ -955,7 +970,7 @@ pub(crate) async fn receipt(
         } else if status == "processed" {
             record.state = TransactionState::Processed;
         } else {
-            let tx=rpc(&api,&record.context.chain_key,&record.preparation,"getTransaction",json!([signature,{"encoding":"base64","commitment":status,"maxSupportedTransactionVersion":0}])).await.map_err(failure)?;
+            let tx = transaction_metadata(api, prior, status).await?;
             if tx.is_null() {
                 record.state = TransactionState::ReceiptPending;
                 record.error = Some(json!({"code":"RECEIPT_META_MISSING"}));
@@ -981,13 +996,10 @@ pub(crate) async fn receipt(
             }
         }
     }
-    journal(&api)
-        .map_err(failure)?
+    journal(api)?
         .lock()
-        .map_err(|_| failure(err("RECEIPT_LOCK")))?
-        .update(record.clone())
-        .map_err(failure)?;
-    Ok(Json(record.public()))
+        .map_err(|_| err("RECEIPT_LOCK"))?
+        .update_solana_if_current(prior, record)
 }
 
 #[cfg(test)]

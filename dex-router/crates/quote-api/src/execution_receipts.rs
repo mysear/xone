@@ -33,14 +33,18 @@ pub enum State {
     SettlementMismatch,
 }
 impl State {
-    pub fn finished(&self) -> bool {
-        matches!(
+    // Expiry frees a pending slot but a later history lookup can still find the fill.
+    pub(crate) fn refreshable(&self) -> bool {
+        !matches!(
             self,
-            Self::Finalized | Self::Failed | Self::Expired | Self::SettlementMismatch
+            Self::Finalized | Self::Failed | Self::SettlementMismatch
         )
     }
+    pub fn finished(&self) -> bool {
+        !self.refreshable() || *self == Self::Expired
+    }
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Receipt {
     pub schema_version: u32,
@@ -65,6 +69,14 @@ pub struct Receipt {
     pub error: Option<Value>,
 }
 impl Receipt {
+    fn expiry_height(&self) -> Option<u64> {
+        let error = self.error.as_ref()?;
+        if self.state != State::Expired || error["code"] != "SIGNATURE_NOT_OBSERVED" {
+            return None;
+        }
+        let last = self.preparation["lastValidBlockHeight"].as_u64()?;
+        error["height"].as_u64().filter(|height| *height > last)
+    }
     fn identity(&self) -> Result<String> {
         let mut identity = json!({"schemaVersion":self.schema_version,"signature":self.signature,"transactionSha256":self.transaction_sha256,"signedTransaction":self.signed_transaction,"context":self.context,"genesisHash":self.genesis_hash,"quoteId":self.quote_id,"preparation":self.preparation,"evidenceHash":self.evidence_hash,"createdAtMs":self.created_at_ms});
         // Absent on old v1 journals: keep their identity and entry hashes exact.
@@ -257,10 +269,7 @@ impl Journal {
         if let Some(old) = self.records.get(&r.signature) {
             if old.identity()? != r.identity()?
                 || r.updated_at_ms < old.updated_at_ms
-                || (matches!(
-                    old.state,
-                    State::Finalized | State::Failed | State::SettlementMismatch
-                ) && old.state != r.state)
+                || (!old.state.refreshable() && old.state != r.state)
             {
                 return Err(err("RECEIPT_TRANSITION_INVALID"));
             }
@@ -271,6 +280,75 @@ impl Journal {
     }
     pub fn get(&self, signature: &str) -> Option<Receipt> {
         self.records.get(signature).cloned()
+    }
+    pub(crate) fn require_healthy(&self) -> Result<()> {
+        if !self.healthy {
+            return Err(err("RECEIPT_JOURNAL_UNAVAILABLE"));
+        }
+        Ok(())
+    }
+    pub(crate) fn solana_page(
+        &self,
+        chain: &str,
+        genesis: &str,
+        after: Option<&str>,
+        limit: usize,
+        active_only: bool,
+    ) -> (Vec<Receipt>, bool) {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let mut rows = self
+            .records
+            .range::<str, _>((after.map_or(Unbounded, Excluded), Unbounded))
+            .map(|(_, r)| r)
+            .filter(|r| {
+                r.context.chain_key == chain
+                    && r.genesis_hash == genesis
+                    && (!active_only || r.state.refreshable())
+            });
+        let page = rows.by_ref().take(limit).cloned().collect();
+        (page, rows.next().is_some())
+    }
+    // RPC work runs outside the journal lock. Compare the entire snapshot,
+    // since competing observations can share the same millisecond and state.
+    pub(crate) fn update_solana_if_current(
+        &mut self,
+        prior: &Receipt,
+        next: Receipt,
+    ) -> Result<Receipt> {
+        self.require_healthy()?;
+        let current = self
+            .records
+            .get(&prior.signature)
+            .ok_or_else(|| err("RECEIPT_NOT_FOUND"))?;
+        if prior.signature != next.signature {
+            return Err(err("RECEIPT_TRANSACTION_MISMATCH"));
+        }
+        if current != prior {
+            let identity = current.identity()?;
+            if prior.identity()? != identity || next.identity()? != identity {
+                return Err(err("RECEIPT_TRANSACTION_MISMATCH"));
+            }
+            return Ok(current.clone());
+        }
+        self.validate(&next)?;
+        // Keep the first proof of expiry as the chain advances. A lower
+        // height or any other change still gets its own durable observation.
+        let mut comparable = current.clone();
+        comparable.updated_at_ms = next.updated_at_ms;
+        if let (Some(before), Some(after), Some(error)) = (
+            current.expiry_height(),
+            next.expiry_height(),
+            &mut comparable.error,
+        ) {
+            if after > before {
+                error["height"] = json!(after);
+            }
+        }
+        if comparable == next {
+            return Ok(current.clone());
+        }
+        self.persist_solana(next.clone())?;
+        Ok(next)
     }
     pub fn reserve(&mut self, receipt: Receipt) -> Result<(Receipt, bool)> {
         if let Some(existing) = self.records.get(&receipt.signature) {
@@ -299,14 +377,15 @@ impl Journal {
     }
     pub fn update(&mut self, receipt: Receipt) -> Result<()> {
         self.validate(&receipt)?;
+        self.persist_solana(receipt)
+    }
+    fn persist_solana(&mut self, receipt: Receipt) -> Result<()> {
         self.append(&receipt)?;
         self.records.insert(receipt.signature.clone(), receipt);
         Ok(())
     }
     fn append(&mut self, receipt: &impl Serialize) -> Result<()> {
-        if !self.healthy {
-            return Err(err("RECEIPT_JOURNAL_UNAVAILABLE"));
-        }
+        self.require_healthy()?;
         let sequence = self
             .sequence
             .checked_add(1)
@@ -370,6 +449,174 @@ mod tests {
             failure_fee: None,
             error: None,
         }
+    }
+    #[test]
+    fn solana_pages_seek_by_signature_within_chain_and_genesis_after_restart() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("receipts");
+        let mut journal = Journal::open(&path, 8).unwrap();
+        let mut rows: Vec<_> = (1u8..=8)
+            .map(|byte| Receipt {
+                signature: bs58::encode([byte; 64]).into_string(),
+                ..receipt()
+            })
+            .collect();
+        rows.sort_by(|a, b| a.signature.cmp(&b.signature));
+        rows[1].context.chain_key = "solana:devnet".into();
+        rows[6].genesis_hash = "other".into();
+        rows[2].state = State::Finalized;
+        rows[3].state = State::Expired;
+        rows[4].state = State::Failed;
+        rows[5].state = State::Confirmed;
+        rows[7].state = State::SettlementMismatch;
+        for row in rows.iter().rev() {
+            let intent = Receipt {
+                state: State::Submitting,
+                ..row.clone()
+            };
+            journal.reserve(intent.clone()).unwrap();
+            if row != &intent {
+                journal
+                    .update_solana_if_current(&intent, row.clone())
+                    .unwrap();
+            }
+        }
+        drop(journal);
+        let journal = Journal::open(&path, 8).unwrap();
+        let page = |cursor: Option<usize>, limit, active| {
+            journal.solana_page(
+                "solana:mainnet-beta",
+                "chain",
+                cursor.map(|i| rows[i].signature.as_str()),
+                limit,
+                active,
+            )
+        };
+        assert_eq!(
+            page(None, 2, true),
+            (vec![rows[0].clone(), rows[3].clone()], true)
+        );
+        assert_eq!(page(Some(3), 1, true), (vec![rows[5].clone()], false));
+        assert_eq!(page(Some(5), 2, true), (vec![], false));
+        assert_eq!(
+            page(Some(1), 5, false),
+            (
+                rows[2..6].iter().chain(&rows[7..]).cloned().collect(),
+                false
+            )
+        );
+    }
+    #[test]
+    fn solana_late_submit_and_same_millisecond_refresh_preserve_the_winner() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("receipts");
+        let mut journal = Journal::open(&path, 2).unwrap();
+        let intent = receipt();
+        let write = |j: &mut Journal, old: &Receipt, new: &Receipt| {
+            j.update_solana_if_current(old, new.clone())
+        };
+        let first = Receipt {
+            state: State::Confirmed,
+            slot: Some(40),
+            ..intent.clone()
+        };
+        assert_eq!(
+            write(&mut journal, &intent, &first).unwrap_err().0,
+            "RECEIPT_NOT_FOUND"
+        );
+        journal.reserve(intent.clone()).unwrap();
+        write(&mut journal, &intent, &first).unwrap();
+        let winner = Receipt {
+            slot: Some(41),
+            ..first.clone()
+        };
+        write(&mut journal, &first, &winner).unwrap();
+        let sequence = journal.sequence;
+        let late = Receipt {
+            state: State::Submitted,
+            updated_at_ms: 2,
+            ..intent.clone()
+        };
+        assert_eq!(write(&mut journal, &intent, &late).unwrap(), winner);
+        let stale = Receipt {
+            state: State::Unknown,
+            updated_at_ms: 3,
+            ..intent.clone()
+        };
+        assert_eq!(write(&mut journal, &first, &stale).unwrap(), winner);
+        let mut wrong = winner.clone();
+        wrong.quote_id = "other".into();
+        assert!(write(&mut journal, &winner, &wrong).is_err());
+        assert!(write(&mut journal, &wrong, &wrong).is_err());
+        wrong.signature = bs58::encode([1u8; 64]).into_string();
+        wrong.state = State::Submitting;
+        assert!(write(&mut journal, &winner, &wrong).is_err());
+        assert_eq!(journal.sequence, sequence);
+        drop(journal);
+        let journal = Journal::open(&path, 2).unwrap();
+        assert_eq!(journal.get(&intent.signature).unwrap(), winner);
+    }
+    #[test]
+    fn solana_repeated_observations_only_append_changes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("receipts");
+        let mut journal = Journal::open(&path, 2).unwrap();
+        let mut intent = receipt();
+        intent.preparation["lastValidBlockHeight"] = json!(40);
+        journal.reserve(intent.clone()).unwrap();
+        let expired = Receipt {
+            state: State::Expired,
+            updated_at_ms: 5,
+            error: Some(json!({"code":"SIGNATURE_NOT_OBSERVED","height":42})),
+            ..intent.clone()
+        };
+        journal
+            .update_solana_if_current(&intent, expired.clone())
+            .unwrap();
+        let size = std::fs::metadata(&path).unwrap().len();
+        let sequence = journal.sequence;
+        let observe = |updated_at_ms| Receipt {
+            updated_at_ms,
+            ..expired.clone()
+        };
+        assert!(journal
+            .update_solana_if_current(&expired, observe(4))
+            .is_err());
+        for (time, height) in [(5, 42), (6, 42), (7, 43), (8, 1000)] {
+            let mut repeated = observe(time);
+            repeated.error.as_mut().unwrap()["height"] = json!(height);
+            assert_eq!(
+                journal
+                    .update_solana_if_current(&expired, repeated)
+                    .unwrap(),
+                expired
+            );
+        }
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), size);
+        assert_eq!(journal.sequence, sequence);
+        let mut changed = observe(9);
+        changed.error.as_mut().unwrap()["height"] = json!(41);
+        assert_eq!(
+            journal
+                .update_solana_if_current(&expired, changed.clone())
+                .unwrap(),
+            changed
+        );
+        assert_eq!(journal.sequence, sequence + 1);
+        let mut found = observe(10);
+        found.state = State::Processed;
+        found.error = None;
+        found.slot = Some(50);
+        assert_eq!(
+            journal
+                .update_solana_if_current(&changed, found.clone())
+                .unwrap(),
+            found
+        );
+        assert_eq!(journal.sequence, sequence + 2);
+        drop(journal);
+        let journal = Journal::open(&path, 2).unwrap();
+        assert_eq!(journal.get(&intent.signature).unwrap(), found);
     }
     #[test]
     fn receipt_send_intent_is_durable_exclusive_and_restored_without_resend() {

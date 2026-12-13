@@ -2218,6 +2218,14 @@ Base 双池与 Avalanche 单池、双跳核签请求支持 `persistBinding`。�
 
 [单池六组](integration/artifacts/local/execution-round38.QO45nB/single246.log)和[双跳五组](integration/artifacts/local/execution-round38.QO45nB/fresh246.log)均通过成交与授权少一个原子单位时的回滚检查，覆盖双节点核账、余额和授权证明。另验证 82 次调用拒绝、3 项 Python 测试和[30 次授权读取](integration/artifacts/local/execution-round38.QO45nB/layout246.log)。独立验收另核对 60 项余额与授权读数。[统一回归](integration/artifacts/local/execution-round38.QO45nB/regress246.log)通过 347 项，失败 0 项，默认忽略 36 项。资金、授权、代理指向和 Coreth 证明由本地环境设置，USDT 代码取自另一份归档。未恢复完整主网状态，未向外部节点广播。
 
+### 真实兑换第三十九轮（2026-12-13）
+
+管理员可用 [POST /v1/transactions/solana/tracked](dex-router/crates/quote-api/src/transaction_lifecycle/tracked.rs) 按当前链和创世哈希分页找回钱包提交意图。默认只读本地日志，显式刷新时复用单笔核账，按项扣配额、分配剩余时间并隔离错误。过期交易仍可复查。接口不返回已签名交易字节，不重发交易。
+
+[日志更新](dex-router/crates/quote-api/src/execution_receipts.rs)比较查询前的完整快照，迟到的提交和查询响应不会覆盖并发写入的新结果。重复观测和仅过期高度增加不追加日志，保留首次过期证据。重新查到交易时仍更新。日志仍限本机单实例，容量上限 16 MiB。
+
+[恢复专项](integration/artifacts/local/execution-round39.SYcY8E/serial247.log)覆盖两笔受控签名、提交结果不明、重启找回、逐项限流及超时、迟到响应、终态恢复与发送次数。初次租户夹具缺失管理员认证配置，已修复。[并行回归](integration/artifacts/local/execution-round39.SYcY8E/regress247.log)中失败手续费及两项费用比较未通过，其中两项记录到 SBF 运行超时。保持原超时和断言，[最终串行回归](integration/artifacts/local/execution-round39.SYcY8E/final247.log)通过 361 项，失败 0 项，默认忽略 36 项。验证使用本地 RPC 和 SBF，未向主网广播。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)
