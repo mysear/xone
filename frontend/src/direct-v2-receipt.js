@@ -20,16 +20,33 @@ function integer(value,bits=256){
   return BigInt(value);
 }
 
-function checkBloom(row){
-  if(!Object.hasOwn(row,'logsBloom'))return;
-  let bloom=0n;
-  for(const log of row.logs){
-    for(const data of [log.address,...log.topics]){
-      const hash=keccak256(data);
-      for(let i=2;i<14;i+=4)bloom|=1n<<BigInt(parseInt(hash.slice(i,i+4),16)&2047);
-    }
+async function checkInclusion(payload,check){
+  check();
+  if(typeof window==='undefined'){
+    const {verifyDirectBlock}=await import('./evm-block-transactions.js');
+    check();
+    verify(verifyDirectBlock(payload)===true);
+    return;
   }
-  verify(row.logsBloom==='0x'+bloom.toString(16).padStart(512,'0'));
+  // Keep the wallet UI responsive while rebuilding Keccak tries. The enclosing
+  // review deadline and connection revision also govern this local work.
+  const worker=new Worker(new URL('./evm-block-worker.js',import.meta.url),{type:'module'});
+  let timer;
+  try{
+    const valid=await new Promise((resolve,reject)=>{
+      worker.onmessage=({data})=>resolve(data);
+      worker.onerror=event=>{event.preventDefault();resolve(false);};
+      worker.onmessageerror=()=>resolve(false);
+      timer=setInterval(()=>{
+        try{check();}catch(error){reject(error);}
+      },100);
+      worker.postMessage(payload);
+    });
+    verify(valid===true);
+  }finally{
+    clearInterval(timer);
+    worker.terminate();
+  }
 }
 
 export const directReceiptFields=Object.freeze([...opFeeFields,'logsBloom']);
@@ -101,7 +118,6 @@ function checkBalances(p,b,trade,rows,index,before,after){
   }
   for(const [i,row] of rows.entries()){
     verify(address(row.from) && (i===index || row.from!==caller));
-    checkBloom(row);
     for(const {address:token,topics,data} of row.logs){
       if(token!==sellToken && token!==buyToken)continue;
       if(i!==index && token===sellToken && topics[0]===approval){
@@ -120,7 +136,7 @@ function checkBalances(p,b,trade,rows,index,before,after){
 
 // The caller supplies a locally verified preparation, the canonical block
 // as observed by its RPC and two snapshots pinned to the adjacent hashes.
-export async function reviewDirectV2Block(p,q,hash,tx,receipt,block,rows,before,after,deposit){
+export async function reviewDirectV2Block(p,q,hash,tx,receipt,block,rows,before,after,deposit,fullBlock,check){
   const t=p.transaction,b=q.executionBinding,exactOut=q.kind==='EXACT_OUT',pancake=q.chainKey==='evm:56';
   const {sellToken,buyToken,caller,recipient}=b;
   const {tokens,edges}=q.routes[0].path??q.routes[0],edge=edges[0];
@@ -142,6 +158,8 @@ export async function reviewDirectV2Block(p,q,hash,tx,receipt,block,rows,before,
   const execution=await checkedType2Fee(p,hash,tx,receipt,block,wire=>{signedHex=wire;});
   const index=Number(integer(receipt.transactionIndex,64));
   checkEvmBlockReceipts(block,rows,receipt,index);
+  await checkInclusion({chainId:t.chainId,block,fullBlock,rows,index,signedHex},check);
+  check();
   if(!pancake){
     // checkEvmBlockReceipts binds all receipt positions to block.transactions.
     const first=rows[0];
@@ -168,6 +186,7 @@ export async function reviewDirectV2Block(p,q,hash,tx,receipt,block,rows,before,
   const poolFee=pancake?0n:spent*feeBps/10000n;
   checkBalances(p,b,{spent,received,poolFee,pancake,forward:edge.zero_for_one,feeRecipient},rows,index,before,after);
   return {status:success?'SUCCESS':'REVERTED',spent:String(spent),received:String(received),unusedInput:String(budget-spent),
+    transactionsRoot:block.transactionsRoot,receiptsRoot:block.receiptsRoot,
     ...(!pancake && {attributesTransactionHash:deposit.hash,attributesSourceHash:deposit.sourceHash}),
     ...charges,poolFee:String(poolFee),remainingAllowance:String(after.allowance),amounts:success?[String(spent),String(received)]:[],
     transactionIndex:String(index),transactionCount:rows.length};

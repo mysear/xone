@@ -2797,6 +2797,12 @@ Base 与 Optimism 的 [DirectV2 外部交易核账](frontend/README.md#外部交
 
 [归档复算](integration/tools/acceptance/direct_v2_op_attributes.mjs)覆盖 Base 65,027,083 与 Optimism 160,298,309 两块，共 93 笔 Type 2 交易、186 份观察，含 21 笔回滚。独立验收另核对 2,112 个拒绝场景。Rust 6 项、前端 228 项通过，原版 op-geth 320 组对照通过。三链双方向和双金额模式的 [12 组钱包回放](integration/artifacts/local/execution-round123.GVZhO4/handoff/direct-v2-handoff.json)分别验证成功与回滚。历史交易仅用于核对身份与费用，受控钱包未向公网广播。尚未独立证明 L1 共识、L2 交易根或真实 DirectV2 成交。
 
+### 真实兑换第一百二十四轮（2026-12-14）
+
+BSC、Base 和 Optimism 的 DirectV2 核账按收录块哈希读取整块交易，复算交易根、回执根、日志 Bloom 和执行头哈希，核对目标签名交易的位置。浏览器在 Worker 中执行计算。双节点重复读取同一高度时同时核对执行头字段和交易顺序，同哈希下单独改写 requestsHash 也会被拒绝。
+
+[整块复验](integration/tools/acceptance/direct_v2_block_roots.mjs)覆盖 6 个历史区块、368 笔交易、474 份观察，拒绝 48 组变异。Chrome Worker 通过相同 6 块，EthereumJS 对照 44 组树结构。独立验收另核对 4 块 199 笔交易并拒绝 39 组变异。Rust 准备测试 6 项、前端 235 项和浏览器准备流程 12 组通过，[钱包回放](integration/artifacts/local/execution-round124.HCE8bh/final-handoff/direct-v2-handoff.json)覆盖 12 组成功与回滚。结果只证明交易和回执与所观察的区块头一致，尚未独立证明共识或账户状态，未向公网广播。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

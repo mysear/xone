@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import {fjordDataFee} from '../src/direct-v2-op-fees.js';
 import {opDeposit} from './direct-v2-deposit.js';
+import {neighborTransaction,sealBlock} from './direct-v2-block.js';
 
 const quantity=n=>'0x'+BigInt(n).toString(16);
 const word=n=>'0x'+BigInt(n).toString(16).padStart(64,'0');
 const data=values=>'0x'+values.map(x=>word(x).slice(2)).join('');
 const feeRecipient='0x0000000000000000000000000000000000000040';
-const other='0x0000000000000000000000000000000000000041';
 
 // Use the actual test wallet bytes before the simulated RPC reconstructs tx fields.
 // Only the resulting charge observations go into this in-memory receipt.
@@ -18,8 +18,9 @@ export function receiptFees(raw,gasPrice=400000){
   return {...rates,l1Fee:quantity(l1),l1GasUsed:quantity(l1GasUsed),operatorFee:rates.operatorFeeConstant};
 }
 
-export function ledger(id,{ready:p,fields,options},signed,code,charges,
+export function ledger(utils,{ready:p,fields,options},signed,code,charges,
   {revert=false,side=false,pending,lag=false,operatorOracle,depositRates=charges}={}){
+  const {id}=utils;
   const {caller,recipient,poolId,opFees:op,transaction:t,fundingObservation:f}=p;
   const {sellToken:sell,buyToken:buy}=fields;
   const pool=options.chains[0].pools[0],meta=pool.execution.directV2Router;
@@ -37,12 +38,13 @@ export function ledger(id,{ready:p,fields,options},signed,code,charges,
   const depositGas=op?46230n:0n;
   const block={...anchor,number:quantity(BigInt(anchor.number)+1n),timestamp:quantity(BigInt(anchor.timestamp)+1n),
     hash:word(pending?501:101),parentHash:b.hash,stateRoot:word(8),gasUsed:pending?'0x0':quantity(depositGas+gas+(side?50000n:0n)),
-    transactions:pending?[]:side?[signed.hash,word(45)]:[signed.hash]};
+    transactions:pending?[]:[signed.hash]};
   const deposit=op && !pending?opDeposit(block,depositRates):null;
   if(deposit)block.transactions.unshift(deposit.hash);
   const position={blockHash:block.hash,blockNumber:block.number,transactionIndex:deposit?'0x1':'0x0'};
   const tx=pending?{...signed,gasPrice:t.maxFeePerGas,blockHash:null,blockNumber:null,transactionIndex:null}:
     {...signed,...position,gasPrice:quantity(price)};
+  const transactions=deposit?[deposit,tx]:[tx];
   const receipt={...position,from:caller,to:t.to,type:t.type,status:revert?'0x0':'0x1',contractAddress:null,
     gasUsed:quantity(gas),cumulativeGasUsed:quantity(depositGas+gas),effectiveGasPrice:quantity(price),
     transactionHash:signed.hash,logs:[],...charges};
@@ -72,11 +74,16 @@ export function ledger(id,{ready:p,fields,options},signed,code,charges,
       [...orient(spent,0n),...orient(0n,received)]);
   }
   if(side){
-    const row={...receipt,transactionHash:block.transactions.at(-1),transactionIndex:quantity(rows.length),from:other,to:sell,
+    const neighbor=neighborTransaction(utils,t,sell,quantity(price));
+    transactions.push({...neighbor,...position,transactionIndex:quantity(rows.length)});
+    block.transactions.push(neighbor.hash);
+    const row={...receipt,transactionHash:neighbor.hash,transactionIndex:quantity(rows.length),from:neighbor.from,to:sell,
       gasUsed:quantity(50000),cumulativeGasUsed:block.gasUsed,status:'0x1',logs:[]};
-    emit(row,sell,transfer,[other,caller],[7n]);
+    emit(row,sell,transfer,[neighbor.from,caller],[7n]);
     rows.push(row);
   }
+  if(!pending)sealBlock(utils,block,transactions,rows,op);
+  const full={...block,transactions:pending?[]:structuredClone(transactions)};
   const after={sell:BigInt(f.token_balance)-spent+(side?7n:0n),buy:received,
     allowance:BigInt(f.allowance)-spent,balance:BigInt(f.native_balance)-total,
     poolIn:poolIn+spent-fee,poolOut:poolOut-received,fee,heldIn:0n,heldOut:0n};
@@ -94,6 +101,10 @@ export function ledger(id,{ready:p,fields,options},signed,code,charges,
       if(arg===block.number) return block;
     }
     if(method==='eth_getBlockReceipts' && arg===block.hash) return rows;
+    if(method==='eth_getBlockByHash'){
+      assert(!pending && arg===block.hash && pin===true);
+      return full;
+    }
     if(method==='eth_getTransactionByBlockHashAndIndex'){
       assert(deposit && arg===block.hash && pin==='0x0');
       return deposit;
@@ -129,5 +140,5 @@ export function ledger(id,{ready:p,fields,options},signed,code,charges,
     }
     throw new Error('Unexpected RPC '+method);
   }};
-  return {provider,tx,receipt,rows,before,after,total,methods,operatorReads,block,anchor,deposit};
+  return {provider,tx,receipt,rows,before,after,total,methods,operatorReads,block,full,anchor,deposit};
 }

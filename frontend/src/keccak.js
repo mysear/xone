@@ -41,8 +41,14 @@ export function v3WireHash(hex){
   return hashBytes(hex,131072);
 }
 
+// A block trie leaf may hold a full receipt and its compact path.
+// Keep this separate from the tighter wallet and multicall limits.
+export function blockNodeHash(hex){
+  return hashBytes(hex,1024*1024+64);
+}
+
 function hashBytes(hex,maxBytes){
-  if(typeof hex!=='string' || hex.length>2+2*maxBytes || !/^0x(?:[0-9a-fA-F]{2})*$/.test(hex))
+  if(typeof hex!=='string' || hex.length>2+2*maxBytes || hex.length%2 || !/^0x[0-9a-fA-F]*$/.test(hex))
     throw new Error('交易字节无效');
   const length=hex.length/2-1,rate=136;
   const bytes=new Uint8Array(length+rate-length%rate);

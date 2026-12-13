@@ -43,7 +43,7 @@ for(const name of directV2Cases){
     assert.equal(archive.transactionHash,signed.hash);
     assert(!encodeTransactionTemplate(archive).includes(signed.r.slice(2)));
     clock.mock.mockImplementation(()=>Number(p.deadlineMs)+60000);
-    const make=opts=>ledger(ethers.utils.id,fixture,signed,code,charges,opts);
+    const make=opts=>ledger(ethers.utils,fixture,signed,code,charges,opts);
     const read=(state,pkg=archive,hash=signed.hash)=>reviewDirectV2WalletReceipt(state.provider,pkg,hash,()=>true);
     const witness=(primary,peer,previous=null)=>reviewDirectV2Witness(
       primary.provider,peer.provider,archive,signed.hash,()=>true,previous);
@@ -53,11 +53,14 @@ for(const name of directV2Cases){
     await assert.rejects(witness(left,left));
     const covered=await witness(left,right,position);
     assert.equal(covered.status,'SUCCESS');
+    assert.equal(covered.transactionsRoot,left.block.transactionsRoot);
+    assert.equal(covered.receiptsRoot,left.block.receiptsRoot);
     assert.equal(covered.coverage,'COVERED');
     assert.equal(covered.prior,'UNCHANGED');
     assert.deepEqual(covered.checkpoint,{number:position.blockNumber,hash:position.blockHash});
     for(const s of [left,right]){
       assert(s.methods.includes('eth_getBlockReceipts'));
+      assert(s.methods.includes('eth_getBlockByHash'));
       assert(s.methods.filter(m=>m==='eth_getTransactionReceipt').length>=2);
       assert.equal(s.methods.includes(depositMethod),Boolean(p.opFees));
     }
@@ -74,13 +77,39 @@ for(const name of directV2Cases){
     await assert.rejects(witness(make(),shifted));
     const neighbor=make({side:true});
     neighbor.rows.at(-1).from='0x0000000000000000000000000000000000000042';
-    assert.equal((await read(neighbor)).status,'SUCCESS');
+    await assert.rejects(read(neighbor));
     await assert.rejects(witness(left,neighbor));
-    const conflict=make();
-    const request=conflict.provider.request;
-    conflict.provider.request=async req=>req.method==='eth_getBlockByNumber' && req.params[0]==='finalized'
-      ?{...conflict.block,hash:word(103)}:request(req);
-    await assert.rejects(witness(make(),conflict));
+    // The two providers can agree on altered data. Keep the inclusion hash
+    // and the target transaction unchanged while changing the surrounding block.
+    for(const mutate of [
+      s=>{s.block.transactionsRoot=s.full.transactionsRoot=word(31);},
+      s=>{s.block.receiptsRoot=s.full.receiptsRoot=word(32);},
+      s=>{s.block.requestsHash=s.full.requestsHash=word(33);},
+      s=>{s.full.transactions.at(-1).nonce='0x2';},
+      s=>{s.full.transactions.at(-1).transactionIndex='0x0';},
+      s=>{s.full.transactions.pop();},
+      s=>{s.full.parentHash=word(34);},
+      s=>{s.rows.at(-1).logsBloom='0x'+'00'.repeat(256);},
+      s=>{
+        // The transfer still agrees with the forged end-of-block balance.
+        s.rows.at(-1).logs[0].data=word(8);
+        s.after.sell++;
+      },
+      ...(p.opFees?[s=>{s.rows[0].depositNonce='0x11';},
+        s=>{s.full.transactions[0].input=s.deposit.input.slice(0,-4)+'ffff';}]:[])
+    ]){
+      const pair=[make({side:true}),make({side:true})];
+      pair.forEach(mutate);
+      await assert.rejects(read(pair[0]),String(mutate));
+      await assert.rejects(witness(...pair),String(mutate));
+    }
+    for(const change of [{hash:word(103)},{requestsHash:word(104)}]){
+      const conflict=make();
+      const request=conflict.provider.request;
+      conflict.provider.request=async req=>req.method==='eth_getBlockByNumber' && req.params[0]==='finalized'
+        ?{...conflict.block,...change}:request(req);
+      await assert.rejects(witness(make(),conflict));
+    }
     if(p.opFees){
       const {hash,sourceHash,from,to,input}=left.deposit;
       const rlp=ethers.utils.RLP.encode([sourceHash,from,to,'0x','0x','0x0f4240','0x',input]);
@@ -221,6 +250,7 @@ for(const name of directV2Cases){
       const view=make({pending});
       const result=await read(view);
       assert(!view.methods.includes(depositMethod));
+      assert(!view.methods.includes('eth_getBlockByHash'));
       assert.equal(result.status,'PENDING');
       assert.equal(result.observation,pending);
       const observed=await witness(make({pending}),make({pending}),position);

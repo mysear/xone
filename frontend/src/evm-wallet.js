@@ -986,6 +986,10 @@ async function inspectEvmReceipt(provider,template,quote,hash,check,observe,proo
   const settlement=await audit({tx,receipt,mined,rows,index,before,after});
   check();
   const [[network,genesis,reference],previous,canonical]=await Promise.all([anchors(),block(number-1n),block(number)]);
+  if(template.directV2){
+    const {sameExecutionHeader}=await import('./evm-block-transactions.js');
+    verify(sameExecutionHeader(mined,canonical));
+  }
   verify(network===id && genesis.hash===origin.hash && genesis.number===origin.number &&
     [[reference,anchor],[previous,parent],[canonical,mined]].every(([a,b])=>
       ['hash','number','timestamp','parentHash','stateRoot','baseFeePerGas','gasUsed','gasLimit','miner'].every(k=>a[k]===b[k])) &&
@@ -1109,6 +1113,8 @@ function reviewDirectV2Providers(providers,archive,hash,current,previous){
     const proof={genesis_hash:meta.genesisHash,base_fee_per_gas:p.fundingObservation.base_fee_per_gas};
     const {reviewDirectV2Block,directReceiptFields}=await import('./direct-v2-receipt.js?v=direct-v2-witness');
     const inspect=(provider,observe)=>inspectEvmReceipt(provider,template,q,hash,check,observe,proof,async ({tx,receipt,mined,rows,index,before,after})=>{
+      const fullBlock=await request(provider,'eth_getBlockByHash',[mined.hash,true]);
+      check();
       let deposit;
       if(p.opFees){
         // The L1 information transaction precedes all user transactions.
@@ -1125,7 +1131,7 @@ function reviewDirectV2Providers(providers,archive,hash,current,previous){
         after.operatorOracleFee=tokenQuantity(await pinned('eth_call',{from:p.caller,to:directOracle,data}));
         check();
       }
-      return reviewDirectV2Block(p,q,hash,tx,receipt,mined,rows,before,after,deposit);
+      return reviewDirectV2Block(p,q,hash,tx,receipt,mined,rows,before,after,deposit,fullBlock,check);
     });
     if(providers.length===1) return (await inspect(providers[0])).result;
     return inspectEvmWitness(providers,template,q,hash,prior,check,inspect,directReceiptFields);
@@ -1212,6 +1218,9 @@ async function inspectEvmWitness(providers,template,quote,hash,previous,check,in
   }
   const oldHeight=previous===null?null:BigInt(previous.blockNumber);
   const byHeight=new Map(),byHash=new Map(),headers=new Map();
+  const compareExecutionHeader=template.directV2
+    ?(await import('./evm-block-transactions.js')).sameExecutionHeader:null;
+  check();
   function pin(number,digest){
     verify(validHash(digest) && (!byHeight.has(number) || byHeight.get(number)===digest) &&
       (!byHash.has(digest) || byHash.get(digest)===number));
@@ -1226,7 +1235,10 @@ async function inspectEvmWitness(providers,template,quote,hash,previous,check,in
     // if a provider repeats the same hash alongside altered header fields.
     const first=headers.get(number);
     if(!first) headers.set(number,header);
-    else checkSameV3Header(first,header);
+    else{
+      checkSameV3Header(first,header);
+      if(compareExecutionHeader) verify(compareExecutionHeader(first,header));
+    }
     return number;
   }
   const [left,right]=await Promise.all(providers.map(p=>inspect(p,observe)));

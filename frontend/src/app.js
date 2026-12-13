@@ -1795,7 +1795,7 @@ function witnessOptions(prefix){
 }
 
 function receiptWitness(url,signal){
-  const allowed=new Set(['eth_chainId','eth_getBlockByNumber','eth_getTransactionReceipt',
+  const allowed=new Set(['eth_chainId','eth_getBlockByNumber','eth_getBlockByHash','eth_getTransactionReceipt',
     'eth_getTransactionByHash','eth_getTransactionByBlockHashAndIndex','eth_getBlockReceipts',
     'eth_call','eth_getCode','eth_getBalance','eth_getTransactionCount']);
   let sequence=0,budget=32*1024*1024;
@@ -1934,6 +1934,7 @@ function bindReceiptReview(prefix){
           (direct?' · 剩余授权 '+r.remainingAllowance+' · 池外转出手续费 '+r.poolFee+'（卖币最小单位）'+
             (pack.quote.chainKey==='evm:56' && r.status==='SUCCESS'?'，BSC Pancake 手续费留在池内，未计入池外转出额。':'')+
             ' · 执行费 '+r.executionFeeWei+' wei · L1 数据费 '+r.l1FeeWei+' wei · 运营费 '+r.operatorFeeWei+' wei':'')+
+          (direct?' · 交易根 '+r.transactionsRoot+' · 收据根 '+r.receiptsRoot:'')+
           (direct && r.attributesTransactionHash?' · L1 属性交易 '+r.attributesTransactionHash+
             ' · 来源哈希 '+r.attributesSourceHash:'')+
           (options?witnessSummary(r):' · 尚未确认最终性。');
