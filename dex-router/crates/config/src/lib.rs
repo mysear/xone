@@ -153,6 +153,9 @@ pub struct Api {
     /// Optional unsigned Base WETH/USDC split preparation, keyed by chain.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub base_v3_split_execution: BTreeMap<String, BaseV3SplitExecutor>,
+    /// Optional Base single-pool Slipstream executor, distinct from the split executor.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub base_slipstream_execution: BTreeMap<String, BaseV3SplitExecutor>,
     /// Optional unsigned Avalanche LBPair v2.1 execution, keyed by chain.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub lfj_single_execution: BTreeMap<String, LfjSingleExecutor>,
@@ -1375,6 +1378,7 @@ fn check_role_schema(value: &serde_json::Value, expected: &str) -> Result<()> {
                     "pancake_v3_preparation",
                     "trident_execution",
                     "base_v3_split_execution",
+                    "base_slipstream_execution",
                     "lfj_single_execution",
                     "lfj_v3_execution",
                     "base_receipt_witness_rpc",
@@ -1485,6 +1489,11 @@ mod role_schema_tests {
             ),
             (
                 json!({"api": {"base_v3_split_execution": {}}}),
+                "chain-parser-rust",
+                "dex-router",
+            ),
+            (
+                json!({"api": {"base_slipstream_execution": {}}}),
                 "chain-parser-rust",
                 "dex-router",
             ),
@@ -1856,14 +1865,36 @@ impl Config {
                 return Err(err("LFJ_V3_EXECUTION_CONFIG"));
             }
         }
-        for (chain, executor) in &self.api.base_v3_split_execution {
-            executor.validate()?;
-            if expected != "dex-router"
-                || chain != "evm:8453"
-                || !self.chains.iter().any(|c| &c.key == chain)
-                || !self.simulation.evm_allowed_targets(chain).contains(&executor.target)
-            {
-                return Err(err("BASE_V3_SPLIT_EXECUTION_CONFIG"));
+        for (executors, code) in [
+            (
+                &self.api.base_v3_split_execution,
+                "BASE_V3_SPLIT_EXECUTION_CONFIG",
+            ),
+            (
+                &self.api.base_slipstream_execution,
+                "BASE_SLIPSTREAM_EXECUTION_CONFIG",
+            ),
+        ] {
+            for (chain, executor) in executors {
+                if expected != "dex-router"
+                    || chain != "evm:8453"
+                    || executor.validate().is_err()
+                    || !self.chains.iter().any(|c| &c.key == chain)
+                    || !self
+                        .simulation
+                        .evm_allowed_targets(chain)
+                        .contains(&executor.target)
+                {
+                    return Err(err(code));
+                }
+            }
+        }
+        if let (Some(single), Some(split)) = (
+            self.api.base_slipstream_execution.get("evm:8453"),
+            self.api.base_v3_split_execution.get("evm:8453"),
+        ) {
+            if single.target == split.target {
+                return Err(err("BASE_SLIPSTREAM_EXECUTION_CONFIG"));
             }
         }
         for (key, witness, enabled, code) in [
@@ -1876,7 +1907,8 @@ impl Config {
             (
                 "evm:8453",
                 &self.api.base_receipt_witness_rpc,
-                self.api.base_v3_split_execution.contains_key("evm:8453"),
+                self.api.base_v3_split_execution.contains_key("evm:8453")
+                    || self.api.base_slipstream_execution.contains_key("evm:8453"),
                 "BASE_RECEIPT_WITNESS_CONFIG",
             ),
             (

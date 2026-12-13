@@ -238,7 +238,11 @@ Base 的 `aerodrome-slipstream-context` 池可与表中的 Base 池组合。动�
 
 其中 Base WETH/USDC 的指定 Slipstream 和 Uniswap V3 两条直达路线可用 [base_v3_split](crates/execution-plan/src/base_v3_split.rs) 生成 [BaseV3Split](evm/BaseV3Split.sol) 的未签名交易和授权额度。仅限普通账户本人调用，使用计划指定的收款人和顺序。合约按秒检查期限，编码最后一个严格早于报价到期毫秒的整秒。
 
+指定 Slipstream 池也支持独立单跳 ExactIn 和 ExactOut。为 `evm:8453` 单独配置 `api.base_slipstream_execution` 下的 `target` 和运行时代码 `code_sha256`，将 [BaseSlipstream](evm/BaseSlipstream.sol) 地址加入模拟目标白名单。单池和拆单必须使用不同地址。该配置默认关闭。[本地单池回放](../integration/README.md#base-slipstream-单池执行回放) 仅使用隔离环境的地址与运行码。
+
 在 `api.base_v3_split_execution` 下为 `evm:8453` 配置执行器地址 `target` 和运行时代码的 `code_sha256`（64 位小写十六进制），并将地址加入该链的模拟目标白名单。此功能默认关闭。对符合条件的指示性报价，向 `POST /v1/quotes/{id}/build` 提交 `{}` 可获取模板，余额和授权均为未知。已配置 OP 费用来源的模拟路径继续使用原有流程。
+
+以下构建、核签和回执查询适用于这两类交易。单池响应使用 `xone-base-slipstream/1`，拆单使用 `xone-base-v3-split/1`。单池 ExactIn 没有中间结算，`routeSettlementHash` 为空。ExactOut 的授权按允许的最高输入计算，剩余授权与未用预算分别核对。
 
 单独提交 `{"checkBaseFunding":true}` 时，Base 必须配置唯一 RPC。服务按报价区块核对执行器代码、调用者账户类型、输入代币余额和授权。检查结果仅代表该节点在固定块的观察。即使余额和授权都充足，仍需独立执行验证、OP 费用估算和最新状态复核，`ready` 仍为 `false`。[本地整单回放](../integration/README.md#base-双池整单执行回放) 使用受控代币，不证明主网部署。
 
@@ -256,12 +260,12 @@ Base 的 `aerodrome-slipstream-context` 池可与表中的 Base 池组合。动�
 
 `totalFee` 为基础费、有效优先费、L1 数据费和运营费之和，单位为 wei。优先费率取请求上限和最高费率扣除基础费率后剩余空间的较小值。L1 数据费和运营费分别由同块 GasPriceOracle 对未签名交易和估算 Gas 量计算。`nativeBalanceCoversEstimate` 仅比较该块余额与估算值，未考虑待处理交易和签名后的实际费用。结果不保证余额足以广播，仍需独立验证费用和交易执行。
 
-管理员可在报价有效期内向同一接口单独提交 `checkBaseSigned` 对象，核对外部钱包已经签名的 Base 双池交易。请求中不要包含私钥。四个必填字段如下。
+管理员可在报价有效期内向同一接口单独提交 `checkBaseSigned` 对象，核对外部钱包已经签名的 Base 单池或双池交易。请求中不要包含私钥。四个必填字段如下。
 
 | 字段 | 来源 |
 |---|---|
 | `fees` | 上次 `checkBaseFees` 的三个费率和 Gas 参数 |
-| `bindingHash` | 原构建响应中的双池交易绑定摘要 |
+| `bindingHash` | 原构建响应中的交易绑定摘要 |
 | `transactionHash` | 完整签名交易的 Keccak-256 哈希，带 `0x` 的小写十六进制 |
 | `signedTransaction` | 外部钱包签名的 type 2 交易，带 `0x` 的小写十六进制 |
 
@@ -273,15 +277,15 @@ Base 的 `aerodrome-slipstream-context` 池可与表中的 Base 池组合。动�
 
 若在 `checkBaseSigned` 内启用了 `persistBinding` 并确认保存成功，可直接按上文的交易哈希和绑定摘要查询，无需等待首次回执写入后再重启。
 
-默认情况下，节点尚未返回回执时，`status` 为 `NOT_OBSERVED`，交易仍可能在等待打包。查到回执后，服务核对区块头、交易根、回执根、签名和执行器调用，按实际 Gas 用量与区块首笔 L1 属性交易复算费用。`SUCCESS` 返回双池逐腿转账、总收付和未用输入额度，未用额度留在付款人账户。`REVERTED` 仍计交易费用。核验不一致或查询时发生区块替换会报错。接口不会提交交易。默认结果来自单个节点，不能确认最终性。
+默认情况下，节点尚未返回回执时，`status` 为 `NOT_OBSERVED`，交易仍可能在等待打包。查到回执后，服务核对区块头、交易根、回执根、签名和执行器调用，按实际 Gas 用量与区块首笔 L1 属性交易复算费用。`SUCCESS` 返回逐腿转账、总收付和未用输入额度，未用额度留在付款人账户。`REVERTED` 仍计交易费用。核验不一致或查询时发生区块替换会报错。接口不会提交交易。默认结果来自单个节点，不能确认最终性。
 
-成功回执必须按签名指定的池顺序提供两组事件。每组先由池向收款人转出买入代币，再由付款人向池支付卖出代币，随后该池发出 `Swap`。服务核对执行器、收款人、两种代币的有符号数量与两笔 `Transfer` 是否一致，并校验事件中的平方根价格、流动性编码和活跃 tick。即使总收付一致，缺少池事件或逐腿金额不符也会拒绝。成交和回滚的 Gas 用量均须达到签名调用数据对应的基础下限。
+成功回执必须按签名指定的池顺序提供事件，单池一组、拆单两组。每组先由池向收款人转出买入代币，再由付款人向池支付卖出代币，随后该池发出 `Swap`。服务核对执行器、收款人、两种代币的有符号数量与两笔 `Transfer` 是否一致，并校验事件中的平方根价格、流动性编码和活跃 tick。即使总收付一致，缺少池事件或逐腿金额不符也会拒绝。成交和回滚的 Gas 用量均须达到签名调用数据对应的基础下限。
 
-如需跟踪等待打包的交易，指定 `"checkPending":true`。未查到回执时，服务用 `eth_getTransactionByHash` 区分节点未见交易与待打包交易。对后者再读取 `eth_getRawTransactionByHash`，核对 Base 链 ID 8453、交易哈希、签名人、双池执行器和调用参数，并复查回执。确认仍无回执时返回 `PENDING`，`pending` 中列出十进制字符串 `nonce`、`gasLimit`、`maxFeePerGas` 和 `maxPriorityFeePerGas`。这些费率上限不代表实际费用。节点未见交易时仍返回 `NOT_OBSERVED`。两种状态下 `settlement` 均为空，无法据此判断最终成交结果。
+如需跟踪等待打包的交易，指定 `"checkPending":true`。未查到回执时，服务用 `eth_getTransactionByHash` 区分节点未见交易与待打包交易。对后者再读取 `eth_getRawTransactionByHash`，核对 Base 链 ID 8453、交易哈希、签名人、对应的执行器和调用参数，并复查回执。确认仍无回执时返回 `PENDING`，`pending` 中列出十进制字符串 `nonce`、`gasLimit`、`maxFeePerGas` 和 `maxPriorityFeePerGas`。这些费率上限不代表实际费用。节点未见交易时仍返回 `NOT_OBSERVED`。两种状态下 `settlement` 均为空，无法据此判断最终成交结果。
 
 在查询中加入 `"checkBalances":true`，服务会用 `debug_traceCall` 按交易索引读取交易前和下一笔交易前的状态。若目标是块内最后一笔，则按区块哈希查询块尾状态。`settlement.balances` 给出付款人原生币余额、输入代币余额、收款人输出代币余额及付款人 nonce 的前后值。回滚时两种代币余额应不变，原生币仍扣费。此检查要求节点保留相应状态并支持按交易索引追踪。
 
-如需逐池核账，指定 `"checkPoolBalances":true`。服务自动开启 `checkBalances`，在相同的交易前后状态读取两个池和执行器的两种代币余额，以及付款人授予执行器的卖出代币额度。结果见 `settlement.balances.poolAudit`。其中 `pools` 按池地址索引，卖出代币增加量和买入代币减少量必须分别等于该腿实际支出与到账量。`executor` 的两种余额均须保持不变。回滚时两池余额和授权也必须不变。
+如需逐池核账，指定 `"checkPoolBalances":true`。服务自动开启 `checkBalances`，在相同的交易前后状态读取所有参与兑换的池和执行器的两种代币余额，以及付款人授予执行器的卖出代币额度。结果见 `settlement.balances.poolAudit`。其中 `pools` 按池地址索引，卖出代币增加量和买入代币减少量必须分别等于该腿实际支出与到账量。`executor` 的两种余额均须保持不变。回滚时各池余额和授权也必须不变。
 
 `allowance.before` 和 `allowance.after` 记录授权额度。`behavior` 为 `DECREMENTED` 表示按实际支出扣减，为 `UNLIMITED_UNCHANGED` 表示成交前后均为 uint256 最大值，为 `REVERTED_UNCHANGED` 表示回滚后额度未变。默认使用节点读数，可通过下述代币证明核对执行后的剩余额度。
 
@@ -293,7 +297,7 @@ Base 的 `aerodrome-slipstream-context` 池可与表中的 Base 池组合。动�
 
 `stateProof.nativeAccounts` 按地址返回十进制余额字符串，`stateProof.executorCodeHash` 为执行器字节码的 Keccak-256。核验范围限于上述块尾账户数据。此选项可与 `checkPoolBalances`、`checkFinality` 组合，持久化后恢复与批量复查会继续要求账户证明。
 
-指定 `"checkTokenProof":true` 时，服务同时开启 `checkStateProof` 和 `checkPoolBalances`，在同一块尾状态根下验证 WETH 和 USDC 的账户与存储。核对范围包括付款人的卖币余额、收款人的买币余额、两个池和执行器各自的两种代币余额，以及付款人授予执行器的卖币额度。结果见 `tokenProof.tokens` 和 `tokenProof.allowance`。交易前的余额与授权仍取自节点观测。
+指定 `"checkTokenProof":true` 时，服务同时开启 `checkStateProof` 和 `checkPoolBalances`，在同一块尾状态根下验证 WETH 和 USDC 的账户与存储。核对范围包括付款人的卖币余额、收款人的买币余额、所有参与兑换的池和执行器各自的两种代币余额，以及付款人授予执行器的卖币额度。结果见 `tokenProof.tokens` 和 `tokenProof.allowance`。交易前的余额与授权仍取自节点观测。
 
 代币证明只支持已固定代码哈希的 Base WETH 和 USDC 版本。服务还核对 USDC 代理实现槽、实现地址 `0x2ce6311ddae708829bc0784c967b7d77d19fd779` 和实现代码哈希。未知版本或证明不符时检查失败。启用账户证明的日志使用版本 15，启用代币证明后使用版本 16。恢复和批量复查沿用已保存的证明要求。
 

@@ -35,8 +35,44 @@ try {
   assert(/^0x[0-9a-f]{40}$/i.test(original));
   changed.executionBinding.recipient='0x'+(original[2]==='a'?'b':'a')+original.slice(3);
   assert.throws(()=>evmRegistrationPreview(build,...args,changed));
+  const slip=build.executionAdapterVersion==='xone-base-slipstream/1';
+  if(base){
+    step='Base route isolation';
+    assert(bound.review.legs.length===(slip?1:2));
+    const wrong=slip?'xone-base-v3-split/1':'xone-base-slipstream/1';
+    assert.throws(()=>evmRegistrationPreview({...build,executionAdapterVersion:wrong},...args));
+    if(slip){
+      const other='0xd0b53d9277642d899df5c87a3966a349a798f224';
+      const bad=structuredClone(build);
+      bad.binding.pool_state_hashes={[other]:build.planHash};
+      assert.throws(()=>evmRegistrationPreview(bad,...args));
+      const wrongQuote=structuredClone(quote);
+      const route=wrongQuote.routes[0];
+      (route.path??route).edges[0].pool_id=other;
+      assert.throws(()=>evmRegistrationPreview(build,...args,wrongQuote));
+      assert.throws(()=>evmRegistrationPreview(build,...args,{...quote,routes:[...quote.routes,route]}));
+      // Keep both the unsigned envelope and all funding fields consistent
+      // while assigning an internal contract address to each user role.
+      for(const address of [other,bound.review.legs[0].pool,bound.review.sellToken,bound.review.buyToken]){
+        for(const role of ['caller','recipient','executor']){
+          const changed=structuredClone(build),tx=changed.transaction,e=changed.opFees.estimate;
+          const old=role==='executor'?tx.to:role==='caller'?tx.from:bound.review.recipient;
+          if(role==='executor'){
+            tx.to=changed.binding.executor.target=changed.binding.allowance.spender=changed.callerApproval.spender=address;
+          }else{
+            const pos=10+(role==='caller'?2:3)*64+24;
+            tx.data=tx.data.slice(0,pos)+address.slice(2)+tx.data.slice(pos+40);
+            if(role==='caller') tx.from=changed.binding.allowance.owner=changed.callerBalance.owner=changed.callerApproval.owner=address;
+          }
+          changed.binding.transaction=tx;
+          e.unsignedTransaction=e.unsignedTransaction.replace(old.slice(2),address.slice(2));
+          assert.throws(()=>evmRegistrationPreview(changed,...args));
+        }
+      }
+    }
+  }
   step='wallet executor runtime';
-  const runtime=base ? JSON.parse(process.env.XONE_BASE_SPLIT_EXECUTOR_JSON).runtime :
+  const runtime=base ? JSON.parse(slip?process.env.XONE_BASE_SLIPSTREAM_EXECUTOR_JSON:process.env.XONE_BASE_SPLIT_EXECUTOR_JSON).runtime :
     build.executionAdapterVersion==='xone-lfj-v3/1' ? process.env.XONE_LFJ_V3_RUNTIME :
     JSON.parse(process.env.XONE_LFJ_EXECUTOR_JSON).runtime;
   assert(/^0x(?:[0-9a-fA-F]{2})+$/.test(runtime));

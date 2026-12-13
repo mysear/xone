@@ -86,7 +86,12 @@ fn configured_snapshot(
             .simulation
             .allowed_targets
             .push(executor.target.clone());
-        cfg.config.api.base_v3_split_execution.insert(
+        let deployments = if pools.len() == 1 && pools[0].slipstream_context.is_some() {
+            &mut cfg.config.api.base_slipstream_execution
+        } else {
+            &mut cfg.config.api.base_v3_split_execution
+        };
+        deployments.insert(
             BASE.into(),
             xone_config::BaseV3SplitExecutor {
                 target: executor.target.clone(),
@@ -821,40 +826,14 @@ async fn check_base_grid(max_evaluations: Option<usize>, output: &str) {
             let mut row = quote_evidence(&api, req, quote).await;
             if let Some(executor) = &executor {
                 row["bound"] = base_binding(&row["plan"], &pools, executor, exact_out);
-                let q = &row["response"];
-                if !reverse {
-                    rejected_base_builds(&api, q).await;
-                }
-                let build = base_post(&api, q, json!({}), 200, None).await;
-                assert_eq!(build["binding"], row["bound"]);
-                assert_eq!(build["transaction"], row["bound"]["transaction"]);
-                assert_eq!(build["callerApproval"]["requiredInput"], q["consumedIn"]);
-                assert_eq!(build["callerApproval"]["status"], "UNKNOWN");
-                assert_eq!(build["callerBalance"]["status"], "UNKNOWN");
-                if let Some(runtime) = compiled.as_ref().and_then(|v| v["runtime"].as_str()) {
-                    let (funding, _) =
-                        base_rpc_build(&api, q, runtime, &build, false, None, None).await;
-                    let (simulation, _) =
-                        base_rpc_build(&api, q, runtime, &build, true, None, None).await;
-                    if let Some(server) = &oracle {
-                        let (fees, _) = base_rpc_build(
-                            &api,
-                            q,
-                            runtime,
-                            &build,
-                            true,
-                            Some(server.clone()),
-                            None,
-                        )
-                        .await;
-                        row["feeBuild"] = fees;
-                        row["oracleCalls"] =
-                            json!(std::mem::take(&mut server.lock().unwrap().calls));
-                    }
-                    row["fundingBuild"] = funding;
-                    row["simulationBuild"] = simulation;
-                }
-                row["build"] = build;
+                collect_base_builds(
+                    &api,
+                    &mut row,
+                    compiled.as_ref().and_then(|v| v["runtime"].as_str()),
+                    oracle.as_ref(),
+                    !reverse,
+                )
+                .await;
             }
             rows.push(row);
         }
@@ -877,6 +856,50 @@ async fn check_base_grid(max_evaluations: Option<usize>, output: &str) {
         missed.is_empty(),
         "better feasible 98/2 allocations: {missed:?}"
     );
+}
+
+async fn collect_base_builds(
+    api: &Api,
+    row: &mut Value,
+    runtime: Option<&str>,
+    oracle: Option<&std::sync::Arc<std::sync::Mutex<FeeOracle>>>,
+    check_rejections: bool,
+) {
+    let q = &row["response"];
+    if check_rejections {
+        rejected_base_builds(api, q).await;
+    }
+    let build = base_post(api, q, json!({}), 200, None).await;
+    assert_eq!(build["binding"], row["bound"]);
+    assert_eq!(
+        build["executionAdapterVersion"],
+        if q["routes"].as_array().unwrap().len() == 1 {
+            "xone-base-slipstream/1"
+        } else {
+            "xone-base-v3-split/1"
+        }
+    );
+    assert_eq!(build["routeSettlementHash"], q["routeSettlementHash"]);
+    assert_eq!(build["transaction"], row["bound"]["transaction"]);
+    assert_eq!(
+        build["callerApproval"]["requiredInput"],
+        row["bound"]["max_input"]
+    );
+    assert_eq!(build["callerApproval"]["status"], "UNKNOWN");
+    assert_eq!(build["callerBalance"]["status"], "UNKNOWN");
+    if let Some(runtime) = runtime {
+        let (funding, _) = base_rpc_build(api, q, runtime, &build, false, None, None).await;
+        let (simulation, _) = base_rpc_build(api, q, runtime, &build, true, None, None).await;
+        if let Some(server) = oracle {
+            let (fees, _) =
+                base_rpc_build(api, q, runtime, &build, true, Some(server.clone()), None).await;
+            row["feeBuild"] = fees;
+            row["oracleCalls"] = json!(std::mem::take(&mut server.lock().unwrap().calls));
+        }
+        row["fundingBuild"] = funding;
+        row["simulationBuild"] = simulation;
+    }
+    row["build"] = build;
 }
 
 async fn base_post(api: &Api, q: &Value, body: Value, status: u16, error: Option<&str>) -> Value {
@@ -1022,7 +1045,14 @@ async fn rejected_base_builds(api: &Api, q: &Value) {
         let mut disabled = api.clone();
         let config = &mut std::sync::Arc::make_mut(&mut disabled.config).config;
         if missing {
-            config.api.base_v3_split_execution.clear();
+            // Keeping the wrong adapter enabled must not bypass dispatch.
+            if q["routes"].as_array().unwrap().len() == 1 {
+                config.api.base_v3_split_execution =
+                    std::mem::take(&mut config.api.base_slipstream_execution);
+            } else {
+                config.api.base_slipstream_execution =
+                    std::mem::take(&mut config.api.base_v3_split_execution);
+            }
         } else {
             config.simulation.allowed_targets.clear();
         }
@@ -1139,7 +1169,13 @@ async fn base_rpc_build(
     let allowance_call = format!("0xdd62ed3e{owner_word}{:0>64}", &target[2..]);
     let balance_call = format!("0x70a08231{owner_word}");
     let token = q["executionBinding"]["sellToken"].clone();
-    let required: u128 = q["consumedIn"].as_str().unwrap().parse().unwrap();
+    let spent: u128 = q["consumedIn"].as_str().unwrap().parse().unwrap();
+    let required: u128 = build["binding"]["max_input"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(spent <= required);
     let received: u128 = q["grossBuyAmount"].as_str().unwrap().parse().unwrap();
     let allowance = if simulate || q["kind"] == "EXACT_OUT" {
         required
@@ -1253,7 +1289,7 @@ async fn base_rpc_build(
                         "eth_getCode" if params[0] == caller => json!("0x"),
                         "eth_call" if params[0] == tx => {
                             observed.fetch_or(CALL, Ordering::Relaxed);
-                            json!(format!("0x{required:064x}{received:064x}"))
+                            json!(format!("0x{spent:064x}{received:064x}"))
                         }
                         "eth_estimateGas" if params[0] == tx => {
                             observed.fetch_or(GAS, Ordering::Relaxed);
@@ -1529,12 +1565,27 @@ async fn verify_base_signed(
     assert!(signed_binding::saved(api) == saved);
     signed_binding::check_frontend(api, (req, q), build, &signed, &checked, &registered).await;
     println!("synthetic Base {}: signed L1 fee {l1}, gross {}, maximum {}, funded {funded}, 7 rejected builds", q["kind"], cost["gross_charge"], cost["maximum_funding"]);
-    base_signed_vm::verify(q, &registered, &signed)
+    if build["executionAdapterVersion"] == "xone-base-slipstream/1" {
+        // The optional signed VM image contains two pools and a different executor.
+        None
+    } else {
+        base_signed_vm::verify(q, &registered, &signed)
+    }
 }
 
 #[tokio::test]
 #[ignore = "requires Base archive, XONE_BASE_SPLIT_EXECUTOR_JSON and XONE_BASE_FEE_ORACLE"]
 async fn synthetic_base_signed_split() {
+    synthetic_base_signed(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires Base archive, XONE_BASE_SLIPSTREAM_EXECUTOR_JSON and XONE_BASE_FEE_ORACLE"]
+async fn synthetic_base_signed_slipstream() {
+    synthetic_base_signed(true).await;
+}
+
+async fn synthetic_base_signed(single: bool) {
     use ring::rand::{SecureRandom, SystemRandom};
     use secp256k1::{Secp256k1, SecretKey};
     let mut random = [0; 32];
@@ -1545,8 +1596,12 @@ async fn synthetic_base_signed_split() {
         "0x{}",
         hex::encode(&alloy_primitives::keccak256(&public[1..])[12..])
     );
-    let compiled: Value =
-        serde_json::from_str(&std::env::var("XONE_BASE_SPLIT_EXECUTOR_JSON").unwrap()).unwrap();
+    let variable = if single {
+        "XONE_BASE_SLIPSTREAM_EXECUTOR_JSON"
+    } else {
+        "XONE_BASE_SPLIT_EXECUTOR_JSON"
+    };
+    let compiled: Value = serde_json::from_str(&std::env::var(variable).unwrap()).unwrap();
     let executor = serde_json::from_value(compiled["config"].clone()).unwrap();
     let oracle = FeeOracle::start(std::env::var_os("XONE_BASE_FEE_ORACLE").unwrap());
     // Only this local test substitutes the fee origin for an ephemeral account.
@@ -1561,20 +1616,20 @@ async fn synthetic_base_signed_split() {
     state.view_origin.clone_from(&caller);
     let mut snapshot = baseline(BASE);
     snapshot.reference.block = serde_json::from_value(block).unwrap();
-    let api = configured_snapshot(
-        snapshot,
-        vec![first.clone(), other],
-        2,
-        20,
-        Some(12),
-        Some(&executor),
-    );
+    let mut pools = vec![first.clone()];
+    if !single {
+        pools.push(other);
+    }
+    let api = configured_snapshot(snapshot, pools, 2, 20, Some(12), Some(&executor));
     for (reverse, sell, buy, cap) in BASE_SAMPLES {
         for exact_out in [false, true] {
             let journal = tempfile::NamedTempFile::new().unwrap().into_temp_path();
             let builder = signed_binding::builder(&api, &journal);
             let mut req = request(BASE, reverse);
             req["caller"] = json!(caller);
+            if single {
+                req["slippageBps"] = json!(50);
+            }
             signed_binding::browser_constraints(&builder, &mut req);
             req["sellToken"] = json!(if reverse {
                 &first.token1
@@ -1605,6 +1660,15 @@ async fn synthetic_base_signed_split() {
                     .unwrap()
             };
             let build = base_post(&builder, &q, json!({}), 200, None).await;
+            if single {
+                assert_eq!(build["executionAdapterVersion"], "xone-base-slipstream/1");
+                assert_eq!(q["routes"].as_array().unwrap().len(), 1);
+                if exact_out {
+                    assert_ne!(q["consumedIn"], build["binding"]["max_input"]);
+                } else {
+                    assert_ne!(q["grossBuyAmount"], build["binding"]["min_output"]);
+                }
+            }
             let (measured, execution) = base_rpc_build(
                 &builder,
                 &q,

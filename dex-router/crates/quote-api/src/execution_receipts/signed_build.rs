@@ -133,11 +133,6 @@ impl SignedBuild {
         match self.chain_key.as_str() {
             "evm:8453" => {
                 crate::evm_receipt::validate_base_binding(binding).map_err(|_| err(CORRUPT))?;
-                let mut unsigned = binding.clone();
-                unsigned["binding_hash"] = "".into();
-                if binding["binding_hash"] != hash(&("base-v3-split/1", unsigned))? {
-                    return Err(err(CORRUPT));
-                }
             }
             "evm:43114" => xone_simulation::lfj_settlement::validate_receipt_binding(binding)
                 .map_err(|_| err(CORRUPT))?,

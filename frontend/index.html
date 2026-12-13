@@ -187,7 +187,7 @@
             <p id="evmRegWallet" class="details" aria-live="polite">未连接。仅可对当前交易报价请求钱包签名。</p>
             <label>交易网络
               <select id="evmRegChain">
-                <option value="evm:8453">Base · V3 拆单</option>
+                <option value="evm:8453">Base · Slipstream 单池或 V3 拆单</option>
                 <option value="evm:43114">Avalanche · LFJ 单池与双跳</option>
               </select>
             </label>
@@ -225,7 +225,7 @@
             <p class="details">管理员可查此 Router 核签并登记的交易，包括其他钱包的记录。登记不代表已广播。查询和翻页只读本地日志，刷新和核对会向节点查询并保存结果，不会签名或广播。</p>
             <label>交易网络
               <select id="evmHistoryChain">
-                <option value="evm:8453">Base · V3 拆单</option>
+                <option value="evm:8453">Base · Slipstream 单池或 V3 拆单</option>
                 <option value="evm:43114">Avalanche · LFJ 单池与双跳</option>
               </select>
             </label>
@@ -337,6 +337,6 @@
       <div id="poolTable" class="pool-table"></div>
     </section>
   </main>
-  <script src="src/app.js?v=direct-v2-witness" type="module"></script>
+  <script src="src/app.js?v=base-slipstream" type="module"></script>
 </body>
 </html>

@@ -31,7 +31,7 @@ impl Settlement {
                 }))
             }
         };
-        // A reverted receipt has no logs. Check both signed pools even then.
+        // A reverted receipt has no logs. Check every signed pool even then.
         let zero = Amount::zero();
         let reverted = self.legs.is_empty();
         let pool = |i: usize| {
@@ -46,15 +46,19 @@ impl Settlement {
                 .ok_or_else(bad)?;
             Ok::<_, xone_domain::Error>(account(owner, &leg.spent, &leg.received))
         };
-        let (first, second, executor, (initial, remaining)) = tokio::try_join!(
-            pool(0)?,
-            pool(1)?,
+        let checks = (0..swap.pools.len())
+            .map(pool)
+            .collect::<Result<Vec<_>>>()?;
+        let (balances, executor, (initial, remaining)) = tokio::try_join!(
+            futures_util::future::try_join_all(checks),
             account(&swap.executor, &zero, &zero),
             allowance::read(api, context, &swap.executor, before, after),
         )?;
         let behavior = allowance_behavior(&initial, &remaining, &self.spent, reverted)?;
+        let pools: std::collections::BTreeMap<_, _> =
+            swap.pools.iter().copied().zip(balances).collect();
         Ok(json!({
-            "pools":{(swap.pools[0]):first,(swap.pools[1]):second},
+            "pools":pools,
             "executor":executor,
             "allowance":{"before":initial,"after":remaining,"behavior":behavior},
         }))

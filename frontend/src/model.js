@@ -2169,20 +2169,22 @@ export function evmRegistrationRequest(chainKey,quoteId,fees){
 
 const baseSplitTokens=['0x4200000000000000000000000000000000000006','0x833589fcd6edb6e08f4c7c32d4f71b54bda02913'];
 const basePools=['0xd0b53d9277642d899df5c87a3966a349a798f224','0xb2cc224c1c9fee385f8ad6a55b4d94e92359dc59'];
+const baseAccount=value=>evmAddress(value) && !baseSplitTokens.includes(value) && !basePools.includes(value);
 
-// These three deployed families use fixed-width ABI words. Read the recipient
+// These adapters use fixed-width ABI words. Read the recipient
 // and inclusive deadline from the actual call that the wallet will sign.
 function registrationCall(build,base,simulation){
   const {transaction:tx,binding:b,quoteKind,executionAdapterVersion:adapter}=build;
   const exactOut=quoteKind==='EXACT_OUT',mixed=adapter==='xone-lfj-v3/1';
+  const slip=adapter==='xone-base-slipstream/1';
   registrationCheck((exactOut || quoteKind==='EXACT_IN') &&
-    (base ? adapter==='xone-base-v3-split/1' : mixed || adapter==='xone-lfj-single/1'));
-  const selector=base?'16b28920':mixed?(exactOut?'af8363a6':'7a420978'):'d6b59be2';
-  const count=base?9:mixed?(exactOut?9:6):7;
+    (base ? slip || adapter==='xone-base-v3-split/1' : mixed || adapter==='xone-lfj-single/1'));
+  const selector=slip?'ba7d4b8a':base?'16b28920':mixed?(exactOut?'af8363a6':'7a420978'):'d6b59be2';
+  const count=base && !slip?9:mixed?(exactOut?9:6):7;
   registrationCheck(typeof tx.data==='string' && tx.data.length===10+64*count &&
     tx.data.startsWith('0x'+selector) && /^0x[0-9a-f]+$/.test(tx.data));
   const words=tx.data.slice(10).match(/.{64}/g).map(w=>BigInt('0x'+w));
-  const caller=base?3:mixed?1:2;
+  const caller=base && !slip?3:mixed?1:2;
   const recipient='0x'+words[caller+1].toString(16).padStart(40,'0');
   const expiresAtMs=Number((words.at(-1)+1n)*1000n);
   registrationCheck(words.slice(0,caller).every(n=>n<=1n) && words[caller]===BigInt(tx.from) &&
@@ -2196,10 +2198,21 @@ function registrationCall(build,base,simulation){
   registrationCheck(b.allowance.token===tokens[0] &&
     [simulation.spent,simulation.received,b.max_input,b.min_output].every(v=>isAmount(v)&&v!=='0') &&
     BigInt(simulation.spent)<=BigInt(b.max_input) && BigInt(simulation.received)>=BigInt(b.min_output));
+  let legs;
   if(base){
-    registrationCheck(words[5]>0n && words[6]>0n &&
-      words[5]+words[6]===BigInt(exactOut?simulation.received:simulation.spent) &&
-      words[7]===BigInt(exactOut?b.max_input:b.min_output));
+    const pools=slip?[basePools[1]]:words[2]?[...basePools].reverse():basePools;
+    const amounts=words.slice(caller+2,-2);
+    registrationCheck([tx.from,recipient,tx.to].every(baseAccount) &&
+      amounts.every(n=>n>0n && n<(1n<<255n)) &&
+      amounts.reduce((a,b)=>a+b,0n)===BigInt(exactOut?simulation.received:simulation.spent) &&
+      words.at(-2)===BigInt(exactOut?b.max_input:b.min_output) &&
+      (exactOut?simulation.received===b.min_output:simulation.spent===b.max_input));
+    if(slip || b.pool_state_hashes!==undefined){
+      registrationCheck(b.pool_state_hashes && Object.keys(b.pool_state_hashes).length===pools.length &&
+        pools.every(pool=>digestHex(b.pool_state_hashes[pool])));
+    }
+    if(slip) registrationCheck(exactOut?digestHex(build.routeSettlementHash):build.routeSettlementHash===null);
+    legs=pools.map((pool,i)=>({pool,amount:String(amounts[i])}));
   }else{
     registrationCheck(simulation.spent===b.max_input && simulation.received===b.expected_output &&
       words[caller+2]===BigInt(b.max_input) && words[mixed&&exactOut?6:count-2]===BigInt(b.min_output));
@@ -2211,14 +2224,10 @@ function registrationCall(build,base,simulation){
           words[7]===BigInt(b.expected_output))));
     }
   }
-  return {recipient,expiresAtMs,tokens,mixed,words};
+  return {recipient,expiresAtMs,tokens,mixed,legs};
 }
 
-function baseSplitPools(words){
-  return words[2]?[...basePools].reverse():basePools;
-}
-
-function registrationQuote(build,q,sim,{recipient,expiresAtMs,tokens,words,mixed}){
+function registrationQuote(build,q,sim,{recipient,expiresAtMs,tokens,legs,mixed}){
   const b=q?.executionBinding,base=build.transaction.chain_key==='evm:8453',exactOut=build.quoteKind==='EXACT_OUT';
   registrationCheck(b?.version==='xone-execution-binding/1' && !q.estimateOnly &&
     q.chainKey===build.transaction.chain_key && q.quoteId===build.quoteId && q.kind===build.quoteKind && b.mode===q.kind &&
@@ -2233,17 +2242,18 @@ function registrationQuote(build,q,sim,{recipient,expiresAtMs,tokens,words,mixed
     Math.floor((b.expiresAtMs-1)/1000)===expiresAtMs/1000-1 &&
     q.refund==='0' && q.consumedIn===sim.spent && q.grossBuyAmount===sim.received && q.minBuyAmount===build.binding.min_output &&
     build.binding.max_input===(base && exactOut?q.maxSellAmount:q.consumedIn) &&
-    Array.isArray(q.routes) && q.routes.length===(base?2:1));
+    Array.isArray(q.routes) && q.routes.length===(base?legs.length:1));
   if(exactOut){
     registrationCheck(q.requiredSellAmount===q.consumedIn && q.buyAmount===q.minBuyAmount &&
       [q.maxSellAmount,q.inputBudget].every(isAmount) && BigInt(q.consumedIn)<=BigInt(q.maxSellAmount) &&
       BigInt(q.maxSellAmount)<=BigInt(q.inputBudget));
   }else registrationCheck(q.sellAmount===q.consumedIn && q.maxSellAmount==null);
   if(base){
-    const pools=baseSplitPools(words);
     registrationCheck(q.routes.every((r,i)=>{
       const edges=exactOut?r.edges:r.path?.edges;
-      return edges?.length===1 && edges[0].pool_id===pools[i] && r[exactOut?'amount_out':'amount_in']===String(words[5+i]);
+      return edges?.length===1 && edges[0].pool_id===legs[i].pool && r[exactOut?'amount_out':'amount_in']===legs[i].amount &&
+        (legs.length===2 || (edges[0].protocol==='aerodrome-slipstream-context' && edges[0].to===tokens[1] &&
+          edges[0].zero_for_one===(tokens[0]===baseSplitTokens[0]) && r.amount_in===sim.spent && r.amount_out===sim.received));
     }));
   }else if(mixed && exactOut){
     registrationCheck(q.routes[0].amounts?.[1]===build.binding.mid_input &&
@@ -2313,7 +2323,7 @@ function registrationTemplate(build,chainKey,quoteId,fees,quote){
     nonce:e.nonce,gasLimit,maxFeePerGas,maxPriorityFeePerGas};
   if(base){
     Object.assign(review,{recipient,sellToken:tokens[0],buyToken:tokens[1],
-      legs:baseSplitPools(call.words).map((pool,i)=>({pool,amount:String(call.words[5+i])}))});
+      legs:call.legs});
   }else if(mixed){
     review.intermediateSurplus=b.intermediate_surplus;
     if(build.quoteKind==='EXACT_OUT') review.midInput=b.mid_input;
@@ -2854,13 +2864,13 @@ function checkRegistrationReview(review,base){
   evmRegistrationFees(review);
   if(base){
     const {sellToken,buyToken,recipient,legs}=review;
-    requireReceipt((!exactOut || review.received===review.minOutput) && evmAddress(recipient) &&
+    requireReceipt((!exactOut || review.received===review.minOutput) && baseAccount(recipient) &&
       baseSplitTokens.includes(sellToken) && baseSplitTokens.includes(buyToken) &&
-      sellToken!==buyToken && Array.isArray(legs) && legs.length===2 &&
+      sellToken!==buyToken && Array.isArray(legs) && (legs.length===1 || legs.length===2) &&
       legs.every(leg=>basePools.includes(leg?.pool) && Object.keys(leg).length===2 &&
         isAmount(leg.amount) && leg.amount!=='0' && BigInt(leg.amount)<(1n<<255n)) &&
-      legs[0].pool!==legs[1].pool &&
-      BigInt(legs[0].amount)+BigInt(legs[1].amount)===BigInt(exactOut?review.received:review.spent));
+      (legs.length===1 ? legs[0].pool===basePools[1] : legs[0].pool!==legs[1].pool) &&
+      legs.reduce((sum,leg)=>sum+BigInt(leg.amount),0n)===BigInt(exactOut?review.received:review.spent));
   }else if(mixed){
     requireReceipt(exactOut ? isAmount(review.midInput) && review.midInput!=='0' &&
       isAmount(review.intermediateSurplus) && BigInt(review.midInput)+BigInt(review.intermediateSurplus)<(1n<<128n)
@@ -2886,7 +2896,7 @@ function reconciliationLines(result,review,base){
       BigInt(s.fees.priority_fee_to_beneficiary)<=used*BigInt(review.maxPriorityFeePerGas) &&
       ['sellToken','buyToken','recipient'].every(key=>s[key]===review[key]) &&
       BigInt(s.unspentLimit)+BigInt(s.spent)===BigInt(review.maxInput) &&
-      Array.isArray(s.legs) && s.legs.length===(success?2:0));
+      Array.isArray(s.legs) && s.legs.length===(success?review.legs.length:0));
     let spent=0n,received=0n;
     for(const [i,leg] of s.legs.entries()){
       requireReceipt(leg?.pool===review.legs[i].pool && leg[exactOut?'received':'spent']===review.legs[i].amount &&

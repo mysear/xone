@@ -15,6 +15,16 @@ use xone_execution_preparation::evm_rpc::{
 const TOKEN: &str = "0x4200000000000000000000000000000000000006";
 const OWNER: &str = "0x1111111111111111111111111111111111111111";
 const TARGET: &str = "0x2222222222222222222222222222222222222222";
+const SLIP: &str = "0xb2cc224c1c9fee385f8ad6a55b4d94e92359dc59";
+const UNI: &str = "0xd0b53d9277642d899df5c87a3966a349a798f224";
+
+fn calldata(fault: &str) -> String {
+    if fault.starts_with("single") {
+        format!("0xba7d4b8a{}", "00".repeat(7 * 32))
+    } else {
+        format!("0x16b28920{}", "00".repeat(9 * 32))
+    }
+}
 
 fn block(byte: u8) -> String {
     format!("0x{}", hex::encode([byte; 32]))
@@ -116,7 +126,7 @@ fn reply(q: Value, fault: &str, simulate: bool) -> Value {
             );
             assert_eq!(
                 p[0],
-                json!({"from":OWNER,"to":TARGET,"data":"0x12345678","gas":"0x4c4b40","value":"0x0"})
+                json!({"from":OWNER,"to":TARGET,"data":calldata(fault),"gas":"0x4c4b40","value":"0x0"})
             );
             assert_eq!(p[1]["requireCanonical"], true);
             assert_eq!(p[1]["blockHash"] == block(42), matches!(id, 11 | 12));
@@ -148,8 +158,8 @@ fn reply(q: Value, fault: &str, simulate: bool) -> Value {
                 }
                 (12, "low") => json!("0x1"),
                 (12, "empty_data_cost") => json!("0x5208"),
-                (12, "below_intrinsic") => json!("0x5247"),
-                (12, "intrinsic") => json!("0x5248"),
+                (12, "below_intrinsic") => json!("0x56c7"),
+                (12, "intrinsic") => json!("0x56c8"),
                 (12, "high") => json!("0x4c4b41"),
                 (12, _) => json!("0x10000"),
                 _ => unreachable!(),
@@ -162,8 +172,12 @@ fn reply(q: Value, fault: &str, simulate: bool) -> Value {
 
 // Independently encoded by ethers.utils.serializeTransaction, type 2 with
 // the empty access list, nonce 9, priority cap 5, gas price cap 7.
-const WIRE: &str =
-    "0x02e6822105090507830186a0942222222222222222222222222222222222222222808412345678c0";
+fn unsigned_wire() -> String {
+    format!(
+        "0x02f90148822105090507830186a094222222222222222222222222222222222222222280b90124{}c0",
+        &calldata("")[2..]
+    )
+}
 
 // Independently encoded with ethers using domain 1 and the OP deposit RLP.
 const DEPOSIT: &str = "0x723e3479f3f98e61665606e7504d5825af234b650f10548e26a9a0727af269d4";
@@ -229,13 +243,18 @@ fn fee_reply(q: Value, fault: &str) -> Value {
                 p[0],
                 json!({"type":"0x2","chainId":"0x2105","nonce":"0x9","gas":"0x186a0",
                 "maxFeePerGas":"0x7","maxPriorityFeePerGas":"0x5", "from":OWNER,"to":TARGET,
-                "value":"0x0","data":"0x12345678","accessList":[]})
+                "value":"0x0","data":calldata(fault),"accessList":[]})
             );
         }
         _ => {
             assert_eq!(q["method"], "eth_call");
             let data = if id <= 19 {
-                format!("0x49948e0e{:064x}{:064x}{:0<128}", 32, 40, &WIRE[2..])
+                format!(
+                    "0x49948e0e{:064x}{:064x}{:0<704}",
+                    32,
+                    332,
+                    &unsigned_wire()[2..]
+                )
             } else {
                 format!("0x275aedd2{:064x}", 65536)
             };
@@ -316,7 +335,7 @@ async fn run(
             from: OWNER.into(),
             to: TARGET.into(),
             value: Amount::zero(),
-            data: "0x12345678".into(),
+            data: calldata(fault),
         },
         executor: Executor {
             target: TARGET.into(),
@@ -328,14 +347,22 @@ async fn run(
             token: TOKEN.into(),
             amount: Amount(10u64.into()),
         },
-        pool_state_hashes: Default::default(),
+        pool_state_hashes: [(SLIP.into(), hash(&SLIP)?)].into(),
         min_output: Amount(1u64.into()),
         max_input: Amount(10u64.into()),
         exact_out: fault == "exact_out",
         plan_hash: hash(&"plan")?,
         binding_hash: String::new(),
     };
-    bound.binding_hash = hash(&("base-v3-split/1", &bound))?;
+    if !fault.starts_with("single") || fault == "single_extra_pool" {
+        bound.pool_state_hashes.insert(UNI.into(), hash(&UNI)?);
+    }
+    let domain = if fault.starts_with("single") && fault != "single_wrong_domain" {
+        "base-slipstream/1"
+    } else {
+        "base-v3-split/1"
+    };
+    bound.binding_hash = hash(&(domain, &bound))?;
     if fault == "binding" {
         bound.transaction.data.push_str("00");
     }
@@ -469,7 +496,7 @@ async fn fees_are_bound_to_the_same_type_two_call_and_capped_tip() {
         assert_eq!(
             serde_json::to_value(o.fees.unwrap()).unwrap(),
             json!({
-                "unsignedTransaction":WIRE,"nonce":"9","gasLimit":"100000","maxFeePerGas":"7",
+                "unsignedTransaction":unsigned_wire(),"nonce":"9","gasLimit":"100000","maxFeePerGas":"7",
                 "maxPriorityFeePerGas":"5","gasUnits":"65536","baseFeePerGas":"5","priorityFeePerGas":"2",
                 "baseFee":"327680","priorityFee":"131072","l1DataFee":"123","operatorFee":"31",
                 "totalFee":"458906","nativeBalance":if fault=="" {"458906"} else {"458905"},
@@ -526,7 +553,7 @@ async fn observes_even_insufficient_funds_at_the_canonical_block() {
 
 #[tokio::test]
 async fn simulates_pinned_swap_with_bounded_l2_base_fee_and_checks_latest() {
-    for fault in ["", "advanced", "exact_out"] {
+    for fault in ["", "advanced", "exact_out", "single"] {
         let observation = request(fault, true).await.unwrap();
         let sim = observation.simulation.unwrap();
         assert_eq!(
@@ -550,13 +577,13 @@ async fn simulates_pinned_swap_with_bounded_l2_base_fee_and_checks_latest() {
 
 #[tokio::test]
 async fn gas_estimate_must_cover_calldata_cost() {
-    // The fixed calldata 0x12345678 contains four nonzero bytes.
+    // The split selector contains four nonzero bytes followed by nine zero words.
     for fault in ["empty_data_cost", "below_intrinsic", "intrinsic"] {
         let observation = request(fault, true).await.unwrap();
         assert!(observation.simulation.is_some());
         assert_eq!(
             observation.gas_estimate.map(|estimate| estimate.gas_units),
-            (fault == "intrinsic").then_some(21_000 + 4 * 16),
+            (fault == "intrinsic").then_some(21_000 + 4 * 16 + 9 * 32 * 4),
             "{fault}"
         );
     }
@@ -616,6 +643,8 @@ async fn refuses_invalid_bindings_or_inconsistent_rpc_observations() {
     for (fault, expected) in [
         ("expired", "EVM_RPC_TIMEOUT"),
         ("binding", "BASE_V3_SPLIT_BINDING_MISMATCH"),
+        ("single_wrong_domain", "BASE_V3_SPLIT_BINDING_MISMATCH"),
+        ("single_extra_pool", "BASE_V3_SPLIT_BINDING_MISMATCH"),
         ("chain", "EVM_RPC_WRONG_CHAIN"),
         ("genesis", "EVM_RPC_WRONG_GENESIS"),
         ("ignore_code", "EVM_RPC_HASH_SELECTOR_IGNORED"),

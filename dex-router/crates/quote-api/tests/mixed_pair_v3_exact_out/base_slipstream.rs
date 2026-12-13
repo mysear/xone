@@ -15,7 +15,9 @@ pub(super) async fn grid() {
     snapshot.reference.block = serde_json::from_value(block.clone()).unwrap();
     // Keep the ordinary two-split search policy, but restrict the published
     // inventory to the archived Slipstream pool before requesting a quote.
-    let api = configured_snapshot(snapshot, vec![pool.clone()], 2, 20, None, None);
+    let api = configured_snapshot(snapshot, vec![pool.clone()], 2, 20, None, Some(&executor));
+    let runtime = compiled["runtime"].as_str().unwrap();
+    let oracle = FeeOracle::start(std::env::var_os("XONE_BASE_FEE_ORACLE").unwrap());
     let origin = &pool.slipstream_context.as_ref().unwrap().view_origin;
     let mut rows = Vec::new();
     for (reverse, sell, buy, cap) in BASE_SAMPLES {
@@ -104,10 +106,21 @@ pub(super) async fn grid() {
                 assert_eq!(bound.pool_state_hashes.len(), 1);
                 assert_eq!(bound.pool_state_hashes[&pool.pool_id], hash(&pool).unwrap());
                 row["bound"] = json!(bound);
+                collect_base_builds(&api, &mut row, Some(runtime), Some(&oracle), divisor == 1)
+                    .await;
                 rows.push(row);
             }
         }
     }
+    api.replica.suspend(BASE);
+    base_post(
+        &api,
+        &rows.last().unwrap()["response"],
+        json!({}),
+        409,
+        Some("SNAPSHOT_REORGED"),
+    )
+    .await;
     write_archive(
         std::env::var_os("XONE_BASE_SLIPSTREAM_GRID_OUTPUT").unwrap(),
         &json!({"rows":rows}),

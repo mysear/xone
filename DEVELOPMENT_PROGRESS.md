@@ -2665,6 +2665,14 @@ Base 高度 63,180,533 的 WETH/USDC Slipstream 新增[单池执行器](dex-rout
 
 [执行计划](integration/artifacts/local/execution-round105.Nzls3L/f105plan.log) 7 项通过，[混合路径](integration/artifacts/local/execution-round105.Nzls3L/g105mix.log) 13 项通过、7 项默认忽略。[原双池](integration/artifacts/local/execution-round105.Nzls3L/f105split.log)常规与受限网格各 4 笔通过 Ganache 和 REVM 核对。
 
+### 真实兑换第一百零六轮（2026-12-14）
+
+[Base Slipstream 单池](dex-router/README.md)通过独立配置 `api.base_slipstream_execution` 接入构建、资金、固定块仿真、OP 费用估算和外部核签。单池和拆单分开验证执行器地址、ABI、绑定摘要与池。页面支持从报价复查到签名登记。重启后可以查询原交易，按签名池数核对成交、回滚、余额、授权及证明。修正单池签名前未拒绝固定 Uniswap V3 池充当付款人、收款人或执行器的问题。
+
+[单池 16 笔](integration/artifacts/local/execution-round106.VSRYNk/f106single/slipstream.json)对应 64 份 HTTP 响应，通过[归档执行复算](integration/artifacts/local/execution-round106.VSRYNk/f106single/slipstream-exec.json)。[单池](integration/artifacts/local/execution-round106.VSRYNk/f106singleSign.log)和[双池](integration/artifacts/local/execution-round106.VSRYNk/f106splitSign.log)各 4 笔临时钱包交易通过浏览器登记、待打包、重启恢复和核账。[原双池回归](integration/artifacts/local/execution-round106.VSRYNk/f106split.log)两档均通过。统一 Rust 各次测试合计 155 项通过、26 项默认忽略，其中 Base 专项另行显式执行。[前端](integration/artifacts/local/execution-round106.VSRYNk/f106web.log) 181 项通过。19 个 Rust 文件的改动行通过格式检查，配置和 RPC 文件的原有格式差异保留。
+
+单池的归档执行使用未签名调用和模拟代币账本，核签与恢复使用合成的区块和回执。下一步把单池签名交易接入原池与原代币运行码的本地持久化执行，核对成交和回滚后的交易根、回执根、账户与授权变化。本轮没有公链部署或广播。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

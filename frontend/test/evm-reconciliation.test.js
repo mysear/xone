@@ -32,6 +32,26 @@ function sample(chainKey,status='SUCCESS'){
   return {receipt,row,render:()=>evmReceiptText(receipt,chainKey,row)};
 }
 
+test('Base Slipstream recovery rejects a substituted Uni pool or a second leg with identical totals',()=>{
+  const {receipt,row}=sample(base);
+  const {review,...keys}=row;
+  const [uni,slip]=review.legs;
+  const settlement=receipt.settlement;
+  const original=settlement.legs;
+  receipt.registrationReview={...review,legs:[{pool:slip.pool,amount:review.spent}]};
+  const render=()=>evmReceiptText(receipt,base,keys);
+  assert.throws(render);
+  settlement.legs=[{pool:slip.pool,spent:settlement.spent,received:settlement.received}];
+  assert.match(render(),/支出差额 0 · 到账差额 -1/);
+  assert.throws(()=>evmReceiptText(receipt,base,row));
+  receipt.registrationReview.legs[0].pool=uni.pool;
+  settlement.legs[0].pool=uni.pool;
+  assert.throws(render);
+  settlement.legs=original;
+  receipt.registrationReview=review;
+  assert.match(render(),/Router 登记摘要/);
+});
+
 for(const chain of [base,avax]){
   test(chain+' reconciles restored registrations and distinguishes local, journal and legacy evidence',()=>{
     for(const status of ['NOT_OBSERVED','PENDING','SUCCESS','REVERTED']){

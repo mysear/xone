@@ -760,9 +760,15 @@ mod tests {
     }
 
     fn base_observation(plan: &str) -> (Value, Value) {
-        let mut binding =
-            json!({"binding_hash":"","plan_hash":plan,"transaction":{"chain_key":"evm:8453"}});
+        let (mut binding, mut obs) = base_split_observation();
+        binding["plan_hash"] = hash(&plan).unwrap().into();
+        binding["binding_hash"] = "".into();
         binding["binding_hash"] = hash(&("base-v3-split/1", &binding)).unwrap().into();
+        obs["bindingHash"] = binding["binding_hash"].clone();
+        (binding, obs)
+    }
+
+    fn base_absent(binding: Value) -> (Value, Value) {
         let obs = json!({"chainKey":"evm:8453","genesisHash":format!("0x{}", "aa".repeat(32)),
             "transactionHash":format!("0x{}", "bb".repeat(32)), "bindingHash":binding["binding_hash"],
             "authority":"NODE_OBSERVATION","bindingSource":"CALLER_SUPPLIED","quoteVerified":false,
@@ -825,9 +831,72 @@ mod tests {
             "plan_hash":"d".repeat(64),"binding_hash":""
         });
         binding["binding_hash"] = hash(&("base-v3-split/1", &binding)).unwrap().into();
-        let (_, mut absent) = base_observation("base");
-        absent["bindingHash"] = binding["binding_hash"].clone();
-        (binding, absent)
+        base_absent(binding)
+    }
+
+    fn slipstream_observation() -> (Value, Value) {
+        let (mut binding, _) = base_split_observation();
+        let selector = alloy_primitives::keccak256(
+            b"executeSlipstream(bool,bool,address,address,uint256,uint256,uint256)",
+        );
+        let mut data = format!("0x{}", hex::encode(&selector[..4]));
+        for word in [0u64, 1, 101, 102, 110, 130, 1_800_000_000] {
+            data.push_str(&format!("{word:064x}"));
+        }
+        binding["transaction"]["data"] = data.into();
+        binding["pool_state_hashes"]
+            .as_object_mut()
+            .unwrap()
+            .remove("0xd0b53d9277642d899df5c87a3966a349a798f224");
+        binding["binding_hash"] = "".into();
+        binding["binding_hash"] = hash(&("base-slipstream/1", &binding)).unwrap().into();
+        base_absent(binding)
+    }
+
+    #[test]
+    fn base_slipstream_registration_and_observation_share_one_binding() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("single");
+        let (binding, obs) = slipstream_observation();
+        let mut journal = Journal::open(&path, 1).unwrap();
+        let tx = obs["transactionHash"].as_str().unwrap();
+        let genesis = obs["genesisHash"].as_str().unwrap();
+        let id = obs["bindingHash"].as_str().unwrap();
+        let mut invalid = binding.clone();
+        invalid["binding_hash"] = "".into();
+        invalid["binding_hash"] = hash(&("base-v3-split/1", &invalid)).unwrap().into();
+        let mut wrong = obs.clone();
+        wrong["bindingHash"] = invalid["binding_hash"].clone();
+        assert!(journal.base_record(&invalid, &wrong, false, 0).is_err());
+        assert!(journal
+            .register_signed_build("evm:8453", genesis, tx, &"a".repeat(64), &invalid)
+            .is_err());
+        invalid["pool_state_hashes"] = base_split_observation().0["pool_state_hashes"].clone();
+        invalid["binding_hash"] = "".into();
+        invalid["binding_hash"] = hash(&("base-slipstream/1", &invalid)).unwrap().into();
+        assert!(crate::evm_receipt::validate_base_binding(&invalid).is_err());
+        let result = json!({
+            "quoteId":"a".repeat(64),"quoteKind":"EXACT_IN","binding":binding,"bindingHash":id,
+            "baseSimulation":{"status":"SUCCEEDED","spent":"110","received":"131"},
+            "opFees":{"estimate":{"nonce":"9","gasLimit":"600000","maxFeePerGas":"7","maxPriorityFeePerGas":"1"}},
+            "signedEnvelope":{"transactionHash":tx,"signatureVerified":true,"templateMatched":true,"bindingPersisted":true}
+        });
+        journal
+            .register_reviewed_build("evm:8453", genesis, &result)
+            .unwrap();
+        journal.base_record(&binding, &obs, false, 0).unwrap();
+        drop(journal);
+        let restored = Journal::open(&path, 1).unwrap();
+        let build = restored.signed_build("evm:8453", tx).unwrap().unwrap();
+        let review = build.registration_review().unwrap().unwrap();
+        assert_eq!(
+            review["legs"],
+            json!([{"pool":"0xb2cc224c1c9fee385f8ad6a55b4d94e92359dc59","amount":"110"}])
+        );
+        assert_eq!(
+            restored.base_load(tx, id).unwrap().unwrap().binding,
+            binding
+        );
     }
 
     #[test]
@@ -1482,10 +1551,17 @@ mod tests {
 
     #[test]
     fn base_token_proof_upgrade_preserves_the_proved_ledger() {
+        for (binding, _) in [base_split_observation(), slipstream_observation()] {
+            check_base_token_proof(binding);
+        }
+    }
+
+    fn check_base_token_proof(binding: Value) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("base-token");
         let mut journal = Journal::open(&path, 1).unwrap();
-        let (binding, _, mut previous) = base_state_observation();
+        let (_, _, mut previous) = base_state_observation();
+        previous["bindingHash"] = binding["binding_hash"].clone();
         let sell = binding["allowance"]["token"].as_str().unwrap();
         let buy = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913";
         let owner = binding["allowance"]["owner"].as_str().unwrap();

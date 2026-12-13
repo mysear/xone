@@ -261,7 +261,9 @@ done
 
 ### EVM 外部钱包核签
 
-管理员可在「交易回执」中展开「EVM 外部钱包核签」，处理 Base V3 双池拆单和 Avalanche LFJ 单池或双跳。请使用受信任的 Router。远程连接使用 HTTPS，本机回环地址可用 HTTP。
+管理员可在「交易回执」中展开「EVM 外部钱包核签」，处理 Base Slipstream 单池、Base V3 双池拆单和 Avalanche LFJ 单池或双跳。请使用受信任的 Router。远程连接使用 HTTPS，本机回环地址可用 HTTP。
+
+Base 单池仅支持指定的 WETH/USDC Slipstream 池，需要 Router 单独配置 `api.base_slipstream_execution`。请核对原报价的调用者、收款人、方向和金额。ExactOut 的最高输入可能高于预计支出，核账时以实际支出计算授权扣减。
 
 1. 在主报价表单填好币对、金额、付款人、收款人和滑点。核签面板选择相同网络，填入 Gas 上限、最高单价和优先费上限。费率单位为 wei/Gas。可提前连接浏览器钱包。
 2. 点击「获取报价并复查费用」，页面将请求新交易报价，用这笔报价复查费用并展示交易，等待你核对执行器、付款人、收款人、代币、金额和期限。Base 使用报价区块估算，Avalanche 复查单个节点的最新状态。这一步不会请求钱包签名。

@@ -129,9 +129,13 @@ fn projection(
         for (who, balance) in [
             (owner.as_str(), after),
             (swap.executor.as_str(), &audit["executor"][side]["after"]),
-            (swap.pools[0], &audit["pools"][swap.pools[0]][side]["after"]),
-            (swap.pools[1], &audit["pools"][swap.pools[1]][side]["after"]),
-        ] {
+        ]
+        .into_iter()
+        .chain(
+            swap.pools
+                .iter()
+                .map(|&pool| (pool, &audit["pools"][pool][side]["after"])),
+        ) {
             plan.add(mapping(who, slot)?, amount(balance)?, token == USDC)?;
             summary["balances"][who] = balance.clone();
         }

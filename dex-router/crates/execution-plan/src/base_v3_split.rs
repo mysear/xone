@@ -19,6 +19,37 @@ const USDC: &str = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913";
 const SLIP: &str = "0xb2cc224c1c9fee385f8ad6a55b4d94e92359dc59";
 const UNI: &str = "0xd0b53d9277642d899df5c87a3966a349a798f224";
 const UNSUPPORTED: &str = "EXECUTION_ADAPTER_UNSUPPORTED";
+const SINGLE_ABI: &str = "executeSlipstream(bool,bool,address,address,uint256,uint256,uint256)";
+const SPLIT_ABI: &str = "execute(bool,bool,bool,address,address,uint256,uint256,uint256,uint256)";
+const SINGLE_DOMAIN: &str = "base-slipstream/1";
+const SPLIT_DOMAIN: &str = "base-v3-split/1";
+
+fn selector(signature: &str) -> [u8; 4] {
+    let mut hash = Keccak::v256();
+    hash.update(signature.as_bytes());
+    let mut digest = [0; 32];
+    hash.finalize(&mut digest);
+    [digest[0], digest[1], digest[2], digest[3]]
+}
+
+/// Recover the binding domain only from a canonical, fixed-size executor call.
+pub fn binding_domain(data: &str) -> Result<&'static str> {
+    let mismatch = || err("BASE_V3_SPLIT_BINDING_MISMATCH");
+    let body = data.strip_prefix("0x").ok_or_else(mismatch)?;
+    let (signature, domain) = match body.len() {
+        n if n == 2 * (4 + 7 * 32) => (SINGLE_ABI, SINGLE_DOMAIN),
+        n if n == 2 * (4 + 9 * 32) => (SPLIT_ABI, SPLIT_DOMAIN),
+        _ => return Err(mismatch()),
+    };
+    if !body.starts_with(&hex::encode(selector(signature)))
+        || !body
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
+        return Err(mismatch());
+    }
+    Ok(domain)
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -46,6 +77,26 @@ pub struct BoundSwap {
     pub exact_out: bool,
     pub plan_hash: String,
     pub binding_hash: String,
+}
+
+impl BoundSwap {
+    /// Verify the commitment and selected pool identities before an RPC observation.
+    pub fn verify_binding(&self) -> Result<()> {
+        let domain = binding_domain(&self.transaction.data)?;
+        let split = domain == SPLIT_DOMAIN;
+        let pools = &self.pool_state_hashes;
+        let mut payload = serde_json::to_value(self).map_err(|_| err("HASH_ENCODING"))?;
+        payload["binding_hash"] = serde_json::Value::String(String::new());
+        if pools.len() != if split { 2 } else { 1 }
+            || !pools.contains_key(SLIP)
+            || (split && !pools.contains_key(UNI))
+            || pools.values().any(|digest| code_hash(digest).is_err())
+            || hash(&(domain, payload))? != self.binding_hash
+        {
+            return Err(err("BASE_V3_SPLIT_BINDING_MISMATCH"));
+        }
+        Ok(())
+    }
 }
 
 // Each entry point fixes its own arity. A split call cannot silently fall
@@ -229,6 +280,20 @@ fn last_valid_second(deadline_ms: u64, now_ms: u64) -> Result<u64> {
     Ok((deadline_ms - 1) / 1_000)
 }
 
+fn validate_accounts(caller: &str, recipient: &str, executor: &str) -> Result<()> {
+    for account in [caller, recipient, executor] {
+        nonzero_address(account)?;
+        // A single-pool snapshot omits UNI, but settlement reserves both pool addresses.
+        if account.eq_ignore_ascii_case(UNI) {
+            return Err(err("EXACT_OUT_EXECUTION_ACCOUNT_ALIAS"));
+        }
+    }
+    if executor == caller || executor == recipient {
+        return Err(err(UNSUPPORTED));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn bind(
     ctx: &Context,
@@ -248,20 +313,14 @@ fn bind(
     if now_ms < snapshot.block.timestamp_ms {
         return Err(err("INVALID_EXECUTION_DEADLINE"));
     }
-    for account in [&ctx.caller, &ctx.recipient, &executor.target] {
-        nonzero_address(account)?;
-    }
+    validate_accounts(&ctx.caller, &ctx.recipient, &executor.target)?;
     code_hash(&executor.code_sha256)?;
     let zero = match (ctx.sell_token.as_str(), ctx.buy_token.as_str()) {
         (WETH, USDC) => true,
         (USDC, WETH) => false,
         _ => return Err(err(UNSUPPORTED)),
     };
-    if ctx.chain_key != "evm:8453"
-        || executor.target == ctx.caller
-        || executor.target == ctx.recipient
-        || *min_output == Amount::zero()
-    {
+    if ctx.chain_key != "evm:8453" || *min_output == Amount::zero() {
         return Err(err(UNSUPPORTED));
     }
     let slip = state
@@ -273,11 +332,7 @@ fn bind(
         return Err(err(UNSUPPORTED));
     }
     let (domain, signature, slip_first) = match legs {
-        [(route, _, _)] if matches_slipstream_route(route) => (
-            "base-slipstream/1",
-            "executeSlipstream(bool,bool,address,address,uint256,uint256,uint256)",
-            None,
-        ),
+        [(route, _, _)] if matches_slipstream_route(route) => (SINGLE_DOMAIN, SINGLE_ABI, None),
         [(first, _, _), (second, _, _)] if matches_routes(first, second) => {
             let uni = state
                 .get(UNI)
@@ -296,11 +351,7 @@ fn bind(
             {
                 return Err(err(UNSUPPORTED));
             }
-            (
-                "base-v3-split/1",
-                "execute(bool,bool,bool,address,address,uint256,uint256,uint256,uint256)",
-                Some(first[0].pool_id == SLIP),
-            )
+            (SPLIT_DOMAIN, SPLIT_ABI, Some(first[0].pool_id == SLIP))
         }
         _ => return Err(err(UNSUPPORTED)),
     };
@@ -327,11 +378,7 @@ fn bind(
         },
     )?;
 
-    let mut selector = Keccak::v256();
-    selector.update(signature.as_bytes());
-    let mut digest = [0; 32];
-    selector.finalize(&mut digest);
-    let mut data = digest[..4].to_vec();
+    let mut data = selector(signature).to_vec();
     for flag in [exact_out, zero].into_iter().chain(slip_first) {
         data.extend(word(&u8::from(flag).into())?);
     }
@@ -376,6 +423,36 @@ fn bind(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn single_pool_roles_cannot_alias_the_other_pinned_pool() {
+        let payer = "0x0000000000000000000000000000000000000033";
+        let target = "0x0000000000000000000000000000000000002091";
+        validate_accounts(payer, payer, target).unwrap();
+        for (caller, recipient, executor) in [
+            (UNI, payer, target),
+            (payer, UNI, target),
+            (payer, payer, UNI),
+        ] {
+            assert_eq!(
+                validate_accounts(caller, recipient, executor)
+                    .unwrap_err()
+                    .0,
+                "EXACT_OUT_EXECUTION_ACCOUNT_ALIAS"
+            );
+        }
+    }
+
+    #[test]
+    fn domain_is_bound_to_selector_and_argument_count() {
+        let single = format!("0xba7d4b8a{}", "00".repeat(7 * 32));
+        let split = format!("0x16b28920{}", "00".repeat(9 * 32));
+        assert_eq!(binding_domain(&single).unwrap(), SINGLE_DOMAIN);
+        assert_eq!(binding_domain(&split).unwrap(), SPLIT_DOMAIN);
+        assert!(binding_domain(&single.replace("ba7d4b8a", "16b28920")).is_err());
+        assert!(binding_domain(&split.replace("16b28920", "ba7d4b8a")).is_err());
+        assert!(binding_domain(&single.replace("00", "zz")).is_err());
+    }
 
     #[test]
     fn replay_selects_only_the_two_pinned_pools_once() {

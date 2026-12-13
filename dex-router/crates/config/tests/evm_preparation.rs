@@ -383,6 +383,53 @@ fn lfj_v3_is_an_independent_avalanche_executor() {
 }
 
 #[test]
+fn base_slipstream_has_a_distinct_allowed_executor_and_supports_a_witness() {
+    let mut c = config();
+    assert!(serde_json::to_value(&c.api)
+        .unwrap()
+        .get("base_slipstream_execution")
+        .is_none());
+    let single = "0x0000000000000000000000000000000000002091";
+    let split = "0x0000000000000000000000000000000000002090";
+    let executor = |target: &str| xone_config::BaseV3SplitExecutor {
+        target: target.into(),
+        code_sha256: "ab".repeat(32),
+    };
+    c.api
+        .base_slipstream_execution
+        .insert("evm:8453".into(), executor(single));
+    c.chains[0].key = "evm:8453".into();
+    c.chains[0].rpc_urls = vec!["https://primary.example".into()];
+    c.chains[0].genesis_hash = format!("0x{}", "ab".repeat(32));
+    c.api.base_receipt_witness_rpc = "https://witness.example".into();
+    assert_eq!(
+        c.validate("dex-router").unwrap_err().0,
+        "BASE_SLIPSTREAM_EXECUTION_CONFIG"
+    );
+    c.simulation.allowed_targets.push(single.into());
+    c.validate("dex-router").unwrap();
+    c.api
+        .base_v3_split_execution
+        .insert("evm:8453".into(), executor(single));
+    assert_eq!(
+        c.validate("dex-router").unwrap_err().0,
+        "BASE_SLIPSTREAM_EXECUTION_CONFIG"
+    );
+    c.simulation.allowed_targets.push(split.into());
+    c.api
+        .base_v3_split_execution
+        .insert("evm:8453".into(), executor(split));
+    c.validate("dex-router").unwrap();
+    c.api
+        .base_slipstream_execution
+        .insert("evm:1".into(), executor(single));
+    assert_eq!(
+        c.validate("dex-router").unwrap_err().0,
+        "BASE_SLIPSTREAM_EXECUTION_CONFIG"
+    );
+}
+
+#[test]
 fn base_split_is_optional_and_only_uses_the_base_target_list() {
     let mut c = config();
     let mut value = serde_json::to_value(&c).unwrap();

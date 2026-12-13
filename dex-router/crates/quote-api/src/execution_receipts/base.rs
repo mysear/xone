@@ -131,12 +131,11 @@ impl BaseRecord {
         let obs = &self.observation;
         let tx = block_hash(&obs["transactionHash"])?;
         block_hash(&obs["genesisHash"])?;
-        let mut binding = self.binding.clone();
-        let binding_digest = binding
-            .as_object_mut()
-            .and_then(|map| map.insert("binding_hash".into(), "".into()))
+        let binding = &self.binding;
+        crate::evm_receipt::validate_base_binding(binding).map_err(|_| err(CORRUPT))?;
+        let expected = binding["binding_hash"]
+            .as_str()
             .ok_or_else(|| err(CORRUPT))?;
-        let expected = hash(&("base-v3-split/1", &binding))?;
         if let Some(witness) = obs.get("witness") {
             let covered = witness["finalizedTagCoversReceipt"]
                 .as_bool()
@@ -165,7 +164,7 @@ impl BaseRecord {
             }
         }
         if let Some(proof) = obs.get("stateProof") {
-            check_state_proof(&binding, obs, proof)?;
+            check_state_proof(binding, obs, proof)?;
         }
         if let Some(proof) = obs.get("tokenProof") {
             if !self.check_balances || !self.check_pool_balances || obs.get("stateProof").is_none()
@@ -184,7 +183,6 @@ impl BaseRecord {
                 .is_some_and(|h| !self.check_pending || !digest(h))
             || (obs["status"] == "PENDING" && self.pending_hash.is_none())
             || obs.get("witnessCheckpoint").is_some()
-            || binding_digest != expected
             || obs["bindingHash"] != expected
             || binding["transaction"]["chain_key"] != "evm:8453"
             || obs["chainKey"] != "evm:8453"
@@ -227,7 +225,7 @@ impl BaseRecord {
             }
             _ => return Err(err(CORRUPT)),
         }
-        Ok((tx.to_owned(), expected))
+        Ok((tx.to_owned(), expected.to_owned()))
     }
 
     // A refresh of the same canonical block may add balance or witness evidence but

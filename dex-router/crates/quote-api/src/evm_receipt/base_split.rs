@@ -1,8 +1,8 @@
-//! RPC observation of an externally broadcast Base split. Only the
+//! RPC observation of an externally broadcast Base swap. Only the
 //! local receipt journal can be written, and only when explicitly requested.
 use super::{
-    base_settlement, committed_receipt, err, hash, json, quantity_u64, receipt_bytes, receipt_hex,
-    rpc, transactions, verify_execution_header, Api, Result, Value,
+    base_settlement, committed_receipt, err, json, quantity_u64, receipt_bytes, receipt_hex, rpc,
+    transactions, verify_execution_header, Api, Result, Value,
 };
 use crate::{
     failure, local_simulation::Failure, read_execution_request, simulation_failure, Bucket,
@@ -231,7 +231,7 @@ async fn observe(api: &Api, request: ReceiptRequest, deadline: Instant) -> Resul
         let mut result = query(
             api,
             &transaction_hash,
-            &mut binding,
+            &binding,
             checks,
             Witness::new(check_witness, check_finality, None),
         )
@@ -288,7 +288,7 @@ async fn observe(api: &Api, request: ReceiptRequest, deadline: Instant) -> Resul
     let mut result = query(
         api,
         &transaction_hash,
-        &mut binding,
+        &binding,
         checks,
         Witness::new(check_witness, check_finality, pinned.as_ref()),
     )
@@ -344,36 +344,34 @@ fn base_chain(api: &Api) -> Result<&xone_config::Chain> {
 async fn query(
     api: &Api,
     transaction_hash: &str,
-    binding: &mut Value,
+    binding: &Value,
     checks: NodeChecks,
     mode: Witness<'_>,
 ) -> Result<Value> {
     let config = &api.config.config;
-    let executor = config
-        .api
-        .base_v3_split_execution
-        .get(BASE)
-        .filter(|e| {
-            config
-                .simulation
-                .evm_allowed_targets(BASE)
-                .contains(&e.target)
-        })
-        .ok_or_else(|| err("EXECUTION_ADAPTER_UNSUPPORTED"))?;
+    let domain = base_settlement::validate_binding(binding)
+        .map_err(|_| err("BASE_V3_SPLIT_BINDING_MISMATCH"))?;
+    let executor = match domain {
+        "base-slipstream/1" => &config.api.base_slipstream_execution,
+        "base-v3-split/1" => &config.api.base_v3_split_execution,
+        _ => return Err(err("EXECUTION_ADAPTER_UNSUPPORTED")),
+    }
+    .get(BASE)
+    .filter(|e| {
+        config
+            .simulation
+            .evm_allowed_targets(BASE)
+            .contains(&e.target)
+    })
+    .ok_or_else(|| err("EXECUTION_ADAPTER_UNSUPPORTED"))?;
     executor.validate()?;
     let chain = base_chain(api)?;
-    let binding_hash = std::mem::replace(&mut binding["binding_hash"], "".into());
-    if binding_hash != hash(&("base-v3-split/1", &*binding))?
-        || binding["executor"]
-            != json!({"target":executor.target,"code_sha256":executor.code_sha256})
+    if binding["executor"] != json!({"target":executor.target,"code_sha256":executor.code_sha256})
         || binding["transaction"]["chain_key"] != BASE
         || binding["transaction"]["to"] != executor.target
     {
         return Err(err("BASE_V3_SPLIT_BINDING_MISMATCH"));
     }
-    binding["binding_hash"] = binding_hash;
-    base_settlement::validate_binding(binding)
-        .map_err(|_| err("BASE_V3_SPLIT_BINDING_MISMATCH"))?;
     if matches!(mode, Witness::Off) {
         let (result, _) = query_node(api, transaction_hash, binding, executor, checks).await?;
         return Ok(result);

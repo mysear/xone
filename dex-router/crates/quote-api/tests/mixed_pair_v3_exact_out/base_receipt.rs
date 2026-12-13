@@ -123,9 +123,9 @@ fn transfers(q: &Value, case: Case) -> Vec<Value> {
         }
     }
     if case == Case::WrongTransfer {
-        // Change the two legs but conserve their sum. Recommit the receipt and header.
+        // Mutate the specified side. For splits conserve the two-leg sum.
         let index = usize::from(q["kind"] == "EXACT_IN");
-        for i in [index, index + 2] {
+        for i in (index..logs.len()).step_by(2) {
             let n = u128::from_str_radix(&logs[i]["data"].as_str().unwrap()[2..], 16).unwrap();
             logs[i]["data"] = json!(format!("0x{:064x}", if i == index { n + 1 } else { n - 1 }));
         }
@@ -166,7 +166,7 @@ fn swap_logs(q: &Value, executor: &Value, case: Case) -> Vec<Value> {
         Case::MissingSwap => {
             logs.pop();
         }
-        Case::DuplicateSwap => logs.push(logs[5].clone()),
+        Case::DuplicateSwap => logs.push(logs.last().unwrap().clone()),
         Case::EarlySwap => logs.swap(1, 2),
         Case::WrongSwapAmount => {
             let mut data = bytes(&logs[2]["data"]);
@@ -175,7 +175,13 @@ fn swap_logs(q: &Value, executor: &Value, case: Case) -> Vec<Value> {
         }
         Case::WrongSwapSender => logs[2]["topics"][1] = json!(topic(&ctx["caller"])),
         Case::WrongSwapRecipient => logs[2]["topics"][2] = json!(topic(executor)),
-        Case::WrongSwapPool => logs[2]["address"] = logs[5]["address"].clone(),
+        Case::WrongSwapPool => {
+            logs[2]["address"] = if logs.len() == 3 {
+                json!("0xd0b53d9277642d899df5c87a3966a349a798f224")
+            } else {
+                logs[5]["address"].clone()
+            }
+        }
         _ => {}
     }
     for (i, log) in logs.iter_mut().enumerate() {
@@ -958,8 +964,17 @@ pub(super) async fn verify(
             assert_eq!(value["status"], "SUCCESS");
             assert_eq!(settlement["spent"], q["consumedIn"]);
             assert_eq!(settlement["received"], q["grossBuyAmount"]);
-            assert_eq!(settlement["unspentLimit"], "0");
-            assert_eq!(settlement["legs"].as_array().unwrap().len(), 2);
+            let limit = build["binding"]["max_input"]
+                .as_str()
+                .unwrap()
+                .parse::<u128>()
+                .unwrap();
+            let spent = q["consumedIn"].as_str().unwrap().parse::<u128>().unwrap();
+            assert_eq!(settlement["unspentLimit"], (limit - spent).to_string());
+            assert_eq!(
+                settlement["legs"].as_array().unwrap().len(),
+                q["routes"].as_array().unwrap().len()
+            );
         } else {
             assert_eq!(value["status"], "REVERTED");
             assert_eq!(settlement["spent"], "0");

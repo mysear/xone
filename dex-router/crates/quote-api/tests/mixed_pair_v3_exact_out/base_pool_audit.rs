@@ -66,12 +66,17 @@ pub(super) fn synthetic(q: &Value, case: Case) -> Value {
             json!({"sell":point(reserve,sell),"buy":point(reserve,reserve-delta("amount_out"))});
     }
     let dx = U256::from_str_radix(q["consumedIn"].as_str().unwrap(), 10).unwrap();
+    let approved = if q["kind"] == "EXACT_OUT" {
+        U256::from_str_radix(q["maxSellAmount"].as_str().unwrap(), 10).unwrap()
+    } else {
+        dx
+    };
     let (start, end, behavior) = match case {
         Case::Reverted => (dx - U256::from(1), dx - U256::from(1), "REVERTED_UNCHANGED"),
         Case::Interior => (U256::MAX, U256::MAX, "UNLIMITED_UNCHANGED"),
         Case::PayerIsMiner => (U256::MAX, U256::MAX - dx, "DECREMENTED"),
         Case::WrongAllowance => (dx, dx, "DECREMENTED"),
-        _ => (dx, U256::ZERO, "DECREMENTED"),
+        _ => (approved, approved - dx, "DECREMENTED"),
     };
     let executor = U256::from(31 + u64::from(case == Case::DifferentExecutor));
     json!({

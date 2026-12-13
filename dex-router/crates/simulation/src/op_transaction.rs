@@ -179,7 +179,11 @@ pub(crate) fn type2_signature(wire: &[u8]) -> Result<[U256; 3]> {
     if !tail.is_empty() || fields.len() != 12 {
         return Err(invalid());
     }
-    Ok([integer(fields[9])?, integer(fields[10])?, integer(fields[11])?])
+    Ok([
+        integer(fields[9])?,
+        integer(fields[10])?,
+        integer(fields[11])?,
+    ])
 }
 fn rlp_list(body: &[u8]) -> Vec<u8> {
     let mut result = Vec::with_capacity(body.len() + 9);
@@ -265,6 +269,24 @@ pub fn authenticate_base_split(
     authenticate_bound_call(tx, fees, expected_hash, signed, 8453, 9)
         .map(|call| (call.wire, call.signing))
         .map_err(|_| err("BASE_V3_SPLIT_SIGNED_MISMATCH"))
+}
+
+/// A single-pool call has a distinct selector and only seven ABI words.
+pub fn authenticate_base_slipstream(
+    tx: &xone_execution_plan::Transaction,
+    fees: &xone_execution_preparation::evm_rpc::BaseSplitFees,
+    expected_hash: &str,
+    signed: &str,
+) -> Result<(Vec<u8>, String)> {
+    let mismatch = || err("BASE_V3_SPLIT_SIGNED_MISMATCH");
+    if xone_execution_plan::base_v3_split::binding_domain(&tx.data).map_err(|_| mismatch())?
+        != "base-slipstream/1"
+    {
+        return Err(mismatch());
+    }
+    authenticate_bound_call(tx, fees, expected_hash, signed, 8453, 7)
+        .map(|call| (call.wire, call.signing))
+        .map_err(|_| mismatch())
 }
 
 /// LFJ only needs the signing payload for comparison with the fresh nonce.

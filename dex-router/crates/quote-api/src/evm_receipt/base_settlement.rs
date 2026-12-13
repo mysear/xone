@@ -45,21 +45,28 @@ fn positive_delta(word: &[u8]) -> Result<Amount> {
 }
 
 struct Swap {
+    domain: &'static str,
     caller: String,
     executor: String,
     recipient: String,
     sell: &'static str,
     buy: &'static str,
-    pools: [&'static str; 2],
-    specified: [Amount; 2],
+    pools: Vec<&'static str>,
+    specified: Vec<Amount>,
     exact_out: bool,
     cap: Amount,
     minimum: Amount,
     deadline: u64,
 }
 
-pub(crate) fn validate_binding(binding: &Value) -> Result<()> {
-    bound_swap(binding).map(|_| ())
+pub(crate) fn validate_binding(binding: &Value) -> Result<&'static str> {
+    let swap = bound_swap(binding)?;
+    let mut unsigned = binding.clone();
+    unsigned["binding_hash"] = "".into();
+    if binding["binding_hash"] != xone_domain::hash(&(swap.domain, unsigned))? {
+        return Err(bad());
+    }
+    Ok(swap.domain)
 }
 
 // Reconstruct the limits and ordered legs from the same ABI decoder used
@@ -92,7 +99,11 @@ pub(crate) fn review_split(
 
 fn bound_swap(binding: &Value) -> Result<Swap> {
     let tx = &binding["transaction"];
-    let data = receipt_bytes::<{ 4 + 9 * 32 }>(&tx["data"])?;
+    let data = super::receipt_hex(&tx["data"])?;
+    if data.len() != 2 * (4 + 9 * 32) && data.len() != 2 * (4 + 7 * 32) {
+        return Err(bad());
+    }
+    let data = hex::decode(data).map_err(|_| bad())?;
     let target = receipt_bytes::<20>(&tx["to"])?;
     decode(&data, &format!("0x{}", hex::encode(target)), binding)
 }
@@ -100,11 +111,11 @@ fn bound_swap(binding: &Value) -> Result<Swap> {
 // Decode the signed payload independently. A self-consistent binding hash
 // alone cannot authorize different allowance, direction or limit fields.
 fn decode(data: &[u8], target: &str, binding: &Value) -> Result<Swap> {
-    let selector =
-        keccak256(b"execute(bool,bool,bool,address,address,uint256,uint256,uint256,uint256)");
-    if data.len() != 4 + 9 * 32 || data[..4] != selector[..4] {
+    if data.len() != 4 + 9 * 32 && data.len() != 4 + 7 * 32 {
         return Err(bad());
     }
+    let encoded = format!("0x{}", hex::encode(data));
+    let domain = xone_execution_plan::base_v3_split::binding_domain(&encoded).map_err(|_| bad())?;
     let word = |i: usize| &data[4 + i * 32..4 + (i + 1) * 32];
     let flag = |i| {
         let bytes = word(i);
@@ -115,12 +126,26 @@ fn decode(data: &[u8], target: &str, binding: &Value) -> Result<Swap> {
     };
     let exact_out = flag(0)?;
     let (sell, buy) = if flag(1)? { (WETH, USDC) } else { (USDC, WETH) };
-    let pools = if flag(2)? { [SLIP, UNI] } else { [UNI, SLIP] };
-    let caller = address(word(3))?;
-    let recipient = address(word(4))?;
-    let specified = [positive_delta(word(5))?, positive_delta(word(6))?];
-    let total = Amount::checked(&specified[0].0 + &specified[1].0)?;
-    let limit = Amount::from_be_bytes(word(7))?;
+    let (pools, payer_index, specified, limit_index) = match domain {
+        "base-slipstream/1" => (vec![SLIP], 2, vec![positive_delta(word(4))?], 5),
+        "base-v3-split/1" => (
+            if flag(2)? {
+                vec![SLIP, UNI]
+            } else {
+                vec![UNI, SLIP]
+            },
+            3,
+            vec![positive_delta(word(5))?, positive_delta(word(6))?],
+            7,
+        ),
+        _ => return Err(bad()),
+    };
+    let caller = address(word(payer_index))?;
+    let recipient = address(word(payer_index + 1))?;
+    let total = specified
+        .iter()
+        .try_fold(Amount::zero(), |sum, n| Amount::checked(sum.0 + &n.0))?;
+    let limit = Amount::from_be_bytes(word(limit_index))?;
     if limit == Amount::zero() {
         return Err(bad());
     }
@@ -129,7 +154,8 @@ fn decode(data: &[u8], target: &str, binding: &Value) -> Result<Swap> {
     } else {
         (total, limit)
     };
-    let deadline = u64::try_from(Amount::from_be_bytes(word(8))?.0).map_err(|_| bad())?;
+    let deadline =
+        u64::try_from(Amount::from_be_bytes(word(limit_index + 1))?.0).map_err(|_| bad())?;
     let hashes = &binding["pool_state_hashes"];
     let digest = |v: &Value| {
         v.as_str().is_some_and(|s| {
@@ -151,13 +177,12 @@ fn decode(data: &[u8], target: &str, binding: &Value) -> Result<Swap> {
         || binding.as_object().ok_or_else(bad)?.len() != 9
         || binding["transaction"]
             != json!({"chain_key":"evm:8453","from":caller,
-            "to":target,"value":"0","data": format!("0x{}",hex::encode(data))})
+            "to":target,"value":"0","data": encoded})
         || binding["executor"].as_object().ok_or_else(bad)?.len() != 2
         || binding["executor"]["target"] != target
         || !digest(&binding["plan_hash"])
-        || hashes.as_object().ok_or_else(bad)?.len() != 2
-        || !digest(&hashes[UNI])
-        || !digest(&hashes[SLIP])
+        || hashes.as_object().ok_or_else(bad)?.len() != pools.len()
+        || pools.iter().any(|pool| !digest(&hashes[*pool]))
         || binding["allowance"]
             != json!({"token":sell,"owner":caller,"spender":target,"amount":cap})
         || binding["exact_out"] != exact_out
@@ -167,6 +192,7 @@ fn decode(data: &[u8], target: &str, binding: &Value) -> Result<Swap> {
         return Err(bad());
     }
     Ok(Swap {
+        domain,
         caller,
         executor: target.to_owned(),
         recipient,

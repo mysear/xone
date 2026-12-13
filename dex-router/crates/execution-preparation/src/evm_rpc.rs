@@ -113,8 +113,7 @@ async fn base_split_rpc(
     }
     let tx = &bound.transaction;
     let auth = &bound.allowance;
-    let mut payload = serde_json::to_value(bound).map_err(|_| err("HASH_ENCODING"))?;
-    payload["binding_hash"] = Value::String(String::new());
+    bound.verify_binding()?;
     if snapshot.block.chain_key != "evm:8453"
         || tx.chain_key != snapshot.block.chain_key
         || !genesis_hash.strip_prefix("0x").is_some_and(digest)
@@ -134,7 +133,6 @@ async fn base_split_rpc(
             "0x4200000000000000000000000000000000000006"
                 | "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
         )
-        || hash(&("base-v3-split/1", payload))? != bound.binding_hash
     {
         return Err(err("BASE_V3_SPLIT_BINDING_MISMATCH"));
     }

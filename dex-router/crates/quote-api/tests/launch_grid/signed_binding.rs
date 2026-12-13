@@ -113,6 +113,20 @@ pub fn recovered(result: &Value, build: &Value, status: &str) {
     }
     assert_eq!(review["maxInput"], build["binding"]["max_input"]);
     assert_eq!(review["minOutput"], build["binding"]["min_output"]);
+    if build["executionAdapterVersion"] == "xone-base-slipstream/1" {
+        let specified = if build["quoteKind"] == "EXACT_OUT" {
+            &simulation["received"]
+        } else {
+            &simulation["spent"]
+        };
+        assert_eq!(
+            review["legs"],
+            serde_json::json!([{
+                "pool":"0xb2cc224c1c9fee385f8ad6a55b4d94e92359dc59",
+                "amount":specified
+            }])
+        );
+    }
     for field in ["nonce", "gasLimit", "maxFeePerGas", "maxPriorityFeePerGas"] {
         assert!(fees[field].is_string());
         assert_eq!(review[field], fees[field]);

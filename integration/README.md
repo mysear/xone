@@ -405,18 +405,23 @@ Base 代币证明用例在同一状态根下构建 WETH、USDC 代理及其实�
   tools="$PWD/integration/tools/acceptance"
   out=$(mktemp -d "$PWD/integration/artifacts/local/base-slipstream-single.XXXXXXXX")
   export XONE_BASE_SLIPSTREAM_GRID_OUTPUT="$out/slipstream.json"
+  export XONE_BASE_FEE_ORACLE="$tools/base_fee_oracle.cjs"
   XONE_BASE_SLIPSTREAM_EXECUTOR_JSON=$(node "$tools/base_execution.cjs" --compile-slipstream-with-runtime)
   export XONE_BASE_SLIPSTREAM_EXECUTOR_JSON
   (cd dex-router && cargo test --locked -p xone-quote-api --test mixed_pair_v3_exact_out -- \
     archived_base_slipstream_single_grid --ignored --test-threads=1)
   python3.11 "$tools/base_slipstream.py" "$XONE_BASE_SLIPSTREAM_GRID_OUTPUT" \
     "$XONE_GRID_REPORTS" "$out/slipstream-exec.json"
+  (cd dex-router && cargo test --locked -p xone-quote-api --test mixed_pair_v3_exact_out -- \
+    synthetic_base_signed_slipstream --ignored --exact --test-threads=1)
 )
 ```
 
 测试将 Rust 生成的未签名交易放入本地 EVM，使用归档池代码和存储、模拟代币账本及授权。双向 ExactIn 和 ExactOut 分别覆盖三档零滑点金额和一档 50 bps 滑点金额，共 16 笔。ExactOut 分开核对输入预算、最高授权、实际支付和剩余授权。
 
 报告的 `simulated_reverts` 记录授权不足和限额失败的错误选择器、代币写入次数及 REVERT 路径。`eth_call` 会丢弃所有写入，因此只用于验证模拟执行。执行器地址仅在隔离的本地环境中使用。该测试不连接用户钱包，不部署公链合约，也不广播交易。
+
+单池专项分别检查普通构建、固定块资金与授权、仿真和费用估算。HTTP 节点使用本地受控响应。归档报价保留原调用者。核签专项使用临时测试钱包和对应的费率上下文，单独检查签名、登记、重启后查询和模拟回执。签名专项的区块、回执与账户证明由本地测试构造，不能用来证明原历史区块中存在这笔交易。
 
 ### Base 双池整单执行回放
 

@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import subprocess
 
+from base_execution import http_binding
 from enriched_grid_test import canonical
 from grid_commitment import _route, _verify
 from grid_parity import PINS, read, require
@@ -68,7 +69,14 @@ def verify(grid, archive):
                 and bound['max_input'] == maximum and bound['min_output'] == q['minBuyAmount']
                 and canonical(['base-slipstream/1', dict(bound, binding_hash='')]) == bound['binding_hash'],
                 'Slipstream binding')
+        for key in ('build', 'fundingBuild', 'simulationBuild', 'feeBuild'):
+            require(http_binding(row, key, adapter='xone-base-slipstream/1') == bound,
+                    'Slipstream HTTP build changed transaction')
+        require(row['feeBuild']['baseSimulation'] == row['simulationBuild']['baseSimulation'],
+                'Slipstream fee check changed simulation')
         calls.append(dict(exact=out, zero=zero, legs=[dict(pool=pid, sold=sold, bought=bought)], bound=bound,
+                          oracleCalls=row['oracleCalls'],
+                          unsignedTransaction=row['feeBuild']['opFees']['estimate']['unsignedTransaction'],
                           budget=req['maxSellAmount'] if out else req['sellAmount'],
                           deadline=(q['validity']['expiresAtMs'] - 1) // 1000))
     require(not expected and len(views) == 1, 'incomplete or mixed Slipstream grid')
@@ -109,4 +117,4 @@ if __name__ == '__main__':
     result = verify(data, args.archive)
     result['grid_sha256'] = grid_sha256
     write_new(args.output, (json.dumps(result, indent=2) + '\n').encode())
-    print(f"Verified {len(result['rows'])} archived Base Slipstream calls and their simulated reverts.")
+    print(f"Verified {len(result['rows'])} archived Base Slipstream HTTP builds, fees, calls and simulated reverts.")

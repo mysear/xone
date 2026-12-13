@@ -1,4 +1,4 @@
-//! Unsigned Base split template with optional fixed-block RPC observations.
+//! Unsigned Base split and Slipstream templates with optional fixed-block RPC observations.
 use super::evm_request::SignedRequest;
 use super::{
     evm_approval, exact_out, failure, load_simulation_quote, local_simulation::Selection, now_ms,
@@ -20,12 +20,28 @@ pub(super) enum Mode<'a> {
     Signed(&'a SignedRequest),
 }
 
-fn matches_routes(cached: &Selection) -> bool {
+#[derive(Clone, Copy)]
+enum Adapter {
+    Split,
+    Slipstream,
+}
+
+fn adapter(cached: &Selection) -> Option<Adapter> {
     match cached {
-        Selection::ExactIn(c) => matches!(c.plan.allocation.routes.as_slice(),
-            [a, b] if base_v3_split::matches_routes(&a.path.edges, &b.path.edges)),
-        Selection::ExactOut(c) => matches!(c.plan.allocation.routes.as_slice(),
-            [a, b] if base_v3_split::matches_routes(&a.edges, &b.edges)),
+        Selection::ExactIn(c) => match c.plan.allocation.routes.as_slice() {
+            [a] if base_v3_split::matches_slipstream_route(&a.path.edges) => {
+                Some(Adapter::Slipstream)
+            }
+            [a, b] if base_v3_split::matches_routes(&a.path.edges, &b.path.edges) => {
+                Some(Adapter::Split)
+            }
+            _ => None,
+        },
+        Selection::ExactOut(c) => match c.plan.allocation.routes.as_slice() {
+            [a] if base_v3_split::matches_slipstream_route(&a.edges) => Some(Adapter::Slipstream),
+            [a, b] if base_v3_split::matches_routes(&a.edges, &b.edges) => Some(Adapter::Split),
+            _ => None,
+        },
     }
 }
 
@@ -36,15 +52,25 @@ pub(super) async fn build(
     mode: Mode<'_>,
 ) -> std::result::Result<Option<Value>, HttpError> {
     let config = &api.config.config;
-    let Some(executor) = config.api.base_v3_split_execution.get(BASE) else {
+    let split = config.api.base_v3_split_execution.get(BASE);
+    let single = config.api.base_slipstream_execution.get(BASE);
+    if split.is_none() && single.is_none() {
+        return Ok(None);
+    }
+    let cached = load_simulation_quote(api, id)?;
+    let Some(adapter) = adapter(&cached) else {
         return Ok(None);
     };
-    let cached = load_simulation_quote(api, id)?;
+    let Some(executor) = (match adapter {
+        Adapter::Split => split,
+        Adapter::Slipstream => single,
+    }) else {
+        return Ok(None);
+    };
     let ctx = cached.context();
     let view = cached.view();
     let quote = cached.response();
     if ctx.chain_key != BASE
-        || !matches_routes(&cached)
         || quote.get("executionSelectionHash").is_some()
         || quote["verification"]["level"] != "INDICATIVE"
         || quote["verification"]["success"] != false
@@ -55,10 +81,11 @@ pub(super) async fn build(
         return Ok(None);
     }
     executor.validate().map_err(failure)?;
-    if !config
-        .simulation
-        .evm_allowed_targets(BASE)
-        .contains(&executor.target)
+    if split.zip(single).is_some_and(|(a, b)| a.target == b.target)
+        || !config
+            .simulation
+            .evm_allowed_targets(BASE)
+            .contains(&executor.target)
     {
         return Err(failure(err("EXECUTION_ADAPTER_UNSUPPORTED")));
     }
@@ -80,7 +107,7 @@ pub(super) async fn build(
     };
     check().map_err(failure)?;
     let bound = api
-        .replay_for_build(deadline, || bind(&cached, &executor))
+        .replay_for_build(deadline, || bind(&cached, &executor, adapter))
         .map_err(failure)?;
     let observation = if matches!(mode, Mode::Template) {
         None
@@ -117,7 +144,13 @@ pub(super) async fn build(
                 if request.binding_hash != bound.binding_hash {
                     return Err(mismatch());
                 }
-                let (wire, unsigned) = xone_simulation::op_transaction::authenticate_base_split(
+                let authenticate = match adapter {
+                    Adapter::Split => xone_simulation::op_transaction::authenticate_base_split,
+                    Adapter::Slipstream => {
+                        xone_simulation::op_transaction::authenticate_base_slipstream
+                    }
+                };
+                let (wire, unsigned) = authenticate(
                     &bound.transaction,
                     &request.fees,
                     &request.transaction_hash,
@@ -181,7 +214,7 @@ pub(super) async fn build(
         };
         Some(observed.map_err(failure)?)
     };
-    let response = template(quote, &bound, observation.as_ref(), mode).map_err(failure)?;
+    let response = template(quote, &bound, observation.as_ref(), mode, adapter).map_err(failure)?;
     api.check_cached_state_policy(view, quote, deadline)
         .await
         .map_err(failure)?;
@@ -198,7 +231,7 @@ pub(super) async fn build(
     Ok(Some(response))
 }
 
-fn bind(cached: &Selection, executor: &Executor) -> Result<BoundSwap> {
+fn bind(cached: &Selection, executor: &Executor, adapter: Adapter) -> Result<BoundSwap> {
     let q = cached.response();
     let view = cached.view();
     let mismatch = || err("EXECUTION_ALLOCATION_MISMATCH");
@@ -216,11 +249,24 @@ fn bind(cached: &Selection, executor: &Executor) -> Result<BoundSwap> {
             {
                 return Err(mismatch());
             }
-            let bound = base_v3_split::bind_exact_in(plan, &view.pools, executor, now_ms())?;
-            let settlements =
-                super::exact_in_settlements(a, &a.route_amounts)?.ok_or_else(mismatch)?;
-            let digest = super::exact_in_settlement_hash(&plan.plan_hash, &settlements)?;
-            (bound, settlements, digest)
+            let binder = match adapter {
+                Adapter::Split => base_v3_split::bind_exact_in,
+                Adapter::Slipstream => base_v3_split::bind_slipstream_exact_in,
+            };
+            let bound = binder(plan, &view.pools, executor, now_ms())?;
+            match (adapter, super::exact_in_settlements(a, &a.route_amounts)?) {
+                (Adapter::Split, Some(settlements)) => {
+                    let digest = super::exact_in_settlement_hash(&plan.plan_hash, &settlements)?;
+                    (bound, settlements, Value::String(digest))
+                }
+                (Adapter::Slipstream, None)
+                    if q.get("routeSettlements").is_none()
+                        && q.get("routeSettlementHash").is_none() =>
+                {
+                    (bound, Value::Null, Value::Null)
+                }
+                _ => return Err(mismatch()),
+            }
         }
         Selection::ExactOut(c) => {
             let plan = &c.plan;
@@ -240,10 +286,14 @@ fn bind(cached: &Selection, executor: &Executor) -> Result<BoundSwap> {
             {
                 return Err(mismatch());
             }
-            let bound = base_v3_split::bind_exact_out(plan, &view.pools, executor, now_ms())?;
+            let binder = match adapter {
+                Adapter::Split => base_v3_split::bind_exact_out,
+                Adapter::Slipstream => base_v3_split::bind_slipstream_exact_out,
+            };
+            let bound = binder(plan, &view.pools, executor, now_ms())?;
             let settlements = exact_out::route_settlements(a)?;
             let digest = exact_out::settlement_hash(&plan.plan_hash, &settlements)?;
-            (bound, settlements, digest)
+            (bound, settlements, Value::String(digest))
         }
     };
     if q["routeSettlements"] != settlements
@@ -270,7 +320,12 @@ fn template(
     bound: &BoundSwap,
     observed: Option<&BaseSplitObservation>,
     mode: Mode<'_>,
+    adapter: Adapter,
 ) -> Result<Value> {
+    let version = match adapter {
+        Adapter::Split => "xone-base-v3-split/1",
+        Adapter::Slipstream => "xone-base-slipstream/1",
+    };
     let authority = if observed.is_some() {
         "FIXED_BLOCK_RPC"
     } else {
@@ -339,7 +394,7 @@ fn template(
         "quoteId":q["quoteId"], "quoteKind":q["kind"], "quoteViewId":q["quoteViewId"],
         "snapshotRef":q["snapshotRef"], "planHash":bound.plan_hash,
         "executionBindingHash":q["executionBindingHash"], "costsHash":q["executionBinding"]["costsHash"],
-        "routeSettlementHash":q["routeSettlementHash"], "executionAdapterVersion":"xone-base-v3-split/1",
+        "routeSettlementHash":q["routeSettlementHash"], "executionAdapterVersion":version,
         "binding":bound, "bindingHash":bound.binding_hash, "transaction":bound.transaction,
         "authority":authority, "deploymentVerified":observed.is_some(), "callerApproval":approval,
         "callerBalance":{"owner":a.owner, "token":a.token, "requiredInput":a.amount, "status":balance,

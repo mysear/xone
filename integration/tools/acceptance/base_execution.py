@@ -11,7 +11,7 @@ from grid_parity import digest, read, require
 from grid_v3 import write_new
 
 
-def http_binding(row, key):
+def http_binding(row, key, *, adapter='xone-base-v3-split/1'):
     q, expected, result = row['response'], row['bound'], row[key]
     fees = key == 'feeBuild'
     simulated = fees or key == 'simulationBuild'
@@ -20,10 +20,12 @@ def http_binding(row, key):
     require(result['buildHash'] == canonical({k: v for k, v in result.items() if k != 'buildHash'})
             and result['binding'] == expected and result['bindingHash'] == expected['binding_hash']
             and result['transaction'] == expected['transaction']
-            and result['executionAdapterVersion'] == 'xone-base-v3-split/1'
+            and result['executionAdapterVersion'] == adapter
             and result['quoteKind'] == q['kind'] and result['costsHash'] == q['executionBinding']['costsHash']
             and all(result[k] == q[k] for k in ('quoteId', 'quoteViewId', 'snapshotRef', 'planHash',
-                                                 'executionBindingHash', 'routeSettlementHash')),
+                                                 'executionBindingHash'))
+            and result['routeSettlementHash'] == (None if adapter == 'xone-base-slipstream/1'
+                                                  and q['kind'] == 'EXACT_IN' else q['routeSettlementHash']),
             'Base HTTP build binding')
     require(result['authority'] == authority and result['deploymentVerified'] is funded
             and result['requiresSignature'] is True

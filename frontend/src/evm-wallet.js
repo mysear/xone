@@ -1,6 +1,6 @@
 import {evmRegistrationPreview,evmRegistrationRequestSigned,evmPreparationMatches,v3BuildMatches,v3ReceiptWire,encodeTransactionTemplate,
   evmPreparationPools,evmPreparedEvidenceMatches,preparedReviewMatches,preparedSignatureRequest,
-  directV2PreparationMatches,directV2ArchivedPreparationMatches,directV2PreparationPool} from './model.js?v=direct-v2-receipt';
+  directV2PreparationMatches,directV2ArchivedPreparationMatches,directV2PreparationPool} from './model.js?v=base-slipstream';
 import {keccak256,v3WireHash} from './keccak.js?v=v3-receipt';
 
 async function request(provider,method,params=[]){
