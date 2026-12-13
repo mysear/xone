@@ -330,6 +330,52 @@ fn canonical(value: &str, max: usize) -> Option<Vec<u8>> {
     hex::decode(body).ok()
 }
 
+/// Authenticate a zero-value SwapRouter call against the selected local VM
+/// transaction. The signed bytes never enter the simulation or its evidence.
+pub fn authenticate_local_v3(
+    tx: &xone_execution_plan::Transaction,
+    context: &crate::evm_fixture::TransactionContext,
+    transaction_hash: &str,
+    signed: &str,
+) -> Result<()> {
+    let mismatch = || err("V3_SIGNED_MISMATCH");
+    let max = max_signed_zero_value_call_bytes(context, tx.data.len().saturating_sub(2) / 2)
+        .map_err(|_| mismatch())?
+        .min(128 * 1024);
+    let wire = canonical(signed, max).ok_or_else(mismatch)?;
+    let hash = canonical(transaction_hash, 32).ok_or_else(mismatch)?;
+    let caller = canonical(&tx.from, 20).ok_or_else(mismatch)?;
+    if hash.len() != 32 || caller.len() != 20 {
+        return Err(mismatch());
+    }
+    let user = authenticate_evm_user(
+        context.chain_id,
+        B256::from_slice(&hash),
+        Address::from_slice(&caller),
+        &wire,
+        max,
+    )
+    .map_err(|_| mismatch())?;
+    let env = user.environment();
+    let tip = context.max_priority_fee_per_gas.as_ref();
+    if tx.chain_key != format!("evm:{}", context.chain_id)
+        || user.transaction_type() != if tip.is_some() { 2 } else { 0 }
+        || env.nonce != Some(context.nonce)
+        || env.gas_limit != context.gas_limit
+        || env.gas_price.to_be_bytes::<32>() != context.gas_price.to_be_bytes()?
+        || env.gas_priority_fee.map(|p| p.to_be_bytes::<32>())
+            != tip.map(|p| p.to_be_bytes()).transpose()?
+        || !env.access_list.is_empty()
+        || !matches!(env.transact_to, TxKind::Call(to) if tx.to == format!("{to:#x}"))
+        || tx.value != xone_domain::Amount::zero()
+        || !env.value.is_zero()
+        || tx.data != format!("0x{}", hex::encode(&env.data))
+    {
+        return Err(mismatch());
+    }
+    Ok(())
+}
+
 /// Authenticate against the exact EIP-1559 signing payload retained by
 /// prepare-evm. Both the template and the payer must come from the cache.
 pub fn authenticate_prepared(

@@ -366,6 +366,49 @@ async function checkComparisonView(q,req,comparison) {
   return {...comparison,frontendMutationsRejected:Object.keys(mutations)};
 }
 
+// Ganache signs with its own disposable accounts. No keys leave the VM, and
+// only the public verification result is retained by the replay.
+async function verifyV3Signature(provider,ready,endpoint,build,otherAccount){
+  const {transaction:t,transactionContext:c,buildHash,quoteId}=build;
+  const tx={from:t.from,to:t.to,data:t.data,value:'0x0',chainId:hex(c.chain_id),
+    nonce:hex(c.nonce),gas:hex(c.gas_limit),gasPrice:hex(c.gas_price)};
+  const sign=async patch=>{
+    const signedTransaction=await provider.send('eth_signTransaction',[{...tx,...patch}]);
+    return {buildHash,signedTransaction,transactionHash:keccak256(signedTransaction)};
+  };
+  const valid=await sign({});
+  const submit=async (checkV3Signed,options,status,label)=>{
+    const response=await fetch(ready.url+endpoint,{method:'POST',redirect:'error',
+      headers:{'content-type':'application/json'},signal:AbortSignal.timeout(65000),
+      body:JSON.stringify({checkV3LocalSimulation:true,checkV3Signed,...options})});
+    const raw=await response.text();
+    assert(!raw.toLowerCase().includes(valid.signedTransaction.slice(2)));
+    if(checkV3Signed) assert(!raw.toLowerCase().includes(checkV3Signed.signedTransaction.slice(2)));
+    assert.equal(response.status,status,label);
+    const result=JSON.parse(raw);
+    if(status!==200)assert(result.error===(status===400?'INVALID_BUILD_REQUEST':'V3_SIGNED_MISMATCH'),label);
+    return result;
+  };
+  const result=await submit(valid,{},200,'V3 signature check');
+  assert.deepEqual(result,{quoteId,buildHash,transactionHash:valid.transactionHash,caller:t.from,
+    signatureVerified:true,submitted:false,ready:false,productionReady:false});
+  const invalid={
+    wrongCaller:await sign({from:otherAccount}),
+    wrongNonce:await sign({nonce:hex(c.nonce+1)}),
+    wrongFee:await sign({gasPrice:hex(BigInt(c.gas_price)+1n)}),
+    changedCall:await sign({data:t.data+'00'}),
+    wrongHash:{...valid,transactionHash:'0x'+'11'.repeat(32)},
+    wrongBuild:{...valid,buildHash:'1'.repeat(64)}
+  };
+  for(const [key,body] of Object.entries(invalid))await submit(body,{},422,key);
+  await submit(valid,{checkV3LocalSimulation:false},400,'without simulation');
+  await submit(valid,{checkBaseFunding:true},400,'conflicting adapter');
+  await submit(null,{},400,'null');
+  assert.equal(await provider.getTransactionCount(t.from),c.nonce);
+  assert((await provider.send('eth_getTransactionByHash',[valid.transactionHash]))===null);
+  return {result,rejected:[...Object.keys(invalid),'withoutSimulation','conflict','null']};
+}
+
 async function verifyBuild(provider,setup,ready,record,sim,winner) {
   const {v3BuildAvailable,v3BuildMatches}=await import('../../../frontend/src/model.js');
   const {hash}=await import('../../../frontend/test/build-fixture.js');
@@ -435,6 +478,9 @@ async function verifyBuild(provider,setup,ready,record,sim,winner) {
   assert.equal(build.transaction.data,calls.length===1?calls[0]:router.interface.encodeFunctionData('multicall',[calls]));
   const view=ready.view;
   assert(v3BuildAvailable(q,view));
+  for(const leg of build.legs)for(const hop of leg.hops)
+    assert.equal(view.pools.find(p=>p.poolId===hop.pool_id).execution.v3SignedCheck,true);
+  const signature=await verifyV3Signature(provider,ready,endpoint,build,recipient);
   assert(await v3BuildMatches(build,q,from,view),'frontend rejected '+prefix);
   assert.equal(await v3BuildMatches(build,q,recipient,view),false);
   const mutations={
@@ -465,7 +511,8 @@ async function verifyBuild(provider,setup,ready,record,sim,winner) {
     samples=>save(prefix+'-receipts.json',samples));
   const returns=build.legs.map(leg=>abi.encode(['uint256'],[exactOut?leg.quoted_input:leg.quoted_output]));
   assert.equal(wallet.output,returns.length===1?returns[0]:abi.encode(['bytes[]'],[returns]));
-  return {prefix,buildHash,conflicts,mutationsRejected:Object.keys(mutations),callerMismatchRejected:true,wallet};
+  assert.equal(signature.result.transactionHash,wallet.success.result.hash);
+  return {prefix,buildHash,conflicts,mutationsRejected:Object.keys(mutations),callerMismatchRejected:true,wallet,signature};
 }
 
 async function replay(provider,setup,scenario,ready,record) {

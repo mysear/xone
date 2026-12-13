@@ -6,7 +6,7 @@ import {readFile,writeFile} from 'node:fs/promises';
 import {createRequire} from 'node:module';
 import {fileURLToPath} from 'node:url';
 import path from 'node:path';
-import {encodeTransactionTemplate,parseQuoteResponse} from '../src/model.js';
+import {encodeTransactionTemplate,parseQuoteResponse,v3ReceiptWire} from '../src/model.js';
 import {hash} from './build-fixture.js';
 import {replayNode} from './v3-witness-rpc.mjs';
 
@@ -120,6 +120,50 @@ async function walletChecks(page,b){
   for(const fault of faults)await run(fault);
   assert.deepEqual(await page.evaluate(()=>window.walletLog.bad),[]);
   return {head:data.head.hash,readOnly:true,rejected:faults};
+}
+
+// Reconstruct the controlled VM's mined transaction in memory. Do not put
+// signed bytes in the replay report, request history or assertion diagnostics.
+async function signatureChecks(page,template,build,probe){
+  const {success}=JSON.parse(await load(build.prefix+'-receipts.json'));
+  const tx=success.records.find(row=>row.method==='eth_getTransactionByHash').result;
+  const wire=v3ReceiptWire(template,tx.v,tx.r,tx.s);
+  const digest=utils.keccak256(wire);
+  assert.equal(digest,build.signature.result.transactionHash);
+  const button='#v3SignedCheck',trust='#v3SignedTrust',input='#v3SignedWire';
+  assert(await page.isVisible('#v3SignedPanel'));
+  assert((await page.textContent('#v3SignedRouter')).includes(origin));
+  const run=async(fault,badReply,count)=>{
+    probe.badReply=badReply;
+    await page.evaluate(({fault,wire})=>{
+      window.walletFault=fault;
+      const input=document.querySelector('#v3SignedWire');
+      input.value=wire;
+      input.dispatchEvent(new Event('input',{bubbles:true}));
+    },{fault,wire});
+    assert(await page.isDisabled(button));
+    await page.check(trust);
+    const calls=await page.evaluate(()=>window.walletLog.calls.length);
+    await page.click(button);
+    await page.waitForFunction(()=>!document.querySelector('#independentButton').disabled &&
+      /签名核验(通过|失败)/.test(document.querySelector('#v3WalletStatus').textContent));
+    const status=await page.textContent('#v3WalletStatus');
+    assert(!status.includes(wire));
+    assert(!(await page.inputValue(input)));
+    assert(!await page.isChecked(trust));
+    assert(await page.isDisabled(button));
+    assert.equal(probe.count,count);
+    assert.equal(probe.invalid,false);
+    const log=await page.evaluate(()=>window.walletLog);
+    assert.deepEqual(log.bad,[]);
+    assert.equal(log.calls.length,calls+1);
+    if(fault||badReply)assert(status.includes('签名核验失败'));
+    else assert(status.includes('签名核验通过')&&status.includes(digest));
+  };
+  await run('allowance',false,0);
+  await run(null,true,1);
+  await run(null,false,2);
+  return {transactionHash:digest,trustRequired:true,preflightRejected:true,wrongHashRejected:true,cleared:true};
 }
 
 async function downloadReceipt(page,template,q){
@@ -329,7 +373,7 @@ try{
     const page=await browser.newPage({acceptDownloads:true,viewport:{width:row.mode==='EXACT_OUT'?390:1360,height:960}});
     page.setDefaultTimeout(10000);
     await page.clock.setFixedTime(new Date(q.validity.expiresAtMs-5000));
-    const unexpected=[],requests=[];
+    const unexpected=[],requests=[],probe={count:0,invalid:false,badReply:false};
     let reply=build,metadata=options,pendingQuote;
     page.on('pageerror',error=>unexpected.push(error.message));
     await page.route('**/*',async route=>{
@@ -348,7 +392,17 @@ try{
           return json(quote);
         }
         if(name==='/v1/quotes/'+q.quoteId+'/build'){
-          requests.push(req.postDataJSON());
+          const body=req.postDataJSON();
+          if(Object.hasOwn(body,'checkV3Signed')){
+            const check=body.checkV3Signed,result=row.build.signature.result;
+            probe.count++;
+            if(Object.keys(body).length!==2 || body.checkV3LocalSimulation!==true ||
+                Object.keys(check).length!==3 || check.buildHash!==buildHash ||
+                check.transactionHash!==result.transactionHash ||
+                utils.keccak256(check.signedTransaction)!==result.transactionHash) probe.invalid=true;
+            return json(JSON.stringify(probe.badReply?{...result,transactionHash:'0x'+'ff'.repeat(32)}:result));
+          }
+          requests.push(body);
           return json(reply);
         }
       }
@@ -378,6 +432,7 @@ try{
     assert.match(status,/V3 本地模拟通过/);
     assert.match(status,/未签名、未广播/);
     const wallet=await walletChecks(page,template);
+    const signature=await signatureChecks(page,template,row.build,probe);
     const receiptFile=await downloadReceipt(page,template,q);
     const downloaded=page.waitForEvent('download');
     await page.click('#downloadButton');
@@ -418,7 +473,7 @@ try{
     const receipt=await restoreReceipt(page,receiptFile,template,row.build);
     assert.equal(requests.length,5);
     assert.deepEqual(unexpected,[]);
-    results.push({prefix,buildHash,downloadMatched:true,invalidated:true,revocationAborted:true,wallet,receipt});
+    results.push({prefix,buildHash,downloadMatched:true,invalidated:true,revocationAborted:true,wallet,receipt,signature});
     await page.close();
   }
   const report={passed:true,intercepted:true,results};

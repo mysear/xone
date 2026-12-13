@@ -11,6 +11,56 @@ fn typed_payload(fields: &[Vec<u8>]) -> String {
 }
 
 #[test]
+fn local_v3_signed_checks_the_complete_transaction_context() {
+    use xone_simulation::{evm_fixture::TransactionContext, op_transaction::authenticate_local_v3};
+
+    let tx = xone_execution_plan::Transaction {
+        chain_key: "evm:10".into(),
+        from: format!("{:#x}", payer()),
+        to: format!("0x{}", "22".repeat(20)),
+        data: format!("0x{}", "fa".repeat(1500)),
+        value: xone_domain::Amount::zero(),
+    };
+    for kind in [0, 2] {
+        let context = TransactionContext {
+            chain_id: 10,
+            nonce: 0,
+            gas_limit: 60_000,
+            gas_price: "3000000000".parse().unwrap(),
+            max_priority_fee_per_gas: (kind == 2).then(|| "2".parse().unwrap()),
+        };
+        let mut f = fields(kind);
+        let offset = if kind == 2 { 2 } else { 0 };
+        f[5 + offset] = encoded(&[0xfa; 1500], false);
+        let verify = |wire: &[u8]| {
+            authenticate_local_v3(
+                &tx,
+                &context,
+                &format!("{:#x}", hash(wire)),
+                &format!("0x{}", hex::encode(wire)),
+            )
+        };
+        verify(&signed(kind, &f)).unwrap();
+        for (index, replacement) in [
+            (usize::from(kind == 2), number(U256::from(1))),
+            (1 + offset, number(U256::from(2))),
+            (2 + offset, number(U256::from(59_999))),
+            (3 + offset, encoded(&[0x23; 20], false)),
+            (4 + offset, number(U256::from(1))),
+            (5 + offset, encoded(&[0xfa; 1499], false)),
+        ] {
+            let mut changed = f.clone();
+            changed[index] = replacement;
+            assert_eq!(verify(&signed(kind, &changed)).unwrap_err().0, "V3_SIGNED_MISMATCH");
+        }
+        if kind == 2 {
+            f[2] = number(U256::from(1));
+            assert!(verify(&signed(kind, &f)).is_err());
+        }
+    }
+}
+
+#[test]
 fn prepared_signature_binds_every_cached_field_and_payer() {
     let payer = format!("{:#x}", payer());
     for chain in [1u64, 56, 137, 42161] {

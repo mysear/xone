@@ -1,6 +1,6 @@
 # Xone 开发进度与完成情况
 
-更新日期为 2026-12-13。设计基线为 [XONE_SYSTEM_DESIGN.md](XONE_SYSTEM_DESIGN.md) v2.3。
+更新日期为 2026-12-14。设计基线为 [XONE_SYSTEM_DESIGN.md](XONE_SYSTEM_DESIGN.md) v2.3。
 
 本文件只记录项目进度、已完成范围、剩余功能及验证结果。后续进度只更新本文件；测试原始数据、JSON报告和校验规则由集成工具维护，不再嵌入进度文档。标为「本地输出」的路径由相应复验命令生成。
 
@@ -2467,6 +2467,13 @@ V3 外部核账可显式增加第二个只读节点。双方各自核算交易�
 
 - [单池](integration/artifacts/local/execution-round77.CNWr7Q/f77single/replay/v3-witness.json) 和 [双池](integration/artifacts/local/execution-round77.CNWr7Q/f77split/replay/v3-witness.json) 共 8 组，覆盖标签落后、收录变化、回执消失和待确认。112 次异常均拒绝。独立验收发现同哈希复读时状态根不一致曾漏检，已修复并通过单次篡改状态根与时间戳的复验。浏览器 8 组和前端 158 项单测通过。
 - 使用本地交易回放与模拟标签。检查采样高度和相邻父哈希，不验证跨高度完整祖先链、节点上游独立性或共识最终性。公共节点及现场验收仍待补齐。
+
+### 真实兑换第七十八轮（2026-12-14）
+
+标准 V3 模板新增管理员外部签名核验。用户每次确认信任 Router 并授权后，页面清空输入、重新执行钱包节点只读复核，计算交易哈希并发送核签请求。服务端重建有效模板，核对原摘要、签名人、链、nonce、费用及完整调用，不回显原文或广播交易。未配置令牌和租户的本地 Router 沿用管理员权限，不宜公开部署。
+
+- [单池](integration/artifacts/local/execution-round78.BmUeV9/f78single/replay/report.json) 与 [拆单](integration/artifacts/local/execution-round78.BmUeV9/f78split/replay/report.json) 共 8 笔，独立恢复付款人并核对后续隔离成交哈希，拒绝 72 次错误签名、字段不匹配及参数冲突。浏览器复验一次性授权、钱包预检拒绝、错误哈希和原文清空。Rust API 与交易认证 245 项通过、10 项忽略，前端 158 项通过。
+- 仅使用 Ganache 测试账户，传统交易端到端回放，EIP-1559 另有 Rust 签名向量。未接触真实钱包或向公共网络广播。
 
 ### 第八十轮交付效率复盘（2026-12-09）
 

@@ -53,6 +53,14 @@
           <p class="details">外部提交前请下载核账包，并单独保存下载时显示的文件 SHA-256 摘要。文件含交易地址和报价，请妥善保管。</p>
           <button type="button" class="secondary" id="v3SaveReceipt">下载 V3 核账包</button>
           <p id="v3ReceiptDigest" class="details" role="status"></p>
+          <fieldset id="v3SignedPanel" hidden>
+            <legend>可选 · 核验外部钱包签名</legend>
+            <p class="details">Router <span id="v3SignedRouter"></span></p>
+            <p class="details">任何收到签名原文的人都可能广播这笔交易。请先确认下方交易限额和上方 Router 地址。点击后先向钱包节点复核模板，再向该 Router 发送可广播的原文。此页面不签名、不广播。</p>
+            <label>已签名交易原文（0x 开头）<input id="v3SignedWire" type="password" autocomplete="off" spellcheck="false" maxlength="262146" /></label>
+            <label class="auto-refresh v3-template"><input id="v3SignedTrust" type="checkbox" autocomplete="off" /> 我信任上方 Router，授权本次发送原文核签</label>
+            <button type="button" class="secondary" id="v3SignedCheck" disabled>复核模板并核验签名</button>
+          </fieldset>
         </div>
         <div id="pancakeProofOption" hidden>
           <label>BSC 模拟状态
@@ -249,6 +257,6 @@
       <div id="poolTable" class="pool-table"></div>
     </section>
   </main>
-  <script src="src/app.js?v=v3-witness" type="module"></script>
+  <script src="src/app.js?v=v3-signature" type="module"></script>
 </body>
 </html>

@@ -187,6 +187,18 @@ async fn cached_plans_and_estimates_cannot_bypass_chain_source_mode_or_verificat
             true
         );
         let id = q["quoteId"].as_str().unwrap();
+        // A caller entitled to the quote still cannot submit a signed wire.
+        denied(
+            &api,
+            "b",
+            &format!("/v1/quotes/{id}/build"),
+            json!({
+                "checkV3LocalSimulation":true,
+                "checkV3Signed":{"buildHash":"a".repeat(64),
+                    "transactionHash":format!("0x{}", "b".repeat(64)), "signedTransaction":"0x02"}
+            }),
+        )
+        .await;
         for tenant in ["chain", "source", "verified", "rfq", "in-only"] {
             if tenant == "in-only" && !out {
                 ok(&api, tenant, path, legacy.clone()).await;

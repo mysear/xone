@@ -65,6 +65,9 @@ function resetPreparation(message='') {
   $('independentButton').disabled=true;
   $('independentButton').textContent='独立本地模拟';
   $('v3WalletReview').hidden=true;
+  clearV3Signed();
+  $('v3SignedPanel').hidden=true;
+  $('v3SignedRouter').textContent='';
   $('v3ReceiptDigest').textContent='';
   $('v3WalletStatus').textContent='';
   $('pancakeProofOption').hidden=true;
@@ -280,7 +283,7 @@ function schedule() {
 function v3Capabilities(metadata) {
   return encodeTransactionTemplate((metadata?.pools??[])
     .filter(pool=>pool.available && pool.execution?.v3LocalBuild)
-    .map(pool=>[pool.poolId,pool.transactionBuildEndpoint,pool.quoteModes,pool.estimateOnlyQuoteModes,pool.execution.v3LocalBuild]));
+    .map(pool=>[pool.poolId,pool.transactionBuildEndpoint,pool.quoteModes,pool.estimateOnlyQuoteModes,pool.execution.v3LocalBuild,pool.execution.v3SignedCheck]));
 }
 async function loadOptions(silent=false) {
   if (connectionRevision.key!==connectionKey()) return;
@@ -592,6 +595,12 @@ async function prepareTrade(reviewFees=false){
       $('downloadButton').disabled=false;
       if (localV3) {
         $('v3WalletReview').hidden=false;
+        const router=v3SignedRouter(template);
+        if(router){
+          $('v3SignedRouter').textContent=router;
+          $('v3SignedPanel').hidden=false;
+          $('v3SignedPanel').disabled=false;
+        }
         $('independentButton').textContent='发送交易到钱包节点只读复核';
         $('independentButton').disabled=false;
         const {transaction,approvalForMaximumInput,routeLimits,fees,costs}=template;
@@ -957,24 +966,60 @@ $('pancakeSourceMode').addEventListener('change',()=>{
   $('independentButton').disabled=false;
   $('preparation').textContent='模拟模式已变化，请重新运行独立本地模拟。';
 });
-// A wallet read is optional. It never grants signing rights or changes the
-// local template, including when the provider rejects the pinned call.
-async function reviewV3Template(q,template){
+function v3SignedRouter(template){
+  if(!window.isSecureContext || connectionRevision.key!==connectionKey()) return null;
+  const pools=new Set(chain().pools.filter(p=>p.execution?.v3SignedCheck===true).map(p=>p.poolId));
+  return template.legs.every(leg=>leg.hops.every(hop=>pools.has(hop.pool_id)))?registrationRouter():null;
+}
+function clearV3Signed(){
+  $('v3SignedWire').value='';
+  $('v3SignedTrust').checked=false;
+  $('v3SignedCheck').disabled=true;
+}
+$('v3SignedWire').addEventListener('input',()=>{
+  $('v3SignedTrust').checked=false;
+  $('v3SignedCheck').disabled=true;
+});
+$('v3SignedTrust').addEventListener('change',()=>{
+  $('v3SignedCheck').disabled=!$('v3SignedTrust').checked || !$('v3SignedWire').value;
+});
+$('v3SignedCheck').addEventListener('click',()=>{
+  if(!$('v3SignedPanel').hidden && !$('v3SignedPanel').disabled && $('v3SignedTrust').checked &&
+    state.quote && state.transactionTemplate) reviewV3Template(state.quote,state.transactionTemplate,true);
+});
+for(const input of [apiBase,$('apiToken')]) input.addEventListener('input',()=>{
+  if(!$('v3SignedPanel').hidden) invalidateExecution('Router 连接信息已变化，请重新获取交易报价');
+});
+window.addEventListener('pagehide',()=>{
+  if(!$('v3SignedPanel').hidden) invalidateExecution('请重新获取交易报价');
+});
+
+// Each external signature check starts a new pinned read. A previous read
+// never authorizes sending bytes to the Router.
+async function reviewV3Template(q,template,signed=false){
   const button=$('independentButton'),status=$('v3WalletStatus');
   if(button.disabled || $('v3WalletReview').hidden) return;
   if(templateExpired(q)) return invalidateExecution('交易模板已过期，请重新检查');
+  let wire=signed?$('v3SignedWire').value.toLowerCase():'';
+  const router=$('v3SignedRouter').textContent,connection=connectionRevision;
+  clearV3Signed();
+  $('v3SignedPanel').disabled=true;
   const controller=new AbortController();
   state.independentAbort?.abort();
   state.independentAbort=controller;
   const current=()=>!controller.signal.aborted && state.quote===q && state.transactionTemplate===template;
-  let provider,changed=false;
-  const onChange=()=>{changed=true;};
-  const checkCurrent=()=>current() && !changed && window.ethereum===provider && !templateExpired(q) &&
+  let provider;
+  const walletChange=new AbortController();
+  const onChange=()=>walletChange.abort();
+  const checkCurrent=()=>current() && !walletChange.signal.aborted && window.ethereum===provider && !templateExpired(q) &&
     templateValidator(q)===v3BuildMatches && q.quoteViewId===chain()?.viewId &&
+    (!signed || (router && connection===connectionRevision && router===v3SignedRouter(template))) &&
     template.transaction.from===$('caller').value.trim().toLowerCase();
   button.disabled=true;
   status.textContent='正在向钱包节点只读复核交易…';
   try{
+    if(signed && (coolingDown() || !router || router!==v3SignedRouter(template) ||
+        wire.length>262146 || !/^0x(?:[a-f0-9]{2})+$/.test(wire))) throw new Error();
     provider=window.ethereum;
     if(!window.isSecureContext || typeof provider?.request!=='function'){
       status.textContent='未检测到钱包节点，请在安全连接下使用浏览器钱包。';
@@ -989,10 +1034,33 @@ async function reviewV3Template(q,template){
     const block=await verifyV3WalletTemplate(provider,template,q,chain(),checkCurrent);
     if(!checkCurrent()) throw new Error('交易条件已变化');
     validateQuoteView(q);
+    if(signed){
+      const {v3WireHash}=await import('./keccak.js?v=v3-receipt');
+      const transactionHash=v3WireHash(wire),buildHash=template.buildHash;
+      if(!checkCurrent() || coolingDown()) throw new Error();
+      status.textContent='正在向已确认的 Router 发送签名原文核验…';
+      const signal=AbortSignal.any([controller.signal,walletChange.signal,AbortSignal.timeout(10000)]);
+      const pending=request(`/v1/quotes/${encodeURIComponent(q.quoteId)}/build`,{
+        method:'POST',signal,isCurrent:checkCurrent,cache:'no-store',credentials:'omit',
+        referrerPolicy:'no-referrer',quoteChainKey:q.chainKey,
+        body:JSON.stringify({checkV3LocalSimulation:true,checkV3Signed:{buildHash,transactionHash,signedTransaction:wire}})
+      });
+      wire='';
+      const reply=await pending;
+      const expected={quoteId:q.quoteId,buildHash,transactionHash,caller:template.transaction.from,
+        signatureVerified:true,submitted:false,ready:false,productionReady:false};
+      if(!checkCurrent() || !reply || Object.keys(reply).length!==Object.keys(expected).length ||
+          !Object.entries(expected).every(([key,value])=>reply[key]===value)) throw new Error();
+      validateQuoteView(q);
+      status.textContent=`签名核验通过 · 交易哈希 ${transactionHash} · 钱包复核区块 ${block.number} · 未广播，完整链费仍需核实。`;
+      return;
+    }
     status.textContent=`钱包节点只读复核通过 · 区块 ${block.number} · ${block.hash} · 仅适用于该区块，未签名、未广播，完整链费仍需核实。`;
   }catch{
-    if(current()) status.textContent='钱包节点只读复核失败，请检查网络、节点支持、交易限额和资金条件。下载文件仅为本地模板。';
+    if(current()) status.textContent=signed?'签名核验失败，请检查交易内容、网络和权限。发送后即使核验失败，Router 也可能已收到原文。':
+      '钱包节点只读复核失败，请检查网络、节点支持、交易限额和资金条件。下载文件仅为本地模板。';
   }finally{
+    wire='';
     if(provider?.on && provider.removeListener){
       for(const event of walletEvents){
         try{provider.removeListener(event,onChange);}
@@ -1001,7 +1069,10 @@ async function reviewV3Template(q,template){
     }
     if(current()){
       if(templateExpired(q)) invalidateExecution('交易模板已过期，请重新检查');
-      else button.disabled=false;
+      else{
+        button.disabled=false;
+        $('v3SignedPanel').disabled=false;
+      }
     }
   }
 }

@@ -2188,6 +2188,7 @@ fn failure(e: xone_domain::Error) -> HttpError {
         | "NATIVE_VALUATION_REVISION_ROLLBACK_OR_CONFLICT"
         | "PREPARATION_PROGRAM_CHANGED" => StatusCode::CONFLICT,
         "BASE_V3_SPLIT_SIGNED_MISMATCH"
+        | "V3_SIGNED_MISMATCH"
         | "LFJ_SINGLE_SIGNED_MISMATCH"
         | "LFJ_V3_SIGNED_MISMATCH"
         | "LFJ_FEE_LIMIT"
@@ -2474,6 +2475,12 @@ fn shared_dag_evidence(
 struct BuildRequest {
     #[serde(default, rename = "checkV3LocalSimulation")]
     check_v3_local_simulation: bool,
+    #[serde(
+        default,
+        rename = "checkV3Signed",
+        deserialize_with = "evm_request::optional_object"
+    )]
+    check_v3_signed: Option<evm_request::V3SignedRequest>,
     #[serde(default, rename = "checkLfjFunding")]
     check_lfj_funding: bool,
     #[serde(default, rename = "checkLfjSimulation")]
@@ -2530,10 +2537,14 @@ async fn build_transaction(
     let admission = api.admit(&headers, Bucket::Simulation)?;
     let mut request: BuildRequest =
         read_execution_request(&api, request, deadline, "INVALID_BUILD_REQUEST").await?;
-    if (request.check_base_signed.is_some() || request.check_lfj_signed.is_some())
+    if (request.check_base_signed.is_some() || request.check_lfj_signed.is_some()
+        || request.check_v3_signed.is_some())
         && !admission.is_admin()
     {
         return Err(failure(err("TENANT_POLICY_DENIED")));
+    }
+    if request.check_v3_signed.is_some() && !request.check_v3_local_simulation {
+        return Err(failure(err("INVALID_BUILD_REQUEST")));
     }
     admission.check_cached(&api, &id)?;
     if !valid_shared_candidate_request([
@@ -2706,6 +2717,15 @@ async fn build_transaction(
         }
         router_build::finish(&current, &mut response, Some(&evidence), explicit_candidate)
             .map_err(failure)?;
+        if let Some(signed) = request.check_v3_signed {
+            let bound = local_v3.as_ref().ok_or_else(|| failure(err("INVALID_BUILD_REQUEST")))?;
+            let verified = signed.verify(&bound.transaction, &response).map_err(failure)?;
+            if Instant::now() >= deadline {
+                return Err(failure(err("BUDGET_EXHAUSTED")));
+            }
+            router_build::check_fresh(&current).map_err(failure)?;
+            return Ok(Json(verified));
+        }
         return Ok(Json(response));
     }
     if op_shared.is_none() {
@@ -3746,6 +3766,9 @@ async fn quote_options(
                     }) {
                         entry["execution"]["v3LocalBuild"] = router_build::describe_v3(pool, executor)
                             .map_err(failure)?;
+                        if admission.is_admin() {
+                            entry["execution"]["v3SignedCheck"] = true.into();
+                        }
                         entry["transactionBuildEndpoint"] = "/v1/quotes/{id}/build".into();
                     }
                     if evm_backend.is_some_and(|backend| {

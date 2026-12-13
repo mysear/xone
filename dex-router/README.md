@@ -420,6 +420,12 @@ node integration/tools/acceptance/arbitrum_v3.cjs "$out/replay" dex-router/targe
 
 核对返回的 `transaction`、`transactionContext`、`routeLimits` 和 `approvalForMaximumInput`。ExactOut 的实际扣款与最高许可扣款可能不同。本地执行使用所配状态和费用模型，未复查最新区块。模板保持 `ready: false`，不签名、不广播。
 
+管理员可在报价有效期内核对外部钱包已签名的交易。仅当选中池的 `execution.v3SignedCheck` 为真时，向同一个构建端点同时提交 `checkV3LocalSimulation: true` 和 `checkV3Signed` 对象。对象包含原模板的 `buildHash`、已签字节的 Keccak-256 哈希 `transactionHash` 和十六进制原文 `signedTransaction`。原文可用于广播，请仅向受信任的 Router 提交，关闭代理和应用的请求体日志。不要在命令行或工单里粘贴原文。
+
+服务端按报价重新构建模板，校验交易类型、链、签名人、nonce、Gas、收款合约、金额与完整 calldata。支持 EIP-155 保护的传统交易和空访问列表的 EIP-1559 交易，签名字节不超过 128 KiB，同时受 API 请求体限制。核签成功时返回报价 ID、模板摘要、交易哈希、付款人和核验标志。该接口不会广播交易或提升生产准入。核签不代表余额、授权或行情在提交时仍然有效。
+
+注意 Router 的本地配置在令牌与租户均为空时将请求视为管理员。请在对外提供服务前配置访问控制，勿将无鉴权的测试配置用于公开服务。
+
 沿用上节的构建及依赖。在仓库根目录运行以下命令，复验单池和双池拆单的两个方向。浏览器检查需要 Playwright 和 Chrome。
 
 ```bash

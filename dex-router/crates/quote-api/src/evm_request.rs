@@ -5,6 +5,41 @@ use xone_execution_preparation::evm_rpc::BaseSplitFees;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct V3SignedRequest {
+    build_hash: String,
+    transaction_hash: String,
+    signed_transaction: String,
+}
+
+impl V3SignedRequest {
+    // Only the result goes back to the caller. The freshly simulated template
+    // (including its fee evidence) must match the original unsigned build.
+    pub(super) fn verify(
+        self,
+        tx: &xone_execution_plan::Transaction,
+        build: &Value,
+    ) -> Result<Value> {
+        if build["buildHash"] != self.build_hash {
+            return Err(err("V3_SIGNED_MISMATCH"));
+        }
+        let context = serde_json::from_value(build["transactionContext"].clone())
+            .map_err(|_| err("V3_SIGNED_MISMATCH"))?;
+        xone_simulation::op_transaction::authenticate_local_v3(
+            tx,
+            &context,
+            &self.transaction_hash,
+            &self.signed_transaction,
+        )?;
+        Ok(serde_json::json!({
+            "quoteId":build["quoteId"], "buildHash":self.build_hash,
+            "transactionHash":self.transaction_hash, "caller":tx.from,
+            "signatureVerified":true, "submitted":false, "ready":false, "productionReady":false
+        }))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct SignedRequest {
     #[serde(deserialize_with = "object")]
     pub(super) fees: BaseSplitFees,

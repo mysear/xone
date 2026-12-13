@@ -303,8 +303,12 @@ pub(super) fn finish(
         build["executionScope"] = "EXPLICIT_SHARED_CANDIDATE".into();
     }
     build["buildHash"] = hash(build)?.into();
+    check_fresh(cached)
+}
+
+pub(super) fn check_fresh(cached: &Selection) -> Result<()> {
     let now = now_ms();
-    if cached.expires() <= now || context.deadline_ms / 1000 <= now / 1000 {
+    if cached.expires() <= now || cached.context().deadline_ms / 1000 <= now / 1000 {
         return Err(err("QUOTE_EXPIRED"));
     }
     Ok(())
