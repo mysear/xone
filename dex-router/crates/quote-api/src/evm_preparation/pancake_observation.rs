@@ -4,13 +4,17 @@ use super::{pancake_rpc::Rpc, post, Api, Pool, StatusCode};
 use serde_json::{json, Value};
 use xone_execution_plan::pancake_v3::{GENESIS, ROUTER};
 
+#[path = "pancake_balances.rs"]
+mod balances;
+
 const URI: &str = "/v1/transactions/pancake-v3/receipt";
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Observation {
     hash: Value,
     wire: Value,
     branch: Value,
+    swap: Value,
     previous: Value,
     blocks: usize,
     receipts: usize,
@@ -95,6 +99,9 @@ impl Observation {
                 self.branch["receipt"].clone()
             }
             "eth_getRawTransactionByHash" if by_hash => self.wire.clone(),
+            "eth_getBalance" | "eth_getTransactionCount" | "eth_call" | "debug_traceCall" => {
+                self.read_balances(method, params)
+            }
             "eth_getCode" => {
                 assert_eq!(
                     params[1],
@@ -150,6 +157,7 @@ fn expected(pool: &Pool, case: &Value, row: &Value, status: &str) -> Value {
 
 pub(super) async fn check(api: &Api, rpc: &Rpc, pool: &Pool, report: &Value, cases: &[Value]) {
     let mut export = Vec::new();
+    let mut checked = Vec::new();
     let mut rejected = 0;
     for (index, (case, row)) in cases
         .iter()
@@ -178,10 +186,14 @@ pub(super) async fn check(api: &Api, rpc: &Rpc, pool: &Pool, report: &Value, cas
                     observation.branch["transaction"][key] = Value::Null;
                 }
             }
+            let expected = expected(pool, case, row, status);
+            if let Some(response) = balances::check(api, rpc, observation.clone(), &expected).await
+            {
+                checked.push(response);
+            }
             rpc.observe(Some(observation));
             let (http, body) = post(api, URI, &payload, true).await;
             assert_eq!(http, StatusCode::OK, "{status} {:?}", body["error"]);
-            let expected = expected(pool, case, row, status);
             assert!(
                 body == expected,
                 "{status} receipt fields do not match the VM"
@@ -296,12 +308,20 @@ pub(super) async fn check(api: &Api, rpc: &Rpc, pool: &Pool, report: &Value, cas
         rpc.observe(None);
     }
     assert_eq!(export.len(), 16);
+    assert_eq!(checked.len(), 8);
     if let Some(dir) = std::env::var_os("XONE_PANCAKE_PREP_DIR") {
-        let file =
-            std::fs::File::create_new(std::path::PathBuf::from(dir).join("pancake-receipts.json"))
-                .unwrap();
-        serde_json::to_writer(file, &export).unwrap();
+        for (name, rows) in [
+            ("pancake-receipts.json", &export),
+            ("pancake-balances.json", &checked),
+        ] {
+            let file = std::fs::File::create_new(std::path::Path::new(&dir).join(name)).unwrap();
+            serde_json::to_writer(file, rows).unwrap();
+        }
     }
+    eprintln!(
+        "Pancake checked {} VM balance pairs with transaction boundary and mutation controls",
+        checked.len()
+    );
     eprintln!(
         "Pancake receipt API matched {} observations plus 12 derived controls and rejected {rejected} invalid responses",
         export.len()

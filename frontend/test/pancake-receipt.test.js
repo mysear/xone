@@ -18,13 +18,71 @@ const success={
 };
 test('Pancake hash, observed and pending states do not imply settlement',async()=>{
   assert.deepEqual(pancakeReceiptRequest(hash),{transactionHash:hash});
+  assert.deepEqual(pancakeReceiptRequest(hash,false),{transactionHash:hash});
+  assert.deepEqual(pancakeReceiptRequest(hash,true),{transactionHash:hash,checkBalances:true});
+  assert.throws(()=>pancakeReceiptRequest(hash,'true'));
   for (const invalid of ['0x'+'0'.repeat(64),'0x'+'A'.repeat(64),hash+'0','',null])
     assert.throws(()=>pancakeReceiptRequest(invalid));
   for (const status of ['PENDING','NOT_OBSERVED']){
     const row={...success,status,swap:status==='PENDING'?success.swap:null,receipt:null};
     assert.doesNotMatch(await pancakeReceiptText(row,hash),/网络费|按事件核对/);
+    assert.match(await pancakeReceiptText(row,hash,null,true),/暂无法核对余额/);
+    await assert.rejects(pancakeReceiptText({...row,balances:null},hash,null,true));
     await assert.rejects(pancakeReceiptText({...row,receipt:success.receipt},hash));
   }
+});
+
+const before={nonce:'1',native:'10000000000000000',sell:'11200',buy:'3',allowance:'11000',
+  poolSell:'90000',poolBuy:'10000',routerSell:'2',routerBuy:'3'};
+const charged={...before,nonce:'2',native:String(BigInt(before.native)-BigInt(success.receipt.networkFee))};
+const settled={...success,balances:{transactionIndex:'0',afterPoint:'NEXT_TRANSACTION',before,
+  after:{...charged,sell:'1200',buy:'9972',allowance:'1000',poolSell:'100000',poolBuy:'31'},
+  allowanceBehavior:'DECREMENTED'}};
+const rolledBack={...success,status:'REVERTED',receipt:{...success.receipt,spent:'0',received:'0'},
+  balances:{transactionIndex:'1',afterPoint:'BLOCK_END',before,after:charged,allowanceBehavior:'REVERTED_UNCHANGED'}};
+const checked=row=>pancakeReceiptText(row,hash,success.swap,true);
+
+test('Pancake requires the exact requested evidence and checks transaction boundaries',async()=>{
+  await assert.rejects(pancakeReceiptText(settled,hash));
+  await assert.rejects(checked(success));
+  await assert.rejects(checked({...rolledBack,balances:null}));
+  assert.match(await checked(settled),/授权按实付扣减[\s\S]*下一笔交易前[\s\S]*11200 → 1200/);
+  assert.match(await checked(rolledBack),/兑换回滚，授权不变[\s\S]*区块末[\s\S]*nonce 1 → 2/);
+  for(const change of [{transactionIndex:'01'},{transactionIndex:String(1n<<64n)},{transactionIndex:0},
+    {afterPoint:'LATEST'},{verified:true},{before:{...before,unknown:'0'}},{allowanceBehavior:'REVERTED_UNCHANGED'}])
+    await assert.rejects(checked({...settled,balances:{...settled.balances,...change}}));
+  for(const row of [settled,rolledBack]){
+    for(const side of ['before','after']) for(const key of Object.keys(before)){
+      const copy=structuredClone(row);
+      const snapshot=copy.balances[side];
+      snapshot[key]=String(BigInt(snapshot[key])+1n);
+      await assert.rejects(checked(copy),/核对失败/);
+    }
+    for(const value of [0,null,'00','-1',String(1n<<256n)]){
+      const copy=structuredClone(row);
+      copy.balances.before.routerBuy=copy.balances.after.routerBuy=value;
+      await assert.rejects(checked(copy),/核对失败/);
+    }
+    const wrongNonce=structuredClone(row);
+    wrongNonce.balances.before.nonce='2';
+    wrongNonce.balances.after.nonce='3';
+    await assert.rejects(checked(wrongNonce));
+  }
+});
+
+test('Pancake allows unchanged successful authorization only for maximum allowance',async()=>{
+  const row=structuredClone(settled);
+  const {before,after}=row.balances;
+  row.balances.allowanceBehavior='UNLIMITED_UNCHANGED';
+  after.allowance=before.allowance;
+  await assert.rejects(checked(row));
+  before.allowance=after.allowance=String((1n<<256n)-1n);
+  assert.match(await checked(row),/无限授权不变/);
+  row.balances.allowanceBehavior='DECREMENTED';
+  await assert.rejects(checked(row));
+  const revert=structuredClone(rolledBack);
+  revert.balances.allowanceBehavior='DECREMENTED';
+  await assert.rejects(checked(revert));
 });
 for(const kind of ['in','out']) test('Pancake signed '+kind+' compares against local reviewed limits',async()=>{
   const {quote,chain,binding}=JSON.parse(await readFile(new URL('./evm-preparation/pancake-exact-'+kind+'.json',import.meta.url)));

@@ -1,5 +1,5 @@
 import {createWalletRegistry,connectWallet,signPreparedTransaction} from './wallet.js';
-import {pancakeReceiptRequest, pancakeReceiptText, pancakeVerifiedTerms, evmRegistrationRecord, observationMatches, evmRegistrationFees, evmRegistrationRequest, evmRegistrationPreview, evmRegistrationRequestSigned, evmRegistrationResult, evmTrackedPageMatches, evmReceiptText, evmReceiptStates, receiptStates as states, trackedPageMatches, trackedReceiptMatches, executionBindingMatches, executionBindingRows, headPolicy, encodeQuoteRequest, parseQuoteResponse, quoteFreshnessMatches, quoteFreshnessRows, quoteRequest, quoteStateMessage, quoteBudgetText, retryAfterSeconds, quoteVerificationMatches, quoteFeesMatch, quoteFeeRows, sharedSingleRouteRows, orderedSingleRouteRows, solanaSingleRouteRows, quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, tridentBuildAvailable, tridentBuildMatches, singleBuildAvailable, singleBuildMatches, encodeTransactionTemplate, estimateCandidatePools, poolQuoteModes, poolCombinationText, poolSnapshotPath, poolSnapshotMatches, snapshotView, snapshotHistoryGaps, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, solanaPreparationMatches, solanaPriorityText, solanaAtomicPreparationAvailable, solanaAtomicPreparationMatches, solanaAtomicSimulationAvailable, preparedSignatureRequest, preparedSignatureMatches, evmPreparationPools, evmPreparationMatches, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=pancake-receipt';
+import {pancakeReceiptRequest, pancakeReceiptText, pancakeVerifiedTerms, evmRegistrationRecord, observationMatches, evmRegistrationFees, evmRegistrationRequest, evmRegistrationPreview, evmRegistrationRequestSigned, evmRegistrationResult, evmTrackedPageMatches, evmReceiptText, evmReceiptStates, receiptStates as states, trackedPageMatches, trackedReceiptMatches, executionBindingMatches, executionBindingRows, headPolicy, encodeQuoteRequest, parseQuoteResponse, quoteFreshnessMatches, quoteFreshnessRows, quoteRequest, quoteStateMessage, quoteBudgetText, retryAfterSeconds, quoteVerificationMatches, quoteFeesMatch, quoteFeeRows, sharedSingleRouteRows, orderedSingleRouteRows, solanaSingleRouteRows, quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, tridentBuildAvailable, tridentBuildMatches, singleBuildAvailable, singleBuildMatches, encodeTransactionTemplate, estimateCandidatePools, poolQuoteModes, poolCombinationText, poolSnapshotPath, poolSnapshotMatches, snapshotView, snapshotHistoryGaps, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, solanaPreparationMatches, solanaPriorityText, solanaAtomicPreparationAvailable, solanaAtomicPreparationMatches, solanaAtomicSimulationAvailable, preparedSignatureRequest, preparedSignatureMatches, evmPreparationPools, evmPreparationMatches, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=pancake-balances';
 const $ = id => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 const state = {metadata:{chains:[]}, optionsSeq:0, quoteSeq:0, prepareSeq:0, estimating:false, estimate:null, quote:null, preparation:null, transactionTemplate:null, independent:null, independentAbort:null, timer:null, debounce:null, optionsAbort:null, quoteAbort:null, prepareAbort:null};
@@ -1175,6 +1175,7 @@ $('walletSubmit').addEventListener('click',async()=>{
 // observations separate from both the current quote and the Solana wallet.
 let pancakeVerified=null,pancakePending=null;
 const pancakeHash=$('pancakeHash'),pancakeResult=$('pancakeResult'),pancakeLookup=$('pancakeLookup');
+const pancakeBalances=$('pancakeBalances');
 function cancelPancakeLookup(){
   pancakePending?.abort();
   pancakePending=null;
@@ -1185,25 +1186,27 @@ function clearPancakeReceipt(){
   cancelPancakeLookup();
   pancakeVerified=null;
   pancakeHash.value='';
+  pancakeBalances.checked=false;
   $('pancakeUseVerified').hidden=true;
 }
 for(const id of ['apiBase','apiToken']) $(id).addEventListener('input',clearPancakeReceipt);
 window.addEventListener('pagehide',clearPancakeReceipt);
 pancakeHash.addEventListener('input',cancelPancakeLookup);
+pancakeBalances.addEventListener('change',cancelPancakeLookup);
 $('pancakeUseVerified').addEventListener('click',()=>{
   if(!pancakeVerified) return;
   cancelPancakeLookup();
   pancakeHash.value=pancakeVerified.hash;
 });
 pancakeLookup.addEventListener('click',async()=>{
-  const connection=connectionRevision,hash=pancakeHash.value;
+  const connection=connectionRevision,hash=pancakeHash.value,checkBalances=pancakeBalances.checked;
   if(pancakePending || connection.key!==connectionKey()) return;
   let body;
-  try{body=pancakeReceiptRequest(hash);}
+  try{body=pancakeReceiptRequest(hash,checkBalances);}
   catch(error){pancakeResult.textContent=error.message;return;}
   const controller=new AbortController();
   const current=()=>pancakePending===controller && connection===connectionRevision &&
-    connection.key===connectionKey() && pancakeHash.value===hash;
+    connection.key===connectionKey() && pancakeHash.value===hash && pancakeBalances.checked===checkBalances;
   pancakePending=controller;
   pancakeLookup.disabled=true;
   pancakeResult.textContent='正在查询 BSC 节点…';
@@ -1212,7 +1215,7 @@ pancakeLookup.addEventListener('click',async()=>{
       method:'POST',body:JSON.stringify(body),signal:controller.signal,isCurrent:current
     });
     if(!current()) return;
-    const text=await pancakeReceiptText(result,hash,pancakeVerified?.hash===hash?pancakeVerified.terms:null);
+    const text=await pancakeReceiptText(result,hash,pancakeVerified?.hash===hash?pancakeVerified.terms:null,checkBalances);
     if(current()) pancakeResult.textContent=text;
   }catch{
     if(current()) pancakeResult.textContent='回执查询或核对失败，请检查管理权限、交易哈希和节点状态。';

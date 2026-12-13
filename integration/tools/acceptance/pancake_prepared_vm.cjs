@@ -251,7 +251,13 @@ async function run({pool, timestamp, cases}) {
           code[addr] = await rpc('eth_getCode', addr, block.number);
           assert.equal(code[addr], expectedCode);
         }
-        results.at(-1)[success ? 'mined' : 'reverted'] = {transaction, receipt, block, code};
+        // Only expose settlement fields. The router cache is an internal VM invariant.
+        const snapshot = state => Object.fromEntries(
+          ['nonce','native','sell','buy','allowance','poolSell','poolBuy','routerSell','routerBuy']
+            .map(key => [key, String(state[key])]));
+        results.at(-1)[success ? 'mined' : 'reverted'] = {
+          transaction, receipt, block, code, before:snapshot(before), after:snapshot(after)
+        };
         await rpc('miner_start');
         assert(await rpc('evm_revert', checkpoint));
       }

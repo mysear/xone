@@ -1864,9 +1864,10 @@ export const evmReceiptStates=Object.freeze({
 const evmHash=value=>typeof value==='string' && value.startsWith('0x') &&
   digestHex(value.slice(2)) && BigInt(value)!==0n;
 
-export function pancakeReceiptRequest(transactionHash){
+export function pancakeReceiptRequest(transactionHash,checkBalances=false){
   if (!evmHash(transactionHash)) throw new Error('请填写有效的小写交易哈希');
-  return {transactionHash};
+  if (typeof checkBalances!=='boolean') throw new Error('余额核对选项无效');
+  return checkBalances?{transactionHash,checkBalances}:{transactionHash};
 }
 
 // Keep only public terms for a later comparison, even after quote expiry.
@@ -1881,7 +1882,7 @@ export function pancakeVerifiedTerms(quote,prepared,chain){
     maxPriorityFeePerGas:String(BigInt(tx.maxPriorityFeePerGas))};
 }
 
-export async function pancakeReceiptText(result,hash,expected){
+export async function pancakeReceiptText(result,hash,expected,checkBalances=false){
   function check(ok){
     if (!ok) throw new Error('Pancake V3 回执核对失败');
   }
@@ -1889,13 +1890,16 @@ export async function pancakeReceiptText(result,hash,expected){
     return value && typeof value==='object' && Object.keys(value).length===keys.length &&
       keys.every(k=>Object.hasOwn(value,k));
   }
-  check(fields(result,['transactionHash','chainKey','status','authority','independentExecutionVerified',
-    'productionReady','swap','receipt']) && evmHash(hash) && result.transactionHash===hash &&
+  const mined=['SUCCESS','REVERTED'].includes(result?.status);
+  check(typeof checkBalances==='boolean' && fields(result,['transactionHash','chainKey','status','authority',
+    'independentExecutionVerified','productionReady','swap','receipt',...(checkBalances && mined?['balances']:[])]) &&
+    evmHash(hash) && result.transactionHash===hash &&
     result.chainKey==='evm:56' && result.authority==='NODE_OBSERVATION' &&
     result.independentExecutionVerified===false && result.productionReady===false);
   const {status,swap:s,receipt:r}=result;
   check(['NOT_OBSERVED','PENDING','SUCCESS','REVERTED'].includes(status));
   const lines=['BSC · 单节点观察 · '+evmReceiptStates[status]+' · 未验证最终性','交易哈希 '+hash];
+  if(checkBalances && !mined) lines.push('尚无打包回执，暂无法核对余额和授权。');
   if (status==='NOT_OBSERVED') {
     check(s===null && r===null);
     return lines.join('\n');
@@ -1949,6 +1953,36 @@ export async function pancakeReceiptText(result,hash,expected){
   }
   lines.push('Gas 用量 '+r.gasUsed+' · 有效单价 '+r.effectiveGasPrice+' wei/Gas',
     '网络费 '+r.networkFee+' wei','区块 '+r.blockNumber+' · '+r.blockHash);
+  if(checkBalances){
+    const b=result.balances;
+    check(fields(b,['transactionIndex','afterPoint','before','after','allowanceBehavior']) &&
+      unsigned64(b.transactionIndex) && ['BLOCK_END','NEXT_TRANSACTION'].includes(b.afterPoint));
+    const {before,after,allowanceBehavior}=b;
+    const labels={nonce:'付款人 nonce',native:'付款人 BNB（wei）',sell:'付款人卖出币',buy:'收款人买入币',
+      poolSell:'池内卖出币',poolBuy:'池内买入币',routerSell:'Router 卖出币',routerBuy:'Router 买入币',allowance:'卖出币授权额度'};
+    check([before,after].every(point=>fields(point,Object.keys(labels)) && unsigned64(point.nonce) &&
+      Object.values(point).every(isAmount)));
+    const delta=key=>BigInt(after[key])-BigInt(before[key]);
+    const spent=BigInt(r.spent),received=BigInt(r.received);
+    check(before.nonce===s.nonce && delta('nonce')===1n && delta('native')===-BigInt(r.networkFee) &&
+      delta('sell')===-spent && delta('buy')===received && delta('poolSell')===spent &&
+      delta('poolBuy')===-received && delta('routerSell')===0n && delta('routerBuy')===0n);
+    let authorization;
+    if(status==='REVERTED'){
+      check(allowanceBehavior==='REVERTED_UNCHANGED' && delta('allowance')===0n);
+      authorization='兑换回滚，授权不变';
+    }else if(allowanceBehavior==='DECREMENTED'){
+      check(delta('allowance')===-spent);
+      authorization='授权按实付扣减';
+    }else{
+      check(allowanceBehavior==='UNLIMITED_UNCHANGED' && delta('allowance')===0n &&
+        BigInt(before.allowance)===(1n<<256n)-1n);
+      authorization='无限授权不变';
+    }
+    lines.push('余额和授权核对一致 · '+authorization,
+      '交易索引 '+b.transactionIndex+' · 交易前 → '+(b.afterPoint==='BLOCK_END'?'区块末':'下一笔交易前'));
+    for(const [key,label] of Object.entries(labels)) lines.push(label+' '+before[key]+' → '+after[key]);
+  }
   return lines.join('\n');
 }
 const blockQuantity=value=>typeof value==='string' && /^0x(0|[1-9a-f][0-9a-f]{0,15})$/.test(value);

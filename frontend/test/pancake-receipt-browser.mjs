@@ -11,7 +11,10 @@ const frontend=fileURLToPath(new URL('../',import.meta.url));
 const output=process.env.XONE_BROWSER_OUTPUT||path.join(frontend,'../integration/artifacts/local/pancake-receipt-browser');
 await mkdir(output,{recursive:true});
 const rows=JSON.parse(await readFile(path.join(process.env.XONE_PANCAKE_PREP_DIR,'pancake-receipts.json'),'utf8'));
+const balances=JSON.parse(await readFile(path.join(process.env.XONE_PANCAKE_PREP_DIR,'pancake-balances.json'),'utf8'));
 assert.equal(rows.length,16);
+assert.equal(balances.length,8);
+assert.deepEqual(balances.map(({balances,...row})=>row),rows.filter(row=>row.receipt));
 for(const status of ['NOT_OBSERVED','PENDING','SUCCESS','REVERTED'])
   assert.equal(new Set(rows.filter(r=>r.status===status).map(r=>r.transactionHash)).size,4);
 const origin='http://127.0.0.1:18472',token='local-admin',endpoint='/v1/transactions/pancake-v3/receipt';
@@ -47,6 +50,8 @@ try{
   await page.uncheck('#autoRefresh');
   await page.click('#pancakeReceipt summary');
   const input=page.locator('#pancakeHash'),button=page.locator('#pancakeLookup'),result=page.locator('#pancakeResult');
+  const option=page.locator('#pancakeBalances');
+  assert.equal(await option.isChecked(),false);
   await input.fill('0x00');
   await button.click();
   assert.match(await result.innerText(),/有效的小写/);
@@ -71,26 +76,52 @@ try{
   reply={json:{...success,receipt:{...success.receipt,networkFee:'0'}}};
   await button.click();
   await result.filter({hasText:'核对失败'}).waitFor();
-  for(const field of ['#pancakeHash','#apiBase']){
+  await option.check();
+  assert.equal(await result.textContent(),'');
+  for(const row of balances){
+    const {transactionHash,status,balances:{before,after,afterPoint,transactionIndex}}=row;
+    await input.fill(transactionHash);
+    reply={json:row};
+    await button.click();
+    await result.filter({hasText:'余额和授权核对一致'}).waitFor();
+    assert.deepEqual(calls.at(-1),{body:{transactionHash,checkBalances:true},admin:true});
+    const message=await result.innerText();
+    assert(message.includes(evmReceiptStates[status]) && message.includes('未验证最终性'));
+    assert(message.includes('交易索引 '+transactionIndex));
+    assert(message.includes(afterPoint==='BLOCK_END'?'区块末':'下一笔交易前'));
+    for(const key of Object.keys(before)) assert(message.includes(before[key]+' → '+after[key]));
+    assert(await result.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+  }
+  await option.uncheck();
+  assert.equal(await result.textContent(),'');
+  await option.check();
+  await input.fill(success.transactionHash);
+  reply={json:success};
+  await button.click();
+  await result.filter({hasText:'核对失败'}).waitFor();
+  for(const field of ['#pancakeBalances','#pancakeHash','#apiBase']){
     let release;
-    reply={json:success,wait:new Promise(resolve=>{release=resolve;})};
+    const toggle=field==='#pancakeBalances';
+    const json=toggle?balances.find(row=>row.transactionHash===success.transactionHash && row.status==='SUCCESS'):success;
+    reply={json,wait:new Promise(resolve=>{release=resolve;})};
     await input.fill(success.transactionHash);
     const started=page.waitForRequest(req=>req.url()===origin+endpoint);
     await button.click();
     await started;
     const aborted=page.waitForEvent('requestfailed',req=>req.url()===origin+endpoint);
-    await page.fill(field,field==='#apiBase'?origin+'/alt':'0x'+'66'.repeat(32));
+    if(toggle) await option.uncheck();
+    else await page.fill(field,field==='#apiBase'?origin+'/alt':'0x'+'66'.repeat(32));
     release();
     await aborted;
     assert.equal(await result.textContent(),'');
     assert(await button.isEnabled());
   }
   assert.equal(await input.inputValue(),'');
-  assert.equal(calls.length,19);
+  assert.equal(calls.length,29);
   assert.deepEqual(errors,[]);
   assert.deepEqual(unexpected,[]);
   const report={passed:true,controlledRouter:true,vmObservations:rows.length,feeMismatchRejected:true,
-    cancelledRequests:2,broadcasts:0};
+    balanceObservations:balances.length,missingBalancesRejected:true,cancelledRequests:3,broadcasts:0};
   await writeFile(path.join(output,'result.json'),JSON.stringify(report,null,2)+'\n');
   console.log(JSON.stringify(report));
 }finally{

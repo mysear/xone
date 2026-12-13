@@ -500,7 +500,7 @@ Ethereum 主网 Osaka、BPO1 和 BPO2 使用声明 `osaka` 的状态文件，并
 
 ## 查询 BSC Pancake V3 单池回执
 
-管理员向 `POST /v1/transactions/pancake-v3/receipt` 发送仅含 `transactionHash` 的 JSON 对象。哈希为 `0x` 加 64 位小写十六进制。查询使用当前配置的 BSC 节点，无需保存的报价、签名原文或登记日志。需要配置 `api.pancake_v3_preparation`，且当前副本仍支持对应池和代币。仅处理官方单池 Router 的 type 2 ExactIn 与 ExactOut 调用。
+管理员向 `POST /v1/transactions/pancake-v3/receipt` 发送 JSON 对象，必填 `transactionHash`，可选布尔字段 `checkBalances` 默认关闭。哈希为 `0x` 加 64 位小写十六进制。查询使用当前配置的 BSC 节点，无需保存的报价、签名原文或登记日志。需要配置 `api.pancake_v3_preparation`，且当前副本仍支持对应池和代币。仅处理官方单池 Router 的 type 2 ExactIn 与 ExactOut 调用。
 
 | 状态 | 节点观察结果 |
 |---|---|
@@ -513,9 +513,13 @@ Ethereum 主网 Osaka、BPO1 和 BPO2 使用声明 `osaka` 的状态文件，并
 
 对打包交易，服务按区块中的位置复算实际耗气量。非首笔会读取前一笔回执，末笔累计耗气必须等于区块总耗气。成功交易要求两条代币转账事件和一条池兑换事件。输入代币可在扣款转账前后附带一条付款人向 Router 授权的 `Approval` 事件。其他事件组合不在此入口的支持范围内。
 
-结果只具有 `NODE_OBSERVATION` 权威。事件金额不证明独立余额差，单次读取也不保证区块最终性。遇到分叉或节点响应不一致时应重新查询。
+设置 `checkBalances: true` 时，已打包结果额外返回 `balances`。节点须支持按区块哈希查询历史状态，并能通过 `debug_traceCall` 的 `txIndex` 读取指定交易之前的状态。交易后的读数取自下一笔交易前（`NEXT_TRANSACTION`），末笔则取自块末（`BLOCK_END`）。`transactionIndex` 是被查交易在块内的序号。未观察到或仍在处理中的交易不返回余额。
 
-从仓库根目录运行[本地签名与打包专项](crates/execution-preparation/README.md#signed-pancake-v3-execution-in-a-local-vm)后，可在同一终端运行 `node frontend/test/pancake-receipt-browser.mjs`。浏览器测试需要 Playwright 和 Chrome，使用 `XONE_PANCAKE_PREP_DIR` 中的 `pancake-receipts.json`。成交与回滚样本来自隔离虚拟机，处理中和未观察到由本地节点模拟。
+`before` 和 `after` 中，`native`、`nonce`、`sell` 和 `allowance` 属于付款人，`buy` 属于收款人。池和路由合约的两币余额分别以 `pool` 和 `router` 为前缀。成功时核对付款人扣款、收款人到账、池两侧变化与路由合约无残留增减。`allowanceBehavior` 区分精确扣减、无限授权保留和回滚后不变。回滚仍须扣除交易费并递增 nonce。读取失败或核对不符时，接口不返回余额核对成功结果。
+
+事件和余额来自同一节点，结果只具有 `NODE_OBSERVATION` 权威。它们不能证明独立状态根或区块最终性。遇到分叉或节点响应不一致时应重新查询。
+
+从仓库根目录运行[本地签名与打包专项](crates/execution-preparation/README.md#signed-pancake-v3-execution-in-a-local-vm)后，可在同一终端运行 `node frontend/test/pancake-receipt-browser.mjs`。浏览器测试需要 Playwright 和 Chrome，使用 `XONE_PANCAKE_PREP_DIR` 中的 `pancake-receipts.json` 和 `pancake-balances.json`。成交、回滚与余额来自隔离虚拟机，交易追踪接口、处理中和未观察到由本地节点模拟。
 
 ## 范围与证据
 

@@ -11,8 +11,8 @@ const INIT_HASH: &str = "6ce8eb472fa82df5469c6ab6d485f17c3ad13c8cd7af59b3d4a8026
 
 pub(super) struct Swap {
     exact_out: bool,
-    payer: String,
-    recipient: String,
+    pub(super) payer: String,
+    pub(super) recipient: String,
     pub(super) pool: String,
     pub(super) sell_token: String,
     pub(super) buy_token: String,
@@ -20,7 +20,7 @@ pub(super) struct Swap {
     input_limit: Amount,
     output_limit: Amount,
     pub(super) deadline: u64,
-    nonce: u64,
+    pub(super) nonce: u64,
     pub(super) gas_limit: u64,
     pub(super) max_fee_per_gas: Amount,
     pub(super) max_priority_fee_per_gas: Amount,
@@ -161,13 +161,17 @@ impl Swap {
  "maxFeePerGas":self.max_fee_per_gas,"maxPriorityFeePerGas":self.max_priority_fee_per_gas})
     }
 
-    pub(super) fn events(&self, receipt: &Value, logs: &[Value]) -> Result<(Amount, Amount)> {
+    pub(super) fn events(
+        &self,
+        receipt: &Value,
+        logs: &[Value],
+    ) -> Result<(Amount, Amount, Option<Amount>)> {
         // Strict direct ERC20 path. Extra calls, fees, and composite settlements
-        // are outside this event-only observer's supported scope.
+        // are outside this observer's supported scope.
         // Some ERC20 implementations emit the remaining allowance when
         // transferFrom consumes it. It is not a second transfer.
-        let (output, input, swap) = match logs {
-            [output, input, swap] => (output, input, swap),
+        let (output, input, swap, remaining) = match logs {
+            [output, input, swap] => (output, input, swap, None),
             [output, a, b, swap] => {
                 let approval = "Approval(address,address,uint256)";
                 let (allowance, input) = if a["topics"][0]
@@ -178,8 +182,8 @@ impl Swap {
                     (b, a)
                 };
                 event(allowance, &self.sell_token, approval, &self.payer, ROUTER)?;
-                receipt_bytes::<32>(&allowance["data"])?;
-                (output, input, swap)
+                let amount = Amount::from_be_bytes(&receipt_bytes::<32>(&allowance["data"])?)?;
+                (output, input, swap, Some(amount))
             }
             _ => return Err(bad()),
         };
@@ -238,6 +242,6 @@ impl Swap {
         {
             return Err(bad());
         }
-        Ok((spent, received))
+        Ok((spent, received, remaining))
     }
 }

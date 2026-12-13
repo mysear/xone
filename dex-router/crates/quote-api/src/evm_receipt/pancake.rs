@@ -20,6 +20,7 @@ use xone_domain::v3::PANCAKE_V3_BSC_FACTORY as FACTORY;
 use xone_execution_plan::pancake_v3::{self, CHAIN, GENESIS, ROUTER};
 use xone_execution_preparation::evm_native_cost;
 
+mod balances;
 mod swap;
 use swap::Swap;
 
@@ -32,6 +33,8 @@ fn bad() -> xone_domain::Error {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Query {
     transaction_hash: String,
+    #[serde(default)]
+    check_balances: bool,
 }
 
 pub(crate) async fn receipt(
@@ -56,7 +59,7 @@ pub(crate) async fn receipt(
         .clone()
         .try_acquire_owned()
         .map_err(|_| failure(err("RATE_LIMITED")))?;
-    tokio::time::timeout_at(deadline.into(), observe(&api, &query.transaction_hash))
+    tokio::time::timeout_at(deadline.into(), observe(&api, &query))
         .await
         .map_err(|_| simulation_failure(Failure::new("SIMULATION_TIMEOUT", "pancake_receipt")))?
         .map(Json)
@@ -117,7 +120,8 @@ fn pins(api: &Api, swap: &Swap) -> Result<Vec<(String, String)>> {
     ])
 }
 
-async fn observe(api: &Api, hash: &str) -> Result<Value> {
+async fn observe(api: &Api, query: &Query) -> Result<Value> {
+    let hash = query.transaction_hash.as_str();
     let config = &api.config.config;
     if config.api.pancake_v3_preparation.is_none() {
         return Err(err("EVM_PREPARATION_NOT_CONFIGURED"));
@@ -156,9 +160,10 @@ async fn observe(api: &Api, hash: &str) -> Result<Value> {
             }
             let block = || rpc(api, CHAIN, "eth_getBlockByNumber", json!([number, false]));
             let observed = block().await?;
-            result["receipt"] = reconcile(api, &tx, &receipt, &observed, &swap)
+            let (summary, settlement) = reconcile(api, &tx, &receipt, &observed, &swap)
                 .await
                 .map_err(|_| bad())?;
+            result["receipt"] = summary;
             result["status"] = if receipt["status"] == "0x1" {
                 "SUCCESS"
             } else {
@@ -181,6 +186,12 @@ async fn observe(api: &Api, hash: &str) -> Result<Value> {
                     return Err(bad());
                 }
             }
+            if query.check_balances {
+                let block_hash = observed["hash"].as_str().ok_or_else(bad)?;
+                result["balances"] = balances::check(api, &swap, block_hash, settlement)
+                    .await
+                    .map_err(|_| bad())?;
+            }
             if observed != block().await? {
                 return Err(bad());
             }
@@ -197,7 +208,13 @@ async fn observe(api: &Api, hash: &str) -> Result<Value> {
     Ok(result)
 }
 
-async fn reconcile(api: &Api, tx: &Value, r: &Value, block: &Value, swap: &Swap) -> Result<Value> {
+async fn reconcile(
+    api: &Api,
+    tx: &Value,
+    r: &Value,
+    block: &Value,
+    swap: &Swap,
+) -> Result<(Value, balances::Settlement)> {
     let index = usize::try_from(quantity_u64(&r["transactionIndex"])?).map_err(|_| bad())?;
     let hashes = block["transactions"].as_array().ok_or_else(bad)?;
     if !receipt_hex(&r["blockHash"]).is_ok_and(digest)
@@ -269,15 +286,24 @@ async fn reconcile(api: &Api, tx: &Value, r: &Value, block: &Value, swap: &Swap)
         return Err(bad());
     }
     let logs = r["logs"].as_array().ok_or_else(bad)?;
-    let (spent, received) = match r["status"].as_str() {
-        Some("0x0") if logs.is_empty() => (Amount::zero(), Amount::zero()),
+    let (spent, received, approval) = match r["status"].as_str() {
+        Some("0x0") if logs.is_empty() => (Amount::zero(), Amount::zero(), None),
         Some("0x1") if quantity_u64(&block["timestamp"])? <= swap.deadline => {
             swap.events(r, logs)?
         }
         _ => return Err(bad()),
     };
-    Ok(
+    Ok((
         json!({"blockHash":block["hash"],"blockNumber":quantity_u64(&block["number"])?.to_string(),
  "gasUsed":gas.to_string(),"effectiveGasPrice":cost.effective_gas_price,"networkFee":cost.execution_fee,"spent":spent,"received":received}),
-    )
+        balances::Settlement {
+            index,
+            last: index + 1 == hashes.len(),
+            reverted: r["status"] == "0x0",
+            spent,
+            received,
+            approval,
+            fee: cost.execution_fee,
+        },
+    ))
 }
