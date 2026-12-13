@@ -19,6 +19,7 @@ use xone_routing::{Edge, PathQuote};
 
 mod v3_rounding;
 
+pub const MAX_BASE_MIXED_V3_PROPOSALS: usize = 2;
 pub const MAX_V3_ROUNDING_BOUNDARIES: usize = 4;
 pub const MAX_V3_ROUNDING_PROPOSALS: usize = 2;
 pub const MAX_SPLITS: usize = xone_routing::MAX_SPLIT_PATHS;
@@ -1808,9 +1809,19 @@ pub(super) fn off_grid_proposals<'a>(
         return Vec::new();
     };
     let by_id = index.pools_by_id();
+    let mut base_legs = Vec::new();
     let candidates = paths
         .take_while(|_| can_continue())
         .filter_map(|(position, edges)| {
+            // Context pools are intentionally excluded from the independent
+            // reserve bound. Carry their direct legs only as replay proposals.
+            if let [edge] = edges {
+                if base_legs.len() < MAX_CURVES {
+                    if let Some(leg) = v3_rounding::base_leg(by_id, edge) {
+                        base_legs.push((position, leg));
+                    }
+                }
+            }
             if edges.is_empty() {
                 return None;
             }
@@ -1837,6 +1848,22 @@ pub(super) fn off_grid_proposals<'a>(
     reserves_first.sort_by_key(|route| !route.has_reserve);
     let mut tried_subsets = BTreeSet::new();
     let mut batches = Vec::new();
+    let (contexts, standard): (Vec<_>, Vec<_>) = base_legs.into_iter()
+        .partition(|(_, (pool, _))| pool.protocol == xone_domain::slipstream_context::PROFILE);
+    for (a, b) in contexts.into_iter()
+        .flat_map(|a| standard.iter().map(move |&b| (a, b)))
+        .take(MAX_CURVES)
+    {
+        if !can_continue() {
+            return interleave_unique(batches);
+        }
+        let (left, right) = if a.0 < b.0 { (a, b) } else { (b, a) };
+        let mut batch = v3_rounding::base_pair(left, right, &total.0, quantity, &can_continue);
+        batch.retain(|plan| !on_grid(total, limits.parts, plan.iter().map(|(_, n)| n)));
+        if !batch.is_empty() {
+            batches.push(batch.into_iter());
+        }
+    }
     let mut propose = |selected: Vec<&ReserveSplitRoute<'_>>| {
         let paths = || selected.iter().map(|route| route.edges);
         if selected.len() < 2

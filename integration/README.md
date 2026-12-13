@@ -169,6 +169,31 @@ python3.11 "$tools/grid_parser_plans.py" "$XONE_GRID_OUTPUT" "$XONE_GRID_PROCESS
 
 默认要求 56 条全部通过。若仅缺少明确列出的工厂证明，用新输出路径、为 Rust 命令设置 `XONE_GRID_PARTIAL=1` 并给 Python 核验命令添加 `--partial`，可复核已具备的部分。Rust 只处理四个方向与模式组合齐全的池。Python 另核对缺证池原有的 ExactIn，逐条记录来源和缺项，`full_grid_complete` 仍为假。
 
+### Base 同块双池拆单对照
+
+使用 Base 63,180,533 的 Aerodrome Slipstream 和 Uniswap V3 固定池，按归档中的调用者计算 Slipstream 费率。在仓库根目录沿用上文的 `XONE_GRID_REPORTS` 和离线 VM 依赖。两组均使用 20 份网格，分别允许 1,000 次和 12 次分配评估。
+
+```sh
+out=$(mktemp -d "$PWD/integration/artifacts/local/base-split.XXXXXXXX")
+export XONE_BASE_PRESTATE="$PWD/integration/test/source/deployment-catalog/evm-continuation-v2/anchor-iteration-ee66n2qk/base/prestate-evidence-v2.json"
+export XONE_BASE_GRID_OUTPUT="$out/base-grid.json"
+export XONE_BASE_LIMITED_GRID_OUTPUT="$out/limited.json"
+(
+  cd dex-router || exit 1
+  cargo test --locked -p xone-quote-api --test mixed_pair_v3_exact_out -- \
+    archived_base_bidirectional --ignored --nocapture --test-threads=1
+) &&
+for sample in base-grid limited
+do
+  python3.11 integration/tools/acceptance/grid_base_split.py \
+    "$out/$sample.json" "$XONE_GRID_REPORTS" "$out/$sample-vm.json" &&
+  XONE_BASE_GRID_OUTPUT="$out/$sample.json" python3.11 \
+    integration/tools/acceptance/tests/test_grid_base_split.py || exit 1
+done
+```
+
+每组核对 WETH 与 USDC 两个方向的 ExactIn、ExactOut。按计划逐腿执行原池合约，再将整笔请求分别交给两个池，比较收付原子量。低预算组还核对截断原因。反向 Uniswap V3 回放缺少费用累计槽 `0x2`，VM 根据 getter 定位后将其置零，在 `zero_initialized_fee_growth` 中记录。代币账本与回调为受控测试合约，金额未扣网络费，不证明历史费用累计状态、生产执行或全局最优。
+
 ### Ethereum 同块双跳对照
 
 沿用前文的 `XONE_GRID_REPORTS`、`XONE_GRID_PAIRS` 和 `RUST_MIN_STACK`。仅需两份 Ethereum 报告及生成三池证据所用的归档。使用新的输出目录避免覆盖已有证据。

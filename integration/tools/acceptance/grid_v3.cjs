@@ -18,7 +18,11 @@ const codeHash = code => sha(ethers.utils.arrayify(code));
 const word = n => '0x' + BigInt(n).toString(16).padStart(64, '0');
 const address = bytes => '0x' + Buffer.from(bytes).toString('hex');
 
-const source = `// SPDX-License-Identifier: MIT
+// Preserve the fixed single-pool harness bytecode. Addressed split replays
+// measure the output at the requested recipient, separate from the payer.
+function source(addressed) {
+  const receiver = addressed ? 'recipient' : 'address(this)';
+  return `// SPDX-License-Identifier: MIT
 pragma solidity 0.8.19;
 contract Ledger {
     mapping(address => int256) private delta;
@@ -46,30 +50,31 @@ contract Callback {
     }
     function uniswapV3SwapCallback(int256 a,int256 b,bytes calldata) external { pay(a,b); }
     function pancakeV3SwapCallback(int256 a,int256 b,bytes calldata) external { pay(a,b); }
-    function execute(Pool pool,bool zero,int256 n) external returns(uint256 spent,uint256 received) {
+    function execute(Pool pool,bool zero,int256 n${addressed ? ',address recipient' : ''}) external returns(uint256 spent,uint256 received) {
         require(active == address(0));
         active = address(pool);
         input = Ledger(zero ? pool.token0() : pool.token1());
         Ledger output = Ledger(zero ? pool.token1() : pool.token0());
         uint256 beforeIn = input.balanceOf(address(this));
-        uint256 beforeOut = output.balanceOf(address(this));
-        (int256 a,int256 b) = pool.swap(address(this), zero, n,
+        uint256 beforeOut = output.balanceOf(${receiver});
+        (int256 a,int256 b) = pool.swap(${receiver}, zero, n,
             zero ? 4295128740 : 1461446703485210103287273052203988822378723970341, "");
         spent = beforeIn - input.balanceOf(address(this));
-        received = output.balanceOf(address(this)) - beforeOut;
+        received = output.balanceOf(${receiver}) - beforeOut;
         require(spent == uint256(zero ? a : b) && received == uint256(-(zero ? b : a)));
         require(n > 0 ? spent == uint256(n) : received == uint256(-n));
         active = address(0);
     }
 }`;
+}
 
-function compile() {
+function compile(addressed) {
   const pin = JSON.parse(fs.readFileSync(path.join(root, 'integration/config/r01-evm-helper-compiler.json')));
   const file = path.join(root, pin.blob.path);
   assert.equal(sha(fs.readFileSync(file)), pin.blob.sha256);
   const compiler = runtime('solc/wrapper')(require(file));
   const result = JSON.parse(compiler.compile(JSON.stringify({
-    language: 'Solidity', sources: { 'Grid.sol': { content: source } },
+    language: 'Solidity', sources: { 'Grid.sol': { content: source(addressed) } },
     settings: { evmVersion: 'paris', optimizer: { enabled: true, runs: 200 },
       outputSelection: { '*': { '*': ['abi', 'evm.deployedBytecode'] } } },
   })));
@@ -79,7 +84,7 @@ function compile() {
     callback: '0x' + Callback.evm.deployedBytecode.object, ledger: '0x' + Ledger.evm.deployedBytecode.object };
 }
 
-async function simulate({ pool, tokens, accounts, calls, block, origin }, harness) {
+async function simulate({ pool, tokens, accounts, calls, block, origin, recipient }, harness) {
   const chainId = Number(block.chain_key.split(':')[1]);
   const raw = ganache.provider({ wallet: { totalAccounts: 0 }, logging: { quiet: true },
     chain: { chainId, networkId: chainId, hardfork: 'shanghai', time: new Date(block.timestamp_ms) },
@@ -129,7 +134,9 @@ async function simulate({ pool, tokens, accounts, calls, block, origin }, harnes
     for (const { index, zero, specified } of calls) {
       reads.clear();
       executed.clear();
-      const data = harness.abi.encodeFunctionData('execute', [pool, zero, specified]);
+      const args = [pool, zero, specified];
+      if (recipient !== undefined) args.push(recipient);
+      const data = harness.abi.encodeFunctionData('execute', args);
       const result = await view(helper, data);
       const [spent, received] = harness.abi.decodeFunctionResult('execute', result);
       assert(executed.has(pool) && reads.size > 0, 'V3_TRACE_EMPTY');
@@ -141,7 +148,7 @@ async function simulate({ pool, tokens, accounts, calls, block, origin }, harnes
         runtimes[addr] = hashes[addr];
       }
       rows.push({ index, amount_in: spent.toString(), amount_out: received.toString(),
-        proof: { pool, origin, runtime_sha256: hashes[pool], executed_runtime_sha256: runtimes,
+        proof: { pool, origin, recipient, runtime_sha256: hashes[pool], executed_runtime_sha256: runtimes,
           compiler_sha256: harness.compiler, callback_sha256: codeHash(harness.callback),
           synthetic_erc20_sha256: codeHash(harness.ledger), storage_reads: [...reads],
           zero_initialized_fee_growth: defaults, call_data: data, call_result: result } });
@@ -154,7 +161,9 @@ async function simulate({ pool, tokens, accounts, calls, block, origin }, harnes
 
 async function main() {
   const jobs = JSON.parse(fs.readFileSync(0, 'utf8'));
-  const harness = compile(), rows = [];
+  const addressed = jobs.some(job => job.recipient !== undefined);
+  assert(jobs.every(job => (job.recipient !== undefined) === addressed), 'V3_MIXED_RECIPIENT_MODE');
+  const harness = compile(addressed), rows = [];
   for (const job of jobs) rows.push(...await simulate(job, harness));
   process.stdout.write(JSON.stringify(rows));
 }

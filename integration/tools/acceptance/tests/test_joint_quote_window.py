@@ -179,6 +179,30 @@ class QuoteWindowTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "invalid shared search policy commitment"):
                     joint.audit_shared_search(self.quote)
         quality["candidateSearch"]["strategy"] = "REVERSE_TOKEN_BEAM_V66"
+        strategies = ("FORWARD_TOKEN_BEAM_V41", "REVERSE_TOKEN_BEAM_V66")
+        limits["baseMixedV3Split"] = dict(
+            scope="BASE_SLIPSTREAM_CONTEXT_UNISWAP_V3_DIRECT_PAIR",
+            policy="ACTIVE_LIQUIDITY_EQUAL_MARGINAL_WITH_ORDERED_REPLAY",
+            maxLegs=32, maxPairs=32, maxBoundariesPerPair=4, maxProposalsPerPair=2)
+        commit(*strategies)
+        with self.assertRaisesRegex(ValueError, "legacy policy claims Base mixed V3 split"):
+            joint.audit_shared_search(self.quote)
+        limits["policyVersion"] = "quote-search-policy/204"
+        for direction, kind in enumerate(("EXACT_IN", "EXACT_OUT")):
+            self.quote["kind"] = kind
+            quality["candidateSearch"]["strategy"] = strategies[direction]
+            commit(*strategies)
+            self.assertEqual(joint.audit_shared_search(self.quote), rows)
+            mixed = limits.pop("baseMixedV3Split")
+            commit(*strategies)
+            with self.assertRaisesRegex(ValueError, "invalid Base mixed V3 split policy"):
+                joint.audit_shared_search(self.quote)
+            for key in ("maxLegs", "maxPairs", "maxBoundariesPerPair", "maxProposalsPerPair"):
+                limits["baseMixedV3Split"] = {**mixed, key: mixed[key] + 1}
+                commit(*strategies)
+                with self.assertRaisesRegex(ValueError, "invalid Base mixed V3 split policy"):
+                    joint.audit_shared_search(self.quote)
+            limits["baseMixedV3Split"] = mixed
         del limits["finalCandidateRetentionPolicy"]
         commit("FORWARD_TOKEN_BEAM_V41", "REVERSE_TOKEN_BEAM_V66")
         with self.assertRaisesRegex(ValueError, "invalid direct retention policy"):

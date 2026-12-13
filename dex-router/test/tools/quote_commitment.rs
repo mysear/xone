@@ -237,6 +237,7 @@ fn verify(
             Some("quote-search-policy/201") => 201,
             Some("quote-search-policy/202") => 202,
             Some("quote-search-policy/203") => 203,
+            Some("quote-search-policy/204") => 204,
             _ => return Err("PROJECT_SEARCH_POLICY".into()),
         };
         let (forward, reverse) = if version >= 203 {
@@ -275,6 +276,12 @@ fn verify(
             "policy":"ACTIVE_LIQUIDITY_INPUT_FEE_BOUNDARIES_WITH_ORDERED_REPLAY",
             "maxBoundariesPerPair":4,"maxProposalsPerPair":2,
         });
+        let base_mixed_v3 = json!({
+            "scope":"BASE_SLIPSTREAM_CONTEXT_UNISWAP_V3_DIRECT_PAIR",
+            "policy":"ACTIVE_LIQUIDITY_EQUAL_MARGINAL_WITH_ORDERED_REPLAY",
+            "maxLegs":32,"maxPairs":32,"maxBoundariesPerPair":4,
+            "maxProposalsPerPair":2,
+        });
         let probes = if version >= 203 {
             xone_routing::CANDIDATE_PAIR_PROBE_POLICY
         } else {
@@ -282,6 +289,7 @@ fn verify(
         };
         if *announced != strategy
             || limits["candidatePairProbePolicy"] != probes
+            || limits.get("baseMixedV3Split") != (version >= 204).then_some(&base_mixed_v3)
             || limits.get("v3FeeRounding") != (version >= 200).then_some(&rounding)
             || limits.get("singleRouteCostSeedOrder") != (version >= 197).then_some(&fee_order)
             || limits.get("finalCandidateRetentionPolicy") != (version >= 196).then_some(&direct)

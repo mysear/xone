@@ -187,8 +187,9 @@ def fetch_quote(base, token, quote, timeout):
         return response.code, value
 
 
+TAIL_PROBE_POLICIES = ("quote-search-policy/203", "quote-search-policy/204")
 V3_FEE_ROUNDING_POLICIES = ("quote-search-policy/200", "quote-search-policy/201",
-                            "quote-search-policy/202", "quote-search-policy/203")
+                            "quote-search-policy/202", *TAIL_PROBE_POLICIES)
 CURVE_SEEDED_POLICIES = ("quote-search-policy/199", *V3_FEE_ROUNDING_POLICIES)
 FUNDABLE_DIRECT_POLICIES = ("quote-search-policy/198", *CURVE_SEEDED_POLICIES)
 FEE_SEED_POLICIES = ("quote-search-policy/197", *FUNDABLE_DIRECT_POLICIES)
@@ -199,9 +200,18 @@ def audit_shared_search(quote):
     """Counters are cumulative over all tried bases, including unsuccessful candidates."""
     quality, limits = quote["quality"], quote["searchPolicyLimits"]
     version = limits["policyVersion"]
-    probes = ("BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_GAPS_AND_TAILS" if version == "quote-search-policy/203"
+    probes = ("BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_GAPS_AND_TAILS" if version in TAIL_PROBE_POLICIES
               else "BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_AND_GAPS")
     require(limits.get("candidatePairProbePolicy") == probes, "invalid candidate pair probe policy")
+    if version == "quote-search-policy/204":
+        require(digest(limits.get("baseMixedV3Split")) == digest({
+            "scope": "BASE_SLIPSTREAM_CONTEXT_UNISWAP_V3_DIRECT_PAIR",
+            "policy": "ACTIVE_LIQUIDITY_EQUAL_MARGINAL_WITH_ORDERED_REPLAY",
+            "maxLegs": 32, "maxPairs": 32, "maxBoundariesPerPair": 4,
+            "maxProposalsPerPair": 2,
+        }), "invalid Base mixed V3 split policy")
+    else:
+        require("baseMixedV3Split" not in limits, "legacy policy claims Base mixed V3 split")
     if version in V3_FEE_ROUNDING_POLICIES:
         require(limits.get("v3FeeRounding") == {
             "scope": "INDEPENDENT_SINGLE_HOP_UNISWAP_V3_PANCAKE_V3_PAIR",
@@ -216,7 +226,7 @@ def audit_shared_search(quote):
     else:
         require("singleRouteCostSeedOrder" not in limits, "legacy policy claims fee seed order")
     if version in FUNDABLE_DIRECT_POLICIES:
-        if version == "quote-search-policy/203":
+        if version in TAIL_PROBE_POLICIES:
             strategies = {"EXACT_IN": "FORWARD_TOKEN_BEAM_V41", "EXACT_OUT": "REVERSE_TOKEN_BEAM_V66"}
         elif version == "quote-search-policy/202":
             strategies = {"EXACT_IN": "FORWARD_TOKEN_BEAM_V40", "EXACT_OUT": "REVERSE_TOKEN_BEAM_V65"}

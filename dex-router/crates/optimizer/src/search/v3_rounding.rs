@@ -1,11 +1,11 @@
 //! Fee steps can be thousands of atoms apart. Probe their endpoints near
 //! the continuous split, then let the normal budgeted replay price each plan.
 use super::{ReserveSplitRoute, MAX_V3_ROUNDING_BOUNDARIES, MAX_V3_ROUNDING_PROPOSALS};
-use crate::reserve_curve_bound::{Curve, Quantity};
+use crate::reserve_curve_bound::{equal_marginal_split, Curve, Quantity};
 use num_bigint::BigUint;
 use num_traits::Zero;
 use std::collections::BTreeMap;
-use xone_domain::Pool;
+use xone_domain::{slipstream_context, v3::V3State, Pool};
 
 const DENOMINATOR: u64 = 1_000_000;
 
@@ -25,7 +25,10 @@ impl Leg {
         {
             return None;
         }
-        let state = pool.v3.as_ref()?;
+        Self::from_state(pool.v3.as_ref()?, zero_for_one, pool.fee_numerator)
+    }
+
+    fn from_state(state: &V3State, zero_for_one: bool, fee: u64) -> Option<Self> {
         let price = &state.sqrt_price_x96.0;
         let liquidity = &state.liquidity.0;
         if price.is_zero() || liquidity.is_zero() {
@@ -44,8 +47,17 @@ impl Leg {
                 output,
                 curvature: price << 96usize,
             },
-            fee: pool.fee_numerator,
+            fee,
         })
+    }
+
+    fn with_fee(&self) -> Curve {
+        let kept = DENOMINATOR - self.fee;
+        Curve {
+            output: &self.curve.output * kept,
+            input: &self.curve.input * DENOMINATOR,
+            curvature: &self.curve.curvature * kept,
+        }
     }
 
     fn gross(&self, amount: &BigUint, quantity: Quantity) -> Option<BigUint> {
@@ -62,6 +74,9 @@ impl Leg {
     }
 
     fn endpoints(&self, amount: &BigUint, quantity: Quantity) -> Option<[BigUint; 2]> {
+        if self.fee == 0 {
+            return None;
+        }
         // For ExactIn the fee is ceil(gross * f / D). For ExactOut
         // it is ceil(net * f / (D-f)), where net enters the pool.
         let (input, denominator) = match quantity {
@@ -83,6 +98,82 @@ impl Leg {
         }
         Some(points)
     }
+}
+
+pub(super) fn base_leg<'p>(
+    pools: &BTreeMap<&str, &'p Pool>,
+    edge: &xone_routing::Edge,
+) -> Option<(&'p Pool, bool)> {
+    if !matches!(
+        edge.protocol.as_str(),
+        slipstream_context::PROFILE | "uniswap-v3"
+    ) {
+        return None;
+    }
+    let pool = *pools.get(edge.pool_id.as_str())?;
+    let endpoint = if edge.zero_for_one {
+        &pool.token1
+    } else {
+        &pool.token0
+    };
+    (pool.chain_key == "evm:8453"
+        && pool.protocol == edge.protocol
+        && pool.token_behavior == "standard"
+        && pool.multi_asset.is_none()
+        && !super::transfers_managed_bpt(pool, pools)
+        && &edge.to == endpoint)
+        .then_some((pool, edge.zero_for_one))
+}
+
+// The view fee is specific to the origin of the captured Slipstream state.
+// It supplies only a starting split. The usual ordered evaluation still
+// enforces caller eligibility, tick crossings and the actual charged fees.
+pub(super) fn base_pair(
+    (left, (a, zero)): (usize, (&Pool, bool)),
+    (right, (b, other_zero)): (usize, (&Pool, bool)),
+    total: &BigUint,
+    quantity: Quantity,
+    can_continue: impl Fn() -> bool,
+) -> Vec<Vec<(usize, BigUint)>> {
+    if a.protocol == b.protocol
+        || a.pool_id == b.pool_id
+        || zero != other_zero
+        || a.token0 != b.token0
+        || a.token1 != b.token1
+    {
+        return Vec::new();
+    }
+    let leg = |pool: &Pool| {
+        if pool.protocol == slipstream_context::PROFILE {
+            let view = pool.slipstream_context.as_ref()?;
+            let fee = u64::from(view.view_swap_fee);
+            if fee >= DENOMINATOR || view.view_origin.is_empty() {
+                return None;
+            }
+            Leg::from_state(&view.core, zero, fee)
+        } else {
+            Leg::new(pool, zero)
+        }
+    };
+    let (Some(a), Some(b)) = (leg(a), leg(b)) else {
+        return Vec::new();
+    };
+    let Some((x, _)) =
+        equal_marginal_split(&a.with_fee(), &b.with_fee(), total, quantity, &can_continue)
+    else {
+        return Vec::new();
+    };
+    let y = total - &x;
+    if x.is_zero() || y.is_zero() || !can_continue() {
+        return Vec::new();
+    }
+    let mut plans = vec![vec![(left, x.clone()), (right, y.clone())]];
+    plans.extend(
+        rounded_neighbors((&a, left, &x), (&b, right, &y), quantity, can_continue)
+            .into_iter()
+            .take(super::MAX_BASE_MIXED_V3_PROPOSALS - 1),
+    );
+    plans
 }
 
 pub(super) fn neighbors(
@@ -107,6 +198,15 @@ pub(super) fn neighbors(
     let (Some(a), Some(b)) = (leg(*left), leg(*right)) else {
         return Vec::new();
     };
+    rounded_neighbors((&a, *left, x), (&b, *right, y), quantity, can_continue)
+}
+
+fn rounded_neighbors(
+    (a, left, x): (&Leg, usize, &BigUint),
+    (b, right, y): (&Leg, usize, &BigUint),
+    quantity: Quantity,
+    can_continue: impl Fn() -> bool,
+) -> Vec<Vec<(usize, BigUint)>> {
     let total = x + y;
     let score = |n: &BigUint| {
         let first = a.gross(n, quantity)?;
@@ -117,7 +217,7 @@ pub(super) fn neighbors(
         return Vec::new();
     };
     let mut scored = Vec::with_capacity(MAX_V3_ROUNDING_BOUNDARIES);
-    for (leg, amount, reverse) in [(&a, x, false), (&b, y, true)] {
+    for (leg, amount, reverse) in [(a, x, false), (b, y, true)] {
         let Some(points) = leg.endpoints(amount, quantity) else {
             continue;
         };
@@ -144,7 +244,7 @@ pub(super) fn neighbors(
     scored
         .into_iter()
         .take(MAX_V3_ROUNDING_PROPOSALS)
-        .map(|(_, _, n)| vec![(*left, n.clone()), (*right, &total - n)])
+        .map(|(_, _, n)| vec![(left, n.clone()), (right, &total - n)])
         .collect()
 }
 
@@ -169,6 +269,73 @@ mod tests {
         state.tick_words[0].bitmap = Amount(BigUint::from(1u8) << (256 - bit));
         state.tick_words[1].bitmap = Amount(BigUint::from(1u8) << bit);
         p
+    }
+
+    #[test]
+    fn base_active_pair_preserves_small_reverse_fills_and_honors_cutoff() {
+        let source: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../test/contracts/slipstream-context-wire.json"
+        ))
+        .unwrap();
+        let mut slip: Pool =
+            serde_json::from_value(source["vectors"][0]["snapshot"]["pools"][0].clone()).unwrap();
+        let mut uni = pool(500);
+        // Model inputs from Base 63180533. The API archive replay separately
+        // checks the complete states and caller-dependent swap semantics.
+        slip.chain_key = "evm:8453".into();
+        uni.chain_key.clone_from(&slip.chain_key);
+        uni.token0.clone_from(&slip.token0);
+        uni.token1.clone_from(&slip.token1);
+        let ctx = slip.slipstream_context.as_mut().unwrap();
+        ctx.view_swap_fee = 107;
+        ctx.core.sqrt_price_x96 = "3231566789543128223010768".parse().unwrap();
+        ctx.core.liquidity = "74011860228391170".parse().unwrap();
+        let state = uni.v3.as_mut().unwrap();
+        state.sqrt_price_x96 = "3231296745684788762824975".parse().unwrap();
+        state.liquidity = "971592948612778915".parse().unwrap();
+        let pools = [slip, uni];
+        let edges = pools.each_ref().map(|p| {
+            [Edge {
+                orca_two_hop: false,
+                from_token: None,
+                protocol: p.protocol.clone(),
+                pool_id: p.pool_id.clone(),
+                zero_for_one: false,
+                to: p.token0.clone(),
+            }]
+        });
+        for (quantity, atoms) in [
+            (Quantity::Input, 350_000_000u64),
+            (Quantity::Output, 210_000_000_000_000_000),
+        ] {
+            let total = Amount(atoms.into());
+            let proposals = off_grid_proposals(
+                &pools,
+                edges.iter().map(|p| p.as_slice()).enumerate(),
+                &total,
+                OptimizationLimits {
+                    parts: 20,
+                    max_splits: 2,
+                    max_evaluations: 64,
+                },
+                quantity,
+                || true,
+            );
+            let first = &proposals[0];
+            assert_eq!(first.len(), 2);
+            assert_eq!(first[1].0, 1);
+            assert!(first[1].1 > BigUint::from(atoms / 50));
+            assert!(first[1].1 < BigUint::from(atoms / 40));
+            assert_eq!(&first[0].1 + &first[1].1, total.0);
+            assert!(base_pair(
+                (0, (&pools[0], false)),
+                (1, (&pools[1], false)),
+                &total.0,
+                quantity,
+                || false,
+            )
+            .is_empty());
+        }
     }
 
     #[test]

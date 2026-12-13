@@ -24,7 +24,7 @@ fn api(pools: Vec<Pool>) -> Api {
 
 fn configured(pools: Vec<Pool>, splits: usize, parts: usize) -> Api {
     let snapshot = baseline(&pools[0].chain_key);
-    configured_snapshot(snapshot, pools, splits, parts)
+    configured_snapshot(snapshot, pools, splits, parts, None)
 }
 
 fn configured_snapshot(
@@ -32,6 +32,7 @@ fn configured_snapshot(
     pools: Vec<Pool>,
     splits: usize,
     parts: usize,
+    max_evaluations: Option<usize>,
 ) -> Api {
     let chain = &pools[0].chain_key;
     let mut cfg = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
@@ -40,6 +41,7 @@ fn configured_snapshot(
     cfg.config.routing.max_state_age_ms = 315360000000;
     cfg.config.routing.max_splits = splits;
     cfg.config.routing.split_parts = parts;
+    cfg.config.routing.max_allocation_evaluations = max_evaluations;
     cfg.config.api.quote_timeout_ms = 30000;
     let api = Api::new(cfg).unwrap();
     if let Some(state) = pools.iter().find_map(|p| p.lfj.as_ref()) {
@@ -492,9 +494,7 @@ async fn base_slipstream_rejects_unknown_origin_bad_code_and_aliases() {
     }
 }
 
-#[tokio::test]
-#[ignore = "requires XONE_GRID_REPORTS and XONE_BASE_PRESTATE from Base 63180533"]
-async fn archived_base_slipstream_and_uniswap_v3_beat_both_single_routes() {
+fn base_archive(parts: usize, max_evaluations: Option<usize>) -> (Api, [Pool; 2], Value) {
     use sha2::{Digest, Sha256};
     let prestate: Value = serde_json::from_slice(
         &std::fs::read(std::env::var_os("XONE_BASE_PRESTATE").unwrap()).unwrap(),
@@ -541,7 +541,20 @@ async fn archived_base_slipstream_and_uniswap_v3_beat_both_single_routes() {
     let digest = hex::encode(Sha256::digest(code));
     assert!(core.factory_code_sha256.is_empty() || core.factory_code_sha256 == digest);
     core.factory_code_sha256 = digest;
-    let api = configured_snapshot(snapshot, vec![first.clone(), other.clone()], 2, 8);
+    let api = configured_snapshot(
+        snapshot,
+        vec![first.clone(), other.clone()],
+        2,
+        parts,
+        max_evaluations,
+    );
+    (api, [first, other], block)
+}
+
+#[tokio::test]
+#[ignore = "requires XONE_GRID_REPORTS and XONE_BASE_PRESTATE from Base 63180533"]
+async fn archived_base_slipstream_and_uniswap_v3_beat_both_single_routes() {
+    let (api, [first, other], block) = base_archive(8, None);
     for (target, expected, output) in [
         (
             1_500_000_000,
@@ -557,6 +570,194 @@ async fn archived_base_slipstream_and_uniswap_v3_beat_both_single_routes() {
         verify_base_split(&api, [&first, &other], &block, target, expected, output).await;
     }
     export_options(&api, "base").await;
+}
+
+// The two pinned pools have no initialized tick between the starting
+// price and any of these fills. Round the net input before moving Q96.
+fn base_output(pool: &Pool, reverse: bool, input: u64) -> u64 {
+    use num_bigint::BigUint;
+    let (core, fee) = match &pool.slipstream_context {
+        Some(state) => (&state.core, u64::from(state.view_swap_fee)),
+        None => (pool.v3.as_ref().unwrap(), pool.fee_numerator),
+    };
+    let p = &core.sqrt_price_x96.0;
+    let l = &core.liquidity.0;
+    let q = BigUint::from(1u8) << 96usize;
+    let net = BigUint::from(input) * (1_000_000 - fee) / 1_000_000u64;
+    let scaled = &q * l;
+    let output = if reverse {
+        let delta = net * &q / l;
+        &scaled * &delta / (p * (p + &delta))
+    } else {
+        let divisor = &scaled + net * p;
+        let next = (&scaled * p + &divisor - 1u8) / divisor;
+        (p - next) * l / q
+    };
+    output.try_into().unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires XONE_GRID_REPORTS and XONE_BASE_PRESTATE from Base 63180533"]
+async fn archived_base_bidirectional_split_grid() {
+    check_base_grid(None, "XONE_BASE_GRID_OUTPUT").await;
+}
+
+#[tokio::test]
+#[ignore = "requires XONE_GRID_REPORTS and XONE_BASE_PRESTATE from Base 63180533"]
+async fn archived_base_bidirectional_limited_grid() {
+    // After two full fills there is room for five off-grid attempts before
+    // reserving the remaining work for the ordinary allocation grid.
+    check_base_grid(Some(12), "XONE_BASE_LIMITED_GRID_OUTPUT").await;
+}
+
+async fn check_base_grid(max_evaluations: Option<usize>, output: &str) {
+    const PARTS: usize = 20;
+    let (api, pools, block) = base_archive(PARTS, max_evaluations);
+    let first = &pools[0];
+    let mut rows = Vec::new();
+    let mut missed = Vec::new();
+    // Keep full-order alternatives inside the archived Uniswap observation
+    // window, including the tighter upper tick on the USDC input side.
+    for (reverse, sell, buy, cap) in [
+        (
+            false,
+            900_000_000_000_000_000u64,
+            1_500_000_000u64,
+            2_000_000_000_000_000_000u64,
+        ),
+        (true, 350_000_000, 210_000_000_000_000_000, 3_000_000_000),
+    ] {
+        for exact_out in [false, true] {
+            let mut req = request(BASE, reverse);
+            req["caller"] = json!(first.slipstream_context.as_ref().unwrap().view_origin);
+            req["sellToken"] = json!(if reverse {
+                &first.token1
+            } else {
+                &first.token0
+            });
+            req["buyToken"] = json!(if reverse {
+                &first.token0
+            } else {
+                &first.token1
+            });
+            let quote = if exact_out {
+                req["buyAmount"] = json!(buy.to_string());
+                req["maxSellAmount"] = json!(cap.to_string());
+                api.quote_exact_out(serde_json::from_value(req.clone()).unwrap())
+                    .await
+                    .unwrap()
+            } else {
+                let fields = req.as_object_mut().unwrap();
+                fields.remove("buyAmount");
+                fields.remove("maxSellAmount");
+                req["kind"] = json!("EXACT_IN");
+                req["sellAmount"] = json!(sell.to_string());
+                api.quote(serde_json::from_value(req.clone()).unwrap())
+                    .await
+                    .unwrap()
+            };
+            assert_eq!(quote["snapshotRef"]["block"], block);
+            let fixed = if exact_out { buy } else { sell };
+            let evaluate = if exact_out {
+                concentrated_input
+            } else {
+                base_output
+            };
+            let cost = |part| {
+                evaluate(&pools[0], reverse, part) + evaluate(&pools[1], reverse, fixed - part)
+            };
+            let better = if exact_out { u64::min } else { u64::max };
+            let single = better(cost(0), cost(fixed));
+            let grid = (0..=PARTS)
+                .map(|k| cost(fixed / PARTS as u64 * k as u64))
+                .reduce(better)
+                .unwrap();
+            let routes = quote["routes"].as_array().unwrap();
+            assert!((1..=2).contains(&routes.len()));
+            let mut seen = std::collections::BTreeSet::new();
+            let (mut sold, mut received) = (0u64, 0u64);
+            for route in routes {
+                let path = if exact_out { route } else { &route["path"] };
+                assert_eq!(path["edges"].as_array().unwrap().len(), 1);
+                let edge = &path["edges"][0];
+                let pool = pools.iter().find(|p| edge["pool_id"] == p.pool_id).unwrap();
+                assert!(seen.insert(&pool.pool_id));
+                assert_eq!(edge["zero_for_one"], !reverse);
+                let input = route["amount_in"].as_str().unwrap().parse::<u64>().unwrap();
+                let output = route["amount_out"]
+                    .as_str()
+                    .unwrap()
+                    .parse::<u64>()
+                    .unwrap();
+                assert!(input > 0 && output > 0);
+                let (part, result) = if exact_out {
+                    (output, input)
+                } else {
+                    (input, output)
+                };
+                assert_eq!(evaluate(pool, reverse, part), result);
+                sold += input;
+                received += output;
+            }
+            assert_eq!(quote["consumedIn"], sold.to_string());
+            assert_eq!(quote["grossBuyAmount"], received.to_string());
+            assert_eq!(quote["minBuyAmount"], received.to_string());
+            let selected = if exact_out {
+                assert_eq!(received, buy);
+                assert!(sold <= cap);
+                assert_eq!(quote["maxSellAmount"], sold.to_string());
+                assert_eq!(quote["unusedInputBudget"], (cap - sold).to_string());
+                sold
+            } else {
+                assert_eq!(sold, sell);
+                assert_eq!(quote["refund"], "0");
+                received
+            };
+            let quality = &quote["quality"];
+            let search = &quality["allocationSearch"];
+            let two_percent = cost(fixed - fixed / 50);
+            println!("reverse={reverse} exact_out={exact_out} selected={selected} single={single} grid={grid} two_percent={two_percent} evaluations={}/{} exhausted={} routes={}",
+                search["evaluations"], search["maxEvaluations"], search["budgetExhausted"], routes.len());
+            assert_eq!(search["splitParts"], PARTS);
+            if let Some(limit) = max_evaluations {
+                assert_eq!(
+                    quote["searchPolicyLimits"]["maxAllocationEvaluations"],
+                    limit
+                );
+                assert_eq!(search["maxEvaluations"], limit);
+                assert_eq!(search["evaluations"], limit);
+                assert_eq!(search["budgetExhausted"], true);
+                assert_eq!(quality["budgetExhausted"], true);
+                assert_eq!(search["exhaustiveWithinGrid"], false);
+                assert_eq!(search["refinementDeadlineHit"], false);
+                assert_eq!(better(selected, single), selected);
+            } else {
+                assert_eq!(better(selected, grid), selected);
+            }
+            let baseline = &quote["quality"]["singleRouteBaseline"];
+            let field = if exact_out {
+                "requiredSellAmount"
+            } else {
+                "grossBuyAmount"
+            };
+            assert_eq!(baseline[field], single.to_string());
+            assert_eq!(
+                baseline["selectedRawImprovement"],
+                selected.abs_diff(single).to_string()
+            );
+            if better(selected, two_percent) != selected {
+                missed.push((reverse, exact_out, selected, two_percent));
+            }
+            rows.push(quote_evidence(&api, req, quote).await);
+        }
+    }
+    if let Some(path) = std::env::var_os(output) {
+        write_archive(path, &json!({"rows":rows}));
+    }
+    assert!(
+        missed.is_empty(),
+        "better feasible 98/2 allocations: {missed:?}"
+    );
 }
 
 async fn verify_base_split(
@@ -1049,7 +1250,7 @@ async fn archived_avalanche_lfj_v3_multihop() {
     let core = v3.v3.as_mut().unwrap();
     assert!(core.factory_code_sha256.is_empty() || core.factory_code_sha256 == AVAX_V3_HASH);
     core.factory_code_sha256 = AVAX_V3_HASH.into();
-    let api = configured_snapshot(snapshot, vec![lfj.clone(), v3.clone()], 2, 4);
+    let api = configured_snapshot(snapshot, vec![lfj.clone(), v3.clone()], 2, 4, None);
     let mut rows = vec![];
     for (first, last_pool, target) in [(&lfj, &v3, "1000000"), (&v3, &lfj, "1000")] {
         let mut req = request(AVAX, false);

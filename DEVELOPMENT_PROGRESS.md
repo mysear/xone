@@ -1876,6 +1876,16 @@ Solana 免地址和带地址报价现分别重算搜索策略与实际预算。�
 
 EVM 涉及五个同块补充状态的派生快照，Solana 三个池使用不同槽位。[原同快照覆盖检查](integration/artifacts/local/quote-round202.Wneqvn/strict.json) 仍为 52/64，未通过。离线结果不计入现场验收，未证明跨池净额最优、实际生产指令执行或多链峰值性能。
 
+### 最佳兑换量第七十四轮（2026-12-13）
+
+[Base 同块双池](integration/README.md#base-同块双池拆单对照) 增加双向 ExactIn、ExactOut 的带地址计划与原池合约回放。针对独立直达的 Slipstream 上下文池和 Uniswap V3，使用当前流动性、平方根价格和调用者对应费率，估算两池边际收益相等的拆分点并考虑整数费用边界。每对最多增加两个候选，进入原预算逐笔重算，不用于证明金额上界。策略 /204 披露 32 条候选腿、32 对池、每对 4 个舍入边界和 2 个候选的上限。
+
+[旧版](integration/artifacts/local/quote-round203.3RmjqP/abase203.log)在常规预算下已能通过局部细化超过 98/2 对照。以 Base 63,180,533 及相同调用者、收款人和 20 份配置对比，[新版常规预算](integration/artifacts/local/quote-round203.3RmjqP/base-grid-vm.json) 卖出 350 USDC 时多收 50,682,974 wei，其余三格持平。[旧版 12 次评估](integration/artifacts/local/quote-round203.3RmjqP/aoldlimited203.log) 反向两格仍选单池。[新版同预算](integration/artifacts/local/quote-round203.3RmjqP/limited-vm.json) 四格均拆单并披露 ALLOCATION_LIMIT。卖出 0.9 WETH 多收 15 个 USDC 原子单位，买入 1,500 USDC 少付 14,250,966,899 wei。卖出 350 USDC 多收 14,268,314,099 wei，买入 0.21 WETH 少付 21 个 USDC 原子单位。以上均为相对旧版的毛额差，未扣网络费。
+
+两档 8 份计划的 32 次受控 VM 调用核对逐腿金额及两条整单路线。反向 Uniswap V3 的 8 次调用缺费用累计槽 0x2，经 getter 定位后按已有回放规则置零，未验证累计费用状态。代币账本和回调为测试合约，未签名广播。另有 2,000 USDC 旧样本缺整单观测槽证明，仍只核对两腿。初次校验发现协议视图摘要沿用旧能力模型，已按 /43 能力、池状态与父视图重新核对并修正。
+
+[统一回归](integration/artifacts/local/quote-round203.3RmjqP/asuite203.log) Rust 386 项通过、16 项默认忽略，另启用 Base 归档 3 项和固定网格 4 项通过。Python 网格和联合验收 19 项通过，两档 Base 变异测试各 4 项通过。[八链离线矩阵](integration/artifacts/local/quote-round203.3RmjqP/matrix.json) 68 份计划、64 格通过。[Geth 和前端](integration/artifacts/local/quote-round203.3RmjqP/ageth203.log) 含历史版本共 4 份共享报价通过，拒绝 152 份错配输入。独立复审、验收通过，主网现场验收后置。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

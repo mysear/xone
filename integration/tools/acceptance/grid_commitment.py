@@ -29,19 +29,24 @@ def _amount(value, bits):
 # one hop, one split and 10000 ms, the offline grids use 3, 4 and 1500 ms.
 GRID_LIMITS = '78e86a6f99703ca89bac35c267a25c1b89cd09f5bfe628597655bd1bd1c10371'
 PROCESS_LIMITS = '3cfbc4797cca5e507f9328d23ea541bb1b9171486794d02e94ff7e0b5867a0bd'
+# Fixed Base two-pool replay uses two splits, twenty parts and 30,000 ms.
+BASE_SPLIT_LIMITS = 'bbd27d082a403b2d46287c45613e5939b5977c89d9a367903f6ef19dc23fe2bc'
+BASE_LIMITED_LIMITS = 'ab13d28ac1f5156959f85fd322555051a9f8c29a0e4ae0177eddf5c03196f988'
 
 
 def verify_search_policy(req, q, *, profile='grid'):
     """Check the fixed search policy even on address-free estimates lacking a request hash."""
-    _require(profile in ('grid', 'process', 'solana'), 'unknown search profile')
+    fingerprints = dict(grid=GRID_LIMITS, process=PROCESS_LIMITS, solana=PROCESS_LIMITS,
+                        base_split=BASE_SPLIT_LIMITS, base_limited=BASE_LIMITED_LIMITS)
+    _require(profile in fingerprints, 'unknown search profile')
     if profile == 'solana':
         _require(req['chainKey'] == q['chainKey'] == 'solana:mainnet-beta', 'Solana archive chain')
     _require(req['kind'] in ('EXACT_IN', 'EXACT_OUT') and q['kind'] == req['kind'], 'quote direction')
     limits = q['searchPolicyLimits']
     version = limits['policyVersion']
-    _require(version in {f'quote-search-policy/{i}' for i in range(192, 204)}, 'search version')
+    _require(version in {f'quote-search-policy/{i}' for i in range(192, 205)}, 'search version')
     revision = int(version.split('/')[1])
-    if revision == 203:
+    if revision >= 203:
         forward, reverse = 'FORWARD_TOKEN_BEAM_V41', 'REVERSE_TOKEN_BEAM_V66'
     elif revision == 202:
         forward, reverse = 'FORWARD_TOKEN_BEAM_V40', 'REVERSE_TOKEN_BEAM_V65'
@@ -75,11 +80,15 @@ def verify_search_policy(req, q, *, profile='grid'):
         (200, 'v3FeeRounding', dict(scope='INDEPENDENT_SINGLE_HOP_UNISWAP_V3_PANCAKE_V3_PAIR',
                                    policy='ACTIVE_LIQUIDITY_INPUT_FEE_BOUNDARIES_WITH_ORDERED_REPLAY',
                                    maxBoundariesPerPair=4, maxProposalsPerPair=2)),
+        (204, 'baseMixedV3Split', dict(scope='BASE_SLIPSTREAM_CONTEXT_UNISWAP_V3_DIRECT_PAIR',
+                                     policy='ACTIVE_LIQUIDITY_EQUAL_MARGINAL_WITH_ORDERED_REPLAY',
+                                     maxLegs=32, maxPairs=32, maxBoundariesPerPair=4,
+                                     maxProposalsPerPair=2)),
     ):
         _require(_hash(limits.get(key)) == _hash(expected) if revision >= first else key not in limits, key)
         if first > 192:
             base.pop(key, None)
-    _require(_hash(base) == (GRID_LIMITS if profile == 'grid' else PROCESS_LIMITS), 'fixed search limits')
+    _require(_hash(base) == fingerprints[profile], 'fixed search limits')
     candidate = q['quality']['candidateSearch']
     hops = (req.get('constraints') or {}).get('maxHops', limits['maxHops'])
     effective = {key: limits[key] for key in ('maxCandidates', 'maxExpansions', 'maxPoolsPerHop')}
@@ -97,8 +106,8 @@ def verify_search_policy(req, q, *, profile='grid'):
     return search
 
 
-def _request_hash(req, q, out, process):
-    search = verify_search_policy(req, q, profile='process' if process else 'grid')
+def _request_hash(req, q, out, profile):
+    search = verify_search_policy(req, q, profile=profile)
     engine = 'xone-router-exact-out/0.1' if out else 'xone-router/0.1'
     _require(q['engineVersion'] == engine, 'quote engine')
     # Serde emits a null constraints field even when the wire request omitted it.
@@ -174,7 +183,7 @@ def _route(req, q, out, bits):
     return steps, protocols, pools, digest
 
 
-def _verify(req, q, plan, process):
+def _verify(req, q, plan, profile, check_routes):
     kind, chain, slip = req['kind'], req['chainKey'], req['slippageBps']
     out = kind == 'EXACT_OUT'
     _require(kind in ('EXACT_IN', 'EXACT_OUT') and q['kind'] == kind and q['chainKey'] == chain
@@ -192,7 +201,7 @@ def _verify(req, q, plan, process):
              and type(deadline) is int and snapshot['block']['timestamp_ms'] < deadline < 1 << 64
              and q['validity']['canonicalEpoch'] == snapshot['canonical_epoch']
              and q['validity']['maxBlock'] is None, 'snapshot or deadline')
-    request_hash = _request_hash(req, q, out, process)
+    request_hash = _request_hash(req, q, out, profile)
     bits = 64 if chain.startswith('solana:') else 256
     sold, bought = q['consumedIn'], q['grossBuyAmount']
     paid, received = _amount(sold, bits), _amount(bought, bits)
@@ -220,7 +229,7 @@ def _verify(req, q, plan, process):
     plan_hash = _hash(expected)
     _require(q['minBuyAmount'] == minimum and q['refund'] == '0' and q['planHash'] == plan_hash
              and _hash(plan) == _hash(dict(expected, plan_hash=plan_hash)), 'plan hash or limits')
-    steps, protocols, pools, settlement = _route(req, q, out, bits)
+    steps, protocols, pools, settlement = check_routes(req, q, out, bits)
     # These archive runs have neither a fee model nor a price book.
     costs = dict(unavailableReason='CHAIN_FEE_MODEL_NOT_IMPLEMENTED', gasUnits=None, gasNative=None,
                  l1DataNative=None, approvalNative=None, totalNativeEstimate=None, feeBreakdown=[],
@@ -248,6 +257,6 @@ def _verify(req, q, plan, process):
 def verify_grid_commitment(req, q, plan, *, process=False):
     """Require a complete fixed-grid commitment, raising ValueError on malformed input."""
     try:
-        _verify(req, q, plan, process)
+        _verify(req, q, plan, 'process' if process else 'grid', _route)
     except (KeyError, IndexError, TypeError, AttributeError) as exc:
         raise ValueError(f'grid commitment: invalid field {exc}') from exc

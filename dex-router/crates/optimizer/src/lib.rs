@@ -7,6 +7,7 @@ mod reserve_curve_bound;
 mod search;
 pub mod shared_v2;
 pub use cost_scoring::MAX_SPLIT_REFINEMENT_STARTS;
+pub const MAX_CURVES: usize = reserve_curve_bound::MAX_CURVES;
 pub use search::{
     optimize_with_admission, optimize_with_budgeted_candidate_checks, optimize_with_candidate_checks,
     optimize_with_costs, optimize_with_costs_and_refinement,
@@ -17,7 +18,7 @@ pub use search::{
     MAX_LOCAL_SPLIT_ORDER_SWAPS,
     MAX_LOCAL_SPLIT_ROUTE_REPLACEMENTS, MAX_OFF_GRID_CONFLICT_RETRIES, MAX_SHARED_CAPACITY_ORDERS,
     MAX_SHARED_CURVE_PAIRS, MAX_SHARED_INTEGER_PLANS, MAX_SHARED_PAIR_ATOMS, MAX_SPLITS,
-    MAX_V3_ROUNDING_BOUNDARIES, MAX_V3_ROUNDING_PROPOSALS,
+    MAX_BASE_MIXED_V3_PROPOSALS, MAX_V3_ROUNDING_BOUNDARIES, MAX_V3_ROUNDING_PROPOSALS,
 };
 use serde::{Deserialize, Serialize};
 use std::{

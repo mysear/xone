@@ -13,13 +13,20 @@ async function check(dir, kind) {
   const read = async file => JSON.parse(await readFile(join(dir, file), 'utf8'));
   const quote = parseQuoteResponse(await readFile(join(dir,'verified-quote.json'),'utf8'));
   const policy = quote.searchPolicyLimits?.policyVersion;
-  const tails = policy === 'quote-search-policy/203';
+  const baseMixed = policy === 'quote-search-policy/204';
+  const tails = baseMixed || policy === 'quote-search-policy/203';
   const compete = tails || policy === 'quote-search-policy/202';
   const reachable = compete || policy === 'quote-search-policy/201';
   const feeRounding = reachable || policy === 'quote-search-policy/200';
   const curveSeeded = feeRounding || policy === 'quote-search-policy/199';
   const fundableDirect = curveSeeded || policy === 'quote-search-policy/198';
   const feeSeedOrder = fundableDirect || policy === 'quote-search-policy/197';
+  assert.deepEqual(quote.searchPolicyLimits?.baseMixedV3Split, baseMixed ? {
+    scope:'BASE_SLIPSTREAM_CONTEXT_UNISWAP_V3_DIRECT_PAIR',
+    policy:'ACTIVE_LIQUIDITY_EQUAL_MARGINAL_WITH_ORDERED_REPLAY',
+    maxLegs:32, maxPairs:32, maxBoundariesPerPair:4,
+    maxProposalsPerPair:2,
+  } : undefined);
   assert.deepEqual(quote.searchPolicyLimits?.v3FeeRounding, feeRounding ? {
     scope:'INDEPENDENT_SINGLE_HOP_UNISWAP_V3_PANCAKE_V3_PAIR',
     policy:'ACTIVE_LIQUIDITY_INPUT_FEE_BOUNDARIES_WITH_ORDERED_REPLAY',

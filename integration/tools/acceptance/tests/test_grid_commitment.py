@@ -153,22 +153,44 @@ class EvmCommitmentTest(unittest.TestCase):
         sign()
         self.assertEqual(q, self.grid['rows'][0]['response'])
         original = limits['policyVersion']
-        versions = tuple(f'quote-search-policy/{i}' for i in range(200, 204))
-        if original in versions:
+        revision = int(original.split('/')[1])
+        versions = range(200, 205)
+        if revision in versions:
             # Use valid limits for the other version to isolate the strategy
             # mismatch, even when all downstream commitments are rebuilt.
             probes = limits['candidatePairProbePolicy']
             legacy = 'BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_AND_GAPS'
             tails = 'BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_GAPS_AND_TAILS'
+            mixed = dict(scope='BASE_SLIPSTREAM_CONTEXT_UNISWAP_V3_DIRECT_PAIR',
+                         policy='ACTIVE_LIQUIDITY_EQUAL_MARGINAL_WITH_ORDERED_REPLAY',
+                         maxLegs=32, maxPairs=32, maxBoundariesPerPair=4, maxProposalsPerPair=2)
+            if revision == 204:
+                for key in ('maxLegs', 'maxPairs', 'maxBoundariesPerPair', 'maxProposalsPerPair'):
+                    limits['baseMixedV3Split'] = {**mixed, key: mixed[key] + 1}
+                    sign()
+                    with self.assertRaisesRegex(ValueError, 'baseMixedV3Split'):
+                        verify(grid, self.cap, self.cap_sha, self.vm)
+                limits.pop('baseMixedV3Split')
+            else:
+                limits['baseMixedV3Split'] = mixed
+            sign()
+            with self.assertRaisesRegex(ValueError, 'baseMixedV3Split'):
+                verify(grid, self.cap, self.cap_sha, self.vm)
             for other in versions:
-                if other == original:
+                # /204 changes the policy but deliberately keeps /203's search strategies.
+                if other == revision or min(other, revision) >= 203:
                     continue
-                limits['policyVersion'] = other
-                limits['candidatePairProbePolicy'] = tails if other == 'quote-search-policy/203' else legacy
+                limits['policyVersion'] = f'quote-search-policy/{other}'
+                limits['candidatePairProbePolicy'] = tails if other >= 203 else legacy
+                if other == 204:
+                    limits['baseMixedV3Split'] = mixed
+                else:
+                    limits.pop('baseMixedV3Split', None)
                 sign()
                 with self.assertRaisesRegex(ValueError, 'search policy'):
                     verify(grid, self.cap, self.cap_sha, self.vm)
-            limits['policyVersion'] = original
+            limits.clear()
+            limits.update(self.grid['rows'][0]['response']['searchPolicyLimits'])
             limits['candidatePairProbePolicy'] = legacy if probes == tails else tails
             sign()
             with self.assertRaisesRegex(ValueError, 'candidatePairProbePolicy|fixed search limits'):
