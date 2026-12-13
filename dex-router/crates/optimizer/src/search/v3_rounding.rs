@@ -1,12 +1,12 @@
 //! Fee steps can be thousands of atoms apart. Probe their endpoints near
 //! the continuous split, then let the normal budgeted replay price each plan.
 use super::{ReserveSplitRoute, MAX_V3_ROUNDING_BOUNDARIES, MAX_V3_ROUNDING_PROPOSALS};
-use crate::constant_product_bound::PoolIndex;
+use crate::constant_product_bound::{shared_curve_starts, PoolIndex};
 use crate::reserve_curve_bound::{equal_marginal_split, split_proposals_limited, Curve, Quantity};
 use num_bigint::BigUint;
 use num_traits::Zero;
 use std::collections::BTreeMap;
-use xone_domain::{slipstream_context, v3::V3State, Pool};
+use xone_domain::{slipstream_context, v3::V3State, Amount, Pool};
 use xone_routing::Edge;
 
 const DENOMINATOR: u64 = 1_000_000;
@@ -198,9 +198,71 @@ pub(super) fn ordinary_v3(edge: &Edge) -> bool {
     matches!(edge.protocol.as_str(), "uniswap-v3" | "pancake-v3")
 }
 
-// Compose only for independent routes already admitted by the reserve scan.
-// The active band can end during a fill, so these curves stay local to
-// proposal generation and never reach the optimality proof.
+// Compose only paths admitted by the reserve scan. The active band can
+// end during a fill, so these curves never reach the optimality proof.
+fn active_curve(
+    index: &PoolIndex<'_>,
+    edges: &[Edge],
+    can_continue: impl Fn() -> bool,
+) -> Option<Curve> {
+    let mut path = Curve {
+        input: 1u8.into(),
+        output: 1u8.into(),
+        curvature: BigUint::zero(),
+    };
+    for edge in edges {
+        if !can_continue() {
+            return None;
+        }
+        let step = if ordinary_v3(edge) {
+            let pool = index.pools_by_id().get(edge.pool_id.as_str())?;
+            Leg::new(pool, edge.zero_for_one)?.with_fee()
+        } else {
+            index.split_step_curve(edge, &can_continue)?
+        };
+        // For f(x) = Ax/(B+Cx), compose step(path(x)) in route order.
+        path.curvature = &step.input * path.curvature + step.curvature * &path.output;
+        path.input *= step.input;
+        path.output *= step.output;
+    }
+    Some(path)
+}
+
+pub(super) fn active_shared_starts(
+    index: &PoolIndex<'_>,
+    branches: [&[Edge]; 2],
+    specified_segment: Option<&[Edge]>,
+    amount: &Amount,
+    quantity: Quantity,
+    can_continue: impl Fn() -> bool,
+) -> Option<[[BigUint; 2]; 2]> {
+    if !can_continue()
+        || !branches
+            .into_iter()
+            .chain(specified_segment)
+            .flatten()
+            .any(ordinary_v3)
+    {
+        return None;
+    }
+    // Strip the common edges before composing. Only a segment on the
+    // specified side affects the units in which the branches compete.
+    let left = active_curve(index, branches[0], &can_continue)?;
+    let right = active_curve(index, branches[1], &can_continue)?;
+    let shared = match specified_segment {
+        Some(edges) => Some(active_curve(index, edges, &can_continue)?),
+        None => None,
+    };
+    shared_curve_starts(
+        &left,
+        &right,
+        shared.as_ref(),
+        amount,
+        quantity,
+        can_continue,
+    )
+}
+
 pub(super) fn active_routes(
     index: &PoolIndex<'_>,
     routes: &[&ReserveSplitRoute<'_>],
@@ -214,32 +276,9 @@ pub(super) fn active_routes(
     }
     let mut curves = Vec::with_capacity(routes.len());
     for route in routes {
-        let mut path = Curve {
-            input: 1u8.into(),
-            output: 1u8.into(),
-            curvature: BigUint::zero(),
+        let Some(path) = active_curve(index, route.edges, &can_continue) else {
+            return Vec::new();
         };
-        for edge in route.edges {
-            if !can_continue() {
-                return Vec::new();
-            }
-            let step = if ordinary_v3(edge) {
-                index
-                    .pools_by_id()
-                    .get(edge.pool_id.as_str())
-                    .and_then(|pool| Leg::new(pool, edge.zero_for_one))
-                    .map(|leg| leg.with_fee())
-            } else {
-                index.split_step_curve(edge, &can_continue)
-            };
-            let Some(step) = step else {
-                return Vec::new();
-            };
-            // For f(x) = Ax/(B+Cx), compose step(path(x)) in route order.
-            path.curvature = &step.input * path.curvature + step.curvature * &path.output;
-            path.input *= step.input;
-            path.output *= step.output;
-        }
         curves.push(path);
     }
     let Some(best) = curves
@@ -343,6 +382,8 @@ fn rounded_neighbors(
 
 #[cfg(test)]
 mod portfolio_tests;
+#[cfg(test)]
+mod shared_tests;
 
 #[cfg(test)]
 mod tests {

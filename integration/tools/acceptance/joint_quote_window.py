@@ -187,7 +187,8 @@ def fetch_quote(base, token, quote, timeout):
         return response.code, value
 
 
-ACTIVE_ROUTE_POLICIES = ("quote-search-policy/206",)
+ACTIVE_SHARED_POLICIES = ("quote-search-policy/207",)
+ACTIVE_ROUTE_POLICIES = ("quote-search-policy/206", *ACTIVE_SHARED_POLICIES)
 ACTIVE_CENTER_POLICIES = ("quote-search-policy/205", *ACTIVE_ROUTE_POLICIES)
 BASE_MIXED_POLICIES = ("quote-search-policy/204", *ACTIVE_CENTER_POLICIES)
 TAIL_PROBE_POLICIES = ("quote-search-policy/203", *BASE_MIXED_POLICIES)
@@ -206,6 +207,21 @@ def audit_shared_search(quote):
     probes = ("BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_GAPS_AND_TAILS" if version in TAIL_PROBE_POLICIES
               else "BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_AND_GAPS")
     require(limits.get("candidatePairProbePolicy") == probes, "invalid candidate pair probe policy")
+    active_shared = version in ACTIVE_SHARED_POLICIES
+    seeds = limits.get("sharedCurveSeeds")
+    if active_shared or "sharedCurveSeeds" in limits:
+        require(isinstance(seeds, dict)
+                and digest(seeds.get("maxProposalsPerPair")) == digest(8 if active_shared else 4),
+                "invalid shared curve proposal cap")
+    if active_shared:
+        require(digest(seeds.get("maxPairs")) == digest(4), "invalid shared curve pair cap")
+        require(digest(limits.get("v3ActiveSharedSplit")) == digest({
+            "scope": "SHARED_PREFIX_OR_SUFFIX_WITH_UNISWAP_V3_OR_PANCAKE_V3",
+            "policy": "ACTIVE_LIQUIDITY_EQUAL_MARGINAL_BOTH_ORDERS_AND_NEIGHBORS_THEN_RESERVE_BOUND",
+            "maxPairs": 4, "maxProposalsPerPair": 4,
+        }), "invalid V3 active shared split policy")
+    else:
+        require("v3ActiveSharedSplit" not in limits, "legacy policy claims V3 active shared split")
     if version in ACTIVE_ROUTE_POLICIES:
         require(digest(limits.get("v3ActiveRouteSplit")) == digest({
             "scope": "INDEPENDENT_ROUTES_WITH_UNISWAP_V3_OR_PANCAKE_V3_EXCEPT_DIRECT_V3_PAIR",

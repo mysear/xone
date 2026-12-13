@@ -651,27 +651,7 @@ impl PoolIndex<'_> {
             Some(segment) => Some(max_path_rate(&self.by_id, [segment], &can_continue)?.curves.pop()?),
             None => None,
         };
-        let total = match &shared {
-            Some(curve) => Amount::checked(curve.branch_total(&amount.0, quantity)?).ok()?,
-            None => amount.clone(),
-        };
-        if total.0 <= BigUint::one() {
-            return None;
-        }
-        let (x, exact) = reserve_curve_bound::equal_marginal_split(
-            left, right, &total.0, quantity, can_continue,
-        )?;
-        let y = total.0 - &x;
-        let Some(shared) = shared else {
-            return Some([[x.clone(), y.clone()], [x + 1u8, y - 1u8]]);
-        };
-        // Each order starts with untouched reserves. At a fractional
-        // crossing, total - floor(left) rounds the right branch UP.
-        // Floor both first fills before mapping through the shared curve.
-        let right_first = if exact { y } else { y - 1u8 };
-        let a = shared.first_fill(&x, quantity)?;
-        let b = shared.first_fill(&right_first, quantity)?;
-        Some([[a.clone(), b.clone()], [a + 1u8, b + 1u8]])
+        shared_curve_starts(left, right, shared.as_ref(), amount, quantity, can_continue)
     }
 
     pub(super) fn reserve_split_proposals<'a>(
@@ -694,6 +674,39 @@ impl PoolIndex<'_> {
             can_continue,
         )
     }
+}
+
+/// Convert both branch allocations to first fills in the requested units.
+/// The second route must still replay against the first route's pool updates.
+pub(super) fn shared_curve_starts(
+    left: &Curve,
+    right: &Curve,
+    shared: Option<&Curve>,
+    amount: &Amount,
+    quantity: Quantity,
+    can_continue: impl Fn() -> bool,
+) -> Option<[[BigUint; 2]; 2]> {
+    let total = match shared {
+        Some(curve) => Amount::checked(curve.branch_total(&amount.0, quantity)?).ok()?,
+        None => amount.clone(),
+    };
+    if total.0 <= BigUint::one() {
+        return None;
+    }
+    let (x, exact) = reserve_curve_bound::equal_marginal_split(
+        left, right, &total.0, quantity, can_continue,
+    )?;
+    let y = total.0 - &x;
+    let Some(shared) = shared else {
+        return Some([[x.clone(), y.clone()], [x + 1u8, y - 1u8]]);
+    };
+    // Each order starts with untouched reserves. At a fractional
+    // crossing, total - floor(left) rounds the right branch UP.
+    // Floor both first fills before mapping through the shared curve.
+    let right_first = if exact { y } else { y - 1u8 };
+    let a = shared.first_fill(&x, quantity)?;
+    let b = shared.first_fill(&right_first, quantity)?;
+    Some([[a.clone(), b.clone()], [a + 1u8, b + 1u8]])
 }
 
 fn evaluate_index<'a>(

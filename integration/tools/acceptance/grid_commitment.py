@@ -44,7 +44,7 @@ def verify_search_policy(req, q, *, profile='grid'):
     _require(req['kind'] in ('EXACT_IN', 'EXACT_OUT') and q['kind'] == req['kind'], 'quote direction')
     limits = q['searchPolicyLimits']
     version = limits['policyVersion']
-    _require(version in {f'quote-search-policy/{i}' for i in range(192, 207)}, 'search version')
+    _require(version in {f'quote-search-policy/{i}' for i in range(192, 208)}, 'search version')
     revision = int(version.split('/')[1])
     if revision >= 203:
         forward, reverse = 'FORWARD_TOKEN_BEAM_V41', 'REVERSE_TOKEN_BEAM_V66'
@@ -61,6 +61,11 @@ def verify_search_policy(req, q, *, profile='grid'):
     strategy = reverse if req['kind'] == 'EXACT_OUT' else forward
     base = dict(limits)
     del base['policyVersion']
+    if revision >= 207:
+        seeds = limits.get('sharedCurveSeeds')
+        _require(isinstance(seeds, dict) and _hash(seeds.get('maxProposalsPerPair')) == _hash(8),
+                 'sharedCurveSeeds')
+        base['sharedCurveSeeds'] = dict(seeds, maxProposalsPerPair=4)
     if revision >= 203:
         _require(limits.get('candidatePairProbePolicy') == 'BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_GAPS_AND_TAILS',
                  'candidatePairProbePolicy')
@@ -92,6 +97,10 @@ def verify_search_policy(req, q, *, profile='grid'):
             scope='INDEPENDENT_ROUTES_WITH_UNISWAP_V3_OR_PANCAKE_V3_EXCEPT_DIRECT_V3_PAIR',
             policy='ACTIVE_LIQUIDITY_COMPOSED_CURVES_THEN_RESERVE_BOUND',
             maxRoutes=32, maxProposalsPerSubset=2)),
+        (207, 'v3ActiveSharedSplit', dict(
+            scope='SHARED_PREFIX_OR_SUFFIX_WITH_UNISWAP_V3_OR_PANCAKE_V3',
+            policy='ACTIVE_LIQUIDITY_EQUAL_MARGINAL_BOTH_ORDERS_AND_NEIGHBORS_THEN_RESERVE_BOUND',
+            maxPairs=4, maxProposalsPerPair=4)),
     ):
         _require(_hash(limits.get(key)) == _hash(expected) if revision >= first else key not in limits, key)
         if first > 192:

@@ -240,6 +240,7 @@ fn verify(
             Some("quote-search-policy/204") => 204,
             Some("quote-search-policy/205") => 205,
             Some("quote-search-policy/206") => 206,
+            Some("quote-search-policy/207") => 207,
             _ => return Err("PROJECT_SEARCH_POLICY".into()),
         };
         let (forward, reverse) = if version >= 203 {
@@ -282,6 +283,11 @@ fn verify(
             rounding["centerPolicy"] = "ACTIVE_LIQUIDITY_EQUAL_MARGINAL_THEN_RESERVE_BOUND".into();
             rounding["maxActiveCentersPerPair"] = 1.into();
         }
+        let active_shared = json!({
+            "scope":"SHARED_PREFIX_OR_SUFFIX_WITH_UNISWAP_V3_OR_PANCAKE_V3",
+            "policy":"ACTIVE_LIQUIDITY_EQUAL_MARGINAL_BOTH_ORDERS_AND_NEIGHBORS_THEN_RESERVE_BOUND",
+            "maxPairs":4,"maxProposalsPerPair":4,
+        });
         let active_routes = json!({
             "scope":"INDEPENDENT_ROUTES_WITH_UNISWAP_V3_OR_PANCAKE_V3_EXCEPT_DIRECT_V3_PAIR",
             "policy":"ACTIVE_LIQUIDITY_COMPOSED_CURVES_THEN_RESERVE_BOUND",
@@ -298,11 +304,16 @@ fn verify(
         } else {
             "BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_AND_GAPS"
         };
+        let shared_cap = if version >= 207 { 8 } else { 4 };
         if *announced != strategy
             || limits["candidatePairProbePolicy"] != probes
             || limits.get("baseMixedV3Split") != (version >= 204).then_some(&base_mixed_v3)
             || limits.get("v3FeeRounding") != (version >= 200).then_some(&rounding)
             || limits.get("v3ActiveRouteSplit") != (version >= 206).then_some(&active_routes)
+            || limits.get("v3ActiveSharedSplit") != (version >= 207).then_some(&active_shared)
+            || (version >= 207 && limits["sharedCurveSeeds"]["maxPairs"] != 4)
+            || ((version >= 207 || limits.get("sharedCurveSeeds").is_some())
+                && limits["sharedCurveSeeds"]["maxProposalsPerPair"] != shared_cap)
             || limits.get("singleRouteCostSeedOrder") != (version >= 197).then_some(&fee_order)
             || limits.get("finalCandidateRetentionPolicy") != (version >= 196).then_some(&direct)
             || limits.get("sharedV2BranchSearch") != (version >= 194).then_some(&branches)

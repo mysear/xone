@@ -13,7 +13,11 @@ async function check(dir, kind) {
   const read = async file => JSON.parse(await readFile(join(dir, file), 'utf8'));
   const quote = parseQuoteResponse(await readFile(join(dir,'verified-quote.json'),'utf8'));
   const policy = quote.searchPolicyLimits?.policyVersion;
-  const activeRoutes = policy === 'quote-search-policy/206';
+  const activeShared = policy === 'quote-search-policy/207';
+  const seeds = quote.searchPolicyLimits?.sharedCurveSeeds;
+  if (activeShared || seeds !== undefined) assert.equal(seeds?.maxProposalsPerPair, activeShared ? 8 : 4);
+  if (activeShared) assert.equal(seeds?.maxPairs, 4);
+  const activeRoutes = activeShared || policy === 'quote-search-policy/206';
   const activeCenter = activeRoutes || policy === 'quote-search-policy/205';
   const baseMixed = activeCenter || policy === 'quote-search-policy/204';
   const tails = baseMixed || policy === 'quote-search-policy/203';
@@ -23,6 +27,11 @@ async function check(dir, kind) {
   const curveSeeded = feeRounding || policy === 'quote-search-policy/199';
   const fundableDirect = curveSeeded || policy === 'quote-search-policy/198';
   const feeSeedOrder = fundableDirect || policy === 'quote-search-policy/197';
+  assert.deepEqual(quote.searchPolicyLimits?.v3ActiveSharedSplit, activeShared ? {
+    scope:'SHARED_PREFIX_OR_SUFFIX_WITH_UNISWAP_V3_OR_PANCAKE_V3',
+    policy:'ACTIVE_LIQUIDITY_EQUAL_MARGINAL_BOTH_ORDERS_AND_NEIGHBORS_THEN_RESERVE_BOUND',
+    maxPairs:4, maxProposalsPerPair:4,
+  } : undefined);
   assert.deepEqual(quote.searchPolicyLimits?.v3ActiveRouteSplit, activeRoutes ? {
     scope:'INDEPENDENT_ROUTES_WITH_UNISWAP_V3_OR_PANCAKE_V3_EXCEPT_DIRECT_V3_PAIR',
     policy:'ACTIVE_LIQUIDITY_COMPOSED_CURVES_THEN_RESERVE_BOUND',

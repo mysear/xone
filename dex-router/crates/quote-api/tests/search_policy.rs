@@ -356,7 +356,12 @@ async fn quotes_and_estimates_publish_the_same_policy_and_effective_request_limi
                 }
                 .unwrap();
                 let limits = &quote["searchPolicyLimits"];
-                assert_eq!(limits["policyVersion"], "quote-search-policy/206");
+                assert_eq!(limits["policyVersion"], "quote-search-policy/207");
+                assert_eq!(limits["v3ActiveSharedSplit"], json!({
+                    "scope": "SHARED_PREFIX_OR_SUFFIX_WITH_UNISWAP_V3_OR_PANCAKE_V3",
+                    "policy": "ACTIVE_LIQUIDITY_EQUAL_MARGINAL_BOTH_ORDERS_AND_NEIGHBORS_THEN_RESERVE_BOUND",
+                    "maxPairs": 4, "maxProposalsPerPair": 4,
+                }));
                 assert_eq!(limits["v3ActiveRouteSplit"], json!({
                     "scope": "INDEPENDENT_ROUTES_WITH_UNISWAP_V3_OR_PANCAKE_V3_EXCEPT_DIRECT_V3_PAIR",
                     "policy": "ACTIVE_LIQUIDITY_COMPOSED_CURVES_THEN_RESERVE_BOUND",
@@ -391,7 +396,7 @@ async fn quotes_and_estimates_publish_the_same_policy_and_effective_request_limi
                 let seeds = &limits["sharedCurveSeeds"];
                 assert_eq!(seeds["minAmountExclusive"], 128);
                 assert_eq!(seeds["maxPairs"], 4);
-                assert_eq!(seeds["maxProposalsPerPair"], 4);
+                assert_eq!(seeds["maxProposalsPerPair"], 8);
                 assert_eq!(seeds["exactIn"], "SHARED_SUFFIX");
                 assert_eq!(seeds["exactOut"], "SHARED_PREFIX");
                 assert_eq!(seeds["mapped"]["exactIn"], "SHARED_PREFIX");

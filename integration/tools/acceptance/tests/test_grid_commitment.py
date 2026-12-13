@@ -154,7 +154,7 @@ class EvmCommitmentTest(unittest.TestCase):
         self.assertEqual(q, self.grid['rows'][0]['response'])
         original = limits['policyVersion']
         revision = int(original.split('/')[1])
-        versions = range(200, 207)
+        versions = range(200, 208)
         if revision in versions:
             # Use valid limits for the other version to isolate the strategy
             # mismatch, even when all downstream commitments are rebuilt.
@@ -199,6 +199,41 @@ class EvmCommitmentTest(unittest.TestCase):
                 limits['v3ActiveRouteSplit'] = routes
             else:
                 del limits['v3ActiveRouteSplit']
+            shared = dict(scope='SHARED_PREFIX_OR_SUFFIX_WITH_UNISWAP_V3_OR_PANCAKE_V3',
+                          policy='ACTIVE_LIQUIDITY_EQUAL_MARGINAL_BOTH_ORDERS_AND_NEIGHBORS_THEN_RESERVE_BOUND',
+                          maxPairs=4, maxProposalsPerPair=4)
+            if revision >= 207:
+                limits['sharedCurveSeeds']['maxProposalsPerPair'] = 4
+                sign()
+                with self.assertRaisesRegex(ValueError, 'sharedCurveSeeds'):
+                    verify(grid, self.cap, self.cap_sha, self.vm)
+                limits['sharedCurveSeeds']['maxProposalsPerPair'] = 8
+                limits['sharedCurveSeeds']['maxPairs'] = 5
+                sign()
+                with self.assertRaisesRegex(ValueError, 'fixed search limits'):
+                    verify(grid, self.cap, self.cap_sha, self.vm)
+                limits['sharedCurveSeeds']['maxPairs'] = 4
+                for altered in (dict(shared, maxPairs=5), dict(shared, maxProposalsPerPair=3),
+                                dict(shared, scope='ALL_ROUTES'), dict(shared, policy='RESERVE_BOUND_ONLY')):
+                    limits['v3ActiveSharedSplit'] = altered
+                    sign()
+                    with self.assertRaisesRegex(ValueError, 'v3ActiveSharedSplit'):
+                        verify(grid, self.cap, self.cap_sha, self.vm)
+                del limits['v3ActiveSharedSplit']
+            else:
+                limits['sharedCurveSeeds']['maxProposalsPerPair'] = 8
+                sign()
+                with self.assertRaisesRegex(ValueError, 'fixed search limits'):
+                    verify(grid, self.cap, self.cap_sha, self.vm)
+                limits['sharedCurveSeeds']['maxProposalsPerPair'] = 4
+                limits['v3ActiveSharedSplit'] = shared
+            sign()
+            with self.assertRaisesRegex(ValueError, 'v3ActiveSharedSplit'):
+                verify(grid, self.cap, self.cap_sha, self.vm)
+            if revision >= 207:
+                limits['v3ActiveSharedSplit'] = shared
+            else:
+                del limits['v3ActiveSharedSplit']
             if revision >= 204:
                 for key in ('maxLegs', 'maxPairs', 'maxBoundariesPerPair', 'maxProposalsPerPair'):
                     limits['baseMixedV3Split'] = {**mixed, key: mixed[key] + 1}
@@ -212,12 +247,17 @@ class EvmCommitmentTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'baseMixedV3Split'):
                 verify(grid, self.cap, self.cap_sha, self.vm)
             for other in versions:
-                # /204 through /206 retain /203's search strategies.
+                # /204 through /207 retain /203's search strategies.
                 if other == revision or min(other, revision) >= 203:
                     continue
                 limits['policyVersion'] = f'quote-search-policy/{other}'
                 limits['candidatePairProbePolicy'] = tails if other >= 203 else legacy
                 limits['v3FeeRounding'] = active_rounding if other >= 205 else legacy_rounding
+                limits['sharedCurveSeeds']['maxProposalsPerPair'] = 8 if other >= 207 else 4
+                if other >= 207:
+                    limits['v3ActiveSharedSplit'] = shared
+                else:
+                    limits.pop('v3ActiveSharedSplit', None)
                 if other >= 206:
                     limits['v3ActiveRouteSplit'] = routes
                 else:

@@ -1906,6 +1906,16 @@ Base 63,180,533 复查了 35 份压缩归档与 21 份同存储根 JSON。Uniswa
 
 [统一回归](integration/artifacts/local/quote-round206.IacFTF/suite206.log) 396 项通过，30 项忽略，0 项失败。审查追加不同价格、深度和费率的双跳顺序反例，修复测试夹具所有权错误后[定向复验](integration/artifacts/local/quote-round206.IacFTF/fixopt206.log) 8 项通过。[跨链本地回放](integration/artifacts/local/quote-round206.IacFTF/grid206.log) 核对 EVM 52 格、Solana 本地 Bank 12 格，[以太坊双跳](integration/artifacts/local/quote-round206.IacFTF/eth206.log) 10 份计划通过。独立复核 154 条报价的策略披露，代码复审与验收无阻断。主网和部署现场范围不变。
 
+### 最佳兑换量第七十七轮（2026-12-13）
+
+[共享池拆单](dex-router/crates/optimizer/src/search/v3_rounding.rs) 将普通 Uniswap V3 和 Pancake V3 活跃流动性候选扩展到共用首段或尾段的两条路线。先在分支相交的代币单位下求等边际分配。若固定金额位于共享段，分别换算两种执行顺序的第一笔金额。策略 /207 保留原窗口方案，最多检查四对路线，每对新增至多四项、合计至多八项。按实际顺序更新同一物理池，仍以整单重放计价。旧版校验拒绝冒用新版上限。
+
+[独立复算](dex-router/crates/optimizer/src/search/v3_rounding/shared_tests.rs) 在构造的 200 亿原子单位订单上检查两种执行顺序、共享池逐次价格与金额守恒。每格评估 16 次，与 19 种拆分的两种顺序及两种整单报价相比，共享尾段 ExactIn 多收 90,269、ExactOut 少付 86,495，共享首段分别多收 65,757、少付 98,411 个原子单位。此比较为毛额，未计入网络费。
+
+[八链单池矩阵](integration/artifacts/local/quote-round207.dza9kX/matrix.json) 以 /207 核对 68 份带地址计划，16 个组合的双向 ExactIn 和 ExactOut 共 64 格与 EVM 原池合约及 Solana 原程序比较，输入输出差均为零。[Solana 三个归档](integration/artifacts/local/quote-round207.dza9kX/verified.json) 来自不同槽位，不覆盖同节点冻结 Bank、现场时效或真实交易。[以太坊双跳](integration/artifacts/local/quote-round207.dza9kX/eth207.log) 10 份计划与 6 个保护边界通过。[Base 双池](integration/artifacts/local/quote-round207.dza9kX/base207.log) 四格及四项变异测试通过，受控回调及缺失累计费用槽的限制沿用第七十四轮。[集中回归](integration/artifacts/local/quote-round207.dza9kX/suite207.log) 342 项通过，27 项默认忽略，0 项失败。独立审查与验收通过。
+
+下一轮按第二阶段退出条件汇总同一版本的原始回放，复核共享池执行顺序、费用计价及相对整单的净额、预算截断和执行计划交接。现场验收仍单列。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

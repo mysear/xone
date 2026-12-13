@@ -275,6 +275,8 @@ node integration/tools/acceptance/arbitrum_v3.cjs "$out/replay" dex-router/targe
 
 从 `quote-search-policy/206` 起，`searchPolicyLimits.v3ActiveRouteSplit` 披露多池和多跳的拆单策略。含 Uniswap V3 或 Pancake V3 的独立路线集合可按当前活跃流动性组合逐跳曲线。每个集合最多考虑 32 条路线，最多新增两个分配方案，保留原上界曲线给出的候选。恰好两条单跳普通 V3 路线仍使用上面的双池策略。新候选沿用整单评估预算和最大拆单数，实际成交量按池逐跳重算。
 
+从 `quote-search-policy/207` 起，`searchPolicyLimits.v3ActiveSharedSplit` 披露共享前缀或后缀的拆单策略。两条分支按当前活跃流动性估算等边际分配。ExactIn 共享前缀、ExactOut 共享后缀时，还要通过共享段换算分支金额。若分支或参与换算的共享段包含 Uniswap V3 或 Pancake V3，先尝试活跃流动性方案，再保留原窗口上界候选。共享曲线搜索合计最多考虑 4 对路线，每对按两种执行顺序及相邻原子金额最多新增 4 个方案。计入原有候选，`sharedCurveSeeds.maxProposalsPerPair` 的总上限为 8。整单评估沿用原预算，按执行顺序更新同一物理池的状态。
+
 沿用上面的依赖和构建产物，在仓库根目录执行。
 
 ```bash

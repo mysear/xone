@@ -67,7 +67,7 @@ impl Api {
     }
 }
 
-const SEARCH_POLICY_VERSION: &str = "quote-search-policy/206";
+const SEARCH_POLICY_VERSION: &str = "quote-search-policy/207";
 const CANDIDATE_RESERVE_DIVISOR: u32 = 2;
 const ALLOCATION_RESERVE_DIVISOR: u32 = 4;
 const EVIDENCE_RESERVE_DIVISOR: u32 = 2;
@@ -119,6 +119,12 @@ pub(super) fn search_policy_limits(config: &xone_config::ConfigSnapshot) -> Valu
         "solanaCandidateCostAttemptTimeoutMs": candidate_costs::fee_attempt_timeout_ms(&config.simulation, true),
     });
     limits["policyVersion"] = SEARCH_POLICY_VERSION.into();
+    limits["v3ActiveSharedSplit"] = json!({
+        "scope": "SHARED_PREFIX_OR_SUFFIX_WITH_UNISWAP_V3_OR_PANCAKE_V3",
+        "policy": "ACTIVE_LIQUIDITY_EQUAL_MARGINAL_BOTH_ORDERS_AND_NEIGHBORS_THEN_RESERVE_BOUND",
+        "maxPairs": xone_optimizer::MAX_SHARED_CURVE_PAIRS,
+        "maxProposalsPerPair": xone_optimizer::MAX_V3_ACTIVE_SHARED_PROPOSALS,
+    });
     limits["v3ActiveRouteSplit"] = json!({
         "scope": "INDEPENDENT_ROUTES_WITH_UNISWAP_V3_OR_PANCAKE_V3_EXCEPT_DIRECT_V3_PAIR",
         "policy": "ACTIVE_LIQUIDITY_COMPOSED_CURVES_THEN_RESERVE_BOUND",
@@ -172,7 +178,7 @@ pub(super) fn search_policy_limits(config: &xone_config::ConfigSnapshot) -> Valu
         },
         "minAmountExclusive": xone_optimizer::MAX_SHARED_PAIR_ATOMS.max(config.routing.split_parts),
         "maxPairs": xone_optimizer::MAX_SHARED_CURVE_PAIRS,
-        "maxProposalsPerPair": 4,
+        "maxProposalsPerPair": 4 + xone_optimizer::MAX_V3_ACTIVE_SHARED_PROPOSALS,
     });
     limits["offGridPendingScope"] = "QUEUED_UNEVALUATED_PLANS_ONLY".into();
     limits["capacityOrderPolicy"] = "ONE_REJECTED_EQUAL_PAIR_RETRY_PRESERVING_GRID_BUDGET".into();

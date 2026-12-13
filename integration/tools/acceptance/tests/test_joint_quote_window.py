@@ -247,6 +247,46 @@ class QuoteWindowTest(unittest.TestCase):
             limits["v3ActiveRouteSplit"] = routes
             commit(*strategies)
             self.assertEqual(joint.audit_shared_search(self.quote), rows)
+        limits["sharedCurveSeeds"] = dict(maxPairs=4, maxProposalsPerPair=8)
+        commit(*strategies)
+        with self.assertRaisesRegex(ValueError, "invalid shared curve proposal cap"):
+            joint.audit_shared_search(self.quote)
+        limits["sharedCurveSeeds"]["maxProposalsPerPair"] = 4
+        commit(*strategies)
+        self.assertEqual(joint.audit_shared_search(self.quote), rows)
+        shared = dict(scope="SHARED_PREFIX_OR_SUFFIX_WITH_UNISWAP_V3_OR_PANCAKE_V3",
+                      policy="ACTIVE_LIQUIDITY_EQUAL_MARGINAL_BOTH_ORDERS_AND_NEIGHBORS_THEN_RESERVE_BOUND",
+                      maxPairs=4, maxProposalsPerPair=4)
+        limits["v3ActiveSharedSplit"] = shared
+        commit(*strategies)
+        with self.assertRaisesRegex(ValueError, "legacy policy claims V3 active shared split"):
+            joint.audit_shared_search(self.quote)
+        limits["policyVersion"] = "quote-search-policy/207"
+        commit(*strategies)
+        with self.assertRaisesRegex(ValueError, "invalid shared curve proposal cap"):
+            joint.audit_shared_search(self.quote)
+        limits["sharedCurveSeeds"]["maxProposalsPerPair"] = 8
+        limits["sharedCurveSeeds"]["maxPairs"] = 5
+        commit(*strategies)
+        with self.assertRaisesRegex(ValueError, "invalid shared curve pair cap"):
+            joint.audit_shared_search(self.quote)
+        limits["sharedCurveSeeds"]["maxPairs"] = 4
+        for direction, kind in enumerate(("EXACT_IN", "EXACT_OUT")):
+            self.quote["kind"] = kind
+            quality["candidateSearch"]["strategy"] = strategies[direction]
+            del limits["v3ActiveSharedSplit"]
+            commit(*strategies)
+            with self.assertRaisesRegex(ValueError, "invalid V3 active shared split policy"):
+                joint.audit_shared_search(self.quote)
+            for invalid in (dict(shared, maxPairs=5), dict(shared, maxProposalsPerPair=3),
+                            dict(shared, scope="ALL_ROUTES"), dict(shared, policy="RESERVE_BOUND_ONLY")):
+                limits["v3ActiveSharedSplit"] = invalid
+                commit(*strategies)
+                with self.assertRaisesRegex(ValueError, "invalid V3 active shared split policy"):
+                    joint.audit_shared_search(self.quote)
+            limits["v3ActiveSharedSplit"] = shared
+            commit(*strategies)
+            self.assertEqual(joint.audit_shared_search(self.quote), rows)
         del limits["finalCandidateRetentionPolicy"]
         commit("FORWARD_TOKEN_BEAM_V41", "REVERSE_TOKEN_BEAM_V66")
         with self.assertRaisesRegex(ValueError, "invalid direct retention policy"):

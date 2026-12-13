@@ -21,6 +21,7 @@ mod v3_rounding;
 
 pub const MAX_BASE_MIXED_V3_PROPOSALS: usize = 2;
 pub const MAX_V3_ACTIVE_ROUTE_PROPOSALS: usize = 2;
+pub const MAX_V3_ACTIVE_SHARED_PROPOSALS: usize = 4;
 pub const MAX_V3_ROUNDING_BOUNDARIES: usize = 4;
 pub const MAX_V3_ROUNDING_PROPOSALS: usize = 2;
 pub const MAX_SPLITS: usize = xone_routing::MAX_SPLIT_PATHS;
@@ -1764,25 +1765,33 @@ fn shared_curve_batches(
                     Quantity::Input => &right.edges[right.edges.len() - common..],
                     Quantity::Output => &right.edges[..common],
                 });
-                if let Some(starts) = index.shared_branch_starts(
+                let active = v3_rounding::active_shared_starts(
+                    index, branches, segment, total, quantity, &can_continue,
+                );
+                let reserve = index.shared_branch_starts(
                     branches, segment, total, quantity, &can_continue,
-                ) {
-                    let mut batch = Vec::new();
-                    for [a, b] in starts {
-                        for (first, second, amount) in [(left, right, a), (right, left, b)] {
-                            if amount.is_zero() || amount >= total.0 {
-                                continue;
-                            }
-                            let remainder = &total.0 - &amount;
-                            let plan = vec![(first.index, amount), (second.index, remainder)];
-                            if !on_grid(total, parts, plan.iter().map(|(_, n)| n)) {
-                                batch.push(plan);
-                            }
-                        }
+                );
+                // Try both execution orders before either adjacent atom.
+                // Identical starts need only one batch; interleave_unique
+                // removes partial overlaps with the window-based fallback.
+                let reserve = reserve.filter(|starts| Some(starts) != active.as_ref());
+                let orders = |[a, b]: [BigUint; 2]| [(left, right, a), (right, left, b)];
+                let mut batch = Vec::new();
+                let starts = active.into_iter().flatten().flat_map(orders)
+                    .take(MAX_V3_ACTIVE_SHARED_PROPOSALS)
+                    .chain(reserve.into_iter().flatten().flat_map(orders));
+                for (first, second, amount) in starts {
+                    if amount.is_zero() || amount >= total.0 {
+                        continue;
                     }
-                    if !batch.is_empty() {
-                        batches.push(batch.into_iter());
+                    let remainder = &total.0 - &amount;
+                    let plan = vec![(first.index, amount), (second.index, remainder)];
+                    if !on_grid(total, parts, plan.iter().map(|(_, n)| n)) {
+                        batch.push(plan);
                     }
+                }
+                if !batch.is_empty() {
+                    batches.push(batch.into_iter());
                 }
                 if remaining == 0 {
                     return batches;
