@@ -51,6 +51,13 @@ pub(super) fn run(script: &OsStr, reports: &Path, cases: &[Case]) -> Vec<Value> 
         "LFJ signed VM failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    for expected in ["success", "allowance"] {
+        let marker = format!("Wallet VM passed evm:43114 {expected}");
+        let count = stderr.lines().filter(|line| *line == marker).count();
+        assert_eq!(count, cases.len(), "{marker}");
+        eprintln!("{marker} {count}");
+    }
     let replay: Value = serde_json::from_slice(&output.stdout).unwrap();
     let mut observations = replay["isolated"].as_array().unwrap().clone();
     let archived = replay["archived"].as_array().unwrap();

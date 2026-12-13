@@ -130,7 +130,7 @@ pub(super) fn verify(q: &Value, registered: &Value, signed: &Value) -> Option<Va
         vm.stdin.take().unwrap(),
         &json!({
             "signedTransaction":signed["signedTransaction"], "transactionHash":tx,
-            "binding":binding, "budget":budget
+            "build":registered, "budget":budget
         }),
     )
     .unwrap();

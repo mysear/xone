@@ -88,6 +88,26 @@ async function preflight(provider,result,tx,expiresAtMs,checkCurrent){
       (number===BigInt(latest.number))===(head.hash===latest.hash));
   }
   const checkIntermediate=!base && latest.number>height && BigInt(latest.number)<number;
+  const [block,intermediate]=await Promise.all([
+    verifyEvmWalletState(provider,result,tx,head,checkCurrent),
+    checkIntermediate?request(provider,'eth_getBlockByNumber',[quantity(latest.number),false]):null
+  ]);
+  checkCurrent();
+  if(checkIntermediate){
+    verify(rpcInteger(intermediate?.number)===BigInt(latest.number) && intermediate.hash===latest.hash);
+  }
+  return block;
+}
+
+// Compare a reviewed type-2 call with a selected block's execution state.
+// The signing path separately checks the quote, canonical anchors and expiry.
+export async function verifyEvmWalletState(provider,result,tx,head,checkCurrent){
+  checkCurrent();
+  const number=rpcInteger(head?.number);
+  verify(typeof head.hash==='string' && /^0x[0-9a-f]{64}$/.test(head.hash) && BigInt(head.hash)!==0n);
+  const base=result.transaction.chain_key==='evm:8453';
+  verify((base || result.transaction.chain_key==='evm:43114') && tx.chainId===(base?'0x2105':'0xa86a'));
+  const simulation=base?result.baseSimulation:result.lfjSimulation;
   const control=head.hash.slice(0,-1)+(parseInt(head.hash.at(-1),16)^1).toString(16);
   async function pinned(method,argument){
     const [value]=await Promise.all([
@@ -96,18 +116,14 @@ async function preflight(provider,result,tx,expiresAtMs,checkCurrent){
     ]);
     return value;
   }
-  const [code,nonce,pending,balance,output,intermediate]=await Promise.all([
+  const [code,nonce,pending,balance,output]=await Promise.all([
     pinned('eth_getCode',tx.to),
     pinned('eth_getTransactionCount',tx.from),
     request(provider,'eth_getTransactionCount',[tx.from,'pending']),
     pinned('eth_getBalance',tx.from),
-    pinned('eth_call',tx),
-    checkIntermediate?request(provider,'eth_getBlockByNumber',[quantity(latest.number),false]):null
+    pinned('eth_call',tx)
   ]);
   checkCurrent();
-  if(checkIntermediate){
-    verify(rpcInteger(intermediate?.number)===BigInt(latest.number) && intermediate.hash===latest.hash);
-  }
   // The signed Base envelope has its own L1 data price. Only the unsigned
   // estimate and the operator fee for estimated gas are available here.
   let needed=BigInt(tx.gas)*BigInt(tx.maxFeePerGas);
@@ -116,7 +132,11 @@ async function preflight(provider,result,tx,expiresAtMs,checkCurrent){
     needed+=BigInt(e.l1DataFee)+BigInt(e.operatorFee);
   }
   verify(rpcInteger(nonce)===BigInt(tx.nonce) && rpcInteger(pending)===BigInt(tx.nonce) &&
-    rpcInteger(balance,256)>=needed && await runtimeDigest(code)===result.binding.executor.code_sha256);
+    await runtimeDigest(code)===result.binding.executor.code_sha256);
+  checkCurrent();
+  if(rpcInteger(balance,256)<needed){
+    throw Object.assign(new Error('钱包原生币余额不足以覆盖交易费用。'),{code:'INSUFFICIENT_NATIVE_BALANCE'});
+  }
   const expected=[simulation.spent,simulation.received];
   if(result.executionAdapterVersion==='xone-lfj-v3/1') expected.push(simulation.intermediateSurplus);
   verify(typeof output==='string' && output.length===2+64*expected.length &&

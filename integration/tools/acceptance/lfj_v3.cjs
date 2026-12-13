@@ -15,6 +15,7 @@ const {compile} = require('./base_execution.cjs');
 const {address, word, codeHash} = require('./grid_v3.cjs');
 const {mapping, packed} = require('./grid_lfj.cjs');
 const {mineOrders} = require('./lfj_receipts.cjs');
+const {checkWalletVm} = require('./evm_wallet_vm.cjs');
 const target = '0x0000000000000000000000000000000000002230';
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 const witnessHash = 'c6b4cc972c7831a8b38fc4a74e8a46cc73e7646f79a01212490f0b6070e060b8';
@@ -296,7 +297,13 @@ async function replaySigned(orders, compiled, last, vm) {
     }
     async function mine(indices, short) {
         const checkpoint = await rpc('evm_snapshot');
-        for (const i of indices) await cases[i].fund(i !== short);
+        for (const i of indices) {
+            const success = i !== short;
+            await cases[i].fund(success);
+            if (archived && indices.length === 1) {
+                await checkWalletVm(rpc, orders[i].latest, cases[i].signedTransaction, success ? 'success' : 'allowance');
+            }
+        }
         const result = await mineBlock(indices, short, s.timestamp + 2, initialState());
         await rpc('miner_start');
         assert(await rpc('evm_revert', checkpoint));

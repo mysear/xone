@@ -2278,6 +2278,12 @@ Base 双池与 Avalanche 单池、双跳核签请求支持 `persistBinding`。�
 
 [前端单测](integration/artifacts/local/execution-round47.tHE4XS/finalunit255.log)123 项通过。[核签](integration/artifacts/local/execution-round47.tHE4XS/finalregister255/result.json)、[EVM 找回](integration/artifacts/local/execution-round47.tHE4XS/finalevm255/result.json)及 [Solana 找回](integration/artifacts/local/execution-round47.tHE4XS/finalhistory255/result.json)浏览器检查通过。独立验收的 110 个异常场景均未触发签名或广播。[Base 双池](integration/artifacts/local/execution-round47.tHE4XS/finalbase255.log)、[Avalanche 单池](integration/artifacts/local/execution-round47.tHE4XS/finalsingle255.log)、[双跳](integration/artifacts/local/execution-round47.tHE4XS/finalmixed255.log)通过 15 笔表单回放和 42 项恢复核账。钱包节点使用受控响应，执行器代码来自本地编译。Base 固定输入成功路径模拟后续区块余额已补足。真实钱包兼容性、5 秒时限、独立节点见证和主网结算待现场验证。
 
+### 真实兑换第四十八轮（2026-12-13）
+
+[本地 VM 回放](integration/tools/acceptance/evm_wallet_vm.cjs)从临时签名交易还原调用参数，与页面共用[签名前状态复查](frontend/src/evm-wallet.js)。按本地块哈希与高度核对执行器代码、余额、nonce 及合约模拟收付，再与本地打包结果对照。Base 固定输入另在快照内补足费用，复查后恢复原始余额和父区块。钱包单独提示原生币余额不足。
+
+[Base 双池](integration/artifacts/local/execution-round48.ME37VN/firstbase256.log)、[Avalanche 单池](integration/artifacts/local/execution-round48.ME37VN/firstsingle256.log)和[双跳](integration/artifacts/local/execution-round48.ME37VN/firstmixed256.log)共验证 15 笔成功、15 笔授权少一个原子单位时回滚、2 次余额不足拦截，另通过 15 笔表单回放和 42 项恢复核账。[前端单测](integration/artifacts/local/execution-round48.ME37VN/firstunit256.log)125 项通过，[核签](integration/artifacts/local/execution-round48.ME37VN/firstregister256/result.json)、[EVM 找回](integration/artifacts/local/execution-round48.ME37VN/firstevm256/result.json)和 [Solana 找回](integration/artifacts/local/execution-round48.ME37VN/firsthistory256/result.json)浏览器检查通过。浏览器使用受控节点，本地 VM 由适配器将块哈希转为高度。真实钱包、节点原生区块选择器、时限及主网结算待现场验收，未向外部网络广播。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

@@ -12,6 +12,7 @@ const {withLfjArchive, mapping, packed} = require('./grid_lfj.cjs');
 const {prepare, target} = require('./lfj_execution.cjs');
 const {word} = require('./grid_v3.cjs');
 const {mineOrders} = require('./lfj_receipts.cjs');
+const {checkWalletVm} = require('./evm_wallet_vm.cjs');
 const {tokenAccounts, balanceSlot, allowanceSlot} = require('./lfj_allowance_layout.cjs');
 const decimal = value => String(BigInt(value === '0x' ? 0 : value));
 const transfer = ethers.utils.id('Transfer(address,address,uint256)');
@@ -86,6 +87,9 @@ async function replay(orders, archive, compiled, archived) {
             const c = cases[i];
             const success = funded.includes(i);
             await c.fund(success);
+            if (archived && indices.length === 1) {
+                await checkWalletVm(rpc, orders[i].latest, c.signedTransaction, success ? 'success' : 'allowance');
+            }
             pending.set(c.hash, {c, success});
         }
         assert.equal(pending.size, indices.length);

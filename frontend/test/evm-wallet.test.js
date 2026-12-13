@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {connectEvmWallet,signEvmTransaction} from '../src/evm-wallet.js';
+import {connectEvmWallet,signEvmTransaction,verifyEvmWalletState} from '../src/evm-wallet.js';
 import {keccak256} from '../src/keccak.js';
 import {evmRegistrationPreview} from '../src/model.js';
 import {registrationFixture} from './evm-registration-fixture.js';
@@ -41,6 +41,24 @@ function fixture(chainKey='evm:8453'){
 }
 
 for(const [chainKey,transactionHash] of Object.entries(hashes)){
+  test(chainKey+' verifies pinned execution without prompting and distinguishes insufficient funds from a failed call',async()=>{
+    const {build,reads,provider,methods,answers,signedTransaction}=fixture(chainKey);
+    const [,head,,,,balance,call]=reads;
+    const verify=()=>verifyEvmWalletState(provider,build.result,call.params[0],head.result,()=>{});
+    assert.deepEqual(await verify(),{blockHash:head.result.hash,blockNumber:'1235'});
+    assert.equal(methods.length,9);
+    const funded=balance.result;
+    balance.result='0x0';
+    await assert.rejects(verify(),{code:'INSUFFICIENT_NATIVE_BALANCE'});
+    balance.result=funded;
+    answers.eth_call=params=>{
+      if(params[1].blockHash===head.result.hash) throw new Error(signedTransaction);
+      return walletRead(reads,'eth_call',params);
+    };
+    await assert.rejects(verify(),error=>error.code===undefined && !error.message.includes(signedTransaction));
+    assert(methods.every(m=>['eth_getCode','eth_getBalance','eth_getTransactionCount','eth_call'].includes(m)));
+  });
+
   test(chainKey+' uses only the reviewed type-2 fields and returns the local wire hash',async()=>{
     const {provider,account,chainId,answers,sign,build,methods,signedTransaction,reads}=fixture(chainKey);
     assert.deepEqual(await connectEvmWallet(provider),{account,chainKey});

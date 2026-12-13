@@ -12,6 +12,7 @@ const {compile} = require('./base_execution.cjs');
 const {verifiedTokenAccounts} = require('./base_token_layout.cjs');
 const {address, withArchive, word} = require('./grid_v3.cjs');
 const {mineOrders} = require('./lfj_receipts.cjs');
+const {checkWalletVm} = require('./evm_wallet_vm.cjs');
 const slot = (owner, index) => ethers.utils.solidityKeccak256(['uint256', 'uint256'], [owner, index]);
 const decimal = value => String(BigInt(value === '0x' ? 0 : value));
 const target = '0x0000000000000000000000000000000000002090';
@@ -74,7 +75,8 @@ function archive(owner) {
   return {job, modeled};
 }
 
-async function run({signedTransaction, transactionHash, binding, budget}) {
+async function run({signedTransaction, transactionHash, build, budget}) {
+  const {binding} = build;
   const tx = ethers.utils.parseTransaction(signedTransaction);
   const owner = tx.from.toLowerCase();
   assert.equal(tx.hash, transactionHash);
@@ -99,7 +101,8 @@ async function run({signedTransaction, transactionHash, binding, budget}) {
   assert.equal(BigInt(limit), exact ? dx : dy);
   assert(BigInt(budget) >= dx);
   assert.deepEqual(binding.allowance, {token:sell, owner, spender:target, amount:String(dx)});
-  const native = exact ? 100000000n : 5000000n;
+  const fundedNative = 100000000n;
+  const native = exact ? fundedNative : 5000000n;
   const {balanceKey, allowance, keys} = await fundTokens(job, pools, sell, owner, recipient, BigInt(budget), dx);
   return withArchive(job, {[target]:runtime}, async ({raw, rpc, view, reset, trace}) => {
     const set = (a, key, n) => rpc('evm_setAccountStorageAt', a, key, word(n));
@@ -157,6 +160,19 @@ async function run({signedTransaction, transactionHash, binding, budget}) {
       const approval = success ? dx : dx - 1n;
       await set(sell, allowance, approval);
       const parent = await rpc('eth_getBlockByNumber', 'latest', false);
+      const expected = success ? 'success' : 'allowance';
+      if (exact) {
+        await checkWalletVm(rpc, build, signedTransaction, expected);
+      } else {
+        // The original ExactIn balance covers execution but not the wallet's OP fee bound.
+        if (success) await checkWalletVm(rpc, build, signedTransaction, 'balance');
+        const checkpointNative = await rpc('evm_snapshot');
+        await rpc('evm_setAccountBalance', owner, ethers.utils.hexValue(fundedNative));
+        await checkWalletVm(rpc, build, signedTransaction, expected);
+        assert(await rpc('evm_revert', checkpointNative));
+        assert.equal((await rpc('eth_getBlockByNumber', 'latest', false)).hash, parent.hash);
+        assert.equal(BigInt(await rpc('eth_getBalance', owner, 'latest')), native);
+      }
       if (!success) {
         const reason = zero ? '0x' : '0x08c379a0' + ethers.utils.defaultAbiCoder.encode(
           ['string'], ['ERC20: transfer amount exceeds allowance']).slice(2);
