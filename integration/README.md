@@ -319,6 +319,8 @@ LFJ 单池和双跳签名专项还会用临时交易验证 `POST /v1/transaction
 
 同一测试还将签名交易和 L1 属性存款放入[合成 Jovian 区块](../dex-router/crates/quote-api/tests/mixed_pair_v3_exact_out/base_receipt.rs)。每次从没有报价缓存的新服务实例调用 `POST /v1/transactions/base-split/receipt`。WETH 与 USDC 两个方向分别覆盖 ExactIn 和 ExactOut，检查成功、回滚、未观测、权限、区块替换、签名、绑定、代码、交易根、回执根、存款 nonce、逐腿转账、费用和数据占用量。成功时 `unspentLimit` 以签名调用中的输入上限为准，可能小于原始报价请求的预算余量。回执和区块由本地 RPC 桩提供，不证明主网收付或最终性。
 
+启用 `XONE_BASE_SIGNED_IMAGE` 后，另将同笔签名交易在 Ganache 中实际产生的日志与 Gas 用量放入受控 Jovian 区块，重建交易根、回执根和区块头。回执接口按两池的 `Swap` 与四条 `Transfer` 复核收付，测试再用执行前后账本比对接口结果。回滚分支核对零收付与实际执行费。L1 数据费、运营费和退款按受控区块参数复算。测试另构造缺失、重复、提前或字段错误的池事件，重新计算区块承诺后检查接口是否拒绝。
+
 每种模式还覆盖 19 个余额和恢复场景。测试反复打开临时日志文件，检查相同观测幂等、回执消失和重新出现、换块、费用收款方与付款人地址重合、金库错账及余额或 nonce 不符。块中交易后再放入同一付款人的另一笔签名交易，要求按下一笔交易的索引读取状态。单独运行 `cd dex-router && cargo test --locked -p xone-quote-api --lib execution_receipts::tests` 可检查混合日志恢复、旧版 Solana 记录、并发旧写、损坏和重放。
 
 [双节点用例](../dex-router/crates/quote-api/tests/mixed_pair_v3_exact_out/base_witness.rs) 在两个本地 HTTP 端口分别提供模拟 RPC。每种模式验证单节点升级、检查点高度差、共同高度哈希、相邻区块父哈希、同额转账但账户余额不同、节点不可用和恢复时防降级。错误响应须保持日志内容不变。该测试不依赖外部服务，两个模拟端口不能代替独立故障域现场验收。

@@ -823,11 +823,12 @@ async fn check_base_grid(max_evaluations: Option<usize>, output: &str) {
                 assert_eq!(build["callerApproval"]["status"], "UNKNOWN");
                 assert_eq!(build["callerBalance"]["status"], "UNKNOWN");
                 if let Some(runtime) = compiled.as_ref().and_then(|v| v["runtime"].as_str()) {
-                    let funding = base_rpc_build(&api, q, runtime, &build, false, None, None).await;
-                    let simulation =
+                    let (funding, _) =
+                        base_rpc_build(&api, q, runtime, &build, false, None, None).await;
+                    let (simulation, _) =
                         base_rpc_build(&api, q, runtime, &build, true, None, None).await;
                     if let Some(server) = &oracle {
-                        let fees = base_rpc_build(
+                        let (fees, _) = base_rpc_build(
                             &api,
                             q,
                             runtime,
@@ -1102,7 +1103,7 @@ async fn base_rpc_build(
     simulate: bool,
     oracle: Option<std::sync::Arc<std::sync::Mutex<FeeOracle>>>,
     signer: Option<&secp256k1::SecretKey>,
-) -> Value {
+) -> (Value, Option<Value>) {
     use axum::{routing::post, Json, Router};
     use std::sync::{
         atomic::{AtomicU8, Ordering},
@@ -1320,9 +1321,10 @@ async fn base_rpc_build(
             }
         }
     }
-    if let Some(key) = signer {
-        verify_base_signed(&checked, q, &result, key, &forbidden).await;
-    }
+    let execution = match signer {
+        Some(key) => verify_base_signed(&checked, q, &result, key, &forbidden).await,
+        None => None,
+    };
     server.abort();
     assert_eq!(result["binding"], build["binding"]);
     assert_eq!(result["transaction"], build["transaction"]);
@@ -1335,7 +1337,7 @@ async fn base_rpc_build(
         result["callerApproval"]["observedAllowance"],
         allowance.to_string()
     );
-    result
+    (result, execution)
 }
 
 // A synthetic Jovian L1-info deposit. Its L1 and operator parameters match
@@ -1404,7 +1406,7 @@ async fn verify_base_signed(
     build: &Value,
     key: &secp256k1::SecretKey,
     forbidden: &std::sync::Mutex<Vec<String>>,
-) {
+) -> Option<Value> {
     use alloy_primitives::keccak256;
     use sha2::{Digest, Sha256};
     use xone_execution_preparation::op_packed_cost::{
@@ -1515,10 +1517,8 @@ async fn verify_base_signed(
     let retry = base_post(api, q, body, 200, None).await;
     assert_eq!(retry["signedEnvelope"], registered["signedEnvelope"]);
     assert!(signed_binding::saved(api) == saved);
-    if std::env::var_os("XONE_BASE_SIGNED_IMAGE").is_some() {
-        base_signed_vm::verify(q, &registered, &signed);
-    }
     println!("synthetic Base {}: signed L1 fee {l1}, gross {}, maximum {}, funded {funded}, 7 rejected builds", q["kind"], cost["gross_charge"], cost["maximum_funding"]);
+    base_signed_vm::verify(q, &registered, &signed)
 }
 
 #[tokio::test]
@@ -1593,7 +1593,7 @@ async fn synthetic_base_signed_split() {
                     .unwrap()
             };
             let build = base_post(&builder, &q, json!({}), 200, None).await;
-            let measured = base_rpc_build(
+            let (measured, execution) = base_rpc_build(
                 &builder,
                 &q,
                 compiled["runtime"].as_str().unwrap(),
@@ -1604,7 +1604,16 @@ async fn synthetic_base_signed_split() {
             )
             .await;
             drop(builder);
-            base_receipt::verify(&api, &q, &compiled["runtime"], &measured, &key, &journal).await;
+            base_receipt::verify(
+                &api,
+                &q,
+                &compiled["runtime"],
+                &measured,
+                &key,
+                &journal,
+                execution.as_ref(),
+            )
+            .await;
         }
     }
 }

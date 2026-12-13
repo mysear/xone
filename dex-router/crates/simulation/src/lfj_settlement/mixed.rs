@@ -147,9 +147,19 @@ pub(super) fn v3_swap(
         b"Swap(address,address,int256,int256,uint160,uint128,int24)",
         next,
     )?;
-    let raw = data::<160>(&log["data"])?;
+    let (paid, sent) = v3_swap_deltas(&data::<160>(&log["data"])?, leg.sell_x)?;
+    if paid.0.bits() > 128 || sent.0.bits() > 128 {
+        return Err(bad());
+    }
+    Ok((paid, sent))
+}
+
+/// Decode the two signed pool deltas in a V3 Swap event as positive
+/// (input, output) amounts and check its ABI fields and price/tick pair.
+/// The caller verifies indexed topics and any route-specific amount limits.
+pub fn v3_swap_deltas(raw: &[u8; 160], sell_token0: bool) -> Result<(Amount, Amount)> {
     let (paid, sent) = raw[..64].split_at(32);
-    let (paid, sent) = if leg.sell_x {
+    let (paid, sent) = if sell_token0 {
         (paid, sent)
     } else {
         (sent, paid)
@@ -157,8 +167,8 @@ pub(super) fn v3_swap(
     let paid = Amount::from_be_bytes(paid)?;
     let sent =
         Amount::from_be_bytes(&U256::from_be_slice(sent).wrapping_neg().to_be_bytes::<32>())?;
-    if !(1..=128).contains(&paid.0.bits())
-        || !(1..=128).contains(&sent.0.bits())
+    if !(1..=255).contains(&paid.0.bits())
+        || !(1..=255).contains(&sent.0.bits())
         || raw[96..112] != [0; 16]
     {
         return Err(bad());
@@ -166,15 +176,43 @@ pub(super) fn v3_swap(
     let sqrt = Amount::from_be_bytes(&raw[64..96])?;
     let price_tick = v3::tick_at_sqrt_ratio(&sqrt.0)?;
     let tick = i32::from_be_bytes(raw[156..].try_into().map_err(|_| bad())?);
+    // Both executors set the lower price limit one unit above MIN_SQRT_RATIO.
+    if !(v3::MIN_TICK..v3::MAX_TICK).contains(&tick)
+        || (price_tick == v3::MIN_TICK && sqrt.0 == v3::sqrt_ratio_at_tick(v3::MIN_TICK)?)
+    {
+        return Err(bad());
+    }
     // Moving left across an initialized boundary leaves the active tick
     // immediately below the tick corresponding to the exact sqrt price.
     if raw[128..156] != [if tick < 0 { 0xff } else { 0 }; 28]
         || (tick != price_tick
-            && !(leg.sell_x
+            && !(sell_token0
                 && tick == price_tick - 1
                 && sqrt.0 == v3::sqrt_ratio_at_tick(price_tick)?))
     {
         return Err(bad());
     }
     Ok((paid, sent))
+}
+
+#[test]
+fn v3_swap_respects_executor_price_floor_and_leftward_tick_boundary() {
+    let valid = |price: u64, tick: i32| {
+        let mut raw = [0; 160];
+        raw[31] = 1;
+        raw[32..64].fill(0xff);
+        raw[88..96].copy_from_slice(&price.to_be_bytes());
+        raw[127] = 1;
+        raw[128..156].fill(0xff);
+        raw[156..].copy_from_slice(&tick.to_be_bytes());
+        v3_swap_deltas(&raw, true).is_ok()
+    };
+    let min = 4_295_128_739;
+    assert!(!valid(min, v3::MIN_TICK - 1));
+    assert!(!valid(min, v3::MIN_TICK));
+    assert!(!valid(min + 1, v3::MIN_TICK - 1));
+    assert!(valid(min + 1, v3::MIN_TICK));
+    let next = u64::try_from(v3::sqrt_ratio_at_tick(v3::MIN_TICK + 1).unwrap()).unwrap();
+    assert!(valid(next, v3::MIN_TICK));
+    assert!(!valid(next + 1, v3::MIN_TICK));
 }

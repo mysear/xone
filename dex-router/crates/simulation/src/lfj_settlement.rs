@@ -14,6 +14,7 @@ use xone_execution_preparation::{evm_native_cost, evm_rpc::LfjFees};
 mod ledger;
 mod mixed;
 mod receipt;
+pub use mixed::v3_swap_deltas;
 pub use receipt::{
     receipt_accounts, reconcile_pending, reconcile_receipt, validate_receipt_binding,
     ReceiptAccounts,

@@ -10,7 +10,10 @@ use xone_execution_preparation::{
     evm::intrinsic_gas_lower_bound, evm_native_cost, evm_rpc::base_split_deposit_parameters,
     op_chain_cost as cost, op_packed_cost as packed,
 };
-use xone_simulation::op_transaction::{authenticate_user, AuthenticatedUser};
+use xone_simulation::{
+    lfj_settlement::v3_swap_deltas,
+    op_transaction::{authenticate_user, AuthenticatedUser},
+};
 
 const WETH: &str = "0x4200000000000000000000000000000000000006";
 const USDC: &str = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913";
@@ -39,6 +42,7 @@ fn positive_delta(word: &[u8]) -> Result<Amount> {
 
 struct Swap {
     caller: String,
+    executor: String,
     recipient: String,
     sell: &'static str,
     buy: &'static str,
@@ -128,6 +132,7 @@ fn decode(data: &[u8], target: &str, binding: &Value) -> Result<Swap> {
     }
     Ok(Swap {
         caller,
+        executor: target.to_owned(),
         recipient,
         sell,
         buy,
@@ -140,16 +145,16 @@ fn decode(data: &[u8], target: &str, binding: &Value) -> Result<Swap> {
     })
 }
 
-fn transfer(log: &Value, token: &str, from: &str, to: &str) -> Result<Amount> {
+fn indexed(log: &Value, emitter: &str, from: &str, to: &str) -> Result<()> {
     let topics = log["topics"].as_array().ok_or_else(bad)?;
-    if log["address"] != token
+    if log["address"] != emitter
         || topics.len() != 3
         || address(&receipt_bytes::<32>(&topics[1])?)? != from
         || address(&receipt_bytes::<32>(&topics[2])?)? != to
     {
         return Err(bad());
     }
-    positive_delta(&receipt_bytes::<32>(&log["data"])?)
+    Ok(())
 }
 
 fn settlement(swap: &Swap, receipt: &Value, timestamp: u64) -> Result<(Value, Amount, Amount)> {
@@ -160,31 +165,40 @@ fn settlement(swap: &Swap, receipt: &Value, timestamp: u64) -> Result<(Value, Am
     let status = match receipt["status"].as_str() {
         Some("0x0") if logs.is_empty() => "REVERTED",
         Some("0x1") if timestamp <= swap.deadline => {
-            let topic = keccak256(b"Transfer(address,address,uint256)");
-            let mut transfers = logs
-                .iter()
-                .filter(|log| receipt_bytes::<32>(&log["topics"][0]).ok() == Some(topic));
+            let transfer = keccak256(b"Transfer(address,address,uint256)");
+            let trade = keccak256(b"Swap(address,address,int256,int256,uint160,uint128,int24)");
+            // The pool transfers output, collects input in the executor's
+            // callback, then emits Swap. Ignore unrelated events such as Approval.
+            let mut events = logs.iter().filter_map(|log| {
+                let topic = receipt_bytes::<32>(&log["topics"][0]).ok()?;
+                (topic == transfer || topic == trade).then_some((topic, log))
+            });
+            let mut next = |topic, emitter: &str, from: &str, to: &str| {
+                let (actual, log) = events.next().ok_or_else(bad)?;
+                if actual != topic {
+                    return Err(bad());
+                }
+                indexed(log, emitter, from, to)?;
+                Ok(&log["data"])
+            };
             for (pool, specified) in swap.pools.iter().zip(&swap.specified) {
-                let output = transfer(
-                    transfers.next().ok_or_else(bad)?,
-                    swap.buy,
-                    pool,
-                    &swap.recipient,
-                )?;
-                let input = transfer(
-                    transfers.next().ok_or_else(bad)?,
-                    swap.sell,
-                    &swap.caller,
-                    pool,
-                )?;
-                if (if swap.exact_out { &output } else { &input }) != specified {
+                let out = next(transfer, swap.buy, pool, &swap.recipient)?;
+                let paid = next(transfer, swap.sell, &swap.caller, pool)?;
+                let data = next(trade, pool, &swap.executor, &swap.recipient)?;
+                let (input, output) =
+                    v3_swap_deltas(&receipt_bytes::<160>(data)?, swap.sell == WETH)
+                        .map_err(|_| bad())?;
+                if positive_delta(&receipt_bytes::<32>(out)?)? != output
+                    || positive_delta(&receipt_bytes::<32>(paid)?)? != input
+                    || (if swap.exact_out { &output } else { &input }) != specified
+                {
                     return Err(bad());
                 }
                 spent = Amount::checked(&spent.0 + &input.0)?;
                 received = Amount::checked(&received.0 + &output.0)?;
                 legs.push(json!({"pool":pool,"spent":input,"received":output}));
             }
-            if transfers.next().is_some() || spent > swap.cap || received < swap.minimum {
+            if events.next().is_some() || spent > swap.cap || received < swap.minimum {
                 return Err(bad());
             }
             "SUCCESS"
@@ -414,6 +428,14 @@ fn signed_swap(
     Ok((user, swap, payer))
 }
 
+fn check_intrinsic_gas(binding: &Value, gas: u64) -> Result<()> {
+    let data = binding["transaction"]["data"].as_str().ok_or_else(bad)?;
+    if gas < intrinsic_gas_lower_bound(data)? {
+        return Err(bad());
+    }
+    Ok(())
+}
+
 // Only signed limits are available before inclusion. Jovian L1 and operator
 // charges require the block's deposit parameters and the execution receipt.
 pub(super) fn reconcile_pending(hash: &str, wire: &str, binding: &Value) -> Result<Value> {
@@ -424,10 +446,7 @@ pub(super) fn reconcile_pending(hash: &str, wire: &str, binding: &Value) -> Resu
     let wire = hex::decode(body).map_err(|_| bad())?;
     let (user, _, _) = signed_swap(&json!(hash), &wire, binding)?;
     let env = user.environment();
-    let data = binding["transaction"]["data"].as_str().ok_or_else(bad)?;
-    if env.gas_limit < intrinsic_gas_lower_bound(data)? {
-        return Err(bad());
-    }
+    check_intrinsic_gas(binding, env.gas_limit)?;
     let cap = Amount::from_be_bytes(&env.gas_price.to_be_bytes::<32>())?;
     evm_native_cost::reserve(env.gas_limit, &cap)?;
     let tip = env.gas_priority_fee.ok_or_else(bad)?;
@@ -449,6 +468,7 @@ pub(super) fn reconcile(
     let timestamp = quantity_u64(&block["timestamp"])?;
     let (mut result, spent, received) = settlement(&swap, receipt, timestamp)?;
     let gas_used = quantity_u64(&receipt["gasUsed"])?;
+    check_intrinsic_gas(binding, gas_used)?;
     let tip = env.gas_priority_fee.ok_or_else(bad)?;
     let fees = cost::fee_only_cost(
         &cost::ExecutionInputs {
@@ -480,4 +500,44 @@ pub(super) fn reconcile(
         payer,
         nonce: env.nonce.ok_or_else(bad)?,
     })
+}
+
+#[test]
+fn signed_limit_and_mined_usage_must_cover_the_calldata() {
+    let binding = json!({"transaction":{"data":"0x00ff"}});
+    assert!(check_intrinsic_gas(&binding, 21_019).is_err());
+    check_intrinsic_gas(&binding, 21_020).unwrap();
+}
+
+#[test]
+fn pool_swap_rejects_wrong_direction_and_noncanonical_abi() {
+    let mut words = [0u8; 160];
+    words[31] = 5;
+    words[32..64].fill(0xff); // -1
+    words[83] = 1; // sqrtPriceX96 = 2^96
+    words[127] = 1;
+    let (paid, sent) = v3_swap_deltas(&words, true).unwrap();
+    assert_eq!(
+        (paid.to_string(), sent.to_string()),
+        ("5".into(), "1".into())
+    );
+    assert!(v3_swap_deltas(&words, false).is_err());
+    for (index, byte) in [
+        (0, 0x80),   // negative input
+        (31, 0),     // zero input
+        (32, 0x7f),  // positive output
+        (64, 1),     // uint160 price overflow
+        (111, 1),    // uint128 liquidity overflow
+        (128, 0xff), // incorrect sign extension
+        (159, 1),    // price and tick disagree
+    ] {
+        let mut changed = words;
+        changed[index] = byte;
+        assert!(v3_swap_deltas(&changed, true).is_err(), "index {index}");
+    }
+    // Leftward crossing can report -1 at the exact tick zero boundary.
+    words[128..].fill(0xff);
+    v3_swap_deltas(&words, true).unwrap();
+    words[95] = 1;
+    assert!(v3_swap_deltas(&words, true).is_err());
 }

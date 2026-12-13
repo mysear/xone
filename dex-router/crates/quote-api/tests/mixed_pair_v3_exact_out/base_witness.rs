@@ -270,7 +270,7 @@ pub(super) async fn verify(api: &Api, mock: Mock<'_>) {
                 }
             }
         }
-        let (block, ..) = super::mined(mock.q, mock.build, mock.wire, a, None);
+        let (block, ..) = super::mined(mock.q, mock.build, mock.wire, a, None, None);
         let point = match (h, k) {
             (Behind, _) => Behind,
             (Further, Ahead) | (Ahead, Further) => Ahead,

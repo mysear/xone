@@ -2,7 +2,7 @@
 use super::{address, base_deposit, sign_base_fixture, Api, BASE_TENANT};
 #[path = "../common/receipt_wire.rs"]
 mod wire;
-use alloy_primitives::keccak256;
+use alloy_primitives::{keccak256, U256};
 use alloy_rlp::Encodable;
 use axum::{
     body::{to_bytes, Body},
@@ -37,6 +37,14 @@ enum Case {
     WrongReceiptRoot,
     WrongFee,
     WrongTransfer,
+    MissingSwap,
+    DuplicateSwap,
+    EarlySwap,
+    WrongSwapAmount,
+    WrongSwapSender,
+    WrongSwapRecipient,
+    WrongSwapPool,
+    LowGas,
     Reorg,
     Observer,
     WrongBinding,
@@ -121,6 +129,57 @@ fn transfers(q: &Value, case: Case) -> Vec<Value> {
     logs
 }
 
+// Synthesize complete events for the standalone fault tests. Mutations
+// precede receipt trie and header construction so inclusion still verifies.
+fn swap_logs(q: &Value, executor: &Value, case: Case) -> Vec<Value> {
+    let mut logs = Vec::new();
+    let topic = |a: &Value| format!("0x{:0>64}", &a.as_str().unwrap()[2..]);
+    let swap = format!(
+        "{:#x}",
+        keccak256(b"Swap(address,address,int256,int256,uint160,uint128,int24)")
+    );
+    let ctx = &q["executionBinding"];
+    let zero = ctx["sellToken"] == "0x4200000000000000000000000000000000000006";
+    for pair in transfers(q, case).chunks_exact(2) {
+        let pool = format!("0x{}", &pair[0]["topics"][1].as_str().unwrap()[26..]);
+        let output = U256::from_be_slice(&bytes(&pair[0]["data"])).wrapping_neg();
+        let input = U256::from_be_slice(&bytes(&pair[1]["data"]));
+        let (a, b) = if zero {
+            (input, output)
+        } else {
+            (output, input)
+        };
+        let price = 1u128 << 96;
+        let liquidity = 1_000_000_000_000_000_000u64;
+        let data = format!("0x{a:064x}{b:064x}{price:064x}{liquidity:064x}{:064x}", 0);
+        logs.extend_from_slice(pair);
+        logs.push(
+            json!({"address":pool,"topics":[swap,topic(executor),topic(&ctx["recipient"])],
+            "data":data,"removed":false}),
+        );
+    }
+    match case {
+        Case::MissingSwap => {
+            logs.pop();
+        }
+        Case::DuplicateSwap => logs.push(logs[5].clone()),
+        Case::EarlySwap => logs.swap(1, 2),
+        Case::WrongSwapAmount => {
+            let mut data = bytes(&logs[2]["data"]);
+            data[31] ^= 1;
+            logs[2]["data"] = json!(format!("0x{}", hex::encode(data)));
+        }
+        Case::WrongSwapSender => logs[2]["topics"][1] = json!(topic(&ctx["caller"])),
+        Case::WrongSwapRecipient => logs[2]["topics"][2] = json!(topic(executor)),
+        Case::WrongSwapPool => logs[2]["address"] = logs[5]["address"].clone(),
+        _ => {}
+    }
+    for (i, log) in logs.iter_mut().enumerate() {
+        log["logIndex"] = json!(format!("0x{i:x}"));
+    }
+    logs
+}
+
 fn commit_header(block: &mut Value) {
     let mut fields = Vec::new();
     for k in [
@@ -165,6 +224,7 @@ fn mined(
     wire: &[u8],
     case: Case,
     tail: Option<&[u8]>,
+    vm_receipt: Option<&Value>,
 ) -> (Value, Value, Vec<u8>, u64) {
     let snapshot = &q["snapshotRef"]["block"];
     let height = format!("0x{:x}", snapshot["number_or_slot"].as_u64().unwrap() + 1);
@@ -181,19 +241,38 @@ fn mined(
     let da = cost.estimated_da_bytes_scaled.unwrap() / 1_000_000 * u64::from(scalar);
     assert!(da > 0);
     let reported = l1 + u64::from(case == Case::WrongFee);
+    let status = if case == Case::Reverted { "0x0" } else { "0x1" };
+    let (gas, logs) = match vm_receipt {
+        Some(receipt) => {
+            assert!(tail.is_none());
+            assert_eq!(receipt["transactionHash"], tx_hash);
+            assert_eq!(receipt["status"], status);
+            assert_eq!(receipt["effectiveGasPrice"], "0x7");
+            let gas = u64::from_str_radix(&receipt["gasUsed"].as_str().unwrap()[2..], 16).unwrap();
+            (gas, receipt["logs"].clone())
+        }
+        None => (
+            if case == Case::LowGas {
+                21_000
+            } else {
+                300_000
+            },
+            Value::Array(swap_logs(q, &build["transaction"]["to"], case)),
+        ),
+    };
     let mut receipts = json!([
         {"transactionHash":deposit["hash"],"transactionIndex":"0x0","type":"0x7e","status":"0x1",
          "depositNonce":"0x7","depositReceiptVersion":"0x1","gasUsed":"0xc350","cumulativeGasUsed":"0xc350",
          "from":deposit["from"],"to":deposit["to"],"contractAddress":null,"effectiveGasPrice":"0x0","logs":[]},
         {"transactionHash":tx_hash,"transactionIndex":"0x1","type":"0x2",
-         "status":if case==Case::Reverted {"0x0"} else {"0x1"},
-         "gasUsed":"0x493e0","cumulativeGasUsed":"0x55730","effectiveGasPrice":"0x7",
+         "status":status,
+         "gasUsed":format!("0x{gas:x}"),"cumulativeGasUsed":format!("0x{:x}",gas+50_000),"effectiveGasPrice":"0x7",
          "l1Fee":format!("0x{reported:x}"),"operatorFeeScalar":"0x1","operatorFeeConstant":"0x11",
          "l1GasUsed":format!("0x{:x}",cost.l1_gas_used),"l1GasPrice":"0x3e8","l1BlobBaseFee":"0x1",
          "l1BaseFeeScalar":"0xf4240","l1BlobBaseFeeScalar":"0x1",
          "daFootprintGasScalar":format!("0x{scalar:x}"),"blobGasUsed":format!("0x{da:x}"),
          "from":build["transaction"]["from"],"to":build["transaction"]["to"],"contractAddress":null,
-         "logs":transfers(q,case)}
+         "logs":logs}
     ]);
     let mut total_da = da;
     let mut wires = vec![raw.clone(), wire.to_vec()];
@@ -262,6 +341,9 @@ fn mined(
         let index = receipt["transactionIndex"].clone();
         let hash = receipt["transactionHash"].clone();
         for log in receipt["logs"].as_array_mut().unwrap() {
+            // Only inclusion metadata changes in the synthetic OP envelope.
+            assert!(log.get("removed").is_none_or(|v| v == false));
+            log["removed"] = json!(false);
             log["transactionHash"] = hash.clone();
             log["transactionIndex"] = index.clone();
             log["blockHash"] = block["hash"].clone();
@@ -401,6 +483,7 @@ struct Mock<'a> {
     build: &'a Value,
     wire: &'a [u8],
     genesis: &'a str,
+    vm_receipt: Option<&'a Value>,
 }
 
 impl Mock<'_> {
@@ -420,9 +503,20 @@ impl Mock<'_> {
         let target = self.build["transaction"]["to"].clone();
         let raw_tx = format!("0x{}", hex::encode(self.wire));
         let ctx = self.q["executionBinding"].clone();
-        let (block, receipts, raw, l1) =
-            mined(self.q, self.build, self.wire, case, tail.as_deref());
-        let amounts = balances(self.q, l1, case);
+        let (block, receipts, raw, l1) = mined(
+            self.q,
+            self.build,
+            self.wire,
+            case,
+            tail.as_deref(),
+            self.vm_receipt,
+        );
+        let amounts = if self.vm_receipt.is_some() {
+            assert!(!allow_balances);
+            Value::Null
+        } else {
+            balances(self.q, l1, case)
+        };
         let expected_block = block["hash"].clone();
         let pending_tx = pending::transaction(self, case);
         let expected_balances = amounts.clone();
@@ -560,6 +654,50 @@ async fn post_receipt(fresh: &Api, body: &Value, case: Case) -> (u16, Value) {
     (status, value)
 }
 
+// The two executions are alternatives for one signed envelope. Start each
+// from the same signed registration. Gas and event payloads come from the VM,
+// while the OP deposit, receipt positions and block commitment are synthetic.
+async fn verify_execution(
+    api: &Api,
+    mock: &Mock<'_>,
+    signed_journal: &std::path::Path,
+    rows: &Value,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    for (label, case, expected) in [
+        ("success", Case::Success, "SUCCESS"),
+        ("revert", Case::Reverted, "REVERTED"),
+    ] {
+        let row = &rows[label];
+        let node = Mock {
+            vm_receipt: Some(&row["receipt"]),
+            ..*mock
+        }
+        .start(case, Head::Off, false, None)
+        .await;
+        let path = dir.path().join(label);
+        std::fs::copy(signed_journal, &path).unwrap();
+        let mut config = (*api.config).clone();
+        config.config.api.transaction_receipt_journal = path.to_str().unwrap().into();
+        let mut fresh = Api::new(config).unwrap();
+        let chain = &mut Arc::make_mut(&mut fresh.config).config.chains[0];
+        chain.rpc_urls = vec![node.url.clone()];
+        chain.genesis_hash = mock.genesis.into();
+        let body = json!({"persist":true,"bindingHash":mock.build["bindingHash"],
+            "transactionHash":row["receipt"]["transactionHash"]});
+        let (status, result) = post_receipt(&fresh, &body, case).await;
+        assert_eq!(status, 200, "{label} {}", result["error"]);
+        assert_eq!(result["blockHash"], node.expected_block);
+        assert!(result["settlement"]["balances"].is_null());
+        assert!(!result.to_string().contains(&hex::encode(mock.wire)));
+        assert!(!std::fs::read_to_string(path)
+            .unwrap()
+            .contains(&hex::encode(mock.wire)));
+        crate::signed_binding::recovered(&result, mock.build, expected);
+        super::base_signed_vm::check_http(row, &result);
+    }
+}
+
 pub(super) async fn verify(
     api: &Api,
     q: &Value,
@@ -567,6 +705,7 @@ pub(super) async fn verify(
     build: &Value,
     key: &secp256k1::SecretKey,
     signed_journal: &std::path::Path,
+    execution: Option<&Value>,
 ) {
     use Case::*;
     let original = sign_base_fixture(key, build, 9, 600_000);
@@ -581,6 +720,14 @@ pub(super) async fn verify(
         WrongReceiptRoot,
         WrongFee,
         WrongTransfer,
+        MissingSwap,
+        DuplicateSwap,
+        EarlySwap,
+        WrongSwapAmount,
+        WrongSwapSender,
+        WrongSwapRecipient,
+        WrongSwapPool,
+        LowGas,
         Reorg,
         Observer,
         WrongBinding,
@@ -592,6 +739,7 @@ pub(super) async fn verify(
     ]
     .into_iter()
     .map(|case| (case, Journal::Off, 0, 0));
+    let rejected = one_shot.len() - 3;
     use Journal::{Resume, Start};
     // Every step reopens the same file with an empty API. Equal observations
     // are idempotent, failures must not append, and old success must not mask a reorg.
@@ -660,6 +808,7 @@ pub(super) async fn verify(
             build,
             wire: &wire,
             genesis: &genesis,
+            vm_receipt: None,
         }
         .start(case, Head::Off, mode != Journal::Off, tail)
         .await;
@@ -754,12 +903,16 @@ pub(super) async fn verify(
         build,
         wire: &original,
         genesis: &genesis,
+        vm_receipt: None,
     };
+    if let Some(rows) = execution {
+        verify_execution(api, &mock, signed_journal, rows).await;
+    }
     pending::handoff(api, &mock, signed_journal).await;
     pending::verify(api, &mock, key).await;
     witness::verify(api, mock).await;
     println!(
-        "synthetic Base {}: empty-cache success, revert, absent and 13 rejected receipt cases; {} journal and balance cases",
+        "synthetic Base {}: empty-cache success, revert, absent and {rejected} rejected receipt cases; {} journal and balance cases",
         q["kind"],recovery.len()
     );
 }

@@ -2164,6 +2164,12 @@ Base 双池与 Avalanche 单池、双跳核签请求支持 `persistBinding`。�
 
 [四笔八次签名执行](integration/artifacts/local/execution-round29.qyD6Rk/signed237.log)通过，独立复算八次执行费均为实际 Gas 用量乘以 7 wei。此处采用 Shanghai 规则，Base L1 数据费和运营费由[受控 Jovian 双向回执](integration/artifacts/local/execution-round29.qyD6Rk/base237.log)另验。[两档八单历史池双引擎回放](integration/artifacts/local/execution-round29.qyD6Rk/replayrun237.log)通过。[统一回归](integration/artifacts/local/execution-round29.qyD6Rk/regress237.log)通过 335 项，失败 0 项，默认忽略 36 项，相关专项另跑。未向外部节点广播，现场成交与主网费用验收待补。
 
+### 真实兑换第三十轮（2026-12-13）
+
+[Base 双池回执核账](dex-router/crates/quote-api/src/evm_receipt/base_settlement.rs)现在按每腿的输出转账、输入转账和池 Swap 事件顺序复核签名计划、执行器、收款人、方向及金额，成交与回滚均检查 Gas 下限。与 Avalanche [共用 V3 事件解析](dex-router/crates/simulation/src/lfj_settlement/mixed.rs)，校验价格与活跃 tick，拒绝两份执行器均无法达到的最低平方根价格及越界 tick。LFJ 保留原有 128 位金额限制。
+
+[四笔双向签名交易](integration/artifacts/local/execution-round30.OZ09Y8/signed238.log)的 8 个成交与回滚分支用实测日志及 Gas 重建受控 Jovian 区块，重启后通过回执 HTTP 接口核账。接口结果与本地 VM 的逐腿收付、授权消耗及执行费相符。另按受控参数复算 L1 数据费、运营费和预扣额减总费的退款。该项用执行前后账本独立对照，未启用节点余额查询。[合成回执](integration/artifacts/local/execution-round30.OZ09Y8/base238.log)四种组合各覆盖 21 个拒绝场景。[Avalanche 单池](integration/artifacts/local/execution-round30.OZ09Y8/single238.log)、[双跳](integration/artifacts/local/execution-round30.OZ09Y8/fresh238.log)和[旧模板](integration/artifacts/local/execution-round30.OZ09Y8/old238.log)兼容通过。[最终统一回归](integration/artifacts/local/execution-round30.OZ09Y8/finalreg238.log)通过 338 项，失败 0 项，默认忽略 36 项，相关专项另跑。未向外部节点广播，主网费用和成交验收待补。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)
