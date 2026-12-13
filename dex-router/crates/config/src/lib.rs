@@ -151,6 +151,9 @@ pub struct Api {
     /// Optional unsigned Base WETH/USDC split preparation, keyed by chain.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub base_v3_split_execution: BTreeMap<String, BaseV3SplitExecutor>,
+    /// Optional second RPC used only for cross-checking Base split observations.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub base_receipt_witness_rpc: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub solana_runtime_manifest: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1001,6 +1004,52 @@ impl YellowstoneConfig {
     }
 }
 
+/// Reject obvious operator overlap. Distinct hosts do not establish independent
+/// infrastructure. Only a pair of loopback endpoints may use plaintext.
+pub fn validate_base_receipt_witness(primary: &str, witness: &str) -> Result<()> {
+    let invalid = || err("BASE_RECEIPT_WITNESS_CONFIG");
+    let parse = |endpoint: &str| {
+        let url = url::Url::parse(endpoint).map_err(|_| invalid())?;
+        let port = url
+            .port_or_known_default()
+            .filter(|p| *p != 0)
+            .ok_or_else(invalid)?;
+        if !matches!(url.scheme(), "https" | "http")
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.fragment().is_some()
+            || endpoint.contains('\\')
+            || endpoint
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+            || !endpoint.split_once("://").is_some_and(|(_, rest)| {
+                let authority = rest.split(['/', '?']).next().unwrap_or_default();
+                !authority.is_empty() && !authority.contains('@')
+            })
+        {
+            return Err(invalid());
+        }
+        let loopback = match url.host().ok_or_else(invalid)? {
+            url::Host::Domain(host) => host.trim_end_matches('.') == "localhost",
+            url::Host::Ipv4(ip) => ip.is_loopback(),
+            url::Host::Ipv6(ip) => ip
+                .to_ipv4_mapped()
+                .map_or(ip.is_loopback(), |v| v.is_loopback()),
+        };
+        Ok((loopback, port))
+    };
+    let (local, port) = parse(primary)?;
+    let (other_local, other_port) = parse(witness)?;
+    if local && other_local {
+        return (port != other_port).then_some(()).ok_or_else(invalid);
+    }
+    let operator = |endpoint| mainnet_witness_operator(endpoint, true).map_err(|_| invalid());
+    if operator(primary)? == operator(witness)? {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 fn mainnet_witness_operator(endpoint: &str, witness: bool) -> Result<String> {
     let invalid = || err("YELLOWSTONE_FINALIZED_WITNESS_INDEPENDENCE");
     let url = url::Url::parse(endpoint).map_err(|_| invalid())?;
@@ -1297,6 +1346,7 @@ fn check_role_schema(value: &serde_json::Value, expected: &str) -> Result<()> {
                     "pancake_v3_preparation",
                     "trident_execution",
                     "base_v3_split_execution",
+                    "base_receipt_witness_rpc",
                     "quote_view_budget",
                     "tenants",
                 ],
@@ -1392,6 +1442,11 @@ mod role_schema_tests {
             ),
             (
                 json!({"api": {"base_v3_split_execution": {}}}),
+                "chain-parser-rust",
+                "dex-router",
+            ),
+            (
+                json!({"api": {"base_receipt_witness_rpc": ""}}),
                 "chain-parser-rust",
                 "dex-router",
             ),
@@ -1724,6 +1779,25 @@ impl Config {
             {
                 return Err(err("BASE_V3_SPLIT_EXECUTION_CONFIG"));
             }
+        }
+        if !self.api.base_receipt_witness_rpc.is_empty() {
+            let invalid = || err("BASE_RECEIPT_WITNESS_CONFIG");
+            let chain = self
+                .chains
+                .iter()
+                .find(|c| c.key == "evm:8453")
+                .ok_or_else(invalid)?;
+            if expected != "dex-router"
+                || !self.api.base_v3_split_execution.contains_key("evm:8453")
+                || chain.rpc_urls.len() != 1
+                || !chain
+                    .genesis_hash
+                    .strip_prefix("0x")
+                    .is_some_and(evm_preparation::valid_digest)
+            {
+                return Err(invalid());
+            }
+            validate_base_receipt_witness(&chain.rpc_urls[0], &self.api.base_receipt_witness_rpc)?;
         }
         for (chain, factories) in &self.api.trident_execution {
             if expected != "dex-router"

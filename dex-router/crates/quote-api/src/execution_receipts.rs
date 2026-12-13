@@ -563,6 +563,58 @@ mod tests {
     }
 
     #[test]
+    fn witness_upgrade_preserves_balances_and_pins_covered_inclusion_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("witness");
+        let mut journal = Journal::open(&path, 1).unwrap();
+        let (binding, mut observed) = base_observation("witness");
+        let evidence = json!({"sources":2,"matched":true,"finalizedTagCoversReceipt":true});
+        observed["witness"] = evidence.clone();
+        assert!(journal.base_record(&binding, &observed, true, 0).is_err());
+        let mut missing = observed.clone();
+        missing["witness"]["finalizedTagCoversReceipt"] = false.into();
+        assert!(journal.base_record(&binding, &missing, false, 0).is_err());
+        observed.as_object_mut().unwrap().remove("witness");
+        observed["status"] = "REVERTED".into();
+        observed["blockNumber"] = "0x5".into();
+        observed["blockHash"] = format!("0x{}", "cc".repeat(32)).into();
+        observed["transactionIndex"] = "0x1".into();
+        observed["settlement"] = json!({"status":"REVERTED","spent":"0"});
+        journal.base_record(&binding, &observed, false, 0).unwrap();
+        observed["settlement"]["balances"] = json!({"payerNativeAfter":"44"});
+        let single = observed.clone();
+        observed["witness"] = missing["witness"].clone();
+        journal.base_record(&binding, &observed, true, 1).unwrap();
+        assert!(journal.base_record(&binding, &single, true, 2).is_err());
+        let lagging = observed.clone();
+        observed["witness"] = evidence;
+        let mut altered = observed.clone();
+        altered["settlement"]["balances"]["payerNativeAfter"] = "45".into();
+        assert!(journal.base_record(&binding, &altered, true, 2).is_err());
+        journal.base_record(&binding, &observed, true, 2).unwrap();
+        drop(journal);
+        let mut journal = Journal::open(&path, 1).unwrap();
+        let mut moved = observed.clone();
+        moved["blockHash"] = format!("0x{}", "dd".repeat(32)).into();
+        for stale in [single, lagging, moved, missing] {
+            assert_eq!(
+                journal
+                    .base_record(&binding, &stale, true, 3)
+                    .unwrap_err()
+                    .0,
+                "RECEIPT_JOURNAL_CONFLICT"
+            );
+        }
+        assert_eq!(
+            journal
+                .base_record(&binding, &observed, true, 3)
+                .unwrap()
+                .revision,
+            3
+        );
+    }
+
+    #[test]
     fn base_journal_rejects_corruption_and_rehashed_replay() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("base");

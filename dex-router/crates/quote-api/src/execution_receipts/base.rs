@@ -42,7 +42,20 @@ impl BaseRecord {
             .and_then(|map| map.insert("binding_hash".into(), "".into()))
             .ok_or_else(|| err(CORRUPT))?;
         let expected = hash(&("base-v3-split/1", &binding))?;
+        if let Some(witness) = obs.get("witness") {
+            let covered = witness["finalizedTagCoversReceipt"]
+                .as_bool()
+                .ok_or_else(|| err(CORRUPT))?;
+            if !self.check_balances
+                || (covered && obs["status"] == "NOT_OBSERVED")
+                || witness
+                    != &serde_json::json!({"sources":2, "matched":true, "finalizedTagCoversReceipt":covered})
+            {
+                return Err(err(CORRUPT));
+            }
+        }
         if self.schema_version != 2
+            || obs.get("witnessCheckpoint").is_some()
             || digest != expected
             || obs["bindingHash"] != expected
             || binding["transaction"]["chain_key"] != "evm:8453"
@@ -82,28 +95,39 @@ impl BaseRecord {
         Ok((tx.to_owned(), expected))
     }
 
-    // A refresh of the same canonical block may add balance evidence but
+    // A refresh of the same canonical block may add balance or witness evidence but
     // cannot change the receipt. A missing block or direct replacement is
     // counted once even if the missing transaction reappears later.
     fn next(&self, old: Option<&Self>) -> Result<(u64, u64)> {
         let Some(old) = old else { return Ok((1, 0)) };
         let before = &old.observation;
         let after = &self.observation;
+        let changed = before["blockHash"] != after["blockHash"];
         if self.binding != old.binding
             || before["genesisHash"] != after["genesisHash"]
             || (old.check_balances && !self.check_balances)
+            || (before.get("witness").is_some() && after.get("witness").is_none())
+            || (before["witness"]["finalizedTagCoversReceipt"] == true
+                && (changed || after["witness"]["finalizedTagCoversReceipt"] != true))
         {
             return Err(err(CONFLICT));
         }
-        let changed = before["blockHash"] != after["blockHash"];
         if !changed && before != after {
-            let mut without_balances = after.clone();
+            let mut comparable = after.clone();
+            if let Some(witness) = before.get("witness") {
+                comparable["witness"] = witness.clone();
+            } else {
+                comparable
+                    .as_object_mut()
+                    .ok_or_else(|| err(CORRUPT))?
+                    .remove("witness");
+            }
             if !old.check_balances && self.check_balances {
-                if let Some(settlement) = without_balances["settlement"].as_object_mut() {
+                if let Some(settlement) = comparable["settlement"].as_object_mut() {
                     settlement.remove("balances");
                 }
             }
-            if before != &without_balances {
+            if before != &comparable {
                 return Err(err(CONFLICT));
             }
         }

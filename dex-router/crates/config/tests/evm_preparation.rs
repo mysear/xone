@@ -62,6 +62,77 @@ fn bad_identity_and_budget_configurations_are_rejected() {
 }
 
 #[test]
+fn base_witness_requires_an_enabled_split_and_one_pinned_primary() {
+    let mut c = config();
+    assert!(c.api.base_receipt_witness_rpc.is_empty());
+    assert!(serde_json::to_value(&c.api)
+        .unwrap()
+        .get("base_receipt_witness_rpc")
+        .is_none());
+    c.api.base_receipt_witness_rpc = "https://witness.example".into();
+    c.chains[0].key = "evm:8453".into();
+    c.chains[0].rpc_urls = vec!["https://primary.example".into()];
+    c.chains[0].genesis_hash = format!("0x{}", "ab".repeat(32));
+    assert_eq!(
+        c.validate("dex-router").unwrap_err().0,
+        "BASE_RECEIPT_WITNESS_CONFIG"
+    );
+    let target = "0x0000000000000000000000000000000000002090";
+    c.simulation.allowed_targets.push(target.into());
+    c.api.base_v3_split_execution.insert(
+        "evm:8453".into(),
+        serde_json::from_value(json!({"target":target,"code_sha256":"ab".repeat(32)})).unwrap(),
+    );
+    c.validate("dex-router").unwrap();
+    for urls in [
+        vec![],
+        vec!["https://witness.example/rpc".into()],
+        vec!["https://a.example".into(), "https://b.example".into()],
+    ] {
+        let mut changed = c.clone();
+        changed.chains[0].rpc_urls = urls;
+        assert_eq!(
+            changed.validate("dex-router").unwrap_err().0,
+            "BASE_RECEIPT_WITNESS_CONFIG"
+        );
+    }
+    c.chains[0].genesis_hash = format!("0x{}", "00".repeat(32));
+    assert_eq!(
+        c.validate("dex-router").unwrap_err().0,
+        "BASE_RECEIPT_WITNESS_CONFIG"
+    );
+}
+
+#[test]
+fn base_witness_rejects_known_aliases_and_only_allows_local_plaintext_pairs() {
+    use xone_config::validate_base_receipt_witness as validate;
+    validate("https://a.example/rpc", "https://b.example/rpc").unwrap();
+    validate("http://127.0.0.1:9000", "http://[::1]:9001").unwrap();
+    for (a, b) in [
+        ("https://a.example:444", "https://A.Example./path"),
+        ("https://base.alchemy.com", "https://rpc.blastapi.io"),
+        ("https://192.0.2.1", "https://[::ffff:192.0.2.1]"),
+        ("http://127.0.0.1:9000", "http://localhost:9000"),
+        ("https://127.0.0.1", "https://a.example"),
+        ("https://[::]", "https://a.example"),
+        ("http://a.example", "https://b.example"),
+        ("https://user:pass@a.example", "https://b.example"),
+        ("https://@a.example", "https://b.example"),
+        ("https://a.example:0", "https://b.example"),
+        ("https://a.example/#x", "https://b.example"),
+        ("https://a.example\n", "https://b.example"),
+        ("garbage", "https://b.example"),
+    ] {
+        for (primary, witness) in [(a, b), (b, a)] {
+            assert_eq!(
+                validate(primary, witness).unwrap_err().0,
+                "BASE_RECEIPT_WITNESS_CONFIG"
+            );
+        }
+    }
+}
+
+#[test]
 fn base_split_is_optional_and_only_uses_the_base_target_list() {
     let mut c = config();
     let mut value = serde_json::to_value(&c).unwrap();

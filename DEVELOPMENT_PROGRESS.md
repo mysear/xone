@@ -1992,6 +1992,14 @@ Base 63,180,533 复查了 35 份压缩归档与 21 份同存储根 JSON。Uniswa
 
 [专项验收](integration/artifacts/local/execution-round8.2RUx1A/fresh216.log) 包含两种模式共 70 个合成回执场景，其中 38 个涉及日志和余额。归档两档八单通过 Ganache 和 REVM 对照，Python 两档各 4 项通过。[相关模块回归](integration/artifacts/local/execution-round8.2RUx1A/suite216.log) 255 项通过，0 失败，16 项默认忽略，其中 3 项专项另跑通过。余额与回执来自同一模拟节点，尚需独立来源及最终性、其他链和协议适配与现场验收。未广播。
 
+### 真实兑换第九轮（2026-12-13）
+
+[Base 双节点核账](dex-router/crates/quote-api/src/evm_receipt/base_split.rs) 支持 `checkWitness:true`。第二端点由 `api.base_receipt_witness_rpc` 配置。两端分别校验链、区块、交易和回执根、执行器、签名、费用与交易前后余额，再比对完整观测。两端 `finalized` 标签取较低高度核对公共区块。复审发现首版未处理相邻父哈希矛盾，已对目标块和两个标签逐对检查同高哈希和相邻父哈希。日志支持升级至双源，拒绝恢复时降级，已有覆盖结论后拒绝交易消失、换块及标签覆盖回退。
+
+[最终专项](integration/artifacts/local/execution-round9.OUAWcx/final217.log) 3 项通过，WETH 换 USDC 两种模式共 122 个合成回执场景，含 52 个双 RPC 场景。[归档回放](integration/artifacts/local/execution-round9.OUAWcx/fresh217.log) 两档八单通过 Ganache、REVM 和两档各 4 项 Python 检查。[相关模块回归](integration/artifacts/local/execution-round9.OUAWcx/suite217.log) 276 项通过，0 失败，16 项默认忽略，其中 3 项专项另跑通过。
+
+本轮使用两个本地 HTTP 服务。标签高度覆盖仅代表节点声明，未逐块证明非相邻区块的祖先关系，不能证明独立故障域或 L1 最终性。未广播。其他链和协议执行适配、真实资金结算和现场验收仍待完成。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

@@ -1,4 +1,4 @@
-//! Single-node observation of an externally broadcast Base split. Only the
+//! RPC observation of an externally broadcast Base split. Only the
 //! local receipt journal can be written, and only when explicitly requested.
 use super::{
     base_settlement, committed_receipt, err, hash, json, quantity_u64, receipt_bytes, receipt_hex,
@@ -15,11 +15,15 @@ use axum::{
 };
 use serde::{de, Deserialize};
 use sha2::{Digest, Sha256};
-use std::time::{Duration, Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 const BASE: &str = "evm:8453";
 const INVALID: &str = "INVALID_RECEIPT_REQUEST";
 const MISMATCH: &str = "EVM_NODE_RECEIPT_MISMATCH";
+const DISAGREE: &str = "EVM_NODE_RECEIPT_WITNESS_MISMATCH";
 
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -31,6 +35,8 @@ struct ReceiptRequest {
     binding_hash: Option<String>,
     #[serde(default)]
     check_balances: bool,
+    #[serde(default)]
+    check_witness: bool,
     #[serde(default)]
     persist: bool,
 }
@@ -133,10 +139,18 @@ async fn observe(api: &Api, request: ReceiptRequest, deadline: Instant) -> Resul
         mut binding,
         binding_hash,
         mut check_balances,
+        mut check_witness,
         persist,
     } = request;
     if !persist {
-        return query(api, &transaction_hash, &mut binding, check_balances).await;
+        return query(
+            api,
+            &transaction_hash,
+            &mut binding,
+            check_balances,
+            check_witness,
+        )
+        .await;
     }
     let journal = api
         .receipts
@@ -157,6 +171,7 @@ async fn observe(api: &Api, request: ReceiptRequest, deadline: Instant) -> Resul
         if record.observation["genesisHash"] != *genesis {
             return Err(err("EVM_RPC_WRONG_GENESIS"));
         }
+        check_witness |= record.observation.get("witness").is_some();
         if recovered {
             binding = record.binding;
         }
@@ -169,15 +184,32 @@ async fn observe(api: &Api, request: ReceiptRequest, deadline: Instant) -> Resul
     };
     // Never answer from disk. A previously observed transaction can disappear
     // or be included in a different block, even after a successful execution.
-    let mut result = query(api, &transaction_hash, &mut binding, check_balances).await?;
+    check_balances |= check_witness;
+    let mut result = query(
+        api,
+        &transaction_hash,
+        &mut binding,
+        check_balances,
+        check_witness,
+    )
+    .await?;
     result["genesisHash"] = json!(genesis);
+    // The current checkpoint advances even if the transaction observation
+    // hasn't changed. Journal the coverage decision, not each head update.
+    let checkpoint = result
+        .as_object_mut()
+        .ok_or_else(|| err(MISMATCH))?
+        .remove("witnessCheckpoint");
     let mut journal = journal.lock().map_err(|_| err("RECEIPT_LOCK"))?;
     if Instant::now() >= deadline {
         return Err(err("SIMULATION_TIMEOUT"));
     }
     let saved = journal.base_record(&binding, &result, check_balances, revision)?;
+    if let Some(point) = checkpoint {
+        result["witnessCheckpoint"] = point;
+    }
     result["journal"] = json!({"revision":saved.revision, "reorganizations":saved.reorganizations,
-        "checkBalances":saved.check_balances, "recovered":recovered});
+        "checkBalances":saved.check_balances, "checkWitness":check_witness, "recovered":recovered});
     Ok(result)
 }
 
@@ -195,6 +227,7 @@ async fn query(
     transaction_hash: &str,
     binding: &mut Value,
     check_balances: bool,
+    check_witness: bool,
 ) -> Result<Value> {
     let config = &api.config.config;
     let executor = config
@@ -222,6 +255,120 @@ async fn query(
     binding["binding_hash"] = binding_hash;
     base_settlement::validate_binding(binding)
         .map_err(|_| err("BASE_V3_SPLIT_BINDING_MISMATCH"))?;
+    if !check_witness {
+        let (result, _) =
+            query_node(api, transaction_hash, binding, executor, check_balances).await?;
+        return Ok(result);
+    }
+    let url = &config.api.base_receipt_witness_rpc;
+    xone_config::validate_base_receipt_witness(&chain.rpc_urls[0], url)?;
+    // Give all existing receipt, trie, code and balance reads a request-local
+    // source. The shared API keeps its original endpoint, even on cancellation.
+    let mut witness = api.clone();
+    let alternate = Arc::make_mut(&mut witness.config)
+        .config
+        .chains
+        .iter_mut()
+        .find(|c| c.key == BASE)
+        .ok_or_else(|| err("BASE_RECEIPT_WITNESS_CONFIG"))?;
+    alternate.rpc_urls = vec![url.clone()];
+
+    let (primary, secondary) = tokio::try_join!(
+        checkpoint(api, "finalized"),
+        checkpoint(&witness, "finalized"),
+    )?;
+    primary.check_link(&secondary)?;
+    let common = match primary.height.cmp(&secondary.height) {
+        std::cmp::Ordering::Equal => &primary,
+        std::cmp::Ordering::Less => primary.confirm_on(&witness).await?,
+        std::cmp::Ordering::Greater => secondary.confirm_on(api).await?,
+    };
+    let (observation, corroborating) = tokio::try_join!(
+        query_node(api, transaction_hash, binding, executor, true),
+        query_node(&witness, transaction_hash, binding, executor, true),
+    )?;
+    if observation != corroborating {
+        return Err(err(DISAGREE));
+    }
+    let (mut result, inclusion) = observation;
+    // Both queries re-read the canonical target after balance checks. This
+    // corroborates node reports, not ancestry proofs or L1 finality.
+    let covered = if let Some(target) = inclusion {
+        target.check_link(&primary)?;
+        target.check_link(&secondary)?;
+        common.height >= target.height
+    } else {
+        false
+    };
+    result["witness"] = json!({"sources":2, "matched":true, "finalizedTagCoversReceipt":covered});
+    result["witnessCheckpoint"] =
+        json!({"blockNumber":format!("0x{:x}",common.height), "blockHash":common.hash});
+    Ok(result)
+}
+
+#[derive(PartialEq)]
+struct Checkpoint {
+    height: u64,
+    hash: String,
+    parent: String,
+}
+
+impl Checkpoint {
+    fn from_verified_header(block: &Value) -> Result<Self> {
+        let height = quantity_u64(&block["number"]).map_err(|_| err(DISAGREE))?;
+        if height == 0 {
+            return Err(err(DISAGREE));
+        }
+        Ok(Self {
+            height,
+            hash: block["hash"]
+                .as_str()
+                .ok_or_else(|| err(DISAGREE))?
+                .to_owned(),
+            parent: block["parentHash"]
+                .as_str()
+                .ok_or_else(|| err(DISAGREE))?
+                .to_ascii_lowercase(),
+        })
+    }
+
+    // Hash agreement at a common height cannot override a contradictory
+    // parent link in any adjacent pair of observed headers.
+    fn check_link(&self, other: &Self) -> Result<()> {
+        let (lower, higher) = if self.height <= other.height {
+            (self, other)
+        } else {
+            (other, self)
+        };
+        match higher.height - lower.height {
+            0 if higher != lower => Err(err(DISAGREE)),
+            1 if higher.parent != lower.hash => Err(err(DISAGREE)),
+            _ => Ok(()),
+        }
+    }
+
+    async fn confirm_on(&self, api: &Api) -> Result<&Self> {
+        if checkpoint(api, &format!("0x{:x}", self.height)).await? != *self {
+            return Err(err(DISAGREE));
+        }
+        Ok(self)
+    }
+}
+
+async fn checkpoint(api: &Api, at: &str) -> Result<Checkpoint> {
+    let block = rpc(api, BASE, "eth_getBlockByNumber", json!([at, false])).await?;
+    verify_header(&block).map_err(|_| err(DISAGREE))?;
+    Checkpoint::from_verified_header(&block)
+}
+
+async fn query_node(
+    api: &Api,
+    transaction_hash: &str,
+    binding: &Value,
+    executor: &xone_config::BaseV3SplitExecutor,
+    check_balances: bool,
+) -> Result<(Value, Option<Checkpoint>)> {
+    let chain = base_chain(api)?;
     if quantity_u64(&rpc(api, BASE, "eth_chainId", json!([])).await?)? != 8453 {
         return Err(err("EVM_RPC_WRONG_CHAIN"));
     }
@@ -247,7 +394,7 @@ async fn query(
         "transactionIndex":receipt["transactionIndex"], "status":"NOT_OBSERVED", "settlement":null,
     });
     if receipt.is_null() {
-        return Ok(result);
+        return Ok((result, None));
     }
     if receipt["transactionHash"] != transaction_hash
         || receipt["type"] != "0x2"
@@ -307,7 +454,7 @@ async fn query(
     }
     result["status"] = settlement.value["status"].clone();
     result["settlement"] = settlement.value;
-    Ok(result)
+    Ok((result, Some(Checkpoint::from_verified_header(&block)?)))
 }
 
 fn verify_header(block: &Value) -> Result<&[Value]> {

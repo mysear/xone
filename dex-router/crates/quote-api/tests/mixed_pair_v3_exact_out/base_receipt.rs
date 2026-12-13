@@ -50,6 +50,7 @@ enum Case {
     MissingMinerCredit,
     WrongVault,
     WrongMiner,
+    DifferentBalance,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -90,7 +91,6 @@ fn deposit_wire(tx: &Value) -> Vec<u8> {
     bytes(&tx["input"]).as_slice().encode(&mut fields);
     let mut wire = vec![0x7e];
     wire.extend(list(fields));
-    assert_eq!(tx["hash"], format!("{:#x}", keccak256(&wire)));
     wire
 }
 
@@ -213,6 +213,7 @@ fn mined(
     let tx_hash = format!("{:#x}", keccak256(wire));
     let deposit = base_deposit(&Value::Null, &height);
     let raw = deposit_wire(&deposit);
+    assert_eq!(deposit["hash"], format!("{:#x}", keccak256(&raw)));
     let input = bytes(&deposit["input"]);
     let params = decode_packed_attributes(&input).unwrap();
     let cost = data_cost(&params, DataFeeRule::Fjord, wire, wire.len()).unwrap();
@@ -293,6 +294,9 @@ fn mined(
     if matches!(case, Case::PayerIsMiner | Case::MissingMinerCredit) {
         block["miner"] = build["transaction"]["from"].clone();
     }
+    // Use the same synthetic predecessor even before upgrading a journal
+    // entry from single-node to paired observation.
+    block["parentHash"] = Head::Behind.tag(&block)["hash"].clone();
     commit_header(&mut block);
     for receipt in receipts.as_array_mut().unwrap() {
         receipt["blockHash"] = block["hash"].clone();
@@ -325,7 +329,9 @@ fn balances(q: &Value, l1: u64, case: Case) -> Value {
         0
     };
     let sell = 3_000_000_000_000_000_000u128;
-    let buy = 41u128;
+    // Both before and after differ. The local delta still agrees, so only
+    // comparing the complete observations can reject the discrepancy.
+    let buy = 41u128 + u128::from(case == Case::DifferentBalance);
     let native_after = native + credit - l1 - 32_100_017 - u64::from(case == Case::WrongNative);
     let account =
         |before: u64, after: u64| json!({"before":before.to_string(),"after":after.to_string()});
@@ -410,6 +416,178 @@ fn balance_rpc(method: &str, params: &Value, block: &Value, ctx: &Value, amounts
     }
 }
 
+#[path = "base_witness.rs"]
+mod witness;
+use witness::Head;
+
+struct Node {
+    url: String,
+    expected_block: Value,
+    expected_balances: Value,
+    l1: u64,
+    server: tokio::task::JoinHandle<()>,
+    calls: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+struct Mock<'a> {
+    q: &'a Value,
+    runtime: &'a Value,
+    build: &'a Value,
+    wire: &'a [u8],
+    genesis: &'a str,
+}
+
+impl Mock<'_> {
+    async fn start(
+        &self,
+        case: Case,
+        head: Head,
+        allow_balances: bool,
+        tail: Option<Vec<u8>>,
+    ) -> Node {
+        use axum::response::IntoResponse;
+        use Case::*;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let genesis = self.genesis.to_owned();
+        let runtime = self.runtime.clone();
+        let target = self.build["transaction"]["to"].clone();
+        let raw_tx = format!("0x{}", hex::encode(self.wire));
+        let ctx = self.q["executionBinding"].clone();
+        let (block, receipts, raw, l1) =
+            mined(self.q, self.build, self.wire, case, tail.as_deref());
+        let amounts = balances(self.q, l1, case);
+        let expected_block = block["hash"].clone();
+        let expected_balances = amounts.clone();
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = calls.clone();
+
+        let code = if case == WrongCode {
+            json!("0x00")
+        } else {
+            runtime
+        };
+
+        let raw_deposit = format!("0x{}", hex::encode(raw));
+        let reads = Arc::new(AtomicUsize::new(0));
+
+        let stub = Router::new().route(
+            "/",
+            post(move |Json(request): Json<Value>| async move {
+                let params = &request["params"];
+                seen.lock()
+                    .unwrap()
+                    .push(request["method"].as_str().unwrap().to_string());
+                if head == Head::Down {
+                    return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+                let result = match request["method"].as_str().unwrap() {
+                    "eth_chainId" => json!("0x2105"),
+                    "eth_getBlockByNumber" if params[0] == "0x0" => {
+                        json!({"number":"0x0","hash":genesis})
+                    }
+                    "eth_getTransactionReceipt" => {
+                        assert_eq!(params, &json!([block["transactions"][1]]));
+                        if case == Absent {
+                            Value::Null
+                        } else {
+                            receipts[1].clone()
+                        }
+                    }
+                    "eth_getBlockByNumber" if params[0] == "finalized" => {
+                        assert_eq!(params, &json!(["finalized", false]));
+                        head.tag(&block)
+                    }
+                    "eth_getBlockByNumber" if params[0] != block["number"] => {
+                        head.canonical(&block, params)
+                    }
+                    "eth_getBlockByNumber" => {
+                        assert_eq!(params, &json!([block["number"], false]));
+                        let mut observed = block.clone();
+                        if reads.fetch_add(1, Ordering::Relaxed) > 0 && case == Reorg {
+                            observed["stateRoot"] = json!(format!("0x{}", "cd".repeat(32)));
+                            commit_header(&mut observed);
+                        }
+                        observed
+                    }
+                    "eth_getBlockReceipts" => {
+                        assert_eq!(params, &json!([block["hash"]]));
+                        receipts
+                    }
+                    "eth_getRawTransactionByHash" if params[0] == block["transactions"][0] => {
+                        json!(raw_deposit)
+                    }
+                    "eth_getRawTransactionByHash"
+                        if case == Interior && params[0] == block["transactions"][2] =>
+                    {
+                        json!(format!("0x{}", hex::encode(tail.unwrap())))
+                    }
+                    "eth_getRawTransactionByHash" => {
+                        assert_eq!(params, &json!([block["transactions"][1]]));
+                        json!(raw_tx)
+                    }
+                    "eth_getCode" => {
+                        assert_eq!(
+                            params,
+                            &json!([target,{"blockHash":block["hash"],"requireCanonical":true}])
+                        );
+                        code
+                    }
+                    method @ ("eth_getBalance"
+                    | "eth_call"
+                    | "eth_getTransactionCount"
+                    | "debug_traceCall") => {
+                        assert!(allow_balances);
+                        balance_rpc(method, params, &block, &ctx, &amounts)
+                    }
+                    other => panic!("unexpected RPC {other}"),
+                };
+                Json(json!({"jsonrpc":"2.0","id":request["id"],"result":result})).into_response()
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, stub).await.unwrap() });
+        Node {
+            url,
+            server,
+            calls,
+            expected_block,
+            expected_balances,
+            l1,
+        }
+    }
+}
+
+async fn post_receipt(fresh: &Api, body: &Value, case: Case) -> (u16, Value) {
+    use Case::*;
+    let token = if case == Observer {
+        BASE_TENANT
+    } else {
+        fresh.config.token.as_str()
+    };
+    let response = fresh
+        .handler()
+        .oneshot(
+            Request::post("/v1/transactions/base-split/receipt")
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let status = response.status().as_u16();
+    let value: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 4 << 20).await.unwrap()).unwrap();
+    (status, value)
+}
+
 pub(super) async fn verify(
     api: &Api,
     q: &Value,
@@ -471,9 +649,9 @@ pub(super) async fn verify(
             *wire.last_mut().unwrap() ^= 1;
         }
         let tail = (case == Interior).then(|| sign_base_fixture(key, build, 10, 600_000));
-        let (block, receipts, raw, l1) = mined(q, build, &wire, case, tail.as_deref());
+        let sensitive = format!("0x{}", hex::encode(&wire));
         let mut body =
-            json!({"transactionHash":block["transactions"][1],"binding":build["binding"]});
+            json!({"transactionHash":format!("{:#x}",keccak256(&wire)),"binding":build["binding"]});
         if case == WrongBinding {
             body["binding"]["binding_hash"] = json!("ab".repeat(32));
         }
@@ -498,111 +676,27 @@ pub(super) async fn verify(
             }
         }
         let mut fresh = Api::new(config).unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let chain = &mut Arc::make_mut(&mut fresh.config).config.chains[0];
-        chain.rpc_urls = vec![format!("http://{}", listener.local_addr().unwrap())];
         let genesis = format!(
             "0x{}",
             if case == WrongGenesis { "cd" } else { "ab" }.repeat(32)
         );
-        chain.genesis_hash = genesis.clone();
-        let target = build["transaction"]["to"].clone();
-        let code = if case == WrongCode {
-            json!("0x00")
-        } else {
-            runtime.clone()
-        };
-        let raw_tx = format!("0x{}", hex::encode(wire));
-        let sensitive = raw_tx.clone();
-        let raw_deposit = format!("0x{}", hex::encode(raw));
-        let reads = Arc::new(AtomicUsize::new(0));
-        let expected_block = block["hash"].clone();
-        let amounts = balances(q, l1, case);
-        let expected_balances = amounts.clone();
-        let ctx = q["executionBinding"].clone();
-        let stub = Router::new().route(
-            "/",
-            post(move |Json(request): Json<Value>| async move {
-                let params = &request["params"];
-                let result = match request["method"].as_str().unwrap() {
-                    "eth_chainId" => json!("0x2105"),
-                    "eth_getBlockByNumber" if params[0] == "0x0" => {
-                        json!({"number":"0x0","hash":genesis})
-                    }
-                    "eth_getTransactionReceipt" => {
-                        assert_eq!(params, &json!([block["transactions"][1]]));
-                        if case == Absent {
-                            Value::Null
-                        } else {
-                            receipts[1].clone()
-                        }
-                    }
-                    "eth_getBlockByNumber" => {
-                        assert_eq!(params, &json!([block["number"], false]));
-                        let mut observed = block.clone();
-                        if reads.fetch_add(1, Ordering::Relaxed) > 0 && case == Reorg {
-                            observed["stateRoot"] = json!(format!("0x{}", "cd".repeat(32)));
-                            commit_header(&mut observed);
-                        }
-                        observed
-                    }
-                    "eth_getBlockReceipts" => {
-                        assert_eq!(params, &json!([block["hash"]]));
-                        receipts
-                    }
-                    "eth_getRawTransactionByHash" if params[0] == block["transactions"][0] => {
-                        json!(raw_deposit)
-                    }
-                    "eth_getRawTransactionByHash"
-                        if case == Interior && params[0] == block["transactions"][2] =>
-                    {
-                        json!(format!("0x{}", hex::encode(tail.unwrap())))
-                    }
-                    "eth_getRawTransactionByHash" => {
-                        assert_eq!(params, &json!([block["transactions"][1]]));
-                        json!(raw_tx)
-                    }
-                    "eth_getCode" => {
-                        assert_eq!(
-                            params,
-                            &json!([target,{"blockHash":block["hash"],"requireCanonical":true}])
-                        );
-                        code
-                    }
-                    method @ ("eth_getBalance"
-                    | "eth_call"
-                    | "eth_getTransactionCount"
-                    | "debug_traceCall") => {
-                        assert!(mode != Journal::Off);
-                        balance_rpc(method, params, &block, &ctx, &amounts)
-                    }
-                    other => panic!("unexpected RPC {other}"),
-                };
-                Json(json!({"jsonrpc":"2.0","id":request["id"],"result":result}))
-            }),
-        );
-        let server = tokio::spawn(async move { axum::serve(listener, stub).await.unwrap() });
-        let token = if case == Observer {
-            BASE_TENANT
-        } else {
-            fresh.config.token.as_str()
-        };
-        let response = fresh
-            .handler()
-            .oneshot(
-                Request::post("/v1/transactions/base-split/receipt")
-                    .header("authorization", format!("Bearer {token}"))
-                    .header("content-type", "application/json")
-                    .body(Body::from(body.to_string()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        server.abort();
-        let status = response.status().as_u16();
-        let value: Value =
-            serde_json::from_slice(&to_bytes(response.into_body(), 4 << 20).await.unwrap())
-                .unwrap();
+        let node = Mock {
+            q,
+            runtime,
+            build,
+            wire: &wire,
+            genesis: &genesis,
+        }
+        .start(case, Head::Off, mode != Journal::Off, tail)
+        .await;
+        chain.rpc_urls = vec![node.url.clone()];
+        chain.genesis_hash = genesis;
+        let (status, value) = post_receipt(&fresh, &body, case).await;
+        let expected_block = &node.expected_block;
+        let expected_balances = &node.expected_balances;
+        let l1 = node.l1;
+        assert!(value.get("witness").is_none());
         assert!(!value.to_string().contains(&sensitive[2..]));
         let (expected, error) = match case {
             MissingRecord => (404, "RECEIPT_NOT_FOUND"),
@@ -659,7 +753,7 @@ pub(super) async fn verify(
             assert!(settlement.is_null() && value["blockHash"].is_null());
             continue;
         }
-        assert_eq!(value["blockHash"], expected_block);
+        assert_eq!(&value["blockHash"], expected_block);
         assert_eq!(settlement["gasUsed"], 300000);
         assert_eq!(settlement["feeModel"], "JOVIAN");
         let fees = &settlement["fees"];
@@ -680,6 +774,18 @@ pub(super) async fn verify(
             assert_eq!(settlement["legs"], json!([]));
         }
     }
+    let genesis = format!("0x{}", "ab".repeat(32));
+    witness::verify(
+        api,
+        Mock {
+            q,
+            runtime,
+            build,
+            wire: &original,
+            genesis: &genesis,
+        },
+    )
+    .await;
     println!(
         "synthetic Base {}: empty-cache success, revert, absent and 13 rejected receipt cases; {} journal and balance cases",
         q["kind"],recovery.len()

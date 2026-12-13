@@ -201,6 +201,12 @@ Base 的 `aerodrome-slipstream-context` 池可与表中的 Base 池组合。动�
 
 `settlement.balances.nativeAccounts` 按地址列出付款人、区块受益人、基础费金库、L1 数据费金库及运营费金库的原生币余额。若付款人也收到费用，`payerCost` 会列出返还给付款人的费用及净扣款。`journal.revision` 跟踪记录变化，重复的相同观测不会追加记录。`journal.reorganizations` 统计已观测回执消失或直接换块的次数。节点暂时没有索引到交易也可能导致计数增加，不能据此确认链重组。旧服务无法读取含 Base 记录的混合日志。
 
+如需第二个节点复核，保留 Base 的单个主 RPC，在 `api.base_receipt_witness_rpc` 配置另一端点，并在回执请求中加入 `"checkWitness":true`。两端均须支持完整回执查询、按交易索引追踪和 `finalized` 标签。远端使用 HTTPS，配置检查会拒绝相同主机和已知共用运营商的地址。本地测试可使用两个端口不同的回环 HTTP 服务。不同地址本身无法证明运营商或故障域独立。
+
+双节点查询会自动核对余额。服务取两端报告的较低 `finalized` 高度，比对该高度的区块哈希，并分别完成目标交易核账。两端结果一致时，`witnessCheckpoint` 给出公共检查点，`witness.finalizedTagCoversReceipt` 表示两个标签是否均已覆盖目标交易。未观测交易时该标记为 `false`。顶层 `finalized` 和 `verified` 仍为 `false`。任一节点不可用或结果冲突时，双节点请求失败，不会退回单节点结果。
+
+服务检查两个标签与目标区块之间的同高哈希及相邻父哈希。非相邻区块之间不逐块追溯，标签覆盖不能证明完整祖先链或 L1 最终性。启用持久化后，恢复同一记录会继续使用双节点。检查点推进且覆盖结论未变时，无需追加日志。已记录覆盖后，如交易消失、换块或标签退回到交易高度以下，服务返回冲突并保留旧记录。
+
 BSC 上的 LM 池也可与普通 Pancake V3 组成同工厂多跳或拆单。组合报价校验池的部署、快照时间和 MasterChef 公共参数，按池维护奖励与迁移状态。仅使用 V3 的 LM 组合在 `quality.pathPolicy` 中标为 `SIMPLE_PATH_SINGLE_FACTORY_EXTERNAL_CALLBACK_FUNDING` 或 `ORDERED_SINGLE_FACTORY_EXTERNAL_CALLBACK_FUNDING`。独立 LM 单池报价沿用原有策略。
 
 各工厂分别按链和协议校验。同工厂路线的 `factory` 为对应工厂地址，跨工厂路线的 `factory` 为空。多条路线共享池时，必须按返回顺序使用更新后的池状态。未涉及 Slipstream 的 V2/V3 混合组合在 `quality.pathPolicy` 中为各参与协议标记相同的范围，单路为 `MIXED_PAIR_V3_SINGLE_ROUTE_EXTERNAL_CALLBACK_FUNDING`，拆单为 `MIXED_PAIR_V3_ORDERED_ROUTES_EXTERNAL_CALLBACK_FUNDING`。此类报价假设 V3 回调由外部提供资金，未接入下文的 `mixed_executor`。请勿据此推断交易已可签名或广播。
