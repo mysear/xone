@@ -409,6 +409,55 @@ pub(crate) struct LocalSimulation {
 pub(crate) struct ConfiguredSimulations {
     pub legacy: Option<Arc<LocalSimulation>>,
     pub by_chain: BTreeMap<String, Arc<LocalSimulation>>,
+    pub pancake_rpc: Option<PancakeRpc>,
+}
+
+/// This backend has no block state until both headers and all proofs pass.
+/// Every request shares the same worker identity and concurrency limit.
+#[derive(Clone)]
+pub(crate) struct PancakeRpc {
+    worker_path: PathBuf,
+    worker_sha256: String,
+    permits: Arc<Semaphore>,
+}
+
+impl PancakeRpc {
+    #[cfg(test)]
+    pub(crate) fn set_test_worker(&mut self, path: PathBuf) {
+        self.worker_sha256 = executable_sha256(&path).unwrap();
+        self.worker_path = path;
+    }
+
+    pub(super) fn materialize(
+        &self,
+        config: &ConfigSnapshot,
+        fixture: FixtureState,
+        transaction_context: TransactionContext,
+    ) -> Result<Arc<LocalSimulation>> {
+        let bundle = LocalSimulationBundle {
+            schema_version: 1,
+            fixture,
+            transaction_context,
+            executor: Some(pancake_v3::executor()),
+            wrap_replay: None,
+            approval_replay: None,
+            split_executor: None,
+            shared_suffix_executor: None,
+            shared_prefix_executor: None,
+            shared_dag_executor: None,
+            op_attributes_calldata: None,
+            v3_executor: None,
+            mixed_executor: None,
+        };
+        LocalSimulation::from_bundle(
+            config,
+            bundle,
+            Some(pancake_v3::CHAIN),
+            &self.worker_path,
+            &self.worker_sha256,
+            self.permits.clone(),
+        )
+    }
 }
 
 // These small values are taken from the exact request serialized to child stdin.
@@ -1111,15 +1160,30 @@ impl LocalSimulation {
         if sim.evm_profiles.is_empty() {
             return Ok(ConfiguredSimulations {
                 legacy: Some(Self::load_file(config, &sim.state_file, None, &worker_path, &worker_sha256)?),
-                by_chain: BTreeMap::new(),
+                ..Default::default()
             });
         }
-        let mut by_chain = BTreeMap::new();
+        let mut loaded = ConfiguredSimulations::default();
         for (chain, profile) in &sim.evm_profiles {
+            if profile.pancake_prepared_rpc {
+                if chain != pancake_v3::CHAIN || !profile.state_file.is_empty()
+                    || config.config.api.pancake_v3_preparation.is_none()
+                    || !profile.allowed_targets.iter().any(|t| t == pancake_v3::ROUTER)
+                    || profile.native_valuation.is_some()
+                {
+                    return Err(err("SIMULATION_STATE_EXECUTOR_MODE"));
+                }
+                loaded.pancake_rpc = Some(PancakeRpc {
+                    worker_path: worker_path.clone(),
+                    worker_sha256: worker_sha256.clone(),
+                    permits: Arc::new(Semaphore::new(sim.concurrency)),
+                });
+                continue;
+            }
             let backend = Self::load_file(config, &profile.state_file, Some(chain), &worker_path, &worker_sha256)?;
-            by_chain.insert(chain.clone(), backend);
+            loaded.by_chain.insert(chain.clone(), backend);
         }
-        Ok(ConfiguredSimulations { legacy: None, by_chain })
+        Ok(loaded)
     }
 
     fn load_file(
@@ -1151,6 +1215,21 @@ impl LocalSimulation {
         }
         let bundle: LocalSimulationBundle =
             serde_json::from_slice(&bytes).map_err(|_| err("SIMULATION_STATE_INVALID"))?;
+        Self::from_bundle(
+            config, bundle, expected_chain, worker_path, worker_sha256,
+            Arc::new(Semaphore::new(sim.concurrency)),
+        )
+    }
+
+    fn from_bundle(
+        config: &ConfigSnapshot,
+        bundle: LocalSimulationBundle,
+        expected_chain: Option<&str>,
+        worker_path: &Path,
+        worker_sha256: &str,
+        permits: Arc<Semaphore>,
+    ) -> Result<Arc<Self>> {
+        let sim = &config.config.simulation;
         if bundle.schema_version != 1 {
             return Err(err("SIMULATION_STATE_SCHEMA"));
         }
@@ -1350,7 +1429,7 @@ impl LocalSimulation {
             worker_sha256: worker_sha256.to_owned(),
             worker_path: worker_path.to_owned(),
             budget,
-            permits: Arc::new(Semaphore::new(sim.concurrency)),
+            permits,
             #[cfg(test)]
             test_launch: None,
         }))
@@ -3636,6 +3715,7 @@ mod tests {
         for (chain, file) in [("evm:31337", &first_file), ("evm:31338", &second_file)] {
             sim.evm_profiles.insert(chain.into(), xone_config::EvmSimulationProfile {
                 state_file: file.path().to_string_lossy().into_owned(),
+                pancake_prepared_rpc: false,
                 allowed_targets: targets.clone(),
                 cancun_verified: false,
                 cancun_rpc_state: false,

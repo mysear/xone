@@ -68,7 +68,9 @@ requires no signature. A new preparation, expired quote or replaced view
 can invalidate the cached transaction.
 
 The Router needs a matching `revm-fixture` source for `evm:56` in addition
-to `api.pancake_v3_preparation`. Pin the Pancake V3 executor in the state
+to `api.pancake_v3_preparation`. For a file-free deployment, use the
+[prepared RPC profile](#run-without-a-state-file). For file-backed replay,
+pin the Pancake V3 executor in the state
 bundle and allow its target in the simulation configuration. Supply the
 account and storage reads for the quoted swap, including explicit zeros.
 The local Shanghai execution block must extend the quote block. The RPC
@@ -182,6 +184,42 @@ read set can still cause the worker to reject the simulation.
 Require `sourceAccountProofs.storageDiscovery` with scope
 `PANCAKE_V3_ACCESS_LIST_AND_LAYOUT` and `accessListCalls` equal to 8.
 `addedSlots` counts the unique keys added to the template for this request.
+
+#### Run without a state file
+
+For BSC Pancake V3, the following Router configuration fragment enables
+simulation without a template, initial block or transaction parameters.
+Keep the BSC chain entry, canonical genesis, one RPC URL and the
+`api.pancake_v3_preparation` token code digests and RPC budgets.
+
+```json
+{
+  "simulation": {
+    "backend": "revm-fixture",
+    "rpc_url": "",
+    "allowed_targets": [],
+    "max_gas": 15000000,
+    "max_state_reads": 20000,
+    "timeout_ms": 20000,
+    "max_state_bytes": 8388608,
+    "max_instructions": 2000000,
+    "max_memory_bytes": 16777216,
+    "concurrency": 1,
+    "evm_profiles": {
+      "evm:56": {
+        "pancake_prepared_rpc": true,
+        "allowed_targets": ["0x1b81d678ffb9c0263b24a97847620c99d213eb14"]
+      }
+    }
+  }
+}
+```
+
+Omit `state_file` at both levels. Use the storage discovery request above
+with all five flags. The Router builds each simulation from the selected
+preparation, the quoted block, its direct successor and verified account
+proofs. This profile only supports prepared Pancake simulations. It does
+not enable verified quotes or authorize signing or submission.
 
 #### Reuse code from the RPC preparation
 

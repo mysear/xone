@@ -29,7 +29,7 @@ pub(super) use native_simulation::{
 };
 pub(super) use rpc_fixture::refresh as refresh_simulation_fixture;
 pub(super) use source_state::{
-    verify_pancake_accounts, verify_trident_accounts, verify_trident_execution_context,
+    verify_pancake_accounts, verify_trident_accounts, verify_trident_execution_context, ProofSource,
 };
 
 // A registered hash is tied to a single build even when this particular

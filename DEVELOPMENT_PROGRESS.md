@@ -2392,6 +2392,12 @@ Base 双池与 Avalanche 单池、双跳核签请求支持 `persistBinding`。�
 
 [统一回放](integration/artifacts/local/execution-round66.ln7QaM/firstvm274.log)的[四组空模板](integration/artifacts/local/execution-round66.ln7QaM/firstvm274/pancake-code.json)均核验 8 个账户和 36 个槽。独立复算 20 份代码摘要、交易和执行承诺，交易、余额与费用和预填代码模板一致。24 项代码、证明、预算与隔离异常在派发前被拒。[API](integration/artifacts/local/execution-round66.ln7QaM/firstapi274.log)223 项通过、9 项默认忽略，另跑交易专项通过。[前端](integration/artifacts/local/execution-round66.ln7QaM/firstunit274.log)139 项通过，证明专项 24 组通过、拒绝 1080 项异常，[Chrome 拦截回放](integration/artifacts/local/execution-round66.ln7QaM/firstvm274-proof-browser/proof-browser.json)24 组通过。仍需有效的 BSC 模板外层配置、代码摘要和 H+1，本地 Shanghai 回放未验证真实主网节点兼容性或链上结算。
 
+### 真实兑换第六十七轮（2026-12-13）
+
+[BSC 无文件模拟](dex-router/crates/execution-preparation/README.md#run-without-a-state-file)允许在 `simulation.evm_profiles` 的 `evm:56` 条目开启 `pancake_prepared_rpc`，无需状态文件、初始区块或预填交易参数。仅支持指定路由器及完整证明与存储发现请求。[Router](dex-router/crates/quote-api/src/local_simulation.rs)共享执行程序身份与并发限制，按请求从报价、交易准备、H 与 H+1 区块头和账户证明构建执行输入。原文件模式保留。
+
+[统一回放](integration/artifacts/local/execution-round67.KZSvpL/firstvm275.log)从无文件配置初始化独立 Router 实例并重新报价。[四组导出](integration/artifacts/local/execution-round67.KZSvpL/firstvm275/pancake-rpc.json)每笔核验 5 份代码、8 个账户和 36 个槽，金额、代币余额与空账户模板参考一致，按新截止时间独立复算交易费用。16 项模式、授权、证明与重组异常在执行前被拒。[配置](integration/artifacts/local/execution-round67.KZSvpL/firstconfig275.log)15 项、[API](integration/artifacts/local/execution-round67.KZSvpL/firstapi275.log)223 项通过，API 默认忽略 9 项，另跑交易专项通过。[前端](integration/artifacts/local/execution-round67.KZSvpL/firstunit275.log)139 项通过，证明专项 28 组通过、拒绝 1340 项异常，[Chrome 拦截回放](integration/artifacts/local/execution-round67.KZSvpL/firstvm275-proof-browser/proof-browser.json)28 组通过。仍需配置 BSC 准备策略和节点，使用本地 Shanghai 规则，未验主网节点兼容性、共识或实际结算。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

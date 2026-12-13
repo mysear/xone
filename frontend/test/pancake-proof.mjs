@@ -9,7 +9,7 @@ import {evmPreparationMatches,evmPreparedEvidenceMatches,evmPreparedSimulationAv
 const directory=process.env.XONE_PANCAKE_PREP_DIR;
 assert(directory,'XONE_PANCAKE_PREP_DIR is required');
 const rows=[];
-for(const mode of ['proof','header','refresh','context','discovery','code']){
+for(const mode of ['proof','header','refresh','context','discovery','code','rpc']){
   const name='pancake-'+mode+'.json';
   const cases=parseQuoteResponse(await readFile(resolve(directory,name),'utf8'));
   assert.equal(cases.length,4);
@@ -18,7 +18,7 @@ for(const mode of ['proof','header','refresh','context','discovery','code']){
 const modes=new Set();
 let rejected=0;
 for(const {quote,chain,request,fees,prepared,evidence,mode} of rows){
-  const code=mode==='code',discovery=mode==='discovery'||code,context=mode==='context'||discovery,header=mode!=='proof',refresh=mode==='refresh'||context;
+  const code=mode==='code'||mode==='rpc',discovery=mode==='discovery'||code,context=mode==='context'||discovery,header=mode!=='proof',refresh=mode==='refresh'||context;
   modes.add(quote.kind+request.sellToken+mode);
   assert(evmPreparedSimulationAvailable(quote,chain));
   assert(await evmPreparationMatches(prepared,quote,request,chain,fees));
@@ -108,5 +108,5 @@ for(const {quote,chain,request,fees,prepared,evidence,mode} of rows){
     rejected++;
   }
 }
-assert.equal(modes.size,24);
+assert.equal(modes.size,28);
 console.log(JSON.stringify({passed:rows.length,rejected}));

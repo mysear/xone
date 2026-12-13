@@ -107,6 +107,7 @@ fn evm_simulation_profiles_bind_chain_targets_and_verification_policy() {
     sim.state_file.clear();
     let first = EvmSimulationProfile {
         state_file: "fixtures/first.json".into(),
+        pancake_prepared_rpc: false,
         allowed_targets: std::mem::take(&mut sim.allowed_targets),
         cancun_verified: true,
         cancun_rpc_state: true,
@@ -118,6 +119,7 @@ fn evm_simulation_profiles_bind_chain_targets_and_verification_policy() {
     };
     let second = EvmSimulationProfile {
         state_file: "fixtures/second.json".into(),
+        pancake_prepared_rpc: false,
         allowed_targets: vec!["0x0000000000000000000000000000000000000002".into()],
         cancun_verified: false,
         cancun_rpc_state: false,
@@ -141,4 +143,94 @@ fn evm_simulation_profiles_bind_chain_targets_and_verification_policy() {
     assert!(conflicting_legacy.validate("dex-router").is_err());
     config.simulation.evm_profiles.get_mut("evm:31338").unwrap().cancun_rpc_state = true;
     assert!(config.validate("dex-router").is_err());
+}
+
+#[test]
+fn pancake_prepared_rpc_requires_an_exclusive_pinned_bsc_profile() {
+    const ROUTER: &str = "0x1b81d678ffb9c0263b24a97847620c99d213eb14";
+    const OTHER: &str = "0x0000000000000000000000000000000000000001";
+    let mut v = configured();
+    v["chains"][0]["key"] = json!("evm:56");
+    v["chains"][0]["genesis_hash"] =
+        json!("0x0d21840abff46b96c84b2ac9e10e4f5cdaeb5693cb665db62a2f3b02d2d57b5b");
+    v["chains"][0]["rpc_urls"] = json!(["http://127.0.0.1:19999"]);
+    v["api"]["pancake_v3_preparation"] = json!({
+        "token_code_sha256": {
+            "0x0000000000000000000000000000000000000010": "11".repeat(32),
+            "0x0000000000000000000000000000000000000020": "22".repeat(32)
+        },
+        "timeout_ms": 5000, "max_calls": 64, "max_response_bytes": 1 << 20
+    });
+    let sim = &mut v["simulation"];
+    sim.as_object_mut().unwrap().remove("state_file");
+    sim["allowed_targets"] = json!([]);
+    sim["evm_profiles"] = json!({
+        "evm:56": {"pancake_prepared_rpc": true, "allowed_targets": [ROUTER]}
+    });
+    let c: Config = serde_json::from_value(v.clone()).unwrap();
+    c.validate("dex-router").unwrap();
+    let profile = &c.simulation.evm_profiles["evm:56"];
+    assert!(profile.state_file.is_empty());
+    assert_eq!(
+        serde_json::to_value(profile).unwrap(),
+        v["simulation"]["evm_profiles"]["evm:56"]
+    );
+
+    let valuation = json!({
+        "observations_file": "fixtures/prices.json",
+        "policies": [{
+            "source_id": "configured-oracle", "chain_key": "evm:56",
+            "genesis_hash": c.chains[0].genesis_hash,
+            "token": "0x0000000000000000000000000000000000000010",
+            "signers": {"a":"11".repeat(32),"b":"22".repeat(32),"c":"33".repeat(32)},
+            "threshold": 2, "max_age_ms": 60000, "max_validity_ms": 60000
+        }]
+    });
+    for (field, value) in [
+        ("pancake_prepared_rpc", json!(false)),
+        ("state_file", json!("fixtures/legacy.json")),
+        ("allowed_targets", json!([])),
+        ("allowed_targets", json!([OTHER])),
+        ("allowed_targets", json!([ROUTER, OTHER])),
+        ("native_valuation", valuation.clone()),
+        ("cancun_verified", json!(true)),
+        ("cancun_rpc_state", json!(true)),
+        ("prague_verified", json!(true)),
+        ("prague_rpc_state", json!(true)),
+        ("osaka_verified", json!(true)),
+        ("osaka_rpc_state", json!(true)),
+    ] {
+        let mut bad = v.clone();
+        bad["simulation"]["evm_profiles"]["evm:56"][field] = value;
+        let bad: Config = serde_json::from_value(bad).unwrap();
+        assert!(bad.validate("dex-router").is_err(), "{field}");
+    }
+    let mut bad = c.clone();
+    bad.api.pancake_v3_preparation = None;
+    assert!(bad.validate("dex-router").is_err());
+    let mut bad = c.clone();
+    bad.chains[0].rpc_urls.clear();
+    assert!(bad.validate("dex-router").is_err());
+    let mut bad = c.clone();
+    bad.chains[0].genesis_hash = format!("0x{}", "ab".repeat(32));
+    assert!(bad.validate("dex-router").is_err());
+    let mut other = c.chains[0].clone();
+    other.key = "evm:31338".into();
+    let mut bad = c;
+    bad.chains.push(other);
+    let profile = bad.simulation.evm_profiles.remove("evm:56").unwrap();
+    bad.simulation.evm_profiles.insert("evm:31338".into(), profile);
+    assert!(bad.validate("dex-router").is_err());
+
+    // A file-backed profile still accepts its original representation and policy.
+    let legacy = json!({
+        "state_file": "fixtures/legacy.json", "allowed_targets": [ROUTER],
+        "native_valuation": valuation
+    });
+    v["simulation"]["evm_profiles"]["evm:56"] = legacy.clone();
+    let c: Config = serde_json::from_value(v).unwrap();
+    c.validate("dex-router").unwrap();
+    let profile = &c.simulation.evm_profiles["evm:56"];
+    assert!(!profile.pancake_prepared_rpc);
+    assert_eq!(serde_json::to_value(profile).unwrap(), legacy);
 }

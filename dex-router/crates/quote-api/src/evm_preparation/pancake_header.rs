@@ -5,6 +5,8 @@ use xone_simulation::evm_fixture::SimulationOutcome;
 
 #[path = "pancake_context.rs"]
 mod pancake_context;
+#[path = "pancake_fileless.rs"]
+mod pancake_fileless;
 
 pub(super) async fn check(
     original: &Api,
@@ -13,7 +15,7 @@ pub(super) async fn check(
     case: &Value,
     row: &Value,
     worker: &Path,
-) -> (Value, Value, Value, Value, Value) {
+) -> (Value, Value, Value, Value, Value, Value) {
     let source = &row["source"];
     let header = &source["header"];
     let hash_id = header["hash"].as_str().unwrap();
@@ -33,7 +35,7 @@ pub(super) async fn check(
     let mut config = (*original.config).clone();
     config.config.chains[0].rpc_urls = vec![rpc.url.clone()];
     let api = Api::new(config).unwrap();
-    api.replica.install_baseline(snapshot).unwrap();
+    api.replica.install_baseline(snapshot.clone()).unwrap();
     let tokens = &api
         .config
         .config
@@ -162,7 +164,8 @@ pub(super) async fn check(
         check_refresh(&api, &rpc, &verified, &path, source, bundle.clone(), worker).await;
     let (context, discovery, code) =
         pancake_context::check(&api, &rpc, &refreshed, &path, source, bundle, worker).await;
-    (verified, refreshed, context, discovery, code)
+    let fileless = pancake_fileless::check(&api, &rpc, snapshot, case, row, &code, worker).await;
+    (verified, refreshed, context, discovery, code, fileless)
 }
 
 // Keep the quote and execution block fixed, but deliberately supply stale

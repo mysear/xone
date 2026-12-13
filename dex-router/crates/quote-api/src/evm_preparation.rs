@@ -402,9 +402,10 @@ pub(super) async fn prepare(
             component: capture.result["component"].clone(),
         };
         let prepared = if let Some(bound) = pancake_bound {
-            let pancake_code = api.evm_simulation_for(pancake_v3::CHAIN)
-                .filter(|backend| backend.requires_pancake_prepared_code())
-                .map(|_| prepared_contracts(&bound, &capture.observations))
+            let use_prepared_code = api.pancake_rpc.is_some() || api.evm_simulation_for(pancake_v3::CHAIN)
+                .is_some_and(|backend| backend.requires_pancake_prepared_code());
+            let pancake_code = use_prepared_code
+                .then(|| prepared_contracts(&bound, &capture.observations))
                 .transpose().map_err(failure)?;
             let anchor = capture
                 .observations
@@ -676,7 +677,7 @@ pub(super) async fn simulate(
     {
         return Err(failure(err("INVALID_SIMULATION_REQUEST")));
     }
-    if !api.has_evm_simulation() {
+    if !api.has_evm_simulation() && api.pancake_rpc.is_none() {
         return Err(failure(err("INDEPENDENT_SIMULATION_UNAVAILABLE")));
     }
     let cached = if api.exact_out_execution(&id).map_err(failure)? {
@@ -698,10 +699,12 @@ pub(super) async fn simulate(
                 .ok_or_else(|| failure(err("UNKNOWN_QUOTE")))?,
         )
     };
-    let mut backend = api
-        .evm_simulation_for(&cached.context().chain_key)
-        .cloned()
-        .ok_or_else(|| failure(err("INDEPENDENT_SIMULATION_UNAVAILABLE")))?;
+    let chain = &cached.context().chain_key;
+    let rpc = api.pancake_rpc.as_ref().filter(|_| chain == pancake_v3::CHAIN);
+    let mut backend = api.evm_simulation_for(chain).cloned();
+    if backend.is_none() && rpc.is_none() {
+        return Err(failure(err("INDEPENDENT_SIMULATION_UNAVAILABLE")));
+    }
     if cached.expires() <= now_ms() {
         return Err(failure(err("QUOTE_EXPIRED")));
     }
@@ -713,7 +716,8 @@ pub(super) async fn simulate(
         .cloned()
         .ok_or_else(|| failure(err("EVM_PREPARATION_UNKNOWN_OR_REPLACED")))?;
     let input = prepared.worker_input();
-    let use_prepared_code = backend.requires_pancake_prepared_code();
+    let use_prepared_code = rpc.is_some()
+        || backend.as_ref().is_some_and(|b| b.requires_pancake_prepared_code());
     if use_prepared_code && !options.discover_pancake_storage {
         return Err(failure(err("INVALID_SIMULATION_REQUEST")));
     }
@@ -724,22 +728,25 @@ pub(super) async fn simulate(
         // Revalidate the policy and execution commitments before spending
         // a worker slot, even when the preparation digest still matches.
         preparation::check_ordered_quote(&api, &id, &cached).map_err(failure)?;
-        let anchor = &backend.fixture().state_anchor;
-        if (!options.refresh_pancake_source_state && anchor.state_root.as_ref() != Some(root))
-            || (!options.refresh_pancake_block_context
-                && anchor.base_fee_per_gas.as_ref() != Some(&input.funding.base_fee_per_gas))
-        {
-            return Err(failure(err("SIMULATION_ANCHOR_MISMATCH")));
+        if let Some(local) = &backend {
+            let anchor = &local.fixture().state_anchor;
+            if (!options.refresh_pancake_source_state && anchor.state_root.as_ref() != Some(root))
+                || (!options.refresh_pancake_block_context
+                    && anchor.base_fee_per_gas.as_ref() != Some(&input.funding.base_fee_per_gas))
+            {
+                return Err(failure(err("SIMULATION_ANCHOR_MISMATCH")));
+            }
         }
     }
     api.check_cached_state_policy(cached.view(), cached.response(), deadline)
         .await
         .map_err(failure)?;
     let proofs = if options.check_pancake_source_state {
-        if !backend.uses_pancake_router()
-            || (!options.refresh_pancake_block_context
-                && !backend.matches_snapshot(&cached.view().reference, pancake_v3::GENESIS))
-        {
+        if backend.as_ref().is_some_and(|b| {
+            !b.uses_pancake_router()
+                || (!options.refresh_pancake_block_context
+                    && !b.matches_snapshot(&cached.view().reference, pancake_v3::GENESIS))
+        }) {
             return Err(failure(err("SIMULATION_ANCHOR_MISMATCH")));
         }
         let config = api
@@ -774,7 +781,7 @@ pub(super) async fn simulate(
                 local_simulation::Selection::ExactIn(c) => pancake_v3::bind_exact_in(&c.plan, pools, pins),
                 local_simulation::Selection::ExactOut(c) => pancake_v3::bind_exact_out(&c.plan, pools, pins),
             }.map_err(failure)?;
-            if (!use_prepared_code && !backend.covers_pancake_pool(bound.pool(), pins))
+            if (!use_prepared_code && !backend.as_ref().is_some_and(|b| b.covers_pancake_pool(bound.pool(), pins)))
                 || input.component["binding_hash"] != bound.binding_hash()
                 || input.component["transaction"]["data"] != bound.transaction().data
             {
@@ -784,23 +791,21 @@ pub(super) async fn simulate(
         } else {
             None
         };
-        // Only an explicitly empty template may use the exact contract images
-        // retained by this preparation. Existing configured pins never fall back.
-        let mut template;
-        let fixture = if use_prepared_code {
-            let contracts = prepared.input.pancake_code.as_ref()
+        // No block or transaction context is needed before fetching H and H+1.
+        // Existing configured contract images never fall back to prepared code.
+        let source = if use_prepared_code {
+            let contracts = prepared.input.pancake_code.as_deref()
                 .ok_or_else(|| failure(err("SIMULATION_ANCHOR_MISMATCH")))?;
-            template = backend.fixture().clone();
-            template.accounts.clone_from(contracts);
-            &template
+            evm_receipt::ProofSource::Prepared(contracts)
         } else {
-            backend.fixture()
+            let local = backend.as_ref().ok_or_else(|| failure(err("SIMULATION_ANCHOR_MISMATCH")))?;
+            evm_receipt::ProofSource::Template(local.fixture())
         };
         let (mut proof, refreshed) = tokio::time::timeout_at(
             proof_deadline.into(),
             evm_receipt::verify_pancake_accounts(
                 &api,
-                fixture,
+                source,
                 options.check_pancake_source_header,
                 refresh_root,
                 options.refresh_pancake_block_context.then_some((
@@ -827,15 +832,21 @@ pub(super) async fn simulate(
             // Keep the capacity reservation while building the private image,
             // including if the HTTP request times out during that work.
             let context = use_prepared_code.then(|| input.transaction_context());
+            let rpc = rpc.cloned();
+            let config = api.config.clone();
             let build = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                backend.with_verified_input(fixture, &caller, context)
+                match (rpc, backend, context) {
+                    (Some(profile), None, Some(tx)) => profile.materialize(&config, fixture, tx),
+                    (None, Some(local), tx) => local.with_verified_input(fixture, &caller, tx),
+                    _ => Err(err("SIMULATION_ANCHOR_MISMATCH")),
+                }
             });
-            backend = tokio::time::timeout_at(proof_deadline.into(), build)
+            backend = Some(tokio::time::timeout_at(proof_deadline.into(), build)
                 .await
                 .map_err(|_| timeout())?
                 .map_err(|_| failure(err("SIMULATION_FAILED")))?
-                .map_err(failure)?;
+                .map_err(failure)?);
         }
         if Instant::now() >= proof_deadline {
             return Err(timeout());
@@ -856,6 +867,7 @@ pub(super) async fn simulate(
     } else {
         None
     };
+    let backend = backend.ok_or_else(|| failure(err("SIMULATION_ANCHOR_MISMATCH")))?;
     api.metrics
         .simulation_started
         .fetch_add(1, Ordering::Relaxed);

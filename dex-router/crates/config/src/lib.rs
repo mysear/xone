@@ -385,7 +385,10 @@ pub struct Simulation {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EvmSimulationProfile {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub state_file: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pancake_prepared_rpc: bool,
     pub allowed_targets: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cancun_verified: bool,
@@ -2303,6 +2306,25 @@ impl Config {
             let mut journals = std::collections::BTreeSet::new();
             for (key, profile) in &sim.evm_profiles {
                 let chain = self.chains.iter().find(|chain| chain.key == *key).ok_or_else(fail)?;
+                if profile.pancake_prepared_rpc {
+                    // The preparation policy above already pins BSC genesis and a single RPC.
+                    if key != "evm:56"
+                        || self.api.pancake_v3_preparation.is_none()
+                        || !profile.state_file.is_empty()
+                        || profile.allowed_targets.as_slice()
+                            != ["0x1b81d678ffb9c0263b24a97847620c99d213eb14"]
+                        || profile.cancun_verified
+                        || profile.cancun_rpc_state
+                        || profile.prague_verified
+                        || profile.prague_rpc_state
+                        || profile.osaka_verified
+                        || profile.osaka_rpc_state
+                        || profile.native_valuation.is_some()
+                    {
+                        return Err(fail());
+                    }
+                    continue;
+                }
                 if !key.starts_with("evm:")
                     || !valid_evm_state_file(&profile.state_file)
                     || !valid_evm_targets(&profile.allowed_targets)

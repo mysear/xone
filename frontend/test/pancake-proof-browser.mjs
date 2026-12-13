@@ -10,7 +10,7 @@ const {chromium}=createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE||'
 const frontend=fileURLToPath(new URL('../',import.meta.url));
 const origin='http://127.0.0.1:18479';
 const cases=[];
-for(const mode of ['proof','header','refresh','context','discovery','code']){
+for(const mode of ['proof','header','refresh','context','discovery','code','rpc']){
   const name='pancake-'+mode+'.json';
   const rows=parseQuoteResponse(await readFile(path.join(process.env.XONE_PANCAKE_PREP_DIR,name),'utf8'));
   assert.equal(rows.length,4);
@@ -20,7 +20,7 @@ const browser=await chromium.launch({headless:true,channel:process.env.XONE_CHRO
 const errors=[],results=[];
 try{
   for(const {chain,request,quote,prepared,evidence,mode} of cases){
-    const code=mode==='code',discovery=mode==='discovery'||code,context=mode==='context'||discovery,header=mode!=='proof',refresh=mode==='refresh'||context;
+    const code=mode==='code'||mode==='rpc',discovery=mode==='discovery'||code,context=mode==='context'||discovery,header=mode!=='proof',refresh=mode==='refresh'||context;
     const page=await browser.newPage({viewport:{width:390,height:844},locale:'zh-CN'});
     page.setDefaultTimeout(8000);
     page.on('pageerror',error=>errors.push(error.message));
@@ -131,7 +131,7 @@ try{
     await page.fill('#evmGasLimit','499999');
     assert(await choice.isHidden());
     assert.equal(await choice.inputValue(),'local');
-    results.push({kind:quote.kind,forward:request.sellToken===chain.pools[0].token0,header,refresh,context,discovery,code,requests:calls.length});
+    results.push({kind:quote.kind,forward:request.sellToken===chain.pools[0].token0,header,refresh,context,discovery,code,fileless:mode==='rpc',requests:calls.length});
     await page.close();
   }
   assert.deepEqual(errors,[]);

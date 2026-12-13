@@ -421,6 +421,7 @@ pub struct Api {
     chain_quote_permits: Arc<BTreeMap<String, Arc<Semaphore>>>,
     local_simulation: Option<Arc<local_simulation::LocalSimulation>>,
     evm_simulations: Arc<BTreeMap<String, Arc<local_simulation::LocalSimulation>>>,
+    pancake_rpc: Option<local_simulation::PancakeRpc>,
     solana_sbf: Option<Arc<xone_simulation::solana_sbf::Engine>>,
     preparations: Arc<Mutex<BTreeMap<String, solana_simulation::Prepared>>>,
     evm_preparation_budget: Arc<Semaphore>,
@@ -560,6 +561,7 @@ impl Api {
             chain_quote_permits: Arc::new(chain_quote_permits),
             local_simulation: local_simulation.legacy,
             evm_simulations: Arc::new(local_simulation.by_chain),
+            pancake_rpc: local_simulation.pancake_rpc,
             solana_sbf,
             preparations: Arc::new(Mutex::new(BTreeMap::new())),
             evm_preparation_budget: Arc::new(Semaphore::new(32 * 1024 * 1024)),
@@ -3584,31 +3586,39 @@ async fn quote_options(
                         && xone_execution_plan::pancake_v3::supports_pool(pool, &cfg.token_code_sha256)
                 });
                 let prepared_code = pancake.is_some()
-                    && evm_backend.is_some_and(|backend| backend.requires_pancake_prepared_code());
+                    && (api.pancake_rpc.is_some()
+                        || evm_backend.is_some_and(|backend| backend.requires_pancake_prepared_code()));
                 let pancake_template = prepared_code || pancake.is_some_and(|cfg| {
                     evm_backend.is_some_and(|backend| {
                         backend.covers_pancake_pool(pool, &cfg.token_code_sha256)
                     })
                 });
-                let discovery_required = pancake_template && evm_backend.is_some_and(|backend| {
+                let discovery_required = prepared_code || pancake_template && evm_backend.is_some_and(|backend| {
                     backend.requires_pancake_discovery(pool)
                 });
                 let pancake_local = pancake_template && !discovery_required && evm_backend.is_some_and(|backend| {
                     backend.matches_snapshot(&v.reference, &configured.genesis_hash)
                 });
-                let discovery_possible = pancake_template && evm_backend.is_some_and(|backend| {
+                let discovery_possible = pancake_template && pancake.is_some_and(|cfg| {
                     // A code-free template needs five contracts, two wallets and the fee recipient.
-                    let count = if prepared_code { 8 } else { backend.fixture().accounts.len() };
-                    pancake.is_some_and(|cfg| count.saturating_add(14) <= cfg.max_calls)
+                    if prepared_code {
+                        cfg.max_calls >= 8 + 14
+                    } else {
+                        evm_backend.is_some_and(|b| b.fixture().accounts.len().saturating_add(14) <= cfg.max_calls)
+                    }
                 });
-                let pancake_refresh = pancake_template && evm_backend.is_some_and(|backend| {
-                    let template = backend.fixture();
-                    template.state_anchor.genesis_hash == xone_execution_plan::pancake_v3::GENESIS
-                        && template.execution_environment.chain_id == 56
-                        && template.execution_environment.fork == "shanghai"
-                        && (!discovery_required || discovery_possible)
-                        && pancake.is_some_and(|cfg| template.accounts.len().saturating_add(6) <= cfg.max_calls)
-                });
+                let pancake_refresh = if api.pancake_rpc.is_some() && pancake.is_some() {
+                    discovery_possible
+                } else {
+                    pancake_template && evm_backend.is_some_and(|backend| {
+                        let template = backend.fixture();
+                        template.state_anchor.genesis_hash == xone_execution_plan::pancake_v3::GENESIS
+                            && template.execution_environment.chain_id == 56
+                            && template.execution_environment.fork == "shanghai"
+                            && (!discovery_required || discovery_possible)
+                            && pancake.is_some_and(|cfg| template.accounts.len().saturating_add(6) <= cfg.max_calls)
+                    })
+                };
                 let evm_local = router_local || pancake_local;
                 let evm_preparation = admission.is_admin() && (evm_preparation || pancake.is_some());
                 let concentrated_local = available && evm_backend.is_some_and(|backend| {

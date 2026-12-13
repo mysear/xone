@@ -198,8 +198,9 @@ pub(super) async fn check(
     let mut contexts = Vec::new();
     let mut discoveries = Vec::new();
     let mut prepared_codes = Vec::new();
+    let mut rpc_only = Vec::new();
     for (i, case) in cases.iter().enumerate() {
-        let (header, refresh, context, discovery, code) = pancake_header::check(
+        let (header, refresh, context, discovery, code, fileless) = pancake_header::check(
             api,
             snapshot.clone(),
             codes,
@@ -213,6 +214,7 @@ pub(super) async fn check(
         contexts.push(context);
         discoveries.push(discovery);
         prepared_codes.push(code);
+        rpc_only.push(fileless);
     }
     if let Some(dir) = std::env::var_os("XONE_PANCAKE_PREP_DIR") {
         let path = Path::new(&dir).join("pancake-worker.json");
@@ -229,7 +231,10 @@ pub(super) async fn check(
         serde_json::to_writer(std::fs::File::create_new(path).unwrap(), &discoveries).unwrap();
         let path = Path::new(&dir).join("pancake-code.json");
         serde_json::to_writer(std::fs::File::create_new(path).unwrap(), &prepared_codes).unwrap();
+        let path = Path::new(&dir).join("pancake-rpc.json");
+        serde_json::to_writer(std::fs::File::create_new(path).unwrap(), &rpc_only).unwrap();
     }
+    eprintln!("Pancake replayed 4 fresh quotes without a state file, rejecting 16 mode, authorization, proof and reorg controls before dispatch");
     eprintln!("Pancake rebuilt 4 empty templates from prepared code and rejected 24 code, proof, budget and isolation controls before dispatch");
     eprintln!("Pancake discovered storage from 4 code-only templates and rejected 24 discovery, proof, budget and isolation controls before dispatch");
     eprintln!("Pancake HTTP worker matched 4 Ganache executions, rejected 20 worker mutations, 2 mismatched anchors, 1 changed search policy, 4 unauthorized and 4 replaced preparations");
