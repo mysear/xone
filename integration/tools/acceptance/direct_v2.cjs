@@ -53,6 +53,7 @@ async function execute(contracts, d, p, reference, row, binding, prepare) {
   const {zero, exactIn, dx, dy} = candidate(row, p, reference);
   const budget = exactIn ? dx : BigInt(row.request.maxSellAmount);
   const unused = budget - dx;
+  const removedFee = p.stable ? dx * BigInt(p.fee_numerator) / BigInt(p.fee_denominator) : 0n;
   if (!exactIn) {
     assert.equal(row.response.inputBudget, String(budget));
     assert.equal(row.response.unusedInputBudget, String(unused));
@@ -60,7 +61,7 @@ async function execute(contracts, d, p, reference, row, binding, prepare) {
   }
   const iface = new ethers.utils.Interface(contracts.DirectV2Swap.abi);
   const token = new ethers.utils.Interface(contracts.DirectLedger.abi);
-  const pair = new ethers.utils.Interface(contracts.Pair.abi);
+  const pair = new ethers.utils.Interface([...contracts.Pair.abi, 'function poolFees() view returns (address)']);
   const encode = (x, y, expiry) => iface.encodeFunctionData('swap',
     [pool, sell, buy, recipient, x, y, expiry]);
   assert.equal(tx.chain_key, p.chain_key);
@@ -108,7 +109,19 @@ async function execute(contracts, d, p, reference, row, binding, prepare) {
     let hash;
     if (prepared && prepare.wallet) {
       assert(success && !signed);
-      signed = await submitSigned(prepare, rpc, reference.block, state, revoke);
+      const feeRecipient = p.stable ? (await call(pool, 'poolFees'))[0].toLowerCase() : null;
+      const feeBalance = () => feeRecipient ? amount('latest', sell, 'balanceOf', feeRecipient) : 0n;
+      const start = await feeBalance();
+      const context = {pool: p, plan: binding.replay_plan, executor_sha256: prepare.executorHash,
+        fee_recipient: feeRecipient};
+      signed = await submitSigned(prepare, rpc, reference.block, state, revoke, context);
+      const end = await feeBalance();
+      assert.equal(end - start, removedFee);
+      if (feeRecipient) signed.settlement.fee_recipient_balance = {before: String(start), after: String(end)};
+      assert.equal(signed.settlement.pool_fee, String(removedFee));
+      assert.equal(signed.settlement.spent, String(dx));
+      assert.equal(signed.settlement.received, String(dy));
+      assert.equal(signed.settlement.unused_budget, String(unused));
       hash = signed.transaction_hash;
     } else {
       hash = await rpc('eth_sendTransaction', prepared ?? {from, to, data, gas: '0x1e8480'});
@@ -152,7 +165,6 @@ async function execute(contracts, d, p, reference, row, binding, prepare) {
       assert.deepEqual(after, before);
       assert.deepEqual(r.logs, []);
     } else {
-      const removedFee = p.stable ? dx * BigInt(p.fee_numerator) / BigInt(p.fee_denominator) : 0n;
       assert.deepEqual(after, {payer: unused, recipient: dy, poolIn: before.poolIn + dx - removedFee,
         poolOut: before.poolOut - dy, allowance: unused, heldIn: 0n, heldOut: 0n});
       assert(r.logs.some(log => log.address === pool));

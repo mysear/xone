@@ -5,6 +5,7 @@
 const assert = require('node:assert/strict');
 const {execFileSync} = require('node:child_process');
 const {checkRevertNegatives} = require('./direct_v2_revert.cjs');
+const {checkSettlementNegatives} = require('./direct_v2_settlement.cjs');
 const {ethers} = require('node:module').createRequire(
   require('node:path').resolve(__dirname, '../../.runtime/stable-reference/package.json'))('ethers');
 const {keccak256, hexConcat, hexZeroPad, hexlify, RLP} = ethers.utils;
@@ -44,7 +45,7 @@ async function signedDataFee(rpc, wire) {
   return scaled(matches[0]) * 16000000001n / 1000000000000n;
 }
 
-async function submitSigned({wallet, verifier, captured}, rpc, block, state, revoke) {
+async function submitSigned({wallet, verifier, captured}, rpc, block, state, revoke, context) {
   let phase = 'sign';
   try {
     const {preparation, unsigned} = captured;
@@ -92,8 +93,7 @@ async function submitSigned({wallet, verifier, captured}, rpc, block, state, rev
     const operator = gas => op ? gas * 100n + 17n : 0n;
     const maximum = BigInt(fees.gas_limit) * BigInt(fees.max_fee_per_gas) + operator(BigInt(fees.gas_limit)) + l1;
     assert(maximum <= BigInt(result.max_network_fee));
-    function verify(patch) {
-      const verified = check(patch);
+    function verify(patch, verified = check(patch)) {
       assert.equal(verified.ok, true);
       assert.equal(verified.transaction_hash, signed.transaction_hash);
       const used = BigInt(patch.gas_used ?? request.gas_used);
@@ -174,15 +174,43 @@ async function submitSigned({wallet, verifier, captured}, rpc, block, state, rev
     phase = 'settle';
     const receipt = await rpc('eth_getTransactionReceipt', hash);
     const header = await rpc('eth_getBlockByHash', receipt.blockHash, false);
-    assert.equal(header.transactions[Number(receipt.transactionIndex)], hash);
+    assert.equal(receipt.status, '0x1');
+    assert.equal(header.parentHash, original.hash);
+    assert.deepEqual(header.transactions, [hash]);
     assert.equal(Number(header.timestamp), time);
-    const settled = verify({gas_used: Number(receipt.gasUsed), base_fee_per_gas: BigInt(header.baseFeePerGas).toString()});
-    assert.equal(BigInt(settled.execution_fee), BigInt(receipt.gasUsed) * BigInt(receipt.effectiveGasPrice));
-    return {transaction_hash: hash, before, settled, rejected, reverts, deposit_hash: attributes.deposit_hash,
+    const transaction = await rpc('eth_getTransactionByHash', hash);
+    const after = await balances(header);
+    const patch = {gas_used: Number(receipt.gasUsed), block_time: Number(header.timestamp),
+      base_fee_per_gas: BigInt(header.baseFeePerGas).toString(),
+      settlement: {...context, receipt, block: header, parent: original, transaction, before: initial, after}};
+    const verified = check(patch);
+    const settled = verify(patch, verified);
+    const spent = BigInt(initial.payer) - BigInt(after.payer);
+    const received = BigInt(after.recipient) - BigInt(initial.recipient);
+    const debit = BigInt(receipt.gasUsed) * BigInt(receipt.effectiveGasPrice);
+    assert.equal(verified.status, 'SETTLED');
+    assert.equal(verified.spent, String(spent));
+    assert.equal(verified.received, String(received));
+    assert.equal(verified.unused_budget, after.payer);
+    assert.equal(verified.pool_fee, String(BigInt(initial.poolIn) + spent - BigInt(after.poolIn)));
+    assert.equal(verified.native_debit, String(debit));
+    assert.equal(settled.execution_fee, String(debit));
+    assert.equal(BigInt(initial.native) - BigInt(after.native), debit);
+    assert.equal(BigInt(after.nonce), BigInt(initial.nonce) + 1n);
+    phase = 'settlement-negatives';
+    const failures = checkSettlementNegatives(check, patch);
+    // Retain logs and balance evidence without the signed transaction or its signature fields.
+    const settlement = {transaction_hash: hash, status: receipt.status, block_time: patch.block_time,
+      block_number: header.number, parent_hash: header.parentHash, before: initial, after,
+      spent: verified.spent, received: verified.received, unused_budget: verified.unused_budget,
+      pool_fee: verified.pool_fee, fee_recipient: context.fee_recipient,
+      native_debit: verified.native_debit, effective_gas_price: String(BigInt(receipt.effectiveGasPrice)),
+      logs: receipt.logs, logs_bloom: receipt.logsBloom, rejected: failures};
+    return {transaction_hash: hash, before, settled, settlement, rejected, reverts, deposit_hash: attributes.deposit_hash,
       base_fee_per_gas: BigInt(header.baseFeePerGas).toString(), signature_verified: true};
   } catch (e) {
-    const line = e.stack?.match(/direct_v2_(?:signed|revert)\.cjs:\d+:\d+/)?.[0] ?? '';
-    const label = line.includes('_revert.') && /^[A-Za-z]{1,24}(?:\.[A-Za-z]{1,32})?$/.test(e.message)
+    const line = e.stack?.match(/direct_v2_(?:signed|revert|settlement)\.cjs:\d+:\d+/)?.[0] ?? '';
+    const label = /_(?:revert|settlement)\./.test(line) && /^[A-Za-z0-9]{1,24}(?:\.[A-Za-z0-9]{1,32})?$/.test(e.message)
       ? ' ' + e.message : '';
     throw new Error('Isolated signed verification failed at ' + phase + ' ' + line + label);
   }

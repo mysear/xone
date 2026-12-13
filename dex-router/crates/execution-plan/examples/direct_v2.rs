@@ -93,8 +93,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             code_sha256: code_sha256.clone(),
         };
         let (bound, archived) = if let Some(caller) = caller {
-            let (_, bound, archived) = replay::replan(&plan, &snapshot, &executor, q, caller)?;
-            (bound, Some(archived))
+            let (rebuilt, bound, archived) =
+                replay::replan(&plan, &snapshot, &executor, q, caller)?;
+            (bound, Some((rebuilt, archived)))
         } else {
             (
                 bind(
@@ -121,7 +122,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             "deadline":((ctx.deadline_ms - 1)/1000).to_string(), "plan_hash":bound.plan_hash,
             "binding_hash":bound.binding_hash, "pool_state_hash":bound.pool_state_hash,
         });
-        if let Some(archived) = archived {
+        if let Some((rebuilt, archived)) = archived {
+            result["replay_plan"] = serde_json::to_value(rebuilt)?;
             result["original_plan_hash"] = archived.plan_hash.into();
             result["original_binding_hash"] = archived.binding_hash.into();
         }

@@ -1,13 +1,16 @@
 //! Offline fixture adapter. Never accept signed bytes on the command line.
 use serde_json::{json, Value};
 use std::io::{self, Read};
-use xone_simulation::direct_v2_signed::{verify, verify_revert, RevertEvidence, Review};
+use xone_simulation::direct_v2_signed::{
+    verify, verify_revert, verify_settlement, RevertEvidence, Review, SettlementEvidence,
+};
 
 #[derive(serde::Deserialize)]
 struct Request {
     #[serde(flatten)]
     review: Review,
     revert: Option<RevertEvidence>,
+    settlement: Option<SettlementEvidence>,
 }
 
 fn run() -> Result<Value, String> {
@@ -22,10 +25,16 @@ fn run() -> Result<Value, String> {
     if input.len() > LIMIT as usize {
         return Err(invalid());
     }
-    let Request { review, revert } = serde_json::from_slice(&input).map_err(|_| invalid())?;
-    let mut report = match revert {
-        Some(evidence) => json!(verify_revert(&review, &evidence).map_err(|e| e.0)?),
-        None => json!(verify(&review).map_err(|e| e.0)?),
+    let Request {
+        review,
+        revert,
+        settlement,
+    } = serde_json::from_slice(&input).map_err(|_| invalid())?;
+    let mut report = match (revert, settlement) {
+        (Some(evidence), None) => json!(verify_revert(&review, &evidence).map_err(|e| e.0)?),
+        (None, Some(evidence)) => json!(verify_settlement(&review, &evidence).map_err(|e| e.0)?),
+        (None, None) => json!(verify(&review).map_err(|e| e.0)?),
+        (Some(_), Some(_)) => return Err(invalid()),
     };
     report["ok"] = true.into();
     Ok(report)

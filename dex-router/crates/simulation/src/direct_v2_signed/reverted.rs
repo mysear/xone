@@ -1,39 +1,40 @@
 //! Single-transaction block accounting for the isolated EVM. The caller must
 //! authenticate the two headers and fetch the snapshots at those exact hashes.
-use super::{canonical, verify_inner, Review, Verified, MAX_WIRE};
+use super::{canonical, verify_inner, Checked, Review, Verified, MAX_WIRE};
 use crate::op_transaction::type2_signature;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use xone_domain::{err, Amount, Result};
-use xone_execution_preparation::evm::Eip1559Transaction;
 
 const MISMATCH: &str = "DIRECT_V2_REVERT_MISMATCH";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct State {
+pub(super) struct State {
     block_hash: String,
     nonce: String,
-    native: Amount,
-    payer: Amount,
-    recipient: Amount,
-    allowance: Amount,
-    pool_in: Amount,
-    pool_out: Amount,
-    held_in: Amount,
-    held_out: Amount,
+    pub(super) native: Amount,
+    pub(super) payer: Amount,
+    pub(super) recipient: Amount,
+    pub(super) allowance: Amount,
+    pub(super) pool_in: Amount,
+    pub(super) pool_out: Amount,
+    pub(super) held_in: Amount,
+    pub(super) held_out: Amount,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct RevertEvidence {
-    receipt: Value,
+pub struct ExecutionEvidence {
+    pub(super) receipt: Value,
     transaction: Value,
     block: Value,
     parent: Value,
-    before: State,
-    after: State,
+    pub(super) before: State,
+    pub(super) after: State,
 }
+
+pub type RevertEvidence = ExecutionEvidence;
 
 #[derive(Serialize)]
 pub struct Reverted {
@@ -49,7 +50,28 @@ pub struct Reverted {
 
 /// Never use the modeled OP gross charge as a measured Ganache balance delta.
 pub fn verify_revert(review: &Review, evidence: &RevertEvidence) -> Result<Reverted> {
-    let (fees, expired) = verify_inner(review, Some(evidence))?;
+    let checked = verify_inner(review, true)?;
+    evidence.validate(review, &checked)?;
+    let ExecutionEvidence {
+        before,
+        after,
+        receipt,
+        ..
+    } = evidence;
+    if receipt["status"] != "0x0"
+        || receipt["logs"] != json!([])
+        || receipt["logsBloom"] != format!("0x{}", "00".repeat(256))
+        || before.payer != after.payer
+        || before.recipient != after.recipient
+        || before.allowance != after.allowance
+        || before.pool_in != after.pool_in
+        || before.pool_out != after.pool_out
+        || before.held_in != after.held_in
+        || before.held_out != after.held_out
+    {
+        return Err(err(MISMATCH));
+    }
+    let Checked { fees, expired, .. } = checked;
     Ok(Reverted {
         native_debit: fees.execution_fee.clone(),
         debit_scope: "ISOLATED_EXECUTION_FEE_ONLY",
@@ -78,14 +100,15 @@ fn valid_hash(hash: &str) -> bool {
     hash.len() == 66 && canonical(hash, 32).is_some_and(|b| b.iter().any(|&x| x != 0))
 }
 
-impl RevertEvidence {
-    pub(super) fn validate(
-        &self,
-        review: &Review,
-        tx: &Eip1559Transaction,
-        fee: &Amount,
-        price: &Amount,
-    ) -> Result<()> {
+impl ExecutionEvidence {
+    pub(super) fn validate(&self, review: &Review, checked: &Checked) -> Result<()> {
+        let tx = checked
+            .prepared
+            .transaction
+            .as_ref()
+            .ok_or_else(|| err(MISMATCH))?;
+        let price = &checked.price;
+        let fee = &checked.fees.execution_fee;
         let Self {
             block,
             parent,
@@ -124,10 +147,8 @@ impl RevertEvidence {
         }
         let effective = format!("0x{:x}", price.0);
         if receipt["transactionHash"] != review.transaction_hash
-            || receipt["status"] != "0x0"
             || receipt.get("contractAddress") != Some(&Value::Null)
-            || receipt["logs"] != json!([])
-            || receipt["logsBloom"] != format!("0x{}", "00".repeat(256))
+            || receipt["logsBloom"] != block["logsBloom"]
             || receipt["effectiveGasPrice"] != effective
             || number(&receipt["gasUsed"])? != gas
             || number(&receipt["cumulativeGasUsed"])? != gas
@@ -176,13 +197,6 @@ impl RevertEvidence {
                     .ok_or_else(|| err(MISMATCH))?
                     .to_string()
             || before.native.0 != &after.native.0 + &fee.0
-            || before.payer != after.payer
-            || before.recipient != after.recipient
-            || before.allowance != after.allowance
-            || before.pool_in != after.pool_in
-            || before.pool_out != after.pool_out
-            || before.held_in != after.held_in
-            || before.held_out != after.held_out
         {
             return Err(err(MISMATCH));
         }
