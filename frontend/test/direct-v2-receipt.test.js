@@ -3,10 +3,10 @@ import {readFile} from 'node:fs/promises';
 import {createRequire} from 'node:module';
 import {join} from 'node:path';
 import test from 'node:test';
-import {directV2Codes} from './direct-v2-codes.js';
+import {directV2Cases,directV2Codes} from './direct-v2-codes.js';
 import {parseQuoteResponse,encodeTransactionTemplate} from '../src/model.js';
 import {directV2ReviewPackage,reviewDirectV2WalletReceipt,reviewDirectV2Witness} from '../src/evm-wallet.js';
-import {ledger} from './direct-v2-ledger.js';
+import {ledger,receiptFees} from './direct-v2-ledger.js';
 
 const dir=process.env.XONE_DIRECT_V2_FIXTURE_DIR;
 const quantity=n=>'0x'+BigInt(n).toString(16);
@@ -23,10 +23,10 @@ async function transaction(ethers,p){
     maxFeePerGas:u.maxFeePerGas,maxPriorityFeePerGas:u.maxPriorityFeePerGas,to:u.to,value:u.value,
     data:u.data,accessList:u.accessList});
   const {hash,v,r,s}=ethers.utils.parseTransaction(raw);
-  return {...p.transaction,hash,v:quantity(v),r,s,input:u.data};
+  return {signed:{...p.transaction,hash,v:quantity(v),r,s,input:u.data},charges:p.opFees?receiptFees(raw):null};
 }
 
-for(const name of ['56-forward-EXACT_IN','8453-forward-EXACT_OUT','10-reverse-EXACT_OUT']){
+for(const name of directV2Cases){
   test('DirectV2 historical receipt '+name,{skip:!dir},async t=>{
     const fixture=parseQuoteResponse(await readFile(join(dir,name+'.json'),'utf8'));
     const {ready:p,q,fees,fields,options,now}=fixture;
@@ -34,14 +34,14 @@ for(const name of ['56-forward-EXACT_IN','8453-forward-EXACT_OUT','10-reverse-EX
       return t.skip('Set XONE_DIRECT_V2_TEST_CALLER to the local fixture wallet when exporting');
     const {ethers}=createRequire(import.meta.url)('../../integration/.runtime/stable-reference/node_modules/ethers');
     const chain=options.chains[0],code={...directV2Codes(chain),[p.caller]:'0x'};
-    const signed=await transaction(ethers,p);
+    const {signed,charges}=await transaction(ethers,p);
     const clock=t.mock.method(Date,'now',()=>now);
     const archive=parseQuoteResponse(encodeTransactionTemplate(
       await directV2ReviewPackage(p,q,fields,chain,fees,signed.hash)));
     assert.equal(archive.transactionHash,signed.hash);
     assert(!encodeTransactionTemplate(archive).includes(signed.r.slice(2)));
     clock.mock.mockImplementation(()=>Number(p.deadlineMs)+60000);
-    const make=opts=>ledger(ethers.utils.id,fixture,signed,code,opts);
+    const make=opts=>ledger(ethers.utils.id,fixture,signed,code,charges,opts);
     const read=(state,pkg=archive,hash=signed.hash)=>reviewDirectV2WalletReceipt(state.provider,pkg,hash,()=>true);
     const witness=(primary,peer,previous=null)=>reviewDirectV2Witness(
       primary.provider,peer.provider,archive,signed.hash,()=>true,previous);
@@ -79,16 +79,61 @@ for(const name of ['56-forward-EXACT_IN','8453-forward-EXACT_OUT','10-reverse-EX
       ?{...conflict.block,hash:word(103)}:request(req);
     await assert.rejects(witness(make(),conflict));
     if(p.opFees){
+      // One scalar unit rounds away. Matching net charges still require identical observations.
       const changed=make();
-      changed.receipt.l1GasPrice='0x1';
+      changed.receipt.l1BlobBaseFeeScalar=quantity(1000001);
       assert.equal((await read(changed)).status,'SUCCESS');
       await assert.rejects(witness(make(),changed));
+      for(const revert of [false,true]){
+        // op-geth omits both zero parameters. A zero balance delta alone
+        // cannot establish that waiver. Probe gasUsed, not the block or tx gas limit.
+        const omitted=operatorOracle=>{
+          const view=make({revert,side:true,operatorOracle});
+          for(const k of ['operatorFee','operatorFeeScalar','operatorFeeConstant']) delete view.receipt[k];
+          view.after.balance+=BigInt(charges.operatorFee);
+          return view;
+        };
+        const waived=[omitted(word(0)),omitted(word(0))];
+        const zero=await witness(...waived);
+        assert.equal(zero.status,revert?'REVERTED':'SUCCESS');
+        assert.equal(zero.operatorFeeWei,'0');
+        assert.equal(zero.feeWei,String(waived[0].total-BigInt(charges.operatorFee)));
+        for(const view of waived) assert(view.operatorReads.includes(view.block.hash));
+        for(const bad of [undefined,word(1),'0x0']){
+          const peer=omitted(bad);
+          await assert.rejects(witness(omitted(word(0)),peer));
+          assert(peer.operatorReads.includes(peer.block.hash));
+        }
+        await assert.rejects(witness(omitted(word(1)),omitted(word(1))));
+        const contradictory=omitted(word(0));
+        contradictory.receipt.operatorFee='0x1';
+        await assert.rejects(read(contradictory));
+        for(const mutate of [
+          ...['l1Fee','l1GasPrice','l1BlobBaseFee','l1BaseFeeScalar','l1BlobBaseFeeScalar',
+            'l1GasUsed','operatorFeeScalar','operatorFeeConstant'].map(k=>r=>{delete r[k];}),
+          r=>{r.l1GasUsed=quantity(BigInt(r.l1GasUsed)+1n);},
+          r=>{r.l1GasPrice=quantity(800000);},
+          r=>{r.l1BlobBaseFee='0x2';},
+          r=>{r.operatorFee=quantity(306);},
+          r=>{r.l1Fee=quantity(BigInt(r.l1Fee)-1n);}
+        ]){
+          // Both witnesses agree, and the payer's balance is forged to match the claimed fee.
+          const pair=[make({revert}),make({revert})];
+          for(const view of pair){
+            mutate(view.receipt);
+            for(const key of ['l1Fee','operatorFee']){
+              if(view.receipt[key]) view.after.balance+=BigInt(charges[key])-BigInt(view.receipt[key]);
+            }
+          }
+          await assert.rejects(witness(...pair));
+        }
+      }
       const drifting=make(),readRpc=drifting.provider.request;
       let count=0;
       drifting.provider.request=async req=>{
         const response=await readRpc(req);
         return req.method==='eth_getTransactionReceipt' && ++count>1
-          ?{...response,l1Fee:quantity(1000)}:response;
+          ?{...response,l1Fee:quantity(BigInt(charges.l1Fee)+1n)}:response;
       };
       await assert.rejects(witness(make(),drifting));
       assert(count>=2);
@@ -142,7 +187,7 @@ for(const name of ['56-forward-EXACT_IN','8453-forward-EXACT_OUT','10-reverse-EX
       s=>{s.block.parentHash=word(9);},
       s=>{s.receipt.logsBloom='0x'+'00'.repeat(256);},
       ...(p.opFees?[s=>{s.after.fee++;},s=>{delete s.receipt.l1Fee;},
-        s=>{s.receipt.l1Fee=quantity(2004);s.after.balance-=1003n;},
+        s=>{s.receipt.l1Fee=quantity(2004);s.after.balance-=2004n-BigInt(charges.l1Fee);},
         s=>{s.receipt.operatorFeeScalar='0x1';s.receipt.operatorFeeConstant='0x0';},
         s=>{s.receipt.operatorFee=quantity(308);s.after.balance--;}]:[])
     ]){

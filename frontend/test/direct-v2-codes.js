@@ -2,6 +2,9 @@
 import {execFileSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 
+export const directV2Cases=[56,8453,10].flatMap(id=>['forward','reverse'].flatMap(direction=>
+  ['EXACT_IN','EXACT_OUT'].map(kind=>[id,direction,kind].join('-'))));
+
 function archived(id,block,file){
   const directory='integration/test/source/deployment-catalog';
   const archive=new URL('../../'+directory+'/evidence/'+id+'-exact-source-'+block+'.tar.gz',import.meta.url);

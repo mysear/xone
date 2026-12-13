@@ -3,12 +3,12 @@
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {createRequire} from 'node:module';
-import {readFile} from 'node:fs/promises';
+import {mkdir,readFile,writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {isDeepStrictEqual} from 'node:util';
-import {directV2Codes} from './direct-v2-codes.js';
-import {ledger} from './direct-v2-ledger.js';
+import {directV2Cases,directV2Codes} from './direct-v2-codes.js';
+import {ledger,receiptFees} from './direct-v2-ledger.js';
 import {encodeTransactionTemplate, parseQuoteResponse, quoteRequest} from '../src/model.js';
 
 const require=createRequire(import.meta.url);
@@ -110,6 +110,12 @@ function providerFor(ready,chain){
 async function exercise(browser,name){
   const {options,fields,q,fees,ready,blocked,now}=parseQuoteResponse(await readFile(join(dir,name+'.json'),'utf8'));
   assert(fields.caller===wallet.address.toLowerCase(),'Re-export with XONE_DIRECT_V2_TEST_CALLER set to the fixture wallet');
+  const [chain,direction,mode]=name.split('-');
+  assert(q.chainKey==='evm:'+chain && q.kind===mode && fields.kind===mode);
+  const pool=options.chains[0].pools[0];
+  assert(fields.sellToken===(direction==='forward'?pool.token0:pool.token1));
+  assert(fields.buyToken===(direction==='forward'?pool.token1:pool.token0));
+  for(const key of ['quoteId','planHash','executionBindingHash']) assert(q[key] && q[key]===ready[key]);
   const page=await browser.newPage({locale:'zh-CN',acceptDownloads:true});
   const mock=providerFor(ready,options.chains[0]);
   let answer=ready,downloads=0,unexpected=false;
@@ -210,12 +216,13 @@ async function exercise(browser,name){
     await review();
     assert.equal(downloads,0);
     const [file]=await Promise.all([page.waitForEvent('download'),sign('valid')]);
-    let buffer,digest,signed;
+    let buffer,digest,signed,charges;
     try{
       const raw=await readFile(await file.path(),'utf8');
       const hash=ethers.utils.keccak256(raw);
       mock.hash=hash;
       const decoded=ethers.utils.parseTransaction(raw);
+      charges=ready.opFees?receiptFees(raw):null;
       signed={...ready.transaction,hash,v:quantity(decoded.v),r:decoded.r,s:decoded.s,input:decoded.data};
       assert(decoded.from.toLowerCase()===fields.caller && decoded.hash===hash);
       assert(decoded.data===ready.transaction.data && decoded.to.toLowerCase()===ready.transaction.to);
@@ -256,9 +263,10 @@ async function exercise(browser,name){
     assert(!mock.methods.slice(calls).some(m=>['eth_accounts','eth_requestAccounts','eth_signTransaction'].includes(m)));
     mock.mode='dual receipt';
     const code={...directV2Codes(options.chains[0]),[fields.caller]:'0x'};
-    const make=()=>ledger(ethers.utils.id,{ready,fields,options},signed,code,{side:true});
+    const make=(revert=false)=>ledger(ethers.utils.id,{ready,fields,options},signed,code,charges,{side:true,revert});
     mock.mined=make();
-    const peer=make(),url='https://direct-v2-witness.invalid/rpc';
+    let peer=make();
+    const url='https://direct-v2-witness.invalid/rpc';
     const headers={'access-control-allow-origin':origin,'access-control-allow-methods':'POST',
       'access-control-allow-headers':'content-type'};
     await page.route(url,async route=>{
@@ -285,26 +293,50 @@ async function exercise(browser,name){
     await page.fill('#directV2WitnessUrl',url);
     await page.fill('#directV2PreviousNumber',String(BigInt(peer.block.number)));
     await page.fill('#directV2PreviousHash',word(102));
-    await page.click('#directV2ReceiptCheck');
-    await receipt.filter({hasText:'双节点 finalized 标签已覆盖交易区块'}).waitFor();
-    const summary=await receipt.textContent();
-    for(const expected of ['所填原区块哈希与规范链不符','未独立验证最终性','实付 '+ready.requiredInput+'（',
-      '实收 '+ready.grossBuyAmount+'（','网络费合计 '+peer.total+' wei',
-      ready.opFees?'L1 数据费 1001 wei':'BSC Pancake 手续费留在池内']) assert(summary.includes(expected));
-    for(const view of [mock.mined,peer]){
-      assert(view.methods.includes('eth_getBlockReceipts'));
-      assert(view.methods.filter(m=>m==='eth_getTransactionReceipt').length>=2);
+    async function settlement(revert){
+      const status=revert?'REVERTED':'SUCCESS',spent=revert?'0':ready.requiredInput;
+      const received=revert?'0':ready.grossBuyAmount,unused=revert?ready.inputBudget:ready.unusedInputBudget;
+      const l1FeeWei=String(BigInt(charges?.l1Fee??0)),operatorFeeWei=String(BigInt(charges?.operatorFee??0));
+      await page.click('#directV2ReceiptCheck');
+      await receipt.filter({hasText:status}).filter({hasText:'双节点 finalized 标签已覆盖交易区块'}).waitFor();
+      const summary=await receipt.textContent();
+      for(const expected of [mock.hash,'所填原区块哈希与规范链不符','未独立验证最终性','实付 '+spent+'（',
+        '实收 '+received+'（','未使用额度 '+unused+' ·','网络费合计 '+peer.total+' wei',
+        'L1 数据费 '+l1FeeWei+' wei','运营费 '+operatorFeeWei+' wei']) assert(summary.includes(expected));
+      if(!ready.opFees && !revert) assert(summary.includes('BSC Pancake 手续费留在池内'));
+      for(const view of [mock.mined,peer]){
+        assert(view.methods.includes('eth_getBlockReceipts'));
+        assert(view.methods.filter(m=>m==='eth_getTransactionReceipt').length>=2);
+      }
+      return {status,spent,received,unused,feeWei:String(peer.total),l1FeeWei,operatorFeeWei};
     }
+    const success=await settlement(false);
     peer.after.buy++;
     peer.before.buy++;
     mock.mode='witness disagreement';
     await page.click('#directV2ReceiptCheck');
     await receipt.filter({hasText:'双节点核账未通过'}).waitFor();
+    mock.mode='dual reverted receipt';
+    mock.mined=make(true);
+    peer=make(true);
+    const reverted=await settlement(true);
+    if(charges){
+      mock.mode='agreed forged L1 charge';
+      for(const view of [mock.mined,peer]){
+        view.receipt.l1Fee=quantity(BigInt(charges.l1Fee)-1n);
+        view.after.balance++;
+      }
+      await page.click('#directV2ReceiptCheck');
+      await receipt.filter({hasText:'双节点核账未通过'}).waitFor();
+    }
     await page.uncheck('#directV2WitnessEnabled');
     assert.equal(await receipt.textContent(),'');
     assert.equal(downloads,2);
     assert(!mock.failed && !unexpected);
-    console.log(name,'verified read-only review, signing, blocker, export, digest, reload, witness coverage, reorg and disagreement');
+    console.log(name,'verified read-only review, signing, blocker, export, digest, reload, dual success/revert, reorg and disagreement');
+    return {chainKey:q.chainKey,direction,mode,quoteId:q.quoteId,planHash:q.planHash,
+      executionBindingHash:q.executionBindingHash,preparationHash:ready.preparationHash,
+      transactionHash:mock.hash,reviewSha256:digest,success,reverted};
   }catch{
     // Never include a raw provider response, download contents or diagnostics.
     throw new Error(name+' wallet test failed at '+mock.mode+' after '+mock.signs+' signature requests; last method '+mock.methods.at(-1));
@@ -316,5 +348,17 @@ async function exercise(browser,name){
 
 const browser=await chromium.launch({headless:true, channel:process.env.XONE_CHROME_CHANNEL || 'chrome'});
 try{
-  for(const name of ['56-forward-EXACT_IN','8453-forward-EXACT_OUT','10-reverse-EXACT_OUT']) await exercise(browser,name);
+  const cases=[];
+  for(let i=0;i<directV2Cases.length;i+=3)
+    cases.push(...await Promise.all(directV2Cases.slice(i,i+3).map(name=>exercise(browser,name))));
+  assert.equal(cases.length,12);
+  for(const key of ['quoteId','preparationHash','transactionHash'])
+    assert.equal(new Set(cases.map(c=>c[key])).size,12,key);
+  const output=process.env.XONE_BROWSER_OUTPUT;
+  if(output){
+    await mkdir(output,{recursive:true});
+    await writeFile(join(output,'direct-v2-handoff.json'),JSON.stringify({
+      source:'local-http-fixtures',wallet:'local-test',witnesses:'simulated',broadcast:false,cases
+    },null,2)+'\n');
+  }
 }finally{await browser.close();}

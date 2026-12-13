@@ -26,7 +26,7 @@ test('DirectV2 requires explicit pool admission', () => {
 });
 
 for (const id of [56, 8453, 10]) {
-  for (const direction of id === 56 ? ['forward'] : ['forward', 'reverse']) {
+  for (const direction of ['forward', 'reverse']) {
     for (const kind of ['EXACT_IN', 'EXACT_OUT']) {
       const name = [id, direction, kind].join('-');
       test('DirectV2 API '+name, {skip:!dir && 'set XONE_DIRECT_V2_FIXTURE_DIR to the Rust export'}, async t => {

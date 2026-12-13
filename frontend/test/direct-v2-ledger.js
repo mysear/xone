@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import {fjordDataFee} from '../src/direct-v2-op-fees.js';
 
 const quantity=n=>'0x'+BigInt(n).toString(16);
 const word=n=>'0x'+BigInt(n).toString(16).padStart(64,'0');
@@ -6,7 +7,17 @@ const data=values=>'0x'+values.map(x=>word(x).slice(2)).join('');
 const feeRecipient='0x0000000000000000000000000000000000000040';
 const other='0x0000000000000000000000000000000000000041';
 
-export function ledger(id,{ready:p,fields,options},signed,code,{revert=false,side=false,pending,lag=false}={}){
+// Use the actual test wallet bytes before the simulated RPC reconstructs tx fields.
+// Only the resulting charge observations go into this in-memory receipt.
+export function receiptFees(raw){
+  const rates={l1GasPrice:quantity(400000),l1BaseFeeScalar:'0x1',l1BlobBaseFee:'0x1',
+    l1BlobBaseFeeScalar:quantity(1000000),operatorFeeScalar:'0x0',operatorFeeConstant:quantity(307)};
+  const {l1,l1GasUsed}=fjordDataFee(raw,rates);
+  return {...rates,l1Fee:quantity(l1),l1GasUsed:quantity(l1GasUsed),operatorFee:rates.operatorFeeConstant};
+}
+
+export function ledger(id,{ready:p,fields,options},signed,code,charges,
+  {revert=false,side=false,pending,lag=false,operatorOracle}={}){
   const {caller,recipient,poolId,opFees:op,transaction:t,fundingObservation:f}=p;
   const {sellToken:sell,buyToken:buy}=fields;
   const pool=options.chains[0].pools[0],meta=pool.execution.directV2Router;
@@ -16,7 +27,7 @@ export function ledger(id,{ready:p,fields,options},signed,code,{revert=false,sid
   const spent=revert?0n:BigInt(p.requiredInput),received=revert?0n:BigInt(p.grossBuyAmount);
   const fee=op?spent*30n/10000n:0n;
   const gas=100000n,price=BigInt(f.base_fee_per_gas)+BigInt(t.maxPriorityFeePerGas);
-  const total=gas*price+(op?1001n+307n:0n);
+  const total=gas*price+(op?BigInt(charges.l1Fee)+BigInt(charges.operatorFee):0n);
   const b=p.snapshotRef.block;
   const anchor={number:quantity(b.number_or_slot),hash:b.hash,parentHash:b.parent_hash,
     timestamp:quantity(BigInt(b.timestamp_ms)/1000n),baseFeePerGas:quantity(f.base_fee_per_gas),
@@ -29,7 +40,7 @@ export function ledger(id,{ready:p,fields,options},signed,code,{revert=false,sid
     {...signed,...position,gasPrice:quantity(price)};
   const receipt={...position,from:caller,to:t.to,type:t.type,status:revert?'0x0':'0x1',contractAddress:null,
     gasUsed:quantity(gas),cumulativeGasUsed:quantity(gas),effectiveGasPrice:quantity(price),
-    transactionHash:signed.hash,logs:[],...(op?{l1Fee:quantity(1001),operatorFee:quantity(307)}:{})};
+    transactionHash:signed.hash,logs:[],...charges};
   const rows=[receipt];
   let index=0;
   function emit(row,address,signature,indexed,values){
@@ -62,7 +73,7 @@ export function ledger(id,{ready:p,fields,options},signed,code,{revert=false,sid
     poolIn:poolIn+spent-fee,poolOut:poolOut-received,fee,heldIn:0n,heldOut:0n};
   const before={sell:BigInt(f.token_balance),buy:0n,allowance:BigInt(f.allowance),
     balance:BigInt(f.native_balance),poolIn,poolOut,fee:0n,heldIn:0n,heldOut:0n};
-  const methods=[];
+  const methods=[],operatorReads=[];
   const provider={async request({method,params:[arg,pin]}){
     methods.push(method);
     if(method==='eth_chainId') return t.chainId;
@@ -86,6 +97,14 @@ export function ledger(id,{ready:p,fields,options},signed,code,{revert=false,sid
       return (!pending && state===after) || pending==='NONCE_CONSUMED'?quantity(BigInt(t.nonce)+1n):t.nonce;
     if(method==='eth_call'){
       const call=(to,sig,args=[])=>arg.to===to && arg.data===id(sig).slice(0,10)+data(args).slice(2);
+      if(op && call('0x420000000000000000000000000000000000000f','getOperatorFee(uint256)',[gas])){
+        assert.equal(pin.blockHash,block.hash);
+        assert.equal(arg.from,caller);
+        assert.deepEqual(Object.keys(arg).sort(),['data','from','to']);
+        operatorReads.push(pin.blockHash);
+        if(operatorOracle===undefined) throw new Error('Missing operator fee proof');
+        return operatorOracle;
+      }
       if(call(poolId,'factory()')) return word(meta.factory);
       if(op && call(poolId,'poolFees()')) return word(feeRecipient);
       if(op && call(meta.factory,'getFee(address,bool)',[poolId,0])) return word(30);
@@ -97,5 +116,5 @@ export function ledger(id,{ready:p,fields,options},signed,code,{revert=false,sid
     }
     throw new Error('Unexpected RPC '+method);
   }};
-  return {provider,tx,receipt,rows,before,after,total,methods,block,anchor};
+  return {provider,tx,receipt,rows,before,after,total,methods,operatorReads,block,anchor};
 }

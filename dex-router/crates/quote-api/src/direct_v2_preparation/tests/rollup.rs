@@ -15,26 +15,6 @@ fn budget(limit: u64) -> Value {
     request
 }
 
-async fn rollup_quote(api: &Api, chain: &str, sell: &str, buy: &str, exact_out: bool) -> Value {
-    let mut request = json!({"chainKey":chain,"caller":caller(),"recipient":RECIPIENT,
-        "sellToken":sell,"buyToken":buy,"slippageBps":50,"verification":"FAST",
-        "constraints":{"maxHops":1}});
-    if exact_out {
-        request["kind"] = "EXACT_OUT".into();
-        request["buyAmount"] = "10000".into();
-        request["maxSellAmount"] = "50000".into();
-        api.quote_exact_out(serde_json::from_value(request).unwrap())
-            .await
-            .unwrap()
-    } else {
-        request["kind"] = "EXACT_IN".into();
-        request["sellAmount"] = "10000".into();
-        api.quote(serde_json::from_value(request).unwrap())
-            .await
-            .unwrap()
-    }
-}
-
 fn unsigned(chain_id: u64, data: &str) -> String {
     let mut fields = Vec::new();
     for value in [chain_id, 1, PRIORITY, PRICE, GAS] {
@@ -119,7 +99,7 @@ async fn both_rollups_bind_fee_calls_to_the_complete_type_two_envelope() {
         node.lock().unwrap().native = TOTAL;
         for (sell, buy) in [(A, B), (B, A)] {
             for exact_out in [false, true] {
-                let q = rollup_quote(&api, chain, sell, buy, exact_out).await;
+                let q = quote(&api, chain, sell, buy, exact_out).await;
                 let id = q["quoteId"].as_str().unwrap();
                 let spend = q["consumedIn"].as_str().unwrap().parse::<u64>().unwrap();
                 let receive = q["grossBuyAmount"]
@@ -173,7 +153,7 @@ async fn both_rollups_bind_fee_calls_to_the_complete_type_two_envelope() {
 async fn rollup_fee_and_state_failures_never_release_a_transaction() {
     for chain in ["evm:8453", "evm:10"] {
         let (api, node, server) = rollup_node::start(chain).await;
-        let q = rollup_quote(&api, chain, A, B, true).await;
+        let q = quote(&api, chain, A, B, true).await;
         let id = q["quoteId"].as_str().unwrap();
         let spend = q["consumedIn"].as_str().unwrap().parse::<u64>().unwrap();
         for (error, calls) in [

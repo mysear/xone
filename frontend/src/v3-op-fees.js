@@ -30,6 +30,7 @@ function quantity(value,bits=256){
   verify(typeof value==='string' && value.length<=bits/4+2 && /^0x(?:0|[1-9a-f][0-9a-f]*)$/.test(value));
   return BigInt(value);
 }
+export {quantity as opQuantity};
 
 // Isthmus rounds down after division. Jovian and Karst instead charge
 // 100 wei per scalar unit per gas. Never infer the fork from field presence.

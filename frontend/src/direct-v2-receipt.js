@@ -2,7 +2,8 @@ import {keccak256} from './keccak.js';
 import {checkEvmBlockReceipts} from './evm-wallet.js';
 import {checkedType2Fee} from './router02-receipt.js';
 import {verifyDirectV2Signer} from './direct-v2-signer.js';
-import {opFeeFields,opReceiptCharges} from './v3-op-fees.js';
+import {opFeeFields} from './v3-op-fees.js';
+import {directOpCharges} from './direct-v2-op-fees.js';
 
 const topic=text=>keccak256('0x'+Array.from(text,c=>c.charCodeAt(0).toString(16)).join(''));
 const transfer=topic('Transfer(address,address,uint256)');
@@ -34,19 +35,15 @@ function checkBloom(row){
 
 export const directReceiptFields=Object.freeze([...opFeeFields,'logsBloom']);
 
-// Jovian fees are receipt observations, cross-checked against the payer's
-// native balance delta and the signed preparation's separate reserves.
-function networkFees(p,r,target,execution,before,after,pancake){
-  verify(directReceiptFields.every(k=>r[k]===target[k]));
+// Prices and scalars come from RPC. Recompute the charges locally before
+// comparing both the payer's native balance delta and the separate reserves.
+function networkFees(p,r,target,execution,before,after,pancake,timestamp,signedHex){
+  verify(directReceiptFields.every(k=>Object.hasOwn(r,k)===Object.hasOwn(target,k) && r[k]===target[k]));
   let l1=0n,operator=0n;
   if(pancake){
     verify(p.opFees===null && opFeeFields.every(k=>!Object.hasOwn(r,k)));
   }else{
-    if(r.l1Fee===undefined || (r.operatorFee===undefined &&
-        (r.operatorFeeScalar===undefined || r.operatorFeeConstant===undefined))){
-      throw Error('DirectV2 回执缺少 L1 数据费或运营费证据。');
-    }
-    ({l1,operator}=opReceiptCharges(r,'op-jovian'));
+    ({l1,operator}=directOpCharges(p.transaction.chainId,timestamp,signedHex,r,after.operatorOracleFee));
     verify(l1<=BigInt(p.opFees.l1_fee_upper_bound) && operator<=BigInt(p.opFees.operator_fee));
   }
   const total=execution+l1+operator;
@@ -140,7 +137,11 @@ export async function reviewDirectV2Block(p,q,hash,tx,receipt,block,rows,before,
     p.grossBuyAmount===q.grossBuyAmount && p.inputBudget===(exactOut?q.inputBudget:q.sellAmount) &&
     p.inputLimit===(exactOut?q.maxSellAmount:q.sellAmount) && (exactOut?output===BigInt(q.buyAmount):output>=BigInt(q.minBuyAmount)) &&
     t.data==='0x8fa8cf48'+[p.poolId,sellToken,buyToken,recipient,input,output,deadline].map(word).join(''));
-  const execution=await checkedType2Fee(p,hash,tx,receipt,block,verifyDirectV2Signer);
+  let signedHex;
+  const execution=await checkedType2Fee(p,hash,tx,receipt,block,async (prepared,id,wire)=>{
+    await verifyDirectV2Signer(prepared,id,wire);
+    signedHex=wire;
+  });
   const index=Number(integer(receipt.transactionIndex,64));
   checkEvmBlockReceipts(block,rows,receipt,index);
   const fields=['balance','nonce','allowance','sell','buy','poolIn','poolOut','heldIn','heldOut'];
@@ -154,7 +155,7 @@ export async function reviewDirectV2Block(p,q,hash,tx,receipt,block,rows,before,
     verify(fields.every(k=>typeof state[k]==='bigint' && state[k]>=0n && state[k]<=max) && state.nonce<1n<<64n);
   }
   verify(before.nonce===integer(t.nonce,64) && after.nonce===before.nonce+1n);
-  const charges=networkFees(p,receipt,rows[index],execution,before,after,pancake);
+  const charges=networkFees(p,receipt,rows[index],execution,before,after,pancake,block.timestamp,signedHex);
   const success=receipt.status==='0x1',spent=success?input:0n,received=success?output:0n;
   if(success)verify(integer(block.timestamp,64)<=deadline);
   const preserve=p.allowancePolicy.mode==='PRESERVE_MAX' && before.allowance===max;

@@ -140,10 +140,10 @@ impl Node {
             (A | B, _) if data == format!("0x70a08231{}", address_word(PAIR)) => {
                 format!("{:064x}", if to == A { 1_000_000 } else { 2_000_000 })
             }
-            (A, _) if data == format!("0x70a08231{}", address_word(caller())) => {
+            (A | B, _) if data == format!("0x70a08231{}", address_word(caller())) => {
                 format!("{:064x}", 50_000)
             }
-            (A, _)
+            (A | B, _)
                 if data
                     == format!(
                         "0xdd62ed3e{}{}",
@@ -240,9 +240,10 @@ fn api(s: Snapshot, url: String, configured: bool) -> Api {
     api
 }
 
-async fn quote(api: &Api, exact_out: bool) -> Value {
-    let mut request = json!({"chainKey":"evm:56","caller":caller(),"recipient":RECIPIENT,"sellToken":A,
-        "buyToken":B,"slippageBps":50,"verification":"FAST","constraints":{"maxHops":1}});
+async fn quote(api: &Api, chain: &str, sell: &str, buy: &str, exact_out: bool) -> Value {
+    let mut request = json!({"chainKey":chain,"caller":caller(),"recipient":RECIPIENT,
+        "sellToken":sell,"buyToken":buy,"slippageBps":50,"verification":"FAST",
+        "constraints":{"maxHops":1}});
     if exact_out {
         request["kind"] = "EXACT_OUT".into();
         request["buyAmount"] = "10000".into();
@@ -418,7 +419,7 @@ async fn catalog_requires_matching_pool_and_admin() {
         .insert(other, digest(&[0x60, 3]));
     options(&configured, &configured.config.token, true).await;
     options(&configured, TENANT, false).await;
-    let q = quote(&configured, false).await;
+    let q = quote(&configured, "evm:56", A, B, false).await;
     let (status, body) = prepare_as(
         &configured,
         q["quoteId"].as_str().unwrap(),
@@ -443,7 +444,7 @@ async fn catalog_requires_matching_pool_and_admin() {
 #[tokio::test]
 async fn rejects_unconfigured_unauthorized_invalid_and_expired_requests() {
     let api = api(snapshot(), "http://127.0.0.1:1".into(), false);
-    let q = quote(&api, false).await;
+    let q = quote(&api, "evm:56", A, B, false).await;
     let id = q["quoteId"].as_str().unwrap();
     assert!(!prepare(&api, id, false, &fees()).await.0.is_success());
     assert_eq!(
@@ -491,7 +492,7 @@ async fn loopback() -> (Api, Arc<Mutex<Node>>, tokio::task::JoinHandle<()>) {
 async fn discards_ready_wire_if_quote_or_view_changes_during_rpc() {
     let (api, node, server) = loopback().await;
     for replace_view in [false, true] {
-        let q = quote(&api, replace_view).await;
+        let q = quote(&api, "evm:56", A, B, replace_view).await;
         let id = q["quoteId"].as_str().unwrap().to_owned();
         // Change the cache or replica inside the successful executor eth_call,
         // after the first quote check but before the RPC response reaches the API.
@@ -539,8 +540,8 @@ async fn discards_ready_wire_if_quote_or_view_changes_during_rpc() {
 async fn prepares_exact_spend_and_blocks_insufficient_approval() {
     let (api, node, server) = loopback().await;
     let catalog = options(&api, &api.config.token, true).await;
-    for exact_out in [false, true] {
-        let q = quote(&api, exact_out).await;
+    for (sell, buy, exact_out) in [(A, B, false), (A, B, true), (B, A, false), (B, A, true)] {
+        let q = quote(&api, "evm:56", sell, buy, exact_out).await;
         let id = q["quoteId"].as_str().unwrap();
         let spend = q["consumedIn"].as_str().unwrap().parse::<u64>().unwrap();
         let receive = q["grossBuyAmount"]
@@ -554,7 +555,12 @@ async fn prepares_exact_spend_and_blocks_insufficient_approval() {
         assert_eq!(ready["ready"], true);
         assert_eq!(ready["requiredInput"], q["consumedIn"]);
         assert_eq!(ready["callerApproval"]["requiredInput"], q["consumedIn"]);
-        assert_eq!(ready["allowancePolicy"]["mode"], "PRESERVE_MAX");
+        let mode = if sell == A {
+            "PRESERVE_MAX"
+        } else {
+            "DECREMENT"
+        };
+        assert_eq!(ready["allowancePolicy"]["mode"], mode);
         assert_eq!(ready["planHash"], q["planHash"]);
         if exact_out {
             assert!(spend < 50_000);
@@ -581,8 +587,8 @@ async fn prepares_exact_spend_and_blocks_insufficient_approval() {
         let data = format!(
             "0x8fa8cf48{}{}{}{}{spend:064x}{receive:064x}{deadline:064x}",
             address_word(PAIR),
-            address_word(A),
-            address_word(B),
+            address_word(sell),
+            address_word(buy),
             address_word(RECIPIENT)
         );
         assert_eq!(ready["transaction"]["data"], data);

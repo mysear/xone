@@ -214,6 +214,8 @@ pub(super) async fn start(chain: &str) -> (Api, Arc<Mutex<Rollup>>, tokio::task:
     let mut s = snapshot();
     let block = &mut s.reference.block;
     block.chain_key = chain.into();
+    // Keep the simulated parent and receipt inside the Jovian fee window.
+    block.timestamp_ms = 1_770_000_000_000;
     let pool:Pool=serde_json::from_value(json!({
         "chain_key":chain,"protocol":profile,"adapter_version":version,
         "pool_id":PAIR,"token0":A,"token1":B,"token_behavior":"standard",

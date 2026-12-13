@@ -3,6 +3,7 @@ import {createRequire} from 'node:module';
 import {readFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {encodeTransactionTemplate, parseQuoteResponse, quoteRequest} from '../src/model.js';
+import {directV2Cases} from './direct-v2-codes.js';
 
 const {chromium} = createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE || 'playwright');
 const dir = process.env.XONE_DIRECT_V2_FIXTURE_DIR;
@@ -11,7 +12,7 @@ assert(dir, 'Set XONE_DIRECT_V2_FIXTURE_DIR to the Rust fixture export');
 const origin = 'http://127.0.0.1:8080';
 const browser = await chromium.launch({headless:true, channel:process.env.XONE_CHROME_CHANNEL || 'chrome'});
 try {
-  for (const name of ['56-forward-EXACT_IN', '8453-forward-EXACT_OUT', '10-reverse-EXACT_OUT', '56-forward-EXACT_OUT']) {
+  for (const name of directV2Cases) {
     const {options, fields, q, fees, ready, blocked, now} =
       parseQuoteResponse(await readFile(join(dir, name+'.json'), 'utf8'));
     // Simulate a catalog also supporting the original Router02 path.

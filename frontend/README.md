@@ -120,6 +120,10 @@ ExactOut 的实际支出决定所需余额和授权。未用预算留在付款�
 
 钱包节点需要提供交易、回执和历史状态。尚未收录时请稍后重查。成交时分别核对实际支出、剩余预算与收款，回滚时仍需核对费用。默认只查询钱包节点。
 
+Base 和 Optimism 的 DirectV2 核账会在浏览器内重建已签名的 Type 2 交易，按完整字节复算 FastLZ 压缩长度、Fjord 数据费和 L1 用气量，再按执行区块对应的规则复算运营费。回执须提供 L1 与 Blob 价格、两项费率系数、L1 用气量和费用。价格与系数来自节点，复算只能验证这些输入与扣款是否一致。BSC 仅核对执行费。
+
+部分节点会在运营费为零时同时省略运营费系数和常数。此时页面按收录区块哈希查询已核对代码的费用合约，传入实际用气量，只有返回零才继续。仅缺一项、复算结果不符、费用超出准备上限或与付款人原生币净扣款不符，均无法通过核账。
+
 可勾选「再向第二个节点核账并检查 finalized 标签」，填写与钱包来源独立、支持跨域和历史查询的公共 HTTPS RPC 地址。请勿在地址中填写密钥。两个节点都会收到交易哈希、相关地址和历史状态查询。任一查询失败或数据有冲突时，页面会停止双节点核账。
 
 已收录时，以两个节点首次返回的较低 finalized 高度为共同检查点，展示是否覆盖交易区块。复查时可以一并填入上次记录的收录高度和区块哈希，检查同一高度的区块是否变化。页面无法证明原交易曾在旧块中收录，也无法确认节点是否由不同运营方维护或独立证明链上最终性。
@@ -132,10 +136,13 @@ export XONE_DIRECT_V2_TEST_CALLER=0x7e1798b1c51220c458bd32fe70dec467716d74fb
 (cd dex-router && RUST_MIN_STACK=16777216 cargo test --locked -p xone-quote-api --lib direct_v2_preparation) &&
 node --test frontend/test/direct-v2-*.test.js &&
 node frontend/test/direct-v2-preparation-browser.mjs &&
-node frontend/test/direct-v2-wallet-browser.mjs
+XONE_BROWSER_OUTPUT="$(mktemp -d "$PWD/integration/artifacts/local/direct-v2-wallet.XXXXXX")" \
+  node frontend/test/direct-v2-wallet-browser.mjs
 ```
 
 这里的地址仅供本地模拟钱包测试，请勿转入资产。测试需要仓库已有的合约归档、系统 `tar` 和本地 EVM 测试环境的 ethers。每次重新导出请使用新目录。签名测试不会连接用户钱包。
+
+`XONE_BROWSER_OUTPUT` 为可选的报告目录。`direct-v2-handoff.json` 按链、方向和 ExactIn/ExactOut 记录 12 笔测试签名的报价标识、计划与准备摘要、交易哈希及收支。每笔分别模拟成功与回滚，两个结果代表同一交易在两种账本状态下的表现。双节点均为本地模拟，未广播交易。
 
 ### Meteora 交易准备
 
