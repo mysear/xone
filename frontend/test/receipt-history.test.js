@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {trackedPageMatches} from '../src/model.js';
+import {trackedPageMatches,receiptUpdateMatches,solanaReceiptSource} from '../src/model.js';
 
 const chainKey='solana:mainnet-beta';
 const request={chainKey,limit:2,activeOnly:true,refresh:false};
@@ -58,4 +58,46 @@ test('refresh can finalize a row and retain an expired snapshot beside an error'
   assert(trackedPageMatches(p,{...request,activeOnly:false}));
   r.settlement.actualInput=50;
   assert(!trackedPageMatches(p,refresh));
+});
+
+test('a final receipt may gain matching independent RPC evidence without changing settlement',()=>{
+  const p=page(),r=p.items[0].receipt,all={...request,activeOnly:false};
+  const transactionSha256='a'.repeat(64);
+  Object.assign(r,{state:'FINALIZED',confirmationStatus:'finalized',slot:42,transactionSha256,
+    caller:'caller',preparationHash:'b'.repeat(64),evidenceHash:'c'.repeat(64),feePreflight:{minimumSendContextSlot:40},
+    settlement:{verified:true,actualInput:'50',actualOutput:'10',feeLamports:'5000',transactionSha256}});
+  const legacy=structuredClone(r);
+  assert(trackedPageMatches(p,all));
+  assert.match(solanaReceiptSource(r),/单源/);
+  const witness={slot:42,primaryFingerprint:'1'.repeat(64),witnessFingerprint:'2'.repeat(64),observationHash:'3'.repeat(64)};
+  Object.assign(r,{updatedAtMs:21,witness});
+  assert(trackedPageMatches(p,all));
+  assert.match(solanaReceiptSource(r),/双源/);
+  assert(receiptUpdateMatches(legacy,r));
+  assert(receiptUpdateMatches({signature:r.signature},r));
+  const pending={...legacy,state:'SUBMITTED',settlement:null,slot:null,confirmationStatus:null};
+  assert(receiptUpdateMatches(pending,r));
+  for(const change of [
+    {caller:'other'},{recipient:'other'},{sellToken:'other'},{buyToken:'other'},
+    {preparationHash:'d'.repeat(64)},{evidenceHash:'e'.repeat(64)},{createdAtMs:11},
+    {transactionSha256:'f'.repeat(64),settlement:{...r.settlement,transactionSha256:'f'.repeat(64)}},
+    {feePreflight:{minimumSendContextSlot:41}},{updatedAtMs:19},{caller:undefined}
+  ]){
+    for(const prior of [pending,legacy,r])assert(!receiptUpdateMatches(prior,{...r,...change}));
+  }
+  assert(!receiptUpdateMatches(r,{...r,witness:null}));
+  assert(!receiptUpdateMatches(r,{...r,witness:{...witness,observationHash:'d'.repeat(64)}}));
+  assert(!receiptUpdateMatches(legacy,{...r,settlement:{...r.settlement,actualOutput:'11'}}));
+  for(const change of [
+    {state:'CONFIRMED'},{state:'FAILED',settlement:null},{confirmationStatus:'confirmed'},
+    {slot:41},{slot:-1,witness:{...witness,slot:-1}},{transactionSha256:'b'.repeat(64)},
+    {error:{code:'FAILED'}},{witness:[]},{witness:false},
+    ...[{slot:'42'},{extra:true},{primaryFingerprint:witness.witnessFingerprint},
+      {witnessFingerprint:'A'.repeat(64)},{observationHash:'a'.repeat(63)}].map(part=>({witness:{...witness,...part}}))
+  ]){
+    const bad=structuredClone(p);
+    Object.assign(bad.items[0].receipt,change);
+    assert(!trackedPageMatches(bad,all));
+    assert(!receiptUpdateMatches(legacy,bad.items[0].receipt));
+  }
 });

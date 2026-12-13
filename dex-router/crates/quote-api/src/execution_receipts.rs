@@ -68,6 +68,8 @@ pub struct Receipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_fee: Option<Value>,
     pub error: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub witness: Option<Value>,
 }
 impl Receipt {
     fn expiry_height(&self) -> Option<u64> {
@@ -86,8 +88,65 @@ impl Receipt {
         }
         hash(&identity)
     }
+    // The witness commits to the original intent and the exact terminal outcome.
+    // Observation time is not evidence and may differ after a restart.
+    pub(crate) fn witness_for(&self, primary: &str, witness: &str) -> Result<Value> {
+        let invalid = || err("RECEIPT_WITNESS_INVALID");
+        let slot = self.slot.ok_or_else(invalid)?;
+        if !lfj::digest(primary)
+            || !lfj::digest(witness)
+            || primary == witness
+            || self.confirmation_status.as_deref() != Some("finalized")
+            || self
+                .preparation
+                .get("rpcSourceSelection")
+                .is_some_and(|source| {
+                    source["policy"] != "ONE_ENDPOINT_PER_ATTEMPT"
+                        || source["selectedSourceFingerprint"] != primary
+                })
+        {
+            return Err(invalid());
+        }
+        match (
+            &self.state,
+            &self.settlement,
+            &self.failure_fee,
+            &self.error,
+        ) {
+            (State::Finalized, Some(fill), None, None)
+                if fill["verified"] == true
+                    && fill["transactionSha256"] == self.transaction_sha256 => {}
+            (State::Failed, None, Some(fee), Some(error))
+                if fee["transactionSha256"] == self.transaction_sha256
+                    && fee["signature"] == self.signature
+                    && fee["slot"] == slot
+                    && fee["observedNativeRollbackMatched"] == true
+                    && fee["observedTokenRollbackMatched"] == true
+                    && fee["settlementApplied"] == false
+                    && error["code"] == "ONCHAIN_TRANSACTION_FAILED"
+                    && !error["detail"].is_null()
+                    && fee["onchainError"] == error["detail"] => {}
+            _ => return Err(invalid()),
+        }
+        let observation = hash(&(
+            "xone-solana-receipt-witness/1",
+            self.identity()?,
+            primary,
+            witness,
+            slot,
+            &self.state,
+            &self.confirmation_status,
+            &self.settlement,
+            &self.failure_fee,
+            &self.error,
+        ))?;
+        Ok(
+            json!({"primaryFingerprint":primary,"witnessFingerprint":witness,
+            "slot":slot,"observationHash":observation}),
+        )
+    }
     pub fn public(&self) -> Value {
-        json!({"signature":self.signature,"transactionSha256":self.transaction_sha256,"chainKey":self.context.chain_key,"caller":self.context.caller,"recipient":self.context.recipient,"sellToken":self.context.sell_token,"buyToken":self.context.buy_token,"quoteId":self.quote_id,"preparationHash":self.preparation["preparationHash"],"evidenceHash":self.evidence_hash,"feePreflight":self.fee_preflight,"state":self.state,"createdAtMs":self.created_at_ms,"updatedAtMs":self.updated_at_ms,"confirmationStatus":self.confirmation_status,"slot":self.slot,"settlement":self.settlement,"failureFee":self.failure_fee,"error":self.error,"signed":true,"sendAttempted":true,"productionReady":false})
+        json!({"signature":self.signature,"transactionSha256":self.transaction_sha256,"chainKey":self.context.chain_key,"caller":self.context.caller,"recipient":self.context.recipient,"sellToken":self.context.sell_token,"buyToken":self.context.buy_token,"quoteId":self.quote_id,"preparationHash":self.preparation["preparationHash"],"evidenceHash":self.evidence_hash,"feePreflight":self.fee_preflight,"state":self.state,"createdAtMs":self.created_at_ms,"updatedAtMs":self.updated_at_ms,"confirmationStatus":self.confirmation_status,"slot":self.slot,"settlement":self.settlement,"failureFee":self.failure_fee,"error":self.error,"witness":self.witness,"signed":true,"sendAttempted":true,"productionReady":false})
     }
 }
 #[derive(Serialize, Deserialize)]
@@ -272,12 +331,29 @@ impl Journal {
         {
             return Err(err("RECEIPT_JOURNAL_CORRUPT"));
         }
+        if let Some(witness) = &r.witness {
+            let expected = r.witness_for(
+                witness["primaryFingerprint"].as_str().unwrap_or_default(),
+                witness["witnessFingerprint"].as_str().unwrap_or_default(),
+            )?;
+            if witness != &expected {
+                return Err(err("RECEIPT_WITNESS_INVALID"));
+            }
+        }
         if let Some(old) = self.records.get(&r.signature) {
-            if old.identity()? != r.identity()?
-                || r.updated_at_ms < old.updated_at_ms
-                || (!old.state.refreshable() && old.state != r.state)
-            {
+            if old.identity()? != r.identity()? || r.updated_at_ms < old.updated_at_ms {
                 return Err(err("RECEIPT_TRANSITION_INVALID"));
+            }
+            if !old.state.refreshable() {
+                // A second source may corroborate a legacy result, never rewrite it.
+                let mut allowed = old.clone();
+                allowed.updated_at_ms = r.updated_at_ms;
+                if allowed.witness.is_none() {
+                    allowed.witness = r.witness.clone();
+                }
+                if &allowed != r {
+                    return Err(err("RECEIPT_TRANSITION_INVALID"));
+                }
             }
         } else if r.state != State::Submitting {
             return Err(err("RECEIPT_TRANSITION_INVALID"));
@@ -453,8 +529,120 @@ mod tests {
             slot: None,
             settlement: None,
             failure_fee: None,
+            witness: None,
             error: None,
         }
+    }
+    #[test]
+    fn solana_terminal_backfill_survives_restart_and_rejects_replacement() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("receipts");
+        let primary = "a".repeat(64);
+        let other = "b".repeat(64);
+        let mut intent = receipt();
+        intent.preparation["rpcSourceSelection"] = json!({
+            "policy":"ONE_ENDPOINT_PER_ATTEMPT","selectedSourceFingerprint":primary
+        });
+        let terminal = Receipt {
+            state: State::Finalized,
+            slot: Some(71),
+            confirmation_status: Some("finalized".into()),
+            settlement: Some(
+                json!({"verified":true,"transactionSha256":intent.transaction_sha256,
+                "actualOutput":"600"}),
+            ),
+            ..intent.clone()
+        };
+        let mut journal = Journal::open(&path, 1).unwrap();
+        journal.reserve(intent.clone()).unwrap();
+        journal.update(terminal.clone()).unwrap();
+        drop(journal);
+        assert!(!std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("\"witness\""));
+        let mut journal = Journal::open(&path, 1).unwrap();
+        assert!(intent.witness_for(&primary, &other).is_err());
+        assert!(terminal.witness_for(&primary, &primary).is_err());
+        assert!(terminal.witness_for(&other, &primary).is_err());
+        assert!(terminal.witness_for(&primary, "invalid").is_err());
+        let paired = Receipt {
+            witness: Some(terminal.witness_for(&primary, &other).unwrap()),
+            updated_at_ms: 2,
+            ..terminal.clone()
+        };
+        let mut rewrite = paired.clone();
+        rewrite.settlement.as_mut().unwrap()["actualOutput"] = json!("601");
+        assert_eq!(
+            journal.update(rewrite.clone()).unwrap_err().0,
+            "RECEIPT_WITNESS_INVALID"
+        );
+        rewrite.witness = Some(rewrite.witness_for(&primary, &other).unwrap());
+        assert_eq!(
+            journal.update(rewrite).unwrap_err().0,
+            "RECEIPT_TRANSITION_INVALID"
+        );
+        journal
+            .update_solana_if_current(&terminal, paired.clone())
+            .unwrap();
+        let mut competing = paired.clone();
+        competing.witness = Some(terminal.witness_for(&primary, &"c".repeat(64)).unwrap());
+        assert_eq!(
+            journal
+                .update_solana_if_current(&terminal, competing.clone())
+                .unwrap(),
+            paired
+        );
+        assert!(journal.update(competing).is_err());
+        assert!(journal
+            .update(Receipt {
+                witness: None,
+                ..paired.clone()
+            })
+            .is_err());
+        assert_eq!(journal.sequence, 3);
+        drop(journal);
+        let restored = Journal::open(&path, 1)
+            .unwrap()
+            .get(&intent.signature)
+            .unwrap();
+        assert_eq!(restored, paired);
+        assert_eq!(restored.public()["witness"]["witnessFingerprint"], other);
+
+        // Even a recomputed outer digest must not make a forged witness valid.
+        let mut raw = std::fs::read_to_string(&path).unwrap();
+        let last = raw.lines().last().unwrap();
+        let mut entry: Entry<Receipt> = serde_json::from_str(last).unwrap();
+        entry.receipt.witness.as_mut().unwrap()["slot"] = json!(72);
+        entry.entry_hash =
+            hash(&json!([entry.sequence, entry.previous_hash, entry.receipt])).unwrap();
+        raw.truncate(raw.len() - last.len() - 1);
+        raw.push_str(&serde_json::to_string(&entry).unwrap());
+        raw.push('\n');
+        std::fs::write(&path, raw).unwrap();
+        assert!(matches!(Journal::open(&path, 1), Err(e) if e.0 == "RECEIPT_WITNESS_INVALID"));
+    }
+    #[test]
+    fn solana_failed_witness_binds_fee_and_rollback() {
+        let intent = receipt();
+        let detail = json!({"InstructionError":[0,"InvalidArgument"]});
+        let mut failed = Receipt {
+            state: State::Failed,
+            slot: Some(55),
+            confirmation_status: Some("finalized".into()),
+            error: Some(json!({"code":"ONCHAIN_TRANSACTION_FAILED","detail":detail})),
+            failure_fee: Some(json!({
+                "signature":intent.signature, "slot":55, "transactionSha256":intent.transaction_sha256,
+                "observedNativeRollbackMatched":true, "observedTokenRollbackMatched":true,
+                "settlementApplied":false, "onchainError":detail, "networkFeeNative":"5000"
+            })),
+            ..intent
+        };
+        let proof = |row: &Receipt| row.witness_for(&"d".repeat(64), &"e".repeat(64));
+        let original = proof(&failed).unwrap();
+        failed.failure_fee.as_mut().unwrap()["networkFeeNative"] = json!("5001");
+        assert_ne!(proof(&failed).unwrap(), original);
+        failed.failure_fee.as_mut().unwrap()["observedTokenRollbackMatched"] = json!(false);
+        assert!(proof(&failed).is_err());
     }
     #[test]
     fn solana_pages_seek_by_signature_within_chain_and_genesis_after_restart() {

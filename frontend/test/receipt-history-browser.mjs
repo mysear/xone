@@ -24,9 +24,13 @@ function receipt(i,state='SUBMITTED') {
     transactionSha256:'a'.repeat(64),preparationHash:'b'.repeat(64),evidenceHash:'c'.repeat(64),
     state,createdAtMs:1770000000000+i,updatedAtMs:1770000001000+i,
     confirmationStatus:finalized?'finalized':null,slot:finalized?123:null,
-    settlement:finalized?{verified:true,actualInput:'1000',actualOutput:'971',feeLamports:'5000'}:null,
+    settlement:finalized?{verified:true,actualInput:'1000',actualOutput:'971',feeLamports:'5000',transactionSha256:'a'.repeat(64)}:null,
     signed:true,sendAttempted:true,productionReady:false,error:null
   };
+}
+function paired(i) {
+  return {...receipt(i,'FINALIZED'),witness:{slot:123,primaryFingerprint:'d'.repeat(64),
+    witnessFingerprint:'e'.repeat(64),observationHash:'f'.repeat(64)}};
 }
 function snapshot(body) {
   const items=body.after?[{receipt:receipt(7,'UNKNOWN')},{receipt:receipt(8)}]
@@ -34,7 +38,7 @@ function snapshot(body) {
   if(!body.activeOnly)items[0]={receipt:receipt(2,'FINALIZED')};
   if(body.refresh){
     items[0].error='RECEIPT_STALE_RPC';
-    items[1].receipt=receipt(8,'FINALIZED');
+    items[1].receipt=paired(8);
   }
   return {chainKey,items,nextAfter:body.after?null:signature(6),productionReady:false};
 }
@@ -61,7 +65,9 @@ try {
       }
       if(name==='/v1/transactions/'+signature(7)&&req.method()==='GET'){
         reads.push(name);
-        return route.fulfill({json:receipt(7,'FINALIZED')});
+        const result=paired(7);
+        if(reads.length===2)result.witness.slot++;
+        return route.fulfill({json:result});
       }
     }
     unexpected.push(req.method()+' '+name);
@@ -114,6 +120,8 @@ try {
   const selected=page.locator('#transactionReceipt');
   assert((await selected.innerText()).includes(signature(8)));
   assert((await selected.innerText()).includes('到账 971'));
+  assert.match(await selected.innerText(),/双源 RPC 核对一致/);
+  assert.match(await page.locator('#historyItems li').nth(1).innerText(),/双源 RPC 核对一致/);
   await rows.first().click();
   assert((await selected.innerText()).includes(signature(7)));
   assert(!(await selected.innerText()).includes('到账 971'));
@@ -122,6 +130,8 @@ try {
   await page.waitForFunction(()=>document.querySelector('#transactionReceipt').textContent.includes('到账 971'));
   const updated=await page.locator('#historyItems li').first().innerText();
   assert(updated.includes(signature(7))&&updated.includes('已最终确认'));
+  assert.match(updated,/双源 RPC 核对一致/);
+  assert.match(await selected.innerText(),/双源 RPC 核对一致/);
   assert(!updated.includes('RECEIPT_STALE_RPC'));
   assert.doesNotMatch(await page.innerText('#historyStatus'),/[1-9]\d*\s*笔刷新失败/);
   assert.equal(await rows.first().getAttribute('aria-pressed'),'true');
@@ -133,8 +143,12 @@ try {
   for(const [name,width,height] of [['desktop',1360,1080],['mobile',390,844]]){
     await page.setViewportSize({width,height});
     assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
-    await page.locator('.receipt-panel').screenshot({path:path.join(output,name+'.png')});
+    await page.locator('.receipt-panel:has(#receiptHistory)').screenshot({path:path.join(output,name+'.png')});
   }
+  await page.click('#receiptRefresh');
+  await page.waitForFunction(()=>document.querySelector('#transactionReceipt').textContent.includes('保留上次结果'));
+  assert.match(await selected.innerText(),/到账 971.*双源 RPC 核对一致/);
+  assert.equal(await page.locator('#historyItems li').first().innerText(),updated);
   await page.check('#historyAll');
   assert.equal(await rows.count(),0);
   const all={...first,activeOnly:false};
@@ -142,6 +156,8 @@ try {
   await rows.first().click();
   assert((await selected.innerText()).includes(signature(2)));
   assert((await selected.innerText()).includes('已最终确认'));
+  assert.match(await selected.innerText(),/单源 RPC/);
+  assert.match(await page.locator('#historyItems li').first().innerText(),/单源 RPC/);
 
   // Delay consumption after the response is buffered. Even aborting the
   // transport cannot remove the need to check the active Router and token.
@@ -211,7 +227,7 @@ try {
   assert(await page.isDisabled('#receiptRefresh'));
   assert.deepEqual(unexpected,[]);
   assert.deepEqual(errors,[]);
-  assert.equal(reads.length,1);
+  assert.equal(reads.length,2);
   const report={passed:true,controlledRouter:true,historyRequests:history.length,singleReads:reads.length,broadcasts:0};
   await writeFile(path.join(output,'result.json'),JSON.stringify(report,null,2));
   console.log(JSON.stringify(report));

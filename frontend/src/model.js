@@ -1300,8 +1300,26 @@ export const receiptStates=Object.freeze({
   SETTLEMENT_MISMATCH:'链上回执或收付不一致'
 });
 
+function receiptWitnessMatches(r) {
+  const w=r.witness;
+  if (w==null) return true; // Includes journal entries written before witness support.
+  if (typeof w!=='object' || Array.isArray(w) || Object.keys(w).length!==4 ||
+      ![w.primaryFingerprint,w.witnessFingerprint,w.observationHash,r.transactionSha256].every(digestHex) ||
+      w.primaryFingerprint===w.witnessFingerprint || !Number.isSafeInteger(w.slot) ||
+      w.slot<0 || w.slot!==r.slot || r.confirmationStatus!=='finalized') return false;
+  if (r.state==='FAILED') return Boolean(r.failureFee && failedFeeMatches(r));
+  return r.state==='FINALIZED' && r.error==null && r.failureFee==null &&
+    r.settlement?.transactionSha256===r.transactionSha256;
+}
+
+export function solanaReceiptSource(r) {
+  if (!['FINALIZED','FAILED'].includes(r.state)) return '';
+  return r.witness==null ? ' · 单源 RPC，未核对第二节点' : ' · 双源 RPC 核对一致';
+}
+
 export function trackedReceiptMatches(r,chainKey) {
   if (!r || r.chainKey!==chainKey || !solanaBytes(r.signature,64) ||
+      typeof chainKey!=='string' || !chainKey.startsWith('solana:') || !receiptWitnessMatches(r) ||
       typeof r.state!=='string' || !Object.hasOwn(receiptStates,r.state) ||
       r.signed!==true || r.sendAttempted!==true || r.productionReady!==false ||
       ![r.quoteId,r.recipient,r.sellToken,r.buyToken].every(v=>typeof v==='string' && v.length>0) ||
@@ -1313,6 +1331,21 @@ export function trackedReceiptMatches(r,chainKey) {
     return !r.failureFee && s?.verified===true && [s.actualInput,s.actualOutput,s.feeLamports].every(unsigned64);
   }
   return r.settlement==null;
+}
+
+export function receiptUpdateMatches(prior,next) {
+  // Session recovery initially knows only the signature. Once a field is
+  // known, a later observation must belong to that same submission.
+  if (!next || next.signature!==prior.signature || !trackedReceiptMatches(next,prior.chainKey??next.chainKey) ||
+      (prior.updatedAtMs!=null && next.updatedAtMs<prior.updatedAtMs) ||
+      ['quoteId','caller','recipient','sellToken','buyToken','preparationHash','evidenceHash',
+        'transactionSha256','createdAtMs'].some(key=>prior[key]!==undefined && prior[key]!==next[key]) ||
+      (Object.hasOwn(prior,'feePreflight') && !sameJson(prior.feePreflight,next.feePreflight))) return false;
+  if (!['FINALIZED','FAILED'].includes(prior.state)) return true;
+  // A terminal observation can gain a witness but cannot change its outcome.
+  return (!prior.witness || sameJson(prior.witness,next.witness)) &&
+    ['state','slot','confirmationStatus','settlement','error','failureFee']
+      .every(key=>sameJson(prior[key]??null,next[key]??null));
 }
 
 export function trackedPageMatches(page,{chainKey,limit,after='',refresh,activeOnly}) {
@@ -2118,18 +2151,12 @@ export function nativeEconomicsText(observed, identity, receipt=false) {
 }
 
 // Failure fees describe spent native funds; they never create swap settlement.
-export function failedFeeText(receipt) {
-  const f=receipt?.failureFee;
-  if(!f) {
-    if(receipt?.error?.code==='ONCHAIN_TRANSACTION_FAILED'&&receipt.state==='RECEIPT_PENDING')return ' · 失败交易网络费待核验';
-    if(receipt?.error?.code==='ONCHAIN_TRANSACTION_FAILED'&&receipt.state==='SETTLEMENT_MISMATCH')return ' · 失败交易网络费不可用：费用或余额核验未通过';
-    if(receipt?.state==='FAILED')return ' · 失败交易网络费不可用：尚无已核验费用记录';
-    return '';
-  }
+function failedFeeMatches(receipt) {
+  const f=receipt.failureFee;
   const amount=v=>typeof v==='string'&&/^(0|[1-9][0-9]*)$/.test(v)&&v.length<=20&&BigInt(v)<(1n<<64n);
   const hash=v=>typeof v==='string'&&/^[a-f0-9]{64}$/.test(v);
   const failure=f.onchainError?.InstructionError;
-  const valid=['FAILED','RECEIPT_PENDING'].includes(receipt.state)&&receipt.confirmationStatus===(receipt.state==='FAILED'?'finalized':'confirmed')
+  return ['FAILED','RECEIPT_PENDING'].includes(receipt.state)&&receipt.confirmationStatus===(receipt.state==='FAILED'?'finalized':'confirmed')
     &&receipt.settlement===null&&receipt.error?.code==='ONCHAIN_TRANSACTION_FAILED'
     &&f.modelVersion==='xone-solana-failed-fee/1'&&f.scope==='FAILED_PREPARED_RECENT_BLOCKHASH_INSTRUCTION'&&f.sourceAuthority==='RPC_TRANSACTION_RECEIPT'
     &&typeof receipt.chainKey==='string'&&receipt.chainKey.startsWith('solana:')&&f.chainKey===receipt.chainKey
@@ -2143,7 +2170,17 @@ export function failedFeeText(receipt) {
     &&f.quoteRankingApplied===false&&f.historicalBankVerified===false&&f.independentProductionVerification===false
     &&amount(f.networkFeeNative)&&amount(f.payerNativeBefore)&&amount(f.payerNativeAfter)
     &&BigInt(f.payerNativeBefore)-BigInt(f.payerNativeAfter)===BigInt(f.networkFeeNative)&&f.payerLamportDelta===String(-BigInt(f.networkFeeNative));
-  if(!valid)return ' · 失败交易网络费不可用：费用证据与当前失败回执不一致';
+}
+
+export function failedFeeText(receipt) {
+  const f=receipt?.failureFee;
+  if(!f) {
+    if(receipt?.error?.code==='ONCHAIN_TRANSACTION_FAILED'&&receipt.state==='RECEIPT_PENDING')return ' · 失败交易网络费待核验';
+    if(receipt?.error?.code==='ONCHAIN_TRANSACTION_FAILED'&&receipt.state==='SETTLEMENT_MISMATCH')return ' · 失败交易网络费不可用：费用或余额核验未通过';
+    if(receipt?.state==='FAILED')return ' · 失败交易网络费不可用：尚无已核验费用记录';
+    return '';
+  }
+  if(!failedFeeMatches(receipt))return ' · 失败交易网络费不可用：费用证据与当前失败回执不一致';
   return ` · RPC回执失败交易网络费 ${f.networkFeeNative} lamports（${receipt.state==='FAILED'?'已最终确认':'待最终确认'}） · 付款人SOL净变动 ${f.payerLamportDelta} lamports · 已报告余额回滚一致 · 留存租金押金 0 lamports · 失败收付不计为成交净额`;
 }
 

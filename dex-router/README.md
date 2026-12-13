@@ -546,7 +546,11 @@ Ethereum 主网 Osaka、BPO1 和 BPO2 使用声明 `osaka` 的状态文件，并
 
 服务按当前配置的链标识和创世哈希筛选记录，按签名字符串升序返回。默认只读本地日志，每页 10 笔，最多 50 笔。下一页请求将 `nextAfter` 的非空值传给 `after`，保留其他查询条件。每页独立读取，遍历期间新增的交易可在下一次从首页查询时找回。
 
-默认保留可复查的交易，包括过期后仍可能从历史记录查到的 `EXPIRED`。设置 `"activeOnly":false` 还会列出 `FINALIZED`、`FAILED` 和 `SETTLEMENT_MISMATCH`。设置 `"refresh":true` 时，每页最多 10 笔，逐笔复用 `GET /v1/transactions/{signature}` 的核账逻辑。终态交易直接返回日志结果。
+默认保留可复查的交易，包括过期后仍可能从历史记录查到的 `EXPIRED`。设置 `"activeOnly":false` 还会列出 `FINALIZED`、`FAILED` 和 `SETTLEMENT_MISMATCH`。设置 `"refresh":true` 时，每页最多 10 笔，逐笔复用 `GET /v1/transactions/{signature}` 的核账逻辑。
+
+若准备时或当前链配置了多个 RPC，Router 会向主节点以及配置中首个通过来源区分检查的另一节点核对终局。多节点准备的交易按准备时记录的来源指纹选取主节点。没有来源指纹的旧记录或单节点准备记录使用当前配置的首个节点。双方必须返回同一创世哈希、同一槽位的 finalized 状态和相同的签名交易及执行元数据。成功时分别核算实际收付与费用，失败时分别核对错误、费用和余额回滚。第二节点不可用或结果冲突时，刷新会报错并保留原记录。删除备用节点也不能让多源准备的交易降为单源核账。
+
+双源核对通过后，`receipt.witness` 提供 `primaryFingerprint`、`witnessFingerprint`、`slot` 和 `observationHash`。日志摘要绑定原始意图、两端来源及结算或失败结果。单源终局和旧日志可能没有这份证据。为旧记录补证时，使用包含终态的刷新请求，两个节点的结果还须与原记录一致。已有见证的终局和 `SETTLEMENT_MISMATCH` 直接读取日志。两个端点观察一致仍需另验实际故障域独立性。
 
 查看 `items[].receipt` 获取交易状态和结算信息。若该项带有 `error`，返回的是读取本页时的记录，可按签名单独重试。每次刷新消耗仿真配额，整页共享超时预算。并发写入时保留先写入的新记录，迟到的响应无法覆盖它。重复观察到相同结果时不追加日志，`updatedAtMs` 表示上次状态或证据变更时间。
 

@@ -2,6 +2,8 @@
 mod execution_bank;
 #[path = "transaction_lifecycle/tracked.rs"]
 mod tracked;
+#[path = "transaction_lifecycle/witness.rs"]
+mod witness;
 use axum::{
     body::{to_bytes, Body},
     http::{Request, StatusCode},

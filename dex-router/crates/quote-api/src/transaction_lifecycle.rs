@@ -158,7 +158,10 @@ pub(super) async fn genesis(
     preparation: &Value,
     expected: &str,
 ) -> Result<()> {
-    if rpc(api, chain, preparation, "getGenesisHash", json!([]))
+    genesis_at(api, rpc_endpoint(api, chain, Some(preparation))?, expected).await
+}
+async fn genesis_at(api: &Api, url: &str, expected: &str) -> Result<()> {
+    if rpc_at(api, url, "getGenesisHash", json!([]))
         .await?
         .as_str()
         != Some(expected)
@@ -487,6 +490,7 @@ pub(crate) async fn submit(
         evidence_hash: request.evidence_hash,
         fee_preflight: Some(preflight.witness),
         failure_fee: None,
+        witness: None,
         state: TransactionState::Submitting,
         created_at_ms: now,
         updated_at_ms: now,
@@ -881,36 +885,134 @@ pub(crate) async fn receipt(
     Ok(Json(current.public()))
 }
 
-async fn transaction_metadata(api: &Api, record: &Receipt, status: &str) -> Result<Value> {
-    rpc(
+async fn transaction_metadata(
+    api: &Api,
+    url: &str,
+    record: &Receipt,
+    status: &str,
+) -> Result<Value> {
+    rpc_at(
         api,
-        &record.context.chain_key,
-        &record.preparation,
+        url,
         "getTransaction",
         json!([record.signature, {"encoding":"base64","commitment":status,"maxSupportedTransactionVersion":0}]),
     ).await
 }
 
+fn can_witness(record: &Receipt) -> bool {
+    matches!(
+        record.state,
+        TransactionState::Finalized | TransactionState::Failed
+    )
+}
+
+fn needs_pair(api: &Api, record: &Receipt) -> bool {
+    // Removing the fallback after a multi-source preparation must not silently
+    // turn a two-node observation into a single-node finalization.
+    record.preparation["rpcSourceSelection"]["configuredSources"]
+        .as_u64()
+        .is_some_and(|n| n > 1)
+        || api
+            .config
+            .config
+            .chains
+            .iter()
+            .any(|chain| chain.key == record.context.chain_key && chain.rpc_urls.len() > 1)
+}
+
+fn should_refresh(api: &Api, record: &Receipt) -> bool {
+    record.state.refreshable()
+        || (can_witness(record) && record.witness.is_none() && needs_pair(api, record))
+}
+
 // Both single and paginated reconciliation operate on a snapshot, never
 // holding the journal lock while waiting for the node.
 async fn refresh(api: &Api, prior: &Receipt) -> Result<Receipt> {
-    if !prior.state.refreshable() {
+    if !should_refresh(api, prior) {
         return Ok(prior.clone());
     }
+    let primary = rpc_endpoint(api, &prior.context.chain_key, Some(&prior.preparation))?;
+    let paired = needs_pair(api, prior);
+    let mode = if paired {
+        Observer::Primary
+    } else {
+        Observer::Single
+    };
+    let (mut record, meta) = observe(api, primary, prior, mode).await?;
+    // A single inconsistent response must not permanently seal the journal
+    // when the chain is configured for paired observation.
+    if paired && record.state == TransactionState::SettlementMismatch {
+        return Err(err("RECEIPT_WITNESS_MISMATCH"));
+    }
+    if can_witness(prior) {
+        let mut original = prior.clone();
+        original.updated_at_ms = record.updated_at_ms;
+        if original != record {
+            return Err(err("RECEIPT_WITNESS_MISMATCH"));
+        }
+    }
+    if paired && can_witness(&record) {
+        let witness =
+            api.config
+                .config
+                .chains
+                .iter()
+                .find(|chain| chain.key == record.context.chain_key)
+                .and_then(|chain| {
+                    chain.rpc_urls.iter().find(|url| {
+                        xone_config::validate_solana_receipt_witness(primary, url).is_ok()
+                    })
+                })
+                .ok_or_else(|| err("RECEIPT_WITNESS_NOT_DISTINCT"))?;
+        let (mut other, other_meta) = observe(api, witness, prior, Observer::Witness)
+            .await
+            .map_err(|error| match error.0.as_str() {
+                "TRANSACTION_RPC_UNAVAILABLE" | "RECEIPT_WITNESS_UNAVAILABLE" => {
+                    err("RECEIPT_WITNESS_UNAVAILABLE")
+                }
+                _ => err("RECEIPT_WITNESS_MISMATCH"),
+            })?;
+        if other.state == TransactionState::ReceiptPending {
+            return Err(err("RECEIPT_WITNESS_UNAVAILABLE"));
+        }
+        // Each node must independently pass transaction verification, settlement
+        // or rollback accounting. Also compare metadata outside the quote amounts.
+        other.updated_at_ms = record.updated_at_ms;
+        if record != other || meta.is_none() || meta != other_meta {
+            return Err(err("RECEIPT_WITNESS_MISMATCH"));
+        }
+        record.witness = Some(record.witness_for(
+            &xone_execution_preparation::solana_rpc_fingerprint(primary),
+            &xone_execution_preparation::solana_rpc_fingerprint(witness),
+        )?);
+    }
+    journal(api)?
+        .lock()
+        .map_err(|_| err("RECEIPT_LOCK"))?
+        .update_solana_if_current(prior, record)
+}
+
+#[derive(PartialEq)]
+enum Observer {
+    Single,
+    Primary,
+    Witness,
+}
+
+async fn observe(
+    api: &Api,
+    url: &str,
+    prior: &Receipt,
+    mode: Observer,
+) -> Result<(Receipt, Option<Value>)> {
     let mut record = prior.clone();
+    let mut metadata = None;
     let signature = &prior.signature;
-    genesis(
-        api,
-        &record.context.chain_key,
-        &record.preparation,
-        &record.genesis_hash,
-    )
-    .await?;
+    genesis_at(api, url, &record.genesis_hash).await?;
     let minimum_slot = receipt_minimum_slot(&record)?;
-    let response = rpc(
+    let response = rpc_at(
         api,
-        &record.context.chain_key,
-        &record.preparation,
+        url,
         "getSignatureStatuses",
         json!([[signature],{"searchTransactionHistory":true}]),
     )
@@ -924,16 +1026,30 @@ async fn refresh(api: &Api, prior: &Receipt) -> Result<Receipt> {
         .filter(|v| v.len() == 1)
         .ok_or_else(|| err("TRANSACTION_RPC_INVALID"))?;
     let value = &values[0];
+    if mode == Observer::Witness
+        && (value.is_null()
+            || matches!(
+                value["confirmationStatus"].as_str(),
+                Some("processed" | "confirmed")
+            ))
+    {
+        return Err(err("RECEIPT_WITNESS_UNAVAILABLE"));
+    }
+    if mode != Observer::Single
+        && value["confirmationStatus"] == "finalized"
+        && !value["confirmations"].is_null()
+    {
+        return Err(err("RECEIPT_WITNESS_MISMATCH"));
+    }
     record.updated_at_ms = now_ms();
     record.settlement = None;
     record.failure_fee = None;
     record.confirmation_status = None;
     record.slot = None;
     if value.is_null() {
-        let height = rpc(
+        let height = rpc_at(
             api,
-            &record.context.chain_key,
-            &record.preparation,
+            url,
             "getBlockHeight",
             json!([{"commitment":"confirmed","minContextSlot":minimum_slot}]),
         )
@@ -971,7 +1087,7 @@ async fn refresh(api: &Api, prior: &Receipt) -> Result<Receipt> {
             record.error =
                 Some(json!({"code":"ONCHAIN_TRANSACTION_FAILED","detail":onchain_error}));
             if status != "processed" {
-                let tx = transaction_metadata(api, prior, status).await?;
+                let mut tx = transaction_metadata(api, url, prior, status).await?;
                 if tx.is_null() {
                     record.error.as_mut().unwrap()["feeVerificationError"] =
                         "RECEIPT_META_MISSING".into();
@@ -981,6 +1097,7 @@ async fn refresh(api: &Api, prior: &Receipt) -> Result<Receipt> {
                             record.failure_fee = Some(fee);
                             if status == "finalized" {
                                 record.state = TransactionState::Failed;
+                                metadata = Some(tx["meta"].take());
                             }
                         }
                         Err(error) => {
@@ -995,7 +1112,7 @@ async fn refresh(api: &Api, prior: &Receipt) -> Result<Receipt> {
         } else if status == "processed" {
             record.state = TransactionState::Processed;
         } else {
-            let tx = transaction_metadata(api, prior, status).await?;
+            let mut tx = transaction_metadata(api, url, prior, status).await?;
             if tx.is_null() {
                 record.state = TransactionState::ReceiptPending;
                 record.error = Some(json!({"code":"RECEIPT_META_MISSING"}));
@@ -1004,6 +1121,7 @@ async fn refresh(api: &Api, prior: &Receipt) -> Result<Receipt> {
                     Ok(value) => {
                         record.settlement = Some(value);
                         record.state = if status == "finalized" {
+                            metadata = Some(tx["meta"].take());
                             TransactionState::Finalized
                         } else {
                             TransactionState::Confirmed
@@ -1021,10 +1139,7 @@ async fn refresh(api: &Api, prior: &Receipt) -> Result<Receipt> {
             }
         }
     }
-    journal(api)?
-        .lock()
-        .map_err(|_| err("RECEIPT_LOCK"))?
-        .update_solana_if_current(prior, record)
+    Ok((record, metadata))
 }
 
 #[cfg(test)]

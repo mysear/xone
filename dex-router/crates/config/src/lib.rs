@@ -1038,6 +1038,10 @@ pub fn validate_pancake_receipt_witness(primary: &str, witness: &str) -> Result<
     validate_receipt_witness(primary, witness, "PANCAKE_RECEIPT_WITNESS_CONFIG")
 }
 
+pub fn validate_solana_receipt_witness(primary: &str, witness: &str) -> Result<()> {
+    validate_receipt_witness(primary, witness, "RECEIPT_WITNESS_NOT_DISTINCT")
+}
+
 fn validate_receipt_witness(primary: &str, witness: &str, code: &'static str) -> Result<()> {
     let invalid = || err(code);
     let parse = |endpoint: &str| {

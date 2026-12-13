@@ -61,6 +61,21 @@ python3.11 integration/tools/acceptance/bank_grid_test.py "$out/bank.json" \
 
 固定请求、快照和视图通过摘要绑定。ExactIn 从输入逐跳向后计算，ExactOut 从目标输出逐跳反推。报告保存参考程序和调用输入、结果的摘要，核对 12 个单池格与 4 条双跳路径的各段金额和模拟金库增减。检查 `matched_cells` 为 12，按 `single_pool_cells` 查看每个池、方向、模式的金额和差值。`mixed_route_indices` 单列双跳路径，不用其中的单跳补格。覆盖 Raydium CPMM、Raydium CLMM 和 Orca Whirlpools。仅验证本地原生数学，未执行 SBF、CPI 或代币程序，不计入主网 64 格。
 
+### Solana 双源签名结算回放
+
+使用本地 `dex-router/test/contracts` 下的 Raydium CPMM、CLMM 和 Orca 执行 Bank、`sbf-runtime` 清单及其绑定的 Python 运行时。从仓库根目录运行以下命令。
+
+```sh
+export XONE_SOLANA_PYTHON_PATH="$PWD/integration/artifacts/local/r01-solana-rebuild/python"
+export PYTHONDONTWRITEBYTECODE=1
+(cd dex-router && cargo test --locked --offline -p xone-quote-api \
+  --test solana_paired_execution --test transaction_lifecycle -- --test-threads=1)
+(cd frontend && node --test test/receipt-history.test.js test/failed-fee-view.test.js \
+  && node test/receipt-history-browser.mjs)
+```
+
+浏览器复验需要 Chrome 和 Playwright，可用 `PLAYWRIGHT_MODULE` 指向本地模块。三协议各覆盖双向 ExactIn 和 ExactOut。每格使用测试钱包签名，向本地 Router 提交两次，检查主端点只收到一次发送。见证端在另一份账本上用相同的原程序与签名交易执行，RPC 只响应读取请求。核对成交、费用、付款人余额和两端指纹，重启后再查同一回执。另用受控故障验证回滚、同源拒绝、分歧恢复和旧终局补证。两端均使用本地 LiteSVM，不涉及公链发送或故障域认证。
+
 ### Solana 分槽归档与原 SBF 金额对照
 
 先按[固定快照说明](test/source/deployment-catalog/solana-rebuild/README.md)恢复 2026-11-28 的两个归档，设置其中的 `catalog` 和 `bank_directory`。在仓库根目录使用已安装 solders 0.29.0 的 Python 3.11。以下命令将三个池的原始账户和 Clock 交给本地只读 RPC，由常规解析和报价进程生成样本。保留输出目录中的二进制文件以便复核。

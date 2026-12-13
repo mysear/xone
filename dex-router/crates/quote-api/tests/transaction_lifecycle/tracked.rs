@@ -93,7 +93,7 @@ async fn invalid_requests(api: &Api) {
     .await;
 }
 
-async fn submit(api: &Api, bank: &Bank, buy: &str) -> Value {
+pub(super) async fn submit(api: &Api, bank: &Bank, buy: &str) -> Value {
     let mut quote = bank.request();
     quote["buyAmount"] = buy.into();
     let (s, q) = call(api, "/v1/quote-exact-out", quote).await;

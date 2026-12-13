@@ -2689,6 +2689,16 @@ Base 高度 63,180,533 的 WETH/USDC Slipstream 新增[单池执行器](dex-rout
 
 [本地签名专项](integration/artifacts/local/execution-round108.Of2i35/f108singleSign.log)使用新归档及原代币运行码完成 4 次成交与 4 次授权不足回滚，浏览器登记、双源回执和重启恢复通过。
 
+### 真实兑换第一百零九轮（2026-12-14）
+
+[Solana 单笔与批量回执](dex-router/README.md#重启后找回-solana-交易)支持双源核账。多源准备固定原 RPC 指纹，删掉备用源不能降级。两端独立核验创世哈希、签名原文、终局槽位、执行元数据、实际收付或失败费用和回滚结果。缺失或分歧保留原日志。旧单源终局可追加见证，重启复算摘要，迟到的刷新不能覆盖结果。前端标明来源数量，阻止同签名下替换交易身份和收款人。
+
+[首批三协议签名结算](integration/README.md#solana-双源签名结算回放)覆盖 Raydium CPMM、CLMM、Orca 双向 ExactIn 与 ExactOut。[12 格结果](integration/artifacts/local/execution-round109.Xyiiok/i109paired.log)均与相应 Bank 的原子收付一致，每笔执行费 5,000 lamports。每格经报价、准备与独立模拟后由测试钱包签名，重复提交只发送一次。见证端用另一进程和账本执行同一签名交易，RPC 仅读。重启恢复无需再次查询。两份账本使用同一快照和 LiteSVM，未向公链广播，实际故障域及主网最终性仍待现场验证。
+
+[前端单测](integration/artifacts/local/execution-round109.Xyiiok/h109web.log)通过 167 项，按配置跳过 16 项。[历史回执浏览器](integration/artifacts/local/execution-round109.Xyiiok/h109history.log)完成 9 次历史查询、2 次单笔查询，未触发广播。[受控浏览器流程](integration/artifacts/local/execution-round109.Xyiiok/h109browser.log)通过 79 项检查。
+
+[回执、生命周期和配置单测](integration/artifacts/local/execution-round109.Xyiiok/f109unit.log)通过 40 项，[准备、独立模拟、失败费用及交易生命周期](integration/artifacts/local/execution-round109.Xyiiok/f109api.log)通过 29 项，另有上述 12 格专项 1 项通过。已复核本轮 Rust 改动行格式，配置及交易生命周期文件的旧格式差异保留。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

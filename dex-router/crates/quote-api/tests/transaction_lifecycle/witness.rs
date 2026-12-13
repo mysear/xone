@@ -1,0 +1,252 @@
+//! Two separate loopback RPCs report the same signed execution. Only the
+//! primary receives a send. Each node has its own mutable copy of the ledger.
+use super::{
+    call,
+    tracked::{page, submit},
+    Bank,
+};
+use serde_json::{json, Value};
+use xone_execution_preparation::solana_rpc_fingerprint;
+use xone_quote_api::Api;
+
+fn check_witness(receipt: &Value, primary: &str, secondary: &str) {
+    let proof = &receipt["witness"];
+    assert_eq!(proof["primaryFingerprint"], solana_rpc_fingerprint(primary));
+    assert_eq!(
+        proof["witnessFingerprint"],
+        solana_rpc_fingerprint(secondary)
+    );
+    assert_eq!(proof["slot"], receipt["slot"]);
+    assert_eq!(receipt["confirmationStatus"], "finalized");
+    let hash = proof["observationHash"].as_str().unwrap();
+    assert_eq!(hash.len(), 64);
+    assert!(hash.bytes().all(|b| b.is_ascii_hexdigit()));
+    let public = receipt.to_string();
+    assert!(!public.contains(primary) && !public.contains(secondary));
+}
+
+async fn rejected(api: &Api, path: &str, code: &str) {
+    let (status, response) = call(api, path, Value::Null).await;
+    assert!(!status.is_success());
+    assert_eq!(response["error"], code);
+}
+
+fn configured(
+    bank: &Bank,
+    urls: &[String],
+    journal: &std::path::Path,
+) -> (xone_config::ConfigSnapshot, xone_domain::Snapshot) {
+    let (base, snapshot) = bank.api_with_rpc_sources(
+        urls,
+        Some(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../test/contracts/sbf-runtime/token2022.json"
+        )),
+        None,
+    );
+    let mut config = (*base.config).clone();
+    drop(base);
+    config.config.simulation.timeout_ms = 10_000;
+    let c = &mut config.config.api;
+    c.transaction_submission_enabled = true;
+    c.transaction_submission_chains = vec![snapshot.reference.block.chain_key.clone()];
+    c.transaction_max_pending = 2;
+    c.transaction_receipt_journal = journal.to_str().unwrap().into();
+    (config, snapshot)
+}
+
+#[tokio::test]
+async fn removing_a_prepared_witness_cannot_downgrade_finality() {
+    let bank = Bank::token2022(1);
+    let witness = Bank::token2022(1);
+    let (url, task) = bank.serve().await;
+    let (other, witness_task) = witness.serve().await;
+    let directory = tempfile::tempdir().unwrap();
+    let journal = directory.path().join("receipts.ndjson");
+    let (mut config, snapshot) = configured(&bank, &[url.clone(), other.clone()], &journal);
+    let api = Api::new(config.clone()).unwrap();
+    api.replica.install_baseline(snapshot).unwrap();
+    let sent = submit(&api, &bank, "1000").await;
+    drop(api);
+    let path = format!("/v1/transactions/{}", sent["signature"].as_str().unwrap());
+    config.config.chains[1].rpc_urls.pop();
+    let api = Api::new(config.clone()).unwrap();
+    rejected(&api, &path, "RECEIPT_WITNESS_NOT_DISTINCT").await;
+    assert_eq!(
+        page(&api, json!({})).await["items"],
+        json!([{"receipt":sent}])
+    );
+    drop(api);
+
+    // Restore in reverse order. The preparation pins the original primary.
+    *witness.transactions.lock().unwrap() = bank.transactions.lock().unwrap().clone();
+    config.config.chains[1].rpc_urls.insert(0, other.clone());
+    let api = Api::new(config).unwrap();
+    let (status, receipt) = call(&api, &path, Value::Null).await;
+    assert_eq!(status, 200);
+    assert_eq!(receipt["state"], "FINALIZED");
+    check_witness(&receipt, &url, &other);
+    task.abort();
+    witness_task.abort();
+}
+
+#[tokio::test]
+async fn distinct_witness_required_for_finality_failure_and_legacy_reconciliation() {
+    let bank = Bank::token2022(1);
+    let witness = Bank::token2022(1);
+    let (url, task) = bank.serve().await;
+    let (other, witness_task) = witness.serve().await;
+    let directory = tempfile::tempdir().unwrap();
+    let journal = directory.path().join("receipts.ndjson");
+    let (mut config, snapshot) = configured(&bank, std::slice::from_ref(&url), &journal);
+    let api = Api::new(config.clone()).unwrap();
+    api.replica.install_baseline(snapshot).unwrap();
+    let sent = submit(&api, &bank, "1000").await;
+    *bank.mode.lock().unwrap() = "send_fail".into();
+    let failed = submit(&api, &bank, "999").await;
+    *bank.mode.lock().unwrap() = "ready".into();
+    drop(api);
+    let path = |r: &Value| format!("/v1/transactions/{}", r["signature"].as_str().unwrap());
+    let success_path = path(&sent);
+    let failure_path = path(&failed);
+    let legacy_path = directory.path().join("legacy.ndjson");
+    std::fs::copy(&journal, &legacy_path).unwrap();
+    let mut legacy = config.clone();
+    legacy.config.api.transaction_receipt_journal = legacy_path.to_str().unwrap().into();
+    let api = Api::new(legacy.clone()).unwrap();
+    let old = page(&api, json!({"refresh":true})).await;
+    assert_eq!(old["items"].as_array().unwrap().len(), 2);
+    for item in old["items"].as_array().unwrap() {
+        assert!(matches!(
+            item["receipt"]["state"].as_str(),
+            Some("FINALIZED" | "FAILED")
+        ));
+        assert!(item["receipt"]["witness"].is_null());
+    }
+    drop(api);
+
+    // A second path on the very same RPC is not a second observer.
+    let initial = std::fs::read(&journal).unwrap();
+    let mut alias = config.clone();
+    alias.config.chains[1].rpc_urls.push(format!("{url}/alias"));
+    let api = Api::new(alias).unwrap();
+    rejected(&api, &success_path, "RECEIPT_WITNESS_NOT_DISTINCT").await;
+    drop(api);
+    config.config.chains[1].rpc_urls.push(other.clone());
+    let api = Api::new(config.clone()).unwrap();
+    let unavailable = "RECEIPT_WITNESS_UNAVAILABLE";
+    let mismatch = "RECEIPT_WITNESS_MISMATCH";
+    rejected(&api, &success_path, unavailable).await;
+    *witness.transactions.lock().unwrap() = bank.transactions.lock().unwrap().clone();
+    // Both executions still settle the expected token amounts. Metadata
+    // outside the settlement summary must independently agree as well.
+    let signature = sent["signature"].as_str().unwrap();
+    witness
+        .transactions
+        .lock()
+        .unwrap()
+        .get_mut(signature)
+        .unwrap()["meta"]["logMessages"] = json!(["different program log"]);
+    rejected(&api, &success_path, mismatch).await;
+    *witness.transactions.lock().unwrap() = bank.transactions.lock().unwrap().clone();
+    for (mode, code) in [
+        ("wrong_chain", mismatch),
+        ("submit_confirmed", unavailable),
+        ("receipt_missing", unavailable),
+        ("failure_slot", mismatch),
+        ("failure_wire", mismatch),
+        ("receipt_mismatch", mismatch),
+    ] {
+        *witness.mode.lock().unwrap() = mode.into();
+        rejected(&api, &success_path, code).await;
+    }
+    for mode in [
+        "failure_fee",
+        "failure_other_native",
+        "failure_token_amount",
+    ] {
+        *witness.mode.lock().unwrap() = mode.into();
+        rejected(&api, &failure_path, mismatch).await;
+    }
+    assert!(std::fs::read(&journal).unwrap() == initial);
+    // Isolate one conflicting failure while the matching fill finalizes.
+    *witness.mode.lock().unwrap() = "failure_meta_success".into();
+    let mixed = page(&api, json!({"refresh":true})).await;
+    let items = mixed["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    let conflict = items
+        .iter()
+        .find(|i| i["receipt"]["signature"] == failed["signature"])
+        .unwrap();
+    assert_eq!(conflict["error"], mismatch);
+    assert_eq!(conflict["receipt"], failed);
+    let success = &items
+        .iter()
+        .find(|i| i["receipt"]["signature"] == sent["signature"])
+        .unwrap()["receipt"];
+    assert_eq!(success["state"], "FINALIZED");
+    assert_eq!(success["settlement"]["actualOutput"], "1000");
+    check_witness(success, &url, &other);
+    *witness.mode.lock().unwrap() = "ready".into();
+    let (status, failure) = call(&api, &failure_path, Value::Null).await;
+    assert_eq!(status, 200);
+    assert_eq!(failure["state"], "FAILED");
+    assert_eq!(failure["failureFee"]["networkFeeNative"], "5000");
+    assert_eq!(failure["failureFee"]["observedTokenRollbackMatched"], true);
+    assert_eq!(failure["failureFee"]["observedNativeRollbackMatched"], true);
+    check_witness(&failure, &url, &other);
+    drop(api);
+
+    legacy.config.chains[1].rpc_urls.push(other.clone());
+    let api = Api::new(legacy.clone()).unwrap();
+    *witness.mode.lock().unwrap() = "wrong_chain".into();
+    rejected(&api, &success_path, mismatch).await;
+    assert_eq!(page(&api, json!({"activeOnly":false})).await, old);
+    *witness.mode.lock().unwrap() = "ready".into();
+    let upgraded = page(&api, json!({"activeOnly":false,"refresh":true})).await;
+    assert_eq!(upgraded["items"].as_array().unwrap().len(), 2);
+    for item in upgraded["items"].as_array().unwrap() {
+        let receipt = &item["receipt"];
+        let expected = if receipt["state"] == "FAILED" {
+            &failure
+        } else {
+            success
+        };
+        assert_eq!(receipt["signature"], expected["signature"]);
+        assert_eq!(receipt["witness"], expected["witness"]);
+    }
+    drop(api);
+    let calls = || {
+        (
+            bank.calls.lock().unwrap().len(),
+            witness.calls.lock().unwrap().len(),
+        )
+    };
+    let before = calls();
+    for restart in [config, legacy] {
+        let api = Api::new(restart).unwrap();
+        for expected in [success, &failure] {
+            let (status, restored) = call(&api, &path(expected), Value::Null).await;
+            assert_eq!(status, 200);
+            assert_eq!(restored["witness"], expected["witness"]);
+            assert_eq!(restored["state"], expected["state"]);
+        }
+        assert_eq!(page(&api, json!({})).await["items"], json!([]));
+    }
+    assert_eq!(before, calls());
+    assert_eq!(
+        bank.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|m| *m == "sendTransaction")
+            .count(),
+        2
+    );
+    assert!(witness.calls.lock().unwrap().iter().all(|m| matches!(
+        m.as_str(),
+        "getGenesisHash" | "getSignatureStatuses" | "getTransaction"
+    )));
+    task.abort();
+    witness_task.abort();
+}

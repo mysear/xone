@@ -1,5 +1,5 @@
 import {createWalletRegistry,connectWallet,signPreparedTransaction} from './wallet.js';
-import {pancakeTrackedPageMatches, pancakeReceiptRequest, pancakeReceiptText, pancakeRegistration, pancakeRegisteredPoolsMatch, evmRegistrationRecord, observationMatches, evmRegistrationFees, evmRegistrationRequest, evmRegistrationPreview, evmRegistrationRequestSigned, evmRegistrationResult, evmTrackedPageMatches, evmReceiptText, evmReceiptStates, receiptStates as states, trackedPageMatches, trackedReceiptMatches, executionBindingMatches, executionBindingRows, headPolicy, encodeQuoteRequest, parseQuoteResponse, quoteFreshnessMatches, quoteFreshnessRows, quoteRequest, quoteStateMessage, quoteBudgetText, retryAfterSeconds, quoteVerificationMatches, quoteFeesMatch, quoteFeeRows, sharedSingleRouteRows, orderedSingleRouteRows, solanaSingleRouteRows, quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, v3BuildAvailable, v3BuildMatches, tridentBuildAvailable, tridentBuildMatches, singleBuildAvailable, singleBuildMatches, encodeTransactionTemplate, estimateCandidatePools, poolQuoteModes, poolCombinationText, poolSnapshotPath, poolSnapshotMatches, snapshotView, snapshotHistoryGaps, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, solanaPreparationMatches, solanaPriorityText, solanaAtomicPreparationAvailable, solanaAtomicPreparationMatches, solanaAtomicSimulationAvailable, preparedReviewMatches, preparedSignatureRequest, preparedSignatureMatches, directV2PreparationPool, directV2PreparationMatches, evmPreparationPools, evmPreparationMatches, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, router02FailureText, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=base-slipstream';
+import {pancakeTrackedPageMatches, pancakeReceiptRequest, pancakeReceiptText, pancakeRegistration, pancakeRegisteredPoolsMatch, evmRegistrationRecord, observationMatches, evmRegistrationFees, evmRegistrationRequest, evmRegistrationPreview, evmRegistrationRequestSigned, evmRegistrationResult, evmTrackedPageMatches, evmReceiptText, evmReceiptStates, receiptStates as states, trackedPageMatches, receiptUpdateMatches, solanaReceiptSource, executionBindingMatches, executionBindingRows, headPolicy, encodeQuoteRequest, parseQuoteResponse, quoteFreshnessMatches, quoteFreshnessRows, quoteRequest, quoteStateMessage, quoteBudgetText, retryAfterSeconds, quoteVerificationMatches, quoteFeesMatch, quoteFeeRows, sharedSingleRouteRows, orderedSingleRouteRows, solanaSingleRouteRows, quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, v3BuildAvailable, v3BuildMatches, tridentBuildAvailable, tridentBuildMatches, singleBuildAvailable, singleBuildMatches, encodeTransactionTemplate, estimateCandidatePools, poolQuoteModes, poolCombinationText, poolSnapshotPath, poolSnapshotMatches, snapshotView, snapshotHistoryGaps, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, solanaPreparationMatches, solanaPriorityText, solanaAtomicPreparationAvailable, solanaAtomicPreparationMatches, solanaAtomicSimulationAvailable, preparedReviewMatches, preparedSignatureRequest, preparedSignatureMatches, directV2PreparationPool, directV2PreparationMatches, evmPreparationPools, evmPreparationMatches, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, router02FailureText, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=solana-receipt-witness';
 const $ = id => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 const state = {metadata:{chains:[]}, optionsSeq:0, quoteSeq:0, prepareSeq:0, estimating:false, estimate:null, quote:null, preparation:null, transactionTemplate:null, independent:null, independentAbort:null, timer:null, debounce:null, optionsAbort:null, quoteAbort:null, prepareAbort:null};
@@ -2171,7 +2171,7 @@ $('walletSign').addEventListener('click',async()=>{
     if(!isCurrent())return;
     if(Date.now()>=q.validity.expiresAtMs)throw new Error('签名校验返回时报价已过期，请重新计算');
     if(verified.preparationHash!==p.preparationHash||verified.evidenceHash!==signed.evidenceHash||verified.signed!==true||verified.submitted!==false)throw new Error('签名校验结果与当前交易不一致');
-    walletState.signed={...signed,signature:verified.signature};$('walletStatus').textContent=`签名和消息字节校验通过，尚未广播 · ${verified.signature}`;refreshWalletActions();
+    walletState.signed={...signed,signature:verified.signature,transactionSha256:verified.transactionSha256};$('walletStatus').textContent=`签名和消息字节校验通过，尚未广播 · ${verified.signature}`;refreshWalletActions();
   }catch(e){if(isCurrent()){resetWalletSigning();$('walletStatus').textContent=`签名未完成：${e.message}`;}}
   finally{walletState.signing=false;refreshWalletActions();}
 });
@@ -2184,7 +2184,7 @@ function showReceipt(receipt){
   const settlement=!receipt.failureFee&&['CONFIRMED','FINALIZED'].includes(receipt.state)?receipt.settlement:null;
   $('transactionReceipt').textContent=`${states[receipt.state]||receipt.state} · ${receipt.chainKey}${receipt.sellToken&&receipt.buyToken?' · 交易 '+receipt.sellToken+' → '+receipt.buyToken:''}${receipt.quoteId?' · 回执报价 '+receipt.quoteId:''} · 收款 ${receipt.recipient} · 签名 ${receipt.signature}${settlement?.verified?' · 实际输入 '+settlement.actualInput+' / 到账 '+settlement.actualOutput+' · 费用 '+settlement.feeLamports+' lamports'+(settlement.actualPersistentRentLamports!==undefined?' · 实际账户租金 '+settlement.actualPersistentRentLamports+' lamports':'')+(settlement.payerLamportDelta!==undefined?' · 用户SOL净变动 '+settlement.payerLamportDelta+' lamports':''):''}${receipt.error?' · '+(receipt.error.code||JSON.stringify(receipt.error)):''}`;
   if(settlement?.verified&&!receipt.failureFee&&['CONFIRMED','FINALIZED'].includes(receipt.state))$('transactionReceipt').textContent+=nativeEconomicsText(settlement,receipt,true);
-  $('transactionReceipt').textContent+=failedFeeText(receipt);
+  $('transactionReceipt').textContent+=failedFeeText(receipt)+solanaReceiptSource(receipt);
   if(walletState.historical) $('transactionReceipt').prepend('历史回执 · ');
 }
 function clearReceiptContext(){
@@ -2213,13 +2213,13 @@ async function refreshReceipt(automatic=false){
   try{
     const next=await request(`/v1/transactions/${encodeURIComponent(receipt.signature)}`,{isCurrent:current,signal:single?.signal});
     if(!current()||base()!==address)return;
-    if(next?.signature!==receipt.signature || (walletState.historical &&
-        (!trackedReceiptMatches(next,receipt.chainKey) || next.quoteId!==receipt.quoteId)))
+    if(!receiptUpdateMatches(receipt,next))
       throw new Error('回执与所选交易不一致');
     showReceipt(next);
     if(single){
       const selected=$('historyItems').querySelector('[aria-pressed="true"]');
       if(selected){
+        journalView.rows.set(next.signature,next);
         selected.parentElement.replaceWith(historyRow({receipt:next},address,true));
         historyStatus('已更新所选回执');
       }
@@ -2227,7 +2227,12 @@ async function refreshReceipt(automatic=false){
     if(!walletState.historical && !['FINALIZED','FAILED','EXPIRED','SETTLEMENT_MISMATCH'].includes(next.state)){walletState.timer=setTimeout(()=>{if(current())refreshReceipt(true);},2000);}
   }catch(e){
     if(!current())return;
-    $('transactionReceipt').textContent=`回执查询未完成：${e.message} · 签名 ${receipt.signature}。可手动刷新；不会重复广播。`;
+    if(receipt.state){
+      showReceipt(receipt);
+      $('transactionReceipt').prepend(`回执查询未完成（${e.message}），保留上次结果 · `);
+    }else{
+      $('transactionReceipt').textContent=`回执查询未完成：${e.message} · 签名 ${receipt.signature}。可手动刷新；不会重复广播。`;
+    }
   }finally{
     clearTimeout(timeout);
     if(single && journalView.single===single){journalView.single=null;historyControls();}
@@ -2237,7 +2242,7 @@ $('receiptRefresh').addEventListener('click',()=>refreshReceipt());
 
 // The server journal belongs to the administrator, not the connected wallet.
 // Keep the current page in memory and leave the last submitted signature alone.
-const journalView={cursors:[],next:null,pending:null,single:null};
+const journalView={cursors:[],next:null,pending:null,single:null,rows:new Map()};
 function historyBusy(){return Boolean(journalView.pending || journalView.single || walletState.submitting);}
 function historyControls(){
   const busy=historyBusy();
@@ -2252,6 +2257,7 @@ function resetHistory(){
   journalView.pending?.abort();
   journalView.pending=null;
   journalView.cursors=[];
+  journalView.rows.clear();
   journalView.next=null;
   $('historyItems').replaceChildren();
   $('historyStatus').textContent='点击查询首页，读取当前 Router 的本地记录。';
@@ -2283,7 +2289,7 @@ function historyRow(item,address,refreshed){
     refreshed && !['FINALIZED','FAILED','SETTLEMENT_MISMATCH'].includes(receipt.state) ? '已复查' : '日志记录';
   if(error) li.dataset.failed=error;
   const stateLabel=document.createElement('strong');
-  stateLabel.textContent=states[receipt.state];
+  stateLabel.textContent=states[receipt.state]+solanaReceiptSource(receipt);
   info.append(stateLabel,` · ${source}`,
     document.createElement('br'),`更新于 ${date}`,
     document.createElement('br'),`交易 ${historyAddress(receipt.sellToken)} → ${historyAddress(receipt.buyToken)}`,
@@ -2296,6 +2302,10 @@ function historyRow(item,address,refreshed){
   button.setAttribute('aria-pressed',String(Boolean(isSelected(receipt))));
   button.addEventListener('click',()=>{
     if(historyBusy() || connectionRevision.key!==connectionKey() || !li.isConnected) return;
+    if(walletState.receipt?.signature===receipt.signature && !receiptUpdateMatches(walletState.receipt,receipt)){
+      historyStatus('回执与当前记录不一致，请重新查询');
+      return;
+    }
     ++walletState.receiptSeq;
     clearTimeout(walletState.timer);
     walletState.receiptBase=address;
@@ -2327,12 +2337,16 @@ async function loadHistory(cursors,refresh=false){
     });
     if(!current()) return;
     if(!trackedPageMatches(page,params)) throw new Error('回执列表与查询条件不一致');
-    const selected=page.items.find(item=>isSelected(item.receipt));
-    if(selected){
-      if(selected.receipt.quoteId!==walletState.receipt.quoteId) throw new Error('所选交易的报价不一致');
-      showHistorical(selected);
+    for(const {receipt} of page.items){
+      const prior=journalView.rows.get(receipt.signature);
+      if(prior && !receiptUpdateMatches(prior,receipt)) throw new Error('回执与上次记录不一致');
+      if(walletState.receipt?.signature===receipt.signature && !receiptUpdateMatches(walletState.receipt,receipt))
+        throw new Error('回执与当前记录不一致');
     }
+    const selected=page.items.find(item=>isSelected(item.receipt));
+    if(selected) showHistorical(selected);
     $('historyItems').replaceChildren(...page.items.map(item=>historyRow(item,address,refresh)));
+    journalView.rows=new Map(page.items.map(({receipt})=>[receipt.signature,receipt]));
     journalView.cursors=cursors;
     journalView.next=page.nextAfter;
     historyStatus(refresh?'复查完成':'本地快照');
@@ -2373,16 +2387,20 @@ $('walletSubmit').addEventListener('click',async()=>{
   $('receiptRefresh').disabled=true;
   $('transactionReceipt').textContent=`正在提交 · 签名 ${signed.signature}`;
   saveSession(`xone-last-transaction:${address}`,signed.signature);
+  const {caller,recipient,sellToken,buyToken}=q.executionBinding;
+  const intent={signature:signed.signature,chainKey:q.chainKey,quoteId:q.quoteId,caller,recipient,sellToken,buyToken,
+    transactionSha256:signed.transactionSha256,preparationHash:signed.preparationHash,evidenceHash:signed.evidenceHash};
   try{
     const receipt=await request(`/v1/quotes/${encodeURIComponent(q.quoteId)}/preparations/${encodeURIComponent(p.preparationHash)}/submit`,{method:'POST',body:JSON.stringify({signedTransaction:signed.signedTransaction,evidenceHash:signed.evidenceHash,confirm:true})});
     if(connection!==connectionRevision || base()!==address)return;
-    if(receipt?.signature!==signed.signature)throw new Error('回执签名不一致');
+    if(!receiptUpdateMatches(intent,receipt))
+      throw new Error('回执与提交交易不一致');
     resetWalletSigning();
     showReceipt(receipt);
     await refreshReceipt(true);
   }catch(e){
     if(connection===connectionRevision && base()===address){
-      walletState.receipt={signature:signed.signature};
+      walletState.receipt=intent;
       $('transactionReceipt').textContent=`发送结果待查询：${e.message} · 签名 ${signed.signature}，不会自动重复广播`;
       $('receiptRefresh').disabled=false;
       resetWalletSigning();

@@ -50,6 +50,9 @@ fn refresh_error(code: &str) -> &str {
         | "PREPARATION_RPC_SOURCE_INVALID"
         | "PREPARATION_RPC_NOT_CONFIGURED"
         | "RECEIPT_STALE_RPC"
+        | "RECEIPT_WITNESS_MISMATCH"
+        | "RECEIPT_WITNESS_UNAVAILABLE"
+        | "RECEIPT_WITNESS_NOT_DISTINCT"
         | "RECEIPT_META_MISSING"
         | "RECEIPT_JOURNAL_UNAVAILABLE"
         | "RECEIPT_JOURNAL_LIMIT" => code,
@@ -95,7 +98,7 @@ pub(crate) async fn page(
     };
     let next = rows.last().filter(|_| more).map(|row| &row.signature);
     let mut remaining = if req.refresh {
-        rows.iter().filter(|row| row.state.refreshable()).count()
+        rows.iter().filter(|row| should_refresh(&api, row)).count()
     } else {
         0
     };
@@ -112,7 +115,7 @@ pub(crate) async fn page(
     let mut items = Vec::with_capacity(rows.len());
     let mut charged = true;
     for row in &rows {
-        if !req.refresh || !row.state.refreshable() {
+        if !req.refresh || !should_refresh(&api, row) {
             items.push(json!({"receipt":row.public()}));
             continue;
         }
