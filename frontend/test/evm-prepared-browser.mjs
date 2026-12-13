@@ -289,22 +289,35 @@ async function checkRouterWallet(kind,q,p,e){
   assert.equal(preparationHash,p.preparationHash);
   assert.equal(vm.chainId,31337);
   assert.equal(vm.transactionHash,transactionHash);
-  for(const branch of [vm.success,vm.reverted]){
+  const branches=[vm.success,vm.reverted,vm.multiSuccess,vm.multiReverted];
+  assert.equal(new Set(branches.map(branch=>branch.blockHash)).size,branches.length);
+  for(const [i,branch] of branches.entries()){
+   const expired=i%2===1,multi=i>=2;
    assert.equal(branch.transactionHash,transactionHash);
+   assert.equal(branch.transactionIndex,multi?'1':'0');
+   assert.equal(branch.transactionCount,multi?3:1);
    assert.equal(branch.nonceBefore,String(BigInt(p.transaction.nonce)));
    assert.equal(branch.nonceAfter,String(BigInt(p.transaction.nonce)+1n));
    assert.equal(branch.duplicateBlocked,true);
    assert(BigInt(branch.feeWei)>0n && BigInt(branch.feeWei)<=BigInt(p.maxNetworkFee));
+   assert.equal(branch.feeWei,String(BigInt(branch.gasUsed)*BigInt(branch.effectiveGasPrice)));
    assert.equal(branch.unusedInput,String(BigInt(p.inputLimit)-BigInt(branch.spent)));
+   assert.equal(branch.expired,expired);
+   assert.equal(branch.status,expired?'REVERTED':'SUCCESS');
+   assert.equal(branch.spent,expired?'0':spent);
+   assert.equal(branch.received,expired?'0':received);
+   assert.deepEqual(branch.amounts,expired?[]:amounts);
+   if(multi){
+    assert.equal(branch.giftIn,7);
+    assert.equal(branch.giftOut,11);
+    assert.equal(branch.funding,'LOCAL_DONOR_BALANCE_SLOT_INJECTION');
+    assert.equal(branch.globalLogIndexSource,'eth_getLogs');
+    assert.equal(BigInt(branch.sellBefore)-BigInt(branch.sellAfter),BigInt(branch.spent)-7n);
+    assert.equal(BigInt(branch.buyAfter)-BigInt(branch.buyBefore),BigInt(branch.received)+11n);
+    for(const name of ['giftAmount0','giftAmount2','ignoreGifts','reorderedReceipts','targetRowFee'])
+     assert(branch.rejected.includes(name));
+   }
   }
-  assert.notEqual(vm.success.blockHash,vm.reverted.blockHash);
-  assert.equal(vm.success.status,'SUCCESS');
-  assert.equal(vm.success.spent,spent);
-  assert.equal(vm.success.received,received);
-  assert.deepEqual(vm.success.amounts,amounts);
-  assert.equal(vm.reverted.status,'REVERTED');
-  assert.equal(vm.reverted.spent,'0');
-  assert.equal(vm.reverted.received,'0');
   // Single-hop signing follows the low-gas recovery. Retain the actual
   // worker result for that preparation, not just the initial simulation.
   const evidenceFile=kind+'-settlement-worker.json';
@@ -312,6 +325,7 @@ async function checkRouterWallet(kind,q,p,e){
   diagnostics.push(evidenceFile);
   (report.localSettlements??={})[kind]={preparationHash,evidenceFile,...vm};
   report.checks.push(kind+'_browser_download_executed_in_isolated_success_and_revert_snapshots');
+  report.checks.push(kind+'_same_block_transfers_excluded_from_success_and_revert_amounts');
  }
 }
 async function simulateWithGas(kind,gas){

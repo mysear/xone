@@ -1,18 +1,26 @@
 import assert from 'node:assert/strict';
-import {reviewRouter02Receipt} from '../src/router02-receipt.js';
+import {reviewRouter02Block} from '../src/router02-receipt.js';
 
 const flip=s=>s.slice(0,-1)+(s.endsWith('0')?'1':'0');
 const increment=s=>'0x'+(BigInt(s)+1n).toString(16);
 
 // Use fresh copies so even the negative controls cannot alter the receipt
 // used for the independent balance checks in the settlement VM.
-export async function checkRouter02Receipt(p,q,hash,tx,receipt,block){
-  const result=await reviewRouter02Receipt(p,q,hash,tx,receipt,block);
+export async function checkRouter02Receipt(p,q,hash,tx,receipt,block,rows,before,after){
+  const result=await reviewRouter02Block(p,q,hash,tx,receipt,block,rows,before,after);
+  const index=Number(BigInt(receipt.transactionIndex));
+  assert.equal(result.transactionIndex,String(index));
+  assert.equal(result.transactionCount,rows.length);
   const rejected=[];
-  async function reject(name,change){
-    const copy=structuredClone({tx,receipt,block});
+  async function reject(name,change,independentRow=false){
+    const copy=structuredClone({tx,receipt,block,before,after});
+    copy.rows=structuredClone(rows);
+    // Keep both copies consistent when tampering with a target event so
+    // the event checks still run. Also test a divergent block response.
+    if(!independentRow)copy.rows[index]=copy.receipt;
     change(copy,copy.receipt.logs);
-    await assert.rejects(reviewRouter02Receipt(p,q,hash,copy.tx,copy.receipt,copy.block),name);
+    await assert.rejects(reviewRouter02Block(p,q,hash,copy.tx,copy.receipt,copy.block,
+      copy.rows,copy.before,copy.after),name);
     rejected.push(name);
   }
   await reject('wrongSigner',({tx})=>tx.from=flip(tx.from));
@@ -20,10 +28,42 @@ export async function checkRouter02Receipt(p,q,hash,tx,receipt,block){
   await reject('wrongCalldata',({tx})=>tx.input=flip(tx.input));
   await reject('wrongSignature',({tx})=>tx.r=flip(tx.r));
   await reject('wrongReceipt',({receipt:r})=>r.transactionHash=flip(hash));
-  await reject('wrongBlock',({block:b})=>b.transactions[0]=flip(hash));
+  await reject('wrongBlock',({block:b})=>b.transactions[index]=flip(hash));
   await reject('wrongFee',({receipt:r})=>r.effectiveGasPrice=increment(r.effectiveGasPrice));
   await reject('wrongCumulativeGas',({receipt:r})=>r.cumulativeGasUsed=increment(r.cumulativeGasUsed));
   await reject('wrongStatus',({receipt:r})=>r.status=r.status==='0x1'?'0x0':'0x1');
+  await reject('targetRowFee',({rows:r})=>r[index].effectiveGasPrice=increment(r[index].effectiveGasPrice),true);
+  await reject('blockGas',({block:b})=>b.gasUsed=increment(b.gasUsed));
+  for(const key of ['sell','buy','balance','nonce']){
+    await reject('after_'+key,({after:a})=>a[key]++);
+  }
+  if(rows.length>1){
+    assert.equal(rows.length,3);
+    assert.equal(index,1);
+    const {caller,recipient,sellToken,buyToken}=q.executionBinding;
+    const spent=BigInt(result.spent),received=BigInt(result.received);
+    for(const [i,token,owner,amount] of [[0,sellToken,caller,7n],[2,buyToken,recipient,11n]]){
+      const row=rows[i];
+      assert.equal(row.status,'0x1');
+      assert.equal(row.logs.length,1);
+      const [log]=row.logs;
+      assert.equal(log.address,token);
+      assert.equal(log.topics[0],'0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef');
+      assert.equal(log.topics[2],'0x'+owner.slice(2).padStart(64,'0'));
+      assert.equal(BigInt(log.data),amount);
+      await reject('giftAmount'+i,({rows:r})=>r[i].logs[0].data=flip(log.data));
+      await reject('giftRecipient'+i,({rows:r})=>r[i].logs[0].topics[2]=flip(log.topics[2]));
+      await reject('giftRemoved'+i,({rows:r})=>r[i].logs[0].removed=true);
+      await reject('giftLogIndex'+i,({rows:r})=>r[i].logs[0].logIndex=increment(log.logIndex));
+      await reject('giftGas'+i,({rows:r})=>r[i].gasUsed=increment(row.gasUsed));
+    }
+    assert.equal(before.sell+7n-after.sell,spent);
+    assert.equal(after.buy-before.buy-11n,received);
+    await reject('ignoreGifts',({after:a})=>{a.sell-=7n;a.buy-=11n;});
+    await reject('missingReceipt',({rows:r})=>r.pop());
+    await reject('reorderedReceipts',({rows:r})=>r.reverse());
+    await reject('duplicateReceipt',({rows:r})=>r[2]=r[0]);
+  }
   if(result.status==='SUCCESS'){
     await reject('expired',({block:b})=>b.timestamp=increment(BigInt(q.validity.expiresAtMs)/1000n));
     await reject('removed',(_,logs)=>logs[0].removed=true);

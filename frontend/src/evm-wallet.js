@@ -621,7 +621,8 @@ async function readV3BlockReceipts(provider,block,check){
   return rows;
 }
 
-function checkV3BlockReceipts(block,rows,receipt,index){
+// Both Router02 and V3 use the same block-wide EVM receipt ordering rules.
+export function checkEvmBlockReceipts(block,rows,receipt,index){
   verify(Array.isArray(rows) && rows.length===block.transactions.length);
   let gas=0n,logIndex=0;
   for(const [i,row] of rows.entries()){
@@ -656,7 +657,8 @@ function checkV3BlockReceipts(block,rows,receipt,index){
 
 // Only the target's logs describe its swap. Other transfers in this block
 // affect the two historical balance reads, not the reported trade amounts.
-function checkV3TokenBalances(rows,binding,before,after,amounts){
+export function checkEvmBlockBalances(rows,binding,before,after,nonce,fee,amounts){
+  verify(before.nonce===nonce && after.nonce===before.nonce+1n && before.balance-after.balance===fee);
   const {sellToken,buyToken,caller,recipient}=binding;
   if(rows.length===1){
     verify(before.sell-after.sell===amounts.spent && after.buy-before.buy===amounts.received);
@@ -813,7 +815,7 @@ async function inspectV3Receipt(provider,template,quote,chain,hash,check,observe
   const multiple=mined.transactions.length>1;
   const rows=multiple?await readV3BlockReceipts(provider,mined,check):[receipt];
   check();
-  checkV3BlockReceipts(mined,rows,receipt,index);
+  checkEvmBlockReceipts(mined,rows,receipt,index);
   if(success) verify(rpcInteger(mined.timestamp)<=BigInt(Math.floor(template.expiresAtMs/1000)) &&
     (quote.validity.maxBlock==null || number<=BigInt(quote.validity.maxBlock)));
   const binding=quote.executionBinding;
@@ -821,8 +823,7 @@ async function inspectV3Receipt(provider,template,quote,chain,hash,check,observe
   const {spent,received}=amounts;
   check();
   const [before,after]=await Promise.all([parent,mined].map(b=>v3BlockBalances(provider,template,binding,b.hash)));
-  verify(before.nonce===BigInt(c.nonce) && after.nonce===before.nonce+1n && before.balance-after.balance===fee);
-  checkV3TokenBalances(rows,binding,before,after,amounts);
+  checkEvmBlockBalances(rows,binding,before,after,BigInt(c.nonce),fee,amounts);
   check();
   const [[network,genesis,reference],previous,canonical]=await Promise.all([anchors(),block(number-1n),block(number)]);
   verify(network===id && genesis.hash===origin.hash && genesis.number===origin.number &&

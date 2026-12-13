@@ -1,5 +1,6 @@
 import {keccak256} from './keccak.js';
 import {preparedSignatureRequest,v3ReceiptWire} from './model.js';
+import {checkEvmBlockReceipts,checkEvmBlockBalances} from './evm-wallet.js';
 
 const topic=text=>keccak256('0x'+Array.from(text,c=>c.charCodeAt(0).toString(16)).join(''));
 const transfer=topic('Transfer(address,address,uint256)');
@@ -112,4 +113,20 @@ export async function reviewRouter02Receipt(p,q,hash,tx,r,block){
   verify(exactOut?spent<=limit && received===BigInt(q.buyAmount):spent===limit && received>=minimum);
   return {status:'SUCCESS',spent:String(spent),received:String(received),unusedInput:String(limit-spent),
     feeWei,amounts:amounts.map(String)};
+}
+
+// The caller supplies the ordered receipts and snapshots at the parent and
+// mined block. Only the signed transaction contributes to the trade amounts.
+export async function reviewRouter02Block(p,q,hash,tx,receipt,block,rows,before,after){
+  const result=await reviewRouter02Receipt(p,q,hash,tx,receipt,block);
+  const index=Number(integer(receipt.transactionIndex));
+  checkEvmBlockReceipts(block,rows,receipt,index);
+  verify(rows.every((r,i)=>address(r.from) && (i===index || r.from!==p.transaction.from)));
+  for(const state of [before,after]){
+    verify(['sell','buy','balance','nonce'].every(k=>typeof state[k]==='bigint' &&
+      state[k]>=0n && state[k]<(1n<<(k==='nonce'?64n:256n))));
+  }
+  checkEvmBlockBalances(rows,q.executionBinding,before,after,integer(p.transaction.nonce),
+    BigInt(result.feeWei),{spent:BigInt(result.spent),received:BigInt(result.received)});
+  return {...result,transactionIndex:String(index),transactionCount:rows.length};
 }

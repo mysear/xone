@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {createRequire} from 'node:module';
 import {preparedSignatureRequest} from '../src/model.js';
+import {keccak256} from '../src/keccak.js';
 import {checkRouter02Receipt} from './router02-receipt.mjs';
 
 const require=createRequire(import.meta.url);
@@ -48,7 +49,62 @@ async function rebuild(rpc,accounts){
   }
 }
 
-async function branch(rpc,q,p,wire,hash,expired){
+const word=n=>BigInt(n).toString(16).padStart(64,'0');
+const giftIn=7,giftOut=11;
+// Local-only funding: both retained ERC20 runtimes use balanceOf at slot 1.
+// Only the two disposable donors get new token storage, before the parent.
+async function fundDonors(rpc,binding,accounts,token){
+  const donors=await rpc('eth_accounts');
+  assert.equal(donors.length,2);
+  assert.notEqual(donors[0],donors[1]);
+  for(const [i,to] of [binding.sellToken,binding.buyToken].entries()){
+    const donor=donors[i],amount=i===0?giftIn:giftOut;
+    assert(!accounts.some(a=>a.address===donor));
+    assert.equal(await token(to,donor),0n);
+    const slot=keccak256('0x'+word(donor)+word(1));
+    await rpc('evm_setAccountStorageAt',to,slot,'0x'+word(amount));
+    assert.equal(await token(to,donor),BigInt(amount));
+  }
+  return donors;
+}
+
+async function mineBatch(rpc,tx,binding,donors,submit){
+  const transfer=(from,to,recipient,amount,tip)=>rpc('eth_sendTransaction',{
+    from,to,gas:quantity(100000),type:'0x2',maxFeePerGas:tx.maxFeePerGas,
+    maxPriorityFeePerGas:quantity(tip),data:'0xa9059cbb'+word(recipient)+word(amount)
+  });
+  const tip=BigInt(tx.maxPriorityFeePerGas);
+  assert(tip>0n);
+  // A batch owns this VM until disconnect. Restarting the miner before
+  // reading the receipts can advance the head beyond the intended block.
+  await rpc('miner_stop');
+  const first=await transfer(donors[0],binding.sellToken,tx.from,giftIn,tip+1n);
+  const swap=await submit();
+  const last=await transfer(donors[1],binding.buyToken,binding.recipient,giftOut,tip-1n);
+  await rpc('evm_mine');
+  return [first,swap,last];
+}
+
+// Ganache may index individual receipts from zero. Match every log to
+// the full block before substituting the canonical block-wide index.
+async function blockReceipts(rpc,block){
+  const rows=await Promise.all(block.transactions.map(h=>rpc('eth_getTransactionReceipt',h)));
+  if(rows.length===1)return rows;
+  const logs=await rpc('eth_getLogs',{fromBlock:block.number,toBlock:block.number});
+  let cursor=0;
+  for(const row of rows){
+    for(const [i,log] of row.logs.entries()){
+      const index=quantity(cursor);
+      assert(log.logIndex===index || log.logIndex===quantity(i));
+      assert.deepEqual({...log,logIndex:index},logs[cursor++]);
+      log.logIndex=index;
+    }
+  }
+  assert.equal(cursor,logs.length);
+  return rows;
+}
+
+async function branch(rpc,q,p,wire,hash,expired,accounts){
   const {from,nonce}=p.transaction;
   const {sellToken,buyToken,recipient}=q.executionBinding;
   const deadline=Math.floor(q.validity.expiresAtMs/1000);
@@ -57,8 +113,11 @@ async function branch(rpc,q,p,wire,hash,expired){
   const token=async(to,owner)=>BigInt(await rpc('eth_call',{
     to,data:'0x70a08231'+owner.slice(2).padStart(64,'0')
   },'latest'));
-  const balances=async()=>Promise.all([token(sellToken,from),token(buyToken,recipient),
-    rpc('eth_getBalance',from,'latest'),rpc('eth_getTransactionCount',from,'latest')]);
+  const balances=async()=>{
+    const [sell,buy,native,count]=await Promise.all([token(sellToken,from),token(buyToken,recipient),
+      rpc('eth_getBalance',from,'latest'),rpc('eth_getTransactionCount',from,'latest')]);
+    return {sell,buy,balance:BigInt(native),nonce:BigInt(count)};
+  };
   let sends=0;
   async function submit(){
     const next=await rpc('eth_getTransactionCount',from,'pending');
@@ -68,37 +127,54 @@ async function branch(rpc,q,p,wire,hash,expired){
     return rpc('eth_sendRawTransaction',wire);
   }
   try{
+    const donors=accounts?await fundDonors(rpc,q.executionBinding,accounts,token):null;
     if(expired)await rpc('evm_mine',deadline+1);
     const parent=await header();
-    const [sell,buy,native,prior]=await balances();
-    assert.equal(BigInt(prior),BigInt(nonce));
-    assert.equal(await submit(),hash);
+    const before=await balances();
+    assert.equal(before.nonce,BigInt(nonce));
+    const hashes=donors?await mineBatch(rpc,p.transaction,q.executionBinding,donors,submit):[await submit()];
+    const index=donors?1:0;
+    assert.equal(hashes[index],hash);
     const block=await header();
     assert.equal(block.parentHash,parent.hash);
-    assert.deepEqual(block.transactions,[hash]);
+    assert.deepEqual(block.transactions,hashes);
     assert.equal(BigInt(block.timestamp)>BigInt(deadline),expired);
     const tx=await rpc('eth_getTransactionByHash',hash);
-    const receipt=await rpc('eth_getTransactionReceipt',hash);
+    const rows=await blockReceipts(rpc,block),receipt=rows[index];
+    if(donors){
+      for(const i of [0,2]){
+        assert.equal(rows[i].status,'0x1');
+        assert.equal(rows[i].logs.length,1);
+        assert.equal(rows[i].from,donors[i/2]);
+      }
+      assert.equal(await token(sellToken,donors[0]),0n);
+      assert.equal(await token(buyToken,donors[1]),0n);
+    }
     assert.equal(receipt.status,expired?'0x0':'0x1');
     await assert.rejects(submit(),/Already submitted or stale nonce/);
     assert.equal(sends,1);
-    const audit=await checkRouter02Receipt(p,q,hash,tx,receipt,block);
-    const [sellAfter,buyAfter,nativeAfter,next]=await balances();
-    const spent=sell-sellAfter,received=buyAfter-buy;
-    const fee=BigInt(native)-BigInt(nativeAfter);
+    const after=await balances();
+    const audit=await checkRouter02Receipt(p,q,hash,tx,receipt,block,rows,before,after);
+    const spent=before.sell+BigInt(donors?giftIn:0)-after.sell;
+    const received=after.buy-before.buy-BigInt(donors?giftOut:0);
+    const fee=before.balance-after.balance;
     assert.equal(spent,expired?0n:BigInt(q.consumedIn));
     assert.equal(received,expired?0n:BigInt(q.grossBuyAmount));
     assert.equal(fee,BigInt(receipt.gasUsed)*BigInt(receipt.effectiveGasPrice));
     assert(fee>0n && fee<=BigInt(p.maxNetworkFee));
-    assert.equal(BigInt(next),BigInt(prior)+1n);
-    assert.equal(await rpc('eth_getTransactionCount',from,'pending'),next);
+    assert.equal(after.nonce,before.nonce+1n);
+    assert.equal(await rpc('eth_getTransactionCount',from,'pending'),quantity(after.nonce));
     assert.equal(audit.status,expired?'REVERTED':'SUCCESS');
     assert.equal(audit.spent,String(spent));
     assert.equal(audit.received,String(received));
     assert.equal(audit.unusedInput,String(BigInt(p.inputLimit)-spent));
     assert.equal(audit.feeWei,String(fee));
-    return {...audit,transactionHash:hash,blockHash:block.hash,nonceBefore:String(BigInt(prior)),
-      nonceAfter:String(BigInt(next)),duplicateBlocked:true,gasUsed:String(BigInt(receipt.gasUsed)),
+    assert.equal(audit.transactionIndex,String(index));
+    assert.equal(audit.transactionCount,hashes.length);
+    return {...audit,transactionHash:hash,blockHash:block.hash,nonceBefore:String(before.nonce),
+      ...(donors?{giftIn,giftOut,globalLogIndexSource:'eth_getLogs',funding:'LOCAL_DONOR_BALANCE_SLOT_INJECTION',
+        sellBefore:String(before.sell),sellAfter:String(after.sell),buyBefore:String(before.buy),buyAfter:String(after.buy)}:{}),
+      nonceAfter:String(after.nonce),duplicateBlocked:true,gasUsed:String(BigInt(receipt.gasUsed)),
       effectiveGasPrice:String(BigInt(receipt.effectiveGasPrice)),expired};
   }finally{
     assert(await rpc('evm_revert',snap));
@@ -106,21 +182,15 @@ async function branch(rpc,q,p,wire,hash,expired){
   }
 }
 
-export async function settleRouter02(q,p,wire,transactionHash){
-  assert(q.chainKey==='evm:31337' && BigInt(p.transaction.chainId)===31337n);
-  await preparedSignatureRequest(p,transactionHash,wire);
-  const bank=await retainedState(q,p);
-  const vm=ganache.provider({logging:{quiet:true},wallet:{totalAccounts:0},
+async function isolated(bank,multi,run){
+  const vm=ganache.provider({logging:{quiet:true},wallet:{totalAccounts:multi?2:0},
     chain:{chainId:31337,networkId:31337,hardfork:'shanghai',time:new Date(bank.state_anchor.timestamp*1000)},
     miner:{timestampIncrement:0,instamine:'eager'}});
   const rpc=(method,...params)=>vm.request({method,params});
   try{
     assert.equal(await rpc('eth_chainId'),quantity(31337));
     await rebuild(rpc,bank.accounts);
-    const success=await branch(rpc,q,p,wire,transactionHash,false);
-    const reverted=await branch(rpc,q,p,wire,transactionHash,true);
-    assert.notEqual(success.blockHash,reverted.blockHash);
-    return {chainId:31337,transactionHash,success,reverted};
+    return await run(rpc);
   }catch(error){
     // A rejected RPC can contain the whole signed transaction.
     const frames=String(error?.stack).match(/router02-(?:settle-vm|receipt)\.mjs:\d+:\d+/g);
@@ -128,4 +198,20 @@ export async function settleRouter02(q,p,wire,transactionHash){
   }finally{
     await vm.disconnect();
   }
+}
+
+export async function settleRouter02(q,p,wire,transactionHash){
+  assert(q.chainKey==='evm:31337' && BigInt(p.transaction.chainId)===31337n);
+  await preparedSignatureRequest(p,transactionHash,wire);
+  const bank=await retainedState(q,p);
+  const {success,reverted}=await isolated(bank,false,async rpc=>({
+    success:await branch(rpc,q,p,wire,transactionHash,false),
+    reverted:await branch(rpc,q,p,wire,transactionHash,true)
+  }));
+  // A reverted batch may leave a pending hash in Ganache's transaction
+  // index. Fresh VMs keep duplicate protection strict across both batches.
+  const batch=expired=>isolated(bank,true,rpc=>branch(rpc,q,p,wire,transactionHash,expired,bank.accounts));
+  const multiSuccess=await batch(false),multiReverted=await batch(true);
+  assert.equal(new Set([success,reverted,multiSuccess,multiReverted].map(r=>r.blockHash)).size,4);
+  return {chainId:31337,transactionHash,success,reverted,multiSuccess,multiReverted};
 }
