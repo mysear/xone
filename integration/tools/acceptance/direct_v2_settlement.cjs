@@ -54,6 +54,11 @@ function checkSettlementNegatives(check, patch, budget) {
       change(group, {[key]: different(snapshot[key])});
     }
   }
+  // An unchanged approval and a spent-down approval are never interchangeable.
+  const spent = BigInt(before.payer) - BigInt(after.payer);
+  const opposite = before.allowance === after.allowance
+    ? String(BigInt(before.allowance) - spent) : before.allowance;
+  reject('wrongAllowanceDebit', {settlement: {...settlement, after: {...after, allowance: opposite}}});
   // Preserve the observed delta while replacing the authenticated funding.
   const max = (1n << 256n) - 1n;
   for (const key of ['payer', 'allowance']) {

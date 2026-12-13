@@ -86,6 +86,11 @@ fn rollup_reserve_enforces_budget_and_native_balance_independently() {
 #[test]
 fn rollup_commitment_binds_breakdown_oracle_and_fee_budget() {
     let (base, mut fees) = initial();
+    let policy = AllowancePolicy {
+        token: format!("0x{}", "12".repeat(20)),
+        code_sha256: "a".repeat(64),
+        mode: AllowanceMode::Decrement,
+    };
     let commitment = |fees: &FeeContext, pin: &str, estimate, upper, operator| {
         let v = apply_op_fees(
             base.clone(),
@@ -97,6 +102,7 @@ fn rollup_commitment_binds_breakdown_oracle_and_fee_budget() {
             amount(operator),
         )
         .unwrap();
+        let v = commit(v, &policy).unwrap();
         assert_eq!(v["op_fees"]["fee_context_hash"], hash(fees).unwrap());
         assert_eq!(v["max_network_fee"], "100150");
         v["preparation_hash"].as_str().unwrap().to_owned()
@@ -133,9 +139,8 @@ fn rollup_rejects_invalid_upper_bound_and_uint256_overflow() {
     assert_eq!(apply(amount(90), max.clone()), "AMOUNT_OVERFLOW");
 }
 
-#[test]
-fn only_rollup_chains_require_an_oracle_pin() {
-    let mut config = Config {
+fn config() -> Config {
+    Config {
         url: "http://127.0.0.1:8545".into(),
         genesis_hash: format!("0x{}", "a".repeat(64)),
         executor: Executor {
@@ -144,10 +149,47 @@ fn only_rollup_chains_require_an_oracle_pin() {
             code_sha256: "b".repeat(64),
         },
         token_code_sha256: BTreeMap::new(),
+        max_allowance_code_sha256: BTreeMap::new(),
         pool_code_sha256: BTreeMap::new(),
         factory_code_sha256: "c".repeat(64),
         op_oracle_code_sha256: None,
-    };
+    }
+}
+
+#[test]
+fn allowance_mode_is_pinned_to_the_sold_token_and_bound_even_when_blocked() {
+    let mut cfg = config();
+    let sell = format!("0x{}", "12".repeat(20));
+    let buy = format!("0x{}", "34".repeat(20));
+    let pin = "a".repeat(64);
+    for token in [&sell, &buy] {
+        cfg.token_code_sha256.insert(token.clone(), pin.clone());
+    }
+    cfg.max_allowance_code_sha256
+        .insert(buy.clone(), pin.clone());
+    let default = cfg.allowance_policy(&sell).unwrap();
+    assert_eq!(default.mode, AllowanceMode::Decrement);
+    assert!(default.validate(&buy).is_err());
+    cfg.max_allowance_code_sha256.insert(sell.clone(), pin);
+    let explicit = cfg.allowance_policy(&sell).unwrap();
+    assert_eq!(explicit.mode, AllowanceMode::PreserveMax);
+    for ready in [true, false] {
+        let result = json!({"ready":ready, "preparation_hash":"previous"});
+        let a = commit(result.clone(), &default).unwrap();
+        let b = commit(result, &explicit).unwrap();
+        assert_eq!(a["allowance_policy"]["mode"], "DECREMENT");
+        assert_eq!(b["allowance_policy"]["mode"], "PRESERVE_MAX");
+        assert_ne!(a["preparation_hash"], b["preparation_hash"]);
+    }
+    cfg.token_code_sha256.insert(sell.clone(), "b".repeat(64));
+    assert_eq!(cfg.allowance_policy(&sell).unwrap_err().0, POLICY_ERROR);
+    cfg.token_code_sha256.remove(&sell);
+    assert_eq!(cfg.allowance_policy(&buy).unwrap_err().0, POLICY_ERROR);
+}
+
+#[test]
+fn only_rollup_chains_require_an_oracle_pin() {
+    let mut config = config();
     assert_eq!(oracle_pin(&config).unwrap(), None);
     let pin = "d".repeat(64);
     config.op_oracle_code_sha256 = Some(pin.clone());

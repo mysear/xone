@@ -4,6 +4,7 @@
 // in-process VM see signed payloads. Never forward child/VM diagnostics.
 const assert = require('node:assert/strict');
 const {execFileSync} = require('node:child_process');
+const {canonicalHash} = require('./direct_v2_rpc.cjs');
 const {checkRevertNegatives} = require('./direct_v2_revert.cjs');
 const {checkSettlementNegatives} = require('./direct_v2_settlement.cjs');
 const {ethers} = require('node:module').createRequire(
@@ -50,6 +51,11 @@ async function submitSigned({wallet, verifier, captured}, rpc, block, state, rev
   try {
     const {preparation, unsigned} = captured;
     const {result, funding, fees} = preparation;
+    const {preparation_hash, ...commitment} = result;
+    const policy = commitment.allowance_policy;
+    assert.equal(canonicalHash(commitment), preparation_hash);
+    assert.equal(policy.token, funding.sell_token);
+    assert(['DECREMENT', 'PRESERVE_MAX'].includes(policy.mode));
     const caller = wallet.address.toLowerCase();
     const chain = unsigned.chainId;
     const op = chain !== 56;
@@ -82,6 +88,21 @@ async function submitSigned({wallet, verifier, captured}, rpc, block, state, rev
     reject('signedTarget', await sign({...unsigned, to: caller}));
     reject('transactionHash', {transaction_hash: ethers.constants.HashZero});
     reject('templateHash', {preparation_hash: '0'.repeat(64)}, 'DIRECT_V2_PREPARATION_MISMATCH');
+    // A valid policy switch must fail against the retained hash. Malformed or
+    // misdirected policies must fail even when their hash is self-consistent.
+    function rejectPolicy(name, changed, rehash = false) {
+      const data = {...commitment, allowance_policy: changed};
+      const digest = rehash ? canonicalHash(data) : preparation_hash;
+      reject(name, {preparation_hash: digest,
+        preparation: {result: {...data, preparation_hash: digest}, funding, fees}}, 'DIRECT_V2_PREPARATION_MISMATCH');
+    }
+    rejectPolicy('allowanceMode', {...policy, mode: policy.mode === 'PRESERVE_MAX' ? 'DECREMENT' : 'PRESERVE_MAX'});
+    const code = policy.code_sha256;
+    rejectPolicy('allowanceCode', {...policy, code_sha256: (code.startsWith('0') ? '1' : '0') + code.slice(1)});
+    rejectPolicy('allowanceMissing', undefined, true);
+    rejectPolicy('allowanceToken', {...policy, token: unsigned.to}, true);
+    rejectPolicy('allowanceUnknown', {...policy, mode: 'UNKNOWN'}, true);
+    rejectPolicy('allowanceShortCode', {...policy, code_sha256: code.slice(1)}, true);
     reject('feeBudget', {preparation: {result, funding, fees: {...fees, max_network_fee: '1'}}}, 'DIRECT_V2_FEE_MISMATCH');
     const deadline = ethers.BigNumber.from('0x' + unsigned.data.slice(-64)).toNumber();
     assert(time > 0 && time <= deadline);
@@ -96,6 +117,7 @@ async function submitSigned({wallet, verifier, captured}, rpc, block, state, rev
     function verify(patch, verified = check(patch)) {
       assert.equal(verified.ok, true);
       assert.equal(verified.transaction_hash, signed.transaction_hash);
+      assert.equal(verified.allowance_mode, policy.mode);
       const used = BigInt(patch.gas_used ?? request.gas_used);
       const price = BigInt(patch.base_fee_per_gas ?? request.base_fee_per_gas) + BigInt(fees.max_priority_fee_per_gas);
       const cap = BigInt(fees.max_fee_per_gas);
@@ -192,7 +214,8 @@ async function submitSigned({wallet, verifier, captured}, rpc, block, state, rev
     const debit = BigInt(receipt.gasUsed) * BigInt(receipt.effectiveGasPrice);
     const budget = BigInt(inputBudget);
     assert(spent > 0n && spent <= budget && received > 0n);
-    assert.equal(BigInt(initial.allowance) - BigInt(after.allowance), spent);
+    const preserved = policy.mode === 'PRESERVE_MAX' && initial.allowance === ethers.constants.MaxUint256.toString();
+    assert.equal(BigInt(initial.allowance) - BigInt(after.allowance), preserved ? 0n : spent);
     assert.equal(after.heldIn, initial.heldIn);
     assert.equal(after.heldOut, initial.heldOut);
     assert.equal(verified.status, 'SETTLED');
@@ -213,12 +236,13 @@ async function submitSigned({wallet, verifier, captured}, rpc, block, state, rev
     const settlement = {transaction_hash: hash, status: receipt.status, block_time: patch.block_time,
       block_number: header.number, parent_hash: header.parentHash, before: initial, after,
       spent: verified.spent, received: verified.received, unused_budget: verified.unused_budget,
-      remaining_allowance: verified.remaining_allowance, payer_balance_after: verified.payer_balance_after,
+      allowance_mode: verified.allowance_mode, remaining_allowance: verified.remaining_allowance,
+      payer_balance_after: verified.payer_balance_after,
       recipient_balance_after: verified.recipient_balance_after,
       pool_fee: verified.pool_fee, fee_recipient: context.fee_recipient,
       native_debit: verified.native_debit, effective_gas_price: String(BigInt(receipt.effectiveGasPrice)),
       logs: receipt.logs, logs_bloom: receipt.logsBloom, rejected: failures};
-    return {transaction_hash: hash, before, settled, settlement, rejected, reverts, deposit_hash: attributes.deposit_hash,
+    return {transaction_hash: hash, allowance_policy: policy, before, settled, settlement, rejected, reverts, deposit_hash: attributes.deposit_hash,
       base_fee_per_gas: BigInt(header.baseFeePerGas).toString(), signature_verified: true};
   } catch (e) {
     const line = e.stack?.match(/direct_v2_(?:signed|revert|settlement)\.cjs:\d+:\d+/)?.[0] ?? '';

@@ -20,7 +20,8 @@ const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 const digest = hex => sha(ethers.utils.arrayify(hex));
 const executor = '0x00000000000000000000000000000000000d1ec7';
 const ids = ['bsc-pancake-v2', 'base-aerodrome-v2', 'optimism-velodrome-v2'];
-const ledger = `
+const maxAllowance = (1n << 256n) - 1n;
+const ledgerSource = preserve => `
 contract DirectLedger {
     mapping(address => uint256) public balanceOf;
     mapping(address => mapping(address => uint256)) public allowance;
@@ -34,7 +35,7 @@ contract DirectLedger {
         return move(msg.sender, to, amount);
     }
     function transferFrom(address from, address to, uint256 amount) external returns (bool) {
-        allowance[from][msg.sender] -= amount;
+        ${preserve ? 'if (allowance[from][msg.sender] != type(uint256).max) ' : ''}allowance[from][msg.sender] -= amount;
         return move(from, to, amount);
     }
     function move(address from, address to, uint256 amount) private returns (bool) {
@@ -54,9 +55,11 @@ async function execute(contracts, d, p, reference, row, binding, prepare) {
   const budget = exactIn ? dx : BigInt(row.request.maxSellAmount);
   const unused = budget - dx;
   // A quote limit neither funds the account nor sets its approval.
-  const walletFunding = prepare?.funding === 'wallet';
+  const preserve = prepare?.funding === 'preserve';
+  const walletFunding = preserve || prepare?.funding === 'wallet';
   const payer = walletFunding ? dx + 101n : budget;
-  const allowance = walletFunding ? dx + (zero ? 0n : 37n) : budget;
+  const allowance = preserve ? (exactIn ? dx + 37n : maxAllowance) :
+    walletFunding ? dx + (zero ? 0n : 37n) : budget;
   const removedFee = p.stable ? dx * BigInt(p.fee_numerator) / BigInt(p.fee_denominator) : 0n;
   if (!exactIn) {
     assert.equal(row.response.inputBudget, String(budget));
@@ -171,7 +174,8 @@ async function execute(contracts, d, p, reference, row, binding, prepare) {
     } else {
       assert.deepEqual(after, {payer: before.payer - dx, recipient: before.recipient + dy,
         poolIn: before.poolIn + dx - removedFee, poolOut: before.poolOut - dy,
-        allowance: before.allowance - dx, heldIn: before.heldIn, heldOut: before.heldOut});
+        allowance: preserve && !exactIn ? maxAllowance : before.allowance - dx,
+        heldIn: before.heldIn, heldOut: before.heldOut});
       assert(r.logs.some(log => log.address === pool));
       for (const [address, source, target, value] of [[sell, from, pool, dx], [buy, pool, recipient, dy]]) {
         const transfers = r.logs.filter(log => log.address === address).map(log => token.parseLog(log).args);
@@ -210,7 +214,7 @@ async function execute(contracts, d, p, reference, row, binding, prepare) {
       await write(buy, 'seed', executor, holdings.heldOut);
     }
     await write(sell, 'seed', from, payer);
-    const preflight = expectedFunding => prepareSwap({...prepare, rpc, p, binding, reference, expectedFunding, dx, oracle,
+    const preflight = expectedFunding => prepareSwap({...prepare, rpc, p, binding, reference, expectedFunding, dx, oracle, sell, preserve,
       capture: prepare.wallet ? value => { prepare.captured = value; } : undefined,
       tokenHash: digest('0x' + contracts.DirectLedger.evm.deployedBytecode.object)});
     const unapproved = prepare ? await preflight({payer, allowance: 0n, blocker: 'EVM_APPROVAL_REQUIRED'}) : undefined;
@@ -249,10 +253,17 @@ async function execute(contracts, d, p, reference, row, binding, prepare) {
 
 async function main([example, input, directory, output, binary, verifier]) {
   const funding = process.env.XONE_DIRECT_V2_FUNDING ?? 'budget';
-  assert(['wallet', 'budget'].includes(funding), 'invalid XONE_DIRECT_V2_FUNDING');
-  if (funding === 'wallet') assert(binary && verifier, 'wallet funding requires signed replay');
+  assert(['wallet', 'budget', 'preserve'].includes(funding), 'invalid XONE_DIRECT_V2_FUNDING');
+  if (funding !== 'budget') assert(binary && verifier, 'wallet funding requires signed replay');
   const source = fs.readFileSync(path.join(root, 'dex-router/evm/DirectV2Swap.sol'), 'utf8');
-  const contracts = compile(source + ledger);
+  // Keep the executor's Solidity metadata identical across all funding modes.
+  const contracts = compile(source + ledgerSource(false));
+  const ledger = ledgerSource(funding === 'preserve');
+  if (funding === 'preserve') {
+    const alternate = compile(ledger).DirectLedger;
+    assert.notEqual(alternate.evm.deployedBytecode.object, contracts.DirectLedger.evm.deployedBytecode.object);
+    contracts.DirectLedger = alternate;
+  }
   const executorHash = digest('0x' + contracts.DirectV2Swap.evm.deployedBytecode.object);
   const raw = fs.readFileSync(input), grid = JSON.parse(raw);
   const wallet = verifier ? ethers.Wallet.createRandom() : undefined;
@@ -305,7 +316,8 @@ async function main([example, input, directory, output, binary, verifier]) {
     preparation: binary ? {binary_sha256: sha(fs.readFileSync(binary)), synthetic_block_mapping: true,
       synthetic_genesis: true, op_fee_model: 'JOVIAN_IMPLEMENTATIONS_CONTROLLED_L1BLOCK',
       op_receipt_fees_verified: false, production_verified: false} : undefined,
-    grid_sha256: sha(raw), executor_sha256: executorHash, source_sha256: sha(source), ledger_sha256: sha(ledger), pools};
+    grid_sha256: sha(raw), executor_sha256: executorHash, source_sha256: sha(source), ledger_sha256: sha(ledger),
+    ledger_runtime_sha256: digest('0x' + contracts.DirectLedger.evm.deployedBytecode.object), pools};
   fs.writeFileSync(output, JSON.stringify(result, (_, v) => typeof v === 'bigint' ? String(v) : v) + '\n', {flag: 'wx'});
   console.log(JSON.stringify({pools: pools.length, swaps: bindings.length, reverts: bindings.length * 3}));
 }

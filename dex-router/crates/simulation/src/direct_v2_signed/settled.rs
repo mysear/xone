@@ -1,7 +1,7 @@
 //! Successful single-pair execution in a single-transaction block. The caller
 //! authenticates the headers, state reads, and poolFees() getter at the parent.
 //! The plan and pool are independently re-bound to the retained preparation.
-use super::{reverted::ExecutionEvidence, verify_inner, Checked, Review, Verified};
+use super::{reverted::ExecutionEvidence, verify_inner, AllowanceMode, Checked, Review, Verified};
 use revm::primitives::{alloy_primitives::logs_bloom, keccak256, Address, Log};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -105,14 +105,18 @@ impl SettlementEvidence {
         let ordered = |a, b| if forward { [a, b] } else { [b, a] };
         // The pair receives the full input before transferring any fee.
         let credited = Amount::checked(&before.pool_in.0 + &spent.0)?;
-        // DirectLedger decrements even max allowance. Compare exact sums
-        // against uint256 observations without subtracting untrusted balances.
+        // Only an admitted runtime may leave a max approval untouched.
+        // All finite allowances are consumed even on that runtime.
+        let allowance_debit = match checked.fees.allowance_mode {
+            AllowanceMode::PreserveMax if funding.allowance.to_be_bytes()? == [0xff; 32] => &zero,
+            _ => &spent,
+        };
         if before.native != funding.native_balance
             || before.payer != funding.token_balance
             || before.allowance != funding.allowance
             || ordered(&before.pool_in, &before.pool_out) != [&pool.reserve0, &pool.reserve1]
             || before.payer.0 != &after.payer.0 + &spent.0
-            || before.allowance.0 != &after.allowance.0 + &spent.0
+            || before.allowance.0 != &after.allowance.0 + &allowance_debit.0
             || after.recipient.0 != &before.recipient.0 + &received.0
             || after.held_in != before.held_in
             || after.held_out != before.held_out

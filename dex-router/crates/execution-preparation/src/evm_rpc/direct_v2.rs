@@ -14,6 +14,9 @@ pub struct Config {
     pub genesis_hash: String,
     pub executor: Executor,
     pub token_code_sha256: BTreeMap<String, String>,
+    /// Only explicitly reviewed token runtimes may keep a max approval.
+    #[serde(default)]
+    pub max_allowance_code_sha256: BTreeMap<String, String>,
     pub pool_code_sha256: BTreeMap<String, String>,
     pub factory_code_sha256: String,
     pub op_oracle_code_sha256: Option<String>,
@@ -21,6 +24,75 @@ pub struct Config {
 
 #[cfg(test)]
 mod tests;
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum AllowanceMode {
+    Decrement,
+    PreserveMax,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AllowancePolicy {
+    pub token: String,
+    pub code_sha256: String,
+    pub mode: AllowanceMode,
+}
+
+const POLICY_ERROR: &str = "EVM_RPC_ALLOWANCE_POLICY";
+
+fn valid_pin(token: &str, pin: &str) -> bool {
+    xone_domain::protocols::validate_address(token).is_ok()
+        && token[2..].bytes().any(|b| b != b'0')
+        && digest(pin)
+}
+
+impl AllowancePolicy {
+    /// The original preparation commitment authenticates the operator's choice.
+    pub fn validate(&self, sell_token: &str) -> Result<()> {
+        if self.token != sell_token || !valid_pin(&self.token, &self.code_sha256) {
+            return Err(err(POLICY_ERROR));
+        }
+        Ok(())
+    }
+}
+
+impl Config {
+    fn allowance_policy(&self, sell_token: &str) -> Result<AllowancePolicy> {
+        for (token, pin) in &self.max_allowance_code_sha256 {
+            if !valid_pin(token, pin) || self.token_code_sha256.get(token) != Some(pin) {
+                return Err(err(POLICY_ERROR));
+            }
+        }
+        let pin = self
+            .token_code_sha256
+            .get(sell_token)
+            .filter(|pin| digest(pin))
+            .ok_or_else(|| err("EVM_RPC_TOKEN_NOT_ADMITTED"))?;
+        let policy = AllowancePolicy {
+            token: sell_token.into(),
+            code_sha256: pin.clone(),
+            mode: if self.max_allowance_code_sha256.contains_key(sell_token) {
+                AllowanceMode::PreserveMax
+            } else {
+                AllowanceMode::Decrement
+            },
+        };
+        policy.validate(sell_token)?;
+        Ok(policy)
+    }
+}
+
+fn commit(mut result: Value, policy: &AllowancePolicy) -> Result<Value> {
+    result
+        .as_object_mut()
+        .ok_or_else(|| err("HASH_ENCODING"))?
+        .remove("preparation_hash");
+    result["allowance_policy"] = json!(policy);
+    result["preparation_hash"] = hash(&result)?.into();
+    Ok(result)
+}
 
 fn oracle_pin(config: &Config) -> Result<Option<&str>> {
     match (
@@ -63,10 +135,6 @@ fn apply_op_fees(
     }
     component.max_network_fee = total;
     let mut result = serde_json::to_value(component).map_err(|_| err("HASH_ENCODING"))?;
-    result
-        .as_object_mut()
-        .ok_or_else(|| err("HASH_ENCODING"))?
-        .remove("preparation_hash");
     result["op_fees"] = json!({
         "execution_reserve": execution_reserve,
         "l1_data_fee": l1_data_fee,
@@ -76,7 +144,6 @@ fn apply_op_fees(
         "oracle_code_sha256": oracle_code_sha256,
         "fee_context_hash": hash(fees)?,
     });
-    result["preparation_hash"] = hash(&result)?.into();
     Ok(result)
 }
 
@@ -182,6 +249,7 @@ async fn run(
         SplitPlan::ExactIn(p) => (&p.context, &p.snapshot),
         SplitPlan::ExactOut(p) => (&p.context, &p.snapshot),
     };
+    let policy = config.allowance_policy(&context.sell_token)?;
     let now = || replay.unwrap_or_else(clock_ms);
     let started = Instant::now();
     let at = now();
@@ -271,6 +339,7 @@ async fn run(
             }
             _ => serde_json::to_value(component).map_err(|_| err("HASH_ENCODING"))?,
         };
+        let result = commit(result, &policy)?;
         if result["ready"] == true {
             // The executor itself enforces the exact payer and recipient deltas.
             // The successful ABI response contains no return values.

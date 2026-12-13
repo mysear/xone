@@ -9,7 +9,10 @@ use xone_domain::{err, hash, Amount, Result};
 use xone_execution_preparation::{
     evm::{self, FeeContext, FundingObservation, Preparation},
     evm_native_cost,
-    evm_rpc::base_split_deposit_parameters,
+    evm_rpc::{
+        base_split_deposit_parameters,
+        direct_v2::{AllowanceMode, AllowancePolicy},
+    },
     op_chain_cost as cost, op_packed_cost as packed,
 };
 
@@ -62,6 +65,7 @@ struct OpFees {
 #[derive(Serialize)]
 pub struct Verified {
     pub transaction_hash: String,
+    pub allowance_mode: AllowanceMode,
     pub execution_fee: Amount,
     pub l1_data_fee: Amount,
     pub operator_fee: Amount,
@@ -69,7 +73,7 @@ pub struct Verified {
     pub maximum_funding: Amount,
 }
 
-fn component(review: &Review) -> Result<(Preparation, Option<OpFees>)> {
+fn component(review: &Review) -> Result<(Preparation, Option<OpFees>, AllowanceMode)> {
     let mut value = review.preparation.result.clone();
     let obj = value.as_object_mut().ok_or_else(|| err(PREPARATION))?;
     let digest = obj
@@ -79,15 +83,24 @@ fn component(review: &Review) -> Result<(Preparation, Option<OpFees>)> {
         return Err(err(PREPARATION));
     }
     value["preparation_hash"] = digest;
-    let fees = value
-        .as_object_mut()
-        .ok_or_else(|| err(PREPARATION))?
+    let obj = value.as_object_mut().ok_or_else(|| err(PREPARATION))?;
+    // The caller retains the preparation digest independently of the receipt.
+    // Missing policy must never silently downgrade to decrementing approvals.
+    let policy: AllowancePolicy = serde_json::from_value(
+        obj.remove("allowance_policy")
+            .ok_or_else(|| err(PREPARATION))?,
+    )
+    .map_err(|_| err(PREPARATION))?;
+    policy
+        .validate(&review.preparation.funding.sell_token)
+        .map_err(|_| err(PREPARATION))?;
+    let fees = obj
         .remove("op_fees")
         .map(serde_json::from_value)
         .transpose()
         .map_err(|_| err(PREPARATION))?;
     let prepared = serde_json::from_value(value).map_err(|_| err(PREPARATION))?;
-    Ok((prepared, fees))
+    Ok((prepared, fees, policy.mode))
 }
 
 fn deposit_parameters(review: &Review) -> Result<packed::PackedParameters> {
@@ -117,7 +130,7 @@ struct Checked {
 }
 
 fn verify_inner(review: &Review, allow_expiry: bool) -> Result<Checked> {
-    let (p, op) = component(review)?;
+    let (p, op, allowance_mode) = component(review)?;
     let Cached { fees, funding, .. } = &review.preparation;
     let tx = p.transaction.as_ref().ok_or_else(|| err(PREPARATION))?;
     let unsigned = p
@@ -198,6 +211,7 @@ fn verify_inner(review: &Review, allow_expiry: bool) -> Result<Checked> {
             prepared: p,
             fees: Verified {
                 transaction_hash: review.transaction_hash.clone(),
+                allowance_mode,
                 gross_charge: native.execution_fee.clone(),
                 execution_fee: native.execution_fee,
                 maximum_funding: native.gas_limit_reserve,
@@ -248,6 +262,7 @@ fn verify_inner(review: &Review, allow_expiry: bool) -> Result<Checked> {
         prepared: p,
         fees: Verified {
             transaction_hash: review.transaction_hash.clone(),
+            allowance_mode,
             execution_fee: native.execution_fee,
             l1_data_fee: cost.l1_data_fee().clone(),
             operator_fee: cost.operator_fee().clone(),

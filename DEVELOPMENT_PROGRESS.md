@@ -2608,6 +2608,13 @@ DirectV2Swap 成交核账按账户差额校验。准备记录绑定付款前余�
 - [已有余额钱包](integration/artifacts/local/execution-round97.1ZkklA/f97wallet/direct-v2.json)与[原预算模式](integration/artifacts/local/execution-round97.1ZkklA/f97signed/direct-v2.json)各覆盖三链双向 ExactIn 和 ExactOut 共 12 组。两种模式的原计划、调用数据与成交金额一致。余额或授权各少一个原子单位的 24 次预检均阻止生成交易。48 次签名回滚核账通过，2,041 次成交证据篡改全部拒绝。Rust 33 项通过、18 项忽略。
 - 仅验证隔离单交易区块。测试代币逐笔扣减授权，最大授权保持不变的代币语义和公网结算待验。
 
+### 真实兑换第九十八轮（2026-12-14）
+
+DirectV2Swap 按卖出代币地址和运行码摘要配置最大授权规则。就绪与阻断记录均把规则写入准备摘要，核账时按独立留存摘要验证。默认逐笔扣减，只有显式准入且初始授权为 uint256 最大值时才保持授权。缺少规则的旧记录需要重新准备。
+
+- [最大授权回放](integration/artifacts/local/execution-round98.8gfF29/f98preserve/direct-v2.json)、[有限授权钱包](integration/artifacts/local/execution-round98.8gfF29/f98wallet/direct-v2.json)和[原预算模式](integration/artifacts/local/execution-round98.8gfF29/f98signed/direct-v2.json)三链共 36 次成交、72 次签名回滚。6 次最大授权保持不变，其余 30 次正确扣减。48 次资金短缺阻断，216 次授权策略变异、3,117 次成交证据变异全部拒绝。Rust 56 项通过、18 项忽略。
+- 仅验证隔离链两种测试账本。代理实现与升级状态、真实代币行为及公网结算待验。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

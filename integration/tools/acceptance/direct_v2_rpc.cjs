@@ -46,7 +46,8 @@ async function opEstimate(oracle, rpc, block, wire) {
     oracle_code_sha256: oracle.code_sha256}};
 }
 
-async function prepareSwap({binary, input, executor, executorHash, poolCodes, rpc, p, binding, reference, expectedFunding, dx, tokenHash, oracle, capture}) {
+async function prepareSwap({binary, input, executor, executorHash, poolCodes, rpc, p, binding, reference,
+  expectedFunding, dx, tokenHash, oracle, capture, sell, preserve}) {
   const {transaction: tx, index} = binding;
   const genesis = await rpc('eth_getBlockByNumber', '0x0', false);
   const pinned = await rpc('eth_getBlockByNumber', 'latest', false);
@@ -57,6 +58,10 @@ async function prepareSwap({binary, input, executor, executorHash, poolCodes, rp
     pool_code_sha256: poolCodes,
     token_code_sha256: {[p.token0]: tokenHash, [p.token1]: tokenHash},
     factory_code_sha256: (p.stable ?? p.v2.swap).factory_code_sha256};
+  if (preserve) config.max_allowance_code_sha256 = {[sell]: tokenHash};
+  const policy = {token: sell, code_sha256: tokenHash, mode: preserve ? 'PRESERVE_MAX' : 'DECREMENT'};
+  const actual = await rpc('eth_getCode', sell, pinned.number);
+  assert.equal(sha(ethers.utils.arrayify(actual)), tokenHash);
   const nonce = await rpc('eth_getTransactionCount', tx.from, 'pending');
   const chainId = Number(p.chain_key.slice(4));
   const unsigned = {type: 2, chainId, nonce, to: tx.to, value: 0, data: tx.data, accessList: [],
@@ -213,6 +218,9 @@ async function prepareSwap({binary, input, executor, executorHash, poolCodes, rp
     assert.equal(result.required_input, String(dx));
     assert(!result.submitted && !result.signed && !result.independent_production_verification);
     assert.equal(result.ready, !blocker);
+    assert.deepEqual(result.allowance_policy, policy);
+    const {preparation_hash, ...commitment} = result;
+    assert.equal(preparation_hash, canonicalHash(commitment));
     const {funding} = report.preparation;
     if (test === 'valid') {
       assert.equal(funding.token_balance, String(expectedFunding.payer));
@@ -224,8 +232,6 @@ async function prepareSwap({binary, input, executor, executorHash, poolCodes, rp
       assert.equal(result.max_network_fee, String(op.total));
       assert.equal(report.preparation.fees.max_network_fee, String(budget));
       assert.deepEqual(result.op_fees, {...op.expected, fee_context_hash: canonicalHash(report.preparation.fees)});
-      const {preparation_hash, ...commitment} = result;
-      assert.equal(preparation_hash, canonicalHash(commitment));
       if (test === 'opNative') {
         const expected = sha(ethers.utils.arrayify(op.calls.dataFee));
         assert.equal(observations.filter(o => o.params[0]?.data_sha256 === expected).length, 2);
@@ -241,7 +247,8 @@ async function prepareSwap({binary, input, executor, executorHash, poolCodes, rp
       for (const key of ['transaction', 'rpc_transaction', 'unsigned_transaction']) assert.equal(result[key], null);
       if (test === 'valid') return {blocker, pinned_vm_block: pinned.hash, token_balance: funding.token_balance,
         allowance: funding.allowance, required_input: result.required_input, ready: result.ready,
-        simulations, unsigned_transaction: result.unsigned_transaction, preparation_hash: result.preparation_hash};
+        simulations, unsigned_transaction: result.unsigned_transaction, preparation_hash,
+        allowance_policy: result.allowance_policy};
       return blocker;
     }
     assert.equal(simulations, 1);
@@ -253,12 +260,16 @@ async function prepareSwap({binary, input, executor, executorHash, poolCodes, rp
     assert.deepEqual(result.rpc_transaction, {...rest, type: '0x2', chainId: quantity(chainId), gas: gasLimit,
       from: tx.from, value: '0x0'});
     if (capture && test === 'valid') capture({preparation: report.preparation, unsigned});
-    return {transaction: result.rpc_transaction, preparation_hash: result.preparation_hash,
+    return {transaction: result.rpc_transaction, preparation_hash, allowance_policy: result.allowance_policy,
       pinned_vm_block: pinned.hash, reads: counts, simulations, op_fees: result.op_fees};
   }
   try {
     if (expectedFunding.blocker) return await observe('valid', expectedFunding.blocker);
     const rejected = {};
+    rejected.allowancePin = await observe('allowancePin', null,
+      {...config, max_allowance_code_sha256: {[sell]: executorHash}});
+    assert.equal(rejected.allowancePin, 'EVM_RPC_ALLOWANCE_POLICY');
+    assert.equal(simulations, 0);
     const absent = '0x00000000000000000000000000000000000bad00';
     assert.equal(await rpc('eth_getCode', absent, pinned.number), '0x');
     for (const [test, pins] of Object.entries({unknownPool: {[absent]: poolCodes[p.pool_id]},
@@ -302,4 +313,4 @@ async function prepareSwap({binary, input, executor, executorHash, poolCodes, rp
   }
 }
 
-module.exports = {prepareSwap};
+module.exports = {prepareSwap, canonicalHash};
