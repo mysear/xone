@@ -1,5 +1,7 @@
 #[path = "support/evm_bank.rs"]
 mod bank;
+#[path = "support/prepared_signing.rs"]
+mod prepared_signing;
 use axum::{
     body::{to_bytes, Body},
     http::{Request, StatusCode},
@@ -72,16 +74,26 @@ async fn capture(api: &Api, name: &str, request: &Value, quote: &Value, prepared
     }
 }
 async fn call(api: &Api, id: &str, payload: Value, authorized: bool) -> (StatusCode, Value) {
+    post(
+        api,
+        &format!("/v1/quotes/{id}/prepare-evm"),
+        payload.to_string(),
+        authorized,
+    )
+    .await
+}
+
+async fn post(api: &Api, uri: &str, payload: String, authorized: bool) -> (StatusCode, Value) {
     let mut request = Request::builder()
         .method("POST")
-        .uri(format!("/v1/quotes/{id}/prepare-evm"))
+        .uri(uri)
         .header("content-type", "application/json");
     if authorized {
         request = request.header("authorization", format!("Bearer {}", api.config.token));
     }
     let response = api
         .handler()
-        .oneshot(request.body(Body::from(payload.to_string())).unwrap())
+        .oneshot(request.body(Body::from(payload)).unwrap())
         .await
         .unwrap();
     let status = response.status();
@@ -93,6 +105,102 @@ async fn call(api: &Api, id: &str, payload: Value, authorized: bool) -> (StatusC
     .unwrap();
     (status, json)
 }
+
+#[tokio::test]
+async fn verify_prepared_envelope_requires_current_template_and_caller_without_rpc() {
+    use prepared_signing::{identity, signed_request};
+
+    let (key, caller) = identity();
+    for exact_out in [false, true] {
+        let (api, mut snapshot, mut request, observations, task) = setup("ready").await;
+        request["caller"] = json!(caller);
+        let mut q = api
+            .quote(serde_json::from_value(request.clone()).unwrap())
+            .await
+            .unwrap();
+        if exact_out {
+            request["kind"] = "EXACT_OUT".into();
+            request["buyAmount"] = q["grossBuyAmount"].clone();
+            request["maxSellAmount"] = format!("{}0", q["sellAmount"].as_str().unwrap()).into();
+            request.as_object_mut().unwrap().remove("sellAmount");
+            q = api
+                .quote_exact_out(serde_json::from_value(request).unwrap())
+                .await
+                .unwrap();
+        }
+        let id = q["quoteId"].as_str().unwrap();
+        let uri = |p: &Value| {
+            format!(
+                "/v1/quotes/{id}/preparations/{}/verify-evm",
+                p["preparationHash"].as_str().unwrap()
+            )
+        };
+        let mut fees = source::request();
+        let (status, p) = call(&api, id, json!(fees), true).await;
+        assert_eq!(status, StatusCode::OK);
+        let path = uri(&p);
+        let signed = signed_request(&p, &key);
+        let body = signed.to_string();
+        let count = observations.lock().unwrap().len();
+        assert_eq!(
+            post(&api, &path, body.clone(), false).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        let (status, verified) = post(&api, &path, body.clone(), true).await;
+        assert_eq!(status, StatusCode::OK);
+        let expected = json!({
+            "quoteId":id, "preparationHash":p["preparationHash"],
+            "transactionHash":signed["transactionHash"], "signer":caller,
+            "signatureVerified":true, "templateMatched":true,
+            "submitted":false, "productionReady":false
+        });
+        assert!(verified == expected);
+
+        let mut wrong_hash = signed.clone();
+        wrong_hash["transactionHash"] = format!("0x{}", "ab".repeat(32)).into();
+        for invalid in [wrong_hash, signed_request(&p, &identity().0)] {
+            let (status, rejected) = post(&api, &path, invalid.to_string(), true).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(rejected["error"], "EVM_PREPARATION_SIGNED_MISMATCH");
+        }
+        for extra in [r#""submit":true"#, r#""transactionHash":"duplicate""#] {
+            let invalid = format!("{{{extra},{}", &body[1..]);
+            let (status, rejected) = post(&api, &path, invalid, true).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(rejected["error"], "EVM_PREPARATION_REQUEST_INVALID");
+        }
+        assert_eq!(observations.lock().unwrap().len(), count);
+
+        // A genuine signature on the old fee envelope cannot authorize the replacement.
+        fees.gas_limit -= 1;
+        let (status, replacement) = call(&api, id, json!(fees), true).await;
+        assert_eq!(status, StatusCode::OK);
+        let count = observations.lock().unwrap().len();
+        let current = uri(&replacement);
+        assert_ne!(path, current);
+        let (_, rejected) = post(&api, &path, body.clone(), true).await;
+        assert_eq!(rejected["error"], "EVM_PREPARATION_UNKNOWN_OR_REPLACED");
+        let (_, rejected) = post(&api, &current, body, true).await;
+        assert_eq!(rejected["error"], "EVM_PREPARATION_SIGNED_MISMATCH");
+        let updated = signed_request(&replacement, &key).to_string();
+        assert_eq!(
+            post(&api, &current, updated.clone(), true).await.0,
+            StatusCode::OK
+        );
+        snapshot.reference.online_generation += 1;
+        snapshot.reference.journal_seq += 1;
+        api.replica.install_baseline(snapshot).unwrap();
+        let (status, rejected) = post(&api, &current, updated, true).await;
+        assert_ne!(status, StatusCode::OK);
+        assert!(matches!(
+            rejected["error"].as_str(),
+            Some("SNAPSHOT_REORGED" | "QUOTE_STATE_CHANGED")
+        ));
+        assert_eq!(observations.lock().unwrap().len(), count);
+        task.abort();
+    }
+}
+
 #[tokio::test]
 async fn explicit_evm_preparation_binds_quote_view_and_downloadable_wire() {
     let (api, _, request, observations, task) = setup("ready").await;

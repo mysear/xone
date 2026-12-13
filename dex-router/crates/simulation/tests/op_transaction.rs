@@ -2,7 +2,102 @@
 mod support;
 use revm::primitives::{AccessListItem, Address, Bytes, TxKind, B256, U256};
 use support::*;
-use xone_simulation::op_transaction::{authenticate_evm_user, authenticate_user, MAX_WIRE_BYTES};
+use xone_simulation::op_transaction::{
+    authenticate_evm_user, authenticate_prepared, authenticate_user, MAX_WIRE_BYTES,
+};
+
+fn typed_payload(fields: &[Vec<u8>]) -> String {
+    format!("0x02{}", hex::encode(encoded(&fields.concat(), true)))
+}
+
+#[test]
+fn prepared_signature_binds_every_cached_field_and_payer() {
+    let payer = format!("{:#x}", payer());
+    for chain in [1u64, 56, 137, 42161] {
+        let mut f = fields(2);
+        f[0] = number(U256::from(chain));
+        f[7] = encoded(&[0x45; 356], false);
+        let template = typed_payload(&f);
+        let wire = signed(2, &f);
+        let tx_hash = format!("{:#x}", hash(&wire));
+        let tx = format!("0x{}", hex::encode(&wire));
+        authenticate_prepared(&template, &payer, &tx_hash, &tx).unwrap();
+        for (index, replacement) in [
+            number(U256::from(10)),
+            number(U256::from(1)),
+            number(U256::from(3)),
+            number(U256::from(4_000_000_000u64)),
+            number(U256::from(60001)),
+            encoded(&[0x23; 20], false),
+            number(U256::from(1)),
+            encoded(&[0x46; 356], false),
+            encoded(
+                &encoded(&[encoded(&[1; 20], false), vec![0xc0]].concat(), true),
+                true,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // Valid signature and hash for a different transaction.
+            let mut changed = f.clone();
+            changed[index] = replacement;
+            let other = signed(2, &changed);
+            assert!(authenticate_prepared(
+                &template,
+                &payer,
+                &format!("{:#x}", hash(&other)),
+                &format!("0x{}", hex::encode(other)),
+            )
+            .is_err());
+        }
+        let args = [&template, &payer, &tx_hash, &tx];
+        for (i, original) in args.iter().enumerate() {
+            for bad in [
+                original.to_ascii_uppercase(),
+                format!("0x{}", original[2..].to_ascii_uppercase()),
+                original[2..].to_owned(),
+                original[..original.len() - 1].to_owned(),
+                format!("{original}00"),
+                format!("0x{}", "0".repeat(original.len() - 2)),
+            ] {
+                let mut values = args;
+                values[i] = &bad;
+                let [unsigned, caller, digest, signed] = values;
+                assert!(authenticate_prepared(unsigned, caller, digest, signed).is_err());
+            }
+        }
+    }
+}
+
+#[test]
+fn prepared_signature_rejects_other_envelopes_and_invalid_signatures() {
+    let payer = format!("{:#x}", payer());
+    let f = fields(2);
+    let template = typed_payload(&f);
+    let reject = |wire: &[u8]| {
+        let error = authenticate_prepared(
+            &template,
+            &payer,
+            &format!("{:#x}", hash(wire)),
+            &format!("0x{}", hex::encode(wire)),
+        )
+        .unwrap_err();
+        assert_eq!(error.0, "EVM_PREPARATION_SIGNED_MISMATCH");
+    };
+    for kind in [0, 1] {
+        reject(&signed(kind, &fields(kind)));
+    }
+    for (index, n) in [(9, 2), (10, 0), (11, 0), (11, 1)] {
+        let mut bad = signed_fields(2, &f);
+        bad[index] = number(U256::from(n));
+        reject(&hex::decode(&typed_payload(&bad)[2..]).unwrap());
+    }
+    reject(&hex::decode(&template[2..]).unwrap());
+    reject(&[2, 0xc0]);
+    reject(&[2, 0xff, 0xff]);
+}
+
 fn accept(wire: &[u8]) -> xone_domain::Result<xone_simulation::op_transaction::AuthenticatedUser> {
     authenticate_user(10, hash(wire), payer(), wire, MAX_WIRE_BYTES)
 }

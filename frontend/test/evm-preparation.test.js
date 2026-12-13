@@ -4,7 +4,9 @@ import test from 'node:test';
 import {readFile} from 'node:fs/promises';
 import {resolve} from 'node:path';
 import {hash} from './build-fixture.js';
-import {encodeTransactionTemplate,evmPreparationMatches,evmRouterBindingMatches,parseQuoteResponse} from '../src/model.js';
+import {encodeTransactionTemplate,evmPreparationMatches,evmRouterBindingMatches,parseQuoteResponse,
+  preparedSignatureRequest,preparedSignatureMatches} from '../src/model.js';
+import {keccak256} from '../src/keccak.js';
 
 const directory=process.env.XONE_API_EVM_PREPARATION_DIR;
 const change=n=>String(BigInt(n)+1n);
@@ -14,6 +16,32 @@ async function load(tag) {
   const name=tag+'.json';
   const path=directory?resolve(directory,name):new URL('./evm-preparation/'+name,import.meta.url);
   return parseQuoteResponse(await readFile(path,'utf8'));
+}
+
+for(const tag of ['exact-in','exact-out']){
+  test(tag+' prepared signature binds the wire, digest, signer and verification-only response',async()=>{
+    const {prepared:p}=await load(tag);
+    // Synthetic RLP scalars exercise structure only. The browser test signs
+    // the actual download and verifies recovery through the loopback Router.
+    const payload=p.unsignedTransaction.slice(p.unsignedTransaction.startsWith('0x02f9')?10:8);
+    const body=payload+'80a0'+'11'.repeat(32)+'a0'+'22'.repeat(32);
+    const signedTransaction='0x02f9'+(body.length/2).toString(16).padStart(4,'0')+body;
+    const transactionHash=keccak256(signedTransaction);
+    assert.deepEqual(await preparedSignatureRequest(p,transactionHash,signedTransaction),{transactionHash,signedTransaction});
+    await assert.rejects(preparedSignatureRequest({...p,ready:false},transactionHash,signedTransaction));
+    await assert.rejects(preparedSignatureRequest(p,flip(transactionHash),signedTransaction));
+    for(const wire of [signedTransaction+'00',signedTransaction.replace(payload,flip(payload)),
+      signedTransaction.slice(0,-64)+'00'.repeat(32),signedTransaction.slice(0,-64)+'ff'.repeat(32)]){
+      await assert.rejects(preparedSignatureRequest(p,keccak256(wire),wire));
+    }
+    const response={transactionHash,quoteId:p.quoteId,preparationHash:p.preparationHash,signer:p.transaction.from,
+      submitted:false,productionReady:false,signatureVerified:true,templateMatched:true};
+    assert(preparedSignatureMatches(p,transactionHash,response));
+    for(const [key,value] of Object.entries(response)){
+      assert(!preparedSignatureMatches(p,transactionHash,{...response,[key]:typeof value==='boolean'?!value:flip(value)}));
+    }
+    assert(!preparedSignatureMatches(p,transactionHash,{...response,signedTransaction}));
+  });
 }
 
 for (const tag of ['pancake-exact-in','pancake-exact-out']) {

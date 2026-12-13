@@ -6,11 +6,20 @@ use xone_execution_plan::{
 use xone_execution_preparation::evm_rpc::{self, Bound, Request, RpcConfig};
 #[cfg(test)]
 mod tests;
+// Only Router02 has an independent execution worker. Pancake keeps just
+// the unsigned transaction for signature verification.
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum Payload {
+    Router(Box<xone_simulation::worker::WorkerPreparation>),
+    VerifyOnly(String),
+}
+
 #[derive(Clone)]
 pub(super) struct Prepared {
     pub hash: String,
     pub rpc_hash: String,
-    pub input: xone_simulation::worker::WorkerPreparation,
+    input: Arc<Payload>,
     _budget: Arc<tokio::sync::OwnedSemaphorePermit>,
 }
 impl Prepared {
@@ -20,6 +29,10 @@ impl Prepared {
         rpc_hash: String,
         input: xone_simulation::worker::WorkerPreparation,
     ) -> Result<Self> {
+        Self::store(api, hash, rpc_hash, Payload::Router(Box::new(input)))
+    }
+
+    fn store(api: &Api, hash: String, rpc_hash: String, input: Payload) -> Result<Self> {
         let bytes = serde_json::to_vec(&input)
             .map_err(|_| err("HASH_ENCODING"))?
             .len();
@@ -34,9 +47,31 @@ impl Prepared {
         Ok(Self {
             hash,
             rpc_hash,
-            input,
+            input: Arc::new(input),
             _budget: Arc::new(permit),
         })
+    }
+
+    fn unsigned(&self) -> Result<&str> {
+        match self.input.as_ref() {
+            Payload::VerifyOnly(wire) => Ok(wire),
+            Payload::Router(input) => {
+                let component = input
+                    .component
+                    .get("preparation")
+                    .unwrap_or(&input.component);
+                component["unsigned_transaction"]
+                    .as_str()
+                    .ok_or_else(|| err("EVM_PREPARATION_UNKNOWN_OR_REPLACED"))
+            }
+        }
+    }
+
+    fn worker_input(&self) -> Result<&xone_simulation::worker::WorkerPreparation> {
+        match self.input.as_ref() {
+            Payload::Router(input) => Ok(input),
+            Payload::VerifyOnly(_) => Err(err("EVM_PREPARATION_UNKNOWN_OR_REPLACED")),
+        }
     }
 }
 fn current(api: &Api, view: &QuoteView, context: &Context) -> Result<()> {
@@ -275,25 +310,30 @@ pub(super) async fn prepare(
     result["callerApproval"]["scope"] = "CALLER_ERC20_ALLOWANCE_FOR_INPUT_LIMIT".into();
     result["preparationHash"] = hash(&result).map_err(failure)?.into();
     current(&api, view, context).map_err(failure)?;
-    // The independent execution worker only accepts the Router02 preparation.
-    let stored = if result["ready"] == true && !pancake {
-        let input = xone_simulation::worker::WorkerPreparation {
-            funding: capture.funding,
-            fees: capture.fees,
-            component: capture.result["component"].clone(),
+    let stored = if result["ready"] == true {
+        let field = |v: &Value| {
+            v.as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| failure(err("PREPARATION_EVM_OBSERVATION_BINDING")))
         };
-        Some(
-            Prepared::retain(
+        let digest = field(&result["preparationHash"])?;
+        let rpc_hash = field(&capture.result["rpc_preparation_hash"])?;
+        let prepared = if pancake {
+            Prepared::store(
                 &api,
-                result["preparationHash"].as_str().unwrap().into(),
-                capture.result["rpc_preparation_hash"]
-                    .as_str()
-                    .unwrap()
-                    .into(),
-                input,
+                digest,
+                rpc_hash,
+                Payload::VerifyOnly(field(&result["unsignedTransaction"])?),
             )
-            .map_err(failure)?,
-        )
+        } else {
+            let input = xone_simulation::worker::WorkerPreparation {
+                funding: capture.funding,
+                fees: capture.fees,
+                component: capture.result["component"].clone(),
+            };
+            Prepared::retain(&api, digest, rpc_hash, input)
+        };
+        Some(prepared.map_err(failure)?)
     } else {
         None
     };
@@ -330,6 +370,85 @@ pub(super) async fn prepare(
         drop(old);
     }
     Ok(Json(result))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct VerifyRequest {
+    transaction_hash: String,
+    signed_transaction: String,
+}
+
+fn checked_preparation(api: &Api, id: &str, digest: &str) -> Result<local_simulation::Selection> {
+    let selected = preparation::select(api, id)?;
+    preparation::check_ordered_quote(api, id, &selected)?;
+    current(api, selected.view(), selected.context())?;
+    if selected.prepared().is_none_or(|p| p.hash != digest) {
+        return Err(err("EVM_PREPARATION_UNKNOWN_OR_REPLACED"));
+    }
+    Ok(selected)
+}
+
+/// Authenticate the external signature against the exact cached wire. Neither
+/// the signature nor the signed transaction enters a cache or a node request.
+pub(super) async fn verify(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Path((id, digest)): Path<(String, String)>,
+    request: axum::extract::Request,
+) -> std::result::Result<Json<Value>, HttpError> {
+    api.admit_admin(&headers, crate::Bucket::Quote)?;
+    let _permit = api
+        .permits
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| failure(err("RATE_LIMITED")))?;
+    let settings = &api.config.config.api;
+    let deadline = Instant::now() + Duration::from_millis(settings.quote_timeout_ms);
+    let invalid = || failure(err("EVM_PREPARATION_REQUEST_INVALID"));
+    let body = tokio::time::timeout_at(
+        deadline.into(),
+        axum::body::to_bytes(request.into_body(), settings.max_body_bytes),
+    )
+    .await
+    .map_err(|_| failure(err("BUDGET_EXHAUSTED")))?
+    .map_err(|_| invalid())?;
+    // Serde otherwise accepts positional arrays for named structs.
+    if body.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+        return Err(invalid());
+    }
+    let request: VerifyRequest = serde_json::from_slice(&body).map_err(|_| invalid())?;
+    let selected = checked_preparation(&api, &id, &digest).map_err(failure)?;
+    let prepared = selected
+        .prepared()
+        .ok_or_else(|| failure(err("EVM_PREPARATION_UNKNOWN_OR_REPLACED")))?;
+    let caller = &selected.context().caller;
+    xone_simulation::op_transaction::authenticate_prepared(
+        prepared.unsigned().map_err(failure)?,
+        caller,
+        &request.transaction_hash,
+        &request.signed_transaction,
+    )
+    .map_err(failure)?;
+    api.check_cached_state_policy(selected.view(), selected.response(), deadline)
+        .await
+        .map_err(failure)?;
+    // The head check may yield while a fresh prepare replaces the entry.
+    let latest = checked_preparation(&api, &id, &digest).map_err(failure)?;
+    if latest
+        .prepared()
+        .is_none_or(|p| !Arc::ptr_eq(&p.input, &prepared.input))
+    {
+        return Err(failure(err("EVM_PREPARATION_UNKNOWN_OR_REPLACED")));
+    }
+    if Instant::now() >= deadline {
+        return Err(failure(err("BUDGET_EXHAUSTED")));
+    }
+    Ok(Json(json!({
+        "quoteId":id, "preparationHash":digest, "transactionHash":request.transaction_hash,
+        "signer":caller, "signatureVerified":true, "templateMatched":true,
+        "submitted":false, "productionReady":false
+    })))
 }
 
 /// Explicitly execute the cached RPC-prepared transaction in the configured local bank.
@@ -395,6 +514,7 @@ pub(super) async fn simulate(
         .filter(|p| p.hash == preparation_hash)
         .cloned()
         .ok_or_else(|| failure(err("EVM_PREPARATION_UNKNOWN_OR_REPLACED")))?;
+    let input = prepared.worker_input().map_err(failure)?;
     api.check_cached_state_policy(cached.view(), cached.response(), deadline)
         .await
         .map_err(failure)?;
@@ -402,12 +522,7 @@ pub(super) async fn simulate(
         .simulation_started
         .fetch_add(1, Ordering::Relaxed);
     let mut response = match backend
-        .execute_prepared(
-            api.config.clone(),
-            cached.clone(),
-            deadline,
-            prepared.input.clone(),
-        )
+        .execute_prepared(api.config.clone(), cached.clone(), deadline, input.clone())
         .await
     {
         Ok(value) => value,

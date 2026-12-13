@@ -322,6 +322,63 @@ pub(crate) fn authenticated_lfj_call(
         .map_err(|_| err("LFJ_SINGLE_SIGNED_MISMATCH"))
 }
 
+fn canonical(value: &str, max: usize) -> Option<Vec<u8>> {
+    let body = value.strip_prefix("0x")?;
+    if body.len() > max * 2 || body.bytes().any(|b| b.is_ascii_uppercase()) {
+        return None;
+    }
+    hex::decode(body).ok()
+}
+
+/// Authenticate against the exact EIP-1559 signing payload retained by
+/// prepare-evm. Both the template and the payer must come from the cache.
+pub fn authenticate_prepared(
+    unsigned: &str,
+    caller: &str,
+    transaction_hash: &str,
+    signed: &str,
+) -> Result<()> {
+    // Preparation permits 128 KiB of calldata. The remaining fixed-width
+    // fields, RLP prefixes and signature fit in another 256 bytes.
+    const MAX_BYTES: usize = 128 * 1024 + 256;
+    let mismatch = || err("EVM_PREPARATION_SIGNED_MISMATCH");
+    let template = canonical(unsigned, MAX_BYTES).ok_or_else(mismatch)?;
+    let hash = canonical(transaction_hash, 32).ok_or_else(mismatch)?;
+    let payer = canonical(caller, 20).ok_or_else(mismatch)?;
+    let wire = canonical(signed, MAX_BYTES).ok_or_else(mismatch)?;
+    if template.first() != Some(&2)
+        || wire.first() != Some(&2)
+        || hash.len() != 32
+        || payer.len() != 20
+    {
+        return Err(mismatch());
+    }
+    let (root, tail) = node(&template[1..]).map_err(|_| mismatch())?;
+    let fields = children(root, 9).map_err(|_| mismatch())?;
+    if !tail.is_empty() || fields.len() != 9 {
+        return Err(mismatch());
+    }
+    let chain = u64_integer(fields[0]).map_err(|_| mismatch())?;
+    let (user, signing) = authenticate_evm_user_payload(
+        chain,
+        B256::from_slice(&hash),
+        Address::from_slice(&payer),
+        &wire,
+        MAX_BYTES,
+    )
+    .map_err(|_| mismatch())?;
+    let env = user.environment();
+    if signing != template
+        || !matches!(env.transact_to, TxKind::Call(_))
+        || !env.value.is_zero()
+        || !env.access_list.is_empty()
+        || env.data.len() > 128 * 1024
+    {
+        return Err(mismatch());
+    }
+    Ok(())
+}
+
 fn authenticate_bound_call(
     tx: &xone_execution_plan::Transaction,
     fees: &xone_execution_preparation::evm_rpc::BaseSplitFees,
@@ -331,13 +388,6 @@ fn authenticate_bound_call(
     abi_words: usize,
 ) -> Result<AuthenticatedCall> {
     const MAX_BYTES: usize = 512;
-    fn canonical(value: &str, max: usize) -> Option<Vec<u8>> {
-        let body = value.strip_prefix("0x")?;
-        if body.len() > max * 2 || body.bytes().any(|b| b.is_ascii_uppercase()) {
-            return None;
-        }
-        hex::decode(body).ok()
-    }
     let wire = canonical(signed, MAX_BYTES).ok_or_else(invalid)?;
     let hash = canonical(expected_hash, 32).ok_or_else(invalid)?;
     let caller = canonical(&tx.from, 20).ok_or_else(invalid)?;

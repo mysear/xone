@@ -47,6 +47,16 @@
         </select></label>
         <fieldset id="evmFeeOptions" hidden><legend>EVM交易费用上限</legend><label>Gas上限<input id="evmGasLimit" value="500000" inputmode="numeric" /></label><label>最高Gas单价（wei）<input id="evmMaxFee" value="3000000000" inputmode="numeric" /></label><label>优先费上限（wei）<input id="evmPriorityFee" value="1000000000" inputmode="numeric" /></label><label>最高网络费预算（wei）<input id="evmFeeBudget" value="1500000000000000" inputmode="numeric" /></label></fieldset><label>输入账户（可选：Token 默认 ATA，原生 SOL 默认用户）<input id="sourceAccount" autocomplete="off" /></label><label>输出账户（可选：Token 默认 ATA，原生 SOL 默认用户）<input id="destinationAccount" autocomplete="off" /></label><label class="auto-refresh"><input id="createDestinationAta" type="checkbox" /> 缺失收款 ATA 时加入创建指令（按 Token 扩展计租金）</label><label class="auto-refresh"><input id="wrapSourceSol" type="checkbox" /> 输入为 WSOL 时用 SOL 补足余额</label><label class="auto-refresh"><input id="refundWrappedSource" type="checkbox" /> 用独立临时WSOL输入账户，兑换后收回余量和租金</label><label class="auto-refresh"><input id="unwrapDestinationSol" type="checkbox" /> 将本次收到的WSOL解包为SOL（调用方即收款方）</label><label class="auto-refresh"><input id="simulatePreparation" type="checkbox" /> 只读模拟并核对实际到账</label><div class="execution-buttons"><button id="prepareButton" type="button" disabled>检查执行账户</button><button id="independentButton" type="button" class="secondary" disabled>独立本地模拟</button><button id="downloadButton" type="button" class="secondary" disabled>下载待签名交易</button></div><p id="preparation" class="details" aria-live="polite"></p><div class="wallet-panel"><h3>钱包签名与提交</h3><label>Wallet Standard 钱包<select id="walletSelect"><option value="">未发现钱包</option></select></label><div class="execution-buttons"><button id="walletConnect" type="button" class="secondary" disabled>连接钱包</button><button id="walletSign" type="button" class="secondary" disabled>仅请求签名</button></div><p id="walletStatus" class="details">先完成独立模拟，再由钱包用户确认签名。</p><label class="auto-refresh"><input id="confirmSubmission" type="checkbox" disabled /> 我确认当前链、币种、数量和收款方，提交已签名交易</label><div class="execution-buttons"><button id="walletSubmit" type="button" disabled>广播已签名交易</button></div></div>
         <div class="receipt-panel"><h3>交易回执</h3><div class="execution-buttons"><button id="receiptRefresh" type="button" class="secondary" disabled>刷新回执</button></div><p id="transactionReceipt" class="details" aria-live="polite">当前 Router 暂无已提交交易回执。</p>
+          <details id="preparedVerify" hidden>
+            <summary>核验已准备的 EVM 交易签名</summary>
+            <p class="details">管理员可将外部钱包签好的 type 2 交易发给下方 Router。任何拿到原文的人都可能广播交易。此处只核对签名和交易模板，不登记、不广播。</p>
+            <p id="preparedRouter" class="details"></p>
+            <label>交易哈希<input id="preparedHash" autocomplete="off" spellcheck="false" maxlength="66" /></label>
+            <label>已签名交易原文<input id="preparedWire" type="password" autocomplete="off" spellcheck="false" maxlength="2050" /></label>
+            <label class="auto-refresh"><input id="preparedTrust" type="checkbox" /> 我已核对网络、收付、费用和 Router 地址，同意发送原文供核签</label>
+            <button type="button" id="preparedCheck" disabled>仅核验签名</button>
+            <p id="preparedStatus" class="details" aria-live="polite"></p>
+          </details>
           <details id="receiptHistory">
             <summary>找回 Solana 交易</summary>
             <p class="details">管理员可查看此 Router 登记的交易，范围包括其他钱包。查询只读本地记录，刷新会向节点核对状态。两者都不会广播交易。</p>
@@ -164,6 +174,6 @@
       <div id="poolTable" class="pool-table"></div>
     </section>
   </main>
-  <script src="src/app.js?v=wallet-preflight" type="module"></script>
+  <script src="src/app.js?v=prepared-verify" type="module"></script>
 </body>
 </html>

@@ -347,3 +347,9 @@ Raydium CLMM经典SPL执行（阶段83，能力代码/20）：静态、奖励、
 Raydium已声明扩展模型执行（阶段84，能力代码/21）：Bitmap、自定义seed和动态费的完整状态接入经典SPL原swap_v2、显式ATA/WSOL、同次捕获模拟及钱包流程。45场景181项浏览器检查覆盖三个模型各三种收费模式，并核对扩展在剩余账户首位、可写且绑定当前池。复验入口为仓库根目录 `make -C integration rayclmm-advanced-execution-current-check`；本批33项冻结检查、162份API/162份回执/324次原交易及667项Chrome已通过本地限定验收，完整范围见根进度文档。
 
 EVM固定块准备（阶段88）：仅当链配置明确公布`execution.evmPreparation`时，页面提供Gas上限、最高Gas单价、优先费和网络费预算（wei），调用`POST /v1/quotes/{id}/prepare-evm`并下载完整待签名JSON。改变费用会撤销此前准备。此接口自行读取固定块RPC身份/状态/资金与pending nonce；来源级别为RPC观察，独立EVM执行及链特定费用尚未闭合。页面不使用Solana Wallet Standard签署EVM交易；核心服务不持钥、不签名、不广播。
+
+### 核验已准备的 EVM 交易签名
+
+配置了固定块准备的 Router02 或 Pancake V3 路径通过账户检查后，下载待签名交易并交给外部钱包复核。交易仍在有效期内时，在「交易回执」中展开「核验已准备的 EVM 交易签名」，填入钱包返回的交易哈希和完整的 type 2 已签名交易，均为带 `0x` 前缀的小写十六进制。核对付款人、网络、收付、费用和 Router 地址，再勾选确认并点击「仅核验签名」。
+
+任何取得交易原文的人都可能广播它。请只向自己信任的 Router 提交核签请求，使用 HTTPS 或本机回环地址。页面先核对交易模板和哈希，随后由 [Router 核签接口](../dex-router/crates/execution-preparation/README.md#verify-an-externally-signed-evm-preparation)恢复签名人。核签成功仅说明签名人与已准备交易一致。此操作不登记、不广播，也不重新检查实时余额和授权。更换报价或准备交易后，须按最新内容重新核对。

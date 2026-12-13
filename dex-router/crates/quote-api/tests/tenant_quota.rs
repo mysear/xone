@@ -301,7 +301,7 @@ async fn options_hide_restricted_modes_and_execution_endpoints() {
         json!({}),
     )
     .await;
-    for action in ["verify-signature", "submit"] {
+    for action in ["verify-signature", "verify-evm", "submit"] {
         denied(
             &api,
             "in-only",

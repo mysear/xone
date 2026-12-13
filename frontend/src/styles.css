@@ -20,16 +20,16 @@ button:disabled{opacity:.45;cursor:not-allowed}.toolbar{flex-wrap:wrap}.executio
 #evmFeeOptions { border: 1px solid var(--border, #2b3e62); border-radius: 12px; padding: 14px; margin: 0 0 14px; }
 #evmFeeOptions legend { padding: 0 6px; }
 
-#evmHistory, #evmRegistration { margin-top: 14px; }
-#evmRegistration .auto-refresh { white-space: normal; align-items: flex-start; }
-#evmRegistration .details { white-space: pre-wrap; overflow-wrap: anywhere; }
+#evmHistory, #evmRegistration, #preparedVerify { margin-top: 14px; }
+#evmRegistration .auto-refresh, #preparedVerify .auto-refresh { white-space: normal; align-items: flex-start; }
+#evmRegistration .details, #preparedVerify .details { white-space: pre-wrap; overflow-wrap: anywhere; }
 #evmRegistration .evm-reg-fees { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr)); gap: 0 10px; }
 #evmRegistration label { min-width: 0; }
 #evmHistoryChecks { min-width: 0; border: 1px solid #344b79; padding: 12px; border-radius: 10px; margin: 14px 0; font-size: 14px; }
 #evmHistoryChecks > div { display: flex; flex-wrap: wrap; gap: 0 16px; }
 #evmHistoryChecks small { color: #b9c6e2; }
 #evmHistoryReceipt { white-space: pre-wrap; overflow-wrap: anywhere; }
-#receiptHistory summary, #evmHistory summary, #evmRegistration summary { cursor: pointer; color: #7dd3fc; font-size: 14px; }
+#receiptHistory summary, #evmHistory summary, #evmRegistration summary, #preparedVerify summary { cursor: pointer; color: #7dd3fc; font-size: 14px; }
 #receiptHistory .history-filters { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 0 14px; }
 #receiptHistory .history-filters label:first-child { flex: 1 1 190px; min-width: 0; }
 #receiptHistory .auto-refresh { min-height: 36px; }

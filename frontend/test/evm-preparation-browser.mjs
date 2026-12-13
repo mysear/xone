@@ -11,7 +11,8 @@ const require=createRequire(import.meta.url),{chromium}=require(process.env.PLAY
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../..');
 const output=process.env.XONE_EVM_RPC_BROWSER_OUTPUT||path.join(root,'integration/artifacts/local/evm-rpc-browser');
 await mkdir(output,{recursive:true});const infoFile=path.join(output,'info.json');await rm(infoFile,{force:true});
-const allowed={'/':'index.html','/src/app.js':'src/app.js','/src/model.js':'src/model.js','/src/wallet.js':'src/wallet.js','/src/styles.css':'src/styles.css'};
+const {ethers}=require(path.join(root,'integration/.runtime/stable-reference/node_modules/ethers'));
+const allowed={'/':'index.html','/src/app.js':'src/app.js','/src/model.js':'src/model.js','/src/wallet.js':'src/wallet.js','/src/styles.css':'src/styles.css','/src/keccak.js':'src/keccak.js'};
 const server=createServer(async(req,res)=>{try{const file=allowed[new URL(req.url,'http://local').pathname];if(!file){res.writeHead(404);return res.end();}res.setHeader('Content-Type',file.endsWith('.js')?'application/javascript':file.endsWith('.css')?'text/css':'text/html');res.end(await readFile(path.join(root,'frontend',file)));}catch{res.writeHead(500);res.end();}});
 await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));const origin=`http://127.0.0.1:${server.address().port}`;
 const target=process.env.CARGO_TARGET_DIR||path.join(root,'dex-router/target');
@@ -50,6 +51,8 @@ try{
  await maxHops.fill('2');
  assert.match(await page.locator('#executionAddressHint').textContent(),/非零小写 EVM 地址/);
  assert(await page.locator('#evmFeeOptions').isVisible());assert(await page.locator('#sourceAccount').isHidden());assert(await page.locator('.wallet-panel').isHidden());report.checks.push('evm_fees_and_account_controls_are_chain_specific');
+ const wallet=ethers.Wallet.createRandom(),other=ethers.Wallet.createRandom();
+ const caller=wallet.address.toLowerCase();
  let exactIn;
  for(const kind of ['EXACT_IN','EXACT_OUT']){
   await page.selectOption('#quoteKind',kind);
@@ -86,7 +89,7 @@ try{
   await page.click('#prepareButton');
   await page.locator('#preparation').filter({hasText:'请填写调用方和收款方地址'}).waitFor();
   assert.equal(await page.locator('#error').textContent(),'');
-  await page.fill('#caller',info.request.caller);await page.fill('#recipient',info.request.recipient);
+  await page.fill('#caller',caller);await page.fill('#recipient',info.request.recipient);
   assert((await page.locator('#result').innerText()).includes(estimate.grossBuyAmount));
   report.checks.push(`${kind}_estimate_survives_address_changes_and_has_no_quote_id`);
   await page.waitForFunction(()=>!document.querySelector('#prepareButton').disabled);
@@ -99,7 +102,7 @@ try{
   assert.equal(funded.request().postDataJSON().kind,undefined);
   assert.equal(funded.request().postDataJSON().verification,'FAST');
   assert.equal(q.verification.level,'INDICATIVE');
-  assert.equal(funded.request().postDataJSON().caller,info.request.caller);
+  assert.equal(funded.request().postDataJSON().caller,caller);
   assert.equal(funded.request().postDataJSON().recipient,info.request.recipient);
   const prepRaw=await preparedResponse;const prep=await prepRaw.json();assert.equal(prepRaw.status(),200,JSON.stringify(prep));assert.equal(prep.ready,true);assert.equal(prep.quoteKind,kind);assert.equal(prep.quoteId,q.quoteId);assert.equal(prep.quoteViewId,q.quoteViewId);assert.equal(prep.signed,false);assert.equal(prep.submitted,false);assert.equal(prep.chainFeesComplete,false);assert.equal(prep.transaction.type,'0x2');report.checks.push(`${kind}_rpc_preparation_matches_current_quote`);
   await page.waitForFunction(()=>document.querySelector('#preparation').textContent.includes('EVM账户检查通过'));
@@ -118,6 +121,45 @@ try{
   const downloaded=page.waitForEvent('download');await page.click('#downloadButton');const download=await downloaded;const destination=path.join(output,`${kind}-download.json`);await download.saveAs(destination);assert.deepEqual(JSON.parse(await readFile(destination,'utf8')),prep);report.checks.push(`${kind}_download_preserves_rpc_and_unsigned_commitments`);
   await writeFile(path.join(output,`${kind}-preparation.json`),JSON.stringify(prep,null,2)+'\n');
   await page.screenshot({path:path.join(output,`${kind}-complete.png`),fullPage:true});
+  const unsigned=JSON.parse(await readFile(destination,'utf8')).unsignedTransaction;
+  const {type,chainId,to,value,data,nonce,gasLimit,maxFeePerGas,maxPriorityFeePerGas,accessList}=ethers.utils.parseTransaction(unsigned);
+  assert.equal(chainId,31337);
+  const template={type,chainId,to,value,data,nonce,gasLimit,maxFeePerGas,maxPriorityFeePerGas,accessList};
+  const url=info.api+'/v1/quotes/'+encodeURIComponent(q.quoteId)+'/preparations/'+prep.preparationHash+'/verify-evm';
+  const submitSignature=async signer=>{
+    const wire=await signer.signTransaction(template);
+    const digest=ethers.utils.keccak256(wire);
+    await page.fill('#preparedHash',digest);
+    await page.fill('#preparedWire',wire);
+    assert(await page.isDisabled('#preparedCheck'));
+    await page.check('#preparedTrust');
+    const response=page.waitForResponse(r=>r.url()===url && r.request().method()==='POST');
+    await page.click('#preparedCheck');
+    const raw=await response;
+    assert((await page.inputValue('#preparedWire'))==='');
+    assert(!await page.isChecked('#preparedTrust'));
+    assert(!(await raw.text()).includes(wire));
+    return raw;
+  };
+  await page.click('#preparedVerify summary');
+  const deniedSignature=await submitSignature(other);
+  assert(deniedSignature.status()>=400 && deniedSignature.status()<500);
+  await page.locator('#preparedStatus').filter({hasText:'核签未通过'}).waitFor();
+  const verifiedSignature=await submitSignature(wallet);
+  assert.equal(verifiedSignature.status(),200);
+  const signatureResult=await verifiedSignature.json();
+  assert.equal(signatureResult.signer,caller);
+  assert.equal(signatureResult.submitted,false);
+  assert.equal(signatureResult.productionReady,false);
+  await page.locator('#preparedStatus').filter({hasText:'签名和交易模板一致'}).waitFor();
+  assert(await page.isDisabled('#walletSubmit'));
+  await page.fill('#preparedWire','0x02');
+  await page.fill('#evmGasLimit','500001');
+  assert(await page.isHidden('#preparedVerify'));
+  assert((await page.inputValue('#preparedWire'))==='');
+  assert.equal(await page.textContent('#preparedStatus'),'');
+  await page.fill('#evmGasLimit','500000');
+  report.checks.push(kind+'_prepared_signature_wrong_signer_valid_signer_and_invalidation');
   const changeWire=async route=>{
     if(route.request().method()!=='POST')return route.continue();
     const response=await route.fetch(),p=await response.json();

@@ -54,3 +54,26 @@ retains no private key, performs no signing and sends no transaction. The API is
 The runtime capability `execution.evmPreparation` is separate from the qualified
 Solana preparation and wallet interfaces. Unsupported pools or missing configured
 code identities fail closed; funding/approval blockers return no unsigned wire.
+
+### Verify an externally signed EVM preparation
+
+For a ready Router02 or Pancake V3 preparation, an administrator can call
+`POST /v1/quotes/{id}/preparations/{hash}/verify-evm` on the same Router.
+Use the quote ID and the API's `preparationHash`. Send exactly two JSON string
+fields, `transactionHash` (32 bytes) and `signedTransaction` (the complete
+signed type 2 transaction), both lowercase hex with a `0x` prefix. Only send a
+signed transaction to a trusted Router over a protected connection. Anyone
+with the signed bytes can relay them. Keep request bodies out of access logs.
+
+The Router verifies the transaction hash, recovers the quoted payer and compares
+the signing payload byte for byte with the cached unsigned transaction. It
+rechecks the quote, view, state policy and preparation before returning
+`quoteId`, `preparationHash`, `transactionHash`, `signer`, `signatureVerified=true`,
+`templateMatched=true`, `submitted=false` and `productionReady=false`.
+A new preparation replaces the previous one, including when the new funding
+check reports blockers. After cache loss or expiry, obtain a fresh quote and
+review the new preparation before signing.
+
+The endpoint neither stores nor broadcasts the signed bytes. It does not
+refresh balances, allowance or nonce, attest chain-specific fees, enable a
+simulation worker for Pancake, or establish settlement.

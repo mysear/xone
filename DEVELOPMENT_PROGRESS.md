@@ -2284,6 +2284,12 @@ Base 双池与 Avalanche 单池、双跳核签请求支持 `persistBinding`。�
 
 [Base 双池](integration/artifacts/local/execution-round48.ME37VN/firstbase256.log)、[Avalanche 单池](integration/artifacts/local/execution-round48.ME37VN/firstsingle256.log)和[双跳](integration/artifacts/local/execution-round48.ME37VN/firstmixed256.log)共验证 15 笔成功、15 笔授权少一个原子单位时回滚、2 次余额不足拦截，另通过 15 笔表单回放和 42 项恢复核账。[前端单测](integration/artifacts/local/execution-round48.ME37VN/firstunit256.log)125 项通过，[核签](integration/artifacts/local/execution-round48.ME37VN/firstregister256/result.json)、[EVM 找回](integration/artifacts/local/execution-round48.ME37VN/firstevm256/result.json)和 [Solana 找回](integration/artifacts/local/execution-round48.ME37VN/firsthistory256/result.json)浏览器检查通过。浏览器使用受控节点，本地 VM 由适配器将块哈希转为高度。真实钱包、节点原生区块选择器、时限及主网结算待现场验收，未向外部网络广播。
 
+### 真实兑换第四十九轮（2026-12-13）
+
+[已准备交易核签](dex-router/crates/execution-preparation/README.md#verify-an-externally-signed-evm-preparation)接入 Router02 与 Pancake V3 的 ExactIn 和 ExactOut。[前端](frontend/README.md#核验已准备的-evm-交易签名)在用户确认后向当前 Router 提交外部已签名交易供核对。管理员接口复查报价、状态策略和准备缓存，核对交易哈希、恢复付款人并逐字节比较 type 2 签名载荷。不会持久化已签名原文、登记或广播。核签不刷新资金授权，不表示生产准入。
+
+[前端](integration/artifacts/local/execution-round49.WCuNaA/firstunit257.log)127 项、[接口及权限](integration/artifacts/local/execution-round49.WCuNaA/firstapi257.log)13 项、[签名](integration/artifacts/local/execution-round49.WCuNaA/finalauth257.log)7 项通过，依赖归档原件的 1 项忽略。[浏览器联调](integration/artifacts/local/execution-round49.WCuNaA/firstharness257/report.json)通过 28 项，含临时钱包签署两种方向下载的 V2 本地交易、拒绝错误签名人和费用变更失效。独立验收拒绝 44 个报告篡改反例。[既有登记回归](integration/artifacts/local/execution-round49.WCuNaA/firstregister257/result.json)通过。Pancake V3 使用实际绑定调用数据、合成费用和注入的仅核签缓存，BSC 节点资金读取到准备的完整联调及真实结算仍待验证。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

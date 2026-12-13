@@ -2,6 +2,83 @@ use super::*;
 use axum::{body::to_bytes, http::Request as HttpRequest};
 use tower::ServiceExt;
 use xone_domain::{scope_hash, v3};
+#[path = "../../tests/support/prepared_signing.rs"]
+mod prepared_signing;
+
+// Exercise the signature boundary with the actual bound Pancake calldata
+// and a synthetic fee envelope. No live BSC funding observation is implied.
+async fn verify_pancake_cache(
+    api: &Api,
+    quote: &Value,
+    binding: &Value,
+    key: &secp256k1::SecretKey,
+) {
+    use alloy_rlp::{Encodable, Header};
+    let tx = &binding["transaction"];
+    let bytes = |field: &str| hex::decode(&tx[field].as_str().unwrap()[2..]).unwrap();
+    let mut fields = Vec::new();
+    for n in [56u64, 1, 2, 3, 500_000] {
+        n.encode(&mut fields);
+    }
+    bytes("to").as_slice().encode(&mut fields);
+    0u8.encode(&mut fields);
+    bytes("data").as_slice().encode(&mut fields);
+    fields.push(0xc0);
+    let mut wire = vec![2];
+    Header {
+        list: true,
+        payload_length: fields.len(),
+    }
+    .encode(&mut wire);
+    wire.extend(fields);
+    let wire = format!("0x{}", hex::encode(wire));
+    let request = prepared_signing::signed_request(&json!({"unsignedTransaction":wire}), key);
+    let digest = hash(&wire).unwrap();
+    let prepared = Prepared::store(
+        api,
+        digest.clone(),
+        "f".repeat(64),
+        Payload::VerifyOnly(wire),
+    )
+    .unwrap();
+    assert!(prepared.worker_input().is_err());
+    let id = quote["quoteId"].as_str().unwrap();
+    if quote["kind"] == "EXACT_OUT" {
+        api.exact_out_cache
+            .lock()
+            .unwrap()
+            .get_mut(id)
+            .unwrap()
+            .evm_preparation = Some(prepared);
+    } else {
+        api.cache
+            .lock()
+            .unwrap()
+            .get_mut(id)
+            .unwrap()
+            .evm_preparation = Some(prepared);
+    }
+    let response = api
+        .handler()
+        .oneshot(
+            HttpRequest::post(format!("/v1/quotes/{id}/preparations/{digest}/verify-evm"))
+                .header("authorization", format!("Bearer {}", api.config.token))
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(request.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let verified: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+    assert_eq!(status, StatusCode::OK, "{:?}", verified["error"]);
+    assert_eq!(verified["signer"], tx["from"]);
+    assert_eq!(verified["transactionHash"], request["transactionHash"]);
+    assert_eq!(verified["signatureVerified"], true);
+    assert_eq!(verified["submitted"], false);
+    assert_eq!(verified["productionReady"], false);
+}
 
 // A controlled no-LM execution profile, not a claim about a deployed pool.
 // Keep the original tick ledger and amounts, derive its CREATE2 address using
@@ -85,7 +162,7 @@ async fn pancake_router_binds_both_single_directions() {
     let chain = &options["chains"][0];
     let router = &chain["pools"][0]["execution"]["evmRouter"];
     assert_eq!(router["pancakePoolHash"], hash(&pool).unwrap());
-    let caller = format!("0x{:040x}", 51);
+    let (key, caller) = prepared_signing::identity();
     for exact_out in [false, true] {
         let mut request = json!({
             "chainKey":pancake_v3::CHAIN, "caller":caller, "recipient":format!("0x{:040x}",52),
@@ -125,6 +202,7 @@ async fn pancake_router_binds_both_single_directions() {
         assert_eq!(binding["binding_hash"], hash(&body).unwrap());
         assert_eq!(binding["executor"], router["executor"]);
         assert_eq!(binding["pool_state_hash"], router["pancakePoolHash"]);
+        verify_pancake_cache(&api, &quote, &binding, &key).await;
         if let Some(dir) = std::env::var_os("XONE_API_EVM_PREPARATION_DIR") {
             let file = std::fs::File::create_new(
                 std::path::PathBuf::from(dir).join(format!("{name}.json")),

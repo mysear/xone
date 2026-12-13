@@ -731,6 +731,10 @@ impl Api {
                 "/v1/quotes/{id}/preparations/{hash}/simulate-evm",
                 post(evm_preparation::simulate),
             )
+            .route(
+                "/v1/quotes/{id}/preparations/{hash}/verify-evm",
+                post(evm_preparation::verify),
+            )
             .route("/v1/quotes/{id}/simulate", post(simulate_transaction))
             .route(
                 "/v1/quotes/{id}/compare-signed-op",

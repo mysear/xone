@@ -1694,7 +1694,7 @@ export function evmRegistrationRecord(build,transactionHash){
     status:'REGISTERED',revision:0,reorganizations:0,review:checked.review};
 }
 
-// All three supported calls exceed 55 bytes. Compare the original nine RLP
+// All supported calls exceed 55 bytes. Compare the original nine RLP
 // fields byte for byte. Router separately recovers the signer and hashes the wire.
 function registrationPayload(wire){
   registrationCheck(typeof wire==='string' && wire.length<=2050 && /^0x02f[89](?:[0-9a-f]{2})+$/.test(wire));
@@ -1722,6 +1722,20 @@ function checkSignedFields(unsigned,signed){
     suffix=suffix.slice(size*2);
   }
   registrationCheck(suffix==='');
+}
+
+export async function preparedSignatureRequest(p,transactionHash,signedTransaction){
+  registrationCheck(p?.ready===true && p.transaction?.type==='0x2' && evmHash(transactionHash));
+  checkSignedFields(p.unsignedTransaction,signedTransaction);
+  const {keccak256}=await import('./keccak.js');
+  registrationCheck(keccak256(signedTransaction)===transactionHash);
+  return {transactionHash,signedTransaction};
+}
+
+export function preparedSignatureMatches(p,transactionHash,response){
+  return p?.ready===true && evmHash(transactionHash) && response!=null &&
+    sameJson(response,{quoteId:p.quoteId,preparationHash:p.preparationHash,transactionHash,
+      signer:p.transaction.from,signatureVerified:true,templateMatched:true,submitted:false,productionReady:false});
 }
 
 export function evmRegistrationRequestSigned(result,chainKey,quoteId,fees,transactionHash,signedTransaction,persistBinding){
