@@ -67,7 +67,9 @@
           </details>
           <details id="evmRegistration">
             <summary>EVM 外部钱包核签</summary>
-            <p class="details">管理员可复查费用，下载未签名交易，交给外部钱包核对并签名。报价有效期可能仅 5 秒，请先填写费率，过期后重新取价。此处不会签名或广播。</p>
+            <p class="details">报价有效期可能仅 5 秒。请先填写费率，可提前连接支持 eth_signTransaction 的浏览器钱包。也可下载交易交给外部钱包签名。页面不会广播。</p>
+            <button id="evmRegConnect" type="button" class="secondary">连接 EVM 钱包</button>
+            <p id="evmRegWallet" class="details" aria-live="polite">未连接。仅可对当前交易报价请求钱包签名。</p>
             <label>交易网络
               <select id="evmRegChain">
                 <option value="evm:8453">Base · V3 拆单</option>
@@ -86,7 +88,8 @@
               <button id="evmRegDownload" type="button" class="secondary" disabled>下载未签名交易</button>
             </div>
             <p id="evmRegPreview" class="details" aria-live="polite"></p>
-            <p class="details">只粘贴钱包返回的 0x02 开头的已签名交易。切勿输入私钥或助记词。交易原文可用于广播，仅交给可信 Router。</p>
+            <button id="evmRegSign" type="button" class="secondary" disabled>请求钱包仅签名</button>
+            <p class="details">请在钱包中核对交易。签名后会填入哈希和交易原文，也可手动填写钱包返回的 0x02 开头的已签名交易。切勿输入私钥或助记词。交易原文可用于广播，仅交给可信 Router。</p>
             <label>交易哈希<input id="evmRegHash" autocomplete="off" spellcheck="false" disabled /></label>
             <label>已签名交易<input id="evmRegWire" type="password" autocomplete="off" spellcheck="false" disabled /></label>
             <label class="auto-refresh"><input id="evmRegPersist" type="checkbox" disabled /> 核签通过后在 Router 登记交易绑定，供后续找回</label>
@@ -157,6 +160,6 @@
       <div id="poolTable" class="pool-table"></div>
     </section>
   </main>
-  <script src="src/app.js?v=evm-registration" type="module"></script>
+  <script src="src/app.js?v=evm-wallet" type="module"></script>
 </body>
 </html>

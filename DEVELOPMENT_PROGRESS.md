@@ -2244,6 +2244,12 @@ Base 双池与 Avalanche 单池、双跳核签请求支持 `persistBinding`。�
 
 [前端单测](integration/artifacts/local/execution-round42.tGZb9M/finalunit250.log)通过 95 项。[核签](integration/artifacts/local/execution-round42.tGZb9M/finalregister250/result.json)、[EVM 找回](integration/artifacts/local/execution-round42.tGZb9M/finalevm250/result.json)和 [Solana 找回](integration/artifacts/local/execution-round42.tGZb9M/finalhistory250/result.json)三组受控浏览器回归均通过，广播 0 次。[Base](integration/artifacts/local/execution-round42.tGZb9M/finalbase250.log)、[Avalanche 单池](integration/artifacts/local/execution-round42.tGZb9M/finalsingle250.log)和[双跳](integration/artifacts/local/execution-round42.tGZb9M/finalmixed250.log)本地联调通过 15 组核签登记检查，每组均拒绝替换原报价收款人，另通过 12 组历史回执检查。示例报价有效期 5 秒，人工核签可能超时。真实钱包操作、广播和主网结算待现场验收。
 
+### 真实兑换第四十三轮（2026-12-13）
+
+[EVM 外部钱包核签](frontend/README.md#evm-外部钱包核签)增加浏览器钱包连接和仅签名。可在取价前连接。当前报价复查通过且付款人、网络匹配后，由用户点击请求钱包签名。页面核对 type 2 交易字段和签名编码，计算交易哈希，回填后仍需单独确认才能发送给 Router。钱包不支持仅签名时保留手工流程，没有广播回退。
+
+[前端单测](integration/artifacts/local/execution-round43.DJn7J9/finalunit251.log)通过 103 项。[核签](integration/artifacts/local/execution-round43.DJn7J9/finalregister251/result.json)、[EVM 找回](integration/artifacts/local/execution-round43.DJn7J9/finalevm251/result.json)、[Solana 找回](integration/artifacts/local/execution-round43.DJn7J9/finalhistory251/result.json)三组受控浏览器检查通过，广播 0 次。[Base](integration/artifacts/local/execution-round43.DJn7J9/finalbase251.log)、[Avalanche 单池](integration/artifacts/local/execution-round43.DJn7J9/finalsingle251.log)和[双跳](integration/artifacts/local/execution-round43.DJn7J9/finalmixed251.log)通过 15 组钱包参数、交易哈希与登记检查及 12 组回执检查。独立验收另对照 0 至 1024 字节的 Keccak-256 结果并验证 12 项过期拒绝。浏览器注入受控当前报价，历史回放固定时钟。真实钱包兼容性、5 秒期限内完成操作及主网结算待现场验收。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

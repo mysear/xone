@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {isDeepStrictEqual} from 'node:util';
+import {signEvmTransaction} from '../src/evm-wallet.js';
 import {
   evmRegistrationRequest,evmRegistrationPreview,evmRegistrationRequestSigned,evmRegistrationResult
 } from '../src/model.js';
@@ -30,6 +31,33 @@ try {
   assert(/^0x[0-9a-f]{40}$/i.test(original));
   changed.executionBinding.recipient='0x'+(original[2]==='a'?'b':'a')+original.slice(3);
   assert.throws(()=>evmRegistrationPreview(build,...args,changed));
+  step='wallet signing';
+  const quantity=value=>'0x'+BigInt(value).toString(16);
+  const chainId=quantity(base?8453:43114);
+  const {from,to,data}=build.transaction;
+  const expected={type:'0x2',chainId,from,to,data,value:'0x0',nonce:quantity(estimate.nonce),
+    gas:quantity(fees.gasLimit),maxFeePerGas:quantity(fees.maxFeePerGas),
+    maxPriorityFeePerGas:quantity(fees.maxPriorityFeePerGas),accessList:[]};
+  const calls=[];
+  const provider={async request({method,params}){
+    calls.push(method);
+    if(method==='eth_accounts')return [from];
+    if(method==='eth_chainId')return chainId;
+    assert(method==='eth_signTransaction' && isDeepStrictEqual(params,[expected]));
+    return signedTransaction;
+  }};
+  const expiresAtMs=Math.min(bound.expiresAtMs,quote.validity.expiresAtMs);
+  // Archived quotes have historical deadlines. Replay within that window.
+  const now=Date.now;
+  try {
+    Date.now=()=>expiresAtMs-1;
+    const wallet=await signEvmTransaction(provider,{result:build,preview:bound,quote,expiresAtMs,
+      terms:{chainKey:chain,quoteId:build.quoteId,fees}},()=>true);
+    assert(wallet.transactionHash===transactionHash && wallet.signedTransaction===signedTransaction);
+    assert(calls.filter(method=>method==='eth_signTransaction').length===1);
+  } finally {
+    Date.now=now;
+  }
   for(const [persist,response] of [[false,checked],[true,registered]]){
     step='signed request';
     const body=evmRegistrationRequestSigned(build,...args,transactionHash,signedTransaction,persist);

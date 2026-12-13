@@ -1,11 +1,12 @@
 /** Intercept every browser request. Only public synthetic fixtures are used. */
 import assert from 'node:assert/strict';
-import {mkdir,writeFile} from 'node:fs/promises';
+import {mkdir,readFile,writeFile} from 'node:fs/promises';
 import {createRequire} from 'node:module';
 import {isDeepStrictEqual} from 'node:util';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {registrationFixture} from './evm-registration-fixture.js';
+import {keccak256} from '../src/keccak.js';
 
 const {chromium}=createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE||'playwright');
 const frontend=fileURLToPath(new URL('../',import.meta.url));
@@ -31,7 +32,14 @@ try {
         return route.fulfill({json,status});
     }else if(url.origin===origin && req.method()==='GET'){
       if(name==='/favicon.ico')return route.fulfill({status:204});
-      if(['/', '/src/app.js','/src/model.js','/src/wallet.js','/src/styles.css'].includes(name))
+      // Seed only the previous step's quote. Keep the preview, wallet and
+      // consent handlers unchanged and exercise them through the real DOM.
+      if(name==='/src/app.js'){
+        const source=await readFile(path.join(frontend,name),'utf8');
+        return route.fulfill({contentType:'application/javascript',
+          body:source+'\nwindow.seedQuote=q=>{state.quote=q;};'});
+      }
+      if(['/', '/src/model.js','/src/wallet.js','/src/evm-wallet.js','/src/keccak.js','/src/styles.css'].includes(name))
         return route.fulfill({path:path.join(frontend,name==='/'?'index.html':name)});
       if(name==='/v1/quote-options'||name==='/alt/v1/quote-options')
         return route.fulfill({json:{chains:[base,avax].map(chainKey=>({chainKey,ready:false,pools:[],tokens:[]})),limits:{maxHops:4}}});
@@ -54,13 +62,15 @@ try {
     await received;
     assert(!reply && unexpected===0);
   }
-  async function build(f){
+  async function build(f,current=false){
     await field('Chain').selectOption(f.chainKey);
     await field('Quote').fill(f.quoteId);
     await field('Gas').fill(f.fees.gasLimit);
     await field('MaxFee').fill(f.fees.maxFeePerGas);
     await field('Priority').fill(f.fees.maxPriorityFeePerGas);
     assert(await field('Download').isDisabled());
+    if(current)await field('Current').click();
+    assert(await field('Sign').isDisabled());
     await action(f,'Build',{[f.chainKey===base?'checkBaseFees':'checkLfjLatest']:f.fees},f.result);
     await page.waitForFunction(()=>!document.querySelector('#evmRegDownload').disabled);
     assert((await field('Preview').innerText()).includes('预估网络费'));
@@ -91,8 +101,13 @@ try {
     assert(!await field('Hash').inputValue());
     assert(!await field('Preview').innerText());
   }
-  async function verify(f,persist,denied=false){
-    await confirm(f,persist);
+  async function verify(f,persist,denied=false,fromWallet=false){
+    if(fromWallet){
+      assert(await field('Hash').inputValue()===f.transactionHash);
+      assert(await field('Wire').inputValue()===f.signedTransaction);
+      assert(!await field('Trust').isChecked() && await field('Verify').isDisabled());
+      await field('Trust').check();
+    }else await confirm(f,persist);
     const request={fees:f.fees,transactionHash:f.transactionHash,bindingHash:f.result.bindingHash,
       signedTransaction:f.signedTransaction,persistBinding:persist};
     const verified=structuredClone(f.verified);
@@ -151,15 +166,80 @@ try {
   await page.fill('#apiBase',origin);
   await page.dispatchEvent('#apiBase','change');
   await restored;
+  await page.evaluate(({account,raw})=>{
+    const listeners=new Map();
+    const wallet=window.testWallet={methods:[],deny:true,delay:false,release:null,
+      emit(event,data){for(const fn of listeners.get(event)||[])fn(data);}};
+    window.ethereum={
+      on(event,fn){
+        if(!listeners.has(event))listeners.set(event,new Set());
+        listeners.get(event).add(fn);
+      },
+      removeListener(event,fn){listeners.get(event)?.delete(fn);},
+      async request({method}){
+        wallet.methods.push(method);
+        if(method==='eth_requestAccounts'||method==='eth_accounts')return [account];
+        if(method==='eth_chainId')return '0x2105';
+        if(method==='eth_signTransaction'){
+          if(wallet.deny)throw Error(raw);
+          if(wallet.delay)await new Promise(resolve=>{wallet.release=resolve;});
+          return raw;
+        }
+        throw Error('Unexpected wallet method');
+      }
+    };
+  },{account:f.result.transaction.from,raw:f.signedTransaction});
+  async function connect(){
+    await field('Connect').click();
+    await page.waitForFunction(account=>document.querySelector('#evmRegWallet').textContent.includes(account),
+      f.result.transaction.from);
+  }
+  await connect();
+  await build(f);
+  assert(await field('Sign').isDisabled()); // Pasted ID alone cannot authorize a wallet request.
+  await page.evaluate(q=>window.seedQuote(q),f.quote);
+  await build(f,true);
+  assert(await field('Sign').isEnabled());
+  assert(!await page.evaluate(()=>testWallet.methods.includes('eth_signTransaction')));
+  await field('Sign').click();
+  await page.waitForFunction(()=>!document.querySelector('#evmRegSign').disabled);
+  assert(!await field('Wire').inputValue() && !await field('Hash').inputValue());
+  assert(!((await field('Status').innerText()).includes(f.signedTransaction)));
+  assert(await field('Verify').isDisabled());
+  await page.evaluate(()=>{testWallet.deny=false;});
+  await field('Sign').click();
+  await page.waitForFunction(()=>document.querySelector('#evmRegWire').value.length>0);
+  const walletFixture=structuredClone(f);
+  walletFixture.transactionHash=keccak256(f.signedTransaction);
+  walletFixture.verified.signedEnvelope.transactionHash=walletFixture.transactionHash;
+  await verify(walletFixture,false,false,true);
+  for(const [event,data] of [['accountsChanged',[]],['chainChanged','0xa86a']]){
+    if(event==='chainChanged')await connect();
+    await build(f,true);
+    await page.evaluate(()=>{testWallet.delay=true;testWallet.release=null;});
+    await field('Sign').click();
+    await page.waitForFunction(()=>!!testWallet.release);
+    await page.evaluate(([event,data])=>{
+      testWallet.emit(event,data);
+      testWallet.release();
+    },[event,data]);
+    assert(!await field('Hash').inputValue() && !await field('Wire').inputValue());
+    assert(await field('Verify').isDisabled() && await field('Sign').isDisabled());
+  }
+  const methods=await page.evaluate(()=>testWallet.methods);
+  assert(methods.every(m=>['eth_requestAccounts','eth_accounts','eth_chainId','eth_signTransaction'].includes(m)));
+  assert.equal(methods.filter(m=>m==='eth_signTransaction').length,4);
+  await page.evaluate(()=>window.seedQuote(null));
   await build(f);
   await confirm(f,false);
   await page.clock.fastForward(600000);
   await cleared();
   assert((await field('Status').innerText()).includes('过期'));
-  assert.equal(requests,9);
+  assert.equal(requests,14);
   assert.equal(unexpected,0);
   assert.equal(errors,0);
-  const report={passed:true,controlledRouter:true,builds:6,verifyOnly:1,registered:1,denied:1,
+  const report={passed:true,controlledRouter:true,builds:10,verifyOnly:2,registered:1,denied:1,
+    walletSigned:1,walletRefused:1,lateWalletResultsRejected:2,pastedIdSigningDisabled:true,
     hashReconfirmation:true,routerReset:true,expired:true,broadcasts:0};
   await writeFile(path.join(output,'result.json'),JSON.stringify(report,null,2));
   console.log(JSON.stringify(report));

@@ -282,6 +282,8 @@ LFJ 单池和双跳签名专项还会用同一批临时交易验证 `POST /v1/tr
 
 核签与登记页面的联调可在仓库根目录设置 `export XONE_EVM_REGISTRATION_CHECK="$PWD/frontend/test/evm-registration-contract.mjs"` 后运行同一批签名专项。此开关让本地测试进程通过标准输入将临时钱包生成的交易和 Router 返回的构建、核签、登记结果交给前端函数。测试核对请求字段、交易绑定及登记选择，不保存签名原文。只使用仓库内的测试脚本与临时合成交易。另用 `node frontend/test/evm-registration-browser.mjs` 验证页面交互。
 
+签名专项也会把本地合成交易作为模拟钱包的 `eth_signTransaction` 响应，逐项检查发给钱包的 type 2 交易，并将前端计算的交易哈希与测试钱包的结果对照。历史报价回放将时钟固定在有效期内。浏览器脚本使用受控报价和钱包，检查签名与发送给 Router 的确认步骤。两项检查均无法证明真实钱包支持仅签名，或用户能在 5 秒内完成确认。
+
 在仓库根目录执行 `export XONE_EVM_HISTORY_CHECK="$PWD/frontend/test/evm-history-contract.mjs"` 后运行上述 Avalanche 单池、双跳和下文 Base 签名专项，可同时检查前端与 Router 的数据格式。测试从日志列表选出成交记录，将交易哈希和绑定摘要交给对应的单笔回执接口，再通过标准输入把两次接口响应交给页面使用的校验与展示函数。浏览器交互可另用 `node frontend/test/evm-history-browser.mjs` 检查，浏览器用例采用受控响应。
 
 批量刷新用例还覆盖 `checks` 的首次启用和重启恢复。Base 在待打包时开启双节点逐池核账，重启后让见证节点在两池间错分一个原子单位，检查拒绝写入并在两端一致后恢复。Avalanche 从登记记录开启终局与代币证明检查，分别用错误余额、账户证明、代币存储证明及不足的终局证据验证失败时日志不变，再通过单笔接口复核已保存的检查项。

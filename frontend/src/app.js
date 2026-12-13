@@ -1201,14 +1201,35 @@ for(const id of ['evmHistoryNext','evmHistoryContinue']){
 // External-wallet handoff is independent of the Solana signing state. Keep
 // only the unsigned build in memory. Never put the wire into a status message.
 const reg=id=>$('evmReg'+id);
-const registration={pending:null,build:null,quote:null,expiry:null};
+const registration={pending:null,build:null,quote:null,expiry:null,signing:null};
+let evmWallet=null;
+function walletMatches(build){
+  return Boolean(evmWallet?.account && build?.quote && build.quote===state.quote &&
+    evmWallet.account===build.result.transaction.from && evmWallet.chainKey===build.terms.chainKey &&
+    Date.now()<build.expiresAtMs);
+}
 function registrationControls(){
-  const busy=Boolean(registration.pending), ready=Boolean(registration.build) && !busy;
+  const busy=Boolean(registration.pending || registration.signing), ready=Boolean(registration.build) && !busy;
+  reg('Connect').disabled=Boolean(registration.pending || (evmWallet && !evmWallet.account));
+  reg('Connect').textContent=evmWallet?.account?'断开 EVM 钱包':'连接 EVM 钱包';
+  reg('Sign').disabled=!ready || !walletMatches(registration.build);
+  if(evmWallet?.account){
+    const mismatch=registration.build?.quote && !walletMatches(registration.build);
+    reg('Wallet').textContent=evmWallet.chainKey+' · '+evmWallet.account+
+      (mismatch?'\n请连接与当前报价付款人和网络一致的钱包。':'');
+  }
   reg('Build').disabled=busy;
   for(const id of ['Download','Hash','Wire','Persist']) reg(id).disabled=!ready;
   reg('Trust').disabled=!ready || !reg('Hash').value.trim() || !reg('Wire').value;
   reg('Verify').disabled=reg('Trust').disabled || !reg('Trust').checked;
   reg('Verify').textContent=reg('Persist').checked?'核签并登记':'仅核签';
+}
+function resetRegistrationSignature(){
+  registration.signing=null;
+  reg('Hash').value='';
+  reg('Wire').value='';
+  reg('Trust').checked=false;
+  reg('Persist').checked=false;
 }
 function clearRegistration(message=''){
   const uncertain=registration.pending && registration.build && reg('Persist').checked;
@@ -1217,10 +1238,7 @@ function clearRegistration(message=''){
   registration.pending=null;
   registration.build=null;
   registration.quote=null;
-  reg('Hash').value='';
-  reg('Wire').value='';
-  reg('Trust').checked=false;
-  reg('Persist').checked=false;
+  resetRegistrationSignature();
   reg('Preview').textContent='';
   reg('Address').textContent='';
   reg('Status').textContent=uncertain
@@ -1279,6 +1297,7 @@ for(const id of ['Quote','Gas','MaxFee','Priority','Chain','apiBase','apiToken']
 }
 for(const id of ['Hash','Wire','Persist']){
   reg(id).addEventListener('input',()=>{
+    if(registration.signing) resetRegistrationSignature();
     reg('Trust').checked=false;
     reg('Status').textContent='';
     reg('History').hidden=true;
@@ -1286,7 +1305,90 @@ for(const id of ['Hash','Wire','Persist']){
   });
 }
 reg('Trust').addEventListener('change',registrationControls);
-window.addEventListener('pagehide',()=>clearRegistration());
+const walletEvents=['accountsChanged','chainChanged','disconnect'];
+function disconnectEvmWallet(message){
+  const wallet=evmWallet;
+  evmWallet=null;
+  reg('Wallet').textContent=message;
+  // A denied connection must not erase an independent manual handoff.
+  if(wallet?.account) clearRegistration();
+  if(wallet?.changed){
+    for(const event of walletEvents){
+      try{wallet.provider.removeListener(event,wallet.changed);}
+      catch{ /* Detached wallets cannot affect a later connection. */ }
+    }
+  }
+}
+window.addEventListener('pagehide',()=>{
+  if(!evmWallet?.account) clearRegistration();
+  disconnectEvmWallet('未连接。');
+});
+reg('Connect').addEventListener('click',async()=>{
+  if(registration.pending) return;
+  if(evmWallet){
+    disconnectEvmWallet('已断开本页的钱包连接。');
+    return;
+  }
+  const wallet={};
+  evmWallet=wallet;
+  reg('Wallet').textContent='正在连接钱包…';
+  registrationControls();
+  try{
+    const provider=window.ethereum;
+    if(!window.isSecureContext || !provider?.request || !provider.on || !provider.removeListener){
+      evmWallet=null;
+      reg('Wallet').textContent='请在安全页面连接浏览器钱包，或使用手动签名。';
+      return;
+    }
+    const {connectEvmWallet,signEvmTransaction}=await import('./evm-wallet.js');
+    if(evmWallet!==wallet) return;
+    const {account,chainKey}=await connectEvmWallet(provider);
+    if(evmWallet!==wallet) return;
+    const changed=()=>{
+      if(evmWallet===wallet) disconnectEvmWallet('钱包账户、网络或连接已变化，请重新连接并复查交易。');
+    };
+    Object.assign(wallet,{provider,signEvmTransaction,changed});
+    for(const event of walletEvents){
+      provider.on(event,changed);
+      if(evmWallet!==wallet) return;
+    }
+    if(window.ethereum!==provider){changed();return;}
+    Object.assign(wallet,{account,chainKey});
+  }catch{
+    if(evmWallet===wallet) disconnectEvmWallet('连接失败，请确认钱包已授权并选择 Base 或 Avalanche。也可使用手动签名。');
+  }finally{
+    registrationControls();
+  }
+});
+reg('Sign').addEventListener('click',async()=>{
+  const build=registration.build,wallet=evmWallet;
+  if(registration.signing || !registrationCurrent(build) || !walletMatches(build)) return;
+  resetRegistrationSignature();
+  const attempt={};
+  registration.signing=attempt;
+  registrationControls();
+  reg('Status').textContent='请在钱包中核对交易并确认仅签名…';
+  const current=()=>{
+    if(registration.signing!==attempt || registration.build!==build || evmWallet!==wallet) return false;
+    if(window.ethereum!==wallet.provider){wallet.changed();return false;}
+    return registrationCurrent(build) && walletMatches(build);
+  };
+  try{
+    const signed=await wallet.signEvmTransaction(wallet.provider,build,current);
+    if(!current()) return;
+    reg('Hash').value=signed.transactionHash;
+    reg('Wire').value=signed.signedTransaction;
+    reg('Trust').checked=false;
+    reg('Status').textContent='钱包已返回签名，尚未发送给 Router。请核对交易和 Router 地址后确认。';
+  }catch{
+    if(registration.signing===attempt) reg('Status').textContent='钱包未完成签名。请确认账户、网络和仅签名支持，或使用手动签名。';
+  }finally{
+    if(registration.signing===attempt){
+      registration.signing=null;
+      registrationControls();
+    }
+  }
+});
 reg('Download').addEventListener('click',()=>{
   const build=registration.build;
   if(!registrationCurrent(build)) return;
@@ -1305,7 +1407,7 @@ reg('History').addEventListener('click',()=>{
 });
 
 async function registrationAction(verify){
-  if(registration.pending || connectionKey()!==connectionRevision.key) return;
+  if(registration.pending || registration.signing || connectionKey()!==connectionRevision.key) return;
   if(coolingDown()){reg('Status').textContent='Router 正在限流，请稍后重试。';return;}
   if(!verify) clearRegistration();
   const build=registration.build, connection=connectionRevision;
@@ -1369,7 +1471,7 @@ async function registrationAction(verify){
       clearRegistration('交易已过期，请重新取价。');
       return;
     }
-    registration.build={result,terms,connection,preview,expiresAtMs};
+    registration.build={result,terms,connection,preview,expiresAtMs,quote};
     registration.expiry=setTimeout(()=>clearRegistration('交易已过期，请重新取价。'),
       Math.min(2147483647,expiresAtMs-Date.now()));
     const scope=quote?'已对照当前交易报价。':
