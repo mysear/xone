@@ -3,19 +3,43 @@ use super::{
     evm_approval, exact_out, failure, load_simulation_quote, local_simulation::Selection, now_ms,
     Api, HttpError,
 };
+use serde::{de, Deserialize};
 use serde_json::{json, Value};
 use std::time::Instant;
 use xone_domain::{err, hash, Result};
 use xone_execution_plan::base_v3_split::{self, BoundSwap, Executor};
-use xone_execution_preparation::evm_rpc::{self, BaseSplitObservation};
+use xone_execution_preparation::evm_rpc::{self, BaseSplitFees, BaseSplitObservation};
 
 const BASE: &str = "evm:8453";
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Mode {
+#[derive(Clone, Copy)]
+pub(super) enum Mode<'a> {
     Template,
     Funding,
-    Simulation,
+    Simulation(Option<&'a BaseSplitFees>),
+}
+
+// Missing opts out. Require an object when present, including duplicate-key
+// checks from the fee type, without accepting Serde's positional array form.
+pub(super) fn fee_request<'de, D: de::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<BaseSplitFees>, D::Error> {
+    struct Fees;
+    impl<'de> de::Visitor<'de> for Fees {
+        type Value = BaseSplitFees;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a Base fee request object")
+        }
+
+        fn visit_map<M: de::MapAccess<'de>>(
+            self,
+            map: M,
+        ) -> std::result::Result<Self::Value, M::Error> {
+            BaseSplitFees::deserialize(de::value::MapAccessDeserializer::new(map))
+        }
+    }
+    deserializer.deserialize_map(Fees).map(Some)
 }
 
 fn matches_routes(cached: &Selection) -> bool {
@@ -31,7 +55,7 @@ pub(super) async fn build(
     api: &Api,
     id: &str,
     deadline: Instant,
-    mode: Mode,
+    mode: Mode<'_>,
 ) -> std::result::Result<Option<Value>, HttpError> {
     let config = &api.config.config;
     let Some(executor) = config.api.base_v3_split_execution.get(BASE) else {
@@ -80,7 +104,7 @@ pub(super) async fn build(
     let bound = api
         .replay_for_build(deadline, || bind(&cached, &executor))
         .map_err(failure)?;
-    let observation = if mode == Mode::Template {
+    let observation = if matches!(mode, Mode::Template) {
         None
     } else {
         api.check_cached_state_policy(view, quote, deadline)
@@ -99,7 +123,7 @@ pub(super) async fn build(
             .clone()
             .try_acquire_owned()
             .map_err(|_| failure(err("RATE_LIMITED")))?;
-        let observed = if mode == Mode::Simulation {
+        let observed = if let Mode::Simulation(fees) = mode {
             let (input, output) = match &cached {
                 Selection::ExactIn(c) => {
                     let a = &c.plan.allocation;
@@ -110,16 +134,30 @@ pub(super) async fn build(
                     (&a.required_input, &a.target_output)
                 }
             };
-            evm_rpc::simulate_base_v3_split(
-                url,
-                &chain.genesis_hash,
-                &view.reference,
-                &bound,
-                input,
-                output,
-                deadline,
-            )
-            .await
+            if let Some(fees) = fees {
+                evm_rpc::estimate_base_v3_split(
+                    url,
+                    &chain.genesis_hash,
+                    &view.reference,
+                    &bound,
+                    input,
+                    output,
+                    fees,
+                    deadline,
+                )
+                .await
+            } else {
+                evm_rpc::simulate_base_v3_split(
+                    url,
+                    &chain.genesis_hash,
+                    &view.reference,
+                    &bound,
+                    input,
+                    output,
+                    deadline,
+                )
+                .await
+            }
         } else {
             evm_rpc::observe_base_v3_split(
                 url,
@@ -210,7 +248,7 @@ fn template(
     q: &Value,
     bound: &BoundSwap,
     observed: Option<&BaseSplitObservation>,
-    mode: Mode,
+    mode: Mode<'_>,
 ) -> Result<Value> {
     let authority = if observed.is_some() {
         "FIXED_BLOCK_RPC"
@@ -234,11 +272,22 @@ fn template(
         Some(_) => "INSUFFICIENT",
         None => "UNKNOWN",
     };
-    let mut blockers = vec![
-        "INDEPENDENT_EXECUTION_REQUIRED",
-        "OP_FEES_UNKNOWN",
-        "LIVE_STATE_CHECK_REQUIRED",
-    ];
+    let mut blockers = vec!["INDEPENDENT_EXECUTION_REQUIRED"];
+    let op_fees = if matches!(mode, Mode::Simulation(Some(_))) {
+        let estimate = observed
+            .filter(|o| o.simulation.is_some() && o.gas_estimate.is_some())
+            .and_then(|o| o.fees.as_ref())
+            .ok_or_else(|| err("BASE_V3_SPLIT_SIMULATION_INCOMPLETE"))?;
+        blockers.push("OP_FEES_UNVERIFIED");
+        if !estimate.native_balance_covers_estimate {
+            blockers.push("CALLER_NATIVE_BALANCE_REQUIRED");
+        }
+        json!({"status":"ESTIMATED","authority":authority,"estimate":estimate})
+    } else {
+        blockers.push("OP_FEES_UNKNOWN");
+        json!({"status":"UNKNOWN"})
+    };
+    blockers.push("LIVE_STATE_CHECK_REQUIRED");
     if observed.is_none() {
         blockers.push("DEPLOYMENT_UNVERIFIED");
     }
@@ -257,11 +306,11 @@ fn template(
         "authority":authority, "deploymentVerified":observed.is_some(), "callerApproval":approval,
         "callerBalance":{"owner":a.owner, "token":a.token, "requiredInput":a.amount, "status":balance,
             "observedBalance":observed.map(|o| &o.balance), "authority":authority},
-        "opFees":{"status":"UNKNOWN"}, "executorFee":{"amount":"0","recipient":null},
+        "opFees":op_fees, "executorFee":{"amount":"0","recipient":null},
         "verified":false, "ready":false, "productionReady":false, "independentExecutionVerified":false,
         "requiresSignature":true, "signed":false, "submitted":false, "blockers":blockers,
     });
-    if mode == Mode::Simulation {
+    if matches!(mode, Mode::Simulation(_)) {
         let o = observed.ok_or_else(|| err("BASE_V3_SPLIT_SIMULATION_INCOMPLETE"))?;
         let simulation = o.simulation.as_ref();
         let funded = o.balance >= a.amount && o.allowance >= a.amount;

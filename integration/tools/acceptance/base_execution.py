@@ -13,8 +13,9 @@ from grid_v3 import write_new
 
 def http_binding(row, key):
     q, expected, result = row['response'], row['bound'], row[key]
-    simulated = key == 'simulationBuild'
-    funded = key in ('fundingBuild', 'simulationBuild')
+    fees = key == 'feeBuild'
+    simulated = fees or key == 'simulationBuild'
+    funded = simulated or key == 'fundingBuild'
     authority = 'FIXED_BLOCK_RPC' if funded else 'QUOTE_PLAN'
     require(result['buildHash'] == canonical({k: v for k, v in result.items() if k != 'buildHash'})
             and result['binding'] == expected and result['bindingHash'] == expected['binding_hash']
@@ -25,7 +26,8 @@ def http_binding(row, key):
                                                  'executionBindingHash', 'routeSettlementHash')),
             'Base HTTP build binding')
     require(result['authority'] == authority and result['deploymentVerified'] is funded
-            and result['requiresSignature'] is True and result['opFees']['status'] == 'UNKNOWN'
+            and result['requiresSignature'] is True
+            and result['opFees']['status'] == ('ESTIMATED' if fees else 'UNKNOWN')
             and all(result[k] is False for k in ('ready', 'signed', 'submitted', 'verified',
                                                   'productionReady', 'independentExecutionVerified')),
             'Base HTTP execution claims')
@@ -41,7 +43,28 @@ def http_binding(row, key):
             and balance['status'] == ('SUFFICIENT' if funded else 'UNKNOWN')
             and balance['observedBalance'] == (a['amount'] if funded else None),
             'Base HTTP funding disclosure')
-    blockers = {'INDEPENDENT_EXECUTION_REQUIRED', 'OP_FEES_UNKNOWN', 'LIVE_STATE_CHECK_REQUIRED'}
+    blockers = {'INDEPENDENT_EXECUTION_REQUIRED', 'LIVE_STATE_CHECK_REQUIRED'}
+    if fees:
+        blockers.add('OP_FEES_UNVERIFIED')
+        estimate = result['opFees']['estimate']
+        l1, operator = (int(entry['result'], 16) for entry in row['oracleCalls'])
+        gas = 500_000
+        priority = min(5, 7 - 3)
+        total = gas * (3 + priority) + l1 + operator
+        native = 100_000_000 if q['kind'] == 'EXACT_OUT' else 5_000_000
+        if native < total:
+            blockers.add('CALLER_NATIVE_BALANCE_REQUIRED')
+        require(result['opFees']['authority'] == authority and l1 > 0 and operator == 50_000_017
+                and estimate['nativeBalanceCoversEstimate'] is (native >= total)
+                and estimate == dict(unsignedTransaction=estimate['unsignedTransaction'],
+                                     nonce='9', gasLimit='600000', maxFeePerGas='7', maxPriorityFeePerGas='5',
+                                     gasUnits=str(gas), baseFeePerGas='3', priorityFeePerGas=str(priority),
+                                     baseFee=str(gas * 3), priorityFee=str(gas * priority),
+                                     l1DataFee=str(l1), operatorFee=str(operator), totalFee=str(total),
+                                     nativeBalance=str(native), nativeBalanceCoversEstimate=native >= total),
+                'Base oracle fee estimate mismatch')
+    else:
+        blockers.add('OP_FEES_UNKNOWN')
     if not funded:
         blockers.update(('DEPLOYMENT_UNVERIFIED', 'CALLER_BALANCE_REQUIRED'))
     if not approved:
@@ -51,7 +74,7 @@ def http_binding(row, key):
     if simulated:
         block = q['snapshotRef']['block']
         sim = result['baseSimulation']
-        # This RPC fixture checks the L2 component only. The VM checks the actual token flows.
+        # Gas usage is synthetic. The VM checks the actual token flows.
         require(sim['status'] == 'SUCCEEDED' and sim['reason'] is None
                 and sim['blockHash'] == block['hash']
                 and sim['spent'] == q['consumedIn'] and sim['received'] == q['grossBuyAmount']
@@ -84,7 +107,8 @@ def archive_job(grid, archive, *, require_http=False):
     for row, (request, q) in zip(grid['rows'], cases, strict=True):
         out = request['kind'] == 'EXACT_OUT'
         if require_http:
-            require({'build', 'fundingBuild', 'simulationBuild'} <= row.keys(), 'Base HTTP evidence required')
+            require({'build', 'fundingBuild', 'simulationBuild', 'feeBuild', 'oracleCalls'} <= row.keys(),
+                    'Base HTTP evidence required')
         bound = http_binding(row, 'build') if 'build' in row else row['bound']
         if 'fundingBuild' in row:
             require('build' in row and http_binding(row, 'fundingBuild') == bound,
@@ -92,6 +116,10 @@ def archive_job(grid, archive, *, require_http=False):
         if 'simulationBuild' in row:
             require('build' in row and http_binding(row, 'simulationBuild') == bound,
                     'Base simulation changed transaction')
+        if 'feeBuild' in row:
+            require('simulationBuild' in row and http_binding(row, 'feeBuild') == bound
+                    and row['feeBuild']['baseSimulation'] == row['simulationBuild']['baseSimulation'],
+                    'Base fee check changed simulation or transaction')
         dx, dy = q['consumedIn'], q['grossBuyAmount']
         allowance = dict(token=request['sellToken'], owner=request['caller'],
                          spender=bound['executor']['target'], amount=dx)
@@ -106,6 +134,9 @@ def archive_job(grid, archive, *, require_http=False):
         calls.append(dict(exact=out, zero=request['sellToken'] == WETH, legs=legs, bound=bound,
                           budget=request['maxSellAmount'] if out else request['sellAmount'],
                           deadline=(q['validity']['expiresAtMs'] - 1) // 1000))
+        if 'feeBuild' in row:
+            calls[-1].update(oracleCalls=row['oracleCalls'],
+                             unsignedTransaction=row['feeBuild']['opFees']['estimate']['unsignedTransaction'])
     job = dict(accounts=[a for j in jobs for a in j['accounts']], pools=list(states), calls=calls,
                tokens=jobs[0]['tokens'], origin=req['caller'], recipient=req['recipient'],
                block=quote['snapshotRef']['block'])
@@ -135,6 +166,9 @@ def verify(grid, archive, *, require_http=False):
             require(sim['spent'] == row['spent'] and sim['received'] == row['received'],
                     'Base mock RPC settlement disagrees with VM')
             row.update(mock_simulation_build_hash=source['simulationBuild']['buildHash'])
+        if 'feeBuild' in source:
+            row.update(mock_fee_build_hash=source['feeBuild']['buildHash'],
+                       oracle_fee_estimate=source['feeBuild']['opFees']['estimate'])
     return dict(result, scope='BASE_ARCHIVED_ATOMIC_SPLIT', block=job['block'], pool_sources=proofs,
                 synthetic_erc20=True, executor_deployed_on_chain=False, production=False,
                 transactions_submitted=False, passed=True)
@@ -143,7 +177,7 @@ def verify(grid, archive, *, require_http=False):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--require-http', action='store_true',
-                        help='Require default, mock-funded and mock-simulated HTTP builds')
+                        help='Require default, mock-funded, mock-simulated and oracle fee HTTP builds')
     for name in ('grid', 'archive', 'output'):
         parser.add_argument(name, type=Path)
     args = parser.parse_args()

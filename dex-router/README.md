@@ -168,6 +168,16 @@ Base 的 `aerodrome-slipstream-context` 池可与表中的 Base 池组合。动�
 
 `baseSimulation.latest.isSnapshot` 只说明查询链头时它是否仍是报价区块。链头推进后，结果仍对应原报价区块。`baseSimulation.gasEstimate` 为空表示缺少可校验的固定块估计。有值时 `estimatedBaseFee` 按估算的 Gas 量乘以该块的基础费计算，不含优先费、L1 数据费和运营费。仿真成功也不会开放签名或广播。
 
+如需估算四项费用，向同一构建接口单独提交 `checkBaseFees` 对象。参数使用十进制字符串，两个费率的单位均为 wei/Gas。下列数值仅供本地测试。
+
+```json
+{"checkBaseFees":{"gasLimit":"600000","maxFeePerGas":"7","maxPriorityFeePerGas":"5"}}
+```
+
+服务在报价区块检查资金和授权，按指定 Gas 上限和费率仿真，读取普通账户的区块 nonce 和原生币余额。成功时 `opFees.status` 为 `ESTIMATED`，`opFees.estimate.unsignedTransaction` 为本次估算使用的 EIP-1559 未签名交易。交易更换 nonce、Gas 上限、费率或调用数据后须重新估算。
+
+`totalFee` 为基础费、有效优先费、L1 数据费和运营费之和，单位为 wei。优先费率取请求上限和最高费率扣除基础费率后剩余空间的较小值。L1 数据费和运营费分别由同块 GasPriceOracle 对未签名交易和估算 Gas 量计算。`nativeBalanceCoversEstimate` 仅比较该块余额与估算值，未考虑待处理交易和签名后的实际费用。结果不保证余额足以广播，仍需独立验证费用和交易执行。
+
 BSC 上的 LM 池也可与普通 Pancake V3 组成同工厂多跳或拆单。组合报价校验池的部署、快照时间和 MasterChef 公共参数，按池维护奖励与迁移状态。仅使用 V3 的 LM 组合在 `quality.pathPolicy` 中标为 `SIMPLE_PATH_SINGLE_FACTORY_EXTERNAL_CALLBACK_FUNDING` 或 `ORDERED_SINGLE_FACTORY_EXTERNAL_CALLBACK_FUNDING`。独立 LM 单池报价沿用原有策略。
 
 各工厂分别按链和协议校验。同工厂路线的 `factory` 为对应工厂地址，跨工厂路线的 `factory` 为空。多条路线共享池时，必须按返回顺序使用更新后的池状态。未涉及 Slipstream 的 V2/V3 混合组合在 `quality.pathPolicy` 中为各参与协议标记相同的范围，单路为 `MIXED_PAIR_V3_SINGLE_ROUTE_EXTERNAL_CALLBACK_FUNDING`，拆单为 `MIXED_PAIR_V3_ORDERED_ROUTES_EXTERNAL_CALLBACK_FUNDING`。此类报价假设 V3 回调由外部提供资金，未接入下文的 `mixed_executor`。请勿据此推断交易已可签名或广播。

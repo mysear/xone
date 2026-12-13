@@ -163,7 +163,7 @@ pub(crate) fn intrinsic_gas_lower_bound(data: &str) -> Result<u64> {
             .sum::<u64>())
 }
 
-fn unsigned(tx: &Eip1559Transaction) -> Result<String> {
+pub(crate) fn unsigned(tx: &Eip1559Transaction) -> Result<String> {
     let data = hex::decode(
         tx.data
             .strip_prefix("0x")

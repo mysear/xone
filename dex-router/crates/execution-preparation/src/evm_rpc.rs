@@ -14,6 +14,9 @@ use xone_execution_plan::{
     Context, ExecutorIdentity, Transaction,
 };
 
+mod base_split_fees;
+pub use base_split_fees::{estimate_base_v3_split, BaseSplitFeeEstimate, BaseSplitFees};
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BaseSplitObservation {
@@ -25,6 +28,8 @@ pub struct BaseSplitObservation {
     pub gas_estimate: Option<SwapGasEstimate>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub latest: Option<BaseSplitHead>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fees: Option<BaseSplitFeeEstimate>,
 }
 
 #[derive(Debug, Serialize)]
@@ -46,7 +51,7 @@ pub async fn observe_base_v3_split(
     bound: &xone_execution_plan::base_v3_split::BoundSwap,
     deadline: Instant,
 ) -> Result<BaseSplitObservation> {
-    base_split_rpc(url, genesis_hash, snapshot, bound, None, deadline).await
+    base_split_rpc(url, genesis_hash, snapshot, bound, None, None, deadline).await
 }
 
 /// Compare the executor's fixed-block return values against the quoted
@@ -60,21 +65,13 @@ pub async fn simulate_base_v3_split(
     quoted_output: &Amount,
     deadline: Instant,
 ) -> Result<BaseSplitObservation> {
-    if *quoted_input == Amount::zero()
-        || *quoted_output == Amount::zero()
-        || *quoted_input > bound.max_input
-        || *quoted_output < bound.min_output
-        || (!bound.exact_out && *quoted_input != bound.max_input)
-        || (bound.exact_out && *quoted_output != bound.min_output)
-    {
-        return Err(err("BASE_V3_SPLIT_SIMULATION_AMOUNT_MISMATCH"));
-    }
     base_split_rpc(
         url,
         genesis_hash,
         snapshot,
         bound,
         Some((quoted_input, quoted_output)),
+        None,
         deadline,
     )
     .await
@@ -86,8 +83,20 @@ async fn base_split_rpc(
     snapshot: &SnapshotRef,
     bound: &xone_execution_plan::base_v3_split::BoundSwap,
     quote: Option<(&Amount, &Amount)>,
+    fees: Option<&BaseSplitFees>,
     deadline: Instant,
 ) -> Result<BaseSplitObservation> {
+    if let Some((quoted_input, quoted_output)) = quote {
+        if *quoted_input == Amount::zero()
+            || *quoted_output == Amount::zero()
+            || *quoted_input > bound.max_input
+            || *quoted_output < bound.min_output
+            || (!bound.exact_out && *quoted_input != bound.max_input)
+            || (bound.exact_out && *quoted_output != bound.min_output)
+        {
+            return Err(err("BASE_V3_SPLIT_SIMULATION_AMOUNT_MISMATCH"));
+        }
+    }
     let tx = &bound.transaction;
     let auth = &bound.allowance;
     let mut payload = serde_json::to_value(bound).map_err(|_| err("HASH_ENCODING"))?;
@@ -126,7 +135,11 @@ async fn base_split_rpc(
     let mut rpc = Rpc {
         client,
         url: url.into(),
-        max_calls: if quote.is_some() { 15 } else { 10 },
+        max_calls: match (fees, quote) {
+            (Some(_), _) => 23,
+            (_, Some(_)) => 15,
+            _ => 10,
+        },
         bytes_left: 1024 * 1024,
         anchor: json!({"blockHash": snapshot.block.hash, "requireCanonical": true}),
         caller: tx.from.clone(),
@@ -176,13 +189,21 @@ async fn base_split_rpc(
             simulation: None,
             gas_estimate: None,
             latest: None,
+            fees: None,
         };
         if let Some((quoted_input, quoted_output)) = quote {
             if observation.allowance >= bound.max_input && observation.balance >= bound.max_input {
-                let call = json!({
-                    "from": tx.from, "to": tx.to, "data": tx.data, "value": "0x0",
-                    "gas": format!("0x{BASE_SPLIT_GAS_LIMIT:x}"),
-                });
+                let envelope = match fees {
+                    Some(fees) => Some(fees.prepare(&mut rpc, tx, &header, &control).await?),
+                    None => None,
+                };
+                let call = match &envelope {
+                    Some(tx) => tx.rpc_parameters(),
+                    None => json!({
+                        "from": tx.from, "to": tx.to, "data": tx.data, "value": "0x0",
+                        "gas": format!("0x{BASE_SPLIT_GAS_LIMIT:x}"),
+                    }),
+                };
                 rpc.require_unknown_block("eth_call", json!([call, control])).await?;
                 let result = rpc.call("eth_call", json!([call, rpc.anchor])).await?;
                 let output = data(&result, Some(64))?;
@@ -200,6 +221,13 @@ async fn base_split_rpc(
                 .await
                 .ok()
                 .flatten();
+                if let Some(tx) = envelope {
+                    let gas = observation.gas_estimate.as_ref()
+                        .ok_or_else(|| err("BASE_V3_SPLIT_GAS_UNAVAILABLE"))?;
+                    observation.fees = Some(base_split_fees::estimate(&mut rpc, tx, gas, &control).await?);
+                }
+            } else if fees.is_some() {
+                return Err(err("BASE_V3_SPLIT_FUNDING_REQUIRED"));
             }
             observation.latest = Some(base_split_head(&mut rpc, &header, snapshot).await?);
         }
@@ -249,7 +277,7 @@ async fn base_split_gas_estimate(
     snapshot: &SnapshotRef,
     control: &Value,
 ) -> Option<SwapGasEstimate> {
-    let limit = uint64(&header["gasLimit"]).ok()?.min(BASE_SPLIT_GAS_LIMIT);
+    let limit = uint64(&header["gasLimit"]).ok()?.min(uint64(&call["gas"]).ok()?);
     let minimum = evm::intrinsic_gas_lower_bound(call["data"].as_str()?).ok()?;
     let base_fee_per_gas = quantity(&header["baseFeePerGas"]).ok()?;
     let estimate = rpc.call("eth_estimateGas", json!([call, rpc.anchor])).await.ok()?;

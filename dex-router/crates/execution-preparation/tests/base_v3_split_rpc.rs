@@ -8,7 +8,8 @@ use xone_execution_plan::{
     Transaction,
 };
 use xone_execution_preparation::evm_rpc::{
-    observe_base_v3_split, simulate_base_v3_split, BaseSplitObservation,
+    estimate_base_v3_split, observe_base_v3_split, simulate_base_v3_split, BaseSplitFees,
+    BaseSplitObservation,
 };
 
 const TOKEN: &str = "0x4200000000000000000000000000000000000006";
@@ -49,7 +50,7 @@ fn reply(q: Value, fault: &str, simulate: bool) -> Value {
             assert_eq!(p, &json!(["0x0", false]));
             json!({"number":"0x0","hash":block(if fault=="genesis" {2} else {1})})
         }
-        3 | 10..=15 if q["method"] == "eth_getBlockByNumber" => {
+        3 | 10..=23 if q["method"] == "eth_getBlockByNumber" => {
             assert_eq!(q["method"], "eth_getBlockByNumber");
             let latest = p[0] == "latest";
             let changed = !latest && id > 3;
@@ -153,11 +154,102 @@ fn reply(q: Value, fault: &str, simulate: bool) -> Value {
     json!({"id":id,"jsonrpc":"2.0","result":result})
 }
 
+// Independently encoded by ethers.utils.serializeTransaction, type 2 with
+// the empty access list, nonce 9, priority cap 5, gas price cap 7.
+const WIRE: &str =
+    "0x02e6822105090507830186a0942222222222222222222222222222222222222222808412345678c0";
+
+fn fee_reply(q: Value, fault: &str) -> Value {
+    let id = q["id"].as_u64().unwrap();
+    if !(10..=21).contains(&id) {
+        return reply(q, fault, true);
+    }
+    let p = &q["params"];
+    let negative = matches!(id, 10 | 12 | 15 | 16 | 18 | 20);
+    assert_eq!(p[1]["requireCanonical"], true);
+    assert_eq!(p[1]["blockHash"] != block(42), negative);
+    match id {
+        10 | 11 | 16 | 17 => {
+            assert_eq!(
+                q["method"],
+                if id < 16 {
+                    "eth_getTransactionCount"
+                } else {
+                    "eth_getBalance"
+                }
+            );
+            assert_eq!(p[0], OWNER);
+        }
+        12..=15 => {
+            assert_eq!(
+                q["method"],
+                if id <= 13 {
+                    "eth_call"
+                } else {
+                    "eth_estimateGas"
+                }
+            );
+            assert_eq!(
+                p[0],
+                json!({"type":"0x2","chainId":"0x2105","nonce":"0x9","gas":"0x186a0",
+                "maxFeePerGas":"0x7","maxPriorityFeePerGas":"0x5", "from":OWNER,"to":TARGET,
+                "value":"0x0","data":"0x12345678","accessList":[]})
+            );
+        }
+        _ => {
+            assert_eq!(q["method"], "eth_call");
+            let data = if id <= 19 {
+                format!("0x49948e0e{:064x}{:064x}{:0<128}", 32, 40, &WIRE[2..])
+            } else {
+                format!("0x275aedd2{:064x}", 65536)
+            };
+            assert_eq!(
+                p[0],
+                json!({"from":OWNER,"to":"0x420000000000000000000000000000000000000f","data":data})
+            );
+        }
+    }
+    if negative
+        && !matches!(
+            (id, fault),
+            (10, "nonce_ignored")
+                | (16, "balance_ignored")
+                | (18, "l1_ignored")
+                | (20, "operator_ignored")
+        )
+    {
+        return json!({"id":id,"jsonrpc":"2.0","error":{"code":-32000,"message":"unknown block"}});
+    }
+    let result = match (id, fault) {
+        (11, "exhausted") => json!("0xffffffffffffffff"),
+        (11, _) => json!("0x9"),
+        (13, _) => json!(format!("0x{:064x}{:064x}", 10, 2)),
+        (14, "over_limit") => json!("0x186a1"),
+        (14, _) => json!("0x10000"),
+        (17, "short_balance") => json!("0x70099"),
+        (17, _) => json!("0x7009a"),
+        (19, "overflow") => json!(block(255)),
+        (19, _) => json!(format!("0x{:064x}", 123)),
+        (21, "malformed") => json!("0x1f"),
+        (21, _) => json!(format!("0x{:064x}", 31)),
+        _ => json!("0x0"),
+    };
+    json!({"id":id,"jsonrpc":"2.0","result":result})
+}
+
 async fn observe(fault: &'static str) -> Result<BaseSplitObservation> {
     request(fault, false).await
 }
 
 async fn request(fault: &'static str, simulate: bool) -> Result<BaseSplitObservation> {
+    run(fault, simulate, None).await
+}
+
+async fn run(
+    fault: &'static str,
+    simulate: bool,
+    fees: Option<BaseSplitFees>,
+) -> Result<BaseSplitObservation> {
     let snapshot = SnapshotRef {
         block: BlockRef {
             chain_key: "evm:8453".into(),
@@ -205,15 +297,34 @@ async fn request(fault: &'static str, simulate: bool) -> Result<BaseSplitObserva
     if fault == "binding" {
         bound.transaction.data.push_str("00");
     }
+    let check_fees = fees.is_some();
     let app = Router::new().route(
         "/",
-        post(move |Json(q): Json<Value>| async move { Json(reply(q, fault, simulate)) }),
+        post(move |Json(q): Json<Value>| async move {
+            Json(if check_fees {
+                fee_reply(q, fault)
+            } else {
+                reply(q, fault, simulate)
+            })
+        }),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let deadline = Instant::now() + Duration::from_secs(if fault == "expired" { 0 } else { 5 });
-    let result = if simulate {
+    let result = if let Some(fees) = fees {
+        estimate_base_v3_split(
+            &url,
+            &block(1),
+            &snapshot,
+            &bound,
+            &Amount(10u64.into()),
+            &Amount(2u64.into()),
+            &fees,
+            deadline,
+        )
+        .await
+    } else if simulate {
         let (spent, received) = match fault {
             "exact_out" => (9u64, 1u64),
             "over_budget" => (11, 2),
@@ -235,6 +346,79 @@ async fn request(fault: &'static str, simulate: bool) -> Result<BaseSplitObserva
     };
     server.abort();
     result
+}
+
+fn fee_input() -> Value {
+    json!({"gasLimit":"100000","maxFeePerGas":"7","maxPriorityFeePerGas":"5"})
+}
+
+#[test]
+fn fee_caps_are_strict_decimal_strings() {
+    for (key, value) in [
+        ("gasLimit", json!("010")),
+        ("maxFeePerGas", json!(1)),
+        ("maxPriorityFeePerGas", json!("-1")),
+        ("nonce", json!("9")),
+    ] {
+        let mut input = fee_input();
+        input[key] = value;
+        assert!(serde_json::from_value::<BaseSplitFees>(input).is_err());
+    }
+}
+
+#[tokio::test]
+async fn fees_are_bound_to_the_same_type_two_call_and_capped_tip() {
+    for fault in ["", "short_balance"] {
+        let input = serde_json::from_value(fee_input()).unwrap();
+        let o = run(fault, true, Some(input)).await.unwrap();
+        assert_eq!(
+            serde_json::to_value(o.fees.unwrap()).unwrap(),
+            json!({
+                "unsignedTransaction":WIRE,"nonce":"9","gasLimit":"100000","maxFeePerGas":"7",
+                "maxPriorityFeePerGas":"5","gasUnits":"65536","baseFeePerGas":"5","priorityFeePerGas":"2",
+                "baseFee":"327680","priorityFee":"131072","l1DataFee":"123","operatorFee":"31",
+                "totalFee":"458906","nativeBalance":if fault=="" {"458906"} else {"458905"},
+                "nativeBalanceCoversEstimate":fault==""
+            })
+        );
+    }
+}
+
+#[tokio::test]
+async fn rejects_invalid_caps_and_unprovable_fees() {
+    for (key, value) in [
+        ("gasLimit", "21000"),
+        ("gasLimit", "5000001"),
+        ("maxFeePerGas", "4"),
+        ("maxPriorityFeePerGas", "8"),
+    ] {
+        let mut input = fee_input();
+        input[key] = json!(value);
+        let fees = serde_json::from_value(input).unwrap();
+        assert_eq!(
+            run("", true, Some(fees)).await.unwrap_err().0,
+            "BASE_V3_SPLIT_FEE_LIMIT"
+        );
+    }
+    for (fault, expected) in [
+        ("no_approval", "BASE_V3_SPLIT_FUNDING_REQUIRED"),
+        ("exhausted", "BASE_V3_SPLIT_NONCE_EXHAUSTED"),
+        ("over_limit", "BASE_V3_SPLIT_GAS_UNAVAILABLE"),
+        ("nonce_ignored", "EVM_RPC_HASH_SELECTOR_IGNORED"),
+        ("balance_ignored", "EVM_RPC_HASH_SELECTOR_IGNORED"),
+        ("l1_ignored", "EVM_RPC_HASH_SELECTOR_IGNORED"),
+        ("operator_ignored", "EVM_RPC_HASH_SELECTOR_IGNORED"),
+        ("malformed", "EVM_RPC_DATA"),
+        ("overflow", "AMOUNT_OVERFLOW"),
+        ("reorg", "EVM_RPC_BLOCK_CHANGED"),
+    ] {
+        let input = serde_json::from_value(fee_input()).unwrap();
+        assert_eq!(
+            run(fault, true, Some(input)).await.unwrap_err().0,
+            expected,
+            "{fault}"
+        );
+    }
 }
 
 #[tokio::test]

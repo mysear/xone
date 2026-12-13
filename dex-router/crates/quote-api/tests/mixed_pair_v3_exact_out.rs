@@ -638,6 +638,7 @@ async fn check_base_grid(max_evaluations: Option<usize>, output: &str) {
         .as_ref()
         .map(|v| serde_json::from_value(v.get("config").unwrap_or(v).clone()).unwrap());
     let (api, pools, block) = base_archive(PARTS, max_evaluations, executor.as_ref());
+    let oracle = std::env::var_os("XONE_BASE_FEE_ORACLE").map(FeeOracle::start);
     let first = &pools[0];
     let mut rows = Vec::new();
     let mut missed = Vec::new();
@@ -787,8 +788,16 @@ async fn check_base_grid(max_evaluations: Option<usize>, output: &str) {
                 assert_eq!(build["callerApproval"]["status"], "UNKNOWN");
                 assert_eq!(build["callerBalance"]["status"], "UNKNOWN");
                 if let Some(runtime) = compiled.as_ref().and_then(|v| v["runtime"].as_str()) {
-                    let funding = base_rpc_build(&api, q, runtime, &build, false).await;
-                    let simulation = base_rpc_build(&api, q, runtime, &build, true).await;
+                    let funding = base_rpc_build(&api, q, runtime, &build, false, None).await;
+                    let simulation = base_rpc_build(&api, q, runtime, &build, true, None).await;
+                    if let Some(server) = &oracle {
+                        let fees =
+                            base_rpc_build(&api, q, runtime, &build, true, Some(server.clone()))
+                                .await;
+                        row["feeBuild"] = fees;
+                        row["oracleCalls"] =
+                            json!(std::mem::take(&mut server.lock().unwrap().calls));
+                    }
                     row["fundingBuild"] = funding;
                     row["simulationBuild"] = simulation;
                 }
@@ -866,12 +875,31 @@ async fn base_post(api: &Api, q: &Value, body: Value, status: u16, error: Option
             assert_eq!(value[key], false);
         }
         assert_eq!(value["requiresSignature"], true);
-        assert_eq!(value["opFees"]["status"], "UNKNOWN");
+        assert_eq!(
+            value["opFees"]["status"],
+            if body.get("checkBaseFees").is_some() {
+                "ESTIMATED"
+            } else {
+                "UNKNOWN"
+            }
+        );
     }
     value
 }
 
+fn base_fee_request() -> Value {
+    json!({"gasLimit":"600000","maxFeePerGas":"7","maxPriorityFeePerGas":"5"})
+}
+
 async fn rejected_base_builds(api: &Api, q: &Value) {
+    base_post(
+        api,
+        q,
+        json!({"checkBaseFees":base_fee_request()}),
+        422,
+        Some("PREPARATION_RPC_NOT_CONFIGURED"),
+    )
+    .await;
     base_post(
         api,
         q,
@@ -889,6 +917,14 @@ async fn rejected_base_builds(api: &Api, q: &Value) {
     )
     .await;
     for body in [
+        json!({"checkBaseFees":null}),
+        json!({"checkBaseFees":["600000","7","5"]}),
+        json!({"checkBaseFees":{"gasLimit":600000,"maxFeePerGas":"7","maxPriorityFeePerGas":"5"}}),
+        json!({"checkBaseFees":{"gasLimit":"0600000","maxFeePerGas":"7","maxPriorityFeePerGas":"5"}}),
+        json!({"checkBaseFees":base_fee_request(),"checkBaseSimulation":true}),
+        json!({"checkBaseFees":base_fee_request(),"checkBaseFunding":true}),
+        json!({"checkBaseFees":base_fee_request(),"checkEvmSimulation":true}),
+        json!({"checkBaseFees":base_fee_request(),"executionSelectionHash":"a".repeat(64)}),
         json!({"checkEvmSimulation":true}),
         json!({"checkBaseFunding":true,"checkEvmSimulation":true}),
         json!({"checkBaseFunding":true,"sharedDagCandidateHash":"a".repeat(64)}),
@@ -924,6 +960,65 @@ async fn rejected_base_builds(api: &Api, q: &Value) {
     }
 }
 
+// Start once before quotes acquire a deadline. Preserve the actual oracle inputs
+// so the independent ethers encoder can check them after the grid is exported.
+struct FeeOracle {
+    child: std::process::Child,
+    output: std::io::BufReader<std::process::ChildStdout>,
+    calls: Vec<Value>,
+}
+
+impl FeeOracle {
+    fn start(script: std::ffi::OsString) -> std::sync::Arc<std::sync::Mutex<Self>> {
+        use std::process::{Command, Stdio};
+        let mut child = Command::new("node")
+            .arg(script)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let output = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut server = Self {
+            child,
+            output,
+            calls: Vec::new(),
+        };
+        assert_eq!(server.read(), json!({"ready":true}));
+        std::sync::Arc::new(std::sync::Mutex::new(server))
+    }
+
+    fn read(&mut self) -> Value {
+        use std::io::BufRead;
+        let mut line = String::new();
+        self.output.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    fn call(&mut self, data: &Value) -> Value {
+        use std::io::Write;
+        writeln!(
+            self.child.stdin.as_mut().unwrap(),
+            "{}",
+            json!({"data":data})
+        )
+        .unwrap();
+        let result = self.read()["result"].clone();
+        assert_eq!(result.as_str().unwrap().len(), 66);
+        self.calls.push(json!({"data":data,"result":result}));
+        result
+    }
+}
+
+impl Drop for FeeOracle {
+    fn drop(&mut self) {
+        self.child.stdin.take();
+        let status = self.child.wait().unwrap();
+        if !std::thread::panicking() {
+            assert!(status.success());
+        }
+    }
+}
+
 // Only the pool archive is historical. Funding and executor deployment are local fixtures.
 async fn base_rpc_build(
     api: &Api,
@@ -931,6 +1026,7 @@ async fn base_rpc_build(
     runtime: &str,
     build: &Value,
     simulate: bool,
+    oracle: Option<std::sync::Arc<std::sync::Mutex<FeeOracle>>>,
 ) -> Value {
     use axum::{routing::post, Json, Router};
     use std::sync::{
@@ -963,8 +1059,24 @@ async fn base_rpc_build(
     } else {
         0
     };
-    let tx = json!({"from":caller,"to":target,"value":"0x0","gas":"0x4c4b40",
-        "data":build["transaction"]["data"]});
+    let fees = oracle.is_some();
+    let native = if q["kind"] == "EXACT_OUT" {
+        100_000_000u64
+    } else {
+        // Covers the L2 execution cap (600000 * 7), but not the total estimate.
+        5_000_000
+    };
+    let data = &build["transaction"]["data"];
+    let tx = if fees {
+        json!({"type":"0x2","chainId":"0x2105","nonce":"0x9","gas":"0x927c0","value":"0x0",
+               "maxFeePerGas":"0x7","maxPriorityFeePerGas":"0x5","from":caller,"to":target,
+               "data":data,"accessList":[]})
+    } else {
+        json!({"from":caller,"to":target,"value":"0x0","gas":"0x4c4b40","data":data})
+    };
+    const ORACLE: &str = "0x420000000000000000000000000000000000000f";
+    let fee_calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let observed_fees = fee_calls.clone();
     const CALL: u8 = 1;
     const GAS: u8 = 2;
     const GAS_CONTROL: u8 = 4;
@@ -977,6 +1089,20 @@ async fn base_rpc_build(
         post(move |Json(req): Json<Value>| async move {
             let params = &req["params"];
             let mut response = json!({"jsonrpc":"2.0","id":req["id"]});
+            if matches!(
+                req["method"].as_str(),
+                Some("eth_getBalance" | "eth_getTransactionCount")
+            ) || params[0]["to"] == ORACLE
+            {
+                assert!(fees);
+                assert_eq!(params[1]["requireCanonical"], true);
+                assert_eq!(params[1]["blockHash"].as_str().unwrap().len(), 66);
+                observed_fees.lock().unwrap().push((
+                    req["method"].clone(),
+                    params[0].clone(),
+                    params[1]["blockHash"] == hash,
+                ));
+            }
             response["result"] = match req["method"].as_str().unwrap() {
                 "eth_chainId" => json!("0x2105"),
                 "eth_getBlockByNumber" if params[0] == "0x0" => {
@@ -987,7 +1113,11 @@ async fn base_rpc_build(
                     observed.fetch_or(LATEST, Ordering::Relaxed);
                     header
                 }
-                "eth_getCode" | "eth_call" | "eth_estimateGas"
+                "eth_getCode"
+                | "eth_call"
+                | "eth_estimateGas"
+                | "eth_getBalance"
+                | "eth_getTransactionCount"
                     if params[1]["blockHash"] != hash =>
                 {
                     if req["method"] == "eth_estimateGas" || params[0]["to"] == target {
@@ -1001,12 +1131,19 @@ async fn base_rpc_build(
                         };
                         observed.fetch_or(control, Ordering::Relaxed);
                     }
-                    response["error"] = json!({"code":-32000,"message":"unknown block"});
+                    response["error"] = json!({"code":-32000,"message":"header not found"});
                     return Json(response);
                 }
                 method => {
                     assert_eq!(params[1], json!({"blockHash":hash,"requireCanonical":true}));
                     match method {
+                        "eth_getBalance" if params[0] == caller => json!(format!("0x{native:x}")),
+                        "eth_getTransactionCount" if params[0] == caller => json!("0x9"),
+                        "eth_call" if params[0]["to"] == ORACLE => {
+                            let data = &params[0]["data"];
+                            assert_eq!(params[0], json!({"from":caller,"to":ORACLE,"data":data}));
+                            oracle.as_ref().unwrap().lock().unwrap().call(data)
+                        }
                         "eth_getCode" if params[0] == target => json!(runtime),
                         "eth_getCode" if params[0] == caller => json!("0x"),
                         "eth_call" if params[0] == tx => {
@@ -1034,12 +1171,30 @@ async fn base_rpc_build(
         }),
     );
     let server = tokio::spawn(async move { axum::serve(listener, stub).await.unwrap() });
-    let request = if simulate {
+    let request = if fees {
+        json!({"checkBaseFees":base_fee_request()})
+    } else if simulate {
         json!({"checkBaseSimulation":true})
     } else {
         json!({"checkBaseFunding":true})
     };
     let result = base_post(&checked, q, request, 200, None).await;
+    if fees {
+        let calls = fee_calls.lock().unwrap();
+        assert_eq!(calls.len(), 8);
+        for pair in calls.chunks_exact(2) {
+            assert!(!pair[0].2 && pair[1].2);
+            assert_eq!(pair[0].0, pair[1].0);
+            assert_eq!(pair[0].1, pair[1].1);
+        }
+        let estimate = &result["opFees"]["estimate"];
+        assert_eq!(estimate["nativeBalance"], native.to_string());
+        assert_eq!(
+            estimate["nativeBalanceCoversEstimate"],
+            q["kind"] == "EXACT_OUT"
+        );
+        assert_eq!(estimate["operatorFee"], "50000017");
+    }
     if simulate {
         assert_eq!(
             seen.load(Ordering::Relaxed),

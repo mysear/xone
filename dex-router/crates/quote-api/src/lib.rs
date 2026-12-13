@@ -2422,6 +2422,12 @@ struct BuildRequest {
     check_base_funding: bool,
     #[serde(default, rename = "checkBaseSimulation")]
     check_base_simulation: bool,
+    #[serde(
+        default,
+        rename = "checkBaseFees",
+        deserialize_with = "base_v3_execution::fee_request"
+    )]
+    check_base_fees: Option<xone_execution_preparation::evm_rpc::BaseSplitFees>,
     #[serde(default, rename = "checkEvmSimulation")]
     check_evm_simulation: bool,
     #[serde(default, rename = "sharedSuffixCandidateHash")]
@@ -2458,19 +2464,25 @@ async fn build_transaction(
     let explicit_candidate = request.shared_prefix_candidate_hash.is_some()
         || request.shared_suffix_candidate_hash.is_some()
         || request.shared_dag_candidate_hash.is_some();
-    if request.check_base_funding || request.check_base_simulation {
-        if (request.check_base_funding && request.check_base_simulation)
-            || explicit_candidate
+    use base_v3_execution::Mode;
+    let base_mode = match (
+        request.check_base_funding,
+        request.check_base_simulation,
+        request.check_base_fees.as_ref(),
+    ) {
+        (false, false, None) => None,
+        (true, false, None) => Some(Mode::Funding),
+        (false, true, None) => Some(Mode::Simulation(None)),
+        (false, false, Some(fees)) => Some(Mode::Simulation(Some(fees))),
+        _ => return Err(failure(err("INVALID_BUILD_REQUEST"))),
+    };
+    if let Some(mode) = base_mode {
+        if explicit_candidate
             || request.execution_selection_hash.is_some()
             || request.check_evm_simulation
         {
             return Err(failure(err("INVALID_BUILD_REQUEST")));
         }
-        let mode = if request.check_base_simulation {
-            base_v3_execution::Mode::Simulation
-        } else {
-            base_v3_execution::Mode::Funding
-        };
         return base_v3_execution::build(&api, &id, deadline, mode)
             .await?
             .map(Json)
@@ -2651,9 +2663,7 @@ async fn build_transaction(
         return Ok(Json(response));
     }
     if !shared && !verified_router && !request.check_evm_simulation {
-        if let Some(response) =
-            base_v3_execution::build(&api, &id, deadline, base_v3_execution::Mode::Template).await?
-        {
+        if let Some(response) = base_v3_execution::build(&api, &id, deadline, Mode::Template).await? {
             return Ok(Json(response));
         }
     }

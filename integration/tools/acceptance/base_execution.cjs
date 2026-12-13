@@ -52,8 +52,33 @@ function compile() {
 const slot = (owner, index) => ethers.utils.solidityKeccak256(['uint256', 'uint256'], [owner, index]);
 const selector = name => ethers.utils.id(name + '()').slice(0, 10);
 
+async function verifyFeeCalls(calls) {
+  if (!calls.some(call => call.oracleCalls)) return;
+  const oracle = new ethers.utils.Interface([
+    'function getL1Fee(bytes) view returns (uint256)',
+    'function getOperatorFee(uint256) view returns (uint256)',
+  ]);
+  await require('./base_fee_oracle.cjs').withOracle(async read => {
+    for (const {bound, unsignedTransaction, oracleCalls} of calls) {
+      const {to, value, data} = bound.transaction;
+      const unsigned = ethers.utils.serializeTransaction({
+        type: 2, chainId: 8453, nonce: 9, gasLimit: 600000, maxFeePerGas: 7,
+        maxPriorityFeePerGas: 5, to, value, data, accessList: [],
+      });
+      assert.equal(unsignedTransaction, unsigned, 'unsigned Base fee input');
+      const l1 = oracle.encodeFunctionData('getL1Fee', [unsigned]);
+      const operator = oracle.encodeFunctionData('getOperatorFee', [500000]);
+      assert.deepEqual(oracleCalls, [
+        {data: l1, result: await read(l1)},
+        {data: operator, result: await read(operator)},
+      ]);
+    }
+  });
+}
+
 async function run(job, compiled) {
   const {pools, tokens, origin, recipient, calls, block} = job;
+  await verifyFeeCalls(calls);
   const {abi, config, runtime, token} = compiled;
   const models = {[target]: runtime, [tokens[0]]: token, [tokens[1]]: token};
   return withArchive(job, models, async ({raw, rpc, view, reset, trace}) => {

@@ -1948,6 +1948,14 @@ Base 63,180,533 复查了 35 份压缩归档与 21 份同存储根 JSON。Uniswa
 
 [最终统一回归](integration/artifacts/local/execution-round3.LIySAt/final211.log) 269 项通过、0 项失败、15 项默认忽略，其中两项已在上述网格显式通过。RPC 响应和资金部署采用本地桩，原池回放沿用第一轮受控代币及费用累计槽模型。仅计算 L2 基础费估算，尚需核实 Base 适用分叉、L1 数据费、运营费、优先费与独立执行结果。未签名、未广播。
 
+### 真实兑换第四轮（2026-12-13）
+
+[Base 双池费用估算](dex-router/crates/execution-preparation/src/evm_rpc/base_split_fees.rs) 接入 [HTTP 构建](dex-router/README.md)。单独提交 `checkBaseFees`，指定 Gas 上限、最高费率与优先费率上限。固定块读取 nonce、原生币余额及授权，按相同的 EIP-1559 参数执行和估算，并向 GasPriceOracle 查询未签名交易的 L1 数据费和估算 Gas 对应的运营费。最多 23 次 RPC。返回四项费用、总计、原生币余额是否覆盖估算及未签名交易。金额溢出、节点忽略哈希、估算无法核实或定价失败时拒绝出具费用。
+
+[本地验收](integration/artifacts/local/execution-round4.OrvdH5/final212.log) 在[常规](integration/artifacts/local/execution-round4.OrvdH5/final/base-grid-exec.json)和[低预算](integration/artifacts/local/execution-round4.OrvdH5/final/limited-exec.json)两档 8 单核对 32 份 HTTP 构建、16 次回调和 40 次预期拒绝。ethers 独立编码 type 2 交易及两次费用调用，用[原版 Jovian 运行码](integration/tools/acceptance/base_fee_oracle.cjs)重算 L1 数据费和运营费。测试将 ExactIn 余额从 300 万调到 500 万 wei，覆盖 420 万执行费预留但仍低于费用总计，旧余额结果被新版校验拒绝。同步重跑后 ExactIn 全部提示原生币不足，ExactOut 全部覆盖估算。另拒绝 112 份篡改费用相关字段并重新计算摘要的结果。
+
+[统一回归](integration/artifacts/local/execution-round4.OrvdH5/suite212.log) 272 项通过、0 项失败，15 项默认忽略，其中两项已在上述归档网格显式通过。独立验收按 RLP、ABI 与 FastLZ 复核费用输入和 L1 费用。当前结果为固定块 RPC 估算。受控 Jovian 费率、模拟 Gas、nonce 和余额无法证明该高度适用的主网分叉及实际扣款。仍需独立执行、签名后费用核对、最新状态和结算验收。未签名或广播。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)
