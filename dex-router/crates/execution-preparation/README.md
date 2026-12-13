@@ -63,7 +63,7 @@ code identities fail closed; funding/approval blockers return no unsigned wire.
 
 For a ready Router02 or Pancake V3 preparation, an administrator can call
 `POST /v1/quotes/{id}/preparations/{hash}/verify-evm` on the same Router.
-Use the quote ID and the API's `preparationHash`. Send exactly two JSON string
+Use the quote ID and the API's `preparationHash`. Send two required JSON string
 fields, `transactionHash` (32 bytes) and `signedTransaction` (the complete
 signed type 2 transaction), both lowercase hex with a `0x` prefix. Only send a
 signed transaction to a trusted Router over a protected connection. Anyone
@@ -81,6 +81,16 @@ review the new preparation before signing.
 The endpoint neither stores nor broadcasts the signed bytes. It does not
 refresh balances, allowance or nonce, attest chain-specific fees, enable a
 simulation worker for Pancake, or establish settlement.
+
+For a prepared BSC Pancake V3 single-pool swap, add the optional boolean
+`persistBinding` to register the verified terms in the Router's local
+[receipt journal](../../README.md#保存和找回-bsc-回执). It defaults to false.
+When true, the Router must have a journal and returns a `tracking` row.
+For a new hash, `REGISTERED` means signature verification succeeded and
+the terms were saved. It says nothing about whether a wallet sent the
+transaction. An earlier receipt keeps its observed status. Registration
+requires the current quote and preparation, even when retrying. If the
+response was lost, check the tracked list before requesting another signature.
 
 ### Pancake V3 local replay
 

@@ -3,9 +3,9 @@ use super::{json, post, witness, Api, Observation, Rpc, StatusCode, Value, GENES
 use crate::execution_receipts::Journal;
 use std::sync::{Arc, Mutex};
 
-const PAGE: &str = "/v1/transactions/pancake-v3/tracked";
+pub(super) const PAGE: &str = "/v1/transactions/pancake-v3/tracked";
 
-async fn ok(api: &Api, uri: &str, request: &Value) -> Value {
+pub(super) async fn ok(api: &Api, uri: &str, request: &Value) -> Value {
     let (status, body) = post(api, uri, request, true).await;
     assert_eq!(status, StatusCode::OK, "{uri} {:?}", body["error"]);
     body
@@ -17,14 +17,14 @@ async fn conflict(api: &Api, payload: &Value) {
     assert_eq!(body["error"], "RECEIPT_JOURNAL_CONFLICT");
 }
 
-fn dual(first: &Rpc, second: &Rpc, obs: &Observation, covered: bool) {
+pub(super) fn dual(first: &Rpc, second: &Rpc, obs: &Observation, covered: bool) {
     let height = witness::height(obs);
     let tag = if covered { height + 2 } else { height - 2 };
     first.observe(Some(witness::tagged(obs, tag)));
     second.observe(Some(witness::tagged(obs, height + 3)));
 }
 
-fn expected(base: &Value, revision: u64, reorgs: u64) -> Value {
+pub(super) fn expected(base: &Value, revision: u64, reorgs: u64) -> Value {
     let mut result = base.clone();
     let checked = base.get("witness").is_some();
     result["tracking"] = json!({

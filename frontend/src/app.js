@@ -1,5 +1,5 @@
 import {createWalletRegistry,connectWallet,signPreparedTransaction} from './wallet.js';
-import {pancakeTrackedPageMatches, pancakeReceiptRequest, pancakeReceiptText, pancakeVerifiedTerms, evmRegistrationRecord, observationMatches, evmRegistrationFees, evmRegistrationRequest, evmRegistrationPreview, evmRegistrationRequestSigned, evmRegistrationResult, evmTrackedPageMatches, evmReceiptText, evmReceiptStates, receiptStates as states, trackedPageMatches, trackedReceiptMatches, executionBindingMatches, executionBindingRows, headPolicy, encodeQuoteRequest, parseQuoteResponse, quoteFreshnessMatches, quoteFreshnessRows, quoteRequest, quoteStateMessage, quoteBudgetText, retryAfterSeconds, quoteVerificationMatches, quoteFeesMatch, quoteFeeRows, sharedSingleRouteRows, orderedSingleRouteRows, solanaSingleRouteRows, quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, tridentBuildAvailable, tridentBuildMatches, singleBuildAvailable, singleBuildMatches, encodeTransactionTemplate, estimateCandidatePools, poolQuoteModes, poolCombinationText, poolSnapshotPath, poolSnapshotMatches, snapshotView, snapshotHistoryGaps, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, solanaPreparationMatches, solanaPriorityText, solanaAtomicPreparationAvailable, solanaAtomicPreparationMatches, solanaAtomicSimulationAvailable, preparedSignatureRequest, preparedSignatureMatches, evmPreparationPools, evmPreparationMatches, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=pancake-tracked';
+import {pancakeTrackedPageMatches, pancakeReceiptRequest, pancakeReceiptText, pancakeRegistration, pancakeRegisteredPoolsMatch, evmRegistrationRecord, observationMatches, evmRegistrationFees, evmRegistrationRequest, evmRegistrationPreview, evmRegistrationRequestSigned, evmRegistrationResult, evmTrackedPageMatches, evmReceiptText, evmReceiptStates, receiptStates as states, trackedPageMatches, trackedReceiptMatches, executionBindingMatches, executionBindingRows, headPolicy, encodeQuoteRequest, parseQuoteResponse, quoteFreshnessMatches, quoteFreshnessRows, quoteRequest, quoteStateMessage, quoteBudgetText, retryAfterSeconds, quoteVerificationMatches, quoteFeesMatch, quoteFeeRows, sharedSingleRouteRows, orderedSingleRouteRows, solanaSingleRouteRows, quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, tridentBuildAvailable, tridentBuildMatches, singleBuildAvailable, singleBuildMatches, encodeTransactionTemplate, estimateCandidatePools, poolQuoteModes, poolCombinationText, poolSnapshotPath, poolSnapshotMatches, snapshotView, snapshotHistoryGaps, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, solanaPreparationMatches, solanaPriorityText, solanaAtomicPreparationAvailable, solanaAtomicPreparationMatches, solanaAtomicSimulationAvailable, preparedSignatureRequest, preparedSignatureMatches, evmPreparationPools, evmPreparationMatches, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=pancake-registration';
 const $ = id => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 const state = {metadata:{chains:[]}, optionsSeq:0, quoteSeq:0, prepareSeq:0, estimating:false, estimate:null, quote:null, preparation:null, transactionTemplate:null, independent:null, independentAbort:null, timer:null, debounce:null, optionsAbort:null, quoteAbort:null, prepareAbort:null};
@@ -610,6 +610,7 @@ async function prepareTrade(reviewFees=false){
       const router=registrationRouter();
       if(prepared.ready && router && !templateExpired(q) && connectionRevision.key===connectionKey()){
         $('preparedRouter').textContent=`Router ${router} · ${q.chainKey} · 付款人 ${prepared.transaction.from}`;
+        $('preparedRegisterOption').hidden=!pancakeRegistration(q,prepared,chain());
         $('preparedVerify').hidden=false;
       }
       const limits=`预计输入 ${prepared.requiredInput} · 最高扣款 ${prepared.inputLimit} 最小单位 · 授权对象 ${prepared.callerApproval.spender}`;
@@ -665,6 +666,7 @@ function clearPreparedVerification(){
   preparedPending?.abort();
   preparedPending=null;
   $('preparedVerify').hidden=true;
+  $('preparedRegisterOption').hidden=true;
   $('preparedVerify').open=false;
   $('preparedStatus').textContent='';
   $('preparedRouter').textContent='';
@@ -672,12 +674,15 @@ function clearPreparedVerification(){
 }
 function clearPreparedInputs(){
   $('preparedWire').value=$('preparedHash').value='';
+  $('preparedRegister').checked=false;
+  $('preparedCheck').textContent='仅核验签名';
   $('preparedTrust').checked=false;
   $('preparedCheck').disabled=true;
-  for(const id of ['preparedWire','preparedHash','preparedTrust']) $(id).disabled=!!preparedPending;
+  for(const id of ['preparedWire','preparedHash','preparedTrust','preparedRegister']) $(id).disabled=!!preparedPending;
 }
-for(const id of ['preparedHash','preparedWire']){
+for(const id of ['preparedHash','preparedWire','preparedRegister']){
   $(id).addEventListener('input',()=>{
+    $('preparedCheck').textContent=$('preparedRegister').checked?'核签并登记':'仅核验签名';
     $('preparedTrust').checked=false;
     $('preparedCheck').disabled=true;
     $('preparedStatus').textContent='';
@@ -699,12 +704,16 @@ $('preparedCheck').addEventListener('click',async()=>{
   const current=()=>preparedPending===controller && connection===connectionRevision &&
     connection.key===connectionKey() && q===state.quote && p===state.preparation && !controller.signal.aborted;
   const hash=$('preparedHash').value,wire=$('preparedWire').value;
+  const register=$('preparedRegister').checked;
+  if(register && $('preparedRegisterOption').hidden) return;
   preparedPending=controller;
   clearPreparedInputs();
   status.textContent='正在核对当前交易…';
   try{
     await checkPreparation(p,q);
-    const body=await preparedSignatureRequest(p,hash,wire);
+    const registration=pancakeRegistration(q,p,chain());
+    if(register && !registration) throw new Error();
+    const body=await preparedSignatureRequest(p,hash,wire,register);
     if(!current()) return;
     if(templateExpired(q) || !registrationRouter()) throw new Error();
     const response=await request(`/v1/quotes/${encodeURIComponent(q.quoteId)}/preparations/${encodeURIComponent(p.preparationHash)}/verify-evm`,
@@ -712,16 +721,18 @@ $('preparedCheck').addEventListener('click',async()=>{
     if(!current()) return;
     await checkPreparation(p,q);
     if(!current()) return;
-    if(!preparedSignatureMatches(p,hash,response)) throw new Error();
-    const terms=pancakeVerifiedTerms(q,p,chain());
-    if(terms){
-      pancakeVerified={hash,terms};
+    if(!preparedSignatureMatches(p,hash,response,register?registration:null)) throw new Error();
+    if(registration){
+      pancakeVerified={hash,terms:registration.swap,tracking:response.tracking};
+      if(register) resetPancakeHistory();
       $('pancakeUseVerified').hidden=false;
     }
-    status.textContent=`签名和交易模板一致 · 付款人 ${response.signer} · 交易哈希 ${hash} · 未登记、未广播。`;
+    const outcome=register?'已登记，可读取跟踪首页复查':'本次未登记';
+    status.textContent=`签名和交易模板一致 · 付款人 ${response.signer} · 交易哈希 ${hash} · ${outcome} · 未广播。`;
   }catch{
     // Never render a remote error that could echo the signed transaction.
-    if(current()) status.textContent='核签未通过，请核对哈希、签名账户、交易原文和报价有效期。';
+    if(current()) status.textContent=register?'核签或登记结果未确认，请检查交易信息和日志配置，并读取跟踪首页复查。':
+      '核签未通过，请核对哈希、签名账户、交易原文和报价有效期。';
   }finally{
     if(preparedPending===controller){
       preparedPending=null;
@@ -1194,6 +1205,8 @@ function pancakeRow(row){
   info.append(evmReceiptStates[row.status],row.blockNumber?' · 区块 '+row.blockNumber:'',coverage,
     document.createElement('br'),'版本 '+row.revision+' · 重组 '+row.reorganizations+' 次',
     document.createElement('br'),row.transactionHash);
+  if(row.registration) info.append(document.createElement('br'),'登记报价 '+row.registration.quoteId,
+    document.createElement('br'),'预计支付 '+row.registration.quotedInput+' · 预计收到 '+row.registration.quotedOutput);
   button.type='button';
   button.className='history-open secondary';
   button.textContent='带入复查';
@@ -1228,7 +1241,8 @@ async function loadPancakeHistory(after){
       method:'POST',body:JSON.stringify(body),signal:controller.signal,isCurrent:current
     });
     if(!current()) return;
-    if(!pancakeTrackedPageMatches(page,body)) throw new Error('跟踪日志响应无效');
+    if(!pancakeTrackedPageMatches(page,body) || !await pancakeRegisteredPoolsMatch(page)) throw new Error('跟踪日志响应无效');
+    if(!current()) return;
     pancakeNextAfter=page.nextAfter;
     pancakeItems.replaceChildren(...page.items.map(pancakeRow));
     pancakeHistoryStatus.textContent=page.items.length?
@@ -1291,6 +1305,7 @@ $('pancakeUseVerified').addEventListener('click',()=>{
   if(!pancakeVerified) return;
   changePancakeHash();
   pancakeHash.value=pancakeVerified.hash;
+  pancakePrevious=pancakeVerified.tracking??null;
 });
 pancakeLookup.addEventListener('click',async()=>{
   const connection=connectionRevision,hash=pancakeHash.value,checkBalances=pancakeBalances.checked;

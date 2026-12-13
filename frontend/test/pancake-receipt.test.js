@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
-import {pancakeReceiptText,pancakeReceiptRequest,pancakeVerifiedTerms,pancakeTrackedPageMatches} from '../src/model.js';
+import {pancakeReceiptText,pancakeReceiptRequest,pancakeVerifiedTerms,pancakeTrackedPageMatches,
+  pancakeRegisteredPoolsMatch,preparedSignatureMatches} from '../src/model.js';
 
 const hash='0x'+'12'.repeat(32);
 const success={
@@ -18,6 +19,34 @@ const success={
 };
 const tracking={transactionHash:hash,status:'SUCCESS',revision:2,reorganizations:0,checkBalances:false,
   checkWitness:false,checkFinality:false,blockNumber:success.receipt.blockNumber,blockHash:success.receipt.blockHash,coverage:null};
+
+test('Pancake registration survives refresh, matching quote, signature and observed swap',async()=>{
+  const registration={quoteId:'a'.repeat(64),preparationHash:'b'.repeat(64),planHash:'c'.repeat(64),
+    bindingHash:'d'.repeat(64),quotedInput:'10000',quotedOutput:'9970',swap:success.swap};
+  const registered={...tracking,registration,status:'REGISTERED',revision:1,blockNumber:null,blockHash:null};
+  const page=row=>({items:[row],nextAfter:null});
+  const {quoteId,preparationHash}=registration;
+  const p={ready:true,quoteId,preparationHash,transaction:{from:success.swap.payer}};
+  const verified={transactionHash:hash,quoteId,preparationHash,signer:p.transaction.from,tracking:registered,
+    signatureVerified:true,templateMatched:true,submitted:false,productionReady:false};
+  assert(pancakeTrackedPageMatches(page(registered)));
+  assert(await pancakeRegisteredPoolsMatch(page(registered)));
+  assert(preparedSignatureMatches(p,hash,verified,registration));
+  assert(!preparedSignatureMatches(p,hash,verified));
+  assert(!preparedSignatureMatches(p,hash,verified,{...registration,quotedOutput:'9999'}));
+  for(const patch of [{revision:0},{revision:2},{checkBalances:true},{blockNumber:'99'},{registration:null},
+    {registration:{...registration,quotedInput:'10001'}},{registration:{...registration,quotedOutput:'1'}},
+    {registration:{...registration,quoteId:'xo-'+quoteId}},{registration:{...registration,raw:true}}])
+    assert(!pancakeTrackedPageMatches(page({...registered,...patch})));
+  const restored=(row,previous=registered)=>pancakeReceiptText(row,hash,null,false,false,false,!!row.tracking,previous);
+  assert.match(await restored(success),/预计收到 9970.*\n实际支付 10000 · 实际收到 9969/);
+  assert.match(await restored({...success,tracking:{...tracking,registration}}),/登记报价/);
+  await assert.rejects(restored({...success,tracking}));
+  await assert.rejects(restored({...success,tracking:{...tracking,registration:{...registration,planHash:'e'.repeat(64)}}}));
+  await assert.rejects(restored({...success,swap:{...success.swap,nonce:'2'}}));
+  const wrongPool={...registration,swap:{...success.swap,pool:'0x'+'ee'.repeat(20)}};
+  assert(!await pancakeRegisteredPoolsMatch(page({...registered,registration:wrongPool})));
+});
 
 test('Pancake journal pages enforce strict cursor, identity, status and option combinations',()=>{
   const unseen={...tracking,transactionHash:'0x'+'99'.repeat(32),status:'NOT_OBSERVED',blockNumber:null,blockHash:null};

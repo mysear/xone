@@ -163,7 +163,12 @@ async fn verify_prepared_envelope_requires_current_template_and_caller_without_r
             assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
             assert_eq!(rejected["error"], "EVM_PREPARATION_SIGNED_MISMATCH");
         }
-        for extra in [r#""submit":true"#, r#""transactionHash":"duplicate""#] {
+        // A valid Router02 signature cannot enter the Pancake journal.
+        for extra in [
+            r#""submit":true"#,
+            r#""transactionHash":"duplicate""#,
+            r#""persistBinding":true"#,
+        ] {
             let invalid = format!("{{{extra},{}", &body[1..]);
             let (status, rejected) = post(&api, &path, invalid, true).await;
             assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);

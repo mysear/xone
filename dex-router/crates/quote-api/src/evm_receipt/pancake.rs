@@ -24,6 +24,7 @@ use xone_execution_preparation::evm_native_cost;
 
 mod balances;
 mod swap;
+pub(crate) use swap::{registration_swap, validate_registration_swap};
 mod witness;
 use swap::Swap;
 
@@ -61,7 +62,7 @@ fn page_limit<'de, D: serde::Deserializer<'de>>(
     usize::deserialize(d).map(Some)
 }
 
-fn journal(api: &Api) -> Result<std::sync::MutexGuard<'_, Journal>> {
+pub(crate) fn journal(api: &Api) -> Result<std::sync::MutexGuard<'_, Journal>> {
     api.receipts
         .as_ref()
         .ok_or_else(|| err("RECEIPT_JOURNAL_UNAVAILABLE"))?
@@ -134,7 +135,7 @@ pub(crate) async fn receipt(
         )
         .map_err(failure)?;
         observed.public["tracking"] = journal(&api)
-            .and_then(|mut j| j.store_pancake(record, revision))
+            .and_then(|mut j| j.observe_pancake(record, revision, &observed.public["swap"]))
             .map_err(failure)?;
     }
     Ok(Json(observed.public))

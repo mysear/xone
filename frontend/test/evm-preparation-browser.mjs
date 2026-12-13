@@ -142,6 +142,8 @@ try{
     return raw;
   };
   await page.click('#preparedVerify summary');
+  assert(await page.isHidden('#preparedRegisterOption'));
+  assert(await page.isHidden('#preparedRegister'));
   const deniedSignature=await submitSignature(other);
   assert(deniedSignature.status()>=400 && deniedSignature.status()<500);
   await page.locator('#preparedStatus').filter({hasText:'核签未通过'}).waitFor();

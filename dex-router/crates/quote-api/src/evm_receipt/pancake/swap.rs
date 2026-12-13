@@ -45,8 +45,7 @@ fn pool_address(a: &[u8], b: &[u8], fee: &[u8]) -> Result<String> {
 
 pub(super) fn authenticate(hash: &str, raw: &Value, tx: &Value) -> Result<Swap> {
     let wire = receipt_hex(raw)?;
-    if wire.len() > 1024
-        || tx["hash"] != hash
+    if tx["hash"] != hash
         || tx["chainId"] != "0x38"
         || tx["type"] != "0x2"
         || tx["value"] != "0x0"
@@ -55,10 +54,27 @@ pub(super) fn authenticate(hash: &str, raw: &Value, tx: &Value) -> Result<Swap> 
     {
         return Err(bad());
     }
+    signed(hash, &tx["from"], wire, Some(tx))
+}
+
+pub(crate) fn registration_swap(hash: &str, caller: &str, raw: &str) -> Result<Value> {
+    signed(
+        hash,
+        &json!(caller),
+        raw.strip_prefix("0x").ok_or_else(bad)?,
+        None,
+    )
+    .map(|swap| swap.summary())
+}
+
+fn signed(hash: &str, caller: &Value, wire: &str, tx: Option<&Value>) -> Result<Swap> {
+    if wire.len() > 1024 {
+        return Err(bad());
+    }
     let user = authenticate_evm_user(
         56,
-        receipt_bytes::<32>(&tx["hash"])?.into(),
-        receipt_bytes::<20>(&tx["from"])?.into(),
+        receipt_bytes::<32>(&json!(hash))?.into(),
+        receipt_bytes::<20>(caller)?.into(),
         &hex::decode(wire).map_err(|_| bad())?,
         512,
     )?;
@@ -75,16 +91,21 @@ pub(super) fn authenticate(hash: &str, raw: &Value, tx: &Value) -> Result<Swap> 
         || !env.value.is_zero()
         || !env.access_list.is_empty()
         || format!("{:#x}", env.transact_to.to().ok_or_else(bad)?) != ROUTER
-        || tx["from"] != payer
-        || tx["input"] != input
+        || caller.as_str() != Some(payer.as_str())
         || env.data.len() != 4 + 8 * 32
         || gas_limit < intrinsic
-        || quantity_u64(&tx["nonce"])? != nonce
-        || quantity_u64(&tx["gas"])? != gas_limit
-        || quantity(&tx["maxFeePerGas"])? != max_fee_per_gas
-        || quantity(&tx["maxPriorityFeePerGas"])? != max_priority_fee_per_gas
     {
         return Err(bad());
+    }
+    if let Some(tx) = tx {
+        if tx["input"] != input
+            || quantity_u64(&tx["nonce"])? != nonce
+            || quantity_u64(&tx["gas"])? != gas_limit
+            || quantity(&tx["maxFeePerGas"])? != max_fee_per_gas
+            || quantity(&tx["maxPriorityFeePerGas"])? != max_priority_fee_per_gas
+        {
+            return Err(bad());
+        }
     }
     evm_native_cost::reserve(gas_limit, &max_fee_per_gas)?;
     let exact_out = match &env.data[..4] {
@@ -102,23 +123,10 @@ pub(super) fn authenticate(hash: &str, raw: &Value, tx: &Value) -> Result<Swap> 
     let deadline = u64::try_from(Amount::from_be_bytes(word(4))?.0).map_err(|_| bad())?;
     let input_limit = Amount::from_be_bytes(word(if exact_out { 6 } else { 5 }))?;
     let output_limit = Amount::from_be_bytes(word(if exact_out { 5 } else { 6 }))?;
-    let excluded = [ZERO_ADDRESS, ROUTER, DEPLOYER, FACTORY, pool.as_str()];
-    if sell_token == buy_token
-        || [&sell_token, &buy_token, &payer, &recipient]
-            .iter()
-            .any(|s| excluded.contains(&s.as_str()))
-        || [&payer, &recipient]
-            .iter()
-            .any(|s| *s == &sell_token || *s == &buy_token)
-        || fee_tier >= 1_000_000
-        || deadline == 0
-        || word(7) != [0; 32]
-        || !(1..=255).contains(&input_limit.0.bits())
-        || !(1..=255).contains(&output_limit.0.bits())
-    {
+    if word(7) != [0; 32] {
         return Err(bad());
     }
-    Ok(Swap {
+    let swap = Swap {
         exact_out,
         payer,
         recipient,
@@ -134,7 +142,80 @@ pub(super) fn authenticate(hash: &str, raw: &Value, tx: &Value) -> Result<Swap> 
         max_fee_per_gas,
         max_priority_fee_per_gas,
         intrinsic,
-    })
+    };
+    swap.validate()?;
+    Ok(swap)
+}
+
+// Replay the public terms without retaining a broadcastable envelope.
+pub(crate) fn validate_registration_swap(
+    value: &Value,
+    input: &Amount,
+    output: &Amount,
+) -> Result<()> {
+    let text = |key: &str| value[key].as_str().ok_or_else(bad);
+    let address = |key: &str| -> Result<String> {
+        let s = text(key)?;
+        xone_domain::protocols::validate_address(s)?;
+        Ok(s.to_owned())
+    };
+    let number = |key: &str| text(key)?.parse::<u64>().map_err(|_| bad());
+    let word = |key: &str| -> Result<[u8; 32]> {
+        let mut buf = [0; 32];
+        buf[12..].copy_from_slice(&receipt_bytes::<20>(&value[key])?);
+        Ok(buf)
+    };
+    let fee = text("feeTier")?.parse::<Amount>()?.to_be_bytes()?;
+    let exact_out = value["kind"] == "EXACT_OUT";
+    let mut data = if exact_out {
+        vec![0xdb, 0x3e, 0x21, 0x98]
+    } else {
+        vec![0x41, 0x4b, 0xf3, 0x89]
+    };
+    let sell = word("sellToken")?;
+    let buy = word("buyToken")?;
+    for item in [sell, buy, fee, word("recipient")?] {
+        data.extend(item);
+    }
+    let limits = if exact_out {
+        ["outputLimit", "inputLimit"]
+    } else {
+        ["inputLimit", "outputLimit"]
+    };
+    for key in ["deadline", limits[0], limits[1]] {
+        data.extend(text(key)?.parse::<Amount>()?.to_be_bytes()?);
+    }
+    data.extend([0u8; 32]);
+    let swap = Swap {
+        exact_out,
+        payer: address("payer")?,
+        recipient: address("recipient")?,
+        pool: pool_address(&sell, &buy, &fee)?,
+        sell_token: address("sellToken")?,
+        buy_token: address("buyToken")?,
+        fee_tier: number("feeTier")?,
+        input_limit: text("inputLimit")?.parse()?,
+        output_limit: text("outputLimit")?.parse()?,
+        deadline: number("deadline")?,
+        nonce: number("nonce")?,
+        gas_limit: number("gasLimit")?,
+        max_fee_per_gas: text("maxFeePerGas")?.parse()?,
+        max_priority_fee_per_gas: text("maxPriorityFeePerGas")?.parse()?,
+        intrinsic: intrinsic_gas_lower_bound(&format!("0x{}", hex::encode(data)))?,
+    };
+    swap.validate()?;
+    evm_native_cost::reserve(swap.gas_limit, &swap.max_fee_per_gas)?;
+    if swap.summary() != *value
+        || input == &Amount::zero()
+        || output == &Amount::zero()
+        || input > &swap.input_limit
+        || output < &swap.output_limit
+        || (swap.exact_out && output != &swap.output_limit)
+        || (!swap.exact_out && input != &swap.input_limit)
+    {
+        return Err(bad());
+    }
+    Ok(())
 }
 
 fn event(log: &Value, contract: &str, sig: &str, first: &str, second: &str) -> Result<()> {
@@ -153,6 +234,32 @@ fn event(log: &Value, contract: &str, sig: &str, first: &str, second: &str) -> R
 }
 
 impl Swap {
+    fn validate(&self) -> Result<()> {
+        let excluded = [ZERO_ADDRESS, ROUTER, DEPLOYER, FACTORY, self.pool.as_str()];
+        if self.nonce == u64::MAX
+            || self.gas_limit < self.intrinsic
+            || self.max_priority_fee_per_gas > self.max_fee_per_gas
+            || self.sell_token == self.buy_token
+            || [
+                &self.sell_token,
+                &self.buy_token,
+                &self.payer,
+                &self.recipient,
+            ]
+            .iter()
+            .any(|s| excluded.contains(&s.as_str()))
+            || [&self.payer, &self.recipient]
+                .iter()
+                .any(|s| *s == &self.sell_token || *s == &self.buy_token)
+            || self.fee_tier >= 1_000_000
+            || self.deadline == 0
+            || !(1..=255).contains(&self.input_limit.0.bits())
+            || !(1..=255).contains(&self.output_limit.0.bits())
+        {
+            return Err(bad());
+        }
+        Ok(())
+    }
     pub(super) fn summary(&self) -> Value {
         json!({"kind":if self.exact_out{"EXACT_OUT"}else{"EXACT_IN"},"payer":self.payer,"recipient":self.recipient,
  "pool":self.pool,"sellToken":self.sell_token,"buyToken":self.buy_token,

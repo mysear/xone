@@ -212,6 +212,7 @@ async fn pancake_preparations(with_vm: bool) {
         .unwrap(),
     );
     let mut cases = Vec::new();
+    let mut registrations = with_vm.then(pancake_observation::Registrations::new);
     // Resolve the code before constructing the snapshot or starting a quote.
     let (codes, base_fee) = if with_vm {
         let runtime = run_vm(&json!({"pool":pool,"timestamp":ts/1000}));
@@ -354,12 +355,16 @@ async fn pancake_preparations(with_vm: bool) {
             "transactionHash":signed["transactionHash"],"signer":caller,
             "signatureVerified":true,"templateMatched":true,"submitted":false,"productionReady":false})
             );
-            if with_vm {
-                cases.push(json!({
+            if let Some(registrations) = registrations.as_mut() {
+                let case = json!({
                     "quote":quote, "prepared":p, "recipient":request["recipient"],
                     "signedTransaction":signed["signedTransaction"],
                     "transactionHash":verified["transactionHash"]
-                }));
+                });
+                registrations
+                    .register(&api, &rpc, &path, &signed, &verified, &case)
+                    .await;
+                cases.push(case);
             }
             rpc.expect(&quote, &binding, Mode::Allowance);
             let before = rpc.swap_calls();
@@ -395,7 +400,7 @@ async fn pancake_preparations(with_vm: bool) {
             }
         }
     }
-    if with_vm {
+    if let Some(registrations) = registrations {
         assert_eq!(cases.len(), 4);
         let report = run_vm(&json!({"pool":pool,"timestamp":ts/1000,"cases":cases}));
         check_vm_report(&report, &cases, &pool);
@@ -404,6 +409,7 @@ async fn pancake_preparations(with_vm: bool) {
         api.cache.lock().unwrap().clear();
         api.exact_out_cache.lock().unwrap().clear();
         let witness = pancake_rpc::serve(&pool, &reference, codes, base_fee).await;
-        pancake_observation::check(&api, &rpc, &witness, &pool, &report, &cases).await;
+        pancake_observation::check(&api, &rpc, &witness, &pool, &report, &cases, registrations)
+            .await;
     }
 }

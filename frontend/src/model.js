@@ -1781,17 +1781,23 @@ function checkSignedFields(unsigned,signed){
   registrationCheck(suffix==='');
 }
 
-export async function preparedSignatureRequest(p,transactionHash,signedTransaction){
+export async function preparedSignatureRequest(p,transactionHash,signedTransaction,persistBinding=false){
   registrationCheck(p?.ready===true && p.transaction?.type==='0x2' && evmHash(transactionHash));
+  registrationCheck(typeof persistBinding==='boolean' && (!persistBinding || (p.transaction.chainId==='0x38' &&
+    p.transaction.to==='0x1b81d678ffb9c0263b24a97847620c99d213eb14' && p.binding?.context?.chain_key==='evm:56')));
   checkSignedFields(p.unsignedTransaction,signedTransaction);
   const {keccak256}=await import('./keccak.js');
   registrationCheck(keccak256(signedTransaction)===transactionHash);
-  return {transactionHash,signedTransaction};
+  return persistBinding?{transactionHash,signedTransaction,persistBinding}:{transactionHash,signedTransaction};
 }
 
-export function preparedSignatureMatches(p,transactionHash,response){
+export function preparedSignatureMatches(p,transactionHash,response,registration=null){
+  if(registration!==null && (!pancakeTrackingMatches(response?.tracking) ||
+    response.tracking.transactionHash!==transactionHash || !response.tracking.registration ||
+    !sameJson(response.tracking.registration,registration))) return false;
   return p?.ready===true && evmHash(transactionHash) && response!=null &&
     sameJson(response,{quoteId:p.quoteId,preparationHash:p.preparationHash,transactionHash,
+      ...(registration?{tracking:response.tracking}:{}),
       signer:p.transaction.from,signatureVerified:true,templateMatched:true,submitted:false,productionReady:false});
 }
 
@@ -1883,11 +1889,63 @@ function fields(value,keys){
   return value && typeof value==='object' && !Array.isArray(value) && Object.keys(value).length===keys.length &&
     keys.every(k=>Object.hasOwn(value,k));
 }
+function pancakeMinimumGas(s){
+  const exactIn=s.kind==='EXACT_IN';
+  const amounts=exactIn?[s.inputLimit,s.outputLimit]:[s.outputLimit,s.inputLimit];
+  const data=(exactIn?'0x414bf389':'0xdb3e2198')+
+    [s.sellToken,s.buyToken,s.feeTier,s.recipient,s.deadline,...amounts,0].map(abiWord).join('');
+  return intrinsicGas(data);
+}
+function pancakeSwapValid(s){
+  if(!(fields(s,['kind','payer','recipient','pool','sellToken','buyToken','feeTier','inputLimit','outputLimit',
+    'deadline','nonce','gasLimit','maxFeePerGas','maxPriorityFeePerGas']) &&
+    ['EXACT_IN','EXACT_OUT'].includes(s.kind) && [s.payer,s.recipient,s.pool,s.sellToken,s.buyToken].every(evmAddress) &&
+    s.sellToken!==s.buyToken && unsigned64(s.feeTier) && BigInt(s.feeTier)<1000000n &&
+    [s.nonce,s.deadline,s.gasLimit].every(unsigned64) && s.deadline!=='0' && BigInt(s.nonce)<(1n<<64n)-1n &&
+    [s.inputLimit,s.outputLimit,s.maxFeePerGas,s.maxPriorityFeePerGas].every(isAmount) &&
+    [s.inputLimit,s.outputLimit].every(amount=>amount!=='0' && BigInt(amount)<(1n<<255n)) &&
+    BigInt(s.maxPriorityFeePerGas)<=BigInt(s.maxFeePerGas) &&
+    BigInt(s.maxFeePerGas)*BigInt(s.gasLimit)<(1n<<256n))) return false;
+  const deployer='0x41ff9aa7e16b8b1a8a8dc4f0efacd93d02d071c9';
+  const excluded=[s.pool,deployer,'0x1b81d678ffb9c0263b24a97847620c99d213eb14','0x0bfbcf9fa4f9c56b0f40a671ad40e0805a091865'];
+  if(!([s.sellToken,s.buyToken,s.payer,s.recipient].every(a=>!excluded.includes(a)) &&
+    [s.payer,s.recipient].every(a=>a!==s.sellToken && a!==s.buyToken))) return false;
+  return BigInt(s.gasLimit)>=pancakeMinimumGas(s);
+}
+async function pancakePoolMatches(s){
+  const deployer='0x41ff9aa7e16b8b1a8a8dc4f0efacd93d02d071c9';
+  const {keccak256}=await import('./keccak.js');
+  const salt=keccak256('0x'+[s.sellToken,s.buyToken].sort().map(abiWord).join('')+abiWord(s.feeTier));
+  const poolHash=keccak256('0xff'+deployer.slice(2)+salt.slice(2)+
+    '6ce8eb472fa82df5469c6ab6d485f17c3ad13c8cd7af59b3d4a8026c5ce0f7e2');
+  return s.pool==='0x'+poolHash.slice(-40);
+}
+export async function pancakeRegisteredPoolsMatch(page){
+  for(const row of page.items) if(row.registration && !await pancakePoolMatches(row.registration.swap)) return false;
+  return true;
+}
+
+function pancakeRegistrationMatches(r){
+  if(!fields(r,['quoteId','preparationHash','planHash','bindingHash','quotedInput','quotedOutput','swap']) ||
+    ![r.preparationHash,r.planHash,r.bindingHash].every(digestHex) ||
+    typeof r.quoteId!=='string' || ![r.quotedInput,r.quotedOutput].every(isAmount) ||
+    r.quotedInput==='0' || r.quotedOutput==='0' || !pancakeSwapValid(r.swap)) return false;
+  return r.swap.kind==='EXACT_IN'?
+    digestHex(r.quoteId) && r.quotedInput===r.swap.inputLimit && BigInt(r.quotedOutput)>=BigInt(r.swap.outputLimit):
+    /^xo-[0-9a-f]{64}$/.test(r.quoteId) && r.quotedOutput===r.swap.outputLimit && BigInt(r.quotedInput)<=BigInt(r.swap.inputLimit);
+}
 function pancakeTrackingMatches(row,previous){
+  const bound=row!=null && Object.hasOwn(row,'registration');
   if(!fields(row,['transactionHash','status','revision','reorganizations','checkBalances','checkWitness',
-    'checkFinality','blockNumber','blockHash','coverage']) || !evmHash(row.transactionHash) ||
+    'checkFinality','blockNumber','blockHash','coverage',...(bound?['registration']:[])]) || !evmHash(row.transactionHash) ||
     !validPancakeChecks(row.checkBalances,row.checkWitness,row.checkFinality) ||
-    row.status==='REGISTERED' || !observationMatches(row,previous)) return false;
+    (bound && !pancakeRegistrationMatches(row.registration))) return false;
+  if(previous?.registration && (!bound || !sameJson(row.registration,previous.registration))) return false;
+  if(row.status==='REGISTERED'){
+    return bound && !previous && row.revision===1 && row.reorganizations===0 && !row.checkBalances &&
+      !row.checkWitness && !row.checkFinality && row.blockNumber===null && row.blockHash===null && row.coverage===null;
+  }
+  if(!observationMatches(row,previous) || (bound && row.revision<2)) return false;
   const mined=['SUCCESS','REVERTED'].includes(row.status);
   if(mined ? !unsigned64(row.blockNumber) || row.blockNumber==='0' || !evmHash(row.blockHash) || row.blockHash===bscGenesis :
     row.blockNumber!==null || row.blockHash!==null) return false;
@@ -1926,6 +1984,13 @@ export function pancakeVerifiedTerms(quote,prepared,chain){
     maxPriorityFeePerGas:String(BigInt(tx.maxPriorityFeePerGas))};
 }
 
+export function pancakeRegistration(quote,prepared,chain){
+  const swap=pancakeVerifiedTerms(quote,prepared,chain);
+  if(!swap) return null;
+  return {quoteId:quote.quoteId,preparationHash:prepared.preparationHash,planHash:quote.planHash,
+    bindingHash:prepared.bindingHash,quotedInput:quote.consumedIn,quotedOutput:quote.grossBuyAmount,swap};
+}
+
 export async function pancakeReceiptText(result,hash,expected,checkBalances=false,checkWitness=false,checkFinality=false,
   persist=false,previous=null){
   function check(ok){
@@ -1948,6 +2013,7 @@ export async function pancakeReceiptText(result,hash,expected,checkBalances=fals
   const source=checkWitness?'双节点观察一致':'单节点观察';
   const scope=checkFinality && mined?'仅核对节点标签，未独立验证最终性':'未验证最终性';
   const lines=['BSC · '+source+' · '+evmReceiptStates[status]+' · '+scope,'交易哈希 '+hash];
+  if(previous) check(previous.transactionHash===hash && pancakeTrackingMatches(previous));
   if(persist){
     const t=result.tracking;
     check(pancakeTrackingMatches(t,previous) && t.transactionHash===hash && t.status===status &&
@@ -1956,37 +2022,23 @@ export async function pancakeReceiptText(result,hash,expected,checkBalances=fals
       t.coverage===(result.finality?.status??null));
     lines.push('已保存跟踪记录 · 版本 '+t.revision+' · 重组 '+t.reorganizations+' 次');
   }
+  const registration=(persist?result.tracking:previous)?.registration;
+  if(registration){
+    check((!expected || sameJson(expected,registration.swap)) && await pancakePoolMatches(registration.swap));
+    lines.push('登记报价 '+registration.quoteId,'计划哈希 '+registration.planHash,
+      '准备哈希 '+registration.preparationHash,'绑定哈希 '+registration.bindingHash,
+      '报价预计支付 '+registration.quotedInput+' · 预计收到 '+registration.quotedOutput+'（最小单位）');
+    if(mined) lines.push('实际支付 '+r?.spent+' · 实际收到 '+r?.received+'（最小单位）');
+  }
   if(checkBalances && !mined) lines.push('尚无打包回执，暂无法核对余额和授权。');
   if(checkFinality && !mined) lines.push('尚无打包回执，暂无法检查 finalized 覆盖。');
   if (status==='NOT_OBSERVED') {
     check(s===null && r===null);
     return lines.join('\n');
   }
-  check(fields(s,['kind','payer','recipient','pool','sellToken','buyToken','feeTier','inputLimit','outputLimit',
-    'deadline','nonce','gasLimit','maxFeePerGas','maxPriorityFeePerGas']) &&
-    ['EXACT_IN','EXACT_OUT'].includes(s.kind) && [s.payer,s.recipient,s.pool,s.sellToken,s.buyToken].every(evmAddress) &&
-    s.sellToken!==s.buyToken && unsigned64(s.feeTier) && BigInt(s.feeTier)<1000000n &&
-    [s.nonce,s.deadline,s.gasLimit].every(unsigned64) && s.deadline!=='0' && BigInt(s.nonce)<(1n<<64n)-1n &&
-    [s.inputLimit,s.outputLimit,s.maxFeePerGas,s.maxPriorityFeePerGas].every(isAmount) &&
-    [s.inputLimit,s.outputLimit].every(amount=>amount!=='0' && BigInt(amount)<(1n<<255n)) &&
-    BigInt(s.maxPriorityFeePerGas)<=BigInt(s.maxFeePerGas) &&
-    BigInt(s.maxFeePerGas)*BigInt(s.gasLimit)<(1n<<256n) &&
-    (!expected || sameJson(s,expected)));
-  const deployer='0x41ff9aa7e16b8b1a8a8dc4f0efacd93d02d071c9';
-  const excluded=[s.pool,deployer,'0x1b81d678ffb9c0263b24a97847620c99d213eb14','0x0bfbcf9fa4f9c56b0f40a671ad40e0805a091865'];
-  check([s.sellToken,s.buyToken,s.payer,s.recipient].every(a=>!excluded.includes(a)) &&
-    [s.payer,s.recipient].every(a=>a!==s.sellToken && a!==s.buyToken));
-  const {keccak256}=await import('./keccak.js');
-  const salt=keccak256('0x'+[s.sellToken,s.buyToken].sort().map(abiWord).join('')+abiWord(s.feeTier));
-  const poolHash=keccak256('0xff'+deployer.slice(2)+salt.slice(2)+
-    '6ce8eb472fa82df5469c6ab6d485f17c3ad13c8cd7af59b3d4a8026c5ce0f7e2');
-  check(s.pool==='0x'+poolHash.slice(-40));
-  const exactIn=s.kind==='EXACT_IN';
-  const amounts=exactIn?[s.inputLimit,s.outputLimit]:[s.outputLimit,s.inputLimit];
-  const data=(exactIn?'0x414bf389':'0xdb3e2198')+
-    [s.sellToken,s.buyToken,s.feeTier,s.recipient,s.deadline,...amounts,0].map(abiWord).join('');
-  const minimum=intrinsicGas(data);
-  check(BigInt(s.gasLimit)>=minimum);
+  check(pancakeSwapValid(s) && (!expected || sameJson(s,expected)) &&
+    (!registration || sameJson(s,registration.swap)) && await pancakePoolMatches(s));
+  const exactIn=s.kind==='EXACT_IN',minimum=pancakeMinimumGas(s);
   lines.push('付款人 '+s.payer,'收款人 '+s.recipient,'交易池 '+s.pool,
     '卖出 '+s.sellToken,'买入 '+s.buyToken,
     (exactIn?'固定输入 ':'最高输入 ')+s.inputLimit+(exactIn?' · 最低输出 ':' · 固定输出 ')+s.outputLimit+'（最小单位）');
@@ -1995,7 +2047,7 @@ export async function pancakeReceiptText(result,hash,expected,checkBalances=fals
     return lines.join('\n');
   }
   check(fields(r,['blockHash','blockNumber','gasUsed','effectiveGasPrice','networkFee','spent','received']) &&
-    evmHash(r.blockHash) && unsigned64(r.blockNumber) && r.blockNumber!=='0' && unsigned64(r.gasUsed) &&
+    evmHash(r.blockHash) && r.blockHash!==bscGenesis && unsigned64(r.blockNumber) && r.blockNumber!=='0' && unsigned64(r.gasUsed) &&
     BigInt(r.gasUsed)>=minimum && BigInt(r.gasUsed)<=BigInt(s.gasLimit) &&
     [r.effectiveGasPrice,r.networkFee,r.spent,r.received].every(isAmount) &&
     BigInt(r.effectiveGasPrice)>=BigInt(s.maxPriorityFeePerGas) && BigInt(r.effectiveGasPrice)<=BigInt(s.maxFeePerGas) &&

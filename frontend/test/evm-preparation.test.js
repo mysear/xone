@@ -28,6 +28,7 @@ for(const tag of ['exact-in','exact-out']){
     const signedTransaction='0x02f9'+(body.length/2).toString(16).padStart(4,'0')+body;
     const transactionHash=keccak256(signedTransaction);
     assert.deepEqual(await preparedSignatureRequest(p,transactionHash,signedTransaction),{transactionHash,signedTransaction});
+    await assert.rejects(preparedSignatureRequest(p,transactionHash,signedTransaction,true));
     await assert.rejects(preparedSignatureRequest({...p,ready:false},transactionHash,signedTransaction));
     await assert.rejects(preparedSignatureRequest(p,flip(transactionHash),signedTransaction));
     for(const wire of [signedTransaction+'00',signedTransaction.replace(payload,flip(payload)),

@@ -6,13 +6,13 @@ use xone_execution_plan::{
 use xone_execution_preparation::evm_rpc::{self, Bound, Request, RpcConfig};
 #[cfg(test)]
 mod tests;
-// Only Router02 has an independent execution worker. Pancake keeps just
-// the unsigned transaction for signature verification.
+// Only Router02 has an independent execution worker. The Pancake binding
+// and unsigned template share the same cache budget and replacement policy.
 #[derive(serde::Serialize)]
 #[serde(untagged)]
 enum Payload {
     Router(Box<xone_simulation::worker::WorkerPreparation>),
-    VerifyOnly(String),
+    Pancake { wire: String, binding_hash: String },
 }
 
 #[derive(Clone)]
@@ -54,7 +54,7 @@ impl Prepared {
 
     fn unsigned(&self) -> Result<&str> {
         match self.input.as_ref() {
-            Payload::VerifyOnly(wire) => Ok(wire),
+            Payload::Pancake { wire, .. } => Ok(wire),
             Payload::Router(input) => {
                 let component = input
                     .component
@@ -70,7 +70,7 @@ impl Prepared {
     fn worker_input(&self) -> Result<&xone_simulation::worker::WorkerPreparation> {
         match self.input.as_ref() {
             Payload::Router(input) => Ok(input),
-            Payload::VerifyOnly(_) => Err(err("EVM_PREPARATION_UNKNOWN_OR_REPLACED")),
+            Payload::Pancake { .. } => Err(err("EVM_PREPARATION_UNKNOWN_OR_REPLACED")),
         }
     }
 }
@@ -349,7 +349,10 @@ pub(super) async fn prepare(
                 &api,
                 digest,
                 rpc_hash,
-                Payload::VerifyOnly(field(&result["unsignedTransaction"])?),
+                Payload::Pancake {
+                    wire: field(&result["unsignedTransaction"])?,
+                    binding_hash: field(&result["bindingHash"])?,
+                },
             )
         } else {
             let input = xone_simulation::worker::WorkerPreparation {
@@ -403,6 +406,8 @@ pub(super) async fn prepare(
 struct VerifyRequest {
     transaction_hash: String,
     signed_transaction: String,
+    #[serde(default)]
+    persist_binding: bool,
 }
 
 fn checked_preparation(api: &Api, id: &str, digest: &str) -> Result<local_simulation::Selection> {
@@ -456,10 +461,41 @@ pub(super) async fn verify(
         &request.signed_transaction,
     )
     .map_err(failure)?;
+    let registration = if request.persist_binding {
+        let Payload::Pancake { binding_hash, .. } = prepared.input.as_ref() else {
+            return Err(invalid());
+        };
+        let swap = evm_receipt::pancake::registration_swap(
+            &request.transaction_hash,
+            caller,
+            &request.signed_transaction,
+        )
+        .map_err(|_| invalid())?;
+        Some(
+            execution_receipts::pancake::Registration::new(
+                selected.response(),
+                &digest,
+                binding_hash,
+                swap,
+            )
+            .map_err(failure)?,
+        )
+    } else {
+        None
+    };
     api.check_cached_state_policy(selected.view(), selected.response(), deadline)
         .await
         .map_err(failure)?;
-    // The head check may yield while a fresh prepare replaces the entry.
+    // Both the head check and waiting for another writer can outlive the
+    // quote or its prepared template. Acquire the journal after the last
+    // await, then recheck the cache before committing the binding.
+    let pending = match registration {
+        Some(binding) => Some((
+            evm_receipt::pancake::journal(&api).map_err(failure)?,
+            binding,
+        )),
+        None => None,
+    };
     let latest = checked_preparation(&api, &id, &digest).map_err(failure)?;
     if latest
         .prepared()
@@ -470,11 +506,17 @@ pub(super) async fn verify(
     if Instant::now() >= deadline {
         return Err(failure(err("BUDGET_EXHAUSTED")));
     }
-    Ok(Json(json!({
+    let mut response = json!({
         "quoteId":id, "preparationHash":digest, "transactionHash":request.transaction_hash,
         "signer":caller, "signatureVerified":true, "templateMatched":true,
         "submitted":false, "productionReady":false
-    })))
+    });
+    if let Some((mut journal, registration)) = pending {
+        response["tracking"] = journal
+            .register_pancake(&request.transaction_hash, registration)
+            .map_err(failure)?;
+    }
+    Ok(Json(response))
 }
 
 /// Explicitly execute the cached RPC-prepared transaction in the configured local bank.

@@ -1,4 +1,4 @@
-//! Hash-only Pancake observations. The journal stores a public summary and
+//! Pancake observations and optional verified plans. Store public terms and
 //! commitments, never RPC bodies or a signed transaction.
 use super::{
     lfj::{decimal, digest, hex_hash},
@@ -10,11 +10,72 @@ use std::{
     collections::BTreeMap,
     ops::Bound::{Excluded, Unbounded},
 };
-use xone_domain::{err, hash, Result};
+use xone_domain::{err, hash, Amount, Result};
 use xone_execution_plan::pancake_v3::GENESIS;
 
 const CORRUPT: &str = "RECEIPT_JOURNAL_CORRUPT";
 const CONFLICT: &str = "RECEIPT_JOURNAL_CONFLICT";
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Registration {
+    quote_id: String,
+    preparation_hash: String,
+    plan_hash: String,
+    binding_hash: String,
+    quoted_input: Amount,
+    quoted_output: Amount,
+    swap: Value,
+}
+
+impl Registration {
+    pub(crate) fn new(
+        quote: &Value,
+        preparation: &str,
+        binding: &str,
+        swap: Value,
+    ) -> Result<Self> {
+        let text = |k: &str| quote[k].as_str().ok_or_else(|| err(CORRUPT));
+        let registration = Self {
+            quote_id: text("quoteId")?.into(),
+            preparation_hash: preparation.into(),
+            plan_hash: text("planHash")?.into(),
+            binding_hash: binding.into(),
+            quoted_input: text("consumedIn")?.parse()?,
+            quoted_output: text("grossBuyAmount")?.parse()?,
+            swap,
+        };
+        registration.validate()?;
+        Ok(registration)
+    }
+
+    fn validate(&self) -> Result<()> {
+        let quote = if self.swap["kind"] == "EXACT_OUT" {
+            self.quote_id
+                .strip_prefix("xo-")
+                .ok_or_else(|| err(CORRUPT))?
+        } else {
+            self.quote_id.as_str()
+        };
+        if [
+            quote,
+            &self.preparation_hash,
+            &self.plan_hash,
+            &self.binding_hash,
+        ]
+        .iter()
+        .any(|s| !digest(s))
+        {
+            return Err(err(CORRUPT));
+        }
+        crate::evm_receipt::pancake::validate_registration_swap(
+            &self.swap,
+            &self.quoted_input,
+            &self.quoted_output,
+        )
+        .map_err(|_| err(CORRUPT))
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -46,6 +107,8 @@ pub(crate) struct Record {
     coverage: Option<String>,
     receipt_digest: Option<String>,
     balances_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    registration: Option<Registration>,
 }
 
 impl Record {
@@ -68,18 +131,30 @@ impl Record {
                 .then(|| hash(&(&public["status"], &public["swap"], receipt, evidence)))
                 .transpose()?,
             balances_digest: public.get("balances").map(hash).transpose()?,
+            registration: None,
         };
         record.validate()?;
         Ok(record)
     }
 
     fn validate(&self) -> Result<()> {
+        if let Some(binding) = &self.registration {
+            binding.validate()?;
+        }
         let mined = match self.status.as_str() {
+            "REGISTERED"
+                if self.registration.is_some()
+                    && !self.checks.balances
+                    && !self.checks.witness
+                    && !self.checks.finality =>
+            {
+                false
+            }
             "SUCCESS" | "REVERTED" => true,
             "NOT_OBSERVED" | "PENDING" => false,
             _ => return Err(err(CORRUPT)),
         };
-        if self.schema_version != 18
+        if self.schema_version != (if self.registration.is_some() { 19 } else { 18 })
             || !hex_hash(&self.transaction_hash)
             || (self.checks.finality && !self.checks.witness)
             || self.block_hash.is_some() != mined
@@ -108,13 +183,17 @@ impl Record {
     }
 
     fn row(&self) -> Value {
-        json!({
+        let mut row = json!({
             "transactionHash":self.transaction_hash,"status":self.status,
             "revision":self.revision,"reorganizations":self.reorganizations,
             "checkBalances":self.checks.balances,"checkWitness":self.checks.witness,
             "checkFinality":self.checks.finality,"blockNumber":self.block_number,
             "blockHash":self.block_hash,"coverage":self.coverage
-        })
+        });
+        if let Some(binding) = &self.registration {
+            row["registration"] = json!(binding);
+        }
+        row
     }
 }
 
@@ -147,10 +226,28 @@ impl History {
             }
         }
         let Some(old) = self.latest.get(&record.transaction_hash) else {
+            if record.registration.is_some() && record.status != "REGISTERED" {
+                return Err(err(CONFLICT));
+            }
             record.revision = 1;
             record.reorganizations = 0;
             return Ok(());
         };
+        // Registration is a separate atomic transition. It cannot revise a
+        // previous observation or revert an observed hash to REGISTERED.
+        if old.registration.is_none() && record.registration.is_some() {
+            let mut upgraded = old.clone();
+            upgraded.registration = record.registration.clone();
+            upgraded.schema_version = 19;
+            upgraded.revision = record.revision;
+            if upgraded != *record {
+                return Err(err(CONFLICT));
+            }
+        } else if old.registration != record.registration
+            || (record.status == "REGISTERED" && old.status != "REGISTERED")
+        {
+            return Err(err(CONFLICT));
+        }
         let lost = old.block_hash.is_some() && old.block_hash != record.block_hash;
         if !record.checks.includes(old.checks)
             || (old.coverage.as_deref() == Some("COVERED")
@@ -199,7 +296,70 @@ impl Journal {
         }
     }
 
-    pub(crate) fn store_pancake(&mut self, mut record: Record, expected: u64) -> Result<Value> {
+    pub(crate) fn register_pancake(
+        &mut self,
+        tx: &str,
+        registration: Registration,
+    ) -> Result<Value> {
+        self.require_healthy()?;
+        let mut record = if let Some(old) = self.pancake.latest.get(tx) {
+            if let Some(prior) = &old.registration {
+                return if prior == &registration {
+                    Ok(old.row())
+                } else {
+                    Err(err(CONFLICT))
+                };
+            }
+            old.clone()
+        } else {
+            Record {
+                schema_version: 19,
+                transaction_hash: tx.to_owned(),
+                checks: Checks {
+                    balances: false,
+                    witness: false,
+                    finality: false,
+                },
+                revision: 0,
+                reorganizations: 0,
+                status: "REGISTERED".into(),
+                block_number: None,
+                block_hash: None,
+                coverage: None,
+                receipt_digest: None,
+                balances_digest: None,
+                registration: None,
+            }
+        };
+        record.schema_version = 19;
+        record.registration = Some(registration);
+        record.validate()?;
+        let revision = record.revision;
+        self.store_pancake(record, revision)
+    }
+
+    pub(crate) fn observe_pancake(
+        &mut self,
+        mut record: Record,
+        expected: u64,
+        swap: &Value,
+    ) -> Result<Value> {
+        if let Some(registration) = self
+            .pancake
+            .latest
+            .get(&record.transaction_hash)
+            .and_then(|r| r.registration.as_ref())
+        {
+            if record.status != "NOT_OBSERVED" && swap != &registration.swap {
+                return Err(err(CONFLICT));
+            }
+            record.schema_version = 19;
+            record.registration = Some(registration.clone());
+        }
+        self.store_pancake(record, expected)
+    }
+
+    fn store_pancake(&mut self, mut record: Record, expected: u64) -> Result<Value> {
         if self.pancake_revision(&record.transaction_hash, record.checks)? != expected {
             return Err(err(CONFLICT));
         }
@@ -250,6 +410,60 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn registration_upgrades_an_observed_hash_without_replacing_its_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal");
+        let mut j = Journal::open(&path, 4).unwrap();
+        let a = observed(2, true);
+        let tx = a.transaction_hash.clone();
+        let terms = json!({
+            "kind":"EXACT_IN", "payer":"0xe81df632060dd2e5890d22bbe46354d7f64fa77d",
+            "recipient":"0x0000000000000000000000000000000000000034",
+            "pool":"0x09e5bb45850ceb9a86cb85a1eccce6c36a697f31",
+            "sellToken":"0x254dffcd3277c0b1660f6d42efbb754edababc2b",
+            "buyToken":"0x5b1869d9a4c187f2eaa108f3062412ecf0526b24",
+            "deadline":"1797165541","feeTier":"3000","gasLimit":"500000","inputLimit":"10000",
+            "outputLimit":"9919","nonce":"1","maxFeePerGas":"3000000000","maxPriorityFeePerGas":"1000000000"
+        });
+        let registration = Registration::new(
+            &json!({
+                "quoteId":"aa".repeat(32),"planHash":"bb".repeat(32),
+                "consumedIn":"10000","grossBuyAmount":"9969"
+            }),
+            &"cc".repeat(32),
+            &"dd".repeat(32),
+            terms.clone(),
+        )
+        .unwrap();
+        j.store_pancake(a.clone(), 0).unwrap();
+        let row = j.register_pancake(&tx, registration.clone()).unwrap();
+        assert_eq!(row["revision"], 2);
+        assert_eq!(row["coverage"], "COVERED");
+        drop(j);
+        let mut j = Journal::open(&path, 4).unwrap();
+        assert_eq!(j.register_pancake(&tx, registration.clone()).unwrap(), row);
+        assert_eq!(j.observe_pancake(a.clone(), 2, &terms).unwrap(), row);
+        assert_eq!(
+            j.observe_pancake(a.clone(), 1, &terms).unwrap_err().0,
+            CONFLICT
+        );
+        assert_eq!(j.observe_pancake(a, 2, &json!({})).unwrap_err().0, CONFLICT);
+        let mut changed = registration;
+        changed.plan_hash = "ee".repeat(32);
+        assert_eq!(j.register_pancake(&tx, changed).unwrap_err().0, CONFLICT);
+        assert_eq!(j.sequence, 2);
+        for (key, value) in [
+            ("pool", json!(GENESIS)),
+            ("gasLimit", json!("21000")),
+            ("nonce", json!(u64::MAX.to_string())),
+        ] {
+            let mut corrupt = j.pancake.latest[&tx].clone();
+            corrupt.registration.as_mut().unwrap().swap[key] = value;
+            assert_eq!(corrupt.validate().unwrap_err().0, CORRUPT);
+        }
     }
 
     #[test]

@@ -6,8 +6,11 @@ use xone_execution_plan::pancake_v3::{GENESIS, ROUTER};
 
 #[path = "pancake_balances.rs"]
 mod balances;
+#[path = "pancake_registered.rs"]
+mod registered;
 #[path = "pancake_tracked.rs"]
 mod tracked;
+pub(super) use registered::Registrations;
 #[path = "pancake_witness.rs"]
 mod witness;
 
@@ -168,6 +171,7 @@ pub(super) async fn check(
     pool: &Pool,
     report: &Value,
     cases: &[Value],
+    registrations: Registrations,
 ) {
     let mut export = Vec::new();
     let mut checked = Vec::new();
@@ -345,6 +349,9 @@ pub(super) async fn check(
     assert_eq!(checked.len(), 8);
     assert_eq!(witnessed.len(), 8);
     let tracked = tracked::check(&dual, rpc, second, report, cases, &witnessed).await;
+    let registered = registrations
+        .recover(&dual, rpc, second, report, cases, &witnessed)
+        .await;
     if let Some(dir) = std::env::var_os("XONE_PANCAKE_PREP_DIR") {
         let path = std::path::Path::new(&dir).join("pancake-tracked.json");
         serde_json::to_writer(std::fs::File::create_new(path).unwrap(), &tracked).unwrap();
@@ -352,6 +359,7 @@ pub(super) async fn check(
             ("pancake-receipts.json", &export),
             ("pancake-balances.json", &checked),
             ("pancake-witness.json", &witnessed),
+            ("pancake-registered.json", &registered),
         ] {
             let file = std::fs::File::create_new(std::path::Path::new(&dir).join(name)).unwrap();
             serde_json::to_writer(file, rows).unwrap();

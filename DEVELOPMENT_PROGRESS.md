@@ -2326,6 +2326,12 @@ Base 双池与 Avalanche 单池、双跳核签请求支持 `persistBinding`。�
 
 [本地双节点与 VM](integration/artifacts/local/execution-round55.ImitPT/finalvm263.log)模拟 4 次分叉，重开日志后找回 5 笔记录，10 次冲突均拒绝。评审发现非零块误用创世哈希会导致整页不可读，已在回执与日志恢复入口修复并补验。首次专项误将未配置日志的响应断言为 HTTP 400，按既有错误映射修正为 422。[接口及日志](integration/artifacts/local/execution-round55.ImitPT/finalapi263.log)36 项、[前端](integration/artifacts/local/execution-round55.ImitPT/firstcheck263.log)138 项、[登记](integration/artifacts/local/execution-round55.ImitPT/firstregister263/result.json)与[浏览器找回](integration/artifacts/local/execution-round55.ImitPT/finalvm263-browser/result.json)通过。独立验收逐笔比对两页数据，页面拒绝 140 个异常组合。
 
+### 真实兑换第五十六轮（2026-12-13）
+
+[BSC 核签登记](dex-router/crates/execution-preparation/README.md#verify-an-externally-signed-evm-preparation)新增可选 `persistBinding`。版本 19 日志将交易哈希与原报价、计划、准备及执行绑定摘要、预计收付和签名条款关联。可在已观察的版本 18 记录上补登记，保留历史，重复登记不追加，拒绝换绑。评审发现等待日志锁时模板可能被替换，已在取得锁后复核报价、模板身份和期限。[页面](frontend/README.md#核验已准备的-evm-交易签名)默认只核签，勾选登记后须重新确认，找回时按原条款核对实际收付。日志不保存签名原文，未广播主网交易。
+
+[本地 VM](integration/artifacts/local/execution-round56.dKtXxg/finalvm264.log)覆盖双向 ExactIn、ExactOut 共 4 笔登记，清空报价缓存并重开日志，成交后再次恢复。[浏览器](integration/artifacts/local/execution-round56.dKtXxg/finalvm264-browser/result.json)使用模拟接口验证主动登记和回执复查。[接口及日志](integration/artifacts/local/execution-round56.dKtXxg/finalapi264.log)37 项、[交易准备](integration/artifacts/local/execution-round56.dKtXxg/finalrouter264.log)6 项、[前端](integration/artifacts/local/execution-round56.dKtXxg/finalcheck264.log)139 项、[Router02 浏览器](integration/artifacts/local/execution-round56.dKtXxg/firstharness264/report.json)28 项和[原登记流程](integration/artifacts/local/execution-round56.dKtXxg/firstregister264/result.json)通过。独立验收逐笔复算 4 份交易调用参数及余额，核对 16 份只读回执，拒绝 136 个变造响应。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

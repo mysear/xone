@@ -4,7 +4,8 @@ import {mkdir,readFile,writeFile} from 'node:fs/promises';
 import {createRequire} from 'node:module';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {evmReceiptStates} from '../src/model.js';
+import {evmReceiptStates,pancakeRegistration,preparedSignatureMatches,preparedSignatureRequest,parseQuoteResponse} from '../src/model.js';
+import {keccak256} from '../src/keccak.js';
 
 const {chromium}=createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE||'playwright');
 const frontend=fileURLToPath(new URL('../',import.meta.url));
@@ -14,6 +15,23 @@ const rows=JSON.parse(await readFile(path.join(process.env.XONE_PANCAKE_PREP_DIR
 const balances=JSON.parse(await readFile(path.join(process.env.XONE_PANCAKE_PREP_DIR,'pancake-balances.json'),'utf8'));
 const witnessed=JSON.parse(await readFile(path.join(process.env.XONE_PANCAKE_PREP_DIR,'pancake-witness.json'),'utf8'));
 const tracked=JSON.parse(await readFile(path.join(process.env.XONE_PANCAKE_PREP_DIR,'pancake-tracked.json'),'utf8'));
+const registered=JSON.parse(await readFile(path.join(process.env.XONE_PANCAKE_PREP_DIR,'pancake-registered.json'),'utf8'));
+assert.equal(registered.length,4);
+let form;
+for(const kind of ['in','out']) for(const direction of ['forward','reverse']){
+  const file=path.join(process.env.XONE_PANCAKE_PREP_DIR,`pancake-${kind}-${direction}-ready.json`);
+  const {prepared,quote,chain,request}=parseQuoteResponse(await readFile(file,'utf8'));
+  const {verified,pageItem,receipt}=registered.find(r=>r.verified.quoteId===quote.quoteId);
+  const expected=pancakeRegistration(quote,prepared,chain);
+  // Exercise the optional request flag with synthetic RLP scalars only.
+  const payload=prepared.unsignedTransaction.slice(10)+'800101';
+  const wire='0x02f9'+(payload.length/2).toString(16).padStart(4,'0')+payload;
+  assert((await preparedSignatureRequest(prepared,keccak256(wire),wire,true)).persistBinding===true);
+  assert(preparedSignatureMatches(prepared,pageItem.transactionHash,verified,expected));
+  assert.deepEqual(verified.tracking,pageItem);
+  assert.deepEqual(receipt.tracking.registration,expected);
+  if(kind==='in' && direction==='forward') form={prepared,quote,chain,request,verified,wire};
+}
 assert.deepEqual(tracked.pages.map(p=>p.items.length),[4,1]);
 assert.deepEqual(tracked.pages.flatMap(p=>p.items),tracked.receipts.map(r=>r.tracking));
 assert.equal(rows.length,16);
@@ -26,10 +44,16 @@ const origin='http://127.0.0.1:18472',token='local-admin',endpoint='/v1/transact
 const browser=await chromium.launch({headless:true,channel:process.env.XONE_CHROME_CHANNEL||'chrome'});
 const historyEndpoint='/v1/transactions/pancake-v3/tracked';
 const calls=[],historyCalls=[],unexpected=[],errors=[];
+const signatureCalls=[];
 try{
   const page=await browser.newPage({viewport:{width:390,height:844},locale:'zh-CN'});
   page.setDefaultTimeout(6000);
   page.on('pageerror',error=>errors.push(error.message));
+  await page.clock.setFixedTime(new Date(form.quote.validity.expiresAtMs-2500));
+  const quotePath='/v1/quotes/'+form.quote.quoteId;
+  const verifyPath=quotePath+'/preparations/'+form.prepared.preparationHash+'/verify-evm';
+  const respond=(route,value)=>route.fulfill({contentType:'application/json',
+    body:JSON.stringify(value,(_,v)=>typeof v==='bigint'?JSON.rawJSON(v.toString()):v)});
   let reply,historyReply;
   await page.route('**/*',async route=>{
     const req=route.request(),url=new URL(req.url()),name=url.pathname;
@@ -38,7 +62,19 @@ try{
       if(['/', '/src/app.js','/src/model.js','/src/wallet.js','/src/keccak.js','/src/styles.css'].includes(name))
         return route.fulfill({path:path.join(frontend,name==='/'?'index.html':name)});
       if(name==='/v1/quote-options'||name==='/alt/v1/quote-options')
-        return route.fulfill({json:{chains:[{chainKey:'evm:56',ready:false,pools:[],tokens:[]}],limits:{maxHops:4}}});
+        return respond(route,{chains:[form.chain],limits:{maxHops:1}});
+      if(req.method()==='POST' && name==='/v1/quotes') return respond(route,form.quote);
+      if(req.method()==='POST' && name===quotePath+'/prepare-evm') return respond(route,form.prepared);
+      if(req.method()==='POST' && name===verifyPath){
+        // Synthetic signatures never leave this intercepted browser request.
+        const body=req.postDataJSON(),transactionHash=keccak256(form.wire);
+        if(body.signedTransaction!==form.wire || body.transactionHash!==transactionHash ||
+          req.headers().authorization!=='Bearer '+token) return route.abort();
+        signatureCalls.push(body.persistBinding);
+        const {tracking,...response}=form.verified;
+        if(body.persistBinding) response.tracking={...tracking,transactionHash};
+        return respond(route,{...response,transactionHash});
+      }
       if(req.method()==='POST' && name===historyEndpoint && historyReply){
         const {json,wait}=historyReply;
         historyReply=null;
@@ -61,6 +97,37 @@ try{
   await page.goto(origin+'/?api='+encodeURIComponent(origin));
   await page.waitForFunction(()=>document.querySelector('#healthBadge').textContent==='已连接');
   await page.uncheck('#autoRefresh');
+  await page.uncheck('#autoQuote');
+  await page.fill('#amount',form.request.sellAmount);
+  await page.fill('#caller',form.request.caller);
+  await page.fill('#recipient',form.request.recipient);
+  await page.click('#prepareButton');
+  await page.locator('#preparedVerify summary').waitFor().catch(async()=>{
+    throw new Error('Pancake form did not prepare: '+await page.locator('#preparation').textContent());
+  });
+  await page.click('#preparedVerify summary');
+  const register=page.locator('#preparedRegister'),trust=page.locator('#preparedTrust'),submit=page.locator('#preparedCheck');
+  for(const saveBinding of [false,true]){
+    assert(await register.isVisible() && !await register.isChecked());
+    await page.fill('#preparedHash',keccak256(form.wire));
+    await page.evaluate(value=>{
+      const input=document.getElementById('preparedWire');
+      input.value=value;
+      input.dispatchEvent(new Event('input',{bubbles:true}));
+    },form.wire);
+    await trust.check();
+    if(saveBinding){
+      await register.check();
+      assert(await submit.isDisabled() && !await trust.isChecked());
+      await trust.check();
+    }
+    assert.equal(await submit.textContent(),saveBinding?'核签并登记':'仅核验签名');
+    await submit.click();
+    await page.locator('#preparedStatus').filter({hasText:saveBinding?'已登记，可读取跟踪首页复查':'本次未登记'}).waitFor();
+    assert(!await register.isChecked() && !await trust.isChecked() && !await page.inputValue('#preparedWire'));
+  }
+  assert.deepEqual(signatureCalls,[undefined,true]);
+  await page.click('#preparedVerify summary');
   await page.click('#pancakeReceipt summary');
   const input=page.locator('#pancakeHash'),button=page.locator('#pancakeLookup'),result=page.locator('#pancakeResult');
   const option=page.locator('#pancakeBalances');
@@ -181,6 +248,32 @@ try{
       assert.deepEqual(calls.at(-1),{body,admin:true});
     }
   }
+  const bindings=registered.map(r=>r.pageItem).sort((a,b)=>a.transactionHash<b.transactionHash?-1:1);
+  historyReply={json:{items:bindings,nextAfter:null}};
+  await load.click();
+  await items.first().filter({hasText:'已登记'}).waitFor();
+  for(const [i,row] of bindings.entries()){
+    const li=items.nth(i),terms=row.registration;
+    assert((await li.innerText()).includes(terms.quoteId));
+    await li.locator('button').click();
+    assert(!await save.isChecked());
+    const mined=rows.find(r=>r.transactionHash===row.transactionHash && r.status==='SUCCESS');
+    reply={json:mined};
+    await button.click();
+    await result.filter({hasText:'登记报价 '+terms.quoteId}).waitFor();
+    const message=await result.innerText();
+    assert(message.includes('报价预计支付 '+terms.quotedInput+' · 预计收到 '+terms.quotedOutput));
+    assert(message.includes('实际支付 '+mined.receipt.spent+' · 实际收到 '+mined.receipt.received));
+    assert(!calls.at(-1).body.persist);
+  }
+  const last=registered.find(r=>r.pageItem===bindings.at(-1));
+  await option.check();
+  await witness.check();
+  await finality.check();
+  await save.check();
+  reply={json:last.receipt};
+  await button.click();
+  await result.filter({hasText:'已保存跟踪记录 · 版本 2'}).waitFor();
   historyReply={json:{...tracked.pages[0],nextAfter:tracked.pages[0].items[0].transactionHash}};
   await load.click();
   await page.locator('#pancakeHistoryStatus').filter({hasText:'读取跟踪记录失败'}).waitFor();
@@ -217,14 +310,14 @@ try{
   await historyAborted;
   assert.equal(await items.count(),0);
   assert.equal(await page.locator('#pancakeHistoryStatus').innerText(),'');
-  assert.equal(historyCalls.length,4);
-  assert.equal(calls.length,40+tracked.receipts.length);
+  assert.equal(historyCalls.length,5);
+  assert.equal(calls.length,40+tracked.receipts.length+bindings.length+1);
   assert.deepEqual(errors,[]);
   assert.deepEqual(unexpected,[]);
   const report={passed:true,controlledRouter:true,vmObservations:rows.length,feeMismatchRejected:true,
     balanceObservations:balances.length,missingBalancesRejected:true,witnessObservations:witnessed.length,
     witnessMismatchRejected:true,trackedPages:tracked.pages.length,restored:tracked.receipts.length,
-    invalidCursorRejected:true,cancelledRequests:6,broadcasts:0};
+    registeredQuotes:bindings.length,registrationOptIn:true,invalidCursorRejected:true,cancelledRequests:6,broadcasts:0};
   await writeFile(path.join(output,'result.json'),JSON.stringify(report,null,2)+'\n');
   console.log(JSON.stringify(report));
 }finally{
