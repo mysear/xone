@@ -827,7 +827,7 @@ async function inspectEvmReceipt(provider,template,quote,hash,check,observe,proo
     mined.transactions.every((id,i)=>canonical.transactions[i]===id));
   const result={...settlement,hash,blockHash:mined.hash,blockNumber:String(number),
     transactionIndex:String(index),transactionCount:mined.transactions.length};
-  return {result,receipt,mined};
+  return {result,receipt,mined,rows,before,after};
 }
 
 async function inspectV3Receipt(provider,template,quote,chain,hash,check,observe){
@@ -897,9 +897,9 @@ export async function router02ReviewPackage(p,q,fields,chain,fees,hash){
 
 // The caller checks the original file digest before parsing. Reconstruct the
 // quoted constraints and funding evidence independently of current form data.
-export async function reviewRouter02WalletReceipt(provider,archive,hash,current){
-  const {result}=await timedV3Review(current,async check=>{
-    const saved=structuredClone(archive);
+function reviewRouter02Providers(providers,archive,hash,current,previous){
+  return timedV3Review(current,async check=>{
+    const [saved,prior]=structuredClone([archive,previous]);
     const {preparation:p,quote:q,chain}=saved;
     const {caller,recipient,sellToken,buyToken}=q.executionBinding;
     const fields={caller,recipient,sellToken,buyToken,kind:q.kind,chainKey:q.chainKey,
@@ -921,10 +921,20 @@ export async function reviewRouter02WalletReceipt(provider,archive,hash,current)
     const template={transaction:p.transaction,executor:p.binding.executor,codeDependencies,
       transactionContext:{...p.feeContext,gas_price:max_fee_per_gas}};
     const {reviewRouter02Block}=await import('./router02-receipt.js');
-    return inspectEvmReceipt(provider,template,q,hash,check,null,proof,({tx,receipt,mined,rows,before,after})=>
+    const inspect=(provider,observe)=>inspectEvmReceipt(provider,template,q,hash,check,observe,proof,({tx,receipt,mined,rows,before,after})=>
       reviewRouter02Block(p,q,hash,tx,receipt,mined,rows,before,after));
+    if(providers.length===1) return (await inspect(providers[0])).result;
+    return inspectEvmWitness(providers,template,q,hash,prior,check,inspect);
   });
-  return result;
+}
+
+export async function reviewRouter02WalletReceipt(provider,archive,hash,current){
+  return reviewRouter02Providers([provider],archive,hash,current,null);
+}
+
+export async function reviewRouter02Witness(primary,witness,archive,hash,current,previous=null){
+  verify(primary!==witness && [primary,witness].every(p=>typeof p?.request==='function'));
+  return reviewRouter02Providers([primary,witness],archive,hash,current,previous);
 }
 
 function receiptIdentity(r){
@@ -937,7 +947,7 @@ function receiptIdentity(r){
 // A common finalized tag is only an observation by two providers. Pin the
 // sampled heights, including adjacent parent links, without claiming a full
 // ancestry proof across arbitrary distances or downloading the entire chain.
-async function inspectV3Witness(providers,template,quote,chain,hash,previous,check){
+async function inspectEvmWitness(providers,template,quote,hash,previous,check,inspect){
   const anchorHeight=BigInt(quote.snapshotRef.block.number_or_slot);
   if(previous!==null){
     verify(typeof previous.blockNumber==='string' && /^[1-9][0-9]{0,19}$/.test(previous.blockNumber) &&
@@ -963,12 +973,19 @@ async function inspectV3Witness(providers,template,quote,chain,hash,previous,che
     else checkSameV3Header(first,header);
     return number;
   }
-  const [left,right]=await Promise.all(providers.map(p=>inspectV3Receipt(p,template,quote,chain,hash,check,observe)));
+  const [left,right]=await Promise.all(providers.map(p=>inspect(p,observe)));
   check();
   const {result,mined}=left;
   const identity=receiptIdentity(left.receipt);
-  verify(Object.keys(result).every(k=>result[k]===right.result[k]) && receiptIdentity(right.receipt)===identity);
-  if(!mined) verify(left.nonce===right.nonce);
+  // Compare ordered hop amounts as well as totals. Equal deltas can mask
+  // disagreement about both absolute balances or the surrounding transfers.
+  verify(encodeTransactionTemplate(result)===encodeTransactionTemplate(right.result) &&
+    receiptIdentity(right.receipt)===identity);
+  if(mined){
+    verify(['before','after'].every(phase=>Object.keys(left[phase]).every(k=>left[phase][k]===right[phase][k])) &&
+      left.rows.length===right.rows.length &&
+      left.rows.every((row,i)=>receiptIdentity(row)===receiptIdentity(right.rows[i])));
+  }else verify(left.nonce===right.nonce);
   const block=(provider,tag)=>request(provider,'eth_getBlockByNumber',[tag,false]);
   const canonical=async(provider,height)=>{
     const header=await block(provider,quantity(height));
@@ -1021,8 +1038,11 @@ async function inspectV3Witness(providers,template,quote,chain,hash,previous,che
 
 export async function reviewV3Witness(primary,witness,template,quote,chain,hash,current,previous=null){
   verify(primary!==witness && [primary,witness].every(p=>typeof p?.request==='function'));
-  return timedV3Review(current,check=>inspectV3Witness([primary,witness],
-    ...structuredClone([template,quote,chain,hash,previous]),check));
+  return timedV3Review(current,check=>{
+    const [build,q,view,prior]=structuredClone([template,quote,chain,previous]);
+    return inspectEvmWitness([primary,witness],build,q,hash,prior,check,
+      (provider,observe)=>inspectV3Receipt(provider,build,q,view,hash,check,observe));
+  });
 }
 
 // The LM hook and factory mappings can change without changing bytecode.

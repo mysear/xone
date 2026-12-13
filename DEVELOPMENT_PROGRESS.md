@@ -2552,6 +2552,13 @@ Router02 浏览器核签通过后，可下载不含签名原文的核账包。�
 - [单跳](integration/artifacts/local/execution-round89.3Frbap/g89router/report.json)、[二跳](integration/artifacts/local/execution-round89.3Frbap/g89IN2r/report.json)、[三跳](integration/artifacts/local/execution-round89.3Frbap/g89OUT3f/report.json)共 10 笔签名交易，40 个结算分支通过。20 次多交易浏览器核账覆盖 60 次无回执检查、100 次异常拒绝。前端单测 159 项、V3 单池及拆单回归通过。
 - 隔离链区块高度经测试适配器映射，无回执与重组由测试模拟。钱包单节点结果不证明最终性，独立节点见证与真实链结算待验。
 
+### 真实兑换第九十轮（2026-12-14）
+
+Router02 核账包支持可选第二只读 RPC。两端独立核对原交易、逐跳金额、整块回执和交易前后余额，再比较共同 finalized 检查点。可填写上次收录高度与哈希复查规范链变化。双节点冲突时停止核账，输入或钱包变化时清除旧结论。
+
+- [单跳](integration/artifacts/local/execution-round90.sQRGIH/g90router/report.json)、[二跳](integration/artifacts/local/execution-round90.sQRGIH/f90IN2r/report.json)、[三跳](integration/artifacts/local/execution-round90.sQRGIH/f90OUT3f/report.json)共 20 个双节点成交与回滚分支、60 次无回执检查、84 次异常拒绝通过，包括双方余额净额相同但绝对值不符，以及仅相邻回执费用不同。159 项前端单测与 V3 单池、拆单回归通过。
+- 第二节点通过浏览器拦截模拟，与钱包共用同一隔离链。区块高度、重组和 finalized 标签为模拟数据。真实独立故障域、链上结算及共识最终性仍待验证。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

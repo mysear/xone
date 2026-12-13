@@ -1534,14 +1534,14 @@ $('v3SaveReceipt').addEventListener('click',async()=>{
 });
 
 // This transport never shares the Router's authorization headers or stored settings.
-function witnessOptions(){
-  const raw=$('v3WitnessUrl').value.trim();
+function witnessOptions(prefix){
+  const raw=$(prefix+'WitnessUrl').value.trim();
   if(!/^https?:\/\/[^/]/i.test(raw) || raw.length>2048 || /[\s\\?#@]/.test(raw)) throw new Error();
   const url=new URL(raw);
   const local=host=>['localhost','127.0.0.1','[::1]'].includes(host);
   if(url.username || url.password || (url.protocol!=='https:' &&
     !(url.protocol==='http:' && local(location.hostname) && local(url.hostname)))) throw new Error();
-  const blockNumber=$('v3PreviousNumber').value.trim(),blockHash=$('v3PreviousHash').value.trim().toLowerCase();
+  const blockNumber=$(prefix+'PreviousNumber').value.trim(),blockHash=$(prefix+'PreviousHash').value.trim().toLowerCase();
   if(!blockNumber && !blockHash) return {url,previous:null};
   if(!/^[1-9]\d{0,19}$/.test(blockNumber) || BigInt(blockNumber)>=(1n<<64n) ||
     !/^0x[0-9a-f]{64}$/.test(blockHash) || !BigInt(blockHash)) throw new Error();
@@ -1611,8 +1611,10 @@ const router02Check=$('router02ReceiptCheck'),router02Status=$('router02ReceiptS
 function resetRouter02Receipt(message=''){
   const review=router02ReceiptReview;
   router02ReceiptReview=null;
+  $('router02WitnessOptions').hidden=!$('router02WitnessEnabled').checked;
   if(review){
     clearTimeout(review.timer);
+    review.controller.abort();
     for(const event of walletEvents){
       try{review.provider.removeListener(event,review.changed);}catch{ /* Inactive callbacks ignore subsequent events. */ }
     }
@@ -1620,7 +1622,8 @@ function resetRouter02Receipt(message=''){
   router02Check.disabled=false;
   router02Status.textContent=message;
 }
-for(const id of ['router02ExpectedHash','router02ReceiptHash','router02ReceiptFile']){
+for(const id of ['router02ExpectedHash','router02ReceiptHash','router02ReceiptFile','router02WitnessEnabled',
+  'router02WitnessUrl','router02PreviousNumber','router02PreviousHash']){
   $(id).addEventListener('input',()=>resetRouter02Receipt());
 }
 router02Check.addEventListener('click',async()=>{
@@ -1637,7 +1640,15 @@ router02Check.addEventListener('click',async()=>{
     router02Status.textContent='核账未通过。请使用提供钱包节点的安全浏览器连接。';
     return;
   }
-  const review={provider,changed:()=>{
+  let options;
+  if($('router02WitnessEnabled').checked){
+    try{options=witnessOptions('router02');}
+    catch{
+      router02Status.textContent='核账未通过。请填写无凭据、查询参数和片段的公共 HTTPS RPC 地址。原区块高度和哈希需成对填写。';
+      return;
+    }
+  }
+  const review={provider,controller:new AbortController(),changed:()=>{
     if(router02ReceiptReview===review) resetRouter02Receipt('核账未通过。钱包状态已变化，请重新核账。');
   }};
   router02ReceiptReview=review;
@@ -1657,21 +1668,26 @@ router02Check.addEventListener('click',async()=>{
     if(await receiptDigest(bytes)!==expected || !current()) throw new Error();
     const pack=parseQuoteResponse(new TextDecoder('utf-8',{fatal:true}).decode(bytes));
     if(pack.transactionHash!==hash) throw new Error();
-    const {reviewRouter02WalletReceipt}=await import('./evm-wallet.js?v=router02-receipt');
+    const {reviewRouter02WalletReceipt,reviewRouter02Witness}=await import('./evm-wallet.js?v=router02-witness');
     if(!current()) throw new Error();
     matched=true;
-    router02Status.textContent='正在向钱包节点查询回执与历史状态…';
-    const r=await reviewRouter02WalletReceipt(provider,pack,hash,current);
+    router02Status.textContent=options?'正在向两个节点核账并检查 finalized 标签…':'正在向钱包节点查询回执与历史状态…';
+    const r=options
+      ?await reviewRouter02Witness(provider,receiptWitness(options.url,review.controller.signal),pack,hash,current,options.previous)
+      :await reviewRouter02WalletReceipt(provider,pack,hash,current);
     if(!current()) throw new Error();
     const summary=pack.quote.chainKey+' · '+hash+' · '+r.status;
-    router02Status.textContent=r.status==='PENDING'?summary+pendingSummary(r,false):
-      summary+(r.status==='SUCCESS'?' 执行成功':' 交易已回滚')+settlementSummary(r,pack.quote.executionBinding)+' · 尚未确认最终性。';
+    router02Status.textContent=r.status==='PENDING'
+      ?summary+(options?witnessSummary(r):pendingSummary(r,false))
+      :summary+(r.status==='SUCCESS'?' 执行成功':' 交易已回滚')+settlementSummary(r,pack.quote.executionBinding)+
+        (options?witnessSummary(r):' · 尚未确认最终性。');
   }catch{
-    if(router02ReceiptReview===review) resetRouter02Receipt(matched?
-      '核账未通过。请检查交易模板、钱包网络、区块回执和历史余额，稍后重查，避免重复提交。':
-      '核账未通过。请核对核账包、原文件摘要和交易哈希。');
+    if(router02ReceiptReview===review) resetRouter02Receipt(!matched?'核账未通过。请核对核账包、原文件摘要和交易哈希。':
+      options?'双节点核账未通过。请确认节点支持跨域和历史查询，且提供一致的区块和交易状态。请稍后重查，避免重复提交。':
+      '核账未通过。请检查交易模板、钱包网络、区块回执和历史余额，稍后重查，避免重复提交。');
   }finally{
     clearTimeout(review.timer);
+    review.controller.abort();
     if(router02ReceiptReview===review) router02Check.disabled=false;
   }
 });
@@ -1697,7 +1713,7 @@ v3Check.addEventListener('click',async()=>{
   }
   let options;
   if($('v3WitnessEnabled').checked){
-    try{options=witnessOptions();}
+    try{options=witnessOptions('v3');}
     catch{
       v3Status.textContent='请填写无凭据、查询参数和片段的公共 HTTPS RPC 地址。原区块高度和哈希需成对填写。';
       return;

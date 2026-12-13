@@ -50,7 +50,13 @@ function walletView(p,q,{rpc,parent,block,rows,tx}){
     counts.set(method,(counts.get(method)??0)+1);
     if(method==='eth_chainId')return quantity(31337);
     if(method==='eth_getBlockByNumber'){
-      if(pending && arg==='latest' && pin===false)return headers.get(prev);
+      if(arg==='latest' && pin===false)return headers.get(pending?prev:mined);
+      if(arg==='finalized' && pin===false){
+        assert(!pending);
+        changes.add('finalized');
+        if(mode==='conflict')return {...headers.get(mined),gasUsed:quantity(BigInt(block.gasUsed)+1n)};
+        return headers.get(mode==='lag'?prev:mined);
+      }
       assert(pin===false && headers.has(arg));
       const header=headers.get(arg);
       if(mode==='reorg' && arg===mined && !changes.has('first')){
@@ -75,6 +81,14 @@ function walletView(p,q,{rpc,parent,block,rows,tx}){
     }
     if(method==='eth_getBlockReceipts'){
       assert.equal(arg,block.hash);
+      if(mode==='neighbor'){
+        // Change only the first donation's price. The target receipt, logs,
+        // gas totals and all pinned balances remain valid on each provider.
+        const [gift,...rest]=receipts;
+        assert(gift.transactionHash!==tx.hash && rest[0].transactionHash===tx.hash);
+        changes.add(mode);
+        return [{...gift,effectiveGasPrice:quantity(BigInt(gift.effectiveGasPrice)+1n)},...rest];
+      }
       return receipts;
     }
     assert(['eth_call','eth_getBalance','eth_getCode','eth_getTransactionCount'].includes(method));
@@ -94,9 +108,110 @@ function walletView(p,q,{rpc,parent,block,rows,tx}){
       changes.add(mode);
       return quantity(BigInt(result)+1n);
     }
+    if(mode==='shifted' && method==='eth_getBalance'){
+      changes.add(pin.blockHash);
+      return quantity(BigInt(result)+1n);
+    }
     return result;
   };
   return {request,counts,pinned,changes};
+}
+
+// Intercept the second provider at the HTTP boundary. Both test views use
+// the same VM, but can report distinct heads, observations and finality tags.
+async function checkWitness(page,p,q,state){
+  const peer=walletView(p,q,state);
+  const {block,parent,audit}=state;
+  const number=BigInt(q.snapshotRef.block.number_or_slot)+2n;
+  const url='https://router02-witness.invalid/rpc';
+  const headers={'access-control-allow-origin':new URL(page.url()).origin,
+    'access-control-allow-methods':'POST','access-control-allow-headers':'content-type'};
+  let mode,unexpected=false;
+  await page.route('https://router02-witness.invalid/**',async route=>{
+    const req=route.request();
+    if(req.method()==='OPTIONS')return route.fulfill({status:204,headers});
+    let json;
+    try{
+      assert.equal(req.url(),url);
+      assert.equal(req.method(),'POST');
+      assert(!req.headers().referer && !req.headers().cookie);
+      const payload=req.postDataJSON();
+      assert.equal(payload.jsonrpc,'2.0');
+      const result=await peer.request(payload,mode);
+      const reply=result==='unknownBlock'?{error:{code:-32000,message:'unknown block'}}:{result};
+      json={jsonrpc:'2.0',id:payload.id,...reply};
+    }catch{
+      unexpected=true;
+      return route.abort();
+    }
+    await route.fulfill({headers,json});
+  });
+  const button='#router02ReceiptCheck',status='#router02ReceiptStatus';
+  async function review(primary,secondary=primary){
+    mode=secondary;
+    peer.counts.clear();
+    peer.pinned.clear();
+    peer.changes.clear();
+    await page.evaluate(m=>{window.reviewMode=m;},primary);
+    await page.click(button);
+    await page.waitForFunction(sel=>!document.querySelector(sel).disabled,button);
+    assert(!unexpected);
+    return page.textContent(status);
+  }
+  async function previous(height,hash){
+    await page.fill('#router02PreviousNumber',String(height));
+    await page.fill('#router02PreviousHash',hash);
+  }
+  await page.check('#router02WitnessEnabled');
+  assert.equal(await page.textContent(status),'');
+  await page.fill('#router02WitnessUrl',url+'?private');
+  assert.match(await review('valid'),/请填写/);
+  assert.equal(peer.counts.size,0);
+  await page.fill('#router02WitnessUrl',url);
+  await previous(number,block.hash);
+  const covered=await review('valid');
+  assert.match(covered,/所填原区块哈希与规范链一致/);
+  assert.match(covered,/双节点 finalized 标签已覆盖交易区块/);
+  assert(covered.includes('共同检查点 '+number+' · '+block.hash));
+  for(const item of [audit.status,'实付 '+audit.spent+'（','实收 '+audit.received+'（','Gas 费 '+audit.feeWei+' wei'])
+    assert(covered.includes(item));
+  assert.deepEqual(peer.pinned,new Set([block.hash,parent.hash]));
+  assert(peer.changes.has('finalized'));
+  const reads=Object.fromEntries(peer.counts);
+  for(const method of ['eth_getTransactionByHash','eth_getBlockReceipts','eth_getCode',
+    'eth_getTransactionCount','eth_getBalance','eth_call'])assert(reads[method]>0);
+  assert(reads.eth_getTransactionReceipt>=2);
+  await previous(number-1n,flip(parent.hash));
+  const lag=await review('valid','lag');
+  assert.match(lag,/所填原区块哈希与规范链不符，交易当前已收录/);
+  assert.match(lag,/双节点 finalized 标签尚未覆盖交易区块/);
+  assert(lag.includes('共同检查点 '+(number-1n)+' · '+parent.hash));
+  assert.match(await review('valid','conflict'),/双节点核账未通过/);
+  assert(peer.changes.has('finalized'));
+  assert.match(await review('valid','shifted'),/双节点核账未通过/);
+  assert(peer.changes.has(parent.hash) && peer.changes.has(block.hash));
+  const extra={};
+  if(p.binding.touched_pool_ids.length===1){
+    assert.match(await review('valid','neighbor'),/双节点核账未通过/);
+    assert(peer.changes.has('neighbor') && !peer.changes.has('finalized'));
+    assert.deepEqual(peer.pinned,new Set([parent.hash,block.hash]));
+    extra.neighborRejected=true;
+  }
+  const observations=[];
+  for(const [key,message] of Object.entries(pendingMessages)){
+    const text=await review(key);
+    assert.match(text,/所填原区块哈希与规范链不符，当前暂无回执/);
+    assert(text.includes('双节点暂无回执，'+message) && !text.includes('finalized'));
+    assert.deepEqual(peer.pinned,new Set([parent.hash]));
+    assert(peer.counts.get('eth_getTransactionCount')>=3);
+    observations.push(key);
+  }
+  assert.match(await review('UNKNOWN','NONCE_CONSUMED'),/双节点核账未通过/);
+  assert(peer.counts.get('eth_getTransactionCount')>=2);
+  await page.uncheck('#router02WitnessEnabled');
+  assert.equal(await page.textContent(status),'');
+  return {syntheticFinalized:true,covered:true,lagged:true,reIncluded:true,disappeared:true,
+    rejected:['url','finalizedConflict','shiftedBalances','pendingDisagreement'],observations,reads,...extra};
 }
 
 export async function reviewSettlement(source,{file,digest},p,q,hash,state){
@@ -176,9 +291,12 @@ export async function reviewSettlement(source,{file,digest},p,q,hash,state){
     assert.deepEqual(pinned,new Set([block.hash,parent.hash]));
     for(const method of ['eth_getTransactionByHash','eth_getTransactionReceipt','eth_getBlockReceipts',
       'eth_getCode','eth_getTransactionCount','eth_getBalance','eth_call'])assert(counts.has(method));
+    const reads=Object.fromEntries(counts);
+    const witness=await checkWitness(page,p,q,state);
+    assert(!failed);
     await page.fill('#router02ReceiptHash','');
     assert.equal(await page.textContent('#router02ReceiptStatus'),'');
     return {status:audit.status,blockHash:block.hash,packageSha256:digest,syntheticHeight:true,
-      rejected,observations,pendingInvalidated:true,reads:Object.fromEntries(counts)};
+      rejected,observations,pendingInvalidated:true,reads,witness};
   }finally{await page.close();}
 }

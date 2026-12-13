@@ -316,6 +316,10 @@ async function checkRouterWallet(kind,q,p,e){
     assert.equal(branch.browserReview.syntheticHeight,true);
     assert.deepEqual(branch.browserReview.observations,['UNKNOWN','SEEN_PENDING','NONCE_CONSUMED']);
     assert.deepEqual(branch.browserReview.rejected,['digest','hash','preparation','balance','reorg']);
+    const witness=branch.browserReview.witness;
+    for(const key of ['syntheticFinalized','covered','lagged','reIncluded','disappeared'])assert.equal(witness[key],true);
+    assert.deepEqual(witness.observations,branch.browserReview.observations);
+    assert.deepEqual(witness.rejected,['url','finalizedConflict','shiftedBalances','pendingDisagreement']);
     assert.equal(branch.giftIn,7);
     assert.equal(branch.giftOut,11);
     assert.equal(branch.funding,'LOCAL_DONOR_BALANCE_SLOT_INJECTION');
