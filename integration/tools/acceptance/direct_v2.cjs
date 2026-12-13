@@ -10,6 +10,7 @@ const {createHash} = require('node:crypto');
 const {execFileSync} = require('node:child_process');
 const {archiveSha256, candidate, compile, prestate} = require('./grid_v2.cjs');
 const {prepareSwap} = require('./direct_v2_rpc.cjs');
+const {installOracle} = require('./base_fee_oracle.cjs');
 const root = path.resolve(__dirname, '../../..');
 const runtime = require('node:module').createRequire(path.join(root, 'integration/.runtime/stable-reference/package.json'));
 const {ethers} = runtime('ethers');
@@ -143,6 +144,7 @@ async function execute(contracts, d, p, reference, row, binding, prepare) {
   }
   try {
     const meta = p.v2 ?? p.stable;
+    const oracle = prepare && ['evm:8453', 'evm:10'].includes(p.chain_key) ? await installOracle(rpc) : null;
     await restore(pool, meta.code_sha256);
     if (p.stable) {
       await restore(meta.implementation, meta.implementation_code_sha256);
@@ -164,7 +166,7 @@ async function execute(contracts, d, p, reference, row, binding, prepare) {
     // that the unspent budget stays with the payer, without a refund leg.
     await write(sell, 'seed', from, budget);
     assert.equal(await balance(sell, from), budget);
-    const preflight = approved => prepareSwap({...prepare, rpc, p, binding, reference, approved, dx,
+    const preflight = approved => prepareSwap({...prepare, rpc, p, binding, reference, approved, dx, oracle,
       tokenHash: digest('0x' + contracts.DirectLedger.evm.deployedBytecode.object)});
     const unapproved = prepare ? await preflight(false) : undefined;
     await settle('NO_ALLOWANCE', tx.data, false);
@@ -232,7 +234,8 @@ async function main([example, input, directory, output, binary]) {
   }
   const result = {scope: 'ISOLATED_GANACHE_ORIGINAL_PAIRS_MODEL_ERC20', public_submission: false,
     preparation: binary ? {binary_sha256: sha(fs.readFileSync(binary)), synthetic_block_mapping: true,
-      synthetic_genesis: true, production_verified: false} : undefined,
+      synthetic_genesis: true, op_fee_model: 'JOVIAN_IMPLEMENTATIONS_CONTROLLED_L1BLOCK',
+      op_receipt_fees_verified: false, production_verified: false} : undefined,
     grid_sha256: sha(raw), executor_sha256: executorHash, source_sha256: sha(source), ledger_sha256: sha(ledger), pools};
   fs.writeFileSync(output, JSON.stringify(result, (_, v) => typeof v === 'bigint' ? String(v) : v) + '\n', {flag: 'wx'});
   console.log(JSON.stringify({pools: pools.length, swaps: bindings.length, reverts: bindings.length * 3}));

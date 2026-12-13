@@ -30,31 +30,39 @@ function deployed(source, name) {
   return '0x' + match[2];
 }
 
-async function withOracle(fn) {
+async function installOracle(rpc) {
   const source = fs.readFileSync(reference, 'utf8');
   assert.equal(crypto.createHash('sha256').update(source).digest('hex'), digest);
+  const code = deployed(source, 'gasPriceOracleJovianDeploymentBytecode');
+  const store = (addr, slot, value) => rpc('evm_setAccountStorageAt', addr, word(slot), word(value));
+  const read = (to, data) => rpc('eth_call', {to, data, gas: '0x4c4b40'}, 'latest');
+  await rpc('evm_setAccountCode', l1, deployed(source, 'l1BlockJovianDeploymentBytecode'));
+  await rpc('evm_setAccountCode', oracle, code);
+  // contracts-bedrock/snapshots/storageLayout/{GasPriceOracle,L1Block}.json
+  await store(oracle, 0, 0x01010101);
+  await store(l1, 1, 1000);
+  await store(l1, 3, (1000000n << 96n) | (1n << 64n));
+  await store(l1, 7, 1);
+  await store(l1, 8, (1n << 64n) | 17n);
+  for (const [name, expected] of Object.entries({
+    isEcotone: 1, isFjord: 1, isIsthmus: 1, isJovian: 1,
+    l1BaseFee: 1000, baseFeeScalar: 1000000, blobBaseFee: 1, blobBaseFeeScalar: 1,
+  })) {
+    assert.equal(await read(oracle, selector(name + '()')), word(expected), name);
+  }
+  assert.equal(await read(l1, selector('operatorFeeScalar()')), word(1));
+  assert.equal(await read(l1, selector('operatorFeeConstant()')), word(17));
+  return {address: oracle, code_sha256: crypto.createHash('sha256').update(ethers.utils.arrayify(code)).digest('hex'),
+    source_sha256: digest};
+}
+
+async function withOracle(fn) {
   const vm = ganache.provider({wallet: {totalAccounts: 0}, logging: {quiet: true},
     chain: {chainId: 8453, networkId: 8453, hardfork: 'shanghai'}});
   const rpc = (method, ...params) => vm.request({method, params});
-  const store = (addr, slot, value) => rpc('evm_setAccountStorageAt', addr, word(slot), word(value));
   const read = (to, data) => rpc('eth_call', {to, data, gas: '0x4c4b40'}, 'latest');
   try {
-    await rpc('evm_setAccountCode', l1, deployed(source, 'l1BlockJovianDeploymentBytecode'));
-    await rpc('evm_setAccountCode', oracle, deployed(source, 'gasPriceOracleJovianDeploymentBytecode'));
-    // contracts-bedrock/snapshots/storageLayout/{GasPriceOracle,L1Block}.json
-    await store(oracle, 0, 0x01010101);
-    await store(l1, 1, 1000);
-    await store(l1, 3, (1000000n << 96n) | (1n << 64n));
-    await store(l1, 7, 1);
-    await store(l1, 8, (1n << 64n) | 17n);
-    for (const [name, expected] of Object.entries({
-      isEcotone: 1, isFjord: 1, isIsthmus: 1, isJovian: 1,
-      l1BaseFee: 1000, baseFeeScalar: 1000000, blobBaseFee: 1, blobBaseFeeScalar: 1,
-    })) {
-      assert.equal(await read(oracle, selector(name + '()')), word(expected), name);
-    }
-    assert.equal(await read(l1, selector('operatorFeeScalar()')), word(1));
-    assert.equal(await read(l1, selector('operatorFeeConstant()')), word(17));
+    await installOracle(rpc);
     const operator = selector('getOperatorFee(uint256)');
     const dataFee = selector('getL1Fee(bytes)');
     const call = async data => {
@@ -72,7 +80,7 @@ async function withOracle(fn) {
   }
 }
 
-module.exports = {withOracle};
+module.exports = {withOracle, installOracle};
 if (require.main === module) {
   withOracle(async call => {
     const input = readline.createInterface({input: process.stdin, crlfDelay: Infinity});

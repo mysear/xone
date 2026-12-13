@@ -14,7 +14,7 @@ use std::time::Instant;
 use xone_domain::{err, Amount, Result, SnapshotRef};
 use xone_execution_plan::{base_v3_split::BoundSwap, Transaction};
 
-const GAS_PRICE_ORACLE: &str = "0x420000000000000000000000000000000000000f";
+pub(super) const GAS_PRICE_ORACLE: &str = "0x420000000000000000000000000000000000000f";
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -120,10 +120,26 @@ impl BaseSplitFees {
     }
 }
 
-async fn oracle(rpc: &mut Rpc, calldata: String, control: &Value) -> Result<Amount> {
+pub(super) async fn oracle(rpc: &mut Rpc, calldata: String, control: &Value) -> Result<Amount> {
     let call = json!({"from":rpc.caller,"to":GAS_PRICE_ORACLE,"data":calldata});
     let result = pinned(rpc, "eth_call", call, control).await?;
     Amount::from_be_bytes(&data(&result, Some(32))?)
+}
+
+// getL1Fee takes the unsigned envelope including its type prefix. Signature
+// overhead is added by the oracle, never by the caller.
+pub(super) fn l1_calldata(unsigned: &str) -> (String, usize) {
+    let payload = &unsigned[2..];
+    let length = payload.len() / 2;
+    let width = payload.len().div_ceil(64) * 64;
+    (
+        format!(
+            "{}{:064x}{length:064x}{payload:0<width$}",
+            selector("getL1Fee(bytes)"),
+            32
+        ),
+        length,
+    )
 }
 
 pub(super) async fn estimate(
@@ -141,21 +157,7 @@ pub(super) async fn estimate(
     )?;
     let native_balance = quantity(&pinned(rpc, "eth_getBalance", json!(tx.from), control).await?)?;
     let unsigned_transaction = evm::unsigned(&tx)?;
-    // The oracle takes ABI bytes including the type prefix. It accounts for
-    // signature overhead internally, so do not supply placeholder signatures.
-    let payload = &unsigned_transaction[2..];
-    let length = payload.len() / 2;
-    let width = payload.len().div_ceil(64) * 64;
-    let l1_data_fee = oracle(
-        rpc,
-        format!(
-            "{}{:064x}{length:064x}{payload:0<width$}",
-            selector("getL1Fee(bytes)"),
-            32
-        ),
-        control,
-    )
-    .await?;
+    let l1_data_fee = oracle(rpc, l1_calldata(&unsigned_transaction).0, control).await?;
     let operator_fee = oracle(
         rpc,
         format!(

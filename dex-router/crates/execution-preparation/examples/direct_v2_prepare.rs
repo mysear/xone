@@ -117,6 +117,7 @@ async fn main() -> Result<(), &'static str> {
     let mut report = json!({
         "scope":"HISTORICAL_DIRECT_V2_LOOPBACK",
         "independent_production_verification":false,
+        "op_fee_estimate_only":matches!(snapshot.reference.block.chain_key.as_str(), "evm:10" | "evm:8453"),
         "op_l1_fee_verified":false, "signed":false, "submitted":false
     });
     let result = prepare_replay(&config, &plan, &snapshot.pools, input.fees, now_ms).await;

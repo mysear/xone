@@ -1,5 +1,6 @@
 //! DirectV2Swap preflight only. The permission set is operator supplied, never
-//! inferred from the quote. The gas reserve excludes OP Stack L1 data fees.
+//! inferred from the quote. OP reserves use the oracle at the quoted block.
+use super::base_split_fees::{l1_calldata, oracle, GAS_PRICE_ORACLE};
 use super::*;
 use xone_execution_plan::{
     direct_v2::{bind, Executor},
@@ -15,6 +16,122 @@ pub struct Config {
     pub token_code_sha256: BTreeMap<String, String>,
     pub pool_code_sha256: BTreeMap<String, String>,
     pub factory_code_sha256: String,
+    pub op_oracle_code_sha256: Option<String>,
+}
+
+#[cfg(test)]
+mod tests;
+
+fn oracle_pin(config: &Config) -> Result<Option<&str>> {
+    match (
+        config.executor.chain_key.as_str(),
+        config.op_oracle_code_sha256.as_deref(),
+    ) {
+        ("evm:56", None) => Ok(None),
+        ("evm:10" | "evm:8453", Some(pin)) if digest(pin) => Ok(Some(pin)),
+        _ => Err(err("EVM_RPC_CONFIG")),
+    }
+}
+
+// Called only for a prepared unsigned envelope. Use the limit, not measured
+// gas, and reserve the L1 upper bound rather than the point estimate.
+fn apply_op_fees(
+    mut component: evm::Preparation,
+    fees: &FeeContext,
+    native: &Amount,
+    oracle_code_sha256: &str,
+    l1_data_fee: Amount,
+    l1_fee_upper_bound: Amount,
+    operator_fee: Amount,
+) -> Result<Value> {
+    if l1_fee_upper_bound < l1_data_fee {
+        return Err(err("EVM_RPC_L1_FEE_BOUND"));
+    }
+    let execution_reserve = component.max_network_fee;
+    let total = Amount::checked(&execution_reserve.0 + &l1_fee_upper_bound.0 + &operator_fee.0)?;
+    if total > fees.max_network_fee {
+        return Err(err("PREPARATION_EVM_FEE_BUDGET"));
+    }
+    if native < &total {
+        component.ready = false;
+        component
+            .blockers
+            .push("INSUFFICIENT_EVM_FEE_BALANCE".into());
+        component.transaction = None;
+        component.rpc_transaction = None;
+        component.unsigned_transaction = None;
+    }
+    component.max_network_fee = total;
+    let mut result = serde_json::to_value(component).map_err(|_| err("HASH_ENCODING"))?;
+    result
+        .as_object_mut()
+        .ok_or_else(|| err("HASH_ENCODING"))?
+        .remove("preparation_hash");
+    result["op_fees"] = json!({
+        "execution_reserve": execution_reserve,
+        "l1_data_fee": l1_data_fee,
+        "l1_fee_upper_bound": l1_fee_upper_bound,
+        "operator_fee": operator_fee,
+        "total_reserve": result["max_network_fee"],
+        "oracle_code_sha256": oracle_code_sha256,
+        "fee_context_hash": hash(fees)?,
+    });
+    result["preparation_hash"] = hash(&result)?.into();
+    Ok(result)
+}
+
+async fn reserve_op_fees(
+    rpc: &mut Rpc,
+    control: &Value,
+    component: evm::Preparation,
+    fees: &FeeContext,
+    native: &Amount,
+    pin: &str,
+) -> Result<Value> {
+    rpc.require_unknown_block("eth_getCode", json!([GAS_PRICE_ORACLE, control]))
+        .await?;
+    rpc.code(GAS_PRICE_ORACLE, pin, false).await?;
+    let wire = component
+        .unsigned_transaction
+        .as_deref()
+        .ok_or_else(|| err("PREPARATION_EVM_TRANSACTION_BINDING"))?;
+    let (calldata, length) = l1_calldata(wire);
+    let start = rpc.observations.len();
+    let estimate = oracle(rpc, calldata, control).await?;
+    let end = rpc.observations.len();
+    let upper = oracle(
+        rpc,
+        format!("{}{length:064x}", selector("getL1FeeUpperBound(uint256)")),
+        control,
+    )
+    .await?;
+    let operator = oracle(
+        rpc,
+        format!(
+            "{}{:064x}",
+            selector("getOperatorFee(uint256)"),
+            fees.gas_limit
+        ),
+        control,
+    )
+    .await?;
+    let result = apply_op_fees(component, fees, native, pin, estimate, upper, operator)?;
+    if result["ready"] != true {
+        // Both the unknown-block probe and the real call carry the unsigned
+        // wire inside their calldata. Keep only the digest on a blocked result.
+        for observation in &mut rpc.observations[start..end] {
+            let call = observation.params[0]
+                .as_object_mut()
+                .ok_or_else(|| err("EVM_RPC_DATA"))?;
+            let input = call.remove("data").ok_or_else(|| err("EVM_RPC_DATA"))?;
+            let bytes = data(&input, None)?;
+            call.insert(
+                "data_sha256".into(),
+                hex::encode(Sha256::digest(bytes)).into(),
+            );
+        }
+    }
+    Ok(result)
 }
 
 /// Uses wall time both before reading the snapshot and after the last RPC.
@@ -46,6 +163,7 @@ async fn run(
     request: Request,
     replay: Option<u64>,
 ) -> Result<CapturedPreparation> {
+    let oracle = oracle_pin(config)?;
     let url = reqwest::Url::parse(&config.url).map_err(|_| err("EVM_RPC_CONFIG"))?;
     let local = url.scheme() == "http" && url.host_str() == Some("127.0.0.1");
     if (!local && (replay.is_some() || url.scheme() != "https"))
@@ -111,7 +229,7 @@ async fn run(
         let chain = check_chain(&mut rpc, config).await?;
         let header = rpc.header(snapshot).await?;
         let base_fee = quantity(&header["baseFeePerGas"])?;
-        controls(&mut rpc, pool, tx).await?;
+        let control = controls(&mut rpc, pool, tx).await?;
         rpc.code(&tx.from, "", true).await?;
         rpc.code(&tx.to, &config.executor.code_sha256, false)
             .await?;
@@ -139,7 +257,21 @@ async fn run(
             &fees,
             now(),
         )?;
-        if component.ready {
+        let result = match oracle {
+            Some(pin) if component.ready => {
+                reserve_op_fees(
+                    &mut rpc,
+                    &control,
+                    component,
+                    &fees,
+                    &funding.native_balance,
+                    pin,
+                )
+                .await?
+            }
+            _ => serde_json::to_value(component).map_err(|_| err("HASH_ENCODING"))?,
+        };
+        if result["ready"] == true {
             // The executor itself enforces the exact payer and recipient deltas.
             // The successful ABI response contains no return values.
             let response=rpc.call("eth_call",json!([{"from":tx.from,"to":tx.to,
@@ -160,7 +292,7 @@ async fn run(
         }
         check_chain(&mut rpc, config).await?;
         Ok(CapturedPreparation {
-            result: serde_json::to_value(component).map_err(|_| err("HASH_ENCODING"))?,
+            result,
             observations: rpc.observations,
             funding,
             fees,
@@ -192,7 +324,7 @@ async fn check_chain(rpc: &mut Rpc, config: &Config) -> Result<u64> {
     Ok(chain)
 }
 
-async fn controls(rpc: &mut Rpc, pool: &Pool, tx: &Transaction) -> Result<()> {
+async fn controls(rpc: &mut Rpc, pool: &Pool, tx: &Transaction) -> Result<Value> {
     let mut random = [0u8; 32];
     SystemRandom::new()
         .fill(&mut random)
@@ -213,7 +345,7 @@ async fn controls(rpc: &mut Rpc, pool: &Pool, tx: &Transaction) -> Result<()> {
         rpc.require_unknown_block("eth_getStorageAt", json!([pool.pool_id, "0xc", control]))
             .await?;
     }
-    Ok(())
+    Ok(control)
 }
 
 async fn verify_pool(rpc: &mut Rpc, pool: &Pool, factory_pin: &str) -> Result<()> {
