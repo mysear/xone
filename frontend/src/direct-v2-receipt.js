@@ -36,8 +36,9 @@ function checkTokenRuntime(chainId,token,codeHash){
 // The administrator's digest for the proxy alone cannot identify the logic
 // running behind it. Check the fixed deployment even without a balance layout.
 export async function checkDirectTokenVersion(chainId,token,code,stateRoot,pinned,check){
-  const version=checkTokenRuntime(chainId,token,v3WireHash(code));
-  if(!version?.implementation)return;
+  const codeHash=v3WireHash(code);
+  const version=checkTokenRuntime(chainId,token,codeHash);
+  if(!version?.implementation)return codeHash;
   const {implementation,implementationCode,hash:usdcCode}=version;
   const [proof,logic,runtime]=await Promise.all([
     pinned('eth_getProof',token,[pointer]),pinned('eth_getProof',implementation,[]),
@@ -47,26 +48,53 @@ export async function checkDirectTokenVersion(chainId,token,code,stateRoot,pinne
   verify(verifyEvmStorageProof(stateRoot,token,proof,usdcCode,new Map([[pointer,BigInt(implementation)]])) &&
     verifyEvmContractProof(stateRoot,implementation,logic,implementationCode) &&
     v3WireHash(runtime)===implementationCode);
+  return codeHash;
 }
 
 // eth_getProof takes physical keys; the storage trie hashes those keys again.
 const mappingSlot=(owner,slot)=>keccak256('0x'+word(owner)+word(slot));
+function tokenLayout(chainId,token,meta,codeHash){
+  const layouts=meta.tokenStorageLayouts,layout=layouts?.[token];
+  verify(layout && Object.keys(layouts).length===2 && Object.keys(layout).length===3 &&
+    layout.codeSha256===meta.tokenCodeSha256[token]);
+  const {balanceSlot,allowanceSlot}=layout;
+  verify(balanceSlot!==allowanceSlot && [balanceSlot,allowanceSlot].every(n=>
+    Number.isInteger(n) && n>=0 && n<=0xffffffff));
+  const version=checkTokenRuntime(chainId,token,codeHash);
+  verify(version===directTokenVersion('evm:'+integer(chainId,64),token,layout.codeSha256));
+  if(version)verify(balanceSlot===version.balanceSlot && allowanceSlot===version.allowanceSlot);
+  return {balanceSlot,allowanceSlot,version};
+}
+
+// Preflight needs only the two funding slots. The proxy pointer and its
+// implementation are proved separately by checkDirectTokenVersion at this root.
+export async function checkDirectFunding(tx,fields,meta,root,codeHashes,state,pinned,check){
+  const {from,to,chainId}=tx,{sellToken,buyToken}=fields;
+  const sellHash=codeHashes.get(sellToken);
+  const {balanceSlot,allowanceSlot,version}=tokenLayout(chainId,sellToken,meta,sellHash);
+  tokenLayout(chainId,buyToken,meta,codeHashes.get(buyToken));
+  const balanceKey=mappingSlot(from,balanceSlot);
+  const allowanceKey=mappingSlot(to,mappingSlot(from,allowanceSlot));
+  const [payer,token]=await Promise.all([
+    pinned('eth_getProof',from,[]),
+    pinned('eth_getProof',sellToken,[balanceKey,allowanceKey])
+  ]);
+  check();
+  verify(verifyEvmAccountProof(root,from,payer,state));
+  // A blacklisted FiatTokenV2_2 payer cannot transfer. Its high balance bit
+  // must be clear, so compare the full word, including that bit.
+  if(version?.implementation)verify(state.sell<1n<<255n);
+  verify(verifyEvmStorageProof(root,sellToken,token,sellHash,
+    new Map([[balanceKey,state.sell],[allowanceKey,state.allowance]])));
+}
+
 export async function checkTokenStorage(p,binding,meta,stateRoot,state,getProof,check){
   const {sellToken,buyToken,caller,recipient}=binding;
   const executor=p.executor.target;
-  const layouts=meta.tokenStorageLayouts;
-  verify(layouts && Object.keys(layouts).length===2);
   await Promise.all([sellToken,buyToken].map(async token=>{
-    const layout=layouts[token];
-    verify(layout && Object.keys(layout).length===3 && layout.codeSha256===meta.tokenCodeSha256[token]);
-    const {balanceSlot,allowanceSlot}=layout;
-    verify(balanceSlot!==allowanceSlot && [balanceSlot,allowanceSlot].every(n=>
-      Number.isInteger(n) && n>=0 && n<=0xffffffff));
     const sell=token===sellToken,slots=new Map(),balances=new Set();
     const codeHash=sell?state.sellCodeHash:state.buyCodeHash;
-    const version=checkTokenRuntime(p.transaction.chainId,token,codeHash);
-    verify(version===directTokenVersion('evm:'+integer(p.transaction.chainId,64),token,layout.codeSha256));
-    if(version)verify(balanceSlot===version.balanceSlot && allowanceSlot===version.allowanceSlot);
+    const {balanceSlot,allowanceSlot,version}=tokenLayout(p.transaction.chainId,token,meta,codeHash);
     const {implementation,implementationCode}=version??{};
     function expect(key,value){
       verify(!slots.has(key) || slots.get(key)===value);

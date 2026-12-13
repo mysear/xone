@@ -653,7 +653,10 @@ async function prepareTrade(reviewFees=false){
       state.directV2=direct;
       $('downloadButton').disabled=!direct.ready;
       $('directV2WalletReview').hidden=!direct.ready;
-      $('directV2WalletCheck').disabled=!direct.ready;
+      const layouts=directV2PreparationPool(q,chain()).execution.directV2Router.tokenStorageLayouts;
+      const missingLayout=direct.ready && (!layouts?.[q.executionBinding.sellToken] || !layouts?.[q.executionBinding.buyToken]);
+      $('directV2WalletCheck').disabled=!direct.ready || missingLayout;
+      if(missingLayout) $('directV2WalletStatus').textContent='缺少代币存储布局，无法核验资金证明。仅可下载待签名交易，页面不提供钱包签名。';
       return;
     }
     const validateTemplate=templateValidator(q);

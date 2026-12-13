@@ -9,20 +9,6 @@ const word=n=>'0x'+BigInt(n).toString(16).padStart(64,'0');
 const data=values=>'0x'+values.map(x=>word(x).slice(2)).join('');
 const feeRecipient='0x0000000000000000000000000000000000000040';
 
-// Give each observed block a distinct state root, even when its proxy is unchanged.
-export function proxyState(utils,code,marker,{pointerValue,logicCode}={}){
-  const {usdc,pointer,implementation}=baseTokens;
-  const {stateRoot,sell:proxy,buy:logic}=accountState(utils,feeRecipient,'0x0',marker,[
-    [usdc,[[pointer,pointerValue??BigInt(implementation)]],code[usdc]],
-    [implementation,[],logicCode??code[implementation]]
-  ]);
-  return {stateRoot,proof(address,keys){
-    assert([usdc,implementation].includes(address));
-    assert.deepEqual(keys,address===usdc?[pointer]:[]);
-    return address===usdc?proxy:logic;
-  }};
-}
-
 // Use the actual test wallet bytes before the simulated RPC reconstructs tx fields.
 // Only the resulting charge observations go into this in-memory receipt.
 export function receiptFees(raw,gasPrice=400000){

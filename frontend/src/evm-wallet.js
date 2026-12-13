@@ -411,8 +411,8 @@ async function directFees(pinned,p,anchor){
 
 async function directV2Preflight(provider,p,q,fields,chain,fees,check,expiresAtMs,before){
   verify(p.ready===true && await directV2PreparationMatches(p,q,fields,chain,fees));
-  const [{checkDirectTokenVersion},{sameExecutionHeader:same}]=await Promise.all([
-    import('./direct-v2-receipt.js?v=direct-v2-allowance'),import('./evm-block-transactions.js')
+  const [{checkDirectTokenVersion,checkDirectFunding},{sameExecutionHeader:same},{evmHeaderHash}]=await Promise.all([
+    import('./direct-v2-receipt.js?v=direct-v2-allowance'),import('./evm-block-transactions.js'),import('./evm-block-roots.js')
   ]);
   check();
   const pool=directV2PreparationPool(q,chain),meta=pool.execution.directV2Router;
@@ -446,14 +446,18 @@ async function directV2Preflight(provider,p,q,fields,chain,fees,check,expiresAtM
   if(implementation) pins.push([implementation,meta.implementationCodeSha256],[directOracle,meta.opOracleCodeSha256]);
   verify(new Set(pins.map(([address])=>address)).size===pins.length);
   async function review(header,quoted){
+    verify(evmHeaderHash(tx.chainId,header)===header.hash);
     const pinned=pinnedReader(provider,header.hash);
     const token=data=>pinned('eth_call',{from,to:fields.sellToken,data});
+    const codeHashes=new Map();
     async function checkCode([address,digest]){
       const code=await pinned('eth_getCode',address);
       verify(await runtimeDigest(code)===digest);
       check();
-      if(address===pool.token0 || address===pool.token1)
-        await checkDirectTokenVersion(tx.chainId,address,code,header.stateRoot,pinned,check);
+      if(address===pool.token0 || address===pool.token1){
+        const hash=await checkDirectTokenVersion(tx.chainId,address,code,header.stateRoot,pinned,check);
+        codeHashes.set(address,hash);
+      }
     }
     const [code,nonce,native,funds,approval,owner]=await Promise.all([
       pinned('eth_getCode',from),pinned('eth_getTransactionCount',from),pinned('eth_getBalance',from),
@@ -468,6 +472,8 @@ async function directV2Preflight(provider,p,q,fields,chain,fees,check,expiresAtM
       balance>=BigInt(p.maxNetworkFee) && amount>=BigInt(p.requiredInput) && allowance>=BigInt(p.requiredInput));
     const f=p.fundingObservation;
     if(quoted) verify(balance===BigInt(f.native_balance) && amount===BigInt(f.token_balance) && allowance===BigInt(f.allowance));
+    await checkDirectFunding(tx,fields,meta,header.stateRoot,codeHashes,
+      {balance,nonce:BigInt(tx.nonce),sell:amount,allowance},pinned,check);
     if(implementation) await directFees(pinned,p,quoted);
     check();
     verify(await pinned('eth_call',tx)==='0x');
