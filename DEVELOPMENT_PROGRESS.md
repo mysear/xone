@@ -2258,6 +2258,14 @@ Base 双池与 Avalanche 单池、双跳核签请求支持 `persistBinding`。�
 
 [前端单测](integration/artifacts/local/execution-round44.mNp8HW/finalunit252.log)通过 103 项。[核签浏览器](integration/artifacts/local/execution-round44.mNp8HW/finalregister252/result.json)覆盖跨链、费率无效、重复点击、迟到请求和报价错误显示，复审修复了快照过旧及报价失效时错误被覆盖的问题。[EVM 找回](integration/artifacts/local/execution-round44.mNp8HW/firstevm252/result.json)和 [Solana 找回](integration/artifacts/local/execution-round44.mNp8HW/firsthistory252/result.json)回归通过。未广播。
 
+### 真实兑换第四十五轮（2026-12-13）
+
+[核对本笔回执](frontend/README.md#evm-外部钱包核签)允许登记成功后按原交易哈希和绑定摘要查询，报价到期后仍可复查。页面保留公开核账字段，核对待打包交易的 nonce 和 Gas 参数、成交限额、费用、Base 两腿顺序与金额、Avalanche 中间币，并显示实际与预计收付的差额。直接查询与列表刷新按两链日志规则拒绝版本倒退和重组次数不符的记录。
+
+[前端单测](integration/artifacts/local/execution-round45.4ei9wC/finalunit253.log)通过 110 项。[登记与直查](integration/artifacts/local/execution-round45.4ei9wC/finalregister253/result.json)、[EVM 列表](integration/artifacts/local/execution-round45.4ei9wC/finalevm253/result.json)、[Solana 找回](integration/artifacts/local/execution-round45.4ei9wC/finalhistory253/result.json)三组浏览器检查通过。独立验收枚举 314 种合法和 226 种非法版本变化，结果符合预期。
+
+首次单池回放因浏览器启动延迟导致登记重试过期。调整测试顺序，在启动浏览器前完成登记幂等检查，未延长报价期限。[Base 4 笔](integration/artifacts/local/execution-round45.4ei9wC/finalbase253.log)、[Avalanche 单池 6 笔](integration/artifacts/local/execution-round45.4ei9wC/finalsingle253.log)、[双跳 5 笔](integration/artifacts/local/execution-round45.4ei9wC/finalmixed253.log)终版全部通过。浏览器用受控响应验证过期后直查，Router 重启回放另将同一批登记摘要与 15 组待打包、15 组成交及 12 组普通和带证明回执对照。仅本地合成交易，外部钱包提交与主网结算待现场验收。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

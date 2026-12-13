@@ -146,19 +146,12 @@ pub(super) async fn verify(
     persist["persistBinding"] = json!(true);
     let body = json!({"checkLfjSigned":persist});
     let registered = build(api, q, body.clone(), StatusCode::OK).await;
-    let saved = crate::signed_binding::registered(
-        api,
-        &before,
-        (req, q),
-        latest,
-        &signed,
-        &checked,
-        &registered,
-    )
-    .await;
+    let saved = crate::signed_binding::registered(api, &before, &signed, &registered);
     let retry = build(api, q, body, StatusCode::OK).await;
     assert_eq!(retry["signedEnvelope"], registered["signedEnvelope"]);
     assert!(crate::signed_binding::saved(api) == saved);
+    crate::signed_binding::check_frontend(api, (req, q), latest, &signed, &checked, &registered)
+        .await;
     let captured = serde_json::to_string(&*log.lock().unwrap())
         .unwrap()
         .to_ascii_lowercase();

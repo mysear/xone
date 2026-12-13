@@ -12,6 +12,20 @@ const assets=new Set(['/index.html','/src/app.js','/src/model.js','/src/styles.c
   '/src/wallet.js','/src/evm-wallet.js','/src/keccak.js']);
 const encode=value=>JSON.stringify(value,(_,v)=>typeof v==='bigint'?JSON.rawJSON(v.toString()):v);
 
+// Only this observation is synthetic. The separate Rust recovery sequence
+// checks PENDING and SUCCESS with the same hashes and the actual handlers.
+export function directObservation(chainKey,quoteId,transactionHash,bindingHash,revision=1){
+  return {
+    endpoint:'/v1/transactions/'+(chainKey==='evm:8453'?'base-split':'lfj')+'/receipt',
+    body:{transactionHash,bindingHash,persist:true,checkPending:true},
+    json:{chainKey,quoteId,transactionHash,bindingHash,genesisHash:'0x'+'9'.repeat(64),
+      status:'NOT_OBSERVED',authority:'NODE_OBSERVATION',bindingSource:'SIGNED_BUILD',
+      quoteVerified:false,finalized:false,submitted:false,broadcast:false,verified:false,
+      pending:null,settlement:null,blockHash:null,blockNumber:null,transactionIndex:null,
+      journal:{revision,reorganizations:0,recovered:true,checkPending:true,checkBalances:false,checkWitness:false}}
+  };
+}
+
 export async function checkRegistrationFlow(input,expected,stage){
   const {options,request,quote,build,signed,registered}=parseQuoteResponse(input);
   const {kind, ...fields}=request;
@@ -121,6 +135,16 @@ export async function checkRegistrationFlow(input,expected,stage){
     const status=await field('Status').innerText();
     assert(status.includes('已登记') && status.includes('未广播') && status.includes(signed.transactionHash));
     assert(!await field('Wire').inputValue() && !status.includes(signed.signedTransaction));
+    assert(index===steps.length && signatures===1 && !unexpected);
+    stage('post-expiry direct receipt');
+    await page.clock.setFixedTime(new Date(quote.validity.expiresAtMs+1000));
+    const direct=directObservation(order.chainKey,quote.quoteId,signed.transactionHash,signed.bindingHash);
+    steps.push(['POST',direct.endpoint,direct.body,direct.json]);
+    await field('Receipt').click();
+    await page.waitForFunction(()=>document.querySelector('#evmHistoryReceipt').textContent.includes('节点未观察到交易'));
+    const detail=await page.locator('#evmHistoryReceipt').innerText();
+    assert(detail.includes(signed.transactionHash) && detail.includes(quote.quoteId) &&
+      !detail.includes(signed.signedTransaction) && !detail.includes('到账差额'));
     assert(index===steps.length && signatures===1 && !unexpected);
   }finally{
     await browser.close();

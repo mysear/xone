@@ -99,6 +99,7 @@
             <label class="auto-refresh"><input id="evmRegTrust" type="checkbox" disabled /> 我已核对网络、收款、金额和费用，信任上述 Router 并同意发送已签名交易供核验</label>
             <div class="execution-buttons">
               <button id="evmRegVerify" type="button" disabled>仅核签</button>
+              <button id="evmRegReceipt" type="button" hidden>核对本笔回执</button>
               <button id="evmRegHistory" type="button" class="secondary" hidden>查看登记列表</button>
             </div>
             <p id="evmRegStatus" class="details" aria-live="polite"></p>
@@ -162,6 +163,6 @@
       <div id="poolTable" class="pool-table"></div>
     </section>
   </main>
-  <script src="src/app.js?v=evm-review" type="module"></script>
+  <script src="src/app.js?v=evm-receipt" type="module"></script>
 </body>
 </html>

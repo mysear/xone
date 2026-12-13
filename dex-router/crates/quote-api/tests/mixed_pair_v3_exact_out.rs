@@ -1515,19 +1515,11 @@ async fn verify_base_signed(
     persist["persistBinding"] = json!(true);
     let body = json!({"checkBaseSigned":persist});
     let registered = base_post(api, q, body.clone(), 200, None).await;
-    let saved = signed_binding::registered(
-        api,
-        &before,
-        (req, q),
-        build,
-        &signed,
-        &checked,
-        &registered,
-    )
-    .await;
+    let saved = signed_binding::registered(api, &before, &signed, &registered);
     let retry = base_post(api, q, body, 200, None).await;
     assert_eq!(retry["signedEnvelope"], registered["signedEnvelope"]);
     assert!(signed_binding::saved(api) == saved);
+    signed_binding::check_frontend(api, (req, q), build, &signed, &checked, &registered).await;
     println!("synthetic Base {}: signed L1 fee {l1}, gross {}, maximum {}, funded {funded}, 7 rejected builds", q["kind"], cost["gross_charge"], cost["maximum_funding"]);
     base_signed_vm::verify(q, &registered, &signed)
 }

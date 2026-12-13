@@ -1568,6 +1568,11 @@ function registrationCall(build,base,simulation){
   return {recipient,expiresAtMs,tokens,mixed,words};
 }
 
+function baseSplitPools(words){
+  const pools=['0xd0b53d9277642d899df5c87a3966a349a798f224','0xb2cc224c1c9fee385f8ad6a55b4d94e92359dc59'];
+  return words[2]?pools.reverse():pools;
+}
+
 function registrationQuote(build,q,sim,{recipient,expiresAtMs,tokens,words,mixed}){
   const b=q?.executionBinding,base=build.transaction.chain_key==='evm:8453',exactOut=build.quoteKind==='EXACT_OUT';
   registrationCheck(b?.version==='xone-execution-binding/1' && !q.estimateOnly &&
@@ -1590,8 +1595,7 @@ function registrationQuote(build,q,sim,{recipient,expiresAtMs,tokens,words,mixed
       BigInt(q.maxSellAmount)<=BigInt(q.inputBudget));
   }else registrationCheck(q.sellAmount===q.consumedIn && q.maxSellAmount==null);
   if(base){
-    const pools=['0xd0b53d9277642d899df5c87a3966a349a798f224','0xb2cc224c1c9fee385f8ad6a55b4d94e92359dc59'];
-    if(words[2]) pools.reverse();
+    const pools=baseSplitPools(words);
     registrationCheck(q.routes.every((r,i)=>{
       const edges=exactOut?r.edges:r.path?.edges;
       return edges?.length===1 && edges[0].pool_id===pools[i] && r[exactOut?'amount_out':'amount_in']===String(words[5+i]);
@@ -1660,12 +1664,32 @@ function registrationTemplate(build,chainKey,quoteId,fees,quote){
   if(mixed) lines.push('中间币退款 '+b.intermediate_surplus+'（最小单位）');
   if(base && !e.nativeBalanceCoversEstimate) lines.push('原生币余额不足以覆盖预估网络费');
   if(!base) lines.push('网络费最高预留 '+e.maximumFunding+' wei');
-  return {text:lines.join('\n'),unsignedTransaction,bindingHash:build.bindingHash,expiresAtMs};
+  const review={kind:build.quoteKind,spent:sim.spent,received:sim.received,maxInput:b.max_input,minOutput:b.min_output,
+    nonce:e.nonce,gasLimit,maxFeePerGas,maxPriorityFeePerGas};
+  if(base){
+    Object.assign(review,{recipient,sellToken:tokens[0],buyToken:tokens[1],
+      legs:baseSplitPools(call.words).map((pool,i)=>({pool,amount:String(call.words[5+i])}))});
+  }else if(mixed){
+    review.intermediateSurplus=b.intermediate_surplus;
+    if(build.quoteKind==='EXACT_OUT') review.midInput=b.mid_input;
+  }
+  return {text:lines.join('\n'),unsignedTransaction,bindingHash:build.bindingHash,expiresAtMs,review};
 }
 
 export function evmRegistrationPreview(result,chainKey,quoteId,fees,quote){
   registrationCheck(result && result.signedEnvelope===undefined);
   return registrationTemplate(result,chainKey,quoteId,fees,quote);
+}
+
+// Keep only public amounts and identifiers after registration. A subsequent
+// receipt can arrive long after the quote, provider or signed wire has gone.
+export function evmRegistrationRecord(build,transactionHash){
+  const {result,terms:{chainKey,quoteId,fees},quote,preview}=build;
+  const checked=evmRegistrationPreview(result,chainKey,quoteId,fees,quote??undefined);
+  registrationCheck(evmHash(transactionHash) && checked.bindingHash===preview.bindingHash &&
+    checked.unsignedTransaction===preview.unsignedTransaction && sameJson(checked.review,preview.review));
+  return {chainKey,transactionHash,bindingHash:checked.bindingHash,quoteId,
+    status:'REGISTERED',revision:0,reorganizations:0,review:checked.review};
 }
 
 // All three supported calls exceed 55 bytes. Compare the original nine RLP
@@ -1707,28 +1731,34 @@ export function evmRegistrationRequestSigned(result,chainKey,quoteId,fees,transa
     fees:params.checkBaseFees || params.checkLfjLatest,bindingHash:preview.bindingHash,transactionHash,signedTransaction,persistBinding}};
 }
 
-function checkBaseSignedCost(f,e){
-  const c=f?.cost;
-  registrationCheck(evmHash(f?.depositHash) && c?.model_version==='xone-op-chain-cost/1' &&
+function baseCostMatches(c,limit,used,price,cap){
+  if(!(c?.model_version==='xone-op-chain-cost/1' &&
     [c.execution_fee,c.l1_data_fee,c.operator_gas_limit_reserve,c.gross_charge,c.maximum_funding,c.upfront_charge,
-      c.execution_gas_refund,c.operator_gas_refund,c.total_gas_refund].every(isAmount) &&
-    c.base_fee_to_vault===e.baseFee && c.priority_fee_to_beneficiary===e.priorityFee && c.operator_fee===e.operatorFee);
-  const limit=BigInt(e.gasLimit),used=BigInt(e.gasUnits),price=BigInt(e.baseFeePerGas)+BigInt(e.priorityFeePerGas);
-  const execution=BigInt(e.baseFee)+BigInt(e.priorityFee),data=BigInt(c.l1_data_fee);
-  const operator=BigInt(e.operatorFee),reserve=BigInt(c.operator_gas_limit_reserve),refund=reserve-operator;
+      c.execution_gas_refund,c.operator_gas_refund,c.total_gas_refund,c.operator_fee,
+      c.base_fee_to_vault,c.priority_fee_to_beneficiary].every(isAmount))) return false;
+  const execution=used*price,data=BigInt(c.l1_data_fee);
+  const operator=BigInt(c.operator_fee),reserve=BigInt(c.operator_gas_limit_reserve),refund=reserve-operator;
   // Jovian charges gas * 100 * u32 scalar + u64 constant. The same
   // parameters must explain both the used-gas charge and the limit reserve.
   const maxScalar=(1n<<32n)-1n,affordable=operator/(used*100n);
   const scalar=limit===used?(affordable>maxScalar?maxScalar:affordable):refund/((limit-used)*100n);
   const constant=operator-used*100n*scalar;
-  const maximum=limit*BigInt(e.maxFeePerGas)+data+reserve;
-  registrationCheck(scalar>=0n && scalar<=maxScalar && constant>=0n && constant<(1n<<64n) &&
+  const maximum=limit*cap+data+reserve;
+  return scalar>=0n && scalar<=maxScalar && constant>=0n && constant<(1n<<64n) &&
     reserve===limit*100n*scalar+constant && c.effective_gas_price===String(price) &&
+    BigInt(c.base_fee_to_vault)+BigInt(c.priority_fee_to_beneficiary)===execution &&
     BigInt(c.execution_fee)===execution && BigInt(c.gross_charge)===execution+data+operator &&
     BigInt(c.maximum_funding)===maximum && BigInt(c.upfront_charge)===limit*price+data+reserve &&
     BigInt(c.execution_gas_refund)===limit*price-execution && BigInt(c.operator_gas_refund)===refund &&
-    BigInt(c.total_gas_refund)===limit*price-execution+refund &&
-    f.nativeBalanceCoversMaximum===(BigInt(e.nativeBalance)>=maximum));
+    BigInt(c.total_gas_refund)===limit*price-execution+refund;
+}
+
+function checkBaseSignedCost(f,e){
+  const c=f?.cost;
+  registrationCheck(evmHash(f?.depositHash) &&
+    baseCostMatches(c,BigInt(e.gasLimit),BigInt(e.gasUnits),BigInt(e.baseFeePerGas)+BigInt(e.priorityFeePerGas),BigInt(e.maxFeePerGas)) &&
+    c.base_fee_to_vault===e.baseFee && c.priority_fee_to_beneficiary===e.priorityFee && c.operator_fee===e.operatorFee &&
+    f.nativeBalanceCoversMaximum===(BigInt(e.nativeBalance)>=BigInt(c.maximum_funding)));
 }
 
 export function evmRegistrationResult(verified,result,chainKey,quoteId,fees,transactionHash,persistBinding){
@@ -1765,7 +1795,7 @@ function trackedKeys(row){
   return evmHash(row?.transactionHash) && digestHex(row.bindingHash) &&
     typeof row.quoteId==='string' && digestHex(row.quoteId.replace(/^xo-/,''));
 }
-function observationMatches(row,previous){
+export function observationMatches(row,previous){
   if(typeof row?.status!=='string' || !Object.hasOwn(evmReceiptStates,row.status) ||
       !Number.isSafeInteger(row.revision) || !Number.isSafeInteger(row.reorganizations) ||
       row.reorganizations<0) return false;
@@ -1773,7 +1803,13 @@ function observationMatches(row,previous){
   if(row.revision<=row.reorganizations) return false;
   if(!previous) return true;
   const delta=row.revision-previous.revision, lost=row.reorganizations-previous.reorganizations;
-  return lost>=0 && delta>=lost && (delta>0 || row.status===previous.status);
+  if(lost<0 || delta<lost) return false;
+  if(delta===0) return row.status===previous.status;
+  // Base and LFJ count a loss only when replacing or dropping an inclusion.
+  // An unobserved intermediate revision may have included the transaction,
+  // but that first inclusion cannot itself count as a loss.
+  const wasIncluded=previous.status==='SUCCESS' || previous.status==='REVERTED';
+  return wasIncluded ? row.status===previous.status || lost>0 : lost<delta;
 }
 
 export function evmTrackedPageMatches(page,{chainKey,limit=4,refresh=false,after}){
@@ -1783,7 +1819,7 @@ export function evmTrackedPageMatches(page,{chainKey,limit=4,refresh=false,after
   let cursor=after || '';
   for(const item of page.items){
     if(!trackedKeys(item) || item.transactionHash<=cursor || !observationMatches(item) ||
-        ['binding','signedTransaction','transaction','settlement','fees'].some(key=>key in item)) return false;
+        ['binding','signedTransaction','transaction','settlement','fees','review'].some(key=>key in item)) return false;
     const result=item.refresh;
     if(!refresh){
       if(result!==null) return false;
@@ -1882,6 +1918,49 @@ function evmEvidenceLines(result,included,base){
   return ['节点观测 · 未声明最终确认或报价验证',...(checks.length?['已复核 '+checks.join('、')]:[])];
 }
 
+function reconciliationLines(result,review,base){
+  const {status,pending,settlement:s}=result;
+  if(status==='PENDING'){
+    requireReceipt(['nonce','gasLimit','maxFeePerGas','maxPriorityFeePerGas'].every(key=>pending[key]===review[key]));
+    return ['待打包交易的 nonce 和 Gas 参数与签名一致'];
+  }
+  if(!s) return [];
+  const limit=BigInt(review.gasLimit),cap=BigInt(review.maxFeePerGas),used=BigInt(s.gasUsed);
+  const price=BigInt(base?s.fees.effective_gas_price:s.effectiveGasPrice);
+  requireReceipt(used>=21000n && used<=limit && price<=cap);
+  const success=status==='SUCCESS', exactOut=review.kind==='EXACT_OUT';
+  if(base){
+    // Base L1 data and operator fees change independently of the signed
+    // execution price. Recompute with the inclusion charges, not the estimate.
+    requireReceipt(baseCostMatches(s.fees,limit,used,price,cap) &&
+      BigInt(s.fees.priority_fee_to_beneficiary)<=used*BigInt(review.maxPriorityFeePerGas) &&
+      ['sellToken','buyToken','recipient'].every(key=>s[key]===review[key]) &&
+      BigInt(s.unspentLimit)+BigInt(s.spent)===BigInt(review.maxInput) &&
+      Array.isArray(s.legs) && s.legs.length===(success?2:0));
+    let spent=0n,received=0n;
+    for(const [i,leg] of s.legs.entries()){
+      requireReceipt(leg?.pool===review.legs[i].pool && leg[exactOut?'received':'spent']===review.legs[i].amount &&
+        [leg.spent,leg.received].every(v=>isAmount(v) && v!=='0'));
+      spent+=BigInt(leg.spent);
+      received+=BigInt(leg.received);
+    }
+    requireReceipt(spent===BigInt(s.spent) && received===BigInt(s.received));
+  }else{
+    requireReceipt(s.nonce===review.nonce);
+    if(success){
+      requireReceipt(s.spent===review.maxInput);
+      if(review.intermediateSurplus===undefined) requireReceipt(s.intermediateDelivered==='0');
+      else requireReceipt(s.intermediateSpent!=='0' && s.intermediateSurplus===review.intermediateSurplus &&
+        (!exactOut || (s.intermediateSpent===review.midInput && s.received===review.received)));
+    }
+  }
+  if(!success) return [];
+  requireReceipt(BigInt(s.spent)<=BigInt(review.maxInput) && BigInt(s.received)>=BigInt(review.minOutput));
+  return ['预计支出 '+review.spent+' · 预计到账 '+review.received+'（代币最小单位）',
+    '支出差额 '+(BigInt(s.spent)-BigInt(review.spent))+' · 到账差额 '+(BigInt(s.received)-BigInt(review.received))+
+      '（实际减预计，代币最小单位）'];
+}
+
 export function evmReceiptText(result,chainKey,row){
   const base=chainKey==='evm:8453', j=result?.journal;
   const prior=row?.refresh?.status ? row.refresh : row;
@@ -1894,7 +1973,8 @@ export function evmReceiptText(result,chainKey,row){
     observationMatches({status:result.status,revision:j.revision,reorganizations:j.reorganizations},prior));
   const {status,settlement:s,pending:p}=result;
   const included=status==='SUCCESS' || status==='REVERTED';
-  const lines=[evmReceiptStates[status]+' · '+chainKey,'交易哈希 '+row.transactionHash,'报价 '+row.quoteId];
+  const lines=[evmReceiptStates[status]+' · '+chainKey,'版本 '+j.revision+' · 重组 '+j.reorganizations+' 次',
+    '交易哈希 '+row.transactionHash,'报价 '+row.quoteId];
   if(included){
     requireReceipt(p===null && evmHash(result.blockHash) && blockQuantity(result.blockNumber) &&
       result.blockNumber!=='0x0' && blockQuantity(result.transactionIndex) && s?.status===status &&
@@ -1911,6 +1991,10 @@ export function evmReceiptText(result,chainKey,row){
       lines.push('nonce '+p.nonce+' · Gas 上限 '+p.gasLimit+' · 最高单价 '+p.maxFeePerGas+' wei');
     }else requireReceipt(p===null);
     lines.push('暂无收录回执，实际收付和费用未知');
+  }
+  if(Object.hasOwn(row,'review')){
+    requireReceipt(row.chainKey===chainKey && row.review);
+    lines.push(...reconciliationLines(result,row.review,base));
   }
   return [...lines,...evmEvidenceLines(result,included,base)].join('\n');
 }

@@ -1,5 +1,5 @@
 import {createWalletRegistry,connectWallet,signPreparedTransaction} from './wallet.js';
-import {evmRegistrationFees, evmRegistrationRequest, evmRegistrationPreview, evmRegistrationRequestSigned, evmRegistrationResult, evmTrackedPageMatches, evmReceiptText, evmReceiptStates, receiptStates as states, trackedPageMatches, trackedReceiptMatches, executionBindingMatches, executionBindingRows, headPolicy, encodeQuoteRequest, parseQuoteResponse, quoteFreshnessMatches, quoteFreshnessRows, quoteRequest, quoteStateMessage, quoteBudgetText, retryAfterSeconds, quoteVerificationMatches, quoteFeesMatch, quoteFeeRows, sharedSingleRouteRows, orderedSingleRouteRows, solanaSingleRouteRows, quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, tridentBuildAvailable, tridentBuildMatches, singleBuildAvailable, singleBuildMatches, encodeTransactionTemplate, estimateCandidatePools, poolQuoteModes, poolCombinationText, poolSnapshotPath, poolSnapshotMatches, snapshotView, snapshotHistoryGaps, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, solanaPreparationMatches, solanaPriorityText, solanaAtomicPreparationAvailable, solanaAtomicPreparationMatches, solanaAtomicSimulationAvailable, evmPreparationPools, evmPreparationMatches, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=evm-review';
+import {evmRegistrationRecord, observationMatches, evmRegistrationFees, evmRegistrationRequest, evmRegistrationPreview, evmRegistrationRequestSigned, evmRegistrationResult, evmTrackedPageMatches, evmReceiptText, evmReceiptStates, receiptStates as states, trackedPageMatches, trackedReceiptMatches, executionBindingMatches, executionBindingRows, headPolicy, encodeQuoteRequest, parseQuoteResponse, quoteFreshnessMatches, quoteFreshnessRows, quoteRequest, quoteStateMessage, quoteBudgetText, retryAfterSeconds, quoteVerificationMatches, quoteFeesMatch, quoteFeeRows, sharedSingleRouteRows, orderedSingleRouteRows, solanaSingleRouteRows, quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, tridentBuildAvailable, tridentBuildMatches, singleBuildAvailable, singleBuildMatches, encodeTransactionTemplate, estimateCandidatePools, poolQuoteModes, poolCombinationText, poolSnapshotPath, poolSnapshotMatches, snapshotView, snapshotHistoryGaps, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, solanaPreparationMatches, solanaPriorityText, solanaAtomicPreparationAvailable, solanaAtomicPreparationMatches, solanaAtomicSimulationAvailable, evmPreparationPools, evmPreparationMatches, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=evm-receipt';
 const $ = id => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 const state = {metadata:{chains:[]}, optionsSeq:0, quoteSeq:0, prepareSeq:0, estimating:false, estimate:null, quote:null, preparation:null, transactionTemplate:null, independent:null, independentAbort:null, timer:null, debounce:null, optionsAbort:null, quoteAbort:null, prepareAbort:null};
@@ -1101,6 +1101,7 @@ function evmControls(){
   const busy=Boolean(evmHistory.pending);
   const {page,cursors}=evmHistory;
   evmChecks.disabled=busy;
+  $('evmRegReceipt').disabled=busy;
   $('evmHistoryLoad').disabled=busy;
   $('evmHistoryRefresh').disabled=busy || !page;
   $('evmHistoryPrev').disabled=busy || cursors.length<2;
@@ -1150,6 +1151,7 @@ function evmRow(row){
 }
 function renderEvmHistory(message){
   const {page,cursors}=evmHistory;
+  if(!page){evmStatus.textContent=message;return;}
   evmItems.replaceChildren(...page.items.map(evmRow));
   const failed=page.items.filter(item=>item.refresh?.error).length;
   evmStatus.textContent=`第 ${cursors.length} 页 · ${page.items.length} 笔记录 · ${message}`+
@@ -1158,7 +1160,10 @@ function renderEvmHistory(message){
 }
 async function queryEvmHistory(cursors,refresh=false,row=null){
   const chainKey=evmChain.value, connection=connectionRevision;
-  if(evmHistory.pending || !cursors.length || connection.key!==connectionKey()) return;
+  const tracked=registration.receipt;
+  const direct=row && row===tracked?.row;
+  if(evmHistory.pending || (!row && !cursors.length) || connection.key!==connectionKey()) return;
+  if(direct && (tracked.connection!==connection || chainKey!==row.chainKey || reg('Chain').value!==chainKey)) return;
   if(coolingDown()){evmStatus.textContent='Router 正在限流，请稍后重试。';return;}
   const route=chainKey==='evm:8453' ? 'base-split' : chainKey==='evm:43114' ? 'lfj' : null;
   if(!route) return;
@@ -1174,6 +1179,7 @@ async function queryEvmHistory(cursors,refresh=false,row=null){
   const current=()=>evmHistory.pending===controller && connection===connectionRevision &&
     connection.key===connectionKey() && chainKey===evmChain.value;
   evmHistory.pending=controller;
+  if(direct) tracked.pending=controller;
   evmControls();
   evmDetail.textContent='';
   evmStatus.textContent=row?'正在核对回执…':refresh?'正在逐笔复查…':'正在读取日志…';
@@ -1184,17 +1190,37 @@ async function queryEvmHistory(cursors,refresh=false,row=null){
       method:'POST',body:JSON.stringify(params),signal:controller.signal,isCurrent:current
     });
     if(!current()) return;
+    const registered=tracked===registration.receipt && tracked?.row.chainKey===chainKey ? tracked.row : null;
     if(row){
-      const detail=evmReceiptText(result,chainKey,row);
+      // A list read may have observed a later revision than the shortcut.
+      // Check both records before advancing either one.
+      const matched=registered?.transactionHash===row.transactionHash ? registered : null;
+      const listed=evmHistory.page?.items.find(item=>item.transactionHash===row.transactionHash);
+      if(matched && listed) evmReceiptText(result,chainKey,listed);
+      const detail=evmReceiptText(result,chainKey,matched || row);
       if(Object.keys(checks).some(key=>result.journal[key]!==true))
         throw new Error('回执未包含所选检查要求');
       const {revision,reorganizations}=result.journal;
       row.refresh={status:result.status,revision,reorganizations};
-      renderEvmHistory('已核对所选交易');
+      if(matched) matched.refresh=row.refresh;
+      if(listed) listed.refresh=row.refresh;
+      renderEvmHistory(direct?'已核对本笔交易':'已核对所选交易');
       evmDetail.textContent=detail;
       evmDetail.scrollIntoView({block:'nearest'});
     }else{
       if(!evmTrackedPageMatches(result,params)) throw new Error('交易列表与查询条件不一致');
+      // Carry the latest observed revision across pages and history-chain changes.
+      const item=registered && result.items.find(entry=>entry.transactionHash===registered.transactionHash);
+      if(item){
+        const latest=item.refresh?.status ? item.refresh : item;
+        if(item.quoteId!==registered.quoteId || item.bindingHash!==registered.bindingHash ||
+            (registered.refresh && !observationMatches(latest,registered.refresh)))
+          throw new Error('登记交易的绑定或版本与上次核对结果不一致');
+        if(latest.status!=='REGISTERED'){
+          const {status,revision,reorganizations}=latest;
+          registered.refresh={status,revision,reorganizations};
+        }
+      }
       evmHistory.page=result;
       evmHistory.cursors=cursors;
       renderEvmHistory(refresh?'已返回复查结果':'本地快照');
@@ -1203,13 +1229,14 @@ async function queryEvmHistory(cursors,refresh=false,row=null){
     if(!current()) return;
     const reason=e.name==='AbortError'?'超时':e.message;
     if(row){
-      renderEvmHistory('单笔核对失败，保留上次结果');
+      renderEvmHistory(direct?'本笔核对失败，请重试':'单笔核对失败，保留上次结果');
       evmDetail.textContent=`交易 ${row.transactionHash} 核对失败（${reason}）`;
     }else{
       evmStatus.textContent=`查询失败（${reason}）`+(evmHistory.page?'，仍显示上次查询结果。':'');
     }
   }finally{
     clearTimeout(timeout);
+    if(direct && tracked.pending===controller) tracked.pending=null;
     if(evmHistory.pending===controller){evmHistory.pending=null;evmControls();}
   }
 }
@@ -1224,9 +1251,9 @@ for(const id of ['evmHistoryNext','evmHistoryContinue']){
   });
 }
 // External-wallet handoff is independent of the Solana signing state. Keep
-// only the unsigned build in memory. Never put the wire into a status message.
+// only the unsigned build or public receipt terms. Never display the signed wire.
 const reg=id=>$('evmReg'+id);
-const registration={pending:null,build:null,quote:null,expiry:null,signing:null};
+const registration={pending:null,build:null,quote:null,expiry:null,signing:null,receipt:null};
 let evmWallet=null;
 function walletMatches(build){
   return Boolean(evmWallet?.account && build?.quote && build.quote===state.quote &&
@@ -1258,6 +1285,15 @@ function resetRegistrationSignature(){
   reg('Persist').checked=false;
 }
 function clearRegistration(message=''){
+  const pending=registration.receipt?.pending;
+  if(pending && pending===evmHistory.pending){
+    pending.abort();
+    evmHistory.pending=null;
+    evmControls();
+    renderEvmHistory('已取消本笔回执核对。');
+  }
+  registration.receipt=null;
+  reg('Receipt').hidden=true;
   const uncertain=registration.pending && registration.build && reg('Persist').checked;
   if(registration.pending && registration.pending===state.prepareAbort){
     $('preparation').textContent='交易报价请求已取消。';
@@ -1428,11 +1464,23 @@ reg('Download').addEventListener('click',()=>{
   link.click();
   setTimeout(()=>URL.revokeObjectURL(url),1000);
 });
-reg('History').addEventListener('click',()=>{
-  evmChain.value=reg('Chain').value;
-  resetEvmHistory();
+function openRegisteredHistory(){
+  const tracked=registration.receipt;
+  if(!tracked || tracked.connection!==connectionRevision || connectionRevision.key!==connectionKey() ||
+    tracked.row.chainKey!==reg('Chain').value) return null;
+  if(evmChain.value!==tracked.row.chainKey){
+    evmChain.value=tracked.row.chainKey;
+    resetEvmHistory();
+  }
   $('evmHistory').open=true;
-  $('evmHistoryLoad').focus();
+  return tracked.row;
+}
+reg('History').addEventListener('click',()=>{
+  if(openRegisteredHistory()) $('evmHistoryLoad').focus();
+});
+reg('Receipt').addEventListener('click',()=>{
+  const row=openRegisteredHistory();
+  if(row) queryEvmHistory(evmHistory.cursors,true,row);
 });
 
 async function registrationAction(verify){
@@ -1484,9 +1532,14 @@ async function registrationAction(verify){
     }
     if(verify){
       const text=evmRegistrationResult(result,build.result,chainKey,quoteId,fees,hash,persist);
+      const row=persist?evmRegistrationRecord(build,hash):null;
       registration.pending=null;
       clearRegistration(text);
-      reg('History').hidden=!persist;
+      if(row){
+        registration.receipt={row,connection,pending:null};
+        reg('Receipt').hidden=false;
+        reg('History').hidden=false;
+      }
       return;
     }
     const preview=evmRegistrationPreview(result,chainKey,quoteId,fees,quote??undefined);

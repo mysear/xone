@@ -1,11 +1,12 @@
 // The test wallet's signed bytes are consumed from stdin only. In particular
 // never include them in an assertion diff or print a failed response body.
 import assert from 'node:assert/strict';
-import {readFileSync} from 'node:fs';
+import {mkdirSync,readFileSync,writeFileSync} from 'node:fs';
+import {join} from 'node:path';
 import {isDeepStrictEqual} from 'node:util';
 import {signEvmTransaction} from '../src/evm-wallet.js';
 import {
-  evmRegistrationRequest,evmRegistrationPreview,evmRegistrationRequestSigned,evmRegistrationResult
+  evmRegistrationRequest,evmRegistrationPreview,evmRegistrationRequestSigned,evmRegistrationResult,evmRegistrationRecord
 } from '../src/model.js';
 
 let step='input';
@@ -69,6 +70,18 @@ try {
     assert(text.includes(persist?'已登记':'未登记') && text.includes('未广播'));
     assert(!text.includes(signedTransaction) && !preview.text.includes(signedTransaction));
     assert.throws(()=>evmRegistrationResult(response,build,...args,transactionHash,!persist));
+  }
+  const dir=process.env.XONE_EVM_RECONCILIATION_DIR;
+  if(dir){
+    step='public registration summary';
+    const row=evmRegistrationRecord({result:build,preview:bound,quote,expiresAtMs,
+      terms:{chainKey:chain,quoteId:build.quoteId,fees}},transactionHash);
+    assert(row.transactionHash===transactionHash && row.bindingHash===signed.bindingHash && row.quoteId===quote.quoteId);
+    const summary=JSON.stringify(row);
+    assert(!summary.includes(signedTransaction) && !summary.includes(bound.unsignedTransaction) &&
+      !summary.includes(build.transaction.data) && !summary.includes('signedTransaction'));
+    mkdirSync(dir,{recursive:true});
+    writeFileSync(join(dir,transactionHash+'-'+row.bindingHash+'.json'),summary,{flag:'wx'});
   }
   if(process.env.XONE_EVM_FLOW_CHECK==='1'){
     step='browser startup';

@@ -6,6 +6,7 @@ import {isDeepStrictEqual} from 'node:util';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {registrationFixture} from './evm-registration-fixture.js';
+import {directObservation} from './evm-registration-flow.mjs';
 import {keccak256} from '../src/keccak.js';
 
 const {chromium}=createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE||'playwright');
@@ -25,9 +26,10 @@ try {
   await page.route('**/*',async route=>{
     const req=route.request(),url=new URL(req.url()),name=url.pathname;
     if(url.origin===origin && !url.search && req.method()==='POST' && name===reply?.endpoint){
-      const {body,json,status}=reply;
+      const {body,json,status,hold}=reply;
       reply=null;
       requests++;
+      if(hold)await hold;
       if(req.headers().authorization==='Bearer '+token && isDeepStrictEqual(req.postDataJSON(),body))
         return route.fulfill({json,status});
     }else if(url.origin===origin && req.method()==='GET'){
@@ -123,6 +125,7 @@ try {
     assert(!await field('Trust').isChecked());
     assert(await field('Verify').isDisabled());
     assert(await field('History').isVisible()===(!denied && persist));
+    assert(await field('Receipt').isVisible()===(!denied && persist));
     if(!denied){
       const status=await field('Status').innerText();
       assert(status.includes('未广播') && status.includes(persist?'已登记':'未登记'));
@@ -138,9 +141,36 @@ try {
     assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
     await panel.screenshot({path:path.join(output,name+'.png')});
     if(chain===avax){
+      // No tracked-list request is accepted by this route. Responses must
+      // match this registration even after a failed or delayed observation.
+      const direct=revision=>directObservation(chain,f.quoteId,f.transactionHash,f.result.bindingHash,revision);
+      const detail=page.locator('#evmHistoryReceipt');
+      for(const revision of [1,2,3]){
+        reply=direct(revision);
+        if(revision===2)reply.json.bindingHash='a'.repeat(64);
+        const received=page.waitForResponse(r=>r.url()===origin+direct(revision).endpoint);
+        await field('Receipt').click();
+        await received;
+        await page.waitForFunction(()=>!document.querySelector('#evmRegReceipt').disabled);
+        const message=await detail.innerText();
+        assert(message.includes(f.transactionHash));
+        assert(message.includes(revision===2?'核对失败':'节点未观察到交易'));
+      }
+      let releaseReceipt;
+      reply={...direct(4),hold:new Promise(resolve=>{releaseReceipt=resolve;})};
+      const started=page.waitForRequest(r=>r.url()===origin+direct(4).endpoint);
+      await field('Receipt').click();
+      await started;
+      assert(await field('Receipt').isDisabled());
+      await page.selectOption('#evmHistoryChain',base);
+      releaseReceipt();
+      assert(!await detail.innerText());
       await field('History').click();
       assert(await page.locator('#evmHistory').evaluate(node=>node.open));
       assert.equal(await page.inputValue('#evmHistoryChain'),avax);
+      await field('Chain').selectOption(base);
+      assert(!await field('Receipt').isVisible());
+      assert(!await detail.innerText());
     }
   }
   const f=registrationFixture(base);
@@ -281,11 +311,12 @@ try {
   await page.clock.fastForward(600000);
   await cleared();
   assert((await field('Status').innerText()).includes('过期'));
-  assert.equal(requests,14);
+  assert.equal(requests,18);
   assert.equal(unexpected,0);
   assert.equal(errors,0);
   const report={passed:true,controlledRouter:true,builds:10,verifyOnly:2,registered:1,denied:1,
     walletSigned:1,walletRefused:1,lateWalletResultsRejected:2,pastedIdSigningDisabled:true,
+    directReceiptReads:4,receiptMismatchRejected:true,lateReceiptCancelled:true,
     quoteInputGuards:true,quoteErrorsPreserved:2,lateQuoteRejected:true,duplicateBlocked:true,
     hashReconfirmation:true,routerReset:true,expired:true,broadcasts:0};
   await writeFile(path.join(output,'result.json'),JSON.stringify(report,null,2));
