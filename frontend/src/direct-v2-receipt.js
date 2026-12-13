@@ -31,15 +31,17 @@ function checkBloom(row){
   verify(row.logsBloom==='0x'+bloom.toString(16).padStart(512,'0'));
 }
 
+const opFeeFields=['l1Fee','operatorFee','operatorFeeScalar','operatorFeeConstant',
+  'l1GasPrice','l1GasUsed','l1BlobBaseFee','l1BaseFeeScalar','l1BlobBaseFeeScalar','l1FeeScalar','daFootprintGasScalar'];
+export const directReceiptFields=Object.freeze([...opFeeFields,'logsBloom']);
+
 // Jovian fees are receipt observations, cross-checked against the payer's
 // native balance delta and the signed preparation's separate reserves.
 function networkFees(p,r,target,execution,before,after,pancake){
-  const fields=['l1Fee','operatorFee','operatorFeeScalar','operatorFeeConstant',
-    'l1GasPrice','l1GasUsed','l1BlobBaseFee','l1BaseFeeScalar','l1BlobBaseFeeScalar','l1FeeScalar','daFootprintGasScalar'];
-  verify([...fields,'logsBloom'].every(k=>r[k]===target[k]));
+  verify(directReceiptFields.every(k=>r[k]===target[k]));
   let l1=0n,operator=0n;
   if(pancake){
-    verify(p.opFees===null && fields.every(k=>!Object.hasOwn(r,k)));
+    verify(p.opFees===null && opFeeFields.every(k=>!Object.hasOwn(r,k)));
   }else{
     if(r.l1Fee===undefined || (r.operatorFee===undefined &&
         (r.operatorFeeScalar===undefined || r.operatorFeeConstant===undefined))){

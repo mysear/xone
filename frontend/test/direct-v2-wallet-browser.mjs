@@ -8,6 +8,7 @@ import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {isDeepStrictEqual} from 'node:util';
 import {directV2Codes} from './direct-v2-codes.js';
+import {ledger} from './direct-v2-ledger.js';
 import {encodeTransactionTemplate, parseQuoteResponse, quoteRequest} from '../src/model.js';
 
 const require=createRequire(import.meta.url);
@@ -92,6 +93,14 @@ function providerFor(ready,chain){
     return '0x';
   }
   state.respond=async ({method,params})=>{
+    if(state.mined){
+      try{return await state.mined.provider.request({method,params});}
+      catch(error){
+        if(error.code===-32000) return null;
+        state.failed=true;
+        throw new Error('Unexpected wallet receipt request');
+      }
+    }
     try{return await respond(method,params);}
     catch{state.failed=true;throw new Error('Unexpected wallet request');}
   };
@@ -201,12 +210,13 @@ async function exercise(browser,name){
     await review();
     assert.equal(downloads,0);
     const [file]=await Promise.all([page.waitForEvent('download'),sign('valid')]);
-    let buffer,digest;
+    let buffer,digest,signed;
     try{
       const raw=await readFile(await file.path(),'utf8');
       const hash=ethers.utils.keccak256(raw);
       mock.hash=hash;
       const decoded=ethers.utils.parseTransaction(raw);
+      signed={...ready.transaction,hash,v:quantity(decoded.v),r:decoded.r,s:decoded.s,input:decoded.data};
       assert(decoded.from.toLowerCase()===fields.caller && decoded.hash===hash);
       assert(decoded.data===ready.transaction.data && decoded.to.toLowerCase()===ready.transaction.to);
       assert(file.suggestedFilename()==='xone-direct-v2-'+hash+'.txt');
@@ -244,9 +254,57 @@ async function exercise(browser,name){
     assert((await receipt.textContent()).includes('未查到该交易'));
     assert(mock.methods.slice(calls).includes('eth_getTransactionReceipt'));
     assert(!mock.methods.slice(calls).some(m=>['eth_accounts','eth_requestAccounts','eth_signTransaction'].includes(m)));
+    mock.mode='dual receipt';
+    const code={...directV2Codes(options.chains[0]),[fields.caller]:'0x'};
+    const make=()=>ledger(ethers.utils.id,{ready,fields,options},signed,code,{side:true});
+    mock.mined=make();
+    const peer=make(),url='https://direct-v2-witness.invalid/rpc';
+    const headers={'access-control-allow-origin':origin,'access-control-allow-methods':'POST',
+      'access-control-allow-headers':'content-type'};
+    await page.route(url,async route=>{
+      const req=route.request();
+      if(req.method()==='OPTIONS') return route.fulfill({status:204,headers});
+      try{
+        assert(req.method()==='POST' && !req.headers().referer && !req.headers().cookie && !req.headers().authorization);
+        const payload=req.postDataJSON();
+        assert(payload.jsonrpc==='2.0');
+        const json={jsonrpc:'2.0',id:payload.id};
+        try{json.result=await peer.provider.request(payload);}
+        catch(error){
+          if(error.code!==-32000) throw error;
+          json.error={code:-32000,message:'unknown block'};
+        }
+        return route.fulfill({headers,json});
+      }catch{
+        unexpected=true;
+        return route.abort();
+      }
+    });
+    await page.check('#directV2WitnessEnabled');
+    assert.equal(await receipt.textContent(),'');
+    await page.fill('#directV2WitnessUrl',url);
+    await page.fill('#directV2PreviousNumber',String(BigInt(peer.block.number)));
+    await page.fill('#directV2PreviousHash',word(102));
+    await page.click('#directV2ReceiptCheck');
+    await receipt.filter({hasText:'双节点 finalized 标签已覆盖交易区块'}).waitFor();
+    const summary=await receipt.textContent();
+    for(const expected of ['所填原区块哈希与规范链不符','未独立验证最终性','实付 '+ready.requiredInput+'（',
+      '实收 '+ready.grossBuyAmount+'（','网络费合计 '+peer.total+' wei',
+      ready.opFees?'L1 数据费 1001 wei':'BSC Pancake 手续费留在池内']) assert(summary.includes(expected));
+    for(const view of [mock.mined,peer]){
+      assert(view.methods.includes('eth_getBlockReceipts'));
+      assert(view.methods.filter(m=>m==='eth_getTransactionReceipt').length>=2);
+    }
+    peer.after.buy++;
+    peer.before.buy++;
+    mock.mode='witness disagreement';
+    await page.click('#directV2ReceiptCheck');
+    await receipt.filter({hasText:'双节点核账未通过'}).waitFor();
+    await page.uncheck('#directV2WitnessEnabled');
+    assert.equal(await receipt.textContent(),'');
     assert.equal(downloads,2);
     assert(!mock.failed && !unexpected);
-    console.log(name,'verified read-only review, signing, blocker, local export, digest and receipt lookup after reload');
+    console.log(name,'verified read-only review, signing, blocker, export, digest, reload, witness coverage, reorg and disagreement');
   }catch{
     // Never include a raw provider response, download contents or diagnostics.
     throw new Error(name+' wallet test failed at '+mock.mode+' after '+mock.signs+' signature requests; last method '+mock.methods.at(-1));

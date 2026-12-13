@@ -1056,9 +1056,9 @@ export async function directV2ReviewPackage(p,q,fields,chain,fees,hash){
   return directV2Archive(p,q,fields,chain,fees,hash,directV2PreparationMatches);
 }
 
-export async function reviewDirectV2WalletReceipt(provider,archive,hash,current){
+function reviewDirectV2Providers(providers,archive,hash,current,previous){
   return timedV3Review(current,async check=>{
-    const saved=structuredClone(archive);
+    const [saved,prior]=structuredClone([archive,previous]);
     const {preparation:p,quote:q,chain,fields}=saved;
     const expected=await directV2Archive(p,q,fields,chain,p.feeContext,hash,directV2ArchivedPreparationMatches);
     verify(encodeTransactionTemplate(expected)===encodeTransactionTemplate(saved));
@@ -1072,12 +1072,21 @@ export async function reviewDirectV2WalletReceipt(provider,archive,hash,current)
       executor:{...meta.executor,factory:meta.factory,factory_code_sha256:meta.factoryCodeSha256},
       transactionContext:{...p.feeContext,gas_price:p.feeContext.max_fee_per_gas}};
     const proof={genesis_hash:meta.genesisHash,base_fee_per_gas:p.fundingObservation.base_fee_per_gas};
-    const review=await inspectEvmReceipt(provider,template,q,hash,check,undefined,proof,async({tx,receipt,mined,rows,before,after})=>{
-      const {reviewDirectV2Block}=await import('./direct-v2-receipt.js');
-      return reviewDirectV2Block(p,q,hash,tx,receipt,mined,rows,before,after);
-    });
-    return review.result;
+    const {reviewDirectV2Block,directReceiptFields}=await import('./direct-v2-receipt.js?v=direct-v2-witness');
+    const inspect=(provider,observe)=>inspectEvmReceipt(provider,template,q,hash,check,observe,proof,({tx,receipt,mined,rows,before,after})=>
+      reviewDirectV2Block(p,q,hash,tx,receipt,mined,rows,before,after));
+    if(providers.length===1) return (await inspect(providers[0])).result;
+    return inspectEvmWitness(providers,template,q,hash,prior,check,inspect,directReceiptFields);
   });
+}
+
+export async function reviewDirectV2WalletReceipt(provider,archive,hash,current){
+  return reviewDirectV2Providers([provider],archive,hash,current,null);
+}
+
+export async function reviewDirectV2Witness(primary,witness,archive,hash,current,previous=null){
+  verify(primary!==witness && [primary,witness].every(p=>typeof p?.request==='function'));
+  return reviewDirectV2Providers([primary,witness],archive,hash,current,previous);
 }
 
 export async function router02ReviewPackage(p,q,fields,chain,fees,hash){
@@ -1129,9 +1138,12 @@ export async function reviewRouter02Witness(primary,witness,archive,hash,current
   return reviewRouter02Providers([primary,witness],archive,hash,current,previous);
 }
 
-function receiptIdentity(r){
+// Equal totals can hide changed OP fee inputs, including on the last receipt
+// read after sampling finalized tags. Keep missing fields distinct from null.
+function receiptIdentity(r,extraFields){
   return r && JSON.stringify([r.transactionHash,r.transactionIndex,r.blockHash,r.blockNumber,r.from,r.to,
     r.contractAddress,r.type,r.status,r.gasUsed,r.cumulativeGasUsed,r.effectiveGasPrice,
+    extraFields.filter(k=>Object.hasOwn(r,k)).map(k=>[k,r[k]]),
     r.logs.map(log=>[log.address,log.topics,log.data,log.logIndex,log.transactionHash,log.transactionIndex,
       log.blockHash,log.blockNumber,log.removed??false])]);
 }
@@ -1139,7 +1151,7 @@ function receiptIdentity(r){
 // A common finalized tag is only an observation by two providers. Pin the
 // sampled heights, including adjacent parent links, without claiming a full
 // ancestry proof across arbitrary distances or downloading the entire chain.
-async function inspectEvmWitness(providers,template,quote,hash,previous,check,inspect){
+async function inspectEvmWitness(providers,template,quote,hash,previous,check,inspect,extraFields=[]){
   const anchorHeight=BigInt(quote.snapshotRef.block.number_or_slot);
   if(previous!==null){
     verify(typeof previous.blockNumber==='string' && /^[1-9][0-9]{0,19}$/.test(previous.blockNumber) &&
@@ -1168,15 +1180,16 @@ async function inspectEvmWitness(providers,template,quote,hash,previous,check,in
   const [left,right]=await Promise.all(providers.map(p=>inspect(p,observe)));
   check();
   const {result,mined}=left;
-  const identity=receiptIdentity(left.receipt);
+  const identify=row=>receiptIdentity(row,extraFields);
+  const identity=identify(left.receipt);
   // Compare ordered hop amounts as well as totals. Equal deltas can mask
   // disagreement about both absolute balances or the surrounding transfers.
   verify(encodeTransactionTemplate(result)===encodeTransactionTemplate(right.result) &&
-    receiptIdentity(right.receipt)===identity);
+    identify(right.receipt)===identity);
   if(mined){
     verify(['before','after'].every(phase=>Object.keys(left[phase]).every(k=>left[phase][k]===right[phase][k])) &&
       left.rows.length===right.rows.length &&
-      left.rows.every((row,i)=>receiptIdentity(row)===receiptIdentity(right.rows[i])));
+      left.rows.every((row,i)=>identify(row)===identify(right.rows[i])));
   }else verify(left.nonce===right.nonce);
   const block=(provider,tag)=>request(provider,'eth_getBlockByNumber',[tag,false]);
   const canonical=async(provider,height)=>{
@@ -1217,7 +1230,7 @@ async function inspectEvmWitness(providers,template,quote,hash,previous,check,in
     }));
     check();
     const [id,receipt]=await Promise.all([request(p,'eth_chainId'),request(p,'eth_getTransactionReceipt',[hash])]);
-    verify(rpcInteger(id)===BigInt(template.transactionContext.chain_id) && receiptIdentity(receipt)===identity);
+    verify(rpcInteger(id)===BigInt(template.transactionContext.chain_id) && identify(receipt)===identity);
   }));
   if(previous){
     const unchanged=byHeight.get(oldHeight)===previous.blockHash;

@@ -2649,6 +2649,14 @@ BSC、Base 和 Optimism 的 DirectV2 仅签名流程可另存不含签名字节�
 
 本地 [前端测试](integration/artifacts/local/execution-round103.VQDSlZ/g103web.log) 180 项、[准备流程](integration/artifacts/local/execution-round103.VQDSlZ/g103browser.log) 4 项、[签名与重载核账](integration/artifacts/local/execution-round103.VQDSlZ/g103signBrowser.log) 3 项和 [Router02 回归](integration/artifacts/local/execution-round103.VQDSlZ/g103legacy/report.json) 28 项通过。独立复验三链核账通过。仅使用本地模拟钱包和单节点数据，未广播公链交易，未验证独立见证或最终性。已清理调试构建、参考程序编译缓存、临时连接信息及重复测试输出。
 
+### 真实兑换第一百零四轮（2026-12-14）
+
+DirectV2 在 BSC、Base 和 Optimism 上支持可选第二节点核账。两个节点各自重算成交或回滚，再比对余额、授权、整块回执和费用字段，末次重读目标回执。已收录交易按较低 finalized 高度显示覆盖范围。可用上次记录的高度和哈希复查旧块是否仍在规范链上。双节点核账失败时不自动退回单节点。
+
+[前端测试](integration/artifacts/local/execution-round104.oA5c6S/f104web.log) 180 项通过，涵盖等额但费用参数不同、相同增量但绝对余额不同、待定状态、重组和检查点滞后。[三链浏览器核账](integration/artifacts/local/execution-round104.oA5c6S/f104signBrowser.log)、[准备流程](integration/artifacts/local/execution-round104.oA5c6S/f104browser.log) 和 [Router02 回归](integration/artifacts/local/execution-round104.oA5c6S/f104legacy/report.json) 分别通过 3、4 和 28 项。使用本地模拟见证，未广播公链交易。节点运营方独立性、历史收录证明和共识最终性仍需现场验证。
+
+首批范围复核发现 Base Slipstream 的执行入口只接收与 Uniswap V3 组成的两腿拆单。下一步补齐独立单池执行、双向 ExactIn 和 ExactOut 的原合约回放及回滚验证，保留现有拆单约束。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

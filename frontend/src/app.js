@@ -1251,7 +1251,7 @@ $('directV2WalletCheck').addEventListener('click',async()=>{
       if(!current()) throw new Error();
     }
     await checkDirectV2(p,q);
-    const {verifyDirectV2Wallet}=await import('./evm-wallet.js?v=direct-v2-receipt');
+    const {verifyDirectV2Wallet}=await import('./evm-wallet.js?v=direct-v2-witness');
     if(!current()) throw new Error();
     const result=await verifyDirectV2Wallet(provider,p,q,preparedEvmFields(),chain(),evmFees(),current);
     await checkDirectV2(p,q);
@@ -1305,7 +1305,7 @@ $('directV2Sign').addEventListener('click',async()=>{
   $('directV2WalletStatus').textContent='正在复核交易并请求钱包仅签名…';
   try{
     await checkDirectV2(p,q);
-    const {signDirectV2Wallet,directV2ReviewPackage}=await import('./evm-wallet.js?v=direct-v2-receipt');
+    const {signDirectV2Wallet,directV2ReviewPackage}=await import('./evm-wallet.js?v=direct-v2-witness');
     if(!current()) throw new Error();
     const signed=await signDirectV2Wallet(provider,p,q,preparedEvmFields(),chain(),evmFees(),current);
     if(!current()) throw new Error();
@@ -1820,7 +1820,7 @@ function bindReceiptReview(prefix){
   function reset(message=''){
     const review=active;
     active=null;
-    if(!direct) $('router02WitnessOptions').hidden=!$('router02WitnessEnabled').checked;
+    $(prefix+'WitnessOptions').hidden=!$(prefix+'WitnessEnabled').checked;
     if(review){
       clearTimeout(review.timer);
       review.controller.abort();
@@ -1831,10 +1831,8 @@ function bindReceiptReview(prefix){
     button.disabled=false;
     status.textContent=message;
   }
-  const inputs=[prefix+'ExpectedHash',prefix+'ReceiptHash',prefix+'ReceiptFile'];
-  if(!direct) inputs.push('router02WitnessEnabled','router02WitnessUrl','router02PreviousNumber','router02PreviousHash');
-  for(const id of inputs){
-    $(id).addEventListener('input',()=>reset());
+  for(const field of ['ExpectedHash','ReceiptHash','ReceiptFile','WitnessEnabled','WitnessUrl','PreviousNumber','PreviousHash']){
+    $(prefix+field).addEventListener('input',()=>reset());
   }
   button.addEventListener('click',async()=>{
     reset();
@@ -1851,8 +1849,8 @@ function bindReceiptReview(prefix){
       return;
     }
     let options;
-    if(!direct && $('router02WitnessEnabled').checked){
-      try{options=witnessOptions('router02');}
+    if($(prefix+'WitnessEnabled').checked){
+      try{options=witnessOptions(prefix);}
       catch{
         status.textContent='核账未通过。请填写无凭据、查询参数和片段的公共 HTTPS RPC 地址。原区块高度和哈希需成对填写。';
         return;
@@ -1878,13 +1876,15 @@ function bindReceiptReview(prefix){
       if(await receiptDigest(bytes)!==expected || !current()) throw new Error();
       const pack=parseQuoteResponse(new TextDecoder('utf-8',{fatal:true}).decode(bytes));
       if(pack.transactionHash!==hash) throw new Error();
-      const {reviewRouter02WalletReceipt,reviewRouter02Witness,reviewDirectV2WalletReceipt}=await import('./evm-wallet.js?v=direct-v2-receipt');
+      const {reviewRouter02WalletReceipt,reviewRouter02Witness,reviewDirectV2WalletReceipt,reviewDirectV2Witness}=
+        await import('./evm-wallet.js?v=direct-v2-witness');
       if(!current()) throw new Error();
       matched=true;
       status.textContent=options?'正在向两个节点核账并检查 finalized 标签…':'正在向钱包节点查询回执与历史状态…';
       const inspect=direct?reviewDirectV2WalletReceipt:reviewRouter02WalletReceipt;
+      const witness=direct?reviewDirectV2Witness:reviewRouter02Witness;
       const r=options
-        ?await reviewRouter02Witness(provider,receiptWitness(options.url,review.controller.signal),pack,hash,current,options.previous)
+        ?await witness(provider,receiptWitness(options.url,review.controller.signal),pack,hash,current,options.previous)
         :await inspect(provider,pack,hash,current);
       if(!current()) throw new Error();
       const summary=pack.quote.chainKey+' · '+hash+' · '+r.status;
