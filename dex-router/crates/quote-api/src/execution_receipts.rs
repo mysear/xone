@@ -854,6 +854,59 @@ mod tests {
     }
 
     #[test]
+    fn base_pool_upgrade_preserves_same_block_balances_and_survives_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("base-pools");
+        let mut journal = Journal::open(&path, 1).unwrap();
+        let (binding, mut absent) = base_observation("pools");
+        let mut mined = absent.clone();
+        mined["status"] = "SUCCESS".into();
+        mined["blockNumber"] = "0x3".into();
+        mined["transactionIndex"] = "0x1".into();
+        mined["blockHash"] = format!("0x{}", "cc".repeat(32)).into();
+        mined["settlement"] = json!({"status":"SUCCESS","balances":{"payerNativeAfter":"44"}});
+        journal.base_record(&binding, &mined, true, 0).unwrap();
+        let mut audited = mined.clone();
+        audited["settlement"]["balances"]["poolAudit"] = json!({"before":"5","after":"6"});
+        let mut changed = audited.clone();
+        changed["settlement"]["balances"]["payerNativeAfter"] = "45".into();
+        for invalid in [&mined, &changed] {
+            assert!(journal
+                .base_record_with_pool_checks(&binding, invalid, true, true, 1)
+                .is_err());
+        }
+        assert!(journal.base_record(&binding, &audited, true, 1).is_err());
+        journal
+            .base_record_with_pool_checks(&binding, &audited, true, true, 1)
+            .unwrap();
+        let mut altered = audited.clone();
+        altered["settlement"]["balances"]["poolAudit"]["after"] = "7".into();
+        assert!(journal
+            .base_record_with_pool_checks(&binding, &altered, true, true, 2)
+            .is_err());
+        assert!(journal.base_record(&binding, &mined, true, 2).is_err());
+        absent["pending"] = Value::Null;
+        journal
+            .base_record_with_pool_checks(&binding, &absent, true, true, 2)
+            .unwrap();
+        drop(journal);
+
+        let mut journal = Journal::open(&path, 1).unwrap();
+        assert!(journal.base_record(&binding, &absent, true, 3).is_err());
+        let restored = journal
+            .base_record_with_pool_checks(&binding, &absent, true, true, 3)
+            .unwrap();
+        assert!(restored.check_pool_balances && restored.check_balances && restored.check_pending);
+        assert_eq!((restored.revision, restored.reorganizations), (3, 1));
+        let mut forged = restored;
+        forged.check_pool_balances = false;
+        forged.revision += 1;
+        journal.append(&forged).unwrap();
+        drop(journal);
+        assert!(Journal::open(&path, 1).is_err());
+    }
+
+    #[test]
     fn base_pending_terms_survive_eviction_and_restart() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("base-pending");

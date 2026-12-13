@@ -261,7 +261,11 @@ Base 的 `aerodrome-slipstream-context` 池可与表中的 Base 池组合。动�
 
 在查询中加入 `"checkBalances":true`，服务会用 `debug_traceCall` 按交易索引读取交易前和下一笔交易前的状态。若目标是块内最后一笔，则按区块哈希查询块尾状态。`settlement.balances` 给出付款人原生币余额、输入代币余额、收款人输出代币余额及付款人 nonce 的前后值。回滚时两种代币余额应不变，原生币仍扣费。此检查要求节点保留相应状态并支持按交易索引追踪。
 
-配置 `api.transaction_receipt_journal` 后，首次查询可同时传入 `"persist":true` 保存原始绑定与核账结果。服务重启后，向相同接口发送 `{"transactionHash":"0x…","bindingHash":"…","persist":true}` 即可恢复绑定并重新查询节点。请保存首次响应中的两个哈希。已启用的余额核对与待打包查询在恢复时继续执行。开启待打包查询后，Base 日志使用版本 10，仍可读取版本 2。日志保留首次待打包观测中四个签名字段的摘要，防止同一交易哈希在重启后出现矛盾的观测。原始签名交易不会写入 Base 记录。日志与 Solana 共用 16 MiB 容量和文件锁，启用 Base 记录前请确认所有读取此文件的服务版本支持该格式。
+如需逐池核账，指定 `"checkPoolBalances":true`。服务自动开启 `checkBalances`，在相同的交易前后状态读取两个池和执行器的两种代币余额，以及付款人授予执行器的卖出代币额度。结果见 `settlement.balances.poolAudit`。其中 `pools` 按池地址索引，卖出代币增加量和买入代币减少量必须分别等于该腿实际支出与到账量。`executor` 的两种余额均须保持不变。回滚时两池余额和授权也必须不变。
+
+`allowance.before` 和 `allowance.after` 记录授权额度。`behavior` 为 `DECREMENTED` 表示按实际支出扣减，为 `UNLIMITED_UNCHANGED` 表示成交前后均为 uint256 最大值，为 `REVERTED_UNCHANGED` 表示回滚后额度未变。这些读数来自节点，未提供账户存储证明。
+
+配置 `api.transaction_receipt_journal` 后，首次查询可同时传入 `"persist":true` 保存原始绑定与核账结果。服务重启后，向相同接口发送 `{"transactionHash":"0x…","bindingHash":"…","persist":true}` 即可恢复绑定并重新查询节点。请保存首次响应中的两个哈希。恢复和批量复查会沿用已开启的余额核对、逐池核账和待打包查询。Base 日志默认使用版本 2，开启待打包查询后使用版本 10。开启逐池核账后分别使用版本 12 和 13。旧记录可在复查时升级。日志保留首次待打包观测中四个签名字段的摘要，防止同一交易哈希在重启后出现矛盾的观测。原始签名交易不会写入 Base 记录。日志与 Solana 共用 16 MiB 容量和文件锁，启用 Base 记录前请确认所有读取此文件的服务版本支持该格式。
 
 `settlement.balances.nativeAccounts` 按地址列出付款人、区块受益人、基础费金库、L1 数据费金库及运营费金库的原生币余额。若付款人也收到费用，`payerCost` 会列出返还给付款人的费用及净扣款。`journal.revision` 跟踪记录变化，重复的相同观测不会追加记录。`journal.reorganizations` 统计已观测回执消失或直接换块的次数。节点暂时没有索引到交易也可能导致计数增加，不能据此确认链重组。旧服务无法读取含 Base 记录的混合日志。
 

@@ -15,6 +15,8 @@ use xone_simulation::{
     op_transaction::{authenticate_user, AuthenticatedUser},
 };
 
+mod pool_audit;
+
 const WETH: &str = "0x4200000000000000000000000000000000000006";
 const USDC: &str = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913";
 const SLIP: &str = "0xb2cc224c1c9fee385f8ad6a55b4d94e92359dc59";
@@ -157,7 +159,18 @@ fn indexed(log: &Value, emitter: &str, from: &str, to: &str) -> Result<()> {
     Ok(())
 }
 
-fn settlement(swap: &Swap, receipt: &Value, timestamp: u64) -> Result<(Value, Amount, Amount)> {
+#[derive(serde::Serialize)]
+struct Leg {
+    pool: &'static str,
+    spent: Amount,
+    received: Amount,
+}
+
+fn settlement(
+    swap: &Swap,
+    receipt: &Value,
+    timestamp: u64,
+) -> Result<(Value, Amount, Amount, Vec<Leg>)> {
     let logs = receipt["logs"].as_array().ok_or_else(bad)?;
     let mut spent = Amount::zero();
     let mut received = Amount::zero();
@@ -181,7 +194,7 @@ fn settlement(swap: &Swap, receipt: &Value, timestamp: u64) -> Result<(Value, Am
                 indexed(log, emitter, from, to)?;
                 Ok(&log["data"])
             };
-            for (pool, specified) in swap.pools.iter().zip(&swap.specified) {
+            for (&pool, specified) in swap.pools.iter().zip(&swap.specified) {
                 let out = next(transfer, swap.buy, pool, &swap.recipient)?;
                 let paid = next(transfer, swap.sell, &swap.caller, pool)?;
                 let data = next(trade, pool, &swap.executor, &swap.recipient)?;
@@ -196,7 +209,11 @@ fn settlement(swap: &Swap, receipt: &Value, timestamp: u64) -> Result<(Value, Am
                 }
                 spent = Amount::checked(&spent.0 + &input.0)?;
                 received = Amount::checked(&received.0 + &output.0)?;
-                legs.push(json!({"pool":pool,"spent":input,"received":output}));
+                legs.push(Leg {
+                    pool,
+                    spent: input,
+                    received: output,
+                });
             }
             if events.next().is_some() || spent > swap.cap || received < swap.minimum {
                 return Err(bad());
@@ -208,7 +225,7 @@ fn settlement(swap: &Swap, receipt: &Value, timestamp: u64) -> Result<(Value, Am
     let result = json!({"status":status,"spent":spent,"received":received,
         "unspentLimit":Amount(&swap.cap.0 - &spent.0),"recipient":swap.recipient,
         "sellToken":swap.sell,"buyToken":swap.buy,"legs":legs});
-    Ok((result, spent, received))
+    Ok((result, spent, received, legs))
 }
 
 fn check_fees(
@@ -309,6 +326,7 @@ pub(super) fn verify_da(
 pub(super) struct Settlement {
     pub(super) value: Value,
     swap: Swap,
+    legs: Vec<Leg>,
     spent: Amount,
     received: Amount,
     fees: cost::ChainCost,
@@ -323,6 +341,7 @@ impl Settlement {
         block: &Value,
         index: usize,
         count: usize,
+        check_pool_balances: bool,
     ) -> Result<()> {
         let hash = block["hash"].as_str().ok_or_else(bad)?;
         let next = self.nonce.checked_add(1).ok_or_else(bad)?;
@@ -401,6 +420,10 @@ impl Settlement {
             "recipientBuyBefore":buy_before, "recipientBuyAfter":buy_after,
             "nonceBefore":self.nonce, "nonceAfter":next,
         });
+        if check_pool_balances {
+            let audit = self.pool_audit(api, context, before, after).await?;
+            self.value["balances"]["poolAudit"] = audit;
+        }
         Ok(())
     }
 }
@@ -466,7 +489,7 @@ pub(super) fn reconcile(
     let (user, swap, payer) = signed_swap(&receipt["transactionHash"], wire, binding)?;
     let env = user.environment();
     let timestamp = quantity_u64(&block["timestamp"])?;
-    let (mut result, spent, received) = settlement(&swap, receipt, timestamp)?;
+    let (mut result, spent, received, legs) = settlement(&swap, receipt, timestamp)?;
     let gas_used = quantity_u64(&receipt["gasUsed"])?;
     check_intrinsic_gas(binding, gas_used)?;
     let tip = env.gas_priority_fee.ok_or_else(bad)?;
@@ -494,6 +517,7 @@ pub(super) fn reconcile(
     Ok(Settlement {
         value: result,
         swap,
+        legs,
         spent,
         received,
         fees,

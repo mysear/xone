@@ -18,7 +18,9 @@ pub(crate) struct BaseRecord {
     pub revision: u64,
     pub reorganizations: u64,
     pub check_balances: bool,
-    // Preserve the exact serialized form and entry hash of version 2.
+    // Preserve the exact serialized form and entry hash of versions 2 and 10.
+    #[serde(default, skip_serializing_if = "disabled")]
+    pub check_pool_balances: bool,
     #[serde(default, skip_serializing_if = "disabled")]
     pub check_pending: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -41,11 +43,12 @@ fn block_hash(value: &Value) -> Result<&str> {
 }
 
 impl BaseRecord {
-    fn schema(check_pending: bool) -> u32 {
-        if check_pending {
-            10
-        } else {
-            2
+    fn schema(check_pending: bool, check_pool_balances: bool) -> u32 {
+        match (check_pending, check_pool_balances) {
+            (false, false) => 2,
+            (true, false) => 10,
+            (false, true) => 12,
+            (true, true) => 13,
         }
     }
 
@@ -71,7 +74,8 @@ impl BaseRecord {
                 return Err(err(CORRUPT));
             }
         }
-        if self.schema_version != Self::schema(self.check_pending)
+        if self.schema_version != Self::schema(self.check_pending, self.check_pool_balances)
+            || (self.check_pool_balances && !self.check_balances)
             || obs.get("pending").is_some()
             || self
                 .pending_hash
@@ -109,6 +113,13 @@ impl BaseRecord {
                     && matches!(
                         (self.check_balances, obs["settlement"].get("balances")),
                         (true, Some(Value::Object(_))) | (false, None)
+                    )
+                    && matches!(
+                        (
+                            self.check_pool_balances,
+                            obs["settlement"]["balances"].get("poolAudit")
+                        ),
+                        (true, Some(Value::Object(_))) | (false, None)
                     ) =>
             {
                 block_hash(&obs["blockHash"])?;
@@ -137,6 +148,7 @@ impl BaseRecord {
         if self.binding != old.binding
             || before["genesisHash"] != after["genesisHash"]
             || (old.check_balances && !self.check_balances)
+            || (old.check_pool_balances && !self.check_pool_balances)
             || (old.check_pending && !self.check_pending)
             || (before.get("witness").is_some() && after.get("witness").is_none())
             || (before["witness"]["finalizedTagCoversReceipt"] == true
@@ -161,6 +173,13 @@ impl BaseRecord {
                 if let Some(settlement) = comparable["settlement"].as_object_mut() {
                     settlement.remove("balances");
                 }
+            } else if !old.check_pool_balances && self.check_pool_balances {
+                if let Some(balances) = comparable["settlement"]
+                    .get_mut("balances")
+                    .and_then(Value::as_object_mut)
+                {
+                    balances.remove("poolAudit");
+                }
             }
             if before != &comparable {
                 return Err(err(CONFLICT));
@@ -168,6 +187,7 @@ impl BaseRecord {
         }
         if before == after
             && old.check_balances == self.check_balances
+            && old.check_pool_balances == self.check_pool_balances
             && old.check_pending == self.check_pending
         {
             return Ok((old.revision, old.reorganizations));
@@ -212,11 +232,29 @@ impl Journal {
             .cloned())
     }
 
+    #[cfg(test)]
     pub(crate) fn base_record(
         &mut self,
         binding: &Value,
         observation: &Value,
         check_balances: bool,
+        expected_revision: u64,
+    ) -> Result<BaseRecord> {
+        self.base_record_with_pool_checks(
+            binding,
+            observation,
+            check_balances,
+            false,
+            expected_revision,
+        )
+    }
+
+    pub(crate) fn base_record_with_pool_checks(
+        &mut self,
+        binding: &Value,
+        observation: &Value,
+        check_balances: bool,
+        check_pool_balances: bool,
         expected_revision: u64,
     ) -> Result<BaseRecord> {
         let mut observation = observation.clone();
@@ -231,10 +269,11 @@ impl Journal {
             _ => return Err(err(CORRUPT)),
         };
         let mut record = BaseRecord {
-            schema_version: BaseRecord::schema(check_pending),
+            schema_version: BaseRecord::schema(check_pending, check_pool_balances),
             revision: 0,
             reorganizations: 0,
             check_balances,
+            check_pool_balances,
             check_pending,
             pending_hash,
             binding: binding.clone(),

@@ -102,12 +102,15 @@ async function run({signedTransaction, transactionHash, binding, budget}) {
         nonce:decimal(await rpc('eth_getTransactionCount', owner, 'latest')),
         native:decimal(await rpc('eth_getBalance', owner, 'latest')),
         payerSell:await balance(sell, owner), recipientBuy:await balance(buy, recipient),
+        executor:{sell:await balance(sell, target), buy:await balance(buy, target)},
         allowance:await read(sell, allowance), pools:{},
       };
       for (const p of pools) point.pools[p] = {sell:await balance(sell, p), buy:await balance(buy, p)};
       return point;
     }
     for (const p of pools) for (const t of job.tokens) await set(t, slot(p, 0), reserve);
+    await set(sell, slot(target, 0), 31n);
+    await set(buy, slot(target, 0), 37n);
     await set(sell, slot(owner, 0), BigInt(budget));
     await rpc('evm_setAccountNonce', owner, '0x9');
     await rpc('evm_setAccountBalance', owner, ethers.utils.hexValue(native));
@@ -145,6 +148,8 @@ async function run({signedTransaction, transactionHash, binding, budget}) {
       assert.equal(before.allowance, String(approval));
       assert.equal(before.payerSell, budget);
       assert.equal(before.recipientBuy, '0');
+      assert.deepEqual(before.executor, {sell:'31', buy:'37'});
+      assert.deepEqual(after.executor, before.executor);
       const price = BigInt(block.baseFeePerGas) + 5n;
       assert.equal(BigInt(receipt.effectiveGasPrice), price > 7n ? 7n : price);
       const fee = BigInt(receipt.gasUsed) * BigInt(receipt.effectiveGasPrice);

@@ -706,31 +706,38 @@ async fn balance(
     point: BalancePoint<'_>,
 ) -> Result<Amount> {
     let chain = &context.chain_key;
-    let native = token == ZERO_ADDRESS;
-    let method = if native { "eth_getBalance" } else { "eth_call" };
-    let call = if native {
-        json!(owner)
-    } else {
-        balance_call(context, token, owner)
-    };
+    if token != ZERO_ADDRESS {
+        return token_read(api, chain, balance_call(context, token, owner), point).await;
+    }
+    match point {
+        BalancePoint::Block(block, overrides) => {
+            if let Some(amount) = overrides.and_then(|values| values.get(owner)) {
+                return quantity(&amount["balance"]);
+            }
+            let at = json!({"blockHash":block,"requireCanonical":true});
+            quantity(&rpc(api, chain, "eth_getBalance", json!([owner, at])).await?)
+        }
+        BalancePoint::Transaction(block, index) => {
+            let account = trace_account(api, chain, owner, block, index).await?;
+            quantity(&account["balance"])
+        }
+    }
+}
+
+async fn token_read(
+    api: &Api,
+    chain: &str,
+    call: Value,
+    point: BalancePoint<'_>,
+) -> Result<Amount> {
     let value = match point {
         BalancePoint::Block(block, overrides) => {
             let at = json!({"blockHash":block,"requireCanonical":true});
-            if native {
-                if let Some(amount) = overrides.and_then(|values| values.get(owner)) {
-                    return quantity(&amount["balance"]);
-                }
-                return quantity(&rpc(api, chain, method, json!([call, at])).await?);
-            }
             let params = match overrides {
                 Some(overrides) => json!([call, at, overrides]),
                 None => json!([call, at]),
             };
-            rpc(api, chain, method, params).await?
-        }
-        BalancePoint::Transaction(block, index) if native => {
-            let account = trace_account(api, chain, owner, block, index).await?;
-            return quantity(&account["balance"]);
+            rpc(api, chain, "eth_call", params).await?
         }
         BalancePoint::Transaction(block, index) => {
             let trace = rpc(api, chain, "debug_traceCall", json!([

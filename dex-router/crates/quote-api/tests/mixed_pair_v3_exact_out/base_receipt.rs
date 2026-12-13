@@ -67,6 +67,10 @@ enum Case {
     WrongVault,
     WrongMiner,
     DifferentBalance,
+    WrongPoolBalance,
+    WrongExecutor,
+    DifferentExecutor,
+    WrongAllowance,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -353,7 +357,9 @@ fn mined(
     (block, receipts, raw, l1)
 }
 
-fn balances(q: &Value, l1: u64, case: Case) -> Value {
+// Project a Jovian block with controlled funding and vaults. Shanghai pays
+// only the execution fee, so its native balances cannot stand in for these.
+fn balances(q: &Value, l1: u64, gas: u64, case: Case) -> Value {
     let delta = |name: &str| -> u128 {
         if case == Case::Reverted {
             0
@@ -364,7 +370,7 @@ fn balances(q: &Value, l1: u64, case: Case) -> Value {
     let native = 1_000_000_000u64;
     // The transaction tips the beneficiary (7 - 3) wei per gas.
     let credit = if case == Case::PayerIsMiner {
-        4 * 300_000
+        4 * gas
     } else {
         0
     };
@@ -372,21 +378,23 @@ fn balances(q: &Value, l1: u64, case: Case) -> Value {
     // Both before and after differ. The local delta still agrees, so only
     // comparing the complete observations can reject the discrepancy.
     let buy = 41u128 + u128::from(case == Case::DifferentBalance);
-    let native_after = native + credit - l1 - 32_100_017 - u64::from(case == Case::WrongNative);
+    let operator = 100 * gas + 17;
+    let gross = l1 + 7 * gas + operator;
+    let native_after = native + credit - gross - u64::from(case == Case::WrongNative);
     let account =
         |before: u64, after: u64| json!({"before":before.to_string(),"after":after.to_string()});
     let mut accounts = json!({
-        "0x4200000000000000000000000000000000000019":account(11,11+3*300_000),
+        "0x4200000000000000000000000000000000000019":account(11,11+3*gas),
         "0x420000000000000000000000000000000000001a":account(12,12+l1+u64::from(case==Case::WrongVault)),
-        "0x420000000000000000000000000000000000001b":account(13,13+30_000_017)
+        "0x420000000000000000000000000000000000001b":account(13,13+operator)
     });
     accounts[q["executionBinding"]["caller"].as_str().unwrap()] = account(native, native_after);
     if !matches!(case, Case::PayerIsMiner | Case::MissingMinerCredit) {
-        accounts[address(4)] = account(14, 14 + 4 * 300_000 + u64::from(case == Case::WrongMiner));
+        accounts[address(4)] = account(14, 14 + 4 * gas + u64::from(case == Case::WrongMiner));
     }
     json!({
         "nativeAccounts":accounts,
-        "payerCost":{"gross_charge":(l1+32_100_017).to_string(),
+        "payerCost":{"gross_charge":gross.to_string(),
             "fee_credits_returned_to_payer":credit.to_string(),
             "net_native_debit":(native-native_after).to_string()},
         "payerNativeBefore":native.to_string(),
@@ -399,7 +407,14 @@ fn balances(q: &Value, l1: u64, case: Case) -> Value {
     })
 }
 
-fn balance_rpc(method: &str, params: &Value, block: &Value, ctx: &Value, amounts: &Value) -> Value {
+fn balance_rpc(
+    method: &str,
+    params: &Value,
+    block: &Value,
+    ctx: &Value,
+    target: &Value,
+    amounts: &Value,
+) -> Value {
     assert_eq!(
         params[1],
         json!({"blockHash":block["hash"],"requireCanonical":true})
@@ -413,10 +428,6 @@ fn balance_rpc(method: &str, params: &Value, block: &Value, ctx: &Value, amounts
             assert_eq!(params[2]["txIndex"], "0x2");
         }
     }
-    let amount = |name: &str| -> u128 {
-        let k = format!("{name}{}", if before { "Before" } else { "After" });
-        amounts[k].as_str().unwrap().parse().unwrap()
-    };
     let caller = ctx["caller"].as_str().unwrap();
     let native_balance = |owner: &str| {
         let recorded = &amounts["nativeAccounts"][owner][if before { "before" } else { "after" }];
@@ -438,16 +449,7 @@ fn balance_rpc(method: &str, params: &Value, block: &Value, ctx: &Value, amounts
         assert_eq!(params[0], caller);
         return json!(format!("0x{:x}", amounts["nonceAfter"].as_u64().unwrap()));
     }
-    let call = &params[0];
-    let (owner, value) = if call["to"] == ctx["sellToken"] {
-        (caller, amount("callerSell"))
-    } else {
-        assert_eq!(call["to"], ctx["buyToken"]);
-        (ctx["recipient"].as_str().unwrap(), amount("recipientBuy"))
-    };
-    assert_eq!(call["from"], caller);
-    assert_eq!(call["data"], format!("0x70a08231{:0>64}", &owner[2..]));
-    let output = format!("0x{value:064x}");
+    let output = pool_audit::token_call(&params[0], ctx, target, amounts, before);
     if traced {
         assert_eq!(params[2]["tracer"], "callTracer");
         json!({"output":output})
@@ -458,6 +460,8 @@ fn balance_rpc(method: &str, params: &Value, block: &Value, ctx: &Value, amounts
 
 #[path = "base_pending.rs"]
 mod pending;
+#[path = "base_pool_audit.rs"]
+mod pool_audit;
 #[path = "base_witness.rs"]
 mod witness;
 use witness::Head;
@@ -483,7 +487,7 @@ struct Mock<'a> {
     build: &'a Value,
     wire: &'a [u8],
     genesis: &'a str,
-    vm_receipt: Option<&'a Value>,
+    vm_row: Option<&'a Value>,
 }
 
 impl Mock<'_> {
@@ -509,14 +513,15 @@ impl Mock<'_> {
             self.wire,
             case,
             tail.as_deref(),
-            self.vm_receipt,
+            self.vm_row.map(|row| &row["receipt"]),
         );
-        let amounts = if self.vm_receipt.is_some() {
-            assert!(!allow_balances);
-            Value::Null
+        let gas = u64::from_str_radix(&receipts[1]["gasUsed"].as_str().unwrap()[2..], 16).unwrap();
+        let mut amounts = balances(self.q, l1, gas, case);
+        if let Some(row) = self.vm_row {
+            pool_audit::measured(&mut amounts, row);
         } else {
-            balances(self.q, l1, case)
-        };
+            amounts["poolAudit"] = pool_audit::synthetic(self.q, case);
+        }
         let expected_block = block["hash"].clone();
         let pending_tx = pending::transaction(self, case);
         let expected_balances = amounts.clone();
@@ -610,11 +615,17 @@ impl Mock<'_> {
                     | "eth_getTransactionCount"
                     | "debug_traceCall") => {
                         assert!(allow_balances);
-                        balance_rpc(method, params, &block, &ctx, &amounts)
+                        balance_rpc(method, params, &block, &ctx, &target, &amounts)
                     }
                     other => panic!("unexpected RPC {other}"),
                 };
-                Json(json!({"jsonrpc":"2.0","id":request["id"],"result":result})).into_response()
+                // Each RPC uses a fresh client. Close from the mock side so
+                // parallel runs need fewer client ports held in TIME_WAIT.
+                (
+                    [(axum::http::header::CONNECTION, "close")],
+                    Json(json!({"jsonrpc":"2.0","id":request["id"],"result":result})),
+                )
+                    .into_response()
             }),
         );
         let server = tokio::spawn(async move { axum::serve(listener, stub).await.unwrap() });
@@ -670,10 +681,10 @@ async fn verify_execution(
     ] {
         let row = &rows[label];
         let node = Mock {
-            vm_receipt: Some(&row["receipt"]),
+            vm_row: Some(row),
             ..*mock
         }
-        .start(case, Head::Off, false, None)
+        .start(case, Head::Off, true, None)
         .await;
         let path = dir.path().join(label);
         std::fs::copy(signed_journal, &path).unwrap();
@@ -683,12 +694,19 @@ async fn verify_execution(
         let chain = &mut Arc::make_mut(&mut fresh.config).config.chains[0];
         chain.rpc_urls = vec![node.url.clone()];
         chain.genesis_hash = mock.genesis.into();
-        let body = json!({"persist":true,"bindingHash":mock.build["bindingHash"],
+        let body = json!({"persist":true,"checkPoolBalances":true,"bindingHash":mock.build["bindingHash"],
             "transactionHash":row["receipt"]["transactionHash"]});
         let (status, result) = post_receipt(&fresh, &body, case).await;
         assert_eq!(status, 200, "{label} {}", result["error"]);
         assert_eq!(result["blockHash"], node.expected_block);
-        assert!(result["settlement"]["balances"].is_null());
+        assert_eq!(result["journal"]["checkPoolBalances"], true);
+        assert_eq!(result["journal"]["checkBalances"], true);
+        for (name, amount) in node.expected_balances.as_object().unwrap() {
+            assert_eq!(
+                result["settlement"]["balances"][name], *amount,
+                "{label} {name}"
+            );
+        }
         assert!(!result.to_string().contains(&hex::encode(mock.wire)));
         assert!(!std::fs::read_to_string(path)
             .unwrap()
@@ -754,6 +772,9 @@ pub(super) async fn verify(
         (WrongVault, Resume, 1, 0),
         (WrongSell, Resume, 1, 0),
         (WrongBuy, Resume, 1, 0),
+        (WrongPoolBalance, Resume, 1, 0),
+        (WrongExecutor, Resume, 1, 0),
+        (WrongAllowance, Resume, 1, 0),
         (WrongNonce, Resume, 1, 0),
         (WrongGenesis, Resume, 1, 0),
         (Reorg, Resume, 1, 0),
@@ -792,8 +813,10 @@ pub(super) async fn verify(
                 body.as_object_mut().unwrap().remove("binding");
             }
             // Omitted on retry to ensure persisted checks cannot be weakened.
-            if mode == Start || case == Interior {
-                body["checkBalances"] = json!(true);
+            if mode == Start {
+                body["checkPoolBalances"] = json!(true);
+            } else if case == Interior {
+                body["checkPoolBalances"] = json!(false);
             }
         }
         let mut fresh = Api::new(config).unwrap();
@@ -808,7 +831,7 @@ pub(super) async fn verify(
             build,
             wire: &wire,
             genesis: &genesis,
-            vm_receipt: None,
+            vm_row: None,
         }
         .start(case, Head::Off, mode != Journal::Off, tail)
         .await;
@@ -838,7 +861,12 @@ pub(super) async fn verify(
             assert_eq!(saved.lines().count(), revision, "{case:?}");
         }
         if expected != 200 {
-            assert_eq!(value["error"], error, "{case:?}");
+            assert_eq!(
+                value["error"],
+                error,
+                "{case:?}, received RPC methods: {:?}",
+                node.calls.lock().unwrap()
+            );
             assert!(value["settlement"].is_null());
             continue;
         }
@@ -862,6 +890,7 @@ pub(super) async fn verify(
             assert_eq!(metadata["reorganizations"], reorganizations);
             assert_eq!(metadata["recovered"], mode == Resume);
             assert_eq!(metadata["checkBalances"], true);
+            assert_eq!(metadata["checkPoolBalances"], true);
             if case != Absent {
                 for (name, amount) in expected_balances.as_object().unwrap() {
                     assert_eq!(settlement["balances"][name], *amount, "{case:?} {name}");
@@ -903,7 +932,7 @@ pub(super) async fn verify(
         build,
         wire: &original,
         genesis: &genesis,
-        vm_receipt: None,
+        vm_row: None,
     };
     if let Some(rows) = execution {
         verify_execution(api, &mock, signed_journal, rows).await;

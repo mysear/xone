@@ -166,6 +166,8 @@ pub(super) async fn verify(api: &Api, mock: Mock<'_>) {
         (Resume, Success, WrongFee, At, At, MISMATCH, 2),
         (Resume, Success, WrongVault, At, At, MISMATCH, 2),
         (Resume, Success, DifferentBalance, At, At, DISAGREE, 2),
+        (Resume, Success, DifferentExecutor, At, At, DISAGREE, 2),
+        (Resume, Success, WrongAllowance, At, At, MISMATCH, 2),
         (Resume, Success, Reverted, Behind, Behind, DISAGREE, 2),
         (Resume, Success, Success, At, Invalid, DISAGREE, 2),
         (Resume, Success, Success, At, Fork, DISAGREE, 2),
@@ -226,6 +228,9 @@ pub(super) async fn verify(api: &Api, mock: Mock<'_>) {
         }
         if matches!(mode, OneShot | Upgrade) {
             body["checkWitness"] = json!(true);
+        }
+        if matches!(mode, Upgrade) {
+            body["checkPoolBalances"] = json!(true);
         }
         let previous = std::fs::read(&path).unwrap_or_default();
         let (status, result) = post_receipt(&fresh, &body, a).await;
@@ -296,12 +301,22 @@ pub(super) async fn verify(api: &Api, mock: Mock<'_>) {
             }
         );
         if a != Absent {
-            assert!(result["settlement"]["balances"].is_object());
+            let balances = &result["settlement"]["balances"];
+            assert!(balances.is_object());
+            if persistent {
+                assert_eq!(
+                    balances["poolAudit"],
+                    primary.expected_balances["poolAudit"]
+                );
+            } else {
+                assert!(balances.get("poolAudit").is_none());
+            }
         }
         if persistent {
             assert!(!log.contains("witnessCheckpoint"));
             assert_eq!(result["journal"]["checkWitness"], true);
             assert_eq!(result["journal"]["checkBalances"], true);
+            assert_eq!(result["journal"]["checkPoolBalances"], true);
             assert_eq!(result["journal"]["revision"], revision);
         }
     }

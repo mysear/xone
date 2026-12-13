@@ -36,6 +36,8 @@ struct ReceiptRequest {
     #[serde(default)]
     check_balances: bool,
     #[serde(default)]
+    check_pool_balances: bool,
+    #[serde(default)]
     check_witness: bool,
     #[serde(default)]
     check_pending: bool,
@@ -158,10 +160,12 @@ async fn observe(api: &Api, request: ReceiptRequest, deadline: Instant) -> Resul
         mut binding,
         binding_hash,
         mut check_balances,
+        mut check_pool_balances,
         mut check_witness,
         mut check_pending,
         persist,
     } = request;
+    check_balances |= check_pool_balances || check_witness;
     let registered = super::signed_binding(
         api,
         BASE,
@@ -175,6 +179,7 @@ async fn observe(api: &Api, request: ReceiptRequest, deadline: Instant) -> Resul
             &transaction_hash,
             &mut binding,
             check_balances,
+            check_pool_balances,
             check_witness,
             check_pending,
         )
@@ -209,6 +214,7 @@ async fn observe(api: &Api, request: ReceiptRequest, deadline: Instant) -> Resul
             binding = record.binding;
         }
         check_balances |= record.check_balances;
+        check_pool_balances |= record.check_pool_balances;
         check_pending |= record.check_pending;
         record.revision
     } else if let Some(build) = registered {
@@ -221,12 +227,12 @@ async fn observe(api: &Api, request: ReceiptRequest, deadline: Instant) -> Resul
     };
     // Never answer from disk. A previously observed transaction can disappear
     // or be included in a different block, even after a successful execution.
-    check_balances |= check_witness;
     let mut result = query(
         api,
         &transaction_hash,
         &mut binding,
         check_balances,
+        check_pool_balances,
         check_witness,
         check_pending,
     )
@@ -242,7 +248,13 @@ async fn observe(api: &Api, request: ReceiptRequest, deadline: Instant) -> Resul
     if Instant::now() >= deadline {
         return Err(err("SIMULATION_TIMEOUT"));
     }
-    let saved = journal.base_record(&binding, &result, check_balances, revision)?;
+    let saved = journal.base_record_with_pool_checks(
+        &binding,
+        &result,
+        check_balances,
+        check_pool_balances,
+        revision,
+    )?;
     super::annotate_build(&mut result, journal.signed_build(BASE, &transaction_hash)?);
     if let Some(point) = checkpoint {
         result["witnessCheckpoint"] = point;
@@ -250,6 +262,9 @@ async fn observe(api: &Api, request: ReceiptRequest, deadline: Instant) -> Resul
     result["journal"] = json!({"revision":saved.revision, "reorganizations":saved.reorganizations,
         "checkBalances":saved.check_balances, "checkWitness":check_witness,
         "checkPending":saved.check_pending, "recovered":recovered});
+    if saved.check_pool_balances {
+        result["journal"]["checkPoolBalances"] = json!(true);
+    }
     Ok(result)
 }
 
@@ -267,6 +282,7 @@ async fn query(
     transaction_hash: &str,
     binding: &mut Value,
     check_balances: bool,
+    check_pool_balances: bool,
     check_witness: bool,
     check_pending: bool,
 ) -> Result<Value> {
@@ -303,6 +319,7 @@ async fn query(
             binding,
             executor,
             check_balances,
+            check_pool_balances,
             check_pending,
         )
         .await?;
@@ -338,6 +355,7 @@ async fn query(
             binding,
             executor,
             true,
+            check_pool_balances,
             check_pending
         ),
         query_node(
@@ -346,6 +364,7 @@ async fn query(
             binding,
             executor,
             true,
+            check_pool_balances,
             check_pending
         ),
     )?;
@@ -429,6 +448,7 @@ async fn query_node(
     binding: &Value,
     executor: &xone_config::BaseV3SplitExecutor,
     check_balances: bool,
+    check_pool_balances: bool,
     check_pending: bool,
 ) -> Result<(Value, Option<Checkpoint>)> {
     let chain = base_chain(api)?;
@@ -514,7 +534,7 @@ async fn query_node(
         base_settlement::reconcile(&block, committed, &parameters, &wires[index], binding)?;
     if check_balances {
         settlement
-            .check_balances(api, &block, index, hashes.len())
+            .check_balances(api, &block, index, hashes.len(), check_pool_balances)
             .await?;
     }
     let latest = rpc(api, BASE, "eth_getBlockByNumber", at).await?;
