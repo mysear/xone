@@ -7,14 +7,43 @@ use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use xone_simulation::lfj_settlement::{reconcile_block, Order};
 
+#[path = "lfj_branch.rs"]
+mod branch;
 #[path = "lfj_journal.rs"]
 mod journal;
+
+const INITIAL_SQRT: u128 = 79248125116756817058366033865;
 
 fn amount(v: &Value) -> BigUint {
     v.as_str().unwrap().parse().unwrap()
 }
 
-pub(super) fn check(cases: &[Case], fees: &LfjFees, blocks: &[Value], mixed: bool) {
+fn identify(block: &Value, hashes: &[String]) -> Vec<usize> {
+    block["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            hashes
+                .iter()
+                .position(|h| h == row["receipt"]["transactionHash"].as_str().unwrap())
+                .unwrap()
+        })
+        .collect()
+}
+
+fn orders_for<'a>(ids: &[usize], cases: &'a [Case], fees: &'a LfjFees) -> Vec<Order<'a>> {
+    ids.iter()
+        .map(|&i| Order {
+            binding: &cases[i].latest["binding"],
+            fees,
+            signed: &cases[i].signed_transaction,
+        })
+        .collect()
+}
+
+pub(super) fn check(cases: &[Case], fees: &LfjFees, replay: &Value, mixed: bool) {
+    let blocks = replay["blocks"].as_array().unwrap();
     assert_eq!(blocks.len(), 2);
     assert_ne!(blocks[0]["block"]["hash"], blocks[1]["block"]["hash"]);
     let hashes: Vec<_> = cases
@@ -40,25 +69,10 @@ pub(super) fn check(cases: &[Case], fees: &LfjFees, blocks: &[Value], mixed: boo
     };
     for (n, block) in blocks.iter().enumerate() {
         let rows = block["rows"].as_array().unwrap();
-        let ids: Vec<_> = rows
-            .iter()
-            .map(|row| {
-                hashes
-                    .iter()
-                    .position(|h| h == row["receipt"]["transactionHash"].as_str().unwrap())
-                    .unwrap()
-            })
-            .collect();
+        let ids = identify(block, &hashes);
         assert_eq!(ids.len(), cases.len());
         assert_eq!(ids.iter().collect::<BTreeSet<_>>().len(), cases.len());
-        let mut orders: Vec<_> = ids
-            .iter()
-            .map(|&i| Order {
-                binding: &cases[i].latest["binding"],
-                fees,
-                signed: &cases[i].signed_transaction,
-            })
-            .collect();
+        let mut orders = orders_for(&ids, cases, fees);
         let reports =
             reconcile_block(&orders, block).unwrap_or_else(|e| panic!("LFJ block {n}: {}", e.0));
         assert_eq!(reports.len(), cases.len());
@@ -67,7 +81,7 @@ pub(super) fn check(cases: &[Case], fees: &LfjFees, blocks: &[Value], mixed: boo
         let mut mid_in = [0u128; 2];
         let mut mid_out = [0u128; 2];
         // The archived USDT/USDC pool starts inside a single liquidity range.
-        let mut sqrt = BigUint::from(79248125116756817058366033865u128);
+        let mut sqrt = BigUint::from(INITIAL_SQRT);
         let mut count = [0; 2];
         let mut gas = 0;
         for (i, &id) in ids.iter().enumerate() {
@@ -192,6 +206,9 @@ pub(super) fn check(cases: &[Case], fees: &LfjFees, blocks: &[Value], mixed: boo
         assert!(successes.contains(&4) && successes.contains(&5));
     }
     journal::check(blocks, &batches);
+    if mixed {
+        branch::check(cases, fees, &hashes, replay["chains"].as_array().unwrap());
+    }
 }
 
 // Recalculate ExactIn at the price left by the preceding V3 Swap, independently

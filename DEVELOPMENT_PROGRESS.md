@@ -2086,6 +2086,16 @@ Avalanche 双跳路线已接入[共享池整块核账](dex-router/crates/simulat
 
 沿用受控代币和归档池，日志按高度独立核账，未证明跨高度父子关系、主网收录或终局。未向外部节点提交交易，生产准入关闭。
 
+### 真实兑换第二十轮（2026-12-13）
+
+Avalanche LFJ 本地回放增加[连续分支日志](dex-router/crates/quote-api/src/execution_receipts/lfj/branch.rs)。通过 `record_branch` 在同一修订号下追加或替换连续交易块，核对父哈希、高度、交易唯一性和共享账户首尾余额。父块替换时同时撤销旧后代，重启后恢复当前分支。单高度接口保留。连续分支使用独立日志，单批含校验字段最多 64 KiB，文件上限 16 MiB。
+
+[两个分支的连续区块专项](integration/artifacts/local/execution-round20.HT49Zr/fresh228.log)使用同一父块和五笔临时签名交易。每条分支第一块两笔 ExactOut 成功，第二块两笔 ExactIn 成功、一笔回滚。第二块的两笔到账为 100,045,262 和 1,000,232 个 USDT 最小单位，独立验收按上一块的最终池价复算一致。五次日志修订、两次替换、旧子块移除、重启和截断恢复通过。错误父哈希、断高、成环、重复交易、余额断裂和末笔回执损坏均被拒绝。[旧版模板](integration/artifacts/local/execution-round20.HT49Zr/old228.log)、[LFJ 单池](integration/artifacts/local/execution-round20.HT49Zr/single228.log)和 [Base 双池](integration/artifacts/local/execution-round20.HT49Zr/base228.log)复验通过。
+
+[统一回归](integration/artifacts/local/execution-round20.HT49Zr/regress228.log)通过 310 项，失败 0 项，默认忽略 36 项，本轮相关专项已另跑。
+
+以上仅覆盖受控本地交易块，不证明主网收录或终局。后续推进 Avalanche 外部交易回执与独立核账。未广播，生产准入关闭。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

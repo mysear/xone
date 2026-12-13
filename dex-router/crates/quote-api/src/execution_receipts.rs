@@ -89,6 +89,7 @@ enum StoredReceipt {
     Solana(Box<Receipt>),
     Base(BaseRecord),
     Lfj(lfj::Record),
+    LfjBranch(lfj::Branch),
 }
 pub struct Journal {
     file: File,
@@ -96,6 +97,7 @@ pub struct Journal {
     base_records: BTreeMap<(String, String), BaseRecord>,
     lfj_records: BTreeMap<u64, lfj::Record>,
     lfj_blocks: BTreeMap<String, String>,
+    lfj_chain: lfj::Chain,
     sequence: u64,
     last_hash: String,
     max_pending: usize,
@@ -104,7 +106,7 @@ pub struct Journal {
 }
 impl Journal {
     fn record_count(&self) -> usize {
-        self.records.len() + self.base_records.len() + self.lfj_records.len()
+        self.records.len() + self.base_records.len() + self.lfj_records.len() + self.lfj_chain.len()
     }
     pub fn open(path: &Path, max_pending: usize) -> Result<Self> {
         if !(1..=256).contains(&max_pending) {
@@ -169,6 +171,7 @@ impl Journal {
             base_records: BTreeMap::new(),
             lfj_records: BTreeMap::new(),
             lfj_blocks: BTreeMap::new(),
+            lfj_chain: lfj::Chain::default(),
             sequence: 0,
             last_hash: "0".repeat(64),
             max_pending,
@@ -205,6 +208,7 @@ impl Journal {
                 }
                 StoredReceipt::Base(r) => journal.restore_base(r)?,
                 StoredReceipt::Lfj(r) => journal.restore_lfj(r)?,
+                StoredReceipt::LfjBranch(r) => journal.restore_lfj_branch(r)?,
             }
             if journal.record_count() > MAX_RECORDS {
                 return Err(err("RECEIPT_JOURNAL_LIMIT"));

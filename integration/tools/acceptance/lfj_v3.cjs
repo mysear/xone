@@ -232,47 +232,60 @@ async function replaySigned(orders, compiled, last, vm) {
         return {gross, mid, dy};
     }
 
-    async function mine(indices, short) {
-        const checkpoint = await rpc('evm_snapshot');
+    function initialState() {
+        return {received: {[btc]: 0n, [usdt]: 0n}, lbBtc: BigInt(s.raw_reserve0),
+            lbUsd: BigInt(s.raw_reserve1), uniUsdt: liquidity, uniUsd: liquidity};
+    }
+    function shared(c, state) {
+        const {lbBtc, lbUsd, uniUsdt, uniUsd, received} = state;
+        return {recipientBuy: String(received[c.buy]), executorMid: String(seed),
+            firstSell: String(c.first ? lbBtc : uniUsdt), firstMid: String(c.first ? lbUsd : uniUsd),
+            secondMid: String(c.first ? uniUsd : lbUsd), secondBuy: String(c.first ? uniUsdt : lbBtc)};
+    }
+    async function mineBlock(indices, short, timestamp, state) {
         const pending = new Map();
         for (const i of indices) {
             const c = cases[i], success = i !== short;
-            await c.fund(success);
             pending.set(c.hash, {c, success});
         }
         assert.equal(pending.size, indices.length);
         resetTrace();
-        const {block, rows} = await mineOrders(rpc, pending, s.timestamp + 2);
-        const received = {[btc]: 0n, [usdt]: 0n};
-        let lbBtc = BigInt(s.raw_reserve0), lbUsd = BigInt(s.raw_reserve1);
-        let uniUsdt = liquidity, uniUsd = liquidity;
+        const {block, rows} = await mineOrders(rpc, pending, timestamp);
+        for (const {transaction, before} of rows) {
+            const {c} = pending.get(transaction.hash);
+            assert.deepEqual(before, {...before, ...shared(c, state)});
+        }
         for (const {transaction, receipt} of rows) {
             const item = pending.get(transaction.hash);
             if (!item.success) continue;
             const {c} = item;
             const {gross, mid, dy} = fill(c, receipt, rows.length === 1);
             item.refund = gross - mid;
-            received[c.buy] += dy;
-            lbBtc += c.first ? c.dx : -dy;
-            lbUsd += c.first ? -gross : mid;
-            uniUsdt += c.first ? -dy : c.dx;
-            uniUsd += c.first ? mid : -gross;
+            state.received[c.buy] += dy;
+            state.lbBtc += c.first ? c.dx : -dy;
+            state.lbUsd += c.first ? -gross : mid;
+            state.uniUsdt += c.first ? -dy : c.dx;
+            state.uniUsd += c.first ? mid : -gross;
         }
         if (rows.length > 1 || indices[0] !== short) checkTrace();
         for (const {transaction, receipt, before, after} of rows) {
             const {c, success, refund} = pending.get(transaction.hash);
             const fee = BigInt(receipt.gasUsed) * BigInt(receipt.effectiveGasPrice);
             assert.deepEqual(after, {...before, nonce: '10', native: String(BigInt(before.native) - fee),
-                recipientBuy: String(received[c.buy]),
-                firstSell: String(c.first ? lbBtc : uniUsdt), firstMid: String(c.first ? lbUsd : uniUsd),
-                secondMid: String(c.first ? uniUsd : lbUsd), secondBuy: String(c.first ? uniUsdt : lbBtc),
+                ...shared(c, state),
                 ...(success ? {payerSell: String(BigInt(before.payerSell) - c.dx),
                     allowance: '0', payerMid: String(refund)} : {})});
         }
+        return {block, rows};
+    }
+    async function mine(indices, short) {
+        const checkpoint = await rpc('evm_snapshot');
+        for (const i of indices) await cases[i].fund(i !== short);
+        const result = await mineBlock(indices, short, s.timestamp + 2, initialState());
         await rpc('miner_start');
         assert(await rpc('evm_revert', checkpoint));
         assert.equal((await rpc('eth_getBlockByNumber', 'latest', false)).hash, root.hash);
-        return {block, rows};
+        return result;
     }
     async function single(i, success) {
         const {block, rows: [{transaction, receipt, before, after}]} = await mine([i], success ? null : i);
@@ -289,7 +302,29 @@ async function replaySigned(orders, compiled, last, vm) {
     assert.equal(blocks[0].block.number, blocks[1].block.number);
     assert.notEqual(blocks[0].block.hash, blocks[1].block.hash);
     assert.notDeepEqual(blocks[0].block.transactions, blocks[1].block.transactions);
-    return {isolated, blocks};
+    // All funding writes precede the common parent. No resets, synthetic
+    // deposits or miner restarts may intervene between the two heights.
+    const short = 3;
+    for (const [i, c] of cases.entries()) await c.fund(i !== short);
+    const parent = await rpc('eth_getBlockByNumber', 'latest', false);
+    async function branch(first, second) {
+        const checkpoint = await rpc('evm_snapshot');
+        const state = initialState();
+        const a = await mineBlock(first, short, s.timestamp + 1, state);
+        const b = await mineBlock(second, short, s.timestamp + 2, state);
+        assert.equal(a.block.parentHash, parent.hash);
+        assert.equal(b.block.parentHash, a.block.hash);
+        assert.equal(BigInt(a.block.number), BigInt(parent.number) + 1n);
+        assert.equal(BigInt(b.block.number), BigInt(a.block.number) + 1n);
+        assert.equal(a.block.transactions[0], cases[first[0]].hash);
+        await rpc('miner_start');
+        assert(await rpc('evm_revert', checkpoint));
+        assert.equal((await rpc('eth_getBlockByNumber', 'latest', false)).hash, parent.hash);
+        return [a, b];
+    }
+    const chains = [await branch([0, 1], [4, 2, 3]), await branch([1, 0], [4, 3, 2])];
+    for (const i of [0, 1]) assert.notEqual(chains[0][i].block.hash, chains[1][i].block.hash);
+    return {isolated, blocks, chains};
 }
 
 async function run(raw, orders, last, compiled, signed) {

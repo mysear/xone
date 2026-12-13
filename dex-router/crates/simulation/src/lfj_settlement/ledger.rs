@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 const BTC: &str = "0x152b9d0fdc40c096757f570a51e494bd4b943e50";
 const USDT: &str = "0x9702230a8ea53601f5cd2dc00fdbc13d4df4a8c7";
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
 enum Slot<'a> {
     Nonce(&'a str),
     Native(&'a str),
@@ -114,8 +114,12 @@ fn transfer<'a>(
     Ok(())
 }
 
-pub(super) fn reconcile(executions: &[Execution], rows: &[Value]) -> Result<()> {
-    let mut ledger = snapshot(executions, rows, "before")?;
+pub(super) fn reconcile(
+    executions: &[Execution],
+    rows: &[Value],
+) -> Result<BTreeMap<String, [Amount; 2]>> {
+    let before = snapshot(executions, rows, "before")?;
+    let mut ledger = before.clone();
     let expected = snapshot(executions, rows, "after")?;
     for execution in executions {
         let swap = &execution.swap;
@@ -154,5 +158,11 @@ pub(super) fn reconcile(executions: &[Execution], rows: &[Value]) -> Result<()> 
     if ledger != expected {
         return Err(bad());
     }
-    Ok(())
+    before
+        .into_iter()
+        .map(|(slot, start)| {
+            let key = xone_domain::hash(&("lfj-slot/1", slot))?;
+            Ok((key, [start, ledger.remove(&slot).ok_or_else(bad)?]))
+        })
+        .collect()
 }

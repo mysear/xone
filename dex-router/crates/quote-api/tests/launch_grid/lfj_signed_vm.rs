@@ -150,8 +150,7 @@ pub(super) fn run(script: &OsStr, reports: &Path, cases: &[Case]) {
                 report["nativeFee"], report["spent"], report["received"]);
         }
     }
-    let blocks = replay["blocks"].as_array().unwrap();
-    block::check(cases, &fees, blocks, mixed);
+    block::check(cases, &fees, &replay, mixed);
 }
 
 fn quantity(value: &Value) -> u64 {

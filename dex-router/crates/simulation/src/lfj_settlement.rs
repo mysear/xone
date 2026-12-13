@@ -5,6 +5,7 @@
 use crate::op_transaction::authenticated_lfj_call;
 use revm::primitives::keccak256;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use xone_domain::{
     err, hash, protocols::validate_address, singleton::ZERO_ADDRESS, Amount, Result,
 };
@@ -323,8 +324,10 @@ fn isolated(order: Order<'_>, observation: &Value, mixed: bool) -> Result<Value>
         std::slice::from_ref(observation),
         true,
         mixed,
+        false,
     )
-    .map_err(|_| bad())?;
+    .map_err(|_| bad())?
+    .reports;
     reports.pop().ok_or_else(bad)
 }
 
@@ -332,11 +335,28 @@ fn isolated(order: Order<'_>, observation: &Value, mixed: bool) -> Result<Value>
 /// row projects the same block boundary balances onto the addresses it uses.
 /// Unknown or omitted transactions cannot be attributed to a swap.
 pub fn reconcile_block(orders: &[Order<'_>], observation: &Value) -> Result<Vec<Value>> {
+    Ok(reconcile_linked_block(orders, observation, false)?.reports)
+}
+
+/// The key identifies an account slot (including asset and role), not an
+/// order. This lets a journal check a slot after intervening untouched blocks.
+pub struct BlockSettlement {
+    pub reports: Vec<Value>,
+    pub boundaries: BTreeMap<String, [Amount; 2]>,
+}
+
+/// For a local chain pinned to one executor and quote snapshot. Only set
+/// `traded` after a successful swap in the retained prefix of that chain.
+pub fn reconcile_linked_block(
+    orders: &[Order<'_>],
+    observation: &Value,
+    traded: bool,
+) -> Result<BlockSettlement> {
     let rows = observation["rows"].as_array().ok_or_else(bad)?;
     let mixed = orders
         .first()
         .is_some_and(|order| order.binding.get("lfj_first").is_some());
-    check(orders, observation, rows, false, mixed).map_err(|_| bad())
+    check(orders, observation, rows, false, mixed, traded).map_err(|_| bad())
 }
 
 struct Cursor<'a> {
@@ -461,14 +481,14 @@ fn check(
     rows: &[Value],
     single: bool,
     mixed: bool,
-) -> Result<Vec<Value>> {
+    mut traded: bool,
+) -> Result<BlockSettlement> {
     if orders.len() != rows.len() || orders.len() > MAX_BLOCK_ORDERS {
         return Err(bad());
     }
     let block = &observation["block"];
     let mut cursor = Cursor::new(block, orders.len())?;
     let mut executions = Vec::with_capacity(rows.len());
-    let mut traded = false;
     for (order, row) in orders.iter().zip(rows) {
         for key in ["executor", "pool_state_hashes"] {
             if order.binding[key] != orders[0].binding[key] {
@@ -526,7 +546,7 @@ fn check(
         }
     }
     cursor.finish()?;
-    ledger::reconcile(&executions, rows)?;
+    let boundaries = ledger::reconcile(&executions, rows)?;
 
     let digest = hash(observation)?;
     let mut reports = Vec::with_capacity(rows.len());
@@ -538,7 +558,10 @@ fn check(
             if single { None } else { Some(i) },
         ));
     }
-    Ok(reports)
+    Ok(BlockSettlement {
+        reports,
+        boundaries,
+    })
 }
 
 impl Execution {

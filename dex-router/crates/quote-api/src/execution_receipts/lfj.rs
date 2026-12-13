@@ -1,11 +1,14 @@
-//! Atomic summaries for controlled local LFJ forks. Heights are independent:
-//! reopening this journal does not prove inclusion, ancestry or finality.
+//! Atomic summaries for controlled local LFJ forks. Keep independent height
+//! records and linked local branches separate. Neither proves finality.
 use super::{Journal, MAX_RECORDS};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{collections::BTreeSet, path::Path};
 use xone_domain::{err, hash, Amount, Result};
 use xone_simulation::lfj_settlement::{reconcile_block, Order, MAX_BLOCK_ORDERS};
+
+mod branch;
+pub(super) use branch::{Branch, Chain};
 
 const CORRUPT: &str = "RECEIPT_JOURNAL_CORRUPT";
 const CONFLICT: &str = "RECEIPT_JOURNAL_CONFLICT";
@@ -117,6 +120,33 @@ fn decimal(value: &str) -> Result<u64> {
 }
 
 impl Record {
+    fn from_reports(height: u64, reports: Vec<Value>, reorganizations: u64) -> Result<Self> {
+        let first = reports.first().ok_or_else(|| err(CORRUPT))?;
+        let record = Self {
+            schema_version: if first["scope"] == "LOCAL_LFJ_V3_BLOCK" {
+                4
+            } else {
+                3
+            },
+            revision: reorganizations
+                .checked_add(1)
+                .ok_or_else(|| err(CONFLICT))?,
+            reorganizations,
+            block_hash: first["blockHash"]
+                .as_str()
+                .ok_or_else(|| err(CORRUPT))?
+                .to_owned(),
+            block_number: height.to_string(),
+            reports: reports
+                .into_iter()
+                .map(serde_json::from_value)
+                .collect::<serde_json::Result<_>>()
+                .map_err(|_| err(CORRUPT))?,
+        };
+        record.validate()?;
+        Ok(record)
+    }
+
     fn public(&self) -> Value {
         json!({"revision":self.revision,"reorganizations":self.reorganizations,
             "blockHash":self.block_hash,"blockNumber":self.block_number,"reports":self.reports})
@@ -183,6 +213,9 @@ impl Journal {
     }
 
     pub(super) fn restore_lfj(&mut self, record: Record) -> Result<()> {
+        if self.lfj_chain.len() != 0 {
+            return Err(err(CORRUPT));
+        }
         let height = record.validate()?;
         let old = self.lfj_records.get(&height);
         if old.is_some_and(|r| r.block_hash == record.block_hash)
@@ -220,6 +253,9 @@ impl LfjReplayJournal {
         if !self.0.healthy {
             return Err(err("RECEIPT_JOURNAL_UNAVAILABLE"));
         }
+        if self.0.lfj_chain.len() != 0 {
+            return Err(err(CONFLICT));
+        }
         let reports = reconcile_block(orders, observation)?;
         let block = &observation["block"];
         let number = block["number"]
@@ -234,28 +270,7 @@ impl LfjReplayJournal {
         if old.is_none() && self.0.record_count() >= MAX_RECORDS {
             return Err(err("RECEIPT_JOURNAL_LIMIT"));
         }
-        let record = Record {
-            schema_version: if reports[0]["scope"] == "LOCAL_LFJ_V3_BLOCK" {
-                4
-            } else {
-                3
-            },
-            revision: expected_revision
-                .checked_add(1)
-                .ok_or_else(|| err(CONFLICT))?,
-            reorganizations: expected_revision,
-            block_hash: block["hash"]
-                .as_str()
-                .ok_or_else(|| err(CORRUPT))?
-                .to_owned(),
-            block_number: height.to_string(),
-            reports: reports
-                .into_iter()
-                .map(serde_json::from_value)
-                .collect::<serde_json::Result<_>>()
-                .map_err(|_| err(CORRUPT))?,
-        };
-        record.validate()?;
+        let record = Record::from_reports(height, reports, expected_revision)?;
         let digest = self.0.lfj_digest(&record)?;
         if let Some(previous) = old.filter(|r| r.block_hash == record.block_hash) {
             return Ok(previous.public());
