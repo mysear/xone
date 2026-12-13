@@ -1647,6 +1647,7 @@ pub struct SolanaIntermediateAccount<'a> {
     pub mint: &'a str,
     pub created: bool,
     pub token_program: &'a str,
+    pub initial_balance: u64,
     pub expected_withheld: u64,
 }
 
@@ -1664,7 +1665,7 @@ pub fn solana_intermediate_accounts(
         .ok_or_else(bad)?;
     let ends = prepared["routePathEnds"].as_array().ok_or_else(bad)?;
     let creations = prepared["routeAtaCreations"].as_array().ok_or_else(bad)?;
-    let mut rows = BTreeMap::new();
+    let mut rows = BTreeMap::<_, SolanaIntermediateAccount<'_>>::new();
     for (index, leg) in legs.iter().enumerate() {
         if leg["orcaTwoHop"] == "FIRST"
             || ends
@@ -1675,7 +1676,12 @@ pub fn solana_intermediate_accounts(
         }
         let address = leg["destinationTokenAccount"].as_str().ok_or_else(bad)?;
         let mint = leg["buyToken"].as_str().ok_or_else(bad)?;
-        let token_program = leg["destinationTokenProgram"].as_str().unwrap_or(TOKEN);
+        let token_program = leg["destinationTokenProgram"].as_str().ok_or_else(bad)?;
+        let initial_balance = leg["destinationInitialTokenBalance"]
+            .as_str()
+            .ok_or_else(bad)?
+            .parse::<u64>()
+            .map_err(|_| bad())?;
         let withheld = match leg["outputTransferFee"].as_str() {
             Some(value) => value.parse::<u64>().map_err(|_| bad())?,
             None if leg["outputTransferFee"].is_null() => 0,
@@ -1688,26 +1694,30 @@ pub fn solana_intermediate_accounts(
         {
             return Err(bad());
         }
-        let row = rows.entry(address).or_insert((mint, token_program, 0u64));
-        if row.0 != mint || row.1 != token_program {
-            return Err(bad());
-        }
-        row.2 = row.2.checked_add(withheld).ok_or_else(bad)?;
-    }
-    Ok(rows
-        .into_iter()
-        .map(
-            |(address, (mint, token_program, expected_withheld))| SolanaIntermediateAccount {
+        let row = rows
+            .entry(address)
+            .or_insert_with(|| SolanaIntermediateAccount {
                 address,
                 mint,
                 token_program,
-                expected_withheld,
+                initial_balance,
+                expected_withheld: 0,
                 created: creations
                     .iter()
                     .any(|creation| creation["address"] == address),
-            },
-        )
-        .collect())
+            });
+        if row.mint != mint
+            || row.token_program != token_program
+            || row.initial_balance != initial_balance
+        {
+            return Err(bad());
+        }
+        row.expected_withheld = row
+            .expected_withheld
+            .checked_add(withheld)
+            .ok_or_else(bad)?;
+    }
+    Ok(rows.into_values().collect())
 }
 
 /// Validate a signed RPC simulation's account deltas against the immutable
@@ -1807,8 +1817,20 @@ pub fn verify_simulated_settlement(
             key.token_program,
             key.created,
         )?;
-        if token(&settled, key.mint, &context.caller, key.token_program)? != initial {
+        // The RPC simulation must reproduce the preparation's opening balance,
+        // just like the independent SBF replay. A matching net delta alone
+        // would accept a different bank with a changed transit account.
+        if initial != key.initial_balance
+            || token(&settled, key.mint, &context.caller, key.token_program)? != initial
+        {
             return Err(err("PREPARATION_SIMULATION_AMOUNT_MISMATCH"));
+        }
+        if let Some(a) = original.as_ref().filter(|a| !empty_system(a)) {
+            if a.lamports != settled.lamports
+                || (key.token_program == TOKEN && a.data != settled.data)
+            {
+                return Err(err("PREPARATION_SIMULATION_AMOUNT_MISMATCH"));
+            }
         }
         if key.token_program == xone_domain::spl_token_2022::PROGRAM {
             let prior = original

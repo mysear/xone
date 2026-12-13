@@ -1897,7 +1897,8 @@ mod tests {
         let total_rent = minimum * 2 - prefund;
         let payer = 99_000_000u64;
         let mut prepared = json!({"operation": SOLANA_CLASSIC_ATOMIC_ROUTE,"routePathEnds":[2],
-            "routeLegs":[{"destinationTokenAccount":transit,"buyToken":intermediate},
+            "routeLegs":[{"destinationTokenAccount":transit,"buyToken":intermediate,
+                "destinationTokenProgram":TOKEN,"destinationInitialTokenBalance":"0"},
                 {"destinationTokenAccount":destination,"buyToken":context.buy_token}],
             "routeAtaCreations":[{"address":transit},{"address":destination}],
             "sourceTokenAccount":source,"destinationTokenAccount":destination,
@@ -1936,6 +1937,31 @@ mod tests {
             verify_simulated_settlement(context, &prepared, &before, &after, fee).unwrap(),
             (route.quoted_input, route.quoted_output)
         );
+        // A pre-existing transit balance may be nonzero, but changing both
+        // sides by the same amount cannot bypass the original commitment.
+        let mut existing = prepared.clone();
+        existing["routeAtaCreations"] = json!([{"address":destination}]);
+        existing["rentLamports"] = minimum.to_string().into();
+        existing["expectedPayerLamportDelta"] = (-i128::from(fee + minimum)).to_string().into();
+        let mut opening = before.clone();
+        let mut ending = after.clone();
+        opening[3] = token(intermediate, &context.caller, 7);
+        ending[3] = opening[3].clone();
+        ending[2] = system(payer - fee - minimum);
+        let check =
+            |p: &Value, a: &[Value; 4]| verify_simulated_settlement(context, p, &opening, a, fee);
+        assert!(check(&existing, &ending).is_err());
+        existing["routeLegs"][0]["destinationInitialTokenBalance"] = "7".into();
+        check(&existing, &ending).unwrap();
+        ending[3]["lamports"] = (minimum + 1).into();
+        assert!(check(&existing, &ending).is_err());
+        ending[3] = opening[3].clone();
+        let mut raw = STANDARD
+            .decode(ending[3]["data"][0].as_str().unwrap())
+            .unwrap();
+        raw[76] ^= 1;
+        ending[3]["data"][0] = STANDARD.encode(raw).into();
+        assert!(check(&existing, &ending).is_err());
         after[3] = token(intermediate, &context.caller, 1);
         assert_eq!(
             verify_simulated_settlement(context, &prepared, &before, &after, fee)
@@ -1956,7 +1982,8 @@ mod tests {
         let transit_mint = intermediate;
         let fee_transit = ata(&context.caller, transit_mint, TOKEN22).unwrap();
         prepared["routeLegs"][0] = json!({"destinationTokenAccount":fee_transit,
-            "buyToken":transit_mint,"destinationTokenProgram":TOKEN22,"outputTransferFee":"13"});
+            "buyToken":transit_mint,"destinationTokenProgram":TOKEN22,"outputTransferFee":"13",
+            "destinationInitialTokenBalance":"0"});
         prepared["routeAtaCreations"][0]["address"] = fee_transit.into();
         let fee_rent = 2_157_600u64;
         let total_rent = total_rent - minimum + fee_rent;

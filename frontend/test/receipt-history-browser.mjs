@@ -29,7 +29,11 @@ function receipt(i,state='SUBMITTED') {
   };
 }
 function paired(i) {
-  return {...receipt(i,'FINALIZED'),witness:{slot:123,primaryFingerprint:'d'.repeat(64),
+  const r=receipt(i,'FINALIZED');
+  r.settlement.actualPersistentRentLamports='2039280';
+  r.settlement.intermediateAccounts=[{address:'1'.repeat(31)+'3',mint:'1'.repeat(31)+'4',
+    creditedTokenAmount:'7',rentDepositNative:'2039280'}];
+  return {...r,witness:{slot:123,primaryFingerprint:'d'.repeat(64),
     witnessFingerprint:'e'.repeat(64),observationHash:'f'.repeat(64)}};
 }
 function snapshot(body) {
@@ -120,6 +124,7 @@ try {
   const selected=page.locator('#transactionReceipt');
   assert((await selected.innerText()).includes(signature(8)));
   assert((await selected.innerText()).includes('到账 971'));
+  assert.match(await selected.innerText(),/中间账户 .*余额净增 7（不计入最终到账）.*留存租金 2039280 lamports/);
   assert.match(await selected.innerText(),/双源 RPC 核对一致/);
   assert.match(await page.locator('#historyItems li').nth(1).innerText(),/双源 RPC 核对一致/);
   await rows.first().click();

@@ -2773,6 +2773,12 @@ Solana 钱包在向 Router 发送签名交易前，核对报价标识、独立�
 
 本轮隔离构建通过 55 项 Rust 测试、219 项前端测试和独立 60 组向量。双节点签名回放覆盖首批三个协议共 12 格。[通用浏览器](integration/artifacts/local/execution-round119.3GlJzH/f119browser/result.json)、[原生收支](integration/artifacts/local/execution-round119.3GlJzH/f119native-economics-browser/result.json)及[失败费用](integration/artifacts/local/execution-round119.3GlJzH/f119failed-fee-browser/result.json)共 184 项，另验历史恢复。27 份受控回执的复算摘要均匹配，24 份最终结算、3 份预期失败。含原始模拟的 9 份均独立重建两份证据摘要。未进行公网广播，未据此认定主网 Bank 或生产准入。
 
+### 真实兑换第一百二十轮（2026-12-14）
+
+Solana 双池 CPMM 多跳与拆单覆盖 ExactIn 和 ExactOut。提交前核对中间账户期初余额和代币程序，回执按实际余额变化单列中间币余量与租金，拒绝动用原有中间币。页面在待确认和历史翻页时持续核对签名对应的执行计划。四组本地用例覆盖重复提交、两次重启和最终确认。第二池为合成数据，独立虚拟机使用相同初始状态，未向公网发交易，主网验收仍待补齐。
+
+本轮 Rust 82 项、前端 221 项、独立向量 44 项通过。[通用浏览器](integration/artifacts/local/execution-round120.cX1ZQw/g120browser/result.json)、[原生收支](integration/artifacts/local/execution-round120.cX1ZQw/g120native-economics-browser/result.json)和[失败费用](integration/artifacts/local/execution-round120.cX1ZQw/g120failed-fee-browser/result.json)合计 184 项通过，另验钱包和[历史翻页](integration/artifacts/local/execution-round120.cX1ZQw/g120receipt-history-browser/result.json)。已清理隔离构建与临时快照。全仓路径检查仍受基线中 `lfj_v3_rpc.rs:94` 跨项目引用阻塞。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

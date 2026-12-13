@@ -46,7 +46,12 @@ def main(request):
   for i,key in enumerate(keys):
    a=svm.get_account(P.from_string(key));balances.append(0 if a is None else a.lamports)
    if a is not None and str(a.owner)in[TOKEN,TOKEN22]and len(a.data)>=165:
-    data=a.data;tokens.append(dict(accountIndex=i,mint=str(P.from_bytes(data[:32])),owner=str(P.from_bytes(data[32:64])),uiTokenAmount=dict(amount=str(int.from_bytes(data[64:72],'little')),decimals=0,uiAmount=None,uiAmountString='not-used')))
+    data=a.data
+    balance=dict(accountIndex=i,mint=str(P.from_bytes(data[:32])),owner=str(P.from_bytes(data[32:64])),uiTokenAmount=dict(amount=str(int.from_bytes(data[64:72],'little')),decimals=0,uiAmount=None,uiAmountString='not-used'))
+    # The bank account owner is the token program. The token authority in
+    # account data is a separate RPC field. Preserve legacy fixture requests.
+    if request.get('includeTokenProgram') is True:balance['programId']=str(a.owner)
+    tokens.append(balance)
   return balances,tokens
  before,pre_tokens=snapshot();native=json.loads(svm.send_transaction(tx).to_json());after,post_tokens=snapshot();meta=native.get('meta',native)
  return dict(signature=str(tx.signatures[0]),transaction=[encoded,'base64'],slot=slot,version='legacy',meta=dict(err=native.get('err'),fee=meta['fee'],preBalances=before,postBalances=after,preTokenBalances=pre_tokens,postTokenBalances=post_tokens,logMessages=meta['logs'],computeUnitsConsumed=meta['compute_units_consumed']))

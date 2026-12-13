@@ -1,6 +1,8 @@
 //! Real HTTP handlers, original SBF and signed receipts for native-unit economics.
 #[path = "support/execution_bank.rs"]
 mod execution_bank;
+#[path = "support/signed_simulation.rs"]
+mod signed_simulation;
 use axum::{
     body::{to_bytes, Body},
     http::{Request, StatusCode},
@@ -29,7 +31,7 @@ async fn call(api: &xone_quote_api::Api, path: &str, value: Value) -> Value {
     let status = r.status();
     let value: Value =
         serde_json::from_slice(&to_bytes(r.into_body(), 8 << 20).await.unwrap()).unwrap();
-    assert_eq!(status, StatusCode::OK, "{path}: {value}");
+    assert_eq!(status, StatusCode::OK, "{}", value["error"]);
     value
 }
 fn number(v: &Value, key: &str) -> u64 {

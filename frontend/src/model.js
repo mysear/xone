@@ -1488,7 +1488,41 @@ export function solanaReceiptSource(r) {
   return r.witness==null ? ' · 单源 RPC，未核对第二节点' : ' · 双源 RPC 核对一致';
 }
 
-export function trackedReceiptMatches(r,chainKey) {
+// Path ends pay the recipient. Orca's first native two-hop leg transfers
+// directly between vaults, so neither creates a caller-side intermediate.
+export function solanaIntermediatePlan(p) {
+  if (p.operation!=='SOLANA_CLASSIC_ATOMIC_ROUTE') return [];
+  const rows=new Map();
+  for (const [i,leg] of p.routeLegs.entries()) {
+    if (p.routePathEnds.includes(i+1) || leg.orcaTwoHop==='FIRST') continue;
+    const address=leg.destinationTokenAccount,mint=leg.buyToken;
+    if (!solanaBytes(address,32) || !solanaBytes(mint,32) ||
+        address===p.sourceTokenAccount || address===p.destinationTokenAccount ||
+        (rows.has(address) && rows.get(address).mint!==mint))
+      throw Error('中间代币账户与交易路径不一致');
+    rows.set(address,{address,mint,created:p.routeAtaCreations.some(a=>a.address===address)});
+  }
+  return [...rows.values()].sort((a,b)=>a.address<b.address?-1:1);
+}
+
+function intermediateMatches(settlement,plan) {
+  if (!Object.hasOwn(settlement,'intermediateAccounts')) return !plan?.length;
+  const rows=settlement.intermediateAccounts;
+  if (!Array.isArray(rows) || !rows.length || rows.length>7 || (plan && rows.length!==plan.length) ||
+      !unsigned64(settlement.actualPersistentRentLamports)) return false;
+  let rent=0n;
+  for (const [i,row] of rows.entries()) {
+    if (!solanaBytes(row?.address,32) || !solanaBytes(row.mint,32) ||
+        (i && rows[i-1].address>=row.address) || !unsigned64(row.creditedTokenAmount) ||
+        !unsigned64(row.rentDepositNative)) return false;
+    if (plan && (row.address!==plan[i].address || row.mint!==plan[i].mint ||
+        (!plan[i].created && row.rentDepositNative!=='0'))) return false;
+    rent+=BigInt(row.rentDepositNative);
+  }
+  return rent<=BigInt(settlement.actualPersistentRentLamports);
+}
+
+export function trackedReceiptMatches(r,chainKey,plan) {
   if (!r || r.chainKey!==chainKey || !solanaBytes(r.signature,64) ||
       typeof chainKey!=='string' || !chainKey.startsWith('solana:') || !receiptWitnessMatches(r) ||
       typeof r.state!=='string' || !Object.hasOwn(receiptStates,r.state) ||
@@ -1499,15 +1533,16 @@ export function trackedReceiptMatches(r,chainKey) {
       'signedTransaction' in r || 'preparation' in r) return false;
   if (['CONFIRMED','FINALIZED'].includes(r.state)) {
     const s=r.settlement;
-    return !r.failureFee && s?.verified===true && [s.actualInput,s.actualOutput,s.feeLamports].every(unsigned64);
+    return !r.failureFee && s?.verified===true && [s.actualInput,s.actualOutput,s.feeLamports].every(unsigned64) &&
+      intermediateMatches(s,plan);
   }
   return r.settlement==null;
 }
 
-export function receiptUpdateMatches(prior,next) {
+export function receiptUpdateMatches(prior,next,plan) {
   // Session recovery initially knows only the signature. Once a field is
   // known, a later observation must belong to that same submission.
-  if (!next || next.signature!==prior.signature || !trackedReceiptMatches(next,prior.chainKey??next.chainKey) ||
+  if (!next || next.signature!==prior.signature || !trackedReceiptMatches(next,prior.chainKey??next.chainKey,plan) ||
       (prior.replayBinding!==undefined && prior.replayBinding!==next.feePreflight?.signedSimulation?.bindingHash) ||
       (prior.updatedAtMs!=null && next.updatedAtMs<prior.updatedAtMs) ||
       ['quoteId','caller','recipient','sellToken','buyToken','preparationHash','evidenceHash',

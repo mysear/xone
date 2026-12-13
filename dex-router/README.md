@@ -694,6 +694,15 @@ Solana 交易准备返回 `ready=true` 前，从采集执行账户的同一 RPC 
 
 #### Solana 多跳与拆单的费用复核
 
+多跳和拆单都在一笔签名交易内执行。对使用调用方中间代币账户的路线，签名前的独立执行和提交前的 RPC 模拟都要核对准备时的起始余额及模拟后的余额。实际结算按该笔交易的执行前后差额核账。回执的 `settlement.intermediateAccounts` 按账户列出地址、代币 mint、代币余额净增加量 `creditedTokenAmount` 和新增租金 `rentDepositNative`。这些增量与收款人的最终到账分列。已有余额不计入兑换所得，新增租金也不重复计入网络费。
+
+使用已配置的本地 SBF 环境，在 `dex-router` 目录运行以下专项。两个本地虚拟机从同一份受控账户数据出发，分别执行同一笔签名交易。只有主节点接收一次提交。测试覆盖双跳和拆单各自的 ExactIn 与 ExactOut、重启恢复和重复提交。第二个池由测试构造，两节点不代表独立主网见证。
+
+```sh
+RUST_MIN_STACK=16777216 cargo test --locked -p xone-quote-api --test solana_native_economics \
+  -- solana_route_economics::submission:: --test-threads=2
+```
+
 启用同一 Bank 的网络费评分后，可通过 `simulation.solana_compute_unit_price_micro_lamports` 配置每个计算单元的价格，单位为微 lamport。默认值 0 保留原消息。非零时，单池和多腿交换使用同一单价，在消息开头依次设置计算单元上限和单价。纯 Raydium CPMM 按每腿 200,000 CU 计算，最高 1,400,000 CU。包含 Raydium CLMM 或 Orca 的路线使用 1,400,000 CU。启用前请检查部署涉及的协议，其他交换适配器尚不支持这一选项。
 
 优先费按 `ceil(计算单元上限 × 单价 / 1,000,000)` 计入消息费用。准备结果中的 `feeLamports` 已包含 `priorityFeeLamports`，计算净额时只扣一次。举例来说，单价 11 微 lamport 时，200,000 CU 的优先费为 3 lamports，400,000 CU 的优先费为 5 lamports。保留在代币账户中的租金不参与这一计算。

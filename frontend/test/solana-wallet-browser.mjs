@@ -106,6 +106,23 @@ try{
     }
     if(req.method()!=='POST')return deny();
     const body=req.postDataJSON();
+    if(path==='/v1/transactions/solana/tracked'){
+      if(body.chainKey!==chainKey || body.activeOnly || body.limit!==5 || body.refresh)return deny();
+      const rows=[2,3,4,5,6].map(n=>({receipt:{...receipt,signature:'1'.repeat(63)+n,feePreflight:null}}));
+      const cursor=rows.at(-1).receipt.signature;
+      if(!body.after)return route.fulfill({json:{chainKey,productionReady:false,items:rows,nextAfter:cursor}});
+      if(body.after!==cursor)return deny();
+      const altered=structuredClone(receipt);
+      if(mode==='addedTransit'){
+        altered.settlement.actualPersistentRentLamports='0';
+        altered.settlement.intermediateAccounts=[{address:caller,mint:binding.sellToken,creditedTokenAmount:'1',rentDepositNative:'0'}];
+      }
+      if(mode==='changedReplay'){
+        const changed={...simulation,actualInput:'5'};
+        altered.feePreflight.signedSimulation={...changed,bindingHash:hash(changed)};
+      }
+      return route.fulfill({json:{chainKey,productionReady:false,items:[{receipt:altered}],nextAfter:null}});
+    }
     if(body.signedTransaction!==validWire||body.evidenceHash!==evidenceHash)return deny();
     if(path===endpoint+'/verify-signature'&&body.confirm===undefined){
       verifications++;
@@ -214,6 +231,28 @@ try{
   await page.waitForFunction(()=>!window.fixture.walletState.submitting);
   assert(await page.locator('#transactionReceipt').evaluate(el=>el.textContent.includes('已最终确认')));
   await blocked();
+  assert(await page.locator('#transactionReceipt').evaluate(el=>el.textContent.includes('签名后本地 SBF 复算')));
+  // Select B on page one, then query A for the first time from page two.
+  // Neither the selected row nor the previous page can provide A's intent.
+  await page.click('#receiptHistory summary');
+  await page.fill('#historyChain',chainKey);
+  await page.check('#historyAll');
+  await page.click('#historyLoad');
+  const rows=page.locator('#historyItems .history-open');
+  await rows.first().click();
+  for(const fault of ['addedTransit','changedReplay']){
+    mode=fault;
+    const received=page.waitForResponse(r=>r.url()===origin+'/v1/transactions/solana/tracked');
+    await page.click('#historyNext');
+    await received;
+    await page.waitForFunction(()=>document.querySelector('#historyStatus').textContent.includes('查询失败') &&
+      !document.querySelector('#historyNext').disabled);
+    assert.equal(await rows.count(),5);
+  }
+  mode='normal';
+  await page.click('#historyNext');
+  await page.waitForFunction(()=>document.querySelectorAll('#historyItems .history-open').length===1);
+  await rows.first().click();
   assert(await page.locator('#transactionReceipt').evaluate(el=>el.textContent.includes('签名后本地 SBF 复算')));
   assert.equal(submissions,3);
   assert.equal(queries,3);

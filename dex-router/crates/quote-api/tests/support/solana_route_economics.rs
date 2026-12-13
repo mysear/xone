@@ -5,6 +5,8 @@ use super::{call, number, same_bank, wallet_worker, Bank};
 pub(crate) mod busy;
 #[path = "solana_single_comparison.rs"]
 mod single_comparison;
+#[path = "solana_route_submission.rs"]
+mod submission;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};

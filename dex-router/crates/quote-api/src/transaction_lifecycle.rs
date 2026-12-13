@@ -602,21 +602,58 @@ fn token_balance(
 }
 
 fn verify_receipt_token_program(meta: &Value, index: usize, program: Option<&str>) -> Result<()> {
-    let Some(program @ xone_domain::spl_token_2022::PROGRAM) = program else {
-        return Ok(());
-    };
-    let balance = |phase: &str| {
-        meta[phase].as_array().and_then(|rows| {
-            rows.iter()
-                .find(|row| row["accountIndex"].as_u64() == Some(index as u64))
+    let program = program
+        .filter(|p| {
+            matches!(
+                *p,
+                xone_domain::raydium::TOKEN_PROGRAM | xone_domain::spl_token_2022::PROGRAM
+            )
         })
-    };
-    if balance("preTokenBalances").is_some_and(|row| row["programId"] != program)
-        || balance("postTokenBalances").is_none_or(|row| row["programId"] != program)
-    {
-        return Err(err("RECEIPT_TOKEN_IDENTITY"));
+        .ok_or_else(|| err("RECEIPT_TOKEN_IDENTITY"))?;
+    for phase in ["preTokenBalances", "postTokenBalances"] {
+        let mut entries = meta[phase]
+            .as_array()
+            .ok_or_else(|| err("RECEIPT_META_MISSING"))?
+            .iter()
+            .filter(|row| row["accountIndex"].as_u64() == Some(index as u64));
+        match entries.next() {
+            None if phase == "preTokenBalances" => (),
+            Some(row) if row["programId"] == program && entries.next().is_none() => (),
+            _ => return Err(err("RECEIPT_TOKEN_IDENTITY")),
+        }
     }
     Ok(())
+}
+
+// An atomic route never funds its next leg out of the caller's existing
+// transit balance. A better fill may leave a credit. Measure it from the
+// executed pre-state, including any deposits made since preparation.
+fn transit_credit(
+    meta: &Value,
+    index: usize,
+    mint: &str,
+    caller: &str,
+    creating: bool,
+) -> Result<(u64, u64)> {
+    let (initial, rent) = executed_account_funding(meta, index, mint, caller, creating, false)?;
+    let ending = token_balance(meta, "postTokenBalances", index, mint, caller, false)?;
+    let mismatch = || err("RECEIPT_AMOUNT_MISMATCH");
+    let credit = ending.checked_sub(initial).ok_or_else(mismatch)?;
+    let native = |phase: &str| {
+        meta[phase][index]
+            .as_u64()
+            .ok_or_else(|| err("RECEIPT_META_MISSING"))
+    };
+    let mut expected = native("preBalances")?
+        .checked_add(rent)
+        .ok_or_else(mismatch)?;
+    if mint == xone_domain::pump_amm::WSOL {
+        expected = expected.checked_add(credit).ok_or_else(mismatch)?;
+    }
+    if native("postBalances")? != expected {
+        return Err(mismatch());
+    }
+    Ok((credit, rent))
 }
 // Derive rent and effective pre-initialization WSOL from executed metadata.
 // A preparation's rent estimate can change before an idempotent ATA create.
@@ -792,19 +829,7 @@ fn settlement(receipt: &Receipt, tx: &Value) -> Result<Value> {
     for key in xone_execution_preparation::solana_intermediate_accounts(p)? {
         let account = index(key.address)?;
         verify_receipt_token_program(meta, account, Some(key.token_program))?;
-        let (initial, rent) =
-            executed_account_funding(meta, account, key.mint, &c.caller, key.created, false)?;
-        let ending = token_balance(
-            meta,
-            "postTokenBalances",
-            account,
-            key.mint,
-            &c.caller,
-            false,
-        )?;
-        let credit = ending
-            .checked_sub(initial)
-            .ok_or_else(|| err("RECEIPT_AMOUNT_MISMATCH"))?;
+        let (credit, rent) = transit_credit(meta, account, key.mint, &c.caller, key.created)?;
         persistent = persistent
             .checked_add(rent)
             .ok_or_else(|| err("RECEIPT_AMOUNT_MISMATCH"))?;
@@ -1166,6 +1191,55 @@ mod funding_tests {
     fn metadata(mint: &str, prefund: u64, post: u64, tokens: u64) -> Value {
         json!({"preBalances":[prefund],"postBalances":[post],"preTokenBalances":[],
             "postTokenBalances":[{"accountIndex":0,"mint":mint,"owner":"user","uiTokenAmount":{"amount":tokens.to_string()}}]})
+    }
+    #[test]
+    fn route_token_program_must_match_each_unique_account_row() {
+        for program in [
+            xone_domain::raydium::TOKEN_PROGRAM,
+            xone_domain::spl_token_2022::PROGRAM,
+        ] {
+            let mut meta = metadata("base", 0, 42, 7);
+            let check = |m: &Value| verify_receipt_token_program(m, 0, Some(program));
+            assert!(check(&meta).is_err());
+            meta["postTokenBalances"][0]["programId"] = program.into();
+            check(&meta).unwrap();
+            meta["preTokenBalances"] = meta["postTokenBalances"].clone();
+            check(&meta).unwrap();
+            for phase in ["preTokenBalances", "postTokenBalances"] {
+                let mut changed = meta.clone();
+                changed[phase][0]["programId"] = "wrong".into();
+                assert!(check(&changed).is_err());
+                changed[phase] = json!([meta[phase][0], meta[phase][0]]);
+                assert!(check(&changed).is_err());
+            }
+        }
+    }
+    #[test]
+    fn route_transit_uses_executed_opening_balance_and_preserves_lamports() {
+        let wsol = xone_domain::pump_amm::WSOL;
+        for mint in ["base", wsol] {
+            let post = if mint == wsol { 109 } else { 107 };
+            let mut meta = metadata(mint, 107, post, 9);
+            meta["preTokenBalances"] = meta["postTokenBalances"].clone();
+            meta["preTokenBalances"][0]["uiTokenAmount"]["amount"] = "7".into();
+            let check = |m: &Value| transit_credit(m, 0, mint, "user", true);
+            assert_eq!(check(&meta).unwrap(), (2, 0));
+            meta["postBalances"][0] = (post - 1).into();
+            assert!(check(&meta).is_err());
+            meta["postBalances"][0] = post.into();
+            meta["postTokenBalances"][0]["uiTokenAmount"]["amount"] = "6".into();
+            assert!(check(&meta).is_err());
+        }
+        let prefunded = metadata(wsol, 107, 109, 9);
+        assert_eq!(
+            transit_credit(&prefunded, 0, wsol, "user", true).unwrap(),
+            (2, 0)
+        );
+        let created = metadata(wsol, 42, 109, 9);
+        assert_eq!(
+            transit_credit(&created, 0, wsol, "user", true).unwrap(),
+            (9, 58)
+        );
     }
     #[test]
     fn actual_rent_and_wsol_prefund_come_from_executed_balances() {

@@ -964,7 +964,14 @@ pub async fn wallet_worker(bank: &Bank, operation: &str, transaction: &str, mode
         .kill_on_drop(true);
     let mut child = command.spawn().unwrap();
     let mut stdin = child.stdin.take().unwrap();
-    stdin.write_all(&serde_json::to_vec(&json!({"bank":&*bank.data,"operation":operation,"transaction":transaction,"mode":mode})).unwrap()).await.unwrap();
+    let payload = json!({
+        "bank": &*bank.data, "operation": operation, "transaction": transaction,
+        "mode": mode, "includeTokenProgram": true,
+    });
+    stdin
+        .write_all(&serde_json::to_vec(&payload).unwrap())
+        .await
+        .unwrap();
     drop(stdin);
     let output = tokio::time::timeout(std::time::Duration::from_secs(12), child.wait_with_output())
         .await
