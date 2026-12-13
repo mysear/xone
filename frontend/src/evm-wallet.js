@@ -935,6 +935,25 @@ async function inspectMissingV3Receipt(provider,template,hash,check,observe,anch
   return {result:{status:'PENDING',hash,observation:first.observation},receipt,start,follow,nonce:first.nonce};
 }
 
+// The header at height H also commits to the hash at H-1. Pin both so a
+// transaction at quote height + 2 can only follow a child of the quote.
+function headerPins(){
+  const byHeight=new Map(),byHash=new Map();
+  function pin(number,digest){
+    verify(validHash(digest) && (!byHeight.has(number) || byHeight.get(number)===digest) &&
+      (!byHash.has(digest) || byHash.get(digest)===number));
+    byHeight.set(number,digest);
+    byHash.set(digest,number);
+  }
+  function pinHeader(header){
+    const number=rpcInteger(header.number);
+    pin(number,header.hash);
+    if(number>0n) pin(number-1n,header.parentHash);
+    return number;
+  }
+  return {byHeight,byHash,pinHeader};
+}
+
 // Both swap routers need the same canonical chain checks. Keep the execution
 // audit between the first read and the final canonicality check.
 async function inspectEvmReceipt(provider,template,quote,hash,check,observe,proof,audit){
@@ -974,6 +993,10 @@ async function inspectEvmReceipt(provider,template,quote,hash,check,observe,proo
     mined.parentHash===parent.hash && mined.hash!==parent.hash && rpcInteger(mined.number)===number &&
     rpcInteger(parent.number)===number-1n && (number===height+1n)===(parent.hash===anchor.hash) &&
     rpcInteger(mined.timestamp)>=rpcInteger(parent.timestamp) && rpcInteger(parent.timestamp)>=rpcInteger(anchor.timestamp));
+  if(template.directV2 && !observe){
+    const {pinHeader}=headerPins();
+    for(const header of [origin,anchor,parent,mined]) pinHeader(header);
+  }
   const belongs=row=>row.blockHash===mined.hash && row.blockNumber===mined.number && row.transactionIndex===quantity(index);
   verify(belongs(tx) && belongs(receipt) && receipt.from===t.from && receipt.to===t.to);
   if(receipt.status==='0x1') verify(quote.validity.maxBlock==null || number<=BigInt(quote.validity.maxBlock));
@@ -983,12 +1006,13 @@ async function inspectEvmReceipt(provider,template,quote,hash,check,observe,proo
   check();
   const [before,after]=await Promise.all([parent,mined].map(b=>v3BlockBalances(provider,template,quote.executionBinding,b.hash)));
   check();
-  const settlement=await audit({tx,receipt,mined,rows,index,before,after});
+  const settlement=await audit({tx,receipt,parent,mined,rows,index,before,after});
   check();
   const [[network,genesis,reference],previous,canonical]=await Promise.all([anchors(),block(number-1n),block(number)]);
   if(template.directV2){
     const {sameExecutionHeader}=await import('./evm-block-transactions.js');
-    verify(sameExecutionHeader(mined,canonical));
+    verify(sameExecutionHeader(mined,canonical) && sameExecutionHeader(parent,previous) && sameExecutionHeader(anchor,reference));
+    if(number===height+1n) verify(sameExecutionHeader(anchor,parent));
   }
   verify(network===id && genesis.hash===origin.hash && genesis.number===origin.number &&
     [[reference,anchor],[previous,parent],[canonical,mined]].every(([a,b])=>
@@ -1111,9 +1135,13 @@ function reviewDirectV2Providers(providers,archive,hash,current,previous){
       executor:{...meta.executor,factory:meta.factory,factory_code_sha256:meta.factoryCodeSha256},
       transactionContext:{...p.feeContext,gas_price:p.feeContext.max_fee_per_gas}};
     const proof={genesis_hash:meta.genesisHash,base_fee_per_gas:p.fundingObservation.base_fee_per_gas};
-    const {reviewDirectV2Block,directReceiptFields}=await import('./direct-v2-receipt.js?v=direct-v2-witness');
-    const inspect=(provider,observe)=>inspectEvmReceipt(provider,template,q,hash,check,observe,proof,async ({tx,receipt,mined,rows,index,before,after})=>{
-      const fullBlock=await request(provider,'eth_getBlockByHash',[mined.hash,true]);
+    const {reviewDirectV2Block,directReceiptFields}=await import('./direct-v2-receipt.js?v=direct-v2-account');
+    const inspect=(provider,observe)=>inspectEvmReceipt(provider,template,q,hash,check,observe,proof,async observation=>{
+      const {parent,mined,index,receipt,after}=observation;
+      const account=block=>pinnedReader(provider,block.hash)('eth_getProof',p.caller,[]);
+      const [fullBlock,parentProof,minedProof]=await Promise.all([
+        request(provider,'eth_getBlockByHash',[mined.hash,true]),account(parent),account(mined)
+      ]);
       check();
       let deposit;
       if(p.opFees){
@@ -1131,7 +1159,7 @@ function reviewDirectV2Providers(providers,archive,hash,current,previous){
         after.operatorOracleFee=tokenQuantity(await pinned('eth_call',{from:p.caller,to:directOracle,data}));
         check();
       }
-      return reviewDirectV2Block(p,q,hash,tx,receipt,mined,rows,before,after,deposit,fullBlock,check);
+      return reviewDirectV2Block(p,q,hash,{...observation,deposit,fullBlock,parentProof,minedProof},check);
     });
     if(providers.length===1) return (await inspect(providers[0])).result;
     return inspectEvmWitness(providers,template,q,hash,prior,check,inspect,directReceiptFields);
@@ -1217,20 +1245,12 @@ async function inspectEvmWitness(providers,template,quote,hash,previous,check,in
       validHash(previous.blockHash) && previous.blockHash!==quote.snapshotRef.block.hash);
   }
   const oldHeight=previous===null?null:BigInt(previous.blockNumber);
-  const byHeight=new Map(),byHash=new Map(),headers=new Map();
+  const {byHeight,byHash,pinHeader}=headerPins(),headers=new Map();
   const compareExecutionHeader=template.directV2
     ?(await import('./evm-block-transactions.js')).sameExecutionHeader:null;
   check();
-  function pin(number,digest){
-    verify(validHash(digest) && (!byHeight.has(number) || byHeight.get(number)===digest) &&
-      (!byHash.has(digest) || byHash.get(digest)===number));
-    byHeight.set(number,digest);
-    byHash.set(digest,number);
-  }
   function observe(header){
-    const number=rpcInteger(header.number);
-    pin(number,header.hash);
-    if(number>0n) pin(number-1n,header.parentHash);
+    const number=pinHeader(header);
     // Tags and numbered reads must agree with the first observation, even
     // if a provider repeats the same hash alongside altered header fields.
     const first=headers.get(number);

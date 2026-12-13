@@ -3,6 +3,8 @@ import {checkEvmBlockReceipts} from './evm-wallet.js';
 import {checkedType2Fee} from './router02-receipt.js';
 import {opFeeFields} from './v3-op-fees.js';
 import {directOpCharges} from './direct-v2-op-fees.js';
+import {evmHeaderHash} from './evm-block-roots.js';
+import {verifyEvmAccountProof} from './evm-account-proof.js';
 
 const topic=text=>keccak256('0x'+Array.from(text,c=>c.charCodeAt(0).toString(16)).join(''));
 const transfer=topic('Transfer(address,address,uint256)');
@@ -136,7 +138,8 @@ function checkBalances(p,b,trade,rows,index,before,after){
 
 // The caller supplies a locally verified preparation, the canonical block
 // as observed by its RPC and two snapshots pinned to the adjacent hashes.
-export async function reviewDirectV2Block(p,q,hash,tx,receipt,block,rows,before,after,deposit,fullBlock,check){
+export async function reviewDirectV2Block(p,q,hash,observation,check){
+  const {tx,receipt,parent,mined:block,rows,before,after,deposit,fullBlock,parentProof,minedProof}=observation;
   const t=p.transaction,b=q.executionBinding,exactOut=q.kind==='EXACT_OUT',pancake=q.chainKey==='evm:56';
   const {sellToken,buyToken,caller,recipient}=b;
   const {tokens,edges}=q.routes[0].path??q.routes[0],edge=edges[0];
@@ -158,6 +161,11 @@ export async function reviewDirectV2Block(p,q,hash,tx,receipt,block,rows,before,
   const execution=await checkedType2Fee(p,hash,tx,receipt,block,wire=>{signedHex=wire;});
   const index=Number(integer(receipt.transactionIndex,64));
   checkEvmBlockReceipts(block,rows,receipt,index);
+  // The inclusion header commits to the previous state through its parent
+  // hash. Bind both native balances even when the swap itself reverted.
+  verify(parent.hash===block.parentHash && evmHeaderHash(t.chainId,parent)===parent.hash);
+  verify(verifyEvmAccountProof(parent.stateRoot,caller,parentProof,before)===true &&
+    verifyEvmAccountProof(block.stateRoot,caller,minedProof,after)===true);
   await checkInclusion({chainId:t.chainId,block,fullBlock,rows,index,signedHex},check);
   check();
   if(!pancake){
@@ -187,6 +195,7 @@ export async function reviewDirectV2Block(p,q,hash,tx,receipt,block,rows,before,
   checkBalances(p,b,{spent,received,poolFee,pancake,forward:edge.zero_for_one,feeRecipient},rows,index,before,after);
   return {status:success?'SUCCESS':'REVERTED',spent:String(spent),received:String(received),unusedInput:String(budget-spent),
     transactionsRoot:block.transactionsRoot,receiptsRoot:block.receiptsRoot,
+    parentStateRoot:parent.stateRoot,stateRoot:block.stateRoot,
     ...(!pancake && {attributesTransactionHash:deposit.hash,attributesSourceHash:deposit.sourceHash}),
     ...charges,poolFee:String(poolFee),remainingAllowance:String(after.allowance),amounts:success?[String(spent),String(received)]:[],
     transactionIndex:String(index),transactionCount:rows.length};

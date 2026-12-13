@@ -55,10 +55,14 @@ for(const name of directV2Cases){
     assert.equal(covered.status,'SUCCESS');
     assert.equal(covered.transactionsRoot,left.block.transactionsRoot);
     assert.equal(covered.receiptsRoot,left.block.receiptsRoot);
+    assert.equal(covered.parentStateRoot,left.parent.stateRoot);
+    assert.equal(covered.stateRoot,left.block.stateRoot);
     assert.equal(covered.coverage,'COVERED');
     assert.equal(covered.prior,'UNCHANGED');
     assert.deepEqual(covered.checkpoint,{number:position.blockNumber,hash:position.blockHash});
     for(const s of [left,right]){
+      assert.deepEqual([...s.proofReads].sort(),[s.parent.hash,s.block.hash].sort());
+      assert.equal(s.methods.filter(m=>m==='eth_getProof').length,4);
       assert(s.methods.includes('eth_getBlockReceipts'));
       assert(s.methods.includes('eth_getBlockByHash'));
       assert(s.methods.filter(m=>m==='eth_getTransactionReceipt').length>=2);
@@ -69,6 +73,49 @@ for(const name of directV2Cases){
     assert.equal(lag.prior,'ORPHANED');
     assert.equal(lag.coverage,'NOT_COVERED');
     assert.deepEqual(lag.checkpoint,{number:String(BigInt(left.anchor.number)),hash:left.anchor.hash});
+    // Even both RPCs reporting the same fee-preserving shift cannot replace
+    // an authenticated balance. Exercise each side of the block separately.
+    for(const revert of [false,true]){
+      // Seal both headers over a different H. Only the H+1 link to the
+      // quoted anchor is false, even with a single provider at H+2.
+      const detached=make({revert,parentOfParent:word(998)});
+      assert.equal(BigInt(detached.block.number),BigInt(detached.anchor.number)+2n);
+      assert.equal(detached.block.parentHash,detached.parent.hash);
+      assert.notEqual(detached.parent.parentHash,detached.anchor.hash);
+      await assert.rejects(read(detached));
+      for(const mutate of [
+        s=>{s.before.balance++;s.after.balance++;},
+        s=>{s.proofs.before.accountProof=[];},
+        s=>{s.proofs.after.accountProof=s.proofs.before.accountProof;},
+        s=>{s.proofs.after.nonce=s.proofs.before.nonce;},
+        s=>{s.parent.requestsHash=word(35);}
+      ]){
+        const pair=[make({revert}),make({revert})];
+        pair.forEach(mutate);
+        await assert.rejects(read(pair[0]),String(mutate));
+        await assert.rejects(witness(...pair),String(mutate));
+      }
+      const unsupported=make({revert}),rpc=unsupported.provider.request;
+      unsupported.provider.request=async req=>{
+        if(req.method==='eth_getProof')throw Object.assign(new Error('unsupported'),{code:-32601});
+        return rpc(req);
+      };
+      await assert.rejects(witness(make({revert}),unsupported));
+      const unpinned=make({revert}),request=unpinned.provider.request;
+      unpinned.provider.request=async req=>req.method==='eth_getProof'
+        ?(req.params[2].blockHash===unpinned.parent.hash?unpinned.proofs.before:unpinned.proofs.after)
+        :request(req);
+      await assert.rejects(read(unpinned));
+    }
+    const drift=make(),original=drift.provider.request;
+    let parentReads=0;
+    drift.provider.request=async req=>{
+      const header=await original(req);
+      return req.method==='eth_getBlockByNumber' && req.params[0]===drift.parent.number && ++parentReads>1
+        ?{...header,requestsHash:word(36)}:header;
+    };
+    await assert.rejects(read(drift));
+    assert(parentReads>=2);
     // Equally shifted balances still reconcile locally. The two readings must agree absolutely.
     const shifted=make();
     shifted.before.buy++;
@@ -161,27 +208,23 @@ for(const name of directV2Cases){
       for(const revert of [false,true]){
         // Recompute the complete fee and payer balance using the same false
         // receipt prices at both RPCs, leaving the real deposit unchanged.
-        const forged=[make({revert}),make({revert})];
+        const forged=[make({revert,payerCharges:repriced}),make({revert,payerCharges:repriced})];
         assert.notEqual(repriced.l1Fee,charges.l1Fee);
-        for(const view of forged){
-          Object.assign(view.receipt,repriced);
-          view.after.balance+=BigInt(charges.l1Fee)-BigInt(repriced.l1Fee);
-        }
+        for(const view of forged)Object.assign(view.receipt,repriced);
         await assert.rejects(read(forged[0]));
         await assert.rejects(witness(...forged));
         // op-geth omits both zero parameters. A zero balance delta alone
         // cannot establish that waiver. Probe gasUsed, not the block or tx gas limit.
         const omitted=(operatorOracle,depositRates={...charges,operatorFeeConstant:'0x0'})=>{
-          const view=make({revert,side:true,operatorOracle,depositRates});
+          const view=make({revert,side:true,operatorOracle,depositRates,payerCharges:{...charges,operatorFee:'0x0'}});
           for(const k of ['operatorFee','operatorFeeScalar','operatorFeeConstant']) delete view.receipt[k];
-          view.after.balance+=BigInt(charges.operatorFee);
           return view;
         };
         const waived=[omitted(word(0)),omitted(word(0))];
         const zero=await witness(...waived);
         assert.equal(zero.status,revert?'REVERTED':'SUCCESS');
         assert.equal(zero.operatorFeeWei,'0');
-        assert.equal(zero.feeWei,String(waived[0].total-BigInt(charges.operatorFee)));
+        assert.equal(zero.feeWei,String(make({revert}).total-BigInt(charges.operatorFee)));
         for(const view of waived) assert(view.operatorReads.includes(view.block.hash));
         for(const bad of [undefined,word(1),'0x0']){
           const peer=omitted(bad);
@@ -204,13 +247,11 @@ for(const name of directV2Cases){
           r=>{r.l1Fee=quantity(BigInt(r.l1Fee)-1n);}
         ]){
           // Both witnesses agree, and the payer's balance is forged to match the claimed fee.
-          const pair=[make({revert}),make({revert})];
-          for(const view of pair){
-            mutate(view.receipt);
-            for(const key of ['l1Fee','operatorFee']){
-              if(view.receipt[key]) view.after.balance+=BigInt(charges[key])-BigInt(view.receipt[key]);
-            }
-          }
+          const claim={...charges};
+          mutate(claim);
+          const payerCharges={...charges,...claim};
+          const pair=[make({revert,payerCharges}),make({revert,payerCharges})];
+          for(const view of pair)mutate(view.receipt);
           await assert.rejects(witness(...pair));
         }
       }
@@ -233,6 +274,9 @@ for(const name of directV2Cases){
           delete state.receipt.operatorFee;
         }
         const result=await read(state);
+        assert.equal(result.parentStateRoot,state.parent.stateRoot);
+        assert.equal(result.stateRoot,state.block.stateRoot);
+        assert.deepEqual([...state.proofReads].sort(),[state.parent.hash,state.block.hash].sort());
         assert.equal(result.status,revert?'REVERTED':'SUCCESS');
         assert.equal(result.spent,revert?'0':p.requiredInput);
         assert.equal(result.received,revert?'0':p.grossBuyAmount);
@@ -249,6 +293,7 @@ for(const name of directV2Cases){
     for(const pending of ['UNKNOWN','SEEN_PENDING','NONCE_CONSUMED']){
       const view=make({pending});
       const result=await read(view);
+      assert(!view.methods.includes('eth_getProof'));
       assert(!view.methods.includes(depositMethod));
       assert(!view.methods.includes('eth_getBlockByHash'));
       assert.equal(result.status,'PENDING');

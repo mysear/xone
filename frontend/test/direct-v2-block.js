@@ -26,6 +26,17 @@ function bytes(n){
   return hex==='0'?'0x':'0x'+hex.padStart(hex.length+hex.length%2,'0');
 }
 
+// A single EOA occupies this synthetic state trie. The entire hashed address
+// fits in the (even-length) leaf path. Freeze the bytes before mutating RPCs.
+export function accountState({keccak256,RLP},address,nonce,funds){
+  const storageHash=keccak256('0x80'),codeHash=keccak256('0x');
+  const account=RLP.encode([bytes(nonce),bytes(funds),storageHash,codeHash]);
+  const leaf=RLP.encode(['0x20'+keccak256(address).slice(2),account]);
+  const proof={address,nonce,balance:'0x'+funds.toString(16),codeHash,storageHash,
+    accountProof:[leaf],storageProof:[]};
+  return {stateRoot:keccak256(leaf),proof};
+}
+
 function transactionBody(t){
   return {type:2,chainId:Number(t.chainId),nonce:t.nonce,gasLimit:t.gas,value:t.value,
     to:t.to,data:t.input,accessList:t.accessList,maxFeePerGas:t.maxFeePerGas,
@@ -76,10 +87,11 @@ function rawReceipt(u,row){
 export function sealBlock(u,b,transactions,rows,op){
   const wires=transactions.map(tx=>rawTransaction(u,tx));
   assert(wires.every((wire,i)=>u.keccak256(wire)===b.transactions[i]));
+  const root=values=>values.length?smallRoot(u,values):u.keccak256('0x80');
   for(const row of rows)row.logsBloom=bloom(u,row.logs);
   Object.assign(b,{
     sha3Uncles:u.keccak256('0xc0'),miner:'0x'+'ce'.repeat(20),
-    transactionsRoot:smallRoot(u,wires),receiptsRoot:smallRoot(u,rows.map(r=>rawReceipt(u,r))),
+    transactionsRoot:root(wires),receiptsRoot:root(rows.map(r=>rawReceipt(u,r))),
     logsBloom:bloom(u,rows.flatMap(r=>r.logs)),difficulty:op?'0x0':'0x2',
     extraData:op?'0x01000000fa000000020000000000000000':'0x'+'11'.repeat(97),
     mixHash:word(op?88:0),nonce:'0x0000000000000000',withdrawalsRoot:word(61),

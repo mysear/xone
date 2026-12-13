@@ -1279,7 +1279,7 @@ $('directV2WalletCheck').addEventListener('click',async()=>{
       if(!current()) throw new Error();
     }
     await checkDirectV2(p,q);
-    const {verifyDirectV2Wallet}=await import('./evm-wallet.js?v=direct-v2-witness');
+    const {verifyDirectV2Wallet}=await import('./evm-wallet.js?v=direct-v2-account');
     if(!current()) throw new Error();
     const result=await verifyDirectV2Wallet(provider,p,q,preparedEvmFields(),chain(),evmFees(),current);
     await checkDirectV2(p,q);
@@ -1333,7 +1333,7 @@ $('directV2Sign').addEventListener('click',async()=>{
   $('directV2WalletStatus').textContent='正在复核交易并请求钱包仅签名…';
   try{
     await checkDirectV2(p,q);
-    const {signDirectV2Wallet,directV2ReviewPackage}=await import('./evm-wallet.js?v=direct-v2-witness');
+    const {signDirectV2Wallet,directV2ReviewPackage}=await import('./evm-wallet.js?v=direct-v2-account');
     if(!current()) throw new Error();
     const signed=await signDirectV2Wallet(provider,p,q,preparedEvmFields(),chain(),evmFees(),current);
     if(!current()) throw new Error();
@@ -1797,7 +1797,7 @@ function witnessOptions(prefix){
 function receiptWitness(url,signal){
   const allowed=new Set(['eth_chainId','eth_getBlockByNumber','eth_getBlockByHash','eth_getTransactionReceipt',
     'eth_getTransactionByHash','eth_getTransactionByBlockHashAndIndex','eth_getBlockReceipts',
-    'eth_call','eth_getCode','eth_getBalance','eth_getTransactionCount']);
+    'eth_call','eth_getCode','eth_getBalance','eth_getTransactionCount','eth_getProof']);
   let sequence=0,budget=32*1024*1024;
   return {async request({method,params=[]}){
     if(!allowed.has(method) || signal.aborted) throw new Error();
@@ -1917,7 +1917,7 @@ function bindReceiptReview(prefix){
       const pack=parseQuoteResponse(new TextDecoder('utf-8',{fatal:true}).decode(bytes));
       if(pack.transactionHash!==hash) throw new Error();
       const {reviewRouter02WalletReceipt,reviewRouter02Witness,reviewDirectV2WalletReceipt,reviewDirectV2Witness}=
-        await import('./evm-wallet.js?v=direct-v2-witness');
+        await import('./evm-wallet.js?v=direct-v2-account');
       if(!current()) throw new Error();
       matched=true;
       status.textContent=options?'正在向两个节点核账并检查 finalized 标签…':'正在向钱包节点查询回执与历史状态…';
@@ -1934,7 +1934,9 @@ function bindReceiptReview(prefix){
           (direct?' · 剩余授权 '+r.remainingAllowance+' · 池外转出手续费 '+r.poolFee+'（卖币最小单位）'+
             (pack.quote.chainKey==='evm:56' && r.status==='SUCCESS'?'，BSC Pancake 手续费留在池内，未计入池外转出额。':'')+
             ' · 执行费 '+r.executionFeeWei+' wei · L1 数据费 '+r.l1FeeWei+' wei · 运营费 '+r.operatorFeeWei+' wei':'')+
-          (direct?' · 交易根 '+r.transactionsRoot+' · 收据根 '+r.receiptsRoot:'')+
+          (direct?' · 交易根 '+r.transactionsRoot+' · 收据根 '+r.receiptsRoot+
+            ' · 父块状态根 '+r.parentStateRoot+' · 收录块状态根 '+r.stateRoot+
+            ' · 付款人原生余额与 nonce 已验证，代币余额及授权仍依赖节点查询。':'')+
           (direct && r.attributesTransactionHash?' · L1 属性交易 '+r.attributesTransactionHash+
             ' · 来源哈希 '+r.attributesSourceHash:'')+
           (options?witnessSummary(r):' · 尚未确认最终性。');

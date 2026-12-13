@@ -264,7 +264,8 @@ async function exercise(browser,name){
     assert(!mock.methods.slice(calls).some(m=>['eth_accounts','eth_requestAccounts','eth_signTransaction'].includes(m)));
     mock.mode='dual receipt';
     const code={...directV2Codes(options.chains[0]),[fields.caller]:'0x'};
-    const make=(revert=false)=>ledger(ethers.utils,{ready,fields,options},signed,code,charges,{side:true,revert});
+    const make=(revert=false,payerCharges=charges)=>ledger(ethers.utils,{ready,fields,options},signed,code,charges,
+      {side:true,revert,payerCharges});
     mock.mined=make();
     let peer=make();
     const url='https://direct-v2-witness.invalid/rpc';
@@ -304,13 +305,17 @@ async function exercise(browser,name){
       for(const expected of [mock.hash,'所填原区块哈希与规范链不符','未独立验证最终性','实付 '+spent+'（',
         '实收 '+received+'（','未使用额度 '+unused+' ·','网络费合计 '+peer.total+' wei',
         'L1 数据费 '+l1FeeWei+' wei','运营费 '+operatorFeeWei+' wei',
-        '交易根 '+peer.block.transactionsRoot,'收据根 '+peer.block.receiptsRoot]) assert(summary.includes(expected));
+        '交易根 '+peer.block.transactionsRoot,'收据根 '+peer.block.receiptsRoot,
+        '父块状态根 '+peer.parent.stateRoot,'收录块状态根 '+peer.block.stateRoot,
+        '付款人原生余额与 nonce 已验证，代币余额及授权仍依赖节点查询']) assert(summary.includes(expected));
       if(!ready.opFees && !revert) assert(summary.includes('BSC Pancake 手续费留在池内'));
       if(ready.opFees){
         assert(summary.includes('L1 属性交易 '+peer.deposit.hash));
         assert(summary.includes('来源哈希 '+peer.deposit.sourceHash));
       }else assert(!summary.includes('L1 属性交易'));
       for(const view of [mock.mined,peer]){
+        assert.deepEqual([...view.proofReads].sort(),[view.parent.hash,view.block.hash].sort());
+        assert.equal(view.methods.filter(m=>m==='eth_getProof').length,4);
         assert(view.methods.includes('eth_getBlockReceipts'));
         assert(view.methods.includes('eth_getBlockByHash'));
         assert(view.methods.filter(m=>m==='eth_getTransactionReceipt').length>=2);
@@ -318,13 +323,23 @@ async function exercise(browser,name){
       }
       const {hash:blockHash,transactionsRoot,receiptsRoot}=peer.block;
       return {status,spent,received,unused,feeWei:String(peer.total),l1FeeWei,operatorFeeWei,
-        blockHash,transactionsRoot,receiptsRoot};
+        blockHash,transactionsRoot,receiptsRoot,parentStateRoot:peer.parent.stateRoot,stateRoot:peer.block.stateRoot};
     }
     const success=await settlement(false);
     mock.mode='agreed forged side transaction';
     for(const view of [mock.mined,peer])view.full.transactions.at(-1).nonce='0x2';
     await page.click('#directV2ReceiptCheck');
     await receipt.filter({hasText:'双节点核账未通过'}).waitFor();
+    mock.mode='agreed shifted payer balances';
+    mock.mined=make();
+    peer=make();
+    for(const view of [mock.mined,peer]){
+      view.before.balance++;
+      view.after.balance++;
+    }
+    await page.click('#directV2ReceiptCheck');
+    await receipt.filter({hasText:'双节点核账未通过'}).waitFor();
+    assert(!(await receipt.textContent()).includes('付款人原生余额与 nonce 已验证'));
     mock.mined=make();
     peer=make();
     peer.after.buy++;
@@ -339,12 +354,16 @@ async function exercise(browser,name){
     assert.equal(success.transactionsRoot,reverted.transactionsRoot);
     assert.notEqual(success.receiptsRoot,reverted.receiptsRoot);
     assert.notEqual(success.blockHash,reverted.blockHash);
+    mock.mode='reverted swap with displaced payer proof';
+    peer.proofs.after.accountProof=peer.proofs.before.accountProof;
+    await page.click('#directV2ReceiptCheck');
+    await receipt.filter({hasText:'双节点核账未通过'}).waitFor();
+    assert(!(await receipt.textContent()).includes('REVERTED'));
     if(charges){
       mock.mode='agreed forged L1 price, fee and payer balance';
-      for(const view of [mock.mined,peer]){
-        Object.assign(view.receipt,repriced);
-        view.after.balance+=BigInt(charges.l1Fee)-BigInt(repriced.l1Fee);
-      }
+      mock.mined=make(true,repriced);
+      peer=make(true,repriced);
+      for(const view of [mock.mined,peer])Object.assign(view.receipt,repriced);
       await page.click('#directV2ReceiptCheck');
       await receipt.filter({hasText:'双节点核账未通过'}).waitFor();
     }
