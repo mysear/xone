@@ -1,8 +1,7 @@
 //! Temporary signatures stay in memory and are only piped to the local VM.
 //! Keep these cases separate from the serializable fixed-grid report.
-use super::signed;
+use super::signed::{self, Case};
 use alloy_primitives::keccak256;
-use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
     ffi::OsStr,
@@ -14,13 +13,6 @@ use xone_simulation::lfj_settlement::reconcile;
 
 #[path = "lfj_block.rs"]
 mod block;
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct Case {
-    pub latest: Value,
-    pub signed_transaction: String,
-}
 
 pub(super) fn run(script: &OsStr, reports: &Path, cases: &[Case]) {
     let mut child = Command::new("node")
@@ -39,7 +31,7 @@ pub(super) fn run(script: &OsStr, reports: &Path, cases: &[Case]) {
     let stdout = std::str::from_utf8(&output.stdout)
         .unwrap()
         .to_ascii_lowercase();
-    let fees: LfjFees = serde_json::from_value(signed::fees()).unwrap();
+    let fees: LfjFees = serde_json::from_value(signed::fees(signed::SINGLE_CAP)).unwrap();
     for (index, (case, pair)) in cases.iter().zip(observations).enumerate() {
         let wire = &case.signed_transaction;
         assert!(!stdout.contains(&wire[2..]));

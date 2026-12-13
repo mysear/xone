@@ -241,16 +241,20 @@ done
   export XONE_AVALANCHE_OUTPUT="$out/quotes.json"
   export XONE_LFJ_V3_BOTH=1
   XONE_LFJ_V3_EXECUTOR_JSON="$(node "$tools/lfj_v3.cjs" --compile)"
-  export XONE_LFJ_V3_EXECUTOR_JSON RUST_MIN_STACK=16777216
+  XONE_LFJ_V3_RUNTIME="$(node "$tools/lfj_v3.cjs" --runtime)"
+  test -n "$XONE_LFJ_V3_RUNTIME"
+  export XONE_LFJ_V3_RUNTIME XONE_LFJ_V3_EXECUTOR_JSON RUST_MIN_STACK=16777216
   (cd dex-router && cargo test --locked -p xone-quote-api --test mixed_pair_v3_exact_out -- archived_avalanche_lfj_v3_multihop --ignored --exact --nocapture)
-  python3.11 "$tools/grid_avalanche_paths.py" "$XONE_AVALANCHE_OUTPUT" "$XONE_AVALANCHE_WINDOW" "$out/math.json" --require-build --require-both
+  python3.11 "$tools/grid_avalanche_paths.py" "$XONE_AVALANCHE_OUTPUT" "$XONE_AVALANCHE_WINDOW" "$out/math.json" --require-build --require-both --require-rpc
   node "$tools/lfj_v3.cjs" "$XONE_AVALANCHE_OUTPUT" "$XONE_AVALANCHE_WINDOW" "$out/vm.json"
 )
 ```
 
 两笔 ExactOut 分别以 BTC.b 和 USDT 付款，中间币为 USDC。独立整数复算限定于归档 LFJ 活跃价格档和 V3 当前流动性区间。正向第一跳交付 1,000,845，第二跳使用 1,000,606，余下 239 个 USDC 最小单位退回付款人。反向第一跳全部交给第二跳。两笔均按最小单位核对授权、扣款和最终到账。回放使用受控代币。V3 费用累计槽 1、2 未归档，回放时按零值建模，仅验证未跨初始化 tick 的成交金额。V3 工厂摘要取自部署目录，无法据此证明线上部署、网络费或主网结算。
 
-设置 `XONE_LFJ_V3_BOTH=1` 后还会以 3,315 个 BTC.b 最小单位和 303,375 个 USDT 最小单位发起两笔 ExactIn，滑点设为 50 个基点。第一跳实收须全部进入第二跳。复验原有两笔 ExactOut 时，取消设置该变量并省略 `--require-both`。
+设置 `XONE_LFJ_V3_BOTH=1` 后还会以 3,315 个 BTC.b 最小单位和 303,375 个 USDT 最小单位发起两笔 ExactIn，滑点设为 50 个基点。第一跳实收须全部进入第二跳。
+
+`XONE_LFJ_V3_RUNTIME` 启用本地 RPC 和临时身份验签专项。USDT 代理、实现和 V3 工厂的代码取自 Go 高度 99,661,976 的测试归档，用于核对部署摘要。报价与两池状态仍取自 32,617,510。账户资金、授权、Gas 估计和下一块区块头均由测试服务提供，无法作为报价块完整部署或主网最新状态的证据。只复验模板时，跳过设置 `XONE_LFJ_V3_RUNTIME` 并省略 `--require-rpc`。若只需原有两笔 ExactOut，再取消设置 `XONE_LFJ_V3_BOTH` 并省略 `--require-both`。
 
 ### Base 双池整单执行回放
 

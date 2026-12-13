@@ -10,6 +10,7 @@ const {gunzipSync} = require('node:zlib');
 const {createHash} = require('node:crypto');
 const runtime = require('node:module').createRequire(path.resolve(__dirname, '../../.runtime/stable-reference/package.json'));
 const ganache = runtime('ganache');
+const {ethers} = runtime('ethers');
 const {compile} = require('./base_execution.cjs');
 const {address, word, codeHash} = require('./grid_v3.cjs');
 const {mapping, packed} = require('./grid_lfj.cjs');
@@ -17,6 +18,28 @@ const target = '0x0000000000000000000000000000000000002230';
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 const witnessHash = 'c6b4cc972c7831a8b38fc4a74e8a46cc73e7646f79a01212490f0b6070e060b8';
 const rpcHash = '6f67699f5001eef0f2184e6938c5fb1a76dd40c335f667cac7693837aa6486b3';
+
+function verifyRpc({funding, simulation, latest, latestCall}, amounts) {
+    for (const {lfjSimulation: result} of [simulation, latest]) {
+        assert.deepEqual([result.spent, result.received, result.intermediateSurplus], amounts);
+    }
+    const [{to, data, gas, nonce, chainId, value, maxFeePerGas, maxPriorityFeePerGas, accessList}] = latestCall;
+    const unsignedTransaction = ethers.utils.serializeTransaction({
+        type: 2, chainId: Number(chainId), nonce: Number(nonce), gasLimit: gas, maxFeePerGas,
+        maxPriorityFeePerGas, accessList, to, data, value,
+    });
+    const {gasUnits, baseFeePerGas} = latest.lfjSimulation.gasEstimate;
+    const base = BigInt(baseFeePerGas) * BigInt(gasUnits);
+    const priority = BigInt(maxPriorityFeePerGas) * BigInt(gasUnits);
+    const maximum = BigInt(gas) * BigInt(maxFeePerGas);
+    assert.deepEqual(latest.lfjFees, {unsignedTransaction, status: 'ESTIMATED', nonce: String(BigInt(nonce)),
+        gasLimit: String(BigInt(gas)), maxFeePerGas: String(BigInt(maxFeePerGas)),
+        maxPriorityFeePerGas: String(BigInt(maxPriorityFeePerGas)), baseFee: String(base),
+        priorityFee: String(priority), totalFee: String(base + priority), maximumFunding: String(maximum),
+        nativeBalanceCoversMaximum: BigInt(latest.callerNativeBalance) >= maximum});
+    return {funding_hash: funding.buildHash, simulation_hash: simulation.buildHash,
+        latest_hash: latest.buildHash, unsigned_hash: ethers.utils.keccak256(unsignedTransaction)};
+}
 
 function archive(block, pair) {
     const witness = fs.readFileSync(process.env.XONE_AVALANCHE_WITNESS);
@@ -114,7 +137,7 @@ async function run(raw, orders, last, compiled) {
         if (data.opcode.name === 'SSTORE') writes.set(account + word(data.stack.at(-1)), BigInt(data.stack.at(-2)));
     });
     const rows = [];
-    for (const [index, {request: req, response: q, build}] of orders.entries()) {
+    for (const [index, {request: req, response: q, build, rpc: evidence}] of orders.entries()) {
         const first = index % 2 === 0;
         const exactIn = req.kind === 'EXACT_IN';
         assert.equal(req.kind, index < 2 ? 'EXACT_OUT' : 'EXACT_IN');
@@ -166,9 +189,10 @@ async function run(raw, orders, last, compiled) {
         reads.clear();
         writes.clear();
         executed.clear();
-        const result = await call(build.transaction.data);
+        const result = evidence ? await rpc('eth_call', evidence.call[0], 'latest') : await call(build.transaction.data);
         if (exactIn) assert.equal(result, boundary);
-        assert.deepEqual(abi.decodeFunctionResult(method, result).map(String), [dx, dy, refund].map(String));
+        const observed = abi.decodeFunctionResult(method, result).map(String);
+        assert.deepEqual(observed, [dx, dy, refund].map(String));
         for (const addr of [lb, s.implementation, v3]) assert(executed.has(addr));
         for (const key of reads) assert(installed.has(key) || modeled.some(k => v3 + k === key), 'unknown slot ' + key);
         const balance = (token, account, n) => assert.equal(writes.get(token + mapping(account, 0)), n);
@@ -183,6 +207,7 @@ async function run(raw, orders, last, compiled) {
         balance(usd, first ? v3 : lb, (first ? liquidity : BigInt(s.raw_reserve1)) + mid);
         balance(buy, first ? v3 : lb, (first ? liquidity : BigInt(s.raw_reserve0)) - dy);
         rows.push({kind: req.kind, lfj_first: first, binding_hash: build.bindingHash, spent: String(dx), received: String(dy),
+            rpc: evidence ? verifyRpc(evidence, observed) : undefined,
             intermediate_input: String(mid), intermediate_delivered: String(gross), returned_to_payer: String(refund),
             minimum_output: String(wanted), preserved_executor_balance: String(seed),
             output_surplus: String(surplus), pool_reads: [...reads], rejected: [...Object.keys(rejects),
@@ -195,7 +220,9 @@ async function run(raw, orders, last, compiled) {
 
 async function main() {
     const compiled = compile('LfjV3Swap', target);
+    if (process.argv.length === 3 && process.argv[2] === '--runtime') return console.log(compiled.runtime);
     if (process.argv.length === 3 && process.argv[2] === '--compile') return console.log(JSON.stringify(compiled.config));
+    if (process.env.XONE_LFJ_V3_RUNTIME) assert.equal(process.env.XONE_LFJ_V3_RUNTIME, compiled.runtime);
     assert.equal(process.argv.length, 5);
     const [quotes, window, output] = process.argv.slice(2);
     const inputs = [quotes, window].map(file => fs.readFileSync(file));

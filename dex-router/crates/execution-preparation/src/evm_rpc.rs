@@ -17,7 +17,9 @@ use xone_execution_plan::{
 mod base_split_fees;
 mod base_split_signed;
 mod lfj_single;
-pub use lfj_single::{observe_lfj_single, preflight_lfj_single, LfjFees, LfjObservation, LfjPreflight};
+pub use lfj_single::{
+    observe_lfj_single, observe_lfj_v3, preflight_lfj_single, LfjFees, LfjObservation, LfjPreflight,
+};
 pub use base_split_fees::{estimate_base_v3_split, BaseSplitFeeEstimate, BaseSplitFees};
 pub use base_split_signed::{
     base_split_deposit_parameters, estimate_signed_base_v3_split, BaseSplitSignedFees,

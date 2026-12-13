@@ -6,6 +6,8 @@ use xone_quote_api::Api;
 
 #[path = "mixed_pair_v3_exact_out/base_receipt.rs"]
 mod base_receipt;
+#[path = "mixed_pair_v3_exact_out/lfj_v3_rpc.rs"]
+mod lfj_v3_rpc;
 
 const CHAINS: [&str; 3] = ["evm:8453", "evm:10", "evm:56"];
 const POLICY: &str = "MIXED_PAIR_V3_SINGLE_ROUTE_EXTERNAL_CALLBACK_FUNDING";
@@ -48,15 +50,20 @@ fn configured_snapshot(
     cfg.config.routing.split_parts = parts;
     cfg.config.routing.max_allocation_evaluations = max_evaluations;
     cfg.config.api.quote_timeout_ms = 30000;
-    if let Some(executor) = executor {
-        assert_eq!(chain, BASE);
-        cfg.token = "base-split-regression-test-operator".into();
+    let mixed = chain == AVAX && std::env::var_os("XONE_LFJ_V3_RUNTIME").is_some();
+    if executor.is_some() || mixed {
+        let (admin, tenant) = if mixed {
+            ("lfj-regression-test-operator", lfj_v3_rpc::TENANT)
+        } else {
+            ("base-split-regression-test-operator", BASE_TENANT)
+        };
+        cfg.token = admin.into();
         cfg.config.api.auth_token.clone_from(&cfg.token);
         cfg.config.api.tenants.insert(
             "observer".into(),
             xone_config::TenantPolicy {
-                auth_token: BASE_TENANT.into(),
-                allowed_chains: vec![BASE.into()],
+                auth_token: tenant.into(),
+                allowed_chains: vec![chain.clone()],
                 allowed_sources: vec![snapshot.source.clone()],
                 allowed_liquidity_sources: vec!["local-amm".into()],
                 allowed_modes: vec!["EXACT_IN".into(), "EXACT_OUT".into()],
@@ -65,6 +72,9 @@ fn configured_snapshot(
                 simulation_requests_per_minute: 30,
             },
         );
+    }
+    if let Some(executor) = executor {
+        assert_eq!(chain, BASE);
         cfg.config
             .simulation
             .allowed_targets
@@ -2112,10 +2122,30 @@ async fn avalanche_build(api: &Api, q: &Value, req: &Value) -> Value {
         json!({"checkLfjFunding":true}),
         json!({"checkLfjSimulation":true}),
         json!({"checkLfjLatest":base_fee_request()}),
-        json!({"checkBaseFunding":true}),
     ] {
-        post_build_as(api, q, &body, 422, unsupported, &api.config.token).await;
+        let mut offline = api.clone();
+        std::sync::Arc::make_mut(&mut offline.config).config.chains[0]
+            .rpc_urls
+            .clear();
+        post_build_as(
+            &offline,
+            q,
+            &body,
+            422,
+            Some("PREPARATION_RPC_NOT_CONFIGURED"),
+            &api.config.token,
+        )
+        .await;
     }
+    post_build_as(
+        api,
+        q,
+        &json!({"checkBaseFunding":true}),
+        422,
+        unsupported,
+        &api.config.token,
+    )
+    .await;
     for missing in [true, false] {
         let mut disabled = api.clone();
         let config = &mut std::sync::Arc::make_mut(&mut disabled.config).config;
@@ -2125,6 +2155,15 @@ async fn avalanche_build(api: &Api, q: &Value, req: &Value) -> Value {
                 .api
                 .lfj_single_execution
                 .insert(AVAX.into(), executor);
+            post_build_as(
+                &disabled,
+                q,
+                &json!({"checkLfjSimulation":true}),
+                422,
+                unsupported,
+                &api.config.token,
+            )
+            .await;
         } else {
             config.simulation.allowed_targets.clear();
         }
@@ -2254,6 +2293,9 @@ async fn archived_avalanche_lfj_v3_multihop() {
             row["build"] = avalanche_build(&api, &row["response"], &row["request"]).await;
         }
         rows.push(row);
+    }
+    if let Ok(runtime) = std::env::var("XONE_LFJ_V3_RUNTIME") {
+        lfj_v3_rpc::verify(&api, &mut rows, &runtime).await;
     }
     if let Some(path) = std::env::var_os("XONE_AVALANCHE_OUTPUT") {
         write_archive(path, &Value::Array(rows));

@@ -268,6 +268,37 @@ pub fn authenticate_lfj_single(
     authenticated_lfj_call(tx, fees, expected_hash, signed).map(|call| call.signing)
 }
 
+/// Verify the external signature over the rebuilt two-hop transaction. The
+/// caller compares this payload with the nonce-pinned unsigned transaction.
+pub fn authenticate_lfj_v3(
+    tx: &xone_execution_plan::Transaction,
+    fees: &xone_execution_preparation::evm_rpc::LfjFees,
+    expected_hash: &str,
+    signed: &str,
+) -> Result<String> {
+    let mismatch = || err("LFJ_V3_SIGNED_MISMATCH");
+    let data = tx.data.strip_prefix("0x").ok_or_else(mismatch)?;
+    let hex_len = |words: usize| 2 * (4 + words * 32);
+    let (signature, words) = match data.len() {
+        n if n == hex_len(6) => (
+            "executeExactIn(bool,address,address,uint256,uint256,uint256)",
+            6,
+        ),
+        n if n == hex_len(9) => (
+            "execute(bool,address,address,uint256,uint256,uint256,uint256,uint256,uint256)",
+            9,
+        ),
+        _ => return Err(mismatch()),
+    };
+    let selector = hex::encode(&keccak256(signature.as_bytes())[..4]);
+    if !data.starts_with(&selector) {
+        return Err(mismatch());
+    }
+    authenticate_bound_call(tx, fees, expected_hash, signed, 43114, words)
+        .map(|call| call.signing)
+        .map_err(|_| mismatch())
+}
+
 pub(crate) struct AuthenticatedCall {
     wire: Vec<u8>,
     signing: String,

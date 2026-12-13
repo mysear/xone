@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use std::time::Instant;
 use xone_domain::{err, hash, Result};
 use xone_execution_plan::{
-    lfj_single::{self, BoundSwap, Executor},
+    lfj_single::{self, Executor},
     lfj_v3,
 };
 use xone_execution_preparation::evm_rpc::{self, LfjFees, LfjObservation};
@@ -72,7 +72,7 @@ pub(super) async fn build(
     };
     let combined = lfj_v3::matches_route(edges);
     let executor = match (combined, mixed, single) {
-        (true, Some(executor), _) if matches!(mode, Mode::Template) => executor,
+        (true, Some(executor), _) => executor,
         (false, _, Some(executor)) if lfj_single::matches_route(edges) => executor,
         _ => return Ok(None),
     };
@@ -104,12 +104,15 @@ pub(super) async fn build(
         target: executor.target.clone(),
         code_sha256: executor.code_sha256.clone(),
     };
-    let response = if combined {
-        api.replay_for_build(deadline, || mixed_template(&cached, &executor))
-            .map_err(failure)?
+    let bound = api
+        .replay_for_build(deadline, || bind(&cached, &executor, combined))
+        .map_err(failure)?;
+    let observation = if matches!(mode, Mode::Template) {
+        None
     } else {
-        single_build(api, &cached, &executor, deadline, mode, &check).await?
+        Some(observe(api, &cached, &bound, deadline, mode, &check).await?)
     };
+    let response = template(&cached, &bound, observation.as_ref(), mode).map_err(failure)?;
     api.check_cached_state_policy(view, q, deadline)
         .await
         .map_err(failure)?;
@@ -121,98 +124,133 @@ pub(super) async fn build(
     Ok(Some(response))
 }
 
-async fn single_build(
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+enum Binding {
+    Single(lfj_single::BoundSwap),
+    Mixed(lfj_v3::BoundSwap),
+}
+
+impl Binding {
+    fn signature_error(&self) -> xone_domain::Error {
+        err(match self {
+            Self::Single(_) => "LFJ_SINGLE_SIGNED_MISMATCH",
+            Self::Mixed(_) => "LFJ_V3_SIGNED_MISMATCH",
+        })
+    }
+
+    fn authenticate(&self, request: &SignedRequest) -> Result<String> {
+        use xone_simulation::op_transaction::{authenticate_lfj_single, authenticate_lfj_v3};
+        let (tx, digest) = match self {
+            Self::Single(b) => (&b.transaction, &b.binding_hash),
+            Self::Mixed(b) => (&b.transaction, &b.binding_hash),
+        };
+        if &request.binding_hash != digest {
+            return Err(self.signature_error());
+        }
+        let authenticate = match self {
+            Self::Single(_) => authenticate_lfj_single,
+            Self::Mixed(_) => authenticate_lfj_v3,
+        };
+        authenticate(
+            tx,
+            &request.fees,
+            &request.transaction_hash,
+            &request.signed_transaction,
+        )
+    }
+}
+
+async fn observe(
     api: &Api,
     cached: &Selection,
-    executor: &Executor,
+    bound: &Binding,
     deadline: Instant,
     mode: Mode<'_>,
     check: impl Fn() -> Result<()>,
-) -> std::result::Result<Value, HttpError> {
+) -> std::result::Result<LfjObservation, HttpError> {
     let config = &api.config.config;
     let view = cached.view();
     let q = cached.response();
-    let bound = api
-        .replay_for_build(deadline, || bind(cached, executor))
-        .map_err(failure)?;
-    let observation = if matches!(mode, Mode::Template) {
-        None
-    } else {
-        let chain = config
-            .chains
-            .iter()
-            .find(|c| c.key == CHAIN)
-            .ok_or_else(|| failure(err("PREPARATION_RPC_NOT_CONFIGURED")))?;
-        let [url] = chain.rpc_urls.as_slice() else {
-            return Err(failure(err("PREPARATION_RPC_NOT_CONFIGURED")));
-        };
-        let pool = view
-            .pools
-            .iter()
-            .find(|p| bound.pool_state_hashes.contains_key(&p.pool_id))
-            .ok_or_else(|| failure(err("MISSING_POOL")))?;
-        let _permit = api
-            .permits
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| failure(err("RATE_LIMITED")))?;
-        let signed_payload = if let Mode::Signed(request) = mode {
-            if request.binding_hash != bound.binding_hash {
-                return Err(failure(err("LFJ_SINGLE_SIGNED_MISMATCH")));
-            }
-            Some(
-                xone_simulation::op_transaction::authenticate_lfj_single(
-                    &bound.transaction,
-                    &request.fees,
-                    &request.transaction_hash,
-                    &request.signed_transaction,
-                )
-                .map_err(failure)?,
-            )
-        } else {
-            None
-        };
-        api.check_cached_state_policy(view, q, deadline)
-            .await
-            .map_err(failure)?;
-        check().map_err(failure)?;
-        let observed = if let Some(fees) = mode.fees() {
-            evm_rpc::preflight_lfj_single(
-                url,
-                &chain.genesis_hash,
-                &view.reference,
-                pool,
-                &bound,
-                fees,
-                deadline,
-            )
-            .await
-        } else {
-            evm_rpc::observe_lfj_single(
-                url,
-                &chain.genesis_hash,
-                &view.reference,
-                pool,
-                &bound,
-                matches!(mode, Mode::Simulation),
-                deadline,
-            )
-            .await
-        }
-        .map_err(failure)?;
-        check().map_err(failure)?;
-        if let Some(unsigned) = signed_payload {
-            if observed
-                .preflight
-                .as_ref()
-                .is_none_or(|f| f.unsigned_transaction != unsigned)
-            {
-                return Err(failure(err("LFJ_SINGLE_SIGNED_MISMATCH")));
-            }
-        }
-        Some(observed)
+    let chain = config
+        .chains
+        .iter()
+        .find(|c| c.key == CHAIN)
+        .ok_or_else(|| failure(err("PREPARATION_RPC_NOT_CONFIGURED")))?;
+    let [url] = chain.rpc_urls.as_slice() else {
+        return Err(failure(err("PREPARATION_RPC_NOT_CONFIGURED")));
     };
-    template(q, &bound, observation.as_ref(), mode).map_err(failure)
+    let _permit = api
+        .permits
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| failure(err("RATE_LIMITED")))?;
+    let signed_payload = if let Mode::Signed(request) = mode {
+        Some(bound.authenticate(request).map_err(failure)?)
+    } else {
+        None
+    };
+    api.check_cached_state_policy(view, q, deadline)
+        .await
+        .map_err(failure)?;
+    check().map_err(failure)?;
+    let observed = match bound {
+        Binding::Mixed(b) => {
+            evm_rpc::observe_lfj_v3(
+                url,
+                &chain.genesis_hash,
+                &view.reference,
+                &view.pools,
+                b,
+                !matches!(mode, Mode::Funding),
+                mode.fees(),
+                deadline,
+            )
+            .await
+        }
+        Binding::Single(b) => {
+            let pool = view
+                .pools
+                .iter()
+                .find(|p| b.pool_state_hashes.contains_key(&p.pool_id))
+                .ok_or_else(|| failure(err("MISSING_POOL")))?;
+            if let Some(fees) = mode.fees() {
+                evm_rpc::preflight_lfj_single(
+                    url,
+                    &chain.genesis_hash,
+                    &view.reference,
+                    pool,
+                    b,
+                    fees,
+                    deadline,
+                )
+                .await
+            } else {
+                evm_rpc::observe_lfj_single(
+                    url,
+                    &chain.genesis_hash,
+                    &view.reference,
+                    pool,
+                    b,
+                    matches!(mode, Mode::Simulation),
+                    deadline,
+                )
+                .await
+            }
+        }
+    }
+    .map_err(failure)?;
+    check().map_err(failure)?;
+    if let Some(unsigned) = signed_payload {
+        if observed
+            .preflight
+            .as_ref()
+            .is_none_or(|f| f.unsigned_transaction != unsigned)
+        {
+            return Err(failure(bound.signature_error()));
+        }
+    }
+    Ok(observed)
 }
 
 fn check_exact_in(c: &super::Cached) -> Result<()> {
@@ -260,95 +298,73 @@ fn check_exact_out(c: &exact_out::ExactOutCached) -> Result<()> {
     Ok(())
 }
 
-fn mixed_template(cached: &Selection, executor: &Executor) -> Result<Value> {
-    let q = cached.response();
-    let ctx = cached.context();
-    let view = cached.view();
-    let (bound, surplus) = match cached {
-        Selection::ExactIn(c) => {
-            check_exact_in(c)?;
-            let bound = lfj_v3::bind_exact_in(&c.plan, &view.pools, executor, now_ms())?;
-            if q["routeSettlements"][0]["amounts"]
-                != json!([bound.max_input, bound.mid_input, bound.expected_output])
-                || q.get("intermediateSurplus").is_some()
-                || q.get("outputSurplus").is_some()
-            {
-                return Err(err("EXECUTION_ALLOCATION_MISMATCH"));
-            }
-            (bound, json!({}))
-        }
-        Selection::ExactOut(c) => {
-            check_exact_out(c)?;
-            let bound = lfj_v3::bind_exact_out(&c.plan, &view.pools, executor, now_ms())?;
-            if q["outputSurplus"] != json!(bound.output_surplus) {
-                return Err(err("EXECUTION_ALLOCATION_MISMATCH"));
-            }
-            (bound, q["intermediateSurplus"].clone())
-        }
-    };
-    if q["consumedIn"] != json!(bound.max_input)
-        || q["grossBuyAmount"] != json!(bound.expected_output)
-        || q["minBuyAmount"] != json!(bound.min_output)
-        || q["refund"] != "0"
-        || q["planHash"] != bound.plan_hash
-        || q["snapshotRef"] != json!(view.reference)
-        || q["quoteViewId"] != view.view_id
-        || q["chainKey"] != CHAIN
-    {
-        return Err(err("EXECUTION_ALLOCATION_MISMATCH"));
-    }
-    let a = &bound.allowance;
-    let approval = evm_approval::Requirement {
-        token: a.token.clone(),
-        owner: a.owner.clone(),
-        spender: a.spender.clone(),
-        input: a.amount.clone(),
-    }
-    .disclose(None, &bound.binding_hash, "QUOTE_PLAN");
-    let mut result = json!({
-        "quoteId":q["quoteId"], "quoteKind":q["kind"], "quoteViewId":q["quoteViewId"],
-        "snapshotRef":q["snapshotRef"], "planHash":bound.plan_hash,
-        "executionBindingHash":q["executionBindingHash"], "costsHash":q["executionBinding"]["costsHash"],
-        "routeSettlementHash":q["routeSettlementHash"], "executionAdapterVersion":"xone-lfj-v3/1",
-        "binding":bound, "bindingHash":bound.binding_hash, "transaction":bound.transaction,
-        "intermediateSurplus":surplus, "intermediateSurplusRecipient":ctx.caller,
-        "outputSurplus":bound.output_surplus, "recipient":ctx.recipient,
-        "authority":"QUOTE_PLAN", "deploymentVerified":false, "callerApproval":approval,
-        "callerBalance":{"owner":a.owner, "token":a.token, "requiredInput":a.amount,
-            "status":"UNKNOWN", "observedBalance":null, "authority":"QUOTE_PLAN"},
-        "executorFee":{"amount":"0","recipient":null},
-        "verified":false, "ready":false, "productionReady":false, "independentExecutionVerified":false,
-        "requiresSignature":true, "signed":false, "submitted":false,
-        "blockers":["INDEPENDENT_EXECUTION_REQUIRED","DEPLOYMENT_UNVERIFIED","CALLER_BALANCE_REQUIRED",
-            "CALLER_APPROVAL_REQUIRED","NATIVE_FEES_UNVERIFIED"]
-    });
-    result["buildHash"] = hash(&result)?.into();
-    Ok(result)
-}
-
-fn bind(cached: &Selection, executor: &Executor) -> Result<BoundSwap> {
+fn bind(cached: &Selection, executor: &Executor, combined: bool) -> Result<Binding> {
     let q = cached.response();
     let view = cached.view();
     let mismatch = || err("EXECUTION_ALLOCATION_MISMATCH");
     let bound = match cached {
         Selection::ExactIn(c) => {
             check_exact_in(c)?;
-            lfj_single::bind_exact_in(&c.plan, &view.pools, executor, now_ms())?
+            if combined {
+                let b = lfj_v3::bind_exact_in(&c.plan, &view.pools, executor, now_ms())?;
+                if q["routeSettlements"][0]["amounts"]
+                    != json!([b.max_input, b.mid_input, b.expected_output])
+                    || q.get("intermediateSurplus").is_some()
+                    || q.get("outputSurplus").is_some()
+                {
+                    return Err(mismatch());
+                }
+                Binding::Mixed(b)
+            } else {
+                Binding::Single(lfj_single::bind_exact_in(
+                    &c.plan,
+                    &view.pools,
+                    executor,
+                    now_ms(),
+                )?)
+            }
         }
         Selection::ExactOut(c) => {
             check_exact_out(c)?;
-            let bound = lfj_single::bind_exact_out(&c.plan, &view.pools, executor, now_ms())?;
-            if q["outputSurplus"] != json!(bound.output_surplus) {
-                return Err(mismatch());
+            if combined {
+                Binding::Mixed(lfj_v3::bind_exact_out(
+                    &c.plan,
+                    &view.pools,
+                    executor,
+                    now_ms(),
+                )?)
+            } else {
+                Binding::Single(lfj_single::bind_exact_out(
+                    &c.plan,
+                    &view.pools,
+                    executor,
+                    now_ms(),
+                )?)
             }
-            bound
         }
     };
-    if q["consumedIn"] != json!(bound.max_input)
-        || q["grossBuyAmount"] != json!(bound.expected_output)
-        || q["minBuyAmount"] != json!(bound.min_output)
+    let (input, output, minimum, surplus, plan_hash) = match &bound {
+        Binding::Single(b) => (
+            &b.max_input,
+            &b.expected_output,
+            &b.min_output,
+            &b.output_surplus,
+            &b.plan_hash,
+        ),
+        Binding::Mixed(b) => (
+            &b.max_input,
+            &b.expected_output,
+            &b.min_output,
+            &b.output_surplus,
+            &b.plan_hash,
+        ),
+    };
+    if q["consumedIn"] != json!(input)
+        || q["grossBuyAmount"] != json!(output)
+        || q["minBuyAmount"] != json!(minimum)
+        || (matches!(cached, Selection::ExactOut(_)) && q["outputSurplus"] != json!(surplus))
         || q["refund"] != "0"
-        || q["planHash"] != bound.plan_hash
+        || q["planHash"] != plan_hash.as_str()
         || q["snapshotRef"] != json!(view.reference)
         || q["quoteViewId"] != view.view_id
         || q["chainKey"] != CHAIN
@@ -359,11 +375,26 @@ fn bind(cached: &Selection, executor: &Executor) -> Result<BoundSwap> {
 }
 
 fn template(
-    q: &Value,
-    bound: &BoundSwap,
+    cached: &Selection,
+    bound: &Binding,
     observation: Option<&LfjObservation>,
     mode: Mode<'_>,
 ) -> Result<Value> {
+    let q = cached.response();
+    let (a, binding_hash, tx, adapter) = match bound {
+        Binding::Single(b) => (
+            &b.allowance,
+            &b.binding_hash,
+            &b.transaction,
+            "xone-lfj-single/1",
+        ),
+        Binding::Mixed(b) => (
+            &b.allowance,
+            &b.binding_hash,
+            &b.transaction,
+            "xone-lfj-v3/1",
+        ),
+    };
     let latest = mode.fees().is_some();
     let authority = if latest {
         "LATEST_BLOCK_RPC"
@@ -372,18 +403,13 @@ fn template(
     } else {
         "QUOTE_PLAN"
     };
-    let a = &bound.allowance;
     let approval = evm_approval::Requirement {
         token: a.token.clone(),
         owner: a.owner.clone(),
         spender: a.spender.clone(),
         input: a.amount.clone(),
     }
-    .disclose(
-        observation.map(|o| &o.allowance),
-        &bound.binding_hash,
-        authority,
-    );
+    .disclose(observation.map(|o| &o.allowance), binding_hash, authority);
     let balance = match observation {
         Some(o) if o.balance >= a.amount => "SUFFICIENT",
         Some(_) => "INSUFFICIENT",
@@ -416,10 +442,10 @@ fn template(
     }
     let mut result = json!({
         "quoteId":q["quoteId"], "quoteKind":q["kind"], "quoteViewId":q["quoteViewId"],
-        "snapshotRef":q["snapshotRef"], "planHash":bound.plan_hash,
+        "snapshotRef":q["snapshotRef"], "planHash":q["planHash"],
         "executionBindingHash":q["executionBindingHash"], "costsHash":q["executionBinding"]["costsHash"],
-        "routeSettlementHash":q["routeSettlementHash"], "executionAdapterVersion":"xone-lfj-single/1",
-        "binding":bound, "bindingHash":bound.binding_hash, "transaction":bound.transaction,
+        "routeSettlementHash":q["routeSettlementHash"], "executionAdapterVersion":adapter,
+        "binding":bound, "bindingHash":binding_hash, "transaction":tx,
         "authority":authority, "deploymentVerified":observation.is_some(), "callerApproval":approval,
         "callerBalance":{"owner":a.owner, "token":a.token, "requiredInput":a.amount,
             "status":balance, "observedBalance":observation.map(|o| &o.balance), "authority":authority},
@@ -428,6 +454,16 @@ fn template(
         "requiresSignature":true, "signed":false, "submitted":false,
         "blockers":blockers
     });
+    if let Binding::Mixed(b) = bound {
+        let ctx = cached.context();
+        result["intermediateSurplus"] = q
+            .get("intermediateSurplus")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        result["intermediateSurplusRecipient"] = json!(ctx.caller);
+        result["outputSurplus"] = json!(b.output_surplus);
+        result["recipient"] = json!(ctx.recipient);
+    }
     if let Some(o) = observation {
         result["callerNativeBalance"] = json!(o.native_balance);
         if matches!(mode, Mode::Simulation) || latest {
@@ -449,6 +485,12 @@ fn template(
                 "gasEstimate":o.gas_estimate, "latest":o.latest,
                 "nativeBalanceCoversBaseFee":covers,
             });
+            if let Binding::Mixed(b) = bound {
+                if o.intermediate_surplus.as_ref() != simulation.map(|_| &b.intermediate_surplus) {
+                    return Err(err("PREPARATION_SIMULATION_AMOUNT_MISMATCH"));
+                }
+                result["lfjSimulation"]["intermediateSurplus"] = json!(o.intermediate_surplus);
+            }
             if latest {
                 let fees = o
                     .preflight
@@ -471,6 +513,8 @@ fn template(
                 }
             }
         }
+    }
+    if observation.is_some() || matches!(bound, Binding::Mixed(_)) {
         result["buildHash"] = hash(&result)?.into();
     }
     Ok(result)

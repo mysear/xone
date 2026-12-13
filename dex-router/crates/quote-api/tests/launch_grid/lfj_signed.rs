@@ -1,5 +1,5 @@
 //! Only synthetic callers ever sign. Never persist the key or signed wire.
-use super::{build, build_as, signed_vm, Api, StatusCode, Value};
+use super::{build, build_as, Api, StatusCode, Value};
 use alloy_primitives::keccak256;
 use alloy_rlp::Encodable;
 use ring::rand::{SecureRandom, SystemRandom};
@@ -20,8 +20,18 @@ pub(super) fn identity() -> (SecretKey, String) {
     )
 }
 
-pub(super) fn fees() -> Value {
-    json!({"gasLimit":"600000","maxFeePerGas":"10000000000","maxPriorityFeePerGas":"100000000"})
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Case {
+    pub latest: Value,
+    pub signed_transaction: String,
+}
+
+pub(super) const SINGLE_CAP: u64 = 10_000_000_000;
+pub(super) const MIXED_CAP: u64 = 30_000_000_000;
+
+pub(super) fn fees(cap: u64) -> Value {
+    json!({"gasLimit":"600000","maxFeePerGas":cap.to_string(),"maxPriorityFeePerGas":"100000000"})
 }
 
 fn request(key: &SecretKey, latest: &Value, nonce: u64, cap: u64) -> Value {
@@ -45,7 +55,12 @@ fn request(key: &SecretKey, latest: &Value, nonce: u64, cap: u64) -> Value {
     bytes("data").as_slice().encode(&mut fields);
     fields.push(0xc0);
     let unsigned = envelope(&fields);
-    if (nonce, cap) == (9, 10_000_000_000) {
+    let expected_cap = latest["lfjFees"]["maxFeePerGas"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    if (nonce, cap) == (9, expected_cap) {
         assert_eq!(
             latest["lfjFees"]["unsignedTransaction"],
             format!("0x{}", hex::encode(&unsigned))
@@ -60,7 +75,7 @@ fn request(key: &SecretKey, latest: &Value, nonce: u64, cap: u64) -> Value {
         n[n.iter().position(|b| *b != 0).unwrap()..].encode(&mut fields);
     }
     let wire = envelope(&fields);
-    json!({"fees":fees(),"bindingHash":latest["bindingHash"],
+    json!({"fees":fees(expected_cap),"bindingHash":latest["bindingHash"],
         "transactionHash":format!("{:#x}",keccak256(&wire)),"signedTransaction":format!("0x{}",hex::encode(wire))})
 }
 
@@ -70,8 +85,10 @@ pub(super) async fn verify(
     key: &SecretKey,
     latest: &Value,
     log: &Mutex<Vec<Value>>,
-) -> signed_vm::Case {
-    let cap = 10_000_000_000;
+) -> Case {
+    let mixed = latest["executionAdapterVersion"] == "xone-lfj-v3/1";
+    let cap = if mixed { MIXED_CAP } else { SINGLE_CAP };
+    assert_eq!(latest["lfjFees"]["maxFeePerGas"], cap.to_string());
     let signed = request(key, latest, 9, cap);
     let body = json!({"checkLfjSigned":signed});
     build_as(api, q, json!({}), StatusCode::OK, TENANT).await;
@@ -80,7 +97,7 @@ pub(super) async fn verify(
     let conflict = build(
         api,
         q,
-        json!({"checkLfjSigned":signed,"checkLfjLatest":fees()}),
+        json!({"checkLfjSigned":signed,"checkLfjLatest":fees(cap)}),
         StatusCode::BAD_REQUEST,
     )
     .await;
@@ -111,7 +128,14 @@ pub(super) async fn verify(
             StatusCode::UNPROCESSABLE_ENTITY,
         )
         .await;
-        assert_eq!(error["error"], "LFJ_SINGLE_SIGNED_MISMATCH");
+        assert_eq!(
+            error["error"],
+            if mixed {
+                "LFJ_V3_SIGNED_MISMATCH"
+            } else {
+                "LFJ_SINGLE_SIGNED_MISMATCH"
+            }
+        );
     }
     let captured = serde_json::to_string(&*log.lock().unwrap())
         .unwrap()
@@ -123,7 +147,7 @@ pub(super) async fn verify(
             "signature leaked to RPC"
         );
     }
-    signed_vm::Case {
+    Case {
         latest: latest.clone(),
         signed_transaction: signed["signedTransaction"].as_str().unwrap().into(),
     }

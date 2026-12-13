@@ -172,7 +172,9 @@ Avalanche 的 BTC.b 与 USDT 可经 USDC 构建双向两跳 ExactIn 和 ExactOut
 
 向 `POST /v1/quotes/{id}/build` 提交 `{}` 获取 `xone-lfj-v3/1` 未签名模板。[构建器](crates/execution-plan/src/lfj_v3.rs) 重新计算两跳收付，仅要求授权实际输入。ExactOut 的 `binding.mid_delivered` 为第一跳交付量，`binding.mid_input` 为第二跳用量，差额转回 `intermediateSurplusRecipient` 指定的付款人。末跳超额随全部输出转给收款人。
 
-ExactIn 调用 `executeExactIn`，把第一跳实际收到的 USDC 全部投入第二跳。构建时的中间量用于核对报价，执行时按余额增量支付，执行器原有的 USDC 余额须保持不变。任一跳未花完指定输入或最终实收低于 `binding.min_output` 时，整笔回滚。组合模板不支持单池的节点复查和签名核验选项，未检查线上部署、资金、授权或网络费，`ready` 保持为 `false`。
+ExactIn 调用 `executeExactIn`，把第一跳实际收到的 USDC 全部投入第二跳。构建时的中间量用于核对报价，执行时按余额增量支付，执行器原有的 USDC 余额须保持不变。任一跳未花完指定输入或最终实收低于 `binding.min_output` 时，整笔回滚。
+
+组合路线也可单独使用上述 `checkLfjFunding`、`checkLfjSimulation`、`checkLfjLatest` 或管理员专用的 `checkLfjSigned`。按报价中的池顺序选用执行器。节点检查包括两座池、工厂、LFJ 实现及三种代币的代码，还会读取 USDC 和 USDT 代理槽并核对实现。成功的仿真须返回与报价一致的卖出量、到账量和退回付款人的 USDC 最小单位数。最后一项见 `lfjSimulation.intermediateSurplus`，跳过仿真时为空。核签会比对相应方法的完整调用数据和最新 nonce。检查结果仅反映单个节点的状态，`ready` 仍为 `false`，不会自动提交交易。
 
 旧版执行器仅支持 ExactOut。启用 ExactIn 前需部署含 `executeExactIn` 的新版合约，并同时更新 `target`、`code_sha256` 和目标白名单。模板构建阶段不会读取节点上的运行时代码。
 

@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import os
 import re
 from pathlib import Path
 
@@ -297,7 +298,74 @@ def verify_build(row, settlement, pools):
     settlement.update(build_hash=build_hash, binding_hash=binding_hash)
 
 
-def verify_window(rows, last, require_build=False, require_both=False):
+def unsigned_transaction(call):
+    """Encode the fixed empty-access-list type 2 transaction independently."""
+    def encode(raw, prefix=128):
+        size = len(raw)
+        if prefix == 128 and size == 1 and raw[0] < 128:
+            return raw
+        if size < 56:
+            return bytes([prefix + size]) + raw
+        n = (size.bit_length() + 7) // 8
+        return bytes([prefix + 55 + n]) + size.to_bytes(n, 'big') + raw
+
+    def quantity(name):
+        n = int(call[name], 16)
+        return encode(n.to_bytes((n.bit_length() + 7) // 8, 'big'))
+
+    fields = [quantity(k) for k in ('chainId', 'nonce', 'maxPriorityFeePerGas', 'maxFeePerGas', 'gas')]
+    fields.extend((encode(bytes.fromhex(call['to'][2:])), quantity('value'),
+                   encode(bytes.fromhex(call['data'][2:])), encode(b'', 192)))
+    return '0x02' + encode(b''.join(fields), 192).hex()
+
+
+def verify_rpc(row, settlement, header):
+    build, rpc, req = row['build'], row['rpc'], row['request']
+    require(set(rpc) == {'funding', 'simulation', 'latest', 'call', 'latestCall'}, 'LFJ/V3 RPC matrix')
+    tx, binding = build['transaction'], build['binding']
+    budget = req['sellAmount'] if req['kind'] == 'EXACT_IN' else req['maxSellAmount']
+    call = {k: tx[k] for k in ('from', 'to', 'data')}
+    call.update(value='0x0', gas=hex(5_000_000))
+    head = '0x' + 'dd' * 32
+    gas, limit, base, cap, tip = 500_000, 600_000, 25_000_000_000, 30_000_000_000, 100_000_000
+    latest_call = dict(call, type='0x2', chainId=hex(43114), nonce='0x9', gas=hex(limit),
+                       maxFeePerGas=hex(cap), maxPriorityFeePerGas=hex(tip), accessList=[])
+    for key, payload, block in [('call', call, header['hash']), ('latestCall', latest_call, head)]:
+        require(canonical(rpc[key]) == canonical([payload, dict(blockHash=block, requireCanonical=True)]),
+                'LFJ/V3 pinned ' + key)
+    for mode in ('funding', 'simulation', 'latest'):
+        latest = mode == 'latest'
+        authority = 'LATEST_BLOCK_RPC' if latest else 'FIXED_BLOCK_RPC'
+        blockers = ['PRE_SUBMISSION_RECHECK_REQUIRED'] if latest else ['LIVE_STATE_CHECK_REQUIRED', 'NATIVE_FEES_UNVERIFIED']
+        expected = dict(build, authority=authority, deploymentVerified=True, callerNativeBalance=str(10**18),
+                        callerBalance=dict(build['callerBalance'], status='SUFFICIENT', authority=authority,
+                                           observedBalance=budget),
+                        callerApproval=dict(build['callerApproval'], status='SUFFICIENT', authority=authority,
+                                            observedAllowance=binding['max_input'], additionalApprovalNative='0'),
+                        blockers=['INDEPENDENT_EXECUTION_REQUIRED', *blockers])
+        del expected['buildHash']
+        if mode != 'funding':
+            block = head if latest else header['hash']
+            expected['lfjSimulation'] = dict(
+                status='SUCCEEDED', reason=None, spent=binding['max_input'], received=binding['expected_output'],
+                intermediateSurplus=binding['intermediate_surplus'], blockHash=block,
+                latest=dict(number=header['number_or_slot'] + int(latest), hash=block, isSnapshot=not latest),
+                gasEstimate=dict(blockHash=block, gasUnits=gas, baseFeePerGas=str(base), estimatedBaseFee=str(base * gas)),
+                nativeBalanceCoversBaseFee=True)
+        if latest:
+            expected['lfjSimulation'].update(scope='SINGLE_RPC_PINNED_LATEST', quoteBlockHash=header['hash'])
+            expected['lfjFees'] = dict(
+                unsignedTransaction=unsigned_transaction(latest_call), status='ESTIMATED', nonce='9', gasLimit=str(limit),
+                maxFeePerGas=str(cap), maxPriorityFeePerGas=str(tip), baseFee=str(base * gas), priorityFee=str(tip * gas),
+                totalFee=str((base + tip) * gas), maximumFunding=str(limit * cap), nativeBalanceCoversMaximum=True)
+        expected['buildHash'] = canonical(expected)
+        require(canonical(expected) == canonical(rpc[mode]), 'LFJ/V3 RPC ' + mode)
+        settlement[mode + '_hash'] = expected['buildHash']
+
+
+def verify_window(rows, last, require_build=False, require_both=False, require_rpc=False):
+    require_rpc = require_rpc or bool(os.getenv('XONE_LFJ_V3_RUNTIME')) or any('rpc' in row for row in rows)
+    require_both = require_both or require_rpc
     require(len(rows) == 4 or (not require_both and len(rows) == 2), 'Avalanche order matrix')
     forward, reverse = rows[:2]
     ref = last['reference']
@@ -316,6 +384,9 @@ def verify_window(rows, last, require_build=False, require_both=False):
         for row, settlement, order in zip(rows, settlements, orders, strict=True):
             verify_commitment(row, settlement, order)
             verify_build(row, settlement, pools)
+            if require_rpc:
+                require('rpc' in row, 'missing LFJ/V3 RPC evidence')
+                verify_rpc(row, settlement, ref['block'])
         require(all(row['build']['binding']['executor'] == forward['build']['binding']['executor'] for row in rows),
                 'LFJ/V3 executor mismatch')
     return settlements
@@ -327,12 +398,13 @@ def main():
         parser.add_argument(name, type=Path)
     parser.add_argument('--require-build', action='store_true', help='also verify unsigned HTTP builds')
     parser.add_argument('--require-both', action='store_true', help='require both directions and modes with builds')
+    parser.add_argument('--require-rpc', action='store_true', help='require four orders with pinned RPC checks')
     args = parser.parse_args()
     orders, sha = read(args.quotes)
     report, window_sha = read(args.window)
     last = report['successors'][-1]
     ref = last['reference']
-    rows = verify_window(orders, last, args.require_build, args.require_both)
+    rows = verify_window(orders, last, args.require_build, args.require_both, args.require_rpc)
     result = dict(engine='AVALANCHE_ACTIVE_BIN_SINGLE_TICK_INTERVAL_INTEGER_MATH', block=ref['block'],
                   quotes_sha256=sha, window_sha256=window_sha, block_pools_sha256=BLOCK_POOLS,
                   v3_factory_sha256=V3_FACTORY, v3_factory_source='chain-parser-go/internal/config/provider_catalog_template.go',

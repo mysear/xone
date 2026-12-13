@@ -2056,6 +2056,16 @@ Avalanche BTC.b 与 USDT 经 USDC 的双向组合路线已接入 [ExactIn 计划
 
 采用归档原池、受控代币和零值 V3 费用累计槽，未验证真实部署或广播。组合路线的节点预检、签名和结算仍待推进。现场验收后置。
 
+### 真实兑换第十七轮（2026-12-13）
+
+Avalanche LFJ 与 Uniswap V3 双向组合路线接入[节点预检](dex-router/crates/execution-preparation/src/evm_rpc/lfj_single/mixed.rs)和[管理员验签](dex-router/crates/quote-api/src/lfj_execution.rs)。两种订单均检查报价块、两池及相关部署、资金、授权、最新链头、费用和待处理 nonce。仿真返回值逐项核对卖出量、实收量及中间 USDC 退款，签名绑定完整方法和参数。
+
+[四单专项](integration/artifacts/local/execution-round17.bEdtxl/final225.log)以临时身份核签，另用[原池调用](integration/artifacts/local/execution-round17.bEdtxl/vm.json)验证四笔成交结果与 40 次异常拒绝。首轮回放缺少 LFJ 池代码，改从同块两份见证核对后补入。独立验收复算交易、费用、239 个 USDC 最小单位退款及执行器原有的 997 个单位，拒绝 60 次改动。原[双向 ExactOut](integration/artifacts/local/execution-round17.bEdtxl/old225.log)、[LFJ 单池](integration/artifacts/local/execution-round17.bEdtxl/single225.log)和 [Base 双池](integration/artifacts/local/execution-round17.bEdtxl/base225.log)均通过。
+
+[统一回归](integration/artifacts/local/execution-round17.bEdtxl/regress225.log)通过 310 项，失败 0 项，默认忽略 36 项，其中本轮相关专项已单独执行。
+
+报价及池状态来自高度 32,617,510，USDT 代理、实现和 V3 工厂代码来自高度 99,661,976。资金、授权、最新链头和费用估计由测试服务提供。原池调用使用受控代币与零值 V3 费用累计槽。组合路线签名交易的本地执行及结算待补，未广播，生产准入关闭。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

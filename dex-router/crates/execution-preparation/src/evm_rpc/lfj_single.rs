@@ -12,7 +12,10 @@ use crate::{
     evm_native_cost,
 };
 use xone_domain::{lfj::LfjState, singleton::ZERO_ADDRESS};
-use xone_execution_plan::lfj_single::BoundSwap;
+use xone_execution_plan::{lfj_single::BoundSwap, Transaction};
+
+mod mixed;
+pub use mixed::observe_lfj_v3;
 
 const CHAIN: &str = "evm:43114";
 const PAIR: &str = "0xd446eb1660f766d533beceef890df7a69d26f7d1";
@@ -31,6 +34,8 @@ pub struct LfjObservation {
     pub balance: Amount,
     pub native_balance: Amount,
     pub simulation: Option<SwapSimulation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub intermediate_surplus: Option<Amount>,
     pub gas_estimate: Option<SwapGasEstimate>,
     pub latest: Option<BaseSplitHead>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -84,12 +89,11 @@ async fn pending_nonce(rpc: &mut Rpc) -> Result<u64> {
 async fn envelope(
     rpc: &mut Rpc,
     fees: &LfjFees,
-    bound: &BoundSwap,
+    tx: &Transaction,
     header: &Value,
     control: &Value,
     native: &Amount,
 ) -> Result<Eip1559Transaction> {
-    let tx = &bound.transaction;
     if fees.gas_limit < evm::intrinsic_gas_lower_bound(&tx.data)?
         || fees.gas_limit > GAS_LIMIT.min(uint64(&header["gasLimit"])?)
         || fees.max_priority_fee_per_gas > fees.max_fee_per_gas
@@ -177,11 +181,23 @@ fn validate_call(bound: &BoundSwap, timestamp: u64, swap_for_y: bool) -> Result<
     Ok(expiry)
 }
 
-fn validate<'a>(
-    snapshot: &SnapshotRef,
-    pool: &'a Pool,
-    bound: &BoundSwap,
-) -> Result<(&'a LfjState, u64)> {
+// Only validation of a freshly bound plan may construct this view. The
+// observation code shares all head, balance, nonce and gas checks.
+struct Route<'a> {
+    tx: &'a Transaction,
+    executor_hash: &'a str,
+    token: &'a str,
+    input: &'a Amount,
+    output: &'a Amount,
+    // The mixed executor always returns a third word, including zero.
+    // Only a single-pool call has no intermediate asset.
+    surplus: Option<&'a Amount>,
+    pair: &'a Pool,
+    state: &'a LfjState,
+    expiry: u64,
+}
+
+fn validate<'a>(snapshot: &SnapshotRef, pool: &'a Pool, bound: &'a BoundSwap) -> Result<Route<'a>> {
     let state = pool.lfj.as_ref().ok_or_else(|| err(INVALID))?;
     let block = &snapshot.block;
     let tx = &bound.transaction;
@@ -225,21 +241,38 @@ fn validate<'a>(
     }
     word_address(&tx.to)?;
     let expiry = validate_call(bound, state.timestamp, auth.token == WAVAX)?;
-    Ok((state, expiry))
+    Ok(Route {
+        tx,
+        executor_hash: &bound.executor.code_sha256,
+        token: &auth.token,
+        input: &bound.max_input,
+        output: &bound.expected_output,
+        surplus: None,
+        pair: pool,
+        state,
+        expiry,
+    })
 }
 
 fn settlement(
     result: &Value,
     expected_in: &Amount,
     expected_out: &Amount,
-) -> Result<SwapSimulation> {
-    let raw = data(result, Some(64))?;
+    expected_surplus: Option<&Amount>,
+) -> Result<(SwapSimulation, Option<Amount>)> {
+    let raw = data(
+        result,
+        Some(if expected_surplus.is_some() { 96 } else { 64 }),
+    )?;
     let spent = Amount::from_be_bytes(&raw[..32])?;
-    let received = Amount::from_be_bytes(&raw[32..])?;
-    if &spent != expected_in || &received != expected_out {
+    let received = Amount::from_be_bytes(&raw[32..64])?;
+    let surplus = expected_surplus
+        .map(|_| Amount::from_be_bytes(&raw[64..]))
+        .transpose()?;
+    if &spent != expected_in || &received != expected_out || surplus.as_ref() != expected_surplus {
         return Err(err("EVM_RPC_LFJ_SIMULATION_AMOUNT_MISMATCH"));
     }
-    Ok(SwapSimulation { spent, received })
+    Ok((SwapSimulation { spent, received }, surplus))
 }
 
 enum Mode<'a> {
@@ -260,8 +293,7 @@ pub async fn observe_lfj_single(
         url,
         genesis_hash,
         snapshot,
-        pool,
-        bound,
+        validate(snapshot, pool, bound)?,
         Mode::Fixed { simulate },
         deadline,
     )
@@ -283,8 +315,7 @@ pub async fn preflight_lfj_single(
         url,
         genesis_hash,
         snapshot,
-        pool,
-        bound,
+        validate(snapshot, pool, bound)?,
         Mode::Latest(fees),
         deadline,
     )
@@ -295,8 +326,7 @@ async fn observe(
     url: &str,
     genesis_hash: &str,
     snapshot: &SnapshotRef,
-    pool: &Pool,
-    bound: &BoundSwap,
+    route: Route<'_>,
     mode: Mode<'_>,
     deadline: Instant,
 ) -> Result<LfjObservation> {
@@ -312,9 +342,17 @@ async fn observe(
     if !genesis_hash.strip_prefix("0x").is_some_and(digest) {
         return Err(err(INVALID));
     }
-    let (state, expiry) = validate(snapshot, pool, bound)?;
-    let tx = &bound.transaction;
-    let token = &bound.allowance.token;
+    let Route {
+        tx,
+        executor_hash,
+        token,
+        input,
+        output,
+        surplus,
+        pair,
+        state,
+        expiry,
+    } = route;
     let caller = word_address(&tx.from)?;
     let spender = word_address(&tx.to)?;
     let allowance_data = format!("0xdd62ed3e{caller}{spender}");
@@ -326,7 +364,12 @@ async fn observe(
     let mut rpc = Rpc {
         client,
         url: url.into(),
-        max_calls,
+        max_calls: max_calls
+            + if surplus.is_some() {
+                mixed::EXTRA_CALLS
+            } else {
+                0
+            },
         bytes_left: 1024 * 1024,
         anchor: json!({"blockHash":snapshot.block.hash, "requireCanonical":true}),
         caller: tx.from.clone(),
@@ -386,16 +429,16 @@ async fn observe(
         ] {
             rpc.require_unknown_block(method, params).await?;
         }
-        rpc.code(&tx.to, &bound.executor.code_sha256, false).await?;
+        rpc.code(&tx.to, executor_hash, false).await?;
         rpc.code(&tx.from, "", true).await?;
         for (address, code_hash) in [
-            (PAIR, &state.code_sha256),
+            (pair.pool_id.as_str(), &state.code_sha256),
             (
                 state.implementation.as_str(),
                 &state.implementation_code_sha256,
             ),
             (state.factory.as_str(), &state.factory_code_sha256),
-            (WAVAX, &state.token0_code_sha256),
+            (pair.token0.as_str(), &state.token0_code_sha256),
             (USDC, &state.token1_code_sha256),
         ] {
             rpc.code(address, code_hash, false).await?;
@@ -406,8 +449,12 @@ async fn observe(
         let implementation = rpc
             .call("eth_getStorageAt", json!([USDC, USDC_SLOT, rpc.anchor]))
             .await?;
-        address_result(&implementation, USDC_IMPL)?;
-        rpc.code(USDC_IMPL, USDC_IMPL_SHA, false).await?;
+        if surplus.is_some() {
+            mixed::check_deployments(&mut rpc, &implementation, &control).await?;
+        } else {
+            address_result(&implementation, USDC_IMPL)?;
+            rpc.code(USDC_IMPL, USDC_IMPL_SHA, false).await?;
+        }
         let allowance = Amount::from_be_bytes(&data(
             &rpc.contract(token, &allowance_data).await?,
             Some(32),
@@ -425,18 +472,19 @@ async fn observe(
             balance,
             native_balance,
             simulation: None,
+            intermediate_surplus: None,
             gas_estimate: None,
             latest: None,
             preflight: None,
         };
         if simulate {
-            if observation.allowance >= bound.max_input && observation.balance >= bound.max_input {
+            if &observation.allowance >= input && &observation.balance >= input {
                 let transaction = match fees {
                     Some(fees) => Some(
                         envelope(
                             &mut rpc,
                             fees,
-                            bound,
+                            tx,
                             header,
                             &control,
                             &observation.native_balance,
@@ -454,11 +502,9 @@ async fn observe(
                 rpc.require_unknown_block("eth_call", json!([call, control]))
                     .await?;
                 let result = rpc.call("eth_call", json!([call, rpc.anchor])).await?;
-                observation.simulation = Some(settlement(
-                    &result,
-                    &bound.max_input,
-                    &bound.expected_output,
-                )?);
+                let (swap, returned) = settlement(&result, input, output, surplus)?;
+                observation.simulation = Some(swap);
+                observation.intermediate_surplus = returned;
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 observation.gas_estimate = tokio::time::timeout(
                     (remaining / 2).min(Duration::from_secs(1)),
@@ -562,7 +608,7 @@ mod tests {
         let input: Amount = "134".parse().unwrap();
         let output: Amount = "16343038735308".parse().unwrap();
         let wire = |spent: u64, received: u64| json!(format!("0x{spent:064x}{received:064x}"));
-        let result = settlement(&wire(134, 16343038735308), &input, &output).unwrap();
+        let (result, _) = settlement(&wire(134, 16343038735308), &input, &output, None).unwrap();
         assert_eq!(result.received, output);
         for changed in [
             wire(134, 16343038735307),
@@ -570,8 +616,24 @@ mod tests {
             wire(134, 16343038735309),
             json!(format!("0x{}", "00".repeat(65))),
         ] {
-            assert!(settlement(&changed, &input, &output).is_err());
+            assert!(settlement(&changed, &input, &output, None).is_err());
         }
+    }
+
+    #[test]
+    fn mixed_refund_is_a_required_separate_return_word() {
+        let input: Amount = "3315".parse().unwrap();
+        let output: Amount = "1000000".parse().unwrap();
+        let refund: Amount = "239".parse().unwrap();
+        let prefix = format!("0x{:064x}{:064x}", 3315, 1_000_000);
+        let wire = |n: u64| json!(format!("{prefix}{n:064x}"));
+        let check = |v: &Value| settlement(v, &input, &output, Some(&refund));
+        assert_eq!(check(&wire(239)).unwrap().1, Some(refund.clone()));
+        assert!(check(&json!(prefix)).is_err());
+        assert!(check(&wire(238)).is_err());
+        assert!(check(&wire(240)).is_err());
+        assert!(settlement(&wire(0), &input, &output, None).is_err());
+        assert!(settlement(&wire(0), &input, &output, Some(&Amount::zero())).is_ok());
     }
 
     #[test]

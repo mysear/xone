@@ -2157,6 +2157,7 @@ fn failure(e: xone_domain::Error) -> HttpError {
         | "PREPARATION_PROGRAM_CHANGED" => StatusCode::CONFLICT,
         "BASE_V3_SPLIT_SIGNED_MISMATCH"
         | "LFJ_SINGLE_SIGNED_MISMATCH"
+        | "LFJ_V3_SIGNED_MISMATCH"
         | "LFJ_FEE_LIMIT"
         | "LFJ_NONCE_EXHAUSTED"
         | "LFJ_GAS_UNAVAILABLE"

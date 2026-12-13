@@ -1,9 +1,8 @@
 //! Archived Avalanche LBPair quotes through the ordinary HTTP build path.
-use super::{
-    load, replay_config, verify, Api, Body, Check, Mode, Replay, Request, ServiceExt, StatusCode,
-    Value,
-};
-use axum::body::to_bytes;
+use super::{load, replay_config, verify, Api, Check, Mode, Replay, StatusCode, Value};
+#[path = "lfj_http.rs"]
+mod http;
+use self::http::{build, build_as};
 use serde_json::json;
 use std::{env, fs::File, path::PathBuf, sync::Arc};
 use xone_domain::Snapshot;
@@ -19,39 +18,6 @@ mod signed_vm;
 const CHAIN: &str = "evm:43114";
 const ID: &str = "avalanche-lfj-v21";
 const PAIR: &str = "0xd446eb1660f766d533beceef890df7a69d26f7d1";
-
-async fn build(api: &Api, q: &Value, body: Value, expected: StatusCode) -> Value {
-    build_as(api, q, body, expected, &api.config.token).await
-}
-
-async fn build_as(api: &Api, q: &Value, body: Value, expected: StatusCode, token: &str) -> Value {
-    let id = q["quoteId"].as_str().unwrap();
-    let response = api
-        .handler()
-        .oneshot(
-            Request::post(format!("/v1/quotes/{id}/build"))
-                .header("authorization", format!("Bearer {token}"))
-                .header("content-type", "application/json")
-                .body(Body::from(body.to_string()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let status = response.status();
-    let value: Value =
-        serde_json::from_slice(&to_bytes(response.into_body(), 1 << 20).await.unwrap()).unwrap();
-    if let Some(wire) = body["checkLfjSigned"]["signedTransaction"].as_str() {
-        assert!(
-            !value
-                .to_string()
-                .to_ascii_lowercase()
-                .contains(&wire[wire.len() - 48..]),
-            "signature echoed"
-        );
-    }
-    assert_eq!(status, expected, "{value}");
-    value
-}
 
 fn check_binding(
     snapshot: &Snapshot,
@@ -137,6 +103,7 @@ pub(super) async fn replay() -> Check<()> {
         rpc::Archive::read(
             &executor.target,
             compiled["runtime"].as_str().expect("compiled LFJ runtime"),
+            false,
         )
     });
     let vm = env::var_os("XONE_LFJ_SIGNED_VM");

@@ -1,6 +1,6 @@
 //! One-shot loopback RPC with pinned archived bytecode. Funding and execution
 //! responses are modeled; the separate Ganache pass checks the exact calls.
-use super::{build, signed, signed_vm, Api, Arc, PathBuf, StatusCode, Value};
+use super::{build, signed, Api, Arc, PathBuf, StatusCode, Value};
 use axum::{routing::post, Json, Router};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -8,6 +8,11 @@ use std::{process::Command, sync::Mutex};
 
 const SLOT: &str = "0x7050c9e0f4ca769c69bd3a8ef740bc37934f8e2c036e5a723fd8ee048ed3f8c3";
 const USDC: &str = "0xb97ef9ef8734c71904d8002f8b6bc66dd9c48a6e";
+const USDT: &str = "0x9702230a8ea53601f5cd2dc00fdbc13d4df4a8c7";
+const USDT_SLOT: &str = "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc";
+const USDT_IMPL: &str = "0xba2a995bd4ab9e605454ccef88169352cd5f75a6";
+const V3: &str = "0x804226ca4edb38e7ef56d16d16e92dc3223347a0";
+const MIXED_PAIR: &str = "0x2d8c887a9b691f2b185d76cb3f7408163bc6717d";
 const NATIVE: u64 = 1_000_000_000_000_000_000;
 
 pub(super) struct Archive {
@@ -18,7 +23,7 @@ pub(super) struct Archive {
 
 pub(super) enum Order<'a> {
     Fixed(usize),
-    Synthetic(&'a secp256k1::SecretKey, &'a mut Vec<signed_vm::Case>),
+    Synthetic(&'a secp256k1::SecretKey, &'a mut Vec<signed::Case>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -33,6 +38,10 @@ enum Case {
     ChangedProxy,
     UnavailableGas,
     WrongOutput,
+    WrongSurplus,
+    WrongV3,
+    WrongUsdtImplementation,
+    ChangedUsdtProxy,
     LowNative,
     Latest,
     HeadDrift,
@@ -72,7 +81,10 @@ fn next_header(archive: &Value, expiry: Option<u64>) -> Value {
 }
 
 impl Archive {
-    pub(super) fn read(target: &str, runtime: &str) -> Self {
+    pub(super) fn read(target: &str, runtime: &str, mixed: bool) -> Self {
+        if mixed {
+            return Self::mixed(target, runtime);
+        }
         let catalog = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../../integration/test/source/deployment-catalog");
         let output = Command::new("tar").arg("-xOzf")
@@ -106,6 +118,89 @@ impl Archive {
         }
     }
 
+    // Historical LFJ/V3 block with USDT and V3 factory code supplied
+    // separately. Those three deployments were not in the replay window.
+    fn mixed(target: &str, runtime: &str) -> Self {
+        let file = std::env::var_os("XONE_AVALANCHE_RPC").unwrap();
+        let bytes = std::fs::read(&file).unwrap();
+        assert_eq!(
+            hex::encode(Sha256::digest(&bytes)),
+            "6f67699f5001eef0f2184e6938c5fb1a76dd40c335f667cac7693837aa6486b3"
+        );
+        let gzip = |path: PathBuf| -> Value {
+            let output = Command::new("gzip").arg("-dc").arg(path).output().unwrap();
+            assert!(output.status.success());
+            serde_json::from_slice(&output.stdout).unwrap()
+        };
+        let rpc = gzip(file.into());
+        let header = &rpc[r#"["eth_getBlockByNumber",["0x1f1b426",false]]"#];
+        assert_eq!(header["baseFeePerGas"], "0x5d21dba00");
+        let mut code = json!({});
+        let catalog = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../chain-parser-go/test/fixtures/native-contract-storage/testdata");
+        for (source, addresses) in [
+            ("window", &[USDT, USDT_IMPL][..]),
+            (
+                "v3-access",
+                &["0x740b1c1de25031c31ff4fc9a62f554a55cdc1bad"][..],
+            ),
+        ] {
+            let recorded = gzip(catalog.join(format!("avalanche-99661976-{source}-state.json.gz")));
+            for &address in addresses {
+                let value: Value = serde_json::from_str(
+                    recorded[format!("{address}-eth_getCode")]["response"]
+                        .as_str()
+                        .unwrap(),
+                )
+                .unwrap();
+                code[address] = value["result"].clone();
+            }
+        }
+        for (key, result) in rpc.as_object().unwrap() {
+            if !key.starts_with("[\"eth_getCode\"") {
+                continue;
+            }
+            let request: Value = serde_json::from_str(key).unwrap();
+            if request[1][1]["blockHash"] == header["hash"] {
+                code[request[1][0].as_str().unwrap()] = result.clone();
+            }
+        }
+        // The RPC capture has the pair proofs but only the two pool
+        // witnesses recorded its runtime at this exact block.
+        let bytes = std::fs::read(std::env::var_os("XONE_AVALANCHE_WITNESS").unwrap()).unwrap();
+        assert_eq!(
+            hex::encode(Sha256::digest(&bytes)),
+            "c6b4cc972c7831a8b38fc4a74e8a46cc73e7646f79a01212490f0b6070e060b8"
+        );
+        let witness: Value = serde_json::from_slice(&bytes).unwrap();
+        let sources = witness["sources"].as_array().unwrap();
+        assert_eq!(sources.len(), 2);
+        assert_ne!(sources[0]["source_id"], sources[1]["source_id"]);
+        let params = json!([MIXED_PAIR,{"blockHash":header["hash"],"requireCanonical":true}]);
+        let pair_code = |source: &Value| {
+            let record = source["records"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|record| {
+                    record["request"]["method"] == "eth_getCode"
+                        && record["request"]["params"] == params
+                })
+                .unwrap();
+            let response: Value =
+                serde_json::from_str(record["response"].as_str().unwrap()).unwrap();
+            response["result"].clone()
+        };
+        code[MIXED_PAIR] = pair_code(&sources[0]);
+        assert_eq!(code[MIXED_PAIR], pair_code(&sources[1]));
+        code[target] = json!(runtime);
+        Self {
+            header: header.clone(),
+            code: Arc::new(code),
+            implementation: "0xa3fa3d254bf6af295b5b22cc6730b04144314890".into(),
+        }
+    }
+
     pub(super) async fn verify(
         &self,
         api: &Api,
@@ -115,6 +210,13 @@ impl Archive {
         mut order: Order<'_>,
     ) -> Value {
         use Case::*;
+        let mixed = template["executionAdapterVersion"] == "xone-lfj-v3/1";
+        let cap = if mixed {
+            signed::MIXED_CAP
+        } else {
+            signed::SINGLE_CAP
+        };
+        let reserve = cap * 600_000;
         let simulation = json!({"checkLfjSimulation":true});
         if matches!(order, Order::Fixed(0)) {
             for extra in ["checkLfjFunding", "checkBaseSimulation"] {
@@ -127,7 +229,17 @@ impl Archive {
                 .await;
                 assert_eq!(error["error"], "INVALID_BUILD_REQUEST");
             }
-            let error = build(api, q, simulation.clone(), StatusCode::UNPROCESSABLE_ENTITY).await;
+            let mut offline = api.clone();
+            Arc::make_mut(&mut offline.config).config.chains[0]
+                .rpc_urls
+                .clear();
+            let error = build(
+                &offline,
+                q,
+                simulation.clone(),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            )
+            .await;
             assert_eq!(error["error"], "PREPARATION_RPC_NOT_CONFIGURED");
         }
         let tx = &template["transaction"];
@@ -166,6 +278,17 @@ impl Archive {
                 Pending,
                 PendingDrift,
             ]);
+            if mixed {
+                checks.extend([
+                    WrongSurplus,
+                    WrongV3,
+                    WrongUsdtImplementation,
+                    ChangedUsdtProxy,
+                    ShortReserve,
+                    ShortLatestAllowance,
+                    WrongOutput,
+                ]);
+            }
         }
         if matches!(order, Order::Fixed(5)) {
             assert_eq!(q["outputSurplus"], "1");
@@ -186,7 +309,7 @@ impl Archive {
                 required - u128::from(matches!(case, ShortAllowance | ShortLatestAllowance));
             let native = match case {
                 LowNative => 1,
-                ShortReserve => 6_000_000_000_000_000 - 1,
+                ShortReserve => reserve - 1,
                 _ => NATIVE,
             };
             let balance = if case == ShortBalance {
@@ -197,8 +320,23 @@ impl Archive {
             let balance_word =
                 format!("0x{:064x}", balance.parse::<num_bigint::BigUint>().unwrap());
             let delivered = output - u128::from(case == WrongOutput);
+            let mut returned = format!("0x{required:064x}{delivered:064x}");
+            if mixed {
+                let amount = template["binding"]["intermediate_surplus"]
+                    .as_str()
+                    .unwrap()
+                    .parse::<u128>()
+                    .unwrap();
+                let observed = amount ^ u128::from(case == WrongSurplus);
+                returned.push_str(&format!("{observed:064x}"));
+            }
             let code = self.code.clone();
-            let header = self.header.clone();
+            let mut header = self.header.clone();
+            if case == ChangedLatestMillis && !header["timestampMilliseconds"].is_string() {
+                let timestamp =
+                    u64::from_str_radix(&header["timestamp"].as_str().unwrap()[2..], 16).unwrap();
+                header["timestampMilliseconds"] = json!(format!("0x{:x}", timestamp * 1000));
+            }
             let head = if case.latest() {
                 next_header(
                     &header,
@@ -221,7 +359,7 @@ impl Archive {
             let captured = calls.clone();
             let call = if case.latest() {
                 json!({"type":"0x2","chainId":"0xa86a","nonce":"0x9","accessList":[],
-                    "maxFeePerGas":"0x2540be400","maxPriorityFeePerGas":"0x5f5e100",
+                    "maxFeePerGas":format!("0x{cap:x}"),"maxPriorityFeePerGas":"0x5f5e100",
                     "gas":"0x927c0","from":caller,"to":target,"value":"0x0","data":tx["data"]})
             } else {
                 call.clone()
@@ -296,11 +434,25 @@ impl Archive {
                                 }
                                 "eth_getCode" => {
                                     let address = p[0].as_str().unwrap();
-                                    assert!(code[address].is_string());
-                                    if case == WrongImplementation && address == implementation {
+                                    assert!(
+                                        code[address].is_string(),
+                                        "missing runtime for {address}"
+                                    );
+                                    if (case == WrongImplementation && address == implementation)
+                                        || (case == WrongV3 && address == V3)
+                                        || (case == WrongUsdtImplementation && address == USDT_IMPL)
+                                    {
                                         json!("0x00")
                                     } else {
                                         code[address].clone()
+                                    }
+                                }
+                                "eth_getStorageAt" if mixed && p[0] == USDT => {
+                                    assert_eq!(p[1], USDT_SLOT);
+                                    if case == ChangedUsdtProxy {
+                                        json!(format!("0x{:064x}", 1))
+                                    } else {
+                                        json!(format!("0x{:0>64}", &USDT_IMPL[2..]))
                                     }
                                 }
                                 "eth_getStorageAt" => {
@@ -315,9 +467,7 @@ impl Archive {
                                 "eth_getBalance" if p[0] == caller => {
                                     json!(format!("0x{native:x}"))
                                 }
-                                "eth_call" if p[0] == call => {
-                                    json!(format!("0x{required:064x}{delivered:064x}"))
-                                }
+                                "eth_call" if p[0] == call => json!(returned),
                                 "eth_estimateGas" if p[0] == call && case == UnavailableGas => {
                                     json!("0x0")
                                 }
@@ -342,19 +492,21 @@ impl Archive {
             );
             let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
             let error = match case {
-                WrongOutput => Some("EVM_RPC_LFJ_SIMULATION_AMOUNT_MISMATCH"),
+                WrongOutput | WrongSurplus => Some("EVM_RPC_LFJ_SIMULATION_AMOUNT_MISMATCH"),
                 ChangedBlock | ChangedLatestMillis | HeadDrift => Some("EVM_RPC_BLOCK_CHANGED"),
                 Pending => Some("EVM_RPC_PENDING_TRANSACTIONS"),
                 PendingDrift => Some("PREPARATION_EVM_NONCE_CHANGED"),
                 Expired => Some("QUOTE_EXPIRED"),
                 LowFee => Some("LFJ_FEE_LIMIT"),
                 ShortReserve | ShortLatestAllowance => Some("LFJ_FUNDING_REQUIRED"),
-                WrongImplementation => Some("EVM_RPC_CODE_CHANGED"),
-                ChangedProxy => Some("EVM_RPC_CONTRACT_IDENTITY"),
+                WrongImplementation | WrongV3 | WrongUsdtImplementation => {
+                    Some("EVM_RPC_CODE_CHANGED")
+                }
+                ChangedProxy | ChangedUsdtProxy => Some("EVM_RPC_CONTRACT_IDENTITY"),
                 _ => None,
             };
             let body = if case.latest() {
-                let mut fees = signed::fees();
+                let mut fees = signed::fees(cap);
                 if case == LowFee {
                     fees["maxFeePerGas"] = json!("7000000000");
                 }
@@ -467,6 +619,12 @@ impl Archive {
                 assert_eq!(sim["status"], "SUCCEEDED");
                 assert_eq!(sim["spent"], q["consumedIn"]);
                 assert_eq!(sim["received"], q["grossBuyAmount"]);
+                if mixed {
+                    assert_eq!(
+                        sim["intermediateSurplus"],
+                        template["binding"]["intermediate_surplus"]
+                    );
+                }
                 if case == UnavailableGas {
                     assert_eq!(sim.get("gasEstimate"), Some(&Value::Null));
                     assert_eq!(sim.get("nativeBalanceCoversBaseFee"), Some(&Value::Null));
@@ -486,7 +644,7 @@ impl Archive {
                     if case == Latest {
                         assert_eq!(sim["quoteBlockHash"], self.header["hash"]);
                         assert_eq!(sim["blockHash"], expected_hash);
-                        assert_eq!(result["lfjFees"]["maximumFunding"], "6000000000000000");
+                        assert_eq!(result["lfjFees"]["maximumFunding"], reserve.to_string());
                         assert_eq!(
                             log.iter()
                                 .filter(|r| r["method"] == "eth_getTransactionCount"
