@@ -39,7 +39,7 @@ function accessList(entries){
     return list([bytes(address,20),list(storageKeys.map(k=>bytes(k,32)))]);
   }));
 }
-function encode(chainId,t){
+export function encodeBlockTransaction(chainId,t,signing=false){
   const type=t.type;
   const recipient=t.to===null?'80':bytes(t.to,20);
   const gas=number(t.gas,64),value=number(t.value),input=bytes(t.input);
@@ -47,7 +47,7 @@ function encode(chainId,t){
   verify(type==='0x3' || (t.blobVersionedHashes==null && t.maxFeePerBlobGas==null));
   verify(type==='0x4' || t.authorizationList==null);
   if(type==='0x7e'){
-    verify(chainId!=='0x38' && (t.isSystemTx===undefined || t.isSystemTx===false) &&
+    verify(!signing && chainId!=='0x38' && (t.isSystemTx===undefined || t.isSystemTx===false) &&
       t.accessList==null && t.maxFeePerGas==null && t.maxPriorityFeePerGas==null);
     return '0x7e'+list([bytes(t.sourceHash,32),bytes(t.from,20),recipient,number(t.mint??'0x0'),
       value,gas,'80',input]);
@@ -60,7 +60,9 @@ function encode(chainId,t){
     const unprotected=t.v==='0x1b' || t.v==='0x1c';
     verify(t.accessList==null && (unprotected ? t.chainId==null || t.chainId==='0x0' :
       (BigInt(t.v)-35n)/2n===BigInt(chainId) && (t.chainId==null || t.chainId===chainId)));
-    return '0x'+list([nonce,number(t.gasPrice),gas,recipient,value,input,v,...signature(t)]);
+    const fields=[nonce,number(t.gasPrice),gas,recipient,value,input];
+    if(signing)return '0x'+list(unprotected?fields:[...fields,number(chainId),'80','80']);
+    return '0x'+list([...fields,v,...signature(t)]);
   }
   verify(t.chainId===chainId);
   const fees=type==='0x1'?[number(t.gasPrice)]:[number(t.maxPriorityFeePerGas),number(t.maxFeePerGas)];
@@ -77,7 +79,7 @@ function encode(chainId,t){
     fields.push(list(auth.map(a=>list([number(a.chainId),bytes(a.address,20),number(a.nonce,64),
       parity(a),...signature(a)]))));
   }
-  return '0x0'+type.slice(2)+list([...fields,parity(t),...signature(t)]);
+  return '0x0'+type.slice(2)+list(signing?fields:[...fields,parity(t),...signature(t)]);
 }
 
 const headerFields=['number','hash','parentHash','sha3Uncles','miner','stateRoot','transactionsRoot',
@@ -97,7 +99,7 @@ export function encodeBlockTransactions(chainId,block,fullBlock){
   for(const [index,tx] of fullBlock.transactions.entries()){
     verify(tx.hash===block.transactions[index] && tx.blockHash===block.hash && tx.blockNumber===block.number &&
       tx.transactionIndex==='0x'+index.toString(16) && (tx.blockTimestamp==null || tx.blockTimestamp===block.timestamp));
-    const wire=encode(chainId,tx);
+    const wire=encodeBlockTransaction(chainId,tx);
     const size=(wire.length-2)/2;
     total+=size;
     verify(size<=131072 && total<=4*1024*1024);

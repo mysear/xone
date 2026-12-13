@@ -100,6 +100,21 @@ function transactionBody(t){
     maxPriorityFeePerGas:t.maxPriorityFeePerGas};
 }
 
+// A separate signature for the same nonce. Keep the access list nonempty
+// so that a verifier cannot accidentally recover over the original payload.
+export function replacementTransaction(u,t,variant){
+  const key=variant==='other'||variant==='forged'?'neighbor':'local';
+  const signer=new u.SigningKey(u.id('xone-direct-v2-'+key+'-fixture-only'));
+  const from=u.computeAddress(signer.publicKey).toLowerCase();
+  if(key==='local')assert.equal(from,t.from);
+  const tx={...t,from:variant==='forged'?t.from:from,to:from,input:'0x',data:'0x',
+    accessList:[{address:from,storageKeys:[word(1)]}]};
+  const body=transactionBody(tx);
+  const sig=signer.signDigest(u.keccak256(u.serializeTransaction(body)));
+  return {...tx,v:'0x'+sig.recoveryParam,r:sig.r,s:sig.s,
+    hash:u.keccak256(u.serializeTransaction(body,sig))};
+}
+
 // Unrelated, independently signed transfer after the swap. No private or
 // serialized transaction material is included in exported test reports.
 export function neighborTransaction(u,t,token,price){

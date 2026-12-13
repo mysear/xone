@@ -130,7 +130,7 @@ export async function checkTokenStorage(p,binding,meta,stateRoot,state,getProof,
   }));
 }
 
-async function checkInclusion(payload,check){
+export async function checkInclusion(payload,check){
   check();
   if(typeof window==='undefined'){
     const {verifyDirectBlock}=await import('./evm-block-transactions.js');

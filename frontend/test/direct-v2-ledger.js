@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {fjordDataFee} from '../src/direct-v2-op-fees.js';
 import {opDeposit} from './direct-v2-deposit.js';
 import {baseTokens} from './direct-v2-codes.js';
-import {accountState,neighborTransaction,sealBlock} from './direct-v2-block.js';
+import {accountState,neighborTransaction,replacementTransaction,sealBlock} from './direct-v2-block.js';
 
 const quantity=n=>'0x'+BigInt(n).toString(16);
 const word=n=>'0x'+BigInt(n).toString(16).padStart(64,'0');
@@ -20,7 +20,7 @@ export function receiptFees(raw,gasPrice=400000){
 }
 
 export function ledger(utils,{ready:p,fields,options},signed,code,charges,
-  {revert=false,side=false,pending,lag=false,operatorOracle,depositRates=charges,payerCharges=charges,
+  {revert=false,side=false,pending,replacement,descendants=0,lag=false,operatorOracle,depositRates=charges,payerCharges=charges,
     parentOfParent=p.snapshotRef.block.hash,buyOffset=0n,flagged=false,
     pointerValue=BigInt(baseTokens.implementation),logicCode,allowanceBit=false,upgradeEmitter,
     openingAllowance=BigInt(p.fundingObservation.allowance),preserve=false,emitApproval=false,bscRuntime=false}={}){
@@ -31,9 +31,10 @@ export function ledger(utils,{ready:p,fields,options},signed,code,charges,
   const forward=sell===pool.token0;
   const orient=(a,b)=>forward?[a,b]:[b,a];
   const [poolIn,poolOut]=orient(1000000n,2000000n);
-  const spent=revert?0n:BigInt(p.requiredInput),received=revert?0n:BigInt(p.grossBuyAmount);
+  const consumed=pending==='NONCE_CONSUMED',empty=pending && !consumed;
+  const spent=revert||pending?0n:BigInt(p.requiredInput),received=revert||pending?0n:BigInt(p.grossBuyAmount);
   const fee=op?spent*30n/10000n:0n;
-  const gas=100000n,price=BigInt(f.base_fee_per_gas)+BigInt(t.maxPriorityFeePerGas);
+  const gas=consumed?25300n:100000n,price=BigInt(f.base_fee_per_gas)+BigInt(t.maxPriorityFeePerGas);
   const total=gas*price+(op?BigInt(payerCharges.l1Fee)+BigInt(payerCharges.operatorFee):0n);
   const b=p.snapshotRef.block;
   const anchor={number:quantity(b.number_or_slot),hash:b.hash,parentHash:b.parent_hash,
@@ -71,23 +72,25 @@ export function ledger(utils,{ready:p,fields,options},signed,code,charges,
     account(buy,buyKeys,[state.buy,state.heldOut,state.poolOut]),
     ...(base?[[baseTokens.implementation,[],logicCode??code[baseTokens.implementation]]]:[])
   ]);
-  const initial=accounts(before,t.nonce),final=accounts(after,nextNonce);
+  const initial=accounts(before,t.nonce),final=empty?initial:accounts(after,nextNonce);
   const parent={...anchor,number:quantity(BigInt(anchor.number)+1n),timestamp:quantity(BigInt(anchor.timestamp)+1n),
     parentHash:parentOfParent,stateRoot:initial.stateRoot};
   sealBlock(utils,parent,[],[],op);
   const depositGas=op?46230n:0n;
   const block={...anchor,number:quantity(BigInt(parent.number)+1n),timestamp:quantity(BigInt(parent.timestamp)+1n),
-    hash:word(pending?501:101),parentHash:parent.hash,stateRoot:final.stateRoot,gasUsed:pending?'0x0':quantity(depositGas+gas+(side?50000n:0n)),
-    transactions:pending?[]:[signed.hash]};
-  const deposit=op && !pending?opDeposit(block,depositRates):null;
+    hash:word(pending?501:101),parentHash:parent.hash,stateRoot:final.stateRoot,gasUsed:empty?'0x0':quantity(depositGas+gas+(side?50000n:0n)),
+    transactions:empty?[]:[signed.hash]};
+  const deposit=op && !empty?opDeposit(block,depositRates):null;
   if(deposit)block.transactions.unshift(deposit.hash);
   const position={blockHash:block.hash,blockNumber:block.number,transactionIndex:deposit?'0x1':'0x0'};
-  const tx=pending?{...signed,gasPrice:t.maxFeePerGas,blockHash:null,blockNumber:null,transactionIndex:null}:
-    {...signed,...position,gasPrice:quantity(price)};
+  const candidate=consumed?replacementTransaction(utils,t,replacement):signed;
+  if(consumed)block.transactions[block.transactions.length-1]=candidate.hash;
+  const tx=empty?{...signed,gasPrice:t.maxFeePerGas,blockHash:null,blockNumber:null,transactionIndex:null}:
+    {...candidate,...position,gasPrice:quantity(price)};
   const transactions=deposit?[deposit,tx]:[tx];
-  const receipt={...position,from:caller,to:t.to,type:t.type,status:revert?'0x0':'0x1',contractAddress:null,
+  const receipt={...position,from:tx.from,to:tx.to,type:t.type,status:revert?'0x0':'0x1',contractAddress:null,
     gasUsed:quantity(gas),cumulativeGasUsed:quantity(depositGas+gas),effectiveGasPrice:quantity(price),
-    transactionHash:signed.hash,logs:[],...charges};
+    transactionHash:tx.hash,logs:[],...charges};
   const rows=[receipt];
   if(deposit)rows.unshift({...position,transactionIndex:'0x0',transactionHash:deposit.hash,type:deposit.type,
     from:deposit.from,to:deposit.to,contractAddress:null,status:'0x1',gasUsed:quantity(depositGas),
@@ -100,7 +103,7 @@ export function ledger(utils,{ready:p,fields,options},signed,code,charges,
       address,topics:[id(signature),...indexed.map(word)],data:data(values),removed:false});
   }
   const transfer='Transfer(address,address,uint256)';
-  if(!revert){
+  if(!revert && !pending){
     const approval=()=>emit(receipt,sell,'Approval(address,address,uint256)',[caller,t.to],[after.allowance]);
     if(emitApproval===true)approval();
     emit(receipt,sell,transfer,[caller,poolId],[spent]);
@@ -129,8 +132,18 @@ export function ledger(utils,{ready:p,fields,options},signed,code,charges,
     }
     rows.push(row);
   }
-  if(!pending)sealBlock(utils,block,transactions,rows,op);
-  const full={...block,transactions:pending?[]:structuredClone(transactions)};
+  if(empty){transactions.length=0;rows.length=0;}
+  sealBlock(utils,block,transactions,rows,op);
+  const full={...block,transactions:structuredClone(transactions)};
+  const children=[];
+  for(let i=0;i<descendants;i++){
+    const prior=children.at(-1)??block;
+    const child={...prior,number:quantity(BigInt(prior.number)+1n),parentHash:prior.hash,
+      timestamp:quantity(BigInt(prior.timestamp)+1n),transactions:[],gasUsed:'0x0'};
+    sealBlock(utils,child,[],[],op);
+    children.push(child);
+  }
+  const isAfter=hash=>hash===block.hash || children.some(h=>h.hash===hash);
   const methods=[],operatorReads=[],proofReads=[],tokenReads=[];
   const proofs={before:initial.proof,after:final.proof};
   const tokens={before:initial,after:final};
@@ -140,15 +153,17 @@ export function ledger(utils,{ready:p,fields,options},signed,code,charges,
     if(method==='eth_chainId') return t.chainId;
     if(method==='eth_getBlockByNumber'){
       if(arg==='0x0') return {number:arg,hash:meta.genesisHash};
-      if(arg==='latest') return block;
+      if(arg==='latest') return children.at(-1)??block;
       if(arg==='finalized') return lag?anchor:block;
       if(arg===anchor.number) return anchor;
       if(arg===parent.number) return parent;
       if(arg===block.number) return block;
+      const child=children.find(h=>h.number===arg);
+      if(child)return child;
     }
     if(method==='eth_getBlockReceipts' && arg===block.hash) return rows;
     if(method==='eth_getBlockByHash'){
-      assert(!pending && arg===block.hash && pin===true);
+      assert(!empty && arg===block.hash && pin===true);
       return full;
     }
     if(method==='eth_getTransactionByBlockHashAndIndex'){
@@ -159,11 +174,11 @@ export function ledger(utils,{ready:p,fields,options},signed,code,charges,
     if(method==='eth_getTransactionByHash' && arg===signed.hash)
       return !pending||pending==='SEEN_PENDING'?tx:null;
     if(method==='eth_getProof'){
-      assert(!pending);
+      if(pending)assert.equal(arg,caller);
       assert([caller,sell,buy].includes(arg) || (base && arg===baseTokens.implementation));
       const keys=arg===sell?sellKeys:arg===buy?buyKeys:[];
       assert.deepEqual(params,[arg,keys,{blockHash:at.blockHash,requireCanonical:true}]);
-      if(![parent.hash,block.hash].includes(at.blockHash))
+      if(parent.hash!==at.blockHash && !isAfter(at.blockHash))
         throw Object.assign(new Error('unknown block'),{code:-32000});
       if(arg!==caller){
         tokenReads.push([arg,at.blockHash]);
@@ -173,12 +188,12 @@ export function ledger(utils,{ready:p,fields,options},signed,code,charges,
       return at.blockHash===parent.hash?proofs.before:proofs.after;
     }
     assert(pin?.requireCanonical===true);
-    const state=pin.blockHash===parent.hash?before:pin.blockHash===block.hash?after:null;
+    const state=pin.blockHash===parent.hash?before:isAfter(pin.blockHash)?after:null;
     if(!state) throw Object.assign(new Error('unknown block'),{code:-32000});
     if(method==='eth_getCode' && Object.hasOwn(code,arg)) return code[arg];
     if(method==='eth_getBalance' && arg===caller) return quantity(state.balance);
     if(method==='eth_getTransactionCount' && arg===caller)
-      return (!pending && state===after) || pending==='NONCE_CONSUMED'?nextNonce:t.nonce;
+      return !empty && state===after?nextNonce:t.nonce;
     if(method==='eth_call'){
       const call=(to,sig,args=[])=>arg.to===to && arg.data===id(sig).slice(0,10)+data(args).slice(2);
       if(op && call('0x420000000000000000000000000000000000000f','getOperatorFee(uint256)',[gas])){
@@ -201,5 +216,5 @@ export function ledger(utils,{ready:p,fields,options},signed,code,charges,
     throw new Error('Unexpected RPC '+method);
   }};
   return {provider,tx,receipt,rows,before,after,total,methods,operatorReads,proofReads,proofs,tokens,tokenReads,
-    block,full,anchor,parent,deposit};
+    block,full,anchor,parent,deposit,children};
 }

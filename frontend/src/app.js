@@ -1834,6 +1834,11 @@ function receiptWitness(url,signal){
 
 function pendingSummary(result,witness){
   const source=witness?'双节点':'钱包节点';
+  if(result.replacement){
+    const {transactionHash,blockNumber,blockHash}=result.replacement;
+    return ' · '+source+'暂无原交易回执。已核验同一付款人和 nonce 的另一笔签名交易 '+transactionHash+
+      ' · 区块 '+blockNumber+' · '+blockHash+'。未独立验证最终性，不能据此认定原交易成交。请核对钱包记录，避免重复提交。';
+  }
   const detail=result.observation==='SEEN_PENDING'?'已查到匹配的待打包交易':
     result.observation==='NONCE_CONSUMED'?'未查到该交易，付款人的链上 nonce 已超过本笔 nonce。无法确认交易是否被替换或成交':
       '未查到该交易，无法确认是否已提交';

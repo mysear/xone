@@ -5,7 +5,7 @@ import {evmRegistrationPreview,evmRegistrationRequestSigned,evmPreparationMatche
 import {keccak256,v3WireHash} from './keccak.js?v=v3-receipt';
 import {verifyEvmSigner} from './evm-signer.js';
 
-async function request(provider,method,params=[]){
+export async function request(provider,method,params=[]){
   try{
     // Never echo provider diagnostics. They may contain the entire signed wire.
     return structuredClone(await provider.request({method,params}));
@@ -801,7 +801,7 @@ async function v3BlockBalances(provider,template,binding,blockHash){
   return state;
 }
 
-async function readV3BlockReceipts(provider,block,check){
+export async function readV3BlockReceipts(provider,block,check){
   try{
     return structuredClone(await provider.request({method:'eth_getBlockReceipts',params:[block.hash]}));
   }catch(error){
@@ -893,8 +893,16 @@ function checkSameV3Header(first,header){
 // No receipt is a point-in-time observation. Bound both head movement and
 // peer skew so every intervening canonical header can be checked.
 const maxPendingAdvance=16n;
+// A nonce increase alone cannot identify a replacement. Search at most the
+// last 16 candidate blocks and their parents, without crossing the quote.
+const maxReplacementBlocks=16n;
 async function inspectMissingV3Receipt(provider,template,hash,check,observe,anchor,origin,anchors,block){
   const {transaction:t,transactionContext:c}=template;
+  const direct=template.directV2;
+  const [roots,accounts,transactions]=direct?await Promise.all([
+    import('./evm-block-roots.js'),import('./evm-account-proof.js'),import('./evm-block-transactions.js')
+  ]):[];
+  check();
   const latest=()=>request(provider,'eth_getBlockByNumber',['latest',false]);
   const head=await latest();
   check();
@@ -905,17 +913,33 @@ async function inspectMissingV3Receipt(provider,template,hash,check,observe,anch
       (number===height+1n)===(header.parentHash===anchor.hash) && rpcInteger(header.timestamp)>=rpcInteger(anchor.timestamp) &&
       Array.isArray(header.transactions) && header.transactions.length<=4096 &&
       header.transactions.every(validHash) && !header.transactions.includes(hash));
-    if(number===height) checkSameV3Header(anchor,header);
+    if(direct)verify(roots.evmHeaderHash(t.chainId,header)===header.hash &&
+      new Set(header.transactions).size===header.transactions.length);
+    if(number===height){
+      checkSameV3Header(anchor,header);
+      if(direct)verify(transactions.sameExecutionHeader(anchor,header));
+    }
   }
   validate(head,start);
   if(observe) observe(head);
-  const sample=async header=>{
+  const expected=BigInt(c.nonce);
+  async function readNonce(header){
     const pinned=pinnedReader(provider,header.hash);
-    const [tx,value]=await Promise.all([request(provider,'eth_getTransactionByHash',[hash]),
-      pinned('eth_getTransactionCount',t.from)]);
+    const [value,proof]=await Promise.all([pinned('eth_getTransactionCount',t.from),
+      direct?pinned('eth_getProof',t.from,[]):null]);
     check();
-    const nonce=rpcInteger(value),expected=BigInt(c.nonce);
+    const nonce=rpcInteger(value);
     verify(nonce>=expected);
+    if(direct){
+      verify(header.hash!==anchor.hash || nonce===expected);
+      verify(accounts.verifyEvmAccountProof(header.stateRoot,t.from,proof,
+        {nonce,balance:rpcInteger(proof.balance,256)}));
+    }
+    return nonce;
+  }
+  const sample=async header=>{
+    const [tx,nonce]=await Promise.all([request(provider,'eth_getTransactionByHash',[hash]),readNonce(header)]);
+    check();
     if(tx!==null){
       verify(nonce===expected && tx.blockHash===null && tx.blockNumber===null && tx.transactionIndex===null &&
         rpcInteger(tx.gasPrice,256)===BigInt(c.gas_price));
@@ -924,6 +948,28 @@ async function inspectMissingV3Receipt(provider,template,hash,check,observe,anch
     return {nonce,observation:tx!==null?'SEEN_PENDING':nonce>expected?'NONCE_CONSUMED':'UNKNOWN'};
   };
   const first=await sample(head);
+  async function replacement(){
+    let child=head,nonce=first.nonce;
+    for(let n=start;n>height && start-n<maxReplacementBlocks;n--){
+      check();
+      const parent=await block(n-1n);
+      check();
+      validate(parent,n-1n);
+      verify(child.parentHash===parent.hash && rpcInteger(child.timestamp)>=rpcInteger(parent.timestamp));
+      const prior=await readNonce(parent);
+      verify(prior<=nonce);
+      if(prior===expected){
+        const {findReplacement}=await import('./direct-v2-replacement.js');
+        check();
+        return findReplacement(provider,child,template,hash,check);
+      }
+      child=parent;
+      nonce=prior;
+    }
+    return null;
+  }
+  const other=direct && first.nonce>expected?await replacement():null;
+  check();
   let previous=head;
   async function follow(last,low){
     check();
@@ -964,7 +1010,10 @@ async function inspectMissingV3Receipt(provider,template,hash,check,observe,anch
   verify(receipt===null && rpcInteger(network)===BigInt(c.chain_id));
   checkSameV3Header(origin,genesis);
   checkSameV3Header(anchor,reference);
-  return {result:{status:'PENDING',hash,observation:first.observation},receipt,start,follow,nonce:first.nonce};
+  if(direct)verify(transactions.sameExecutionHeader(anchor,reference));
+  const result={status:'PENDING',hash,observation:first.observation};
+  if(other)result.replacement=other;
+  return {result,receipt,start,follow,nonce:first.nonce};
 }
 
 // The header at height H also commits to the hash at H-1. Pin both so a

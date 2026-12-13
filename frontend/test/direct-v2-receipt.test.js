@@ -414,19 +414,55 @@ for(const name of directV2Cases){
     for(const pending of ['UNKNOWN','SEEN_PENDING','NONCE_CONSUMED']){
       const view=make({pending});
       const result=await read(view);
-      assert(!view.methods.includes('eth_getProof'));
+      assert(view.proofReads.includes(view.block.hash));
       assert(!view.methods.includes(depositMethod));
-      assert(!view.methods.includes('eth_getBlockByHash'));
+      const consumed=pending==='NONCE_CONSUMED';
+      assert.equal(view.methods.includes('eth_getBlockByHash'),consumed);
+      const replacement=consumed?{transactionHash:view.tx.hash,blockNumber:String(BigInt(view.block.number)),
+        blockHash:view.block.hash}:undefined;
+      assert.deepEqual(result.replacement,replacement);
       assert.equal(result.status,'PENDING');
       assert.equal(result.observation,pending);
       const observed=await witness(make({pending}),make({pending}),position);
       assert.equal(observed.status,'PENDING');
       assert.equal(observed.observation,pending);
+      assert.deepEqual(observed.replacement,replacement);
       assert.equal(observed.prior,'ORPHANED');
       assert.equal(observed.coverage,null);
       assert.equal(observed.checkpoint,null);
     }
     await assert.rejects(witness(make({pending:'UNKNOWN'}),make({pending:'NONCE_CONSUMED'})));
+    const consumed=opts=>make({pending:'NONCE_CONSUMED',...opts});
+    const older=consumed({descendants:2});
+    const priorMatch=await read(older);
+    assert.equal(priorMatch.replacement.transactionHash,older.tx.hash);
+    assert.equal(priorMatch.replacement.blockHash,older.block.hash);
+    assert(older.children.every(h=>older.proofReads.includes(h.hash)));
+    if(name===directV2Cases[0]){
+      const last=consumed({descendants:15}),outside=consumed({descendants:16});
+      assert.equal((await read(last)).replacement.transactionHash,last.tx.hash);
+      const unresolved=await read(outside);
+      assert.equal(unresolved.observation,'NONCE_CONSUMED');
+      assert.equal(unresolved.replacement,undefined);
+      assert(!outside.methods.includes('eth_getBlockByHash'));
+    }
+    const unrelated=await read(consumed({replacement:'other'}));
+    assert.equal(unrelated.observation,'NONCE_CONSUMED');
+    assert.equal(unrelated.replacement,undefined);
+    await assert.rejects(read(consumed({replacement:'forged'})));
+    await assert.rejects(witness(consumed(),consumed({replacement:'other'})));
+    for(const mutate of [
+      s=>{s.block.stateRoot=word(8);},
+      s=>{s.proofs.after.nonce=p.transaction.nonce;},
+      s=>{s.proofs.before.accountProof=s.proofs.after.accountProof;},
+      s=>{s.rows.at(-1).status='0x0';},
+      s=>{s.full.transactions.at(-1).r=word(1);},
+      s=>{s.parent.timestamp=quantity(BigInt(s.parent.timestamp)+1n);}
+    ]){
+      const changed=consumed();
+      mutate(changed);
+      await assert.rejects(read(changed));
+    }
     const state=make();
     await assert.rejects(read(state,archive,word(9)));
     await assert.rejects(read(state,{...archive,preparation:{...p,requiredInput:'1'}}));

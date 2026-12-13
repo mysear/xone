@@ -440,11 +440,27 @@ async function exercise(browser,name){
       await page.click('#directV2ReceiptCheck');
       await receipt.filter({hasText:'双节点核账未通过'}).waitFor();
     }
+    mock.mode='dual alternate transaction';
+    const consumed=()=>ledger(ethers.utils,{ready,fields,options},signed,code,charges,
+      {pending:'NONCE_CONSUMED',descendants:1});
+    mock.mined=consumed();
+    peer=consumed();
+    await page.click('#directV2ReceiptCheck');
+    await receipt.filter({hasText:'PENDING'}).filter({hasText:peer.tx.hash}).waitFor();
+    const pending=await receipt.textContent();
+    for(const expected of [mock.hash,'同一付款人和 nonce',peer.block.hash,'未独立验证最终性','避免重复提交'])
+      assert(pending.includes(expected),expected);
+    assert(!pending.includes('SUCCESS') && !pending.includes('REVERTED'));
+    mock.mode='alternate transaction proof disagreement';
+    peer.proofs.after.nonce=ready.transaction.nonce;
+    await page.click('#directV2ReceiptCheck');
+    await receipt.filter({hasText:'双节点核账未通过'}).waitFor();
+    assert(!(await receipt.textContent()).includes(peer.tx.hash));
     await page.uncheck('#directV2WitnessEnabled');
     assert.equal(await receipt.textContent(),'');
     assert.equal(downloads,2);
     assert(!mock.failed && !unexpected);
-    console.log(name,'verified read-only review, signing, blocker, export, digest, reload, dual success/revert, reorg and disagreement');
+    console.log(name,'verified read-only review, signing, blocker, export, digest, reload, dual success/revert, alternate nonce, reorg and disagreement');
     return {chainKey:q.chainKey,direction,mode,quoteId:q.quoteId,planHash:q.planHash,
       executionBindingHash:q.executionBindingHash,preparationHash:ready.preparationHash,
       transactionHash:mock.hash,reviewSha256:digest,success,reverted};
