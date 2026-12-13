@@ -2250,6 +2250,14 @@ Base 双池与 Avalanche 单池、双跳核签请求支持 `persistBinding`。�
 
 [前端单测](integration/artifacts/local/execution-round43.DJn7J9/finalunit251.log)通过 103 项。[核签](integration/artifacts/local/execution-round43.DJn7J9/finalregister251/result.json)、[EVM 找回](integration/artifacts/local/execution-round43.DJn7J9/finalevm251/result.json)、[Solana 找回](integration/artifacts/local/execution-round43.DJn7J9/finalhistory251/result.json)三组受控浏览器检查通过，广播 0 次。[Base](integration/artifacts/local/execution-round43.DJn7J9/finalbase251.log)、[Avalanche 单池](integration/artifacts/local/execution-round43.DJn7J9/finalsingle251.log)和[双跳](integration/artifacts/local/execution-round43.DJn7J9/finalmixed251.log)通过 15 组钱包参数、交易哈希与登记检查及 12 组回执检查。独立验收另对照 0 至 1024 字节的 Keccak-256 结果并验证 12 项过期拒绝。浏览器注入受控当前报价，历史回放固定时钟。真实钱包兼容性、5 秒期限内完成操作及主网结算待现场验收。
 
+### 真实兑换第四十四轮（2026-12-13）
+
+[EVM 外部钱包核签](frontend/README.md#evm-外部钱包核签)新增「获取报价并复查费用」。选择与主表单一致的交易网络并预填费率，一次点击即可获取新报价、核对执行绑定并复查费用。签名及发送给 Router 仍需分别确认。保留已有报价的手动操作路径。
+
+[表单回放](frontend/test/evm-registration-flow.mjs)直接加载原页面，从选择币对到确认登记，逐步核对请求体、钱包调用及交易哈希。[Base 双池 4 笔](integration/artifacts/local/execution-round44.mNp8HW/firstbase252.log)、[Avalanche 单池 6 笔](integration/artifacts/local/execution-round44.mNp8HW/firstsingle252.log)和[双跳 5 笔](integration/artifacts/local/execution-round44.mNp8HW/firstmixed252.log)全部通过，另通过 12 组历史回执检查。使用本地 Router 响应、受控时钟和模拟钱包，不代表真实网络能在 5 秒内完成。
+
+[前端单测](integration/artifacts/local/execution-round44.mNp8HW/finalunit252.log)通过 103 项。[核签浏览器](integration/artifacts/local/execution-round44.mNp8HW/finalregister252/result.json)覆盖跨链、费率无效、重复点击、迟到请求和报价错误显示，复审修复了快照过旧及报价失效时错误被覆盖的问题。[EVM 找回](integration/artifacts/local/execution-round44.mNp8HW/firstevm252/result.json)和 [Solana 找回](integration/artifacts/local/execution-round44.mNp8HW/firsthistory252/result.json)回归通过。未广播。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

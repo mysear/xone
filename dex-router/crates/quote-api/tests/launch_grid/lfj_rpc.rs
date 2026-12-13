@@ -544,7 +544,7 @@ impl Archive {
             )
             .await;
             if let Order::Synthetic(key, cases) = &mut order {
-                cases.push(signed::verify(&checked, q, key, &result, &calls).await);
+                cases.push(signed::verify(&checked, req, q, key, &result, &calls).await);
                 server.abort();
                 continue;
             }

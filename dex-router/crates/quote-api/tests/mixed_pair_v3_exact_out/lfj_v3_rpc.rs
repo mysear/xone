@@ -49,6 +49,7 @@ pub(super) async fn verify(api: &Api, rows: &mut [Value], runtime: &str) {
     {
         let (key, caller) = signed::identity();
         req["caller"] = json!(caller);
+        crate::signed_binding::browser_constraints(&builder, &mut req);
         let q = if req["kind"] == "EXACT_IN" {
             builder
                 .quote(serde_json::from_value(req.clone()).unwrap())

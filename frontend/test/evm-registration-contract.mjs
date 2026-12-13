@@ -10,7 +10,8 @@ import {
 
 let step='input';
 try {
-  const {quote,build,signed,checked,registered}=JSON.parse(readFileSync(0,'utf8'));
+  const input=readFileSync(0,'utf8');
+  const {quote,build,signed,checked,registered}=JSON.parse(input);
   const chain=build.transaction.chain_key;
   const base=chain==='evm:8453';
   assert(base || chain==='evm:43114');
@@ -68,6 +69,12 @@ try {
     assert(text.includes(persist?'已登记':'未登记') && text.includes('未广播'));
     assert(!text.includes(signedTransaction) && !preview.text.includes(signedTransaction));
     assert.throws(()=>evmRegistrationResult(response,build,...args,transactionHash,!persist));
+  }
+  if(process.env.XONE_EVM_FLOW_CHECK==='1'){
+    step='browser startup';
+    const {checkRegistrationFlow}=await import('./evm-registration-flow.mjs');
+    await checkRegistrationFlow(input,expected,stage=>{step='browser '+stage;});
+    console.log('EVM registration flow passed',chain,build.quoteKind);
   }
   console.log('EVM registration contract passed',chain,build.quoteKind);
 } catch {

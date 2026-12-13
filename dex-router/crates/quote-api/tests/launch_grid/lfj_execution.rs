@@ -219,6 +219,7 @@ pub(super) async fn replay() -> Check<()> {
             let (key, caller) = signed::identity();
             let mut req = row["request"].clone();
             req["caller"] = json!(caller);
+            crate::signed_binding::browser_constraints(&builder, &mut req);
             let (status, q) = Replay::post(&builder, &req).await?;
             assert_eq!(status, StatusCode::OK, "{q}");
             for field in [

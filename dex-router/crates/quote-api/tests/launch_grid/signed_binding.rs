@@ -18,10 +18,38 @@ pub fn saved(api: &Api) -> String {
     fs::read_to_string(&api.config.config.api.transaction_receipt_journal).unwrap()
 }
 
-pub fn registered(
+// The browser sends an explicit hop limit. Include it before the quote is
+// hashed, leaving the archived reference requests and ordinary runs intact.
+pub fn browser_constraints(api: &Api, request: &mut Value) {
+    if std::env::var_os("XONE_EVM_REGISTRATION_CHECK").is_some() {
+        request["constraints"]["maxHops"] = api.config.config.routing.max_hops.into();
+    }
+}
+
+pub async fn get_json(api: &Api, path: &str) -> Value {
+    use axum::{
+        body::{to_bytes, Body},
+        http::Request,
+    };
+    use tower::ServiceExt;
+    let response = api
+        .handler()
+        .oneshot(
+            Request::get(path)
+                .header("authorization", format!("Bearer {}", api.config.token))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(response.status().is_success());
+    serde_json::from_slice(&to_bytes(response.into_body(), 4 << 20).await.unwrap()).unwrap()
+}
+
+pub async fn registered(
     api: &Api,
     before: &str,
-    quote: &Value,
+    (request, quote): (&Value, &Value),
     build: &Value,
     signed: &Value,
     checked: &Value,
@@ -40,12 +68,14 @@ pub fn registered(
     // Keep the wire in memory and never print the request on assertion failure.
     if let Some(script) = std::env::var_os("XONE_EVM_REGISTRATION_CHECK") {
         use std::process::{Command, Stdio};
+        let options = get_json(api, "/v1/quote-options").await;
         let mut child = Command::new("node")
             .arg(script)
             .stdin(Stdio::piped())
             .spawn()
             .unwrap();
         let sample = serde_json::json!({
+            "options":options, "request":request,
             "quote":quote, "build":build, "signed":signed, "checked":checked, "registered":response
         });
         serde_json::to_writer(child.stdin.take().unwrap(), &sample).unwrap();

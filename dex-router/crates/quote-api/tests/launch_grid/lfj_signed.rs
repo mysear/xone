@@ -81,6 +81,7 @@ fn request(key: &SecretKey, latest: &Value, nonce: u64, cap: u64) -> Value {
 
 pub(super) async fn verify(
     api: &Api,
+    req: &Value,
     q: &Value,
     key: &SecretKey,
     latest: &Value,
@@ -145,8 +146,16 @@ pub(super) async fn verify(
     persist["persistBinding"] = json!(true);
     let body = json!({"checkLfjSigned":persist});
     let registered = build(api, q, body.clone(), StatusCode::OK).await;
-    let saved =
-        crate::signed_binding::registered(api, &before, q, latest, &signed, &checked, &registered);
+    let saved = crate::signed_binding::registered(
+        api,
+        &before,
+        (req, q),
+        latest,
+        &signed,
+        &checked,
+        &registered,
+    )
+    .await;
     let retry = build(api, q, body, StatusCode::OK).await;
     assert_eq!(retry["signedEnvelope"], registered["signedEnvelope"]);
     assert!(crate::signed_binding::saved(api) == saved);

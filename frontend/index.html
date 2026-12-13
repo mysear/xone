@@ -83,6 +83,8 @@
               <label>最高单价（wei/Gas）<input id="evmRegMaxFee" inputmode="numeric" autocomplete="off" /></label>
               <label>优先费上限（wei/Gas）<input id="evmRegPriority" inputmode="numeric" autocomplete="off" /></label>
             </div>
+            <p class="details">新取价使用上方报价表单、调用方和收款方，两个网络须一致。新报价将替换所填 ID，复查后再决定是否签名。</p>
+            <button id="evmRegFetch" type="button">获取报价并复查费用</button>
             <div class="execution-buttons">
               <button id="evmRegBuild" type="button" class="secondary">复查费用与交易</button>
               <button id="evmRegDownload" type="button" class="secondary" disabled>下载未签名交易</button>
@@ -160,6 +162,6 @@
       <div id="poolTable" class="pool-table"></div>
     </section>
   </main>
-  <script src="src/app.js?v=evm-wallet" type="module"></script>
+  <script src="src/app.js?v=evm-review" type="module"></script>
 </body>
 </html>

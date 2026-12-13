@@ -1,5 +1,5 @@
 import {createWalletRegistry,connectWallet,signPreparedTransaction} from './wallet.js';
-import {evmRegistrationRequest, evmRegistrationPreview, evmRegistrationRequestSigned, evmRegistrationResult, evmTrackedPageMatches, evmReceiptText, evmReceiptStates, receiptStates as states, trackedPageMatches, trackedReceiptMatches, executionBindingMatches, executionBindingRows, headPolicy, encodeQuoteRequest, parseQuoteResponse, quoteFreshnessMatches, quoteFreshnessRows, quoteRequest, quoteStateMessage, quoteBudgetText, retryAfterSeconds, quoteVerificationMatches, quoteFeesMatch, quoteFeeRows, sharedSingleRouteRows, orderedSingleRouteRows, solanaSingleRouteRows, quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, tridentBuildAvailable, tridentBuildMatches, singleBuildAvailable, singleBuildMatches, encodeTransactionTemplate, estimateCandidatePools, poolQuoteModes, poolCombinationText, poolSnapshotPath, poolSnapshotMatches, snapshotView, snapshotHistoryGaps, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, solanaPreparationMatches, solanaPriorityText, solanaAtomicPreparationAvailable, solanaAtomicPreparationMatches, solanaAtomicSimulationAvailable, evmPreparationPools, evmPreparationMatches, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=evm-registration';
+import {evmRegistrationFees, evmRegistrationRequest, evmRegistrationPreview, evmRegistrationRequestSigned, evmRegistrationResult, evmTrackedPageMatches, evmReceiptText, evmReceiptStates, receiptStates as states, trackedPageMatches, trackedReceiptMatches, executionBindingMatches, executionBindingRows, headPolicy, encodeQuoteRequest, parseQuoteResponse, quoteFreshnessMatches, quoteFreshnessRows, quoteRequest, quoteStateMessage, quoteBudgetText, retryAfterSeconds, quoteVerificationMatches, quoteFeesMatch, quoteFeeRows, sharedSingleRouteRows, orderedSingleRouteRows, solanaSingleRouteRows, quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, tridentBuildAvailable, tridentBuildMatches, singleBuildAvailable, singleBuildMatches, encodeTransactionTemplate, estimateCandidatePools, poolQuoteModes, poolCombinationText, poolSnapshotPath, poolSnapshotMatches, snapshotView, snapshotHistoryGaps, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, solanaPreparationMatches, solanaPriorityText, solanaAtomicPreparationAvailable, solanaAtomicPreparationMatches, solanaAtomicSimulationAvailable, evmPreparationPools, evmPreparationMatches, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=evm-review';
 const $ = id => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 const state = {metadata:{chains:[]}, optionsSeq:0, quoteSeq:0, prepareSeq:0, estimating:false, estimate:null, quote:null, preparation:null, transactionTemplate:null, independent:null, independentAbort:null, timer:null, debounce:null, optionsAbort:null, quoteAbort:null, prepareAbort:null};
@@ -51,6 +51,7 @@ function templateValidator(q) {
 }
 function resetPreparation(message='') {
   ++state.prepareSeq;
+  if(registration.pending && registration.pending===state.prepareAbort) clearRegistration('报价条件已变化，请重新取价。');
   state.prepareAbort?.abort();
   state.independentAbort?.abort();
   state.preparation=null;
@@ -511,24 +512,29 @@ $('quoteForm').addEventListener('submit',async event=>{
   }
   finally {if(seq===state.quoteSeq){state.estimating=false;updateExecutionButton();}}
 });
-$('prepareButton').addEventListener('click',async()=>{
+async function prepareTrade(reviewFees=false){
   if (coolingDown()) return;
   clearTimeout(state.debounce);
   $('stateNotice').textContent='';
   invalidateExecution('正在获取交易报价…');
   const seq=state.quoteSeq, prepSeq=state.prepareSeq;
+  const controller=new AbortController();
+  state.prepareAbort=controller;
   const current=()=>seq===state.quoteSeq && prepSeq===state.prepareSeq;
+  if(reviewFees){
+    registration.pending=controller;
+    registrationControls();
+    reg('Status').textContent='正在获取新的交易报价…';
+  }
   $('prepareButton').disabled=true;
   try {
     const caller=$('caller').value.trim(), recipient=$('recipient').value.trim();
     const body={...makeRequest(),caller,recipient,verification:$('quoteVerification').value};
-    const controller=new AbortController();
-    state.prepareAbort=controller;
     const q=await fetchQuote(body,controller);
     const comparisonRows=q.chainKey.startsWith('solana:')
       ? await solanaSingleRouteRows(body,q) : q.executionSelectionHash
         ? await sharedSingleRouteRows(body,q) : await orderedSingleRouteRows(body,q);
-    if (!current()) return;
+    if (!current() || (reviewFees && registration.pending!==controller)) return;
     validateQuoteView(q);
     if(q.estimateOnly || !q.quoteId || !q.planHash || !(q.validity?.expiresAtMs>Date.now())) {
       throw new Error('交易报价已失效，请重新获取');
@@ -536,6 +542,14 @@ $('prepareButton').addEventListener('click',async()=>{
     state.quote=q;
     modes();
     renderQuote(q,comparisonRows);
+    if(reviewFees){
+      registration.pending=null;
+      registrationControls();
+      reg('Quote').value=q.quoteId;
+      $('preparation').textContent='已获取交易报价，请在 EVM 外部钱包核签面板复查。';
+      await registrationAction(false);
+      return;
+    }
     const validateTemplate=templateValidator(q);
     if (validateTemplate) {
       $('preparation').textContent='正在构建交易模板并核对报价区块…';
@@ -607,8 +621,17 @@ $('prepareButton').addEventListener('click',async()=>{
     const priority=solanaPriorityText(prepared);
     $('preparation').textContent=prepared.ready?`账户检查通过 · 观察 slot ${prepared.observedSlot} · 交易费 ${prepared.feeLamports} lamports${priority?' · '+priority:''} · 创建租金 ${prepared.rentLamports||0} lamports${wrapText}${closeText}${tokenFeeText}${intermediateFeeText}${nativeText}${prefundText}${sourcePrefundText}${prepared.sourceAccountCreation?' · 已加入输入WSOL账户创建指令':''}${prepared.accountCreation?' · 已加入收款 ATA 创建指令':''}${prepared.simulation?.success?' · RPC模拟到账 '+prepared.simulation.actualOutput+(prepared.unwrapDestinationSol||prepared.destinationNativeSol?' lamports SOL':''):''} · 待签名，生产独立验证仍未完成`:`账户准备未满足：${(prepared.blockers||[]).join(', ')}。目标账户：${prepared.destinationTokenAccount}`;
   } catch(e) {
-    if (current()) {
-      if (e instanceof QuoteStateError) return showQuoteStateFailure(e.message);
+    if (current() && (!reviewFees || registration.pending===controller)) {
+      // The quote request has finished. Invalidation must not treat its
+      // specific error as cancellation by new form input.
+      if(reviewFees){
+        registration.pending=null;
+        registrationControls();
+      }
+      if (e instanceof QuoteStateError) {
+        if(reviewFees) reg('Status').textContent=e.message;
+        return showQuoteStateFailure(e.message);
+      }
       let message=e.name==='AbortError'?'获取交易报价超时':e.message;
       if (e.message==='EXACT_OUT_MAX_INPUT') {
         message='当前搜索范围内，达到目标买入量所需的卖出量超过输入上限。';
@@ -622,13 +645,15 @@ $('prepareButton').addEventListener('click',async()=>{
           message = '当前币对在所选跳数内仅支持免地址估算。';
         }
       }
+      if(reviewFees) reg('Status').textContent=message;
       if (/QUOTE_|PROGRAM_CHANGED/.test(message)) invalidateExecution(message);
       else $('preparation').textContent=message;
     }
   } finally {
     if (current()) updateExecutionButton();
   }
-});
+}
+$('prepareButton').addEventListener('click',()=>prepareTrade());
 $('independentButton').addEventListener('click',async()=>{
   if (coolingDown()) return;
   const q=state.quote,p=state.preparation,template=state.transactionTemplate;
@@ -1219,6 +1244,7 @@ function registrationControls(){
       (mismatch?'\n请连接与当前报价付款人和网络一致的钱包。':'');
   }
   reg('Build').disabled=busy;
+  reg('Fetch').disabled=busy;
   for(const id of ['Download','Hash','Wire','Persist']) reg(id).disabled=!ready;
   reg('Trust').disabled=!ready || !reg('Hash').value.trim() || !reg('Wire').value;
   reg('Verify').disabled=reg('Trust').disabled || !reg('Trust').checked;
@@ -1233,6 +1259,9 @@ function resetRegistrationSignature(){
 }
 function clearRegistration(message=''){
   const uncertain=registration.pending && registration.build && reg('Persist').checked;
+  if(registration.pending && registration.pending===state.prepareAbort){
+    $('preparation').textContent='交易报价请求已取消。';
+  }
   registration.pending?.abort();
   clearTimeout(registration.expiry);
   registration.pending=null;
@@ -1495,6 +1524,31 @@ async function registrationAction(verify){
     }
   }
 }
+reg('Fetch').addEventListener('click',()=>{
+  if(registration.pending || registration.signing) return;
+  if(coolingDown()){reg('Status').textContent='Router 正在限流，请稍后重试。';return;}
+  if($('prepareButton').disabled){
+    reg('Status').textContent='请等待报价网络就绪和当前请求完成。';
+    return;
+  }
+  if(connectionRevision.key!==connectionKey() || !registrationRouter()){
+    reg('Status').textContent='请先确认 HTTPS 或本机回环地址的 HTTP Router。';
+    return;
+  }
+  if(reg('Chain').value!==$('chainKey').value){
+    reg('Status').textContent='交易网络须与报价网络一致。';
+    return;
+  }
+  try{
+    evmRegistrationFees(registrationTerms().fees);
+  }catch(e){
+    reg('Status').textContent=e.message;
+    return;
+  }
+  clearRegistration();
+  reg('Quote').value='';
+  prepareTrade(true);
+});
 reg('Build').addEventListener('click',()=>registrationAction(false));
 reg('Verify').addEventListener('click',()=>registrationAction(true));
 resetEvmHistory();

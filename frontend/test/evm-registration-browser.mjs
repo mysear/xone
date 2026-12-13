@@ -42,7 +42,8 @@ try {
       if(['/', '/src/model.js','/src/wallet.js','/src/evm-wallet.js','/src/keccak.js','/src/styles.css'].includes(name))
         return route.fulfill({path:path.join(frontend,name==='/'?'index.html':name)});
       if(name==='/v1/quote-options'||name==='/alt/v1/quote-options')
-        return route.fulfill({json:{chains:[base,avax].map(chainKey=>({chainKey,ready:false,pools:[],tokens:[]})),limits:{maxHops:4}}});
+        return route.fulfill({json:{chains:[base,avax].map(chainKey=>({chainKey,ready:true,pools:[],
+          tokens:['0x'+'8'.repeat(40),'0x'+'9'.repeat(40)]})),limits:{maxHops:4}}});
     }
     unexpected++;
     await route.abort();
@@ -143,6 +144,51 @@ try {
     }
   }
   const f=registrationFixture(base);
+  await page.uncheck('#autoQuote');
+  await page.fill('#amount','1000');
+  await page.fill('#caller',f.result.transaction.from);
+  await page.fill('#recipient','0x'+'6'.repeat(40));
+  await field('Chain').selectOption(avax);
+  await field('Fetch').click();
+  assert((await field('Status').innerText()).includes('网络须与报价网络一致'));
+  await field('Chain').selectOption(base);
+  await field('Gas').fill('20999');
+  await field('Fetch').click();
+  assert((await field('Status').innerText()).includes('Gas 上限或费率无效'));
+  await field('Gas').fill(f.fees.gasLimit);
+  await field('MaxFee').fill(f.fees.maxFeePerGas);
+  await field('Priority').fill(f.fees.maxPriorityFeePerGas);
+  for(const [status,error] of [[503,'STATE_TOO_OLD'],[400,'QUOTE_EXPIRED']]){
+    await page.route(origin+'/v1/quotes',route=>route.fulfill({status,json:{error}}),{times:1});
+    const received=page.waitForResponse(r=>r.url()===origin+'/v1/quotes');
+    await field('Fetch').click();
+    await received;
+    await page.waitForFunction(()=>!document.querySelector('#evmRegFetch').disabled);
+    assert((await field('Status').innerText()).includes(error));
+    assert(await field('Build').isEnabled() && await page.isEnabled('#prepareButton'));
+    await cleared();
+  }
+  // Hold the quote response while the user changes fees. Neither a second
+  // click nor the cancelled request may trigger a build.
+  let release,quotes=0;
+  const held=new Promise(resolve=>{release=resolve;});
+  await page.route(origin+'/v1/quotes',async route=>{
+    quotes++;
+    await held;
+    await route.fulfill({status:400,json:{error:'obsolete quote error'}});
+  });
+  const started=page.waitForRequest(req=>req.url()===origin+'/v1/quotes');
+  await field('Fetch').click();
+  await started;
+  assert(await field('Fetch').isDisabled() && await field('Build').isDisabled());
+  await field('Fetch').evaluate(button=>button.click());
+  await field('Priority').fill('3');
+  release();
+  await page.waitForFunction(()=>!document.querySelector('#prepareButton').disabled);
+  await page.unroute(origin+'/v1/quotes');
+  assert.equal(quotes,1);
+  assert(!await field('Quote').inputValue() && !await field('Status').innerText());
+  await cleared();
   await build(f);
   await verify(f,true,true);
   await build(f);
@@ -240,6 +286,7 @@ try {
   assert.equal(errors,0);
   const report={passed:true,controlledRouter:true,builds:10,verifyOnly:2,registered:1,denied:1,
     walletSigned:1,walletRefused:1,lateWalletResultsRejected:2,pastedIdSigningDisabled:true,
+    quoteInputGuards:true,quoteErrorsPreserved:2,lateQuoteRejected:true,duplicateBlocked:true,
     hashReconfirmation:true,routerReset:true,expired:true,broadcasts:0};
   await writeFile(path.join(output,'result.json'),JSON.stringify(report,null,2));
   console.log(JSON.stringify(report));

@@ -1,4 +1,5 @@
 use serde_json::{json, Value};
+use signed_binding::get_json;
 use xone_domain::{hash, scope_hash, v2_swap, v3, Amount, Pool, Snapshot};
 use xone_execution_plan::{exact_out::build, Context};
 use xone_optimizer::exact_out::ExactOutAllocation;
@@ -1102,7 +1103,7 @@ async fn base_rpc_build(
     build: &Value,
     simulate: bool,
     oracle: Option<std::sync::Arc<std::sync::Mutex<FeeOracle>>>,
-    signer: Option<&secp256k1::SecretKey>,
+    signer: Option<(&secp256k1::SecretKey, &Value)>,
 ) -> (Value, Option<Value>) {
     use axum::{routing::post, Json, Router};
     use std::sync::{
@@ -1322,7 +1323,7 @@ async fn base_rpc_build(
         }
     }
     let execution = match signer {
-        Some(key) => verify_base_signed(&checked, q, &result, key, &forbidden).await,
+        Some((key, req)) => verify_base_signed(&checked, req, q, &result, key, &forbidden).await,
         None => None,
     };
     server.abort();
@@ -1402,6 +1403,7 @@ fn sign_base_fixture(key: &secp256k1::SecretKey, build: &Value, nonce: u64, gas:
 
 async fn verify_base_signed(
     api: &Api,
+    req: &Value,
     q: &Value,
     build: &Value,
     key: &secp256k1::SecretKey,
@@ -1513,7 +1515,16 @@ async fn verify_base_signed(
     persist["persistBinding"] = json!(true);
     let body = json!({"checkBaseSigned":persist});
     let registered = base_post(api, q, body.clone(), 200, None).await;
-    let saved = signed_binding::registered(api, &before, q, build, &signed, &checked, &registered);
+    let saved = signed_binding::registered(
+        api,
+        &before,
+        (req, q),
+        build,
+        &signed,
+        &checked,
+        &registered,
+    )
+    .await;
     let retry = base_post(api, q, body, 200, None).await;
     assert_eq!(retry["signedEnvelope"], registered["signedEnvelope"]);
     assert!(signed_binding::saved(api) == saved);
@@ -1564,6 +1575,7 @@ async fn synthetic_base_signed_split() {
             let builder = signed_binding::builder(&api, &journal);
             let mut req = request(BASE, reverse);
             req["caller"] = json!(caller);
+            signed_binding::browser_constraints(&builder, &mut req);
             req["sellToken"] = json!(if reverse {
                 &first.token1
             } else {
@@ -1578,7 +1590,7 @@ async fn synthetic_base_signed_split() {
                 req["buyAmount"] = json!(buy.to_string());
                 req["maxSellAmount"] = json!(cap.to_string());
                 builder
-                    .quote_exact_out(serde_json::from_value(req).unwrap())
+                    .quote_exact_out(serde_json::from_value(req.clone()).unwrap())
                     .await
                     .unwrap()
             } else {
@@ -1588,7 +1600,7 @@ async fn synthetic_base_signed_split() {
                 req["kind"] = json!("EXACT_IN");
                 req["sellAmount"] = json!(sell.to_string());
                 builder
-                    .quote(serde_json::from_value(req).unwrap())
+                    .quote(serde_json::from_value(req.clone()).unwrap())
                     .await
                     .unwrap()
             };
@@ -1600,7 +1612,7 @@ async fn synthetic_base_signed_split() {
                 &build,
                 true,
                 Some(oracle.clone()),
-                Some(&key),
+                Some((&key, &req)),
             )
             .await;
             drop(builder);
@@ -1747,26 +1759,6 @@ async fn verify_base_split(
     if let Some(path) = std::env::var_os(output) {
         write_archive(path, &quote_evidence(api, req, quote).await);
     }
-}
-
-async fn get_json(api: &Api, path: &str) -> Value {
-    use axum::{
-        body::{to_bytes, Body},
-        http::Request,
-    };
-    use tower::ServiceExt;
-    let response = api
-        .handler()
-        .oneshot(
-            Request::get(path)
-                .header("authorization", format!("Bearer {}", api.config.token))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert!(response.status().is_success());
-    serde_json::from_slice(&to_bytes(response.into_body(), 4 << 20).await.unwrap()).unwrap()
 }
 
 fn find<'a>(rows: &'a Value, key: &str, value: &str) -> &'a Value {

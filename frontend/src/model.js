@@ -1510,14 +1510,18 @@ function registrationCheck(ok){
   if(!ok) throw new Error('外部交易与报价、费率或核签结果不一致');
 }
 
-export function evmRegistrationRequest(chainKey,quoteId,fees){
-  if(!['evm:8453','evm:43114'].includes(chainKey) || typeof quoteId!=='string' || !digestHex(quoteId.replace(/^xo-/,'')))
-    throw new Error('请选择支持的链并填写完整报价 ID');
+export function evmRegistrationFees(fees){
   const {gasLimit,maxFeePerGas,maxPriorityFeePerGas}=fees || {};
   if(!unsigned64(gasLimit) || BigInt(gasLimit)<21000n || BigInt(gasLimit)>5000000n ||
       ![maxFeePerGas,maxPriorityFeePerGas].every(isAmount) || BigInt(maxPriorityFeePerGas)>BigInt(maxFeePerGas) ||
       BigInt(maxFeePerGas)*BigInt(gasLimit)>=(1n<<256n)) throw new Error('Gas 上限或费率无效');
-  return {[chainKey==='evm:8453'?'checkBaseFees':'checkLfjLatest']:{gasLimit,maxFeePerGas,maxPriorityFeePerGas}};
+  return {gasLimit,maxFeePerGas,maxPriorityFeePerGas};
+}
+
+export function evmRegistrationRequest(chainKey,quoteId,fees){
+  if(!['evm:8453','evm:43114'].includes(chainKey) || typeof quoteId!=='string' || !digestHex(quoteId.replace(/^xo-/,'')))
+    throw new Error('请选择支持的链并填写完整报价 ID');
+  return {[chainKey==='evm:8453'?'checkBaseFees':'checkLfjLatest']:evmRegistrationFees(fees)};
 }
 
 // These three deployed families use fixed-width ABI words. Read the recipient
