@@ -234,10 +234,13 @@ fn verify(
             Some("quote-search-policy/198") => 198,
             Some("quote-search-policy/199") => 199,
             Some("quote-search-policy/200") => 200,
+            Some("quote-search-policy/201") => 201,
             _ => return Err("PROJECT_SEARCH_POLICY".into()),
         };
-        let (forward, reverse) = if version >= 198 {
+        let (forward, reverse) = if version >= 201 {
             (xone_routing::EXACT_IN_SEARCH_STRATEGY, xone_routing::exact_out::SEARCH_STRATEGY)
+        } else if version >= 198 {
+            ("FORWARD_TOKEN_BEAM_V38", "REVERSE_TOKEN_BEAM_V63")
         } else if version >= 196 {
             ("FORWARD_TOKEN_BEAM_V37", "REVERSE_TOKEN_BEAM_V62")
         } else {

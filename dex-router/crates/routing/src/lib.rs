@@ -498,7 +498,7 @@ pub struct SearchResult {
     pub max_labels_per_token: usize,
     pub dropped_labels: usize,
 }
-pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V38";
+pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V39";
 pub const MAX_CAPACITY_REFINEMENT_PROBES: usize = 4;
 pub const CANDIDATE_PAIR_PROBE_POLICY: &str = "BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_AND_GAPS";
 const CAPACITY_REFINEMENT_CUTOFF: &str = "CAPACITY_REFINEMENT_CUTOFF";
@@ -2357,6 +2357,118 @@ impl SearchExecution<'_> {
         Ok(())
     }
 }
+
+// A dead end must not take the only pool slot from a reachable token.
+// This checks topology only: a possible path still needs normal amount probes.
+struct ContinuationCheck<'a> {
+    graph: &'a Graph,
+    execution: &'a SearchExecution<'a>,
+    excluded: &'a BTreeMap<String, String>,
+    target: &'a str,
+    reverse: bool,
+    remaining: usize,
+}
+
+impl ContinuationCheck<'_> {
+    fn may_finish(
+        &mut self,
+        token: &str,
+        candidate: &Edge,
+        tokens: &[String],
+        edges: &[Edge],
+        max_hops: usize,
+    ) -> Result<bool> {
+        if self.execution.max_pools_per_hop.is_none() || token == self.target {
+            return Ok(true);
+        }
+        let hops = max_hops.saturating_sub(edges.len() + 1);
+        if hops == 0 {
+            return Ok(false);
+        }
+        let excluded = self.excluded;
+        let available = |next: &str, edge: &Edge| {
+            next != token
+                && !tokens.iter().any(|old| old == next)
+                && edge.pool_id != candidate.pool_id
+                && !excluded.contains_key(&edge.pool_id)
+                && !edges.iter().any(|old| old.pool_id == edge.pool_id)
+        };
+        // Preserve the indexed last-hop check even if a previous high-degree
+        // vertex spent the entire optional lookahead allowance.
+        self.walk(token, hops, &available, hops > 1)
+    }
+
+    // At most three more hops after the candidate. All extra edge inspections
+    // share one allowance per search, independent of priced expansions. If it
+    // runs out, the branch is unknown and remains eligible for the pool beam.
+    fn walk(
+        &mut self,
+        token: &str,
+        hops: usize,
+        available: &dyn Fn(&str, &Edge) -> bool,
+        extra: bool,
+    ) -> Result<bool> {
+        let graph = self.graph;
+        let target = self.target;
+        let reverse = self.reverse;
+        if extra && self.remaining == 0 {
+            return Ok(true);
+        }
+        let (from, to) = if reverse {
+            (target, token)
+        } else {
+            (token, target)
+        };
+        for edge in graph.edges_between(from, to) {
+            self.execution.check_deadline()?;
+            if extra {
+                if self.remaining == 0 {
+                    return Ok(true);
+                }
+                self.remaining -= 1;
+            }
+            if available(target, edge) {
+                return Ok(true);
+            }
+        }
+        if hops == 1 {
+            return Ok(false);
+        }
+        let mut visit = |next: &str, edge: &Edge| {
+            self.execution.check_deadline()?;
+            if self.remaining == 0 {
+                return Ok(true);
+            }
+            self.remaining -= 1;
+            if next == target || !available(next, edge) {
+                return Ok(false);
+            }
+            self.walk(
+                next,
+                hops - 1,
+                &|other, step| {
+                    other != next && step.pool_id != edge.pool_id && available(other, step)
+                },
+                true,
+            )
+        };
+        if reverse {
+            for (next, edge) in graph.incoming_edges(token) {
+                if visit(next, edge)? {
+                    return Ok(true);
+                }
+            }
+        } else if let Some(edges) = graph.adjacency.get(token) {
+            for edge in edges.iter() {
+                if visit(&edge.to, edge)? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+}
+
 pub fn search_bounded(
     graph: &Graph,
     pools: &[Pool],
@@ -2744,6 +2856,14 @@ fn search_candidates_inner(
         Ok(score)
     };
     let mut pool_limit_hit = false;
+    let mut continuation_check = ContinuationCheck {
+        graph,
+        execution: &execution,
+        excluded: &blocked,
+        target: buy,
+        reverse: false,
+        remaining: budget.max_expansions,
+    };
     let mut hop_group = 0;
     let mut continuation_counts = BTreeMap::new();
     'search: while let Some(PathPrefix { tokens, edges, .. }) = queue.pop_front() {
@@ -2795,15 +2915,7 @@ fn search_candidates_inner(
                 pool_limit_hit = true;
                 continue;
             }
-            if execution.max_pools_per_hop.is_some()
-                && e.to != buy
-                && edges.len() + 2 == budget.max_hops
-                && !graph.edges_between(&e.to, buy).any(|last| {
-                    last.pool_id != e.pool_id
-                        && !blocked.contains_key(&last.pool_id)
-                        && edges.iter().all(|edge| edge.pool_id != last.pool_id)
-                })
-            {
+            if !continuation_check.may_finish(&e.to, e, &tokens, &edges, budget.max_hops)? {
                 continue;
             }
             let mut next = edges.clone();

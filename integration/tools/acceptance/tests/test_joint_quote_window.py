@@ -142,8 +142,30 @@ class QuoteWindowTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "invalid V3 fee rounding policy"):
             joint.audit_shared_search(self.quote)
         limits["v3FeeRounding"]["maxProposalsPerPair"] = 2
+        # The reachability change adds no limit fields. Only the version
+        # and the two committed strategy IDs distinguish it from /200.
+        for revision, expected, stale in (
+            (200, ("FORWARD_TOKEN_BEAM_V38", "REVERSE_TOKEN_BEAM_V63"),
+                  ("FORWARD_TOKEN_BEAM_V39", "REVERSE_TOKEN_BEAM_V64")),
+            (201, ("FORWARD_TOKEN_BEAM_V39", "REVERSE_TOKEN_BEAM_V64"),
+                  ("FORWARD_TOKEN_BEAM_V38", "REVERSE_TOKEN_BEAM_V63")),
+        ):
+            limits["policyVersion"] = f"quote-search-policy/{revision}"
+            for direction, kind in enumerate(("EXACT_IN", "EXACT_OUT")):
+                self.quote.update(kind=kind, sellAmount="71")
+                quality["candidateSearch"]["strategy"] = expected[direction]
+                commit(*expected)
+                self.assertEqual(joint.audit_shared_search(self.quote), rows)
+                self.assertEqual(joint.shared_candidate_version("dag", self.quote), "dag/7")
+                quality["candidateSearch"]["strategy"] = stale[direction]
+                with self.assertRaisesRegex(ValueError, "invalid shared search policy commitment"):
+                    joint.audit_shared_search(self.quote)
+                commit(*stale)
+                with self.assertRaisesRegex(ValueError, "invalid shared search policy commitment"):
+                    joint.audit_shared_search(self.quote)
+        quality["candidateSearch"]["strategy"] = "REVERSE_TOKEN_BEAM_V64"
         del limits["finalCandidateRetentionPolicy"]
-        commit("FORWARD_TOKEN_BEAM_V38", "REVERSE_TOKEN_BEAM_V63")
+        commit("FORWARD_TOKEN_BEAM_V39", "REVERSE_TOKEN_BEAM_V64")
         with self.assertRaisesRegex(ValueError, "invalid direct retention policy"):
             joint.audit_shared_search(self.quote)
 

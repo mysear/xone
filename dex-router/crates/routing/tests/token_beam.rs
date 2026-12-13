@@ -679,12 +679,36 @@ fn per_hop_limit_keeps_the_measured_best_continuation_in_both_directions() {
         pool_with_reserves(12, BUY, NEXT, 750_000, 1_000_000),
         pool_with_reserves(13, BUY, NEXT, 1_200_000, 1_000_000),
     ];
-    let graph = Graph::build(&pools).unwrap();
+    for max_hops in 2..=4 {
+        let mut reordered = pools.clone();
+        for _ in 0..pools.len() {
+            let (input, output) = limited_continuation(&reordered, max_hops, 32, &[], &[11, 13]);
+            assert!(input.pool_limit_hit && output.pool_limit_hit);
+            assert!(input.budget_exhausted && output.budget_exhausted);
+            reordered.rotate_left(1);
+        }
+    }
+}
+
+fn limited_continuation(
+    pools: &[Pool],
+    max_hops: usize,
+    max_expansions: usize,
+    excluded: &[Pool],
+    expected_ids: &[u8],
+) -> (xone_routing::SearchResult, exact_out::ExactOutSearchResult) {
+    let graph = Graph::build(pools).unwrap();
+    let exclude = |pool: &Pool| {
+        excluded
+            .iter()
+            .any(|p| p.pool_id == pool.pool_id)
+            .then_some("TEST_EXCLUDED")
+    };
     let budget = Budget {
         split_parts: 1,
-        max_hops: 2,
+        max_hops,
         max_candidates: 8,
-        max_expansions: 32,
+        max_expansions,
     };
     let execution = || SearchExecution {
         max_pools_per_hop: Some(1),
@@ -694,36 +718,83 @@ fn per_hop_limit_keeps_the_measured_best_continuation_in_both_directions() {
     let amount: Amount = "1000".parse().unwrap();
     let max_input: Amount = "3000".parse().unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
-    let input = xone_routing::search_with_refinement_cutoff(
+    let input = xone_routing::search_with_refinement_cutoff_and_exclusions(
         &graph,
-        &pools,
+        pools,
         (SELL, BUY),
         &amount,
         budget,
         execution(),
         deadline,
+        exclude,
     )
     .unwrap();
-    let output = exact_out::search_with_refinement_cutoff(
+    let output = exact_out::search_with_refinement_cutoff_and_exclusions(
         &graph,
-        &pools,
+        pools,
         (SELL, BUY),
         (&amount, &max_input),
         budget,
         execution(),
         deadline,
+        exclude,
     )
     .unwrap();
-    assert!(input.pool_limit_hit && output.pool_limit_hit);
-    assert!(input.budget_exhausted && output.budget_exhausted);
+    assert!(input.expansions <= max_expansions && output.expansions <= max_expansions);
     assert_eq!(input.candidates.len(), 1);
     assert_eq!(output.candidates.len(), 1);
     for edges in [&input.candidates[0].edges, &output.candidates[0].edges] {
-        assert_eq!(edges[0].pool_id, pools[3].pool_id);
-        assert_eq!(edges[1].pool_id, pools[5].pool_id);
+        assert_eq!(edges.len(), expected_ids.len());
+        for (edge, id) in edges.iter().zip(expected_ids) {
+            assert_eq!(edge.pool_id, format!("0x{id:040x}"));
+        }
     }
     assert_eq!(input.candidates[0].amount_in, amount);
     assert_eq!(output.candidates[0].output_target(), &amount);
+    (input, output)
+}
+
+#[test]
+fn per_hop_limit_skips_an_excluded_bridge_but_preserves_longer_paths() {
+    const END: &str = "0x0000000000000000000000000000000000000004";
+    const LEFT: &str = "0x0000000000000000000000000000000000000005";
+    const RIGHT: &str = "0x0000000000000000000000000000000000000006";
+    const MIDDLE: &str = "0x0000000000000000000000000000000000000007";
+    let mut pools = vec![
+        pool(8, SELL, MID, 1_000_000),
+        pool(9, MID, END, 1_000_000),
+        pool(10, BUY, END, 1_000_000),
+        pool(11, SELL, LEFT, 1_000_000),
+        pool(12, LEFT, RIGHT, 1_000_000),
+        pool(13, BUY, RIGHT, 1_000_000),
+    ];
+    for hops in [3, 4] {
+        let (input, output) = limited_continuation(&pools, hops, 32, &pools[1..2], &[11, 12, 13]);
+        for excluded in [&input.excluded_pools, &output.excluded_pools] {
+            assert_eq!(excluded[&pools[1].pool_id], "TEST_EXCLUDED");
+        }
+    }
+    pools[4] = pool(12, LEFT, MIDDLE, 1_000_000);
+    pools.push(pool(14, RIGHT, MIDDLE, 1_000_000));
+    limited_continuation(&pools, 4, 32, &pools[1..2], &[11, 12, 14, 13]);
+}
+
+#[test]
+fn per_hop_limit_keeps_unknown_branches_after_bounded_lookahead() {
+    const NEXT: &str = "0x0000000000000000000000000000000000000005";
+    let mut pools = vec![
+        pool(8, SELL, MID, 1_000_000),
+        pool(9, MID, NEXT, 1_000_000),
+        pool(10, BUY, NEXT, 1_000_000),
+    ];
+    // Both directions exhaust lookahead on excluded shortcut pools. The
+    // ordinary beam can still discover the sole valid three-hop path.
+    for id in 11..21 {
+        pools.push(pool(id, MID, BUY, 1_000_000));
+        pools.push(pool(id + 10, SELL, NEXT, 1_000_000));
+    }
+    let (input, output) = limited_continuation(&pools, 3, 6, &pools[3..], &[8, 9, 10]);
+    assert!(!input.pool_limit_hit && !output.pool_limit_hit);
 }
 
 #[test]

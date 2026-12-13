@@ -18,7 +18,7 @@ use xone_domain::{err, pancake_bsc_lm::PROFILE as BSC_LM, Amount, Pool, Result};
 use xone_domain::slipstream_context::PROFILE as SLIPSTREAM;
 use xone_domain::lfj::PROFILE as LFJ;
 
-pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V63";
+pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V64";
 pub const MAX_SHARED_CURVE_REPRICINGS: usize = 4;
 pub const SHARED_CURVE_REPRICING_LIMIT: &str = "EXACT_OUT_SHARED_CURVE_REPRICING_LIMIT";
 
@@ -2097,6 +2097,14 @@ fn search_candidates_inner(
     let (mut candidates, mut expansions, mut evaluations, mut exhausted, mut fallback) =
         (Vec::new(), 0, 0, false, None::<ExactOutPathQuote>);
     let mut pool_limit_hit = false;
+    let mut continuation_check = crate::ContinuationCheck {
+        graph,
+        execution: &execution,
+        excluded: &excluded,
+        target: sell,
+        reverse: true,
+        remaining: budget.max_expansions,
+    };
     let mut full_quote_over_input_limit = false;
     let mut signed_limit_hit = false;
     let mut split_rate_budget = crate::SplitRateProbeBudget::default();
@@ -2195,15 +2203,7 @@ fn search_candidates_inner(
                 pool_limit_hit = true;
                 continue;
             }
-            if execution.max_pools_per_hop.is_some()
-                && from != sell
-                && edges.len() + 2 == budget.max_hops
-                && !graph.edges_between(sell, from).any(|first| {
-                    first.pool_id != edge.pool_id
-                        && !excluded.contains_key(&first.pool_id)
-                        && edges.iter().all(|edge| edge.pool_id != first.pool_id)
-                })
-            {
+            if !continuation_check.may_finish(from, edge, &tokens, &edges, budget.max_hops)? {
                 continue;
             }
             let mut next_edges = Vec::with_capacity(edges.len() + 1);

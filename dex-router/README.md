@@ -374,6 +374,8 @@ Ethereum 主网 Osaka、BPO1 和 BPO2 使用声明 `osaka` 的状态文件，并
 
 `routing.max_pools_per_hop` 与 `routing.max_touched_ticks` 可分别设置每次路径扩展的不同物理池上限和单笔报价累计遍历步数上限，取值为正整数。省略字段时，对应上限不启用。候选搜索最多使用剩余遍历步数的一半，其余供拆单分配及重算使用。遍历计数包括 tick、bin、bitmap 扫描和失败探测。
 
+启用每跳池数上限时，ExactIn 和 ExactOut 在占用名额前先检查剩余跳数内能否到达目标，排除已使用的池、已访问的代币和禁用池。搜索策略 `quote-search-policy/201` 为每次搜索的多跳检查单独分配最多 `max_expansions` 次边检查。额度耗尽时保留尚未判明的候选，最后一跳仍按索引检查。可达的路径还须通过金额试算。
+
 `GET /v1/quote-options` 报告配置上限。成功响应的 `quality.candidateSearch` 分别标记每跳池数截断和候选遍历截断，`quality.traversalBudget` 报告累计消耗。搜索截断后仍无法完成分配时，接口会返回预算错误。
 
 `config` 只有 `config-dev.yaml`、`config-test.yaml`、`config-prod.yaml` 三个完整配置文件，不使用 manifest、配置版本、文件清单或文件摘要。`make run CONFIG=config/config-test.yaml` 可选择环境；`--check-config` 只校验所选文件，不连接数据源。

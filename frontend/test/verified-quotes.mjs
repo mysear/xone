@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {join} from 'node:path';
+import {hash} from './build-fixture.js';
 import {executionBindingMatches,parseQuoteResponse,quoteVerificationMatches, quoteFeesMatch, quoteFeeRows, quoteFundingRows, sharedSingleRouteRows} from '../src/model.js';
 
 const roots = process.argv.slice(2);
@@ -12,10 +13,12 @@ async function check(dir, kind) {
   const read = async file => JSON.parse(await readFile(join(dir, file), 'utf8'));
   const quote = parseQuoteResponse(await readFile(join(dir,'verified-quote.json'),'utf8'));
   const policy = quote.searchPolicyLimits?.policyVersion;
-  const curveSeeded = ['quote-search-policy/199','quote-search-policy/200'].includes(policy);
+  const reachable = policy === 'quote-search-policy/201';
+  const feeRounding = reachable || policy === 'quote-search-policy/200';
+  const curveSeeded = feeRounding || policy === 'quote-search-policy/199';
   const fundableDirect = curveSeeded || policy === 'quote-search-policy/198';
   const feeSeedOrder = fundableDirect || policy === 'quote-search-policy/197';
-  assert.deepEqual(quote.searchPolicyLimits?.v3FeeRounding, policy === 'quote-search-policy/200' ? {
+  assert.deepEqual(quote.searchPolicyLimits?.v3FeeRounding, feeRounding ? {
     scope:'INDEPENDENT_SINGLE_HOP_UNISWAP_V3_PANCAKE_V3_PAIR',
     policy:'ACTIVE_LIQUIDITY_INPUT_FEE_BOUNDARIES_WITH_ORDERED_REPLAY',
     maxBoundariesPerPair:4, maxProposalsPerPair:2,
@@ -33,8 +36,11 @@ async function check(dir, kind) {
     });
     assert.equal(quote.searchPolicyLimits.finalCandidateRetentionPolicy,
       'KEEP_FULL_FALLBACK_AND_SPLIT_COVER_THEN_BEST_FUNDABLE_FULL_DIRECT');
-    assert.equal(quote.quality.candidateSearch.strategy,
-      kind === 'EXACT_OUT' ? 'REVERSE_TOKEN_BEAM_V63' : 'FORWARD_TOKEN_BEAM_V38');
+    const exactInStrategy = reachable ? 'FORWARD_TOKEN_BEAM_V39' : 'FORWARD_TOKEN_BEAM_V38';
+    const exactOutStrategy = reachable ? 'REVERSE_TOKEN_BEAM_V64' : 'REVERSE_TOKEN_BEAM_V63';
+    assert.equal(quote.quality.candidateSearch.strategy, kind === 'EXACT_OUT' ? exactOutStrategy : exactInStrategy);
+    assert.equal(quote.searchPolicyHash,hash({version:policy,limits:quote.searchPolicyLimits,
+      economicPolicyHash:quote.economicPolicyHash,exactInStrategy,exactOutStrategy}));
   } else if (['quote-search-policy/196','quote-search-policy/197'].includes(policy)) {
     assert.equal(quote.searchPolicyLimits.finalCandidateRetentionPolicy,
       'KEEP_FULL_FALLBACK_AND_SPLIT_COVER_THEN_MISSING_FULL_DIRECT');

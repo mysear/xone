@@ -34,9 +34,11 @@ PROCESS_LIMITS = '3cfbc4797cca5e507f9328d23ea541bb1b9171486794d02e94ff7e0b5867a0
 def _request_hash(req, q, out, process):
     limits = q['searchPolicyLimits']
     version = limits['policyVersion']
-    _require(version in {f'quote-search-policy/{i}' for i in range(192, 200)}, 'search version')
+    _require(version in {f'quote-search-policy/{i}' for i in range(192, 202)}, 'search version')
     revision = int(version.split('/')[1])
-    if revision >= 198:
+    if revision >= 201:
+        forward, reverse = 'FORWARD_TOKEN_BEAM_V39', 'REVERSE_TOKEN_BEAM_V64'
+    elif revision >= 198:
         forward, reverse = 'FORWARD_TOKEN_BEAM_V38', 'REVERSE_TOKEN_BEAM_V63'
     elif revision >= 196:
         forward, reverse = 'FORWARD_TOKEN_BEAM_V37', 'REVERSE_TOKEN_BEAM_V62'
@@ -56,8 +58,11 @@ def _request_hash(req, q, out, process):
          'KEEP_FULL_FALLBACK_AND_SPLIT_COVER_THEN_BEST_FUNDABLE_FULL_DIRECT' if revision >= 198 else
          'KEEP_FULL_FALLBACK_AND_SPLIT_COVER_THEN_MISSING_FULL_DIRECT'),
         (197, 'singleRouteCostSeedOrder', 'BOUNDED_FEES_RESERVE_BEST_FUNDABLE_FULL_DIRECT_AFTER_GROSS_LEADER'),
+        (200, 'v3FeeRounding', dict(scope='INDEPENDENT_SINGLE_HOP_UNISWAP_V3_PANCAKE_V3_PAIR',
+                                   policy='ACTIVE_LIQUIDITY_INPUT_FEE_BOUNDARIES_WITH_ORDERED_REPLAY',
+                                   maxBoundariesPerPair=4, maxProposalsPerPair=2)),
     ):
-        _require(_hash(limits[key]) == _hash(expected) if revision >= first else key not in limits, key)
+        _require(_hash(limits.get(key)) == _hash(expected) if revision >= first else key not in limits, key)
         if first > 192:
             base.pop(key, None)
     _require(_hash(base) == (PROCESS_LIMITS if process else GRID_LIMITS), 'fixed search limits')

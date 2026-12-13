@@ -285,11 +285,11 @@ async fn tight_candidate_limit_keeps_the_full_direct_route_alongside_the_best_tw
             request["kind"] = json!("EXACT_OUT");
             request["buyAmount"] = json!("10000");
             request["maxSellAmount"] = json!("11000");
-            ("/v1/quote-exact-out", "REVERSE_TOKEN_BEAM_V63", "requiredSellAmount", "10082")
+            ("/v1/quote-exact-out", "REVERSE_TOKEN_BEAM_V64", "requiredSellAmount", "10082")
         } else {
             request["kind"] = json!("EXACT_IN");
             request["sellAmount"] = json!("10000");
-            ("/v1/quote", "FORWARD_TOKEN_BEAM_V38", "grossBuyAmount", "9920")
+            ("/v1/quote", "FORWARD_TOKEN_BEAM_V39", "grossBuyAmount", "9920")
         };
         let quote = call(&api, Request::post(uri), Body::from(request.to_string())).await;
         assert_eq!(quote[field], amount);
@@ -356,7 +356,7 @@ async fn quotes_and_estimates_publish_the_same_policy_and_effective_request_limi
                 }
                 .unwrap();
                 let limits = &quote["searchPolicyLimits"];
-                assert_eq!(limits["policyVersion"], "quote-search-policy/200");
+                assert_eq!(limits["policyVersion"], "quote-search-policy/201");
                 assert_eq!(limits["v3FeeRounding"], json!({
                     "scope": "INDEPENDENT_SINGLE_HOP_UNISWAP_V3_PANCAKE_V3_PAIR",
                     "policy": "ACTIVE_LIQUIDITY_INPUT_FEE_BOUNDARIES_WITH_ORDERED_REPLAY",

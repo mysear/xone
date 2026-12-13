@@ -1844,6 +1844,14 @@ Avalanche C-Chain 双地址 ExactOut 支持 LFJ v2.1 与 Uniswap V3 双向多跳
 
 包装原生币前 16 个场景通过，末两组出现仿真超时和繁忙，导致一次报价无已计价候选。[按原预算复跑](integration/artifacts/local/quote-round198.aAq0Ty/bretrywrap198.log) 两组双向共 4 个场景全部通过，未调整生产超时，仍需关注繁忙时的可用性。Rust 301 项通过、8 项忽略，前端 78 项通过。独立审查及验收通过。
 
+### 最佳兑换量第七十轮（2026-12-13）
+
+每跳只允许一个池时，局部报价领先但剩余跳数内无法连通的分支会挤掉可用路径。[基线复现](integration/artifacts/local/quote-round199.NvIN0M/abase199.log) 在两项新增用例的 ExactIn 阶段报预算耗尽。[正向](dex-router/crates/routing/src/lib.rs)和[反向](dex-router/crates/routing/src/exact_out.rs)搜索现在先检查拓扑，排除回环、复用池和禁用池。每次搜索共用一份额外边检查额度，上限取 max_expansions，未知分支保留。策略升级到 /201，跨语言校验仍可复核 /200 归档。
+
+[统一回归](integration/artifacts/local/quote-round199.NvIN0M/asuite199.log) Rust 360 项通过、8 项忽略，其中路由专项 15 项通过，覆盖双向、2 至 4 跳、池顺序变化、禁用桥接池和额度耗尽。另显式运行 4 个离线网格目标，Python 18 项通过。[与既有基线对照](integration/artifacts/local/quote-round199.NvIN0M/acompare199.log) 的 56 份 EVM 和 16 份本地 Bank 报价及计划，金额、限额、分配、路径和快照均一致。[离线 EVM 原合约](integration/artifacts/local/quote-round199.NvIN0M/avm199.log) 核对 52 个链与协议组合，[Solana 本地数学](integration/artifacts/local/quote-round199.NvIN0M/abank199.log) 核对 20 跳，后者未执行 SBF。独立审查与验收通过。
+
+[本地 Geth 双向回放](integration/artifacts/local/quote-round199.NvIN0M/ageth199.log) 与归档样本合计 4 份共享执行报价均通过前端校验，拒绝 152 份不匹配输入。有限搜索仍可能遗漏最优路径，本轮未做主网现场验收。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)
