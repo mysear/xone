@@ -17,7 +17,9 @@ use xone_execution_plan::{
 mod base_split_fees;
 mod base_split_signed;
 pub use base_split_fees::{estimate_base_v3_split, BaseSplitFeeEstimate, BaseSplitFees};
-pub use base_split_signed::{estimate_signed_base_v3_split, BaseSplitSignedFees};
+pub use base_split_signed::{
+    base_split_deposit_parameters, estimate_signed_base_v3_split, BaseSplitSignedFees,
+};
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]

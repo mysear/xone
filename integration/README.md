@@ -228,6 +228,8 @@ done
 
 `synthetic_base_signed_split` 单独使用测试身份和对应的 Slipstream 费率上下文，离线验证签名与原模板是否匹配。归档网格继续使用原始调用者。签名用例不计入两档八单的历史池回放，也不触发广播。
 
+同一测试还将签名交易和 L1 属性存款放入[合成 Jovian 区块](../dex-router/crates/quote-api/tests/mixed_pair_v3_exact_out/base_receipt.rs)。每次从没有报价缓存的新服务实例调用 `POST /v1/transactions/base-split/receipt`。WETH 换 USDC 分别覆盖 ExactIn 和 ExactOut，检查成功、回滚、未观测、权限、区块替换、签名、绑定、代码、交易根、回执根、存款 nonce、逐腿转账、费用和数据占用量。成功时 `unspentLimit` 以签名调用中的输入上限为准，可能小于原始报价请求的预算余量。回执和区块由本地 RPC 桩提供，不证明主网收付或最终性。
+
 `--revm-input` 导出原池账户、执行器和代币运行代码、交易与 Ganache 执行结果。导出时核对合约读取和写入的存储槽，包括首次写入前未读取的槽。除上述反向费用累计槽外，缺少原池存储值时停止。随后由 [REVM 回放](../dex-router/crates/simulation/tests/base_split_replay.rs) 从初始状态独立执行每单，检查调用者扣款、收款人到账、两个池的收付、剩余授权和未花预算，逐项与 Ganache 对照。两个引擎使用相同的受控账本和 Shanghai 规则。此处的 Gas 只用于本地执行核对，不代表 Base 网络实际收费。
 
 仅覆盖 WETH 与 USDC 的两个固定池以及普通账户直接调用。执行者和 Slipstream 费率对应的交易发起者必须一致。授权对象为该执行合约，ExactIn 按指定卖出量授权，ExactOut 按最高可支付金额授权。合约按计划顺序执行，每次只允许当前池回调扣款，未用输入留在调用者账户。代币余额、授权和执行器地址为本地模型，未部署到主网。

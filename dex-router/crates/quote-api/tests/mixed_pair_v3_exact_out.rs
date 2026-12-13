@@ -4,6 +4,9 @@ use xone_execution_plan::{exact_out::build, Context};
 use xone_optimizer::exact_out::ExactOutAllocation;
 use xone_quote_api::Api;
 
+#[path = "mixed_pair_v3_exact_out/base_receipt.rs"]
+mod base_receipt;
+
 const CHAINS: [&str; 3] = ["evm:8453", "evm:10", "evm:56"];
 const POLICY: &str = "MIXED_PAIR_V3_SINGLE_ROUTE_EXTERNAL_CALLBACK_FUNDING";
 const BASE_TENANT: &str = "base-split-regression-test-observer";
@@ -1533,7 +1536,7 @@ async fn synthetic_base_signed_split() {
                 .unwrap()
         };
         let build = base_post(&api, &q, json!({}), 200, None).await;
-        base_rpc_build(
+        let measured = base_rpc_build(
             &api,
             &q,
             compiled["runtime"].as_str().unwrap(),
@@ -1543,6 +1546,7 @@ async fn synthetic_base_signed_split() {
             Some(&key),
         )
         .await;
+        base_receipt::verify(&api, &q, &compiled["runtime"], &measured, &key).await;
     }
 }
 

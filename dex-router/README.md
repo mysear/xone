@@ -191,6 +191,10 @@ Base 的 `aerodrome-slipstream-context` 池可与表中的 Base 池组合。动�
 
 `opFees` 保留未签名估算。`signedEnvelope.fees` 在固定块首笔 L1 属性交易符合 Jovian 格式时，使用完整签名字节重算 L1 数据费，并按估算 Gas 量核对运营费。可比较 `cost.gross_charge`、`cost.maximum_funding` 和 `nativeBalanceCoversMaximum`，分别查看预计总费用、按上限计算的资金需求及余额是否覆盖该值。结果仍依赖节点数据与指定费用模型，不证明分叉适用性、区块最终性或已发生的扣款。
 
+外部钱包提交交易后，管理员可向 `POST /v1/transactions/base-split/receipt` 发送交易哈希 `transactionHash` 和构建响应中保存的完整 `binding` 对象。查询无需原报价缓存。请从可信记录取回原始绑定，调用者提供的摘要只能检查内容一致性，无法证明报价来源。
+
+节点尚未返回回执时，`status` 为 `NOT_OBSERVED`，交易仍可能在等待打包。查到回执后，服务核对区块头、交易根、回执根、签名和执行器调用，按实际 Gas 用量与区块首笔 L1 属性交易复算费用。`SUCCESS` 返回双池逐腿转账、总收付和未用输入额度，未用额度留在付款人账户。`REVERTED` 仍计交易费用。核验不一致或查询时发生区块替换会报错。该接口只读，结果来自单个节点，不能确认最终性或替代独立余额核对。
+
 BSC 上的 LM 池也可与普通 Pancake V3 组成同工厂多跳或拆单。组合报价校验池的部署、快照时间和 MasterChef 公共参数，按池维护奖励与迁移状态。仅使用 V3 的 LM 组合在 `quality.pathPolicy` 中标为 `SIMPLE_PATH_SINGLE_FACTORY_EXTERNAL_CALLBACK_FUNDING` 或 `ORDERED_SINGLE_FACTORY_EXTERNAL_CALLBACK_FUNDING`。独立 LM 单池报价沿用原有策略。
 
 各工厂分别按链和协议校验。同工厂路线的 `factory` 为对应工厂地址，跨工厂路线的 `factory` 为空。多条路线共享池时，必须按返回顺序使用更新后的池状态。未涉及 Slipstream 的 V2/V3 混合组合在 `quality.pathPolicy` 中为各参与协议标记相同的范围，单路为 `MIXED_PAIR_V3_SINGLE_ROUTE_EXTERNAL_CALLBACK_FUNDING`，拆单为 `MIXED_PAIR_V3_ORDERED_ROUTES_EXTERNAL_CALLBACK_FUNDING`。此类报价假设 V3 回调由外部提供资金，未接入下文的 `mixed_executor`。请勿据此推断交易已可签名或广播。

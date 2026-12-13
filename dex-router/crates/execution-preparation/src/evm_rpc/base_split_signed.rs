@@ -63,7 +63,7 @@ fn keccak(value: &[u8]) -> [u8; 32] {
 
 // Match the canonical Regolith L1-info deposit, including domain 1 source
 // binding. RPC-provided nonce and block identity do not enter this RLP.
-fn deposit_hash(tx: &Value, input: &[u8]) -> Result<String> {
+fn deposit_wire(input: &[u8]) -> Result<([u8; 32], Vec<u8>)> {
     let mut origin = [0; 64];
     origin[..32].copy_from_slice(&input[100..132]);
     origin[56..].copy_from_slice(&input[12..20]);
@@ -71,12 +71,10 @@ fn deposit_hash(tx: &Value, input: &[u8]) -> Result<String> {
     domain[31] = 1;
     domain[32..].copy_from_slice(&keccak(&origin));
     let source = keccak(&domain);
-    if tx["sourceHash"] != format!("0x{}", hex::encode(source)) {
-        return Err(err(INVALID));
-    }
     let mut fields = evm::rlp_string(&source);
-    fields.extend(evm::rlp_string(&data(&tx["from"], Some(20))?));
-    fields.extend(evm::rlp_string(&data(&tx["to"], Some(20))?));
+    for address in [DEPOSITOR, L1_BLOCK] {
+        fields.extend(evm::rlp_string(&data(&json!(address), Some(20))?));
+    }
     // No mint or value, 1,000,000 gas, non-system deposit.
     for field in [&[][..], &[], &[0x0f, 0x42, 0x40], &[], input] {
         fields.extend(evm::rlp_string(field));
@@ -84,7 +82,36 @@ fn deposit_hash(tx: &Value, input: &[u8]) -> Result<String> {
     let mut wire = vec![0x7e];
     wire.extend(evm::rlp_length(fields.len(), 0xc0, 0xf7));
     wire.extend(fields);
-    Ok(format!("0x{}", hex::encode(keccak(&wire))))
+    Ok((source, wire))
+}
+
+fn parameters(input: &[u8], block_time: u64) -> Result<packed::PackedParameters> {
+    let attributes = packed::decode_packed_attributes(input)?;
+    let timestamp = u64::from_be_bytes(input[20..28].try_into().unwrap());
+    if input.len() != 178
+        || timestamp == 0
+        || timestamp > block_time
+        || input[28..36] == [0; 8]
+        || input[100..132] == [0; 32]
+        || input[132..144] != [0; 12]
+    {
+        return Err(err(INVALID));
+    }
+    Ok(attributes)
+}
+
+/// The caller verifies inclusion at index zero. Re-encoding from only the
+/// fixed-size final field checks the entire typed RLP, including sourceHash.
+pub fn base_split_deposit_parameters(
+    wire: &[u8],
+    block_time: u64,
+) -> Result<packed::PackedParameters> {
+    let input = &wire[wire.len().saturating_sub(178)..];
+    let attributes = parameters(input, block_time)?;
+    if deposit_wire(input)?.1 != wire {
+        return Err(err(INVALID));
+    }
+    Ok(attributes)
 }
 
 pub(super) async fn reconcile(
@@ -115,14 +142,10 @@ pub(super) async fn reconcile(
         return Err(err(INVALID));
     }
     let input = data(&tx["input"], Some(178))?;
-    let parameters = packed::decode_packed_attributes(&input)?;
-    let timestamp = u64::from_be_bytes(input[20..28].try_into().unwrap());
-    let deposit_hash = deposit_hash(&tx, &input)?;
-    if timestamp == 0
-        || timestamp > block.timestamp_ms / 1000
-        || input[28..36] == [0; 8]
-        || input[100..132] == [0; 32]
-        || input[132..144] != [0; 12]
+    let parameters = parameters(&input, block.timestamp_ms / 1000)?;
+    let (source, wire) = deposit_wire(&input)?;
+    let deposit_hash = format!("0x{}", hex::encode(keccak(&wire)));
+    if tx["sourceHash"] != format!("0x{}", hex::encode(source))
         || tx["hash"] != deposit_hash
         || header["transactions"][0] != deposit_hash
     {

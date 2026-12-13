@@ -1,0 +1,335 @@
+//! Accounting for an observed block. Inclusion is checked by the caller and
+//! does not establish finality, fork activation or token balance proofs.
+use super::{err, json, keccak256, quantity, quantity_u64, receipt_bytes, Amount, Result, Value};
+use xone_execution_preparation::{
+    evm_rpc::base_split_deposit_parameters, op_chain_cost as cost, op_packed_cost as packed,
+};
+use xone_simulation::op_transaction::authenticate_user;
+
+const WETH: &str = "0x4200000000000000000000000000000000000006";
+const USDC: &str = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913";
+const SLIP: &str = "0xb2cc224c1c9fee385f8ad6a55b4d94e92359dc59";
+const UNI: &str = "0xd0b53d9277642d899df5c87a3966a349a798f224";
+const MAX_BYTES: usize = 512;
+
+fn bad() -> xone_domain::Error {
+    err("EVM_NODE_RECEIPT_MISMATCH")
+}
+
+fn address(word: &[u8]) -> Result<String> {
+    if word[..12] != [0; 12] || word[12..] == [0; 20] {
+        return Err(bad());
+    }
+    Ok(format!("0x{}", hex::encode(&word[12..])))
+}
+
+fn positive_delta(word: &[u8]) -> Result<Amount> {
+    let amount = Amount::from_be_bytes(word)?;
+    if !(1..=255).contains(&amount.0.bits()) {
+        return Err(bad());
+    }
+    Ok(amount)
+}
+
+struct Swap {
+    caller: String,
+    recipient: String,
+    sell: &'static str,
+    buy: &'static str,
+    pools: [&'static str; 2],
+    specified: [Amount; 2],
+    exact_out: bool,
+    cap: Amount,
+    minimum: Amount,
+    deadline: u64,
+}
+
+pub(super) fn validate_binding(binding: &Value) -> Result<()> {
+    let tx = &binding["transaction"];
+    let data = receipt_bytes::<{ 4 + 9 * 32 }>(&tx["data"])?;
+    let target = receipt_bytes::<20>(&tx["to"])?;
+    decode(&data, &format!("0x{}", hex::encode(target)), binding).map(|_| ())
+}
+
+// Decode the signed payload independently. A self-consistent binding hash
+// alone cannot authorize different allowance, direction or limit fields.
+fn decode(data: &[u8], target: &str, binding: &Value) -> Result<Swap> {
+    let selector =
+        keccak256(b"execute(bool,bool,bool,address,address,uint256,uint256,uint256,uint256)");
+    if data.len() != 4 + 9 * 32 || data[..4] != selector[..4] {
+        return Err(bad());
+    }
+    let word = |i: usize| &data[4 + i * 32..4 + (i + 1) * 32];
+    let flag = |i| {
+        let bytes = word(i);
+        if bytes[..31] != [0; 31] || bytes[31] > 1 {
+            return Err(bad());
+        }
+        Ok(bytes[31] == 1)
+    };
+    let exact_out = flag(0)?;
+    let (sell, buy) = if flag(1)? { (WETH, USDC) } else { (USDC, WETH) };
+    let pools = if flag(2)? { [SLIP, UNI] } else { [UNI, SLIP] };
+    let caller = address(word(3))?;
+    let recipient = address(word(4))?;
+    let specified = [positive_delta(word(5))?, positive_delta(word(6))?];
+    let total = Amount::checked(&specified[0].0 + &specified[1].0)?;
+    let limit = Amount::from_be_bytes(word(7))?;
+    if limit == Amount::zero() {
+        return Err(bad());
+    }
+    let (cap, minimum) = if exact_out {
+        (limit, total)
+    } else {
+        (total, limit)
+    };
+    let deadline = u64::try_from(Amount::from_be_bytes(word(8))?.0).map_err(|_| bad())?;
+    let hashes = &binding["pool_state_hashes"];
+    let digest = |v: &Value| {
+        v.as_str().is_some_and(|s| {
+            s.len() == 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        })
+    };
+    if [caller.as_str(), recipient.as_str(), target]
+        .iter()
+        .any(|a| {
+            matches!(
+                *a,
+                UNI | SLIP | WETH | USDC | xone_domain::singleton::ZERO_ADDRESS
+            )
+        })
+        || caller == target
+        || recipient == target
+        || binding.as_object().ok_or_else(bad)?.len() != 9
+        || binding["transaction"]
+            != json!({"chain_key":"evm:8453","from":caller,
+            "to":target,"value":"0","data": format!("0x{}",hex::encode(data))})
+        || binding["executor"].as_object().ok_or_else(bad)?.len() != 2
+        || binding["executor"]["target"] != target
+        || !digest(&binding["plan_hash"])
+        || hashes.as_object().ok_or_else(bad)?.len() != 2
+        || !digest(&hashes[UNI])
+        || !digest(&hashes[SLIP])
+        || binding["allowance"]
+            != json!({"token":sell,"owner":caller,"spender":target,"amount":cap})
+        || binding["exact_out"] != exact_out
+        || binding["max_input"] != cap.to_string()
+        || binding["min_output"] != minimum.to_string()
+    {
+        return Err(bad());
+    }
+    Ok(Swap {
+        caller,
+        recipient,
+        sell,
+        buy,
+        pools,
+        specified,
+        exact_out,
+        cap,
+        minimum,
+        deadline,
+    })
+}
+
+fn transfer(log: &Value, token: &str, from: &str, to: &str) -> Result<Amount> {
+    let topics = log["topics"].as_array().ok_or_else(bad)?;
+    if log["address"] != token
+        || topics.len() != 3
+        || address(&receipt_bytes::<32>(&topics[1])?)? != from
+        || address(&receipt_bytes::<32>(&topics[2])?)? != to
+    {
+        return Err(bad());
+    }
+    positive_delta(&receipt_bytes::<32>(&log["data"])?)
+}
+
+fn settlement(swap: &Swap, receipt: &Value, timestamp: u64) -> Result<Value> {
+    let logs = receipt["logs"].as_array().ok_or_else(bad)?;
+    let mut spent = Amount::zero();
+    let mut received = Amount::zero();
+    let mut legs = Vec::new();
+    let status = match receipt["status"].as_str() {
+        Some("0x0") if logs.is_empty() => "REVERTED",
+        Some("0x1") if timestamp <= swap.deadline => {
+            let topic = keccak256(b"Transfer(address,address,uint256)");
+            let mut transfers = logs
+                .iter()
+                .filter(|log| receipt_bytes::<32>(&log["topics"][0]).ok() == Some(topic));
+            for (pool, specified) in swap.pools.iter().zip(&swap.specified) {
+                let output = transfer(
+                    transfers.next().ok_or_else(bad)?,
+                    swap.buy,
+                    pool,
+                    &swap.recipient,
+                )?;
+                let input = transfer(
+                    transfers.next().ok_or_else(bad)?,
+                    swap.sell,
+                    &swap.caller,
+                    pool,
+                )?;
+                if (if swap.exact_out { &output } else { &input }) != specified {
+                    return Err(bad());
+                }
+                spent = Amount::checked(&spent.0 + &input.0)?;
+                received = Amount::checked(&received.0 + &output.0)?;
+                legs.push(json!({"pool":pool,"spent":input,"received":output}));
+            }
+            if transfers.next().is_some() || spent > swap.cap || received < swap.minimum {
+                return Err(bad());
+            }
+            "SUCCESS"
+        }
+        _ => return Err(bad()),
+    };
+    Ok(json!({"status":status,"spent":spent,"received":received,
+        "unspentLimit":Amount(&swap.cap.0 - &spent.0),"recipient":swap.recipient,
+        "sellToken":swap.sell,"buyToken":swap.buy,"legs":legs}))
+}
+
+fn check_fees(
+    receipt: &Value,
+    fees: &Value,
+    parameters: &packed::PackedParameters,
+    wire: &[u8],
+) -> Result<()> {
+    let attrs = serde_json::to_value(parameters).map_err(|_| bad())?;
+    if quantity(&receipt["effectiveGasPrice"])?.to_string() != fees["effective_gas_price"]
+        || quantity(&receipt["l1Fee"])?.to_string() != fees["l1_data_fee"]
+    {
+        return Err(bad());
+    }
+    for (field, expected) in [
+        ("operatorFee", &fees["operator_fee"]),
+        ("operatorFeeScalar", &attrs["operator_fee_scalar"]),
+        ("operatorFeeConstant", &attrs["operator_fee_constant"]),
+        ("l1GasPrice", &attrs["l1_base_fee"]),
+        ("l1BlobBaseFee", &attrs["l1_blob_base_fee"]),
+        ("l1BaseFeeScalar", &attrs["base_fee_scalar"]),
+        ("l1BlobBaseFeeScalar", &attrs["blob_base_fee_scalar"]),
+    ] {
+        if let Some(value) = receipt.get(field) {
+            let actual = quantity(value)?;
+            if expected != &actual.to_string()
+                && !expected
+                    .as_u64()
+                    .is_some_and(|n| actual == Amount(n.into()))
+            {
+                return Err(bad());
+            }
+        }
+    }
+    if let Some(value) = receipt.get("l1GasUsed") {
+        let data = packed::data_cost(parameters, packed::DataFeeRule::Fjord, wire, MAX_BYTES)?;
+        if quantity_u64(value)? != data.l1_gas_used {
+            return Err(bad());
+        }
+    }
+    Ok(())
+}
+
+/// The caller has committed both ordered lists and capped the combined
+/// signed body at 8 MiB. Only the target split has a 512-byte envelope cap.
+pub(super) fn verify_da(
+    block: &Value,
+    receipts: &Value,
+    wires: &[Vec<u8>],
+) -> Result<packed::PackedParameters> {
+    let receipts = receipts.as_array().ok_or_else(bad)?;
+    let claimed = quantity_u64(&block["blobGasUsed"])?;
+    if receipts.len() != wires.len() || claimed > quantity_u64(&block["gasLimit"])? {
+        return Err(bad());
+    }
+    let parameters = base_split_deposit_parameters(
+        wires.first().ok_or_else(bad)?,
+        quantity_u64(&block["timestamp"])?,
+    )
+    .map_err(|_| bad())?;
+    let mut total = 0u64;
+    let mut seen_user = false;
+    for (receipt, wire) in receipts.iter().zip(wires) {
+        let kind = match *wire.first().ok_or_else(bad)? {
+            0xc0..=0xff => 0,
+            b @ (1 | 2 | 4 | 0x7e) => b,
+            _ => return Err(bad()),
+        };
+        if quantity_u64(&receipt["type"])? != u64::from(kind) {
+            return Err(bad());
+        }
+        if kind == 0x7e {
+            if seen_user
+                || receipt.get("daFootprintGasScalar").is_some()
+                || receipt.get("blobGasUsed").is_some()
+            {
+                return Err(bad());
+            }
+            continue;
+        }
+        seen_user = true;
+        let (scalar, gas) = parameters.jovian_da_footprint(wire).map_err(|_| bad())?;
+        for (name, expected) in [("daFootprintGasScalar", scalar), ("blobGasUsed", gas)] {
+            if let Some(value) = receipt.get(name) {
+                if quantity_u64(value)? != expected {
+                    return Err(bad());
+                }
+            }
+        }
+        total = total.checked_add(gas).ok_or_else(bad)?;
+    }
+    if total != claimed {
+        return Err(bad());
+    }
+    Ok(parameters)
+}
+
+pub(super) fn reconcile(
+    block: &Value,
+    receipt: &Value,
+    parameters: &packed::PackedParameters,
+    wire: &[u8],
+    binding: &Value,
+) -> Result<Value> {
+    let user = authenticate_user(
+        8453,
+        receipt_bytes::<32>(&receipt["transactionHash"])?.into(),
+        receipt_bytes::<20>(&binding["transaction"]["from"])?.into(),
+        wire,
+        MAX_BYTES,
+    )
+    .map_err(|_| bad())?;
+    let env = user.environment();
+    if user.transaction_type() != 2 || !env.access_list.is_empty() || !env.value.is_zero() {
+        return Err(bad());
+    }
+    let target = format!("{:#x}", env.transact_to.to().ok_or_else(bad)?);
+    let swap = decode(&env.data, &target, binding)?;
+    let timestamp = quantity_u64(&block["timestamp"])?;
+    let mut result = settlement(&swap, receipt, timestamp)?;
+    let gas_used = quantity_u64(&receipt["gasUsed"])?;
+    let tip = env.gas_priority_fee.ok_or_else(bad)?;
+    let fees = cost::fee_only_cost(
+        &cost::ExecutionInputs {
+            gas_used,
+            gas_limit: env.gas_limit,
+            base_fee: &quantity(&block["baseFeePerGas"])?,
+            maximum_gas_price: &Amount::from_be_bytes(&env.gas_price.to_be_bytes::<32>())?,
+            priority_gas_price: Some(&Amount::from_be_bytes(&tip.to_be_bytes::<32>())?),
+            value: &Amount::zero(),
+        },
+        cost::RollupInputs::Packed {
+            parameters,
+            rules: cost::PackedRules::Jovian,
+        },
+        wire,
+        MAX_BYTES,
+    )
+    .map_err(|_| bad())?;
+    result["fees"] = serde_json::to_value(fees).map_err(|_| bad())?;
+    check_fees(receipt, &result["fees"], parameters, wire)?;
+    result["gasUsed"] = gas_used.into();
+    result["feeModel"] = "JOVIAN".into();
+    Ok(result)
+}

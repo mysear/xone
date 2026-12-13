@@ -1976,6 +1976,14 @@ Base 63,180,533 复查了 35 份压缩归档与 21 份同存储根 JSON。Uniswa
 
 [统一回归](integration/artifacts/local/execution-round6.YPGGrW/suite214.log) 344 项通过、0 项失败，25 项默认忽略，其中两档网格与合成签名已显式运行通过。未签署或广播真实交易。
 
+### 真实兑换第七轮（2026-12-13）
+
+[Base 双池回执查询](dex-router/crates/quote-api/src/evm_receipt/base_split.rs) 支持管理员用交易哈希与原始构建绑定核账，无需缓存报价。核对单一节点的链、创世块、Jovian 格式区块头、完整交易根和回执根、执行器代码摘要及查询前后的区块身份。[核账逻辑](dex-router/crates/quote-api/src/evm_receipt/base_settlement.rs) 恢复签名人、解码实际调用，按池序核对四笔 Transfer、逐腿指定量、总收付与未用输入上限。未观测单列，回滚仍按实际 Gas 与已承诺的 L1 属性交易核费。独立评审发现首版合成块把数据占用量填成零，已按 Jovian 逐笔取整并核对回执和区块总量，加入三种篡改检查。
+
+[最终专项](integration/artifacts/local/execution-round7.HtARsF/final215.log) 通过 3 项，含 WETH 换 USDC 的 ExactIn 和 ExactOut 各 16 个空缓存回执场景。[归档回放](integration/artifacts/local/execution-round7.HtARsF/fresh215.log) 两档八单通过 Ganache 和 REVM 对照，Python 两档各 4 项通过。[统一回归](integration/artifacts/local/execution-round7.HtARsF/suite215.log) 351 项通过，0 失败，25 项默认忽略，其中上述 3 项专项已另跑通过。
+
+本轮采用测试签名与合成节点回执。绑定由查询方提供，单节点观测不能证明原报价来源、分叉适用性、最终性或真实余额变化。未广播。后续仍需独立余额核对、交易状态持久化与恢复、其他链和协议的执行适配及获准现场验收。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

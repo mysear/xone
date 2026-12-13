@@ -1,0 +1,243 @@
+//! Read-only, single-node observation of an externally broadcast Base split.
+use super::{
+    base_settlement, committed_receipt, err, hash, json, quantity_u64, receipt_bytes, receipt_hex,
+    rpc, transactions, verify_execution_header, Api, Result, Value,
+};
+use crate::{
+    failure, local_simulation::Failure, read_execution_request, simulation_failure, Bucket,
+    HttpError,
+};
+use axum::{
+    extract::{Request, State},
+    http::HeaderMap,
+    Json,
+};
+use serde::{de, Deserialize};
+use sha2::{Digest, Sha256};
+use std::time::{Duration, Instant};
+
+const BASE: &str = "evm:8453";
+const INVALID: &str = "INVALID_RECEIPT_REQUEST";
+const MISMATCH: &str = "EVM_NODE_RECEIPT_MISMATCH";
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ReceiptRequest {
+    transaction_hash: String,
+    #[serde(deserialize_with = "binding_value")]
+    binding: Value,
+}
+
+// build.binding contains only objects, strings and booleans. Reject duplicate
+// keys before converting to Value, including in the nested transaction.
+fn binding_value<'de, D: de::Deserializer<'de>>(d: D) -> std::result::Result<Value, D::Error> {
+    struct Binding;
+    impl<'de> de::DeserializeSeed<'de> for Binding {
+        type Value = Value;
+        fn deserialize<T: de::Deserializer<'de>>(
+            self,
+            d: T,
+        ) -> std::result::Result<Value, T::Error> {
+            d.deserialize_any(self)
+        }
+    }
+    impl<'de> de::Visitor<'de> for Binding {
+        type Value = Value;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a Base split binding")
+        }
+        fn visit_str<E: de::Error>(self, s: &str) -> std::result::Result<Value, E> {
+            Ok(s.into())
+        }
+        fn visit_bool<E: de::Error>(self, b: bool) -> std::result::Result<Value, E> {
+            Ok(b.into())
+        }
+        fn visit_map<M: de::MapAccess<'de>>(
+            self,
+            mut map: M,
+        ) -> std::result::Result<Value, M::Error> {
+            let mut obj = serde_json::Map::new();
+            while let Some(key) = map.next_key::<String>()? {
+                if obj.insert(key, map.next_value_seed(Binding)?).is_some() {
+                    return Err(de::Error::custom("duplicate binding field"));
+                }
+            }
+            Ok(Value::Object(obj))
+        }
+    }
+    d.deserialize_map(Binding)
+}
+
+pub(crate) async fn receipt(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    request: Request,
+) -> std::result::Result<Json<Value>, HttpError> {
+    let deadline =
+        Instant::now() + Duration::from_millis(api.config.config.simulation.timeout_ms.min(60_000));
+    if !api.admit(&headers, Bucket::Simulation)?.is_admin() {
+        return Err(failure(err("TENANT_POLICY_DENIED")));
+    }
+    let request: ReceiptRequest = read_execution_request(&api, request, deadline, INVALID).await?;
+    let Some(raw) = request.transaction_hash.strip_prefix("0x") else {
+        return Err(failure(err(INVALID)));
+    };
+    if !digest(raw) {
+        return Err(failure(err(INVALID)));
+    }
+    let _permit = api
+        .permits
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| failure(err("RATE_LIMITED")))?;
+    tokio::time::timeout_at(deadline.into(), observe(&api, request))
+        .await
+        .map_err(|_| simulation_failure(Failure::new("SIMULATION_TIMEOUT", "base_receipt")))?
+        .map(Json)
+        .map_err(failure)
+}
+
+fn digest(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+async fn observe(api: &Api, request: ReceiptRequest) -> Result<Value> {
+    let config = &api.config.config;
+    let executor = config
+        .api
+        .base_v3_split_execution
+        .get(BASE)
+        .filter(|e| {
+            config
+                .simulation
+                .evm_allowed_targets(BASE)
+                .contains(&e.target)
+        })
+        .ok_or_else(|| err("EXECUTION_ADAPTER_UNSUPPORTED"))?;
+    executor.validate()?;
+    let chain = config
+        .chains
+        .iter()
+        .find(|c| c.key == BASE && c.rpc_urls.len() == 1)
+        .ok_or_else(|| err("PREPARATION_RPC_NOT_CONFIGURED"))?;
+    let ReceiptRequest {
+        transaction_hash,
+        mut binding,
+    } = request;
+    let binding_hash = std::mem::replace(&mut binding["binding_hash"], "".into());
+    if binding_hash != hash(&("base-v3-split/1", &binding))?
+        || binding["executor"]
+            != json!({"target":executor.target,"code_sha256":executor.code_sha256})
+        || binding["transaction"]["chain_key"] != BASE
+        || binding["transaction"]["to"] != executor.target
+    {
+        return Err(err("BASE_V3_SPLIT_BINDING_MISMATCH"));
+    }
+    binding["binding_hash"] = binding_hash;
+    base_settlement::validate_binding(&binding)
+        .map_err(|_| err("BASE_V3_SPLIT_BINDING_MISMATCH"))?;
+    if quantity_u64(&rpc(api, BASE, "eth_chainId", json!([])).await?)? != 8453 {
+        return Err(err("EVM_RPC_WRONG_CHAIN"));
+    }
+    let genesis = rpc(api, BASE, "eth_getBlockByNumber", json!(["0x0", false])).await?;
+    if genesis["number"] != "0x0"
+        || genesis["hash"] != chain.genesis_hash
+        || !chain.genesis_hash.strip_prefix("0x").is_some_and(digest)
+    {
+        return Err(err("EVM_RPC_WRONG_GENESIS"));
+    }
+    let receipt = rpc(
+        api,
+        BASE,
+        "eth_getTransactionReceipt",
+        json!([transaction_hash]),
+    )
+    .await?;
+    let mut result = json!({
+        "chainKey":BASE, "transactionHash":transaction_hash, "bindingHash":binding["binding_hash"],
+        "authority":"NODE_OBSERVATION", "bindingSource":"CALLER_SUPPLIED", "quoteVerified":false,
+        "finalized":false, "submitted":false, "broadcast":false, "verified":false,
+        "blockHash":receipt["blockHash"], "blockNumber":receipt["blockNumber"],
+        "transactionIndex":receipt["transactionIndex"], "status":"NOT_OBSERVED", "settlement":null,
+    });
+    if receipt.is_null() {
+        return Ok(result);
+    }
+    if receipt["transactionHash"] != transaction_hash
+        || receipt["type"] != "0x2"
+        || receipt["from"] != binding["transaction"]["from"]
+        || receipt["to"] != executor.target
+        || receipt.get("contractAddress") != Some(&Value::Null)
+        || quantity_u64(&receipt["blockNumber"])? == 0
+    {
+        return Err(err(MISMATCH));
+    }
+    let at = json!([receipt["blockNumber"], false]);
+    let block = rpc(api, BASE, "eth_getBlockByNumber", at.clone()).await?;
+    if block["hash"] != receipt["blockHash"] || block["number"] != receipt["blockNumber"] {
+        return Err(err("SNAPSHOT_REORGED"));
+    }
+    let hashes = verify_header(&block)?;
+    if hashes.len() > transactions::MAX_TRANSACTIONS {
+        return Err(err("EVM_NODE_RECEIPT_BODY_LIMIT"));
+    }
+    let receipts = rpc(api, BASE, "eth_getBlockReceipts", json!([block["hash"]])).await?;
+    let (index, committed) =
+        committed_receipt(&block, hashes, &receipts, &transaction_hash, "base-jovian")?;
+    if committed != &receipt
+        || index == 0
+        || receipts[0]["status"] != "0x1"
+        || receipts[0]["type"] != "0x7e"
+    {
+        return Err(err(MISMATCH));
+    }
+    let wires = transactions::verified_wires(api, BASE, &block, hashes).await?;
+    let parameters = base_settlement::verify_da(&block, &receipts, &wires)?;
+    let code = rpc(
+        api,
+        BASE,
+        "eth_getCode",
+        json!([executor.target,
+        {"blockHash":block["hash"],"requireCanonical":true}]),
+    )
+    .await?;
+    let bytes = hex::decode(receipt_hex(&code)?).map_err(|_| err(MISMATCH))?;
+    if bytes.is_empty() || hex::encode(Sha256::digest(&bytes)) != executor.code_sha256 {
+        return Err(err(MISMATCH));
+    }
+    let settlement =
+        base_settlement::reconcile(&block, committed, &parameters, &wires[index], &binding)?;
+    let latest = rpc(api, BASE, "eth_getBlockByNumber", at).await?;
+    if latest["hash"] != block["hash"]
+        || latest["number"] != block["number"]
+        || verify_header(&latest)? != hashes
+    {
+        return Err(err("SNAPSHOT_REORGED"));
+    }
+    result["status"] = settlement["status"].clone();
+    result["settlement"] = settlement;
+    Ok(result)
+}
+
+fn verify_header(block: &Value) -> Result<&[Value]> {
+    // Jovian uses the Prague layout. Its withdrawalsRoot is the message
+    // passer storage root, not the trie of the empty withdrawals list.
+    verify_execution_header(block, "prague")?;
+    let extra = receipt_bytes::<17>(&block["extraData"])?;
+    if extra[0] != 1
+        || extra[1..5] == [0; 4]
+        || extra[5..9] == [0; 4]
+        || block["withdrawals"] != json!([])
+        || block["requestsHash"]
+            != "0xe3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        || quantity_u64(&block["gasUsed"])? > quantity_u64(&block["gasLimit"])?
+    {
+        return Err(err(MISMATCH));
+    }
+    block["transactions"]
+        .as_array()
+        .map(Vec::as_slice)
+        .ok_or_else(|| err(MISMATCH))
+}

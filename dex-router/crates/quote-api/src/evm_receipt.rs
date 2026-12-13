@@ -10,6 +10,8 @@ use xone_execution_plan::Context;
 use xone_simulation::evm_fixture::{EvmStatus, FixtureState, SimulationOutcome};
 
 mod ancestors;
+mod base_settlement;
+pub(super) mod base_split;
 mod native_simulation;
 mod rpc_fixture;
 mod source_state;
@@ -202,11 +204,14 @@ struct ReceiptLog {
 }
 
 #[derive(RlpEncodable)]
+#[rlp(trailing)]
 struct ReceiptPayload {
     status: u8,
     cumulative_gas: u64,
     bloom: [u8; 256],
     logs: Vec<ReceiptLog>,
+    deposit_nonce: Option<u64>,
+    deposit_receipt_version: Option<u64>,
 }
 
 fn receipt_hex(value: &Value) -> Result<&str> {
@@ -242,6 +247,12 @@ fn committed_receipt<'a>(
     for (index, (receipt, transaction)) in receipts.iter().zip(transactions).enumerate() {
         let status = quantity_u64(&receipt["status"])?;
         let kind = quantity_u64(&receipt["type"])?;
+        // Only OP deposits extend the receipt trie payload after Canyon.
+        let deposit = fork == "base-jovian" && kind == 0x7e;
+        let supported = match fork {
+            "base-jovian" => matches!(kind, 0..=2 | 4 | 0x7e),
+            _ => kind <= match execution_header_layout(fork) { "prague" => 4, "cancun" => 3, _ => 2 },
+        };
         let cumulative_gas = quantity_u64(&receipt["cumulativeGasUsed"])?;
         let gas = quantity_u64(&receipt["gasUsed"])?;
         if receipt["transactionHash"] != *transaction
@@ -249,7 +260,10 @@ fn committed_receipt<'a>(
             || receipt["blockNumber"] != block["number"]
             || quantity_u64(&receipt["transactionIndex"])? != index as u64
             || status > 1
-            || kind > match execution_header_layout(fork) { "prague" => 4, "cancun" => 3, _ => 2 }
+            || !supported
+            || (deposit && receipt["depositReceiptVersion"] != "0x1")
+            || (fork == "base-jovian" && !deposit
+                && (!receipt["depositNonce"].is_null() || !receipt["depositReceiptVersion"].is_null()))
             || gas == 0
             || cumulative_gas.checked_sub(previous_gas) != Some(gas)
         {
@@ -295,6 +309,8 @@ fn committed_receipt<'a>(
                 cumulative_gas,
                 bloom: receipt_bytes(&receipt["logsBloom"])?,
                 logs,
+                deposit_nonce: deposit.then(|| quantity_u64(&receipt["depositNonce"])).transpose()?,
+                deposit_receipt_version: deposit.then_some(1),
             },
         ));
     }

@@ -2,11 +2,20 @@ use super::{err, json, keccak256, receipt_bytes, receipt_hex, rpc, Api, Result, 
 use alloy_trie::root::ordered_trie_root_with_encoder;
 use tokio::task::JoinSet;
 
-const MAX_TRANSACTIONS: usize = 4096;
+pub(super) const MAX_TRANSACTIONS: usize = 4096;
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 const READ_CONCURRENCY: usize = 4;
 
 pub(super) async fn verify(api: &Api, chain: &str, block: &Value, hashes: &[Value]) -> Result<()> {
+    verified_wires(api, chain, block, hashes).await.map(drop)
+}
+
+pub(super) async fn verified_wires(
+    api: &Api,
+    chain: &str,
+    block: &Value,
+    hashes: &[Value],
+) -> Result<Vec<Vec<u8>>> {
     let mismatch = || err("EVM_NODE_RECEIPT_MISMATCH");
     let over_budget = || err("EVM_NODE_RECEIPT_BODY_LIMIT");
     if hashes.len() > MAX_TRANSACTIONS {
@@ -45,5 +54,5 @@ pub(super) async fn verify(api: &Api, chain: &str, block: &Value, hashes: &[Valu
     if block["transactionsRoot"] != format!("{root:#x}") {
         return Err(mismatch());
     }
-    Ok(())
+    Ok(wires)
 }

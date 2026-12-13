@@ -709,6 +709,10 @@ impl Api {
                 get(transaction_lifecycle::receipt),
             )
             .route(
+                "/v1/transactions/base-split/receipt",
+                post(evm_receipt::base_split::receipt),
+            )
+            .route(
                 "/v1/quotes/{id}/preparations/{hash}/simulate-evm",
                 post(evm_preparation::simulate),
             )
@@ -2147,6 +2151,7 @@ fn failure(e: xone_domain::Error) -> HttpError {
         | "NATIVE_VALUATION_REVISION_ROLLBACK_OR_CONFLICT"
         | "PREPARATION_PROGRAM_CHANGED" => StatusCode::CONFLICT,
         "BASE_V3_SPLIT_SIGNED_MISMATCH"
+        | "BASE_V3_SPLIT_BINDING_MISMATCH"
         | "INDEPENDENT_SIMULATION_UNAVAILABLE"
         | "SIMULATION_FAILED"
         | "EXECUTION_SELECTION_HASH_MISMATCH"
@@ -2189,6 +2194,7 @@ fn failure(e: xone_domain::Error) -> HttpError {
         | "PREPARATION_SIMULATION_FEE_MISMATCH"
         | "PREPARATION_SIMULATION_AMOUNT_MISMATCH" => StatusCode::UNPROCESSABLE_ENTITY,
         code if code.starts_with("EVM_RPC_")
+            || code.starts_with("EVM_NODE_RECEIPT_")
             || code.starts_with("PREPARATION_EVM_")
             || code.starts_with("EVM_PREPARATION_") =>
         {

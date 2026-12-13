@@ -39,6 +39,21 @@ pub struct PackedParameters {
 }
 
 impl PackedParameters {
+    /// Jovian rounds the Fjord estimate down to whole bytes per transaction,
+    /// before multiplying by the block scalar. Deposits are excluded.
+    pub fn jovian_da_footprint(&self, wire: &[u8]) -> Result<(u64, u64)> {
+        let scalar = u64::from(
+            self.da_footprint_scalar
+                .ok_or_else(|| err("OP_PACKED_TRANSACTION_RULES_REQUIRED"))?,
+        );
+        if wire.len() > MAX_ENCODED_BYTES || !matches!(wire.first(), Some(1 | 2 | 4 | 0xc0..=0xff))
+        {
+            return Err(err("OP_PACKED_TRANSACTION_BYTES"));
+        }
+        let bytes = scaled_da_size(fastlz_len(wire)) / 1_000_000;
+        Ok((scalar, bytes * scalar))
+    }
+
     pub(crate) fn format(&self) -> &str {
         self.format
     }
