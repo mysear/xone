@@ -2386,6 +2386,12 @@ Base 双池与 Avalanche 单池、双跳核签请求支持 `persistBinding`。�
 
 [统一回放](integration/artifacts/local/execution-round65.Cnnz4L/firstvm273.log)使用 Ganache 成交读取轨迹及测试代币布局模拟节点访问列表。[双向定入、定出四组](integration/artifacts/local/execution-round65.Cnnz4L/firstvm273/pancake-discovery.json)从五个合约代码、零预填槽开始，每组核验 8 个账户、36 个槽，与 39 槽参考的执行、金额、余额和费用一致。24 项异常与隔离检查未派发。[API](integration/artifacts/local/execution-round65.Cnnz4L/firstapi273.log)223 项通过、9 项默认忽略，[模拟库](integration/artifacts/local/execution-round65.Cnnz4L/firstsim273.log)25 项通过、6 项默认忽略，另跑交易专项通过。[前端](integration/artifacts/local/execution-round65.Cnnz4L/firstunit273.log)139 项通过，证明专项 20 组通过、拒绝 780 项异常，[Chrome 拦截回放](integration/artifacts/local/execution-round65.Cnnz4L/firstvm273-proof-browser/proof-browser.json)20 组通过。仍需固定合约代码和 H+1，实际节点访问列表兼容性、主网共识及结算待验。
 
+### 真实兑换第六十六轮（2026-12-13）
+
+[BSC 空账户模板](dex-router/crates/execution-preparation/README.md#reuse-code-from-the-rpc-preparation)允许将 `fixture.accounts` 设为 `[]`，沿用自动补槽模式。[Router](dex-router/crates/quote-api/src/evm_preparation.rs)仅在此配置下缓存本次准备在报价区块按哈希读取的路由器、工厂、池和两种代币代码，核验固定摘要并计入共享缓存预算。模拟时使用准备实例的交易参数、代码和已证明状态。非空模板不自动替换代码。[页面](frontend/README.md#使用-bsc-浏览器钱包)核验五份代码及其准备实例。
+
+[统一回放](integration/artifacts/local/execution-round66.ln7QaM/firstvm274.log)的[四组空模板](integration/artifacts/local/execution-round66.ln7QaM/firstvm274/pancake-code.json)均核验 8 个账户和 36 个槽。独立复算 20 份代码摘要、交易和执行承诺，交易、余额与费用和预填代码模板一致。24 项代码、证明、预算与隔离异常在派发前被拒。[API](integration/artifacts/local/execution-round66.ln7QaM/firstapi274.log)223 项通过、9 项默认忽略，另跑交易专项通过。[前端](integration/artifacts/local/execution-round66.ln7QaM/firstunit274.log)139 项通过，证明专项 24 组通过、拒绝 1080 项异常，[Chrome 拦截回放](integration/artifacts/local/execution-round66.ln7QaM/firstvm274-proof-browser/proof-browser.json)24 组通过。仍需有效的 BSC 模板外层配置、代码摘要和 H+1，本地 Shanghai 回放未验证真实主网节点兼容性或链上结算。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

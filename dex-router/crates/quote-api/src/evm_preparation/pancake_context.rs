@@ -3,6 +3,8 @@
 use super::*;
 use xone_simulation::evm_fixture::{FixtureAccount, FixtureBlockHash};
 
+#[path = "pancake_code.rs"]
+mod pancake_code;
 #[path = "pancake_discovery.rs"]
 mod pancake_discovery;
 
@@ -14,7 +16,7 @@ pub(super) async fn check(
     source: &Value,
     mut expected: LocalSimulationBundle,
     worker: &Path,
-) -> (Value, Value) {
+) -> (Value, Value, Value) {
     let child = &source["child"];
     let mut stale = expected.clone();
     let env = &mut expected.fixture.execution_environment;
@@ -224,6 +226,8 @@ pub(super) async fn check(
     let mut output = refreshed.clone();
     output["chain"] = chain;
     output["evidence"] = evidence;
-    let discovery = pancake_discovery::check(api, rpc, &output, path, source, stale, worker).await;
-    (output, discovery)
+    let discovery =
+        pancake_discovery::check(api, rpc, &output, path, source, stale.clone(), worker).await;
+    let code = pancake_code::check(api, rpc, &discovery, path, source, stale, worker).await;
+    (output, discovery, code)
 }

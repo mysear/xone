@@ -1365,6 +1365,7 @@ async function observedFundingMatches(rows,q,f,tx,pancakeReady,gas,pools) {
       pins.set(token,digest);
     }
   }
+  if (pancake && pins.size!==5) return false;
   for (const [address,digest] of pins) {
     let code;
     if (!reads('eth_getCode',[address,anchor],1,raw=>{
@@ -1477,6 +1478,8 @@ export async function evmPreparationMatches(p,q,fields,chain,fees) {
 
 export function evmPreparedSimulationAvailable(quote,chain) {
   const pools=evmPreparationPools(quote,chain);
+  if (pools.some(p=>p.execution?.pancakePreparedCodeRequired===true&&
+      p.execution.pancakeStorageDiscoveryRequired!==true)) return false;
   if (pools.some(p=>p.execution?.pancakeStorageDiscoveryRequired===true)) {
     return quote.chainKey==='evm:56'&&pools.length===1&&pools[0].protocol==='pancake-v3'&&
       pools[0].execution.pancakeBlockContextRefresh===true&&pools[0].execution.pancakeStorageDiscovery===true;
@@ -1571,7 +1574,7 @@ function pancakeSourceMatches(quote,preparation,evidence,checkHeader,refresh,con
     Number.isSafeInteger(proof.storageSlots)&&proof.storageSlots>0&&proof.storageSlots<=65536;
 }
 
-export async function evmPreparedEvidenceMatches(quote,preparation,evidence,unsignedHash,checkPancakeSourceState=false,checkPancakeSourceHeader=false,refreshPancakeSourceState=false,refreshPancakeBlockContext=false,discoverPancakeStorage=false) {
+export async function evmPreparedEvidenceMatches(quote,preparation,evidence,unsignedHash,checkPancakeSourceState=false,checkPancakeSourceHeader=false,refreshPancakeSourceState=false,refreshPancakeBlockContext=false,discoverPancakeStorage=false,chain) {
   const kind=quote?.kind||'EXACT_IN';
   const route=quote?.routes?.[0];
   const pancake=(route?.path??route)?.edges?.[0]?.protocol==='pancake-v3';
@@ -1601,6 +1604,15 @@ export async function evmPreparedEvidenceMatches(quote,preparation,evidence,unsi
   if (!checkPancakeSourceState && (checkPancakeSourceHeader||evidence.sourceAccountProofs!==undefined)) return false;
   if (!pancake) return !checkPancakeSourceState;
   try {
+    const pools=chain?evmPreparationPools(quote,chain):[];
+    const preparedCode=evidence.sourceAccountProofs?.preparedCode;
+    if (pools[0]?.execution?.pancakePreparedCodeRequired===true) {
+      if (!discoverPancakeStorage || !evmPreparedSimulationAvailable(quote,chain) ||
+          evidence.sourceAccountProofs?.storageDiscovery?.addedSlots!==evidence.sourceAccountProofs?.storageSlots ||
+          !sameJson(preparedCode,{scope:'PREPARATION_RPC_CODE',contracts:5,preparationHash:preparation.preparationHash}) ||
+          !await observedFundingMatches(preparation.rpcObservations,quote,preparation.fundingObservation,
+            preparation.binding.transaction,true,preparation.feeContext.gas_limit,pools)) return false;
+    } else if (preparedCode!==undefined) return false;
     if (checkPancakeSourceState && !pancakeSourceMatches(quote,preparation,evidence,checkPancakeSourceHeader,refreshPancakeSourceState,refreshPancakeBlockContext,discoverPancakeStorage)) return false;
     return await pancakeWorkerMatches(quote,preparation,evidence);
   } catch (error) {

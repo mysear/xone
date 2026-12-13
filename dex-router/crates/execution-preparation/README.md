@@ -159,7 +159,8 @@ replay does not establish inclusion, ordering, BSC consensus rules or finality.
 
 To discover storage keys for a prepared swap, use a BSC RPC that supports
 `eth_createAccessList` and historical `eth_getProof` at the quote height.
-Keep the pinned router, factory, pool and token code in the template.
+Provide the pinned router, factory, pool and token code in the template
+or select the empty-account configuration below.
 
 ```json
 {
@@ -181,6 +182,26 @@ read set can still cause the worker to reject the simulation.
 Require `sourceAccountProofs.storageDiscovery` with scope
 `PANCAKE_V3_ACCESS_LIST_AND_LAYOUT` and `accessListCalls` equal to 8.
 `addedSlots` counts the unique keys added to the template for this request.
+
+#### Reuse code from the RPC preparation
+
+To avoid maintaining a separate copy of each pool's bytecode, configure
+`fixture.accounts` as `[]` **before** requesting `prepare-evm`. Keep the
+valid BSC anchor, Shanghai environment, block history, transaction context,
+executor identity and allowed target in the configuration. The executor,
+pool and token code digests are still required. A partially populated
+template never opts into code replacement.
+
+When `execution.pancakePreparedCodeRequired` is true, use the five flags
+above. The Router retains the five canonical block-hash-scoped code reads
+with that preparation. The cached bytes count against the shared
+preparation budget. The simulation checks the pinned code digests and
+verifies account code hashes against the quoted state root before execution.
+It does not write the code back into the configured file.
+
+Require `sourceAccountProofs.preparedCode` with scope
+`PREPARATION_RPC_CODE`, `contracts` equal to 5 and `preparationHash`
+equal to the API preparation hash under review.
 
 Check `apiPreparationHash`, `rpcPreparationHash`, `bindingHash` and
 `preparedExecution` against the reviewed transaction. A successful result

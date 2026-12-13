@@ -3583,7 +3583,9 @@ async fn quote_options(
                         && configured.key == xone_execution_plan::pancake_v3::CHAIN
                         && xone_execution_plan::pancake_v3::supports_pool(pool, &cfg.token_code_sha256)
                 });
-                let pancake_template = pancake.is_some_and(|cfg| {
+                let prepared_code = pancake.is_some()
+                    && evm_backend.is_some_and(|backend| backend.requires_pancake_prepared_code());
+                let pancake_template = prepared_code || pancake.is_some_and(|cfg| {
                     evm_backend.is_some_and(|backend| {
                         backend.covers_pancake_pool(pool, &cfg.token_code_sha256)
                     })
@@ -3595,7 +3597,9 @@ async fn quote_options(
                     backend.matches_snapshot(&v.reference, &configured.genesis_hash)
                 });
                 let discovery_possible = pancake_template && evm_backend.is_some_and(|backend| {
-                    pancake.is_some_and(|cfg| backend.fixture().accounts.len().saturating_add(14) <= cfg.max_calls)
+                    // A code-free template needs five contracts, two wallets and the fee recipient.
+                    let count = if prepared_code { 8 } else { backend.fixture().accounts.len() };
+                    pancake.is_some_and(|cfg| count.saturating_add(14) <= cfg.max_calls)
                 });
                 let pancake_refresh = pancake_template && evm_backend.is_some_and(|backend| {
                     let template = backend.fixture();
@@ -3659,6 +3663,9 @@ async fn quote_options(
                         entry["execution"]["pancakeStorageDiscovery"] = true.into();
                         if discovery_required {
                             entry["execution"]["pancakeStorageDiscoveryRequired"] = true.into();
+                        }
+                        if prepared_code {
+                            entry["execution"]["pancakePreparedCodeRequired"] = true.into();
                         }
                     }
                 }

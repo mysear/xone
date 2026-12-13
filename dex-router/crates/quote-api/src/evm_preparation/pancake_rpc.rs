@@ -52,6 +52,7 @@ impl Codes {
 #[derive(Clone, Copy, PartialEq)]
 pub enum Mode {
     Ready,
+    WrongPoolCode,
     Allowance,
     Mismatch,
     NonceChanged,
@@ -326,6 +327,11 @@ impl Bank {
                 match method {
                     "eth_getCode" if target == ROUTER => json!(ROUTER_CODE.trim()),
                     "eth_getCode" if target == FACTORY => json!(FACTORY_CODE.trim()),
+                    "eth_getCode"
+                        if target == &self.pool.pool_id && self.mode == Mode::WrongPoolCode =>
+                    {
+                        json!("0x60005000")
+                    }
                     "eth_getCode" if target == &self.pool.pool_id => json!(self.codes.pool_code),
                     "eth_getCode" if target == &self.pool.token0 => json!(self.codes.token0_code),
                     "eth_getCode" if target == &self.pool.token1 => json!(self.codes.token1_code),

@@ -906,7 +906,19 @@ impl LocalSimulation {
         fixture: FixtureState,
         caller: &str,
     ) -> Result<Arc<Self>> {
+        self.with_verified_input(fixture, caller, None)
+    }
+
+    pub(super) fn with_verified_input(
+        &self,
+        fixture: FixtureState,
+        caller: &str,
+        prepared: Option<TransactionContext>,
+    ) -> Result<Arc<Self>> {
         let mut bundle = (*self.bundle).clone();
+        if let Some(context) = prepared {
+            bundle.transaction_context = context;
+        }
         bundle.transaction_context.nonce = fixture
             .accounts
             .iter()
@@ -958,6 +970,9 @@ impl LocalSimulation {
             && pool.v3.as_ref().is_some_and(|v| self.fixture_code_matches(&pool.pool_id, &v.code_sha256))
             && [&pool.token0, &pool.token1].into_iter()
                 .all(|token| self.fixture_code_matches(token, &tokens[token]))
+    }
+    pub(super) fn requires_pancake_prepared_code(&self) -> bool {
+        self.uses_pancake_router() && self.fixture().accounts.is_empty()
     }
     pub(super) fn requires_pancake_discovery(&self, pool: &xone_domain::Pool) -> bool {
         let Some(executor) = &self.bundle.executor else { return true };

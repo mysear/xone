@@ -9,7 +9,7 @@ import {evmPreparationMatches,evmPreparedEvidenceMatches,evmPreparedSimulationAv
 const directory=process.env.XONE_PANCAKE_PREP_DIR;
 assert(directory,'XONE_PANCAKE_PREP_DIR is required');
 const rows=[];
-for(const mode of ['proof','header','refresh','context','discovery']){
+for(const mode of ['proof','header','refresh','context','discovery','code']){
   const name='pancake-'+mode+'.json';
   const cases=parseQuoteResponse(await readFile(resolve(directory,name),'utf8'));
   assert.equal(cases.length,4);
@@ -18,13 +18,13 @@ for(const mode of ['proof','header','refresh','context','discovery']){
 const modes=new Set();
 let rejected=0;
 for(const {quote,chain,request,fees,prepared,evidence,mode} of rows){
-  const discovery=mode==='discovery',context=mode==='context'||discovery,header=mode!=='proof',refresh=mode==='refresh'||context;
+  const code=mode==='code',discovery=mode==='discovery'||code,context=mode==='context'||discovery,header=mode!=='proof',refresh=mode==='refresh'||context;
   modes.add(quote.kind+request.sellToken+mode);
   assert(evmPreparedSimulationAvailable(quote,chain));
   assert(await evmPreparationMatches(prepared,quote,request,chain,fees));
   const digest=createHash('sha256').update(Buffer.from(prepared.unsignedTransaction.slice(2),'hex')).digest('hex');
   const matches=(e,selected=true,verifyHeader=header,hydrate=refresh,project=context,discover=discovery)=>
-    evmPreparedEvidenceMatches(quote,prepared,e,digest,selected,verifyHeader,hydrate,project,discover);
+    evmPreparedEvidenceMatches(quote,prepared,e,digest,selected,verifyHeader,hydrate,project,discover,chain);
   assert(await matches(evidence));
   assert.equal(await matches(evidence,false),false);
   assert.equal(await matches(evidence,true,!header),false);
@@ -41,6 +41,25 @@ for(const {quote,chain,request,fees,prepared,evidence,mode} of rows){
   rejected+=2;
   const flip=s=>s.slice(0,-1)+(s.endsWith('0')?'1':'0');
   const authority=header?'RPC_OBSERVED_HEADER_STATE_ROOT':'HASH_VERIFIED_HEADER_STATE_ROOT';
+  if(code){
+    assert.equal(chain.pools[0].execution.pancakePreparedCodeRequired,true);
+    const incomplete=structuredClone(chain);
+    delete incomplete.pools[0].execution.pancakeStorageDiscoveryRequired;
+    assert.equal(evmPreparedSimulationAvailable(quote,incomplete),false);
+    assert.equal(await matches({...plain,sourceAccountProofs:{...proof,storageDiscovery:{...proof.storageDiscovery,addedSlots:0}}}),false);
+    rejected++;
+    for(const change of [{scope:'RPC'},{contracts:4},{contracts:'5'},{preparationHash:flip(prepared.preparationHash)}]){
+      assert.equal(await matches({...plain,sourceAccountProofs:{...proof,preparedCode:{...proof.preparedCode,...change}}}),false);
+      rejected++;
+    }
+    const codes=prepared.rpcObservations.filter(r=>r.method==='eth_getCode'&&r.params[1].blockHash===quote.snapshotRef.block.hash&&r.result!=='0x');
+    assert.equal(codes.length,5);
+    for(const row of codes){
+      const rpcObservations=prepared.rpcObservations.map(r=>r===row?{...r,result:flip(r.result)}:r);
+      assert.equal(await evmPreparedEvidenceMatches(quote,{...prepared,rpcObservations},evidence,digest,true,true,true,true,true,chain),false);
+      rejected++;
+    }
+  }
   if(discovery){
     assert.equal(chain.pools[0].execution.pancakeStorageDiscovery,true);
     assert.equal(chain.pools[0].execution.pancakeStorageDiscoveryRequired,true);
@@ -75,6 +94,7 @@ for(const {quote,chain,request,fees,prepared,evidence,mode} of rows){
     }
   }
   for(const change of [
+    {preparedCode:code?undefined:{scope:'PREPARATION_RPC_CODE',contracts:5,preparationHash:prepared.preparationHash}},{preparedCode:null},
     {storageDiscovery:discovery?undefined:{}},{storageDiscovery:null},
     {executionContext:context?undefined:{}},{executionContext:null},
     {blockHash:flip(proof.blockHash)},{stateRoot:flip(proof.stateRoot)},
@@ -88,5 +108,5 @@ for(const {quote,chain,request,fees,prepared,evidence,mode} of rows){
     rejected++;
   }
 }
-assert.equal(modes.size,20);
+assert.equal(modes.size,24);
 console.log(JSON.stringify({passed:rows.length,rejected}));

@@ -5,6 +5,7 @@ use xone_execution_plan::{
 };
 use xone_execution_preparation::evm_rpc::{self, Bound, Request, RpcConfig};
 use xone_simulation::worker::WorkerPreparation;
+use xone_simulation::evm_fixture::FixtureAccount;
 #[cfg(test)]
 mod tests;
 // Keep the RPC block commitment with the exact funding, fees and template
@@ -13,6 +14,42 @@ mod tests;
 struct Payload {
     input: WorkerPreparation,
     pancake_state_root: Option<String>,
+    // Account images are bounded and charged separately from the 64 KiB input.
+    #[serde(skip)]
+    pancake_code: Option<Vec<FixtureAccount>>,
+}
+
+fn prepared_contracts(
+    bound: &pancake_v3::BoundSwap<'_>,
+    observations: &[evm_rpc::RpcObservation],
+) -> Result<Vec<FixtureAccount>> {
+    use sha2::{Digest, Sha256};
+    let bad = || err("PREPARATION_EVM_OBSERVATION_BINDING");
+    let pool = bound.pool();
+    let executor = bound.executor();
+    let pins = bound.token_code_sha256();
+    let contracts = [
+        (&executor.target, &executor.code_sha256),
+        (&executor.factory, &executor.factory_code_sha256),
+        (&pool.pool_id, &pool.v3.as_ref().ok_or_else(bad)?.code_sha256),
+        (&pool.token0, pins.get(&pool.token0).ok_or_else(bad)?),
+        (&pool.token1, pins.get(&pool.token1).ok_or_else(bad)?),
+    ];
+    let selector = json!({"blockHash":bound.snapshot().block.hash, "requireCanonical":true});
+    contracts.into_iter().map(|(address, pin)| {
+        let params = json!([address, selector]);
+        let mut matches = observations.iter().filter(|o| o.method == "eth_getCode" && o.params == params);
+        let code = matches.next().and_then(|o| o.result.as_str()).ok_or_else(bad)?;
+        let raw = code.strip_prefix("0x").filter(|s| !s.is_empty() && s.len() <= 2 * 24576)
+            .and_then(|s| hex::decode(s).ok()).ok_or_else(bad)?;
+        if matches.next().is_some() || hex::encode(Sha256::digest(&raw)) != *pin {
+            return Err(bad());
+        }
+        Ok(FixtureAccount {
+            address: address.clone(), exists: true, balance: xone_domain::Amount::zero(),
+            nonce: 0, code: code.to_owned(), storage: Vec::new(),
+        })
+    }).collect()
 }
 
 #[derive(Clone)]
@@ -36,6 +73,7 @@ impl Prepared {
             Payload {
                 input,
                 pancake_state_root: None,
+                pancake_code: None,
             },
         )
     }
@@ -47,10 +85,19 @@ impl Prepared {
         if bytes > 64 * 1024 {
             return Err(err("EVM_PREPARATION_CACHE_LIMIT"));
         }
+        let code_bytes = if let Some(accounts) = &input.pancake_code {
+            let size = serde_json::to_vec(accounts).map_err(|_| err("HASH_ENCODING"))?.len();
+            if size > 512 * 1024 {
+                return Err(err("EVM_PREPARATION_CACHE_LIMIT"));
+            }
+            size
+        } else {
+            0
+        };
         let permit = api
             .evm_preparation_budget
             .clone()
-            .try_acquire_many_owned(bytes as u32)
+            .try_acquire_many_owned((bytes + code_bytes) as u32)
             .map_err(|_| err("EVM_PREPARATION_CACHE_LIMIT"))?;
         Ok(Self {
             hash,
@@ -248,13 +295,14 @@ pub(super) async fn prepare(
         .await
         .map_err(failure)?;
     let allowed = std::slice::from_ref(&cfg.executor.target);
-    let (binding, capture) = match &selected {
+    let (binding, capture, pancake_bound) = match &selected {
         local_simulation::Selection::ExactIn(c) if pancake => {
             let bound = pancake_v3::bind_exact_in(&c.plan, &view.pools, &cfg.token_code_sha256)
                 .map_err(failure)?;
             (
                 bound.public_binding().map_err(failure)?,
                 evm_rpc::prepare(&cfg, Bound::PancakeV3(&bound), &view.pools, request).await,
+                Some(bound),
             )
         }
         local_simulation::Selection::ExactOut(c) if pancake => {
@@ -263,6 +311,7 @@ pub(super) async fn prepare(
             (
                 bound.public_binding().map_err(failure)?,
                 evm_rpc::prepare(&cfg, Bound::PancakeV3(&bound), &view.pools, request).await,
+                Some(bound),
             )
         }
         local_simulation::Selection::ExactIn(c) => {
@@ -271,6 +320,7 @@ pub(super) async fn prepare(
             (
                 json!(bound),
                 evm_rpc::prepare(&cfg, Bound::ExactIn(&bound), &view.pools, request).await,
+                None,
             )
         }
         local_simulation::Selection::ExactOut(c) => {
@@ -279,6 +329,7 @@ pub(super) async fn prepare(
             (
                 json!(bound),
                 evm_rpc::prepare(&cfg, Bound::ExactOut(&bound), &view.pools, request).await,
+                None,
             )
         }
     };
@@ -350,7 +401,11 @@ pub(super) async fn prepare(
             fees: capture.fees,
             component: capture.result["component"].clone(),
         };
-        let prepared = if pancake {
+        let prepared = if let Some(bound) = pancake_bound {
+            let pancake_code = api.evm_simulation_for(pancake_v3::CHAIN)
+                .filter(|backend| backend.requires_pancake_prepared_code())
+                .map(|_| prepared_contracts(&bound, &capture.observations))
+                .transpose().map_err(failure)?;
             let anchor = capture
                 .observations
                 .iter()
@@ -366,6 +421,7 @@ pub(super) async fn prepare(
                 Payload {
                     input,
                     pancake_state_root: Some(field(&anchor.result["stateRoot"])?),
+                    pancake_code,
                 },
             )
         } else {
@@ -657,6 +713,10 @@ pub(super) async fn simulate(
         .cloned()
         .ok_or_else(|| failure(err("EVM_PREPARATION_UNKNOWN_OR_REPLACED")))?;
     let input = prepared.worker_input();
+    let use_prepared_code = backend.requires_pancake_prepared_code();
+    if use_prepared_code && !options.discover_pancake_storage {
+        return Err(failure(err("INVALID_SIMULATION_REQUEST")));
+    }
     if options.check_pancake_source_state && prepared.input.pancake_state_root.is_none() {
         return Err(failure(err("INVALID_SIMULATION_REQUEST")));
     }
@@ -714,7 +774,7 @@ pub(super) async fn simulate(
                 local_simulation::Selection::ExactIn(c) => pancake_v3::bind_exact_in(&c.plan, pools, pins),
                 local_simulation::Selection::ExactOut(c) => pancake_v3::bind_exact_out(&c.plan, pools, pins),
             }.map_err(failure)?;
-            if !backend.covers_pancake_pool(bound.pool(), pins)
+            if (!use_prepared_code && !backend.covers_pancake_pool(bound.pool(), pins))
                 || input.component["binding_hash"] != bound.binding_hash()
                 || input.component["transaction"]["data"] != bound.transaction().data
             {
@@ -724,11 +784,23 @@ pub(super) async fn simulate(
         } else {
             None
         };
-        let (proof, refreshed) = tokio::time::timeout_at(
+        // Only an explicitly empty template may use the exact contract images
+        // retained by this preparation. Existing configured pins never fall back.
+        let mut template;
+        let fixture = if use_prepared_code {
+            let contracts = prepared.input.pancake_code.as_ref()
+                .ok_or_else(|| failure(err("SIMULATION_ANCHOR_MISMATCH")))?;
+            template = backend.fixture().clone();
+            template.accounts.clone_from(contracts);
+            &template
+        } else {
+            backend.fixture()
+        };
+        let (mut proof, refreshed) = tokio::time::timeout_at(
             proof_deadline.into(),
             evm_receipt::verify_pancake_accounts(
                 &api,
-                backend.fixture(),
+                fixture,
                 options.check_pancake_source_header,
                 refresh_root,
                 options.refresh_pancake_block_context.then_some((
@@ -754,9 +826,10 @@ pub(super) async fn simulate(
             }
             // Keep the capacity reservation while building the private image,
             // including if the HTTP request times out during that work.
+            let context = use_prepared_code.then(|| input.transaction_context());
             let build = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                backend.with_verified_fixture(fixture, &caller)
+                backend.with_verified_input(fixture, &caller, context)
             });
             backend = tokio::time::timeout_at(proof_deadline.into(), build)
                 .await
@@ -772,6 +845,12 @@ pub(super) async fn simulate(
         let selected = preparation::select(&api, &id).map_err(failure)?;
         if selected.prepared().is_none_or(|p| !p.same_entry(&prepared)) {
             return Err(failure(err("EVM_PREPARATION_REPLACED")));
+        }
+        if use_prepared_code {
+            proof["preparedCode"] = json!({
+                "scope":"PREPARATION_RPC_CODE", "contracts":5,
+                "preparationHash":prepared.hash,
+            });
         }
         Some(proof)
     } else {

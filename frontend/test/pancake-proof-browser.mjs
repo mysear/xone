@@ -10,7 +10,7 @@ const {chromium}=createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE||'
 const frontend=fileURLToPath(new URL('../',import.meta.url));
 const origin='http://127.0.0.1:18479';
 const cases=[];
-for(const mode of ['proof','header','refresh','context','discovery']){
+for(const mode of ['proof','header','refresh','context','discovery','code']){
   const name='pancake-'+mode+'.json';
   const rows=parseQuoteResponse(await readFile(path.join(process.env.XONE_PANCAKE_PREP_DIR,name),'utf8'));
   assert.equal(rows.length,4);
@@ -20,7 +20,7 @@ const browser=await chromium.launch({headless:true,channel:process.env.XONE_CHRO
 const errors=[],results=[];
 try{
   for(const {chain,request,quote,prepared,evidence,mode} of cases){
-    const discovery=mode==='discovery',context=mode==='context'||discovery,header=mode!=='proof',refresh=mode==='refresh'||context;
+    const code=mode==='code',discovery=mode==='discovery'||code,context=mode==='context'||discovery,header=mode!=='proof',refresh=mode==='refresh'||context;
     const page=await browser.newPage({viewport:{width:390,height:844},locale:'zh-CN'});
     page.setDefaultTimeout(8000);
     page.on('pageerror',error=>errors.push(error.message));
@@ -66,6 +66,7 @@ try{
     await page.click('#prepareButton');
     await choice.waitFor();
     assert.equal(await choice.inputValue(),discovery?'discovery':context?'context':'local');
+    assert.equal((await choice.locator('option:checked').textContent()).includes('交易准备时核验的合约代码'),code);
     const status=page.locator('#preparation');
     const simulate=()=>page.click('#independentButton');
     if(!context){
@@ -78,7 +79,7 @@ try{
       assert.deepEqual(options,discovery?['discovery']:
         chain.pools[0].execution.pancakeStorageDiscovery===true?['context','discovery']:['context']);
       const verified={...proof};
-      delete verified[discovery?'storageDiscovery':'executionContext'];
+      delete verified[code?'preparedCode':discovery?'storageDiscovery':'executionContext'];
       response={...plain,sourceAccountProofs:verified};
     }else if(refresh){
       const {refreshed,...verified}=proof;
@@ -114,6 +115,7 @@ try{
     assert.equal(summary.includes('已用证明刷新本次模拟状态'),refresh);
     assert.equal(summary.includes('仅按上海规则投影模拟'),context);
     assert.equal(summary.includes('自动补齐并验证了'),discovery);
+    assert.equal(summary.includes('已使用交易准备时核验的 5 份合约代码'),code);
     if(discovery) assert(summary.includes('自动补齐并验证了 '+proof.storageDiscovery.addedSlots+' 个存储槽'));
     const wanted={checkPancakeSourceState:true};
     if(header) wanted.checkPancakeSourceHeader=true;
@@ -129,7 +131,7 @@ try{
     await page.fill('#evmGasLimit','499999');
     assert(await choice.isHidden());
     assert.equal(await choice.inputValue(),'local');
-    results.push({kind:quote.kind,forward:request.sellToken===chain.pools[0].token0,header,refresh,context,discovery,requests:calls.length});
+    results.push({kind:quote.kind,forward:request.sellToken===chain.pools[0].token0,header,refresh,context,discovery,code,requests:calls.length});
     await page.close();
   }
   assert.deepEqual(errors,[]);
