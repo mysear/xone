@@ -420,7 +420,20 @@ async fn pancake_preparations(with_vm: bool) {
     let chain = &pancake_worker::chain_options(&api).await;
     let router = &chain["pools"][0]["execution"]["evmRouter"];
     assert_eq!(router["pancakePoolHash"], hash(&pool).unwrap());
-    let (key, caller) = prepared_signing::identity();
+    // Browser replays sign the exported unsigned template independently.
+    // Only the explicitly selected isolated VM uses this public test identity.
+    let browser = std::env::var("XONE_PANCAKE_BROWSER_FIXTURE").as_deref() == Ok("1");
+    let (key, caller) = if with_vm && browser {
+        use alloy_primitives::keccak256;
+        use secp256k1::{Secp256k1, SecretKey};
+        let seed = keccak256(b"xone-pancake-v3-browser-local-fixture-only");
+        let key = SecretKey::from_slice(seed.as_slice()).unwrap();
+        let public = key.public_key(&Secp256k1::new()).serialize_uncompressed();
+        let caller = format!("0x{}", hex::encode(&keccak256(&public[1..])[12..]));
+        (key, caller)
+    } else {
+        prepared_signing::identity()
+    };
     let fees = json!({"gas_limit":"500000","max_fee_per_gas":"3000000000",
         "max_priority_fee_per_gas":"1000000000","max_network_fee":"1500000000000000"});
     for (sell, buy, direction) in [

@@ -2513,7 +2513,7 @@ export function evmRegistrationRecord(build,transactionHash){
 }
 
 // All supported calls exceed 55 bytes. Compare the original nine RLP
-// fields byte for byte. Return the canonical signature for local recovery.
+// fields byte for byte before recovering the signer.
 function registrationPayload(wire){
   registrationCheck(typeof wire==='string' && wire.length<=2050 && /^0x02f[89](?:[0-9a-f]{2})+$/.test(wire));
   const offset=wire[5]==='8'?8:10;
@@ -2522,7 +2522,7 @@ function registrationPayload(wire){
   return wire.slice(offset);
 }
 
-async function checkSignedFields(unsigned,signed,transactionHash){
+async function verifySignedEnvelope(unsigned,signed,transactionHash,payer){
   const payload=registrationPayload(unsigned),actual=registrationPayload(signed);
   registrationCheck(actual.startsWith(payload));
   let suffix=actual.slice(payload.length);
@@ -2542,17 +2542,14 @@ async function checkSignedFields(unsigned,signed,transactionHash){
     suffix=suffix.slice(size*2);
   }
   registrationCheck(suffix==='');
-  const {keccak256}=await import('./keccak.js');
+  const [{keccak256},{verifyEvmSigner}]=await Promise.all([import('./keccak.js'),import('./evm-signer.js')]);
   registrationCheck(keccak256(signed)===transactionHash);
-  return [parity,...scalars];
+  verifyEvmSigner(unsigned,payer,parity,...scalars);
 }
 
 export async function verifyPreparedSigner(p,transactionHash,signedTransaction){
   registrationCheck(p?.ready===true && p.transaction?.type==='0x2' && evmHash(transactionHash));
-  const unsigned=p.unsignedTransaction,payer=p.transaction.from;
-  const signature=await checkSignedFields(unsigned,signedTransaction,transactionHash);
-  const {verifyEvmSigner}=await import('./evm-signer.js');
-  verifyEvmSigner(unsigned,payer,...signature);
+  await verifySignedEnvelope(p.unsignedTransaction,signedTransaction,transactionHash,p.transaction.from);
   return true;
 }
 
@@ -2563,15 +2560,17 @@ export function preparedReviewMatches(p,simulationReviewHash,response){
 }
 
 export async function preparedSignatureRequest(p,transactionHash,signedTransaction,persistBinding=false,simulationReviewHash){
-  registrationCheck(p?.ready===true && p.transaction?.type==='0x2' && evmHash(transactionHash));
+  const tx=p?.transaction;
+  const payer=p?.executionAdapterVersion==='direct-v2/1'?p.caller:p?.binding?.transaction?.from;
+  registrationCheck(evmAddress(payer) && payer===tx?.from && p.callerApproval?.owner===payer &&
+    sameJson(p.requiredSigners,[payer]) && sameJson(tx.accessList,[]) &&
+    p.unsignedTransaction===unsignedEvmWire({chain_id:tx.chainId,nonce:tx.nonce,gas_limit:tx.gas,
+      max_fee_per_gas:tx.maxFeePerGas,max_priority_fee_per_gas:tx.maxPriorityFeePerGas,
+      to:tx.to,value:tx.value,data:tx.data}));
   registrationCheck(simulationReviewHash===undefined || digestHex(simulationReviewHash));
   registrationCheck(typeof persistBinding==='boolean' && ((!persistBinding && simulationReviewHash===undefined) || (p.transaction.chainId==='0x38' &&
     p.transaction.to==='0x1b81d678ffb9c0263b24a97847620c99d213eb14' && p.binding?.context?.chain_key==='evm:56')));
-  if(['uniswap-v2-router02/1.1.0-beta.0','direct-v2/1'].includes(p.executionAdapterVersion)){
-    await verifyPreparedSigner(p,transactionHash,signedTransaction);
-  }else{
-    await checkSignedFields(p.unsignedTransaction,signedTransaction,transactionHash);
-  }
+  await verifyPreparedSigner(p,transactionHash,signedTransaction);
   return {transactionHash,signedTransaction,...(persistBinding?{persistBinding}:{}),
     ...(simulationReviewHash===undefined?{}:{simulationReviewHash})};
 }
@@ -2588,11 +2587,11 @@ export function preparedSignatureMatches(p,transactionHash,response,registration
       signer:p.transaction.from,signatureVerified:true,templateMatched:true,submitted:false,productionReady:false});
 }
 
-export async function evmRegistrationRequestSigned(result,chainKey,quoteId,fees,transactionHash,signedTransaction,persistBinding){
-  const preview=evmRegistrationPreview(result,chainKey,quoteId,fees);
+export async function evmRegistrationRequestSigned(result,chainKey,quoteId,fees,transactionHash,signedTransaction,persistBinding,quote){
+  const preview=evmRegistrationPreview(result,chainKey,quoteId,fees,quote);
   registrationCheck(evmHash(transactionHash) && typeof persistBinding==='boolean');
   const params=evmRegistrationRequest(chainKey,quoteId,fees);
-  await checkSignedFields(preview.unsignedTransaction,signedTransaction,transactionHash);
+  await verifySignedEnvelope(preview.unsignedTransaction,signedTransaction,transactionHash,result.transaction.from);
   return {[chainKey==='evm:8453'?'checkBaseSigned':'checkLfjSigned']:{
     fees:params.checkBaseFees || params.checkLfjLatest,bindingHash:preview.bindingHash,transactionHash,signedTransaction,persistBinding}};
 }

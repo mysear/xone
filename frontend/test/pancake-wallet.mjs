@@ -6,6 +6,7 @@ import {connectPancakeWallet,signPancakeTransaction} from '../src/evm-wallet.js'
 import {keccak256} from '../src/keccak.js';
 import {parseQuoteResponse} from '../src/model.js';
 import {pancakeWalletProvider} from './pancake-wallet-rpc.js';
+import {pancakeTestSignature} from './pancake-test-signer.mjs';
 
 const directory=process.env.XONE_PANCAKE_PREP_DIR;
 assert(directory,'XONE_PANCAKE_PREP_DIR is required');
@@ -17,8 +18,8 @@ try{
     const {prepared,quote,chain,request:fields,fees}=parseQuoteResponse(await readFile(file,'utf8'));
     const build={prepared,quote,chain,fields,fees};
     Date.now=()=>quote.validity.expiresAtMs-2500;
-    const payload=prepared.unsignedTransaction.slice(10)+'800101';
-    const wire='0x02f9'+(payload.length/2).toString(16).padStart(4,'0')+payload;
+    const wire=await pancakeTestSignature(prepared);
+    const foreign=await pancakeTestSignature(prepared,true);
     const tx=prepared.transaction;
     function make(){
       const provider=pancakeWalletProvider({prepared,wire});
@@ -97,7 +98,8 @@ try{
         r.params.at(-1).blockHash!==p.head.hash,()=>zero);
     }
     await reject('rejection',on('eth_signTransaction'),()=>{throw Error(wire);});
-    await reject('altered payload',on('eth_signTransaction'),()=>wire.slice(0,-8)+'ff800101');
+    await reject('wrong payer',on('eth_signTransaction'),()=>foreign);
+    await reject('altered payload',on('eth_signTransaction'),()=>wire.replace(tx.data.slice(2),'ff'+tx.data.slice(4)));
     await reject('wrong hash',on('eth_signTransaction'),()=>({raw:wire,hash:zero}));
     await reject('network changed',(r,p)=>r.method==='eth_chainId' && p.signed.length===1,()=> '0x1',1);
     await reject('account changed',(r,p)=>r.method==='eth_accounts' && p.signed.length===1,()=>[],1);

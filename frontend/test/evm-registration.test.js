@@ -53,20 +53,27 @@ for(const chain of ['evm:8453','evm:43114']){
     }
   });
   test(chain+' rejects mismatched hashes before verification or registration',async()=>{
-    const {result,fees,quoteId,transactionHash,signedTransaction}=registrationFixture(chain);
+    const {result,fees,quoteId,transactionHash,signedTransaction,foreign,quote}=registrationFixture(chain);
     const otherHash=hashes[base?'evm:43114':'evm:8453'];
-    const otherSignature=signedTransaction.slice(0,-2)+'23';
+    const otherSignature=signedTransaction.slice(0,-2)+(signedTransaction.endsWith('23')?'24':'23');
+    const stale=structuredClone(quote);
+    stale.executionBinding.caller=stale.executionBinding.recipient;
     for(const persist of [false,true]){
       await assert.rejects(evmRegistrationRequestSigned(result,chain,quoteId,fees,otherHash,signedTransaction,persist));
       await assert.rejects(evmRegistrationRequestSigned(result,chain,quoteId,fees,transactionHash,otherSignature,persist));
+      await assert.rejects(evmRegistrationRequestSigned(result,chain,quoteId,fees,keccak256(foreign),foreign,persist,quote),/签名人/);
+      await assert.rejects(evmRegistrationRequestSigned(result,chain,quoteId,fees,transactionHash,signedTransaction,persist,stale));
     }
   });
   test(chain+' rejects foreign calls, noncanonical signatures and altered fee or identity observations',async()=>{
     const {result,verified,fees,quoteId,transactionHash,signedTransaction:wire}=registrationFixture(chain);
     const args=[chain,quoteId,fees];
+    const unsigned=base?result.opFees.estimate:result.lfjFees;
+    const offset=unsigned.unsignedTransaction.length;
     for(const changed of [wire.slice(0,-2),wire+'00',wire.replace('0x02','0x03'),
-        wire.replace('09050783','0a050783'),wire.replace('c080a0','c180a0'),
-        wire.replace('c080a0','c002a0'),wire.replace('c080a011','c080a000'),wire.slice(0,-64)+'ff'.repeat(32)]){
+        wire.replace('09050783','0a050783'),wire.slice(0,offset-2)+'c1'+wire.slice(offset),
+        wire.slice(0,offset)+'02'+wire.slice(offset+2),wire.slice(0,offset+4)+'00'+wire.slice(offset+6),
+        wire.slice(0,-64)+'ff'.repeat(32)]){
       assert(changed!==wire);
       await assert.rejects(evmRegistrationRequestSigned(result,...args,keccak256(changed),changed,true));
     }

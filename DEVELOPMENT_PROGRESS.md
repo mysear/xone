@@ -2731,6 +2731,14 @@ DirectV2 在浏览器内重建并核签完整 Type 2 交易。Base 按 Jovian �
 
 上述检查使用本地测试钱包、历史回放或模拟节点，未向公网广播。签名恢复验证了交易授权，实际收录、独立故障域和主网结算仍待现场验收。
 
+### 真实兑换第一百一十四轮（2026-12-14）
+
+Pancake V3 准备单、Base Slipstream 单池与双池拆单、Avalanche LFJ 单池与混合双跳在浏览器内恢复付款人。钱包和手动输入的签名均先复核交易哈希、模板与付款人。准备单还核对授权人、所需签名人和重新编码的交易。仅核签与登记均在本地拒绝错签，页面区分未发送原文和已发起请求但无法确认结果。
+
+前端 207 项单测通过。Base 单池、拆单各 4 例，LFJ 单池 6 例、双跳 5 例，共 19 组登记流程通过。[Pancake 隔离 VM](integration/artifacts/local/execution-round114.l5HLpi/f114bsc.log)四笔成交与回滚经本地核账，ExactIn 支出 10,000 到账 9,969，ExactOut 支出 10,032 到账 10,000，未使用额度 51。[浏览器复查](integration/artifacts/local/execution-round114.l5HLpi/f114proof/proof-browser.json)覆盖 28 组。隔离 VM 仅在显式设置 `XONE_PANCAKE_BROWSER_FIXTURE=1` 时使用固定测试身份，默认随机模式另行复验，两次付款人不同。未向公网广播。
+
+附加的 LFJ 原池回放未通过。[专项日志](integration/artifacts/local/execution-round114.l5HLpi/f114lfj.log)中的 Rust 签名与登记已通过，随后 `lfj_execution.cjs` 在读入历史报告时停止。[固定摘要](integration/tools/acceptance/lfj_commitment.py)以 `b677c2f6` 开头，第 91 轮归档摘要以 `7558ea16` 开头。快照和首笔请求一致，完整报告的来源关联仍须核实，未更改原校验条件。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

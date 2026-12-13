@@ -6,23 +6,22 @@ import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {parseQuoteResponse} from '../src/model.js';
 import {pancakeWalletProvider} from './pancake-wallet-rpc.js';
+import {pancakeTestSignature} from './pancake-test-signer.mjs';
 
 const {chromium}=createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE||'playwright');
 const frontend=fileURLToPath(new URL('../',import.meta.url));
 const origin='http://127.0.0.1:18479';
-// Only synthetic RLP values are used. Keep the wire out of logs and fixtures.
-async function manualCheck(page,prepared,register=false){
-  await page.evaluate(async unsigned=>{
+// Only the isolated local fixture wallet signs. Keep bytes out of logs and reports.
+async function manualCheck(page,prepared,register=false,foreign=false){
+  await page.evaluate(async wire=>{
     const {keccak256}=await import('/src/keccak.js');
-    const payload=unsigned.slice(10)+'800101';
-    const wire='0x02f9'+(payload.length/2).toString(16).padStart(4,'0')+payload;
     for(const [id,value] of [['preparedHash',keccak256(wire)],['preparedWire',wire]]){
       const input=document.getElementById(id);
       if(input.disabled) throw Error('manual input unavailable');
       input.value=value;
       input.dispatchEvent(new Event('input',{bubbles:true}));
     }
-  },prepared.unsignedTransaction);
+  },await pancakeTestSignature(prepared,foreign));
   if(register) await page.check('#preparedRegister');
   await page.check('#preparedTrust');
   await page.click('#preparedCheck');
@@ -47,6 +46,7 @@ try{
     const target=base+'/preparations/'+prepared.preparationHash+'/simulate-evm';
     const {sourceAccountProofs:proof,...plain}=evidence;
     const calls=[];
+    const wire=await pancakeTestSignature(prepared);
     const reviews=[],verifications=[];
     let reviewed=review && {...review,simulationReviewHash:'0'.repeat(64)};
     let registration=registered;
@@ -70,7 +70,7 @@ try{
         if(req.method()==='POST' && name===target.replace('simulate-evm','verify-evm') &&
             req.headers().authorization==='Bearer local-admin'){
           const {transactionHash,simulationReviewHash,persistBinding,signedTransaction}=req.postDataJSON();
-          if(!signedTransaction) errors.push('missing synthetic transaction');
+          if(signedTransaction!==wire) errors.push('unexpected test signature');
           verifications.push({simulationReviewHash,persistBinding});
           if(persistBinding) return reply(route,{...registration,transactionHash,
             tracking:{...registration.tracking,transactionHash}});
@@ -90,8 +90,8 @@ try{
     await page.addInitScript(origin=>sessionStorage.setItem('xone-api-token:'+origin,'local-admin'),origin);
     if(mode==='rpc'){
       assert(review);
-      const {transaction,snapshotRef:{block},rpcObservations,unsignedTransaction}=prepared;
-      await page.addInitScript(pancakeWalletProvider,{prepared:{transaction,snapshotRef:{block},rpcObservations,unsignedTransaction},install:true});
+      const {transaction,snapshotRef:{block},rpcObservations}=prepared;
+      await page.addInitScript(pancakeWalletProvider,{prepared:{transaction,snapshotRef:{block},rpcObservations},wire,install:true});
     }
     await page.goto(origin+'/?api='+encodeURIComponent(origin));
     await page.waitForFunction(()=>document.querySelector('#healthBadge').textContent==='已连接');
@@ -233,6 +233,12 @@ try{
       await simulate();
       await status.filter({hasText:'本地EVM独立执行通过'}).waitFor();
       const outcome=text=>page.locator('#preparedStatus').filter({hasText:text}).waitFor();
+      // A valid review must not authorize a different payer's signature.
+      const reviewedCount=reviews.length;
+      await manualCheck(page,prepared,true,true);
+      await outcome('本地核签未通过，未发送签名原文');
+      assert.equal(reviews.length,reviewedCount);
+      assert.equal(verifications.length,1);
       reviewed={...review,simulationReviewHash:'0'.repeat(64)};
       await manualCheck(page,prepared);
       await outcome('模拟复查未通过');

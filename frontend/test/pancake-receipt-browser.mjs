@@ -8,6 +8,7 @@ import {fileURLToPath} from 'node:url';
 import {evmReceiptStates,pancakeRegistration,preparedSignatureMatches,preparedSignatureRequest,parseQuoteResponse} from '../src/model.js';
 import {keccak256} from '../src/keccak.js';
 import {pancakeWalletProvider} from './pancake-wallet-rpc.js';
+import {pancakeTestSignature} from './pancake-test-signer.mjs';
 
 const {chromium}=createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE||'playwright');
 const frontend=fileURLToPath(new URL('../',import.meta.url));
@@ -25,14 +26,28 @@ for(const kind of ['in','out']) for(const direction of ['forward','reverse']){
   const {prepared,quote,chain,request}=parseQuoteResponse(await readFile(file,'utf8'));
   const {verified,pageItem,receipt}=registered.find(r=>r.verified.quoteId===quote.quoteId);
   const expected=pancakeRegistration(quote,prepared,chain);
-  // Exercise the optional request flag with synthetic RLP scalars only.
-  const payload=prepared.unsignedTransaction.slice(10)+'800101';
-  const wire='0x02f9'+(payload.length/2).toString(16).padStart(4,'0')+payload;
+  const wire=await pancakeTestSignature(prepared);
+  const foreign=await pancakeTestSignature(prepared,true);
+  assert(keccak256(wire)===pageItem.transactionHash);
+  for(const persist of [false,true]){
+    await assert.rejects(preparedSignatureRequest(prepared,keccak256(foreign),foreign,persist),/签名人/);
+  }
+  for(const change of [
+    p=>{p.requiredSigners=[request.recipient];},
+    p=>{p.callerApproval.owner=request.recipient;},
+    p=>{p.binding.transaction.from=request.recipient;},
+    p=>{p.transaction.data+='00';},
+    p=>{p.transaction.nonce='0x'+(BigInt(p.transaction.nonce)+1n).toString(16);}
+  ]){
+    const changed=structuredClone(prepared);
+    change(changed);
+    await assert.rejects(preparedSignatureRequest(changed,keccak256(wire),wire,true));
+  }
   assert((await preparedSignatureRequest(prepared,keccak256(wire),wire,true)).persistBinding===true);
   assert(preparedSignatureMatches(prepared,pageItem.transactionHash,verified,expected));
   assert.deepEqual(verified.tracking,pageItem);
   assert.deepEqual(receipt.tracking.registration,expected);
-  if(kind==='in' && direction==='forward') form={prepared,quote,chain,request,verified,wire};
+  if(kind==='in' && direction==='forward') form={prepared,quote,chain,request,verified,wire,foreign};
 }
 assert.deepEqual(tracked.pages.map(p=>p.items.length),[4,1]);
 assert.deepEqual(tracked.pages.flatMap(p=>p.items),tracked.receipts.map(r=>r.tracking));
@@ -69,11 +84,11 @@ try{
       if(req.method()==='POST' && name==='/v1/quotes') return respond(route,form.quote);
       if(req.method()==='POST' && name===quotePath+'/prepare-evm') return respond(route,form.prepared);
       if(req.method()==='POST' && name===verifyPath){
-        // Synthetic signatures never leave this intercepted browser request.
+        // Count every attempt, even a mismatched request that would be aborted.
         const body=req.postDataJSON(),transactionHash=keccak256(form.wire);
+        signatureCalls.push(body.persistBinding);
         if(body.signedTransaction!==form.wire || body.transactionHash!==transactionHash ||
           req.headers().authorization!=='Bearer '+token) return route.abort();
-        signatureCalls.push(body.persistBinding);
         if(verificationGate){
           if(body.persistBinding!==undefined || body.simulationReviewHash!==undefined) return route.abort();
           await verificationGate;
@@ -117,14 +132,15 @@ try{
   });
   await page.click('#preparedVerify summary');
   const register=page.locator('#preparedRegister'),trust=page.locator('#preparedTrust'),submit=page.locator('#preparedCheck');
-  for(const saveBinding of [false,true]){
+  for(const saveBinding of [false,true])for(const wrong of [true,false]){
+    const wire=wrong?form.foreign:form.wire,before=signatureCalls.length;
     assert(await register.isVisible() && !await register.isChecked());
-    await page.fill('#preparedHash',keccak256(form.wire));
+    await page.fill('#preparedHash',keccak256(wire));
     await page.evaluate(value=>{
       const input=document.getElementById('preparedWire');
       input.value=value;
       input.dispatchEvent(new Event('input',{bubbles:true}));
-    },form.wire);
+    },wire);
     await trust.check();
     if(saveBinding){
       await register.check();
@@ -133,7 +149,10 @@ try{
     }
     assert.equal(await submit.textContent(),saveBinding?'核签并登记':'仅核验签名');
     await submit.click();
-    await page.locator('#preparedStatus').filter({hasText:saveBinding?'已登记，可读取跟踪首页复查':'本次未登记'}).waitFor();
+    const expected=wrong?'本地核签未通过，未发送签名原文':
+      (saveBinding?'已登记，可读取跟踪首页复查':'本次未登记');
+    await page.locator('#preparedStatus').filter({hasText:expected}).waitFor();
+    assert.equal(signatureCalls.length,before+(wrong?0:1));
     assert(!await register.isChecked() && !await trust.isChecked() && !await page.inputValue('#preparedWire'));
   }
   assert.deepEqual(signatureCalls,[undefined,true]);
@@ -143,7 +162,9 @@ try{
   assert.equal(await page.evaluate(()=>window.ethereum.methods.length),0);
   await connect.click();
   await page.locator('#preparedWalletStatus').filter({hasText:form.request.caller}).waitFor();
-  for(const saveBinding of [false,true]){
+  for(const saveBinding of [false,true])for(const wrong of [true,false]){
+    const before=signatureCalls.length;
+    await page.evaluate(wire=>{window.ethereum.overrideSignature=wire;},wrong?form.foreign:null);
     assert(await walletSign.isDisabled() && !await walletTrust.isChecked());
     await walletTrust.check();
     if(saveBinding){
@@ -152,12 +173,14 @@ try{
       await walletTrust.check();
     }
     await walletSign.click();
-    await page.locator('#preparedStatus').filter({hasText:saveBinding?'已登记，可读取跟踪首页复查':'本次未登记'}).waitFor();
+    await page.locator('#preparedStatus').filter({hasText:wrong?'钱包预检或签名未完成':
+      saveBinding?'已登记，可读取跟踪首页复查':'本次未登记'}).waitFor();
+    assert.equal(signatureCalls.length,before+(wrong?0:1));
     assert(!await page.inputValue('#preparedWire') && !await register.isChecked());
     assert(!await page.evaluate(wire=>document.body.innerText.includes(wire),form.wire));
   }
   assert.deepEqual(signatureCalls,[undefined,true,undefined,true]);
-  assert.deepEqual(await page.evaluate(()=>window.ethereum.signed),[form.prepared.transaction,form.prepared.transaction]);
+  assert.deepEqual(await page.evaluate(()=>window.ethereum.signed),Array(4).fill(form.prepared.transaction));
   await walletTrust.check();
   await page.evaluate(()=>window.ethereum.emit('chainChanged','0x1'));
   assert(await walletSign.isDisabled() && await walletTrust.isDisabled() && !await walletTrust.isChecked());
@@ -401,7 +424,7 @@ try{
     balanceObservations:balances.length,missingBalancesRejected:true,witnessObservations:witnessed.length,
     witnessMismatchRejected:true,trackedPages:tracked.pages.length,restored:tracked.receipts.length,
     registeredQuotes:bindings.length,registrationOptIn:true,invalidCursorRejected:true,cancelledRequests:6,
-    walletSignatures:2,router02WalletHidden:true,router02ConcurrentVerification:true,broadcasts:0};
+    walletSignatures:2,wrongSignerRejectedBeforeSubmission:4,router02WalletHidden:true,router02ConcurrentVerification:true,broadcasts:0};
   await writeFile(path.join(output,'result.json'),JSON.stringify(report,null,2)+'\n');
   console.log(JSON.stringify(report));
 }finally{

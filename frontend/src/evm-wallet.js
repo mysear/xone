@@ -1507,9 +1507,9 @@ export async function signEvmTransaction(provider,build,current){
   const response=await request(provider,'eth_signTransaction',[tx]);
   checkCurrent();
   const signed=signedResult(response);
-  // Reuse the registration checks for all nine type-2 fields and canonical
-  // signature encoding. Router still recovers the signer before registration.
-  await evmRegistrationRequestSigned(result,chainKey,quoteId,fees,signed.transactionHash,signed.signedTransaction,false);
+  // Check the signed envelope and its payer locally before exposing the
+  // wallet result to the registration form.
+  await evmRegistrationRequestSigned(result,chainKey,quoteId,fees,signed.transactionHash,signed.signedTransaction,false,build.quote);
   checkCurrent();
   await checkWallet();
   checkCurrent();

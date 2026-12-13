@@ -1025,6 +1025,7 @@ $('router02Sign').addEventListener('click',async()=>{
   preparedPending=controller;
   clearPreparedInputs();
   status.textContent='正在复核交易并请求钱包仅签名…';
+  let sent=false;
   try{
     for(const event of walletEvents){
       provider.on(event,listener(event));
@@ -1040,6 +1041,7 @@ $('router02Sign').addEventListener('click',async()=>{
     const body=await preparedSignatureRequest(p,hash,wire);
     if(!current() || coolingDown()) throw new Error();
     status.textContent='正在向已确认的 Router 发送签名原文核验…';
+    sent=true;
     const response=await request(`/v1/quotes/${encodeURIComponent(q.quoteId)}/preparations/${encodeURIComponent(p.preparationHash)}/verify-evm`,{
       isCurrent:current,signal:AbortSignal.any([controller.signal,AbortSignal.timeout(10000)]),
       method:'POST',body:JSON.stringify(body),cache:'no-store',credentials:'omit',referrerPolicy:'no-referrer'
@@ -1052,7 +1054,9 @@ $('router02Sign').addEventListener('click',async()=>{
     clearPreparedInputs();
     status.textContent=`签名和交易模板一致 · 交易哈希 ${hash} · 未登记、未广播，生产资格未开放。`;
   }catch{
-    if(router02Signing===item) discardRouter02Signature('钱包复核、签名或核验未通过。若已发送，Router 可能已收到签名原文。');
+    if(router02Signing===item) discardRouter02Signature(sent?
+      '钱包复核、签名或核验未通过。若已发送，Router 可能已收到签名原文。':
+      '钱包复核、签名或核验未通过，未发送签名原文。');
   }
 });
 async function downloadRouter02(receipt){
@@ -1134,7 +1138,7 @@ async function verifyPrepared(wallet){
   if(wallet) wallet.pending=controller;
   preparedPending=controller;
   clearPreparedInputs();
-  let signing=!!wallet,reviewing=false;
+  let signing=!!wallet,reviewing=false,sent=false;
   status.textContent=wallet?'正在复查钱包节点和请求仅签名…':'正在核对当前交易…';
   try{
     await checkPreparation(p,q);
@@ -1154,7 +1158,7 @@ async function verifyPrepared(wallet){
       hash=signed.transactionHash;
       wire=signed.signedTransaction;
       signing=false;
-      status.textContent='正在提交当前 Router 核签…';
+      status.textContent='正在本地核对交易哈希和签名人…';
     }
     const body=await preparedSignatureRequest(p,hash,wire,register,reviewHash);
     if(!current()) return;
@@ -1168,8 +1172,9 @@ async function verifyPrepared(wallet){
       await checkPreparation(p,q);
       if(!current()) return;
       reviewing=false;
-      status.textContent='正在提交当前 Router 核签…';
     }
+    status.textContent='正在提交当前 Router 核签…';
+    sent=true;
     const response=await request(`/v1/quotes/${encodeURIComponent(q.quoteId)}/preparations/${encodeURIComponent(p.preparationHash)}/verify-evm`,
       {isCurrent:current,signal:controller.signal,method:'POST',body:JSON.stringify(body)});
     if(!current()) return;
@@ -1186,8 +1191,9 @@ async function verifyPrepared(wallet){
   }catch{
     // Never render a remote error that could echo the signed transaction.
     if(current()) status.textContent=reviewing?'模拟复查未通过，未发送签名原文。请重新模拟并确认。':
-      signing && mode?'钱包预检、模拟复查或签名未完成，请重新取价并核对模拟结果。':
-      signing?'钱包预检或签名未完成，请检查账户、网络、授权和余额，或使用手动核签。':
+      signing && mode?'钱包预检、模拟复查或签名未完成，未发送签名原文。请重新取价并核对模拟结果。':
+      signing?'钱包预检或签名未完成，未发送签名原文。请检查账户、网络、授权和余额，或使用手动核签。':
+      !sent?'本地核签未通过，未发送签名原文。请核对哈希、签名账户、交易原文和报价有效期。':
       register?'核签或登记结果未确认，请检查交易信息和日志配置，并读取跟踪首页复查。':
       '核签未通过，请核对哈希、签名账户、交易原文和报价有效期。';
   }finally{
@@ -2964,7 +2970,7 @@ reg('Sign').addEventListener('click',async()=>{
     reg('Status').textContent='钱包复查区块 '+signed.blockNumber+' · '+signed.blockHash+
       '\n钱包已返回签名，尚未发送给 Router。请核对交易和 Router 地址后确认。';
   }catch{
-    if(registration.signing===attempt) reg('Status').textContent='钱包复查或签名未完成。请核对网络、账户、余额及钱包支持情况，重新取价后再试。';
+    if(registration.signing===attempt) reg('Status').textContent='钱包复查或签名未完成，未发送签名原文。请核对网络、账户、余额及钱包支持情况，重新取价后再试。';
   }finally{
     if(registration.signing===attempt){
       registration.signing=null;
@@ -3036,8 +3042,8 @@ async function registrationAction(verify){
     if(verify){
       const wire=reg('Wire').value;
       registrationControls();
-      reg('Status').textContent='正在本地核对交易哈希…';
-      body=await evmRegistrationRequestSigned(build.result,chainKey,quoteId,fees,hash,wire,persist);
+      reg('Status').textContent='正在本地核对交易哈希和签名人…';
+      body=await evmRegistrationRequestSigned(build.result,chainKey,quoteId,fees,hash,wire,persist,quote??undefined);
       if(!current()) return;
       if(controller.signal.aborted || !$('evmRegistration').open || registration.build!==build ||
           (state.quote?.quoteId===quoteId ? state.quote : null)!==quote || registrationRouter()!==address ||
@@ -3097,7 +3103,7 @@ async function registrationAction(verify){
   }catch{
     if(!current()) return;
     reg('Status').textContent=!sent
-      ? (verify?'交易哈希或已签名交易与模板不符，请核对。':'请核对交易报价 ID、网络和 Gas 费用参数。')
+      ? (verify?'本地核签未通过，未发送签名原文。交易哈希、签名人或已签名交易与模板不符，请核对。':'请核对交易报价 ID、网络和 Gas 费用参数。')
       : verify ? '请求失败或无法确认核签结果。'+(persist?'请先在交易列表核对是否已登记。':'')
         : '无法确认交易与费用，请核对报价有效期、网络、余额与授权。';
   }finally{

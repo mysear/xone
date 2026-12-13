@@ -1,18 +1,18 @@
 import {createHash} from 'node:crypto';
 import {fixtureRuntime} from './evm-wallet-rpc.js';
+import {testEnvelopes,testPayer} from './evm-test-envelope.js';
 
-// Fixed reference digests from js-sha3, independent of the browser implementation.
+// Fixed reference digests from ethers v5 serializeTransaction and keccak256.
 export const hashes={
-  'evm:8453':'0xe0a44197683ed9adb3c07fd6e575094a778ee1a1f0977bff7809fa4f3cd6df50',
-  'evm:43114':'0x789614480183e32138802c821ba56aaba6176f696da3b2a08e4fefe6f53980a6'
+  'evm:8453':'0xc5e6415169cdbcd6ee970626a41560d27ada7906666b6843af468ca9d6df795c',
+  'evm:43114':'0xe47be70d2eb13de3ab4aaa59e03202487e0636ed16ac2befd35bfe18541c6ad3'
 };
 const codeHash=createHash('sha256').update(Buffer.from(fixtureRuntime.slice(2),'hex')).digest('hex');
-// Synthetic envelope shape only. Rust integration uses locally signed fixtures.
 export function registrationFixture(chainKey='evm:8453'){
   const base=chainKey==='evm:8453';
   const quoteId='xo-'+'1'.repeat(64),bindingHash='2'.repeat(64),transactionHash=hashes[chainKey];
   const fees={gasLimit:'600000',maxFeePerGas:'7',maxPriorityFeePerGas:'5'};
-  const owner='0x'+'4'.repeat(40),to='0x'+'5'.repeat(40),recipient='0x'+'6'.repeat(40);
+  const owner=testPayer,to='0x'+'5'.repeat(40),recipient='0x'+'6'.repeat(40);
   const token=base?'0x4200000000000000000000000000000000000006':'0xb31f66aa3c1e785363f0875a1b74e27b85fd66c7';
   const spent='9007199254740994',received='9007199254740997',minimum='9007199254740995';
   const fields=base?[0,1,0,owner,recipient,1,BigInt(spent)-1n,minimum]:[0,1,owner,recipient,spent,minimum];
@@ -21,7 +21,8 @@ export function registrationFixture(chainKey='evm:8453'){
   const head=(base?'822105':'82a86a')+'090507830927c094'+to.slice(2)+'80';
   const payload=head+(base?'b90124':'b8e4')+data.slice(2)+'c0';
   const list=body=>'0x02f9'+(body.length/2).toString(16).padStart(4,'0')+body;
-  const signedTransaction=list(payload+'80a0'+'11'.repeat(32)+'a0'+'22'.repeat(32));
+  const {signedTransaction,foreign}=testEnvelopes({...transaction,...fees,nonce:9,
+    gas:fees.gasLimit,chainId:base?8453:43114},list(payload));
   const estimate={...fees,nonce:'9',unsignedTransaction:list(payload),baseFee:'1000000',priorityFee:'2500000'};
   const planHash='b'.repeat(64),blockHash='0x'+'c'.repeat(64);
   const result={quoteId,quoteKind:'EXACT_IN',bindingHash,planHash,transaction,
@@ -67,5 +68,5 @@ export function registrationFixture(chainKey='evm:8453'){
     executionBinding:{...common,version:'xone-execution-binding/1',mode:result.quoteKind,caller:owner,recipient,
       sellToken:token,buyToken:base?'0x833589fcd6edb6e08f4c7c32d4f71b54bda02913':'0xb97ef9ef8734c71904d8002f8b6bc66dd9c48a6e',
       expiresAtMs:4102444800000,costsHash:result.costsHash,maxSellAmount:null,executionSelectionHash:null}};
-  return {result,verified,quote,chainKey,quoteId,fees,transactionHash,signedTransaction};
+  return {result,verified,quote,chainKey,quoteId,fees,transactionHash,signedTransaction,foreign};
 }

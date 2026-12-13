@@ -6,6 +6,7 @@ import {isDeepStrictEqual} from 'node:util';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {hashes,registrationFixture} from './evm-registration-fixture.js';
+import {keccak256} from '../src/keccak.js';
 import {walletReads,walletRead} from './evm-wallet-rpc.js';
 import {directObservation} from './evm-registration-flow.mjs';
 
@@ -138,12 +139,16 @@ try {
     await page.setViewportSize({width,height:950});
     await build(f);
     const before=requests;
-    await confirm({...f,transactionHash:hashes[chain===base?avax:base]},chain===avax);
-    await field('Verify').click();
-    await page.waitForFunction(()=>document.querySelector('#evmRegStatus').textContent.includes('与模板不符'));
-    assert.equal(requests,before);
-    assert.equal(unexpected,0);
-    assert(!await field('Wire').inputValue() && !await field('Trust').isChecked());
+    for(const bad of [{transactionHash:hashes[chain===base?avax:base]},
+      {transactionHash:keccak256(f.foreign),signedTransaction:f.foreign}]){
+      await confirm({...f,...bad},chain===avax);
+      await field('Verify').click();
+      await page.waitForFunction(()=>document.querySelector('#evmRegStatus').textContent.includes('与模板不符') &&
+        !document.querySelector('#evmRegWire').value);
+      assert.equal(requests,before);
+      assert.equal(unexpected,0);
+      assert(!await field('Wire').inputValue() && !await field('Trust').isChecked());
+    }
     await verify(f,chain===avax);
     assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
     await panel.screenshot({path:path.join(output,name+'.png')});
@@ -265,7 +270,7 @@ try {
       return {error};
     }
   });
-  await page.evaluate(({account,raw})=>{
+  await page.evaluate(({account,raw,foreign})=>{
     const listeners=new Map();
     const wallet=window.testWallet={methods:[],deny:true,delay:false,release:null,
       emit(event,data){for(const fn of listeners.get(event)||[])fn(data);}};
@@ -282,14 +287,14 @@ try {
         if(method==='eth_signTransaction'){
           if(wallet.deny)throw Error(raw);
           if(wallet.delay)await new Promise(resolve=>{wallet.release=resolve;});
-          return raw;
+          return wallet.wrongSigner?foreign:raw;
         }
         const {result,error}=await window.readWalletState({method,params});
         if(error)throw error;
         return result;
       }
     };
-  },{account:f.result.transaction.from,raw:f.signedTransaction});
+  },{account:f.result.transaction.from,raw:f.signedTransaction,foreign:f.foreign});
   async function connect(){
     await field('Connect').click();
     await page.waitForFunction(account=>document.querySelector('#evmRegWallet').textContent.includes(account),
@@ -321,7 +326,15 @@ try {
   assert(!await field('Wire').inputValue() && !await field('Hash').inputValue());
   assert(!((await field('Status').innerText()).includes(f.signedTransaction)));
   assert(await field('Verify').isDisabled());
-  await page.evaluate(()=>{testWallet.deny=false;});
+  const beforeWrongSigner=requests;
+  await page.evaluate(()=>{testWallet.deny=false;testWallet.wrongSigner=true;});
+  await field('Sign').click();
+  await page.waitForFunction(()=>!document.querySelector('#evmRegSign').disabled);
+  assert(!await field('Wire').inputValue() && !await field('Hash').inputValue());
+  assert(await field('Verify').isDisabled());
+  assert.equal(requests,beforeWrongSigner);
+  assert.equal(unexpected,0);
+  await page.evaluate(()=>{testWallet.wrongSigner=false;});
   await field('Sign').click();
   await page.waitForFunction(()=>document.querySelector('#evmRegWire').value.length>0);
   const head=walletRead(reads,'eth_getBlockByNumber',['latest',false]);
@@ -343,7 +356,7 @@ try {
   const methods=await page.evaluate(()=>testWallet.methods);
   const allowed=new Set(['eth_requestAccounts','eth_accounts','eth_chainId','eth_signTransaction',...reads.map(r=>r.method)]);
   assert(methods.every(m=>allowed.has(m)));
-  assert.equal(methods.filter(m=>m==='eth_signTransaction').length,4);
+  assert.equal(methods.filter(m=>m==='eth_signTransaction').length,5);
   await page.evaluate(()=>window.seedQuote(null));
   await build(f);
   await confirm(f,false);
@@ -355,7 +368,8 @@ try {
   assert.equal(errors,0);
   const report={passed:true,controlledRouter:true,builds:10,verifyOnly:2,registered:1,denied:1,
     walletIgnoredPinRejected:true,walletInsufficientBalanceRejected:true,walletSimulationMismatchRejected:true,
-    walletSigned:1,walletRefused:1,lateWalletResultsRejected:2,pastedIdSigningDisabled:true,
+    walletSigned:1,walletRefused:1,wrongSignerBlockedLocally:{manual:2,wallet:1},
+    lateWalletResultsRejected:2,pastedIdSigningDisabled:true,
     directReceiptReads:4,receiptMismatchRejected:true,lateReceiptCancelled:true,
     quoteInputGuards:true,quoteErrorsPreserved:2,lateQuoteRejected:true,duplicateBlocked:true,
     hashMismatchesRejectedLocally:2,hashReconfirmation:true,routerReset:true,expired:true,broadcasts:0};

@@ -415,6 +415,13 @@ digests through quote preparation before asking the Router to authenticate the
 temporary signature. Signed bytes travel to the local VM through a pipe. The
 exported preparations contain unsigned data only.
 
+The default payer is random. For subsequent Pancake browser and wallet
+replays, set `XONE_PANCAKE_BROWSER_FIXTURE=1` before generating the VM
+export, including the worker run below. This selects a publicly reproducible
+test account for the isolated VM. Never fund this account or broadcast the
+test transactions. The browser fixtures sign in memory from the unsigned
+template and never need the random payer's key.
+
 ```sh
 export XONE_PANCAKE_PREP_DIR="$(mktemp -d)"
 (cd dex-router && cargo test --locked -p xone-quote-api --lib -- \

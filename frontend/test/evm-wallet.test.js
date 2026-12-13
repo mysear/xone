@@ -36,6 +36,14 @@ function fixture(chainKey='evm:8453'){
 }
 
 for(const [chainKey,transactionHash] of Object.entries(hashes)){
+  test(chainKey+' rejects a different signer even when wallet account, template and hash agree',async()=>{
+    const {answers,sign,methods}=fixture(chainKey);
+    const {foreign}=registrationFixture(chainKey);
+    answers.eth_signTransaction={raw:foreign,hash:keccak256(foreign)};
+    await assert.rejects(sign(),/签名人/);
+    assert.equal(methods.at(-1),'eth_signTransaction');
+    assert(!methods.some(m=>m.startsWith('eth_send')));
+  });
   test(chainKey+' verifies pinned execution without prompting and distinguishes insufficient funds from a failed call',async()=>{
     const {build,reads,provider,methods,answers,signedTransaction}=fixture(chainKey);
     const [,head,,,,balance,call]=reads;
