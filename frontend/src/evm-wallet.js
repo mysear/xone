@@ -244,7 +244,7 @@ async function v3Preflight(provider,template,quote,chain,checkCurrent,expiresAtM
   return {number:String(number),hash:head.hash};
 }
 
-async function timedPreflight(provider,preflight,args,expiresAt,current){
+async function timedPreflight(provider,preflight,args,expiresAt,current,limit=10000){
   const expiresAtMs=Math.floor(expiresAt/1000)*1000;
   let timer,closed=false;
   function checkCurrent(){
@@ -257,7 +257,7 @@ async function timedPreflight(provider,preflight,args,expiresAt,current){
     const result=await Promise.race([
       preflight(provider,...snapshot,checkCurrent,expiresAtMs),
       new Promise((_,reject)=>{
-        timer=setTimeout(()=>reject(new Error('钱包节点复查超时，请重新取价。')),Math.min(10000,expiresAtMs-Date.now()));
+        timer=setTimeout(()=>reject(new Error('钱包操作超时，请重新取价。')),Math.min(limit,expiresAtMs-Date.now()));
       })
     ]);
     checkCurrent();
@@ -276,6 +276,48 @@ export async function verifyV3WalletTemplate(provider,template,quote,chain,curre
 
 export async function verifyRouter02Wallet(provider,p,q,fields,chain,fees,current){
   return timedPreflight(provider,router02Preflight,[p,q,fields,chain,fees],q.validity.expiresAtMs,current);
+}
+
+// Only the explicit sign action may request accounts. The wallet prompt can
+// outlive a balance, allowance or nonce, so repeat the pinned checks before
+// releasing the signature for Router verification.
+export async function signRouter02Wallet(provider,p,q,fields,chain,fees,current){
+  const snapshot=structuredClone([p,q,fields,chain,fees]);
+  const [prepared,quote]=snapshot,tx=prepared.transaction;
+  const expires=quote.validity.expiresAtMs;
+  const active=()=>current()===true && p.preparationHash===prepared.preparationHash &&
+    p.unsignedTransaction===prepared.unsignedTransaction && q.quoteId===quote.quoteId &&
+    q.validity.expiresAtMs===expires;
+  async function wallet(check,connect=false){
+    check();
+    const accounts=await request(provider,connect?'eth_requestAccounts':'eth_accounts');
+    check();
+    verify(Array.isArray(accounts) && typeof accounts[0]==='string' && accounts[0].toLowerCase()===tx.from);
+    const id=await request(provider,'eth_chainId');
+    check();
+    verify(rpcInteger(id)===BigInt(tx.chainId));
+  }
+  async function review(node,connect,check,deadline){
+    await wallet(check,connect);
+    const block=await router02Preflight(node,...snapshot,check,deadline);
+    await wallet(check);
+    return block;
+  }
+  async function sign(node,check){
+    check();
+    const response=await request(node,'eth_signTransaction',[structuredClone(tx)]);
+    check();
+    const signed=signedResult(response);
+    await preparedSignatureRequest(prepared,signed.transactionHash,signed.signedTransaction);
+    return signed;
+  }
+  verify(prepared.ready===true && prepared.executionAdapterVersion==='uniswap-v2-router02/1.1.0-beta.0' &&
+    tx?.type==='0x2' && active() && await evmPreparationMatches(...snapshot));
+  const before=await timedPreflight(provider,review,[true],expires,active);
+  const signed=await timedPreflight(provider,sign,[],expires,active,60000);
+  const after=await timedPreflight(provider,review,[false],expires,active);
+  verify(BigInt(after.number)>BigInt(before.number) || (after.number===before.number && after.hash===before.hash));
+  return signed;
 }
 
 async function router02Preflight(provider,p,q,fields,chain,fees,check,expiresAtMs){

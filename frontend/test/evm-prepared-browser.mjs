@@ -10,6 +10,7 @@ import path from 'node:path';
 import assert from 'node:assert/strict';
 import {hash} from './build-fixture.js';
 import {parseQuoteResponse} from '../src/model.js';
+import {checkRouter02Signing} from './router02-sign-browser.mjs';
 const require=createRequire(import.meta.url),{chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright');
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../..');
 const caseId=process.env.XONE_EVM_PATH_CASE;
@@ -273,6 +274,10 @@ async function checkRouterWallet(kind,q,p,e){
  assert(await page.isDisabled('#walletSign') && await page.isDisabled('#walletSubmit'));
  report.rejected[kind+'_wallet']=rejected;
  report.checks.push(kind+'_router02_pinned_wallet_matches_worker_and_rejects_conflicts');
+ const signed=await checkRouter02Signing(page,q,p,Boolean(pathCase));
+ report.rejected[kind+'_sign']=signed.rejected;
+ (report.signatures??={})[kind]=signed.result;
+ report.checks.push(kind+'_router02_sign_only_verified_and_downloaded_once');
 }
 async function simulateWithGas(kind,gas){
  await page.fill('#evmGasLimit',String(gas));
@@ -376,6 +381,7 @@ try{
   assert.equal(q.kind,kind);
   const pr=await prepared;const p=await pr.json();assert.equal(pr.status(),200,JSON.stringify(p));assert.equal(p.ready,true);
   await page.waitForFunction(()=>!document.querySelector('#independentButton').disabled);report.checks.push(`${kind}_runtime_bank_enables_prepared_independent_action`);
+  assert(await page.isDisabled('#router02SignTrust') && await page.isDisabled('#router02Sign'));
   const simulated=page.waitForResponse(r=>r.url().endsWith('/simulate-evm')&&r.request().method()==='POST');await page.click('#independentButton');const sr=await simulated;const raw=await sr.text();assert.equal(sr.status(),200,raw);const evidence=parseQuoteResponse(raw);
   assert.equal(evidence.apiPreparationHash,p.preparationHash);assert.equal(evidence.planHash,q.planHash);assert.equal(evidence.quoteViewId,q.quoteViewId);
   assert.equal(evidence.preparedExecution.unsigned_transaction_hash,sha(Buffer.from(p.unsignedTransaction.slice(2),'hex')));

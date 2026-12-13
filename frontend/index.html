@@ -90,6 +90,15 @@
             <summary>核验已准备的 EVM 交易签名</summary>
             <p class="details">管理员可将外部钱包签好的 type 2 交易发给下方 Router。任何拿到原文的人都可能广播交易。默认仅核对签名和交易模板，此处不广播。</p>
             <p id="preparedRouter" class="details"></p>
+            <fieldset id="router02SignPanel" hidden>
+              <legend>浏览器钱包 · Router02</legend>
+              <p id="router02SignTerms" class="details"></p>
+              <p class="details">先通过独立本地模拟。授权后页面会请求连接付款账户，通过钱包节点复核交易并请求仅签名。核验通过后可下载一次，文件可用于广播，请妥善保管。取消不能撤回已交出的签名。</p>
+              <label class="auto-refresh"><input id="router02SignTrust" type="checkbox" autocomplete="off" disabled /> 我已核对交易和上方 Router 地址，同意本次钱包签名并将签名原文发给该 Router 核签</label>
+              <button type="button" id="router02Sign" disabled>请求钱包仅签名并核验</button>
+              <button type="button" class="secondary" id="router02SignedDownload" disabled>下载已核签交易原文（一次）</button>
+              <button type="button" class="secondary" id="router02SignCancel" disabled>取消并清除原文</button>
+            </fieldset>
             <label id="preparedRegisterOption" class="auto-refresh" hidden><input id="preparedRegister" type="checkbox" autocomplete="off" /> 核签后登记 BSC 交易哈希和报价条款，其他管理员也能查看</label>
             <fieldset id="preparedWallet" hidden>
               <legend>浏览器钱包 · Pancake V3</legend>
@@ -267,6 +276,6 @@
       <div id="poolTable" class="pool-table"></div>
     </section>
   </main>
-  <script src="src/app.js?v=router02-wallet" type="module"></script>
+  <script src="src/app.js?v=router02-sign" type="module"></script>
 </body>
 </html>

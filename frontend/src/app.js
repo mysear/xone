@@ -684,6 +684,15 @@ async function prepareTrade(reviewFees=false){
         $('preparedRouter').textContent=`Router ${router} · ${q.chainKey} · 付款人 ${prepared.transaction.from}`;
         $('preparedRegisterOption').hidden=!pancakeRegistration(q,prepared,chain());
         $('preparedWallet').hidden=$('preparedRegisterOption').hidden;
+        if(!$('router02WalletReview').hidden){
+          const b=q.executionBinding,tx=prepared.transaction;
+          $('router02SignPanel').hidden=false;
+          $('router02SignTerms').textContent=`${q.kind} · 合约 ${tx.to} · 收款人 ${b.recipient} · `+
+            `最高扣款 ${prepared.inputLimit}（${b.sellToken}） · 最低到账 ${q.minBuyAmount}（${b.buyToken}），均为最小单位 · `+
+            `nonce ${BigInt(tx.nonce)} · Gas 上限 ${BigInt(tx.gas)} · 最高单价 ${BigInt(tx.maxFeePerGas)} wei/Gas · `+
+            `优先费上限 ${BigInt(tx.maxPriorityFeePerGas)} wei/Gas · Gas 费用预留上限 ${prepared.maxNetworkFee} wei · 完整链费未核实 · `+
+            `截止 ${new Date(Math.floor(q.validity.expiresAtMs/1000)*1000).toISOString()}`;
+        }
         $('preparedVerify').hidden=false;
         preparedControls();
       }
@@ -734,7 +743,7 @@ async function prepareTrade(reviewFees=false){
   }
 }
 $('prepareButton').addEventListener('click',()=>prepareTrade());
-let preparedPending=null,preparedWallet=null;
+let preparedPending=null,preparedWallet=null,router02Signing=null;
 function preparedReviewMode(){
   const mode=$('pancakeSourceMode').value;
   return !$('pancakeProofOption').hidden && ['context','discovery'].includes(mode)?mode:null;
@@ -764,6 +773,13 @@ function preparedControls(){
   if(trust.disabled) trust.checked=false;
   $('preparedWalletSign').disabled=trust.disabled || !trust.checked;
   $('preparedWalletSign').textContent=$('preparedRegister').checked?'钱包签名、核签并登记':'钱包签名并核签';
+  const approval=$('router02SignTrust');
+  approval.disabled=$('router02SignPanel').hidden || !!preparedPending || !!router02Signing ||
+    !state.independent || !!$('preparedHash').value || !!$('preparedWire').value;
+  if(approval.disabled) approval.checked=false;
+  $('router02Sign').disabled=approval.disabled || !approval.checked;
+  $('router02SignCancel').disabled=!router02Signing;
+  $('router02SignedDownload').disabled=!router02Signing?.wire || !!router02Signing.downloading;
 }
 function disconnectPreparedWallet(message=''){
   const wallet=preparedWallet;
@@ -820,6 +836,9 @@ $('preparedWalletConnect').addEventListener('click',async()=>{
 });
 $('preparedWalletTrust').addEventListener('change',preparedControls);
 function clearPreparedVerification(){
+  discardRouter02Signature();
+  $('router02SignPanel').hidden=true;
+  $('router02SignTerms').textContent='';
   preparedPending?.abort();
   preparedPending=null;
   disconnectPreparedWallet();
@@ -837,12 +856,14 @@ function clearPreparedInputs(){
   $('preparedCheck').textContent='仅核验签名';
   $('preparedTrust').checked=false;
   $('preparedWalletTrust').checked=false;
+  $('router02SignTrust').checked=false;
   preparedControls();
   $('preparedCheck').disabled=true;
   for(const id of ['preparedWire','preparedHash','preparedRegister']) $(id).disabled=!!preparedPending;
 }
 for(const id of ['preparedHash','preparedWire','preparedRegister']){
   $(id).addEventListener('input',()=>{
+    discardRouter02Signature();
     $('preparedWalletTrust').checked=false;
     preparedControls();
     $('preparedCheck').textContent=$('preparedRegister').checked?'核签并登记':'仅核验签名';
@@ -859,10 +880,114 @@ for(const id of ['apiBase','apiToken']) $(id).addEventListener('input',clearPrep
 window.addEventListener('pagehide',clearPreparedVerification);
 $('preparedVerify').addEventListener('toggle',()=>{
   if(!$('preparedVerify').open){
+    discardRouter02Signature();
     disconnectPreparedWallet();
     cancelManualVerification();
     clearPreparedInputs();
   }
+});
+function discardRouter02Signature(message=''){
+  const item=router02Signing;
+  $('router02SignTrust').checked=false;
+  if(!item) return;
+  router02Signing=null;
+  item.wire='';
+  item.controller.abort();
+  for(const event of walletEvents){
+    try{item.provider.removeListener(event,item.listener(event));}
+    catch{ /* Old callbacks check the active operation before acting. */ }
+  }
+  $('preparedStatus').textContent=message;
+  if(preparedPending===item.controller){
+    preparedPending=null;
+    clearPreparedInputs();
+  }else preparedControls();
+}
+$('router02SignTrust').addEventListener('change',preparedControls);
+$('router02SignCancel').addEventListener('click',()=>discardRouter02Signature('钱包操作已取消，已清除下载内容。'));
+$('router02Sign').addEventListener('click',async()=>{
+  const p=state.preparation,q=state.quote,evidence=state.independent;
+  const panel=$('preparedVerify'),status=$('preparedStatus'),connection=connectionRevision;
+  if(!p?.ready || !q || !evidence || panel.hidden || !panel.open || $('router02SignPanel').hidden ||
+      preparedPending || router02Signing || !$('router02SignTrust').checked || $('router02Sign').disabled) return;
+  const provider=window.ethereum,router=registrationRouter(),controller=new AbortController();
+  $('router02SignTrust').checked=false;
+  preparedControls();
+  if(!window.isSecureContext || !provider?.request || !provider.on || !provider.removeListener ||
+      !router || coolingDown() || templateExpired(q)){
+    status.textContent='请检查安全连接、Router、报价期限和浏览器钱包后重试。';
+    return;
+  }
+  const current=()=>router02Signing===item && provider===window.ethereum && !controller.signal.aborted &&
+    state.preparation===p && state.quote===q && evidence===state.independent && panel.open && !panel.hidden &&
+    !templateExpired(q) && connection===connectionRevision && connection.key===connectionKey() &&
+    registrationRouter()===router && q.quoteViewId===chain()?.viewId;
+  const changed=()=>{
+    if(router02Signing===item) discardRouter02Signature('钱包状态已变化，已取消核签并清除下载内容。');
+  };
+  // Connecting may announce the requested account before eth_requestAccounts resolves.
+  const accountChanged=accounts=>{
+    if(!Array.isArray(accounts) || typeof accounts[0]!=='string' ||
+        accounts[0].toLowerCase()!==p.transaction.from) changed();
+  };
+  const listener=event=>event==='accountsChanged'?accountChanged:changed;
+  const item={provider,controller,current,listener};
+  router02Signing=item;
+  preparedPending=controller;
+  clearPreparedInputs();
+  status.textContent='正在复核交易并请求钱包仅签名…';
+  try{
+    for(const event of walletEvents){
+      provider.on(event,listener(event));
+      if(!current()) throw new Error();
+    }
+    await checkPreparation(p,q);
+    const {signRouter02Wallet}=await import('./evm-wallet.js?v=router02-sign');
+    if(!current()) throw new Error();
+    const {transactionHash:hash,signedTransaction:wire}=await signRouter02Wallet(
+      provider,p,q,preparedEvmFields(),chain(),evmFees(),current);
+    if(!current()) throw new Error();
+    await checkPreparation(p,q);
+    const body=await preparedSignatureRequest(p,hash,wire);
+    if(!current() || coolingDown()) throw new Error();
+    status.textContent='正在向已确认的 Router 发送签名原文核验…';
+    const response=await request(`/v1/quotes/${encodeURIComponent(q.quoteId)}/preparations/${encodeURIComponent(p.preparationHash)}/verify-evm`,{
+      isCurrent:current,signal:AbortSignal.any([controller.signal,AbortSignal.timeout(10000)]),
+      method:'POST',body:JSON.stringify(body),cache:'no-store',credentials:'omit',referrerPolicy:'no-referrer'
+    });
+    if(!current() || !preparedSignatureMatches(p,hash,response)) throw new Error();
+    await checkPreparation(p,q);
+    if(!current()) throw new Error();
+    Object.assign(item,{wire,hash,caller:p.transaction.from,network:p.transaction.chainId});
+    preparedPending=null;
+    clearPreparedInputs();
+    status.textContent=`签名和交易模板一致 · 交易哈希 ${hash} · 未登记、未广播，生产资格未开放。`;
+  }catch{
+    if(router02Signing===item) discardRouter02Signature('钱包复核、签名或核验未通过。若已发送，Router 可能已收到签名原文。');
+  }
+});
+$('router02SignedDownload').addEventListener('click',async()=>{
+  const item=router02Signing;
+  if(!item?.wire || $('router02SignedDownload').disabled) return;
+  item.downloading=true;
+  preparedControls();
+  let timer;
+  try{
+    if(!item.current()) throw new Error();
+    const [accounts,network]=await Promise.race([
+      Promise.all(['eth_accounts','eth_chainId'].map(method=>item.provider.request({method,params:[]}))),
+      new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error()),5000);})
+    ]);
+    if(!item.current() || !Array.isArray(accounts) || accounts[0]?.toLowerCase()!==item.caller ||
+        network?.toLowerCase()!==item.network) throw new Error();
+    const a=document.createElement('a');
+    const url=URL.createObjectURL(new Blob([item.wire],{type:'text/plain'}));
+    a.href=url;a.download='xone-router02-'+item.hash+'.txt';
+    discardRouter02Signature($('preparedStatus').textContent);
+    try{a.click();}finally{setTimeout(()=>URL.revokeObjectURL(url),1000);}
+  }catch{
+    if(router02Signing===item) discardRouter02Signature('无法确认钱包和交易状态，已清除下载内容。');
+  }finally{clearTimeout(timer);}
 });
 function cancelManualVerification(){
   if(!preparedPending) return;
@@ -1258,6 +1383,10 @@ $('independentButton').addEventListener('click',async()=>{
     !controller.signal.aborted&&mode===sourceMode();
   if(Date.now()>=q.validity.expiresAtMs){invalidateExecution('交易报价已过期，请重新检查');return;}
   state.independentAbort?.abort();state.independentAbort=controller;state.independent=null;resetWalletSigning();$('independentButton').disabled=true;
+  if(!$('router02SignPanel').hidden){
+    discardRouter02Signature();
+    preparedControls();
+  }
   if (!$('pancakeProofOption').hidden) resetPancakeReview();
   if (q.chainKey?.startsWith('evm:')) $('preparation').textContent=proof?'正在核对账户和存储证明并模拟交易…':'正在模拟交易…';
   try{
@@ -1644,6 +1773,7 @@ let nextPoll=Date.now()+10000;
 state.timer=setInterval(()=>{
   const now=Date.now();
   if(router02Review && router02Review.provider!==window.ethereum) router02Review.changed();
+  if(router02Signing && !router02Signing.current()) discardRouter02Signature();
   if (!$('retryNotice').hidden) renderCooldown();
   if (now>=nextPoll) {
     nextPoll=now+10000;
