@@ -2,7 +2,8 @@
 //! The router and factory are the lowercase eth_getCode results retrieved from
 //! https://bsc-dataseed.bnbchain.org at "latest" on 2026-12-13 for ROUTER and
 //! PANCAKE_V3_BSC_FACTORY. Production code checks their pinned SHA-256 digests.
-//! The block, pool, token code, balances and call returns are synthetic.
+//! The block, balances and call returns are controlled. The optional signed
+//! replay supplies the same pool and token runtimes that it executes.
 use axum::{extract::State, routing::post, Json, Router};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -15,17 +16,36 @@ use xone_execution_plan::pancake_v3::{DEPLOYER, GENESIS, ROUTER, WBNB};
 
 const ROUTER_CODE: &str = include_str!("../../../../test/fixtures/evm/pancake-v3/router.hex");
 const FACTORY_CODE: &str = include_str!("../../../../test/fixtures/evm/pancake-v3/factory.hex");
-const POOL: &str = "0x60005000";
-const TOKEN0: &str = "0x60015000";
-const TOKEN1: &str = "0x60025000";
 
-pub fn set_codes(pool: &mut Pool) -> BTreeMap<String, String> {
-    let digest = |code: &str| hex::encode(Sha256::digest(hex::decode(&code[2..]).unwrap()));
-    pool.v3.as_mut().unwrap().code_sha256 = digest(POOL);
-    BTreeMap::from([
-        (pool.token0.clone(), digest(TOKEN0)),
-        (pool.token1.clone(), digest(TOKEN1)),
-    ])
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Codes {
+    pool_code: String,
+    token0_code: String,
+    token1_code: String,
+}
+
+impl Codes {
+    pub fn synthetic() -> Self {
+        Self {
+            pool_code: "0x60005000".into(),
+            token0_code: "0x60015000".into(),
+            token1_code: "0x60025000".into(),
+        }
+    }
+
+    pub fn bind(&self, pool: &mut Pool) -> BTreeMap<String, String> {
+        let digest = |code: &str| {
+            let bytes = hex::decode(code.strip_prefix("0x").unwrap()).unwrap();
+            assert!((1..=24576).contains(&bytes.len()));
+            hex::encode(Sha256::digest(bytes))
+        };
+        pool.v3.as_mut().unwrap().code_sha256 = digest(&self.pool_code);
+        BTreeMap::from([
+            (pool.token0.clone(), digest(&self.token0_code)),
+            (pool.token1.clone(), digest(&self.token1_code)),
+        ])
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -40,6 +60,7 @@ pub enum Mode {
 
 struct Bank {
     pool: Pool,
+    codes: Codes,
     anchor: Value,
     header: Value,
     calls: BTreeMap<(String, String), String>,
@@ -199,9 +220,9 @@ impl Bank {
                 match method {
                     "eth_getCode" if target == ROUTER => json!(ROUTER_CODE.trim()),
                     "eth_getCode" if target == FACTORY => json!(FACTORY_CODE.trim()),
-                    "eth_getCode" if target == &self.pool.pool_id => json!(POOL),
-                    "eth_getCode" if target == &self.pool.token0 => json!(TOKEN0),
-                    "eth_getCode" if target == &self.pool.token1 => json!(TOKEN1),
+                    "eth_getCode" if target == &self.pool.pool_id => json!(self.codes.pool_code),
+                    "eth_getCode" if target == &self.pool.token0 => json!(self.codes.token0_code),
+                    "eth_getCode" if target == &self.pool.token1 => json!(self.codes.token1_code),
                     "eth_getCode" if target == &self.caller => json!("0x"),
                     "eth_getBalance" if target == &self.caller => json!("0xde0b6b3a7640000"),
                     "eth_getTransactionCount" if target == &self.caller => json!("0x1"),
@@ -260,13 +281,14 @@ async fn handler(State(state): State<Arc<Mutex<Bank>>>, Json(req): Json<Value>) 
     Json(json!({"jsonrpc":"2.0","id":req["id"],"result":result}))
 }
 
-pub async fn serve(pool: &Pool, snapshot: &SnapshotRef) -> Rpc {
+pub async fn serve(pool: &Pool, snapshot: &SnapshotRef, codes: Codes, base_fee: u64) -> Rpc {
     let b = &snapshot.block;
     let bank = Arc::new(Mutex::new(Bank {
         pool: pool.clone(),
+        codes,
         anchor: json!({"blockHash":b.hash,"requireCanonical":true}),
         header: json!({"number":format!("0x{:x}",b.number_or_slot),"hash":b.hash,"parentHash":b.parent_hash,
-            "timestamp":format!("0x{:x}",b.timestamp_ms/1000),"stateRoot":format!("0x{}","77".repeat(32)),"baseFeePerGas":"0x1"}),
+            "timestamp":format!("0x{:x}",b.timestamp_ms/1000),"stateRoot":format!("0x{}","77".repeat(32)),"baseFeePerGas":format!("0x{base_fee:x}")}),
         calls: getters(pool),
         mode: Mode::Ready,
         caller: String::new(),

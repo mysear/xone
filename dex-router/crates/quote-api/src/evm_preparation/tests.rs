@@ -37,11 +37,105 @@ fn pancake_native_router_balance_error_maps_to_unprocessable() {
     );
 }
 
+#[tokio::test]
+async fn pancake_router_binds_both_single_directions() {
+    pancake_preparations(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the local Pancake pool artifact and isolated Node EVM"]
+async fn pancake_prepared_signed_vm() {
+    pancake_preparations(true).await;
+}
+
+// Only pass the disposable transactions to the in-tree isolated VM over a
+// pipe. Never print child diagnostics or the RPC transaction bytes on error.
+fn run_vm(input: &Value) -> Value {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../integration/tools/acceptance/pancake_prepared_vm.cjs");
+    let mut child = Command::new("node")
+        .arg(script)
+        .env_remove("NODE_OPTIONS")
+        .env_remove("NODE_PATH")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let written = child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&serde_json::to_vec(input).unwrap());
+    let output = child.wait_with_output().unwrap();
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let message = stderr
+            .lines()
+            .find_map(|line| line.strip_prefix("Pancake VM failed at "))
+            .unwrap_or("unknown stage");
+        let mut parts = message.split(" pancake_prepared_vm.cjs:");
+        let stage = parts
+            .next()
+            .filter(|s| s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphabetic() || b == b' '))
+            .unwrap_or("unknown stage");
+        let lines: Vec<u16> = parts
+            .take(4)
+            .filter_map(|part| part.split_once(':')?.0.parse().ok())
+            .collect();
+        panic!("Pancake VM failed at {stage}, pancake_prepared_vm.cjs lines {lines:?}");
+    }
+    written.unwrap();
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn check_vm_report(report: &Value, cases: &[Value], pool: &Pool) {
+    // Only canonical decimal numbers from these small, fixed-size fixtures
+    // may reach the test log. Do not echo an unexpected child response.
+    let number = |value: &Value| {
+        let text = value.as_str().unwrap();
+        assert!(text.len() <= 20);
+        let n = text.parse::<u64>().unwrap();
+        assert!(text == n.to_string());
+        n
+    };
+    assert!(report["passed"] == true && report["success"] == 4 && report["reverted"] == 4);
+    let results = report["results"].as_array().unwrap();
+    assert_eq!(results.len(), cases.len());
+    for (row, case) in results.iter().zip(cases) {
+        let q = &case["quote"];
+        let p = &case["prepared"];
+        let forward = p["fundingObservation"]["sell_token"] == pool.token0;
+        assert!(row["transactionHash"] == case["transactionHash"]);
+        assert!(row["kind"] == q["kind"] && row["zeroForOne"] == forward);
+        let spent = number(&row["spent"]);
+        let received = number(&row["received"]);
+        let remaining = number(&row["remaining"]);
+        assert_eq!(spent, number(&q["consumedIn"]));
+        assert_eq!(received, number(&q["grossBuyAmount"]));
+        assert_eq!(spent.checked_add(remaining), Some(number(&p["inputLimit"])));
+        let gas_used = number(&row["gasUsed"]);
+        let revert_gas = number(&row["revertGasUsed"]);
+        for (gas, fee) in [(gas_used, "fee"), (revert_gas, "revertFee")] {
+            assert!(gas > 0 && gas <= number(&p["feeContext"]["gas_limit"]));
+            assert!((1..=number(&p["maxNetworkFee"])).contains(&number(&row[fee])));
+        }
+        let kind = if q["kind"] == "EXACT_IN" {
+            "ExactIn"
+        } else {
+            "ExactOut"
+        };
+        let direction = if forward { "forward" } else { "reverse" };
+        eprintln!("Pancake VM {kind} {direction} spent={spent} received={received} remaining={remaining} gasUsed={gas_used} revertGasUsed={revert_gas}");
+    }
+}
+
 // A controlled no-LM execution profile, not a claim about a deployed pool.
 // Keep the original tick ledger and amounts, derive its CREATE2 address using
 // the BSC deployer, and initialize fee/oracle accumulators at the test block.
-#[tokio::test]
-async fn pancake_router_binds_both_single_directions() {
+async fn pancake_preparations(with_vm: bool) {
     let vectors: Value =
         serde_json::from_str(include_str!("../../../../test/contracts/v3-exact-out.json")).unwrap();
     let case = vectors["cases"]
@@ -78,7 +172,15 @@ async fn pancake_router_binds_both_single_directions() {
         }))
         .unwrap(),
     );
-    let tokens = pancake_rpc::set_codes(&mut pool);
+    let mut cases = Vec::new();
+    // Resolve the code before constructing the snapshot or starting a quote.
+    let (codes, base_fee) = if with_vm {
+        let runtime = run_vm(&json!({"pool":pool,"timestamp":ts/1000}));
+        (serde_json::from_value(runtime).unwrap(), 7)
+    } else {
+        (pancake_rpc::Codes::synthetic(), 1)
+    };
+    let tokens = codes.bind(&mut pool);
     let mut snapshot: Snapshot =
         serde_json::from_str(include_str!("../../../../test/fixtures/evm/baseline.json")).unwrap();
     snapshot.reference.block.chain_key = pancake_v3::CHAIN.into();
@@ -91,7 +193,7 @@ async fn pancake_router_binds_both_single_directions() {
     config.config.routing.max_state_age_ms = 315360000000;
     config.config.chains[0].key = pancake_v3::CHAIN.into();
     config.config.chains[0].genesis_hash = pancake_v3::GENESIS.into();
-    let rpc = pancake_rpc::serve(&pool, &snapshot.reference).await;
+    let rpc = pancake_rpc::serve(&pool, &snapshot.reference, codes, base_fee).await;
     config.config.chains[0].rpc_urls = vec![rpc.url.clone()];
     config.config.api.pancake_v3_preparation = Some(xone_config::PancakeV3PreparationConfig {
         token_code_sha256: tokens.clone(),
@@ -219,6 +321,13 @@ async fn pancake_router_binds_both_single_directions() {
             "transactionHash":signed["transactionHash"],"signer":caller,
             "signatureVerified":true,"templateMatched":true,"submitted":false,"productionReady":false})
             );
+            if with_vm {
+                cases.push(json!({
+                    "quote":quote, "prepared":p, "recipient":request["recipient"],
+                    "signedTransaction":signed["signedTransaction"],
+                    "transactionHash":verified["transactionHash"]
+                }));
+            }
             rpc.expect(&quote, &binding, Mode::Allowance);
             let before = rpc.swap_calls();
             let (status, blocked) = post(&api, &prepare, &fees, true).await;
@@ -251,5 +360,11 @@ async fn pancake_router_binds_both_single_directions() {
                 .unwrap();
             }
         }
+    }
+    if with_vm {
+        assert_eq!(cases.len(), 4);
+        let report = run_vm(&json!({"pool":pool,"timestamp":ts/1000,"cases":cases}));
+        check_vm_report(&report, &cases, &pool);
+        eprintln!("Pancake prepared VM passed 4 signed swaps and 4 allowance reverts");
     }
 }

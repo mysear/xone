@@ -104,3 +104,27 @@ export XONE_PANCAKE_PREP_DIR="$(mktemp -d)"
 (cd dex-router && cargo test --locked -p xone-quote-api --lib -- evm_preparation) &&
   node frontend/test/pancake-preparation.mjs
 ```
+
+### Signed Pancake V3 execution in a local VM
+
+Run this separately with Node, the integration stable-reference dependencies,
+and a fresh output directory. The signed test passes the pool and token code
+digests through quote preparation before asking the Router to authenticate the
+temporary signature. Signed bytes travel to the local VM through a pipe. The
+exported preparations contain unsigned data only.
+
+```sh
+export XONE_PANCAKE_PREP_DIR="$(mktemp -d)"
+(cd dex-router && cargo test --locked -p xone-quote-api --lib -- \
+  evm_preparation::tests::pancake_prepared_signed_vm --ignored --exact --nocapture) &&
+  node frontend/test/pancake-preparation.mjs
+```
+
+The [pool image](../../../integration/tools/acceptance/pancake_prepared_pool.cjs)
+uses the archived Pancake V3 implementation with constructor parameters for
+the controlled pair. The [VM replay](../../../integration/tools/acceptance/pancake_prepared_vm.cjs)
+uses the pinned Router and factory with test ERC-20 ledgers. The approval
+failure case reduces the allowance to one unit below the actual debit.
+For exact output that debit can be smaller than the approved input ceiling.
+The local block, base fee, account funding and no-LM pool state are controlled.
+The run does not send a transaction to BSC or attest real BSC finality.

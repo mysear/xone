@@ -2296,6 +2296,12 @@ Base 双池与 Avalanche 单池、双跳核签请求支持 `persistBinding`。�
 
 [接口与前端联调](integration/artifacts/local/execution-round50.n3XrbW/firstapi258.log)通过 2 项 Rust 测试和 8 份导出样本，拒绝 356 份篡改。独立验收解码 4 份待签名交易，另拒绝 32 份变造。[RPC 回归](integration/artifacts/local/execution-round50.n3XrbW/firstrpc258.log)4 项、[前端单测](integration/artifacts/local/execution-round50.n3XrbW/firstunit258.log)127 项、[V2 浏览器](integration/artifacts/local/execution-round50.n3XrbW/firstharness258/report.json)28 项与[登记回归](integration/artifacts/local/execution-round50.n3XrbW/firstregister258/result.json)通过。BSC Router 与 Factory 代码来自公共节点只读查询并核对摘要，池、资金和调用结果由本地 RPC 构造。WBNB 路由余额异常仅验证 HTTP 映射。未在本轮执行 BSC 合约或广播交易，真实节点全程核对与结算仍待现场验收。
 
+### 真实兑换第五十一轮（2026-12-13）
+
+[Pancake V3 已签交易回放](dex-router/crates/execution-preparation/README.md#signed-pancake-v3-execution-in-a-local-vm)把临时签名经 Router 核验后送入本地 Ganache。固定 Router、Factory 运行码和[归档池代码](integration/tools/acceptance/pancake_prepared_pool.cjs)参与执行。池代码仅按测试交易对替换构造不可变量。准备阶段绑定同一套运行码，[本地打包](integration/tools/acceptance/pancake_prepared_vm.cjs)核对合约读取、模拟返回、交易事件、收付、授权、nonce 和实际网络费。测试使用受控 ERC-20 账本、无 LM 池状态和本地时间，未向外部网络广播。
+
+[虚拟机专项](integration/artifacts/local/execution-round51.w8q3ji/firstvm259.log)双向 ExactIn 各支付 10000、收到 9969，双向 ExactOut 各支付 10032、收到 10000，预算剩余 51，均为原子单位。4 笔授权低于实际扣款一个单位的同交易回放全部回滚，核对写入槽位恢复与 gas 扣费。专项及[常规接口回归](integration/artifacts/local/execution-round51.w8q3ji/firstapi259.log)各通过 8 个导出样本并拒绝 356 个变造样本。[前端](integration/artifacts/local/execution-round51.w8q3ji/firstcheck259.log)127 项通过。BSC 主网状态、链特定费用、真实结算及最终性仍待现场验收。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)
