@@ -268,6 +268,8 @@ LFJ 单池和双跳签名专项还会用临时交易验证 `POST /v1/transaction
 
 同一专项还构造 Coreth 五字段账户叶和两个不同高度的 `finalized` 头，核对执行器代码哈希、付款人原生余额和 nonce、结算头祖先链与日志升级。Rust 库测试 `archived_coreth_accounts_require_the_successor_state_root` 单独验证高度 99,656,725 的归档账户，使用 99,656,733 的结算状态根。该用例只验证账户叶，不采信该归档中的代币存储槽。
 
+单池和双跳专项的 `checkTokenProof` 用例根据本地 VM 执行后的余额构造分区存储树，用归档运行码绑定合约和代理实现，覆盖成功、回滚、篡改和重启。可在 dex-router 目录单独运行 `cargo test --offline --locked -p xone-quote-api --lib archived_coreth_token_proofs_at_99661976`，用 99,661,982 的结算状态根核对 99,661,976 的 6 条 WAVAX、3 条 USDC 和 3 条 USDT 归档余额，含零余额。BTC.b 的存储证明仅在受控双跳用例验证。
+
 ### Base 双池整单执行回放
 
 沿用上节环境变量 `XONE_BASE_PRESTATE`、`XONE_GRID_REPORTS` 和 `RUST_MIN_STACK`。从仓库根目录运行。此步骤编译专用执行合约，并在同一虚拟机中恢复 Base 高度 63,180,533 的两个池，使用 Rust 绑定的原始交易数据执行两腿。

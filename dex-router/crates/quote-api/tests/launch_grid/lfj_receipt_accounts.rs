@@ -13,7 +13,7 @@ const LFJ: &str = "0x2d8c887a9b691f2b185d76cb3f7408163bc6717d";
 const UNI: &str = "0x804226ca4edb38e7ef56d16d16e92dc3223347a0";
 
 pub(super) struct Balances {
-    tokens: Value,
+    pub(super) tokens: Value,
     native: [u128; 2],
     owner: String,
     sell: String,

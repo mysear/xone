@@ -47,6 +47,8 @@ struct ReceiptRequest {
     check_finality: bool,
     #[serde(default)]
     check_state_proof: bool,
+    #[serde(default)]
+    check_token_proof: bool,
 }
 
 pub(crate) async fn receipt(
@@ -85,6 +87,7 @@ pub(crate) async fn receipt(
 
 async fn observe(api: &Api, mut request: ReceiptRequest, deadline: Instant) -> Result<Value> {
     request.check_witness |= request.check_finality;
+    request.check_state_proof |= request.check_token_proof;
     request.check_balances |= request.check_state_proof;
     if !request.persist {
         return query_nodes(api, &request, None).await;
@@ -123,6 +126,7 @@ async fn observe(api: &Api, mut request: ReceiptRequest, deadline: Instant) -> R
         request.check_balances |= old.check_balances;
         request.check_witness |= old.check_witness;
         request.check_state_proof |= old.check_state_proof;
+        request.check_token_proof |= old.check_token_proof;
         request.check_finality |= old.finality.is_some();
         old.revision
     } else if recovered {
@@ -141,6 +145,7 @@ async fn observe(api: &Api, mut request: ReceiptRequest, deadline: Instant) -> R
         journal.lfj_external_record(&request.binding, &result, request.check_balances, revision)?;
     result["journal"] = json!({"revision":saved.revision,"reorganizations":saved.reorganizations,
         "checkFinality":saved.finality.is_some(),"checkStateProof":saved.check_state_proof,
+        "checkTokenProof":saved.check_token_proof,
         "checkBalances":saved.check_balances,"checkWitness":saved.check_witness,"recovered":recovered});
     Ok(result)
 }
@@ -270,6 +275,9 @@ async fn query(
     if request.check_state_proof {
         result["stateProof"] =
             proof::check(api, &proof, &receipt, &bytes, &settlement["balances"]).await?;
+    }
+    if request.check_token_proof {
+        result["tokenProof"] = proof::tokens(api, &proof, &settlement["balances"]).await?;
     }
     proof.recheck(api).await?;
     result["status"] = settlement["status"].clone();

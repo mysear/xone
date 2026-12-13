@@ -76,6 +76,16 @@ enum Scenario {
     WrongPayerLeaf,
     WrongExecutorLeaf,
     EthereumLeaf,
+    WrongTokenLeaf,
+    UsdcHighBit,
+    WrongProxyPointer,
+    WrongImplementationCode,
+    WrongTokenCode,
+    AlteredStorageNode,
+    AlteredStorageValue,
+    DuplicateStorageSlot,
+    MissingStorageSlot,
+    WrongStorageKey,
 }
 
 fn number(v: &Value) -> u64 {

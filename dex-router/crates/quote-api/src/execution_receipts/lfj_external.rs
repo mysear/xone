@@ -26,9 +26,11 @@ pub(crate) struct Record {
     pub reorganizations: u64,
     pub check_balances: bool,
     pub check_witness: bool,
-    // Omit inactive extensions to preserve schema 6 entry hashes.
+    // Omit inactive extensions to preserve schema 6 and 7 entry hashes.
     #[serde(default, skip_serializing_if = "disabled")]
     pub check_state_proof: bool,
+    #[serde(default, skip_serializing_if = "disabled")]
+    pub check_token_proof: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finality: Option<(u64, String)>,
     pub binding: Value,
@@ -46,6 +48,8 @@ struct Inclusion {
     balances_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     state_proof_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    token_proof_hash: Option<String>,
     settlement: Settlement,
 }
 
@@ -68,7 +72,13 @@ pub(super) struct History {
     latest: Record,
     // Retain evidence even when a transaction temporarily disappears.
     blocks: BTreeMap<String, (Settlement, Option<String>)>,
-    anchors: BTreeMap<String, (String, Option<String>)>,
+    anchors: BTreeMap<String, AnchorEvidence>,
+}
+
+struct AnchorEvidence {
+    commitment: String,
+    state: Option<String>,
+    tokens: Option<String>,
 }
 
 impl Inclusion {
@@ -99,6 +109,7 @@ impl Inclusion {
             ))?,
             balances_hash: balances.as_ref().map(hash).transpose()?,
             state_proof_hash: result.get("stateProof").map(hash).transpose()?,
+            token_proof_hash: result.get("tokenProof").map(hash).transpose()?,
             settlement: serde_json::from_value(settlement).map_err(|_| err(CORRUPT))?,
         }))
     }
@@ -114,6 +125,8 @@ impl Inclusion {
             || self.balances_hash.as_deref().is_some_and(|v| !digest(v))
             || self.state_proof_hash.is_some() != record.check_state_proof
             || self.state_proof_hash.as_deref().is_some_and(|v| !digest(v))
+            || self.token_proof_hash.is_some() != record.check_token_proof
+            || self.token_proof_hash.as_deref().is_some_and(|v| !digest(v))
             || decimal(&s.nonce)? == u64::MAX
             || gas < 21_000
             || s.native_fee.0 != &s.effective_gas_price.0 * gas
@@ -159,10 +172,25 @@ impl Inclusion {
 }
 
 impl Record {
+    fn schema(state: bool, tokens: bool, finality: bool) -> u32 {
+        if tokens {
+            8
+        } else if state || finality {
+            7
+        } else {
+            6
+        }
+    }
+
     fn key(&self) -> Result<(String, String)> {
-        let extended = self.finality.is_some() || self.check_state_proof;
-        if self.schema_version != (if extended { 7 } else { 6 })
-            || (extended && self.inclusion.is_none())
+        if self.schema_version
+            != Self::schema(
+                self.check_state_proof,
+                self.check_token_proof,
+                self.finality.is_some(),
+            )
+            || (self.schema_version >= 7 && self.inclusion.is_none())
+            || (self.check_token_proof && !self.check_state_proof)
             || (self.check_state_proof && !self.check_balances)
             || self
                 .finality
@@ -196,6 +224,7 @@ impl Record {
             || (old.check_balances && !self.check_balances)
             || (old.check_witness && !self.check_witness)
             || (old.check_state_proof && !self.check_state_proof)
+            || (old.check_token_proof && !self.check_token_proof)
             || (old.finality.is_some()
                 && (old.finality != self.finality
                     || old.inclusion.as_ref().map(|i| &i.anchor_hash)
@@ -214,9 +243,10 @@ impl Record {
             if history
                 .anchors
                 .get(&info.anchor_hash)
-                .is_some_and(|(h, proof)| {
-                    h != &info.commitment_hash
-                        || (proof.is_some() && proof != &info.state_proof_hash)
+                .is_some_and(|anchor| {
+                    anchor.commitment != info.commitment_hash
+                        || (anchor.state.is_some() && anchor.state != info.state_proof_hash)
+                        || (anchor.tokens.is_some() && anchor.tokens != info.token_proof_hash)
                 })
             {
                 return Err(err(CONFLICT));
@@ -254,7 +284,11 @@ impl Journal {
             );
             history.anchors.insert(
                 info.anchor_hash.clone(),
-                (info.commitment_hash.clone(), info.state_proof_hash.clone()),
+                AnchorEvidence {
+                    commitment: info.commitment_hash.clone(),
+                    state: info.state_proof_hash.clone(),
+                    tokens: info.token_proof_hash.clone(),
+                },
             );
         }
         history.latest = record;
@@ -294,6 +328,7 @@ impl Journal {
             return Err(err("RECEIPT_JOURNAL_UNAVAILABLE"));
         }
         let check_state_proof = result.get("stateProof").is_some();
+        let check_token_proof = result.get("tokenProof").is_some();
         let mut finality = None;
         if let Some(value) = result.get("finality") {
             let n = value["commonNumber"]
@@ -310,12 +345,13 @@ impl Journal {
             finality = Some((n, h.to_owned()));
         }
         let mut record = Record {
-            schema_version: if check_state_proof || finality.is_some() {
-                7
-            } else {
-                6
-            },
+            schema_version: Record::schema(
+                check_state_proof,
+                check_token_proof,
+                finality.is_some(),
+            ),
             check_state_proof,
+            check_token_proof,
             finality,
             revision: 0,
             reorganizations: 0,

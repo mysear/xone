@@ -6,6 +6,9 @@ use alloy_primitives::{B256, U256};
 use alloy_rlp::RlpEncodable;
 use alloy_trie::{proof::verify_proof, Nibbles};
 
+mod token;
+pub(super) use token::tokens;
+
 // Coreth commits a fifth field that is not part of the EIP-1186 response.
 // Reconstruct both canonical boolean encodings and require inclusion, never
 // an exclusion proof for an account with a zero balance.
@@ -18,8 +21,10 @@ struct Account {
     held_x_chain_asset: bool,
 }
 
-fn account(root: B256, owner: &Value, response: &Value) -> Result<Account> {
-    if response["address"] != *owner || response["storageProof"] != json!([]) {
+fn account(root: B256, owner: &Value, response: &Value, slots: usize) -> Result<Account> {
+    if response["address"] != *owner
+        || response["storageProof"].as_array().map(Vec::len) != Some(slots)
+    {
         return Err(err(MISMATCH));
     }
     let path = Nibbles::unpack(keccak256(&receipt_bytes::<20>(owner)?));
@@ -65,8 +70,8 @@ pub(super) async fn check(
     };
     let (payer_proof, executor_proof) =
         tokio::try_join!(read(&receipt["from"]), read(&receipt["to"]))?;
-    let payer = account(root, &receipt["from"], &payer_proof).map_err(|_| bad())?;
-    let executor = account(root, &receipt["to"], &executor_proof).map_err(|_| bad())?;
+    let payer = account(root, &receipt["from"], &payer_proof, 0).map_err(|_| bad())?;
+    let executor = account(root, &receipt["to"], &executor_proof, 0).map_err(|_| bad())?;
     if balances["payerNativeAfter"] != payer.balance.to_string()
         || balances["nonceAfter"] != payer.nonce
         || executor.code_hash != B256::from(keccak256(code))
@@ -115,7 +120,7 @@ fn archived_coreth_accounts_require_the_successor_state_root() {
         // paths. Project only the original account proof, as in the Go test.
         proof["storageProof"] = json!([]);
         let owner = json!(key);
-        let verified = account(root, &owner, &proof);
+        let verified = account(root, &owner, &proof, 0);
         if matches!(
             key.as_str(),
             "0x000000000000000000000000000000000000cafe"
@@ -128,9 +133,9 @@ fn archived_coreth_accounts_require_the_successor_state_root() {
         let code = result(&format!("{key}-code"));
         let bytes = hex::decode(code.as_str().unwrap().strip_prefix("0x").unwrap()).unwrap();
         assert_eq!(verified.unwrap().code_hash, B256::from(keccak256(&bytes)));
-        assert!(account(stale, &owner, &proof).is_err());
+        assert!(account(stale, &owner, &proof, 0).is_err());
         proof["balance"] = json!("0x1");
-        assert!(account(root, &owner, &proof).is_err());
+        assert!(account(root, &owner, &proof, 0).is_err());
         counts[1] += 1;
     }
     assert_eq!(counts, [2, 9]);

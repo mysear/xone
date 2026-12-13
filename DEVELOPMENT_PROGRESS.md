@@ -2126,6 +2126,14 @@ Avalanche LFJ 外部回执新增两项独立检查。`checkStateProof` 开启余
 
 代币余额仍来自受控节点观测，未将历史归档中有矛盾的存储槽作为余额证据。双节点标签覆盖不代表共识证明，顶层 `finalized` 保持为假。未对外广播或进行主网成交验收。
 
+### 真实兑换第二十四轮（2026-12-13）
+
+Avalanche LFJ 单池和双跳外部回执新增 `checkTokenProof`，自动开启账户证明与余额核对。在执行块末笔且位于结算窗口末块时，从同一状态根验证 [Coreth 分区存储证明](dex-router/crates/quote-api/src/evm_receipt/lfj/proof/token.rs)，覆盖 WAVAX、BTC.b、两代 USDC 和 USDT 的执行后余额、合约代码哈希及代理实现。版本 8 日志按结算头核对证明结果摘要，恢复时保留检查要求，兼容版本 6 和 7。
+
+独立复算 99,661,976 至 99,661,982 的 7 个区块头、5 个账户、2 个代理槽及 12 条归档余额，其中 WAVAX 6 条、USDC 和 USDT 各 3 条，含一条零余额缺失证明。BTC.b 仅在受控环境验证存储证明。交易前余额仍由节点提供。
+
+[单池](integration/artifacts/local/execution-round24.nNVw5N/resingle232.log) 6 组与[双跳](integration/artifacts/local/execution-round24.nNVw5N/final232.log) 5 组均覆盖成交、回滚、证据篡改、重启和日志升级。首次单池失败暴露模拟资金直接取最大卖出预算的问题。修正合成 USDC 资金上限并复验两代实现对最高位的不同处理，报价预算和授权保持不变。[旧模板](integration/artifacts/local/execution-round24.nNVw5N/old232.log)和 [Base](integration/artifacts/local/execution-round24.nNVw5N/base232.log) 兼容通过。[统一回归](integration/artifacts/local/execution-round24.nNVw5N/regress232.log)通过 330 项，失败 0 项，默认忽略 36 项，相关专项已单独运行。未对外广播，现场验收后补。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

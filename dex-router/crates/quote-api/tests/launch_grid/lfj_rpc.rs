@@ -6,11 +6,12 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{process::Command, sync::Mutex};
 
-const SLOT: &str = "0x7050c9e0f4ca769c69bd3a8ef740bc37934f8e2c036e5a723fd8ee048ed3f8c3";
+pub(super) const SLOT: &str = "0x7050c9e0f4ca769c69bd3a8ef740bc37934f8e2c036e5a723fd8ee048ed3f8c3";
 const USDC: &str = "0xb97ef9ef8734c71904d8002f8b6bc66dd9c48a6e";
 const USDT: &str = "0x9702230a8ea53601f5cd2dc00fdbc13d4df4a8c7";
-const USDT_SLOT: &str = "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc";
-const USDT_IMPL: &str = "0xba2a995bd4ab9e605454ccef88169352cd5f75a6";
+pub(super) const USDT_SLOT: &str =
+    "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc";
+pub(super) const USDT_IMPL: &str = "0xba2a995bd4ab9e605454ccef88169352cd5f75a6";
 const V3: &str = "0x804226ca4edb38e7ef56d16d16e92dc3223347a0";
 const MIXED_PAIR: &str = "0x2d8c887a9b691f2b185d76cb3f7408163bc6717d";
 const NATIVE: u64 = 1_000_000_000_000_000_000;
@@ -18,7 +19,7 @@ const NATIVE: u64 = 1_000_000_000_000_000_000;
 pub(super) struct Archive {
     pub(super) header: Value,
     pub(super) code: Arc<Value>,
-    implementation: String,
+    pub(super) implementation: String,
 }
 
 pub(super) enum Order<'a> {
@@ -314,6 +315,19 @@ impl Archive {
             };
             let balance = if case == ShortBalance {
                 (required - 1).to_string()
+            } else if matches!(order, Order::Synthetic(..)) && token == USDC {
+                // The exact-out quote can allow uint256::MAX, but FiatTokenV2_2
+                // reserves bit 255. The signed VM funds from this RPC balance,
+                // independently of the quote budget and the exact allowance.
+                let limit = alloy_primitives::U256::MAX >> 1usize;
+                let funded = budget
+                    .as_str()
+                    .unwrap()
+                    .parse::<alloy_primitives::U256>()
+                    .unwrap()
+                    .min(limit);
+                assert!(funded >= alloy_primitives::U256::from(required));
+                funded.to_string()
             } else {
                 budget.as_str().unwrap().to_owned()
             };

@@ -10,6 +10,9 @@ use alloy_trie::{proof::ProofRetainer, HashBuilder, Nibbles};
 use serde_json::{json, Value};
 use std::{fs, path::Path, sync::Arc};
 
+#[path = "lfj_receipt_tokens.rs"]
+mod tokens;
+
 pub(super) struct Evidence {
     accounts: Value,
     prior: Value,
@@ -21,13 +24,13 @@ pub(super) struct Evidence {
 
 impl Evidence {
     pub(super) fn account(&self, obs: &Observation, s: Scenario, args: &Value) -> Value {
-        assert_eq!(args[1], json!([]));
         assert_eq!(
             args[2],
             json!({"blockHash":obs.block["hash"],"requireCanonical":true})
         );
         let mut account = self.accounts[args[0].as_str().unwrap()].clone();
         assert!(account.is_object());
+        tokens::select(&mut account, args, s);
         if s == Scenario::AlteredProof && args[0] == obs.receipt["from"] {
             account["accountProof"][0] = json!("0xc0");
         }
@@ -100,20 +103,28 @@ fn attach(obs: &mut Observation, archive: &Archive, row: &Value, s: Scenario) {
     };
     let mut accounts = json!({});
     let mut leaves = Vec::new();
-    for (owner, nonce, balance, digest, held) in [
+    let contracts = tokens::contracts(archive, &obs.accounts.tokens, s);
+    let base = [
         (
             caller,
             10u64,
             native + u128::from(s == Scenario::WrongPayerLeaf),
             keccak256([]),
             true,
+            empty,
+            json!([]),
         ),
-        (executor, 1, 0, code, false),
-    ] {
+        (executor, 1, 0, code, false, empty, json!([])),
+    ];
+    for (owner, nonce, balance, digest, held, storage, slots) in base.into_iter().chain(
+        contracts
+            .into_iter()
+            .map(|c| (c.owner, 1, 0, c.code, false, c.root, c.proofs)),
+    ) {
         let mut fields = Vec::new();
         nonce.encode(&mut fields);
         balance.encode(&mut fields);
-        empty.as_slice().encode(&mut fields);
+        storage.as_slice().encode(&mut fields);
         digest.as_slice().encode(&mut fields);
         if s != Scenario::EthereumLeaf {
             held.encode(&mut fields);
@@ -121,7 +132,7 @@ fn attach(obs: &mut Observation, archive: &Archive, row: &Value, s: Scenario) {
         let path = Nibbles::unpack(&keccak256(hex::decode(&owner[2..]).unwrap()));
         leaves.push((path, owner, list(fields)));
         accounts[owner] = json!({"address":owner,"nonce":hex_num(nonce),"balance":format!("0x{balance:x}"),
-            "storageHash":format!("{empty:#x}"),"codeHash":format!("{digest:#x}"),"storageProof":[]});
+            "storageHash":format!("{storage:#x}"),"codeHash":format!("{digest:#x}"),"storageProof":slots});
     }
     leaves.sort_by_key(|(key, _, _)| *key);
     let paths: Vec<_> = leaves.iter().map(|(path, _, _)| *path).collect();
@@ -198,6 +209,21 @@ async fn query(
 fn verify(obs: &Observation, value: &Value, later: bool) {
     verify_finality(obs, value, later);
     verify_proof(obs, value);
+    verify_tokens(obs, value);
+}
+
+fn verify_tokens(obs: &Observation, value: &Value) {
+    let proof = &value["tokenProof"];
+    for key in ["anchorHash", "blockHash", "stateRoot"] {
+        assert_eq!(proof[key], value["stateProof"][key], "{key}");
+    }
+    let mut expected = json!({});
+    for (token, owners) in obs.accounts.tokens.as_object().unwrap() {
+        for (owner, point) in owners.as_object().unwrap() {
+            expected[token][owner] = point["after"].clone();
+        }
+    }
+    assert_eq!(proof["tokens"], expected);
 }
 
 fn verify_finality(obs: &Observation, value: &Value, later: bool) {
@@ -239,7 +265,8 @@ async fn independent_checks(api: &Api, obs: &Arc<Observation>, binding: &Value) 
     // Supply invalid evidence for the unused check, then reverse the faults
     // to ensure an explicit false on restart cannot weaken a saved check.
     for (option, unused, required) in [
-        ("checkStateProof", ShortFinality, AlteredProof),
+        ("checkStateProof", AlteredStorageNode, AlteredProof),
+        ("checkTokenProof", ShortFinality, AlteredStorageNode),
         ("checkFinality", AlteredProof, ShortFinality),
     ] {
         let dir = tempfile::tempdir().unwrap();
@@ -248,10 +275,11 @@ async fn independent_checks(api: &Api, obs: &Arc<Observation>, binding: &Value) 
         initial[option] = json!(true);
         let resume = json!({
             "transactionHash":obs.receipt["transactionHash"], "bindingHash":binding["binding_hash"],
-            "persist":true, "checkStateProof":false, "checkBalances":false,
+            "persist":true, "checkTokenProof":false, "checkStateProof":false, "checkBalances":false,
             "checkFinality":false, "checkWitness":false
         });
-        let proof = option == "checkStateProof";
+        let proof = option != "checkFinality";
+        let tokens = option == "checkTokenProof";
         for (request, recovered) in [(initial, false), (resume.clone(), true)] {
             let (status, result) = query(api, obs.clone(), [unused; 2], request, Some(&path)).await;
             assert_eq!(status, 200, "{option} {}", result["error"]);
@@ -259,6 +287,12 @@ async fn independent_checks(api: &Api, obs: &Arc<Observation>, binding: &Value) 
             let journal = &result["journal"];
             assert_eq!(journal["revision"], 1);
             assert_eq!(journal["recovered"], recovered);
+            assert_eq!(journal["checkTokenProof"], tokens);
+            if tokens {
+                verify_tokens(obs, &result);
+            } else {
+                assert!(result.get("tokenProof").is_none());
+            }
             assert_eq!(journal["checkStateProof"], proof);
             assert_eq!(journal["checkBalances"], proof);
             assert_eq!(journal["checkFinality"], !proof);
@@ -310,6 +344,55 @@ pub(super) async fn check(api: &Api, archive: &Archive, cases: &[Case], rows: &[
     }
     let obs = Arc::new(build(Found, sample));
     independent_checks(api, &obs, &case.latest["binding"]).await;
+    // Set the same bit in every USDC word while leaving balanceOf unchanged.
+    // The two archived implementations interpret it differently.
+    let high = Arc::new(build(UsdcHighBit, sample));
+    let mut b = body(&high);
+    b["checkTokenProof"] = json!(true);
+    let (status, result) = query(api, high.clone(), [UsdcHighBit; 2], b, None).await;
+    match archive.implementation.as_str() {
+        "0x30dfe0469803bce76f8f62ac24b18d33d3d6ffe6" => {
+            assert_eq!(status, 200, "{}", result["error"]);
+            verify_proof(&high, &result);
+            verify_tokens(&high, &result);
+        }
+        "0xa3fa3d254bf6af295b5b22cc6730b04144314890" => {
+            assert_eq!(status, 422, "{}", result["error"]);
+            assert_eq!(result["error"], "EVM_NODE_RECEIPT_MISMATCH");
+        }
+        other => panic!("unrecognized USDC implementation {other}"),
+    }
+    for s in [
+        WrongTokenLeaf,
+        WrongProxyPointer,
+        WrongImplementationCode,
+        WrongTokenCode,
+        AlteredStorageNode,
+        AlteredStorageValue,
+        DuplicateStorageSlot,
+        MissingStorageSlot,
+        WrongStorageKey,
+    ] {
+        let obs = Arc::new(build(s, sample));
+        let mut b = body(&obs);
+        b["checkTokenProof"] = json!(true);
+        let (status, result) = query(api, obs, [s; 2], b, None).await;
+        assert_eq!(status, 422, "{s:?} {}", result["error"]);
+        assert_eq!(result["error"], "EVM_NODE_RECEIPT_MISMATCH", "{s:?}");
+    }
+    for (case, row) in cases.iter().zip(rows).skip(1) {
+        for outcome in ["success", "revert"] {
+            let mut branch = mined(archive, case, &row[outcome], Found, None);
+            attach(&mut branch, archive, &row[outcome], Found);
+            let branch = Arc::new(branch);
+            let b = json!({"transactionHash":branch.receipt["transactionHash"],
+                "binding":case.latest["binding"], "checkTokenProof":true});
+            let (status, result) = query(api, branch.clone(), [Found; 2], b, None).await;
+            assert_eq!(status, 200, "{outcome} {}", result["error"]);
+            verify_proof(&branch, &result);
+            verify_tokens(&branch, &result);
+        }
+    }
     if obs.child.is_some() {
         // Query the first execution in a multi-block window. Even a valid
         // account path at its terminal root cannot certify an earlier state.
@@ -362,7 +445,7 @@ pub(super) async fn check(api: &Api, archive: &Archive, cases: &[Case], rows: &[
     }
     let reverted = Arc::new(build(Found, &rows[0]["revert"]));
     let mut b = body(&reverted);
-    b["checkStateProof"] = json!(true);
+    b["checkTokenProof"] = json!(true);
     b["checkFinality"] = json!(true);
     let (status, result) = query(api, reverted.clone(), [Found, LongerFinality], b, None).await;
     assert_eq!(status, 200, "{}", result["error"]);
@@ -378,7 +461,7 @@ pub(super) async fn check(api: &Api, archive: &Archive, cases: &[Case], rows: &[
     assert_eq!(result["journal"]["revision"], 1);
     let resume = json!({"transactionHash":obs.receipt["transactionHash"],"bindingHash":case.latest["binding"]["binding_hash"],"persist":true});
     let mut upgrade = resume.clone();
-    upgrade["checkStateProof"] = json!(true);
+    upgrade["checkTokenProof"] = json!(true);
     upgrade["checkFinality"] = json!(true);
     for (request, modes) in [
         (upgrade, [Found, LongerFinality]),
@@ -389,6 +472,7 @@ pub(super) async fn check(api: &Api, archive: &Archive, cases: &[Case], rows: &[
         assert_eq!(result["status"], "SUCCESS");
         verify(&obs, &result, modes[0] == LongerFinality);
         for key in [
+            "checkTokenProof",
             "checkStateProof",
             "checkFinality",
             "checkBalances",
@@ -403,7 +487,9 @@ pub(super) async fn check(api: &Api, archive: &Archive, cases: &[Case], rows: &[
     assert_eq!(saved.lines().count(), 2);
     assert!(!saved.contains(&obs.raw[obs.raw.len() - 48..]));
     assert!(!saved.contains("accountProof"));
+    assert!(!saved.contains("storageProof"));
     for (branch, modes, expected) in [
+        (obs.clone(), [Found, AlteredStorageNode], 422),
         (obs.clone(), [AlteredProof; 2], 422),
         (obs.clone(), [ShortFinality; 2], 422),
         (obs.clone(), [ForkFinality; 2], 409),
@@ -413,5 +499,5 @@ pub(super) async fn check(api: &Api, archive: &Archive, cases: &[Case], rows: &[
         assert_eq!(status, expected, "{modes:?} {}", result["error"]);
         assert_eq!(fs::read_to_string(&path).unwrap(), saved);
     }
-    println!("LFJ proofs: two Coreth accounts, success and revert, dual finalized ancestry, journal upgrade and restart, wrong leaves, fork, gaps and replacement rejected");
+    println!("LFJ proofs: Coreth accounts and token storage for {} success/revert pairs, dual finalized ancestry, journal upgrade and restart, wrong leaves, proxy, fork, gaps and replacement rejected",cases.len());
 }
