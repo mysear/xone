@@ -1956,13 +1956,14 @@ impl LocalSimulation {
         if transaction.value != Amount::zero() {
             return Err(Failure::new("SIMULATION_TRANSACTION_CONTEXT", "build"));
         }
-        let attributes = self
+        let attributes_calldata = self
             .bundle
             .op_attributes_calldata
             .as_deref()
             .ok_or_else(|| Failure::new("SIMULATION_WORKER_OP_BINDING", "fee_reserve"))?;
-        let attributes = xone_simulation::worker::historical_op_attributes(env, attributes)
-            .map_err(|e| Failure::new(&e.0, "fee_reserve"))?;
+        let attributes =
+            xone_simulation::worker::historical_op_attributes(env, attributes_calldata)
+                .map_err(|e| Failure::new(&e.0, "fee_reserve"))?;
         let max_signed_bytes =
             xone_simulation::op_transaction::max_signed_zero_value_call_bytes(tx, bytes.len())
                 .map_err(|e| Failure::new(&e.0, "fee_reserve"))?;
@@ -2002,16 +2003,20 @@ impl LocalSimulation {
         if Instant::now() >= deadline {
             return Err(Failure::new("SIMULATION_TIMEOUT", "build"));
         }
-        Ok(
-            json!({"bindingHash":binding,"bundleHash":self.bundle_sha256,
+        let mut template = json!({"bindingHash":binding,"bundleHash":self.bundle_sha256,
                 "purpose":"LOCAL_HISTORICAL_OP_SIGNED_SIMULATION","authority":"PROVIDED_LOCAL_STATE",
                 "transaction":transaction,"transactionContext":tx,"rpcTransaction":rpc,
                 "sourceAnchor":self.bundle.fixture.state_anchor,"executionEnvironment":env,
                 "requiredSigners":[transaction.from],"requiresSignature":true,"signed":false,"submitted":false,
                 "ready":false,"blockers":["SIGNED_OP_CHAIN_COST_AND_FUNDING_VALIDATION_REQUIRED"],
                 "maximumExecutionReserveNative":max_execution,"preSignatureFeeReserve":fee_reserve,"completeChainFeeNative":Value::Null,
-                "chainFeeCompleteness":"AWAITING_SIGNED_ENVELOPE","verified":false}),
-        )
+                "chainFeeCompleteness":"AWAITING_SIGNED_ENVELOPE","verified":false});
+        // Publish only the validated L1Block call for the V3 wallet. Keep it
+        // outside rpcTransaction and include it in the final build hash.
+        if v3.is_some() {
+            template["rollupAttributesCalldata"] = attributes_calldata.into();
+        }
+        Ok(template)
     }
 
     fn validate_price_identity(&self, cached: &Selection) -> std::result::Result<(), Failure> {
@@ -4839,6 +4844,7 @@ mod tests {
             .unwrap();
             assert_eq!(status, StatusCode::OK, "{built}");
             let amounts = &built["preSignatureFeeReserve"];
+            assert!(built.get("rollupAttributesCalldata").is_none());
             let ranking = &quote["quality"]["costRanking"];
             assert_eq!(ranking["costAdjustmentApplied"], false);
             assert_eq!(ranking["simulationAttempts"], 0);

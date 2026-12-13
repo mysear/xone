@@ -357,6 +357,15 @@ node integration/tools/acceptance/op_v3.cjs "$out/replay" \
 
 查看 `$out/replay/report.json`。每个方向都由本地 HTTP 报价和构建，临时账户签名后在历史环境执行，验证实际金额、授权、执行费、L1 数据费及运营商费。钱包回执用受控 RPC 分别提供成功和回滚分支，检查单源与双源结果、缺失项和超限拒绝。区块标识、状态根与节点响应来自测试环境，不能用于证明主网部署或最终性。
 
+上述回放覆盖两链、两种交易类型、两个方向及两种报价方式，共 16 例。复用同一账本可另验 OP 从 Regolith 至 Karst 的九个分叉，每个分叉各执行一次传统交易和一次 EIP-1559 交易。
+
+```sh
+node integration/tools/acceptance/op_v3.cjs "$out/forks" \
+  "$CARGO_TARGET_DIR/debug/examples/arbitrum_v3_harness" "$out/source" --fork-matrix
+```
+
+使用原版 op-geth 生成的受控向量时，在权限受限的临时目录生成文件，通过 `node frontend/test/op-v3-geth.mjs < "$vectors"` 独立核验浏览器费用，结束后删除含签名字节的临时输入。
+
 ### 六链标准 V3 报价与签名结算交接
 
 先完成上面的 Base 与 OP 回放，保留同一个 `out` 目录。以下命令在仓库根目录运行。每次复验使用新的输出目录。

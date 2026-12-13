@@ -15,14 +15,18 @@ pub fn load(dir: &Path, tier: Option<u64>) -> (xone_config::ConfigSnapshot, Snap
         assert!(fee_rpc.is_some_and(|url| url.starts_with("http://127.0.0.1:")));
     } else {
         assert!(fee_rpc.is_none());
-        let fork = match (chain, bundle.op_attributes_calldata.is_some()) {
-            ("evm:10" | "evm:8453", true) => "op-isthmus",
-            ("evm:1", false) => "cancun",
-            ("evm:137", false) => "polygon-v3-local",
-            ("evm:43114", false) => "avalanche-v3-local",
+        let env = &bundle.fixture.execution_environment;
+        match (chain, bundle.op_attributes_calldata.as_deref()) {
+            ("evm:10" | "evm:8453", Some(attributes)) => {
+                assert_eq!(chain, format!("evm:{}", env.chain_id));
+                xone_simulation::worker::historical_op_attributes(env, attributes)
+                    .expect("historical OP fork and L1 attributes");
+            }
+            ("evm:1", None) => assert_eq!(env.fork, "cancun"),
+            ("evm:137", None) => assert_eq!(env.fork, "polygon-v3-local"),
+            ("evm:43114", None) => assert_eq!(env.fork, "avalanche-v3-local"),
             _ => panic!("unexpected V3 harness chain"),
-        };
-        assert_eq!(bundle.fixture.execution_environment.fork, fork);
+        }
         assert!(config.config.chains.iter().all(|c| c
             .rpc_urls
             .iter()
@@ -63,7 +67,9 @@ pub async fn listen(dir: &Path) -> TcpListener {
         serde_json::from_slice(&fs::read(dir.join("bundle.json")).unwrap()).unwrap();
     let env = &bundle.fixture.execution_environment;
     let simulator = match env.fork.as_str() {
-        "op-isthmus" => "provided-local-state/op-signed-v1",
+        _ if xone_simulation::worker::historical_op_fork(env).is_ok() => {
+            "provided-local-state/op-signed-v1"
+        }
         "cancun" => V3_SWAP_SIMULATOR_VERSION,
         _ => env.restricted_v3_version().expect("V3 local fork"),
     };

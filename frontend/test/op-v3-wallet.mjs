@@ -43,8 +43,13 @@ export async function checkOpV3Wallet({bundle,chain,quote,build,signedTransactio
     topics:[utils.id('Swap(address,address,int256,int256,uint160,uint128,int24)'),word(t.to),word(recipient)],
     data:'0x'+[...deltas,1n<<96n,1n,0n].map(n=>word(n).slice(2)).join('')};
   const limit=BigInt(build.approvalForMaximumInput.requiredInput),reserve=BigInt(r.maximumTotalFeeNative);
+  const packed=!['op-regolith','op-canyon'].includes(e.fork);
+  const active=['op-isthmus','op-jovian','op-karst'].includes(e.fork);
+  const charges={l1GasPrice:hex(30000000000),l1Fee:hex(opFees.l1DataFeeWei),
+    ...(packed?{l1BlobBaseFee:hex(30000),l1BaseFeeScalar:hex(1234),l1BlobBaseFeeScalar:hex(30000)}:{}),
+    ...(active?{operatorFee:hex(opFees.operatorFeeWei),operatorFeeScalar:hex(20000),operatorFeeConstant:hex(71)}:{})};
   const receipt={...ref,from:t.from,to:t.to,contractAddress:null,type:tx.type,gasUsed:used,
-    cumulativeGasUsed:used,effectiveGasPrice:price,l1Fee:hex(opFees.l1DataFeeWei),operatorFee:hex(opFees.operatorFeeWei)};
+    cumulativeGasUsed:used,effectiveGasPrice:price,...charges};
   // Keep the reviewed transaction intact. Both peers report the expected
   // payer even though a second local account signed the same call.
   const other=new Wallet(utils.id('xone-v3-test-only-wrong-payer'));
@@ -159,6 +164,20 @@ export async function checkOpV3Wallet({bundle,chain,quote,build,signedTransactio
     assert.equal(one.executionFeeWei,opFees.evmFeeWei);
     assert.equal(one.l1FeeWei,opFees.l1DataFeeWei);
     assert.equal(one.operatorFeeWei,opFees.operatorFeeWei);
+    // Lower both the reported charge and balance debit. The two nodes agree
+    // and stay below the reserve but neither can change the signed byte cost.
+    const reduced=BigInt(opFees.payerNetDebitWei)-1n;
+    for(const extra of [
+      {l1Fee:hex(BigInt(opFees.l1DataFeeWei)-1n)},
+      ...(active?[{operatorFee:hex(BigInt(opFees.operatorFeeWei)-1n),operatorFeeConstant:hex(70)}]:[])
+    ]){
+      const forgedCharge=()=>node({reverted,extra,debit:reduced});
+      await assert.rejects(paired(forgedCharge(),forgedCharge()));
+    }
+    for(const extra of [{l1GasPrice:'0x1'},{l1GasUsed:'0x0'},
+      ...(packed?[{l1BlobBaseFeeScalar:hex(30001)}]:[])]){
+      await assert.rejects(paired(node({reverted,extra}),node({reverted,extra})));
+    }
     observations[reverted?'reverted':'success']=two;
   }
   await assert.rejects(paired(node(),node({extra:{l1GasPrice:'0x1'}})));
@@ -174,7 +193,7 @@ export async function checkOpV3Wallet({bundle,chain,quote,build,signedTransactio
   await assert.rejects(single(node({debit:BigInt(opFees.totalChargedWei)-1n})));
   for(const [key,cap,actual] of [['l1Fee',r.maximumL1DataFeeNative,opFees.l1DataFeeWei],
     ['operatorFee',r.maximumOperatorFeeNative,opFees.operatorFeeWei]]){
-    await assert.rejects(single(node({extra:{[key]:undefined}})));
+    if(key==='l1Fee')await assert.rejects(single(node({extra:{l1Fee:undefined}})));
     const over=BigInt(cap)+1n;
     await assert.rejects(single(node({extra:{[key]:hex(over)},debit:BigInt(opFees.totalChargedWei)+over-BigInt(actual)})));
   }

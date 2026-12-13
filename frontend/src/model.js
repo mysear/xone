@@ -357,7 +357,7 @@ const v3Fields=new Set([
 const opV3Fields=new Set([...v3Fields].filter(key=>![
   'simulationEvidenceHash','costs','fees','simulatorVersion','executionBaseFee','executionCoinbase'
 ].includes(key)).concat(['purpose','rpcTransaction','sourceAnchor','executionEnvironment','requiredSigners',
-  'maximumExecutionReserveNative','preSignatureFeeReserve','completeChainFeeNative','chainFeeCompleteness']));
+  'rollupAttributesCalldata','maximumExecutionReserveNative','preSignatureFeeReserve','completeChainFeeNative','chainFeeCompleteness']));
 
 export const isOpV3Chain=key=>key==='evm:10' || key==='evm:8453';
 const portableV3Fields=new Set([...v3Fields,'sourceAnchor','executionEnvironment']);
@@ -562,7 +562,7 @@ async function v3CostsMatch(build,q,bound) {
 async function opV3ReserveMatches(build,q,bound) {
   const {transaction:t,transactionContext:c,sourceAnchor:a,executionEnvironment:e,bindingHash,
     preSignatureFeeReserve:r}=build;
-  const {v3OpFork}=await import('./v3-op-fees.js');
+  const {verifyOpAttributes,v3OpFeeReserve}=await import('./v3-op-fees.js');
   const block=q.snapshotRef.block,tip=c.max_priority_fee_per_gas;
   if (build.purpose!=='LOCAL_HISTORICAL_OP_SIGNED_SIMULATION' ||
       build.chainFeeCompleteness!=='AWAITING_SIGNED_ENVELOPE' || build.completeChainFeeNative!==null ||
@@ -579,7 +579,7 @@ async function opV3ReserveMatches(build,q,bound) {
       !Number.isSafeInteger(a.block_number) || !Number.isSafeInteger(e.block_number) ||
       e.block_number!==a.block_number+1 || e.parent_hash!==a.block_hash || e.block_hash===a.block_hash ||
       !Number.isSafeInteger(e.timestamp) || e.timestamp<a.timestamp || e.timestamp*1000>=build.expiresAtMs ||
-      !e.fork || e.fork!==v3OpFork(c.chain_id,e.timestamp) || !/^0x[0-9a-f]{40}$/.test(e.coinbase) ||
+      !/^0x[0-9a-f]{40}$/.test(e.coinbase) ||
       !isHeight(c.nonce) || !isHeight(c.gas_limit) || !isHeight(e.gas_limit) || c.gas_limit<21000 || c.gas_limit>e.gas_limit ||
       !isAmount(c.gas_price) || !isAmount(e.base_fee) || BigInt(c.gas_price)<BigInt(e.base_fee) ||
       (tip!==undefined && (!isAmount(tip) || BigInt(tip)>BigInt(c.gas_price))) ||
@@ -591,6 +591,8 @@ async function opV3ReserveMatches(build,q,bound) {
   const maxV=tip===undefined?2n*BigInt(c.chain_id)+36n:1n;
   const bytes=(v3ReceiptWire(build,maxV,(1n<<256n)-1n,(1n<<255n)-1n).length-2)/2;
   const execution=BigInt(c.gas_price)*BigInt(c.gas_limit);
+  await verifyOpAttributes(build);
+  const {l1,operator}=v3OpFeeReserve(build,bytes);
   const selected=q.quality?.costRanking?.preSignatureFeeReserves?.selected;
   return sameJson(build.rpcTransaction,rpc) && r.modelVersion==='xone-op-template-fee-reserve/1' &&
     r.scope==='UNSIGNED_OP_CALL_TEMPLATE_WITH_FIXED_FIELDS' && r.bindingHash===bindingHash &&
@@ -598,8 +600,8 @@ async function opV3ReserveMatches(build,q,bound) {
     r.maximumSignedEnvelopeBytes===bytes && r.sourceBalanceCoversUpperBound===true &&
     r.maximumExecutionFeeNative===String(execution) && build.maximumExecutionReserveNative===r.maximumExecutionFeeNative &&
     [r.maximumL1DataFeeNative,r.maximumOperatorFeeNative,r.maximumTotalFeeNative].every(isAmount) &&
-    (['op-isthmus','op-jovian','op-karst'].includes(e.fork) || r.maximumOperatorFeeNative==='0') &&
-    execution+BigInt(r.maximumL1DataFeeNative)+BigInt(r.maximumOperatorFeeNative)===BigInt(r.maximumTotalFeeNative) &&
+    r.maximumL1DataFeeNative===String(l1) && r.maximumOperatorFeeNative===String(operator) &&
+    execution+l1+operator===BigInt(r.maximumTotalFeeNative) &&
     (!selected || (selected.bundleHash===build.bundleHash && sameJson(selected.sourceAnchor,a) &&
       sameJson(selected.preSignatureFeeReserve,r)));
 }
@@ -615,13 +617,13 @@ export function v3OpPayerDebit({executionEnvironment:e,transaction:t},execution,
 
 // The signed fee response must refer to the actual byte sequence sent for
 // verification. The template is still unsigned and is never mutated here.
-export function v3SignedFeesMatch(build,f,wireHash) {
+export async function v3SignedFeesMatch(build,f,wire) {
   const {transactionContext:c,executionEnvironment:e,preSignatureFeeReserve:r}=build;
   if (!fields(f,['evmGasUsed','gasPriceWei','evmFeeWei','l1DataFeeWei','operatorFeeWei','totalChargedWei',
       'payerNetDebitWei','chainFeeCompleteness','maximumFundingNative','rollupAttributesSha256',
       'signedEnvelopeSha256','observedAllowance']) ||
       f.chainFeeCompleteness!=='SIGNED_LOCAL_HISTORICAL_OP_TRANSACTION' ||
-      f.rollupAttributesSha256!==r.rollupAttributesSha256 || f.signedEnvelopeSha256!==wireHash ||
+      f.rollupAttributesSha256!==r.rollupAttributesSha256 ||
       !digestHex(f.signedEnvelopeSha256) || !isHeight(f.evmGasUsed) || f.evmGasUsed<21000 || f.evmGasUsed>c.gas_limit ||
       ![f.gasPriceWei,f.evmFeeWei,f.l1DataFeeWei,f.operatorFeeWei,f.totalChargedWei,
         f.payerNetDebitWei,f.maximumFundingNative,f.observedAllowance].every(isAmount) ||
@@ -629,9 +631,19 @@ export function v3SignedFeesMatch(build,f,wireHash) {
   const gas=BigInt(f.evmGasUsed),base=BigInt(e.base_fee),cap=BigInt(c.gas_price);
   const offered=c.max_priority_fee_per_gas===undefined?cap:base+BigInt(c.max_priority_fee_per_gas);
   const price=offered<cap?offered:cap;
-  const data=BigInt(f.l1DataFeeWei),operator=BigInt(f.operatorFeeWei);
+  const {verifyOpAttributes,v3OpFeeAmounts}=await import('./v3-op-fees.js');
+  let charges;
+  try{
+    await verifyOpAttributes(build);
+    charges=v3OpFeeAmounts(build,wire,gas);
+  }catch{
+    return false;
+  }
+  const {l1:data,operator}=charges;
   const gross=gas*price+data+operator;
-  return f.gasPriceWei===String(price) && f.evmFeeWei===String(gas*price) &&
+  return f.signedEnvelopeSha256===await v3SignedWireDigest(wire) &&
+    f.l1DataFeeWei===String(data) && f.operatorFeeWei===String(operator) &&
+    f.gasPriceWei===String(price) && f.evmFeeWei===String(gas*price) &&
     data<=BigInt(r.maximumL1DataFeeNative) && operator<=BigInt(r.maximumOperatorFeeNative) &&
     f.maximumFundingNative===String(BigInt(r.maximumExecutionFeeNative)+data+BigInt(r.maximumOperatorFeeNative)) &&
     f.totalChargedWei===String(gross) && gross<=BigInt(f.maximumFundingNative) &&

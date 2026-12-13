@@ -2747,6 +2747,12 @@ Pancake V3 准备单、Base Slipstream 单池与双池拆单、Avalanche LFJ 单
 
 独立复核通过。另核对 14 份归档的输入摘要和 4 项网格对照测试。通用计划测试有 7 项因缺少整套 EVM 与 Bank 资料跳过。回放使用本地账本和受控账户，未验证主网实际成交、共识与最终性。
 
+### 真实兑换第一百一十六轮（2026-12-14）
+
+Base 和 OP 历史标准 V3 模板绑定原始 L1 属性。浏览器从属性、签名字节和执行用量复算费用、付款人返还和资金上限，拒绝属性被替换或两份回执同时伪造费用。旧模板缺少原始属性，需重新构建。DirectV2 与 V3 共用 FastLZ 和 Fjord 费用计算。
+
+修复回放工具固定 Isthmus 及缺失属性导致模板校验抛错的问题。[OP 九分叉](integration/artifacts/local/execution-round116.s9NiSJ/g116matrix/replay/report.json) 18 组、[两链 Isthmus](integration/artifacts/local/execution-round116.s9NiSJ/g116retry/replay/report.json) 16 组和[六链交接](integration/artifacts/local/execution-round116.s9NiSJ/g116handoff/handoff.json) 24 个组合、32 次执行通过。原版 op-geth 对照覆盖传统交易 100 组、动态费用 120 组和不支持的访问列表 100 组。前端 210 项通过。Rust 各批次合计通过 124 项次，含单独启用原版向量的复跑，另有 19 项依赖其他归档的用例未执行。均为受控回放，未进行公网广播或现场验收。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

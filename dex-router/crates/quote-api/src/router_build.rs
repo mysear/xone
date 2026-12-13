@@ -112,12 +112,32 @@ pub(super) fn attach_local_v3(
     Ok(())
 }
 
+fn check_v3_attributes(build: &Value, bound: &v3_swap::BoundSwap) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let mismatch = || err("OP_FEE_RESERVE_BINDING_MISMATCH");
+    let env: xone_simulation::evm_fixture::ExecutionEnvironment =
+        serde_json::from_value(build["executionEnvironment"].clone()).map_err(|_| mismatch())?;
+    let calldata = build["rollupAttributesCalldata"]
+        .as_str()
+        .ok_or_else(mismatch)?;
+    let bytes = xone_simulation::worker::historical_op_attributes(&env, calldata)
+        .map_err(|_| mismatch())?;
+    if bound.transaction.chain_key != format!("evm:{}", env.chain_id)
+        || build["preSignatureFeeReserve"]["rollupAttributesSha256"]
+            != hex::encode(Sha256::digest(&bytes))
+    {
+        return Err(mismatch());
+    }
+    Ok(())
+}
+
 pub(super) fn attach_op_v3(
     build: &mut Value,
     quote: &Value,
     bound: &v3_swap::BoundSwap,
 ) -> Result<()> {
     check_v3_quote(quote, bound)?;
+    check_v3_attributes(build, bound)?;
     if !matches!(bound.transaction.chain_key.as_str(), "evm:10" | "evm:8453")
         || build["bindingHash"] != bound.binding_hash
         || build["transaction"] != json!(bound.transaction)
@@ -141,6 +161,7 @@ pub(super) fn signed_op_v3_fees(
     bound: &v3_swap::BoundSwap,
     transaction_hash: &Value,
 ) -> Result<Value> {
+    check_v3_attributes(build, bound)?;
     let reserve = &build["preSignatureFeeReserve"];
     let costs = &replay["costs"];
     let source = &costs["sourceEvidence"];
@@ -519,16 +540,26 @@ mod tests {
 
     #[test]
     fn op_v3_requires_funding_and_a_matching_signed_replay_within_reserve() {
+        use sha2::{Digest, Sha256};
+        let mut attributes = [0u8; 176];
+        attributes[..4].copy_from_slice(&[0x09, 0x89, 0x99, 0xbe]);
+        attributes[7] = 1;
+        let digest = hex::encode(Sha256::digest(attributes));
         for chain in ["evm:10", "evm:8453"] {
             for exact_out in [false, true] {
                 let (bound, quote) = v3_case(exact_out, chain);
                 let mut build = json!({
                     "transaction":bound.transaction,"bindingHash":bound.binding_hash,
+                    "executionEnvironment":{"chain_id":chain[4..].parse::<u64>().unwrap(),
+                        "fork":"op-isthmus","timestamp":1750000000,"block_number":123,
+                        "block_hash":"block","parent_hash":"parent","gas_limit":30000000,
+                        "base_fee":"1","coinbase":"beneficiary","prevrandao":"random"},
+                    "rollupAttributesCalldata":format!("0x{}",hex::encode(attributes)),
                     "chainFeeCompleteness":"AWAITING_SIGNED_ENVELOPE",
                     "preSignatureFeeReserve":{"sourceBalanceCoversUpperBound":false,
                         "maximumExecutionFeeNative":"50","maximumL1DataFeeNative":"20",
                         "maximumOperatorFeeNative":"3","maximumTotalFeeNative":"73",
-                        "rollupAttributesSha256":"attributes"}
+                        "rollupAttributesSha256":digest}
                 });
                 assert!(attach_op_v3(&mut build, &quote, &bound).is_err());
                 build["preSignatureFeeReserve"]["sourceBalanceCoversUpperBound"] = true.into();
@@ -544,11 +575,24 @@ mod tests {
                 replay["fees"] = json!({"evmFeeWei":"48","l1DataFeeWei":"19","operatorFeeWei":"2"});
                 replay["costs"] = json!({"maximumFundingNative":"72",
                     "callerApproval":{"observedAllowance":bound.input_limit},
-                    "sourceEvidence":{"transactionHash":signed,"rollupAttributesSha256":"attributes",
+                    "sourceEvidence":{"transactionHash":signed,"rollupAttributesSha256":digest,
                         "signedEnvelopeSha256":"envelope"}});
                 let fees = signed_op_v3_fees(&build, &replay, &bound, &signed).unwrap();
                 assert_eq!(fees["maximumFundingNative"], "72");
                 assert_eq!(fees["signedEnvelopeSha256"], "envelope");
+                let mut altered = attributes;
+                altered[7] = 2;
+                for calldata in [
+                    Value::Null,
+                    json!(format!("0x{}", hex::encode(altered))),
+                    json!(format!("0x{}", hex::encode_upper(attributes))),
+                    json!(format!("0x{}", hex::encode(&attributes[..164]))),
+                ] {
+                    let mut changed = build.clone();
+                    changed["rollupAttributesCalldata"] = calldata;
+                    assert!(attach_op_v3(&mut changed, &quote, &bound).is_err());
+                    assert!(signed_op_v3_fees(&changed, &replay, &bound, &signed).is_err());
+                }
                 for (path, replacement) in [
                     ("/transaction/data", "0xffff"),
                     ("/costs/sourceEvidence/transactionHash", "different"),

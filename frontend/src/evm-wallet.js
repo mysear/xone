@@ -638,13 +638,15 @@ function checkV3Transaction(template,tx,hash){
     verify((tx.chainId==null || rpcInteger(tx.chainId)===chain) && tx.maxPriorityFeePerGas==null &&
       tx.maxFeePerGas==null && tx.accessList==null && (v===chain*2n+35n || v===chain*2n+36n));
   }
-  verify([tx.r,tx.s].every(x=>typeof x==='string' && /^0x[0-9a-f]{1,64}$/.test(x) && BigInt(x)>0n) &&
-    v3WireHash(v3ReceiptWire(template,v,tx.r,tx.s))===tx.hash);
+  verify([tx.r,tx.s].every(x=>typeof x==='string' && /^0x[0-9a-f]{1,64}$/.test(x) && BigInt(x)>0n));
+  const wire=v3ReceiptWire(template,v,tx.r,tx.s);
+  verify(v3WireHash(wire)===tx.hash);
   verifyTransactionSigner(template,v,BigInt(tx.r),BigInt(tx.s));
+  return wire;
 }
 
 function v3ReceiptFee(template,tx,receipt,block){
-  checkV3Transaction(template,tx,receipt.transactionHash);
+  const wire=checkV3Transaction(template,tx,receipt.transactionHash);
   const c=template.transactionContext,price=BigInt(c.gas_price);
   const base=rpcInteger(block.baseFeePerGas,256),used=rpcInteger(receipt.gasUsed);
   verify(receipt.type===tx.type && price>=base && used>=21000n && used<=BigInt(c.gas_limit) &&
@@ -655,7 +657,7 @@ function v3ReceiptFee(template,tx,receipt,block){
     if(base+tip<price) effective=base+tip;
   }
   verify(rpcInteger(tx.gasPrice,256)===effective && rpcInteger(receipt.effectiveGasPrice,256)===effective);
-  return effective*used;
+  return {execution:effective*used,wire};
 }
 
 const eventTopic=text=>keccak256('0x'+Array.from(text,c=>c.charCodeAt(0).toString(16)).join(''));
@@ -992,11 +994,11 @@ async function inspectV3Receipt(provider,template,quote,chain,hash,check,observe
   verify(validHash(hash) && await v3BuildMatches(template,quote,template.transaction.from,chain));
   const op=isOpV3Chain(quote.chainKey)?await import('./v3-op-fees.js'):null;
   const proof=template.sourceAnchor??template.costs?.arbitrumFeeEstimate?.anchor;
-  return inspectEvmReceipt(provider,template,quote,hash,check,observe,proof,({tx,receipt,mined,rows,index,before,after})=>{
-    const execution=v3ReceiptFee(template,tx,receipt,mined);
+  return inspectEvmReceipt(provider,template,quote,hash,check,observe,proof,async ({tx,receipt,mined,rows,index,before,after})=>{
+    const {execution,wire}=v3ReceiptFee(template,tx,receipt,mined);
     const success=receipt.status==='0x1',binding=quote.executionBinding;
     checkEvmBlockReceipts(mined,rows,receipt,index);
-    const charges=op?op.v3OpReceiptFees(template,mined,receipt,rows[index],execution):{feeWei:String(execution)};
+    const charges=op?await op.v3OpReceiptFees(template,mined,receipt,rows[index],execution,wire):{feeWei:String(execution)};
     if(['evm:1','evm:137','evm:43114'].includes(quote.chainKey)){
       verify(typeof mined.miner==='string' && /^0x[0-9a-f]{40}$/.test(mined.miner));
       if(mined.miner===binding.caller){

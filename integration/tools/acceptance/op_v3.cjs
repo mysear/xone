@@ -15,9 +15,11 @@ const {keccak256,sha256,toUtf8Bytes}=ethers.utils;
 const read=file=>JSON.parse(fs.readFileSync(file));
 const save=(dir,name,data)=>fs.writeFileSync(path.join(dir,name),JSON.stringify(data)+'\n',{flag:'wx'});
 const word=n=>'0x'+BigInt(n).toString(16).padStart(64,'0');
-const timestamp=1750000000;
+const forks={regolith:1690000000,canyon:1706000000,ecotone:1711000000,fjord:1721000000,
+  granite:1727000000,holocene:1740000000,isthmus:1750000000,jovian:1765000000,karst:1784000000};
 
-function prepare(dir,source,id,transactionType){
+function prepare(dir,source,id,transactionType,fork){
+  const timestamp=forks[fork];
   const bundle=read(path.join(source,'bundle.json'));
   const pools=read(path.join(source,'pools.json'));
   const {accounts,state_anchor:h,execution_environment:e}=bundle.fixture;
@@ -39,23 +41,34 @@ function prepare(dir,source,id,transactionType){
   const scalars=fixed(1234,4)+fixed(30000,4);
   const operator=fixed(20000,4)+fixed(71,8);
   const base=fixed(30000000000,32),blob=fixed(30000,32);
-  bundle.op_attributes_calldata='0x098999be'+scalars+fixed(0,8)+fixed(timestamp,8)+fixed(100,8)+
-    base+blob+fixed(3,32)+fixed(4,32)+operator;
   const storage=(slot,value)=>({slot:word(slot),value:word('0x'+value)});
+  const l1=[storage(1,base)];
+  if(fork==='regolith'||fork==='canyon'){
+    const overhead=fixed(188,32),scalar=fixed(684000,32);
+    bundle.op_attributes_calldata='0x015d8eb9'+fixed(100,32)+fixed(timestamp,32)+base+
+      fixed(3,32)+fixed(0,32)+fixed(4,32)+overhead+scalar;
+    l1.push(storage(5,overhead),storage(6,scalar));
+  }else{
+    const jovian=fork==='jovian'||fork==='karst',active=jovian||fork==='isthmus';
+    const selector=jovian?'3db6be2b':active?'098999be':'440a5e20';
+    bundle.op_attributes_calldata='0x'+selector+scalars+fixed(0,8)+fixed(timestamp,8)+fixed(100,8)+
+      base+blob+fixed(3,32)+fixed(4,32)+(active?operator:'')+(jovian?fixed(400,2):'');
+    l1.push(storage(3,scalars+fixed(0,8)),storage(7,blob));
+    if(active)l1.push(storage(8,operator));
+  }
   const vault=suffix=>'0x42000000000000000000000000000000000000'+suffix;
   const coinbase=vault('11');
   const sequencer=accounts.find(a=>a.address===e.coinbase);
   Object.assign(sequencer,{address:coinbase,exists:true,balance:'111'});
   for(const suffix of ['15','19','1a','1b']){
-    accounts.push({address:vault(suffix),exists:true,nonce:0,balance:'111',code:'0x',storage:suffix==='15'?
-      [storage(1,base),storage(3,scalars+fixed(0,8)),storage(7,blob),storage(8,operator)]:[]});
+    accounts.push({address:vault(suffix),exists:true,nonce:0,balance:'111',code:'0x',storage:suffix==='15'?l1:[]});
   }
   // These commitments identify controlled fixtures only, never public roots.
   const marker=name=>keccak256(toUtf8Bytes('xone-controlled-op-v3/'+chain+'/'+name));
   Object.assign(h,{chain_key:chain,timestamp,block_number:1000,base_fee_per_gas:'20000000',
     genesis_hash:marker('genesis'),state_root:marker(JSON.stringify(accounts)),
     parent_hash:marker('parent'),block_hash:marker('source')});
-  Object.assign(e,{chain_id:id,fork:'op-isthmus',timestamp:timestamp+2,coinbase,
+  Object.assign(e,{chain_id:id,fork:'op-'+fork,timestamp:timestamp+2,coinbase,
     block_number:1001,block_hash:marker('execution/'+transactionType),parent_hash:h.block_hash});
   bundle.transaction_context.chain_id=id;
   if(transactionType==='0x2'){
@@ -75,9 +88,10 @@ function prepare(dir,source,id,transactionType){
   return {bundle,pool:pools.find(p=>p.fee_numerator===3000)};
 }
 
-async function run(dir,binary,source,id,transactionType){
+async function run(dir,binary,source,id,transactionType,matrixFork){
   fs.mkdirSync(dir);
-  const {bundle,pool}=prepare(dir,source,id,transactionType);
+  const fork=matrixFork??'isthmus';
+  const {bundle,pool}=prepare(dir,source,id,transactionType,fork);
   const {parseQuoteResponse,v3BuildMatches,v3SignedWireDigest,v3SignedFeesMatch}=
     await import('../../../frontend/src/model.js');
   const {checkOpV3Wallet}=await import('../../../frontend/test/op-v3-wallet.mjs');
@@ -113,6 +127,7 @@ async function run(dir,binary,source,id,transactionType){
     assert.equal(caller,bundle.fixture.accounts[0].address);
     assert.equal(recipient,bundle.fixture.accounts[1].address);
     for(const reverse of [false,true]) for(const mode of ['EXACT_IN','EXACT_OUT']){
+      if(matrixFork && (reverse || mode!=='EXACT_IN'))continue;
       const [sellToken,buyToken]=reverse?[pool.token1,pool.token0]:[pool.token0,pool.token1];
       const quote=await http('/v1/quotes',{chainKey:pool.chain_key,mode,caller,recipient,
         sellToken,buyToken,verification:'FAST',slippageBps:50,
@@ -120,7 +135,30 @@ async function run(dir,binary,source,id,transactionType){
       assert.deepEqual(quote.executionBinding.touchedPoolIds,[pool.pool_id]);
       const endpoint='/v1/quotes/'+quote.quoteId+'/build';
       const build=await http(endpoint,{checkV3LocalSimulation:true});
+      assert.equal(build.executionEnvironment.fork,'op-'+fork);
+      assert.equal(build.rollupAttributesCalldata,bundle.op_attributes_calldata);
+      const attributes=build.rollupAttributesCalldata;
+      assert.equal(build.preSignatureFeeReserve.rollupAttributesSha256,sha256(attributes).slice(2));
       assert(await v3BuildMatches(build,quote,caller,chain));
+      // Even when a modified template is rehashed, the reserve and its
+      // attributes must agree. Recompute the outer digest independently.
+      const {hash}=await import('../../../frontend/test/build-fixture.js');
+      assert.equal(hash(Object.fromEntries(Object.entries(build).filter(([key])=>key!=='buildHash'))),build.buildHash);
+      for(const alter of [
+        b=>{delete b.rollupAttributesCalldata;},
+        b=>{b.rollupAttributesCalldata=attributes.slice(0,-2)+'ff';},
+        ...['maximumL1DataFeeNative','maximumOperatorFeeNative'].map(key=>b=>{
+          const r=b.preSignatureFeeReserve;
+          r[key]=String(BigInt(r[key])+1n);
+          r.maximumTotalFeeNative=String(BigInt(r.maximumTotalFeeNative)+1n);
+        })
+      ]){
+        const changed=structuredClone(build);
+        delete changed.buildHash;
+        alter(changed);
+        changed.buildHash=hash(changed);
+        assert(!await v3BuildMatches(changed,quote,caller,chain));
+      }
       assert.equal(build.rpcTransaction.type,transactionType);
       const signedTransaction=await g.request({method:'eth_signTransaction',params:[build.rpcTransaction]});
       const transactionHash=keccak256(signedTransaction);
@@ -130,7 +168,8 @@ async function run(dir,binary,source,id,transactionType){
       assert.deepEqual(identity,{quoteId:quote.quoteId,buildHash:build.buildHash,transactionHash,caller,
         signatureVerified:true,submitted:false,ready:false,productionReady:false});
       const digest=await v3SignedWireDigest(signedTransaction);
-      assert(v3SignedFeesMatch(build,opFees,digest));
+      assert.equal(opFees.signedEnvelopeSha256,digest);
+      assert(await v3SignedFeesMatch(build,opFees,signedTransaction));
       const cap=BigInt(bundle.transaction_context.gas_price);
       const effective=transactionType==='0x2'?BigInt(bundle.fixture.execution_environment.base_fee)
         +BigInt(bundle.transaction_context.max_priority_fee_per_gas):cap;
@@ -139,9 +178,22 @@ async function run(dir,binary,source,id,transactionType){
       assert.equal(BigInt(opFees.evmFeeWei),effective*BigInt(opFees.evmGasUsed));
       assert.equal(BigInt(build.preSignatureFeeReserve.maximumExecutionFeeNative),
         cap*BigInt(bundle.transaction_context.gas_limit));
-      assert(!v3SignedFeesMatch(build,{...opFees,operatorFeeWei:'0'},digest));
-      assert.equal(BigInt(opFees.operatorFeeWei),BigInt(opFees.evmGasUsed)*20000n/1000000n+71n);
+      const product=BigInt(opFees.evmGasUsed)*20000n;
+      const operator=fork==='isthmus'?product/1000000n+71n:
+        fork==='jovian'||fork==='karst'?product*100n+71n:0n;
+      assert.equal(BigInt(opFees.operatorFeeWei),operator);
       assert(BigInt(opFees.l1DataFeeWei)>0n);
+      // Coordinated undercharges preserve every previous arithmetic and
+      // funding check. They must fail the wire-specific cost calculation.
+      for(const field of ['l1DataFeeWei','operatorFeeWei']){
+        if(opFees[field]==='0')continue;
+        const forged={...opFees};
+        for(const key of [field,'totalChargedWei','payerNetDebitWei',
+          ...(field==='l1DataFeeWei'?['maximumFundingNative']:[])]){
+          forged[key]=String(BigInt(forged[key])-1n);
+        }
+        assert(!await v3SignedFeesMatch(build,forged,signedTransaction));
+      }
       const wrong=await http(endpoint,{checkV3LocalSimulation:true,
         checkV3Signed:{...checkV3Signed,transactionHash:word(1)}},422);
       assert.equal(wrong.error,'V3_SIGNED_MISMATCH');
@@ -151,7 +203,7 @@ async function run(dir,binary,source,id,transactionType){
         bindingHash:build.bindingHash,feeWei:success.feeWei,unusedInput:success.unusedInput,
         reserve:build.preSignatureFeeReserve,opFees,quote,build,verified,success,reverted});
     }
-    assert.equal(rows.length,4);
+    assert.equal(rows.length,matrixFork?1:4);
     return rows;
   }finally{
     if(child.exitCode===null && child.signalCode===null && child.pid){
@@ -164,10 +216,24 @@ async function run(dir,binary,source,id,transactionType){
 }
 
 async function main(){
-  assert.equal(process.argv.length,5);
-  const [out,binary,source]=process.argv.slice(2).map(p=>path.resolve(p));
+  const matrix=process.argv[5]==='--fork-matrix';
+  assert.equal(process.argv.length,matrix?6:5);
+  const [out,binary,source]=process.argv.slice(2,5).map(p=>path.resolve(p));
   fs.mkdirSync(out);
   const rows=[];
+  if(matrix){
+    for(const fork of Object.keys(forks)) for(const type of ['0x0','0x2']){
+      console.log('Checking OP V3',fork,type);
+      rows.push(...await run(path.join(out,fork+'-'+type),binary,source,10,type,fork));
+    }
+    assert.equal(new Set(rows.map(r=>r.build.executionEnvironment.fork+'/'+r.transactionType)).size,18);
+    const {encodeTransactionTemplate}=await import('../../../frontend/src/model.js');
+    fs.writeFileSync(path.join(out,'report.json'),encodeTransactionTemplate({
+      scope:'CONTROLLED_OP_V3_FORK_MATRIX_AND_SYNTHETIC_RPC_OBSERVATIONS',
+      publicTransactionsSubmitted:false,rows})+'\n',{flag:'wx'});
+    console.log('Verified',rows.length,'OP V3 fork and transaction-type combinations.');
+    return;
+  }
   for(const id of [10,8453]) for(const type of ['0x0','0x2']){
     const dir=path.join(out,type==='0x0'?String(id):id+'-type2');
     rows.push(...await run(dir,binary,source,id,type));
