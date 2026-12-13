@@ -9,6 +9,7 @@ const path = require('node:path');
 const {createHash} = require('node:crypto');
 const {execFileSync} = require('node:child_process');
 const {archiveSha256, candidate, compile, prestate} = require('./grid_v2.cjs');
+const {prepareSwap} = require('./direct_v2_rpc.cjs');
 const root = path.resolve(__dirname, '../../..');
 const runtime = require('node:module').createRequire(path.join(root, 'integration/.runtime/stable-reference/package.json'));
 const {ethers} = runtime('ethers');
@@ -42,7 +43,7 @@ contract DirectLedger {
     }
 }`;
 
-async function execute(contracts, d, p, reference, row, binding) {
+async function execute(contracts, d, p, reference, row, binding, prepare) {
   const {transaction: tx, recipient, deadline, index} = binding;
   const {caller: from, sellToken: sell, buyToken: buy} = row.request;
   const {pool_id: pool} = p;
@@ -86,12 +87,18 @@ async function execute(contracts, d, p, reference, row, binding) {
     const result = await rpc('eth_call', {to, data: abi.encodeFunctionData(name, args)}, 'latest');
     return abi.decodeFunctionResult(name, result);
   }
-  async function send(to, data, success = true) {
-    const hash = await rpc('eth_sendTransaction', {from, to, data, gas: '0x1e8480'});
+  async function send(to, data, success = true, prepared) {
+    const hash = await rpc('eth_sendTransaction', prepared ?? {from, to, data, gas: '0x1e8480'});
     const receipt = await rpc('eth_getTransactionReceipt', hash);
     assert.equal(receipt.transactionHash, hash);
     assert.equal(receipt.status, success ? '0x1' : '0x0', 'unexpected status for ' + data.slice(0, 10));
     assert(BigInt(receipt.gasUsed) < 2000000n);
+    if (prepared) {
+      const mined = await rpc('eth_getTransactionByHash', hash);
+      assert.equal(mined.input, data);
+      for (const key of ['type', 'chainId', 'nonce', 'from', 'to', 'gas', 'maxFeePerGas',
+        'maxPriorityFeePerGas', 'value', 'accessList']) assert.deepEqual(mined[key], prepared[key], key);
+    }
     return receipt;
   }
   const write = (to, name, ...args) => send(to, token.encodeFunctionData(name, args));
@@ -106,12 +113,12 @@ async function execute(contracts, d, p, reference, row, binding) {
       heldIn: await balance(sell, executor), heldOut: await balance(buy, executor)};
   };
   const attempts = [];
-  async function settle(name, data, success) {
+  async function settle(name, data, success, prepared) {
     const before = await state();
     const nonce = async () => BigInt(await rpc('eth_getTransactionCount', from, 'latest'));
     const native = async () => BigInt(await rpc('eth_getBalance', from, 'latest'));
     const start = await native(), sequence = await nonce();
-    const r = await send(executor, data, success);
+    const r = await send(executor, data, success, prepared);
     const after = await state();
     const fee = BigInt(r.gasUsed) * BigInt(r.effectiveGasPrice);
     assert.equal(start - await native(), fee);
@@ -140,6 +147,8 @@ async function execute(contracts, d, p, reference, row, binding) {
     if (p.stable) {
       await restore(meta.implementation, meta.implementation_code_sha256);
       await restore(meta.factory, meta.factory_code_sha256);
+    } else if (prepare) {
+      await restore(meta.factory, meta.swap.factory_code_sha256);
     }
     await rpc('evm_setAccountBalance', from, '0x56bc75e2d63100000');
     await rpc('evm_setAccountCode', executor, '0x' + contracts.DirectV2Swap.evm.deployedBytecode.object);
@@ -155,13 +164,18 @@ async function execute(contracts, d, p, reference, row, binding) {
     // that the unspent budget stays with the payer, without a refund leg.
     await write(sell, 'seed', from, budget);
     assert.equal(await balance(sell, from), budget);
+    const preflight = approved => prepareSwap({...prepare, rpc, p, binding, reference, approved, dx,
+      tokenHash: digest('0x' + contracts.DirectLedger.evm.deployedBytecode.object)});
+    const unapproved = prepare ? await preflight(false) : undefined;
     await settle('NO_ALLOWANCE', tx.data, false);
     await write(sell, 'approve', executor, budget);
     assert.equal(await amount(sell, 'allowance', from, executor), budget);
     await settle('EXPIRED', encode(dx, dy, 0), false);
     await settle('POOL_BOUNDARY', exactIn ? encode(dx, dy + 1n, deadline) : encode(dx - 1n, dy, deadline), false);
-    await settle('BOUND_SWAP', tx.data, true);
+    const ready = prepare ? await preflight(true) : undefined;
+    await settle('BOUND_SWAP', tx.data, true, ready?.transaction);
     return {index, kind: row.request.kind, zero_for_one: zero, plan_hash: binding.plan_hash,
+      preflight: prepare ? {unapproved, ...ready} : undefined,
       binding_hash: binding.binding_hash, calldata_sha256: digest(tx.data), amount_in: dx, amount_out: dy,
       input_budget: budget, unused_input_budget: unused, remaining_allowance: attempts.at(-1).after.allowance, attempts};
   } finally {
@@ -169,7 +183,7 @@ async function execute(contracts, d, p, reference, row, binding) {
   }
 }
 
-async function main([example, input, directory, output]) {
+async function main([example, input, directory, output, binary]) {
   const source = fs.readFileSync(path.join(root, 'dex-router/evm/DirectV2Swap.sol'), 'utf8');
   const contracts = compile(source + ledger);
   const executorHash = digest('0x' + contracts.DirectV2Swap.evm.deployedBytecode.object);
@@ -183,6 +197,15 @@ async function main([example, input, directory, output]) {
     const report = JSON.parse(reportBytes);
     assert.equal(report.id, id);
     const d = await prestate(id, report);
+    // Construct the permission from the archived parser and proven runtime,
+    // independently of the selected quote, derived pool and Rust binding.
+    const archived = report.parser_baseline.body.pools;
+    assert.equal(archived.length, 1);
+    const poolId = archived[0].pool_id;
+    const account = d.deployments.find(a => a.address.toLowerCase() === poolId);
+    assert(account && account.code !== '0x');
+    const prepare = binary ? {binary, input, executor, executorHash,
+      poolCodes: {[poolId]: digest(account.code)}} : null;
     const derived = grid.derived_snapshots.filter(item => item.archive_id === id);
     assert.equal(derived.length, 1);
     const {snapshot, original_snapshot_ref, pair_evidence, balance_evidence} = derived[0];
@@ -191,6 +214,7 @@ async function main([example, input, directory, output]) {
     assert.equal((pair_evidence ?? balance_evidence).report_sha256, sha(reportBytes));
     assert.equal(snapshot.pools.length, 1);
     const p = snapshot.pools[0];
+    assert.equal(p.pool_id, poolId);
     assert.equal(p.chain_key, 'evm:' + d.chain_id);
     assert.equal(p.protocol, report.profile);
     assert.equal(p.token_behavior, 'standard');
@@ -199,7 +223,7 @@ async function main([example, input, directory, output]) {
       const row = grid.rows[binding.index];
       if (row.archive_id !== id) continue;
       assert.equal(row.derived_snapshot, true);
-      rows.push(await execute(contracts, d, p, snapshot.reference, row, binding));
+      rows.push(await execute(contracts, d, p, snapshot.reference, row, binding, prepare));
     }
     assert.equal(rows.length, 4, id);
     assert.equal(new Set(rows.map(r => r.kind + '/' + r.zero_for_one)).size, 4, id);
@@ -207,6 +231,8 @@ async function main([example, input, directory, output]) {
       block_hash: d.expected_block_hash, pool: p.pool_id, code_sha256: (p.stable ?? p.v2).code_sha256, rows});
   }
   const result = {scope: 'ISOLATED_GANACHE_ORIGINAL_PAIRS_MODEL_ERC20', public_submission: false,
+    preparation: binary ? {binary_sha256: sha(fs.readFileSync(binary)), synthetic_block_mapping: true,
+      synthetic_genesis: true, production_verified: false} : undefined,
     grid_sha256: sha(raw), executor_sha256: executorHash, source_sha256: sha(source), ledger_sha256: sha(ledger), pools};
   fs.writeFileSync(output, JSON.stringify(result, (_, v) => typeof v === 'bigint' ? String(v) : v) + '\n', {flag: 'wx'});
   console.log(JSON.stringify({pools: pools.length, swaps: bindings.length, reverts: bindings.length * 3}));

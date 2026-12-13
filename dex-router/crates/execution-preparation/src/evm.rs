@@ -237,7 +237,7 @@ pub fn prepare_pancake_v3(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn prepare_bound(
+pub(super) fn prepare_bound(
     context: &xone_execution_plan::Context,
     snapshot: &xone_domain::SnapshotRef,
     plan_hash: &str,

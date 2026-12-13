@@ -16,6 +16,7 @@ use xone_execution_plan::{
 
 mod base_split_fees;
 mod base_split_signed;
+pub mod direct_v2;
 mod lfj_single;
 pub use lfj_single::{
     observe_lfj_single, observe_lfj_v3, preflight_lfj_single, validate_lfj_v3_binding, LfjFees,
@@ -1057,6 +1058,10 @@ impl Rpc {
                 &pool.pool_id,
             )?;
         }
+        self.verify_pair_balances(pool, state).await
+    }
+
+    async fn verify_pair_balances(&mut self, pool: &Pool, state: &v2_swap::V2SwapState) -> Result<()> {
         let reserves = data(&self.contract(&pool.pool_id, "0x0902f1ac").await?, Some(96))?;
         for (index, expected) in [
             (0, pool.reserve0.clone()),
@@ -1252,6 +1257,72 @@ pub async fn prepare(
     }
     Ok(result)
 }
+async fn capture_funding(
+    rpc: &mut Rpc,
+    context: &Context,
+    snapshot: &SnapshotRef,
+    spender: &str,
+    chain: u64,
+    base_fee: Amount,
+    request: &Request,
+) -> Result<(FundingObservation, FeeContext)> {
+    let fixed_nonce = uint64(
+        &rpc.call(
+            "eth_getTransactionCount",
+            json!([context.caller, rpc.anchor]),
+        )
+        .await?,
+    )?;
+    let pending = uint64(
+        &rpc.call(
+            "eth_getTransactionCount",
+            json!([context.caller, "pending"]),
+        )
+        .await?,
+    )?;
+    if pending != fixed_nonce {
+        return Err(err("EVM_RPC_PENDING_TRANSACTIONS"));
+    }
+    let native = quantity(
+        &rpc.call("eth_getBalance", json!([context.caller, rpc.anchor]))
+            .await?,
+    )?;
+    let balance_call = format!("0x70a08231{}", word_address(&context.caller)?);
+    let allowance_call = format!(
+        "0xdd62ed3e{}{}",
+        word_address(&context.caller)?,
+        word_address(spender)?
+    );
+    let token_balance = Amount::from_be_bytes(&data(
+        &rpc.contract(&context.sell_token, &balance_call).await?,
+        Some(32),
+    )?)?;
+    let allowance = Amount::from_be_bytes(&data(
+        &rpc.contract(&context.sell_token, &allowance_call).await?,
+        Some(32),
+    )?)?;
+    let observed = FundingObservation {
+        snapshot_hash: hash(snapshot)?,
+        caller: context.caller.clone(),
+        sell_token: context.sell_token.clone(),
+        spender: spender.to_owned(),
+        pending_nonce: pending,
+        native_balance: native,
+        token_balance,
+        allowance,
+        base_fee_per_gas: base_fee,
+    };
+    let fees = FeeContext {
+        chain_id: chain,
+        nonce: pending,
+        gas_limit: request.gas_limit,
+        max_fee_per_gas: request.max_fee_per_gas.clone(),
+        max_priority_fee_per_gas: request.max_priority_fee_per_gas.clone(),
+        max_network_fee: request.max_network_fee.clone(),
+    };
+    Ok((observed, fees))
+}
+
 async fn resolve(
     config: &RpcConfig,
     bound: &Bound<'_>,
@@ -1350,60 +1421,10 @@ async fn resolve(
             .ok_or_else(|| err("EVM_RPC_TOKEN_NOT_ADMITTED"))?;
         rpc.code(&token, pin, false).await?;
     }
-    let fixed_nonce = uint64(
-        &rpc.call(
-            "eth_getTransactionCount",
-            json!([context.caller, rpc.anchor]),
-        )
-        .await?,
-    )?;
-    let pending = uint64(
-        &rpc.call(
-            "eth_getTransactionCount",
-            json!([context.caller, "pending"]),
-        )
-        .await?,
-    )?;
-    if pending != fixed_nonce {
-        return Err(err("EVM_RPC_PENDING_TRANSACTIONS"));
-    }
-    let native = quantity(
-        &rpc.call("eth_getBalance", json!([context.caller, rpc.anchor]))
-            .await?,
-    )?;
-    let balance_call = format!("0x70a08231{}", word_address(&context.caller)?);
-    let allowance_call = format!(
-        "0xdd62ed3e{}{}",
-        word_address(&context.caller)?,
-        word_address(&executor.target)?
-    );
-    let token_balance = Amount::from_be_bytes(&data(
-        &rpc.contract(&context.sell_token, &balance_call).await?,
-        Some(32),
-    )?)?;
-    let allowance = Amount::from_be_bytes(&data(
-        &rpc.contract(&context.sell_token, &allowance_call).await?,
-        Some(32),
-    )?)?;
-    let observed = FundingObservation {
-        snapshot_hash: hash(snapshot)?,
-        caller: context.caller.clone(),
-        sell_token: context.sell_token.clone(),
-        spender: executor.target.clone(),
-        pending_nonce: pending,
-        native_balance: native,
-        token_balance,
-        allowance,
-        base_fee_per_gas: base_fee,
-    };
-    let fees = FeeContext {
-        chain_id: chain,
-        nonce: pending,
-        gas_limit: request.gas_limit,
-        max_fee_per_gas: request.max_fee_per_gas.clone(),
-        max_priority_fee_per_gas: request.max_priority_fee_per_gas.clone(),
-        max_network_fee: request.max_network_fee.clone(),
-    };
+    let (observed, fees) = capture_funding(
+        &mut rpc, context, snapshot, &executor.target, chain, base_fee, request,
+    ).await?;
+    let pending = observed.pending_nonce;
     let component = match bound {
         Bound::ExactIn(b) => serde_json::to_value(evm::prepare(
             b,

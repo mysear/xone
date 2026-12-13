@@ -1,0 +1,287 @@
+//! DirectV2Swap preflight only. The permission set is operator supplied, never
+//! inferred from the quote. The gas reserve excludes OP Stack L1 data fees.
+use super::*;
+use xone_execution_plan::{
+    direct_v2::{bind, Executor},
+    ordered_v2::SplitPlan,
+};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub url: String,
+    pub genesis_hash: String,
+    pub executor: Executor,
+    pub token_code_sha256: BTreeMap<String, String>,
+    pub pool_code_sha256: BTreeMap<String, String>,
+    pub factory_code_sha256: String,
+}
+
+/// Uses wall time both before reading the snapshot and after the last RPC.
+/// A ready result is not production authorization or independent verification.
+pub async fn prepare(
+    config: &Config,
+    plan: &SplitPlan,
+    pools: &[Pool],
+    request: Request,
+) -> Result<CapturedPreparation> {
+    run(config, plan, pools, request, None).await
+}
+
+/// Historical clock overrides are restricted to the offline loopback driver.
+pub async fn prepare_replay(
+    config: &Config,
+    plan: &SplitPlan,
+    pools: &[Pool],
+    request: Request,
+    now_ms: u64,
+) -> Result<CapturedPreparation> {
+    run(config, plan, pools, request, Some(now_ms)).await
+}
+
+async fn run(
+    config: &Config,
+    plan: &SplitPlan,
+    pools: &[Pool],
+    request: Request,
+    replay: Option<u64>,
+) -> Result<CapturedPreparation> {
+    let url = reqwest::Url::parse(&config.url).map_err(|_| err("EVM_RPC_CONFIG"))?;
+    let local = url.scheme() == "http" && url.host_str() == Some("127.0.0.1");
+    if (!local && (replay.is_some() || url.scheme() != "https"))
+        || url.fragment().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || !config.genesis_hash.strip_prefix("0x").is_some_and(digest)
+        || !digest(&config.factory_code_sha256)
+        || !digest(&config.executor.code_sha256)
+        || !(21_000..=15_000_000).contains(&request.gas_limit)
+        || request.max_priority_fee_per_gas > request.max_fee_per_gas
+    {
+        return Err(err("EVM_RPC_CONFIG"));
+    }
+    let (context, snapshot) = match plan {
+        SplitPlan::ExactIn(p) => (&p.context, &p.snapshot),
+        SplitPlan::ExactOut(p) => (&p.context, &p.snapshot),
+    };
+    let now = || replay.unwrap_or_else(clock_ms);
+    let started = Instant::now();
+    let at = now();
+    let remaining = context
+        .deadline_ms
+        .checked_sub(at)
+        .filter(|m| *m > 0)
+        .ok_or_else(|| err("QUOTE_EXPIRED"))?;
+    let limit = Duration::from_millis(15_000.min(remaining));
+    let operation = async {
+        let bound = bind(plan, pools, &config.executor, at)?;
+        let tx = &bound.transaction;
+        let pool = pools
+            .iter()
+            .find(|p| p.pool_id == bound.pool_id)
+            .ok_or_else(|| err("MISSING_POOL"))?;
+        let pool_code = if pool.protocol == "pancake-v2" {
+            pool.v2.as_ref().map(|v| &v.code_sha256)
+        } else {
+            pool.stable.as_ref().map(|v| &v.code_sha256)
+        };
+        let pin = config
+            .pool_code_sha256
+            .get(&pool.pool_id)
+            .filter(|s| digest(s))
+            .ok_or_else(|| err("EVM_RPC_POOL_NOT_ADMITTED"))?;
+        if pool_code != Some(pin) {
+            return Err(err("EVM_RPC_POOL_NOT_ADMITTED"));
+        }
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(limit)
+            .build()
+            .map_err(|_| err("EVM_RPC_CONFIG"))?;
+        let mut rpc = Rpc {
+            client,
+            url: config.url.clone(),
+            max_calls: 64,
+            bytes_left: 2 * 1024 * 1024,
+            anchor: json!({"blockHash":snapshot.block.hash,"requireCanonical":true}),
+            caller: tx.from.clone(),
+            observations: Vec::new(),
+        };
+        let chain = check_chain(&mut rpc, config).await?;
+        let header = rpc.header(snapshot).await?;
+        let base_fee = quantity(&header["baseFeePerGas"])?;
+        controls(&mut rpc, pool, tx).await?;
+        rpc.code(&tx.from, "", true).await?;
+        rpc.code(&tx.to, &config.executor.code_sha256, false)
+            .await?;
+        for token in [&pool.token0, &pool.token1] {
+            let pin = config
+                .token_code_sha256
+                .get(token)
+                .filter(|s| digest(s))
+                .ok_or_else(|| err("EVM_RPC_TOKEN_NOT_ADMITTED"))?;
+            rpc.code(token, pin, false).await?;
+        }
+        verify_pool(&mut rpc, pool, &config.factory_code_sha256).await?;
+        let (funding, fees) = capture_funding(
+            &mut rpc, context, snapshot, &tx.to, chain, base_fee, &request,
+        )
+        .await?;
+        let component = evm::prepare_bound(
+            context,
+            snapshot,
+            &bound.plan_hash,
+            &bound.binding_hash,
+            tx,
+            &bound.amount_in,
+            &funding,
+            &fees,
+            now(),
+        )?;
+        if component.ready {
+            // The executor itself enforces the exact payer and recipient deltas.
+            // The successful ABI response contains no return values.
+            let response=rpc.call("eth_call",json!([{"from":tx.from,"to":tx.to,
+                "value":"0x0","data":tx.data,"gas":format!("0x{:x}",request.gas_limit)},rpc.anchor])).await?;
+            if response != "0x" {
+                return Err(err("EVM_DIRECT_V2_RETURN"));
+            }
+        }
+        if rpc.header(snapshot).await? != header {
+            return Err(err("EVM_RPC_BLOCK_CHANGED"));
+        }
+        if uint64(
+            &rpc.call("eth_getTransactionCount", json!([tx.from, "pending"]))
+                .await?,
+        )? != fees.nonce
+        {
+            return Err(err("PREPARATION_EVM_NONCE_CHANGED"));
+        }
+        check_chain(&mut rpc, config).await?;
+        Ok(CapturedPreparation {
+            result: serde_json::to_value(component).map_err(|_| err("HASH_ENCODING"))?,
+            observations: rpc.observations,
+            funding,
+            fees,
+        })
+    };
+    let result = tokio::time::timeout(limit, operation)
+        .await
+        .map_err(|_| err("EVM_RPC_TIMEOUT"))??;
+    if now() >= context.deadline_ms {
+        return Err(err("QUOTE_EXPIRED"));
+    }
+    if started.elapsed() >= limit {
+        return Err(err("EVM_RPC_TIMEOUT"));
+    }
+    Ok(result)
+}
+
+async fn check_chain(rpc: &mut Rpc, config: &Config) -> Result<u64> {
+    let chain = uint64(&rpc.call("eth_chainId", json!([])).await?)?;
+    if format!("evm:{chain}") != config.executor.chain_key {
+        return Err(err("EVM_RPC_WRONG_CHAIN"));
+    }
+    let genesis = rpc
+        .call("eth_getBlockByNumber", json!(["0x0", false]))
+        .await?;
+    if genesis["hash"] != config.genesis_hash || uint64(&genesis["number"])? != 0 {
+        return Err(err("EVM_RPC_WRONG_GENESIS"));
+    }
+    Ok(chain)
+}
+
+async fn controls(rpc: &mut Rpc, pool: &Pool, tx: &Transaction) -> Result<()> {
+    let mut random = [0u8; 32];
+    SystemRandom::new()
+        .fill(&mut random)
+        .map_err(|_| err("EVM_RPC_CONTROL_ENTROPY"))?;
+    let control = json!({"blockHash":format!("0x{}",hex::encode(random)),"requireCanonical":true});
+    for (method, params) in [
+        ("eth_getBalance", json!([tx.from, control])),
+        ("eth_getTransactionCount", json!([tx.from, control])),
+        ("eth_getCode", json!([tx.to, control])),
+        (
+            "eth_call",
+            json!([{"from":tx.from,"to":pool.pool_id,"data":"0x0902f1ac"},control]),
+        ),
+    ] {
+        rpc.require_unknown_block(method, params).await?;
+    }
+    if pool.protocol == "pancake-v2" {
+        rpc.require_unknown_block("eth_getStorageAt", json!([pool.pool_id, "0xc", control]))
+            .await?;
+    }
+    Ok(())
+}
+
+async fn verify_pool(rpc: &mut Rpc, pool: &Pool, factory_pin: &str) -> Result<()> {
+    let pair = &pool.pool_id;
+    let (factory, code, expected) = if pool.protocol == "pancake-v2" {
+        let v = pool
+            .v2
+            .as_ref()
+            .ok_or_else(|| err("V2_IDENTITY_REQUIRED"))?;
+        (
+            &v.factory,
+            &v.code_sha256,
+            v2_swap::PANCAKE_FACTORY_CODE_SHA256,
+        )
+    } else {
+        let v = pool
+            .stable
+            .as_ref()
+            .ok_or_else(|| err("STABLE_STATE_REQUIRED"))?;
+        rpc.code(&v.implementation, &v.implementation_code_sha256, false)
+            .await?;
+        (&v.factory, &v.code_sha256, v.factory_code_sha256.as_str())
+    };
+    if expected != factory_pin {
+        return Err(err("EVM_RPC_CONFIG"));
+    }
+    rpc.code(factory, expected, false).await?;
+    rpc.code(pair, code, false).await?;
+    for (method, expected) in [
+        ("0xc45a0155", factory),
+        ("0x0dfe1681", &pool.token0),
+        ("0xd21220a7", &pool.token1),
+    ] {
+        address_result(&rpc.contract(pair, method).await?, expected)?;
+    }
+    if pool.protocol == "pancake-v2" {
+        let swap = pool
+            .v2
+            .as_ref()
+            .and_then(|v| v.swap.as_ref())
+            .ok_or_else(|| err("V2_SWAP_STATE_REQUIRED"))?;
+        return rpc.verify_pair_balances(pool, swap).await;
+    }
+    let fee_call = format!(
+        "{}{}{}",
+        selector("getFee(address,bool)"),
+        word_address(pair)?,
+        "0".repeat(64)
+    );
+    if data(&rpc.contract(pair, &selector("stable()")).await?, Some(32))? != [0; 32]
+        || pool.fee_denominator != 10000
+        || Amount::from_be_bytes(&data(&rpc.contract(factory, &fee_call).await?, Some(32))?)?
+            != Amount::checked(pool.fee_numerator.into())?
+    {
+        return Err(err("QUOTE_STATE_CHANGED"));
+    }
+    let reserves = data(&rpc.contract(pair, "0x0902f1ac").await?, Some(96))?;
+    let balance = format!("0x70a08231{}", word_address(pair)?);
+    for (i, token, amount) in [
+        (0, &pool.token0, &pool.reserve0),
+        (32, &pool.token1, &pool.reserve1),
+    ] {
+        if Amount::from_be_bytes(&reserves[i..i + 32])? != *amount
+            || Amount::from_be_bytes(&data(&rpc.contract(token, &balance).await?, Some(32))?)?
+                != *amount
+        {
+            return Err(err("QUOTE_STATE_CHANGED"));
+        }
+    }
+    Ok(())
+}

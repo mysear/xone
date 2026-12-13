@@ -2566,6 +2566,13 @@ Router02 核账包支持可选第二只读 RPC。两端独立核对原交易、�
 - [14 份固定回放](integration/artifacts/local/execution-round91.6WW3jr/r01-public-execution91-6WW3jr/fixed-replay-report.json)重建 [56 份计划](integration/artifacts/local/execution-round91.6WW3jr/fixed_enriched_plan_grid.json)。[三链执行](integration/artifacts/local/execution-round91.6WW3jr/g91vm/direct-v2.json)覆盖双向 ExactIn 和 ExactOut 共 12 笔成交、36 次未授权、过期或相邻不可成交金额回滚。逐笔复核付款、到账、剩余授权、池储备、费用和 nonce。执行计划测试 50 项通过、9 项忽略，网格和负例另 12 项通过。
 - [复验方法](integration/README.md#三链-v2-单池执行回放)。隔离 Ganache 复用归档池代码，标准代币账本与资金授权为模拟。执行器地址和代码摘要由回放工具提供，生产白名单、真实代币、钱包签名及公网结算尚待接入和验证。
 
+### 真实兑换第九十二轮（2026-12-14）
+
+三链 DirectV2Swap 增加签名前只读 RPC 检查。按独立配置核对执行器、池、代币与工厂代码，检查链身份、固定区块、储备、资金、授权及 nonce。准备完成前试执行并重读区块、nonce 和链身份。资金或授权不足时不生成可签名交易。历史回放限本机回环，常规入口按系统时间核对有效期。
+
+- [三链签名前回放](integration/artifacts/local/execution-round92.dcP4VZ/g92vm/direct-v2.json)中，12 笔 Type 2 交易均由 Rust 生成，在隔离链成交并核对交易字段。120 次错误许可、代码变化、区块或 nonce 冲突等异常被拒绝，36 次资金或授权不足均未生成交易，另验证 36 次执行回滚。[交易准备测试](integration/artifacts/local/execution-round92.dcP4VZ/g92prep.log) 71 项通过、12 项忽略。
+- [运行说明](integration/README.md#复验签名前的节点检查)。固定区块映射至隔离链，代币账本和许可为测试配置。尚未接入生产配置与钱包，未验证真实 L1 数据费、独立执行证明或公网结算。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

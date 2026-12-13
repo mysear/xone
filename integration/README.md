@@ -145,6 +145,26 @@ node integration/tools/acceptance/direct_v2.cjs \
 
 回放从归档恢复池代码与状态，使用隔离 Ganache 的账户和标准代币测试账本。核查成交、未授权、过期和相邻不可成交金额，报告保留执行器、网格和归档摘要。此流程不证明真实代币行为、生产执行器部署、外部钱包核签或公网结算。
 
+#### 复验签名前的节点检查
+
+沿用上节的网格和归档。将交易准备工具作为最后一个参数传入，另外指定新报告文件。
+
+```sh
+(cd dex-router &&
+  cargo build --locked -p xone-execution-plan --example direct_v2 &&
+  cargo build --locked -p xone-execution-preparation --example direct_v2_prepare) &&
+node integration/tools/acceptance/direct_v2.cjs \
+  "$PWD/dex-router/target/debug/examples/direct_v2" \
+  "$out/fixed_enriched_plan_grid.json" "$XONE_GRID_REPORTS" "$out/direct-v2-prepare.json" \
+  "$PWD/dex-router/target/debug/examples/direct_v2_prepare"
+```
+
+工具通过本机回环 RPC 读取隔离链。回放使用归档时间和映射的区块头，执行器许可仅供本次测试使用。请勿把历史回放结果用作当前钱包的签名依据。
+
+交易准备从独立配置读取链、创世哈希、执行器地址，以及池、执行器、工厂和代币的代码摘要。节点须支持按区块哈希查询历史状态。校验付款人余额、授权和 nonce 后，资金充足的计划会调用 `eth_call` 试执行，再次核对原区块、待处理 nonce 和链身份。余额或授权不足时仅返回阻断原因和观测信息，不生成未签名交易。
+
+交易准备只读查询，不提交交易。隔离链测试程序将准备出的 Type 2 交易交给 Ganache，核对出块后的字段、付款、到账和费用。Gas 费用按隔离链核算，未包含 Base 和 Optimism 的真实 L1 数据费。
+
 ### 八链固定单池金额与计划复验
 
 保留上文 EVM 网格目录为 `evm`，将 Solana 分槽归档使用 `--quote-only --bound-grid` 生成的目录设为 `bound`。两者须采用同一搜索策略版本。沿用前文的 Python 3.11、VM 依赖、固定账户目录与归档路径，从仓库根目录运行。
