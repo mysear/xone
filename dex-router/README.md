@@ -160,6 +160,10 @@ Avalanche C-Chain 的 WAVAX/USDC v2.1 池 `0xd446eb1660f766d533beceef890df7a69d2
 
 执行器要求报价中的普通账户本人调用，直接从付款人向池转入绑定金额。ExactIn 检查最低到账。ExactOut 只授权并支付报价反推的输入量，执行时重新调用原池 `getSwapIn`，所需输入发生变化或无法满足目标时回滚。整数取整多出的代币全部交给收款人。池的实际余额与含协议费的储备不符时拒绝执行。模板没有验证部署、账户余额、授权和原生币费用，`ready` 为 `false`。此适配不涵盖 LFJ 与 V3 的组合路线。
 
+在同一构建接口上单独提交 `{"checkLfjFunding":true}`，可按报价区块检查部署代码、付款人类型、代币余额、对执行器的授权和 AVAX 余额。此模式要求 Avalanche 配置唯一 RPC 和创世块哈希。通过 `callerBalance`、`callerApproval` 和 `callerNativeBalance` 查看节点返回的数值。授权需求以绑定输入量为准。
+
+单独提交 `{"checkLfjSimulation":true}` 会先完成资金检查。代币余额或授权不足时，`lfjSimulation.status` 为 `SKIPPED`。仿真成功时，`spent` 和 `received` 必须与原计划一致，包括超额到账。`latest.isSnapshot` 仅表示查询时链头是否仍为报价区块。若缺少可核验的 Gas 估计，`gasEstimate` 和 `nativeBalanceCoversBaseFee` 为空。后者有值时只比较 AVAX 余额与预估基础费，未计优先费。固定区块结果不会启用签名或广播。
+
 Base 的 `aerodrome-slipstream-context` 池可与表中的 Base 池组合。动态费用按调用者的原始地址计算，缺少相应费用记录时该池不能参与报价。共享池按执行顺序更新价格、奖励和预言机观测。组合报价在 `quality.pathPolicy` 中标为 `BASE_SLIPSTREAM_SINGLE_ROUTE_ORIGIN_BOUND_EXTERNAL_CALLBACK_FUNDING` 或 `BASE_SLIPSTREAM_ORDERED_ROUTES_ORIGIN_BOUND_EXTERNAL_CALLBACK_FUNDING`。
 
 其中 Base WETH/USDC 的指定 Slipstream 和 Uniswap V3 两条直达路线可用 [base_v3_split](crates/execution-plan/src/base_v3_split.rs) 生成 [BaseV3Split](evm/BaseV3Split.sol) 的未签名交易和授权额度。仅限普通账户本人调用，使用计划指定的收款人和顺序。合约按秒检查期限，编码最后一个严格早于报价到期毫秒的整秒。

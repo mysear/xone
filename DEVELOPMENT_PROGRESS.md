@@ -2008,6 +2008,14 @@ Base 63,180,533 复查了 35 份压缩归档与 21 份同存储根 JSON。Uniswa
 
 执行环境为 Ganache Shanghai、原池克隆与实现及受控代币账本。尚未验证主网部署、实际授权与资金、原生币费用和真实结算。LFJ 与 V3 组合执行及其他链和协议适配仍待完成。未签名或广播。
 
+### 真实兑换第十一轮（2026-12-13）
+
+[LFJ 固定块观察](dex-router/crates/execution-preparation/src/evm_rpc/lfj_single.rs) 接入 HTTP 构建。单独提交 `checkLfjFunding:true` 或 `checkLfjSimulation:true`，检查链与创世块、规范区块、执行器和原池部署、USDC 代理槽与实现代码、调用者类型、余额与授权。资金不足时跳过仿真，成功时要求 64 字节收付结果与交易计划一致，包含超额到账。披露链头与可核验的 Gas 估计。复审已补同高同哈希下毫秒时间戳冲突拒绝。
+
+[最终专项](integration/artifacts/local/execution-round11.tJrv8h/final219.log) 六笔订单、12 份 RPC 构建摘要与原池 Ganache 执行一致，42 次异常调用拒绝、3 项 Python 绑定与 10 项 Base RPC 复验通过。把到账从 134 改为 133 并重算构建摘要后，[核账仍拒绝](integration/artifacts/local/execution-round11.tJrv8h/mutation219.log)。[相关模块回归](integration/artifacts/local/execution-round11.tJrv8h/regress219.log) 277 项通过、0 失败、29 项默认忽略，其中 LFJ 专项已另跑通过。
+
+使用归档字节码、本地 RPC 桩和受控代币。500,000 Gas 为测试输入，基础费估算不代表实际总费用。尚需最新状态复查、签名与真实结算验收、LFJ 与 V3 组合及其他协议适配。本轮未签名或广播。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

@@ -204,14 +204,17 @@ done
   tools="$PWD/integration/tools/acceptance"
   out="$(mktemp -d "$PWD/integration/artifacts/local/lfj-swap.XXXXXX")"
   export XONE_GRID_OUTPUT="$out/lfj-grid.json"
-  XONE_LFJ_EXECUTOR_JSON="$(node "$tools/lfj_execution.cjs" --compile)"
+  XONE_LFJ_EXECUTOR_JSON="$(node "$tools/lfj_execution.cjs" --compile-with-runtime)"
   export XONE_LFJ_EXECUTOR_JSON RUST_MIN_STACK=16777216
   (cd dex-router && cargo test --locked -p xone-quote-api --test launch_grid -- fixed_lfj_execution_grid --ignored --exact --nocapture)
-  node "$tools/lfj_execution.cjs" "$XONE_GRID_OUTPUT" "$XONE_GRID_REPORTS" "$out/lfj-exec.json"
+  node "$tools/lfj_execution.cjs" "$XONE_GRID_OUTPUT" "$XONE_GRID_REPORTS" "$out/lfj-exec.json" --require-http
+  XONE_LFJ_GRID="$XONE_GRID_OUTPUT" python3.11 "$tools/tests/test_lfj_commitment.py" -v
 )
 ```
 
 每笔订单从同一池状态开始，使用 HTTP 返回的调用数据执行原池 `swap`，核对 64 字节返回值、付款人扣款、收款人到账、池储备和剩余授权。双向 ExactIn 与 ExactOut 四单以外，再检查买入 135 个 USDC 原子单位时跨价格档，以及反向 ExactOut 多到账 1 个 WAVAX 原子单位。每单验证授权不足、超期、身份错配、限额或输入变化、两侧任一代币额外转入池的拒绝行为。
+
+`--require-http` 要求六笔交易各附资金和仿真两份构建结果，检查其摘要并将捕获的调用交给本地 VM。RPC 测试服务读取归档区块、池和代币代码、USDC 代理实现槽及实现代码，使用受控余额、授权及 500,000 Gas 估计。仿真返回值由测试服务提供，再与原池执行收付对照。归档基础费乘以测试 Gas 估计只用于复核计算。未测得主网实际 Gas 消耗。只需复验旧版模板时，将编译选项换为 `--compile` 并省略 `--require-http`。
 
 ### Base 双池整单执行回放
 

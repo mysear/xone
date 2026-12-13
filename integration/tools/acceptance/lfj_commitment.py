@@ -54,6 +54,13 @@ def verify_lfj(grid, directory):
             'LFJ built plan')
         _require(build['bindingHash'] == binding['binding_hash'] ==
                  _hash(['lfj-single/1', dict(binding, binding_hash='')]), 'LFJ binding hash')
+        if 'rpc' in row:
+            for name in ('funding', 'simulation'):
+                checked = dict(row['rpc'][name])
+                _require(checked.pop('buildHash') == _hash(checked), 'LFJ RPC build hash')
+                _require(all(checked[k] == v for k, v in build.items() if k not in {
+                    'authority', 'deploymentVerified', 'callerBalance', 'callerApproval', 'blockers'
+                }), 'LFJ RPC changed template')
 
 
 if __name__ == '__main__':

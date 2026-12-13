@@ -16,7 +16,42 @@ const target = '0x0000000000000000000000000000000000002180';
 const sha = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
 const selector = name => ethers.utils.id(name + '()').slice(0, 10);
 
-async function run(grid, compiled, archive) {
+function verifyRpc(rpc, build, dx, dy, budget, header) {
+    const {funding, simulation, call} = rpc;
+    for (const checked of [funding, simulation]) {
+        assert.deepEqual(checked.binding, build.binding);
+        assert.deepEqual(checked.transaction, build.transaction);
+        assert.equal(checked.bindingHash, build.bindingHash);
+        assert.equal(checked.authority, 'FIXED_BLOCK_RPC');
+        assert.equal(checked.deploymentVerified, true);
+        assert.equal(checked.callerNativeBalance, '1000000000000000000');
+        assert.deepEqual(checked.callerBalance, {...build.callerBalance, status: 'SUFFICIENT',
+            observedBalance: String(budget), authority: 'FIXED_BLOCK_RPC'});
+        assert.deepEqual(checked.callerApproval, {...build.callerApproval, status: 'SUFFICIENT',
+            observedAllowance: String(dx), authority: 'FIXED_BLOCK_RPC', additionalApprovalNative: '0'});
+        for (const field of ['signed', 'submitted', 'verified', 'ready', 'productionReady', 'independentExecutionVerified']) {
+            assert.equal(checked[field], false);
+        }
+        assert.deepEqual(checked.blockers, ['INDEPENDENT_EXECUTION_REQUIRED', 'LIVE_STATE_CHECK_REQUIRED',
+            'NATIVE_FEES_UNVERIFIED']);
+    }
+    assert(!Object.hasOwn(funding, 'lfjSimulation'));
+    const {from, to, data} = build.transaction;
+    assert.deepEqual(call, [{from, to, data, value: '0x0', gas: '0x4c4b40'},
+        {blockHash: header.hash, requireCanonical: true}]);
+    // Archive base fee and a controlled RPC estimate, not a measured gas charge.
+    const baseFee = 0x1bf08eb00n;
+    assert.deepEqual(simulation.lfjSimulation, {
+        status: 'SUCCEEDED', reason: null, spent: String(dx), received: String(dy), blockHash: header.hash,
+        latest: {number: header.number_or_slot, hash: header.hash, isSnapshot: true},
+        gasEstimate: {blockHash: header.hash, gasUnits: 500000, baseFeePerGas: String(baseFee),
+            estimatedBaseFee: String(baseFee * 500000n)},
+        nativeBalanceCoversBaseFee: true,
+    });
+    return {funding_hash: funding.buildHash, simulation_hash: simulation.buildHash};
+}
+
+async function run(grid, compiled, archive, requireHttp) {
     const {transport, pool, pair, snapshot, installed, archiveDigest, sourceDigest, reportDigest} = archive;
     const {config, abi, runtime, token} = compiled;
     const {token0: x, token1: y, pool_id: id, lfj: s} = pool;
@@ -41,7 +76,7 @@ async function run(grid, compiled, archive) {
     });
     const bins = new Map(s.bins.map(b => [mapping(b.id, 7), b.id]));
     const rows = [], combinations = new Set(), bindings = new Set();
-    for (const {request, response: q, build} of grid.rows) {
+    for (const {request, response: q, build, rpc: measured} of grid.rows) {
         const {caller, recipient, sellToken: sell, buyToken: buy} = request;
         const zero = sell === x, exact = request.kind === 'EXACT_OUT';
         assert(exact || request.kind === 'EXACT_IN');
@@ -94,6 +129,8 @@ async function run(grid, compiled, archive) {
         assert(!bindings.has(binding.binding_hash));
         bindings.add(binding.binding_hash);
         combinations.add(request.kind + zero);
+        const checked = requireHttp || measured !== undefined
+            ? verifyRpc(measured, build, dx, dy, budget, snapshot.reference.block) : undefined;
 
         const allowance = mapping(target, mapping(caller, 1));
         const call = payload => rpc('eth_call', {to: target, from: caller, data: payload, gas: '0xb71b00'}, 'latest');
@@ -121,7 +158,8 @@ async function run(grid, compiled, archive) {
         reads.clear();
         writes.length = 0;
         executed.clear();
-        const result = await call(build.transaction.data);
+        // Replay exactly the transaction seen at the HTTP simulation boundary.
+        const result = checked ? await rpc('eth_call', measured.call[0], 'latest') : await call(build.transaction.data);
         assert.equal(result, atDeadline);
         assert.deepEqual(abi.decodeFunctionResult('execute', result).map(String), [String(dx), String(dy)]);
         assert(executed.has(id) && executed.has(s.implementation));
@@ -140,6 +178,7 @@ async function run(grid, compiled, archive) {
         const changedBins = writes.filter(([a, k]) => a === id && bins.has(k)).map(([, k]) => bins.get(k));
         assert(changedBins.length && new Set(changedBins).size === changedBins.length);
         rows.push({kind: request.kind, swap_for_y: zero, binding_hash: binding.binding_hash,
+            rpc: checked,
             spent: String(dx), received: String(dy), output_surplus: String(surplus),
             unspent: String(budget - dx), allowance_before: String(dx), allowance_after: '0',
             bins: changedBins, slots_read: reads.size, call_data: data, call_result: result, rejected});
@@ -156,11 +195,15 @@ async function run(grid, compiled, archive) {
 async function main() {
     const compiled = compile('LfjSingleSwap', target);
     if (process.argv[2] === '--compile') return console.log(JSON.stringify(compiled.config));
-    const [file, directory, output] = process.argv.slice(2);
+    if (process.argv[2] === '--compile-with-runtime') {
+        return console.log(JSON.stringify({config: compiled.config, runtime: compiled.runtime}));
+    }
+    const [file, directory, output, flag] = process.argv.slice(2);
+    assert(process.argv.length === 5 || (process.argv.length === 6 && flag === '--require-http'));
     const raw = fs.readFileSync(file);
     // Preserve integers wider than JS Number when rebuilding canonical hashes.
     execFileSync('python3.11', [path.join(__dirname, 'lfj_commitment.py'), directory], {input: raw});
-    const result = await withLfjArchive(directory, archive => run(JSON.parse(raw), compiled, archive));
+    const result = await withLfjArchive(directory, archive => run(JSON.parse(raw), compiled, archive, flag === '--require-http'));
     result.grid_sha256 = sha(raw);
     fs.writeFileSync(output, JSON.stringify(result, null, 2) + '\n', {flag: 'wx'});
     console.log('Verified ' + result.rows.length + ' LFJ swaps and ' +

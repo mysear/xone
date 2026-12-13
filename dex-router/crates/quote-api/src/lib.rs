@@ -2428,6 +2428,10 @@ fn shared_dag_evidence(
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BuildRequest {
+    #[serde(default, rename = "checkLfjFunding")]
+    check_lfj_funding: bool,
+    #[serde(default, rename = "checkLfjSimulation")]
+    check_lfj_simulation: bool,
     #[serde(default, rename = "checkBaseFunding")]
     check_base_funding: bool,
     #[serde(default, rename = "checkBaseSimulation")]
@@ -2497,6 +2501,25 @@ async fn build_transaction(
         (false, false, None, Some(signed)) => Some(Mode::Signed(signed)),
         _ => return Err(failure(err("INVALID_BUILD_REQUEST"))),
     };
+    if request.check_lfj_funding || request.check_lfj_simulation {
+        if (request.check_lfj_funding && request.check_lfj_simulation)
+            || base_mode.is_some()
+            || explicit_candidate
+            || request.execution_selection_hash.is_some()
+            || request.check_evm_simulation
+        {
+            return Err(failure(err("INVALID_BUILD_REQUEST")));
+        }
+        let mode = if request.check_lfj_simulation {
+            lfj_execution::Mode::Simulation
+        } else {
+            lfj_execution::Mode::Funding
+        };
+        return lfj_execution::build(&api, &id, deadline, mode)
+            .await?
+            .map(Json)
+            .ok_or_else(|| failure(err("EXECUTION_ADAPTER_UNSUPPORTED")));
+    }
     if let Some(mode) = base_mode {
         if explicit_candidate
             || request.execution_selection_hash.is_some()
@@ -2687,7 +2710,7 @@ async fn build_transaction(
         if let Some(response) = base_v3_execution::build(&api, &id, deadline, Mode::Template).await? {
             return Ok(Json(response));
         }
-        if let Some(response) = lfj_execution::build(&api, &id, deadline).await? {
+        if let Some(response) = lfj_execution::build(&api, &id, deadline, lfj_execution::Mode::Template).await? {
             return Ok(Json(response));
         }
     }

@@ -16,6 +16,8 @@ use xone_execution_plan::{
 
 mod base_split_fees;
 mod base_split_signed;
+mod lfj_single;
+pub use lfj_single::{observe_lfj_single, LfjObservation};
 pub use base_split_fees::{estimate_base_v3_split, BaseSplitFeeEstimate, BaseSplitFees};
 pub use base_split_signed::{
     base_split_deposit_parameters, estimate_signed_base_v3_split, BaseSplitSignedFees,
@@ -226,7 +228,7 @@ async fn base_split_rpc(
                 let remaining = rpc_deadline.saturating_duration_since(Instant::now());
                 observation.gas_estimate = tokio::time::timeout(
                     (remaining / 2).min(Duration::from_secs(1)),
-                    base_split_gas_estimate(&mut rpc, &call, &header, snapshot, &control),
+                    pinned_swap_gas_estimate(&mut rpc, &call, &header, snapshot, &control),
                 )
                 .await
                 .ok()
@@ -245,7 +247,7 @@ async fn base_split_rpc(
             } else if fees.is_some() {
                 return Err(err("BASE_V3_SPLIT_FUNDING_REQUIRED"));
             }
-            observation.latest = Some(base_split_head(&mut rpc, &header, snapshot).await?);
+            observation.latest = Some(pinned_swap_head(&mut rpc, &header, snapshot).await?);
         }
         let after = rpc.header(snapshot).await?;
         if after["stateRoot"] != header["stateRoot"]
@@ -261,7 +263,7 @@ async fn base_split_rpc(
     .map_err(|_| err("EVM_RPC_TIMEOUT"))?
 }
 
-async fn base_split_head(
+async fn pinned_swap_head(
     rpc: &mut Rpc,
     header: &Value,
     snapshot: &SnapshotRef,
@@ -275,7 +277,7 @@ async fn base_split_head(
     let is_snapshot = number == snapshot.block.number_or_slot;
     if number < snapshot.block.number_or_slot
         || is_snapshot != (hash == snapshot.block.hash)
-        || (is_snapshot && ["stateRoot", "parentHash", "timestamp", "baseFeePerGas", "gasLimit"]
+        || (is_snapshot && ["stateRoot", "parentHash", "timestamp", "timestampMilliseconds", "baseFeePerGas", "gasLimit"]
             .iter()
             .any(|key| latest[*key] != header[*key]))
         || (number.checked_sub(1) == Some(snapshot.block.number_or_slot)
@@ -286,8 +288,8 @@ async fn base_split_head(
     Ok(BaseSplitHead { number, hash: hash.to_owned(), is_snapshot })
 }
 
-// Only the L2 base-fee component. No priority fee, L1 data fee or operator fee.
-async fn base_split_gas_estimate(
+// Only the execution base-fee component. No priority fee or rollup fees.
+async fn pinned_swap_gas_estimate(
     rpc: &mut Rpc,
     call: &Value,
     header: &Value,

@@ -9,6 +9,9 @@ use std::{env, fs::File, path::PathBuf, sync::Arc};
 use xone_domain::Snapshot;
 use xone_execution_plan::{exact_out::ExactOutPlan, lfj_single, Plan};
 
+#[path = "lfj_rpc.rs"]
+mod rpc;
+
 const CHAIN: &str = "evm:43114";
 const ID: &str = "avalanche-lfj-v21";
 const PAIR: &str = "0xd446eb1660f766d533beceef890df7a69d26f7d1";
@@ -107,9 +110,18 @@ fn check_binding(
 
 pub(super) async fn replay() -> Check<()> {
     let reports = PathBuf::from(env::var_os("XONE_GRID_REPORTS").ok_or("missing reports")?);
-    let executor: lfj_single::Executor =
+    let compiled: Value =
         serde_json::from_str(&env::var("XONE_LFJ_EXECUTOR_JSON").map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
+    let executor: lfj_single::Executor =
+        serde_json::from_value(compiled.get("config").unwrap_or(&compiled).clone())
+            .map_err(|e| e.to_string())?;
+    let archive = compiled.get("config").map(|_| {
+        rpc::Archive::read(
+            &executor.target,
+            compiled["runtime"].as_str().expect("compiled LFJ runtime"),
+        )
+    });
     // Start with the four requests verified in the eight-chain handoff.
     let mut reference = Replay {
         mode: Mode::Plans,
@@ -189,12 +201,20 @@ pub(super) async fn replay() -> Check<()> {
         )
         .await;
         assert_eq!(error["error"], "INVALID_BUILD_REQUEST");
-        rows.push(json!({"request":request, "response":q, "execution_plan":plan, "build":result}));
+        let mut row =
+            json!({"request":request, "response":q, "execution_plan":plan, "build":result});
+        if let Some(archive) = &archive {
+            row["rpc"] = archive.verify(&api, &request, &q, &result, i).await;
+        }
+        rows.push(row);
     }
     let file = File::create_new(env::var_os("XONE_GRID_OUTPUT").ok_or("missing output")?)
         .map_err(|e| e.to_string())?;
     serde_json::to_writer(file, &json!({"snapshot":snapshot,"rows":rows}))
         .map_err(|e| e.to_string())?;
     println!("LFJ: six unsigned HTTP builds, including cross-bin and surplus, with deadline, identity and configuration rejections");
+    if archive.is_some() {
+        println!("LFJ: six funding and simulation checks, insufficient funding, conflicting modes, wrong implementation, changed block and output mismatch");
+    }
     Ok(())
 }

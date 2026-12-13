@@ -1,14 +1,22 @@
-//! Unsigned, fixed-input LFJ calls. No wallet, deployment or fee observation.
+//! Unsigned, fixed-input LFJ calls with optional fixed-block node observations.
 use super::{
     evm_approval, exact_out, failure, load_simulation_quote, local_simulation::Selection, now_ms,
     Api, HttpError,
 };
 use serde_json::{json, Value};
 use std::time::Instant;
-use xone_domain::{err, Result};
+use xone_domain::{err, hash, Result};
 use xone_execution_plan::lfj_single::{self, BoundSwap, Executor};
+use xone_execution_preparation::evm_rpc::{self, LfjObservation};
 
 const CHAIN: &str = "evm:43114";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mode {
+    Template,
+    Funding,
+    Simulation,
+}
 
 fn matches_route(cached: &Selection) -> bool {
     match cached {
@@ -23,6 +31,7 @@ pub(super) async fn build(
     api: &Api,
     id: &str,
     deadline: Instant,
+    mode: Mode,
 ) -> std::result::Result<Option<Value>, HttpError> {
     let config = &api.config.config;
     let Some(executor) = config.api.lfj_single_execution.get(CHAIN) else {
@@ -53,6 +62,9 @@ pub(super) async fn build(
         if now >= cached.expires() || now >= ctx.deadline_ms {
             return Err(err("QUOTE_EXPIRED"));
         }
+        if Instant::now() >= deadline {
+            return Err(err("BUDGET_EXHAUSTED"));
+        }
         api.check_view(view)?;
         api.check_quote_prices(q)?;
         if api.replica.view(CHAIN)?.view_id != view.view_id {
@@ -61,14 +73,53 @@ pub(super) async fn build(
         Ok(())
     };
     check().map_err(failure)?;
-    let bound = bind(
-        &cached,
-        &Executor {
-            target: executor.target.clone(),
-            code_sha256: executor.code_sha256.clone(),
-        },
-    )
-    .map_err(failure)?;
+    let executor = Executor {
+        target: executor.target.clone(),
+        code_sha256: executor.code_sha256.clone(),
+    };
+    let bound = api
+        .replay_for_build(deadline, || bind(&cached, &executor))
+        .map_err(failure)?;
+    let observation = if mode == Mode::Template {
+        None
+    } else {
+        let chain = config
+            .chains
+            .iter()
+            .find(|c| c.key == CHAIN)
+            .ok_or_else(|| failure(err("PREPARATION_RPC_NOT_CONFIGURED")))?;
+        let [url] = chain.rpc_urls.as_slice() else {
+            return Err(failure(err("PREPARATION_RPC_NOT_CONFIGURED")));
+        };
+        let pool = view
+            .pools
+            .iter()
+            .find(|p| bound.pool_state_hashes.contains_key(&p.pool_id))
+            .ok_or_else(|| failure(err("MISSING_POOL")))?;
+        let _permit = api
+            .permits
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| failure(err("RATE_LIMITED")))?;
+        api.check_cached_state_policy(view, q, deadline)
+            .await
+            .map_err(failure)?;
+        check().map_err(failure)?;
+        Some(
+            evm_rpc::observe_lfj_single(
+                url,
+                &chain.genesis_hash,
+                &view.reference,
+                pool,
+                &bound,
+                mode == Mode::Simulation,
+                deadline,
+            )
+            .await
+            .map_err(failure)?,
+        )
+    };
+    let response = template(q, &bound, observation.as_ref(), mode).map_err(failure)?;
     api.check_cached_state_policy(view, q, deadline)
         .await
         .map_err(failure)?;
@@ -77,7 +128,7 @@ pub(super) async fn build(
         return Err(failure(err("SNAPSHOT_REORGED")));
     }
     check().map_err(failure)?;
-    Ok(Some(template(q, &bound)))
+    Ok(Some(response))
 }
 
 fn bind(cached: &Selection, executor: &Executor) -> Result<BoundSwap> {
@@ -145,7 +196,17 @@ fn bind(cached: &Selection, executor: &Executor) -> Result<BoundSwap> {
     Ok(bound)
 }
 
-fn template(q: &Value, bound: &BoundSwap) -> Value {
+fn template(
+    q: &Value,
+    bound: &BoundSwap,
+    observation: Option<&LfjObservation>,
+    mode: Mode,
+) -> Result<Value> {
+    let authority = if observation.is_some() {
+        "FIXED_BLOCK_RPC"
+    } else {
+        "QUOTE_PLAN"
+    };
     let a = &bound.allowance;
     let approval = evm_approval::Requirement {
         token: a.token.clone(),
@@ -153,20 +214,70 @@ fn template(q: &Value, bound: &BoundSwap) -> Value {
         spender: a.spender.clone(),
         input: a.amount.clone(),
     }
-    .disclose(None, &bound.binding_hash, "QUOTE_PLAN");
-    json!({
+    .disclose(
+        observation.map(|o| &o.allowance),
+        &bound.binding_hash,
+        authority,
+    );
+    let balance = match observation {
+        Some(o) if o.balance >= a.amount => "SUFFICIENT",
+        Some(_) => "INSUFFICIENT",
+        None => "UNKNOWN",
+    };
+    let mut blockers = vec!["INDEPENDENT_EXECUTION_REQUIRED"];
+    if observation.is_some() {
+        blockers.push("LIVE_STATE_CHECK_REQUIRED");
+    } else {
+        blockers.push("DEPLOYMENT_UNVERIFIED");
+    }
+    if balance != "SUFFICIENT" {
+        blockers.push("CALLER_BALANCE_REQUIRED");
+    }
+    if approval["status"] != "SUFFICIENT" {
+        blockers.push("CALLER_APPROVAL_REQUIRED");
+    }
+    blockers.push("NATIVE_FEES_UNVERIFIED");
+    let covers = observation.and_then(|o| {
+        o.gas_estimate
+            .as_ref()
+            .map(|gas| o.native_balance >= gas.estimated_base_fee)
+    });
+    if covers == Some(false) {
+        blockers.push("CALLER_NATIVE_BALANCE_REQUIRED");
+    }
+    let mut result = json!({
         "quoteId":q["quoteId"], "quoteKind":q["kind"], "quoteViewId":q["quoteViewId"],
         "snapshotRef":q["snapshotRef"], "planHash":bound.plan_hash,
         "executionBindingHash":q["executionBindingHash"], "costsHash":q["executionBinding"]["costsHash"],
         "routeSettlementHash":q["routeSettlementHash"], "executionAdapterVersion":"xone-lfj-single/1",
         "binding":bound, "bindingHash":bound.binding_hash, "transaction":bound.transaction,
-        "authority":"QUOTE_PLAN", "deploymentVerified":false, "callerApproval":approval,
+        "authority":authority, "deploymentVerified":observation.is_some(), "callerApproval":approval,
         "callerBalance":{"owner":a.owner, "token":a.token, "requiredInput":a.amount,
-            "status":"UNKNOWN", "observedBalance":null, "authority":"QUOTE_PLAN"},
+            "status":balance, "observedBalance":observation.map(|o| &o.balance), "authority":authority},
         "executorFee":{"amount":"0","recipient":null},
         "verified":false, "ready":false, "productionReady":false, "independentExecutionVerified":false,
         "requiresSignature":true, "signed":false, "submitted":false,
-        "blockers":["INDEPENDENT_EXECUTION_REQUIRED","DEPLOYMENT_UNVERIFIED",
-            "CALLER_BALANCE_REQUIRED","CALLER_APPROVAL_REQUIRED","NATIVE_FEES_UNVERIFIED"]
-    })
+        "blockers":blockers
+    });
+    if let Some(o) = observation {
+        result["callerNativeBalance"] = json!(o.native_balance);
+        if mode == Mode::Simulation {
+            let funded = o.balance >= a.amount && o.allowance >= a.amount;
+            let simulation = o.simulation.as_ref();
+            if o.latest.is_none() || simulation.is_some() != funded {
+                return Err(err("PREPARATION_SIMULATION_FAILED"));
+            }
+            result["lfjSimulation"] = json!({
+                "status": if funded { "SUCCEEDED" } else { "SKIPPED" },
+                "reason": (!funded).then_some("INSUFFICIENT_FUNDING"),
+                "blockHash":q["snapshotRef"]["block"]["hash"],
+                "spent":simulation.map(|s| &s.spent),
+                "received":simulation.map(|s| &s.received),
+                "gasEstimate":o.gas_estimate, "latest":o.latest,
+                "nativeBalanceCoversBaseFee":covers,
+            });
+        }
+        result["buildHash"] = hash(&result)?.into();
+    }
+    Ok(result)
 }
