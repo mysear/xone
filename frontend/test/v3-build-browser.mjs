@@ -8,6 +8,7 @@ import {fileURLToPath} from 'node:url';
 import path from 'node:path';
 import {encodeTransactionTemplate,parseQuoteResponse} from '../src/model.js';
 import {hash} from './build-fixture.js';
+import {replayNode} from './v3-witness-rpc.mjs';
 
 const {chromium}=createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE||'playwright');
 const frontend=fileURLToPath(new URL('../',import.meta.url));
@@ -190,6 +191,61 @@ async function minedReceipt(page,review,sample,expected,fallback){
     transactionCount:expected.transactionCount,fallback};
 }
 
+async function witnessReceipt(page,review,samples,wallet){
+  const url='https://witness.invalid/';
+  const previous=wallet.multiSuccess.result;
+  const primary=replayNode(samples.reverted,fixture);
+  let peer=replayNode(samples.reverted,fixture);
+  const headers={'access-control-allow-origin':origin,'access-control-allow-methods':'POST',
+    'access-control-allow-headers':'content-type'};
+  async function response(provider,payload){
+    try{return {result:await provider.request(payload)};}
+    catch(e){
+      if(e.code!==-32000)throw e;
+      return {error:{code:e.code,message:e.message}};
+    }
+  }
+  await page.exposeFunction('primaryRpc',payload=>response(primary,payload));
+  await page.evaluate(()=>{
+    window.ethereum={request:async payload=>{
+      const {result,error}=await window.primaryRpc(payload);
+      if(error)throw Object.assign(new Error(error.message),error);
+      return result;
+    }};
+  });
+  let wrongId=false;
+  await page.route(url,async route=>{
+    const request=route.request();
+    if(request.method()==='OPTIONS')return route.fulfill({status:204,headers});
+    assert.equal(request.method(),'POST');
+    const payload=request.postDataJSON();
+    const reply=await response(peer,payload);
+    const id=wrongId?'mismatched-id':payload.id;
+    await route.fulfill({headers,json:{jsonrpc:'2.0',id,...reply}});
+  });
+  await page.check('#v3WitnessEnabled');
+  for(const bad of ['http://witness.invalid/','https://user@witness.invalid/',url+'?query',url+'#fragment']){
+    await page.fill('#v3WitnessUrl',bad);
+    assert.match(await review(),/请填写/);
+  }
+  assert.equal(primary.calls.length+peer.calls.length,0);
+  await page.fill('#v3WitnessUrl',url);
+  await page.fill('#v3PreviousNumber',previous.blockNumber);
+  await page.fill('#v3PreviousHash',previous.blockHash);
+  const text=await review();
+  assert.match(text,/所填原区块哈希与规范链不符，交易当前已收录/);
+  assert.match(text,/双节点 finalized 标签已覆盖交易区块/);
+  assert(text.includes(wallet.multiReverted.result.blockHash));
+  assert.deepEqual(peer.unexpected,[]);
+  peer=replayNode(samples.reverted,fixture,{lag:true});
+  assert.match(await review(),/双节点 finalized 标签尚未覆盖交易区块/);
+  assert.deepEqual(peer.unexpected,[]);
+  assert.deepEqual(primary.unexpected,[]);
+  wrongId=true;
+  assert.match(await review(),/双节点核账失败/);
+  return {reIncluded:true,covered:true,lagged:true,invalidUrlsRejected:4,badIdRejected:true};
+}
+
 async function restoreReceipt(page,{file,digest},template,build){
   await page.clock.setFixedTime(new Date(template.expiresAtMs+60000));
   await page.reload();
@@ -250,10 +306,11 @@ async function restoreReceipt(page,{file,digest},template,build){
   const samples=JSON.parse(await load(build.prefix+'-receipts.json'));
   const success=await minedReceipt(page,review,samples.success,build.wallet.multiSuccess.result,false);
   const reverted=await minedReceipt(page,review,samples.reverted,build.wallet.multiReverted.result,true);
+  const witness=await witnessReceipt(page,review,samples,build.wallet);
   assert.notEqual(success.blockHash,reverted.blockHash);
   assert(await page.isDisabled('#downloadButton'));
   return {restoredAfterExpiry:true,mismatchRejected:true,maxBlockTamperRejected:true,pending:true,cancelled:true,
-    success,reverted};
+    success,reverted,witness};
 }
 
 const results=[];

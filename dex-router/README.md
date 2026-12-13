@@ -426,6 +426,7 @@ node integration/tools/acceptance/arbitrum_v3.cjs "$out/replay" dex-router/targe
 out=$(mktemp -d)
 for mode in build build-split; do
   node integration/tools/acceptance/arbitrum_v3.cjs "$out/$mode" dex-router/target/debug/examples/arbitrum_v3_harness "--$mode"
+  node frontend/test/v3-witness.mjs "$out/$mode"
   node frontend/test/v3-build-browser.mjs "$out/$mode"
 done
 ```
@@ -435,6 +436,8 @@ done
 核账回放在独立快照上使用同一模板。比较 `build.wallet.success`、`reverted`、`multiSuccess` 和 `multiReverted` 的扣款、到账、未用额度和 Gas 费。多交易分支中，另外两个测试账户在兑换前向付款人转入 7 个卖币原子单位，在兑换后向收款人转入 11 个买币原子单位。回滚分支预先抬高收款余额，触发测试代币的溢出保护，同时留出接收额外转账的空间。
 
 浏览器用回放生成的 `*-receipts.json` 复查目标交易，覆盖按块读取和逐笔读取回执。Ganache 的逐笔回执会从零开始给日志编号。测试适配器用 `eth_getLogs` 读取整块，逐条核对其余字段后使用全局序号，`indexPairs` 记录原序号和全局序号。仅限隔离的 Ganache 测试账户和标准 Transfer 事件，不证明公共节点支持、Nitro 结算或最终性。
+
+双节点回放将成功和回滚快照作为同笔交易的两条分支，使用模拟的 `latest` 和 `finalized` 标签。查看 `v3-witness.json` 中的标签落后、重新收录、回执消失和节点分歧场景。该回放未访问外部节点。
 
 #### 复跑双池拆单与预算截断
 

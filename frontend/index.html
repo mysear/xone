@@ -215,6 +215,15 @@
       <label>V3 核账包（JSON）<input id="v3ReceiptFile" type="file" accept=".json,application/json" /></label>
       <label>原核账包摘要（SHA-256）<input id="v3ExpectedHash" autocomplete="off" spellcheck="false" /></label>
       <label>交易哈希<input id="v3TransactionHash" placeholder="0x…" autocomplete="off" spellcheck="false" /></label>
+      <label class="auto-refresh"><input id="v3WitnessEnabled" type="checkbox" autocomplete="off" /> 再向第二个节点核账并检查 finalized 标签</label>
+      <fieldset id="v3WitnessOptions" hidden>
+        <legend>双节点只读核账</legend>
+        <p class="details">点击核账后，钱包节点和第二节点都会收到交易哈希、相关地址及历史状态查询。请选用与钱包不同、支持跨域访问的公共 HTTPS 节点，不要填写密钥。任一节点核验失败时不会改用单节点。</p>
+        <label>第二节点 RPC 地址<input id="v3WitnessUrl" type="url" autocomplete="off" spellcheck="false" maxlength="2048" placeholder="https://…" /></label>
+        <p class="details">如需复查，请成对填写上次查询同一交易时记录的区块高度和哈希。这里只检查所填区块是否仍在规范链上，无法证明历史收录。节点报告的 finalized 标签不代表独立验证了链上最终性。</p>
+        <label>原收录区块高度（可选，十进制）<input id="v3PreviousNumber" inputmode="numeric" maxlength="20" autocomplete="off" /></label>
+        <label>原收录区块哈希（可选）<input id="v3PreviousHash" placeholder="0x…" autocomplete="off" spellcheck="false" /></label>
+      </fieldset>
       <p class="details">点击后向浏览器钱包节点查询交易哈希和相关地址的历史状态，不签名、不广播。区块有多笔交易时，会请求整块回执，节点不支持时改为逐笔查询。</p>
       <p class="details">多笔交易的区块需用标准 ERC-20 Transfer 事件核对余额变化。若回执不全、事件与余额不符，或付款人的原生币余额变化和 nonce 无法单独归因，核账将失败。结果不保证最终性。</p>
       <button id="v3ReceiptCheck" type="button">只读核账</button>
@@ -240,6 +249,6 @@
       <div id="poolTable" class="pool-table"></div>
     </section>
   </main>
-  <script src="src/app.js?v=v3-block-receipts" type="module"></script>
+  <script src="src/app.js?v=v3-witness" type="module"></script>
 </body>
 </html>

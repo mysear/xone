@@ -1140,14 +1140,75 @@ $('v3SaveReceipt').addEventListener('click',async()=>{
   }
 });
 
-let v3ReceiptSeq=0;
+// This transport never shares the Router's authorization headers or stored settings.
+function witnessOptions(){
+  const raw=$('v3WitnessUrl').value.trim();
+  if(!/^https?:\/\/[^/]/i.test(raw) || raw.length>2048 || /[\s\\?#@]/.test(raw)) throw new Error();
+  const url=new URL(raw);
+  const local=host=>['localhost','127.0.0.1','[::1]'].includes(host);
+  if(url.username || url.password || (url.protocol!=='https:' &&
+    !(url.protocol==='http:' && local(location.hostname) && local(url.hostname)))) throw new Error();
+  const blockNumber=$('v3PreviousNumber').value.trim(),blockHash=$('v3PreviousHash').value.trim().toLowerCase();
+  if(!blockNumber && !blockHash) return {url,previous:null};
+  if(!/^[1-9]\d{0,19}$/.test(blockNumber) || BigInt(blockNumber)>=(1n<<64n) ||
+    !/^0x[0-9a-f]{64}$/.test(blockHash) || !BigInt(blockHash)) throw new Error();
+  return {url,previous:{blockNumber,blockHash}};
+}
+
+function receiptWitness(url,signal){
+  const allowed=new Set(['eth_chainId','eth_getBlockByNumber','eth_getTransactionReceipt',
+    'eth_getTransactionByHash','eth_getBlockReceipts','eth_call','eth_getCode','eth_getBalance','eth_getTransactionCount']);
+  let sequence=0,budget=32*1024*1024;
+  return {async request({method,params=[]}){
+    if(!allowed.has(method) || signal.aborted) throw new Error();
+    const id=++sequence;
+    const response=await fetch(url,{
+      method:'POST',headers:{'Content-Type':'application/json'},credentials:'omit',redirect:'error',
+      referrerPolicy:'no-referrer',cache:'no-store',signal,
+      body:JSON.stringify({jsonrpc:'2.0',id,method,params})
+    });
+    if(!response.ok || Number(response.headers.get('content-length'))>budget) throw new Error();
+    const reader=response.body.getReader(),decoder=new TextDecoder('utf-8',{fatal:true});
+    let raw='';
+    while(true){
+      const {done,value}=await reader.read();
+      if(done) break;
+      budget-=value.byteLength;
+      if(budget<0) throw new Error();
+      raw+=decoder.decode(value,{stream:true});
+    }
+    const data=JSON.parse(raw+decoder.decode());
+    if(data?.jsonrpc!=='2.0' || data.id!==id || Object.hasOwn(data,'error')===Object.hasOwn(data,'result'))
+      throw new Error();
+    if(Object.hasOwn(data,'result')) return data.result;
+    const {code,message}=data.error;
+    if(!Number.isInteger(code) || typeof message!=='string') throw new Error();
+    // Only expose known negative-control responses, never provider diagnostics.
+    const known=/^(unknown block|header not found|block not found)$/i.test(message.trim());
+    throw Object.assign(new Error(known?message.trim():''),{code});
+  }};
+}
+
+function witnessSummary(result){
+  const prior=result.prior==='UNCHANGED'?'所填原区块哈希与规范链一致':result.prior==='ORPHANED'
+    ?'所填原区块哈希与规范链不符，'+(result.status==='PENDING'?'当前暂无回执':'交易当前已收录'):'';
+  const detail=prior?' · '+prior+'（无法证明历史收录）':'';
+  if(result.status==='PENDING') return (detail||' · 双节点暂无回执')+'，请稍后重查。';
+  return detail+' · 双节点 finalized 标签'+(result.coverage==='COVERED'?'已':'尚未')+'覆盖交易区块'+
+    ' · 共同检查点 '+result.checkpoint.number+' · '+result.checkpoint.hash+' · 未独立验证最终性。';
+}
+
+let v3ReceiptSeq=0,v3ReceiptAbort;
 const v3Check=$('v3ReceiptCheck'),v3Status=$('v3ReceiptStatus');
 function resetV3Receipt(){
   ++v3ReceiptSeq;
+  v3ReceiptAbort?.abort();
+  $('v3WitnessOptions').hidden=!$('v3WitnessEnabled').checked;
   v3Check.disabled=false;
   v3Status.textContent='';
 }
-for(const id of ['v3ExpectedHash','v3TransactionHash','v3ReceiptFile']) $(id).addEventListener('input',resetV3Receipt);
+for(const id of ['v3ExpectedHash','v3TransactionHash','v3ReceiptFile','v3WitnessEnabled','v3WitnessUrl',
+  'v3PreviousNumber','v3PreviousHash']) $(id).addEventListener('input',resetV3Receipt);
 v3Check.addEventListener('click',async()=>{
   const file=$('v3ReceiptFile').files[0];
   const expected=$('v3ExpectedHash').value.trim().toLowerCase();
@@ -1156,10 +1217,21 @@ v3Check.addEventListener('click',async()=>{
     v3Status.textContent='请提供不超过 8 MiB 的核账包、64 位文件摘要及 0x 开头的交易哈希。';
     return;
   }
+  let options;
+  if($('v3WitnessEnabled').checked){
+    try{options=witnessOptions();}
+    catch{
+      v3Status.textContent='请填写无凭据、查询参数和片段的公共 HTTPS RPC 地址。原区块高度和哈希需成对填写。';
+      return;
+    }
+  }
   const seq=++v3ReceiptSeq,provider=window.ethereum;
-  let changed=false,validated=false;
-  const onChange=()=>{changed=true;};
-  const current=()=>seq===v3ReceiptSeq && !changed && window.ethereum===provider;
+  const controller=new AbortController();
+  v3ReceiptAbort=controller;
+  const timer=setTimeout(()=>controller.abort(),20000);
+  let validated=false;
+  const onChange=()=>controller.abort();
+  const current=()=>seq===v3ReceiptSeq && !controller.signal.aborted && window.ethereum===provider;
   v3Check.disabled=true;
   v3Status.textContent='正在核对核账包与原文件摘要…';
   try{
@@ -1174,23 +1246,29 @@ v3Check.addEventListener('click',async()=>{
       return;
     }
     if(provider.on && provider.removeListener) for(const event of walletEvents) provider.on(event,onChange);
-    v3Status.textContent='正在向钱包节点查询回执与历史状态…';
-    const {reviewV3Receipt}=await import('./evm-wallet.js?v=v3-block-receipts');
+    v3Status.textContent=options?'正在向两个节点核账并检查 finalized 标签…':'正在向钱包节点查询回执与历史状态…';
+    const {reviewV3Receipt,reviewV3Witness}=await import('./evm-wallet.js?v=v3-witness');
     if(!current()) throw new Error();
-    const r=await reviewV3Receipt(provider,template,quote,view,hash,current);
+    const r=options
+      ?await reviewV3Witness(provider,receiptWitness(options.url,controller.signal),template,quote,view,hash,current,options.previous)
+      :await reviewV3Receipt(provider,template,quote,view,hash,current);
     if(!current()) throw new Error();
     const b=quote.executionBinding;
     const summary=quote.chainKey+' · '+hash;
     v3Status.textContent=r.status==='PENDING'
-      ? summary+' · 暂无回执，无法确认交易是否已提交，请稍后重查。'
+      ? summary+(options?witnessSummary(r):' · 暂无回执，无法确认交易是否已提交，请稍后重查。')
       : summary+' · '+(r.status==='SUCCESS'?'执行成功':'交易已回滚')+
         ' · 区块 '+r.blockNumber+' · '+r.blockHash+' · 块内交易索引 '+r.transactionIndex+'（从 0 开始，共 '+r.transactionCount+' 笔）'+
         ' · 付款人 '+b.caller+' 实付 '+r.spent+'（'+b.sellToken+
         '），未使用额度 '+r.unusedInput+' · 收款人 '+b.recipient+' 实收 '+r.received+'（'+b.buyToken+
-        '），均为最小单位 · 回执 Gas 费 '+r.feeWei+' wei · 尚未确认最终性。';
+        '），均为最小单位 · 回执 Gas 费 '+r.feeWei+' wei'+(options?witnessSummary(r):' · 尚未确认最终性。');
   }catch{
-    if(seq===v3ReceiptSeq) v3Status.textContent=validated?'核账失败，请核对网络、历史状态和区块回执是否完整，以及余额变化能否归因。':'核账包无效或与原文件摘要不符。';
+    if(seq===v3ReceiptSeq) v3Status.textContent=!validated?'核账包无效或与原文件摘要不符。':
+      options?'双节点核账失败，请检查节点是否可用、支持跨域与历史查询，且提供一致的区块和回执。':
+      '核账失败，请核对网络、历史状态和区块回执是否完整，以及余额变化能否归因。';
   }finally{
+    clearTimeout(timer);
+    controller.abort();
     if(provider?.on && provider.removeListener) for(const event of walletEvents){
       try{provider.removeListener(event,onChange);}catch{ /* Listener only affects this review. */ }
     }

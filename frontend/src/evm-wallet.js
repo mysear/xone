@@ -448,17 +448,22 @@ function checkV3TokenBalances(rows,binding,before,after,amounts){
   verify(balance.sell===after.sell && balance.buy===after.buy);
 }
 
-async function inspectV3Receipt(provider,template,quote,chain,hash,check){
+const validHash=x=>typeof x==='string' && /^0x[0-9a-f]{64}$/.test(x) && BigInt(x)!==0n;
+
+async function inspectV3Receipt(provider,template,quote,chain,hash,check,observe){
   const {transaction:t,transactionContext:c,costs}=template;
   verify(typeof hash==='string' && /^0x[0-9a-f]{64}$/.test(hash) && BigInt(hash)!==0n &&
     await v3BuildMatches(template,quote,t.from,chain));
   check();
   const snapshot=quote.snapshotRef.block,proof=costs.arbitrumFeeEstimate?.anchor;
   const height=BigInt(snapshot.number_or_slot);
-  const block=n=>request(provider,'eth_getBlockByNumber',[quantity(n),false]);
+  const block=async n=>{
+    const header=await request(provider,'eth_getBlockByNumber',[quantity(n),false]);
+    if(observe) verify(observe(header)===BigInt(n));
+    return header;
+  };
   const anchors=()=>Promise.all([request(provider,'eth_chainId'),block(0),block(height)]);
   const [id,origin,anchor]=await anchors();
-  const validHash=x=>typeof x==='string' && /^0x[0-9a-f]{64}$/.test(x) && BigInt(x)!==0n;
   verify(height>0n && rpcInteger(id)===BigInt(c.chain_id) && snapshot.chain_key===quote.chainKey &&
     rpcInteger(origin.number)===0n && validHash(origin.hash) && rpcInteger(anchor.number)===height &&
     validHash(anchor.hash) && anchor.hash===snapshot.hash && anchor.hash!==origin.hash &&
@@ -467,7 +472,7 @@ async function inspectV3Receipt(provider,template,quote,chain,hash,check){
       rpcInteger(anchor.baseFeePerGas,256)===BigInt(proof.base_fee_per_gas))));
   check();
   const receipt=await request(provider,'eth_getTransactionReceipt',[hash]);
-  if(receipt===null) return {status:'PENDING',hash};
+  if(receipt===null) return {result:{status:'PENDING',hash},receipt};
   const number=rpcInteger(receipt.blockNumber);
   verify(number>height && validHash(receipt.blockHash) && receipt.transactionHash===hash &&
     receipt.contractAddress===null && ['0x0','0x1'].includes(receipt.status));
@@ -506,21 +511,20 @@ async function inspectV3Receipt(provider,template,quote,chain,hash,check){
       ['hash','number','timestamp','parentHash','stateRoot','baseFeePerGas','gasUsed','gasLimit'].every(k=>a[k]===b[k])) &&
     Array.isArray(canonical.transactions) && canonical.transactions.length===mined.transactions.length &&
     mined.transactions.every((id,i)=>canonical.transactions[i]===id));
-  return {status:success?'SUCCESS':'REVERTED',hash,blockHash:mined.hash,blockNumber:String(number),
+  const result={status:success?'SUCCESS':'REVERTED',hash,blockHash:mined.hash,blockNumber:String(number),
     transactionIndex:String(index),transactionCount:mined.transactions.length,
     spent:String(spent),received:String(received),feeWei:String(fee),
     unusedInput:String(BigInt(template.approvalForMaximumInput.requiredInput)-spent)};
+  return {result,receipt,mined};
 }
 
-// Historical inspection accepts expired quotes. The execution timestamp,
-// not the time of this read, governs whether a successful swap was timely.
-export async function reviewV3Receipt(provider,template,quote,chain,hash,current){
+async function timedV3Review(current,inspect){
   let closed=false,timer;
   const check=()=>verify(!closed && current()===true);
   check();
   try{
     const result=await Promise.race([
-      inspectV3Receipt(provider,...structuredClone([template,quote,chain]),hash,check),
+      inspect(check),
       new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error('回执核账超时。')),15000);})
     ]);
     check();
@@ -529,6 +533,119 @@ export async function reviewV3Receipt(provider,template,quote,chain,hash,current
     closed=true;
     clearTimeout(timer);
   }
+}
+
+// Historical inspection accepts expired quotes. The execution timestamp,
+// not the time of this read, governs whether a successful swap was timely.
+export async function reviewV3Receipt(provider,template,quote,chain,hash,current){
+  const {result}=await timedV3Review(current,check=>
+    inspectV3Receipt(provider,...structuredClone([template,quote,chain]),hash,check));
+  return result;
+}
+
+function receiptIdentity(r){
+  return r && JSON.stringify([r.transactionHash,r.transactionIndex,r.blockHash,r.blockNumber,r.from,r.to,
+    r.contractAddress,r.type,r.status,r.gasUsed,r.cumulativeGasUsed,r.effectiveGasPrice,
+    r.logs.map(log=>[log.address,log.topics,log.data,log.logIndex,log.transactionHash,log.transactionIndex,
+      log.blockHash,log.blockNumber,log.removed??false])]);
+}
+
+// A common finalized tag is only an observation by two providers. Pin the
+// sampled heights, including adjacent parent links, without claiming a full
+// ancestry proof across arbitrary distances or downloading the entire chain.
+async function inspectV3Witness(providers,template,quote,chain,hash,previous,check){
+  const anchorHeight=BigInt(quote.snapshotRef.block.number_or_slot);
+  if(previous!==null){
+    verify(typeof previous.blockNumber==='string' && /^[1-9][0-9]{0,19}$/.test(previous.blockNumber) &&
+      BigInt(previous.blockNumber)>anchorHeight && BigInt(previous.blockNumber)<(1n<<64n) &&
+      validHash(previous.blockHash) && previous.blockHash!==quote.snapshotRef.block.hash);
+  }
+  const oldHeight=previous===null?null:BigInt(previous.blockNumber);
+  const byHeight=new Map(),byHash=new Map(),headers=new Map();
+  function pin(number,digest){
+    verify(validHash(digest) && (!byHeight.has(number) || byHeight.get(number)===digest) &&
+      (!byHash.has(digest) || byHash.get(digest)===number));
+    byHeight.set(number,digest);
+    byHash.set(digest,number);
+  }
+  function observe(header){
+    const number=rpcInteger(header.number);
+    pin(number,header.hash);
+    if(number>0n) pin(number-1n,header.parentHash);
+    // Tags and numbered reads must agree with the first observation, even
+    // if a provider repeats the same hash alongside altered header fields.
+    const first=headers.get(number);
+    if(!first) headers.set(number,header);
+    else{
+      verify(['number','hash','parentHash','timestamp','stateRoot','baseFeePerGas','gasUsed','gasLimit',
+        'transactionsRoot','receiptsRoot','withdrawalsRoot','blobGasUsed','excessBlobGas','parentBeaconBlockRoot']
+        .every(k=>header[k]===first[k]));
+      if(first.transactions!==undefined || header.transactions!==undefined)
+        verify(Array.isArray(first.transactions) && Array.isArray(header.transactions) &&
+          first.transactions.length===header.transactions.length &&
+          first.transactions.every((tx,i)=>tx===header.transactions[i]));
+    }
+    return number;
+  }
+  const [left,right]=await Promise.all(providers.map(p=>inspectV3Receipt(p,template,quote,chain,hash,check,observe)));
+  check();
+  const {result,mined}=left;
+  const identity=receiptIdentity(left.receipt);
+  verify(Object.keys(result).every(k=>result[k]===right.result[k]) && receiptIdentity(right.receipt)===identity);
+  const block=(provider,tag)=>request(provider,'eth_getBlockByNumber',[tag,false]);
+  const canonical=async(provider,height)=>{
+    const header=await block(provider,quantity(height));
+    verify(observe(header)===height);
+    return header;
+  };
+  let checkpoint=null,coverage=null,prior=null;
+  const inclusion=mined?rpcInteger(mined.number):null;
+  let tags;
+  if(mined){
+    const first=await Promise.all(providers.map(p=>block(p,'finalized')));
+    check();
+    tags=first.map(observe);
+    const low=tags[0]<=tags[1]?tags[0]:tags[1];
+    checkpoint={number:String(low),hash:byHeight.get(low)};
+    coverage=low>=inclusion?'COVERED':'NOT_COVERED';
+    await Promise.all(providers.map((p,i)=>canonical(p,tags[i])));
+    check();
+  }
+  await Promise.all(providers.map(async(p,i)=>{
+    const tag=mined?observe(await block(p,'finalized')):null;
+    check();
+    if(mined) verify(tag>=tags[i]);
+    if(mined || previous){
+      const head=await block(p,'latest');
+      check();
+      const latest=observe(head);
+      verify((!mined || (latest>=tag && latest>=inclusion)) && (!previous || latest>=oldHeight));
+    }
+    const heights=new Set([0n,anchorHeight]);
+    if(previous) heights.add(oldHeight);
+    if(mined) for(const n of [tags[i],tag,BigInt(checkpoint.number),inclusion]) heights.add(n);
+    await Promise.all([...heights].map(async n=>{
+      const header=await canonical(p,n);
+      if(n===oldHeight && n!==inclusion && Array.isArray(header.transactions))
+        verify(!header.transactions.includes(hash));
+    }));
+    check();
+    const [id,receipt]=await Promise.all([request(p,'eth_chainId'),request(p,'eth_getTransactionReceipt',[hash])]);
+    verify(rpcInteger(id)===BigInt(template.transactionContext.chain_id) && receiptIdentity(receipt)===identity);
+  }));
+  if(previous){
+    const unchanged=byHeight.get(oldHeight)===previous.blockHash;
+    verify((!unchanged || inclusion===oldHeight) &&
+      (!byHash.has(previous.blockHash) || byHash.get(previous.blockHash)===oldHeight));
+    prior=unchanged?'UNCHANGED':'ORPHANED';
+  }
+  return {...result,coverage,checkpoint,prior};
+}
+
+export async function reviewV3Witness(primary,witness,template,quote,chain,hash,current,previous=null){
+  verify(primary!==witness && [primary,witness].every(p=>typeof p?.request==='function'));
+  return timedV3Review(current,check=>inspectV3Witness([primary,witness],
+    ...structuredClone([template,quote,chain,hash,previous]),check));
 }
 
 // The LM hook and factory mappings can change without changing bytecode.
