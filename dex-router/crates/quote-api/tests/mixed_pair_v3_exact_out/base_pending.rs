@@ -148,6 +148,7 @@ async fn tracked_swap(api: &Api, mock: &Mock<'_>, journal: &Path) {
     assert_eq!(item["refresh"]["status"], "SUCCESS");
     assert_eq!(item["refresh"]["revision"], 3);
     assert!(!witness.calls.lock().unwrap().is_empty());
+    tracked::check_frontend(&fresh, &page, 0, true).await;
     println!(
         "Base tracked {}: registered, pending, witness conflict and inclusion checked",
         mock.q["kind"]

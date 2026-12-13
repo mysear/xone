@@ -186,6 +186,7 @@ async fn tracked_checks(
         let fresh = tracked::reopen(api, path, genesis, &primary.url, &witness.url);
         let before = fs::read(path).unwrap();
         let mut request = json!({"refresh":true,"limit":1});
+        let request_without_checks = checks.is_none();
         let upgrade = checks.as_ref().is_some_and(|c| c["checkAllowance"] == true);
         if let Some(checks) = checks {
             request["checks"] = checks;
@@ -203,6 +204,9 @@ async fn tracked_checks(
         }
         if mode != Found || (item["status"] == "SUCCESS" && !upgrade) {
             assert!(fs::read(path).unwrap() == before);
+        }
+        if mode == Found && request_without_checks {
+            tracked::check_frontend_proofs(&fresh).await;
         }
     }
     let resume = json!({"transactionHash":obs.receipt["transactionHash"],
@@ -310,6 +314,7 @@ async fn tracked_swaps(
     assert_eq!(page["items"][0]["status"], "REGISTERED");
     assert_eq!(page["items"][1]["status"], "SUCCESS");
     assert_eq!(page["nextAfter"], expected[3].0);
+    tracked::check_frontend(&fresh, &page, 1, false).await;
     drop(fresh);
     let (case, row) = cases
         .iter()

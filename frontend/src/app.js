@@ -1,5 +1,5 @@
 import {createWalletRegistry,connectWallet,signPreparedTransaction} from './wallet.js';
-import {receiptStates as states, trackedPageMatches, trackedReceiptMatches, executionBindingMatches, executionBindingRows, headPolicy, encodeQuoteRequest, parseQuoteResponse, quoteFreshnessMatches, quoteFreshnessRows, quoteRequest, quoteStateMessage, quoteBudgetText, retryAfterSeconds, quoteVerificationMatches, quoteFeesMatch, quoteFeeRows, sharedSingleRouteRows, orderedSingleRouteRows, solanaSingleRouteRows, quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, tridentBuildAvailable, tridentBuildMatches, singleBuildAvailable, singleBuildMatches, encodeTransactionTemplate, estimateCandidatePools, poolQuoteModes, poolCombinationText, poolSnapshotPath, poolSnapshotMatches, snapshotView, snapshotHistoryGaps, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, solanaPreparationMatches, solanaPriorityText, solanaAtomicPreparationAvailable, solanaAtomicPreparationMatches, solanaAtomicSimulationAvailable, evmPreparationPools, evmPreparationMatches, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=solana-history';
+import {evmTrackedPageMatches, evmReceiptText, evmReceiptStates, receiptStates as states, trackedPageMatches, trackedReceiptMatches, executionBindingMatches, executionBindingRows, headPolicy, encodeQuoteRequest, parseQuoteResponse, quoteFreshnessMatches, quoteFreshnessRows, quoteRequest, quoteStateMessage, quoteBudgetText, retryAfterSeconds, quoteVerificationMatches, quoteFeesMatch, quoteFeeRows, sharedSingleRouteRows, orderedSingleRouteRows, solanaSingleRouteRows, quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, tridentBuildAvailable, tridentBuildMatches, singleBuildAvailable, singleBuildMatches, encodeTransactionTemplate, estimateCandidatePools, poolQuoteModes, poolCombinationText, poolSnapshotPath, poolSnapshotMatches, snapshotView, snapshotHistoryGaps, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, solanaPreparationMatches, solanaPriorityText, solanaAtomicPreparationAvailable, solanaAtomicPreparationMatches, solanaAtomicSimulationAvailable, evmPreparationPools, evmPreparationMatches, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=evm-history';
 const $ = id => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 const state = {metadata:{chains:[]}, optionsSeq:0, quoteSeq:0, prepareSeq:0, estimating:false, estimate:null, quote:null, preparation:null, transactionTemplate:null, independent:null, independentAbort:null, timer:null, debounce:null, optionsAbort:null, quoteAbort:null, prepareAbort:null};
@@ -780,6 +780,7 @@ function connectionChanged() {
   error('');
   clearReceiptContext();
   resetHistory();
+  resetEvmHistory();
   state.optionsAbort?.abort();
   invalidate();
   state.metadata={chains:[]};
@@ -1063,4 +1064,136 @@ $('walletSubmit').addEventListener('click',async()=>{
   }finally{walletState.submitting=false;refreshWalletActions();historyControls();}
 });
 
+// This panel follows externally signed builds only. Keep its cursor and node
+// observations separate from both the current quote and the Solana wallet.
+const evmHistory={cursors:[],page:null,pending:null};
+const evmChain=$('evmHistoryChain'), evmStatus=$('evmHistoryStatus'), evmDetail=$('evmHistoryReceipt');
+const evmItems=$('evmHistoryItems'), evmChecks=$('evmHistoryChecks');
+function evmControls(){
+  const busy=Boolean(evmHistory.pending);
+  const {page,cursors}=evmHistory;
+  evmChecks.disabled=busy;
+  $('evmHistoryLoad').disabled=busy;
+  $('evmHistoryRefresh').disabled=busy || !page;
+  $('evmHistoryPrev').disabled=busy || cursors.length<2;
+  $('evmHistoryNext').disabled=busy || !page?.nextAfter;
+  $('evmHistoryContinue').hidden=!page?.stopped;
+  $('evmHistoryContinue').disabled=busy || !page?.stopped;
+  for(const button of evmItems.querySelectorAll('button')) button.disabled=busy;
+}
+function resetEvmHistory(){
+  evmHistory.pending?.abort();
+  evmHistory.pending=null;
+  evmHistory.page=null;
+  evmHistory.cursors=[];
+  evmDetail.textContent='';
+  evmStatus.textContent='查询首页可查看已登记的交易。';
+  evmItems.replaceChildren();
+  for(const input of evmChecks.querySelectorAll('input')){
+    input.checked=false;
+    input.disabled=input.name==='checkAllowance' && evmChain.value!=='evm:43114' ||
+      input.name==='checkPoolBalances' && evmChain.value!=='evm:8453';
+    input.closest('label').hidden=input.disabled;
+  }
+  evmControls();
+}
+function evmSummary(observation){
+  return `${evmReceiptStates[observation.status]} · 版本 ${observation.revision} · 重组 ${observation.reorganizations} 次`;
+}
+function evmRow(row){
+  const li=document.createElement('li'), info=document.createElement('span');
+  const label=document.createElement('strong');
+  label.textContent='日志 · '+evmSummary(row);
+  info.append(label);
+  if(row.refresh){
+    const message=row.refresh.error ? `复查失败（${row.refresh.error}），保留日志记录` : '本次观察 · '+evmSummary(row.refresh);
+    info.append(document.createElement('br'),message);
+  }
+  info.append(document.createElement('br'),'交易 '+row.transactionHash);
+  const button=document.createElement('button');
+  button.type='button';
+  button.className='evm-history-open secondary';
+  button.textContent='核对回执';
+  button.addEventListener('click',()=>{
+    if(li.isConnected) queryEvmHistory(evmHistory.cursors,true,row);
+  });
+  li.append(info,button);
+  return li;
+}
+function renderEvmHistory(message){
+  const {page,cursors}=evmHistory;
+  evmItems.replaceChildren(...page.items.map(evmRow));
+  const failed=page.items.filter(item=>item.refresh?.error).length;
+  evmStatus.textContent=`第 ${cursors.length} 页 · ${page.items.length} 笔记录 · ${message}`+
+    (failed?` · ${failed} 笔复查失败`:'')+
+    (page.stopped?` · 本批已暂停（${page.stopped}），可从下一笔继续刷新。`:'');
+}
+async function queryEvmHistory(cursors,refresh=false,row=null){
+  const chainKey=evmChain.value, connection=connectionRevision;
+  if(evmHistory.pending || !cursors.length || connection.key!==connectionKey()) return;
+  if(coolingDown()){evmStatus.textContent='Router 正在限流，请稍后重试。';return;}
+  const route=chainKey==='evm:8453' ? 'base-split' : chainKey==='evm:43114' ? 'lfj' : null;
+  if(!route) return;
+  const checks={};
+  if(refresh){
+    for(const input of evmChecks.querySelectorAll('input:checked:enabled')) checks[input.name]=true;
+  }
+  const params=row ? {
+    transactionHash:row.transactionHash,bindingHash:row.bindingHash,persist:true,checkPending:true,...checks
+  } : {chainKey,limit:4,after:cursors.at(-1),refresh};
+  if(!row && Object.keys(checks).length) params.checks=checks;
+  const controller=new AbortController();
+  const current=()=>evmHistory.pending===controller && connection===connectionRevision &&
+    connection.key===connectionKey() && chainKey===evmChain.value;
+  evmHistory.pending=controller;
+  evmControls();
+  evmDetail.textContent='';
+  evmStatus.textContent=row?'正在核对回执…':refresh?'正在逐笔复查…':'正在读取日志…';
+  const timeout=setTimeout(()=>controller.abort(),65000);
+  try{
+    const path=row ? route+'/receipt' : 'evm/tracked';
+    const result=await request('/v1/transactions/'+path,{
+      method:'POST',body:JSON.stringify(params),signal:controller.signal,isCurrent:current
+    });
+    if(!current()) return;
+    if(row){
+      const detail=evmReceiptText(result,chainKey,row);
+      if(Object.keys(checks).some(key=>result.journal[key]!==true))
+        throw new Error('回执未包含所选检查要求');
+      const {revision,reorganizations}=result.journal;
+      row.refresh={status:result.status,revision,reorganizations};
+      renderEvmHistory('已核对所选交易');
+      evmDetail.textContent=detail;
+      evmDetail.scrollIntoView({block:'nearest'});
+    }else{
+      if(!evmTrackedPageMatches(result,params)) throw new Error('交易列表与查询条件不一致');
+      evmHistory.page=result;
+      evmHistory.cursors=cursors;
+      renderEvmHistory(refresh?'已返回复查结果':'本地快照');
+    }
+  }catch(e){
+    if(!current()) return;
+    const reason=e.name==='AbortError'?'超时':e.message;
+    if(row){
+      renderEvmHistory('单笔核对失败，保留上次结果');
+      evmDetail.textContent=`交易 ${row.transactionHash} 核对失败（${reason}）`;
+    }else{
+      evmStatus.textContent=`查询失败（${reason}）`+(evmHistory.page?'，仍显示上次查询结果。':'');
+    }
+  }finally{
+    clearTimeout(timeout);
+    if(evmHistory.pending===controller){evmHistory.pending=null;evmControls();}
+  }
+}
+evmChain.addEventListener('change',resetEvmHistory);
+$('evmHistoryLoad').addEventListener('click',()=>queryEvmHistory([undefined]));
+$('evmHistoryRefresh').addEventListener('click',()=>queryEvmHistory(evmHistory.cursors,true));
+$('evmHistoryPrev').addEventListener('click',()=>queryEvmHistory(evmHistory.cursors.slice(0,-1)));
+for(const id of ['evmHistoryNext','evmHistoryContinue']){
+  $(id).addEventListener('click',()=>{
+    const next=evmHistory.page?.nextAfter;
+    if(next) queryEvmHistory([...evmHistory.cursors,next],id==='evmHistoryContinue');
+  });
+}
+resetEvmHistory();
 loadOptions();

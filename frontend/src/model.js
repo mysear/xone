@@ -1505,6 +1505,167 @@ export function failedFeeText(receipt) {
 }
 
 const isAmount = value => typeof value === 'string' && /^(0|[1-9][0-9]{0,77})$/.test(value) && BigInt(value) < (1n << 256n);
+
+export const evmReceiptStates=Object.freeze({
+  REGISTERED:'已登记，发送情况未知', NOT_OBSERVED:'节点未观察到交易', PENDING:'待打包',
+  SUCCESS:'执行成功', REVERTED:'执行回滚'
+});
+const evmHash=value=>typeof value==='string' && value.startsWith('0x') &&
+  digestHex(value.slice(2)) && BigInt(value)!==0n;
+const blockQuantity=value=>typeof value==='string' && /^0x(0|[1-9a-f][0-9a-f]{0,15})$/.test(value);
+function trackedKeys(row){
+  return evmHash(row?.transactionHash) && digestHex(row.bindingHash) &&
+    typeof row.quoteId==='string' && digestHex(row.quoteId.replace(/^xo-/,''));
+}
+function observationMatches(row,previous){
+  if(typeof row?.status!=='string' || !Object.hasOwn(evmReceiptStates,row.status) ||
+      !Number.isSafeInteger(row.revision) || !Number.isSafeInteger(row.reorganizations) ||
+      row.reorganizations<0) return false;
+  if(row.status==='REGISTERED') return !previous && row.revision===0 && row.reorganizations===0;
+  if(row.revision<=row.reorganizations) return false;
+  if(!previous) return true;
+  const delta=row.revision-previous.revision, lost=row.reorganizations-previous.reorganizations;
+  return lost>=0 && delta>=lost && (delta>0 || row.status===previous.status);
+}
+
+export function evmTrackedPageMatches(page,{chainKey,limit=4,refresh=false,after}){
+  if(!['evm:8453','evm:43114'].includes(chainKey) || page?.chainKey!==chainKey ||
+      !Number.isInteger(limit) || limit<1 || limit>16 || !Array.isArray(page.items) ||
+      page.items.length>limit || (after!==undefined && !evmHash(after))) return false;
+  let cursor=after || '';
+  for(const item of page.items){
+    if(!trackedKeys(item) || item.transactionHash<=cursor || !observationMatches(item) ||
+        ['binding','signedTransaction','transaction','settlement','fees'].some(key=>key in item)) return false;
+    const result=item.refresh;
+    if(!refresh){
+      if(result!==null) return false;
+    }else if(result && Object.hasOwn(result,'error')){
+      if(Object.keys(result).length!==1 || typeof result.error!=='string' || !/^[A-Z0-9_]{1,80}$/.test(result.error)) return false;
+    }else if(!observationMatches(result,item)) return false;
+    cursor=item.transactionHash;
+  }
+  // A quota or deadline stop resumes after the last attempted row, even
+  // when the underlying snapshot would otherwise have no following page.
+  if(page.stopped!==null) return refresh && ['RATE_LIMITED','SIMULATION_TIMEOUT'].includes(page.stopped) &&
+    page.items.length>0 && page.items.length<limit && page.nextAfter===cursor;
+  return page.nextAfter===null || (page.items.length===limit && page.nextAfter===cursor);
+}
+
+function requireReceipt(ok){
+  if(!ok) throw new Error('节点回执与已登记交易或结算数据不一致');
+}
+function baseSettlementLines(s){
+  const f=s.fees;
+  requireReceipt(s.feeModel==='JOVIAN' && Number.isSafeInteger(s.gasUsed) && s.gasUsed>0 &&
+    [s.sellToken,s.buyToken,s.recipient].every(evmAddress) && s.sellToken!==s.buyToken &&
+    isAmount(s.unspentLimit) && f && [f.effective_gas_price,f.execution_fee,f.l1_data_fee,
+      f.operator_fee,f.gross_charge,f.upfront_charge,f.total_gas_refund].every(isAmount));
+  requireReceipt(BigInt(s.gasUsed)*BigInt(f.effective_gas_price)===BigInt(f.execution_fee) &&
+    BigInt(f.execution_fee)+BigInt(f.l1_data_fee)+BigInt(f.operator_fee)===BigInt(f.gross_charge) &&
+    BigInt(f.gross_charge)+BigInt(f.total_gas_refund)===BigInt(f.upfront_charge));
+  return [
+    '交易 '+s.sellToken+' → '+s.buyToken+' · 收款 '+s.recipient,
+    '未使用输入额度 '+s.unspentLimit+'（最小单位）',
+    '网络费 '+f.gross_charge+' wei · 执行费 '+f.execution_fee+' · L1 数据费 '+f.l1_data_fee+' · 运营费 '+f.operator_fee,
+    '预扣费用退回 '+f.total_gas_refund+' wei'
+  ];
+}
+function lfjSettlementLines(s){
+  requireReceipt(unsigned64(s.gasUsed) && s.gasUsed!=='0' && unsigned64(s.nonce) &&
+    [s.effectiveGasPrice,s.nativeFee,s.intermediateDelivered,s.intermediateSpent,s.intermediateSurplus].every(isAmount) &&
+    BigInt(s.gasUsed)*BigInt(s.effectiveGasPrice)===BigInt(s.nativeFee) &&
+    BigInt(s.intermediateSpent)+BigInt(s.intermediateSurplus)===BigInt(s.intermediateDelivered) &&
+    (s.status!=='REVERTED' || s.intermediateDelivered==='0'));
+  const lines=['网络费 '+s.nativeFee+' wei'];
+  if(s.intermediateDelivered!=='0') lines.push('中间币交付 '+s.intermediateDelivered+
+    ' · 第二跳支出 '+s.intermediateSpent+' · 中间币退款 '+s.intermediateSurplus+'（最小单位）');
+  return lines;
+}
+function evmEvidenceLines(result,included,base){
+  const {journal:j,witness,finality,receiptCommitment,stateProof,tokenProof}=result;
+  const checks=[];
+  requireReceipt(typeof j.checkWitness==='boolean' && typeof j.checkBalances==='boolean' &&
+    [j.checkFinality,j.checkStateProof,j.checkTokenProof,j.checkAllowance,j.checkPoolBalances]
+      .every(flag=>flag===undefined || typeof flag==='boolean') &&
+    !(base ? j.checkAllowance : j.checkPoolBalances) &&
+    (!(j.checkPoolBalances || j.checkAllowance || (base && j.checkWitness)) || j.checkBalances) &&
+    Boolean(j.checkStateProof)===(stateProof!==undefined) && Boolean(j.checkTokenProof)===(tokenProof!==undefined));
+  // The HTTP handler checks the tries. Keep its summaries tied to the same
+  // inclusion block and state root, and on Avalanche the same Coreth anchor.
+  if(j.checkStateProof){
+    requireReceipt(included && j.checkBalances && stateProof?.blockHash===result.blockHash &&
+      evmHash(stateProof.stateRoot));
+    if(!base) requireReceipt(evmHash(receiptCommitment?.anchorHash) &&
+      stateProof.anchorHash===receiptCommitment.anchorHash);
+  }
+  if(j.checkTokenProof){
+    requireReceipt(j.checkStateProof && (!base || j.checkPoolBalances) &&
+      tokenProof?.blockHash===result.blockHash && tokenProof.stateRoot===stateProof.stateRoot &&
+      (base || tokenProof.anchorHash===receiptCommitment.anchorHash));
+  }
+  if(j.checkWitness){
+    requireReceipt(witness?.matched===true && witness.sources===2);
+    checks.push('双节点一致');
+  }
+  if(j.checkFinality){
+    requireReceipt(included && j.checkWitness);
+    if(base) requireReceipt(finality?.finalizedTagCoversReceipt===true &&
+      evmHash(finality.blockHash) && blockQuantity(finality.blockNumber) &&
+      BigInt(finality.blockNumber)>=BigInt(result.blockNumber));
+    else requireReceipt(finality?.finalizedTagCoversAnchor===true &&
+      evmHash(finality.commonHash) && blockQuantity(finality.commonNumber) &&
+      evmHash(finality.anchorHash) && blockQuantity(finality.anchorNumber) &&
+      finality.anchorHash===receiptCommitment?.anchorHash && finality.anchorNumber===receiptCommitment.anchorNumber &&
+      BigInt(finality.commonNumber)>=BigInt(finality.anchorNumber));
+    checks.push('双节点 finalized 检查点覆盖'+(base?'收录区块':'回执锚点'));
+  }
+  if(included){
+    const balances=result.settlement.balances;
+    for(const [flag,proof,label] of [
+      [j.checkBalances,balances,'账户余额'],[j.checkPoolBalances,balances?.poolAudit,'池余额'],
+      [j.checkAllowance,balances?.allowance,'授权额度'],[j.checkStateProof,result.stateProof,'状态证明'],
+      [j.checkTokenProof,result.tokenProof,'代币证明']
+    ]){
+      if(!flag) continue;
+      requireReceipt(proof && typeof proof==='object' && !Array.isArray(proof) && Object.keys(proof).length>0);
+      checks.push(label);
+    }
+  }
+  return ['节点观测 · 未声明最终确认或报价验证',...(checks.length?['已复核 '+checks.join('、')]:[])];
+}
+
+export function evmReceiptText(result,chainKey,row){
+  const base=chainKey==='evm:8453', j=result?.journal;
+  const prior=row?.refresh?.status ? row.refresh : row;
+  requireReceipt((base || chainKey==='evm:43114') && result?.chainKey===chainKey &&
+    trackedKeys(row) && result.transactionHash===row.transactionHash && result.bindingHash===row.bindingHash &&
+    result.quoteId===row.quoteId && evmHash(result.genesisHash) && result.authority==='NODE_OBSERVATION' &&
+    result.bindingSource==='SIGNED_BUILD' && result.quoteVerified===false && result.finalized===false &&
+    result.submitted===false && result.broadcast===false && result.verified===false &&
+    j?.recovered===true && j.checkPending===true && observationMatches(prior) &&
+    observationMatches({status:result.status,revision:j.revision,reorganizations:j.reorganizations},prior));
+  const {status,settlement:s,pending:p}=result;
+  const included=status==='SUCCESS' || status==='REVERTED';
+  const lines=[evmReceiptStates[status]+' · '+chainKey,'交易哈希 '+row.transactionHash,'报价 '+row.quoteId];
+  if(included){
+    requireReceipt(p===null && evmHash(result.blockHash) && blockQuantity(result.blockNumber) &&
+      result.blockNumber!=='0x0' && blockQuantity(result.transactionIndex) && s?.status===status &&
+      isAmount(s.spent) && isAmount(s.received) &&
+      (status==='REVERTED' ? s.spent==='0' && s.received==='0' : s.spent!=='0' && s.received!=='0'));
+    lines.push('收录区块 '+BigInt(result.blockNumber)+' · '+result.blockHash,
+      '实际支出 '+s.spent+' · 实际到账 '+s.received+'（代币最小单位）',
+      ...(base?baseSettlementLines(s):lfjSettlementLines(s)));
+  }else{
+    requireReceipt(s===null && result.blockHash===null && result.blockNumber===null && result.transactionIndex===null);
+    if(status==='PENDING'){
+      requireReceipt(unsigned64(p?.nonce) && unsigned64(p.gasLimit) && p.gasLimit!=='0' &&
+        isAmount(p.maxFeePerGas) && isAmount(p.maxPriorityFeePerGas) && BigInt(p.maxFeePerGas)>=BigInt(p.maxPriorityFeePerGas));
+      lines.push('nonce '+p.nonce+' · Gas 上限 '+p.gasLimit+' · 最高单价 '+p.maxFeePerGas+' wei');
+    }else requireReceipt(p===null);
+    lines.push('暂无收录回执，实际收付和费用未知');
+  }
+  return [...lines,...evmEvidenceLines(result,included,base)].join('\n');
+}
 const arbitrumScope = 'LOCAL_EVM_WITH_ARBITRUM_L1_ESTIMATE';
 const pricedDebit = costs => costs.chainFeeCompleteness === arbitrumScope ?
   costs.estimatedPayerNetNativeDebit : costs.payerNetNativeDebit;

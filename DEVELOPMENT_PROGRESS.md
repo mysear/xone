@@ -2232,6 +2232,12 @@ Base 双池与 Avalanche 单池、双跳核签请求支持 `persistBinding`。�
 
 [前端单测](integration/artifacts/local/execution-round40.xcuBks/finalunit248.log)通过 81 项。[受控浏览器](integration/artifacts/local/execution-round40.xcuBks/finalhistory248/result.json)覆盖分页、错误隔离、迟到响应、禁用会话存储和连接切换，9 次列表请求、1 次单查、0 次广播。[本地 Router 联调](integration/artifacts/local/execution-round40.xcuBks/finalnative248/result.json)通过 16 项检查，另从日志找回五笔原程序执行的交易，逐笔核对签名、收付、网络费和发送次数。[失败费用与对照交易](integration/artifacts/local/execution-round40.xcuBks/finalfailed248/result.json)通过 13 项检查。仅使用本地受控钱包和节点，未向主网广播。
 
+### 真实兑换第四十一轮（2026-12-13）
+
+[找回 EVM 交易](frontend/README.md#找回-evm-交易)接入 Base 双池与 Avalanche LFJ 单池、双跳已登记交易。管理员可按链读取日志、翻页、批量刷新、从最后已尝试的交易续查，或按单笔绑定核对收付与退款。单笔展示区分登记、待打包、未观察、成交和回滚。前端用整数核对两链费用，关联状态与代币证明的收录块、状态根和 Avalanche 锚点。证明本身由 Router 校验。
+
+[前端单测](integration/artifacts/local/execution-round41.i0DZfz/finalunit249.log)通过 87 项。[EVM 浏览器](integration/artifacts/local/execution-round41.i0DZfz/finalevm249/result.json)和 [Solana 浏览器](integration/artifacts/local/execution-round41.i0DZfz/finalhistory249/result.json)采用受控响应，均未触发广播。[Base](integration/artifacts/local/execution-round41.i0DZfz/finalbase249.log)、[Avalanche 单池](integration/artifacts/local/execution-round41.i0DZfz/finalsingle249.log)和[双跳](integration/artifacts/local/execution-round41.i0DZfz/finalmixed249.log)签名专项通过。本地 Router 返回的 6 组普通响应和 6 组带证明响应通过[前端契约检查](frontend/test/evm-history-contract.mjs)。独立验收另验证 96 项断言。签名和节点数据仅用于本地回放，外部钱包广播及主网结算待现场验收。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

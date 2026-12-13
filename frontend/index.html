@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>XONE Quote Playground</title>
-  <link rel="stylesheet" href="src/styles.css?v=solana-history" />
+  <link rel="stylesheet" href="src/styles.css?v=evm-history" />
 </head>
 <body>
   <main class="shell">
@@ -65,6 +65,41 @@
               <button id="historyNext" type="button" class="secondary" disabled>下一页</button>
             </div>
           </details>
+          <details id="evmHistory">
+            <summary>找回 EVM 交易</summary>
+            <p class="details">管理员可查此 Router 核签并登记的交易，包括其他钱包的记录。登记不代表已广播。查询和翻页只读本地日志，刷新和核对会向节点查询并保存结果，不会签名或广播。</p>
+            <label>交易网络
+              <select id="evmHistoryChain">
+                <option value="evm:8453">Base · V3 拆单</option>
+                <option value="evm:43114">Avalanche · LFJ 单池与双跳</option>
+              </select>
+            </label>
+            <fieldset id="evmHistoryChecks">
+              <legend>刷新和单笔核对时追加检查</legend>
+              <div>
+                <label class="auto-refresh"><input type="checkbox" name="checkBalances" /> 账户余额</label>
+                <label class="auto-refresh"><input type="checkbox" name="checkWitness" /> 双节点见证</label>
+                <label class="auto-refresh"><input type="checkbox" name="checkFinality" /> 最终性</label>
+                <label class="auto-refresh"><input type="checkbox" name="checkStateProof" /> 状态证明</label>
+                <label class="auto-refresh"><input type="checkbox" name="checkTokenProof" /> 代币证明</label>
+                <label class="auto-refresh"><input type="checkbox" name="checkPoolBalances" /> 池余额</label>
+                <label class="auto-refresh" hidden><input type="checkbox" name="checkAllowance" disabled /> 授权额度</label>
+              </div>
+              <small>取消勾选不会撤销日志中已有的检查要求。</small>
+            </fieldset>
+            <div class="execution-buttons">
+              <button id="evmHistoryLoad" type="button" class="secondary">查询首页</button>
+              <button id="evmHistoryRefresh" type="button" class="secondary" disabled>刷新本页</button>
+            </div>
+            <p id="evmHistoryStatus" class="details" aria-live="polite">查询首页可查看已登记的交易。</p>
+            <ul id="evmHistoryItems" aria-label="EVM 已登记交易"></ul>
+            <div class="execution-buttons">
+              <button id="evmHistoryPrev" type="button" class="secondary" disabled>上一页</button>
+              <button id="evmHistoryNext" type="button" class="secondary" disabled>下一页</button>
+              <button id="evmHistoryContinue" type="button" class="secondary" hidden>继续刷新</button>
+            </div>
+            <p id="evmHistoryReceipt" class="details" aria-live="polite"></p>
+          </details>
         </div>
       </div></section>
     </section>
@@ -89,6 +124,6 @@
       <div id="poolTable" class="pool-table"></div>
     </section>
   </main>
-  <script src="src/app.js?v=solana-history" type="module"></script>
+  <script src="src/app.js?v=evm-history" type="module"></script>
 </body>
 </html>

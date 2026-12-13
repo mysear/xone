@@ -248,6 +248,7 @@ pub(super) async fn verify(api: &Api, mock: &Mock<'_>, journal: &Path) {
     ] {
         assert_eq!(result["journal"][flag], true, "{flag}");
     }
+    tracked::check_frontend_proofs(&fresh).await;
     println!(
         "Base token proof {}: balance, allowance, storage, proxy, runtime and dual restart checks",
         mock.q["kind"]

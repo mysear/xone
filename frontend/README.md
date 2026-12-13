@@ -138,6 +138,16 @@ export XONE_API_EVM_PREPARATION_DIR="$(mktemp -d)"
 unset XONE_API_EVM_PREPARATION_DIR
 ```
 
+### 找回 EVM 交易
+
+在「交易回执」中展开「找回 EVM 交易」，选择 Base 或 Avalanche。此入口供管理员核对同一 Router 中通过 `persistBinding` 登记的交易，可能包含其他钱包的记录。登记只说明 Router 已核对外部签名与交易绑定。签名和广播由外部钱包完成。
+
+查询首页和翻页只读本地日志，每页最多四笔，按交易哈希升序排列。刷新时区分原记录和本次节点观察。遇到限流或超时中断时，下一页从最后一笔已尝试的交易之后继续。单项失败时请检查提示，再单独核对该笔。交易未被节点观察到时，无法据此判断是否已经广播。
+
+单笔核账使用登记的交易哈希和绑定摘要，向 Router 查询并保存观察结果。成交金额以代币最小单位显示，原生网络费以 wei 显示。回滚仍可能产生网络费。节点显示交易已收录后，仍需单独核对最终性。
+
+可选检查会增加节点读取量。Base 可核对逐池余额，Avalanche 可核对授权额度。状态证明、代币证明和终局检查有额外的区块位置和节点要求。已保存的检查不会因取消勾选而关闭。详见 [Router 的交易跟踪说明](../dex-router/README.md)。
+
 ### V4、Infinity 和 Curve NG 未签名交易模板
 
 只对当前报价视图已配置执行器的单池路线开放下载。Uniswap V4 和 Pancake Infinity CL、Bin 支持 ExactIn 与 ExactOut，Curve StableSwap NG 仅支持 ExactIn。前端从报价和池元数据重建合约调用，核对执行器、付款人、收款人、资产、限额、期限和费用。Curve NG 的买卖索引取自池的完整资产列表。

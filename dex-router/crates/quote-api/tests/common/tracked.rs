@@ -40,10 +40,16 @@ pub fn assert_private(value: &Value) {
 }
 
 pub async fn request(api: &Api, token: &str, body: Value, expected: u16) -> Value {
+    let value = post(api, token, "/v1/transactions/evm/tracked", body, expected).await;
+    assert_private(&value);
+    value
+}
+
+async fn post(api: &Api, token: &str, path: &str, body: Value, expected: u16) -> Value {
     let response = api
         .handler()
         .oneshot(
-            Request::post("/v1/transactions/evm/tracked")
+            Request::post(path)
                 .header("authorization", format!("Bearer {token}"))
                 .header("content-type", "application/json")
                 .body(Body::from(body.to_string()))
@@ -54,9 +60,49 @@ pub async fn request(api: &Api, token: &str, body: Value, expected: u16) -> Valu
     let status = response.status().as_u16();
     let data = to_bytes(response.into_body(), 64 * 1024).await.unwrap();
     let value: Value = serde_json::from_slice(&data).unwrap();
-    assert_private(&value);
     assert_eq!(status, expected, "{}", value["error"]);
     value
+}
+
+// The browser receives only public journal summaries and receipt responses.
+// Exercise the real handlers again using the same recovery keys as the UI.
+pub async fn check_frontend(api: &Api, page: &Value, index: usize, refresh: bool) {
+    run_frontend(api, page, index, refresh, false).await;
+}
+
+pub async fn check_frontend_proofs(api: &Api) {
+    if std::env::var_os("XONE_EVM_HISTORY_CHECK").is_some() {
+        let snapshot = page(api, json!({})).await;
+        run_frontend(api, &snapshot, 0, false, true).await;
+    }
+}
+
+async fn run_frontend(api: &Api, page: &Value, index: usize, refresh: bool, proofs: bool) {
+    use std::process::{Command, Stdio};
+    let Some(script) = std::env::var_os("XONE_EVM_HISTORY_CHECK") else {
+        return;
+    };
+    let path = match page["chainKey"].as_str().unwrap() {
+        "evm:8453" => "/v1/transactions/base-split/receipt",
+        "evm:43114" => "/v1/transactions/lfj/receipt",
+        _ => unreachable!(),
+    };
+    let row = &page["items"][index];
+    let body = json!({"transactionHash":row["transactionHash"],"bindingHash":row["bindingHash"],
+        "persist":true,"checkPending":true});
+    let receipt = post(api, &api.config.token, path, body, 200).await;
+    assert_eq!(receipt["status"], "SUCCESS");
+    let mut child = Command::new("node")
+        .arg(script)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    serde_json::to_writer(
+        child.stdin.take().unwrap(),
+        &json!({"page":page,"index":index,"refresh":refresh,"receipt":receipt,"proofs":proofs}),
+    )
+    .unwrap();
+    assert!(child.wait().unwrap().success());
 }
 
 pub async fn page(api: &Api, params: Value) -> Value {
