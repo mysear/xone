@@ -780,6 +780,7 @@ function preparedControls(){
   $('router02Sign').disabled=approval.disabled || !approval.checked;
   $('router02SignCancel').disabled=!router02Signing;
   $('router02SignedDownload').disabled=!router02Signing?.wire || !!router02Signing.downloading;
+  $('router02ReceiptDownload').disabled=$('router02SignedDownload').disabled;
 }
 function disconnectPreparedWallet(message=''){
   const wallet=preparedWallet;
@@ -888,6 +889,7 @@ $('preparedVerify').addEventListener('toggle',()=>{
 });
 function discardRouter02Signature(message=''){
   const item=router02Signing;
+  $('router02ReceiptDigest').textContent='';
   $('router02SignTrust').checked=false;
   if(!item) return;
   router02Signing=null;
@@ -942,7 +944,7 @@ $('router02Sign').addEventListener('click',async()=>{
       if(!current()) throw new Error();
     }
     await checkPreparation(p,q);
-    const {signRouter02Wallet}=await import('./evm-wallet.js?v=router02-sign');
+    const {signRouter02Wallet}=await import('./evm-wallet.js?v=router02-receipt');
     if(!current()) throw new Error();
     const {transactionHash:hash,signedTransaction:wire}=await signRouter02Wallet(
       provider,p,q,preparedEvmFields(),chain(),evmFees(),current);
@@ -966,9 +968,9 @@ $('router02Sign').addEventListener('click',async()=>{
     if(router02Signing===item) discardRouter02Signature('钱包复核、签名或核验未通过。若已发送，Router 可能已收到签名原文。');
   }
 });
-$('router02SignedDownload').addEventListener('click',async()=>{
+async function downloadRouter02(receipt){
   const item=router02Signing;
-  if(!item?.wire || $('router02SignedDownload').disabled) return;
+  if(!item?.wire || item.downloading) return;
   item.downloading=true;
   preparedControls();
   let timer;
@@ -980,15 +982,35 @@ $('router02SignedDownload').addEventListener('click',async()=>{
     ]);
     if(!item.current() || !Array.isArray(accounts) || accounts[0]?.toLowerCase()!==item.caller ||
         network?.toLowerCase()!==item.network) throw new Error();
+    let blob;
+    if(receipt){
+      const {router02ReviewPackage}=await import('./evm-wallet.js?v=router02-receipt');
+      if(!item.current()) throw new Error();
+      const pack=await router02ReviewPackage(state.preparation,state.quote,preparedEvmFields(),chain(),evmFees(),item.hash);
+      blob=new Blob([encodeTransactionTemplate(pack)],{type:'application/json'});
+      if(blob.size>receiptLimit) throw new Error();
+      const digest=await receiptDigest(await blob.arrayBuffer());
+      if(!item.current()) throw new Error();
+      $('router02ReceiptDigest').textContent=digest;
+    }else blob=new Blob([item.wire],{type:'text/plain'});
     const a=document.createElement('a');
-    const url=URL.createObjectURL(new Blob([item.wire],{type:'text/plain'}));
-    a.href=url;a.download='xone-router02-'+item.hash+'.txt';
-    discardRouter02Signature($('preparedStatus').textContent);
+    const url=URL.createObjectURL(blob);
+    a.href=url;
+    a.download=receipt?'xone-router02-receipt-'+item.hash+'.json':'xone-router02-'+item.hash+'.txt';
+    if(!receipt) discardRouter02Signature($('preparedStatus').textContent);
     try{a.click();}finally{setTimeout(()=>URL.revokeObjectURL(url),1000);}
   }catch{
     if(router02Signing===item) discardRouter02Signature('无法确认钱包和交易状态，已清除下载内容。');
-  }finally{clearTimeout(timer);}
-});
+  }finally{
+    clearTimeout(timer);
+    if(router02Signing===item){
+      item.downloading=false;
+      preparedControls();
+    }
+  }
+}
+$('router02SignedDownload').addEventListener('click',()=>downloadRouter02(false));
+$('router02ReceiptDownload').addEventListener('click',()=>downloadRouter02(true));
 function cancelManualVerification(){
   if(!preparedPending) return;
   preparedPending.abort();
@@ -1577,6 +1599,83 @@ function witnessSummary(result){
     ' · 共同检查点 '+result.checkpoint.number+' · '+result.checkpoint.hash+' · 未独立验证最终性。';
 }
 
+function settlementSummary(r,b){
+  return ' · 区块 '+r.blockNumber+' · '+r.blockHash+' · 块内交易索引 '+r.transactionIndex+'（从 0 开始，共 '+r.transactionCount+' 笔）'+
+    ' · 付款人 '+b.caller+' 实付 '+r.spent+'（'+b.sellToken+
+    '），未使用额度 '+r.unusedInput+' · 收款人 '+b.recipient+' 实收 '+r.received+'（'+b.buyToken+
+    '），均为最小单位 · 回执 Gas 费 '+r.feeWei+' wei';
+}
+
+let router02ReceiptReview=null;
+const router02Check=$('router02ReceiptCheck'),router02Status=$('router02ReceiptStatus');
+function resetRouter02Receipt(message=''){
+  const review=router02ReceiptReview;
+  router02ReceiptReview=null;
+  if(review){
+    clearTimeout(review.timer);
+    for(const event of walletEvents){
+      try{review.provider.removeListener(event,review.changed);}catch{ /* Inactive callbacks ignore subsequent events. */ }
+    }
+  }
+  router02Check.disabled=false;
+  router02Status.textContent=message;
+}
+for(const id of ['router02ExpectedHash','router02ReceiptHash','router02ReceiptFile']){
+  $(id).addEventListener('input',()=>resetRouter02Receipt());
+}
+router02Check.addEventListener('click',async()=>{
+  resetRouter02Receipt();
+  const file=$('router02ReceiptFile').files[0];
+  const expected=$('router02ExpectedHash').value.trim().toLowerCase();
+  const hash=$('router02ReceiptHash').value.trim().toLowerCase();
+  if(!file || file.size>receiptLimit || !/^[0-9a-f]{64}$/.test(expected) || !/^0x[0-9a-f]{64}$/.test(hash) || !BigInt(hash)){
+    router02Status.textContent='核账未通过。请提供不超过 8 MiB 的核账包、64 位文件摘要和 0x 开头的交易哈希。';
+    return;
+  }
+  const provider=window.ethereum;
+  if(!window.isSecureContext || !provider?.request || !provider.on || !provider.removeListener){
+    router02Status.textContent='核账未通过。请使用提供钱包节点的安全浏览器连接。';
+    return;
+  }
+  const review={provider,changed:()=>{
+    if(router02ReceiptReview===review) resetRouter02Receipt('核账未通过。钱包状态已变化，请重新核账。');
+  }};
+  router02ReceiptReview=review;
+  const current=()=>router02ReceiptReview===review && provider===window.ethereum;
+  review.timer=setTimeout(()=>{
+    if(router02ReceiptReview===review) resetRouter02Receipt('核账未通过。查询超时，请稍后重查，避免重复提交。');
+  },20000);
+  router02Check.disabled=true;
+  router02Status.textContent='正在核对核账包与原文件摘要…';
+  let matched=false;
+  try{
+    for(const event of walletEvents){
+      provider.on(event,review.changed);
+      if(!current()) throw new Error();
+    }
+    const bytes=await file.arrayBuffer();
+    if(await receiptDigest(bytes)!==expected || !current()) throw new Error();
+    const pack=parseQuoteResponse(new TextDecoder('utf-8',{fatal:true}).decode(bytes));
+    if(pack.transactionHash!==hash) throw new Error();
+    const {reviewRouter02WalletReceipt}=await import('./evm-wallet.js?v=router02-receipt');
+    if(!current()) throw new Error();
+    matched=true;
+    router02Status.textContent='正在向钱包节点查询回执与历史状态…';
+    const r=await reviewRouter02WalletReceipt(provider,pack,hash,current);
+    if(!current()) throw new Error();
+    const summary=pack.quote.chainKey+' · '+hash+' · '+r.status;
+    router02Status.textContent=r.status==='PENDING'?summary+pendingSummary(r,false):
+      summary+(r.status==='SUCCESS'?' 执行成功':' 交易已回滚')+settlementSummary(r,pack.quote.executionBinding)+' · 尚未确认最终性。';
+  }catch{
+    if(router02ReceiptReview===review) resetRouter02Receipt(matched?
+      '核账未通过。请检查交易模板、钱包网络、区块回执和历史余额，稍后重查，避免重复提交。':
+      '核账未通过。请核对核账包、原文件摘要和交易哈希。');
+  }finally{
+    clearTimeout(review.timer);
+    if(router02ReceiptReview===review) router02Check.disabled=false;
+  }
+});
+
 let v3ReceiptSeq=0,v3ReceiptAbort;
 const v3Check=$('v3ReceiptCheck'),v3Status=$('v3ReceiptStatus');
 function resetV3Receipt(){
@@ -1644,10 +1743,7 @@ v3Check.addEventListener('click',async()=>{
     v3Status.textContent=r.status==='PENDING'
       ? summary+(options?witnessSummary(r):pendingSummary(r,false))
       : summary+' · '+(r.status==='SUCCESS'?'执行成功':'交易已回滚')+
-        ' · 区块 '+r.blockNumber+' · '+r.blockHash+' · 块内交易索引 '+r.transactionIndex+'（从 0 开始，共 '+r.transactionCount+' 笔）'+
-        ' · 付款人 '+b.caller+' 实付 '+r.spent+'（'+b.sellToken+
-        '），未使用额度 '+r.unusedInput+' · 收款人 '+b.recipient+' 实收 '+r.received+'（'+b.buyToken+
-        '），均为最小单位 · 回执 Gas 费 '+r.feeWei+' wei'+(options?witnessSummary(r):' · 尚未确认最终性。');
+        settlementSummary(r,b)+(options?witnessSummary(r):' · 尚未确认最终性。');
   }catch{
     if(seq===v3ReceiptSeq) v3Status.textContent=!validated?'核账包无效或与原文件摘要不符。':
       options?'双节点核账失败，请检查节点是否可用、支持跨域与历史查询，且提供一致的区块和交易状态。请稍后重查，避免重复提交。':
@@ -1773,6 +1869,7 @@ let nextPoll=Date.now()+10000;
 state.timer=setInterval(()=>{
   const now=Date.now();
   if(router02Review && router02Review.provider!==window.ethereum) router02Review.changed();
+  if(router02ReceiptReview && router02ReceiptReview.provider!==window.ethereum) router02ReceiptReview.changed();
   if(router02Signing && !router02Signing.current()) discardRouter02Signature();
   if (!$('retryNotice').hidden) renderCooldown();
   if (now>=nextPoll) {

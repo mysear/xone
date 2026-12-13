@@ -96,6 +96,9 @@
               <p class="details">先通过独立本地模拟。授权后页面会请求连接付款账户，通过钱包节点复核交易并请求仅签名。核验通过后可下载一次，文件可用于广播，请妥善保管。取消不能撤回已交出的签名。</p>
               <label class="auto-refresh"><input id="router02SignTrust" type="checkbox" autocomplete="off" disabled /> 我已核对交易和上方 Router 地址，同意本次钱包签名并将签名原文发给该 Router 核签</label>
               <button type="button" id="router02Sign" disabled>请求钱包仅签名并核验</button>
+              <p class="details">如需事后核账，请先下载核账包并另存下方 SHA-256 摘要和交易哈希。包内有地址、报价和交易模板，不含签名原文。下载交易原文或取消后将清除本次下载内容。</p>
+              <button type="button" class="secondary" id="router02ReceiptDownload" disabled>下载 Router02 核账包</button>
+              <p id="router02ReceiptDigest" class="details" role="status"></p>
               <button type="button" class="secondary" id="router02SignedDownload" disabled>下载已核签交易原文（一次）</button>
               <button type="button" class="secondary" id="router02SignCancel" disabled>取消并清除原文</button>
             </fieldset>
@@ -236,6 +239,16 @@
       </div></section>
     </section>
 
+    <details id="router02Receipt" class="card receipt-panel">
+      <summary>Router02 外部交易核账</summary>
+      <p class="details">刷新或报价过期后仍可使用。请切换钱包到交易网络，选择原核账包并填入下载时另存的摘要和交易哈希。文件仅在本地读取，请勿上传签名原文。</p>
+      <label>Router02 核账包（JSON）<input id="router02ReceiptFile" type="file" accept=".json,application/json" /></label>
+      <label>原核账包摘要（SHA-256）<input id="router02ExpectedHash" autocomplete="off" spellcheck="false" /></label>
+      <label>交易哈希<input id="router02ReceiptHash" placeholder="0x…" autocomplete="off" spellcheck="false" /></label>
+      <p class="details">只向钱包节点查询交易、区块回执及相关地址的历史余额，不签名、不广播。若付款人在同一区块另发交易，或转账事件与余额无法核对，将无法确认结算。单节点结果不保证最终性。</p>
+      <button id="router02ReceiptCheck" type="button">只读核账</button>
+      <p id="router02ReceiptStatus" class="details" role="status"></p>
+    </details>
     <details id="v3Receipt" class="card receipt-panel">
       <summary>Uniswap V3 外部交易核账</summary>
       <p class="details">报价过期或刷新后仍可核账。请选择原核账包并填写下载时另存的文件摘要。已绑定交易哈希的包可直接核账，手填哈希必须与包内一致。其他包请填写外部钱包提供的交易哈希。文件仅在本地读取，不会替换当前报价。</p>
@@ -276,6 +289,6 @@
       <div id="poolTable" class="pool-table"></div>
     </section>
   </main>
-  <script src="src/app.js?v=router02-sign" type="module"></script>
+  <script src="src/app.js?v=router02-receipt" type="module"></script>
 </body>
 </html>

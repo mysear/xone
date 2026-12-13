@@ -1,0 +1,184 @@
+import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
+import {readFile} from 'node:fs/promises';
+import {encodeTransactionTemplate,parseQuoteResponse} from '../src/model.js';
+
+const sha=buffer=>createHash('sha256').update(buffer).digest('hex');
+const quantity=n=>'0x'+BigInt(n).toString(16);
+const flip=s=>s.slice(0,-1)+(parseInt(s.at(-1),16)^1).toString(16);
+const pendingMessages={
+  UNKNOWN:'未查到该交易，无法确认是否已提交',
+  SEEN_PENDING:'已查到匹配的待打包交易',
+  NONCE_CONSUMED:'未查到该交易，付款人的链上 nonce 已超过本笔 nonce。无法确认交易是否被替换或成交'
+};
+
+export async function downloadReview(page,p,q,hash,wire){
+  const [download]=await Promise.all([page.waitForEvent('download'),page.click('#router02ReceiptDownload')]);
+  try{
+    const name=download.suggestedFilename(),buffer=await readFile(await download.path());
+    assert.equal(name,'xone-router02-receipt-'+hash+'.json');
+    const digest=sha(buffer);
+    assert.equal(await page.textContent('#router02ReceiptDigest'),digest);
+    const raw=buffer.toString();
+    assert(!raw.includes(wire.slice(2)) && !raw.includes('"signedTransaction"'));
+    const pack=parseQuoteResponse(raw);
+    assert.equal(pack.transactionHash,hash);
+    assert.equal(pack.preparation.preparationHash,p.preparationHash);
+    assert.equal(pack.quote.quoteId,q.quoteId);
+    return {file:{name,buffer,mimeType:'application/json'},digest};
+  }finally{await download.delete();}
+}
+
+// Rebase the two mined headers onto a synthetic continuation of the archived
+// quote. Only the height and parent link change. Historical state reads still
+// use the two Ganache heights identified by their original block hashes.
+function walletView(p,q,{rpc,parent,block,rows,tx}){
+  const height=BigInt(q.snapshotRef.block.number_or_slot);
+  const headers=new Map(p.rpcObservations.filter(r=>r.method==='eth_getBlockByNumber')
+    .map(r=>[r.params[0],r.result]));
+  assert.equal(headers.get(quantity(height)).hash,q.snapshotRef.block.hash);
+  const mined=quantity(height+2n),prev=quantity(height+1n);
+  headers.set(prev,{...parent,number:prev,parentHash:q.snapshotRef.block.hash});
+  headers.set(mined,{...block,number:mined});
+  const receipts=rows.map(row=>({...row,blockNumber:mined,
+    logs:row.logs.map(log=>({...log,blockNumber:mined}))}));
+  const heights=new Map([[parent.hash,parent.number],[block.hash,block.number]]);
+  const counts=new Map(),pinned=new Set(),changes=new Set();
+  const request=async({method,params=[]},mode)=>{
+    const [arg,pin]=params;
+    const pending=Object.hasOwn(pendingMessages,mode);
+    counts.set(method,(counts.get(method)??0)+1);
+    if(method==='eth_chainId')return quantity(31337);
+    if(method==='eth_getBlockByNumber'){
+      if(pending && arg==='latest' && pin===false)return headers.get(prev);
+      assert(pin===false && headers.has(arg));
+      const header=headers.get(arg);
+      if(mode==='reorg' && arg===mined && !changes.has('first')){
+        changes.add('first');
+      }else if(mode==='reorg' && arg===mined){
+        changes.add(mode);
+        return {...header,hash:flip(header.hash)};
+      }
+      return header;
+    }
+    if(method==='eth_getTransactionReceipt'){
+      if(pending && arg===tx.hash)return null;
+      const row=receipts.find(r=>r.transactionHash===arg);
+      assert(row);
+      return row;
+    }
+    if(method==='eth_getTransactionByHash'){
+      assert.equal(arg,tx.hash);
+      if(mode==='SEEN_PENDING')return {...tx,blockHash:null,blockNumber:null,transactionIndex:null,gasPrice:tx.maxFeePerGas};
+      if(pending)return null;
+      return {...tx,blockNumber:mined};
+    }
+    if(method==='eth_getBlockReceipts'){
+      assert.equal(arg,block.hash);
+      return receipts;
+    }
+    assert(['eth_call','eth_getBalance','eth_getCode','eth_getTransactionCount'].includes(method));
+    assert(pin.requireCanonical===true);
+    if(!heights.has(pin.blockHash)){
+      assert(heights.has(flip(pin.blockHash)));
+      return 'unknownBlock';
+    }
+    pinned.add(pin.blockHash);
+    const result=await rpc(method,arg,heights.get(pin.blockHash));
+    // Model a competing transaction consuming the same nonce on this branch.
+    if(mode==='NONCE_CONSUMED' && method==='eth_getTransactionCount'){
+      assert(arg===tx.from && pin.blockHash===parent.hash && result===tx.nonce);
+      return quantity(BigInt(result)+1n);
+    }
+    if(mode==='balance' && method==='eth_getBalance' && pin.blockHash===block.hash){
+      changes.add(mode);
+      return quantity(BigInt(result)+1n);
+    }
+    return result;
+  };
+  return {request,counts,pinned,changes};
+}
+
+export async function reviewSettlement(source,{file,digest},p,q,hash,state){
+  const page=await source.context().browser().newPage();
+  const {request,counts,pinned,changes}=walletView(p,q,state);
+  const {block,parent,audit}=state;
+  const rejected=[];
+  let failed=false;
+  try{
+    await page.goto(source.url());
+    await page.reload();
+    await page.uncheck('#autoQuote');
+    await page.uncheck('#autoRefresh');
+    await page.exposeFunction('readIsolatedBlock',async(payload,mode)=>{
+      try{return await request(payload,mode);}
+      catch{failed=true;throw Error('Unexpected wallet read');}
+    });
+    await page.evaluate(()=>{
+      const listeners=new Map();
+      window.switchWalletNetwork=()=>listeners.get('chainChanged')('0x1');
+      window.ethereum={
+        on:(event,fn)=>listeners.set(event,fn),
+        removeListener:(event,fn)=>{if(listeners.get(event)===fn)listeners.delete(event);},
+        request:async payload=>{
+          const result=await window.readIsolatedBlock(payload,window.reviewMode);
+          if(result==='unknownBlock')throw Object.assign(Error('unknown block'),{code:-32000});
+          return result;
+        }
+      };
+    });
+    await page.click('#router02Receipt summary');
+    const input='#router02ReceiptFile',button='#router02ReceiptCheck';
+    const check=async(mode,upload=file,expected=digest,id=hash)=>{
+      await page.evaluate(mode=>{window.reviewMode=mode;},mode);
+      await page.setInputFiles(input,upload);
+      await page.fill('#router02ExpectedHash',expected);
+      await page.fill('#router02ReceiptHash',id);
+      await page.click(button);
+      await page.waitForFunction(sel=>!document.querySelector(sel).disabled,button);
+      const text=await page.textContent('#router02ReceiptStatus');
+      assert(!failed);
+      if(mode==='valid' || Object.hasOwn(pendingMessages,mode))return text;
+      assert.match(text,/未通过/);
+      rejected.push(mode);
+    };
+    await check('digest',file,flip(digest));
+    await check('hash',file,digest,flip(hash));
+    assert.equal(counts.size,0);
+    const pack=parseQuoteResponse(file.buffer.toString());
+    pack.preparation.inputLimit=String(BigInt(p.inputLimit)+1n);
+    const buffer=Buffer.from(encodeTransactionTemplate(pack));
+    await check('preparation',{...file,buffer},sha(buffer));
+    assert.equal(counts.size,0);
+    const observations=[];
+    for(const [mode,message] of Object.entries(pendingMessages)){
+      counts.clear();
+      pinned.clear();
+      const text=await check(mode);
+      assert(text.includes('PENDING · 钱包节点暂无回执，'+message+'。请先核对钱包记录并稍后重查，避免重复提交。'));
+      assert.deepEqual(pinned,new Set([parent.hash]));
+      for(const method of ['eth_getTransactionReceipt','eth_getTransactionByHash','eth_getTransactionCount'])
+        assert(counts.get(method)>=2);
+      await page.evaluate(()=>window.switchWalletNetwork());
+      assert.match(await page.textContent('#router02ReceiptStatus'),/钱包状态已变化/);
+      observations.push(mode);
+    }
+    await check('balance');
+    assert(changes.has('balance'));
+    await check('reorg');
+    assert(changes.has('reorg'));
+    pinned.clear();
+    counts.clear();
+    const text=await check('valid');
+    for(const item of [audit.status,block.hash,'实付 '+audit.spent+'（','实收 '+audit.received+'（',
+      '未使用额度 '+audit.unusedInput+' ·','Gas 费 '+audit.feeWei+' wei'])
+      assert(text.includes(item));
+    assert.deepEqual(pinned,new Set([block.hash,parent.hash]));
+    for(const method of ['eth_getTransactionByHash','eth_getTransactionReceipt','eth_getBlockReceipts',
+      'eth_getCode','eth_getTransactionCount','eth_getBalance','eth_call'])assert(counts.has(method));
+    await page.fill('#router02ReceiptHash','');
+    assert.equal(await page.textContent('#router02ReceiptStatus'),'');
+    return {status:audit.status,blockHash:block.hash,packageSha256:digest,syntheticHeight:true,
+      rejected,observations,pendingInvalidated:true,reads:Object.fromEntries(counts)};
+  }finally{await page.close();}
+}

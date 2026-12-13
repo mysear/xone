@@ -1,4 +1,4 @@
-import {evmRegistrationPreview,evmRegistrationRequestSigned,evmPreparationMatches,v3BuildMatches,v3ReceiptWire,
+import {evmRegistrationPreview,evmRegistrationRequestSigned,evmPreparationMatches,v3BuildMatches,v3ReceiptWire,encodeTransactionTemplate,
   evmPreparationPools,evmPreparedEvidenceMatches,preparedReviewMatches,preparedSignatureRequest} from './model.js?v=v3-receipt';
 import {keccak256,v3WireHash} from './keccak.js?v=v3-receipt';
 
@@ -770,12 +770,13 @@ async function inspectMissingV3Receipt(provider,template,hash,check,observe,anch
   return {result:{status:'PENDING',hash,observation:first.observation},receipt,start,follow,nonce:first.nonce};
 }
 
-async function inspectV3Receipt(provider,template,quote,chain,hash,check,observe){
-  const {transaction:t,transactionContext:c,costs}=template;
-  verify(typeof hash==='string' && /^0x[0-9a-f]{64}$/.test(hash) && BigInt(hash)!==0n &&
-    await v3BuildMatches(template,quote,t.from,chain));
+// Both swap routers need the same canonical chain checks. Keep the execution
+// audit between the first read and the final canonicality check.
+async function inspectEvmReceipt(provider,template,quote,hash,check,observe,proof,audit){
+  const {transaction:t,transactionContext:c}=template;
+  verify(validHash(hash));
   check();
-  const snapshot=quote.snapshotRef.block,proof=costs.arbitrumFeeEstimate?.anchor;
+  const snapshot=quote.snapshotRef.block;
   const height=BigInt(snapshot.number_or_slot);
   const block=async n=>{
     const header=await request(provider,'eth_getBlockByNumber',[quantity(n),false]);
@@ -809,21 +810,14 @@ async function inspectV3Receipt(provider,template,quote,chain,hash,check,observe
     rpcInteger(mined.timestamp)>=rpcInteger(parent.timestamp) && rpcInteger(parent.timestamp)>=rpcInteger(anchor.timestamp));
   const belongs=row=>row.blockHash===mined.hash && row.blockNumber===mined.number && row.transactionIndex===quantity(index);
   verify(belongs(tx) && belongs(receipt) && receipt.from===t.from && receipt.to===t.to);
-  const fee=v3ReceiptFee(template,tx,receipt,mined);
-  const success=receipt.status==='0x1',logs=receipt.logs;
+  if(receipt.status==='0x1') verify(quote.validity.maxBlock==null || number<=BigInt(quote.validity.maxBlock));
   check();
   const multiple=mined.transactions.length>1;
   const rows=multiple?await readV3BlockReceipts(provider,mined,check):[receipt];
   check();
-  checkEvmBlockReceipts(mined,rows,receipt,index);
-  if(success) verify(rpcInteger(mined.timestamp)<=BigInt(Math.floor(template.expiresAtMs/1000)) &&
-    (quote.validity.maxBlock==null || number<=BigInt(quote.validity.maxBlock)));
-  const binding=quote.executionBinding;
-  const amounts=success?v3SwapAmounts(template,binding.recipient,logs,multiple?chain:null):{spent:0n,received:0n};
-  const {spent,received}=amounts;
+  const [before,after]=await Promise.all([parent,mined].map(b=>v3BlockBalances(provider,template,quote.executionBinding,b.hash)));
   check();
-  const [before,after]=await Promise.all([parent,mined].map(b=>v3BlockBalances(provider,template,binding,b.hash)));
-  checkEvmBlockBalances(rows,binding,before,after,BigInt(c.nonce),fee,amounts);
+  const settlement=await audit({tx,receipt,mined,rows,index,before,after});
   check();
   const [[network,genesis,reference],previous,canonical]=await Promise.all([anchors(),block(number-1n),block(number)]);
   verify(network===id && genesis.hash===origin.hash && genesis.number===origin.number &&
@@ -831,11 +825,25 @@ async function inspectV3Receipt(provider,template,quote,chain,hash,check,observe
       ['hash','number','timestamp','parentHash','stateRoot','baseFeePerGas','gasUsed','gasLimit'].every(k=>a[k]===b[k])) &&
     Array.isArray(canonical.transactions) && canonical.transactions.length===mined.transactions.length &&
     mined.transactions.every((id,i)=>canonical.transactions[i]===id));
-  const result={status:success?'SUCCESS':'REVERTED',hash,blockHash:mined.hash,blockNumber:String(number),
-    transactionIndex:String(index),transactionCount:mined.transactions.length,
-    spent:String(spent),received:String(received),feeWei:String(fee),
-    unusedInput:String(BigInt(template.approvalForMaximumInput.requiredInput)-spent)};
+  const result={...settlement,hash,blockHash:mined.hash,blockNumber:String(number),
+    transactionIndex:String(index),transactionCount:mined.transactions.length};
   return {result,receipt,mined};
+}
+
+async function inspectV3Receipt(provider,template,quote,chain,hash,check,observe){
+  verify(validHash(hash) && await v3BuildMatches(template,quote,template.transaction.from,chain));
+  const proof=template.costs.arbitrumFeeEstimate?.anchor;
+  return inspectEvmReceipt(provider,template,quote,hash,check,observe,proof,({tx,receipt,mined,rows,index,before,after})=>{
+    const fee=v3ReceiptFee(template,tx,receipt,mined);
+    const success=receipt.status==='0x1',binding=quote.executionBinding;
+    checkEvmBlockReceipts(mined,rows,receipt,index);
+    if(success) verify(rpcInteger(mined.timestamp)<=BigInt(Math.floor(template.expiresAtMs/1000)));
+    const amounts=success?v3SwapAmounts(template,binding.recipient,receipt.logs,rows.length>1?chain:null):{spent:0n,received:0n};
+    checkEvmBlockBalances(rows,binding,before,after,BigInt(template.transactionContext.nonce),fee,amounts);
+    const {spent,received}=amounts;
+    return {status:success?'SUCCESS':'REVERTED',spent:String(spent),received:String(received),feeWei:String(fee),
+      unusedInput:String(BigInt(template.approvalForMaximumInput.requiredInput)-spent)};
+  });
 }
 
 async function timedV3Review(current,inspect){
@@ -860,6 +868,62 @@ async function timedV3Review(current,inspect){
 export async function reviewV3Receipt(provider,template,quote,chain,hash,current){
   const {result}=await timedV3Review(current,check=>
     inspectV3Receipt(provider,...structuredClone([template,quote,chain]),hash,check));
+  return result;
+}
+
+// Keep only the metadata needed to recheck this path after discovery has
+// advanced. Never include the provider, connection settings or signed bytes.
+function router02ArchiveChain({chainKey,viewId,snapshotRef,evmPoolStateHash,protocolViews,pools},quote){
+  const ids=new Set(quote.executionBinding.touchedPoolIds);
+  const views=protocolViews.filter(v=>Object.hasOwn(quote.protocolViewIds,v.protocol+'@'+v.adapterVersion))
+    .map(({protocol,adapterVersion,ready,viewId})=>({protocol,adapterVersion,ready,viewId}));
+  const selected=pools.filter(p=>ids.has(p.poolId)).map(p=>{
+    const {poolId,protocol,adapterVersion,protocolViewId,available,token0,token1}=p;
+    const {executor,feeNumerator,tokenCodeSha256:codes}=p.execution.evmRouter;
+    const evmRouter={executor,feeNumerator,tokenCodeSha256:{[token0]:codes[token0],[token1]:codes[token1]}};
+    return {poolId,protocol,adapterVersion,protocolViewId,available,token0,token1,
+      execution:{evmPreparation:p.execution.evmPreparation,evmRouter}};
+  });
+  verify(selected.length===ids.size && views.length===Object.keys(quote.protocolViewIds).length);
+  return {chainKey,viewId,snapshotRef,evmPoolStateHash,protocolViews:views,pools:selected};
+}
+
+export async function router02ReviewPackage(p,q,fields,chain,fees,hash){
+  const archive=structuredClone({version:1,preparation:p,quote:q,chain:router02ArchiveChain(chain,q),transactionHash:hash});
+  verify(validHash(hash) && p.ready===true && p.executionAdapterVersion==='uniswap-v2-router02/1.1.0-beta.0' &&
+    await evmPreparationMatches(archive.preparation,archive.quote,structuredClone(fields),archive.chain,structuredClone(fees)));
+  return archive;
+}
+
+// The caller checks the original file digest before parsing. Reconstruct the
+// quoted constraints and funding evidence independently of current form data.
+export async function reviewRouter02WalletReceipt(provider,archive,hash,current){
+  const {result}=await timedV3Review(current,async check=>{
+    const saved=structuredClone(archive);
+    const {preparation:p,quote:q,chain}=saved;
+    const {caller,recipient,sellToken,buyToken}=q.executionBinding;
+    const fields={caller,recipient,sellToken,buyToken,kind:q.kind,chainKey:q.chainKey,
+      sellAmount:q.sellAmount,buyAmount:q.buyAmount,maxSellAmount:q.inputBudget,
+      slippageBps:p.binding.plan.context.slippage_bps};
+    const {gas_limit,max_fee_per_gas,max_priority_fee_per_gas,max_network_fee}=p.feeContext;
+    const fees={gas_limit,max_fee_per_gas,max_priority_fee_per_gas,max_network_fee};
+    const expected=await router02ReviewPackage(p,q,fields,chain,fees,hash);
+    verify(encodeTransactionTemplate(expected)===encodeTransactionTemplate(saved));
+    check();
+    const genesis=p.rpcObservations.filter(r=>r.method==='eth_getBlockByNumber' &&
+      r.params.length===2 && r.params[0]==='0x0' && r.params[1]===false);
+    verify(genesis.length===1 && genesis[0].result.number==='0x0' && validHash(genesis[0].result.hash));
+    const header=p.rpcObservations.find(r=>r.method==='eth_getBlockByNumber' &&
+      r.params.length===2 && r.params[0]===quantity(q.snapshotRef.block.number_or_slot) && r.params[1]===false).result;
+    const proof={genesis_hash:genesis[0].result.hash,state_root:header.stateRoot,base_fee_per_gas:header.baseFeePerGas};
+    const codeDependencies={};
+    for(const pool of chain.pools) Object.assign(codeDependencies,pool.execution.evmRouter.tokenCodeSha256);
+    const template={transaction:p.transaction,executor:p.binding.executor,codeDependencies,
+      transactionContext:{...p.feeContext,gas_price:max_fee_per_gas}};
+    const {reviewRouter02Block}=await import('./router02-receipt.js');
+    return inspectEvmReceipt(provider,template,q,hash,check,null,proof,({tx,receipt,mined,rows,before,after})=>
+      reviewRouter02Block(p,q,hash,tx,receipt,mined,rows,before,after));
+  });
   return result;
 }
 

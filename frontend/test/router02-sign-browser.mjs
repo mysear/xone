@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {createRequire} from 'node:module';
 import {isDeepStrictEqual} from 'node:util';
+import {downloadReview,reviewSettlement} from './router02-review-browser.mjs';
 
 const require=createRequire(import.meta.url);
 const {ethers}=require('../../integration/.runtime/stable-reference/node_modules/ethers');
@@ -17,6 +18,7 @@ export async function checkRouter02Signing(page,q,p,pathCase,localSettlement=fal
  const vm=ganache.provider({logging:{quiet:true},chain:{chainId:31337,hardfork:'shanghai'},
   wallet:pathCase?{deterministic:true}:{accounts:[{secretKey:ethers.utils.hexZeroPad('0x01',32),balance:'0x0'}]}});
  const trust='#router02SignTrust',sign='#router02Sign',download='#router02SignedDownload';
+ const receipt='#router02ReceiptDownload';
  const binding='testRouter02Sign'+q.kind;
  let mode,wire,digest,active=false,verified=0,requests=0,downloads=0,fault=false;
  const onDownload=()=>{downloads++;};
@@ -98,7 +100,7 @@ export async function checkRouter02Signing(page,q,p,pathCase,localSettlement=fal
      return rpc(payload);
     };
    },{mode,binding,caller:tx.from});
-   assert(await page.isDisabled(sign) && await page.isDisabled(download));
+   assert(await page.isDisabled(sign) && await page.isDisabled(download) && await page.isDisabled(receipt));
    await page.check(trust);
    assert.deepEqual(await page.evaluate(()=>window.routerSigningLog),[]);
    active=true;
@@ -117,6 +119,7 @@ export async function checkRouter02Signing(page,q,p,pathCase,localSettlement=fal
    assert((await page.inputValue('#preparedWire'))==='');
    if(!success){
     assert(await page.isDisabled(download),mode);
+    assert(await page.isDisabled(receipt),mode);
     assert.equal(await page.evaluate(()=>window.routerSigningListeners()),0,mode);
     continue;
    }
@@ -125,9 +128,12 @@ export async function checkRouter02Signing(page,q,p,pathCase,localSettlement=fal
    if(mode==='invalidate'){
     await page.evaluate(()=>window.routerWalletChange());
     assert(await page.isDisabled(download));
+    assert(await page.isDisabled(receipt));
     assert.equal(await page.evaluate(()=>window.routerSigningListeners()),0);
    }
   }
+  const pack=await downloadReview(page,p,q,digest,wire);
+  assert.equal(downloads,1);
   const [file]=await Promise.all([page.waitForEvent('download'),page.click(download)]);
   let downloaded;
   try{
@@ -135,7 +141,7 @@ export async function checkRouter02Signing(page,q,p,pathCase,localSettlement=fal
    downloaded=await readFile(await file.path(),'utf8');
    assert(downloaded===wire && ethers.utils.keccak256(downloaded)===digest);
   }finally{await file.delete();}
-  assert(downloads===1 && await page.isDisabled(download) && await page.isDisabled('#walletSubmit'));
+  assert(downloads===2 && await page.isDisabled(download) && await page.isDisabled('#walletSubmit'));
   assert.equal(await page.evaluate(()=>window.routerSigningListeners()),0);
   await page.click('#preparedVerify summary');
   let settlement;
@@ -143,7 +149,8 @@ export async function checkRouter02Signing(page,q,p,pathCase,localSettlement=fal
    wire=null;
    try{
     const {settleRouter02}=await import('./router02-settle-vm.mjs');
-    settlement=await settleRouter02(q,p,downloaded,digest);
+    settlement=await settleRouter02(q,p,downloaded,digest,
+      state=>reviewSettlement(page,pack,p,q,digest,state));
    }catch(error){
     // Provider errors may embed the complete signed transaction.
     const locations=String(error?.stack).match(/router02-[a-z-]+\.m?js:\d+:\d+/g)??[];
@@ -151,7 +158,7 @@ export async function checkRouter02Signing(page,q,p,pathCase,localSettlement=fal
    }finally{downloaded=null;}
   }
   return {rejected,settlement,result:{transactionHash:digest,preparationHash:p.preparationHash,
-   verified,downloads,initialAccountEventAccepted:true,accountChangeInvalidated:true,submitted:false}};
+   verified,downloads,packageSha256:pack.digest,initialAccountEventAccepted:true,accountChangeInvalidated:true,submitted:false}};
  }finally{
   active=false;
   wire=null;

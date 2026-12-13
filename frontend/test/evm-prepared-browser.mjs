@@ -27,6 +27,7 @@ const output=process.env.XONE_EVM_PREPARED_BROWSER_OUTPUT||path.join(root,'integ
 await mkdir(output,{recursive:true});
 const allowed={'/':'index.html','/src/app.js':'src/app.js','/src/model.js':'src/model.js','/src/wallet.js':'src/wallet.js','/src/styles.css':'src/styles.css'};
 allowed['/src/evm-wallet.js']='src/evm-wallet.js';
+allowed['/src/router02-receipt.js']='src/router02-receipt.js';
 allowed['/src/keccak.js']='src/keccak.js';
 const server=createServer(async(req,res)=>{try{const file=allowed[new URL(req.url,'http://local').pathname];if(!file){res.writeHead(404);return res.end();}res.setHeader('Content-Type',file.endsWith('.js')?'application/javascript':file.endsWith('.css')?'text/css':'text/html');res.end(await readFile(path.join(root,'frontend',file)));}catch{res.writeHead(500);res.end();}});
 await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));const origin=`http://127.0.0.1:${server.address().port}`;
@@ -286,6 +287,7 @@ async function checkRouterWallet(kind,q,p,e){
  if(localSettlement){
   const {transactionHash,preparationHash}=signed.result;
   const vm=signed.settlement;
+  assert.match(signed.result.packageSha256,/^[0-9a-f]{64}$/);
   assert.equal(preparationHash,p.preparationHash);
   assert.equal(vm.chainId,31337);
   assert.equal(vm.transactionHash,transactionHash);
@@ -308,6 +310,12 @@ async function checkRouterWallet(kind,q,p,e){
    assert.equal(branch.received,expired?'0':received);
    assert.deepEqual(branch.amounts,expired?[]:amounts);
    if(multi){
+    assert.equal(branch.browserReview.status,branch.status);
+    assert.equal(branch.browserReview.blockHash,branch.blockHash);
+    assert.equal(branch.browserReview.packageSha256,signed.result.packageSha256);
+    assert.equal(branch.browserReview.syntheticHeight,true);
+    assert.deepEqual(branch.browserReview.observations,['UNKNOWN','SEEN_PENDING','NONCE_CONSUMED']);
+    assert.deepEqual(branch.browserReview.rejected,['digest','hash','preparation','balance','reorg']);
     assert.equal(branch.giftIn,7);
     assert.equal(branch.giftOut,11);
     assert.equal(branch.funding,'LOCAL_DONOR_BALANCE_SLOT_INJECTION');
@@ -326,6 +334,7 @@ async function checkRouterWallet(kind,q,p,e){
   (report.localSettlements??={})[kind]={preparationHash,evidenceFile,...vm};
   report.checks.push(kind+'_browser_download_executed_in_isolated_success_and_revert_snapshots');
   report.checks.push(kind+'_same_block_transfers_excluded_from_success_and_revert_amounts');
+  report.checks.push(kind+'_downloaded_package_reimported_after_reload_with_readonly_wallet_receipts');
  }
 }
 async function simulateWithGas(kind,gas){

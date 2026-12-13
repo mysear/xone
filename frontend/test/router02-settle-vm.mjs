@@ -104,7 +104,7 @@ async function blockReceipts(rpc,block){
   return rows;
 }
 
-async function branch(rpc,q,p,wire,hash,expired,accounts){
+async function branch(rpc,q,p,wire,hash,expired,accounts,review){
   const {from,nonce}=p.transaction;
   const {sellToken,buyToken,recipient}=q.executionBinding;
   const deadline=Math.floor(q.validity.expiresAtMs/1000);
@@ -171,8 +171,9 @@ async function branch(rpc,q,p,wire,hash,expired,accounts){
     assert.equal(audit.feeWei,String(fee));
     assert.equal(audit.transactionIndex,String(index));
     assert.equal(audit.transactionCount,hashes.length);
+    const browserReview=review?await review({rpc,parent,block,rows,tx,audit}):null;
     return {...audit,transactionHash:hash,blockHash:block.hash,nonceBefore:String(before.nonce),
-      ...(donors?{giftIn,giftOut,globalLogIndexSource:'eth_getLogs',funding:'LOCAL_DONOR_BALANCE_SLOT_INJECTION',
+      ...(donors?{giftIn,giftOut,browserReview,globalLogIndexSource:'eth_getLogs',funding:'LOCAL_DONOR_BALANCE_SLOT_INJECTION',
         sellBefore:String(before.sell),sellAfter:String(after.sell),buyBefore:String(before.buy),buyAfter:String(after.buy)}:{}),
       nonceAfter:String(after.nonce),duplicateBlocked:true,gasUsed:String(BigInt(receipt.gasUsed)),
       effectiveGasPrice:String(BigInt(receipt.effectiveGasPrice)),expired};
@@ -193,14 +194,14 @@ async function isolated(bank,multi,run){
     return await run(rpc);
   }catch(error){
     // A rejected RPC can contain the whole signed transaction.
-    const frames=String(error?.stack).match(/router02-(?:settle-vm|receipt)\.mjs:\d+:\d+/g);
+    const frames=String(error?.stack).match(/router02-(?:settle-vm|receipt|review-browser)\.mjs:\d+:\d+/g);
     throw new Error('Router02 isolated execution failed '+(frames??[]).join(' '));
   }finally{
     await vm.disconnect();
   }
 }
 
-export async function settleRouter02(q,p,wire,transactionHash){
+export async function settleRouter02(q,p,wire,transactionHash,review){
   assert(q.chainKey==='evm:31337' && BigInt(p.transaction.chainId)===31337n);
   await preparedSignatureRequest(p,transactionHash,wire);
   const bank=await retainedState(q,p);
@@ -210,7 +211,7 @@ export async function settleRouter02(q,p,wire,transactionHash){
   }));
   // A reverted batch may leave a pending hash in Ganache's transaction
   // index. Fresh VMs keep duplicate protection strict across both batches.
-  const batch=expired=>isolated(bank,true,rpc=>branch(rpc,q,p,wire,transactionHash,expired,bank.accounts));
+  const batch=expired=>isolated(bank,true,rpc=>branch(rpc,q,p,wire,transactionHash,expired,bank.accounts,review));
   const multiSuccess=await batch(false),multiReverted=await batch(true);
   assert.equal(new Set([success,reverted,multiSuccess,multiReverted].map(r=>r.blockHash)).size,4);
   return {chainId:31337,transactionHash,success,reverted,multiSuccess,multiReverted};
