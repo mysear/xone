@@ -703,7 +703,9 @@ Polygon PoS 和 Avalanche C-Chain 的标准 ERC-20 V3 SwapRouter 本地执行分
 
 `GET /v1/quote-options`返回当前可报价图、池、交易方向、ExactIn/ExactOut能力及不可用原因。`POST /v1/quotes/{id}/prepare`为限定Meteora单池模板检查已有执行账户并生成待签名Solana交易；RPC仅取本服务配置，不接受请求指定节点。该入口不签名、不广播，缺失账户返回blockers，仍需独立模拟。
 
-Solana 交易准备返回 `ready=true` 前，从采集执行账户的同一 RPC 核对报价区块和账户采集区块的 finalized 块头，并将 `finalizedBlocks` 纳入 `preparationHash`。同槽复用一次读块，有直接父子关系时核对父哈希，较远区块只记录同一来源的 finalized 观察。来源暂缺块时可在原期限和字节额度内重启采集。确认的快照冲突返回 `409 PREPARATION_BLOCK_CONFLICT`。这份块头证据用于准备阶段，独立历史 Bank 验证由原生证据流程提供。
+Solana 交易准备返回 `ready=true` 前，从采集执行账户的同一 RPC 核对 finalized 区块，并将 `finalizedBlocks` 纳入 `preparationHash`。同槽只读一次（`SAME_SLOT`）。账户采集槽较新时，按 `parentSlot` 逐块回溯到报价槽，核对每条链接的父哈希。直接父子关系仍为 `DIRECT_PARENT`。跨多个区块时，`relationship` 为 `VERIFIED_ANCESTRY`，`intermediates` 按槽位升序列出两个端点之间的完整块头。跳槽不额外计数，区块时间不决定父子关系。
+
+从账户采集块到报价块最多核对 32 条父链接。超过上限返回 `409 PREPARATION_ANCESTRY_LIMIT`，请重新报价。跨过报价槽、重复区块哈希或链接不符均返回 `409 PREPARATION_BLOCK_CONFLICT`。来源暂缺块时可在原期限和字节额度内从备用节点重新采集整笔准备所需的数据。该校验只核对同一节点返回的区块链路，独立历史 Bank 验证由原生证据流程提供。
 
 报价来自 Yellowstone 原生 Bank 时，Solana 独立仿真核对对应适配器的报价账户版本，包括池、vault、mint、池配置及适用的 tick 或 bin 账户。费用结果中的 `quoteBankCoverage` 绑定 owner 证明摘要，同时报告必需、已核对和采集的账户数量。程序和交易账户以各自实际证据接受核对，手续费仍由独立执行或链上回执提供。
 

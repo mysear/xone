@@ -8,6 +8,7 @@ import {solanaPreparationMatches,solanaPriorityText,parseQuoteResponse,quoteFeeR
 
 const digest=bytes=>createHash('sha256').update(bytes).digest('hex');
 const caller='1'.repeat(31)+'2';
+const blockKey=i=>'1'.repeat(31)+'23456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz'[i];
 const budget='ComputeBudget111111111111111111111111111111';
 function seal(p) {
   delete p.preparationHash;
@@ -32,15 +33,18 @@ function sample(priced) {
   ]);
   const fields=priced?{computeUnitLimit:200000,computeUnitPriceMicroLamports:'6',priorityFeeLamports:'2'}:{};
   const feeLamports=priced?'5002':'5000';
+  const anchor={slot:5,parentSlot:3,blockhash:blockKey(1),previousBlockhash:blockKey(0),timestampMs:5000};
   const quote={chainKey:'solana:localnet',quoteId:'id',kind:'EXACT_IN',planHash:'plan',quoteViewId:'view',
-    snapshotRef:{slot:5},routes:[{path:{edges:[{protocol:'raydium-cpmm-creator'}]}}],
+    snapshotRef:{block:{chain_key:'solana:localnet',number_or_slot:5,hash:anchor.blockhash,
+      parent_hash:anchor.previousBlockhash,timestamp_ms:5000}},routes:[{path:{edges:[{protocol:'raydium-cpmm-creator'}]}}],
     searchPolicyLimits:priced?{solanaComputeUnitPriceMicroLamports:'6'}:{}};
   const prepared=seal({...fields,feeLamports,ready:true,quoteId:quote.quoteId,quoteKind:quote.kind,
     planHash:quote.planHash,quoteViewId:quote.quoteViewId,snapshotRef:quote.snapshotRef,
+    observedSlot:5,finalizedBlocks:{relationship:'SAME_SLOT',quote:anchor,accounts:{...anchor}},
     requiredSigners:[caller],recentBlockhash:'1'.repeat(32),
     instructions:[...prefix.map(data=>({programId:budget,accounts:[],dataBase64:data.toString('base64')})),
       {programId:'1'.repeat(31)+'3',accounts:[{pubkey:caller,isSigner:true,isWritable:true}],dataBase64:'BA=='}],
-    costs:{...fields,messageSha256:digest(message),networkFeeNative:feeLamports},
+    costs:{...fields,accountObservedSlot:5,messageSha256:digest(message),networkFeeNative:feeLamports},
     messageBase64:message.toString('base64'),
     unsignedTransaction:Buffer.concat([Buffer.from([1]),Buffer.alloc(64),message]).toString('base64')});
   return {prepared,quote};
@@ -65,6 +69,12 @@ test('Solana preparation rejects rehashed priority, instruction and packet misma
     p=>p.computeUnitPriceMicroLamports='06',
     p=>p.priorityFeeLamports='1',
     p=>p.costs.priorityFeeLamports='1',
+    p=>delete p.finalizedBlocks,
+    p=>p.finalizedBlocks.accounts.parentSlot--,
+    p=>p.finalizedBlocks.relationship='DIRECT_PARENT',
+    p=>p.finalizedBlocks.intermediates=[],
+    p=>p.observedSlot++,
+    p=>p.costs.accountObservedSlot++,
     p=>p.costs.networkFeeNative=p.feeLamports='1',
     p=>p.costs.messageSha256='0'.repeat(64),
     p=>p.instructions.reverse(),
@@ -107,6 +117,59 @@ test('unpriced Solana quote may omit a fee but a disclosed priority charge needs
     }
   }
 });
+
+function lineage(links) {
+  const {prepared,quote}=sample(false);
+  const blocks=prepared.finalizedBlocks;
+  const descendants=Array.from({length:links},(_,i)=>({
+    slot:7+2*i,parentSlot:5+2*i,blockhash:blockKey(i+2),previousBlockhash:blockKey(i+1),
+    timestampMs:i%2?4000:5000
+  }));
+  blocks.relationship=links===1?'DIRECT_PARENT':'VERIFIED_ANCESTRY';
+  blocks.accounts=descendants.pop();
+  if(links>1)blocks.intermediates=descendants;
+  prepared.costs.accountObservedSlot=prepared.observedSlot=blocks.accounts.slot;
+  return {prepared:seal(prepared),quote};
+}
+
+test('Solana prepared accounts follow parent hashes across skipped slots and at most 32 links',async()=>{
+  for(const links of [1,2,3,32,33]){
+    const {prepared,quote}=lineage(links);
+    assert.equal(await solanaPreparationMatches(prepared,quote,caller),links<=32);
+  }
+  for(const change of [
+    b=>b.relationship='SAME_SOURCE_FINALIZED',
+    b=>b.relationship='DIRECT_PARENT',
+    b=>b.quote.timestampMs+=1000,
+    b=>b.quote.previousBlockhash=blockKey(8),
+    b=>b.accounts.parentSlot--,
+    b=>b.accounts.previousBlockhash=blockKey(9),
+    b=>b.accounts.blockhash=b.quote.previousBlockhash,
+    b=>b.accounts.blockhash=b.quote.blockhash,
+    b=>b.accounts.blockhash='1'.repeat(32),
+    b=>b.intermediates.reverse(),
+    b=>b.intermediates.shift(),
+    b=>b.intermediates[0].parentSlot=4,
+    b=>b.intermediates[0].timestampMs++,
+    b=>b.intermediates[1].previousBlockhash=blockKey(9),
+    b=>delete b.intermediates[1].blockhash,
+    b=>delete b.intermediates,
+  ]){
+    const {prepared,quote}=lineage(3);
+    change(prepared.finalizedBlocks);
+    assert(!await solanaPreparationMatches(seal(prepared),quote,caller),String(change));
+  }
+});
+
+const fixtures=process.env.XONE_LINEAGE_FIXTURE_DIR;
+if(fixtures)for(const name of ['same','direct','multi']){
+  test('Solana HTTP finalized block lineage '+name,async()=>{
+    const {quote,prepared,caller}=parseQuoteResponse(await readFile(join(fixtures,name+'.json'),'utf8'));
+    assert(await solanaPreparationMatches(prepared,quote,caller));
+    prepared.finalizedBlocks.accounts.previousBlockhash=blockKey(9);
+    assert(!await solanaPreparationMatches(seal(prepared),quote,caller));
+  });
+}
 
 const directory=process.env.XONE_PRIORITY_GRID_DIR;
 if (directory) for (const route of ['two-hop','split','single']) for (const mode of ['exact-in','exact-out']) {

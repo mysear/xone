@@ -1773,11 +1773,42 @@ function solanaMessageMatches(p,caller,message) {
   return bytes.length===message.length && bytes.every((v,i)=>message[i]===v);
 }
 
+// Slots can be skipped. Follow the reported parent and its hash, never slot-1.
+function solanaFinalizedBlocksMatch(p,q) {
+  const snapshot=q.snapshotRef?.block, blocks=p.finalizedBlocks;
+  const {quote,accounts,relationship,intermediates}=blocks??{};
+  const multi=relationship==='VERIFIED_ANCESTRY';
+  const keys=['relationship','quote','accounts'];
+  if (multi) keys.push('intermediates');
+  if (!fields(blocks,keys) || snapshot?.chain_key!==q.chainKey ||
+      quote?.slot!==snapshot.number_or_slot || quote.blockhash!==snapshot.hash ||
+      quote.previousBlockhash!==snapshot.parent_hash || quote.timestampMs!==snapshot.timestamp_ms ||
+      accounts?.slot!==p.observedSlot || accounts.slot!==p.costs.accountObservedSlot) return false;
+  if (multi && (!Array.isArray(intermediates) || !intermediates.length || intermediates.length>31)) return false;
+  const validHash=value=>solanaBytes(value,32)?.some(Boolean);
+  const validBlock=b=>fields(b,['slot','blockhash','previousBlockhash','parentSlot','timestampMs']) &&
+    isHeight(b.slot) && isHeight(b.parentSlot) && b.parentSlot<b.slot &&
+    isHeight(b.timestampMs) && BigInt(b.timestampMs)%1000n===0n && validHash(b.blockhash);
+  if (!validBlock(quote) || !validHash(quote.previousBlockhash) ||
+      quote.blockhash===quote.previousBlockhash) return false;
+  if (relationship==='SAME_SLOT') return sameJson(quote,accounts);
+  if (!multi && relationship!=='DIRECT_PARENT') return false;
+  const seen=new Set([quote.previousBlockhash,quote.blockhash]);
+  let parent=quote;
+  for (const block of multi?[...intermediates,accounts]:[accounts]) {
+    if (!validBlock(block) || block.parentSlot!==parent.slot ||
+        block.previousBlockhash!==parent.blockhash || seen.has(block.blockhash)) return false;
+    seen.add(block.blockhash);
+    parent=block;
+  }
+  return true;
+}
+
 export async function solanaPreparationMatches(p,q,caller) {
   try {
     if (!q.chainKey.startsWith('solana:') || p.ready!==true || p.quoteId!==q.quoteId || p.quoteKind!==q.kind ||
         p.planHash!==q.planHash || p.quoteViewId!==q.quoteViewId || !sameJson(p.snapshotRef,q.snapshotRef) ||
-        !sameJson(p.requiredSigners,[caller]) || !unsigned64(p.feeLamports) ||
+        !solanaFinalizedBlocksMatch(p,q) || !sameJson(p.requiredSigners,[caller]) || !unsigned64(p.feeLamports) ||
         p.costs.networkFeeNative!==p.feeLamports || !swapBudgetMatches(q,p,p.feeLamports) ||
         !swapBudgetMatches(q,p.costs,p.feeLamports)) return false;
     const message=decodeBase64(p.messageBase64);

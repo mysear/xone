@@ -811,6 +811,9 @@ async function prepareTrade(reviewFees=false){
         return showQuoteStateFailure(e.message);
       }
       let message=e.name==='AbortError'?'获取交易报价超时':e.message;
+      if (e.message==='PREPARATION_ANCESTRY_LIMIT') {
+        return invalidateExecution('账户区块与报价区块相隔超过 32 条父链接，请重新获取交易报价。');
+      }
       if (e.message==='PREPARATION_EVM_FEE_BUDGET' && useDirectV2(state.quote) && state.quote.chainKey!=='evm:56') {
         message='网络费预算不足（PREPARATION_EVM_FEE_BUDGET）。请核对执行费、L1 数据费上限和运营商费用后重新准备。';
       } else if (e.message==='EXACT_OUT_MAX_INPUT') {

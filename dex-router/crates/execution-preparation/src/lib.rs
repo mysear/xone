@@ -62,6 +62,7 @@ const OBSERVED_TOKEN22_CODE: &str =
     "15a2e615a42e20f31714bbaaee43002ae6f1cda2e8d7118243117ab3c1342e2d";
 const MAX_PREPARATION_RESPONSE_BYTES: usize = 16 << 20;
 const MAX_PREPARATION_RPC_BYTES: usize = 64 << 20;
+const MAX_FINALIZED_PARENT_LINKS: usize = 32;
 #[derive(Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SolanaRequest {
@@ -599,7 +600,10 @@ impl Rpc {
         }
         let invalid = || err("PREPARATION_RPC_INVALID");
         let hash = |key| -> Result<String> {
-            let value = block[key].as_str().ok_or_else(invalid)?;
+            let value = block[key]
+                .as_str()
+                .filter(|value| value.len() <= 44)
+                .ok_or_else(invalid)?;
             m::pubkey(value).map_err(|_| invalid())?;
             Ok(value.into())
         };
@@ -650,19 +654,43 @@ impl Rpc {
             return Ok(json!({"relationship":"SAME_SLOT","quote":&quote,"accounts":&quote}));
         }
         let accounts = self.finalized_block(observed).await?;
-        if accounts.blockhash == quote.blockhash {
-            return Err(err("PREPARATION_BLOCK_CONFLICT"));
+        let conflict = || err("PREPARATION_BLOCK_CONFLICT");
+        let mut seen = std::collections::BTreeSet::from([
+            quote.previous_blockhash.clone(),
+            quote.blockhash.clone(),
+        ]);
+        if !seen.insert(accounts.blockhash.clone()) {
+            return Err(conflict());
         }
-        let relationship = if accounts.parent_slot <= quote.slot {
-            if accounts.parent_slot != quote.slot || accounts.previous_blockhash != quote.blockhash
-            {
-                return Err(err("PREPARATION_BLOCK_CONFLICT"));
+        // Skipped slots do not count as links. Follow the reported parent,
+        // reusing the quote header for the final link of the bounded walk.
+        let mut intermediates = Vec::new();
+        loop {
+            let child = intermediates.last().unwrap_or(&accounts);
+            if child.parent_slot == quote.slot {
+                if child.previous_blockhash != quote.blockhash {
+                    return Err(conflict());
+                }
+                break;
             }
-            "DIRECT_PARENT"
-        } else {
-            "SAME_SOURCE_FINALIZED"
-        };
-        Ok(json!({"relationship":relationship,"quote":quote,"accounts":accounts}))
+            if child.parent_slot < quote.slot || !seen.insert(child.previous_blockhash.clone()) {
+                return Err(conflict());
+            }
+            if intermediates.len() + 1 >= MAX_FINALIZED_PARENT_LINKS {
+                return Err(err("PREPARATION_ANCESTRY_LIMIT"));
+            }
+            let parent = self.finalized_block(child.parent_slot).await?;
+            if parent.blockhash != child.previous_blockhash {
+                return Err(conflict());
+            }
+            intermediates.push(parent);
+        }
+        if intermediates.is_empty() {
+            return Ok(json!({"relationship":"DIRECT_PARENT","quote":quote,"accounts":accounts}));
+        }
+        intermediates.reverse();
+        Ok(json!({"relationship":"VERIFIED_ANCESTRY","quote":quote,
+            "intermediates":intermediates,"accounts":accounts}))
     }
 
     async fn latest_blockhash(&self, minimum_slot: u64) -> Result<RecentBlockhash> {

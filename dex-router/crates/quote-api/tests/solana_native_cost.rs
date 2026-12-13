@@ -84,6 +84,18 @@ async fn solana_preparation_restarts_account_and_fee_reads_on_one_backup_source(
     backup_task.abort();
 }
 
+fn export_lineage(name: &str, quote: &Value, prepared: &Value, bank: &Bank) {
+    if let Some(dir) = std::env::var_os("XONE_LINEAGE_FIXTURE_DIR").filter(|d| !d.is_empty()) {
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = std::fs::File::create_new(std::path::Path::new(&dir).join(name)).unwrap();
+        serde_json::to_writer(
+            file,
+            &json!({"quote":quote,"prepared":prepared,"caller":bank.data["caller"]}),
+        )
+        .unwrap();
+    }
+}
+
 #[tokio::test]
 async fn solana_preparation_binds_finalized_blocks_and_fails_closed_on_conflicts() {
     let primary = Bank::new();
@@ -104,6 +116,8 @@ async fn solana_preparation_binds_finalized_blocks_and_fails_closed_on_conflicts
     assert_eq!(blocks["quote"]["slot"], block.number_or_slot);
     assert_eq!(blocks["quote"]["blockhash"], block.hash);
     assert_eq!(blocks["quote"]["timestampMs"], block.timestamp_ms);
+    assert!(blocks.get("intermediates").is_none());
+    export_lineage("same.json", &quote, &same_slot, &primary);
 
     *primary.mode.lock().unwrap() = "next_finalized_account_block".into();
     let next_slot = call(&api, &path, options.clone()).await;
@@ -111,13 +125,74 @@ async fn solana_preparation_binds_finalized_blocks_and_fails_closed_on_conflicts
     assert_eq!(blocks["relationship"], "DIRECT_PARENT");
     assert_eq!(blocks["accounts"]["slot"], block.number_or_slot + 1);
     assert_eq!(blocks["accounts"]["previousBlockhash"], block.hash);
+    assert!(blocks.get("intermediates").is_none());
+    export_lineage("direct.json", &quote, &next_slot, &primary);
 
-    for mode in ["conflicting_quote_block", "conflicting_account_block"] {
+    for (mode, depth) in [("lineage_ok", 3_u64), ("lineage_limit", 32)] {
         *primary.mode.lock().unwrap() = mode.into();
+        primary.requests.lock().unwrap().clear();
+        let prepared = call(&api, &path, options.clone()).await;
+        let blocks = &prepared["finalizedBlocks"];
+        assert_eq!(blocks["relationship"], "VERIFIED_ANCESTRY");
+        assert_eq!(blocks["quote"], same_slot["finalizedBlocks"]["quote"]);
+        let middle = blocks["intermediates"].as_array().unwrap();
+        assert_eq!(middle.len() as u64, depth - 1);
+        let mut parent = &blocks["quote"];
+        for child in middle.iter().chain([&blocks["accounts"]]) {
+            assert_eq!(child["parentSlot"], parent["slot"]);
+            assert_eq!(child["previousBlockhash"], parent["blockhash"]);
+            assert_eq!(child["slot"], parent["slot"].as_u64().unwrap() + 2);
+            parent = child;
+        }
+        assert_eq!(parent["slot"], prepared["observedSlot"]);
+        let reads: Vec<_> = primary
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r["method"] == "getBlock")
+            .map(|r| r["params"][0].as_u64().unwrap())
+            .collect();
+        let anchor = block.number_or_slot;
+        let expected: Vec<_> = std::iter::once(anchor)
+            .chain((1..=depth).rev().map(|n| anchor + 2 * n))
+            .collect();
+        assert_eq!(reads, expected);
+        if mode == "lineage_ok" {
+            export_lineage("multi.json", &quote, &prepared, &primary);
+        }
+    }
+
+    for mode in [
+        "conflicting_quote_block",
+        "conflicting_account_block",
+        "lineage_fork",
+        "lineage_cross",
+        "lineage_repeat",
+        "lineage_over",
+    ] {
+        *primary.mode.lock().unwrap() = mode.into();
+        primary.calls.lock().unwrap().clear();
         let (status, body) = request(&api, &path, options.clone()).await;
-        assert_eq!(status, StatusCode::CONFLICT, "{body}");
-        assert_eq!(body["error"], "PREPARATION_BLOCK_CONFLICT");
+        assert_eq!(status, StatusCode::CONFLICT, "{mode}");
+        let expected = if mode == "lineage_over" {
+            "PREPARATION_ANCESTRY_LIMIT"
+        } else {
+            "PREPARATION_BLOCK_CONFLICT"
+        };
+        assert_eq!(body["error"], expected, "{mode}");
+        let calls = primary.calls.lock().unwrap();
+        assert!(calls.iter().filter(|m| *m == "getBlock").count() <= 33);
         assert!(backup.calls.lock().unwrap().is_empty());
+    }
+
+    *primary.mode.lock().unwrap() = "lineage_missing".into();
+    let restarted = call(&api, &path, options.clone()).await;
+    assert_eq!(restarted["rpcSourceSelection"]["selectedSourceIndex"], 1);
+    assert_eq!(restarted["finalizedBlocks"], same_slot["finalizedBlocks"]);
+    assert_eq!(restarted["observedSlot"], same_slot["observedSlot"]);
+    for method in ["getMultipleAccounts", "getFeeForMessage", "getBlock"] {
+        assert!(backup.calls.lock().unwrap().iter().any(|m| m == method));
     }
 
     *primary.mode.lock().unwrap() = "missing_finalized_block".into();

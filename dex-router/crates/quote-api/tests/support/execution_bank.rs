@@ -472,6 +472,49 @@ fn priority_message_fee(encoded: &str) -> (u32, u64) {
     (units, u64::try_from(priority + 5_000).unwrap())
 }
 
+// Keep every other slot empty. Link count is independent of slot distance.
+fn lineage_depth(mode: &str) -> u64 {
+    match mode {
+        "lineage_limit" => 32,
+        "lineage_over" => 33,
+        "lineage_ok" | "lineage_fork" | "lineage_cross" | "lineage_repeat" | "lineage_missing" => 3,
+        _ => 0,
+    }
+}
+
+fn lineage_block(mode: &str, quote: u64, timestamp: u64, requested: u64, anchor: &Value) -> Value {
+    let depth = (requested - quote) / 2;
+    assert_eq!(requested, quote + 2 * depth);
+    assert!((1..=lineage_depth(mode)).contains(&depth));
+    if mode == "lineage_missing" && depth == 2 {
+        return Value::Null;
+    }
+    let hash = |level: u64| {
+        if level == 0 {
+            anchor.clone()
+        } else {
+            let level = if mode == "lineage_repeat" && level == 3 {
+                1
+            } else {
+                level
+            };
+            json!(bs58::encode([u8::try_from(150 + level).unwrap(); 32]).into_string())
+        }
+    };
+    let parent = if mode == "lineage_cross" && depth == 1 {
+        quote - 1
+    } else {
+        requested - 2
+    };
+    let previous = if mode == "lineage_fork" && depth == 2 {
+        hash(77)
+    } else {
+        hash(depth - 1)
+    };
+    json!({"blockhash":hash(depth),"previousBlockhash":previous,
+        "parentSlot":parent,"blockTime":timestamp + depth / 2})
+}
+
 pub(super) async fn rpc(State(b): State<Bank>, Json(q): Json<Value>) -> Json<Value> {
     let method = q["method"].as_str().unwrap();
     b.calls.lock().unwrap().push(method.into());
@@ -488,6 +531,7 @@ pub(super) async fn rpc(State(b): State<Bank>, Json(q): Json<Value>) -> Json<Val
     if mode == "stale" {
         slot -= 1;
     }
+    slot += 2 * lineage_depth(&mode);
     if mode == "minimum_context_not_reached" && method == "getMultipleAccounts" {
         return Json(json!({"jsonrpc":"2.0","id":q["id"],"error":{
             "code":-32016,"message":"Minimum context slot has not been reached",
@@ -502,6 +546,8 @@ pub(super) async fn rpc(State(b): State<Bank>, Json(q): Json<Value>) -> Json<Val
             let requested = q["params"][0].as_u64().unwrap();
             if mode == "missing_finalized_block" {
                 Value::Null
+            } else if lineage_depth(&mode) > 0 && requested != quote_slot {
+                lineage_block(&mode, quote_slot, timestamp, requested, &d["genesis"])
             } else if requested == quote_slot + 1 {
                 let parent = if mode == "conflicting_account_block" {
                     &d["blockhash"]
@@ -792,8 +838,10 @@ pub(super) async fn rpc(State(b): State<Bank>, Json(q): Json<Value>) -> Json<Val
                     if mode=="temporary_occupied" && id!=&d["pool"]["orca_whirlpool"]["oracle"] && a.is_null() && key!=d["sourceTokenAccount"].as_str().unwrap() && key!=d["destinationTokenAccount"].as_str().unwrap() {a=json!({"owner":"11111111111111111111111111111111","executable":false,"lamports":1,"data":["","base64"]});}
                     if !a.is_null() {
                         let mut raw = STANDARD.decode(a["data"][0].as_str().unwrap()).unwrap();
-                        if advances && key == "SysvarC1ock11111111111111111111111111111111" {
-                            raw[..8].copy_from_slice(&(slot + 1).to_le_bytes());
+                        if (advances || lineage_depth(&mode) > 0)
+                            && key == "SysvarC1ock11111111111111111111111111111111"
+                        {
+                            raw[..8].copy_from_slice(&(slot + u64::from(advances)).to_le_bytes());
                         }
                         if mode == "changed_clock"
                             && key == "SysvarC1ock11111111111111111111111111111111"

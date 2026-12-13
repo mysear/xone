@@ -69,6 +69,22 @@ python3.11 integration/tools/acceptance/bank_grid_test.py "$out/bank.json" \
 
 固定请求、快照和视图通过摘要绑定。ExactIn 从输入逐跳向后计算，ExactOut 从目标输出逐跳反推。报告保存参考程序和调用输入、结果的摘要，核对 12 个单池格与 4 条双跳路径的各段金额和模拟金库增减。检查 `matched_cells` 为 12，按 `single_pool_cells` 查看每个池、方向、模式的金额和差值。`mixed_route_indices` 单列双跳路径，不用其中的单跳补格。覆盖 Raydium CPMM、Raydium CLMM 和 Orca Whirlpools。仅验证本地原生数学，未执行 SBF、CPI 或代币程序，不计入主网 64 格。
 
+### Solana 报价与账户采集区块核对
+
+使用本地执行 Bank 的受控 RPC。单次准备绑定同一节点，按父槽逐块核对哈希。测试对照实际读块顺序，覆盖跳槽、同秒、32 条父链接、超限、重复哈希、跨过报价槽、分叉和缺块后整次切换来源。前端用 HTTP 返回的同槽、直接父子和跨多块样本复算准备摘要，并在修改父哈希且重算外层摘要后检查拒绝行为。
+
+```sh
+(
+  set -eu
+  samples=$(mktemp -d)
+  trap 'rm -rf -- "$samples"' EXIT
+  export XONE_LINEAGE_FIXTURE_DIR="$samples"
+  (cd dex-router && cargo test --locked --offline -p xone-quote-api \
+    --test solana_native_cost solana_preparation_binds_finalized_blocks_and_fails_closed_on_conflicts)
+  (cd frontend && node --test test/solana-budget.test.js)
+)
+```
+
 ### Solana 双源签名结算回放
 
 使用本地 `dex-router/test/contracts` 下的 Raydium CPMM、CLMM 和 Orca 执行 Bank、`sbf-runtime` 清单及其绑定的 Python 运行时。从仓库根目录运行以下命令。
