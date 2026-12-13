@@ -190,7 +190,9 @@ ExactIn 调用 `executeExactIn`，把第一跳实际收到的 USDC 全部投入�
 
 `receiptCommitment` 给出回执承诺的来源。早期 Coreth 区块使用自身的回执根。Helicon 激活后，`coreth-sae` 使用首个覆盖目标高度的后继结算头，核对 `windowStart` 至 `windowEnd` 的完整回执序列与日志 Bloom，并在返回前重查目标块和结算头。每个节点最多向后查询 32 个高度，结算窗口最多 16 块、4,096 笔交易，证据预算 16 MiB。证据不足或超限时返回错误。执行器代码来自按交易区块哈希读取的节点结果，不构成账户状态证明。
 
-`NOT_OBSERVED` 表示未查到回执。成交时 `SUCCESS` 的收付依据 ERC-20 转账与两侧对应的池事件，双跳中间退款见 `settlement.intermediateSurplus`。`REVERTED` 的收付为零，仍按签名中的费率上限、区块基础费和实际 Gas 核算费用。事件核账不提供独立账户余额证明。接口不提交交易，也不将调用方提供的绑定认定为已验证报价。
+默认情况下，`NOT_OBSERVED` 表示未查到回执。成交时 `SUCCESS` 的收付依据 ERC-20 转账与两侧对应的池事件，双跳中间退款见 `settlement.intermediateSurplus`。`REVERTED` 的收付为零，仍按签名中的费率上限、区块基础费和实际 Gas 核算费用。事件核账不提供独立账户余额证明。接口不提交交易，也不将调用方提供的绑定认定为已验证报价。
+
+若要区分节点未见交易与等待打包，可指定 `"checkPending":true`。没有回执时，服务用 `eth_getTransactionByHash` 查询交易。节点未见交易时仍返回 `NOT_OBSERVED`。节点报告交易待打包时，服务通过 `eth_getRawTransactionByHash` 读取签名原文，核对交易哈希、链、签名人、执行器和兑换参数，再复查回执。核对通过时返回 `PENDING`，`pending` 中列出 nonce、Gas 上限及两项费率上限，`settlement` 为空。此状态只反映查询时节点的观察，无法保证交易被打包或成交。启用账户证明、代币证明或终局检查时仍须提供回执。
 
 请求中指定 `"checkBalances":true` 时，节点须支持带交易索引的 `debug_traceCall`。服务按执行区块哈希读取交易前状态。非末笔使用下一笔交易前的状态作为执行后状态，末笔使用同一区块的最终余额。Helicon 下仍按执行块查询。核对付款人 nonce、AVAX 扣费、代币支出、收款人实收及池余额。双跳还核对 USDC 退款和执行器余额。结果见 `settlement.balances`，其中 `tokens` 按代币和账户地址索引。余额来自节点观测，未验证状态树证明。
 
@@ -200,7 +202,7 @@ ExactIn 调用 `executeExactIn`，把第一跳实际收到的 USDC 全部投入�
 
 指定 `"checkFinality":true` 会自动开启双节点复核。两端须分别提供从回执结算头到各自 `finalized` 头的连续父哈希链，在共同高度确认哈希一致，并在返回前复查。每端最多验证结算头后的 64 个高度，额外证据预算 16 MiB。超限返回 `EVM_NODE_RECEIPT_BODY_LIMIT`。成功时 `finality.finalizedTagCoversAnchor` 为真。该字段表示双节点标签覆盖，顶层 `finalized` 仍为假，没有独立验证共识。要求状态证明或终局核验时，查不到回执会返回错误。
 
-配置 `api.transaction_receipt_journal` 后，可在首次查询时提交完整 `binding` 和 `"persist":true`。重启后用 `{"transactionHash":"0x…","bindingHash":"…","persist":true}` 恢复原绑定并重新查询节点。已开启的余额、见证、账户证明、代币存储证明与终局标签核对会继续执行，包括上述距离限制。启用代币存储证明后使用版本 8，按结算头保存代币证明结果的摘要。仍可读取版本 6 和 7。重复的相同观测不追加记录。日志与 Base 和 Solana 共用文件锁及 16 MiB 容量，启用前应确保所有读取此文件的版本均支持该格式。LFJ 记录不保存签名交易原文。
+配置 `api.transaction_receipt_journal` 后，可在首次查询时提交完整 `binding` 和 `"persist":true`。重启后用 `{"transactionHash":"0x…","bindingHash":"…","persist":true}` 恢复原绑定并重新查询节点。已开启的待打包、余额、见证、账户证明、代币存储证明与终局标签核对会继续执行，包括上述距离限制。启用代币存储证明后使用版本 8，按结算头保存代币证明结果的摘要。启用待打包核对后使用版本 9，保存该选项及待打包观测摘要，仍可读取版本 6 至 8。重复的相同观测不追加记录。日志与 Base 和 Solana 共用文件锁及 16 MiB 容量，启用前应确保所有读取此文件的版本均支持该格式。LFJ 记录不保存签名交易原文。
 
 Base 的 `aerodrome-slipstream-context` 池可与表中的 Base 池组合。动态费用按调用者的原始地址计算，缺少相应费用记录时该池不能参与报价。共享池按执行顺序更新价格、奖励和预言机观测。组合报价在 `quality.pathPolicy` 中标为 `BASE_SLIPSTREAM_SINGLE_ROUTE_ORIGIN_BOUND_EXTERNAL_CALLBACK_FUNDING` 或 `BASE_SLIPSTREAM_ORDERED_ROUTES_ORIGIN_BOUND_EXTERNAL_CALLBACK_FUNDING`。
 

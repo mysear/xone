@@ -185,7 +185,7 @@ fn attach(obs: &mut Observation, archive: &Archive, row: &Value, s: Scenario) {
     });
 }
 
-async fn query(
+pub(super) async fn query(
     api: &Api,
     obs: Arc<Observation>,
     modes: [Scenario; 2],

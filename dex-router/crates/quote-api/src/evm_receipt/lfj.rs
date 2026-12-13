@@ -2,7 +2,7 @@
 //! restores the binding, never a cached answer or a finality claim.
 use super::{
     base_split::{binding_digest, binding_value, digest},
-    err, json, quantity_u64, receipt_hex, rpc, Api, Result, Value,
+    err, json, quantity, quantity_u64, receipt_hex, rpc, Api, Result, Value,
 };
 use crate::{
     failure, local_simulation::Failure, read_execution_request, simulation_failure, Bucket,
@@ -20,7 +20,9 @@ use std::{
     time::{Duration, Instant},
 };
 use xone_config::LfjSingleExecutor;
-use xone_simulation::lfj_settlement::{reconcile_receipt, validate_receipt_binding};
+use xone_simulation::lfj_settlement::{
+    reconcile_pending, reconcile_receipt, validate_receipt_binding,
+};
 
 mod balances;
 mod coreth;
@@ -49,6 +51,8 @@ struct ReceiptRequest {
     check_state_proof: bool,
     #[serde(default)]
     check_token_proof: bool,
+    #[serde(default)]
+    check_pending: bool,
 }
 
 pub(crate) async fn receipt(
@@ -127,6 +131,7 @@ async fn observe(api: &Api, mut request: ReceiptRequest, deadline: Instant) -> R
         request.check_witness |= old.check_witness;
         request.check_state_proof |= old.check_state_proof;
         request.check_token_proof |= old.check_token_proof;
+        request.check_pending |= old.check_pending;
         request.check_finality |= old.finality.is_some();
         old.revision
     } else if recovered {
@@ -145,7 +150,7 @@ async fn observe(api: &Api, mut request: ReceiptRequest, deadline: Instant) -> R
         journal.lfj_external_record(&request.binding, &result, request.check_balances, revision)?;
     result["journal"] = json!({"revision":saved.revision,"reorganizations":saved.reorganizations,
         "checkFinality":saved.finality.is_some(),"checkStateProof":saved.check_state_proof,
-        "checkTokenProof":saved.check_token_proof,
+        "checkTokenProof":saved.check_token_proof,"checkPending":saved.check_pending,
         "checkBalances":saved.check_balances,"checkWitness":saved.check_witness,"recovered":recovered});
     Ok(result)
 }
@@ -208,6 +213,55 @@ async fn query_nodes(
     Ok(primary)
 }
 
+// A node can lose the transaction or mine it between reads. Authenticate the
+// envelope independently, then reject a receipt that appeared during lookup.
+async fn pending(api: &Api, request: &ReceiptRequest) -> Result<Value> {
+    let hash = &request.transaction_hash;
+    let tx = rpc(api, CHAIN, "eth_getTransactionByHash", json!([hash])).await?;
+    let mut summary = Value::Null;
+    if !tx.is_null() {
+        let call = &request.binding["transaction"];
+        if tx["hash"] != *hash
+            || tx["type"] != "0x2"
+            || tx["chainId"] != "0xa86a"
+            || tx["from"] != call["from"]
+            || tx["to"] != call["to"]
+            || tx["input"] != call["data"]
+            || tx["value"] != "0x0"
+            || tx.get("accessList").is_some_and(|v| v != &json!([]))
+            || ["blockHash", "blockNumber", "transactionIndex"]
+                .iter()
+                .any(|key| tx.get(*key) != Some(&Value::Null))
+        {
+            return Err(err(MISMATCH));
+        }
+        let raw = rpc(api, CHAIN, "eth_getRawTransactionByHash", json!([hash])).await?;
+        summary = reconcile_pending(
+            hash,
+            raw.as_str().ok_or_else(|| err(MISMATCH))?,
+            &request.binding,
+        )
+        .map_err(|_| err(MISMATCH))?;
+        for (field, signed) in [
+            ("nonce", "nonce"),
+            ("gas", "gasLimit"),
+            ("maxFeePerGas", "maxFeePerGas"),
+            ("maxPriorityFeePerGas", "maxPriorityFeePerGas"),
+        ] {
+            if summary[signed] != quantity(&tx[field]).map_err(|_| err(MISMATCH))?.to_string() {
+                return Err(err(MISMATCH));
+            }
+        }
+    }
+    if !rpc(api, CHAIN, "eth_getTransactionReceipt", json!([hash]))
+        .await?
+        .is_null()
+    {
+        return Err(err(MISMATCH));
+    }
+    Ok(summary)
+}
+
 async fn query(
     api: &Api,
     request: &ReceiptRequest,
@@ -236,9 +290,18 @@ async fn query(
         "blockHash":receipt["blockHash"],"blockNumber":receipt["blockNumber"],
         "transactionIndex":receipt["transactionIndex"],"status":"NOT_OBSERVED","settlement":null,
     });
+    if request.check_pending {
+        result["pending"] = Value::Null;
+    }
     if receipt.is_null() {
         if request.check_state_proof || request.check_finality {
             return Err(err(MISMATCH));
+        }
+        if request.check_pending {
+            result["pending"] = pending(api, request).await?;
+            if !result["pending"].is_null() {
+                result["status"] = json!("PENDING");
+            }
         }
         return Ok(result);
     }

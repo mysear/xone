@@ -270,6 +270,8 @@ LFJ 单池和双跳签名专项还会用临时交易验证 `POST /v1/transaction
 
 单池和双跳专项的 `checkTokenProof` 用例根据本地 VM 执行后的余额构造分区存储树，用归档运行码绑定合约和代理实现，覆盖成功、回滚、篡改和重启。可在 dex-router 目录单独运行 `cargo test --offline --locked -p xone-quote-api --lib archived_coreth_token_proofs_at_99661976`，用 99,661,982 的结算状态根核对 99,661,976 的 6 条 WAVAX、3 条 USDC 和 3 条 USDT 归档余额，含零余额。BTC.b 的存储证明仅在受控双跳用例验证。
 
+同一组临时签名还用于 `checkPending` 用例。模拟两个节点对同一笔尚未打包交易的观测，分别篡改签名原文、交易字段与绑定，检查获取原文期间回执出现、双节点状态不一致和强证明缺少回执时的错误。日志恢复用例按未见交易、待打包、成交、失去原回执、重新打包后回滚的顺序复查同一个哈希。仅失去已观察到的回执才计入这组用例的重组次数。
+
 ### Base 双池整单执行回放
 
 沿用上节环境变量 `XONE_BASE_PRESTATE`、`XONE_GRID_REPORTS` 和 `RUST_MIN_STACK`。从仓库根目录运行。此步骤编译专用执行合约，并在同一虚拟机中恢复 Base 高度 63,180,533 的两个池，使用 Rust 绑定的原始交易数据执行两腿。

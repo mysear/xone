@@ -26,11 +26,15 @@ pub(crate) struct Record {
     pub reorganizations: u64,
     pub check_balances: bool,
     pub check_witness: bool,
-    // Omit inactive extensions to preserve schema 6 and 7 entry hashes.
+    // Omit inactive extensions to preserve schema 6 through 8 entry hashes.
     #[serde(default, skip_serializing_if = "disabled")]
     pub check_state_proof: bool,
     #[serde(default, skip_serializing_if = "disabled")]
     pub check_token_proof: bool,
+    #[serde(default, skip_serializing_if = "disabled")]
+    pub check_pending: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finality: Option<(u64, String)>,
     pub binding: Value,
@@ -71,6 +75,7 @@ struct Settlement {
 pub(super) struct History {
     latest: Record,
     // Retain evidence even when a transaction temporarily disappears.
+    pending_hash: Option<String>,
     blocks: BTreeMap<String, (Settlement, Option<String>)>,
     anchors: BTreeMap<String, AnchorEvidence>,
 }
@@ -83,7 +88,7 @@ struct AnchorEvidence {
 
 impl Inclusion {
     fn from_result(result: &Value) -> Result<Option<Self>> {
-        if result["status"] == "NOT_OBSERVED" {
+        if result["status"] == "NOT_OBSERVED" || result["status"] == "PENDING" {
             return Ok(None);
         }
         let commitment = &result["receiptCommitment"];
@@ -172,8 +177,10 @@ impl Inclusion {
 }
 
 impl Record {
-    fn schema(state: bool, tokens: bool, finality: bool) -> u32 {
-        if tokens {
+    fn schema(state: bool, tokens: bool, finality: bool, pending: bool) -> u32 {
+        if pending {
+            9
+        } else if tokens {
             8
         } else if state || finality {
             7
@@ -188,8 +195,13 @@ impl Record {
                 self.check_state_proof,
                 self.check_token_proof,
                 self.finality.is_some(),
+                self.check_pending,
             )
-            || (self.schema_version >= 7 && self.inclusion.is_none())
+            || ((self.check_state_proof || self.finality.is_some()) && self.inclusion.is_none())
+            || self
+                .pending_hash
+                .as_deref()
+                .is_some_and(|h| !self.check_pending || self.inclusion.is_some() || !digest(h))
             || (self.check_token_proof && !self.check_state_proof)
             || (self.check_state_proof && !self.check_balances)
             || self
@@ -225,6 +237,8 @@ impl Record {
             || (old.check_witness && !self.check_witness)
             || (old.check_state_proof && !self.check_state_proof)
             || (old.check_token_proof && !self.check_token_proof)
+            || (old.check_pending && !self.check_pending)
+            || matches!((&history.pending_hash, &self.pending_hash), (Some(a), Some(b)) if a != b)
             || (old.finality.is_some()
                 && (old.finality != self.finality
                     || old.inclusion.as_ref().map(|i| &i.anchor_hash)
@@ -253,6 +267,8 @@ impl Record {
             }
         }
         if self.inclusion == old.inclusion
+            && self.pending_hash == old.pending_hash
+            && self.check_pending == old.check_pending
             && old.check_balances == self.check_balances
             && old.check_witness == self.check_witness
             && old.finality == self.finality
@@ -274,9 +290,13 @@ impl Journal {
     fn install_external(&mut self, key: (String, String), record: Record) {
         let history = self.lfj_external.entry(key).or_insert_with(|| History {
             latest: record.clone(),
+            pending_hash: None,
             blocks: BTreeMap::new(),
             anchors: BTreeMap::new(),
         });
+        if let Some(digest) = &record.pending_hash {
+            history.pending_hash = Some(digest.clone());
+        }
         if let Some(info) = &record.inclusion {
             history.blocks.insert(
                 info.block_hash.clone(),
@@ -329,6 +349,14 @@ impl Journal {
         }
         let check_state_proof = result.get("stateProof").is_some();
         let check_token_proof = result.get("tokenProof").is_some();
+        // The opt-in field is null while absent or mined. Its presence
+        // preserves the lookup requirement if an inclusion later disappears.
+        let check_pending = result.get("pending").is_some();
+        let pending_hash = match (&result["pending"], result["status"] == "PENDING") {
+            (Value::Null, false) => None,
+            (summary @ Value::Object(_), true) => Some(hash(summary)?),
+            _ => return Err(err(CORRUPT)),
+        };
         let mut finality = None;
         if let Some(value) = result.get("finality") {
             let n = value["commonNumber"]
@@ -349,9 +377,12 @@ impl Journal {
                 check_state_proof,
                 check_token_proof,
                 finality.is_some(),
+                check_pending,
             ),
             check_state_proof,
             check_token_proof,
+            check_pending,
+            pending_hash,
             finality,
             revision: 0,
             reorganizations: 0,

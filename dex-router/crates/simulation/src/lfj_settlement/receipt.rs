@@ -3,7 +3,7 @@
 //! deltas, global log indices and deployed code. Amounts here come from
 //! transfer and swap events, not a state proof or whole-block balance delta.
 use super::{
-    bad, data, decimal, decode, evm_native_cost, indexed_log, json, ledger, mixed, number,
+    bad, data, decimal, decode, digits, evm_native_cost, indexed_log, json, ledger, mixed, number,
     quantity, swaps, text, Amount, Leg, Result, Swap, Value, USDC,
 };
 use crate::op_transaction::authenticate_evm_user;
@@ -12,6 +12,7 @@ use xone_execution_plan::lfj_v3::BoundSwap;
 
 const APPROVAL: &[u8] = b"Approval(address,address,uint256)";
 const HELICON: u64 = 1_790_089_200;
+const MAX_SWAP_WIRE: usize = 512;
 
 struct Route {
     swap: Swap,
@@ -218,6 +219,57 @@ fn empty() -> mixed::Intermediate {
     }
 }
 
+struct SignedTerms {
+    nonce: u64,
+    gas_limit: u64,
+    cap: Amount,
+    priority: Amount,
+}
+
+fn signed_terms(swap: &Swap, hash: &Value, wire: &[u8]) -> Result<SignedTerms> {
+    let user = authenticate_evm_user(
+        43114,
+        B256::from(data::<32>(hash)?),
+        Address::from(data::<20>(&json!(swap.tx.from))?),
+        wire,
+        MAX_SWAP_WIRE,
+    )?;
+    let env = user.environment();
+    if user.transaction_type() != 2
+        || env.transact_to != TxKind::Call(Address::from(data::<20>(&json!(swap.tx.to))?))
+        || !env.access_list.is_empty()
+        || !env.value.is_zero()
+        || env.gas_limit < swap.intrinsic
+        || swap.tx.data != format!("0x{}", hex::encode(&env.data))
+    {
+        return Err(bad());
+    }
+    Ok(SignedTerms {
+        nonce: env.nonce.ok_or_else(bad)?,
+        gas_limit: env.gas_limit,
+        cap: Amount::from_be_bytes(&env.gas_price.to_be_bytes::<32>())?,
+        priority: Amount::from_be_bytes(
+            &env.gas_priority_fee.ok_or_else(bad)?.to_be_bytes::<32>(),
+        )?,
+    })
+}
+
+/// Authenticate the pending wire against the same call as an included swap.
+/// Signed fee limits imply neither inclusion nor an actual execution charge.
+pub fn reconcile_pending(tx_hash: &str, wire: &str, binding: &Value) -> Result<Value> {
+    if tx_hash.len() != 66 || wire.len() > 2 + 2 * MAX_SWAP_WIRE {
+        return Err(bad());
+    }
+    let bytes = hex::decode(digits(&json!(wire))?).map_err(|_| bad())?;
+    let route = route(binding).map_err(|_| bad())?;
+    let terms = signed_terms(&route.swap, &json!(tx_hash), &bytes).map_err(|_| bad())?;
+    evm_native_cost::reserve(terms.gas_limit, &terms.cap).map_err(|_| bad())?;
+    Ok(json!({
+        "nonce": terms.nonce.to_string(), "gasLimit": terms.gas_limit.to_string(),
+        "maxFeePerGas": terms.cap, "maxPriorityFeePerGas": terms.priority
+    }))
+}
+
 /// Reconcile an included external swap. Expired transactions can revert
 /// and charge gas, but can never be reported as successful.
 pub fn reconcile_receipt(
@@ -238,32 +290,19 @@ fn check(block: &Value, receipt: &Value, wire: &[u8], binding: &Value) -> Result
         "0x0" => false,
         _ => return Err(bad()),
     };
-    let tx = &binding["transaction"];
-    let user = authenticate_evm_user(
-        43114,
-        B256::from(data::<32>(&receipt["transactionHash"])?),
-        Address::from(data::<20>(&tx["from"])?),
-        wire,
-        512,
-    )?;
-    let env = user.environment();
-    let nonce = env.nonce.ok_or_else(bad)?;
+    let SignedTerms {
+        nonce,
+        gas_limit,
+        cap,
+        priority,
+    } = signed_terms(swap, &receipt["transactionHash"], wire)?;
     let gas = number(&receipt["gasUsed"])?;
     let timestamp = number(&block["timestamp"])?;
     let cumulative = number(&receipt["cumulativeGasUsed"])?;
     let previous = cumulative.checked_sub(gas).ok_or_else(bad)?;
     let base = quantity(&block["baseFeePerGas"])?;
-    let cap = Amount::from_be_bytes(&env.gas_price.to_be_bytes::<32>())?;
-    let priority =
-        Amount::from_be_bytes(&env.gas_priority_fee.ok_or_else(bad)?.to_be_bytes::<32>())?;
-    let cost =
-        evm_native_cost::measured_native_cost(gas, env.gas_limit, &base, &cap, Some(&priority))?;
-    if user.transaction_type() != 2
-        || env.transact_to != TxKind::Call(Address::from(data::<20>(&tx["to"])?))
-        || !env.access_list.is_empty()
-        || !env.value.is_zero()
-        || swap.tx.data != format!("0x{}", hex::encode(&env.data))
-        || (success && timestamp > swap.deadline)
+    let cost = evm_native_cost::measured_native_cost(gas, gas_limit, &base, &cap, Some(&priority))?;
+    if (success && timestamp > swap.deadline)
         || block["transactions"][index] != receipt["transactionHash"]
         || block["hash"] != receipt["blockHash"]
         || block["number"] != receipt["blockNumber"]
@@ -273,7 +312,7 @@ fn check(block: &Value, receipt: &Value, wire: &[u8], binding: &Value) -> Result
         || !matches!(receipt.get("contractAddress"), Some(Value::Null))
         || gas < swap.intrinsic
         || (index == 0) != (previous == 0)
-        || previous.checked_add(env.gas_limit).ok_or_else(bad)? > number(&block["gasLimit"])?
+        || previous.checked_add(gas_limit).ok_or_else(bad)? > number(&block["gasLimit"])?
         // Under Helicon SAE the transaction block's gasUsed does not
         // bound its receipts. The caller verifies the settling window.
         || (timestamp < HELICON && cumulative > number(&block["gasUsed"])?)

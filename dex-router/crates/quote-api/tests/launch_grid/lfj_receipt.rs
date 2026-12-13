@@ -7,6 +7,8 @@ use super::{
 };
 #[path = "lfj_receipt_accounts.rs"]
 mod accounts;
+#[path = "lfj_receipt_pending.rs"]
+mod pending;
 #[path = "lfj_receipt_proofs.rs"]
 mod proofs;
 #[path = "../common/receipt_wire.rs"]
@@ -36,6 +38,9 @@ const WAVAX: &str = "0xb31f66aa3c1e785363f0875a1b74e27b85fd66c7";
 enum Scenario {
     Found,
     Absent,
+    Pending,
+    PendingRace,
+    MissingWire,
     Paired,
     Disagree,
     Observer,
@@ -261,6 +266,7 @@ fn events(case: &Case, receipt: &Value, s: Scenario) -> Vec<Value> {
 
 struct Observation {
     evidence: Option<proofs::Evidence>,
+    pending: Value,
     accounts: accounts::Balances,
     block: Value,
     child: Option<Value>,
@@ -481,6 +487,7 @@ fn mined(
     assert!(code.is_string());
     Observation {
         evidence: None,
+        pending: Value::Null,
         accounts: accounts::Balances::new(case, obs, &r),
         block,
         child,
@@ -516,10 +523,20 @@ fn respond(obs: &Observation, s: Scenario, count: &AtomicUsize, req: Value) -> J
         }
         "eth_getTransactionReceipt" => {
             assert_eq!(params, &json!([hash]));
-            if s == Absent {
+            if matches!(s, Absent | Pending | MissingWire)
+                || (s == PendingRace && count.fetch_add(1, Ordering::Relaxed) == 0)
+            {
                 Value::Null
             } else {
                 obs.receipt.clone()
+            }
+        }
+        "eth_getTransactionByHash" => {
+            assert_eq!(params, &json!([hash]));
+            if s == Absent {
+                Value::Null
+            } else {
+                obs.pending.clone()
             }
         }
         "eth_getProof" => obs.evidence.as_ref().unwrap().account(obs, s, params),
@@ -568,7 +585,11 @@ fn respond(obs: &Observation, s: Scenario, count: &AtomicUsize, req: Value) -> J
         }
         "eth_getRawTransactionByHash" => {
             assert_eq!(params, &json!([hash]));
-            json!(obs.raw)
+            if s == MissingWire {
+                Value::Null
+            } else {
+                json!(obs.raw)
+            }
         }
         "eth_getCode" => {
             assert_eq!(
@@ -810,6 +831,7 @@ pub(super) async fn check(api: &Api, archive: &Archive, cases: &[Case], rows: &[
         verify(api, archive, &cases[0], &rows[0]["success"], s, prefix).await;
     }
     accounts::check(api, archive, cases, rows).await;
+    pending::check(api, archive, cases, rows).await;
     proofs::check(api, archive, cases, rows).await;
     println!(
         "LFJ receipt HTTP: {} successes and reverts, absence, paired witness and {} rejections",

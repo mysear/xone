@@ -2134,6 +2134,12 @@ Avalanche LFJ 单池和双跳外部回执新增 `checkTokenProof`，自动开启
 
 [单池](integration/artifacts/local/execution-round24.nNVw5N/resingle232.log) 6 组与[双跳](integration/artifacts/local/execution-round24.nNVw5N/final232.log) 5 组均覆盖成交、回滚、证据篡改、重启和日志升级。首次单池失败暴露模拟资金直接取最大卖出预算的问题。修正合成 USDC 资金上限并复验两代实现对最高位的不同处理，报价预算和授权保持不变。[旧模板](integration/artifacts/local/execution-round24.nNVw5N/old232.log)和 [Base](integration/artifacts/local/execution-round24.nNVw5N/base232.log) 兼容通过。[统一回归](integration/artifacts/local/execution-round24.nNVw5N/regress232.log)通过 330 项，失败 0 项，默认忽略 36 项，相关专项已单独运行。未对外广播，现场验收后补。
 
+### 真实兑换第二十五轮（2026-12-13）
+
+Avalanche LFJ 单池与双跳[外部回执接口](dex-router/crates/quote-api/src/evm_receipt/lfj.rs)新增可选 `checkPending`。未查到回执时核对节点交易元数据和[签名原文](dex-router/crates/simulation/src/lfj_settlement/receipt.rs)，复查回执后区分 `NOT_OBSERVED` 与 `PENDING`。查询中出现回执、证据不一致或要求强证明却缺失回执时拒绝。版本 9 日志保留检查开关和待打包摘要，兼容版本 6 至 8，不写签名原文。
+
+[单池](integration/artifacts/local/execution-round25.LClL8P/single233.log) 6 组和[双跳](integration/artifacts/local/execution-round25.LClL8P/fresh233.log) 5 组本地临时签名通过双节点核对。另验签名替换、绑定错配、交易字段篡改、竞态、重启、重复观测去重、原回执消失及重新打包后回滚。[Base](integration/artifacts/local/execution-round25.LClL8P/base233.log) 和[旧模板](integration/artifacts/local/execution-round25.LClL8P/old233.log)兼容通过。[统一回归](integration/artifacts/local/execution-round25.LClL8P/regress233.log)通过 330 项，失败 0 项，默认忽略 36 项，相关专项另跑。待打包状态仅表示节点观测，未广播交易，主网验收后补。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

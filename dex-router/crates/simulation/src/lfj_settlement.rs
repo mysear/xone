@@ -14,7 +14,10 @@ use xone_execution_preparation::{evm_native_cost, evm_rpc::LfjFees};
 mod ledger;
 mod mixed;
 mod receipt;
-pub use receipt::{receipt_accounts, reconcile_receipt, validate_receipt_binding, ReceiptAccounts};
+pub use receipt::{
+    receipt_accounts, reconcile_pending, reconcile_receipt, validate_receipt_binding,
+    ReceiptAccounts,
+};
 
 /// Maximum number of complete signed swap observations accepted per local replay.
 pub const MAX_BLOCK_ORDERS: usize = 256;
