@@ -26,6 +26,15 @@ const MISMATCH: &str = "EVM_NODE_RECEIPT_MISMATCH";
 const DISAGREE: &str = "EVM_NODE_RECEIPT_WITNESS_MISMATCH";
 
 mod finality;
+mod proof;
+
+#[derive(Clone, Copy)]
+struct NodeChecks {
+    balances: bool,
+    pools: bool,
+    state_proof: bool,
+    pending: bool,
+}
 
 enum Witness<'a> {
     Off,
@@ -57,6 +66,8 @@ struct ReceiptRequest {
     check_balances: bool,
     #[serde(default)]
     check_pool_balances: bool,
+    #[serde(default)]
+    check_state_proof: bool,
     #[serde(default)]
     check_witness: bool,
     #[serde(default)]
@@ -174,6 +185,7 @@ pub(super) async fn refresh(
         check_pending: true,
         check_balances: checks.check_balances,
         check_pool_balances: checks.check_pool_balances,
+        check_state_proof: checks.check_state_proof,
         check_witness: checks.check_witness,
         check_finality: checks.check_finality,
         ..Default::default()
@@ -186,15 +198,21 @@ async fn observe(api: &Api, request: ReceiptRequest, deadline: Instant) -> Resul
         transaction_hash,
         mut binding,
         binding_hash,
-        mut check_balances,
-        mut check_pool_balances,
+        check_balances,
+        check_pool_balances,
+        check_state_proof,
         mut check_witness,
         check_finality,
-        mut check_pending,
+        check_pending,
         persist,
     } = request;
     check_witness |= check_finality;
-    check_balances |= check_pool_balances || check_witness;
+    let mut checks = NodeChecks {
+        balances: check_balances || check_pool_balances || check_witness || check_state_proof,
+        pools: check_pool_balances,
+        state_proof: check_state_proof,
+        pending: check_pending,
+    };
     let registered = super::signed_binding(
         api,
         BASE,
@@ -207,10 +225,8 @@ async fn observe(api: &Api, request: ReceiptRequest, deadline: Instant) -> Resul
             api,
             &transaction_hash,
             &mut binding,
-            check_balances,
-            check_pool_balances,
+            checks,
             Witness::new(check_witness, check_finality, None),
-            check_pending,
         )
         .await?;
         super::annotate_build(
@@ -246,9 +262,10 @@ async fn observe(api: &Api, request: ReceiptRequest, deadline: Instant) -> Resul
         if recovered {
             binding = record.binding;
         }
-        check_balances |= record.check_balances;
-        check_pool_balances |= record.check_pool_balances;
-        check_pending |= record.check_pending;
+        checks.balances |= record.check_balances;
+        checks.pools |= record.check_pool_balances;
+        checks.state_proof |= record.observation.get("stateProof").is_some();
+        checks.pending |= record.check_pending;
         record.revision
     } else if let Some(build) = registered {
         binding = build.binding;
@@ -264,10 +281,8 @@ async fn observe(api: &Api, request: ReceiptRequest, deadline: Instant) -> Resul
         api,
         &transaction_hash,
         &mut binding,
-        check_balances,
-        check_pool_balances,
+        checks,
         Witness::new(check_witness, check_finality, pinned.as_ref()),
-        check_pending,
     )
     .await?;
     result["genesisHash"] = json!(genesis);
@@ -283,8 +298,8 @@ async fn observe(api: &Api, request: ReceiptRequest, deadline: Instant) -> Resul
     let saved = journal.base_record_with_pool_checks(
         &binding,
         &result,
-        check_balances,
-        check_pool_balances,
+        checks.balances,
+        checks.pools,
         revision,
     )?;
     super::annotate_build(&mut result, journal.signed_build(BASE, &transaction_hash)?);
@@ -299,6 +314,9 @@ async fn observe(api: &Api, request: ReceiptRequest, deadline: Instant) -> Resul
     }
     if saved.observation.get("finality").is_some() {
         result["journal"]["checkFinality"] = json!(true);
+    }
+    if saved.observation.get("stateProof").is_some() {
+        result["journal"]["checkStateProof"] = json!(true);
     }
     Ok(result)
 }
@@ -316,10 +334,8 @@ async fn query(
     api: &Api,
     transaction_hash: &str,
     binding: &mut Value,
-    check_balances: bool,
-    check_pool_balances: bool,
+    checks: NodeChecks,
     mode: Witness<'_>,
-    check_pending: bool,
 ) -> Result<Value> {
     let config = &api.config.config;
     let executor = config
@@ -348,16 +364,7 @@ async fn query(
     base_settlement::validate_binding(binding)
         .map_err(|_| err("BASE_V3_SPLIT_BINDING_MISMATCH"))?;
     if matches!(mode, Witness::Off) {
-        let (result, _) = query_node(
-            api,
-            transaction_hash,
-            binding,
-            executor,
-            check_balances,
-            check_pool_balances,
-            check_pending,
-        )
-        .await?;
+        let (result, _) = query_node(api, transaction_hash, binding, executor, checks).await?;
         return Ok(result);
     }
     let url = &config.api.base_receipt_witness_rpc;
@@ -396,24 +403,8 @@ async fn query(
         }
     }
     let (observation, corroborating) = tokio::try_join!(
-        query_node(
-            api,
-            transaction_hash,
-            binding,
-            executor,
-            true,
-            check_pool_balances,
-            check_pending
-        ),
-        query_node(
-            &witness,
-            transaction_hash,
-            binding,
-            executor,
-            true,
-            check_pool_balances,
-            check_pending
-        ),
+        query_node(api, transaction_hash, binding, executor, checks),
+        query_node(&witness, transaction_hash, binding, executor, checks),
     )?;
     if observation != corroborating {
         return Err(err(DISAGREE));
@@ -496,9 +487,7 @@ async fn query_node(
     transaction_hash: &str,
     binding: &Value,
     executor: &xone_config::BaseV3SplitExecutor,
-    check_balances: bool,
-    check_pool_balances: bool,
-    check_pending: bool,
+    checks: NodeChecks,
 ) -> Result<(Value, Option<Checkpoint>)> {
     let chain = base_chain(api)?;
     if quantity_u64(&rpc(api, BASE, "eth_chainId", json!([])).await?)? != 8453 {
@@ -525,11 +514,14 @@ async fn query_node(
         "blockHash":receipt["blockHash"], "blockNumber":receipt["blockNumber"],
         "transactionIndex":receipt["transactionIndex"], "status":"NOT_OBSERVED", "settlement":null,
     });
-    if check_pending {
+    if checks.pending {
         result["pending"] = Value::Null;
     }
     if receipt.is_null() {
-        if check_pending {
+        if checks.state_proof {
+            return Err(err(MISMATCH));
+        }
+        if checks.pending {
             result["pending"] = transactions::pending(api, BASE, transaction_hash, binding).await?;
             if !result["pending"].is_null() {
                 result["status"] = json!("PENDING");
@@ -560,6 +552,8 @@ async fn query_node(
         committed_receipt(&block, hashes, &receipts, transaction_hash, "base-jovian")?;
     if committed != &receipt
         || index == 0
+        // The header commits the state after the last transaction only.
+        || (checks.state_proof && hashes.len().checked_sub(1) != Some(index))
         || receipts[0]["status"] != "0x1"
         || receipts[0]["type"] != "0x7e"
     {
@@ -581,10 +575,20 @@ async fn query_node(
     }
     let mut settlement =
         base_settlement::reconcile(&block, committed, &parameters, &wires[index], binding)?;
-    if check_balances {
+    if checks.balances {
         settlement
-            .check_balances(api, &block, index, hashes.len(), check_pool_balances)
+            .check_balances(api, &block, index, hashes.len(), checks.pools)
             .await?;
+    }
+    if checks.state_proof {
+        result["stateProof"] = proof::check(
+            api,
+            &block,
+            committed,
+            &bytes,
+            &settlement.value["balances"],
+        )
+        .await?;
     }
     let latest = rpc(api, BASE, "eth_getBlockByNumber", at).await?;
     if latest["hash"] != block["hash"]

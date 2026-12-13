@@ -29,7 +29,7 @@ pub(super) fn nodes(value: &Value) -> Result<Vec<Bytes>> {
         .collect()
 }
 
-fn verify_account(
+pub(super) fn verify_account(
     root: B256,
     owner: &str,
     expected_exists: Option<bool>,

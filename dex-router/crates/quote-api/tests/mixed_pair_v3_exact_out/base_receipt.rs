@@ -462,6 +462,8 @@ fn balance_rpc(
 mod pending;
 #[path = "base_pool_audit.rs"]
 mod pool_audit;
+#[path = "base_state_proof.rs"]
+mod state_proof;
 #[path = "base_witness.rs"]
 mod witness;
 use witness::Head;
@@ -470,6 +472,7 @@ struct Node {
     url: String,
     expected_block: Value,
     expected_balances: Value,
+    expected_proof: Value,
     l1: u64,
     server: tokio::task::JoinHandle<()>,
     calls: Arc<std::sync::Mutex<Vec<String>>>,
@@ -498,6 +501,18 @@ impl Mock<'_> {
         allow_balances: bool,
         tail: Option<Vec<u8>>,
     ) -> Node {
+        self.start_with_proof(case, head, allow_balances, tail, None)
+            .await
+    }
+
+    async fn start_with_proof(
+        &self,
+        case: Case,
+        head: Head,
+        allow_balances: bool,
+        tail: Option<Vec<u8>>,
+        proof: Option<state_proof::Mode>,
+    ) -> Node {
         use axum::response::IntoResponse;
         use Case::*;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -507,7 +522,7 @@ impl Mock<'_> {
         let target = self.build["transaction"]["to"].clone();
         let raw_tx = format!("0x{}", hex::encode(self.wire));
         let ctx = self.q["executionBinding"].clone();
-        let (block, receipts, raw, l1) = mined(
+        let (mut block, mut receipts, raw, l1) = mined(
             self.q,
             self.build,
             self.wire,
@@ -522,6 +537,10 @@ impl Mock<'_> {
         } else {
             amounts["poolAudit"] = pool_audit::synthetic(self.q, case);
         }
+        let (accounts, expected_proof) = match proof {
+            Some(mode) => state_proof::attach(self, &mut block, &mut receipts, &amounts, mode),
+            None => (Value::Null, Value::Null),
+        };
         let expected_block = block["hash"].clone();
         let pending_tx = pending::transaction(self, case);
         let expected_balances = amounts.clone();
@@ -604,6 +623,12 @@ impl Mock<'_> {
                             _ => json!(raw_tx),
                         }
                     }
+                    "eth_getProof" => {
+                        assert_eq!(params, &json!([params[0], [], {"blockHash":block["hash"],"requireCanonical":true}]));
+                        let proof = &accounts[params[0].as_str().unwrap()];
+                        assert!(proof.is_object());
+                        proof.clone()
+                    }
                     "eth_getCode" => {
                         assert_eq!(
                             params,
@@ -636,6 +661,7 @@ impl Mock<'_> {
             calls,
             expected_block,
             expected_balances,
+            expected_proof,
             l1,
         }
     }
@@ -685,7 +711,7 @@ async fn verify_execution(
             vm_row: Some(row),
             ..*mock
         }
-        .start(case, Head::Off, true, None)
+        .start_with_proof(case, Head::Off, true, None, Some(state_proof::Mode::Valid))
         .await;
         let path = dir.path().join(label);
         std::fs::copy(signed_journal, &path).unwrap();
@@ -695,12 +721,14 @@ async fn verify_execution(
         let chain = &mut Arc::make_mut(&mut fresh.config).config.chains[0];
         chain.rpc_urls = vec![node.url.clone()];
         chain.genesis_hash = mock.genesis.into();
-        let body = json!({"persist":true,"checkPoolBalances":true,"bindingHash":mock.build["bindingHash"],
+        let body = json!({"persist":true,"checkPoolBalances":true,"checkStateProof":true,"bindingHash":mock.build["bindingHash"],
             "transactionHash":row["receipt"]["transactionHash"]});
         let (status, result) = post_receipt(&fresh, &body, case).await;
         assert_eq!(status, 200, "{label} {}", result["error"]);
         assert_eq!(result["blockHash"], node.expected_block);
         assert_eq!(result["journal"]["checkPoolBalances"], true);
+        assert_eq!(result["journal"]["checkStateProof"], true);
+        assert_eq!(result["stateProof"], node.expected_proof);
         assert_eq!(result["journal"]["checkBalances"], true);
         for (name, amount) in node.expected_balances.as_object().unwrap() {
             assert_eq!(
@@ -939,6 +967,7 @@ pub(super) async fn verify(
         verify_execution(api, &mock, signed_journal, rows).await;
     }
     witness::strict(api, &mock, signed_journal).await;
+    state_proof::verify(api, &mock, signed_journal, key).await;
     pending::handoff(api, &mock, signed_journal).await;
     pending::verify(api, &mock, key).await;
     witness::verify(api, mock).await;

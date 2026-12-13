@@ -37,6 +37,7 @@ pub(super) struct BaseChecks {
     pub check_witness: bool,
     pub check_finality: bool,
     pub check_pool_balances: bool,
+    pub check_state_proof: bool,
 }
 
 #[derive(Default, Deserialize)]
@@ -231,6 +232,7 @@ fn checks_require_a_unique_object_and_a_matching_refresh() {
         let req: PageRequest = serde_json::from_value(json!({"chainKey":chain})).unwrap();
         assert!(page_checks(chain, false, req.checks).is_ok());
         assert!(page_checks(chain, true, json!({"checkFinality":true})).is_ok());
+        assert!(page_checks(chain, true, json!({"checkStateProof":true})).is_ok());
         assert!(page_checks(chain, false, json!({})).is_err());
         for bad in [
             json!({"checkPending":false}),
@@ -243,11 +245,9 @@ fn checks_require_a_unique_object_and_a_matching_refresh() {
     let base = json!({"checkPoolBalances":false});
     assert!(page_checks("evm:8453", true, base.clone()).is_ok());
     assert!(page_checks("evm:43114", true, base).is_err());
-    for key in ["checkStateProof", "checkTokenProof"] {
-        let lfj = json!({(key):false});
-        assert!(page_checks("evm:43114", true, lfj.clone()).is_ok());
-        assert!(page_checks("evm:8453", true, lfj).is_err());
-    }
+    let lfj = json!({"checkTokenProof":false});
+    assert!(page_checks("evm:43114", true, lfj.clone()).is_ok());
+    assert!(page_checks("evm:8453", true, lfj).is_err());
 }
 
 #[test]

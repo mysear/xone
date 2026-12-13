@@ -178,13 +178,13 @@ Avalanche C-Chain 的 WAVAX/USDC v2.1 池 `0xd446eb1660f766d533beceef890df7a69d2
 
 加入 `"refresh":true` 可逐笔复查并保存观测。服务会核对待打包状态，并保留该笔交易此前启用的检查。查看每项的 `refresh.status` 或 `refresh.error` 判断本次结果。失败项可通过对应链的回执接口单独重试。每笔复查消耗一次仿真请求额度。遇到配额或总时限不足时，`stopped` 给出原因，使用 `nextAfter` 继续处理剩余交易。查询和复查均不提交交易。
 
-复查时可用 `checks` 为当前页的每笔交易增加核账要求。翻页时请重复传入相同的 `checks`。成功写入日志后，省略检查项或传入 `false` 都不会关闭该笔交易已保存的检查。失败项不会保存本次新增的要求，重试时请再次指定。两条链均支持 `checkBalances`、`checkWitness` 和 `checkFinality`。以下两个请求分别展示各链的额外选项。
+复查时可用 `checks` 为当前页的每笔交易增加核账要求。翻页时请重复传入相同的 `checks`。成功写入日志后，省略检查项或传入 `false` 都不会关闭该笔交易已保存的检查。失败项不会保存本次新增的要求，重试时请再次指定。两条链均支持 `checkBalances`、`checkWitness`、`checkStateProof` 和 `checkFinality`。以下两个请求分别展示各链的额外选项。
 
 ```json
 {"chainKey":"evm:8453","refresh":true,"checks":{"checkPoolBalances":true,"checkWitness":true}}
 ```
 
-Base 的 `checkPoolBalances` 自动开启余额核对。成交或回滚时检查两池、执行器和授权额度。 如需核对从回执到两端终局标签的连续区块头，可同时指定 `checkFinality`。仅在两端标签均已覆盖交易且处于下述验证范围内时使用。
+Base 的 `checkPoolBalances` 自动开启余额核对。成交或回滚时检查两池、执行器和授权额度。指定 `checkStateProof` 时，交易必须是块内末笔。若要核对从回执到两端终局标签的连续区块头，可同时指定 `checkFinality`。仅在两端标签均已覆盖交易且处于下述验证范围内时使用。
 
 ```json
 {"chainKey":"evm:43114","refresh":true,"checks":{"checkFinality":true,"checkTokenProof":true}}
@@ -282,6 +282,10 @@ Base 的 `aerodrome-slipstream-context` 池可与表中的 Base 池组合。动�
 配置 `api.transaction_receipt_journal` 后，首次查询可同时传入 `"persist":true` 保存原始绑定与核账结果。服务重启后，向相同接口发送 `{"transactionHash":"0x…","bindingHash":"…","persist":true}` 即可恢复绑定并重新查询节点。请保存首次响应中的两个哈希。恢复和批量复查会沿用已开启的余额核对、逐池核账和待打包查询。Base 日志默认使用版本 2，开启待打包查询后使用版本 10。开启逐池核账后分别使用版本 12 和 13。旧记录可在复查时升级。日志保留首次待打包观测中四个签名字段的摘要，防止同一交易哈希在重启后出现矛盾的观测。原始签名交易不会写入 Base 记录。日志与 Solana 共用 16 MiB 容量和文件锁，启用 Base 记录前请确认所有读取此文件的服务版本支持该格式。
 
 `settlement.balances.nativeAccounts` 按地址列出付款人、区块受益人、基础费金库、L1 数据费金库及运营费金库的原生币余额。若付款人也收到费用，`payerCost` 会列出返还给付款人的费用及净扣款。`journal.revision` 跟踪记录变化，重复的相同观测不会追加记录。`journal.reorganizations` 统计已观测回执消失或直接换块的次数。节点暂时没有索引到交易也可能导致计数增加，不能据此确认链重组。旧服务无法读取含 Base 记录的混合日志。
+
+对块内最后一笔交易，可指定 `"checkStateProof":true` 自动开启余额核对，并按规范区块哈希读取 `eth_getProof`。服务用回执所在区块头的 `stateRoot` 验证每个原生币账户的执行后余额、付款人的 nonce 和执行器的代码哈希。若启用双节点复核，两端都要提供有效证明。无回执、交易后面还有其他交易或证明不符时，检查失败。
+
+`stateProof.nativeAccounts` 按地址返回十进制余额字符串，`stateProof.executorCodeHash` 为执行器字节码的 Keccak-256。核验范围限于上述块尾账户数据。交易前余额、代币余额和授权额度仍依赖节点读数。此选项可与 `checkPoolBalances`、`checkFinality` 组合，持久化后恢复与批量复查会继续要求账户证明。
 
 如需第二个节点复核，保留 Base 的单个主 RPC，在 `api.base_receipt_witness_rpc` 配置另一端点，并在回执请求中加入 `"checkWitness":true`。两端均须支持完整回执查询、按交易索引追踪和 `finalized` 标签。远端使用 HTTPS，配置检查会拒绝相同主机和已知共用运营商的地址。本地测试可使用两个端口不同的回环 HTTP 服务。不同地址本身无法证明运营商或故障域独立。
 

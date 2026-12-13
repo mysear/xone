@@ -999,6 +999,90 @@ mod tests {
     }
 
     #[test]
+    fn base_state_proof_upgrade_binds_accounts_and_survives_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("base-state");
+        let mut journal = Journal::open(&path, 1).unwrap();
+        let (binding, mut mined) = base_split_observation();
+        let payer = binding["transaction"]["from"].as_str().unwrap();
+        let hash = |byte: &str| format!("0x{}", byte.repeat(32));
+        mined["status"] = "SUCCESS".into();
+        mined["blockNumber"] = "0x5".into();
+        mined["blockHash"] = hash("cc").into();
+        mined["transactionIndex"] = "0x1".into();
+        // The payer also earns the beneficiary credit.
+        let mut native = json!({(payer):"44"});
+        for suffix in [0x19, 0x1a, 0x1b] {
+            native[format!("0x42{suffix:038x}")] = "3".into();
+        }
+        let mut accounts = json!({});
+        for (owner, after) in native.as_object().unwrap() {
+            accounts[owner] = json!({"before":"2","after":after});
+        }
+        mined["settlement"] = json!({"status":"SUCCESS","balances":{
+            "payerNativeAfter":"44","beneficiary":payer,"nonceBefore":9,"nonceAfter":10,
+            "nativeAccounts":accounts}});
+        journal.base_record(&binding, &mined, true, 0).unwrap();
+        let mut proved = mined.clone();
+        proved["stateProof"] = json!({"blockHash":mined["blockHash"],"stateRoot":hash("dd"),
+            "executor":binding["executor"]["target"],"executorCodeHash":hash("ee"),
+            "payer":payer,"nonceAfter":10,"nativeAccounts":native});
+        for (field, value) in [
+            ("blockHash", json!(hash("aa"))),
+            ("stateRoot", json!("0x01")),
+            ("executor", json!(payer)),
+            ("executorCodeHash", json!(null)),
+            ("payer", binding["transaction"]["to"].clone()),
+            ("nonceAfter", json!(9)),
+            ("nativeAccounts", json!({(payer):"44"})),
+            ("unknown", json!(true)),
+        ] {
+            let mut invalid = proved.clone();
+            invalid["stateProof"][field] = value;
+            assert_eq!(
+                journal
+                    .base_record(&binding, &invalid, true, 1)
+                    .unwrap_err()
+                    .0,
+                "RECEIPT_JOURNAL_CORRUPT"
+            );
+        }
+        let mut invalid = proved.clone();
+        invalid["stateProof"]["nativeAccounts"][format!("0x42{:038x}", 0x19)] = "4".into();
+        assert!(journal.base_record(&binding, &invalid, true, 1).is_err());
+        journal.base_record(&binding, &proved, true, 1).unwrap();
+        drop(journal);
+        let mut journal = Journal::open(&path, 1).unwrap();
+        let mut replaced = proved.clone();
+        replaced["stateProof"]["stateRoot"] = hash("ff").into();
+        for stale in [mined, replaced] {
+            assert_eq!(
+                journal
+                    .base_record(&binding, &stale, true, 2)
+                    .unwrap_err()
+                    .0,
+                "RECEIPT_JOURNAL_CONFLICT"
+            );
+        }
+        proved["witness"] = json!({"sources":2,"matched":true,"finalizedTagCoversReceipt":true});
+        proved["finality"] = json!({"blockNumber":"0x5","blockHash":hash("cc"),
+            "finalizedTagCoversReceipt":true});
+        proved["settlement"]["balances"]["poolAudit"] = json!({});
+        journal
+            .base_record_with_pool_checks(&binding, &proved, true, true, 2)
+            .unwrap();
+        drop(journal);
+        let mut journal = Journal::open(&path, 1).unwrap();
+        assert_eq!(
+            journal
+                .base_record_with_pool_checks(&binding, &proved, true, true, 3)
+                .unwrap()
+                .revision,
+            3
+        );
+    }
+
+    #[test]
     fn base_finality_upgrade_pins_the_common_header_after_restart() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("finality");

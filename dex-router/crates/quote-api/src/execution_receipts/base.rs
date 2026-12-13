@@ -2,7 +2,9 @@
 use super::{lfj::digest, Journal, MAX_RECORDS};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use xone_domain::{err, hash, Result};
+use std::collections::BTreeSet;
+use xone_domain::{err, hash, protocols::validate_address, Amount, Result};
+use xone_execution_preparation::op_chain_cost as cost;
 
 const CORRUPT: &str = "RECEIPT_JOURNAL_CORRUPT";
 const CONFLICT: &str = "RECEIPT_JOURNAL_CONFLICT";
@@ -54,9 +56,64 @@ fn height(value: &Value) -> Result<u64> {
     Ok(n)
 }
 
+// The RPC path verifies the trie. On replay require the saved summary to
+// describe this binding and every distinct post-state native balance.
+fn check_state_proof(binding: &Value, obs: &Value, proof: &Value) -> Result<()> {
+    let bad = || err(CORRUPT);
+    let balances = &obs["settlement"]["balances"];
+    let payer = proof["payer"].as_str().ok_or_else(bad)?;
+    let executor = proof["executor"].as_str().ok_or_else(bad)?;
+    let beneficiary = balances["beneficiary"].as_str().ok_or_else(bad)?;
+    for owner in [payer, executor, beneficiary] {
+        validate_address(owner).map_err(|_| bad())?;
+    }
+    block_hash(&proof["stateRoot"])?;
+    block_hash(&proof["executorCodeHash"])?;
+    let nonce = balances["nonceBefore"]
+        .as_u64()
+        .and_then(|n| n.checked_add(1))
+        .ok_or_else(bad)?;
+    if proof.as_object().map(|obj| obj.len()) != Some(7)
+        || obs["blockHash"] != block_hash(&proof["blockHash"])?
+        || binding["transaction"]["from"] != payer
+        || binding["transaction"]["to"] != executor
+        || binding["executor"]["target"] != executor
+        || proof["nonceAfter"] != nonce
+        || balances["nonceAfter"] != nonce
+        || proof["nativeAccounts"][payer] != balances["payerNativeAfter"]
+    {
+        return Err(bad());
+    }
+    let mut owners = BTreeSet::from([payer.to_owned(), beneficiary.to_owned()]);
+    for vault in [
+        cost::BASE_FEE_VAULT,
+        cost::L1_FEE_VAULT,
+        cost::OPERATOR_FEE_VAULT,
+    ] {
+        owners.insert(format!("0x{}", hex::encode(vault)));
+    }
+    let expected = balances["nativeAccounts"].as_object().ok_or_else(bad)?;
+    let proved = proof["nativeAccounts"].as_object().ok_or_else(bad)?;
+    if expected.len() != owners.len() || proved.len() != owners.len() {
+        return Err(bad());
+    }
+    for owner in owners {
+        let amount = proved.get(&owner).and_then(Value::as_str).ok_or_else(bad)?;
+        if amount.parse::<Amount>().is_err()
+            || expected.get(&owner).ok_or_else(bad)?["after"] != amount
+        {
+            return Err(bad());
+        }
+    }
+    Ok(())
+}
+
 impl BaseRecord {
-    fn schema(check_pending: bool, check_pool_balances: bool, finality: bool) -> u32 {
-        if finality {
+    fn schema(check_pending: bool, check_pool_balances: bool, observation: &Value) -> u32 {
+        if observation.get("stateProof").is_some() {
+            return 15;
+        }
+        if observation.get("finality").is_some() {
             return 14;
         }
         match (check_pending, check_pool_balances) {
@@ -104,12 +161,10 @@ impl BaseRecord {
                 return Err(err(CORRUPT));
             }
         }
-        if self.schema_version
-            != Self::schema(
-                self.check_pending,
-                self.check_pool_balances,
-                finality.is_some(),
-            )
+        if let Some(proof) = obs.get("stateProof") {
+            check_state_proof(&binding, obs, proof)?;
+        }
+        if self.schema_version != Self::schema(self.check_pending, self.check_pool_balances, obs)
             || (self.check_pool_balances && !self.check_balances)
             || obs.get("pending").is_some()
             || self
@@ -185,6 +240,7 @@ impl BaseRecord {
             || (old.check_balances && !self.check_balances)
             || (old.check_pool_balances && !self.check_pool_balances)
             || (old.check_pending && !self.check_pending)
+            || (before.get("stateProof").is_some() && after.get("stateProof").is_none())
             || (before.get("witness").is_some() && after.get("witness").is_none())
             || (before["witness"]["finalizedTagCoversReceipt"] == true
                 && (changed || after["witness"]["finalizedTagCoversReceipt"] != true))
@@ -203,6 +259,12 @@ impl BaseRecord {
         }
         if !changed && before != after {
             let mut comparable = after.clone();
+            if before.get("stateProof").is_none() {
+                comparable
+                    .as_object_mut()
+                    .ok_or_else(|| err(CORRUPT))?
+                    .remove("stateProof");
+            }
             if before["blockHash"].is_null() {
                 comparable["status"] = before["status"].clone();
             }
@@ -316,11 +378,7 @@ impl Journal {
             _ => return Err(err(CORRUPT)),
         };
         let mut record = BaseRecord {
-            schema_version: BaseRecord::schema(
-                check_pending,
-                check_pool_balances,
-                observation.get("finality").is_some(),
-            ),
+            schema_version: BaseRecord::schema(check_pending, check_pool_balances, &observation),
             revision: 0,
             reorganizations: 0,
             check_balances,
