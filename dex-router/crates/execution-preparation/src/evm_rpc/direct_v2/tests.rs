@@ -212,6 +212,57 @@ fn allowance_mode_is_pinned_to_the_sold_token_and_bound_even_when_blocked() {
 }
 
 #[test]
+fn base_funding_requires_the_archived_maximum_allowance_behaviour() {
+    use AllowanceMode::{Decrement, PreserveMax};
+    let max = Amount::from_be_bytes(&[0xff; 32]).unwrap();
+    let mut bytes = [0xff; 32];
+    bytes[31] = 0xfe;
+    let finite = Amount::from_be_bytes(&bytes).unwrap();
+    for (token, pin, expected, wrong) in [
+        (BASE_WETH, BASE_WETH_SHA, PreserveMax, Decrement),
+        (BASE_USDC, BASE_USDC_SHA, Decrement, PreserveMax),
+    ] {
+        let mut cfg = config();
+        cfg.executor.chain_key = "evm:8453".into();
+        cfg.token_code_sha256.insert(token.into(), pin.into());
+        for mode in [expected, wrong] {
+            cfg.max_allowance_code_sha256.clear();
+            if mode == PreserveMax {
+                cfg.max_allowance_code_sha256
+                    .insert(token.into(), pin.into());
+            }
+            let policy = cfg.allowance_policy(token).unwrap();
+            policy.validate_funding(8453, &amount(0)).unwrap();
+            policy.validate_funding(8453, &finite).unwrap();
+            if mode == expected {
+                policy.validate_funding(8453, &max).unwrap();
+            } else {
+                assert_eq!(
+                    policy.validate_funding(8453, &max).unwrap_err().0,
+                    POLICY_ERROR
+                );
+            }
+            if token == BASE_USDC {
+                assert_eq!(
+                    policy.validate_funding(10, &finite).unwrap_err().0,
+                    POLICY_ERROR
+                );
+                let other = AllowancePolicy {
+                    token: IMPLEMENTATION.into(),
+                    ..policy
+                };
+                assert_eq!(
+                    other.validate_funding(8453, &max).unwrap_err().0,
+                    POLICY_ERROR
+                );
+            } else {
+                policy.validate_funding(10, &max).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
 fn only_rollup_chains_require_an_oracle_pin() {
     let mut config = config();
     assert_eq!(oracle_pin(&config).unwrap(), None);

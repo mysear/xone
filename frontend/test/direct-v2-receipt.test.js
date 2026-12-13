@@ -7,6 +7,7 @@ import {baseTokens,directV2Cases,directV2Codes} from './direct-v2-codes.js';
 import {parseQuoteResponse,encodeTransactionTemplate} from '../src/model.js';
 import {directV2ReviewPackage,reviewDirectV2WalletReceipt,reviewDirectV2Witness} from '../src/evm-wallet.js';
 import {ledger,receiptFees} from './direct-v2-ledger.js';
+import {withAllowance} from './direct-v2-funding.js';
 
 const dir=process.env.XONE_DIRECT_V2_FIXTURE_DIR;
 const quantity=n=>'0x'+BigInt(n).toString(16);
@@ -49,6 +50,29 @@ for(const name of directV2Cases){
     const read=(state,pkg=archive,hash=signed.hash)=>reviewDirectV2WalletReceipt(state.provider,pkg,hash,()=>true);
     const witness=(primary,peer,previous=null)=>reviewDirectV2Witness(
       primary.provider,peer.provider,archive,signed.hash,()=>true,previous);
+    // Seal all logs into the receipt root, including a correctly populated
+    // Approval. Both Base runtimes spend silently, unlike optional emitters.
+    const extra=make({emitApproval:true});
+    assert.equal(extra.receipt.logs[0].topics[0],ethers.utils.id('Approval(address,address,uint256)'));
+    if(base){
+      await assert.rejects(read(extra));
+      await assert.rejects(witness(extra,make({emitApproval:true})));
+      const openingAllowance=(1n<<256n)-1n;
+      for(const preserve of [true,false]){
+        const mode=preserve?'PRESERVE_MAX':'DECREMENT';
+        const [preparation,catalog]=withAllowance(archive.preparation,archive.chain,mode);
+        const pkg={...archive,preparation,chain:catalog};
+        // The quote saw finite funding, but the parent has unlimited approval.
+        // The post-state proofs agree with the proposed mode even when wrong.
+        for(const revert of [false,true]){
+          const state=make({openingAllowance,preserve,revert});
+          if(preserve===(fields.sellToken===baseTokens.weth)){
+            const result=await read(state,pkg);
+            assert.equal(result.remainingAllowance,String(state.after.allowance));
+          }else await assert.rejects(read(state,pkg));
+        }
+      }
+    }else assert.equal((await read(extra)).status,'SUCCESS');
     const legacy=structuredClone(archive);
     delete legacy.chain.pools[0].execution.directV2Router.tokenStorageLayouts;
     assert.equal((await read(make({pending:'SEEN_PENDING'}),legacy)).status,'PENDING');

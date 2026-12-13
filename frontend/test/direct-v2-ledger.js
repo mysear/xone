@@ -36,7 +36,8 @@ export function receiptFees(raw,gasPrice=400000){
 export function ledger(utils,{ready:p,fields,options},signed,code,charges,
   {revert=false,side=false,pending,lag=false,operatorOracle,depositRates=charges,payerCharges=charges,
     parentOfParent=p.snapshotRef.block.hash,buyOffset=0n,flagged=false,
-    pointerValue=BigInt(baseTokens.implementation),logicCode,allowanceBit=false,upgradeEmitter}={}){
+    pointerValue=BigInt(baseTokens.implementation),logicCode,allowanceBit=false,upgradeEmitter,
+    openingAllowance=BigInt(p.fundingObservation.allowance),preserve=false,emitApproval=false}={}){
   const {id}=utils;
   const {caller,recipient,poolId,opFees:op,transaction:t,fundingObservation:f}=p;
   const {sellToken:sell,buyToken:buy}=fields;
@@ -56,9 +57,9 @@ export function ledger(utils,{ready:p,fields,options},signed,code,charges,
   // the initial account independently of the post-inclusion proof.
   const funds=BigInt(f.native_balance),nextNonce=quantity(BigInt(t.nonce)+1n);
   const after={sell:BigInt(f.token_balance)-spent+(side?7n:0n),buy:received+buyOffset,
-    allowance:BigInt(f.allowance)-spent,balance:funds-total,
+    allowance:openingAllowance-(preserve?0n:spent),balance:funds-total,
     poolIn:poolIn+spent-fee,poolOut:poolOut-received,fee,heldIn:0n,heldOut:0n};
-  const before={sell:BigInt(f.token_balance),buy:buyOffset,allowance:BigInt(f.allowance),
+  const before={sell:BigInt(f.token_balance),buy:buyOffset,allowance:openingAllowance,
     balance:funds,poolIn,poolOut,fee:0n,heldIn:0n,heldOut:0n};
   // Independent of discovery. For Base, use the archive's mapping bases and
   // the extra USDC implementation slot. Only the account contents are staged.
@@ -114,6 +115,7 @@ export function ledger(utils,{ready:p,fields,options},signed,code,charges,
   }
   const transfer='Transfer(address,address,uint256)';
   if(!revert){
+    if(emitApproval)emit(receipt,sell,'Approval(address,address,uint256)',[caller,t.to],[after.allowance]);
     emit(receipt,sell,transfer,[caller,poolId],[spent]);
     emit(receipt,buy,transfer,[poolId,recipient],[received]);
     if(fee){

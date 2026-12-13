@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {readFile} from 'node:fs/promises';
 import {join} from 'node:path';
-import {hash} from './build-fixture.js';
+import {rehash, withAllowance} from './direct-v2-funding.js';
 import {directV2PreparationMatches, directV2PreparationPool, parseQuoteResponse} from '../src/model.js';
 
 // These fixtures are generated from the real quote and preparation handlers.
@@ -10,13 +10,6 @@ import {directV2PreparationMatches, directV2PreparationPool, parseQuoteResponse}
 const dir = process.env.XONE_DIRECT_V2_FIXTURE_DIR;
 const flip = h => h.slice(0, -1) + (h.endsWith('0') ? '1' : '0');
 const more = n => String(BigInt(n) + 1n);
-function rehash(p) {
-  p.component.funding_observation_hash = hash(p.fundingObservation);
-  delete p.component.preparation_hash;
-  p.component.preparation_hash = hash(p.component);
-  delete p.preparationHash;
-  p.preparationHash = hash(p);
-}
 
 test('DirectV2 requires explicit pool admission', () => {
   const edge = {protocol:'pancake-v2', pool_id:'0x'+'ab'.repeat(20)};
@@ -38,6 +31,16 @@ for (const id of [56, 8453, 10]) {
         assert.equal(directV2PreparationPool(q, chain)?.poolId, ready.poolId);
         assert.equal(await matches(ready), true);
         assert.equal(await matches(blocked), true);
+        if (id === 8453) {
+          const max = (1n << 256n) - 1n;
+          for (const mode of ['PRESERVE_MAX','DECREMENT']) {
+            for (const allowance of [max-1n, max]) {
+              const [p, catalog] = withAllowance(ready, chain, mode, allowance);
+              assert.equal(await directV2PreparationMatches(p, q, fields, catalog, fees),
+                allowance !== max || mode === (direction === 'forward' ? 'PRESERVE_MAX' : 'DECREMENT'));
+            }
+          }
+        }
         assert.equal(await directV2PreparationMatches(ready, q, {...fields, recipient:fields.caller}, chain, fees), false);
         assert.equal(await directV2PreparationMatches(ready, q, fields, chain,
           {...fees, max_network_fee:more(fees.max_network_fee)}), false);

@@ -1,4 +1,5 @@
 import {keccak256,v3WireHash} from './keccak.js';
+import {directV2AllowanceMatches} from './model.js?v=direct-v2-allowance';
 import {checkEvmBlockReceipts} from './evm-wallet.js';
 import {checkedType2Fee} from './router02-receipt.js';
 import {opFeeFields} from './v3-op-fees.js';
@@ -166,7 +167,11 @@ function checkEvents(logs,p,b,trade,balances,allowance){
     verify(log?.address===contract && log.topics.length===accounts.length+1 && log.topics[0]===signature &&
       accounts.every((a,j)=>log.topics[j+1]===indexed(a)) && log.data==='0x'+values.map(word).join(''));
   }
-  if(logs[0]?.topics[0]===approval)event(sellToken,approval,[caller,executor],[allowance]);
+  // Neither pinned Base token emits Approval when spending via transferFrom.
+  if(logs[0]?.topics[0]===approval){
+    verify(p.transaction.chainId!=='0x2105' || (sellToken!==baseWeth && sellToken!==baseUsdc));
+    event(sellToken,approval,[caller,executor],[allowance]);
+  }
   event(sellToken,transfer,[caller,pair],[spent]);
   event(buyToken,transfer,[pair,recipient],[received]);
   if(poolFee>0n){
@@ -279,6 +284,7 @@ export async function reviewDirectV2Block(p,q,hash,observation,check){
   if(success)verify(integer(block.timestamp,64)<=deadline);
   const preserve=p.allowancePolicy.mode==='PRESERVE_MAX' && before.allowance===max;
   verify(['DECREMENT','PRESERVE_MAX'].includes(p.allowancePolicy.mode) &&
+    directV2AllowanceMatches(q.chainKey,sellToken,before.allowance,p.allowancePolicy.mode) &&
     after.allowance===(preserve?max:before.allowance-spent));
   const poolFee=pancake?0n:spent*feeBps/10000n;
   checkBalances(p,b,{spent,received,poolFee,pancake,forward:edge.zero_for_one,feeRecipient},rows,index,before,after);

@@ -97,6 +97,11 @@ async function submitSigned({wallet, verifier, captured}, rpc, block, state, rev
         preparation: {result: {...data, preparation_hash: digest}, funding, fees}}, 'DIRECT_V2_PREPARATION_MISMATCH');
     }
     rejectPolicy('allowanceMode', {...policy, mode: policy.mode === 'PRESERVE_MAX' ? 'DECREMENT' : 'PRESERVE_MAX'});
+    if (chain === 8453 && funding.allowance === ethers.constants.MaxUint256.toString()) {
+      const usdc = policy.token === '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913';
+      assert.equal(policy.mode, usdc ? 'DECREMENT' : 'PRESERVE_MAX');
+      rejectPolicy('runtimeAllowanceMode', {...policy, mode: usdc ? 'PRESERVE_MAX' : 'DECREMENT'}, true);
+    }
     const code = policy.code_sha256;
     rejectPolicy('allowanceCode', {...policy, code_sha256: (code.startsWith('0') ? '1' : '0') + code.slice(1)});
     rejectPolicy('allowanceMissing', undefined, true);
@@ -177,14 +182,32 @@ async function submitSigned({wallet, verifier, captured}, rpc, block, state, rev
         const patch = {gas_used: Number(receipt.gasUsed), block_time: Number(block.timestamp),
           base_fee_per_gas: BigInt(block.baseFeePerGas).toString(),
           revert: {receipt, block, parent, transaction, before, after}};
-        const fees = verify(patch);
-        assert.equal(fees.execution_fee, String(debit));
+        const revertFees = verify(patch);
+        assert.equal(revertFees.execution_fee, String(debit));
         const rejected = checkRevertNegatives(check, patch);
+        // A finite approval does not distinguish the two modes. If the
+        // parent instead has a max approval, its runtime policy must match.
+        const max = ethers.constants.MaxUint256.toString();
+        if (chain === 8453 && funding.allowance !== max) {
+          const mode = policy.mode === 'PRESERVE_MAX' ? 'DECREMENT' : 'PRESERVE_MAX';
+          const data = {...commitment, allowance_policy: {...policy, mode}};
+          const digest = canonicalHash(data);
+          const changed = {...patch, preparation_hash: digest,
+            preparation: {result: {...data, preparation_hash: digest}, funding, fees}};
+          assert.equal(check(changed).ok, true);
+          const revert = {...patch.revert, before: {...before, allowance: max}, after: {...after, allowance: max}};
+          verify({...patch, revert});
+          const response = check({...changed, revert});
+          assert.equal(response.ok, false);
+          assert.equal(response.error, 'DIRECT_V2_REVERT_MISMATCH');
+          rejected.parentMaxAllowanceMode = response.error;
+        }
         // Never serialize the transaction or the signed verifier input.
         return {transaction_hash: hash, status: receipt.status, expired, block_time: patch.block_time,
           setup: expired ? 'MINE_AFTER_DEADLINE' : 'CLEAR_TEST_ALLOWANCE_SLOT',
           spent: '0', received: '0', log_count: receipt.logs.length, before, after,
-          native_debit: String(debit), effective_gas_price: String(BigInt(receipt.effectiveGasPrice)), fees, rejected};
+          native_debit: String(debit), effective_gas_price: String(BigInt(receipt.effectiveGasPrice)),
+          fees: revertFees, rejected};
       } finally {
         assert.equal(await rpc('evm_revert', snapshot), true);
         assert.deepEqual(await balances(await head()), initial);

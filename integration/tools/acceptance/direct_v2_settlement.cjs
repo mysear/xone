@@ -108,6 +108,13 @@ function checkSettlementNegatives(check, patch, budget) {
   const [first, second, ...rest] = logs;
   checkLogs('reordered', [{...second, logIndex: first.logIndex}, {...first, logIndex: second.logIndex}, ...rest]);
   checkLogs('emitters', [{...first, address: second.address}, {...second, address: first.address}, ...rest]);
+  // Neither archived Base token emits Approval during transferFrom. Reject
+  // even an event with the correct owner, spender and resulting allowance.
+  const approval = {...first, topics: [
+    '0x8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925',
+    first.topics[1], '0x' + transaction.to.slice(2).padStart(64, '0')],
+    data: '0x' + BigInt(after.allowance).toString(16).padStart(64, '0')};
+  checkLogs('forgedApproval', [approval, ...logs.map(row => ({...row, logIndex: next(row.logIndex)}))]);
   const last = logs.at(-1);
   checkLogs('signatures', [{...first, topics: [last.topics[0], ...first.topics.slice(1)]},
     ...logs.slice(1, -1), {...last, topics: [first.topics[0], ...last.topics.slice(1)]}]);

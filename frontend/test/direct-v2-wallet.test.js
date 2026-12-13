@@ -8,6 +8,7 @@ import {parseQuoteResponse} from '../src/model.js';
 import {keccak256} from '../src/keccak.js';
 import {baseTokens,directV2Codes} from './direct-v2-codes.js';
 import {proxyState} from './direct-v2-ledger.js';
+import {withAllowance} from './direct-v2-funding.js';
 
 const dir=process.env.XONE_DIRECT_V2_FIXTURE_DIR;
 const hex=n=>'0x'+BigInt(n).toString(16);
@@ -48,7 +49,9 @@ for(const chainId of [56,10,8453]){
       h.stateRoot=state.stateRoot;
       states.set(h.hash,state);
     }
-    async function run(fault,wire){
+    async function run(fault,wire,unlimitedAt){
+      const [prepared,catalog]=unlimitedAt
+        ?withAllowance(p,chain,fault?'DECREMENT':'PRESERVE_MAX'):[p,chain];
       const simulated=[],oracleCalls=[];
       const proofs=[],logicReads=[],views=new Map(states);
       let connects=0,prompts=0,priorReads=0,successorReads=0;
@@ -139,8 +142,13 @@ for(const chainId of [56,10,8453]){
           if(arg.to===p.poolId && arg.data==='0xc45a0155') return '0x'+word(meta.factory);
           if(arg.to===fields.sellToken){
             if(arg.data==='0x70a08231'+word(fields.caller)) return '0x'+word(f.token_balance);
-            if(arg.data==='0xdd62ed3e'+word(fields.caller)+word(p.executor.target))
+            if(arg.data==='0xdd62ed3e'+word(fields.caller)+word(p.executor.target)){
+              if(latest && unlimitedAt===(prompts?'after':'before')){
+                injected=true;
+                return '0x'+'f'.repeat(64);
+              }
               return '0x'+word(latest?change('revoked',0,f.allowance):f.allowance);
+            }
           }
           if(arg.to===oracle && feeCalls.has(arg.data)){
             oracleCalls.push(arg.data);
@@ -159,7 +167,7 @@ for(const chainId of [56,10,8453]){
         assert.deepEqual(proofs.sort(),hashes.flatMap(h=>[[h,usdc],[h,implementation]]).sort());
       }
       if(wire){
-        const signed=signDirectV2Wallet(provider,p,q,fields,chain,fees,()=>true);
+        const signed=signDirectV2Wallet(provider,prepared,q,fields,catalog,fees,()=>true);
         if(fault){
           await assert.rejects(signed);
           assert(injected,fault);
@@ -170,7 +178,8 @@ for(const chainId of [56,10,8453]){
           assert(priorReads>0);
           assert(successorReads>=1);
         }
-        assert.equal(prompts,1);
+        if(unlimitedAt)assert(injected);
+        assert.equal(prompts,fault && unlimitedAt==='before'?0:1);
         assert.equal(connects,1);
         return;
       }
@@ -200,6 +209,10 @@ for(const chainId of [56,10,8453]){
       const wire=await wallet.signTransaction({type,chainId,nonce,gasLimit,maxFeePerGas,maxPriorityFeePerGas,to,value,data,accessList});
       for(const fault of [null,'rollback','displaced','wrongParent','newHeadReorg']) await run(fault,wire);
       if(base)for(const fault of ['anchorRoot','priorRoot','duringSign'])await run(fault,wire);
+      if(base)for(const phase of ['before','after']){
+        await run('wrongMaxMode',wire,phase);
+        await run(null,wire,phase);
+      }
     }
   });
 }

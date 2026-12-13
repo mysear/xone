@@ -93,6 +93,23 @@ impl AllowancePolicy {
         }
         Ok(())
     }
+
+    /// Call after binding the sold token. Only an unlimited approval exposes
+    /// the difference between the two archived Base transferFrom behaviours.
+    pub fn validate_funding(&self, chain_id: u64, allowance: &Amount) -> Result<()> {
+        if !admitted_runtime(chain_id, &self.token, &self.code_sha256) {
+            return Err(err(POLICY_ERROR));
+        }
+        if chain_id == 8453 && allowance.to_be_bytes()? == [0xff; 32] {
+            match (self.token.as_str(), self.mode) {
+                (BASE_WETH, AllowanceMode::Decrement) | (BASE_USDC, AllowanceMode::PreserveMax) => {
+                    return Err(err(POLICY_ERROR));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Config {
@@ -354,6 +371,7 @@ async fn run(
             &mut rpc, context, snapshot, &tx.to, chain, base_fee, &request,
         )
         .await?;
+        policy.validate_funding(chain, &funding.allowance)?;
         let component = evm::prepare_bound(
             context,
             snapshot,

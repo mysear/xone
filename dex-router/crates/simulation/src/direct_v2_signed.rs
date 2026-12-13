@@ -73,7 +73,7 @@ pub struct Verified {
     pub maximum_funding: Amount,
 }
 
-fn component(review: &Review) -> Result<(Preparation, Option<OpFees>, AllowanceMode)> {
+fn component(review: &Review) -> Result<(Preparation, Option<OpFees>, AllowancePolicy)> {
     let mut value = review.preparation.result.clone();
     let obj = value.as_object_mut().ok_or_else(|| err(PREPARATION))?;
     let digest = obj
@@ -93,6 +93,9 @@ fn component(review: &Review) -> Result<(Preparation, Option<OpFees>, AllowanceM
     .map_err(|_| err(PREPARATION))?;
     policy
         .validate(&review.preparation.funding.sell_token)
+        .and_then(|_| {
+            policy.validate_funding(review.chain_id, &review.preparation.funding.allowance)
+        })
         .map_err(|_| err(PREPARATION))?;
     let fees = obj
         .remove("op_fees")
@@ -100,7 +103,7 @@ fn component(review: &Review) -> Result<(Preparation, Option<OpFees>, AllowanceM
         .transpose()
         .map_err(|_| err(PREPARATION))?;
     let prepared = serde_json::from_value(value).map_err(|_| err(PREPARATION))?;
-    Ok((prepared, fees, policy.mode))
+    Ok((prepared, fees, policy))
 }
 
 fn deposit_parameters(review: &Review) -> Result<packed::PackedParameters> {
@@ -124,13 +127,15 @@ pub fn verify(review: &Review) -> Result<Verified> {
 
 struct Checked {
     prepared: Preparation,
+    policy: AllowancePolicy,
     fees: Verified,
     price: Amount,
     expired: bool,
 }
 
 fn verify_inner(review: &Review, allow_expiry: bool) -> Result<Checked> {
-    let (p, op, allowance_mode) = component(review)?;
+    let (p, op, policy) = component(review)?;
+    let allowance_mode = policy.mode;
     let Cached { fees, funding, .. } = &review.preparation;
     let tx = p.transaction.as_ref().ok_or_else(|| err(PREPARATION))?;
     let unsigned = p
@@ -207,6 +212,7 @@ fn verify_inner(review: &Review, allow_expiry: bool) -> Result<Checked> {
             return Err(err(FEE));
         }
         return Ok(Checked {
+            policy,
             price: native.effective_gas_price,
             prepared: p,
             fees: Verified {
@@ -258,6 +264,7 @@ fn verify_inner(review: &Review, allow_expiry: bool) -> Result<Checked> {
         return Err(err(FEE));
     }
     Ok(Checked {
+        policy,
         price: native.effective_gas_price,
         prepared: p,
         fees: Verified {

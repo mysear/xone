@@ -1279,7 +1279,7 @@ $('directV2WalletCheck').addEventListener('click',async()=>{
       if(!current()) throw new Error();
     }
     await checkDirectV2(p,q);
-    const {verifyDirectV2Wallet}=await import('./evm-wallet.js?v=direct-v2-version');
+    const {verifyDirectV2Wallet}=await import('./evm-wallet.js?v=direct-v2-allowance');
     if(!current()) throw new Error();
     const result=await verifyDirectV2Wallet(provider,p,q,preparedEvmFields(),chain(),evmFees(),current);
     await checkDirectV2(p,q);
@@ -1333,7 +1333,7 @@ $('directV2Sign').addEventListener('click',async()=>{
   $('directV2WalletStatus').textContent='正在复核交易并请求钱包仅签名…';
   try{
     await checkDirectV2(p,q);
-    const {signDirectV2Wallet,directV2ReviewPackage}=await import('./evm-wallet.js?v=direct-v2-version');
+    const {signDirectV2Wallet,directV2ReviewPackage}=await import('./evm-wallet.js?v=direct-v2-allowance');
     if(!current()) throw new Error();
     const signed=await signDirectV2Wallet(provider,p,q,preparedEvmFields(),chain(),evmFees(),current);
     if(!current()) throw new Error();
@@ -1917,7 +1917,7 @@ function bindReceiptReview(prefix){
       const pack=parseQuoteResponse(new TextDecoder('utf-8',{fatal:true}).decode(bytes));
       if(pack.transactionHash!==hash) throw new Error();
       const {reviewRouter02WalletReceipt,reviewRouter02Witness,reviewDirectV2WalletReceipt,reviewDirectV2Witness}=
-        await import('./evm-wallet.js?v=direct-v2-version');
+        await import('./evm-wallet.js?v=direct-v2-allowance');
       if(!current()) throw new Error();
       matched=true;
       status.textContent=options?'正在向两个节点核账并检查 finalized 标签…':'正在向钱包节点查询回执与历史状态…';

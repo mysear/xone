@@ -2047,6 +2047,14 @@ export function directV2PreparationPool(q,chain) {
   return pool;
 }
 
+// Only an unlimited allowance distinguishes the two archived Base runtimes.
+export function directV2AllowanceMatches(chainKey,token,allowance,mode) {
+  if (chainKey!=='evm:8453' || allowance!==(1n<<256n)-1n) return true;
+  if (token===baseSplitTokens[0]) return mode==='PRESERVE_MAX';
+  if (token===baseSplitTokens[1]) return mode==='DECREMENT';
+  return true;
+}
+
 async function directV2Funding(p,fees,transaction,snapshotHash,meta,sellToken,spend) {
   const f=p.fundingObservation, nonce=f?.pending_nonce;
   if (!isAmount(nonce) || BigInt(nonce)>=maxU64) return null;
@@ -2055,6 +2063,7 @@ async function directV2Funding(p,fees,transaction,snapshotHash,meta,sellToken,sp
   const {chain_key,from,to,data,value}=transaction;
   if (![native_balance,token_balance,allowance,base_fee_per_gas,gas_limit,max_fee_per_gas,
       max_priority_fee_per_gas,max_network_fee].every(isAmount) ||
+      !directV2AllowanceMatches(chain_key,sellToken,BigInt(allowance),meta.allowanceModes[sellToken]) ||
       !sameJson(f,{snapshot_hash:snapshotHash,caller:from,sell_token:sellToken,spender:to,
         pending_nonce:nonce,native_balance,token_balance,allowance,base_fee_per_gas})) return null;
   const intrinsic=intrinsicGas(data), chain_id=chain_key.slice(4);

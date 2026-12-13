@@ -58,6 +58,12 @@ pub fn verify_revert(review: &Review, evidence: &RevertEvidence) -> Result<Rever
         receipt,
         ..
     } = evidence;
+    // An approval may change between preparation and mining. Recheck the
+    // runtime policy at the parent, allowing legitimate revocation to zero.
+    checked
+        .policy
+        .validate_funding(review.chain_id, &before.allowance)
+        .map_err(|_| err(MISMATCH))?;
     if receipt["status"] != "0x0"
         || receipt["logs"] != json!([])
         || receipt["logsBloom"] != format!("0x{}", "00".repeat(256))

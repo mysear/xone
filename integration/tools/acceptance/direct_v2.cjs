@@ -2,7 +2,7 @@
 'use strict';
 
 // Local execution only. The pair, its implementation and factory come from H.
-// Approval, funding and ERC20 transfers use isolated standard-token ledgers.
+// Base uses archived WETH/USDC runtimes. Other chains use isolated ledgers.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -12,6 +12,7 @@ const {archiveSha256, candidate, compile, prestate} = require('./grid_v2.cjs');
 const {prepareSwap} = require('./direct_v2_rpc.cjs');
 const {submitSigned} = require('./direct_v2_signed.cjs');
 const {installOracle} = require('./base_fee_oracle.cjs');
+const {verifiedTokenAccounts} = require('./base_token_layout.cjs');
 const root = path.resolve(__dirname, '../../..');
 const runtime = require('node:module').createRequire(path.join(root, 'integration/.runtime/stable-reference/package.json'));
 const {ethers} = runtime('ethers');
@@ -21,6 +22,7 @@ const digest = hex => sha(ethers.utils.arrayify(hex));
 const executor = '0x00000000000000000000000000000000000d1ec7';
 const ids = ['bsc-pancake-v2', 'base-aerodrome-v2', 'optimism-velodrome-v2'];
 const maxAllowance = (1n << 256n) - 1n;
+const maxUsdcBalance = (1n << 255n) - 1n;
 const ledgerSource = preserve => `
 contract DirectLedger {
     mapping(address => uint256) public balanceOf;
@@ -46,7 +48,7 @@ contract DirectLedger {
     }
 }`;
 
-async function execute(contracts, d, p, reference, row, binding, prepare) {
+async function execute(contracts, d, p, reference, row, binding, prepare, base) {
   const {transaction: tx, recipient, deadline, index} = binding;
   const {caller, sellToken: sell, buyToken: buy} = row.request;
   const from = prepare?.wallet?.address.toLowerCase() ?? caller;
@@ -55,10 +57,15 @@ async function execute(contracts, d, p, reference, row, binding, prepare) {
   const budget = exactIn ? dx : BigInt(row.request.maxSellAmount);
   const unused = budget - dx;
   // A quote limit neither funds the account nor sets its approval.
-  const preserve = prepare?.funding === 'preserve';
-  const walletFunding = preserve || prepare?.funding === 'wallet';
-  const payer = walletFunding ? dx + 101n : budget;
-  const allowance = preserve ? (exactIn ? dx + 37n : maxAllowance) :
+  const maxMode = prepare?.funding === 'preserve';
+  const preserve = base ? sell === base.weth : maxMode;
+  const walletFunding = maxMode || prepare?.funding === 'wallet';
+  // FiatTokenV2_2 reserves the high balance bit for the blacklist flag.
+  // Only the staged balance is bounded. Budget and approvals remain uint256.
+  const payer = walletFunding ? dx + 101n :
+    sell === base?.usdc && budget > maxUsdcBalance ? maxUsdcBalance : budget;
+  assert(payer >= dx);
+  const allowance = maxMode ? (exactIn ? dx + 37n : maxAllowance) :
     walletFunding ? dx + (zero ? 0n : 37n) : budget;
   const removedFee = p.stable ? dx * BigInt(p.fee_numerator) / BigInt(p.fee_denominator) : 0n;
   if (!exactIn) {
@@ -104,11 +111,11 @@ async function execute(contracts, d, p, reference, row, binding, prepare) {
     return abi.decodeFunctionResult(name, result);
   }
   const call = (...args) => callAt('latest', ...args);
-  // DirectLedger.allowance[owner][spender] lives at slot 1. Mutate only
-  // the snapshot branch so revocation does not consume the signed nonce.
+  const slot = (key, index) => ethers.utils.solidityKeccak256(['uint256', 'uint256'], [key, index]);
+  // Mutate only the snapshot branch so revocation does not consume the signed nonce.
   async function revoke() {
-    const slot = (key, base) => ethers.utils.keccak256(ethers.utils.concat([word(key), word(base)]));
-    const allowance = slot(executor, slot(from, '0x01'));
+    const index = base ? (sell === base.weth ? 4 : 10) : 1;
+    const allowance = slot(executor, slot(from, index));
     await rpc('evm_setAccountStorageAt', sell, allowance, word('0x00'));
   }
   let signed;
@@ -146,6 +153,12 @@ async function execute(contracts, d, p, reference, row, binding, prepare) {
     return receipt;
   }
   const write = (to, name, ...args) => send(to, token.encodeFunctionData(name, args));
+  async function seed(address, owner, value) {
+    if (!base) return write(address, 'seed', owner, value);
+    if (address === base.usdc) assert(BigInt(value) <= maxUsdcBalance);
+    const key = slot(owner, address === base.weth ? 3 : 9);
+    await rpc('evm_setAccountStorageAt', address, key, word(ethers.utils.hexlify(value)));
+  }
   const amount = async (height, ...args) => BigInt((await callAt(height, ...args))[0].toString());
   const state = async (height = 'latest') => {
     const balance = (to, who) => amount(height, to, 'balanceOf', who);
@@ -174,11 +187,12 @@ async function execute(contracts, d, p, reference, row, binding, prepare) {
     } else {
       assert.deepEqual(after, {payer: before.payer - dx, recipient: before.recipient + dy,
         poolIn: before.poolIn + dx - removedFee, poolOut: before.poolOut - dy,
-        allowance: preserve && !exactIn ? maxAllowance : before.allowance - dx,
+        allowance: preserve && before.allowance === maxAllowance ? maxAllowance : before.allowance - dx,
         heldIn: before.heldIn, heldOut: before.heldOut});
       assert(r.logs.some(log => log.address === pool));
       for (const [address, source, target, value] of [[sell, from, pool, dx], [buy, pool, recipient, dy]]) {
-        const transfers = r.logs.filter(log => log.address === address).map(log => token.parseLog(log).args);
+        const transfers = r.logs.filter(log => log.address === address && log.topics[0] === token.getEventTopic('Transfer'))
+          .map(log => token.parseLog(log).args);
         assert.equal(transfers.filter(t => t.from.toLowerCase() === source && t.to.toLowerCase() === target &&
           BigInt(t.amount.toString()) === value).length, 1);
       }
@@ -198,39 +212,62 @@ async function execute(contracts, d, p, reference, row, binding, prepare) {
     }
     await rpc('evm_setAccountBalance', from, '0x56bc75e2d63100000');
     await rpc('evm_setAccountCode', executor, '0x' + contracts.DirectV2Swap.evm.deployedBytecode.object);
+    const tokenHashes = {};
+    if (base) {
+      for (const {address, code, storage} of base.accounts) {
+        await rpc('evm_setAccountCode', address, code);
+        for (const [key, value] of storage)
+          await rpc('evm_setAccountStorageAt', address, word(key), word(value));
+      }
+    }
     for (const i of [0, 1]) {
       const address = p['token' + i];
       assert.equal((await call(pool, 'token' + i))[0].toLowerCase(), address);
-      await rpc('evm_setAccountCode', address, '0x' + contracts.DirectLedger.evm.deployedBytecode.object);
       const raw = (p.stable ?? p.v2.swap)['raw_balance' + i];
       assert.equal(raw, p['reserve' + i]);
-      await write(address, 'seed', pool, raw);
+      if (base) {
+        const account = base.accounts[i];
+        assert.equal(address, account.address);
+        tokenHashes[address] = digest(account.code);
+        // Both pool balances are proven at H. Never replace them with the quote.
+        assert.equal(await amount('latest', address, 'balanceOf', pool), BigInt(raw));
+      } else {
+        const code = '0x' + contracts.DirectLedger.evm.deployedBytecode.object;
+        tokenHashes[address] = digest(code);
+        await rpc('evm_setAccountCode', address, code);
+        await seed(address, pool, raw);
+      }
     }
-    const holdings = walletFunding ? {recipient: 103n, heldIn: 107n, heldOut: 109n} :
-      {recipient: 0n, heldIn: 0n, heldOut: 0n};
+    // The Base archive includes the recipient's existing USDC balance. Read
+    // the initial ledger before funding the payer, then check the full delta.
+    const holdings = walletFunding ? {recipient: 103n, heldIn: 107n, heldOut: 109n} : base ? {
+      recipient: await amount('latest', buy, 'balanceOf', recipient),
+      heldIn: await amount('latest', sell, 'balanceOf', executor),
+      heldOut: await amount('latest', buy, 'balanceOf', executor),
+    } : {recipient: 0n, heldIn: 0n, heldOut: 0n};
     if (walletFunding) {
-      await write(buy, 'seed', recipient, holdings.recipient);
-      await write(sell, 'seed', executor, holdings.heldIn);
-      await write(buy, 'seed', executor, holdings.heldOut);
+      await seed(buy, recipient, holdings.recipient);
+      await seed(sell, executor, holdings.heldIn);
+      await seed(buy, executor, holdings.heldOut);
     }
-    await write(sell, 'seed', from, payer);
+    await seed(sell, from, payer);
     const preflight = expectedFunding => prepareSwap({...prepare, rpc, p, binding, reference, expectedFunding, dx, oracle, sell, preserve,
       capture: prepare.wallet ? value => { prepare.captured = value; } : undefined,
-      tokenHash: digest('0x' + contracts.DirectLedger.evm.deployedBytecode.object)});
+      tokenHashes});
     const unapproved = prepare ? await preflight({payer, allowance: 0n, blocker: 'EVM_APPROVAL_REQUIRED'}) : undefined;
     await settle('NO_ALLOWANCE', tx.data, false);
     let shortAllowance, shortBalance;
     if (walletFunding) {
-      // Change actual ledger storage through token calls. Each observation
+      // Change actual approval through the token contract. Each observation
       // is short by one atom in only one field, with no RPC fault injection.
       await write(sell, 'approve', executor, dx - 1n);
       shortAllowance = await preflight({payer, allowance: dx - 1n, blocker: 'EVM_APPROVAL_REQUIRED'});
     }
     await write(sell, 'approve', executor, allowance);
     if (walletFunding) {
-      await write(sell, 'seed', from, dx - 1n);
+      await seed(sell, from, dx - 1n);
       shortBalance = await preflight({payer: dx - 1n, allowance, blocker: 'INSUFFICIENT_EVM_TOKEN_BALANCE'});
-      await write(sell, 'seed', from, payer);
+      await seed(sell, from, payer);
     }
     const {poolIn, poolOut, ...funded} = await state();
     assert.deepEqual(funded, {payer, allowance, ...holdings});
@@ -298,19 +335,29 @@ async function main([example, input, directory, output, binary, verifier]) {
     assert.equal(p.chain_key, 'evm:' + d.chain_id);
     assert.equal(p.protocol, report.profile);
     assert.equal(p.token_behavior, 'standard');
+    let base;
+    if (id === 'base-aerodrome-v2') {
+      assert.equal(d.expected_block_hash, '0x1dfa68bc932bef7579dc936e2f1f1a4a836016701d1aa47c430fc76ef2617484');
+      process.env.XONE_BASE_PRESTATE ??= path.join(root,
+        'integration/test/source/deployment-catalog/evm-continuation-v2/anchor-iteration-ee66n2qk/base/prestate-evidence-v2.json');
+      const accounts = await verifiedTokenAccounts();
+      base = {accounts, weth: accounts[0].address, usdc: accounts[1].address};
+    }
     const rows = [];
     for (const binding of bindings) {
       const row = grid.rows[binding.index];
       if (row.archive_id !== id) continue;
       assert.equal(row.derived_snapshot, true);
-      rows.push(await execute(contracts, d, p, snapshot.reference, row, binding, prepare && {...prepare}));
+      rows.push(await execute(contracts, d, p, snapshot.reference, row, binding, prepare && {...prepare}, base));
     }
     assert.equal(rows.length, 4, id);
     assert.equal(new Set(rows.map(r => r.kind + '/' + r.zero_for_one)).size, 4, id);
     pools.push({archive_id: id, archive_sha256: archiveSha256(id), report_sha256: sha(reportBytes),
+      token_model: base ? 'ARCHIVED_BASE_WETH_USDC_CONTROLLED_FUNDING' : 'DIRECT_LEDGER',
+      token_runtime_sha256: base && Object.fromEntries(base.accounts.map(a => [a.address, digest(a.code)])),
       block_hash: d.expected_block_hash, pool: p.pool_id, code_sha256: (p.stable ?? p.v2).code_sha256, rows});
   }
-  const result = {scope: 'ISOLATED_GANACHE_ORIGINAL_PAIRS_MODEL_ERC20', public_submission: false, funding,
+  const result = {scope: 'ISOLATED_GANACHE_ORIGINAL_PAIRS_ARCHIVED_BASE_TOKENS', public_submission: false, funding,
     signing: verifier ? {verifier_sha256: sha(fs.readFileSync(verifier)), temporary_caller: wallet.address.toLowerCase(),
       synthetic_jovian_deposit: true, raw_transaction_destination: 'IN_PROCESS_GANACHE_ONLY'} : undefined,
     preparation: binary ? {binary_sha256: sha(fs.readFileSync(binary)), synthetic_block_mapping: true,

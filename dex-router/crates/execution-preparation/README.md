@@ -118,6 +118,12 @@ in bit 255. Allowances retain all 256 bits. An upgrade requires a new review.
 Base fixture exports use these archived runtimes with synthetic state.
 BSC and Optimism fixtures use synthetic layouts and code.
 
+For Base WETH, include its runtime digest in `max_allowance_code_sha256`.
+Leave Base USDC out of that map. At an initial allowance of `2^256 - 1`,
+the archived WETH preserves the allowance and USDC deducts the actual input.
+Preparation rejects a conflicting mode with `EVM_RPC_ALLOWANCE_POLICY`.
+Both tokens deduct the actual input from finite approvals in either mode.
+
 The pool descriptor publishes only its configured assets under
 `execution.directV2Router.tokenStorageLayouts`, keyed by token address
 with `codeSha256`, `balanceSlot` and `allowanceSlot`. Omitting layouts

@@ -1,6 +1,7 @@
 import {evmRegistrationPreview,evmRegistrationRequestSigned,evmPreparationMatches,v3BuildMatches,v3ReceiptWire,v3SigningWire,encodeTransactionTemplate,isOpV3Chain,
   evmPreparationPools,evmPreparedEvidenceMatches,preparedReviewMatches,preparedSignatureRequest,
-  directV2PreparationMatches,directV2ArchivedPreparationMatches,directV2PreparationPool} from './model.js?v=v3-chain-scope';
+  directV2PreparationMatches,directV2ArchivedPreparationMatches,directV2PreparationPool,
+  directV2AllowanceMatches} from './model.js?v=direct-v2-allowance';
 import {keccak256,v3WireHash} from './keccak.js?v=v3-receipt';
 import {verifyEvmSigner} from './evm-signer.js';
 
@@ -411,7 +412,7 @@ async function directFees(pinned,p,anchor){
 async function directV2Preflight(provider,p,q,fields,chain,fees,check,expiresAtMs,before){
   verify(p.ready===true && await directV2PreparationMatches(p,q,fields,chain,fees));
   const [{checkDirectTokenVersion},{sameExecutionHeader:same}]=await Promise.all([
-    import('./direct-v2-receipt.js?v=direct-v2-version'),import('./evm-block-transactions.js')
+    import('./direct-v2-receipt.js?v=direct-v2-allowance'),import('./evm-block-transactions.js')
   ]);
   check();
   const pool=directV2PreparationPool(q,chain),meta=pool.execution.directV2Router;
@@ -462,6 +463,7 @@ async function directV2Preflight(provider,p,q,fields,chain,fees,check,expiresAtM
     ]);
     check();
     const balance=rpcInteger(native,256),amount=tokenQuantity(funds),allowance=tokenQuantity(approval);
+    verify(directV2AllowanceMatches(q.chainKey,fields.sellToken,allowance,p.allowancePolicy.mode));
     verify(code==='0x' && rpcInteger(nonce)===BigInt(tx.nonce) && tokenQuantity(owner)===BigInt(factory) &&
       balance>=BigInt(p.maxNetworkFee) && amount>=BigInt(p.requiredInput) && allowance>=BigInt(p.requiredInput));
     const f=p.fundingObservation;
@@ -1159,7 +1161,7 @@ function reviewDirectV2Providers(providers,archive,hash,current,previous){
       executor:{...meta.executor,factory:meta.factory,factory_code_sha256:meta.factoryCodeSha256},
       transactionContext:{...p.feeContext,gas_price:p.feeContext.max_fee_per_gas}};
     const proof={genesis_hash:meta.genesisHash,base_fee_per_gas:p.fundingObservation.base_fee_per_gas};
-    const {reviewDirectV2Block,directReceiptFields,checkTokenStorage}=await import('./direct-v2-receipt.js?v=direct-v2-version');
+    const {reviewDirectV2Block,directReceiptFields,checkTokenStorage}=await import('./direct-v2-receipt.js?v=direct-v2-allowance');
     const inspect=(provider,observe)=>inspectEvmReceipt(provider,template,q,hash,check,observe,proof,async observation=>{
       const {parent,mined,index,receipt,before,after}=observation;
       const account=async(block,state)=>{
