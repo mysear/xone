@@ -442,6 +442,9 @@ pub(crate) async fn submit(
         if existing.quote_id != id || existing.preparation["preparationHash"] != preparation {
             return Err(failure(err("PREPARATION_QUOTE_MISMATCH")));
         }
+        if existing.evidence_hash != request.evidence_hash {
+            return Err(failure(err("INDEPENDENT_SIMULATION_REQUIRED")));
+        }
         verify(
             &decode(
                 existing.preparation["unsignedTransaction"]
@@ -471,15 +474,30 @@ pub(crate) async fn submit(
         .iter()
         .find(|c| c.key == p.context.chain_key)
         .ok_or_else(|| failure(err("UNKNOWN_CHAIN")))?;
-    let preflight = preflight(&api, &p, &raw, &chain.genesis_hash)
+    // Do not give an RPC a broadcastable transaction until the local
+    // signed execution has reproduced the exact reviewed settlement.
+    let signed_simulation = solana_simulation::signed_replay(
+        &api,
+        &p,
+        &chain.genesis_hash,
+        &request.signed_transaction,
+        &info,
+    )
+    .await
+    .map_err(failure)?;
+    solana_simulation::check_current_policy(&api, &p)
         .await
         .map_err(failure)?;
+    let mut preflight = preflight(&api, &p, &raw, &chain.genesis_hash)
+        .await
+        .map_err(failure)?;
+    preflight.witness["signedSimulation"] = signed_simulation;
     solana_simulation::check_current_policy(&api, &p)
         .await
         .map_err(failure)?;
     let now = now_ms();
     let receipt = Receipt {
-        schema_version: 1,
+        schema_version: 2,
         signature: info.signature.clone(),
         transaction_sha256: info.transaction_sha256,
         signed_transaction: request.signed_transaction,

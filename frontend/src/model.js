@@ -1443,6 +1443,46 @@ function receiptWitnessMatches(r) {
     r.settlement?.transactionSha256===r.transactionSha256;
 }
 
+// Signed SBF runs on the same captured state. Compute the expected commitment
+// locally before submission, retaining neither the wire nor all post accounts.
+export async function solanaReplayBinding(evidence,signed) {
+  const {evidenceHash,...body}=evidence;
+  if (evidenceHash!==signed.evidenceHash || body.preparationHash!==signed.preparationHash ||
+      body.signed!==false || body.submitted!==false || body.success!==true ||
+      body.costs?.transactionSha256!==body.transactionSha256 || !Array.isArray(body.postAccounts) ||
+      await executionDigest(body.postAccounts)!==body.postAccountsHash ||
+      await executionDigest(body)!==evidenceHash) throw Error('独立模拟摘要与待签交易不一致。');
+  const {signature,transactionSha256,messageSha256,preparationHash}=signed;
+  const signedEvidenceHash=await executionDigest({...body,signed:true,walletSignature:signature,
+    transactionSha256,messageSha256,costs:{...body.costs,transactionSha256}});
+  const {bankSha256,runtimeManifestSha256,workerSha256,postAccountsHash,accountSource,
+    actualInput,actualOutput,feeLamports,unitsConsumed}=body;
+  return executionDigest({modelVersion:'xone-solana-signed-sbf/1',signature,transactionSha256,
+    messageSha256,preparationHash,unsignedEvidenceHash:evidenceHash,signedEvidenceHash,
+    bankSha256,runtimeManifestSha256,workerSha256,postAccountsHash,accountSource,
+    actualInput,actualOutput,feeLamports,unitsConsumed,signed:true,submitted:false,
+    independentProductionVerification:false});
+}
+
+export async function solanaReplayMatches(r,expected) {
+  const fee=r.feePreflight;
+  if (!fee || !Object.hasOwn(fee,'signedSimulation')) return expected===undefined;
+  const s=fee.signedSimulation;
+  if (!s || s.modelVersion!=='xone-solana-signed-sbf/1' || Object.keys(s).length!==20 ||
+      s.signed!==true || s.submitted!==false || s.independentProductionVerification!==false ||
+      fee.modelVersion!=='xone-solana-fee-preflight/1' || fee.chainKey!==r.chainKey ||
+      s.signature!==r.signature || s.unsignedEvidenceHash!==r.evidenceHash ||
+      s.messageSha256!==fee.feeMessageSha256 || s.feeLamports!==fee.networkFeeNative ||
+      ['preparationHash','transactionSha256'].some(k=>s[k]!==r[k] || s[k]!==fee[k]) ||
+      ![s.transactionSha256,s.messageSha256,s.preparationHash,s.unsignedEvidenceHash,s.signedEvidenceHash,
+        s.bankSha256,s.runtimeManifestSha256,s.workerSha256,s.postAccountsHash,s.bindingHash].every(digestHex) ||
+      !['PREPARATION_RPC_CAPTURE','PINNED_LOCAL_BANK'].includes(s.accountSource) ||
+      ![s.actualInput,s.actualOutput,s.feeLamports].every(unsigned64) ||
+      !Number.isSafeInteger(s.unitsConsumed) || s.unitsConsumed<0) return false;
+  const {bindingHash,...body}=s;
+  return (expected===undefined || bindingHash===expected) && bindingHash===await executionDigest(body);
+}
+
 export function solanaReceiptSource(r) {
   if (!['FINALIZED','FAILED'].includes(r.state)) return '';
   return r.witness==null ? ' · 单源 RPC，未核对第二节点' : ' · 双源 RPC 核对一致';
@@ -1468,6 +1508,7 @@ export function receiptUpdateMatches(prior,next) {
   // Session recovery initially knows only the signature. Once a field is
   // known, a later observation must belong to that same submission.
   if (!next || next.signature!==prior.signature || !trackedReceiptMatches(next,prior.chainKey??next.chainKey) ||
+      (prior.replayBinding!==undefined && prior.replayBinding!==next.feePreflight?.signedSimulation?.bindingHash) ||
       (prior.updatedAtMs!=null && next.updatedAtMs<prior.updatedAtMs) ||
       ['quoteId','caller','recipient','sellToken','buyToken','preparationHash','evidenceHash',
         'transactionSha256','createdAtMs'].some(key=>prior[key]!==undefined && prior[key]!==next[key]) ||

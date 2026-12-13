@@ -2767,6 +2767,12 @@ Solana 钱包在向 Router 发送签名交易前，核对报价标识、独立�
 
 独立复核发现签名函数遗漏调用上下文的报价 ID，已修复并复验 13 组。更新五个浏览器脚本的协议版本断言，与当前 Router 的 /43 一致。前端 218 项通过。[通用流程](integration/artifacts/local/execution-round118.1mjQy2/g118browser/result.json)、[原生币收支](integration/artifacts/local/execution-round118.1mjQy2/g118native-economics-browser/result.json)、[失败费用](integration/artifacts/local/execution-round118.1mjQy2/g118failed-fee-browser/result.json)、[Orca](integration/artifacts/local/execution-round118.1mjQy2/g118orca-execution-browser/result.json) 与[动态费率](integration/artifacts/local/execution-round118.1mjQy2/g118orca-adaptive-execution-browser/result.json)、[Raydium CLMM](integration/artifacts/local/execution-round118.1mjQy2/g118rayclmm-execution-browser/result.json) 与[扩展场景](integration/artifacts/local/execution-round118.1mjQy2/g118rayclmm-advanced-execution-browser/result.json) 合计 696 项检查通过。154 份受控签名回执中，151 份最终结算核对通过，另 3 份预期失败并记录费用。使用本地 Router、受控钱包和隔离 RPC，未广播至公网。真实钱包兼容性、主网最终性和现场准入仍待验收。
 
+### 真实兑换第一百一十九轮（2026-12-14）
+
+新 Solana 提交要求签名原文先在准备时使用的账户和 SBF 引擎上成功执行。除签名封装及对应摘要外，完整结果须与未签名模拟一致，随后才可将签名交易交给 RPC 预检。第 2 版日志保留复算绑定，恢复时验证签名和摘要，仍可读取旧记录。相同签名携带不同证据时拒绝重复提交。页面从本轮模拟和钱包结果独立推算预期摘要，核对新提交和响应不确定后的手动恢复。重载后仅凭签名无法独立恢复原始模拟。
+
+本轮隔离构建通过 55 项 Rust 测试、219 项前端测试和独立 60 组向量。双节点签名回放覆盖首批三个协议共 12 格。[通用浏览器](integration/artifacts/local/execution-round119.3GlJzH/f119browser/result.json)、[原生收支](integration/artifacts/local/execution-round119.3GlJzH/f119native-economics-browser/result.json)及[失败费用](integration/artifacts/local/execution-round119.3GlJzH/f119failed-fee-browser/result.json)共 184 项，另验历史恢复。27 份受控回执的复算摘要均匹配，24 份最终结算、3 份预期失败。含原始模拟的 9 份均独立重建两份证据摘要。未进行公网广播，未据此认定主网 Bank 或生产准入。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

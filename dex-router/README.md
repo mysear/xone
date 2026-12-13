@@ -542,6 +542,14 @@ Polygon PoS 和 Avalanche C-Chain 的标准 ERC-20 V3 SwapRouter 本地执行分
 
 配置历史 OP 仿真、授权原生币估值和至少两个候选的比较预算后，先用 `POST /v1/quotes/{id}/simulate` 的 `signedOpTransaction` 为各候选保存同一快照的签名仿真结果，再调用 `POST /v1/quotes/{id}/compare-signed-op`，请求体为 `{"alternateQuoteIds":["<其他报价 ID>"]}`。各报价须有相同的调用方、收款方、买卖币、滑点和订单金额约束。结果返回 `preferredQuoteId`、逐候选费用、交易与回执摘要及 `comparisonHash`。范围为请求列出的本地已签名交易的链费，授权或资金准备等额外操作另行评估。
 
+### Solana 签名交易提交前复算
+
+管理员显式确认提交一笔新交易时，Router 先验证钱包签名及其与准备消息、报价和未签名模拟证据的绑定。随后用准备时的账户和原程序重新执行签名交易。单池和多段路线都须通过核对，包括实付、实收、网络费、计算量、执行后账户摘要及适用的路由约束。复算失败时不会将签名交易发给 RPC。仅核签接口不会触发提交。
+
+本地执行通过后仍须按节点当前状态复查区块哈希、费用、账户和带签名的 RPC 模拟。提交意图先持久化，随后尝试发送一次。提交响应丢失时，请按原签名查回执。不要改用另一个交易或重复广播来确认上一次是否成功。
+
+新提交回执的 `feePreflight.signedSimulation` 保存两次模拟的证据摘要、交易与消息摘要、执行环境摘要、金额、费用和计算量。该对象内的 `submitted: false` 描述本地模拟时点，实际提交和结算进度看回执顶层状态。旧日志可能缺少此对象。受控 Bank 或 RPC 账户快照的复算不能证明历史 Bank、主网最终性或生产准入。
+
 ### 重启后找回 Solana 交易
 
 配置 `api.transaction_receipt_journal` 后，管理员可通过 `POST /v1/transactions/solana/tracked` 找回本地已登记的提交意图。即使钱包未收到提交响应，也可从首页开始查找。查询不会发送或重发交易。

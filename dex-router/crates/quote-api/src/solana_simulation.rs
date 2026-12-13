@@ -732,62 +732,34 @@ fn fee_bank(result: &Value, block: &xone_domain::BlockRef) -> Result<Value> {
     Ok(bank)
 }
 
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct SimulationRequest {
-    signed_transaction: Option<String>,
-}
-
-pub(crate) async fn simulate(
-    State(api): State<Api>,
-    headers: HeaderMap,
-    Path((id, preparation)): Path<(String, String)>,
-    body: Bytes,
-) -> std::result::Result<Json<Value>, HttpError> {
-    api.admit_admin(&headers, crate::Bucket::Simulation)?;
-    let _permit = api
-        .permits
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| failure(err("RATE_LIMITED")))?;
-    let request = if body.is_empty() {
-        SimulationRequest::default()
-    } else {
-        serde_json::from_slice::<Option<SimulationRequest>>(&body)
-            .map_err(|_| failure(err("INVALID_SIMULATION_REQUEST")))?
-            .unwrap_or_default()
-    };
-    let p = selected(&api, &id, &preparation).map_err(failure)?;
-    check_current_policy(&api, &p).await.map_err(failure)?;
+// HTTP simulation and submission must execute the same allocation against
+// the same preparation snapshot. Admission, live RPC observations and caching
+// belong to the caller, never to this local replay.
+async fn replay(
+    api: &Api,
+    p: &Prepared,
+    genesis_hash: &str,
+    signed: Option<&str>,
+) -> Result<Value> {
     let engine = api
         .solana_sbf
         .as_ref()
-        .ok_or_else(|| failure(err("SBF_RUNTIME_NOT_CONFIGURED")))?;
-    let chain = api
-        .config
-        .config
-        .chains
-        .iter()
-        .find(|c| c.key == p.context.chain_key)
-        .ok_or_else(|| failure(err("UNKNOWN_CHAIN")))?;
-    if !engine.available_for_allocation(&p.pool, &p.route, &chain.genesis_hash) {
-        return Err(failure(err("SBF_BANK_NOT_COVERED")));
+        .ok_or_else(|| err("SBF_RUNTIME_NOT_CONFIGURED"))?;
+    if !engine.available_for_allocation(&p.pool, &p.route, genesis_hash) {
+        return Err(err("SBF_BANK_NOT_COVERED"));
     }
     let capture = if engine.uses_rpc_capture() {
         let captured = p
             .accounts
             .as_ref()
-            .ok_or_else(|| failure(err("SBF_CAPTURE_REQUIRED")))?;
-        Some(
-            serde_json::to_value(&**captured)
-                .map_err(|_| failure(err("SBF_CAPTURE_BINDING_INVALID")))?,
-        )
+            .ok_or_else(|| err("SBF_CAPTURE_REQUIRED"))?;
+        Some(serde_json::to_value(&**captured).map_err(|_| err("SBF_CAPTURE_BINDING_INVALID"))?)
     } else {
         None
     };
-    let bank_proof = versioned_bank(&api, &p).await.map_err(failure)?;
+    let bank_proof = versioned_bank(api, p).await?;
     if bank_proof.is_some() && capture.is_none() {
-        return Err(failure(err("SBF_CAPTURE_REQUIRED")));
+        return Err(err("SBF_CAPTURE_REQUIRED"));
     }
     let mut evidence = if !p.route.is_empty() {
         engine
@@ -797,11 +769,11 @@ pub(crate) async fn simulate(
                 &p.result,
                 capture
                     .as_ref()
-                    .ok_or_else(|| failure(err("SBF_CAPTURE_REQUIRED")))?,
-                request.signed_transaction.as_deref(),
+                    .ok_or_else(|| err("SBF_CAPTURE_REQUIRED"))?,
+                signed,
             )
             .await
-    } else if let Some(signed) = &request.signed_transaction {
+    } else if let Some(signed) = signed {
         engine
             .simulate_signed(
                 &p.pool,
@@ -837,7 +809,146 @@ pub(crate) async fn simulate(
                 &p.result,
             )
             .await
+    }?;
+    let cost_source = if engine.uses_rpc_capture() {
+        native_economics::Source::CapturedSbf
+    } else {
+        native_economics::Source::LocalSbf
+    };
+    let mut costs = native_economics::evaluated(&p.context, &p.result, &evidence, cost_source)?;
+    if let Some(bank) = bank_proof {
+        evidence["versionedBank"] = bank.proof;
+        costs["quoteBankCoverage"] = bank.coverage;
     }
+    evidence["costs"] = costs;
+    evidence["quoteId"] = p.result["quoteId"].clone();
+    let pools = if p.route.is_empty() {
+        std::slice::from_ref(&p.pool)
+    } else {
+        &p.route
+    };
+    evidence["protocolViewIds"] = json!(p
+        .view
+        .protocol_bindings(pools.iter().map(|pool| pool.pool_id.as_str()))?);
+    evidence
+        .as_object_mut()
+        .ok_or_else(|| err("SBF_WORKER_RESPONSE"))?
+        .remove("evidenceHash");
+    Ok(evidence)
+}
+
+pub(super) async fn signed_replay(
+    api: &Api,
+    p: &Prepared,
+    genesis_hash: &str,
+    wire: &str,
+    info: &xone_execution_plan::solana_signed::SignedTransaction,
+) -> Result<Value> {
+    let replay = replay(api, p, genesis_hash, Some(wire)).await?;
+    let unsigned = p
+        .evidence
+        .as_ref()
+        .ok_or_else(|| err("INDEPENDENT_SIMULATION_REQUIRED"))?;
+    signed_summary(
+        unsigned,
+        replay,
+        &unsigned_transaction_digest(&p.result)?,
+        info,
+    )
+}
+
+fn signed_summary(
+    unsigned: &Value,
+    mut replay: Value,
+    unsigned_digest: &str,
+    info: &xone_execution_plan::solana_signed::SignedTransaction,
+) -> Result<Value> {
+    let invalid = || err("INDEPENDENT_SIMULATION_REQUIRED");
+    if replay["success"] != true
+        || replay["signed"] != true
+        || replay["submitted"] != false
+        || replay["sourceBankUnchanged"] != true
+        || replay["independentProductionVerification"] != false
+        || replay["walletSignature"] != info.signature
+        || replay["transactionSha256"] != info.transaction_sha256
+        || replay["costs"]["transactionSha256"] != info.transaction_sha256
+        || replay["messageSha256"] != info.message_sha256
+        || !replay["postAccounts"].is_array()
+        || replay["postAccountsHash"] != hash(&replay["postAccounts"])?
+    {
+        return Err(invalid());
+    }
+    // Compare the entire execution including costs, account locks, route
+    // reconciliation and versioned bank proofs. Only the envelope may differ.
+    let signed_hash = hash(&replay)?;
+    let object = replay.as_object_mut().ok_or_else(invalid)?;
+    object.remove("walletSignature");
+    object.remove("messageSha256");
+    replay["signed"] = false.into();
+    replay["transactionSha256"] = unsigned_digest.into();
+    replay["costs"]["transactionSha256"] = unsigned_digest.into();
+    replay["evidenceHash"] = hash(&replay)?.into();
+    if &replay != unsigned {
+        return Err(invalid());
+    }
+
+    let mut summary = json!({
+        "modelVersion":"xone-solana-signed-sbf/1",
+        "signature":info.signature, "transactionSha256":info.transaction_sha256,
+        "messageSha256":info.message_sha256, "preparationHash":unsigned["preparationHash"],
+        "unsignedEvidenceHash":unsigned["evidenceHash"], "signedEvidenceHash":signed_hash,
+        "bankSha256":unsigned["bankSha256"], "runtimeManifestSha256":unsigned["runtimeManifestSha256"],
+        "workerSha256":unsigned["workerSha256"], "postAccountsHash":unsigned["postAccountsHash"],
+        "accountSource":unsigned["accountSource"], "actualInput":unsigned["actualInput"],
+        "actualOutput":unsigned["actualOutput"], "feeLamports":unsigned["feeLamports"],
+        "unitsConsumed":unsigned["unitsConsumed"], "signed":true, "submitted":false,
+        "independentProductionVerification":false
+    });
+    summary["bindingHash"] = hash(&summary)?.into();
+    Ok(summary)
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SimulationRequest {
+    signed_transaction: Option<String>,
+}
+
+pub(crate) async fn simulate(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Path((id, preparation)): Path<(String, String)>,
+    body: Bytes,
+) -> std::result::Result<Json<Value>, HttpError> {
+    api.admit_admin(&headers, crate::Bucket::Simulation)?;
+    let _permit = api
+        .permits
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| failure(err("RATE_LIMITED")))?;
+    let request = if body.is_empty() {
+        SimulationRequest::default()
+    } else {
+        serde_json::from_slice::<Option<SimulationRequest>>(&body)
+            .map_err(|_| failure(err("INVALID_SIMULATION_REQUEST")))?
+            .unwrap_or_default()
+    };
+    let p = selected(&api, &id, &preparation).map_err(failure)?;
+    check_current_policy(&api, &p).await.map_err(failure)?;
+    let chain = api
+        .config
+        .config
+        .chains
+        .iter()
+        .find(|c| c.key == p.context.chain_key)
+        .ok_or_else(|| failure(err("UNKNOWN_CHAIN")))?;
+    let mut evidence = replay(
+        &api,
+        &p,
+        &chain.genesis_hash,
+        request.signed_transaction.as_deref(),
+    )
+    .await
     .map_err(failure)?;
     if request.signed_transaction.is_some() {
         transaction_lifecycle::genesis(&api, &p.context.chain_key, &p.result, &chain.genesis_hash)
@@ -848,33 +959,7 @@ pub(crate) async fn simulate(
             .map_err(failure)?;
         evidence["blockhashValidity"] = json!(observation);
     }
-    let cost_source = if engine.uses_rpc_capture() {
-        native_economics::Source::CapturedSbf
-    } else {
-        native_economics::Source::LocalSbf
-    };
-    let mut costs = native_economics::evaluated(&p.context, &p.result, &evidence, cost_source)
-        .map_err(failure)?;
-    if let Some(bank) = bank_proof {
-        evidence["versionedBank"] = bank.proof;
-        costs["quoteBankCoverage"] = bank.coverage;
-    }
-    evidence["costs"] = costs;
     check_current_policy(&api, &p).await.map_err(failure)?;
-    evidence["quoteId"] = id.into();
-    let pools = if p.route.is_empty() {
-        std::slice::from_ref(&p.pool)
-    } else {
-        &p.route
-    };
-    evidence["protocolViewIds"] = json!(p
-        .view
-        .protocol_bindings(pools.iter().map(|pool| pool.pool_id.as_str()))
-        .map_err(failure)?);
-    evidence
-        .as_object_mut()
-        .ok_or_else(|| failure(err("SBF_WORKER_RESPONSE")))?
-        .remove("evidenceHash");
     evidence["evidenceHash"] = hash(&evidence).map_err(failure)?.into();
     // Signed simulation evidence is returned to the requester. The unsigned
     // evidence remains the preparation commitment used by wallet submission.
@@ -895,6 +980,46 @@ pub(crate) async fn simulate(
 mod tests {
     use super::*;
     use xone_execution_preparation::{SolanaRouteLeg, SolanaRouteQuote};
+
+    #[test]
+    fn signed_replay_permits_only_the_verified_envelope_to_change() {
+        let info = xone_execution_plan::solana_signed::SignedTransaction {
+            signature: "wallet".into(),
+            transaction_sha256: "wire".into(),
+            message_sha256: "message".into(),
+            account_keys: vec![],
+        };
+        let accounts = json!([{"address":"source","lamports":"400"}]);
+        let mut unsigned = json!({
+            "success":true, "submitted":false, "signed":false, "sourceBankUnchanged":true,
+            "independentProductionVerification":false, "preparationHash":"prepared",
+            "transactionSha256":"unsigned", "costs":{"transactionSha256":"unsigned"},
+            "accountSource":"PREPARATION_RPC_CAPTURE", "bankSha256":"bank",
+            "versionedBank":{"slot":20}, "runtimeManifestSha256":"manifest", "workerSha256":"worker",
+            "routeLegs":[{"pool":"a"}], "routeIntermediateBalancesReconciled":true,
+            "postAccounts":accounts, "postAccountsHash":hash(&accounts).unwrap(),
+            "feeLamports":"5000", "actualInput":"1", "actualOutput":"3", "unitsConsumed":42
+        });
+        let mut signed = unsigned.clone();
+        unsigned["evidenceHash"] = hash(&unsigned).unwrap().into();
+        signed["signed"] = true.into();
+        signed["walletSignature"] = info.signature.clone().into();
+        signed["transactionSha256"] = info.transaction_sha256.clone().into();
+        signed["costs"]["transactionSha256"] = info.transaction_sha256.clone().into();
+        signed["messageSha256"] = info.message_sha256.clone().into();
+        let check = |value| signed_summary(&unsigned, value, "unsigned", &info);
+        let summary = check(signed.clone()).unwrap();
+        assert_eq!(summary["signedEvidenceHash"], hash(&signed).unwrap());
+        assert_eq!(summary["unsignedEvidenceHash"], unsigned["evidenceHash"]);
+        for key in signed.as_object().unwrap().keys() {
+            let mut changed = signed.clone();
+            changed.as_object_mut().unwrap().remove(key);
+            assert!(check(changed).is_err(), "{key}");
+        }
+        signed["postAccounts"][0]["lamports"] = "399".into();
+        signed["postAccountsHash"] = hash(&signed["postAccounts"]).unwrap().into();
+        assert!(check(signed).is_err());
+    }
 
     #[test]
     fn frozen_capture_binds_costs_to_the_exact_accounts_and_preserves_wire_size() {

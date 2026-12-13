@@ -2,6 +2,8 @@
 //! readbacks. The observer executes a fresh local VM, never a second send.
 #[path = "support/execution_bank.rs"]
 mod execution_bank;
+#[path = "support/signed_simulation.rs"]
+mod signed_simulation;
 
 use axum::{
     body::{to_bytes, Body},
@@ -120,12 +122,34 @@ async fn execute(
         "ready",
     )
     .await;
+    // Independently request a signed SBF replay. Only the live blockhash
+    // observation and outer digest are excluded from its durable commitment.
+    let mut replay = call(
+        &api,
+        &format!("{prefix}/simulate-independent"),
+        json!({"signedTransaction":signed["signedTransaction"]}),
+    )
+    .await;
+    assert_eq!(replay["signed"], true);
+    assert!(replay["walletSignature"] == signed["signature"]);
+    let fields = replay.as_object_mut().unwrap();
+    assert!(fields.remove("blockhashValidity").is_some());
+    assert!(fields.remove("evidenceHash").is_some());
+    let expected_digest = xone_domain::hash(&replay).unwrap();
+    assert!(bank.transactions.lock().unwrap().is_empty());
     let payload = json!({"signedTransaction":signed["signedTransaction"],"evidenceHash":evidence["evidenceHash"],"confirm":true});
-    for _ in 0..2 {
-        let sent = call(&api, &format!("{prefix}/submit"), payload.clone()).await;
-        assert_eq!(sent["state"], "SUBMITTED");
-        assert!(sent["signature"] == signed["signature"]);
-    }
+    let sent = call(&api, &format!("{prefix}/submit"), payload.clone()).await;
+    assert_eq!(sent["state"], "SUBMITTED");
+    assert!(sent["signature"] == signed["signature"]);
+    signed_simulation::check(&sent, &evidence);
+    let proof = &sent["feePreflight"]["signedSimulation"];
+    assert_eq!(proof["signedEvidenceHash"], expected_digest);
+    assert_eq!(proof["transactionSha256"], replay["transactionSha256"]);
+    assert_eq!(proof["messageSha256"], replay["messageSha256"]);
+    let calls = bank.calls.lock().unwrap().len();
+    let duplicate = call(&api, &format!("{prefix}/submit"), payload).await;
+    assert!(duplicate == sent);
+    assert_eq!(bank.calls.lock().unwrap().len(), calls);
     drop(api);
     let tx = wallet_worker(
         &witness,
@@ -154,6 +178,7 @@ async fn execute(
     assert_eq!(receipt["recipient"], bank.data["recipient"]);
     assert_eq!(receipt["quoteId"], q["quoteId"]);
     assert_eq!(receipt["evidenceHash"], evidence["evidenceHash"]);
+    assert!(receipt["feePreflight"] == sent["feePreflight"]);
     let fill = &receipt["settlement"];
     assert_eq!(fill["verified"], true);
     assert_eq!(fill["actualInput"], q["consumedIn"]);

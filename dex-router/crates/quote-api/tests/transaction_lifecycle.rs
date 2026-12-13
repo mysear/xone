@@ -1,5 +1,7 @@
 #[path = "support/execution_bank.rs"]
 mod execution_bank;
+#[path = "support/signed_simulation.rs"]
+mod signed_simulation;
 #[path = "transaction_lifecycle/tracked.rs"]
 mod tracked;
 #[path = "transaction_lifecycle/witness.rs"]
@@ -133,15 +135,20 @@ async fn wallet_submission_requires_signature_evidence_confirmation_and_durable_
         assert_eq!(status, StatusCode::OK, "{mode}: {e}");
         let mut request = request;
         request["evidenceHash"] = e["evidenceHash"].clone();
+        let unsigned_evidence = e;
         let mut tampered = request.clone();
         let mut raw = STANDARD
             .decode(tampered["signedTransaction"].as_str().unwrap())
             .unwrap();
         raw[1] ^= 1;
         tampered["signedTransaction"] = STANDARD.encode(raw).into();
-        let (status, e) = call(&api, &format!("{prefix}/verify-signature"), tampered).await;
-        assert_ne!(status, StatusCode::OK);
-        assert_eq!(e["error"], "WALLET_SIGNATURE_INVALID");
+        let calls_before = bank.calls.lock().unwrap().len();
+        for action in ["verify-signature", "submit"] {
+            let (status, e) = call(&api, &format!("{prefix}/{action}"), tampered.clone()).await;
+            assert_ne!(status, StatusCode::OK);
+            assert_eq!(e["error"], "WALLET_SIGNATURE_INVALID");
+        }
+        assert_eq!(bank.calls.lock().unwrap().len(), calls_before);
         let mut no_confirm = request.clone();
         no_confirm["confirm"] = false.into();
         let (status, e) = call(&api, &format!("{prefix}/submit"), no_confirm).await;
@@ -149,7 +156,7 @@ async fn wallet_submission_requires_signature_evidence_confirmation_and_durable_
         assert_eq!(e["error"], "TRANSACTION_CONFIRMATION_REQUIRED");
         let (status, e) = call(&api, &format!("{prefix}/verify-signature"), request.clone()).await;
         assert_eq!(status, StatusCode::OK, "{e}");
-        assert_eq!(e["signature"], signed["signature"]);
+        assert!(e["signature"] == signed["signature"]);
         assert_eq!(e["submitted"], false);
         if mode == "ready" {
             age.store(4, Ordering::Release);
@@ -202,9 +209,12 @@ async fn wallet_submission_requires_signature_evidence_confirmation_and_durable_
             *bank.mode.lock().unwrap() = "ready".into();
             let mut wrong = request.clone();
             wrong["evidenceHash"] = "other".into();
+            let calls_before = bank.calls.lock().unwrap().len();
             let (status, e) = call(&api, &format!("{prefix}/submit"), wrong).await;
             assert_ne!(status, StatusCode::OK);
             assert_eq!(e["error"], "INDEPENDENT_SIMULATION_REQUIRED");
+            assert_eq!(bank.calls.lock().unwrap().len(), calls_before);
+            assert!(bank.transactions.lock().unwrap().is_empty());
         }
         *bank.mode.lock().unwrap() = if mode == "ready" {
             "preflight_advancing"
@@ -218,9 +228,9 @@ async fn wallet_submission_requires_signature_evidence_confirmation_and_durable_
                 call(&api, &path, request.clone()),
                 call(&api, &path, request.clone())
             );
-            assert_eq!(first.0, StatusCode::OK, "{}", first.1);
-            assert_eq!(second.0, StatusCode::OK, "{}", second.1);
-            assert_eq!(first.1["feePreflight"], second.1["feePreflight"]);
+            assert_eq!(first.0, StatusCode::OK, "{}", first.1["error"]);
+            assert_eq!(second.0, StatusCode::OK, "{}", second.1["error"]);
+            assert!(first.1["feePreflight"] == second.1["feePreflight"]);
             if first.1["state"] == "SUBMITTED" {
                 first
             } else {
@@ -229,8 +239,9 @@ async fn wallet_submission_requires_signature_evidence_confirmation_and_durable_
         } else {
             call(&api, &format!("{prefix}/submit"), request.clone()).await
         };
-        assert_eq!(status, StatusCode::OK, "{mode}: {receipt}");
-        assert_eq!(receipt["signature"], signed["signature"]);
+        assert_eq!(status, StatusCode::OK, "{mode}: {}", receipt["error"]);
+        assert!(receipt["signature"] == signed["signature"]);
+        signed_simulation::check(&receipt, &unsigned_evidence);
         let fee_witness = receipt["feePreflight"].clone();
         assert_eq!(fee_witness["sourceAuthority"], "SUBMISSION_RPC_OBSERVATION");
         assert_eq!(fee_witness["sameBankClaimed"], false);
@@ -281,9 +292,16 @@ async fn wallet_submission_requires_signature_evidence_confirmation_and_durable_
                 "SUBMITTED"
             }
         );
+        let calls_before = bank.calls.lock().unwrap().len();
+        let mut wrong = request.clone();
+        wrong["evidenceHash"] = fee_witness["signedSimulation"]["signedEvidenceHash"].clone();
+        let (status, error) = call(&api, &format!("{prefix}/submit"), wrong).await;
+        assert_ne!(status, StatusCode::OK);
+        assert_eq!(error["error"], "INDEPENDENT_SIMULATION_REQUIRED");
         let (status, duplicate) = call(&api, &format!("{prefix}/submit"), request).await;
-        assert_eq!(status, StatusCode::OK, "{duplicate}");
-        assert_eq!(duplicate["feePreflight"], fee_witness);
+        assert_eq!(status, StatusCode::OK, "{}", duplicate["error"]);
+        assert!(duplicate["feePreflight"] == fee_witness);
+        assert_eq!(bank.calls.lock().unwrap().len(), calls_before);
         assert_eq!(
             bank.calls
                 .lock()
@@ -300,8 +318,8 @@ async fn wallet_submission_requires_signature_evidence_confirmation_and_durable_
         api.replica.install_baseline(snapshot).unwrap();
         let path = format!("/v1/transactions/{}", signed["signature"].as_str().unwrap());
         let (status, receipt) = call(&api, &path, Value::Null).await;
-        assert_eq!(status, StatusCode::OK, "{mode}: {receipt}");
-        assert_eq!(receipt["feePreflight"], fee_witness);
+        assert_eq!(status, StatusCode::OK, "{mode}: {}", receipt["error"]);
+        assert!(receipt["feePreflight"] == fee_witness);
         let expected = match mode {
             "submit_pending" => "PROCESSED",
             "send_fail" => "FAILED",

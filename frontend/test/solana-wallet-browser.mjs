@@ -34,13 +34,28 @@ const preparation={...ids,quoteKind:quote.kind,ready:true,snapshotRef:quote.snap
   instructions:[{programId:base58(program),accounts:[{pubkey:caller,isSigner:true,isWritable:true}],dataBase64:'BA=='}],
   costs:{networkFeeNative:'5000',messageSha256:digest(message)},messageBase64:message.toString('base64'),
   unsignedTransaction:wire(Buffer.alloc(64))};
-const preparationHash=preparation.preparationHash=hash(preparation),evidenceHash=hash('evidence');
-const independent={...ids,preparationHash,evidenceHash,success:true,signed:false,submitted:false,
-  transactionSha256:digest(Buffer.from(preparation.unsignedTransaction,'base64'))};
+const preparationHash=preparation.preparationHash=hash(preparation);
+const execution={actualInput:'4',actualOutput:'3',feeLamports:'5000',unitsConsumed:678,
+  accountSource:'PREPARATION_RPC_CAPTURE',bankSha256:hash('bank'),runtimeManifestSha256:hash('runtime'),
+  workerSha256:hash('worker'),postAccountsHash:hash([])};
+const unsignedDigest=digest(Buffer.from(preparation.unsignedTransaction,'base64'));
+const independent={...ids,...execution,preparationHash,success:true,signed:false,submitted:false,
+  transactionSha256:unsignedDigest,costs:{transactionSha256:unsignedDigest},postAccounts:[]};
+const evidenceHash=hash(independent);
 const verified={preparationHash,evidenceHash,signed:true,submitted:false,signature:base58(signature),
   transactionSha256:digest(Buffer.from(validWire,'base64')),messageSha256:digest(message)};
+const {signature:walletSignature,transactionSha256,messageSha256}=verified;
+const signedEvidenceHash=hash({...independent,signed:true,walletSignature,transactionSha256,messageSha256,
+  costs:{transactionSha256}});
+independent.evidenceHash=evidenceHash;
+const simulation={...execution,signedEvidenceHash,modelVersion:'xone-solana-signed-sbf/1',signature:walletSignature,
+  transactionSha256,messageSha256,preparationHash,unsignedEvidenceHash:evidenceHash,
+  signed:true,submitted:false,independentProductionVerification:false};
+const feePreflight={chainKey,preparationHash,transactionSha256,feeMessageSha256:messageSha256,
+  networkFeeNative:'5000',modelVersion:'xone-solana-fee-preflight/1',
+  signedSimulation:{...simulation,bindingHash:hash(simulation)}};
 const receipt={...binding,chainKey,quoteId:quote.quoteId,preparationHash,evidenceHash,signature:verified.signature,
-  transactionSha256:verified.transactionSha256,signed:true,sendAttempted:true,productionReady:false,
+  transactionSha256:verified.transactionSha256,signed:true,sendAttempted:true,productionReady:false,feePreflight,
   createdAtMs:1,updatedAtMs:1,state:'FINALIZED',settlement:{verified:true,actualInput:'4',actualOutput:'3',feeLamports:'5000'}};
 const endpoint='/v1/quotes/'+ids.quoteId+'/preparations/'+preparationHash;
 const browser=await chromium.launch({channel:process.env.XONE_CHROME_CHANNEL||'chrome'});
@@ -72,7 +87,12 @@ try{
     const deny=()=>{unexpected++;return route.abort();};
     if(url.origin!==origin)return deny();
     if(req.method()==='GET'){
-      if(path==='/v1/transactions/'+receipt.signature){queries++;return route.fulfill({json:receipt});}
+      if(path==='/v1/transactions/'+receipt.signature){
+        queries++;
+        const changed={...simulation,actualInput:'5'};
+        return route.fulfill({json:mode==='wrongReplay'?{...receipt,feePreflight:{...feePreflight,
+          signedSimulation:{...changed,bindingHash:hash(changed)}}}:receipt});
+      }
       if(path==='/favicon.ico')return route.fulfill({status:204});
       if(path!=='/'&&!/^\/src\/[\w-]+\.(js|css)$/.test(path))return deny();
       const file=path==='/'?'index.html':path.slice(1);
@@ -96,7 +116,8 @@ try{
     }
     if(path===endpoint+'/submit'&&body.confirm===true){
       submissions++;
-      return route.fulfill({json:mode==='wrongReceipt'?{...receipt,transactionSha256:hash('wrong')}:receipt});
+      return route.fulfill({json:mode==='missingReplay'?{...receipt,feePreflight:null}:
+        mode==='wrongReceipt'?{...receipt,transactionSha256:hash('wrong')}:receipt});
     }
     return deny();
   });
@@ -170,10 +191,22 @@ try{
   assert.equal(queries,0);
   assert.equal(submissions,1);
   assert(!await page.locator('#transactionReceipt').evaluate(el=>el.textContent.includes('已最终确认')));
+  mode='wrongReplay';
+  await page.click('#receiptRefresh');
+  await page.waitForFunction(()=>document.querySelector('#transactionReceipt').textContent.includes('回执查询未完成'));
+  assert(!await page.locator('#transactionReceipt').evaluate(el=>el.textContent.includes('已最终确认')));
+  mode='normal';
   await page.click('#receiptRefresh');
   await page.waitForFunction(()=>document.querySelector('#transactionReceipt').textContent.includes('已最终确认'));
-  assert.equal(queries,1);
+  assert.equal(queries,2);
   assert.equal(submissions,1);
+  await page.evaluate(()=>sessionStorage.clear());
+  await start();
+  await requestSignature('normal');
+  mode='missingReplay';
+  await submit.click();
+  await page.waitForFunction(()=>!window.fixture.walletState.submitting);
+  assert(await page.locator('#transactionReceipt').evaluate(el=>el.textContent.includes('发送结果待查询')));
   await page.evaluate(()=>sessionStorage.clear());
   await start();
   await requestSignature('normal');
@@ -181,8 +214,9 @@ try{
   await page.waitForFunction(()=>!window.fixture.walletState.submitting);
   assert(await page.locator('#transactionReceipt').evaluate(el=>el.textContent.includes('已最终确认')));
   await blocked();
-  assert.equal(submissions,2);
-  assert.equal(queries,2);
+  assert(await page.locator('#transactionReceipt').evaluate(el=>el.textContent.includes('签名后本地 SBF 复算')));
+  assert.equal(submissions,3);
+  assert.equal(queries,3);
   assert.equal(unexpected,0);
   console.log(JSON.stringify({passed:true,prompts,verifications,submissions,queries,intercepted:true,publicTransactionsSubmitted:false}));
 }finally{

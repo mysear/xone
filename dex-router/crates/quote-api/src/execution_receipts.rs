@@ -14,6 +14,7 @@ mod lfj;
 mod lfj_external;
 pub(crate) mod pancake;
 mod signed_build;
+mod signed_solana;
 pub(crate) use base::BaseRecord;
 pub use lfj::LfjReplayJournal;
 pub(crate) use signed_build::{SignedBuild, SignedBuildSummary};
@@ -321,7 +322,11 @@ impl Journal {
         Ok(journal)
     }
     fn validate(&self, r: &Receipt) -> Result<()> {
-        if r.schema_version != 1
+        if !matches!(r.schema_version, 1 | 2)
+            || (r.schema_version == 1
+                && r.fee_preflight
+                    .as_ref()
+                    .is_some_and(|fee| fee.get("signedSimulation").is_some()))
             || r.signature.len() > 88
             || !bs58::decode(&r.signature)
                 .into_vec()
@@ -355,8 +360,15 @@ impl Journal {
                     return Err(err("RECEIPT_TRANSITION_INVALID"));
                 }
             }
-        } else if r.state != State::Submitting {
-            return Err(err("RECEIPT_TRANSITION_INVALID"));
+        } else {
+            if r.state != State::Submitting {
+                return Err(err("RECEIPT_TRANSITION_INVALID"));
+            }
+            // Updates must preserve the complete intent identity above. Verify
+            // the signed bytes just once, including when restoring a journal.
+            if r.schema_version == 2 {
+                signed_solana::validate(r)?;
+            }
         }
         Ok(())
     }
@@ -434,6 +446,9 @@ impl Journal {
     }
     pub fn reserve(&mut self, receipt: Receipt) -> Result<(Receipt, bool)> {
         if let Some(existing) = self.records.get(&receipt.signature) {
+            if receipt.evidence_hash != existing.evidence_hash {
+                return Err(err("INDEPENDENT_SIMULATION_REQUIRED"));
+            }
             let mut incoming = receipt.clone();
             incoming.created_at_ms = existing.created_at_ms;
             // Concurrent repeat preflights can observe newer slots/timestamps.
@@ -502,7 +517,7 @@ impl Journal {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn receipt() -> Receipt {
+    pub(super) fn receipt() -> Receipt {
         Receipt {
             schema_version: 1,
             signature: bs58::encode([7u8; 64]).into_string(),
