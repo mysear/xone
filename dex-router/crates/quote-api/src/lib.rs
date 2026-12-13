@@ -16,6 +16,7 @@ mod execution_binding;
 mod execution_receipts;
 mod failure_fees;
 pub mod historical_quote;
+mod lfj_execution;
 mod native_economics;
 mod objective_bounds;
 mod pool_state;
@@ -2684,6 +2685,9 @@ async fn build_transaction(
     }
     if !shared && !verified_router && !request.check_evm_simulation {
         if let Some(response) = base_v3_execution::build(&api, &id, deadline, Mode::Template).await? {
+            return Ok(Json(response));
+        }
+        if let Some(response) = lfj_execution::build(&api, &id, deadline).await? {
             return Ok(Json(response));
         }
     }

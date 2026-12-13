@@ -194,6 +194,25 @@ done
 
 每组核对 WETH 与 USDC 两个方向的 ExactIn、ExactOut。按计划逐腿执行原池合约，再将整笔请求分别交给两个池，比较收付原子量。低预算组还核对截断原因。反向 Uniswap V3 回放缺少费用累计槽 `0x2`，VM 根据 getter 定位后将其置零，在 `zero_initialized_fee_growth` 中记录。代币账本与回调为受控测试合约，金额未扣网络费，不证明历史费用累计状态、生产执行或全局最优。
 
+### Avalanche LFJ 单池交易回放
+
+使用前述固定网格的 `XONE_GRID_REPORTS` 目录和本地 Solidity、Ganache 依赖，从仓库根目录执行。脚本使用 Avalanche 高度 101,598,757 的 WAVAX/USDC 克隆合约、实现合约和已归档存储值。测试代币只模拟余额、转账与授权，执行规则使用 Shanghai。测试不会向链上发送交易。
+
+```sh
+(
+  set -e
+  tools="$PWD/integration/tools/acceptance"
+  out="$(mktemp -d "$PWD/integration/artifacts/local/lfj-swap.XXXXXX")"
+  export XONE_GRID_OUTPUT="$out/lfj-grid.json"
+  XONE_LFJ_EXECUTOR_JSON="$(node "$tools/lfj_execution.cjs" --compile)"
+  export XONE_LFJ_EXECUTOR_JSON RUST_MIN_STACK=16777216
+  (cd dex-router && cargo test --locked -p xone-quote-api --test launch_grid -- fixed_lfj_execution_grid --ignored --exact --nocapture)
+  node "$tools/lfj_execution.cjs" "$XONE_GRID_OUTPUT" "$XONE_GRID_REPORTS" "$out/lfj-exec.json"
+)
+```
+
+每笔订单从同一池状态开始，使用 HTTP 返回的调用数据执行原池 `swap`，核对 64 字节返回值、付款人扣款、收款人到账、池储备和剩余授权。双向 ExactIn 与 ExactOut 四单以外，再检查买入 135 个 USDC 原子单位时跨价格档，以及反向 ExactOut 多到账 1 个 WAVAX 原子单位。每单验证授权不足、超期、身份错配、限额或输入变化、两侧任一代币额外转入池的拒绝行为。
+
 ### Base 双池整单执行回放
 
 沿用上节环境变量 `XONE_BASE_PRESTATE`、`XONE_GRID_REPORTS` 和 `RUST_MIN_STACK`。从仓库根目录运行。此步骤编译专用执行合约，并在同一虚拟机中恢复 Base 高度 63,180,533 的两个池，使用 Rust 绑定的原始交易数据执行两腿。

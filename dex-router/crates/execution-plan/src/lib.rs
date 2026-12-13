@@ -1,6 +1,7 @@
 pub mod base_v3_split;
 pub mod curve_ng;
 pub mod exact_out;
+pub mod lfj_single;
 pub mod ordered_v2;
 pub mod pancake_v3;
 pub mod solana_signed;

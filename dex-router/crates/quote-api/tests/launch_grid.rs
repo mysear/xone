@@ -16,6 +16,8 @@ use tower::ServiceExt;
 use xone_domain::Snapshot;
 use xone_quote_api::Api;
 
+#[path = "launch_grid/lfj_execution.rs"]
+mod lfj_execution;
 #[path = "launch_grid/multihop.rs"]
 mod multihop;
 #[path = "launch_grid/ordered.rs"]
@@ -26,6 +28,12 @@ mod ordered_fees;
 mod process;
 #[path = "launch_grid/verify.rs"]
 mod verify;
+
+#[tokio::test]
+#[ignore = "requires XONE_GRID_REPORTS, XONE_LFJ_EXECUTOR_JSON and new XONE_GRID_OUTPUT"]
+async fn fixed_lfj_execution_grid() {
+    lfj_execution::replay().await.unwrap();
+}
 
 #[tokio::test]
 #[ignore = "requires local OrderedV2Split binding XONE_ORDERED_INPUT and new XONE_GRID_OUTPUT"]

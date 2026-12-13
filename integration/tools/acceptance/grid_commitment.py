@@ -189,7 +189,7 @@ def _route(req, q, out, bits):
             if i+1 < len(pools):
                 hop.update(nextHopInput=amounts[i+1], intermediateSurplus='0')
             hops.append(hop)
-        settlement = dict(routeIndex=0, targetOutput=req['buyAmount'], outputSurplus='0', hops=hops)
+        settlement = dict(routeIndex=0, targetOutput=req['buyAmount'], outputSurplus=q['outputSurplus'], hops=hops)
         domain = 'exact-out-route-settlement/v1'
     else:
         settlement = dict(routeIndex=0, tokens=tokens, amounts=amounts, amountUnits=units)
@@ -200,7 +200,7 @@ def _route(req, q, out, bits):
     return steps, protocols, pools, digest
 
 
-def _verify(req, q, plan, profile, check_routes):
+def _verify(req, q, plan, profile, check_routes, *, lfj_surplus=False):
     kind, chain, slip = req['kind'], req['chainKey'], req['slippageBps']
     out = kind == 'EXACT_OUT'
     _require(kind in ('EXACT_IN', 'EXACT_OUT') and q['kind'] == kind and q['chainKey'] == chain
@@ -228,14 +228,18 @@ def _verify(req, q, plan, profile, check_routes):
     expected = dict(context=context, snapshot=snapshot, economic_policy_hash=q['economicPolicyHash'])
     if out:
         budget = _amount(req['maxSellAmount'], bits)
-        minimum = bought
+        minimum = req['buyAmount']
+        surplus = received - _amount(minimum, bits)
+        _require(surplus == 0 or (lfj_surplus and surplus > 0), 'unexpected output surplus')
         maximum = str(min(budget, (paid * (10000 + slip) + 9999) // 10000))
         _require(paid <= budget and sold == q['requiredSellAmount'] and q['maxSellAmount'] == maximum
                  and q['inputBudget'] == req['maxSellAmount'] and q['unusedInputBudget'] == str(budget-paid)
-                 and bought == req['buyAmount'] == q['buyAmount'] and q['outputSurplus'] == '0'
+                 and minimum == q['buyAmount'] and q['outputSurplus'] == str(surplus)
                  and q['intermediateSurplus'] == {}, 'ExactOut budget')
         allocation = dict(routes=q['routes'], input_budget=req['maxSellAmount'], required_input=sold,
-                          unused_input_budget=str(budget-paid), target_output=bought)
+                          unused_input_budget=str(budget-paid), target_output=minimum)
+        if surplus:
+            allocation.update(gross_buy_amount=bought)
         expected.update(engine=q['engineVersion'], max_sell_amount=maximum)
     else:
         minimum = str(received * (10000 - slip) // 10000)

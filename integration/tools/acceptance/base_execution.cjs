@@ -33,8 +33,8 @@ contract Ledger {
     }
 }`;
 
-function compile() {
-  const filename = 'BaseV3Split.sol';
+function compile(name = 'BaseV3Split', executorTarget = target) {
+  const filename = name + '.sol';
   const content = fs.readFileSync(path.join(root, 'dex-router/evm', filename), 'utf8');
   const result = JSON.parse(solc.compile(JSON.stringify({
     language: 'Solidity', sources: {[filename]: {content}, 'Ledger.sol': {content: ledger}},
@@ -42,11 +42,11 @@ function compile() {
       outputSelection: {'*': {'*': ['abi', 'evm.deployedBytecode']}}},
   })));
   assert(!result.errors?.some(e => e.severity === 'error'), JSON.stringify(result.errors));
-  const executor = result.contracts[filename].BaseV3Split;
+  const executor = result.contracts[filename][name];
   const runtime = '0x' + executor.evm.deployedBytecode.object;
   const token = '0x' + result.contracts['Ledger.sol'].Ledger.evm.deployedBytecode.object;
   return {runtime, token, abi: new ethers.utils.Interface(executor.abi),
-    config: {target, code_sha256: codeHash(runtime)}};
+    config: {target: executorTarget, code_sha256: codeHash(runtime)}};
 }
 
 const slot = (owner, index) => ethers.utils.solidityKeccak256(['uint256', 'uint256'], [owner, index]);
@@ -162,7 +162,8 @@ async function main() {
   process.stdout.write(JSON.stringify(result) + '\n');
 }
 
-main().catch(error => {
+module.exports = {compile};
+if (require.main === module) main().catch(error => {
   console.error(error.stack.slice(0, 1800), error.data || '');
   process.exitCode = 1;
 });

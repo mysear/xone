@@ -2000,6 +2000,14 @@ Base 63,180,533 复查了 35 份压缩归档与 21 份同存储根 JSON。Uniswa
 
 本轮使用两个本地 HTTP 服务。标签高度覆盖仅代表节点声明，未逐块证明非相邻区块的祖先关系，不能证明独立故障域或 L1 最终性。未广播。其他链和协议执行适配、真实资金结算和现场验收仍待完成。
 
+### 真实兑换第十轮（2026-12-13）
+
+[Avalanche LFJ 单池执行器](dex-router/evm/LfjSingleSwap.sol)、[计划绑定](dex-router/crates/execution-plan/src/lfj_single.rs)与 [HTTP 构建](dex-router/crates/quote-api/src/lfj_execution.rs) 覆盖 WAVAX/USDC v2.1 指定池双向 ExactIn 和 ExactOut。执行器要求固定输入，核对原池身份、含协议费的储备与付款人和收款人余额。ExactOut 要求执行时反推输入仍与原计划一致，按实际输入授权，取整余量归收款人。配置默认关闭。
+
+[原池整单复验](integration/README.md#avalanche-lfj-单池交易回放) 使用 Avalanche 101,598,757 归档。六单执行和 42 次拒绝检查通过。购买 135 个 USDC 原子单位时支付 115848223420940 个 WAVAX 原子单位，跨越 8375828 与 8372483 两个价格档。反向支付 134 个 USDC 原子单位，目标 16343038735307，交付 16343038735308 个 WAVAX 原子单位。复审补齐[归档与计划摘要复算](integration/tools/acceptance/lfj_commitment.py)，[复跑](integration/artifacts/local/execution-round10.Vk3PGE/audit218run.log)与[首轮结果](integration/artifacts/local/execution-round10.Vk3PGE/fresh218.log)一致。新增 3 项与原有 7 项 Python 检查通过，原 LFJ 报价及 Base 四单复跑通过。首次回归中单测借用冲突已修复，[最终回归](integration/artifacts/local/execution-round10.Vk3PGE/regress218.log) 378 项通过、0 失败、29 项默认忽略，其中 LFJ 整单专项另跑通过。
+
+执行环境为 Ganache Shanghai、原池克隆与实现及受控代币账本。尚未验证主网部署、实际授权与资金、原生币费用和真实结算。LFJ 与 V3 组合执行及其他链和协议适配仍待完成。未签名或广播。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

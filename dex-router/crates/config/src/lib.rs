@@ -2,8 +2,8 @@ mod checkpoint_store;
 pub use checkpoint_store::{CheckpointBudget, CheckpointRetention, CheckpointStore};
 mod evm_preparation;
 pub use evm_preparation::{
-    BaseV3SplitExecutor, EvmPreparationConfig, InfinityExecutionConfig, PancakeV3PreparationConfig,
-    V4ExecutionConfig,
+    BaseV3SplitExecutor, EvmPreparationConfig, InfinityExecutionConfig, LfjSingleExecutor,
+    PancakeV3PreparationConfig, V4ExecutionConfig,
 };
 mod lfj;
 mod kafka;
@@ -151,6 +151,9 @@ pub struct Api {
     /// Optional unsigned Base WETH/USDC split preparation, keyed by chain.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub base_v3_split_execution: BTreeMap<String, BaseV3SplitExecutor>,
+    /// Optional unsigned Avalanche LBPair v2.1 execution, keyed by chain.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub lfj_single_execution: BTreeMap<String, LfjSingleExecutor>,
     /// Optional second RPC used only for cross-checking Base split observations.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub base_receipt_witness_rpc: String,
@@ -1346,6 +1349,7 @@ fn check_role_schema(value: &serde_json::Value, expected: &str) -> Result<()> {
                     "pancake_v3_preparation",
                     "trident_execution",
                     "base_v3_split_execution",
+                    "lfj_single_execution",
                     "base_receipt_witness_rpc",
                     "quote_view_budget",
                     "tenants",
@@ -1437,6 +1441,11 @@ mod role_schema_tests {
             ),
             (
                 json!({"api": {"trident_execution": {}}}),
+                "chain-parser-rust",
+                "dex-router",
+            ),
+            (
+                json!({"api": {"lfj_single_execution": {}}}),
                 "chain-parser-rust",
                 "dex-router",
             ),
@@ -1768,6 +1777,16 @@ impl Config {
                 })
             {
                 return Err(err("CURVE_NG_EXECUTION_CONFIG"));
+            }
+        }
+        for (chain, executor) in &self.api.lfj_single_execution {
+            executor.validate()?;
+            if expected != "dex-router"
+                || chain != "evm:43114"
+                || !self.chains.iter().any(|c| &c.key == chain)
+                || !self.simulation.evm_allowed_targets(chain).contains(&executor.target)
+            {
+                return Err(err("LFJ_SINGLE_EXECUTION_CONFIG"));
             }
         }
         for (chain, executor) in &self.api.base_v3_split_execution {

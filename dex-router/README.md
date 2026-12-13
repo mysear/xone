@@ -156,6 +156,10 @@ ExactIn、ExactOut 和免地址估算都在 `quality.budgetReasons` 列出本次
 
 Avalanche 上的 LFJ 按池中 X、Y 顺序确定方向。报价会计入逐个价格桶消耗时产生的费用。若整数取整使实际输出超过目标，中间代币余量按币种列在 `intermediateSurplus`，末跳多出的买入量列在 `outputSurplus`。涉及 LFJ 的组合在 `quality.pathPolicy` 中标为 `AVALANCHE_LFJ_SINGLE_ROUTE_EXPLICIT_SURPLUS_EXTERNAL_FUNDING` 或 `AVALANCHE_LFJ_ORDERED_ROUTES_EXPLICIT_SURPLUS_EXTERNAL_FUNDING`。
 
+Avalanche C-Chain 的 WAVAX/USDC v2.1 池 `0xd446eb1660f766d533beceef890df7a69d26f7d1` 可使用 [LfjSingleSwap](evm/LfjSingleSwap.sol) 构建双向单池交易。为 `api.lfj_single_execution` 的 `evm:43114` 设置执行器地址 `target` 和运行时代码摘要 `code_sha256`，并将该地址加入模拟目标白名单。默认关闭。对符合条件的指示性报价，向 `POST /v1/quotes/{id}/build` 提交 `{}` 可获取[未签名交易和授权需求](crates/quote-api/src/lfj_execution.rs)。
+
+执行器要求报价中的普通账户本人调用，直接从付款人向池转入绑定金额。ExactIn 检查最低到账。ExactOut 只授权并支付报价反推的输入量，执行时重新调用原池 `getSwapIn`，所需输入发生变化或无法满足目标时回滚。整数取整多出的代币全部交给收款人。池的实际余额与含协议费的储备不符时拒绝执行。模板没有验证部署、账户余额、授权和原生币费用，`ready` 为 `false`。此适配不涵盖 LFJ 与 V3 的组合路线。
+
 Base 的 `aerodrome-slipstream-context` 池可与表中的 Base 池组合。动态费用按调用者的原始地址计算，缺少相应费用记录时该池不能参与报价。共享池按执行顺序更新价格、奖励和预言机观测。组合报价在 `quality.pathPolicy` 中标为 `BASE_SLIPSTREAM_SINGLE_ROUTE_ORIGIN_BOUND_EXTERNAL_CALLBACK_FUNDING` 或 `BASE_SLIPSTREAM_ORDERED_ROUTES_ORIGIN_BOUND_EXTERNAL_CALLBACK_FUNDING`。
 
 其中 Base WETH/USDC 的指定 Slipstream 和 Uniswap V3 两条直达路线可用 [base_v3_split](crates/execution-plan/src/base_v3_split.rs) 生成 [BaseV3Split](evm/BaseV3Split.sol) 的未签名交易和授权额度。仅限普通账户本人调用，使用计划指定的收款人和顺序。合约按秒检查期限，编码最后一个严格早于报价到期毫秒的整秒。

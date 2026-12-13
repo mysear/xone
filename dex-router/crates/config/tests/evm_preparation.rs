@@ -133,6 +133,47 @@ fn base_witness_rejects_known_aliases_and_only_allows_local_plaintext_pairs() {
 }
 
 #[test]
+fn lfj_single_requires_a_configured_avalanche_target_and_digest() {
+    let mut c = config();
+    let mut value = serde_json::to_value(&c).unwrap();
+    assert!(value["api"].get("lfj_single_execution").is_none());
+    let target = "0x0000000000000000000000000000000000002180";
+    value["api"]["lfj_single_execution"] =
+        json!({"evm:43114": {"target": target, "code_sha256": "ab".repeat(32)}});
+    c = serde_json::from_value(value.clone()).unwrap();
+    let reject = |config: &Config| {
+        assert_eq!(
+            config.validate("dex-router").unwrap_err().0,
+            "LFJ_SINGLE_EXECUTION_CONFIG"
+        );
+    };
+    c.simulation.allowed_targets.push(target.into());
+    reject(&c);
+    c.chains[0].key = "evm:43114".into();
+    c.validate("dex-router").unwrap();
+    let executor = c.api.lfj_single_execution["evm:43114"].clone();
+    c.api.lfj_single_execution.insert("evm:1".into(), executor);
+    reject(&c);
+    c.api.lfj_single_execution.remove("evm:1");
+    c.simulation.allowed_targets.clear();
+    reject(&c);
+    for (key, invalid) in [
+        ("target", json!(xone_domain::singleton::ZERO_ADDRESS)),
+        ("target", json!("0xAB")),
+        ("code_sha256", json!("00".repeat(32))),
+        ("code_sha256", json!("AA".repeat(32))),
+        ("code_sha256", json!("ab")),
+    ] {
+        let mut entry = value["api"]["lfj_single_execution"]["evm:43114"].clone();
+        entry[key] = invalid;
+        let bad: xone_config::LfjSingleExecutor = serde_json::from_value(entry).unwrap();
+        assert!(bad.validate().is_err());
+    }
+    value["api"]["lfj_single_execution"]["evm:43114"]["extra"] = true.into();
+    assert!(serde_json::from_value::<Config>(value).is_err());
+}
+
+#[test]
 fn base_split_is_optional_and_only_uses_the_base_target_list() {
     let mut c = config();
     let mut value = serde_json::to_value(&c).unwrap();

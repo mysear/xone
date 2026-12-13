@@ -17,12 +17,31 @@ pub struct BaseV3SplitExecutor {
     pub code_sha256: String,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LfjSingleExecutor {
+    pub target: String,
+    pub code_sha256: String,
+}
+
+fn valid_executor(target: &str, code_sha256: &str) -> bool {
+    target != xone_domain::singleton::ZERO_ADDRESS
+        && xone_domain::protocols::validate_address(target).is_ok()
+        && valid_digest(code_sha256)
+}
+
+impl LfjSingleExecutor {
+    pub fn validate(&self) -> Result<()> {
+        if !valid_executor(&self.target, &self.code_sha256) {
+            return Err(err("LFJ_SINGLE_EXECUTION_CONFIG"));
+        }
+        Ok(())
+    }
+}
+
 impl BaseV3SplitExecutor {
     pub fn validate(&self) -> Result<()> {
-        if self.target == xone_domain::singleton::ZERO_ADDRESS
-            || xone_domain::protocols::validate_address(&self.target).is_err()
-            || !valid_digest(&self.code_sha256)
-        {
+        if !valid_executor(&self.target, &self.code_sha256) {
             return Err(err("BASE_V3_SPLIT_EXECUTION_CONFIG"));
         }
         Ok(())

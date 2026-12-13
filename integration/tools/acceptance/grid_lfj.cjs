@@ -56,15 +56,21 @@ async function install(provider, pool, prestate) {
     }
     // Layout of the original v2.1 clone, including the three-level bitmap.
     // getSwapIn and getSwapOut read _parameters, _bins and _tree, not ERC20s.
-    const slots = archivedSlots();
+    const slots = archivedSlots(), installed = new Set();
     const write = (key, value) => {
         // Avalanche proof keys clear bit 248 (chain_receipts_state_proof.go).
         // Standard Ganache still addresses the unmodified Solidity mapping.
         const archived = slots.get(word(BigInt(key) & ~(1n << 248n)));
         assert.equal(archived, word(value), 'unbound LFJ slot ' + word(key));
+        installed.add(word(key));
         return provider.send('evm_setAccountStorageAt', [poolId, word(key), archived]);
     };
+    // The write path also consumes the guard, raw reserves and protocol fees.
+    assert.deepEqual(s.oracle_samples, []);
+    await write(3, 1);
     await write(4, s.parameters);
+    await write(5, packed(s.raw_reserve0, s.raw_reserve1));
+    await write(6, packed(s.protocol_fees0, s.protocol_fees1));
     const tree = new Map();
     const mark = (slot, bit) => tree.set(slot, (tree.get(slot) || 0n) | (1n << BigInt(bit)));
     assert.equal(s.bins.length, 1209);
@@ -89,10 +95,10 @@ async function install(provider, pool, prestate) {
     assert.equal((await pair.getTokenY()).toLowerCase(), pool.token1);
     assert.equal(await pair.getBinStep(), s.bin_step);
     assert.equal(await pair.getActiveId(), Number(BigInt(s.parameters) >> 232n));
-    return pair;
+    return {pair, installed};
 }
 
-async function execute(grid, directory, result) {
+async function withLfjArchive(directory, run) {
     const raw = fs.readFileSync(path.join(directory, id, 'report.json'));
     const report = JSON.parse(raw);
     const snapshot = report.parser_baseline.body;
@@ -113,7 +119,17 @@ async function execute(grid, directory, result) {
         chain: {chainId: 43114, hardfork: 'shanghai', time: new Date(1000 * s.timestamp)},
         miner: {timestampIncrement: 0}});
     try {
-        const pair = await install(new ethers.providers.Web3Provider(transport), pool, prestate);
+        const {pair, installed} = await install(new ethers.providers.Web3Provider(transport), pool, prestate);
+        return await run({transport, pair, installed, pool, snapshot, archiveDigest,
+            reportDigest: sha(raw), sourceDigest: sha(source)});
+    } finally {
+        await transport.disconnect();
+    }
+}
+
+async function execute(grid, directory, result) {
+    return withLfjArchive(directory, async ({pair, pool, snapshot, reportDigest, sourceDigest}) => {
+        const s = pool.lfj;
         const seen = new Set();
         for (const [index, {request, response}] of grid.rows.entries()) {
             const exactIn = request.kind === 'EXACT_IN';
@@ -132,9 +148,9 @@ async function execute(grid, directory, result) {
             const amount_in = exactIn ? specified : values[0];
             const amount_out = exactIn ? values[1] : specified;
             seen.add(method + zero);
-            result.rows.push({index, archive_id: id, report_sha256: sha(raw),
+            result.rows.push({index, archive_id: id, report_sha256: reportDigest,
                 engine: 'ARCHIVED_LFJ_PAIR_GETTERS_EVM', amount_in, amount_out,
-                proof: {archive_sha256: archiveDigest, prestate_sha256: sha(source),
+                proof: {archive_sha256: archiveDigest, prestate_sha256: sourceDigest,
                     runtime_sha256: s.implementation_code_sha256, clone_sha256: s.code_sha256,
                     state_source: 'PARSER_PROJECTED_PARAMETERS_BINS_TREE_MATCHED_TO_ARCHIVED_GETPROOF',
                     bins: s.bins.length, block_hash: s.block_hash, method, zero_for_one: zero, specified, values}});
@@ -143,9 +159,7 @@ async function execute(grid, directory, result) {
         }
         assert.equal(seen.size, 4);
         assert.equal(result.rows.length, 4);
-    } finally {
-        await transport.disconnect();
-    }
+    });
 }
 
 async function main() {
@@ -161,4 +175,5 @@ async function main() {
         fs.writeFileSync(output, JSON.stringify(result, null, 2) + '\n', {flag: 'wx'});
     }
 }
-main().catch(error => { console.error(error); process.exitCode = 1; });
+module.exports = {withLfjArchive, mapping, packed};
+if (require.main === module) main().catch(error => { console.error(error); process.exitCode = 1; });
