@@ -536,6 +536,7 @@ impl Mock<'_> {
 
         let raw_deposit = format!("0x{}", hex::encode(raw));
         let reads = Arc::new(AtomicUsize::new(0));
+        let tag_reads = Arc::new(AtomicUsize::new(0));
 
         let stub = Router::new().route(
             "/",
@@ -569,7 +570,7 @@ impl Mock<'_> {
                     }
                     "eth_getBlockByNumber" if params[0] == "finalized" => {
                         assert_eq!(params, &json!(["finalized", false]));
-                        head.tag(&block)
+                        head.observed_tag(&block, tag_reads.fetch_add(1, Ordering::Relaxed))
                     }
                     "eth_getBlockByNumber" if params[0] != block["number"] => {
                         head.canonical(&block, params)
@@ -937,6 +938,7 @@ pub(super) async fn verify(
     if let Some(rows) = execution {
         verify_execution(api, &mock, signed_journal, rows).await;
     }
+    witness::strict(api, &mock, signed_journal).await;
     pending::handoff(api, &mock, signed_journal).await;
     pending::verify(api, &mock, key).await;
     witness::verify(api, mock).await;

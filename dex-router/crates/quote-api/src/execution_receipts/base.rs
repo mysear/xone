@@ -42,8 +42,23 @@ fn block_hash(value: &Value) -> Result<&str> {
         .ok_or_else(|| err(CORRUPT))
 }
 
+fn height(value: &Value) -> Result<u64> {
+    let raw = value
+        .as_str()
+        .and_then(|s| s.strip_prefix("0x"))
+        .ok_or_else(|| err(CORRUPT))?;
+    let n = u64::from_str_radix(raw, 16).map_err(|_| err(CORRUPT))?;
+    if n == 0 || raw != format!("{n:x}") {
+        return Err(err(CORRUPT));
+    }
+    Ok(n)
+}
+
 impl BaseRecord {
-    fn schema(check_pending: bool, check_pool_balances: bool) -> u32 {
+    fn schema(check_pending: bool, check_pool_balances: bool, finality: bool) -> u32 {
+        if finality {
+            return 14;
+        }
         match (check_pending, check_pool_balances) {
             (false, false) => 2,
             (true, false) => 10,
@@ -74,7 +89,27 @@ impl BaseRecord {
                 return Err(err(CORRUPT));
             }
         }
-        if self.schema_version != Self::schema(self.check_pending, self.check_pool_balances)
+        let finality = obs.get("finality");
+        if let Some(anchor) = finality {
+            let included = height(&obs["blockNumber"])?;
+            let head = height(&anchor["blockNumber"])?;
+            let hash = block_hash(&anchor["blockHash"])?;
+            if obs["witness"]["finalizedTagCoversReceipt"] != true
+                || anchor["finalizedTagCoversReceipt"] != true
+                || !anchor.as_object().is_some_and(|obj| obj.len() == 3)
+                || head < included
+                || head - included > 64
+                || (head == included) != (hash == block_hash(&obs["blockHash"])?)
+            {
+                return Err(err(CORRUPT));
+            }
+        }
+        if self.schema_version
+            != Self::schema(
+                self.check_pending,
+                self.check_pool_balances,
+                finality.is_some(),
+            )
             || (self.check_pool_balances && !self.check_balances)
             || obs.get("pending").is_some()
             || self
@@ -156,18 +191,30 @@ impl BaseRecord {
         {
             return Err(err(CONFLICT));
         }
+        // The RPC verifier checks the intervening headers. Replay must still
+        // reject loss, regression or replacement of a saved common checkpoint.
+        if let Some(previous) = before.get("finality") {
+            let current = after.get("finality").ok_or_else(|| err(CONFLICT))?;
+            let was = height(&previous["blockNumber"])?;
+            let now = height(&current["blockNumber"])?;
+            if now < was || (now == was) != (current["blockHash"] == previous["blockHash"]) {
+                return Err(err(CONFLICT));
+            }
+        }
         if !changed && before != after {
             let mut comparable = after.clone();
             if before["blockHash"].is_null() {
                 comparable["status"] = before["status"].clone();
             }
-            if let Some(witness) = before.get("witness") {
-                comparable["witness"] = witness.clone();
-            } else {
-                comparable
-                    .as_object_mut()
-                    .ok_or_else(|| err(CORRUPT))?
-                    .remove("witness");
+            for field in ["witness", "finality"] {
+                if let Some(previous) = before.get(field) {
+                    comparable[field] = previous.clone();
+                } else {
+                    comparable
+                        .as_object_mut()
+                        .ok_or_else(|| err(CORRUPT))?
+                        .remove(field);
+                }
             }
             if !old.check_balances && self.check_balances {
                 if let Some(settlement) = comparable["settlement"].as_object_mut() {
@@ -269,7 +316,11 @@ impl Journal {
             _ => return Err(err(CORRUPT)),
         };
         let mut record = BaseRecord {
-            schema_version: BaseRecord::schema(check_pending, check_pool_balances),
+            schema_version: BaseRecord::schema(
+                check_pending,
+                check_pool_balances,
+                observation.get("finality").is_some(),
+            ),
             revision: 0,
             reorganizations: 0,
             check_balances,

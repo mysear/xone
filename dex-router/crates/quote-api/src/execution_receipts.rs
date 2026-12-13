@@ -999,6 +999,68 @@ mod tests {
     }
 
     #[test]
+    fn base_finality_upgrade_pins_the_common_header_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("finality");
+        let mut journal = Journal::open(&path, 1).unwrap();
+        let (binding, mut mined) = base_observation("finality");
+        let hash = |byte: &str| format!("0x{}", byte.repeat(32));
+        mined["status"] = "SUCCESS".into();
+        mined["blockNumber"] = "0x5".into();
+        mined["blockHash"] = hash("cc").into();
+        mined["transactionIndex"] = "0x1".into();
+        mined["settlement"] = json!({"status":"SUCCESS","balances":{"payerNativeAfter":"44"}});
+        mined["witness"] = json!({"sources":2,"matched":true,"finalizedTagCoversReceipt":true});
+        journal.base_record(&binding, &mined, true, 0).unwrap();
+        let mut strict = mined.clone();
+        strict["finality"] = json!({"blockNumber":"0x5","blockHash":hash("cc"),
+            "finalizedTagCoversReceipt":true});
+        for number in ["0x4", "0x05", "0xA", "0x46", "0x10000000000000000"] {
+            let mut invalid = strict.clone();
+            invalid["finality"]["blockNumber"] = number.into();
+            invalid["finality"]["blockHash"] = hash("dd").into();
+            assert!(journal.base_record(&binding, &invalid, true, 1).is_err());
+        }
+        for (key, value) in [
+            ("blockHash", json!(hash("dd"))),
+            ("extra", json!(true)),
+            ("finalizedTagCoversReceipt", json!(false)),
+        ] {
+            let mut invalid = strict.clone();
+            invalid["finality"][key] = value;
+            assert!(journal.base_record(&binding, &invalid, true, 1).is_err());
+        }
+        let mut lagging = strict.clone();
+        lagging["witness"]["finalizedTagCoversReceipt"] = false.into();
+        assert!(journal.base_record(&binding, &lagging, true, 1).is_err());
+        journal.base_record(&binding, &strict, true, 1).unwrap();
+        let mut next = strict.clone();
+        next["finality"]["blockNumber"] = "0x45".into();
+        next["finality"]["blockHash"] = hash("dd").into();
+        let mut altered = next.clone();
+        altered["settlement"]["balances"]["payerNativeAfter"] = "45".into();
+        assert!(journal.base_record(&binding, &altered, true, 2).is_err());
+        journal.base_record(&binding, &next, true, 2).unwrap();
+        drop(journal);
+        let mut journal = Journal::open(&path, 1).unwrap();
+        let mut fork = next.clone();
+        fork["finality"]["blockHash"] = hash("ee").into();
+        let mut moved = next.clone();
+        moved["blockHash"] = hash("ee").into();
+        for invalid in [mined, strict, fork, moved] {
+            assert_eq!(
+                journal
+                    .base_record(&binding, &invalid, true, 3)
+                    .unwrap_err()
+                    .0,
+                "RECEIPT_JOURNAL_CONFLICT"
+            );
+        }
+        let unchanged = journal.base_record(&binding, &next, true, 3).unwrap();
+        assert_eq!((unchanged.revision, unchanged.reorganizations), (3, 0));
+    }
+
+    #[test]
     fn base_journal_rejects_corruption_and_rehashed_replay() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("base");

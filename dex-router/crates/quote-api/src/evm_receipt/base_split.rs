@@ -25,6 +25,26 @@ const INVALID: &str = "INVALID_RECEIPT_REQUEST";
 const MISMATCH: &str = "EVM_NODE_RECEIPT_MISMATCH";
 const DISAGREE: &str = "EVM_NODE_RECEIPT_WITNESS_MISMATCH";
 
+mod finality;
+
+enum Witness<'a> {
+    Off,
+    Compare,
+    Finality(Option<&'a Value>),
+}
+
+impl<'a> Witness<'a> {
+    fn new(compare: bool, require_finality: bool, pinned: Option<&'a Value>) -> Self {
+        if require_finality || pinned.is_some() {
+            Self::Finality(pinned)
+        } else if compare {
+            Self::Compare
+        } else {
+            Self::Off
+        }
+    }
+}
+
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ReceiptRequest {
@@ -39,6 +59,8 @@ struct ReceiptRequest {
     check_pool_balances: bool,
     #[serde(default)]
     check_witness: bool,
+    #[serde(default)]
+    check_finality: bool,
     #[serde(default)]
     check_pending: bool,
     #[serde(default)]
@@ -153,6 +175,7 @@ pub(super) async fn refresh(
         check_balances: checks.check_balances,
         check_pool_balances: checks.check_pool_balances,
         check_witness: checks.check_witness,
+        check_finality: checks.check_finality,
         ..Default::default()
     };
     observe(api, request, deadline).await
@@ -166,9 +189,11 @@ async fn observe(api: &Api, request: ReceiptRequest, deadline: Instant) -> Resul
         mut check_balances,
         mut check_pool_balances,
         mut check_witness,
+        check_finality,
         mut check_pending,
         persist,
     } = request;
+    check_witness |= check_finality;
     check_balances |= check_pool_balances || check_witness;
     let registered = super::signed_binding(
         api,
@@ -184,7 +209,7 @@ async fn observe(api: &Api, request: ReceiptRequest, deadline: Instant) -> Resul
             &mut binding,
             check_balances,
             check_pool_balances,
-            check_witness,
+            Witness::new(check_witness, check_finality, None),
             check_pending,
         )
         .await?;
@@ -209,6 +234,10 @@ async fn observe(api: &Api, request: ReceiptRequest, deadline: Instant) -> Resul
         .map_err(|_| err("RECEIPT_LOCK"))?
         .base_load(&transaction_hash, id)?;
     let recovered = binding_hash.is_some();
+    let pinned = previous
+        .as_ref()
+        .and_then(|record| record.observation.get("finality"))
+        .cloned();
     let revision = if let Some(record) = previous {
         if record.observation["genesisHash"] != *genesis {
             return Err(err("EVM_RPC_WRONG_GENESIS"));
@@ -237,13 +266,12 @@ async fn observe(api: &Api, request: ReceiptRequest, deadline: Instant) -> Resul
         &mut binding,
         check_balances,
         check_pool_balances,
-        check_witness,
+        Witness::new(check_witness, check_finality, pinned.as_ref()),
         check_pending,
     )
     .await?;
     result["genesisHash"] = json!(genesis);
-    // The current checkpoint advances even if the transaction observation
-    // hasn't changed. Journal the coverage decision, not each head update.
+    // Only strict finality pins the common checkpoint across restarts.
     let checkpoint = result
         .as_object_mut()
         .ok_or_else(|| err(MISMATCH))?
@@ -269,6 +297,9 @@ async fn observe(api: &Api, request: ReceiptRequest, deadline: Instant) -> Resul
     if saved.check_pool_balances {
         result["journal"]["checkPoolBalances"] = json!(true);
     }
+    if saved.observation.get("finality").is_some() {
+        result["journal"]["checkFinality"] = json!(true);
+    }
     Ok(result)
 }
 
@@ -287,7 +318,7 @@ async fn query(
     binding: &mut Value,
     check_balances: bool,
     check_pool_balances: bool,
-    check_witness: bool,
+    mode: Witness<'_>,
     check_pending: bool,
 ) -> Result<Value> {
     let config = &api.config.config;
@@ -316,7 +347,7 @@ async fn query(
     binding["binding_hash"] = binding_hash;
     base_settlement::validate_binding(binding)
         .map_err(|_| err("BASE_V3_SPLIT_BINDING_MISMATCH"))?;
-    if !check_witness {
+    if matches!(mode, Witness::Off) {
         let (result, _) = query_node(
             api,
             transaction_hash,
@@ -342,16 +373,28 @@ async fn query(
         .ok_or_else(|| err("BASE_RECEIPT_WITNESS_CONFIG"))?;
     alternate.rpc_urls = vec![url.clone()];
 
+    let mut budgets = [finality::Budget::new(matches!(mode, Witness::Finality(_))); 2];
+    let [left, right] = &mut budgets;
     let (primary, secondary) = tokio::try_join!(
-        checkpoint(api, "finalized"),
-        checkpoint(&witness, "finalized"),
+        left.checkpoint(api, "finalized"),
+        right.checkpoint(&witness, "finalized"),
     )?;
     primary.check_link(&secondary)?;
-    let common = match primary.height.cmp(&secondary.height) {
-        std::cmp::Ordering::Equal => &primary,
-        std::cmp::Ordering::Less => primary.confirm_on(&witness).await?,
-        std::cmp::Ordering::Greater => secondary.confirm_on(api).await?,
+    let common = if primary.height <= secondary.height {
+        &primary
+    } else {
+        &secondary
     };
+    if matches!(mode, Witness::Compare) && primary.height != secondary.height {
+        let confirmed = if primary.height < secondary.height {
+            right.canonical(&witness, common.height).await?
+        } else {
+            left.canonical(api, common.height).await?
+        };
+        if confirmed != *common {
+            return Err(err(DISAGREE));
+        }
+    }
     let (observation, corroborating) = tokio::try_join!(
         query_node(
             api,
@@ -378,7 +421,7 @@ async fn query(
     let (mut result, inclusion) = observation;
     // Both queries re-read the canonical target after balance checks. This
     // corroborates node reports, not ancestry proofs or L1 finality.
-    let covered = if let Some(target) = inclusion {
+    let covered = if let Some(target) = inclusion.as_ref() {
         target.check_link(&primary)?;
         target.check_link(&secondary)?;
         common.height >= target.height
@@ -388,14 +431,28 @@ async fn query(
     result["witness"] = json!({"sources":2, "matched":true, "finalizedTagCoversReceipt":covered});
     result["witnessCheckpoint"] =
         json!({"blockNumber":format!("0x{:x}",common.height), "blockHash":common.hash});
+    if let Witness::Finality(pinned) = mode {
+        let target = inclusion.ok_or_else(|| err(DISAGREE))?;
+        finality::verify(
+            [api, &witness],
+            [&primary, &secondary],
+            budgets,
+            target,
+            pinned,
+        )
+        .await?;
+        result["finality"] = result["witnessCheckpoint"].clone();
+        result["finality"]["finalizedTagCoversReceipt"] = json!(true);
+    }
     Ok(result)
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 struct Checkpoint {
     height: u64,
     hash: String,
     parent: String,
+    timestamp: u64,
 }
 
 impl Checkpoint {
@@ -406,6 +463,7 @@ impl Checkpoint {
         }
         Ok(Self {
             height,
+            timestamp: quantity_u64(&block["timestamp"]).map_err(|_| err(DISAGREE))?,
             hash: block["hash"]
                 .as_str()
                 .ok_or_else(|| err(DISAGREE))?
@@ -431,19 +489,6 @@ impl Checkpoint {
             _ => Ok(()),
         }
     }
-
-    async fn confirm_on(&self, api: &Api) -> Result<&Self> {
-        if checkpoint(api, &format!("0x{:x}", self.height)).await? != *self {
-            return Err(err(DISAGREE));
-        }
-        Ok(self)
-    }
-}
-
-async fn checkpoint(api: &Api, at: &str) -> Result<Checkpoint> {
-    let block = rpc(api, BASE, "eth_getBlockByNumber", json!([at, false])).await?;
-    verify_header(&block).map_err(|_| err(DISAGREE))?;
-    Checkpoint::from_verified_header(&block)
 }
 
 async fn query_node(

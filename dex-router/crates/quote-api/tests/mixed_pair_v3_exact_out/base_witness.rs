@@ -21,6 +21,11 @@ pub(super) enum Head {
     WrongParent,
     BrokenLink,
     WrongPredecessor,
+    Advancing,
+    Regressing,
+    Far,
+    CanonicalFork,
+    WrongInterval,
 }
 
 // Adjacent blocks only have an L1 attributes deposit. Use a previous L1
@@ -55,6 +60,14 @@ fn deposit_only(tag: &mut Value, offset: i64) {
 }
 
 impl Head {
+    pub(super) fn observed_tag(self, block: &Value, read: usize) -> Value {
+        match (self, read) {
+            (Self::Advancing, 1..) => Self::Ahead.tag(block),
+            (Self::Regressing, 1..) => Self::Behind.tag(block),
+            _ => self.tag(block),
+        }
+    }
+
     pub(super) fn tag(self, block: &Value) -> Value {
         use Head::*;
         let mut tag = block.clone();
@@ -62,9 +75,10 @@ impl Head {
             |field: &str| u64::from_str_radix(&block[field].as_str().unwrap()[2..], 16).unwrap();
         let offset = match self {
             Behind | WrongPredecessor => -1,
-            At | Fork | Invalid => 0,
-            Ahead | WrongParent => 1,
+            At | Fork | Invalid | Advancing | Regressing => 0,
+            Ahead | WrongParent | CanonicalFork | WrongInterval => 1,
             Further | Divergent | BrokenLink => 2,
+            Far => 65,
             Off | Down => panic!("unexpected tag"),
         };
         tag["number"] = json!(format!(
@@ -93,6 +107,9 @@ impl Head {
         if matches!(self, Fork | WrongPredecessor) {
             tag["stateRoot"] = json!(format!("0x{}", "f1".repeat(32)));
         }
+        if self == WrongInterval {
+            tag["timestamp"] = json!(format!("0x{:x}", number("timestamp") + 3));
+        }
         commit_header(&mut tag);
         if self == Invalid {
             tag["hash"] = json!(format!("0x{}", "f2".repeat(32)));
@@ -102,7 +119,7 @@ impl Head {
 
     fn intermediate(self, block: &Value) -> Value {
         let mut earlier = Self::Ahead.tag(block);
-        if self == Self::Divergent {
+        if matches!(self, Self::Divergent | Self::CanonicalFork) {
             earlier["stateRoot"] = json!(format!("0x{}", "f3".repeat(32)));
             commit_header(&mut earlier);
         }
@@ -116,12 +133,121 @@ impl Head {
             } else {
                 Self::Behind.tag(block)
             }
-        } else {
+        } else if self != Self::WrongInterval && params[0] == Self::Ahead.tag(block)["number"] {
             self.intermediate(block)
+        } else {
+            self.tag(block)
         };
         assert_eq!(params, &json!([point["number"], false]));
         point
     }
+}
+
+pub(super) async fn strict(api: &Api, mock: &Mock<'_>, journal: &std::path::Path) {
+    use crate::signed_binding::tracked;
+    use Case::*;
+    use Head::*;
+    const DISAGREE: &str = "EVM_NODE_RECEIPT_WITNESS_MISMATCH";
+    const LIMIT: &str = "EVM_NODE_RECEIPT_BODY_LIMIT";
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("strict");
+    std::fs::copy(journal, &path).unwrap();
+    let tx = format!("{:#x}", keccak256(mock.wire));
+    let strict = json!({"transactionHash":tx,"binding":mock.build["binding"],"checkFinality":true});
+    // Matching tags can hide a disconnected intermediate header or a
+    // canonical header which differs from the initial finalized response.
+    for (case, h, k, expected) in [
+        (Absent, At, At, DISAGREE),
+        (Success, Behind, At, DISAGREE),
+        (Success, BrokenLink, BrokenLink, DISAGREE),
+        (Success, CanonicalFork, CanonicalFork, DISAGREE),
+        // Both nodes also return the rehashed three-second child by height.
+        (Success, WrongInterval, WrongInterval, DISAGREE),
+        (Success, Regressing, At, DISAGREE),
+        (Success, Far, Far, LIMIT),
+        (Reverted, Advancing, Advancing, ""),
+    ] {
+        let a = mock.start(case, h, true, None).await;
+        let b = mock.start(case, k, true, None).await;
+        let fresh = tracked::reopen(api, &path, mock.genesis, &a.url, &b.url);
+        let before = std::fs::read(&path).unwrap();
+        let (status, result) = post_receipt(&fresh, &strict, case).await;
+        assert!(std::fs::read(&path).unwrap() == before);
+        if !expected.is_empty() {
+            assert_eq!(status, 422, "{case:?} {h:?} {k:?}");
+            assert_eq!(result["error"], expected, "{case:?} {h:?} {k:?}");
+            continue;
+        }
+        assert_eq!(status, 200, "{}", result["error"]);
+        assert_eq!(result["status"], "REVERTED");
+        assert_eq!(result["finality"]["blockHash"], a.expected_block);
+        assert_eq!(result["witness"]["matched"], true);
+        assert!(result["settlement"]["balances"].is_object());
+        assert_eq!(result["finalized"], false);
+        assert_eq!(result["verified"], false);
+    }
+
+    // Enable strict checks from registration, then omit or explicitly
+    // disable them on every restart. An unsuccessful refresh must not write.
+    let (block, ..) = super::mined(mock.q, mock.build, mock.wire, Success, None, None);
+    let resume =
+        json!({"transactionHash":tx,"bindingHash":mock.build["bindingHash"],"persist":true});
+    for (h, k, checks, revision) in [
+        (At, At, Some(true), 1),
+        (BrokenLink, BrokenLink, Some(false), 0),
+        (Further, Ahead, None, 2),
+        // A valid two-block path on both nodes must include the saved child.
+        (Divergent, Divergent, None, 0),
+        (At, At, None, 0),
+        (Further, Further, None, 3),
+    ] {
+        let a = mock.start(Success, h, true, None).await;
+        let b = mock.start(Success, k, true, None).await;
+        let fresh = tracked::reopen(api, &path, mock.genesis, &a.url, &b.url);
+        let before = std::fs::read(&path).unwrap();
+        let mut body = json!({"refresh":true});
+        if let Some(enabled) = checks {
+            body["checks"] = json!({"checkFinality":enabled});
+        }
+        let page = tracked::page(&fresh, body).await;
+        let update = &page["items"][0]["refresh"];
+        if revision == 0 {
+            assert_eq!(update["error"], DISAGREE, "{h:?} {k:?}");
+            assert!(std::fs::read(&path).unwrap() == before);
+            continue;
+        }
+        assert_eq!(
+            update["status"], "SUCCESS",
+            "{h:?} {k:?} {}",
+            update["error"]
+        );
+        assert_eq!(update["revision"], revision);
+        drop(fresh);
+        let fresh = tracked::reopen(api, &path, mock.genesis, &a.url, &b.url);
+        let before = std::fs::read(&path).unwrap();
+        let (status, result) = post_receipt(&fresh, &resume, Success).await;
+        assert_eq!(status, 200, "{}", result["error"]);
+        let common = k.tag(&block);
+        assert_eq!(
+            result["finality"],
+            json!({
+                "blockNumber":common["number"], "blockHash":common["hash"],
+                "finalizedTagCoversReceipt":true
+            })
+        );
+        for flag in [
+            "checkWitness",
+            "checkBalances",
+            "checkFinality",
+            "checkPending",
+            "recovered",
+        ] {
+            assert_eq!(result["journal"][flag], true, "{flag}");
+        }
+        assert_eq!(result["journal"]["revision"], revision);
+        assert!(std::fs::read(&path).unwrap() == before);
+    }
+    println!("Base strict {}: paired ancestry, canonical rechecks, tracked promotion and restart checked", mock.q["kind"]);
 }
 
 #[derive(Debug, Copy, Clone)]

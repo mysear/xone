@@ -2182,6 +2182,12 @@ Base 双池与 Avalanche 单池、双跳核签请求支持 `persistBinding`。�
 
 [Base 双向四组](integration/artifacts/local/execution-round32.Jk7SUF/signed240.log)均从登记记录批量开启待打包双节点逐池核账，重启后拒绝见证节点在两池间错分一个原子单位，保留原日志，节点恢复一致后成功入账。[Avalanche 单池](integration/artifacts/local/execution-round32.Jk7SUF/single240.log)和[双跳](integration/artifacts/local/execution-round32.Jk7SUF/fresh240.log)分别覆盖余额和账户证明异常、显式关闭或省略选项后仍拒绝错误代币证明和不足的终局证据，单笔复查确认全部开关保留。[统一回归](integration/artifacts/local/execution-round32.Jk7SUF/regress240.log)通过 341 项，失败 0 项，默认忽略 36 项，相关专项另跑。本地受控回放未向外部节点广播，现场验收待补。
 
+### 真实兑换第三十三轮（2026-12-13）
+
+[Base 单笔与批量回执](dex-router/crates/quote-api/src/evm_receipt/base_split/finality.rs)可用 `checkFinality` 要求双节点余额核对及连续区块头验证。两端从回执到各自的 `finalized` 标签逐块核对父哈希和两秒间隔，复查标签进展、重叠区间及规范头。[版本 14 日志](dex-router/crates/quote-api/src/execution_receipts/base.rs)保存首次读取时两端较低的公共头，后续核对旧锚并允许推进。每端距回执最多 64 个高度，累计额外证据上限 16 MiB，超限保留旧记录并返回错误。
+
+[Base 四组双向回放](integration/artifacts/local/execution-round33.Rt9Ndy/finalsigned241.log)验证回滚、批量启用、重启与锚点推进，拒绝相同断链、时间错位、规范头分歧、绕过旧锚的连续分叉、标签回退及跨度超限。[Avalanche 单池](integration/artifacts/local/execution-round33.Rt9Ndy/single241.log)和[双跳](integration/artifacts/local/execution-round33.Rt9Ndy/fresh241.log)通过。[统一回归](integration/artifacts/local/execution-round33.Rt9Ndy/regress241.log)通过 342 项，失败 0 项，默认忽略 36 项。补充边界用例后[报价服务单测复验](integration/artifacts/local/execution-round33.Rt9Ndy/finallib241.log)通过 210 项，忽略 8 项，包含累计预算恰满及再多一个字节。受控节点回放仅验证标签覆盖与链路一致性，未独立验证 L1 最终性，未对外广播。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

@@ -178,13 +178,13 @@ Avalanche C-Chain 的 WAVAX/USDC v2.1 池 `0xd446eb1660f766d533beceef890df7a69d2
 
 加入 `"refresh":true` 可逐笔复查并保存观测。服务会核对待打包状态，并保留该笔交易此前启用的检查。查看每项的 `refresh.status` 或 `refresh.error` 判断本次结果。失败项可通过对应链的回执接口单独重试。每笔复查消耗一次仿真请求额度。遇到配额或总时限不足时，`stopped` 给出原因，使用 `nextAfter` 继续处理剩余交易。查询和复查均不提交交易。
 
-复查时可用 `checks` 为当前页的每笔交易增加核账要求。翻页时请重复传入相同的 `checks`。成功写入日志后，省略检查项或传入 `false` 都不会关闭该笔交易已保存的检查。失败项不会保存本次新增的要求，重试时请再次指定。两条链均支持 `checkBalances` 和 `checkWitness`。以下两个请求分别展示各链的额外选项。
+复查时可用 `checks` 为当前页的每笔交易增加核账要求。翻页时请重复传入相同的 `checks`。成功写入日志后，省略检查项或传入 `false` 都不会关闭该笔交易已保存的检查。失败项不会保存本次新增的要求，重试时请再次指定。两条链均支持 `checkBalances`、`checkWitness` 和 `checkFinality`。以下两个请求分别展示各链的额外选项。
 
 ```json
 {"chainKey":"evm:8453","refresh":true,"checks":{"checkPoolBalances":true,"checkWitness":true}}
 ```
 
-Base 的 `checkPoolBalances` 自动开启余额核对。成交或回滚时检查两池、执行器和授权额度。
+Base 的 `checkPoolBalances` 自动开启余额核对。成交或回滚时检查两池、执行器和授权额度。 如需核对从回执到两端终局标签的连续区块头，可同时指定 `checkFinality`。仅在两端标签均已覆盖交易且处于下述验证范围内时使用。
 
 ```json
 {"chainKey":"evm:43114","refresh":true,"checks":{"checkFinality":true,"checkTokenProof":true}}
@@ -287,7 +287,11 @@ Base 的 `aerodrome-slipstream-context` 池可与表中的 Base 池组合。动�
 
 双节点查询会自动核对余额。服务取两端报告的较低 `finalized` 高度，比对该高度的区块哈希，并分别完成目标交易核账。两端结果一致时，`witnessCheckpoint` 给出公共检查点，`witness.finalizedTagCoversReceipt` 表示两个标签是否均已覆盖目标交易。未观测交易时该标记为 `false`。顶层 `finalized` 和 `verified` 仍为 `false`。任一节点不可用或结果冲突时，双节点请求失败，不会退回单节点结果。
 
-服务检查两个标签与目标区块之间的同高哈希及相邻父哈希。非相邻区块之间不逐块追溯，标签覆盖不能证明完整祖先链或 L1 最终性。启用持久化后，恢复同一记录会继续使用双节点。检查点推进且覆盖结论未变时，无需追加日志。已记录覆盖后，如交易消失、换块或标签退回到交易高度以下，服务返回冲突并保留旧记录。
+只开启 `checkWitness` 时，服务检查两个标签与目标区块之间的同高哈希及相邻父哈希。非相邻区块之间不逐块追溯，标签覆盖不能证明完整祖先链或 L1 最终性。启用持久化后，恢复同一记录会继续使用双节点。检查点推进且覆盖结论未变时，无需追加日志。已记录覆盖后，如交易消失、换块或标签退回到交易高度以下，服务返回冲突并保留旧记录。
+
+指定 `"checkFinality":true` 会自动开启双节点和余额核对。服务逐块验证回执到两端 `finalized` 标签的 Jovian 区块头与父哈希，核对重叠区间并复查规范链。两端都须覆盖该交易。结果中 `finality.blockNumber` 和 `finality.blockHash` 标识较低的公共头，`finality.finalizedTagCoversReceipt` 为真。该检查基于两端报告的区块头，未独立验证以太坊 L1 最终性，顶层 `finalized` 和 `verified` 仍为假。
+
+每端标签最多领先回执 64 个区块，额外证据预算为每端 16 MiB。超限返回 `EVM_NODE_RECEIPT_BODY_LIMIT`。无回执、标签落后或父链冲突时核验失败。持久化后，版本 14 的 Base 记录保留公共头，复查时继续执行严格检查并核对旧锚点。公共头推进会更新日志。若后续标签超出窗口，复查也会失败并保留上次成功记录。
 
 BSC 上的 LM 池也可与普通 Pancake V3 组成同工厂多跳或拆单。组合报价校验池的部署、快照时间和 MasterChef 公共参数，按池维护奖励与迁移状态。仅使用 V3 的 LM 组合在 `quality.pathPolicy` 中标为 `SIMPLE_PATH_SINGLE_FACTORY_EXTERNAL_CALLBACK_FUNDING` 或 `ORDERED_SINGLE_FACTORY_EXTERNAL_CALLBACK_FUNDING`。独立 LM 单池报价沿用原有策略。
 
