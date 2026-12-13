@@ -193,7 +193,13 @@ Base 的 `aerodrome-slipstream-context` 池可与表中的 Base 池组合。动�
 
 外部钱包提交交易后，管理员可向 `POST /v1/transactions/base-split/receipt` 发送交易哈希 `transactionHash` 和构建响应中保存的完整 `binding` 对象。查询无需原报价缓存。请从可信记录取回原始绑定，调用者提供的摘要只能检查内容一致性，无法证明报价来源。
 
-节点尚未返回回执时，`status` 为 `NOT_OBSERVED`，交易仍可能在等待打包。查到回执后，服务核对区块头、交易根、回执根、签名和执行器调用，按实际 Gas 用量与区块首笔 L1 属性交易复算费用。`SUCCESS` 返回双池逐腿转账、总收付和未用输入额度，未用额度留在付款人账户。`REVERTED` 仍计交易费用。核验不一致或查询时发生区块替换会报错。该接口只读，结果来自单个节点，不能确认最终性或替代独立余额核对。
+节点尚未返回回执时，`status` 为 `NOT_OBSERVED`，交易仍可能在等待打包。查到回执后，服务核对区块头、交易根、回执根、签名和执行器调用，按实际 Gas 用量与区块首笔 L1 属性交易复算费用。`SUCCESS` 返回双池逐腿转账、总收付和未用输入额度，未用额度留在付款人账户。`REVERTED` 仍计交易费用。核验不一致或查询时发生区块替换会报错。接口不会提交交易。结果来自单个节点，不能确认最终性。
+
+在查询中加入 `"checkBalances":true`，服务会用 `debug_traceCall` 按交易索引读取交易前和下一笔交易前的状态。若目标是块内最后一笔，则按区块哈希查询块尾状态。`settlement.balances` 给出付款人原生币余额、输入代币余额、收款人输出代币余额及付款人 nonce 的前后值。回滚时两种代币余额应不变，原生币仍扣费。此检查要求节点保留相应状态并支持按交易索引追踪。
+
+配置 `api.transaction_receipt_journal` 后，首次查询可同时传入 `"persist":true` 保存原始绑定与核账结果。服务重启后，向相同接口发送 `{"transactionHash":"0x…","bindingHash":"…","persist":true}` 即可恢复绑定并重新查询节点。请保存首次响应中的两个哈希。已启用的余额核对在恢复时继续执行。原始签名交易不会写入 Base 记录。日志与 Solana 共用 16 MiB 容量和文件锁，启用 Base 记录前请确认所有读取此文件的服务版本支持该格式。
+
+`settlement.balances.nativeAccounts` 按地址列出付款人、区块受益人、基础费金库、L1 数据费金库及运营费金库的原生币余额。若付款人也收到费用，`payerCost` 会列出返还给付款人的费用及净扣款。`journal.revision` 跟踪记录变化，重复的相同观测不会追加记录。`journal.reorganizations` 统计已观测回执消失或直接换块的次数。节点暂时没有索引到交易也可能导致计数增加，不能据此确认链重组。旧服务无法读取含 Base 记录的混合日志。
 
 BSC 上的 LM 池也可与普通 Pancake V3 组成同工厂多跳或拆单。组合报价校验池的部署、快照时间和 MasterChef 公共参数，按池维护奖励与迁移状态。仅使用 V3 的 LM 组合在 `quality.pathPolicy` 中标为 `SIMPLE_PATH_SINGLE_FACTORY_EXTERNAL_CALLBACK_FUNDING` 或 `ORDERED_SINGLE_FACTORY_EXTERNAL_CALLBACK_FUNDING`。独立 LM 单池报价沿用原有策略。
 

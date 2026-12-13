@@ -37,6 +37,26 @@ enum Case {
     WrongHeaderDa,
     WrongReceiptDa,
     WrongDaScalar,
+    MissingRecord,
+    NoJournal,
+    Ambiguous,
+    WrongNative,
+    WrongSell,
+    WrongBuy,
+    WrongNonce,
+    Interior,
+    WrongGenesis,
+    PayerIsMiner,
+    MissingMinerCredit,
+    WrongVault,
+    WrongMiner,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Journal {
+    Off,
+    Start,
+    Resume,
 }
 
 fn bytes(v: &Value) -> Vec<u8> {
@@ -181,7 +201,13 @@ fn commit_header(block: &mut Value) {
     block["hash"] = json!(format!("{:#x}", keccak256(list(fields))));
 }
 
-fn mined(q: &Value, build: &Value, wire: &[u8], case: Case) -> (Value, Value, Vec<u8>, u64) {
+fn mined(
+    q: &Value,
+    build: &Value,
+    wire: &[u8],
+    case: Case,
+    tail: Option<&[u8]>,
+) -> (Value, Value, Vec<u8>, u64) {
     let snapshot = &q["snapshotRef"]["block"];
     let height = format!("0x{:x}", snapshot["number_or_slot"].as_u64().unwrap() + 1);
     let tx_hash = format!("{:#x}", keccak256(wire));
@@ -210,19 +236,49 @@ fn mined(q: &Value, build: &Value, wire: &[u8], case: Case) -> (Value, Value, Ve
          "from":build["transaction"]["from"],"to":build["transaction"]["to"],"contractAddress":null,
          "logs":transfers(q,case)}
     ]);
-    let receipt_root = root(&[
-        receipt_wire(&mut receipts[0]),
-        receipt_wire(&mut receipts[1]),
-    ]);
+    let mut total_da = da;
+    let mut wires = vec![raw.clone(), wire.to_vec()];
+    if let Some(next) = tail {
+        // A second swap from this payer reverts after the target. Its fees and
+        // nonce change must not be included in the target transaction's delta.
+        let mut other = receipts[1].clone();
+        let next_cost = data_cost(&params, DataFeeRule::Fjord, next, next.len()).unwrap();
+        let next_da = next_cost.estimated_da_bytes_scaled.unwrap() / 1_000_000 * u64::from(scalar);
+        total_da += next_da;
+        other["transactionHash"] = json!(format!("{:#x}", keccak256(next)));
+        other["transactionIndex"] = json!("0x2");
+        other["status"] = json!("0x0");
+        other["logs"] = json!([]);
+        other["cumulativeGasUsed"] = json!(format!("0x{:x}", 650_000));
+        other["l1Fee"] = json!(format!("0x{:x}", next_cost.l1_data_fee_native.0));
+        other["l1GasUsed"] = json!(format!("0x{:x}", next_cost.l1_gas_used));
+        other["blobGasUsed"] = json!(format!("0x{next_da:x}"));
+        receipts.as_array_mut().unwrap().push(other);
+        wires.push(next.to_vec());
+    }
+    let receipt_root = root(
+        &receipts
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .map(receipt_wire)
+            .collect::<Vec<_>>(),
+    );
+    let hashes: Vec<_> = receipts
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| &r["transactionHash"])
+        .collect();
     let zero = format!("0x{}", "00".repeat(32));
     let mut block = json!({
         "number":height,"parentHash":snapshot["hash"],"timestamp":format!("0x{:x}",snapshot["timestamp_ms"].as_u64().unwrap()/1000+2),
-        "transactions":[deposit["hash"],tx_hash],"transactionsRoot":root(&[raw.clone(),wire.to_vec()]),
+        "transactions":hashes,"transactionsRoot":root(&wires),
         "receiptsRoot":receipt_root,"stateRoot":format!("0x{}","ab".repeat(32)),
-        "logsBloom":receipts[1]["logsBloom"],"gasLimit":"0x1c9c380","gasUsed":"0x55730","baseFeePerGas":"0x3",
+        "logsBloom":receipts[1]["logsBloom"],"gasLimit":"0x1c9c380","gasUsed":receipts[wires.len()-1]["cumulativeGasUsed"],"baseFeePerGas":"0x3",
         "miner":address(4),"difficulty":"0x0","mixHash":zero,"nonce":"0x0000000000000000",
         "sha3Uncles":format!("{:#x}",keccak256([0xc0u8])),"uncles":[],"withdrawals":[],"withdrawalsRoot":zero,
-        "extraData":"0x0100000032000000060000000000000001","blobGasUsed":format!("0x{da:x}"),"excessBlobGas":"0x0",
+        "extraData":"0x0100000032000000060000000000000001","blobGasUsed":format!("0x{total_da:x}"),"excessBlobGas":"0x0",
         "parentBeaconBlockRoot":zero,"requestsHash":"0xe3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     });
     match case {
@@ -233,6 +289,9 @@ fn mined(q: &Value, build: &Value, wire: &[u8], case: Case) -> (Value, Value, Ve
         Case::WrongReceiptDa => receipts[1]["blobGasUsed"] = json!("0x0"),
         Case::WrongDaScalar => receipts[1]["daFootprintGasScalar"] = json!("0x2"),
         _ => {}
+    }
+    if matches!(case, Case::PayerIsMiner | Case::MissingMinerCredit) {
+        block["miner"] = build["transaction"]["from"].clone();
     }
     commit_header(&mut block);
     for receipt in receipts.as_array_mut().unwrap() {
@@ -250,6 +309,107 @@ fn mined(q: &Value, build: &Value, wire: &[u8], case: Case) -> (Value, Value, Ve
     (block, receipts, raw, l1)
 }
 
+fn balances(q: &Value, l1: u64, case: Case) -> Value {
+    let delta = |name: &str| -> u128 {
+        if case == Case::Reverted {
+            0
+        } else {
+            q[name].as_str().unwrap().parse().unwrap()
+        }
+    };
+    let native = 1_000_000_000u64;
+    // The transaction tips the beneficiary (7 - 3) wei per gas.
+    let credit = if case == Case::PayerIsMiner {
+        4 * 300_000
+    } else {
+        0
+    };
+    let sell = 3_000_000_000_000_000_000u128;
+    let buy = 41u128;
+    let native_after = native + credit - l1 - 32_100_017 - u64::from(case == Case::WrongNative);
+    let account =
+        |before: u64, after: u64| json!({"before":before.to_string(),"after":after.to_string()});
+    let mut accounts = json!({
+        "0x4200000000000000000000000000000000000019":account(11,11+3*300_000),
+        "0x420000000000000000000000000000000000001a":account(12,12+l1+u64::from(case==Case::WrongVault)),
+        "0x420000000000000000000000000000000000001b":account(13,13+30_000_017)
+    });
+    accounts[q["executionBinding"]["caller"].as_str().unwrap()] = account(native, native_after);
+    if !matches!(case, Case::PayerIsMiner | Case::MissingMinerCredit) {
+        accounts[address(4)] = account(14, 14 + 4 * 300_000 + u64::from(case == Case::WrongMiner));
+    }
+    json!({
+        "nativeAccounts":accounts,
+        "payerCost":{"gross_charge":(l1+32_100_017).to_string(),
+            "fee_credits_returned_to_payer":credit.to_string(),
+            "net_native_debit":(native-native_after).to_string()},
+        "payerNativeBefore":native.to_string(),
+        "payerNativeAfter":native_after.to_string(),
+        "callerSellBefore":sell.to_string(),
+        "callerSellAfter":(sell-delta("consumedIn")-u128::from(case==Case::WrongSell)).to_string(),
+        "recipientBuyBefore":buy.to_string(),
+        "recipientBuyAfter":(buy+delta("grossBuyAmount")+u128::from(case==Case::WrongBuy)).to_string(),
+        "nonceBefore":9,"nonceAfter":if case==Case::WrongNonce {9} else {10}
+    })
+}
+
+fn balance_rpc(method: &str, params: &Value, block: &Value, ctx: &Value, amounts: &Value) -> Value {
+    assert_eq!(
+        params[1],
+        json!({"blockHash":block["hash"],"requireCanonical":true})
+    );
+    let traced = method == "debug_traceCall";
+    let interior = block["transactions"].as_array().unwrap().len() == 3;
+    let before = traced && params[2]["txIndex"] == "0x1";
+    if !before {
+        assert_eq!(traced, interior);
+        if traced {
+            assert_eq!(params[2]["txIndex"], "0x2");
+        }
+    }
+    let amount = |name: &str| -> u128 {
+        let k = format!("{name}{}", if before { "Before" } else { "After" });
+        amounts[k].as_str().unwrap().parse().unwrap()
+    };
+    let caller = ctx["caller"].as_str().unwrap();
+    let native_balance = |owner: &str| {
+        let recorded = &amounts["nativeAccounts"][owner][if before { "before" } else { "after" }];
+        format!("0x{:x}", recorded.as_str().unwrap().parse::<u64>().unwrap())
+    };
+    if traced && params[2]["tracer"] == "prestateTracer" {
+        let owner = params[0]["to"].as_str().unwrap();
+        let nonce = if owner == caller {
+            amounts[if before { "nonceBefore" } else { "nonceAfter" }].clone()
+        } else {
+            json!(1)
+        };
+        return json!({(owner):{"balance":native_balance(owner),"nonce":nonce}});
+    }
+    if method == "eth_getBalance" {
+        return json!(native_balance(params[0].as_str().unwrap()));
+    }
+    if method == "eth_getTransactionCount" {
+        assert_eq!(params[0], caller);
+        return json!(format!("0x{:x}", amounts["nonceAfter"].as_u64().unwrap()));
+    }
+    let call = &params[0];
+    let (owner, value) = if call["to"] == ctx["sellToken"] {
+        (caller, amount("callerSell"))
+    } else {
+        assert_eq!(call["to"], ctx["buyToken"]);
+        (ctx["recipient"].as_str().unwrap(), amount("recipientBuy"))
+    };
+    assert_eq!(call["from"], caller);
+    assert_eq!(call["data"], format!("0x70a08231{:0>64}", &owner[2..]));
+    let output = format!("0x{value:064x}");
+    if traced {
+        assert_eq!(params[2]["tracer"], "callTracer");
+        json!({"output":output})
+    } else {
+        json!(output)
+    }
+}
+
 pub(super) async fn verify(
     api: &Api,
     q: &Value,
@@ -259,7 +419,9 @@ pub(super) async fn verify(
 ) {
     use Case::*;
     let original = sign_base_fixture(key, build, 9, 600_000);
-    for case in [
+    let directory = tempfile::tempdir().unwrap();
+    let journal = directory.path().join("base.ndjson");
+    let one_shot = [
         Success,
         Reverted,
         Absent,
@@ -276,12 +438,40 @@ pub(super) async fn verify(
         WrongHeaderDa,
         WrongReceiptDa,
         WrongDaScalar,
-    ] {
+    ]
+    .into_iter()
+    .map(|case| (case, Journal::Off, 0, 0));
+    use Journal::{Resume, Start};
+    // Every step reopens the same file with an empty API. Equal observations
+    // are idempotent, failures must not append, and old success must not mask a reorg.
+    let recovery = [
+        (NoJournal, Start, 0, 0),
+        (MissingRecord, Resume, 0, 0),
+        (Ambiguous, Start, 0, 0),
+        (Success, Start, 1, 0),
+        (Success, Resume, 1, 0),
+        (WrongNative, Resume, 1, 0),
+        (WrongMiner, Resume, 1, 0),
+        (WrongVault, Resume, 1, 0),
+        (WrongSell, Resume, 1, 0),
+        (WrongBuy, Resume, 1, 0),
+        (WrongNonce, Resume, 1, 0),
+        (WrongGenesis, Resume, 1, 0),
+        (Reorg, Resume, 1, 0),
+        (Absent, Resume, 2, 1),
+        (Success, Resume, 3, 1),
+        (Reverted, Resume, 4, 2),
+        (Interior, Resume, 5, 3),
+        (MissingMinerCredit, Resume, 5, 3),
+        (PayerIsMiner, Resume, 6, 4),
+    ];
+    for (case, mode, revision, reorganizations) in one_shot.chain(recovery) {
         let mut wire = original.clone();
         if case == WrongSignature {
             *wire.last_mut().unwrap() ^= 1;
         }
-        let (block, receipts, raw, l1) = mined(q, build, &wire, case);
+        let tail = (case == Interior).then(|| sign_base_fixture(key, build, 10, 600_000));
+        let (block, receipts, raw, l1) = mined(q, build, &wire, case, tail.as_deref());
         let mut body =
             json!({"transactionHash":block["transactions"][1],"binding":build["binding"]});
         if case == WrongBinding {
@@ -289,11 +479,32 @@ pub(super) async fn verify(
         }
 
         // No baseline installed and no cached quote or prepared transaction.
-        let mut fresh = Api::new((*api.config).clone()).unwrap();
+        let mut config = (*api.config).clone();
+        if mode != Journal::Off {
+            if case != NoJournal {
+                config.config.api.transaction_receipt_journal =
+                    journal.to_str().unwrap().to_owned();
+            }
+            body["persist"] = json!(true);
+            if mode == Resume || case == Ambiguous {
+                body["bindingHash"] = build["bindingHash"].clone();
+            }
+            if mode == Resume {
+                body.as_object_mut().unwrap().remove("binding");
+            }
+            // Omitted on retry to ensure persisted checks cannot be weakened.
+            if mode == Start || case == Interior {
+                body["checkBalances"] = json!(true);
+            }
+        }
+        let mut fresh = Api::new(config).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let chain = &mut Arc::make_mut(&mut fresh.config).config.chains[0];
         chain.rpc_urls = vec![format!("http://{}", listener.local_addr().unwrap())];
-        let genesis = format!("0x{}", "ab".repeat(32));
+        let genesis = format!(
+            "0x{}",
+            if case == WrongGenesis { "cd" } else { "ab" }.repeat(32)
+        );
         chain.genesis_hash = genesis.clone();
         let target = build["transaction"]["to"].clone();
         let code = if case == WrongCode {
@@ -306,6 +517,9 @@ pub(super) async fn verify(
         let raw_deposit = format!("0x{}", hex::encode(raw));
         let reads = Arc::new(AtomicUsize::new(0));
         let expected_block = block["hash"].clone();
+        let amounts = balances(q, l1, case);
+        let expected_balances = amounts.clone();
+        let ctx = q["executionBinding"].clone();
         let stub = Router::new().route(
             "/",
             post(move |Json(request): Json<Value>| async move {
@@ -339,6 +553,11 @@ pub(super) async fn verify(
                     "eth_getRawTransactionByHash" if params[0] == block["transactions"][0] => {
                         json!(raw_deposit)
                     }
+                    "eth_getRawTransactionByHash"
+                        if case == Interior && params[0] == block["transactions"][2] =>
+                    {
+                        json!(format!("0x{}", hex::encode(tail.unwrap())))
+                    }
                     "eth_getRawTransactionByHash" => {
                         assert_eq!(params, &json!([block["transactions"][1]]));
                         json!(raw_tx)
@@ -349,6 +568,13 @@ pub(super) async fn verify(
                             &json!([target,{"blockHash":block["hash"],"requireCanonical":true}])
                         );
                         code
+                    }
+                    method @ ("eth_getBalance"
+                    | "eth_call"
+                    | "eth_getTransactionCount"
+                    | "debug_traceCall") => {
+                        assert!(mode != Journal::Off);
+                        balance_rpc(method, params, &block, &ctx, &amounts)
                     }
                     other => panic!("unexpected RPC {other}"),
                 };
@@ -379,13 +605,22 @@ pub(super) async fn verify(
                 .unwrap();
         assert!(!value.to_string().contains(&sensitive[2..]));
         let (expected, error) = match case {
+            MissingRecord => (404, "RECEIPT_NOT_FOUND"),
+            WrongGenesis => (422, "EVM_RPC_WRONG_GENESIS"),
+            NoJournal => (422, "RECEIPT_JOURNAL_UNAVAILABLE"),
+            Ambiguous => (400, "INVALID_RECEIPT_REQUEST"),
             Observer => (403, "TENANT_POLICY_DENIED"),
             WrongBinding => (422, "BASE_V3_SPLIT_BINDING_MISMATCH"),
             Reorg => (409, "SNAPSHOT_REORGED"),
-            Success | Reverted | Absent => (200, ""),
+            Success | Reverted | Absent | Interior | PayerIsMiner => (200, ""),
             _ => (422, "EVM_NODE_RECEIPT_MISMATCH"),
         };
         assert_eq!(status, expected, "{case:?}: {}", value["error"]);
+        if mode != Journal::Off && case != NoJournal {
+            let saved = std::fs::read_to_string(&journal).unwrap();
+            assert!(!saved.contains(&sensitive[2..]));
+            assert_eq!(saved.lines().count(), revision, "{case:?}");
+        }
         if expected != 200 {
             assert_eq!(value["error"], error, "{case:?}");
             assert!(value["settlement"].is_null());
@@ -405,6 +640,20 @@ pub(super) async fn verify(
             assert_eq!(value[k], false, "{k}");
         }
         let settlement = &value["settlement"];
+        if mode != Journal::Off {
+            let metadata = &value["journal"];
+            assert_eq!(metadata["revision"], revision);
+            assert_eq!(metadata["reorganizations"], reorganizations);
+            assert_eq!(metadata["recovered"], mode == Resume);
+            assert_eq!(metadata["checkBalances"], true);
+            if case != Absent {
+                for (name, amount) in expected_balances.as_object().unwrap() {
+                    assert_eq!(settlement["balances"][name], *amount, "{case:?} {name}");
+                }
+            }
+        } else {
+            assert!(settlement["balances"].is_null());
+        }
         if case == Absent {
             assert_eq!(value["status"], "NOT_OBSERVED");
             assert!(settlement.is_null() && value["blockHash"].is_null());
@@ -417,7 +666,7 @@ pub(super) async fn verify(
         assert_eq!(fees["l1_data_fee"], l1.to_string());
         assert_eq!(fees["operator_fee"], "30000017");
         assert_eq!(fees["gross_charge"], (l1 + 32_100_017).to_string());
-        if case == Success {
+        if matches!(case, Success | Interior | PayerIsMiner) {
             assert_eq!(value["status"], "SUCCESS");
             assert_eq!(settlement["spent"], q["consumedIn"]);
             assert_eq!(settlement["received"], q["grossBuyAmount"]);
@@ -432,7 +681,7 @@ pub(super) async fn verify(
         }
     }
     println!(
-        "synthetic Base {}: empty-cache success, revert, absent and 13 rejected receipt cases",
-        q["kind"]
+        "synthetic Base {}: empty-cache success, revert, absent and 13 rejected receipt cases; {} journal and balance cases",
+        q["kind"],recovery.len()
     );
 }

@@ -2142,6 +2142,7 @@ fn failure(e: xone_domain::Error) -> HttpError {
         | "PRICE_PUBLICATION_JOURNAL_REPLACED" => StatusCode::SERVICE_UNAVAILABLE,
         "BUDGET_EXHAUSTED" | "TRAVERSAL_BUDGET_EXHAUSTED" => StatusCode::GATEWAY_TIMEOUT,
         "SNAPSHOT_REORGED"
+        | "RECEIPT_JOURNAL_CONFLICT"
         | "POOL_ID_AMBIGUOUS"
         | "QUOTE_EXPIRED"
         | "QUOTE_STATE_CHANGED"

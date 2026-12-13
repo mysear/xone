@@ -1,4 +1,5 @@
-//! Read-only, single-node observation of an externally broadcast Base split.
+//! Single-node observation of an externally broadcast Base split. Only the
+//! local receipt journal can be written, and only when explicitly requested.
 use super::{
     base_settlement, committed_receipt, err, hash, json, quantity_u64, receipt_bytes, receipt_hex,
     rpc, transactions, verify_execution_header, Api, Result, Value,
@@ -24,8 +25,20 @@ const MISMATCH: &str = "EVM_NODE_RECEIPT_MISMATCH";
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ReceiptRequest {
     transaction_hash: String,
-    #[serde(deserialize_with = "binding_value")]
+    #[serde(default, deserialize_with = "binding_value")]
     binding: Value,
+    #[serde(default, deserialize_with = "binding_digest")]
+    binding_hash: Option<String>,
+    #[serde(default)]
+    check_balances: bool,
+    #[serde(default)]
+    persist: bool,
+}
+
+fn binding_digest<'de, D: de::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
 }
 
 // build.binding contains only objects, strings and booleans. Reject duplicate
@@ -82,7 +95,12 @@ pub(crate) async fn receipt(
     let Some(raw) = request.transaction_hash.strip_prefix("0x") else {
         return Err(failure(err(INVALID)));
     };
-    if !digest(raw) {
+    if !digest(raw)
+        || match &request.binding_hash {
+            Some(id) => !request.persist || !request.binding.is_null() || !digest(id),
+            None => request.binding.is_null(),
+        }
+    {
         return Err(failure(err(INVALID)));
     }
     let _permit = api
@@ -90,11 +108,17 @@ pub(crate) async fn receipt(
         .clone()
         .try_acquire_owned()
         .map_err(|_| failure(err("RATE_LIMITED")))?;
-    tokio::time::timeout_at(deadline.into(), observe(&api, request))
+    tokio::time::timeout_at(deadline.into(), observe(&api, request, deadline))
         .await
         .map_err(|_| simulation_failure(Failure::new("SIMULATION_TIMEOUT", "base_receipt")))?
         .map(Json)
-        .map_err(failure)
+        .map_err(|error| {
+            if error.0 == "SIMULATION_TIMEOUT" {
+                simulation_failure(Failure::new("SIMULATION_TIMEOUT", "base_receipt"))
+            } else {
+                failure(error)
+            }
+        })
 }
 
 fn digest(s: &str) -> bool {
@@ -103,7 +127,75 @@ fn digest(s: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-async fn observe(api: &Api, request: ReceiptRequest) -> Result<Value> {
+async fn observe(api: &Api, request: ReceiptRequest, deadline: Instant) -> Result<Value> {
+    let ReceiptRequest {
+        transaction_hash,
+        mut binding,
+        binding_hash,
+        mut check_balances,
+        persist,
+    } = request;
+    if !persist {
+        return query(api, &transaction_hash, &mut binding, check_balances).await;
+    }
+    let journal = api
+        .receipts
+        .as_ref()
+        .ok_or_else(|| err("RECEIPT_JOURNAL_UNAVAILABLE"))?;
+    let id = binding_hash
+        .as_deref()
+        .or_else(|| binding["binding_hash"].as_str())
+        .filter(|value| digest(value))
+        .ok_or_else(|| err("BASE_V3_SPLIT_BINDING_MISMATCH"))?;
+    let genesis = &base_chain(api)?.genesis_hash;
+    let previous = journal
+        .lock()
+        .map_err(|_| err("RECEIPT_LOCK"))?
+        .base_load(&transaction_hash, id)?;
+    let recovered = binding_hash.is_some();
+    let revision = if let Some(record) = previous {
+        if record.observation["genesisHash"] != *genesis {
+            return Err(err("EVM_RPC_WRONG_GENESIS"));
+        }
+        if recovered {
+            binding = record.binding;
+        }
+        check_balances |= record.check_balances;
+        record.revision
+    } else if recovered {
+        return Err(err("RECEIPT_NOT_FOUND"));
+    } else {
+        0
+    };
+    // Never answer from disk. A previously observed transaction can disappear
+    // or be included in a different block, even after a successful execution.
+    let mut result = query(api, &transaction_hash, &mut binding, check_balances).await?;
+    result["genesisHash"] = json!(genesis);
+    let mut journal = journal.lock().map_err(|_| err("RECEIPT_LOCK"))?;
+    if Instant::now() >= deadline {
+        return Err(err("SIMULATION_TIMEOUT"));
+    }
+    let saved = journal.base_record(&binding, &result, check_balances, revision)?;
+    result["journal"] = json!({"revision":saved.revision, "reorganizations":saved.reorganizations,
+        "checkBalances":saved.check_balances, "recovered":recovered});
+    Ok(result)
+}
+
+fn base_chain(api: &Api) -> Result<&xone_config::Chain> {
+    api.config
+        .config
+        .chains
+        .iter()
+        .find(|c| c.key == BASE && c.rpc_urls.len() == 1)
+        .ok_or_else(|| err("PREPARATION_RPC_NOT_CONFIGURED"))
+}
+
+async fn query(
+    api: &Api,
+    transaction_hash: &str,
+    binding: &mut Value,
+    check_balances: bool,
+) -> Result<Value> {
     let config = &api.config.config;
     let executor = config
         .api
@@ -117,17 +209,9 @@ async fn observe(api: &Api, request: ReceiptRequest) -> Result<Value> {
         })
         .ok_or_else(|| err("EXECUTION_ADAPTER_UNSUPPORTED"))?;
     executor.validate()?;
-    let chain = config
-        .chains
-        .iter()
-        .find(|c| c.key == BASE && c.rpc_urls.len() == 1)
-        .ok_or_else(|| err("PREPARATION_RPC_NOT_CONFIGURED"))?;
-    let ReceiptRequest {
-        transaction_hash,
-        mut binding,
-    } = request;
+    let chain = base_chain(api)?;
     let binding_hash = std::mem::replace(&mut binding["binding_hash"], "".into());
-    if binding_hash != hash(&("base-v3-split/1", &binding))?
+    if binding_hash != hash(&("base-v3-split/1", &*binding))?
         || binding["executor"]
             != json!({"target":executor.target,"code_sha256":executor.code_sha256})
         || binding["transaction"]["chain_key"] != BASE
@@ -136,7 +220,7 @@ async fn observe(api: &Api, request: ReceiptRequest) -> Result<Value> {
         return Err(err("BASE_V3_SPLIT_BINDING_MISMATCH"));
     }
     binding["binding_hash"] = binding_hash;
-    base_settlement::validate_binding(&binding)
+    base_settlement::validate_binding(binding)
         .map_err(|_| err("BASE_V3_SPLIT_BINDING_MISMATCH"))?;
     if quantity_u64(&rpc(api, BASE, "eth_chainId", json!([])).await?)? != 8453 {
         return Err(err("EVM_RPC_WRONG_CHAIN"));
@@ -185,7 +269,7 @@ async fn observe(api: &Api, request: ReceiptRequest) -> Result<Value> {
     }
     let receipts = rpc(api, BASE, "eth_getBlockReceipts", json!([block["hash"]])).await?;
     let (index, committed) =
-        committed_receipt(&block, hashes, &receipts, &transaction_hash, "base-jovian")?;
+        committed_receipt(&block, hashes, &receipts, transaction_hash, "base-jovian")?;
     if committed != &receipt
         || index == 0
         || receipts[0]["status"] != "0x1"
@@ -207,8 +291,13 @@ async fn observe(api: &Api, request: ReceiptRequest) -> Result<Value> {
     if bytes.is_empty() || hex::encode(Sha256::digest(&bytes)) != executor.code_sha256 {
         return Err(err(MISMATCH));
     }
-    let settlement =
-        base_settlement::reconcile(&block, committed, &parameters, &wires[index], &binding)?;
+    let mut settlement =
+        base_settlement::reconcile(&block, committed, &parameters, &wires[index], binding)?;
+    if check_balances {
+        settlement
+            .check_balances(api, &block, index, hashes.len())
+            .await?;
+    }
     let latest = rpc(api, BASE, "eth_getBlockByNumber", at).await?;
     if latest["hash"] != block["hash"]
         || latest["number"] != block["number"]
@@ -216,8 +305,8 @@ async fn observe(api: &Api, request: ReceiptRequest) -> Result<Value> {
     {
         return Err(err("SNAPSHOT_REORGED"));
     }
-    result["status"] = settlement["status"].clone();
-    result["settlement"] = settlement;
+    result["status"] = settlement.value["status"].clone();
+    result["settlement"] = settlement.value;
     Ok(result)
 }
 

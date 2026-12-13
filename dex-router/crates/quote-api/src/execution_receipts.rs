@@ -9,6 +9,10 @@ use std::{
 };
 use xone_domain::{err, hash, Result};
 use xone_execution_plan::Context;
+mod base;
+pub(crate) use base::BaseRecord;
+
+const MAX_RECORDS: usize = 4096;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum State {
@@ -70,15 +74,23 @@ impl Receipt {
 }
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Entry {
+struct Entry<T> {
     sequence: u64,
     previous_hash: String,
-    receipt: Receipt,
+    receipt: T,
     entry_hash: String,
+}
+// Untagged so Solana v1 records retain exactly their original hash inputs.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum StoredReceipt {
+    Solana(Box<Receipt>),
+    Base(BaseRecord),
 }
 pub struct Journal {
     file: File,
     records: BTreeMap<String, Receipt>,
+    base_records: BTreeMap<(String, String), BaseRecord>,
     sequence: u64,
     last_hash: String,
     max_pending: usize,
@@ -146,6 +158,7 @@ impl Journal {
         let mut journal = Self {
             file,
             records: BTreeMap::new(),
+            base_records: BTreeMap::new(),
             sequence: 0,
             last_hash: "0".repeat(64),
             max_pending,
@@ -166,7 +179,7 @@ impl Journal {
             if line.len() > 65536 {
                 return Err(err("RECEIPT_JOURNAL_LIMIT"));
             }
-            let entry: Entry =
+            let entry: Entry<StoredReceipt> =
                 serde_json::from_slice(line).map_err(|_| err("RECEIPT_JOURNAL_CORRUPT"))?;
             if entry.sequence != journal.sequence + 1
                 || entry.previous_hash != journal.last_hash
@@ -175,12 +188,18 @@ impl Journal {
             {
                 return Err(err("RECEIPT_JOURNAL_CORRUPT"));
             }
-            journal.validate(&entry.receipt)?;
+            match entry.receipt {
+                StoredReceipt::Solana(r) => {
+                    journal.validate(&r)?;
+                    journal.records.insert(r.signature.clone(), *r);
+                }
+                StoredReceipt::Base(r) => journal.restore_base(r)?,
+            }
+            if journal.records.len() + journal.base_records.len() > MAX_RECORDS {
+                return Err(err("RECEIPT_JOURNAL_LIMIT"));
+            }
             journal.sequence = entry.sequence;
             journal.last_hash = entry.entry_hash;
-            journal
-                .records
-                .insert(entry.receipt.signature.clone(), entry.receipt);
             offset += end + 1;
         }
         journal.bytes = offset as u64;
@@ -231,7 +250,7 @@ impl Journal {
             }
             return Ok((existing.clone(), false));
         }
-        if self.records.len() >= 4096
+        if self.records.len() + self.base_records.len() >= MAX_RECORDS
             || self
                 .records
                 .values()
@@ -245,10 +264,15 @@ impl Journal {
         Ok((receipt, true))
     }
     pub fn update(&mut self, receipt: Receipt) -> Result<()> {
+        self.validate(&receipt)?;
+        self.append(&receipt)?;
+        self.records.insert(receipt.signature.clone(), receipt);
+        Ok(())
+    }
+    fn append(&mut self, receipt: &impl Serialize) -> Result<()> {
         if !self.healthy {
             return Err(err("RECEIPT_JOURNAL_UNAVAILABLE"));
         }
-        self.validate(&receipt)?;
         let sequence = self
             .sequence
             .checked_add(1)
@@ -257,7 +281,7 @@ impl Journal {
         let entry = Entry {
             sequence,
             previous_hash: self.last_hash.clone(),
-            receipt: receipt.clone(),
+            receipt,
             entry_hash: digest.clone(),
         };
         let mut bytes = serde_json::to_vec(&entry).map_err(|_| err("RECEIPT_JOURNAL_CORRUPT"))?;
@@ -274,7 +298,6 @@ impl Journal {
             self.healthy = false;
             return Err(err("RECEIPT_JOURNAL_UNAVAILABLE"));
         }
-        self.records.insert(receipt.signature.clone(), receipt);
         self.sequence = sequence;
         self.last_hash = digest;
         self.bytes += bytes.len() as u64;
@@ -446,6 +469,119 @@ mod tests {
             .unwrap()
             .replace("5000", "5001");
         std::fs::write(&path, raw).unwrap();
+        assert!(Journal::open(&path, 2).is_err());
+    }
+
+    fn base_observation(plan: &str) -> (Value, Value) {
+        let mut binding =
+            json!({"binding_hash":"","plan_hash":plan,"transaction":{"chain_key":"evm:8453"}});
+        binding["binding_hash"] = hash(&("base-v3-split/1", &binding)).unwrap().into();
+        let obs = json!({"chainKey":"evm:8453","genesisHash":format!("0x{}", "aa".repeat(32)),
+            "transactionHash":format!("0x{}", "bb".repeat(32)), "bindingHash":binding["binding_hash"],
+            "authority":"NODE_OBSERVATION","bindingSource":"CALLER_SUPPLIED","quoteVerified":false,
+            "finalized":false,"submitted":false,"broadcast":false,"verified":false,
+            "blockHash":null,"blockNumber":null,"transactionIndex":null,
+            "status":"NOT_OBSERVED","settlement":null});
+        (binding, obs)
+    }
+
+    #[test]
+    fn mixed_journal_tracks_disappearance_replacement_and_sticky_balance_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mixed");
+        let mut j = Journal::open(&path, 1).unwrap();
+        let mut intent = receipt();
+        j.reserve(intent.clone()).unwrap();
+        let (binding, missing) = base_observation("original");
+        let tx = missing["transactionHash"].as_str().unwrap();
+        let id = missing["bindingHash"].as_str().unwrap();
+        j.base_record(&binding, &missing, false, 0).unwrap();
+        let bytes = j.bytes;
+        assert_eq!(
+            j.base_record(&binding, &missing, false, 1)
+                .unwrap()
+                .revision,
+            1
+        );
+        assert_eq!(j.bytes, bytes);
+        let mut mined = missing.clone();
+        mined["status"] = "SUCCESS".into();
+        mined["blockNumber"] = "0x3".into();
+        mined["transactionIndex"] = "0x1".into();
+        mined["blockHash"] = format!("0x{}", "cc".repeat(32)).into();
+        mined["settlement"] = json!({"status":"SUCCESS","spent":"100"});
+        j.base_record(&binding, &mined, false, 1).unwrap();
+        assert!(j.base_record(&binding, &missing, false, 1).is_err());
+        let mut changed = mined.clone();
+        changed["settlement"]["spent"] = "99".into();
+        assert!(j.base_record(&binding, &changed, false, 2).is_err());
+        mined["settlement"]["balances"] = json!({"before":"100","after":"0"});
+        j.base_record(&binding, &mined, true, 2).unwrap();
+        assert!(j.base_record(&binding, &missing, false, 3).is_err());
+        assert_eq!(
+            j.base_record(&binding, &missing, true, 3)
+                .unwrap()
+                .reorganizations,
+            1
+        );
+        intent.state = State::Submitted;
+        j.update(intent.clone()).unwrap();
+        drop(j);
+        let mut j = Journal::open(&path, 1).unwrap();
+        assert_eq!(j.get(&intent.signature).unwrap().state, State::Submitted);
+        let old = j.base_load(tx, id).unwrap().unwrap();
+        assert!(old.check_balances);
+        assert_eq!(old.observation, missing);
+        assert_eq!(old.binding, binding);
+        assert_eq!(old.revision, 4);
+        assert_eq!(
+            j.base_record(&binding, &mined, true, 4)
+                .unwrap()
+                .reorganizations,
+            1
+        );
+        mined["blockHash"] = format!("0x{}", "dd".repeat(32)).into();
+        mined["status"] = "REVERTED".into();
+        mined["settlement"] =
+            json!({"status":"REVERTED","spent":"0","balances":{"before":"100","after":"100"}});
+        j.base_record(&binding, &mined, true, 5).unwrap();
+        let (alt, other) = base_observation("alternate");
+        j.base_record(&alt, &other, false, 0).unwrap();
+        drop(j);
+        let j = Journal::open(&path, 1).unwrap();
+        let latest = j.base_load(tx, id).unwrap().unwrap();
+        assert_eq!(latest.reorganizations, 2);
+        assert_eq!(latest.revision, 6);
+        assert_eq!(latest.observation, mined);
+        assert_eq!(
+            j.base_load(tx, other["bindingHash"].as_str().unwrap())
+                .unwrap()
+                .unwrap()
+                .revision,
+            1
+        );
+    }
+
+    #[test]
+    fn base_journal_rejects_corruption_and_rehashed_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("base");
+        let (binding, missing) = base_observation("original");
+        let mut j = Journal::open(&path, 2).unwrap();
+        let mut invalid = missing.clone();
+        invalid["finalized"] = true.into();
+        assert!(j.base_record(&binding, &invalid, false, 0).is_err());
+        let mut swapped = binding.clone();
+        swapped["plan_hash"] = "other".into();
+        assert!(j.base_record(&swapped, &missing, false, 0).is_err());
+        let first = j.base_record(&binding, &missing, false, 0).unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("signedTransaction"));
+        // Valid outer sequence, hash and predecessor, stale inner revision.
+        j.append(&first).unwrap();
+        drop(j);
+        assert!(Journal::open(&path, 2).is_err());
+        std::fs::write(&path, raw.replace("NOT_OBSERVED", "REVERTED")).unwrap();
         assert!(Journal::open(&path, 2).is_err());
     }
 }

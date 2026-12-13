@@ -1,6 +1,11 @@
 //! Accounting for an observed block. Inclusion is checked by the caller and
 //! does not establish finality, fork activation or token balance proofs.
-use super::{err, json, keccak256, quantity, quantity_u64, receipt_bytes, Amount, Result, Value};
+use super::{
+    balance, err, json, keccak256, quantity, quantity_u64, receipt_bytes, settlement_balances,
+    Amount, Api, BalancePoint, Context, Result, Value, ZERO_ADDRESS,
+};
+use futures_util::future::try_join_all;
+use std::collections::{BTreeMap, BTreeSet};
 use xone_execution_preparation::{
     evm_rpc::base_split_deposit_parameters, op_chain_cost as cost, op_packed_cost as packed,
 };
@@ -146,7 +151,7 @@ fn transfer(log: &Value, token: &str, from: &str, to: &str) -> Result<Amount> {
     positive_delta(&receipt_bytes::<32>(&log["data"])?)
 }
 
-fn settlement(swap: &Swap, receipt: &Value, timestamp: u64) -> Result<Value> {
+fn settlement(swap: &Swap, receipt: &Value, timestamp: u64) -> Result<(Value, Amount, Amount)> {
     let logs = receipt["logs"].as_array().ok_or_else(bad)?;
     let mut spent = Amount::zero();
     let mut received = Amount::zero();
@@ -185,9 +190,10 @@ fn settlement(swap: &Swap, receipt: &Value, timestamp: u64) -> Result<Value> {
         }
         _ => return Err(bad()),
     };
-    Ok(json!({"status":status,"spent":spent,"received":received,
+    let result = json!({"status":status,"spent":spent,"received":received,
         "unspentLimit":Amount(&swap.cap.0 - &spent.0),"recipient":swap.recipient,
-        "sellToken":swap.sell,"buyToken":swap.buy,"legs":legs}))
+        "sellToken":swap.sell,"buyToken":swap.buy,"legs":legs});
+    Ok((result, spent, received))
 }
 
 fn check_fees(
@@ -285,17 +291,117 @@ pub(super) fn verify_da(
     Ok(parameters)
 }
 
+pub(super) struct Settlement {
+    pub(super) value: Value,
+    swap: Swap,
+    spent: Amount,
+    received: Amount,
+    fees: cost::ChainCost,
+    payer: cost::Address,
+    nonce: u64,
+}
+
+impl Settlement {
+    pub(super) async fn check_balances(
+        &mut self,
+        api: &Api,
+        block: &Value,
+        index: usize,
+        count: usize,
+    ) -> Result<()> {
+        let hash = block["hash"].as_str().ok_or_else(bad)?;
+        let next = self.nonce.checked_add(1).ok_or_else(bad)?;
+        let before = BalancePoint::Transaction(hash, index);
+        // The block's final balances are usable only for the last transaction.
+        // Jovian blocks have no withdrawals to apply after execution.
+        let after = if index + 1 == count {
+            BalancePoint::Block(hash, None)
+        } else {
+            BalancePoint::Transaction(hash, index + 1)
+        };
+        let context = Context {
+            chain_key: "evm:8453".into(),
+            caller: self.swap.caller.clone(),
+            recipient: self.swap.recipient.clone(),
+            sell_token: self.swap.sell.into(),
+            buy_token: self.swap.buy.into(),
+            // Balance RPCs consume only the identities, not quote policy.
+            slippage_bps: 0,
+            deadline_ms: 0,
+        };
+        let beneficiary = receipt_bytes::<20>(&block["miner"])?;
+        // Fee roles may share an account. Read the payer once through the
+        // nonce-checked path and every other distinct native balance once.
+        let mut recipients = BTreeSet::from([
+            beneficiary,
+            cost::BASE_FEE_VAULT,
+            cost::L1_FEE_VAULT,
+            cost::OPERATOR_FEE_VAULT,
+        ]);
+        recipients.remove(&self.payer);
+        let context = &context;
+        let recipient_reads = recipients.into_iter().map(|address| async move {
+            let owner = format!("0x{}", hex::encode(address));
+            let (initial, final_balance) = tokio::try_join!(
+                balance(api, context, ZERO_ADDRESS, &owner, before),
+                balance(api, context, ZERO_ADDRESS, &owner, after),
+            )?;
+            Ok::<_, xone_domain::Error>((address, initial, final_balance))
+        });
+        let (
+            (payer_before, sell_before, buy_before),
+            (payer_after, sell_after, buy_after),
+            credits,
+        ) = tokio::try_join!(
+            settlement_balances(api, context, before, self.nonce),
+            settlement_balances(api, context, after, next),
+            try_join_all(recipient_reads),
+        )?;
+        if sell_before.0 != &sell_after.0 + &self.spent.0
+            || buy_after.0 != &buy_before.0 + &self.received.0
+        {
+            return Err(bad());
+        }
+        let mut initial = BTreeMap::from([(self.payer, payer_before.clone())]);
+        let mut final_balances = BTreeMap::from([(self.payer, payer_after.clone())]);
+        for (address, start, end) in credits {
+            initial.insert(address, start);
+            final_balances.insert(address, end);
+        }
+        let payer_cost = self
+            .fees
+            .audit_fee_only_balances(self.payer, beneficiary, &initial, &final_balances)
+            .map_err(|_| bad())?;
+        let mut accounts = serde_json::Map::new();
+        for (address, amount) in initial {
+            accounts.insert(
+                format!("0x{}", hex::encode(address)),
+                json!({"before":amount, "after":final_balances[&address]}),
+            );
+        }
+        self.value["balances"] = json!({
+            "payerCost":payer_cost, "nativeAccounts":accounts, "beneficiary":block["miner"],
+            "payerNativeBefore":payer_before, "payerNativeAfter":payer_after,
+            "callerSellBefore":sell_before, "callerSellAfter":sell_after,
+            "recipientBuyBefore":buy_before, "recipientBuyAfter":buy_after,
+            "nonceBefore":self.nonce, "nonceAfter":next,
+        });
+        Ok(())
+    }
+}
+
 pub(super) fn reconcile(
     block: &Value,
     receipt: &Value,
     parameters: &packed::PackedParameters,
     wire: &[u8],
     binding: &Value,
-) -> Result<Value> {
+) -> Result<Settlement> {
+    let payer = receipt_bytes::<20>(&binding["transaction"]["from"])?;
     let user = authenticate_user(
         8453,
         receipt_bytes::<32>(&receipt["transactionHash"])?.into(),
-        receipt_bytes::<20>(&binding["transaction"]["from"])?.into(),
+        payer.into(),
         wire,
         MAX_BYTES,
     )
@@ -307,7 +413,7 @@ pub(super) fn reconcile(
     let target = format!("{:#x}", env.transact_to.to().ok_or_else(bad)?);
     let swap = decode(&env.data, &target, binding)?;
     let timestamp = quantity_u64(&block["timestamp"])?;
-    let mut result = settlement(&swap, receipt, timestamp)?;
+    let (mut result, spent, received) = settlement(&swap, receipt, timestamp)?;
     let gas_used = quantity_u64(&receipt["gasUsed"])?;
     let tip = env.gas_priority_fee.ok_or_else(bad)?;
     let fees = cost::fee_only_cost(
@@ -327,9 +433,17 @@ pub(super) fn reconcile(
         MAX_BYTES,
     )
     .map_err(|_| bad())?;
-    result["fees"] = serde_json::to_value(fees).map_err(|_| bad())?;
+    result["fees"] = serde_json::to_value(&fees).map_err(|_| bad())?;
     check_fees(receipt, &result["fees"], parameters, wire)?;
     result["gasUsed"] = gas_used.into();
     result["feeModel"] = "JOVIAN".into();
-    Ok(result)
+    Ok(Settlement {
+        value: result,
+        swap,
+        spent,
+        received,
+        fees,
+        payer,
+        nonce: env.nonce.ok_or_else(bad)?,
+    })
 }
