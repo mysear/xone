@@ -2643,6 +2643,12 @@ DirectV2 前端增加[钱包只读复查与仅签名下载](frontend/README.md#�
 - [钱包浏览器验收](integration/artifacts/local/execution-round102.xlO8CY/f102signBrowser.log)覆盖三链正常下载、切换网络、错签、nonce 变化、授权不足和取消。默认和测试钱包模式 Rust 各 6 项通过，[前端测试](integration/artifacts/local/execution-round102.xlO8CY/f102web.log) 177 项通过，准备流程 4 个场景及原路由 28 项通过。另以 ethers 交叉验证 10 份接口样本、84 组随机签名及 336 次异常拒绝。
 - 限本机模拟钱包与受控节点。OP 预留依据未签交易及节点费用读数，实际收费、收录与最终性未验证。本轮未向公网广播。
 
+### 真实兑换第一百零三轮（2026-12-14）
+
+BSC、Base 和 Optimism 的 DirectV2 仅签名流程可另存不含签名字节的核账包。刷新或报价过期后，以另存的 SHA-256 摘要和交易哈希校验原包，再向钱包节点只读查询。成交核对实际支出、未用预算、实收、授权和费用，回滚核对费用和资产状态。BSC Pancake 留池手续费与池外转出额分开说明。OP 系网络费分列执行费、L1 数据费和运营费，未独立重算 L1 价格。
+
+本地 [前端测试](integration/artifacts/local/execution-round103.VQDSlZ/g103web.log) 180 项、[准备流程](integration/artifacts/local/execution-round103.VQDSlZ/g103browser.log) 4 项、[签名与重载核账](integration/artifacts/local/execution-round103.VQDSlZ/g103signBrowser.log) 3 项和 [Router02 回归](integration/artifacts/local/execution-round103.VQDSlZ/g103legacy/report.json) 28 项通过。独立复验三链核账通过。仅使用本地模拟钱包和单节点数据，未广播公链交易，未验证独立见证或最终性。已清理调试构建、参考程序编译缓存、临时连接信息及重复测试输出。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

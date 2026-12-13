@@ -19,7 +19,7 @@ function integer(value,bits=64){
 
 // The caller supplies a previously verified preparation and signed hash.
 // Reconstruct the signed bytes, including the access list and fee caps.
-async function transactionFee(p,hash,tx,r,block){
+export async function checkedType2Fee(p,hash,tx,r,block,verifySignature=preparedSignatureRequest){
   const t=p.transaction;
   const index=integer(r.transactionIndex),height=integer(block.number);
   verify(digest(hash) && digest(block.hash) && height>0n && Array.isArray(block.transactions) &&
@@ -43,7 +43,7 @@ async function transactionFee(p,hash,tx,r,block){
     [tx.r,tx.s].every(x=>typeof x==='string' && /^0x[0-9a-f]{1,64}$/.test(x)));
   const transactionContext={chain_id:t.chainId,nonce:t.nonce,gas_limit:t.gas,
     gas_price:t.maxFeePerGas,max_priority_fee_per_gas:t.maxPriorityFeePerGas};
-  await preparedSignatureRequest(p,hash,v3ReceiptWire({transaction:t,transactionContext},v,tx.r,tx.s));
+  await verifySignature(p,hash,v3ReceiptWire({transaction:t,transactionContext},v,tx.r,tx.s));
   return used*effective;
 }
 
@@ -102,7 +102,7 @@ export async function reviewRouter02Receipt(p,q,hash,tx,r,block){
   const args=exactOut?[q.buyAmount,limit]:[limit,minimum];
   verify(limit===BigInt(exactOut?q.maxSellAmount:q.sellAmount) && minimum>0n &&
     t.data===(exactOut?'0x8803dbee':'0x38ed1739')+[...args,160,b.recipient,deadline,tokens.length,...tokens].map(word).join(''));
-  const feeWei=String(await transactionFee(p,hash,tx,r,block));
+  const feeWei=String(await checkedType2Fee(p,hash,tx,r,block));
   if(r.status==='0x0'){
     verify(Array.isArray(r.logs) && r.logs.length===0);
     return {status:'REVERTED',spent:'0',received:'0',unusedInput:String(limit),feeWei,amounts:[]};

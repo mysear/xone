@@ -1713,8 +1713,17 @@ async function directV2Funding(p,fees,transaction,snapshotHash,meta,sellToken,sp
 }
 
 export async function directV2PreparationMatches(p,q,fields,chain,fees) {
+  return checkDirectV2Preparation(p,q,fields,chain,fees,false);
+}
+
+// A past receipt is judged at its block time. Never use this for signing.
+export async function directV2ArchivedPreparationMatches(p,q,fields,chain,fees) {
+  return checkDirectV2Preparation(p,q,fields,chain,fees,true);
+}
+
+async function checkDirectV2Preparation(p,q,fields,chain,fees,historical) {
   const pool=directV2PreparationPool(q,chain), expires=q?.validity?.expiresAtMs;
-  if (!pool || !p || !fields || !fees || !Number.isSafeInteger(expires) || Date.now()>=expires ||
+  if (!pool || !p || !fields || !fees || !Number.isSafeInteger(expires) || expires<=0 || (!historical && Date.now()>=expires) ||
       !sameJson(chain.snapshotRef,q.snapshotRef) || !await executionBindingMatches(fields,q,chain)) return false;
   const route=q.routes[0], exactOut=q.kind==='EXACT_OUT', spend=q.consumedIn, receive=q.grossBuyAmount;
   const budget=exactOut?q.inputBudget:q.sellAmount, limit=exactOut?q.maxSellAmount:q.sellAmount;
@@ -1750,7 +1759,7 @@ export async function directV2PreparationMatches(p,q,fields,chain,fees) {
     transaction:rpc,unsignedTransaction:wire,fundingObservation:p.fundingObservation,feeContext,maxNetworkFee,opFees,component,
     signed:false,submitted:false,independentExecutionVerified:false,chainFeesComplete:false,productionReady:false};
   const preparationHash=await executionDigest(expected);
-  return Date.now()<expires && sameJson(p,{...expected,preparationHash});
+  return (historical || Date.now()<expires) && sameJson(p,{...expected,preparationHash});
 }
 
 export async function evmPreparationMatches(p,q,fields,chain,fees) {

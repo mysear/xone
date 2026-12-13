@@ -1,6 +1,7 @@
 // All HTTP responses come from the local fixture export. Only the isolated
 // test provider obtains the signature, never a server or real wallet.
 import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
 import {createRequire} from 'node:module';
 import {readFile} from 'node:fs/promises';
 import {join} from 'node:path';
@@ -32,7 +33,7 @@ function providerFor(ready,chain){
   const b=ready.snapshotRef.block;
   const block={number:quantity(b.number_or_slot),hash:b.hash,parentHash:b.parent_hash,
     timestamp:quantity(BigInt(b.timestamp_ms)/1000n),baseFeePerGas:quantity(f.base_fee_per_gas),
-    gasLimit:'0x1c9c380',stateRoot:word(7)};
+    gasLimit:'0x1c9c380',stateRoot:word(7),transactions:[]};
   const calls=new Map([
     ['0x70a08231'+word(tx.from).slice(2),word(f.token_balance)],
     ['0xdd62ed3e'+word(tx.from).slice(2)+word(tx.to).slice(2),word(f.allowance)]
@@ -46,6 +47,10 @@ function providerFor(ready,chain){
   async function respond(method,[arg,pin]){
     state.methods.push(method);
     if(method==='eth_chainId') return tx.chainId;
+    if(method==='eth_getTransactionByHash'||method==='eth_getTransactionReceipt'){
+      assert(arg===state.hash);
+      return null;
+    }
     if(method==='eth_accounts'||method==='eth_requestAccounts') return [tx.from];
     if(method==='eth_getBlockByNumber'){
       if(arg==='0x0') return {number:arg,hash:meta.genesisHash};
@@ -115,7 +120,8 @@ async function exercise(browser,name){
       emit(event,value){listeners.get(event)?.forEach(fn=>fn(value));},
       async request(req){
         const value=await window.walletRPC(req);
-        if(value===null) throw Object.assign(new Error('unknown block'),{code:-32000});
+        if(value===null && req.params.at(-1)?.requireCanonical)
+          throw Object.assign(new Error('unknown block'),{code:-32000});
         return value;
       }
     };
@@ -195,24 +201,52 @@ async function exercise(browser,name){
     await review();
     assert.equal(downloads,0);
     const [file]=await Promise.all([page.waitForEvent('download'),sign('valid')]);
+    let buffer,digest;
     try{
       const raw=await readFile(await file.path(),'utf8');
       const hash=ethers.utils.keccak256(raw);
+      mock.hash=hash;
       const decoded=ethers.utils.parseTransaction(raw);
       assert(decoded.from.toLowerCase()===fields.caller && decoded.hash===hash);
       assert(decoded.data===ready.transaction.data && decoded.to.toLowerCase()===ready.transaction.to);
       assert(file.suggestedFilename()==='xone-direct-v2-'+hash+'.txt');
       assert(!(await page.textContent('body')).includes(raw));
+      await status('签名核验通过');
+      const [archive]=await Promise.all([page.waitForEvent('download'),page.click('#directV2ReviewDownload')]);
+      try{
+        buffer=await readFile(await archive.path());
+        digest=createHash('sha256').update(buffer).digest('hex');
+        assert((await page.textContent('#directV2ReviewDigest')).trim()===digest);
+        assert(!buffer.includes(raw.slice(2)) && !buffer.includes(decoded.r.slice(2)));
+        assert(parseQuoteResponse(buffer.toString()).transactionHash===hash);
+      }finally{await archive.delete();}
     }finally{await file.delete();}
-    await status('签名核验通过');
     assert.equal(mock.signs,4);
     answer=blocked;
     await page.click('#prepareButton');
     await page.locator('#preparation').filter({hasText:'EVM_APPROVAL_REQUIRED'}).waitFor();
     assert(await page.isHidden('#directV2WalletReview'));
-    assert.equal(downloads,1);
+    assert.equal(downloads,2);
+    mock.mode='historical review';
+    await page.reload();
+    await page.click('#directV2Receipt > summary');
+    const calls=mock.methods.length;
+    await page.setInputFiles('#directV2ReceiptFile',{name:'review.json',mimeType:'application/json',buffer});
+    await page.fill('#directV2ReceiptHash',mock.hash);
+    await page.fill('#directV2ExpectedHash','1'.repeat(64));
+    await page.click('#directV2ReceiptCheck');
+    const receipt=page.locator('#directV2ReceiptStatus');
+    await receipt.filter({hasText:'核账未通过'}).waitFor();
+    assert.equal(mock.methods.length,calls);
+    await page.fill('#directV2ExpectedHash',digest);
+    await page.click('#directV2ReceiptCheck');
+    await receipt.filter({hasText:'PENDING'}).waitFor();
+    assert((await receipt.textContent()).includes('未查到该交易'));
+    assert(mock.methods.slice(calls).includes('eth_getTransactionReceipt'));
+    assert(!mock.methods.slice(calls).some(m=>['eth_accounts','eth_requestAccounts','eth_signTransaction'].includes(m)));
+    assert.equal(downloads,2);
     assert(!mock.failed && !unexpected);
-    console.log(name,'verified read-only review, chain change, wrong signer, nonce, approval, cancel, local download and blocker');
+    console.log(name,'verified read-only review, signing, blocker, local export, digest and receipt lookup after reload');
   }catch{
     // Never include a raw provider response, download contents or diagnostics.
     throw new Error(name+' wallet test failed at '+mock.mode+' after '+mock.signs+' signature requests; last method '+mock.methods.at(-1));

@@ -61,6 +61,12 @@
             <button type="button" id="directV2Sign" disabled>钱包仅签名并下载</button>
           </fieldset>
         </div>
+        <div id="directV2Archive" hidden>
+          <button type="button" id="directV2ReviewDownload" class="secondary" disabled>下载 DirectV2 核账包</button>
+          <p class="details">核账包不含签名字节。请另存交易哈希与原核账包摘要（SHA-256），用于稍后核账。</p>
+          <p id="directV2ReviewHash" class="details"></p>
+          <p id="directV2ReviewDigest" class="details" role="status"></p>
+        </div>
         <div id="router02WalletReview" hidden>
           <p class="details">向钱包节点发送付款人、收款人和完整 Router02 交易数据，检查余额、授权与费用并模拟兑换。不连接账户、不签名、不广播。</p>
           <button id="router02WalletCheck" type="button" class="secondary" disabled>用钱包节点只读复核 Router02 交易</button>
@@ -253,6 +259,16 @@
       </div></section>
     </section>
 
+    <details id="directV2Receipt" class="card receipt-panel">
+      <summary>DirectV2 外部交易核账</summary>
+      <p class="details">报价过期后仍可核账。切换钱包到交易网络，选择原核账包并填写另存的摘要和交易哈希。文件仅在本地读取，请勿选择签名文件。只读查询会向钱包节点发送交易哈希、账户与合约地址，不连接账户、不签名、不广播。</p>
+      <label>DirectV2 核账包（JSON）<input id="directV2ReceiptFile" type="file" accept=".json,application/json" /></label>
+      <label>原核账包摘要（SHA-256）<input id="directV2ExpectedHash" autocomplete="off" spellcheck="false" /></label>
+      <label>交易哈希<input id="directV2ReceiptHash" placeholder="0x…" autocomplete="off" spellcheck="false" /></label>
+      <button id="directV2ReceiptCheck" type="button">只读核账</button>
+      <p id="directV2ReceiptStatus" class="details" role="status"></p>
+    </details>
+
     <details id="router02Receipt" class="card receipt-panel">
       <summary>Router02 外部交易核账</summary>
       <p class="details">刷新或报价过期后仍可使用。请切换钱包到交易网络，选择原核账包并填入下载时另存的摘要和交易哈希。文件仅在本地读取，请勿上传签名原文。</p>
@@ -312,6 +328,6 @@
       <div id="poolTable" class="pool-table"></div>
     </section>
   </main>
-  <script src="src/app.js?v=direct-v2-wallet" type="module"></script>
+  <script src="src/app.js?v=direct-v2-receipt" type="module"></script>
 </body>
 </html>

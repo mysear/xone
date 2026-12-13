@@ -1251,7 +1251,7 @@ $('directV2WalletCheck').addEventListener('click',async()=>{
       if(!current()) throw new Error();
     }
     await checkDirectV2(p,q);
-    const {verifyDirectV2Wallet}=await import('./evm-wallet.js?v=direct-v2-wallet');
+    const {verifyDirectV2Wallet}=await import('./evm-wallet.js?v=direct-v2-receipt');
     if(!current()) throw new Error();
     const result=await verifyDirectV2Wallet(provider,p,q,preparedEvmFields(),chain(),evmFees(),current);
     await checkDirectV2(p,q);
@@ -1277,11 +1277,25 @@ $('directV2Consent').addEventListener('change',()=>{
   const review=directV2Review;
   $('directV2Sign').disabled=!review?.passed || !review.current() || !$('directV2Consent').checked;
 });
+let directV2Archive=null;
+$('directV2ReviewDownload').addEventListener('click',()=>{
+  if(!directV2Archive) return;
+  const link=document.createElement('a');
+  link.download='xone-direct-v2-receipt-'+directV2Archive.hash+'.json';
+  const url=URL.createObjectURL(directV2Archive.blob);
+  try{link.href=url;link.click();}
+  finally{setTimeout(()=>URL.revokeObjectURL(url),1000);}
+});
 $('directV2Sign').addEventListener('click',async()=>{
   const review=directV2Review;
   if(!review?.passed || $('directV2SignPanel').hidden || !$('directV2Consent').checked || $('directV2Sign').disabled) return;
   const {provider,p,q,current}=review;
   if(!current()) return review.changed();
+  directV2Archive=null;
+  $('directV2Archive').hidden=true;
+  $('directV2ReviewDownload').disabled=true;
+  $('directV2ReviewDigest').textContent='';
+  $('directV2ReviewHash').textContent='';
   review.passed=false;
   review.signing=true;
   $('directV2WalletCheck').disabled=true;
@@ -1291,9 +1305,14 @@ $('directV2Sign').addEventListener('click',async()=>{
   $('directV2WalletStatus').textContent='正在复核交易并请求钱包仅签名…';
   try{
     await checkDirectV2(p,q);
-    const {signDirectV2Wallet}=await import('./evm-wallet.js?v=direct-v2-wallet');
+    const {signDirectV2Wallet,directV2ReviewPackage}=await import('./evm-wallet.js?v=direct-v2-receipt');
     if(!current()) throw new Error();
     const signed=await signDirectV2Wallet(provider,p,q,preparedEvmFields(),chain(),evmFees(),current);
+    if(!current()) throw new Error();
+    const pack=await directV2ReviewPackage(p,q,preparedEvmFields(),chain(),evmFees(),signed.transactionHash);
+    const blob=new Blob([encodeTransactionTemplate(pack)],{type:'application/json'});
+    if(blob.size>receiptLimit) throw new Error();
+    const digest=await receiptDigest(await blob.arrayBuffer());
     await checkDirectV2(p,q);
     if(!current()) throw new Error();
     const link=document.createElement('a');
@@ -1301,7 +1320,13 @@ $('directV2Sign').addEventListener('click',async()=>{
     const url=URL.createObjectURL(new Blob([signed.signedTransaction],{type:'text/plain'}));
     try{link.href=url;link.click();}
     finally{setTimeout(()=>URL.revokeObjectURL(url),1000);}
-    if(directV2Review===review) clearDirectV2Review(`签名核验通过 · 已请求下载 · 交易哈希 ${signed.transactionHash}。未上传、未广播，请妥善保管签名文件。`);
+    if(directV2Review!==review || !current()) return;
+    clearDirectV2Review(`签名核验通过 · 已请求下载 · 交易哈希 ${signed.transactionHash}。未上传、未广播，请妥善保管签名文件。`);
+    directV2Archive={blob,hash:signed.transactionHash};
+    $('directV2ReviewHash').textContent='交易哈希 '+signed.transactionHash;
+    $('directV2ReviewDigest').textContent=digest;
+    $('directV2ReviewDownload').disabled=false;
+    $('directV2Archive').hidden=false;
   }catch{
     if(directV2Review===review) clearDirectV2Review('钱包复查、仅签名或签名核验未通过。请检查账户和钱包支持情况后重新复查。');
   }
@@ -1781,98 +1806,115 @@ function witnessSummary(result){
     ' · 共同检查点 '+result.checkpoint.number+' · '+result.checkpoint.hash+' · 未独立验证最终性。';
 }
 
-function settlementSummary(r,b){
+function settlementSummary(r,b,direct=false){
   return ' · 区块 '+r.blockNumber+' · '+r.blockHash+' · 块内交易索引 '+r.transactionIndex+'（从 0 开始，共 '+r.transactionCount+' 笔）'+
     ' · 付款人 '+b.caller+' 实付 '+r.spent+'（'+b.sellToken+
     '），未使用额度 '+r.unusedInput+' · 收款人 '+b.recipient+' 实收 '+r.received+'（'+b.buyToken+
-    '），均为最小单位 · 回执 Gas 费 '+r.feeWei+' wei';
+    '），均为最小单位 · '+(direct?'网络费合计':'回执 Gas 费')+' '+r.feeWei+' wei';
 }
 
-let router02ReceiptReview=null;
-const router02Check=$('router02ReceiptCheck'),router02Status=$('router02ReceiptStatus');
-function resetRouter02Receipt(message=''){
-  const review=router02ReceiptReview;
-  router02ReceiptReview=null;
-  $('router02WitnessOptions').hidden=!$('router02WitnessEnabled').checked;
-  if(review){
-    clearTimeout(review.timer);
-    review.controller.abort();
-    for(const event of walletEvents){
-      try{review.provider.removeListener(event,review.changed);}catch{ /* Inactive callbacks ignore subsequent events. */ }
+function bindReceiptReview(prefix){
+  let active=null;
+  const direct=prefix==='directV2';
+  const button=$(prefix+'ReceiptCheck'),status=$(prefix+'ReceiptStatus');
+  function reset(message=''){
+    const review=active;
+    active=null;
+    if(!direct) $('router02WitnessOptions').hidden=!$('router02WitnessEnabled').checked;
+    if(review){
+      clearTimeout(review.timer);
+      review.controller.abort();
+      for(const event of walletEvents){
+        try{review.provider.removeListener(event,review.changed);}catch{ /* Inactive callbacks ignore subsequent events. */ }
+      }
     }
+    button.disabled=false;
+    status.textContent=message;
   }
-  router02Check.disabled=false;
-  router02Status.textContent=message;
-}
-for(const id of ['router02ExpectedHash','router02ReceiptHash','router02ReceiptFile','router02WitnessEnabled',
-  'router02WitnessUrl','router02PreviousNumber','router02PreviousHash']){
-  $(id).addEventListener('input',()=>resetRouter02Receipt());
-}
-router02Check.addEventListener('click',async()=>{
-  resetRouter02Receipt();
-  const file=$('router02ReceiptFile').files[0];
-  const expected=$('router02ExpectedHash').value.trim().toLowerCase();
-  const hash=$('router02ReceiptHash').value.trim().toLowerCase();
-  if(!file || file.size>receiptLimit || !/^[0-9a-f]{64}$/.test(expected) || !/^0x[0-9a-f]{64}$/.test(hash) || !BigInt(hash)){
-    router02Status.textContent='核账未通过。请提供不超过 8 MiB 的核账包、64 位文件摘要和 0x 开头的交易哈希。';
-    return;
+  const inputs=[prefix+'ExpectedHash',prefix+'ReceiptHash',prefix+'ReceiptFile'];
+  if(!direct) inputs.push('router02WitnessEnabled','router02WitnessUrl','router02PreviousNumber','router02PreviousHash');
+  for(const id of inputs){
+    $(id).addEventListener('input',()=>reset());
   }
-  const provider=window.ethereum;
-  if(!window.isSecureContext || !provider?.request || !provider.on || !provider.removeListener){
-    router02Status.textContent='核账未通过。请使用提供钱包节点的安全浏览器连接。';
-    return;
-  }
-  let options;
-  if($('router02WitnessEnabled').checked){
-    try{options=witnessOptions('router02');}
-    catch{
-      router02Status.textContent='核账未通过。请填写无凭据、查询参数和片段的公共 HTTPS RPC 地址。原区块高度和哈希需成对填写。';
+  button.addEventListener('click',async()=>{
+    reset();
+    const file=$(prefix+'ReceiptFile').files[0];
+    const expected=$(prefix+'ExpectedHash').value.trim().toLowerCase();
+    const hash=$(prefix+'ReceiptHash').value.trim().toLowerCase();
+    if(!file || file.size>receiptLimit || !/^[0-9a-f]{64}$/.test(expected) || !/^0x[0-9a-f]{64}$/.test(hash) || !BigInt(hash)){
+      status.textContent='核账未通过。请提供不超过 8 MiB 的核账包、64 位文件摘要和 0x 开头的交易哈希。';
       return;
     }
-  }
-  const review={provider,controller:new AbortController(),changed:()=>{
-    if(router02ReceiptReview===review) resetRouter02Receipt('核账未通过。钱包状态已变化，请重新核账。');
-  }};
-  router02ReceiptReview=review;
-  const current=()=>router02ReceiptReview===review && provider===window.ethereum;
-  review.timer=setTimeout(()=>{
-    if(router02ReceiptReview===review) resetRouter02Receipt('核账未通过。查询超时，请稍后重查，避免重复提交。');
-  },20000);
-  router02Check.disabled=true;
-  router02Status.textContent='正在核对核账包与原文件摘要…';
-  let matched=false;
-  try{
-    for(const event of walletEvents){
-      provider.on(event,review.changed);
-      if(!current()) throw new Error();
+    const provider=window.ethereum;
+    if(!window.isSecureContext || !provider?.request || !provider.on || !provider.removeListener){
+      status.textContent='核账未通过。请使用提供钱包节点的安全浏览器连接。';
+      return;
     }
-    const bytes=await file.arrayBuffer();
-    if(await receiptDigest(bytes)!==expected || !current()) throw new Error();
-    const pack=parseQuoteResponse(new TextDecoder('utf-8',{fatal:true}).decode(bytes));
-    if(pack.transactionHash!==hash) throw new Error();
-    const {reviewRouter02WalletReceipt,reviewRouter02Witness}=await import('./evm-wallet.js?v=router02-witness');
-    if(!current()) throw new Error();
-    matched=true;
-    router02Status.textContent=options?'正在向两个节点核账并检查 finalized 标签…':'正在向钱包节点查询回执与历史状态…';
-    const r=options
-      ?await reviewRouter02Witness(provider,receiptWitness(options.url,review.controller.signal),pack,hash,current,options.previous)
-      :await reviewRouter02WalletReceipt(provider,pack,hash,current);
-    if(!current()) throw new Error();
-    const summary=pack.quote.chainKey+' · '+hash+' · '+r.status;
-    router02Status.textContent=r.status==='PENDING'
-      ?summary+(options?witnessSummary(r):pendingSummary(r,false))
-      :summary+(r.status==='SUCCESS'?' 执行成功':' 交易已回滚')+settlementSummary(r,pack.quote.executionBinding)+
-        (options?witnessSummary(r):' · 尚未确认最终性。');
-  }catch{
-    if(router02ReceiptReview===review) resetRouter02Receipt(!matched?'核账未通过。请核对核账包、原文件摘要和交易哈希。':
-      options?'双节点核账未通过。请确认节点支持跨域和历史查询，且提供一致的区块和交易状态。请稍后重查，避免重复提交。':
-      '核账未通过。请检查交易模板、钱包网络、区块回执和历史余额，稍后重查，避免重复提交。');
-  }finally{
-    clearTimeout(review.timer);
-    review.controller.abort();
-    if(router02ReceiptReview===review) router02Check.disabled=false;
-  }
-});
+    let options;
+    if(!direct && $('router02WitnessEnabled').checked){
+      try{options=witnessOptions('router02');}
+      catch{
+        status.textContent='核账未通过。请填写无凭据、查询参数和片段的公共 HTTPS RPC 地址。原区块高度和哈希需成对填写。';
+        return;
+      }
+    }
+    const review={provider,controller:new AbortController(),changed:()=>{
+      if(active===review) reset('核账未通过。钱包状态已变化，请重新核账。');
+    }};
+    active=review;
+    const current=()=>active===review && provider===window.ethereum;
+    review.timer=setTimeout(()=>{
+      if(active===review) reset('核账未通过。查询超时，请稍后重查，避免重复提交。');
+    },20000);
+    button.disabled=true;
+    status.textContent='正在核对核账包与原文件摘要…';
+    let matched=false;
+    try{
+      for(const event of walletEvents){
+        provider.on(event,review.changed);
+        if(!current()) throw new Error();
+      }
+      const bytes=await file.arrayBuffer();
+      if(await receiptDigest(bytes)!==expected || !current()) throw new Error();
+      const pack=parseQuoteResponse(new TextDecoder('utf-8',{fatal:true}).decode(bytes));
+      if(pack.transactionHash!==hash) throw new Error();
+      const {reviewRouter02WalletReceipt,reviewRouter02Witness,reviewDirectV2WalletReceipt}=await import('./evm-wallet.js?v=direct-v2-receipt');
+      if(!current()) throw new Error();
+      matched=true;
+      status.textContent=options?'正在向两个节点核账并检查 finalized 标签…':'正在向钱包节点查询回执与历史状态…';
+      const inspect=direct?reviewDirectV2WalletReceipt:reviewRouter02WalletReceipt;
+      const r=options
+        ?await reviewRouter02Witness(provider,receiptWitness(options.url,review.controller.signal),pack,hash,current,options.previous)
+        :await inspect(provider,pack,hash,current);
+      if(!current()) throw new Error();
+      const summary=pack.quote.chainKey+' · '+hash+' · '+r.status;
+      status.textContent=r.status==='PENDING'
+        ?summary+(options?witnessSummary(r):pendingSummary(r,false))
+        :summary+(r.status==='SUCCESS'?' 执行成功':' 交易已回滚')+settlementSummary(r,pack.quote.executionBinding,direct)+
+          (direct?' · 剩余授权 '+r.remainingAllowance+' · 池外转出手续费 '+r.poolFee+'（卖币最小单位）'+
+            (pack.quote.chainKey==='evm:56' && r.status==='SUCCESS'?'，BSC Pancake 手续费留在池内，未计入池外转出额。':'')+
+            ' · 执行费 '+r.executionFeeWei+' wei · L1 数据费 '+r.l1FeeWei+' wei · 运营费 '+r.operatorFeeWei+' wei':'')+
+          (options?witnessSummary(r):' · 尚未确认最终性。');
+    }catch{
+      if(active===review) reset(!matched?'核账未通过。请核对核账包、原文件摘要和交易哈希。':
+        options?'双节点核账未通过。请确认节点支持跨域和历史查询，且提供一致的区块和交易状态。请稍后重查，避免重复提交。':
+        '核账未通过。请检查交易模板、钱包网络、区块回执和历史余额，稍后重查，避免重复提交。');
+    }finally{
+      clearTimeout(review.timer);
+      review.controller.abort();
+      if(active===review){
+        if(!current()) review.changed();
+        else button.disabled=false;
+      }
+    }
+  });
+  window.addEventListener('pagehide',()=>reset());
+  return ()=>{
+    if(active && active.provider!==window.ethereum) active.changed();
+  };
+}
+const watchRouter02Receipt=bindReceiptReview('router02');
+const watchDirectV2Receipt=bindReceiptReview('directV2');
 
 let v3ReceiptSeq=0,v3ReceiptAbort;
 const v3Check=$('v3ReceiptCheck'),v3Status=$('v3ReceiptStatus');
@@ -2073,7 +2115,8 @@ state.timer=setInterval(()=>{
   const now=Date.now();
   if(directV2Review && !directV2Review.current()) directV2Review.changed();
   if(router02Review && router02Review.provider!==window.ethereum) router02Review.changed();
-  if(router02ReceiptReview && router02ReceiptReview.provider!==window.ethereum) router02ReceiptReview.changed();
+  watchRouter02Receipt();
+  watchDirectV2Receipt();
   if(router02Signing && !router02Signing.current()) discardRouter02Signature();
   if (!$('retryNotice').hidden) renderCooldown();
   if (now>=nextPoll) {

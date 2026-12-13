@@ -1,0 +1,171 @@
+import {keccak256} from './keccak.js';
+import {checkEvmBlockReceipts} from './evm-wallet.js';
+import {checkedType2Fee} from './router02-receipt.js';
+import {verifyDirectV2Signer} from './direct-v2-signer.js';
+
+const topic=text=>keccak256('0x'+Array.from(text,c=>c.charCodeAt(0).toString(16)).join(''));
+const transfer=topic('Transfer(address,address,uint256)');
+const approval=topic('Approval(address,address,uint256)');
+const fees=topic('Fees(address,uint256,uint256)');
+const word=n=>BigInt(n).toString(16).padStart(64,'0');
+const indexed=a=>'0x'+word(a);
+const address=a=>typeof a==='string' && /^0x[0-9a-f]{40}$/.test(a) && BigInt(a)!==0n;
+const max=(1n<<256n)-1n;
+function verify(ok){
+  if(!ok)throw Error('DirectV2 交易、回执、费用或余额不一致。');
+}
+function integer(value,bits=256){
+  verify(typeof value==='string' && value.length<=bits/4+2 && /^0x(?:0|[1-9a-f][0-9a-f]*)$/.test(value));
+  return BigInt(value);
+}
+
+function checkBloom(row){
+  if(!Object.hasOwn(row,'logsBloom'))return;
+  let bloom=0n;
+  for(const log of row.logs){
+    for(const data of [log.address,...log.topics]){
+      const hash=keccak256(data);
+      for(let i=2;i<14;i+=4)bloom|=1n<<BigInt(parseInt(hash.slice(i,i+4),16)&2047);
+    }
+  }
+  verify(row.logsBloom==='0x'+bloom.toString(16).padStart(512,'0'));
+}
+
+// Jovian fees are receipt observations, cross-checked against the payer's
+// native balance delta and the signed preparation's separate reserves.
+function networkFees(p,r,target,execution,before,after,pancake){
+  const fields=['l1Fee','operatorFee','operatorFeeScalar','operatorFeeConstant',
+    'l1GasPrice','l1GasUsed','l1BlobBaseFee','l1BaseFeeScalar','l1BlobBaseFeeScalar','l1FeeScalar','daFootprintGasScalar'];
+  verify([...fields,'logsBloom'].every(k=>r[k]===target[k]));
+  let l1=0n,operator=0n;
+  if(pancake){
+    verify(p.opFees===null && fields.every(k=>!Object.hasOwn(r,k)));
+  }else{
+    if(r.l1Fee===undefined || (r.operatorFee===undefined &&
+        (r.operatorFeeScalar===undefined || r.operatorFeeConstant===undefined))){
+      throw Error('DirectV2 回执缺少 L1 数据费或运营费证据。');
+    }
+    l1=integer(r.l1Fee);
+    if(r.operatorFeeScalar!==undefined || r.operatorFeeConstant!==undefined){
+      operator=integer(r.operatorFeeConstant,64)+integer(r.operatorFeeScalar,32)*integer(r.gasUsed,64)*100n;
+      if(r.operatorFee!==undefined)verify(integer(r.operatorFee)===operator);
+    }else operator=integer(r.operatorFee);
+    verify(l1<=BigInt(p.opFees.l1_fee_upper_bound) && operator<=BigInt(p.opFees.operator_fee));
+  }
+  const total=execution+l1+operator;
+  verify(total<=BigInt(p.maxNetworkFee) && before.balance-after.balance===total);
+  return {feeWei:String(total),executionFeeWei:String(execution),l1FeeWei:String(l1),operatorFeeWei:String(operator)};
+}
+
+function checkEvents(logs,p,b,trade,balances,allowance){
+  const {sellToken,buyToken,caller,recipient}=b;
+  const pair=p.poolId,executor=p.executor.target;
+  const {spent,received,poolFee,pancake,forward,feeRecipient}=trade;
+  const ordered=(a,b)=>forward?[a,b]:[b,a];
+  let i=0;
+  function event(contract,signature,accounts,values){
+    const log=logs[i++];
+    verify(log?.address===contract && log.topics.length===accounts.length+1 && log.topics[0]===signature &&
+      accounts.every((a,j)=>log.topics[j+1]===indexed(a)) && log.data==='0x'+values.map(word).join(''));
+  }
+  if(logs[0]?.topics[0]===approval)event(sellToken,approval,[caller,executor],[allowance]);
+  event(sellToken,transfer,[caller,pair],[spent]);
+  event(buyToken,transfer,[pair,recipient],[received]);
+  if(poolFee>0n){
+    event(sellToken,transfer,[pair,feeRecipient],[poolFee]);
+    event(pair,fees,[executor],ordered(poolFee,0n));
+  }
+  const {poolIn,poolOut}=balances;
+  verify(poolOut>0n && poolIn>spent-poolFee);
+  const prior=(poolIn-spent+poolFee)*(poolOut+received);
+  if(pancake){
+    verify(poolIn<1n<<112n && poolOut<1n<<112n && (poolIn*10000n-spent*25n)*poolOut>=prior*10000n);
+  }else verify(poolIn*poolOut>=prior);
+  event(pair,topic(pancake?'Sync(uint112,uint112)':'Sync(uint256,uint256)'),[],ordered(poolIn,poolOut));
+  const swap=pancake?'Swap(address,uint256,uint256,uint256,uint256,address)':
+    'Swap(address,address,uint256,uint256,uint256,uint256)';
+  event(pair,topic(swap),[executor,recipient],[...ordered(spent,0n),...ordered(0n,received)]);
+  verify(i===logs.length);
+}
+
+// Replay only the relevant ERC-20 balances, in block order. Sync refers
+// to the target transaction's post-state, not the end of the block.
+function checkBalances(p,b,trade,rows,index,before,after){
+  const {sellToken,buyToken,caller,recipient}=b;
+  const pair=p.poolId,executor=p.executor.target;
+  const accounts=[[sellToken,caller,'sell'],[buyToken,recipient,'buy'],
+    [sellToken,executor,'heldIn'],[buyToken,executor,'heldOut'],[sellToken,pair,'poolIn'],[buyToken,pair,'poolOut']];
+  if(!trade.pancake)accounts.push([sellToken,trade.feeRecipient,'feeBalance']);
+  const tracked=new Map(accounts.map(([token,a,key])=>[token+indexed(a),key]));
+  verify(tracked.size===accounts.length);
+  const balances={...before};
+  function update(key,delta){
+    if(key===undefined)return;
+    balances[key]+=delta;
+    verify(balances[key]>=0n && balances[key]<=max);
+  }
+  for(const [i,row] of rows.entries()){
+    verify(address(row.from) && (i===index || row.from!==caller));
+    checkBloom(row);
+    for(const {address:token,topics,data} of row.logs){
+      if(token!==sellToken && token!==buyToken)continue;
+      if(i!==index && token===sellToken && topics[0]===approval){
+        verify(topics.length===3 && !(topics[1]===indexed(caller) && topics[2]===indexed(executor)));
+      }
+      if(topics[0]!==transfer)continue;
+      verify(topics.length===3 && topics.slice(1).every(t=>/^0x0{24}[0-9a-f]{40}$/.test(t)) &&
+        /^0x[0-9a-f]{64}$/.test(data));
+      update(tracked.get(token+topics[1]),-BigInt(data));
+      update(tracked.get(token+topics[2]),BigInt(data));
+    }
+    if(i===index && row.status==='0x1')checkEvents(row.logs,p,b,trade,balances,after.allowance);
+  }
+  verify(accounts.every(([,,key])=>balances[key]===after[key]));
+}
+
+// The caller supplies a locally verified preparation, the canonical block
+// as observed by its RPC and two snapshots pinned to the adjacent hashes.
+export async function reviewDirectV2Block(p,q,hash,tx,receipt,block,rows,before,after){
+  const t=p.transaction,b=q.executionBinding,exactOut=q.kind==='EXACT_OUT',pancake=q.chainKey==='evm:56';
+  const {sellToken,buyToken,caller,recipient}=b;
+  const {tokens,edges}=q.routes[0].path??q.routes[0],edge=edges[0];
+  const protocol={'evm:56':'pancake-v2','evm:10':'velodrome-v2-volatile','evm:8453':'aerodrome-v2-volatile'}[q.chainKey];
+  verify(p.executionAdapterVersion==='direct-v2/1' && p.quoteId===q.quoteId && p.planHash===q.planHash &&
+    p.executionBindingHash===q.executionBindingHash && p.quoteKind===q.kind && (exactOut || q.kind==='EXACT_IN') &&
+    q.chainKey==='evm:'+integer(t.chainId,64) && protocol && edge.protocol===protocol &&
+    q.routes.length===1 && edges.length===1 && edge.pool_id===p.poolId && typeof edge.zero_for_one==='boolean' &&
+    tokens.length===2 && tokens[0]===sellToken && tokens[1]===buyToken && edge.to===buyToken &&
+    t.from===caller && t.to===p.executor.target && p.caller===caller && p.recipient===recipient &&
+    [caller,recipient,sellToken,buyToken,p.poolId,t.to].every(address));
+  const budget=BigInt(p.inputBudget),limit=BigInt(p.inputLimit),input=BigInt(p.requiredInput),output=BigInt(p.grossBuyAmount);
+  const deadline=(BigInt(q.validity.expiresAtMs)-1n)/1000n;
+  verify(input>0n && output>0n && input<=limit && input<=budget && p.requiredInput===q.consumedIn &&
+    p.grossBuyAmount===q.grossBuyAmount && p.inputBudget===(exactOut?q.inputBudget:q.sellAmount) &&
+    p.inputLimit===(exactOut?q.maxSellAmount:q.sellAmount) && (exactOut?output===BigInt(q.buyAmount):output>=BigInt(q.minBuyAmount)) &&
+    t.data==='0x8fa8cf48'+[p.poolId,sellToken,buyToken,recipient,input,output,deadline].map(word).join(''));
+  const execution=await checkedType2Fee(p,hash,tx,receipt,block,verifyDirectV2Signer);
+  const index=Number(integer(receipt.transactionIndex,64));
+  checkEvmBlockReceipts(block,rows,receipt,index);
+  const fields=['balance','nonce','allowance','sell','buy','poolIn','poolOut','heldIn','heldOut'];
+  const {feeRecipient,feeBps}=before;
+  if(!pancake){
+    fields.push('feeBalance','feeBps');
+    verify(address(feeRecipient) && ![caller,recipient,sellToken,buyToken,p.poolId,t.to].includes(feeRecipient) &&
+      feeRecipient===after.feeRecipient && feeBps===after.feeBps && feeBps<10000n);
+  }
+  for(const state of [before,after]){
+    verify(fields.every(k=>typeof state[k]==='bigint' && state[k]>=0n && state[k]<=max) && state.nonce<1n<<64n);
+  }
+  verify(before.nonce===integer(t.nonce,64) && after.nonce===before.nonce+1n);
+  const charges=networkFees(p,receipt,rows[index],execution,before,after,pancake);
+  const success=receipt.status==='0x1',spent=success?input:0n,received=success?output:0n;
+  if(success)verify(integer(block.timestamp,64)<=deadline);
+  const preserve=p.allowancePolicy.mode==='PRESERVE_MAX' && before.allowance===max;
+  verify(['DECREMENT','PRESERVE_MAX'].includes(p.allowancePolicy.mode) &&
+    after.allowance===(preserve?max:before.allowance-spent));
+  const poolFee=pancake?0n:spent*feeBps/10000n;
+  checkBalances(p,b,{spent,received,poolFee,pancake,forward:edge.zero_for_one,feeRecipient},rows,index,before,after);
+  return {status:success?'SUCCESS':'REVERTED',spent:String(spent),received:String(received),unusedInput:String(budget-spent),
+    ...charges,poolFee:String(poolFee),remainingAllowance:String(after.allowance),amounts:success?[String(spent),String(received)]:[],
+    transactionIndex:String(index),transactionCount:rows.length};
+}

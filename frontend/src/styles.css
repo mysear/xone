@@ -23,7 +23,7 @@ button:disabled{opacity:.45;cursor:not-allowed}.toolbar{flex-wrap:wrap}.executio
 #evmFeeOptions legend { padding: 0 6px; }
 #directV2SignPanel { min-width: 0; border: 1px solid #344b79; padding: 12px; border-radius: 10px; }
 #directV2SignPanel .auto-refresh { white-space: normal; align-items: flex-start; }
-#directV2WalletReview .details { white-space: pre-wrap; overflow-wrap: anywhere; }
+#directV2WalletReview .details, #directV2Archive .details { white-space: pre-wrap; overflow-wrap: anywhere; }
 
 #evmHistory, #evmRegistration, #preparedVerify, #pancakeReceipt { margin-top: 14px; }
 #evmRegistration .auto-refresh, #preparedVerify .auto-refresh { white-space: normal; align-items: flex-start; }

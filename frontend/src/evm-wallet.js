@@ -1,6 +1,6 @@
 import {evmRegistrationPreview,evmRegistrationRequestSigned,evmPreparationMatches,v3BuildMatches,v3ReceiptWire,encodeTransactionTemplate,
   evmPreparationPools,evmPreparedEvidenceMatches,preparedReviewMatches,preparedSignatureRequest,
-  directV2PreparationMatches,directV2PreparationPool} from './model.js?v=direct-v2-preflight';
+  directV2PreparationMatches,directV2ArchivedPreparationMatches,directV2PreparationPool} from './model.js?v=direct-v2-receipt';
 import {keccak256,v3WireHash} from './keccak.js?v=v3-receipt';
 
 async function request(provider,method,params=[]){
@@ -348,14 +348,17 @@ const directDeployments={
 };
 const directOracle='0x420000000000000000000000000000000000000f';
 const directWord=n=>BigInt(n).toString(16).padStart(64,'0');
+function directSelector(signature){
+  const encoded=Array.from(new TextEncoder().encode(signature),n=>n.toString(16).padStart(2,'0')).join('');
+  return keccak256('0x'+encoded).slice(0,10);
+}
 
 // Repeat the three OP oracle reads with the *unsigned* envelope. Never
 // disclose a signed transaction to the provider in an eth_call.
 async function directFees(pinned,p,anchor){
   const payload=p.unsignedTransaction.slice(2),size=payload.length/2;
   const read=async(signature,args)=>{
-    const encoded=Array.from(new TextEncoder().encode(signature),n=>n.toString(16).padStart(2,'0')).join('');
-    const data=keccak256('0x'+encoded).slice(0,10)+args;
+    const data=directSelector(signature)+args;
     return tokenQuantity(await pinned('eth_call',{from:p.caller,to:directOracle,data}));
   };
   const [estimate,upper,operator]=await Promise.all([
@@ -715,7 +718,29 @@ async function v3BlockBalances(provider,template,binding,blockHash){
     ...pins.map(async([address,digest])=>verify(await runtimeDigest(await pinned('eth_getCode',address))===digest))
   ]);
   verify(caller==='0x');
-  return {nonce:rpcInteger(nonce),balance:rpcInteger(balance,256),sell:tokenQuantity(sell),buy:tokenQuantity(buy)};
+  const state={nonce:rpcInteger(nonce),balance:rpcInteger(balance,256),sell:tokenQuantity(sell),buy:tokenQuantity(buy)};
+  if(!template.directV2) return state;
+  const {poolId,opFees}=template.directV2,{sellToken,buyToken}=binding;
+  const call=(target,data)=>pinned('eth_call',{from,to:target,data}).then(tokenQuantity);
+  const [allowance,heldIn,heldOut,poolIn,poolOut,factory]=await Promise.all([
+    call(sellToken,'0xdd62ed3e'+directWord(from)+directWord(to)),
+    funds(sellToken,to).then(tokenQuantity),funds(buyToken,to).then(tokenQuantity),
+    funds(sellToken,poolId).then(tokenQuantity),funds(buyToken,poolId).then(tokenQuantity),
+    call(poolId,directSelector('factory()'))
+  ]);
+  verify(factory===BigInt(executor.factory));
+  Object.assign(state,{allowance,heldIn,heldOut,poolIn,poolOut});
+  if(opFees){
+    const [address,feeBps]=await Promise.all([
+      call(poolId,directSelector('poolFees()')),
+      call(executor.factory,directSelector('getFee(address,bool)')+directWord(poolId)+directWord(0))
+    ]);
+    verify(address>0n && address<2n**160n);
+    const feeRecipient='0x'+address.toString(16).padStart(40,'0');
+    const feeBalance=tokenQuantity(await funds(sellToken,feeRecipient));
+    Object.assign(state,{feeRecipient,feeBalance,feeBps});
+  }
+  return state;
 }
 
 async function readV3BlockReceipts(provider,block,check){
@@ -837,6 +862,10 @@ async function inspectMissingV3Receipt(provider,template,hash,check,observe,anch
       verify(nonce===expected && tx.blockHash===null && tx.blockNumber===null && tx.transactionIndex===null &&
         rpcInteger(tx.gasPrice,256)===BigInt(c.gas_price));
       checkV3Transaction(template,tx,hash);
+      if(template.directV2){
+        const {verifyDirectV2Signer}=await import('./direct-v2-signer.js');
+        verify(await verifyDirectV2Signer(template.directV2,hash,v3ReceiptWire(template,BigInt(tx.v),tx.r,tx.s)));
+      }
     }
     return {nonce,observation:tx!==null?'SEEN_PENDING':nonce>expected?'NONCE_CONSUMED':'UNKNOWN'};
   };
@@ -903,7 +932,8 @@ async function inspectEvmReceipt(provider,template,quote,hash,check,observe,proo
     rpcInteger(origin.number)===0n && validHash(origin.hash) && rpcInteger(anchor.number)===height &&
     validHash(anchor.hash) && anchor.hash===snapshot.hash && anchor.hash!==origin.hash &&
     anchor.parentHash===snapshot.parent_hash && rpcInteger(anchor.timestamp)*1000n===BigInt(snapshot.timestamp_ms) &&
-    (!proof || (origin.hash===proof.genesis_hash && anchor.stateRoot===proof.state_root &&
+    (!proof || (origin.hash===proof.genesis_hash &&
+      (template.directV2?validHash(anchor.stateRoot):anchor.stateRoot===proof.state_root) &&
       rpcInteger(anchor.baseFeePerGas,256)===BigInt(proof.base_fee_per_gas))));
   check();
   const receipt=await request(provider,'eth_getTransactionReceipt',[hash]);
@@ -987,23 +1017,71 @@ export async function reviewV3Receipt(provider,template,quote,chain,hash,current
 
 // Keep only the metadata needed to recheck this path after discovery has
 // advanced. Never include the provider, connection settings or signed bytes.
-function router02ArchiveChain({chainKey,viewId,snapshotRef,evmPoolStateHash,protocolViews,pools},quote){
+function archiveChain({chainKey,viewId,snapshotRef,evmPoolStateHash,protocolViews,pools},quote,direct=false){
   const ids=new Set(quote.executionBinding.touchedPoolIds);
   const views=protocolViews.filter(v=>Object.hasOwn(quote.protocolViewIds,v.protocol+'@'+v.adapterVersion))
     .map(({protocol,adapterVersion,ready,viewId})=>({protocol,adapterVersion,ready,viewId}));
   const selected=pools.filter(p=>ids.has(p.poolId)).map(p=>{
     const {poolId,protocol,adapterVersion,protocolViewId,available,token0,token1}=p;
+    if(direct){
+      const {directV2Preparation,directV2PreparationEndpoint,directV2Router}=p.execution;
+      return {poolId,protocol,adapterVersion,protocolViewId,available,token0,token1,
+        execution:{directV2Preparation,directV2PreparationEndpoint,directV2Router}};
+    }
     const {executor,feeNumerator,tokenCodeSha256:codes}=p.execution.evmRouter;
     const evmRouter={executor,feeNumerator,tokenCodeSha256:{[token0]:codes[token0],[token1]:codes[token1]}};
     return {poolId,protocol,adapterVersion,protocolViewId,available,token0,token1,
       execution:{evmPreparation:p.execution.evmPreparation,evmRouter}};
   });
   verify(selected.length===ids.size && views.length===Object.keys(quote.protocolViewIds).length);
-  return {chainKey,viewId,snapshotRef,evmPoolStateHash,protocolViews:views,pools:selected};
+  return {chainKey,viewId,snapshotRef,...(direct?{}:{evmPoolStateHash}),protocolViews:views,pools:selected};
+}
+
+async function directV2Archive(p,q,fields,chain,fees,hash,matches){
+  const {caller,recipient,sellToken,buyToken,kind,chainKey,slippageBps}=fields;
+  const amounts=kind==='EXACT_IN'?{sellAmount:fields.sellAmount}:{buyAmount:fields.buyAmount,maxSellAmount:fields.maxSellAmount};
+  const constraints=fields.constraints?.maxHops==null?{}:{constraints:{maxHops:fields.constraints.maxHops}};
+  const archive=structuredClone({version:1,preparation:p,quote:q,chain:archiveChain(chain,q,true),transactionHash:hash,
+    fields:{caller,recipient,sellToken,buyToken,kind,chainKey,slippageBps,...amounts,...constraints}});
+  const [factory,implementation]=directDeployments[q.chainKey];
+  const meta=archive.chain.pools[0].execution.directV2Router;
+  verify(validHash(hash) && p.ready===true && archive.chain.pools.length===1 && validHash(meta.genesisHash) &&
+    meta.factory===factory && meta.implementation===implementation &&
+    (implementation?/^[0-9a-f]{64}$/.test(meta.implementationCodeSha256):meta.implementationCodeSha256===null) &&
+    await matches(archive.preparation,archive.quote,archive.fields,archive.chain,structuredClone(fees)));
+  return archive;
+}
+
+export async function directV2ReviewPackage(p,q,fields,chain,fees,hash){
+  return directV2Archive(p,q,fields,chain,fees,hash,directV2PreparationMatches);
+}
+
+export async function reviewDirectV2WalletReceipt(provider,archive,hash,current){
+  return timedV3Review(current,async check=>{
+    const saved=structuredClone(archive);
+    const {preparation:p,quote:q,chain,fields}=saved;
+    const expected=await directV2Archive(p,q,fields,chain,p.feeContext,hash,directV2ArchivedPreparationMatches);
+    verify(encodeTransactionTemplate(expected)===encodeTransactionTemplate(saved));
+    check();
+    const meta=chain.pools[0].execution.directV2Router;
+    const codeDependencies={...meta.tokenCodeSha256,[p.poolId]:meta.poolCodeSha256};
+    if(meta.implementation) Object.assign(codeDependencies,{
+      [meta.implementation]:meta.implementationCodeSha256,[directOracle]:meta.opOracleCodeSha256
+    });
+    const template={directV2:p,transaction:p.transaction,codeDependencies,
+      executor:{...meta.executor,factory:meta.factory,factory_code_sha256:meta.factoryCodeSha256},
+      transactionContext:{...p.feeContext,gas_price:p.feeContext.max_fee_per_gas}};
+    const proof={genesis_hash:meta.genesisHash,base_fee_per_gas:p.fundingObservation.base_fee_per_gas};
+    const review=await inspectEvmReceipt(provider,template,q,hash,check,undefined,proof,async({tx,receipt,mined,rows,before,after})=>{
+      const {reviewDirectV2Block}=await import('./direct-v2-receipt.js');
+      return reviewDirectV2Block(p,q,hash,tx,receipt,mined,rows,before,after);
+    });
+    return review.result;
+  });
 }
 
 export async function router02ReviewPackage(p,q,fields,chain,fees,hash){
-  const archive=structuredClone({version:1,preparation:p,quote:q,chain:router02ArchiveChain(chain,q),transactionHash:hash});
+  const archive=structuredClone({version:1,preparation:p,quote:q,chain:archiveChain(chain,q),transactionHash:hash});
   verify(validHash(hash) && p.ready===true && p.executionAdapterVersion==='uniswap-v2-router02/1.1.0-beta.0' &&
     await evmPreparationMatches(archive.preparation,archive.quote,structuredClone(fields),archive.chain,structuredClone(fees)));
   return archive;
