@@ -1435,7 +1435,7 @@ v3Check.addEventListener('click',async()=>{
     }
     if(provider.on && provider.removeListener) for(const event of walletEvents) provider.on(event,onChange);
     v3Status.textContent=options?'正在向两个节点核账并检查 finalized 标签…':'正在向钱包节点查询回执与历史状态…';
-    const {reviewV3Receipt,reviewV3Witness}=await import('./evm-wallet.js?v=v3-pending');
+    const {reviewV3Receipt,reviewV3Witness}=await import('./evm-wallet.js?v=v3-moving-head');
     if(!current()) throw new Error();
     const r=options
       ?await reviewV3Witness(provider,receiptWitness(options.url,controller.signal),template,quote,view,hash,current,options.previous)

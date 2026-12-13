@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {readFile,writeFile} from 'node:fs/promises';
 import path from 'node:path';
 import {parseQuoteResponse} from '../src/model.js';
-import {reviewV3Witness} from '../src/evm-wallet.js';
+import {reviewV3Receipt,reviewV3Witness} from '../src/evm-wallet.js';
 import {replayNode} from './v3-witness-rpc.mjs';
 
 const dir=path.resolve(process.argv[2]);
@@ -43,6 +43,15 @@ for(const {build:{prefix,wallet}} of rows){
   const absent=(sample=success,observation='UNKNOWN',mutate)=>node(sample,{pending:true,observation,mutate});
   const pending={status:'PENDING',hash,prior:null,coverage:null,checkpoint:null};
   const observations=['UNKNOWN','SEEN_PENDING','NONCE_CONSUMED'];
+  const moving=(advances,observation='UNKNOWN',mutate)=>node(success,{pending:true,observation,advances,mutate});
+  const single=peer=>reviewV3Receipt(peer,template,quote,chain,hash,()=>true);
+  function checkProgress(peer,offsets){
+    assert.deepEqual(peer.unexpected,[]);
+    for(const i of offsets)assert(peer.calls.some(([m,arg,pin])=>m==='eth_getTransactionCount' &&
+      arg===template.transaction.from && pin?.requireCanonical && pin.blockHash===peer.branch[i].hash));
+    for(const header of peer.branch)
+      assert(peer.calls.some(([m,arg])=>m==='eth_getBlockByNumber' && arg===header.number));
+  }
   for(const observation of observations){
     const peers=[absent(success,observation),absent(success,observation)];
     assert.deepEqual(await run(...peers),{...pending,observation});
@@ -54,7 +63,15 @@ for(const {build:{prefix,wallet}} of rows){
     }
     assert.deepEqual(await run(absent(reverted,observation),absent(reverted,observation),previous),
       {...pending,observation,prior:'ORPHANED'});
+    const solo=moving([0,3],observation);
+    assert.deepEqual(await single(solo),{status:'PENDING',hash,observation});
+    checkProgress(solo,[0,3]);
+    const slow=moving([0,2,4],observation),fast=moving([1,3,6],observation);
+    assert.deepEqual(await run(slow,fast,previous),{...pending,observation,prior:'ORPHANED'});
+    checkProgress(slow,[0,2,4]);
+    checkProgress(fast,[1,3,6]);
   }
+  assert.deepEqual(await run(moving([0]),moving([16])),{...pending,observation:'UNKNOWN'});
   const rejected=[];
   async function reject(name,...args){
     await assert.rejects(run(...args));
@@ -78,6 +95,48 @@ for(const {build:{prefix,wallet}} of rows){
   const badHash='0x'+'ab'.repeat(32);
   const tx=success.records.find(r=>r.method==='eth_getTransactionByHash' && r.params[0]===hash).result;
   const receipt=success.records.find(r=>r.method==='eth_getTransactionReceipt' && r.params[0]===hash).result;
+  await reject('headRegression',moving([0,3,2]),moving([0,3,3]));
+  await reject('advanceLimit',moving([0,17]),moving([0,17]));
+  await reject('skewLimit',moving([0]),moving([17]));
+  // Mutate both peers identically. Every intermediate header must be
+  // checked even if the peers report identical first and last headers.
+  for(const [name,change] of [
+    ['brokenParent',r=>({...r,parentHash:badHash})],
+    ['backwardTime',r=>({...r,timestamp:'0x'+(BigInt(r.timestamp)+5n).toString(16)})],
+    ['intermediateInclusion',r=>({...r,transactions:[hash]})]
+  ]){
+    let changes=0;
+    function broken(){
+      const peer=moving([0,3],'UNKNOWN',(method,arg,r)=>{
+        if(method!=='eth_getBlockByNumber' || arg!==peer.branch[1].number)return r;
+        changes++;
+        return change(r);
+      });
+      return peer;
+    }
+    await assert.rejects(single(broken()));
+    assert(changes>0,name);
+    changes=0;
+    await reject(name,broken(),broken());
+    assert(changes>0,name);
+  }
+  for(const [name,method,change] of [
+    ['advanceNonce','eth_getTransactionCount',n=>'0x'+(BigInt(n)+1n).toString(16)],
+    ['advanceTransaction','eth_getTransactionByHash',()=>({...tx,blockHash:null,transactionIndex:null,blockNumber:null})],
+    ['advanceReceipt','eth_getTransactionReceipt',()=>receipt]
+  ]){
+    let changes=0;
+    function unstable(){
+      let count=0;
+      return moving([0,1,3],'UNKNOWN',(m,arg,r)=>{
+        if(m!==method || ++count<3)return r;
+        changes++;
+        return change(r);
+      });
+    }
+    await reject(name,unstable(),unstable());
+    assert(changes>0,name);
+  }
   // Give both providers the same bad response. Agreement alone cannot
   // establish that the observed transaction matches the signed template.
   for(const [name,method,change,at=1] of [
@@ -128,7 +187,8 @@ for(const {build:{prefix,wallet}} of rows){
     await reject(name,node(),peer);
     assert.equal(changes,1,name);
   }
-  results.push({prefix,covered:true,lagged:true,reIncluded:true,disappeared:true,pending:true,observations,rejected});
+  results.push({prefix,covered:true,lagged:true,reIncluded:true,disappeared:true,pending:true,observations,
+    advancingHeads:true,skewBoundary:16,rejected});
 }
 const report={passed:true,syntheticFinalized:true,results};
 await writeFile(path.join(dir,'v3-witness.json'),JSON.stringify(report,null,2)+'\n');

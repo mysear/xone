@@ -262,6 +262,71 @@ async function settle(provider,template,quote,chain,[sell,buy],offset,original,f
   }
 }
 
+// Advance the real isolated VM between latest reads, before any submission.
+// The nested snapshot leaves the four settlement branches at the signed head.
+async function reviewBeforeSubmission(rpc,original,template,quote,chain,hash,head,offset){
+  const {transaction:{from},transactionContext:ctx}=template;
+  const anchor=hex(template.costs.arbitrumFeeEstimate.anchor.block_number);
+  const snap=await rpc('evm_snapshot');
+  const requests=[],heads=[],numbered=new Set(),nonces=new Set(),controls=new Set();
+  async function request({method,params=[]}){
+    const [arg,pin]=params;
+    if(method==='eth_chainId')return rpc(method);
+    if(method==='eth_getTransactionReceipt'||method==='eth_getTransactionByHash'){
+      assert.deepEqual(params,[hash]);
+      const value=await rpc(method,hash);
+      assert.equal(value,null);
+      return value;
+    }
+    if(method==='eth_getBlockByNumber'){
+      if(arg==='0x0'||arg===anchor)return original({method,params});
+      assert.equal(pin,false);
+      if(arg==='latest'&&heads.length===1){
+        await rpc('evm_mine');
+        await rpc('evm_mine');
+      }
+      const block=await rpc(method,arg==='latest'?arg:hex(BigInt(arg)-offset),false);
+      const number=BigInt(block.number)+offset;
+      if(arg==='latest')heads.push({number:String(number),hash:block.hash});
+      else numbered.add(number);
+      return {...block,number:hex(number)};
+    }
+    assert.equal(method,'eth_getTransactionCount');
+    assert.equal(arg,from);
+    assert.equal(pin.requireCanonical,true);
+    const block=await rpc('eth_getBlockByHash',pin.blockHash,false);
+    if(!block){
+      controls.add(pin.blockHash);
+      throw Object.assign(Error('unknown block'),{code:-32000});
+    }
+    assert.equal((await rpc('eth_getBlockByNumber',block.number,false)).hash,pin.blockHash);
+    const nonce=await rpc(method,from,block.number);
+    assert.equal(nonce,hex(ctx.nonce));
+    nonces.add(block.hash);
+    return nonce;
+  }
+  try{
+    const wallet={request(payload){
+      const response=request(payload);
+      requests.push(response);
+      return response;
+    }};
+    const result=await reviewV3Receipt(wallet,template,quote,chain,hash,()=>true);
+    assert.deepEqual(result,{status:'PENDING',hash,observation:'UNKNOWN'});
+    assert.equal(heads.length,2);
+    assert.equal(heads[0].hash,head.hash);
+    assert.equal(BigInt(heads[1].number)-BigInt(heads[0].number),2n);
+    for(const h of heads)assert(nonces.has(h.hash));
+    assert(controls.size>=2);
+    for(let i=0n;i<=2n;i++)assert(numbered.has(BigInt(heads[0].number)+i));
+    return {heads,observation:result.observation,nonce:String(ctx.nonce),minedBlocks:2};
+  }finally{
+    await Promise.allSettled(requests);
+    assert(await rpc('evm_revert',snap));
+    assert.equal((await rpc('eth_getBlockByNumber','latest',false)).hash,head.hash);
+  }
+}
+
 export async function reviewV3InVm(provider,template,quote,chain,tokens,saveSamples,live){
   const rpc=(method,...params)=>provider.send(method,params);
   if(live){
@@ -372,7 +437,8 @@ export async function reviewV3InVm(provider,template,quote,chain,tokens,saveSamp
       assert.equal(await rpc('eth_getTransactionCount',from,'pending'),hex(ctx.nonce));
       assert.equal(await rpc('eth_getTransactionByHash',download.transactionHash),null);
       assert.equal((await header('latest')).hash,head.hash);
-      handoff={transactionHash:download.transactionHash,accountRequests,signatures,downloads:1,
+      const advancingHead=await reviewBeforeSubmission(rpc,request,template,quote,chain,download.transactionHash,head,offset);
+      handoff={transactionHash:download.transactionHash,accountRequests,signatures,downloads:1,advancingHead,
         unsubmittedBeforeHandoff:true,downloadMatched:true};
       checked={number:String(height),hash:head.hash};
     }else{

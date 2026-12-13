@@ -387,35 +387,61 @@ async function witnessReceipt(page,review,samples,wallet){
   assert.match(await review(),/双节点 finalized 标签尚未覆盖交易区块/);
   assert.deepEqual(peer.unexpected,[]);
   assert.deepEqual(primary.unexpected,[]);
-  const absent=observation=>replayNode(samples.reverted,fixture,{pending:true,observation});
+  const absent=(observation,advances,mutate)=>replayNode(samples.reverted,fixture,{pending:true,observation,advances,mutate});
+  const advanced=(node,steps)=>{
+    assert.deepEqual(node.unexpected,[]);
+    const reads=node.calls.filter(([m])=>m==='eth_getBlockByNumber').map(([,n])=>n);
+    assert.equal(reads.filter(n=>n==='latest').length,steps.length);
+    for(let i=steps[0];i<=steps.at(-1);i++) assert(reads.includes(quantity(BigInt(node.parent.number)+BigInt(i))));
+  };
+  const singleHeads=[0,2],leftHeads=[0,2,4],rightHeads=[1,3,5];
   const states={
     UNKNOWN:'未查到该交易，无法确认是否已提交',
     SEEN_PENDING:'已查到匹配的待打包交易',
     NONCE_CONSUMED:'付款人的链上 nonce 已超过本笔 nonce。无法确认交易是否被替换或成交'
   };
   for(const [observation,expected] of Object.entries(states)){
-    primary=absent(observation);
-    peer=absent(observation);
+    primary=absent(observation,singleHeads);
+    peer=absent(observation,rightHeads);
     await page.uncheck('#v3WitnessEnabled');
     const single=await review();
     assert(single.includes('钱包节点暂无回执') && single.includes(expected) && single.includes('避免重复提交'),single);
+    advanced(primary,singleHeads);
     assert.equal(peer.calls.length,0);
+    primary=absent(observation,leftHeads);
     await page.check('#v3WitnessEnabled');
     const both=await review();
     assert.match(both,/所填原区块哈希与规范链不符，当前暂无回执/);
     assert(both.includes('双节点暂无回执') && both.includes(expected) && both.includes('避免重复提交'),both);
     assert(!both.includes('执行成功') && !both.includes('交易已回滚') && !both.includes('finalized'));
-    assert.deepEqual(peer.unexpected,[]);
-    assert.deepEqual(primary.unexpected,[]);
+    advanced(primary,leftHeads);
+    advanced(peer,rightHeads);
   }
-  peer=absent('UNKNOWN');
+  let broken=false;
+  await page.uncheck('#v3WitnessEnabled');
+  primary=absent('UNKNOWN',singleHeads,(method,arg,value)=>{
+    if(method==='eth_getBlockByNumber' && arg===quantity(BigInt(primary.parent.number)+1n)){
+      broken=true;
+      return {...value,parentHash:'0x'+'ad'.repeat(32)};
+    }
+    return value;
+  });
+  assert.match(await review(),/^核账失败/);
+  assert(broken);
+  assert.deepEqual(primary.unexpected,[]);
+  await page.check('#v3WitnessEnabled');
+  primary=absent('NONCE_CONSUMED',leftHeads);
+  peer=absent('UNKNOWN',rightHeads);
   assert.match(await review(),/双节点核账失败/);
+  assert.deepEqual(peer.unexpected,[]);
+  assert.deepEqual(primary.unexpected,[]);
   primary=replayNode(samples.reverted,fixture);
   peer=replayNode(samples.reverted,fixture);
   wrongId=true;
   assert.match(await review(),/双节点核账失败/);
   return {reIncluded:true,covered:true,lagged:true,invalidUrlsRejected:4,badIdRejected:true,
-    pendingObservations:Object.keys(states),disagreementRejected:true};
+    pendingObservations:Object.keys(states),disagreementRejected:true,brokenLinkRejected:true,
+    advancingHeads:{singleHeads,leftHeads,rightHeads}};
 }
 
 async function restoreReceipt(page,{file,digest},bound,template,build){

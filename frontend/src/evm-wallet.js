@@ -571,23 +571,27 @@ function checkSameV3Header(first,header){
       first.transactions.every((tx,i)=>tx===header.transactions[i]));
 }
 
-// Missing receipts alone cannot tell whether a transaction was submitted.
-// Read confirmed state at a stable canonical head, never the pool's nonce.
+// No receipt is a point-in-time observation. Bound both head movement and
+// peer skew so every intervening canonical header can be checked.
+const maxPendingAdvance=16n;
 async function inspectMissingV3Receipt(provider,template,hash,check,observe,anchor,origin,anchors,block){
   const {transaction:t,transactionContext:c}=template;
   const latest=()=>request(provider,'eth_getBlockByNumber',['latest',false]);
   const head=await latest();
   check();
-  const height=rpcInteger(anchor.number),number=rpcInteger(head.number);
-  verify(number>=height && validHash(head.hash) && validHash(head.parentHash) &&
-    head.hash!==head.parentHash && head.hash!==origin.hash && (number===height)===(head.hash===anchor.hash) &&
-    (number===height+1n)===(head.parentHash===anchor.hash) && rpcInteger(head.timestamp)>=rpcInteger(anchor.timestamp) &&
-    Array.isArray(head.transactions) && head.transactions.length<=4096 &&
-    head.transactions.every(validHash) && !head.transactions.includes(hash));
-  if(number===height) checkSameV3Header(anchor,head);
+  const height=rpcInteger(anchor.number),start=rpcInteger(head.number);
+  function validate(header,number){
+    verify(number>=height && rpcInteger(header.number)===number && validHash(header.hash) && validHash(header.parentHash) &&
+      header.hash!==header.parentHash && header.hash!==origin.hash && (number===height)===(header.hash===anchor.hash) &&
+      (number===height+1n)===(header.parentHash===anchor.hash) && rpcInteger(header.timestamp)>=rpcInteger(anchor.timestamp) &&
+      Array.isArray(header.transactions) && header.transactions.length<=4096 &&
+      header.transactions.every(validHash) && !header.transactions.includes(hash));
+    if(number===height) checkSameV3Header(anchor,header);
+  }
+  validate(head,start);
   if(observe) observe(head);
-  const pinned=pinnedReader(provider,head.hash);
-  const sample=async()=>{
+  const sample=async header=>{
+    const pinned=pinnedReader(provider,header.hash);
     const [tx,value]=await Promise.all([request(provider,'eth_getTransactionByHash',[hash]),
       pinned('eth_getTransactionCount',t.from)]);
     check();
@@ -600,19 +604,48 @@ async function inspectMissingV3Receipt(provider,template,hash,check,observe,anch
     }
     return {nonce,observation:tx!==null?'SEEN_PENDING':nonce>expected?'NONCE_CONSUMED':'UNKNOWN'};
   };
-  const first=await sample();
-  const [second,[network,genesis,reference],canonical]=await Promise.all([sample(),anchors(),block(number)]);
+  const first=await sample(head);
+  let previous=head;
+  async function follow(last,low){
+    check();
+    const end=rpcInteger(last.number);
+    verify(end>=rpcInteger(previous.number) && end-low<=maxPendingAdvance);
+    validate(last,end);
+    if(observe) observe(last);
+    const second=await sample(last);
+    verify(first.observation===second.observation && first.nonce===second.nonce);
+    // Re-read even the starting header by number after sampling the new
+    // pinned state. In witness mode both nodes cover the shared prefix.
+    const seen=new Set();
+    let parent;
+    for(let from=low;from<=end;from+=4n){
+      check();
+      const batch=[];
+      for(let n=from;n<=end && n<from+4n;n++) batch.push(block(n));
+      const headers=await Promise.all(batch);
+      check();
+      for(const [i,header] of headers.entries()){
+        const n=from+BigInt(i);
+        validate(header,n);
+        if(n===low) seen.add(header.parentHash);
+        verify(!seen.has(header.hash));
+        seen.add(header.hash);
+        if(parent) verify(header.parentHash===parent.hash && rpcInteger(header.timestamp)>=rpcInteger(parent.timestamp));
+        if(n===start) checkSameV3Header(head,header);
+        if(n===rpcInteger(previous.number)) checkSameV3Header(previous,header);
+        parent=header;
+      }
+    }
+    checkSameV3Header(last,parent);
+    previous=last;
+  }
+  await follow(await latest(),start);
+  const [[network,genesis,reference],receipt]=await Promise.all([anchors(),request(provider,'eth_getTransactionReceipt',[hash])]);
   check();
-  verify(first.observation===second.observation && first.nonce===second.nonce &&
-    rpcInteger(network)===BigInt(c.chain_id));
+  verify(receipt===null && rpcInteger(network)===BigInt(c.chain_id));
   checkSameV3Header(origin,genesis);
   checkSameV3Header(anchor,reference);
-  checkSameV3Header(head,canonical);
-  const [last,receipt]=await Promise.all([latest(),request(provider,'eth_getTransactionReceipt',[hash])]);
-  check();
-  checkSameV3Header(head,last);
-  verify(receipt===null);
-  return {result:{status:'PENDING',hash,observation:first.observation},receipt,head,nonce:first.nonce};
+  return {result:{status:'PENDING',hash,observation:first.observation},receipt,start,follow,nonce:first.nonce};
 }
 
 async function inspectV3Receipt(provider,template,quote,chain,hash,check,observe){
@@ -750,7 +783,7 @@ async function inspectV3Witness(providers,template,quote,chain,hash,previous,che
   const {result,mined}=left;
   const identity=receiptIdentity(left.receipt);
   verify(Object.keys(result).every(k=>result[k]===right.result[k]) && receiptIdentity(right.receipt)===identity);
-  if(!mined) verify(left.head.hash===right.head.hash && left.nonce===right.nonce);
+  if(!mined) verify(left.nonce===right.nonce);
   const block=(provider,tag)=>request(provider,'eth_getBlockByNumber',[tag,false]);
   const canonical=async(provider,height)=>{
     const header=await block(provider,quantity(height));
@@ -777,7 +810,9 @@ async function inspectV3Witness(providers,template,quote,chain,hash,previous,che
     const head=await block(p,'latest');
     check();
     const latest=observe(head);
-    verify((mined?latest>=tag && latest>=inclusion:head.hash===left.head.hash) && (!previous || latest>=oldHeight));
+    verify(!previous || latest>=oldHeight);
+    if(mined) verify(latest>=tag && latest>=inclusion);
+    else await (i===0?left:right).follow(head,left.start<right.start?left.start:right.start);
     const heights=new Set([0n,anchorHeight]);
     if(previous) heights.add(oldHeight);
     if(mined) for(const n of [tags[i],tag,BigInt(checkpoint.number),inclusion]) heights.add(n);
