@@ -393,7 +393,9 @@ BSC Pancake V3 单池交易准备完成后，可以直接使用支持 `eth_signT
 
 钱包需要支持按区块哈希读取状态，包括 `eth_getStorageAt`。钱包节点的最新区块上，工厂正反两个方向查询到的池须与报价一致。当前仅支持未启用流动性挖矿合约的池，`lmPool()` 与对应存储槽都须为零。节点无法按哈希查询、报价过期或模拟金额已变化时，请检查节点并重新取价。钱包不支持仅签名时，可使用上面的手动核签流程。钱包节点复查仍依赖节点报告，不能证明独立执行或交易最终性。
 
-本地复验时，从仓库根目录运行[已签名交易 VM 专项](../dex-router/crates/execution-preparation/README.md#signed-pancake-v3-execution-in-a-local-vm)，保留该终端的 `XONE_PANCAKE_PREP_DIR` 环境变量，再运行以下命令。浏览器检查需要 Playwright 和 Chrome。测试使用导出的节点读数、模拟钱包和本地拦截的核签响应，不连接个人钱包。
+从仓库根目录运行[已签名交易 VM 专项](../dex-router/crates/execution-preparation/README.md#signed-pancake-v3-execution-in-a-local-vm)，可在同一个本地 EVM 中复验钱包预检和交易结算。测试钱包核对签名请求后，返回 Rust 本轮生成且已由 Router 核验的一次性签名。仅测试程序在隔离虚拟机中提交交易。创世块和报价锚点使用受控数据，按哈希读状态由测试适配器转换为本地块高，无法据此判断主网节点对 EIP-1898 的支持。
+
+保留该终端的 `XONE_PANCAKE_PREP_DIR` 环境变量，再运行以下两项补充检查。它们使用导出的节点读数、模拟钱包和本地拦截的核签响应，不连接个人钱包。浏览器检查需要 Playwright 和 Chrome。
 
 ```sh
 node frontend/test/pancake-wallet.mjs

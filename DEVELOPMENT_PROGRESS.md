@@ -2338,6 +2338,12 @@ Base 双池与 Avalanche 单池、双跳核签请求支持 `persistBinding`。�
 
 复用[第 56 轮导出](integration/artifacts/local/execution-round56.dKtXxg/finalvm264)执行[钱包专项](integration/artifacts/local/execution-round57.63jPNV/finalwallet265.log)，双向 ExactIn 和 ExactOut 通过 4 组，拒绝 156 个异常样本。[浏览器](integration/artifacts/local/execution-round57.63jPNV/finalbrowser265/result.json)模拟两次钱包签名，覆盖仅核签和核签登记，Router02 隐藏该入口。[前端](integration/artifacts/local/execution-round57.63jPNV/finalcheck265.log)139 项、准备响应 8 组与 356 项异常拒绝、[Base 和 Avalanche 登记回归](integration/artifacts/local/execution-round57.63jPNV/finalregister265/result.json)通过。使用模拟钱包和拦截的 Router 响应，真实钱包与主网节点兼容性待现场验收。独立验收以 ethers 重编码查询，28 个池状态异常均在请求签名前被拒绝。
 
+### 真实兑换第五十八轮（2026-12-13）
+
+[BSC 钱包预检](frontend/test/pancake-wallet-vm.mjs)与[本地合约执行](integration/tools/acceptance/pancake_prepared_vm.cjs)在同一 Ganache 状态下复验。测试钱包逐字段核对请求后返回本次 Rust 已核验的临时签名，成功路径直接用返回的交易在隔离 VM 中成交。拒签后的回滚验证复用此前成功路径的签名。创世块、报价锚点、时钟和代币账本受控，按哈希读取经测试适配器核对规范块后转换到块高。未接入个人钱包或向外广播，主网钱包、节点原生 EIP-1898 和最终性留待现场验收。
+
+[统一验收](integration/artifacts/local/execution-round58.gWYFa5/finalvm266.log)双向 ExactIn、ExactOut 共 4 笔成交、4 笔授权不足回滚、24 次拒签。覆盖 nonce、双向工厂映射、LM、授权和余额。ExactOut 实扣 10032、上限 10083，单独降低余额或授权至 10082 时模拟仍成功，签名请求为零。独立核对 8 份回执和 4 份登记一致。[Rust 常规](integration/artifacts/local/execution-round58.gWYFa5/finalrust266.log)5 项、[前端](integration/artifacts/local/execution-round58.gWYFa5/finalcheck266.log)139 项、[钱包模拟](integration/artifacts/local/execution-round58.gWYFa5/finalwallet266.log)4 组成功和 156 项拒绝、[浏览器回归](integration/artifacts/local/execution-round58.gWYFa5/finalvm266-browser/result.json)通过。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

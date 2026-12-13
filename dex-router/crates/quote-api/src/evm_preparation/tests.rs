@@ -78,16 +78,24 @@ fn run_vm(input: &Value) -> Value {
             .lines()
             .find_map(|line| line.strip_prefix("Pancake VM failed at "))
             .unwrap_or("unknown stage");
-        let mut parts = message.split(" pancake_prepared_vm.cjs:");
+        let mut parts = message.split(" pancake");
         let stage = parts
             .next()
             .filter(|s| s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphabetic() || b == b' '))
             .unwrap_or("unknown stage");
-        let lines: Vec<u16> = parts
+        let lines: Vec<_> = parts
             .take(4)
-            .filter_map(|part| part.split_once(':')?.0.parse().ok())
+            .filter_map(|part| {
+                let (file, location) = part.split_once(':')?;
+                let source = match file {
+                    "_prepared_vm.cjs" => "VM",
+                    "-wallet-vm.mjs" => "wallet",
+                    _ => return None,
+                };
+                Some((source, location.split_once(':')?.0.parse::<u16>().ok()?))
+            })
             .collect();
-        panic!("Pancake VM failed at {stage}, pancake_prepared_vm.cjs lines {lines:?}");
+        panic!("Pancake VM failed at {stage}, lines {lines:?}");
     }
     written.unwrap();
     serde_json::from_slice(&output.stdout).unwrap()
@@ -104,6 +112,7 @@ fn check_vm_report(report: &Value, cases: &[Value], pool: &Pool) {
         n
     };
     assert!(report["passed"] == true && report["success"] == 4 && report["reverted"] == 4);
+    assert!(report["wallet"] == json!({"signed":4,"rejected":24}));
     let results = report["results"].as_array().unwrap();
     assert_eq!(results.len(), cases.len());
     for (row, case) in results.iter().zip(cases) {
@@ -358,6 +367,7 @@ async fn pancake_preparations(with_vm: bool) {
             if let Some(registrations) = registrations.as_mut() {
                 let case = json!({
                     "quote":quote, "prepared":p, "recipient":request["recipient"],
+                    "chain":chain, "request":request, "fees":fees,
                     "signedTransaction":signed["signedTransaction"],
                     "transactionHash":verified["transactionHash"]
                 });
@@ -402,9 +412,10 @@ async fn pancake_preparations(with_vm: bool) {
     }
     if let Some(registrations) = registrations {
         assert_eq!(cases.len(), 4);
-        let report = run_vm(&json!({"pool":pool,"timestamp":ts/1000,"cases":cases}));
+        let report = run_vm(&json!({"pool":pool,"timestamp":ts/1000,"cases":cases,"wallet":true}));
         check_vm_report(&report, &cases, &pool);
         eprintln!("Pancake prepared VM passed 4 signed swaps and 4 allowance reverts");
+        eprintln!("Pancake wallet preflight accepted 4 signatures and rejected 24 state changes");
         // Receipt lookup must work independently of the quote and preparation.
         api.cache.lock().unwrap().clear();
         api.exact_out_cache.lock().unwrap().clear();

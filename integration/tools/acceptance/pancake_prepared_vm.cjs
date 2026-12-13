@@ -101,12 +101,14 @@ function checkLogs(logs, pool, sell, buy, owner, recipient, dx, dy) {
   assert.deepEqual([BigInt(a),BigInt(b)], sell === pool.token0 ? [dx,-dy] : [-dy,dx]);
 }
 
-async function run({pool, timestamp, cases}) {
+async function run({pool, timestamp, cases, wallet = false}) {
   stage = 'image';
   const image = poolImage(pool, timestamp);
   const token = ledger();
   if (cases === undefined) return {poolCode:image.code, token0Code:token, token1Code:token};
   assert.equal(cases.length, 4);
+  const {preflight} = wallet ? await import('../../../frontend/test/pancake-wallet-vm.mjs') : {};
+  const approvals = {signed:0, rejected:0};
   const pair = pool.pool_id;
   const raw = ganache.provider({wallet:{totalAccounts:0}, logging:{quiet:true},
     chain:{chainId:56, networkId:56, hardfork:'shanghai', time:new Date(timestamp * 1000)},
@@ -143,7 +145,9 @@ async function run({pool, timestamp, cases}) {
       const target = address(data.address), key = word(data.stack.at(-1));
       writes.set(target + key, [target, key]);
     });
-    for (const {quote:q, prepared:p, signedTransaction, transactionHash, recipient} of cases) {
+    for (const row of cases) {
+      const {quote:q, prepared:p, signedTransaction, transactionHash, recipient} = row;
+      let wire = wallet ? undefined : signedTransaction;
       stage = 'envelope';
       const tx = parseTransaction(signedTransaction);
       const owner = tx.from.toLowerCase();
@@ -208,9 +212,26 @@ async function run({pool, timestamp, cases}) {
           const reason = '0x08c379a0' + ethers.utils.defaultAbiCoder.encode(['string'], ['STF']).slice(2);
           await assert.rejects(rpc('eth_call', p.transaction, parent.number), {data:reason});
         }
+        if (wallet) {
+          stage = success ? 'wallet preflight' : 'wallet short allowance';
+          const response = await preflight({row:structuredClone(row), rpc, parent:structuredClone(parent), success});
+          if (success) {
+            assert(response.transactionHash === transactionHash && response.signedTransaction === signedTransaction);
+            assert.equal(response.rejected, exactOut ? 6 : 4);
+            wire = response.signedTransaction;
+            approvals.signed++;
+            approvals.rejected += response.rejected;
+          } else {
+            // Reuse only the previous successful signature to exercise the
+            // independent revert path after the wallet refused to sign.
+            assert(response === undefined && wire === signedTransaction);
+            approvals.rejected++;
+          }
+          assert.equal((await rpc('eth_getBlockByNumber', 'latest', false)).hash, parent.hash);
+        }
         stage = 'mining';
         writes.clear();
-        const c = {balances, signedTransaction, hash:transactionHash};
+        const c = {balances, signedTransaction:wire, hash:transactionHash};
         const {block, rows:[{transaction, receipt, before, after}]} = await mineOrders(
           rpc, new Map([[transactionHash, {c, success}]]), timestamp);
         stage = 'settlement';
@@ -264,19 +285,20 @@ async function run({pool, timestamp, cases}) {
     }
     assert.equal(paths.size, 4);
     const runtimeSha256 = Object.fromEntries([...contracts].map(([addr,code]) => [addr,codeHash(code)]));
-    return {passed:true, success:4, reverted:4, results, runtimeSha256};
+    return {passed:true, success:4, reverted:4, results, runtimeSha256, wallet:wallet ? approvals : undefined};
   } finally {
     await raw.disconnect();
   }
 }
 
 async function main() {
-  const input = JSON.parse(fs.readFileSync(0, 'utf8'));
+  const {parseQuoteResponse} = await import('../../../frontend/src/model.js');
+  const input = parseQuoteResponse(fs.readFileSync(0, 'utf8'));
   process.stdout.write(JSON.stringify(await run(input)));
 }
 
 main().catch(error => {
-  const locations = String(error.stack).match(/pancake_prepared_vm\.cjs:\d+:\d+/g) || [];
+  const locations = String(error.stack).match(/(?:pancake_prepared_vm\.cjs|pancake-wallet-vm\.mjs):\d+:\d+/g) || [];
   console.error('Pancake VM failed at ' + stage, locations.slice(0, 4).join(' '));
   process.exitCode = 1;
 });

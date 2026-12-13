@@ -137,4 +137,14 @@ uses the pinned Router and factory with test ERC-20 ledgers. The approval
 failure case reduces the allowance to one unit below the actual debit.
 For exact output that debit can be smaller than the approved input ceiling.
 The local block, base fee, account funding and no-LM pool state are controlled.
+The [wallet adapter](../../../frontend/test/pancake-wallet-vm.mjs) checks
+the browser signing request against the prepared transaction before returning
+the disposable signature already verified by the Router. It resolves canonical
+hash selectors to local heights and uses fixture headers for genesis and the
+quote anchor. The wallet must refuse to sign after a nonce change, either
+factory mapping is cleared, an LM hook is enabled, or approval falls short.
+For exact output, separate checks reduce approval and token balance to one
+unit below the input ceiling. The simulated swap still succeeds at the quoted
+debit, but the wallet must reject both requests before signing.
+The revert check reuses the earlier signature in the isolated VM only.
 The run does not send a transaction to BSC or attest real BSC finality.
