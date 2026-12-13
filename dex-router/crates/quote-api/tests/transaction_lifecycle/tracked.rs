@@ -93,7 +93,7 @@ async fn invalid_requests(api: &Api) {
     .await;
 }
 
-pub(super) async fn submit(api: &Api, bank: &Bank, buy: &str) -> Value {
+pub(super) async fn signed_request(api: &Api, bank: &Bank, buy: &str) -> (String, Value, Value) {
     let mut quote = bank.request();
     quote["buyAmount"] = buy.into();
     let (s, q) = call(api, "/v1/quote-exact-out", quote).await;
@@ -119,9 +119,19 @@ pub(super) async fn submit(api: &Api, bank: &Bank, buy: &str) -> Value {
         "ready",
     )
     .await;
-    let (s,r)=call(api,&format!("{prefix}/submit"),json!({"signedTransaction":signed["signedTransaction"],"confirm":true,"evidenceHash":e["evidenceHash"]})).await;
+    let payload = json!({"signedTransaction":signed["signedTransaction"],"confirm":true,"evidenceHash":e["evidenceHash"]});
+    (
+        format!("{prefix}/submit"),
+        payload,
+        signed["signature"].clone(),
+    )
+}
+
+pub(super) async fn submit(api: &Api, bank: &Bank, buy: &str) -> Value {
+    let (path, payload, signature) = signed_request(api, bank, buy).await;
+    let (s, r) = call(api, &path, payload).await;
     assert_eq!(s, 200, "{}", r["error"]);
-    assert_eq!(r["signature"], signed["signature"]);
+    assert!(r["signature"] == signature);
     r
 }
 

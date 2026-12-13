@@ -5,6 +5,7 @@ use execution_receipts::{Journal, Receipt, State as TransactionState};
 use sha2::{Digest, Sha256};
 use xone_execution_plan::solana_signed::{verify, SignedTransaction};
 
+mod block_review;
 pub(crate) mod tracked;
 
 #[derive(Deserialize)]
@@ -138,13 +139,32 @@ async fn rpc_at_with_budget(
             return Err(err("TRANSACTION_RPC_LIMIT"));
         }
         if let Some(left) = remaining.as_deref_mut() {
-            *left = left.checked_sub(chunk.len()).ok_or_else(|| err("EVM_RPC_RESPONSE_BUDGET"))?;
+            *left = left.checked_sub(chunk.len()).ok_or_else(|| {
+                if matches!(method, "getGenesisHash" | "getBlock") {
+                    err("TRANSACTION_RPC_LIMIT")
+                } else {
+                    err("EVM_RPC_RESPONSE_BUDGET")
+                }
+            })?;
         }
         bytes.extend_from_slice(&chunk);
     }
     let value: Value =
         serde_json::from_slice(&bytes).map_err(|_| err("TRANSACTION_RPC_INVALID"))?;
-    if value["jsonrpc"] != "2.0" || value["id"] != 1 || value.get("error").is_some() {
+    if value["jsonrpc"] != "2.0" || value["id"] != 1 {
+        return Err(err("TRANSACTION_RPC_INVALID"));
+    }
+    if let Some(error) = value.get("error") {
+        if method == "getBlock"
+            && params[1]["transactionDetails"] == "none"
+            && value.get("result").is_none()
+            && matches!(
+                error["code"].as_i64(),
+                Some(-32001 | -32004 | -32007 | -32009 | -32014)
+            )
+        {
+            return Err(err("PREPARATION_BLOCK_UNAVAILABLE"));
+        }
         return Err(err("TRANSACTION_RPC_INVALID"));
     }
     value
@@ -349,7 +369,7 @@ async fn preflight(
     }
     let message_sha256 = format!("{:x}", Sha256::digest(message));
     let chain = &p.context.chain_key;
-    genesis(api, chain, &p.result, expected_genesis).await?;
+    let review = block_review::verify(api, p, expected_genesis).await?;
     let blockhash = observe_blockhash(api, p).await?;
     let observed_blockhash_slot = blockhash.observed_slot;
     let fee = rpc(
@@ -392,6 +412,7 @@ async fn preflight(
         .as_u64()
         .filter(|n| *n >= fee_slot)
         .ok_or_else(|| err("PREPARATION_STALE_RPC"))?;
+    solana_simulation::check_current_policy(api, p).await?;
     let simulation=rpc(api,chain,&p.result,"simulateTransaction",json!([STANDARD.encode(raw),{"encoding":"base64","commitment":"confirmed","minContextSlot":observed,"sigVerify":true,"replaceRecentBlockhash":false,"accounts":{"encoding":"base64","addresses":addresses}}])).await?;
     if simulation["value"].get("err") != Some(&Value::Null) {
         return Err(err("PREPARATION_SIMULATION_FAILED"));
@@ -413,7 +434,7 @@ async fn preflight(
         minimum_send_slot: simulated_slot,
         witness: json!({"modelVersion":"xone-solana-fee-preflight/1","sourceAuthority":"SUBMISSION_RPC_OBSERVATION","sameBankClaimed":false,"historicalBankVerified":false,"independentProductionVerification":false,
             "feeMessageSha256":message_sha256,"transactionSha256":format!("{:x}",Sha256::digest(raw)),"preparationHash":p.result["preparationHash"],"chainKey":chain,"genesisHash":expected_genesis,"feeCommitment":"confirmed","feeResultHashEncoding":"CANONICAL_DECODED_RESULT_SHA256","networkFeeNative":cost.to_string(),"nativeUnit":"LAMPORTS",
-            "preparationMinimumContextSlot":blockhash.minimum_context_slot,"blockhashValidity":blockhash,"feeObservedSlot":fee_slot,"accountObservedSlot":observed,"simulationObservedSlot":simulated_slot,
+            "finalizedBlockReview":review,"preparationMinimumContextSlot":blockhash.minimum_context_slot,"blockhashValidity":blockhash,"feeObservedSlot":fee_slot,"accountObservedSlot":observed,"simulationObservedSlot":simulated_slot,
             "minimumSendContextSlot":simulated_slot,"observedAtMs":now_ms(),"feeResultHash":hash(&fee)?}),
     })
 }
@@ -497,7 +518,7 @@ pub(crate) async fn submit(
         .map_err(failure)?;
     let now = now_ms();
     let receipt = Receipt {
-        schema_version: 2,
+        schema_version: 3,
         signature: info.signature.clone(),
         transaction_sha256: info.transaction_sha256,
         signed_transaction: request.signed_transaction,
@@ -962,10 +983,10 @@ fn can_witness(record: &Receipt) -> bool {
     )
 }
 
-fn needs_pair(api: &Api, record: &Receipt) -> bool {
+fn requires_pair(api: &Api, chain_key: &str, preparation: &Value) -> bool {
     // Removing the fallback after a multi-source preparation must not silently
     // turn a two-node observation into a single-node finalization.
-    record.preparation["rpcSourceSelection"]["configuredSources"]
+    preparation["rpcSourceSelection"]["configuredSources"]
         .as_u64()
         .is_some_and(|n| n > 1)
         || api
@@ -973,7 +994,37 @@ fn needs_pair(api: &Api, record: &Receipt) -> bool {
             .config
             .chains
             .iter()
-            .any(|chain| chain.key == record.context.chain_key && chain.rpc_urls.len() > 1)
+            .any(|chain| chain.key == chain_key && chain.rpc_urls.len() > 1)
+}
+
+fn needs_pair(api: &Api, record: &Receipt) -> bool {
+    requires_pair(api, &record.context.chain_key, &record.preparation)
+        || record
+            .fee_preflight
+            .as_ref()
+            .is_some_and(|fee| fee["finalizedBlockReview"]["witnessFingerprint"].is_string())
+}
+
+fn witness_endpoint<'a>(
+    api: &'a Api,
+    key: &str,
+    primary: &str,
+    fingerprint: Option<&str>,
+) -> Result<&'a str> {
+    api.config
+        .config
+        .chains
+        .iter()
+        .find(|chain| chain.key == key)
+        .and_then(|chain| {
+            chain.rpc_urls.iter().find(|url| {
+                fingerprint
+                    .is_none_or(|id| xone_execution_preparation::solana_rpc_fingerprint(url) == id)
+                    && xone_config::validate_solana_receipt_witness(primary, url).is_ok()
+            })
+        })
+        .map(String::as_str)
+        .ok_or_else(|| err("RECEIPT_WITNESS_NOT_DISTINCT"))
 }
 
 fn should_refresh(api: &Api, record: &Receipt) -> bool {
@@ -1089,8 +1140,38 @@ async fn refresh(api: &Api, prior: &Receipt) -> Result<Receipt> {
     if !should_refresh(api, prior) {
         return Ok(prior.clone());
     }
-    let primary = rpc_endpoint(api, &prior.context.chain_key, Some(&prior.preparation))?;
-    refresh_from(api, prior, primary, None).await
+    let key = &prior.context.chain_key;
+    let Some(review) = prior
+        .fee_preflight
+        .as_ref()
+        .and_then(|fee| fee.get("finalizedBlockReview"))
+    else {
+        return refresh_from(
+            api,
+            prior,
+            rpc_endpoint(api, key, Some(&prior.preparation))?,
+            None,
+        )
+        .await;
+    };
+    let primary = api
+        .config
+        .config
+        .chains
+        .iter()
+        .find(|chain| chain.key == *key)
+        .and_then(|chain| {
+            chain.rpc_urls.iter().find(|url| {
+                review["primaryFingerprint"]
+                    == xone_execution_preparation::solana_rpc_fingerprint(url)
+            })
+        })
+        .ok_or_else(|| err("PREPARATION_RPC_SOURCE_CHANGED"))?;
+    let witness = review["witnessFingerprint"]
+        .as_str()
+        .map(|id| witness_endpoint(api, key, primary, Some(id)))
+        .transpose()?;
+    refresh_from(api, prior, primary, witness).await
 }
 
 // Both single and paginated reconciliation operate on a snapshot, never
@@ -1121,21 +1202,10 @@ async fn refresh_from(
         }
     }
     if paired && can_witness(&record) {
-        let witness = pinned_witness
-            .or_else(|| {
-                api.config
-                    .config
-                    .chains
-                    .iter()
-                    .find(|chain| chain.key == record.context.chain_key)
-                    .and_then(|chain| {
-                        chain.rpc_urls.iter().find(|url| {
-                            xone_config::validate_solana_receipt_witness(primary, url).is_ok()
-                        })
-                    })
-                    .map(String::as_str)
-            })
-            .ok_or_else(|| err("RECEIPT_WITNESS_NOT_DISTINCT"))?;
+        let witness = match pinned_witness {
+            Some(url) => url,
+            None => witness_endpoint(api, &record.context.chain_key, primary, None)?,
+        };
         let (mut other, other_meta) = observe(api, witness, prior, Observer::Witness)
             .await
             .map_err(|error| match error.0.as_str() {

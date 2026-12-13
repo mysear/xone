@@ -1,5 +1,6 @@
-//! A v2 send intent must bind the signed SBF execution and RPC preflight
-//! to the same prepared transaction. Recovery does not replay either call.
+//! A v2 send intent binds the signed SBF execution and RPC preflight.
+//! V3 also binds the finalized headers and sources reviewed before submission.
+//! Recovery verifies the commitments without replaying the RPCs.
 use super::{lfj::digest, Receipt};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::Value;
@@ -14,10 +15,106 @@ fn bound(value: &Value, field: &str) -> Result<bool> {
     Ok(commitment.as_ref().and_then(Value::as_str) == Some(hash(&body)?.as_str()))
 }
 
+// Use the same bounded path when re-reading RPC headers and opening the journal.
+pub(crate) fn finalized_headers(prepared: &Value) -> Result<Vec<&Value>> {
+    let conflict = || err("PREPARATION_BLOCK_CONFLICT");
+    let blocks = &prepared["finalizedBlocks"];
+    let quote = &blocks["quote"];
+    let accounts = &blocks["accounts"];
+    let snapshot = &prepared["snapshotRef"]["block"];
+    if quote["slot"] != snapshot["number_or_slot"]
+        || quote["blockhash"] != snapshot["hash"]
+        || quote["previousBlockhash"] != snapshot["parent_hash"]
+        || quote["timestampMs"] != snapshot["timestamp_ms"]
+        || accounts["slot"] != prepared["observedSlot"]
+        || accounts["slot"] != prepared["costs"]["accountObservedSlot"]
+    {
+        return Err(conflict());
+    }
+    let mut path = vec![quote];
+    match blocks["relationship"].as_str() {
+        Some("SAME_SLOT") if quote == accounts => {}
+        Some("DIRECT_PARENT") => path.push(accounts),
+        Some("VERIFIED_ANCESTRY") => {
+            let middle = blocks["intermediates"]
+                .as_array()
+                .filter(|a| !a.is_empty())
+                .ok_or_else(conflict)?;
+            if middle.len() > 31 {
+                return Err(err("PREPARATION_ANCESTRY_LIMIT"));
+            }
+            path.extend(middle);
+            path.push(accounts);
+        }
+        _ => return Err(conflict()),
+    }
+    if blocks
+        .as_object()
+        .is_none_or(|b| b.len() != if path.len() > 2 { 4 } else { 3 })
+    {
+        return Err(conflict());
+    }
+    let anchor = quote["previousBlockhash"]
+        .as_str()
+        .filter(|s| super::valid_blockhash(s))
+        .ok_or_else(conflict)?;
+    let mut seen = std::collections::BTreeSet::from([anchor]);
+    for (index, block) in path.iter().enumerate() {
+        let slot = block["slot"].as_u64().ok_or_else(conflict)?;
+        let parent = block["parentSlot"].as_u64().ok_or_else(conflict)?;
+        let hash = block["blockhash"]
+            .as_str()
+            .filter(|s| super::valid_blockhash(s))
+            .ok_or_else(conflict)?;
+        if block.as_object().is_none_or(|b| b.len() != 5)
+            || parent >= slot
+            || !seen.insert(hash)
+            || block["timestampMs"]
+                .as_u64()
+                .is_none_or(|ms| ms % 1000 != 0)
+            || (index > 0
+                && (path[index - 1]["slot"] != parent
+                    || path[index - 1]["blockhash"] != block["previousBlockhash"]))
+        {
+            return Err(conflict());
+        }
+    }
+    Ok(path)
+}
+
+fn validate_review(prepared: &Value, review: &Value) -> Result<()> {
+    let corrupt = || err("RECEIPT_JOURNAL_CORRUPT");
+    finalized_headers(prepared).map_err(|_| corrupt())?;
+    let primary = review["primaryFingerprint"]
+        .as_str()
+        .filter(|s| digest(s))
+        .ok_or_else(corrupt)?;
+    let witness = review.get("witnessFingerprint").ok_or_else(corrupt)?;
+    if review.as_object().is_none_or(|fields| fields.len() != 3)
+        || review["blocksHash"] != hash(&prepared["finalizedBlocks"])?
+        || (!witness.is_null() && (!witness.as_str().is_some_and(digest) || witness == primary))
+        || prepared.get("rpcSourceSelection").is_some_and(|source| {
+            source["policy"] != "ONE_ENDPOINT_PER_ATTEMPT"
+                || source["selectedSourceFingerprint"] != primary
+                || source["configuredSources"].as_u64().is_none_or(|n| n < 2)
+                || witness.is_null()
+        })
+    {
+        return Err(corrupt());
+    }
+    Ok(())
+}
+
 pub(super) fn validate(receipt: &Receipt) -> Result<()> {
     let corrupt = || err("RECEIPT_JOURNAL_CORRUPT");
     let prepared = &receipt.preparation;
     let fee = receipt.fee_preflight.as_ref().ok_or_else(corrupt)?;
+    if receipt.schema_version == 3 {
+        if prepared["snapshotRef"]["block"]["chain_key"] != receipt.context.chain_key {
+            return Err(corrupt());
+        }
+        validate_review(prepared, &fee["finalizedBlockReview"])?;
+    }
     let execution = &fee["signedSimulation"];
     if !bound(prepared, "preparationHash")?
         || !bound(execution, "bindingHash")?
@@ -141,6 +238,83 @@ mod tests {
         }));
         r.preparation = p;
         r
+    }
+
+    fn reviewed_intent() -> Receipt {
+        let mut r = intent();
+        r.schema_version = 3;
+        let primary = "a".repeat(64);
+        let first = bs58::encode([1u8; 32]).into_string();
+        let prior = bs58::encode([2u8; 32]).into_string();
+        let header = json!({"slot":45,"parentSlot":42,"timestampMs":1000,"blockhash":first,"previousBlockhash":prior});
+        let p = &mut r.preparation;
+        p["snapshotRef"] = json!({"block":{"number_or_slot":45,"timestamp_ms":1000,"hash":first,"parent_hash":prior,"chain_key":r.context.chain_key}});
+        p["observedSlot"] = json!(45);
+        p["costs"] = json!({"accountObservedSlot":45});
+        p["finalizedBlocks"] = json!({"quote":header,"accounts":header,"relationship":"SAME_SLOT"});
+        p["rpcSourceSelection"] = json!({"configuredSources":2,"selectedSourceFingerprint":primary,"policy":"ONE_ENDPOINT_PER_ATTEMPT"});
+        p.as_object_mut().unwrap().remove("preparationHash");
+        p["preparationHash"] = json!(hash(p).unwrap());
+        let fee = r.fee_preflight.as_mut().unwrap();
+        fee["preparationHash"] = p["preparationHash"].clone();
+        fee["finalizedBlockReview"] = json!({"primaryFingerprint":primary,"witnessFingerprint":"b".repeat(64),"blocksHash":hash(&p["finalizedBlocks"]).unwrap()});
+        let execution = &mut fee["signedSimulation"];
+        execution["preparationHash"] = p["preparationHash"].clone();
+        execution.as_object_mut().unwrap().remove("bindingHash");
+        execution["bindingHash"] = json!(hash(execution).unwrap());
+        r
+    }
+
+    #[test]
+    fn reviewed_intent_pins_both_sources_on_restart_and_settlement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal");
+        let original = reviewed_intent();
+        let mut journal = Journal::open(&path, 2).unwrap();
+        journal.reserve(original.clone()).unwrap();
+        drop(journal);
+        let mut journal = Journal::open(&path, 2).unwrap();
+        assert_eq!(journal.get(&original.signature), Some(original.clone()));
+        let mut terminal = original.clone();
+        terminal.state = crate::execution_receipts::State::Finalized;
+        terminal.slot = Some(48);
+        terminal.confirmation_status = Some("finalized".into());
+        terminal.settlement =
+            Some(json!({"verified":true,"transactionSha256":terminal.transaction_sha256}));
+        assert!(journal.update(terminal.clone()).is_err());
+        assert!(terminal
+            .witness_for(&"a".repeat(64), &"c".repeat(64))
+            .is_err());
+        assert!(terminal
+            .witness_for(&"a".repeat(64), &"b".repeat(64))
+            .is_ok());
+        drop(journal);
+        let bytes = std::fs::read(&path).unwrap();
+        for (key, value) in [
+            ("primaryFingerprint", json!("c".repeat(64))),
+            ("witnessFingerprint", json!("a".repeat(64))),
+            ("witnessFingerprint", Value::Null),
+            ("blocksHash", json!("c".repeat(64))),
+            ("extra", json!(true)),
+            ("strip", Value::Null),
+            ("version", Value::Null),
+        ] {
+            let mut entry: Entry<Receipt> = serde_json::from_slice(&bytes).unwrap();
+            let fee = entry.receipt.fee_preflight.as_mut().unwrap();
+            match key {
+                "strip" => {
+                    fee.as_object_mut().unwrap().remove("finalizedBlockReview");
+                }
+                "version" => entry.receipt.schema_version = 2,
+                _ => fee["finalizedBlockReview"][key] = value,
+            }
+            entry.entry_hash =
+                hash(&json!([entry.sequence, entry.previous_hash, entry.receipt])).unwrap();
+            let mut encoded = serde_json::to_vec(&entry).unwrap();
+            encoded.push(b'\n');
+            std::fs::write(&path, encoded).unwrap();
+            assert!(Journal::open(&path, 2).is_err(), "{key}");
+        }
     }
 
     #[test]

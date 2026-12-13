@@ -243,6 +243,14 @@ async fn wallet_submission_requires_signature_evidence_confirmation_and_durable_
         assert!(receipt["signature"] == signed["signature"]);
         signed_simulation::check(&receipt, &unsigned_evidence);
         let fee_witness = receipt["feePreflight"].clone();
+        assert_eq!(
+            fee_witness["finalizedBlockReview"],
+            json!({
+                "primaryFingerprint":xone_execution_preparation::solana_rpc_fingerprint(&url),
+                "witnessFingerprint":null,
+                "blocksHash":xone_domain::hash(&p["finalizedBlocks"]).unwrap()
+            })
+        );
         assert_eq!(fee_witness["sourceAuthority"], "SUBMISSION_RPC_OBSERVATION");
         assert_eq!(fee_witness["sameBankClaimed"], false);
         assert_eq!(fee_witness["networkFeeNative"], "5000");

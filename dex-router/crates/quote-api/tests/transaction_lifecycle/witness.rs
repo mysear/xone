@@ -2,7 +2,7 @@
 //! primary receives a send. Each node has its own mutable copy of the ledger.
 use super::{
     call,
-    tracked::{page, submit},
+    tracked::{page, signed_request, submit},
     Bank,
 };
 use serde_json::{json, Value};
@@ -121,6 +121,83 @@ fn configured(
 }
 
 #[tokio::test]
+async fn finalized_block_review_precedes_any_signed_rpc_and_allows_a_clean_retry() {
+    let bank = Bank::token2022(1);
+    let witness = Bank::token2022(1);
+    let (url, task) = bank.serve().await;
+    let (other, witness_task) = witness.serve().await;
+    let directory = tempfile::tempdir().unwrap();
+    let journal = directory.path().join("receipts.ndjson");
+    let (config, snapshot) = configured(&bank, &[url, other], &journal);
+    let api = Api::new(config).unwrap();
+    api.replica.install_baseline(snapshot).unwrap();
+    let (path, payload, signature) = signed_request(&api, &bank, "1000").await;
+    for (node, mode, expected) in [
+        (
+            &bank,
+            "conflicting_quote_block",
+            "PREPARATION_BLOCK_CONFLICT",
+        ),
+        (
+            &witness,
+            "conflicting_quote_block",
+            "PREPARATION_BLOCK_CONFLICT",
+        ),
+        (
+            &witness,
+            "missing_finalized_block",
+            "PREPARATION_BLOCK_UNAVAILABLE",
+        ),
+        (&witness, "wrong_chain", "PREPARATION_WRONG_CHAIN"),
+    ] {
+        *node.mode.lock().unwrap() = mode.into();
+        let (status, error) = call(&api, &path, payload.clone()).await;
+        assert!(!status.is_success());
+        assert_eq!(error["error"], expected, "{mode}");
+        *node.mode.lock().unwrap() = "ready".into();
+        assert_eq!(std::fs::metadata(&journal).unwrap().len(), 0);
+        for rpc in [&bank, &witness] {
+            assert!(rpc.transactions.lock().unwrap().is_empty());
+            assert!(rpc.requests.lock().unwrap().iter().all(|request| {
+                request["method"] != "sendTransaction"
+                    && request["params"][0] != payload["signedTransaction"]
+            }));
+        }
+    }
+    let (status, sent) = call(&api, &path, payload.clone()).await;
+    assert_eq!(status, 200, "{}", sent["error"]);
+    assert!(sent["signature"] == signature);
+    let calls = || {
+        (
+            bank.calls.lock().unwrap().len(),
+            witness.calls.lock().unwrap().len(),
+        )
+    };
+    let before = calls();
+    let (status, replay) = call(&api, &path, payload).await;
+    assert_eq!(status, 200);
+    assert!(replay == sent);
+    assert_eq!(calls(), before);
+    assert_eq!(
+        bank.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|m| *m == "sendTransaction")
+            .count(),
+        1
+    );
+    assert!(witness
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|m| matches!(m.as_str(), "getGenesisHash" | "getBlock")));
+    task.abort();
+    witness_task.abort();
+}
+
+#[tokio::test]
 async fn removing_a_prepared_witness_cannot_downgrade_finality() {
     let bank = Bank::token2022(1);
     let witness = Bank::token2022(1);
@@ -143,14 +220,27 @@ async fn removing_a_prepared_witness_cannot_downgrade_finality() {
     );
     drop(api);
 
+    // Another healthy observer cannot replace the one that checked the
+    // prepared blocks before submission, even with a byte-identical ledger.
+    let replacement = Bank::token2022(1);
+    *replacement.transactions.lock().unwrap() = bank.transactions.lock().unwrap().clone();
+    let (third, replacement_task) = replacement.serve().await;
+    config.config.chains[1].rpc_urls.insert(0, third);
+    let api = Api::new(config.clone()).unwrap();
+    rejected(&api, &path, "RECEIPT_WITNESS_NOT_DISTINCT").await;
+    assert!(replacement.calls.lock().unwrap().is_empty());
+    drop(api);
+
     // Restore in reverse order. The preparation pins the original primary.
     *witness.transactions.lock().unwrap() = bank.transactions.lock().unwrap().clone();
-    config.config.chains[1].rpc_urls.insert(0, other.clone());
+    config.config.chains[1].rpc_urls.insert(1, other.clone());
     let api = Api::new(config).unwrap();
     let (status, receipt) = call(&api, &path, Value::Null).await;
     assert_eq!(status, 200);
     assert_eq!(receipt["state"], "FINALIZED");
     check_witness(&receipt, &url, &other);
+    assert!(replacement.calls.lock().unwrap().is_empty());
+    replacement_task.abort();
     task.abort();
     witness_task.abort();
 }

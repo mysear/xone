@@ -18,6 +18,7 @@ mod signed_solana;
 pub(crate) use base::BaseRecord;
 pub use lfj::LfjReplayJournal;
 pub(crate) use signed_build::{SignedBuild, SignedBuildSummary};
+pub(crate) use signed_solana::finalized_headers;
 
 const MAX_RECORDS: usize = 4096;
 pub(crate) const MAX_BLOCK_SIGNATURES: usize = 65_536;
@@ -103,6 +104,15 @@ impl Receipt {
         if !lfj::digest(primary)
             || !lfj::digest(witness)
             || primary == witness
+            || self
+                .fee_preflight
+                .as_ref()
+                .and_then(|fee| fee.get("finalizedBlockReview"))
+                .is_some_and(|review| {
+                    review["primaryFingerprint"] != primary
+                        || (!review["witnessFingerprint"].is_null()
+                            && review["witnessFingerprint"] != witness)
+                })
             || self.confirmation_status.as_deref() != Some("finalized")
             || self
                 .preparation
@@ -373,7 +383,12 @@ impl Journal {
         Ok(journal)
     }
     fn validate(&self, r: &Receipt) -> Result<()> {
-        if !matches!(r.schema_version, 1 | 2)
+        let review = r
+            .fee_preflight
+            .as_ref()
+            .and_then(|fee| fee.get("finalizedBlockReview"));
+        if !matches!(r.schema_version, 1..=3)
+            || (r.schema_version == 3) != review.is_some()
             || (r.schema_version == 1
                 && r.fee_preflight
                     .as_ref()
@@ -386,6 +401,12 @@ impl Journal {
             || r.updated_at_ms < r.created_at_ms
         {
             return Err(err("RECEIPT_JOURNAL_CORRUPT"));
+        }
+        if matches!(r.state, State::Finalized | State::Failed)
+            && review.is_some_and(|v| !v["witnessFingerprint"].is_null())
+            && r.witness.as_ref().and_then(|w| w.get("block")).is_none()
+        {
+            return Err(err("RECEIPT_WITNESS_INVALID"));
         }
         if let Some(witness) = &r.witness {
             let primary = witness["primaryFingerprint"].as_str().unwrap_or_default();
@@ -431,7 +452,7 @@ impl Journal {
             }
             // Updates must preserve the complete intent identity above. Verify
             // the signed bytes just once, including when restoring a journal.
-            if r.schema_version == 2 {
+            if r.schema_version >= 2 {
                 signed_solana::validate(r)?;
             }
         }

@@ -28,7 +28,9 @@ const edge={protocol:'raydium-cpmm-creator',pool_id:base58(program)};
 const transit={address:base58(Buffer.alloc(32,6)),mint:base58(Buffer.alloc(32,7))};
 const binding={caller,recipient:caller,sellToken:base58(Buffer.alloc(32,4)),buyToken:base58(Buffer.alloc(32,5))};
 const ids={quoteId:hash('quote'),planHash:hash('plan'),quoteViewId:hash('view')};
-const quote={...ids,chainKey,kind:'EXACT_IN',snapshotRef:{slot:5},searchPolicyLimits:{},
+const anchor={slot:5,parentSlot:3,blockhash:base58(blockhash),previousBlockhash:base58(program),timestampMs:1000};
+const quote={...ids,chainKey,kind:'EXACT_IN',snapshotRef:{block:{number_or_slot:5,chain_key:chainKey,
+  hash:anchor.blockhash,parent_hash:anchor.previousBlockhash,timestamp_ms:1000}},searchPolicyLimits:{},
   sellAmount:'4',buyAmount:'3',minBuyAmount:'2',
   routes:[{path:{edges:[edge]}}],executionBinding:binding,validity:{expiresAtMs:Date.now()+120000}};
 const preparation={...ids,quoteKind:quote.kind,ready:true,snapshotRef:quote.snapshotRef,observedSlot:5,
@@ -37,7 +39,8 @@ const preparation={...ids,quoteKind:quote.kind,ready:true,snapshotRef:quote.snap
   routeLegs:[{destinationTokenAccount:transit.address,buyToken:transit.mint},{buyToken:binding.buyToken}],
   lastValidBlockHeight:100,requiredSigners:[caller],recentBlockhash:base58(blockhash),feeLamports:'5000',
   instructions:[{programId:base58(program),accounts:[{pubkey:caller,isSigner:true,isWritable:true}],dataBase64:'BA=='}],
-  costs:{networkFeeNative:'5000',messageSha256:digest(message)},messageBase64:message.toString('base64'),
+  finalizedBlocks:{relationship:'SAME_SLOT',quote:anchor,accounts:anchor},
+  costs:{networkFeeNative:'5000',messageSha256:digest(message),accountObservedSlot:5},messageBase64:message.toString('base64'),
   unsignedTransaction:wire(Buffer.alloc(64))};
 const preparationHash=preparation.preparationHash=hash(preparation);
 const execution={actualInput:'4',actualOutput:'3',feeLamports:'5000',unitsConsumed:678,
@@ -57,6 +60,7 @@ const simulation={...execution,signedEvidenceHash,modelVersion:'xone-solana-sign
   transactionSha256,messageSha256,preparationHash,unsignedEvidenceHash:evidenceHash,
   signed:true,submitted:false,independentProductionVerification:false};
 const feePreflight={chainKey,preparationHash,transactionSha256,feeMessageSha256:messageSha256,
+  finalizedBlockReview:{primaryFingerprint:hash('primary'),witnessFingerprint:null,blocksHash:hash(preparation.finalizedBlocks)},
   networkFeeNative:'5000',minimumSendContextSlot:5,modelVersion:'xone-solana-fee-preflight/1',
   signedSimulation:{...simulation,bindingHash:hash(simulation)}};
 const receipt={...binding,chainKey,quoteId:quote.quoteId,preparationHash,evidenceHash,signature:verified.signature,
@@ -69,6 +73,8 @@ const storageKey='xone-last-transaction:'+origin;
 function observation(mode){
   const altered=structuredClone(receipt);
   if(mode==='wrongIntent')altered.recipient=binding.buyToken;
+  if(mode==='wrongBlocks')altered.feePreflight.finalizedBlockReview.blocksHash=hash('other');
+  if(mode==='missingBlocks')delete altered.feePreflight.finalizedBlockReview;
   if(mode==='wrongSettlement')altered.settlement.actualOutput='17';
   if(mode==='wrongWire')altered.settlement.transactionSha256=hash('different transaction');
   if(mode==='wrongStatus')altered.confirmationStatus='confirmed';
@@ -167,10 +173,12 @@ try{
   const actions=()=>[prompts,verifications,submissions];
   async function checkStorage(final){
     const value=await stored(),entry=JSON.parse(value);
-    assert.deepEqual(Object.keys(entry).sort(),['accountHash','checksum','creationMask','exactIn','intentHash',
-      'limitsHash','signature','terminalHash','version','witnessHash']);
+    assert.deepEqual(Object.keys(entry).sort(),['accountHash','blocksHash','checksum','creationMask','exactIn','intentHash',
+      'limitsHash','primaryFingerprint','reviewHash','signature','terminalHash','version','witnessHash']);
     assert.equal(entry.exactIn,true);
-    assert.equal(entry.version,1);
+    assert.equal(entry.version,2);
+    assert.equal(entry.blocksHash,hash(preparation.finalizedBlocks));
+    assert.equal(entry.reviewHash,final?hash(feePreflight.finalizedBlockReview):null);
     assert.equal(entry.signature,walletSignature);
     assert.equal(entry.creationMask,'0');
     assert.equal(!!entry.terminalHash,final);
@@ -288,7 +296,7 @@ try{
   const pending=await checkStorage(false);
   for(const fault of ['wrongWire','wrongStatus','staleSlot','overBudget','belowMinimum',
     'changedBudget','changedMinimum','partialFill',
-    'wrongIntent','wrongReplay','wrongTransit','missingTransit']){
+    'wrongIntent','wrongReplay','wrongTransit','missingTransit','wrongBlocks','missingBlocks']){
     await reload(fault);
     assert.equal(await stored(),pending);
   }

@@ -1490,8 +1490,22 @@ async function blockLinkMatches(r) {
     'xone-solana-receipt-witness/2',r.legacyObservationHash,r.witness.block]);
 }
 
+function preSendReviewMatches(r) {
+  const fee=r.feePreflight;
+  if (!fee || !Object.hasOwn(fee,'finalizedBlockReview')) return true;
+  const review=fee.finalizedBlockReview;
+  if (!fields(review,['primaryFingerprint','witnessFingerprint','blocksHash']) ||
+      !fee.signedSimulation || !digestHex(review.blocksHash) || !digestHex(review.primaryFingerprint)) return false;
+  const {primaryFingerprint:primary,witnessFingerprint:secondary}=review;
+  if (r.witness && r.witness.primaryFingerprint!==primary) return false;
+  if (secondary===null) return true;
+  return digestHex(secondary) && secondary!==primary &&
+    (!['FINALIZED','FAILED'].includes(r.state) ||
+      Boolean(r.witness?.block && r.witness.witnessFingerprint===secondary));
+}
+
 export async function solanaReplayMatches(r,expected) {
-  if (!await blockLinkMatches(r)) return false;
+  if (!preSendReviewMatches(r) || !await blockLinkMatches(r)) return false;
   const fee=r.feePreflight;
   if (!fee || !Object.hasOwn(fee,'signedSimulation')) return expected===undefined;
   const s=fee.signedSimulation;
@@ -1511,10 +1525,13 @@ export async function solanaReplayMatches(r,expected) {
 }
 
 export function solanaReceiptSource(r) {
-  if (!['FINALIZED','FAILED'].includes(r.state)) return '';
-  if (r.witness==null) return ' · 单源 RPC，未核对第二节点';
+  const review=r.feePreflight?.finalizedBlockReview;
+  const prefix=review && preSendReviewMatches(r)
+    ? ' · 提交前区块复核（'+(review.witnessFingerprint?'双源':'单源')+' RPC）' : '';
+  if (!['FINALIZED','FAILED'].includes(r.state)) return prefix;
+  if (r.witness==null) return prefix+' · 单源 RPC，未核对第二节点';
   const b=r.witness.block;
-  return ' · 双源 RPC 核对一致'+(b ? ` · 区块 ${b.blockhash} · 父槽 ${b.parentSlot} · 签名位置 ${b.signatureIndex+1}/${b.signatureCount} · 未独立验证共识最终性` : '');
+  return prefix+' · 双源 RPC 核对一致'+(b ? ` · 区块 ${b.blockhash} · 父槽 ${b.parentSlot} · 签名位置 ${b.signatureIndex+1}/${b.signatureCount} · 未独立验证共识最终性` : '');
 }
 
 // Path ends pay the recipient. Orca's first native two-hop leg transfers
@@ -1553,7 +1570,7 @@ function intermediateMatches(settlement,plan) {
 
 export function trackedReceiptMatches(r,chainKey,plan) {
   if (!r || r.chainKey!==chainKey || !solanaBytes(r.signature,64) ||
-      typeof chainKey!=='string' || !chainKey.startsWith('solana:') || !receiptWitnessMatches(r) ||
+      typeof chainKey!=='string' || !chainKey.startsWith('solana:') || !receiptWitnessMatches(r) || !preSendReviewMatches(r) ||
       typeof r.state!=='string' || !Object.hasOwn(receiptStates,r.state) ||
       r.signed!==true || r.sendAttempted!==true || r.productionReady!==false ||
       ![r.quoteId,r.recipient,r.sellToken,r.buyToken].every(v=>typeof v==='string' && v.length>0) ||
@@ -1623,8 +1640,18 @@ export async function encodeSolanaIntent(router,intent,intermediates,{preparatio
       intermediates.some((row,i)=>!solanaBytes(row?.address,32) || !solanaBytes(row.mint,32) ||
         typeof row.created!=='boolean' || (i && intermediates[i-1].address>=row.address)))
     throw Error('中间账户计划无效');
+  const binding={version:1};
+  if (p.ready || Object.hasOwn(p,'finalizedBlocks')) {
+    const source=p.rpcSourceSelection;
+    if (!solanaFinalizedBlocksMatch(p,q) || (Object.hasOwn(p,'rpcSourceSelection') &&
+        (source?.policy!=='ONE_ENDPOINT_PER_ATTEMPT' || !digestHex(source.selectedSourceFingerprint) ||
+        !Number.isSafeInteger(source.configuredSources) || source.configuredSources<2)))
+      throw Error('交易准备的区块或来源不一致');
+    Object.assign(binding,{version:2,blocksHash:await executionDigest(p.finalizedBlocks),
+      primaryFingerprint:source?.selectedSourceFingerprint??null,reviewHash:null});
+  }
   const {raw}=await sealIntent(router,{
-    version:1,signature:intent.signature,intentHash,exactIn,
+    ...binding,signature:intent.signature,intentHash,exactIn,
     limitsHash:await limitsHash(p.requiredInput,minimum,exactIn?p.quotedInput:null),
     accountHash:await accountHash(intermediates),creationMask:intermediates.map(row=>row.created?'1':'0').join(''),
     terminalHash:null,witnessHash:null
@@ -1638,7 +1665,10 @@ export async function decodeSolanaIntent(router,raw) {
   if (typeof raw!=='string' || raw.length>1024) throw error;
   let record;
   try {record=JSON.parse(raw);} catch {throw error;}
-  if (!record || record.version!==1 || Object.keys(record).length!==10 ||
+  if (!record || ![1,2].includes(record.version) || Object.keys(record).length!==(record.version===2?13:10) ||
+      (record.version===2 && (!digestHex(record.blocksHash) ||
+        !(record.primaryFingerprint===null || digestHex(record.primaryFingerprint)) ||
+        !(record.reviewHash===null || digestHex(record.reviewHash)))) ||
       typeof record.exactIn!=='boolean' || !digestHex(record.limitsHash) ||
       !solanaBytes(record.signature,64) || !digestHex(record.intentHash) || !digestHex(record.accountHash) ||
       typeof record.creationMask!=='string' || !/^[01]{0,7}$/.test(record.creationMask) ||
@@ -1685,6 +1715,12 @@ export async function solanaIntentMatches(local,next) {
   if (!receiptUpdateMatches(local.intent,next,local.intermediates) || !await blockLinkMatches(next)) return false;
   const c=local.commitment;
   if (!c) return true; // Signature-only legacy session.
+  if (c.version===2) {
+    const review=next.feePreflight?.finalizedBlockReview;
+    if (!review || review.blocksHash!==c.blocksHash ||
+        (c.primaryFingerprint && (review.primaryFingerprint!==c.primaryFingerprint || !review.witnessFingerprint)) ||
+        (c.reviewHash && c.reviewHash!==await executionDigest(review))) return false;
+  }
   const replay=next.feePreflight?.signedSimulation?.bindingHash;
   if (c.signature!==next.signature || !digestHex(replay) || !observedSolanaOutcome(next) ||
       c.intentHash!==await submissionHash(next,replay)) return false;
@@ -1704,14 +1740,17 @@ export async function solanaIntentMatches(local,next) {
   return Boolean(original) && c.witnessHash===await executionDigest(original);
 }
 
-// Only pin a terminal observation after all receipt checks have succeeded.
+// Bind the first pre-send review even if the terminal result is still pending.
 // A later observation may add the first witness without changing settlement.
 export async function pinSolanaTerminal(router,local,next) {
   const c=local?.commitment;
-  if (!c || c.signature!==next.signature || !['FINALIZED','FAILED'].includes(next.state)) return null;
+  const terminal=['FINALIZED','FAILED'].includes(next.state);
+  if (!c || c.signature!==next.signature || (!terminal && (c.version!==2 || c.reviewHash))) return null;
   const {checksum,...body}=c;
   if (checksum!==await sessionChecksum(router,body) || !await solanaIntentMatches(local,next))
     throw Error('终态回执与本地交易不一致');
+  if (c.version===2 && !c.reviewHash) body.reviewHash=await executionDigest(next.feePreflight.finalizedBlockReview);
+  if (!terminal) return sealIntent(router,body);
   const witnessHash=next.witness?await executionDigest(next.witness):null;
   if (c.terminalHash && c.witnessHash===witnessHash) return null;
   return sealIntent(router,{...body,terminalHash:await terminalHash(next),witnessHash});

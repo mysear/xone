@@ -141,6 +141,31 @@ async fn execute(
     let sent = call(&api, &format!("{prefix}/submit"), payload.clone()).await;
     assert_eq!(sent["state"], "SUBMITTED");
     assert!(sent["signature"] == signed["signature"]);
+    assert_eq!(
+        sent["feePreflight"]["finalizedBlockReview"],
+        json!({
+            "primaryFingerprint":solana_rpc_fingerprint(&primary),
+            "witnessFingerprint":solana_rpc_fingerprint(&secondary),
+            "blocksHash":xone_domain::hash(&prepared["finalizedBlocks"]).unwrap()
+        })
+    );
+    assert_eq!(
+        &*witness.calls.lock().unwrap(),
+        &["getGenesisHash", "getBlock"]
+    );
+    for (node, expected_reads) in [(&bank, 2), (&witness, 1)] {
+        let requests = node.requests.lock().unwrap();
+        let reviews = requests
+            .iter()
+            .filter(|r| r["method"] == "getBlock" && r["params"][1]["transactionDetails"] == "none")
+            .collect::<Vec<_>>();
+        // The primary already read the same block during preparation.
+        assert_eq!(reviews.len(), expected_reads);
+        for review in reviews {
+            assert_eq!(review["params"][0], prepared["observedSlot"]);
+            assert_eq!(review["params"][1]["commitment"], "finalized");
+        }
+    }
     signed_simulation::check(&sent, &evidence);
     let proof = &sent["feePreflight"]["signedSimulation"];
     assert_eq!(proof["signedEvidenceHash"], expected_digest);
@@ -150,6 +175,7 @@ async fn execute(
     let duplicate = call(&api, &format!("{prefix}/submit"), payload).await;
     assert!(duplicate == sent);
     assert_eq!(bank.calls.lock().unwrap().len(), calls);
+    assert_eq!(witness.calls.lock().unwrap().len(), 2);
     drop(api);
     let tx = wallet_worker(
         &witness,
@@ -250,11 +276,25 @@ async fn execute(
         &*witness.calls.lock().unwrap(),
         &[
             "getGenesisHash",
+            "getBlock",
+            "getGenesisHash",
             "getSignatureStatuses",
             "getTransaction",
             "getBlock"
         ]
     );
+    if let Some(dir) = std::env::var_os("XONE_PRESEND_FIXTURE_DIR").filter(|d| !d.is_empty()) {
+        let direction = if forward { "forward" } else { "reverse" };
+        let kind = if exact_out { "exact-out" } else { "exact-in" };
+        let file = format!("{protocol}-{direction}-{kind}.json");
+        std::fs::create_dir_all(&dir).unwrap();
+        let sample = json!({"quote":q,"prepared":prepared,"receipt":receipt});
+        let encoded = sample.to_string();
+        assert!(!encoded.contains(signed["signedTransaction"].as_str().unwrap()));
+        assert!(!encoded.contains(&primary) && !encoded.contains(&secondary));
+        let file = std::fs::File::create_new(std::path::Path::new(&dir).join(file)).unwrap();
+        serde_json::to_writer(file, &sample).unwrap();
+    }
     primary_task.abort();
     witness_task.abort();
     eprintln!(

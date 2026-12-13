@@ -4,7 +4,8 @@ import {readFile} from 'node:fs/promises';
 import path from 'node:path';
 import {hash} from './build-fixture.js';
 import {decodeSolanaIntent,encodeSolanaIntent,pinSolanaTerminal,solanaIntentMatches,
-  receiptUpdateMatches,solanaReplayMatches} from '../src/model.js';
+  receiptUpdateMatches,solanaReplayMatches,solanaReceiptSource,parseQuoteResponse,
+  solanaIntermediatePlan,solanaPreparationMatches} from '../src/model.js';
 
 const router='http://localhost:9876', key=n=>'1'.repeat(31)+n;
 const identity={signature:'1'.repeat(64),chainKey:'solana:localnet',quoteId:'quote-local',
@@ -157,6 +158,64 @@ test('a pinned dual-source observation upgrades once with the same endpoints and
   assert(!await solanaIntentMatches(sealed,upgrade(witness,{...block,parentSlot:4})));
   assert.equal(await pinSolanaTerminal(router,sealed,next),null);
 });
+
+test('pre-send block review binds the prepared source and the first observed pair across reloads',async()=>{
+  const anchor={slot:5,parentSlot:3,blockhash:key(2),previousBlockhash:key(3),timestampMs:1000};
+  const quote={...limits.quote,chainKey:identity.chainKey,snapshotRef:{block:{chain_key:identity.chainKey,
+    number_or_slot:5,hash:key(2),parent_hash:key(3),timestamp_ms:1000}}};
+  const preparation={...limits.preparation,ready:true,observedSlot:5,costs:{accountObservedSlot:5},
+    finalizedBlocks:{relationship:'SAME_SLOT',quote:anchor,accounts:anchor},
+    rpcSourceSelection:{selectedSourceFingerprint:witness.primaryFingerprint,
+      policy:'ONE_ENDPOINT_PER_ATTEMPT',configuredSources:2}};
+  const local=await restore({quote,preparation});
+  const review={blocksHash:hash(preparation.finalizedBlocks),primaryFingerprint:witness.primaryFingerprint,
+    witnessFingerprint:witness.witnessFingerprint};
+  const checked={...pending,feePreflight:{...pending.feePreflight,finalizedBlockReview:review}};
+  const change=fields=>({...checked,feePreflight:{...checked.feePreflight,finalizedBlockReview:{...review,...fields}}});
+  assert(await solanaIntentMatches(local,checked));
+  assert.match(solanaReceiptSource(checked),/提交前区块复核（双源 RPC）/);
+  assert(!await solanaIntentMatches(local,pending));
+  for (const patch of [{blocksHash:hash('fork')},{primaryFingerprint:hash('other')},{witnessFingerprint:null},
+    {witnessFingerprint:review.primaryFingerprint},{extra:true}])
+    assert(!await solanaIntentMatches(local,change(patch)));
+  const pinned=await decodeSolanaIntent(router,(await pinSolanaTerminal(router,local,checked)).raw);
+  assert(!await solanaIntentMatches(pinned,change({witnessFingerprint:hash('replacement')})));
+  assert(!await solanaIntentMatches(pinned,{...final,feePreflight:checked.feePreflight,witness}));
+  assert.equal(await pinSolanaTerminal(router,pinned,checked),null);
+});
+
+const presend=process.env.XONE_PRESEND_FIXTURE_DIR;
+if(presend)for(const protocol of ['raydium-cpmm-creator','raydium-clmm-static','orca-whirlpools-static'])
+  for(const direction of ['forward','reverse'])for(const kind of ['exact-in','exact-out']){
+    const name=[protocol,direction,kind].join('-');
+    test('Rust pre-send block review '+name,async()=>{
+      const {quote,prepared,receipt}=parseQuoteResponse(await readFile(path.join(presend,name+'.json'),'utf8'));
+      assert(await solanaPreparationMatches(prepared,quote,receipt.caller));
+      const {finalizedBlockReview:review,signedSimulation}=receipt.feePreflight;
+      assert.equal(review.blocksHash,hash(prepared.finalizedBlocks));
+      assert.equal(review.primaryFingerprint,prepared.rpcSourceSelection.selectedSourceFingerprint);
+      assert.equal(review.witnessFingerprint,receipt.witness.witnessFingerprint);
+      const signed={...quote.executionBinding,chainKey:quote.chainKey,quoteId:quote.quoteId,
+        signature:receipt.signature,transactionSha256:receipt.transactionSha256,
+        preparationHash:prepared.preparationHash,evidenceHash:receipt.evidenceHash,replayBinding:signedSimulation.bindingHash};
+      const raw=await encodeSolanaIntent(router,signed,solanaIntermediatePlan(prepared),{quote,preparation:prepared});
+      const local=await decodeSolanaIntent(router,raw);
+      assert(await solanaReplayMatches(receipt,signed.replayBinding));
+      assert(await solanaIntentMatches(local,receipt));
+      const pinned=await decodeSolanaIntent(router,(await pinSolanaTerminal(router,local,receipt)).raw);
+      assert(await solanaIntentMatches(pinned,receipt));
+      const fork=structuredClone(prepared.finalizedBlocks);
+      fork.accounts.blockhash=key(9);
+      const changed=structuredClone(receipt);
+      changed.feePreflight.finalizedBlockReview.blocksHash=hash(fork);
+      assert(!await solanaIntentMatches(local,changed));
+      const switched=structuredClone(receipt);
+      switched.witness.witnessFingerprint=hash('replacement');
+      assert(!await solanaReplayMatches(switched));
+      switched.feePreflight.finalizedBlockReview.witnessFingerprint=switched.witness.witnessFingerprint;
+      assert(!await solanaIntentMatches(pinned,switched));
+    });
+  }
 
 const fixtures=process.env.XONE_WITNESS_FIXTURE_DIR;
 if(fixtures) for(const outcome of ['success','failure']){

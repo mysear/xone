@@ -116,6 +116,24 @@ export PYTHONDONTWRITEBYTECODE=1
 )
 ```
 
+### Solana 提交前区块复核
+
+沿用上面的 Python 环境，在仓库根目录运行。测试节点在签名后分别返回错误创世哈希、分叉块或缺块。检查主节点和见证节点都没有收到签名交易，发送日志保持为空。恢复一致后允许同一请求提交，重复请求不再调用节点。重启后用拥有相同账本的第三节点替换见证节点，检查拒绝改用新来源。
+
+```sh
+(
+  set -eu
+  samples=$(mktemp -d)
+  trap 'rm -rf -- "$samples"' EXIT
+  export XONE_PRESEND_FIXTURE_DIR="$samples"
+  (cd dex-router && cargo test --locked --offline -p xone-quote-api \
+    --test transaction_lifecycle --test solana_paired_execution)
+  (cd frontend && node --test test/solana-intent.test.js)
+)
+```
+
+三协议双向 ExactIn 和 ExactOut 生成 12 份报价、准备结果与公开回执。前端据此检查准备区块摘要和双源指纹。提交前复核和成交后见证分开记录，均为本地受控节点的观察。
+
 ### Solana 分槽归档与原 SBF 金额对照
 
 先按[固定快照说明](test/source/deployment-catalog/solana-rebuild/README.md)恢复 2026-11-28 的两个归档，设置其中的 `catalog` 和 `bank_directory`。在仓库根目录使用已安装 solders 0.29.0 的 Python 3.11。以下命令将三个池的原始账户和 Clock 交给本地只读 RPC，由常规解析和报价进程生成样本。保留输出目录中的二进制文件以便复核。
