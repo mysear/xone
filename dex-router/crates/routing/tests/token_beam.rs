@@ -70,11 +70,12 @@ fn final_limit_search(
             1_000_000,
         ));
     }
-    four_route_search(&pools, slots, parts, cap)
+    limited_route_search(&pools, 4, slots, parts, cap)
 }
 
-fn four_route_search(
+fn limited_route_search(
     pools: &[Pool],
+    routes: usize,
     slots: usize,
     parts: usize,
     cap: u64,
@@ -115,7 +116,7 @@ fn four_route_search(
     .unwrap();
     assert!(forward.budget_exhausted && reverse.budget_exhausted);
     assert!(!forward.search_work_limit_hit && !reverse.search_work_limit_hit);
-    assert_eq!(forward.candidate_limit_dropped, 4 - slots);
+    assert_eq!(forward.candidate_limit_dropped, routes - slots);
     assert_eq!(forward.candidates.len(), slots);
     assert_eq!(reverse.candidates.len(), slots);
     (forward, reverse)
@@ -152,7 +153,7 @@ fn whole_direct_beats_shard_leader_without_losing_the_best_split() {
     assert_eq!(amounts(10_000, 100_000, 103_000), (9_338, 10_786));
     assert_eq!(amounts(10_000, 1_000_000, 1_000_000), (9_871, 10_132));
 
-    let (forward, reverse) = four_route_search(&pools, 3, 4, 11_000);
+    let (forward, reverse) = limited_route_search(&pools, 4, 3, 4, 11_000);
     assert_eq!(reverse.candidate_limit_dropped, 1);
     assert_eq!(forward.split_seed.len(), 2);
     assert!(forward
@@ -173,6 +174,71 @@ fn whole_direct_beats_shard_leader_without_losing_the_best_split() {
     assert!(reverse.candidates.iter().any(|p| p.edges.len() == 1
         && p.edges[0].pool_id == pools[1].pool_id
         && p.amount_in == Amount(10_132u64.into())));
+}
+
+#[test]
+fn small_premium_pool_beats_every_deep_pair_split_before_candidate_truncation() {
+    let mut pools = [
+        pool(10, SELL, BUY, 1_000_000),
+        pool_with_reserves(11, SELL, BUY, 11_000, 12_540),
+        pool_with_reserves(12, SELL, BUY, 300_000, 300_000),
+    ];
+    pools[1].v2.as_mut().unwrap().factory = "0x00000000000000000000000000000000000000fb".into();
+    pools[2].v2.as_mut().unwrap().factory = "0x00000000000000000000000000000000000000fc".into();
+    let deep = pools[0].pool_id.clone();
+    let premium = pools[1].pool_id.clone();
+    // Independent V2 integer quotes, including the endpoints with one unused pool.
+    let received = |a: u64, x: u64, y: u64| a * 997 * y / (1000 * x + 997 * a);
+    let paid = |a: u64, x: u64, y: u64| {
+        if a == 0 {
+            0
+        } else {
+            x * a * 1000 / ((y - a) * 997) + 1
+        }
+    };
+    let total = |quote: fn(u64, u64, u64) -> u64, part, x, y| {
+        quote(10_000 - part, 1_000_000, 1_000_000) + quote(part, x, y)
+    };
+    let deep_pair = |quote: fn(u64, u64, u64) -> u64| {
+        (0..=10_000).map(move |a| total(quote, a, 300_000, 300_000))
+    };
+    let best_out = deep_pair(received).max().unwrap();
+    let best_in = deep_pair(paid).min().unwrap();
+    assert_eq!((best_out, best_in), (9_894, 10_108));
+
+    for _ in 0..pools.len() {
+        let (forward, reverse) = limited_route_search(&pools, 3, 2, 20, 50_000);
+        assert_eq!(reverse.candidate_limit_dropped, 1);
+        assert!(forward.evaluations + forward.prefix_evaluations <= 256);
+        assert!(reverse.evaluations <= 256);
+        let inputs: BTreeMap<_, _> = forward
+            .split_seed
+            .iter()
+            .map(|(i, a)| (&forward.candidates[*i].edges[0].pool_id, a))
+            .collect();
+        let outputs: BTreeMap<_, _> = reverse
+            .candidates
+            .iter()
+            .map(|p| (&p.edges[0].pool_id, p.split_seed_output.as_ref().unwrap()))
+            .collect();
+        let premium_part = |seed: BTreeMap<&String, &Amount>| {
+            assert_eq!(seed.len(), 2);
+            assert_eq!(&seed[&deep].0 + &seed[&premium].0, 10_000u64.into());
+            let part = u64::try_from(&seed[&premium].0).unwrap();
+            assert!((1..2_500).contains(&part));
+            part
+        };
+        assert!(total(received, premium_part(inputs), 11_000, 12_540) > best_out);
+        assert!(total(paid, premium_part(outputs), 11_000, 12_540) < best_in);
+
+        // The full-order fallback must still win when no pair fits the limit.
+        let (single_in, single_out) = limited_route_search(&pools, 3, 1, 20, 50_000);
+        assert_eq!(single_in.candidates[0].edges[0].pool_id, deep);
+        assert_eq!(single_out.candidates[0].edges[0].pool_id, deep);
+        assert!(single_in.split_seed.is_empty());
+        assert!(single_out.candidates[0].split_seed_output.is_none());
+        pools.rotate_left(1);
+    }
 }
 
 #[test]

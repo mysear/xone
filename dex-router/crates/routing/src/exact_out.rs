@@ -18,7 +18,7 @@ use xone_domain::{err, pancake_bsc_lm::PROFILE as BSC_LM, Amount, Pool, Result};
 use xone_domain::slipstream_context::PROFILE as SLIPSTREAM;
 use xone_domain::lfj::PROFILE as LFJ;
 
-pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V65";
+pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V66";
 pub const MAX_SHARED_CURVE_REPRICINGS: usize = 4;
 pub const SHARED_CURVE_REPRICING_LIMIT: &str = "EXACT_OUT_SHARED_CURVE_REPRICING_LIMIT";
 

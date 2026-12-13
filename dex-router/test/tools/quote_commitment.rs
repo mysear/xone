@@ -236,10 +236,13 @@ fn verify(
             Some("quote-search-policy/200") => 200,
             Some("quote-search-policy/201") => 201,
             Some("quote-search-policy/202") => 202,
+            Some("quote-search-policy/203") => 203,
             _ => return Err("PROJECT_SEARCH_POLICY".into()),
         };
-        let (forward, reverse) = if version >= 202 {
+        let (forward, reverse) = if version >= 203 {
             (xone_routing::EXACT_IN_SEARCH_STRATEGY, xone_routing::exact_out::SEARCH_STRATEGY)
+        } else if version == 202 {
+            ("FORWARD_TOKEN_BEAM_V40", "REVERSE_TOKEN_BEAM_V65")
         } else if version == 201 {
             ("FORWARD_TOKEN_BEAM_V39", "REVERSE_TOKEN_BEAM_V64")
         } else if version >= 198 {
@@ -272,7 +275,13 @@ fn verify(
             "policy":"ACTIVE_LIQUIDITY_INPUT_FEE_BOUNDARIES_WITH_ORDERED_REPLAY",
             "maxBoundariesPerPair":4,"maxProposalsPerPair":2,
         });
+        let probes = if version >= 203 {
+            xone_routing::CANDIDATE_PAIR_PROBE_POLICY
+        } else {
+            "BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_AND_GAPS"
+        };
         if *announced != strategy
+            || limits["candidatePairProbePolicy"] != probes
             || limits.get("v3FeeRounding") != (version >= 200).then_some(&rounding)
             || limits.get("singleRouteCostSeedOrder") != (version >= 197).then_some(&fee_order)
             || limits.get("finalCandidateRetentionPolicy") != (version >= 196).then_some(&direct)

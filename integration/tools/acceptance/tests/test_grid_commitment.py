@@ -130,18 +130,27 @@ class EvmCommitmentTest(unittest.TestCase):
         sign()
         self.assertEqual(q, self.grid['rows'][0]['response'])
         original = limits['policyVersion']
-        versions = ('quote-search-policy/200', 'quote-search-policy/201', 'quote-search-policy/202')
+        versions = tuple(f'quote-search-policy/{i}' for i in range(200, 204))
         if original in versions:
-            # These revisions have identical limits, but not interchangeable
-            # strategy IDs, even when all downstream commitments are rebuilt.
+            # Use valid limits for the other version to isolate the strategy
+            # mismatch, even when all downstream commitments are rebuilt.
+            probes = limits['candidatePairProbePolicy']
+            legacy = 'BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_AND_GAPS'
+            tails = 'BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_GAPS_AND_TAILS'
             for other in versions:
                 if other == original:
                     continue
                 limits['policyVersion'] = other
+                limits['candidatePairProbePolicy'] = tails if other == 'quote-search-policy/203' else legacy
                 sign()
                 with self.assertRaisesRegex(ValueError, 'search policy'):
                     verify(grid, self.cap, self.cap_sha, self.vm)
             limits['policyVersion'] = original
+            limits['candidatePairProbePolicy'] = legacy if probes == tails else tails
+            sign()
+            with self.assertRaisesRegex(ValueError, 'candidatePairProbePolicy|fixed search limits'):
+                verify(grid, self.cap, self.cap_sha, self.vm)
+            limits['candidatePairProbePolicy'] = probes
         limits['maxHops'] += 1
         sign()
         with self.assertRaises(ValueError):

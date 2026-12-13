@@ -498,9 +498,9 @@ pub struct SearchResult {
     pub max_labels_per_token: usize,
     pub dropped_labels: usize,
 }
-pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V40";
+pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V41";
 pub const MAX_CAPACITY_REFINEMENT_PROBES: usize = 4;
-pub const CANDIDATE_PAIR_PROBE_POLICY: &str = "BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_AND_GAPS";
+pub const CANDIDATE_PAIR_PROBE_POLICY: &str = "BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_GAPS_AND_TAILS";
 const CAPACITY_REFINEMENT_CUTOFF: &str = "CAPACITY_REFINEMENT_CUTOFF";
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -737,15 +737,15 @@ fn best_disjoint_pair<'a, 'p>(
             alternative_amounts.push((left, right, min, max.clone()));
         }
     }
-    for (left, right, min, max) in alternative_amounts {
+    for &(left, right, ref min, ref max) in &alternative_amounts {
         if !check_deadline()? {
             break;
         }
         // A shallow pool can improve a small portion without improving an
         // even split. Use the legal interval to price skewed integer sizes.
-        let quarter = (&max - &min) / 4u8;
-        for amount in [&min + &quarter, &max - &quarter, min, max] {
-            price_pair(left, right, &amount)?;
+        let quarter = (max - min) / 4u8;
+        for amount in [&(min + &quarter), &(max - &quarter), min, max] {
+            price_pair(left, right, amount)?;
         }
     }
     for (left, right, lower, upper) in unpriced_gaps {
@@ -756,6 +756,24 @@ fn best_disjoint_pair<'a, 'p>(
         // larger probe can complete the order when both fills fall short.
         for amount in [(&lower + &upper) / 2u8, lower, upper] {
             price_pair(left, right, &amount)?;
+        }
+    }
+    // A shallow pool can win strictly between a boundary and the first
+    // quartile. Only spend extra probes if pruning could hide that pool
+    // from allocation. Finish each scale across pairs before going finer.
+    if routes.len() - first_other > other_slots {
+        for divisor in [8u8, 16] {
+            for &(left, right, ref min, ref max) in &alternative_amounts {
+                if !check_deadline()? {
+                    return Ok((best, comparisons_limited));
+                }
+                let offset = (max - min) / divisor;
+                if offset.is_zero() {
+                    continue;
+                }
+                price_pair(left, right, &(min + &offset))?;
+                price_pair(left, right, &(max - &offset))?;
+            }
         }
     }
     Ok((best, comparisons_limited))

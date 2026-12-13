@@ -7,6 +7,9 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
 import joint_quote_window as joint
 
+LEGACY_PROBES = "BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_AND_GAPS"
+TAIL_PROBES = "BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_GAPS_AND_TAILS"
+
 
 class QuoteWindowTest(unittest.TestCase):
     def setUp(self):
@@ -37,6 +40,7 @@ class QuoteWindowTest(unittest.TestCase):
 
     def test_shared_budget_accumulates_across_bases_but_not_across_search_kinds(self):
         self.quote["searchPolicyLimits"] = dict(policyVersion="quote-search-policy/194",
+            candidatePairProbePolicy=LEGACY_PROBES,
             sharedV2BranchSearch=dict(maxEvaluations=256, largeBranchParts=32),
             sharedV2DagIntegerSearch=dict(maxOrderAtoms=32, maxReplays=64),
             sharedV2DagRefinement=dict(maxReplays=32, policy="ROUND_ROBIN_ADAPTIVE_INTEGER_TRANSFERS"))
@@ -65,6 +69,7 @@ class QuoteWindowTest(unittest.TestCase):
 
     def test_direct_retention_strategy_and_policy_are_committed_together(self):
         limits = dict(policyVersion="quote-search-policy/196",
+            candidatePairProbePolicy=LEGACY_PROBES,
             finalCandidateRetentionPolicy="KEEP_FULL_FALLBACK_AND_SPLIT_COVER_THEN_MISSING_FULL_DIRECT",
             sharedV2BranchSearch=dict(maxEvaluations=256, largeBranchParts=32),
             sharedV2DagIntegerSearch=dict(maxOrderAtoms=32, maxReplays=64),
@@ -142,8 +147,7 @@ class QuoteWindowTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "invalid V3 fee rounding policy"):
             joint.audit_shared_search(self.quote)
         limits["v3FeeRounding"]["maxProposalsPerPair"] = 2
-        # The reachability and pool competition revisions add no limit
-        # fields. Bind each revision to its own pair of strategy IDs.
+        # Bind each revision to its own pair of strategy IDs and probe policy.
         for revision, expected, stale in (
             (200, ("FORWARD_TOKEN_BEAM_V38", "REVERSE_TOKEN_BEAM_V63"),
                   ("FORWARD_TOKEN_BEAM_V39", "REVERSE_TOKEN_BEAM_V64")),
@@ -151,23 +155,32 @@ class QuoteWindowTest(unittest.TestCase):
                   ("FORWARD_TOKEN_BEAM_V40", "REVERSE_TOKEN_BEAM_V65")),
             (202, ("FORWARD_TOKEN_BEAM_V40", "REVERSE_TOKEN_BEAM_V65"),
                   ("FORWARD_TOKEN_BEAM_V39", "REVERSE_TOKEN_BEAM_V64")),
+            (203, ("FORWARD_TOKEN_BEAM_V41", "REVERSE_TOKEN_BEAM_V66"),
+                  ("FORWARD_TOKEN_BEAM_V40", "REVERSE_TOKEN_BEAM_V65")),
         ):
             limits["policyVersion"] = f"quote-search-policy/{revision}"
+            limits["candidatePairProbePolicy"] = TAIL_PROBES if revision == 203 else LEGACY_PROBES
             for direction, kind in enumerate(("EXACT_IN", "EXACT_OUT")):
                 self.quote.update(kind=kind, sellAmount="71")
                 quality["candidateSearch"]["strategy"] = expected[direction]
                 commit(*expected)
                 self.assertEqual(joint.audit_shared_search(self.quote), rows)
                 self.assertEqual(joint.shared_candidate_version("dag", self.quote), "dag/7")
+                limits["candidatePairProbePolicy"] = LEGACY_PROBES if revision == 203 else TAIL_PROBES
+                commit(*expected)
+                with self.assertRaisesRegex(ValueError, "invalid candidate pair probe policy"):
+                    joint.audit_shared_search(self.quote)
+                limits["candidatePairProbePolicy"] = TAIL_PROBES if revision == 203 else LEGACY_PROBES
+                commit(*expected)
                 quality["candidateSearch"]["strategy"] = stale[direction]
                 with self.assertRaisesRegex(ValueError, "invalid shared search policy commitment"):
                     joint.audit_shared_search(self.quote)
                 commit(*stale)
                 with self.assertRaisesRegex(ValueError, "invalid shared search policy commitment"):
                     joint.audit_shared_search(self.quote)
-        quality["candidateSearch"]["strategy"] = "REVERSE_TOKEN_BEAM_V65"
+        quality["candidateSearch"]["strategy"] = "REVERSE_TOKEN_BEAM_V66"
         del limits["finalCandidateRetentionPolicy"]
-        commit("FORWARD_TOKEN_BEAM_V40", "REVERSE_TOKEN_BEAM_V65")
+        commit("FORWARD_TOKEN_BEAM_V41", "REVERSE_TOKEN_BEAM_V66")
         with self.assertRaisesRegex(ValueError, "invalid direct retention policy"):
             joint.audit_shared_search(self.quote)
 
@@ -210,7 +223,7 @@ class QuoteWindowTest(unittest.TestCase):
         quote = dict(**bound, chainKey="evm:1", kind="EXACT_IN", sellAmount="71", quality=quality,
                      routes=steps, routeKind="SHARED_PREFIX", snapshotRef=reference, costs=costs,
                      protocolViewIds={protocol + "@" + adapter: view}, validity=dict(expiresAtMs=1800),
-                     searchPolicyLimits=dict(policyVersion="quote-search-policy/193"),
+                     searchPolicyLimits=dict(policyVersion="quote-search-policy/193", candidatePairProbePolicy=LEGACY_PROBES),
                      executionBinding=binding, executionBindingHash=joint.digest(binding), quoteId=joint.digest(identity),
                      verification=dict(level="VERIFIED", success=True, executionSelectionHash=selection, planHash=plan,
                                        executionContextBlockHash="execution", evidenceId="proof"))

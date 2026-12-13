@@ -378,6 +378,8 @@ Ethereum 主网 Osaka、BPO1 和 BPO2 使用声明 `osaka` 的状态文件，并
 
 从 `quote-search-policy/202` 起，每跳允许至少两个池时，即使直达池已占满名额，搜索也会在原预算内尝试一条续路。按完整路径的收付金额比较，保留最佳全额直达，其余名额优先考虑更好的全额路径，再比分片汇率。若没有全额路径，保留一个可完成续路的池参与拆单。每跳只允许一个池时仍优先全额直达。
 
+从 `quote-search-policy/203` 起，两个互不冲突的池或路径参与拆单且候选数即将超限时，搜索在已有试算后，按可行分配区间从两端向内取八分之一、十六分之一的整数偏移量。这给只适合承接小额的池参与分配的机会。新增试算与原搜索共用预算，仍按实际金额选择已验证的分配。
+
 `GET /v1/quote-options` 报告配置上限。成功响应的 `quality.candidateSearch` 分别标记每跳池数截断和候选遍历截断，`quality.traversalBudget` 报告累计消耗。搜索截断后仍无法完成分配时，接口会返回预算错误。
 
 `config` 只有 `config-dev.yaml`、`config-test.yaml`、`config-prod.yaml` 三个完整配置文件，不使用 manifest、配置版本、文件清单或文件摘要。`make run CONFIG=config/config-test.yaml` 可选择环境；`--check-config` 只校验所选文件，不连接数据源。

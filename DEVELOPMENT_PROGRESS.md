@@ -1860,6 +1860,14 @@ Avalanche C-Chain 双地址 ExactOut 支持 LFJ v2.1 与 Uniswap V3 双向多跳
 
 [最终 Rust 回归](integration/artifacts/local/quote-round200.oKzgzI/bsuite200.log) 371 项通过、11 项忽略。[四个网格](integration/artifacts/local/quote-round200.oKzgzI/agrid200.log) 56 份 EVM、16 份本地 Bank 报价与计划和上版金额、限额、分配、路径、快照一致，Python 18 项通过。离线原合约与 Bank 数学核对通过。Geth 并行回放分别出现报价过期和限流，保留原时限和断言，[错开 Rust 回归后复跑](integration/artifacts/local/quote-round200.oKzgzI/cgeth200.log) 双向均通过，前端连同归档共核对 4 份报价，拒绝 152 份错配输入。独立复审与验收通过。未证明高负载 SLO 或全局最优。
 
+### 最佳兑换量第七十二轮（2026-12-13）
+
+按 WP12、WP13 补齐候选截断前的小额拆单试算。两个大池 A、C 与小池 B 竞争两个名额时，均分、四分点和端点可能都不适合 B。[旧版运行](integration/artifacts/local/quote-round201.G56Olp/abase201.log) 的新用例在 ExactIn 未找到 B 时失败。策略 /203 在候选即将被裁剪时，对原试算后的可行区间从两端追加 1/8、1/16 偏移，复用试算缓存和现有预算，保留已验证的最佳分配。
+
+[三池回归](dex-router/crates/routing/tests/token_beam.rs) 双向均保留 A+B，分配合计 10,000。轮换池顺序后结果仍优于 A+C 的 10,001 种整数分配，只有一个名额时仍保留整单 A。独立穷举三对池，A+C 最佳收 9,894、付 10,108。以 B 分得 625 为例，A+B 收 9,932、付 10,072。这是独立复算的探点，距两池最优仍分别差 5、7 个原子单位，未宣称报价达到全局最优。
+
+[Rust 回归与四组快照](integration/artifacts/local/quote-round201.G56Olp/asuite201.log) 常规 372 项通过、11 项忽略，另显式运行的 4 项通过，金额、限额、路径、分配和快照与上版一致。首次 Python 校验缺少尚未生成的 VM 报告。[改按依赖顺序复验](integration/artifacts/local/quote-round201.G56Olp/aparity201.log) 56 份 EVM 离线原合约、16 份本地 Bank 数学核对及 Python 18 项均通过。[Geth 与前端联验](integration/artifacts/local/quote-round201.G56Olp/ageth201.log) 含归档共 4 份报价通过，拒绝 152 份错配输入。独立复审和验收通过，现场验收后置。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

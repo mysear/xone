@@ -34,9 +34,11 @@ PROCESS_LIMITS = '3cfbc4797cca5e507f9328d23ea541bb1b9171486794d02e94ff7e0b5867a0
 def _request_hash(req, q, out, process):
     limits = q['searchPolicyLimits']
     version = limits['policyVersion']
-    _require(version in {f'quote-search-policy/{i}' for i in range(192, 203)}, 'search version')
+    _require(version in {f'quote-search-policy/{i}' for i in range(192, 204)}, 'search version')
     revision = int(version.split('/')[1])
-    if revision == 202:
+    if revision == 203:
+        forward, reverse = 'FORWARD_TOKEN_BEAM_V41', 'REVERSE_TOKEN_BEAM_V66'
+    elif revision == 202:
         forward, reverse = 'FORWARD_TOKEN_BEAM_V40', 'REVERSE_TOKEN_BEAM_V65'
     elif revision == 201:
         forward, reverse = 'FORWARD_TOKEN_BEAM_V39', 'REVERSE_TOKEN_BEAM_V64'
@@ -50,6 +52,12 @@ def _request_hash(req, q, out, process):
     engine = 'xone-router-exact-out/0.1' if out else 'xone-router/0.1'
     base = dict(limits)
     del base['policyVersion']
+    if revision >= 203:
+        _require(limits.get('candidatePairProbePolicy') == 'BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_GAPS_AND_TAILS',
+                 'candidatePairProbePolicy')
+        # Restore only this checked field for the /192 fingerprint. The
+        # request commitment below still uses the actual, unmodified limits.
+        base['candidatePairProbePolicy'] = 'BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_AND_GAPS'
     for first, key, expected in (
         (192, 'sharedV2DagIntegerSearch', dict(maxOrderAtoms=32, maxReplays=64)),
         (193, 'sharedV2DagRefinement', dict(maxReplays=32, policy=(
