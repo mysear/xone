@@ -18,7 +18,7 @@ import urllib.request
 
 from candidate_cost_http import check_adjusted_quote
 from evm_dynamic_fee_http import ROOT, check_cached_quote, require
-from joint_quote_window import COMPARISON_POLICIES, quote_quality, shared_candidate_version
+from joint_quote_window import COMPARISON_POLICIES, audit_shared_search, quote_quality, shared_candidate_version
 from native_valuation_http import prepare
 from native_valuation_vectors import digest
 
@@ -87,13 +87,19 @@ def audit_execution_binding(request, quote, pools):
 
 
 def audit_shared_suffix(quote, pools, exact_out=False):
-    evidence = quote['quality']['sharedSuffix']
+    # The best merged suffix can be seeded by the other branch order. Replay
+    # the one bound to the selected ordered plan, even when it is not first.
+    quality = quote['quality']
+    entries = [quality['sharedSuffix']] + [
+        row for row in quality.get('sharedExecutionCandidates', []) if row['flow'] == 'sharedSuffix']
+    version = shared_candidate_version('suffix', quote)
+    for row in entries:
+        require(row['scope'] == 'SNAPSHOT_SHARED_V2_SUFFIX_REPLAY'
+                and row['candidateHash'] == digest([
+                    f'xone-shared-v2-{version}', row['basisPlanHash'], row['candidate']
+                ]), 'Invalid shared suffix commitment')
+    evidence, = [row for row in entries if row['basisPlanHash'] == quote['planHash']]
     candidate = evidence['candidate']
-    require(evidence['scope'] == 'SNAPSHOT_SHARED_V2_SUFFIX_REPLAY'
-            and evidence['basisPlanHash'] == quote['planHash']
-            and evidence['candidateHash'] == digest([
-                'xone-shared-v2-suffix/3', quote['planHash'], candidate
-            ]), 'Shared suffix was detached from the selected snapshot plan')
     state = {pool['pool_id']: [int(pool['reserve0']), int(pool['reserve1'])]
              for pool in pools}
 
@@ -165,6 +171,89 @@ def audit_shared_suffix(quote, pools, exact_out=False):
             'Shared candidate input is not conserved')
 
 
+def audit_ordered_budget(q, mode):
+    quality = q['quality']
+    ranking = quality['costRanking']
+    optimizer, allocation = ranking['optimizer'], quality['allocationSearch']
+    rows = ranking['candidateExecutions']
+    reasons = ranking['unavailableReasons']
+    cap = 1 if mode == 'budget' else 16
+    attempts = ranking['simulationAttempts']
+    interrupted = optimizer['interrupted_candidates']
+    dominated = optimizer.get('zero_fee_dominated_candidates', 0)
+    singles = sum('splitExecutor' not in row for row in rows.values())
+    require(audit_shared_search(q) is not None and allocation['gridPlanCountExact']
+            and allocation['gridPlanCountLowerBound'] == 4
+            and ranking['maxSimulationPlans'] == q['searchPolicyLimits']['evmCandidateCostMaxPlans'] == cap
+            and len(rows) <= attempts <= cap
+            and optimizer['evaluated_candidates'] == optimizer['priced_candidates']
+            + optimizer['unavailable_candidates'] + dominated
+            and allocation['evaluations'] == optimizer['evaluated_candidates'] + interrupted
+            and optimizer['execution_rejected_candidates'] == 0, 'ordered evaluation accounting')
+    require(ranking['simulationBudgetExhausted'] is bool(interrupted)
+            and ('PRICING_INTERRUPTED' in quality['budgetReasons']) is bool(interrupted)
+            and ('SIMULATION_LIMIT' in quality['budgetReasons']) is bool(reasons.get('MAX_SIMULATION_PLANS'))
+            and (not reasons.get('MAX_SIMULATION_PLANS') or attempts == cap)
+            and attempts == len(rows) + reasons.get('SIMULATION_ATTEMPT_DEADLINE', 0)
+            + reasons.get('SIMULATION_BUSY', 0) + reasons.get('SIMULATION_DEADLINE_EXHAUSTED', 0),
+            'candidate budget disclosure')
+    if mode == 'budget':
+        require(singles == len(rows) == attempts == 1 and interrupted == 1
+                and reasons == {'MAX_SIMULATION_PLANS': 1}
+                and len(q['routes']) == 1 and q['planHash'] in rows
+                and allocation['unattemptedSingleRoutes'] == 1
+                and optimizer['best_single_route']['selected_improvement_token_units'] == '0',
+                'single execution budget did not preserve the priced baseline')
+        return
+    require(allocation['singleRouteEvaluations'] == 2 and allocation['gridRefinementEvaluations'] == 2
+            and 1 <= singles <= 2 and singles + dominated >= 2, 'incomplete direct route coverage')
+    if mode == 'missing-executor':
+        require(len(rows) == singles and reasons['EXECUTION_ADAPTER_UNSUPPORTED'] ==
+                optimizer['unavailable_candidates'] == optimizer['evaluated_candidates'] - singles - dominated
+                and optimizer['unavailable_candidates'] >= 2, 'missing split executor coverage')
+    else:
+        require(len(rows) - singles >= 2 and optimizer['evaluated_candidates'] == len(rows) + dominated,
+                'incomplete priced or unpriced split coverage')
+
+
+def audit_ordered_comparison(q, request, scores):
+    ranking = q['quality']['costRanking']
+    rows = ranking['candidateExecutions']
+    out = q['kind'] == 'EXACT_OUT'
+    best = min if out else max
+    single = best((key for key, row in rows.items() if 'splitExecutor' not in row), key=scores.get)
+    execution = rows[single]
+    input_amount, output = (execution['outcome'][key] for key in ('actual_input_consumed', 'actual_buy_amount'))
+    winner, baseline = scores[q['planHash']], scores[single]
+    gain = baseline - winner if out else winner - baseline
+    fee = baseline - int(input_amount) if out else int(output) - baseline
+    row = q['quality']['orderedSingleRouteComparison']
+    plan = row['singlePlan']
+    route, = plan['allocation']['routes']
+    pools = [edge['pool_id'] for edge in route.get('path', route)['edges']]
+    require(plan['plan_hash'] == single == digest({k: v for k, v in plan.items() if k != 'plan_hash'})
+            and plan['snapshot'] == q['snapshotRef'] and plan['economic_policy_hash'] == q['economicPolicyHash']
+            and plan['context'] == dict(chain_key=request['chainKey'], caller=request['caller'],
+                recipient=request['recipient'], sell_token=request['sellToken'], buy_token=request['buyToken'],
+                slippage_bps=request['slippageBps'], deadline_ms=q['validity']['expiresAtMs'])
+            and route['amount_in'] == input_amount and route['amount_out'] == output
+            and pools == ranking['optimizer']['best_single_route']['pools']
+            and gain > 0 and str(gain) == ranking['optimizer']['best_single_route']['selected_improvement_token_units'],
+            'incorrect single plan or net improvement')
+    expected = dict(scope='EVALUATED_ORDERED_EVM_SINGLE_ROUTES', mode=q['kind'], quoteViewId=q['quoteViewId'],
+                    requestHash=q['requestHash'], selectedPlanHash=q['planHash'],
+                    selectedExecutionHash=digest(rows[q['planHash']]), token=request['sellToken' if out else 'buyToken'],
+                    priceBookHash=ranking['priceBookHash'], publicationRevision=ranking['publicationRevision'],
+                    singlePlan=plan, singlePlanHash=single, singleBindingHash=execution['bindingHash'],
+                    singleExecutionHash=digest(execution), pools=pools, input=input_amount, output=output,
+                    feeAtoms=str(fee), objectiveAtoms=str(baseline), selectedObjectiveAtoms=str(winner),
+                    improvementAtoms=str(gain))
+    seal = digest(expected)
+    require(row == dict(expected, comparisonHash=seal)
+            and q['costs']['sourceEvidence']['orderedSingleRouteComparisonHash'] == seal,
+            'ordered comparison does not bind executed candidates')
+
+
 def scenario(binary, bank_path, report, directory, mode):
     binding = report['binding']
     tokens = binding['cases'][0]['legs'][0]['tokens']
@@ -211,9 +300,11 @@ def scenario(binary, bank_path, report, directory, mode):
                 ranking = q['quality']['costRanking']
                 q = q | q['quality'].get('orderedExecution', {})
                 rows = ranking['candidateExecutions']
-                require(len(q['routes']) == 2 and len({r.get('path', r)['edges'][-1]['pool_id'] for r in q['routes']}) == 1, 'expected shared final pool')
-                audit_shared_suffix(q, binding['pools'], exact)
-                require(ranking['optimizer']['evaluated_candidates'] == 4 and ranking['costAdjustmentApplied'] == (mode in ('priced', 'approval', 'reset-approval', 'wrap', 'wrap-approval', 'wrap-reset', 'wrap-router-reset', 'wrap-router-approval')), 'partial pricing influenced ranking')
+                audit_ordered_budget(q, mode)
+                if mode != 'budget':
+                    require(len(q['routes']) == 2 and len({r.get('path', r)['edges'][-1]['pool_id'] for r in q['routes']}) == 1, 'expected shared final pool')
+                    audit_shared_suffix(q, binding['pools'], exact)
+                require(ranking['costAdjustmentApplied'] is (mode in ('priced', 'budget', 'approval', 'reset-approval', 'wrap', 'wrap-approval', 'wrap-reset', 'wrap-router-reset', 'wrap-router-approval')), 'partial pricing influenced ranking')
                 require(ranking['completeQuoteCostRanking'] is False and q['verification']['level'] == 'INDICATIVE', 'unsupported verification scope')
                 selected = rows.get(q['planHash'])
                 require(selected == ranking['selectedExecution'], 'selected evidence mismatch')
@@ -222,9 +313,11 @@ def scenario(binary, bank_path, report, directory, mode):
                 else:
                     require(q['costs']['bindingHash'] == selected['bindingHash'] and q['costs']['gasNative'] == selected['costs']['gasNative'], 'selected fee disclosure mismatch')
                 if mode == 'missing-executor':
-                    require(ranking['unavailableReasons'].get('EXECUTION_ADAPTER_UNSUPPORTED') == 2 and selected is None, 'missing split executor coverage')
-                if mode == 'budget':
-                    require(ranking['simulationBudgetExhausted'] and len(rows) == 1, 'candidate budget ignored')
+                    require(selected is None, 'missing split executor produced execution evidence')
+                if mode == 'budget' or not ranking['costAdjustmentApplied']:
+                    require('orderedSingleRouteComparison' not in q['quality']
+                            and 'orderedSingleRouteComparisonHash' not in (q['costs'].get('sourceEvidence') or {}),
+                            'unexpected ordered comparison')
                 if wrapping:
                     audit_wrap(rows, bank, mode, exact, q, selected)
                     continue
@@ -233,7 +326,6 @@ def scenario(binary, bank_path, report, directory, mode):
                     continue
                 if mode != 'priced':
                     continue
-                require(len(rows) == 4 and sum('splitExecutor' in row for row in rows.values()) == 2, 'direct/split coverage')
                 scores = {}
                 for plan, row in rows.items():
                     costs, outcome = row['costs'], row['outcome']
@@ -251,15 +343,23 @@ def scenario(binary, bank_path, report, directory, mode):
                                 and costs['approvalNative'] == '0', 'batch caller allowance not reconciled')
                     else:
                         require(approval['status'] == 'UNKNOWN' and costs['approvalNative'] is None, 'absent direct probe priced')
-                    scores[plan] = int(economics['feeAdjustedSellAmount' if exact else 'feeAdjustedBuyAmount'])
+                    tx = row['transactionContext']
+                    env_block = report['executionBank']['runs'][0]['execution_environment']
+                    debit = outcome['execution']['gas_used'] * min(int(tx['gas_price']),
+                        int(env_block['base_fee']) + int(tx['max_priority_fee_per_gas']))
+                    fee = (debit + 2) // 3 if exact else (debit * 3 + 1) // 2
+                    scores[plan] = int(outcome['actual_input_consumed']) + fee if exact else int(outcome['actual_buy_amount']) - fee
+                    require(str(debit) == costs['payerNetNativeDebit'] == economics['payerNetNativeDebit']
+                            and str(scores[plan]) == economics['feeAdjustedSellAmount' if exact else 'feeAdjustedBuyAmount'],
+                            'ordinary gas or fee conversion mismatch')
                 require(scores[q['planHash']] == (min if exact else max)(scores.values()), 'wrong fee-adjusted winner')
+                audit_ordered_comparison(q, info[key], scores)
         finally:
             process.terminate()
             process.wait(timeout=10)
 
 
 def audit_wrap(rows, bank, mode, exact, quote, selected):
-    require(len(rows) == 4 and sum('splitExecutor' in r for r in rows.values()) == 2, 'wrap candidate coverage')
     runs = bank['sequences'][0]['runs']
     deposit = runs[0]
     scores = {}
@@ -312,7 +412,6 @@ def audit_wrap(rows, bank, mode, exact, quote, selected):
 
 
 def audit_approval(rows, bank, mode, exact, quote, selected):
-    require(len(rows) == 4 and sum('splitExecutor' in row for row in rows.values()) == 2, 'approval candidate coverage')
     runs = bank['sequences'][0]['runs']
     first, approval, last = runs[0], runs[-2], runs[-1]
     scores = {}

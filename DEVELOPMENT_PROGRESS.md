@@ -1834,6 +1834,16 @@ Avalanche C-Chain 双地址 ExactOut 支持 LFJ v2.1 与 Uniswap V3 双向多跳
 
 [报价组件](integration/artifacts/local/quote-round197.RQOaMr/asuite197.log) 与上述回放合计 220 项通过、8 项默认忽略。[前端](integration/artifacts/local/quote-round197.RQOaMr/afront197.log) 77 项通过。[联调](integration/artifacts/local/quote-round197.RQOaMr/abridge197.log) 用接口返回的 6 份实际报价检查前端费用和执行绑定，拒绝 28 份变异。链与池展示元数据从报价执行步骤构造。[复跑说明](dex-router/README.md#solana-多跳与拆单的费用复核)。
 
+### 最佳兑换量第六十九轮（2026-12-13）
+
+按 §23.9 补齐 [普通 EVM 拆单与单路径的费用后对照](dex-router/crates/quote-api/src/candidate_costs/shared_baseline.rs)。直接使用同批仿真中已成功计价的最佳单路径，不额外占用仿真次数。对照包含单路径计划、实际收付、费用、双方执行摘要及净额差，通过费用摘要绑定到报价 ID。[前端](frontend/src/model.js) 核对两份执行原件、估值和选案。仅覆盖本地交换执行费与 Arbitrum L1 数据费估计。共享执行保留原有对照，单路获选、缺价或独立验证回退后无可比依据时不发布普通拆单收益。
+
+[本地 Arbitrum 双池原合约回放](integration/artifacts/local/quote-round198.aAq0Ty/split/report.json) 12 份报价、132 笔候选。按 ZERO_FOR_ONE、ONE_FOR_ZERO 排列，ExactIn 净额多收 1,332、1,347 个原子单位，ExactOut 少付 1,359、1,371 个。提高拆单数据费或仿真上限仅为一次时，均选单路径。[原单路](integration/artifacts/local/quote-round198.aAq0Ty/legacy/report.json) 12 份、20 笔和[繁忙恢复](integration/artifacts/local/quote-round198.aAq0Ty/busy/report.json) 8 份、36 笔均通过。[整数域对照](integration/artifacts/local/quote-round198.aAq0Ty/bound.json) 显示 16 次预算内最佳已执行毛额均达到样本最优，单次预算仍有差距。使用模拟费用节点和测试价本，未证明全局净额最优，未广播交易。
+
+[首次 V2 回放](integration/artifacts/local/quote-round198.aAq0Ty/av2198.log) 发现旧脚本只接受第一份共享后缀，且按四个网格方案固定执行次数。[修订校验](integration/tools/acceptance/ordered_split_http.py) 核对候选摘要后按计划哈希找到相应后缀，并逐项核账网格外分配、剪枝和预算中断。[普通 V2](integration/artifacts/local/quote-round198.aAq0Ty/v2b/report.json) 16 份报价、196 笔候选通过。两种金额模式在 16 次预算下分别多收 838648603889999804、少付 982762220334391751 个原子单位。[前端联调](integration/artifacts/local/quote-round198.aAq0Ty/bv2bridge198.log) 用执行步骤构造链和池元数据，拒绝 42 份变异。
+
+包装原生币前 16 个场景通过，末两组出现仿真超时和繁忙，导致一次报价无已计价候选。[按原预算复跑](integration/artifacts/local/quote-round198.aAq0Ty/bretrywrap198.log) 两组双向共 4 个场景全部通过，未调整生产超时，仍需关注繁忙时的可用性。Rust 301 项通过、8 项忽略，前端 78 项通过。独立审查及验收通过。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

@@ -157,7 +157,7 @@ contract ApprovedToken is ReferenceToken {
   return {h,from,recipient,tokens,router,sell,buy,context,pools};
 }
 
-const {checkRanking,checkSplitRanking}=require('./arbitrum_v3_oracle.cjs');
+const {checkRanking,checkSplitRanking,checkOrderedComparison}=require('./arbitrum_v3_oracle.cjs');
 const {once}=require('node:events');
 
 function decodeSwap({name,args:[params]}) {
@@ -320,6 +320,40 @@ async function captureQuote(setup, scenario, ready, exactOut, reverse, contentio
   return {q,req,inquiries,post,tokens,mode,direction,prefix,reverse,exactOut,amount,contention,startedAtMs};
 }
 
+async function checkComparisonView(q,req,comparison) {
+  const {orderedSingleRouteRows,executionBindingMatches}=await import('../../../frontend/src/model.js');
+  const fields={...req,kind:req.mode};
+  const steps=q.executionBinding.steps;
+  const view={chainKey:req.chainKey,viewId:q.quoteViewId,
+    pools:steps.map(s=>({...s,available:true})),
+    protocolViews:steps.map(s=>({...s,viewId:s.protocolViewId,ready:true}))};
+  assert(await executionBindingMatches(fields,q,view),'frontend rejected the execution binding');
+  const rows=await orderedSingleRouteRows(fields,q);
+  if(!comparison) {
+    assert.deepEqual(rows,[]);
+    return;
+  }
+  assert.equal(rows.length,2);
+  assert(rows[0][1].includes(comparison.singleObjectiveAtoms));
+  assert(rows[0][1].includes('L1 数据费估计'));
+  const change=req.mode==='EXACT_OUT'?'少付':'多收';
+  assert(rows[1][1].includes(change+' '+comparison.improvementAtoms+'（最小单位）'));
+  const mutations={
+    missing:x=>delete x.quality.orderedSingleRouteComparison,
+    gain:x=>x.quality.orderedSingleRouteComparison.improvementAtoms='0',
+    plan:x=>x.quality.orderedSingleRouteComparison.singlePlan.allocation.routes[0].amount_in='1',
+    singleFee:x=>x.quality.costRanking.candidateExecutions[comparison.singlePlanHash].costs.l1DataNative='0',
+    selectedFee:x=>x.quality.costRanking.selectedExecution.costs.l1DataNative='0',
+    seal:x=>x.costs.sourceEvidence.orderedSingleRouteComparisonHash='0'.repeat(64),
+  };
+  for(const [name,change] of Object.entries(mutations)) {
+    const altered=structuredClone(q);
+    change(altered);
+    assert.equal(await executionBindingMatches(fields,altered,view),false,name);
+  }
+  return {...comparison,frontendMutationsRejected:Object.keys(mutations)};
+}
+
 async function replay(provider,setup,scenario,ready,record) {
   const {quoteFeesMatch,arbitrumCommitmentMatches,quoteBudgetText}=await import('../../../frontend/src/model.js');
   const {q,req,inquiries,post,tokens,mode,direction,prefix,reverse,exactOut,amount,contention,startedAtMs}=record;
@@ -425,7 +459,10 @@ async function replay(provider,setup,scenario,ready,record) {
   const ranking=split?checkSplitRanking({q,sim,req,reverse,sourceFee,candidates,expensive,budget,
     ...(contention?{contention,maxPlans:busyPlans}:{})})
     :single?undefined:checkRanking({q,sim,req,reverse,fee,expensive,sourceFee,baseline});
+  const comparison=checkOrderedComparison(q,req,candidates,ranking?.scores);
+  const orderedComparison=await checkComparisonView(q,req,comparison);
   return {scenario:contention??scenario.name,mode,direction,verifiedQuoteError,verifiedSimulationError,frontendFeesMatched:true,
+    orderedComparison,
     ...(contention?{requestHash:q.requestHash,quoteId:q.quoteId,priced,startedAtMs,
       expiresAtMs:q.validity.expiresAtMs,unavailableReasons:cost.unavailableReasons}:{}),
     input:q.consumedIn,output:q.grossBuyAmount,feeAtoms:q.feeAdjustedAmount.feeAtoms,budgetText,

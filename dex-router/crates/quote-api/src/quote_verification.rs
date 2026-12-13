@@ -381,6 +381,8 @@ impl Api {
             }
             if let Some(preferred) = comparison.ranked.first() {
                 preferred.apply(&selected, response, ordered.single.as_ref())?;
+            } else {
+                candidate_costs::publish_ordered_baseline(response, selected.context(), ordered.single.as_ref())?;
             }
             return Ok((None, None));
         };
@@ -449,10 +451,11 @@ impl Api {
         if comparison.ranked.is_empty() && comparison.gross_fallback.is_empty()
             && ordered.is_empty() && !comparison.refinement_deadline_hit
         {
-            return self
+            let evidence = self
                 .verify_execution(&backend, &selected, response, None, deadline)
-                .await
-                .map(|evidence| (Some(evidence), None));
+                .await?;
+            candidate_costs::publish_ordered_baseline(response, selected.context(), ordered.single.as_ref())?;
+            return Ok((Some(evidence), None));
         }
         self.verify_ranked_executions(
             &backend, &selected, comparison, ordered, ordered_execution_available, response, deadline,
@@ -588,6 +591,9 @@ impl Api {
                         quality["orderedExecutionAvailable"] = false.into();
                     }
                     if !shared {
+                        candidate_costs::publish_ordered_baseline(
+                            response, execution.context(), ordered.single.as_ref(),
+                        )?;
                         if let Some(code) = shared_failure {
                             response["quality"]["costRanking"]["sharedVerificationFallback"] = code.into();
                         }

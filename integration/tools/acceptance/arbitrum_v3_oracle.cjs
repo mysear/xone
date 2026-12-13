@@ -1,6 +1,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const {createHash} = require('node:crypto');
 
 const Q96 = 1n << 96n;
 const million = 1_000_000n;
@@ -215,4 +216,81 @@ function checkSplitRanking({q,sim,req,reverse,sourceFee,candidates,expensive,bud
   return {grid,bestGrid,netWinner:winner.planHash,scores};
 }
 
-module.exports = {checkRanking,checkSplitRanking,swap};
+// Recreate the Rust commitments independently of the frontend, retaining u64
+// values parsed as bigint. All object keys in this replay are ASCII.
+function digest(value) {
+  function encode(v) {
+    if (typeof v === 'bigint') return String(v);
+    if (typeof v === 'number') assert(Number.isSafeInteger(v));
+    if (Array.isArray(v)) return '['+v.map(encode).join(',')+']';
+    if (v && typeof v === 'object')
+      return '{'+Object.keys(v).sort().map(k=>JSON.stringify(k)+':'+encode(v[k])).join(',')+'}';
+    return JSON.stringify(v);
+  }
+  const canonical = encode(value).replace(/[<>&\u2028\u2029]/g,ch=>
+    '\\u'+ch.charCodeAt(0).toString(16).padStart(4,'0'));
+  return createHash('sha256').update(canonical).digest('hex');
+}
+
+function checkOrderedComparison(q,req,candidates,scores) {
+  const ranking = q.quality.costRanking;
+  const row = q.quality.orderedSingleRouteComparison;
+  const seal = q.costs.sourceEvidence.orderedSingleRouteComparisonHash;
+  if (q.routes.length === 1) {
+    assert.equal(row,undefined);
+    assert.equal(seal,undefined);
+    return;
+  }
+  // Scores use actual Ganache balance changes and receipt gas plus the
+  // separately modeled poster debit. Do not pick the reference via the API.
+  const exactOut = req.mode === 'EXACT_OUT';
+  const byPlan = new Map(candidates.map(c=>[c.planHash,c]));
+  const singles = scores.filter(s=>byPlan.get(s.planHash).legs.length===1);
+  assert(singles.length>0);
+  const best = singles.reduce((a,b)=>
+    (exactOut ? BigInt(a.net)<BigInt(b.net) : BigInt(a.net)>BigInt(b.net)) ? a : b);
+  const winner = scores.find(s=>s.planHash===q.planHash);
+  const delta = BigInt(winner.net)-BigInt(best.net);
+  const improvement = exactOut ? -delta : delta;
+  assert(improvement>0n);
+  const receipt = byPlan.get(best.planHash);
+  const execution = ranking.candidateExecutions[best.planHash];
+  assert.deepEqual(ranking.selectedExecution,ranking.candidateExecutions[q.planHash]);
+  assert.equal(execution.bundleHash,ranking.selectedExecution.bundleHash);
+  const {comparisonHash,...body} = row;
+  const {plan_hash,...plan} = row.singlePlan;
+  assert.equal(digest(body),comparisonHash);
+  assert.equal(comparisonHash,seal);
+  assert.equal(plan_hash,best.planHash);
+  assert.equal(digest(plan),plan_hash);
+  assert.deepEqual(plan.context,{chain_key:req.chainKey,caller:req.caller,recipient:req.recipient,
+    sell_token:req.sellToken,buy_token:req.buyToken,slippage_bps:req.slippageBps,deadline_ms:q.validity.expiresAtMs});
+  assert.deepEqual(plan.snapshot,q.snapshotRef);
+  assert.equal(plan.economic_policy_hash,q.economicPolicyHash);
+  const {routes} = plan.allocation;
+  assert.equal(routes.length,1);
+  assert.equal(routes[0].amount_in,receipt.input);
+  assert.equal(routes[0].amount_out,receipt.output);
+  assert.deepEqual((routes[0].path??routes[0]).edges.map(e=>e.pool_id),[receipt.pool]);
+  if (exactOut) {
+    assert.equal(plan.allocation.input_budget,req.maxSellAmount);
+    assert.equal(plan.allocation.target_output,req.buyAmount);
+  } else {
+    assert.equal(plan.allocation.sell_amount,req.sellAmount);
+    assert.equal(plan.allocation.refund,'0');
+  }
+  assert.deepEqual(body,{
+    scope:'EVALUATED_ORDERED_EVM_SINGLE_ROUTES',mode:req.mode,quoteViewId:q.quoteViewId,
+    requestHash:q.requestHash,selectedPlanHash:q.planHash,selectedExecutionHash:digest(ranking.selectedExecution),
+    token:exactOut?req.sellToken:req.buyToken,priceBookHash:ranking.priceBookHash,
+    publicationRevision:ranking.publicationRevision,singlePlan:row.singlePlan,singlePlanHash:best.planHash,
+    singleBindingHash:execution.bindingHash,singleExecutionHash:digest(execution),pools:[receipt.pool],
+    input:receipt.input,output:receipt.output,feeAtoms:best.feeAtoms,objectiveAtoms:best.net,
+    selectedObjectiveAtoms:winner.net,improvementAtoms:String(improvement),
+  });
+  assert.equal(ranking.optimizer.best_single_route.selected_improvement_token_units,String(improvement));
+  return {singlePlanHash:best.planHash,singleObjectiveAtoms:best.net,selectedObjectiveAtoms:winner.net,
+    improvementAtoms:String(improvement),comparisonHash};
+}
+
+module.exports = {checkRanking,checkSplitRanking,checkOrderedComparison,swap};

@@ -1,4 +1,4 @@
-//! Compare the final shared transaction with the optimizer's best priced
+//! Compare the final ordered or shared transaction with the best priced
 //! single route. Its local execution is not a second VERIFIED transaction.
 use super::{
     audited_cost, cost_token, fee_adjusted_objective, valuation_matches, PreferredOrdered,
@@ -15,6 +15,22 @@ fn comparable(quote: &Value) -> bool {
         && ranking["optimizer"]["best_single_route"].is_object()
 }
 
+fn ordered_comparable(quote: &Value) -> bool {
+    let ranking = &quote["quality"]["costRanking"];
+    // A promoted fallback has no optimizer single-route reference. Do not
+    // carry over the original winner's improvement or its fee assumptions.
+    quote.get("executionSelectionHash").is_none()
+        && quote["routes"]
+            .as_array()
+            .is_some_and(|routes| routes.len() > 1)
+        && ranking["costAdjustmentApplied"] == true
+        && ranking["optimizer"]["best_single_route"].is_object()
+        && matches!(
+            ranking["scope"].as_str(),
+            Some("LOCAL_EVM_TRANSACTION_EXECUTION_FEES_ONLY" | super::ARBITRUM_RANKING)
+        )
+}
+
 fn mismatch() -> xone_domain::Error {
     err("SHARED_SINGLE_ROUTE_COMPARISON_MISMATCH")
 }
@@ -27,11 +43,7 @@ pub(super) fn publish(
     if !comparable(quote) {
         return Ok(());
     }
-    let plan = match single.ok_or_else(mismatch)?.selection.as_ref() {
-        Selection::ExactIn(c) => json!(c.plan),
-        Selection::ExactOut(c) => json!(c.plan),
-    };
-    let comparison = build(quote, context, &plan)?;
+    let comparison = from_single(quote, context, single)?;
     // The selected costs digest is part of the execution binding and quote ID.
     quote["costs"]["sourceEvidence"]["sharedSingleRouteComparisonHash"] =
         comparison["comparisonHash"].clone();
@@ -39,10 +51,53 @@ pub(super) fn publish(
     Ok(())
 }
 
+fn from_single(
+    quote: &Value,
+    context: &Context,
+    single: Option<&PreferredOrdered>,
+) -> Result<Value> {
+    let plan = match single.ok_or_else(mismatch)?.selection.as_ref() {
+        Selection::ExactIn(c) => json!(c.plan),
+        Selection::ExactOut(c) => json!(c.plan),
+    };
+    build(quote, context, &plan)
+}
+
+pub(crate) fn publish_ordered(
+    quote: &mut Value,
+    context: &Context,
+    single: Option<&PreferredOrdered>,
+) -> Result<()> {
+    if !ordered_comparable(quote) {
+        return Ok(());
+    }
+    let comparison = from_single(quote, context, single)?;
+    quote["costs"]["sourceEvidence"]["orderedSingleRouteComparisonHash"] =
+        comparison["comparisonHash"].clone();
+    quote["quality"]["orderedSingleRouteComparison"] = comparison;
+    Ok(())
+}
+
+pub(crate) fn verify_ordered(quote: &Value, context: &Context) -> Result<()> {
+    let comparison = quote["quality"].get("orderedSingleRouteComparison");
+    let seal = quote["costs"]["sourceEvidence"].get("orderedSingleRouteComparisonHash");
+    verify_fields(quote, context, ordered_comparable(quote), comparison, seal)
+}
+
 pub(crate) fn verify(quote: &Value, context: &Context) -> Result<()> {
     let comparison = quote["quality"].get("sharedSingleRouteComparison");
     let seal = quote["costs"]["sourceEvidence"].get("sharedSingleRouteComparisonHash");
-    match (comparable(quote), comparison, seal) {
+    verify_fields(quote, context, comparable(quote), comparison, seal)
+}
+
+fn verify_fields(
+    quote: &Value,
+    context: &Context,
+    expected: bool,
+    comparison: Option<&Value>,
+    seal: Option<&Value>,
+) -> Result<()> {
+    match (expected, comparison, seal) {
         (false, None, None) => Ok(()),
         (true, Some(row), Some(seal))
             if row["comparisonHash"] == *seal
@@ -54,8 +109,73 @@ pub(crate) fn verify(quote: &Value, context: &Context) -> Result<()> {
     }
 }
 
+fn parse(v: &Value) -> Result<Amount> {
+    v.as_str()
+        .ok_or_else(mismatch)?
+        .parse()
+        .map_err(|_| mismatch())
+}
+
+fn ordered_objective(
+    quote: &Value,
+    context: &Context,
+    single: &Value,
+    exact_out: bool,
+) -> Result<num_bigint::BigInt> {
+    let ranking = &quote["quality"]["costRanking"];
+    let plan = quote["planHash"].as_str().ok_or_else(mismatch)?;
+    let execution = &ranking["selectedExecution"];
+    let costs = &quote["costs"];
+    let economics = &execution["costs"]["transactionEconomics"];
+    let binding = execution["bindingHash"].as_str().ok_or_else(mismatch)?;
+    let source = &costs["sourceEvidence"];
+    if ranking["selectedPlanHash"] != plan
+        || ranking["candidateExecutions"][plan] != *execution
+        || execution["quoteKind"] != quote["kind"]
+        || execution["outcome"]["execution"]["status"] != "SUCCESS"
+        || execution["outcome"]["matches_plan"] != true
+        || execution["costs"]["scope"] != "DECLARED_LOCAL_EVM_TRANSACTION"
+        || execution["workerHash"] != single["workerHash"]
+        || source["planHash"] != plan
+        || source["bindingHash"] != binding
+        || source["bundleHash"] != execution["bundleHash"]
+        || source["workerHash"] != execution["workerHash"]
+        || costs["transactionEconomics"] != *economics
+        || !valuation_matches(ranking, economics)
+        || (context.chain_key == "evm:42161") != (ranking["scope"] == super::ARBITRUM_RANKING)
+    {
+        return Err(mismatch());
+    }
+    if context.chain_key == "evm:42161" {
+        // Each calldata payload has its own L1 estimate, at the same anchor.
+        let estimate = &single["costs"]["arbitrumFeeEstimate"];
+        if estimate["anchor"] != execution["costs"]["arbitrumFeeEstimate"]["anchor"]
+            || estimate["configHash"] != quote["economicPolicyHash"]
+        {
+            return Err(mismatch());
+        }
+    }
+    let input = parse(&quote["consumedIn"])?;
+    let output = parse(&quote["grossBuyAmount"])?;
+    let fee = audited_cost(execution, binding, context, &input, &output, exact_out)?
+        .ok_or_else(mismatch)?;
+    let objective =
+        fee_adjusted_objective(if exact_out { &input } else { &output }, &fee, exact_out);
+    let reported = &costs["rankingObjective"];
+    if reported["signedAmountAtoms"] != objective.to_string()
+        || reported["feeAtoms"] != fee.to_string()
+        || reported["token"] != cost_token(context, exact_out)
+        || ranking["optimizer"]["signed_objective_token_units"] != reported["signedAmountAtoms"]
+        || ranking["optimizer"]["selected_cost_token_units"] != reported["feeAtoms"]
+    {
+        return Err(mismatch());
+    }
+    Ok(objective)
+}
+
 fn build(quote: &Value, context: &Context, plan: &Value) -> Result<Value> {
     let ranking = &quote["quality"]["costRanking"];
+    let ordered = ordered_comparable(quote);
     let choice = &ranking["executionSelection"];
     let baseline = &ranking["optimizer"]["best_single_route"];
     let exact_out = quote["kind"] == "EXACT_OUT";
@@ -82,12 +202,6 @@ fn build(quote: &Value, context: &Context, plan: &Value) -> Result<Value> {
     let plan_hash = plan_hash.as_str().ok_or_else(mismatch)?;
     let execution = &ranking["candidateExecutions"][plan_hash];
     let binding = execution["bindingHash"].as_str().ok_or_else(mismatch)?;
-    let parse = |v: &Value| -> Result<Amount> {
-        v.as_str()
-            .ok_or_else(mismatch)?
-            .parse()
-            .map_err(|_| mismatch())
-    };
     let input = parse(&route["amount_in"])?;
     let output = parse(&route["amount_out"])?;
     let amount_matches = if exact_out {
@@ -110,13 +224,11 @@ fn build(quote: &Value, context: &Context, plan: &Value) -> Result<Value> {
         || plan["snapshot"] != quote["snapshotRef"]
         || plan["economic_policy_hash"] != quote["economicPolicyHash"]
         || ranking["costAdjustmentApplied"] != true
-        || choice["selectionHash"] != quote["executionSelectionHash"]
         || execution["quoteKind"] != quote["kind"]
         || execution["outcome"]["execution"]["status"] != "SUCCESS"
         || execution["outcome"]["matches_plan"] != true
         || execution["costs"]["scope"] != "DECLARED_LOCAL_EVM_TRANSACTION"
         || execution["bundleHash"] != ranking["selectedExecution"]["bundleHash"]
-        || !valuation_matches(ranking, choice)
         || !valuation_matches(ranking, &execution["costs"]["transactionEconomics"])
     {
         return Err(mismatch());
@@ -125,14 +237,27 @@ fn build(quote: &Value, context: &Context, plan: &Value) -> Result<Value> {
         .ok_or_else(mismatch)?;
     let objective =
         fee_adjusted_objective(if exact_out { &input } else { &output }, &fee, exact_out);
-    let selected = fee_adjusted_objective(
-        &parse(&choice[if exact_out { "input" } else { "output" }])?,
-        &parse(&choice["feeAtoms"])?,
-        exact_out,
-    );
+    let selected = if ordered {
+        if quote["planHash"] == plan_hash {
+            return Err(mismatch());
+        }
+        ordered_objective(quote, context, execution, exact_out)?
+    } else {
+        let score = fee_adjusted_objective(
+            &parse(&choice[if exact_out { "input" } else { "output" }])?,
+            &parse(&choice["feeAtoms"])?,
+            exact_out,
+        );
+        if choice["selectionHash"] != quote["executionSelectionHash"]
+            || !valuation_matches(ranking, choice)
+            || choice["objectiveAtoms"] != score.to_string()
+        {
+            return Err(mismatch());
+        }
+        score
+    };
     if baseline["cost_token_units"] != fee.to_string()
         || baseline["signed_objective_token_units"] != objective.to_string()
-        || choice["objectiveAtoms"] != selected.to_string()
     {
         return Err(mismatch());
     }
@@ -143,16 +268,30 @@ fn build(quote: &Value, context: &Context, plan: &Value) -> Result<Value> {
     } else {
         &selected - &objective
     };
+    let valuation = if ordered { ranking } else { choice };
     let mut result = json!({
-        "scope":"EVALUATED_LOCAL_EVM_SINGLE_ROUTES", "mode":quote["kind"],
+        "mode":quote["kind"],
         "quoteViewId":quote["quoteViewId"], "requestHash":quote["requestHash"],
-        "selectionHash":choice["selectionHash"], "token":cost_token(context, exact_out),
-        "priceBookHash":choice["priceBookHash"], "publicationRevision":choice["publicationRevision"],
+        "token":cost_token(context, exact_out),
+        "priceBookHash":valuation["priceBookHash"], "publicationRevision":valuation["publicationRevision"],
         "singlePlan":plan, "singlePlanHash":plan_hash, "singleBindingHash":binding,
         "singleExecutionHash":hash(execution)?, "pools":pools, "input":input, "output":output,
         "feeAtoms":fee, "objectiveAtoms":objective.to_string(),
         "selectedObjectiveAtoms":selected.to_string(), "improvementAtoms":improvement.to_string(),
     });
+    if ordered {
+        if improvement.sign() == num_bigint::Sign::Minus
+            || baseline["selected_improvement_token_units"] != improvement.to_string()
+        {
+            return Err(mismatch());
+        }
+        result["scope"] = "EVALUATED_ORDERED_EVM_SINGLE_ROUTES".into();
+        result["selectedPlanHash"] = quote["planHash"].clone();
+        result["selectedExecutionHash"] = hash(&ranking["selectedExecution"])?.into();
+    } else {
+        result["scope"] = "EVALUATED_LOCAL_EVM_SINGLE_ROUTES".into();
+        result["selectionHash"] = choice["selectionHash"].clone();
+    }
     result["comparisonHash"] = hash(&result)?.into();
     Ok(result)
 }
@@ -208,6 +347,85 @@ mod tests {
             row["comparisonHash"].clone();
         q["quality"]["sharedSingleRouteComparison"] = row;
         (q, context)
+    }
+
+    #[test]
+    fn ordered_comparison_binds_both_executions_and_the_optimizer_amounts() {
+        for (out, net) in [(false, "7"), (true, "15")] {
+            let (mut q, context) = priced(out, net);
+            let plan = q["quality"]["sharedSingleRouteComparison"]["singlePlan"].clone();
+            let hash = plan["plan_hash"].as_str().unwrap();
+            q.as_object_mut().unwrap().remove("executionSelectionHash");
+            q["quality"]
+                .as_object_mut()
+                .unwrap()
+                .remove("sharedSingleRouteComparison");
+            q["planHash"] = "split".into();
+            q["routes"] = json!([{}, {}]);
+            q["consumedIn"] = "12".into();
+            q["grossBuyAmount"] = "10".into();
+            let ranking = &mut q["quality"]["costRanking"];
+            ranking
+                .as_object_mut()
+                .unwrap()
+                .remove("executionSelection");
+            let mut selected = ranking["candidateExecutions"][hash].clone();
+            selected["costs"]["transactionEconomics"]["buyTokenFee"] = "3".into();
+            selected["costs"]["transactionEconomics"]["sellTokenFee"] = "3".into();
+            ranking["selectedExecution"] = selected.clone();
+            ranking["candidateExecutions"]["split"] = selected.clone();
+            ranking["selectedPlanHash"] = "split".into();
+            ranking["optimizer"]["selected_cost_token_units"] = "3".into();
+            ranking["optimizer"]["signed_objective_token_units"] = net.into();
+            q["costs"] = json!({
+                "sourceEvidence":{"planHash":"split","bindingHash":"binding","bundleHash":"bank"},
+                "transactionEconomics":selected["costs"]["transactionEconomics"],
+                "rankingObjective":{"token":cost_token(&context,out),"signedAmountAtoms":net,"feeAtoms":"3"}
+            });
+            let row = build(&q, &context, &plan).unwrap();
+            assert_eq!(row["improvementAtoms"], "1");
+            assert_eq!(row["scope"], "EVALUATED_ORDERED_EVM_SINGLE_ROUTES");
+            assert_eq!(row["selectedPlanHash"], "split");
+            assert!(row.get("selectionHash").is_none());
+            assert!(verify_ordered(&q, &context).is_err());
+            q["costs"]["sourceEvidence"]["orderedSingleRouteComparisonHash"] =
+                row["comparisonHash"].clone();
+            q["quality"]["orderedSingleRouteComparison"] = row;
+            verify_ordered(&q, &context).unwrap();
+            for pointer in [
+                "/quality/orderedSingleRouteComparison/singleExecutionHash",
+                "/quality/orderedSingleRouteComparison/selectedExecutionHash",
+                "/quality/orderedSingleRouteComparison/singlePlan/context/caller",
+                "/quality/orderedSingleRouteComparison/improvementAtoms",
+                "/quality/costRanking/optimizer/best_single_route/selected_improvement_token_units",
+                "/quality/costRanking/candidateExecutions/split/outcome/actual_buy_amount",
+                "/quality/costRanking/selectedPlanHash",
+                "/quality/costRanking/costAdjustmentApplied",
+                "/costs/sourceEvidence/orderedSingleRouteComparisonHash",
+                "/costs/rankingObjective/feeAtoms",
+                "/planHash",
+            ] {
+                let mut changed = q.clone();
+                *changed.pointer_mut(pointer).unwrap() = "changed".into();
+                assert!(verify_ordered(&changed, &context).is_err(), "{pointer}");
+            }
+            let mut fallback = q;
+            fallback["quality"]["costRanking"]["optimizer"]
+                .as_object_mut()
+                .unwrap()
+                .remove("best_single_route");
+            assert!(verify_ordered(&fallback, &context).is_err());
+            fallback["quality"]
+                .as_object_mut()
+                .unwrap()
+                .remove("orderedSingleRouteComparison");
+            fallback["costs"]["sourceEvidence"]
+                .as_object_mut()
+                .unwrap()
+                .remove("orderedSingleRouteComparisonHash");
+            publish_ordered(&mut fallback, &context, None).unwrap();
+            verify_ordered(&fallback, &context).unwrap();
+        }
     }
 
     #[test]

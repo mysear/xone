@@ -27,7 +27,10 @@ mod shared_baseline;
 mod solana_baseline;
 #[cfg(test)]
 mod busy_regression;
-pub(super) use shared_baseline::verify as verify_shared_baseline;
+pub(super) use shared_baseline::{
+    publish_ordered as publish_ordered_baseline, verify as verify_shared_baseline,
+    verify_ordered as verify_ordered_baseline,
+};
 
 fn candidate_fee_cutoff(
     now: Instant,

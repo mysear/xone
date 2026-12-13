@@ -76,6 +76,7 @@ fn manifest(view: &QuoteView, context: &Context, q: &Value) -> Result<Value> {
     }
 
     let shared = q.get("executionSelectionHash").is_some();
+    candidate_costs::verify_ordered_baseline(q, context)?;
     if shared {
         candidate_costs::verify_shared_baseline(q, context)?;
         let choice = &q["quality"]["costRanking"]["executionSelection"];

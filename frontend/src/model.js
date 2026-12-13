@@ -774,6 +774,10 @@ function withinRequestedAmounts(fields,q) {
 }
 
 export async function executionBindingMatches(fields,q,chain) {
+  if (q?.quality?.orderedSingleRouteComparison !== undefined ||
+      q?.costs?.sourceEvidence?.orderedSingleRouteComparisonHash !== undefined) {
+    if (!(await evmComparisonRows(fields,q,true)).length) return false;
+  }
   if (!fields.caller && !fields.recipient) {
     return q?.estimateOnly===true && q.quoteId===undefined &&
       q.executionBinding===undefined && q.executionBindingHash===undefined;
@@ -1693,26 +1697,78 @@ export function quoteFeeRows(quote) {
 
 // The ordered optimizer's improvement belongs to its own winner. Compare
 // the final shared selection only with a committed, locally executed single.
-export async function sharedSingleRouteRows(fields, q) {
-  const comparison = q.quality?.sharedSingleRouteComparison;
+export function sharedSingleRouteRows(fields, q) {
+  return evmComparisonRows(fields,q,false);
+}
+
+export async function orderedSingleRouteRows(fields,q) {
+  const rows = await evmComparisonRows(fields,q,true);
+  return rows.length && q.executionBinding && await executionDigestsMatch(q) ? rows : [];
+}
+
+async function orderedExecutionMatches(fields,q,execution,input,output,feeAtoms) {
+  const costs = execution?.costs, economics = costs?.transactionEconomics;
+  const out = q.kind === 'EXACT_OUT', key = out ? 'sellPrice' : 'buyPrice';
+  const price = economics?.[key], ranking = q.quality.costRanking;
+  if (!economics || execution.authority !== 'PROVIDED_LOCAL_STATE' ||
+      execution.bindingHash !== economics.bindingHash || execution.quoteKind !== q.kind ||
+      execution.verification?.success !== true || execution.outcome?.execution?.status !== 'SUCCESS' ||
+      execution.outcome?.matches_plan !== true || execution.outcome.actual_input_consumed !== input ||
+      execution.outcome.actual_buy_amount !== output || execution.transaction?.from !== fields.caller ||
+      costs.scope !== 'DECLARED_LOCAL_EVM_TRANSACTION' || costs.chainFeeCompleteness !== q.costs.chainFeeCompleteness ||
+      economics.actualInput !== input || economics.actualOutput !== output ||
+      economics.recipient !== fields.recipient || economics.feePayer !== fields.caller ||
+      economics.priceBookHash !== ranking.priceBookHash ||
+      (economics.publicationRevision ?? 0) !== ranking.publicationRevision ||
+      !sameJson(price,q.costs.transactionEconomics[key]) ||
+      ![price?.nativeAtoms,price?.tokenAtoms].every(v=>isAmount(v) && v!=='0') ||
+      !isAmount(pricedDebit(costs)) || economics.payerNetNativeDebit !== pricedDebit(costs)) return false;
+  const n = BigInt(price.nativeAtoms);
+  if (String((BigInt(pricedDebit(costs))*BigInt(price.tokenAtoms)+n-1n)/n) !== feeAtoms) return false;
+  if (costs.chainFeeCompleteness === arbitrumScope) {
+    return arbitrumCommitmentMatches({...q,costs,feeAdjustedAmount:{feeAtoms},
+      quality:{costRanking:{...ranking,selectedExecution:execution}}});
+  }
+  return costs.chainFeeCompleteness==='LOCAL_EVM_ONLY';
+}
+
+async function evmComparisonRows(fields,q,ordered) {
+  const comparison = ordered ? q.quality?.orderedSingleRouteComparison : q.quality?.sharedSingleRouteComparison;
   const ranking = q.quality?.costRanking;
-  const choice = ranking?.executionSelection;
+  const choice = ordered ? ranking : ranking?.executionSelection;
   const amount = q.feeAdjustedAmount;
-  if (!comparison?.singlePlan || !q.executionSelectionHash ||
-      !['SHARED_PREFIX','SHARED_SUFFIX','SHARED_DAG'].includes(q.routeKind) ||
-      choice?.scope !== 'LOCAL_EVM_EXECUTION_FEES' || !amount?.rankingApplied ||
-      comparison.scope !== 'EVALUATED_LOCAL_EVM_SINGLE_ROUTES' ||
+  if (!comparison?.singlePlan || !choice || !amount?.rankingApplied ||
       comparison.mode !== q.kind || comparison.quoteViewId !== q.quoteViewId ||
-      comparison.requestHash !== q.requestHash || comparison.selectionHash !== q.executionSelectionHash ||
+      comparison.requestHash !== q.requestHash ||
       comparison.token !== amount.token || comparison.selectedObjectiveAtoms !== amount.signedAmountAtoms ||
       comparison.priceBookHash !== choice.priceBookHash || comparison.publicationRevision !== choice.publicationRevision ||
       !quoteFeesMatch(fields,q)) return [];
+  const source = q.costs.sourceEvidence;
+  if (ordered) {
+    const selected = ranking.selectedExecution;
+    if (q.executionSelectionHash || ranking.executionSelection || !Array.isArray(q.routes) || q.routes.length<2 ||
+        comparison.scope!=='EVALUATED_ORDERED_EVM_SINGLE_ROUTES' || comparison.selectedPlanHash!==q.planHash ||
+        comparison.singlePlanHash===q.planHash || !selected || ranking.selectedPlanHash!==q.planHash ||
+        ranking.scope!==(q.chainKey==='evm:42161'?'LOCAL_EVM_TRANSACTION_WITH_ARBITRUM_L1_ESTIMATE':
+          'LOCAL_EVM_TRANSACTION_EXECUTION_FEES_ONLY') ||
+        source.priceBookHash!==ranking.priceBookHash || source.publicationRevision!==ranking.publicationRevision ||
+        source.bundleHash!==selected.bundleHash || source.workerHash!==selected.workerHash ||
+        source.bindingHash!==selected.bindingHash ||
+        !sameJson(ranking.candidateExecutions?.[q.planHash],selected) ||
+        !sameJson(selected.costs?.transactionEconomics,q.costs.transactionEconomics) ||
+        ranking.optimizer?.signed_objective_token_units!==amount.signedAmountAtoms ||
+        ranking.optimizer?.selected_cost_token_units!==amount.feeAtoms ||
+        await executionDigest(selected)!==comparison.selectedExecutionHash ||
+        !await orderedExecutionMatches(fields,q,selected,q.consumedIn,q.grossBuyAmount,amount.feeAtoms)) return [];
+  } else if (!q.executionSelectionHash || !['SHARED_PREFIX','SHARED_SUFFIX','SHARED_DAG'].includes(q.routeKind) ||
+      choice.scope !== 'LOCAL_EVM_EXECUTION_FEES' || comparison.scope !== 'EVALUATED_LOCAL_EVM_SINGLE_ROUTES' ||
+      comparison.selectionHash !== q.executionSelectionHash) return [];
   const {comparisonHash,...body} = comparison;
   const {plan_hash,...plan} = body.singlePlan;
   const context = {chain_key:q.chainKey, caller:fields.caller, recipient:fields.recipient,
     sell_token:fields.sellToken, buy_token:fields.buyToken, slippage_bps:fields.slippageBps,
     deadline_ms:q.validity?.expiresAtMs};
-  if (comparisonHash !== q.costs.sourceEvidence.sharedSingleRouteComparisonHash ||
+  if (comparisonHash !== (ordered ? source.orderedSingleRouteComparisonHash : source.sharedSingleRouteComparisonHash) ||
       plan_hash !== body.singlePlanHash || !sameJson(plan.context,context) ||
       !sameJson(plan.snapshot,q.snapshotRef) || plan.economic_policy_hash !== q.economicPolicyHash ||
       await executionDigest(body) !== comparisonHash || await executionDigest(plan) !== plan_hash) return [];
@@ -1726,7 +1782,7 @@ export async function sharedSingleRouteRows(fields, q) {
   if (!Array.isArray(routes) || routes.length !== 1 || !Array.isArray(edges) || !edges.length ||
       !sameJson(edges.map(e=>e?.pool_id),body.pools) || !sameJson(baseline?.pools,body.pools) ||
       ![body.input,body.output,body.feeAtoms].every(isAmount) ||
-      (out ? body.output !== q.buyAmount || plan.allocation.input_budget !== q.inputBudget
+      (out ? (!ordered && body.output !== q.buyAmount) || plan.allocation.input_budget !== q.inputBudget
            : body.input !== q.consumedIn || plan.allocation.refund !== '0') ||
       routes[0].amount_in !== body.input || routes[0].amount_out !== body.output ||
       single?.authority !== 'PROVIDED_LOCAL_STATE' || single.quoteKind !== q.kind ||
@@ -1745,6 +1801,21 @@ export async function sharedSingleRouteRows(fields, q) {
   const selected = BigInt(amount.signedAmountAtoms);
   const gain = out ? singleNet - selected : selected - singleNet;
   if (body.objectiveAtoms !== String(singleNet) || body.improvementAtoms !== String(gain)) return [];
+  if (ordered && (gain<0n || baseline.selected_improvement_token_units!==String(gain) ||
+      (out ? !isAmount(q.buyAmount) || !isAmount(q.inputBudget) || plan.allocation.target_output!==q.buyAmount ||
+        plan.allocation.required_input!==body.input || BigInt(body.output)<BigInt(q.buyAmount) ||
+        BigInt(body.input)>BigInt(q.inputBudget)
+        : plan.allocation.sell_amount!==body.input || plan.allocation.gross_buy_amount!==body.output) ||
+      single.bundleHash!==ranking.selectedExecution.bundleHash || single.workerHash!==ranking.selectedExecution.workerHash ||
+      (q.chainKey==='evm:42161' && !sameJson(single.costs.arbitrumFeeEstimate?.anchor,q.costs.arbitrumFeeEstimate.anchor)) ||
+      !await orderedExecutionMatches(fields,q,single,body.input,body.output,body.feeAtoms))) return [];
+  if (ordered) {
+    const scope = q.costs.chainFeeCompleteness===arbitrumScope ? '本地仿真，含 L1 数据费估计' : '本地仿真';
+    return [
+      [out?'本次已计价单路径最低含费输入':'本次已计价单路径最高扣费后输出',`${singleNet}（最小单位，${scope}）`],
+      ['拆单与最佳单路径对比',gain===0n?'计入估计费用后持平':`计入估计费用后${out?'少付':'多收'} ${gain}（最小单位）`],
+    ];
+  }
   const change = out ? (gain > 0n ? '少付' : '多付') : (gain > 0n ? '多收' : '少收');
   return [
     [out ? '已评估单路线最低含费输入' : '已评估单路线最高扣费后输出',

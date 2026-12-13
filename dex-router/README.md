@@ -184,6 +184,8 @@ Solana 的 finalized RPC 快照会保留已记录的停机缺口。历史交易�
 
 当报价采用费用排序且找到可计价单路径时，`quality.costRanking.optimizer.best_single_route.selected_improvement_token_units` 记录有序方案相对于单路径的改善量。共享前缀、共享后缀或共享路径图胜出后，这个字段仍描述原有序方案。
 
+普通 EVM 有序拆单按本地执行费或含 Arbitrum 数据费估计的净额胜出时，若本轮有可比的已计价单路径，`quality.orderedSingleRouteComparison` 给出单路径计划、收付金额和费用。用 `singlePlanHash`、`selectedPlanHash` 查找两笔候选执行记录，分别核对 `singleExecutionHash` 和 `selectedExecutionHash`。对照摘要 `comparisonHash` 写入 `costs.sourceEvidence.orderedSingleRouteComparisonHash`，随费用绑定到报价 ID。ExactIn 的 `improvementAtoms` 为拆单净到账减去单路径净到账，ExactOut 为单路径含费支出减去拆单含费支出。比较只覆盖同一费用口径下本次已计价的方案。Arbitrum 的数据费沿用节点估计，实际支出以结算为准。
+
 从 `quote-search-policy/195` 起，共享方案采用本地 EVM 执行费用排序且存在同条件可比单路径时，读取 `quality.sharedSingleRouteComparison` 查看最终对照。用 `singlePlanHash` 在 `quality.costRanking.candidateExecutions` 中查找对应执行，再核对单路径的收付、池顺序和费用。`selectionHash` 对应实际选中的共享交易。`comparisonHash` 覆盖比较记录中除自身外的字段，摘要也在 `costs.sourceEvidence.sharedSingleRouteComparisonHash` 中。
 
 `improvementAtoms` 使用带符号十进制字符串。ExactIn 用共享方案扣费后到账减去单路径扣费后到账，以买入币最小单位计。ExactOut 用单路径含费支出减去共享方案含费支出，以卖出币最小单位计。正数表示多收或少付，负数表示少收或多付。比较范围限于同一快照下已在本地评估的单路径。即使最终报价通过 VERIFIED 校验，也不能据此认定对照路径通过独立验证。缺少可比证据时不展示差值。
