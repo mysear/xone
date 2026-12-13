@@ -580,6 +580,8 @@ struct PreparedSimulationRequest {
     refresh_pancake_source_state: bool,
     #[serde(default)]
     refresh_pancake_block_context: bool,
+    #[serde(default)]
+    discover_pancake_storage: bool,
 }
 
 /// Explicitly execute the cached RPC-prepared transaction in the configured local bank.
@@ -614,6 +616,7 @@ pub(super) async fn simulate(
     if (options.check_pancake_source_header && !options.check_pancake_source_state)
         || (options.refresh_pancake_source_state && !options.check_pancake_source_header)
         || (options.refresh_pancake_block_context && !options.refresh_pancake_source_state)
+        || (options.discover_pancake_storage && !options.refresh_pancake_block_context)
     {
         return Err(failure(err("INVALID_SIMULATION_REQUEST")));
     }
@@ -704,6 +707,23 @@ pub(super) async fn simulate(
             .pancake_state_root
             .as_deref()
             .filter(|_| options.refresh_pancake_source_state);
+        let bound = if options.discover_pancake_storage {
+            let pools = &cached.view().pools;
+            let pins = &config.token_code_sha256;
+            let bound = match &cached {
+                local_simulation::Selection::ExactIn(c) => pancake_v3::bind_exact_in(&c.plan, pools, pins),
+                local_simulation::Selection::ExactOut(c) => pancake_v3::bind_exact_out(&c.plan, pools, pins),
+            }.map_err(failure)?;
+            if !backend.covers_pancake_pool(bound.pool(), pins)
+                || input.component["binding_hash"] != bound.binding_hash()
+                || input.component["transaction"]["data"] != bound.transaction().data
+            {
+                return Err(failure(err("SIMULATION_ANCHOR_MISMATCH")));
+            }
+            Some(bound)
+        } else {
+            None
+        };
         let (proof, refreshed) = tokio::time::timeout_at(
             proof_deadline.into(),
             evm_receipt::verify_pancake_accounts(
@@ -715,6 +735,7 @@ pub(super) async fn simulate(
                     &cached.view().reference.block,
                     &input.funding.base_fee_per_gas,
                 )),
+                bound.as_ref().map(|swap| (swap, input.fees.gas_limit)),
             ),
         )
         .await

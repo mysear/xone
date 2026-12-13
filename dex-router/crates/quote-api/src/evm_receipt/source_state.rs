@@ -11,6 +11,9 @@ use xone_simulation::evm_fixture::{
     BEACON_ROOTS_ADDRESS,
 };
 
+mod discovery;
+type Discovery<'a> = (&'a pancake_v3::BoundSwap<'a>, u64);
+
 fn mismatch() -> xone_domain::Error {
     err("EVM_NODE_RECEIPT_SOURCE_STATE_MISMATCH")
 }
@@ -154,7 +157,7 @@ async fn account_proof_at(
 /// Verifies account state against the observed source header and checks the
 /// header hash and fixture ancestry on Polygon Bor.
 pub(crate) async fn verify_trident_accounts(api: &Api, fixture: &FixtureState) -> Result<Value> {
-    let (evidence, _) = verify_fixture_accounts(api, fixture, None, false, None, None).await?;
+    let (evidence, _) = verify_fixture_accounts(api, fixture, None, false, None, None, None).await?;
     Ok(evidence)
 }
 
@@ -167,6 +170,7 @@ pub(crate) async fn verify_pancake_accounts(
     check_header: bool,
     refresh_root: Option<&str>,
     block_context: Option<(&xone_domain::BlockRef, &xone_domain::Amount)>,
+    discovery: Option<Discovery<'_>>,
 ) -> Result<(Value, Option<FixtureState>)> {
     let config = api.config.config.api.pancake_v3_preparation.as_ref()
         .ok_or_else(|| err("EVM_PREPARATION_NOT_CONFIGURED"))?;
@@ -180,7 +184,12 @@ pub(crate) async fn verify_pancake_accounts(
         return Err(mismatch());
     }
     // Chain ID, genesis, one proof per account and two reads of each header.
-    let overhead = if block_context.is_some() { 6 } else { 4 };
+    let overhead = if discovery.is_some() {
+        if block_context.is_none() {
+            return Err(mismatch());
+        }
+        6 + discovery::CALLS
+    } else if block_context.is_some() { 6 } else { 4 };
     if fixture.accounts.len().saturating_add(overhead) > config.max_calls {
         return Err(err("EVM_RPC_CALL_BUDGET"));
     }
@@ -211,6 +220,7 @@ pub(crate) async fn verify_pancake_accounts(
         check_header,
         refresh_root,
         successor,
+        discovery,
     )
     .await
 }
@@ -222,6 +232,7 @@ async fn verify_fixture_accounts(
     check_bsc_header: bool,
     refresh_root: Option<&str>,
     successor: Option<(StateAnchor, usize)>,
+    discovery: Option<Discovery<'_>>,
 ) -> Result<(Value, Option<FixtureState>)> {
     let anchor = successor.as_ref().map_or(&fixture.state_anchor, |(anchor, _)| anchor);
     let chain = &anchor.chain_key;
@@ -275,6 +286,7 @@ async fn verify_fixture_accounts(
         state.state_anchor.state_root = Some(root.to_owned());
         state
     });
+    let mut discovered = None;
     if let Some((_, max_accounts)) = &successor {
         let state = refreshed.as_mut().ok_or_else(mismatch)?;
         state.state_anchor = anchor.clone();
@@ -283,10 +295,20 @@ async fn verify_fixture_accounts(
             api, chain, "eth_getBlockByNumber", json!([format!("0x{number:x}"), false]),
             bytes_left.as_mut(),
         ).await?;
+        if let Some((bound, _)) = discovery {
+            for address in [&bound.context().caller, &bound.context().recipient] {
+                include_wallet(&mut state.accounts, address);
+            }
+        }
         project_bsc_child(state, &child, source_ms.ok_or_else(mismatch)?, number)
             .map_err(|_| mismatch())?;
         if state.accounts.len() > *max_accounts {
             return Err(err("EVM_RPC_CALL_BUDGET"));
+        }
+        if let Some((bound, gas)) = discovery {
+            discovered = Some(discovery::extend(
+                api, state, bound, gas, &height, bytes_left.as_mut().ok_or_else(mismatch)?,
+            ).await?);
         }
     }
     let mut slots = 0usize;
@@ -344,6 +366,13 @@ async fn verify_fixture_accounts(
     if refreshed.is_some() {
         evidence["refreshed"] = true.into();
     }
+    if let Some(added) = discovered {
+        evidence["storageDiscovery"] = json!({
+            "scope":"PANCAKE_V3_ACCESS_LIST_AND_LAYOUT",
+            "accessListCalls":discovery::CALLS,
+            "addedSlots":added,
+        });
+    }
     if successor.is_some() {
         let env = &refreshed.as_ref().ok_or_else(mismatch)?.execution_environment;
         let child = primary_rpc_with_budget(
@@ -400,11 +429,15 @@ fn project_bsc_child(
         number: anchor.block_number,
         hash: anchor.block_hash.clone(),
     }];
-    let coinbase = &state.execution_environment.coinbase;
-    if !state.accounts.iter().any(|row| row.address == *coinbase) {
+    include_wallet(&mut state.accounts, &state.execution_environment.coinbase);
+    Ok(())
+}
+
+fn include_wallet(accounts: &mut Vec<FixtureAccount>, address: &str) {
+    if !accounts.iter().any(|row| row.address == address) {
         // The account loop must prove this address against H before dispatch.
-        state.accounts.push(FixtureAccount {
-            address: coinbase.clone(),
+        accounts.push(FixtureAccount {
+            address: address.to_owned(),
             exists: false,
             balance: xone_domain::Amount::zero(),
             nonce: 0,
@@ -412,7 +445,6 @@ fn project_bsc_child(
             storage: Vec::new(),
         });
     }
-    Ok(())
 }
 
 /// Bind the block fields used by the local Trident replay to the Bor successor.

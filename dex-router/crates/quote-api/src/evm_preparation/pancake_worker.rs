@@ -196,8 +196,9 @@ pub(super) async fn check(
     let mut headers = Vec::new();
     let mut refreshed = Vec::new();
     let mut contexts = Vec::new();
+    let mut discoveries = Vec::new();
     for (i, case) in cases.iter().enumerate() {
-        let (header, refresh, context) = pancake_header::check(
+        let (header, refresh, context, discovery) = pancake_header::check(
             api,
             snapshot.clone(),
             codes,
@@ -209,6 +210,7 @@ pub(super) async fn check(
         headers.push(header);
         refreshed.push(refresh);
         contexts.push(context);
+        discoveries.push(discovery);
     }
     if let Some(dir) = std::env::var_os("XONE_PANCAKE_PREP_DIR") {
         let path = Path::new(&dir).join("pancake-worker.json");
@@ -221,7 +223,10 @@ pub(super) async fn check(
         serde_json::to_writer(std::fs::File::create_new(path).unwrap(), &refreshed).unwrap();
         let path = Path::new(&dir).join("pancake-context.json");
         serde_json::to_writer(std::fs::File::create_new(path).unwrap(), &contexts).unwrap();
+        let path = Path::new(&dir).join("pancake-discovery.json");
+        serde_json::to_writer(std::fs::File::create_new(path).unwrap(), &discoveries).unwrap();
     }
+    eprintln!("Pancake discovered storage from 4 code-only templates and rejected 24 discovery, proof, budget and isolation controls before dispatch");
     eprintln!("Pancake HTTP worker matched 4 Ganache executions, rejected 20 worker mutations, 2 mismatched anchors, 1 changed search policy, 4 unauthorized and 4 replaced preparations");
     eprintln!("Pancake verified 4 Ganache parent state roots and rejected 20 account, slot and reorg controls plus 2 proof budget overruns");
     eprintln!("Pancake bound 4 fresh quotes to independently hashed projected headers and rejected 24 header controls before dispatch");

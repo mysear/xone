@@ -101,6 +101,27 @@ function checkLogs(logs, pool, sell, buy, owner, recipient, dx, dy) {
   assert.deepEqual([BigInt(a),BigInt(b)], sell === pool.token0 ? [dx,-dy] : [-dy,dx]);
 }
 
+// Access-list hints reveal keys only, never their values. Use the actual
+// swap trace plus the isolated Ledger layout for the seven read-only calls.
+function discoveryHints(accessed, sell, buy, owner, recipient, pair) {
+  const trace = new Map();
+  for (const [target,key] of accessed.values()) {
+    if (!trace.has(target)) trace.set(target, []);
+    trace.get(target).push(key);
+  }
+  const swap = [...trace].map(([address,storageKeys]) => ({address,storageKeys}));
+  const calls = [{to:router, accessList:swap}];
+  const add = (to, sig, args, key) => calls.push({
+    to, data:id(sig).slice(0,10)+args.map(a=>word(BigInt(a)).slice(2)).join(''),
+    accessList:[{address:to,storageKeys:[key]}]
+  });
+  for (const [token,who] of [[sell,owner],[buy,recipient],[sell,pair],[buy,pair],[sell,router],[buy,router]]) {
+    add(token, 'balanceOf(address)', [who], slot(who,0));
+  }
+  add(sell, 'allowance(address,address)', [owner,router], slot(router,slot(owner,1)));
+  return calls;
+}
+
 // Replay the mined transaction with a second engine. The trace selects keys
 // only. Every value, including explicit zeros, comes from its local parent.
 // The local parent is projected onto the synthetic preparation anchor H.
@@ -338,6 +359,7 @@ async function run({pool, timestamp, cases, wallet = false, proofs = false}) {
           // anchor. The HTTP test prepares the same quote again at this root.
           const source = proofs ? {stateRoot:parent.stateRoot, accounts:{}} : undefined;
           if (source) {
+            source.discovery = discoveryHints(accessed, sell, buy, owner, recipient, pair);
             stage = 'projected source header';
             source.header = projectedHeader(parent, fixture.state_anchor);
             const env = {...fixture.execution_environment, parent_hash:source.header.hash};

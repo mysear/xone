@@ -3588,14 +3588,21 @@ async fn quote_options(
                         backend.covers_pancake_pool(pool, &cfg.token_code_sha256)
                     })
                 });
-                let pancake_local = pancake_template && evm_backend.is_some_and(|backend| {
+                let discovery_required = pancake_template && evm_backend.is_some_and(|backend| {
+                    backend.requires_pancake_discovery(pool)
+                });
+                let pancake_local = pancake_template && !discovery_required && evm_backend.is_some_and(|backend| {
                     backend.matches_snapshot(&v.reference, &configured.genesis_hash)
+                });
+                let discovery_possible = pancake_template && evm_backend.is_some_and(|backend| {
+                    pancake.is_some_and(|cfg| backend.fixture().accounts.len().saturating_add(14) <= cfg.max_calls)
                 });
                 let pancake_refresh = pancake_template && evm_backend.is_some_and(|backend| {
                     let template = backend.fixture();
                     template.state_anchor.genesis_hash == xone_execution_plan::pancake_v3::GENESIS
                         && template.execution_environment.chain_id == 56
                         && template.execution_environment.fork == "shanghai"
+                        && (!discovery_required || discovery_possible)
                         && pancake.is_some_and(|cfg| template.accounts.len().saturating_add(6) <= cfg.max_calls)
                 });
                 let evm_local = router_local || pancake_local;
@@ -3648,6 +3655,12 @@ async fn quote_options(
                 }
                 if pancake_refresh {
                     entry["execution"]["pancakeBlockContextRefresh"] = true.into();
+                    if discovery_possible {
+                        entry["execution"]["pancakeStorageDiscovery"] = true.into();
+                        if discovery_required {
+                            entry["execution"]["pancakeStorageDiscoveryRequired"] = true.into();
+                        }
+                    }
                 }
                 if pancake_local || pancake_refresh {
                     entry["execution"]["localSimulationModel"] =

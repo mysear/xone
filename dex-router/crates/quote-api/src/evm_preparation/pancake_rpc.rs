@@ -66,6 +66,8 @@ struct Bank {
     after_proofs: Option<Value>,
     child: Option<(Value, Value)>,
     child_reads: usize,
+    hints: Option<Value>,
+    hint_reads: usize,
     pool: Pool,
     codes: Codes,
     anchor: Value,
@@ -126,6 +128,16 @@ impl Rpc {
 
     pub fn child_reads(&self) -> usize {
         self.bank.lock().unwrap().child_reads
+    }
+
+    pub fn discovery(&self, hints: &Value) {
+        let mut bank = self.bank.lock().unwrap();
+        bank.hints = Some(hints.clone());
+        bank.hint_reads = 0;
+    }
+
+    pub fn hint_reads(&self) -> usize {
+        self.bank.lock().unwrap().hint_reads
     }
 
     pub fn observe(&self, observation: Option<Observation>) {
@@ -268,11 +280,34 @@ impl Bank {
                     second.clone()
                 }
             }
+            "eth_createAccessList" => {
+                let hint = &self.hints.as_ref().unwrap()[self.hint_reads];
+                let mut expected = self.swap.clone();
+                if self.hint_reads != 0 {
+                    expected["to"] = hint["to"].clone();
+                    expected["data"] = hint["data"].clone();
+                }
+                assert_eq!(params, &json!([expected, self.header["number"]]));
+                self.hint_reads += 1;
+                json!({"accessList":hint["accessList"],"gasUsed":"0x123"})
+            }
             "eth_getProof" => {
                 assert_eq!(params[2], self.header["number"]);
                 let proof = &self.proofs[target.as_str().unwrap()];
                 assert_eq!(proof["address"], *target);
                 self.proof_reads += 1;
+                if self.hints.is_some() {
+                    let mut result = proof.clone();
+                    let keys = params[1].as_array().unwrap();
+                    assert!(keys.windows(2).all(|k| k[0].as_str() < k[1].as_str()));
+                    let rows = proof["storageProof"].as_array().unwrap();
+                    result["storageProof"] = Value::Array(
+                        keys.iter()
+                            .map(|key| rows.iter().find(|row| &row["key"] == key).unwrap().clone())
+                            .collect(),
+                    );
+                    return result;
+                }
                 proof.clone()
             }
             "eth_getTransactionCount" if target == &self.caller && params[1] == "pending" => {
@@ -365,6 +400,8 @@ pub async fn serve(pool: &Pool, snapshot: &SnapshotRef, codes: Codes, base_fee: 
         after_proofs: None,
         child: None,
         child_reads: 0,
+        hints: None,
+        hint_reads: 0,
         pool: pool.clone(),
         codes,
         anchor: json!({"blockHash":b.hash,"requireCanonical":true}),

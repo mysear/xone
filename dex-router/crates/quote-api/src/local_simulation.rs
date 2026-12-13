@@ -898,6 +898,8 @@ impl PreparedExecution {
     }
 }
 
+pub(crate) const MAX_FIXTURE_SLOTS: usize = 65_536;
+
 impl LocalSimulation {
     pub(crate) fn with_verified_fixture(
         &self,
@@ -956,6 +958,13 @@ impl LocalSimulation {
             && pool.v3.as_ref().is_some_and(|v| self.fixture_code_matches(&pool.pool_id, &v.code_sha256))
             && [&pool.token0, &pool.token1].into_iter()
                 .all(|token| self.fixture_code_matches(token, &tokens[token]))
+    }
+    pub(super) fn requires_pancake_discovery(&self, pool: &xone_domain::Pool) -> bool {
+        let Some(executor) = &self.bundle.executor else { return true };
+        [&executor.target, &executor.factory, &pool.pool_id, &pool.token0, &pool.token1]
+            .into_iter()
+            .any(|address| !self.fixture().accounts.iter()
+                .any(|a| a.address == *address && !a.storage.is_empty()))
     }
     pub(super) fn uses_pancake_router(&self) -> bool {
         self.bundle.executor.as_ref().is_some_and(|executor| {
@@ -1291,7 +1300,7 @@ impl LocalSimulation {
         let budget = SimulationBudget {
             max_fixture_json_bytes: sim.max_state_bytes as usize,
             max_accounts: 2048,
-            max_storage_slots: 65536,
+            max_storage_slots: MAX_FIXTURE_SLOTS,
             max_code_bytes: sim.max_state_bytes as usize,
             max_image_bytes: sim.max_state_bytes as usize,
             max_reads: sim.max_state_reads,

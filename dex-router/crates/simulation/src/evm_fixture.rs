@@ -4,7 +4,7 @@ mod approval;
 mod arbitrum;
 mod pancake;
 pub(crate) use pancake::simulate_pancake_v3_with_funding;
-pub use pancake::{simulate_pancake_v3, PANCAKE_V3_SIMULATOR_VERSION};
+pub use pancake::{pancake_v3_layout, simulate_pancake_v3, PANCAKE_V3_SIMULATOR_VERSION};
 pub use arbitrum::{ARBITRUM_ONE_GENESIS, ARBITRUM_V3_LOCAL_FORK, ARBITRUM_V3_SIMULATOR_VERSION};
 mod singleton;
 mod trident;

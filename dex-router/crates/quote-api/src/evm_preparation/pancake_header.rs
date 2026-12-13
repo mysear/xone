@@ -13,7 +13,7 @@ pub(super) async fn check(
     case: &Value,
     row: &Value,
     worker: &Path,
-) -> (Value, Value, Value) {
+) -> (Value, Value, Value, Value) {
     let source = &row["source"];
     let header = &source["header"];
     let hash_id = header["hash"].as_str().unwrap();
@@ -160,9 +160,9 @@ pub(super) async fn check(
         "request":case["request"], "fees":case["fees"], "evidence":evidence});
     let refreshed =
         check_refresh(&api, &rpc, &verified, &path, source, bundle.clone(), worker).await;
-    let context =
+    let (context, discovery) =
         pancake_context::check(&api, &rpc, &refreshed, &path, source, bundle, worker).await;
-    (verified, refreshed, context)
+    (verified, refreshed, context, discovery)
 }
 
 // Keep the quote and execution block fixed, but deliberately supply stale

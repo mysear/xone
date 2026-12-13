@@ -26,6 +26,65 @@ fn mapping(index: i32, slot: u8) -> U256 {
     U256::from_be_slice(keccak256(key).as_slice())
 }
 
+/// Static reads made by the simulator in addition to the transaction's own
+/// access list. Never infer a token's balance/allowance layout here.
+pub fn pancake_v3_layout(
+    bound: &BoundSwap<'_>,
+    mut add: impl FnMut(&str, [u8; 32]) -> bool,
+) -> Result<()> {
+    let pool = bound.pool();
+    let state = pool.v3.as_ref().ok_or_else(|| mismatch("pool"))?;
+    let oracle = state.oracle.as_ref().ok_or_else(|| mismatch("oracle"))?;
+    let index = oracle.observation_index;
+    let cardinality = oracle.observation_cardinality;
+    if index >= cardinality
+        || cardinality > oracle.observation_cardinality_next
+        || oracle.observation_cardinality_next > u32::from(u16::MAX)
+    {
+        return Err(mismatch("oracle"));
+    }
+    let next = if index + 1 == cardinality && cardinality == oracle.observation_cardinality_next {
+        0
+    } else {
+        index + 1
+    };
+    let mut read = |slot: U256| {
+        add(&pool.pool_id, slot.to_be_bytes())
+            .then_some(())
+            .ok_or_else(|| mismatch("read_budget"))
+    };
+    for slot in (0..=5).chain([LM_SLOT, 9 + u64::from(index), 9 + u64::from(next)]) {
+        read(U256::from(slot))?;
+    }
+    for word in &state.tick_words {
+        read(mapping(word.word_pos, 7))?;
+    }
+    for tick in &state.ticks {
+        let base = mapping(tick.tick, 6);
+        for offset in 0..4u64 {
+            read(base.wrapping_add(U256::from(offset)))?;
+        }
+    }
+    if !add(pancake_v3::ROUTER, [0; 32]) {
+        return Err(mismatch("read_budget"));
+    }
+    // Factory.getPool[tokenA][tokenB][fee] starts at storage slot 2.
+    for (a, b) in [(&pool.token0, &pool.token1), (&pool.token1, &pool.token0)] {
+        let mut slot = U256::from(2).to_be_bytes::<32>();
+        for key in [
+            address_word(a)?,
+            address_word(b)?,
+            U256::from(pool.fee_numerator).to_be_bytes(),
+        ] {
+            slot = keccak256([key, slot].concat()).into();
+        }
+        if !add(&bound.executor().factory, slot) {
+            return Err(mismatch("read_budget"));
+        }
+    }
+    Ok(())
+}
+
 // Unlike Uniswap V3, feeProtocol is uint32 and starts a second storage
 // word. The fee counters, ticks, bitmap and observations are shifted by one.
 fn check_pool(

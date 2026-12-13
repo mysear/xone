@@ -148,14 +148,39 @@ again after fetching account proofs. Budget for two extra block reads and
 an additional proof if the fee recipient is missing from the template.
 The worker uses the successor's timestamp, fee recipient, gas limit, base
 fee and mix hash in its local Shanghai environment. Only H is supplied for
-historical block hash reads. Missing contract code and storage keys still
-require a new template.
+historical block hash reads. Supply the required storage keys in the
+template or enable discovery below.
 
 Require `sourceAccountProofs.executionContext` with scope
 `H_PLUS_ONE_SHANGHAI_PROJECTION` and authority `HASH_VERIFIED_BSC_HEADER`.
 Check that its parent hash matches the quote and its base fee and coinbase
 match the worker result. The successor supplies block fields only. This
 replay does not establish inclusion, ordering, BSC consensus rules or finality.
+
+To discover storage keys for a prepared swap, use a BSC RPC that supports
+`eth_createAccessList` and historical `eth_getProof` at the quote height.
+Keep the pinned router, factory, pool and token code in the template.
+
+```json
+{
+  "checkPancakeSourceState": true,
+  "checkPancakeSourceHeader": true,
+  "refreshPancakeSourceState": true,
+  "refreshPancakeBlockContext": true,
+  "discoverPancakeStorage": true
+}
+```
+
+The Router combines the Pancake storage layout and template keys with
+eight access lists for the swap, six balance reads and the caller's
+allowance. These RPC calls share the proof budget. The lists supply hints
+only. The Router verifies the values against the quoted state root and
+does not add an access list to the prepared transaction. An incomplete
+read set can still cause the worker to reject the simulation.
+
+Require `sourceAccountProofs.storageDiscovery` with scope
+`PANCAKE_V3_ACCESS_LIST_AND_LAYOUT` and `accessListCalls` equal to 8.
+`addedSlots` counts the unique keys added to the template for this request.
 
 Check `apiPreparationHash`, `rpcPreparationHash`, `bindingHash` and
 `preparedExecution` against the reviewed transaction. A successful result

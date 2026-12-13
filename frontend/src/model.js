@@ -1477,6 +1477,10 @@ export async function evmPreparationMatches(p,q,fields,chain,fees) {
 
 export function evmPreparedSimulationAvailable(quote,chain) {
   const pools=evmPreparationPools(quote,chain);
+  if (pools.some(p=>p.execution?.pancakeStorageDiscoveryRequired===true)) {
+    return quote.chainKey==='evm:56'&&pools.length===1&&pools[0].protocol==='pancake-v3'&&
+      pools[0].execution.pancakeBlockContextRefresh===true&&pools[0].execution.pancakeStorageDiscovery===true;
+  }
   return pools.length>0 && (pools.every(p=>p.execution?.evmIndependentLocalSimulation===true)||
     (quote.chainKey==='evm:56'&&pools.length===1&&pools[0].protocol==='pancake-v3'&&
       pools[0].execution?.pancakeBlockContextRefresh===true));
@@ -1544,8 +1548,13 @@ function pancakeContextMatches(block,preparation,evidence,context) {
     typeof context.prevrandao==='string'&&/^0x[a-f0-9]{64}$/.test(context.prevrandao)&&BigInt(context.prevrandao)<1000n;
 }
 
-function pancakeSourceMatches(quote,preparation,evidence,checkHeader,refresh,context) {
+function pancakeSourceMatches(quote,preparation,evidence,checkHeader,refresh,context,discovery) {
   const proof=evidence.sourceAccountProofs;
+  const storage=proof?.storageDiscovery;
+  if (discovery) {
+    if (storage?.scope!=='PANCAKE_V3_ACCESS_LIST_AND_LAYOUT'||storage.accessListCalls!==8||
+        !Number.isSafeInteger(storage.addedSlots)||storage.addedSlots<0||storage.addedSlots>proof.storageSlots) return false;
+  } else if (storage!==undefined) return false;
   const block=quote.snapshotRef.block;
   const height=evmQuantity(block.number_or_slot);
   const headers=preparation.rpcObservations.filter(r=>r.method==='eth_getBlockByNumber'&&
@@ -1558,11 +1567,11 @@ function pancakeSourceMatches(quote,preparation,evidence,checkHeader,refresh,con
     headers.length===2&&headers.every(({result})=>result.number===height&&
       result.hash===block.hash&&result.stateRoot===proof.stateRoot)&&
     (context?pancakeContextMatches(block,preparation,evidence,proof.executionContext):proof.executionContext===undefined)&&
-    Number.isSafeInteger(proof.accounts)&&proof.accounts>=6&&proof.accounts<=(context?250:252)&&
+    Number.isSafeInteger(proof.accounts)&&proof.accounts>=6&&proof.accounts<=(discovery?242:context?250:252)&&
     Number.isSafeInteger(proof.storageSlots)&&proof.storageSlots>0&&proof.storageSlots<=65536;
 }
 
-export async function evmPreparedEvidenceMatches(quote,preparation,evidence,unsignedHash,checkPancakeSourceState=false,checkPancakeSourceHeader=false,refreshPancakeSourceState=false,refreshPancakeBlockContext=false) {
+export async function evmPreparedEvidenceMatches(quote,preparation,evidence,unsignedHash,checkPancakeSourceState=false,checkPancakeSourceHeader=false,refreshPancakeSourceState=false,refreshPancakeBlockContext=false,discoverPancakeStorage=false) {
   const kind=quote?.kind||'EXACT_IN';
   const route=quote?.routes?.[0];
   const pancake=(route?.path??route)?.edges?.[0]?.protocol==='pancake-v3';
@@ -1585,13 +1594,14 @@ export async function evmPreparedEvidenceMatches(quote,preparation,evidence,unsi
     && evidence.outcome?.actual_input_consumed===quote.consumedIn
     && evidence.outcome?.actual_buy_amount===quote.grossBuyAmount
     && result.simulation?.actual_buy_amount===quote.grossBuyAmount)) return false;
-  if (![checkPancakeSourceState,checkPancakeSourceHeader,refreshPancakeSourceState,refreshPancakeBlockContext].every(v=>typeof v==='boolean')) return false;
+  if (![checkPancakeSourceState,checkPancakeSourceHeader,refreshPancakeSourceState,refreshPancakeBlockContext,discoverPancakeStorage].every(v=>typeof v==='boolean')) return false;
+  if (discoverPancakeStorage&&!refreshPancakeBlockContext) return false;
   if (refreshPancakeBlockContext&&!refreshPancakeSourceState) return false;
   if (refreshPancakeSourceState&&!checkPancakeSourceHeader) return false;
   if (!checkPancakeSourceState && (checkPancakeSourceHeader||evidence.sourceAccountProofs!==undefined)) return false;
   if (!pancake) return !checkPancakeSourceState;
   try {
-    if (checkPancakeSourceState && !pancakeSourceMatches(quote,preparation,evidence,checkPancakeSourceHeader,refreshPancakeSourceState,refreshPancakeBlockContext)) return false;
+    if (checkPancakeSourceState && !pancakeSourceMatches(quote,preparation,evidence,checkPancakeSourceHeader,refreshPancakeSourceState,refreshPancakeBlockContext,discoverPancakeStorage)) return false;
     return await pancakeWorkerMatches(quote,preparation,evidence);
   } catch (error) {
     if (error instanceof TypeError || error instanceof RangeError || error instanceof SyntaxError) return false;
