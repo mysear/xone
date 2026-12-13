@@ -2,6 +2,10 @@
 //! Source H and execution H+1 are distinct. Probes discard their state; only swap effects commit.
 mod approval;
 mod arbitrum;
+mod local_v3;
+pub use local_v3::{
+    restricted_v3_version, AVALANCHE_V3_SIMULATOR_VERSION, POLYGON_V3_SIMULATOR_VERSION,
+};
 mod pancake;
 pub(crate) use pancake::simulate_pancake_v3_with_funding;
 pub use pancake::{pancake_v3_layout, simulate_pancake_v3, PANCAKE_V3_SIMULATOR_VERSION};
@@ -481,8 +485,8 @@ impl FixtureState {
             ));
         }
         chain_id(&self.state_anchor.chain_key)?;
-        if self.execution_environment.is_arbitrum_v3_local() {
-            self.validate_arbitrum_v3_local()?;
+        if self.execution_environment.restricted_v3_version().is_some() {
+            self.validate_restricted_v3()?;
         }
         if let Some(base) = &self.state_anchor.base_fee_per_gas {
             amount(base)?;

@@ -338,7 +338,11 @@ impl WorkerRequest {
     }
 
     pub fn check_v3_binding(&self) -> Result<Option<(&WorkerV3, v3_swap::BoundSwap)>> {
-        if self.fixture.execution_environment.is_arbitrum_v3_local()
+        if self
+            .fixture
+            .execution_environment
+            .restricted_v3_version()
+            .is_some()
             && (self.v3.is_none() || self.op_user.is_some())
         {
             return Err(err("SIMULATION_WORKER_BINDING"));

@@ -4,7 +4,9 @@ use super::{evm_approval::Requirement, local_simulation::Selection, now_ms, shar
 use serde_json::{json, Value};
 use xone_domain::{err, hash, Amount, Result};
 use xone_execution_plan::{v3_swap, Context};
-use xone_simulation::evm_fixture::{ARBITRUM_V3_SIMULATOR_VERSION, V3_SWAP_SIMULATOR_VERSION};
+use xone_simulation::evm_fixture::{
+    restricted_v3_version, ARBITRUM_V3_SIMULATOR_VERSION, V3_SWAP_SIMULATOR_VERSION,
+};
 
 fn bad() -> xone_domain::Error {
     err("SIMULATION_FAILED")
@@ -80,10 +82,9 @@ pub(super) fn attach_local_v3(
     check_v3_quote(quote, bound)?;
     let outcome = &evidence["outcome"];
     let version = &outcome["simulator_version"];
-    if !matches!(
-        version.as_str(),
-        Some(V3_SWAP_SIMULATOR_VERSION | ARBITRUM_V3_SIMULATOR_VERSION)
-    ) || (version == ARBITRUM_V3_SIMULATOR_VERSION) != (quote["chainKey"] == "evm:42161")
+    let expected =
+        restricted_v3_version(&bound.transaction.chain_key).unwrap_or(V3_SWAP_SIMULATOR_VERSION);
+    if version != expected
         || evidence["authority"] != "PROVIDED_LOCAL_STATE"
         || evidence["verification"]["level"] != "LOCAL_EVM_EXECUTED"
         || evidence["verification"]["success"] != true

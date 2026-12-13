@@ -1,6 +1,6 @@
 import {evmRegistrationPreview,evmRegistrationRequestSigned,evmPreparationMatches,v3BuildMatches,v3ReceiptWire,encodeTransactionTemplate,isOpV3Chain,
   evmPreparationPools,evmPreparedEvidenceMatches,preparedReviewMatches,preparedSignatureRequest,
-  directV2PreparationMatches,directV2ArchivedPreparationMatches,directV2PreparationPool} from './model.js?v=v3-op-witness';
+  directV2PreparationMatches,directV2ArchivedPreparationMatches,directV2PreparationPool} from './model.js?v=v3-chain-scope';
 import {keccak256,v3WireHash} from './keccak.js?v=v3-receipt';
 
 async function request(provider,method,params=[]){
@@ -194,7 +194,7 @@ async function v3Preflight(provider,template,quote,chain,checkCurrent,expiresAtM
   verify(await v3BuildMatches(template,quote,from,chain));
   checkCurrent();
   const op=ctx.chain_id===10 || ctx.chain_id===8453;
-  const snapshot=quote.snapshotRef.block,proof=op?template.sourceAnchor:costs.arbitrumFeeEstimate?.anchor;
+  const snapshot=quote.snapshotRef.block,proof=template.sourceAnchor??costs?.arbitrumFeeEstimate?.anchor;
   const isHash=h=>typeof h==='string' && /^0x[0-9a-f]{64}$/.test(h) && BigInt(h)!==0n;
   verify(snapshot.chain_key===quote.chainKey && Number.isSafeInteger(snapshot.number_or_slot) &&
     snapshot.number_or_slot>0 && Number.isSafeInteger(snapshot.timestamp_ms) && snapshot.timestamp_ms>0 &&
@@ -995,12 +995,22 @@ async function inspectEvmReceipt(provider,template,quote,hash,check,observe,proo
 async function inspectV3Receipt(provider,template,quote,chain,hash,check,observe){
   verify(validHash(hash) && await v3BuildMatches(template,quote,template.transaction.from,chain));
   const op=isOpV3Chain(quote.chainKey)?await import('./v3-op-fees.js'):null;
-  const proof=op?template.sourceAnchor:template.costs.arbitrumFeeEstimate?.anchor;
+  const proof=template.sourceAnchor??template.costs?.arbitrumFeeEstimate?.anchor;
   return inspectEvmReceipt(provider,template,quote,hash,check,observe,proof,({tx,receipt,mined,rows,index,before,after})=>{
     const execution=v3ReceiptFee(template,tx,receipt,mined);
     const success=receipt.status==='0x1',binding=quote.executionBinding;
     checkEvmBlockReceipts(mined,rows,receipt,index);
     const charges=op?op.v3OpReceiptFees(template,mined,receipt,rows[index],execution):{feeWei:String(execution)};
+    if(['evm:1','evm:137','evm:43114'].includes(quote.chainKey)){
+      verify(typeof mined.miner==='string' && /^0x[0-9a-f]{40}$/.test(mined.miner));
+      if(mined.miner===binding.caller){
+        // A beneficiary receives the priority component even on a revert.
+        // Other transactions can also pay it, so the block delta alone is
+        // attributable only when this transaction is the entire block.
+        verify(rows.length===1);
+        charges.payerNetDebitWei=String(rpcInteger(mined.baseFeePerGas,256)*rpcInteger(receipt.gasUsed));
+      }
+    }
     if(success) verify(rpcInteger(mined.timestamp)<=BigInt(Math.floor(template.expiresAtMs/1000)));
     const amounts=success?v3SwapAmounts(template,binding.recipient,receipt.logs,rows.length>1?chain:null):{spent:0n,received:0n};
     const debit=BigInt(charges.payerNetDebitWei??charges.feeWei);

@@ -1,4 +1,4 @@
-import {v3OpPayerDebit} from './model.js?v=v3-op-witness';
+import {v3OpPayerDebit} from './model.js?v=v3-chain-scope';
 
 // Historical SwapRouter replays use the same pinned windows as
 // simulation/src/revm_backend/execute.rs. Upgrade blocks require separate

@@ -2722,6 +2722,17 @@ async fn build_transaction(
                 .map_err(failure)?;
             router_build::attach_local_v3(&mut response, &evidence, current.response(), bound)
                 .map_err(failure)?;
+            if matches!(
+                bound.transaction.chain_key.as_str(),
+                "evm:137" | "evm:43114"
+            ) {
+                let fixture = api
+                    .evm_simulation_for(&bound.transaction.chain_key)
+                    .ok_or_else(|| failure(err("EXECUTION_ADAPTER_UNSUPPORTED")))?
+                    .fixture();
+                response["sourceAnchor"] = json!(fixture.state_anchor);
+                response["executionEnvironment"] = json!(fixture.execution_environment);
+            }
         }
         router_build::finish(&current, &mut response, Some(&evidence), explicit_candidate)
             .map_err(failure)?;
@@ -3060,8 +3071,13 @@ async fn run_simulation(
     let cached = load_simulation_quote(api, id)?;
     let backend = api.evm_simulation_for(&cached.context().chain_key).cloned()
         .ok_or_else(|| failure(err("INDEPENDENT_SIMULATION_UNAVAILABLE")))?;
-    if backend.fixture().execution_environment.is_arbitrum_v3_local()
-        && (simulation_request.check_evm_receipt || simulation_request.check_evm_simulation
+    if backend
+        .fixture()
+        .execution_environment
+        .restricted_v3_version()
+        .is_some()
+        && (simulation_request.check_evm_receipt
+            || simulation_request.check_evm_simulation
             || simulation_request.verified_router_build)
     {
         return Err(failure(err("INDEPENDENT_SIMULATION_UNAVAILABLE")));
@@ -3829,11 +3845,13 @@ async fn quote_options(
                         }
                         entry["transactionBuildEndpoint"] = "/v1/quotes/{id}/build".into();
                     }
-                    if evm_backend.is_some_and(|backend| {
-                        backend.fixture().execution_environment.is_arbitrum_v3_local()
+                    if let Some(version) = evm_backend.and_then(|backend| {
+                        backend
+                            .fixture()
+                            .execution_environment
+                            .restricted_v3_version()
                     }) {
-                        entry["execution"]["localSimulationModel"] =
-                            xone_simulation::evm_fixture::ARBITRUM_V3_SIMULATOR_VERSION.into();
+                        entry["execution"]["localSimulationModel"] = version.into();
                     }
                     if evm_backend.is_some_and(|backend| {
                         backend.has_op_source() || (api.config.config.simulation.evm_fork_verified(

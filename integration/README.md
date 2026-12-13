@@ -345,6 +345,21 @@ node integration/tools/acceptance/op_v3.cjs "$out/replay" \
 
 查看 `$out/replay/report.json`。每个方向都由本地 HTTP 报价和构建，临时账户签名后在历史环境执行，验证实际金额、授权、执行费、L1 数据费及运营商费。钱包回执用受控 RPC 分别提供成功和回滚分支，检查单源与双源结果、缺失项和超限拒绝。区块标识、状态根与节点响应来自测试环境，不能用于证明主网部署或最终性。
 
+### 六链标准 V3 报价与签名结算交接
+
+先完成上面的 Base 与 OP 回放，保留同一个 `out` 目录。以下命令在仓库根目录运行。每次复验使用新的输出目录。
+
+```sh
+node integration/tools/acceptance/portable_v3.cjs "$out/portable" \
+  "$CARGO_TARGET_DIR/debug/examples/arbitrum_v3_harness" &&
+python3.11 -B integration/tools/acceptance/v3_execution_handoff.py \
+  "$out/portable" "$out/source" "$out/replay" "$out/handoff.json" &&
+XONE_V3_HANDOFF_DIRS="$out/portable:$out/source:$out/replay" \
+  python3.11 -B integration/tools/acceptance/tests/test_v3_execution_handoff.py
+```
+
+Ethereum、Polygon、Avalanche 和 Arbitrum 的标准 V3 路径使用本地 Ganache 账本。Base 和 OP 核签后执行历史模拟，回执由受控节点提供。每条链检查两个兑换方向和 ExactIn、ExactOut，合计 24 格。Base 和 OP 在同一格内分别跑传统交易与 EIP-1559，合计 32 个样本。各笔在本次生成的报价与签名之间核对计划和收付。测试钱包、代币及合约均来自隔离环境，未沿用第二阶段固定主网报价的交易身份，也不提供公链交易或独立故障域证明。
+
 ### Avalanche LFJ 与 Uniswap V3 两跳执行回放
 
 使用 Avalanche 连续解析窗口结束于高度 32,617,510 的归档。将 `archive` 指向含见证和录制 RPC 的同一轮目录。从仓库根目录执行。

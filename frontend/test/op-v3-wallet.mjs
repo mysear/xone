@@ -98,6 +98,7 @@ export async function checkOpV3Wallet({bundle,chain,quote,build,signedTransactio
   assert(moved.calls.includes('eth_signTransaction'));
   const paired=(left,right)=>reviewV3Witness(left,right,build,quote,chain,transactionHash,current);
   const single=p=>reviewV3Receipt(p,build,quote,chain,transactionHash,current);
+  const observations={};
   for(const reverted of [false,true]){
     const one=await single(node({reverted}));
     const two=await paired(node({reverted}),node({reverted}));
@@ -111,6 +112,7 @@ export async function checkOpV3Wallet({bundle,chain,quote,build,signedTransactio
     assert.equal(one.executionFeeWei,opFees.evmFeeWei);
     assert.equal(one.l1FeeWei,opFees.l1DataFeeWei);
     assert.equal(one.operatorFeeWei,opFees.operatorFeeWei);
+    observations[reverted?'reverted':'success']=two;
   }
   await assert.rejects(paired(node(),node({extra:{l1GasPrice:'0x1'}})));
   await assert.rejects(paired(node(),node({changeLast:true})));
@@ -129,4 +131,5 @@ export async function checkOpV3Wallet({bundle,chain,quote,build,signedTransactio
     const over=BigInt(cap)+1n;
     await assert.rejects(single(node({extra:{[key]:hex(over)},debit:BigInt(opFees.totalChargedWei)+over-BigInt(actual)})));
   }
+  return observations;
 }

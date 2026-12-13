@@ -27,17 +27,17 @@ pub(crate) fn simulate_concentrated_swap(
 ) -> Result<SimulationOutcome> {
     control_check(&control, "v3_swap")?;
     let env = &fixture.execution_environment;
-    let arbitrum = env.is_arbitrum_v3_local();
-    if arbitrum {
+    let local = env.restricted_v3_version();
+    if local.is_some() || restricted_v3_version(&fixture.state_anchor.chain_key).is_some() {
         if !matches!(bound, ConcentratedSwap::V3(_)) || op.is_some() {
             return Err(failure(
                 SimulationEnvironmentMismatch,
                 "v3_swap",
-                "Arbitrum local estimation requires an unsigned V3 swap",
+                "restricted local estimation requires an unsigned V3 swap",
             ));
         }
-        fixture.validate_arbitrum_v3_local()?;
-        fixture.validate_snapshot_environment(snapshot, ARBITRUM_V3_LOCAL_FORK)?;
+        fixture.validate_restricted_v3()?;
+        fixture.validate_snapshot_environment(snapshot, &env.fork)?;
     } else if let Some(op) = op {
         if fixture.validate_historical_op_environment(snapshot)? != op.fork {
             return Err(failure(
@@ -78,7 +78,7 @@ pub(crate) fn simulate_concentrated_swap(
         ));
     }
     let mut image = fixture.to_image(budget)?;
-    if op.is_none() && !arbitrum {
+    if op.is_none() && local.is_none() {
         image = singleton::apply_beacon_root(fixture, image)?;
         image = apply_block_hash_history(fixture, image)?;
     }
@@ -104,7 +104,7 @@ pub(crate) fn simulate_concentrated_swap(
                 &swap.min_output,
                 swap.exact_out,
                 &swap.binding_hash,
-                if arbitrum { ARBITRUM_V3_SIMULATOR_VERSION } else { V3_SWAP_SIMULATOR_VERSION },
+                local.unwrap_or(V3_SWAP_SIMULATOR_VERSION),
                 "v3_caller_allowance_before",
             )
         }

@@ -360,6 +360,9 @@ const opV3Fields=new Set([...v3Fields].filter(key=>![
   'maximumExecutionReserveNative','preSignatureFeeReserve','completeChainFeeNative','chainFeeCompleteness']));
 
 export const isOpV3Chain=key=>key==='evm:10' || key==='evm:8453';
+const portableV3Fields=new Set([...v3Fields,'sourceAnchor','executionEnvironment']);
+const portableForks=Object.freeze({'evm:137':'polygon-v3-local','evm:43114':'avalanche-v3-local'});
+const portableVersion=fork=>'provided-local-state/'+fork+'-shanghai-subset-v1';
 
 export function v3BuildAvailable(q,chain) {
   if (!q?.chainKey?.startsWith('evm:') || q.chainKey!==chain?.chainKey ||
@@ -371,6 +374,8 @@ export function v3BuildAvailable(q,chain) {
     const edges=q.kind==='EXACT_OUT'?route?.edges:route?.path?.edges;
     return Array.isArray(edges) && edges.length>0 && edges.length<=8 && edges.every(edge=>{
       const pool=pools.get(edge?.pool_id), profile=pool?.execution?.v3LocalBuild;
+      const fork=portableForks[q.chainKey];
+      if (fork && pool?.execution?.localSimulationModel!==portableVersion(fork)) return false;
       primary??=profile;
       return profile && pool.available && pool.protocol==='uniswap-v3' && edge.protocol===pool.protocol &&
         pool.transactionBuildEndpoint==='/v1/quotes/{id}/build' &&
@@ -491,7 +496,7 @@ function templateMatchesQuote(build,q,caller,chain,fields) {
       build.quoteViewId!==q.quoteViewId || build.planHash!==q.planHash ||
       build.executionBindingHash!==q.executionBindingHash || build.costsHash!==b.costsHash ||
       build.productionReady!==false || !digestHex(build.bindingHash) || !digestHex(build.buildHash)) return false;
-  return fields===v3Fields || fields===opV3Fields || (sameJson(build.executorFee,{amount:'0',recipient:null}) &&
+  return fields===v3Fields || fields===opV3Fields || fields===portableV3Fields || (sameJson(build.executorFee,{amount:'0',recipient:null}) &&
     sameJson(build.routeSettlements,q.routeSettlements) && build.routeSettlementHash===q.routeSettlementHash);
 }
 
@@ -637,12 +642,34 @@ export function v3SignedWireDigest(wire){
   return sha256Hex(Uint8Array.from(wire.slice(2).match(/../g),x=>parseInt(x,16)));
 }
 
+// The declared successor is simulation context. Wallet and receipt reads
+// authenticate the actual source H, never an invented system contract.
+function portableV3ContextMatches(build,q,fork){
+  const {sourceAnchor:a,executionEnvironment:e,transactionContext:ctx}=build;
+  const block=q.snapshotRef.block;
+  return fields(a,['chain_key','genesis_hash','state_root','block_hash','parent_hash','block_number','timestamp','base_fee_per_gas']) &&
+    fields(e,['chain_id','fork','block_number','block_hash','parent_hash','timestamp','coinbase','gas_limit','base_fee','prevrandao']) &&
+    a.chain_key===q.chainKey && a.chain_key===block.chain_key && e.chain_id===ctx.chain_id && e.fork===fork &&
+    [a.genesis_hash,a.state_root,a.block_hash,a.parent_hash,e.block_hash].every(evmHash) &&
+    new Set([a.parent_hash,a.block_hash,e.block_hash]).size===3 &&
+    a.genesis_hash!==a.block_hash && a.genesis_hash!==e.block_hash &&
+    a.block_hash===block.hash && a.parent_hash===block.parent_hash &&
+    Number.isSafeInteger(a.block_number) && a.block_number>0 && a.block_number===block.number_or_slot &&
+    Number.isSafeInteger(e.block_number) && e.block_number===a.block_number+1 && e.parent_hash===a.block_hash &&
+    Number.isSafeInteger(a.timestamp) && a.timestamp>0 && a.timestamp*1000===block.timestamp_ms &&
+    Number.isSafeInteger(e.timestamp) && e.timestamp>=a.timestamp && e.timestamp*1000<build.expiresAtMs &&
+    [a.base_fee_per_gas,e.base_fee].every(n=>isAmount(n)&&n!=='0') &&
+    e.base_fee===build.executionBaseFee && e.coinbase===build.executionCoinbase &&
+    isHeight(e.gas_limit) && ctx.gas_limit<=e.gas_limit && /^0x[0-9a-f]{64}$/.test(e.prevrandao);
+}
+
 export async function v3BuildMatches(build,q,caller,chain) {
   try {
-    const op=isOpV3Chain(q.chainKey);
-    const version=q.chainKey==='evm:42161'?'provided-local-state/arbitrum-one-v3-local-shanghai-subset-v1':
+    const op=isOpV3Chain(q.chainKey),fork=portableForks[q.chainKey];
+    const version=fork?portableVersion(fork):q.chainKey==='evm:42161'?'provided-local-state/arbitrum-one-v3-local-shanghai-subset-v1':
       'provided-local-state/uniswap-v3-swap-router-v4';
-    if (!v3BuildAvailable(q,chain) || !templateMatchesQuote(build,q,caller,chain,op?opV3Fields:v3Fields) ||
+    if (!v3BuildAvailable(q,chain) || !templateMatchesQuote(build,q,caller,chain,op?opV3Fields:fork?portableV3Fields:v3Fields) ||
+        (fork && !portableV3ContextMatches(build,q,fork)) ||
         !quoteVerificationMatches({kind:q.kind,verification:'FAST'},q) || !quoteFeesMatch({...q.executionBinding,kind:q.kind},q) ||
         !protocolBindingsMatch(q,chain) || !executionStepsMatch(q,chain) ||
         build.executionAdapterVersion!==v3BuildVersion || (!op && build.simulatorVersion!==version) ||

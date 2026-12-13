@@ -518,6 +518,8 @@ Ethereum 主网 Osaka、BPO1 和 BPO2 使用声明 `osaka` 的状态文件，并
 
 `mixed_executor` 绑定 [MixedV2V3Swap](evm/MixedV2V3Swap.sol)。部署时传入固定的 V2 和 V3 工厂。状态文件配置 `target`、`code_sha256`、`v2_factory`、`v3_factory` 和 `token_code_sha256`。工厂配置各含 `address` 和 `code_sha256`，摘要取自对应部署的运行时代码。将执行器目标加入该链的 `allowed_targets`，并在源状态中提供两家工厂、所触及的池、标准 ERC-20 及钱包账户。混合订单最多八腿、每腿最多八跳，V2 池需要完整的标准 Pair 状态且链上余额和储备相等。ExactIn 使用整单最低到账，ExactOut 使用整单最大付款。已配置的原版单协议执行器优先承载它支持的同构路线。
 
+Polygon PoS 和 Avalanche C-Chain 的标准 ERC-20 V3 SwapRouter 本地执行分别使用 `polygon-v3-local` 和 `avalanche-v3-local`。仅配置 `v3_executor`，绑定本链创世哈希、源块状态根、基础费及直接后继块环境。两种模型只运行 Shanghai 指令子集，不接受 Ethereum 的信标根或 blob 字段。模板带有 `sourceAnchor` 和 `executionEnvironment`，可供钱包核对节点与报价快照。该范围不含 Bor 或 Coreth 的完整状态转换，不提供 VERIFIED 或主网最终性保证。
+
 在固定历史 OP Mainnet 或 Base 状态中，`v3_executor` 和 `mixed_executor` 可与 `op_attributes_calldata` 一起使用。仿真要求与当前报价绑定的完整签名交易，以及状态文件中的费用角色账户和原生属性。构建响应给出待签名模板和费用预留。签名仿真可取得实际执行费、数据费和适用的 operator fee，权限级别为历史本地执行。
 
 对原版 V3 SwapRouter 使用 `checkV3LocalSimulation` 时，这两条链要求提供源块状态根、基础费和 OP 属性。模板的 `chainFeeCompleteness` 为 `AWAITING_SIGNED_ENVELOPE`。检查 `preSignatureFeeReserve` 中执行费、L1 数据费和运营商费上限，付款人余额必须覆盖总上限。此时还没有已签交易的执行结果。

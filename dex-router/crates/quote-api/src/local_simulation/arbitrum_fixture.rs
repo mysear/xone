@@ -2,26 +2,31 @@
 use std::{fs, path::Path};
 use tokio::net::TcpListener;
 use xone_domain::{hash, scope_hash, Pool, Snapshot};
-use xone_simulation::{evm_fixture::ARBITRUM_V3_SIMULATOR_VERSION, worker::LocalSimulationBundle};
+use xone_simulation::{evm_fixture::V3_SWAP_SIMULATOR_VERSION, worker::LocalSimulationBundle};
 
 pub fn load(dir: &Path, tier: Option<u64>) -> (xone_config::ConfigSnapshot, Snapshot) {
     let config = xone_config::load(dir.join("config-test.yaml"), "dex-router").unwrap();
     let bundle: LocalSimulationBundle =
         serde_json::from_slice(&fs::read(dir.join("bundle.json")).unwrap()).unwrap();
     let fee_rpc = config.config.simulation.arbitrum_fee_rpc_url.as_deref();
-    if bundle.op_attributes_calldata.is_some() {
+    let chain = bundle.fixture.state_anchor.chain_key.as_str();
+    if chain == "evm:42161" {
+        assert!(bundle.op_attributes_calldata.is_none());
+        assert!(fee_rpc.is_some_and(|url| url.starts_with("http://127.0.0.1:")));
+    } else {
         assert!(fee_rpc.is_none());
-        assert!(matches!(
-            bundle.fixture.state_anchor.chain_key.as_str(),
-            "evm:10" | "evm:8453"
-        ));
-        assert_eq!(bundle.fixture.execution_environment.fork, "op-isthmus");
+        let fork = match (chain, bundle.op_attributes_calldata.is_some()) {
+            ("evm:10" | "evm:8453", true) => "op-isthmus",
+            ("evm:1", false) => "cancun",
+            ("evm:137", false) => "polygon-v3-local",
+            ("evm:43114", false) => "avalanche-v3-local",
+            _ => panic!("unexpected V3 harness chain"),
+        };
+        assert_eq!(bundle.fixture.execution_environment.fork, fork);
         assert!(config.config.chains.iter().all(|c| c
             .rpc_urls
             .iter()
             .all(|u| u.starts_with("http://127.0.0.1:"))));
-    } else {
-        assert!(fee_rpc.is_some_and(|url| url.starts_with("http://127.0.0.1:")));
     }
     let mut pools: Vec<Pool> =
         serde_json::from_slice(&fs::read(dir.join("pools.json")).unwrap()).unwrap();
@@ -56,10 +61,11 @@ pub fn load(dir: &Path, tier: Option<u64>) -> (xone_config::ConfigSnapshot, Snap
 pub async fn listen(dir: &Path) -> TcpListener {
     let bundle: LocalSimulationBundle =
         serde_json::from_slice(&fs::read(dir.join("bundle.json")).unwrap()).unwrap();
-    let simulator = if bundle.op_attributes_calldata.is_some() {
-        "provided-local-state/op-signed-v1"
-    } else {
-        ARBITRUM_V3_SIMULATOR_VERSION
+    let env = &bundle.fixture.execution_environment;
+    let simulator = match env.fork.as_str() {
+        "op-isthmus" => "provided-local-state/op-signed-v1",
+        "cancun" => V3_SWAP_SIMULATOR_VERSION,
+        _ => env.restricted_v3_version().expect("V3 local fork"),
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let ready = serde_json::json!({

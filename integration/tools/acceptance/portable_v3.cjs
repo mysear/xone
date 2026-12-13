@@ -1,0 +1,205 @@
+// Fresh local Ganache deployments of the pinned SwapRouter, factory and V3
+// pools. Each swap starts from the same captured H. No public RPC or user key.
+'use strict';
+const assert=require('node:assert/strict');
+const fs=require('node:fs');
+const path=require('node:path');
+const {once}=require('node:events');
+const {spawn}=require('node:child_process');
+const {setTimeout:delay}=require('node:timers/promises');
+const {bank}=require('./arbitrum_v3.cjs');
+const root=path.resolve(__dirname,'../../..');
+const deps=path.join(root,'integration/.runtime/stable-reference/node_modules');
+const {ethers}=require(path.join(deps,'ethers'));
+const ganache=require(path.join(deps,'ganache'));
+const {keccak256,toUtf8Bytes}=ethers.utils;
+const read=file=>JSON.parse(fs.readFileSync(file));
+const save=(dir,name,value)=>fs.writeFileSync(path.join(dir,name),JSON.stringify(value)+'\n',{flag:'wx'});
+const coinbase='0x000000000000000000000000000000000000beef';
+const quantity=n=>BigInt(n).toString();
+
+async function prepare(dir,g,id,fork){
+  const provider=new ethers.providers.Web3Provider(g);
+  const captured={};
+  const setup=await bank(provider,{checkBuild:true,split:false,beneficiary:coinbase,
+    write:(key,value)=>{captured[key]=value;}});
+  const bundle=captured['bundle.json'],pools=captured['pools.json'];
+  const {fixture,transaction_context:ctx}=bundle;
+  const {state_anchor:h,execution_environment:e}=fixture;
+  const rpc=(method,...params)=>g.request({method,params});
+  const block=tag=>rpc('eth_getBlockByNumber',tag,false);
+  const source=await block('latest'),genesis=await block('0x0');
+  assert.equal(h.block_hash,source.hash);
+  const chain='evm:'+id;
+  Object.assign(h,{chain_key:chain,genesis_hash:genesis.hash,
+    block_number:Number(source.number),base_fee_per_gas:quantity(source.baseFeePerGas)});
+  // An empty alternate child provides the actual H+1 gas schedule. Its hash
+  // identifies the simulation context only. Mined receipts bind their own hash.
+  const before=await rpc('evm_snapshot');
+  await rpc('evm_mine');
+  const next=await block('latest');
+  assert(await rpc('evm_revert',before));
+  assert.equal(next.parentHash,h.block_hash);
+  assert.equal(next.miner,coinbase);
+  Object.assign(e,{chain_id:id,fork,block_number:Number(next.number),block_hash:next.hash,
+    parent_hash:next.parentHash,timestamp:Number(next.timestamp),coinbase,
+    gas_limit:Number(next.gasLimit),base_fee:quantity(next.baseFeePerGas),prevrandao:next.mixHash});
+  if(id===1){
+    // The local Ethereum fixture supplies an explicit Cancun context. The
+    // Shanghai VM has no beacon roots contract, so no system write is assumed.
+    e.excess_blob_gas=0;
+    e.parent_beacon_block_root=keccak256(toUtf8Bytes('controlled-ethereum-v3/'+h.block_hash));
+    const address='0x000f3df6d732807ef1319fb7b8bb8522d0beac02';
+    assert.equal(await provider.getCode(address),'0x');
+    fixture.accounts.push({address,exists:false,nonce:0,balance:'0',code:'0x',storage:[]});
+  }
+  Object.assign(ctx,{chain_id:id,gas_price:'2000000000'});
+  for(const pool of pools) pool.chain_key=chain;
+  const config=read(path.join(root,'dex-router/config/config-test.yaml'));
+  config.chains=[{...config.chains[0],key:chain,genesis_hash:genesis.hash,rpc_urls:['http://127.0.0.1:1']}];
+  config.api.quote_timeout_ms=60000;
+  Object.assign(config.routing,{quote_ttl_ms:60000,max_splits:1,max_state_age_ms:300000});
+  Object.assign(config.simulation,{backend:'revm-fixture',state_file:path.join(dir,'bundle.json'),
+    rpc_url:'',allowed_targets:[bundle.v3_executor.target],max_state_bytes:8388608,max_state_reads:8192,
+    max_instructions:2000000,max_memory_bytes:67108864,timeout_ms:30000,concurrency:1,max_gas:15000000});
+  save(dir,'pools.json',pools);
+  save(dir,'bundle.json',bundle);
+  save(dir,'config-test.yaml',config);
+  return {setup,pool:pools.find(p=>p.fee_numerator===3000),env:e};
+}
+
+async function run(dir,binary,id,fork){
+  fs.mkdirSync(dir);
+  const {parseQuoteResponse,v3BuildMatches}=await import('../../../frontend/src/model.js');
+  const {checkPortableV3Wallet}=await import('../../../frontend/test/portable-v3-wallet.mjs');
+  const g=ganache.provider({chain:{chainId:id,hardfork:'shanghai'},
+    miner:{coinbase,blockGasLimit:30000000,timestampIncrement:0},
+    wallet:{deterministic:true},logging:{quiet:true}});
+  const rpc=(method,...params)=>g.request({method,params});
+  const rows=[];
+  let child;
+  try{
+    const {setup,pool,env}=await prepare(dir,g,id,fork);
+    const {from:caller,recipient,tokens}=setup;
+    child=spawn(binary,[dir,'3000'],{stdio:'inherit'});
+    await once(child,'spawn');
+    const ready=path.join(dir,'ready.json');
+    for(let n=0;!fs.existsSync(ready);n++){
+      assert(n<600 && child.exitCode===null && child.signalCode===null,'loopback API not ready');
+      await delay(100);
+    }
+    const {url,simulator}=read(ready);
+    assert.match(url,/^http:\/\/127\.0\.0\.1:\d+$/);
+    async function http(endpoint,body){
+      const res=await fetch(url+endpoint,{method:body?'POST':'GET',redirect:'error',signal:AbortSignal.timeout(65000),
+        headers:{'content-type':'application/json'},body:body?JSON.stringify(body):undefined});
+      const raw=await res.text();
+      if(body?.checkV3Signed) assert(!raw.toLowerCase().includes(body.checkV3Signed.signedTransaction.slice(2)));
+      const value=parseQuoteResponse(raw);
+      if(!res.ok)console.error('V3 HTTP',id,endpoint.split('/').at(-1),res.status,
+        /^[A-Z_]{1,80}$/.test(value.error)?value.error:'INVALID_STATUS');
+      assert.equal(res.status,200);
+      return value;
+    }
+    const chain=(await http('/v1/quote-options')).chains.find(c=>c.chainKey===pool.chain_key);
+    assert(chain?.ready);
+    save(dir,'chain.json',chain);
+    for(const reverse of [false,true])for(const mode of ['EXACT_IN','EXACT_OUT']){
+      const snapshot=await rpc('evm_snapshot');
+      const [sell,buy]=reverse?[tokens[1],tokens[0]]:tokens;
+      const sellToken=sell.address.toLowerCase(),buyToken=buy.address.toLowerCase();
+      const request={chainKey:pool.chain_key,mode,caller,recipient,sellToken,buyToken,verification:'FAST',slippageBps:50,
+        ...(mode==='EXACT_OUT'?{buyAmount:'1000000',maxSellAmount:'1100000'}:{sellAmount:'1000000'})};
+      const quote=await http('/v1/quotes',request);
+      assert.deepEqual(quote.executionBinding.touchedPoolIds,[pool.pool_id]);
+      const endpoint='/v1/quotes/'+quote.quoteId+'/build';
+      const build=await http(endpoint,{checkV3LocalSimulation:true});
+      assert.equal(build.simulatorVersion,simulator);
+      assert(await v3BuildMatches(build,quote,caller,chain));
+      const {buildHash,bindingHash}=build;
+      const balances=async()=>Promise.all([sell.balanceOf(caller),buy.balanceOf(recipient),
+        sell.allowance(caller,build.transaction.to),rpc('eth_getBalance',caller,'latest')])
+        .then(v=>v.map(n=>BigInt(n.toString())));
+      const branches=[];
+      let verified,transactionHash;
+      async function mine(signedTransaction,failed=false){
+        const digest=keccak256(signedTransaction);
+        if(!verified){
+          transactionHash=digest;
+          verified=await http(endpoint,{checkV3LocalSimulation:true,
+            checkV3Signed:{buildHash,transactionHash,signedTransaction}});
+          assert.deepEqual(verified,{quoteId:quote.quoteId,buildHash,transactionHash,caller,
+            signatureVerified:true,submitted:false,ready:false,productionReady:false});
+        }
+        assert.equal(digest,transactionHash);
+        const before=await balances();
+        assert.equal(await rpc('eth_sendRawTransaction',signedTransaction),transactionHash);
+        const receipt=await rpc('eth_getTransactionReceipt',transactionHash);
+        assert.equal(receipt.status,failed?'0x0':'0x1');
+        const after=await balances();
+        const fee=BigInt(receipt.gasUsed)*BigInt(receipt.effectiveGasPrice);
+        assert.equal(before[3]-after[3],fee);
+        const spent=before[0]-after[0],received=after[1]-before[1];
+        assert.equal(spent,failed?0n:BigInt(quote.consumedIn));
+        assert.equal(received,failed?0n:BigInt(quote.grossBuyAmount));
+        assert.equal(before[2]-after[2],spent);
+        if(!failed){
+          const actual=await rpc('eth_getBlockByNumber',receipt.blockNumber,false);
+          assert.equal(actual.parentHash,env.parent_hash);
+          assert.equal(quantity(actual.baseFeePerGas),env.base_fee);
+          assert.equal(Number(actual.timestamp),env.timestamp);
+          assert.equal(fee,BigInt(build.fees.evmFeeWei));
+        }
+        branches.push({failed,blockHash:receipt.blockHash,feeWei:String(fee),gasUsed:receipt.gasUsed,
+          before:before.map(String),after:after.map(String)});
+        return transactionHash;
+      }
+      const {success,reverted}=await checkPortableV3Wallet({g,build,quote,chain,mine});
+      assert.equal(branches.length,2);
+      for(const result of [success,reverted]){
+        const branch=branches.find(b=>b.failed===(result===reverted));
+        assert.equal(result.hash,transactionHash);
+        assert.equal(result.blockHash,branch.blockHash);
+        assert.equal(result.feeWei,branch.feeWei);
+      }
+      assert.equal(success.status,'SUCCESS');
+      assert.equal(reverted.status,'REVERTED');
+      assert.equal(success.spent,quote.consumedIn);
+      assert.equal(success.received,quote.grossBuyAmount);
+      assert.equal(BigInt(success.unusedInput),BigInt(build.approvalForMaximumInput.requiredInput)-BigInt(success.spent));
+      rows.push({chain:pool.chain_key,mode,sellToken,buyToken,quoteId:quote.quoteId,planHash:quote.planHash,
+        bindingHash,buildHash,transactionHash,paid:success.spent,received:success.received,
+        feeWei:success.feeWei,unusedInput:success.unusedInput,request,quote,build,verified,success,reverted,branches});
+      assert(await rpc('evm_revert',snapshot));
+    }
+    return rows;
+  }finally{
+    if(child?.pid && child.exitCode===null && child.signalCode===null){
+      const exited=once(child,'exit');
+      child.kill();
+      await exited;
+    }
+    await g.disconnect();
+  }
+}
+
+async function main(){
+  assert.equal(process.argv.length,4);
+  const [out,binary]=process.argv.slice(2).map(p=>path.resolve(p));
+  fs.mkdirSync(out);
+  const rows=[];
+  for(const [id,fork] of [[1,'cancun'],[137,'polygon-v3-local'],[43114,'avalanche-v3-local']]){
+    rows.push(...await run(path.join(out,String(id)),binary,id,fork));
+    console.log('V3 controlled chain completed',id);
+  }
+  assert.equal(new Set(rows.map(r=>r.transactionHash)).size,12);
+  const {encodeTransactionTemplate}=await import('../../../frontend/src/model.js');
+  fs.writeFileSync(path.join(out,'report.json'),encodeTransactionTemplate({
+    scope:'CONTROLLED_V3_LOCAL_REPLAY_AND_GANACHE_MINING',publicTransactionsSubmitted:false,rows})+'\n',{flag:'wx'});
+}
+main().catch(error=>{
+  // Signed envelopes can occur in provider diagnostics, never log them.
+  const frames=String(error?.stack).match(/(?:portable_v3\.cjs|portable-v3-wallet\.mjs|arbitrum_v3\.cjs|evm-wallet\.js|model\.js):\d+:\d+/g);
+  console.error('V3 portable replay failed',frames?.slice(0,9));
+  process.exitCode=1;
+});

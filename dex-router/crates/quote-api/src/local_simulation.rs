@@ -29,9 +29,10 @@ use xone_execution_plan::{
 };
 use xone_simulation::{
     evm_fixture::{
-        FixtureState, NativeFeeMeasurements, SimulationBudget, TransactionContext,
-        MIXED_V2_V3_SIMULATOR_VERSION, SINGLETON_SIMULATOR_VERSION, TRIDENT_SIMULATOR_VERSION,
-        ARBITRUM_V3_SIMULATOR_VERSION, PANCAKE_V3_SIMULATOR_VERSION, V3_SWAP_SIMULATOR_VERSION,
+        restricted_v3_version, FixtureState, NativeFeeMeasurements, SimulationBudget,
+        TransactionContext, ARBITRUM_V3_SIMULATOR_VERSION, AVALANCHE_V3_SIMULATOR_VERSION,
+        MIXED_V2_V3_SIMULATOR_VERSION, PANCAKE_V3_SIMULATOR_VERSION, POLYGON_V3_SIMULATOR_VERSION,
+        SINGLETON_SIMULATOR_VERSION, TRIDENT_SIMULATOR_VERSION, V3_SWAP_SIMULATOR_VERSION,
     },
     revm_backend::StateImage,
     worker::{
@@ -504,7 +505,10 @@ struct StandaloneCommitment {
 impl StandaloneCommitment {
     fn allowance_phase(&self) -> Option<&'static str> {
         match self.simulator_version {
-            V3_SWAP_SIMULATOR_VERSION | ARBITRUM_V3_SIMULATOR_VERSION => Some("v3_caller_allowance_before"),
+            V3_SWAP_SIMULATOR_VERSION
+            | ARBITRUM_V3_SIMULATOR_VERSION
+            | POLYGON_V3_SIMULATOR_VERSION
+            | AVALANCHE_V3_SIMULATOR_VERSION => Some("v3_caller_allowance_before"),
             MIXED_V2_V3_SIMULATOR_VERSION => Some("mixed_caller_allowance_before"),
             PANCAKE_V3_SIMULATOR_VERSION => Some("pancake_caller_allowance_before"),
             _ => None,
@@ -747,11 +751,9 @@ impl PreparedExecution {
                 json!({"maxInput":leg.input_limit,"minOutput":leg.min_output})
             }).collect::<Vec<_>>();
             standalone_commitment = Some(StandaloneCommitment {
-                simulator_version: if swap_env.is_arbitrum_v3_local() {
-                    ARBITRUM_V3_SIMULATOR_VERSION
-                } else {
-                    V3_SWAP_SIMULATOR_VERSION
-                },
+                simulator_version: swap_env
+                    .restricted_v3_version()
+                    .unwrap_or(V3_SWAP_SIMULATOR_VERSION),
                 context: context.clone(),
                 fixture_hash: hash(&request.fixture).map_err(|_| Failure::new("SIMULATION_WORKER_BINDING", "fixture"))?,
                 budget: request.budget.clone(),
@@ -1332,19 +1334,22 @@ impl LocalSimulation {
                 return Err(err("SIMULATION_STATE_EXECUTOR_MODE"));
             }
         }
-        // Never accept an Ethereum environment with invented beacon fields
-        // as the local V3 execution model for Arbitrum One. The fixture
-        // image separately validates both headers and the pinned genesis.
-        if anchor.chain_key == "evm:42161" && !env.is_arbitrum_v3_local()
-            && (bundle.v3_executor.is_some() || bundle.mixed_executor.is_some())
+        // A V3-only local profile may not borrow another chain's environment
+        // or an Ethereum beacon context. Other protocols have separate models.
+        if (bundle.v3_executor.is_some() || bundle.mixed_executor.is_some())
+            && restricted_v3_version(&anchor.chain_key) != env.restricted_v3_version()
         {
             return Err(err("SIMULATION_STATE_EXECUTOR_MODE"));
         }
-        if env.is_arbitrum_v3_local() {
+        if env.restricted_v3_version().is_some() {
             if bundle.transaction_context.chain_id != env.chain_id
                 || bundle.v3_executor.is_none()
                 || bundle.executor.is_some()
                 || bundle.mixed_executor.is_some()
+                || bundle.split_executor.is_some()
+                || bundle.shared_suffix_executor.is_some()
+                || bundle.shared_prefix_executor.is_some()
+                || bundle.shared_dag_executor.is_some()
                 || bundle.op_attributes_calldata.is_some()
                 || bundle.approval_replay.is_some()
                 || bundle.wrap_replay.is_some()
@@ -1376,7 +1381,7 @@ impl LocalSimulation {
             if !allowed.contains(&v3.target) {
                 return Err(err("EXECUTION_TARGET_NOT_ALLOWED"));
             }
-            if !concentrated_fork && !env.is_arbitrum_v3_local() {
+            if !concentrated_fork && env.restricted_v3_version().is_none() {
                 return Err(err("SIMULATION_STATE_EXECUTOR_MODE"));
             }
         }
@@ -1578,8 +1583,15 @@ impl LocalSimulation {
     }
 
     fn v3_order(&self, cached: &Selection, allowed: &[String]) -> Result<Option<WorkerV3>> {
-        if self.fixture().execution_environment.is_arbitrum_v3_local()
-            && cached.paths().iter().flat_map(|path| path.iter())
+        if self
+            .fixture()
+            .execution_environment
+            .restricted_v3_version()
+            .is_some()
+            && cached
+                .paths()
+                .iter()
+                .flat_map(|path| path.iter())
                 .any(|edge| edge.protocol != xone_execution_plan::v3_swap::PROFILE)
         {
             return Err(err("EXECUTION_ADAPTER_UNSUPPORTED"));
@@ -2329,10 +2341,20 @@ impl LocalSimulation {
         signed_evm: Option<SignedEvmTransaction>,
         shared_candidate: Option<SharedCandidate>,
     ) -> std::result::Result<Value, Failure> {
-        if self.fixture().execution_environment.is_arbitrum_v3_local()
-            && (prepared.is_some() || signed.is_some() || signed_evm.is_some() || shared_candidate.is_some())
+        if self
+            .fixture()
+            .execution_environment
+            .restricted_v3_version()
+            .is_some()
+            && (prepared.is_some()
+                || signed.is_some()
+                || signed_evm.is_some()
+                || shared_candidate.is_some())
         {
-            return Err(Failure::new("EXECUTION_ADAPTER_UNSUPPORTED", "arbitrum_v3_local"));
+            return Err(Failure::new(
+                "EXECUTION_ADAPTER_UNSUPPORTED",
+                "restricted_v3_local",
+            ));
         }
         if self.bundle.op_attributes_calldata.is_some() != signed.is_some()
             || (signed.is_some() && prepared.is_some())
@@ -4504,6 +4526,38 @@ mod tests {
         }
         config.config.simulation.evm_cancun_verified_chain = "evm:42161".into();
         assert!(load(&config, &bundle).is_err());
+        for (chain_id, fork) in [(137, "polygon-v3-local"), (43114, "avalanche-v3-local")] {
+            let key = format!("evm:{chain_id}");
+            let mut local = bundle.clone();
+            local["fixture"]["state_anchor"]["chain_key"] = json!(key);
+            local["fixture"]["state_anchor"]["genesis_hash"] = json!(format!("0x{chain_id:064x}"));
+            local["fixture"]["execution_environment"]["chain_id"] = json!(chain_id);
+            local["fixture"]["execution_environment"]["fork"] = json!(fork);
+            local["transaction_context"]["chain_id"] = json!(chain_id);
+            config.config.chains[0].key = key.clone();
+            config.config.simulation.evm_cancun_verified_chain.clear();
+            assert!(load(&config, &local).is_err(), "wrong configured genesis");
+            config.config.chains[0].genesis_hash = format!("0x{chain_id:064x}");
+            let backend = load(&config, &local).unwrap();
+            assert_eq!(
+                backend
+                    .fixture()
+                    .execution_environment
+                    .restricted_v3_version(),
+                restricted_v3_version(&key)
+            );
+            for (field, value) in [
+                ("/fixture/execution_environment/fork", json!("cancun")),
+                ("/transaction_context/chain_id", json!(1)),
+                ("/v3_executor", Value::Null),
+            ] {
+                let mut changed = local.clone();
+                *changed.pointer_mut(field).unwrap() = value;
+                assert!(load(&config, &changed).is_err(), "{field}");
+            }
+            config.config.simulation.evm_cancun_verified_chain = key;
+            assert!(load(&config, &local).is_err());
+        }
         std::fs::remove_file(path).unwrap();
     }
 

@@ -145,10 +145,11 @@ async function run(dir,binary,source,id,transactionType){
       const wrong=await http(endpoint,{checkV3LocalSimulation:true,
         checkV3Signed:{...checkV3Signed,transactionHash:word(1)}},422);
       assert.equal(wrong.error,'V3_SIGNED_MISMATCH');
-      await checkOpV3Wallet({bundle,chain,quote,build,signedTransaction,transactionHash,opFees});
+      const {success,reverted}=await checkOpV3Wallet({bundle,chain,quote,build,signedTransaction,transactionHash,opFees});
       rows.push({chain:pool.chain_key,transactionType,mode,sellToken,buyToken,quoteId:quote.quoteId,planHash:quote.planHash,
         buildHash:build.buildHash,transactionHash,paid:quote.consumedIn,received:quote.grossBuyAmount,
-        reserve:build.preSignatureFeeReserve,opFees});
+        bindingHash:build.bindingHash,feeWei:success.feeWei,unusedInput:success.unusedInput,
+        reserve:build.preSignatureFeeReserve,opFees,quote,build,verified,success,reverted});
     }
     assert.equal(rows.length,4);
     return rows;
@@ -173,8 +174,10 @@ async function main(){
   }
   assert.equal(new Set(rows.map(r=>[r.chain,r.transactionType,r.mode,r.sellToken].join('/'))).size,16);
   assert.equal(new Set(rows.map(r=>r.transactionHash)).size,16);
-  save(out,'report.json',{scope:'CONTROLLED_ISTHMUS_V3_SIGNED_REPLAY_AND_SYNTHETIC_RPC_OBSERVATIONS',
-    publicTransactionsSubmitted:false,rows});
+  const {encodeTransactionTemplate}=await import('../../../frontend/src/model.js');
+  fs.writeFileSync(path.join(out,'report.json'),encodeTransactionTemplate({
+    scope:'CONTROLLED_ISTHMUS_V3_SIGNED_REPLAY_AND_SYNTHETIC_RPC_OBSERVATIONS',
+    publicTransactionsSubmitted:false,rows})+'\n',{flag:'wx'});
   console.log('Verified',rows.length,'controlled Base and OP V3 signed executions and paired receipt observations.');
 }
 main().catch(e=>{

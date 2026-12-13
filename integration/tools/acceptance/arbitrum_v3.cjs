@@ -15,13 +15,13 @@ const {ethers} = require(path.join(stable, 'ethers'));
 const ganache = require(path.join(stable, 'ganache'));
 const solc = require(path.join(stable, 'solc07'));
 const {defaultAbiCoder: abi, keccak256, sha256, hexZeroPad} = ethers.utils;
-const dir = path.resolve(process.argv[2]);
-const binary = path.resolve(process.argv[3]);
+const dir = require.main===module ? path.resolve(process.argv[2]) : null;
+const binary = require.main===module ? path.resolve(process.argv[3]) : null;
 const contentionTest=process.argv[4]==='--busy';
 const liveBuild=['--live-build','--live-build-split'].includes(process.argv[4]);
 const checkBuild=liveBuild||['--build','--build-split'].includes(process.argv[4]);
 const split = ['--split','--build-split','--live-build-split'].includes(process.argv[4])||contentionTest;
-assert(process.argv.length===4 || ((split||checkBuild) && process.argv.length===(contentionTest?6:5)),'unexpected arguments');
+if(require.main===module) assert(process.argv.length===4 || ((split||checkBuild) && process.argv.length===(contentionTest?6:5)),'unexpected arguments');
 const busyPlans=6;
 const save = (name, data) => fs.writeFileSync(path.join(dir, name), JSON.stringify(data)+'\n', {flag:'wx'});
 const artifact = (pkg, name, digest) => {
@@ -39,7 +39,7 @@ const sequencer = '0xa4b000000000000000000073657175656e636572';
 const sourceFee = BigInt('0x1314470');
 const posterGas = 321n;
 
-async function bank(provider) {
+async function bank(provider,{checkBuild:withEvents=checkBuild,split:useSplit=split,write=save,beneficiary=sequencer}={}) {
   const pins = require('../reference/v3-exact-out/source-pins.json');
   const core = 'v3-staker/node_modules/@uniswap/v3-core';
   const factoryArtifact = artifact(core,'UniswapV3Factory',pins.uniswap.factory_artifact_sha256);
@@ -48,7 +48,7 @@ async function bank(provider) {
     'c3eb42a951dbe00277660ba47304ed41cf1bde67e98b8a952f7f22c917d6fb02');
   const helpers = fs.readFileSync(path.join(__dirname,'../reference/v3-exact-out/Reference.sol'),'utf8');
   // Preserve the original bytecode and gas baselines outside receipt tests.
-  const tokenBase=checkBuild?`contract ApprovedToken {
+  const tokenBase=withEvents?`contract ApprovedToken {
  mapping(address=>uint256) public balanceOf;
  event Transfer(address indexed from,address indexed to,uint256 amount);
  function mint(address to,uint256 n)external {
@@ -64,7 +64,7 @@ ${tokenBase}
  function approve(address to,uint256 n) external returns(bool){allowance[msg.sender][to]=n;return true;}
  function transferFrom(address from,address to,uint256 n) external returns(bool){
    require(allowance[from][msg.sender]>=n && balanceOf[from]>=n && balanceOf[to]+n>=balanceOf[to]);
-   allowance[from][msg.sender]-=n;balanceOf[from]-=n;balanceOf[to]+=n;${checkBuild?'emit Transfer(from,to,n);':''}return true;
+   allowance[from][msg.sender]-=n;balanceOf[from]-=n;balanceOf[to]+=n;${withEvents?'emit Transfer(from,to,n);':''}return true;
  }
 }`;
   const compiled = JSON.parse(solc.compile(JSON.stringify({language:'Solidity',
@@ -93,7 +93,7 @@ ${tokenBase}
     assert.equal(await pool.fee(),fee);
     await mined(pool.initialize((1n<<96n).toString()));
     await mined(caller.register(addr(pool)));
-    await mined(caller.mintPosition(addr(pool),-600,600,split?'1000000000':'1000000000000',{gasLimit:12000000}));
+    await mined(caller.mintPosition(addr(pool),-600,600,useSplit?'1000000000':'1000000000000',{gasLimit:12000000}));
     pools.set(fee,pool);
   }
   assert.notEqual(addr(pools.get(500)),addr(pools.get(3000)));
@@ -120,7 +120,7 @@ ${tokenBase}
       balance:balance.toString(),nonce,code,storage});
     return sha256(code).slice(2);
   }
-  for (const a of [from,recipient,sequencer]) await capture(a);
+  for (const a of [from,recipient,beneficiary]) await capture(a);
   const tokenHashes = {};
   for (const token of [sell,buy]) {
     tokenHashes[token] = await capture(token,[
@@ -155,11 +155,11 @@ ${tokenBase}
           fee_growth_global1_x128:String(await pool.feeGrowthGlobal1X128()),
           protocol_fees0:String(fees[0]),protocol_fees1:String(fees[1]),ticks:growth}}});
   }
-  save('pool.json',projections.find(p=>p.fee_numerator===3000));
-  save('pools.json',projections);
+  write('pool.json',projections.find(p=>p.fee_numerator===3000));
+  write('pools.json',projections);
   const context={chain_id:42161,nonce:await provider.getTransactionCount(from),
     gas_price:'20000000',gas_limit:1500000};
-  save('bundle.json',{schema_version:1,v3_executor:{target:addr(router),code_sha256:routerHash,
+  write('bundle.json',{schema_version:1,v3_executor:{target:addr(router),code_sha256:routerHash,
     factory:addr(factory),factory_code_sha256:factoryHash,token_code_sha256:tokenHashes},
     fixture:{schema_version:1,state_anchor:h,accounts,block_hashes:[],execution_environment:{
       chain_id:42161,fork:'arbitrum-one-v3-local',block_number:h.block_number+1,
@@ -779,7 +779,8 @@ print(json.dumps([p,[sign(i,a,1,10**10,until=a['timestamp_ms']+lifetime) for i i
     await g.disconnect();
   }
 }
-main().catch(e=>{
+module.exports={bank};
+if(require.main===module) main().catch(e=>{
   // Provider errors may include the signed transaction in their arguments.
   if(liveBuild){
     const frames=String(e?.stack).match(/(?:arbitrum_v3\.cjs|v3-(?:live-wallet|wallet-vm)\.mjs):\d+:\d+/g);

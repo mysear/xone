@@ -1,5 +1,5 @@
 import {createWalletRegistry,connectWallet,signPreparedTransaction} from './wallet.js';
-import {pancakeTrackedPageMatches, pancakeReceiptRequest, pancakeReceiptText, pancakeRegistration, pancakeRegisteredPoolsMatch, evmRegistrationRecord, observationMatches, evmRegistrationFees, evmRegistrationRequest, evmRegistrationPreview, evmRegistrationRequestSigned, evmRegistrationResult, evmTrackedPageMatches, evmReceiptText, evmReceiptStates, receiptStates as states, trackedPageMatches, receiptUpdateMatches, solanaReceiptSource, executionBindingMatches, executionBindingRows, headPolicy, encodeQuoteRequest, parseQuoteResponse, quoteFreshnessMatches, quoteFreshnessRows, quoteRequest, quoteStateMessage, quoteBudgetText, retryAfterSeconds, quoteVerificationMatches, quoteFeesMatch, quoteFeeRows, sharedSingleRouteRows, orderedSingleRouteRows, solanaSingleRouteRows, quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, v3BuildAvailable, v3BuildMatches,isOpV3Chain,v3SignedFeesMatch,v3SignedWireDigest, tridentBuildAvailable, tridentBuildMatches, singleBuildAvailable, singleBuildMatches, encodeTransactionTemplate, estimateCandidatePools, poolQuoteModes, poolCombinationText, poolSnapshotPath, poolSnapshotMatches, snapshotView, snapshotHistoryGaps, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, solanaPreparationMatches, solanaPriorityText, solanaAtomicPreparationAvailable, solanaAtomicPreparationMatches, solanaAtomicSimulationAvailable, preparedReviewMatches, preparedSignatureRequest, preparedSignatureMatches, directV2PreparationPool, directV2PreparationMatches, evmPreparationPools, evmPreparationMatches, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, router02FailureText, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=v3-op-witness';
+import {pancakeTrackedPageMatches, pancakeReceiptRequest, pancakeReceiptText, pancakeRegistration, pancakeRegisteredPoolsMatch, evmRegistrationRecord, observationMatches, evmRegistrationFees, evmRegistrationRequest, evmRegistrationPreview, evmRegistrationRequestSigned, evmRegistrationResult, evmTrackedPageMatches, evmReceiptText, evmReceiptStates, receiptStates as states, trackedPageMatches, receiptUpdateMatches, solanaReceiptSource, executionBindingMatches, executionBindingRows, headPolicy, encodeQuoteRequest, parseQuoteResponse, quoteFreshnessMatches, quoteFreshnessRows, quoteRequest, quoteStateMessage, quoteBudgetText, retryAfterSeconds, quoteVerificationMatches, quoteFeesMatch, quoteFeeRows, sharedSingleRouteRows, orderedSingleRouteRows, solanaSingleRouteRows, quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, v3BuildAvailable, v3BuildMatches,isOpV3Chain,v3SignedFeesMatch,v3SignedWireDigest, tridentBuildAvailable, tridentBuildMatches, singleBuildAvailable, singleBuildMatches, encodeTransactionTemplate, estimateCandidatePools, poolQuoteModes, poolCombinationText, poolSnapshotPath, poolSnapshotMatches, snapshotView, snapshotHistoryGaps, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, solanaPreparationMatches, solanaPriorityText, solanaAtomicPreparationAvailable, solanaAtomicPreparationMatches, solanaAtomicSimulationAvailable, preparedReviewMatches, preparedSignatureRequest, preparedSignatureMatches, directV2PreparationPool, directV2PreparationMatches, evmPreparationPools, evmPreparationMatches, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, router02FailureText, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=v3-chain-scope';
 const $ = id => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 const state = {metadata:{chains:[]}, optionsSeq:0, quoteSeq:0, prepareSeq:0, estimating:false, estimate:null, quote:null, preparation:null, transactionTemplate:null, independent:null, independentAbort:null, timer:null, debounce:null, optionsAbort:null, quoteAbort:null, prepareAbort:null};
@@ -252,6 +252,8 @@ function modes() {
   v3.closest('label').hidden=!showV3;
   $('v3TemplateHint').textContent=isOpV3Chain(chain()?.chainKey)?
     '构建 Uniswap V3 历史回放模板（签名前仅预留费用，签名后本地模拟，不广播）':
+    ['evm:137','evm:43114'].includes(chain()?.chainKey)?
+    '构建 Uniswap V3 交易模板（仅模拟上海升级 EVM 的部分功能，未验证主网结算）':
     '本地模拟并构建 Uniswap V3 交易模板（使用服务端模拟费率，可选钱包签名，不广播）';
   if (!showV3) v3.checked=false;
   $('evmFeeOptions').hidden=!evm || v3.checked;
@@ -306,7 +308,8 @@ function schedule() {
 function v3Capabilities(metadata) {
   return encodeTransactionTemplate((metadata?.pools??[])
     .filter(pool=>pool.available && pool.execution?.v3LocalBuild)
-    .map(pool=>[pool.poolId,pool.transactionBuildEndpoint,pool.quoteModes,pool.estimateOnlyQuoteModes,pool.execution.v3LocalBuild,pool.execution.v3SignedCheck]));
+    .map(pool=>[pool.poolId,pool.transactionBuildEndpoint,pool.quoteModes,pool.estimateOnlyQuoteModes,pool.execution.v3LocalBuild,
+      pool.execution.v3SignedCheck,pool.execution.localSimulationModel??null]));
 }
 function directV2Capabilities(metadata) {
   return encodeTransactionTemplate((metadata?.pools??[])
@@ -696,6 +699,7 @@ async function prepareTrade(reviewFees=false){
         }
         const posting=costs.l1DataNative==null?'':` · L1 数据费估计 ${costs.l1DataNative} wei`;
         $('preparation').textContent=`V3 本地模拟通过 · 未签名、未广播 · 区块 ${template.snapshotRef.block.number_or_slot} · 执行器 ${transaction.to} · 收款方 ${q.executionBinding.recipient} · 本地授权覆盖最高扣款 ${approvalForMaximumInput.requiredInput} · ${limits}（最小单位） · 执行费 ${fees.evmFeeWei} wei${posting} · 仅基于提供的本地状态，仍需核验实时状态和完整链费。`;
+        if(template.sourceAnchor) $('preparation').textContent+=' 此链仅按上海升级 EVM 子集回放，未验证主网部署和结算。';
         return;
       }
       const edges=q.routes[0].path?.edges ?? q.routes[0].edges;
@@ -1556,7 +1560,7 @@ async function reviewV3Template(q,template,signed=false){
     if(provider.on && provider.removeListener){
       for(const event of walletEvents) provider.on(event,listener(event));
     }
-    const {verifyV3WalletTemplate,signV3Template,checkedV3Wire}=await import('./evm-wallet.js?v=v3-op-witness');
+    const {verifyV3WalletTemplate,signV3Template,checkedV3Wire}=await import('./evm-wallet.js?v=v3-chain-scope');
     if(!checkCurrent()) throw new Error('交易条件已变化');
     const block=wallet?await signV3Template(provider,template,q,chain(),checkCurrent):
       await verifyV3WalletTemplate(provider,template,q,chain(),checkCurrent);
@@ -1723,7 +1727,8 @@ function v3ReceiptChain(view,q,template){
     poolId:p.poolId,protocol:p.protocol,token0:p.token0,token1:p.token1,available:p.available,
     adapterVersion:p.adapterVersion,protocolViewId:p.protocolViewId,
     transactionBuildEndpoint:p.transactionBuildEndpoint,quoteModes:p.quoteModes,
-    estimateOnlyQuoteModes:p.estimateOnlyQuoteModes??[],execution:{v3LocalBuild:p.execution.v3LocalBuild}
+    estimateOnlyQuoteModes:p.estimateOnlyQuoteModes??[],execution:{v3LocalBuild:p.execution.v3LocalBuild,
+      ...(p.execution.localSimulationModel?{localSimulationModel:p.execution.localSimulationModel}:{})}
   }));
   return {chainKey,viewId,snapshotRef,protocolViews,pools};
 }
@@ -1991,7 +1996,7 @@ v3Check.addEventListener('click',async()=>{
     }
     if(provider.on && provider.removeListener) for(const event of walletEvents) provider.on(event,onChange);
     v3Status.textContent=options?'正在向两个节点核账并检查 finalized 标签…':'正在向钱包节点查询回执与历史状态…';
-    const {reviewV3Receipt,reviewV3Witness}=await import('./evm-wallet.js?v=v3-op-witness');
+    const {reviewV3Receipt,reviewV3Witness}=await import('./evm-wallet.js?v=v3-chain-scope');
     if(!current()) throw new Error();
     const r=options
       ?await reviewV3Witness(provider,receiptWitness(options.url,controller.signal),template,quote,view,hash,current,options.previous)
@@ -2003,6 +2008,7 @@ v3Check.addEventListener('click',async()=>{
       ? summary+(options?witnessSummary(r):pendingSummary(r,false))
       : summary+' · '+(r.status==='SUCCESS'?'执行成功':'交易已回滚')+
         settlementSummary(r,b,isOpV3Chain(quote.chainKey))+
+        (r.payerNetDebitWei!=null && r.payerNetDebitWei!==r.feeWei?` · 付款人净扣款 ${r.payerNetDebitWei} wei`:'')+
         (isOpV3Chain(quote.chainKey)?` · 执行费 ${r.executionFeeWei} wei · L1 数据费 ${r.l1FeeWei} wei · 运营费 ${r.operatorFeeWei} wei`:'')+
         (options?witnessSummary(r):' · 尚未确认最终性。');
   }catch{
