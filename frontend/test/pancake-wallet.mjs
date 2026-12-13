@@ -32,6 +32,11 @@ try{
     assert.equal(success.blockHash,provider.head.hash);
     assert.equal(success.blockNumber,String(BigInt(provider.head.number)));
     assert.deepEqual(provider.signed,[tx]);
+    assert.equal(provider.methods.filter(m=>m==='eth_requestAccounts').length,1);
+    const prompt=provider.methods.indexOf('eth_signTransaction');
+    for(const phase of [provider.methods.slice(0,prompt),provider.methods.slice(prompt+1)]){
+      for(const method of provider.controls) assert(phase.includes(method),method);
+    }
     assert.deepEqual(new Set(provider.controls),new Set(['eth_call','eth_getBalance','eth_getCode','eth_getTransactionCount','eth_getStorageAt']));
     assert(!provider.methods.some(m=>m.startsWith('eth_send')));
     passed++;
@@ -103,6 +108,22 @@ try{
     await reject('wrong hash',on('eth_signTransaction'),()=>({raw:wire,hash:zero}));
     await reject('network changed',(r,p)=>r.method==='eth_chainId' && p.signed.length===1,()=> '0x1',1);
     await reject('account changed',(r,p)=>r.method==='eth_accounts' && p.signed.length===1,()=>[],1);
+    const after=match=>(r,p)=>p.signed.length===1 && match(r,p);
+    await reject('head switched after prompt',after(latest),(_,p)=>({...p.head,hash:'0x'+'ab'.repeat(32)}),1);
+    await reject('pending nonce after prompt',after(r=>r.method==='eth_getTransactionCount' && r.params[1]==='pending'),
+      ()=> '0x'+(BigInt(tx.nonce)+1n).toString(16),1);
+    await reject('native balance after prompt',after(pinned('eth_getBalance')),()=> '0x0',1);
+    await reject('LM activation after prompt',after((r,p)=>getter(r,p)||slot(r,p)),()=>active,1);
+    for(const data of ['0x70a08231','0xdd62ed3e',tx.data]){
+      await reject('call after prompt '+data.slice(0,10),
+        after((r,p)=>pinned('eth_call')(r,p) && r.params[0].data.startsWith(data)),()=>zero,1);
+    }
+    const late=make();
+    late.provider.onPrompt=()=>{Date.now=()=>quote.validity.expiresAtMs;};
+    await assert.rejects(late.sign(),e=>!e.message.includes(wire));
+    assert.equal(late.provider.signed.length,1);
+    rejected++;
+    Date.now=()=>quote.validity.expiresAtMs-2500;
     const stale=make();
     await assert.rejects(stale.sign(()=>false));
     assert.equal(stale.provider.signed.length,0);

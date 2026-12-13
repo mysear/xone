@@ -270,6 +270,10 @@ done
 
 ### EVM 外部钱包核签
 
+浏览器钱包仅签名时，Base Slipstream、Base V3 拆单、Avalanche LFJ、Pancake V3、标准 V3、Router02 和 DirectV2 都会在钱包返回后重复只读预检。请保持页面和钱包网络不变，等待复查结束。复查只使用未签名的调用参数，页面不会再次请求签名。
+
+如果钱包节点报告链头回退、同高度换块，或链头推进后查到原高度的区块哈希已改变，页面会停止交付签名。余额、授权、nonce 或模拟结果不再满足交易条件时也会停止。请检查钱包记录后重新取价。页面无法撤销钱包已生成的签名，签名后的复查也不能保证打包时状态不变。
+
 管理员可在「交易回执」中展开「EVM 外部钱包核签」，处理 Base Slipstream 单池、Base V3 双池拆单和 Avalanche LFJ 单池或双跳。请使用受信任的 Router。远程连接使用 HTTPS，本机回环地址可用 HTTP。
 
 Base 单池仅支持指定的 WETH/USDC Slipstream 池，需要 Router 单独配置 `api.base_slipstream_execution`。请核对原报价的调用者、收款人、方向和金额。ExactOut 的最高输入可能高于预计支出，核账时以实际支出计算授权扣减。

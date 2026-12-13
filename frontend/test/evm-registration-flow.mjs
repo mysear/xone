@@ -45,7 +45,7 @@ export async function checkRegistrationFlow(input,expected,preflight,stage){
     const page=await browser.newPage({serviceWorkers:'block'});
     page.setDefaultTimeout(6000);
     page.on('pageerror',()=>{unexpected=true;});
-    const nowMs=quote.validity.expiresAtMs-4000,reads=preflight(nowMs);
+    const nowMs=quote.validity.expiresAtMs-4000,reads=preflight(nowMs),recheck=preflight(nowMs);
     await page.clock.setFixedTime(new Date(nowMs));
     await page.route('**/*',async route=>{
       const req=route.request(),url=new URL(req.url());
@@ -67,8 +67,8 @@ export async function checkRegistrationFlow(input,expected,preflight,stage){
     await page.exposeFunction('walletRequest',({method,params})=>{
       if(method==='eth_requestAccounts'||method==='eth_accounts')return {result:[expected.from]};
       if(method==='eth_chainId')return {result:expected.chainId};
-      if(signing && !signatures && method!=='eth_signTransaction'){
-        try{return reads.read(method,params);}
+      if(signing && method!=='eth_signTransaction'){
+        try{return (signatures?recheck:reads).read(method,params);}
         catch{unexpected=true;throw new Error('Unexpected wallet read');}
       }
       if(method==='eth_signTransaction' && signing && !signatures && reads.complete() && isDeepStrictEqual(params,[expected])){
@@ -134,7 +134,7 @@ export async function checkRegistrationFlow(input,expected,preflight,stage){
     await field('Sign').click();
     await page.waitForFunction(()=>!document.querySelector('#evmRegSign').disabled);
     signing=false;
-    assert(signatures===1 && index===3 && !unexpected);
+    assert(signatures===1 && recheck.complete() && index===3 && !unexpected);
     const signedStatus=await field('Status').innerText();
     assert(signedStatus.includes(reads.head.hash) && signedStatus.includes(BigInt(reads.head.number).toString()));
     assert(await field('Hash').inputValue()===signed.transactionHash);

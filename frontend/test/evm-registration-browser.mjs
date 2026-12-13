@@ -255,10 +255,14 @@ try {
   await page.dispatchEvent('#apiBase','change');
   await restored;
   const reads=walletReads(f.result,undefined,await page.evaluate(()=>Date.now()));
-  let badRead=null,ignoredPin=false;
+  let badRead=null,ignoredPin=false,revoked=false;
   await page.exposeFunction('readWalletState',({method,params})=>{
     try{
       const result=walletRead(reads,method,params);
+      if(badRead==='allowance' && method==='eth_call' && params[0].data.startsWith('0xdd62ed3e')){
+        revoked=true;
+        return {result:'0x'+'0'.repeat(64)};
+      }
       if(method===badRead)return {result:method==='eth_getBalance'?'0x0':'0x'+'0'.repeat(128)};
       return {result};
     }catch(error){
@@ -334,7 +338,19 @@ try {
   assert(await field('Verify').isDisabled());
   assert.equal(requests,beforeWrongSigner);
   assert.equal(unexpected,0);
-  await page.evaluate(()=>{testWallet.wrongSigner=false;});
+  // The initial checks pass. Revoke allowance only while the prompt is
+  // open, then ensure no signed bytes reach the form or Router.
+  await page.evaluate(()=>{testWallet.wrongSigner=false;testWallet.delay=true;});
+  await field('Sign').click();
+  await page.waitForFunction(()=>!!testWallet.release);
+  badRead='allowance';
+  await page.evaluate(()=>{testWallet.delay=false;testWallet.release();});
+  await page.waitForFunction(()=>!document.querySelector('#evmRegSign').disabled);
+  assert(revoked);
+  assert(!await field('Wire').inputValue() && !await field('Hash').inputValue());
+  assert(await field('Verify').isDisabled());
+  assert.equal(requests,beforeWrongSigner);
+  badRead=null;
   await field('Sign').click();
   await page.waitForFunction(()=>document.querySelector('#evmRegWire').value.length>0);
   const head=walletRead(reads,'eth_getBlockByNumber',['latest',false]);
@@ -356,7 +372,7 @@ try {
   const methods=await page.evaluate(()=>testWallet.methods);
   const allowed=new Set(['eth_requestAccounts','eth_accounts','eth_chainId','eth_signTransaction',...reads.map(r=>r.method)]);
   assert(methods.every(m=>allowed.has(m)));
-  assert.equal(methods.filter(m=>m==='eth_signTransaction').length,5);
+  assert.equal(methods.filter(m=>m==='eth_signTransaction').length,6);
   await page.evaluate(()=>window.seedQuote(null));
   await build(f);
   await confirm(f,false);
@@ -368,7 +384,7 @@ try {
   assert.equal(errors,0);
   const report={passed:true,controlledRouter:true,builds:10,verifyOnly:2,registered:1,denied:1,
     walletIgnoredPinRejected:true,walletInsufficientBalanceRejected:true,walletSimulationMismatchRejected:true,
-    walletSigned:1,walletRefused:1,wrongSignerBlockedLocally:{manual:2,wallet:1},
+    walletSigned:1,walletRefused:1,walletRevokedAfterPrompt:true,wrongSignerBlockedLocally:{manual:2,wallet:1},
     lateWalletResultsRejected:2,pastedIdSigningDisabled:true,
     directReceiptReads:4,receiptMismatchRejected:true,lateReceiptCancelled:true,
     quoteInputGuards:true,quoteErrorsPreserved:2,lateQuoteRejected:true,duplicateBlocked:true,

@@ -79,9 +79,75 @@ for(const [chainKey,transactionHash] of Object.entries(hashes)){
     assert.deepEqual(submitted,[{type:'0x2',from,to,data,chainId,value:'0x0',nonce:'0x9',gas:'0x927c0',
       maxFeePerGas:'0x7',maxPriorityFeePerGas:'0x5',accessList:[]}]);
     assert.deepEqual(methods.slice(0,4),['eth_requestAccounts','eth_chainId','eth_accounts','eth_chainId']);
-    assert.deepEqual(methods.slice(4,-5).sort(),reads.map(r=>r.method).sort());
-    assert.deepEqual(methods.slice(-5),['eth_accounts','eth_chainId',
-      'eth_signTransaction','eth_accounts','eth_chainId']);
+    const prompt=methods.indexOf('eth_signTransaction');
+    assert.equal(methods.lastIndexOf('eth_signTransaction'),prompt);
+    for(const phase of [methods.slice(2,prompt),methods.slice(prompt+1)]){
+      assert.deepEqual(phase.slice(0,2),['eth_accounts','eth_chainId']);
+      assert.deepEqual(phase.slice(-2),['eth_accounts','eth_chainId']);
+      assert.deepEqual(phase.slice(2,-2).sort(),reads.map(r=>r.method).sort());
+    }
+  });
+
+  test(chainKey+' discards the signature when state or expiry changes during the prompt',async()=>{
+    for(const edit of [
+      r=>r[0].result.hash='0x'+'ab'.repeat(32),
+      r=>r[2].result='0x',
+      r=>r[3].result='0xa',
+      r=>r[4].result='0xa',
+      r=>r[5].result='0x0',
+      r=>r[6].result='0x',
+      ...[7,8].map(i=>r=>{r[i].result='0x'+(BigInt(r[i].result)-1n).toString(16).padStart(64,'0');}),
+      r=>r[9].result.hash='0x'+'cd'.repeat(32),
+      (_,build)=>{Date.now=()=>build.expiresAtMs;}
+    ]){
+      const f=fixture(chainKey),now=Date.now;
+      f.answers.eth_signTransaction=()=>{edit(f.reads,f.build);return f.signedTransaction;};
+      try{
+        await assert.rejects(f.sign(),e=>!e.message.includes(f.signedTransaction));
+      }finally{Date.now=now;}
+      assert.equal(f.methods.filter(m=>m==='eth_signTransaction').length,1);
+      assert(!f.methods.some(m=>m.startsWith('eth_send')));
+    }
+  });
+
+  test(chainKey+' honors the last millisecond of a fractional-second registration deadline',async t=>{
+    const f=fixture(chainKey),expires=f.build.expiresAtMs-357;
+    f.build.expiresAtMs=expires;
+    f.build.quote.validity.expiresAtMs=expires;
+    f.build.quote.executionBinding.expiresAtMs=expires;
+    // Freeze both clocks so cryptographic verification cannot race a real 1 ms watchdog.
+    t.mock.timers.enable({apis:['Date','setTimeout'],now:expires-1});
+    assert.equal((await f.sign()).transactionHash,transactionHash);
+    t.mock.timers.tick(1);
+    await assert.rejects(f.sign(),/过期/);
+    assert.equal(f.methods.filter(m=>m==='eth_signTransaction').length,1);
+  });
+
+  test(chainKey+' returns the newer block only when the pre-prompt block is still canonical',async()=>{
+    for(const outcome of ['advance','fork','wrongParent','missingParent','expired']){
+      const f=fixture(chainKey);
+      f.build.quote.validity.maxBlock=outcome==='expired'?1235:1236;
+      const previous=f.reads[9],hash='0x'+'b6'.repeat(32);
+      f.answers.eth_signTransaction=()=>{
+        const head={...previous.result,number:'0x4d4',hash,parentHash:previous.result.hash};
+        if(outcome==='wrongParent') head.parentHash='0x'+'ef'.repeat(32);
+        if(outcome==='missingParent') delete head.parentHash;
+        f.reads[1].result=head;
+        for(const r of f.reads){
+          if(r.params[1]?.blockHash) r.params[1].blockHash=r.error?hash.slice(0,-1)+'7':hash;
+        }
+        f.reads.push({method:'eth_getBlockByNumber',params:[head.number,false],result:head});
+        if(outcome==='fork')previous.result.hash='0x'+'dc'.repeat(32);
+        return f.signedTransaction;
+      };
+      if(outcome!=='advance') await assert.rejects(f.sign());
+      else{
+        const signed=await f.sign();
+        assert.equal(signed.blockHash,hash);
+        assert.equal(signed.blockNumber,'1236');
+      }
+      assert.equal(f.methods.filter(m=>m==='eth_signTransaction').length,1);
+    }
   });
 
   test(chainKey+' rejects changed heads, fee limits, code, nonce and simulation before signing',async()=>{
@@ -130,7 +196,7 @@ for(const [chainKey,transactionHash] of Object.entries(hashes)){
       };
       await assert.rejects(f.sign(),error=>!error.message.includes(f.signedTransaction));
       assert(!f.methods.includes('eth_signTransaction'));
-      assert.equal(f.methods.filter(name=>name==='eth_call').length,2);
+      assert.equal(f.methods.filter(name=>name==='eth_call').length,6);
     }
   });
 
@@ -170,7 +236,7 @@ test('LFJ rechecks the intermediate Router head at its exact height and rejects 
     }else{
       assert.equal((await f.sign()).blockNumber,'1236');
     }
-    assert.equal(f.methods.filter(name=>name==='eth_getBlockByNumber').length,3);
+    assert.equal(f.methods.filter(name=>name==='eth_getBlockByNumber').length,fork?3:8);
   }
 });
 

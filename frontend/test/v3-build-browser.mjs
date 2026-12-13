@@ -183,7 +183,7 @@ async function signOnlyChecks(page,template,probe,wire,digest,archive){
     gasPrice:BigInt(c.gas_price),to:t.to,data:t.data,value:0});
   await page.evaluate(({wire,digest,tx,wrongWire})=>{
     const previous=window.ethereum.request;
-    const log=window.signLog={prompt:0,accounts:0,invalid:false};
+    const log=window.signLog={prompt:0,accounts:0,connects:0,invalid:false};
     const handlers=new Map();
     window.ethereum={
       on(name,listener){
@@ -196,6 +196,7 @@ async function signOnlyChecks(page,template,probe,wire,digest,archive){
         const fault=window.walletFault;
         if(method==='eth_requestAccounts'||method==='eth_accounts'){
           log.accounts++;
+          if(method==='eth_requestAccounts')log.connects++;
           return [fault==='switched'?tx.to:tx.from];
         }
         if(method!=='eth_signTransaction')return previous(payload);
@@ -205,6 +206,7 @@ async function signOnlyChecks(page,template,probe,wire,digest,archive){
           !Object.entries(tx).every(([k,v])=>arg[k]===v))log.invalid=true;
         if(fault==='unsupported')throw Object.assign(Error('unsupported'),{code:4200});
         if(fault==='switch')window.walletFault='switched';
+        if(fault?.startsWith('after-'))window.walletFault=fault.slice(6);
         if(fault==='tamper')return wire+'00';
         if(fault==='wrong-payer')return wrongWire;
         return {raw:wire,hash:digest};
@@ -219,6 +221,7 @@ async function signOnlyChecks(page,template,probe,wire,digest,archive){
   page.on('download',file=>{if(!file.suggestedFilename().endsWith('.json'))downloads++;});
   const run=async(fault,expectedPrompts,expectedRouter)=>{
     probe.badReply=fault==='router';
+    const before=await page.evaluate(()=>[window.signLog.connects,window.walletLog.calls.length]);
     await page.evaluate(value=>{window.walletFault=value;},fault);
     assert(await page.isDisabled(sign));
     await page.check(trust);
@@ -233,6 +236,9 @@ async function signOnlyChecks(page,template,probe,wire,digest,archive){
     assert.equal(await page.isEnabled(download),!fault);
     const log=await page.evaluate(()=>window.signLog);
     assert.equal(log.prompt,expectedPrompts);
+    assert.equal(log.connects,before[0]+1);
+    if(!fault || fault?.startsWith('after-'))
+      assert.equal(await page.evaluate(()=>window.walletLog.calls.length),before[1]+2);
     assert.equal(log.invalid,false);
     assert.deepEqual(await page.evaluate(()=>window.walletLog.bad),[]);
     assert.equal(probe.count,expectedRouter);
@@ -246,8 +252,11 @@ async function signOnlyChecks(page,template,probe,wire,digest,archive){
   await run('switch',2,2);
   await run('tamper',3,2);
   await run('wrong-payer',4,2);
-  await run('router',5,3);
-  await run(null,6,4);
+  let prompts=4;
+  for(const fault of ['balance','allowance','native','pending','wrong','reorg'])
+    await run('after-'+fault,++prompts,2);
+  await run('router',++prompts,3);
+  await run(null,++prompts,4);
   assert.equal(downloads,0);
   const downloaded=page.waitForEvent('download');
   await page.click(download);
@@ -258,7 +267,7 @@ async function signOnlyChecks(page,template,probe,wire,digest,archive){
   }finally{await file.delete();}
   assert(await page.isDisabled(download));
   await archive(digest);
-  await run(null,7,5);
+  await run(null,++prompts,5);
   await page.evaluate(()=>window.changeV3Account());
   assert(await page.isDisabled(download));
   assert.equal(downloads,1);

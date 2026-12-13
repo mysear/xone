@@ -26,6 +26,8 @@ export function walletReads(result,runtime=fixtureRuntime,nowMs=Date.now()){
   const amounts=[simulation.spent,simulation.received];
   if(result.executionAdapterVersion==='xone-lfj-v3/1') amounts.push(simulation.intermediateSurplus);
   const balance=base?estimate.nativeBalance:result.callerNativeBalance;
+  const {allowance,max_input}=result.binding;
+  const tokenRead=data=>({method:'eth_call',params:[{from,to:allowance.token,data},pin],result:'0x'+word(max_input)});
   const reads=[
     {method:'eth_getBlockByNumber',params:[anchor.number,false],result:anchor},
     {method:'eth_getBlockByNumber',params:['latest',false],result:latest},
@@ -33,7 +35,10 @@ export function walletReads(result,runtime=fixtureRuntime,nowMs=Date.now()){
     {method:'eth_getTransactionCount',params:[from,pin],result:nonce},
     {method:'eth_getTransactionCount',params:[from,'pending'],result:nonce},
     {method:'eth_getBalance',params:[from,pin],result:quantity(balance)},
-    {method:'eth_call',params:[tx,pin],result:'0x'+amounts.map(word).join('')}
+    {method:'eth_call',params:[tx,pin],result:'0x'+amounts.map(word).join('')},
+    tokenRead('0x70a08231'+word(from)),
+    tokenRead('0xdd62ed3e'+word(from)+word(to)),
+    {method:'eth_getBlockByNumber',params:[latest.number,false],result:structuredClone(latest)}
   ];
   if(observed>height){
     const number=quantity(observed);

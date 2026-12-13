@@ -67,7 +67,7 @@ async function requireUnknownBlock(provider,method,args,blockHash){
 
 // Read the quote anchor and the wallet node's head separately. Every state
 // read below is pinned to this head except the pending nonce by definition.
-async function preflight(provider,result,tx,expiresAtMs,checkCurrent){
+async function preflight(provider,result,tx,expiresAtMs,checkCurrent,maxBlock,before){
   const snapshot=result.snapshotRef.block;
   const height=snapshot.number_or_slot;
   verify(Number.isSafeInteger(height) && height>=0);
@@ -80,7 +80,7 @@ async function preflight(provider,result,tx,expiresAtMs,checkCurrent){
   verify(rpcInteger(anchor?.number)===BigInt(height) && anchor.hash===snapshot.hash &&
     typeof head.hash==='string' && /^0x[0-9a-f]{64}$/.test(head.hash) && BigInt(head.hash)!==0n &&
     number>=BigInt(height) && (number===BigInt(height))===(head.hash===anchor.hash) &&
-    time>0n && time*1000n<BigInt(expiresAtMs) &&
+    time>0n && time*1000n<BigInt(expiresAtMs) && (maxBlock==null || number<=BigInt(maxBlock)) &&
     rpcInteger(head.baseFeePerGas,256)<=BigInt(tx.maxFeePerGas) && rpcInteger(head.gasLimit)>=BigInt(tx.gas));
   if(snapshot.timestamp_ms!=null){
     verify(Number.isSafeInteger(snapshot.timestamp_ms) && snapshot.timestamp_ms>=0 &&
@@ -95,15 +95,25 @@ async function preflight(provider,result,tx,expiresAtMs,checkCurrent){
       (number===BigInt(latest.number))===(head.hash===latest.hash));
   }
   const checkIntermediate=!base && latest.number>height && BigInt(latest.number)<number;
-  const [block,intermediate]=await Promise.all([
+  const pinned=pinnedReader(provider,head.hash);
+  const token=data=>pinned('eth_call',{from:tx.from,to:result.binding.allowance.token,data});
+  const word=address=>address.slice(2).padStart(64,'0');
+  const [block,intermediate,funds,allowance]=await Promise.all([
     verifyEvmWalletState(provider,result,tx,head,checkCurrent),
-    checkIntermediate?request(provider,'eth_getBlockByNumber',[quantity(latest.number),false]):null
+    checkIntermediate?request(provider,'eth_getBlockByNumber',[quantity(latest.number),false]):null,
+    token('0x70a08231'+word(tx.from)),token('0xdd62ed3e'+word(tx.from)+word(tx.to))
   ]);
   checkCurrent();
+  const limit=BigInt(result.binding.max_input);
+  verify(tokenQuantity(funds)>=limit && tokenQuantity(allowance)>=limit);
   if(checkIntermediate){
     verify(rpcInteger(intermediate?.number)===BigInt(latest.number) && intermediate.hash===latest.hash);
   }
-  return block;
+  const canonical=await request(provider,'eth_getBlockByNumber',[quantity(number),false]);
+  checkCurrent();
+  verify(rpcInteger(canonical?.number)===number && canonical.hash===head.hash && canonical.parentHash===head.parentHash);
+  await checkSigningHead(provider,before,canonical,checkCurrent);
+  return {hash:block.blockHash,number:block.blockNumber};
 }
 
 // Compare a reviewed type-2 call with a selected block's execution state.
@@ -190,7 +200,7 @@ function v3WalletCall({transaction:{from,to,data},transactionContext:ctx}){
   return tx;
 }
 
-async function v3Preflight(provider,template,quote,chain,checkCurrent,expiresAtMs){
+async function v3Preflight(provider,template,quote,chain,checkCurrent,expiresAtMs,before){
   const {transaction:{from,to},transactionContext:ctx,executor,costs}=template;
   verify(await v3BuildMatches(template,quote,from,chain));
   checkCurrent();
@@ -248,11 +258,16 @@ async function v3Preflight(provider,template,quote,chain,checkCurrent,expiresAtM
   verify(network===id && genesis?.number===origin.number && genesis.hash===origin.hash &&
     fields.every(k=>reference?.[k]===anchor[k]) && [...fields,'gasLimit'].every(k=>canonical?.[k]===head[k]) &&
     rpcInteger(last)===BigInt(ctx.nonce));
+  await checkSigningHead(provider,before,canonical,checkCurrent);
   return {number:String(number),hash:head.hash};
 }
 
-async function timedPreflight(provider,preflight,args,expiresAt,current,limit=10000){
-  const expiresAtMs=Math.floor(expiresAt/1000)*1000;
+// Router02, DirectV2, standard V3 and Pancake use whole-second cutoffs.
+// Base/LFJ registration instead retains the quote's exact millisecond expiry
+// within the executor's inclusive final second.
+const wholeSecondExpiry=quote=>Math.floor(quote.validity.expiresAtMs/1000)*1000;
+
+async function timedPreflight(provider,preflight,args,expiresAtMs,current,limit=10000){
   let timer,closed=false;
   function checkCurrent(){
     if(closed || current()!==true || !Number.isSafeInteger(expiresAtMs) || Date.now()>=expiresAtMs)
@@ -278,15 +293,15 @@ async function timedPreflight(provider,preflight,args,expiresAt,current,limit=10
 // Read-only EIP-1193 checks. Never request accounts or promote the downloaded
 // template to a signed, ready or independently settled transaction.
 export async function verifyV3WalletTemplate(provider,template,quote,chain,current){
-  return timedPreflight(provider,v3Preflight,[template,quote,chain],quote.validity.expiresAtMs,current);
+  return timedPreflight(provider,v3Preflight,[template,quote,chain],wholeSecondExpiry(quote),current);
 }
 
 export async function verifyRouter02Wallet(provider,p,q,fields,chain,fees,current){
-  return timedPreflight(provider,router02Preflight,[p,q,fields,chain,fees],q.validity.expiresAtMs,current);
+  return timedPreflight(provider,router02Preflight,[p,q,fields,chain,fees],wholeSecondExpiry(q),current);
 }
 
 export async function verifyDirectV2Wallet(provider,p,q,fields,chain,fees,current){
-  return timedPreflight(provider,directV2Preflight,[p,q,fields,chain,fees],q.validity.expiresAtMs,current);
+  return timedPreflight(provider,directV2Preflight,[p,q,fields,chain,fees],wholeSecondExpiry(q),current);
 }
 
 export async function signDirectV2Wallet(provider,p,q,fields,chain,fees,current){
@@ -295,6 +310,28 @@ export async function signDirectV2Wallet(provider,p,q,fields,chain,fees,current)
 
 export async function signRouter02Wallet(provider,p,q,fields,chain,fees,current){
   return signPreparedWallet(provider,p,q,fields,chain,fees,current,false);
+}
+
+// Both preflights pin and reread their own heads. On an advance, the
+// original head must still be canonical, even if the quote block survived.
+async function checkSigningHead(provider,before,canonical,check){
+  if(!before) return;
+  const advance=rpcInteger(canonical.number)-BigInt(before.number);
+  if(advance===0n){
+    verify(before.hash===canonical.hash);
+    return;
+  }
+  verify(advance>0n && canonical.hash!==before.hash && (advance===1n)===(canonical.parentHash===before.hash));
+  const prior=await request(provider,'eth_getBlockByNumber',[quantity(before.number),false]);
+  check();
+  verify(rpcInteger(prior?.number)===BigInt(before.number) && prior.hash===before.hash);
+}
+
+async function signWithReview(provider,review,sign,expires,current){
+  const before=await timedPreflight(provider,review,[null],expires,current);
+  const signed=await timedPreflight(provider,sign,[],expires,current,60000);
+  const after=await timedPreflight(provider,review,[before],expires,current);
+  return {signed,after};
 }
 
 // Only the explicit sign action may request accounts. The wallet prompt can
@@ -319,9 +356,9 @@ async function signPreparedWallet(provider,p,q,fields,chain,fees,current,direct)
     check();
     verify(rpcInteger(id)===BigInt(tx.chainId));
   }
-  async function review(node,connect,check,deadline){
-    await wallet(check,connect);
-    const block=await preflight(node,...snapshot,check,deadline);
+  async function review(node,before,check,deadline){
+    await wallet(check,!before);
+    const block=await preflight(node,...snapshot,check,deadline,before);
     await wallet(check);
     return block;
   }
@@ -335,10 +372,7 @@ async function signPreparedWallet(provider,p,q,fields,chain,fees,current,direct)
   }
   verify(prepared.ready===true && prepared.executionAdapterVersion===adapter &&
     tx?.type==='0x2' && active() && await matches(...snapshot));
-  const before=await timedPreflight(provider,review,[true],expires,active);
-  const signed=await timedPreflight(provider,sign,[],expires,active,60000);
-  const after=await timedPreflight(provider,review,[false],expires,active);
-  verify(BigInt(after.number)>BigInt(before.number) || (after.number===before.number && after.hash===before.hash));
+  const {signed}=await signWithReview(provider,review,sign,wholeSecondExpiry(quote),active);
   return signed;
 }
 
@@ -373,7 +407,7 @@ async function directFees(pinned,p,anchor){
     operator===BigInt(fees.operator_fee));
 }
 
-async function directV2Preflight(provider,p,q,fields,chain,fees,check,expiresAtMs){
+async function directV2Preflight(provider,p,q,fields,chain,fees,check,expiresAtMs,before){
   verify(p.ready===true && await directV2PreparationMatches(p,q,fields,chain,fees));
   check();
   const pool=directV2PreparationPool(q,chain),meta=pool.execution.directV2Router;
@@ -435,10 +469,11 @@ async function directV2Preflight(provider,p,q,fields,chain,fees,check,expiresAtM
   check();
   verify(network===id && genesis.number===origin.number && genesis.hash===origin.hash &&
     same(reference,anchor) && same(canonical,head) && rpcInteger(last)===BigInt(tx.nonce));
+  await checkSigningHead(provider,before,canonical,check);
   return {number:String(number),hash:head.hash,spent:q.consumedIn,received:q.grossBuyAmount};
 }
 
-async function router02Preflight(provider,p,q,fields,chain,fees,check,expiresAtMs){
+async function router02Preflight(provider,p,q,fields,chain,fees,check,expiresAtMs,before){
   verify(p.ready===true && p.executionAdapterVersion==='uniswap-v2-router02/1.1.0-beta.0' &&
     await evmPreparationMatches(p,q,fields,chain,fees));
   check();
@@ -505,6 +540,7 @@ async function router02Preflight(provider,p,q,fields,chain,fees,check,expiresAtM
   check();
   verify(network===id && genesis.number===origin.number && genesis.hash===origin.hash && same(reference,anchor) &&
     same(canonical,head) && canonical.gasLimit===head.gasLimit && rpcInteger(last)===BigInt(tx.nonce));
+  await checkSigningHead(provider,before,canonical,check);
   return {number:String(number),hash:head.hash,spent:q.consumedIn,received:q.grossBuyAmount};
 }
 
@@ -557,12 +593,10 @@ export function checkedV3Wire(template,wire){
 export async function signV3Template(provider,template,quote,chain,current){
   const snapshot=structuredClone([template,quote,chain]);
   const [build,q]=snapshot;
-  const expires=Math.floor(q.validity.expiresAtMs/1000)*1000;
-  let closed=false,timer;
-  function check(){
-    verify(!closed && current()===true && Number.isSafeInteger(expires) && Date.now()<expires);
-  }
-  async function wallet(connect=false){
+  const expires=wholeSecondExpiry(q);
+  const active=()=>current()===true && template.buildHash===build.buildHash &&
+    quote.quoteId===q.quoteId && quote.validity.expiresAtMs===q.validity.expiresAtMs;
+  async function wallet(check,connect=false){
     check();
     const accounts=await request(provider,connect?'eth_requestAccounts':'eth_accounts');
     check();
@@ -572,51 +606,23 @@ export async function signV3Template(provider,template,quote,chain,current){
     check();
     verify(rpcInteger(id)===BigInt(build.transactionContext.chain_id));
   }
-  async function review(){
-    await wallet(true);
-    const block=await v3Preflight(provider,...snapshot,check,expires);
-    await wallet();
+  async function review(node,before,check,deadline){
+    await wallet(check,!before);
+    const block=await v3Preflight(node,...snapshot,check,deadline,before);
+    await wallet(check);
     return block;
   }
-  async function sign(){
+  async function sign(node,check){
     check();
     const tx=v3WalletCall(build);
     if(tx.type==='0x2') tx.accessList=[];
     else tx.type='0x0';
-    const response=await request(provider,'eth_signTransaction',[tx]);
+    const response=await request(node,'eth_signTransaction',[tx]);
     check();
-    const signed=signedResult(response,build);
-    await wallet();
-    return signed;
+    return signedResult(response,build);
   }
-  async function bounded(operation,limit){
-    check();
-    try{
-      const result=await Promise.race([operation(),new Promise((_,reject)=>{
-        timer=setTimeout(()=>reject(new Error('钱包操作超时，请重新取价。')),Math.min(limit,expires-Date.now()));
-      })]);
-      check();
-      return result;
-    }finally{
-      clearTimeout(timer);
-    }
-  }
-  try{
-    const block=await bounded(review,10000);
-    const signed=await bounded(sign,60000);
-    if(build.preSignatureFeeReserve){
-      // The signature prompt may outlive H. Recheck the unsigned call and
-      // funding only, never forwarding signed bytes to either RPC endpoint.
-      await bounded(async()=>{
-        const final=await v3Preflight(provider,...snapshot,check,expires);
-        verify(final.hash===block.hash);
-        await wallet();
-      },10000);
-    }
-    return {...signed,...block};
-  }finally{
-    closed=true;
-  }
+  const {signed,after}=await signWithReview(provider,review,sign,expires,active);
+  return {...signed,...after};
 }
 
 function checkV3Transaction(template,tx,hash){
@@ -1315,7 +1321,7 @@ function checkPancakeChild(child,context,anchor){
 
 // The Router preparation binds the quote block. Use the wallet's canonical
 // tip for spendability and the swap result, then re-read both heights.
-async function pancakePreflight(provider,prepared,quote,pool,expiresAtMs,checkCurrent,context){
+async function pancakePreflight(provider,prepared,quote,pool,expiresAtMs,checkCurrent,context,before){
   const tx=prepared.transaction,snapshot=quote.snapshotRef.block;
   const {executor,tokenCodeSha256,pancakePoolCodeSha256}=pool.execution.evmRouter;
   const height=BigInt(snapshot.number_or_slot);
@@ -1379,27 +1385,27 @@ async function pancakePreflight(provider,prepared,quote,pool,expiresAtMs,checkCu
   }
   verify([...headerFields,'gasLimit']
     .every(k=>canonical?.[k]===head[k]) && rpcInteger(pendingAgain)===BigInt(tx.nonce));
-  return {blockHash:head.hash,blockNumber:String(number)};
+  await checkSigningHead(provider,before,canonical,checkCurrent);
+  return {hash:head.hash,number:String(number)};
 }
 
 export async function signPancakeTransaction(provider,build,current,reviewSimulation){
   const {prepared,quote,fields,chain,fees,simulation}=structuredClone(build);
-  const expiresAtMs=Math.floor(quote.validity.expiresAtMs/1000)*1000;
+  const expiresAtMs=wholeSecondExpiry(quote);
   const tx=prepared.transaction;
-  let timedOut=false,timer;
-  function checkCurrent(){
-    if(timedOut || current()!==true || !Number.isSafeInteger(expiresAtMs) || Date.now()>=expiresAtMs ||
-      build.quote.quoteId!==quote.quoteId || build.quote.validity.expiresAtMs!==quote.validity.expiresAtMs ||
-      build.prepared.preparationHash!==prepared.preparationHash || build.prepared.unsignedTransaction!==prepared.unsignedTransaction)
-      throw new Error('交易已变化或过期，请重新复查。');
-  }
-  async function checkWallet(){
+  const active=()=>current()===true && build.quote.quoteId===quote.quoteId &&
+    build.quote.validity.expiresAtMs===quote.validity.expiresAtMs &&
+    build.prepared.preparationHash===prepared.preparationHash &&
+    build.prepared.unsignedTransaction===prepared.unsignedTransaction &&
+    build.simulation?.evidence.simulationReviewHash===simulation?.evidence.simulationReviewHash;
+  async function checkWallet(check){
+    check();
     const wallet=await identity(provider,false,true);
-    checkCurrent();
+    check();
     verify(wallet.account===tx.from);
   }
-  async function review(){
-    checkCurrent();
+  async function review(node,before,check,deadline){
+    check();
     verify(prepared.ready===true && quote.chainKey==='evm:56' && tx.chainId==='0x38' &&
       await evmPreparationMatches(prepared,quote,fields,chain,fees));
     const pools=evmPreparationPools(quote,chain);
@@ -1408,112 +1414,75 @@ export async function signPancakeTransaction(provider,build,current,reviewSimula
       verify(typeof reviewSimulation==='function' && ['context','discovery'].includes(simulation.mode));
       verify(await evmPreparedEvidenceMatches(quote,prepared,simulation.evidence,
         await runtimeDigest(prepared.unsignedTransaction),true,true,true,true,simulation.mode==='discovery',chain));
-      checkCurrent();
     }
-    await checkWallet();
-    const block=await pancakePreflight(provider,prepared,quote,pools[0],expiresAtMs,checkCurrent,
-      simulation?.evidence.sourceAccountProofs.executionContext);
-    await checkWallet();
-    if(simulation) await confirmReview();
+    await checkWallet(check);
+    const block=await pancakePreflight(node,prepared,quote,pools[0],deadline,check,
+      simulation?.evidence.sourceAccountProofs.executionContext,before);
+    await checkWallet(check);
+    if(simulation){
+      const {simulationReviewHash}=simulation.evidence;
+      const response=await reviewSimulation({simulationReviewHash});
+      check();
+      verify(preparedReviewMatches(prepared,simulationReviewHash,response));
+    }
     return block;
   }
-  async function confirmReview(){
-    const {simulationReviewHash}=simulation.evidence;
-    const response=await reviewSimulation({simulationReviewHash});
-    checkCurrent();
-    verify(preparedReviewMatches(prepared,simulationReviewHash,response));
-  }
-  // Signing can take longer than state reads. Bound both by the calldata
-  // deadline and never move from a timed-out preflight to a wallet prompt.
-  async function bounded(operation,ms){
-    try{
-      return await Promise.race([operation(),new Promise((_,reject)=>{
-        timer=setTimeout(()=>{
-          timedOut=true;
-          reject(new Error('钱包操作超时，请重新取价。'));
-        },ms);
-      })]);
-    }finally{
-      clearTimeout(timer);
-    }
-  }
-  checkCurrent();
-  const block=await bounded(review,Math.min(10000,expiresAtMs-Date.now()));
-  checkCurrent();
-  return bounded(async()=>{
-    const response=await request(provider,'eth_signTransaction',[structuredClone(tx)]);
-    checkCurrent();
+  async function sign(node,check){
+    check();
+    const response=await request(node,'eth_signTransaction',[structuredClone(tx)]);
+    check();
     const signed=signedResult(response);
     await preparedSignatureRequest(prepared,signed.transactionHash,signed.signedTransaction);
-    await checkWallet();
-    if(simulation){
-      // The wallet prompt can outlive the preparation or its successor.
-      // Recheck both before allowing the signed bytes to leave this function.
-      const anchor=quote.snapshotRef.block;
-      const child=await request(provider,'eth_getBlockByNumber',[quantity(BigInt(anchor.number_or_slot)+1n),false]);
-      checkCurrent();
-      checkPancakeChild(child,simulation.evidence.sourceAccountProofs.executionContext,anchor);
-      await confirmReview();
-      return {...signed,...block,simulationReviewHash:simulation.evidence.simulationReviewHash};
-    }
-    return {...signed,...block};
-  },expiresAtMs-Date.now());
+    return signed;
+  }
+  const {signed,after}=await signWithReview(provider,review,sign,expiresAtMs,active);
+  const result={...signed,blockHash:after.hash,blockNumber:after.number};
+  if(simulation) result.simulationReviewHash=simulation.evidence.simulationReviewHash;
+  return result;
 }
 
 // Called only after the user reviews a build and explicitly requests a signature.
 // Never substitute a send method, even if the wallet cannot return raw bytes.
 export async function signEvmTransaction(provider,build,current){
-  const {result,terms:{chainKey,quoteId,fees},preview,expiresAtMs}=build;
+  const {result,quote,terms:{chainKey,quoteId,fees},preview,expiresAtMs}=structuredClone({
+    result:build.result,quote:build.quote,terms:build.terms,preview:build.preview,expiresAtMs:build.expiresAtMs
+  });
   const {from,to,data}=result.transaction;
-  let timedOut=false;
-  function checkCurrent(){
-    if(timedOut || !build.quote || current()!==true || !Number.isSafeInteger(expiresAtMs) ||
-        expiresAtMs!==build.expiresAtMs || Date.now()>=expiresAtMs)
-      throw new Error('交易已变化或过期，请重新复查。');
-    const checked=evmRegistrationPreview(result,chainKey,quoteId,fees,build.quote);
+  function active(){
+    if(!build.quote || current()!==true || expiresAtMs!==build.expiresAtMs) return false;
+    const checked=evmRegistrationPreview(build.result,build.terms.chainKey,build.terms.quoteId,build.terms.fees,build.quote);
     if(checked.unsignedTransaction!==preview.unsignedTransaction || checked.bindingHash!==preview.bindingHash ||
+        build.preview.unsignedTransaction!==preview.unsignedTransaction || build.preview.bindingHash!==preview.bindingHash ||
         expiresAtMs>checked.expiresAtMs || expiresAtMs>build.quote.validity.expiresAtMs)
       throw new Error('钱包签名模板与复查结果不一致。');
+    return true;
   }
-  async function checkWallet(){
+  async function checkWallet(check){
+    check();
     const wallet=await identity(provider,false);
+    check();
     if(wallet.account!==from || wallet.chainKey!==chainKey)
       throw new Error('钱包账户或网络与交易不一致。');
   }
-  checkCurrent();
   const estimate=chainKey==='evm:8453'?result.opFees.estimate:result.lfjFees;
   const tx={type:'0x2',chainId:quantity(chainKey.slice(4)),from,to,data,value:'0x0',accessList:[],
     nonce:quantity(estimate.nonce),gas:quantity(fees.gasLimit),
     maxFeePerGas:quantity(fees.maxFeePerGas),maxPriorityFeePerGas:quantity(fees.maxPriorityFeePerGas)};
-  async function review(){
-    await checkWallet();
-    checkCurrent();
-    const block=await preflight(provider,result,tx,expiresAtMs,checkCurrent);
-    checkCurrent();
-    await checkWallet();
+  async function review(node,before,check,deadline){
+    await checkWallet(check);
+    const block=await preflight(node,result,tx,deadline,check,quote.validity.maxBlock,before);
+    await checkWallet(check);
     return block;
   }
-  // A late read can never trigger the wallet dialog after a timeout.
-  let timer,block;
-  try{
-    block=await Promise.race([review(),new Promise((_,reject)=>{
-      timer=setTimeout(()=>{
-        timedOut=true;
-        reject(new Error('钱包节点复查超时。'));
-      },10000);
-    })]);
-  }finally{
-    clearTimeout(timer);
+  async function sign(node,check){
+    check();
+    const response=await request(node,'eth_signTransaction',[structuredClone(tx)]);
+    check();
+    const signed=signedResult(response);
+    // Only the unsigned call goes back to the provider for the second review.
+    await evmRegistrationRequestSigned(result,chainKey,quoteId,fees,signed.transactionHash,signed.signedTransaction,false,quote);
+    return signed;
   }
-  checkCurrent();
-  const response=await request(provider,'eth_signTransaction',[tx]);
-  checkCurrent();
-  const signed=signedResult(response);
-  // Check the signed envelope and its payer locally before exposing the
-  // wallet result to the registration form.
-  await evmRegistrationRequestSigned(result,chainKey,quoteId,fees,signed.transactionHash,signed.signedTransaction,false,build.quote);
-  checkCurrent();
-  await checkWallet();
-  checkCurrent();
-  return {...signed,...block};
+  const {signed,after}=await signWithReview(provider,review,sign,expiresAtMs,active);
+  return {...signed,blockHash:after.hash,blockNumber:after.number};
 }

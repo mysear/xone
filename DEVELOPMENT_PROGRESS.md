@@ -2753,6 +2753,14 @@ Base 和 OP 历史标准 V3 模板绑定原始 L1 属性。浏览器从属性、
 
 修复回放工具固定 Isthmus 及缺失属性导致模板校验抛错的问题。[OP 九分叉](integration/artifacts/local/execution-round116.s9NiSJ/g116matrix/replay/report.json) 18 组、[两链 Isthmus](integration/artifacts/local/execution-round116.s9NiSJ/g116retry/replay/report.json) 16 组和[六链交接](integration/artifacts/local/execution-round116.s9NiSJ/g116handoff/handoff.json) 24 个组合、32 次执行通过。原版 op-geth 对照覆盖传统交易 100 组、动态费用 120 组和不支持的访问列表 100 组。前端 210 项通过。Rust 各批次合计通过 124 项次，含单独启用原版向量的复跑，另有 19 项依赖其他归档的用例未执行。均为受控回放，未进行公网广播或现场验收。
 
+### 真实兑换第一百一十七轮（2026-12-14）
+
+标准 V3、Router02、DirectV2、Pancake V3、Base 及 Avalanche LFJ 共用钱包签名前后复查。仅请求一次签名，返回后重新检查账户、网络、余额、授权、nonce、调用结果、链头和报价有效期。Base 和 LFJ 按最大输入核对代币余额和授权。拒绝链头回退、同高换块和原高度变更，相邻区块另核对父哈希。跨多块核对两端的规范块，未逐块证明中间祖先关系。签名后只读检查失败时不交付签名，无法撤销钱包已经生成的签名。
+
+独立复核发现并修复相邻块父哈希矛盾及 Base/LFJ 毫秒期限提前截断。边界复验 60 组、前端 216 项通过。Pancake V3 通过 4 项签名和 192 项预期拒绝。Base 单池、拆单及 LFJ 单池、多跳共 19 组签名登记流程通过。另复验 [DirectV2 浏览器核账](integration/artifacts/local/execution-round117.waWvwq/g117signBrowser/direct-v2-handoff.json)、Router02 单池及 8 组多跳、[六链 V3 交接](integration/artifacts/local/execution-round117.waWvwq/g117handoff/handoff.json) 24 个组合 32 次执行及 OP 九分叉 18 组。仅使用受控钱包和本地执行环境，未进行公网广播或现场验收。
+
+LFJ 的旧报告整份摘要仍未匹配，严格默认校验拒绝。采用第 115 轮固定输入方式复核[本轮 LFJ 执行](integration/artifacts/local/execution-round117.waWvwq/g117archive/lfj-exec.json)，6 笔兑换、42 个拒绝场景和 7 项专项通过，不代表恢复了原报告。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

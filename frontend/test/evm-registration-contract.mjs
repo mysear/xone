@@ -77,12 +77,12 @@ try {
     JSON.parse(process.env.XONE_LFJ_EXECUTOR_JSON).runtime;
   assert(/^0x(?:[0-9a-fA-F]{2})+$/.test(runtime));
   assert(createHash('sha256').update(Buffer.from(runtime.slice(2),'hex')).digest('hex')===build.binding.executor.code_sha256);
-  // Each independent run must consume all pinned reads before prompting,
-  // including both nonce checks and all four unknown-block controls.
+  // Each independent run must consume all pinned reads before and after
+  // prompting, including both nonce checks and all six unknown-block controls.
   // Concurrent reads may arrive in any order.
   function preflight(nowMs){
     const remaining=walletReads(build,runtime,nowMs);
-    assert(remaining.filter(r=>r.error).length===4);
+    assert(remaining.filter(r=>r.error).length===6);
     const head=remaining.find(r=>r.method==='eth_getBlockByNumber' && r.params[0]==='latest').result;
     // Base ExactIn deliberately lacks funds at the quote block. Model a
     // later top-up for the wallet without changing any Router evidence.
@@ -106,13 +106,16 @@ try {
     gas:quantity(fees.gasLimit),maxFeePerGas:quantity(fees.maxFeePerGas),
     maxPriorityFeePerGas:quantity(fees.maxPriorityFeePerGas),accessList:[]};
   const expiresAtMs=Math.min(bound.expiresAtMs,quote.validity.expiresAtMs);
-  const reads=preflight(expiresAtMs-1),calls=[];
+  // Leave room for real preflight watchdogs. evm-wallet.test.js also
+  // replays the last millisecond with both clock and timers frozen.
+  const nowMs=expiresAtMs-4000;
+  const reads=preflight(nowMs),recheck=preflight(nowMs),calls=[];
   const provider={async request({method,params}){
     calls.push(method);
     if(method==='eth_accounts')return [from];
     if(method==='eth_chainId')return chainId;
     if(method!=='eth_signTransaction'){
-      const {result,error}=reads.read(method,params);
+      const {result,error}=(calls.includes('eth_signTransaction')?recheck:reads).read(method,params);
       if(error)throw error;
       return result;
     }
@@ -122,12 +125,13 @@ try {
   // Archived quotes have historical deadlines. Replay within that window.
   const now=Date.now;
   try {
-    Date.now=()=>expiresAtMs-1;
+    Date.now=()=>nowMs;
     const wallet=await signEvmTransaction(provider,{result:build,preview:bound,quote,expiresAtMs,
       terms:{chainKey:chain,quoteId:build.quoteId,fees}},()=>true);
     assert(wallet.transactionHash===transactionHash && wallet.signedTransaction===signedTransaction);
     assert(wallet.blockHash===reads.head.hash && wallet.blockNumber===BigInt(reads.head.number).toString());
     assert(calls.filter(method=>method==='eth_signTransaction').length===1);
+    assert(recheck.complete());
   } finally {
     Date.now=now;
   }

@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {join} from 'node:path';
-import {verifyDirectV2Wallet} from '../src/evm-wallet.js';
+import {createRequire} from 'node:module';
+import {verifyDirectV2Wallet,signDirectV2Wallet} from '../src/evm-wallet.js';
 import {parseQuoteResponse} from '../src/model.js';
 import {keccak256} from '../src/keccak.js';
 import {directV2Codes} from './direct-v2-codes.js';
@@ -32,26 +33,48 @@ for(const chainId of [56,10,8453]){
       [selector('getL1FeeUpperBound(uint256)')+len,2003],
       [selector('getOperatorFee(uint256)')+word(fees.gas_limit),307]
     ]);
-    async function run(fault){
+    const successor={...head,number:hex(BigInt(head.number)+1n),timestamp:hex(BigInt(head.timestamp)+2n),
+      hash:'0x'+word(120),parentHash:head.hash};
+    async function run(fault,wire){
       const simulated=[],oracleCalls=[];
+      let connects=0,prompts=0,priorReads=0,successorReads=0;
       let injected=false;
       const change=(when,bad,original)=>{
         if(when!==fault) return original;
         injected=true;
         return bad;
       };
-      const provider={async request({method,params}){
+      const provider={async request({method,params=[]}){
         const [arg,tag]=params;
+        if(method==='eth_requestAccounts') connects++;
+        if(method==='eth_accounts'||method==='eth_requestAccounts') return [p.caller];
+        if(method==='eth_signTransaction'){
+          assert.deepEqual(arg,p.transaction);
+          prompts++;
+          return wire;
+        }
         if(method==='eth_chainId') return hex(chainId);
         if(method==='eth_getBlockByNumber'){
           if(arg==='0x0') return {number:arg,hash:change('genesis','0x'+word(42),meta.genesisHash)};
           if(arg===anchor.number) return anchor;
+          if(prompts){
+            if(arg==='latest'||arg===successor.number){
+              const next=change('wrongParent',{...successor,parentHash:'0x'+word(42)},successor);
+              if(arg==='latest') return change('rollback',anchor,next);
+              successorReads++;
+              return change('newHeadReorg',{...next,hash:'0x'+word(43)},next);
+            }
+            if(arg===head.number){
+              priorReads++;
+              return change('displaced',{...head,hash:'0x'+word(42)},head);
+            }
+          }
           if(arg==='latest') return head;
           if(arg===head.number) return change('reorg',{...head,hash:'0x'+word(42)},head);
         }
         if(method==='eth_getTransactionCount' && tag==='pending') return hex(f.pending_nonce);
         assert.equal(tag.requireCanonical,true);
-        const latest=tag.blockHash===head.hash;
+        const latest=tag.blockHash===head.hash || tag.blockHash===successor.hash;
         if(!latest && tag.blockHash!==anchor.hash){
           if(fault==='ignoredHash' && method==='eth_call') return change(fault,'0x');
           throw Object.assign(new Error('unknown block'),{code:-32000});
@@ -86,6 +109,21 @@ for(const chainId of [56,10,8453]){
         }
         assert.fail('Unexpected RPC method or parameters '+method);
       }};
+      if(wire){
+        const signed=signDirectV2Wallet(provider,p,q,fields,chain,fees,()=>true);
+        if(fault){
+          await assert.rejects(signed);
+          assert(injected,fault);
+        }else{
+          assert((await signed).signedTransaction===wire);
+          assert.deepEqual(simulated,[anchor.hash,head.hash,anchor.hash,successor.hash]);
+          assert(priorReads>0);
+          assert(successorReads>=1);
+        }
+        assert.equal(prompts,1);
+        assert.equal(connects,1);
+        return;
+      }
       const review=verifyDirectV2Wallet(provider,p,q,fields,chain,fees,()=>true);
       if(fault){
         await assert.rejects(review);
@@ -100,5 +138,14 @@ for(const chainId of [56,10,8453]){
     await run();
     for(const fault of ['genesis','reorg','ignoredHash','executor','revoked','revert']) await run(fault);
     if(p.opFees) for(const fault of ['upper','operator','estimate']) await run(fault);
+    if(p.caller!=='0x0000000000000000000000000000000000000033'){
+      const {ethers}=createRequire(import.meta.url)('../../integration/.runtime/stable-reference/node_modules/ethers');
+      const wallet=new ethers.Wallet(ethers.utils.id('xone-direct-v2-local-fixture-only'));
+      assert(wallet.address.toLowerCase()===p.caller);
+      const {type,chainId,nonce,gasLimit,maxFeePerGas,maxPriorityFeePerGas,to,value,data,accessList}=
+        ethers.utils.parseTransaction(p.unsignedTransaction);
+      const wire=await wallet.signTransaction({type,chainId,nonce,gasLimit,maxFeePerGas,maxPriorityFeePerGas,to,value,data,accessList});
+      for(const fault of [null,'rollback','displaced','wrongParent','newHeadReorg']) await run(fault,wire);
+    }
   });
 }
