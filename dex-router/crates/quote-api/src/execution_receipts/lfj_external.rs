@@ -177,6 +177,16 @@ impl Inclusion {
 }
 
 impl Record {
+    pub(super) fn status(&self) -> &str {
+        if let Some(inclusion) = &self.inclusion {
+            &inclusion.settlement.status
+        } else if self.pending_hash.is_some() {
+            "PENDING"
+        } else {
+            "NOT_OBSERVED"
+        }
+    }
+
     fn schema(state: bool, tokens: bool, finality: bool, pending: bool) -> u32 {
         if pending {
             9

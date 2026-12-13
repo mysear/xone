@@ -6,6 +6,7 @@ use super::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::ops::Bound::{Excluded, Unbounded};
 use xone_domain::{err, hash, Result};
 
 const CORRUPT: &str = "RECEIPT_JOURNAL_CORRUPT";
@@ -20,6 +21,19 @@ pub(crate) struct SignedBuild {
     pub transaction_hash: String,
     pub quote_id: String,
     pub binding: Value,
+}
+
+// Only expose recovery keys and the most recent local observation. In
+// particular, never copy full transaction bindings into a recovery page.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SignedBuildSummary {
+    pub transaction_hash: String,
+    pub binding_hash: String,
+    pub quote_id: String,
+    pub status: String,
+    pub revision: u64,
+    pub reorganizations: u64,
 }
 
 impl SignedBuild {
@@ -54,6 +68,89 @@ impl SignedBuild {
 }
 
 impl Journal {
+    pub(crate) fn signed_build_page(
+        &self,
+        chain: &str,
+        genesis: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<SignedBuildSummary>, Option<String>)> {
+        if !self.healthy {
+            return Err(err("RECEIPT_JOURNAL_UNAVAILABLE"));
+        }
+        let invalid = || err("INVALID_RECEIPT_REQUEST");
+        if !matches!(chain, "evm:8453" | "evm:43114")
+            || !(1..=16).contains(&limit)
+            || after.is_some_and(|hash| !hex_hash(hash))
+        {
+            return Err(invalid());
+        }
+        let start = (chain.to_owned(), after.unwrap_or_default().to_owned());
+        let wrong_genesis = || err("EVM_RPC_WRONG_GENESIS");
+        if !hex_hash(genesis) {
+            return Err(wrong_genesis());
+        }
+        if after.is_some()
+            && self
+                .signed_builds
+                .get(&start)
+                .ok_or_else(invalid)?
+                .genesis_hash
+                != genesis
+        {
+            return Err(wrong_genesis());
+        }
+        let mut rows: Vec<SignedBuildSummary> = Vec::with_capacity(limit);
+        // Seek directly to the cursor. The additional matching row only
+        // establishes that there is a next page, even for an exact multiple.
+        for ((key, tx), build) in self.signed_builds.range((Excluded(start), Unbounded)) {
+            if key != chain {
+                break;
+            }
+            if build.genesis_hash != genesis {
+                return Err(wrong_genesis());
+            }
+            if rows.len() == limit {
+                let cursor = rows.last().ok_or_else(invalid)?.transaction_hash.clone();
+                return Ok((rows, Some(cursor)));
+            }
+            let id = build.binding["binding_hash"]
+                .as_str()
+                .ok_or_else(|| err(CORRUPT))?;
+            let lookup = (tx.clone(), id.to_owned());
+            let (status, revision, reorganizations) = if chain == "evm:8453" {
+                match self.base_records.get(&lookup) {
+                    Some(record) => (
+                        record.observation["status"]
+                            .as_str()
+                            .ok_or_else(|| err(CORRUPT))?,
+                        record.revision,
+                        record.reorganizations,
+                    ),
+                    None => ("REGISTERED", 0, 0),
+                }
+            } else {
+                match self
+                    .lfj_external
+                    .get(&lookup)
+                    .map(|history| &history.latest)
+                {
+                    Some(record) => (record.status(), record.revision, record.reorganizations),
+                    None => ("REGISTERED", 0, 0),
+                }
+            };
+            rows.push(SignedBuildSummary {
+                transaction_hash: lookup.0,
+                binding_hash: lookup.1,
+                quote_id: build.quote_id.clone(),
+                status: status.into(),
+                revision,
+                reorganizations,
+            });
+        }
+        Ok((rows, None))
+    }
+
     pub(crate) fn signed_build(&self, chain: &str, tx: &str) -> Result<Option<SignedBuild>> {
         if !self.healthy {
             return Err(err("RECEIPT_JOURNAL_UNAVAILABLE"));

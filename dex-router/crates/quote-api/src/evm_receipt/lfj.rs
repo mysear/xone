@@ -87,6 +87,21 @@ pub(crate) async fn receipt(
         .map_err(failure)
 }
 
+pub(super) async fn refresh(
+    api: &Api,
+    row: &crate::execution_receipts::SignedBuildSummary,
+    deadline: Instant,
+) -> Result<Value> {
+    let request = ReceiptRequest {
+        transaction_hash: row.transaction_hash.clone(),
+        binding_hash: Some(row.binding_hash.clone()),
+        persist: true,
+        check_pending: true,
+        ..Default::default()
+    };
+    observe(api, request, deadline).await
+}
+
 async fn observe(api: &Api, mut request: ReceiptRequest, deadline: Instant) -> Result<Value> {
     request.check_witness |= request.check_finality;
     request.check_state_proof |= request.check_token_proof;

@@ -1,5 +1,7 @@
 //! Build with a temporary journal, then drop the builder before the first
 //! receipt request. Only the initial replica is shared with the fixture.
+#[path = "../common/tracked.rs"]
+pub mod tracked;
 use serde_json::Value;
 use std::{fs, path::Path};
 use xone_quote_api::Api;

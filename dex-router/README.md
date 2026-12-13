@@ -172,6 +172,12 @@ Avalanche C-Chain 的 WAVAX/USDC v2.1 池 `0xd446eb1660f766d533beceef890df7a69d2
 
 外部钱包提交后，首次查询对应链的回执接口即可发送 `{"transactionHash":"0x…","bindingHash":"…","persist":true,"checkPending":true}`，无需重传完整绑定。服务从日志恢复绑定，再查询节点。响应中的 `bindingSource` 为 `SIGNED_BUILD` 时，`quoteId` 指向本地核签时使用的报价。该标记只说明绑定来源，交易收录、结算和最终性仍须另行核对。
 
+若未保留这两个哈希，管理员可调用 `POST /v1/transactions/evm/tracked` 找回通过 `persistBinding` 登记的交易。发送 `{"chainKey":"evm:8453","limit":4}` 查询 Base，或使用 `evm:43114` 查询 Avalanche。默认每页 4 笔，最多 16 笔。结果按交易哈希升序排列，将 `nextAfter` 作为下一次请求的 `after`，直至 `nextAfter` 为空。遍历期间新增的交易可能排在游标之前，下次全量核对时请从首页开始。
+
+默认只读日志。`items` 中的 `status`、`revision` 和 `reorganizations` 表示本次查询前的记录。`REGISTERED` 表示已登记且尚无节点观测。每项提供 `transactionHash`、`bindingHash` 和 `quoteId`，可用前两个字段查询对应链的完整回执。
+
+加入 `"refresh":true` 可逐笔复查并保存观测。服务会核对待打包状态，并保留该笔交易此前启用的检查。查看每项的 `refresh.status` 或 `refresh.error` 判断本次结果。失败项可通过对应链的回执接口单独重试。每笔复查消耗一次仿真请求额度。遇到配额或总时限不足时，`stopped` 给出原因，使用 `nextAfter` 继续处理剩余交易。查询和复查均不提交交易。
+
 Avalanche 的 BTC.b 与 USDT 可经 USDC 构建双向两跳 ExactIn 和 ExactOut 交易。仅支持 LFJ 池 `0x2d8c887a9b691f2b185d76cb3f7408163bc6717d` 和 Uniswap V3 池 `0x804226ca4edb38e7ef56d16d16e92dc3223347a0`。在 `api.lfj_v3_execution` 的 `evm:43114` 条目配置 [LfjV3Swap](evm/LfjV3Swap.sol) 的 `target` 与 `code_sha256`，并将地址加入模拟目标白名单。该地址需与单池执行器分开。默认关闭。
 
 向 `POST /v1/quotes/{id}/build` 提交 `{}` 获取 `xone-lfj-v3/1` 未签名模板。[构建器](crates/execution-plan/src/lfj_v3.rs) 重新计算两跳收付，仅要求授权实际输入。ExactOut 的 `binding.mid_delivered` 为第一跳交付量，`binding.mid_input` 为第二跳用量，差额转回 `intermediateSurplusRecipient` 指定的付款人。末跳超额随全部输出转给收款人。

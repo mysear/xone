@@ -146,6 +146,120 @@ async fn reject(api: &Api, obs: Observation, binding: &Value, modes: [Scenario; 
     );
 }
 
+async fn tracked_swaps(
+    api: &Api,
+    archive: &Archive,
+    cases: &[Case],
+    rows: &[Value],
+    journal: &std::path::Path,
+) {
+    use super::{post, respond, serve, AtomicUsize, Json, Node, Ordering, Router, TENANT};
+    use crate::signed_binding::tracked;
+    // Work on an independent copy so the existing direct recovery check
+    // still opens a journal containing only the original signed builds.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tracked");
+    fs::copy(journal, &path).unwrap();
+    let mut swaps: Vec<_> = cases
+        .iter()
+        .zip(rows)
+        .map(|(case, row)| {
+            let obs = Arc::new(observation(archive, case, &row["success"]));
+            let tx = obs.receipt["transactionHash"].as_str().unwrap().to_owned();
+            ((tx, &case.latest), obs)
+        })
+        .collect();
+    swaps.sort_by(|((a, _), _), ((b, _), _)| a.cmp(b));
+    let (expected, observations): (Vec<_>, Vec<_>) = swaps.into_iter().unzip();
+    let genesis = format!("0x{}", "ab".repeat(32));
+    // The first pending transaction has no wire. The next one must still
+    // reach its own RPC and update its own journal entry in the same batch.
+    let first = observations[0].clone();
+    let second = observations[1].clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let reads = Arc::new(AtomicUsize::new(0));
+    let count = reads.clone();
+    let stub = Router::new().route(
+        "/",
+        post(move |Json(req): Json<Value>| {
+            count.fetch_add(1, Ordering::Relaxed);
+            let result = if req["params"][0] == second.receipt["transactionHash"] {
+                respond(&second, Pending, &count, req)
+            } else {
+                respond(&first, MissingWire, &count, req)
+            };
+            async move { result }
+        }),
+    );
+    let task = tokio::spawn(async move { axum::serve(listener, stub).await.unwrap() });
+    let node = Node { url, reads, task };
+    let fresh = tracked::reopen(api, &path, &genesis, &node.url, "");
+    tracked::registered(&fresh, TENANT, &expected).await;
+    assert_eq!(node.reads.load(Ordering::Relaxed), 0);
+    let page = tracked::page(&fresh, json!({"refresh":true,"limit":2})).await;
+    assert_eq!(
+        page["items"][0]["refresh"]["error"],
+        "EVM_NODE_RECEIPT_MISMATCH"
+    );
+    assert_eq!(page["items"][1]["refresh"]["status"], "PENDING");
+    assert_eq!(page["nextAfter"], expected[1].0);
+    assert_eq!(
+        crate::signed_binding::saved(&fresh).lines().count(),
+        cases.len() + 1
+    );
+    drop(fresh);
+    let included = serve(observations[1].clone(), Found).await;
+    let fresh = tracked::reopen(api, &path, &genesis, &included.url, "");
+    let page = tracked::page(
+        &fresh,
+        json!({"refresh":true,"limit":1,"after":expected[0].0}),
+    )
+    .await;
+    let item = &page["items"][0];
+    assert_eq!(item["transactionHash"], expected[1].0);
+    assert_eq!(item["status"], "PENDING");
+    assert_eq!(item["refresh"]["status"], "SUCCESS");
+    assert_eq!(item["refresh"]["revision"], 2);
+    let page = tracked::page(&fresh, json!({})).await;
+    assert_eq!(page["items"].as_array().unwrap().len(), 4);
+    assert_eq!(page["items"][0]["status"], "REGISTERED");
+    assert_eq!(page["items"][1]["status"], "SUCCESS");
+    assert_eq!(page["nextAfter"], expected[3].0);
+    // Each refresh consumes quota even when it fails. If the minute changes
+    // during the first RPC, repeat in the new window with a fresh copy.
+    let mut cursor = None;
+    for attempt in 0..2 {
+        let quota_path = dir.path().join(format!("quota-{attempt}"));
+        fs::copy(journal, &quota_path).unwrap();
+        let mut limited = tracked::reopen(api, &quota_path, &genesis, &node.url, "");
+        Arc::make_mut(&mut limited.config)
+            .config
+            .api
+            .requests_per_minute = 1;
+        let body = json!({"chainKey":"evm:43114","refresh":true,"limit":2});
+        let partial = tracked::request(&limited, &limited.config.token, body, 200).await;
+        if partial["stopped"].is_null() && partial["items"].as_array().unwrap().len() == 2 {
+            continue;
+        }
+        assert_eq!(partial["stopped"], "RATE_LIMITED");
+        assert_eq!(partial["items"].as_array().unwrap().len(), 1);
+        assert_eq!(partial["nextAfter"], expected[0].0);
+        cursor = Some((partial["nextAfter"].clone(), quota_path));
+        break;
+    }
+    let (after, quota_path) = cursor.unwrap();
+    let resumed = tracked::reopen(api, &quota_path, &genesis, &node.url, "");
+    let page = tracked::page(&resumed, json!({"after":after,"limit":1,"refresh":true})).await;
+    assert_eq!(page["items"][0]["transactionHash"], expected[1].0);
+    assert_eq!(page["items"][0]["status"], "REGISTERED");
+    assert_eq!(page["items"][0]["refresh"]["status"], "PENDING");
+    println!(
+        "LFJ tracked: {} registered, pagination, quota resume, isolated failure, pending and inclusion checked",
+        cases.len()
+    );
+}
+
 pub(super) async fn check(
     api: &Api,
     archive: &Archive,
@@ -153,6 +267,7 @@ pub(super) async fn check(
     rows: &[Value],
     signed_journal: &std::path::Path,
 ) {
+    tracked_swaps(api, archive, cases, rows, signed_journal).await;
     for (case, row) in cases.iter().zip(rows) {
         let obs = Arc::new(observation(archive, case, &row["success"]));
         let body = json!({"transactionHash":obs.receipt["transactionHash"],

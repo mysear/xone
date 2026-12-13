@@ -15,7 +15,7 @@ mod lfj_external;
 mod signed_build;
 pub(crate) use base::BaseRecord;
 pub use lfj::LfjReplayJournal;
-pub(crate) use signed_build::SignedBuild;
+pub(crate) use signed_build::{SignedBuild, SignedBuildSummary};
 
 const MAX_RECORDS: usize = 4096;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -549,6 +549,110 @@ mod tests {
         absent["bindingHash"] = json!(id);
         absent["balancesVerified"] = json!(false);
         (binding, absent)
+    }
+
+    fn base_split_observation() -> (Value, Value) {
+        let selector = alloy_primitives::keccak256(
+            b"execute(bool,bool,bool,address,address,uint256,uint256,uint256,uint256)",
+        );
+        let mut data = format!("0x{}", hex::encode(&selector[..4]));
+        for word in [0u64, 1, 0, 101, 102, 50, 60, 130, 1_800_000_000] {
+            data.push_str(&format!("{word:064x}"));
+        }
+        let payer = format!("0x{:040x}", 101);
+        let target = format!("0x{:040x}", 103);
+        let mut binding = json!({
+            "transaction":{"chain_key":"evm:8453","from":payer,"to":target,"value":"0","data":data},
+            "executor":{"target":target,"code_sha256":"a".repeat(64)},
+            "allowance":{"owner":payer,"spender":target,"amount":"110",
+                "token":"0x4200000000000000000000000000000000000006"},
+            "pool_state_hashes":{"0xb2cc224c1c9fee385f8ad6a55b4d94e92359dc59":"b".repeat(64),
+                "0xd0b53d9277642d899df5c87a3966a349a798f224":"c".repeat(64)},
+            "min_output":"130","max_input":"110","exact_out":false,
+            "plan_hash":"d".repeat(64),"binding_hash":""
+        });
+        binding["binding_hash"] = hash(&("base-v3-split/1", &binding)).unwrap().into();
+        let (_, mut absent) = base_observation("base");
+        absent["bindingHash"] = binding["binding_hash"].clone();
+        (binding, absent)
+    }
+
+    #[test]
+    fn signed_build_pages_seek_by_chain_and_restore_last_observation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("signed-pages");
+        let mut j = Journal::open(&path, 1).unwrap();
+        let (base, absent) = base_split_observation();
+        let (lfj, mut pending) = lfj_observation(&absent);
+        let base_genesis = absent["genesisHash"].as_str().unwrap();
+        let lfj_genesis = pending["genesisHash"].as_str().unwrap().to_owned();
+        let first = format!("0x{}", "11".repeat(32));
+        let last = absent["transactionHash"].as_str().unwrap();
+        let quote = "a".repeat(64);
+        for (chain, genesis, binding) in [
+            ("evm:8453", base_genesis, &base),
+            ("evm:43114", lfj_genesis.as_str(), &lfj),
+        ] {
+            for tx in [last, &first] {
+                j.register_signed_build(chain, genesis, tx, &quote, binding)
+                    .unwrap();
+            }
+        }
+        let mut included = absent.clone();
+        included["status"] = json!("REVERTED");
+        included["blockNumber"] = json!("0x1");
+        included["transactionIndex"] = json!("0x0");
+        included["blockHash"] = json!(format!("0x{}", "22".repeat(32)));
+        included["settlement"] = json!({"status":"REVERTED"});
+        j.base_record(&base, &included, false, 0).unwrap();
+        j.base_record(&base, &absent, false, 1).unwrap();
+        pending["status"] = json!("PENDING");
+        pending["pending"] =
+            json!({"nonce":"9","gasLimit":"600000","maxFeePerGas":"7","maxPriorityFeePerGas":"1"});
+        j.lfj_external_record(&lfj, &pending, false, 0).unwrap();
+        drop(j);
+        let j = Journal::open(&path, 1).unwrap();
+        for (chain, genesis, binding, status, rev, reorg) in [
+            ("evm:8453", base_genesis, &base, "NOT_OBSERVED", 2, 1),
+            ("evm:43114", lfj_genesis.as_str(), &lfj, "PENDING", 1, 0),
+        ] {
+            let (rows, next) = j.signed_build_page(chain, genesis, None, 1).unwrap();
+            assert_eq!(next.as_ref(), Some(&first));
+            assert_eq!(
+                json!(rows),
+                json!([{
+                    "transactionHash":first, "quoteId":quote, "bindingHash":binding["binding_hash"],
+                    "status":"REGISTERED", "revision":0, "reorganizations":0
+                }])
+            );
+            let (rows, next) = j
+                .signed_build_page(chain, genesis, next.as_deref(), 1)
+                .unwrap();
+            assert!(next.is_none());
+            assert_eq!(
+                json!(rows),
+                json!([{
+                    "transactionHash":last, "quoteId":quote, "bindingHash":binding["binding_hash"],
+                    "status":status, "revision":rev, "reorganizations":reorg
+                }])
+            );
+            let (rows, next) = j.signed_build_page(chain, genesis, Some(last), 16).unwrap();
+            assert!(rows.is_empty() && next.is_none());
+            for (cursor, limit) in [(None, 17), (None, 0), (Some("bad"), 1), (Some(genesis), 1)] {
+                assert_eq!(
+                    j.signed_build_page(chain, genesis, cursor, limit)
+                        .unwrap_err()
+                        .0,
+                    "INVALID_RECEIPT_REQUEST"
+                );
+            }
+        }
+        assert_eq!(
+            j.signed_build_page("evm:8453", &lfj_genesis, Some(&first), 1)
+                .unwrap_err()
+                .0,
+            "EVM_RPC_WRONG_GENESIS"
+        );
     }
 
     #[test]

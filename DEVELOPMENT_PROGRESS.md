@@ -2152,6 +2152,12 @@ Base 双池与 Avalanche 单池、双跳核签请求支持 `persistBinding`。�
 
 [Base](integration/artifacts/local/execution-round27.51s2Si/base235.log) 2 笔、[Avalanche 单池](integration/artifacts/local/execution-round27.51s2Si/single235.log) 6 笔和[双跳](integration/artifacts/local/execution-round27.51s2Si/fresh235.log) 5 笔均从空缓存恢复待打包和已收录状态。另检查错误摘要、核签失败不写入、重复登记幂等、登记与观测顺序、损坏日志拒绝和签名原文保护。[旧模板](integration/artifacts/local/execution-round27.51s2Si/old235.log)兼容通过。[统一回归](integration/artifacts/local/execution-round27.51s2Si/regress235.log)通过 332 项，失败 0 项，默认忽略 36 项，相关专项单独运行。使用受控节点与临时签名，未对外广播，现场验收后补。
 
+### 真实兑换第二十八轮（2026-12-13）
+
+管理员可用 [POST /v1/transactions/evm/tracked](dex-router/crates/quote-api/src/evm_receipt/tracked.rs) 按链分页找回通过 `persistBinding` 登记的交易，无需预先保存交易哈希。默认只读本地摘要，未观测显示 `REGISTERED`。显式启用 `refresh` 后逐笔核对节点并保存，保留已有见证和证明要求。旧观测与本次结果分开返回。每笔刷新单独计入配额，局部失败单列错误，批次中断后按最后已尝试的交易哈希续查。
+
+[Base](integration/artifacts/local/execution-round28.F15ODk/finalbase236.log) 两笔验证重启找回、待打包、见证冲突和成交。[Avalanche 单池](integration/artifacts/local/execution-round28.F15ODk/finalsingle236.log) 6 笔及[双跳](integration/artifacts/local/execution-round28.F15ODk/finalfresh236.log) 5 笔全部分页找回，每组前两笔验证失败隔离、限流续查和状态更新。[旧模板](integration/artifacts/local/execution-round28.F15ODk/old236.log)兼容通过。[最终统一回归](integration/artifacts/local/execution-round28.F15ODk/finalreg236.log)通过 335 项，失败 0 项，默认忽略 36 项，相关专项另跑。首笔前及中途超时由判定函数单测覆盖。仅使用本地受控节点，未广播交易，现场验收后补。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

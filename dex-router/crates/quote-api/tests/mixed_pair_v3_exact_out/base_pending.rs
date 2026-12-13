@@ -108,7 +108,54 @@ fn request(mock: &Mock<'_>) -> Value {
         "binding":mock.build["binding"],"checkPending":true})
 }
 
+async fn tracked_swap(api: &Api, mock: &Mock<'_>, journal: &Path) {
+    use crate::signed_binding::tracked;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tracked");
+    fs::copy(journal, &path).unwrap();
+    let pending = mock.start(Pending, Head::Behind, true, None).await;
+    let success = mock.start(Success, Head::Behind, true, None).await;
+    let fresh = tracked::reopen(api, &path, mock.genesis, &pending.url, &success.url);
+    let hash = format!("{:#x}", keccak256(mock.wire));
+    tracked::registered(&fresh, super::BASE_TENANT, &[(hash, mock.build)]).await;
+    assert!(pending.calls.lock().unwrap().is_empty());
+    let page = tracked::page(&fresh, json!({"refresh":true})).await;
+    assert_eq!(page["items"][0]["status"], "REGISTERED");
+    assert_eq!(page["items"][0]["refresh"]["status"], "PENDING");
+    assert!(success.calls.lock().unwrap().is_empty());
+    drop(fresh);
+    // Require a witness on this record and then restart. Tracked refresh
+    // must retain the check even though the request supplies no flags.
+    let mut body = request(mock);
+    body["persist"] = json!(true);
+    body["checkWitness"] = json!(true);
+    let (status, _) = query(api, mock, [Pending; 2], &body, Some(&path)).await;
+    assert_eq!(status, 200);
+    let fresh = tracked::reopen(api, &path, mock.genesis, &success.url, &pending.url);
+    let before = crate::signed_binding::saved(&fresh);
+    let page = tracked::page(&fresh, json!({"refresh":true})).await;
+    assert_eq!(
+        page["items"][0]["refresh"]["error"],
+        "EVM_NODE_RECEIPT_WITNESS_MISMATCH"
+    );
+    assert!(crate::signed_binding::saved(&fresh) == before);
+    drop(fresh);
+    let witness = mock.start(Success, Head::Behind, true, None).await;
+    let fresh = tracked::reopen(api, &path, mock.genesis, &success.url, &witness.url);
+    let page = tracked::page(&fresh, json!({"refresh":true})).await;
+    let item = &page["items"][0];
+    assert_eq!(item["status"], "PENDING");
+    assert_eq!(item["refresh"]["status"], "SUCCESS");
+    assert_eq!(item["refresh"]["revision"], 3);
+    assert!(!witness.calls.lock().unwrap().is_empty());
+    println!(
+        "Base tracked {}: registered, pending, witness conflict and inclusion checked",
+        mock.q["kind"]
+    );
+}
+
 pub(super) async fn handoff(api: &Api, mock: &Mock<'_>, path: &Path) {
+    tracked_swap(api, mock, path).await;
     let body = json!({"transactionHash":format!("{:#x}",keccak256(mock.wire)),
         "bindingHash":mock.build["bindingHash"],"persist":true,"checkPending":true,"checkWitness":true});
     let before = fs::read(path).unwrap();

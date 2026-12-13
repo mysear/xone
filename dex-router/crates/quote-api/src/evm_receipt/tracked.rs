@@ -1,0 +1,202 @@
+//! Recover signed builds without relying on a caller's local transaction list.
+//! The page is a journal snapshot. Only refresh results reflect new RPC reads.
+use super::{base_split, err, json, lfj, Api, Instant, Value};
+use crate::{
+    execution_receipts::SignedBuildSummary, failure, read_execution_request, Bucket, HttpError,
+};
+use axum::{
+    extract::{Request, State},
+    http::{HeaderMap, StatusCode},
+    Json,
+};
+use serde::Deserialize;
+use std::time::Duration;
+
+const INVALID: &str = "INVALID_RECEIPT_REQUEST";
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PageRequest {
+    chain_key: String,
+    #[serde(default, deserialize_with = "base_split::binding_digest")]
+    after: Option<String>,
+    #[serde(default = "default_limit")]
+    limit: usize,
+    #[serde(default)]
+    refresh: bool,
+}
+
+fn default_limit() -> usize {
+    4
+}
+
+// Keep batch failures local to each row, without emitting RPC bodies or
+// internal error strings alongside another transaction's successful result.
+fn refresh_error(code: &str) -> Value {
+    let safe = match code {
+        "EVM_NODE_RECEIPT_MISMATCH"
+        | "EVM_NODE_RECEIPT_WITNESS_MISMATCH"
+        | "EVM_NODE_RECEIPT_BODY_LIMIT"
+        | "EVM_RPC_WRONG_GENESIS"
+        | "RECEIPT_JOURNAL_CONFLICT"
+        | "RECEIPT_JOURNAL_UNAVAILABLE"
+        | "RECEIPT_JOURNAL_LIMIT"
+        | "TRANSACTION_RPC_UNAVAILABLE"
+        | "TRANSACTION_RPC_INVALID"
+        | "TRANSACTION_RPC_LIMIT"
+        | "EXECUTION_ADAPTER_UNSUPPORTED"
+        | "PREPARATION_RPC_NOT_CONFIGURED"
+        | "BASE_RECEIPT_WITNESS_CONFIG"
+        | "LFJ_RECEIPT_WITNESS_CONFIG"
+        | "SIMULATION_TIMEOUT" => code,
+        _ => "EVM_RECEIPT_REFRESH_FAILED",
+    };
+    json!({"error":safe})
+}
+
+async fn refresh(api: &Api, chain: &str, row: &SignedBuildSummary, deadline: Instant) -> Value {
+    let observe = async {
+        match chain {
+            "evm:8453" => base_split::refresh(api, row, deadline).await,
+            "evm:43114" => lfj::refresh(api, row, deadline).await,
+            _ => Err(err(INVALID)),
+        }
+    };
+    match tokio::time::timeout_at(deadline.into(), observe).await {
+        Err(_) => refresh_error("SIMULATION_TIMEOUT"),
+        Ok(Err(e)) => refresh_error(&e.0),
+        Ok(Ok(result)) => json!({
+            "status":result["status"],
+            "revision":result["journal"]["revision"],
+            "reorganizations":result["journal"]["reorganizations"]
+        }),
+    }
+}
+
+// Fast reads release their unused time to the rest of the page.
+fn refresh_share(remaining: Duration, unattempted: usize) -> Result<Duration, &'static str> {
+    let share = remaining / unattempted as u32;
+    if share.is_zero() {
+        Err("SIMULATION_TIMEOUT")
+    } else {
+        Ok(share)
+    }
+}
+
+fn page_result(
+    chain: &str,
+    items: Vec<Value>,
+    next: Option<String>,
+    stopped: Option<&str>,
+) -> Result<Json<Value>, HttpError> {
+    // Never advance past an unattempted row, even on the last journal page.
+    let cursor = if stopped.is_some() {
+        Some(
+            items
+                .last()
+                .and_then(|row| row["transactionHash"].as_str())
+                .ok_or_else(|| failure(err("BUDGET_EXHAUSTED")))?,
+        )
+    } else {
+        next.as_deref()
+    };
+    Ok(Json(json!({
+        "chainKey":chain, "items":items, "nextAfter":cursor, "stopped":stopped
+    })))
+}
+
+pub(crate) async fn page(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    request: Request,
+) -> std::result::Result<Json<Value>, HttpError> {
+    let deadline =
+        Instant::now() + Duration::from_millis(api.config.config.simulation.timeout_ms.min(60_000));
+    api.admit_admin(&headers, Bucket::Simulation)?;
+    let req: PageRequest = read_execution_request(&api, request, deadline, INVALID).await?;
+    if !matches!(req.chain_key.as_str(), "evm:8453" | "evm:43114") {
+        return Err(failure(err(INVALID)));
+    }
+    let chain = api
+        .config
+        .config
+        .chains
+        .iter()
+        .find(|c| c.key == req.chain_key)
+        .ok_or_else(|| failure(err("CHAIN_NOT_FOUND")))?;
+    let journal = api
+        .receipts
+        .as_ref()
+        .ok_or_else(|| failure(err("RECEIPT_JOURNAL_UNAVAILABLE")))?;
+    // Never hold the journal mutex across an RPC or a quota check.
+    let (rows, next) = journal
+        .lock()
+        .map_err(|_| failure(err("RECEIPT_LOCK")))?
+        .signed_build_page(
+            &req.chain_key,
+            &chain.genesis_hash,
+            req.after.as_deref(),
+            req.limit,
+        )
+        .map_err(failure)?;
+    let _permit = if req.refresh && !rows.is_empty() {
+        Some(
+            api.permits
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| failure(err("RATE_LIMITED")))?,
+        )
+    } else {
+        None
+    };
+    let mut items = Vec::with_capacity(rows.len());
+    for (i, row) in rows.iter().enumerate() {
+        let mut item = json!(row);
+        item["refresh"] = Value::Null;
+        if req.refresh {
+            let now = Instant::now();
+            let share = match refresh_share(deadline.saturating_duration_since(now), rows.len() - i)
+            {
+                Ok(share) => share,
+                Err(reason) => return page_result(&req.chain_key, items, next, Some(reason)),
+            };
+            // The initial admission covers the first refresh.
+            if i > 0 {
+                if let Err(e) = api.admit_admin(&headers, Bucket::Simulation) {
+                    if e.status != StatusCode::TOO_MANY_REQUESTS {
+                        return Err(e);
+                    }
+                    return page_result(&req.chain_key, items, next, Some("RATE_LIMITED"));
+                }
+            }
+            item["refresh"] = refresh(&api, &req.chain_key, row, now + share).await;
+        }
+        items.push(item);
+    }
+    page_result(&req.chain_key, items, next, None)
+}
+
+#[test]
+fn timeout_before_first_refresh_is_not_an_empty_last_page() {
+    let stop = refresh_share(Duration::ZERO, 4).unwrap_err();
+    let error = page_result("evm:8453", vec![], None, Some(stop)).unwrap_err();
+    assert_eq!(error.status, StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(error.body["error"], "BUDGET_EXHAUSTED");
+}
+
+#[test]
+fn timeout_mid_page_resumes_after_last_attempt_even_on_final_page() {
+    assert_eq!(
+        refresh_share(Duration::from_millis(30), 3),
+        Ok(Duration::from_millis(10))
+    );
+    let stop = refresh_share(Duration::ZERO, 2).unwrap_err();
+    let attempted = json!({"transactionHash":"first", "refresh":{"error":"SIMULATION_TIMEOUT"}});
+    for next in [None, Some("third".to_owned())] {
+        let Json(result) =
+            page_result("evm:43114", vec![attempted.clone()], next, Some(stop)).unwrap();
+        assert_eq!(result["items"], json!([attempted]));
+        assert_eq!(result["stopped"], "SIMULATION_TIMEOUT");
+        assert_eq!(result["nextAfter"], "first");
+    }
+}

@@ -720,6 +720,10 @@ impl Api {
                 post(evm_receipt::base_split::receipt),
             )
             .route(
+                "/v1/transactions/evm/tracked",
+                post(evm_receipt::tracked::page),
+            )
+            .route(
                 "/v1/quotes/{id}/preparations/{hash}/simulate-evm",
                 post(evm_preparation::simulate),
             )

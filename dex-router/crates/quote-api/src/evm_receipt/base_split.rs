@@ -137,6 +137,21 @@ pub(super) fn digest(s: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+pub(super) async fn refresh(
+    api: &Api,
+    row: &crate::execution_receipts::SignedBuildSummary,
+    deadline: Instant,
+) -> Result<Value> {
+    let request = ReceiptRequest {
+        transaction_hash: row.transaction_hash.clone(),
+        binding_hash: Some(row.binding_hash.clone()),
+        persist: true,
+        check_pending: true,
+        ..Default::default()
+    };
+    observe(api, request, deadline).await
+}
+
 async fn observe(api: &Api, request: ReceiptRequest, deadline: Instant) -> Result<Value> {
     let ReceiptRequest {
         transaction_hash,

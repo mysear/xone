@@ -274,6 +274,8 @@ LFJ 单池和双跳签名专项还会用临时交易验证 `POST /v1/transaction
 
 验签登记专项由 Avalanche 单池、双跳和下文 Base 双池的签名用例共同执行。测试在核签请求中开启 `persistBinding`，检查失败时日志不变、重试不重复追加、日志不含签名原文。在首次查询回执前关闭构建服务，再用空报价缓存和原日志启动查询服务。只提交交易哈希和绑定摘要，验证错误摘要被拒绝，并从待打包跟踪到已收录。检查 `SIGNED_BUILD` 对应原报价 ID，且没有将登记视为广播或最终性证据。
 
+同一批用例也检查 `POST /v1/transactions/evm/tracked`。重启后从链标识找回已登记交易，确认默认列表不读取节点。Avalanche 单池和双跳分别按每页两笔遍历全部登记，再用前两笔检查单项失败隔离与限流续查。Base 两种订单分别检查待打包、双节点不一致时保留原记录及后续成交。用 `cargo test --offline --locked -p xone-quote-api --lib evm_receipt::tracked` 单独检查首笔前与处理中途的超时判定。
+
 ### Base 双池整单执行回放
 
 沿用上节环境变量 `XONE_BASE_PRESTATE`、`XONE_GRID_REPORTS` 和 `RUST_MIN_STACK`。从仓库根目录运行。此步骤编译专用执行合约，并在同一虚拟机中恢复 Base 高度 63,180,533 的两个池，使用 Rust 绑定的原始交易数据执行两腿。
