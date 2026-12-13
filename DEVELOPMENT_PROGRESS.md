@@ -2791,6 +2791,12 @@ Solana 钱包在确认提交前按 Router 保存最近一笔交易的签名和�
 
 审查和独立验收发现的单源首次回执冲突已修复。前端 227 项无跳过，5 份受控样本的 135 个独立向量通过。[通用浏览器](integration/artifacts/local/execution-round122.WUdDJf/h122general/result.json)、[原生收支](integration/artifacts/local/execution-round122.WUdDJf/h122native/result.json)和[失败费用](integration/artifacts/local/execution-round122.WUdDJf/h122failed/result.json)共 184 项通过，另验钱包、历史恢复和 EVM 准备页面。浏览器回放分别限时关闭 Chromium、HTTP 和 Router，清理失败计入报告。三组真实回放均正常退出，另通过 11 项清理专项验证。第 118 轮后台扩展回归 8 组共 42 项通过，该结果属于当时的构建。未向公网提交，现场验收仍待补齐。
 
+### 真实兑换第一百二十三轮（2026-12-14）
+
+Base 与 Optimism 的 [DirectV2 外部交易核账](frontend/README.md#外部交易核账)按收录块哈希读取第 0 笔 L1 属性交易，核对成功回执、来源和重编码交易哈希，再逐项核对价格、费率与实际扣款。成功和回滚均执行，双节点分别核对。两个节点同步改写回执费用与余额，但与首笔属性交易冲突时拒绝。BSC 不读取该交易。
+
+[归档复算](integration/tools/acceptance/direct_v2_op_attributes.mjs)覆盖 Base 65,027,083 与 Optimism 160,298,309 两块，共 93 笔 Type 2 交易、186 份观察，含 21 笔回滚。独立验收另核对 2,112 个拒绝场景。Rust 6 项、前端 228 项通过，原版 op-geth 320 组对照通过。三链双方向和双金额模式的 [12 组钱包回放](integration/artifacts/local/execution-round123.GVZhO4/handoff/direct-v2-handoff.json)分别验证成功与回滚。历史交易仅用于核对身份与费用，受控钱包未向公网广播。尚未独立证明 L1 共识、L2 交易根或真实 DirectV2 成交。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

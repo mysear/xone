@@ -1793,7 +1793,7 @@ function rlpInteger(value) {
   const hex=BigInt(value).toString(16);
   return hex==='0'?'':hex.padStart(hex.length+(hex.length%2),'0');
 }
-function rlp(hex,base=128) {
+export function rlp(hex,base=128) {
   const length=hex.length/2;
   if (base===128 && length===1 && parseInt(hex,16)<128) return hex;
   if (length<56) return (base+length).toString(16)+hex;

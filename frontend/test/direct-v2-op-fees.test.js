@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {fastLzLen,fjordDataFee,directOpCharges} from '../src/direct-v2-op-fees.js';
+import {fastLzLen,fjordDataFee,directOpCharges,verifyDirectOpAttributes} from '../src/direct-v2-op-fees.js';
+import {opDeposit} from './direct-v2-deposit.js';
 
 const hex=n=>'0x'+n.toString(16);
 // Synthetic literal sequence for the byte-cost kernel, without wallet data.
@@ -8,6 +9,13 @@ const literals=Uint8Array.from({length:192},(_,i)=>i+2);
 const wire='0x'+Buffer.from(literals).toString('hex');
 const rates={l1GasPrice:hex(1000000000),l1BlobBaseFee:'0x1',l1BaseFeeScalar:hex(1000000),
   l1BlobBaseFeeScalar:hex(1000000)};
+const location={blockHash:'0x'+'ab'.repeat(32),blockNumber:'0x32',transactionIndex:'0x1',transactionHash:'0x'+'cd'.repeat(32)};
+function inclusion(time,fields){
+  const block={hash:location.blockHash,number:location.blockNumber,timestamp:hex(time)};
+  const deposit=opDeposit(block,fields);
+  block.transactions=[deposit.hash,location.transactionHash];
+  return [block,deposit];
+}
 
 test('FastLZ reference runs and literal boundaries',()=>{
   // op-core/fees/fastlz_test.go, TestFlzCompressLen
@@ -29,7 +37,12 @@ test('Fjord uses the signed length without oracle padding and rounds gas separat
 test('DirectV2 Jovian and OP Karst require complete independently priced receipt fields',()=>{
   const r={...rates,l1Fee:hex(1968662400123n),l1GasUsed:hex(1968),gasUsed:hex(100000),
     operatorFeeScalar:'0x3',operatorFeeConstant:hex(307),operatorFee:hex(30000307)};
-  const charges=(time,receipt=r,id='0xa')=>directOpCharges(id,hex(time),wire,receipt);
+  const charges=(time,receipt=r,id='0xa')=>{
+    const [block,deposit]=inclusion(time,r);
+    const {attributesTransactionHash,...cost}=directOpCharges(id,hex(time),wire,{...location,...receipt},undefined,block,deposit);
+    assert.equal(attributesTransactionHash,deposit.hash);
+    return cost;
+  };
   const expected={l1:1968662400123n,operator:30000307n};
   for(const id of ['0xa','0x2105']){
     assert.throws(()=>charges(1764691201,r,id));
@@ -51,7 +64,7 @@ test('DirectV2 Jovian and OP Karst require complete independently priced receipt
 
 test('DirectV2 omitted zero operator parameters require a pinned zero oracle observation',()=>{
   const r={...rates,l1Fee:hex(1968662400123n),l1GasUsed:hex(1968),gasUsed:hex(100000)};
-  const charges=(receipt,oracle)=>directOpCharges('0x2105',hex(1770000000),wire,receipt,oracle);
+  const charges=(receipt,oracle)=>directOpCharges('0x2105',hex(1770000000),wire,{...location,...receipt},oracle,...inclusion(1770000000,r));
   for(const receipt of [r,{...r,operatorFee:'0x0'}]){
     assert.equal(charges(receipt,0n).operator,0n);
     for(const invalid of [undefined,null,0,'0x0',1n]) assert.throws(()=>charges(receipt,invalid));
@@ -59,4 +72,34 @@ test('DirectV2 omitted zero operator parameters require a pinned zero oracle obs
   for(const field of [{operatorFee:'0x1'},{operatorFeeScalar:'0x0'},{operatorFeeConstant:'0x0'}]){
     assert.throws(()=>charges({...r,...field},0n));
   }
+});
+
+test('DirectV2 checks the first deposit identity, source, wire and inclusion independently of fee totals',()=>{
+  const receipt={...location,...rates,operatorFeeScalar:'0x1',operatorFeeConstant:'0x2',daFootprintGasScalar:hex(400)};
+  const [block,deposit]=inclusion(1770000000,receipt);
+  const check=(tx=deposit,b=block,r=receipt)=>verifyDirectOpAttributes('0x2105',b,tx,r);
+  assert.equal(check(),'op-jovian');
+  assert.equal(check({...deposit,mint:null,isSystemTx:false}),'op-jovian');
+  assert.throws(()=>check(null));
+  for(const change of [
+    {hash:location.transactionHash},{sourceHash:location.blockHash},{blockHash:location.transactionHash},
+    {blockNumber:'0x31'},{transactionIndex:'0x1'},{blockTimestamp:hex(1770000001)},
+    {type:'0x2'},{to:deposit.from},{from:deposit.to},{gas:'0xf4241'},{value:'0x1'},{mint:'0x1'},
+    {isSystemTx:true},{isSystemTx:null},{input:deposit.input.slice(0,-2)},
+    {input:'0x098999be'+deposit.input.slice(10)},{input:deposit.input.slice(0,-2)+'ff'}
+  ]) assert.throws(()=>check({...deposit,...change}));
+  // A fake hash copied to both RPC objects cannot replace the original wire.
+  assert.throws(()=>check({...deposit,hash:block.hash},{...block,transactions:[block.hash,location.transactionHash]}));
+  const badSource=opDeposit(block,receipt,block.hash);
+  assert.notEqual(badSource.hash,deposit.hash);
+  assert.throws(()=>check(badSource,{...block,transactions:[badSource.hash,location.transactionHash]}));
+  assert.throws(()=>check(deposit,{...block,timestamp:hex(1769999987)}));
+  for(const key of [...Object.keys(rates),'operatorFeeScalar','operatorFeeConstant','daFootprintGasScalar']){
+    assert.throws(()=>check(deposit,block,{...receipt,[key]:hex(BigInt(receipt[key])+1n)}));
+  }
+  for(const change of [{transactionIndex:'0x0'},{transactionIndex:'0x2'},{blockHash:deposit.hash},
+    {blockNumber:'0x33'},{transactionHash:block.hash}]){
+    assert.throws(()=>check(deposit,block,{...receipt,...change}));
+  }
+  assert.throws(()=>check(deposit,block,{...location,...rates}));
 });

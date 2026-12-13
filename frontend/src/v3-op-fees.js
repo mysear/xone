@@ -37,16 +37,22 @@ export {quantity as opQuantity};
 // fork, and a digest of these bytes does not prove consensus or finality.
 function attributes({executionEnvironment:env,transactionContext:ctx,rollupAttributesCalldata:raw}){
   const fork=v3OpFork(ctx.chain_id,env.timestamp);
-  verify(fork && fork===env.fork && typeof raw==='string' && raw.length<=522 && /^0x[0-9a-f]+$/.test(raw));
+  verify(fork && fork===env.fork);
+  return decodeOpAttributes(raw,fork,env.timestamp);
+}
+
+// The caller selects the chain's pinned fork from the inclusion timestamp.
+export function decodeOpAttributes(raw,fork,timestamp){
+  verify(typeof raw==='string' && raw.length<=522 && /^0x[0-9a-f]+$/.test(raw));
   const read=(start,end)=>BigInt('0x'+raw.slice(2+start*2,2+end*2));
   if(fork==='op-regolith' || fork==='op-canyon'){
     verify(raw.length===522 && raw.startsWith('0x015d8eb9') && read(4,36)<1n<<64n &&
-      read(36,68)<=BigInt(env.timestamp) && read(132,164)<1n<<64n);
+      read(36,68)<=BigInt(timestamp) && read(132,164)<1n<<64n);
     return {fork,l1GasPrice:read(68,100),overhead:read(196,228),scalar:read(228,260)};
   }
   const modern=fork==='op-jovian' || fork==='op-karst';
   const [selector,length]=modern?['0x3db6be2b',178]:fork==='op-isthmus'?['0x098999be',176]:['0x440a5e20',164];
-  verify(raw.length===2+2*length && raw.startsWith(selector) && read(20,28)<=BigInt(env.timestamp) &&
+  verify(raw.length===2+2*length && raw.startsWith(selector) && read(20,28)<=BigInt(timestamp) &&
     (read(68,100)!==0n || read(4,12)!==0n));
   return {fork,l1GasPrice:read(36,68),l1BlobBaseFee:read(68,100),l1BaseFeeScalar:read(4,8),
     l1BlobBaseFeeScalar:read(8,12),

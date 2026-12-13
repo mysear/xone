@@ -1108,7 +1108,15 @@ function reviewDirectV2Providers(providers,archive,hash,current,previous){
       transactionContext:{...p.feeContext,gas_price:p.feeContext.max_fee_per_gas}};
     const proof={genesis_hash:meta.genesisHash,base_fee_per_gas:p.fundingObservation.base_fee_per_gas};
     const {reviewDirectV2Block,directReceiptFields}=await import('./direct-v2-receipt.js?v=direct-v2-witness');
-    const inspect=(provider,observe)=>inspectEvmReceipt(provider,template,q,hash,check,observe,proof,async ({tx,receipt,mined,rows,before,after})=>{
+    const inspect=(provider,observe)=>inspectEvmReceipt(provider,template,q,hash,check,observe,proof,async ({tx,receipt,mined,rows,index,before,after})=>{
+      let deposit;
+      if(p.opFees){
+        // The L1 information transaction precedes all user transactions.
+        // Pin the lookup to this inclusion hash, even for a reverted swap.
+        verify(index>0);
+        deposit=await request(provider,'eth_getTransactionByBlockHashAndIndex',[mined.hash,'0x0']);
+        check();
+      }
       if(p.opFees && !Object.hasOwn(receipt,'operatorFeeScalar') && !Object.hasOwn(receipt,'operatorFeeConstant')){
         // v3BlockBalances already checked the oracle runtime against the
         // archived pin. Only send the actual gas count, never signed bytes.
@@ -1117,7 +1125,7 @@ function reviewDirectV2Providers(providers,archive,hash,current,previous){
         after.operatorOracleFee=tokenQuantity(await pinned('eth_call',{from:p.caller,to:directOracle,data}));
         check();
       }
-      return reviewDirectV2Block(p,q,hash,tx,receipt,mined,rows,before,after);
+      return reviewDirectV2Block(p,q,hash,tx,receipt,mined,rows,before,after,deposit);
     });
     if(providers.length===1) return (await inspect(providers[0])).result;
     return inspectEvmWitness(providers,template,q,hash,prior,check,inspect,directReceiptFields);

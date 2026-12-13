@@ -216,13 +216,14 @@ async function exercise(browser,name){
     await review();
     assert.equal(downloads,0);
     const [file]=await Promise.all([page.waitForEvent('download'),sign('valid')]);
-    let buffer,digest,signed,charges;
+    let buffer,digest,signed,charges,repriced;
     try{
       const raw=await readFile(await file.path(),'utf8');
       const hash=ethers.utils.keccak256(raw);
       mock.hash=hash;
       const decoded=ethers.utils.parseTransaction(raw);
       charges=ready.opFees?receiptFees(raw):null;
+      if(charges)repriced=receiptFees(raw,200000);
       signed={...ready.transaction,hash,v:quantity(decoded.v),r:decoded.r,s:decoded.s,input:decoded.data};
       assert(decoded.from.toLowerCase()===fields.caller && decoded.hash===hash);
       assert(decoded.data===ready.transaction.data && decoded.to.toLowerCase()===ready.transaction.to);
@@ -304,9 +305,14 @@ async function exercise(browser,name){
         '实收 '+received+'（','未使用额度 '+unused+' ·','网络费合计 '+peer.total+' wei',
         'L1 数据费 '+l1FeeWei+' wei','运营费 '+operatorFeeWei+' wei']) assert(summary.includes(expected));
       if(!ready.opFees && !revert) assert(summary.includes('BSC Pancake 手续费留在池内'));
+      if(ready.opFees){
+        assert(summary.includes('L1 属性交易 '+peer.deposit.hash));
+        assert(summary.includes('来源哈希 '+peer.deposit.sourceHash));
+      }else assert(!summary.includes('L1 属性交易'));
       for(const view of [mock.mined,peer]){
         assert(view.methods.includes('eth_getBlockReceipts'));
         assert(view.methods.filter(m=>m==='eth_getTransactionReceipt').length>=2);
+        assert.equal(view.methods.includes('eth_getTransactionByBlockHashAndIndex'),Boolean(ready.opFees));
       }
       return {status,spent,received,unused,feeWei:String(peer.total),l1FeeWei,operatorFeeWei};
     }
@@ -321,10 +327,10 @@ async function exercise(browser,name){
     peer=make(true);
     const reverted=await settlement(true);
     if(charges){
-      mock.mode='agreed forged L1 charge';
+      mock.mode='agreed forged L1 price, fee and payer balance';
       for(const view of [mock.mined,peer]){
-        view.receipt.l1Fee=quantity(BigInt(charges.l1Fee)-1n);
-        view.after.balance++;
+        Object.assign(view.receipt,repriced);
+        view.after.balance+=BigInt(charges.l1Fee)-BigInt(repriced.l1Fee);
       }
       await page.click('#directV2ReceiptCheck');
       await receipt.filter({hasText:'双节点核账未通过'}).waitFor();

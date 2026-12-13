@@ -13,6 +13,7 @@ const quantity=n=>'0x'+BigInt(n).toString(16);
 const word=n=>'0x'+BigInt(n).toString(16).padStart(64,'0');
 const data=values=>'0x'+values.map(x=>word(x).slice(2)).join('');
 const other='0x0000000000000000000000000000000000000041';
+const depositMethod='eth_getTransactionByBlockHashAndIndex';
 
 // Derive a signed RPC transaction locally. No raw wire goes into the archive.
 async function transaction(ethers,p){
@@ -23,7 +24,8 @@ async function transaction(ethers,p){
     maxFeePerGas:u.maxFeePerGas,maxPriorityFeePerGas:u.maxPriorityFeePerGas,to:u.to,value:u.value,
     data:u.data,accessList:u.accessList});
   const {hash,v,r,s}=ethers.utils.parseTransaction(raw);
-  return {signed:{...p.transaction,hash,v:quantity(v),r,s,input:u.data},charges:p.opFees?receiptFees(raw):null};
+  return {signed:{...p.transaction,hash,v:quantity(v),r,s,input:u.data},charges:p.opFees?receiptFees(raw):null,
+    repriced:p.opFees?receiptFees(raw,200000):null};
 }
 
 for(const name of directV2Cases){
@@ -34,7 +36,7 @@ for(const name of directV2Cases){
       return t.skip('Set XONE_DIRECT_V2_TEST_CALLER to the local fixture wallet when exporting');
     const {ethers}=createRequire(import.meta.url)('../../integration/.runtime/stable-reference/node_modules/ethers');
     const chain=options.chains[0],code={...directV2Codes(chain),[p.caller]:'0x'};
-    const {signed,charges}=await transaction(ethers,p);
+    const {signed,charges,repriced}=await transaction(ethers,p);
     const clock=t.mock.method(Date,'now',()=>now);
     const archive=parseQuoteResponse(encodeTransactionTemplate(
       await directV2ReviewPackage(p,q,fields,chain,fees,signed.hash)));
@@ -57,6 +59,7 @@ for(const name of directV2Cases){
     for(const s of [left,right]){
       assert(s.methods.includes('eth_getBlockReceipts'));
       assert(s.methods.filter(m=>m==='eth_getTransactionReceipt').length>=2);
+      assert.equal(s.methods.includes(depositMethod),Boolean(p.opFees));
     }
     const lag=await witness(make({revert:true}),make({lag:true,revert:true}),prior);
     assert.equal(lag.status,'REVERTED');
@@ -70,7 +73,7 @@ for(const name of directV2Cases){
     assert.equal((await read(shifted)).status,'SUCCESS');
     await assert.rejects(witness(make(),shifted));
     const neighbor=make({side:true});
-    neighbor.rows[1].from='0x0000000000000000000000000000000000000042';
+    neighbor.rows.at(-1).from='0x0000000000000000000000000000000000000042';
     assert.equal((await read(neighbor)).status,'SUCCESS');
     await assert.rejects(witness(left,neighbor));
     const conflict=make();
@@ -79,16 +82,68 @@ for(const name of directV2Cases){
       ?{...conflict.block,hash:word(103)}:request(req);
     await assert.rejects(witness(make(),conflict));
     if(p.opFees){
-      // One scalar unit rounds away. Matching net charges still require identical observations.
+      const {hash,sourceHash,from,to,input}=left.deposit;
+      const rlp=ethers.utils.RLP.encode([sourceHash,from,to,'0x','0x','0x0f4240','0x',input]);
+      assert.equal(hash,ethers.utils.keccak256('0x7e'+rlp.slice(2)));
+      assert.equal(covered.attributesTransactionHash,hash);
+      assert.equal(covered.attributesSourceHash,sourceHash);
+      // Rounding away a single unit is still a conflict with the deposit.
       const changed=make();
       changed.receipt.l1BlobBaseFeeScalar=quantity(1000001);
-      assert.equal((await read(changed)).status,'SUCCESS');
+      await assert.rejects(read(changed));
       await assert.rejects(witness(make(),changed));
+      // With a matching deposit this scalar is valid on its own, but not as
+      // the peer of a different block body reporting the same block hash.
+      const consistent=make({depositRates:changed.receipt});
+      consistent.receipt.l1BlobBaseFeeScalar=changed.receipt.l1BlobBaseFeeScalar;
+      assert.equal((await read(consistent)).status,'SUCCESS');
+      await assert.rejects(witness(make(),consistent));
+      for(const mutate of [
+        s=>{s.deposit.hash=word(32);},
+        s=>{s.deposit.transactionIndex='0x1';},
+        s=>{s.deposit.blockHash=s.anchor.hash;},
+        s=>{s.deposit.blockNumber=s.anchor.number;},
+        s=>{s.deposit.input=s.deposit.input.slice(0,-4)+'1234';},
+        s=>{s.rows[0].status='0x0';},
+        s=>{s.rows[0].from=other;},
+        s=>{s.rows[0].to=other;},
+        s=>{s.rows[0].type='0x2';},
+        s=>{s.rows[0].contractAddress=other;}
+      ]){
+        const invalid=make();
+        mutate(invalid);
+        await assert.rejects(read(invalid),String(mutate));
+      }
+      for(const missing of [null,new Error('No deposit RPC')]){
+        const view=make(),rpc=view.provider.request;
+        view.provider.request=async req=>{
+          if(req.method!==depositMethod)return rpc(req);
+          if(missing)throw missing;
+          return null;
+        };
+        await assert.rejects(witness(make(),view));
+      }
+      const fallback=make(),rpc=fallback.provider.request;
+      fallback.provider.request=async req=>{
+        if(req.method==='eth_getBlockReceipts')throw Object.assign(new Error('unsupported'),{code:-32601});
+        return rpc(req);
+      };
+      assert.equal((await read(fallback)).attributesTransactionHash,hash);
       for(const revert of [false,true]){
+        // Recompute the complete fee and payer balance using the same false
+        // receipt prices at both RPCs, leaving the real deposit unchanged.
+        const forged=[make({revert}),make({revert})];
+        assert.notEqual(repriced.l1Fee,charges.l1Fee);
+        for(const view of forged){
+          Object.assign(view.receipt,repriced);
+          view.after.balance+=BigInt(charges.l1Fee)-BigInt(repriced.l1Fee);
+        }
+        await assert.rejects(read(forged[0]));
+        await assert.rejects(witness(...forged));
         // op-geth omits both zero parameters. A zero balance delta alone
         // cannot establish that waiver. Probe gasUsed, not the block or tx gas limit.
-        const omitted=operatorOracle=>{
-          const view=make({revert,side:true,operatorOracle});
+        const omitted=(operatorOracle,depositRates={...charges,operatorFeeConstant:'0x0'})=>{
+          const view=make({revert,side:true,operatorOracle,depositRates});
           for(const k of ['operatorFee','operatorFeeScalar','operatorFeeConstant']) delete view.receipt[k];
           view.after.balance+=BigInt(charges.operatorFee);
           return view;
@@ -105,6 +160,7 @@ for(const name of directV2Cases){
           assert(peer.operatorReads.includes(peer.block.hash));
         }
         await assert.rejects(witness(omitted(word(1)),omitted(word(1))));
+        await assert.rejects(read(omitted(word(0),charges)));
         const contradictory=omitted(word(0));
         contradictory.receipt.operatorFee='0x1';
         await assert.rejects(read(contradictory));
@@ -114,6 +170,7 @@ for(const name of directV2Cases){
           r=>{r.l1GasUsed=quantity(BigInt(r.l1GasUsed)+1n);},
           r=>{r.l1GasPrice=quantity(800000);},
           r=>{r.l1BlobBaseFee='0x2';},
+          r=>{r.daFootprintGasScalar='0x191';},
           r=>{r.operatorFee=quantity(306);},
           r=>{r.l1Fee=quantity(BigInt(r.l1Fee)-1n);}
         ]){
@@ -154,11 +211,16 @@ for(const name of directV2Cases){
         assert.equal(result.poolFee,p.opFees && !revert?String(BigInt(p.requiredInput)*30n/10000n):'0');
         assert.equal(result.feeWei,String(state.total));
         assert.equal(result.remainingAllowance,String(state.after.allowance));
-        assert.equal(state.methods.includes('eth_getBlockReceipts'),side);
+        assert.equal(state.methods.includes('eth_getBlockReceipts'),side || Boolean(p.opFees));
+        assert.equal(state.methods.includes(depositMethod),Boolean(p.opFees));
+        assert.equal(result.transactionIndex,p.opFees?'1':'0');
+        assert.equal(result.transactionCount,state.rows.length);
       }
     }
     for(const pending of ['UNKNOWN','SEEN_PENDING','NONCE_CONSUMED']){
-      const result=await read(make({pending}));
+      const view=make({pending});
+      const result=await read(view);
+      assert(!view.methods.includes(depositMethod));
       assert.equal(result.status,'PENDING');
       assert.equal(result.observation,pending);
       const observed=await witness(make({pending}),make({pending}),position);
@@ -182,8 +244,8 @@ for(const name of directV2Cases){
       s=>{s.after.heldIn++;},
       s=>{s.after.poolOut++;},
       s=>{s.after.balance++;},
-      s=>{s.rows[1].logs[0].data=word(6);},
-      s=>{s.rows[1].from=p.caller;},
+      s=>{s.rows.at(-1).logs[0].data=word(6);},
+      s=>{s.rows.at(-1).from=p.caller;},
       s=>{s.block.parentHash=word(9);},
       s=>{s.receipt.logsBloom='0x'+'00'.repeat(256);},
       ...(p.opFees?[s=>{s.after.fee++;},s=>{delete s.receipt.l1Fee;},

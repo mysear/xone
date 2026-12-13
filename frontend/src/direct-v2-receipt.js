@@ -34,15 +34,17 @@ function checkBloom(row){
 
 export const directReceiptFields=Object.freeze([...opFeeFields,'logsBloom']);
 
-// Prices and scalars come from RPC. Recompute the charges locally before
-// comparing both the payer's native balance delta and the separate reserves.
-function networkFees(p,r,target,execution,before,after,pancake,timestamp,signedHex){
+// Compare the receipt against the inclusion block's L1 information before
+// checking the payer's native balance delta and the separate reserves.
+function networkFees(p,r,target,execution,before,after,pancake,block,signedHex,deposit){
   verify(directReceiptFields.every(k=>Object.hasOwn(r,k)===Object.hasOwn(target,k) && r[k]===target[k]));
   let l1=0n,operator=0n;
   if(pancake){
     verify(p.opFees===null && opFeeFields.every(k=>!Object.hasOwn(r,k)));
   }else{
-    ({l1,operator}=directOpCharges(p.transaction.chainId,timestamp,signedHex,r,after.operatorOracleFee));
+    const charges=directOpCharges(p.transaction.chainId,block.timestamp,signedHex,r,after.operatorOracleFee,block,deposit);
+    verify(charges.attributesTransactionHash===deposit.hash);
+    ({l1,operator}=charges);
     verify(l1<=BigInt(p.opFees.l1_fee_upper_bound) && operator<=BigInt(p.opFees.operator_fee));
   }
   const total=execution+l1+operator;
@@ -118,7 +120,7 @@ function checkBalances(p,b,trade,rows,index,before,after){
 
 // The caller supplies a locally verified preparation, the canonical block
 // as observed by its RPC and two snapshots pinned to the adjacent hashes.
-export async function reviewDirectV2Block(p,q,hash,tx,receipt,block,rows,before,after){
+export async function reviewDirectV2Block(p,q,hash,tx,receipt,block,rows,before,after,deposit){
   const t=p.transaction,b=q.executionBinding,exactOut=q.kind==='EXACT_OUT',pancake=q.chainKey==='evm:56';
   const {sellToken,buyToken,caller,recipient}=b;
   const {tokens,edges}=q.routes[0].path??q.routes[0],edge=edges[0];
@@ -140,6 +142,12 @@ export async function reviewDirectV2Block(p,q,hash,tx,receipt,block,rows,before,
   const execution=await checkedType2Fee(p,hash,tx,receipt,block,wire=>{signedHex=wire;});
   const index=Number(integer(receipt.transactionIndex,64));
   checkEvmBlockReceipts(block,rows,receipt,index);
+  if(!pancake){
+    // checkEvmBlockReceipts binds all receipt positions to block.transactions.
+    const first=rows[0];
+    verify(index>0 && first.status==='0x1' && first.type==='0x7e' && first.contractAddress===null &&
+      first.transactionHash===deposit?.hash && first.from===deposit.from && first.to===deposit.to);
+  }
   const fields=['balance','nonce','allowance','sell','buy','poolIn','poolOut','heldIn','heldOut'];
   const {feeRecipient,feeBps}=before;
   if(!pancake){
@@ -151,7 +159,7 @@ export async function reviewDirectV2Block(p,q,hash,tx,receipt,block,rows,before,
     verify(fields.every(k=>typeof state[k]==='bigint' && state[k]>=0n && state[k]<=max) && state.nonce<1n<<64n);
   }
   verify(before.nonce===integer(t.nonce,64) && after.nonce===before.nonce+1n);
-  const charges=networkFees(p,receipt,rows[index],execution,before,after,pancake,block.timestamp,signedHex);
+  const charges=networkFees(p,receipt,rows[index],execution,before,after,pancake,block,signedHex,deposit);
   const success=receipt.status==='0x1',spent=success?input:0n,received=success?output:0n;
   if(success)verify(integer(block.timestamp,64)<=deadline);
   const preserve=p.allowancePolicy.mode==='PRESERVE_MAX' && before.allowance===max;
@@ -160,6 +168,7 @@ export async function reviewDirectV2Block(p,q,hash,tx,receipt,block,rows,before,
   const poolFee=pancake?0n:spent*feeBps/10000n;
   checkBalances(p,b,{spent,received,poolFee,pancake,forward:edge.zero_for_one,feeRecipient},rows,index,before,after);
   return {status:success?'SUCCESS':'REVERTED',spent:String(spent),received:String(received),unusedInput:String(budget-spent),
+    ...(!pancake && {attributesTransactionHash:deposit.hash,attributesSourceHash:deposit.sourceHash}),
     ...charges,poolFee:String(poolFee),remainingAllowance:String(after.allowance),amounts:success?[String(spent),String(received)]:[],
     transactionIndex:String(index),transactionCount:rows.length};
 }
