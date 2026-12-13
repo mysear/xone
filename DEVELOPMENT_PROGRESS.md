@@ -10,7 +10,7 @@
 
 ### 按业务流依次交付的开发计划（2026-12-12）
 
-当前推进第 2 阶段。解析第 129 轮已补齐复核列出的四项代码，用可复验的解析快照开展最佳兑换量开发和本地测试。主网原件、跨节点及独立故障域和八链同窗等现场验收后续统一补齐，不再阻塞计算开发。真实兑换仍以计算验收通过为前提。每轮集中验证本批代码，整理全部已有改动、提交并推送到 `origin/main`。
+当前推进第 3 阶段的交易准备与独立执行验证。解析第 129 轮已补齐复核列出的四项代码。最佳兑换量第 78 轮通过[同策略本地交接验收](integration/README.md#最佳兑换量本地交接验收)，固定样本范围为 `LOCAL_SCOPE_VERIFIED`。主网原件、跨节点及独立故障域和八链同窗等现场验收后续统一补齐。生产准入关闭。每轮集中验证本批代码，整理全部已有改动、提交并推送到 `origin/main`。
 
 下表的退出条件用于最终验收。记录开发完成度时，单列代码缺口、已有本地验证和现场待验项。主网回放组合数不代表代码完成比例。
 
@@ -1915,6 +1915,14 @@ Base 63,180,533 复查了 35 份压缩归档与 21 份同存储根 JSON。Uniswa
 [八链单池矩阵](integration/artifacts/local/quote-round207.dza9kX/matrix.json) 以 /207 核对 68 份带地址计划，16 个组合的双向 ExactIn 和 ExactOut 共 64 格与 EVM 原池合约及 Solana 原程序比较，输入输出差均为零。[Solana 三个归档](integration/artifacts/local/quote-round207.dza9kX/verified.json) 来自不同槽位，不覆盖同节点冻结 Bank、现场时效或真实交易。[以太坊双跳](integration/artifacts/local/quote-round207.dza9kX/eth207.log) 10 份计划与 6 个保护边界通过。[Base 双池](integration/artifacts/local/quote-round207.dza9kX/base207.log) 四格及四项变异测试通过，受控回调及缺失累计费用槽的限制沿用第七十四轮。[集中回归](integration/artifacts/local/quote-round207.dza9kX/suite207.log) 342 项通过，27 项默认忽略，0 项失败。独立审查与验收通过。
 
 下一轮按第二阶段退出条件汇总同一版本的原始回放，复核共享池执行顺序、费用计价及相对整单的净额、预算截断和执行计划交接。现场验收仍单列。
+
+### 最佳兑换量第七十八轮（2026-12-13）
+
+[统一交接入口](integration/README.md#最佳兑换量本地交接验收) 按策略 /207 复核[90 份报价](integration/artifacts/local/quote-round208.AFelRL/handoff.json)。68 份带地址单池计划覆盖八链 16 个组合 64 格，重新执行 EVM 原合约与 Solana 原程序，输入和输出差均为零。另核对 Ethereum 双跳 10 份、Base 双池 1,000 与 12 次预算各 4 份、本地 Geth 共享池 FAST 与 VERIFIED 双模式 4 份。跨组核对报价编号、计划和执行绑定的唯一性。Solana 普通 Router 与 Geth 测试程序分别记录摘要，EVM 测试网格按策略与固定原件核对。
+
+[共享池复核](integration/tools/acceptance/handoff_shared.py) 检查五步交易的调用数据、合并顺序、池储备、收付余额、过期限制及区块回退后拒绝。初审发现未选方案身份可被改写，已增加 VERIFIED 备选的节点仿真。显式回放使用刷新后的同一状态根，避免初始模型余额与节点相差 1 wei。[费用复算](integration/tools/acceptance/handoff_costs.py) 按本地价格和实际原生币扣款折算，FAST 和 VERIFIED 结果一致。相对已计价单路，ExactIn 多收 804267537277866678，ExactOut 少付 1026002264254098381 个原子单位，后者两条共享方案净额相同。分配与共享细化预算已触顶，VERIFIED 另披露验证次数限制，不宣称全局最优。
+
+[12 项交接测试](integration/artifacts/local/quote-round208.AFelRL/tests208.log) 与前端两份报价及 76 个变异通过。Solana 分槽、Base 受控代币和回调及缺失累计费用槽等限制沿用上轮。该报告不证明生产执行、真实广播、主网时效或八链同窗 SLO。下一阶段按 §14 核对报价到交易准备的适配范围、资金与授权及独立执行验证，优先检查仍依赖外部回调的路线。
 
 ### 第八十轮交付效率复盘（2026-12-09）
 

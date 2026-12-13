@@ -212,6 +212,38 @@ python3 integration/tools/acceptance/multihop_commitment.py "$out/fixed_eth_mult
 
 严格模式额外要求双向各三笔 37 基点滑点保护。ExactIn 的最低收款向下取整。ExactOut 的最高支出按预期输入乘 1.0037 向上取整，再受请求预算限制。两笔预算分别比该取整值多、少一个原子单位，未花费部分留在调用者账上。回放先验证边界可成交，再把条件向不利方向移动一个原子单位，确认放宽保护时原池仍能成交，启用保护时由测试合约拒绝。复核只有四笔零滑点报价的旧归档时可省略 `--require-protection`。
 
+### 最佳兑换量本地交接验收
+
+从仓库根目录运行。使用同一源码构建的 Router 和报价测试。将前述八链固定网格的两个 EVM 文件、Solana 的 `bound/`、Ethereum 的 `fixed_eth_multihop_grid.json` 和 Base 常规档 `base-grid.json` 放在 `$grid` 下，沿用 `XONE_GRID_REPORTS`、`XONE_BASE_PRESTATE`、`catalog`、`bank_directory` 和 `RUST_MIN_STACK`。设置 `geth` 为本地 Geth 可执行文件的绝对路径。以下流程使用受控节点，勿传入已有节点数据目录。
+
+```sh
+(
+  set -e
+  tools="$PWD/integration/tools/acceptance"
+  router="$PWD/dex-router/target/debug/dex-router"
+  harness="$PWD/dex-router/target/debug/examples/evm_dynamic_fee_harness"
+  (cd dex-router && cargo build --locked -p xone-quote-api --example evm_dynamic_fee_harness)
+  supplement=$(mktemp -d "$PWD/integration/artifacts/local/handoff.XXXXXXXX")
+  export XONE_BASE_LIMITED_GRID_OUTPUT="$supplement/limited.json"
+  (cd dex-router && cargo test --locked -p xone-quote-api --test mixed_pair_v3_exact_out \
+    archived_base_bidirectional_limited_grid -- --ignored --exact)
+  node integration/tools/ci/ordered-v2-split-replay.cjs "$supplement/shared-bank.json" --compare-dag
+  before=$(shasum -a 256 "$router" | cut -d' ' -f1)
+  driver=$(shasum -a 256 "$harness" | cut -d' ' -f1)
+  XONE_VERIFIED_BURST=1 python3.11 "$tools/ordered_split_http.py" --shared-geth-refresh dag \
+    "$harness" "$supplement/shared-bank.json" "$supplement/dag" "$geth"
+  test "$before" = "$(shasum -a 256 "$router" | cut -d' ' -f1)"
+  test "$driver" = "$(shasum -a 256 "$harness" | cut -d' ' -f1)"
+  echo "$before" > "$supplement/router.sha256"
+  echo "$driver" > "$supplement/harness.sha256"
+  python3.11 "$tools/quote_handoff.py" --grid-dir "$grid" --supplement-dir "$supplement" \
+    --evm-reports "$XONE_GRID_REPORTS" --catalog "$catalog" --bank-directory "$bank_directory" \
+    --router "$router" --harness "$harness" --output "$supplement/handoff.json"
+)
+```
+
+报告只覆盖离线固定样本。Solana 仍使用三个不同槽位，Base 沿用前述代币模型、回调和缺失费用累计槽限制。共享池在本地 Geth 上核对计划、执行、费用和预算。采集前后的 Router 摘要可与 Solana 归档对照，Rust 测试生成的 EVM 样本按策略与原件逐笔核对。该结果不授予生产准入，未签名或广播主网交易。
+
 ### 固定快照报价与执行计划回放
 
 从仓库根目录运行。需要本地 Rust 依赖缓存和 Python 3。第一次运行生成新样本，第二次直接用编译好的工具复核同一批输入。

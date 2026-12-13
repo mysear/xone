@@ -1100,6 +1100,28 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
                         str(verified_build))
                 audit_router_build(verified, verified_build, True)
                 verified_simulate_path = f"/v1/quotes/{verified['quoteId']}/simulate"
+                if flow == 'dag':
+                    # Fetch the same node-backed fixture as VERIFIED pricing.
+                    # Only the worker result is part of executionEvidenceHash.
+                    alternatives = verified['quality']['costRanking']['sharedAlternativeComparisons']
+                    for i, row in enumerate((r for r in alternatives if r['status'] == 'COMPARED'), 1):
+                        require(row['flow'] == quality_field, 'unexpected alternative flow')
+                        status, replay = post(verified_simulate_path,
+                                              {candidate_field: row['candidateHash'], 'checkEvmSimulation': True})
+                        require(status == 200, f"VERIFIED alternative HTTP {status}: {replay.get('error')}")
+                        envelope = {'quoteId', 'planHash', 'quoteViewId', 'snapshotRef',
+                                    candidate_field, 'sharedBasisPlanHash', 'nodeSimulation'}
+                        require(replay['verification']['success']
+                                and all(replay[k] == verified[k] for k in ('quoteId', 'planHash', 'quoteViewId', 'snapshotRef'))
+                                and replay[candidate_field] == row['candidateHash']
+                                and replay['sharedBasisPlanHash'] == row['sharedBasisPlanHash']
+                                and replay['nodeSimulation']['sourceStateRoot'] == node[1],
+                                'VERIFIED alternative context mismatch')
+                        actual = digest({k: v for k, v in replay.items() if k not in envelope})
+                        expected = row['shared']['executionEvidenceHash']
+                        require(actual == expected, f"VERIFIED alternative worker {actual} != {expected}, "
+                                f"bundle match={replay['bundleHash'] == verified['costs']['sourceEvidence']['bundleHash']}")
+                        (output / f'verified-alternative-{i}.json').write_text(json.dumps(replay) + '\n')
                 status, verified_simulation = post(verified_simulate_path, {})
                 require(status == 200 and verified_simulation.get('executionSelectionHash') == selection_hash
                         and verified_simulation['quoteVerificationEvidenceId'] == verified['verification']['evidenceId']

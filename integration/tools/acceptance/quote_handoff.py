@@ -1,0 +1,190 @@
+#!/usr/bin/env python3
+"""Recheck the local quote-to-plan handoff from its original inputs."""
+import argparse
+import json
+from pathlib import Path
+import subprocess
+
+import fixed_quote_matrix
+import grid_base_split
+from grid_parity import INVALID, digest, read, require
+from handoff_costs import verify_costs
+from handoff_shared import verify_shared
+import multihop_commitment
+
+
+POLICY = 'quote-search-policy/207'
+
+
+def write(path, data):
+    with path.open('x') as stream:
+        json.dump(data, stream, indent=2, allow_nan=False)
+        stream.write('\n')
+
+
+def check_builds(extra, router, harness):
+    hashes = {}
+    for name, path in [('router', router), ('harness', harness)]:
+        data = path.read_bytes()
+        hashes[name] = digest(data)
+        require(data and (extra / f'{name}.sha256').read_text().strip() == hashes[name],
+                f'recorded {name} binary mismatch')
+    require(hashes['router'] != hashes['harness'], 'router and Geth harness must be distinct')
+    return hashes
+
+
+def check_budget(grid, cap):
+    # The per-row verifier accepts both profiles. Keep the two experiments
+    # distinct, on the same fixed Base view and the same four requests.
+    require(len(grid['rows']) == 4, 'Base coverage')
+    for row in grid['rows']:
+        q = row['response']
+        require(q['searchPolicyLimits']['maxAllocationEvaluations'] == cap,
+                'wrong Base budget profile')
+        search = q['quality']['allocationSearch']
+        require(search['exhaustiveWithinGrid'] is (cap == 1000)
+                and len(q['routes']) == 2, 'Base grid coverage or split')
+
+
+def verify_matrix(matrix, router):
+    require(matrix['passed'] is True and not matrix['errors'] and not matrix['missing']
+            and matrix['matched_cells'] == matrix['expected_cells'] == len(matrix['cells']) == 64
+            and matrix['checked_plans'] == 68 and matrix['policy_versions'] == [POLICY],
+            f"fixed matrix coverage or version: {matrix['errors'][:2]}")
+    solana = matrix['sources']['solana']
+    require(solana['binaries']['router'] == router, 'Solana router binary mismatch')
+    require(solana['fresh_original_SBF_execution'] is True and solana['bound_cells'] == 12,
+            'missing bound original-program replay')
+    plans = [p for cell in matrix['cells'] for p in cell['plans']]
+    require(len(plans) == 68 and all(p['policyVersion'] == POLICY for p in plans),
+            'fixed plan policy mismatch')
+    return plans
+
+
+def check_identities(groups):
+    rows = [q for group in groups.values() for q in group]
+    for key in ('planHash', 'quoteId', 'executionBindingHash'):
+        ids = [q[key] for q in rows]
+        require(all(isinstance(value, str) and value for value in ids)
+                and len(set(ids)) == len(ids), 'missing or duplicate ' + key)
+    return {name: [{k: q[k] for k in ('planHash', 'quoteId', 'executionBindingHash')}
+                   for q in group] for name, group in groups.items()}
+
+
+def check_shared(dag, quotes, shared, costs):
+    require(shared['policy'] == POLICY, 'shared policy mismatch')
+    for mode in ('exact-in', 'exact-out'):
+        for level, filename in [('FAST', 'quote.json'), ('VERIFIED', 'verified-quote.json')]:
+            q = quotes[dag / mode / filename]
+            score = costs[mode][level]
+            require(all(q[k] == score[k] for k in ('quoteId', 'planHash')), 'cost comparison plan mismatch')
+            if level == 'VERIFIED':
+                proof = shared['modes'][mode]
+                require(all(q[k] == proof[k] for k in ('quoteId', 'planHash', 'executionBindingHash')),
+                        'verified execution plan mismatch')
+
+
+def run(args, folder):
+    grid, extra = args.grid_dir, args.supplement_dir
+    dag = extra / 'dag'
+    builds = check_builds(extra, args.router, args.harness)
+    files = {}
+
+    def load(path):
+        data, files[path] = read(path)
+        return data
+
+    # Capture source bytes before any replay. No supplied matrix, VM results
+    # or producer pass flags are used as a substitute for the references.
+    cap = load(grid / 'fixed_evm_capability_grid.json')
+    addressed = load(grid / 'fixed_enriched_plan_grid.json')
+    for name in ('summary.json', 'cpmm/result.json', 'clmm/result.json', 'orca/result.json'):
+        load(grid / 'bound' / name)
+    load(args.catalog)
+    hop_path = grid / 'fixed_eth_multihop_grid.json'
+    hops = load(hop_path)
+    base = load(grid / 'base-grid.json')
+    limited = load(extra / 'limited.json')
+    check_budget(base, 1000)
+    check_budget(limited, 12)
+    quotes = {p: load(p) for mode in ('exact-in', 'exact-out')
+              for p in (dag / mode / 'quote.json', dag / mode / 'verified-quote.json')}
+    groups = dict(ethereum=[r['response'] for r in hops['rows'] + hops['protection_rows']],
+                  base=[r['response'] for r in base['rows']],
+                  base_limited=[r['response'] for r in limited['rows']], shared=list(quotes.values()))
+    for row in cap['rows'] + addressed['rows']:
+        require(row['response']['searchPolicyLimits']['policyVersion'] == POLICY, 'mixed EVM policy')
+    for name, group in groups.items():
+        require(all(q['searchPolicyLimits']['policyVersion'] == POLICY for q in group),
+                'mixed search policy: ' + name)
+    for mode in ('exact-in', 'exact-out'):
+        for name in ('ready.json', 'alternative-1.json', 'verified-alternative-1.json',
+                     'verified-simulation.json'):
+            load(dag / mode / name)
+    shared = verify_shared(dag, POLICY)
+    costs = verify_costs(dag, POLICY)
+    check_shared(dag, quotes, shared, costs)
+    for name, sha in shared['files'].items():
+        require(files.setdefault(dag / name, sha) == sha, 'shared input changed during replay')
+
+    matrix_path = folder / 'matrix.json'
+    matrix = fixed_quote_matrix.run(argparse.Namespace(
+        evm_grid_dir=grid, evm_reports=args.evm_reports, solana_bound=grid / 'bound',
+        catalog=args.catalog, bank_directory=args.bank_directory, output=matrix_path))
+    write(matrix_path, matrix)
+    groups['single_pool'] = verify_matrix(matrix, builds['router'])
+    identities = check_identities(groups)
+    vm_path = folder / 'multihop-vm.json'
+    with (folder / 'multihop.log').open('xb') as log:
+        subprocess.run(['node', Path(__file__).with_name('grid_v2_multihop.cjs'), hop_path,
+                        args.evm_reports, vm_path, '--require-protection'],
+                       check=True, stdout=log, stderr=subprocess.STDOUT, timeout=600)
+    require(multihop_commitment.verify(hops, files[hop_path], read(vm_path)[0],
+                                      require_protection=True) == 10, 'Ethereum coverage')
+    for data, filename in [(base, 'base-vm.json'), (limited, 'limited-vm.json')]:
+        result = grid_base_split.verify_grid(data, args.evm_reports)
+        require(result['matched_cells'] == 4 and all(
+            r['split_legs_verified'] and r['single_routes_verified'] for r in result['rows']),
+            'missing Base split or full-size reference')
+        write(folder / filename, result)
+    require(check_builds(extra, args.router, args.harness) == builds, 'binary changed during replay')
+    for path, sha in files.items():
+        require(digest(path.read_bytes()) == sha, f'input changed during replay: {path}')
+    return dict(policy=POLICY, router_sha256=builds['router'], harness_sha256=builds['harness'],
+                binary_scope=dict(router='SOLANA_BOUND_GRID_ARCHIVED_PROCESS',
+                                  harness='SHARED_GETH_DAG_CAPTURE_DIGEST',
+                                  evm_grids='RUST_TEST_FIXTURES_POLICY_ONLY'),
+                checked_quotes=sum(map(len, identities.values())),
+                fixed_cells=matrix['matched_cells'], identities=identities, shared=shared, costs=costs,
+                base_evaluation_caps=[1000, 12], base_synthetic_callback_and_tokens=True,
+                solana_separate_slots=True, original_bank_verified=False,
+                inputs_sha256={str(path): sha for path, sha in files.items()},
+                evidence_sha256={str(p.relative_to(folder)): digest(p.read_bytes())
+                                 for p in sorted(folder.rglob('*.json'))})
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ('grid-dir', 'supplement-dir', 'evm-reports', 'catalog', 'bank-directory',
+                 'router', 'harness', 'output'):
+        parser.add_argument('--' + name, required=True, type=Path)
+    args = parser.parse_args()
+    folder = args.output.with_name(args.output.name + '.evidence')
+    if args.output.exists() or folder.exists():
+        parser.error('use a new output path')
+    folder.mkdir()
+    report = dict(scope='LOCAL_QUOTE_PLAN_HANDOFF', production=False, field_admission=False,
+                  live_execution_authorized=False, freshness_claimed=False, passed=False, errors=[])
+    try:
+        report.update(run(args, folder))
+        report['passed'] = True
+    except (*INVALID, subprocess.SubprocessError, RuntimeError) as exc:
+        report['errors'].append(str(exc)[:800])
+    write(args.output, report)
+    print(json.dumps({k: report[k] for k in ('scope', 'policy', 'fixed_cells', 'checked_quotes',
+                                            'passed', 'errors') if k in report}))
+    return 0 if report['passed'] else 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

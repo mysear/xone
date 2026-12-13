@@ -1,0 +1,105 @@
+"""Exercise joins between the offline replays independently of the VM engines."""
+from copy import deepcopy
+import os
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from grid_parity import digest, read
+import quote_handoff as gate
+
+
+class HandoffTest(unittest.TestCase):
+    def test_router_and_harness_have_distinct_capture_digests(self):
+        with TemporaryDirectory() as tmp:
+            extra = Path(tmp)
+            router, harness = extra / 'router', extra / 'harness'
+            for path in (router, harness):
+                path.write_bytes(path.name.encode())
+                path.with_suffix('.sha256').write_text(digest(path.read_bytes()) + '\n')
+            gate.check_builds(extra, router, harness)
+            with self.assertRaisesRegex(ValueError, 'router binary mismatch'):
+                gate.check_builds(extra, harness, router)
+            harness.write_bytes(router.read_bytes())
+            with self.assertRaisesRegex(ValueError, 'harness binary mismatch'):
+                gate.check_builds(extra, router, harness)
+            harness.with_suffix('.sha256').write_text(digest(harness.read_bytes()))
+            with self.assertRaisesRegex(ValueError, 'distinct'):
+                gate.check_builds(extra, router, harness)
+
+    def test_ids_are_unique_across_groups(self):
+        a = dict(quoteId='q1', planHash='p1', executionBindingHash='b1')
+        b = dict(quoteId='q2', planHash='p2', executionBindingHash='b2')
+        gate.check_identities(dict(single_pool=[a], ethereum=[b]))
+        for name in a:
+            for wrong in ('', a[name]):
+                with self.subTest(field=name, value=wrong), self.assertRaisesRegex(ValueError, name):
+                    gate.check_identities(dict(single_pool=[a], ethereum=[dict(b, **{name: wrong})]))
+
+    def test_cost_and_execution_must_refer_to_the_same_plan(self):
+        quotes, costs, modes = {}, {}, {}
+        dag = Path('dag')
+        for mode in ('exact-in', 'exact-out'):
+            costs[mode] = {}
+            for level, name in [('FAST', 'quote.json'), ('VERIFIED', 'verified-quote.json')]:
+                q = dict(quoteId='q'+mode+level, planHash='p'+mode+level, executionBindingHash='b'+mode+level)
+                quotes[dag / mode / name] = q
+                costs[mode][level] = dict(q)
+            modes[mode] = dict(costs[mode]['VERIFIED'])
+        shared = dict(modes=modes, policy=gate.POLICY)
+        gate.check_shared(dag, quotes, shared, costs)
+        for key in ('planHash', 'quoteId', 'executionBindingHash'):
+            altered = deepcopy(shared)
+            altered['modes']['exact-in'][key] = modes['exact-out'][key]
+            with self.assertRaisesRegex(ValueError, 'execution plan mismatch'):
+                gate.check_shared(dag, quotes, altered, costs)
+        costs['exact-in']['FAST'] = costs['exact-in']['VERIFIED']
+        with self.assertRaisesRegex(ValueError, 'cost comparison plan mismatch'):
+            gate.check_shared(dag, quotes, shared, costs)
+
+
+@unittest.skipUnless(os.environ.get('XONE_GRID_CASE_DIR') and os.environ.get('XONE_HANDOFF_DIR'),
+                     'requires original fixed and supplemental grids')
+class CapturedHandoffTest(unittest.TestCase):
+    def test_matrix_requires_one_version_and_binary(self):
+        matrix, _ = read(Path(os.environ['XONE_GRID_CASE_DIR']) / 'matrix.json')
+        router = matrix['sources']['solana']['binaries']['router']
+        self.assertEqual(len(gate.verify_matrix(matrix, router)), 68)
+        with self.assertRaisesRegex(ValueError, 'binary mismatch'):
+            gate.verify_matrix(matrix, '0' * 64)
+        for mutation in ('incomplete', 'failed', 'mixed', 'unbound', 'stale'):
+            altered = deepcopy(matrix)
+            if mutation == 'incomplete':
+                altered['cells'].pop()
+            elif mutation == 'failed':
+                altered['errors'].append('missing VM')
+            elif mutation == 'mixed':
+                altered['cells'][0]['plans'][0]['policyVersion'] = 'quote-search-policy/206'
+            elif mutation == 'unbound':
+                altered['sources']['solana']['bound_cells'] = 0
+            else:
+                altered['sources']['solana']['fresh_original_SBF_execution'] = False
+            with self.subTest(mutation=mutation), self.assertRaises(ValueError):
+                gate.verify_matrix(altered, router)
+
+    def test_base_profiles_are_not_interchangeable(self):
+        normal, _ = read(Path(os.environ['XONE_GRID_CASE_DIR']) / 'base-grid.json')
+        limited, _ = read(Path(os.environ['XONE_HANDOFF_DIR']) / 'limited.json')
+        for grid, cap, other in [(normal, 1000, limited), (limited, 12, normal)]:
+            gate.check_budget(grid, cap)
+            with self.assertRaisesRegex(ValueError, 'budget profile'):
+                gate.check_budget(other, cap)
+            mixed = deepcopy(grid)
+            mixed['rows'][1] = other['rows'][1]
+            with self.assertRaisesRegex(ValueError, 'budget profile'):
+                gate.check_budget(mixed, cap)
+            altered = deepcopy(grid)
+            altered['rows'][0]['response']['quality']['allocationSearch']['exhaustiveWithinGrid'] = cap == 12
+            with self.assertRaisesRegex(ValueError, 'coverage'):
+                gate.check_budget(altered, cap)
+
+
+if __name__ == '__main__':
+    unittest.main()
