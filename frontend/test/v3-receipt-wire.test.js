@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {v3ReceiptWire} from '../src/model.js';
 import {keccak256,v3WireHash} from '../src/keccak.js';
-import {v3SwapAmounts} from '../src/evm-wallet.js';
+import {checkedV3Wire,signV3Template,v3SwapAmounts} from '../src/evm-wallet.js';
 
 // Generated independently using ethers v5 utils.serializeTransaction(tx,
 // {r:pad32(0x80),s:pad32(1),v:27+parity}) and utils.keccak256. No signer.
@@ -26,8 +26,30 @@ for(const [typed,parity,expected,hash] of vectors){
     const wire=v3ReceiptWire({transaction,transactionContext},v,128n,1n);
     assert.equal(wire,expected.replace('*',data));
     assert.equal(v3WireHash(wire),hash);
+    const template={transaction,transactionContext};
+    assert.equal(checkedV3Wire(template,wire),hash);
+    const altered=patch=>({...template,transactionContext:{...transactionContext,...patch}});
+    for(const wrong of [
+      altered({chain_id:1}),altered({nonce:7}),altered({gas_limit:21000}),altered({gas_price:'20000001'}),
+      altered({max_priority_fee_per_gas:'1'}),
+      {...template,transaction:{...transaction,to:'0x'+'21'.repeat(20)}},
+      {...template,transaction:{...transaction,data:transaction.data+'00'}}
+    ])assert.throws(()=>checkedV3Wire(wrong,wire));
+    for(const bad of [wire+'00',wire.slice(0,-2),v3ReceiptWire(template,v,0n,1n),
+      v3ReceiptWire(template,v,1n,1n<<255n),v3ReceiptWire(template,typed?2:27,128n,1n),
+      wire.slice(0,-6)+'81808101'])assert.throws(()=>checkedV3Wire(template,bad));
   });
 }
+
+test('V3 expired and cancelled templates never request a wallet account',async()=>{
+  let requests=0;
+  const provider={request:async()=>{requests++;throw Error('unexpected request');}};
+  for(const active of [true,false]){
+    const expiresAtMs=Date.now()+(active?-60000:60000);
+    await assert.rejects(signV3Template(provider,{expiresAtMs},{validity:{expiresAtMs}},{},()=>active));
+  }
+  assert.equal(requests,0);
+});
 
 test('V3 receipt hash accepts multicalls without increasing the original wallet limit',()=>{
   const limit='0x'+'ef'.repeat(1024);

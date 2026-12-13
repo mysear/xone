@@ -153,10 +153,11 @@ function pinnedReader(provider,blockHash){
   };
 }
 
-function signedResult(response){
+function signedResult(response,template){
   const raw=typeof response==='string'?response:response?.raw;
-  if(typeof raw!=='string' || raw.length>2050) throw new Error('钱包未返回完整的已签名交易。');
-  const signedTransaction=raw.toLowerCase(),transactionHash=keccak256(signedTransaction);
+  if(typeof raw!=='string' || raw.length>(template?262146:2050)) throw new Error('钱包未返回完整的已签名交易。');
+  const signedTransaction=raw.toLowerCase();
+  const transactionHash=template?checkedV3Wire(template,signedTransaction):keccak256(signedTransaction);
   for(const hash of [response?.hash,response?.transactionHash,response?.tx?.hash,response?.tx?.transactionHash]){
     if(hash!==undefined && (typeof hash!=='string' || hash.toLowerCase()!==transactionHash))
       throw new Error('钱包返回的哈希与已签名交易不一致。');
@@ -179,8 +180,16 @@ function v3ReturnData(template){
   return '0x'+[32,amounts.length,...offsets,...amounts.flatMap(amount=>[32,amount])].map(word).join('');
 }
 
+function v3WalletCall({transaction:{from,to,data},transactionContext:ctx}){
+  const tx={from,to,data,value:'0x0',gas:quantity(ctx.gas_limit),nonce:quantity(ctx.nonce),chainId:quantity(ctx.chain_id)};
+  if(ctx.max_priority_fee_per_gas===undefined) tx.gasPrice=quantity(ctx.gas_price);
+  else Object.assign(tx,{type:'0x2',maxFeePerGas:quantity(ctx.gas_price),
+    maxPriorityFeePerGas:quantity(ctx.max_priority_fee_per_gas)});
+  return tx;
+}
+
 async function v3Preflight(provider,template,quote,chain,checkCurrent,expiresAtMs){
-  const {transaction:{from,to,data},transactionContext:ctx,executor,costs}=template;
+  const {transaction:{from,to},transactionContext:ctx,executor,costs}=template;
   verify(await v3BuildMatches(template,quote,from,chain));
   checkCurrent();
   const snapshot=quote.snapshotRef.block,proof=costs.arbitrumFeeEstimate?.anchor;
@@ -209,10 +218,7 @@ async function v3Preflight(provider,template,quote,chain,checkCurrent,expiresAtM
     time*1000n<BigInt(expiresAtMs) && (quote.validity.maxBlock==null || number<=BigInt(quote.validity.maxBlock)) &&
     rpcInteger(head.baseFeePerGas,256)<=BigInt(ctx.gas_price) && rpcInteger(head.gasLimit)>=BigInt(ctx.gas_limit));
 
-  const tx={from,to,data,value:'0x0',gas:quantity(ctx.gas_limit),nonce:quantity(ctx.nonce),chainId:quantity(ctx.chain_id)};
-  if(ctx.max_priority_fee_per_gas===undefined) tx.gasPrice=quantity(ctx.gas_price);
-  else Object.assign(tx,{type:'0x2',maxFeePerGas:quantity(ctx.gas_price),
-    maxPriorityFeePerGas:quantity(ctx.max_priority_fee_per_gas)});
+  const tx=v3WalletCall(template);
   const pinned=pinnedReader(provider,head.hash);
   const pending=()=>request(provider,'eth_getTransactionCount',[from,'pending']);
   const readToken=data=>pinned('eth_call',{from,to:quote.executionBinding.sellToken,data});
@@ -264,6 +270,101 @@ export async function verifyV3WalletTemplate(provider,template,quote,chain,curre
   }
 }
 
+const order=0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
+
+// Only extract the signature suffix. Re-encoding the entire reviewed call
+// checks every field, the list length and canonical RLP before disclosure.
+// The Router separately recovers the signing account.
+export function checkedV3Wire(template,wire){
+  verify(typeof wire==='string' && wire.length<=262146 && /^0x(?:[0-9a-f]{2})+$/i.test(wire));
+  wire=wire.toLowerCase();
+  const ctx=template.transactionContext,typed=ctx.max_priority_fee_per_gas!==undefined;
+  const start=typed?4:2;
+  function payloadOffset(data){
+    const tag=parseInt(data.slice(start,start+2),16);
+    verify(tag>=192 && tag<=250);
+    return start+2+Math.max(0,tag-247)*2;
+  }
+  // Three zeroes are each a single RLP byte, regardless of the envelope.
+  const empty=v3ReceiptWire(template,0,0,0);
+  let cursor=payloadOffset(wire)+empty.length-payloadOffset(empty)-6;
+  function scalar(){
+    const tag=parseInt(wire.slice(cursor,cursor+2),16);
+    cursor+=2;
+    verify(tag<=160);
+    if(tag<128) return BigInt(tag);
+    if(tag===128) return 0n;
+    const end=cursor+2*(tag-128);
+    verify(end<=wire.length);
+    const value=BigInt('0x'+wire.slice(cursor,end));
+    cursor=end;
+    return value;
+  }
+  const v=scalar(),r=scalar(),s=scalar();
+  const parity=typed?v:v-2n*BigInt(ctx.chain_id)-35n;
+  verify(cursor===wire.length && (parity===0n || parity===1n) && r>0n && r<order && s>0n && s<=order/2n &&
+    v3ReceiptWire(template,v,r,s)===wire);
+  return v3WireHash(wire);
+}
+
+// Called only on an explicit signing request. The reviewed snapshot never
+// enters a send method, including when the provider cannot sign offline.
+export async function signV3Template(provider,template,quote,chain,current){
+  const snapshot=structuredClone([template,quote,chain]);
+  const [build,q]=snapshot;
+  const expires=Math.floor(q.validity.expiresAtMs/1000)*1000;
+  let closed=false,timer;
+  function check(){
+    verify(!closed && current()===true && Number.isSafeInteger(expires) && Date.now()<expires);
+  }
+  async function wallet(connect=false){
+    check();
+    const accounts=await request(provider,connect?'eth_requestAccounts':'eth_accounts');
+    check();
+    verify(Array.isArray(accounts) && typeof accounts[0]==='string' &&
+      accounts[0].toLowerCase()===build.transaction.from);
+    const id=await request(provider,'eth_chainId');
+    check();
+    verify(rpcInteger(id)===BigInt(build.transactionContext.chain_id));
+  }
+  async function review(){
+    await wallet(true);
+    const block=await v3Preflight(provider,...snapshot,check,expires);
+    await wallet();
+    return block;
+  }
+  async function sign(){
+    check();
+    const tx=v3WalletCall(build);
+    if(tx.type==='0x2') tx.accessList=[];
+    else tx.type='0x0';
+    const response=await request(provider,'eth_signTransaction',[tx]);
+    check();
+    const signed=signedResult(response,build);
+    await wallet();
+    return signed;
+  }
+  async function bounded(operation,limit){
+    check();
+    try{
+      const result=await Promise.race([operation(),new Promise((_,reject)=>{
+        timer=setTimeout(()=>reject(new Error('钱包操作超时，请重新取价。')),Math.min(limit,expires-Date.now()));
+      })]);
+      check();
+      return result;
+    }finally{
+      clearTimeout(timer);
+    }
+  }
+  try{
+    const block=await bounded(review,10000);
+    const signed=await bounded(sign,60000);
+    return {...signed,...block};
+  }finally{
+    closed=true;
+  }
+}
+
 function v3ReceiptFee(template,tx,receipt,block){
   const {transaction:t,transactionContext:c}=template;
   const typed=c.max_priority_fee_per_gas!==undefined;
@@ -286,7 +387,6 @@ function v3ReceiptFee(template,tx,receipt,block){
       tx.maxFeePerGas==null && tx.accessList==null && (v===chain*2n+35n || v===chain*2n+36n));
   }
   verify(rpcInteger(tx.gasPrice,256)===effective && rpcInteger(receipt.effectiveGasPrice,256)===effective);
-  const order=0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
   verify([tx.r,tx.s].every(x=>typeof x==='string' && /^0x[0-9a-f]{1,64}$/.test(x) && BigInt(x)>0n) &&
     BigInt(tx.r)<order && BigInt(tx.s)<=order/2n && v3WireHash(v3ReceiptWire(template,v,tx.r,tx.s))===tx.hash);
   return effective*used;

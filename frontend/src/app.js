@@ -68,6 +68,7 @@ function resetPreparation(message='') {
   clearV3Signed();
   $('v3SignedPanel').hidden=true;
   $('v3SignedRouter').textContent='';
+  $('v3SignTerms').textContent='';
   $('v3ReceiptDigest').textContent='';
   $('v3WalletStatus').textContent='';
   $('pancakeProofOption').hidden=true;
@@ -598,6 +599,11 @@ async function prepareTrade(reviewFees=false){
         const router=v3SignedRouter(template);
         if(router){
           $('v3SignedRouter').textContent=router;
+          const {transaction:tx,transactionContext:ctx,approvalForMaximumInput:approval}=template;
+          const {caller,recipient,sellToken,buyToken}=q.executionBinding;
+          const cap=BigInt(ctx.gas_price)*BigInt(ctx.gas_limit);
+          const tip=ctx.max_priority_fee_per_gas==null?'':' · 优先费上限 '+ctx.max_priority_fee_per_gas+' wei/Gas';
+          $('v3SignTerms').textContent=`网络 ${q.chainKey} · 付款人 ${caller} · 收款人 ${recipient} · 目标 ${tx.to} · 最高支出 ${approval.requiredInput}（${sellToken}） · 最低到账 ${q.minBuyAmount}（${buyToken}），均为最小单位 · nonce ${ctx.nonce} · Gas 上限 ${ctx.gas_limit} · 最高单价 ${ctx.gas_price} wei/Gas${tip} · Gas 费上限 ${cap} wei（另需核实链上附加费用） · 截止 ${new Date(Math.floor(q.validity.expiresAtMs/1000)*1000).toISOString()}`;
           $('v3SignedPanel').hidden=false;
           $('v3SignedPanel').disabled=false;
         }
@@ -971,17 +977,69 @@ function v3SignedRouter(template){
   const pools=new Set(chain().pools.filter(p=>p.execution?.v3SignedCheck===true).map(p=>p.poolId));
   return template.legs.every(leg=>leg.hops.every(hop=>pools.has(hop.pool_id)))?registrationRouter():null;
 }
+let v3Download=null;
+function discardV3Download(){
+  const item=v3Download;
+  v3Download=null;
+  $('v3SignedDownload').disabled=true;
+  if(item){
+    item.wire='';
+    item.detach();
+  }
+}
 function clearV3Signed(){
+  discardV3Download();
+  $('v3WalletTrust').checked=false;
+  $('v3WalletSign').disabled=true;
   $('v3SignedWire').value='';
   $('v3SignedTrust').checked=false;
   $('v3SignedCheck').disabled=true;
 }
 $('v3SignedWire').addEventListener('input',()=>{
+  discardV3Download();
+  $('v3WalletTrust').checked=false;
+  $('v3WalletSign').disabled=true;
   $('v3SignedTrust').checked=false;
   $('v3SignedCheck').disabled=true;
 });
 $('v3SignedTrust').addEventListener('change',()=>{
   $('v3SignedCheck').disabled=!$('v3SignedTrust').checked || !$('v3SignedWire').value;
+});
+$('v3WalletTrust').addEventListener('change',()=>{
+  const approved=$('v3WalletTrust').checked;
+  clearV3Signed();
+  $('v3WalletTrust').checked=approved;
+  $('v3WalletSign').disabled=!approved;
+});
+$('v3WalletSign').addEventListener('click',()=>{
+  if(!$('v3SignedPanel').hidden && !$('v3SignedPanel').disabled && $('v3WalletTrust').checked &&
+    state.quote && state.transactionTemplate) reviewV3Template(state.quote,state.transactionTemplate,'wallet');
+});
+$('v3SignedDownload').addEventListener('click',async()=>{
+  const item=v3Download;
+  if(!item || $('v3SignedDownload').disabled) return;
+  $('v3SignedDownload').disabled=true;
+  let timer;
+  try{
+    if(!item.current()) throw new Error();
+    const [accounts,network]=await Promise.race([
+      Promise.all(['eth_accounts','eth_chainId'].map(method=>item.provider.request({method,params:[]}))),
+      new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error()),5000);})
+    ]);
+    if(item!==v3Download || !item.current() || !Array.isArray(accounts) ||
+        accounts[0]?.toLowerCase()!==item.caller || typeof network!=='string' ||
+        network.toLowerCase()!==item.network) throw new Error();
+    const a=document.createElement('a');
+    const url=URL.createObjectURL(new Blob([item.wire],{type:'text/plain'}));
+    a.href=url;a.download='xone-v3-'+item.transactionHash+'.txt';
+    discardV3Download();
+    try{a.click();}finally{setTimeout(()=>URL.revokeObjectURL(url),1000);}
+  }catch{
+    if(item===v3Download){
+      discardV3Download();
+      $('v3WalletStatus').textContent='无法确认当前钱包或交易状态，已清除下载内容。';
+    }
+  }finally{clearTimeout(timer);}
 });
 $('v3SignedCheck').addEventListener('click',()=>{
   if(!$('v3SignedPanel').hidden && !$('v3SignedPanel').disabled && $('v3SignedTrust').checked &&
@@ -1000,7 +1058,8 @@ async function reviewV3Template(q,template,signed=false){
   const button=$('independentButton'),status=$('v3WalletStatus');
   if(button.disabled || $('v3WalletReview').hidden) return;
   if(templateExpired(q)) return invalidateExecution('交易模板已过期，请重新检查');
-  let wire=signed?$('v3SignedWire').value.toLowerCase():'';
+  const wallet=signed==='wallet';
+  let wire=signed && !wallet?$('v3SignedWire').value.toLowerCase():'';
   const router=$('v3SignedRouter').textContent,connection=connectionRevision;
   clearV3Signed();
   $('v3SignedPanel').disabled=true;
@@ -1010,16 +1069,37 @@ async function reviewV3Template(q,template,signed=false){
   const current=()=>!controller.signal.aborted && state.quote===q && state.transactionTemplate===template;
   let provider;
   const walletChange=new AbortController();
-  const onChange=()=>walletChange.abort();
+  const onChange=()=>{
+    walletChange.abort();
+    if(v3Download?.current===checkCurrent){
+      discardV3Download();
+      status.textContent='钱包状态已变化，已清除下载内容。';
+    }
+  };
+  // A first connection can announce the requested account. Any different
+  // account, chain change or disconnect invalidates this signing operation.
+  const accountChanged=accounts=>{
+    if(!wallet || !Array.isArray(accounts) || typeof accounts[0]!=='string' ||
+        accounts[0].toLowerCase()!==template.transaction.from) onChange();
+  };
+  const listener=event=>event==='accountsChanged'?accountChanged:onChange;
+  const detach=()=>{
+    if(provider?.on && provider.removeListener){
+      for(const event of walletEvents){
+        try{provider.removeListener(event,listener(event));}
+        catch{ /* An obsolete listener can only invalidate its own read. */ }
+      }
+    }
+  };
   const checkCurrent=()=>current() && !walletChange.signal.aborted && window.ethereum===provider && !templateExpired(q) &&
     templateValidator(q)===v3BuildMatches && q.quoteViewId===chain()?.viewId &&
     (!signed || (router && connection===connectionRevision && router===v3SignedRouter(template))) &&
     template.transaction.from===$('caller').value.trim().toLowerCase();
   button.disabled=true;
-  status.textContent='正在向钱包节点只读复核交易…';
+  status.textContent=wallet?'请在钱包确认连接，复核通过后仅请求签名…':'正在向钱包节点只读复核交易…';
   try{
     if(signed && (coolingDown() || !router || router!==v3SignedRouter(template) ||
-        wire.length>262146 || !/^0x(?:[a-f0-9]{2})+$/.test(wire))) throw new Error();
+        (!wallet && (wire.length>262146 || !/^0x(?:[a-f0-9]{2})+$/.test(wire))))) throw new Error();
     provider=window.ethereum;
     if(!window.isSecureContext || typeof provider?.request!=='function'){
       status.textContent='未检测到钱包节点，请在安全连接下使用浏览器钱包。';
@@ -1027,16 +1107,18 @@ async function reviewV3Template(q,template,signed=false){
     }
     validateQuoteView(q);
     if(provider.on && provider.removeListener){
-      for(const event of walletEvents) provider.on(event,onChange);
+      for(const event of walletEvents) provider.on(event,listener(event));
     }
-    const {verifyV3WalletTemplate}=await import('./evm-wallet.js?v=v3-block-receipts');
+    const {verifyV3WalletTemplate,signV3Template,checkedV3Wire}=await import('./evm-wallet.js?v=v3-wallet-signature');
     if(!checkCurrent()) throw new Error('交易条件已变化');
-    const block=await verifyV3WalletTemplate(provider,template,q,chain(),checkCurrent);
+    const block=wallet?await signV3Template(provider,template,q,chain(),checkCurrent):
+      await verifyV3WalletTemplate(provider,template,q,chain(),checkCurrent);
     if(!checkCurrent()) throw new Error('交易条件已变化');
     validateQuoteView(q);
     if(signed){
-      const {v3WireHash}=await import('./keccak.js?v=v3-receipt');
-      const transactionHash=v3WireHash(wire),buildHash=template.buildHash;
+      if(wallet) wire=block.signedTransaction;
+      const transactionHash=checkedV3Wire(template,wire),buildHash=template.buildHash;
+      if(wallet && block.transactionHash!==transactionHash) throw new Error();
       if(!checkCurrent() || coolingDown()) throw new Error();
       status.textContent='正在向已确认的 Router 发送签名原文核验…';
       const signal=AbortSignal.any([controller.signal,walletChange.signal,AbortSignal.timeout(10000)]);
@@ -1052,6 +1134,11 @@ async function reviewV3Template(q,template,signed=false){
       if(!checkCurrent() || !reply || Object.keys(reply).length!==Object.keys(expected).length ||
           !Object.entries(expected).every(([key,value])=>reply[key]===value)) throw new Error();
       validateQuoteView(q);
+      if(wallet){
+        v3Download={wire:block.signedTransaction,transactionHash,provider,current:checkCurrent,detach,
+          caller:template.transaction.from,network:'0x'+BigInt(template.transactionContext.chain_id).toString(16)};
+        $('v3SignedDownload').disabled=false;
+      }
       status.textContent=`签名核验通过 · 交易哈希 ${transactionHash} · 钱包复核区块 ${block.number} · 未广播，完整链费仍需核实。`;
       return;
     }
@@ -1061,12 +1148,7 @@ async function reviewV3Template(q,template,signed=false){
       '钱包节点只读复核失败，请检查网络、节点支持、交易限额和资金条件。下载文件仅为本地模板。';
   }finally{
     wire='';
-    if(provider?.on && provider.removeListener){
-      for(const event of walletEvents){
-        try{provider.removeListener(event,onChange);}
-        catch{ /* An obsolete listener can only invalidate its own read. */ }
-      }
-    }
+    if(v3Download?.current!==checkCurrent) detach();
     if(current()){
       if(templateExpired(q)) invalidateExecution('交易模板已过期，请重新检查');
       else{

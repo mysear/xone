@@ -2475,6 +2475,13 @@ V3 外部核账可显式增加第二个只读节点。双方各自核算交易�
 - [单池](integration/artifacts/local/execution-round78.BmUeV9/f78single/replay/report.json) 与 [拆单](integration/artifacts/local/execution-round78.BmUeV9/f78split/replay/report.json) 共 8 笔，独立恢复付款人并核对后续隔离成交哈希，拒绝 72 次错误签名、字段不匹配及参数冲突。浏览器复验一次性授权、钱包预检拒绝、错误哈希和原文清空。Rust API 与交易认证 245 项通过、10 项忽略，前端 158 项通过。
 - 仅使用 Ganache 测试账户，传统交易端到端回放，EIP-1559 另有 Rust 签名向量。未接触真实钱包或向公共网络广播。
 
+### 真实兑换第七十九轮（2026-12-14）
+
+标准 V3 交易增加浏览器钱包仅签名流程。页面展示网络、交易目标、收付地址、限额、nonce、费用及期限，用户单次授权后才连接钱包、执行预检并请求 eth_signTransaction。浏览器钱包和手工导入两条路径在发送给受信任 Router 前均重建交易，核对规范编码、费用与完整调用。浏览器钱包签名通过核验后可在有效期内主动下载一次，切换账户、交易失效或取回后清除下载内容。页面不广播。
+
+- [单池](integration/artifacts/local/execution-round79.NIT51w/f79single/replay/v3-browser.json) 及 [拆单](integration/artifacts/local/execution-round79.NIT51w/f79split/replay/v3-browser.json) 的新样本 8 组与上一轮 8 组均通过。覆盖未授权、预检失败、钱包不支持、账户变化、交易篡改、错误哈希和一次性取回。前端单测 159 项通过。独立验收复查签名期间取消和过期均拒绝交付。
+- 浏览器使用隔离 Ganache 成交回执重建签名，模拟钱包及 Router 响应。未验证公共钱包兼容性，未向公网提交交易。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

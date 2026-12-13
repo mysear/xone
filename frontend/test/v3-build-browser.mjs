@@ -163,7 +163,97 @@ async function signatureChecks(page,template,build,probe){
   await run('allowance',false,0);
   await run(null,true,1);
   await run(null,false,2);
-  return {transactionHash:digest,trustRequired:true,preflightRejected:true,wrongHashRejected:true,cleared:true};
+  const wallet=await signOnlyChecks(page,template,probe,wire,digest);
+  return {transactionHash:digest,trustRequired:true,preflightRejected:true,wrongHashRejected:true,cleared:true,wallet};
+}
+
+async function signOnlyChecks(page,template,probe,wire,digest){
+  const sign='#v3WalletSign',trust='#v3WalletTrust',download='#v3SignedDownload';
+  const {transaction:t,transactionContext:c}=template;
+  const tx={type:'0x0',from:t.from,to:t.to,data:t.data,value:'0x0',gas:quantity(c.gas_limit),
+    gasPrice:quantity(c.gas_price),nonce:quantity(c.nonce),chainId:quantity(c.chain_id)};
+  assert(await page.isDisabled(download));
+  assert(await page.isDisabled(sign));
+  assert(await page.isVisible('#v3SignTerms'));
+  await page.evaluate(({wire,digest,tx})=>{
+    const previous=window.ethereum.request;
+    const log=window.signLog={prompt:0,accounts:0,invalid:false};
+    const handlers=new Map();
+    window.ethereum={
+      on(name,listener){
+        if(!handlers.has(name))handlers.set(name,new Set());
+        handlers.get(name).add(listener);
+      },
+      removeListener(name,listener){handlers.get(name)?.delete(listener);},
+      request:async payload=>{
+        const {method,params=[]}=payload;
+        const fault=window.walletFault;
+        if(method==='eth_requestAccounts'||method==='eth_accounts'){
+          log.accounts++;
+          return [fault==='switched'?tx.to:tx.from];
+        }
+        if(method!=='eth_signTransaction')return previous(payload);
+        log.prompt++;
+        const [arg]=params;
+        if(params.length!==1 || !arg || Object.keys(arg).length!==Object.keys(tx).length ||
+          !Object.entries(tx).every(([k,v])=>arg[k]===v))log.invalid=true;
+        if(fault==='unsupported')throw Object.assign(Error('unsupported'),{code:4200});
+        if(fault==='switch')window.walletFault='switched';
+        if(fault==='tamper')return wire+'00';
+        return {raw:wire,hash:digest};
+      }
+    };
+    window.changeV3Account=()=>{
+      window.walletFault='switched';
+      for(const handler of [...(handlers.get('accountsChanged')??[])])handler([tx.to]);
+    };
+  },{wire,digest,tx});
+  let downloads=0;
+  page.on('download',()=>downloads++);
+  const run=async(fault,expectedPrompts,expectedRouter)=>{
+    probe.badReply=fault==='router';
+    await page.evaluate(value=>{window.walletFault=value;},fault);
+    assert(await page.isDisabled(sign));
+    await page.check(trust);
+    await page.click(sign);
+    await page.waitForFunction(()=>!document.querySelector('#independentButton').disabled &&
+      /签名核验(通过|失败)/.test(document.querySelector('#v3WalletStatus').textContent));
+    const text=await page.textContent('#v3WalletStatus');
+    assert(!text.includes(wire));
+    assert(text.includes(fault?'签名核验失败':'签名核验通过'));
+    assert(!await page.isChecked(trust));
+    assert(await page.isDisabled(sign));
+    assert.equal(await page.isEnabled(download),!fault);
+    const log=await page.evaluate(()=>window.signLog);
+    assert.equal(log.prompt,expectedPrompts);
+    assert.equal(log.invalid,false);
+    assert.deepEqual(await page.evaluate(()=>window.walletLog.bad),[]);
+    assert.equal(probe.count,expectedRouter);
+    assert(!probe.invalid);
+  };
+  await page.evaluate(()=>document.querySelector('#v3WalletSign').click());
+  assert.equal(await page.evaluate(()=>window.signLog.accounts),0);
+  await run('allowance',0,2);
+  await run('unsupported',1,2);
+  await run('switch',2,2);
+  await run('tamper',3,2);
+  await run('router',4,3);
+  await run(null,5,4);
+  assert.equal(downloads,0);
+  const downloaded=page.waitForEvent('download');
+  await page.click(download);
+  const file=await downloaded;
+  try{
+    assert.equal(file.suggestedFilename(),'xone-v3-'+digest+'.txt');
+    assert((await readFile(await file.path(),'utf8'))===wire);
+  }finally{await file.delete();}
+  assert(await page.isDisabled(download));
+  await run(null,6,5);
+  await page.evaluate(()=>window.changeV3Account());
+  assert(await page.isDisabled(download));
+  assert.equal(downloads,1);
+  return {signOnly:true,preflightRejected:true,unsupportedRejected:true,switchRejected:true,
+    tamperRejected:true,wrongHashRejected:true,oneTimeDownload:true,accountInvalidated:true};
 }
 
 async function downloadReceipt(page,template,q){
