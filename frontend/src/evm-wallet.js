@@ -273,7 +273,6 @@ function v3ReceiptFee(template,tx,receipt,block){
   verify(tx.type===type && receipt.type===type && tx.input===t.data && (tx.data==null || tx.data===t.data) &&
     rpcInteger(tx.value,256)===0n && rpcInteger(tx.nonce)===BigInt(c.nonce) &&
     rpcInteger(tx.gas)===BigInt(c.gas_limit) && price>=base && used>=21000n && used<=BigInt(c.gas_limit) &&
-    used===rpcInteger(receipt.cumulativeGasUsed) && used===rpcInteger(block.gasUsed) &&
     used<=rpcInteger(block.gasLimit) && !tx.blobVersionedHashes && tx.maxFeePerBlobGas==null && !tx.authorizationList);
   let effective=price;
   if(typed){
@@ -293,17 +292,21 @@ function v3ReceiptFee(template,tx,receipt,block){
   return effective*used;
 }
 
-const swapSignature='Swap(address,address,int256,int256,uint160,uint128,int24)';
-const swapTopic=keccak256('0x'+Array.from(swapSignature,c=>c.charCodeAt(0).toString(16)).join(''));
+const eventTopic=text=>keccak256('0x'+Array.from(text,c=>c.charCodeAt(0).toString(16)).join(''));
+const swapTopic=eventTopic('Swap(address,address,int256,int256,uint160,uint128,int24)');
+const transferTopic=eventTopic('Transfer(address,address,uint256)');
 const paddedAddress=address=>address.slice(2).padStart(64,'0');
 
 // The pool emits after its callback, so even exact-output logs are in
 // forward hop order. Intermediate outputs go to the next pool or the router.
-export function v3SwapAmounts(template,recipient,logs){
+export function v3SwapAmounts(template,recipient,logs,chain){
   const router=template.transaction.to,exactOut=template.quoteKind==='EXACT_OUT';
   const swaps=logs.filter(log=>log.topics[0]===swapTopic);
+  const pools=chain && new Map(chain.pools.map(pool=>[pool.poolId,pool]));
+  const expected=[];
   let at=0,spent=0n,received=0n;
   for(const leg of template.legs){
+    const outputs=[],callbacks=[];
     let input,output;
     for(const [i,hop] of leg.hops.entries()){
       const log=swaps[at++],next=leg.hops[i+1];
@@ -319,14 +322,39 @@ export function v3SwapAmounts(template,recipient,logs){
         words[3]<(1n<<128n) && tick>=-887272n && tick<=887272n);
       if(i===0) input=paid;
       else verify(paid===output);
+      if(pools){
+        const {token0,token1}=pools.get(hop.pool_id);
+        const [sell,buy]=hop.zero_for_one?[token0,token1]:[token1,token0];
+        const payout=[buy,hop.pool_id,to,got];
+        // ExactOut sends the final payout first through nested callbacks. The
+        // intermediate tokens pass directly between pools, never the router.
+        const payment=[sell,i?router:template.transaction.from,hop.pool_id,paid];
+        if(exactOut){
+          outputs.push(payout);
+          if(!i) callbacks.push(payment);
+          callbacks.push(log);
+        }else expected.push(payout,payment,log);
+      }
       output=got;
     }
+    if(outputs.length) expected.push(...outputs.reverse(),...callbacks);
     verify(exactOut?input<=BigInt(leg.input_limit) && output===BigInt(leg.min_output):
       input===BigInt(leg.input_limit) && output>=BigInt(leg.min_output));
     spent+=input;
     received+=output;
   }
   verify(at===swaps.length);
+  if(pools){
+    const actual=logs.filter(log=>log.topics[0]===transferTopic || log.topics[0]===swapTopic);
+    verify(actual.length===expected.length);
+    expected.forEach((entry,i)=>{
+      const log=actual[i];
+      if(!Array.isArray(entry)) return verify(log===entry);
+      const [token,from,to,value]=entry;
+      verify(log.topics[0]===transferTopic && log.address===token && log.topics.length===3 && log.topics[1]==='0x'+paddedAddress(from) &&
+        log.topics[2]==='0x'+paddedAddress(to) && tokenQuantity(log.data)===value);
+    });
+  }
   return {spent,received};
 }
 
@@ -343,6 +371,81 @@ async function v3BlockBalances(provider,template,binding,blockHash){
   ]);
   verify(caller==='0x');
   return {nonce:rpcInteger(nonce),balance:rpcInteger(balance,256),sell:tokenQuantity(sell),buy:tokenQuantity(buy)};
+}
+
+async function readV3BlockReceipts(provider,block,check){
+  try{
+    return structuredClone(await provider.request({method:'eth_getBlockReceipts',params:[block.hash]}));
+  }catch(error){
+    // A missing bulk method or unsupported hash parameter can use individual
+    // receipts. Never retry a malformed or incomplete response via this path.
+    verify([-32601,-32602,-32004,4200].includes(error?.code));
+  }
+  const rows=[];
+  for(let i=0;i<block.transactions.length;i+=6){
+    check();
+    rows.push(...await Promise.all(block.transactions.slice(i,i+6).map(hash=>
+      request(provider,'eth_getTransactionReceipt',[hash]))));
+  }
+  return rows;
+}
+
+function checkV3BlockReceipts(block,rows,receipt,index){
+  verify(Array.isArray(rows) && rows.length===block.transactions.length);
+  let gas=0n,logIndex=0;
+  for(const [i,row] of rows.entries()){
+    const belongs=item=>item.blockHash===block.hash && item.blockNumber===block.number &&
+      item.transactionHash===block.transactions[i] && item.transactionIndex===quantity(i);
+    verify(belongs(row) && ['0x0','0x1'].includes(row.status) &&
+      Array.isArray(row.logs) && (row.status==='0x1' || !row.logs.length));
+    gas+=rpcInteger(row.gasUsed);
+    verify(gas===rpcInteger(row.cumulativeGasUsed));
+    for(const log of row.logs){
+      verify(belongs(log) && log.logIndex===quantity(logIndex++) &&
+        (log.removed===false || !Object.hasOwn(log,'removed')) &&
+        typeof log.address==='string' && /^0x[0-9a-f]{40}$/.test(log.address) &&
+        typeof log.data==='string' && /^0x(?:[0-9a-f]{2})*$/.test(log.data) &&
+        Array.isArray(log.topics) && log.topics.length<=4 &&
+        log.topics.every(t=>typeof t==='string' && /^0x[0-9a-f]{64}$/.test(t)));
+    }
+  }
+  verify(gas===rpcInteger(block.gasUsed) && gas<=rpcInteger(block.gasLimit));
+  const target=rows[index];
+  verify(['transactionHash','transactionIndex','blockHash','blockNumber','from','to','contractAddress',
+    'type','status','gasUsed','cumulativeGasUsed','effectiveGasPrice'].every(k=>receipt[k]===target[k]) &&
+    Array.isArray(receipt.logs) && receipt.logs.length===target.logs.length);
+  for(const [i,log] of receipt.logs.entries()){
+    const other=target.logs[i];
+    verify(['address','data','transactionHash','transactionIndex','blockHash','blockNumber','logIndex'].every(k=>
+      log[k]===other[k]) && (log.removed===false || !Object.hasOwn(log,'removed')) &&
+      Array.isArray(log.topics) && log.topics.length===other.topics.length &&
+      log.topics.every((topic,n)=>topic===other.topics[n]));
+  }
+}
+
+// Only the target's logs describe its swap. Other transfers in this block
+// affect the two historical balance reads, not the reported trade amounts.
+function checkV3TokenBalances(rows,binding,before,after,amounts){
+  const {sellToken,buyToken,caller,recipient}=binding;
+  if(rows.length===1){
+    verify(before.sell-after.sell===amounts.spent && after.buy-before.buy===amounts.received);
+    return;
+  }
+  const balance={sell:before.sell,buy:before.buy};
+  for(const row of rows){
+    for(const log of row.logs){
+      if(log.topics[0]!==transferTopic || (log.address!==sellToken && log.address!==buyToken)) continue;
+      verify(log.topics.length===3 && log.topics.slice(1).every(t=>/^0x0{24}[0-9a-f]{40}$/.test(t)));
+      const amount=tokenQuantity(log.data);
+      const selling=log.address===sellToken;
+      const account='0x'+paddedAddress(selling?caller:recipient),key=selling?'sell':'buy';
+      if(log.topics[1]===account) balance[key]-=amount;
+      verify(balance[key]>=0n);
+      if(log.topics[2]===account) balance[key]+=amount;
+      verify(balance[key]<(1n<<256n));
+    }
+  }
+  verify(balance.sell===after.sell && balance.buy===after.buy);
 }
 
 async function inspectV3Receipt(provider,template,quote,chain,hash,check){
@@ -370,35 +473,41 @@ async function inspectV3Receipt(provider,template,quote,chain,hash,check){
     receipt.contractAddress===null && ['0x0','0x1'].includes(receipt.status));
   check();
   const [tx,mined,parent]=await Promise.all([request(provider,'eth_getTransactionByHash',[hash]),block(number),block(number-1n)]);
-  // Whole-block balance deltas cannot isolate a transfer in a busy block.
-  verify(Array.isArray(mined.transactions) && mined.transactions.length===1 && mined.transactions[0]===hash &&
+  const index=Number(rpcInteger(receipt.transactionIndex));
+  verify(Array.isArray(mined.transactions) && mined.transactions.length<=4096 &&
+    mined.transactions.every(validHash) && new Set(mined.transactions).size===mined.transactions.length &&
+    mined.transactions[index]===hash &&
     mined.hash===receipt.blockHash && mined.hash!==anchor.hash && validHash(parent.hash) &&
     mined.parentHash===parent.hash && mined.hash!==parent.hash && rpcInteger(mined.number)===number &&
     rpcInteger(parent.number)===number-1n && (number===height+1n)===(parent.hash===anchor.hash) &&
     rpcInteger(mined.timestamp)>=rpcInteger(parent.timestamp) && rpcInteger(parent.timestamp)>=rpcInteger(anchor.timestamp));
-  const belongs=row=>row.blockHash===mined.hash && row.blockNumber===mined.number && row.transactionIndex==='0x0';
+  const belongs=row=>row.blockHash===mined.hash && row.blockNumber===mined.number && row.transactionIndex===quantity(index);
   verify(tx.hash===hash && [tx,receipt].every(row=>belongs(row) && row.from===t.from && row.to===t.to));
   const fee=v3ReceiptFee(template,tx,receipt,mined);
   const success=receipt.status==='0x1',logs=receipt.logs;
-  verify(Array.isArray(logs) && (success || !logs.length) && logs.every((log,i)=>
-    belongs(log) && log.transactionHash===hash && rpcInteger(log.logIndex)===BigInt(i) &&
-    (log.removed===false || !Object.hasOwn(log,'removed')) && Array.isArray(log.topics) && log.topics.every(valid=>
-      typeof valid==='string' && /^0x[0-9a-f]{64}$/.test(valid))));
+  check();
+  const multiple=mined.transactions.length>1;
+  const rows=multiple?await readV3BlockReceipts(provider,mined,check):[receipt];
+  check();
+  checkV3BlockReceipts(mined,rows,receipt,index);
   if(success) verify(rpcInteger(mined.timestamp)<=BigInt(Math.floor(template.expiresAtMs/1000)) &&
     (quote.validity.maxBlock==null || number<=BigInt(quote.validity.maxBlock)));
   const binding=quote.executionBinding;
-  const {spent,received}=success?v3SwapAmounts(template,binding.recipient,logs):{spent:0n,received:0n};
+  const amounts=success?v3SwapAmounts(template,binding.recipient,logs,multiple?chain:null):{spent:0n,received:0n};
+  const {spent,received}=amounts;
   check();
   const [before,after]=await Promise.all([parent,mined].map(b=>v3BlockBalances(provider,template,binding,b.hash)));
-  verify(before.nonce===BigInt(c.nonce) && after.nonce===before.nonce+1n && before.balance-after.balance===fee &&
-    before.sell-after.sell===spent && after.buy-before.buy===received);
+  verify(before.nonce===BigInt(c.nonce) && after.nonce===before.nonce+1n && before.balance-after.balance===fee);
+  checkV3TokenBalances(rows,binding,before,after,amounts);
   check();
   const [[network,genesis,reference],previous,canonical]=await Promise.all([anchors(),block(number-1n),block(number)]);
   verify(network===id && genesis.hash===origin.hash && genesis.number===origin.number &&
     [[reference,anchor],[previous,parent],[canonical,mined]].every(([a,b])=>
       ['hash','number','timestamp','parentHash','stateRoot','baseFeePerGas','gasUsed','gasLimit'].every(k=>a[k]===b[k])) &&
-    canonical.transactions.length===1 && canonical.transactions[0]===hash);
+    Array.isArray(canonical.transactions) && canonical.transactions.length===mined.transactions.length &&
+    mined.transactions.every((id,i)=>canonical.transactions[i]===id));
   return {status:success?'SUCCESS':'REVERTED',hash,blockHash:mined.hash,blockNumber:String(number),
+    transactionIndex:String(index),transactionCount:mined.transactions.length,
     spent:String(spent),received:String(received),feeWei:String(fee),
     unusedInput:String(BigInt(template.approvalForMaximumInput.requiredInput)-spent)};
 }

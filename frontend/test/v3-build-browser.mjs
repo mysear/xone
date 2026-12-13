@@ -138,7 +138,59 @@ async function downloadReceipt(page,template,q){
   return {digest,file:{name:'receipt.json',mimeType:'application/json',buffer}};
 }
 
-async function restoreReceipt(page,{file,digest},template){
+// Replay the VM's mined responses after a page reload. The two branches
+// share a transaction hash but have different block hashes and outcomes.
+async function minedReceipt(page,review,sample,expected,fallback){
+  const {hash,records}=sample;
+  assert.equal(hash,expected.hash);
+  const receipts=records.find(r=>r.method==='eth_getBlockReceipts').result;
+  assert.equal(receipts.length,expected.transactionCount);
+  assert.equal(receipts[Number(expected.transactionIndex)].transactionHash,hash);
+  assert(Number(expected.transactionIndex)>0 && Number(expected.transactionIndex)<receipts.length-1);
+  const code=Object.fromEntries(fixture.accounts.map(a=>[a.address,a.code]));
+  await page.evaluate(({records,code,receipts,fallback})=>{
+    const log=window.minedLog={unexpected:[],whole:0,individual:[]};
+    const key=(method,params=[])=>JSON.stringify([method,params]);
+    const responses=new Map(records.map(r=>[key(r.method,r.params),r.result]));
+    const blocks=new Set(records.filter(r=>r.method==='eth_getBlockByNumber').map(r=>r.result.hash));
+    window.ethereum={request:async({method,params=[]})=>{
+      const pin=params.at(-1);
+      if(pin?.requireCanonical===true && !blocks.has(pin.blockHash))
+        throw Object.assign(Error('unknown block'),{code:-32000});
+      if(method==='eth_getCode' && pin?.requireCanonical===true && Object.hasOwn(code,params[0]))
+        return code[params[0]];
+      const k=key(method,params);
+      if(method==='eth_getBlockReceipts' && responses.has(k)){
+        log.whole++;
+        if(fallback)throw Object.assign(Error('Method not found'),{code:-32601});
+      }
+      if(method==='eth_getTransactionReceipt' && params.length===1){
+        log.individual.push(params[0]);
+        const receipt=receipts.find(r=>r.transactionHash===params[0]);
+        if(fallback && receipt)return receipt;
+      }
+      if(responses.has(k))return responses.get(k);
+      log.unexpected.push(method);
+      throw Error('Unexpected wallet request');
+    }};
+  },{records,code,receipts,fallback});
+  await page.fill('#v3TransactionHash',hash);
+  const text=await review();
+  const log=await page.evaluate(()=>window.minedLog);
+  assert.deepEqual(log.unexpected,[]);
+  assert(log.whole>0);
+  if(fallback)for(const r of receipts)assert(log.individual.includes(r.transactionHash));
+  else assert(log.individual.every(h=>h===hash));
+  for(const value of [hash,expected.status==='SUCCESS'?'执行成功':'交易已回滚',
+    '区块 '+expected.blockNumber,expected.blockHash,
+    '块内交易索引 '+expected.transactionIndex+'（从 0 开始，共 '+expected.transactionCount+' 笔）',
+    '实付 '+expected.spent+'（','实收 '+expected.received+'（','未使用额度 '+expected.unusedInput+' ·',
+    '回执 Gas 费 '+expected.feeWei+' wei','尚未确认最终性'])assert(text.includes(value),text);
+  return {status:expected.status,blockHash:expected.blockHash,transactionIndex:expected.transactionIndex,
+    transactionCount:expected.transactionCount,fallback};
+}
+
+async function restoreReceipt(page,{file,digest},template,build){
   await page.clock.setFixedTime(new Date(template.expiresAtMs+60000));
   await page.reload();
   await page.waitForFunction(()=>document.querySelector('#healthBadge').textContent==='已连接');
@@ -195,7 +247,13 @@ async function restoreReceipt(page,{file,digest},template){
   const calls=await page.evaluate(()=>window.receiptLog);
   assert(!calls.includes('unexpected'));
   assert(calls.includes('eth_getTransactionReceipt'));
-  return {restoredAfterExpiry:true,mismatchRejected:true,maxBlockTamperRejected:true,pending:true,cancelled:true};
+  const samples=JSON.parse(await load(build.prefix+'-receipts.json'));
+  const success=await minedReceipt(page,review,samples.success,build.wallet.multiSuccess.result,false);
+  const reverted=await minedReceipt(page,review,samples.reverted,build.wallet.multiReverted.result,true);
+  assert.notEqual(success.blockHash,reverted.blockHash);
+  assert(await page.isDisabled('#downloadButton'));
+  return {restoredAfterExpiry:true,mismatchRejected:true,maxBlockTamperRejected:true,pending:true,cancelled:true,
+    success,reverted};
 }
 
 const results=[];
@@ -300,7 +358,7 @@ try{
     assert(await page.isVisible('#evmFeeOptions'));
     assert(await page.isDisabled('#downloadButton'));
     assert(await page.isEnabled('#prepareButton'));
-    const receipt=await restoreReceipt(page,receiptFile,template);
+    const receipt=await restoreReceipt(page,receiptFile,template,row.build);
     assert.equal(requests.length,5);
     assert.deepEqual(unexpected,[]);
     results.push({prefix,buildHash,downloadMatched:true,invalidated:true,revocationAborted:true,wallet,receipt});

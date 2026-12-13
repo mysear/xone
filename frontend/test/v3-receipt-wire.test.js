@@ -38,7 +38,13 @@ test('V3 receipt hash accepts multicalls without increasing the original wallet 
 });
 
 const [router,first,second,recipient]='1234'.split('').map(n=>'0x'+n.repeat(40));
+const [payer,sell,buy,middle]='5678'.split('').map(n=>'0x'+n.repeat(40));
+const chain={pools:[{poolId:first,token0:sell,token1:middle},{poolId:second,token0:buy,token1:middle}]};
 const word=n=>BigInt.asUintN(256,BigInt(n)).toString(16).padStart(64,'0');
+function transfer(address,from,to,amount){
+  const topic='0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef';
+  return {address,topics:[topic,'0x'+word(from),'0x'+word(to)],data:'0x'+word(amount)};
+}
 function swap(address,to,amount0,amount1){
   const topic='0xc42079f94a6350d7e6235f29174924f928cc2ac818eb64fed8004e115fbcca67';
   return {address,topics:[topic,'0x'+word(router),'0x'+word(to)],
@@ -47,7 +53,7 @@ function swap(address,to,amount0,amount1){
 for(const quoteKind of ['EXACT_IN','EXACT_OUT']){
   test('V3 receipt '+quoteKind+' checks both swap callbacks and the intermediate flow',()=>{
     const fixedIn=quoteKind==='EXACT_IN';
-    const template={quoteKind,transaction:{to:router},legs:[{
+    const template={quoteKind,transaction:{from:payer,to:router},legs:[{
       input_limit:fixedIn?'101':'105',min_output:fixedIn?'95':'97',
       hops:[{pool_id:first,zero_for_one:true},{pool_id:second,zero_for_one:false}]
     }]};
@@ -62,5 +68,19 @@ for(const quoteKind of ['EXACT_IN','EXACT_OUT']){
       [start,swap(second,recipient,-94,99)],
       [swap(first,fixedIn?router:second,106,-99),end]
     ]) assert.throws(()=>amounts(logs));
+    const payment=transfer(sell,payer,first,101),payout=transfer(buy,second,recipient,97);
+    const intermediate=transfer(middle,first,fixedIn?router:second,99);
+    const events=fixedIn?[intermediate,payment,start,payout,transfer(middle,router,second,99),end]:
+      [payout,intermediate,payment,start,end];
+    const check=logs=>v3SwapAmounts(template,recipient,logs,chain);
+    assert.deepEqual(check(events),{spent:101n,received:97n});
+    for(const bad of [
+      transfer(middle,first,fixedIn?second:router,99),transfer(middle,first,fixedIn?router:second,98),
+      transfer(sell,first,fixedIn?router:second,99)
+    ]) assert.throws(()=>check(events.map(e=>e===intermediate?bad:e)));
+    assert.throws(()=>check([events[1],events[0],...events.slice(2)]));
+    assert.throws(()=>check([start,...events.filter(e=>e!==start)]));
+    assert.throws(()=>check(events.filter(e=>e!==payment)));
+    assert.throws(()=>check([...events,payout]));
   });
 }

@@ -775,7 +775,7 @@ $('preparedWalletConnect').addEventListener('click',async()=>{
     const provider=window.ethereum;
     if(!window.isSecureContext || !provider?.request || !provider.on || !provider.removeListener)
       throw new Error();
-    const {connectPancakeWallet,signPancakeTransaction}=await import('./evm-wallet.js?v=v3-receipt');
+    const {connectPancakeWallet,signPancakeTransaction}=await import('./evm-wallet.js?v=v3-block-receipts');
     if(preparedWallet!==wallet) return;
     const {account,chainKey}=await connectPancakeWallet(provider);
     if(preparedWallet!==wallet) return;
@@ -984,7 +984,7 @@ async function reviewV3Template(q,template){
     if(provider.on && provider.removeListener){
       for(const event of walletEvents) provider.on(event,onChange);
     }
-    const {verifyV3WalletTemplate}=await import('./evm-wallet.js?v=v3-receipt');
+    const {verifyV3WalletTemplate}=await import('./evm-wallet.js?v=v3-block-receipts');
     if(!checkCurrent()) throw new Error('交易条件已变化');
     const block=await verifyV3WalletTemplate(provider,template,q,chain(),checkCurrent);
     if(!checkCurrent()) throw new Error('交易条件已变化');
@@ -1175,7 +1175,7 @@ v3Check.addEventListener('click',async()=>{
     }
     if(provider.on && provider.removeListener) for(const event of walletEvents) provider.on(event,onChange);
     v3Status.textContent='正在向钱包节点查询回执与历史状态…';
-    const {reviewV3Receipt}=await import('./evm-wallet.js?v=v3-receipt');
+    const {reviewV3Receipt}=await import('./evm-wallet.js?v=v3-block-receipts');
     if(!current()) throw new Error();
     const r=await reviewV3Receipt(provider,template,quote,view,hash,current);
     if(!current()) throw new Error();
@@ -1184,11 +1184,12 @@ v3Check.addEventListener('click',async()=>{
     v3Status.textContent=r.status==='PENDING'
       ? summary+' · 暂无回执，无法确认交易是否已提交，请稍后重查。'
       : summary+' · '+(r.status==='SUCCESS'?'执行成功':'交易已回滚')+
-        ' · 区块 '+r.blockNumber+' · '+r.blockHash+' · 付款人 '+b.caller+' 实付 '+r.spent+'（'+b.sellToken+
+        ' · 区块 '+r.blockNumber+' · '+r.blockHash+' · 块内交易索引 '+r.transactionIndex+'（从 0 开始，共 '+r.transactionCount+' 笔）'+
+        ' · 付款人 '+b.caller+' 实付 '+r.spent+'（'+b.sellToken+
         '），未使用额度 '+r.unusedInput+' · 收款人 '+b.recipient+' 实收 '+r.received+'（'+b.buyToken+
         '），均为最小单位 · 回执 Gas 费 '+r.feeWei+' wei · 尚未确认最终性。';
   }catch{
-    if(seq===v3ReceiptSeq) v3Status.textContent=validated?'核账失败，请核对网络、节点历史查询能力及交易内容。':'核账包无效或与原文件摘要不符。';
+    if(seq===v3ReceiptSeq) v3Status.textContent=validated?'核账失败，请核对网络、历史状态和区块回执是否完整，以及余额变化能否归因。':'核账包无效或与原文件摘要不符。';
   }finally{
     if(provider?.on && provider.removeListener) for(const event of walletEvents){
       try{provider.removeListener(event,onChange);}catch{ /* Listener only affects this review. */ }
@@ -2058,7 +2059,7 @@ reg('Connect').addEventListener('click',async()=>{
       reg('Wallet').textContent='请在安全页面连接浏览器钱包，或使用手动签名。';
       return;
     }
-    const {connectEvmWallet,signEvmTransaction}=await import('./evm-wallet.js?v=v3-receipt');
+    const {connectEvmWallet,signEvmTransaction}=await import('./evm-wallet.js?v=v3-block-receipts');
     if(evmWallet!==wallet) return;
     const {account,chainKey}=await connectEvmWallet(provider);
     if(evmWallet!==wallet) return;

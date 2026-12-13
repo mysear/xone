@@ -46,13 +46,24 @@ async function bank(provider) {
   const routerArtifact = artifact('v3-periphery','SwapRouter',
     'c3eb42a951dbe00277660ba47304ed41cf1bde67e98b8a952f7f22c917d6fb02');
   const helpers = fs.readFileSync(path.join(__dirname,'../reference/v3-exact-out/Reference.sol'),'utf8');
+  // Preserve the original bytecode and gas baselines outside receipt tests.
+  const tokenBase=checkBuild?`contract ApprovedToken {
+ mapping(address=>uint256) public balanceOf;
+ event Transfer(address indexed from,address indexed to,uint256 amount);
+ function mint(address to,uint256 n)external {
+   require(balanceOf[to]+n>=balanceOf[to]);balanceOf[to]+=n;emit Transfer(address(0),to,n);
+ }
+ function transfer(address to,uint256 n)external returns(bool){
+   require(balanceOf[msg.sender]>=n && balanceOf[to]+n>=balanceOf[to]);
+   balanceOf[msg.sender]-=n;balanceOf[to]+=n;emit Transfer(msg.sender,to,n);return true;
+ }`:'contract ApprovedToken is ReferenceToken {';
   const source = helpers + `
-contract ApprovedToken is ReferenceToken {
+${tokenBase}
  mapping(address=>mapping(address=>uint256)) public allowance;
  function approve(address to,uint256 n) external returns(bool){allowance[msg.sender][to]=n;return true;}
  function transferFrom(address from,address to,uint256 n) external returns(bool){
    require(allowance[from][msg.sender]>=n && balanceOf[from]>=n && balanceOf[to]+n>=balanceOf[to]);
-   allowance[from][msg.sender]-=n;balanceOf[from]-=n;balanceOf[to]+=n;return true;
+   allowance[from][msg.sender]-=n;balanceOf[from]-=n;balanceOf[to]+=n;${checkBuild?'emit Transfer(from,to,n);':''}return true;
  }
 }`;
   const compiled = JSON.parse(solc.compile(JSON.stringify({language:'Solidity',
@@ -450,7 +461,8 @@ async function verifyBuild(provider,setup,ready,record,sim,winner) {
     assert.equal(await v3BuildMatches(changed,q,from,view),false,name);
   }
   const {reviewV3InVm}=await import('../../../frontend/test/v3-wallet-vm.mjs');
-  const wallet=await reviewV3InVm(provider,build,q,view,record.tokens);
+  const wallet=await reviewV3InVm(provider,build,q,view,record.tokens,
+    samples=>save(prefix+'-receipts.json',samples));
   const returns=build.legs.map(leg=>abi.encode(['uint256'],[exactOut?leg.quoted_input:leg.quoted_output]));
   assert.equal(wallet.output,returns.length===1?returns[0]:abi.encode(['bytes[]'],[returns]));
   return {prefix,buildHash,conflicts,mutationsRejected:Object.keys(mutations),callerMismatchRejected:true,wallet};

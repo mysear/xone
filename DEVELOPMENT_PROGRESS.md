@@ -2454,6 +2454,13 @@ BSC 钱包返回签名后再次核对后继区块与模拟摘要。核签与登�
 - [单池](integration/artifacts/local/execution-round75.tvGRoZ/g75single/replay/report.json) 与 [双池拆单](integration/artifacts/local/execution-round75.tvGRoZ/g75split/replay/report.json) 各 4 笔，每笔在独立 Ganache 快照上分别成交和回滚。共 16 个结果，拒绝 104 次异常，含多交易区块、父块余额偏差及重组。8 组浏览器回放验证过期恢复、文件摘要不符、最高区块篡改、取消及暂无回执。前端 158 项单测通过，含双跳合成日志和交易编码向量。
 - 仅在受控本地链执行，未向公共网络广播。依赖单节点历史状态，未验证公共钱包、Nitro 或最终性。多交易区块的逐笔归因仍待开发。
 
+### 真实兑换第七十六轮（2026-12-13）
+
+标准 V3 外部核账支持同一区块的其他代币转账。按区块哈希取完整回执，节点明确不支持时按交易哈希分批读取。校验区块内交易顺序、日志索引、累计 Gas、目标逐跳 Swap 与 Transfer、全块转账净额及历史余额。原生币余额与 nonce 仍须能归因于目标交易。页面显示目标交易索引和区块内交易总数。
+
+- [单池](integration/artifacts/local/execution-round76.uVG9q4/g76single/replay/report.json) 与 [双池](integration/artifacts/local/execution-round76.uVG9q4/g76split/replay/report.json) 共 8 笔模板，分别在单交易和三交易区块验证成功及回滚。独立复算 16 个多交易结果，排除额外卖币 7、买币 11 个原子单位。核对 68 条日志的 Ganache 局部索引与整块索引转换，单笔及多笔区块拒绝 288 次异常。8 组浏览器复验批量和逐笔读取，前端 158 项单测通过。
+- 当前要求标准转账语义及可查历史状态，最多 4096 笔，15 秒超时。受控 Ganache 测试使用整块日志校正本地回执索引。未验证公共钱包、Nitro 或最终性。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)
