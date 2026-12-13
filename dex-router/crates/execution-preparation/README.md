@@ -93,6 +93,20 @@ DirectV2 signed transaction verifier, together with `component`,
 `fundingObservation` and `feeContext`. This call leaves the Router02
 and Pancake V3 worker preparation cache unchanged.
 
+Retain the pool's `execution.directV2Router` from the same quote view.
+Match the response's executor and pool state hash to this entry. Use the
+sell token address to look up its runtime digest and allowance mode in
+`tokenCodeSha256` and `allowanceModes`. Discard a preparation when the
+view changes or the quote expires.
+
+For Base and Optimism, check the oracle digest and the fee breakdown in
+`opFees`. The reserve adds the execution reserve, the L1 upper bound
+and the operator fee. The L1 estimate is informational and must not be
+added again. A budget below this sum fails with
+`PREPARATION_EVM_FEE_BUDGET`. Insufficient native balance yields a
+blocked preparation without a transaction. An earlier funding blocker
+can prevent the oracle calls, in which case `opFees` is null.
+
 The caller must approve the executor for the actual input. For ExactOut,
 the unspent portion of the input budget stays with the payer. A funding
 blocker yields no unsigned transaction. A ready response describes a

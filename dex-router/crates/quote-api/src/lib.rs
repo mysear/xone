@@ -3731,6 +3731,8 @@ async fn quote_options(
                     entry["execution"]["directV2Preparation"] = true.into();
                     entry["execution"]["directV2PreparationEndpoint"] =
                         direct_v2_preparation::ENDPOINT.into();
+                    entry["execution"]["directV2Router"] =
+                        direct_v2_preparation::describe_router(&api, pool).map_err(failure)?;
                 }
                 if evm_preparation {
                     entry["execution"]["evmRouter"] =

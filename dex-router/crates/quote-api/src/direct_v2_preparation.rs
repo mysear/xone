@@ -53,6 +53,48 @@ pub(super) fn available(api: &Api, pool: &Pool) -> bool {
     }
 }
 
+fn executor(key: &str, cfg: &xone_config::DirectV2PreparationConfig) -> Executor {
+    Executor {
+        chain_key: key.to_owned(),
+        target: cfg.executor.clone(),
+        code_sha256: cfg.executor_code_sha256.clone(),
+    }
+}
+
+// Publish only the pins needed to check this pool's preflight in either direction.
+pub(super) fn describe_router(api: &Api, pool: &Pool) -> Result<Value> {
+    let missing = || err("EVM_PREPARATION_NOT_CONFIGURED");
+    let cfg = api
+        .config
+        .config
+        .api
+        .direct_v2_preparation
+        .get(&pool.chain_key)
+        .ok_or_else(missing)?;
+    let mode = |token: &str| {
+        if cfg.max_allowance_code_sha256.contains_key(token) {
+            direct_v2::AllowanceMode::PreserveMax
+        } else {
+            direct_v2::AllowanceMode::Decrement
+        }
+    };
+    Ok(json!({
+        "executor": executor(&pool.chain_key, cfg),
+        "poolStateHash": hash(pool)?,
+        "poolCodeSha256": cfg.pool_code_sha256.get(&pool.pool_id).ok_or_else(missing)?,
+        "factoryCodeSha256": cfg.factory_code_sha256,
+        "opOracleCodeSha256": cfg.op_oracle_code_sha256,
+        "tokenCodeSha256": {
+            (pool.token0.as_str()): cfg.token_code_sha256.get(&pool.token0).ok_or_else(missing)?,
+            (pool.token1.as_str()): cfg.token_code_sha256.get(&pool.token1).ok_or_else(missing)?,
+        },
+        "allowanceModes": {
+            (pool.token0.as_str()): mode(&pool.token0),
+            (pool.token1.as_str()): mode(&pool.token1),
+        }
+    }))
+}
+
 fn config(api: &Api, key: &str) -> Result<direct_v2::Config> {
     let settings = &api.config.config;
     let missing = || err("EVM_PREPARATION_NOT_CONFIGURED");
@@ -73,11 +115,7 @@ fn config(api: &Api, key: &str) -> Result<direct_v2::Config> {
     Ok(direct_v2::Config {
         url: url.clone(),
         genesis_hash: chain.genesis_hash.clone(),
-        executor: Executor {
-            chain_key: key.to_owned(),
-            target: cfg.executor.clone(),
-            code_sha256: cfg.executor_code_sha256.clone(),
-        },
+        executor: executor(key, cfg),
         token_code_sha256: cfg.token_code_sha256.clone(),
         max_allowance_code_sha256: cfg.max_allowance_code_sha256.clone(),
         pool_code_sha256: cfg.pool_code_sha256.clone(),

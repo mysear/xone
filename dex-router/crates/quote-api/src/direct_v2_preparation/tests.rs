@@ -1,5 +1,8 @@
 //! Real HTTP handler against a controlled BSC node. The RPC verifies the
 //! submitted calldata; it does not claim execution or broadcast.
+mod rollup;
+mod rollup_node;
+
 use crate::Api;
 use axum::{
     body::{to_bytes, Body},
@@ -81,6 +84,7 @@ struct Node {
     header: Value,
     allowance: u64,
     swaps: Vec<Value>,
+    on_swap: Option<Box<dyn FnOnce() + Send>>,
 }
 
 fn address_word(a: &str) -> String {
@@ -95,6 +99,9 @@ impl Node {
             assert_eq!(call["from"], CALLER);
             assert!(data.starts_with("0x8fa8cf48"));
             self.swaps.push(call.clone());
+            if let Some(change) = self.on_swap.take() {
+                change();
+            }
             return json!("0x");
         }
         let word = match (to, data) {
@@ -230,10 +237,20 @@ async fn quote(api: &Api, exact_out: bool) -> Value {
 }
 
 async fn prepare(api: &Api, id: &str, authorized: bool, fees: &Value) -> (StatusCode, Value) {
+    prepare_as(
+        api,
+        id,
+        authorized.then_some(api.config.token.as_str()),
+        fees,
+    )
+    .await
+}
+
+async fn prepare_as(api: &Api, id: &str, token: Option<&str>, fees: &Value) -> (StatusCode, Value) {
     let mut request = Request::post(format!("/v1/quotes/{id}/prepare-direct-v2"))
         .header("content-type", "application/json");
-    if authorized {
-        request = request.header("authorization", format!("Bearer {}", api.config.token));
+    if let Some(token) = token {
+        request = request.header("authorization", format!("Bearer {token}"));
     }
     let response = api
         .handler()
@@ -258,9 +275,13 @@ async fn options(api: &Api, token: &str, visible: bool) {
     assert_eq!(res.status(), StatusCode::OK);
     let data: Value =
         serde_json::from_slice(&to_bytes(res.into_body(), 2 << 20).await.unwrap()).unwrap();
+    let config = &api.config.config;
+    let chain = &config.chains[0].key;
+    let view = api.replica.view(chain).unwrap();
+    let pair = &view.pools[0];
     let pool = &data["chains"][0]["pools"][0];
     // Confirm the pool is visible, even when preparation is withheld.
-    assert_eq!(pool["poolId"], PAIR);
+    assert_eq!(pool["poolId"], pair.pool_id);
     assert_eq!(pool["available"], true);
     let execution = &pool["execution"];
     if visible {
@@ -269,9 +290,40 @@ async fn options(api: &Api, token: &str, visible: bool) {
             execution["directV2PreparationEndpoint"],
             "/v1/quotes/{id}/prepare-direct-v2"
         );
+        let cfg = &config.api.direct_v2_preparation[chain];
+        let mut pins = json!({});
+        let mut modes = json!({});
+        for address in [pair.token0.as_str(), pair.token1.as_str()] {
+            pins[address] = json!(cfg.token_code_sha256[address]);
+            modes[address] = if cfg.max_allowance_code_sha256.contains_key(address) {
+                "PRESERVE_MAX"
+            } else {
+                "DECREMENT"
+            }
+            .into();
+        }
+        if chain != "evm:56" {
+            assert_eq!(
+                execution["directV2Router"]["opOracleCodeSha256"],
+                digest(&[0x60, 6])
+            );
+        }
+        assert_eq!(
+            execution["directV2Router"],
+            json!({
+                "executor":{"chain_key":chain,"target":cfg.executor,"code_sha256":cfg.executor_code_sha256},
+                "poolStateHash":hash(pair).unwrap(),
+                "poolCodeSha256":cfg.pool_code_sha256[&pair.pool_id],
+                "factoryCodeSha256":cfg.factory_code_sha256,
+                "opOracleCodeSha256":cfg.op_oracle_code_sha256,
+                "tokenCodeSha256":pins,
+                "allowanceModes":modes
+            })
+        );
     } else {
         assert!(execution.get("directV2Preparation").is_none());
         assert!(execution.get("directV2PreparationEndpoint").is_none());
+        assert!(execution.get("directV2Router").is_none());
     }
 }
 
@@ -281,8 +333,30 @@ async fn catalog_requires_matching_pool_and_admin() {
     let unconfigured = api(snapshot(), url.into(), false);
     options(&unconfigured, &unconfigured.config.token, false).await;
     let mut configured = api(snapshot(), url.into(), true);
+    // Additional configured assets must not leak into this pair's descriptor.
+    let cfg = Arc::make_mut(&mut configured.config)
+        .config
+        .api
+        .direct_v2_preparation
+        .get_mut("evm:56")
+        .unwrap();
+    let other = format!("0x{:040x}", 90);
+    cfg.token_code_sha256
+        .insert(other.clone(), digest(&[0x60, 3]));
+    cfg.max_allowance_code_sha256
+        .insert(other, digest(&[0x60, 3]));
     options(&configured, &configured.config.token, true).await;
     options(&configured, TENANT, false).await;
+    let q = quote(&configured, false).await;
+    let (status, body) = prepare_as(
+        &configured,
+        q["quoteId"].as_str().unwrap(),
+        Some(TENANT),
+        &fees(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"], "TENANT_POLICY_DENIED");
     // Another pool with the same runtime must not admit this address.
     let settings = Arc::make_mut(&mut configured.config)
         .config
@@ -316,8 +390,7 @@ async fn rejects_unconfigured_unauthorized_invalid_and_expired_requests() {
     );
 }
 
-#[tokio::test]
-async fn prepares_exact_spend_and_blocks_insufficient_approval() {
+async fn loopback() -> (Api, Arc<Mutex<Node>>, tokio::task::JoinHandle<()>) {
     let s = snapshot();
     let b = &s.reference.block;
     let (factory, pair) = runtimes();
@@ -326,6 +399,7 @@ async fn prepares_exact_spend_and_blocks_insufficient_approval() {
         pair,
         allowance: 0,
         swaps: vec![],
+        on_swap: None,
         header: json!({
             "hash":b.hash,"parentHash":b.parent_hash,"number":format!("0x{:x}",b.number_or_slot),
             "timestamp":format!("0x{:x}",b.timestamp_ms/1000),"stateRoot":format!("0x{:064x}",7),"baseFeePerGas":"0x1"
@@ -339,6 +413,60 @@ async fn prepares_exact_spend_and_blocks_insufficient_approval() {
     );
     let app = Router::new().route("/", post(rpc)).with_state(node.clone());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (api, node, server)
+}
+
+#[tokio::test]
+async fn discards_ready_wire_if_quote_or_view_changes_during_rpc() {
+    let (api, node, server) = loopback().await;
+    for replace_view in [false, true] {
+        let q = quote(&api, replace_view).await;
+        let id = q["quoteId"].as_str().unwrap().to_owned();
+        // Change the cache or replica inside the successful executor eth_call,
+        // after the first quote check but before the RPC response reaches the API.
+        {
+            let mut n = node.lock().unwrap();
+            n.allowance = 50_000;
+            let shared = api.clone();
+            let key = id.clone();
+            n.on_swap = Some(Box::new(move || {
+                if replace_view {
+                    let mut next = snapshot();
+                    next.reference.online_generation += 1;
+                    next.reference.journal_seq += 1;
+                    shared.replica.install_baseline(next).unwrap();
+                } else {
+                    assert!(shared.cache.lock().unwrap().remove(&key).is_some());
+                }
+            }));
+        }
+        let (status, body) = prepare(&api, &id, true, &fees()).await;
+        assert!(!status.is_success());
+        if replace_view {
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(body["error"], "SNAPSHOT_REORGED");
+        } else {
+            assert_eq!(body["error"], "UNKNOWN_QUOTE");
+        }
+        for field in [
+            "transaction",
+            "unsignedTransaction",
+            "component",
+            "preparationHash",
+        ] {
+            assert!(body.get(field).is_none());
+        }
+        let mut n = node.lock().unwrap();
+        assert!(n.on_swap.is_none());
+        assert_eq!(n.swaps.len(), 1);
+        n.swaps.clear();
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn prepares_exact_spend_and_blocks_insufficient_approval() {
+    let (api, node, server) = loopback().await;
     for exact_out in [false, true] {
         let q = quote(&api, exact_out).await;
         let id = q["quoteId"].as_str().unwrap();

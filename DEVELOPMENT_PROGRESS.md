@@ -2622,6 +2622,13 @@ DirectV2Swap 按卖出代币地址和运行码摘要配置最大授权规则。�
 - Router 构建通过。[接口与授权测试](integration/artifacts/local/execution-round99.6aJjHK/h99unit.log) 7 项通过、1 项忽略，配置 20 项、既有 EVM 准备接口集成 6 项通过。覆盖两种报价的调用数据、授权刚好及少一、过期、鉴权和池级能力展示。
 - 本轮 HTTP 测试使用 BSC 本机模拟 RPC，归档核对工厂与池运行码，节点返回模拟调用结果。Base 和 Optimism 的 HTTP 费用路径、实际执行及公网结算仍待验收。
 
+### 真实兑换第一百轮（2026-12-14）
+
+管理员的可用池新增 `execution.directV2Router`，按池提供执行器、池状态、合约代码摘要、两种代币的授权规则与 OP 预言机摘要。普通租户不能使用该准备入口。节点调用期间逐出报价或替换视图时，接口丢弃已生成的待签名交易。
+
+- [接口复验](integration/artifacts/local/execution-round100.mkuqwb/g100unit.log)覆盖 Base 和 Optimism 双方向 ExactIn、ExactOut 共 8 组，独立编码未签名 Type 2 交易和三次费用调用，核对预留与准备摘要。两链各验证预算不足、原生余额不足、授权不足、预言机代码变化、L1 上界异常和池费率变化。相关单测 10 项通过、1 项忽略，[原接口集成](integration/artifacts/local/execution-round100.mkuqwb/f100integration.log) 6 项通过，Router 构建通过。
+- 本机 HTTP 测试读取归档工厂与实现运行码，区块、余额、预言机费率和调用结果为受控输入。未向公网广播，实际收录和扣费仍待验。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)
