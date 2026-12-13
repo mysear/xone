@@ -244,20 +244,18 @@ async function v3Preflight(provider,template,quote,chain,checkCurrent,expiresAtM
   return {number:String(number),hash:head.hash};
 }
 
-// Read-only EIP-1193 check. Never request accounts or promote the downloaded
-// template to a signed, ready or independently settled transaction.
-export async function verifyV3WalletTemplate(provider,template,quote,chain,current){
-  const expiresAtMs=Math.floor(quote.validity.expiresAtMs/1000)*1000;
+async function timedPreflight(provider,preflight,args,expiresAt,current){
+  const expiresAtMs=Math.floor(expiresAt/1000)*1000;
   let timer,closed=false;
   function checkCurrent(){
     if(closed || current()!==true || !Number.isSafeInteger(expiresAtMs) || Date.now()>=expiresAtMs)
       throw new Error('交易已变化或过期，请重新复查。');
   }
   checkCurrent();
-  const snapshot=structuredClone([template,quote,chain]);
+  const snapshot=structuredClone(args);
   try{
     const result=await Promise.race([
-      v3Preflight(provider,...snapshot,checkCurrent,expiresAtMs),
+      preflight(provider,...snapshot,checkCurrent,expiresAtMs),
       new Promise((_,reject)=>{
         timer=setTimeout(()=>reject(new Error('钱包节点复查超时，请重新取价。')),Math.min(10000,expiresAtMs-Date.now()));
       })
@@ -268,6 +266,86 @@ export async function verifyV3WalletTemplate(provider,template,quote,chain,curre
     closed=true;
     clearTimeout(timer);
   }
+}
+
+// Read-only EIP-1193 checks. Never request accounts or promote the downloaded
+// template to a signed, ready or independently settled transaction.
+export async function verifyV3WalletTemplate(provider,template,quote,chain,current){
+  return timedPreflight(provider,v3Preflight,[template,quote,chain],quote.validity.expiresAtMs,current);
+}
+
+export async function verifyRouter02Wallet(provider,p,q,fields,chain,fees,current){
+  return timedPreflight(provider,router02Preflight,[p,q,fields,chain,fees],q.validity.expiresAtMs,current);
+}
+
+async function router02Preflight(provider,p,q,fields,chain,fees,check,expiresAtMs){
+  verify(p.ready===true && p.executionAdapterVersion==='uniswap-v2-router02/1.1.0-beta.0' &&
+    await evmPreparationMatches(p,q,fields,chain,fees));
+  check();
+  const tx=p.transaction,{from,to}=tx,{executor}=p.binding;
+  const snapshot=q.snapshotRef.block,height=BigInt(snapshot.number_or_slot);
+  const captured=tag=>p.rpcObservations.filter(r=>r.method==='eth_getBlockByNumber' &&
+    r.params.length===2 && r.params[0]===tag && r.params[1]===false).map(r=>r.result);
+  const origins=captured('0x0'),[quoted]=captured(quantity(height));
+  verify(height>0n && origins.length===1 && origins[0].number==='0x0' && validHash(origins[0].hash) &&
+    validHash(snapshot.hash) && validHash(snapshot.parent_hash) && snapshot.hash!==snapshot.parent_hash &&
+    snapshot.hash!==origins[0].hash && snapshot.chain_key===q.chainKey);
+  const block=tag=>request(provider,'eth_getBlockByNumber',[tag,false]);
+  const references=()=>Promise.all([request(provider,'eth_chainId'),block('0x0'),block(quantity(height))]);
+  const [[id,origin,anchor],head]=await Promise.all([references(),block('latest')]);
+  check();
+  const same=(a,b)=>['number','hash','parentHash','timestamp','stateRoot','baseFeePerGas'].every(k=>a[k]===b[k]);
+  const number=rpcInteger(head.number),time=rpcInteger(head.timestamp);
+  verify(rpcInteger(id)===BigInt(tx.chainId) && origin.number==='0x0' && origin.hash===origins[0].hash &&
+    same(anchor,quoted) && [head.hash,head.parentHash,head.stateRoot].every(validHash) &&
+    head.hash!==head.parentHash && head.hash!==origin.hash && number>=height &&
+    (number===height)===(head.hash===anchor.hash) && (number!==height || same(head,anchor)) &&
+    (number===height+1n)===(head.parentHash===anchor.hash) && time>=rpcInteger(anchor.timestamp) &&
+    time*1000n<BigInt(expiresAtMs) && (q.validity.maxBlock==null || number<=BigInt(q.validity.maxBlock)) &&
+    rpcInteger(head.baseFeePerGas,256)<=BigInt(tx.maxFeePerGas) && rpcInteger(head.gasLimit)>=BigInt(tx.gas));
+
+  const pinned=pinnedReader(provider,head.hash);
+  const pending=()=>request(provider,'eth_getTransactionCount',[from,'pending']);
+  const word=n=>BigInt(n).toString(16).padStart(64,'0');
+  const read=data=>pinned('eth_call',{from,to:q.executionBinding.sellToken,data});
+  const pins=new Map([[to,executor.code_sha256],[executor.factory,executor.factory_code_sha256]]);
+  for(const pool of evmPreparationPools(q,chain)){
+    for(const token of [pool.token0,pool.token1]) pins.set(token,pool.execution.evmRouter.tokenCodeSha256[token]);
+  }
+  const [nonce,next,balance,code,funds,allowance,factory]=await Promise.all([
+    pinned('eth_getTransactionCount',from),pending(),pinned('eth_getBalance',from),pinned('eth_getCode',from),
+    read('0x70a08231'+word(from)),read('0xdd62ed3e'+word(from)+word(to)),
+    pinned('eth_call',{from,to,data:'0xc45a0155'}),
+    ...Array.from(pins,async([address,digest])=>verify(await runtimeDigest(await pinned('eth_getCode',address))===digest))
+  ]);
+  check();
+  const limit=BigInt(p.inputLimit);
+  verify(code==='0x' && rpcInteger(nonce)===BigInt(tx.nonce) && rpcInteger(next)===BigInt(tx.nonce) &&
+    rpcInteger(balance,256)>=BigInt(p.maxNetworkFee) && tokenQuantity(funds)>=limit &&
+    tokenQuantity(allowance)>=limit && tokenQuantity(factory)===BigInt(executor.factory));
+
+  const route=q.routes[0],{tokens}=route.path??route;
+  const output=await pinned('eth_call',tx);
+  check();
+  verify(typeof output==='string' && output.length===2+64*(tokens.length+2) && /^0x[0-9a-f]+$/i.test(output));
+  const raw=output.toLowerCase();
+  verify(raw.startsWith('0x'+word(32)+word(tokens.length)+word(q.consumedIn)) && raw.endsWith(word(q.grossBuyAmount)));
+  if(q.kind==='EXACT_OUT'){
+    verify(route.amounts.length===tokens.length && raw==='0x'+[32,tokens.length,...route.amounts].map(word).join(''));
+  }else if(tokens.length>2){
+    // ExactIn binds the endpoints. Compare all intermediate amounts with
+    // getAmountsOut(uint256,address[]) on the same pinned Router.
+    const data='0xd06ca61f'+[q.consumedIn,64,tokens.length,...tokens].map(word).join('');
+    const amounts=await pinned('eth_call',{from,to,data});
+    check();
+    verify(typeof amounts==='string' && amounts.length===raw.length && amounts.toLowerCase()===raw);
+    for(let i=1;i<tokens.length-1;i++) verify(raw.slice(2+(i+2)*64,2+(i+3)*64)!==word(0));
+  }
+  const [[network,genesis,reference],canonical,last]=await Promise.all([references(),block(quantity(number)),pending()]);
+  check();
+  verify(network===id && genesis.number===origin.number && genesis.hash===origin.hash && same(reference,anchor) &&
+    same(canonical,head) && canonical.gasLimit===head.gasLimit && rpcInteger(last)===BigInt(tx.nonce));
+  return {number:String(number),hash:head.hash,spent:q.consumedIn,received:q.grossBuyAmount};
 }
 
 const order=0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;

@@ -15,6 +15,8 @@ const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../..');
 const output=process.env.XONE_EVM_PREPARED_BROWSER_OUTPUT||path.join(root,'integration/artifacts/local/evm-prepared-browser');
 await mkdir(output,{recursive:true});
 const allowed={'/':'index.html','/src/app.js':'src/app.js','/src/model.js':'src/model.js','/src/wallet.js':'src/wallet.js','/src/styles.css':'src/styles.css'};
+allowed['/src/evm-wallet.js']='src/evm-wallet.js';
+allowed['/src/keccak.js']='src/keccak.js';
 const server=createServer(async(req,res)=>{try{const file=allowed[new URL(req.url,'http://local').pathname];if(!file){res.writeHead(404);return res.end();}res.setHeader('Content-Type',file.endsWith('.js')?'application/javascript':file.endsWith('.css')?'text/css':'text/html');res.end(await readFile(path.join(root,'frontend',file)));}catch{res.writeHead(500);res.end();}});
 await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));const origin=`http://127.0.0.1:${server.address().port}`;
 const target=process.env.CARGO_TARGET_DIR||path.join(root,'integration/.runtime/design-review-target');
@@ -115,6 +117,104 @@ async function checkReplays(kind,response,evidence,envelope,committed,expected){
   assert.equal(await replay(evidence,'restored'),expected);
   report.checks.push(`${kind}_valid_retry_replaces_previous_failure`);
  }finally{await page.unroute(url,intercept);}
+}
+// Replay the retained bank reads captured by the real preparation endpoint.
+// Only the complete type-2 call comes from the independent worker.
+async function checkRouterWallet(kind,q,p,e){
+ const button='#router02WalletCheck',status='#router02WalletStatus';
+ const {actual_input_consumed:spent,actual_buy_amount:received,execution}=e.outcome;
+ const word=n=>BigInt(n).toString(16).padStart(64,'0');
+ assert.equal(execution.output,'0x'+[32,2,spent,received].map(word).join(''));
+ const block=q.snapshotRef.block;
+ assert(await page.isVisible(button));
+ await page.evaluate(({rows,tx,executor,token,limit,anchor,output})=>{
+  const key=value=>JSON.stringify(value,(_,x)=>x && typeof x==='object' && !Array.isArray(x)
+   ?Object.fromEntries(Object.keys(x).sort().map(k=>[k,x[k]])):x);
+  const values=new Map(rows.map(r=>[key([r.method,r.params]),r.result]));
+  const codeTargets=new Map([[tx.from,'callerCode'],[tx.to,'routerCode'],[executor.factory,'factoryCode'],[token,'tokenCode']]);
+  const height='0x'+BigInt(anchor.number_or_slot).toString(16);
+  const belowLimit='0x'+(BigInt(limit)-1n).toString(16).padStart(64,'0');
+  window.routerWalletRun=mode=>{
+   const log=window.routerWalletLog={unexpected:[],changes:[],controls:[],reads:[]};
+   function change(label,value,bad){
+    log.reads.push(label);
+    if(label!==mode)return value;
+    log.changes.push(label);
+    return bad;
+   }
+   function unexpected(method){
+    log.unexpected.push(method);
+    throw Error('Unexpected RPC');
+   }
+   const listeners=new Map();
+   window.routerWalletChange=()=>listeners.get('chainChanged')?.('0x1');
+   window.ethereum={on:(event,fn)=>listeners.set(event,fn),
+    removeListener(event,fn){if(listeners.get(event)===fn)listeners.delete(event);},
+    request:async({method,params=[]})=>{
+    const [arg,pin]=params;
+    if(method==='eth_chainId')return change('chain',values.get(key([method,params])),'0x1');
+    if(method==='eth_getBlockByNumber'){
+     const tag=arg==='latest'?height:arg;
+     const header=values.get(key([method,[tag,false]]));
+     if(!header || pin!==false)return unexpected(method);
+     const label=tag==='0x0'?'genesis':arg==='latest'?'head':'anchor';
+     return change(label,header,{...header,hash:'0x'+'ab'.repeat(32)});
+    }
+    if(method==='eth_getTransactionCount' && pin==='pending' && arg===tx.from){
+     const label=log.reads.includes('pending')?'latePending':'pending';
+     return change(label,values.get(key([method,params])),'0x0');
+    }
+    if(!['eth_getBalance','eth_getTransactionCount','eth_getCode','eth_call'].includes(method) ||
+       pin?.requireCanonical!==true || !pin.blockHash)return unexpected(method);
+    if(pin.blockHash!==anchor.hash){
+     log.controls.push(method);
+     if(mode==='ignorePin' && method==='eth_call')return change('ignorePin',null,'0x');
+     throw Object.assign(Error('unknown block'),{code:-32000});
+    }
+    if(method==='eth_call' && arg.data===tx.data){
+     if(key(arg)!==key(tx))return unexpected('type2Transaction');
+     const wrong=output.slice(0,-64)+(BigInt('0x'+output.slice(-64))+1n).toString(16).padStart(64,'0');
+     return change('returnAmount',change('trailingData',output,output+'00'),wrong);
+    }
+    const value=values.get(key([method,params]));
+    if(typeof value!=='string')return unexpected(method);
+    if(method==='eth_getCode')return change(codeTargets.get(arg)??'otherCode',value,'0x6000');
+    if(method==='eth_getBalance')return change('nativeBalance',value,'0x0');
+    if(method==='eth_getTransactionCount')return change('confirmedNonce',value,'0x0');
+    if(arg.data.startsWith('0x70a08231'))return change('tokenBalance',value,belowLimit);
+    if(arg.data.startsWith('0xdd62ed3e'))return change('allowance',value,belowLimit);
+    if(arg.data==='0xc45a0155')return change('factoryAddress',value,'0x'+'00'.repeat(32));
+    return unexpected(method);
+   }};
+  };
+ },{rows:p.rpcObservations,tx:p.transaction,executor:p.binding.executor,token:p.fundingObservation.sell_token,
+   limit:p.inputLimit,anchor:block,output:execution.output});
+ const rejected=['chain','genesis','anchor','head','callerCode','factoryCode','routerCode','tokenCode',
+  'factoryAddress','nativeBalance','confirmedNonce','pending','latePending','tokenBalance','allowance',
+  'returnAmount','trailingData','ignorePin'];
+ for(const mode of [null,...rejected,null]){
+  await page.evaluate(m=>window.routerWalletRun(m),mode);
+  await page.click(button);
+  await page.waitForFunction(()=>!document.querySelector('#router02WalletCheck').disabled);
+  const text=await page.textContent(status),log=await page.evaluate(()=>window.routerWalletLog);
+  assert.deepEqual(log.unexpected,[],kind+' '+mode+' '+log.unexpected.join(','));
+  if(mode){
+   assert(log.changes.includes(mode),kind+' '+mode+' was not exercised');
+   assert.match(text,/钱包节点只读复核失败/,kind+' '+mode);
+  }else{
+   assert.match(text,/钱包节点只读复核通过/);
+   for(const value of [block.hash,'区块 '+block.number_or_slot,'模拟返回输入 '+spent,'模拟返回输出 '+received,
+                       '未核对交易后余额','未签名、未广播'])
+    assert(text.includes(value),text);
+   for(const read of rejected.filter(label=>label!=='ignorePin'))assert(log.reads.includes(read),read);
+   assert.deepEqual(new Set(log.controls),new Set(['eth_getBalance','eth_getCode','eth_getTransactionCount','eth_call']));
+  }
+ }
+ await page.evaluate(()=>window.routerWalletChange());
+ assert.match(await page.textContent(status),/钱包状态已变化/);
+ assert(await page.isDisabled('#walletSign') && await page.isDisabled('#walletSubmit'));
+ report.rejected[kind+'_wallet']=rejected;
+ report.checks.push(kind+'_router02_pinned_wallet_matches_worker_and_rejects_conflicts');
 }
 async function simulateWithGas(kind,gas){
  await page.fill('#evmGasLimit',String(gas));
@@ -235,11 +335,14 @@ try{
   currentPreparation=restored.p;
   assert.equal(restored.e.verification.success,true);
   assert(restored.display.includes('本地EVM独立执行通过') && !restored.display.includes('模拟未通过'));
+  await checkRouterWallet(kind,restored.q,restored.p,restored.e);
   report.checks.push(kind+'_normal_gas_recovers_after_failed_execution');
  }
  report.checks.push('changed_unsigned_wire_digest_is_rejected_by_browser');
  // Re-prepare after editing fees; the old UI result and transaction cannot survive the change.
  await page.fill('#evmPriorityFee','2');assert(await page.locator('#downloadButton').isDisabled());assert(await page.locator('#independentButton').isDisabled());report.checks.push('changed_fee_context_clears_old_wire_and_independent_evidence');
+ assert(await page.isHidden('#router02WalletReview'));
+ assert.equal(await page.textContent('#router02WalletStatus'),'');
  const prepAgain=page.waitForResponse(r=>r.url().endsWith('/prepare-evm'));await page.click('#prepareButton');const next=await (await prepAgain).json();assert.notEqual(next.preparationHash,currentPreparation.preparationHash);
  await page.waitForFunction(()=>!document.querySelector('#independentButton').disabled);
  const last=page.waitForResponse(r=>r.url().endsWith('/simulate-evm'));await page.click('#independentButton');assert.equal((await last).status(),200);await page.waitForFunction(()=>document.querySelector('#preparation').textContent.includes('本地EVM独立执行通过'));

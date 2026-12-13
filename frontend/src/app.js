@@ -51,6 +51,7 @@ function templateValidator(q) {
   return null;
 }
 function resetPreparation(message='') {
+  resetRouter02Review();
   clearPreparedVerification();
   ++state.prepareSeq;
   if(registration.pending && registration.pending===state.prepareAbort) clearRegistration('报价条件已变化，请重新取价。');
@@ -658,6 +659,10 @@ async function prepareTrade(reviewFees=false){
     if(evm) {
       $('independentButton').disabled=!prepared.ready||!evmPreparedSimulationAvailable(q,chain());
       const pools=evmPreparationPools(q,chain());
+      if(prepared.ready && prepared.executionAdapterVersion==='uniswap-v2-router02/1.1.0-beta.0' && !templateExpired(q)){
+        $('router02WalletReview').hidden=false;
+        $('router02WalletCheck').disabled=false;
+      }
       $('pancakeProofOption').hidden=$('independentButton').disabled||q.chainKey!=='evm:56'||
         pools.length!==1||pools[0].protocol!=='pancake-v3';
       if (!$('pancakeProofOption').hidden) {
@@ -973,6 +978,70 @@ $('pancakeSourceMode').addEventListener('change',()=>{
   $('independentButton').disabled=false;
   $('preparation').textContent='模拟模式已变化，请重新运行独立本地模拟。';
 });
+let router02Review=null;
+function resetRouter02Review(){
+  router02Review?.detach();
+  router02Review=null;
+  $('router02WalletReview').hidden=true;
+  $('router02WalletCheck').disabled=true;
+  $('router02WalletStatus').textContent='';
+}
+window.addEventListener('pagehide',()=>router02Review?.changed());
+$('router02WalletCheck').addEventListener('click',async()=>{
+  const button=$('router02WalletCheck'),status=$('router02WalletStatus');
+  const q=state.quote,p=state.preparation;
+  if(button.disabled || $('router02WalletReview').hidden || !q || !p?.ready) return;
+  if(templateExpired(q)) return invalidateExecution('交易报价已过期，请重新检查');
+  router02Review?.detach();
+  const provider=window.ethereum,connection=connectionRevision;
+  const changed=()=>{
+    if(router02Review!==review) return;
+    review.detach();
+    router02Review=null;
+    status.textContent='钱包状态已变化，请重新复核。';
+    button.disabled=false;
+  };
+  const review={provider,changed,detach(){
+    if(provider?.on && provider.removeListener) for(const event of walletEvents){
+      try{provider.removeListener(event,changed);}
+      catch{ /* A stale event cannot affect a newer review. */ }
+    }
+  }};
+  router02Review=review;
+  const current=()=>router02Review===review && state.quote===q && state.preparation===p &&
+    provider===window.ethereum && connection===connectionRevision && connection.key===connectionKey() &&
+    q.quoteViewId===chain()?.viewId && !templateExpired(q);
+  button.disabled=true;
+  status.textContent='正在向钱包节点只读复核 Router02 交易…';
+  let passed=false;
+  try{
+    if(!window.isSecureContext || typeof provider?.request!=='function'){
+      status.textContent='未检测到钱包节点，请在安全连接下使用浏览器钱包。';
+      return;
+    }
+    if(provider.on && provider.removeListener) for(const event of walletEvents) provider.on(event,changed);
+    const {verifyRouter02Wallet}=await import('./evm-wallet.js?v=router02-wallet');
+    if(!current()) throw new Error();
+    validateQuoteView(q);
+    const result=await verifyRouter02Wallet(provider,p,q,preparedEvmFields(),chain(),evmFees(),current);
+    if(!current()) throw new Error();
+    validateQuoteView(q);
+    status.textContent=`钱包节点只读复核通过 · 区块 ${result.number} · ${result.hash} · 模拟返回输入 ${result.spent} · 模拟返回输出 ${result.received}（最小单位） · 未核对交易后余额，未签名、未广播，生产资格未开放。`;
+    passed=true;
+  }catch{
+    if(router02Review===review) status.textContent='钱包节点只读复核失败，请核对网络、余额、授权和交易限额。';
+  }finally{
+    if(router02Review===review){
+      if(!passed){
+        review.detach();
+        router02Review=null;
+      }
+      button.disabled=false;
+      if(templateExpired(q)) invalidateExecution('交易报价已过期，请重新检查');
+    }
+  }
+});
+
 function v3SignedRouter(template){
   if(!window.isSecureContext || connectionRevision.key!==connectionKey()) return null;
   const pools=new Set(chain().pools.filter(p=>p.execution?.v3SignedCheck===true).map(p=>p.poolId));
@@ -1574,13 +1643,14 @@ $('apiToken').addEventListener('change',connectionChanged);
 let nextPoll=Date.now()+10000;
 state.timer=setInterval(()=>{
   const now=Date.now();
+  if(router02Review && router02Review.provider!==window.ethereum) router02Review.changed();
   if (!$('retryNotice').hidden) renderCooldown();
   if (now>=nextPoll) {
     nextPoll=now+10000;
     if ($('autoRefresh').checked&&!document.hidden) loadOptions(true);
   }
   if (state.quote && (now>=state.quote.validity.expiresAtMs ||
-      ((!$('preparedVerify').hidden || state.transactionTemplate) && templateExpired(state.quote)))) invalidateExecution('交易报价已过期，请重新检查');
+      ((!$('preparedVerify').hidden || !$('router02WalletReview').hidden || state.transactionTemplate) && templateExpired(state.quote)))) invalidateExecution('交易报价已过期，请重新检查');
 },1000);
 function resetWalletSigning(){
   walletState.signed=null;$('confirmSubmission').checked=false;$('confirmSubmission').disabled=true;$('walletSign').disabled=true;$('walletSubmit').disabled=true;
