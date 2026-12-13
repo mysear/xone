@@ -2386,8 +2386,13 @@ function matchesSelectedOrSubmitted(receipt){
   const current=walletState.receipt;
   return matchesWalletReceipt(current?.signature===receipt.signature?current:null,receipt);
 }
+function canVerifyBlock(receipt){
+  return walletState.historical && ['FINALIZED','FAILED'].includes(receipt?.state) &&
+    Boolean(receipt.witness && !receipt.witness.block);
+}
 function showReceipt(receipt){
   walletState.receipt=receipt;
+  $('receiptVerifyBlock').hidden=!canVerifyBlock(receipt);
   submissionNotice(receipt.signature);
   $('receiptRefresh').disabled=false;
   if(!walletState.historical && receipt.signed===true && !walletState.signed && !walletState.signing)
@@ -2410,14 +2415,17 @@ function clearReceiptContext(){
   journalView.single?.abort();
   journalView.single=null;
   walletState.historical=false;
+  $('receiptVerifyBlock').hidden=true;
   ++walletState.receiptSeq;clearTimeout(walletState.timer);walletState.receipt=null;walletState.receiptBase=null;$('receiptRefresh').disabled=true;
   $('transactionReceipt').textContent='当前 Router 暂无已提交交易回执。';
   const connection=walletState.connection;
   $('walletStatus').textContent=connection?`已连接 ${connection.wallet.name} · ${connection.account.address} · ${connection.chain}`:'先完成独立模拟，再由钱包用户确认签名。';
 }
-async function refreshReceipt(automatic=false){
+async function refreshReceipt(automatic=false,verifyBlock=false){
   const receipt=walletState.receipt;
   if(!receipt?.signature || (walletState.historical && historyBusy()))return;
+  if(verifyBlock && (!canVerifyBlock(receipt) || connectionRevision.key!==connectionKey() ||
+      walletState.receiptBase!==base()))return;
   const address=base(),seq=++walletState.receiptSeq;clearTimeout(walletState.timer);
   const current=()=>seq===walletState.receiptSeq&&walletState.receiptBase===address&&walletState.receipt?.signature===receipt.signature&&connectionRevision.key===connectionKey();
   if (automatic && coolingDown()) {
@@ -2430,8 +2438,10 @@ async function refreshReceipt(automatic=false){
   const timeout=single && setTimeout(()=>single.abort(),65000);
   if(single){journalView.single=single;historyControls();}
   try{
-    const next=await request(`/v1/transactions/${encodeURIComponent(receipt.signature)}`,{isCurrent:current,signal:single?.signal});
+    const suffix=verifyBlock?'?verifyBlock=true':'';
+    const next=await request(`/v1/transactions/${encodeURIComponent(receipt.signature)}${suffix}`,{isCurrent:current,signal:single?.signal});
     if(!current()||base()!==address)return;
+    if(verifyBlock && !next?.witness?.block)throw new Error('未取得双源区块见证');
     if(!matchesWalletReceipt(receipt,next) || !await solanaReplayMatches(next,receipt.replayBinding) ||
         !await bindSubmission(next,current))
       throw new Error('回执与所选交易不一致');
@@ -2460,6 +2470,7 @@ async function refreshReceipt(automatic=false){
   }
 }
 $('receiptRefresh').addEventListener('click',()=>refreshReceipt());
+$('receiptVerifyBlock').addEventListener('click',()=>refreshReceipt(false,true));
 
 // The server journal belongs to the administrator, not the connected wallet.
 // Keep the current page in memory and leave the last submitted signature alone.
@@ -2469,6 +2480,7 @@ function historyBusy(){return Boolean(journalView.pending || journalView.single 
 function historyControls(){
   const busy=historyBusy();
   if(walletState.historical) $('receiptRefresh').disabled=busy;
+  $('receiptVerifyBlock').disabled=busy;
   $('historyLoad').disabled=busy;
   $('historyPrev').disabled=busy || journalView.cursors.length<2;
   $('historyNext').disabled=busy || !journalView.next;
@@ -2646,6 +2658,7 @@ $('walletSubmit').addEventListener('click',async()=>{
   ++walletState.receiptSeq;
   clearTimeout(walletState.timer);
   walletState.historical=false;
+  $('receiptVerifyBlock').hidden=true;
   walletState.receipt=null;
   walletState.receiptBase=address;
   $('receiptRefresh').disabled=true;

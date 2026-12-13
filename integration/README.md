@@ -86,6 +86,20 @@ export PYTHONDONTWRITEBYTECODE=1
 
 每格还检查两端各查询一次终局槽位的 `getBlock` 签名列表。模拟节点在账本交易前后各插入一个测试签名，父槽位与当前槽位相差两个槽位。回执中的 `witness.block` 应包含区块哈希、父区块哈希、父槽位、目标签名下标、签名总数和有序列表摘要。成功与回滚交易遇到区块缺失、分叉或签名顺序分歧时应保留原日志，恢复一致后再写入见证。模拟区块仅用于检查读取与比对逻辑。
 
+要核对旧双源回执补验前后的摘要兼容性，沿用上面的 Python 环境，从仓库根目录执行以下命令。测试用两笔本地交易还原旧格式日志，通过管理员接口分别复核成交与失败回执。前端直接读取这两组 HTTP 公开字段，检查摘要、禁止降级和篡改拒绝。临时目录在子进程退出时清理。
+
+```sh
+(
+  set -eu
+  samples=$(mktemp -d)
+  trap 'rm -rf -- "$samples"' EXIT
+  export XONE_WITNESS_FIXTURE_DIR="$samples"
+  (cd dex-router && cargo test --locked --offline -p xone-quote-api \
+    --test transaction_lifecycle distinct_witness_required_for_finality_failure_and_legacy_reconciliation)
+  (cd frontend && node --test test/solana-intent.test.js)
+)
+```
+
 ### Solana 分槽归档与原 SBF 金额对照
 
 先按[固定快照说明](test/source/deployment-catalog/solana-rebuild/README.md)恢复 2026-11-28 的两个归档，设置其中的 `catalog` 和 `bank_directory`。在仓库根目录使用已安装 solders 0.29.0 的 Python 3.11。以下命令将三个池的原始账户和 Clock 交给本地只读 RPC，由常规解析和报价进程生成样本。保留输出目录中的二进制文件以便复核。

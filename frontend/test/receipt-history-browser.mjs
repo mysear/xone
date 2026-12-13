@@ -4,6 +4,7 @@ import {mkdir,writeFile} from 'node:fs/promises';
 import {createRequire} from 'node:module';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
+import {hash} from './build-fixture.js';
 
 const {chromium}=createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE||'playwright');
 const frontend=fileURLToPath(new URL('../',import.meta.url));
@@ -49,7 +50,7 @@ function snapshot(body) {
   return {chainKey,items,nextAfter:body.after?null:signature(6),productionReady:false};
 }
 const browser=await chromium.launch({headless:true,channel:process.env.XONE_CHROME_CHANNEL||'chrome'});
-const history=[],reads=[],unexpected=[],errors=[];
+const history=[],reads=[],verifications=[],unexpected=[],errors=[];
 try {
   const page=await browser.newPage({viewport:{width:1360,height:1080},locale:'zh-CN'});
   page.on('pageerror',e=>errors.push(e.message));
@@ -70,6 +71,15 @@ try {
         return route.fulfill({json:snapshot(body)});
       }
       if(name==='/v1/transactions/'+signature(7)&&req.method()==='GET'){
+        if(url.search){
+          verifications.push([url.search,req.headers().authorization==='Bearer '+token]);
+          const result=paired(7),block=paired(8).witness.block;
+          result.legacyObservationHash=result.witness.observationHash;
+          result.witness.observationHash=hash(['xone-solana-receipt-witness/2',result.legacyObservationHash,block]);
+          result.witness.block=block;
+          if(verifications.length===1)block.parentSlot--;
+          return route.fulfill({json:result});
+        }
         reads.push(name);
         const result=paired(7);
         if(reads.length===2)result.witness.slot++;
@@ -124,6 +134,8 @@ try {
   await rows.nth(1).click();
   assert.equal(await rows.nth(1).getAttribute('aria-pressed'),'true');
   const selected=page.locator('#transactionReceipt');
+  const verify=page.locator('#receiptVerifyBlock');
+  assert(await verify.isHidden());
   assert((await selected.innerText()).includes(signature(8)));
   assert((await selected.innerText()).includes('到账 971'));
   assert.match(await selected.innerText(),/中间账户 .*余额净增 7（不计入最终到账）.*留存租金 2039280 lamports/);
@@ -157,6 +169,20 @@ try {
   await page.waitForFunction(()=>document.querySelector('#transactionReceipt').textContent.includes('保留上次结果'));
   assert.match(await selected.innerText(),/到账 971.*双源 RPC 核对一致/);
   assert.equal(await page.locator('#historyItems li').first().innerText(),updated);
+  assert.deepEqual(verifications,[]);
+  assert(await verify.isVisible());
+  await verify.click();
+  await page.waitForFunction(()=>!document.querySelector('#receiptVerifyBlock').disabled);
+  assert.match(await selected.innerText(),/保留上次结果.*到账 971/);
+  assert.equal(await page.locator('#historyItems li').first().innerText(),updated);
+  await verify.click();
+  await verify.waitFor({state:'hidden'});
+  assert.match(await selected.innerText(),/到账 971.*父槽 121 · 签名位置 2\/3/);
+  assert.match(await page.locator('#historyItems li').first().innerText(),/父槽 121/);
+  await page.click('#receiptRefresh');
+  await page.waitForFunction(()=>document.querySelector('#transactionReceipt').textContent.includes('保留上次结果'));
+  assert.match(await selected.innerText(),/保留上次结果.*父槽 121/);
+  assert(await verify.isHidden());
   await page.check('#historyAll');
   assert.equal(await rows.count(),0);
   const all={...first,activeOnly:false};
@@ -165,6 +191,7 @@ try {
   assert((await selected.innerText()).includes(signature(2)));
   assert((await selected.innerText()).includes('已最终确认'));
   assert.match(await selected.innerText(),/单源 RPC/);
+  assert(await verify.isHidden());
   assert.match(await page.locator('#historyItems li').first().innerText(),/单源 RPC/);
 
   // Delay consumption after the response is buffered. Even aborting the
@@ -237,8 +264,10 @@ try {
   assert(await page.isDisabled('#receiptRefresh'));
   assert.deepEqual(unexpected,[]);
   assert.deepEqual(errors,[]);
-  assert.equal(reads.length,2);
-  const report={passed:true,controlledRouter:true,historyRequests:history.length,singleReads:reads.length,broadcasts:0};
+  assert.equal(reads.length,3);
+  assert.deepEqual(verifications,[['?verifyBlock=true',true],['?verifyBlock=true',true]]);
+  const report={passed:true,controlledRouter:true,historyRequests:history.length,singleReads:reads.length,
+    blockVerifications:verifications.length,broadcasts:0};
   await writeFile(path.join(output,'result.json'),JSON.stringify(report,null,2));
   console.log(JSON.stringify(report));
 } finally {

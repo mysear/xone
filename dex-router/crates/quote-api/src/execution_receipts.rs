@@ -185,7 +185,20 @@ impl Receipt {
         Ok(proof)
     }
     pub fn public(&self) -> Value {
-        json!({"signature":self.signature,"transactionSha256":self.transaction_sha256,"chainKey":self.context.chain_key,"caller":self.context.caller,"recipient":self.context.recipient,"sellToken":self.context.sell_token,"buyToken":self.context.buy_token,"quoteId":self.quote_id,"preparationHash":self.preparation["preparationHash"],"evidenceHash":self.evidence_hash,"feePreflight":self.fee_preflight,"state":self.state,"createdAtMs":self.created_at_ms,"updatedAtMs":self.updated_at_ms,"confirmationStatus":self.confirmation_status,"slot":self.slot,"settlement":self.settlement,"failureFee":self.failure_fee,"error":self.error,"witness":self.witness,"signed":true,"sendAttempted":true,"productionReady":false})
+        let mut public = json!({"signature":self.signature,"transactionSha256":self.transaction_sha256,"chainKey":self.context.chain_key,"caller":self.context.caller,"recipient":self.context.recipient,"sellToken":self.context.sell_token,"buyToken":self.context.buy_token,"quoteId":self.quote_id,"preparationHash":self.preparation["preparationHash"],"evidenceHash":self.evidence_hash,"feePreflight":self.fee_preflight,"state":self.state,"createdAtMs":self.created_at_ms,"updatedAtMs":self.updated_at_ms,"confirmationStatus":self.confirmation_status,"slot":self.slot,"settlement":self.settlement,"failureFee":self.failure_fee,"error":self.error,"witness":self.witness,"signed":true,"sendAttempted":true,"productionReady":false});
+        // Let a browser with a pinned v1 receipt verify the predecessor of
+        // this proof. Keep the duplicate digest out of the journal.
+        if let Some(w) = self.witness.as_ref().filter(|w| w.get("block").is_some()) {
+            let legacy = self.witness_for(
+                w["primaryFingerprint"].as_str().unwrap_or_default(),
+                w["witnessFingerprint"].as_str().unwrap_or_default(),
+            );
+            public["legacyObservationHash"] = match legacy {
+                Ok(proof) => proof["observationHash"].clone(),
+                Err(_) => Value::Null,
+            };
+        }
+        public
     }
 }
 #[derive(Serialize, Deserialize)]
@@ -393,7 +406,19 @@ impl Journal {
                 // A second source may corroborate a legacy result, never rewrite it.
                 let mut allowed = old.clone();
                 allowed.updated_at_ms = r.updated_at_ms;
-                if allowed.witness.is_none() {
+                // Both proofs have passed digest validation. Only the original
+                // ordered pair may add block evidence to a v1 observation.
+                let adds_block =
+                    old.witness
+                        .as_ref()
+                        .zip(r.witness.as_ref())
+                        .is_some_and(|(before, after)| {
+                            before.get("block").is_none()
+                                && after.get("block").is_some()
+                                && before["primaryFingerprint"] == after["primaryFingerprint"]
+                                && before["witnessFingerprint"] == after["witnessFingerprint"]
+                        });
+                if allowed.witness.is_none() || adds_block {
                     allowed.witness = r.witness.clone();
                 }
                 if &allowed != r {
@@ -717,10 +742,34 @@ mod tests {
         );
         let mut journal = Journal::open(&path, 1).unwrap();
         journal.reserve(intent).unwrap();
+        let legacy = Receipt {
+            witness: Some(terminal.witness_for(&primary, &other).unwrap()),
+            ..terminal.clone()
+        };
+        journal.update(legacy.clone()).unwrap();
+        for (first, second) in [(&other, &primary), (&primary, &"c".repeat(64))] {
+            let mut replacement = terminal.clone();
+            replacement.witness = Some(terminal.block_witness_for(first, second, &block).unwrap());
+            assert_eq!(
+                journal.update(replacement).unwrap_err().0,
+                "RECEIPT_TRANSITION_INVALID"
+            );
+        }
+        let mut changed = terminal.clone();
+        changed.settlement.as_mut().unwrap()["actualOutput"] = json!("601");
+        changed.witness = Some(changed.block_witness_for(&primary, &other, &block).unwrap());
+        assert_eq!(
+            journal.update(changed).unwrap_err().0,
+            "RECEIPT_TRANSITION_INVALID"
+        );
         journal.update(terminal.clone()).unwrap();
         drop(journal);
         let mut journal = Journal::open(&path, 1).unwrap();
         assert_eq!(journal.get(&terminal.signature).unwrap(), terminal);
+        assert_eq!(
+            journal.update(legacy).unwrap_err().0,
+            "RECEIPT_TRANSITION_INVALID"
+        );
         block["signatureIndex"] = json!(0);
         terminal.witness.as_mut().unwrap()["block"] = block.clone();
         assert_eq!(

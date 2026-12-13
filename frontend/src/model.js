@@ -1433,6 +1433,8 @@ export const receiptStates=Object.freeze({
 
 function receiptWitnessMatches(r) {
   const w=r.witness;
+  if (Object.hasOwn(r,'legacyObservationHash') &&
+      (!w?.block || !digestHex(r.legacyObservationHash))) return false;
   if (w==null) return true; // Includes journal entries written before witness support.
   const hasBlock=Object.hasOwn(w,'block');
   if (typeof w!=='object' || Array.isArray(w) || Object.keys(w).length!==(hasBlock?5:4) ||
@@ -1474,7 +1476,22 @@ export async function solanaReplayBinding(evidence,signed) {
     independentProductionVerification:false});
 }
 
+// The original witness can be reconstructed even after a page reload. A v2
+// receipt from before the upgrade API has no such link and cannot replace v1.
+function originalWitness(r) {
+  if (!r.witness?.block || !digestHex(r.legacyObservationHash)) return null;
+  const {primaryFingerprint,witnessFingerprint,slot}=r.witness;
+  return {primaryFingerprint,witnessFingerprint,slot,observationHash:r.legacyObservationHash};
+}
+
+async function blockLinkMatches(r) {
+  if (!Object.hasOwn(r,'legacyObservationHash')) return true;
+  return Boolean(originalWitness(r)) && r.witness.observationHash===await executionDigest([
+    'xone-solana-receipt-witness/2',r.legacyObservationHash,r.witness.block]);
+}
+
 export async function solanaReplayMatches(r,expected) {
+  if (!await blockLinkMatches(r)) return false;
   const fee=r.feePreflight;
   if (!fee || !Object.hasOwn(fee,'signedSimulation')) return expected===undefined;
   const s=fee.signedSimulation;
@@ -1562,7 +1579,8 @@ export function receiptUpdateMatches(prior,next,plan) {
       (Object.hasOwn(prior,'feePreflight') && !sameJson(prior.feePreflight,next.feePreflight))) return false;
   if (!['FINALIZED','FAILED'].includes(prior.state)) return true;
   // A terminal observation can gain a witness but cannot change its outcome.
-  return (!prior.witness || sameJson(prior.witness,next.witness)) &&
+  return (!prior.witness || sameJson(prior.witness,next.witness) ||
+          (!prior.witness.block && sameJson(prior.witness,originalWitness(next)))) &&
     ['state','slot','confirmationStatus','settlement','error','failureFee']
       .every(key=>sameJson(prior[key]??null,next[key]??null));
 }
@@ -1664,7 +1682,7 @@ function observedSolanaOutcome(r) {
 // the server still has to match the digest computed at signing time.
 export async function solanaIntentMatches(local,next) {
   if (!local || next?.signature!==local.intent.signature) return true;
-  if (!receiptUpdateMatches(local.intent,next,local.intermediates)) return false;
+  if (!receiptUpdateMatches(local.intent,next,local.intermediates) || !await blockLinkMatches(next)) return false;
   const c=local.commitment;
   if (!c) return true; // Signature-only legacy session.
   const replay=next.feePreflight?.signedSimulation?.bindingHash;
@@ -1679,7 +1697,11 @@ export async function solanaIntentMatches(local,next) {
         c.accountHash!==await accountHash(rows)) return false;
   }
   if (c.terminalHash && c.terminalHash!==await terminalHash(next)) return false;
-  return !c.witnessHash || Boolean(next.witness && c.witnessHash===await executionDigest(next.witness));
+  if (!c.witnessHash) return true;
+  if (!next.witness) return false;
+  if (c.witnessHash===await executionDigest(next.witness)) return true;
+  const original=originalWitness(next);
+  return Boolean(original) && c.witnessHash===await executionDigest(original);
 }
 
 // Only pin a terminal observation after all receipt checks have succeeded.
@@ -1690,9 +1712,9 @@ export async function pinSolanaTerminal(router,local,next) {
   const {checksum,...body}=c;
   if (checksum!==await sessionChecksum(router,body) || !await solanaIntentMatches(local,next))
     throw Error('终态回执与本地交易不一致');
-  if (c.terminalHash && (c.witnessHash || !next.witness)) return null;
-  return sealIntent(router,{...body,terminalHash:await terminalHash(next),
-    witnessHash:next.witness?await executionDigest(next.witness):null});
+  const witnessHash=next.witness?await executionDigest(next.witness):null;
+  if (c.terminalHash && c.witnessHash===witnessHash) return null;
+  return sealIntent(router,{...body,terminalHash:await terminalHash(next),witnessHash});
 }
 
 export function trackedPageMatches(page,{chainKey,limit,after='',refresh,activeOnly}) {

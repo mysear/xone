@@ -1,7 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {readFile} from 'node:fs/promises';
+import path from 'node:path';
 import {hash} from './build-fixture.js';
-import {decodeSolanaIntent,encodeSolanaIntent,pinSolanaTerminal,solanaIntentMatches} from '../src/model.js';
+import {decodeSolanaIntent,encodeSolanaIntent,pinSolanaTerminal,solanaIntentMatches,
+  receiptUpdateMatches,solanaReplayMatches} from '../src/model.js';
 
 const router='http://localhost:9876', key=n=>'1'.repeat(31)+n;
 const identity={signature:'1'.repeat(64),chainKey:'solana:localnet',quoteId:'quote-local',
@@ -129,6 +132,50 @@ test('a finalized block witness is bounded and cannot be replaced or downgraded'
   assert(!await solanaIntentMatches(pinned,record({...block,parentSlot:6})));
   assert(!await solanaIntentMatches(pinned,{...final,witness}));
 });
+
+test('a pinned dual-source observation upgrades once with the same endpoints and linked digest',async()=>{
+  const old={...final,witness};
+  const local=await decodeSolanaIntent(router,(await pinSolanaTerminal(router,await restore(),old)).raw);
+  const block={blockhash:key(2),previousBlockhash:key(3),parentSlot:5,
+    signatureIndex:1,signatureCount:2,signaturesHash:hash('ordered')};
+  const upgrade=(w,b)=>({...final,legacyObservationHash:w.observationHash,
+    witness:{...w,block:b,observationHash:hash(['xone-solana-receipt-witness/2',w.observationHash,b])}});
+  const next=upgrade(witness,block);
+  assert(receiptUpdateMatches(old,next));
+  assert(await solanaIntentMatches(local,next));
+  for(const patch of [{primaryFingerprint:hash('other')},{witnessFingerprint:hash('other')},
+    {observationHash:hash('other')}]){
+    const changed=upgrade({...witness,...patch},block);
+    assert(!receiptUpdateMatches(old,changed));
+    assert(!await solanaIntentMatches(local,changed));
+  }
+  assert(!await solanaIntentMatches(local,{...next,witness:{...next.witness,block:{...block,parentSlot:4}}}));
+  assert(!await solanaIntentMatches(local,{...next,legacyObservationHash:null}));
+  const sealed=await decodeSolanaIntent(router,(await pinSolanaTerminal(router,local,next)).raw);
+  assert(!receiptUpdateMatches(next,old));
+  assert(!await solanaIntentMatches(sealed,old));
+  assert(!await solanaIntentMatches(sealed,upgrade(witness,{...block,parentSlot:4})));
+  assert.equal(await pinSolanaTerminal(router,sealed,next),null);
+});
+
+const fixtures=process.env.XONE_WITNESS_FIXTURE_DIR;
+if(fixtures) for(const outcome of ['success','failure']){
+  test('Rust dual-source block upgrade: '+outcome,async()=>{
+    const {before,after}=JSON.parse(await readFile(path.join(fixtures,outcome+'.json'),'utf8'));
+    assert.equal(before.state,outcome==='success'?'FINALIZED':'FAILED');
+    assert.equal(before.witness.block,undefined);
+    assert.equal(after.legacyObservationHash,before.witness.observationHash);
+    assert(receiptUpdateMatches(before,after));
+    assert(await solanaReplayMatches(before));
+    assert(await solanaReplayMatches(after));
+    assert(!receiptUpdateMatches(after,before));
+    const {block}=after.witness;
+    assert.equal(after.witness.observationHash,hash(['xone-solana-receipt-witness/2',after.legacyObservationHash,block]));
+    assert(!await solanaReplayMatches({...after,witness:{...after.witness,
+      block:{...block,signaturesHash:hash('tampered')}}}));
+    assert(!receiptUpdateMatches(before,{...after,witness:{...after.witness,witnessFingerprint:hash('other')}}));
+  });
+}
 
 test('a failed swap needs fee evidence and cannot become a successful swap after reload',async()=>{
   const local=await restore();

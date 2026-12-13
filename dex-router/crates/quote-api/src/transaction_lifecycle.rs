@@ -912,10 +912,18 @@ fn settlement(receipt: &Receipt, tx: &Value) -> Result<Value> {
     observation["costs"] = costs;
     Ok(observation)
 }
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ReceiptQuery {
+    #[serde(default)]
+    verify_block: bool,
+}
+
 pub(crate) async fn receipt(
     State(api): State<Api>,
     headers: HeaderMap,
     Path(signature): Path<String>,
+    Query(query): Query<ReceiptQuery>,
 ) -> std::result::Result<Json<Value>, HttpError> {
     api.admit_admin(&headers, crate::Bucket::Quote)?;
     let record = journal(&api)
@@ -924,7 +932,12 @@ pub(crate) async fn receipt(
         .map_err(|_| failure(err("RECEIPT_LOCK")))?
         .get(&signature)
         .ok_or_else(|| failure(err("RECEIPT_NOT_FOUND")))?;
-    let current = refresh(&api, &record).await.map_err(failure)?;
+    let current = if query.verify_block {
+        verify_legacy_block(&api, &record).await
+    } else {
+        refresh(&api, &record).await
+    }
+    .map_err(failure)?;
     Ok(Json(current.public()))
 }
 
@@ -1040,14 +1053,55 @@ async fn finalized_block(api: &Api, url: &str, slot: u64, signature: &str) -> Re
     block_membership(&block, slot, signature)
 }
 
-// Both single and paginated reconciliation operate on a snapshot, never
-// holding the journal lock while waiting for the node.
+async fn verify_legacy_block(api: &Api, prior: &Receipt) -> Result<Receipt> {
+    let proof = prior
+        .witness
+        .as_ref()
+        .filter(|_| can_witness(prior))
+        .ok_or_else(|| err("RECEIPT_WITNESS_UNAVAILABLE"))?;
+    if proof.get("block").is_some() {
+        return Ok(prior.clone());
+    }
+    // The journal already checked the original primary against the preparation.
+    // Pin both roles even if the configured URLs have since been reordered.
+    let chain = api
+        .config
+        .config
+        .chains
+        .iter()
+        .find(|chain| chain.key == prior.context.chain_key)
+        .ok_or_else(|| err("UNKNOWN_CHAIN"))?;
+    let endpoint = |key: &str| {
+        chain
+            .rpc_urls
+            .iter()
+            .find(|url| proof[key] == xone_execution_preparation::solana_rpc_fingerprint(url))
+            .map(String::as_str)
+    };
+    let primary = endpoint("primaryFingerprint").ok_or_else(|| err("RECEIPT_WITNESS_MISMATCH"))?;
+    let witness = endpoint("witnessFingerprint")
+        .filter(|url| xone_config::validate_solana_receipt_witness(primary, url).is_ok())
+        .ok_or_else(|| err("RECEIPT_WITNESS_NOT_DISTINCT"))?;
+    refresh_from(api, prior, primary, Some(witness)).await
+}
+
 async fn refresh(api: &Api, prior: &Receipt) -> Result<Receipt> {
     if !should_refresh(api, prior) {
         return Ok(prior.clone());
     }
     let primary = rpc_endpoint(api, &prior.context.chain_key, Some(&prior.preparation))?;
-    let paired = needs_pair(api, prior);
+    refresh_from(api, prior, primary, None).await
+}
+
+// Both single and paginated reconciliation operate on a snapshot, never
+// holding the journal lock while waiting for the node.
+async fn refresh_from(
+    api: &Api,
+    prior: &Receipt,
+    primary: &str,
+    pinned_witness: Option<&str>,
+) -> Result<Receipt> {
+    let paired = pinned_witness.is_some() || needs_pair(api, prior);
     let mode = if paired {
         Observer::Primary
     } else {
@@ -1067,18 +1121,21 @@ async fn refresh(api: &Api, prior: &Receipt) -> Result<Receipt> {
         }
     }
     if paired && can_witness(&record) {
-        let witness =
-            api.config
-                .config
-                .chains
-                .iter()
-                .find(|chain| chain.key == record.context.chain_key)
-                .and_then(|chain| {
-                    chain.rpc_urls.iter().find(|url| {
-                        xone_config::validate_solana_receipt_witness(primary, url).is_ok()
+        let witness = pinned_witness
+            .or_else(|| {
+                api.config
+                    .config
+                    .chains
+                    .iter()
+                    .find(|chain| chain.key == record.context.chain_key)
+                    .and_then(|chain| {
+                        chain.rpc_urls.iter().find(|url| {
+                            xone_config::validate_solana_receipt_witness(primary, url).is_ok()
+                        })
                     })
-                })
-                .ok_or_else(|| err("RECEIPT_WITNESS_NOT_DISTINCT"))?;
+                    .map(String::as_str)
+            })
+            .ok_or_else(|| err("RECEIPT_WITNESS_NOT_DISTINCT"))?;
         let (mut other, other_meta) = observe(api, witness, prior, Observer::Witness)
             .await
             .map_err(|error| match error.0.as_str() {

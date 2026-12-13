@@ -105,7 +105,10 @@
           </label>
         </div>
         <div class="execution-buttons"><button id="prepareButton" type="button" disabled>检查执行账户</button><button id="independentButton" type="button" class="secondary" disabled>独立本地模拟</button><button id="downloadButton" type="button" class="secondary" disabled>下载待签名交易</button></div><p id="preparation" class="details" aria-live="polite"></p><div class="wallet-panel"><h3>钱包签名与提交</h3><label>Wallet Standard 钱包<select id="walletSelect"><option value="">未发现钱包</option></select></label><div class="execution-buttons"><button id="walletConnect" type="button" class="secondary" disabled>连接钱包</button><button id="walletSign" type="button" class="secondary" disabled>仅请求签名</button></div><p id="walletStatus" class="details">先完成独立模拟，再由钱包用户确认签名。</p><label class="auto-refresh"><input id="confirmSubmission" type="checkbox" disabled /> 我确认当前链、币种、数量和收款方，提交已签名交易</label><div class="execution-buttons"><button id="walletSubmit" type="button" disabled>广播已签名交易</button></div></div>
-        <div class="receipt-panel"><h3>交易回执</h3><div class="execution-buttons"><button id="receiptRefresh" type="button" class="secondary" disabled>刷新回执</button></div><p id="transactionReceipt" class="details" aria-live="polite">当前 Router 暂无已提交交易回执。</p>
+        <div class="receipt-panel"><h3>交易回执</h3><div class="execution-buttons">
+          <button id="receiptRefresh" type="button" class="secondary" disabled>刷新回执</button>
+          <button id="receiptVerifyBlock" type="button" class="secondary" hidden>双源复核区块</button>
+        </div><p id="transactionReceipt" class="details" aria-live="polite">当前 Router 暂无已提交交易回执。</p>
           <p id="receiptRecovery" class="details" aria-live="polite" hidden></p>
           <details id="preparedVerify" hidden>
             <summary>核验已准备的 EVM 交易签名</summary>

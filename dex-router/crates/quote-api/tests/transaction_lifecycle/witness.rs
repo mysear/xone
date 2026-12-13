@@ -6,6 +6,7 @@ use super::{
     Bank,
 };
 use serde_json::{json, Value};
+use std::path::Path;
 use xone_execution_preparation::solana_rpc_fingerprint;
 use xone_quote_api::Api;
 
@@ -30,10 +31,63 @@ fn check_witness(receipt: &Value, primary: &str, secondary: &str) {
         .contains(receipt["signature"].as_str().unwrap()));
     assert_eq!(receipt["confirmationStatus"], "finalized");
     let hash = proof["observationHash"].as_str().unwrap();
+    assert_eq!(receipt["legacyObservationHash"].as_str().unwrap().len(), 64);
+    assert_ne!(receipt["legacyObservationHash"], hash);
     assert_eq!(hash.len(), 64);
     assert!(hash.bytes().all(|b| b.is_ascii_hexdigit()));
     let public = receipt.to_string();
     assert!(!public.contains(primary) && !public.contains(secondary));
+}
+
+// Recreate pre-block journal entries from the two terminal executions. Opening
+// this copy checks both the v1 digests and the original signed intents.
+fn paired_v1_copy(source: &Path, dest: &Path, expected: [&Value; 2]) {
+    let mut previous = None;
+    let mut output = String::new();
+    let mut converted = 0;
+    for line in std::fs::read_to_string(source).unwrap().lines() {
+        let mut entry: Value = serde_json::from_str(line).unwrap();
+        if let Some(hash) = previous {
+            entry["previousHash"] = hash;
+        }
+        let receipt = &mut entry["receipt"];
+        if receipt["witness"].get("block").is_some() {
+            let original = expected
+                .iter()
+                .find(|r| r["signature"] == receipt["signature"])
+                .unwrap();
+            let proof = receipt["witness"].as_object_mut().unwrap();
+            proof.remove("block");
+            proof.insert(
+                "observationHash".into(),
+                original["legacyObservationHash"].clone(),
+            );
+            converted += 1;
+        }
+        let digest = xone_domain::hash(&json!([
+            entry["sequence"],
+            entry["previousHash"],
+            entry["receipt"]
+        ]))
+        .unwrap();
+        previous = Some(json!(digest));
+        entry["entryHash"] = json!(digest);
+        output.push_str(&entry.to_string());
+        output.push('\n');
+    }
+    assert_eq!(converted, 2);
+    std::fs::write(dest, output).unwrap();
+}
+
+fn export_pair(name: &str, before: &Value, after: &Value) {
+    if let Some(dir) = std::env::var_os("XONE_WITNESS_FIXTURE_DIR").filter(|d| !d.is_empty()) {
+        for receipt in [before, after] {
+            assert!(receipt.get("signedTransaction").is_none());
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = std::fs::File::create_new(Path::new(&dir).join(name)).unwrap();
+        serde_json::to_writer(file, &json!({"before":before,"after":after})).unwrap();
+    }
 }
 
 async fn rejected(api: &Api, path: &str, code: &str) {
@@ -269,18 +323,75 @@ async fn distinct_witness_required_for_finality_failure_and_legacy_reconciliatio
             witness.calls.lock().unwrap().len(),
         )
     };
+    let paired_path = directory.path().join("paired-v1.ndjson");
+    paired_v1_copy(&journal, &paired_path, [success, &failure]);
+    let mut paired = config.clone();
+    paired.config.api.transaction_receipt_journal = paired_path.to_str().unwrap().into();
+    let initial = std::fs::read(&paired_path).unwrap();
     let before = calls();
-    for restart in [config, legacy] {
+    let verify = |r: &Value| format!("{}?verifyBlock=true", path(r));
+    let mut removed = paired.clone();
+    removed.config.chains[1].rpc_urls.pop();
+    let api = Api::new(removed).unwrap();
+    rejected(&api, &verify(success), "RECEIPT_WITNESS_NOT_DISTINCT").await;
+    drop(api);
+    let mut removed = paired.clone();
+    removed.config.chains[1].rpc_urls.remove(0);
+    let api = Api::new(removed).unwrap();
+    rejected(&api, &verify(&failure), mismatch).await;
+    drop(api);
+    assert!(std::fs::read(&paired_path).unwrap() == initial);
+    paired.config.chains[1].rpc_urls.reverse();
+    let api = Api::new(paired.clone()).unwrap();
+    let (status, old_success) = call(&api, &success_path, Value::Null).await;
+    assert_eq!(status, 200);
+    let (status, old_failure) = call(&api, &failure_path, Value::Null).await;
+    assert_eq!(status, 200);
+    for old in [&old_success, &old_failure] {
+        assert!(old["witness"].get("block").is_none());
+        assert!(old.get("legacyObservationHash").is_none());
+    }
+    page(&api, json!({"activeOnly":false,"refresh":true})).await;
+    assert_eq!(calls(), before);
+    *witness.mode.lock().unwrap() = "block_fork".into();
+    rejected(&api, &verify(success), mismatch).await;
+    *witness.mode.lock().unwrap() = "block_missing".into();
+    rejected(&api, &verify(&failure), unavailable).await;
+    assert!(std::fs::read(&paired_path).unwrap() == initial);
+    *witness.mode.lock().unwrap() = "ready".into();
+    for (old, expected, name) in [
+        (&old_success, success, "success.json"),
+        (&old_failure, &failure, "failure.json"),
+    ] {
+        let (status, current) = call(&api, &verify(expected), Value::Null).await;
+        assert_eq!(status, 200);
+        assert_eq!(current["witness"], expected["witness"]);
+        assert_eq!(
+            current["legacyObservationHash"],
+            old["witness"]["observationHash"]
+        );
+        assert_eq!(current["settlement"], old["settlement"]);
+        assert_eq!(current["failureFee"], old["failureFee"]);
+        export_pair(name, old, &current);
+    }
+    drop(api);
+    let before = calls();
+    let sealed = std::fs::read(&paired_path).unwrap();
+    for restart in [config, legacy, paired] {
         let api = Api::new(restart).unwrap();
         for expected in [success, &failure] {
             let (status, restored) = call(&api, &path(expected), Value::Null).await;
             assert_eq!(status, 200);
             assert_eq!(restored["witness"], expected["witness"]);
             assert_eq!(restored["state"], expected["state"]);
+            let (status, repeat) = call(&api, &verify(expected), Value::Null).await;
+            assert_eq!(status, 200);
+            assert_eq!(repeat, restored);
         }
         assert_eq!(page(&api, json!({})).await["items"], json!([]));
     }
     assert_eq!(before, calls());
+    assert!(std::fs::read(&paired_path).unwrap() == sealed);
     assert_eq!(
         bank.calls
             .lock()
