@@ -97,8 +97,17 @@ impl BaseSplitFees {
         if nonce == u64::MAX {
             return Err(err("BASE_V3_SPLIT_NONCE_EXHAUSTED"));
         }
-        Ok(Eip1559Transaction {
-            chain_id: 8453,
+        Ok(self.envelope(8453, tx, nonce))
+    }
+
+    pub(super) fn envelope(
+        &self,
+        chain_id: u64,
+        tx: &Transaction,
+        nonce: u64,
+    ) -> Eip1559Transaction {
+        Eip1559Transaction {
+            chain_id,
             nonce,
             gas_limit: self.gas_limit,
             max_fee_per_gas: self.max_fee_per_gas.clone(),
@@ -107,7 +116,7 @@ impl BaseSplitFees {
             to: tx.to.clone(),
             value: tx.value.clone(),
             data: tx.data.clone(),
-        })
+        }
     }
 }
 

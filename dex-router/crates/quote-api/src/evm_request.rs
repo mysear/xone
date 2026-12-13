@@ -1,0 +1,74 @@
+use serde::{de, Deserialize};
+use xone_execution_preparation::evm_rpc::BaseSplitFees;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct SignedRequest {
+    #[serde(deserialize_with = "object")]
+    pub(super) fees: BaseSplitFees,
+    pub(super) binding_hash: String,
+    pub(super) transaction_hash: String,
+    pub(super) signed_transaction: String,
+}
+
+// The fields are optional by omission only. Reject explicit null and
+// positional arrays while retaining duplicate-key checks on nested objects.
+pub(super) fn optional_object<'de, T: Deserialize<'de>, D: de::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<T>, D::Error> {
+    object(deserializer).map(Some)
+}
+
+fn object<'de, T: Deserialize<'de>, D: de::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<T, D::Error> {
+    struct Object<T>(std::marker::PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> de::Visitor<'de> for Object<T> {
+        type Value = T;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an EVM request object")
+        }
+
+        fn visit_map<M: de::MapAccess<'de>>(
+            self,
+            map: M,
+        ) -> std::result::Result<Self::Value, M::Error> {
+            T::deserialize(de::value::MapAccessDeserializer::new(map))
+        }
+    }
+    deserializer.deserialize_map(Object(std::marker::PhantomData))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::BuildRequest;
+
+    #[test]
+    fn lfj_preflight_requires_unambiguous_fee_and_signature_objects() {
+        let fees = r#"{"gasLimit":"600000","maxFeePerGas":"7","maxPriorityFeePerGas":"5"}"#;
+        let latest = format!(r#"{{"checkLfjLatest":{fees}}}"#);
+        let signed = format!(
+            r#"{{"checkLfjSigned":{{"fees":{fees},"bindingHash":"binding","transactionHash":"hash","signedTransaction":"wire"}}}}"#
+        );
+        assert!(serde_json::from_str::<BuildRequest>(&latest)
+            .unwrap()
+            .check_lfj_latest
+            .is_some());
+        assert!(serde_json::from_str::<BuildRequest>(&signed)
+            .unwrap()
+            .check_lfj_signed
+            .is_some());
+        for invalid in [
+            latest.replace(fees, "null"),
+            latest.replace(fees, r#"["600000","7","5"]"#),
+            latest.replace(r#""600000""#, r#""600000","gasLimit":"600001""#),
+            signed.replace(fees, "null"),
+            signed.replace(fees, r#"["600000","7","5"]"#),
+            signed.replace(r#""wire""#, r#""wire","signedTransaction":"other""#),
+            signed.replace(r#""wire""#, r#""wire","unexpected":true"#),
+        ] {
+            assert!(serde_json::from_str::<BuildRequest>(&invalid).is_err());
+        }
+    }
+}

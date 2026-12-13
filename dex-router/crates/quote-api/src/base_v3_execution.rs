@@ -1,9 +1,9 @@
 //! Unsigned Base split template with optional fixed-block RPC observations.
+use super::evm_request::SignedRequest;
 use super::{
     evm_approval, exact_out, failure, load_simulation_quote, local_simulation::Selection, now_ms,
     Api, HttpError,
 };
-use serde::{de, Deserialize};
 use serde_json::{json, Value};
 use std::time::Instant;
 use xone_domain::{err, hash, Result};
@@ -18,45 +18,6 @@ pub(super) enum Mode<'a> {
     Funding,
     Simulation(Option<&'a BaseSplitFees>),
     Signed(&'a SignedRequest),
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct SignedRequest {
-    #[serde(deserialize_with = "object")]
-    fees: BaseSplitFees,
-    binding_hash: String,
-    transaction_hash: String,
-    signed_transaction: String,
-}
-
-// The fields are optional by omission only. Reject explicit null and
-// positional arrays while retaining duplicate-key checks on nested objects.
-pub(super) fn optional_object<'de, T: Deserialize<'de>, D: de::Deserializer<'de>>(
-    deserializer: D,
-) -> std::result::Result<Option<T>, D::Error> {
-    object(deserializer).map(Some)
-}
-
-fn object<'de, T: Deserialize<'de>, D: de::Deserializer<'de>>(
-    deserializer: D,
-) -> std::result::Result<T, D::Error> {
-    struct Object<T>(std::marker::PhantomData<T>);
-    impl<'de, T: Deserialize<'de>> de::Visitor<'de> for Object<T> {
-        type Value = T;
-
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("a Base request object")
-        }
-
-        fn visit_map<M: de::MapAccess<'de>>(
-            self,
-            map: M,
-        ) -> std::result::Result<Self::Value, M::Error> {
-            T::deserialize(de::value::MapAccessDeserializer::new(map))
-        }
-    }
-    deserializer.deserialize_map(Object(std::marker::PhantomData))
 }
 
 fn matches_routes(cached: &Selection) -> bool {

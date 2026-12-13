@@ -17,7 +17,7 @@ use xone_execution_plan::{
 mod base_split_fees;
 mod base_split_signed;
 mod lfj_single;
-pub use lfj_single::{observe_lfj_single, LfjObservation};
+pub use lfj_single::{observe_lfj_single, preflight_lfj_single, LfjFees, LfjObservation, LfjPreflight};
 pub use base_split_fees::{estimate_base_v3_split, BaseSplitFeeEstimate, BaseSplitFees};
 pub use base_split_signed::{
     base_split_deposit_parameters, estimate_signed_base_v3_split, BaseSplitSignedFees,
@@ -228,7 +228,7 @@ async fn base_split_rpc(
                 let remaining = rpc_deadline.saturating_duration_since(Instant::now());
                 observation.gas_estimate = tokio::time::timeout(
                     (remaining / 2).min(Duration::from_secs(1)),
-                    pinned_swap_gas_estimate(&mut rpc, &call, &header, snapshot, &control),
+                    pinned_swap_gas_estimate(&mut rpc, &call, &header, &control),
                 )
                 .await
                 .ok()
@@ -268,6 +268,14 @@ async fn pinned_swap_head(
     header: &Value,
     snapshot: &SnapshotRef,
 ) -> Result<BaseSplitHead> {
+    Ok(pinned_swap_header(rpc, header, snapshot).await?.0)
+}
+
+async fn pinned_swap_header(
+    rpc: &mut Rpc,
+    header: &Value,
+    snapshot: &SnapshotRef,
+) -> Result<(BaseSplitHead, Value)> {
     let latest = rpc.call("eth_getBlockByNumber", json!(["latest", false])).await?;
     let number = uint64(&latest["number"])?;
     let hash = latest["hash"]
@@ -285,7 +293,7 @@ async fn pinned_swap_head(
     {
         return Err(err("EVM_RPC_BLOCK_CHANGED"));
     }
-    Ok(BaseSplitHead { number, hash: hash.to_owned(), is_snapshot })
+    Ok((BaseSplitHead { number, hash: hash.to_owned(), is_snapshot }, latest))
 }
 
 // Only the execution base-fee component. No priority fee or rollup fees.
@@ -293,7 +301,6 @@ async fn pinned_swap_gas_estimate(
     rpc: &mut Rpc,
     call: &Value,
     header: &Value,
-    snapshot: &SnapshotRef,
     control: &Value,
 ) -> Option<SwapGasEstimate> {
     let limit = uint64(&header["gasLimit"]).ok()?.min(uint64(&call["gas"]).ok()?);
@@ -307,7 +314,7 @@ async fn pinned_swap_gas_estimate(
     rpc.require_unknown_block("eth_estimateGas", json!([call, control])).await.ok()?;
     let estimated_base_fee = Amount::checked(&base_fee_per_gas.0 * gas_units).ok()?;
     Some(SwapGasEstimate {
-        block_hash: snapshot.block.hash.clone(),
+        block_hash: rpc.anchor["blockHash"].as_str()?.to_owned(),
         gas_units,
         base_fee_per_gas,
         estimated_base_fee,

@@ -252,9 +252,32 @@ pub fn authenticate_base_split(
     expected_hash: &str,
     signed: &str,
 ) -> Result<(Vec<u8>, String)> {
-    // The fixed executor takes nine ABI words and an empty access list.
+    authenticate_bound_call(tx, fees, expected_hash, signed, 8453, 9)
+        .map_err(|_| err("BASE_V3_SPLIT_SIGNED_MISMATCH"))
+}
+
+/// LFJ only needs the signing payload for comparison with the fresh nonce.
+/// Keep the signed bytes local to authentication.
+pub fn authenticate_lfj_single(
+    tx: &xone_execution_plan::Transaction,
+    fees: &xone_execution_preparation::evm_rpc::LfjFees,
+    expected_hash: &str,
+    signed: &str,
+) -> Result<String> {
+    authenticate_bound_call(tx, fees, expected_hash, signed, 43114, 7)
+        .map(|(_, unsigned)| unsigned)
+        .map_err(|_| err("LFJ_SINGLE_SIGNED_MISMATCH"))
+}
+
+fn authenticate_bound_call(
+    tx: &xone_execution_plan::Transaction,
+    fees: &xone_execution_preparation::evm_rpc::BaseSplitFees,
+    expected_hash: &str,
+    signed: &str,
+    chain_id: u64,
+    abi_words: usize,
+) -> Result<(Vec<u8>, String)> {
     const MAX_BYTES: usize = 512;
-    let mismatch = || err("BASE_V3_SPLIT_SIGNED_MISMATCH");
     fn canonical(value: &str, max: usize) -> Option<Vec<u8>> {
         let body = value.strip_prefix("0x")?;
         if body.len() > max * 2 || body.bytes().any(|b| b.is_ascii_uppercase()) {
@@ -262,48 +285,40 @@ pub fn authenticate_base_split(
         }
         hex::decode(body).ok()
     }
-    let wire = canonical(signed, MAX_BYTES).ok_or_else(mismatch)?;
-    let hash = canonical(expected_hash, 32).ok_or_else(mismatch)?;
-    let caller = canonical(&tx.from, 20).ok_or_else(mismatch)?;
-    let to = canonical(&tx.to, 20).ok_or_else(mismatch)?;
-    if tx.chain_key != "evm:8453"
+    let wire = canonical(signed, MAX_BYTES).ok_or_else(invalid)?;
+    let hash = canonical(expected_hash, 32).ok_or_else(invalid)?;
+    let caller = canonical(&tx.from, 20).ok_or_else(invalid)?;
+    let to = canonical(&tx.to, 20).ok_or_else(invalid)?;
+    if tx.chain_key != format!("evm:{chain_id}")
         || tx.value != xone_domain::Amount::zero()
         || wire.first() != Some(&2)
         || hash.len() != 32
         || caller.len() != 20
         || to.len() != 20
     {
-        return Err(mismatch());
+        return Err(invalid());
     }
-    let user = authenticate_user(
-        8453,
+    let (user, signing) = authenticate_evm_user_payload(
+        chain_id,
         B256::from_slice(&hash),
         Address::from_slice(&caller),
         &wire,
         MAX_BYTES,
-    )
-    .map_err(|_| mismatch())?;
+    )?;
     let env = user.environment();
     if env.transact_to != TxKind::Call(Address::from_slice(&to))
         || !env.access_list.is_empty()
         || !env.value.is_zero()
-        || env.data.len() != 4 + 9 * 32
+        || env.data.len() != 4 + abi_words * 32
         || tx.data != format!("0x{}", hex::encode(&env.data))
         || env.gas_limit != fees.gas_limit
         || env.gas_price.to_be_bytes::<32>() != fees.max_fee_per_gas.to_be_bytes()?
         || env.gas_priority_fee.map(|p| p.to_be_bytes::<32>())
             != Some(fees.max_priority_fee_per_gas.to_be_bytes()?)
     {
-        return Err(mismatch());
+        return Err(invalid());
     }
-    // authenticate_user has checked the canonical twelve-field type-2 list.
-    let fields = children(node(&wire[1..])?.0, 12)?;
-    let payload = fields[..9]
-        .iter()
-        .flat_map(|item| item.encoded.iter().copied())
-        .collect::<Vec<_>>();
-    let unsigned = format!("0x02{}", hex::encode(rlp_list(&payload)));
-    Ok((wire, unsigned))
+    Ok((wire, format!("0x{}", hex::encode(signing))))
 }
 
 pub fn authenticate_evm_user(
@@ -313,6 +328,19 @@ pub fn authenticate_evm_user(
     wire: &[u8],
     max_bytes: usize,
 ) -> Result<AuthenticatedUser> {
+    authenticate_evm_user_payload(chain_id, expected_hash, expected_caller, wire, max_bytes)
+        .map(|(user, _)| user)
+}
+
+// Return the exact bytes used for signature recovery so a bound call never
+// needs to parse the envelope again to verify the rebuilt signing payload.
+fn authenticate_evm_user_payload(
+    chain_id: u64,
+    expected_hash: B256,
+    expected_caller: Address,
+    wire: &[u8],
+    max_bytes: usize,
+) -> Result<(AuthenticatedUser, Vec<u8>)> {
     if chain_id == 0 {
         return Err(err("OP_USER_SIGNATURE_CHAIN"));
     }
@@ -379,9 +407,12 @@ pub fn authenticate_evm_user(
     let mut signature = [0; 64];
     signature[..32].copy_from_slice(&r.to_be_bytes::<32>());
     signature[32..].copy_from_slice(&s.to_be_bytes::<32>());
-    let recovered =
-        revm::precompile::secp256k1::ecrecover(&B512::from(signature), parity, &keccak256(signing))
-            .map_err(|_| err("OP_USER_SIGNATURE"))?;
+    let recovered = revm::precompile::secp256k1::ecrecover(
+        &B512::from(signature),
+        parity,
+        &keccak256(&signing),
+    )
+    .map_err(|_| err("OP_USER_SIGNATURE"))?;
     let caller = Address::from_slice(&recovered[12..]);
     if caller != expected_caller {
         return Err(err("OP_USER_CALLER"));
@@ -418,9 +449,12 @@ pub fn authenticate_evm_user(
             .unwrap_or_default(),
         ..Default::default()
     };
-    Ok(AuthenticatedUser {
-        env,
-        transaction_hash: expected_hash,
-        transaction_type: kind,
-    })
+    Ok((
+        AuthenticatedUser {
+            env,
+            transaction_hash: expected_hash,
+            transaction_type: kind,
+        },
+        signing,
+    ))
 }

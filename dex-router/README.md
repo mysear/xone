@@ -164,6 +164,10 @@ Avalanche C-Chain 的 WAVAX/USDC v2.1 池 `0xd446eb1660f766d533beceef890df7a69d2
 
 单独提交 `{"checkLfjSimulation":true}` 会先完成资金检查。代币余额或授权不足时，`lfjSimulation.status` 为 `SKIPPED`。仿真成功时，`spent` 和 `received` 必须与原计划一致，包括超额到账。`latest.isSnapshot` 仅表示查询时链头是否仍为报价区块。若缺少可核验的 Gas 估计，`gasEstimate` 和 `nativeBalanceCoversBaseFee` 为空。后者有值时只比较 AVAX 余额与预估基础费，未计优先费。固定区块结果不会启用签名或广播。
 
+单独提交 `{"checkLfjLatest":{"gasLimit":"600000","maxFeePerGas":"50000000000","maxPriorityFeePerGas":"1000000000"}}` 可按单个节点报告的最新区块复查。参数为十进制字符串，费率单位为 wei/Gas，示例值仅展示格式。查看 `lfjSimulation.quoteBlockHash` 与 `lfjSimulation.blockHash` 区分报价块和复查块。复查要求交易计数与 pending 一致、仿真收付与计划相符、Gas 可估算且 AVAX 足以覆盖费用上限。`lfjFees` 包含未签名交易、预估基础费、优先费、合计及按 Gas 上限和最高费率计算的最大资金需求。
+
+管理员可单独提交 `checkLfjSigned` 对象，传入上述费率对象 `fees`、构建结果中的 `bindingHash`、交易哈希 `transactionHash` 和外部签名交易 `signedTransaction`。服务在本地恢复签名账户，将 Avalanche 类型 2 交易的签名载荷与重新复查得到的未签名交易逐字节比较。成功时返回 `signedEnvelope` 核验结果。服务不会把原始签名交易发给 RPC 或在响应中回传。单节点复查无法保证节点同步或交易上链时状态不变，仍需独立验证和提交前复查。接口不代签、不广播。
+
 Base 的 `aerodrome-slipstream-context` 池可与表中的 Base 池组合。动态费用按调用者的原始地址计算，缺少相应费用记录时该池不能参与报价。共享池按执行顺序更新价格、奖励和预言机观测。组合报价在 `quality.pathPolicy` 中标为 `BASE_SLIPSTREAM_SINGLE_ROUTE_ORIGIN_BOUND_EXTERNAL_CALLBACK_FUNDING` 或 `BASE_SLIPSTREAM_ORDERED_ROUTES_ORIGIN_BOUND_EXTERNAL_CALLBACK_FUNDING`。
 
 其中 Base WETH/USDC 的指定 Slipstream 和 Uniswap V3 两条直达路线可用 [base_v3_split](crates/execution-plan/src/base_v3_split.rs) 生成 [BaseV3Split](evm/BaseV3Split.sol) 的未签名交易和授权额度。仅限普通账户本人调用，使用计划指定的收款人和顺序。合约按秒检查期限，编码最后一个严格早于报价到期毫秒的整秒。

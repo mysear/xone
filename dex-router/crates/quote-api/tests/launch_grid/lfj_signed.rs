@@ -1,0 +1,126 @@
+//! Only synthetic callers ever sign. Never persist the key or signed wire.
+use super::{build, build_as, Api, StatusCode, Value};
+use alloy_primitives::keccak256;
+use alloy_rlp::Encodable;
+use ring::rand::{SecureRandom, SystemRandom};
+use secp256k1::{Message, Secp256k1, SecretKey};
+use serde_json::json;
+use std::sync::Mutex;
+
+pub(super) const TENANT: &str = "lfj-regression-test-observer";
+
+pub(super) fn identity() -> (SecretKey, String) {
+    let mut random = [0; 32];
+    SystemRandom::new().fill(&mut random).unwrap();
+    let key = SecretKey::from_slice(&random).unwrap();
+    let public = key.public_key(&Secp256k1::new()).serialize_uncompressed();
+    (
+        key,
+        format!("0x{}", hex::encode(&keccak256(&public[1..])[12..])),
+    )
+}
+
+pub(super) fn fees() -> Value {
+    json!({"gasLimit":"600000","maxFeePerGas":"10000000000","maxPriorityFeePerGas":"100000000"})
+}
+
+fn request(key: &SecretKey, latest: &Value, nonce: u64, cap: u64) -> Value {
+    let envelope = |fields: &[u8]| {
+        let mut bytes = vec![2];
+        alloy_rlp::Header {
+            list: true,
+            payload_length: fields.len(),
+        }
+        .encode(&mut bytes);
+        bytes.extend_from_slice(fields);
+        bytes
+    };
+    let mut fields = Vec::new();
+    for n in [43114, nonce, 100_000_000, cap, 600_000] {
+        n.encode(&mut fields);
+    }
+    let bytes = |k: &str| hex::decode(&latest["transaction"][k].as_str().unwrap()[2..]).unwrap();
+    bytes("to").as_slice().encode(&mut fields);
+    0u64.encode(&mut fields);
+    bytes("data").as_slice().encode(&mut fields);
+    fields.push(0xc0);
+    let unsigned = envelope(&fields);
+    if (nonce, cap) == (9, 10_000_000_000) {
+        assert_eq!(
+            latest["lfjFees"]["unsignedTransaction"],
+            format!("0x{}", hex::encode(&unsigned))
+        );
+    }
+    let message = Message::from_digest(keccak256(unsigned).into());
+    let (id, sig) = Secp256k1::new()
+        .sign_ecdsa_recoverable(&message, key)
+        .serialize_compact();
+    u8::try_from(id.to_i32()).unwrap().encode(&mut fields);
+    for n in sig.chunks_exact(32) {
+        n[n.iter().position(|b| *b != 0).unwrap()..].encode(&mut fields);
+    }
+    let wire = envelope(&fields);
+    json!({"fees":fees(),"bindingHash":latest["bindingHash"],
+        "transactionHash":format!("{:#x}",keccak256(&wire)),"signedTransaction":format!("0x{}",hex::encode(wire))})
+}
+
+pub(super) async fn verify(
+    api: &Api,
+    q: &Value,
+    key: &SecretKey,
+    latest: &Value,
+    log: &Mutex<Vec<Value>>,
+) {
+    let cap = 10_000_000_000;
+    let signed = request(key, latest, 9, cap);
+    let body = json!({"checkLfjSigned":signed});
+    build_as(api, q, json!({}), StatusCode::OK, TENANT).await;
+    let denied = build_as(api, q, body.clone(), StatusCode::FORBIDDEN, TENANT).await;
+    assert_eq!(denied["error"], "TENANT_POLICY_DENIED");
+    let conflict = build(
+        api,
+        q,
+        json!({"checkLfjSigned":signed,"checkLfjLatest":fees()}),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert_eq!(conflict["error"], "INVALID_BUILD_REQUEST");
+    let checked = build(api, q, body, StatusCode::OK).await;
+    let mut expected = latest.clone();
+    expected["signedEnvelope"] = json!({"transactionHash":signed["transactionHash"],"signatureVerified":true,"templateMatched":true,"scope":"LOCAL_TYPE_2_ENVELOPE"});
+    expected.as_object_mut().unwrap().remove("buildHash");
+    expected["buildHash"] = json!(xone_domain::hash(&expected).unwrap());
+    assert_eq!(checked, expected);
+
+    let mut binding = signed.clone();
+    binding["bindingHash"] = json!("00".repeat(32));
+    let mut hash = signed.clone();
+    hash["transactionHash"] = json!(format!("0x{}", "00".repeat(32)));
+    let rejected = [
+        binding,
+        hash,
+        request(&identity().0, latest, 9, cap),
+        request(key, latest, 10, cap),
+        request(key, latest, 9, cap + 1),
+    ];
+    for wrong in &rejected {
+        let error = build(
+            api,
+            q,
+            json!({"checkLfjSigned":wrong}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        )
+        .await;
+        assert_eq!(error["error"], "LFJ_SINGLE_SIGNED_MISMATCH");
+    }
+    let captured = serde_json::to_string(&*log.lock().unwrap())
+        .unwrap()
+        .to_ascii_lowercase();
+    for input in rejected.iter().chain([&signed]) {
+        let wire = input["signedTransaction"].as_str().unwrap();
+        assert!(
+            !captured.contains(&wire[wire.len() - 48..]),
+            "signature leaked to RPC"
+        );
+    }
+}

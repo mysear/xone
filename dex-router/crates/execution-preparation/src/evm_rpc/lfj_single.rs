@@ -1,10 +1,15 @@
-//! Avalanche LFJ v2.1 fixed-block observations. These use one RPC and do
+//! Avalanche LFJ v2.1 fixed-block and latest-head observations. These use one RPC and do
 //! not establish mainnet deployment, quote freshness or transaction success.
+pub use super::BaseSplitFees as LfjFees;
 use super::{
     address_result, data, digest, err, hash, json, pinned_swap_gas_estimate, pinned_swap_head,
-    quantity, selector, uint64, uint_word, word_address, Amount, BaseSplitHead, Duration, Instant,
-    Pool, Result, Rpc, SecureRandom, Serialize, SnapshotRef, SwapGasEstimate, SwapSimulation,
-    SystemRandom, Value,
+    pinned_swap_header, quantity, selector, uint64, uint_word, word_address, Amount, BaseSplitHead,
+    Duration, Instant, Pool, Result, Rpc, SecureRandom, Serialize, SnapshotRef, SwapGasEstimate,
+    SwapSimulation, SystemRandom, Value,
+};
+use crate::{
+    evm::{self, decimal_u64, Eip1559Transaction},
+    evm_native_cost,
 };
 use xone_domain::{lfj::LfjState, singleton::ZERO_ADDRESS};
 use xone_execution_plan::lfj_single::BoundSwap;
@@ -28,12 +33,125 @@ pub struct LfjObservation {
     pub simulation: Option<SwapSimulation>,
     pub gas_estimate: Option<SwapGasEstimate>,
     pub latest: Option<BaseSplitHead>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preflight: Option<LfjPreflight>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LfjPreflight {
+    pub unsigned_transaction: String,
+    #[serde(with = "decimal_u64")]
+    pub nonce: u64,
+    #[serde(with = "decimal_u64")]
+    pub gas_limit: u64,
+    pub max_fee_per_gas: Amount,
+    pub max_priority_fee_per_gas: Amount,
+    pub base_fee: Amount,
+    pub priority_fee: Amount,
+    pub total_fee: Amount,
+    pub maximum_funding: Amount,
+}
+
+fn estimate(tx: Eip1559Transaction, gas: &SwapGasEstimate) -> Result<LfjPreflight> {
+    let cost = evm_native_cost::measured_native_cost(
+        gas.gas_units,
+        tx.gas_limit,
+        &gas.base_fee_per_gas,
+        &tx.max_fee_per_gas,
+        Some(&tx.max_priority_fee_per_gas),
+    )?;
+    Ok(LfjPreflight {
+        unsigned_transaction: evm::unsigned(&tx)?,
+        nonce: tx.nonce,
+        gas_limit: tx.gas_limit,
+        max_fee_per_gas: tx.max_fee_per_gas,
+        max_priority_fee_per_gas: tx.max_priority_fee_per_gas,
+        base_fee: cost.base_fee_burned,
+        priority_fee: cost.priority_fee_paid,
+        total_fee: cost.execution_fee,
+        maximum_funding: cost.gas_limit_reserve,
+    })
+}
+
+async fn pending_nonce(rpc: &mut Rpc) -> Result<u64> {
+    uint64(
+        &rpc.call("eth_getTransactionCount", json!([rpc.caller, "pending"]))
+            .await?,
+    )
+}
+
+async fn envelope(
+    rpc: &mut Rpc,
+    fees: &LfjFees,
+    bound: &BoundSwap,
+    header: &Value,
+    control: &Value,
+    native: &Amount,
+) -> Result<Eip1559Transaction> {
+    let tx = &bound.transaction;
+    if fees.gas_limit < evm::intrinsic_gas_lower_bound(&tx.data)?
+        || fees.gas_limit > GAS_LIMIT.min(uint64(&header["gasLimit"])?)
+        || fees.max_priority_fee_per_gas > fees.max_fee_per_gas
+        || fees.max_fee_per_gas < quantity(&header["baseFeePerGas"])?
+    {
+        return Err(err("LFJ_FEE_LIMIT"));
+    }
+    if native < &evm_native_cost::reserve(fees.gas_limit, &fees.max_fee_per_gas)? {
+        return Err(err("LFJ_FUNDING_REQUIRED"));
+    }
+    rpc.require_unknown_block("eth_getTransactionCount", json!([tx.from, control]))
+        .await?;
+    let nonce = uint64(
+        &rpc.call("eth_getTransactionCount", json!([tx.from, rpc.anchor]))
+            .await?,
+    )?;
+    if nonce == u64::MAX {
+        return Err(err("LFJ_NONCE_EXHAUSTED"));
+    }
+    if pending_nonce(rpc).await? != nonce {
+        return Err(err("EVM_RPC_PENDING_TRANSACTIONS"));
+    }
+    Ok(fees.envelope(43114, tx, nonce))
+}
+
+fn block_time(header: &Value) -> Result<u64> {
+    let seconds = uint64(&header["timestamp"])?;
+    if let Some(value) = header.get("timestampMilliseconds") {
+        let ms = uint64(value)?;
+        if ms / 1000 != seconds {
+            return Err(err("EVM_RPC_BLOCK_CHANGED"));
+        }
+        return Ok(ms);
+    }
+    seconds
+        .checked_mul(1000)
+        .ok_or_else(|| err("EVM_RPC_BLOCK_CHANGED"))
+}
+
+fn unchanged(before: &Value, after: &Value) -> Result<()> {
+    if [
+        "number",
+        "hash",
+        "parentHash",
+        "stateRoot",
+        "baseFeePerGas",
+        "gasLimit",
+        "timestamp",
+        "timestampMilliseconds",
+    ]
+    .iter()
+    .any(|key| after[*key] != before[*key])
+    {
+        return Err(err("EVM_RPC_BLOCK_CHANGED"));
+    }
+    Ok(())
 }
 
 // Recheck the actual calldata before using it as an RPC call. The enclosing
 // API reconstructs this binding from the cached plan, including its recipient
 // and exclusive deadline; a self-consistent digest alone isn't authorization.
-fn validate_call(bound: &BoundSwap, timestamp: u64, swap_for_y: bool) -> Result<()> {
+fn validate_call(bound: &BoundSwap, timestamp: u64, swap_for_y: bool) -> Result<u64> {
     let tx = &bound.transaction;
     let bytes = data(&json!(tx.data), Some(4 + 7 * 32))?;
     let word = |i: usize| &bytes[4 + i * 32..4 + (i + 1) * 32];
@@ -56,10 +174,14 @@ fn validate_call(bound: &BoundSwap, timestamp: u64, swap_for_y: bool) -> Result<
     {
         return Err(err(INVALID));
     }
-    Ok(())
+    Ok(expiry)
 }
 
-fn validate<'a>(snapshot: &SnapshotRef, pool: &'a Pool, bound: &BoundSwap) -> Result<&'a LfjState> {
+fn validate<'a>(
+    snapshot: &SnapshotRef,
+    pool: &'a Pool,
+    bound: &BoundSwap,
+) -> Result<(&'a LfjState, u64)> {
     let state = pool.lfj.as_ref().ok_or_else(|| err(INVALID))?;
     let block = &snapshot.block;
     let tx = &bound.transaction;
@@ -102,8 +224,8 @@ fn validate<'a>(snapshot: &SnapshotRef, pool: &'a Pool, bound: &BoundSwap) -> Re
         return Err(err(INVALID));
     }
     word_address(&tx.to)?;
-    validate_call(bound, state.timestamp, auth.token == WAVAX)?;
-    Ok(state)
+    let expiry = validate_call(bound, state.timestamp, auth.token == WAVAX)?;
+    Ok((state, expiry))
 }
 
 fn settlement(
@@ -120,6 +242,11 @@ fn settlement(
     Ok(SwapSimulation { spent, received })
 }
 
+enum Mode<'a> {
+    Fixed { simulate: bool },
+    Latest(&'a LfjFees),
+}
+
 pub async fn observe_lfj_single(
     url: &str,
     genesis_hash: &str,
@@ -129,6 +256,54 @@ pub async fn observe_lfj_single(
     simulate: bool,
     deadline: Instant,
 ) -> Result<LfjObservation> {
+    observe(
+        url,
+        genesis_hash,
+        snapshot,
+        pool,
+        bound,
+        Mode::Fixed { simulate },
+        deadline,
+    )
+    .await
+}
+
+/// Recheck the bound quote at one canonical head and construct an unsigned
+/// type-2 envelope. This never signs or sends the transaction.
+pub async fn preflight_lfj_single(
+    url: &str,
+    genesis_hash: &str,
+    snapshot: &SnapshotRef,
+    pool: &Pool,
+    bound: &BoundSwap,
+    fees: &LfjFees,
+    deadline: Instant,
+) -> Result<LfjObservation> {
+    observe(
+        url,
+        genesis_hash,
+        snapshot,
+        pool,
+        bound,
+        Mode::Latest(fees),
+        deadline,
+    )
+    .await
+}
+
+async fn observe(
+    url: &str,
+    genesis_hash: &str,
+    snapshot: &SnapshotRef,
+    pool: &Pool,
+    bound: &BoundSwap,
+    mode: Mode<'_>,
+    deadline: Instant,
+) -> Result<LfjObservation> {
+    let (simulate, fees, max_calls) = match mode {
+        Mode::Fixed { simulate } => (simulate, None, if simulate { 25 } else { 20 }),
+        Mode::Latest(fees) => (true, Some(fees), 31),
+    };
     let now = Instant::now();
     let deadline = deadline.min(now + Duration::from_secs(5));
     if deadline <= now {
@@ -137,7 +312,7 @@ pub async fn observe_lfj_single(
     if !genesis_hash.strip_prefix("0x").is_some_and(digest) {
         return Err(err(INVALID));
     }
-    let state = validate(snapshot, pool, bound)?;
+    let (state, expiry) = validate(snapshot, pool, bound)?;
     let tx = &bound.transaction;
     let token = &bound.allowance.token;
     let caller = word_address(&tx.from)?;
@@ -151,77 +326,180 @@ pub async fn observe_lfj_single(
     let mut rpc = Rpc {
         client,
         url: url.into(),
-        max_calls: if simulate { 25 } else { 20 },
+        max_calls,
         bytes_left: 1024 * 1024,
         anchor: json!({"blockHash":snapshot.block.hash, "requireCanonical":true}),
         caller: tx.from.clone(),
         observations: Vec::new(),
     };
-    tokio::time::timeout_at(deadline.into(), async {
+    let operation = async {
         if uint64(&rpc.call("eth_chainId", json!([])).await?)? != 43114 {
             return Err(err("EVM_RPC_WRONG_CHAIN"));
         }
-        let genesis = rpc.call("eth_getBlockByNumber", json!(["0x0",false])).await?;
+        let genesis = rpc
+            .call("eth_getBlockByNumber", json!(["0x0", false]))
+            .await?;
         if genesis["hash"] != genesis_hash || uint64(&genesis["number"])? != 0 {
             return Err(err("EVM_RPC_WRONG_GENESIS"));
         }
-        let header = rpc.header(snapshot).await?;
-        if let Some(ms) = header.get("timestampMilliseconds") {
-            if uint64(ms)? / 1000 != state.timestamp {return Err(err("EVM_RPC_BLOCK_CHANGED"));}
-        }
-        let mut random = [0;32];
-        SystemRandom::new().fill(&mut random).map_err(|_|err("EVM_RPC_CONTROL_ENTROPY"))?;
-        let control = json!({"blockHash":format!("0x{}",hex::encode(random)), "requireCanonical":true});
+        let original = rpc.header(snapshot).await?;
+        let original_time = block_time(&original)?;
+        let latest = if fees.is_some() {
+            let (head, header) = pinned_swap_header(&mut rpc, &original, snapshot).await?;
+            let time = block_time(&header)?;
+            if time < original_time
+                || ["parentHash", "stateRoot"].iter().any(|key| {
+                    !header[*key]
+                        .as_str()
+                        .and_then(|s| s.strip_prefix("0x"))
+                        .is_some_and(digest)
+                })
+            {
+                return Err(err("EVM_RPC_BLOCK_CHANGED"));
+            }
+            if time / 1000 > expiry {
+                return Err(err("QUOTE_EXPIRED"));
+            }
+            let canonical = rpc
+                .call("eth_getBlockByNumber", json!([header["number"], false]))
+                .await?;
+            unchanged(&header, &canonical)?;
+            rpc.anchor = json!({"blockHash":head.hash,"requireCanonical":true});
+            Some((head, header))
+        } else {
+            None
+        };
+        let header = latest.as_ref().map_or(&original, |(_, header)| header);
+        let mut random = [0; 32];
+        SystemRandom::new()
+            .fill(&mut random)
+            .map_err(|_| err("EVM_RPC_CONTROL_ENTROPY"))?;
+        let control =
+            json!({"blockHash":format!("0x{}",hex::encode(random)), "requireCanonical":true});
         for (method, params) in [
-            ("eth_getCode",json!([tx.to,control])),
-            ("eth_call",json!([{"from":tx.from,"to":token,"data":allowance_data},control])),
-            ("eth_getBalance",json!([tx.from,control])),
+            ("eth_getCode", json!([tx.to, control])),
+            (
+                "eth_call",
+                json!([{"from":tx.from,"to":token,"data":allowance_data},control]),
+            ),
+            ("eth_getBalance", json!([tx.from, control])),
         ] {
-            rpc.require_unknown_block(method,params).await?;
+            rpc.require_unknown_block(method, params).await?;
         }
-        rpc.code(&tx.to,&bound.executor.code_sha256,false).await?;
-        rpc.code(&tx.from,"",true).await?;
+        rpc.code(&tx.to, &bound.executor.code_sha256, false).await?;
+        rpc.code(&tx.from, "", true).await?;
         for (address, code_hash) in [
-            (PAIR,&state.code_sha256),
-            (state.implementation.as_str(),&state.implementation_code_sha256),
-            (state.factory.as_str(),&state.factory_code_sha256),
-            (WAVAX,&state.token0_code_sha256),
-            (USDC,&state.token1_code_sha256),
+            (PAIR, &state.code_sha256),
+            (
+                state.implementation.as_str(),
+                &state.implementation_code_sha256,
+            ),
+            (state.factory.as_str(), &state.factory_code_sha256),
+            (WAVAX, &state.token0_code_sha256),
+            (USDC, &state.token1_code_sha256),
         ] {
-            rpc.code(address,code_hash,false).await?;
+            rpc.code(address, code_hash, false).await?;
         }
         // USDC's proxy bytecode can remain unchanged across upgrades.
-        rpc.require_unknown_block("eth_getStorageAt",json!([USDC,USDC_SLOT,control])).await?;
-        let implementation = rpc.call("eth_getStorageAt",json!([USDC,USDC_SLOT,rpc.anchor])).await?;
-        address_result(&implementation,USDC_IMPL)?;
-        rpc.code(USDC_IMPL,USDC_IMPL_SHA,false).await?;
-        let allowance = Amount::from_be_bytes(&data(&rpc.contract(token,&allowance_data).await?,Some(32))?)?;
-        let balance = Amount::from_be_bytes(&data(&rpc.contract(token,&format!("0x70a08231{caller}")).await?,Some(32))?)?;
-        let native_balance = quantity(&rpc.call("eth_getBalance",json!([tx.from,rpc.anchor])).await?)?;
+        rpc.require_unknown_block("eth_getStorageAt", json!([USDC, USDC_SLOT, control]))
+            .await?;
+        let implementation = rpc
+            .call("eth_getStorageAt", json!([USDC, USDC_SLOT, rpc.anchor]))
+            .await?;
+        address_result(&implementation, USDC_IMPL)?;
+        rpc.code(USDC_IMPL, USDC_IMPL_SHA, false).await?;
+        let allowance = Amount::from_be_bytes(&data(
+            &rpc.contract(token, &allowance_data).await?,
+            Some(32),
+        )?)?;
+        let balance = Amount::from_be_bytes(&data(
+            &rpc.contract(token, &format!("0x70a08231{caller}")).await?,
+            Some(32),
+        )?)?;
+        let native_balance = quantity(
+            &rpc.call("eth_getBalance", json!([tx.from, rpc.anchor]))
+                .await?,
+        )?;
         let mut observation = LfjObservation {
-            allowance,balance,native_balance,simulation:None,gas_estimate:None,latest:None,
+            allowance,
+            balance,
+            native_balance,
+            simulation: None,
+            gas_estimate: None,
+            latest: None,
+            preflight: None,
         };
         if simulate {
             if observation.allowance >= bound.max_input && observation.balance >= bound.max_input {
-                let call = json!({"from":tx.from,"to":tx.to,"data":tx.data,"value":"0x0","gas":format!("0x{GAS_LIMIT:x}")});
-                rpc.require_unknown_block("eth_call",json!([call,control])).await?;
-                let result = rpc.call("eth_call",json!([call,rpc.anchor])).await?;
-                observation.simulation = Some(settlement(&result,&bound.max_input,&bound.expected_output)?);
+                let transaction = match fees {
+                    Some(fees) => Some(
+                        envelope(
+                            &mut rpc,
+                            fees,
+                            bound,
+                            header,
+                            &control,
+                            &observation.native_balance,
+                        )
+                        .await?,
+                    ),
+                    None => None,
+                };
+                let call = match &transaction {
+                    Some(tx) => tx.rpc_parameters(),
+                    None => {
+                        json!({"from":tx.from,"to":tx.to,"data":tx.data,"value":"0x0","gas":format!("0x{GAS_LIMIT:x}")})
+                    }
+                };
+                rpc.require_unknown_block("eth_call", json!([call, control]))
+                    .await?;
+                let result = rpc.call("eth_call", json!([call, rpc.anchor])).await?;
+                observation.simulation = Some(settlement(
+                    &result,
+                    &bound.max_input,
+                    &bound.expected_output,
+                )?);
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 observation.gas_estimate = tokio::time::timeout(
                     (remaining / 2).min(Duration::from_secs(1)),
-                    pinned_swap_gas_estimate(&mut rpc,&call,&header,snapshot,&control),
-                ).await.ok().flatten();
+                    pinned_swap_gas_estimate(&mut rpc, &call, header, &control),
+                )
+                .await
+                .ok()
+                .flatten();
+                if let Some(tx) = transaction {
+                    let gas = observation
+                        .gas_estimate
+                        .as_ref()
+                        .ok_or_else(|| err("LFJ_GAS_UNAVAILABLE"))?;
+                    observation.preflight = Some(estimate(tx, gas)?);
+                }
+            } else if fees.is_some() {
+                return Err(err("LFJ_FUNDING_REQUIRED"));
             }
-            observation.latest = Some(pinned_swap_head(&mut rpc,&header,snapshot).await?);
+            observation.latest = Some(match latest {
+                Some((head, header)) => {
+                    unchanged(
+                        &header,
+                        &rpc.call("eth_getBlockByNumber", json!(["latest", false]))
+                            .await?,
+                    )?;
+                    head
+                }
+                None => pinned_swap_head(&mut rpc, &original, snapshot).await?,
+            });
         }
-        let after = rpc.header(snapshot).await?;
-        if ["stateRoot","baseFeePerGas","gasLimit","timestampMilliseconds"].iter()
-            .any(|key| after[*key] != header[*key]) {
-            return Err(err("EVM_RPC_BLOCK_CHANGED"));
+        unchanged(&original, &rpc.header(snapshot).await?)?;
+        if let Some(preflight) = &observation.preflight {
+            if pending_nonce(&mut rpc).await? != preflight.nonce {
+                return Err(err("PREPARATION_EVM_NONCE_CHANGED"));
+            }
         }
         Ok(observation)
-    }).await.map_err(|_|err("EVM_RPC_TIMEOUT"))?
+    };
+    tokio::time::timeout_at(deadline.into(), operation)
+        .await
+        .map_err(|_| err("EVM_RPC_TIMEOUT"))?
 }
 
 #[cfg(test)]
@@ -231,6 +509,53 @@ mod tests {
         lfj_single::{Allowance, Executor},
         Transaction,
     };
+
+    #[test]
+    fn latest_fee_estimate_caps_tip_and_keeps_admission_reserve_separate() {
+        let fees = LfjFees {
+            gas_limit: 600_000,
+            max_fee_per_gas: "10".parse().unwrap(),
+            max_priority_fee_per_gas: "5".parse().unwrap(),
+        };
+        let tx = Transaction {
+            chain_key: CHAIN.into(),
+            from: format!("0x{}", "11".repeat(20)),
+            to: format!("0x{}", "22".repeat(20)),
+            value: Amount::zero(),
+            data: "0x12345678".into(),
+        };
+        let mut gas = SwapGasEstimate {
+            block_hash: format!("0x{}", "ab".repeat(32)),
+            gas_units: 500_000,
+            base_fee_per_gas: "8".parse().unwrap(),
+            estimated_base_fee: "4000000".parse().unwrap(),
+        };
+        let envelope = || fees.envelope(43114, &tx, u64::MAX - 1);
+        let estimate_json = json!(estimate(envelope(), &gas).unwrap());
+        assert_eq!(estimate_json["nonce"], (u64::MAX - 1).to_string());
+        assert_eq!(estimate_json["gasLimit"], "600000");
+        assert_eq!(estimate_json["baseFee"], "4000000");
+        assert_eq!(estimate_json["priorityFee"], "1000000");
+        assert_eq!(estimate_json["totalFee"], "5000000");
+        assert_eq!(estimate_json["maximumFunding"], "6000000");
+        gas.gas_units = 600_001;
+        assert!(estimate(envelope(), &gas).is_err());
+        gas.gas_units = 500_000;
+        gas.base_fee_per_gas = "11".parse().unwrap();
+        assert!(estimate(envelope(), &gas).is_err());
+    }
+
+    #[test]
+    fn avalanche_millisecond_timestamp_must_match_seconds_and_stay_stable() {
+        let mut header = json!({"timestamp":"0x1","timestampMilliseconds":"0x7cf"});
+        assert_eq!(block_time(&header).unwrap(), 1999);
+        let original = header.clone();
+        header["timestampMilliseconds"] = json!("0x7ce");
+        assert!(unchanged(&original, &header).is_err());
+        header["timestampMilliseconds"] = json!("0x7d0");
+        assert!(block_time(&header).is_err());
+        assert!(block_time(&json!({"timestamp":"0xffffffffffffffff"})).is_err());
+    }
 
     #[test]
     fn exact_out_requires_the_full_rounded_delivery_and_exact_spend() {

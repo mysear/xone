@@ -11,18 +11,24 @@ use xone_execution_plan::{exact_out::ExactOutPlan, lfj_single, Plan};
 
 #[path = "lfj_rpc.rs"]
 mod rpc;
+#[path = "lfj_signed.rs"]
+mod signed;
 
 const CHAIN: &str = "evm:43114";
 const ID: &str = "avalanche-lfj-v21";
 const PAIR: &str = "0xd446eb1660f766d533beceef890df7a69d26f7d1";
 
 async fn build(api: &Api, q: &Value, body: Value, expected: StatusCode) -> Value {
+    build_as(api, q, body, expected, &api.config.token).await
+}
+
+async fn build_as(api: &Api, q: &Value, body: Value, expected: StatusCode, token: &str) -> Value {
     let id = q["quoteId"].as_str().unwrap();
     let response = api
         .handler()
         .oneshot(
             Request::post(format!("/v1/quotes/{id}/build"))
-                .header("authorization", format!("Bearer {}", api.config.token))
+                .header("authorization", format!("Bearer {token}"))
                 .header("content-type", "application/json")
                 .body(Body::from(body.to_string()))
                 .unwrap(),
@@ -32,6 +38,15 @@ async fn build(api: &Api, q: &Value, body: Value, expected: StatusCode) -> Value
     let status = response.status();
     let value: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 1 << 20).await.unwrap()).unwrap();
+    if let Some(wire) = body["checkLfjSigned"]["signedTransaction"].as_str() {
+        assert!(
+            !value
+                .to_string()
+                .to_ascii_lowercase()
+                .contains(&wire[wire.len() - 48..]),
+            "signature echoed"
+        );
+    }
     assert_eq!(status, expected, "{value}");
     value
 }
@@ -138,6 +153,17 @@ pub(super) async fn replay() -> Check<()> {
     let (config, _) = replay_config(CHAIN, |raw| {
         raw["simulation"]["allowed_targets"] = json!([executor.target]);
         raw["api"]["lfj_single_execution"] = json!({(CHAIN):executor});
+        raw["api"]["auth_token"] = json!("lfj-regression-test-operator");
+        raw["api"]["tenants"]["observer"] = json!(xone_config::TenantPolicy {
+            auth_token: signed::TENANT.into(),
+            allowed_chains: vec![CHAIN.into()],
+            allowed_sources: vec![snapshot.source.clone()],
+            allowed_liquidity_sources: vec!["local-amm".into()],
+            allowed_modes: vec!["EXACT_IN".into(), "EXACT_OUT".into()],
+            allowed_verifications: vec!["FAST".into()],
+            quote_requests_per_minute: 60,
+            simulation_requests_per_minute: 30,
+        });
     })?;
     let api = Api::new(config).map_err(|e| e.0)?;
     api.replica
@@ -204,9 +230,30 @@ pub(super) async fn replay() -> Check<()> {
         let mut row =
             json!({"request":request, "response":q, "execution_plan":plan, "build":result});
         if let Some(archive) = &archive {
-            row["rpc"] = archive.verify(&api, &request, &q, &result, i).await;
+            row["rpc"] = archive
+                .verify(&api, &request, &q, &result, rpc::Order::Fixed(i))
+                .await;
         }
         rows.push(row);
+    }
+    if let Some(archive) = &archive {
+        for i in [0, 5] {
+            let (key, caller) = signed::identity();
+            let mut req = rows[i]["request"].clone();
+            req["caller"] = json!(caller);
+            let (status, q) = Replay::post(&api, &req).await?;
+            assert_eq!(status, StatusCode::OK, "{q}");
+            assert_eq!(q["kind"], if i == 0 { "EXACT_IN" } else { "EXACT_OUT" });
+            if i == 5 {
+                assert_eq!(q["outputSurplus"], "1");
+            }
+            let template = build(&api, &q, json!({}), StatusCode::OK).await;
+            assert_eq!(template["transaction"]["from"], caller);
+            archive
+                .verify(&api, &req, &q, &template, rpc::Order::Synthetic(&key))
+                .await;
+        }
+        println!("LFJ: six latest-head preflights and two ephemeral signed type-2 checks, including surplus ExactOut");
     }
     let file = File::create_new(env::var_os("XONE_GRID_OUTPUT").ok_or("missing output")?)
         .map_err(|e| e.to_string())?;

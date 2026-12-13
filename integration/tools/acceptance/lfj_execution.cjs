@@ -48,7 +48,35 @@ function verifyRpc(rpc, build, dx, dy, budget, header) {
             estimatedBaseFee: String(baseFee * 500000n)},
         nativeBalanceCoversBaseFee: true,
     });
-    return {funding_hash: funding.buildHash, simulation_hash: simulation.buildHash};
+    const hashes = {funding_hash: funding.buildHash, simulation_hash: simulation.buildHash};
+    if (Object.hasOwn(rpc, 'latest')) {
+        const {latest, latestCall} = rpc;
+        const head = {number: header.number_or_slot + 1, hash: '0x' + 'dd'.repeat(32), isSnapshot: false};
+        const authority = 'LATEST_BLOCK_RPC';
+        const type2 = {type: 2, chainId: 43114, nonce: 9, gasLimit: 600000, maxFeePerGas: 10000000000,
+            maxPriorityFeePerGas: 100000000, accessList: [], to, data, value: 0};
+        const unsignedTransaction = ethers.utils.serializeTransaction(type2);
+        assert.deepEqual(latestCall, [{from, to, data, value: '0x0', type: '0x2', chainId: '0xa86a',
+            nonce: '0x9', gas: '0x927c0', maxFeePerGas: '0x2540be400', maxPriorityFeePerGas: '0x5f5e100',
+            accessList: []}, {blockHash: head.hash, requireCanonical: true}]);
+        const tip = BigInt(type2.maxPriorityFeePerGas);
+        assert.deepEqual(latest, {...simulation, buildHash: latest.buildHash, authority,
+            callerBalance: {...simulation.callerBalance, authority},
+            callerApproval: {...simulation.callerApproval, authority},
+            blockers: ['INDEPENDENT_EXECUTION_REQUIRED', 'PRE_SUBMISSION_RECHECK_REQUIRED'],
+            lfjSimulation: {...simulation.lfjSimulation, scope: 'SINGLE_RPC_PINNED_LATEST',
+                quoteBlockHash: header.hash, blockHash: head.hash, latest: head,
+                gasEstimate: {...simulation.lfjSimulation.gasEstimate, blockHash: head.hash}},
+            lfjFees: {unsignedTransaction, status: 'ESTIMATED', nonce: String(type2.nonce),
+                gasLimit: String(type2.gasLimit), maxFeePerGas: String(type2.maxFeePerGas),
+                maxPriorityFeePerGas: String(tip), baseFee: String(baseFee * 500000n),
+                priorityFee: String(tip * 500000n), totalFee: String((baseFee + tip) * 500000n),
+                maximumFunding: String(BigInt(type2.gasLimit) * BigInt(type2.maxFeePerGas)),
+                nativeBalanceCoversMaximum: true}});
+        hashes.latest_hash = latest.buildHash;
+        hashes.unsigned_hash = ethers.utils.keccak256(unsignedTransaction);
+    }
+    return hashes;
 }
 
 async function run(grid, compiled, archive, requireHttp) {
@@ -199,11 +227,13 @@ async function main() {
         return console.log(JSON.stringify({config: compiled.config, runtime: compiled.runtime}));
     }
     const [file, directory, output, flag] = process.argv.slice(2);
-    assert(process.argv.length === 5 || (process.argv.length === 6 && flag === '--require-http'));
+    assert(process.argv.length === 5 || (process.argv.length === 6 && ['--require-http', '--require-latest'].includes(flag)));
     const raw = fs.readFileSync(file);
     // Preserve integers wider than JS Number when rebuilding canonical hashes.
     execFileSync('python3.11', [path.join(__dirname, 'lfj_commitment.py'), directory], {input: raw});
-    const result = await withLfjArchive(directory, archive => run(JSON.parse(raw), compiled, archive, flag === '--require-http'));
+    const grid = JSON.parse(raw);
+    if (flag === '--require-latest') assert(grid.rows.every(row => row.rpc?.latest), 'missing LFJ latest preflight');
+    const result = await withLfjArchive(directory, archive => run(grid, compiled, archive, Boolean(flag)));
     result.grid_sha256 = sha(raw);
     fs.writeFileSync(output, JSON.stringify(result, null, 2) + '\n', {flag: 'wx'});
     console.log('Verified ' + result.rows.length + ' LFJ swaps and ' +

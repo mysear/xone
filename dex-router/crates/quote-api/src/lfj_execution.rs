@@ -1,21 +1,33 @@
-//! Unsigned, fixed-input LFJ calls with optional fixed-block node observations.
+//! Fixed-input LFJ calls with optional snapshot or latest-block observations.
 use super::{
-    evm_approval, exact_out, failure, load_simulation_quote, local_simulation::Selection, now_ms,
-    Api, HttpError,
+    evm_approval, evm_request::SignedRequest, exact_out, failure, load_simulation_quote,
+    local_simulation::Selection, now_ms, Api, HttpError,
 };
 use serde_json::{json, Value};
 use std::time::Instant;
 use xone_domain::{err, hash, Result};
 use xone_execution_plan::lfj_single::{self, BoundSwap, Executor};
-use xone_execution_preparation::evm_rpc::{self, LfjObservation};
+use xone_execution_preparation::evm_rpc::{self, LfjFees, LfjObservation};
 
 const CHAIN: &str = "evm:43114";
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Mode {
+#[derive(Clone, Copy)]
+pub(super) enum Mode<'a> {
     Template,
     Funding,
     Simulation,
+    Latest(&'a LfjFees),
+    Signed(&'a SignedRequest),
+}
+
+impl<'a> Mode<'a> {
+    fn fees(self) -> Option<&'a LfjFees> {
+        match self {
+            Self::Latest(fees) => Some(fees),
+            Self::Signed(request) => Some(&request.fees),
+            _ => None,
+        }
+    }
 }
 
 fn matches_route(cached: &Selection) -> bool {
@@ -31,7 +43,7 @@ pub(super) async fn build(
     api: &Api,
     id: &str,
     deadline: Instant,
-    mode: Mode,
+    mode: Mode<'_>,
 ) -> std::result::Result<Option<Value>, HttpError> {
     let config = &api.config.config;
     let Some(executor) = config.api.lfj_single_execution.get(CHAIN) else {
@@ -80,7 +92,7 @@ pub(super) async fn build(
     let bound = api
         .replay_for_build(deadline, || bind(&cached, &executor))
         .map_err(failure)?;
-    let observation = if mode == Mode::Template {
+    let observation = if matches!(mode, Mode::Template) {
         None
     } else {
         let chain = config
@@ -101,23 +113,61 @@ pub(super) async fn build(
             .clone()
             .try_acquire_owned()
             .map_err(|_| failure(err("RATE_LIMITED")))?;
+        let signed_payload = if let Mode::Signed(request) = mode {
+            if request.binding_hash != bound.binding_hash {
+                return Err(failure(err("LFJ_SINGLE_SIGNED_MISMATCH")));
+            }
+            Some(
+                xone_simulation::op_transaction::authenticate_lfj_single(
+                    &bound.transaction,
+                    &request.fees,
+                    &request.transaction_hash,
+                    &request.signed_transaction,
+                )
+                .map_err(failure)?,
+            )
+        } else {
+            None
+        };
         api.check_cached_state_policy(view, q, deadline)
             .await
             .map_err(failure)?;
         check().map_err(failure)?;
-        Some(
+        let observed = if let Some(fees) = mode.fees() {
+            evm_rpc::preflight_lfj_single(
+                url,
+                &chain.genesis_hash,
+                &view.reference,
+                pool,
+                &bound,
+                fees,
+                deadline,
+            )
+            .await
+        } else {
             evm_rpc::observe_lfj_single(
                 url,
                 &chain.genesis_hash,
                 &view.reference,
                 pool,
                 &bound,
-                mode == Mode::Simulation,
+                matches!(mode, Mode::Simulation),
                 deadline,
             )
             .await
-            .map_err(failure)?,
-        )
+        }
+        .map_err(failure)?;
+        check().map_err(failure)?;
+        if let Some(unsigned) = signed_payload {
+            if observed
+                .preflight
+                .as_ref()
+                .is_none_or(|f| f.unsigned_transaction != unsigned)
+            {
+                return Err(failure(err("LFJ_SINGLE_SIGNED_MISMATCH")));
+            }
+        }
+        Some(observed)
     };
     let response = template(q, &bound, observation.as_ref(), mode).map_err(failure)?;
     api.check_cached_state_policy(view, q, deadline)
@@ -200,9 +250,12 @@ fn template(
     q: &Value,
     bound: &BoundSwap,
     observation: Option<&LfjObservation>,
-    mode: Mode,
+    mode: Mode<'_>,
 ) -> Result<Value> {
-    let authority = if observation.is_some() {
+    let latest = mode.fees().is_some();
+    let authority = if latest {
+        "LATEST_BLOCK_RPC"
+    } else if observation.is_some() {
         "FIXED_BLOCK_RPC"
     } else {
         "QUOTE_PLAN"
@@ -225,7 +278,9 @@ fn template(
         None => "UNKNOWN",
     };
     let mut blockers = vec!["INDEPENDENT_EXECUTION_REQUIRED"];
-    if observation.is_some() {
+    if latest {
+        blockers.push("PRE_SUBMISSION_RECHECK_REQUIRED");
+    } else if observation.is_some() {
         blockers.push("LIVE_STATE_CHECK_REQUIRED");
     } else {
         blockers.push("DEPLOYMENT_UNVERIFIED");
@@ -236,7 +291,9 @@ fn template(
     if approval["status"] != "SUFFICIENT" {
         blockers.push("CALLER_APPROVAL_REQUIRED");
     }
-    blockers.push("NATIVE_FEES_UNVERIFIED");
+    if !latest {
+        blockers.push("NATIVE_FEES_UNVERIFIED");
+    }
     let covers = observation.and_then(|o| {
         o.gas_estimate
             .as_ref()
@@ -261,21 +318,46 @@ fn template(
     });
     if let Some(o) = observation {
         result["callerNativeBalance"] = json!(o.native_balance);
-        if mode == Mode::Simulation {
+        if matches!(mode, Mode::Simulation) || latest {
             let funded = o.balance >= a.amount && o.allowance >= a.amount;
             let simulation = o.simulation.as_ref();
-            if o.latest.is_none() || simulation.is_some() != funded {
+            let head = o
+                .latest
+                .as_ref()
+                .ok_or_else(|| err("PREPARATION_SIMULATION_FAILED"))?;
+            if simulation.is_some() != funded {
                 return Err(err("PREPARATION_SIMULATION_FAILED"));
             }
             result["lfjSimulation"] = json!({
                 "status": if funded { "SUCCEEDED" } else { "SKIPPED" },
                 "reason": (!funded).then_some("INSUFFICIENT_FUNDING"),
-                "blockHash":q["snapshotRef"]["block"]["hash"],
+                "blockHash":if latest { json!(head.hash) } else { q["snapshotRef"]["block"]["hash"].clone() },
                 "spent":simulation.map(|s| &s.spent),
                 "received":simulation.map(|s| &s.received),
                 "gasEstimate":o.gas_estimate, "latest":o.latest,
                 "nativeBalanceCoversBaseFee":covers,
             });
+            if latest {
+                let fees = o
+                    .preflight
+                    .as_ref()
+                    .ok_or_else(|| err("PREPARATION_SIMULATION_FAILED"))?;
+                if !funded || o.native_balance < fees.maximum_funding {
+                    return Err(err("LFJ_FUNDING_REQUIRED"));
+                }
+                result["lfjSimulation"]["quoteBlockHash"] =
+                    q["snapshotRef"]["block"]["hash"].clone();
+                result["lfjSimulation"]["scope"] = json!("SINGLE_RPC_PINNED_LATEST");
+                result["lfjFees"] = json!(fees);
+                result["lfjFees"]["nativeBalanceCoversMaximum"] = json!(true);
+                result["lfjFees"]["status"] = json!("ESTIMATED");
+                if let Mode::Signed(request) = mode {
+                    result["signedEnvelope"] = json!({
+                        "transactionHash":request.transaction_hash, "signatureVerified":true,
+                        "templateMatched":true, "scope":"LOCAL_TYPE_2_ENVELOPE",
+                    });
+                }
+            }
         }
         result["buildHash"] = hash(&result)?.into();
     }

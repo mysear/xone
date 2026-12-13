@@ -55,8 +55,13 @@ def verify_lfj(grid, directory):
         _require(build['bindingHash'] == binding['binding_hash'] ==
                  _hash(['lfj-single/1', dict(binding, binding_hash='')]), 'LFJ binding hash')
         if 'rpc' in row:
-            for name in ('funding', 'simulation'):
-                checked = dict(row['rpc'][name])
+            rpc = row['rpc']
+            _require(('latest' in rpc) == ('latestCall' in rpc), 'LFJ incomplete latest evidence')
+            checks = ['funding', 'simulation']
+            if 'latest' in rpc:
+                checks.append('latest')
+            for name in checks:
+                checked = dict(rpc[name])
                 _require(checked.pop('buildHash') == _hash(checked), 'LFJ RPC build hash')
                 _require(all(checked[k] == v for k, v in build.items() if k not in {
                     'authority', 'deploymentVerified', 'callerBalance', 'callerApproval', 'blockers'

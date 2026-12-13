@@ -1,6 +1,6 @@
 //! One-shot loopback RPC with pinned archived bytecode. Funding and execution
 //! responses are modeled; the separate Ganache pass checks the exact calls.
-use super::{build, Api, Arc, PathBuf, StatusCode, Value};
+use super::{build, signed, Api, Arc, PathBuf, StatusCode, Value};
 use axum::{routing::post, Json, Router};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -16,6 +16,11 @@ pub(super) struct Archive {
     implementation: String,
 }
 
+pub(super) enum Order<'a> {
+    Fixed(usize),
+    Synthetic(&'a secp256k1::SecretKey),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Case {
     Funding,
@@ -29,6 +34,41 @@ enum Case {
     UnavailableGas,
     WrongOutput,
     LowNative,
+    Latest,
+    HeadDrift,
+    Pending,
+    PendingDrift,
+    Expired,
+    ShortReserve,
+    LowFee,
+    ShortLatestAllowance,
+}
+
+impl Case {
+    fn latest(self) -> bool {
+        use Case::*;
+        matches!(
+            self,
+            Latest
+                | HeadDrift
+                | Pending
+                | PendingDrift
+                | Expired
+                | ShortReserve
+                | LowFee
+                | ShortLatestAllowance
+        )
+    }
+}
+
+fn next_header(archive: &Value, expiry: Option<u64>) -> Value {
+    let number = |key: &str| u64::from_str_radix(&archive[key].as_str().unwrap()[2..], 16).unwrap();
+    let timestamp = expiry.unwrap_or_else(|| number("timestamp") + 2);
+    json!({"number":format!("0x{:x}",number("number")+1),
+        "hash":format!("0x{}","dd".repeat(32)),"parentHash":archive["hash"],
+        "stateRoot":format!("0x{}","ee".repeat(32)),
+        "timestamp":format!("0x{timestamp:x}"),"timestampMilliseconds":format!("0x{:x}",timestamp*1000),
+        "baseFeePerGas":archive["baseFeePerGas"],"gasLimit":archive["gasLimit"]})
 }
 
 impl Archive {
@@ -72,11 +112,11 @@ impl Archive {
         req: &Value,
         q: &Value,
         template: &Value,
-        index: usize,
+        order: Order<'_>,
     ) -> Value {
         use Case::*;
         let simulation = json!({"checkLfjSimulation":true});
-        if index == 0 {
+        if matches!(order, Order::Fixed(0)) {
             for extra in ["checkLfjFunding", "checkBaseSimulation"] {
                 let error = build(
                     api,
@@ -110,27 +150,45 @@ impl Archive {
         } else {
             &req["sellAmount"]
         };
-        let mut checks = vec![Funding, Simulation];
-        if index == 0 {
+        let mut checks = if matches!(order, Order::Synthetic(_)) {
+            vec![Latest]
+        } else {
+            vec![Funding, Simulation, Latest]
+        };
+        if matches!(order, Order::Fixed(0)) {
             checks.extend([
                 ShortAllowance,
                 ShortBalance,
                 LowNative,
                 ChangedBlock,
                 WrongImplementation,
+                HeadDrift,
+                Pending,
+                PendingDrift,
             ]);
         }
-        if index == 5 {
+        if matches!(order, Order::Fixed(5)) {
             assert_eq!(q["outputSurplus"], "1");
-            checks.push(WrongOutput);
+            checks.extend([WrongOutput, ShortReserve, ShortLatestAllowance]);
         }
-        if index == 2 {
-            checks.extend([ChangedProxy, UnavailableGas, ChangedLatestMillis]);
+        if matches!(order, Order::Fixed(2)) {
+            checks.extend([
+                ChangedProxy,
+                UnavailableGas,
+                ChangedLatestMillis,
+                Expired,
+                LowFee,
+            ]);
         }
         let mut evidence = json!({});
         for case in checks {
-            let allowance = required - u128::from(case == ShortAllowance);
-            let native = if case == LowNative { 1 } else { NATIVE };
+            let allowance =
+                required - u128::from(matches!(case, ShortAllowance | ShortLatestAllowance));
+            let native = match case {
+                LowNative => 1,
+                ShortReserve => 6_000_000_000_000_000 - 1,
+                _ => NATIVE,
+            };
             let balance = if case == ShortBalance {
                 (required - 1).to_string()
             } else {
@@ -141,7 +199,17 @@ impl Archive {
             let delivered = output - u128::from(case == WrongOutput);
             let code = self.code.clone();
             let header = self.header.clone();
-            let hash = header["hash"].clone();
+            let head = if case.latest() {
+                next_header(
+                    &header,
+                    (case == Expired)
+                        .then(|| q["validity"]["expiresAtMs"].as_u64().unwrap() / 1000 + 1),
+                )
+            } else {
+                header.clone()
+            };
+            let hash = head["hash"].clone();
+            let expected_hash = hash.clone();
             let implementation = self.implementation.clone();
             let genesis = format!("0x{}", "ab".repeat(32));
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -151,7 +219,13 @@ impl Archive {
             chain.genesis_hash = genesis.clone();
             let calls = Arc::new(Mutex::new(Vec::new()));
             let captured = calls.clone();
-            let call = call.clone();
+            let call = if case.latest() {
+                json!({"type":"0x2","chainId":"0xa86a","nonce":"0x9","accessList":[],
+                    "maxFeePerGas":"0x2540be400","maxPriorityFeePerGas":"0x5f5e100",
+                    "gas":"0x927c0","from":caller,"to":target,"value":"0x0","data":tx["data"]})
+            } else {
+                call.clone()
+            };
             let caller = caller.to_owned();
             let token = token.to_owned();
             let auth = auth.clone();
@@ -169,7 +243,10 @@ impl Archive {
                             json!({"number":"0x0","hash":genesis})
                         }
                         "eth_getBlockByNumber" if p[0] == "latest" => {
-                            let mut latest = header;
+                            let mut latest = head;
+                            if case == HeadDrift && log.iter().any(|r: &Value| r["params"] == *p) {
+                                latest["hash"] = json!(format!("0x{}", "cc".repeat(32)));
+                            }
                             if case == ChangedLatestMillis {
                                 // Same height, hash and whole second; only subsecond precision differs.
                                 let timestamp = latest["timestampMilliseconds"].as_str().unwrap();
@@ -186,7 +263,22 @@ impl Archive {
                             }
                             next
                         }
-                        "eth_getCode" | "eth_call" | "eth_getStorageAt" | "eth_getBalance"
+                        "eth_getBlockByNumber" if p[0] == head["number"] => head,
+                        "eth_getTransactionCount" if p[1] == "pending" => {
+                            assert_eq!(p[0], caller);
+                            if case == Pending
+                                || case == PendingDrift && log.iter().any(|r| r["params"] == *p)
+                            {
+                                json!("0xa")
+                            } else {
+                                json!("0x9")
+                            }
+                        }
+                        "eth_getCode"
+                        | "eth_call"
+                        | "eth_getStorageAt"
+                        | "eth_getBalance"
+                        | "eth_getTransactionCount"
                         | "eth_estimateGas" => {
                             let anchor = p.as_array().unwrap().last().unwrap();
                             assert_eq!(anchor["requireCanonical"], true);
@@ -198,6 +290,10 @@ impl Archive {
                                 return Json(response);
                             }
                             match method {
+                                "eth_getTransactionCount" if p[0] == caller => json!("0x9"),
+                                "eth_getCode" if p[0] == caller && code[&caller].is_null() => {
+                                    json!("0x")
+                                }
                                 "eth_getCode" => {
                                     let address = p[0].as_str().unwrap();
                                     assert!(code[address].is_string());
@@ -234,10 +330,10 @@ impl Archive {
                                         json!(balance_word)
                                     }
                                 }
-                                _ => panic!("unexpected fixed call {request}"),
+                                _ => panic!("unexpected pinned call"),
                             }
                         }
-                        _ => panic!("unexpected RPC {request}"),
+                        _ => panic!("unexpected RPC method"),
                     };
                     log.push(request);
                     response["result"] = result;
@@ -247,12 +343,23 @@ impl Archive {
             let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
             let error = match case {
                 WrongOutput => Some("EVM_RPC_LFJ_SIMULATION_AMOUNT_MISMATCH"),
-                ChangedBlock | ChangedLatestMillis => Some("EVM_RPC_BLOCK_CHANGED"),
+                ChangedBlock | ChangedLatestMillis | HeadDrift => Some("EVM_RPC_BLOCK_CHANGED"),
+                Pending => Some("EVM_RPC_PENDING_TRANSACTIONS"),
+                PendingDrift => Some("PREPARATION_EVM_NONCE_CHANGED"),
+                Expired => Some("QUOTE_EXPIRED"),
+                LowFee => Some("LFJ_FEE_LIMIT"),
+                ShortReserve | ShortLatestAllowance => Some("LFJ_FUNDING_REQUIRED"),
                 WrongImplementation => Some("EVM_RPC_CODE_CHANGED"),
                 ChangedProxy => Some("EVM_RPC_CONTRACT_IDENTITY"),
                 _ => None,
             };
-            let body = if case == Funding {
+            let body = if case.latest() {
+                let mut fees = signed::fees();
+                if case == LowFee {
+                    fees["maxFeePerGas"] = json!("7000000000");
+                }
+                json!({"checkLfjLatest":fees})
+            } else if case == Funding {
                 json!({"checkLfjFunding":true})
             } else {
                 simulation.clone()
@@ -261,13 +368,20 @@ impl Archive {
                 &checked,
                 q,
                 body,
-                if error.is_some() {
+                if case == Expired {
+                    StatusCode::CONFLICT
+                } else if error.is_some() {
                     StatusCode::UNPROCESSABLE_ENTITY
                 } else {
                     StatusCode::OK
                 },
             )
             .await;
+            if let Order::Synthetic(key) = order {
+                signed::verify(&checked, q, key, &result, &calls).await;
+                server.abort();
+                continue;
+            }
             server.abort();
             if let Some(reason) = error {
                 assert_eq!(result["error"], reason);
@@ -289,7 +403,14 @@ impl Archive {
             ] {
                 assert_eq!(result[name], template[name]);
             }
-            assert_eq!(result["authority"], "FIXED_BLOCK_RPC");
+            assert_eq!(
+                result["authority"],
+                if case.latest() {
+                    "LATEST_BLOCK_RPC"
+                } else {
+                    "FIXED_BLOCK_RPC"
+                }
+            );
             assert_eq!(result["deploymentVerified"], true);
             assert_eq!(
                 result["callerApproval"]["observedAllowance"],
@@ -353,17 +474,32 @@ impl Archive {
                 }
                 assert_eq!(sim["nativeBalanceCoversBaseFee"], case != LowNative);
                 assert_eq!(sim["gasEstimate"]["gasUnits"], 500000);
-                assert_eq!(sim["latest"]["isSnapshot"], true);
-                if case == Simulation {
+                assert_eq!(sim["latest"]["isSnapshot"], !case.latest());
+                if matches!(case, Simulation | Latest) {
                     let observed = tx_requests
                         .iter()
                         .find(|r| {
                             r["method"] == "eth_call"
-                                && r["params"][1]["blockHash"] == self.header["hash"]
+                                && r["params"][1]["blockHash"] == expected_hash
                         })
                         .unwrap();
-                    evidence["simulation"] = result;
-                    evidence["call"] = observed["params"].clone();
+                    if case == Latest {
+                        assert_eq!(sim["quoteBlockHash"], self.header["hash"]);
+                        assert_eq!(sim["blockHash"], expected_hash);
+                        assert_eq!(result["lfjFees"]["maximumFunding"], "6000000000000000");
+                        assert_eq!(
+                            log.iter()
+                                .filter(|r| r["method"] == "eth_getTransactionCount"
+                                    && r["params"][1] == "pending")
+                                .count(),
+                            2
+                        );
+                        evidence["latest"] = result;
+                        evidence["latestCall"] = observed["params"].clone();
+                    } else {
+                        evidence["simulation"] = result;
+                        evidence["call"] = observed["params"].clone();
+                    }
                 }
             }
         }

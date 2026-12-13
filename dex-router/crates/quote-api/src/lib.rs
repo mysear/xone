@@ -11,6 +11,7 @@ mod estimate;
 mod evm_approval;
 mod evm_preparation;
 mod evm_receipt;
+mod evm_request;
 mod exact_out;
 mod execution_binding;
 mod execution_receipts;
@@ -2154,6 +2155,11 @@ fn failure(e: xone_domain::Error) -> HttpError {
         | "NATIVE_VALUATION_REVISION_ROLLBACK_OR_CONFLICT"
         | "PREPARATION_PROGRAM_CHANGED" => StatusCode::CONFLICT,
         "BASE_V3_SPLIT_SIGNED_MISMATCH"
+        | "LFJ_SINGLE_SIGNED_MISMATCH"
+        | "LFJ_FEE_LIMIT"
+        | "LFJ_NONCE_EXHAUSTED"
+        | "LFJ_GAS_UNAVAILABLE"
+        | "LFJ_FUNDING_REQUIRED"
         | "BASE_V3_SPLIT_BINDING_MISMATCH"
         | "INDEPENDENT_SIMULATION_UNAVAILABLE"
         | "SIMULATION_FAILED"
@@ -2432,6 +2438,18 @@ struct BuildRequest {
     check_lfj_funding: bool,
     #[serde(default, rename = "checkLfjSimulation")]
     check_lfj_simulation: bool,
+    #[serde(
+        default,
+        rename = "checkLfjLatest",
+        deserialize_with = "evm_request::optional_object"
+    )]
+    check_lfj_latest: Option<xone_execution_preparation::evm_rpc::LfjFees>,
+    #[serde(
+        default,
+        rename = "checkLfjSigned",
+        deserialize_with = "evm_request::optional_object"
+    )]
+    check_lfj_signed: Option<evm_request::SignedRequest>,
     #[serde(default, rename = "checkBaseFunding")]
     check_base_funding: bool,
     #[serde(default, rename = "checkBaseSimulation")]
@@ -2439,15 +2457,15 @@ struct BuildRequest {
     #[serde(
         default,
         rename = "checkBaseFees",
-        deserialize_with = "base_v3_execution::optional_object"
+        deserialize_with = "evm_request::optional_object"
     )]
     check_base_fees: Option<xone_execution_preparation::evm_rpc::BaseSplitFees>,
     #[serde(
         default,
         rename = "checkBaseSigned",
-        deserialize_with = "base_v3_execution::optional_object"
+        deserialize_with = "evm_request::optional_object"
     )]
-    check_base_signed: Option<base_v3_execution::SignedRequest>,
+    check_base_signed: Option<evm_request::SignedRequest>,
     #[serde(default, rename = "checkEvmSimulation")]
     check_evm_simulation: bool,
     #[serde(default, rename = "sharedSuffixCandidateHash")]
@@ -2472,7 +2490,9 @@ async fn build_transaction(
     let admission = api.admit(&headers, Bucket::Simulation)?;
     let mut request: BuildRequest =
         read_execution_request(&api, request, deadline, "INVALID_BUILD_REQUEST").await?;
-    if request.check_base_signed.is_some() && !admission.is_admin() {
+    if (request.check_base_signed.is_some() || request.check_lfj_signed.is_some())
+        && !admission.is_admin()
+    {
         return Err(failure(err("TENANT_POLICY_DENIED")));
     }
     admission.check_cached(&api, &id)?;
@@ -2501,20 +2521,28 @@ async fn build_transaction(
         (false, false, None, Some(signed)) => Some(Mode::Signed(signed)),
         _ => return Err(failure(err("INVALID_BUILD_REQUEST"))),
     };
-    if request.check_lfj_funding || request.check_lfj_simulation {
-        if (request.check_lfj_funding && request.check_lfj_simulation)
-            || base_mode.is_some()
+    use lfj_execution::Mode as LfjMode;
+    let lfj_mode = match (
+        request.check_lfj_funding,
+        request.check_lfj_simulation,
+        request.check_lfj_latest.as_ref(),
+        request.check_lfj_signed.as_ref(),
+    ) {
+        (false, false, None, None) => None,
+        (true, false, None, None) => Some(LfjMode::Funding),
+        (false, true, None, None) => Some(LfjMode::Simulation),
+        (false, false, Some(fees), None) => Some(LfjMode::Latest(fees)),
+        (false, false, None, Some(signed)) => Some(LfjMode::Signed(signed)),
+        _ => return Err(failure(err("INVALID_BUILD_REQUEST"))),
+    };
+    if let Some(mode) = lfj_mode {
+        if base_mode.is_some()
             || explicit_candidate
             || request.execution_selection_hash.is_some()
             || request.check_evm_simulation
         {
             return Err(failure(err("INVALID_BUILD_REQUEST")));
         }
-        let mode = if request.check_lfj_simulation {
-            lfj_execution::Mode::Simulation
-        } else {
-            lfj_execution::Mode::Funding
-        };
         return lfj_execution::build(&api, &id, deadline, mode)
             .await?
             .map(Json)
