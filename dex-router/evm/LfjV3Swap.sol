@@ -19,7 +19,7 @@ interface RouteV3 {
         external returns (int256, int256);
 }
 
-/// Fixed Avalanche BTC.b <-> USDC <-> USDt exact-output route. Both
+/// Fixed Avalanche BTC.b <-> USDC <-> USDt route. Both
 /// deployed runtimes embed the tokens, so neither pool is caller supplied.
 contract LfjV3Swap {
     address private constant PAIR = 0x2d8c887A9b691f2B185d76CB3F7408163Bc6717d;
@@ -33,10 +33,11 @@ contract LfjV3Swap {
 
     error InvalidPlan();
     error SettlementMismatch();
+    error OutputLimit();
 
     address private payer;
-    int256 private delta0;
-    int256 private delta1;
+    int256 private pendingInput;
+    uint256 private callbackOutput;
 
     function invalid(address owner) private view returns (bool) {
         return owner == address(0) || owner == address(this) || owner == PAIR || owner == IMPL ||
@@ -44,22 +45,51 @@ contract LfjV3Swap {
             owner == LB_FACTORY || owner == V3_FACTORY;
     }
 
-    function execute(
-        bool lfjFirst, address caller, address recipient, uint256 amountIn,
-        uint256 midInput, uint256 midDelivered, uint256 targetOut, uint256 expectedOut, uint256 deadline
-    ) external returns (uint256 spent, uint256 received, uint256 surplus) {
+    function begin(address caller, address recipient, uint256 amountIn, uint256 deadline) private {
         if (block.chainid != 43114 || block.timestamp > deadline || payer != address(0) ||
             msg.sender != caller || tx.origin != caller || caller.code.length != 0 ||
             invalid(caller) || invalid(recipient) || amountIn == 0 || amountIn > type(uint128).max ||
-            midInput == 0 || midDelivered < midInput || midDelivered > type(uint128).max ||
-            targetOut == 0 || expectedOut < targetOut || expectedOut > type(uint128).max ||
-            (lfjFirst ? targetOut != expectedOut : midInput != midDelivered) ||
             PAIR.codehash != 0x3cffbb7edda619816f2924955e4663ea8ba736035b3823249a4624ffcaf02937 ||
             IMPL.codehash != 0xf0d4bab12ca36e83f61c13a96b16dc8c997c43356bbab902827e73eada7b08ca ||
             UNI.codehash != 0xe226d7b2de23334e568065e5ae9c023f25e6047bddfe70850d65ae633ac703a3)
             revert InvalidPlan();
-
         payer = caller;
+    }
+
+    function executeExactIn(
+        bool lfjFirst, address caller, address recipient, uint256 amountIn, uint256 minOut, uint256 deadline
+    ) external returns (uint256 spent, uint256 received, uint256 surplus) {
+        if (minOut == 0 || minOut > type(uint128).max) revert InvalidPlan();
+        begin(caller, recipient, amountIn, deadline);
+        RouteToken sell = RouteToken(lfjFirst ? BTC : USDT);
+        RouteToken buy = RouteToken(lfjFirst ? USDT : BTC);
+        RouteToken mid = RouteToken(USDC);
+        uint256 initial = mid.balanceOf(address(this));
+        uint256 beforeSell = sell.balanceOf(caller);
+        uint256 beforeBuy = buy.balanceOf(recipient);
+        // Route the measured first-hop delivery, never the executor's entire balance.
+        uint256 onward = lfjFirst ? pairSwap(true, amountIn, 0, address(this))
+                                  : v3Swap(true, amountIn, 0, address(this));
+        if (onward > type(uint128).max || mid.balanceOf(address(this)) != initial + onward)
+            revert SettlementMismatch();
+        received = lfjFirst ? v3Swap(false, onward, 0, recipient)
+                            : pairSwap(false, onward, 0, recipient);
+        spent = beforeSell - sell.balanceOf(caller);
+        if (spent != amountIn || buy.balanceOf(recipient) != beforeBuy + received ||
+            mid.balanceOf(address(this)) != initial) revert SettlementMismatch();
+        if (received < minOut) revert OutputLimit();
+        delete payer;
+        surplus = 0;
+    }
+
+    function execute(
+        bool lfjFirst, address caller, address recipient, uint256 amountIn,
+        uint256 midInput, uint256 midDelivered, uint256 targetOut, uint256 expectedOut, uint256 deadline
+    ) external returns (uint256 spent, uint256 received, uint256 surplus) {
+        if (midInput == 0 || midDelivered < midInput || midDelivered > type(uint128).max ||
+            targetOut == 0 || expectedOut < targetOut || expectedOut > type(uint128).max ||
+            (lfjFirst ? targetOut != expectedOut : midInput != midDelivered)) revert InvalidPlan();
+        begin(caller, recipient, amountIn, deadline);
         RouteToken sell = RouteToken(lfjFirst ? BTC : USDT);
         RouteToken buy = RouteToken(lfjFirst ? USDT : BTC);
         RouteToken mid = RouteToken(USDC);
@@ -67,17 +97,18 @@ contract LfjV3Swap {
         uint256 beforeCaller = mid.balanceOf(caller);
         uint256 beforeSell = sell.balanceOf(caller);
         uint256 beforeBuy = buy.balanceOf(recipient);
-        if (lfjFirst) pairSwap(true, amountIn, midInput, midDelivered, address(this));
-        else v3Swap(true, amountIn, midInput, address(this));
-        if (mid.balanceOf(address(this)) != initial + midDelivered) revert SettlementMismatch();
-        if (lfjFirst) v3Swap(false, midInput, targetOut, recipient);
-        else pairSwap(false, midInput, targetOut, expectedOut, recipient);
+        uint256 actualMid = lfjFirst ? pairSwap(true, amountIn, midInput, address(this))
+                                      : v3Swap(true, amountIn, midInput, address(this));
+        if (actualMid != midDelivered || mid.balanceOf(address(this)) != initial + midDelivered)
+            revert SettlementMismatch();
+        received = lfjFirst ? v3Swap(false, midInput, targetOut, recipient)
+                            : pairSwap(false, midInput, targetOut, recipient);
 
         surplus = midDelivered - midInput;
         if (surplus != 0 && !mid.transfer(caller, surplus)) revert SettlementMismatch();
         spent = beforeSell - sell.balanceOf(caller);
-        received = buy.balanceOf(recipient) - beforeBuy;
-        if (spent != amountIn || received != expectedOut || mid.balanceOf(address(this)) != initial ||
+        if (spent != amountIn || received != expectedOut || buy.balanceOf(recipient) != beforeBuy + received ||
+            mid.balanceOf(address(this)) != initial ||
             mid.balanceOf(caller) != beforeCaller + surplus) revert SettlementMismatch();
         delete payer;
     }
@@ -92,33 +123,43 @@ contract LfjV3Swap {
         return forY ? (left, right) : (right, left);
     }
 
-    function pairSwap(bool forY, uint256 input, uint256 target, uint256 output, address to) private {
-        (uint128 required, uint128 left,) = RoutePair(PAIR).getSwapIn(uint128(target), forY);
-        if (left != 0 || required != input) revert SettlementMismatch();
+    // A zero target specifies exact input on either venue.
+    function pairSwap(bool forY, uint256 input, uint256 target, address to) private returns (uint256 output) {
+        if (target != 0) {
+            (uint128 required, uint128 left,) = RoutePair(PAIR).getSwapIn(uint128(target), forY);
+            if (left != 0 || required != input) revert SettlementMismatch();
+        }
         (uint256 a, uint256 b) = balances(forY);
         if (!(forY ? RouteToken(BTC).transferFrom(payer, PAIR, input) : RouteToken(USDC).transfer(PAIR, input)))
             revert SettlementMismatch();
         uint256 packed = uint256(RoutePair(PAIR).swap(forY, to));
         (uint256 c, uint256 d) = balances(forY);
-        if (packed != (forY ? output << 128 : output) || c != a + input || d + output != b)
+        output = forY ? packed >> 128 : uint128(packed);
+        if (output == 0 || packed != (forY ? output << 128 : output) || c != a + input || d + output != b)
             revert SettlementMismatch();
     }
 
-    function v3Swap(bool zero, uint256 input, uint256 output, address to) private {
-        (int256 a, int256 b) = zero ? (int256(input), -int256(output)) : (-int256(output), int256(input));
-        delta0 = a;
-        delta1 = b;
-        (int256 x, int256 y) = RouteV3(UNI).swap(to, zero, -int256(output),
+    function v3Swap(bool zero, uint256 input, uint256 target, address to) private returns (uint256 output) {
+        // The sign identifies the paying token. Never accept a partial fill.
+        pendingInput = zero ? int256(input) : -int256(input);
+        (int256 x, int256 y) = RouteV3(UNI).swap(to, zero, target == 0 ? int256(input) : -int256(target),
             zero ? 4295128740 : 1461446703485210103287273052203988822378723970341, "");
-        if (x != a || y != b || delta0 != 0 || delta1 != 0) revert SettlementMismatch();
+        output = callbackOutput;
+        if (pendingInput != 0 || output == 0 || (target != 0 && output != target) ||
+            (zero ? x : y) != int256(input) || (zero ? y : x) != -int256(output)) revert SettlementMismatch();
+        delete callbackOutput;
     }
 
     function uniswapV3SwapCallback(int256 a, int256 b, bytes calldata data) external {
-        if (msg.sender != UNI || data.length != 0 || delta0 == 0 || a != delta0 || b != delta1)
+        int256 due = pendingInput;
+        bool zero = due > 0;
+        int256 out = zero ? b : a;
+        if (msg.sender != UNI || data.length != 0 || due == 0 || out >= 0 || out == type(int256).min ||
+            (zero ? a != due : b != -due))
             revert SettlementMismatch();
-        delete delta0;
-        delete delta1;
-        if (!(a > 0 ? RouteToken(USDT).transferFrom(payer, UNI, uint256(a)) : RouteToken(USDC).transfer(UNI, uint256(b))))
+        delete pendingInput;
+        callbackOutput = uint256(-out);
+        if (!(zero ? RouteToken(USDT).transferFrom(payer, UNI, uint256(a)) : RouteToken(USDC).transfer(UNI, uint256(b))))
             revert SettlementMismatch();
     }
 }

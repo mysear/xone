@@ -2048,6 +2048,14 @@ Base 63,180,533 复查了 35 份压缩归档与 21 份同存储根 JSON。Uniswa
 
 使用受控代币，V3 费用累计槽 1 和 2 置零，仅验当前价格区间。未广播。组合路线的 ExactIn、节点预检、签名和实际结算仍待推进。现场验收后置。
 
+### 真实兑换第十六轮（2026-12-13）
+
+Avalanche BTC.b 与 USDT 经 USDC 的双向组合路线已接入 [ExactIn 计划绑定](dex-router/crates/execution-plan/src/lfj_v3.rs)、[HTTP 构建](dex-router/crates/quote-api/src/lfj_execution.rs) 与 [executeExactIn](dex-router/evm/LfjV3Swap.sol)。执行时第一跳实收全部用于第二跳，最终到账按最低数量保护，任一步未花完输入即回滚。原 ExactOut 接口保留。旧部署需要更换含新方法的合约并更新配置。
+
+[高度 32,617,510 的四单原池回放](integration/artifacts/local/execution-round16.KhkNHt/vm.json) 验证 ExactIn 双向最小单位收付为 3315 → 1000845 → 1000239 和 303375 → 303496 → 1000。50 个基点滑点下最低到账为 995237 和 995。最低值等于实际到账可执行，高一个单位回滚。四笔均保留执行器预有的 997 个 USDC 最小单位。[专项](integration/artifacts/local/execution-round16.KhkNHt/fresh224.log) 拒绝 40 次异常调用，独立验收另拒绝 58 次重算摘要的篡改和 2 次缺单、乱序。[双向 ExactOut](integration/artifacts/local/execution-round16.KhkNHt/old224.log) 和 [LFJ 单池](integration/artifacts/local/execution-round16.KhkNHt/single224.log) 兼容复验通过。[统一回归](integration/artifacts/local/execution-round16.KhkNHt/regress224.log) 303 项通过、0 失败、29 项默认忽略，含上述另跑的专项。
+
+采用归档原池、受控代币和零值 V3 费用累计槽，未验证真实部署或广播。组合路线的节点预检、签名和结算仍待推进。现场验收后置。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

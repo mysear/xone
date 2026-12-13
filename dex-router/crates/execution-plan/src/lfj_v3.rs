@@ -1,4 +1,4 @@
-//! Exact-output BTC.b/USDT swaps through USDC on Avalanche. Only the
+//! BTC.b/USDT swaps through USDC on Avalanche. Only the
 //! specified input is authorized. Any intermediate surplus goes to the payer.
 use crate::{
     address,
@@ -6,12 +6,12 @@ use crate::{
     bound_v2_exact_out::validate_evm_scope,
     exact_out::{self, ExactOutPlan},
     lfj_single::{Allowance, Executor},
-    word, Transaction,
+    verify_plan_hash, word, Context, Plan, Transaction,
 };
 use serde::Serialize;
 use std::collections::BTreeMap;
 use tiny_keccak::{Hasher, Keccak};
-use xone_domain::{err, hash, lfj, Amount, Pool, Result};
+use xone_domain::{err, hash, lfj, Amount, Pool, Result, SnapshotRef};
 use xone_routing::{exact_out as reverse, Edge, Funds};
 
 const LFJ: &str = "0x2d8c887a9b691f2b185d76cb3f7408163bc6717d";
@@ -82,6 +82,64 @@ fn deployment(pools: &[Pool]) -> Result<BTreeMap<String, Pool>> {
     ]))
 }
 
+pub fn bind_exact_in(
+    plan: &Plan,
+    pools: &[Pool],
+    executor: &Executor,
+    now_ms: u64,
+) -> Result<BoundSwap> {
+    verify_plan_hash(plan)?;
+    let [leg] = plan.allocation.routes.as_slice() else {
+        return Err(err(UNSUPPORTED));
+    };
+    if plan.allocation.refund != Amount::zero() {
+        return Err(err(UNSUPPORTED));
+    }
+    let state = prepare(
+        &plan.context,
+        &plan.snapshot,
+        &leg.path.edges,
+        pools,
+        executor,
+        now_ms,
+    )?;
+    let hashes = pool_hashes(&state)?;
+    let (trace, _) = xone_routing::evaluate_path_owned_with_trace(
+        state,
+        &leg.path.edges,
+        &leg.amount_in,
+        Some(Funds {
+            sender: &plan.context.caller,
+            recipient: &plan.context.recipient,
+        }),
+    )?;
+    let [paid, mid, delivered] = trace.amounts.as_slice() else {
+        return Err(err(MISMATCH));
+    };
+    // The in-memory trace is excluded from the plan hash. Reconstruct it
+    // after deserialization, and reject any conflicting cached evidence.
+    if paid != &leg.amount_in
+        || delivered != &leg.amount_out
+        || trace.amount_units != ["token-atom"; 3]
+        || !trace.intermediate_transfer_fees.is_empty()
+        || (!plan.allocation.route_amounts.is_empty()
+            && hash(&plan.allocation.route_amounts)? != hash(&[&trace])?)
+    {
+        return Err(err(MISMATCH));
+    }
+    encode(
+        &plan.context,
+        executor,
+        hashes,
+        &plan.plan_hash,
+        paid,
+        mid,
+        &plan.min_buy_amount,
+        delivered,
+        None,
+    )
+}
+
 pub fn bind_exact_out(
     plan: &ExactOutPlan,
     pools: &[Pool],
@@ -89,60 +147,22 @@ pub fn bind_exact_out(
     now_ms: u64,
 ) -> Result<BoundSwap> {
     exact_out::verify(plan)?;
-    let ctx = &plan.context;
-    validate_evm_scope(&plan.snapshot, pools, ctx)?;
-    if now_ms < plan.snapshot.block.timestamp_ms || now_ms >= ctx.deadline_ms {
-        return Err(err("INVALID_EXECUTION_DEADLINE"));
-    }
-    for account in [&ctx.caller, &ctx.recipient, &executor.target] {
-        nonzero_address(account)?;
-    }
-    code_hash(&executor.code_sha256)?;
     let [leg] = plan.allocation.routes.as_slice() else {
         return Err(err(UNSUPPORTED));
     };
-    if ctx.chain_key != "evm:43114"
-        || !matches_route(&leg.edges)
-        || executor.target == ctx.caller
-        || executor.target == ctx.recipient
-        || leg
-            .edges
-            .iter()
-            .any(|e| e.orca_two_hop || e.from_token.is_some())
-    {
-        return Err(err(UNSUPPORTED));
-    }
-    let lfj_first = leg.edges[0].pool_id == LFJ;
-    let (sell, buy) = if lfj_first { (BTC, USDT) } else { (USDT, BTC) };
-    if ctx.sell_token != sell
-        || ctx.buy_token != buy
-        || !leg.edges[0].zero_for_one
-        || leg.edges[1].zero_for_one
-        || leg.edges[0].to != USDC
-        || leg.edges[1].to != buy
-    {
-        return Err(err(UNSUPPORTED));
-    }
-
-    let state = deployment(pools)?;
-    let funds = Funds {
-        sender: &ctx.caller,
-        recipient: &ctx.recipient,
-    };
-    // The replay checks the payer and recipient. Check the contract, too,
-    // because it receives the first hop and pays for the second.
-    reverse::validate_avalanche_lfj_combination(
-        &state,
-        leg.edges.iter(),
-        Funds {
-            recipient: &executor.target,
-            ..funds
-        },
+    let state = prepare(
+        &plan.context,
+        &plan.snapshot,
+        &leg.edges,
+        pools,
+        executor,
+        now_ms,
     )?;
-    let pool_state_hashes = state
-        .iter()
-        .map(|(id, p)| Ok((id.clone(), hash(p)?)))
-        .collect::<Result<_>>()?;
+    let hashes = pool_hashes(&state)?;
+    let funds = Funds {
+        sender: &plan.context.caller,
+        recipient: &plan.context.recipient,
+    };
     let (expected, _) =
         reverse::evaluate_path_owned(state, &leg.edges, &plan.min_buy_amount, Some(funds))?;
     if hash(&expected)? != hash(leg)?
@@ -154,16 +174,121 @@ pub fn bind_exact_out(
         return Err(err(MISMATCH));
     }
     let mid_input = expected.amounts.get(1).ok_or_else(|| err(MISMATCH))?;
-    let intermediate_surplus = expected
+    let surplus = expected
         .intermediate_surplus
         .get(USDC)
         .cloned()
         .unwrap_or_else(Amount::zero);
+    encode(
+        &plan.context,
+        executor,
+        hashes,
+        &plan.plan_hash,
+        &expected.amount_in,
+        mid_input,
+        &plan.min_buy_amount,
+        &expected.amount_out,
+        Some(surplus),
+    )
+}
+
+fn prepare(
+    ctx: &Context,
+    snapshot: &SnapshotRef,
+    edges: &[Edge],
+    pools: &[Pool],
+    executor: &Executor,
+    now_ms: u64,
+) -> Result<BTreeMap<String, Pool>> {
+    validate_evm_scope(snapshot, pools, ctx)?;
+    if now_ms < snapshot.block.timestamp_ms || now_ms >= ctx.deadline_ms {
+        return Err(err("INVALID_EXECUTION_DEADLINE"));
+    }
+    for account in [&ctx.caller, &ctx.recipient, &executor.target] {
+        nonzero_address(account)?;
+    }
+    code_hash(&executor.code_sha256)?;
+    if ctx.chain_key != "evm:43114"
+        || !matches_route(edges)
+        || executor.target == ctx.caller
+        || executor.target == ctx.recipient
+        || edges
+            .iter()
+            .any(|e| e.orca_two_hop || e.from_token.is_some())
+    {
+        return Err(err(UNSUPPORTED));
+    }
+    let lfj_first = edges[0].pool_id == LFJ;
+    let (sell, buy) = if lfj_first { (BTC, USDT) } else { (USDT, BTC) };
+    if ctx.sell_token != sell
+        || ctx.buy_token != buy
+        || !edges[0].zero_for_one
+        || edges[1].zero_for_one
+        || edges[0].to != USDC
+        || edges[1].to != buy
+    {
+        return Err(err(UNSUPPORTED));
+    }
+
+    let state = deployment(pools)?;
+    let funds = Funds {
+        sender: &ctx.caller,
+        recipient: &ctx.recipient,
+    };
+    // The executor receives the first hop and pays for the second.
+    reverse::validate_avalanche_lfj_combination(&state, edges.iter(), funds)?;
+    reverse::validate_avalanche_lfj_combination(
+        &state,
+        edges.iter(),
+        Funds {
+            recipient: &executor.target,
+            ..funds
+        },
+    )?;
+    Ok(state)
+}
+
+fn pool_hashes(state: &BTreeMap<String, Pool>) -> Result<BTreeMap<String, String>> {
+    state
+        .iter()
+        .map(|(id, p)| Ok((id.clone(), hash(p)?)))
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode(
+    ctx: &Context,
+    executor: &Executor,
+    pool_state_hashes: BTreeMap<String, String>,
+    plan_hash: &str,
+    input: &Amount,
+    mid_input: &Amount,
+    minimum: &Amount,
+    output: &Amount,
+    exact_out_surplus: Option<Amount>,
+) -> Result<BoundSwap> {
+    let lfj_first = ctx.sell_token == BTC;
+    let exact_out = exact_out_surplus.is_some();
+    let intermediate_surplus = exact_out_surplus.unwrap_or_else(Amount::zero);
     let mid_delivered = Amount::checked(&mid_input.0 + &intermediate_surplus.0)?;
-    let output_surplus = Amount::checked(&expected.amount_out.0 - &plan.min_buy_amount.0)?;
+    if minimum > output
+        || [input, mid_input, &mid_delivered, minimum, output]
+            .iter()
+            .any(|a| !(1..=128).contains(&a.0.bits()))
+    {
+        return Err(err(UNSUPPORTED));
+    }
+    let output_surplus = if exact_out {
+        Amount::checked(&output.0 - &minimum.0)?
+    } else {
+        Amount::zero()
+    };
     let mut selector = Keccak::v256();
-    selector
-        .update(b"execute(bool,address,address,uint256,uint256,uint256,uint256,uint256,uint256)");
+    selector.update(if exact_out {
+        b"execute(bool,address,address,uint256,uint256,uint256,uint256,uint256,uint256)"
+    } else {
+        b"executeExactIn(bool,address,address,uint256,uint256,uint256)"
+    });
     let mut digest = [0; 32];
     selector.finalize(&mut digest);
     let mut data = digest[..4].to_vec();
@@ -172,17 +297,14 @@ pub fn bind_exact_out(
         data.extend([0; 12]);
         data.extend(address(account)?);
     }
-    for amount in [
-        &expected.amount_in,
-        mid_input,
-        &mid_delivered,
-        &plan.min_buy_amount,
-        &expected.amount_out,
-    ] {
-        if !(1..=128).contains(&amount.0.bits()) {
-            return Err(err(UNSUPPORTED));
-        }
-        data.extend(amount.to_be_bytes()?);
+    data.extend(input.to_be_bytes()?);
+    if exact_out {
+        data.extend(mid_input.to_be_bytes()?);
+        data.extend(mid_delivered.to_be_bytes()?);
+    }
+    data.extend(minimum.to_be_bytes()?);
+    if exact_out {
+        data.extend(output.to_be_bytes()?);
     }
     data.extend(word(&((ctx.deadline_ms - 1) / 1000).into())?);
     let mut bound = BoundSwap {
@@ -198,18 +320,18 @@ pub fn bind_exact_out(
             token: ctx.sell_token.clone(),
             owner: ctx.caller.clone(),
             spender: executor.target.clone(),
-            amount: expected.amount_in.clone(),
+            amount: input.clone(),
         },
         pool_state_hashes,
-        max_input: expected.amount_in,
+        max_input: input.clone(),
         mid_input: mid_input.clone(),
         mid_delivered,
         intermediate_surplus,
-        min_output: plan.min_buy_amount.clone(),
-        expected_output: expected.amount_out,
+        min_output: minimum.clone(),
+        expected_output: output.clone(),
         output_surplus,
         lfj_first,
-        plan_hash: plan.plan_hash.clone(),
+        plan_hash: plan_hash.into(),
         binding_hash: String::new(),
     };
     bound.binding_hash = hash(&("lfj-v3/1", &bound))?;

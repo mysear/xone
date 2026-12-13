@@ -168,9 +168,13 @@ Avalanche C-Chain 的 WAVAX/USDC v2.1 池 `0xd446eb1660f766d533beceef890df7a69d2
 
 管理员可单独提交 `checkLfjSigned` 对象，传入上述费率对象 `fees`、构建结果中的 `bindingHash`、交易哈希 `transactionHash` 和外部签名交易 `signedTransaction`。服务在本地恢复签名账户，将 Avalanche 类型 2 交易的签名载荷与重新复查得到的未签名交易逐字节比较。成功时返回 `signedEnvelope` 核验结果。服务不会把原始签名交易发给 RPC 或在响应中回传。单节点复查无法保证节点同步或交易上链时状态不变，仍需独立验证和提交前复查。接口不代签、不广播。
 
-Avalanche 的 BTC.b 与 USDT 可经 USDC 构建双向两跳 ExactOut 交易。仅支持 LFJ 池 `0x2d8c887a9b691f2b185d76cb3f7408163bc6717d` 和 Uniswap V3 池 `0x804226ca4edb38e7ef56d16d16e92dc3223347a0`。在 `api.lfj_v3_execution` 的 `evm:43114` 条目配置 [LfjV3Swap](evm/LfjV3Swap.sol) 的 `target` 与 `code_sha256`，并将地址加入模拟目标白名单。该地址需与单池执行器分开。默认关闭。
+Avalanche 的 BTC.b 与 USDT 可经 USDC 构建双向两跳 ExactIn 和 ExactOut 交易。仅支持 LFJ 池 `0x2d8c887a9b691f2b185d76cb3f7408163bc6717d` 和 Uniswap V3 池 `0x804226ca4edb38e7ef56d16d16e92dc3223347a0`。在 `api.lfj_v3_execution` 的 `evm:43114` 条目配置 [LfjV3Swap](evm/LfjV3Swap.sol) 的 `target` 与 `code_sha256`，并将地址加入模拟目标白名单。该地址需与单池执行器分开。默认关闭。
 
-向 `POST /v1/quotes/{id}/build` 提交 `{}` 获取 `xone-lfj-v3/1` 未签名模板。[构建器](crates/execution-plan/src/lfj_v3.rs) 重新计算两跳收付，仅要求授权实际输入。`binding.mid_delivered` 为第一跳交付量，`binding.mid_input` 为第二跳用量，差额转回 `intermediateSurplusRecipient` 指定的付款人。末跳超额随全部输出转给收款人。组合模板不支持单池的节点复查和签名核验选项，未检查线上部署、资金、授权或网络费，`ready` 保持为 `false`。
+向 `POST /v1/quotes/{id}/build` 提交 `{}` 获取 `xone-lfj-v3/1` 未签名模板。[构建器](crates/execution-plan/src/lfj_v3.rs) 重新计算两跳收付，仅要求授权实际输入。ExactOut 的 `binding.mid_delivered` 为第一跳交付量，`binding.mid_input` 为第二跳用量，差额转回 `intermediateSurplusRecipient` 指定的付款人。末跳超额随全部输出转给收款人。
+
+ExactIn 调用 `executeExactIn`，把第一跳实际收到的 USDC 全部投入第二跳。构建时的中间量用于核对报价，执行时按余额增量支付，执行器原有的 USDC 余额须保持不变。任一跳未花完指定输入或最终实收低于 `binding.min_output` 时，整笔回滚。组合模板不支持单池的节点复查和签名核验选项，未检查线上部署、资金、授权或网络费，`ready` 保持为 `false`。
+
+旧版执行器仅支持 ExactOut。启用 ExactIn 前需部署含 `executeExactIn` 的新版合约，并同时更新 `target`、`code_sha256` 和目标白名单。模板构建阶段不会读取节点上的运行时代码。
 
 Base 的 `aerodrome-slipstream-context` 池可与表中的 Base 池组合。动态费用按调用者的原始地址计算，缺少相应费用记录时该池不能参与报价。共享池按执行顺序更新价格、奖励和预言机观测。组合报价在 `quality.pathPolicy` 中标为 `BASE_SLIPSTREAM_SINGLE_ROUTE_ORIGIN_BOUND_EXTERNAL_CALLBACK_FUNDING` 或 `BASE_SLIPSTREAM_ORDERED_ROUTES_ORIGIN_BOUND_EXTERNAL_CALLBACK_FUNDING`。
 

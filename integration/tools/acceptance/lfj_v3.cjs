@@ -99,6 +99,9 @@ async function run(raw, orders, last, compiled) {
     for (const asset of [usdt, usd]) await set(asset, mapping(v3, 0), liquidity);
     await set(btc, mapping(lb, 0), s.raw_reserve0);
     await set(usd, mapping(lb, 0), s.raw_reserve1);
+    // A pre-existing balance must never subsidize or enlarge the second hop.
+    const seed = 997n;
+    await set(usd, mapping(target, 0), seed);
     assert.equal(BigInt((await rpc('eth_getBlockByNumber', 'latest', false)).timestamp), BigInt(s.timestamp));
 
     const reads = new Set(), writes = new Map(), executed = new Set();
@@ -112,14 +115,26 @@ async function run(raw, orders, last, compiled) {
     });
     const rows = [];
     for (const [index, {request: req, response: q, build}] of orders.entries()) {
-        const first = index === 0;
+        const first = index % 2 === 0;
+        const exactIn = req.kind === 'EXACT_IN';
+        assert.equal(req.kind, index < 2 ? 'EXACT_OUT' : 'EXACT_IN');
         const {caller, recipient, sellToken: sell, buyToken: buy} = req;
-        const [a, b] = q.routeSettlements[0].hops;
-        const dx = BigInt(a.amountIn), dy = BigInt(b.amountDelivered), mid = BigInt(b.amountIn);
-        const gross = BigInt(a.amountDelivered), refund = gross - mid, wanted = BigInt(req.buyAmount);
+        const {amounts, hops} = q.routeSettlements[0];
+        const [dx, mid, dy] = (exactIn ? amounts :
+            [hops[0].amountIn, hops[1].amountIn, hops[1].amountDelivered]).map(BigInt);
+        const gross = exactIn ? mid : BigInt(hops[0].amountDelivered);
+        const refund = gross - mid, wanted = BigInt(q.minBuyAmount);
+        const budget = BigInt(exactIn ? req.sellAmount : req.maxSellAmount);
+        const surplus = exactIn ? 0n : dy - wanted;
+        if (exactIn) {
+            assert.equal(dx, budget);
+            assert(wanted > 0n && wanted < dy);
+        } else assert.equal(wanted, BigInt(req.buyAmount));
         const deadline = Math.floor((q.validity.expiresAtMs - 1) / 1000);
-        const args = [first, caller, recipient, dx, mid, gross, wanted, dy, deadline];
-        const encode = edits => abi.encodeFunctionData('execute', Object.assign([...args], edits));
+        const method = exactIn ? 'executeExactIn' : 'execute';
+        const args = exactIn ? [first, caller, recipient, dx, wanted, deadline] :
+            [first, caller, recipient, dx, mid, gross, wanted, dy, deadline];
+        const encode = edits => abi.encodeFunctionData(method, Object.assign([...args], edits));
         const data = encode({});
         const tx = {chain_key: 'evm:43114', from: caller, to: target, value: '0', data};
         const bound = build.binding;
@@ -132,41 +147,45 @@ async function run(raw, orders, last, compiled) {
         assert.equal(bound.lfj_first, first);
         assert.deepEqual([bound.max_input, bound.mid_input, bound.mid_delivered, bound.intermediate_surplus,
             bound.min_output, bound.expected_output, bound.output_surplus],
-            [dx, mid, gross, refund, wanted, dy, dy - wanted].map(String));
+            [dx, mid, gross, refund, wanted, dy, surplus].map(String));
         const allowance = mapping(target, mapping(caller, 1));
         const call = payload => rpc('eth_call', {from: caller, to: target, data: payload, gas: '0xb71b00'}, 'latest');
-        await set(sell, mapping(caller, 0), req.maxSellAmount);
+        await set(sell, mapping(caller, 0), budget);
         await set(sell, allowance, dx - 1n);
         await assert.rejects(call(data), /revert/);
         await set(sell, allowance, dx);
-        const rejects = {expired: {8: s.timestamp - 1}, caller: {1: recipient}, recipient: {2: lb},
-            input: {3: dx + 1n}, mid: {4: mid + 1n}, delivered: {5: gross + 1n}, output: {7: dy + 1n}};
+        const rejects = {expired: {[args.length - 1]: s.timestamp - 1}, caller: {1: recipient}, recipient: {2: lb},
+            input: {3: dx + 1n}, ...(exactIn ? {zero_input: {3: 0}, zero_min: {4: 0}, minimum: {4: dy + 1n}} :
+                {mid: {4: mid + 1n}, delivered: {5: gross + 1n}, output: {7: dy + 1n}})};
         for (const changed of Object.values(rejects)) await assert.rejects(call(encode(changed)), /revert/);
         await assert.rejects(call(abi.encodeFunctionData('uniswapV3SwapCallback', [1, -1, '0x'])), /revert/);
         await set(usd, mapping(lb, 0), BigInt(s.raw_reserve1) + 1n);
         await assert.rejects(call(data), /revert/);
         await set(usd, mapping(lb, 0), s.raw_reserve1);
+        const boundary = exactIn ? await call(encode({4: dy})) : undefined;
         reads.clear();
         writes.clear();
         executed.clear();
         const result = await call(build.transaction.data);
-        assert.deepEqual(abi.decodeFunctionResult('execute', result).map(String), [dx, dy, refund].map(String));
+        if (exactIn) assert.equal(result, boundary);
+        assert.deepEqual(abi.decodeFunctionResult(method, result).map(String), [dx, dy, refund].map(String));
         for (const addr of [lb, s.implementation, v3]) assert(executed.has(addr));
         for (const key of reads) assert(installed.has(key) || modeled.some(k => v3 + k === key), 'unknown slot ' + key);
         const balance = (token, account, n) => assert.equal(writes.get(token + mapping(account, 0)), n);
-        balance(sell, caller, BigInt(req.maxSellAmount) - dx);
+        balance(sell, caller, budget - dx);
         assert.equal(writes.get(sell + allowance), 0n);
         balance(buy, recipient, dy);
-        balance(usd, target, 0n);
+        balance(usd, target, seed);
         if (refund) balance(usd, caller, refund);
         else assert(!writes.has(usd + mapping(caller, 0)));
         balance(sell, first ? lb : v3, (first ? BigInt(s.raw_reserve0) : liquidity) + dx);
         balance(usd, first ? lb : v3, (first ? BigInt(s.raw_reserve1) : liquidity) - gross);
         balance(usd, first ? v3 : lb, (first ? liquidity : BigInt(s.raw_reserve1)) + mid);
         balance(buy, first ? v3 : lb, (first ? liquidity : BigInt(s.raw_reserve0)) - dy);
-        rows.push({lfj_first: first, binding_hash: build.bindingHash, spent: String(dx), received: String(dy),
+        rows.push({kind: req.kind, lfj_first: first, binding_hash: build.bindingHash, spent: String(dx), received: String(dy),
             intermediate_input: String(mid), intermediate_delivered: String(gross), returned_to_payer: String(refund),
-            output_surplus: String(dy - wanted), pool_reads: [...reads], rejected: [...Object.keys(rejects),
+            minimum_output: String(wanted), preserved_executor_balance: String(seed),
+            output_surplus: String(surplus), pool_reads: [...reads], rejected: [...Object.keys(rejects),
                 'short_allowance', 'callback', 'donation']});
     }
     return {engine: 'GANACHE_SHANGHAI_AVALANCHE_LFJ_V3_CONTROLLED_ERC20', block_hash: s.block_hash,
@@ -182,10 +201,10 @@ async function main() {
     const inputs = [quotes, window].map(file => fs.readFileSync(file));
     // Hash the original JSON with Python to preserve wide integers.
     execFileSync('python3.11', ['-c', [
-        'import json, sys',
+        'import json, os, sys',
         'from grid_avalanche_paths import verify_window',
         'orders, snapshot = json.load(sys.stdin)',
-        'verify_window(orders, snapshot["successors"][-1], require_build=True)',
+        'verify_window(orders, snapshot["successors"][-1], require_build=True, require_both=os.getenv("XONE_LFJ_V3_BOTH") == "1")',
     ].join('\n')], {
         cwd: __dirname,
         input: Buffer.concat([Buffer.from('['), inputs[0], Buffer.from(','), inputs[1], Buffer.from(']')]),
@@ -200,7 +219,7 @@ async function main() {
         result.quotes_sha256 = sha(inputs[0]);
         result.window_sha256 = sha(inputs[1]);
         fs.writeFileSync(output, JSON.stringify(result, null, 2) + '\n', {flag: 'wx'});
-        console.log('Verified both original LFJ/V3 paths including intermediate refunds and ' +
+        console.log('Verified ' + result.rows.length + ' original LFJ/V3 swaps including intermediate balances and ' +
             result.rows.reduce((n, row) => n + row.rejected.length, 0) + ' rejected calls.');
     } finally {
         await raw.disconnect();

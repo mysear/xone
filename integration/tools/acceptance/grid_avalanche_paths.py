@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check both Avalanche ExactOut directions with integer math, without an EVM."""
+"""Check both Avalanche route directions and amount modes without an EVM."""
 
 import argparse
 import json
@@ -29,18 +29,32 @@ def ceil(n, d):
     return -(-n // d)
 
 
-def v3_swap(pool, zero, out):
-    """Exact output within one initialized-tick interval, prices in Q96."""
+def v3_swap(pool, zero, amount, *, exact_in=False):
+    """One initialized-tick interval, prices in Q96."""
     core = pool['v3']
     scale = 1 << 96
     p = int(core['sqrt_price_x96'])
     liquidity = int(core['liquidity'])
-    if zero:
-        end = p - ceil(out * scale, liquidity)
-        net = ceil(liquidity * scale * (p - end), p * end)
+    den = pool['fee_denominator']
+    rate = den - pool['fee_numerator']
+    if exact_in:
+        net = amount * rate // den
+        if zero:
+            end = ceil(liquidity * scale * p, liquidity * scale + net * p)
+            out = liquidity * (p - end) // scale
+        else:
+            end = p + net * scale // liquidity
+            out = liquidity * scale * (end - p) // (p * end)
+        paid = amount
     else:
-        end = ceil(liquidity * scale * p, liquidity * scale - out * p)
-        net = ceil(liquidity * (end - p), scale)
+        out = amount
+        if zero:
+            end = p - ceil(out * scale, liquidity)
+            net = ceil(liquidity * scale * (p - end), p * end)
+        else:
+            end = ceil(liquidity * scale * p, liquidity * scale - out * p)
+            net = ceil(liquidity * (end - p), scale)
+        paid = ceil(net * den, rate)
     ticks = [t['tick'] for t in core['ticks']]
     low = max(t for t in ticks if t <= core['tick'])
     high = min(t for t in ticks if t > core['tick'])
@@ -48,11 +62,11 @@ def v3_swap(pool, zero, out):
     # Q96 price to exact rational tick prices, leaving a rounding margin.
     require(0 <= low and (end - 1)**2 * 10000**low > scale**2 * 10001**low
             and end**2 * 10000**high < scale**2 * 10001**high, 'V3 tick crossing')
-    den = pool['fee_denominator']
-    return ceil(net * den, den - pool['fee_numerator']), out
+    require(paid > 0 and out > 0, 'V3 empty fill')
+    return paid, out
 
 
-def lfj_swap(pool, zero, out):
+def lfj_swap(pool, zero, amount, *, exact_in=False):
     """LB v2.1 getSwapIn and actual input-driven delivery in the active bin."""
     state = pool['lfj']
     params, step = int(state['parameters']), state['bin_step']
@@ -83,9 +97,9 @@ def lfj_swap(pool, zero, out):
     if exponent > 0:
         price = maximum // price
     num, den = (price, scale) if zero else (scale, price)
-    gross = ceil(ceil(out * den, num) * 10**18, 10**18 - fee)
+    gross = amount if exact_in else ceil(ceil(amount * den, num) * 10**18, 10**18 - fee)
     delivered = (gross - ceil(gross * fee, 10**18)) * num // den
-    require(0 < out <= delivered < reserve, 'LFJ active bin insufficient')
+    require(0 < delivered < reserve and (exact_in or delivered >= amount), 'LFJ active bin insufficient')
     return gross, delivered
 
 
@@ -137,6 +151,43 @@ def verify(row, ref, first, second, target):
     return dict(plan_hash=q['planHash'], **settlements[0])
 
 
+def verify_exact_in(row, ref, first, second, paid):
+    req, q, plan = row['request'], row['response'], row['plan']
+    sell, mid, buy = first['token0'], first['token1'], second['token0']
+    require(req['chainKey'] == q['chainKey'] == 'evm:43114' and req['kind'] == q['kind'] == 'EXACT_IN'
+            and req['verification'] == 'FAST' and req['slippageBps'] == 50 and q['quoteId']
+            and not q.get('estimateOnly') and q['snapshotRef'] == ref and q['scopeHash'] == ref['scope_hash']
+            and req['sellToken'] == sell and req['buyToken'] == buy and second['token1'] == mid
+            and req['caller'] == f'0x{51:040x}' and req['recipient'] == f'0x{52:040x}', 'ExactIn request')
+    math = {'lfj-lb-v21': lfj_swap, 'uniswap-v3': v3_swap}
+    _, onward = math[first['protocol']](first, True, paid, exact_in=True)
+    _, gross = math[second['protocol']](second, False, onward, exact_in=True)
+    minimum = gross * (10_000 - req['slippageBps']) // 10_000
+    require(req['sellAmount'] == q['sellAmount'] == q['consumedIn'] == str(paid)
+            and q['minBuyAmount'] == str(minimum) and q['grossBuyAmount'] == str(gross)
+            and q['refund'] == '0' and not {'outputSurplus', 'intermediateSurplus', 'maxSellAmount'} & q.keys(),
+            'ExactIn amounts')
+    tokens = [sell, mid, buy]
+    amounts = [str(paid), str(onward), str(gross)]
+    pools = [first, second]
+    edges = [dict(pool_id=p['pool_id'], protocol=p['protocol'], zero_for_one=i == 0, to=tokens[i+1])
+             for i, p in enumerate(pools)]
+    path = dict(edges=edges, tokens=tokens, amount_in=str(paid), amount_out=str(gross))
+    routes = [dict(path=path, amount_in=str(paid), amount_out=str(gross))]
+    allocation = dict(sell_amount=str(paid), gross_buy_amount=str(gross), net_buy_amount=str(gross),
+                      refund='0', routes=routes)
+    context = dict(chain_key=req['chainKey'], caller=req['caller'], recipient=req['recipient'],
+                   sell_token=sell, buy_token=buy, slippage_bps=50, deadline_ms=q['validity']['expiresAtMs'])
+    expected = dict(context=context, snapshot=ref, allocation=allocation,
+                    min_buy_amount=str(minimum), economic_policy_hash=q['economicPolicyHash'])
+    require(canonical(q['routes']) == canonical(routes) and canonical(expected) == q['planHash']
+            and canonical(plan) == canonical(dict(expected, plan_hash=q['planHash'])), 'ExactIn route or plan')
+    settlements = [dict(routeIndex=0, tokens=tokens, amounts=amounts, amountUnits=['token-atom'] * 3)]
+    require(canonical(q['routeSettlements']) == canonical(settlements) and q['routeSettlementHash'] == canonical(
+        ['exact-in-route-settlement/v1', q['planHash'], settlements]), 'ExactIn hop settlements')
+    return dict(plan_hash=q['planHash'], **settlements[0])
+
+
 def verify_commitment(row, settlement, ordered_pools):
     req, q = row['request'], row['response']
     deadline = q['validity']['expiresAtMs']
@@ -144,16 +195,19 @@ def verify_commitment(row, settlement, ordered_pools):
             and q['quoteViewId'] == REFERENCE and q['protocolViewIds'] == VIEWS
             and q['verification']['level'] == 'INDICATIVE' and q['verification']['success'] is False
             and 'executionSelectionHash' not in q and q['refund'] == '0', 'LFJ/V3 FAST quote')
-    # Mirror the exact-out request identity. The wire request omits the
+    exact_in = req['kind'] == 'EXACT_IN'
+    # Mirror the request identity. The wire request omits the
     # null constraints field that the router includes when hashing.
     limits, policy = q['searchPolicyLimits'], q['economicPolicyHash']
-    engine, strategy = 'xone-router-exact-out/0.1', 'REVERSE_TOKEN_BEAM_V66'
+    engine, strategy = (('xone-router/0.1', 'FORWARD_TOKEN_BEAM_V41') if exact_in else
+                        ('xone-router-exact-out/0.1', 'REVERSE_TOKEN_BEAM_V66'))
     search = canonical(dict(version=limits['policyVersion'], economicPolicyHash=policy, limits=limits,
-                            exactInStrategy='FORWARD_TOKEN_BEAM_V41', exactOutStrategy=strategy))
+                            exactInStrategy='FORWARD_TOKEN_BEAM_V41', exactOutStrategy='REVERSE_TOKEN_BEAM_V66'))
     require(canonical(limits) == LIMITS and q['searchPolicyHash'] == search and q['engineVersion'] == engine
             and q['quality']['candidateSearch']['strategy'] == strategy, 'LFJ/V3 fixed search policy')
+    amount_fields = {'sellAmount'} if exact_in else {'buyAmount', 'maxSellAmount'}
     require(set(req) == {'kind', 'chainKey', 'verification', 'slippageBps', 'caller', 'recipient',
-                         'buyToken', 'sellToken', 'buyAmount', 'maxSellAmount'}
+                         'buyToken', 'sellToken'} | amount_fields
             and type(req['slippageBps']) is int, 'LFJ/V3 request fields')
     request_hash = canonical(dict(request=dict(req, constraints=None), view_id=REFERENCE, policy=policy,
                                   engine=engine, candidate_search=strategy, search_policy_hash=search))
@@ -161,7 +215,6 @@ def verify_commitment(row, settlement, ordered_pools):
     steps = [dict(routeIndex=0, hopIndex=i, poolId=p['pool_id'], protocol=p['protocol'],
                   adapterVersion=p['adapter_version'], protocolViewId=VIEWS[p['protocol'] + '@' + p['adapter_version']])
              for i, p in enumerate(ordered_pools)]
-    first, second = settlement['hops']
     costs = dict(unavailableReason='CHAIN_FEE_MODEL_NOT_IMPLEMENTED', gasUnits=None, gasNative=None,
                  l1DataNative=None, approvalNative=None, totalNativeEstimate=None, feeBreakdown=[],
                  proposalActivationCostBuyToken='0', ignoredConfiguredActivationCostBuyToken='0',
@@ -170,9 +223,10 @@ def verify_commitment(row, settlement, ordered_pools):
     manifest = dict(version='xone-execution-binding/1', chainKey=req['chainKey'], mode=req['kind'],
                     planHash=settlement['plan_hash'], executionSelectionHash=None, requestHash=request_hash,
                     quoteViewId=REFERENCE, expiresAtMs=deadline, caller=req['caller'], recipient=req['recipient'],
-                    sellToken=req['sellToken'], buyToken=req['buyToken'], consumedIn=first['amountIn'],
-                    grossBuyAmount=second['amountDelivered'], minBuyAmount=settlement['targetOutput'],
-                    maxSellAmount=first['amountIn'], refund='0', allowedProtocols=[p['protocol'] for p in ordered_pools],
+                    sellToken=req['sellToken'], buyToken=req['buyToken'], consumedIn=q['consumedIn'],
+                    grossBuyAmount=q['grossBuyAmount'], minBuyAmount=q['minBuyAmount'],
+                    maxSellAmount=None if exact_in else q['consumedIn'], refund='0',
+                    allowedProtocols=[p['protocol'] for p in ordered_pools],
                     touchedPoolIds=[p['pool_id'] for p in ordered_pools], steps=steps,
                     routesHash=canonical(q['routes']), costsHash=canonical(costs))
     commitment = canonical(manifest)
@@ -181,7 +235,7 @@ def verify_commitment(row, settlement, ordered_pools):
             'LFJ/V3 execution binding')
     identity = dict(request_hash=request_hash, plan_hash=settlement['plan_hash'], expires=deadline,
                     execution_binding_hash=commitment, route_settlement_hash=q['routeSettlementHash'])
-    require(q['quoteId'] == 'xo-' + canonical(identity), 'LFJ/V3 quote ID')
+    require(q['quoteId'] == ('' if exact_in else 'xo-') + canonical(identity), 'LFJ/V3 quote ID')
 
 
 def verify_build(row, settlement, pools):
@@ -191,30 +245,40 @@ def verify_build(row, settlement, pools):
     require(build_hash == canonical(build), 'LFJ/V3 build hash')
     require(all(build[k] == q[k] for k in (
         'quoteId', 'quoteViewId', 'snapshotRef', 'planHash', 'executionBindingHash',
-        'routeSettlementHash', 'intermediateSurplus', 'outputSurplus',
-    )) and build['quoteKind'] == q['kind'] and build['executionAdapterVersion'] == 'xone-lfj-v3/1'
+        'routeSettlementHash',
+    )) and build['intermediateSurplus'] == q.get('intermediateSurplus', {})
+            and build['outputSurplus'] == q.get('outputSurplus', '0')
+            and build['quoteKind'] == q['kind'] and build['executionAdapterVersion'] == 'xone-lfj-v3/1'
             and build['costsHash'] == q['executionBinding']['costsHash'], 'LFJ/V3 build linkage')
-    first, second = settlement['hops']
     owner, recipient = req['caller'], req['recipient']
     executor = build['binding']['executor']
     spender = executor['target']
+    exact_in = req['kind'] == 'EXACT_IN'
+    path = q['routes'][0]['path'] if exact_in else q['routes'][0]
     require(re.fullmatch('0x[0-9a-f]{40}', spender) and int(spender, 16) != 0
-            and spender not in (owner, recipient, *pools, req['sellToken'], req['buyToken'], first['tokenOut'])
+            and spender not in (owner, recipient, *pools, *path['tokens'])
             and re.fullmatch('[0-9a-f]{64}', executor['code_sha256']) and int(executor['code_sha256'], 16),
             'LFJ/V3 executor')
-    lfj_first = q['routes'][0]['edges'][0]['protocol'] == 'lfj-lb-v21'
-    paid, onward = first['amountIn'], second['amountIn']
-    delivered, gross = first['amountDelivered'], second['amountDelivered']
-    words = (int(lfj_first), int(owner, 16), int(recipient, 16), int(paid), int(onward), int(delivered),
-             int(settlement['targetOutput']), int(gross), (q['validity']['expiresAtMs'] - 1) // 1000)
-    # execute(bool,address,address,uint256,uint256,uint256,uint256,uint256,uint256)
+    lfj_first = path['edges'][0]['protocol'] == 'lfj-lb-v21'
+    if exact_in:
+        paid, onward, gross = settlement['amounts']
+        delivered, surplus = onward, '0'
+        selector, amounts = '0x7a420978', (paid, q['minBuyAmount'])
+    else:
+        first, second = settlement['hops']
+        paid, onward = first['amountIn'], second['amountIn']
+        delivered, gross = first['amountDelivered'], second['amountDelivered']
+        surplus = first['intermediateSurplus']
+        selector, amounts = '0xaf8363a6', (paid, onward, delivered, q['minBuyAmount'], gross)
+    words = (int(lfj_first), int(owner, 16), int(recipient, 16), *map(int, amounts),
+             (q['validity']['expiresAtMs'] - 1) // 1000)
     tx = {'chain_key': req['chainKey'], 'from': owner, 'to': spender, 'value': '0',
-          'data': '0xaf8363a6' + ''.join(f'{v:064x}' for v in words)}
+          'data': selector + ''.join(f'{v:064x}' for v in words)}
     allowance = dict(token=req['sellToken'], owner=owner, spender=spender, amount=paid)
     expected = dict(transaction=tx, executor=executor, allowance=allowance, pool_state_hashes=pools,
                     max_input=paid, mid_input=onward, mid_delivered=delivered,
-                    intermediate_surplus=first['intermediateSurplus'], min_output=settlement['targetOutput'],
-                    expected_output=gross, output_surplus=settlement['outputSurplus'], lfj_first=lfj_first,
+                    intermediate_surplus=surplus, min_output=q['minBuyAmount'],
+                    expected_output=gross, output_surplus=q.get('outputSurplus', '0'), lfj_first=lfj_first,
                     plan_hash=settlement['plan_hash'], binding_hash='')
     binding_hash = canonical(['lfj-v3/1', expected])
     expected['binding_hash'] = binding_hash
@@ -233,20 +297,26 @@ def verify_build(row, settlement, pools):
     settlement.update(build_hash=build_hash, binding_hash=binding_hash)
 
 
-def verify_window(rows, last, require_build=False):
-    forward, reverse = rows
+def verify_window(rows, last, require_build=False, require_both=False):
+    require(len(rows) == 4 or (not require_both and len(rows) == 2), 'Avalanche order matrix')
+    forward, reverse = rows[:2]
     ref = last['reference']
     require(canonical(ref) == REFERENCE and canonical([ref['block'], last['pools']]) == BLOCK_POOLS,
             'unexpected Avalanche snapshot')
     v3, lfj = last['pools']
     settlements = [verify(forward, ref, lfj, v3, 1_000_000), verify(reverse, ref, v3, lfj, 1_000)]
-    if require_build:
+    orders = [(lfj, v3), (v3, lfj)]
+    if len(rows) == 4:
+        settlements.extend(verify_exact_in(row, ref, first, second, paid)
+                           for row, (first, second), paid in zip(rows[2:], orders, [3315, 303375], strict=True))
+        orders *= 2
+    if require_build or require_both:
         enriched = dict(v3, v3=dict(v3['v3'], factory_code_sha256=V3_FACTORY))
         pools = {pool['pool_id']: canonical(pool) for pool in (lfj, enriched)}
-        for row, settlement, order in zip(rows, settlements, [(lfj, v3), (v3, lfj)], strict=True):
+        for row, settlement, order in zip(rows, settlements, orders, strict=True):
             verify_commitment(row, settlement, order)
             verify_build(row, settlement, pools)
-        require(forward['build']['binding']['executor'] == reverse['build']['binding']['executor'],
+        require(all(row['build']['binding']['executor'] == forward['build']['binding']['executor'] for row in rows),
                 'LFJ/V3 executor mismatch')
     return settlements
 
@@ -255,13 +325,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('quotes', 'window', 'output'):
         parser.add_argument(name, type=Path)
-    parser.add_argument('--require-build', action='store_true', help='also verify both unsigned HTTP builds')
+    parser.add_argument('--require-build', action='store_true', help='also verify unsigned HTTP builds')
+    parser.add_argument('--require-both', action='store_true', help='require both directions and modes with builds')
     args = parser.parse_args()
     orders, sha = read(args.quotes)
     report, window_sha = read(args.window)
     last = report['successors'][-1]
     ref = last['reference']
-    rows = verify_window(orders, last, args.require_build)
+    rows = verify_window(orders, last, args.require_build, args.require_both)
     result = dict(engine='AVALANCHE_ACTIVE_BIN_SINGLE_TICK_INTERVAL_INTEGER_MATH', block=ref['block'],
                   quotes_sha256=sha, window_sha256=window_sha, block_pools_sha256=BLOCK_POOLS,
                   v3_factory_sha256=V3_FACTORY, v3_factory_source='chain-parser-go/internal/config/provider_catalog_template.go',

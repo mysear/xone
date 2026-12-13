@@ -2107,6 +2107,7 @@ async fn avalanche_lfj_rejects_unbound_code_and_cross_hop_aliases() {
 
 async fn avalanche_build(api: &Api, q: &Value, req: &Value) -> Value {
     let unsupported = Some("EXECUTION_ADAPTER_UNSUPPORTED");
+    let exact_in = q["kind"] == "EXACT_IN";
     for body in [
         json!({"checkLfjFunding":true}),
         json!({"checkLfjSimulation":true}),
@@ -2132,36 +2133,49 @@ async fn avalanche_build(api: &Api, q: &Value, req: &Value) -> Value {
             q,
             &json!({}),
             422,
-            unsupported,
+            if missing && exact_in {
+                Some("INDEPENDENT_SIMULATION_UNAVAILABLE")
+            } else {
+                unsupported
+            },
             &api.config.token,
         )
         .await;
     }
     let result = post_build_as(api, q, &json!({}), 200, None, &api.config.token).await;
     let binding = &result["binding"];
-    let hops = &q["routeSettlements"][0]["hops"];
     assert_eq!(result["executionAdapterVersion"], "xone-lfj-v3/1");
     assert_eq!(result["deploymentVerified"], false);
     assert_eq!(result["transaction"], binding["transaction"]);
     assert_eq!(result["bindingHash"], binding["binding_hash"]);
     assert_eq!(result["routeSettlementHash"], q["routeSettlementHash"]);
-    assert_eq!(binding["max_input"], q["requiredSellAmount"]);
-    assert_eq!(binding["mid_input"], hops[1]["amountIn"]);
-    assert_eq!(binding["mid_delivered"], hops[0]["amountDelivered"]);
-    assert_eq!(
-        binding["intermediate_surplus"],
-        hops[0]["intermediateSurplus"]
-    );
+    assert_eq!(binding["max_input"], q["consumedIn"]);
+    assert_eq!(binding["min_output"], q["minBuyAmount"]);
+    let settlement = &q["routeSettlements"][0];
+    if exact_in {
+        assert_eq!(binding["max_input"], req["sellAmount"]);
+        assert_eq!(binding["mid_input"], settlement["amounts"][1]);
+        assert_eq!(binding["mid_delivered"], settlement["amounts"][1]);
+        assert_eq!(binding["intermediate_surplus"], "0");
+        assert_eq!(result["intermediateSurplus"], json!({}));
+        assert_eq!(result["outputSurplus"], "0");
+    } else {
+        let hops = &settlement["hops"];
+        assert_eq!(binding["max_input"], q["requiredSellAmount"]);
+        assert_eq!(binding["mid_input"], hops[1]["amountIn"]);
+        assert_eq!(binding["mid_delivered"], hops[0]["amountDelivered"]);
+        assert_eq!(
+            binding["intermediate_surplus"],
+            hops[0]["intermediateSurplus"]
+        );
+        assert_eq!(result["intermediateSurplus"], q["intermediateSurplus"]);
+        assert_eq!(result["outputSurplus"], q["outputSurplus"]);
+    }
     assert_eq!(binding["expected_output"], q["grossBuyAmount"]);
-    assert_eq!(
-        result["callerApproval"]["requiredInput"],
-        q["requiredSellAmount"]
-    );
+    assert_eq!(result["callerApproval"]["requiredInput"], q["consumedIn"]);
     assert_eq!(result["callerApproval"]["status"], "UNKNOWN");
     assert_eq!(result["intermediateSurplusRecipient"], req["caller"]);
-    assert_eq!(result["intermediateSurplus"], q["intermediateSurplus"]);
     assert_eq!(result["recipient"], req["recipient"]);
-    assert_eq!(result["outputSurplus"], q["outputSurplus"]);
     result
 }
 
@@ -2196,21 +2210,45 @@ async fn archived_avalanche_lfj_v3_multihop() {
         config.api.lfj_v3_execution.insert(AVAX.into(), target);
     }
     let mut rows = vec![];
-    for (first, last_pool, target) in [(&lfj, &v3, "1000000"), (&v3, &lfj, "1000")] {
+    let mut orders = vec![(&lfj, &v3, "1000000", false), (&v3, &lfj, "1000", false)];
+    if std::env::var_os("XONE_LFJ_V3_BOTH").is_some_and(|v| v == "1") {
+        assert!(
+            executor.is_some(),
+            "both modes require XONE_LFJ_V3_EXECUTOR_JSON"
+        );
+        orders.extend([(&lfj, &v3, "3315", true), (&v3, &lfj, "303375", true)]);
+    }
+    for (first, last_pool, amount, exact_in) in orders {
         let mut req = request(AVAX, false);
         req["sellToken"] = json!(first.token0);
         req["buyToken"] = json!(last_pool.token0);
-        req["buyAmount"] = json!(target);
-        req["maxSellAmount"] = json!("1000000000");
-        let q = api
-            .quote_exact_out(serde_json::from_value(req.clone()).unwrap())
-            .await
-            .unwrap();
+        let q = if exact_in {
+            let fields = req.as_object_mut().unwrap();
+            fields.remove("buyAmount");
+            fields.remove("maxSellAmount");
+            req["kind"] = json!("EXACT_IN");
+            req["sellAmount"] = json!(amount);
+            req["slippageBps"] = json!(50);
+            api.quote(serde_json::from_value(req.clone()).unwrap())
+                .await
+                .unwrap()
+        } else {
+            req["buyAmount"] = json!(amount);
+            req["maxSellAmount"] = json!("1000000000");
+            api.quote_exact_out(serde_json::from_value(req.clone()).unwrap())
+                .await
+                .unwrap()
+        };
         assert_eq!(q["snapshotRef"]["block"], last["reference"]["block"]);
-        check_combination_options(&api, &q).await;
-        assert_eq!(q["routes"][0]["edges"][0]["pool_id"], first.pool_id);
-        assert_eq!(q["routes"][0]["edges"][1]["pool_id"], last_pool.pool_id);
-        assert_eq!(q["quality"]["pathPolicy"]["lfj-lb-v21"], LFJ_SINGLE);
+        let path = if exact_in {
+            &q["routes"][0]["path"]
+        } else {
+            check_combination_options(&api, &q).await;
+            assert_eq!(q["quality"]["pathPolicy"]["lfj-lb-v21"], LFJ_SINGLE);
+            &q["routes"][0]
+        };
+        assert_eq!(path["edges"][0]["pool_id"], first.pool_id);
+        assert_eq!(path["edges"][1]["pool_id"], last_pool.pool_id);
         let mut row = quote_evidence(&api, req, q).await;
         if executor.is_some() {
             row["build"] = avalanche_build(&api, &row["response"], &row["request"]).await;
