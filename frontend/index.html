@@ -237,7 +237,7 @@
         <label>原收录区块高度（可选，十进制）<input id="v3PreviousNumber" inputmode="numeric" maxlength="20" autocomplete="off" /></label>
         <label>原收录区块哈希（可选）<input id="v3PreviousHash" placeholder="0x…" autocomplete="off" spellcheck="false" /></label>
       </fieldset>
-      <p class="details">点击后向浏览器钱包节点查询交易哈希和相关地址的历史状态，不签名、不广播。区块有多笔交易时，会请求整块回执，节点不支持时改为逐笔查询。</p>
+      <p class="details">点击后向浏览器钱包节点查询交易哈希和相关地址的历史状态，不签名、不广播。暂无回执时，会查询交易和付款人在最新区块的 nonce。区块有多笔交易时，会请求整块回执，节点不支持时改为逐笔查询。</p>
       <p class="details">多笔交易的区块需用标准 ERC-20 Transfer 事件核对余额变化。若回执不全、事件与余额不符，或付款人的原生币余额变化和 nonce 无法单独归因，核账将失败。结果不保证最终性。</p>
       <button id="v3ReceiptCheck" type="button">只读核账</button>
       <p id="v3ReceiptStatus" class="details" role="status"></p>
@@ -262,6 +262,6 @@
       <div id="poolTable" class="pool-table"></div>
     </section>
   </main>
-  <script src="src/app.js?v=v3-receipt-binding" type="module"></script>
+  <script src="src/app.js?v=v3-pending" type="module"></script>
 </body>
 </html>

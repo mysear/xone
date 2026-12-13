@@ -365,30 +365,41 @@ export async function signV3Template(provider,template,quote,chain,current){
   }
 }
 
-function v3ReceiptFee(template,tx,receipt,block){
+function checkV3Transaction(template,tx,hash){
   const {transaction:t,transactionContext:c}=template;
   const typed=c.max_priority_fee_per_gas!==undefined;
   const type=typed?'0x2':'0x0',chain=BigInt(c.chain_id),price=BigInt(c.gas_price);
-  const base=rpcInteger(block.baseFeePerGas,256),used=rpcInteger(receipt.gasUsed);
   const v=rpcInteger(tx.v,256);
-  verify(tx.type===type && receipt.type===type && tx.input===t.data && (tx.data==null || tx.data===t.data) &&
+  verify(tx.hash===hash && tx.from===t.from && tx.to===t.to &&
+    tx.type===type && tx.input===t.data && (tx.data==null || tx.data===t.data) &&
     rpcInteger(tx.value,256)===0n && rpcInteger(tx.nonce)===BigInt(c.nonce) &&
-    rpcInteger(tx.gas)===BigInt(c.gas_limit) && price>=base && used>=21000n && used<=BigInt(c.gas_limit) &&
-    used<=rpcInteger(block.gasLimit) && !tx.blobVersionedHashes && tx.maxFeePerBlobGas==null && !tx.authorizationList);
-  let effective=price;
+    rpcInteger(tx.gas)===BigInt(c.gas_limit) && !tx.blobVersionedHashes &&
+    tx.maxFeePerBlobGas==null && !tx.authorizationList);
   if(typed){
     const tip=BigInt(c.max_priority_fee_per_gas);
     verify(rpcInteger(tx.chainId)===chain && rpcInteger(tx.maxPriorityFeePerGas,256)===tip &&
       rpcInteger(tx.maxFeePerGas,256)===price && Array.isArray(tx.accessList) && !tx.accessList.length &&
       v<=1n && (tx.yParity==null || rpcInteger(tx.yParity)===v));
-    if(base+tip<price) effective=base+tip;
   }else{
     verify((tx.chainId==null || rpcInteger(tx.chainId)===chain) && tx.maxPriorityFeePerGas==null &&
       tx.maxFeePerGas==null && tx.accessList==null && (v===chain*2n+35n || v===chain*2n+36n));
   }
-  verify(rpcInteger(tx.gasPrice,256)===effective && rpcInteger(receipt.effectiveGasPrice,256)===effective);
   verify([tx.r,tx.s].every(x=>typeof x==='string' && /^0x[0-9a-f]{1,64}$/.test(x) && BigInt(x)>0n) &&
     BigInt(tx.r)<order && BigInt(tx.s)<=order/2n && v3WireHash(v3ReceiptWire(template,v,tx.r,tx.s))===tx.hash);
+}
+
+function v3ReceiptFee(template,tx,receipt,block){
+  checkV3Transaction(template,tx,receipt.transactionHash);
+  const c=template.transactionContext,price=BigInt(c.gas_price);
+  const base=rpcInteger(block.baseFeePerGas,256),used=rpcInteger(receipt.gasUsed);
+  verify(receipt.type===tx.type && price>=base && used>=21000n && used<=BigInt(c.gas_limit) &&
+    used<=rpcInteger(block.gasLimit));
+  let effective=price;
+  if(c.max_priority_fee_per_gas!==undefined){
+    const tip=BigInt(c.max_priority_fee_per_gas);
+    if(base+tip<price) effective=base+tip;
+  }
+  verify(rpcInteger(tx.gasPrice,256)===effective && rpcInteger(receipt.effectiveGasPrice,256)===effective);
   return effective*used;
 }
 
@@ -550,6 +561,60 @@ function checkV3TokenBalances(rows,binding,before,after,amounts){
 
 const validHash=x=>typeof x==='string' && /^0x[0-9a-f]{64}$/.test(x) && BigInt(x)!==0n;
 
+function checkSameV3Header(first,header){
+  verify(['number','hash','parentHash','timestamp','stateRoot','baseFeePerGas','gasUsed','gasLimit',
+    'transactionsRoot','receiptsRoot','withdrawalsRoot','blobGasUsed','excessBlobGas','parentBeaconBlockRoot']
+    .every(k=>header[k]===first[k]));
+  if(first.transactions!==undefined || header.transactions!==undefined)
+    verify(Array.isArray(first.transactions) && Array.isArray(header.transactions) &&
+      first.transactions.length===header.transactions.length &&
+      first.transactions.every((tx,i)=>tx===header.transactions[i]));
+}
+
+// Missing receipts alone cannot tell whether a transaction was submitted.
+// Read confirmed state at a stable canonical head, never the pool's nonce.
+async function inspectMissingV3Receipt(provider,template,hash,check,observe,anchor,origin,anchors,block){
+  const {transaction:t,transactionContext:c}=template;
+  const latest=()=>request(provider,'eth_getBlockByNumber',['latest',false]);
+  const head=await latest();
+  check();
+  const height=rpcInteger(anchor.number),number=rpcInteger(head.number);
+  verify(number>=height && validHash(head.hash) && validHash(head.parentHash) &&
+    head.hash!==head.parentHash && head.hash!==origin.hash && (number===height)===(head.hash===anchor.hash) &&
+    (number===height+1n)===(head.parentHash===anchor.hash) && rpcInteger(head.timestamp)>=rpcInteger(anchor.timestamp) &&
+    Array.isArray(head.transactions) && head.transactions.length<=4096 &&
+    head.transactions.every(validHash) && !head.transactions.includes(hash));
+  if(number===height) checkSameV3Header(anchor,head);
+  if(observe) observe(head);
+  const pinned=pinnedReader(provider,head.hash);
+  const sample=async()=>{
+    const [tx,value]=await Promise.all([request(provider,'eth_getTransactionByHash',[hash]),
+      pinned('eth_getTransactionCount',t.from)]);
+    check();
+    const nonce=rpcInteger(value),expected=BigInt(c.nonce);
+    verify(nonce>=expected);
+    if(tx!==null){
+      verify(nonce===expected && tx.blockHash===null && tx.blockNumber===null && tx.transactionIndex===null &&
+        rpcInteger(tx.gasPrice,256)===BigInt(c.gas_price));
+      checkV3Transaction(template,tx,hash);
+    }
+    return {nonce,observation:tx!==null?'SEEN_PENDING':nonce>expected?'NONCE_CONSUMED':'UNKNOWN'};
+  };
+  const first=await sample();
+  const [second,[network,genesis,reference],canonical]=await Promise.all([sample(),anchors(),block(number)]);
+  check();
+  verify(first.observation===second.observation && first.nonce===second.nonce &&
+    rpcInteger(network)===BigInt(c.chain_id));
+  checkSameV3Header(origin,genesis);
+  checkSameV3Header(anchor,reference);
+  checkSameV3Header(head,canonical);
+  const [last,receipt]=await Promise.all([latest(),request(provider,'eth_getTransactionReceipt',[hash])]);
+  check();
+  checkSameV3Header(head,last);
+  verify(receipt===null);
+  return {result:{status:'PENDING',hash,observation:first.observation},receipt,head,nonce:first.nonce};
+}
+
 async function inspectV3Receipt(provider,template,quote,chain,hash,check,observe){
   const {transaction:t,transactionContext:c,costs}=template;
   verify(typeof hash==='string' && /^0x[0-9a-f]{64}$/.test(hash) && BigInt(hash)!==0n &&
@@ -572,7 +637,8 @@ async function inspectV3Receipt(provider,template,quote,chain,hash,check,observe
       rpcInteger(anchor.baseFeePerGas,256)===BigInt(proof.base_fee_per_gas))));
   check();
   const receipt=await request(provider,'eth_getTransactionReceipt',[hash]);
-  if(receipt===null) return {result:{status:'PENDING',hash},receipt};
+  check();
+  if(receipt===null) return inspectMissingV3Receipt(provider,template,hash,check,observe,anchor,origin,anchors,block);
   const number=rpcInteger(receipt.blockNumber);
   verify(number>height && validHash(receipt.blockHash) && receipt.transactionHash===hash &&
     receipt.contractAddress===null && ['0x0','0x1'].includes(receipt.status));
@@ -587,7 +653,7 @@ async function inspectV3Receipt(provider,template,quote,chain,hash,check,observe
     rpcInteger(parent.number)===number-1n && (number===height+1n)===(parent.hash===anchor.hash) &&
     rpcInteger(mined.timestamp)>=rpcInteger(parent.timestamp) && rpcInteger(parent.timestamp)>=rpcInteger(anchor.timestamp));
   const belongs=row=>row.blockHash===mined.hash && row.blockNumber===mined.number && row.transactionIndex===quantity(index);
-  verify(tx.hash===hash && [tx,receipt].every(row=>belongs(row) && row.from===t.from && row.to===t.to));
+  verify(belongs(tx) && belongs(receipt) && receipt.from===t.from && receipt.to===t.to);
   const fee=v3ReceiptFee(template,tx,receipt,mined);
   const success=receipt.status==='0x1',logs=receipt.logs;
   check();
@@ -676,15 +742,7 @@ async function inspectV3Witness(providers,template,quote,chain,hash,previous,che
     // if a provider repeats the same hash alongside altered header fields.
     const first=headers.get(number);
     if(!first) headers.set(number,header);
-    else{
-      verify(['number','hash','parentHash','timestamp','stateRoot','baseFeePerGas','gasUsed','gasLimit',
-        'transactionsRoot','receiptsRoot','withdrawalsRoot','blobGasUsed','excessBlobGas','parentBeaconBlockRoot']
-        .every(k=>header[k]===first[k]));
-      if(first.transactions!==undefined || header.transactions!==undefined)
-        verify(Array.isArray(first.transactions) && Array.isArray(header.transactions) &&
-          first.transactions.length===header.transactions.length &&
-          first.transactions.every((tx,i)=>tx===header.transactions[i]));
-    }
+    else checkSameV3Header(first,header);
     return number;
   }
   const [left,right]=await Promise.all(providers.map(p=>inspectV3Receipt(p,template,quote,chain,hash,check,observe)));
@@ -692,6 +750,7 @@ async function inspectV3Witness(providers,template,quote,chain,hash,previous,che
   const {result,mined}=left;
   const identity=receiptIdentity(left.receipt);
   verify(Object.keys(result).every(k=>result[k]===right.result[k]) && receiptIdentity(right.receipt)===identity);
+  if(!mined) verify(left.head.hash===right.head.hash && left.nonce===right.nonce);
   const block=(provider,tag)=>request(provider,'eth_getBlockByNumber',[tag,false]);
   const canonical=async(provider,height)=>{
     const header=await block(provider,quantity(height));
@@ -715,12 +774,10 @@ async function inspectV3Witness(providers,template,quote,chain,hash,previous,che
     const tag=mined?observe(await block(p,'finalized')):null;
     check();
     if(mined) verify(tag>=tags[i]);
-    if(mined || previous){
-      const head=await block(p,'latest');
-      check();
-      const latest=observe(head);
-      verify((!mined || (latest>=tag && latest>=inclusion)) && (!previous || latest>=oldHeight));
-    }
+    const head=await block(p,'latest');
+    check();
+    const latest=observe(head);
+    verify((mined?latest>=tag && latest>=inclusion:head.hash===left.head.hash) && (!previous || latest>=oldHeight));
     const heights=new Set([0n,anchorHeight]);
     if(previous) heights.add(oldHeight);
     if(mined) for(const n of [tags[i],tag,BigInt(checkpoint.number),inclusion]) heights.add(n);

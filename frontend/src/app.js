@@ -1362,11 +1362,19 @@ function receiptWitness(url,signal){
   }};
 }
 
+function pendingSummary(result,witness){
+  const source=witness?'双节点':'钱包节点';
+  const detail=result.observation==='SEEN_PENDING'?'已查到匹配的待打包交易':
+    result.observation==='NONCE_CONSUMED'?'未查到该交易，付款人的链上 nonce 已超过本笔 nonce。无法确认交易是否被替换或成交':
+      '未查到该交易，无法确认是否已提交';
+  return ' · '+source+'暂无回执，'+detail+'。请先核对钱包记录并稍后重查，避免重复提交。';
+}
+
 function witnessSummary(result){
   const prior=result.prior==='UNCHANGED'?'所填原区块哈希与规范链一致':result.prior==='ORPHANED'
     ?'所填原区块哈希与规范链不符，'+(result.status==='PENDING'?'当前暂无回执':'交易当前已收录'):'';
   const detail=prior?' · '+prior+'（无法证明历史收录）':'';
-  if(result.status==='PENDING') return (detail||' · 双节点暂无回执')+'，请稍后重查。';
+  if(result.status==='PENDING') return detail+pendingSummary(result,true);
   return detail+' · 双节点 finalized 标签'+(result.coverage==='COVERED'?'已':'尚未')+'覆盖交易区块'+
     ' · 共同检查点 '+result.checkpoint.number+' · '+result.checkpoint.hash+' · 未独立验证最终性。';
 }
@@ -1427,7 +1435,7 @@ v3Check.addEventListener('click',async()=>{
     }
     if(provider.on && provider.removeListener) for(const event of walletEvents) provider.on(event,onChange);
     v3Status.textContent=options?'正在向两个节点核账并检查 finalized 标签…':'正在向钱包节点查询回执与历史状态…';
-    const {reviewV3Receipt,reviewV3Witness}=await import('./evm-wallet.js?v=v3-witness');
+    const {reviewV3Receipt,reviewV3Witness}=await import('./evm-wallet.js?v=v3-pending');
     if(!current()) throw new Error();
     const r=options
       ?await reviewV3Witness(provider,receiptWitness(options.url,controller.signal),template,quote,view,hash,current,options.previous)
@@ -1436,7 +1444,7 @@ v3Check.addEventListener('click',async()=>{
     const b=quote.executionBinding;
     const summary=quote.chainKey+' · '+hash;
     v3Status.textContent=r.status==='PENDING'
-      ? summary+(options?witnessSummary(r):' · 暂无回执，无法确认交易是否已提交，请稍后重查。')
+      ? summary+(options?witnessSummary(r):pendingSummary(r,false))
       : summary+' · '+(r.status==='SUCCESS'?'执行成功':'交易已回滚')+
         ' · 区块 '+r.blockNumber+' · '+r.blockHash+' · 块内交易索引 '+r.transactionIndex+'（从 0 开始，共 '+r.transactionCount+' 笔）'+
         ' · 付款人 '+b.caller+' 实付 '+r.spent+'（'+b.sellToken+
@@ -1444,8 +1452,8 @@ v3Check.addEventListener('click',async()=>{
         '），均为最小单位 · 回执 Gas 费 '+r.feeWei+' wei'+(options?witnessSummary(r):' · 尚未确认最终性。');
   }catch{
     if(seq===v3ReceiptSeq) v3Status.textContent=!validated?'核账包无效或与原文件摘要不符。':
-      options?'双节点核账失败，请检查节点是否可用、支持跨域与历史查询，且提供一致的区块和回执。':
-      '核账失败，请核对网络、历史状态和区块回执是否完整，以及余额变化能否归因。';
+      options?'双节点核账失败，请检查节点是否可用、支持跨域与历史查询，且提供一致的区块和交易状态。请稍后重查，避免重复提交。':
+      '核账失败，请核对网络、历史状态和区块回执是否完整，以及余额变化能否归因。请稍后重查，避免重复提交。';
   }finally{
     clearTimeout(timer);
     controller.abort();

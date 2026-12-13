@@ -40,10 +40,21 @@ for(const {build:{prefix,wallet}} of rows){
   const moved=node(reverted);
   assert.deepEqual(await run(moved,node(reverted),previous),{...second,prior:'ORPHANED',
     coverage:'COVERED',checkpoint:checkpoint(moved.head)});
-  const absent=sample=>node(sample,{pending:true});
+  const absent=(sample=success,observation='UNKNOWN',mutate)=>node(sample,{pending:true,observation,mutate});
   const pending={status:'PENDING',hash,prior:null,coverage:null,checkpoint:null};
-  assert.deepEqual(await run(absent(success),absent(success)),pending);
-  assert.deepEqual(await run(absent(reverted),absent(reverted),previous),{...pending,prior:'ORPHANED'});
+  const observations=['UNKNOWN','SEEN_PENDING','NONCE_CONSUMED'];
+  for(const observation of observations){
+    const peers=[absent(success,observation),absent(success,observation)];
+    assert.deepEqual(await run(...peers),{...pending,observation});
+    for(const peer of peers){
+      assert.deepEqual(peer.unexpected,[]);
+      for(const method of ['eth_getTransactionByHash','eth_getTransactionReceipt','eth_getTransactionCount'])
+        assert(peer.calls.filter(([m])=>m===method).length>=2,method);
+      assert(peer.calls.some(([m,arg])=>m==='eth_getBlockByNumber' && arg===peer.parent.number));
+    }
+    assert.deepEqual(await run(absent(reverted,observation),absent(reverted,observation),previous),
+      {...pending,observation,prior:'ORPHANED'});
+  }
   const rejected=[];
   async function reject(name,...args){
     await assert.rejects(run(...args));
@@ -52,10 +63,49 @@ for(const {build:{prefix,wallet}} of rows){
   }
   await reject('sameProvider',a,a);
   await reject('pendingMismatch',node(),absent(success));
+  await reject('pendingVisibility',absent(),absent(success,'SEEN_PENDING'));
+  await reject('pendingConsumption',absent(),absent(success,'NONCE_CONSUMED'));
+  await reject('differentConsumedNonces',absent(success,'NONCE_CONSUMED'),
+    absent(success,'NONCE_CONSUMED',(m,arg,n)=>m==='eth_getTransactionCount'?'0x'+(BigInt(n)+1n).toString(16):n));
+  await reject('pendingHeads',absent(),absent(reverted));
+  const ignoresPin=absent(),request=ignoresPin.request;
+  ignoresPin.request=payload=>payload.method==='eth_getTransactionCount'
+    ?'0x'+BigInt(template.transactionContext.nonce).toString(16):request(payload);
+  await reject('unreliablePendingNonce',absent(),ignoresPin);
   await reject('canonicalDisappearance',absent(success),absent(success),previous);
   await reject('conflictingInclusion',node(),node(reverted));
   await reject('cancelled',node(),node(),null,()=>false);
   const badHash='0x'+'ab'.repeat(32);
+  const tx=success.records.find(r=>r.method==='eth_getTransactionByHash' && r.params[0]===hash).result;
+  const receipt=success.records.find(r=>r.method==='eth_getTransactionReceipt' && r.params[0]===hash).result;
+  // Give both providers the same bad response. Agreement alone cannot
+  // establish that the observed transaction matches the signed template.
+  for(const [name,method,change,at=1] of [
+    ['pendingHash','eth_getTransactionByHash',r=>({...r,hash:badHash})],
+    ['pendingSender','eth_getTransactionByHash',r=>({...r,from:tx.to})],
+    ['pendingSignature','eth_getTransactionByHash',r=>({...r,r:'0x1'})],
+    ['pendingInput','eth_getTransactionByHash',r=>({...r,input:'0x'})],
+    ['pendingNonce','eth_getTransactionByHash',r=>({...r,nonce:'0x'+(BigInt(tx.nonce)+1n).toString(16)})],
+    ['pendingMined','eth_getTransactionByHash',()=>tx],
+    ['pendingPartial','eth_getTransactionByHash',r=>({...r,transactionIndex:'0x0'})],
+    ['pendingSpent','eth_getTransactionCount',n=>'0x'+(BigInt(n)+1n).toString(16)],
+    ['pendingVanished','eth_getTransactionByHash',()=>null,2],
+    ['pendingIncluded','eth_getTransactionReceipt',()=>receipt,2],
+    ['pendingHeadMoved','eth_getBlockByNumber',r=>({...r,hash:badHash}),2],
+    ['pendingInBlock','eth_getBlockByNumber',r=>({...r,transactions:[hash]})]
+  ]){
+    let changed=false;
+    function invalid(){
+      let calls=0;
+      return absent(success,'SEEN_PENDING',(m,arg,r)=>{
+        if(m!==method || (m==='eth_getBlockByNumber' && arg!=='latest') || ++calls<at)return r;
+        changed=true;
+        return change(r);
+      });
+    }
+    await reject(name,invalid(),invalid());
+    assert(changed,name);
+  }
   for(const [name,method,arg,change,at=1] of [
     ['chain','eth_chainId',undefined,()=>'0x1'],
     ['invalidReceipt','eth_getTransactionReceipt',hash,r=>({...r,gasUsed:'0x1'})],
@@ -78,7 +128,7 @@ for(const {build:{prefix,wallet}} of rows){
     await reject(name,node(),peer);
     assert.equal(changes,1,name);
   }
-  results.push({prefix,covered:true,lagged:true,reIncluded:true,disappeared:true,pending:true,rejected});
+  results.push({prefix,covered:true,lagged:true,reIncluded:true,disappeared:true,pending:true,observations,rejected});
 }
 const report={passed:true,syntheticFinalized:true,results};
 await writeFile(path.join(dir,'v3-witness.json'),JSON.stringify(report,null,2)+'\n');

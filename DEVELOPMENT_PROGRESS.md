@@ -2496,6 +2496,13 @@ V3 钱包签名或手工导入签名通过 Router 核验后，下载的核账包
 - [单池](integration/artifacts/local/execution-round81.OaHlHW/f81single/replay/v3-browser.json)与[拆单](integration/artifacts/local/execution-round81.OaHlHW/f81split/replay/v3-browser.json)覆盖双向 ExactIn、ExactOut。8 组新样本通过本地 Router 核签、下载和隔离执行，另用第 80 轮 8 组样本复验兼容性。前端单测 159 项和 Router 浏览器检查 23 项通过。
 - 文件摘要须另存并核对。核验交易哈希不证明已广播或已成交。本轮仍使用隔离 Ganache、模拟费用及最终性标签。
 
+### 真实兑换第八十二轮（2026-12-14）
+
+V3 核账在暂无回执时区分节点看到匹配的待打包交易、未见交易但付款人 nonce 已使用、提交状态未知。复核签名字段、交易哈希、规范区块及付款人 nonce。双节点须对区块、nonce 和观察结果达成一致。页面保留原区块变化提示，提醒避免重复提交，不凭 nonce 推断替换、成交或回滚。
+
+- [单池](integration/artifacts/local/execution-round82.hOG2ZM/f82single/replay/v3-witness.json)与[拆单](integration/artifacts/local/execution-round82.hOG2ZM/f82split/replay/v3-witness.json)共 8 组新样本和 8 组上轮样本通过浏览器与双节点回放。每组验证三种无回执状态和 31 类拒绝路径。前端单测 159 项和 Router 浏览器检查 23 项通过。
+- 成交与回滚来自隔离 Ganache。无回执时的交易池、nonce 消耗及最终性标签为模拟场景。当前无回执检查要求查询期间最新区块不变，快速出块网络可能频繁中止。后续需在保持规范链及状态复核的前提下允许正常出块。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

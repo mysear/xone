@@ -340,7 +340,7 @@ async function minedReceipt(page,review,sample,expected,fallback,enteredHash){
 async function witnessReceipt(page,review,samples,wallet){
   const url='https://witness.invalid/';
   const previous=wallet.multiSuccess.result;
-  const primary=replayNode(samples.reverted,fixture);
+  let primary=replayNode(samples.reverted,fixture);
   let peer=replayNode(samples.reverted,fixture);
   const headers={'access-control-allow-origin':origin,'access-control-allow-methods':'POST',
     'access-control-allow-headers':'content-type'};
@@ -387,9 +387,35 @@ async function witnessReceipt(page,review,samples,wallet){
   assert.match(await review(),/双节点 finalized 标签尚未覆盖交易区块/);
   assert.deepEqual(peer.unexpected,[]);
   assert.deepEqual(primary.unexpected,[]);
+  const absent=observation=>replayNode(samples.reverted,fixture,{pending:true,observation});
+  const states={
+    UNKNOWN:'未查到该交易，无法确认是否已提交',
+    SEEN_PENDING:'已查到匹配的待打包交易',
+    NONCE_CONSUMED:'付款人的链上 nonce 已超过本笔 nonce。无法确认交易是否被替换或成交'
+  };
+  for(const [observation,expected] of Object.entries(states)){
+    primary=absent(observation);
+    peer=absent(observation);
+    await page.uncheck('#v3WitnessEnabled');
+    const single=await review();
+    assert(single.includes('钱包节点暂无回执') && single.includes(expected) && single.includes('避免重复提交'),single);
+    assert.equal(peer.calls.length,0);
+    await page.check('#v3WitnessEnabled');
+    const both=await review();
+    assert.match(both,/所填原区块哈希与规范链不符，当前暂无回执/);
+    assert(both.includes('双节点暂无回执') && both.includes(expected) && both.includes('避免重复提交'),both);
+    assert(!both.includes('执行成功') && !both.includes('交易已回滚') && !both.includes('finalized'));
+    assert.deepEqual(peer.unexpected,[]);
+    assert.deepEqual(primary.unexpected,[]);
+  }
+  peer=absent('UNKNOWN');
+  assert.match(await review(),/双节点核账失败/);
+  primary=replayNode(samples.reverted,fixture);
+  peer=replayNode(samples.reverted,fixture);
   wrongId=true;
   assert.match(await review(),/双节点核账失败/);
-  return {reIncluded:true,covered:true,lagged:true,invalidUrlsRejected:4,badIdRejected:true};
+  return {reIncluded:true,covered:true,lagged:true,invalidUrlsRejected:4,badIdRejected:true,
+    pendingObservations:Object.keys(states),disagreementRejected:true};
 }
 
 async function restoreReceipt(page,{file,digest},bound,template,build){
@@ -407,7 +433,13 @@ async function restoreReceipt(page,{file,digest},bound,template,build){
       if(method==='eth_chainId')return d.id;
       if(method==='eth_getBlockByNumber'&&params[1]===false){
         if(params[0]==='0x0')return d.genesis;
-        if(params[0]===d.anchor.number)return d.anchor;
+        if(params[0]===d.anchor.number || params[0]==='latest')return d.anchor;
+      }
+      if(method==='eth_getTransactionByHash' && params[0]===d.hash)return null;
+      if(method==='eth_getTransactionCount' && params[0]===d.owner && params[1]?.requireCanonical===true){
+        if(params[1].blockHash!==d.anchor.hash)
+          throw Object.assign(Error('unknown block'),{code:-32000});
+        return d.nonce;
       }
       if(method==='eth_getTransactionReceipt' && params[0]===d.hash){
         if(window.holdReceipt)return new Promise(resolve=>{window.releaseReceipt=()=>resolve(null);});
@@ -417,7 +449,8 @@ async function restoreReceipt(page,{file,digest},bound,template,build){
       throw new Error('Unexpected request');
     }};
   },{hash,id:quantity(template.transactionContext.chain_id),genesis:{number:'0x0',hash:a.genesis_hash},
-    anchor:{number:quantity(a.block_number),hash:a.block_hash,parentHash:a.parent_hash,
+    owner:template.transaction.from,nonce:quantity(template.transactionContext.nonce),
+    anchor:{number:quantity(a.block_number),hash:a.block_hash,parentHash:a.parent_hash,transactions:[],
       timestamp:quantity(a.timestamp),stateRoot:a.state_root,baseFeePerGas:quantity(a.base_fee_per_gas)}});
   await page.click('#v3Receipt summary');
   await page.setInputFiles('#v3ReceiptFile',file);
@@ -441,7 +474,7 @@ async function restoreReceipt(page,{file,digest},bound,template,build){
   assert.match(await review(),/交易哈希/);
   assert.deepEqual(await page.evaluate(()=>window.receiptLog),[]);
   await page.fill('#v3TransactionHash',hash);
-  assert.match(await review(),/暂无回执/);
+  assert.match(await review(),/钱包节点暂无回执，未查到该交易，无法确认是否已提交。.*避免重复提交/);
   await page.evaluate(()=>{window.holdReceipt=true;});
   await page.click('#v3ReceiptCheck');
   await page.waitForFunction(()=>typeof window.releaseReceipt==='function');
@@ -453,6 +486,7 @@ async function restoreReceipt(page,{file,digest},bound,template,build){
   const calls=await page.evaluate(()=>window.receiptLog);
   assert(!calls.includes('unexpected'));
   assert(calls.includes('eth_getTransactionReceipt'));
+  assert(calls.includes('eth_getTransactionByHash') && calls.includes('eth_getTransactionCount'));
   const boundHash=build.signature.result.transactionHash;
   for(const transactionHash of [null,0,'','0x1234','0x'+'0'.repeat(64)]){
     const buffer=Buffer.from(encodeTransactionTemplate({...parseQuoteResponse(file.buffer.toString()),transactionHash}));
