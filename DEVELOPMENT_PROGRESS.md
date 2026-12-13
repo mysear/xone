@@ -2332,6 +2332,12 @@ Base 双池与 Avalanche 单池、双跳核签请求支持 `persistBinding`。�
 
 [本地 VM](integration/artifacts/local/execution-round56.dKtXxg/finalvm264.log)覆盖双向 ExactIn、ExactOut 共 4 笔登记，清空报价缓存并重开日志，成交后再次恢复。[浏览器](integration/artifacts/local/execution-round56.dKtXxg/finalvm264-browser/result.json)使用模拟接口验证主动登记和回执复查。[接口及日志](integration/artifacts/local/execution-round56.dKtXxg/finalapi264.log)37 项、[交易准备](integration/artifacts/local/execution-round56.dKtXxg/finalrouter264.log)6 项、[前端](integration/artifacts/local/execution-round56.dKtXxg/finalcheck264.log)139 项、[Router02 浏览器](integration/artifacts/local/execution-round56.dKtXxg/firstharness264/report.json)28 项和[原登记流程](integration/artifacts/local/execution-round56.dKtXxg/firstregister264/result.json)通过。独立验收逐笔复算 4 份交易调用参数及余额，核对 16 份只读回执，拒绝 136 个变造响应。
 
+### 真实兑换第五十七轮（2026-12-13）
+
+[BSC 浏览器钱包](frontend/README.md#使用-bsc-浏览器钱包)接入已准备的 Pancake V3 单池交易，连接付款账户后须单独确认将签名原文交给当前 Router 核签，可选登记，保留手工入口。签名前按钱包节点最新块复核报价锚点、五份合约代码、余额、授权、交易计数、费用和模拟金额。评审发现报价后可能启用流动性挖矿合约，已在最新块补查 `lmPool()`、存储槽及双向工厂映射。请求仅签名，未调用广播方法。
+
+复用[第 56 轮导出](integration/artifacts/local/execution-round56.dKtXxg/finalvm264)执行[钱包专项](integration/artifacts/local/execution-round57.63jPNV/finalwallet265.log)，双向 ExactIn 和 ExactOut 通过 4 组，拒绝 156 个异常样本。[浏览器](integration/artifacts/local/execution-round57.63jPNV/finalbrowser265/result.json)模拟两次钱包签名，覆盖仅核签和核签登记，Router02 隐藏该入口。[前端](integration/artifacts/local/execution-round57.63jPNV/finalcheck265.log)139 项、准备响应 8 组与 356 项异常拒绝、[Base 和 Avalanche 登记回归](integration/artifacts/local/execution-round57.63jPNV/finalregister265/result.json)通过。使用模拟钱包和拦截的 Router 响应，真实钱包与主网节点兼容性待现场验收。独立验收以 ethers 重编码查询，28 个池状态异常均在请求签名前被拒绝。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

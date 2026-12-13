@@ -51,9 +51,17 @@
             <summary>核验已准备的 EVM 交易签名</summary>
             <p class="details">管理员可将外部钱包签好的 type 2 交易发给下方 Router。任何拿到原文的人都可能广播交易。默认仅核对签名和交易模板，此处不广播。</p>
             <p id="preparedRouter" class="details"></p>
+            <label id="preparedRegisterOption" class="auto-refresh" hidden><input id="preparedRegister" type="checkbox" autocomplete="off" /> 核签后登记 BSC 交易哈希和报价条款，其他管理员也能查看</label>
+            <fieldset id="preparedWallet" hidden>
+              <legend>浏览器钱包 · Pancake V3</legend>
+              <button type="button" id="preparedWalletConnect" class="secondary">连接 BSC 钱包</button>
+              <p id="preparedWalletStatus" class="details" aria-live="polite"></p>
+              <p class="details">签名前将通过钱包节点复查余额、授权、费用和模拟收付。请核对付款人、收款人和限额。仅请求签名，不广播。</p>
+              <label class="auto-refresh"><input id="preparedWalletTrust" type="checkbox" autocomplete="off" disabled /> 我已核对交易和上方 Router 地址，同意钱包签名后将签名原文发送给该 Router 核签</label>
+              <button type="button" id="preparedWalletSign" disabled>钱包签名并核签</button>
+            </fieldset>
             <label>交易哈希<input id="preparedHash" autocomplete="off" spellcheck="false" maxlength="66" /></label>
             <label>已签名交易原文<input id="preparedWire" type="password" autocomplete="off" spellcheck="false" maxlength="2050" /></label>
-            <label id="preparedRegisterOption" class="auto-refresh" hidden><input id="preparedRegister" type="checkbox" autocomplete="off" /> 核签后登记 BSC 交易哈希和报价条款，其他管理员也能查看</label>
             <label class="auto-refresh"><input id="preparedTrust" type="checkbox" /> 我已核对网络、收付、费用和 Router 地址，同意发送原文供核签</label>
             <button type="button" id="preparedCheck" disabled>仅核验签名</button>
             <p id="preparedStatus" class="details" aria-live="polite"></p>
@@ -198,6 +206,6 @@
       <div id="poolTable" class="pool-table"></div>
     </section>
   </main>
-  <script src="src/app.js?v=pancake-registration" type="module"></script>
+  <script src="src/app.js?v=pancake-wallet" type="module"></script>
 </body>
 </html>

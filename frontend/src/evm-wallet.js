@@ -1,4 +1,5 @@
-import {evmRegistrationPreview,evmRegistrationRequestSigned} from './model.js?v=evm-journal-review';
+import {evmRegistrationPreview,evmRegistrationRequestSigned,evmPreparationMatches,
+  evmPreparationPools,preparedSignatureRequest} from './model.js?v=pancake-registration';
 import {keccak256} from './keccak.js';
 
 async function request(provider,method,params=[]){
@@ -12,19 +13,23 @@ async function request(provider,method,params=[]){
   }
 }
 
-async function identity(provider,connect){
+async function identity(provider,connect,pancake=false){
   const accounts=await request(provider,connect?'eth_requestAccounts':'eth_accounts');
   const account=Array.isArray(accounts) && accounts[0];
   if(typeof account!=='string' || !/^0x[0-9a-f]{40}$/i.test(account) || BigInt(account)===0n)
     throw new Error('钱包未连接有效账户。');
   const id=await request(provider,'eth_chainId');
-  if(typeof id!=='string' || !/^0x(2105|a86a)$/i.test(id))
-    throw new Error('请在钱包中选择 Base 或 Avalanche。');
+  if(typeof id!=='string' || !(pancake?/^0x38$/i:/^0x(2105|a86a)$/i).test(id))
+    throw new Error(pancake?'请在钱包中选择 BSC。':'请在钱包中选择 Base 或 Avalanche。');
   return {account:account.toLowerCase(),chainKey:'evm:'+BigInt(id)};
 }
 
 export async function connectEvmWallet(provider){
   return identity(provider,true);
+}
+
+export async function connectPancakeWallet(provider){
+  return identity(provider,true,true);
 }
 
 const quantity=value=>'0x'+BigInt(value).toString(16);
@@ -47,9 +52,9 @@ async function runtimeDigest(code){
 
 // A provider ignoring EIP-1898 can return plausible results for any hash.
 // Match the Router's negative control for each method, not just eth_call.
-async function requireUnknownBlock(provider,method,argument,blockHash){
+async function requireUnknownBlock(provider,method,args,blockHash){
   try{
-    await provider.request({method,params:[structuredClone(argument),{blockHash,requireCanonical:true}]});
+    await provider.request({method,params:[...structuredClone(args),{blockHash,requireCanonical:true}]});
   }catch(error){
     verify((error?.code===-32000 || error?.code===-32001) && typeof error.message==='string' &&
       /^(unknown block|header not found|block not found)$/i.test(error.message.trim()));
@@ -108,14 +113,7 @@ export async function verifyEvmWalletState(provider,result,tx,head,checkCurrent)
   const base=result.transaction.chain_key==='evm:8453';
   verify((base || result.transaction.chain_key==='evm:43114') && tx.chainId===(base?'0x2105':'0xa86a'));
   const simulation=base?result.baseSimulation:result.lfjSimulation;
-  const control=head.hash.slice(0,-1)+(parseInt(head.hash.at(-1),16)^1).toString(16);
-  async function pinned(method,argument){
-    const [value]=await Promise.all([
-      request(provider,method,[structuredClone(argument),{blockHash:head.hash,requireCanonical:true}]),
-      requireUnknownBlock(provider,method,argument,control)
-    ]);
-    return value;
-  }
+  const pinned=pinnedReader(provider,head.hash);
   const [code,nonce,pending,balance,output]=await Promise.all([
     pinned('eth_getCode',tx.to),
     pinned('eth_getTransactionCount',tx.from),
@@ -144,6 +142,17 @@ export async function verifyEvmWalletState(provider,result,tx,head,checkCurrent)
   return {blockHash:head.hash,blockNumber:String(number)};
 }
 
+function pinnedReader(provider,blockHash){
+  const control=blockHash.slice(0,-1)+(parseInt(blockHash.at(-1),16)^1).toString(16);
+  return async(method,...args)=>{
+    const [value]=await Promise.all([
+      request(provider,method,[...structuredClone(args),{blockHash,requireCanonical:true}]),
+      requireUnknownBlock(provider,method,args,control)
+    ]);
+    return value;
+  };
+}
+
 function signedResult(response){
   const raw=typeof response==='string'?response:response?.raw;
   if(typeof raw!=='string' || raw.length>2050) throw new Error('钱包未返回完整的已签名交易。');
@@ -153,6 +162,139 @@ function signedResult(response){
       throw new Error('钱包返回的哈希与已签名交易不一致。');
   }
   return {transactionHash,signedTransaction};
+}
+
+function tokenQuantity(value){
+  verify(typeof value==='string' && /^0x[0-9a-f]{64}$/i.test(value));
+  return BigInt(value);
+}
+
+// The LM hook and factory mappings can change without changing bytecode.
+// Reconfirm the supported pool at the same wallet block as the swap call.
+async function checkPancakePool(pinned,from,pool){
+  const {poolId,token0,token1}=pool;
+  const {executor,feeNumerator}=pool.execution.evmRouter;
+  const word=value=>BigInt(value).toString(16).padStart(64,'0');
+  const getPool=(a,b)=>pinned('eth_call',{
+    from,to:executor.factory,data:'0x1698ee82'+[a,b,feeNumerator].map(word).join('')
+  });
+  const [hook,slot,forward,reverse]=await Promise.all([
+    pinned('eth_call',{from,to:poolId,data:'0x540d4918'}),
+    pinned('eth_getStorageAt',poolId,'0x10008'),
+    getPool(token0,token1),getPool(token1,token0)
+  ]);
+  verify(hook==='0x'+word(0) && slot===hook && forward==='0x'+word(poolId) && reverse===forward);
+}
+
+// The Router preparation binds the quote block. Use the wallet's canonical
+// tip for spendability and the swap result, then re-read both heights.
+async function pancakePreflight(provider,prepared,quote,pool,expiresAtMs,checkCurrent){
+  const tx=prepared.transaction,snapshot=quote.snapshotRef.block;
+  const {executor,tokenCodeSha256,pancakePoolCodeSha256}=pool.execution.evmRouter;
+  const height=BigInt(snapshot.number_or_slot);
+  const block=tag=>request(provider,'eth_getBlockByNumber',[tag,false]);
+  const genesis=prepared.rpcObservations.find(r=>r.method==='eth_getBlockByNumber' && r.params[0]==='0x0').result;
+  const reference=prepared.rpcObservations.find(r=>r.method==='eth_getBlockByNumber' && r.params[0]===quantity(height)).result;
+  const headerFields=['number','hash','timestamp','parentHash','stateRoot','baseFeePerGas'];
+  function checkAnchor(origin,anchor){
+    verify(origin?.number==='0x0' && origin.hash===genesis.hash &&
+      headerFields.every(k=>anchor?.[k]===reference[k]));
+  }
+  const [origin,anchor,head]=await Promise.all([block('0x0'),block(quantity(height)),block('latest')]);
+  checkCurrent();
+  checkAnchor(origin,anchor);
+  const number=rpcInteger(head?.number),time=rpcInteger(head.timestamp);
+  verify([head.hash,head.parentHash,head.stateRoot].every(v=>typeof v==='string' && /^0x[0-9a-f]{64}$/.test(v) && BigInt(v)!==0n) &&
+    head.hash!==head.parentHash && (number!==height || headerFields.every(k=>head[k]===reference[k])) &&
+    head.hash!==genesis.hash && number>=height && (number===height)===(head.hash===anchor.hash) &&
+    (number!==height+1n || head.parentHash===anchor.hash) &&
+    time>=rpcInteger(anchor.timestamp) && time*1000n<BigInt(expiresAtMs) &&
+    (quote.validity.maxBlock==null || number<=BigInt(quote.validity.maxBlock)) &&
+    rpcInteger(head.baseFeePerGas,256)<=BigInt(tx.maxFeePerGas) && rpcInteger(head.gasLimit)>=BigInt(tx.gas));
+  const pinned=pinnedReader(provider,head.hash);
+  const pins=[[tx.to,executor.code_sha256],[executor.factory,executor.factory_code_sha256],
+    [pool.poolId,pancakePoolCodeSha256],[pool.token0,tokenCodeSha256[pool.token0]],
+    [pool.token1,tokenCodeSha256[pool.token1]]];
+  const token=prepared.fundingObservation.sell_token;
+  const readToken=data=>pinned('eth_call',{from:tx.from,to:token,data});
+  const word=address=>address.slice(2).padStart(64,'0');
+  const pending=()=>request(provider,'eth_getTransactionCount',[tx.from,'pending']);
+  const [nonce,next,balance,code,funds,allowance,routerBalance,output]=await Promise.all([
+    pinned('eth_getTransactionCount',tx.from),pending(),pinned('eth_getBalance',tx.from),pinned('eth_getCode',tx.from),
+    readToken('0x70a08231'+word(tx.from)),readToken('0xdd62ed3e'+word(tx.from)+word(tx.to)),
+    token==='0xbb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c'?pinned('eth_getBalance',tx.to):'0x0',
+    pinned('eth_call',tx),
+    checkPancakePool(pinned,tx.from,pool),
+    ...pins.map(async([address,digest])=>verify(await runtimeDigest(await pinned('eth_getCode',address))===digest))
+  ]);
+  checkCurrent();
+  const expected=quote.kind==='EXACT_OUT'?quote.consumedIn:quote.grossBuyAmount;
+  verify(code==='0x' && rpcInteger(nonce)===BigInt(tx.nonce) && rpcInteger(next)===BigInt(tx.nonce) &&
+    rpcInteger(balance,256)>=BigInt(prepared.maxNetworkFee) && rpcInteger(routerBalance,256)===0n &&
+    tokenQuantity(funds)>=BigInt(prepared.inputLimit) && tokenQuantity(allowance)>=BigInt(prepared.inputLimit) &&
+    tokenQuantity(output)===BigInt(expected));
+  const [originAgain,anchorAgain,canonical,pendingAgain]=await Promise.all([
+    block('0x0'),block(quantity(height)),block(quantity(number)),pending()
+  ]);
+  checkCurrent();
+  checkAnchor(originAgain,anchorAgain);
+  verify([...headerFields,'gasLimit']
+    .every(k=>canonical?.[k]===head[k]) && rpcInteger(pendingAgain)===BigInt(tx.nonce));
+  return {blockHash:head.hash,blockNumber:String(number)};
+}
+
+export async function signPancakeTransaction(provider,build,current){
+  const {prepared,quote,fields,chain,fees}=structuredClone(build);
+  const expiresAtMs=Math.floor(quote.validity.expiresAtMs/1000)*1000;
+  const tx=prepared.transaction;
+  let timedOut=false,timer;
+  function checkCurrent(){
+    if(timedOut || current()!==true || !Number.isSafeInteger(expiresAtMs) || Date.now()>=expiresAtMs ||
+      build.quote.quoteId!==quote.quoteId || build.quote.validity.expiresAtMs!==quote.validity.expiresAtMs ||
+      build.prepared.preparationHash!==prepared.preparationHash || build.prepared.unsignedTransaction!==prepared.unsignedTransaction)
+      throw new Error('交易已变化或过期，请重新复查。');
+  }
+  async function checkWallet(){
+    const wallet=await identity(provider,false,true);
+    checkCurrent();
+    verify(wallet.account===tx.from);
+  }
+  async function review(){
+    checkCurrent();
+    verify(prepared.ready===true && quote.chainKey==='evm:56' && tx.chainId==='0x38' &&
+      await evmPreparationMatches(prepared,quote,fields,chain,fees));
+    const pools=evmPreparationPools(quote,chain);
+    verify(pools.length===1 && pools[0].protocol==='pancake-v3');
+    await checkWallet();
+    const block=await pancakePreflight(provider,prepared,quote,pools[0],expiresAtMs,checkCurrent);
+    await checkWallet();
+    return block;
+  }
+  // Signing can take longer than state reads. Bound both by the calldata
+  // deadline and never move from a timed-out preflight to a wallet prompt.
+  async function bounded(operation,ms){
+    try{
+      return await Promise.race([operation(),new Promise((_,reject)=>{
+        timer=setTimeout(()=>{
+          timedOut=true;
+          reject(new Error('钱包操作超时，请重新取价。'));
+        },ms);
+      })]);
+    }finally{
+      clearTimeout(timer);
+    }
+  }
+  checkCurrent();
+  const block=await bounded(review,Math.min(10000,expiresAtMs-Date.now()));
+  checkCurrent();
+  return bounded(async()=>{
+    const response=await request(provider,'eth_signTransaction',[structuredClone(tx)]);
+    checkCurrent();
+    const signed=signedResult(response);
+    await preparedSignatureRequest(prepared,signed.transactionHash,signed.signedTransaction);
+    await checkWallet();
+    return {...signed,...block};
+  },expiresAtMs-Date.now());
 }
 
 // Called only after the user reviews a build and explicitly requests a signature.

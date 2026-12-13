@@ -330,6 +330,10 @@ function makeRequest() {
 function evmFees() {
   return evmFeeRequest($('evmGasLimit').value,$('evmMaxFee').value,$('evmPriorityFee').value,$('evmFeeBudget').value);
 }
+function preparedEvmFields(){
+  return {...makeRequest(),caller:$('caller').value.trim(),recipient:$('recipient').value.trim(),
+    verification:$('quoteVerification').value};
+}
 async function checkPreparation(prepared,q) {
   if (q.chainKey.startsWith('solana:')) {
     if (!await solanaPreparationMatches(prepared,q,$('caller').value.trim())) {
@@ -338,9 +342,7 @@ async function checkPreparation(prepared,q) {
     validateQuoteView(q);
     return;
   }
-  const fields={...makeRequest(),caller:$('caller').value.trim(),recipient:$('recipient').value.trim(),
-    verification:$('quoteVerification').value};
-  if (!await evmPreparationMatches(prepared,q,fields,chain(),evmFees())) {
+  if (!await evmPreparationMatches(prepared,q,preparedEvmFields(),chain(),evmFees())) {
     throw new Error('EVM交易准备与当前报价、账户或费用不一致');
   }
   validateQuoteView(q);
@@ -611,6 +613,7 @@ async function prepareTrade(reviewFees=false){
       if(prepared.ready && router && !templateExpired(q) && connectionRevision.key===connectionKey()){
         $('preparedRouter').textContent=`Router ${router} · ${q.chainKey} · 付款人 ${prepared.transaction.from}`;
         $('preparedRegisterOption').hidden=!pancakeRegistration(q,prepared,chain());
+        $('preparedWallet').hidden=$('preparedRegisterOption').hidden;
         $('preparedVerify').hidden=false;
       }
       const limits=`预计输入 ${prepared.requiredInput} · 最高扣款 ${prepared.inputLimit} 最小单位 · 授权对象 ${prepared.callerApproval.spender}`;
@@ -661,10 +664,76 @@ async function prepareTrade(reviewFees=false){
   }
 }
 $('prepareButton').addEventListener('click',()=>prepareTrade());
-let preparedPending=null;
+let preparedPending=null,preparedWallet=null;
+function preparedWalletControls(){
+  const connected=!!preparedWallet?.account;
+  $('preparedWalletConnect').disabled=!!preparedPending && !preparedWallet?.pending;
+  $('preparedWalletConnect').textContent=preparedWallet?'断开 BSC 钱包':'连接 BSC 钱包';
+  const trust=$('preparedWalletTrust');
+  trust.disabled=!!preparedPending || !connected || !!$('preparedHash').value || !!$('preparedWire').value;
+  if(trust.disabled) trust.checked=false;
+  $('preparedWalletSign').disabled=trust.disabled || !trust.checked;
+  $('preparedWalletSign').textContent=$('preparedRegister').checked?'钱包签名、核签并登记':'钱包签名并核签';
+}
+function disconnectPreparedWallet(message=''){
+  const wallet=preparedWallet;
+  preparedWallet=null;
+  if(wallet?.changed){
+    for(const event of walletEvents){
+      try{wallet.provider.removeListener(event,wallet.changed);}
+      catch{ /* Old provider callbacks check wallet identity before doing anything. */ }
+    }
+  }
+  if(wallet?.pending && wallet.pending===preparedPending){
+    preparedPending.abort();
+    preparedPending=null;
+    $('preparedStatus').textContent='钱包操作已取消。如已请求登记，请读取跟踪首页复查。';
+    clearPreparedInputs();
+  }
+  $('preparedWalletStatus').textContent=message;
+  preparedWalletControls();
+}
+$('preparedWalletConnect').addEventListener('click',async()=>{
+  const q=state.quote,p=state.preparation;
+  if($('preparedWallet').hidden || !$('preparedVerify').open) return;
+  if(preparedWallet) return disconnectPreparedWallet('已断开本页的钱包连接。');
+  if(preparedPending || !q || !p?.ready || templateExpired(q) || !registrationRouter()) return;
+  const wallet={};
+  preparedWallet=wallet;
+  $('preparedWalletStatus').textContent='正在连接钱包…';
+  preparedWalletControls();
+  try{
+    const provider=window.ethereum;
+    if(!window.isSecureContext || !provider?.request || !provider.on || !provider.removeListener)
+      throw new Error();
+    const {connectPancakeWallet,signPancakeTransaction}=await import('./evm-wallet.js?v=pancake-wallet');
+    if(preparedWallet!==wallet) return;
+    const {account,chainKey}=await connectPancakeWallet(provider);
+    if(preparedWallet!==wallet) return;
+    if(chainKey!=='evm:56' || account!==p.transaction.from || provider!==window.ethereum || templateExpired(q))
+      return disconnectPreparedWallet('请连接 BSC 网络和当前报价的付款账户，并检查报价有效期。');
+    const changed=()=>{
+      if(preparedWallet===wallet) disconnectPreparedWallet('钱包账户、网络或连接已变化，请重新连接。');
+    };
+    Object.assign(wallet,{provider,account,signPancakeTransaction,changed});
+    for(const event of walletEvents){
+      provider.on(event,changed);
+      if(preparedWallet!==wallet) return;
+    }
+    $('preparedWalletStatus').textContent='BSC · '+account+'\n收款人 '+q.executionBinding.recipient+
+      '\n最高扣款 '+p.inputLimit+' · 最低到账 '+q.minBuyAmount+'（各币最小单位）'+
+      '\n最高网络费 '+p.maxNetworkFee+' wei';
+    preparedWalletControls();
+  }catch{
+    if(preparedWallet===wallet) disconnectPreparedWallet('连接失败，请检查安全连接和 BSC 钱包，或使用手动核签。');
+  }
+});
+$('preparedWalletTrust').addEventListener('change',preparedWalletControls);
 function clearPreparedVerification(){
   preparedPending?.abort();
   preparedPending=null;
+  disconnectPreparedWallet();
+  $('preparedWallet').hidden=true;
   $('preparedVerify').hidden=true;
   $('preparedRegisterOption').hidden=true;
   $('preparedVerify').open=false;
@@ -677,11 +746,15 @@ function clearPreparedInputs(){
   $('preparedRegister').checked=false;
   $('preparedCheck').textContent='仅核验签名';
   $('preparedTrust').checked=false;
+  $('preparedWalletTrust').checked=false;
+  preparedWalletControls();
   $('preparedCheck').disabled=true;
   for(const id of ['preparedWire','preparedHash','preparedTrust','preparedRegister']) $(id).disabled=!!preparedPending;
 }
 for(const id of ['preparedHash','preparedWire','preparedRegister']){
   $(id).addEventListener('input',()=>{
+    $('preparedWalletTrust').checked=false;
+    preparedWalletControls();
     $('preparedCheck').textContent=$('preparedRegister').checked?'核签并登记':'仅核验签名';
     $('preparedTrust').checked=false;
     $('preparedCheck').disabled=true;
@@ -695,24 +768,48 @@ $('preparedTrust').addEventListener('change',()=>{
 for(const id of ['apiBase','apiToken']) $(id).addEventListener('input',clearPreparedVerification);
 window.addEventListener('pagehide',clearPreparedVerification);
 $('preparedVerify').addEventListener('toggle',()=>{
-  if(!$('preparedVerify').open) clearPreparedInputs();
+  if(!$('preparedVerify').open){
+    disconnectPreparedWallet();
+    clearPreparedInputs();
+  }
 });
-$('preparedCheck').addEventListener('click',async()=>{
+$('preparedCheck').addEventListener('click',()=>verifyPrepared(null));
+$('preparedWalletSign').addEventListener('click',()=>{
+  if(preparedWallet?.account && !$('preparedWalletSign').disabled) verifyPrepared(preparedWallet);
+});
+async function verifyPrepared(wallet){
   const q=state.quote,p=state.preparation,panel=$('preparedVerify'),status=$('preparedStatus');
-  if(!q || !p?.ready || panel.hidden || !panel.open || preparedPending || !$('preparedTrust').checked) return;
+  const trust=$(wallet?'preparedWalletTrust':'preparedTrust');
+  if(!q || !p?.ready || panel.hidden || !panel.open || preparedPending || !trust.checked || trust.disabled) return;
   const connection=connectionRevision,controller=new AbortController();
   const current=()=>preparedPending===controller && connection===connectionRevision &&
-    connection.key===connectionKey() && q===state.quote && p===state.preparation && !controller.signal.aborted;
-  const hash=$('preparedHash').value,wire=$('preparedWire').value;
+    connection.key===connectionKey() && q===state.quote && p===state.preparation && !controller.signal.aborted &&
+    (!wallet || (panel.open && preparedWallet===wallet && window.ethereum===wallet.provider));
+  let hash=$('preparedHash').value,wire=$('preparedWire').value;
   const register=$('preparedRegister').checked;
   if(register && $('preparedRegisterOption').hidden) return;
+  if(wallet) wallet.pending=controller;
   preparedPending=controller;
   clearPreparedInputs();
-  status.textContent='正在核对当前交易…';
+  let signing=!!wallet;
+  status.textContent=wallet?'正在复查钱包节点和请求仅签名…':'正在核对当前交易…';
   try{
     await checkPreparation(p,q);
+    if(!current()) return;
     const registration=pancakeRegistration(q,p,chain());
-    if(register && !registration) throw new Error();
+    if((wallet || register) && !registration) throw new Error();
+    if(wallet){
+      if(!registrationRouter()) throw new Error();
+      const signed=await wallet.signPancakeTransaction(wallet.provider,
+        {prepared:p,quote:q,chain:chain(),fields:preparedEvmFields(),fees:evmFees()},current);
+      if(!current()) return;
+      await checkPreparation(p,q);
+      if(!current()) return;
+      hash=signed.transactionHash;
+      wire=signed.signedTransaction;
+      signing=false;
+      status.textContent='正在提交当前 Router 核签…';
+    }
     const body=await preparedSignatureRequest(p,hash,wire,register);
     if(!current()) return;
     if(templateExpired(q) || !registrationRouter()) throw new Error();
@@ -731,16 +828,19 @@ $('preparedCheck').addEventListener('click',async()=>{
     status.textContent=`签名和交易模板一致 · 付款人 ${response.signer} · 交易哈希 ${hash} · ${outcome} · 未广播。`;
   }catch{
     // Never render a remote error that could echo the signed transaction.
-    if(current()) status.textContent=register?'核签或登记结果未确认，请检查交易信息和日志配置，并读取跟踪首页复查。':
+    if(current()) status.textContent=signing?'钱包预检或签名未完成，请检查账户、网络、授权和余额，或使用手动核签。':
+      register?'核签或登记结果未确认，请检查交易信息和日志配置，并读取跟踪首页复查。':
       '核签未通过，请核对哈希、签名账户、交易原文和报价有效期。';
   }finally{
     if(preparedPending===controller){
+      if(wallet && window.ethereum!==wallet.provider) disconnectPreparedWallet('钱包已变化，请重新连接。');
+      if(wallet) wallet.pending=null;
       preparedPending=null;
       clearPreparedInputs();
       if(templateExpired(q)) invalidateExecution('交易报价已过期，请重新检查');
     }
   }
-});
+}
 
 $('independentButton').addEventListener('click',async()=>{
   if (coolingDown()) return;
@@ -1660,7 +1760,7 @@ reg('Connect').addEventListener('click',async()=>{
       reg('Wallet').textContent='请在安全页面连接浏览器钱包，或使用手动签名。';
       return;
     }
-    const {connectEvmWallet,signEvmTransaction}=await import('./evm-wallet.js?v=wallet-preflight');
+    const {connectEvmWallet,signEvmTransaction}=await import('./evm-wallet.js?v=pancake-wallet');
     if(evmWallet!==wallet) return;
     const {account,chainKey}=await connectEvmWallet(provider);
     if(evmWallet!==wallet) return;

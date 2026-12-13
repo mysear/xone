@@ -6,6 +6,7 @@ import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {evmReceiptStates,pancakeRegistration,preparedSignatureMatches,preparedSignatureRequest,parseQuoteResponse} from '../src/model.js';
 import {keccak256} from '../src/keccak.js';
+import {pancakeWalletProvider} from './pancake-wallet-rpc.js';
 
 const {chromium}=createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE||'playwright');
 const frontend=fileURLToPath(new URL('../',import.meta.url));
@@ -50,7 +51,7 @@ try{
   page.setDefaultTimeout(6000);
   page.on('pageerror',error=>errors.push(error.message));
   await page.clock.setFixedTime(new Date(form.quote.validity.expiresAtMs-2500));
-  const quotePath='/v1/quotes/'+form.quote.quoteId;
+  let quotePath='/v1/quotes/'+form.quote.quoteId;
   const verifyPath=quotePath+'/preparations/'+form.prepared.preparationHash+'/verify-evm';
   const respond=(route,value)=>route.fulfill({contentType:'application/json',
     body:JSON.stringify(value,(_,v)=>typeof v==='bigint'?JSON.rawJSON(v.toString()):v)});
@@ -59,7 +60,7 @@ try{
     const req=route.request(),url=new URL(req.url()),name=url.pathname;
     if(url.origin===origin){
       if(name==='/favicon.ico')return route.fulfill({status:204});
-      if(['/', '/src/app.js','/src/model.js','/src/wallet.js','/src/keccak.js','/src/styles.css'].includes(name))
+      if(['/', '/src/app.js','/src/model.js','/src/wallet.js','/src/evm-wallet.js','/src/keccak.js','/src/styles.css'].includes(name))
         return route.fulfill({path:path.join(frontend,name==='/'?'index.html':name)});
       if(name==='/v1/quote-options'||name==='/alt/v1/quote-options')
         return respond(route,{chains:[form.chain],limits:{maxHops:1}});
@@ -94,6 +95,9 @@ try{
     await route.abort();
   });
   await page.addInitScript(({origin,token})=>sessionStorage.setItem('xone-api-token:'+origin,token),{origin,token});
+  const {transaction,snapshotRef:{block},rpcObservations}=form.prepared;
+  await page.addInitScript(pancakeWalletProvider,{prepared:{transaction,snapshotRef:{block},rpcObservations},
+    wire:form.wire,install:true});
   await page.goto(origin+'/?api='+encodeURIComponent(origin));
   await page.waitForFunction(()=>document.querySelector('#healthBadge').textContent==='已连接');
   await page.uncheck('#autoRefresh');
@@ -127,6 +131,31 @@ try{
     assert(!await register.isChecked() && !await trust.isChecked() && !await page.inputValue('#preparedWire'));
   }
   assert.deepEqual(signatureCalls,[undefined,true]);
+  const connect=page.locator('#preparedWalletConnect'),walletTrust=page.locator('#preparedWalletTrust');
+  const walletSign=page.locator('#preparedWalletSign');
+  assert(await walletSign.isDisabled() && await walletTrust.isDisabled());
+  assert.equal(await page.evaluate(()=>window.ethereum.methods.length),0);
+  await connect.click();
+  await page.locator('#preparedWalletStatus').filter({hasText:form.request.caller}).waitFor();
+  for(const saveBinding of [false,true]){
+    assert(await walletSign.isDisabled() && !await walletTrust.isChecked());
+    await walletTrust.check();
+    if(saveBinding){
+      await register.check();
+      assert(await walletSign.isDisabled() && !await walletTrust.isChecked());
+      await walletTrust.check();
+    }
+    await walletSign.click();
+    await page.locator('#preparedStatus').filter({hasText:saveBinding?'已登记，可读取跟踪首页复查':'本次未登记'}).waitFor();
+    assert(!await page.inputValue('#preparedWire') && !await register.isChecked());
+    assert(!await page.evaluate(wire=>document.body.innerText.includes(wire),form.wire));
+  }
+  assert.deepEqual(signatureCalls,[undefined,true,undefined,true]);
+  assert.deepEqual(await page.evaluate(()=>window.ethereum.signed),[form.prepared.transaction,form.prepared.transaction]);
+  await walletTrust.check();
+  await page.evaluate(()=>window.ethereum.emit('chainChanged','0x1'));
+  assert(await walletSign.isDisabled() && await walletTrust.isDisabled() && !await walletTrust.isChecked());
+  assert(!await page.evaluate(()=>window.ethereum.methods.some(m=>m.startsWith('eth_send'))));
   await page.click('#preparedVerify summary');
   await page.click('#pancakeReceipt summary');
   const input=page.locator('#pancakeHash'),button=page.locator('#pancakeLookup'),result=page.locator('#pancakeResult');
@@ -312,12 +341,29 @@ try{
   assert.equal(await page.locator('#pancakeHistoryStatus').innerText(),'');
   assert.equal(historyCalls.length,5);
   assert.equal(calls.length,40+tracked.receipts.length+bindings.length+1);
+  // A Router02 preparation still permits only the original manual verification flow.
+  form=parseQuoteResponse(await readFile(new URL('./evm-preparation/exact-in.json',import.meta.url),'utf8'));
+  quotePath='/v1/quotes/'+form.quote.quoteId;
+  await page.clock.setFixedTime(new Date(form.quote.validity.expiresAtMs-2500));
+  await page.goto(origin+'/?api='+encodeURIComponent(origin));
+  await page.waitForFunction(()=>document.querySelector('#healthBadge').textContent==='已连接');
+  await page.uncheck('#autoRefresh');
+  await page.uncheck('#autoQuote');
+  for(const [id,value] of Object.entries({amount:form.request.sellAmount,caller:form.request.caller,
+    recipient:form.request.recipient,evmGasLimit:form.fees.gas_limit,evmMaxFee:form.fees.max_fee_per_gas,
+    evmPriorityFee:form.fees.max_priority_fee_per_gas,evmFeeBudget:form.fees.max_network_fee}))
+    await page.fill('#'+id,value);
+  await page.click('#prepareButton');
+  await page.click('#preparedVerify summary');
+  assert(await submit.isVisible() && await connect.isHidden() && await register.isHidden());
+  assert.equal(await page.evaluate(()=>window.ethereum.methods.length),0);
   assert.deepEqual(errors,[]);
   assert.deepEqual(unexpected,[]);
   const report={passed:true,controlledRouter:true,vmObservations:rows.length,feeMismatchRejected:true,
     balanceObservations:balances.length,missingBalancesRejected:true,witnessObservations:witnessed.length,
     witnessMismatchRejected:true,trackedPages:tracked.pages.length,restored:tracked.receipts.length,
-    registeredQuotes:bindings.length,registrationOptIn:true,invalidCursorRejected:true,cancelledRequests:6,broadcasts:0};
+    registeredQuotes:bindings.length,registrationOptIn:true,invalidCursorRejected:true,cancelledRequests:6,
+    walletSignatures:2,router02WalletHidden:true,broadcasts:0};
   await writeFile(path.join(output,'result.json'),JSON.stringify(report,null,2)+'\n');
   console.log(JSON.stringify(report));
 }finally{
