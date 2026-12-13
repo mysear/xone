@@ -9,6 +9,8 @@ use xone_quote_api::Api;
 mod base_receipt;
 #[path = "mixed_pair_v3_exact_out/base_signed_vm.rs"]
 mod base_signed_vm;
+#[path = "mixed_pair_v3_exact_out/base_slipstream.rs"]
+mod base_slipstream;
 #[path = "mixed_pair_v3_exact_out/lfj_v3_rpc.rs"]
 mod lfj_v3_rpc;
 #[path = "launch_grid/signed_binding.rs"]
@@ -654,6 +656,12 @@ fn base_output(pool: &Pool, reverse: bool, input: u64) -> u64 {
 #[ignore = "requires XONE_GRID_REPORTS and XONE_BASE_PRESTATE from Base 63180533"]
 async fn archived_base_bidirectional_split_grid() {
     check_base_grid(None, "XONE_BASE_GRID_OUTPUT").await;
+}
+
+#[tokio::test]
+#[ignore = "requires Base 63180533 archives and the compiled BaseSlipstream executor"]
+async fn archived_base_slipstream_single_grid() {
+    base_slipstream::grid().await;
 }
 
 #[tokio::test]

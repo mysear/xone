@@ -1,4 +1,4 @@
-//! Unsigned BaseV3Split calls for the pinned WETH/USDC deployments.
+//! Unsigned split and single-pool Slipstream calls for the pinned Base WETH/USDC deployments.
 //! The executor identity comes from trusted configuration. Before signing,
 //! independently check deployed code, allowance and the current chain state.
 use crate::{
@@ -48,7 +48,31 @@ pub struct BoundSwap {
     pub binding_hash: String,
 }
 
+// Each entry point fixes its own arity. A split call cannot silently fall
+// back to a single pool, even when the quote contains a valid direct route.
+fn routes<const N: usize, T>(legs: &[T]) -> Result<&[T; N]> {
+    legs.try_into().map_err(|_| err(UNSUPPORTED))
+}
+
 pub fn bind_exact_in(
+    plan: &Plan,
+    pools: &[Pool],
+    executor: &Executor,
+    now_ms: u64,
+) -> Result<BoundSwap> {
+    bind_in::<2>(plan, pools, executor, now_ms)
+}
+
+pub fn bind_slipstream_exact_in(
+    plan: &Plan,
+    pools: &[Pool],
+    executor: &Executor,
+    now_ms: u64,
+) -> Result<BoundSwap> {
+    bind_in::<1>(plan, pools, executor, now_ms)
+}
+
+fn bind_in<const N: usize>(
     plan: &Plan,
     pools: &[Pool],
     executor: &Executor,
@@ -56,11 +80,11 @@ pub fn bind_exact_in(
 ) -> Result<BoundSwap> {
     verify_plan_hash(plan)?;
     let allocation = &plan.allocation;
-    if allocation.refund != Amount::zero() || allocation.routes.len() != 2 {
+    if allocation.refund != Amount::zero() {
         return Err(err(UNSUPPORTED));
     }
-    let mut state = state(pools)?;
-    let legs = [&allocation.routes[0], &allocation.routes[1]];
+    let legs = routes::<N, _>(&allocation.routes)?;
+    let mut state = state(pools, N == 2)?;
     let bound = bind(
         &plan.context,
         &plan.snapshot,
@@ -72,7 +96,9 @@ pub fn bind_exact_in(
         false,
         &allocation.sell_amount,
         &plan.min_buy_amount,
-        legs.map(|leg| (&leg.path.edges[..], &leg.amount_in, &leg.amount_out)),
+        &legs
+            .each_ref()
+            .map(|leg| (&leg.path.edges[..], &leg.amount_in, &leg.amount_out)),
     )?;
     for leg in legs {
         if xone_routing::evaluate_path_with_funds(
@@ -94,13 +120,31 @@ pub fn bind_exact_out(
     executor: &Executor,
     now_ms: u64,
 ) -> Result<BoundSwap> {
+    bind_out::<2>(plan, pools, executor, now_ms)
+}
+
+pub fn bind_slipstream_exact_out(
+    plan: &ExactOutPlan,
+    pools: &[Pool],
+    executor: &Executor,
+    now_ms: u64,
+) -> Result<BoundSwap> {
+    bind_out::<1>(plan, pools, executor, now_ms)
+}
+
+fn bind_out<const N: usize>(
+    plan: &ExactOutPlan,
+    pools: &[Pool],
+    executor: &Executor,
+    now_ms: u64,
+) -> Result<BoundSwap> {
     exact_out::verify(plan)?;
     let allocation = &plan.allocation;
-    if allocation.routes.len() != 2 || allocation.gross_output() != &allocation.target_output {
+    if allocation.gross_output() != &allocation.target_output {
         return Err(err(UNSUPPORTED));
     }
-    let mut state = state(pools)?;
-    let legs = [&allocation.routes[0], &allocation.routes[1]];
+    let legs = routes::<N, _>(&allocation.routes)?;
+    let mut state = state(pools, N == 2)?;
     let bound = bind(
         &plan.context,
         &plan.snapshot,
@@ -112,7 +156,9 @@ pub fn bind_exact_out(
         true,
         &plan.max_sell_amount,
         &plan.min_buy_amount,
-        legs.map(|leg| (&leg.edges[..], &leg.amount_in, &leg.amount_out)),
+        &legs
+            .each_ref()
+            .map(|leg| (&leg.edges[..], &leg.amount_in, &leg.amount_out)),
     )?;
     for leg in legs {
         let expected = reverse::evaluate_path(
@@ -135,11 +181,11 @@ fn funds(ctx: &Context) -> Funds<'_> {
     }
 }
 
-fn state(pools: &[Pool]) -> Result<BTreeMap<String, Pool>> {
+fn state(pools: &[Pool], split: bool) -> Result<BTreeMap<String, Pool>> {
     let mut selected = BTreeMap::new();
     for pool in pools
         .iter()
-        .filter(|p| matches!(p.pool_id.as_str(), SLIP | UNI))
+        .filter(|p| p.pool_id == SLIP || (split && p.pool_id == UNI))
     {
         if pool.token0 != WETH
             || pool.token1 != USDC
@@ -150,10 +196,14 @@ fn state(pools: &[Pool]) -> Result<BTreeMap<String, Pool>> {
             return Err(err(UNSUPPORTED));
         }
     }
-    if selected.len() != 2 {
+    if !selected.contains_key(SLIP) || (split && !selected.contains_key(UNI)) {
         return Err(err(UNSUPPORTED));
     }
     Ok(selected)
+}
+
+pub fn matches_slipstream_route(edges: &[Edge]) -> bool {
+    matches!(edges, [edge] if edge.pool_id == SLIP && edge.protocol == slipstream_context::PROFILE)
 }
 
 /// Dispatch only the pinned pair of direct legs, in either execution order.
@@ -191,7 +241,7 @@ fn bind(
     exact_out: bool,
     max_input: &Amount,
     min_output: &Amount,
-    legs: [(&[xone_routing::Edge], &Amount, &Amount); 2],
+    legs: &[(&[Edge], &Amount, &Amount)],
 ) -> Result<BoundSwap> {
     validate_evm_scope(snapshot, pools, ctx)?;
     let deadline = last_valid_second(ctx.deadline_ms, now_ms)?;
@@ -219,45 +269,58 @@ fn bind(
         .filter(|p| p.protocol == slipstream_context::PROFILE)
         .and_then(|p| p.slipstream_context.as_ref())
         .ok_or_else(|| err(UNSUPPORTED))?;
-    let uni = state
-        .get(UNI)
-        .filter(|p| {
-            p.protocol == "uniswap-v3"
-                && p.adapter_version == "uniswap-v3/core-1"
-                && p.fee_numerator == 500
-                && p.fee_denominator == 1_000_000
-        })
-        .and_then(|p| p.v3.as_ref())
-        .ok_or_else(|| err(UNSUPPORTED))?;
-    if slip.view_origin != ctx.caller
-        || slip.core.tick_spacing != 100
-        || uni.tick_spacing != 10
-        || uni.code_sha256 != "0d14cff6e9be9c1cf4ff7a4856a44e5d17b8a92db7e1f41f2fb5e73ad8b5419a"
-        || !uni.implementation_code_sha256.is_empty()
-    {
+    if slip.view_origin != ctx.caller || slip.core.tick_spacing != 100 {
         return Err(err(UNSUPPORTED));
     }
-    let [([a], _, _), ([b], _, _)] = legs else {
-        return Err(err(UNSUPPORTED));
+    let (domain, signature, slip_first) = match legs {
+        [(route, _, _)] if matches_slipstream_route(route) => (
+            "base-slipstream/1",
+            "executeSlipstream(bool,bool,address,address,uint256,uint256,uint256)",
+            None,
+        ),
+        [(first, _, _), (second, _, _)] if matches_routes(first, second) => {
+            let uni = state
+                .get(UNI)
+                .filter(|p| {
+                    p.protocol == "uniswap-v3"
+                        && p.adapter_version == "uniswap-v3/core-1"
+                        && p.fee_numerator == 500
+                        && p.fee_denominator == 1_000_000
+                })
+                .and_then(|p| p.v3.as_ref())
+                .ok_or_else(|| err(UNSUPPORTED))?;
+            if uni.tick_spacing != 10
+                || uni.code_sha256
+                    != "0d14cff6e9be9c1cf4ff7a4856a44e5d17b8a92db7e1f41f2fb5e73ad8b5419a"
+                || !uni.implementation_code_sha256.is_empty()
+            {
+                return Err(err(UNSUPPORTED));
+            }
+            (
+                "base-v3-split/1",
+                "execute(bool,bool,bool,address,address,uint256,uint256,uint256,uint256)",
+                Some(first[0].pool_id == SLIP),
+            )
+        }
+        _ => return Err(err(UNSUPPORTED)),
     };
-    if !matches_routes(legs[0].0, legs[1].0)
-        || legs.iter().any(|(edges, input, output)| {
-            let edge = &edges[0];
-            edge.zero_for_one != zero
-                || edge.orca_two_hop
-                || edge.to != ctx.buy_token
-                || input.0.bits() > 255
-                || output.0.bits() > 255
-        })
-    {
+    if legs.iter().any(|(edges, input, output)| {
+        let edge = &edges[0];
+        edge.zero_for_one != zero
+            || edge.orca_two_hop
+            || edge.to != ctx.buy_token
+            || input.0.bits() > 255
+            || output.0.bits() > 255
+    }) {
         return Err(err(UNSUPPORTED));
     }
-    // Validate both deployment families, including the implementation,
+    // Validate the selected deployments, including the implementation,
     // fee modules and account roles. The executor also cannot alias a role.
-    reverse::validate_base_slipstream_combination(state, [a, b].into_iter(), funds(ctx))?;
+    let edges = legs.iter().map(|(route, _, _)| &route[0]);
+    reverse::validate_base_slipstream_combination(state, edges.clone(), funds(ctx))?;
     reverse::validate_base_slipstream_combination(
         state,
-        [a, b].into_iter(),
+        edges,
         Funds {
             sender: &ctx.caller,
             recipient: &executor.target,
@@ -265,11 +328,11 @@ fn bind(
     )?;
 
     let mut selector = Keccak::v256();
-    selector.update(b"execute(bool,bool,bool,address,address,uint256,uint256,uint256,uint256)");
+    selector.update(signature.as_bytes());
     let mut digest = [0; 32];
     selector.finalize(&mut digest);
     let mut data = digest[..4].to_vec();
-    for flag in [exact_out, zero, a.pool_id == SLIP] {
+    for flag in [exact_out, zero].into_iter().chain(slip_first) {
         data.extend(word(&u8::from(flag).into())?);
     }
     for account in [&ctx.caller, &ctx.recipient] {
@@ -296,17 +359,17 @@ fn bind(
             spender: executor.target.clone(),
             amount: max_input.clone(),
         },
-        pool_state_hashes: BTreeMap::from([
-            (SLIP.into(), hash(&state[SLIP])?),
-            (UNI.into(), hash(&state[UNI])?),
-        ]),
+        pool_state_hashes: state
+            .iter()
+            .map(|(id, pool)| Ok((id.clone(), hash(pool)?)))
+            .collect::<Result<_>>()?,
         min_output: min_output.clone(),
         max_input: max_input.clone(),
         exact_out,
         plan_hash: plan_hash.into(),
         binding_hash: String::new(),
     };
-    bound.binding_hash = hash(&("base-v3-split/1", &bound))?;
+    bound.binding_hash = hash(&(domain, &bound))?;
     Ok(bound)
 }
 
@@ -324,13 +387,21 @@ mod tests {
             })).unwrap()
         };
         let mut pools = vec![pool(UNI, WETH), pool("other", "other-token")];
-        assert!(state(&pools).is_err());
+        assert!(state(&pools, true).is_err());
+        assert!(state(&pools, false).is_err());
         pools.push(pool(SLIP, WETH));
-        let replay = state(&pools).unwrap();
+        let replay = state(&pools, true).unwrap();
         assert_eq!(replay.len(), 2);
         assert!(replay.contains_key(UNI) && replay.contains_key(SLIP));
+        let direct = state(&pools, false).unwrap();
+        assert_eq!(direct.len(), 1);
+        assert!(direct.contains_key(SLIP));
+        assert!(state(&pools[2..], false).is_ok());
+        assert!(state(&[pool(SLIP, USDC)], false).is_err());
         pools.push(pool(UNI, WETH));
-        assert!(state(&pools).is_err());
+        assert!(state(&pools, true).is_err());
+        pools.push(pool(SLIP, WETH));
+        assert!(state(&pools, false).is_err());
     }
 
     #[test]
@@ -345,6 +416,22 @@ mod tests {
         };
         let uni = [edge(UNI, crate::v3_swap::PROFILE)];
         let slip = [edge(SLIP, slipstream_context::PROFILE)];
+        assert!(matches_slipstream_route(&slip));
+        assert!(!matches_slipstream_route(&uni));
+        assert!(!matches_slipstream_route(&[edge(
+            UNI,
+            slipstream_context::PROFILE
+        )]));
+        assert!(!matches_slipstream_route(&[edge(
+            SLIP,
+            crate::v3_swap::PROFILE
+        )]));
+        assert!(!matches_slipstream_route(&[
+            slip[0].clone(),
+            uni[0].clone()
+        ]));
+        assert!(routes::<1, _>(&[&slip, &uni]).is_err());
+        assert!(routes::<2, _>(&[&slip]).is_err());
         assert!(matches_routes(&uni, &slip) && matches_routes(&slip, &uni));
         assert!(!matches_routes(&uni, &uni));
         assert!(!matches_routes(

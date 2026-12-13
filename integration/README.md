@@ -395,6 +395,29 @@ Base 账户证明用例用受控 Jovian 原生币账本构建账户树，将状�
 
 Base 代币证明用例在同一状态根下构建 WETH、USDC 代理及其实现账户，核对块尾余额与剩余额度。单独运行 `node tools/acceptance/base_token_layout.cjs`（在 `integration` 目录，设置 `XONE_BASE_PRESTATE` 指向 Base 的 `prestate-evidence-v2.json`）可在本地 Ganache 加载归档字节码与代理槽。脚本写入测试账户的余额与授权，再调用两个合约的 `balanceOf` 和 `allowance`，覆盖零值、宽整数及最高位。回执证明来自受控账本，未连接主网验证实际交易。
 
+### Base Slipstream 单池执行回放
+
+从仓库根目录运行，沿用固定网格的 `XONE_GRID_REPORTS`、`XONE_BASE_PRESTATE`、`RUST_MIN_STACK` 和本地 VM 依赖。使用 Base 高度 63,180,533 的 WETH/USDC 池和归档调用者。单池交易通过 [BaseSlipstream](../dex-router/evm/BaseSlipstream.sol) 的 `executeSlipstream` 执行，双池拆单仍使用原合约的 `execute`。
+
+```sh
+(
+  set -e
+  tools="$PWD/integration/tools/acceptance"
+  out=$(mktemp -d "$PWD/integration/artifacts/local/base-slipstream-single.XXXXXXXX")
+  export XONE_BASE_SLIPSTREAM_GRID_OUTPUT="$out/slipstream.json"
+  XONE_BASE_SLIPSTREAM_EXECUTOR_JSON=$(node "$tools/base_execution.cjs" --compile-slipstream-with-runtime)
+  export XONE_BASE_SLIPSTREAM_EXECUTOR_JSON
+  (cd dex-router && cargo test --locked -p xone-quote-api --test mixed_pair_v3_exact_out -- \
+    archived_base_slipstream_single_grid --ignored --test-threads=1)
+  python3.11 "$tools/base_slipstream.py" "$XONE_BASE_SLIPSTREAM_GRID_OUTPUT" \
+    "$XONE_GRID_REPORTS" "$out/slipstream-exec.json"
+)
+```
+
+测试将 Rust 生成的未签名交易放入本地 EVM，使用归档池代码和存储、模拟代币账本及授权。双向 ExactIn 和 ExactOut 分别覆盖三档零滑点金额和一档 50 bps 滑点金额，共 16 笔。ExactOut 分开核对输入预算、最高授权、实际支付和剩余授权。
+
+报告的 `simulated_reverts` 记录授权不足和限额失败的错误选择器、代币写入次数及 REVERT 路径。`eth_call` 会丢弃所有写入，因此只用于验证模拟执行。执行器地址仅在隔离的本地环境中使用。该测试不连接用户钱包，不部署公链合约，也不广播交易。
+
 ### Base 双池整单执行回放
 
 沿用上节环境变量 `XONE_BASE_PRESTATE`、`XONE_GRID_REPORTS` 和 `RUST_MIN_STACK`。从仓库根目录运行。此步骤编译专用执行合约，并在同一虚拟机中恢复 Base 高度 63,180,533 的两个池，使用 Rust 绑定的原始交易数据执行两腿。

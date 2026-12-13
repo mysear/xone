@@ -2657,6 +2657,14 @@ DirectV2 在 BSC、Base 和 Optimism 上支持可选第二节点核账。两个�
 
 首批范围复核发现 Base Slipstream 的执行入口只接收与 Uniswap V3 组成的两腿拆单。下一步补齐独立单池执行、双向 ExactIn 和 ExactOut 的原合约回放及回滚验证，保留现有拆单约束。
 
+### 真实兑换第一百零五轮（2026-12-14）
+
+Base 高度 63,180,533 的 WETH/USDC Slipstream 新增[单池执行器](dex-router/evm/BaseSlipstream.sol)和 [Rust 绑定](dex-router/crates/execution-plan/src/base_v3_split.rs)。单池使用独立入口与哈希域，核对归档费率来源、调用者、收款人和有效期，复算单跳金额。原双池仍要求两条腿。单池尚未接入 HTTP 交易准备、签名及回执跟踪。
+
+[单池复验](integration/README.md#base-slipstream-单池执行回放)使用原池运行码、存储和模拟代币账本。[16 笔回放](integration/artifacts/local/execution-round105.Nzls3L/g105single/slipstream-exec.json)覆盖双向 ExactIn 和 ExactOut、三档零滑点和一档 50 bps。独立复算计划与绑定哈希、ABI、预算、实际收付及剩余授权，核对 32 条模拟 REVERT 轨迹。另检查过期、错误调用者与未激活回调。未验证持久化交易回滚，未部署或广播公链交易。
+
+[执行计划](integration/artifacts/local/execution-round105.Nzls3L/f105plan.log) 7 项通过，[混合路径](integration/artifacts/local/execution-round105.Nzls3L/g105mix.log) 13 项通过、7 项默认忽略。[原双池](integration/artifacts/local/execution-round105.Nzls3L/f105split.log)常规与受限网格各 4 笔通过 Ganache 和 REVM 核对。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

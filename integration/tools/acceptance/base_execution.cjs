@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 'use strict';
 
-// Use the exact BaseV3Split runtime and the two historical pool runtimes.
+// Use the exact BaseV3Split or BaseSlipstream runtime and archived pools.
 // Only the ERC20 ledgers are models. No keys or submitted transactions.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -36,8 +36,12 @@ contract Ledger {
 function compile(name = 'BaseV3Split', executorTarget = target, tokenSource = ledger) {
   const filename = name + '.sol';
   const content = fs.readFileSync(path.join(root, 'dex-router/evm', filename), 'utf8');
+  const sources = {[filename]: {content}, 'Ledger.sol': {content: tokenSource}};
+  if (name === 'BaseSlipstream') {
+    sources['BaseV3Split.sol'] = {content: fs.readFileSync(path.join(root, 'dex-router/evm/BaseV3Split.sol'), 'utf8')};
+  }
   const result = JSON.parse(solc.compile(JSON.stringify({
-    language: 'Solidity', sources: {[filename]: {content}, 'Ledger.sol': {content: tokenSource}},
+    language: 'Solidity', sources,
     settings: {viaIR: true, evmVersion: 'shanghai', optimizer: {enabled: true, runs: 200},
       outputSelection: {'*': {'*': ['abi', 'evm.deployedBytecode']}}},
   })));
@@ -78,6 +82,9 @@ async function verifyFeeCalls(calls) {
 
 async function run(job, compiled, exportImage) {
   const {pools, tokens, origin, recipient, calls, block} = job;
+  const single = job.slipstreamOnly === true;
+  if (single) assert.deepEqual(pools, [slip]);
+  const method = single ? 'executeSlipstream' : 'execute';
   await verifyFeeCalls(calls);
   const {abi, config, runtime, token} = compiled;
   const models = {[target]: runtime, [tokens[0]]: token, [tokens[1]]: token};
@@ -88,8 +95,10 @@ async function run(job, compiled, exportImage) {
     // eth_call discards all writes. Observe debits at the storage instruction
     // so an executor return value cannot stand in for an ERC20 balance change.
     const writes = [];
+    const reverts = [];
     const archivedWrites = new Set();
     raw.on('ganache:vm:tx:step', ({data}) => {
+      if (single && data.opcode.name === 'REVERT') reverts.push(address(data.address));
       if (data.opcode.name !== 'SSTORE') return;
       const addr = address(data.address);
       if (tokens.includes(addr)) writes.push([addr, word(data.stack.at(-1)), BigInt(data.stack.at(-2))]);
@@ -101,22 +110,52 @@ async function run(job, compiled, exportImage) {
       const [sell, buy] = zero ? tokens : [...tokens].reverse();
       const dx = legs.reduce((n, leg) => n + BigInt(leg.sold), 0n);
       const dy = legs.reduce((n, leg) => n + BigInt(leg.bought), 0n);
-      const args = [exact, zero, legs[0].pool === slip, origin, recipient,
-        ...legs.map(leg => exact ? leg.bought : leg.sold), exact ? dx : dy, deadline];
-      const data = abi.encodeFunctionData('execute', args);
+      assert.equal(legs.length, single ? 1 : 2);
+      const approved = single ? BigInt(bound.max_input) : dx;
+      const minimum = single ? BigInt(bound.min_output) : dy;
+      if (single) {
+        assert.equal(legs[0].pool, slip);
+        assert.equal(bound.exact_out, exact);
+        assert(dx <= approved && approved <= BigInt(budget) && minimum > 0n && minimum <= dy);
+        assert.deepEqual(bound.allowance, {token: sell, owner: origin, spender: target, amount: String(approved)});
+      }
+      const args = [exact, zero, ...(single ? [] : [legs[0].pool === slip]), origin, recipient,
+        ...legs.map(leg => exact ? leg.bought : leg.sold), exact ? approved : minimum, deadline];
+      const data = abi.encodeFunctionData(method, args);
       assert.deepEqual(bound.executor, config);
       assert.deepEqual(bound.transaction, {chain_key: 'evm:8453', from: origin, to: target, data, value: '0'});
-      const swap = overrides => view(target, abi.encodeFunctionData('execute', Object.assign([...args], overrides)));
+      const swap = overrides => view(target, abi.encodeFunctionData(method, Object.assign([...args], overrides)));
+      const records = (asset, key) => writes.filter(([a, k]) => a === asset && k === key).map(w => w[2]);
+      // eth_call discards even successful writes. Capture attempted transfers
+      // and the actual REVERT path, not a claim about persisted chain state.
+      const simulated = [];
+      const rejectSwap = async (overrides, error) => {
+        writes.length = reverts.length = 0;
+        await assert.rejects(swap(overrides), {data: selector(error)});
+        if (!single) return;
+        assert.equal(reverts.at(-1), target);
+        if (error === 'Allowance') assert(reverts.includes(sell));
+        if (error === 'InputLimit') assert(reverts.filter(a => a === target).length >= 2);
+        assert.deepEqual(records(buy, slot(slip, 0)), [reserve - dy]);
+        assert.deepEqual(records(buy, slot(recipient, 0)), [dy]);
+        // OutputLimit is checked after payment. Insufficient allowance and
+        // InputLimit both fail before the payer ledger can be debited.
+        const paid = error === 'OutputLimit';
+        assert.deepEqual(records(sell, allowance), paid ? [approved - dx] : []);
+        assert.deepEqual(records(sell, slot(origin, 0)), paid ? [BigInt(budget) - dx] : []);
+        assert.deepEqual(records(sell, slot(slip, 0)), paid ? [reserve + dx] : []);
+        assert.equal(writes.length, paid ? 5 : 2);
+        simulated.push({error, selector: selector(error), token_writes: writes.length, revert_path: [...reverts]});
+      };
       await set(sell, slot(origin, 0), BigInt(budget));
       await set(sell, allowance, dx - 1n);
-      await assert.rejects(swap({}), {data: selector('Allowance')});
-      await set(sell, allowance, dx);
+      await rejectSwap({}, 'Allowance');
+      await set(sell, allowance, approved);
       const timestamp = block.timestamp_ms / 1000;
-      await assert.rejects(swap({8: timestamp - 1}), {data: selector('InvalidPlan')});
-      const atDeadline = await swap({8: timestamp});
-      await assert.rejects(swap({3: recipient}), {data: selector('InvalidPlan')});
-      await assert.rejects(swap({7: exact ? dx - 1n : dy + 1n}),
-        {data: selector(exact ? 'InputLimit' : 'OutputLimit')});
+      await assert.rejects(swap({[args.length - 1]: timestamp - 1}), {data: selector('InvalidPlan')});
+      const atDeadline = await swap({[args.length - 1]: timestamp});
+      await assert.rejects(swap({[single ? 2 : 3]: recipient}), {data: selector('InvalidPlan')});
+      await rejectSwap({[args.length - 2]: exact ? dx - 1n : dy + 1n}, exact ? 'InputLimit' : 'OutputLimit');
       await assert.rejects(view(target, abi.encodeFunctionData('uniswapV3SwapCallback', [1, -1, '0x'])),
         {data: selector('InvalidPlan')});
       reset();
@@ -124,8 +163,7 @@ async function run(job, compiled, exportImage) {
       archivedWrites.clear();
       const result = await view(target, bound.transaction.data);
       assert.equal(atDeadline, result, 'inclusive last execution second');
-      assert.deepEqual(abi.decodeFunctionResult('execute', result).map(String), [String(dx), String(dy)]);
-      const records = (asset, key) => writes.filter(([a, k]) => a === asset && k === key).map(w => w[2]);
+      assert.deepEqual(abi.decodeFunctionResult(method, result).map(String), [String(dx), String(dy)]);
       let spent = 0n, received = 0n;
       const payments = [], receipts = [];
       for (const {pool, sold, bought} of legs) {
@@ -136,13 +174,14 @@ async function run(job, compiled, exportImage) {
         assert.deepEqual(records(sell, slot(pool, 0)), [reserve + BigInt(sold)]);
         assert.deepEqual(records(buy, slot(pool, 0)), [reserve - BigInt(bought)]);
       }
-      assert.deepEqual(records(sell, allowance), payments.map(n => dx - n));
+      assert.deepEqual(records(sell, allowance), payments.map(n => approved - n));
       assert.deepEqual(records(sell, slot(origin, 0)), payments.map(n => BigInt(budget) - n));
       assert.deepEqual(records(buy, slot(recipient, 0)), receipts);
-      assert.equal(writes.length, 10);
+      assert.equal(writes.length, 5 * legs.length);
       rows.push({binding_hash: bound.binding_hash, spent: String(dx), received: String(dy),
-        unspent: String(BigInt(budget) - dx), allowance_before: String(dx), allowance_after: '0',
+        unspent: String(BigInt(budget) - dx), allowance_before: String(approved), allowance_after: String(approved - dx),
         legs, call_data: data, call_result: result, inclusive_deadline_checked: timestamp, ...trace(),
+        ...(single ? {simulated_reverts: simulated} : {}),
         ...(exportImage ? {storage_writes: [...archivedWrites]} : {}),
         rejected: ['allowance', 'expired', 'caller', exact ? 'max_input' : 'min_output', 'inactive_callback']});
     }
@@ -155,10 +194,13 @@ async function run(job, compiled, exportImage) {
 }
 
 async function main() {
-  const compiled = compile();
-  const result = process.argv[2] === '--compile' ? compiled.config
-    : process.argv[2] === '--compile-with-runtime' ? {config: compiled.config, runtime: compiled.runtime}
-    : await run(JSON.parse(fs.readFileSync(0, 'utf8')), compiled, process.argv[2] === '--revm-input');
+  const mode = process.argv[2];
+  const job = ['--compile', '--compile-with-runtime', '--compile-slipstream-with-runtime'].includes(mode)
+    ? null : JSON.parse(fs.readFileSync(0, 'utf8'));
+  const compiled = mode === '--compile-slipstream-with-runtime' || job?.slipstreamOnly === true
+    ? compile('BaseSlipstream') : compile();
+  const result = job ? await run(job, compiled, mode === '--revm-input')
+    : mode === '--compile' ? compiled.config : {config: compiled.config, runtime: compiled.runtime};
   process.stdout.write(JSON.stringify(result) + '\n');
 }
 
