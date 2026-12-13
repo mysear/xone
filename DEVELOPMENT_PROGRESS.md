@@ -2615,6 +2615,13 @@ DirectV2Swap 按卖出代币地址和运行码摘要配置最大授权规则。�
 - [最大授权回放](integration/artifacts/local/execution-round98.8gfF29/f98preserve/direct-v2.json)、[有限授权钱包](integration/artifacts/local/execution-round98.8gfF29/f98wallet/direct-v2.json)和[原预算模式](integration/artifacts/local/execution-round98.8gfF29/f98signed/direct-v2.json)三链共 36 次成交、72 次签名回滚。6 次最大授权保持不变，其余 30 次正确扣减。48 次资金短缺阻断，216 次授权策略变异、3,117 次成交证据变异全部拒绝。Rust 56 项通过、18 项忽略。
 - 仅验证隔离链两种测试账本。代理实现与升级状态、真实代币行为及公网结算待验。
 
+### 真实兑换第九十九轮（2026-12-14）
+
+新增[管理员交易准备接口](dex-router/crates/quote-api/src/direct_v2_preparation.rs) `POST /v1/quotes/{id}/prepare-direct-v2` 和[三链配置](dex-router/crates/execution-preparation/README.md#prepare-a-directv2swap-transaction)。默认关闭。按缓存报价和当前视图绑定付款人、收款人、执行器、池状态和期限，查询节点前后复核报价。ExactOut 仅对实际支出检查授权，单列预算及未用金额。仅向有权限的管理员展示符合配置的池，不覆盖原有 Router02 或 Pancake V3 准备记录。
+
+- Router 构建通过。[接口与授权测试](integration/artifacts/local/execution-round99.6aJjHK/h99unit.log) 7 项通过、1 项忽略，配置 20 项、既有 EVM 准备接口集成 6 项通过。覆盖两种报价的调用数据、授权刚好及少一、过期、鉴权和池级能力展示。
+- 本轮 HTTP 测试使用 BSC 本机模拟 RPC，归档核对工厂与池运行码，节点返回模拟调用结果。Base 和 Optimism 的 HTTP 费用路径、实际执行及公网结算仍待验收。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

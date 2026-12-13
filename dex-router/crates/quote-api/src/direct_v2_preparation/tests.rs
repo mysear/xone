@@ -1,0 +1,402 @@
+//! Real HTTP handler against a controlled BSC node. The RPC verifies the
+//! submitted calldata; it does not claim execution or broadcast.
+use crate::Api;
+use axum::{
+    body::{to_bytes, Body},
+    extract::State,
+    http::{Request, StatusCode},
+    routing::post,
+    Json, Router,
+};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    process::Command,
+    sync::{Arc, Mutex},
+};
+use tower::ServiceExt;
+use xone_domain::{hash, scope_hash, v2_swap::*, Pool, Snapshot};
+use xone_execution_plan::pancake_v3::GENESIS;
+
+const PAIR: &str = "0x16b9a82891338f9ba80e2d6970fdda79d1eb0dae";
+const A: &str = "0x55d398326f99059ff775485246999027b3197955";
+const B: &str = "0xbb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c";
+const CALLER: &str = "0x0000000000000000000000000000000000000033";
+const RECIPIENT: &str = "0x0000000000000000000000000000000000000034";
+const EXECUTOR: &str = "0x0000000000000000000000000000000000000035";
+const TENANT: &str = "controlled-direct-v2-quote-only";
+
+fn snapshot() -> Snapshot {
+    let mut s: Snapshot =
+        serde_json::from_str(include_str!("../../../../test/fixtures/evm/baseline.json")).unwrap();
+    let block = &mut s.reference.block;
+    block.chain_key = "evm:56".into();
+    let p: Pool=serde_json::from_value(json!({
+        "chain_key":block.chain_key,"protocol":"pancake-v2","adapter_version":"pancake-v2/core-1",
+        "pool_id":PAIR,"token0":A,"token1":B,"token_behavior":"standard",
+        "fee_numerator":25,"fee_denominator":10000,"reserve0":"1000000","reserve1":"2000000",
+        "v2":{"factory":PANCAKE_FACTORY,"code_sha256":PANCAKE_PAIR_CODE_SHA256,
+        "swap":{"raw_balance0":"1000000","raw_balance1":"2000000","block_timestamp_last":block.timestamp_ms/1000-2,
+        "price0_cumulative_last":"0","price1_cumulative_last":"0","unlocked":true,
+        "factory_code_sha256":PANCAKE_FACTORY_CODE_SHA256,"bank_block_number":block.number_or_slot,
+        "bank_block_hash":block.hash,"bank_unix_timestamp":block.timestamp_ms/1000}}
+    })).unwrap();
+    s.reference.adapter_set_hash = hash(&[&p.adapter_version]).unwrap();
+    s.pools = vec![p];
+    s.reference.scope_hash = scope_hash(&s.pools).unwrap();
+    s
+}
+
+fn digest(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+// Reuse the checked-in deployment evidence. The factory embeds the pair
+// creation code, including the complete runtime. Pin both before serving.
+fn runtimes() -> (String, String) {
+    let artifact=Command::new("tar").args(["-xOf",
+        "../../../integration/test/source/deployment-catalog/evidence/bsc-pancake-v2-exact-source-136183024.tar.gz",
+        "integration/test/source/deployment-catalog/metadata-exact/bsc-pancake-v2/compiled-artifact.json"
+    ]).output().unwrap();
+    assert!(artifact.status.success());
+    let compiled: Value = serde_json::from_slice(&artifact.stdout).unwrap();
+    let bytes = hex::decode(
+        compiled["evm"]["deployedBytecode"]["object"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(digest(&bytes), PANCAKE_FACTORY_CODE_SHA256);
+    let pair = &bytes[3969..18950];
+    assert_eq!(digest(pair), PANCAKE_PAIR_CODE_SHA256);
+    (
+        format!("0x{}", hex::encode(&bytes)),
+        format!("0x{}", hex::encode(pair)),
+    )
+}
+
+struct Node {
+    factory: String,
+    pair: String,
+    header: Value,
+    allowance: u64,
+    swaps: Vec<Value>,
+}
+
+fn address_word(a: &str) -> String {
+    format!("{:0>64}", &a[2..])
+}
+
+impl Node {
+    fn call(&mut self, call: &Value) -> Value {
+        let to = call["to"].as_str().unwrap();
+        let data = call["data"].as_str().unwrap();
+        if to == EXECUTOR {
+            assert_eq!(call["from"], CALLER);
+            assert!(data.starts_with("0x8fa8cf48"));
+            self.swaps.push(call.clone());
+            return json!("0x");
+        }
+        let word = match (to, data) {
+            (PAIR, "0xc45a0155") => address_word(PANCAKE_FACTORY),
+            (PAIR, "0x0dfe1681") => address_word(A),
+            (PAIR, "0xd21220a7") => address_word(B),
+            (PAIR, "0x5909c0d5" | "0x5a3d5493") => "0".repeat(64),
+            (PAIR, "0x0902f1ac") => {
+                let ts = u64::from_str_radix(&self.header["timestamp"].as_str().unwrap()[2..], 16)
+                    .unwrap();
+                format!("{:064x}{:064x}{:064x}", 1_000_000, 2_000_000, ts - 2)
+            }
+            (A | B, _) if data == format!("0x70a08231{}", address_word(PAIR)) => {
+                format!("{:064x}", if to == A { 1_000_000 } else { 2_000_000 })
+            }
+            (A, _) if data == format!("0x70a08231{}", address_word(CALLER)) => {
+                format!("{:064x}", 50_000)
+            }
+            (A, _)
+                if data
+                    == format!(
+                        "0xdd62ed3e{}{}",
+                        address_word(CALLER),
+                        address_word(EXECUTOR)
+                    ) =>
+            {
+                format!("{:064x}", self.allowance)
+            }
+            _ => panic!("unexpected contract read {to} {data}"),
+        };
+        json!(format!("0x{word}"))
+    }
+}
+
+async fn rpc(State(node): State<Arc<Mutex<Node>>>, Json(req): Json<Value>) -> Json<Value> {
+    let mut node = node.lock().unwrap();
+    let params = &req["params"];
+    let anchor = params.as_array().unwrap().last().unwrap_or(&Value::Null);
+    if anchor.is_object() {
+        assert_eq!(anchor["requireCanonical"], true);
+        if anchor["blockHash"] != node.header["hash"] {
+            return Json(
+                json!({"id":req["id"],"jsonrpc":"2.0","error":{"code":-32000,"message":"unknown block"}}),
+            );
+        }
+    }
+    let result = match req["method"].as_str().unwrap() {
+        "eth_chainId" => json!("0x38"),
+        "eth_getBlockByNumber" if params[0] == "0x0" => json!({"hash":GENESIS,"number":"0x0"}),
+        "eth_getBlockByNumber" => {
+            assert_eq!(params[0], node.header["number"]);
+            node.header.clone()
+        }
+        "eth_getCode" => match params[0].as_str().unwrap() {
+            PANCAKE_FACTORY => json!(node.factory),
+            PAIR => json!(node.pair),
+            A | B => json!("0x6001"),
+            EXECUTOR => json!("0x6002"),
+            CALLER => json!("0x"),
+            _ => panic!("unknown code address"),
+        },
+        "eth_getStorageAt" => json!(format!("0x{:064x}", 1)),
+        "eth_getTransactionCount" => json!("0x1"),
+        "eth_getBalance" => json!("0xde0b6b3a7640000"),
+        "eth_call" => node.call(&params[0]),
+        m => panic!("unexpected method {m}"),
+    };
+    Json(json!({"id":req["id"],"jsonrpc":"2.0","result":result}))
+}
+
+fn api(s: Snapshot, url: String, configured: bool) -> Api {
+    let mut config = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
+    config.token = "controlled-direct-v2-test".into();
+    config.config.api.auth_token.clone_from(&config.token);
+    config.config.api.tenants.insert(
+        "observer".into(),
+        xone_config::TenantPolicy {
+            auth_token: TENANT.into(),
+            allowed_chains: vec!["evm:56".into()],
+            allowed_sources: vec![s.source.clone()],
+            allowed_liquidity_sources: vec!["local-amm".into()],
+            allowed_modes: vec!["EXACT_IN".into(), "EXACT_OUT".into()],
+            allowed_verifications: vec!["FAST".into()],
+            quote_requests_per_minute: 60,
+            simulation_requests_per_minute: 30,
+        },
+    );
+    config.config.routing.max_state_age_ms = 315360000000;
+    config.config.routing.quote_ttl_ms = 30000;
+    config.config.chains[0].key = "evm:56".into();
+    config.config.chains[0].genesis_hash = GENESIS.into();
+    config.config.chains[0].rpc_urls = vec![url];
+    if configured {
+        config.config.api.direct_v2_preparation.insert(
+            "evm:56".into(),
+            xone_config::DirectV2PreparationConfig {
+                executor: EXECUTOR.into(),
+                executor_code_sha256: digest(&[0x60, 2]),
+                token_code_sha256: [
+                    (A.into(), digest(&[0x60, 1])),
+                    (B.into(), digest(&[0x60, 1])),
+                ]
+                .into(),
+                max_allowance_code_sha256: [(A.into(), digest(&[0x60, 1]))].into(),
+                pool_code_sha256: [(PAIR.into(), PANCAKE_PAIR_CODE_SHA256.into())].into(),
+                factory_code_sha256: PANCAKE_FACTORY_CODE_SHA256.into(),
+                op_oracle_code_sha256: None,
+            },
+        );
+    }
+    let api = Api::new(config).unwrap();
+    api.replica.install_baseline(s).unwrap();
+    api
+}
+
+async fn quote(api: &Api, exact_out: bool) -> Value {
+    let mut request = json!({"chainKey":"evm:56","caller":CALLER,"recipient":RECIPIENT,"sellToken":A,
+        "buyToken":B,"slippageBps":50,"verification":"FAST","constraints":{"maxHops":1}});
+    if exact_out {
+        request["kind"] = "EXACT_OUT".into();
+        request["buyAmount"] = "10000".into();
+        request["maxSellAmount"] = "50000".into();
+        api.quote_exact_out(serde_json::from_value(request).unwrap())
+            .await
+            .unwrap()
+    } else {
+        request["kind"] = "EXACT_IN".into();
+        request["sellAmount"] = "10000".into();
+        api.quote(serde_json::from_value(request).unwrap())
+            .await
+            .unwrap()
+    }
+}
+
+async fn prepare(api: &Api, id: &str, authorized: bool, fees: &Value) -> (StatusCode, Value) {
+    let mut request = Request::post(format!("/v1/quotes/{id}/prepare-direct-v2"))
+        .header("content-type", "application/json");
+    if authorized {
+        request = request.header("authorization", format!("Bearer {}", api.config.token));
+    }
+    let response = api
+        .handler()
+        .oneshot(request.body(Body::from(fees.to_string())).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = to_bytes(response.into_body(), 2 << 20).await.unwrap();
+    (status, serde_json::from_slice(&body).unwrap())
+}
+
+fn fees() -> Value {
+    json!({"gas_limit":"500000","max_fee_per_gas":"3000000000","max_priority_fee_per_gas":"1000000000","max_network_fee":"1500000000000000"})
+}
+
+async fn options(api: &Api, token: &str, visible: bool) {
+    let req = Request::get("/v1/quote-options")
+        .header("authorization", format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+    let res = api.handler().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let data: Value =
+        serde_json::from_slice(&to_bytes(res.into_body(), 2 << 20).await.unwrap()).unwrap();
+    let pool = &data["chains"][0]["pools"][0];
+    // Confirm the pool is visible, even when preparation is withheld.
+    assert_eq!(pool["poolId"], PAIR);
+    assert_eq!(pool["available"], true);
+    let execution = &pool["execution"];
+    if visible {
+        assert_eq!(execution["directV2Preparation"], true);
+        assert_eq!(
+            execution["directV2PreparationEndpoint"],
+            "/v1/quotes/{id}/prepare-direct-v2"
+        );
+    } else {
+        assert!(execution.get("directV2Preparation").is_none());
+        assert!(execution.get("directV2PreparationEndpoint").is_none());
+    }
+}
+
+#[tokio::test]
+async fn catalog_requires_matching_pool_and_admin() {
+    let url = "http://127.0.0.1:1";
+    let unconfigured = api(snapshot(), url.into(), false);
+    options(&unconfigured, &unconfigured.config.token, false).await;
+    let mut configured = api(snapshot(), url.into(), true);
+    options(&configured, &configured.config.token, true).await;
+    options(&configured, TENANT, false).await;
+    // Another pool with the same runtime must not admit this address.
+    let settings = Arc::make_mut(&mut configured.config)
+        .config
+        .api
+        .direct_v2_preparation
+        .get_mut("evm:56")
+        .unwrap();
+    settings.pool_code_sha256 =
+        [(format!("0x{:040x}", 70), PANCAKE_PAIR_CODE_SHA256.into())].into();
+    options(&configured, &configured.config.token, false).await;
+}
+
+#[tokio::test]
+async fn rejects_unconfigured_unauthorized_invalid_and_expired_requests() {
+    let api = api(snapshot(), "http://127.0.0.1:1".into(), false);
+    let q = quote(&api, false).await;
+    let id = q["quoteId"].as_str().unwrap();
+    assert!(!prepare(&api, id, false, &fees()).await.0.is_success());
+    assert_eq!(
+        prepare(&api, id, true, &json!({})).await.1["error"],
+        "EVM_PREPARATION_REQUEST_INVALID"
+    );
+    assert_eq!(
+        prepare(&api, id, true, &fees()).await.1["error"],
+        "EVM_PREPARATION_NOT_CONFIGURED"
+    );
+    api.cache.lock().unwrap().get_mut(id).unwrap().expires = 0;
+    assert_eq!(
+        prepare(&api, id, true, &fees()).await.1["error"],
+        "QUOTE_EXPIRED"
+    );
+}
+
+#[tokio::test]
+async fn prepares_exact_spend_and_blocks_insufficient_approval() {
+    let s = snapshot();
+    let b = &s.reference.block;
+    let (factory, pair) = runtimes();
+    let node = Arc::new(Mutex::new(Node {
+        factory,
+        pair,
+        allowance: 0,
+        swaps: vec![],
+        header: json!({
+            "hash":b.hash,"parentHash":b.parent_hash,"number":format!("0x{:x}",b.number_or_slot),
+            "timestamp":format!("0x{:x}",b.timestamp_ms/1000),"stateRoot":format!("0x{:064x}",7),"baseFeePerGas":"0x1"
+        }),
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = api(
+        s,
+        format!("http://{}", listener.local_addr().unwrap()),
+        true,
+    );
+    let app = Router::new().route("/", post(rpc)).with_state(node.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    for exact_out in [false, true] {
+        let q = quote(&api, exact_out).await;
+        let id = q["quoteId"].as_str().unwrap();
+        let spend = q["consumedIn"].as_str().unwrap().parse::<u64>().unwrap();
+        let receive = q["grossBuyAmount"]
+            .as_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap();
+        node.lock().unwrap().allowance = spend;
+        let (status, mut ready) = prepare(&api, id, true, &fees()).await;
+        assert_eq!(status, StatusCode::OK, "{:?}", ready["error"]);
+        assert_eq!(ready["ready"], true);
+        assert_eq!(ready["requiredInput"], q["consumedIn"]);
+        assert_eq!(ready["callerApproval"]["requiredInput"], q["consumedIn"]);
+        assert_eq!(ready["allowancePolicy"]["mode"], "PRESERVE_MAX");
+        assert_eq!(ready["planHash"], q["planHash"]);
+        if exact_out {
+            assert!(spend < 50_000);
+            assert_eq!(ready["inputBudget"], "50000");
+            assert_eq!(ready["unusedInputBudget"], (50_000 - spend).to_string());
+        }
+        for flag in [
+            "signed",
+            "submitted",
+            "independentExecutionVerified",
+            "productionReady",
+        ] {
+            assert_eq!(ready[flag], false);
+        }
+        let digest = ready
+            .as_object_mut()
+            .unwrap()
+            .remove("preparationHash")
+            .unwrap();
+        assert_eq!(digest, hash(&ready).unwrap());
+        assert!(ready["unsignedTransaction"].is_string());
+        let deadline = (ready["deadlineMs"].as_u64().unwrap() - 1) / 1000;
+        let data = format!(
+            "0x8fa8cf48{}{}{}{}{spend:064x}{receive:064x}{deadline:064x}",
+            address_word(PAIR),
+            address_word(A),
+            address_word(B),
+            address_word(RECIPIENT)
+        );
+        assert_eq!(ready["transaction"]["data"], data);
+        {
+            let mut n = node.lock().unwrap();
+            assert_eq!(n.swaps.len(), 1);
+            assert_eq!(n.swaps.pop().unwrap()["data"], data);
+            n.allowance = spend - 1;
+        }
+        let (status, blocked) = prepare(&api, id, true, &fees()).await;
+        assert_eq!(status, StatusCode::OK, "{:?}", blocked["error"]);
+        assert_eq!(blocked["ready"], false);
+        assert_eq!(blocked["blockers"], json!(["EVM_APPROVAL_REQUIRED"]));
+        assert!(blocked["transaction"].is_null() && blocked["unsignedTransaction"].is_null());
+        assert!(node.lock().unwrap().swaps.is_empty());
+    }
+    server.abort();
+}

@@ -15,6 +15,99 @@ fn declaration() -> EvmPreparationConfig {
         "timeout_ms":5000,"max_calls":128,"max_response_bytes":2097152})).unwrap()
 }
 
+fn direct_v2() -> xone_config::DirectV2PreparationConfig {
+    serde_json::from_value(json!({
+        "executor":declaration().router,
+        "executor_code_sha256":"11".repeat(32),
+        "factory_code_sha256":xone_domain::v2_swap::PANCAKE_FACTORY_CODE_SHA256,
+        "token_code_sha256":declaration().token_code_sha256,
+        "pool_code_sha256":{"0x0000000000000000000000000000000000000300":
+            xone_domain::v2_swap::PANCAKE_PAIR_CODE_SHA256}
+    }))
+    .unwrap()
+}
+
+#[test]
+fn direct_v2_requires_one_pinned_chain_and_the_matching_oracle_policy() {
+    let mut c = config();
+    assert!(serde_json::to_value(&c.api)
+        .unwrap()
+        .get("direct_v2_preparation")
+        .is_none());
+    c.chains[0].key = "evm:56".into();
+    c.chains[0].genesis_hash = format!("0x{}", "ab".repeat(32));
+    c.chains[0].rpc_urls = vec!["http://127.0.0.1:19999".into()];
+    c.api
+        .direct_v2_preparation
+        .insert("evm:56".into(), direct_v2());
+    c.validate("dex-router").unwrap();
+    for urls in [
+        vec![],
+        vec!["https://a.example", "https://b.example"],
+        vec!["http://a.example"],
+        vec!["https://user@a.example"],
+        vec!["https://a.example/#fragment"],
+    ] {
+        let mut changed = c.clone();
+        changed.chains[0].rpc_urls = urls.into_iter().map(String::from).collect();
+        assert_eq!(
+            changed.validate("dex-router").unwrap_err().0,
+            "DIRECT_V2_PREPARATION_CONFIG"
+        );
+    }
+    c.chains[0].genesis_hash = format!("0x{}", "00".repeat(32));
+    assert_eq!(
+        c.validate("dex-router").unwrap_err().0,
+        "DIRECT_V2_PREPARATION_CONFIG"
+    );
+    let mut p = direct_v2();
+    assert!(p.validate("evm:8453").is_err());
+    p.op_oracle_code_sha256 = Some("ab".repeat(32));
+    p.validate("evm:8453").unwrap();
+    p.validate("evm:10").unwrap();
+    assert!(p.validate("evm:56").is_err());
+    assert!(p.validate("evm:1").is_err());
+    p.op_oracle_code_sha256 = Some("00".repeat(32));
+    assert!(p.validate("evm:10").is_err());
+}
+
+#[test]
+fn direct_v2_checks_runtime_pins_aliases_and_allowance_subset() {
+    let mut p = direct_v2();
+    assert!(p.max_allowance_code_sha256.is_empty());
+    p.max_allowance_code_sha256 = p.token_code_sha256.clone();
+    p.validate("evm:56").unwrap();
+    let source = serde_json::to_value(p).unwrap();
+    for (field, value) in [
+        ("executor", json!(xone_domain::v2_swap::PANCAKE_FACTORY)),
+        (
+            "executor",
+            json!("0x0000000000000000000000000000000000000010"),
+        ),
+        ("executor_code_sha256", json!("00".repeat(32))),
+        ("factory_code_sha256", json!("aa".repeat(32))),
+        ("pool_code_sha256", json!({})),
+        (
+            "pool_code_sha256",
+            json!({"0x0000000000000000000000000000000000000010":
+            xone_domain::v2_swap::PANCAKE_PAIR_CODE_SHA256}),
+        ),
+        (
+            "max_allowance_code_sha256",
+            json!({"0x0000000000000000000000000000000000000010":"ff".repeat(32)}),
+        ),
+        (
+            "max_allowance_code_sha256",
+            json!({"0x0000000000000000000000000000000000000099":"ff".repeat(32)}),
+        ),
+    ] {
+        let mut changed = source.clone();
+        changed[field] = value;
+        let p: xone_config::DirectV2PreparationConfig = serde_json::from_value(changed).unwrap();
+        assert!(p.validate("evm:56").is_err(), "{field}");
+    }
+}
+
 #[test]
 fn pancake_witness_requires_pinned_preparation_and_distinct_operator() {
     let mut c = config();

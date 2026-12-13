@@ -59,6 +59,47 @@ The runtime capability `execution.evmPreparation` is separate from the qualified
 Solana preparation and wallet interfaces. Unsupported pools or missing configured
 code identities fail closed; funding/approval blockers return no unsigned wire.
 
+### Prepare a DirectV2Swap transaction
+
+An administrator can send `POST /v1/quotes/{id}/prepare-direct-v2` for a
+current single-pool quote on BSC Pancake V2, Base Aerodrome V2 volatile or
+Optimism Velodrome V2 volatile. The request accepts the same four decimal
+strings as `prepare-evm`. The server takes the payer, recipient, pool,
+amounts and deadline from the cached quote. Clients cannot supply a clock,
+RPC endpoint, executor or calldata.
+
+The feature is disabled by default. Under `api.direct_v2_preparation`,
+configure an entry keyed by `evm:56`, `evm:8453` or `evm:10`. Each chain
+needs a genesis hash and a single HTTPS RPC URL. Loopback testing also
+accepts HTTP on `127.0.0.1`. Configure the following fields from reviewed
+deployments.
+
+| Field | Meaning |
+| --- | --- |
+| `executor`, `executor_code_sha256` | DirectV2Swap address and runtime digest |
+| `factory_code_sha256` | Pool factory runtime digest |
+| `pool_code_sha256`, `token_code_sha256` | Address-to-runtime-digest maps for admitted pools and tokens |
+| `max_allowance_code_sha256` | Optional subset of token pins that preserve maximum allowance |
+| `op_oracle_code_sha256` | Required on Base and Optimism, omitted on BSC |
+
+For an eligible pool, the administrator's `/v1/quote-options` entry
+advertises `execution.directV2Preparation` and
+`execution.directV2PreparationEndpoint`. Check `ready` and `blockers`
+before using `unsignedTransaction`. Verify `requiredInput`,
+`callerApproval`, `allowancePolicy` and `recipient` against the intended
+swap. The outer `preparationHash` commits to the API response without
+that field. Retain `component.preparation_hash` independently for the
+DirectV2 signed transaction verifier, together with `component`,
+`fundingObservation` and `feeContext`. This call leaves the Router02
+and Pancake V3 worker preparation cache unchanged.
+
+The caller must approve the executor for the actual input. For ExactOut,
+the unspent portion of the input budget stays with the payer. A funding
+blocker yields no unsigned transaction. A ready response describes a
+fixed-block RPC observation. It does not establish independent simulation,
+production approval or final settlement. The endpoint never signs or
+broadcasts a transaction.
+
 ### Simulate a prepared Router02 swap
 
 For a ready Router02 transaction with a matching local EVM bank, send an

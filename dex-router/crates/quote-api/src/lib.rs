@@ -7,6 +7,7 @@ mod chain_capabilities;
 pub mod checkpoint_replay;
 mod cost_fallback;
 mod curve_ng_execution;
+mod direct_v2_preparation;
 mod estimate;
 mod evm_approval;
 mod evm_preparation;
@@ -696,6 +697,10 @@ impl Api {
             .route(
                 "/v1/quotes/{id}/prepare-evm",
                 post(evm_preparation::prepare),
+            )
+            .route(
+                direct_v2_preparation::ENDPOINT,
+                post(direct_v2_preparation::prepare),
             )
             .route(
                 "/v1/quotes/{id}/preparations/{preparation}/simulate-independent",
@@ -3720,6 +3725,13 @@ async fn quote_options(
                     "transactionBuildEndpoint":(v4_template || curve_ng_template || trident_template).then_some("/v1/quotes/{id}/build"),
                     "execution": {"evmIndependentLocalSimulation":evm_local || trident_local,"evmPreparation":evm_preparation,"evmPreparationEndpoint":if evm_preparation{Some("/v1/quotes/{id}/prepare-evm")}else{None},"quote": available, "preparation": available && capability.execution_preparation && !configured.rpc_urls.is_empty(), "unsignedPlan": available && capability.unsigned_transaction && !configured.rpc_urls.is_empty(), "rpcSimulation": available && capability.rpc_simulation && !configured.rpc_urls.is_empty(), "createDestinationAta":available && capability.account_creation && !configured.rpc_urls.is_empty(), "wrapSourceSol": available && capability.native_funding && !configured.rpc_urls.is_empty() && (pool.token0 == xone_domain::pump_amm::WSOL || pool.token1 == xone_domain::pump_amm::WSOL), "unwrapDestinationSol": available && capability.native_funding && !configured.rpc_urls.is_empty() && (pool.token0 == xone_domain::pump_amm::WSOL || pool.token1 == xone_domain::pump_amm::WSOL), "walletSubmission":wallet_submission,"receiptTracking":api.receipts.is_some(),"independentLocalSimulation":local_sbf,"simulation": false},
                 });
+                if admission.is_admin() && available && configured.rpc_urls.len() == 1
+                    && configured.key == pool.chain_key && direct_v2_preparation::available(&api, pool)
+                {
+                    entry["execution"]["directV2Preparation"] = true.into();
+                    entry["execution"]["directV2PreparationEndpoint"] =
+                        direct_v2_preparation::ENDPOINT.into();
+                }
                 if evm_preparation {
                     entry["execution"]["evmRouter"] =
                         evm_preparation::describe_router(&api, pool).map_err(failure)?;

@@ -2,8 +2,8 @@ mod checkpoint_store;
 pub use checkpoint_store::{CheckpointBudget, CheckpointRetention, CheckpointStore};
 mod evm_preparation;
 pub use evm_preparation::{
-    BaseV3SplitExecutor, EvmPreparationConfig, InfinityExecutionConfig, LfjSingleExecutor,
-    PancakeV3PreparationConfig, V4ExecutionConfig,
+    BaseV3SplitExecutor, DirectV2PreparationConfig, EvmPreparationConfig, InfinityExecutionConfig,
+    LfjSingleExecutor, PancakeV3PreparationConfig, V4ExecutionConfig,
 };
 mod lfj;
 mod kafka;
@@ -135,6 +135,8 @@ pub struct Api {
     pub checkpoint_peer: Option<CheckpointPeerListener>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub evm_preparation: BTreeMap<String, EvmPreparationConfig>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub direct_v2_preparation: BTreeMap<String, DirectV2PreparationConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pancake_v3_preparation: Option<PancakeV3PreparationConfig>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -1751,6 +1753,16 @@ impl Config {
                 || digest.bytes().all(|b| b == b'0')
             {
                 return Err(err("EVM_PREPARATION_CONFIG"));
+            }
+        }
+        for (key, preparation) in &self.api.direct_v2_preparation {
+            preparation.validate(key)?;
+            if expected != "dex-router"
+                || !self.chains.iter().any(|chain| {
+                    &chain.key == key && evm_preparation::valid_direct_v2_chain(chain)
+                })
+            {
+                return Err(err("DIRECT_V2_PREPARATION_CONFIG"));
             }
         }
         if let Some(preparation) = &self.api.pancake_v3_preparation {
