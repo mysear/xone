@@ -613,6 +613,8 @@ async fn archived_base_bidirectional_limited_grid() {
 async fn check_base_grid(max_evaluations: Option<usize>, output: &str) {
     const PARTS: usize = 20;
     let (api, pools, block) = base_archive(PARTS, max_evaluations);
+    let executor = std::env::var_os("XONE_BASE_SPLIT_EXECUTOR_JSON")
+        .map(|v| serde_json::from_str(v.to_str().unwrap()).unwrap());
     let first = &pools[0];
     let mut rows = Vec::new();
     let mut missed = Vec::new();
@@ -748,7 +750,11 @@ async fn check_base_grid(max_evaluations: Option<usize>, output: &str) {
             if better(selected, two_percent) != selected {
                 missed.push((reverse, exact_out, selected, two_percent));
             }
-            rows.push(quote_evidence(&api, req, quote).await);
+            let mut row = quote_evidence(&api, req, quote).await;
+            if let Some(executor) = &executor {
+                row["bound"] = base_binding(&row["plan"], &pools, executor, exact_out);
+            }
+            rows.push(row);
         }
     }
     if let Some(path) = std::env::var_os(output) {
@@ -758,6 +764,75 @@ async fn check_base_grid(max_evaluations: Option<usize>, output: &str) {
         missed.is_empty(),
         "better feasible 98/2 allocations: {missed:?}"
     );
+}
+
+fn base_binding(
+    raw: &Value,
+    pools: &[Pool; 2],
+    executor: &xone_execution_plan::base_v3_split::Executor,
+    exact_out: bool,
+) -> Value {
+    use xone_execution_plan::{
+        base_v3_split::{bind_exact_in, bind_exact_out},
+        exact_out, Plan,
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis()
+        .try_into()
+        .unwrap();
+    let mut alias = executor.clone();
+    alias.target = pools[0].pool_id.clone();
+    let bound = if exact_out {
+        let plan: exact_out::ExactOutPlan = serde_json::from_value(raw.clone()).unwrap();
+        let call = bind_exact_out(&plan, pools, executor, now).unwrap();
+        assert_eq!(call.allowance.amount, plan.max_sell_amount);
+        assert!(bind_exact_out(&plan, pools, &alias, now).is_err());
+        assert!(bind_exact_out(&plan, pools, executor, plan.context.deadline_ms).is_err());
+        let mut wrong = plan.clone();
+        wrong.max_sell_amount.0 += 1u8;
+        assert!(bind_exact_out(&wrong, pools, executor, now).is_err());
+        let mut context = plan.context.clone();
+        context.caller = address(54);
+        let wrong = exact_out::build(
+            &context,
+            &plan.allocation,
+            &plan.snapshot,
+            &plan.economic_policy_hash,
+        )
+        .unwrap();
+        assert!(bind_exact_out(&wrong, pools, executor, now).is_err());
+        call
+    } else {
+        let plan: Plan = serde_json::from_value(raw.clone()).unwrap();
+        let call = bind_exact_in(&plan, pools, executor, now).unwrap();
+        assert_eq!(call.allowance.amount, plan.allocation.sell_amount);
+        assert!(bind_exact_in(&plan, pools, &alias, now).is_err());
+        assert!(bind_exact_in(&plan, pools, executor, plan.context.deadline_ms).is_err());
+        let mut wrong = plan.clone();
+        wrong.allocation.routes.swap(0, 1);
+        assert!(bind_exact_in(&wrong, pools, executor, now).is_err());
+        // Recommit a conserving but incorrectly priced split.
+        let mut allocation = plan.allocation.clone();
+        allocation.routes[0].amount_out.0 += 1u8;
+        allocation.routes[0].path.amount_out.0 += 1u8;
+        allocation.routes[1].amount_out.0 -= 1u8;
+        allocation.routes[1].path.amount_out.0 -= 1u8;
+        let wrong = xone_execution_plan::build(
+            &plan.context,
+            &allocation,
+            &plan.snapshot,
+            &plan.economic_policy_hash,
+        )
+        .unwrap();
+        assert!(bind_exact_in(&wrong, pools, executor, now).is_err());
+        call
+    };
+    assert_eq!(bound.plan_hash, raw["plan_hash"]);
+    assert_eq!(bound.allowance.spender, executor.target);
+    assert_eq!(bound.transaction.data.len(), 2 + 2 * (4 + 32 * 9));
+    json!(bound)
 }
 
 async fn verify_base_split(

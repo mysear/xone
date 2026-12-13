@@ -194,6 +194,30 @@ done
 
 每组核对 WETH 与 USDC 两个方向的 ExactIn、ExactOut。按计划逐腿执行原池合约，再将整笔请求分别交给两个池，比较收付原子量。低预算组还核对截断原因。反向 Uniswap V3 回放缺少费用累计槽 `0x2`，VM 根据 getter 定位后将其置零，在 `zero_initialized_fee_growth` 中记录。代币账本与回调为受控测试合约，金额未扣网络费，不证明历史费用累计状态、生产执行或全局最优。
 
+### Base 双池整单执行回放
+
+沿用上节环境变量 `XONE_BASE_PRESTATE`、`XONE_GRID_REPORTS` 和 `RUST_MIN_STACK`。从仓库根目录运行。此步骤编译专用执行合约，并在同一虚拟机中恢复 Base 高度 63,180,533 的两个池，使用 Rust 绑定的原始交易数据执行两腿。
+
+```sh
+(
+  set -e
+  tools="$PWD/integration/tools/acceptance"
+  out=$(mktemp -d "$PWD/integration/artifacts/local/base-execution.XXXXXXXX")
+  export XONE_BASE_GRID_OUTPUT="$out/base-grid.json"
+  export XONE_BASE_LIMITED_GRID_OUTPUT="$out/limited.json"
+  XONE_BASE_SPLIT_EXECUTOR_JSON=$(node "$tools/base_execution.cjs" --compile)
+  export XONE_BASE_SPLIT_EXECUTOR_JSON
+  (cd dex-router && cargo test --locked -p xone-quote-api --test mixed_pair_v3_exact_out -- \
+    archived_base_bidirectional --ignored --nocapture --test-threads=1)
+  for sample in base-grid limited
+  do
+    python3.11 "$tools/base_execution.py" "$out/$sample.json" "$XONE_GRID_REPORTS" "$out/$sample-exec.json"
+  done
+)
+```
+
+仅覆盖 WETH 与 USDC 的两个固定池以及普通账户直接调用。执行者和 Slipstream 费率对应的交易发起者必须一致。授权对象为该执行合约，ExactIn 按指定卖出量授权，ExactOut 按最高可支付金额授权。合约按计划顺序执行，每次只允许当前池回调扣款，未用输入留在调用者账户。代币余额、授权和执行器地址为本地模型，未部署到主网。
+
 ### Ethereum 同块双跳对照
 
 沿用前文的 `XONE_GRID_REPORTS`、`XONE_GRID_PAIRS` 和 `RUST_MIN_STACK`。仅需两份 Ethereum 报告及生成三池证据所用的归档。使用新的输出目录避免覆盖已有证据。

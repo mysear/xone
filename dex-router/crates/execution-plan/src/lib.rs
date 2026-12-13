@@ -1,3 +1,4 @@
+pub mod base_v3_split;
 pub mod curve_ng;
 pub mod exact_out;
 pub mod ordered_v2;

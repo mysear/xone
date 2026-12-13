@@ -84,30 +84,37 @@ function compile(addressed) {
     callback: '0x' + Callback.evm.deployedBytecode.object, ledger: '0x' + Ledger.evm.deployedBytecode.object };
 }
 
-async function simulate({ pool, tokens, accounts, calls, block, origin, recipient }, harness) {
+// One provider per state root. An executor replay may combine both archives,
+// but overlapping code and storage must agree before any call is accepted.
+async function withArchive({ pools, accounts, block, origin }, models, run) {
   const chainId = Number(block.chain_key.split(':')[1]);
   const raw = ganache.provider({ wallet: { totalAccounts: 0 }, logging: { quiet: true },
     chain: { chainId, networkId: chainId, hardfork: 'shanghai', time: new Date(block.timestamp_ms) },
     miner: { timestampIncrement: 0 } });
   const rpc = (method, ...params) => raw.request({ method, params });
   const view = (to, data) => rpc('eth_call', { to, data, from: origin || undefined, gas: '0xb71b00' }, 'latest');
-  const known = new Set(), hashes = {}, synthetic = new Set([helper, ...tokens]);
+  const known = new Map(), hashes = {}, synthetic = new Set(Object.keys(models));
   const reads = new Set(), executed = new Set();
   try {
     for (const account of accounts) {
       const addr = account.address.toLowerCase();
       if (synthetic.has(addr) || account.code === '0x') continue;
       assert.equal(ethers.utils.keccak256(account.code), account.codeHash);
+      if (hashes[addr]) assert.equal(hashes[addr], codeHash(account.code));
       hashes[addr] = codeHash(account.code);
       await rpc('evm_setAccountCode', addr, account.code);
       for (const [key, value] of account.storage) {
-        known.add(addr + ':' + word(key));
+        const slot = addr + ':' + word(key);
+        if (known.has(slot)) {
+          assert.equal(known.get(slot), word(value));
+          continue;
+        }
+        known.set(slot, word(value));
         if (BigInt(value)) await rpc('evm_setAccountStorageAt', addr, word(key), word(value));
       }
     }
-    assert(hashes[pool], 'V3_POOL_RUNTIME');
-    await rpc('evm_setAccountCode', helper, harness.callback);
-    for (const token of tokens) await rpc('evm_setAccountCode', token, harness.ledger);
+    for (const pool of pools) assert(hashes[pool], 'V3_POOL_RUNTIME');
+    for (const [target, code] of Object.entries(models)) await rpc('evm_setAccountCode', target, code);
     const latest = await rpc('eth_getBlockByNumber', 'latest', false);
     assert.equal(Number(latest.timestamp) * 1000, block.timestamp_ms);
     raw.on('ganache:vm:tx:step', ({ data }) => {
@@ -121,7 +128,7 @@ async function simulate({ pool, tokens, accounts, calls, block, origin, recipien
     // Identify its exact slot using the deployed getters. It affects accounting
     // after the swap step only. Never substitute missing price/tick/LM state.
     const accounting = new Set();
-    for (const name of ['feeGrowthGlobal0X128()', 'feeGrowthGlobal1X128()']) {
+    for (const pool of pools) for (const name of ['feeGrowthGlobal0X128()', 'feeGrowthGlobal1X128()']) {
       reads.clear();
       const result = await view(pool, ethers.utils.id(name).slice(0, 10));
       assert.equal(result.length, 66);
@@ -130,16 +137,8 @@ async function simulate({ pool, tokens, accounts, calls, block, origin, recipien
       assert(slot.startsWith(pool + ':'));
       accounting.add(slot);
     }
-    const rows = [];
-    for (const { index, zero, specified } of calls) {
-      reads.clear();
-      executed.clear();
-      const args = [pool, zero, specified];
-      if (recipient !== undefined) args.push(recipient);
-      const data = harness.abi.encodeFunctionData('execute', args);
-      const result = await view(helper, data);
-      const [spent, received] = harness.abi.decodeFunctionResult('execute', result);
-      assert(executed.has(pool) && reads.size > 0, 'V3_TRACE_EMPTY');
+    function trace() {
+      assert(pools.every(pool => executed.has(pool)) && reads.size > 0, 'V3_TRACE_EMPTY');
       const defaults = [...reads].filter(key => !known.has(key));
       for (const key of defaults) assert(accounting.has(key), 'V3_UNPROVEN_STORAGE:' + key);
       const runtimes = {};
@@ -147,16 +146,35 @@ async function simulate({ pool, tokens, accounts, calls, block, origin, recipien
         assert(hashes[addr], 'V3_UNPROVEN_CODE:' + addr);
         runtimes[addr] = hashes[addr];
       }
-      rows.push({ index, amount_in: spent.toString(), amount_out: received.toString(),
-        proof: { pool, origin, recipient, runtime_sha256: hashes[pool], executed_runtime_sha256: runtimes,
-          compiler_sha256: harness.compiler, callback_sha256: codeHash(harness.callback),
-          synthetic_erc20_sha256: codeHash(harness.ledger), storage_reads: [...reads],
-          zero_initialized_fee_growth: defaults, call_data: data, call_result: result } });
+      return { executed_runtime_sha256: runtimes, storage_reads: [...reads],
+        zero_initialized_fee_growth: defaults };
     }
-    return rows;
+    const reset = () => { reads.clear(); executed.clear(); };
+    return await run({ raw, rpc, view, trace, reset, hashes });
   } finally {
     await raw.disconnect();
   }
+}
+
+async function simulate({ pool, tokens, accounts, calls, block, origin, recipient }, harness) {
+  const models = Object.fromEntries(tokens.map(token => [token, harness.ledger]));
+  models[helper] = harness.callback;
+  return withArchive({ pools: [pool], accounts, block, origin }, models, async ({view, trace, reset, hashes}) => {
+    const rows = [];
+    for (const { index, zero, specified } of calls) {
+      reset();
+      const args = [pool, zero, specified];
+      if (recipient !== undefined) args.push(recipient);
+      const data = harness.abi.encodeFunctionData('execute', args);
+      const result = await view(helper, data);
+      const [spent, received] = harness.abi.decodeFunctionResult('execute', result);
+      rows.push({ index, amount_in: spent.toString(), amount_out: received.toString(),
+        proof: { pool, origin, recipient, runtime_sha256: hashes[pool], ...trace(),
+          compiler_sha256: harness.compiler, callback_sha256: codeHash(harness.callback),
+          synthetic_erc20_sha256: codeHash(harness.ledger), call_data: data, call_result: result } });
+    }
+    return rows;
+  });
 }
 
 async function main() {
@@ -168,7 +186,8 @@ async function main() {
   process.stdout.write(JSON.stringify(rows));
 }
 
-main().catch(error => {
+module.exports = {withArchive, address, codeHash, word};
+if (require.main === module) main().catch(error => {
   console.error(error.message, error.data || '');
   process.exitCode = 1;
 });

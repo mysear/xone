@@ -1,0 +1,81 @@
+#!/usr/bin/env python3
+"""Bind Rust Base split calldata to four addressed quotes and replay both legs atomically."""
+import argparse
+import json
+from pathlib import Path
+import subprocess
+
+from enriched_grid_test import canonical
+from grid_base_split import WETH, bind_grid, jobs_for, route_id
+from grid_parity import read, require
+from grid_v3 import write_new
+
+
+def archive_job(grid, archive):
+    # bind_grid checks all four route settlements and their common snapshot.
+    cases = bind_grid(grid)
+    req, quote = cases[0]
+    jobs, bindings = jobs_for(req, quote, archive, legs_only=True, addressed=True)
+    states, runtimes = {}, {}
+    for binding in bindings.values():
+        report, sha = read(archive / binding['archive_id'] / 'report.json')
+        require(sha == binding['report_sha256'], 'Base report changed')
+        pool, = report['parser_baseline']['body']['pools']
+        if 'v3' in pool:
+            pool['v3']['factory_code_sha256'] = binding['factory_sha256']
+        states[pool['pool_id']] = canonical(pool)
+        runtimes[pool['pool_id']] = binding['runtime_sha256']
+
+    calls = []
+    for row, (request, q) in zip(grid['rows'], cases, strict=True):
+        out = request['kind'] == 'EXACT_OUT'
+        bound = row['bound']
+        dx, dy = q['consumedIn'], q['grossBuyAmount']
+        allowance = dict(token=request['sellToken'], owner=request['caller'],
+                         spender=bound['executor']['target'], amount=dx)
+        require(bound['plan_hash'] == q['planHash'] and bound['pool_state_hashes'] == states
+                and bound['exact_out'] is out and bound['allowance'] == allowance
+                and bound['max_input'] == dx and bound['min_output'] == dy
+                and canonical(['base-v3-split/1', dict(bound, binding_hash='')]) == bound['binding_hash'],
+                'Base transaction binding')
+        legs = [dict(pool=route_id(r), sold=r['amount_in'], bought=r['amount_out']) for r in q['routes']]
+        require(len(legs) == len(states) == 2 and {leg['pool'] for leg in legs} == set(states),
+                'Base ordered pools')
+        calls.append(dict(exact=out, zero=request['sellToken'] == WETH, legs=legs, bound=bound,
+                          budget=request['maxSellAmount'] if out else request['sellAmount'],
+                          deadline=(q['validity']['expiresAtMs'] - 1) // 1000))
+    job = dict(accounts=[a for j in jobs for a in j['accounts']], pools=list(states), calls=calls,
+               tokens=jobs[0]['tokens'], origin=req['caller'], recipient=req['recipient'],
+               block=quote['snapshotRef']['block'])
+    return job, runtimes, list(bindings.values())
+
+
+def verify(grid, archive):
+    job, runtimes, proofs = archive_job(grid, archive)
+    replay = subprocess.run(['node', Path(__file__).with_suffix('.cjs')], input=json.dumps(job),
+                            stdout=subprocess.PIPE, text=True, check=True, timeout=600)
+    result = json.loads(replay.stdout)
+    for row, source in zip(result['rows'], grid['rows'], strict=True):
+        bound, q = source['bound'], source['response']
+        require(row['binding_hash'] == bound['binding_hash'] and row['call_data'] == bound['transaction']['data']
+                and all(row['executed_runtime_sha256'][k] == v for k, v in runtimes.items())
+                and row['spent'] == q['consumedIn'] and row['received'] == q['grossBuyAmount']
+                and row['unspent'] == q.get('unusedInputBudget', '0')
+                and row['allowance_before'] == bound['allowance']['amount'] and row['allowance_after'] == '0',
+                'Base execution mismatch')
+        row.update(quote_id=q['quoteId'], plan_hash=q['planHash'])
+    return dict(result, scope='BASE_ARCHIVED_ATOMIC_SPLIT', block=job['block'], pool_sources=proofs,
+                synthetic_erc20=True, executor_deployed_on_chain=False, production=False,
+                transactions_submitted=False, passed=True)
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ('grid', 'archive', 'output'):
+        parser.add_argument(name, type=Path)
+    args = parser.parse_args()
+    data, digest = read(args.grid)
+    payload = verify(data, args.archive)
+    payload['grid_sha256'] = digest
+    write_new(args.output, (json.dumps(payload, indent=2) + '\n').encode())
+    print('Verified four atomic Base splits, eight callbacks and twenty rejected calls.')

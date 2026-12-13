@@ -1924,6 +1924,14 @@ Base 63,180,533 复查了 35 份压缩归档与 21 份同存储根 JSON。Uniswa
 
 [12 项交接测试](integration/artifacts/local/quote-round208.AFelRL/tests208.log) 与前端两份报价及 76 个变异通过。Solana 分槽、Base 受控代币和回调及缺失累计费用槽等限制沿用上轮。该报告不证明生产执行、真实广播、主网时效或八链同窗 SLO。下一阶段按 §14 核对报价到交易准备的适配范围、资金与授权及独立执行验证，优先检查仍依赖外部回调的路线。
 
+### 真实兑换第一轮（2026-12-13）
+
+[Base 双池执行器](dex-router/evm/BaseV3Split.sol) 支持固定 WETH/USDC 两池的双向 ExactIn 和 ExactOut。[交易准备](dex-router/crates/execution-plan/src/base_v3_split.rs) 校验原计划、池部署、费率来源、调用者和收款人，重算两腿后生成未签名调用、授权需求和池状态摘要。普通账户直接发起，按分配顺序依次由当前池回调扣款。审查发现整秒过期边界，现将排他的毫秒期限换算为最后可用整秒，覆盖整秒、非整秒、零值和到期拒绝。
+
+[本地整单验收](integration/README.md#base-双池整单执行回放) 将两份 Base 高度 63,180,533 原池归档合并到同一 VM。对[常规](integration/artifacts/local/execution-round1.ZeQtqa/final/base-grid-exec.json)及[12 次评估](integration/artifacts/local/execution-round1.ZeQtqa/final/limited-exec.json)两档 8 笔交易，16 次回调的收付与第二阶段逐腿结果一致，未用预算留在调用者账户。40 次合约拒绝检查覆盖授权不足、过期、调用者不匹配、限额越界一个原子及非预期回调。独立复验另拒绝 40 个重新计算摘要的变异。
+
+本轮为合约和交易编码的本地验收。回放使用受控代币及授权，四笔反向调用仍按上轮的 0x2 费用累计槽零值模型处理。尚未配置部署、接入 HTTP 交易准备与仿真进程，未签名或广播。[回归](integration/artifacts/local/execution-round1.ZeQtqa/reg209.log) 245 项通过、22 项默认忽略、0 项失败，独立审查与验收通过。归档时间 1795826482 超出 [Base 分叉支持范围](dex-router/crates/simulation/src/revm_backend/execute.rs)，下一轮先对接 HTTP 未签名交易准备，明确资金、授权与 OP 费用未验证，保持不可提交。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)
