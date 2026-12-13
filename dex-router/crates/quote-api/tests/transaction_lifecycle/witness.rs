@@ -17,6 +17,17 @@ fn check_witness(receipt: &Value, primary: &str, secondary: &str) {
         solana_rpc_fingerprint(secondary)
     );
     assert_eq!(proof["slot"], receipt["slot"]);
+    let block = &proof["block"];
+    assert_eq!(block["parentSlot"], receipt["slot"].as_u64().unwrap() - 2);
+    assert_eq!(block["blockhash"], bs58::encode([9; 32]).into_string());
+    assert_eq!(
+        block["previousBlockhash"],
+        bs58::encode([10; 32]).into_string()
+    );
+    assert_eq!(block["signaturesHash"].as_str().unwrap().len(), 64);
+    assert!(!block
+        .to_string()
+        .contains(receipt["signature"].as_str().unwrap()));
     assert_eq!(receipt["confirmationStatus"], "finalized");
     let hash = proof["observationHash"].as_str().unwrap();
     assert_eq!(hash.len(), 64);
@@ -168,6 +179,34 @@ async fn distinct_witness_required_for_finality_failure_and_legacy_reconciliatio
         *witness.mode.lock().unwrap() = mode.into();
         rejected(&api, &failure_path, mismatch).await;
     }
+    // Changing even the order of two non-target signatures is a disagreement.
+    // A missing block remains retryable for both successful and failed fills.
+    for (mode, code) in [
+        ("block_missing", unavailable),
+        ("block_fork", mismatch),
+        ("block_parent", mismatch),
+        ("block_parent_slot", mismatch),
+        ("block_order", mismatch),
+    ] {
+        *witness.mode.lock().unwrap() = mode.into();
+        rejected(&api, &success_path, code).await;
+        rejected(&api, &failure_path, code).await;
+    }
+    // Matching malformed responses must also fail independently of comparison.
+    for mode in [
+        "block_absent",
+        "block_duplicate",
+        "block_other_duplicate",
+        "block_bad_signature",
+        "block_bad_parent",
+        "block_same_hash",
+        "block_bad_hash",
+    ] {
+        *bank.mode.lock().unwrap() = mode.into();
+        *witness.mode.lock().unwrap() = mode.into();
+        rejected(&api, &success_path, mismatch).await;
+    }
+    *bank.mode.lock().unwrap() = "ready".into();
     assert!(std::fs::read(&journal).unwrap() == initial);
     // Isolate one conflicting failure while the matching fill finalizes.
     *witness.mode.lock().unwrap() = "failure_meta_success".into();
@@ -195,6 +234,14 @@ async fn distinct_witness_required_for_finality_failure_and_legacy_reconciliatio
     assert_eq!(failure["failureFee"]["observedTokenRollbackMatched"], true);
     assert_eq!(failure["failureFee"]["observedNativeRollbackMatched"], true);
     check_witness(&failure, &url, &other);
+    let first = &success["witness"]["block"];
+    let second = &failure["witness"]["block"];
+    assert_eq!(first["signatureCount"], 4);
+    assert_eq!(second["signatureCount"], 4);
+    assert_eq!(first["signaturesHash"], second["signaturesHash"]);
+    let mut positions = [first, second].map(|b| b["signatureIndex"].as_u64().unwrap());
+    positions.sort();
+    assert_eq!(positions, [1, 2]);
     drop(api);
 
     legacy.config.chains[1].rpc_urls.push(other.clone());
@@ -245,7 +292,7 @@ async fn distinct_witness_required_for_finality_failure_and_legacy_reconciliatio
     );
     assert!(witness.calls.lock().unwrap().iter().all(|m| matches!(
         m.as_str(),
-        "getGenesisHash" | "getSignatureStatuses" | "getTransaction"
+        "getGenesisHash" | "getSignatureStatuses" | "getTransaction" | "getBlock"
     )));
     task.abort();
     witness_task.abort();

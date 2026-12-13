@@ -34,7 +34,9 @@ function paired(i) {
   r.settlement.intermediateAccounts=[{address:'1'.repeat(31)+'3',mint:'1'.repeat(31)+'4',
     creditedTokenAmount:'7',rentDepositNative:'2039280'}];
   return {...r,witness:{slot:123,primaryFingerprint:'d'.repeat(64),
-    witnessFingerprint:'e'.repeat(64),observationHash:'f'.repeat(64)}};
+    witnessFingerprint:'e'.repeat(64),observationHash:'f'.repeat(64),
+    ...(i===8?{block:{blockhash:'1'.repeat(31)+'2',previousBlockhash:'1'.repeat(31)+'3',
+      parentSlot:121,signatureIndex:1,signatureCount:3,signaturesHash:'a'.repeat(64)}}:{})}};
 }
 function snapshot(body) {
   const items=body.after?[{receipt:receipt(7,'UNKNOWN')},{receipt:receipt(8)}]
@@ -126,6 +128,7 @@ try {
   assert((await selected.innerText()).includes('到账 971'));
   assert.match(await selected.innerText(),/中间账户 .*余额净增 7（不计入最终到账）.*留存租金 2039280 lamports/);
   assert.match(await selected.innerText(),/双源 RPC 核对一致/);
+  assert.match(await selected.innerText(),/区块 1{31}2 · 父槽 121 · 签名位置 2\/3 · 未独立验证共识最终性/);
   assert.match(await page.locator('#historyItems li').nth(1).innerText(),/双源 RPC 核对一致/);
   await rows.first().click();
   assert((await selected.innerText()).includes(signature(7)));

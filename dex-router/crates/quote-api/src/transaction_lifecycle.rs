@@ -968,6 +968,78 @@ fn should_refresh(api: &Api, record: &Receipt) -> bool {
         || (can_witness(record) && record.witness.is_none() && needs_pair(api, record))
 }
 
+// A finalized signature status identifies a slot, not the block on that fork.
+// Bind the ordered list of first signatures without persisting other transactions.
+fn block_membership(block: &Value, slot: u64, signature: &str) -> Result<Value> {
+    let mismatch = || err("RECEIPT_WITNESS_MISMATCH");
+    if block.is_null() {
+        return Err(err("RECEIPT_WITNESS_UNAVAILABLE"));
+    }
+    for key in ["blockhash", "previousBlockhash"] {
+        block[key]
+            .as_str()
+            .filter(|s| execution_receipts::valid_blockhash(s))
+            .ok_or_else(mismatch)?;
+    }
+    let parent = block["parentSlot"]
+        .as_u64()
+        .filter(|n| *n < slot)
+        .ok_or_else(mismatch)?;
+    if block["blockhash"] == block["previousBlockhash"] || !block["transactions"].is_null() {
+        return Err(mismatch());
+    }
+    let signatures = block["signatures"]
+        .as_array()
+        .filter(|items| {
+            !items.is_empty() && items.len() <= execution_receipts::MAX_BLOCK_SIGNATURES
+        })
+        .ok_or_else(mismatch)?;
+    let mut seen = std::collections::HashSet::with_capacity(signatures.len());
+    let mut index = None;
+    for (i, entry) in signatures.iter().enumerate() {
+        let value = entry
+            .as_str()
+            .filter(|s| (64..=88).contains(&s.len()))
+            .ok_or_else(mismatch)?;
+        // Base58 preserves leading zeros. Exact decoded width rules out padding.
+        let mut bytes = [0u8; 64];
+        if !seen.insert(value)
+            || bs58::decode(value).onto(&mut bytes).ok() != Some(64)
+            || bytes == [0; 64]
+        {
+            return Err(mismatch());
+        }
+        if value == signature {
+            index = Some(i);
+        }
+    }
+    let index = index.ok_or_else(mismatch)?;
+    let digest = xone_domain::hash(signatures)?;
+    Ok(json!({
+        "blockhash": block["blockhash"], "previousBlockhash": block["previousBlockhash"],
+        "parentSlot": parent, "signatureIndex": index, "signatureCount": signatures.len(),
+        "signaturesHash": digest
+    }))
+}
+
+async fn finalized_block(api: &Api, url: &str, slot: u64, signature: &str) -> Result<Value> {
+    let block = rpc_at(
+        api,
+        url,
+        "getBlock",
+        json!([slot, {
+            "commitment":"finalized", "transactionDetails":"signatures",
+            "rewards":false, "maxSupportedTransactionVersion":0
+        }]),
+    )
+    .await
+    .map_err(|e| match e.0.as_str() {
+        "TRANSACTION_RPC_UNAVAILABLE" => err("RECEIPT_WITNESS_UNAVAILABLE"),
+        _ => err("RECEIPT_WITNESS_MISMATCH"),
+    })?;
+    block_membership(&block, slot, signature)
+}
+
 // Both single and paginated reconciliation operate on a snapshot, never
 // holding the journal lock while waiting for the node.
 async fn refresh(api: &Api, prior: &Receipt) -> Result<Receipt> {
@@ -1024,9 +1096,19 @@ async fn refresh(api: &Api, prior: &Receipt) -> Result<Receipt> {
         if record != other || meta.is_none() || meta != other_meta {
             return Err(err("RECEIPT_WITNESS_MISMATCH"));
         }
-        record.witness = Some(record.witness_for(
+        let slot = record.slot.ok_or_else(|| err("RECEIPT_WITNESS_MISMATCH"))?;
+        let (block, peer) = tokio::join!(
+            finalized_block(api, primary, slot, &record.signature),
+            finalized_block(api, witness, slot, &record.signature)
+        );
+        let block = block?;
+        if block != peer? {
+            return Err(err("RECEIPT_WITNESS_MISMATCH"));
+        }
+        record.witness = Some(record.block_witness_for(
             &xone_execution_preparation::solana_rpc_fingerprint(primary),
             &xone_execution_preparation::solana_rpc_fingerprint(witness),
+            &block,
         )?);
     }
     journal(api)?

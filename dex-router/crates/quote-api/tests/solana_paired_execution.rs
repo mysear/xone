@@ -199,6 +199,33 @@ async fn execute(
     );
     assert_eq!(proof["slot"], receipt["slot"]);
     assert_eq!(proof["observationHash"].as_str().unwrap().len(), 64);
+    let signatures = [
+        bs58::encode([7; 64]).into_string(),
+        signature.to_owned(),
+        bs58::encode([8; 64]).into_string(),
+    ];
+    assert_eq!(
+        proof["block"],
+        json!({
+            "blockhash":bs58::encode([9; 32]).into_string(),
+            "previousBlockhash":bs58::encode([10; 32]).into_string(),
+            "parentSlot":receipt["slot"].as_u64().unwrap()-2,
+            "signatureIndex":1,
+            "signatureCount":3,
+            "signaturesHash":xone_domain::hash(&signatures).unwrap()
+        })
+    );
+    for source in [&bank, &witness] {
+        let requests = source.requests.lock().unwrap();
+        let slots: Vec<_> = requests
+            .iter()
+            .filter(|r| {
+                r["method"] == "getBlock" && r["params"][1]["transactionDetails"] == "signatures"
+            })
+            .map(|r| &r["params"][0])
+            .collect();
+        assert_eq!(slots, [&receipt["slot"]]);
+    }
     drop(api);
     let trace = || {
         (
@@ -221,7 +248,12 @@ async fn execute(
     );
     assert_eq!(
         &*witness.calls.lock().unwrap(),
-        &["getGenesisHash", "getSignatureStatuses", "getTransaction"]
+        &[
+            "getGenesisHash",
+            "getSignatureStatuses",
+            "getTransaction",
+            "getBlock"
+        ]
     );
     primary_task.abort();
     witness_task.abort();

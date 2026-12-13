@@ -1,6 +1,5 @@
 import {keccak256,v3WireHash} from './keccak.js';
-import {directTokenVersion} from './direct-v2-tokens.js';
-import {directV2AllowanceMatches} from './model.js?v=direct-v2-allowance';
+import {directTokenVersion,directV2AllowanceMatches} from './model.js?v=direct-v2-allowance';
 import {checkEvmBlockReceipts} from './evm-wallet.js';
 import {checkedType2Fee} from './router02-receipt.js';
 import {opFeeFields} from './v3-op-fees.js';

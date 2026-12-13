@@ -114,6 +114,22 @@ test('restored terminal settlement cannot change, regress or lose a witness',asy
   assert(!await solanaIntentMatches(pinned,{...observed,witness:{...witness,observationHash:hash('other')}}));
 });
 
+test('a finalized block witness is bounded and cannot be replaced or downgraded',async()=>{
+  const local=await restore();
+  const block={blockhash:key(2),previousBlockhash:key(3),parentSlot:5,
+    signatureIndex:1,signatureCount:2,signaturesHash:hash('ordered')};
+  const record=b=>({...final,witness:{...witness,block:b}});
+  for (const patch of [{blockhash:key(1)},{previousBlockhash:key(2)},{previousBlockhash:'0'},
+    {parentSlot:8},{parentSlot:-1},{signatureIndex:2},{signatureIndex:0.5},{signatureIndex:-1},
+    {signatureCount:65537},{signatureCount:0},{signaturesHash:'invalid'},{extra:true}])
+    assert(!await solanaIntentMatches(local,record({...block,...patch})));
+  assert(!await solanaIntentMatches(local,record(null)));
+  const pinned=await decodeSolanaIntent(router,(await pinSolanaTerminal(router,local,record(block))).raw);
+  assert(await solanaIntentMatches(pinned,record(block)));
+  assert(!await solanaIntentMatches(pinned,record({...block,parentSlot:6})));
+  assert(!await solanaIntentMatches(pinned,{...final,witness}));
+});
+
 test('a failed swap needs fee evidence and cannot become a successful swap after reload',async()=>{
   const local=await restore();
   const detail={InstructionError:[0,{Custom:17}]};

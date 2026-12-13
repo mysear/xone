@@ -495,9 +495,8 @@ pub(super) async fn rpc(State(b): State<Bank>, Json(q): Json<Value>) -> Json<Val
         }}));
     }
     let result = match method {
-        "getBlock" => {
+        "getBlock" if q["params"][1]["transactionDetails"] == "none" => {
             assert_eq!(q["params"][1]["commitment"], "finalized");
-            assert_eq!(q["params"][1]["transactionDetails"], "none");
             let pool = serde_json::from_value(d["pool"].clone()).unwrap();
             let (quote_slot, timestamp) = block_position(&pool);
             let requested = q["params"][0].as_u64().unwrap();
@@ -593,6 +592,54 @@ pub(super) async fn rpc(State(b): State<Bank>, Json(q): Json<Value>) -> Json<Val
                 slot
             };
             json!({"context":{"slot":context_slot},"value":values})
+        }
+        "getBlock" => {
+            let n = q["params"][0].as_u64().unwrap();
+            assert_eq!(
+                q["params"],
+                json!([n, {"commitment":"finalized","transactionDetails":"signatures",
+                    "rewards":false,"maxSupportedTransactionVersion":0}])
+            );
+            // The ledger supplies the actual executed signatures. Model a
+            // skipped slot and other transactions on either side of them.
+            let mut signatures = vec![bs58::encode([7; 64]).into_string()];
+            for (key, tx) in b.transactions.lock().unwrap().iter() {
+                if tx["slot"] == n {
+                    signatures.push(key.clone());
+                }
+            }
+            signatures.push(bs58::encode([8; 64]).into_string());
+            let missing = mode == "block_missing" || signatures.len() == 2;
+            let mut block = json!({
+                "blockhash":bs58::encode([9; 32]).into_string(),
+                "previousBlockhash":bs58::encode([10; 32]).into_string(),
+                "parentSlot":n-2,
+            });
+            match mode.as_str() {
+                "block_fork" => block["blockhash"] = bs58::encode([11; 32]).into_string().into(),
+                "block_parent" => {
+                    block["previousBlockhash"] = bs58::encode([11; 32]).into_string().into()
+                }
+                "block_parent_slot" => block["parentSlot"] = (n - 1).into(),
+                "block_bad_parent" => block["parentSlot"] = n.into(),
+                "block_same_hash" => block["previousBlockhash"] = block["blockhash"].clone(),
+                "block_bad_hash" => block["blockhash"] = bs58::encode([9; 31]).into_string().into(),
+                "block_order" => {
+                    let last = signatures.len() - 1;
+                    signatures.swap(0, last);
+                }
+                "block_absent" => signatures.truncate(1),
+                "block_duplicate" => signatures.push(signatures[1].clone()),
+                "block_other_duplicate" => signatures.push(signatures[0].clone()),
+                "block_bad_signature" => signatures[0] = bs58::encode([7; 63]).into_string(),
+                _ => {}
+            }
+            block["signatures"] = json!(signatures);
+            if missing {
+                Value::Null
+            } else {
+                block
+            }
         }
         "getTransaction" => {
             let mut tx = b

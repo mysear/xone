@@ -20,6 +20,12 @@ pub use lfj::LfjReplayJournal;
 pub(crate) use signed_build::{SignedBuild, SignedBuildSummary};
 
 const MAX_RECORDS: usize = 4096;
+pub(crate) const MAX_BLOCK_SIGNATURES: usize = 65_536;
+
+pub(crate) fn valid_blockhash(s: &str) -> bool {
+    s.len() <= 44 && xone_domain::raydium::validate_pubkey(s).is_ok()
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum State {
@@ -145,6 +151,38 @@ impl Receipt {
             json!({"primaryFingerprint":primary,"witnessFingerprint":witness,
             "slot":slot,"observationHash":observation}),
         )
+    }
+    // Commit the ordered block observation without persisting other signatures.
+    // Retain the v1 digest as an input so all terminal and intent checks apply.
+    pub(crate) fn block_witness_for(
+        &self,
+        primary: &str,
+        witness: &str,
+        block: &Value,
+    ) -> Result<Value> {
+        let mut proof = self.witness_for(primary, witness)?;
+        let invalid = || err("RECEIPT_WITNESS_INVALID");
+        let blockhash = block["blockhash"].as_str().ok_or_else(invalid)?;
+        let previous = block["previousBlockhash"].as_str().ok_or_else(invalid)?;
+        let count = block["signatureCount"].as_u64().ok_or_else(invalid)?;
+        if block.as_object().map(|v| v.len()) != Some(6)
+            || !valid_blockhash(blockhash)
+            || !valid_blockhash(previous)
+            || blockhash == previous
+            || block["parentSlot"].as_u64().ok_or_else(invalid)? >= self.slot.ok_or_else(invalid)?
+            || count > MAX_BLOCK_SIGNATURES as u64
+            || block["signatureIndex"].as_u64().ok_or_else(invalid)? >= count
+            || !lfj::digest(block["signaturesHash"].as_str().ok_or_else(invalid)?)
+        {
+            return Err(invalid());
+        }
+        proof["observationHash"] = json!(hash(&(
+            "xone-solana-receipt-witness/2",
+            &proof["observationHash"],
+            block,
+        ))?);
+        proof["block"] = block.clone();
+        Ok(proof)
     }
     pub fn public(&self) -> Value {
         json!({"signature":self.signature,"transactionSha256":self.transaction_sha256,"chainKey":self.context.chain_key,"caller":self.context.caller,"recipient":self.context.recipient,"sellToken":self.context.sell_token,"buyToken":self.context.buy_token,"quoteId":self.quote_id,"preparationHash":self.preparation["preparationHash"],"evidenceHash":self.evidence_hash,"feePreflight":self.fee_preflight,"state":self.state,"createdAtMs":self.created_at_ms,"updatedAtMs":self.updated_at_ms,"confirmationStatus":self.confirmation_status,"slot":self.slot,"settlement":self.settlement,"failureFee":self.failure_fee,"error":self.error,"witness":self.witness,"signed":true,"sendAttempted":true,"productionReady":false})
@@ -337,10 +375,12 @@ impl Journal {
             return Err(err("RECEIPT_JOURNAL_CORRUPT"));
         }
         if let Some(witness) = &r.witness {
-            let expected = r.witness_for(
-                witness["primaryFingerprint"].as_str().unwrap_or_default(),
-                witness["witnessFingerprint"].as_str().unwrap_or_default(),
-            )?;
+            let primary = witness["primaryFingerprint"].as_str().unwrap_or_default();
+            let secondary = witness["witnessFingerprint"].as_str().unwrap_or_default();
+            let expected = match witness.get("block") {
+                Some(block) => r.block_witness_for(primary, secondary, block)?,
+                None => r.witness_for(primary, secondary)?,
+            };
             if witness != &expected {
                 return Err(err("RECEIPT_WITNESS_INVALID"));
             }
@@ -635,6 +675,67 @@ mod tests {
         raw.push('\n');
         std::fs::write(&path, raw).unwrap();
         assert!(matches!(Journal::open(&path, 1), Err(e) if e.0 == "RECEIPT_WITNESS_INVALID"));
+    }
+    #[test]
+    fn solana_block_witness_survives_restart_and_seals_signature_position() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("receipts");
+        let (primary, other) = ("a".repeat(64), "b".repeat(64));
+        let intent = receipt();
+        let mut terminal = Receipt {
+            state: State::Finalized,
+            slot: Some(71),
+            confirmation_status: Some("finalized".into()),
+            settlement: Some(
+                json!({"verified":true,"transactionSha256":intent.transaction_sha256}),
+            ),
+            ..intent.clone()
+        };
+        let mut block = json!({
+            "blockhash":bs58::encode([1u8; 32]).into_string(),
+            "previousBlockhash":bs58::encode([2u8; 32]).into_string(),
+            "parentSlot":68,"signatureIndex":1,"signatureCount":3,
+            "signaturesHash":hash(&["a","b","c"]).unwrap()
+        });
+        for (field, value) in [
+            ("blockhash", json!("1".repeat(32))),
+            ("previousBlockhash", block["blockhash"].clone()),
+            ("parentSlot", json!(71)),
+            ("signatureIndex", json!(3)),
+            ("signatureCount", json!(MAX_BLOCK_SIGNATURES + 1)),
+            ("signaturesHash", json!("invalid")),
+            ("extra", Value::Null),
+        ] {
+            let mut bad = block.clone();
+            bad[field] = value;
+            assert!(terminal.block_witness_for(&primary, &other, &bad).is_err());
+        }
+        terminal.witness = Some(
+            terminal
+                .block_witness_for(&primary, &other, &block)
+                .unwrap(),
+        );
+        let mut journal = Journal::open(&path, 1).unwrap();
+        journal.reserve(intent).unwrap();
+        journal.update(terminal.clone()).unwrap();
+        drop(journal);
+        let mut journal = Journal::open(&path, 1).unwrap();
+        assert_eq!(journal.get(&terminal.signature).unwrap(), terminal);
+        block["signatureIndex"] = json!(0);
+        terminal.witness.as_mut().unwrap()["block"] = block.clone();
+        assert_eq!(
+            journal.update(terminal.clone()).unwrap_err().0,
+            "RECEIPT_WITNESS_INVALID"
+        );
+        terminal.witness = Some(
+            terminal
+                .block_witness_for(&primary, &other, &block)
+                .unwrap(),
+        );
+        assert_eq!(
+            journal.update(terminal).unwrap_err().0,
+            "RECEIPT_TRANSITION_INVALID"
+        );
     }
     #[test]
     fn solana_failed_witness_binds_fee_and_rollback() {
