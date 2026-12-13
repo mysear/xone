@@ -1932,6 +1932,14 @@ Base 63,180,533 复查了 35 份压缩归档与 21 份同存储根 JSON。Uniswa
 
 本轮为合约和交易编码的本地验收。回放使用受控代币及授权，四笔反向调用仍按上轮的 0x2 费用累计槽零值模型处理。尚未配置部署、接入 HTTP 交易准备与仿真进程，未签名或广播。[回归](integration/artifacts/local/execution-round1.ZeQtqa/reg209.log) 245 项通过、22 项默认忽略、0 项失败，独立审查与验收通过。归档时间 1795826482 超出 [Base 分叉支持范围](dex-router/crates/simulation/src/revm_backend/execute.rs)，下一轮先对接 HTTP 未签名交易准备，明确资金、授权与 OP 费用未验证，保持不可提交。
 
+### 真实兑换第二轮（2026-12-13）
+
+[Base 双池构建接口](dex-router/crates/quote-api/src/base_v3_execution.rs) 按原报价的快照、收款人、计划和逐腿结算生成未签名交易。可在包含其他池的完整视图中选择指定的两条直达路线，全视图仍检查链与区块范围。多池筛选由单元测试覆盖。默认关闭执行器，配置后普通模板不声明余额或授权充足。
+
+单独请求 `checkBaseFunding` 时，[固定块读取](dex-router/crates/execution-preparation/src/evm_rpc.rs) 校验链、创世块、报价区块、执行器代码和调用账户，再按哈希读取余额与授权并复核区块。复审后随机块探针仅接受明确的区块不存在响应，拒绝限流、内部错误、错误码不符和含糊消息。修正未配置时的拒绝断言，保留原有 ExactIn 缺少独立仿真和 ExactOut 缺少适配器两种错误。
+
+[统一回归](integration/artifacts/local/execution-round2.4Pqtu7/suite210.log)与[双向 HTTP 回放](integration/artifacts/local/execution-round2.4Pqtu7/final210.log)合计 267 项通过、0 项失败。默认忽略 15 项，其中两项归档网格已显式通过。[常规](integration/artifacts/local/execution-round2.4Pqtu7/final/base-grid-exec.json)与[低预算](integration/artifacts/local/execution-round2.4Pqtu7/final/limited-exec.json)共 8 单，普通和资金检查两次构建的交易一致，原池回放完成 16 次回调、40 次拒绝检查。资金及部署采用本地 RPC 桩，代币和反向费用累计槽沿用第一轮模型。仍需独立仿真、OP 费用及最新状态复核。未签名、未广播。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

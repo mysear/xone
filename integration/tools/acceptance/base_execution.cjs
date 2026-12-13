@@ -124,6 +124,7 @@ async function run(job, compiled) {
 async function main() {
   const compiled = compile();
   const result = process.argv[2] === '--compile' ? compiled.config
+    : process.argv[2] === '--compile-with-runtime' ? {config: compiled.config, runtime: compiled.runtime}
     : await run(JSON.parse(fs.readFileSync(0, 'utf8')), compiled);
   process.stdout.write(JSON.stringify(result) + '\n');
 }

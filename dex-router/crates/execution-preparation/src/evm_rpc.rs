@@ -15,6 +15,118 @@ use xone_execution_plan::{
 };
 
 #[derive(Debug, Serialize)]
+pub struct BaseSplitObservation {
+    pub allowance: Amount,
+    pub balance: Amount,
+}
+
+/// Observe funding at the bound Base block. This does not simulate the swap
+/// or authorize signing, and it never sends the prepared transaction.
+pub async fn observe_base_v3_split(
+    url: &str,
+    genesis_hash: &str,
+    snapshot: &SnapshotRef,
+    bound: &xone_execution_plan::base_v3_split::BoundSwap,
+    deadline: Instant,
+) -> Result<BaseSplitObservation> {
+    let tx = &bound.transaction;
+    let auth = &bound.allowance;
+    let mut payload = serde_json::to_value(bound).map_err(|_| err("HASH_ENCODING"))?;
+    payload["binding_hash"] = Value::String(String::new());
+    if snapshot.block.chain_key != "evm:8453"
+        || tx.chain_key != snapshot.block.chain_key
+        || !genesis_hash.strip_prefix("0x").is_some_and(digest)
+        || !snapshot.block.hash.strip_prefix("0x").is_some_and(digest)
+        || tx.to != bound.executor.target
+        || tx.from == xone_domain::singleton::ZERO_ADDRESS
+        || tx.to == xone_domain::singleton::ZERO_ADDRESS
+        || tx.to == tx.from
+        || !digest(&bound.executor.code_sha256)
+        || tx.value != Amount::zero()
+        || auth.owner != tx.from
+        || auth.spender != tx.to
+        || auth.amount != bound.max_input
+        || auth.amount == Amount::zero()
+        || !matches!(
+            auth.token.as_str(),
+            "0x4200000000000000000000000000000000000006"
+                | "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
+        )
+        || hash(&("base-v3-split/1", payload))? != bound.binding_hash
+    {
+        return Err(err("BASE_V3_SPLIT_BINDING_MISMATCH"));
+    }
+    let caller = word_address(&tx.from)?;
+    let spender = word_address(&tx.to)?;
+    let allowance_data = format!("0xdd62ed3e{caller}{spender}");
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(5))
+        .build()
+        .map_err(|_| err("EVM_RPC_CONFIG"))?;
+    let mut rpc = Rpc {
+        client,
+        url: url.into(),
+        max_calls: 10,
+        bytes_left: 1024 * 1024,
+        anchor: json!({"blockHash": snapshot.block.hash, "requireCanonical": true}),
+        caller: tx.from.clone(),
+        observations: Vec::new(),
+    };
+    let now = Instant::now();
+    if deadline <= now {
+        return Err(err("EVM_RPC_TIMEOUT"));
+    }
+    tokio::time::timeout_at(deadline.min(now + Duration::from_secs(5)).into(), async {
+        if uint64(&rpc.call("eth_chainId", json!([])).await?)? != 8453 {
+            return Err(err("EVM_RPC_WRONG_CHAIN"));
+        }
+        let genesis = rpc.call("eth_getBlockByNumber", json!(["0x0", false])).await?;
+        if genesis["hash"] != genesis_hash || uint64(&genesis["number"])? != 0 {
+            return Err(err("EVM_RPC_WRONG_GENESIS"));
+        }
+        let header = rpc.header(snapshot).await?;
+        let mut random = [0; 32];
+        SystemRandom::new()
+            .fill(&mut random)
+            .map_err(|_| err("EVM_RPC_CONTROL_ENTROPY"))?;
+        let control = json!({"blockHash": format!("0x{}", hex::encode(random)), "requireCanonical": true});
+        for (method, params) in [
+            ("eth_getCode", json!([tx.to, control])),
+            (
+                "eth_call",
+                json!([{"from":tx.from,"to":auth.token,"data":allowance_data}, control]),
+            ),
+        ] {
+            match rpc.exchange(method, params).await? {
+                Err(RpcFailure::UnknownBlock) => {}
+                Err(RpcFailure::Other) => return Err(err("EVM_RPC_METHOD_FAILED")),
+                Ok(_) => return Err(err("EVM_RPC_HASH_SELECTOR_IGNORED")),
+            }
+        }
+        rpc.code(&tx.to, &bound.executor.code_sha256, false).await?;
+        rpc.code(&tx.from, "", true).await?;
+        let allowance = Amount::from_be_bytes(&data(
+            &rpc.contract(&auth.token, &allowance_data).await?,
+            Some(32),
+        )?)?;
+        let balance = Amount::from_be_bytes(&data(
+            &rpc.contract(&auth.token, &format!("0x70a08231{caller}")).await?,
+            Some(32),
+        )?)?;
+        let after = rpc.header(snapshot).await?;
+        if after["stateRoot"] != header["stateRoot"]
+            || after["baseFeePerGas"] != header["baseFeePerGas"]
+        {
+            return Err(err("EVM_RPC_BLOCK_CHANGED"));
+        }
+        Ok(BaseSplitObservation { allowance, balance })
+    })
+    .await
+    .map_err(|_| err("EVM_RPC_TIMEOUT"))?
+}
+
+#[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TridentObservation {
     pub allowance: Amount,
@@ -578,6 +690,11 @@ fn digest(text: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         && text.bytes().any(|b| b != b'0')
 }
+enum RpcFailure {
+    UnknownBlock,
+    Other,
+}
+
 struct Rpc {
     client: reqwest::Client,
     url: String,
@@ -592,7 +709,7 @@ impl Rpc {
         &mut self,
         method: &str,
         params: Value,
-    ) -> Result<std::result::Result<Value, ()>> {
+    ) -> Result<std::result::Result<Value, RpcFailure>> {
         if self.observations.len() >= self.max_calls {
             return Err(err("EVM_RPC_CALL_BUDGET"));
         }
@@ -627,16 +744,24 @@ impl Rpc {
             return Err(err("EVM_RPC_ENVELOPE"));
         }
         if let Some(error) = body.get("error") {
-            if error["code"].as_i64().is_none() || error["message"].as_str().is_none() {
-                return Err(err("EVM_RPC_ENVELOPE"));
-            }
+            let code = error["code"].as_i64().ok_or_else(|| err("EVM_RPC_ENVELOPE"))?;
+            let message = error["message"].as_str().ok_or_else(|| err("EVM_RPC_ENVELOPE"))?;
+            let failure = if matches!(code, -32000 | -32001)
+                && ["unknown block", "header not found", "block not found"]
+                    .iter()
+                    .any(|expected| message.trim().eq_ignore_ascii_case(expected))
+            {
+                RpcFailure::UnknownBlock
+            } else {
+                RpcFailure::Other
+            };
             // Retain a value-free error marker; provider messages can contain credentials.
             self.observations.push(RpcObservation {
                 method: method.into(),
                 params,
                 result: json!({"rpcError":true}),
             });
-            return Ok(Err(()));
+            return Ok(Err(failure));
         }
         let result = body["result"].clone();
         self.observations.push(RpcObservation {

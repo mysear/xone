@@ -11,7 +11,39 @@ from grid_parity import read, require
 from grid_v3 import write_new
 
 
-def archive_job(grid, archive):
+def http_binding(row, key):
+    q, expected, result = row['response'], row['bound'], row[key]
+    funded = key == 'fundingBuild'
+    authority = 'FIXED_BLOCK_RPC' if funded else 'QUOTE_PLAN'
+    require(result['buildHash'] == canonical({k: v for k, v in result.items() if k != 'buildHash'})
+            and result['binding'] == expected and result['bindingHash'] == expected['binding_hash']
+            and result['transaction'] == expected['transaction']
+            and result['executionAdapterVersion'] == 'xone-base-v3-split/1'
+            and result['quoteKind'] == q['kind'] and result['costsHash'] == q['executionBinding']['costsHash']
+            and all(result[k] == q[k] for k in ('quoteId', 'quoteViewId', 'snapshotRef', 'planHash',
+                                                 'executionBindingHash', 'routeSettlementHash')),
+            'Base HTTP build binding')
+    require(result['authority'] == authority and result['deploymentVerified'] is funded
+            and result['requiresSignature'] is True and result['opFees']['status'] == 'UNKNOWN'
+            and all(result[k] is False for k in ('ready', 'signed', 'submitted', 'verified',
+                                                  'productionReady', 'independentExecutionVerified')),
+            'Base HTTP execution claims')
+    a, approval, balance = expected['allowance'], result['callerApproval'], result['callerBalance']
+    approved = funded and q['kind'] == 'EXACT_OUT'
+    status = ('SUFFICIENT' if approved else 'APPROVAL_REQUIRED') if funded else 'UNKNOWN'
+    require(all(r['authority'] == authority and r['requiredInput'] == a['amount']
+                and r['token'] == a['token'] and r['owner'] == a['owner'] for r in (approval, balance))
+            and approval['spender'] == a['spender'] and approval['bindingHash'] == expected['binding_hash']
+            and approval['status'] == status
+            and approval['observedAllowance'] == (a['amount'] if approved else '0' if funded else None)
+            and approval['additionalApprovalNative'] == ('0' if approved else None)
+            and balance['status'] == ('SUFFICIENT' if funded else 'UNKNOWN')
+            and balance['observedBalance'] == (a['amount'] if funded else None),
+            'Base HTTP funding disclosure')
+    return dict(result['binding'], transaction=result['transaction'])
+
+
+def archive_job(grid, archive, *, require_http=False):
     # bind_grid checks all four route settlements and their common snapshot.
     cases = bind_grid(grid)
     req, quote = cases[0]
@@ -29,7 +61,12 @@ def archive_job(grid, archive):
     calls = []
     for row, (request, q) in zip(grid['rows'], cases, strict=True):
         out = request['kind'] == 'EXACT_OUT'
-        bound = row['bound']
+        if require_http:
+            require('build' in row and 'fundingBuild' in row, 'Base HTTP evidence required')
+        bound = http_binding(row, 'build') if 'build' in row else row['bound']
+        if 'fundingBuild' in row:
+            require('build' in row and http_binding(row, 'fundingBuild') == bound,
+                    'Base funding check changed transaction')
         dx, dy = q['consumedIn'], q['grossBuyAmount']
         allowance = dict(token=request['sellToken'], owner=request['caller'],
                          spender=bound['executor']['target'], amount=dx)
@@ -50,8 +87,8 @@ def archive_job(grid, archive):
     return job, runtimes, list(bindings.values())
 
 
-def verify(grid, archive):
-    job, runtimes, proofs = archive_job(grid, archive)
+def verify(grid, archive, *, require_http=False):
+    job, runtimes, proofs = archive_job(grid, archive, require_http=require_http)
     replay = subprocess.run(['node', Path(__file__).with_suffix('.cjs')], input=json.dumps(job),
                             stdout=subprocess.PIPE, text=True, check=True, timeout=600)
     result = json.loads(replay.stdout)
@@ -64,6 +101,10 @@ def verify(grid, archive):
                 and row['allowance_before'] == bound['allowance']['amount'] and row['allowance_after'] == '0',
                 'Base execution mismatch')
         row.update(quote_id=q['quoteId'], plan_hash=q['planHash'])
+        if 'build' in source:
+            row.update(http_build_hash=source['build']['buildHash'])
+        if 'fundingBuild' in source:
+            row.update(mock_funding_build_hash=source['fundingBuild']['buildHash'])
     return dict(result, scope='BASE_ARCHIVED_ATOMIC_SPLIT', block=job['block'], pool_sources=proofs,
                 synthetic_erc20=True, executor_deployed_on_chain=False, production=False,
                 transactions_submitted=False, passed=True)
@@ -71,11 +112,12 @@ def verify(grid, archive):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--require-http', action='store_true', help='Require default and mock-funded HTTP builds')
     for name in ('grid', 'archive', 'output'):
         parser.add_argument(name, type=Path)
     args = parser.parse_args()
     data, digest = read(args.grid)
-    payload = verify(data, args.archive)
+    payload = verify(data, args.archive, require_http=args.require_http)
     payload['grid_sha256'] = digest
     write_new(args.output, (json.dumps(payload, indent=2) + '\n').encode())
     print('Verified four atomic Base splits, eight callbacks and twenty rejected calls.')

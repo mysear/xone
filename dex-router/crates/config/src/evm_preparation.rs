@@ -12,6 +12,25 @@ pub(super) fn valid_digest(value: &str) -> bool {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct BaseV3SplitExecutor {
+    pub target: String,
+    pub code_sha256: String,
+}
+
+impl BaseV3SplitExecutor {
+    pub fn validate(&self) -> Result<()> {
+        if self.target == xone_domain::singleton::ZERO_ADDRESS
+            || xone_domain::protocols::validate_address(&self.target).is_err()
+            || !valid_digest(&self.code_sha256)
+        {
+            return Err(err("BASE_V3_SPLIT_EXECUTION_CONFIG"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct V4ExecutionConfig {
     pub executor: String,
     pub executor_code_sha256: String,

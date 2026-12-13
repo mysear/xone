@@ -1,5 +1,6 @@
 mod approval_sequence;
 mod arbitrum_fee;
+mod base_v3_execution;
 mod cache_gc;
 mod candidate_costs;
 mod chain_capabilities;
@@ -2417,6 +2418,8 @@ fn shared_dag_evidence(
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BuildRequest {
+    #[serde(default, rename = "checkBaseFunding")]
+    check_base_funding: bool,
     #[serde(default, rename = "checkEvmSimulation")]
     check_evm_simulation: bool,
     #[serde(default, rename = "sharedSuffixCandidateHash")]
@@ -2453,6 +2456,14 @@ async fn build_transaction(
     let explicit_candidate = request.shared_prefix_candidate_hash.is_some()
         || request.shared_suffix_candidate_hash.is_some()
         || request.shared_dag_candidate_hash.is_some();
+    if request.check_base_funding {
+        if explicit_candidate || request.execution_selection_hash.is_some() || request.check_evm_simulation {
+            return Err(failure(err("INVALID_BUILD_REQUEST")));
+        }
+        return base_v3_execution::build(&api, &id, deadline, true).await?
+            .map(Json)
+            .ok_or_else(|| failure(err("EXECUTION_ADAPTER_UNSUPPORTED")));
+    }
     let mut verified_router = false;
     if api.has_evm_simulation() && !explicit_candidate {
         let cached = load_simulation_quote(&api, &id)?;
@@ -2626,6 +2637,11 @@ async fn build_transaction(
         router_build::finish(&current, &mut response, None, explicit_candidate)
             .map_err(failure)?;
         return Ok(Json(response));
+    }
+    if !shared && !verified_router && !request.check_evm_simulation {
+        if let Some(response) = base_v3_execution::build(&api, &id, deadline, false).await? {
+            return Ok(Json(response));
+        }
     }
     if api.exact_out_execution(&id).map_err(failure)? {
         return Err(failure(err("EXECUTION_ADAPTER_UNSUPPORTED")));

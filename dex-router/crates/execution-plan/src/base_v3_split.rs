@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use tiny_keccak::{Hasher, Keccak};
 use xone_domain::{err, hash, slipstream_context, Amount, Pool, Result, SnapshotRef};
-use xone_routing::{exact_out as reverse, Funds};
+use xone_routing::{exact_out as reverse, Edge, Funds};
 
 const WETH: &str = "0x4200000000000000000000000000000000000006";
 const USDC: &str = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913";
@@ -136,13 +136,38 @@ fn funds(ctx: &Context) -> Funds<'_> {
 }
 
 fn state(pools: &[Pool]) -> Result<BTreeMap<String, Pool>> {
-    if pools.len() != 2 || pools.iter().any(|p| p.token0 != WETH || p.token1 != USDC) {
+    let mut selected = BTreeMap::new();
+    for pool in pools
+        .iter()
+        .filter(|p| matches!(p.pool_id.as_str(), SLIP | UNI))
+    {
+        if pool.token0 != WETH
+            || pool.token1 != USDC
+            || selected
+                .insert(pool.pool_id.clone(), pool.clone())
+                .is_some()
+        {
+            return Err(err(UNSUPPORTED));
+        }
+    }
+    if selected.len() != 2 {
         return Err(err(UNSUPPORTED));
     }
-    Ok(pools
-        .iter()
-        .map(|p| (p.pool_id.clone(), p.clone()))
-        .collect())
+    Ok(selected)
+}
+
+/// Dispatch only the pinned pair of direct legs, in either execution order.
+pub fn matches_routes(first: &[Edge], second: &[Edge]) -> bool {
+    let ([a], [b]) = (first, second) else {
+        return false;
+    };
+    let pair = |slip: &Edge, uni: &Edge| {
+        slip.pool_id == SLIP
+            && slip.protocol == slipstream_context::PROFILE
+            && uni.pool_id == UNI
+            && uni.protocol == crate::v3_swap::PROFILE
+    };
+    pair(a, b) || pair(b, a)
 }
 
 // The plan expires at deadline_ms, but BaseV3Split accepts equality at
@@ -215,7 +240,7 @@ fn bind(
     let [([a], _, _), ([b], _, _)] = legs else {
         return Err(err(UNSUPPORTED));
     };
-    if a.pool_id == b.pool_id
+    if !matches_routes(legs[0].0, legs[1].0)
         || legs.iter().any(|(edges, input, output)| {
             let edge = &edges[0];
             edge.zero_for_one != zero
@@ -287,7 +312,51 @@ fn bind(
 
 #[cfg(test)]
 mod tests {
-    use super::last_valid_second;
+    use super::*;
+
+    #[test]
+    fn replay_selects_only_the_two_pinned_pools_once() {
+        let pool = |id: &str, token: &str| -> Pool {
+            serde_json::from_value(serde_json::json!({
+                "pool_id":id,"token0":token,"token1":USDC,"chain_key":"evm:8453",
+                "protocol":"uniswap-v3","reserve0":"1","reserve1":"1","fee_numerator":500,
+                "fee_denominator":1000000,"adapter_version":"uniswap-v3/core-1","token_behavior":"standard"
+            })).unwrap()
+        };
+        let mut pools = vec![pool(UNI, WETH), pool("other", "other-token")];
+        assert!(state(&pools).is_err());
+        pools.push(pool(SLIP, WETH));
+        let replay = state(&pools).unwrap();
+        assert_eq!(replay.len(), 2);
+        assert!(replay.contains_key(UNI) && replay.contains_key(SLIP));
+        pools.push(pool(UNI, WETH));
+        assert!(state(&pools).is_err());
+    }
+
+    #[test]
+    fn only_direct_pinned_routes_match_in_either_order() {
+        let edge = |id: &str, protocol: &str| Edge {
+            pool_id: id.into(),
+            protocol: protocol.into(),
+            zero_for_one: true,
+            to: USDC.into(),
+            from_token: None,
+            orca_two_hop: false,
+        };
+        let uni = [edge(UNI, crate::v3_swap::PROFILE)];
+        let slip = [edge(SLIP, slipstream_context::PROFILE)];
+        assert!(matches_routes(&uni, &slip) && matches_routes(&slip, &uni));
+        assert!(!matches_routes(&uni, &uni));
+        assert!(!matches_routes(
+            &slip,
+            &[edge("other", crate::v3_swap::PROFILE)]
+        ));
+        assert!(!matches_routes(
+            &slip,
+            &[edge(UNI, slipstream_context::PROFILE)]
+        ));
+        assert!(!matches_routes(&slip, &[uni[0].clone(), slip[0].clone()]));
+    }
 
     #[test]
     fn inclusive_contract_deadline_respects_exclusive_quote_expiry() {

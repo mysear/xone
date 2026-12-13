@@ -2,7 +2,8 @@ mod checkpoint_store;
 pub use checkpoint_store::{CheckpointBudget, CheckpointRetention, CheckpointStore};
 mod evm_preparation;
 pub use evm_preparation::{
-    EvmPreparationConfig, InfinityExecutionConfig, PancakeV3PreparationConfig, V4ExecutionConfig,
+    BaseV3SplitExecutor, EvmPreparationConfig, InfinityExecutionConfig, PancakeV3PreparationConfig,
+    V4ExecutionConfig,
 };
 mod lfj;
 mod kafka;
@@ -147,6 +148,9 @@ pub struct Api {
     /// Chain key -> Trident constant-product factory address -> share executor.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub trident_execution: BTreeMap<String, BTreeMap<String, xone_domain::trident::Executor>>,
+    /// Optional unsigned Base WETH/USDC split preparation, keyed by chain.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub base_v3_split_execution: BTreeMap<String, BaseV3SplitExecutor>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub solana_runtime_manifest: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1292,6 +1296,7 @@ fn check_role_schema(value: &serde_json::Value, expected: &str) -> Result<()> {
                 &[
                     "pancake_v3_preparation",
                     "trident_execution",
+                    "base_v3_split_execution",
                     "quote_view_budget",
                     "tenants",
                 ],
@@ -1382,6 +1387,11 @@ mod role_schema_tests {
             ),
             (
                 json!({"api": {"trident_execution": {}}}),
+                "chain-parser-rust",
+                "dex-router",
+            ),
+            (
+                json!({"api": {"base_v3_split_execution": {}}}),
                 "chain-parser-rust",
                 "dex-router",
             ),
@@ -1703,6 +1713,16 @@ impl Config {
                 })
             {
                 return Err(err("CURVE_NG_EXECUTION_CONFIG"));
+            }
+        }
+        for (chain, executor) in &self.api.base_v3_split_execution {
+            executor.validate()?;
+            if expected != "dex-router"
+                || chain != "evm:8453"
+                || !self.chains.iter().any(|c| &c.key == chain)
+                || !self.simulation.evm_allowed_targets(chain).contains(&executor.target)
+            {
+                return Err(err("BASE_V3_SPLIT_EXECUTION_CONFIG"));
             }
         }
         for (chain, factories) in &self.api.trident_execution {

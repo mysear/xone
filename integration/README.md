@@ -205,16 +205,18 @@ done
   out=$(mktemp -d "$PWD/integration/artifacts/local/base-execution.XXXXXXXX")
   export XONE_BASE_GRID_OUTPUT="$out/base-grid.json"
   export XONE_BASE_LIMITED_GRID_OUTPUT="$out/limited.json"
-  XONE_BASE_SPLIT_EXECUTOR_JSON=$(node "$tools/base_execution.cjs" --compile)
+  XONE_BASE_SPLIT_EXECUTOR_JSON=$(node "$tools/base_execution.cjs" --compile-with-runtime)
   export XONE_BASE_SPLIT_EXECUTOR_JSON
   (cd dex-router && cargo test --locked -p xone-quote-api --test mixed_pair_v3_exact_out -- \
     archived_base_bidirectional --ignored --nocapture --test-threads=1)
   for sample in base-grid limited
   do
-    python3.11 "$tools/base_execution.py" "$out/$sample.json" "$XONE_GRID_REPORTS" "$out/$sample-exec.json"
+    python3.11 "$tools/base_execution.py" "$out/$sample.json" "$XONE_GRID_REPORTS" "$out/$sample-exec.json" --require-http
   done
 )
 ```
+
+`--require-http` 要求每单均提供普通构建和固定块资金检查两份 HTTP 结果。资金检查使用本地 RPC 桩，ExactIn 模拟零授权，ExactOut 模拟足额授权。虚拟机使用 HTTP 返回的交易数据另行验证整单收付。
 
 仅覆盖 WETH 与 USDC 的两个固定池以及普通账户直接调用。执行者和 Slipstream 费率对应的交易发起者必须一致。授权对象为该执行合约，ExactIn 按指定卖出量授权，ExactOut 按最高可支付金额授权。合约按计划顺序执行，每次只允许当前池回调扣款，未用输入留在调用者账户。代币余额、授权和执行器地址为本地模型，未部署到主网。
 

@@ -60,3 +60,53 @@ fn bad_identity_and_budget_configurations_are_rejected() {
     unknown["trust_me"] = true.into();
     assert!(serde_json::from_value::<EvmPreparationConfig>(unknown).is_err());
 }
+
+#[test]
+fn base_split_is_optional_and_only_uses_the_base_target_list() {
+    let mut c = config();
+    let mut value = serde_json::to_value(&c).unwrap();
+    assert!(value["api"].get("base_v3_split_execution").is_none());
+    let target = "0x0000000000000000000000000000000000002090";
+    value["api"]["base_v3_split_execution"] =
+        json!({"evm:8453": {"target": target, "code_sha256": "ab".repeat(32)}});
+    c = serde_json::from_value(value.clone()).unwrap();
+    c.simulation.allowed_targets.push(target.into());
+    assert!(c.validate("dex-router").is_err()); // No Base chain.
+    c.chains[0].key = "evm:8453".into();
+    c.validate("dex-router").unwrap();
+    let executor = c.api.base_v3_split_execution["evm:8453"].clone();
+    c.api
+        .base_v3_split_execution
+        .insert("evm:1".into(), executor);
+    assert!(c.validate("dex-router").is_err());
+    c.api.base_v3_split_execution.remove("evm:1");
+    c.simulation.allowed_targets.clear();
+    assert!(c.validate("dex-router").is_err());
+    let mut profiles = serde_json::to_value(&c).unwrap();
+    profiles["simulation"]["evm_profiles"] = json!({
+        "evm:1": {"state_file": "eth.json", "allowed_targets": [target]},
+        "evm:8453": {"state_file": "base.json", "allowed_targets": []}
+    });
+    let wrong: Config = serde_json::from_value(profiles).unwrap();
+    assert_eq!(
+        wrong.validate("dex-router").unwrap_err().0,
+        "BASE_V3_SPLIT_EXECUTION_CONFIG"
+    );
+    for (key, invalid) in [
+        (
+            "target",
+            json!("0x0000000000000000000000000000000000000000"),
+        ),
+        ("target", json!("0xAB")),
+        ("code_sha256", json!("00".repeat(32))),
+        ("code_sha256", json!("AA".repeat(32))),
+        ("code_sha256", json!("ab")),
+    ] {
+        let mut entry = value["api"]["base_v3_split_execution"]["evm:8453"].clone();
+        entry[key] = invalid;
+        let bad: xone_config::BaseV3SplitExecutor = serde_json::from_value(entry).unwrap();
+        assert!(bad.validate().is_err());
+    }
+    value["api"]["base_v3_split_execution"]["evm:8453"]["extra"] = true.into();
+    assert!(serde_json::from_value::<Config>(value).is_err());
+}

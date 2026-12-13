@@ -24,7 +24,7 @@ fn api(pools: Vec<Pool>) -> Api {
 
 fn configured(pools: Vec<Pool>, splits: usize, parts: usize) -> Api {
     let snapshot = baseline(&pools[0].chain_key);
-    configured_snapshot(snapshot, pools, splits, parts, None)
+    configured_snapshot(snapshot, pools, splits, parts, None, None)
 }
 
 fn configured_snapshot(
@@ -33,6 +33,7 @@ fn configured_snapshot(
     splits: usize,
     parts: usize,
     max_evaluations: Option<usize>,
+    executor: Option<&xone_execution_plan::base_v3_split::Executor>,
 ) -> Api {
     let chain = &pools[0].chain_key;
     let mut cfg = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
@@ -43,6 +44,20 @@ fn configured_snapshot(
     cfg.config.routing.split_parts = parts;
     cfg.config.routing.max_allocation_evaluations = max_evaluations;
     cfg.config.api.quote_timeout_ms = 30000;
+    if let Some(executor) = executor {
+        assert_eq!(chain, BASE);
+        cfg.config
+            .simulation
+            .allowed_targets
+            .push(executor.target.clone());
+        cfg.config.api.base_v3_split_execution.insert(
+            BASE.into(),
+            xone_config::BaseV3SplitExecutor {
+                target: executor.target.clone(),
+                code_sha256: executor.code_sha256.clone(),
+            },
+        );
+    }
     let api = Api::new(cfg).unwrap();
     if let Some(state) = pools.iter().find_map(|p| p.lfj.as_ref()) {
         let block = &mut snapshot.reference.block;
@@ -494,7 +509,11 @@ async fn base_slipstream_rejects_unknown_origin_bad_code_and_aliases() {
     }
 }
 
-fn base_archive(parts: usize, max_evaluations: Option<usize>) -> (Api, [Pool; 2], Value) {
+fn base_archive(
+    parts: usize,
+    max_evaluations: Option<usize>,
+    executor: Option<&xone_execution_plan::base_v3_split::Executor>,
+) -> (Api, [Pool; 2], Value) {
     use sha2::{Digest, Sha256};
     let prestate: Value = serde_json::from_slice(
         &std::fs::read(std::env::var_os("XONE_BASE_PRESTATE").unwrap()).unwrap(),
@@ -547,6 +566,7 @@ fn base_archive(parts: usize, max_evaluations: Option<usize>) -> (Api, [Pool; 2]
         2,
         parts,
         max_evaluations,
+        executor,
     );
     (api, [first, other], block)
 }
@@ -554,7 +574,7 @@ fn base_archive(parts: usize, max_evaluations: Option<usize>) -> (Api, [Pool; 2]
 #[tokio::test]
 #[ignore = "requires XONE_GRID_REPORTS and XONE_BASE_PRESTATE from Base 63180533"]
 async fn archived_base_slipstream_and_uniswap_v3_beat_both_single_routes() {
-    let (api, [first, other], block) = base_archive(8, None);
+    let (api, [first, other], block) = base_archive(8, None, None);
     for (target, expected, output) in [
         (
             1_500_000_000,
@@ -612,9 +632,12 @@ async fn archived_base_bidirectional_limited_grid() {
 
 async fn check_base_grid(max_evaluations: Option<usize>, output: &str) {
     const PARTS: usize = 20;
-    let (api, pools, block) = base_archive(PARTS, max_evaluations);
-    let executor = std::env::var_os("XONE_BASE_SPLIT_EXECUTOR_JSON")
+    let compiled: Option<Value> = std::env::var_os("XONE_BASE_SPLIT_EXECUTOR_JSON")
         .map(|v| serde_json::from_str(v.to_str().unwrap()).unwrap());
+    let executor = compiled
+        .as_ref()
+        .map(|v| serde_json::from_value(v.get("config").unwrap_or(v).clone()).unwrap());
+    let (api, pools, block) = base_archive(PARTS, max_evaluations, executor.as_ref());
     let first = &pools[0];
     let mut rows = Vec::new();
     let mut missed = Vec::new();
@@ -753,9 +776,37 @@ async fn check_base_grid(max_evaluations: Option<usize>, output: &str) {
             let mut row = quote_evidence(&api, req, quote).await;
             if let Some(executor) = &executor {
                 row["bound"] = base_binding(&row["plan"], &pools, executor, exact_out);
+                let q = &row["response"];
+                if !reverse {
+                    rejected_base_builds(&api, q).await;
+                }
+                let build = base_post(&api, q, json!({}), 200, None).await;
+                assert_eq!(build["binding"], row["bound"]);
+                assert_eq!(build["transaction"], row["bound"]["transaction"]);
+                assert_eq!(build["callerApproval"]["requiredInput"], q["consumedIn"]);
+                assert_eq!(build["callerApproval"]["status"], "UNKNOWN");
+                assert_eq!(build["callerBalance"]["status"], "UNKNOWN");
+                if let Some(runtime) = compiled.as_ref().and_then(|v| v["runtime"].as_str()) {
+                    let funding = base_funding(&api, q, runtime, executor.target.clone()).await;
+                    assert_eq!(funding["binding"], build["binding"]);
+                    assert_eq!(funding["transaction"], build["transaction"]);
+                    row["fundingBuild"] = funding;
+                }
+                row["build"] = build;
             }
             rows.push(row);
         }
+    }
+    if executor.is_some() {
+        api.replica.suspend(BASE);
+        base_post(
+            &api,
+            &rows.last().unwrap()["response"],
+            json!({}),
+            409,
+            Some("SNAPSHOT_REORGED"),
+        )
+        .await;
     }
     if let Some(path) = std::env::var_os(output) {
         write_archive(path, &json!({"rows":rows}));
@@ -764,6 +815,180 @@ async fn check_base_grid(max_evaluations: Option<usize>, output: &str) {
         missed.is_empty(),
         "better feasible 98/2 allocations: {missed:?}"
     );
+}
+
+async fn base_post(api: &Api, q: &Value, body: Value, status: u16, error: Option<&str>) -> Value {
+    use axum::{
+        body::{to_bytes, Body},
+        http::Request,
+    };
+    use tower::ServiceExt;
+    let id = q["quoteId"].as_str().unwrap();
+    let response = api
+        .handler()
+        .oneshot(
+            Request::post(format!("/v1/quotes/{id}/build"))
+                .header("authorization", format!("Bearer {}", api.config.token))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let actual = response.status().as_u16();
+    let mut value: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 4 << 20).await.unwrap()).unwrap();
+    assert_eq!(actual, status, "build error: {}", value["error"]);
+    if let Some(code) = error {
+        assert_eq!(value["error"], code);
+        assert!(value.get("transaction").is_none());
+    } else {
+        let hash = value.as_object_mut().unwrap().remove("buildHash").unwrap();
+        assert_eq!(hash, xone_domain::hash(&value).unwrap());
+        value["buildHash"] = hash;
+        for key in [
+            "quoteId",
+            "quoteViewId",
+            "planHash",
+            "snapshotRef",
+            "executionBindingHash",
+        ] {
+            assert_eq!(value[key], q[key]);
+        }
+        for key in [
+            "ready",
+            "verified",
+            "signed",
+            "submitted",
+            "productionReady",
+            "independentExecutionVerified",
+        ] {
+            assert_eq!(value[key], false);
+        }
+        assert_eq!(value["requiresSignature"], true);
+        assert_eq!(value["opFees"]["status"], "UNKNOWN");
+    }
+    value
+}
+
+async fn rejected_base_builds(api: &Api, q: &Value) {
+    base_post(
+        api,
+        q,
+        json!({"checkBaseFunding":true}),
+        422,
+        Some("PREPARATION_RPC_NOT_CONFIGURED"),
+    )
+    .await;
+    for body in [
+        json!({"checkEvmSimulation":true}),
+        json!({"checkBaseFunding":true,"checkEvmSimulation":true}),
+        json!({"checkBaseFunding":true,"sharedDagCandidateHash":"a".repeat(64)}),
+    ] {
+        base_post(api, q, body, 400, Some("INVALID_BUILD_REQUEST")).await;
+    }
+    for missing in [true, false] {
+        let mut disabled = api.clone();
+        let config = &mut std::sync::Arc::make_mut(&mut disabled.config).config;
+        if missing {
+            config.api.base_v3_split_execution.clear();
+        } else {
+            config.simulation.allowed_targets.clear();
+        }
+        // With no split adapter the default exact-in path still calls simulation::verify.
+        let default_error = if missing && q["kind"] == "EXACT_IN" {
+            "INDEPENDENT_SIMULATION_UNAVAILABLE"
+        } else {
+            "EXECUTION_ADAPTER_UNSUPPORTED"
+        };
+        base_post(&disabled, q, json!({}), 422, Some(default_error)).await;
+        base_post(
+            &disabled,
+            q,
+            json!({"checkBaseFunding":true}),
+            422,
+            Some("EXECUTION_ADAPTER_UNSUPPORTED"),
+        )
+        .await;
+    }
+}
+
+// Only the pool archive is historical. Funding and executor deployment are local fixtures.
+async fn base_funding(api: &Api, q: &Value, runtime: &str, target: String) -> Value {
+    use axum::{routing::post, Json, Router};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut checked = api.clone();
+    let chain = &mut std::sync::Arc::make_mut(&mut checked.config).config.chains[0];
+    chain.rpc_urls = vec![format!("http://{}", listener.local_addr().unwrap())];
+    let genesis = format!("0x{}", "ab".repeat(32));
+    chain.genesis_hash = genesis.clone();
+    let block = &q["snapshotRef"]["block"];
+    let hash = block["hash"].clone();
+    let number = format!("0x{:x}", block["number_or_slot"].as_u64().unwrap());
+    let header = json!({"number":number,"hash":hash,"parentHash":block["parent_hash"],
+        "timestamp":format!("0x{:x}",block["timestamp_ms"].as_u64().unwrap()/1000),
+        "stateRoot":format!("0x{}","cd".repeat(32)), "baseFeePerGas":"0x1"});
+    let runtime = runtime.to_owned();
+    let caller = q["executionBinding"]["caller"].clone();
+    let owner_word = format!("{:0>64}", &caller.as_str().unwrap()[2..]);
+    let allowance_call = format!("0xdd62ed3e{owner_word}{:0>64}", &target[2..]);
+    let balance_call = format!("0x70a08231{owner_word}");
+    let token = q["executionBinding"]["sellToken"].clone();
+    let required: u128 = q["consumedIn"].as_str().unwrap().parse().unwrap();
+    let allowance = if q["kind"] == "EXACT_OUT" {
+        required
+    } else {
+        0
+    };
+    let stub = Router::new().route(
+        "/",
+        post(move |Json(req): Json<Value>| async move {
+            let params = &req["params"];
+            let mut response = json!({"jsonrpc":"2.0","id":req["id"]});
+            response["result"] = match req["method"].as_str().unwrap() {
+                "eth_chainId" => json!("0x2105"),
+                "eth_getBlockByNumber" if params[0] == "0x0" => {
+                    json!({"number":"0x0","hash":genesis})
+                }
+                "eth_getBlockByNumber" if params[0] == number => header,
+                "eth_getCode" | "eth_call" if params[1]["blockHash"] != hash => {
+                    response["error"] = json!({"code":-32000,"message":"unknown block"});
+                    return Json(response);
+                }
+                method => {
+                    assert_eq!(params[1], json!({"blockHash":hash,"requireCanonical":true}));
+                    match method {
+                        "eth_getCode" if params[0] == target => json!(runtime),
+                        "eth_getCode" if params[0] == caller => json!("0x"),
+                        "eth_call" if params[0]["to"] == token && params[0]["from"] == caller => {
+                            let amount = if params[0]["data"] == allowance_call {
+                                allowance
+                            } else {
+                                assert_eq!(params[0]["data"], balance_call);
+                                required
+                            };
+                            json!(format!("0x{amount:064x}"))
+                        }
+                        _ => panic!("unexpected RPC {method}"),
+                    }
+                }
+            };
+            Json(response)
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, stub).await.unwrap() });
+    let result = base_post(&checked, q, json!({"checkBaseFunding":true}), 200, None).await;
+    server.abort();
+    assert_eq!(result["deploymentVerified"], true);
+    assert_eq!(
+        result["callerBalance"]["observedBalance"],
+        required.to_string()
+    );
+    assert_eq!(
+        result["callerApproval"]["observedAllowance"],
+        allowance.to_string()
+    );
+    result
 }
 
 fn base_binding(
@@ -1325,7 +1550,7 @@ async fn archived_avalanche_lfj_v3_multihop() {
     let core = v3.v3.as_mut().unwrap();
     assert!(core.factory_code_sha256.is_empty() || core.factory_code_sha256 == AVAX_V3_HASH);
     core.factory_code_sha256 = AVAX_V3_HASH.into();
-    let api = configured_snapshot(snapshot, vec![lfj.clone(), v3.clone()], 2, 4, None);
+    let api = configured_snapshot(snapshot, vec![lfj.clone(), v3.clone()], 2, 4, None, None);
     let mut rows = vec![];
     for (first, last_pool, target) in [(&lfj, &v3, "1000000"), (&v3, &lfj, "1000")] {
         let mut req = request(AVAX, false);
