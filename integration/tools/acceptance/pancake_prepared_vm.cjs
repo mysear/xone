@@ -150,9 +150,9 @@ async function fixtureState({rpc, read, parent, block, p, contracts, pool, image
   };
 }
 
-// Independently commit the Ganache parent trie to the controlled quote height.
+// Independently commit Ganache tries to the controlled quote and child heights.
 // No Parlia signature or consensus validity is implied by this test header.
-function projectedHeader(parent, anchor) {
+function projectedHeader(parent, anchor, millis = 0) {
   const {RLP, keccak256, hexlify} = ethers.utils;
   const header = {
     parentHash:anchor.parent_hash, sha3Uncles:parent.sha3Uncles, miner:parent.miner,
@@ -160,7 +160,7 @@ function projectedHeader(parent, anchor) {
     receiptsRoot:parent.receiptsRoot, logsBloom:parent.logsBloom, difficulty:'0x2',
     number:hexValue(anchor.block_number), gasLimit:parent.gasLimit, gasUsed:parent.gasUsed,
     timestamp:hexValue(anchor.timestamp), extraData:'0x'+'ab'.repeat(97),
-    mixHash:word(0), nonce:parent.nonce, baseFeePerGas:parent.baseFeePerGas
+    mixHash:word(millis), nonce:parent.nonce, baseFeePerGas:parent.baseFeePerGas
   };
   const quantity = v => BigInt(v) === 0n ? '0x' : hexlify(BigInt(v));
   header.hash = keccak256(RLP.encode([
@@ -340,6 +340,10 @@ async function run({pool, timestamp, cases, wallet = false, proofs = false}) {
           if (source) {
             stage = 'projected source header';
             source.header = projectedHeader(parent, fixture.state_anchor);
+            const env = {...fixture.execution_environment, parent_hash:source.header.hash};
+            source.child = projectedHeader(block, env, 250);
+            source.orphan = projectedHeader(block, {...env, parent_hash:parent.hash}, 250);
+            source.replacement = projectedHeader(block, env, 251);
             stage = 'parent account proofs';
             for (const {address,storage} of fixture.accounts) {
               const slots = storage.map(s => s.slot);

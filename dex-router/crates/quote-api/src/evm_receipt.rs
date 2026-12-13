@@ -188,7 +188,8 @@ fn verify_bor_header(block: &Value) -> Result<()> {
     verify_header_hash(block, execution_header_tail(block), 0, None)
 }
 
-fn verify_bsc_header(block: &Value) -> Result<()> {
+/// Return the committed millisecond timestamp, including BSC's mixHash offset.
+fn verify_bsc_header(block: &Value) -> Result<u64> {
     let bad = || err("EVM_NODE_RECEIPT_MISMATCH");
     // BSC uses Geth's execution header encoding. Require a complete known
     // suffix through at most requestsHash, without inferring a fork by date.
@@ -227,7 +228,8 @@ fn verify_bsc_header(block: &Value) -> Result<()> {
         return Err(bad());
     }
     // Parlia includes validator and seal data. Match the BSC header sanity bound.
-    verify_header_hash(block, tail, tail.len(), Some(100 * 1024))
+    verify_header_hash(block, tail, tail.len(), Some(100 * 1024))?;
+    Ok(timestamp)
 }
 
 #[test]

@@ -3583,11 +3583,20 @@ async fn quote_options(
                         && configured.key == xone_execution_plan::pancake_v3::CHAIN
                         && xone_execution_plan::pancake_v3::supports_pool(pool, &cfg.token_code_sha256)
                 });
-                let pancake_local = pancake.is_some_and(|cfg| {
+                let pancake_template = pancake.is_some_and(|cfg| {
                     evm_backend.is_some_and(|backend| {
-                        backend.matches_snapshot(&v.reference, &configured.genesis_hash)
-                            && backend.covers_pancake_pool(pool, &cfg.token_code_sha256)
+                        backend.covers_pancake_pool(pool, &cfg.token_code_sha256)
                     })
+                });
+                let pancake_local = pancake_template && evm_backend.is_some_and(|backend| {
+                    backend.matches_snapshot(&v.reference, &configured.genesis_hash)
+                });
+                let pancake_refresh = pancake_template && evm_backend.is_some_and(|backend| {
+                    let template = backend.fixture();
+                    template.state_anchor.genesis_hash == xone_execution_plan::pancake_v3::GENESIS
+                        && template.execution_environment.chain_id == 56
+                        && template.execution_environment.fork == "shanghai"
+                        && pancake.is_some_and(|cfg| template.accounts.len().saturating_add(6) <= cfg.max_calls)
                 });
                 let evm_local = router_local || pancake_local;
                 let evm_preparation = admission.is_admin() && (evm_preparation || pancake.is_some());
@@ -3637,7 +3646,10 @@ async fn quote_options(
                     entry["execution"]["evmRouter"] =
                         evm_preparation::describe_router(&api, pool).map_err(failure)?;
                 }
-                if pancake_local {
+                if pancake_refresh {
+                    entry["execution"]["pancakeBlockContextRefresh"] = true.into();
+                }
+                if pancake_local || pancake_refresh {
                     entry["execution"]["localSimulationModel"] =
                         xone_simulation::evm_fixture::PANCAKE_V3_SIMULATOR_VERSION.into();
                 }

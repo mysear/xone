@@ -129,6 +129,34 @@ a different block. The configured bundle stays unchanged. Require
 `sourceAccountProofs.refreshed` to be true for this request and use the
 returned `bundleHash` to identify the actual input to the worker.
 
+To reuse the template at a different quote height, request a block context
+refresh as well. The RPC must already have the direct successor of the
+quoted block. A missing successor fails the request.
+
+```json
+{
+  "checkPancakeSourceState": true,
+  "checkPancakeSourceHeader": true,
+  "refreshPancakeSourceState": true,
+  "refreshPancakeBlockContext": true
+}
+```
+
+The quoted block H remains fixed. The Router rebuilds the source anchor
+from H, verifies the H+1 header and its parent link, and checks both headers
+again after fetching account proofs. Budget for two extra block reads and
+an additional proof if the fee recipient is missing from the template.
+The worker uses the successor's timestamp, fee recipient, gas limit, base
+fee and mix hash in its local Shanghai environment. Only H is supplied for
+historical block hash reads. Missing contract code and storage keys still
+require a new template.
+
+Require `sourceAccountProofs.executionContext` with scope
+`H_PLUS_ONE_SHANGHAI_PROJECTION` and authority `HASH_VERIFIED_BSC_HEADER`.
+Check that its parent hash matches the quote and its base fee and coinbase
+match the worker result. The successor supplies block fields only. This
+replay does not establish inclusion, ordering, BSC consensus rules or finality.
+
 Check `apiPreparationHash`, `rpcPreparationHash`, `bindingHash` and
 `preparedExecution` against the reviewed transaction. A successful result
 describes execution against `PROVIDED_LOCAL_STATE`. Its fee scope is

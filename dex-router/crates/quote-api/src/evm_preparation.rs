@@ -578,6 +578,8 @@ struct PreparedSimulationRequest {
     check_pancake_source_header: bool,
     #[serde(default)]
     refresh_pancake_source_state: bool,
+    #[serde(default)]
+    refresh_pancake_block_context: bool,
 }
 
 /// Explicitly execute the cached RPC-prepared transaction in the configured local bank.
@@ -611,6 +613,7 @@ pub(super) async fn simulate(
     };
     if (options.check_pancake_source_header && !options.check_pancake_source_state)
         || (options.refresh_pancake_source_state && !options.check_pancake_source_header)
+        || (options.refresh_pancake_block_context && !options.refresh_pancake_source_state)
     {
         return Err(failure(err("INVALID_SIMULATION_REQUEST")));
     }
@@ -660,7 +663,8 @@ pub(super) async fn simulate(
         preparation::check_ordered_quote(&api, &id, &cached).map_err(failure)?;
         let anchor = &backend.fixture().state_anchor;
         if (!options.refresh_pancake_source_state && anchor.state_root.as_ref() != Some(root))
-            || anchor.base_fee_per_gas.as_ref() != Some(&input.funding.base_fee_per_gas)
+            || (!options.refresh_pancake_block_context
+                && anchor.base_fee_per_gas.as_ref() != Some(&input.funding.base_fee_per_gas))
         {
             return Err(failure(err("SIMULATION_ANCHOR_MISMATCH")));
         }
@@ -670,7 +674,8 @@ pub(super) async fn simulate(
         .map_err(failure)?;
     let proofs = if options.check_pancake_source_state {
         if !backend.uses_pancake_router()
-            || !backend.matches_snapshot(&cached.view().reference, pancake_v3::GENESIS)
+            || (!options.refresh_pancake_block_context
+                && !backend.matches_snapshot(&cached.view().reference, pancake_v3::GENESIS))
         {
             return Err(failure(err("SIMULATION_ANCHOR_MISMATCH")));
         }
@@ -706,6 +711,10 @@ pub(super) async fn simulate(
                 backend.fixture(),
                 options.check_pancake_source_header,
                 refresh_root,
+                options.refresh_pancake_block_context.then_some((
+                    &cached.view().reference.block,
+                    &input.funding.base_fee_per_gas,
+                )),
             ),
         )
         .await

@@ -3,6 +3,9 @@
 use super::*;
 use xone_simulation::evm_fixture::SimulationOutcome;
 
+#[path = "pancake_context.rs"]
+mod pancake_context;
+
 pub(super) async fn check(
     original: &Api,
     mut snapshot: Snapshot,
@@ -10,7 +13,7 @@ pub(super) async fn check(
     case: &Value,
     row: &Value,
     worker: &Path,
-) -> (Value, Value) {
+) -> (Value, Value, Value) {
     let source = &row["source"];
     let header = &source["header"];
     let hash_id = header["hash"].as_str().unwrap();
@@ -155,8 +158,11 @@ pub(super) async fn check(
     check_fees(&out, row, &case["prepared"], &prepared);
     let verified = json!({"quote":quote, "chain":chain_options(&server).await, "prepared":prepared,
         "request":case["request"], "fees":case["fees"], "evidence":evidence});
-    let refreshed = check_refresh(&api, &rpc, &verified, &path, source, bundle, worker).await;
-    (verified, refreshed)
+    let refreshed =
+        check_refresh(&api, &rpc, &verified, &path, source, bundle.clone(), worker).await;
+    let context =
+        pancake_context::check(&api, &rpc, &refreshed, &path, source, bundle, worker).await;
+    (verified, refreshed, context)
 }
 
 // Keep the quote and execution block fixed, but deliberately supply stale

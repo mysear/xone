@@ -64,6 +64,8 @@ struct Bank {
     proofs: Value,
     proof_reads: usize,
     after_proofs: Option<Value>,
+    child: Option<(Value, Value)>,
+    child_reads: usize,
     pool: Pool,
     codes: Codes,
     anchor: Value,
@@ -113,6 +115,17 @@ impl Rpc {
 
     pub fn proof_reads(&self) -> usize {
         self.bank.lock().unwrap().proof_reads
+    }
+
+    pub fn child_headers(&self, first: &Value, second: &Value) {
+        let mut bank = self.bank.lock().unwrap();
+        bank.child = Some((first.clone(), second.clone()));
+        bank.child_reads = 0;
+        bank.proof_reads = 0;
+    }
+
+    pub fn child_reads(&self) -> usize {
+        self.bank.lock().unwrap().child_reads
     }
 
     pub fn observe(&self, observation: Option<Observation>) {
@@ -243,6 +256,18 @@ impl Bank {
                 }
                 self.header.clone()
             }
+            "eth_getBlockByNumber" if self.child.is_some() => {
+                let h =
+                    u64::from_str_radix(&self.header["number"].as_str().unwrap()[2..], 16).unwrap();
+                assert_eq!(params, &json!([format!("0x{:x}", h + 1), false]));
+                let (first, second) = self.child.as_ref().unwrap();
+                self.child_reads += 1;
+                if self.child_reads == 1 {
+                    first.clone()
+                } else {
+                    second.clone()
+                }
+            }
             "eth_getProof" => {
                 assert_eq!(params[2], self.header["number"]);
                 let proof = &self.proofs[target.as_str().unwrap()];
@@ -338,6 +363,8 @@ pub async fn serve(pool: &Pool, snapshot: &SnapshotRef, codes: Codes, base_fee: 
         proofs: Value::Null,
         proof_reads: 0,
         after_proofs: None,
+        child: None,
+        child_reads: 0,
         pool: pool.clone(),
         codes,
         anchor: json!({"blockHash":b.hash,"requireCanonical":true}),

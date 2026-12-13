@@ -9,7 +9,7 @@ import {evmPreparationMatches,evmPreparedEvidenceMatches,evmPreparedSimulationAv
 const directory=process.env.XONE_PANCAKE_PREP_DIR;
 assert(directory,'XONE_PANCAKE_PREP_DIR is required');
 const rows=[];
-for(const mode of ['proof','header','refresh']){
+for(const mode of ['proof','header','refresh','context']){
   const name='pancake-'+mode+'.json';
   const cases=parseQuoteResponse(await readFile(resolve(directory,name),'utf8'));
   assert.equal(cases.length,4);
@@ -18,25 +18,45 @@ for(const mode of ['proof','header','refresh']){
 const modes=new Set();
 let rejected=0;
 for(const {quote,chain,request,fees,prepared,evidence,mode} of rows){
-  const header=mode!=='proof',refresh=mode==='refresh';
+  const context=mode==='context',header=mode!=='proof',refresh=mode==='refresh'||context;
   modes.add(quote.kind+request.sellToken+mode);
   assert(evmPreparedSimulationAvailable(quote,chain));
   assert(await evmPreparationMatches(prepared,quote,request,chain,fees));
   const digest=createHash('sha256').update(Buffer.from(prepared.unsignedTransaction.slice(2),'hex')).digest('hex');
-  const matches=(e,selected=true,verifyHeader=header,hydrate=refresh)=>evmPreparedEvidenceMatches(quote,prepared,e,digest,selected,verifyHeader,hydrate);
+  const matches=(e,selected=true,verifyHeader=header,hydrate=refresh,project=context)=>evmPreparedEvidenceMatches(quote,prepared,e,digest,selected,verifyHeader,hydrate,project);
   assert(await matches(evidence));
   assert.equal(await matches(evidence,false),false);
   assert.equal(await matches(evidence,true,!header),false);
   assert.equal(await matches(evidence,true,header,!refresh),false);
   assert.equal(await matches(evidence,true,header,String(refresh)),false);
-  rejected+=4;
+  assert.equal(await matches(evidence,true,header,refresh,!context),false);
+  assert.equal(await matches(evidence,true,header,refresh,String(context)),false);
+  rejected+=6;
   const {sourceAccountProofs:proof,...plain}=evidence;
   assert.equal(await matches(plain),false);
   assert.equal(await matches(plain,false,true),false);
   rejected+=2;
   const flip=s=>s.slice(0,-1)+(s.endsWith('0')?'1':'0');
   const authority=header?'RPC_OBSERVED_HEADER_STATE_ROOT':'HASH_VERIFIED_HEADER_STATE_ROOT';
+  if(context){
+    const stale=structuredClone(chain);
+    assert.equal(stale.pools[0].execution.evmIndependentLocalSimulation,false);
+    stale.pools[0].execution.pancakeBlockContextRefresh=false;
+    assert.equal(evmPreparedSimulationAvailable(quote,stale),false);
+    const c=proof.executionContext;
+    for(const change of [
+      {scope:'H_PLUS_ONE_HEADER_FIELDS'},{authority:'RPC'},{parentHash:flip(c.parentHash)},
+      {blockHash:c.parentHash},{blockHash:'0x'+'00'.repeat(32)},{blockNumber:c.blockNumber+1},
+      {timestamp:0},{timestamp:quote.validity.expiresAtMs},{gasLimit:1},{gasLimit:'99999999'},
+      {baseFee:String(BigInt(c.baseFee)+1n)},{coinbase:flip(c.coinbase)},
+      {prevrandao:'0x'+'ff'.repeat(32)},{prevrandao:'0x0'}
+    ]){
+      assert.equal(await matches({...plain,sourceAccountProofs:{...proof,executionContext:{...c,...change}}}),false);
+      rejected++;
+    }
+  }
   for(const change of [
+    {executionContext:context?undefined:{}},{executionContext:null},
     {blockHash:flip(proof.blockHash)},{stateRoot:flip(proof.stateRoot)},
     {scope:'ACCOUNTS_ONLY'},{authority},{authority,headerHashVerified:!header},
     {headerHashVerified:!header},{headerHashVerified:undefined},{headerHashVerified:String(header)},
@@ -48,5 +68,5 @@ for(const {quote,chain,request,fees,prepared,evidence,mode} of rows){
     rejected++;
   }
 }
-assert.equal(modes.size,12);
+assert.equal(modes.size,16);
 console.log(JSON.stringify({passed:rows.length,rejected}));

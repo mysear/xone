@@ -1477,7 +1477,9 @@ export async function evmPreparationMatches(p,q,fields,chain,fees) {
 
 export function evmPreparedSimulationAvailable(quote,chain) {
   const pools=evmPreparationPools(quote,chain);
-  return pools.length>0 && pools.every(p=>p.execution?.evmIndependentLocalSimulation===true);
+  return pools.length>0 && (pools.every(p=>p.execution?.evmIndependentLocalSimulation===true)||
+    (quote.chainKey==='evm:56'&&pools.length===1&&pools[0].protocol==='pancake-v3'&&
+      pools[0].execution?.pancakeBlockContextRefresh===true));
 }
 // Both Pancake directions use the same flat preparation. Router02 ExactOut
 // additionally commits to an outer envelope containing the output target.
@@ -1528,7 +1530,22 @@ async function pancakeWorkerMatches(q,p,e) {
 
 // The Router checks the trie proofs. The browser can check their reported
 // scope against both header reads in the reviewed RPC preparation.
-function pancakeSourceMatches(quote,preparation,proof,checkHeader,refresh) {
+function pancakeContextMatches(block,preparation,evidence,context) {
+  return context?.scope==='H_PLUS_ONE_SHANGHAI_PROJECTION'&&context.authority==='HASH_VERIFIED_BSC_HEADER'&&
+    context.parentHash===block.hash&&typeof context.blockHash==='string'&&context.blockHash!==block.hash&&
+    /^0x(?!0{64}$)[a-f0-9]{64}$/.test(context.blockHash)&&
+    isHeight(context.blockNumber)&&BigInt(context.blockNumber)===BigInt(block.number_or_slot)+1n&&
+    isHeight(context.timestamp)&&BigInt(context.timestamp)*1000n>=BigInt(block.timestamp_ms)&&
+    BigInt(context.timestamp)<BigInt(preparation.binding.context.deadline_ms)/1000n&&
+    isHeight(context.gasLimit)&&BigInt(context.gasLimit)>=BigInt(preparation.feeContext.gas_limit)&&
+    typeof context.coinbase==='string'&&/^0x[a-f0-9]{40}$/.test(context.coinbase)&&context.coinbase===evidence.executionCoinbase&&
+    context.coinbase!==preparation.binding.context.caller&&
+    context.baseFee===evidence.executionBaseFee&&
+    typeof context.prevrandao==='string'&&/^0x[a-f0-9]{64}$/.test(context.prevrandao)&&BigInt(context.prevrandao)<1000n;
+}
+
+function pancakeSourceMatches(quote,preparation,evidence,checkHeader,refresh,context) {
+  const proof=evidence.sourceAccountProofs;
   const block=quote.snapshotRef.block;
   const height=evmQuantity(block.number_or_slot);
   const headers=preparation.rpcObservations.filter(r=>r.method==='eth_getBlockByNumber'&&
@@ -1540,11 +1557,12 @@ function pancakeSourceMatches(quote,preparation,proof,checkHeader,refresh) {
     proof.blockHash===block.hash&&/^0x(?!0{64}$)[a-f0-9]{64}$/.test(proof.stateRoot)&&
     headers.length===2&&headers.every(({result})=>result.number===height&&
       result.hash===block.hash&&result.stateRoot===proof.stateRoot)&&
-    Number.isSafeInteger(proof.accounts)&&proof.accounts>=6&&proof.accounts<=252&&
+    (context?pancakeContextMatches(block,preparation,evidence,proof.executionContext):proof.executionContext===undefined)&&
+    Number.isSafeInteger(proof.accounts)&&proof.accounts>=6&&proof.accounts<=(context?250:252)&&
     Number.isSafeInteger(proof.storageSlots)&&proof.storageSlots>0&&proof.storageSlots<=65536;
 }
 
-export async function evmPreparedEvidenceMatches(quote,preparation,evidence,unsignedHash,checkPancakeSourceState=false,checkPancakeSourceHeader=false,refreshPancakeSourceState=false) {
+export async function evmPreparedEvidenceMatches(quote,preparation,evidence,unsignedHash,checkPancakeSourceState=false,checkPancakeSourceHeader=false,refreshPancakeSourceState=false,refreshPancakeBlockContext=false) {
   const kind=quote?.kind||'EXACT_IN';
   const route=quote?.routes?.[0];
   const pancake=(route?.path??route)?.edges?.[0]?.protocol==='pancake-v3';
@@ -1567,12 +1585,13 @@ export async function evmPreparedEvidenceMatches(quote,preparation,evidence,unsi
     && evidence.outcome?.actual_input_consumed===quote.consumedIn
     && evidence.outcome?.actual_buy_amount===quote.grossBuyAmount
     && result.simulation?.actual_buy_amount===quote.grossBuyAmount)) return false;
-  if (![checkPancakeSourceState,checkPancakeSourceHeader,refreshPancakeSourceState].every(v=>typeof v==='boolean')) return false;
+  if (![checkPancakeSourceState,checkPancakeSourceHeader,refreshPancakeSourceState,refreshPancakeBlockContext].every(v=>typeof v==='boolean')) return false;
+  if (refreshPancakeBlockContext&&!refreshPancakeSourceState) return false;
   if (refreshPancakeSourceState&&!checkPancakeSourceHeader) return false;
   if (!checkPancakeSourceState && (checkPancakeSourceHeader||evidence.sourceAccountProofs!==undefined)) return false;
   if (!pancake) return !checkPancakeSourceState;
   try {
-    if (checkPancakeSourceState && !pancakeSourceMatches(quote,preparation,evidence.sourceAccountProofs,checkPancakeSourceHeader,refreshPancakeSourceState)) return false;
+    if (checkPancakeSourceState && !pancakeSourceMatches(quote,preparation,evidence,checkPancakeSourceHeader,refreshPancakeSourceState,refreshPancakeBlockContext)) return false;
     return await pancakeWorkerMatches(quote,preparation,evidence);
   } catch (error) {
     if (error instanceof TypeError || error instanceof RangeError || error instanceof SyntaxError) return false;

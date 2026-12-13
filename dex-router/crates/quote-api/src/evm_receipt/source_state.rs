@@ -7,7 +7,8 @@ use alloy_trie::{proof::verify_proof, Nibbles, TrieAccount};
 use crate::transaction_lifecycle::primary_rpc_with_budget;
 use xone_execution_plan::pancake_v3;
 use xone_simulation::evm_fixture::{
-    FixtureAccount, FixtureState, StorageEntry, BEACON_ROOTS_ADDRESS,
+    ExecutionEnvironment, FixtureAccount, FixtureBlockHash, FixtureState, StateAnchor, StorageEntry,
+    BEACON_ROOTS_ADDRESS,
 };
 
 fn mismatch() -> xone_domain::Error {
@@ -153,7 +154,7 @@ async fn account_proof_at(
 /// Verifies account state against the observed source header and checks the
 /// header hash and fixture ancestry on Polygon Bor.
 pub(crate) async fn verify_trident_accounts(api: &Api, fixture: &FixtureState) -> Result<Value> {
-    let (evidence, _) = verify_fixture_accounts(api, fixture, None, false, None).await?;
+    let (evidence, _) = verify_fixture_accounts(api, fixture, None, false, None, None).await?;
     Ok(evidence)
 }
 
@@ -165,6 +166,7 @@ pub(crate) async fn verify_pancake_accounts(
     fixture: &FixtureState,
     check_header: bool,
     refresh_root: Option<&str>,
+    block_context: Option<(&xone_domain::BlockRef, &xone_domain::Amount)>,
 ) -> Result<(Value, Option<FixtureState>)> {
     let config = api.config.config.api.pancake_v3_preparation.as_ref()
         .ok_or_else(|| err("EVM_PREPARATION_NOT_CONFIGURED"))?;
@@ -172,21 +174,43 @@ pub(crate) async fn verify_pancake_accounts(
     if anchor.chain_key != pancake_v3::CHAIN || anchor.genesis_hash != pancake_v3::GENESIS
         || (refresh_root.is_some() && !check_header)
         || refresh_root.or(anchor.state_root.as_deref()).is_none()
-        || anchor.base_fee_per_gas.is_none()
+        || (block_context.is_none() && anchor.base_fee_per_gas.is_none())
         || fixture.execution_environment.chain_id != 56 || fixture.accounts.is_empty()
     {
         return Err(mismatch());
     }
-    // Chain ID, genesis, H, one proof per account and a canonical re-read of H.
-    if fixture.accounts.len().saturating_add(4) > config.max_calls {
+    // Chain ID, genesis, one proof per account and two reads of each header.
+    let overhead = if block_context.is_some() { 6 } else { 4 };
+    if fixture.accounts.len().saturating_add(overhead) > config.max_calls {
         return Err(err("EVM_RPC_CALL_BUDGET"));
     }
+    let successor = if let Some((block, fee)) = block_context {
+        if block.chain_key != pancake_v3::CHAIN || block.timestamp_ms % 1000 != 0
+            || fixture.execution_environment.fork != "shanghai"
+        {
+            return Err(mismatch());
+        }
+        let anchor = StateAnchor {
+            chain_key: block.chain_key.clone(),
+            genesis_hash: anchor.genesis_hash.clone(),
+            block_number: block.number_or_slot,
+            block_hash: block.hash.clone(),
+            parent_hash: block.parent_hash.clone(),
+            timestamp: block.timestamp_ms / 1000,
+            state_root: Some(refresh_root.ok_or_else(mismatch)?.to_owned()),
+            base_fee_per_gas: Some(fee.clone()),
+        };
+        Some((anchor, config.max_calls - overhead))
+    } else {
+        None
+    };
     verify_fixture_accounts(
         api,
         fixture,
         Some(config.max_response_bytes),
         check_header,
         refresh_root,
+        successor,
     )
     .await
 }
@@ -197,8 +221,9 @@ async fn verify_fixture_accounts(
     mut bytes_left: Option<usize>,
     check_bsc_header: bool,
     refresh_root: Option<&str>,
+    successor: Option<(StateAnchor, usize)>,
 ) -> Result<(Value, Option<FixtureState>)> {
-    let anchor = &fixture.state_anchor;
+    let anchor = successor.as_ref().map_or(&fixture.state_anchor, |(anchor, _)| anchor);
     let chain = &anchor.chain_key;
     let height = format!("0x{:x}", anchor.block_number);
     let (chain_id, genesis, source) = if let Some(left) = bytes_left.as_mut() {
@@ -231,9 +256,9 @@ async fn verify_fixture_accounts(
             return Err(mismatch());
         }
     }
-    if check_bsc_header {
-        verify_bsc_header(&source).map_err(|_| mismatch())?;
-    } else if chain == "evm:137" {
+    let source_ms = check_bsc_header.then(|| verify_bsc_header(&source)).transpose()
+        .map_err(|_| mismatch())?;
+    if chain == "evm:137" {
         verify_bor_header(&source)?;
         super::ancestors::verify(api, chain, fixture, &source).await?;
     }
@@ -250,8 +275,25 @@ async fn verify_fixture_accounts(
         state.state_anchor.state_root = Some(root.to_owned());
         state
     });
+    if let Some((_, max_accounts)) = &successor {
+        let state = refreshed.as_mut().ok_or_else(mismatch)?;
+        state.state_anchor = anchor.clone();
+        let number = anchor.block_number.checked_add(1).ok_or_else(mismatch)?;
+        let child = primary_rpc_with_budget(
+            api, chain, "eth_getBlockByNumber", json!([format!("0x{number:x}"), false]),
+            bytes_left.as_mut(),
+        ).await?;
+        project_bsc_child(state, &child, source_ms.ok_or_else(mismatch)?, number)
+            .map_err(|_| mismatch())?;
+        if state.accounts.len() > *max_accounts {
+            return Err(err("EVM_RPC_CALL_BUDGET"));
+        }
+    }
     let mut slots = 0usize;
-    for (index, account) in fixture.accounts.iter().enumerate() {
+    let accounts = refreshed.as_ref().unwrap_or(fixture).accounts.len();
+    for index in 0..accounts {
+        let account = &refreshed.as_ref().unwrap_or(fixture).accounts[index];
+        slots += account.storage.len();
         // Providers may accept only a height for eth_getProof. The contents
         // must still verify cryptographically against the pinned state root.
         let (proved, proof) = account_proof_at(
@@ -271,6 +313,7 @@ async fn verify_fixture_accounts(
         if let Some(state) = &mut refreshed {
             apply_proof(&mut state.accounts[index], proved, &proof)?;
         } else {
+            let account = &fixture.accounts[index];
             let proved = proved.unwrap_or_default();
             if proved.nonce != account.nonce
                 || proved.balance != U256::from_be_bytes(account.balance.to_be_bytes()?)
@@ -279,7 +322,6 @@ async fn verify_fixture_accounts(
             }
             verify_storage(proved.storage_root, &account.storage, &proof)?;
         }
-        slots += account.storage.len();
     }
     let after = primary_rpc_with_budget(
         api, chain, "eth_getBlockByNumber", json!([height, false]), bytes_left.as_mut(),
@@ -297,12 +339,80 @@ async fn verify_fixture_accounts(
         "authority": if header_hash_verified { "HASH_VERIFIED_HEADER_STATE_ROOT" } else { "RPC_OBSERVED_HEADER_STATE_ROOT" },
         "headerHashVerified":header_hash_verified,
         "blockHash":anchor.block_hash,"stateRoot":source["stateRoot"],
-        "accounts":fixture.accounts.len(),"storageSlots":slots,
+        "accounts":accounts,"storageSlots":slots,
     });
     if refreshed.is_some() {
         evidence["refreshed"] = true.into();
     }
+    if successor.is_some() {
+        let env = &refreshed.as_ref().ok_or_else(mismatch)?.execution_environment;
+        let child = primary_rpc_with_budget(
+            api, chain, "eth_getBlockByNumber", json!([format!("0x{:x}", env.block_number), false]),
+            bytes_left.as_mut(),
+        ).await?;
+        if child["hash"] != env.block_hash || verify_bsc_header(&child).is_err() {
+            return Err(err("EVM_NODE_RECEIPT_REORGED"));
+        }
+        evidence["executionContext"] = json!({
+            "scope":"H_PLUS_ONE_SHANGHAI_PROJECTION","authority":"HASH_VERIFIED_BSC_HEADER",
+            "blockHash":env.block_hash,"parentHash":env.parent_hash,"blockNumber":env.block_number,
+            "coinbase":env.coinbase,"baseFee":env.base_fee,"timestamp":env.timestamp,
+            "gasLimit":env.gas_limit,"prevrandao":env.prevrandao,
+        });
+    }
     Ok((evidence, refreshed))
+}
+
+// Bind only the fields used by the Shanghai simulator. The child header does
+// not prove a Parlia seal, canonical finality or inclusion of the proposed swap.
+fn project_bsc_child(
+    state: &mut FixtureState,
+    child: &Value,
+    source_ms: u64,
+    number: u64,
+) -> Result<()> {
+    let anchor = &state.state_anchor;
+    let gas_limit = quantity_u64(&child["gasLimit"])?;
+    if verify_bsc_header(child)? <= source_ms
+        || quantity_u64(&child["number"])? != number
+        || child["parentHash"] != anchor.block_hash
+        || child["hash"] == anchor.block_hash
+        || gas_limit == 0 || quantity_u64(&child["gasUsed"])? > gas_limit
+    {
+        return Err(mismatch());
+    }
+    let field = |key: &str| child[key].as_str().map(str::to_owned).ok_or_else(mismatch);
+    state.execution_environment = ExecutionEnvironment {
+        chain_id: 56,
+        fork: "shanghai".into(),
+        block_number: number,
+        block_hash: field("hash")?,
+        parent_hash: anchor.block_hash.clone(),
+        timestamp: quantity_u64(&child["timestamp"])?,
+        coinbase: field("miner")?,
+        gas_limit,
+        base_fee: quantity(&child["baseFeePerGas"])?,
+        prevrandao: field("mixHash")?,
+        excess_blob_gas: None,
+        parent_beacon_block_root: None,
+    };
+    state.block_hashes = vec![FixtureBlockHash {
+        number: anchor.block_number,
+        hash: anchor.block_hash.clone(),
+    }];
+    let coinbase = &state.execution_environment.coinbase;
+    if !state.accounts.iter().any(|row| row.address == *coinbase) {
+        // The account loop must prove this address against H before dispatch.
+        state.accounts.push(FixtureAccount {
+            address: coinbase.clone(),
+            exists: false,
+            balance: xone_domain::Amount::zero(),
+            nonce: 0,
+            code: "0x".into(),
+            storage: Vec::new(),
+        });
+    }
+    Ok(())
 }
 
 /// Bind the block fields used by the local Trident replay to the Bor successor.

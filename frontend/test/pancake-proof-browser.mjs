@@ -10,7 +10,7 @@ const {chromium}=createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE||'
 const frontend=fileURLToPath(new URL('../',import.meta.url));
 const origin='http://127.0.0.1:18479';
 const cases=[];
-for(const mode of ['proof','header','refresh']){
+for(const mode of ['proof','header','refresh','context']){
   const name='pancake-'+mode+'.json';
   const rows=parseQuoteResponse(await readFile(path.join(process.env.XONE_PANCAKE_PREP_DIR,name),'utf8'));
   assert.equal(rows.length,4);
@@ -20,7 +20,7 @@ const browser=await chromium.launch({headless:true,channel:process.env.XONE_CHRO
 const errors=[],results=[];
 try{
   for(const {chain,request,quote,prepared,evidence,mode} of cases){
-    const header=mode!=='proof',refresh=mode==='refresh';
+    const context=mode==='context',header=mode!=='proof',refresh=mode==='refresh'||context;
     const page=await browser.newPage({viewport:{width:390,height:844},locale:'zh-CN'});
     page.setDefaultTimeout(8000);
     page.on('pageerror',error=>errors.push(error.message));
@@ -65,13 +65,19 @@ try{
     await page.fill('#recipient',request.recipient);
     await page.click('#prepareButton');
     await choice.waitFor();
-    assert.equal(await choice.inputValue(),'local');
+    assert.equal(await choice.inputValue(),context?'context':'local');
     const status=page.locator('#preparation');
     const simulate=()=>page.click('#independentButton');
-    await simulate();
-    await status.filter({hasText:'未请求 RPC 状态证明'}).waitFor();
-    await choice.selectOption(mode);
-    if(refresh){
+    if(!context){
+      await simulate();
+      await status.filter({hasText:'未请求 RPC 状态证明'}).waitFor();
+      await choice.selectOption(mode);
+    }
+    if(context){
+      assert.deepEqual(await choice.evaluate(s=>[...s.options].filter(o=>!o.disabled).map(o=>o.value)),['context']);
+      const {executionContext,...verified}=proof;
+      response={...plain,sourceAccountProofs:verified};
+    }else if(refresh){
       const {refreshed,...verified}=proof;
       assert.equal(refreshed,true);
       response={...plain,sourceAccountProofs:verified};
@@ -83,15 +89,17 @@ try{
     await simulate();
     await status.filter({hasText:'独立模拟失败'}).waitFor();
     // A response requested before a selection change cannot publish success.
-    let release;
-    response=new Promise(resolve=>{release=resolve;});
-    const started=page.waitForRequest(origin+target);
-    await simulate();
-    await started;
-    await choice.selectOption(refresh?'header':header?'proof':'local');
-    release(evidence);
-    await choice.selectOption(mode);
-    assert.match(await status.textContent(),/模拟模式已变化/);
+    if(!context){
+      let release;
+      response=new Promise(resolve=>{release=resolve;});
+      const started=page.waitForRequest(origin+target);
+      await simulate();
+      await started;
+      await choice.selectOption(refresh?'header':header?'proof':'local');
+      release(evidence);
+      await choice.selectOption(mode);
+      assert.match(await status.textContent(),/模拟模式已变化/);
+    }
     response=evidence;
     await simulate();
     await status.filter({hasText:header?'已核对报价区块头哈希，未验证共识和最终性':'未独立验证区块头'}).waitFor();
@@ -100,17 +108,21 @@ try{
     assert(summary.includes('执行费 '+evidence.fees.evmFeeWei+' wei'));
     assert(summary.includes('生产资格未开放'));
     assert.equal(summary.includes('已用证明刷新本次模拟状态'),refresh);
+    assert.equal(summary.includes('仅按上海规则投影模拟'),context);
     const wanted={checkPancakeSourceState:true};
     if(header) wanted.checkPancakeSourceHeader=true;
     if(refresh) wanted.refreshPancakeSourceState=true;
-    assert.deepEqual(calls,[null,wanted,wanted,wanted]);
-    await choice.selectOption('local');
-    assert.match(await status.textContent(),/模拟模式已变化/);
-    await choice.selectOption('refresh');
+    if(context) wanted.refreshPancakeBlockContext=true;
+    assert.deepEqual(calls,context?[wanted,wanted]:[null,wanted,wanted,wanted]);
+    if(!context){
+      await choice.selectOption('local');
+      assert.match(await status.textContent(),/模拟模式已变化/);
+      await choice.selectOption('refresh');
+    }
     await page.fill('#evmGasLimit','499999');
     assert(await choice.isHidden());
     assert.equal(await choice.inputValue(),'local');
-    results.push({kind:quote.kind,forward:request.sellToken===chain.pools[0].token0,header,refresh,requests:calls.length});
+    results.push({kind:quote.kind,forward:request.sellToken===chain.pools[0].token0,header,refresh,context,requests:calls.length});
     await page.close();
   }
   assert.deepEqual(errors,[]);
