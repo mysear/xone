@@ -1,4 +1,4 @@
-//! Accounting for one isolated WAVAX/USDC swap in the local LFJ replay.
+//! Accounting for WAVAX/USDC swaps in a local LFJ replay.
 //! The modeled tokens emit no events. The pair's per-bin Swap events,
 //! signed transaction and before/after balances must all agree. The caller
 //! supplies trusted binding and VM observations, not proofs of inclusion.
@@ -10,6 +10,11 @@ use xone_domain::{
 };
 use xone_execution_plan::Transaction;
 use xone_execution_preparation::{evm_native_cost, evm_rpc::LfjFees};
+
+mod ledger;
+
+/// Maximum number of complete signed swap observations accepted per local replay.
+pub const MAX_BLOCK_ORDERS: usize = 256;
 
 const PAIR: &str = "0xd446eb1660f766d533beceef890df7a69d26f7d1";
 const WAVAX: &str = "0xb31f66aa3c1e785363f0875a1b74e27b85fd66c7";
@@ -161,7 +166,7 @@ fn decode(binding: &Value) -> Result<Swap> {
 
 // Match the v2.1 decoder in chain-parser-go. Each bin credits the input
 // net of protocol fees, with X in the low half of each packed word.
-fn swaps(receipt: &Value, swap: &Swap, success: bool) -> Result<()> {
+fn swaps(receipt: &Value, swap: &Swap, success: bool, next_log: &mut u64) -> Result<()> {
     let logs = receipt["logs"].as_array().ok_or_else(bad)?;
     if !success {
         return if logs.is_empty() { Ok(()) } else { Err(bad()) };
@@ -175,11 +180,11 @@ fn swaps(receipt: &Value, swap: &Swap, success: bool) -> Result<()> {
     ]);
     let (mut spent, mut received) = (0u128, 0u128);
     let mut previous = None;
-    for (i, log) in logs.iter().enumerate() {
+    for log in logs {
         if log["address"] != PAIR
             || log["topics"] != topics
             || log.get("removed").is_some_and(|v| v != false)
-            || number(&log["logIndex"])? != i as u64
+            || number(&log["logIndex"])? != *next_log
             || [
                 "blockHash",
                 "blockNumber",
@@ -191,6 +196,7 @@ fn swaps(receipt: &Value, swap: &Swap, success: bool) -> Result<()> {
         {
             return Err(bad());
         }
+        *next_log = next_log.checked_add(1).ok_or_else(bad)?;
         let raw = data::<192>(&log["data"])?;
         let bin = u32::from_be_bytes(raw[28..32].try_into().map_err(|_| bad())?);
         if raw[..29] != [0; 29]
@@ -236,6 +242,13 @@ fn swaps(receipt: &Value, swap: &Swap, success: bool) -> Result<()> {
     Ok(())
 }
 
+/// An externally signed order in the same position as its transaction in the block.
+pub struct Order<'a> {
+    pub binding: &'a Value,
+    pub fees: &'a LfjFees,
+    pub signed: &'a str,
+}
+
 /// Reconcile one locally mined transaction. The block must contain exactly
 /// that transaction, so unrelated changes cannot explain any balance delta.
 pub fn reconcile(
@@ -244,108 +257,205 @@ pub fn reconcile(
     signed: &str,
     observation: &Value,
 ) -> Result<Value> {
-    check(binding, fees, signed, observation).map_err(|_| bad())
+    let order = Order {
+        binding,
+        fees,
+        signed,
+    };
+    let mut reports = check(
+        &[order],
+        observation,
+        std::slice::from_ref(observation),
+        true,
+    )
+    .map_err(|_| bad())?;
+    reports.pop().ok_or_else(bad)
 }
 
-fn check(binding: &Value, fees: &LfjFees, signed: &str, observation: &Value) -> Result<Value> {
-    let swap = decode(binding)?;
-    let block = &observation["block"];
-    let transaction = &observation["transaction"];
-    let receipt = &observation["receipt"];
-    let tx_hash = text(&receipt["transactionHash"])?;
-    let nonce = authenticated_lfj_call(&swap.tx, fees, tx_hash, signed)?.nonce;
-    let success = match text(&receipt["status"])? {
-        "0x1" => true,
-        "0x0" => false,
-        _ => return Err(bad()),
-    };
-    let gas = number(&receipt["gasUsed"])?;
-    let base_fee = quantity(&block["baseFeePerGas"])?;
-    let cost = evm_native_cost::measured_native_cost(
-        gas,
-        fees.gas_limit,
-        &base_fee,
-        &fees.max_fee_per_gas,
-        Some(&fees.max_priority_fee_per_gas),
-    )?;
-    if data::<32>(&block["hash"])? == [0; 32]
-        || number(&block["number"])? == 0
-        || number(&block["timestamp"])? > swap.deadline
-        || block["transactions"] != json!([tx_hash])
-        || number(&block["gasUsed"])? != gas
-        || number(&block["gasLimit"])? < fees.gas_limit
-        || gas < swap.intrinsic
-        || !matches!(receipt.get("contractAddress"), Some(Value::Null))
-        || number(&receipt["cumulativeGasUsed"])? != gas
-        || quantity(&receipt["effectiveGasPrice"])? != cost.effective_gas_price
-    {
-        return Err(bad());
-    }
-    for v in [transaction, receipt] {
-        if v["blockHash"] != block["hash"]
-            || v["blockNumber"] != block["number"]
-            || v["transactionIndex"] != "0x0"
-            || v["type"] != "0x2"
-            || v["from"] != swap.tx.from
-            || v["to"] != swap.tx.to
+/// Reconcile a complete local block containing only signed LFJ orders. Each
+/// row projects the same block boundary balances onto the addresses it uses.
+/// Unknown or omitted transactions cannot be attributed to a swap.
+pub fn reconcile_block(orders: &[Order<'_>], observation: &Value) -> Result<Vec<Value>> {
+    let rows = observation["rows"].as_array().ok_or_else(bad)?;
+    check(orders, observation, rows, false).map_err(|_| bad())
+}
+
+struct Cursor<'a> {
+    block: &'a Value,
+    gas_used: u64,
+    next_log: u64,
+    index: usize,
+}
+
+struct Execution {
+    swap: Swap,
+    nonce: u64,
+    success: bool,
+    cost: evm_native_cost::NativeCost,
+    gas: u64,
+}
+
+impl<'a> Cursor<'a> {
+    fn new(block: &'a Value, count: usize) -> Result<Self> {
+        if count == 0
+            || block["transactions"].as_array().ok_or_else(bad)?.len() != count
+            || data::<32>(&block["hash"])? == [0; 32]
+            || number(&block["number"])? == 0
         {
             return Err(bad());
         }
+        Ok(Self {
+            block,
+            gas_used: 0,
+            next_log: 0,
+            index: 0,
+        })
     }
-    if transaction["hash"] != tx_hash
-        || number(&transaction["chainId"])? != 43114
-        || number(&transaction["nonce"])? != nonce
-        || transaction["value"] != "0x0"
-        || transaction["input"] != swap.tx.data
-        || transaction["accessList"] != json!([])
-        || number(&transaction["gas"])? != fees.gas_limit
-        || quantity(&transaction["gasPrice"])? != cost.effective_gas_price
-        || quantity(&transaction["maxFeePerGas"])? != fees.max_fee_per_gas
-        || quantity(&transaction["maxPriorityFeePerGas"])? != fees.max_priority_fee_per_gas
-    {
-        return Err(bad());
-    }
-    swaps(receipt, &swap, success)?;
-    let before = &observation["before"];
-    let after = &observation["after"];
-    let native = decimal(&before["native"])?;
-    evm_native_cost::validate_maximum_funding(&cost, &native)?;
-    if before["nonce"] != nonce.to_string()
-        || after["nonce"] != nonce.checked_add(1).ok_or_else(bad)?.to_string()
-        || decimal(&after["native"])?.0 + &cost.execution_fee.0 != native.0
-    {
-        return Err(bad());
-    }
-    let (spent, received) = if success {
-        if decimal(&before["allowance"])? != swap.input {
+
+    fn finish(self) -> Result<()> {
+        if self.gas_used != number(&self.block["gasUsed"])? {
             return Err(bad());
         }
-        (swap.input, swap.output)
-    } else {
-        (Amount::zero(), Amount::zero())
-    };
-    for (key, delta, increase) in [
-        ("payerSell", &spent, false),
-        ("allowance", &spent, false),
-        ("poolSell", &spent, true),
-        ("poolBuy", &received, false),
-        ("recipientBuy", &received, true),
-    ] {
-        let (low, high) = if increase {
-            (before, after)
-        } else {
-            (after, before)
+        Ok(())
+    }
+
+    fn execute(
+        &mut self,
+        order: &Order<'_>,
+        transaction: &Value,
+        receipt: &Value,
+    ) -> Result<Execution> {
+        let swap = decode(order.binding)?;
+        let block = self.block;
+        let fees = order.fees;
+        let tx_hash = text(&receipt["transactionHash"])?;
+        let nonce = authenticated_lfj_call(&swap.tx, fees, tx_hash, order.signed)?.nonce;
+        let success = match text(&receipt["status"])? {
+            "0x1" => true,
+            "0x0" => false,
+            _ => return Err(bad()),
         };
-        if decimal(&low[key])?.0 + &delta.0 != decimal(&high[key])?.0 {
+        let gas = number(&receipt["gasUsed"])?;
+        let base_fee = quantity(&block["baseFeePerGas"])?;
+        let cost = evm_native_cost::measured_native_cost(
+            gas,
+            fees.gas_limit,
+            &base_fee,
+            &fees.max_fee_per_gas,
+            Some(&fees.max_priority_fee_per_gas),
+        )?;
+        if number(&block["timestamp"])? > swap.deadline
+            || block["transactions"][self.index] != tx_hash
+            || number(&block["gasLimit"])?
+                < self.gas_used.checked_add(fees.gas_limit).ok_or_else(bad)?
+            || gas < swap.intrinsic
+            || !matches!(receipt.get("contractAddress"), Some(Value::Null))
+            || number(&receipt["cumulativeGasUsed"])?
+                != self.gas_used.checked_add(gas).ok_or_else(bad)?
+            || quantity(&receipt["effectiveGasPrice"])? != cost.effective_gas_price
+        {
             return Err(bad());
         }
+        for v in [transaction, receipt] {
+            if v["blockHash"] != block["hash"]
+                || v["blockNumber"] != block["number"]
+                || number(&v["transactionIndex"])? != self.index as u64
+                || v["type"] != "0x2"
+                || v["from"] != swap.tx.from
+                || v["to"] != swap.tx.to
+            {
+                return Err(bad());
+            }
+        }
+        if transaction["hash"] != tx_hash
+            || number(&transaction["chainId"])? != 43114
+            || number(&transaction["nonce"])? != nonce
+            || transaction["value"] != "0x0"
+            || transaction["input"] != swap.tx.data
+            || transaction["accessList"] != json!([])
+            || number(&transaction["gas"])? != fees.gas_limit
+            || quantity(&transaction["gasPrice"])? != cost.effective_gas_price
+            || quantity(&transaction["maxFeePerGas"])? != fees.max_fee_per_gas
+            || quantity(&transaction["maxPriorityFeePerGas"])? != fees.max_priority_fee_per_gas
+        {
+            return Err(bad());
+        }
+        swaps(receipt, &swap, success, &mut self.next_log)?;
+        self.gas_used += gas;
+        self.index += 1;
+        Ok(Execution {
+            swap,
+            nonce,
+            success,
+            cost,
+            gas,
+        })
     }
-    Ok(json!({
-        "scope":"LOCAL_SINGLE_TRANSACTION_BLOCK", "finalized":false,
-        "bindingHash":binding["binding_hash"],"transactionHash":tx_hash,
-        "blockHash":block["hash"],"observationHash":hash(observation)?,
-        "status": if success {"SUCCEEDED"} else {"REVERTED"},
-        "spent":spent,"received":received,"gasUsed":gas.to_string(),
-        "nativeFee":cost.execution_fee,"effectiveGasPrice":cost.effective_gas_price
-    }))
+}
+
+fn check(
+    orders: &[Order<'_>],
+    observation: &Value,
+    rows: &[Value],
+    single: bool,
+) -> Result<Vec<Value>> {
+    if orders.len() != rows.len() || orders.len() > MAX_BLOCK_ORDERS {
+        return Err(bad());
+    }
+    let block = &observation["block"];
+    let mut cursor = Cursor::new(block, orders.len())?;
+    let mut executions = Vec::with_capacity(rows.len());
+    for (order, row) in orders.iter().zip(rows) {
+        for key in ["executor", "pool_state_hashes"] {
+            if order.binding[key] != orders[0].binding[key] {
+                return Err(bad());
+            }
+        }
+        executions.push(cursor.execute(order, &row["transaction"], &row["receipt"])?);
+        // Ganache may expose transaction-local indices in its receipt RPC.
+        // If preserved separately, check them in addition to global eth_getLogs order.
+        if let Some(indices) = row.get("receiptLogIndices") {
+            let indices = indices.as_array().ok_or_else(bad)?;
+            if indices.len() != row["receipt"]["logs"].as_array().ok_or_else(bad)?.len() {
+                return Err(bad());
+            }
+            for (i, index) in indices.iter().enumerate() {
+                if number(index)? != i as u64 {
+                    return Err(bad());
+                }
+            }
+        }
+    }
+    cursor.finish()?;
+    ledger::reconcile(&executions, rows)?;
+
+    let digest = hash(observation)?;
+    let mut reports = Vec::with_capacity(rows.len());
+    for (i, execution) in executions.into_iter().enumerate() {
+        let Execution {
+            swap,
+            success,
+            cost,
+            gas,
+            ..
+        } = execution;
+        let (spent, received) = if success {
+            (swap.input, swap.output)
+        } else {
+            (Amount::zero(), Amount::zero())
+        };
+        let mut report = json!({
+            "scope":if single {"LOCAL_SINGLE_TRANSACTION_BLOCK"} else {"LOCAL_LFJ_BLOCK"}, "finalized":false,
+            "bindingHash":orders[i].binding["binding_hash"],"transactionHash":block["transactions"][i],
+            "blockHash":block["hash"],"observationHash":digest,
+            "status": if success {"SUCCEEDED"} else {"REVERTED"},
+            "spent":spent,"received":received,"gasUsed":gas.to_string(),
+            "nativeFee":cost.execution_fee,"effectiveGasPrice":cost.effective_gas_price
+        });
+        if !single {
+            report["transactionIndex"] = json!(i.to_string());
+        }
+        reports.push(report);
+    }
+    Ok(reports)
 }

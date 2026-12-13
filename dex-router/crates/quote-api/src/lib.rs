@@ -15,6 +15,7 @@ mod evm_request;
 mod exact_out;
 mod execution_binding;
 mod execution_receipts;
+pub use execution_receipts::LfjReplayJournal;
 mod failure_fees;
 pub mod historical_quote;
 mod lfj_execution;

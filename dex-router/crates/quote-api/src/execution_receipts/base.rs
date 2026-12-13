@@ -183,7 +183,7 @@ impl Journal {
         if old.as_ref().map_or(0, |r| r.revision) != expected_revision {
             return Err(err(CONFLICT));
         }
-        if old.is_none() && self.records.len() + self.base_records.len() >= MAX_RECORDS {
+        if old.is_none() && self.record_count() >= MAX_RECORDS {
             return Err(err("RECEIPT_JOURNAL_LIMIT"));
         }
         (record.revision, record.reorganizations) = record.next(old.as_ref())?;

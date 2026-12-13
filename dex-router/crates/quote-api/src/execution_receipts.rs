@@ -10,7 +10,9 @@ use std::{
 use xone_domain::{err, hash, Result};
 use xone_execution_plan::Context;
 mod base;
+mod lfj;
 pub(crate) use base::BaseRecord;
+pub use lfj::LfjReplayJournal;
 
 const MAX_RECORDS: usize = 4096;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -86,11 +88,14 @@ struct Entry<T> {
 enum StoredReceipt {
     Solana(Box<Receipt>),
     Base(BaseRecord),
+    Lfj(lfj::Record),
 }
 pub struct Journal {
     file: File,
     records: BTreeMap<String, Receipt>,
     base_records: BTreeMap<(String, String), BaseRecord>,
+    lfj_records: BTreeMap<u64, lfj::Record>,
+    lfj_blocks: BTreeMap<String, String>,
     sequence: u64,
     last_hash: String,
     max_pending: usize,
@@ -98,6 +103,9 @@ pub struct Journal {
     healthy: bool,
 }
 impl Journal {
+    fn record_count(&self) -> usize {
+        self.records.len() + self.base_records.len() + self.lfj_records.len()
+    }
     pub fn open(path: &Path, max_pending: usize) -> Result<Self> {
         if !(1..=256).contains(&max_pending) {
             return Err(err("RECEIPT_JOURNAL_LIMIT"));
@@ -159,6 +167,8 @@ impl Journal {
             file,
             records: BTreeMap::new(),
             base_records: BTreeMap::new(),
+            lfj_records: BTreeMap::new(),
+            lfj_blocks: BTreeMap::new(),
             sequence: 0,
             last_hash: "0".repeat(64),
             max_pending,
@@ -194,8 +204,9 @@ impl Journal {
                     journal.records.insert(r.signature.clone(), *r);
                 }
                 StoredReceipt::Base(r) => journal.restore_base(r)?,
+                StoredReceipt::Lfj(r) => journal.restore_lfj(r)?,
             }
-            if journal.records.len() + journal.base_records.len() > MAX_RECORDS {
+            if journal.record_count() > MAX_RECORDS {
                 return Err(err("RECEIPT_JOURNAL_LIMIT"));
             }
             journal.sequence = entry.sequence;
@@ -250,7 +261,7 @@ impl Journal {
             }
             return Ok((existing.clone(), false));
         }
-        if self.records.len() + self.base_records.len() >= MAX_RECORDS
+        if self.record_count() >= MAX_RECORDS
             || self
                 .records
                 .values()

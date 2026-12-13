@@ -2032,6 +2032,14 @@ Base 63,180,533 复查了 35 份压缩归档与 21 份同存储根 JSON。Uniswa
 
 使用受控代币和本地出块的实际费用，未向外部节点发送签名原文。核账限定隔离单交易块。真实网络的交易包含性、最终性、多交易块余额归因、回执恢复及 LFJ 与 V3 组合仍待推进。现场验收后置。
 
+### 真实兑换第十四轮（2026-12-13）
+
+[LFJ 整块核账](dex-router/crates/simulation/src/lfj_settlement.rs) 按实际交易顺序合并[共享账户与池余额](dex-router/crates/simulation/src/lfj_settlement/ledger.rs)，逐笔验证签名、事件序号、累计 Gas、nonce 和费用。[本地回执日志](dex-router/crates/quote-api/src/execution_receipts/lfj.rs) 按高度保存整块核账摘要，使用修订号防止旧结果覆盖，不写入签名原文。
+
+[专项复验](integration/artifacts/local/execution-round14.YEd0xD/final222.log) 修正 Ganache 恢复挖矿多出空块的问题，逐次回退后核对起点高度和哈希。同六笔临时签名订单在两个同高区块分别 1 成功 5 回滚、4 成功 2 回滚，收付与费用一致。隔离单笔和整块分别拒绝 210 和 36 次变异。日志验证三次修订、两次同高替换、重启后拒绝篡改旧分支、无效末笔不落盘、恢复未写完的末行及拒绝完整损坏记录。原池六单、42 次异常拒绝、3 项 Python 和 [Base 双向签名](integration/artifacts/local/execution-round14.YEd0xD/base222.log) 通过。[统一回归](integration/artifacts/local/execution-round14.YEd0xD/regress222.log) 309 项通过、0 失败、36 项默认忽略，LFJ 与 Base 上述专项已另跑。
+
+仅覆盖受控完整 LFJ 区块，同一执行器和报价池状态，最多 256 笔，持久化另受单条 65,536 字节上限约束。未验证任意主网混合交易块、分叉选择或最终性。LFJ 与 V3 组合仍待开发，现场验收后置。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)
