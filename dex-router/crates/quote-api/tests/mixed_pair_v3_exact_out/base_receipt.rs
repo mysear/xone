@@ -26,6 +26,12 @@ enum Case {
     Success,
     Reverted,
     Absent,
+    Pending,
+    PendingRace,
+    MissingWire,
+    ChangedWire,
+    PendingField(&'static str),
+    PendingGas(u64),
     WrongSignature,
     WrongTxRoot,
     WrongReceiptRoot,
@@ -364,6 +370,8 @@ fn balance_rpc(method: &str, params: &Value, block: &Value, ctx: &Value, amounts
     }
 }
 
+#[path = "base_pending.rs"]
+mod pending;
 #[path = "base_witness.rs"]
 mod witness;
 use witness::Head;
@@ -412,6 +420,7 @@ impl Mock<'_> {
             mined(self.q, self.build, self.wire, case, tail.as_deref());
         let amounts = balances(self.q, l1, case);
         let expected_block = block["hash"].clone();
+        let pending_tx = pending::transaction(self, case);
         let expected_balances = amounts.clone();
         let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = calls.clone();
@@ -442,11 +451,18 @@ impl Mock<'_> {
                     }
                     "eth_getTransactionReceipt" => {
                         assert_eq!(params, &json!([block["transactions"][1]]));
-                        if case == Absent {
-                            Value::Null
-                        } else {
-                            receipts[1].clone()
+                        match case {
+                            PendingRace if reads.fetch_add(1, Ordering::Relaxed) > 0 => {
+                                receipts[1].clone()
+                            }
+                            Absent | Pending | PendingRace | MissingWire | ChangedWire
+                            | PendingField(_) | PendingGas(_) => Value::Null,
+                            _ => receipts[1].clone(),
                         }
+                    }
+                    "eth_getTransactionByHash" => {
+                        assert_eq!(params, &json!([block["transactions"][1]]));
+                        pending_tx
                     }
                     "eth_getBlockByNumber" if params[0] == "finalized" => {
                         assert_eq!(params, &json!(["finalized", false]));
@@ -478,7 +494,11 @@ impl Mock<'_> {
                     }
                     "eth_getRawTransactionByHash" => {
                         assert_eq!(params, &json!([block["transactions"][1]]));
-                        json!(raw_tx)
+                        match case {
+                            MissingWire => Value::Null,
+                            ChangedWire => json!(format!("{raw_tx}00")),
+                            _ => json!(raw_tx),
+                        }
                     }
                     "eth_getCode" => {
                         assert_eq!(
@@ -723,17 +743,15 @@ pub(super) async fn verify(
         }
     }
     let genesis = format!("0x{}", "ab".repeat(32));
-    witness::verify(
-        api,
-        Mock {
-            q,
-            runtime,
-            build,
-            wire: &original,
-            genesis: &genesis,
-        },
-    )
-    .await;
+    let mock = Mock {
+        q,
+        runtime,
+        build,
+        wire: &original,
+        genesis: &genesis,
+    };
+    pending::verify(api, &mock, key).await;
+    witness::verify(api, mock).await;
     println!(
         "synthetic Base {}: empty-cache success, revert, absent and 13 rejected receipt cases; {} journal and balance cases",
         q["kind"],recovery.len()

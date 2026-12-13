@@ -2,7 +2,7 @@
 //! restores the binding, never a cached answer or a finality claim.
 use super::{
     base_split::{binding_digest, binding_value, digest},
-    err, json, quantity, quantity_u64, receipt_hex, rpc, Api, Result, Value,
+    err, json, quantity_u64, receipt_hex, rpc, transactions, Api, Result, Value,
 };
 use crate::{
     failure, local_simulation::Failure, read_execution_request, simulation_failure, Bucket,
@@ -20,9 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 use xone_config::LfjSingleExecutor;
-use xone_simulation::lfj_settlement::{
-    reconcile_pending, reconcile_receipt, validate_receipt_binding,
-};
+use xone_simulation::lfj_settlement::{reconcile_receipt, validate_receipt_binding};
 
 mod balances;
 mod coreth;
@@ -213,55 +211,6 @@ async fn query_nodes(
     Ok(primary)
 }
 
-// A node can lose the transaction or mine it between reads. Authenticate the
-// envelope independently, then reject a receipt that appeared during lookup.
-async fn pending(api: &Api, request: &ReceiptRequest) -> Result<Value> {
-    let hash = &request.transaction_hash;
-    let tx = rpc(api, CHAIN, "eth_getTransactionByHash", json!([hash])).await?;
-    let mut summary = Value::Null;
-    if !tx.is_null() {
-        let call = &request.binding["transaction"];
-        if tx["hash"] != *hash
-            || tx["type"] != "0x2"
-            || tx["chainId"] != "0xa86a"
-            || tx["from"] != call["from"]
-            || tx["to"] != call["to"]
-            || tx["input"] != call["data"]
-            || tx["value"] != "0x0"
-            || tx.get("accessList").is_some_and(|v| v != &json!([]))
-            || ["blockHash", "blockNumber", "transactionIndex"]
-                .iter()
-                .any(|key| tx.get(*key) != Some(&Value::Null))
-        {
-            return Err(err(MISMATCH));
-        }
-        let raw = rpc(api, CHAIN, "eth_getRawTransactionByHash", json!([hash])).await?;
-        summary = reconcile_pending(
-            hash,
-            raw.as_str().ok_or_else(|| err(MISMATCH))?,
-            &request.binding,
-        )
-        .map_err(|_| err(MISMATCH))?;
-        for (field, signed) in [
-            ("nonce", "nonce"),
-            ("gas", "gasLimit"),
-            ("maxFeePerGas", "maxFeePerGas"),
-            ("maxPriorityFeePerGas", "maxPriorityFeePerGas"),
-        ] {
-            if summary[signed] != quantity(&tx[field]).map_err(|_| err(MISMATCH))?.to_string() {
-                return Err(err(MISMATCH));
-            }
-        }
-    }
-    if !rpc(api, CHAIN, "eth_getTransactionReceipt", json!([hash]))
-        .await?
-        .is_null()
-    {
-        return Err(err(MISMATCH));
-    }
-    Ok(summary)
-}
-
 async fn query(
     api: &Api,
     request: &ReceiptRequest,
@@ -298,7 +247,7 @@ async fn query(
             return Err(err(MISMATCH));
         }
         if request.check_pending {
-            result["pending"] = pending(api, request).await?;
+            result["pending"] = transactions::pending(api, CHAIN, tx, &request.binding).await?;
             if !result["pending"].is_null() {
                 result["status"] = json!("PENDING");
             }

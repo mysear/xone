@@ -38,6 +38,8 @@ struct ReceiptRequest {
     #[serde(default)]
     check_witness: bool,
     #[serde(default)]
+    check_pending: bool,
+    #[serde(default)]
     persist: bool,
 }
 
@@ -142,6 +144,7 @@ async fn observe(api: &Api, request: ReceiptRequest, deadline: Instant) -> Resul
         binding_hash,
         mut check_balances,
         mut check_witness,
+        mut check_pending,
         persist,
     } = request;
     if !persist {
@@ -151,6 +154,7 @@ async fn observe(api: &Api, request: ReceiptRequest, deadline: Instant) -> Resul
             &mut binding,
             check_balances,
             check_witness,
+            check_pending,
         )
         .await;
     }
@@ -178,6 +182,7 @@ async fn observe(api: &Api, request: ReceiptRequest, deadline: Instant) -> Resul
             binding = record.binding;
         }
         check_balances |= record.check_balances;
+        check_pending |= record.check_pending;
         record.revision
     } else if recovered {
         return Err(err("RECEIPT_NOT_FOUND"));
@@ -193,6 +198,7 @@ async fn observe(api: &Api, request: ReceiptRequest, deadline: Instant) -> Resul
         &mut binding,
         check_balances,
         check_witness,
+        check_pending,
     )
     .await?;
     result["genesisHash"] = json!(genesis);
@@ -211,7 +217,8 @@ async fn observe(api: &Api, request: ReceiptRequest, deadline: Instant) -> Resul
         result["witnessCheckpoint"] = point;
     }
     result["journal"] = json!({"revision":saved.revision, "reorganizations":saved.reorganizations,
-        "checkBalances":saved.check_balances, "checkWitness":check_witness, "recovered":recovered});
+        "checkBalances":saved.check_balances, "checkWitness":check_witness,
+        "checkPending":saved.check_pending, "recovered":recovered});
     Ok(result)
 }
 
@@ -230,6 +237,7 @@ async fn query(
     binding: &mut Value,
     check_balances: bool,
     check_witness: bool,
+    check_pending: bool,
 ) -> Result<Value> {
     let config = &api.config.config;
     let executor = config
@@ -258,8 +266,15 @@ async fn query(
     base_settlement::validate_binding(binding)
         .map_err(|_| err("BASE_V3_SPLIT_BINDING_MISMATCH"))?;
     if !check_witness {
-        let (result, _) =
-            query_node(api, transaction_hash, binding, executor, check_balances).await?;
+        let (result, _) = query_node(
+            api,
+            transaction_hash,
+            binding,
+            executor,
+            check_balances,
+            check_pending,
+        )
+        .await?;
         return Ok(result);
     }
     let url = &config.api.base_receipt_witness_rpc;
@@ -286,8 +301,22 @@ async fn query(
         std::cmp::Ordering::Greater => secondary.confirm_on(api).await?,
     };
     let (observation, corroborating) = tokio::try_join!(
-        query_node(api, transaction_hash, binding, executor, true),
-        query_node(&witness, transaction_hash, binding, executor, true),
+        query_node(
+            api,
+            transaction_hash,
+            binding,
+            executor,
+            true,
+            check_pending
+        ),
+        query_node(
+            &witness,
+            transaction_hash,
+            binding,
+            executor,
+            true,
+            check_pending
+        ),
     )?;
     if observation != corroborating {
         return Err(err(DISAGREE));
@@ -369,6 +398,7 @@ async fn query_node(
     binding: &Value,
     executor: &xone_config::BaseV3SplitExecutor,
     check_balances: bool,
+    check_pending: bool,
 ) -> Result<(Value, Option<Checkpoint>)> {
     let chain = base_chain(api)?;
     if quantity_u64(&rpc(api, BASE, "eth_chainId", json!([])).await?)? != 8453 {
@@ -395,7 +425,16 @@ async fn query_node(
         "blockHash":receipt["blockHash"], "blockNumber":receipt["blockNumber"],
         "transactionIndex":receipt["transactionIndex"], "status":"NOT_OBSERVED", "settlement":null,
     });
+    if check_pending {
+        result["pending"] = Value::Null;
+    }
     if receipt.is_null() {
+        if check_pending {
+            result["pending"] = transactions::pending(api, BASE, transaction_hash, binding).await?;
+            if !result["pending"].is_null() {
+                result["status"] = json!("PENDING");
+            }
+        }
         return Ok((result, None));
     }
     if receipt["transactionHash"] != transaction_hash

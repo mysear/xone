@@ -147,7 +147,7 @@ fn address(value: &str) -> Result<Vec<u8>> {
 }
 /// Baseline EIP-2930 call cost with an empty access list. Chain adapters must
 /// additionally validate their active hardfork, calldata floor and L2 fees.
-pub(crate) fn intrinsic_gas_lower_bound(data: &str) -> Result<u64> {
+pub fn intrinsic_gas_lower_bound(data: &str) -> Result<u64> {
     let bytes = hex::decode(
         data.strip_prefix("0x")
             .ok_or_else(|| err("PREPARATION_EVM_DATA"))?,

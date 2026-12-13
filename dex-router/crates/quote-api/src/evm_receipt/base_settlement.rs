@@ -7,9 +7,10 @@ use super::{
 use futures_util::future::try_join_all;
 use std::collections::{BTreeMap, BTreeSet};
 use xone_execution_preparation::{
-    evm_rpc::base_split_deposit_parameters, op_chain_cost as cost, op_packed_cost as packed,
+    evm::intrinsic_gas_lower_bound, evm_native_cost, evm_rpc::base_split_deposit_parameters,
+    op_chain_cost as cost, op_packed_cost as packed,
 };
-use xone_simulation::op_transaction::authenticate_user;
+use xone_simulation::op_transaction::{authenticate_user, AuthenticatedUser};
 
 const WETH: &str = "0x4200000000000000000000000000000000000006";
 const USDC: &str = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913";
@@ -390,17 +391,15 @@ impl Settlement {
     }
 }
 
-pub(super) fn reconcile(
-    block: &Value,
-    receipt: &Value,
-    parameters: &packed::PackedParameters,
+fn signed_swap(
+    hash: &Value,
     wire: &[u8],
     binding: &Value,
-) -> Result<Settlement> {
+) -> Result<(AuthenticatedUser, Swap, cost::Address)> {
     let payer = receipt_bytes::<20>(&binding["transaction"]["from"])?;
     let user = authenticate_user(
         8453,
-        receipt_bytes::<32>(&receipt["transactionHash"])?.into(),
+        receipt_bytes::<32>(hash)?.into(),
         payer.into(),
         wire,
         MAX_BYTES,
@@ -412,6 +411,41 @@ pub(super) fn reconcile(
     }
     let target = format!("{:#x}", env.transact_to.to().ok_or_else(bad)?);
     let swap = decode(&env.data, &target, binding)?;
+    Ok((user, swap, payer))
+}
+
+// Only signed limits are available before inclusion. Jovian L1 and operator
+// charges require the block's deposit parameters and the execution receipt.
+pub(super) fn reconcile_pending(hash: &str, wire: &str, binding: &Value) -> Result<Value> {
+    let body = wire
+        .strip_prefix("0x")
+        .filter(|s| s.len() <= MAX_BYTES * 2 && !s.bytes().any(|b| b.is_ascii_uppercase()))
+        .ok_or_else(bad)?;
+    let wire = hex::decode(body).map_err(|_| bad())?;
+    let (user, _, _) = signed_swap(&json!(hash), &wire, binding)?;
+    let env = user.environment();
+    let data = binding["transaction"]["data"].as_str().ok_or_else(bad)?;
+    if env.gas_limit < intrinsic_gas_lower_bound(data)? {
+        return Err(bad());
+    }
+    let cap = Amount::from_be_bytes(&env.gas_price.to_be_bytes::<32>())?;
+    evm_native_cost::reserve(env.gas_limit, &cap)?;
+    let tip = env.gas_priority_fee.ok_or_else(bad)?;
+    Ok(json!({
+        "nonce":env.nonce.ok_or_else(bad)?.to_string(), "gasLimit":env.gas_limit.to_string(),
+        "maxFeePerGas":cap, "maxPriorityFeePerGas":Amount::from_be_bytes(&tip.to_be_bytes::<32>())?
+    }))
+}
+
+pub(super) fn reconcile(
+    block: &Value,
+    receipt: &Value,
+    parameters: &packed::PackedParameters,
+    wire: &[u8],
+    binding: &Value,
+) -> Result<Settlement> {
+    let (user, swap, payer) = signed_swap(&receipt["transactionHash"], wire, binding)?;
+    let env = user.environment();
     let timestamp = quantity_u64(&block["timestamp"])?;
     let (mut result, spent, received) = settlement(&swap, receipt, timestamp)?;
     let gas_used = quantity_u64(&receipt["gasUsed"])?;

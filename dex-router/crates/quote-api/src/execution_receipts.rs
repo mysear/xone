@@ -681,6 +681,46 @@ mod tests {
     }
 
     #[test]
+    fn base_pending_terms_survive_eviction_and_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("base-pending");
+        let mut journal = Journal::open(&path, 1).unwrap();
+        let (binding, original) = base_observation("pending");
+        journal.base_record(&binding, &original, false, 0).unwrap();
+        let mut absent = original.clone();
+        absent["pending"] = Value::Null;
+        let mut pending = absent.clone();
+        pending["status"] = "PENDING".into();
+        pending["pending"] = json!({"nonce":"3","gasLimit":"600000",
+            "maxFeePerGas":"1000000000","maxPriorityFeePerGas":"1"});
+        journal.base_record(&binding, &pending, false, 1).unwrap();
+        journal.base_record(&binding, &absent, false, 2).unwrap();
+        drop(journal);
+
+        let mut journal = Journal::open(&path, 1).unwrap();
+        let mut changed = pending.clone();
+        changed["pending"]["nonce"] = "4".into();
+        for invalid in [original, changed] {
+            assert_eq!(
+                journal
+                    .base_record(&binding, &invalid, false, 3)
+                    .unwrap_err()
+                    .0,
+                "RECEIPT_JOURNAL_CONFLICT"
+            );
+        }
+        let mut covered = pending.clone();
+        covered["witness"] = json!({"sources":2,"matched":true,"finalizedTagCoversReceipt":true});
+        assert!(journal.base_record(&binding, &covered, true, 3).is_err());
+        let restored = journal.base_record(&binding, &pending, false, 3).unwrap();
+        assert_eq!((restored.revision, restored.reorganizations), (4, 0));
+        assert!(restored.check_pending);
+        assert!(!std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("maxFeePerGas"));
+    }
+
+    #[test]
     fn witness_upgrade_preserves_balances_and_pins_covered_inclusion_after_restart() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("witness");

@@ -2140,6 +2140,12 @@ Avalanche LFJ 单池与双跳[外部回执接口](dex-router/crates/quote-api/sr
 
 [单池](integration/artifacts/local/execution-round25.LClL8P/single233.log) 6 组和[双跳](integration/artifacts/local/execution-round25.LClL8P/fresh233.log) 5 组本地临时签名通过双节点核对。另验签名替换、绑定错配、交易字段篡改、竞态、重启、重复观测去重、原回执消失及重新打包后回滚。[Base](integration/artifacts/local/execution-round25.LClL8P/base233.log) 和[旧模板](integration/artifacts/local/execution-round25.LClL8P/old233.log)兼容通过。[统一回归](integration/artifacts/local/execution-round25.LClL8P/regress233.log)通过 330 项，失败 0 项，默认忽略 36 项，相关专项另跑。待打包状态仅表示节点观测，未广播交易，主网验收后补。
 
+### 真实兑换第二十六轮（2026-12-13）
+
+[Base 双池回执](dex-router/crates/quote-api/src/evm_receipt/base_split.rs)新增可选 `checkPending`。与 Avalanche [共用待打包查询和回执复查](dex-router/crates/quote-api/src/evm_receipt/transactions.rs)，分别验证签名与兑换参数。Base 通过签名原文核对链 ID 8453、付款人、执行器、双池调用和 Gas 下限。双节点模式下继续核对公共检查点，待打包交易不计作已确认。版本 10 日志兼容 Base 版本 2，保留检查开关和首次待打包签名字段摘要，不保存交易原文。
+
+[Base ExactIn 和 ExactOut 专项](integration/artifacts/local/execution-round26.9nGZhQ/base234.log)均验证单节点和双节点、篡改、查询期间出现回执、重启、原回执消失及重新打包后回滚。[两档八单历史池回放](integration/artifacts/local/execution-round26.9nGZhQ/replayrun234.log)的 Ganache 与 REVM 结果一致，独立复核逐腿收付、授权变化与预算余量。[Avalanche 单池](integration/artifacts/local/execution-round26.9nGZhQ/single234.log) 6 组和[双跳](integration/artifacts/local/execution-round26.9nGZhQ/fresh234.log) 5 组通过。[统一回归](integration/artifacts/local/execution-round26.9nGZhQ/regress234.log)通过 331 项，失败 0 项，默认忽略 36 项，相关专项另跑。节点与签名均为本地受控验收，未广播交易，现场验收待补。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

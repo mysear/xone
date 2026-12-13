@@ -1,11 +1,15 @@
 //! A Base observation can disappear or move. Never treat a stored success as final.
-use super::{Journal, MAX_RECORDS};
+use super::{lfj::digest, Journal, MAX_RECORDS};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use xone_domain::{err, hash, Result};
 
 const CORRUPT: &str = "RECEIPT_JOURNAL_CORRUPT";
 const CONFLICT: &str = "RECEIPT_JOURNAL_CONFLICT";
+
+fn disabled(value: &bool) -> bool {
+    !value
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -14,6 +18,11 @@ pub(crate) struct BaseRecord {
     pub revision: u64,
     pub reorganizations: u64,
     pub check_balances: bool,
+    // Preserve the exact serialized form and entry hash of version 2.
+    #[serde(default, skip_serializing_if = "disabled")]
+    pub check_pending: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_hash: Option<String>,
     pub binding: Value,
     pub observation: Value,
 }
@@ -32,12 +41,20 @@ fn block_hash(value: &Value) -> Result<&str> {
 }
 
 impl BaseRecord {
+    fn schema(check_pending: bool) -> u32 {
+        if check_pending {
+            10
+        } else {
+            2
+        }
+    }
+
     fn key(&self) -> Result<(String, String)> {
         let obs = &self.observation;
         let tx = block_hash(&obs["transactionHash"])?;
         block_hash(&obs["genesisHash"])?;
         let mut binding = self.binding.clone();
-        let digest = binding
+        let binding_digest = binding
             .as_object_mut()
             .and_then(|map| map.insert("binding_hash".into(), "".into()))
             .ok_or_else(|| err(CORRUPT))?;
@@ -47,16 +64,22 @@ impl BaseRecord {
                 .as_bool()
                 .ok_or_else(|| err(CORRUPT))?;
             if !self.check_balances
-                || (covered && obs["status"] == "NOT_OBSERVED")
+                || (covered && obs["blockHash"].is_null())
                 || witness
                     != &serde_json::json!({"sources":2, "matched":true, "finalizedTagCoversReceipt":covered})
             {
                 return Err(err(CORRUPT));
             }
         }
-        if self.schema_version != 2
+        if self.schema_version != Self::schema(self.check_pending)
+            || obs.get("pending").is_some()
+            || self
+                .pending_hash
+                .as_deref()
+                .is_some_and(|h| !self.check_pending || !digest(h))
+            || (obs["status"] == "PENDING" && self.pending_hash.is_none())
             || obs.get("witnessCheckpoint").is_some()
-            || digest != expected
+            || binding_digest != expected
             || obs["bindingHash"] != expected
             || binding["transaction"]["chain_key"] != "evm:8453"
             || obs["chainKey"] != "evm:8453"
@@ -75,7 +98,7 @@ impl BaseRecord {
             return Err(err(CORRUPT));
         }
         match obs["status"].as_str() {
-            Some("NOT_OBSERVED")
+            Some("NOT_OBSERVED" | "PENDING")
                 if ["blockHash", "blockNumber", "transactionIndex", "settlement"]
                     .iter()
                     .all(|name| obs.get(*name) == Some(&Value::Null)) => {}
@@ -99,6 +122,14 @@ impl BaseRecord {
     // cannot change the receipt. A missing block or direct replacement is
     // counted once even if the missing transaction reappears later.
     fn next(&self, old: Option<&Self>) -> Result<(u64, u64)> {
+        // The transaction hash fixes its signed terms across evictions and
+        // replacements. Only a pending observation may introduce this digest.
+        let prior = old.and_then(|record| record.pending_hash.as_ref());
+        if (prior.is_some() || self.observation["status"] != "PENDING")
+            && self.pending_hash.as_ref() != prior
+        {
+            return Err(err(CONFLICT));
+        }
         let Some(old) = old else { return Ok((1, 0)) };
         let before = &old.observation;
         let after = &self.observation;
@@ -106,6 +137,7 @@ impl BaseRecord {
         if self.binding != old.binding
             || before["genesisHash"] != after["genesisHash"]
             || (old.check_balances && !self.check_balances)
+            || (old.check_pending && !self.check_pending)
             || (before.get("witness").is_some() && after.get("witness").is_none())
             || (before["witness"]["finalizedTagCoversReceipt"] == true
                 && (changed || after["witness"]["finalizedTagCoversReceipt"] != true))
@@ -114,6 +146,9 @@ impl BaseRecord {
         }
         if !changed && before != after {
             let mut comparable = after.clone();
+            if before["blockHash"].is_null() {
+                comparable["status"] = before["status"].clone();
+            }
             if let Some(witness) = before.get("witness") {
                 comparable["witness"] = witness.clone();
             } else {
@@ -131,7 +166,10 @@ impl BaseRecord {
                 return Err(err(CONFLICT));
             }
         }
-        if before == after && old.check_balances == self.check_balances {
+        if before == after
+            && old.check_balances == self.check_balances
+            && old.check_pending == self.check_pending
+        {
             return Ok((old.revision, old.reorganizations));
         }
         let lost = changed && !before["blockHash"].is_null();
@@ -170,13 +208,26 @@ impl Journal {
         check_balances: bool,
         expected_revision: u64,
     ) -> Result<BaseRecord> {
+        let mut observation = observation.clone();
+        let pending = observation
+            .as_object_mut()
+            .ok_or_else(|| err(CORRUPT))?
+            .remove("pending");
+        let check_pending = pending.is_some();
+        let pending_hash = match (pending, observation["status"] == "PENDING") {
+            (None | Some(Value::Null), false) => None,
+            (Some(summary @ Value::Object(_)), true) => Some(hash(&summary)?),
+            _ => return Err(err(CORRUPT)),
+        };
         let mut record = BaseRecord {
-            schema_version: 2,
+            schema_version: BaseRecord::schema(check_pending),
             revision: 0,
             reorganizations: 0,
             check_balances,
+            check_pending,
+            pending_hash,
             binding: binding.clone(),
-            observation: observation.clone(),
+            observation,
         };
         let key = record.key()?;
         let old = self.base_load(&key.0, &key.1)?;
@@ -185,6 +236,9 @@ impl Journal {
         }
         if old.is_none() && self.record_count() >= MAX_RECORDS {
             return Err(err("RECEIPT_JOURNAL_LIMIT"));
+        }
+        if record.pending_hash.is_none() {
+            record.pending_hash = old.as_ref().and_then(|r| r.pending_hash.clone());
         }
         (record.revision, record.reorganizations) = record.next(old.as_ref())?;
         if record.revision != expected_revision {
