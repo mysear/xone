@@ -194,18 +194,19 @@ pub(super) async fn check(
     }
     assert_eq!(rows.len(), 4);
     let mut headers = Vec::new();
+    let mut refreshed = Vec::new();
     for (i, case) in cases.iter().enumerate() {
-        headers.push(
-            pancake_header::check(
-                api,
-                snapshot.clone(),
-                codes,
-                case,
-                &report["results"][i],
-                &worker,
-            )
-            .await,
-        );
+        let (header, refresh) = pancake_header::check(
+            api,
+            snapshot.clone(),
+            codes,
+            case,
+            &report["results"][i],
+            &worker,
+        )
+        .await;
+        headers.push(header);
+        refreshed.push(refresh);
     }
     if let Some(dir) = std::env::var_os("XONE_PANCAKE_PREP_DIR") {
         let path = Path::new(&dir).join("pancake-worker.json");
@@ -214,10 +215,13 @@ pub(super) async fn check(
         serde_json::to_writer(std::fs::File::create_new(path).unwrap(), &proven).unwrap();
         let path = Path::new(&dir).join("pancake-header.json");
         serde_json::to_writer(std::fs::File::create_new(path).unwrap(), &headers).unwrap();
+        let path = Path::new(&dir).join("pancake-refresh.json");
+        serde_json::to_writer(std::fs::File::create_new(path).unwrap(), &refreshed).unwrap();
     }
     eprintln!("Pancake HTTP worker matched 4 Ganache executions, rejected 20 worker mutations, 2 mismatched anchors, 1 changed search policy, 4 unauthorized and 4 replaced preparations");
     eprintln!("Pancake verified 4 Ganache parent state roots and rejected 20 account, slot and reorg controls plus 2 proof budget overruns");
     eprintln!("Pancake bound 4 fresh quotes to independently hashed projected headers and rejected 24 header controls before dispatch");
+    eprintln!("Pancake refreshed 4 stale private fixtures to the verified bundle hashes and rejected 28 refresh and isolation controls before dispatch");
 }
 
 // The first replay used a synthetic root. Issue a fresh preparation through

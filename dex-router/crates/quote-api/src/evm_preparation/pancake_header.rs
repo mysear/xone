@@ -10,7 +10,7 @@ pub(super) async fn check(
     case: &Value,
     row: &Value,
     worker: &Path,
-) -> Value {
+) -> (Value, Value) {
     let source = &row["source"];
     let header = &source["header"];
     let hash_id = header["hash"].as_str().unwrap();
@@ -153,8 +153,146 @@ pub(super) async fn check(
     assert!(out.matches_plan && !out.verified && out.signed_transaction_hash.is_none());
     pancake_revm::compare_settlement(&out, row, quote["kind"] == "EXACT_OUT");
     check_fees(&out, row, &case["prepared"], &prepared);
-    json!({"quote":quote, "chain":chain_options(&server).await, "prepared":prepared,
-        "request":case["request"], "fees":case["fees"], "evidence":evidence})
+    let verified = json!({"quote":quote, "chain":chain_options(&server).await, "prepared":prepared,
+        "request":case["request"], "fees":case["fees"], "evidence":evidence});
+    let refreshed = check_refresh(&api, &rpc, &verified, &path, source, bundle, worker).await;
+    (verified, refreshed)
+}
+
+// Keep the quote and execution block fixed, but deliberately supply stale
+// values for the template. Only verified proof values may reach the worker.
+async fn check_refresh(
+    api: &Api,
+    rpc: &pancake_rpc::Rpc,
+    verified: &Value,
+    path: &str,
+    source: &Value,
+    mut stale: LocalSimulationBundle,
+    worker: &Path,
+) -> Value {
+    let funding = &verified["prepared"]["fundingObservation"];
+    let owner = funding["caller"].as_str().unwrap();
+    let sell = funding["sell_token"].as_str().unwrap();
+    let fixture = &mut stale.fixture;
+    fixture.state_anchor.state_root = Some(format!("0x{:064x}", 919));
+    let caller = fixture
+        .accounts
+        .iter_mut()
+        .find(|a| a.address == owner)
+        .unwrap();
+    caller.nonce += 1;
+    stale.transaction_context.nonce = caller.nonce;
+    assert_ne!(caller.balance, xone_domain::Amount::zero());
+    caller.balance = xone_domain::Amount::zero();
+    let index = fixture
+        .accounts
+        .iter()
+        .position(|a| a.address == sell)
+        .unwrap();
+    let zero = format!("0x{:064x}", 0);
+    let token = &mut fixture.accounts[index];
+    assert!(token.storage.iter().any(|s| s.value != zero));
+    for entry in &mut token.storage {
+        entry.value.clone_from(&zero);
+    }
+    let server = configured(api, &stale, worker);
+    let expected = &verified["evidence"];
+    assert_ne!(
+        hash(&stale).unwrap(),
+        expected["bundleHash"].as_str().unwrap()
+    );
+    let request = json!({"checkPancakeSourceState":true,"checkPancakeSourceHeader":true,
+        "refreshPancakeSourceState":true});
+    let root = &source["stateRoot"];
+    let proofs = &source["accounts"];
+    let before = server.metrics.simulation_started.load(Ordering::Relaxed);
+    for fault in [
+        "checkPancakeSourceState",
+        "checkPancakeSourceHeader",
+        "account proof",
+        "storage proof",
+        "code",
+        "reorg",
+    ] {
+        let mut body = request.clone();
+        let mut bad = proofs.clone();
+        let mut target = server.clone();
+        let mismatch = "EVM_NODE_RECEIPT_SOURCE_STATE_MISMATCH";
+        let error = match fault {
+            "checkPancakeSourceState" | "checkPancakeSourceHeader" => {
+                body.as_object_mut().unwrap().remove(fault);
+                "INVALID_SIMULATION_REQUEST"
+            }
+            "account proof" => {
+                bad[owner]["accountProof"][0] = json!("0xc0");
+                mismatch
+            }
+            "storage proof" => {
+                bad[sell]["storageProof"][0]["proof"][0] = json!("0xc0");
+                mismatch
+            }
+            "code" => {
+                let mut changed = stale.clone();
+                changed.fixture.accounts[index].code = "0x60005000".into();
+                target = configured(api, &changed, worker);
+                mismatch
+            }
+            "reorg" => "EVM_NODE_RECEIPT_REORGED",
+            _ => unreachable!(),
+        };
+        rpc.source(root, &bad, fault == "reorg");
+        let (status, response) = post(&target, path, &body, true).await;
+        assert!(!status.is_success(), "{fault}");
+        assert_eq!(response["error"], error, "{fault}");
+        assert_eq!(
+            rpc.proof_reads() == 0,
+            error == "INVALID_SIMULATION_REQUEST"
+        );
+        assert_eq!(
+            target.metrics.simulation_started.load(Ordering::Relaxed),
+            before
+        );
+    }
+    rpc.source(root, proofs, false);
+    let (status, evidence) = post(&server, path, &request, true).await;
+    assert_eq!(status, StatusCode::OK, "{:?}", evidence["error"]);
+    assert_eq!(rpc.proof_reads(), stale.fixture.accounts.len());
+    assert_eq!(
+        server.metrics.simulation_started.load(Ordering::Relaxed),
+        before + 1
+    );
+    let mut proof = expected["sourceAccountProofs"].clone();
+    proof["refreshed"] = true.into();
+    assert_eq!(evidence["sourceAccountProofs"], proof);
+    for field in [
+        "bundleHash",
+        "workerHash",
+        "apiPreparationHash",
+        "rpcPreparationHash",
+        "bindingHash",
+        "outcome",
+        "preparedExecution",
+        "verified",
+        "productionReady",
+        "independentExecutionVerified",
+    ] {
+        assert!(evidence[field] == expected[field], "{field}");
+    }
+
+    // A successful refresh must not replace the configured shared fixture.
+    let template = server.local_simulation.as_ref().unwrap().fixture();
+    assert_eq!(hash(template).unwrap(), hash(&stale.fixture).unwrap());
+    let verify_only = json!({"checkPancakeSourceState":true,"checkPancakeSourceHeader":true});
+    let (status, response) = post(&server, path, &verify_only, true).await;
+    assert!(!status.is_success());
+    assert_eq!(response["error"], "SIMULATION_ANCHOR_MISMATCH");
+    assert_eq!(
+        server.metrics.simulation_started.load(Ordering::Relaxed),
+        before + 1
+    );
+    let mut refreshed = verified.clone();
+    refreshed["evidence"] = evidence;
+    refreshed
 }
 
 // A new quote may change only the deadline word. Under Shanghai each nonzero

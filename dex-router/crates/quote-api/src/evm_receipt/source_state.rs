@@ -153,21 +153,26 @@ async fn account_proof_at(
 /// Verifies account state against the observed source header and checks the
 /// header hash and fixture ancestry on Polygon Bor.
 pub(crate) async fn verify_trident_accounts(api: &Api, fixture: &FixtureState) -> Result<Value> {
-    verify_fixture_accounts(api, fixture, None, false).await
+    let (evidence, _) = verify_fixture_accounts(api, fixture, None, false, None).await?;
+    Ok(evidence)
 }
 
-/// Optionally bind the trie root to the quoted BSC block hash. This does
-/// not verify the Parlia seal, consensus or finality.
+/// Optionally bind the trie root to the quoted BSC block hash. Refresh uses
+/// the preparation's pinned root and the same account proofs as verification.
+/// This does not verify the Parlia seal, consensus or finality.
 pub(crate) async fn verify_pancake_accounts(
     api: &Api,
     fixture: &FixtureState,
     check_header: bool,
-) -> Result<Value> {
+    refresh_root: Option<&str>,
+) -> Result<(Value, Option<FixtureState>)> {
     let config = api.config.config.api.pancake_v3_preparation.as_ref()
         .ok_or_else(|| err("EVM_PREPARATION_NOT_CONFIGURED"))?;
     let anchor = &fixture.state_anchor;
     if anchor.chain_key != pancake_v3::CHAIN || anchor.genesis_hash != pancake_v3::GENESIS
-        || anchor.state_root.is_none() || anchor.base_fee_per_gas.is_none()
+        || (refresh_root.is_some() && !check_header)
+        || refresh_root.or(anchor.state_root.as_deref()).is_none()
+        || anchor.base_fee_per_gas.is_none()
         || fixture.execution_environment.chain_id != 56 || fixture.accounts.is_empty()
     {
         return Err(mismatch());
@@ -176,7 +181,14 @@ pub(crate) async fn verify_pancake_accounts(
     if fixture.accounts.len().saturating_add(4) > config.max_calls {
         return Err(err("EVM_RPC_CALL_BUDGET"));
     }
-    verify_fixture_accounts(api, fixture, Some(config.max_response_bytes), check_header).await
+    verify_fixture_accounts(
+        api,
+        fixture,
+        Some(config.max_response_bytes),
+        check_header,
+        refresh_root,
+    )
+    .await
 }
 
 async fn verify_fixture_accounts(
@@ -184,7 +196,8 @@ async fn verify_fixture_accounts(
     fixture: &FixtureState,
     mut bytes_left: Option<usize>,
     check_bsc_header: bool,
-) -> Result<Value> {
+    refresh_root: Option<&str>,
+) -> Result<(Value, Option<FixtureState>)> {
     let anchor = &fixture.state_anchor;
     let chain = &anchor.chain_key;
     let height = format!("0x{:x}", anchor.block_number);
@@ -225,13 +238,20 @@ async fn verify_fixture_accounts(
         super::ancestors::verify(api, chain, fixture, &source).await?;
     }
     let root = B256::from(receipt_bytes::<32>(&source["stateRoot"])?);
-    if let Some(captured_root) = &anchor.state_root {
-        if root != B256::from(receipt_bytes::<32>(&Value::String(captured_root.clone()))?) {
+    if let Some(captured_root) = refresh_root.or(anchor.state_root.as_deref()) {
+        if root != B256::from(receipt_bytes::<32>(&json!(captured_root))?) {
             return Err(mismatch());
         }
     }
+    // Only the preparation can supply a replacement root. Never mutate the
+    // configured backend or publish a partial image on a failed proof.
+    let mut refreshed = refresh_root.map(|root| {
+        let mut state = fixture.clone();
+        state.state_anchor.state_root = Some(root.to_owned());
+        state
+    });
     let mut slots = 0usize;
-    for account in &fixture.accounts {
+    for (index, account) in fixture.accounts.iter().enumerate() {
         // Providers may accept only a height for eth_getProof. The contents
         // must still verify cryptographically against the pinned state root.
         let (proved, proof) = account_proof_at(
@@ -240,17 +260,25 @@ async fn verify_fixture_accounts(
             json!(height),
             root,
             account,
-            Some(account.exists),
+            if refreshed.is_some() {
+                refresh_existence(account)
+            } else {
+                Some(account.exists)
+            },
             bytes_left.as_mut(),
         )
         .await?;
-        let proved = proved.unwrap_or_default();
-        if proved.nonce != account.nonce
-            || proved.balance != U256::from_be_bytes(account.balance.to_be_bytes()?)
-        {
-            return Err(mismatch());
+        if let Some(state) = &mut refreshed {
+            apply_proof(&mut state.accounts[index], proved, &proof)?;
+        } else {
+            let proved = proved.unwrap_or_default();
+            if proved.nonce != account.nonce
+                || proved.balance != U256::from_be_bytes(account.balance.to_be_bytes()?)
+            {
+                return Err(mismatch());
+            }
+            verify_storage(proved.storage_root, &account.storage, &proof)?;
         }
-        verify_storage(proved.storage_root, &account.storage, &proof)?;
         slots += account.storage.len();
     }
     let after = primary_rpc_with_budget(
@@ -264,13 +292,17 @@ async fn verify_fixture_accounts(
         return Err(err("EVM_NODE_RECEIPT_REORGED"));
     }
     let header_hash_verified = check_bsc_header || chain == "evm:137";
-    Ok(json!({
+    let mut evidence = json!({
         "scope":"FIXTURE_ACCOUNTS_AND_STORAGE",
         "authority": if header_hash_verified { "HASH_VERIFIED_HEADER_STATE_ROOT" } else { "RPC_OBSERVED_HEADER_STATE_ROOT" },
         "headerHashVerified":header_hash_verified,
         "blockHash":anchor.block_hash,"stateRoot":source["stateRoot"],
         "accounts":fixture.accounts.len(),"storageSlots":slots,
-    }))
+    });
+    if refreshed.is_some() {
+        evidence["refreshed"] = true.into();
+    }
+    Ok((evidence, refreshed))
 }
 
 /// Bind the block fields used by the local Trident replay to the Bor successor.
@@ -335,6 +367,32 @@ pub(super) fn check_trident_environment(block: &Value, fixture: &FixtureState) -
     Ok(blob_fields_committed)
 }
 
+fn refresh_existence(account: &FixtureAccount) -> Option<bool> {
+    // Only code-less accounts without declared storage may change existence.
+    (account.code != "0x" || !account.storage.is_empty()).then_some(account.exists)
+}
+
+fn apply_proof(
+    account: &mut FixtureAccount,
+    proved: Option<TrieAccount>,
+    proof: &Value,
+) -> Result<()> {
+    account.exists = proved.is_some();
+    let proved = proved.unwrap_or_default();
+    let mut storage = Vec::with_capacity(account.storage.len());
+    prove_storage(proved.storage_root, &account.storage, proof, |entry, value| {
+        storage.push(StorageEntry {
+            slot: entry.slot.clone(),
+            value: format!("0x{}", hex::encode(value)),
+        });
+        Ok(())
+    })?;
+    account.balance = xone_domain::Amount::from_be_bytes(&proved.balance.to_be_bytes::<32>())?;
+    account.nonce = proved.nonce;
+    account.storage = storage;
+    Ok(())
+}
+
 pub(super) async fn refresh_accounts(
     api: &Api,
     fixture: &mut FixtureState,
@@ -344,36 +402,16 @@ pub(super) async fn refresh_accounts(
     let root = B256::from(receipt_bytes::<32>(&source["stateRoot"])?);
     let anchor = &fixture.state_anchor;
     for account in &mut fixture.accounts {
-        // Only code-less accounts without declared storage may change existence.
-        let expected_exists =
-            (account.code != "0x" || !account.storage.is_empty()).then_some(account.exists);
         let (proved, proof) = account_proof(
             api,
             &anchor.chain_key,
             &anchor.block_hash,
             root,
             account,
-            expected_exists,
+            refresh_existence(account),
         )
         .await?;
-        account.exists = proved.is_some();
-        let proved = proved.unwrap_or_default();
-        let mut storage = Vec::with_capacity(account.storage.len());
-        prove_storage(
-            proved.storage_root,
-            &account.storage,
-            &proof,
-            |entry, value| {
-                storage.push(StorageEntry {
-                    slot: entry.slot.clone(),
-                    value: format!("0x{}", hex::encode(value)),
-                });
-                Ok(())
-            },
-        )?;
-        account.balance = xone_domain::Amount::from_be_bytes(&proved.balance.to_be_bytes::<32>())?;
-        account.nonce = proved.nonce;
-        account.storage = storage;
+        apply_proof(account, proved, &proof)?;
     }
     // The quote's wallet roles and the successor's fee recipient can change
     // independently of the template's contract and storage coverage.

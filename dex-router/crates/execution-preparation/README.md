@@ -72,7 +72,8 @@ to `api.pancake_v3_preparation`. Pin the Pancake V3 executor in the state
 bundle and allow its target in the simulation configuration. Supply the
 account and storage reads for the quoted swap, including explicit zeros.
 The local Shanghai execution block must extend the quote block. The RPC
-state root must match the supplied anchor. This comparison does not prove
+state root must match the supplied anchor unless proof-based refresh is
+requested below. Comparing roots alone does not prove
 that the account data belongs to that root.
 
 For a cryptographic check of the supplied accounts, send the following
@@ -108,6 +109,25 @@ Requesting the header check alone fails. Require
 `HASH_VERIFIED_HEADER_STATE_ROOT` in this mode. Reject a weaker response.
 This verifies the commitment to the state root. It does not establish
 validator consensus, chain finality or the simulated child block's fork rules.
+
+If the bundle already describes the quoted block and the required reads,
+but its account values are stale, refresh them for one simulation.
+
+```json
+{
+  "checkPancakeSourceState": true,
+  "checkPancakeSourceHeader": true,
+  "refreshPancakeSourceState": true
+}
+```
+
+The Router pins the state root from the preparation and fills a private
+copy of the bundle with balances, nonces and storage values from verified
+proofs. It retains the configured addresses, bytecode, slot keys and
+execution environment. It cannot discover missing reads or move a quote to
+a different block. The configured bundle stays unchanged. Require
+`sourceAccountProofs.refreshed` to be true for this request and use the
+returned `bundleHash` to identify the actual input to the worker.
 
 Check `apiPreparationHash`, `rpcPreparationHash`, `bindingHash` and
 `preparedExecution` against the reviewed transaction. A successful result

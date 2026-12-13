@@ -21,7 +21,7 @@ button:disabled{opacity:.45;cursor:not-allowed}.toolbar{flex-wrap:wrap}.executio
 #evmFeeOptions legend { padding: 0 6px; }
 
 #evmHistory, #evmRegistration, #preparedVerify, #pancakeReceipt { margin-top: 14px; }
-#evmRegistration .auto-refresh, #preparedVerify .auto-refresh, #pancakeProofOption .auto-refresh { white-space: normal; align-items: flex-start; }
+#evmRegistration .auto-refresh, #preparedVerify .auto-refresh { white-space: normal; align-items: flex-start; }
 #evmRegistration .details, #preparedVerify .details { white-space: pre-wrap; overflow-wrap: anywhere; }
 #evmRegistration .evm-reg-fees { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr)); gap: 0 10px; }
 #evmRegistration label { min-width: 0; }

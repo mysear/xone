@@ -576,6 +576,8 @@ struct PreparedSimulationRequest {
     check_pancake_source_state: bool,
     #[serde(default)]
     check_pancake_source_header: bool,
+    #[serde(default)]
+    refresh_pancake_source_state: bool,
 }
 
 /// Explicitly execute the cached RPC-prepared transaction in the configured local bank.
@@ -607,7 +609,9 @@ pub(super) async fn simulate(
         serde_json::from_slice::<PreparedSimulationRequest>(&body)
             .map_err(|_| failure(err("INVALID_SIMULATION_REQUEST")))?
     };
-    if options.check_pancake_source_header && !options.check_pancake_source_state {
+    if (options.check_pancake_source_header && !options.check_pancake_source_state)
+        || (options.refresh_pancake_source_state && !options.check_pancake_source_header)
+    {
         return Err(failure(err("INVALID_SIMULATION_REQUEST")));
     }
     if !api.has_evm_simulation() {
@@ -632,7 +636,7 @@ pub(super) async fn simulate(
                 .ok_or_else(|| failure(err("UNKNOWN_QUOTE")))?,
         )
     };
-    let backend = api
+    let mut backend = api
         .evm_simulation_for(&cached.context().chain_key)
         .cloned()
         .ok_or_else(|| failure(err("INDEPENDENT_SIMULATION_UNAVAILABLE")))?;
@@ -655,7 +659,7 @@ pub(super) async fn simulate(
         // a worker slot, even when the preparation digest still matches.
         preparation::check_ordered_quote(&api, &id, &cached).map_err(failure)?;
         let anchor = &backend.fixture().state_anchor;
-        if anchor.state_root.as_ref() != Some(root)
+        if (!options.refresh_pancake_source_state && anchor.state_root.as_ref() != Some(root))
             || anchor.base_fee_per_gas.as_ref() != Some(&input.funding.base_fee_per_gas)
         {
             return Err(failure(err("SIMULATION_ANCHOR_MISMATCH")));
@@ -679,7 +683,7 @@ pub(super) async fn simulate(
             .ok_or_else(|| failure(err("EVM_PREPARATION_NOT_CONFIGURED")))?;
         let proof_deadline =
             deadline.min(Instant::now() + Duration::from_millis(config.timeout_ms));
-        let _permit = api
+        let permit = api
             .permits
             .clone()
             .try_acquire_owned()
@@ -690,17 +694,46 @@ pub(super) async fn simulate(
                 "pancake_source_state",
             ))
         };
-        let proof = tokio::time::timeout_at(
+        let refresh_root = prepared
+            .input
+            .pancake_state_root
+            .as_deref()
+            .filter(|_| options.refresh_pancake_source_state);
+        let (proof, refreshed) = tokio::time::timeout_at(
             proof_deadline.into(),
             evm_receipt::verify_pancake_accounts(
                 &api,
                 backend.fixture(),
                 options.check_pancake_source_header,
+                refresh_root,
             ),
         )
         .await
         .map_err(|_| timeout())?
         .map_err(failure)?;
+        if let Some(fixture) = refreshed {
+            let caller = cached.context().caller.clone();
+            if !fixture.accounts.iter().any(|account| {
+                account.address == caller
+                    && account.exists
+                    && account.nonce == input.funding.pending_nonce
+                    && account.nonce == input.fees.nonce
+                    && account.balance == input.funding.native_balance
+            }) {
+                return Err(failure(err("EVM_NODE_RECEIPT_SOURCE_STATE_MISMATCH")));
+            }
+            // Keep the capacity reservation while building the private image,
+            // including if the HTTP request times out during that work.
+            let build = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                backend.with_verified_fixture(fixture, &caller)
+            });
+            backend = tokio::time::timeout_at(proof_deadline.into(), build)
+                .await
+                .map_err(|_| timeout())?
+                .map_err(|_| failure(err("SIMULATION_FAILED")))?
+                .map_err(failure)?;
+        }
         if Instant::now() >= proof_deadline {
             return Err(timeout());
         }

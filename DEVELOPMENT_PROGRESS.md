@@ -2368,6 +2368,12 @@ Base 双池与 Avalanche 单池、双跳核签请求支持 `persistBinding`。�
 
 [历史向量](dex-router/test/fixtures/bsc/execution-header.json)取自 BSC 136139735。独立复算[19 份历史记录](integration/artifacts/local/execution-round62.kjRkU0/firstarchive270.log)覆盖 11 个区块。[统一回放](integration/artifacts/local/execution-round62.kjRkU0/firstvm270.log)使用 Ganache 成交前状态根和独立编码的受控区块头，双向定入、定出 4 组重新报价，每组核验 8 个账户、39 个槽，24 项异常在派发前被拒。[强模式证据](integration/artifacts/local/execution-round62.kjRkU0/firstvm270/pancake-header.json)经独立复算，区块、交易、余额与费用一致。[API](integration/artifacts/local/execution-round62.kjRkU0/firstapi270.log)223 项通过、9 项默认忽略，另单跑已准备交易专项通过。[前端](integration/artifacts/local/execution-round62.kjRkU0/firstunit270.log)139 项通过，证明专项 8 组通过、拒绝 152 项异常，[Chrome 拦截回放](integration/artifacts/local/execution-round62.kjRkU0/firstvm270-proof-browser/proof-browser.json)覆盖两种证明模式。尚未验证主网共识、最终性和真实分叉执行，未广播交易。
 
+### 真实兑换第六十三轮（2026-12-13）
+
+[BSC 已准备交易模拟](dex-router/crates/execution-preparation/README.md#simulate-a-prepared-bsc-pancake-v3-swap)增加 `refreshPancakeSourceState`。同时开启账户和区块头校验后，[Router](dex-router/crates/quote-api/src/evm_preparation.rs)以准备实例锁定的状态根核验同一批证明，刷新本次请求专用副本的余额、nonce 和已声明存储值。完成资金与 nonce 比对后重建执行输入，不改共享模板。[前端](frontend/README.md#使用-bsc-浏览器钱包)可选择本地模拟、账户证明、区块头与账户证明、刷新并模拟，拒绝缺失或降级的证据。
+
+[统一回放](integration/artifacts/local/execution-round63.vS0Q1C/firstvm271.log)覆盖双向定入、定出，故意替换模板状态根、调用者余额和 nonce、代币槽值。[4 组刷新结果](integration/artifacts/local/execution-round63.vS0Q1C/firstvm271/pancake-refresh.json)与[原正确模板](integration/artifacts/local/execution-round63.vS0Q1C/firstvm271/pancake-header.json)的输入摘要、交易、收据、余额和费用一致。28 项异常与隔离检查均未派发。[API](integration/artifacts/local/execution-round63.vS0Q1C/firstapi271.log)223 项通过、9 项默认忽略，已准备交易专项另跑通过。[前端](integration/artifacts/local/execution-round63.vS0Q1C/firstunit271.log)139 项通过，证明专项 12 组通过、拒绝 288 项异常，[Chrome 拦截回放](integration/artifacts/local/execution-round63.vS0Q1C/firstvm271-proof-browser/proof-browser.json)12 组通过。仍要求模板已绑定报价区块，地址、合约代码、槽范围和子块环境需预先配置。未广播交易或验证主网结算。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)
