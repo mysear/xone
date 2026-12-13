@@ -23,6 +23,12 @@ pub(crate) struct Registration {
     preparation_hash: String,
     plan_hash: String,
     binding_hash: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::evm_preparation::review_digest"
+    )]
+    simulation_review_hash: Option<String>,
     quoted_input: Amount,
     quoted_output: Amount,
     swap: Value,
@@ -34,6 +40,7 @@ impl Registration {
         preparation: &str,
         binding: &str,
         swap: Value,
+        review: Option<&str>,
     ) -> Result<Self> {
         let text = |k: &str| quote[k].as_str().ok_or_else(|| err(CORRUPT));
         let registration = Self {
@@ -41,12 +48,17 @@ impl Registration {
             preparation_hash: preparation.into(),
             plan_hash: text("planHash")?.into(),
             binding_hash: binding.into(),
+            simulation_review_hash: review.map(str::to_owned),
             quoted_input: text("consumedIn")?.parse()?,
             quoted_output: text("grossBuyAmount")?.parse()?,
             swap,
         };
         registration.validate()?;
         Ok(registration)
+    }
+
+    fn schema_version(&self) -> u32 {
+        if self.simulation_review_hash.is_some() { 20 } else { 19 }
     }
 
     fn validate(&self) -> Result<()> {
@@ -64,7 +76,7 @@ impl Registration {
             &self.binding_hash,
         ]
         .iter()
-        .any(|s| !digest(s))
+        .any(|s| !digest(s)) || self.simulation_review_hash.as_deref().is_some_and(|s| !digest(s))
         {
             return Err(err(CORRUPT));
         }
@@ -154,7 +166,7 @@ impl Record {
             "NOT_OBSERVED" | "PENDING" => false,
             _ => return Err(err(CORRUPT)),
         };
-        if self.schema_version != (if self.registration.is_some() { 19 } else { 18 })
+        if self.schema_version != self.registration.as_ref().map_or(18, Registration::schema_version)
             || !hex_hash(&self.transaction_hash)
             || (self.checks.finality && !self.checks.witness)
             || self.block_hash.is_some() != mined
@@ -238,7 +250,7 @@ impl History {
         if old.registration.is_none() && record.registration.is_some() {
             let mut upgraded = old.clone();
             upgraded.registration = record.registration.clone();
-            upgraded.schema_version = 19;
+            upgraded.schema_version = upgraded.registration.as_ref().map_or(18, Registration::schema_version);
             upgraded.revision = record.revision;
             if upgraded != *record {
                 return Err(err(CONFLICT));
@@ -313,7 +325,7 @@ impl Journal {
             old.clone()
         } else {
             Record {
-                schema_version: 19,
+                schema_version: registration.schema_version(),
                 transaction_hash: tx.to_owned(),
                 checks: Checks {
                     balances: false,
@@ -331,7 +343,7 @@ impl Journal {
                 registration: None,
             }
         };
-        record.schema_version = 19;
+        record.schema_version = registration.schema_version();
         record.registration = Some(registration);
         record.validate()?;
         let revision = record.revision;
@@ -353,7 +365,7 @@ impl Journal {
             if record.status != "NOT_OBSERVED" && swap != &registration.swap {
                 return Err(err(CONFLICT));
             }
-            record.schema_version = 19;
+            record.schema_version = registration.schema_version();
             record.registration = Some(registration.clone());
         }
         self.store_pancake(record, expected)
@@ -436,6 +448,7 @@ mod tests {
             &"cc".repeat(32),
             &"dd".repeat(32),
             terms.clone(),
+            None,
         )
         .unwrap();
         j.store_pancake(a.clone(), 0).unwrap();
@@ -464,6 +477,35 @@ mod tests {
             corrupt.registration.as_mut().unwrap().swap[key] = value;
             assert_eq!(corrupt.validate().unwrap_err().0, CORRUPT);
         }
+
+        // Upgrade the same observation in an independent journal. Once a
+        // review is attached, later observations and restarts must retain it.
+        let path = dir.path().join("reviewed");
+        let mut reviewed = Journal::open(&path, 4).unwrap();
+        let legacy = j.pancake.latest[&tx].registration.clone().unwrap();
+        let mut binding = legacy.clone();
+        binding.simulation_review_hash = Some("11".repeat(32));
+        assert_eq!(j.register_pancake(&tx, binding.clone()).unwrap_err().0, CONFLICT);
+        reviewed.store_pancake(observed(2, false), 0).unwrap();
+        let row = reviewed.register_pancake(&tx, binding.clone()).unwrap();
+        assert_eq!(row["registration"]["simulationReviewHash"], "11".repeat(32));
+        assert_eq!(reviewed.pancake.latest[&tx].schema_version, 20);
+        let updated = reviewed.observe_pancake(observed(3, true), 2, &terms).unwrap();
+        assert_eq!(updated["registration"], row["registration"]);
+        drop(reviewed);
+        let mut reopened = Journal::open(&path, 4).unwrap();
+        assert_eq!(reopened.register_pancake(&tx, binding.clone()).unwrap(), updated);
+        assert_eq!(reopened.register_pancake(&tx, legacy).unwrap_err().0, CONFLICT);
+        binding.simulation_review_hash = Some("22".repeat(32));
+        assert_eq!(reopened.register_pancake(&tx, binding).unwrap_err().0, CONFLICT);
+        let mut corrupt = reopened.pancake.latest[&tx].clone();
+        for value in [Value::Null, json!(""), json!("AA".repeat(32))] {
+            let mut invalid = json!(corrupt);
+            invalid["registration"]["simulationReviewHash"] = value;
+            assert!(serde_json::from_value::<Record>(invalid).is_err());
+        }
+        corrupt.schema_version = 19;
+        assert_eq!(corrupt.validate().unwrap_err().0, CORRUPT);
     }
 
     #[test]

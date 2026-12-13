@@ -1908,23 +1908,27 @@ function checkSignedFields(unsigned,signed){
   registrationCheck(suffix==='');
 }
 
-export async function preparedSignatureRequest(p,transactionHash,signedTransaction,persistBinding=false){
+export async function preparedSignatureRequest(p,transactionHash,signedTransaction,persistBinding=false,simulationReviewHash){
   registrationCheck(p?.ready===true && p.transaction?.type==='0x2' && evmHash(transactionHash));
-  registrationCheck(typeof persistBinding==='boolean' && (!persistBinding || (p.transaction.chainId==='0x38' &&
+  registrationCheck(simulationReviewHash===undefined || digestHex(simulationReviewHash));
+  registrationCheck(typeof persistBinding==='boolean' && ((!persistBinding && simulationReviewHash===undefined) || (p.transaction.chainId==='0x38' &&
     p.transaction.to==='0x1b81d678ffb9c0263b24a97847620c99d213eb14' && p.binding?.context?.chain_key==='evm:56')));
   checkSignedFields(p.unsignedTransaction,signedTransaction);
   const {keccak256}=await import('./keccak.js');
   registrationCheck(keccak256(signedTransaction)===transactionHash);
-  return persistBinding?{transactionHash,signedTransaction,persistBinding}:{transactionHash,signedTransaction};
+  return {transactionHash,signedTransaction,...(persistBinding?{persistBinding}:{}),
+    ...(simulationReviewHash===undefined?{}:{simulationReviewHash})};
 }
 
-export function preparedSignatureMatches(p,transactionHash,response,registration=null){
+export function preparedSignatureMatches(p,transactionHash,response,registration=null,simulationReviewHash){
+  if(simulationReviewHash!==undefined && (!digestHex(simulationReviewHash)||p?.transaction?.chainId!=='0x38')) return false;
+  if(registration!==null && registration?.simulationReviewHash!==simulationReviewHash) return false;
   if(registration!==null && (!pancakeTrackingMatches(response?.tracking) ||
     response.tracking.transactionHash!==transactionHash || !response.tracking.registration ||
     !sameJson(response.tracking.registration,registration))) return false;
   return p?.ready===true && evmHash(transactionHash) && response!=null &&
     sameJson(response,{quoteId:p.quoteId,preparationHash:p.preparationHash,transactionHash,
-      ...(registration?{tracking:response.tracking}:{}),
+      ...(registration?{tracking:response.tracking}:{}),...(simulationReviewHash===undefined?{}:{simulationReviewHash}),
       signer:p.transaction.from,signatureVerified:true,templateMatched:true,submitted:false,productionReady:false});
 }
 
@@ -2053,7 +2057,9 @@ export async function pancakeRegisteredPoolsMatch(page){
 }
 
 function pancakeRegistrationMatches(r){
-  if(!fields(r,['quoteId','preparationHash','planHash','bindingHash','quotedInput','quotedOutput','swap']) ||
+  const reviewed=r!=null && Object.hasOwn(r,'simulationReviewHash');
+  if(!fields(r,['quoteId','preparationHash','planHash','bindingHash','quotedInput','quotedOutput','swap',
+    ...(reviewed?['simulationReviewHash']:[])]) || (reviewed && !digestHex(r.simulationReviewHash)) ||
     ![r.preparationHash,r.planHash,r.bindingHash].every(digestHex) ||
     typeof r.quoteId!=='string' || ![r.quotedInput,r.quotedOutput].every(isAmount) ||
     r.quotedInput==='0' || r.quotedOutput==='0' || !pancakeSwapValid(r.swap)) return false;
@@ -2111,10 +2117,11 @@ export function pancakeVerifiedTerms(quote,prepared,chain){
     maxPriorityFeePerGas:String(BigInt(tx.maxPriorityFeePerGas))};
 }
 
-export function pancakeRegistration(quote,prepared,chain){
+export function pancakeRegistration(quote,prepared,chain,simulationReviewHash){
   const swap=pancakeVerifiedTerms(quote,prepared,chain);
-  if(!swap) return null;
+  if(!swap || (simulationReviewHash!==undefined && !digestHex(simulationReviewHash))) return null;
   return {quoteId:quote.quoteId,preparationHash:prepared.preparationHash,planHash:quote.planHash,
+    ...(simulationReviewHash===undefined?{}:{simulationReviewHash}),
     bindingHash:prepared.bindingHash,quotedInput:quote.consumedIn,quotedOutput:quote.grossBuyAmount,swap};
 }
 
@@ -2155,6 +2162,7 @@ export async function pancakeReceiptText(result,hash,expected,checkBalances=fals
     lines.push('登记报价 '+registration.quoteId,'计划哈希 '+registration.planHash,
       '准备哈希 '+registration.preparationHash,'绑定哈希 '+registration.bindingHash,
       '报价预计支付 '+registration.quotedInput+' · 预计收到 '+registration.quotedOutput+'（最小单位）');
+    if(registration.simulationReviewHash) lines.push('模拟复查摘要 '+registration.simulationReviewHash);
     if(mined) lines.push('实际支付 '+r?.spent+' · 实际收到 '+r?.received+'（最小单位）');
   }
   if(checkBalances && !mined) lines.push('尚无打包回执，暂无法核对余额和授权。');

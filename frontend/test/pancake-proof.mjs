@@ -4,7 +4,7 @@ import {createHash} from 'node:crypto';
 import {readFile} from 'node:fs/promises';
 import {resolve} from 'node:path';
 import {evmPreparationMatches,evmPreparedEvidenceMatches,evmPreparedSimulationAvailable,
-  parseQuoteResponse} from '../src/model.js';
+  pancakeRegistration,pancakeTrackedPageMatches,preparedSignatureMatches,parseQuoteResponse} from '../src/model.js';
 
 const directory=process.env.XONE_PANCAKE_PREP_DIR;
 assert(directory,'XONE_PANCAKE_PREP_DIR is required');
@@ -17,7 +17,7 @@ for(const mode of ['proof','header','refresh','context','discovery','code','rpc'
 }
 const modes=new Set();
 let rejected=0;
-for(const {quote,chain,request,fees,prepared,evidence,mode} of rows){
+for(const {quote,chain,request,fees,prepared,evidence,mode,verified,registered} of rows){
   const code=mode==='code'||mode==='rpc',discovery=mode==='discovery'||code,context=mode==='context'||discovery,header=mode!=='proof',refresh=mode==='refresh'||context;
   modes.add(quote.kind+request.sellToken+mode);
   assert(evmPreparedSimulationAvailable(quote,chain));
@@ -40,6 +40,28 @@ for(const {quote,chain,request,fees,prepared,evidence,mode} of rows){
   assert.equal(await matches(plain,false,true),false);
   rejected+=2;
   const flip=s=>s.slice(0,-1)+(s.endsWith('0')?'1':'0');
+  if(mode==='rpc'){
+    const hash=evidence.simulationReviewHash;
+    const registration=pancakeRegistration(quote,prepared,chain,hash);
+    assert(registration);
+    assert(preparedSignatureMatches(prepared,verified.transactionHash,verified,null,hash));
+    assert(preparedSignatureMatches(prepared,registered.transactionHash,registered,registration,hash));
+    const restored=row=>pancakeTrackedPageMatches({items:[row],nextAfter:null});
+    assert(restored(registered.tracking));
+    for(const changed of [null,undefined,flip(hash)]){
+      const reply={...verified,simulationReviewHash:changed};
+      const tracking=structuredClone(registered.tracking);
+      tracking.registration.simulationReviewHash=changed;
+      if(changed===undefined){
+        delete reply.simulationReviewHash;
+        delete tracking.registration.simulationReviewHash;
+      }
+      assert(!preparedSignatureMatches(prepared,verified.transactionHash,reply,null,hash));
+      assert(!preparedSignatureMatches(prepared,registered.transactionHash,{...registered,tracking},registration,hash));
+      if(changed===null) assert(!restored(tracking));
+      rejected+=2;
+    }
+  }
   assert.equal(await matches({...evidence,simulationReviewHash:context?undefined:'f'.repeat(64)}),false);
   rejected++;
   if(context){

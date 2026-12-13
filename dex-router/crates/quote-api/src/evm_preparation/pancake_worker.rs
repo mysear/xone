@@ -62,6 +62,7 @@ pub(super) async fn check(
     snapshot: &Snapshot,
     codes: &pancake_rpc::Codes,
     worker: &Path,
+    key: &secp256k1::SecretKey,
 ) {
     let pool = &snapshot.pools[0];
     let worker = worker.canonicalize().unwrap();
@@ -207,6 +208,7 @@ pub(super) async fn check(
             case,
             &report["results"][i],
             &worker,
+            key,
         )
         .await;
         headers.push(header);
@@ -235,6 +237,7 @@ pub(super) async fn check(
         serde_json::to_writer(std::fs::File::create_new(path).unwrap(), &rpc_only).unwrap();
     }
     eprintln!("Pancake checked 4 repeatable wallet reviews and rejected 40 controls including same-hash replacement and weaker replay");
+    eprintln!("Pancake verified and reopened 4 review-bound registrations, rejecting 24 invalid or stale verification requests without journal writes");
     eprintln!("Pancake replayed 4 fresh quotes without a state file, rejecting 16 mode, authorization, proof and reorg controls before dispatch");
     eprintln!("Pancake rebuilt 4 empty templates from prepared code and rejected 24 code, proof, budget and isolation controls before dispatch");
     eprintln!("Pancake discovered storage from 4 code-only templates and rejected 24 discovery, proof, budget and isolation controls before dispatch");

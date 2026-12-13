@@ -1,6 +1,11 @@
 // Also injected as an isolated Playwright init script. Only synthetic RLP
 // scalars reach this provider. The captured state contains no signed bytes.
 export function pancakeWalletProvider({prepared,wire,install=false}){
+  if(install && prepared.unsignedTransaction && wire===undefined){
+    // Build a dummy signature inside the isolated browser only.
+    const payload=prepared.unsignedTransaction.slice(10)+'800101';
+    wire='0x02f9'+(payload.length/2).toString(16).padStart(4,'0')+payload;
+  }
   const rows=prepared.rpcObservations.filter(row=>!row.result?.rpcError);
   const anchor=rows.find(row=>row.method==='eth_getBlockByNumber' &&
     row.result.hash===prepared.snapshotRef.block.hash).result;
@@ -23,6 +28,7 @@ export function pancakeWalletProvider({prepared,wire,install=false}){
       switch(method){
         case 'eth_signTransaction':
           signed.push(structuredClone(arg));
+          await provider.onPrompt?.();
           return wire;
         case 'eth_chainId':return '0x38';
         case 'eth_accounts':

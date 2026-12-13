@@ -1,5 +1,7 @@
 //! Exercise a fresh Router configured without any file-backed EVM state.
 use super::*;
+use crate::execution_receipts::Journal;
+use std::sync::Mutex;
 
 pub(super) async fn check(
     original: &Api,
@@ -9,6 +11,7 @@ pub(super) async fn check(
     row: &Value,
     code: &Value,
     worker: &Path,
+    key: &secp256k1::SecretKey,
 ) -> Value {
     let mut config = (*original.config).clone();
     let sim = &mut config.config.simulation;
@@ -194,6 +197,21 @@ pub(super) async fn check(
     let (status, rejected) = post(&changed, &review_path, &body, true).await;
     assert!(!status.is_success());
     assert_eq!(rejected["error"], "QUOTE_EXECUTION_BINDING_MISMATCH");
+    let verify_path = format!("/v1/quotes/{id}/preparations/{digest}/verify-evm");
+    let dir = tempfile::tempdir().unwrap();
+    let journal = dir.path().join("reviewed.journal");
+    let open = || Arc::new(Mutex::new(Journal::open(&journal, 8).unwrap()));
+    server.receipts = Some(open());
+    let length = || journal.metadata().unwrap().len();
+    let initial = length();
+    // A correct digest alone is insufficient until review-evm succeeds.
+    let mut signed = prepared_signing::signed_request(&prepared, key);
+    signed["simulationReviewHash"] = review_hash.clone().into();
+    signed["persistBinding"] = true.into();
+    let (status, rejected) = post(&server, &verify_path, &signed, true).await;
+    assert!(!status.is_success());
+    assert_eq!(rejected["error"], "EVM_PREPARATION_REVIEW_MISMATCH");
+    assert_eq!(length(), initial);
     let (status, review) = post(&server, &review_path, &body, true).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
@@ -205,6 +223,56 @@ pub(super) async fn check(
         post(&server, &review_path, &body, true).await,
         (StatusCode::OK, review.clone())
     );
+    for (value, expected) in [
+        (Value::Null, "EVM_PREPARATION_REQUEST_INVALID"),
+        (json!("A".repeat(64)), "EVM_PREPARATION_REQUEST_INVALID"),
+        (json!("a"), "EVM_PREPARATION_REQUEST_INVALID"),
+        (
+            wrong["simulationReviewHash"].clone(),
+            "EVM_PREPARATION_REVIEW_MISMATCH",
+        ),
+    ] {
+        let mut invalid = signed.clone();
+        invalid["simulationReviewHash"] = value;
+        let (status, rejected) = post(&server, &verify_path, &invalid, true).await;
+        assert!(!status.is_success());
+        assert_eq!(rejected["error"], expected);
+        assert_eq!(length(), initial);
+    }
+    signed["persistBinding"] = false.into();
+    let (status, verified) = post(&server, &verify_path, &signed, true).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        verified
+            == json!({
+                "quoteId":id, "preparationHash":digest, "signer":prepared["transaction"]["from"],
+                "transactionHash":signed["transactionHash"], "simulationReviewHash":review_hash,
+                "signatureVerified":true, "templateMatched":true, "submitted":false, "productionReady":false
+            })
+    );
+    assert_eq!(length(), initial);
+    signed["persistBinding"] = true.into();
+    let (status, registered) = post(&server, &verify_path, &signed, true).await;
+    assert_eq!(status, StatusCode::OK);
+    let tracking = &registered["tracking"];
+    let mut expected = verified.clone();
+    expected["tracking"] = tracking.clone();
+    assert!(registered == expected);
+    assert_eq!(tracking["transactionHash"], signed["transactionHash"]);
+    assert_eq!(
+        tracking["registration"]["simulationReviewHash"],
+        review_hash
+    );
+    assert_eq!(tracking["registration"]["preparationHash"], digest);
+    let saved = length();
+    assert!(saved > initial);
+    let wire = &signed["signedTransaction"].as_str().unwrap()[2..];
+    assert!(!registered.to_string().contains(wire));
+    assert!(!std::fs::read_to_string(&journal).unwrap().contains(wire));
+    let (status, repeated) = post(&server, &verify_path, &signed, true).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(repeated == registered);
+    assert_eq!(length(), saved);
     // Reproduce an identical preparation deterministically. A fresh HTTP
     // capture would normally include a different observedAtMs.
     let selected = preparation::select(&server, id).unwrap();
@@ -240,6 +308,23 @@ pub(super) async fn check(
     let (status, rejected) = post(&server, &review_path, &body, true).await;
     assert!(!status.is_success());
     assert_eq!(rejected["error"], "EVM_PREPARATION_REVIEW_MISMATCH");
+    let (status, rejected) = post(&server, &verify_path, &signed, true).await;
+    assert!(!status.is_success());
+    assert_eq!(rejected["error"], "EVM_PREPARATION_REVIEW_MISMATCH");
+    assert_eq!(length(), saved);
+    server.receipts = None;
+    let mut reopened = Api::new((*server.config).clone()).unwrap();
+    reopened.receipts = Some(open());
+    let (status, page) = post(
+        &reopened,
+        "/v1/transactions/pancake-v3/tracked",
+        &json!({}),
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page["items"] == json!([tracking]));
+    assert_eq!(length(), saved);
     assert_eq!(
         server.metrics.simulation_started.load(Ordering::Relaxed),
         before + 1
@@ -249,5 +334,6 @@ pub(super) async fn check(
         (8, 2, 8)
     );
     json!({"quote":quote, "chain":chain, "prepared":prepared,
-        "request":case["request"], "fees":case["fees"], "evidence":evidence,"review":review})
+        "request":case["request"], "fees":case["fees"], "evidence":evidence,"review":review,
+        "verified":verified,"registered":registered})
 }

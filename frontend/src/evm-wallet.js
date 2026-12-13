@@ -1,5 +1,5 @@
 import {evmRegistrationPreview,evmRegistrationRequestSigned,evmPreparationMatches,
-  evmPreparationPools,evmPreparedEvidenceMatches,preparedSignatureRequest} from './model.js?v=pancake-review';
+  evmPreparationPools,evmPreparedEvidenceMatches,preparedSignatureRequest} from './model.js?v=pancake-review-binding';
 import {keccak256} from './keccak.js';
 
 async function request(provider,method,params=[]){
@@ -186,6 +186,13 @@ async function checkPancakePool(pinned,from,pool){
   verify(hook==='0x'+word(0) && slot===hook && forward==='0x'+word(poolId) && reverse===forward);
 }
 
+function checkPancakeChild(child,context,anchor){
+  verify(rpcInteger(child?.number)===BigInt(anchor.number_or_slot)+1n && child.hash===context.blockHash &&
+    child.parentHash===anchor.hash && child.miner===context.coinbase && child.mixHash===context.prevrandao &&
+    rpcInteger(child.timestamp)===BigInt(context.timestamp) && rpcInteger(child.gasLimit)===BigInt(context.gasLimit) &&
+    rpcInteger(child.baseFeePerGas,256)===BigInt(context.baseFee));
+}
+
 // The Router preparation binds the quote block. Use the wallet's canonical
 // tip for spendability and the swap result, then re-read both heights.
 async function pancakePreflight(provider,prepared,quote,pool,expiresAtMs,checkCurrent,context){
@@ -204,12 +211,7 @@ async function pancakePreflight(provider,prepared,quote,pool,expiresAtMs,checkCu
   checkCurrent();
   checkAnchor(origin,anchor);
   const number=rpcInteger(head?.number),time=rpcInteger(head.timestamp);
-  function checkChild(child){
-    verify(rpcInteger(child?.number)===height+1n && child.hash===context.blockHash &&
-      child.parentHash===anchor.hash && child.miner===context.coinbase && child.mixHash===context.prevrandao &&
-      rpcInteger(child.timestamp)===BigInt(context.timestamp) && rpcInteger(child.gasLimit)===BigInt(context.gasLimit) &&
-      rpcInteger(child.baseFeePerGas,256)===BigInt(context.baseFee));
-  }
+  const checkChild=child=>checkPancakeChild(child,context,snapshot);
   if(context){
     verify(number>=height+1n && time>=BigInt(context.timestamp));
     checkChild(await block(quantity(height+1n)));
@@ -292,14 +294,15 @@ export async function signPancakeTransaction(provider,build,current,reviewSimula
     const block=await pancakePreflight(provider,prepared,quote,pools[0],expiresAtMs,checkCurrent,
       simulation?.evidence.sourceAccountProofs.executionContext);
     await checkWallet();
-    if(simulation){
-      const {simulationReviewHash}=simulation.evidence;
-      const response=await reviewSimulation({simulationReviewHash});
-      checkCurrent();
-      verify(response?.quoteId===quote.quoteId && response.apiPreparationHash===prepared.preparationHash &&
-        response.simulationReviewHash===simulationReviewHash && response.productionReady===false && response.submitted===false);
-    }
+    if(simulation) await confirmReview();
     return block;
+  }
+  async function confirmReview(){
+    const {simulationReviewHash}=simulation.evidence;
+    const response=await reviewSimulation({simulationReviewHash});
+    checkCurrent();
+    verify(response?.quoteId===quote.quoteId && response.apiPreparationHash===prepared.preparationHash &&
+      response.simulationReviewHash===simulationReviewHash && response.productionReady===false && response.submitted===false);
   }
   // Signing can take longer than state reads. Bound both by the calldata
   // deadline and never move from a timed-out preflight to a wallet prompt.
@@ -324,6 +327,16 @@ export async function signPancakeTransaction(provider,build,current,reviewSimula
     const signed=signedResult(response);
     await preparedSignatureRequest(prepared,signed.transactionHash,signed.signedTransaction);
     await checkWallet();
+    if(simulation){
+      // The wallet prompt can outlive the preparation or its successor.
+      // Recheck both before allowing the signed bytes to leave this function.
+      const anchor=quote.snapshotRef.block;
+      const child=await request(provider,'eth_getBlockByNumber',[quantity(BigInt(anchor.number_or_slot)+1n),false]);
+      checkCurrent();
+      checkPancakeChild(child,simulation.evidence.sourceAccountProofs.executionContext,anchor);
+      await confirmReview();
+      return {...signed,...block,simulationReviewHash:simulation.evidence.simulationReviewHash};
+    }
     return {...signed,...block};
   },expiresAtMs-Date.now());
 }

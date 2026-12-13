@@ -530,13 +530,13 @@ Ethereum 主网 Osaka、BPO1 和 BPO2 使用声明 `osaka` 的状态文件，并
 
 ### 保存和找回 BSC 回执
 
-配置 `api.transaction_receipt_journal` 后，可在回执请求中加入 `"persist":true`。仅保存观察使用版本 18，附有核签登记的记录使用版本 19。写入前先升级所有使用该日志的读取器，旧版无法识别新记录。日志由单个 Router 实例独占，与其他链共用 4096 条记录和 16 MiB 文件上限。保存 BSC 观察无需开启交易提交，记录不含签名交易原文。
+配置 `api.transaction_receipt_journal` 后，可在回执请求中加入 `"persist":true`。仅保存观察使用版本 18，普通核签登记使用版本 19，附有模拟复查摘要的登记使用版本 20。写入前先升级所有使用该日志的读取器，旧版无法识别新记录。日志由单个 Router 实例独占，与其他链共用 4096 条记录和 16 MiB 文件上限。保存 BSC 观察无需开启交易提交，记录不含签名交易原文。
 
 保存成功时，响应中的 `tracking` 包含交易哈希、状态、三项核对开关、版本号 `revision` 和重组次数 `reorganizations`。未打包时 `blockNumber` 和 `blockHash` 为空。只有执行了覆盖检查的已打包交易才有 `coverage`。版本号从 1 起算，重复观察相同结果不追加日志。
 
 需要保留原报价时，在报价有效期内调用[核签接口](crates/execution-preparation/README.md#verify-an-externally-signed-evm-preparation)，在核签请求中加入 `"persistBinding":true`。新的交易哈希登记为 `REGISTERED`，表示已经核签并保存条款，尚未向节点查询该交易。若已有回执，登记保留已有观察。相同登记可重复提交，同一交易哈希不能改绑其他报价。
 
-登记后的 `tracking.registration` 包含 `quoteId`、`preparationHash`、`planHash`、`bindingHash`、报价时的预计支出 `quotedInput`、预计到账 `quotedOutput` 及签名条款 `swap`。预计金额均为代币最小单位。实际支出和到账以成交回执的 `spent`、`received` 为准。交易回滚时两者均为零，网络费单列。仅凭哈希保存的回执没有登记资料。
+登记后的 `tracking.registration` 包含 `quoteId`、`preparationHash`、`planHash`、`bindingHash`、报价时的预计支出 `quotedInput`、预计到账 `quotedOutput` 及签名条款 `swap`。版本 20 还保存 `simulationReviewHash`，供重启后比对当时复查的模拟结果。该摘要不属于钱包签名载荷。预计金额均为代币最小单位。实际支出和到账以成交回执的 `spent`、`received` 为准。交易回滚时两者均为零，网络费单列。仅凭哈希保存的回执没有登记资料。
 
 重启后，管理员可向 `POST /v1/transactions/pancake-v3/tracked` 发送 `{"limit":4}`。该接口只读本地记录，不访问节点。`items` 按交易哈希升序排列，每项与 `tracking` 格式相同。每页默认 4 条，允许 1 到 16 条。若 `nextAfter` 非空，将它作为下一页请求的 `after`。游标必须是当前日志中已有的交易哈希，结果不含该笔交易。翻页期间新增的记录可能排在游标之前，完整核对时请重新从首页开始。
 

@@ -20,7 +20,7 @@ for(const mode of ['proof','header','refresh','context','discovery','code','rpc'
 const browser=await chromium.launch({headless:true,channel:process.env.XONE_CHROME_CHANNEL||'chrome'});
 const errors=[],results=[];
 try{
-  for(const {chain,request,quote,prepared,evidence,mode,review} of cases){
+  for(const {chain,request,quote,prepared,evidence,mode,review,verified:verification} of cases){
     const code=mode==='code'||mode==='rpc',discovery=mode==='discovery'||code,context=mode==='context'||discovery,header=mode!=='proof',refresh=mode==='refresh'||context;
     const page=await browser.newPage({viewport:{width:390,height:844},locale:'zh-CN'});
     page.setDefaultTimeout(8000);
@@ -30,7 +30,7 @@ try{
     const target=base+'/preparations/'+prepared.preparationHash+'/simulate-evm';
     const {sourceAccountProofs:proof,...plain}=evidence;
     const calls=[];
-    const reviews=[];
+    const reviews=[],verifications=[];
     let reviewed=review && {...review,simulationReviewHash:'0'.repeat(64)};
     let response=plain;
     const reply=(route,value)=>route.fulfill({contentType:'application/json',
@@ -47,7 +47,13 @@ try{
         if(review && req.method()==='POST' && name===target.replace('simulate-evm','review-evm') &&
             req.headers().authorization==='Bearer local-admin'){
           reviews.push(req.postDataJSON());
-          return reply(route,reviewed);
+          return reply(route,reviews.length===3?{...review,simulationReviewHash:'0'.repeat(64)}:reviewed);
+        }
+        if(verification && req.method()==='POST' && name===target.replace('simulate-evm','verify-evm') &&
+            req.headers().authorization==='Bearer local-admin'){
+          const {transactionHash,simulationReviewHash,persistBinding}=req.postDataJSON();
+          verifications.push({simulationReviewHash,persistBinding});
+          return reply(route,{...verification,transactionHash});
         }
         if(req.method()==='POST' && name===target && req.headers().authorization==='Bearer local-admin'){
           calls.push(req.postData()===null?null:req.postDataJSON());
@@ -60,8 +66,8 @@ try{
     await page.addInitScript(origin=>sessionStorage.setItem('xone-api-token:'+origin,'local-admin'),origin);
     if(mode==='rpc'){
       assert(review);
-      const {transaction,snapshotRef:{block},rpcObservations}=prepared;
-      await page.addInitScript(pancakeWalletProvider,{prepared:{transaction,snapshotRef:{block},rpcObservations},install:true});
+      const {transaction,snapshotRef:{block},rpcObservations,unsignedTransaction}=prepared;
+      await page.addInitScript(pancakeWalletProvider,{prepared:{transaction,snapshotRef:{block},rpcObservations,unsignedTransaction},install:true});
     }
     await page.goto(origin+'/?api='+encodeURIComponent(origin));
     await page.waitForFunction(()=>document.querySelector('#healthBadge').textContent==='已连接');
@@ -147,7 +153,6 @@ try{
       const attempt=async()=>{
         await trust.check();
         await page.click('#preparedWalletSign');
-        // The mock records a prompt but never returns a signature.
         await page.locator('#preparedStatus').filter({hasText:'模拟复查或签名未完成'}).waitFor();
       };
       const prompts=()=>page.evaluate(()=>window.ethereum.signed.length);
@@ -164,13 +169,39 @@ try{
       const reviewBody={simulationReviewHash:evidence.simulationReviewHash};
       assert.deepEqual(reviews,[reviewBody]);
       reviewed=review;
+      // Router review changes while the prompt is open.
       await attempt();
-      assert.deepEqual(reviews,[reviewBody,reviewBody]);
+      assert.deepEqual(reviews,[reviewBody,reviewBody,reviewBody]);
       assert.equal(await prompts(),1);
+      // H+1 changes while the prompt is open. Stop before the second review.
+      await page.evaluate(()=>{window.ethereum.onPrompt=()=>{
+        const {head}=window.ethereum;
+        head.hash=head.hash.slice(0,-1)+(head.hash.endsWith('0')?'1':'0');
+      };});
+      await attempt();
+      assert.equal(await prompts(),2);
+      assert.equal(reviews.length,4);
+      assert.equal(verifications.length,0);
+      await page.evaluate(hash=>{
+        window.ethereum.head.hash=hash;
+        delete window.ethereum.onPrompt;
+      },c.blockHash);
       await trust.check();
+      await page.click('#preparedWalletSign');
+      await page.locator('#preparedStatus').filter({hasText:'签名和交易模板一致'}).waitFor();
+      assert.deepEqual(reviews,Array(6).fill(reviewBody));
+      assert.deepEqual(verifications,[{...reviewBody,persistBinding:undefined}]);
+      // A new simulation cancels an outstanding prompt.
+      await page.evaluate(()=>{window.ethereum.onPrompt=()=>new Promise(resolve=>{window.releasePrompt=resolve;});});
+      await trust.check();
+      await page.click('#preparedWalletSign');
+      await page.waitForFunction(()=>!!window.releasePrompt);
       response=plain;
       await simulate();
       await status.filter({hasText:'独立模拟失败'}).waitFor();
+      await page.evaluate(()=>window.releasePrompt());
+      assert.equal(reviews.length,7);
+      assert.equal(verifications.length,1);
       assert(await trust.isDisabled() && !await trust.isChecked());
     }
     if(!context){

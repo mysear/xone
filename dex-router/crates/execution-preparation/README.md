@@ -265,9 +265,8 @@ hash. Both `productionReady` and `submitted` must be false.
 The Router checks the current cached preparation and its most recent
 simulation. Replacing the preparation invalidates the review even if the
 new transaction bytes are identical. A subsequent successful simulation
-without a verified successor clears the review. If the check fails, obtain
-a fresh simulation before requesting a signature. This read-only check
-neither reserves chain state nor guarantees execution.
+resets the in-memory review confirmation. The check does not write to the
+receipt journal, reserve chain state or guarantee execution.
 
 ### Verify an externally signed EVM preparation
 
@@ -278,6 +277,14 @@ fields, `transactionHash` (32 bytes) and `signedTransaction` (the complete
 signed type 2 transaction), both lowercase hex with a `0x` prefix. Only send a
 signed transaction to a trusted Router over a protected connection. Anyone
 with the signed bytes can relay them. Keep request bodies out of access logs.
+
+For a reviewed Pancake simulation, repeat `review-evm` after the wallet
+returns and before forwarding any signed bytes. If the review fails, stop
+and obtain a fresh simulation. Include the same `simulationReviewHash`
+in `verify-evm` and require the matching digest in its response.
+The Router checks that the current preparation has a successful review
+for that digest, including after any asynchronous policy check. Omit the
+field for the original manual flow. An explicit null is invalid.
 
 The Router verifies the transaction hash, recovers the quoted payer and compares
 the signing payload byte for byte with the cached unsigned transaction. It
@@ -301,6 +308,11 @@ the terms were saved. It says nothing about whether a wallet sent the
 transaction. An earlier receipt keeps its observed status. Registration
 requires the current quote and preparation, even when retrying. If the
 response was lost, check the tracked list before requesting another signature.
+
+When both `persistBinding` and `simulationReviewHash` are supplied, also
+check `tracking.registration.simulationReviewHash`. The digest identifies
+the simulation reviewed on this Router. It is not part of the signed
+transaction and does not attest to actual execution or settlement.
 
 ### Pancake V3 local replay
 

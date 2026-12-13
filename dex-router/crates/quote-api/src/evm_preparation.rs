@@ -57,7 +57,8 @@ fn prepared_contracts(
 pub(super) struct Prepared {
     pub hash: String,
     pub rpc_hash: String,
-    review_hash: Option<String>,
+    review_hash: Option<Arc<str>>,
+    review_confirmed: bool,
     input: Arc<Payload>,
     _budget: Arc<tokio::sync::OwnedSemaphorePermit>,
 }
@@ -105,6 +106,7 @@ impl Prepared {
             hash,
             rpc_hash,
             review_hash: None,
+            review_confirmed: false,
             input: Arc::new(input),
             _budget: Arc::new(permit),
         })
@@ -130,8 +132,21 @@ impl Prepared {
     // prepared simulation supersedes the previous review, too.
     pub(super) fn record_review(&mut self, response: &Value) {
         if self.input.pancake_state_root.is_some() && response.get("apiPreparationHash").is_some() {
-            self.review_hash = response["simulationReviewHash"].as_str().map(str::to_owned);
+            self.review_hash = response["simulationReviewHash"].as_str().map(Arc::from);
+            self.review_confirmed = false;
         }
+    }
+
+    fn check_review(&self, requested: &str, previous: Option<&Self>) -> Result<()> {
+        if self.review_hash.as_deref() != Some(requested)
+            || previous.is_some_and(|prior| !matches!(
+                (&prior.review_hash, &self.review_hash),
+                (Some(a), Some(b)) if Arc::ptr_eq(a, b)
+            ))
+        {
+            return Err(err("EVM_PREPARATION_REVIEW_MISMATCH"));
+        }
+        Ok(())
     }
 }
 fn current(api: &Api, view: &QuoteView, context: &Context) -> Result<()> {
@@ -486,6 +501,23 @@ struct VerifyRequest {
     signed_transaction: String,
     #[serde(default)]
     persist_binding: bool,
+    #[serde(default, deserialize_with = "review_digest")]
+    simulation_review_hash: Option<String>,
+}
+
+// Omission preserves the manual signature path. Null is not an opt-out.
+pub(super) fn review_digest<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    let value = <String as serde::Deserialize>::deserialize(deserializer)?;
+    if !valid_review_digest(&value) {
+        return Err(serde::de::Error::custom("invalid simulation review hash"));
+    }
+    Ok(Some(value))
+}
+
+fn valid_review_digest(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 #[derive(serde::Deserialize)]
@@ -522,12 +554,12 @@ pub(super) async fn review(
     let deadline = Instant::now() + Duration::from_millis(settings.quote_timeout_ms);
     let body: ReviewRequest = read_preparation_request(request, deadline, settings.max_body_bytes).await?;
     let review = body.simulation_review_hash;
-    if review.len() != 64 || !review.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+    if !valid_review_digest(&review) {
         return Err(failure(err("EVM_PREPARATION_REQUEST_INVALID")));
     }
     let checked = || {
         let selected = checked_preparation(&api, &id, &digest).map_err(failure)?;
-        if selected.prepared().and_then(|p| p.review_hash.as_ref()) != Some(&review) {
+        if selected.prepared().and_then(|p| p.review_hash.as_deref()) != Some(review.as_str()) {
             return Err(failure(err("EVM_PREPARATION_REVIEW_MISMATCH")));
         }
         Ok(selected)
@@ -542,9 +574,33 @@ pub(super) async fn review(
     if !matches!((selected.prepared(), latest.prepared()), (Some(a), Some(b)) if a.same_entry(b)) {
         return Err(failure(err("EVM_PREPARATION_UNKNOWN_OR_REPLACED")));
     }
-    if Instant::now() >= deadline {
-        return Err(failure(err("BUDGET_EXHAUSTED")));
-    }
+    // Mark the actual cache entry, not the selection clone. Republishing
+    // identical simulation bytes creates a fresh, unconfirmed generation.
+    let confirm = |entry: Option<&mut Prepared>| -> Result<()> {
+        let Some((entry, prior)) = entry.zip(selected.prepared()) else {
+            return Err(err("EVM_PREPARATION_UNKNOWN_OR_REPLACED"));
+        };
+        if !entry.same_entry(prior) {
+            return Err(err("EVM_PREPARATION_UNKNOWN_OR_REPLACED"));
+        }
+        entry.check_review(&review, Some(prior))?;
+        current(&api, selected.view(), selected.context())?;
+        if Instant::now() >= deadline {
+            return Err(err("BUDGET_EXHAUSTED"));
+        }
+        entry.review_confirmed = true;
+        Ok(())
+    };
+    match &selected {
+        local_simulation::Selection::ExactIn(_) => {
+            let mut cache = api.cache.lock().map_err(|_| failure(err("CACHE_LOCK")))?;
+            confirm(cache.get_mut(&id).and_then(|c| c.evm_preparation.as_mut()))
+        }
+        local_simulation::Selection::ExactOut(_) => {
+            let mut cache = api.exact_out_cache.lock().map_err(|_| failure(err("CACHE_LOCK")))?;
+            confirm(cache.get_mut(&id).and_then(|c| c.evm_preparation.as_mut()))
+        }
+    }.map_err(failure)?;
     Ok(Json(json!({
         "quoteId":id, "apiPreparationHash":digest, "simulationReviewHash":review,
         "productionReady":false, "submitted":false
@@ -592,6 +648,13 @@ pub(super) async fn verify(
     let prepared = selected
         .prepared()
         .ok_or_else(|| failure(err("EVM_PREPARATION_UNKNOWN_OR_REPLACED")))?;
+    let review = request.simulation_review_hash.as_deref();
+    if let Some(digest) = review {
+        prepared.check_review(digest, None).map_err(failure)?;
+        if !prepared.review_confirmed {
+            return Err(failure(err("EVM_PREPARATION_REVIEW_MISMATCH")));
+        }
+    }
     let caller = &selected.context().caller;
     xone_simulation::op_transaction::authenticate_prepared(
         prepared.unsigned().map_err(failure)?,
@@ -620,6 +683,7 @@ pub(super) async fn verify(
                 &digest,
                 binding_hash,
                 swap,
+                review,
             )
             .map_err(failure)?,
         )
@@ -640,8 +704,10 @@ pub(super) async fn verify(
         None => None,
     };
     let latest = checked_preparation(&api, &id, &digest).map_err(failure)?;
-    if latest.prepared().is_none_or(|p| !p.same_entry(prepared)) {
-        return Err(failure(err("EVM_PREPARATION_UNKNOWN_OR_REPLACED")));
+    let current_prepared = latest.prepared().filter(|p| p.same_entry(prepared))
+        .ok_or_else(|| failure(err("EVM_PREPARATION_UNKNOWN_OR_REPLACED")))?;
+    if let Some(digest) = review {
+        current_prepared.check_review(digest, Some(prepared)).map_err(failure)?;
     }
     if Instant::now() >= deadline {
         return Err(failure(err("BUDGET_EXHAUSTED")));
@@ -651,6 +717,9 @@ pub(super) async fn verify(
         "signer":caller, "signatureVerified":true, "templateMatched":true,
         "submitted":false, "productionReady":false
     });
+    if let Some(digest) = review {
+        response["simulationReviewHash"] = digest.into();
+    }
     if let Some((mut journal, registration)) = pending {
         response["tracking"] = journal
             .register_pancake(&request.transaction_hash, registration)

@@ -402,6 +402,7 @@ async fn pancake_preparations(with_vm: bool) {
                 &snapshot,
                 &codes,
                 std::path::Path::new(&path),
+                &key,
             )
             .await;
         }
