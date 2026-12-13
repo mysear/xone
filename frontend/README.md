@@ -163,7 +163,7 @@ XONE_BROWSER_OUTPUT="$(mktemp -d "$PWD/integration/artifacts/local/direct-v2-wal
 
 Base 的四组钱包样本使用区块 63,180,533 归档的 WETH 和 USDC 运行码及模拟账本。另可从仓库根目录执行 `node integration/tools/acceptance/direct_v2_base_proxy.mjs`，在本地内存链中加载归档合约，核对余额、授权和代理实现证明，并验证代理升级后核账会被拒绝。将 `XONE_GRID_REPORTS` 指向固定网格回放报告目录可同时复验 Base 和 Optimism，未指定时仅复验 Base。脚本无需签名或外部 RPC。
 
-在仓库根目录执行 `node integration/tools/acceptance/direct_v2_op_attributes.mjs`，离线复验 Base 高度 65027083 和 Optimism 高度 160298309 的双节点归档。脚本用本地 `stable-reference` 的 ethers 重建区块内 Type 2 交易，核对签名、属性交易、回执和费用，仅输出摘要与计数。这里验证原链计费输入和算法，DirectV2 兑换的资金收付另由上述受控钱包用例验收。
+在仓库根目录执行 `node integration/tools/acceptance/direct_v2_op_attributes.mjs`，离线复验 Base 高度 65027083 和 Optimism 高度 160298309 的双节点归档。脚本用本地 `stable-reference` 的 ethers 重建区块内 Type 2 交易，核对签名、属性交易、回执和费用。历史交易费用与钱包共用 Fjord 算法和收据校验。归档入口接受最长 128 KiB 的其他路由器交易，且要求属性交易证明运营费的两个参数均为零。DirectV2 钱包保留 512 字节上限和执行块预言机核验要求。历史交易不能证明 DirectV2 钱包已在主网结算。
 
 `XONE_BROWSER_OUTPUT` 为可选的报告目录。`direct-v2-handoff.json` 按链、方向和 ExactIn/ExactOut 记录 12 笔测试签名的报价标识、计划与准备摘要、交易哈希及收支。每笔分别模拟成功与回滚，两个结果代表同一交易在两种账本状态下的表现。双节点均为本地模拟，未广播交易。
 

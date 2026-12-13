@@ -1,11 +1,13 @@
-// Offline fee evidence only. These public transactions do not exercise the
+// Offline fee and pool-leg evidence. These public transactions do not exercise the
 // DirectV2 executor or replace its pinned gas oracle and balance checks.
+import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {readFileSync} from 'node:fs';
 import {createRequire} from 'node:module';
 import {gunzipSync} from 'node:zlib';
-import {verifyDirectOpAttributes} from '../../../frontend/src/direct-v2-op-fees.js';
-import {fastLzLen,fjordCost} from '../../../frontend/src/op-data-fees.js';
+import {historicalOpCharges} from '../../../frontend/src/direct-v2-op-fees.js';
+import {verifyDirectBlock} from '../../../frontend/src/evm-block-transactions.js';
+import {verifyHistoricalSwap,verifyHistoricalSwapNegatives} from './direct_v2_historical_swap.mjs';
 
 const runtime=createRequire(new URL('../../.runtime/stable-reference/package.json',import.meta.url));
 const {utils}=runtime('ethers');
@@ -32,23 +34,39 @@ function type2Fees(chainId,block,deposit,tx,r){
     accessList:tx.accessList
   },{v:Number(tx.v),r:utils.hexZeroPad(tx.r,32),s:utils.hexZeroPad(tx.s,32)});
   check(utils.keccak256(wire)===tx.hash && utils.parseTransaction(wire).from.toLowerCase()===tx.from);
-  verifyDirectOpAttributes(chainId,block,deposit,r);
-
-  // The archived transactions include other contracts and larger payloads.
-  // Reuse the fee primitives without enlarging the DirectV2 wire limit.
-  const price=16n*BigInt(r.l1GasPrice)*BigInt(r.l1BaseFeeScalar)+
-    BigInt(r.l1BlobBaseFee)*BigInt(r.l1BlobBaseFeeScalar);
-  const {l1,l1GasUsed}=fjordCost(fastLzLen(utils.arrayify(wire)),price);
-  check(quantity(l1)===r.l1Fee && quantity(l1GasUsed)===r.l1GasUsed);
+  const {l1,operator,attributesTransactionHash}=historicalOpCharges(chainId,block,deposit,wire,r);
+  check(quantity(l1)===r.l1Fee && attributesTransactionHash===deposit.hash);
   const gas=BigInt(r.gasUsed),cap=BigInt(tx.maxFeePerGas);
+  check(cap>=BigInt(block.baseFeePerGas) && cap>=BigInt(tx.maxPriorityFeePerGas));
   const suggested=BigInt(block.baseFeePerGas)+BigInt(tx.maxPriorityFeePerGas);
   const effective=cap<suggested?cap:suggested;
   check(gas<=BigInt(tx.gas) && quantity(effective)===r.effectiveGasPrice && tx.gasPrice===r.effectiveGasPrice);
   // Both pinned blocks encode zero operator parameters. Neither RPC needs
   // to expose omitted parameters as an explicit zero on every receipt.
-  check(BigInt('0x'+deposit.input.slice(330,354))===0n &&
+  check(BigInt('0x'+deposit.input.slice(330,354))===0n && operator===0n &&
     (r.operatorFee===undefined || r.operatorFee==='0x0'));
-  return [tx.hash,r.status,r.gasUsed,r.effectiveGasPrice,r.l1Fee,r.l1GasUsed,String(gas*effective+l1)];
+  const execution=gas*effective,total=execution+l1+operator;
+  return {wire,summary:[tx.hash,r.status,r.gasUsed,r.effectiveGasPrice,r.l1Fee,r.l1GasUsed,String(total)],
+    costs:{gasUsed:String(gas),effectiveGasPriceWei:String(effective),executionWei:String(execution),
+      l1DataWei:String(l1),operatorWei:String(operator),totalWei:String(total)}};
+}
+
+function checkNegatives(input){
+  const {chainId,block,fullBlock,rows,index}=input;
+  const tx=fullBlock.transactions[index],r=rows[index];
+  const sibling=rows.findIndex((row,i)=>i!==index && row.type==='0x2');
+  check(sibling>0);
+  const increment=value=>quantity(BigInt(value)+1n);
+  const negatives=[
+    ()=>verifyDirectBlock({...input,signedHex:input.signedHex+'00'}),
+    // A non-target receipt also contributes to the root.
+    ()=>verifyDirectBlock({...input,rows:rows.map((row,i)=>i===sibling?
+      {...row,status:row.status==='0x1'?'0x0':'0x1'}:row)}),
+    ...['l1Fee','l1GasUsed','effectiveGasPrice'].map(key=>()=>
+      type2Fees(chainId,block,fullBlock.transactions[0],tx,{...r,[key]:increment(r[key])}))
+  ];
+  for(const test of negatives)assert.throws(test);
+  return negatives.length;
 }
 
 function observation(sample,archive,prefix){
@@ -62,6 +80,8 @@ function observation(sample,archive,prefix){
   check(first.type==='0x7e' && first.status==='0x1' && first.contractAddress===null &&
     first.from===deposit.from && first.to===deposit.to);
   const fees=[];
+  const swap=verifyHistoricalSwap(sample.network,archive,prefix);
+  let transactionFees,negativeChecks;
   for(const [i,tx] of full.transactions.entries()){
     const r=rows[i];
     check(tx.hash===block.transactions[i] && r.transactionHash===tx.hash &&
@@ -69,10 +89,21 @@ function observation(sample,archive,prefix){
     for(const item of [r,tx]){
       check(item.transactionIndex===quantity(i) && item.blockHash===block.hash && item.blockNumber===block.number);
     }
-    if(tx.type==='0x2')fees.push(type2Fees(sample.chainId,block,deposit,tx,r));
+    if(tx.type!=='0x2')continue;
+    const {wire,summary,costs}=type2Fees(sample.chainId,block,deposit,tx,r);
+    fees.push(summary);
+    if(i===swap.txIndex){
+      check(r.status==='0x1' && swap.transactionHash===tx.hash);
+      const input={chainId:sample.chainId,block,fullBlock:full,rows,index:i,signedHex:wire};
+      check(verifyDirectBlock(input)===true);
+      transactionFees=costs;
+      negativeChecks=checkNegatives(input)+verifyHistoricalSwapNegatives(sample.network,archive,prefix);
+    }
   }
+  check(transactionFees && Number.isSafeInteger(negativeChecks) && negativeChecks>5);
   check(fees.length===sample.type2 && fees.filter(row=>row[1]==='0x0').length===sample.reverted);
-  return sha256(JSON.stringify([block.hash,deposit.hash,deposit.sourceHash,fees]));
+  return {feeEvidenceSha256:sha256(JSON.stringify([block.hash,deposit.hash,deposit.sourceHash,fees])),
+    transactionsRoot:block.transactionsRoot,receiptsRoot:block.receiptsRoot,swap,transactionFees,negativeChecks};
 }
 
 function replay(sample){
@@ -80,15 +111,17 @@ function replay(sample){
   const bytes=readFileSync(path);
   check(sha256(bytes)===sample.sha256);
   const archive=JSON.parse(gunzipSync(bytes));
-  const digest=observation(sample,archive,'');
-  check(digest===observation(sample,archive,'peer_'));
-  return {...sample,feeEvidenceSha256:digest};
+  const primary=observation(sample,archive,'');
+  assert.deepEqual(primary,observation(sample,archive,'peer_'));
+  return {...sample,...primary};
 }
 
 try{
   const blocks=cases.map(replay);
   const transactions=blocks.reduce((sum,b)=>sum+b.type2,0);
-  console.log(JSON.stringify({passed:true,transactions,observations:transactions*2,blocks}));
+  console.log(JSON.stringify({passed:true,scope:'HISTORICAL_POOL_LEG_AND_FULL_TRANSACTION_FEES',
+    directV2Execution:false,payerBalanceProof:false,transactions,observations:transactions*2,
+    rejected:blocks.reduce((sum,b)=>sum+2*b.negativeChecks,0),blocks}));
 }catch{
   // Ethers errors may include signed transaction bytes.
   console.error('Archived OP fee evidence verification failed.');

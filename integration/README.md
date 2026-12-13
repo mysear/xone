@@ -172,6 +172,22 @@ node integration/tools/acceptance/direct_v2.cjs \
 
 报告按池记录 `token_model` 和 `token_runtime_sha256`，后者包含两种代币及适用的代理实现代码摘要。准备回放对 Base 和 Optimism 的 USDC 复核完整代理指针、实现代码及区块哈希选择器。核查成交、未授权、过期和相邻不可成交金额的结果只适用于该受控状态，不能证明当前主网版本、生产执行器部署、外部钱包核签或公网结算。
 
+#### 复验历史成交与整笔交易费用
+
+在仓库根目录依次运行。第一步使用本地两份固定归档和上文的 ethers 运行环境，第二步用离线 op-geth 交叉核对第一步的报告。
+
+```sh
+report_dir="$(mktemp -d)" &&
+node integration/tools/acceptance/direct_v2_op_attributes.mjs > "$report_dir/fees.json" &&
+python3.11 -B integration/tools/acceptance/op_historical_fees.py "$report_dir/fees.json"
+```
+
+第二步需要 Python 3.11、本机 Go 1.24 或更高版本及已缓存的 Go 模块依赖。预先在 `integration/.runtime/design-review/op-chain-cost-reference/` 下放置 `original-op-geth.tar.gz` 及解压目录 `source/op-geth-79e9d244748a1201fe686ca8a882b5fe7e173348/`。脚本按 `op_chain_cost_vectors.py` 固定的 SHA-256 验证原件并逐文件核对源码，禁用模块代理和工具链下载。
+
+Base 高度 65,027,083 与 Optimism 高度 160,298,309 各有两份节点观察。第一步分别复算区块头、交易根和收据根，核对 93 笔 Type 2 交易的签名身份、有效 Gas 价格和 L1 数据费，含 21 笔回滚。两个区块的 L1 属性存款交易都声明零运营费参数。第二步独立读取双源归档，从累计 Gas 差值取得每笔消耗，以 op-geth 恢复签名者、复算交易哈希、有效 Gas 价格、Fjord 数据费和 L1 Gas 用量，对照收据、整块 Type 2 费用摘要与目标交易费用明细。此步骤不重执行合约或复算池内兑换量。
+
+每块按交易序号和哈希关联一个目标池的成交记录与费用。报告的 `swap` 只描述该池的兑换腿，`transactionFees` 记录包含它的整笔原交易费用，金额单位为 wei。两份观察的成交、费用及根必须一致。反例检查改动签名载荷、其他交易收据、费用字段及成交证据后的拒绝行为。历史交易使用外部执行路径，不能证明 DirectV2Swap 实际成交、付款账户余额差、独立共识终局性或当前主网状态。
+
 #### 复验签名前的节点检查
 
 沿用上节的网格和归档。将交易准备工具作为最后一个参数传入，另外指定新报告文件。

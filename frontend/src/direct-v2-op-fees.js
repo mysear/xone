@@ -1,13 +1,17 @@
 import {decodeOpAttributes,opQuantity,opReceiptCharges,v3OpFork} from './v3-op-fees.js';
 import {rlp} from './model.js?v=v3-chain-scope';
-import {keccak256} from './keccak.js';
+import {keccak256,v3WireHash} from './keccak.js';
 import {fastLzLen,fjordCost} from './op-data-fees.js';
 export {fastLzLen};
 
 // The caller has verified the complete Type 2 envelope. Unlike the unsigned
 // oracle estimate, this has no signature allowance. Match MAX_WIRE in Rust.
 export function fjordDataFee(signedHex,r){
-  if(typeof signedHex!=='string' || signedHex.length>1026 || !/^0x02(?:[0-9a-f]{2})+$/.test(signedHex)){
+  return signedDataFee(signedHex,r,512);
+}
+
+function signedDataFee(signedHex,r,maxBytes){
+  if(typeof signedHex!=='string' || signedHex.length>2+2*maxBytes || !/^0x02(?:[0-9a-f]{2})+$/.test(signedHex)){
     throw Error('DirectV2 签名交易格式错误。');
   }
   const bytes=Uint8Array.from(signedHex.slice(2).match(/../g),pair=>parseInt(pair,16));
@@ -70,12 +74,30 @@ export function directOpCharges(chainId,timestamp,signedHex,r,operatorOracleFee,
   const fork=verifyDirectOpAttributes(chainId,block,deposit,r);
   // op-geth omits both parameters when both are zero. Accept that omission
   // only with a canonical execution-block oracle observation of zero.
+  return receiptCharges(fork,r,deposit,fjordDataFee(signedHex,r),operatorOracleFee===0n);
+}
+
+// Offline only. The archive reader verifies both block roots and recovers
+// the Type 2 signer. Match v3WireHash's 128 KiB ceiling for other routers.
+// No operator oracle is available here, so require both deposit parameters
+// to be zero even if the receipt explicitly discloses them.
+export function historicalOpCharges(chainId,block,deposit,wire,r){
+  const fork=verifyDirectOpAttributes(chainId,block,deposit,r);
+  verify(r.type==='0x2' && v3WireHash(wire)===r.transactionHash);
+  // verifyDirectOpAttributes binds each field, including an omitted zero,
+  // to the authenticated L1 attributes transaction.
+  for(const field of ['operatorFeeScalar','operatorFeeConstant']){
+    verify(!Object.hasOwn(r,field) || opQuantity(r[field])===0n);
+  }
+  return receiptCharges(fork,r,deposit,signedDataFee(wire,r,131072),true);
+}
+
+function receiptCharges(fork,r,deposit,data,allowOmittedZero){
   const scalar=Object.hasOwn(r,'operatorFeeScalar'),constant=Object.hasOwn(r,'operatorFeeConstant');
-  if(scalar!==constant || (!scalar && operatorOracleFee!==0n) ||
+  if(scalar!==constant || (!scalar && !allowOmittedZero) ||
     ['l1Fee','l1GasUsed','l1GasPrice','l1BlobBaseFee','l1BaseFeeScalar','l1BlobBaseFeeScalar'].some(k=>!Object.hasOwn(r,k))){
     throw Error('DirectV2 回执缺少 L1 数据费或运营费证据。');
   }
-  const data=fjordDataFee(signedHex,r);
   const charges=opReceiptCharges(scalar?r:{...r,operatorFeeScalar:'0x0',operatorFeeConstant:'0x0'},fork);
   if(data.l1!==charges.l1 || data.l1GasUsed!==opQuantity(r.l1GasUsed,64) || r.l1FeeScalar!=null){
     throw Error('DirectV2 签名交易与回执 L1 数据费不一致。');

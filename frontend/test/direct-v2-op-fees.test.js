@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {fastLzLen,fjordDataFee,directOpCharges,verifyDirectOpAttributes} from '../src/direct-v2-op-fees.js';
+import {fastLzLen,fjordDataFee,directOpCharges,historicalOpCharges,verifyDirectOpAttributes} from '../src/direct-v2-op-fees.js';
+import {v3WireHash} from '../src/keccak.js';
 import {opDeposit} from './direct-v2-deposit.js';
 
 const hex=n=>'0x'+n.toString(16);
@@ -72,6 +73,28 @@ test('DirectV2 omitted zero operator parameters require a pinned zero oracle obs
   for(const field of [{operatorFee:'0x1'},{operatorFeeScalar:'0x0'},{operatorFeeConstant:'0x0'}]){
     assert.throws(()=>charges({...r,...field},0n));
   }
+});
+
+test('Historical OP prices longer envelopes only with a matching hash and proven zero operator parameters',()=>{
+  const long='0x02'+'00'.repeat(1100);
+  const r={...location,...rates,type:'0x2',transactionHash:v3WireHash(long),
+    l1Fee:hex(1600000000100n),l1GasUsed:hex(1600),gasUsed:hex(100000)};
+  const check=(receipt=r,wire=long)=>{
+    const [block,deposit]=inclusion(1770000000,receipt);
+    block.transactions[1]=receipt.transactionHash;
+    return historicalOpCharges('0xa',block,deposit,wire,receipt);
+  };
+  assert.equal(check().l1,1600000000100n);
+  assert.equal(check({...r,operatorFeeScalar:'0x0',operatorFeeConstant:'0x0'}).operator,0n);
+  for(const patch of [{type:'0x1'},{transactionHash:location.transactionHash},{l1Fee:'0x1'},
+    {l1GasUsed:'0x1'},{operatorFee:'0x1'},{operatorFeeScalar:'0x0'},
+    {operatorFeeScalar:'0x0',operatorFeeConstant:'0x1',operatorFee:'0x1'}]){
+    assert.throws(()=>check({...r,...patch}));
+  }
+  assert.throws(()=>check(r,'0x02'+'00'.repeat(131072)));
+  const [block,deposit]=inclusion(1770000000,r);
+  block.transactions[1]=r.transactionHash;
+  assert.throws(()=>directOpCharges('0xa',block.timestamp,long,r,0n,block,deposit));
 });
 
 test('DirectV2 checks the first deposit identity, source, wire and inclusion independently of fee totals',()=>{
