@@ -6,6 +6,8 @@ use xone_quote_api::Api;
 
 #[path = "mixed_pair_v3_exact_out/base_receipt.rs"]
 mod base_receipt;
+#[path = "mixed_pair_v3_exact_out/base_signed_vm.rs"]
+mod base_signed_vm;
 #[path = "mixed_pair_v3_exact_out/lfj_v3_rpc.rs"]
 mod lfj_v3_rpc;
 #[path = "launch_grid/signed_binding.rs"]
@@ -661,6 +663,18 @@ async fn archived_base_bidirectional_limited_grid() {
     check_base_grid(Some(12), "XONE_BASE_LIMITED_GRID_OUTPUT").await;
 }
 
+// Both the archive and the ephemeral payer stay inside the historical
+// observation window, including the tighter upper tick on the USDC side.
+const BASE_SAMPLES: [(bool, u64, u64, u64); 2] = [
+    (
+        false,
+        900_000_000_000_000_000,
+        1_500_000_000,
+        2_000_000_000_000_000_000,
+    ),
+    (true, 350_000_000, 210_000_000_000_000_000, 3_000_000_000),
+];
+
 async fn check_base_grid(max_evaluations: Option<usize>, output: &str) {
     const PARTS: usize = 20;
     let compiled: Option<Value> = std::env::var_os("XONE_BASE_SPLIT_EXECUTOR_JSON")
@@ -673,17 +687,7 @@ async fn check_base_grid(max_evaluations: Option<usize>, output: &str) {
     let first = &pools[0];
     let mut rows = Vec::new();
     let mut missed = Vec::new();
-    // Keep full-order alternatives inside the archived Uniswap observation
-    // window, including the tighter upper tick on the USDC input side.
-    for (reverse, sell, buy, cap) in [
-        (
-            false,
-            900_000_000_000_000_000u64,
-            1_500_000_000u64,
-            2_000_000_000_000_000_000u64,
-        ),
-        (true, 350_000_000, 210_000_000_000_000_000, 3_000_000_000),
-    ] {
+    for (reverse, sell, buy, cap) in BASE_SAMPLES {
         for exact_out in [false, true] {
             let mut req = request(BASE, reverse);
             req["caller"] = json!(first.slipstream_context.as_ref().unwrap().view_origin);
@@ -1511,6 +1515,9 @@ async fn verify_base_signed(
     let retry = base_post(api, q, body, 200, None).await;
     assert_eq!(retry["signedEnvelope"], registered["signedEnvelope"]);
     assert!(signed_binding::saved(api) == saved);
+    if std::env::var_os("XONE_BASE_SIGNED_IMAGE").is_some() {
+        base_signed_vm::verify(q, &registered, &signed);
+    }
     println!("synthetic Base {}: signed L1 fee {l1}, gross {}, maximum {}, funded {funded}, 7 rejected builds", q["kind"], cost["gross_charge"], cost["maximum_funding"]);
 }
 
@@ -1551,44 +1558,54 @@ async fn synthetic_base_signed_split() {
         Some(12),
         Some(&executor),
     );
-    for exact_out in [false, true] {
-        let journal = tempfile::NamedTempFile::new().unwrap().into_temp_path();
-        let builder = signed_binding::builder(&api, &journal);
-        let mut req = request(BASE, false);
-        req["caller"] = json!(caller);
-        req["sellToken"] = json!(first.token0);
-        req["buyToken"] = json!(first.token1);
-        let q = if exact_out {
-            req["buyAmount"] = json!("1500000000");
-            req["maxSellAmount"] = json!("2000000000000000000");
-            builder
-                .quote_exact_out(serde_json::from_value(req).unwrap())
-                .await
-                .unwrap()
-        } else {
-            let fields = req.as_object_mut().unwrap();
-            fields.remove("buyAmount");
-            fields.remove("maxSellAmount");
-            req["kind"] = json!("EXACT_IN");
-            req["sellAmount"] = json!("900000000000000000");
-            builder
-                .quote(serde_json::from_value(req).unwrap())
-                .await
-                .unwrap()
-        };
-        let build = base_post(&builder, &q, json!({}), 200, None).await;
-        let measured = base_rpc_build(
-            &builder,
-            &q,
-            compiled["runtime"].as_str().unwrap(),
-            &build,
-            true,
-            Some(oracle.clone()),
-            Some(&key),
-        )
-        .await;
-        drop(builder);
-        base_receipt::verify(&api, &q, &compiled["runtime"], &measured, &key, &journal).await;
+    for (reverse, sell, buy, cap) in BASE_SAMPLES {
+        for exact_out in [false, true] {
+            let journal = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+            let builder = signed_binding::builder(&api, &journal);
+            let mut req = request(BASE, reverse);
+            req["caller"] = json!(caller);
+            req["sellToken"] = json!(if reverse {
+                &first.token1
+            } else {
+                &first.token0
+            });
+            req["buyToken"] = json!(if reverse {
+                &first.token0
+            } else {
+                &first.token1
+            });
+            let q = if exact_out {
+                req["buyAmount"] = json!(buy.to_string());
+                req["maxSellAmount"] = json!(cap.to_string());
+                builder
+                    .quote_exact_out(serde_json::from_value(req).unwrap())
+                    .await
+                    .unwrap()
+            } else {
+                let fields = req.as_object_mut().unwrap();
+                fields.remove("buyAmount");
+                fields.remove("maxSellAmount");
+                req["kind"] = json!("EXACT_IN");
+                req["sellAmount"] = json!(sell.to_string());
+                builder
+                    .quote(serde_json::from_value(req).unwrap())
+                    .await
+                    .unwrap()
+            };
+            let build = base_post(&builder, &q, json!({}), 200, None).await;
+            let measured = base_rpc_build(
+                &builder,
+                &q,
+                compiled["runtime"].as_str().unwrap(),
+                &build,
+                true,
+                Some(oracle.clone()),
+                Some(&key),
+            )
+            .await;
+            drop(builder);
+            base_receipt::verify(&api, &q, &compiled["runtime"], &measured, &key, &journal).await;
+        }
     }
 }
 

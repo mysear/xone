@@ -2158,6 +2158,12 @@ Base 双池与 Avalanche 单池、双跳核签请求支持 `persistBinding`。�
 
 [Base](integration/artifacts/local/execution-round28.F15ODk/finalbase236.log) 两笔验证重启找回、待打包、见证冲突和成交。[Avalanche 单池](integration/artifacts/local/execution-round28.F15ODk/finalsingle236.log) 6 笔及[双跳](integration/artifacts/local/execution-round28.F15ODk/finalfresh236.log) 5 笔全部分页找回，每组前两笔验证失败隔离、限流续查和状态更新。[旧模板](integration/artifacts/local/execution-round28.F15ODk/old236.log)兼容通过。[最终统一回归](integration/artifacts/local/execution-round28.F15ODk/finalreg236.log)通过 335 项，失败 0 项，默认忽略 36 项，相关专项另跑。首笔前及中途超时由判定函数单测覆盖。仅使用本地受控节点，未广播交易，现场验收后补。
 
+### 真实兑换第二十九轮（2026-12-13）
+
+[Base 双池签名执行](integration/tools/acceptance/base_signed.cjs)使用 63,180,533 的归档池与依赖合约，将已通过构建核签的临时交易经标准输入送入内存 Ganache。WETH 与 USDC 双向各一笔 ExactIn 和 ExactOut，每笔分别在足额和少一个最小单位授权下执行。[Rust 独立核账](dex-router/crates/quote-api/tests/mixed_pair_v3_exact_out/base_signed_vm.rs)核对签名哈希、两腿池事件与余额、四条实际转账事件、预算余量、授权、nonce 和执行费。第二腿因授权不足失败时核对第一腿写入全部回退。临时钱包沿用原调用者已归档的零值费率槽，资金、代币账本及执行器由本地设置。
+
+[四笔八次签名执行](integration/artifacts/local/execution-round29.qyD6Rk/signed237.log)通过，独立复算八次执行费均为实际 Gas 用量乘以 7 wei。此处采用 Shanghai 规则，Base L1 数据费和运营费由[受控 Jovian 双向回执](integration/artifacts/local/execution-round29.qyD6Rk/base237.log)另验。[两档八单历史池双引擎回放](integration/artifacts/local/execution-round29.qyD6Rk/replayrun237.log)通过。[统一回归](integration/artifacts/local/execution-round29.qyD6Rk/regress237.log)通过 335 项，失败 0 项，默认忽略 36 项，相关专项另跑。未向外部节点广播，现场成交与主网费用验收待补。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

@@ -1,0 +1,202 @@
+#!/usr/bin/env node
+'use strict';
+
+// Local Shanghai execution only. No RPC URL, wallet or signing key enters
+// this process. The signed envelope travels over stdin and is never exported.
+const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const path = require('node:path');
+const {ethers} = require(path.resolve(__dirname, '../../.runtime/stable-reference/node_modules/ethers'));
+const {compile} = require('./base_execution.cjs');
+const {address, withArchive, word} = require('./grid_v3.cjs');
+const {mineOrders} = require('./lfj_receipts.cjs');
+const slot = (owner, index) => ethers.utils.solidityKeccak256(['uint256', 'uint256'], [owner, index]);
+const decimal = value => String(BigInt(value === '0x' ? 0 : value));
+const target = '0x0000000000000000000000000000000000002090';
+const uni = '0xd0b53d9277642d899df5c87a3966a349a798f224';
+const slip = '0xb2cc224c1c9fee385f8ad6a55b4d94e92359dc59';
+const moduleAddress = '0x090b2a6bb475c00e2256e2095a60887cd710803b';
+const reserve = 1n << 160n;
+
+// Preserve the old call-only ledger for the archived unsigned grid. This
+// model emits transfers inside the EVM so that a revert removes them too.
+const ledger = `// SPDX-License-Identifier: MIT
+pragma solidity 0.8.26;
+contract Ledger {
+    mapping(address => uint256) public balanceOf;
+    mapping(address => mapping(address => uint256)) public allowance;
+    event Transfer(address indexed from, address indexed to, uint256 amount);
+    error Allowance();
+    function transfer(address to, uint256 n) external returns (bool) {
+        return move(msg.sender, to, n);
+    }
+    function transferFrom(address from, address to, uint256 n) external returns (bool) {
+        if (allowance[from][msg.sender] < n) revert Allowance();
+        allowance[from][msg.sender] -= n;
+        return move(from, to, n);
+    }
+    function move(address from, address to, uint256 n) private returns (bool) {
+        balanceOf[from] -= n;
+        balanceOf[to] += n;
+        emit Transfer(from, to, n);
+        return true;
+    }
+}`;
+
+function archive(owner) {
+  const {job} = JSON.parse(fs.readFileSync(process.env.XONE_BASE_SIGNED_IMAGE, 'utf8'));
+  assert.equal(job.block.chain_key, 'evm:8453');
+  assert.equal(job.block.number_or_slot, 63180533);
+  assert.equal(job.block.timestamp_ms, 1795826482000);
+  assert.deepEqual(job.pools, [uni, slip]);
+  assert.deepEqual(job.tokens, ['0x4200000000000000000000000000000000000006',
+    '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913']);
+  // Pin both addressed archives, including explicitly supplied zero slots.
+  assert.equal(crypto.createHash('sha256').update(JSON.stringify(job.accounts)).digest('hex'),
+    'bef6f86932afa5da9f463075e3f037320a3505706e23c37d868992613125f8ba');
+  // Only this module's per-origin fee context is modeled for the ephemeral
+  // sender. Never substitute the identically numbered WETH mapping.
+  const fee = job.accounts.find(a => a.address === moduleAddress);
+  const original = fee.storage.find(([key]) => key === slot(job.origin, 3));
+  assert.equal(BigInt(original[1]), 0n);
+  const modeled = slot(owner, 3);
+  fee.storage.push([modeled, original[1]]);
+  job.origin = owner;
+  return {job, modeled};
+}
+
+async function run({signedTransaction, transactionHash, binding, budget}) {
+  const tx = ethers.utils.parseTransaction(signedTransaction);
+  const owner = tx.from.toLowerCase();
+  assert.equal(tx.hash, transactionHash);
+  assert.equal(tx.type, 2);
+  assert.equal(tx.chainId, 8453);
+  assert.equal(tx.nonce, 9);
+  assert.equal(tx.to.toLowerCase(), target);
+  assert(tx.value.isZero() && tx.gasLimit.eq(600000) && tx.maxFeePerGas.eq(7) && tx.maxPriorityFeePerGas.eq(5));
+  assert.deepEqual(tx.accessList, []);
+  assert.deepEqual(binding.transaction, {chain_key:'evm:8453', from:owner, to:target, value:'0', data:tx.data});
+  const {job, modeled} = archive(owner);
+  const {abi, config, token, runtime} = compile('BaseV3Split', target, ledger);
+  assert.deepEqual(binding.executor, config);
+  const [exact, zero, slipFirst, caller, to, first, second, limit] = abi.decodeFunctionData('execute', tx.data);
+  assert.equal(owner, caller.toLowerCase());
+  assert.equal(exact, binding.exact_out);
+  const recipient = to.toLowerCase();
+  const [sell, buy] = zero ? job.tokens : [...job.tokens].reverse();
+  const pools = slipFirst ? [slip, uni] : [uni, slip];
+  const dx = BigInt(binding.max_input), dy = BigInt(binding.min_output);
+  assert.equal(BigInt(first) + BigInt(second), exact ? dy : dx);
+  assert.equal(BigInt(limit), exact ? dx : dy);
+  assert(BigInt(budget) >= dx);
+  assert.deepEqual(binding.allowance, {token:sell, owner, spender:target, amount:String(dx)});
+  const native = exact ? 100000000n : 5000000n;
+  return withArchive(job, {[target]:runtime, [sell]:token, [buy]:token}, async ({raw, rpc, view, reset, trace}) => {
+    const set = (a, key, n) => rpc('evm_setAccountStorageAt', a, key, word(n));
+    const read = async (a, key, at = 'latest') => decimal(await rpc('eth_getStorageAt', a, key, at));
+    const allowance = slot(target, slot(owner, 1));
+    const balance = (token, who) => read(token, slot(who, 0));
+    async function balances() {
+      const point = {
+        nonce:decimal(await rpc('eth_getTransactionCount', owner, 'latest')),
+        native:decimal(await rpc('eth_getBalance', owner, 'latest')),
+        payerSell:await balance(sell, owner), recipientBuy:await balance(buy, recipient),
+        allowance:await read(sell, allowance), pools:{},
+      };
+      for (const p of pools) point.pools[p] = {sell:await balance(sell, p), buy:await balance(buy, p)};
+      return point;
+    }
+    for (const p of pools) for (const t of job.tokens) await set(t, slot(p, 0), reserve);
+    await set(sell, slot(owner, 0), BigInt(budget));
+    await rpc('evm_setAccountNonce', owner, '0x9');
+    await rpc('evm_setAccountBalance', owner, ethers.utils.hexValue(native));
+    // Empty blocks have a constant historical timestamp. Ganache's integer
+    // base fee stops decreasing at 7 wei, the cap signed by the fixture.
+    await rpc('evm_mine', {blocks:160});
+    const root = await rpc('eth_getBlockByNumber', 'latest', false);
+    assert(BigInt(root.baseFeePerGas) <= 7n);
+    const writes = new Map();
+    const payments = [];
+    raw.on('ganache:vm:tx:step', ({data}) => {
+      if (data.opcode.name !== 'SSTORE') return;
+      const a = address(data.address), key = word(data.stack.at(-1));
+      if (pools.includes(a)) writes.set(a + ':' + key, [a, key]);
+      if (a === sell && key === allowance) payments.push(BigInt(data.stack.at(-2)));
+    });
+    async function branch(success) {
+      const checkpoint = await rpc('evm_snapshot');
+      const approval = success ? dx : dx - 1n;
+      await set(sell, allowance, approval);
+      const parent = await rpc('eth_getBlockByNumber', 'latest', false);
+      if (!success) await assert.rejects(view(target, tx.data), {data:ethers.utils.id('Allowance()').slice(0, 10)});
+      reset();
+      payments.length = 0;
+      writes.clear();
+      const c = {balances, signedTransaction, hash:transactionHash};
+      const orders = new Map([[transactionHash, {c, success}]]);
+      const {block, rows:[{receipt, before, after}]} = await mineOrders(rpc, orders, job.block.timestamp_ms / 1000);
+      assert.equal(block.parentHash, parent.hash);
+      const evidence = trace();
+      assert(evidence.storage_reads.includes(moduleAddress + ':' + modeled));
+      assert(pools.every(p => [...writes.values()].some(([a]) => a === p)));
+      assert.equal(before.nonce, '9');
+      assert.equal(before.native, String(native));
+      assert.equal(before.allowance, String(approval));
+      assert.equal(before.payerSell, budget);
+      assert.equal(before.recipientBuy, '0');
+      const price = BigInt(block.baseFeePerGas) + 5n;
+      assert.equal(BigInt(receipt.effectiveGasPrice), price > 7n ? 7n : price);
+      const fee = BigInt(receipt.gasUsed) * BigInt(receipt.effectiveGasPrice);
+      assert.equal(after.native, String(native - fee));
+      assert.equal(after.nonce, '10');
+      for (const p of pools) assert.deepEqual(before.pools[p], {sell:String(reserve), buy:String(reserve)});
+      if (success) {
+        assert.equal(BigInt(before.payerSell) - BigInt(after.payerSell), dx);
+        assert.equal(BigInt(after.recipientBuy), dy);
+        assert.equal(after.allowance, '0');
+        assert.deepEqual(payments, [reserve + dx - BigInt(after.pools[pools[0]].sell), 0n]);
+        const transfers = receipt.logs.filter(log => log.topics[0] === ethers.utils.id('Transfer(address,address,uint256)'));
+        assert.equal(transfers.length, 4);
+        const swaps = receipt.logs.filter(log => log.topics[0] ===
+          ethers.utils.id('Swap(address,address,int256,int256,uint160,uint128,int24)'));
+        assert.deepEqual(swaps.map(log => log.address), pools);
+        for (const [i, p] of pools.entries()) {
+          const spent = BigInt(after.pools[p].sell) - reserve;
+          const received = reserve - BigInt(after.pools[p].buy);
+          assert(spent > 0n && received > 0n);
+          assert.equal(exact ? received : spent, BigInt(i ? second : first));
+          const [a, b] = ethers.utils.defaultAbiCoder.decode(['int256','int256'], swaps[i].data);
+          assert.equal(BigInt(zero ? a : b), spent);
+          assert.equal(BigInt(zero ? b : a), -received);
+        }
+      } else {
+        assert.equal(payments.length, 1);
+        assert(payments[0] < approval);
+        assert.deepEqual(after, {...before, native:String(native - fee), nonce:'10'});
+        for (const [a, key] of writes.values()) {
+          assert.equal(await read(a, key), await read(a, key, parent.number));
+        }
+      }
+      await rpc('miner_start');
+      assert(await rpc('evm_revert', checkpoint));
+      assert.equal((await rpc('eth_getBlockByNumber', 'latest', false)).hash, root.hash);
+      return {block, receipt, before, after};
+    }
+    const success = await branch(true);
+    const revert = await branch(false);
+    assert.equal(BigInt(success.after.pools[pools[1]].sell) - reserve, payments[0] + 1n);
+    return {success, revert};
+  });
+}
+
+async function main() {
+  const input = JSON.parse(fs.readFileSync(0, 'utf8'));
+  process.stdout.write(JSON.stringify(await run(input)));
+}
+
+main().catch(error => {
+  const locations = String(error.stack).match(/base_signed\.cjs:\d+:\d+/g) || [];
+  console.error('Local Base signed replay failed', locations.slice(0, 4).join(' '));
+  process.exitCode = 1;
+});

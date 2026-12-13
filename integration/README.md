@@ -291,7 +291,7 @@ LFJ 单池和双跳签名专项还会用临时交易验证 `POST /v1/transaction
   XONE_BASE_SPLIT_EXECUTOR_JSON=$(node "$tools/base_execution.cjs" --compile-with-runtime)
   export XONE_BASE_SPLIT_EXECUTOR_JSON
   (cd dex-router && cargo test --locked -p xone-quote-api --test mixed_pair_v3_exact_out -- \
-    archived_base_bidirectional synthetic_base_signed_split --ignored --nocapture --test-threads=1)
+    archived_base_bidirectional --ignored --nocapture --test-threads=1)
   for sample in base-grid limited
   do
     python3.11 "$tools/base_execution.py" "$out/$sample.json" "$XONE_GRID_REPORTS" "$out/$sample-exec.json" \
@@ -301,6 +301,9 @@ LFJ 单池和双跳签名专项还会用临时交易验证 `POST /v1/transaction
       XONE_BASE_REVM_OUTPUT="$out/$sample-settlement.json" \
       cargo test --locked -p xone-simulation --test base_split_replay -- --include-ignored --nocapture --test-threads=1)
   done
+  (cd dex-router && XONE_BASE_SIGNED_IMAGE="$out/base-grid-revm.json" \
+    cargo test --locked -p xone-quote-api --test mixed_pair_v3_exact_out -- \
+      synthetic_base_signed_split --ignored --exact --nocapture --test-threads=1)
 )
 ```
 
@@ -308,11 +311,13 @@ LFJ 单池和双跳签名专项还会用临时交易验证 `POST /v1/transaction
 
 [费用参考工具](tools/acceptance/base_fee_oracle.cjs) 使用本地 `integration/.runtime/design-review/op-karst-reference/source/optimism-60360273aada79572fe2212497de578ad2fa249b/op-node/rollup/derive/jovian_upgrade_transactions.go` 中的 GasPriceOracle 和 L1Block 字节码。测试使用受控 Jovian 参数，验证费用输入编码与计算。测试的 Gas、费率、nonce、账户余额和分叉选择不代表 Base 历史区块的真实费用环境。
 
-`synthetic_base_signed_split` 单独使用测试身份和对应的 Slipstream 费率上下文，离线验证签名与原模板是否匹配。归档网格继续使用原始调用者。签名用例不计入两档八单的历史池回放，也不触发广播。
+`synthetic_base_signed_split` 使用临时钱包和对应的 Slipstream 费率上下文，离线验证签名与原模板是否匹配。指定 `XONE_BASE_SIGNED_IMAGE` 后，测试把核签通过的交易经标准输入交给[本地执行脚本](tools/acceptance/base_signed.cjs)。脚本在内存 Ganache 中恢复两个池及其依赖，分别执行足额授权和少一个最小单位授权的场景。归档网格继续使用原始调用者。临时钱包的执行结果单独统计，不向外部节点发送交易。
+
+临时钱包继承归档调用者在 Slipstream 费用合约中的费率配置。代币账本、资金、授权、执行器和区块环境均由测试设置。此处核对的是本地 EVM 执行费。Base 的 L1 数据费和运营费另用上面的费用参考工具复算。
 
 [待打包用例](../dex-router/crates/quote-api/tests/mixed_pair_v3_exact_out/base_pending.rs) 在 ExactIn 与 ExactOut 下分别检查单节点和双节点观测。用同一付款人重新签署 Gas 不足或改动调用数据的交易，验证服务拒绝这两种请求。另检查原文与字段冲突、查询期间出现回执、重启后保留双节点和待打包检查、成交回执消失及重新打包后回滚。
 
-同一测试还将签名交易和 L1 属性存款放入[合成 Jovian 区块](../dex-router/crates/quote-api/tests/mixed_pair_v3_exact_out/base_receipt.rs)。每次从没有报价缓存的新服务实例调用 `POST /v1/transactions/base-split/receipt`。WETH 换 USDC 分别覆盖 ExactIn 和 ExactOut，检查成功、回滚、未观测、权限、区块替换、签名、绑定、代码、交易根、回执根、存款 nonce、逐腿转账、费用和数据占用量。成功时 `unspentLimit` 以签名调用中的输入上限为准，可能小于原始报价请求的预算余量。回执和区块由本地 RPC 桩提供，不证明主网收付或最终性。
+同一测试还将签名交易和 L1 属性存款放入[合成 Jovian 区块](../dex-router/crates/quote-api/tests/mixed_pair_v3_exact_out/base_receipt.rs)。每次从没有报价缓存的新服务实例调用 `POST /v1/transactions/base-split/receipt`。WETH 与 USDC 两个方向分别覆盖 ExactIn 和 ExactOut，检查成功、回滚、未观测、权限、区块替换、签名、绑定、代码、交易根、回执根、存款 nonce、逐腿转账、费用和数据占用量。成功时 `unspentLimit` 以签名调用中的输入上限为准，可能小于原始报价请求的预算余量。回执和区块由本地 RPC 桩提供，不证明主网收付或最终性。
 
 每种模式还覆盖 19 个余额和恢复场景。测试反复打开临时日志文件，检查相同观测幂等、回执消失和重新出现、换块、费用收款方与付款人地址重合、金库错账及余额或 nonce 不符。块中交易后再放入同一付款人的另一笔签名交易，要求按下一笔交易的索引读取状态。单独运行 `cd dex-router && cargo test --locked -p xone-quote-api --lib execution_receipts::tests` 可检查混合日志恢复、旧版 Solana 记录、并发旧写、损坏和重放。
 

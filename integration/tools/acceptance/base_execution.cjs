@@ -33,11 +33,11 @@ contract Ledger {
     }
 }`;
 
-function compile(name = 'BaseV3Split', executorTarget = target) {
+function compile(name = 'BaseV3Split', executorTarget = target, tokenSource = ledger) {
   const filename = name + '.sol';
   const content = fs.readFileSync(path.join(root, 'dex-router/evm', filename), 'utf8');
   const result = JSON.parse(solc.compile(JSON.stringify({
-    language: 'Solidity', sources: {[filename]: {content}, 'Ledger.sol': {content: ledger}},
+    language: 'Solidity', sources: {[filename]: {content}, 'Ledger.sol': {content: tokenSource}},
     settings: {viaIR: true, evmVersion: 'shanghai', optimizer: {enabled: true, runs: 200},
       outputSelection: {'*': {'*': ['abi', 'evm.deployedBytecode']}}},
   })));

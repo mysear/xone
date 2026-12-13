@@ -82,6 +82,10 @@ fn deposit_wire(tx: &Value) -> Vec<u8> {
     wire
 }
 
+pub(super) fn expected_transfers(q: &Value) -> Vec<Value> {
+    transfers(q, Case::Success)
+}
+
 fn transfers(q: &Value, case: Case) -> Vec<Value> {
     let mut logs = vec![];
     if case == Case::Reverted {
