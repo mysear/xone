@@ -187,7 +187,9 @@ def fetch_quote(base, token, quote, timeout):
         return response.code, value
 
 
-TAIL_PROBE_POLICIES = ("quote-search-policy/203", "quote-search-policy/204")
+ACTIVE_CENTER_POLICIES = ("quote-search-policy/205",)
+BASE_MIXED_POLICIES = ("quote-search-policy/204", *ACTIVE_CENTER_POLICIES)
+TAIL_PROBE_POLICIES = ("quote-search-policy/203", *BASE_MIXED_POLICIES)
 V3_FEE_ROUNDING_POLICIES = ("quote-search-policy/200", "quote-search-policy/201",
                             "quote-search-policy/202", *TAIL_PROBE_POLICIES)
 CURVE_SEEDED_POLICIES = ("quote-search-policy/199", *V3_FEE_ROUNDING_POLICIES)
@@ -203,7 +205,7 @@ def audit_shared_search(quote):
     probes = ("BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_GAPS_AND_TAILS" if version in TAIL_PROBE_POLICIES
               else "BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_AND_GAPS")
     require(limits.get("candidatePairProbePolicy") == probes, "invalid candidate pair probe policy")
-    if version == "quote-search-policy/204":
+    if version in BASE_MIXED_POLICIES:
         require(digest(limits.get("baseMixedV3Split")) == digest({
             "scope": "BASE_SLIPSTREAM_CONTEXT_UNISWAP_V3_DIRECT_PAIR",
             "policy": "ACTIVE_LIQUIDITY_EQUAL_MARGINAL_WITH_ORDERED_REPLAY",
@@ -213,11 +215,15 @@ def audit_shared_search(quote):
     else:
         require("baseMixedV3Split" not in limits, "legacy policy claims Base mixed V3 split")
     if version in V3_FEE_ROUNDING_POLICIES:
-        require(limits.get("v3FeeRounding") == {
+        rounding = {
             "scope": "INDEPENDENT_SINGLE_HOP_UNISWAP_V3_PANCAKE_V3_PAIR",
             "policy": "ACTIVE_LIQUIDITY_INPUT_FEE_BOUNDARIES_WITH_ORDERED_REPLAY",
             "maxBoundariesPerPair": 4, "maxProposalsPerPair": 2,
-        }, "invalid V3 fee rounding policy")
+        }
+        if version in ACTIVE_CENTER_POLICIES:
+            rounding.update(centerPolicy="ACTIVE_LIQUIDITY_EQUAL_MARGINAL_THEN_RESERVE_BOUND",
+                            maxActiveCentersPerPair=1)
+        require(digest(limits.get("v3FeeRounding")) == digest(rounding), "invalid V3 fee rounding policy")
     else:
         require("v3FeeRounding" not in limits, "legacy policy claims V3 fee rounding")
     if version in FEE_SEED_POLICIES:

@@ -27,11 +27,19 @@ function canonical(value) {
 
 const harness = `
 contract TwoPairs {
+    error MaxSellExceeded();
+    error MinBuyMissed();
+    struct Limits {
+        uint256 funding;
+        uint256 maxSell;
+        uint256 minBuy;
+    }
     struct Result {
         uint256 completed;
         bytes reason;
         uint256 delivered;
         uint256 bridge;
+        uint256 unspent;
         uint256[3] first;
         uint256[3] second;
     }
@@ -47,15 +55,16 @@ contract TwoPairs {
         Token(p.token0()).seed(address(p), x);
         Token(p.token1()).seed(address(p), y);
     }
-    function run(Pair a, Pair b, address recipient, uint256[3] calldata amounts)
+    function run(Pair a, Pair b, address recipient, uint256[3] calldata amounts, Limits calldata limits)
         external returns (Result memory r) {
         seed(a);
         seed(b);
         Token input = Token(a.token0());
         Token bridge = Token(a.token1());
         require(a.token1() == b.token1());
-        input.seed(address(this), amounts[0]);
-        require(input.transfer(address(a), amounts[0]) && input.balanceOf(address(this)) == 0);
+        input.seed(address(this), limits.funding);
+        if (amounts[0] > limits.maxSell) revert MaxSellExceeded();
+        require(input.transfer(address(a), amounts[0]));
         uint256 beforeBridge = bridge.balanceOf(address(b));
         bool ok;
         (ok, r.reason) = address(a).call(abi.encodeWithSignature(
@@ -71,6 +80,9 @@ contract TwoPairs {
         r.completed = 2;
         r.second = state(b);
         r.delivered = Token(b.token0()).balanceOf(recipient);
+        if (r.delivered < limits.minBuy) revert MinBuyMissed();
+        r.unspent = input.balanceOf(address(this));
+        require(r.unspent + amounts[0] == limits.funding && bridge.balanceOf(address(this)) == 0);
     }
 }`;
 
@@ -126,7 +138,7 @@ function settlementHash(q) {
   return canonical([domain, q.planHash, q.routeSettlements]);
 }
 
-function validate(grid, {snapshot, pools, parents}) {
+function validate(grid, {snapshot, pools, parents}, requireProtection) {
   assert.equal(grid.source, 'LOCAL_ETH_MULTIHOP_PLAN_REPLAY');
   assert.deepEqual([grid.offline, grid.production, grid.parser_output, grid.freshness_claimed],
     [true, false, false, false]);
@@ -135,17 +147,29 @@ function validate(grid, {snapshot, pools, parents}) {
   assert.deepEqual(grid.errors, []);
   assert.equal(grid.rows.length, 4);
   assert.equal(grid.rejections.length, 2);
+  if (requireProtection || grid.protection_rows !== undefined)
+    assert(Array.isArray(grid.protection_rows) && grid.protection_rows.length === 6);
   const cases = [];
-  for (const [index, row] of grid.rows.entries()) {
-    const direction = Math.floor(index / 2), exactIn = index % 2 === 0;
+  for (const [ordinal, row] of grid.rows.concat(grid.protection_rows ?? []).entries()) {
+    const protectedRow = ordinal >= grid.rows.length;
+    const index = protectedRow ? ordinal - grid.rows.length : ordinal;
+    const stride = protectedRow ? 3 : 2;
+    const direction = Math.floor(index / stride), exactIn = index % stride === 0;
     const a = pools[direction], b = pools[1 - direction];
     const fixed = (exactIn ? direction : 1 - direction) ? 10n ** 20n : 10n ** 8n;
     const vector = amounts(a, b, exactIn, fixed);
     const [sold, , bought] = vector.map(String);
+    const slippageBps = protectedRow ? 37 : 0;
+    const bps = BigInt(slippageBps);
+    const ceiling = (vector[0] * (10000n + bps) + 9999n) / 10000n;
+    const funding = !protectedRow || exactIn ? vector[0] : ceiling + (index % stride === 1 ? 1n : -1n);
+    const maxSell = funding < ceiling ? funding : ceiling;
+    const minBuy = exactIn ? vector[2] * (10000n - bps) / 10000n : vector[2];
+    const unused = String(funding - vector[0]);
     const req = {chainKey: 'evm:1', kind: exactIn ? 'EXACT_IN' : 'EXACT_OUT',
-      sellToken: a.token0, buyToken: b.token0, caller, recipient, slippageBps: 0,
+      sellToken: a.token0, buyToken: b.token0, caller, recipient, slippageBps,
       verification: 'FAST', constraints: {maxHops: 2},
-      ...(exactIn ? {sellAmount: sold} : {buyAmount: bought, maxSellAmount: sold})};
+      ...(exactIn ? {sellAmount: sold} : {buyAmount: bought, maxSellAmount: String(funding)})};
     assert.deepEqual(row.request, req);
     assert.equal(row.http_status, 200);
     assert.deepEqual(row.amounts, vector.map(String));
@@ -156,10 +180,10 @@ function validate(grid, {snapshot, pools, parents}) {
     assert.deepEqual(plan.snapshot, snapshot.reference);
     assert.deepEqual(q.snapshotRef, plan.snapshot);
     assert.deepEqual(plan.context, {chain_key: req.chainKey, sell_token: req.sellToken,
-      buy_token: req.buyToken, caller, recipient, slippage_bps: 0, deadline_ms: q.validity.expiresAtMs});
+      buy_token: req.buyToken, caller, recipient, slippage_bps: slippageBps, deadline_ms: q.validity.expiresAtMs});
     assert.deepEqual([q.kind, q.chainKey, q.consumedIn, q.grossBuyAmount, q.minBuyAmount, q.refund],
-      [req.kind, req.chainKey, sold, bought, bought, '0']);
-    assert.equal(plan.min_buy_amount, bought);
+      [req.kind, req.chainKey, sold, bought, String(minBuy), '0']);
+    assert.equal(plan.min_buy_amount, String(minBuy));
     assert.equal(plan.economic_policy_hash, q.economicPolicyHash);
     assert.equal(q.routes.length, 1);
     assert.deepEqual(plan.allocation.routes, q.routes);
@@ -190,14 +214,18 @@ function validate(grid, {snapshot, pools, parents}) {
       assert.deepEqual(q.routeSettlements, [{routeIndex: 0, targetOutput: bought, outputSurplus: '0', hops}]);
       assert.deepEqual([q.requiredSellAmount, q.inputBudget, q.maxSellAmount, q.buyAmount,
         plan.max_sell_amount, plan.allocation.required_input, plan.allocation.target_output],
-        [sold, sold, sold, bought, sold, sold, bought]);
+        [sold, String(funding), String(maxSell), bought, String(maxSell), sold, bought]);
+      assert.deepEqual([q.unusedInputBudget, plan.allocation.input_budget, plan.allocation.unused_input_budget],
+        [unused, String(funding), unused]);
+    }
+    if (!protectedRow && !exactIn) {
       const rejection = grid.rejections[direction];
       assert.deepEqual(rejection.request, {...req, maxSellAmount: String(vector[0] - 1n)});
       assert.equal(rejection.http_status, 400);
       assert.deepEqual(rejection.response, {error: 'EXACT_OUT_MAX_INPUT'});
     }
     assert.equal(q.routeSettlementHash, settlementHash(q));
-    cases.push({index, a, b, vector, exactIn, hash});
+    cases.push({index, a, b, vector, exactIn, hash, protectedRow, limits: {funding, maxSell, minBuy}});
   }
   return cases;
 }
@@ -212,12 +240,12 @@ async function replay(cases, {pools, states, snapshot}) {
   const rpc = (method, ...params) => provider.request({method, params});
   const word = value => ethers.utils.hexZeroPad(value, 32);
   const iface = new ethers.utils.Interface(helpers.TwoPairs.abi);
-  async function run(a, b, vector) {
-    const data = iface.encodeFunctionData('run', [a.pool_id, b.pool_id, recipient, vector]);
+  async function run(a, b, vector, limits) {
+    const data = iface.encodeFunctionData('run', [a.pool_id, b.pool_id, recipient, vector, limits]);
     const result = await rpc('eth_call', {to: caller, data, gas: '0x989680'}, 'latest');
     return iface.decodeFunctionResult('run', result)[0];
   }
-  const rows = [];
+  const rows = [], protectionRows = [];
   try {
     for (const [i, p] of pools.entries()) {
       const account = states[i].deployments.find(a => a.address.toLowerCase() === p.pool_id);
@@ -229,41 +257,69 @@ async function replay(cases, {pools, states, snapshot}) {
     for (const token of new Set(pools.flatMap(p => [p.token0, p.token1])))
       await rpc('evm_setAccountCode', token, '0x' + helpers.Token.evm.deployedBytecode.object);
     await rpc('evm_setAccountCode', caller, '0x' + helpers.TwoPairs.evm.deployedBytecode.object);
-    for (const {index, a, b, vector, exactIn, hash} of cases) {
-      const r = await run(a, b, vector);
+    for (const {index, a, b, vector, exactIn, hash, protectedRow, limits} of cases) {
+      const r = await run(a, b, vector, limits);
       const [dx, mid, dy] = vector;
       const time = String(block.timestamp_ms / 1000);
       assert.equal(r.completed.toNumber(), 2);
       assert.equal(r.delivered.toBigInt(), dy);
       assert.equal(r.bridge.toBigInt(), mid);
+      assert.equal(limits.funding - r.unspent.toBigInt(), dx);
       assert.deepEqual(r.first.map(String), [String(BigInt(a.reserve0) + dx), String(BigInt(a.reserve1) - mid), time]);
       assert.deepEqual(r.second.map(String), [String(BigInt(b.reserve0) - dy), String(BigInt(b.reserve1) + mid), time]);
       const rejected = [];
       for (const hop of [0, 1]) {
         const adjacent = [...vector];
         adjacent[exactIn ? hop + 1 : hop] += exactIn ? 1n : -1n;
-        const bad = await run(a, b, adjacent);
+        const bad = await run(a, b, adjacent, limits);
         assert.equal(bad.completed.toNumber(), hop);
         assert.equal(bad.reason, invariantError('uniswap-v2'));
         assert(bad.delivered.isZero());
         rejected.push({hop, amounts: adjacent.map(String), revert: bad.reason});
       }
-      rows.push({index, plan_hash: hash, pools: [a.pool_id, b.pool_id], amounts: vector.map(String),
+      const row = {index, plan_hash: hash, pools: [a.pool_id, b.pool_id], amounts: vector.map(String),
         bridge_delta: String(r.bridge), recipient_delta: String(r.delivered),
-        reserves_and_timestamps: [r.first.map(String), r.second.map(String)], rejected});
+        reserves_and_timestamps: [r.first.map(String), r.second.map(String)], rejected};
+      if (!protectedRow) {
+        rows.push(row);
+        continue;
+      }
+      // These worse terms are favourable to the pools. Prove the exact limit
+      // succeeds and only the caller's guard rejects one more atom of loss.
+      const {funding, maxSell, minBuy} = limits;
+      const boundary = exactIn ? [dx, mid, minBuy] : [maxSell, mid, dy];
+      const atLimit = await run(a, b, boundary, limits);
+      assert.equal(atLimit.completed.toNumber(), 2);
+      assert.equal(atLimit.delivered.toBigInt(), minBuy);
+      assert.equal(atLimit.unspent.toBigInt(), funding - maxSell);
+      const worse = exactIn ? [dx, mid, minBuy - 1n] : [maxSell + 1n, mid, dy];
+      // Give the probe enough funds even for a clipped budget so an
+      // insufficient balance cannot masquerade as enforcement of the cap.
+      const funded = {...limits, funding: worse[0] > funding ? worse[0] : funding};
+      const relaxed = await run(a, b, worse, {...funded, maxSell: worse[0], minBuy: worse[2]});
+      assert.equal(relaxed.completed.toNumber(), 2);
+      assert.equal(relaxed.delivered.toBigInt(), worse[2]);
+      const revert = ethers.utils.id(exactIn ? 'MinBuyMissed()' : 'MaxSellExceeded()').slice(0, 10);
+      await assert.rejects(run(a, b, worse, funded), {data: revert});
+      protectionRows.push({...row, input_budget: String(funding), max_sell_amount: String(maxSell),
+        min_buy_amount: String(minBuy), caller_spent: String(funding - r.unspent.toBigInt()),
+        caller_unspent: String(r.unspent), boundary_amounts: boundary.map(String),
+        protection_rejected: {amounts: worse.map(String), revert}});
     }
   } finally {
     await provider.disconnect();
   }
-  return rows;
+  return {rows, ...(protectionRows.length ? {protection_rows: protectionRows} : {})};
 }
 
 async function main(args) {
-  assert.equal(args.length, 3, 'usage: node grid_v2_multihop.cjs GRID REPORT_ROOT NEW_OUT');
+  const flag = args.indexOf('--require-protection');
+  if (flag !== -1) args.splice(flag, 1);
+  assert.equal(args.length, 3, 'usage: node grid_v2_multihop.cjs GRID REPORT_ROOT NEW_OUT [--require-protection]');
   const [input, directory, output] = args;
   const raw = fs.readFileSync(input), grid = JSON.parse(raw);
   const inputs = await restore(directory);
-  const cases = validate(grid, inputs);
+  const cases = validate(grid, inputs, flag !== -1);
   function alter(index, change) {
     return g => {
       const q = g.rows[index].response;
@@ -286,21 +342,32 @@ async function main(args) {
     exact_out_amount: alter(3, s => { s.hops[0].amountDelivered = '1'; }),
     exact_out_hash: g => { g.rows[3].response.routeSettlementHash = '0'.repeat(64); },
   };
+  if (grid.protection_rows) Object.assign(mutations, {
+    protection_missing: g => { delete g.protection_rows; },
+    protection_duplicate: g => { g.protection_rows[2] = g.protection_rows[1]; },
+    protection_bps: g => { g.protection_rows[3].request.slippageBps = 0; },
+    protection_floor: g => { g.protection_rows[0].response.minBuyAmount = g.rows[0].response.grossBuyAmount; },
+    protection_ceiling: g => { g.protection_rows[1].response.maxSellAmount = g.protection_rows[1].request.maxSellAmount; },
+    protection_clip: g => { g.protection_rows[5].response.maxSellAmount = g.protection_rows[4].response.maxSellAmount; },
+    protection_unused: g => { g.protection_rows[4].response.unusedInputBudget = '0'; },
+    protection_refund: g => { g.protection_rows[2].response.refund = g.protection_rows[2].response.unusedInputBudget; },
+  });
   for (const mutate of Object.values(mutations)) {
     const altered = structuredClone(grid);
     mutate(altered);
-    assert.throws(() => validate(altered, inputs), assert.AssertionError);
+    assert.throws(() => validate(altered, inputs, !!grid.protection_rows), assert.AssertionError);
   }
-  const rows = await replay(cases, inputs);
+  const replayed = await replay(cases, inputs);
   const result = {grid_sha256: sha(raw), engine: 'ORIGINAL_UNISWAP_V2_TWO_PAIR_OFFLINE_EVM',
     block: inputs.snapshot.reference.block, state_root: inputs.proofs[0].state_root,
     helper_source_sha256: sha(source + harness), token_model: 'STANDARD_TRANSFER_PROVEN_POOL_BALANCES',
     simulated_caller_funding: true, transactions_submitted: false, negative_checks: Object.keys(mutations),
     archives: inputs.proofs.map(p => ({id: p.archive_id, archive_sha256: p.archive_sha256,
-      report_sha256: p.report_sha256, evidence_sha256: canonical(p)})), rows};
+      report_sha256: p.report_sha256, evidence_sha256: canonical(p)})), ...replayed};
   fs.writeFileSync(output, JSON.stringify(result) + '\n', {flag: 'wx'});
-  console.log('Verified 4 plans, 8 swaps, 8 adjacent rejections and ' +
-    result.negative_checks.length + ' isolated mutations.');
+  console.log('Verified ' + cases.length + ' plans, ' + cases.length * 2 + ' quoted swaps, ' +
+    cases.length * 2 + ' adjacent rejections, ' + (result.protection_rows?.length ?? 0) +
+    ' protection boundaries and ' + result.negative_checks.length + ' isolated mutations.');
 }
 
 main(process.argv.slice(2)).catch(err => {

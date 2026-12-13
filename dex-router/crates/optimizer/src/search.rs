@@ -1873,18 +1873,18 @@ pub(super) fn off_grid_proposals<'a>(
             return;
         }
         let mut batch = Vec::new();
-        let mut proposals = index.reserve_split_proposals(
+        let proposals = index.reserve_split_proposals(
             paths(),
             total,
             quantity,
             limits.max_splits,
             &can_continue,
         );
-        if let Some(center) = proposals.first() {
-            let neighbors = v3_rounding::neighbors(by_id, &selected, center, quantity, &can_continue);
-            proposals.splice(1..1, neighbors);
-        }
-        for proposal in proposals {
+        let active = v3_rounding::direct_pair(
+            by_id, &selected, &total.0, proposals.first().map(Vec::as_slice), quantity, &can_continue,
+        );
+        // interleave_unique removes any overlap with the reserve fallback.
+        for proposal in active.into_iter().chain(proposals) {
             if on_grid(
                 total,
                 limits.parts,

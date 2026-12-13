@@ -13,7 +13,8 @@ async function check(dir, kind) {
   const read = async file => JSON.parse(await readFile(join(dir, file), 'utf8'));
   const quote = parseQuoteResponse(await readFile(join(dir,'verified-quote.json'),'utf8'));
   const policy = quote.searchPolicyLimits?.policyVersion;
-  const baseMixed = policy === 'quote-search-policy/204';
+  const activeCenter = policy === 'quote-search-policy/205';
+  const baseMixed = activeCenter || policy === 'quote-search-policy/204';
   const tails = baseMixed || policy === 'quote-search-policy/203';
   const compete = tails || policy === 'quote-search-policy/202';
   const reachable = compete || policy === 'quote-search-policy/201';
@@ -30,6 +31,9 @@ async function check(dir, kind) {
   assert.deepEqual(quote.searchPolicyLimits?.v3FeeRounding, feeRounding ? {
     scope:'INDEPENDENT_SINGLE_HOP_UNISWAP_V3_PANCAKE_V3_PAIR',
     policy:'ACTIVE_LIQUIDITY_INPUT_FEE_BOUNDARIES_WITH_ORDERED_REPLAY',
+    ...(activeCenter ? {
+      centerPolicy:'ACTIVE_LIQUIDITY_EQUAL_MARGINAL_THEN_RESERVE_BOUND', maxActiveCentersPerPair:1,
+    } : {}),
     maxBoundariesPerPair:4, maxProposalsPerPair:2,
   } : undefined);
   if (feeSeedOrder) {

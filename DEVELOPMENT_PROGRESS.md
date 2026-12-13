@@ -1886,6 +1886,18 @@ EVM 涉及五个同块补充状态的派生快照，Solana 三个池使用不同
 
 [统一回归](integration/artifacts/local/quote-round203.3RmjqP/asuite203.log) Rust 386 项通过、16 项默认忽略，另启用 Base 归档 3 项和固定网格 4 项通过。Python 网格和联合验收 19 项通过，两档 Base 变异测试各 4 项通过。[八链离线矩阵](integration/artifacts/local/quote-round203.3RmjqP/matrix.json) 68 份计划、64 格通过。[Geth 和前端](integration/artifacts/local/quote-round203.3RmjqP/ageth203.log) 含历史版本共 4 份共享报价通过，拒绝 152 份错配输入。独立复审、验收通过，主网现场验收后置。
 
+### 最佳兑换量第七十五轮（2026-12-13）
+
+[普通 V3 双池分配](dex-router/crates/optimizer/src/search/v3_rounding.rs) 在两条独立直达的 Uniswap V3 或 Pancake V3 路径之间，先用当前价格、活跃流动性和费率求等边际分配，再比较整数费用边界，保留原窗口上界曲线给出的候选。策略 /205 每对最多增加一个中心，沿用四个费用边界、两个邻居和整单评估预算。原数学上界保持不变。
+
+[双向构造回归](integration/artifacts/local/quote-round204.HFkJrl/av3204.log) 将第一池在当前区间外的流动性提高至区间内的 100 倍。两池费率分别为 3000 和 500 ppm，订单为 200 亿原子单位。每格只评估 12 次，与包含全部单池选择的 20 份网格比较，两方向 ExactIn 毛收款均从 19,895,907,275 提高到 19,895,999,598，ExactOut 支出均从 20,105,093,473 降到 20,104,997,294。独立复算与活跃中心及网格金额一致。此处没有计入网络费或证明全局最优。
+
+[以太坊双跳](integration/README.md#ethereum-同块双跳对照) 在 26,511,767 同块派生快照上，对 USDC 经 WETH 到 DAI 及反向保留零滑点四单，增加 37 基点的六单。核对带地址的报价、执行计划、逐跳结算、未花预算及收款。回放使用原池合约，代币账本和限额检查由测试合约提供，未签名或广播。
+
+Base 63,180,533 复查了 35 份压缩归档与 21 份同存储根 JSON。Uniswap V3 的 0x2 和 0x1573 路径仍缺证明节点，不能据此认定值为零。第七十四轮注明的回放范围保持不变。
+
+[统一验收](integration/artifacts/local/quote-round204.HFkJrl/agrid204.log) 核对 56 条 EVM 原池回放和 16 条 Solana 本地 Bank 原生数学记录，分别覆盖 52、12 格。Solana 本地核对不计入主网验收。[双跳回放](integration/artifacts/local/quote-round204.HFkJrl/crust204.log) 10 份计划、20 次交换、20 次相邻拒绝、6 个保护边界和 21 个变异通过。旧版 /192 的四笔计划仍能复核，严格模式拒绝缺失六笔的报告。[Base 四格](integration/artifacts/local/quote-round204.HFkJrl/dbase204.log) 在并行编译时两次出现 QUOTE_EXPIRED，编译后以同一测试二进制及原五秒有效期通过，未调整生产参数。[路由、优化器与报价服务回归](integration/artifacts/local/quote-round204.HFkJrl/asuite204.log) 387 项通过，16 项忽略，0 项失败。独立代码审查和验收均通过。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

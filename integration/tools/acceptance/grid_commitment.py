@@ -44,7 +44,7 @@ def verify_search_policy(req, q, *, profile='grid'):
     _require(req['kind'] in ('EXACT_IN', 'EXACT_OUT') and q['kind'] == req['kind'], 'quote direction')
     limits = q['searchPolicyLimits']
     version = limits['policyVersion']
-    _require(version in {f'quote-search-policy/{i}' for i in range(192, 205)}, 'search version')
+    _require(version in {f'quote-search-policy/{i}' for i in range(192, 206)}, 'search version')
     revision = int(version.split('/')[1])
     if revision >= 203:
         forward, reverse = 'FORWARD_TOKEN_BEAM_V41', 'REVERSE_TOKEN_BEAM_V66'
@@ -67,6 +67,12 @@ def verify_search_policy(req, q, *, profile='grid'):
         # Restore only this checked field for the /192 fingerprint. The
         # request commitment below still uses the actual, unmodified limits.
         base['candidatePairProbePolicy'] = 'BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_AND_GAPS'
+    rounding = dict(scope='INDEPENDENT_SINGLE_HOP_UNISWAP_V3_PANCAKE_V3_PAIR',
+                    policy='ACTIVE_LIQUIDITY_INPUT_FEE_BOUNDARIES_WITH_ORDERED_REPLAY',
+                    maxBoundariesPerPair=4, maxProposalsPerPair=2)
+    if revision >= 205:
+        rounding.update(centerPolicy='ACTIVE_LIQUIDITY_EQUAL_MARGINAL_THEN_RESERVE_BOUND',
+                        maxActiveCentersPerPair=1)
     for first, key, expected in (
         (192, 'sharedV2DagIntegerSearch', dict(maxOrderAtoms=32, maxReplays=64)),
         (193, 'sharedV2DagRefinement', dict(maxReplays=32, policy=(
@@ -77,9 +83,7 @@ def verify_search_policy(req, q, *, profile='grid'):
          'KEEP_FULL_FALLBACK_AND_SPLIT_COVER_THEN_BEST_FUNDABLE_FULL_DIRECT' if revision >= 198 else
          'KEEP_FULL_FALLBACK_AND_SPLIT_COVER_THEN_MISSING_FULL_DIRECT'),
         (197, 'singleRouteCostSeedOrder', 'BOUNDED_FEES_RESERVE_BEST_FUNDABLE_FULL_DIRECT_AFTER_GROSS_LEADER'),
-        (200, 'v3FeeRounding', dict(scope='INDEPENDENT_SINGLE_HOP_UNISWAP_V3_PANCAKE_V3_PAIR',
-                                   policy='ACTIVE_LIQUIDITY_INPUT_FEE_BOUNDARIES_WITH_ORDERED_REPLAY',
-                                   maxBoundariesPerPair=4, maxProposalsPerPair=2)),
+        (200, 'v3FeeRounding', rounding),
         (204, 'baseMixedV3Split', dict(scope='BASE_SLIPSTREAM_CONTEXT_UNISWAP_V3_DIRECT_PAIR',
                                      policy='ACTIVE_LIQUIDITY_EQUAL_MARGINAL_WITH_ORDERED_REPLAY',
                                      maxLegs=32, maxPairs=32, maxBoundariesPerPair=4,

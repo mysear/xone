@@ -67,7 +67,7 @@ impl Api {
     }
 }
 
-const SEARCH_POLICY_VERSION: &str = "quote-search-policy/204";
+const SEARCH_POLICY_VERSION: &str = "quote-search-policy/205";
 const CANDIDATE_RESERVE_DIVISOR: u32 = 2;
 const ALLOCATION_RESERVE_DIVISOR: u32 = 4;
 const EVIDENCE_RESERVE_DIVISOR: u32 = 2;
@@ -130,6 +130,8 @@ pub(super) fn search_policy_limits(config: &xone_config::ConfigSnapshot) -> Valu
     limits["v3FeeRounding"] = json!({
         "scope": "INDEPENDENT_SINGLE_HOP_UNISWAP_V3_PANCAKE_V3_PAIR",
         "policy": "ACTIVE_LIQUIDITY_INPUT_FEE_BOUNDARIES_WITH_ORDERED_REPLAY",
+        "centerPolicy": "ACTIVE_LIQUIDITY_EQUAL_MARGINAL_THEN_RESERVE_BOUND",
+        "maxActiveCentersPerPair": 1,
         "maxBoundariesPerPair": xone_optimizer::MAX_V3_ROUNDING_BOUNDARIES,
         "maxProposalsPerPair": xone_optimizer::MAX_V3_ROUNDING_PROPOSALS,
     });

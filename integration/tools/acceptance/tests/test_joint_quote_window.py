@@ -203,6 +203,26 @@ class QuoteWindowTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "invalid Base mixed V3 split policy"):
                     joint.audit_shared_search(self.quote)
             limits["baseMixedV3Split"] = mixed
+        rounding = limits["v3FeeRounding"]
+        active = dict(rounding, centerPolicy="ACTIVE_LIQUIDITY_EQUAL_MARGINAL_THEN_RESERVE_BOUND",
+                      maxActiveCentersPerPair=1)
+        limits["v3FeeRounding"] = active
+        commit(*strategies)
+        with self.assertRaisesRegex(ValueError, "invalid V3 fee rounding policy"):
+            joint.audit_shared_search(self.quote)
+        limits["policyVersion"] = "quote-search-policy/205"
+        for direction, kind in enumerate(("EXACT_IN", "EXACT_OUT")):
+            self.quote["kind"] = kind
+            quality["candidateSearch"]["strategy"] = strategies[direction]
+            for invalid in (rounding, dict(active, maxActiveCentersPerPair=True),
+                            dict(active, centerPolicy="RESERVE_BOUND_ONLY")):
+                limits["v3FeeRounding"] = invalid
+                commit(*strategies)
+                with self.assertRaisesRegex(ValueError, "invalid V3 fee rounding policy"):
+                    joint.audit_shared_search(self.quote)
+            limits["v3FeeRounding"] = active
+            commit(*strategies)
+            self.assertEqual(joint.audit_shared_search(self.quote), rows)
         del limits["finalCandidateRetentionPolicy"]
         commit("FORWARD_TOKEN_BEAM_V41", "REVERSE_TOKEN_BEAM_V66")
         with self.assertRaisesRegex(ValueError, "invalid direct retention policy"):

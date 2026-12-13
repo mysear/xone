@@ -12,6 +12,7 @@ const HASH: &str = "0x48ab82e7129eccd5b626d74dbdb9d60f5e3825272f7f89b1afa89b2c8d
 const USDC: &str = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48";
 const DAI: &str = "0x6b175474e89094c44da98b954eedeac495271d0f";
 const WETH: &str = "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2";
+const SLIPPAGE_BPS: u32 = 37;
 const POOLS: [&str; 2] = [
     "0xa478c2975ab1ea89e8196811f51a7b7ade33eb11",
     "0xb4e16d0168e52d35cacd2c6185b44281ec28c9dc",
@@ -109,9 +110,8 @@ fn check_path(q: &Value, a: &Pool, b: &Pool, expected: &Value, exact_out: bool) 
         || route["amount_out"] != expected[2]
         || q["consumedIn"] != expected[0]
         || q["grossBuyAmount"] != expected[2]
-        || (exact_out && (q["maxSellAmount"] != expected[0] || q["unusedInputBudget"] != "0"))
     {
-        return Err("two-hop amount, path or budget mismatch".into());
+        return Err("two-hop amount or path mismatch".into());
     }
     for (i, pool) in [a, b].iter().enumerate() {
         let edge = &path["edges"][i];
@@ -135,6 +135,7 @@ pub(super) async fn replay() -> Check<()> {
         return Err("expected two pools".into());
     };
     let mut rows = vec![];
+    let mut protection_rows = vec![];
     let mut rejections = vec![];
     for (a, b) in [(usdc, dai), (dai, usdc)] {
         for exact_out in [false, true] {
@@ -144,25 +145,58 @@ pub(super) async fn replay() -> Check<()> {
                 "caller":"0x1111111111111111111111111111111111111111",
                 "recipient":"0x2222222222222222222222222222222222222222",
                 "slippageBps":0,"verification":"FAST","constraints":{"maxHops":2}});
-            if exact_out {
+            let cases = if exact_out {
                 request["kind"] = "EXACT_OUT".into();
                 request["buyAmount"] = expected[2].clone();
-                request["maxSellAmount"] = expected[0].clone();
+                // Straddle the rounded slippage ceiling by one input atom.
+                let ceiling = (&values[0] * (10000 + SLIPPAGE_BPS) + 9999u32) / 10000u32;
+                let clipped = &ceiling - 1u32;
+                vec![
+                    (0, Some((values[0].clone(), values[0].clone()))),
+                    (SLIPPAGE_BPS, Some((&ceiling + 1u32, ceiling))),
+                    (SLIPPAGE_BPS, Some((clipped.clone(), clipped))),
+                ]
             } else {
                 request["kind"] = "EXACT_IN".into();
                 request["sellAmount"] = expected[0].clone();
+                vec![(0, None), (SLIPPAGE_BPS, None)]
+            };
+            for (bps, limits) in cases {
+                let mut request = request.clone();
+                request["slippageBps"] = bps.into();
+                if let Some((budget, _)) = &limits {
+                    request["maxSellAmount"] = budget.to_string().into();
+                }
+                let (status, quote) = Replay::post(&api, &request).await?;
+                if status != StatusCode::OK {
+                    return Err(format!("two-hop {request} failed: {status} {quote}"));
+                }
+                let plan = Replay::plan(&api, &quote).await?;
+                verify::check(&request, &quote, &snapshot, &plan)?;
+                check_path(&quote, a, b, &expected, exact_out)?;
+                if let Some((budget, cap)) = limits {
+                    if quote["maxSellAmount"] != cap.to_string()
+                        || quote["unusedInputBudget"] != (budget - &values[0]).to_string()
+                        || quote["minBuyAmount"] != expected[2]
+                    {
+                        return Err(format!("two-hop ExactOut limits mismatch: {request}"));
+                    }
+                } else {
+                    let floor = &values[2] * (10000 - bps) / 10000u32;
+                    if quote["minBuyAmount"] != floor.to_string() {
+                        return Err(format!("two-hop ExactIn floor mismatch: {request}"));
+                    }
+                }
+                let target = if bps == 0 {
+                    &mut rows
+                } else {
+                    &mut protection_rows
+                };
+                target.push(
+                    json!({"request":request,"response":quote,"execution_plan":plan,
+                    "http_status":status.as_u16(),"amounts":expected}),
+                );
             }
-            let (status, quote) = Replay::post(&api, &request).await?;
-            if status != StatusCode::OK {
-                return Err(format!("two-hop {request} failed: {status} {quote}"));
-            }
-            let plan = Replay::plan(&api, &quote).await?;
-            verify::check(&request, &quote, &snapshot, &plan)?;
-            check_path(&quote, a, b, &expected, exact_out)?;
-            rows.push(
-                json!({"request":request,"response":quote,"execution_plan":plan,
-                             "http_status":status.as_u16(),"amounts":expected}),
-            );
             if exact_out {
                 request["maxSellAmount"] = (&values[0] - 1u32).to_string().into();
                 let (status, error) = Replay::post(&api, &request).await?;
@@ -181,7 +215,7 @@ pub(super) async fn replay() -> Check<()> {
     }
     let report = json!({"source":"LOCAL_ETH_MULTIHOP_PLAN_REPLAY","offline":true,"production":false,
         "parser_output":false,"freshness_claimed":false,"snapshot":snapshot,"rows":rows,
-        "rejections":rejections,"errors":[],"parents":parents});
+        "protection_rows":protection_rows,"rejections":rejections,"errors":[],"parents":parents});
     let output = env::var_os("XONE_GRID_OUTPUT").ok_or("missing XONE_GRID_OUTPUT")?;
     let bytes = serde_json::to_vec_pretty(&report).map_err(|e| e.to_string())?;
     fs::File::create_new(output)

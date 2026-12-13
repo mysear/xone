@@ -154,7 +154,7 @@ class EvmCommitmentTest(unittest.TestCase):
         self.assertEqual(q, self.grid['rows'][0]['response'])
         original = limits['policyVersion']
         revision = int(original.split('/')[1])
-        versions = range(200, 205)
+        versions = range(200, 206)
         if revision in versions:
             # Use valid limits for the other version to isolate the strategy
             # mismatch, even when all downstream commitments are rebuilt.
@@ -164,7 +164,22 @@ class EvmCommitmentTest(unittest.TestCase):
             mixed = dict(scope='BASE_SLIPSTREAM_CONTEXT_UNISWAP_V3_DIRECT_PAIR',
                          policy='ACTIVE_LIQUIDITY_EQUAL_MARGINAL_WITH_ORDERED_REPLAY',
                          maxLegs=32, maxPairs=32, maxBoundariesPerPair=4, maxProposalsPerPair=2)
-            if revision == 204:
+            rounding = limits['v3FeeRounding'].copy()
+            center = dict(centerPolicy='ACTIVE_LIQUIDITY_EQUAL_MARGINAL_THEN_RESERVE_BOUND',
+                          maxActiveCentersPerPair=1)
+            legacy_rounding = {k: v for k, v in rounding.items() if k not in center}
+            active_rounding = {**legacy_rounding, **center}
+            invalid = [active_rounding]
+            if revision >= 205:
+                invalid = [legacy_rounding, dict(rounding, maxActiveCentersPerPair=True),
+                           dict(rounding, centerPolicy='RESERVE_BOUND_ONLY')]
+            for altered in invalid:
+                limits['v3FeeRounding'] = altered
+                sign()
+                with self.assertRaisesRegex(ValueError, 'v3FeeRounding'):
+                    verify(grid, self.cap, self.cap_sha, self.vm)
+            limits['v3FeeRounding'] = rounding
+            if revision >= 204:
                 for key in ('maxLegs', 'maxPairs', 'maxBoundariesPerPair', 'maxProposalsPerPair'):
                     limits['baseMixedV3Split'] = {**mixed, key: mixed[key] + 1}
                     sign()
@@ -177,12 +192,13 @@ class EvmCommitmentTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'baseMixedV3Split'):
                 verify(grid, self.cap, self.cap_sha, self.vm)
             for other in versions:
-                # /204 changes the policy but deliberately keeps /203's search strategies.
+                # /204 and /205 retain /203's search strategies.
                 if other == revision or min(other, revision) >= 203:
                     continue
                 limits['policyVersion'] = f'quote-search-policy/{other}'
                 limits['candidatePairProbePolicy'] = tails if other >= 203 else legacy
-                if other == 204:
+                limits['v3FeeRounding'] = active_rounding if other >= 205 else legacy_rounding
+                if other >= 204:
                     limits['baseMixedV3Split'] = mixed
                 else:
                     limits.pop('baseMixedV3Split', None)

@@ -238,6 +238,7 @@ fn verify(
             Some("quote-search-policy/202") => 202,
             Some("quote-search-policy/203") => 203,
             Some("quote-search-policy/204") => 204,
+            Some("quote-search-policy/205") => 205,
             _ => return Err("PROJECT_SEARCH_POLICY".into()),
         };
         let (forward, reverse) = if version >= 203 {
@@ -271,11 +272,15 @@ fn verify(
             "ROUND_ROBIN_ADAPTIVE_INTEGER_TRANSFERS"
         };
         let refinement = json!({"maxReplays":32,"policy":refinement_policy});
-        let rounding = json!({
+        let mut rounding = json!({
             "scope":"INDEPENDENT_SINGLE_HOP_UNISWAP_V3_PANCAKE_V3_PAIR",
             "policy":"ACTIVE_LIQUIDITY_INPUT_FEE_BOUNDARIES_WITH_ORDERED_REPLAY",
             "maxBoundariesPerPair":4,"maxProposalsPerPair":2,
         });
+        if version >= 205 {
+            rounding["centerPolicy"] = "ACTIVE_LIQUIDITY_EQUAL_MARGINAL_THEN_RESERVE_BOUND".into();
+            rounding["maxActiveCentersPerPair"] = 1.into();
+        }
         let base_mixed_v3 = json!({
             "scope":"BASE_SLIPSTREAM_CONTEXT_UNISWAP_V3_DIRECT_PAIR",
             "policy":"ACTIVE_LIQUIDITY_EQUAL_MARGINAL_WITH_ORDERED_REPLAY",

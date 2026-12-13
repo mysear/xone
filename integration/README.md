@@ -204,10 +204,13 @@ out=$(mktemp -d "$PWD/integration/artifacts/local/eth-multihop.XXXXXX")
   cd dex-router || exit 1
   XONE_GRID_OUTPUT="$out/fixed_eth_multihop_grid.json" cargo test --locked -p xone-quote-api --test launch_grid fixed_eth_multihop_grid -- --ignored --exact
 ) &&
-node integration/tools/acceptance/grid_v2_multihop.cjs "$out/fixed_eth_multihop_grid.json" "$XONE_GRID_REPORTS" "$out/multihop-vm.json"
+node integration/tools/acceptance/grid_v2_multihop.cjs "$out/fixed_eth_multihop_grid.json" "$XONE_GRID_REPORTS" "$out/multihop-vm.json" --require-protection &&
+python3 integration/tools/acceptance/multihop_commitment.py "$out/fixed_eth_multihop_grid.json" "$out/multihop-vm.json" --require-protection
 ```
 
 将 Ethereum 高度 26511767 的 DAI/WETH 和 USDC/WETH 两池合为本地派生快照。两条方向都经 WETH 中转，分别固定卖出 100 个源代币和买入 100 个目标代币。ExactOut 另检查刚好够用的输入上限和少一个原子单位的请求。离线执行使用原池代码与标准代币模型，未签名或广播。
+
+严格模式额外要求双向各三笔 37 基点滑点保护。ExactIn 的最低收款向下取整。ExactOut 的最高支出按预期输入乘 1.0037 向上取整，再受请求预算限制。两笔预算分别比该取整值多、少一个原子单位，未花费部分留在调用者账上。回放先验证边界可成交，再把条件向不利方向移动一个原子单位，确认放宽保护时原池仍能成交，启用保护时由测试合约拒绝。复核只有四笔零滑点报价的旧归档时可省略 `--require-protection`。
 
 ### 固定快照报价与执行计划回放
 

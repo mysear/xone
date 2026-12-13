@@ -158,6 +158,21 @@ pub(super) fn base_pair(
     let (Some(a), Some(b)) = (leg(a), leg(b)) else {
         return Vec::new();
     };
+    active_pair((&a, left), (&b, right), total, quantity, can_continue)
+        .into_iter()
+        .take(super::MAX_BASE_MIXED_V3_PROPOSALS)
+        .collect()
+}
+
+// The maximum reachable liquidity used for the reserve bound may only be
+// available past a distant tick. Prefer the active band for the first replay.
+fn active_pair(
+    (a, left): (&Leg, usize),
+    (b, right): (&Leg, usize),
+    total: &BigUint,
+    quantity: Quantity,
+    can_continue: impl Fn() -> bool,
+) -> Vec<Vec<(usize, BigUint)>> {
     let Some((x, _)) =
         equal_marginal_split(&a.with_fee(), &b.with_fee(), total, quantity, &can_continue)
     else {
@@ -168,37 +183,48 @@ pub(super) fn base_pair(
         return Vec::new();
     }
     let mut plans = vec![vec![(left, x.clone()), (right, y.clone())]];
-    plans.extend(
-        rounded_neighbors((&a, left, &x), (&b, right, &y), quantity, can_continue)
-            .into_iter()
-            .take(super::MAX_BASE_MIXED_V3_PROPOSALS - 1),
-    );
+    plans.extend(rounded_neighbors(
+        (a, left, &x),
+        (b, right, &y),
+        quantity,
+        can_continue,
+    ));
     plans
 }
 
-pub(super) fn neighbors(
+pub(super) fn direct_pair(
     pools: &BTreeMap<&str, &Pool>,
     routes: &[&ReserveSplitRoute<'_>],
-    center: &[(usize, BigUint)],
+    total: &BigUint,
+    reserve_center: Option<&[(usize, BigUint)]>,
     quantity: Quantity,
     can_continue: impl Fn() -> bool,
 ) -> Vec<Vec<(usize, BigUint)>> {
-    let [(left, x), (right, y)] = center else {
-        return Vec::new();
-    };
     let leg = |i: usize| {
         let [edge] = routes.get(i)?.edges else {
             return None;
         };
         Leg::new(pools.get(edge.pool_id.as_str())?, edge.zero_for_one)
     };
-    if routes.len() != 2 || left == right || !can_continue() {
+    if routes.len() != 2 || !can_continue() {
         return Vec::new();
     }
-    let (Some(a), Some(b)) = (leg(*left), leg(*right)) else {
+    let (Some(a), Some(b)) = (leg(0), leg(1)) else {
         return Vec::new();
     };
-    rounded_neighbors((&a, *left, x), (&b, *right, y), quantity, can_continue)
+    let mut plans = active_pair((&a, 0), (&b, 1), total, quantity, &can_continue);
+    if plans.is_empty() && can_continue() {
+        if let Some([(0, x), (1, y)]) = reserve_center {
+            plans.push(vec![(0, x.clone()), (1, y.clone())]);
+            plans.extend(rounded_neighbors(
+                (&a, 0, x),
+                (&b, 1, y),
+                quantity,
+                can_continue,
+            ));
+        }
+    }
+    plans
 }
 
 fn rounded_neighbors(
@@ -335,6 +361,151 @@ mod tests {
                 || false,
             )
             .is_empty());
+        }
+    }
+
+    #[test]
+    fn active_band_beats_the_reserve_center_and_twenty_part_grid_under_tight_budget() {
+        use std::time::{Duration, Instant};
+        use xone_routing::{exact_out::evaluate_path, Funds, PathQuote};
+
+        let mut pools = [pool(3000), pool(500)];
+        // Both full orders stay inside +/-600. Only the first pool has
+        // another 99 trillion liquidity beyond either tick in the bitmap.
+        let first = pools[0].v3.as_mut().unwrap();
+        first.liquidity = "1000000000000".parse().unwrap();
+        for tick in &mut first.ticks {
+            tick.liquidity_gross = "99000000000000".parse().unwrap();
+            tick.liquidity_net = (tick.tick.signum() as i64 * 99_000_000_000_000).to_string();
+        }
+        pools[1].v3.as_mut().unwrap().liquidity = "3700000000000".parse().unwrap();
+        let total: Amount = "20000000000".parse().unwrap();
+        let limits = OptimizationLimits {
+            parts: 20,
+            max_splits: 2,
+            max_evaluations: 12,
+        };
+        let funds = Funds {
+            sender: "0x000000000000000000000000000000000000dead",
+            recipient: "0x000000000000000000000000000000000000beef",
+        };
+        let execution = crate::OptimizationExecution {
+            budget: None,
+            funds: Some(funds),
+        };
+        for zero in [true, false] {
+            let edges = pools.each_ref().map(|p| {
+                [Edge {
+                    orca_two_hop: false,
+                    from_token: None,
+                    protocol: p.protocol.clone(),
+                    pool_id: p.pool_id.clone(),
+                    zero_for_one: zero,
+                    to: if zero { &p.token1 } else { &p.token0 }.clone(),
+                }]
+            });
+            let inputs = [0usize, 1].map(|i| {
+                let p = &pools[i];
+                PathQuote {
+                    tokens: vec![
+                        if zero { &p.token0 } else { &p.token1 }.clone(),
+                        edges[i][0].to.clone(),
+                    ],
+                    edges: edges[i].to_vec(),
+                    amount_in: total.clone(),
+                    amount_out: quote_exact_in(p, &total, zero).unwrap().amount_out,
+                }
+            });
+            let outputs = [0usize, 1].map(|i| {
+                let p = &pools[i];
+                let mut state = BTreeMap::from([(p.pool_id.clone(), p.clone())]);
+                evaluate_path(&mut state, &edges[i], &total, funds).unwrap()
+            });
+            let until = Instant::now() + Duration::from_secs(30);
+            let sell = crate::optimize_with_refinement_cutoff(
+                &pools,
+                inputs.as_slice(),
+                &total,
+                &Amount::zero(),
+                limits,
+                execution,
+                until,
+            )
+            .unwrap();
+            let buy = crate::exact_out::optimize_with_refinement_cutoff(
+                &pools,
+                &outputs,
+                &total,
+                &"21000000000".parse().unwrap(),
+                limits,
+                execution,
+                until,
+            )
+            .unwrap();
+            assert!(
+                sell.evaluations <= limits.max_evaluations
+                    && buy.evaluations <= limits.max_evaluations
+            );
+            for (quantity, selected) in [
+                (Quantity::Input, sell.allocation.gross_buy_amount),
+                (Quantity::Output, buy.allocation.required_input),
+            ] {
+                let plans = off_grid_proposals(
+                    &pools,
+                    edges.iter().map(|path| path.as_slice()).enumerate(),
+                    &total,
+                    limits,
+                    quantity,
+                    || true,
+                );
+                let first = &plans[0][0].1;
+                assert!(first * 20u8 > &total.0 * 3u8 && first * 5u8 < total.0);
+                let fallback = plans
+                    .iter()
+                    .find(|plan| &plan[0].1 * 2u8 > total.0)
+                    .expect("retained reserve-bound proposal");
+                let replay = |x: &BigUint| {
+                    [x.clone(), &total.0 - x]
+                        .into_iter()
+                        .zip(&pools)
+                        .map(|(amount, p)| match quantity {
+                            Quantity::Input => {
+                                quote_exact_in(p, &Amount(amount), zero)
+                                    .unwrap()
+                                    .amount_out
+                                    .0
+                            }
+                            Quantity::Output => {
+                                quote_exact_out(p, &Amount(amount), zero)
+                                    .unwrap()
+                                    .consumed_in
+                                    .0
+                            }
+                        })
+                        .sum::<BigUint>()
+                };
+                let active = replay(first);
+                let old = replay(&fallback[0].1);
+                let grid = (1..20u32).map(|part| replay(&(&total.0 * part / 20u8)));
+                match quantity {
+                    Quantity::Input => {
+                        let best = grid
+                            .chain(inputs.iter().map(|p| p.amount_out.0.clone()))
+                            .max()
+                            .unwrap();
+                        eprintln!("ExactIn zero_for_one={zero} first={first} active={active} reserve={old} grid={best} selected={} evaluations={}", selected.0, sell.evaluations);
+                        assert!(selected.0 >= active && active > old && active > best);
+                    }
+                    Quantity::Output => {
+                        let best = grid
+                            .chain(outputs.iter().map(|p| p.amount_in.0.clone()))
+                            .min()
+                            .unwrap();
+                        eprintln!("ExactOut zero_for_one={zero} first={first} active={active} reserve={old} grid={best} selected={} evaluations={}", selected.0, buy.evaluations);
+                        assert!(selected.0 <= active && active < old && active < best);
+                    }
+                }
+            }
         }
     }
 
