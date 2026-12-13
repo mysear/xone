@@ -2447,6 +2447,13 @@ BSC 钱包返回签名后再次核对后继区块与模拟摘要。核签与登�
 - [单池](integration/artifacts/local/execution-round74.GgXbo1/f74single/replay/report.json) 和 [拆单](integration/artifacts/local/execution-round74.GgXbo1/f74split/replay/report.json) 共 8 笔 Ganache 原合约调用，独立解码 12 条路线均与成交记录一致。浏览器拦截 128 个异常，覆盖忽略区块哈希、重组、授权不足、拆单总额不变但逐腿不符等。前端单测 151 项通过，Router02、BSC、Base、LFJ 回归通过。
 - 使用受控创世哈希、高度偏移、报价块基础费及按哈希核对后转高度的适配器。浏览器使用模拟钱包。未验证真实钱包、公共节点、Nitro 或主网结算。
 
+### 真实兑换第七十五轮（2026-12-13）
+
+新增标准 V3 外部交易哈希只读核账。下载核账包时另存原始文件 SHA-256，刷新或报价过期后仍可校验原包和交易模板。核对签名交易编码与哈希、单交易区块及父块、代码、nonce、逐跳 Swap 日志、付款与收款余额变化、未用额度和回执 Gas 费。暂无回执不推断交易是否已提交。
+
+- [单池](integration/artifacts/local/execution-round75.tvGRoZ/g75single/replay/report.json) 与 [双池拆单](integration/artifacts/local/execution-round75.tvGRoZ/g75split/replay/report.json) 各 4 笔，每笔在独立 Ganache 快照上分别成交和回滚。共 16 个结果，拒绝 104 次异常，含多交易区块、父块余额偏差及重组。8 组浏览器回放验证过期恢复、文件摘要不符、最高区块篡改、取消及暂无回执。前端 158 项单测通过，含双跳合成日志和交易编码向量。
+- 仅在受控本地链执行，未向公共网络广播。依赖单节点历史状态，未验证公共钱包、Nitro 或最终性。多交易区块的逐笔归因仍待开发。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

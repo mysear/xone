@@ -450,7 +450,7 @@ async function verifyBuild(provider,setup,ready,record,sim,winner) {
     assert.equal(await v3BuildMatches(changed,q,from,view),false,name);
   }
   const {reviewV3InVm}=await import('../../../frontend/test/v3-wallet-vm.mjs');
-  const wallet=await reviewV3InVm(provider,build,q,view);
+  const wallet=await reviewV3InVm(provider,build,q,view,record.tokens);
   const returns=build.legs.map(leg=>abi.encode(['uint256'],[exactOut?leg.quoted_input:leg.quoted_output]));
   assert.equal(wallet.output,returns.length===1?returns[0]:abi.encode(['bytes[]'],[returns]));
   return {prefix,buildHash,conflicts,mutationsRejected:Object.keys(mutations),callerMismatchRejected:true,wallet};

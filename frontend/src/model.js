@@ -1421,23 +1421,36 @@ const evmQuantity = n => '0x'+BigInt(n).toString(16);
 const abiWord = n => BigInt(n).toString(16).padStart(64,'0');
 const intrinsicGas=data=>data.slice(2).match(/../g).reduce((n,byte)=>n+(byte==='00'?4:16),21000);
 
+function rlpInteger(value) {
+  const hex=BigInt(value).toString(16);
+  return hex==='0'?'':hex.padStart(hex.length+(hex.length%2),'0');
+}
+function rlp(hex,base=128) {
+  const length=hex.length/2;
+  if (base===128 && length===1 && parseInt(hex,16)<128) return hex;
+  if (length<56) return (base+length).toString(16)+hex;
+  const size=rlpInteger(length);
+  return (base+55+size.length/2).toString(16)+size+hex;
+}
+
 // Rebuild the exact EIP-1559 signing payload. Integer zero is the empty RLP
 // string, and the last item is an empty access list, not an empty string.
 function unsignedEvmWire(tx) {
-  function integer(value) {
-    const hex=BigInt(value).toString(16);
-    return hex==='0'?'':hex.padStart(hex.length+(hex.length%2),'0');
-  }
-  function rlp(hex,base=128) {
-    const length=hex.length/2;
-    if (base===128 && length===1 && parseInt(hex,16)<128) return hex;
-    if (length<56) return (base+length).toString(16)+hex;
-    const size=integer(length);
-    return (base+55+size.length/2).toString(16)+size+hex;
-  }
-  const fields=[tx.chain_id,tx.nonce,tx.max_priority_fee_per_gas,tx.max_fee_per_gas,tx.gas_limit].map(integer);
-  fields.push(tx.to.slice(2),integer(tx.value),tx.data.slice(2));
+  const fields=[tx.chain_id,tx.nonce,tx.max_priority_fee_per_gas,tx.max_fee_per_gas,tx.gas_limit].map(rlpInteger);
+  fields.push(tx.to.slice(2),rlpInteger(tx.value),tx.data.slice(2));
   return '0x02'+rlp(fields.map(hex=>rlp(hex)).join('')+'c0',192);
+}
+
+// Recreate the mined bytes from the reviewed fields and the RPC signature.
+// Only legacy EIP-155 and type 2 with an empty access list are supported.
+export function v3ReceiptWire({transaction:t,transactionContext:c},v,r,s){
+  const typed=c.max_priority_fee_per_gas!==undefined;
+  const numbers=typed?[c.chain_id,c.nonce,c.max_priority_fee_per_gas,c.gas_price,c.gas_limit]:
+    [c.nonce,c.gas_price,c.gas_limit];
+  const fields=[...numbers.map(rlpInteger),t.to.slice(2),rlpInteger(t.value),t.data.slice(2)];
+  const body=fields.map(hex=>rlp(hex)).join('')+(typed?'c0':'')+
+    [v,r,s].map(value=>rlp(rlpInteger(value))).join('');
+  return (typed?'0x02':'0x')+rlp(body,192);
 }
 
 function routerTransaction(q,pools) {

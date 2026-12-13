@@ -1,0 +1,66 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {v3ReceiptWire} from '../src/model.js';
+import {keccak256,v3WireHash} from '../src/keccak.js';
+import {v3SwapAmounts} from '../src/evm-wallet.js';
+
+// Generated independently using ethers v5 utils.serializeTransaction(tx,
+// {r:pad32(0x80),s:pad32(1),v:27+parity}) and utils.keccak256. No signer.
+const vectors=[
+  [false,0,'0xe8808401312d008316e360941212121212121212121212121212121212121212808083014985818001',
+    '0x23dff7cbe067349a1c688282a60f2e0be3f3e260a8e813860f81e866083e2184'],
+  [false,1,'0xf9060781808401312d008316e36094121212121212121212121212121212121212121280b905dc*83014986818001',
+    '0x875d45493d4c6c78a73e5201b18f7b657e827610f1e053ca7efbcf63564ea3d4'],
+  [true,0,'0x02ea82a4b180808401312d008316e3609412121212121212121212121212121212121212128080c080818001',
+    '0x693c34387b2525fc91a1d10603bf525e5fbda8ced841cf62e7f441af6d714b58'],
+  [true,1,'0x02f9060982a4b18180808401312d008316e36094121212121212121212121212121212121212121280b905dc*c001818001',
+    '0x9fe886790053ad1074e5ad7c87fa2ff4ec7f34b31889e4c0e946198dc5c2cfd8']
+];
+for(const [typed,parity,expected,hash] of vectors){
+  test('V3 receipt '+(typed?'type 2':'legacy')+' wire and hash, parity '+parity,()=>{
+    const data='ab'.repeat(parity?1500:0);
+    const transaction={to:'0x'+'12'.repeat(20),value:'0',data:'0x'+data};
+    const transactionContext={chain_id:42161,nonce:parity?128:0,gas_price:'20000000',gas_limit:1500000};
+    if(typed) transactionContext.max_priority_fee_per_gas='0';
+    const v=typed?parity:2*transactionContext.chain_id+35+parity;
+    const wire=v3ReceiptWire({transaction,transactionContext},v,128n,1n);
+    assert.equal(wire,expected.replace('*',data));
+    assert.equal(v3WireHash(wire),hash);
+  });
+}
+
+test('V3 receipt hash accepts multicalls without increasing the original wallet limit',()=>{
+  const limit='0x'+'ef'.repeat(1024);
+  assert.equal(keccak256(limit),'0x9d048f7454701b01751e2fd0cac58f703a81ab60ab78042663a92a2f2171de62');
+  assert.throws(()=>keccak256(limit+'ef'));
+  assert.equal(v3WireHash(limit+'ef'),'0x21923be56eeb3add333bc6f6e0c22deb0ed83e1d5e8a0340753fcedb01b13699');
+  for(const bad of ['0x0','ff','0xgg','0x'+'00'.repeat(131073)])assert.throws(()=>v3WireHash(bad));
+});
+
+const [router,first,second,recipient]='1234'.split('').map(n=>'0x'+n.repeat(40));
+const word=n=>BigInt.asUintN(256,BigInt(n)).toString(16).padStart(64,'0');
+function swap(address,to,amount0,amount1){
+  const topic='0xc42079f94a6350d7e6235f29174924f928cc2ac818eb64fed8004e115fbcca67';
+  return {address,topics:[topic,'0x'+word(router),'0x'+word(to)],
+    data:'0x'+[amount0,amount1,1n<<96n,1000000,0].map(word).join('')};
+}
+for(const quoteKind of ['EXACT_IN','EXACT_OUT']){
+  test('V3 receipt '+quoteKind+' checks both swap callbacks and the intermediate flow',()=>{
+    const fixedIn=quoteKind==='EXACT_IN';
+    const template={quoteKind,transaction:{to:router},legs:[{
+      input_limit:fixedIn?'101':'105',min_output:fixedIn?'95':'97',
+      hops:[{pool_id:first,zero_for_one:true},{pool_id:second,zero_for_one:false}]
+    }]};
+    const start=swap(first,fixedIn?router:second,101,-99),end=swap(second,recipient,-97,99);
+    const amounts=logs=>v3SwapAmounts(template,recipient,logs);
+    assert.deepEqual(amounts([start,end]),{spent:101n,received:97n});
+    for(const logs of [
+      [end,start],[start],[start,end,end],
+      [start,swap(second,recipient,-97,98)],
+      [swap(first,fixedIn?second:router,101,-99),end],
+      [start,swap(second,router,-97,99)],
+      [start,swap(second,recipient,-94,99)],
+      [swap(first,fixedIn?router:second,106,-99),end]
+    ]) assert.throws(()=>amounts(logs));
+  });
+}

@@ -1,5 +1,5 @@
 import {createWalletRegistry,connectWallet,signPreparedTransaction} from './wallet.js';
-import {pancakeTrackedPageMatches, pancakeReceiptRequest, pancakeReceiptText, pancakeRegistration, pancakeRegisteredPoolsMatch, evmRegistrationRecord, observationMatches, evmRegistrationFees, evmRegistrationRequest, evmRegistrationPreview, evmRegistrationRequestSigned, evmRegistrationResult, evmTrackedPageMatches, evmReceiptText, evmReceiptStates, receiptStates as states, trackedPageMatches, trackedReceiptMatches, executionBindingMatches, executionBindingRows, headPolicy, encodeQuoteRequest, parseQuoteResponse, quoteFreshnessMatches, quoteFreshnessRows, quoteRequest, quoteStateMessage, quoteBudgetText, retryAfterSeconds, quoteVerificationMatches, quoteFeesMatch, quoteFeeRows, sharedSingleRouteRows, orderedSingleRouteRows, solanaSingleRouteRows, quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, v3BuildAvailable, v3BuildMatches, tridentBuildAvailable, tridentBuildMatches, singleBuildAvailable, singleBuildMatches, encodeTransactionTemplate, estimateCandidatePools, poolQuoteModes, poolCombinationText, poolSnapshotPath, poolSnapshotMatches, snapshotView, snapshotHistoryGaps, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, solanaPreparationMatches, solanaPriorityText, solanaAtomicPreparationAvailable, solanaAtomicPreparationMatches, solanaAtomicSimulationAvailable, preparedReviewMatches, preparedSignatureRequest, preparedSignatureMatches, evmPreparationPools, evmPreparationMatches, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, router02FailureText, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=v3-local-template';
+import {pancakeTrackedPageMatches, pancakeReceiptRequest, pancakeReceiptText, pancakeRegistration, pancakeRegisteredPoolsMatch, evmRegistrationRecord, observationMatches, evmRegistrationFees, evmRegistrationRequest, evmRegistrationPreview, evmRegistrationRequestSigned, evmRegistrationResult, evmTrackedPageMatches, evmReceiptText, evmReceiptStates, receiptStates as states, trackedPageMatches, trackedReceiptMatches, executionBindingMatches, executionBindingRows, headPolicy, encodeQuoteRequest, parseQuoteResponse, quoteFreshnessMatches, quoteFreshnessRows, quoteRequest, quoteStateMessage, quoteBudgetText, retryAfterSeconds, quoteVerificationMatches, quoteFeesMatch, quoteFeeRows, sharedSingleRouteRows, orderedSingleRouteRows, solanaSingleRouteRows, quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, v3BuildAvailable, v3BuildMatches, tridentBuildAvailable, tridentBuildMatches, singleBuildAvailable, singleBuildMatches, encodeTransactionTemplate, estimateCandidatePools, poolQuoteModes, poolCombinationText, poolSnapshotPath, poolSnapshotMatches, snapshotView, snapshotHistoryGaps, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, solanaPreparationMatches, solanaPriorityText, solanaAtomicPreparationAvailable, solanaAtomicPreparationMatches, solanaAtomicSimulationAvailable, preparedReviewMatches, preparedSignatureRequest, preparedSignatureMatches, evmPreparationPools, evmPreparationMatches, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, router02FailureText, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=v3-receipt';
 const $ = id => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 const state = {metadata:{chains:[]}, optionsSeq:0, quoteSeq:0, prepareSeq:0, estimating:false, estimate:null, quote:null, preparation:null, transactionTemplate:null, independent:null, independentAbort:null, timer:null, debounce:null, optionsAbort:null, quoteAbort:null, prepareAbort:null};
@@ -65,6 +65,7 @@ function resetPreparation(message='') {
   $('independentButton').disabled=true;
   $('independentButton').textContent='独立本地模拟';
   $('v3WalletReview').hidden=true;
+  $('v3ReceiptDigest').textContent='';
   $('v3WalletStatus').textContent='';
   $('pancakeProofOption').hidden=true;
   $('pancakeSourceMode').value='local';
@@ -774,7 +775,7 @@ $('preparedWalletConnect').addEventListener('click',async()=>{
     const provider=window.ethereum;
     if(!window.isSecureContext || !provider?.request || !provider.on || !provider.removeListener)
       throw new Error();
-    const {connectPancakeWallet,signPancakeTransaction}=await import('./evm-wallet.js?v=pancake-manual-review');
+    const {connectPancakeWallet,signPancakeTransaction}=await import('./evm-wallet.js?v=v3-receipt');
     if(preparedWallet!==wallet) return;
     const {account,chainKey}=await connectPancakeWallet(provider);
     if(preparedWallet!==wallet) return;
@@ -983,7 +984,7 @@ async function reviewV3Template(q,template){
     if(provider.on && provider.removeListener){
       for(const event of walletEvents) provider.on(event,onChange);
     }
-    const {verifyV3WalletTemplate}=await import('./evm-wallet.js?v=v3-wallet-review');
+    const {verifyV3WalletTemplate}=await import('./evm-wallet.js?v=v3-receipt');
     if(!checkCurrent()) throw new Error('交易条件已变化');
     const block=await verifyV3WalletTemplate(provider,template,q,chain(),checkCurrent);
     if(!checkCurrent()) throw new Error('交易条件已变化');
@@ -1097,6 +1098,103 @@ $('independentButton').addEventListener('click',async()=>{
     $('preparation').textContent+=nativeEconomicsText(evidence,{chainKey:q.chainKey,preparationHash:p.preparationHash});
   }catch(e){if(current()&&e.name!=='AbortError'){$('preparation').textContent=`独立模拟失败：${e.message}`;state.independent=null;}}
   finally{if(current())$('independentButton').disabled=false;}
+});
+// Retain only the quoted pools and protocol views. Do not export unrelated
+// discovery data, current form fields or any connection configuration.
+function v3ReceiptChain(view,q,template){
+  const ids=new Set(template.legs.flatMap(leg=>leg.hops.map(hop=>hop.pool_id)));
+  const {chainKey,viewId,snapshotRef}=view;
+  const protocolViews=view.protocolViews.filter(p=>Object.hasOwn(q.protocolViewIds,p.protocol+'@'+p.adapterVersion));
+  const pools=view.pools.filter(p=>ids.has(p.poolId)).map(p=>({
+    poolId:p.poolId,protocol:p.protocol,token0:p.token0,token1:p.token1,available:p.available,
+    adapterVersion:p.adapterVersion,protocolViewId:p.protocolViewId,
+    transactionBuildEndpoint:p.transactionBuildEndpoint,quoteModes:p.quoteModes,
+    estimateOnlyQuoteModes:p.estimateOnlyQuoteModes??[],execution:{v3LocalBuild:p.execution.v3LocalBuild}
+  }));
+  return {chainKey,viewId,snapshotRef,protocolViews,pools};
+}
+
+const receiptLimit=8*1024*1024;
+async function receiptDigest(bytes){
+  const digest=await crypto.subtle.digest('SHA-256',bytes);
+  return Array.from(new Uint8Array(digest),b=>b.toString(16).padStart(2,'0')).join('');
+}
+$('v3SaveReceipt').addEventListener('click',async()=>{
+  const template=state.transactionTemplate,q=state.quote;
+  if(!template || !q || $('v3WalletReview').hidden) return;
+  try{
+    const view=v3ReceiptChain(chain(),q,template);
+    if(!await v3BuildMatches(template,q,$('caller').value.trim().toLowerCase(),view)) throw new Error();
+    if(template!==state.transactionTemplate || q!==state.quote) return;
+    const blob=new Blob([encodeTransactionTemplate({template,quote:q,chain:view})],{type:'application/json'});
+    if(blob.size>receiptLimit) throw new Error();
+    const digest=await receiptDigest(await blob.arrayBuffer());
+    if(template!==state.transactionTemplate || q!==state.quote) return;
+    $('v3ReceiptDigest').textContent=digest;
+    const a=document.createElement('a');
+    const url=URL.createObjectURL(blob);
+    a.href=url;a.download='xone-v3-receipt-'+template.buildHash+'.json';a.click();
+    setTimeout(()=>URL.revokeObjectURL(url),1000);
+  }catch{
+    if(template===state.transactionTemplate) $('v3WalletStatus').textContent='无法保存核账包，请检查报价和模板。';
+  }
+});
+
+let v3ReceiptSeq=0;
+const v3Check=$('v3ReceiptCheck'),v3Status=$('v3ReceiptStatus');
+function resetV3Receipt(){
+  ++v3ReceiptSeq;
+  v3Check.disabled=false;
+  v3Status.textContent='';
+}
+for(const id of ['v3ExpectedHash','v3TransactionHash','v3ReceiptFile']) $(id).addEventListener('input',resetV3Receipt);
+v3Check.addEventListener('click',async()=>{
+  const file=$('v3ReceiptFile').files[0];
+  const expected=$('v3ExpectedHash').value.trim().toLowerCase();
+  const hash=$('v3TransactionHash').value.trim().toLowerCase();
+  if(!file || file.size>receiptLimit || !/^[0-9a-f]{64}$/.test(expected) || !/^0x[0-9a-f]{64}$/.test(hash) || !BigInt(hash)){
+    v3Status.textContent='请提供不超过 8 MiB 的核账包、64 位文件摘要及 0x 开头的交易哈希。';
+    return;
+  }
+  const seq=++v3ReceiptSeq,provider=window.ethereum;
+  let changed=false,validated=false;
+  const onChange=()=>{changed=true;};
+  const current=()=>seq===v3ReceiptSeq && !changed && window.ethereum===provider;
+  v3Check.disabled=true;
+  v3Status.textContent='正在核对核账包与原文件摘要…';
+  try{
+    const bytes=await file.arrayBuffer();
+    if(await receiptDigest(bytes)!==expected) throw new Error();
+    const {template,quote,chain:view}=parseQuoteResponse(new TextDecoder('utf-8',{fatal:true}).decode(bytes));
+    if(!await v3BuildMatches(template,quote,template.transaction.from,view)) throw new Error();
+    validated=true;
+    if(!current()) throw new Error();
+    if(!window.isSecureContext || typeof provider?.request!=='function'){
+      v3Status.textContent='请使用提供钱包节点的安全浏览器连接。';
+      return;
+    }
+    if(provider.on && provider.removeListener) for(const event of walletEvents) provider.on(event,onChange);
+    v3Status.textContent='正在向钱包节点查询回执与历史状态…';
+    const {reviewV3Receipt}=await import('./evm-wallet.js?v=v3-receipt');
+    if(!current()) throw new Error();
+    const r=await reviewV3Receipt(provider,template,quote,view,hash,current);
+    if(!current()) throw new Error();
+    const b=quote.executionBinding;
+    const summary=quote.chainKey+' · '+hash;
+    v3Status.textContent=r.status==='PENDING'
+      ? summary+' · 暂无回执，无法确认交易是否已提交，请稍后重查。'
+      : summary+' · '+(r.status==='SUCCESS'?'执行成功':'交易已回滚')+
+        ' · 区块 '+r.blockNumber+' · '+r.blockHash+' · 付款人 '+b.caller+' 实付 '+r.spent+'（'+b.sellToken+
+        '），未使用额度 '+r.unusedInput+' · 收款人 '+b.recipient+' 实收 '+r.received+'（'+b.buyToken+
+        '），均为最小单位 · 回执 Gas 费 '+r.feeWei+' wei · 尚未确认最终性。';
+  }catch{
+    if(seq===v3ReceiptSeq) v3Status.textContent=validated?'核账失败，请核对网络、节点历史查询能力及交易内容。':'核账包无效或与原文件摘要不符。';
+  }finally{
+    if(provider?.on && provider.removeListener) for(const event of walletEvents){
+      try{provider.removeListener(event,onChange);}catch{ /* Listener only affects this review. */ }
+    }
+    if(seq===v3ReceiptSeq) v3Check.disabled=false;
+  }
 });
 $('downloadButton').addEventListener('click',async()=>{
   const template=state.transactionTemplate,q=state.quote,prepared=state.preparation;
@@ -1960,7 +2058,7 @@ reg('Connect').addEventListener('click',async()=>{
       reg('Wallet').textContent='请在安全页面连接浏览器钱包，或使用手动签名。';
       return;
     }
-    const {connectEvmWallet,signEvmTransaction}=await import('./evm-wallet.js?v=pancake-manual-review');
+    const {connectEvmWallet,signEvmTransaction}=await import('./evm-wallet.js?v=v3-receipt');
     if(evmWallet!==wallet) return;
     const {account,chainKey}=await connectEvmWallet(provider);
     if(evmWallet!==wallet) return;

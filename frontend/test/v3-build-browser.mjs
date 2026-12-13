@@ -1,11 +1,12 @@
 // Replay the recorded V3 local build API with the unmodified page. All network
 // traffic is intercepted. The clock is confined to the recorded quote window.
 import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
 import {readFile,writeFile} from 'node:fs/promises';
 import {createRequire} from 'node:module';
 import {fileURLToPath} from 'node:url';
 import path from 'node:path';
-import {parseQuoteResponse} from '../src/model.js';
+import {encodeTransactionTemplate,parseQuoteResponse} from '../src/model.js';
 import {hash} from './build-fixture.js';
 
 const {chromium}=createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE||'playwright');
@@ -120,6 +121,83 @@ async function walletChecks(page,b){
   return {head:data.head.hash,readOnly:true,rejected:faults};
 }
 
+async function downloadReceipt(page,template,q){
+  const downloaded=page.waitForEvent('download');
+  await page.click('#v3SaveReceipt');
+  const file=await downloaded;
+  const buffer=await readFile(await file.path());
+  await file.delete();
+  const digest=createHash('sha256').update(buffer).digest('hex');
+  assert.equal(await page.textContent('#v3ReceiptDigest'),digest);
+  const receipt=parseQuoteResponse(buffer.toString());
+  assert.deepEqual(receipt.template,template);
+  assert.deepEqual(receipt.quote,q);
+  assert.deepEqual(Object.keys(receipt).sort(),['chain','quote','template']);
+  assert.deepEqual(receipt.chain.pools.map(p=>p.poolId).sort(),
+    [...new Set(template.legs.flatMap(l=>l.hops.map(h=>h.pool_id)))].sort());
+  return {digest,file:{name:'receipt.json',mimeType:'application/json',buffer}};
+}
+
+async function restoreReceipt(page,{file,digest},template){
+  await page.clock.setFixedTime(new Date(template.expiresAtMs+60000));
+  await page.reload();
+  await page.waitForFunction(()=>document.querySelector('#healthBadge').textContent==='已连接');
+  await page.uncheck('#autoRefresh');
+  await page.uncheck('#autoQuote');
+  const a=fixture.state_anchor;
+  const hash='0x'+'c'.repeat(64);
+  await page.evaluate(d=>{
+    const log=window.receiptLog=[];
+    window.ethereum={request:async({method,params=[]})=>{
+      log.push(method);
+      if(method==='eth_chainId')return d.id;
+      if(method==='eth_getBlockByNumber'&&params[1]===false){
+        if(params[0]==='0x0')return d.genesis;
+        if(params[0]===d.anchor.number)return d.anchor;
+      }
+      if(method==='eth_getTransactionReceipt' && params[0]===d.hash){
+        if(window.holdReceipt)return new Promise(resolve=>{window.releaseReceipt=()=>resolve(null);});
+        return null;
+      }
+      log.push('unexpected');
+      throw new Error('Unexpected request');
+    }};
+  },{hash,id:quantity(template.transactionContext.chain_id),genesis:{number:'0x0',hash:a.genesis_hash},
+    anchor:{number:quantity(a.block_number),hash:a.block_hash,parentHash:a.parent_hash,
+      timestamp:quantity(a.timestamp),stateRoot:a.state_root,baseFeePerGas:quantity(a.base_fee_per_gas)}});
+  await page.click('#v3Receipt summary');
+  await page.setInputFiles('#v3ReceiptFile',file);
+  await page.fill('#v3ExpectedHash',digest.replace(/^./,c=>c==='a'?'b':'a'));
+  await page.fill('#v3TransactionHash',hash);
+  const review=async()=>{
+    await page.click('#v3ReceiptCheck');
+    await page.waitForFunction(()=>!document.querySelector('#v3ReceiptCheck').disabled);
+    return page.textContent('#v3ReceiptStatus');
+  };
+  assert.match(await review(),/摘要不符/);
+  assert.deepEqual(await page.evaluate(()=>window.receiptLog),[]);
+  await page.fill('#v3ExpectedHash',digest);
+  const altered=parseQuoteResponse(file.buffer.toString());
+  altered.quote.validity.maxBlock=altered.quote.validity.maxBlock==null?1:null;
+  await page.setInputFiles('#v3ReceiptFile',{...file,buffer:Buffer.from(encodeTransactionTemplate(altered))});
+  assert.match(await review(),/摘要不符/);
+  assert.deepEqual(await page.evaluate(()=>window.receiptLog),[]);
+  await page.setInputFiles('#v3ReceiptFile',file);
+  assert.match(await review(),/暂无回执/);
+  await page.evaluate(()=>{window.holdReceipt=true;});
+  await page.click('#v3ReceiptCheck');
+  await page.waitForFunction(()=>typeof window.releaseReceipt==='function');
+  await page.fill('#v3TransactionHash','');
+  await page.evaluate(()=>window.releaseReceipt());
+  assert.equal(await page.textContent('#v3ReceiptStatus'),'');
+  assert(await page.isEnabled('#v3ReceiptCheck'));
+  assert(await page.isDisabled('#downloadButton'));
+  const calls=await page.evaluate(()=>window.receiptLog);
+  assert(!calls.includes('unexpected'));
+  assert(calls.includes('eth_getTransactionReceipt'));
+  return {restoredAfterExpiry:true,mismatchRejected:true,maxBlockTamperRejected:true,pending:true,cancelled:true};
+}
+
 const results=[];
 const browser=await chromium.launch({channel:process.env.XONE_CHROME_CHANNEL||'chrome'});
 try{
@@ -185,6 +263,7 @@ try{
     assert.match(status,/V3 本地模拟通过/);
     assert.match(status,/未签名、未广播/);
     const wallet=await walletChecks(page,template);
+    const receiptFile=await downloadReceipt(page,template,q);
     const downloaded=page.waitForEvent('download');
     await page.click('#downloadButton');
     const file=await downloaded;
@@ -221,9 +300,10 @@ try{
     assert(await page.isVisible('#evmFeeOptions'));
     assert(await page.isDisabled('#downloadButton'));
     assert(await page.isEnabled('#prepareButton'));
+    const receipt=await restoreReceipt(page,receiptFile,template);
     assert.equal(requests.length,5);
     assert.deepEqual(unexpected,[]);
-    results.push({prefix,buildHash,downloadMatched:true,invalidated:true,revocationAborted:true,wallet});
+    results.push({prefix,buildHash,downloadMatched:true,invalidated:true,revocationAborted:true,wallet,receipt});
     await page.close();
   }
   const report={passed:true,intercepted:true,results};

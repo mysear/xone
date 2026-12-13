@@ -1,6 +1,6 @@
-import {evmRegistrationPreview,evmRegistrationRequestSigned,evmPreparationMatches,v3BuildMatches,
-  evmPreparationPools,evmPreparedEvidenceMatches,preparedReviewMatches,preparedSignatureRequest} from './model.js?v=v3-local-template';
-import {keccak256} from './keccak.js';
+import {evmRegistrationPreview,evmRegistrationRequestSigned,evmPreparationMatches,v3BuildMatches,v3ReceiptWire,
+  evmPreparationPools,evmPreparedEvidenceMatches,preparedReviewMatches,preparedSignatureRequest} from './model.js?v=v3-receipt';
+import {keccak256,v3WireHash} from './keccak.js?v=v3-receipt';
 
 async function request(provider,method,params=[]){
   try{
@@ -257,6 +257,164 @@ export async function verifyV3WalletTemplate(provider,template,quote,chain,curre
       })
     ]);
     checkCurrent();
+    return result;
+  }finally{
+    closed=true;
+    clearTimeout(timer);
+  }
+}
+
+function v3ReceiptFee(template,tx,receipt,block){
+  const {transaction:t,transactionContext:c}=template;
+  const typed=c.max_priority_fee_per_gas!==undefined;
+  const type=typed?'0x2':'0x0',chain=BigInt(c.chain_id),price=BigInt(c.gas_price);
+  const base=rpcInteger(block.baseFeePerGas,256),used=rpcInteger(receipt.gasUsed);
+  const v=rpcInteger(tx.v,256);
+  verify(tx.type===type && receipt.type===type && tx.input===t.data && (tx.data==null || tx.data===t.data) &&
+    rpcInteger(tx.value,256)===0n && rpcInteger(tx.nonce)===BigInt(c.nonce) &&
+    rpcInteger(tx.gas)===BigInt(c.gas_limit) && price>=base && used>=21000n && used<=BigInt(c.gas_limit) &&
+    used===rpcInteger(receipt.cumulativeGasUsed) && used===rpcInteger(block.gasUsed) &&
+    used<=rpcInteger(block.gasLimit) && !tx.blobVersionedHashes && tx.maxFeePerBlobGas==null && !tx.authorizationList);
+  let effective=price;
+  if(typed){
+    const tip=BigInt(c.max_priority_fee_per_gas);
+    verify(rpcInteger(tx.chainId)===chain && rpcInteger(tx.maxPriorityFeePerGas,256)===tip &&
+      rpcInteger(tx.maxFeePerGas,256)===price && Array.isArray(tx.accessList) && !tx.accessList.length &&
+      v<=1n && (tx.yParity==null || rpcInteger(tx.yParity)===v));
+    if(base+tip<price) effective=base+tip;
+  }else{
+    verify((tx.chainId==null || rpcInteger(tx.chainId)===chain) && tx.maxPriorityFeePerGas==null &&
+      tx.maxFeePerGas==null && tx.accessList==null && (v===chain*2n+35n || v===chain*2n+36n));
+  }
+  verify(rpcInteger(tx.gasPrice,256)===effective && rpcInteger(receipt.effectiveGasPrice,256)===effective);
+  const order=0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
+  verify([tx.r,tx.s].every(x=>typeof x==='string' && /^0x[0-9a-f]{1,64}$/.test(x) && BigInt(x)>0n) &&
+    BigInt(tx.r)<order && BigInt(tx.s)<=order/2n && v3WireHash(v3ReceiptWire(template,v,tx.r,tx.s))===tx.hash);
+  return effective*used;
+}
+
+const swapSignature='Swap(address,address,int256,int256,uint160,uint128,int24)';
+const swapTopic=keccak256('0x'+Array.from(swapSignature,c=>c.charCodeAt(0).toString(16)).join(''));
+const paddedAddress=address=>address.slice(2).padStart(64,'0');
+
+// The pool emits after its callback, so even exact-output logs are in
+// forward hop order. Intermediate outputs go to the next pool or the router.
+export function v3SwapAmounts(template,recipient,logs){
+  const router=template.transaction.to,exactOut=template.quoteKind==='EXACT_OUT';
+  const swaps=logs.filter(log=>log.topics[0]===swapTopic);
+  let at=0,spent=0n,received=0n;
+  for(const leg of template.legs){
+    let input,output;
+    for(const [i,hop] of leg.hops.entries()){
+      const log=swaps[at++],next=leg.hops[i+1];
+      const to=next?(exactOut?next.pool_id:router):recipient;
+      verify(log?.address===hop.pool_id && log.topics.length===3 && log.topics[1]==='0x'+paddedAddress(router) &&
+        log.topics[2]==='0x'+paddedAddress(to) && /^0x[0-9a-f]{320}$/.test(log.data));
+      const words=log.data.slice(2).match(/.{64}/g).map(x=>BigInt('0x'+x));
+      const paid=BigInt.asIntN(256,words[hop.zero_for_one?0:1]);
+      const got=-BigInt.asIntN(256,words[hop.zero_for_one?1:0]);
+      const tick=BigInt.asIntN(256,words[4]);
+      verify(paid>0n && got>0n && words[2]>=4295128739n &&
+        words[2]<1461446703485210103287273052203988822378723970342n &&
+        words[3]<(1n<<128n) && tick>=-887272n && tick<=887272n);
+      if(i===0) input=paid;
+      else verify(paid===output);
+      output=got;
+    }
+    verify(exactOut?input<=BigInt(leg.input_limit) && output===BigInt(leg.min_output):
+      input===BigInt(leg.input_limit) && output>=BigInt(leg.min_output));
+    spent+=input;
+    received+=output;
+  }
+  verify(at===swaps.length);
+  return {spent,received};
+}
+
+async function v3BlockBalances(provider,template,binding,blockHash){
+  const {executor,transaction:{from,to}}=template;
+  const pinned=pinnedReader(provider,blockHash);
+  const funds=(token,owner)=>pinned('eth_call',{from,to:token,data:'0x70a08231'+paddedAddress(owner)});
+  const pins=[[to,executor.code_sha256],[executor.factory,executor.factory_code_sha256],
+    ...Object.entries(template.codeDependencies)];
+  const [nonce,balance,sell,buy,caller]=await Promise.all([
+    pinned('eth_getTransactionCount',from),pinned('eth_getBalance',from),
+    funds(binding.sellToken,from),funds(binding.buyToken,binding.recipient),pinned('eth_getCode',from),
+    ...pins.map(async([address,digest])=>verify(await runtimeDigest(await pinned('eth_getCode',address))===digest))
+  ]);
+  verify(caller==='0x');
+  return {nonce:rpcInteger(nonce),balance:rpcInteger(balance,256),sell:tokenQuantity(sell),buy:tokenQuantity(buy)};
+}
+
+async function inspectV3Receipt(provider,template,quote,chain,hash,check){
+  const {transaction:t,transactionContext:c,costs}=template;
+  verify(typeof hash==='string' && /^0x[0-9a-f]{64}$/.test(hash) && BigInt(hash)!==0n &&
+    await v3BuildMatches(template,quote,t.from,chain));
+  check();
+  const snapshot=quote.snapshotRef.block,proof=costs.arbitrumFeeEstimate?.anchor;
+  const height=BigInt(snapshot.number_or_slot);
+  const block=n=>request(provider,'eth_getBlockByNumber',[quantity(n),false]);
+  const anchors=()=>Promise.all([request(provider,'eth_chainId'),block(0),block(height)]);
+  const [id,origin,anchor]=await anchors();
+  const validHash=x=>typeof x==='string' && /^0x[0-9a-f]{64}$/.test(x) && BigInt(x)!==0n;
+  verify(height>0n && rpcInteger(id)===BigInt(c.chain_id) && snapshot.chain_key===quote.chainKey &&
+    rpcInteger(origin.number)===0n && validHash(origin.hash) && rpcInteger(anchor.number)===height &&
+    validHash(anchor.hash) && anchor.hash===snapshot.hash && anchor.hash!==origin.hash &&
+    anchor.parentHash===snapshot.parent_hash && rpcInteger(anchor.timestamp)*1000n===BigInt(snapshot.timestamp_ms) &&
+    (!proof || (origin.hash===proof.genesis_hash && anchor.stateRoot===proof.state_root &&
+      rpcInteger(anchor.baseFeePerGas,256)===BigInt(proof.base_fee_per_gas))));
+  check();
+  const receipt=await request(provider,'eth_getTransactionReceipt',[hash]);
+  if(receipt===null) return {status:'PENDING',hash};
+  const number=rpcInteger(receipt.blockNumber);
+  verify(number>height && validHash(receipt.blockHash) && receipt.transactionHash===hash &&
+    receipt.contractAddress===null && ['0x0','0x1'].includes(receipt.status));
+  check();
+  const [tx,mined,parent]=await Promise.all([request(provider,'eth_getTransactionByHash',[hash]),block(number),block(number-1n)]);
+  // Whole-block balance deltas cannot isolate a transfer in a busy block.
+  verify(Array.isArray(mined.transactions) && mined.transactions.length===1 && mined.transactions[0]===hash &&
+    mined.hash===receipt.blockHash && mined.hash!==anchor.hash && validHash(parent.hash) &&
+    mined.parentHash===parent.hash && mined.hash!==parent.hash && rpcInteger(mined.number)===number &&
+    rpcInteger(parent.number)===number-1n && (number===height+1n)===(parent.hash===anchor.hash) &&
+    rpcInteger(mined.timestamp)>=rpcInteger(parent.timestamp) && rpcInteger(parent.timestamp)>=rpcInteger(anchor.timestamp));
+  const belongs=row=>row.blockHash===mined.hash && row.blockNumber===mined.number && row.transactionIndex==='0x0';
+  verify(tx.hash===hash && [tx,receipt].every(row=>belongs(row) && row.from===t.from && row.to===t.to));
+  const fee=v3ReceiptFee(template,tx,receipt,mined);
+  const success=receipt.status==='0x1',logs=receipt.logs;
+  verify(Array.isArray(logs) && (success || !logs.length) && logs.every((log,i)=>
+    belongs(log) && log.transactionHash===hash && rpcInteger(log.logIndex)===BigInt(i) &&
+    (log.removed===false || !Object.hasOwn(log,'removed')) && Array.isArray(log.topics) && log.topics.every(valid=>
+      typeof valid==='string' && /^0x[0-9a-f]{64}$/.test(valid))));
+  if(success) verify(rpcInteger(mined.timestamp)<=BigInt(Math.floor(template.expiresAtMs/1000)) &&
+    (quote.validity.maxBlock==null || number<=BigInt(quote.validity.maxBlock)));
+  const binding=quote.executionBinding;
+  const {spent,received}=success?v3SwapAmounts(template,binding.recipient,logs):{spent:0n,received:0n};
+  check();
+  const [before,after]=await Promise.all([parent,mined].map(b=>v3BlockBalances(provider,template,binding,b.hash)));
+  verify(before.nonce===BigInt(c.nonce) && after.nonce===before.nonce+1n && before.balance-after.balance===fee &&
+    before.sell-after.sell===spent && after.buy-before.buy===received);
+  check();
+  const [[network,genesis,reference],previous,canonical]=await Promise.all([anchors(),block(number-1n),block(number)]);
+  verify(network===id && genesis.hash===origin.hash && genesis.number===origin.number &&
+    [[reference,anchor],[previous,parent],[canonical,mined]].every(([a,b])=>
+      ['hash','number','timestamp','parentHash','stateRoot','baseFeePerGas','gasUsed','gasLimit'].every(k=>a[k]===b[k])) &&
+    canonical.transactions.length===1 && canonical.transactions[0]===hash);
+  return {status:success?'SUCCESS':'REVERTED',hash,blockHash:mined.hash,blockNumber:String(number),
+    spent:String(spent),received:String(received),feeWei:String(fee),
+    unusedInput:String(BigInt(template.approvalForMaximumInput.requiredInput)-spent)};
+}
+
+// Historical inspection accepts expired quotes. The execution timestamp,
+// not the time of this read, governs whether a successful swap was timely.
+export async function reviewV3Receipt(provider,template,quote,chain,hash,current){
+  let closed=false,timer;
+  const check=()=>verify(!closed && current()===true);
+  check();
+  try{
+    const result=await Promise.race([
+      inspectV3Receipt(provider,...structuredClone([template,quote,chain]),hash,check),
+      new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error('回执核账超时。')),15000);})
+    ]);
+    check();
     return result;
   }finally{
     closed=true;

@@ -50,6 +50,9 @@
         <div id="v3WalletReview" hidden>
           <p class="details">可选复核会向浏览器钱包的节点发送付款人、收款人和完整交易数据，仅查询和模拟，不连接账户、不签名、不广播。</p>
           <p id="v3WalletStatus" class="details" aria-live="polite"></p>
+          <p class="details">外部提交前请下载核账包，并单独保存下载时显示的文件 SHA-256 摘要。文件含交易地址和报价，请妥善保管。</p>
+          <button type="button" class="secondary" id="v3SaveReceipt">下载 V3 核账包</button>
+          <p id="v3ReceiptDigest" class="details" role="status"></p>
         </div>
         <div id="pancakeProofOption" hidden>
           <label>BSC 模拟状态
@@ -206,6 +209,16 @@
       </div></section>
     </section>
 
+    <details id="v3Receipt" class="card receipt-panel">
+      <summary>Uniswap V3 外部交易核账</summary>
+      <p class="details">报价过期或刷新后仍可核账。请选择原核账包，填写下载时另存的文件摘要和外部钱包提供的交易哈希。文件仅在本地读取，不会替换当前报价。</p>
+      <label>V3 核账包（JSON）<input id="v3ReceiptFile" type="file" accept=".json,application/json" /></label>
+      <label>原核账包摘要（SHA-256）<input id="v3ExpectedHash" autocomplete="off" spellcheck="false" /></label>
+      <label>交易哈希<input id="v3TransactionHash" placeholder="0x…" autocomplete="off" spellcheck="false" /></label>
+      <p class="details">点击后向浏览器钱包节点查询交易哈希和相关地址，不签名、不广播。核账依赖历史状态，仅支持单笔交易的区块，暂不支持多笔交易的区块。结果不保证最终性。</p>
+      <button id="v3ReceiptCheck" type="button">只读核账</button>
+      <p id="v3ReceiptStatus" class="details" role="status"></p>
+    </details>
     <section class="card pools-card">
       <div class="form-header"><h2 id="poolHeading">Router 已发布池</h2><span id="poolCount" class="muted" hidden></span></div>
       <div id="chainSnapshot" class="details" hidden></div>
@@ -226,6 +239,6 @@
       <div id="poolTable" class="pool-table"></div>
     </section>
   </main>
-  <script src="src/app.js?v=v3-wallet-review" type="module"></script>
+  <script src="src/app.js?v=v3-receipt" type="module"></script>
 </body>
 </html>

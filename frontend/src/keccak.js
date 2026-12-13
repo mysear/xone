@@ -33,7 +33,16 @@ function permute(a){
 
 // Ethereum transaction hash. Keccak uses suffix 0x01, SHA3 uses 0x06.
 export function keccak256(hex){
-  if(typeof hex!=='string' || hex.length>2050 || !/^0x(?:[0-9a-fA-F]{2})*$/.test(hex))
+  return hashBytes(hex,1024);
+}
+
+// A SwapRouter multicall can exceed the single-transaction wallet limit.
+export function v3WireHash(hex){
+  return hashBytes(hex,131072);
+}
+
+function hashBytes(hex,maxBytes){
+  if(typeof hex!=='string' || hex.length>2+2*maxBytes || !/^0x(?:[0-9a-fA-F]{2})*$/.test(hex))
     throw new Error('交易字节无效');
   const length=hex.length/2-1,rate=136;
   const bytes=new Uint8Array(length+rate-length%rate);
