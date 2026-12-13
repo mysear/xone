@@ -200,6 +200,8 @@ try {
     Object.keys(sessionStorage).some(key=>key.startsWith('xone-last-transaction:')),token));
   await page.goto(origin+'/?blockedStorage=1&api='+encodeURIComponent(origin));
   await page.waitForFunction(()=>document.querySelector('#healthBadge').textContent==='已连接');
+  await page.locator('#receiptRecovery').filter({hasText:'会话存储不可用'}).waitFor();
+  assert(await page.isDisabled('#receiptRefresh'));
   await page.uncheck('#autoRefresh');
   assert.equal(await page.inputValue('#apiToken'),'');
   await page.fill('#apiToken',token);

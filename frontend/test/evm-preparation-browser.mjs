@@ -392,10 +392,11 @@ try{
  report.simulatedFreshness=['head_zero_estimate','head_zero_trade'];
 
  // Receipt lookups have no AbortSignal and can also report busy workers.
- await page.route(info.api+'/v1/transactions/ui-test',route=>route.request().method()==='GET'
+ const legacySignature='1'.repeat(64);
+ await page.route(info.api+'/v1/transactions/'+legacySignature,route=>route.request().method()==='GET'
   ? route.fulfill({status:429,headers:{...headers,'retry-after':'60'},json:{error:'SUBMISSION_BUSY'}})
   : route.continue());
- await page.evaluate(api=>sessionStorage.setItem('xone-last-transaction:'+api,'ui-test'),info.api);
+ await page.evaluate(([api,signature])=>sessionStorage.setItem('xone-last-transaction:'+api,signature),[info.api,legacySignature]);
  await page.reload();
  await page.waitForFunction(()=>document.querySelector('#transactionReceipt').textContent.includes('SUBMISSION_BUSY'));
  assert(await page.isVisible('#retryNotice'));

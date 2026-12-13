@@ -2785,6 +2785,12 @@ Solana 双池 CPMM 多跳与拆单覆盖 ExactIn 和 ExactOut。提交前核对�
 
 只带 Router 和公共库的隔离副本与原解析器分别验证，本轮 [Router 主批次](integration/artifacts/local/execution-round121.mIZ6xh/rustB121.log)、解析器配置及三个单独执行的签名回放共通过 182 项 Rust 测试。Pancake 前端接受 8 项、拒绝 356 项。LFJ 单池及 LFJ/V3 多跳分别验证 6 笔、4 笔兑换，拒绝 82 次异常调用。Orca Token-2022 在受控 Bank 覆盖 24 组正常及失败场景。协议生成一致性、三服务边界与全仓契约检查通过，覆盖 342 份合约向量、54 份测试资源和 182 份公共来源文件。未执行公网广播，现场验收与生产准入仍待完成。
 
+### 真实兑换第一百二十二轮（2026-12-14）
+
+Solana 钱包在确认提交前按 Router 保存最近一笔交易的签名和核对摘要。[会话恢复](frontend/README.md#solana-钱包签名与提交)覆盖重载、切换 Router、历史翻页和发送响应不确定。以签名时的计划核对 SBF 复算、中间账户、付款上限、最低到账和 ExactIn 实付。首次记录终态前校验交易摘要、确认状态、slot 和失败费用，随后允许补充见证，拒绝改写收付。旧记录只恢复签名，存储不可用时提示本页保留。摘要不能还原原始模拟，也不能证明同源存储未被改写。
+
+审查和独立验收发现的单源首次回执冲突已修复。前端 227 项无跳过，5 份受控样本的 135 个独立向量通过。[通用浏览器](integration/artifacts/local/execution-round122.WUdDJf/h122general/result.json)、[原生收支](integration/artifacts/local/execution-round122.WUdDJf/h122native/result.json)和[失败费用](integration/artifacts/local/execution-round122.WUdDJf/h122failed/result.json)共 184 项通过，另验钱包、历史恢复和 EVM 准备页面。浏览器回放分别限时关闭 Chromium、HTTP 和 Router，清理失败计入报告。三组真实回放均正常退出，另通过 11 项清理专项验证。第 118 轮后台扩展回归 8 组共 42 项通过，该结果属于当时的构建。未向公网提交，现场验收仍待补齐。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

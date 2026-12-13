@@ -1,0 +1,139 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {hash} from './build-fixture.js';
+import {decodeSolanaIntent,encodeSolanaIntent,pinSolanaTerminal,solanaIntentMatches} from '../src/model.js';
+
+const router='http://localhost:9876', key=n=>'1'.repeat(31)+n;
+const identity={signature:'1'.repeat(64),chainKey:'solana:localnet',quoteId:'quote-local',
+  caller:key(2),recipient:key(3),sellToken:key(4),buyToken:key(5),
+  evidenceHash:hash('evidence'),transactionSha256:hash('wire'),preparationHash:hash('preparation')};
+const replayBinding=hash('replay');
+const intent={...identity,replayBinding};
+const plan=[{address:key(6),mint:key(7),created:false},{address:key(8),mint:key(9),created:true}];
+const pending={...identity,state:'SUBMITTED',signed:true,sendAttempted:true,productionReady:false,
+  createdAtMs:100,updatedAtMs:100,feePreflight:{minimumSendContextSlot:7,signedSimulation:{bindingHash:replayBinding}}};
+const rows=plan.map(({address,mint,created})=>({address,mint,rentDepositNative:created?'3':'0',
+  creditedTokenAmount:'5'}));
+const settlement={verified:true,transactionSha256:identity.transactionSha256,actualInput:'2',actualOutput:'4',
+  minBuyAmount:'4',maxSellAmount:'5',feeLamports:'5000',actualPersistentRentLamports:'3',intermediateAccounts:rows};
+const final={...pending,state:'FINALIZED',settlement,slot:8,confirmationStatus:'finalized'};
+const witness={primaryFingerprint:hash('primary'),witnessFingerprint:hash('secondary'),
+  slot:8,observationHash:hash('observation')};
+const limits={quote:{kind:'EXACT_OUT'},preparation:{quoteKind:'EXACT_OUT',requiredInput:'5',
+  quotedInput:'2',minBuyAmount:'4',quotedOutput:'10971'}};
+const restore=async(input=limits)=>decodeSolanaIntent(router,await encodeSolanaIntent(router,intent,plan,input));
+
+test('session contains only public signature and commitments, legacy is a valid signature only',async()=>{
+  const raw=await encodeSolanaIntent(router,{...intent,signedTransaction:'never-save',token:'secret'},plan,limits);
+  const body=JSON.parse(raw);
+  assert.deepEqual(Object.keys(body).sort(),['accountHash','checksum','creationMask','exactIn','intentHash',
+    'limitsHash','signature','terminalHash','version','witnessHash']);
+  for (const value of [router,'never-save','secret',intent.quoteId,identity.caller,identity.recipient,
+    plan[0].address,plan[1].mint,replayBinding]) assert(!raw.includes(value));
+  assert.equal((await decodeSolanaIntent(router,raw)).intent.signature,identity.signature);
+  await assert.rejects(decodeSolanaIntent(router+'2',raw));
+  for (const patch of [{signature:'1'.repeat(63)+'2'},{version:2},{creationMask:'10'},
+    {accountHash:hash('other')},{intentHash:hash('other')},{checksum:hash('other')},
+    {terminalHash:hash('other')},{token:'secret'}])
+    await assert.rejects(decodeSolanaIntent(router,JSON.stringify({...body,...patch})));
+  for (const malformed of [raw.slice(0,-1),'null','','ui-test','1'.repeat(65),'x'.repeat(1025)])
+    await assert.rejects(decodeSolanaIntent(router,malformed));
+  const old=await decodeSolanaIntent(router,identity.signature);
+  assert(await solanaIntentMatches(old,final));
+  assert.equal(await pinSolanaTerminal(router,old,final),null);
+  await assert.rejects(encodeSolanaIntent(router,{...intent,replayBinding:null},plan,limits));
+  await assert.rejects(encodeSolanaIntent(router,intent,[...plan].reverse(),limits));
+});
+
+test('restored intent checks the original replay and intermediate identity and rent after pending',async()=>{
+  const local=await restore();
+  assert(await solanaIntentMatches(local,pending));
+  assert.equal(await pinSolanaTerminal(router,local,pending),null);
+  assert(await solanaIntentMatches(local,final));
+  for (const k of Object.keys(identity).filter(k=>k!=='signature'))
+    assert(!await solanaIntentMatches(local,{...pending,[k]:hash('other')}));
+  assert(!await solanaIntentMatches(local,{...pending,feePreflight:null}));
+  assert(!await solanaIntentMatches(local,{...pending,feePreflight:{signedSimulation:{bindingHash:hash('other')}}}));
+  for (const intermediateAccounts of [[rows[0]],[{...rows[0],mint:key(8)},rows[1]],
+    [{...rows[0],address:key(5)},rows[1]],
+    [{...rows[0],rentDepositNative:'3'},{...rows[1],rentDepositNative:'0'}]])
+    assert(!await solanaIntentMatches(local,{...final,settlement:{...settlement,intermediateAccounts}}));
+  const direct=await decodeSolanaIntent(router,await encodeSolanaIntent(router,intent,[],limits));
+  assert(!await solanaIntentMatches(direct,final));
+  const other={...final,signature:'1'.repeat(63)+'2'};
+  assert(await solanaIntentMatches(local,other));
+  assert.equal(await pinSolanaTerminal(router,local,other),null);
+});
+
+test('a single-source observation must agree with its transaction and limits before first pin',async()=>{
+  const local=await restore();
+  const confirmed={...final,state:'CONFIRMED',confirmationStatus:'confirmed'};
+  assert(await solanaIntentMatches(local,confirmed));
+  assert.equal(await pinSolanaTerminal(router,local,confirmed),null);
+  for (const bad of [{...confirmed,confirmationStatus:'finalized'},{...final,slot:6},
+    {...final,confirmationStatus:'confirmed'},{...final,slot:null},{...final,error:{code:'FAIL'}},
+    {...final,feePreflight:{...pending.feePreflight,minimumSendContextSlot:null}},
+    ...[{transactionSha256:hash('wrong')},{transactionSha256:null},{actualInput:'0'},
+      {actualInput:'6'},{actualOutput:'3'},{maxSellAmount:null},{minBuyAmount:'-1'}]
+      .map(patch=>({...final,settlement:{...settlement,...patch}}))]) {
+    assert(!await solanaIntentMatches(local,bad));
+    if (bad.state==='FINALIZED') await assert.rejects(pinSolanaTerminal(router,local,bad));
+  }
+});
+
+test('the first settlement must use locally committed limits and the ExactIn payment',async()=>{
+  const exactIn=await restore({quote:{kind:'EXACT_IN',minBuyAmount:'4'},
+    preparation:{quoteKind:'EXACT_IN',requiredInput:'5',quotedInput:'2'}});
+  const exactOut=await restore();
+  const update=patch=>({...final,settlement:{...settlement,...patch}});
+  assert(await solanaIntentMatches(exactIn,final));
+  assert(!await solanaIntentMatches(exactIn,update({actualInput:'1'})));
+  assert(await solanaIntentMatches(exactOut,update({actualInput:'1',actualOutput:'10971'})));
+  for (const local of [exactIn,exactOut]) {
+    assert(!await solanaIntentMatches(local,update({maxSellAmount:'6',actualInput:'6'})));
+    assert(!await solanaIntentMatches(local,update({minBuyAmount:'1',actualOutput:'1'})));
+  }
+  const fallback=await restore({quote:limits.quote,preparation:{...limits.preparation,minBuyAmount:undefined,quotedOutput:'4'}});
+  assert(await solanaIntentMatches(fallback,final));
+});
+
+test('restored terminal settlement cannot change, regress or lose a witness',async()=>{
+  const local=await restore();
+  const settled=await decodeSolanaIntent(router,(await pinSolanaTerminal(router,local,final)).raw);
+  await assert.rejects(pinSolanaTerminal(router+'2',local,final));
+  assert(!await solanaIntentMatches(settled,pending));
+  for (const patch of [{actualOutput:'3'},{actualInput:'3'},{feeLamports:'4000'},
+    {intermediateAccounts:[{...rows[0],creditedTokenAmount:'4'},rows[1]]}])
+    assert(!await solanaIntentMatches(settled,{...final,settlement:{...settlement,...patch}}));
+  const observed={...final,witness,updatedAtMs:102};
+  assert(await solanaIntentMatches(settled,observed));
+  const pinned=await decodeSolanaIntent(router,(await pinSolanaTerminal(router,settled,observed)).raw);
+  assert(await solanaIntentMatches(pinned,observed));
+  assert.equal(await pinSolanaTerminal(router,pinned,observed),null);
+  assert(!await solanaIntentMatches(pinned,final));
+  assert(!await solanaIntentMatches(pinned,{...observed,witness:{...witness,observationHash:hash('other')}}));
+});
+
+test('a failed swap needs fee evidence and cannot become a successful swap after reload',async()=>{
+  const local=await restore();
+  const detail={InstructionError:[0,{Custom:17}]};
+  const {chainKey,preparationHash,signature,transactionSha256}=identity;
+  const failureFee={chainKey,preparationHash,signature,transactionSha256,slot:8,
+    modelVersion:'xone-solana-failed-fee/1',scope:'FAILED_PREPARED_RECENT_BLOCKHASH_INSTRUCTION',
+    sourceAuthority:'RPC_TRANSACTION_RECEIPT',transactionResultHash:hash('tx'),metaProjectionHash:hash('meta'),
+    nativeUnit:'LAMPORTS',onchainError:detail,observedNativeRollbackMatched:true,observedTokenRollbackMatched:true,
+    retainedRentDepositNative:'0',settlementApplied:false,netBuyAmountEstimate:null,netSellAmountEstimate:null,
+    quoteRankingApplied:false,historicalBankVerified:false,independentProductionVerification:false,
+    networkFeeNative:'5000',payerNativeBefore:'7000',payerNativeAfter:'2000',payerLamportDelta:'-5000'};
+  const failed={...pending,state:'FAILED',confirmationStatus:'finalized',slot:8,settlement:null,
+    error:{code:'ONCHAIN_TRANSACTION_FAILED',detail},failureFee};
+  const invalid={InstructionError:[0,{Custom:-1}]};
+  for (const patch of [{failureFee:null},{failureFee:{...failureFee,payerNativeAfter:'1999'}},
+    {failureFee:{...failureFee,transactionSha256:hash('wrong')}},{confirmationStatus:'confirmed'},
+    {error:{...failed.error,detail:invalid},failureFee:{...failureFee,onchainError:invalid}}])
+    await assert.rejects(pinSolanaTerminal(router,local,{...failed,...patch}));
+  const failure=await decodeSolanaIntent(router,(await pinSolanaTerminal(router,local,failed)).raw);
+  assert(await solanaIntentMatches(failure,failed));
+  assert(!await solanaIntentMatches(failure,{...failed,error:'other'}));
+  assert(!await solanaIntentMatches(failure,final));
+});

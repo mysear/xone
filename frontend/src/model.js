@@ -1555,6 +1555,134 @@ export function receiptUpdateMatches(prior,next,plan) {
       .every(key=>sameJson(prior[key]??null,next[key]??null));
 }
 
+// A session record is a local comparison point, not proof against a writer
+// with access to this origin. Never persist the signed wire or account data.
+function submissionHash(intent,replayBinding) {
+  const {signature,chainKey,quoteId,caller,recipient,sellToken,buyToken,
+    transactionSha256,preparationHash,evidenceHash}=intent;
+  if (!solanaBytes(signature,64) || typeof chainKey!=='string' || !chainKey.startsWith('solana:') ||
+      ![quoteId,caller,recipient,sellToken,buyToken].every(v=>typeof v==='string' && v.length>0) ||
+      ![transactionSha256,preparationHash,evidenceHash,replayBinding].every(digestHex))
+    return null;
+  return executionDigest({signature,chainKey,quoteId,caller,recipient,sellToken,buyToken,
+    transactionSha256,preparationHash,evidenceHash,replayBinding});
+}
+
+const accountHash=rows=>executionDigest(rows.map(({address,mint})=>[address,mint]));
+const sessionChecksum=(router,body)=>executionDigest(['xone-solana-session',router,body]);
+
+async function sealIntent(router,body) {
+  const commitment={...body,checksum:await sessionChecksum(router,body)};
+  return {raw:JSON.stringify(commitment),commitment};
+}
+
+const limitsHash=(maxSell,minBuy,exactPayment)=>executionDigest([maxSell,minBuy,exactPayment]);
+
+export async function encodeSolanaIntent(router,intent,intermediates,{preparation:p,quote:q}) {
+  const intentHash=await submissionHash(intent,intent.replayBinding);
+  if (!intentHash) throw Error('交易意图不完整');
+  const exactIn=p.quoteKind==='EXACT_IN';
+  // A native ExactOut may deliver more than the requested amount. Keep
+  // the explicit minimum, not the simulated surplus or the payment cap.
+  const minimum=p.minBuyAmount??(exactIn?q.minBuyAmount:p.quotedOutput);
+  if (p.quoteKind!==q.kind || (!exactIn && p.quoteKind!=='EXACT_OUT') ||
+      !unsigned64(minimum) || !unsigned64(p.requiredInput) || p.requiredInput==='0' ||
+      (exactIn && (!unsigned64(p.quotedInput) || p.quotedInput==='0' || BigInt(p.quotedInput)>BigInt(p.requiredInput))))
+    throw Error('交易限额不完整');
+  if (!Array.isArray(intermediates) || intermediates.length>7 ||
+      intermediates.some((row,i)=>!solanaBytes(row?.address,32) || !solanaBytes(row.mint,32) ||
+        typeof row.created!=='boolean' || (i && intermediates[i-1].address>=row.address)))
+    throw Error('中间账户计划无效');
+  const {raw}=await sealIntent(router,{
+    version:1,signature:intent.signature,intentHash,exactIn,
+    limitsHash:await limitsHash(p.requiredInput,minimum,exactIn?p.quotedInput:null),
+    accountHash:await accountHash(intermediates),creationMask:intermediates.map(row=>row.created?'1':'0').join(''),
+    terminalHash:null,witnessHash:null
+  });
+  return raw;
+}
+
+export async function decodeSolanaIntent(router,raw) {
+  if (solanaBytes(raw,64)) return {intent:{signature:raw},raw};
+  const error=Error('本地交易记录已损坏或与 Router 不一致');
+  if (typeof raw!=='string' || raw.length>1024) throw error;
+  let record;
+  try {record=JSON.parse(raw);} catch {throw error;}
+  if (!record || record.version!==1 || Object.keys(record).length!==10 ||
+      typeof record.exactIn!=='boolean' || !digestHex(record.limitsHash) ||
+      !solanaBytes(record.signature,64) || !digestHex(record.intentHash) || !digestHex(record.accountHash) ||
+      typeof record.creationMask!=='string' || !/^[01]{0,7}$/.test(record.creationMask) ||
+      !(record.terminalHash===null || digestHex(record.terminalHash)) ||
+      !(record.witnessHash===null || (record.terminalHash && digestHex(record.witnessHash))) ||
+      JSON.stringify(record)!==raw) throw error;
+  const {checksum,...body}=record;
+  if (checksum!==await sessionChecksum(router,body)) throw error;
+  return {intent:{signature:record.signature},raw,commitment:record};
+}
+
+function terminalHash(r) {
+  const fields=['createdAtMs','feePreflight','state','slot','confirmationStatus','settlement','error','failureFee'];
+  return executionDigest(fields.map(key=>r[key]??null));
+}
+
+// A first observation is not trustworthy just because no terminal digest
+// has been pinned yet. Apply the receipt rules even on a single RPC.
+function observedSolanaOutcome(r) {
+  if (!['CONFIRMED','FINALIZED','FAILED'].includes(r.state) && r.failureFee==null) return true;
+  const minimum=r.feePreflight?.minimumSendContextSlot;
+  if (!Number.isSafeInteger(minimum) || minimum<0 || !Number.isSafeInteger(r.slot) || r.slot<minimum)
+    return false;
+  if (r.state==='FAILED' || r.failureFee!=null) {
+    if (!r.failureFee || !failedFeeMatches(r)) return false;
+    const error=r.failureFee.onchainError;
+    const reason=error.InstructionError[1];
+    return Object.keys(error).length===1 && ((typeof reason==='string' && reason.length>0) ||
+      (Number.isInteger(reason?.Custom) && reason.Custom>=0 && reason.Custom<=0xffffffff &&
+       Object.keys(reason).length===1));
+  }
+  const s=r.settlement;
+  return r.confirmationStatus===(r.state==='FINALIZED'?'finalized':'confirmed') &&
+    r.error==null && s.transactionSha256===r.transactionSha256 &&
+    [s.maxSellAmount,s.minBuyAmount,s.actualPersistentRentLamports].every(unsigned64) &&
+    s.actualInput!=='0' && BigInt(s.actualInput)<=BigInt(s.maxSellAmount) &&
+    BigInt(s.actualOutput)>=BigInt(s.minBuyAmount);
+}
+
+// Called alongside solanaReplayMatches. A self-consistent replay returned by
+// the server still has to match the digest computed at signing time.
+export async function solanaIntentMatches(local,next) {
+  if (!local || next?.signature!==local.intent.signature) return true;
+  if (!receiptUpdateMatches(local.intent,next,local.intermediates)) return false;
+  const c=local.commitment;
+  if (!c) return true; // Signature-only legacy session.
+  const replay=next.feePreflight?.signedSimulation?.bindingHash;
+  if (c.signature!==next.signature || !digestHex(replay) || !observedSolanaOutcome(next) ||
+      c.intentHash!==await submissionHash(next,replay)) return false;
+  if (next.settlement) {
+    const {maxSellAmount,minBuyAmount,actualInput}=next.settlement;
+    if (c.limitsHash!==await limitsHash(maxSellAmount,minBuyAmount,c.exactIn?actualInput:null)) return false;
+    const rows=next.settlement.intermediateAccounts??[];
+    if (rows.length!==c.creationMask.length || rows.some((row,i)=>
+        c.creationMask[i]==='0' && row.rentDepositNative!=='0') ||
+        c.accountHash!==await accountHash(rows)) return false;
+  }
+  if (c.terminalHash && c.terminalHash!==await terminalHash(next)) return false;
+  return !c.witnessHash || Boolean(next.witness && c.witnessHash===await executionDigest(next.witness));
+}
+
+// Only pin a terminal observation after all receipt checks have succeeded.
+// A later observation may add the first witness without changing settlement.
+export async function pinSolanaTerminal(router,local,next) {
+  const c=local?.commitment;
+  if (!c || c.signature!==next.signature || !['FINALIZED','FAILED'].includes(next.state)) return null;
+  const {checksum,...body}=c;
+  if (checksum!==await sessionChecksum(router,body) || !await solanaIntentMatches(local,next))
+    throw Error('终态回执与本地交易不一致');
+  if (c.terminalHash && (c.witnessHash || !next.witness)) return null;
+  return sealIntent(router,{...body,terminalHash:await terminalHash(next),
+    witnessHash:next.witness?await executionDigest(next.witness):null});
+}
+
 export function trackedPageMatches(page,{chainKey,limit,after='',refresh,activeOnly}) {
   if (page?.chainKey!==chainKey || page.productionReady!==false ||
       !Array.isArray(page.items) || page.items.length>limit) return false;

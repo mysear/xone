@@ -1,6 +1,7 @@
 /** Real local Router HTTP + Chromium integration. No quote responses are mocked. */
 import {createRequire} from 'node:module';
 import {createServer} from 'node:http';
+import {finishBrowserRun,watchHarness} from './browser-cleanup.mjs';
 import {spawn} from 'node:child_process';
 import {readFile,writeFile,mkdir,stat} from 'node:fs/promises';
 import {createWriteStream} from 'node:fs';
@@ -22,13 +23,13 @@ const infoFile=path.join(output,'harness-info.json');
 await import('node:fs/promises').then(fs=>fs.rm(infoFile,{force:true}));
 const log=createWriteStream(path.join(output,'harness.log'));
 const child=spawn(process.env.XONE_HARNESS_BIN || path.join(root,'dex-router/target/debug/examples/frontend_harness'),[infoFile,origin],{cwd:root,env:{...process.env,XONE_SOLANA_PYTHON_PATH:process.env.XONE_SOLANA_PYTHON_PATH||path.join(root,'integration/artifacts/local/r01-solana-rebuild/python')},stdio:['ignore','pipe','pipe']});
-child.stdout.pipe(log);child.stderr.pipe(log);
+const harness=watchHarness(child,log);
 let browser,page;const checks=[];const captures=[];const report={passed:false,authority:'controlled original account banks, production Router handler/math, real Chromium UI and read-only execution RPC fixture',checks,publicTransactionsSubmitted:false};
 try {
   let info;
   const harnessStarted=Date.now(),startupMs=Number(process.env.XONE_HARNESS_STARTUP_MS||180000);
   assert(Number.isSafeInteger(startupMs)&&startupMs>=1000&&startupMs<=300000);
-  for(let i=0;i<Math.ceil(startupMs/100);i++){try{info=JSON.parse(await readFile(infoFile,'utf8'));break;}catch{}if(child.exitCode!==null)throw new Error(`harness exit ${child.exitCode}`);await new Promise(r=>setTimeout(r,100));}
+  for(let i=0;i<Math.ceil(startupMs/100);i++){try{info=JSON.parse(await readFile(infoFile,'utf8'));break;}catch{}harness.check();await new Promise(r=>setTimeout(r,100));}
   assert(info,'harness startup timeout');report.harnessStartupMs=Date.now()-harnessStarted;
   report.metadata=await (await fetch(`${info.api}/v1/quote-options`,{headers:{Authorization:`Bearer ${info.token}`}})).json();
   browser=await chromium.launch({headless:true,channel:process.env.XONE_CHROME_CHANNEL || 'chrome'});
@@ -347,4 +348,7 @@ try {
   const denied=await fetch(`${info.api}/v1/quote-options`,{headers:{Origin:'https://not-allowed.invalid',Authorization:`Bearer ${info.token}`}});assert.equal(denied.headers.get('access-control-allow-origin'),null);checks.push('configured_cors_origin_allowed_unknown_origin_denied');
   report.passed=true;report.browser=browser.version();report.quoteCount=captures.length;await writeFile(path.join(output,'quotes.json'),JSON.stringify(captures,null,2));
 } catch(e){report.error=e.stack;if(page){report.uiFailure=await page.evaluate(()=>({walletStatus:document.querySelector('#walletStatus')?.textContent,preparation:document.querySelector('#preparation')?.textContent,receipt:document.querySelector('#transactionReceipt')?.textContent,error:document.querySelector('#error')?.textContent,signCalls:window.__xoneSignCalls,mode:window.__xoneWalletMode})).catch(()=>null);await page.screenshot({path:path.join(output,'failure.png'),fullPage:true}).catch(()=>{});}throw e;}
-finally {await writeFile(path.join(output,'result.json'),JSON.stringify(report,null,2));if(browser)await browser.close();child.kill('SIGTERM');await new Promise(r=>child.exitCode!==null?r():child.once('exit',r));log.end();await new Promise(r=>server.close(r));console.log(JSON.stringify(report));}
+finally{
+  await finishBrowserRun({report,output,browser,server,harness});
+  console.log(JSON.stringify(report));
+}
