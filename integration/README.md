@@ -411,9 +411,11 @@ Base 代币证明用例在同一状态根下构建 WETH、USDC 代理及其实�
   (cd dex-router && cargo test --locked -p xone-quote-api --test mixed_pair_v3_exact_out -- \
     archived_base_slipstream_single_grid --ignored --test-threads=1)
   python3.11 "$tools/base_slipstream.py" "$XONE_BASE_SLIPSTREAM_GRID_OUTPUT" \
-    "$XONE_GRID_REPORTS" "$out/slipstream-exec.json"
+    "$XONE_GRID_REPORTS" "$out/slipstream-exec.json" --revm-input "$out/slipstream-revm.json"
+  export XONE_BASE_SLIPSTREAM_SIGNED_IMAGE="$out/slipstream-revm.json"
+  python3.11 -B "$tools/tests/test_base_slipstream.py"
   (cd dex-router && cargo test --locked -p xone-quote-api --test mixed_pair_v3_exact_out -- \
-    synthetic_base_signed_slipstream --ignored --exact --test-threads=1)
+    synthetic_base_signed_slipstream --ignored --exact --nocapture --test-threads=1)
 )
 ```
 
@@ -421,7 +423,11 @@ Base 代币证明用例在同一状态根下构建 WETH、USDC 代理及其实�
 
 报告的 `simulated_reverts` 记录授权不足和限额失败的错误选择器、代币写入次数及 REVERT 路径。`eth_call` 会丢弃所有写入，因此只用于验证模拟执行。执行器地址仅在隔离的本地环境中使用。该测试不连接用户钱包，不部署公链合约，也不广播交易。
 
-单池专项分别检查普通构建、固定块资金与授权、仿真和费用估算。HTTP 节点使用本地受控响应。归档报价保留原调用者。核签专项使用临时测试钱包和对应的费率上下文，单独检查签名、登记、重启后查询和模拟回执。签名专项的区块、回执与账户证明由本地测试构造，不能用来证明原历史区块中存在这笔交易。
+单池专项分别检查普通构建、固定块资金与授权、仿真和费用估算。HTTP 节点使用本地受控响应。归档报价保留原调用者。核签专项使用临时测试钱包和对应的费率上下文，检查签名、登记、重启后查询和模拟回执。
+
+设置 `XONE_BASE_SLIPSTREAM_SIGNED_IMAGE` 后，[本地签名执行](tools/acceptance/base_signed.cjs) 加载单池归档以及原 WETH、USDC 代理和实现运行码。测试设置资金、授权和临时账户的费率上下文。在两个独立的本地分支中分别执行同一份签名，成交分支按最高输入授权，回滚分支授权比实际所需少一个最小单位。两次执行均在恢复快照前读取已出块的交易和父子状态。
+
+本地 Shanghai 区块只扣执行费。Jovian 的 L1 数据费和运营费通过另行构造的 OP 区块与回执复算。未设置单池归档变量时只验证受控接口和合成回执。以上流程均不能证明该交易在 Base 主网发生过。
 
 ### Base 双池整单执行回放
 

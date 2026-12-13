@@ -31,11 +31,23 @@ fn check_tokens(q: &Value, binding: &Value, budget: U256, row: &Value, success: 
     let after = &row["after"];
     let dx = amount(&q["consumedIn"]);
     let dy = amount(&q["grossBuyAmount"]);
-    assert_eq!(amount(&binding["max_input"]), dx);
-    assert_eq!(amount(&binding["min_output"]), dy);
+    let routes = q["routes"].as_array().unwrap();
+    let cap = amount(&binding["max_input"]);
+    assert_eq!(amount(&binding["allowance"]["amount"]), cap);
+    assert_eq!(amount(&binding["min_output"]), amount(&q["minBuyAmount"]));
+    assert!(cap <= budget && dx <= cap && amount(&q["minBuyAmount"]) <= dy);
+    if binding["exact_out"] == true {
+        assert_eq!(amount(&q["maxSellAmount"]), cap);
+        assert_eq!(amount(&q["minBuyAmount"]), dy);
+    } else {
+        assert_eq!(cap, dx);
+    }
+    for point in [before, after] {
+        assert_eq!(point["pools"].as_object().unwrap().len(), routes.len());
+    }
     assert_eq!(amount(&before["payerSell"]), budget);
     assert_eq!(amount(&before["recipientBuy"]), U256::ZERO);
-    let allowance = if success { dx } else { dx - U256::from(1) };
+    let allowance = if success { cap } else { dx - U256::from(1) };
     assert_eq!(amount(&before["allowance"]), allowance);
     let logs = row["receipt"]["logs"].as_array().unwrap();
     if !success {
@@ -47,7 +59,7 @@ fn check_tokens(q: &Value, binding: &Value, budget: U256, row: &Value, success: 
     }
     assert_eq!(amount(&after["payerSell"]), budget - dx);
     assert_eq!(amount(&after["recipientBuy"]), dy);
-    assert_eq!(amount(&after["allowance"]), U256::ZERO);
+    assert_eq!(amount(&after["allowance"]), cap - dx);
     let unused = if binding["exact_out"] == true {
         &q["unusedInputBudget"]
     } else {
@@ -60,7 +72,7 @@ fn check_tokens(q: &Value, binding: &Value, budget: U256, row: &Value, success: 
         .iter()
         .filter(|l| l["topics"][0] == *transfer_topic)
         .collect();
-    assert_eq!(actual.len(), 4);
+    assert_eq!(actual.len(), routes.len() * 2);
     for (log, expected) in actual.iter().zip(transfers) {
         for field in ["address", "topics", "data"] {
             assert_eq!(log[field], expected[field]);
@@ -71,9 +83,7 @@ fn check_tokens(q: &Value, binding: &Value, budget: U256, row: &Value, success: 
         keccak256(b"Swap(address,address,int256,int256,uint160,uint128,int24)")
     );
     let swaps: Vec<_> = logs.iter().filter(|l| l["topics"][0] == swap).collect();
-    let routes = q["routes"].as_array().unwrap();
-    assert_eq!(routes.len(), 2);
-    assert_eq!(swaps.len(), 2);
+    assert_eq!(swaps.len(), routes.len());
     for (route, log) in routes.iter().zip(swaps) {
         let path = if binding["exact_out"] == true {
             route
@@ -110,8 +120,26 @@ fn check_tokens(q: &Value, binding: &Value, budget: U256, row: &Value, success: 
 }
 
 pub(super) fn verify(q: &Value, registered: &Value, signed: &Value) -> Option<Value> {
-    env::var_os("XONE_BASE_SIGNED_IMAGE")?;
+    let (image, config, legs) = match registered["executionAdapterVersion"].as_str().unwrap() {
+        "xone-base-slipstream/1" => (
+            "XONE_BASE_SLIPSTREAM_SIGNED_IMAGE",
+            "XONE_BASE_SLIPSTREAM_EXECUTOR_JSON",
+            1,
+        ),
+        "xone-base-v3-split/1" => ("XONE_BASE_SIGNED_IMAGE", "XONE_BASE_SPLIT_EXECUTOR_JSON", 2),
+        _ => panic!("unexpected Base executor"),
+    };
+    env::var_os(image)?;
+    assert_eq!(q["routes"].as_array().unwrap().len(), legs);
+    let compiled: Value = serde_json::from_str(&env::var(config).unwrap()).unwrap();
     let binding = &registered["binding"];
+    assert_eq!(compiled["config"], binding["executor"]);
+    let runtime = hex::decode(&compiled["runtime"].as_str().unwrap()[2..]).unwrap();
+    use sha2::{Digest, Sha256};
+    assert_eq!(
+        hex::encode(Sha256::digest(&runtime)),
+        binding["executor"]["code_sha256"]
+    );
     let budget = if binding["exact_out"] == true {
         &q["inputBudget"]
     } else {
@@ -167,14 +195,17 @@ pub(super) fn verify(q: &Value, registered: &Value, signed: &Value) -> Option<Va
             amount(&row["before"]["native"]),
             amount(&row["after"]["native"]) + U256::from(fee)
         );
-        proofs::verify(q, binding, signed, row);
+        proofs::verify(q, binding, signed, row, keccak256(&runtime));
         check_tokens(q, binding, amount(budget), row, success);
         row["signedEstimate"] = registered["signedEnvelope"]["fees"]["cost"].clone();
         row["bindingHash"] = registered["bindingHash"].clone();
         row["inputLimit"] = binding["max_input"].clone();
         println!(
-            "Base local Shanghai {} {} {branch}: gas={gas} fee={fee}, two-pool settlement checked",
-            q["executionBinding"]["sellToken"], q["kind"]
+            "Base local Shanghai {} {} {branch}: gas={gas} fee={fee}, pools={legs} spent={} received={} allowance_after={}",
+            q["executionBinding"]["sellToken"], q["kind"],
+            amount(&row["before"]["payerSell"]) - amount(&row["after"]["payerSell"]),
+            amount(&row["after"]["recipientBuy"]) - amount(&row["before"]["recipientBuy"]),
+            row["after"]["allowance"]
         );
     }
     Some(evidence)
@@ -204,7 +235,7 @@ pub(super) fn check_http(row: &Value, result: &Value) {
         spent
     );
     // Both branches use the same signed cap. The failing branch is funded
-    // with an allowance one unit below it, not a different transaction.
+    // with an allowance one unit below actual required input.
     let cap = amount(&row["inputLimit"]);
     assert_eq!(amount(&settled["unspentLimit"]), cap - spent);
     let swap = format!(
@@ -217,7 +248,15 @@ pub(super) fn check_http(row: &Value, result: &Value) {
         .iter()
         .filter(|log| log["topics"][0] == swap);
     let legs = settled["legs"].as_array().unwrap();
-    assert_eq!(legs.len(), if success { 2 } else { 0 });
+    assert_eq!(
+        legs.len(),
+        if success {
+            before["pools"].as_object().unwrap().len()
+        } else {
+            0
+        }
+    );
+    assert_eq!(legs.len(), swaps.clone().count());
     for (leg, log) in legs.iter().zip(swaps) {
         let pool = log["address"].as_str().unwrap();
         let start = &before["pools"][pool];

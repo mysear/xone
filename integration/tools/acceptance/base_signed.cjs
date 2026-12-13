@@ -29,7 +29,7 @@ const pointer = '0x7050c9e0f4ca769c69bd3a8ef740bc37934f8e2c036e5a723fd8ee048ed3f
 
 // Replace only the explicitly modeled funding slots. Keep the archive's
 // proxy, pause state and implementation, and track every read during mining.
-async function fundTokens(job, pools, sell, owner, recipient, budget, dx) {
+async function fundTokens(job, pools, sell, owner, recipient, budget, cap) {
   const [weth, usdc] = job.tokens;
   const balanceKey = (token, holder) => slot(holder, token === weth ? 3 : 9);
   const allowance = slot(target, slot(owner, sell === weth ? 4 : 10));
@@ -45,7 +45,7 @@ async function fundTokens(job, pools, sell, owner, recipient, budget, dx) {
     for (const p of pools) fund(balanceKey(token, p), reserve);
     fund(balanceKey(token, target), token === sell ? 31n : 37n);
     fund(balanceKey(token, token === sell ? owner : recipient), token === sell ? budget : 0n);
-    if (token === sell) fund(allowance, dx);
+    if (token === sell) fund(allowance, cap);
     if (token === usdc) keys.get(token).push(pointer);
     account.storage = [...storage];
   }
@@ -53,17 +53,21 @@ async function fundTokens(job, pools, sell, owner, recipient, budget, dx) {
   return {balanceKey, allowance, keys};
 }
 
-function archive(owner) {
-  const {job} = JSON.parse(fs.readFileSync(process.env.XONE_BASE_SIGNED_IMAGE, 'utf8'));
+function archive(owner, single) {
+  const file = single ? process.env.XONE_BASE_SLIPSTREAM_SIGNED_IMAGE : process.env.XONE_BASE_SIGNED_IMAGE;
+  const {job} = JSON.parse(fs.readFileSync(file, 'utf8'));
   assert.equal(job.block.chain_key, 'evm:8453');
   assert.equal(job.block.number_or_slot, 63180533);
+  assert.equal(job.block.hash, '0x1dfa68bc932bef7579dc936e2f1f1a4a836016701d1aa47c430fc76ef2617484');
   assert.equal(job.block.timestamp_ms, 1795826482000);
-  assert.deepEqual(job.pools, [uni, slip]);
+  assert.equal(job.slipstreamOnly === true, single);
+  assert.deepEqual(job.pools, single ? [slip] : [uni, slip]);
   assert.deepEqual(job.tokens, ['0x4200000000000000000000000000000000000006',
     '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913']);
-  // Pin both addressed archives, including explicitly supplied zero slots.
+  // Pin each inventory separately, including explicitly supplied zero slots.
   assert.equal(crypto.createHash('sha256').update(JSON.stringify(job.accounts)).digest('hex'),
-    'bef6f86932afa5da9f463075e3f037320a3505706e23c37d868992613125f8ba');
+    single ? '10a8b90a3d9a5fcb02673134cd15b30b254d7b2af872456ccf7d798920e4cf17'
+      : 'bef6f86932afa5da9f463075e3f037320a3505706e23c37d868992613125f8ba');
   // Only this module's per-origin fee context is modeled for the ephemeral
   // sender. Never substitute the identically numbered WETH mapping.
   const fee = job.accounts.find(a => a.address === moduleAddress);
@@ -87,23 +91,42 @@ async function run({signedTransaction, transactionHash, build, budget}) {
   assert(tx.value.isZero() && tx.gasLimit.eq(600000) && tx.maxFeePerGas.eq(7) && tx.maxPriorityFeePerGas.eq(5));
   assert.deepEqual(tx.accessList, []);
   assert.deepEqual(binding.transaction, {chain_key:'evm:8453', from:owner, to:target, value:'0', data:tx.data});
-  const {job, modeled} = archive(owner);
-  const {abi, config, runtime} = compile('BaseV3Split', target);
+  const single = build.executionAdapterVersion === 'xone-base-slipstream/1';
+  assert(single || build.executionAdapterVersion === 'xone-base-v3-split/1');
+  const {job, modeled} = archive(owner, single);
+  const {abi, config, runtime} = compile(single ? 'BaseSlipstream' : 'BaseV3Split', target);
   assert.deepEqual(binding.executor, config);
-  const [exact, zero, slipFirst, caller, to, first, second, limit] = abi.decodeFunctionData('execute', tx.data);
+  const method = single ? 'executeSlipstream' : 'execute';
+  const args = abi.decodeFunctionData(method, tx.data);
+  assert.equal(abi.encodeFunctionData(method, args), tx.data);
+  const [exact, zero] = args;
+  const [caller, to] = args.slice(single ? 2 : 3);
+  const specified = args.slice(single ? 4 : 5, -2).map(BigInt);
   assert.equal(owner, caller.toLowerCase());
   assert.equal(exact, binding.exact_out);
   const recipient = to.toLowerCase();
   const [sell, buy] = zero ? job.tokens : [...job.tokens].reverse();
-  const pools = slipFirst ? [slip, uni] : [uni, slip];
-  const dx = BigInt(binding.max_input), dy = BigInt(binding.min_output);
-  assert.equal(BigInt(first) + BigInt(second), exact ? dy : dx);
-  assert.equal(BigInt(limit), exact ? dx : dy);
-  assert(BigInt(budget) >= dx);
-  assert.deepEqual(binding.allowance, {token:sell, owner, spender:target, amount:String(dx)});
+  const pools = single ? [slip] : args[2] ? [slip, uni] : [uni, slip];
+  assert.deepEqual(Object.keys(binding.pool_state_hashes).sort(), [...pools].sort());
+  const cap = BigInt(binding.max_input), floor = BigInt(binding.min_output);
+  const dx = BigInt(build.baseSimulation.spent), dy = BigInt(build.baseSimulation.received);
+  assert.equal(specified.reduce((a, b) => a + b), exact ? dy : dx);
+  assert.equal(BigInt(args.at(-2)), exact ? cap : floor);
+  assert(BigInt(budget) >= cap && dx > 0n && dx <= cap && dy >= floor && floor > 0n);
+  assert.equal(exact ? dy : dx, exact ? floor : cap);
+  if (single) {
+    // This signed grid uses 50 bps. Check rounding independently of the VM.
+    const padded = (dx * 10050n + 9999n) / 10000n;
+    if (exact) assert.equal(cap, padded < BigInt(budget) ? padded : BigInt(budget));
+    else assert.equal(floor, dy * 9950n / 10000n);
+  } else {
+    assert.equal(cap, dx);
+    assert.equal(floor, dy);
+  }
+  assert.deepEqual(binding.allowance, {token:sell, owner, spender:target, amount:String(cap)});
   const fundedNative = 100000000n;
   const native = exact ? fundedNative : 5000000n;
-  const {balanceKey, allowance, keys} = await fundTokens(job, pools, sell, owner, recipient, BigInt(budget), dx);
+  const {balanceKey, allowance, keys} = await fundTokens(job, pools, sell, owner, recipient, BigInt(budget), cap);
   return withArchive(job, {[target]:runtime}, async ({raw, rpc, view, reset, trace}) => {
     const set = (a, key, n) => rpc('evm_setAccountStorageAt', a, key, word(n));
     const read = async (a, key, at = 'latest') => decimal(await rpc('eth_getStorageAt', a, key, at));
@@ -138,6 +161,10 @@ async function run({signedTransaction, transactionHash, build, budget}) {
       for (const [contract, slots] of keys) {
         proofs[contract] = await rpc('eth_getProof', contract, slots, height);
       }
+      point.payerProof = await rpc('eth_getProof', owner, [], height);
+      point.executorProof = await rpc('eth_getProof', target, [], height);
+      point.poolProofs = {};
+      for (const pool of pools) point.poolProofs[pool] = await rpc('eth_getProof', pool, [], height);
       return proofs;
     }
     await rpc('evm_setAccountNonce', owner, '0x9');
@@ -157,7 +184,7 @@ async function run({signedTransaction, transactionHash, build, budget}) {
     });
     async function branch(success) {
       const checkpoint = await rpc('evm_snapshot');
-      const approval = success ? dx : dx - 1n;
+      const approval = success ? cap : dx - 1n;
       await set(sell, allowance, approval);
       const parent = await rpc('eth_getBlockByNumber', 'latest', false);
       const expected = success ? 'success' : 'allowance';
@@ -206,25 +233,40 @@ async function run({signedTransaction, transactionHash, build, budget}) {
       if (success) {
         assert.equal(BigInt(before.payerSell) - BigInt(after.payerSell), dx);
         assert.equal(BigInt(after.recipientBuy), dy);
-        assert.equal(after.allowance, '0');
-        assert.deepEqual(payments, [reserve + dx - BigInt(after.pools[pools[0]].sell), 0n]);
+        assert.equal(after.allowance, String(cap - dx));
         const transfers = receipt.logs.filter(log => log.topics[0] === ethers.utils.id('Transfer(address,address,uint256)'));
-        assert.equal(transfers.length, 4);
+        assert.equal(transfers.length, 2 * pools.length);
         const swaps = receipt.logs.filter(log => log.topics[0] ===
           ethers.utils.id('Swap(address,address,int256,int256,uint160,uint128,int24)'));
         assert.deepEqual(swaps.map(log => log.address), pools);
+        let paid = 0n, delivered = 0n;
+        assert.equal(payments.length, pools.length);
         for (const [i, p] of pools.entries()) {
           const spent = BigInt(after.pools[p].sell) - reserve;
           const received = reserve - BigInt(after.pools[p].buy);
           assert(spent > 0n && received > 0n);
-          assert.equal(exact ? received : spent, BigInt(i ? second : first));
+          assert.equal(exact ? received : spent, specified[i]);
+          paid += spent;
+          delivered += received;
+          assert.equal(payments[i], cap - paid);
+          for (const [log, token, from, to, amount] of [
+            [transfers[i * 2], buy, p, recipient, received],
+            [transfers[i * 2 + 1], sell, owner, p, spent],
+          ]) {
+            assert.equal(log.address, token);
+            assert.deepEqual(log.topics.slice(1), [word(from), word(to)]);
+            assert.equal(log.data, word(amount));
+          }
+          assert.deepEqual(swaps[i].topics.slice(1), [word(target), word(recipient)]);
           const [a, b] = ethers.utils.defaultAbiCoder.decode(['int256','int256'], swaps[i].data);
           assert.equal(BigInt(zero ? a : b), spent);
           assert.equal(BigInt(zero ? b : a), -received);
         }
+        assert.equal(paid, dx);
+        assert.equal(delivered, dy);
       } else {
-        assert.equal(payments.length, 1);
-        assert(payments[0] < approval);
+        assert.equal(payments.length, pools.length - 1);
+        if (!single) assert(payments[0] < approval);
         assert.deepEqual(after, {...before, native:String(native - fee), nonce:'10'});
         for (const [a, key] of writes.values()) {
           assert.equal(await read(a, key), await read(a, key, parent.number));
@@ -239,7 +281,8 @@ async function run({signedTransaction, transactionHash, build, budget}) {
     }
     const success = await branch(true);
     const revert = await branch(false);
-    assert.equal(BigInt(success.after.pools[pools[1]].sell) - reserve, payments[0] + 1n);
+    const missing = BigInt(success.after.pools[pools.at(-1)].sell) - reserve;
+    assert.equal(missing, (single ? BigInt(revert.before.allowance) : payments[0]) + 1n);
     return {success, revert};
   });
 }

@@ -1565,12 +1565,7 @@ async fn verify_base_signed(
     assert!(signed_binding::saved(api) == saved);
     signed_binding::check_frontend(api, (req, q), build, &signed, &checked, &registered).await;
     println!("synthetic Base {}: signed L1 fee {l1}, gross {}, maximum {}, funded {funded}, 7 rejected builds", q["kind"], cost["gross_charge"], cost["maximum_funding"]);
-    if build["executionAdapterVersion"] == "xone-base-slipstream/1" {
-        // The optional signed VM image contains two pools and a different executor.
-        None
-    } else {
-        base_signed_vm::verify(q, &registered, &signed)
-    }
+    base_signed_vm::verify(q, &registered, &signed)
 }
 
 #[tokio::test]

@@ -2673,6 +2673,14 @@ Base 高度 63,180,533 的 WETH/USDC Slipstream 新增[单池执行器](dex-rout
 
 单池的归档执行使用未签名调用和模拟代币账本，核签与恢复使用合成的区块和回执。下一步把单池签名交易接入原池与原代币运行码的本地持久化执行，核对成交和回滚后的交易根、回执根、账户与授权变化。本轮没有公链部署或广播。
 
+### 真实兑换第一百零七轮（2026-12-14）
+
+[单池签名回放](integration/README.md#base-slipstream-单池执行回放)已使用 Base 高度 63,180,533 的独立[单池归档](integration/artifacts/local/execution-round107.Yeis4B/f107image/slipstream-revm.json)。核对 20 个账户的归档摘要和所需读写槽，恢复原池、WETH、USDC 代理及实现运行码。临时钱包的资金、授权和费率上下文由测试设置。
+
+[单池](integration/artifacts/local/execution-round107.Yeis4B/f107singleSign.log)和[双池](integration/artifacts/local/execution-round107.Yeis4B/f107splitSign.log)分别对两种方向和 ExactIn、ExactOut 各签一笔。每笔在两个隔离分支中执行同一签名，共 8 次成交和 8 次少一个最小单位授权的回滚。独立核对父子区块头、交易与回执根、付款人 nonce 与执行费、执行器、池存储根、代币余额和余授权。单池反向 ExactOut 支出 349,448,465，成交后余授权 1,747,243，按卖币最小单位计。回滚分支保留授权和池状态。8 笔的浏览器登记与重启恢复通过。[归档负测](integration/artifacts/local/execution-round107.Yeis4B/f107imageTest.log) 3 项通过，[混合路径](integration/artifacts/local/execution-round107.Yeis4B/f107mix.log) 13 项通过、8 项默认忽略，其中单池和双池签名专项另行显式执行。
+
+本地 Shanghai 执行核对实际扣除的执行费，另以受控 Jovian 回执复算 L1 数据费及运营费。未广播公链交易，未验证主网结算或最终性。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

@@ -6,10 +6,10 @@ import json
 from pathlib import Path
 import subprocess
 
-from base_execution import http_binding
+from base_execution import export_image, http_binding
 from enriched_grid_test import canonical
 from grid_commitment import _route, _verify
-from grid_parity import PINS, read, require
+from grid_parity import PINS, digest, read, require
 from grid_v3 import DEPLOYMENTS, prestate, write_new
 
 
@@ -29,7 +29,7 @@ def requests(pool):
                        maxSellAmount=str(budget))
 
 
-def verify(grid, archive):
+def verify(grid, archive, *, revm_input=None, grid_sha256=None):
     entry, = (e for e in DEPLOYMENTS if e.name == 'base-aerodrome-slipstream')
     report, sha = read(archive / entry.name / 'report.json')
     body = report['parser_baseline']['body']
@@ -83,7 +83,15 @@ def verify(grid, archive):
     first = grid['rows'][0]['request']
     job = dict(slipstreamOnly=True, pools=[pid], accounts=accounts, block=block, calls=calls,
                tokens=[pool['token0'], pool['token1']], origin=first['caller'], recipient=first['recipient'])
-    vm = subprocess.run(['node', Path(__file__).with_name('base_execution.cjs')], input=json.dumps(job),
+    command = ['node', Path(__file__).with_name('base_execution.cjs')]
+    if revm_input is not None:
+        require(grid_sha256, 'Slipstream export needs the original grid digest')
+        # Match JSON.stringify(job.accounts) before applying ephemeral wallet state.
+        require(digest(json.dumps(accounts, separators=(',', ':')).encode()) ==
+                '10a8b90a3d9a5fcb02673134cd15b30b254d7b2af872456ccf7d798920e4cf17',
+                'Slipstream account image mismatch')
+        command.append('--revm-input')
+    vm = subprocess.run(command, input=json.dumps(job),
                         text=True, stdout=subprocess.PIPE, check=True, timeout=600)
     result = json.loads(vm.stdout)
     for row, source in zip(result['rows'], grid['rows'], strict=True):
@@ -105,16 +113,27 @@ def verify(grid, archive):
     result.update(scope='BASE_ARCHIVED_SINGLE_SLIPSTREAM', block=block, prestate=proof, report_sha256=sha,
                   synthetic_erc20=True, executor_deployed_on_chain=False, production=False,
                   transactions_submitted=False, passed=True)
+    if grid_sha256 is not None:
+        result['grid_sha256'] = grid_sha256
+    if revm_input is not None:
+        # The split exporter's Uni fee-growth exception never applies to this pool.
+        require(all(not row['zero_initialized_fee_growth'] for row in result['rows']),
+                'Unproven Slipstream fee-growth read')
+        export_image(revm_input, grid_sha256, job, result.pop('image'), result)
     return result
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--revm-input', type=Path,
+                        help='Export the single-pool archive and Ganache reference for signed replay')
     for name in ('grid', 'archive', 'output'):
         parser.add_argument(name, type=Path)
     args = parser.parse_args()
+    if args.revm_input is not None:
+        require(args.revm_input.resolve() != args.output.resolve() and not args.revm_input.exists()
+                and not args.output.exists(), 'Slipstream export requires two new paths')
     data, grid_sha256 = read(args.grid)
-    result = verify(data, args.archive)
-    result['grid_sha256'] = grid_sha256
+    result = verify(data, args.archive, revm_input=args.revm_input, grid_sha256=grid_sha256)
     write_new(args.output, (json.dumps(result, indent=2) + '\n').encode())
     print(f"Verified {len(result['rows'])} archived Base Slipstream HTTP builds, fees, calls and simulated reverts.")
