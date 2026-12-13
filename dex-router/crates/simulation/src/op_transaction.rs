@@ -171,6 +171,16 @@ fn integer(n: Node<'_>) -> Result<U256> {
 fn u64_integer(n: Node<'_>) -> Result<u64> {
     integer(n)?.try_into().map_err(|_| invalid())
 }
+
+/// Extract only the RPC signature fields from an already authenticated type-2 wire.
+pub(crate) fn type2_signature(wire: &[u8]) -> Result<[U256; 3]> {
+    let (root, tail) = node(wire.strip_prefix(&[2]).ok_or_else(invalid)?)?;
+    let fields = children(root, 12)?;
+    if !tail.is_empty() || fields.len() != 12 {
+        return Err(invalid());
+    }
+    Ok([integer(fields[9])?, integer(fields[10])?, integer(fields[11])?])
+}
 fn rlp_list(body: &[u8]) -> Vec<u8> {
     let mut result = Vec::with_capacity(body.len() + 9);
     if body.len() < 56 {

@@ -4,6 +4,7 @@
 // in-process VM see signed payloads. Never forward child/VM diagnostics.
 const assert = require('node:assert/strict');
 const {execFileSync} = require('node:child_process');
+const {checkRevertNegatives} = require('./direct_v2_revert.cjs');
 const {ethers} = require('node:module').createRequire(
   require('node:path').resolve(__dirname, '../../.runtime/stable-reference/package.json'))('ethers');
 const {keccak256, hexConcat, hexZeroPad, hexlify, RLP} = ethers.utils;
@@ -43,7 +44,7 @@ async function signedDataFee(rpc, wire) {
   return scaled(matches[0]) * 16000000001n / 1000000000000n;
 }
 
-async function submitSigned({wallet, verifier, captured}, rpc, block) {
+async function submitSigned({wallet, verifier, captured}, rpc, block, state, revoke) {
   let phase = 'sign';
   try {
     const {preparation, unsigned} = captured;
@@ -102,9 +103,71 @@ async function submitSigned({wallet, verifier, captured}, rpc, block) {
       const amounts = {execution_fee: String(execution), operator_fee: String(operator(used)),
         l1_data_fee: String(l1), gross_charge: String(execution + operator(used) + l1), maximum_funding: String(maximum)};
       for (const [key, value] of Object.entries(amounts)) assert.equal(verified[key], value);
+      if (patch.revert) {
+        assert.equal(verified.status, 'REVERTED');
+        assert.equal(verified.spent, '0');
+        assert.equal(verified.received, '0');
+        assert.equal(verified.expired, patch.block_time > deadline);
+        assert.equal(verified.native_debit, amounts.execution_fee);
+      }
       return {...amounts, gas_units: String(used), base_fee_per_gas: patch.base_fee_per_gas ?? request.base_fee_per_gas};
     }
     const before = verify({});
+    const head = () => rpc('eth_getBlockByNumber', 'latest', false);
+    const original = await head();
+    async function balances(header) {
+      const {number, hash} = header;
+      const tokens = await state(number);
+      const native = BigInt(await rpc('eth_getBalance', caller, number));
+      const nonce = BigInt(await rpc('eth_getTransactionCount', caller, number));
+      assert.equal((await rpc('eth_getBlockByNumber', number, false)).hash, hash);
+      const values = Object.entries({...tokens, native, nonce}).map(([k, v]) => [k, String(v)]);
+      return {...Object.fromEntries(values), blockHash: hash};
+    }
+    const initial = await balances(original);
+    assert(BigInt(initial.allowance) > 0n);
+    async function reverted(expired) {
+      phase = expired ? 'expired' : 'revoked';
+      const snapshot = await rpc('evm_snapshot');
+      try {
+        if (expired) await rpc('evm_mine', deadline + 1);
+        else await revoke();
+        const parent = await head();
+        const before = await balances(parent);
+        assert.deepEqual(before, {...initial, blockHash: parent.hash, allowance: expired ? initial.allowance : '0'});
+        const hash = await rpc('eth_sendRawTransaction', signed.signed_transaction);
+        assert.equal(hash, signed.transaction_hash);
+        const receipt = await rpc('eth_getTransactionReceipt', hash);
+        const block = await head();
+        const transaction = await rpc('eth_getTransactionByHash', hash);
+        const after = await balances(block);
+        assert.equal(block.parentHash, parent.hash);
+        assert.deepEqual(block.transactions, [hash]);
+        assert.equal(receipt.status, '0x0');
+        assert.deepEqual(receipt.logs, []);
+        assert.equal(Number(block.timestamp) > deadline, expired);
+        const debit = BigInt(receipt.gasUsed) * BigInt(receipt.effectiveGasPrice);
+        assert(debit > 0n);
+        assert.deepEqual(after, {...before, blockHash: block.hash, nonce: String(BigInt(before.nonce) + 1n),
+          native: String(BigInt(before.native) - debit)});
+        const patch = {gas_used: Number(receipt.gasUsed), block_time: Number(block.timestamp),
+          base_fee_per_gas: BigInt(block.baseFeePerGas).toString(),
+          revert: {receipt, block, parent, transaction, before, after}};
+        const fees = verify(patch);
+        assert.equal(fees.execution_fee, String(debit));
+        const rejected = checkRevertNegatives(check, patch);
+        // Never serialize the transaction or the signed verifier input.
+        return {transaction_hash: hash, status: receipt.status, expired, block_time: patch.block_time,
+          setup: expired ? 'MINE_AFTER_DEADLINE' : 'CLEAR_TEST_ALLOWANCE_SLOT',
+          spent: '0', received: '0', log_count: receipt.logs.length, before, after,
+          native_debit: String(debit), effective_gas_price: String(BigInt(receipt.effectiveGasPrice)), fees, rejected};
+      } finally {
+        assert.equal(await rpc('evm_revert', snapshot), true);
+        assert.deepEqual(await balances(await head()), initial);
+        assert.equal(await rpc('eth_getTransactionReceipt', signed.transaction_hash), null);
+      }
+    }
+    const reverts = {expired: await reverted(true), revoked: await reverted(false)};
     phase = 'submit';
     const hash = await rpc('eth_sendRawTransaction', signed.signed_transaction);
     assert.equal(hash, signed.transaction_hash);
@@ -115,11 +178,13 @@ async function submitSigned({wallet, verifier, captured}, rpc, block) {
     assert.equal(Number(header.timestamp), time);
     const settled = verify({gas_used: Number(receipt.gasUsed), base_fee_per_gas: BigInt(header.baseFeePerGas).toString()});
     assert.equal(BigInt(settled.execution_fee), BigInt(receipt.gasUsed) * BigInt(receipt.effectiveGasPrice));
-    return {transaction_hash: hash, before, settled, rejected, deposit_hash: attributes.deposit_hash,
+    return {transaction_hash: hash, before, settled, rejected, reverts, deposit_hash: attributes.deposit_hash,
       base_fee_per_gas: BigInt(header.baseFeePerGas).toString(), signature_verified: true};
   } catch (e) {
-    const line = e.stack?.match(/direct_v2_signed\.cjs:\d+:\d+/)?.[0] ?? '';
-    throw new Error('Isolated signed verification failed at ' + phase + ' ' + line);
+    const line = e.stack?.match(/direct_v2_(?:signed|revert)\.cjs:\d+:\d+/)?.[0] ?? '';
+    const label = line.includes('_revert.') && /^[A-Za-z]{1,24}(?:\.[A-Za-z]{1,32})?$/.test(e.message)
+      ? ' ' + e.message : '';
+    throw new Error('Isolated signed verification failed at ' + phase + ' ' + line + label);
   }
 }
 

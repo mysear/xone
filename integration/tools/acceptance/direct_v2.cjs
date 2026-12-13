@@ -90,17 +90,25 @@ async function execute(contracts, d, p, reference, row, binding, prepare) {
     for (const {key, value} of account.proof.storageProof)
       await rpc('evm_setAccountStorageAt', address, word(key), word(value));
   }
-  async function call(to, name, ...args) {
+  async function callAt(height, to, name, ...args) {
     const abi = to === pool ? pair : token;
-    const result = await rpc('eth_call', {to, data: abi.encodeFunctionData(name, args)}, 'latest');
+    const result = await rpc('eth_call', {to, data: abi.encodeFunctionData(name, args)}, height);
     return abi.decodeFunctionResult(name, result);
+  }
+  const call = (...args) => callAt('latest', ...args);
+  // DirectLedger.allowance[owner][spender] lives at slot 1. Mutate only
+  // the snapshot branch so revocation does not consume the signed nonce.
+  async function revoke() {
+    const slot = (key, base) => ethers.utils.keccak256(ethers.utils.concat([word(key), word(base)]));
+    const allowance = slot(executor, slot(from, '0x01'));
+    await rpc('evm_setAccountStorageAt', sell, allowance, word('0x00'));
   }
   let signed;
   async function send(to, data, success = true, prepared) {
     let hash;
     if (prepared && prepare.wallet) {
       assert(success && !signed);
-      signed = await submitSigned(prepare, rpc, reference.block);
+      signed = await submitSigned(prepare, rpc, reference.block, state, revoke);
       hash = signed.transaction_hash;
     } else {
       hash = await rpc('eth_sendTransaction', prepared ?? {from, to, data, gas: '0x1e8480'});
@@ -118,14 +126,14 @@ async function execute(contracts, d, p, reference, row, binding, prepare) {
     return receipt;
   }
   const write = (to, name, ...args) => send(to, token.encodeFunctionData(name, args));
-  const amount = async (to, name, ...args) => BigInt((await call(to, name, ...args))[0].toString());
-  const balance = (to, who) => amount(to, 'balanceOf', who);
-  const state = async () => {
-    const reserves = (await call(pool, 'getReserves')).slice(0, 2).map(n => BigInt(n.toString()));
+  const amount = async (height, ...args) => BigInt((await callAt(height, ...args))[0].toString());
+  const state = async (height = 'latest') => {
+    const balance = (to, who) => amount(height, to, 'balanceOf', who);
+    const reserves = (await callAt(height, pool, 'getReserves')).slice(0, 2).map(n => BigInt(n.toString()));
     const poolIn = await balance(sell, pool), poolOut = await balance(buy, pool);
     assert.deepEqual(reserves, zero ? [poolIn, poolOut] : [poolOut, poolIn]);
     return {poolIn, poolOut, payer: await balance(sell, from), recipient: await balance(buy, recipient),
-      allowance: await amount(sell, 'allowance', from, executor),
+      allowance: await amount(height, sell, 'allowance', from, executor),
       heldIn: await balance(sell, executor), heldOut: await balance(buy, executor)};
   };
   const attempts = [];
@@ -180,14 +188,14 @@ async function execute(contracts, d, p, reference, row, binding, prepare) {
     // The synthetic ledger decrements even a uint256-max approval. Check
     // that the unspent budget stays with the payer, without a refund leg.
     await write(sell, 'seed', from, budget);
-    assert.equal(await balance(sell, from), budget);
+    assert.equal(await amount('latest', sell, 'balanceOf', from), budget);
     const preflight = approved => prepareSwap({...prepare, rpc, p, binding, reference, approved, dx, oracle,
       capture: prepare.wallet ? value => { prepare.captured = value; } : undefined,
       tokenHash: digest('0x' + contracts.DirectLedger.evm.deployedBytecode.object)});
     const unapproved = prepare ? await preflight(false) : undefined;
     await settle('NO_ALLOWANCE', tx.data, false);
     await write(sell, 'approve', executor, budget);
-    assert.equal(await amount(sell, 'allowance', from, executor), budget);
+    assert.equal(await amount('latest', sell, 'allowance', from, executor), budget);
     await settle('EXPIRED', encode(dx, dy, 0), false);
     await settle('POOL_BOUNDARY', exactIn ? encode(dx, dy + 1n, deadline) : encode(dx - 1n, dy, deadline), false);
     const ready = prepare ? await preflight(true) : undefined;

@@ -18,6 +18,9 @@ const DEPOSIT: &str = "DIRECT_V2_DEPOSIT_MISMATCH";
 const FEE: &str = "DIRECT_V2_FEE_MISMATCH";
 const MAX_WIRE: usize = 512;
 
+mod reverted;
+pub use reverted::{verify_revert, RevertEvidence, Reverted};
+
 #[derive(Deserialize)]
 pub struct Cached {
     pub result: Value,
@@ -102,6 +105,10 @@ fn deposit_parameters(review: &Review) -> Result<packed::PackedParameters> {
 /// with its actual gas usage and block time. A revert can occur after expiry
 /// and requires separate failed-transaction accounting.
 pub fn verify(review: &Review) -> Result<Verified> {
+    verify_inner(review, None).map(|(fees, _)| fees)
+}
+
+fn verify_inner(review: &Review, revert: Option<&RevertEvidence>) -> Result<(Verified, bool)> {
     let (p, op) = component(review)?;
     let Cached { fees, funding, .. } = &review.preparation;
     let tx = p.transaction.as_ref().ok_or_else(|| err(PREPARATION))?;
@@ -152,7 +159,8 @@ pub fn verify(review: &Review) -> Result<Verified> {
         .get(tx.data.len() - 64..)
         .and_then(|word| u64::from_str_radix(word, 16).ok())
         .ok_or_else(|| err("DIRECT_V2_DEADLINE"))?;
-    if review.block_time == 0 || review.block_time > deadline {
+    let expired = review.block_time > deadline;
+    if review.block_time == 0 || (expired && revert.is_none()) {
         return Err(err("DIRECT_V2_DEADLINE"));
     }
     if review.gas_used < evm::intrinsic_gas_lower_bound(&tx.data)?
@@ -169,6 +177,14 @@ pub fn verify(review: &Review) -> Result<Verified> {
         Some(&tx.max_priority_fee_per_gas),
     )
     .map_err(|_| err(FEE))?;
+    if let Some(evidence) = revert {
+        evidence.validate(
+            review,
+            tx,
+            &native.execution_fee,
+            &native.effective_gas_price,
+        )?;
+    }
     if tx.chain_id == 56 {
         if op.is_some()
             || review.deposit.is_some()
@@ -177,14 +193,17 @@ pub fn verify(review: &Review) -> Result<Verified> {
         {
             return Err(err(FEE));
         }
-        return Ok(Verified {
-            transaction_hash: review.transaction_hash.clone(),
-            gross_charge: native.execution_fee.clone(),
-            execution_fee: native.execution_fee,
-            maximum_funding: native.gas_limit_reserve,
-            operator_fee: Amount::zero(),
-            l1_data_fee: Amount::zero(),
-        });
+        return Ok((
+            Verified {
+                transaction_hash: review.transaction_hash.clone(),
+                gross_charge: native.execution_fee.clone(),
+                execution_fee: native.execution_fee,
+                maximum_funding: native.gas_limit_reserve,
+                operator_fee: Amount::zero(),
+                l1_data_fee: Amount::zero(),
+            },
+            expired,
+        ));
     }
     let op = op.ok_or_else(|| err(PREPARATION))?;
     let params = deposit_parameters(review)?;
@@ -222,12 +241,15 @@ pub fn verify(review: &Review) -> Result<Verified> {
     if cost.maximum_funding() > &p.max_network_fee || cost.l1_data_fee() > &op.l1_fee_upper_bound {
         return Err(err(FEE));
     }
-    Ok(Verified {
-        transaction_hash: review.transaction_hash.clone(),
-        execution_fee: native.execution_fee,
-        l1_data_fee: cost.l1_data_fee().clone(),
-        operator_fee: cost.operator_fee().clone(),
-        gross_charge: cost.gross_charge().clone(),
-        maximum_funding: cost.maximum_funding().clone(),
-    })
+    Ok((
+        Verified {
+            transaction_hash: review.transaction_hash.clone(),
+            execution_fee: native.execution_fee,
+            l1_data_fee: cost.l1_data_fee().clone(),
+            operator_fee: cost.operator_fee().clone(),
+            gross_charge: cost.gross_charge().clone(),
+            maximum_funding: cost.maximum_funding().clone(),
+        },
+        expired,
+    ))
 }
