@@ -2238,6 +2238,12 @@ Base 双池与 Avalanche 单池、双跳核签请求支持 `persistBinding`。�
 
 [前端单测](integration/artifacts/local/execution-round41.i0DZfz/finalunit249.log)通过 87 项。[EVM 浏览器](integration/artifacts/local/execution-round41.i0DZfz/finalevm249/result.json)和 [Solana 浏览器](integration/artifacts/local/execution-round41.i0DZfz/finalhistory249/result.json)采用受控响应，均未触发广播。[Base](integration/artifacts/local/execution-round41.i0DZfz/finalbase249.log)、[Avalanche 单池](integration/artifacts/local/execution-round41.i0DZfz/finalsingle249.log)和[双跳](integration/artifacts/local/execution-round41.i0DZfz/finalmixed249.log)签名专项通过。本地 Router 返回的 6 组普通响应和 6 组带证明响应通过[前端契约检查](frontend/test/evm-history-contract.mjs)。独立验收另验证 96 项断言。签名和节点数据仅用于本地回放，外部钱包广播及主网结算待现场验收。
 
+### 真实兑换第四十二轮（2026-12-13）
+
+[EVM 外部钱包核签](frontend/README.md#evm-外部钱包核签)支持 Base V3 双池与 Avalanche LFJ 单池、双跳。选用当前报价时，页面在下载前核对付款人、收款人、代币、金额和期限。仅输入报价 ID 时需手工对照原报价。默认只核签，显式选择登记后可在日志中找回。Base 核签后复算费用、退款及最高资金需求，余额不足时提示。Avalanche 要求余额覆盖最高预留。
+
+[前端单测](integration/artifacts/local/execution-round42.tGZb9M/finalunit250.log)通过 95 项。[核签](integration/artifacts/local/execution-round42.tGZb9M/finalregister250/result.json)、[EVM 找回](integration/artifacts/local/execution-round42.tGZb9M/finalevm250/result.json)和 [Solana 找回](integration/artifacts/local/execution-round42.tGZb9M/finalhistory250/result.json)三组受控浏览器回归均通过，广播 0 次。[Base](integration/artifacts/local/execution-round42.tGZb9M/finalbase250.log)、[Avalanche 单池](integration/artifacts/local/execution-round42.tGZb9M/finalsingle250.log)和[双跳](integration/artifacts/local/execution-round42.tGZb9M/finalmixed250.log)本地联调通过 15 组核签登记检查，每组均拒绝替换原报价收款人，另通过 12 组历史回执检查。示例报价有效期 5 秒，人工核签可能超时。真实钱包操作、广播和主网结算待现场验收。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

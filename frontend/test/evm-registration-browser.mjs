@@ -1,0 +1,168 @@
+/** Intercept every browser request. Only public synthetic fixtures are used. */
+import assert from 'node:assert/strict';
+import {mkdir,writeFile} from 'node:fs/promises';
+import {createRequire} from 'node:module';
+import {isDeepStrictEqual} from 'node:util';
+import path from 'node:path';
+import {fileURLToPath} from 'node:url';
+import {registrationFixture} from './evm-registration-fixture.js';
+
+const {chromium}=createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE||'playwright');
+const frontend=fileURLToPath(new URL('../',import.meta.url));
+const output=process.env.XONE_BROWSER_OUTPUT||path.join(frontend,'../integration/artifacts/local/evm-registration-browser');
+await mkdir(output,{recursive:true});
+const origin='http://127.0.0.1:18473',token='fixture-registration-admin';
+const base='evm:8453',avax='evm:43114';
+const browser=await chromium.launch({headless:true,channel:process.env.XONE_CHROME_CHANNEL||'chrome'});
+try {
+  const page=await browser.newPage({viewport:{width:1360,height:1080},locale:'zh-CN'});
+  page.setDefaultTimeout(10000);
+  // The synthetic calldata deadline is the final second of 2099.
+  await page.clock.install({time:new Date('2099-12-31T23:50:00Z')});
+  let reply=null,requests=0,unexpected=0,errors=0;
+  page.on('pageerror',()=>errors++);
+  await page.route('**/*',async route=>{
+    const req=route.request(),url=new URL(req.url()),name=url.pathname;
+    if(url.origin===origin && !url.search && req.method()==='POST' && name===reply?.endpoint){
+      const {body,json,status}=reply;
+      reply=null;
+      requests++;
+      if(req.headers().authorization==='Bearer '+token && isDeepStrictEqual(req.postDataJSON(),body))
+        return route.fulfill({json,status});
+    }else if(url.origin===origin && req.method()==='GET'){
+      if(name==='/favicon.ico')return route.fulfill({status:204});
+      if(['/', '/src/app.js','/src/model.js','/src/wallet.js','/src/styles.css'].includes(name))
+        return route.fulfill({path:path.join(frontend,name==='/'?'index.html':name)});
+      if(name==='/v1/quote-options'||name==='/alt/v1/quote-options')
+        return route.fulfill({json:{chains:[base,avax].map(chainKey=>({chainKey,ready:false,pools:[],tokens:[]})),limits:{maxHops:4}}});
+    }
+    unexpected++;
+    await route.abort();
+  });
+  await page.addInitScript(({origin,token})=>sessionStorage.setItem('xone-api-token:'+origin,token),{origin,token});
+  await page.goto(origin+'/?api='+encodeURIComponent(origin));
+  await page.waitForFunction(()=>document.querySelector('#healthBadge').textContent==='已连接');
+  await page.uncheck('#autoRefresh');
+  const field=name=>page.locator('#evmReg'+name);
+  const panel=page.locator('#evmRegistration');
+  await panel.locator('summary').click();
+  async function action(f,button,body,json,status=200){
+    const endpoint='/v1/quotes/'+f.quoteId+'/build';
+    reply={endpoint,body,json,status};
+    const received=page.waitForResponse(r=>r.url()===origin+endpoint && r.request().method()==='POST');
+    await field(button).click();
+    await received;
+    assert(!reply && unexpected===0);
+  }
+  async function build(f){
+    await field('Chain').selectOption(f.chainKey);
+    await field('Quote').fill(f.quoteId);
+    await field('Gas').fill(f.fees.gasLimit);
+    await field('MaxFee').fill(f.fees.maxFeePerGas);
+    await field('Priority').fill(f.fees.maxPriorityFeePerGas);
+    assert(await field('Download').isDisabled());
+    await action(f,'Build',{[f.chainKey===base?'checkBaseFees':'checkLfjLatest']:f.fees},f.result);
+    await page.waitForFunction(()=>!document.querySelector('#evmRegDownload').disabled);
+    assert((await field('Preview').innerText()).includes('预估网络费'));
+    assert(await field('Verify').isDisabled());
+    assert(!await field('Persist').isChecked());
+    const download=page.waitForEvent('download');
+    await field('Download').click();
+    const file=await download;
+    const chunks=[];
+    for await(const chunk of await file.createReadStream())chunks.push(chunk);
+    const fees=f.chainKey===base?f.result.opFees.estimate:f.result.lfjFees;
+    assert(Buffer.concat(chunks).toString().trim()===fees.unsignedTransaction);
+    await file.delete();
+  }
+  async function confirm(f,persist){
+    await field('Hash').fill(f.transactionHash);
+    await field('Wire').fill(f.signedTransaction);
+    await field('Persist').setChecked(persist);
+    assert(await field('Verify').isDisabled());
+    await field('Trust').check();
+    assert(await field('Verify').isEnabled());
+  }
+  async function cleared(){
+    assert(await field('Verify').isDisabled());
+    assert(await field('Download').isDisabled());
+    assert(!await field('Trust').isChecked());
+    assert(!await field('Wire').inputValue());
+    assert(!await field('Hash').inputValue());
+    assert(!await field('Preview').innerText());
+  }
+  async function verify(f,persist,denied=false){
+    await confirm(f,persist);
+    const request={fees:f.fees,transactionHash:f.transactionHash,bindingHash:f.result.bindingHash,
+      signedTransaction:f.signedTransaction,persistBinding:persist};
+    const verified=structuredClone(f.verified);
+    if(!persist)delete verified.signedEnvelope.bindingPersisted;
+    await action(f,'Verify',{[f.chainKey===base?'checkBaseSigned':'checkLfjSigned']:request},
+      denied?{error:f.signedTransaction}:verified,denied?403:200);
+    await page.waitForFunction(denied=>{
+      const text=document.querySelector('#evmRegStatus').textContent;
+      return denied?/失败|拒绝|无权|未通过|权限|无法确认/.test(text):text.includes('核签通过');
+    },denied);
+    assert(!await field('Wire').inputValue());
+    assert(!await field('Trust').isChecked());
+    assert(await field('Verify').isDisabled());
+    assert(await field('History').isVisible()===(!denied && persist));
+    if(!denied){
+      const status=await field('Status').innerText();
+      assert(status.includes('未广播') && status.includes(persist?'已登记':'未登记'));
+    }
+    assert(!await page.evaluate(value=>[location.href,document.documentElement.outerHTML,
+      JSON.stringify(sessionStorage),JSON.stringify(localStorage)].some(text=>text.includes(value)),f.signedTransaction));
+  }
+  for(const [chain,width,name] of [[base,1360,'desktop'],[avax,390,'mobile']]){
+    const f=registrationFixture(chain);
+    await page.setViewportSize({width,height:950});
+    await build(f);
+    await verify(f,chain===avax);
+    assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+    await panel.screenshot({path:path.join(output,name+'.png')});
+    if(chain===avax){
+      await field('History').click();
+      assert(await page.locator('#evmHistory').evaluate(node=>node.open));
+      assert.equal(await page.inputValue('#evmHistoryChain'),avax);
+    }
+  }
+  const f=registrationFixture(base);
+  await build(f);
+  await verify(f,true,true);
+  await build(f);
+  await confirm(f,true);
+  await field('Hash').fill('0x'+'7'.repeat(64));
+  assert(!await field('Trust').isChecked());
+  assert(await field('Verify').isDisabled());
+  await field('Hash').fill(f.transactionHash);
+  assert(await field('Verify').isDisabled());
+  await field('Trust').check();
+  await field('Gas').fill('550000');
+  await cleared();
+  await build(f);
+  await confirm(f,true);
+  const changed=page.waitForResponse(r=>r.url()===origin+'/alt/v1/quote-options');
+  await page.fill('#apiBase',origin+'/alt');
+  await page.dispatchEvent('#apiBase','change');
+  await changed;
+  await cleared();
+  const restored=page.waitForResponse(r=>r.url()===origin+'/v1/quote-options');
+  await page.fill('#apiBase',origin);
+  await page.dispatchEvent('#apiBase','change');
+  await restored;
+  await build(f);
+  await confirm(f,false);
+  await page.clock.fastForward(600000);
+  await cleared();
+  assert((await field('Status').innerText()).includes('过期'));
+  assert.equal(requests,9);
+  assert.equal(unexpected,0);
+  assert.equal(errors,0);
+  const report={passed:true,controlledRouter:true,builds:6,verifyOnly:1,registered:1,denied:1,
+    hashReconfirmation:true,routerReset:true,expired:true,broadcasts:0};
+  await writeFile(path.join(output,'result.json'),JSON.stringify(report,null,2));
+  console.log(JSON.stringify(report));
+}finally{
+  await browser.close();
+}

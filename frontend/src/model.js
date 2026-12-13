@@ -1506,6 +1506,250 @@ export function failedFeeText(receipt) {
 
 const isAmount = value => typeof value === 'string' && /^(0|[1-9][0-9]{0,77})$/.test(value) && BigInt(value) < (1n << 256n);
 
+function registrationCheck(ok){
+  if(!ok) throw new Error('外部交易与报价、费率或核签结果不一致');
+}
+
+export function evmRegistrationRequest(chainKey,quoteId,fees){
+  if(!['evm:8453','evm:43114'].includes(chainKey) || typeof quoteId!=='string' || !digestHex(quoteId.replace(/^xo-/,'')))
+    throw new Error('请选择支持的链并填写完整报价 ID');
+  const {gasLimit,maxFeePerGas,maxPriorityFeePerGas}=fees || {};
+  if(!unsigned64(gasLimit) || BigInt(gasLimit)<21000n || BigInt(gasLimit)>5000000n ||
+      ![maxFeePerGas,maxPriorityFeePerGas].every(isAmount) || BigInt(maxPriorityFeePerGas)>BigInt(maxFeePerGas) ||
+      BigInt(maxFeePerGas)*BigInt(gasLimit)>=(1n<<256n)) throw new Error('Gas 上限或费率无效');
+  return {[chainKey==='evm:8453'?'checkBaseFees':'checkLfjLatest']:{gasLimit,maxFeePerGas,maxPriorityFeePerGas}};
+}
+
+// These three deployed families use fixed-width ABI words. Read the recipient
+// and inclusive deadline from the actual call that the wallet will sign.
+function registrationCall(build,base,simulation){
+  const {transaction:tx,binding:b,quoteKind,executionAdapterVersion:adapter}=build;
+  const exactOut=quoteKind==='EXACT_OUT',mixed=adapter==='xone-lfj-v3/1';
+  registrationCheck((exactOut || quoteKind==='EXACT_IN') &&
+    (base ? adapter==='xone-base-v3-split/1' : mixed || adapter==='xone-lfj-single/1'));
+  const selector=base?'16b28920':mixed?(exactOut?'af8363a6':'7a420978'):'d6b59be2';
+  const count=base?9:mixed?(exactOut?9:6):7;
+  registrationCheck(typeof tx.data==='string' && tx.data.length===10+64*count &&
+    tx.data.startsWith('0x'+selector) && /^0x[0-9a-f]+$/.test(tx.data));
+  const words=tx.data.slice(10).match(/.{64}/g).map(w=>BigInt('0x'+w));
+  const caller=base?3:mixed?1:2;
+  const recipient='0x'+words[caller+1].toString(16).padStart(40,'0');
+  const expiresAtMs=Number((words.at(-1)+1n)*1000n);
+  registrationCheck(words.slice(0,caller).every(n=>n<=1n) && words[caller]===BigInt(tx.from) &&
+    evmAddress(recipient) && recipient!==tx.to && expiresAtMs>1000 && expiresAtMs<=8640000000000000 &&
+    (mixed ? b.lfj_first===Boolean(words[0]) && build.recipient===recipient :
+      exactOut===Boolean(words[0]) && b.exact_out===exactOut));
+  const tokens=base?['0x4200000000000000000000000000000000000006','0x833589fcd6edb6e08f4c7c32d4f71b54bda02913']:
+    mixed?['0x152b9d0fdc40c096757f570a51e494bd4b943e50','0x9702230a8ea53601f5cd2dc00fdbc13d4df4a8c7']:
+    ['0xb31f66aa3c1e785363f0875a1b74e27b85fd66c7','0xb97ef9ef8734c71904d8002f8b6bc66dd9c48a6e'];
+  if(!words[mixed?0:1]) tokens.reverse();
+  registrationCheck(b.allowance.token===tokens[0] &&
+    [simulation.spent,simulation.received,b.max_input,b.min_output].every(v=>isAmount(v)&&v!=='0') &&
+    BigInt(simulation.spent)<=BigInt(b.max_input) && BigInt(simulation.received)>=BigInt(b.min_output));
+  if(base){
+    registrationCheck(words[5]>0n && words[6]>0n &&
+      words[5]+words[6]===BigInt(exactOut?simulation.received:simulation.spent) &&
+      words[7]===BigInt(exactOut?b.max_input:b.min_output));
+  }else{
+    registrationCheck(simulation.spent===b.max_input && simulation.received===b.expected_output &&
+      words[caller+2]===BigInt(b.max_input) && words[mixed&&exactOut?6:count-2]===BigInt(b.min_output));
+    if(mixed){
+      registrationCheck([b.mid_input,b.mid_delivered,b.intermediate_surplus].every(isAmount) &&
+        BigInt(b.mid_input)+BigInt(b.intermediate_surplus)===BigInt(b.mid_delivered) &&
+        simulation.intermediateSurplus===b.intermediate_surplus && build.intermediateSurplusRecipient===tx.from &&
+        (!exactOut || (words[4]===BigInt(b.mid_input) && words[5]===BigInt(b.mid_delivered) &&
+          words[7]===BigInt(b.expected_output))));
+    }
+  }
+  return {recipient,expiresAtMs,tokens,mixed,words};
+}
+
+function registrationQuote(build,q,sim,{recipient,expiresAtMs,tokens,words,mixed}){
+  const b=q?.executionBinding,base=build.transaction.chain_key==='evm:8453',exactOut=build.quoteKind==='EXACT_OUT';
+  registrationCheck(b?.version==='xone-execution-binding/1' && !q.estimateOnly &&
+    q.chainKey===build.transaction.chain_key && q.quoteId===build.quoteId && q.kind===build.quoteKind && b.mode===q.kind &&
+    sameJson(q.snapshotRef,build.snapshotRef) && q.planHash===build.planHash && q.quoteViewId===build.quoteViewId &&
+    q.executionBindingHash===build.executionBindingHash && b.costsHash===build.costsHash &&
+    (q.routeSettlementHash??null)===build.routeSettlementHash &&
+    b.executionSelectionHash===(q.executionSelectionHash??null) && b.maxSellAmount===(q.maxSellAmount??null) &&
+    ['chainKey','planHash','requestHash','quoteViewId','consumedIn','grossBuyAmount','minBuyAmount','refund']
+      .every(key=>typeof q[key]==='string' && q[key] && b[key]===q[key]) &&
+    b.caller===build.transaction.from && b.recipient===recipient && b.sellToken===tokens[0] && b.buyToken===tokens[1] &&
+    Number.isSafeInteger(b.expiresAtMs) && q.validity?.expiresAtMs===b.expiresAtMs &&
+    Math.floor((b.expiresAtMs-1)/1000)===expiresAtMs/1000-1 &&
+    q.refund==='0' && q.consumedIn===sim.spent && q.grossBuyAmount===sim.received && q.minBuyAmount===build.binding.min_output &&
+    build.binding.max_input===(base && exactOut?q.maxSellAmount:q.consumedIn) &&
+    Array.isArray(q.routes) && q.routes.length===(base?2:1));
+  if(exactOut){
+    registrationCheck(q.requiredSellAmount===q.consumedIn && q.buyAmount===q.minBuyAmount &&
+      [q.maxSellAmount,q.inputBudget].every(isAmount) && BigInt(q.consumedIn)<=BigInt(q.maxSellAmount) &&
+      BigInt(q.maxSellAmount)<=BigInt(q.inputBudget));
+  }else registrationCheck(q.sellAmount===q.consumedIn && q.maxSellAmount==null);
+  if(base){
+    const pools=['0xd0b53d9277642d899df5c87a3966a349a798f224','0xb2cc224c1c9fee385f8ad6a55b4d94e92359dc59'];
+    if(words[2]) pools.reverse();
+    registrationCheck(q.routes.every((r,i)=>{
+      const edges=exactOut?r.edges:r.path?.edges;
+      return edges?.length===1 && edges[0].pool_id===pools[i] && r[exactOut?'amount_out':'amount_in']===String(words[5+i]);
+    }));
+  }else if(mixed && exactOut){
+    registrationCheck(q.routes[0].amounts?.[1]===build.binding.mid_input &&
+      (q.routes[0].intermediate_surplus?.['0xb97ef9ef8734c71904d8002f8b6bc66dd9c48a6e']??'0')===build.binding.intermediate_surplus);
+  }
+}
+
+function registrationTemplate(build,chainKey,quoteId,fees,quote){
+  evmRegistrationRequest(chainKey,quoteId,fees);
+  const base=chainKey==='evm:8453',tx=build?.transaction,b=build?.binding;
+  const sim=base?build?.baseSimulation:build?.lfjSimulation;
+  const estimate=base?build?.opFees?.estimate:build?.lfjFees;
+  const block=build?.snapshotRef?.block;
+  registrationCheck(build?.quoteId===quoteId && block?.chain_key===chainKey && evmHash(block.hash) &&
+    tx?.chain_key===chainKey && tx.value==='0' && evmAddress(tx.from) && evmAddress(tx.to) && tx.from!==tx.to &&
+    b?.executor?.target===tx.to && digestHex(b.executor.code_sha256) && sameJson(tx,b.transaction) &&
+    digestHex(build.bindingHash) && b.binding_hash===build.bindingHash && digestHex(build.planHash) &&
+    [build.executionBindingHash,build.costsHash,build.quoteViewId].every(digestHex) &&
+    (build.routeSettlementHash===null || digestHex(build.routeSettlementHash)) &&
+    b.plan_hash===build.planHash && build.deploymentVerified===true && build.requiresSignature===true &&
+    [build.ready,build.productionReady,build.verified,build.independentExecutionVerified,build.signed,build.submitted].every(v=>v===false) &&
+    !build.broadcast && !('signedTransaction' in build) && build.executorFee?.amount==='0' && build.executorFee.recipient===null &&
+    sim?.status==='SUCCEEDED' && evmHash(sim.blockHash) && estimate && unsigned64(estimate.nonce));
+  const a=b.allowance,p=build.callerApproval,c=build.callerBalance;
+  registrationCheck(a?.owner===tx.from && a.spender===tx.to && a.amount===b.max_input &&
+    [p,c].every(v=>v?.status==='SUFFICIENT' && v.owner===tx.from && v.token===a.token && v.requiredInput===a.amount) &&
+    p.bindingHash===build.bindingHash && p.spender===tx.to && [p.observedAllowance,c.observedBalance].every(
+      v=>isAmount(v) && isAmount(a.amount) && BigInt(v)>=BigInt(a.amount)));
+  const call=registrationCall(build,base,sim);
+  if(quote!==undefined) registrationQuote(build,quote,sim,call);
+  const {recipient,expiresAtMs,tokens,mixed}=call;
+  const {gasLimit,maxFeePerGas,maxPriorityFeePerGas}=fees;
+  const unsignedTransaction=unsignedEvmWire({...tx,chain_id:base?8453:43114,nonce:estimate.nonce,
+    gas_limit:gasLimit,max_fee_per_gas:maxFeePerGas,max_priority_fee_per_gas:maxPriorityFeePerGas});
+  const e=estimate;
+  registrationCheck(e.gasLimit===gasLimit && e.maxFeePerGas===maxFeePerGas && e.maxPriorityFeePerGas===maxPriorityFeePerGas &&
+    e.unsignedTransaction===unsignedTransaction && [e.totalFee,e.baseFee,e.priorityFee].every(isAmount));
+  const execution=BigInt(e.baseFee)+BigInt(e.priorityFee),reserve=BigInt(gasLimit)*BigInt(maxFeePerGas);
+  registrationCheck(execution<=reserve);
+  if(base){
+    registrationCheck(build.authority==='FIXED_BLOCK_RPC' && sim.blockHash===block.hash && build.opFees.status==='ESTIMATED' &&
+      [e.l1DataFee,e.operatorFee,e.nativeBalance,e.baseFeePerGas,e.priorityFeePerGas].every(isAmount) &&
+      unsigned64(e.gasUnits) && BigInt(e.gasUnits)>0n && BigInt(e.gasUnits)<=BigInt(gasLimit) &&
+      BigInt(e.priorityFeePerGas)<=BigInt(maxPriorityFeePerGas) &&
+      BigInt(e.priorityFeePerGas)+BigInt(e.baseFeePerGas)<=BigInt(maxFeePerGas) &&
+      BigInt(e.gasUnits)*BigInt(e.baseFeePerGas)===BigInt(e.baseFee) &&
+      BigInt(e.gasUnits)*BigInt(e.priorityFeePerGas)===BigInt(e.priorityFee) &&
+      execution+BigInt(e.l1DataFee)+BigInt(e.operatorFee)===BigInt(e.totalFee) &&
+      e.nativeBalanceCoversEstimate===(BigInt(e.nativeBalance)>=BigInt(e.totalFee)));
+  }else{
+    registrationCheck(build.authority==='LATEST_BLOCK_RPC' && sim.scope==='SINGLE_RPC_PINNED_LATEST' &&
+      sim.quoteBlockHash===block.hash && e.status==='ESTIMATED' && execution===BigInt(e.totalFee) &&
+      e.maximumFunding===String(reserve) && e.nativeBalanceCoversMaximum===true &&
+      isAmount(build.callerNativeBalance) && BigInt(build.callerNativeBalance)>=reserve);
+  }
+  const lines=[chainKey+' · '+build.quoteKind+' · '+build.executionAdapterVersion,
+    '付款 '+tx.from,'执行器 '+tx.to,'收款 '+recipient,'交易 '+tokens.join(' → '),
+    '模拟支出 '+sim.spent+' · 模拟到账 '+sim.received+'（代币最小单位）',
+    '最高输入 '+b.max_input+' · 最低到账 '+b.min_output,
+    '预估网络费 '+e.totalFee+' wei · nonce '+e.nonce,
+    (base?'报价区块 ':'复查区块 ')+sim.blockHash,
+    '执行器有效期至 '+new Date(expiresAtMs-1000).toISOString()+'（含该秒）'];
+  if(mixed) lines.push('中间币退款 '+b.intermediate_surplus+'（最小单位）');
+  if(base && !e.nativeBalanceCoversEstimate) lines.push('原生币余额不足以覆盖预估网络费');
+  if(!base) lines.push('网络费最高预留 '+e.maximumFunding+' wei');
+  return {text:lines.join('\n'),unsignedTransaction,bindingHash:build.bindingHash,expiresAtMs};
+}
+
+export function evmRegistrationPreview(result,chainKey,quoteId,fees,quote){
+  registrationCheck(result && result.signedEnvelope===undefined);
+  return registrationTemplate(result,chainKey,quoteId,fees,quote);
+}
+
+// All three supported calls exceed 55 bytes. Compare the original nine RLP
+// fields byte for byte. Router separately recovers the signer and hashes the wire.
+function registrationPayload(wire){
+  registrationCheck(typeof wire==='string' && wire.length<=2050 && /^0x02f[89](?:[0-9a-f]{2})+$/.test(wire));
+  const offset=wire[5]==='8'?8:10;
+  const length=parseInt(wire.slice(6,offset),16);
+  registrationCheck(length>55 && (length>255)===(offset===10) && wire.length===offset+2*length);
+  return wire.slice(offset);
+}
+
+function checkSignedFields(unsigned,signed){
+  const payload=registrationPayload(unsigned),actual=registrationPayload(signed);
+  registrationCheck(actual.startsWith(payload));
+  let suffix=actual.slice(payload.length);
+  registrationCheck(['80','01'].includes(suffix.slice(0,2)));
+  suffix=suffix.slice(2);
+  const order=0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
+  for(const limit of [order-1n,order/2n]){
+    const tag=parseInt(suffix.slice(0,2),16);
+    registrationCheck(tag>0 && tag<=160 && tag!==128);
+    const size=tag<128?1:tag-128;
+    if(tag>=128) suffix=suffix.slice(2);
+    const value=suffix.slice(0,size*2);
+    registrationCheck(value.length===size*2 && !value.startsWith('00') && (tag!==129 || parseInt(value,16)>=128) &&
+      BigInt('0x'+value)<=limit);
+    suffix=suffix.slice(size*2);
+  }
+  registrationCheck(suffix==='');
+}
+
+export function evmRegistrationRequestSigned(result,chainKey,quoteId,fees,transactionHash,signedTransaction,persistBinding){
+  const preview=evmRegistrationPreview(result,chainKey,quoteId,fees);
+  registrationCheck(evmHash(transactionHash) && typeof persistBinding==='boolean');
+  checkSignedFields(preview.unsignedTransaction,signedTransaction);
+  const params=evmRegistrationRequest(chainKey,quoteId,fees);
+  return {[chainKey==='evm:8453'?'checkBaseSigned':'checkLfjSigned']:{
+    fees:params.checkBaseFees || params.checkLfjLatest,bindingHash:preview.bindingHash,transactionHash,signedTransaction,persistBinding}};
+}
+
+function checkBaseSignedCost(f,e){
+  const c=f?.cost;
+  registrationCheck(evmHash(f?.depositHash) && c?.model_version==='xone-op-chain-cost/1' &&
+    [c.execution_fee,c.l1_data_fee,c.operator_gas_limit_reserve,c.gross_charge,c.maximum_funding,c.upfront_charge,
+      c.execution_gas_refund,c.operator_gas_refund,c.total_gas_refund].every(isAmount) &&
+    c.base_fee_to_vault===e.baseFee && c.priority_fee_to_beneficiary===e.priorityFee && c.operator_fee===e.operatorFee);
+  const limit=BigInt(e.gasLimit),used=BigInt(e.gasUnits),price=BigInt(e.baseFeePerGas)+BigInt(e.priorityFeePerGas);
+  const execution=BigInt(e.baseFee)+BigInt(e.priorityFee),data=BigInt(c.l1_data_fee);
+  const operator=BigInt(e.operatorFee),reserve=BigInt(c.operator_gas_limit_reserve),refund=reserve-operator;
+  // Jovian charges gas * 100 * u32 scalar + u64 constant. The same
+  // parameters must explain both the used-gas charge and the limit reserve.
+  const maxScalar=(1n<<32n)-1n,affordable=operator/(used*100n);
+  const scalar=limit===used?(affordable>maxScalar?maxScalar:affordable):refund/((limit-used)*100n);
+  const constant=operator-used*100n*scalar;
+  const maximum=limit*BigInt(e.maxFeePerGas)+data+reserve;
+  registrationCheck(scalar>=0n && scalar<=maxScalar && constant>=0n && constant<(1n<<64n) &&
+    reserve===limit*100n*scalar+constant && c.effective_gas_price===String(price) &&
+    BigInt(c.execution_fee)===execution && BigInt(c.gross_charge)===execution+data+operator &&
+    BigInt(c.maximum_funding)===maximum && BigInt(c.upfront_charge)===limit*price+data+reserve &&
+    BigInt(c.execution_gas_refund)===limit*price-execution && BigInt(c.operator_gas_refund)===refund &&
+    BigInt(c.total_gas_refund)===limit*price-execution+refund &&
+    f.nativeBalanceCoversMaximum===(BigInt(e.nativeBalance)>=maximum));
+}
+
+export function evmRegistrationResult(verified,result,chainKey,quoteId,fees,transactionHash,persistBinding){
+  const preview=evmRegistrationPreview(result,chainKey,quoteId,fees);
+  const checked=registrationTemplate(verified,chainKey,quoteId,fees);
+  const envelope=verified.signedEnvelope;
+  registrationCheck(checked.bindingHash===preview.bindingHash && checked.unsignedTransaction===preview.unsignedTransaction &&
+    sameJson(verified.binding,result.binding) && sameJson(verified.snapshotRef,result.snapshotRef) &&
+    ['quoteKind','planHash','quoteViewId','executionBindingHash','costsHash','routeSettlementHash']
+      .every(k=>verified[k]===result[k]) &&
+    evmHash(transactionHash) && envelope?.transactionHash===transactionHash && envelope.signatureVerified===true &&
+    envelope.templateMatched===true && typeof persistBinding==='boolean' &&
+    envelope.bindingPersisted===(persistBinding?true:undefined));
+  const lines=['核签通过 · '+(persistBinding?'已登记':'未登记')+' · 未广播','交易哈希 '+transactionHash,checked.text];
+  if(chainKey==='evm:8453'){
+    const f=envelope.fees,c=f?.cost;
+    registrationCheck(envelope.feeModel==='JOVIAN' && envelope.feeStatus==='ESTIMATED' && envelope.feeAuthority===verified.authority &&
+      sameJson(verified.opFees,result.opFees));
+    checkBaseSignedCost(f,verified.opFees.estimate);
+    lines.push('签名后预估网络费 '+c.gross_charge+' wei · 最高资金需求 '+c.maximum_funding+' wei',
+      f.nativeBalanceCoversMaximum?'原生币余额覆盖最高需求':'原生币余额不足以覆盖最高需求');
+  }else registrationCheck(envelope.scope==='LOCAL_TYPE_2_ENVELOPE');
+  return lines.join('\n');
+}
+
 export const evmReceiptStates=Object.freeze({
   REGISTERED:'已登记，发送情况未知', NOT_OBSERVED:'节点未观察到交易', PENDING:'待打包',
   SUCCESS:'执行成功', REVERTED:'执行回滚'

@@ -1,5 +1,5 @@
 import {createWalletRegistry,connectWallet,signPreparedTransaction} from './wallet.js';
-import {evmTrackedPageMatches, evmReceiptText, evmReceiptStates, receiptStates as states, trackedPageMatches, trackedReceiptMatches, executionBindingMatches, executionBindingRows, headPolicy, encodeQuoteRequest, parseQuoteResponse, quoteFreshnessMatches, quoteFreshnessRows, quoteRequest, quoteStateMessage, quoteBudgetText, retryAfterSeconds, quoteVerificationMatches, quoteFeesMatch, quoteFeeRows, sharedSingleRouteRows, orderedSingleRouteRows, solanaSingleRouteRows, quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, tridentBuildAvailable, tridentBuildMatches, singleBuildAvailable, singleBuildMatches, encodeTransactionTemplate, estimateCandidatePools, poolQuoteModes, poolCombinationText, poolSnapshotPath, poolSnapshotMatches, snapshotView, snapshotHistoryGaps, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, solanaPreparationMatches, solanaPriorityText, solanaAtomicPreparationAvailable, solanaAtomicPreparationMatches, solanaAtomicSimulationAvailable, evmPreparationPools, evmPreparationMatches, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=evm-history';
+import {evmRegistrationRequest, evmRegistrationPreview, evmRegistrationRequestSigned, evmRegistrationResult, evmTrackedPageMatches, evmReceiptText, evmReceiptStates, receiptStates as states, trackedPageMatches, trackedReceiptMatches, executionBindingMatches, executionBindingRows, headPolicy, encodeQuoteRequest, parseQuoteResponse, quoteFreshnessMatches, quoteFreshnessRows, quoteRequest, quoteStateMessage, quoteBudgetText, retryAfterSeconds, quoteVerificationMatches, quoteFeesMatch, quoteFeeRows, sharedSingleRouteRows, orderedSingleRouteRows, solanaSingleRouteRows, quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, tridentBuildAvailable, tridentBuildMatches, singleBuildAvailable, singleBuildMatches, encodeTransactionTemplate, estimateCandidatePools, poolQuoteModes, poolCombinationText, poolSnapshotPath, poolSnapshotMatches, snapshotView, snapshotHistoryGaps, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, solanaPreparationMatches, solanaPriorityText, solanaAtomicPreparationAvailable, solanaAtomicPreparationMatches, solanaAtomicSimulationAvailable, evmPreparationPools, evmPreparationMatches, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=evm-registration';
 const $ = id => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 const state = {metadata:{chains:[]}, optionsSeq:0, quoteSeq:0, prepareSeq:0, estimating:false, estimate:null, quote:null, preparation:null, transactionTemplate:null, independent:null, independentAbort:null, timer:null, debounce:null, optionsAbort:null, quoteAbort:null, prepareAbort:null};
@@ -63,6 +63,7 @@ function resetPreparation(message='') {
   $('preparation').textContent=message;
 }
 function invalidateExecution(message='') {
+  invalidateCurrentRegistration();
   const hadQuote=Boolean(state.quote);
   state.quote=null;
   resetPreparation(message);
@@ -76,6 +77,7 @@ function invalidateExecution(message='') {
   updateExecutionButton();
 }
 function invalidate(message='输入或状态已变化，请重新计算') {
+  invalidateCurrentRegistration();
   $('stateNotice').textContent='';
   ++state.quoteSeq;
   state.quoteAbort?.abort();
@@ -781,6 +783,7 @@ function connectionChanged() {
   clearReceiptContext();
   resetHistory();
   resetEvmHistory();
+  clearRegistration();
   state.optionsAbort?.abort();
   invalidate();
   state.metadata={chains:[]};
@@ -1195,5 +1198,202 @@ for(const id of ['evmHistoryNext','evmHistoryContinue']){
     if(next) queryEvmHistory([...evmHistory.cursors,next],id==='evmHistoryContinue');
   });
 }
+// External-wallet handoff is independent of the Solana signing state. Keep
+// only the unsigned build in memory. Never put the wire into a status message.
+const reg=id=>$('evmReg'+id);
+const registration={pending:null,build:null,quote:null,expiry:null};
+function registrationControls(){
+  const busy=Boolean(registration.pending), ready=Boolean(registration.build) && !busy;
+  reg('Build').disabled=busy;
+  for(const id of ['Download','Hash','Wire','Persist']) reg(id).disabled=!ready;
+  reg('Trust').disabled=!ready || !reg('Hash').value.trim() || !reg('Wire').value;
+  reg('Verify').disabled=reg('Trust').disabled || !reg('Trust').checked;
+  reg('Verify').textContent=reg('Persist').checked?'核签并登记':'仅核签';
+}
+function clearRegistration(message=''){
+  const uncertain=registration.pending && registration.build && reg('Persist').checked;
+  registration.pending?.abort();
+  clearTimeout(registration.expiry);
+  registration.pending=null;
+  registration.build=null;
+  registration.quote=null;
+  reg('Hash').value='';
+  reg('Wire').value='';
+  reg('Trust').checked=false;
+  reg('Persist').checked=false;
+  reg('Preview').textContent='';
+  reg('Address').textContent='';
+  reg('Status').textContent=uncertain
+    ? message+' 登记请求可能已送达，请到原 Router 的登记列表核对。' : message;
+  reg('History').hidden=true;
+  registrationControls();
+}
+function invalidateCurrentRegistration(){
+  if(registration.quote) clearRegistration('当前交易报价已失效，请重新取价。');
+}
+function registrationRouter(){
+  try{
+    const address=base(), url=new URL(address);
+    if(url.protocol==='https:' || ['127.0.0.1','[::1]','localhost'].includes(url.hostname)) return address;
+  }catch{ /* An incomplete Router address is never a valid destination. */ }
+  return null;
+}
+function registrationTerms(){
+  return {
+    chainKey:reg('Chain').value, quoteId:reg('Quote').value.trim(),
+    fees:{gasLimit:reg('Gas').value.trim(),maxFeePerGas:reg('MaxFee').value.trim(),
+      maxPriorityFeePerGas:reg('Priority').value.trim()}
+  };
+}
+function registrationCurrent(build){
+  if(!build || registration.pending) return false;
+  if(build.connection!==connectionRevision || build.connection.key!==connectionKey() ||
+      JSON.stringify(registrationTerms())!==JSON.stringify(build.terms)){
+    clearRegistration('交易条件已变化，请重新复查。');
+    return false;
+  }
+  if(Date.now()>=build.expiresAtMs){
+    clearRegistration('交易已过期，请重新取价。');
+    return false;
+  }
+  return true;
+}
+reg('Current').addEventListener('click',()=>{
+  clearRegistration();
+  const q=state.quote;
+  if(!q?.quoteId || q.estimateOnly || !['evm:8453','evm:43114'].includes(q.chainKey) ||
+     !Number.isSafeInteger(q.validity?.expiresAtMs) || templateExpired(q)){
+    reg('Status').textContent='请先获取有效的 Base 或 Avalanche 交易报价。';
+    return;
+  }
+  if(reg('Chain').value!==q.chainKey){
+    for(const id of ['Gas','MaxFee','Priority']) reg(id).value='';
+  }
+  reg('Chain').value=q.chainKey;
+  reg('Quote').value=q.quoteId;
+  registration.quote=q;
+});
+for(const id of ['Quote','Gas','MaxFee','Priority','Chain','apiBase','apiToken']){
+  const field=id.startsWith('api')?$(id):reg(id);
+  field.addEventListener('input',()=>clearRegistration());
+}
+for(const id of ['Hash','Wire','Persist']){
+  reg(id).addEventListener('input',()=>{
+    reg('Trust').checked=false;
+    reg('Status').textContent='';
+    reg('History').hidden=true;
+    registrationControls();
+  });
+}
+reg('Trust').addEventListener('change',registrationControls);
+window.addEventListener('pagehide',()=>clearRegistration());
+reg('Download').addEventListener('click',()=>{
+  const build=registration.build;
+  if(!registrationCurrent(build)) return;
+  const url=URL.createObjectURL(new Blob([build.preview.unsignedTransaction],{type:'text/plain'}));
+  const link=document.createElement('a');
+  link.href=url;
+  link.download='xone-unsigned-'+build.terms.quoteId+'.txt';
+  link.click();
+  setTimeout(()=>URL.revokeObjectURL(url),1000);
+});
+reg('History').addEventListener('click',()=>{
+  evmChain.value=reg('Chain').value;
+  resetEvmHistory();
+  $('evmHistory').open=true;
+  $('evmHistoryLoad').focus();
+});
+
+async function registrationAction(verify){
+  if(registration.pending || connectionKey()!==connectionRevision.key) return;
+  if(coolingDown()){reg('Status').textContent='Router 正在限流，请稍后重试。';return;}
+  if(!verify) clearRegistration();
+  const build=registration.build, connection=connectionRevision;
+  const terms=registrationTerms(), {chainKey,quoteId,fees}=terms;
+  const hash=reg('Hash').value.trim(), persist=reg('Persist').checked;
+  if(verify && (!registrationCurrent(build) || !reg('Trust').checked)) return;
+  const controller=new AbortController();
+  const current=()=>registration.pending===controller && connection===connectionRevision &&
+    connection.key===connectionKey() && JSON.stringify(terms)===JSON.stringify(registrationTerms());
+  const timeout=setTimeout(()=>controller.abort(),65000);
+  let sent=false;
+  try{
+    const address=registrationRouter();
+    if(!address){
+      clearRegistration('仅支持 HTTPS 或本机回环地址的 HTTP Router。');
+      return;
+    }
+    const quote=state.quote?.quoteId===quoteId ? state.quote : null;
+    if(verify && quote!==registration.quote){
+      clearRegistration('当前交易报价已变化，请重新复查。');
+      return;
+    }
+    if(quote && (quote.chainKey!==chainKey || templateExpired(quote))){
+      clearRegistration('当前交易报价已过期或网络不一致，请重新取价。');
+      return;
+    }
+    registration.quote=quote;
+    registration.pending=controller;
+    reg('History').hidden=true;
+    const body=verify
+      ? evmRegistrationRequestSigned(build.result,chainKey,quoteId,fees,hash,reg('Wire').value,persist)
+      : evmRegistrationRequest(chainKey,quoteId,fees);
+    reg('Wire').value='';
+    reg('Trust').checked=false;
+    registrationControls();
+    reg('Status').textContent=verify?'正在核验外部签名…':'正在复查交易和费用…';
+    sent=true;
+    const result=await request('/v1/quotes/'+encodeURIComponent(quoteId)+'/build',{
+      method:'POST',body:JSON.stringify(body),signal:controller.signal,isCurrent:current
+    });
+    if(!current()) return;
+    if(verify && Date.now()>=build.expiresAtMs){
+      clearRegistration('交易已过期，请重新取价。');
+      return;
+    }
+    if(verify){
+      const text=evmRegistrationResult(result,build.result,chainKey,quoteId,fees,hash,persist);
+      registration.pending=null;
+      clearRegistration(text);
+      reg('History').hidden=!persist;
+      return;
+    }
+    const preview=evmRegistrationPreview(result,chainKey,quoteId,fees,quote??undefined);
+    if(quote && (result.planHash!==quote.planHash || result.executionBindingHash!==quote.executionBindingHash ||
+        result.snapshotRef?.block?.hash!==quote.snapshotRef?.block?.hash)){
+      clearRegistration('构建结果与当前报价不一致，请重新取价。');
+      return;
+    }
+    const expiresAtMs=Math.min(preview.expiresAtMs,quote?.validity.expiresAtMs??Infinity);
+    if(!Number.isSafeInteger(expiresAtMs) || expiresAtMs<=Date.now()){
+      clearRegistration('交易已过期，请重新取价。');
+      return;
+    }
+    registration.build={result,terms,connection,preview,expiresAtMs};
+    registration.expiry=setTimeout(()=>clearRegistration('交易已过期，请重新取价。'),
+      Math.min(2147483647,expiresAtMs-Date.now()));
+    const scope=quote?'已对照当前交易报价。':
+      '没有对应的本地交易报价，仅按 Router 返回的模板核验。请对照原始报价核对付款人、收款人、币种和收付金额。';
+    reg('Preview').textContent=scope+'\n'+preview.text+'\n交易截止时间 '+new Date(expiresAtMs).toLocaleString('zh-CN',{hour12:false});
+    reg('Address').textContent='核验 Router '+address;
+    reg('Status').textContent='请在外部钱包核对未签名交易。';
+  }catch{
+    if(!current()) return;
+    reg('Status').textContent=!sent
+      ? (verify?'交易哈希或已签名交易与模板不符，请核对。':'请核对交易报价 ID、网络和 Gas 费用参数。')
+      : verify ? '请求失败或无法确认核签结果。'+(persist?'请先在交易列表核对是否已登记。':'')
+        : '无法确认交易与费用，请核对报价有效期、网络、余额与授权。';
+  }finally{
+    clearTimeout(timeout);
+    if(registration.pending===controller){
+      registration.pending=null;
+      reg('Wire').value='';
+      reg('Trust').checked=false;
+      registrationControls();
+    }
+  }
+}
+reg('Build').addEventListener('click',()=>registrationAction(false));
+reg('Verify').addEventListener('click',()=>registrationAction(true));
 resetEvmHistory();
 loadOptions();

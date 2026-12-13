@@ -1513,7 +1513,7 @@ async fn verify_base_signed(
     persist["persistBinding"] = json!(true);
     let body = json!({"checkBaseSigned":persist});
     let registered = base_post(api, q, body.clone(), 200, None).await;
-    let saved = signed_binding::registered(api, &before, &signed, &registered);
+    let saved = signed_binding::registered(api, &before, q, build, &signed, &checked, &registered);
     let retry = base_post(api, q, body, 200, None).await;
     assert_eq!(retry["signedEnvelope"], registered["signedEnvelope"]);
     assert!(signed_binding::saved(api) == saved);

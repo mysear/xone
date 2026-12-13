@@ -18,7 +18,15 @@ pub fn saved(api: &Api) -> String {
     fs::read_to_string(&api.config.config.api.transaction_receipt_journal).unwrap()
 }
 
-pub fn registered(api: &Api, before: &str, signed: &Value, response: &Value) -> String {
+pub fn registered(
+    api: &Api,
+    before: &str,
+    quote: &Value,
+    build: &Value,
+    signed: &Value,
+    checked: &Value,
+    response: &Value,
+) -> String {
     let envelope = &response["signedEnvelope"];
     assert_eq!(envelope["bindingPersisted"], true);
     assert_eq!(envelope["transactionHash"], signed["transactionHash"]);
@@ -28,6 +36,21 @@ pub fn registered(api: &Api, before: &str, signed: &Value, response: &Value) -> 
     assert_eq!(appended.lines().count(), 1);
     let wire = signed["signedTransaction"].as_str().unwrap();
     assert!(!after.contains(&wire[wire.len() - 48..]));
+    // Exercise the web client against the exact temporary wallet request.
+    // Keep the wire in memory and never print the request on assertion failure.
+    if let Some(script) = std::env::var_os("XONE_EVM_REGISTRATION_CHECK") {
+        use std::process::{Command, Stdio};
+        let mut child = Command::new("node")
+            .arg(script)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let sample = serde_json::json!({
+            "quote":quote, "build":build, "signed":signed, "checked":checked, "registered":response
+        });
+        serde_json::to_writer(child.stdin.take().unwrap(), &sample).unwrap();
+        assert!(child.wait().unwrap().success());
+    }
     after
 }
 
