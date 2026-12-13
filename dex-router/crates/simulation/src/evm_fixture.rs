@@ -2,6 +2,8 @@
 //! Source H and execution H+1 are distinct. Probes discard their state; only swap effects commit.
 mod approval;
 mod arbitrum;
+mod pancake;
+pub use pancake::{simulate_pancake_v3, PANCAKE_V3_SIMULATOR_VERSION};
 pub use arbitrum::{ARBITRUM_ONE_GENESIS, ARBITRUM_V3_LOCAL_FORK, ARBITRUM_V3_SIMULATOR_VERSION};
 mod singleton;
 mod trident;

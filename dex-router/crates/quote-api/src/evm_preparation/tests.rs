@@ -7,6 +7,8 @@ mod prepared_signing;
 
 #[path = "pancake_observation.rs"]
 mod pancake_observation;
+#[path = "pancake_revm.rs"]
+mod pancake_revm;
 #[path = "pancake_rpc.rs"]
 mod pancake_rpc;
 use pancake_rpc::Mode;
@@ -221,6 +223,7 @@ async fn pancake_preparations(with_vm: bool) {
         .unwrap(),
     );
     let mut cases = Vec::new();
+    let mut selections = Vec::new();
     let mut registrations = with_vm.then(pancake_observation::Registrations::new);
     // Resolve the code before constructing the snapshot or starting a quote.
     let (codes, base_fee) = if with_vm {
@@ -374,6 +377,9 @@ async fn pancake_preparations(with_vm: bool) {
                 registrations
                     .register(&api, &rpc, &path, &signed, &verified, &case)
                     .await;
+                // The next preparation invalidates this cache entry. Keep the
+                // original Rust plan and view outside the Node round trip.
+                selections.push(selected);
                 cases.push(case);
             }
             rpc.expect(&quote, &binding, Mode::Allowance);
@@ -414,6 +420,7 @@ async fn pancake_preparations(with_vm: bool) {
         assert_eq!(cases.len(), 4);
         let report = run_vm(&json!({"pool":pool,"timestamp":ts/1000,"cases":cases,"wallet":true}));
         check_vm_report(&report, &cases, &pool);
+        pancake_revm::check(&selections, &tokens, &cases, &report);
         eprintln!("Pancake prepared VM passed 4 signed swaps and 4 allowance reverts");
         eprintln!("Pancake wallet preflight accepted 4 signatures and rejected 24 state changes");
         // Receipt lookup must work independently of the quote and preparation.

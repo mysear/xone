@@ -2344,6 +2344,12 @@ Base 双池与 Avalanche 单池、双跳核签请求支持 `persistBinding`。�
 
 [统一验收](integration/artifacts/local/execution-round58.gWYFa5/finalvm266.log)双向 ExactIn、ExactOut 共 4 笔成交、4 笔授权不足回滚、24 次拒签。覆盖 nonce、双向工厂映射、LM、授权和余额。ExactOut 实扣 10032、上限 10083，单独降低余额或授权至 10082 时模拟仍成功，签名请求为零。独立核对 8 份回执和 4 份登记一致。[Rust 常规](integration/artifacts/local/execution-round58.gWYFa5/finalrust266.log)5 项、[前端](integration/artifacts/local/execution-round58.gWYFa5/finalcheck266.log)139 项、[钱包模拟](integration/artifacts/local/execution-round58.gWYFa5/finalwallet266.log)4 组成功和 156 项拒绝、[浏览器回归](integration/artifacts/local/execution-round58.gWYFa5/finalvm266-browser/result.json)通过。
 
+### 真实兑换第五十九轮（2026-12-13）
+
+新增 [Pancake V3 单池 REVM 执行](dex-router/crates/simulation/src/evm_fixture/pancake.rs)。[验收程序](dex-router/crates/quote-api/src/evm_preparation/pancake_revm.rs)从 Rust 原报价计划重建交易，使用 Ganache 成交前的账户、合约和显式存储槽独立执行。核对双向工厂映射、无 LM、费用、预言机、tick 与位图、资金、授权、成交事件和池余额。余额或授权不足时保留已发生的读取和 Gas 用量。两套引擎共用受控 Shanghai 规则和测试代币，来源标记为 `PROVIDED_LOCAL_STATE`，不证明 BSC 主网状态。当前交付为模拟库和跨引擎验收，尚未接入 Router 在线独立执行进程，生产准入关闭。
+
+[统一专项](integration/artifacts/local/execution-round59.5bpPri/finalvm267.log)双向 ExactIn 和 ExactOut 共 4 笔的输出、实扣、实收、日志摘要、Gas、费用和 nonce 一致，[独立核账摘要](integration/artifacts/local/execution-round59.5bpPri/finalvm267/pancake-revm.json)区分 ExactOut 未用预算 51 和实际退款 0。36 项异常均按预期分类拒绝，另有 Ganache 4 笔授权不足回滚、钱包 24 次拒签。[模拟库](integration/artifacts/local/execution-round59.5bpPri/finalsim267.log)25 项通过、6 项默认忽略，[Pancake 常规](integration/artifacts/local/execution-round59.5bpPri/finalrust267.log)5 项及[浏览器](integration/artifacts/local/execution-round59.5bpPri/finalvm267-browser/result.json)回归通过。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

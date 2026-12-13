@@ -148,3 +148,22 @@ unit below the input ceiling. The simulated swap still succeeds at the quoted
 debit, but the wallet must reject both requests before signing.
 The revert check reuses the earlier signature in the isolated VM only.
 The run does not send a transaction to BSC or attest real BSC finality.
+
+### Replaying the prepared swap in REVM
+
+The same test also runs the Rust simulator on the original quote plan and
+the local pre-swap accounts. Ganache supplies the contract code and storage
+values. The Rust side reconstructs the swap from the plan and checks its
+execution against the Ganache receipt. Missing state must fail the replay,
+including a missing slot whose expected value is zero.
+
+Inspect `$XONE_PANCAKE_PREP_DIR/pancake-revm.json` for the four replay
+summaries. Match each transaction hash to the Ganache receipt and compare
+the log digest, gas used, caller debit, recipient credit and native fee.
+For exact output, the unused input stays with the caller. It is recorded
+separately from a refund.
+
+Both engines use Shanghai rules for this controlled comparison. The fixture
+uses the quote's synthetic source block and a child execution environment.
+It does not prove a BSC state root or reproduce the BSC mainnet fork rules.
+The HTTP preparation and production verification flags remain unchanged.

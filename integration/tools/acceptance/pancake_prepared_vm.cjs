@@ -101,6 +101,55 @@ function checkLogs(logs, pool, sell, buy, owner, recipient, dx, dy) {
   assert.deepEqual([BigInt(a),BigInt(b)], sell === pool.token0 ? [dx,-dy] : [-dy,dx]);
 }
 
+// Replay the mined transaction with a second engine. The trace selects keys
+// only. Every value, including explicit zeros, comes from its local parent.
+// The local parent is projected onto the synthetic preparation anchor H.
+async function fixtureState({rpc, read, parent, block, p, contracts, pool, image, owner, recipient, accessed}) {
+  const height = parent.number;
+  assert.equal((await rpc('eth_getBlockByNumber',height,false)).hash, block.parentHash);
+  const keys = new Map([...contracts.keys()].map(addr => [addr,new Set()]));
+  for (const [target,key] of accessed.values()) keys.get(target).add(key);
+  for (const key of Object.keys(image.storage)) keys.get(pool.pool_id).add(key);
+  keys.get(router).add(word(0));
+  for (const [a,b] of [[pool.token0,pool.token1],[pool.token1,pool.token0]]) {
+    keys.get(factory).add(slot(pool.fee_numerator, slot(b, slot(a, 2))));
+    for (const account of [owner,recipient,pool.pool_id,router]) keys.get(a).add(slot(account,0));
+    keys.get(a).add(slot(router,slot(owner,1)));
+  }
+  const accounts = [];
+  for (const addr of new Set([...contracts.keys(),owner,recipient,block.miner])) {
+    const code = await rpc('eth_getCode',addr,height);
+    assert.equal(code, contracts.get(addr) ?? '0x');
+    const nonce = Number(await rpc('eth_getTransactionCount',addr,height));
+    assert(Number.isSafeInteger(nonce));
+    const balance = BigInt(await rpc('eth_getBalance',addr,height)).toString();
+    const storage = [];
+    for (const key of [...(keys.get(addr) ?? [])].sort()) {
+      const value = word(await read(addr,key,height));
+      if (addr === pool.pool_id && Object.hasOwn(image.storage,key)) assert.equal(value,image.storage[key]);
+      storage.push({slot:key,value});
+    }
+    // In this isolated VM only contracts and the funded caller were installed.
+    const exists = code !== '0x' || nonce !== 0 || balance !== '0';
+    accounts.push({address:addr,exists,balance,nonce,code,storage});
+  }
+  const header = tag => p.rpcObservations.find(r => r.method === 'eth_getBlockByNumber' && r.params[0] === tag).result;
+  const h = p.snapshotRef.block.number_or_slot;
+  const anchor = header(hexValue(h));
+  assert.equal(anchor.hash,p.snapshotRef.block.hash);
+  assert.equal(anchor.baseFeePerGas,parent.baseFeePerGas);
+  return {
+    schema_version:1,
+    state_anchor:{chain_key:'evm:56',block_number:h,block_hash:anchor.hash,parent_hash:anchor.parentHash,
+      timestamp:Number(anchor.timestamp),genesis_hash:header('0x0').hash,state_root:anchor.stateRoot,
+      base_fee_per_gas:BigInt(anchor.baseFeePerGas).toString()},
+    execution_environment:{chain_id:56,fork:'shanghai',block_number:h+1,block_hash:block.hash,parent_hash:anchor.hash,
+      timestamp:Number(block.timestamp),coinbase:block.miner,gas_limit:Number(block.gasLimit),
+      base_fee:BigInt(block.baseFeePerGas).toString(),prevrandao:block.mixHash},
+    accounts,block_hashes:[{number:h,hash:anchor.hash}]
+  };
+}
+
 async function run({pool, timestamp, cases, wallet = false}) {
   stage = 'image';
   const image = poolImage(pool, timestamp);
@@ -139,11 +188,12 @@ async function run({pool, timestamp, cases, wallet = false}) {
     const sentinel = (1n << 256n) - 1n;
     await set(router, 0, sentinel);
     await rpc('evm_mine', {blocks:160});
-    const writes = new Map();
+    const writes = new Map(), accessed = new Map();
     raw.on('ganache:vm:tx:step', ({data}) => {
-      if (data.opcode.name !== 'SSTORE') return;
+      if (data.opcode.name !== 'SSTORE' && data.opcode.name !== 'SLOAD') return;
       const target = address(data.address), key = word(data.stack.at(-1));
-      writes.set(target + key, [target, key]);
+      accessed.set(target + key, [target, key]);
+      if (data.opcode.name === 'SSTORE') writes.set(target + key, [target, key]);
     });
     for (const row of cases) {
       const {quote:q, prepared:p, signedTransaction, transactionHash, recipient} = row;
@@ -231,6 +281,7 @@ async function run({pool, timestamp, cases, wallet = false}) {
         }
         stage = 'mining';
         writes.clear();
+        accessed.clear();
         const c = {balances, signedTransaction:wire, hash:transactionHash};
         const {block, rows:[{transaction, receipt, before, after}]} = await mineOrders(
           rpc, new Map([[transactionHash, {c, success}]]), timestamp);
@@ -259,7 +310,9 @@ async function run({pool, timestamp, cases, wallet = false}) {
         }
         assert.deepEqual(after, expected);
         if (success) {
-          results.push({transactionHash, kind:q.kind, zeroForOne:sell===pool.token0,
+          stage = 'fixture prestate';
+          const fixture = await fixtureState({rpc, read, parent, block, p, contracts, pool, image, owner, recipient, accessed});
+          results.push({transactionHash, kind:q.kind, zeroForOne:sell===pool.token0, fixture,
             gasUsed:String(gas), fee:String(fee), spent:String(before.sell-after.sell),
             received:String(after.buy-before.buy), remaining:String(after.sell)});
         } else {

@@ -5,12 +5,17 @@ use xone_domain::{
     v3_oracle::{tick_cumulative, V3OracleObservation},
 };
 
-fn pack(word: &mut [u8; 32], offset: usize, bytes: &[u8]) {
+pub(super) fn pack(word: &mut [u8; 32], offset: usize, bytes: &[u8]) {
     let end = word.len() - offset;
     word[end - bytes.len()..end].copy_from_slice(bytes);
 }
 
-fn pack_amount(word: &mut [u8; 32], offset: usize, width: usize, value: &Amount) -> Result<()> {
+pub(super) fn pack_amount(
+    word: &mut [u8; 32],
+    offset: usize,
+    width: usize,
+    value: &Amount,
+) -> Result<()> {
     pack(
         word,
         offset,
@@ -19,7 +24,7 @@ fn pack_amount(word: &mut [u8; 32], offset: usize, width: usize, value: &Amount)
     Ok(())
 }
 
-fn pack_cumulative(word: &mut [u8; 32], offset: usize, value: &str) -> Result<()> {
+pub(super) fn pack_cumulative(word: &mut [u8; 32], offset: usize, value: &str) -> Result<()> {
     let raw = tick_cumulative(value)
         .map_err(|error| failure(SimulationBindingMismatch, "v3_tick_cumulative", error))?;
     pack(word, offset, &raw.to_be_bytes()[1..]);
@@ -37,7 +42,7 @@ fn tick_slot(tick: i32) -> U256 {
     U256::from_be_slice(keccak256(key).as_slice())
 }
 
-fn observation_word(observation: &V3OracleObservation) -> Result<U256> {
+pub(super) fn observation_word(observation: &V3OracleObservation) -> Result<U256> {
     let mut word = [0u8; 32];
     pack(&mut word, 0, &observation.block_timestamp.to_be_bytes());
     pack_cumulative(&mut word, 4, &observation.tick_cumulative)?;
