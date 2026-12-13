@@ -445,6 +445,23 @@ done
 
 双节点回放将成功和回滚快照作为同笔交易的两条分支，使用模拟的 `latest` 和 `finalized` 标签。查看 `v3-witness.json` 中的标签落后、重新收录、回执消失和节点分歧场景。该回放未访问外部节点。
 
+#### 在隔离链上执行浏览器下载的已签交易
+
+在上节相同环境中运行以下命令。需要可用的 Playwright 和 Chrome。两个模式都只使用进程内的 Ganache 测试账户和回环 Router。
+
+```bash
+out=$(mktemp -d)
+for mode in live-build live-build-split; do
+  node integration/tools/acceptance/arbitrum_v3.cjs "$out/$mode" dex-router/target/debug/examples/arbitrum_v3_harness "--$mode"
+  node frontend/test/v3-witness.mjs "$out/$mode"
+  node frontend/test/v3-build-browser.mjs "$out/$mode"
+done
+```
+
+浏览器复用同一轮 Router 生成的报价，向运行中的本地 Router 请求构建和核签。浏览器钱包接口连接隔离账户。页面只请求签名，由独立测试程序读取下载内容，把同一份原始字节送入本地虚拟机。对照成交和回滚分支的交易哈希、收付款余额以及实际 Gas 费。测试过程中不要连接个人钱包或使用真实资金。
+
+下载文件读取后删除。回放数据仍含可重建测试交易的签名分量 `v/r/s`，仅供本地验收。重复提交检查覆盖交易出块后的串行重试，并发派发仍需单独验证。
+
 #### 复跑双池拆单与预算截断
 
 从 `quote-search-policy/200` 起，`searchPolicyLimits.v3FeeRounding` 披露双池取整策略。两条独立单跳路径都使用 Uniswap V3 或 Pancake V3 时，优化器保留连续曲线给出的首个拆单比例，再检查每条腿附近两个手续费取整边界。ExactIn 直接调整输入量。ExactOut 先按当前价格和流动性估计扣除手续费后进入池子的输入量，再从边界反推可分配的输出量。另一条腿承接余量。

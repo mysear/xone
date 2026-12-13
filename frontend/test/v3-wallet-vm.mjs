@@ -1,14 +1,14 @@
 // Run only inside the isolated Arbitrum harness. The adapter maps fixture
 // heights and header metadata, never the results of state reads or eth_call.
 import assert from 'node:assert/strict';
-import {verifyV3WalletTemplate,reviewV3Receipt} from '../src/evm-wallet.js';
+import {checkedV3Wire,verifyV3WalletTemplate,reviewV3Receipt} from '../src/evm-wallet.js';
 
 const hex=n=>'0x'+BigInt(n).toString(16);
 const methods=new Set(['eth_getBalance','eth_getCode','eth_getTransactionCount','eth_call']);
 
 // Only isolated Ganache accounts submit. Higher and lower gas prices place
 // unrelated transfers on opposite sides of the exact same swap transaction.
-async function mineBatch(rpc,swap,[sell,buy],recipient,donors){
+async function mineBatch(rpc,swap,[sell,buy],recipient,donors,submit){
   const send=(token,from,to,amount,price)=>rpc('eth_sendTransaction',{
     from,to:token.address,data:token.interface.encodeFunctionData('transfer',[to,amount]),
     gas:hex(100000),gasPrice:hex(price)
@@ -17,7 +17,7 @@ async function mineBatch(rpc,swap,[sell,buy],recipient,donors){
   await rpc('miner_stop');
   try{
     const first=await send(sell,donors[0],swap.from,7,price+1n);
-    const hash=await rpc('eth_sendTransaction',swap);
+    const hash=await submit();
     const last=await send(buy,donors[1],recipient,11,price-1n);
     await rpc('evm_mine');
     const block=await rpc('eth_getBlockByNumber','latest',false);
@@ -28,7 +28,7 @@ async function mineBatch(rpc,swap,[sell,buy],recipient,donors){
   }
 }
 
-async function settle(provider,template,quote,chain,[sell,buy],offset,original,fail,samples){
+async function settle(provider,template,quote,chain,[sell,buy],offset,original,fail,samples,download){
   const rpc=(method,...params)=>provider.send(method,params);
   const {transaction:{from,to,data},transactionContext:ctx}=template;
   const {recipient}=quote.executionBinding;
@@ -37,6 +37,7 @@ async function settle(provider,template,quote,chain,[sell,buy],offset,original,f
   const snap=await rpc('evm_snapshot');
   const requests=[];
   const multi=Boolean(samples),giftIn=multi?7:0,giftOut=multi?11:0;
+  let mined;
   try{
     // Leave room only for the unrelated transfer, not the swap output.
     if(fail){
@@ -56,10 +57,62 @@ async function settle(provider,template,quote,chain,[sell,buy],offset,original,f
     const parent=await rpc('eth_getBlockByNumber','latest',false);
     const swap={from,to,data,value:'0x0',gas:hex(ctx.gas_limit),
       gasPrice:hex(ctx.gas_price),nonce:hex(ctx.nonce),chainId:hex(ctx.chain_id)};
-    const hashes=multi?await mineBatch(rpc,swap,[sell,buy],recipient,donors):[await rpc('eth_sendTransaction',swap)];
+    // Only this isolated executor can submit. A second execution attempt
+    // must stop before dispatch when the hash or nonce has been consumed.
+    const nonce=async tag=>BigInt(await rpc('eth_getTransactionCount',from,tag));
+    let dispatched=0;
+    const submit=async()=>{
+      if(!download)return rpc('eth_sendTransaction',swap);
+      assert.equal(await rpc('eth_chainId'),hex(ctx.chain_id));
+      const expected=BigInt(ctx.nonce);
+      if(await nonce('pending')!==expected||await nonce('latest')!==expected)
+        throw new Error('Already submitted or stale nonce');
+      const found=await rpc('eth_getTransactionByHash',download.transactionHash);
+      // Ganache's pending nonce excludes transactions waiting for evm_mine.
+      const {pending,queued}=await rpc('txpool_content');
+      for(const pool of [pending,queued]){
+        for(const [account,txs] of Object.entries(pool)){
+          if(account.toLowerCase()===from||Object.values(txs).some(tx=>tx.hash===download.transactionHash))
+            throw new Error('Already submitted or stale nonce');
+        }
+      }
+      if(found!==null){
+        // After reverting a batch Ganache can still return a pending-looking
+        // hash. Require proof of our own reverted block, not just empty pools.
+        const prior=download.revertedBlock;
+        if(!prior||found.hash!==download.transactionHash||found.blockHash!==null||found.blockNumber!==null||
+          await rpc('eth_getTransactionReceipt',download.transactionHash)!==null)
+          throw new Error('Already submitted or stale nonce');
+        const block=await rpc('eth_getBlockByNumber',prior.number,false);
+        if(block===null?BigInt(prior.number)<=BigInt(parent.number):
+          block.hash===prior.hash||block.transactions.includes(download.transactionHash))
+          throw new Error('Already submitted or stale nonce');
+      }
+      assert.equal(checkedV3Wire(template,download.wire),download.transactionHash);
+      dispatched++;
+      try{
+        return await rpc('eth_sendRawTransaction',download.wire);
+      }catch{
+        // RPC exceptions can contain the signed payload.
+        throw new Error('Isolated V3 submission failed');
+      }
+    };
+    const hashes=multi?await mineBatch(rpc,swap,[sell,buy],recipient,donors,submit):[await submit()];
     const index=multi?1:0,hash=hashes[index];
     const receipt=await rpc('eth_getTransactionReceipt',hash);
     assert.equal(receipt.status,fail?'0x0':'0x1');
+    let rawSubmission;
+    if(download){
+      assert.equal(hash,download.transactionHash);
+      await assert.rejects(submit(),/Already submitted or stale nonce/);
+      assert.equal(dispatched,1);
+      const afterNonce=await nonce('latest');
+      assert.equal(afterNonce,BigInt(ctx.nonce)+1n);
+      assert.equal(await nonce('pending'),afterNonce);
+      assert.equal((await rpc('eth_getTransactionReceipt',hash)).blockHash,receipt.blockHash);
+      mined={number:receipt.blockNumber,hash:receipt.blockHash};
+      rawSubmission={transactionHash:hash,nonceBefore:String(ctx.nonce),nonceAfter:String(afterNonce),duplicateBlocked:true};
+    }
     // Ganache serializes individual receipt logs with transaction-local
     // indices. Its block log query carries the canonical global indices.
     const blockLogs=multi?await rpc('eth_getLogs',{fromBlock:receipt.blockNumber,toBlock:receipt.blockNumber}):[];
@@ -200,15 +253,22 @@ async function settle(provider,template,quote,chain,[sell,buy],offset,original,f
       assert(changed&&!missing);
     }
     return {result,gasUsed:receipt.gasUsed,negativeControls:[...controls].sort(),rejected:Object.keys(mutations),
+      ...(rawSubmission?{rawSubmission}:{}),
       ...(multi?{giftIn,giftOut,fallbackMatched:true,globalLogIndexSource:'eth_getLogs',indexPairs}: {})};
   }finally{
     await Promise.allSettled(requests);
     assert(await rpc('evm_revert',snap));
+    if(mined)download.revertedBlock=mined;
   }
 }
 
-export async function reviewV3InVm(provider,template,quote,chain,tokens,saveSamples){
+export async function reviewV3InVm(provider,template,quote,chain,tokens,saveSamples,live){
   const rpc=(method,...params)=>provider.send(method,params);
+  if(live){
+    assert.equal(typeof provider.provider?.getOptions,'function');
+    assert.match(await rpc('web3_clientVersion'),/^Ganache\//i);
+    assert.equal(template.transactionContext.chain_id,42161);
+  }
   const header=tag=>rpc('eth_getBlockByNumber',tag,false);
   const anchor=template.costs.arbitrumFeeEstimate.anchor;
   const source=await header('latest');
@@ -274,18 +334,61 @@ export async function reviewV3InVm(provider,template,quote,chain,tokens,saveSamp
       requests.push(result);
       return result;
     }};
-    const checked=await verifyV3WalletTemplate(wallet,template,quote,chain,()=>true);
+    let checked,download,handoff;
+    if(live){
+      const {liveWalletHandoff}=await import('./v3-live-wallet.mjs');
+      let accountRequests=0,signatures=0,signed;
+      const browserWallet={async request({method,params=[]}){
+        if(method==='eth_requestAccounts'||method==='eth_accounts'){
+          assert.equal(params.length,0);
+          if(method==='eth_requestAccounts')assert.equal(++accountRequests,1);
+          assert.equal(accountRequests,1);
+          assert.equal((await rpc('eth_accounts'))[0].toLowerCase(),from);
+          return [from];
+        }
+        if(method==='eth_signTransaction'){
+          assert.equal(++signatures,1);
+          assert.equal(accountRequests,1);
+          assert.match(output,/^0x[0-9a-f]+$/);
+          assert.deepEqual(controls,methods);
+          assert.deepEqual(reads,methods);
+          assert.deepEqual(params,[{type:'0x0',from,to,data,value:'0x0',gas:hex(ctx.gas_limit),
+            gasPrice:hex(ctx.gas_price),nonce:hex(ctx.nonce),chainId:hex(ctx.chain_id)}]);
+          try{
+            signed=await rpc(method,...params);
+          }catch{
+            throw new Error('Isolated V3 signing failed');
+          }
+          return signed;
+        }
+        return wallet.request({method,params});
+      }};
+      download=await liveWalletHandoff({...live,template,quote,wallet:browserWallet});
+      assert.equal(accountRequests,1);
+      assert.equal(signatures,1);
+      assert(typeof signed==='string' && signed===download.wire);
+      assert.equal(checkedV3Wire(template,download.wire),download.transactionHash);
+      assert.equal(await rpc('eth_chainId'),hex(ctx.chain_id));
+      assert.equal(await rpc('eth_getTransactionCount',from,'pending'),hex(ctx.nonce));
+      assert.equal(await rpc('eth_getTransactionByHash',download.transactionHash),null);
+      assert.equal((await header('latest')).hash,head.hash);
+      handoff={transactionHash:download.transactionHash,accountRequests,signatures,downloads:1,
+        unsubmittedBeforeHandoff:true,downloadMatched:true};
+      checked={number:String(height),hash:head.hash};
+    }else{
+      checked=await verifyV3WalletTemplate(wallet,template,quote,chain,()=>true);
+    }
     assert.deepEqual(checked,{number:String(height),hash:head.hash});
     assert.deepEqual(controls,methods);
     assert.deepEqual(reads,methods);
     assert.match(output,/^0x[0-9a-f]+$/);
-    const success=await settle(provider,template,quote,chain,tokens,offset,request,false);
-    const reverted=await settle(provider,template,quote,chain,tokens,offset,request,true);
+    const success=await settle(provider,template,quote,chain,tokens,offset,request,false,null,download);
+    const reverted=await settle(provider,template,quote,chain,tokens,offset,request,true,null,download);
     const samples={};
-    const multiSuccess=await settle(provider,template,quote,chain,tokens,offset,request,false,samples);
-    const multiReverted=await settle(provider,template,quote,chain,tokens,offset,request,true,samples);
+    const multiSuccess=await settle(provider,template,quote,chain,tokens,offset,request,false,samples,download);
+    const multiReverted=await settle(provider,template,quote,chain,tokens,offset,request,true,samples,download);
     saveSamples(samples);
-    return {checked,output,success,reverted,multiSuccess,multiReverted,
+    return {checked,output,success,reverted,multiSuccess,multiReverted,...(handoff?{handoff}:{}),
       negativeControls:[...controls].sort(),mined,ganacheHeight:head.number,
       synthetic:['genesis','heightOffset','anchorBaseFee'],hashPinning:'GANACHE_CANONICAL_HEIGHT_ADAPTER'};
   }finally{

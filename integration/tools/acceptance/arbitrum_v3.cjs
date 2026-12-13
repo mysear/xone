@@ -18,8 +18,9 @@ const {defaultAbiCoder: abi, keccak256, sha256, hexZeroPad} = ethers.utils;
 const dir = path.resolve(process.argv[2]);
 const binary = path.resolve(process.argv[3]);
 const contentionTest=process.argv[4]==='--busy';
-const checkBuild=['--build','--build-split'].includes(process.argv[4]);
-const split = ['--split','--build-split'].includes(process.argv[4])||contentionTest;
+const liveBuild=['--live-build','--live-build-split'].includes(process.argv[4]);
+const checkBuild=liveBuild||['--build','--build-split'].includes(process.argv[4]);
+const split = ['--split','--build-split','--live-build-split'].includes(process.argv[4])||contentionTest;
 assert(process.argv.length===4 || ((split||checkBuild) && process.argv.length===(contentionTest?6:5)),'unexpected arguments');
 const busyPlans=6;
 const save = (name, data) => fs.writeFileSync(path.join(dir, name), JSON.stringify(data)+'\n', {flag:'wx'});
@@ -308,7 +309,7 @@ async function captureQuote(setup, scenario, ready, exactOut, reverse, contentio
   const prefix=(single?'':(contention??scenario.name)+'-')+direction+'-'+mode;
   calls.clear();
   async function post(endpoint, body, reject=false) {
-    const r=await fetch(ready.url+endpoint,{method:'POST',headers:{'content-type':'application/json'},
+    const r=await fetch(ready.url+endpoint,{method:'POST',redirect:'error',headers:{'content-type':'application/json'},
       body:JSON.stringify(body),signal:AbortSignal.timeout(65000)});
     const raw=await r.text();
     if(scenario.feeError) throw scenario.feeError;
@@ -418,7 +419,7 @@ async function verifyBuild(provider,setup,ready,record,sim,winner) {
   const request={checkV3LocalSimulation:true};
   const conflicts=['checkEvmSimulation','checkBaseFunding','checkLfjSimulation','sharedDagCandidateHash'];
   for(const key of conflicts){
-    const r=await fetch(ready.url+endpoint,{method:'POST',headers:{'content-type':'application/json'},
+    const r=await fetch(ready.url+endpoint,{method:'POST',redirect:'error',headers:{'content-type':'application/json'},
       body:JSON.stringify({...request,[key]:key.endsWith('Hash')?'a'.repeat(64):true}),signal:AbortSignal.timeout(5000)});
     assert.equal(r.status,400,key);
     assert.equal((await r.json()).error,'INVALID_BUILD_REQUEST',key);
@@ -508,10 +509,32 @@ async function verifyBuild(provider,setup,ready,record,sim,winner) {
   }
   const {reviewV3InVm}=await import('../../../frontend/test/v3-wallet-vm.mjs');
   const wallet=await reviewV3InVm(provider,build,q,view,record.tokens,
-    samples=>save(prefix+'-receipts.json',samples));
+    samples=>save(prefix+'-receipts.json',samples),liveBuild?{dir,prefix,url:ready.url,req:record.req}:undefined);
   const returns=build.legs.map(leg=>abi.encode(['uint256'],[exactOut?leg.quoted_input:leg.quoted_output]));
   assert.equal(wallet.output,returns.length===1?returns[0]:abi.encode(['bytes[]'],[returns]));
   assert.equal(signature.result.transactionHash,wallet.success.result.hash);
+  if(liveBuild){
+    // The independent reference signature and the browser export must identify
+    // the same transaction on all four mutually exclusive snapshot branches.
+    const {handoff}=wallet;
+    assert.equal(handoff.signatures,1);
+    assert.equal(handoff.accountRequests,1);
+    assert.equal(handoff.downloads,1);
+    assert(handoff.downloadMatched===true && handoff.unsubmittedBeforeHandoff===true);
+    assert.equal(handoff.transactionHash,signature.result.transactionHash);
+    for(const name of ['success','reverted','multiSuccess','multiReverted']){
+      const {result,rawSubmission}=wallet[name];
+      assert.equal(rawSubmission.transactionHash,handoff.transactionHash);
+      assert.equal(result.hash,handoff.transactionHash);
+      assert.equal(rawSubmission.nonceBefore,String(build.transactionContext.nonce));
+      assert.equal(rawSubmission.nonceAfter,String(BigInt(build.transactionContext.nonce)+1n));
+      assert.equal(rawSubmission.duplicateBlocked,true);
+      const reverted=name==='reverted'||name==='multiReverted';
+      assert.equal(result.status,reverted?'REVERTED':'SUCCESS');
+      assert.equal(result.spent,reverted?'0':q.consumedIn);
+      assert.equal(result.received,reverted?'0':q.grossBuyAmount);
+    }
+  }
   return {prefix,buildHash,conflicts,mutationsRejected:Object.keys(mutations),callerMismatchRejected:true,wallet,signature};
 }
 
@@ -713,7 +736,7 @@ print(json.dumps([p,[sign(i,a,1,10**10,until=a['timestamp_ms']+lifetime) for i i
         assert.match(ready.url,/^http:\/\/127\.0\.0\.1:\d+$/);
         fs.renameSync(file,path.join(dir,name+'-ready.json'));
         if(checkBuild){
-          const options=await fetch(ready.url+'/v1/quote-options',{signal:AbortSignal.timeout(5000)});
+          const options=await fetch(ready.url+'/v1/quote-options',{redirect:'error',signal:AbortSignal.timeout(5000)});
           assert.equal(options.status,200);
           const raw=await options.text();
           fs.writeFileSync(path.join(dir,'quote-options.json'),raw+'\n',{flag:'wx'});
@@ -744,6 +767,11 @@ print(json.dumps([p,[sign(i,a,1,10**10,until=a['timestamp_ms']+lifetime) for i i
     }
     const result={scope:'CONTROLLED_V3_LOCAL_SHANGHAI_SUBSET_WITH_MOCK_POSTER_FEES',
       publicTransactionsSubmitted:false,nitroVerified:false,rows};
+    if(liveBuild){
+      assert.equal(rows.length,4);
+      result.liveHandoff={router:'LOCAL_QUOTE_API',wallet:'IN_PROCESS_GANACHE',
+        browserExports:rows.length,rawSubmissionsInSeparateSnapshots:rows.length*4};
+    }
     save('report.json',result);
     console.log(JSON.stringify(result));
   } finally {
@@ -751,4 +779,11 @@ print(json.dumps([p,[sign(i,a,1,10**10,until=a['timestamp_ms']+lifetime) for i i
     await g.disconnect();
   }
 }
-main().catch(e=>{console.error(e);process.exitCode=1;});
+main().catch(e=>{
+  // Provider errors may include the signed transaction in their arguments.
+  if(liveBuild){
+    const frames=String(e?.stack).match(/(?:arbitrum_v3\.cjs|v3-(?:live-wallet|wallet-vm)\.mjs):\d+:\d+/g);
+    console.error('V3 local browser handoff failed',frames?.slice(0,8)??[]);
+  }else console.error(e);
+  process.exitCode=1;
+});
