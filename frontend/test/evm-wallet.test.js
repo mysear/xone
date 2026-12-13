@@ -4,6 +4,7 @@ import {connectEvmWallet,signEvmTransaction} from '../src/evm-wallet.js';
 import {keccak256} from '../src/keccak.js';
 import {evmRegistrationPreview} from '../src/model.js';
 import {registrationFixture} from './evm-registration-fixture.js';
+import {walletReads,walletRead} from './evm-wallet-rpc.js';
 
 // Fixed reference digests from js-sha3, independent of the browser implementation.
 const hashes={
@@ -26,20 +27,22 @@ function fixture(chainKey='evm:8453'){
   const preview=evmRegistrationPreview(result,chainKey,quoteId,fees,quote);
   const build={result,quote,terms:{chainKey,quoteId,fees},preview,expiresAtMs:quote.validity.expiresAtMs};
   const account=result.transaction.from,chainId=chainKey==='evm:8453'?'0x2105':'0xa86a';
+  const reads=walletReads(result);
   const methods=[],answers={eth_requestAccounts:[account],eth_accounts:[account],eth_chainId:chainId,
     eth_signTransaction:signedTransaction};
   const provider={request({method,params}){
     methods.push(method);
+    if(!Object.hasOwn(answers,method))return walletRead(reads,method,params);
     const answer=answers[method];
     return typeof answer==='function'?answer(params):answer;
   }};
-  return {build,chainId,signedTransaction,methods,answers,provider,account,
+  return {build,chainId,signedTransaction,methods,answers,provider,account,reads,
     sign:(current=()=>true)=>signEvmTransaction(provider,build,current)};
 }
 
 for(const [chainKey,transactionHash] of Object.entries(hashes)){
   test(chainKey+' uses only the reviewed type-2 fields and returns the local wire hash',async()=>{
-    const {provider,account,chainId,answers,sign,build,methods,signedTransaction}=fixture(chainKey);
+    const {provider,account,chainId,answers,sign,build,methods,signedTransaction,reads}=fixture(chainKey);
     assert.deepEqual(await connectEvmWallet(provider),{account,chainKey});
     let submitted;
     answers.eth_signTransaction=params=>{
@@ -49,13 +52,106 @@ for(const [chainKey,transactionHash] of Object.entries(hashes)){
     const signed=await sign();
     assert.equal(signed.transactionHash,transactionHash);
     assert(signed.signedTransaction===signedTransaction);
+    assert.equal(signed.blockHash,reads[1].result.hash);
+    assert.equal(signed.blockNumber,'1235');
     const {from,to,data}=build.result.transaction;
     assert.deepEqual(submitted,[{type:'0x2',from,to,data,chainId,value:'0x0',nonce:'0x9',gas:'0x927c0',
       maxFeePerGas:'0x7',maxPriorityFeePerGas:'0x5',accessList:[]}]);
-    assert.deepEqual(methods,['eth_requestAccounts','eth_chainId','eth_accounts','eth_chainId',
+    assert.deepEqual(methods.slice(0,4),['eth_requestAccounts','eth_chainId','eth_accounts','eth_chainId']);
+    assert.deepEqual(methods.slice(4,-5).sort(),reads.map(r=>r.method).sort());
+    assert.deepEqual(methods.slice(-5),['eth_accounts','eth_chainId',
       'eth_signTransaction','eth_accounts','eth_chainId']);
   });
+
+  test(chainKey+' rejects changed heads, fee limits, code, nonce and simulation before signing',async()=>{
+    const minimum=chainKey==='evm:8453'?4200012n:4200000n;
+    for(const change of [
+      r=>r.quote.result.hash='0x'+'ef'.repeat(32),
+      r=>r.quote.result.number='0x4d1',
+      r=>r.head.result.number='0x4d1',
+      r=>r.head.result.number='0x4d2', // same height as quote, different hash
+      r=>r.head.result.hash='0x1',
+      r=>r.head.result.timestamp='0x'+(4102444800).toString(16),
+      r=>r.head.result.timestamp='0x1',
+      r=>r.head.result.baseFeePerGas='0x8',
+      r=>r.head.result.gasLimit='0x927bf',
+      r=>r.code.result='0x60006000f4',
+      r=>r.code.result='0x',
+      r=>r.fixed.result='0x8',
+      r=>r.pending.result='0xa',
+      r=>r.pending.result='0x09',
+      r=>r.balance.result='0x'+(minimum-1n).toString(16),
+      r=>r.call.result=r.call.result.slice(0,-1)+'8',
+      r=>r.call.result=r.call.result.slice(0,65)+'1'+r.call.result.slice(66),
+      r=>r.call.result+='00'.repeat(32),
+      r=>r.call.result='0x'
+    ]){
+      const f=fixture(chainKey);
+      const [quote,head,code,fixed,pending,balance,call]=f.reads;
+      change({quote,head,code,fixed,pending,balance,call});
+      await assert.rejects(f.sign(),change.toString());
+      assert(!f.methods.includes('eth_signTransaction'));
+    }
+    const ok=fixture(chainKey);
+    ok.reads[5].result='0x'+minimum.toString(16);
+    assert((await ok.sign()).transactionHash===transactionHash);
+  });
+
+  test(chainKey+' cancels before the prompt when a wallet changes or refuses pinned calls',async()=>{
+    for(const change of [
+      f=>{f.answers.eth_accounts=[];}, f=>{f.answers.eth_chainId='0x1';},
+      f=>{f.build.expiresAtMs=Date.now();}, f=>{throw new Error(f.signedTransaction);}
+    ]){
+      const f=fixture(chainKey);
+      f.answers.eth_call=params=>{
+        if(params[1].blockHash===f.reads[1].result.hash) change(f);
+        return walletRead(f.reads,'eth_call',params);
+      };
+      await assert.rejects(f.sign(),error=>!error.message.includes(f.signedTransaction));
+      assert(!f.methods.includes('eth_signTransaction'));
+      assert.equal(f.methods.filter(name=>name==='eth_call').length,2);
+    }
+  });
+
+  test(chainKey+' requires each pinned method to reject the unknown block, without fallback',async()=>{
+    for(const method of ['eth_getCode','eth_getTransactionCount','eth_getBalance','eth_call']){
+      for(const error of [null,{code:-32601,message:'unknown block'},{code:-32000,message:'unknown block error'},
+          {code:'-32000',message:'block not found'},{code:-32001,message:'timeout'}]){
+        const f=fixture(chainKey);
+        const control=f.reads.find(r=>r.method===method && r.error);
+        control.error=error;
+        // A node silently serving latest may return exactly the expected bytes.
+        control.result=f.reads.find(r=>r.method===method && r.params[1].blockHash===f.reads[1].result.hash).result;
+        await assert.rejects(f.sign());
+        assert(!f.methods.includes('eth_signTransaction'));
+      }
+    }
+    for(const message of ['Header Not Found',' block not found ']){
+      const f=fixture(chainKey);
+      for(const control of f.reads.filter(r=>r.error))control.error={code:-32001,message};
+      assert((await f.sign()).transactionHash===transactionHash);
+    }
+  });
 }
+
+test('LFJ rechecks the intermediate Router head at its exact height and rejects a different fork',async()=>{
+  for(const fork of [false,true]){
+    const f=fixture('evm:43114');
+    const simulation=f.build.result.lfjSimulation;
+    simulation.blockHash='0x'+'dc'.repeat(32);
+    simulation.latest={number:1235,hash:simulation.blockHash,isSnapshot:false};
+    f.reads.splice(0,f.reads.length,...walletReads(f.build.result));
+    const observed=f.reads.find(r=>r.method==='eth_getBlockByNumber' && r.params[0]==='0x4d3');
+    if(fork){
+      observed.result.hash='0x'+'ef'.repeat(32);
+      await assert.rejects(f.sign());
+      assert(!f.methods.includes('eth_signTransaction'));
+    }else{
+      assert.equal((await f.sign()).blockNumber,'1236');
+    }
+    assert.equal(f.methods.filter(name=>name==='eth_getBlockByNumber').length,3);
+  }
+});
 
 test('wrong account, chain or edited preview blocks the wallet prompt',async()=>{
   for(const edit of [
@@ -80,10 +176,12 @@ test('account or network changes during wallet prompt discard the result',async(
 });
 
 test('invalidation at each async wallet boundary stops completion',async()=>{
-  for(const count of [1,2,3,4,5]){
+  const baseline=fixture();
+  await baseline.sign();
+  for(let count=1;count<=baseline.methods.length;count++){
     const f=fixture();
-    await assert.rejects(f.sign(()=>f.methods.length<count),/变化或过期/);
-    if(count<3) assert(!f.methods.includes('eth_signTransaction'));
+    await assert.rejects(f.sign(()=>f.methods.length<count));
+    if(count<=baseline.methods.indexOf('eth_signTransaction')) assert(!f.methods.includes('eth_signTransaction'));
   }
 });
 
@@ -103,6 +201,8 @@ test('provider refusal and unsupported method do not expose diagnostics or trigg
     const f=fixture();
     f.answers.eth_signTransaction=()=>{throw {code,message:f.signedTransaction};};
     await assert.rejects(f.sign(),error=>error.message.includes('仅签名') && !error.message.includes(f.signedTransaction));
-    assert.deepEqual(f.methods,['eth_accounts','eth_chainId','eth_signTransaction']);
+    assert.equal(f.methods.filter(m=>m==='eth_signTransaction').length,1);
+    assert.equal(f.methods.at(-1),'eth_signTransaction');
+    assert(!f.methods.some(m=>m.startsWith('eth_send')));
   }
 });

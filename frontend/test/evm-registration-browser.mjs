@@ -6,6 +6,7 @@ import {isDeepStrictEqual} from 'node:util';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {registrationFixture} from './evm-registration-fixture.js';
+import {walletReads,walletRead} from './evm-wallet-rpc.js';
 import {directObservation} from './evm-registration-flow.mjs';
 import {keccak256} from '../src/keccak.js';
 
@@ -242,6 +243,22 @@ try {
   await page.fill('#apiBase',origin);
   await page.dispatchEvent('#apiBase','change');
   await restored;
+  const reads=walletReads(f.result,undefined,await page.evaluate(()=>Date.now()));
+  let badRead=null,ignoredPin=false;
+  await page.exposeFunction('readWalletState',({method,params})=>{
+    try{
+      const result=walletRead(reads,method,params);
+      if(method===badRead)return {result:method==='eth_getBalance'?'0x0':'0x'+'0'.repeat(128)};
+      return {result};
+    }catch(error){
+      if(!reads.some(r=>r.error===error))throw error;
+      if(badRead==='ignoredPin' && method==='eth_getCode'){
+        ignoredPin=true;
+        return {result:reads.find(r=>r.method===method && !r.error).result};
+      }
+      return {error};
+    }
+  });
   await page.evaluate(({account,raw})=>{
     const listeners=new Map();
     const wallet=window.testWallet={methods:[],deny:true,delay:false,release:null,
@@ -252,7 +269,7 @@ try {
         listeners.get(event).add(fn);
       },
       removeListener(event,fn){listeners.get(event)?.delete(fn);},
-      async request({method}){
+      async request({method,params}){
         wallet.methods.push(method);
         if(method==='eth_requestAccounts'||method==='eth_accounts')return [account];
         if(method==='eth_chainId')return '0x2105';
@@ -261,7 +278,9 @@ try {
           if(wallet.delay)await new Promise(resolve=>{wallet.release=resolve;});
           return raw;
         }
-        throw Error('Unexpected wallet method');
+        const {result,error}=await window.readWalletState({method,params});
+        if(error)throw error;
+        return result;
       }
     };
   },{account:f.result.transaction.from,raw:f.signedTransaction});
@@ -276,7 +295,21 @@ try {
   await page.evaluate(q=>window.seedQuote(q),f.quote);
   await build(f,true);
   assert(await field('Sign').isEnabled());
-  assert(!await page.evaluate(()=>testWallet.methods.includes('eth_signTransaction')));
+  assert(!await page.evaluate(()=>testWallet.methods.some(method=>!['eth_chainId','eth_requestAccounts'].includes(method))));
+  // Ignore a pin, underfund the account or change the simulation. None
+  // may reach the prompt. Retrying requires fresh reads and consent.
+  for(const method of ['ignoredPin','eth_getBalance','eth_call']){
+    badRead=method;
+    const count=await page.evaluate(()=>testWallet.methods.length);
+    await field('Sign').click();
+    await page.waitForFunction(()=>!document.querySelector('#evmRegSign').disabled);
+    const attempted=await page.evaluate(n=>testWallet.methods.slice(n),count);
+    assert(method==='ignoredPin'?ignoredPin:attempted.includes(method));
+    assert(!attempted.includes('eth_signTransaction'));
+    assert(!await field('Wire').inputValue() && !await field('Hash').inputValue());
+    assert(await field('Verify').isDisabled());
+  }
+  badRead=null;
   await field('Sign').click();
   await page.waitForFunction(()=>!document.querySelector('#evmRegSign').disabled);
   assert(!await field('Wire').inputValue() && !await field('Hash').inputValue());
@@ -285,6 +318,8 @@ try {
   await page.evaluate(()=>{testWallet.deny=false;});
   await field('Sign').click();
   await page.waitForFunction(()=>document.querySelector('#evmRegWire').value.length>0);
+  const head=walletRead(reads,'eth_getBlockByNumber',['latest',false]);
+  assert((await field('Status').innerText()).includes(head.hash));
   const walletFixture=structuredClone(f);
   walletFixture.transactionHash=keccak256(f.signedTransaction);
   walletFixture.verified.signedEnvelope.transactionHash=walletFixture.transactionHash;
@@ -303,7 +338,8 @@ try {
     assert(await field('Verify').isDisabled() && await field('Sign').isDisabled());
   }
   const methods=await page.evaluate(()=>testWallet.methods);
-  assert(methods.every(m=>['eth_requestAccounts','eth_accounts','eth_chainId','eth_signTransaction'].includes(m)));
+  const allowed=new Set(['eth_requestAccounts','eth_accounts','eth_chainId','eth_signTransaction',...reads.map(r=>r.method)]);
+  assert(methods.every(m=>allowed.has(m)));
   assert.equal(methods.filter(m=>m==='eth_signTransaction').length,4);
   await page.evaluate(()=>window.seedQuote(null));
   await build(f);
@@ -315,6 +351,7 @@ try {
   assert.equal(unexpected,0);
   assert.equal(errors,0);
   const report={passed:true,controlledRouter:true,builds:10,verifyOnly:2,registered:1,denied:1,
+    walletIgnoredPinRejected:true,walletInsufficientBalanceRejected:true,walletSimulationMismatchRejected:true,
     walletSigned:1,walletRefused:1,lateWalletResultsRejected:2,pastedIdSigningDisabled:true,
     directReceiptReads:4,receiptMismatchRejected:true,lateReceiptCancelled:true,
     quoteInputGuards:true,quoteErrorsPreserved:2,lateQuoteRejected:true,duplicateBlocked:true,

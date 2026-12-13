@@ -90,6 +90,7 @@
               <button id="evmRegDownload" type="button" class="secondary" disabled>下载未签名交易</button>
             </div>
             <p id="evmRegPreview" class="details" aria-live="polite"></p>
+            <p class="details">点击后，钱包节点会收到待签名交易参数，按最新区块只读核对执行器代码、nonce、费用余额和模拟收付。复查通过后才会请求签名。Base 的 L1 数据费和运营费仍为估算值。</p>
             <button id="evmRegSign" type="button" class="secondary" disabled>请求钱包仅签名</button>
             <p class="details">请在钱包中核对交易。签名后会填入哈希和交易原文，也可手动填写钱包返回的 0x02 开头的已签名交易。切勿输入私钥或助记词。交易原文可用于广播，仅交给可信 Router。</p>
             <label>交易哈希<input id="evmRegHash" autocomplete="off" spellcheck="false" disabled /></label>
@@ -163,6 +164,6 @@
       <div id="poolTable" class="pool-table"></div>
     </section>
   </main>
-  <script src="src/app.js?v=evm-journal-review" type="module"></script>
+  <script src="src/app.js?v=wallet-preflight" type="module"></script>
 </body>
 </html>

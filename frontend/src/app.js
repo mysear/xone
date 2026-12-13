@@ -1405,7 +1405,7 @@ reg('Connect').addEventListener('click',async()=>{
       reg('Wallet').textContent='请在安全页面连接浏览器钱包，或使用手动签名。';
       return;
     }
-    const {connectEvmWallet,signEvmTransaction}=await import('./evm-wallet.js');
+    const {connectEvmWallet,signEvmTransaction}=await import('./evm-wallet.js?v=wallet-preflight');
     if(evmWallet!==wallet) return;
     const {account,chainKey}=await connectEvmWallet(provider);
     if(evmWallet!==wallet) return;
@@ -1432,7 +1432,7 @@ reg('Sign').addEventListener('click',async()=>{
   const attempt={};
   registration.signing=attempt;
   registrationControls();
-  reg('Status').textContent='请在钱包中核对交易并确认仅签名…';
+  reg('Status').textContent='正在通过钱包节点只读复查交易，复查通过后请在钱包中核对并确认仅签名…';
   const current=()=>{
     if(registration.signing!==attempt || registration.build!==build || evmWallet!==wallet) return false;
     if(window.ethereum!==wallet.provider){wallet.changed();return false;}
@@ -1444,9 +1444,10 @@ reg('Sign').addEventListener('click',async()=>{
     reg('Hash').value=signed.transactionHash;
     reg('Wire').value=signed.signedTransaction;
     reg('Trust').checked=false;
-    reg('Status').textContent='钱包已返回签名，尚未发送给 Router。请核对交易和 Router 地址后确认。';
+    reg('Status').textContent='钱包复查区块 '+signed.blockNumber+' · '+signed.blockHash+
+      '\n钱包已返回签名，尚未发送给 Router。请核对交易和 Router 地址后确认。';
   }catch{
-    if(registration.signing===attempt) reg('Status').textContent='钱包未完成签名。请确认账户、网络和仅签名支持，或使用手动签名。';
+    if(registration.signing===attempt) reg('Status').textContent='钱包复查或签名未完成。请核对网络、账户、余额及钱包支持情况，重新取价后再试。';
   }finally{
     if(registration.signing===attempt){
       registration.signing=null;

@@ -1,10 +1,12 @@
 // The test wallet's signed bytes are consumed from stdin only. In particular
 // never include them in an assertion diff or print a failed response body.
 import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
 import {mkdirSync,readFileSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {isDeepStrictEqual} from 'node:util';
 import {signEvmTransaction} from '../src/evm-wallet.js';
+import {walletReads} from './evm-wallet-rpc.js';
 import {
   evmRegistrationRequest,evmRegistrationPreview,evmRegistrationRequestSigned,evmRegistrationResult,evmRegistrationRecord
 } from '../src/model.js';
@@ -33,6 +35,33 @@ try {
   assert(/^0x[0-9a-f]{40}$/i.test(original));
   changed.executionBinding.recipient='0x'+(original[2]==='a'?'b':'a')+original.slice(3);
   assert.throws(()=>evmRegistrationPreview(build,...args,changed));
+  step='wallet executor runtime';
+  const runtime=base ? JSON.parse(process.env.XONE_BASE_SPLIT_EXECUTOR_JSON).runtime :
+    build.executionAdapterVersion==='xone-lfj-v3/1' ? process.env.XONE_LFJ_V3_RUNTIME :
+    JSON.parse(process.env.XONE_LFJ_EXECUTOR_JSON).runtime;
+  assert(/^0x(?:[0-9a-fA-F]{2})+$/.test(runtime));
+  assert(createHash('sha256').update(Buffer.from(runtime.slice(2),'hex')).digest('hex')===build.binding.executor.code_sha256);
+  // Each independent run must consume all pinned reads before prompting,
+  // including both nonce checks and all four unknown-block controls.
+  // Concurrent reads may arrive in any order.
+  function preflight(nowMs){
+    const remaining=walletReads(build,runtime,nowMs);
+    assert(remaining.filter(r=>r.error).length===4);
+    const head=remaining.find(r=>r.method==='eth_getBlockByNumber' && r.params[0]==='latest').result;
+    // Base ExactIn deliberately lacks funds at the quote block. Model a
+    // later top-up for the wallet without changing any Router evidence.
+    if(base && !estimate.nativeBalanceCoversEstimate)
+      remaining.find(r=>r.method==='eth_getBalance' && !r.error).result='0x5f5e100';
+    return {
+      head,complete:()=>remaining.length===0,
+      read(method,params){
+        const i=remaining.findIndex(r=>r.method===method && isDeepStrictEqual(params,r.params));
+        if(i<0)throw new Error('Unexpected wallet read');
+        const {result,error}=remaining.splice(i,1)[0];
+        return error?{error}:{result};
+      }
+    };
+  }
   step='wallet signing';
   const quantity=value=>'0x'+BigInt(value).toString(16);
   const chainId=quantity(base?8453:43114);
@@ -40,15 +69,20 @@ try {
   const expected={type:'0x2',chainId,from,to,data,value:'0x0',nonce:quantity(estimate.nonce),
     gas:quantity(fees.gasLimit),maxFeePerGas:quantity(fees.maxFeePerGas),
     maxPriorityFeePerGas:quantity(fees.maxPriorityFeePerGas),accessList:[]};
-  const calls=[];
+  const expiresAtMs=Math.min(bound.expiresAtMs,quote.validity.expiresAtMs);
+  const reads=preflight(expiresAtMs-1),calls=[];
   const provider={async request({method,params}){
     calls.push(method);
     if(method==='eth_accounts')return [from];
     if(method==='eth_chainId')return chainId;
-    assert(method==='eth_signTransaction' && isDeepStrictEqual(params,[expected]));
+    if(method!=='eth_signTransaction'){
+      const {result,error}=reads.read(method,params);
+      if(error)throw error;
+      return result;
+    }
+    assert(reads.complete() && isDeepStrictEqual(params,[expected]));
     return signedTransaction;
   }};
-  const expiresAtMs=Math.min(bound.expiresAtMs,quote.validity.expiresAtMs);
   // Archived quotes have historical deadlines. Replay within that window.
   const now=Date.now;
   try {
@@ -56,6 +90,7 @@ try {
     const wallet=await signEvmTransaction(provider,{result:build,preview:bound,quote,expiresAtMs,
       terms:{chainKey:chain,quoteId:build.quoteId,fees}},()=>true);
     assert(wallet.transactionHash===transactionHash && wallet.signedTransaction===signedTransaction);
+    assert(wallet.blockHash===reads.head.hash && wallet.blockNumber===BigInt(reads.head.number).toString());
     assert(calls.filter(method=>method==='eth_signTransaction').length===1);
   } finally {
     Date.now=now;
@@ -86,7 +121,7 @@ try {
   if(process.env.XONE_EVM_FLOW_CHECK==='1'){
     step='browser startup';
     const {checkRegistrationFlow}=await import('./evm-registration-flow.mjs');
-    await checkRegistrationFlow(input,expected,stage=>{step='browser '+stage;});
+    await checkRegistrationFlow(input,expected,preflight,stage=>{step='browser '+stage;});
     console.log('EVM registration flow passed',chain,build.quoteKind);
   }
   console.log('EVM registration contract passed',chain,build.quoteKind);

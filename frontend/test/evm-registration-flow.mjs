@@ -26,7 +26,7 @@ export function directObservation(chainKey,quoteId,transactionHash,bindingHash,r
   };
 }
 
-export async function checkRegistrationFlow(input,expected,stage){
+export async function checkRegistrationFlow(input,expected,preflight,stage){
   const {options,request,quote,build,signed,registered}=parseQuoteResponse(input);
   const {kind, ...fields}=request;
   // The transaction endpoint names the original quote's kind "mode".
@@ -45,7 +45,8 @@ export async function checkRegistrationFlow(input,expected,stage){
     const page=await browser.newPage({serviceWorkers:'block'});
     page.setDefaultTimeout(6000);
     page.on('pageerror',()=>{unexpected=true;});
-    await page.clock.setFixedTime(new Date(quote.validity.expiresAtMs-4000));
+    const nowMs=quote.validity.expiresAtMs-4000,reads=preflight(nowMs);
+    await page.clock.setFixedTime(new Date(nowMs));
     await page.route('**/*',async route=>{
       const req=route.request(),url=new URL(req.url());
       const name=url.pathname==='/'?'/index.html':url.pathname;
@@ -64,18 +65,30 @@ export async function checkRegistrationFlow(input,expected,stage){
       await route.abort();
     });
     await page.exposeFunction('walletRequest',({method,params})=>{
-      if(method==='eth_requestAccounts'||method==='eth_accounts')return [expected.from];
-      if(method==='eth_chainId')return expected.chainId;
-      if(method==='eth_signTransaction' && signing && !signatures && isDeepStrictEqual(params,[expected])){
+      if(method==='eth_requestAccounts'||method==='eth_accounts')return {result:[expected.from]};
+      if(method==='eth_chainId')return {result:expected.chainId};
+      if(signing && !signatures && method!=='eth_signTransaction'){
+        try{return reads.read(method,params);}
+        catch{unexpected=true;throw new Error('Unexpected wallet read');}
+      }
+      if(method==='eth_signTransaction' && signing && !signatures && reads.complete() && isDeepStrictEqual(params,[expected])){
         signatures++;
-        return signed.signedTransaction;
+        return {result:signed.signedTransaction};
       }
       unexpected=true;
       throw new Error('Unexpected wallet call');
     });
     await page.addInitScript(({origin,token})=>{
       sessionStorage.setItem('xone-api-token:'+origin,token);
-      window.ethereum={request:args=>window.walletRequest(args),on(){},removeListener(){}};
+      window.ethereum={
+        async request(args){
+          // Preserve the numeric provider error code across Playwright.
+          const {result,error}=await window.walletRequest(args);
+          if(error)throw error;
+          return result;
+        },
+        on(){},removeListener(){}
+      };
     },{origin,token});
     stage('options');
     await page.goto(origin+'/?api='+encodeURIComponent(origin));
@@ -122,6 +135,8 @@ export async function checkRegistrationFlow(input,expected,stage){
     await page.waitForFunction(()=>!document.querySelector('#evmRegSign').disabled);
     signing=false;
     assert(signatures===1 && index===3 && !unexpected);
+    const signedStatus=await field('Status').innerText();
+    assert(signedStatus.includes(reads.head.hash) && signedStatus.includes(BigInt(reads.head.number).toString()));
     assert(await field('Hash').inputValue()===signed.transactionHash);
     assert(await field('Wire').inputValue()===signed.signedTransaction);
     stage('explicit registration');

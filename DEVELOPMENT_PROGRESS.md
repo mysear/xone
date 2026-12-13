@@ -2272,6 +2272,12 @@ Base 双池与 Avalanche 单池、双跳核签请求支持 `persistBinding`。�
 
 [Rust 定向测试](integration/artifacts/local/execution-round46.fv2QVt/firstrust254.log)33 项、[前端单测](integration/artifacts/local/execution-round46.fv2QVt/firstunit254.log)116 项通过。[EVM 找回](integration/artifacts/local/execution-round46.fv2QVt/firstevm254/result.json)、[核签直查](integration/artifacts/local/execution-round46.fv2QVt/firstregister254/result.json)、[Solana 找回](integration/artifacts/local/execution-round46.fv2QVt/firsthistory254/result.json)三组浏览器回归通过。[Base 4 笔](integration/artifacts/local/execution-round46.fv2QVt/firstbase254.log)、[Avalanche 单池 6 笔](integration/artifacts/local/execution-round46.fv2QVt/firstsingle254.log)和[双跳 5 笔](integration/artifacts/local/execution-round46.fv2QVt/firstmixed254.log)的登记预览与恢复结果逐项一致。移除客户端本地预览后，15 组待打包、15 组成交及 12 组普通和带证明回执均通过。只使用本地合成交易，外部钱包广播与主网结算待现场验收。
 
+### 真实兑换第四十七轮（2026-12-13）
+
+[钱包节点复查](frontend/README.md#钱包节点复查)在用户点击仅签名后核对报价块、执行器代码、nonce、余额、费用和模拟收付。按钱包最新区块哈希固定读取，四种读取另用未知哈希检查节点是否忽略区块选择器，Avalanche 还核对 Router 的复查高度。校验失败不请求签名。Base 的 L1 数据费及运营费使用签名前估算，核签后仍需核对最高资金需求。手工下载路径不经过钱包节点复查。
+
+[前端单测](integration/artifacts/local/execution-round47.tHE4XS/finalunit255.log)123 项通过。[核签](integration/artifacts/local/execution-round47.tHE4XS/finalregister255/result.json)、[EVM 找回](integration/artifacts/local/execution-round47.tHE4XS/finalevm255/result.json)及 [Solana 找回](integration/artifacts/local/execution-round47.tHE4XS/finalhistory255/result.json)浏览器检查通过。独立验收的 110 个异常场景均未触发签名或广播。[Base 双池](integration/artifacts/local/execution-round47.tHE4XS/finalbase255.log)、[Avalanche 单池](integration/artifacts/local/execution-round47.tHE4XS/finalsingle255.log)、[双跳](integration/artifacts/local/execution-round47.tHE4XS/finalmixed255.log)通过 15 笔表单回放和 42 项恢复核账。钱包节点使用受控响应，执行器代码来自本地编译。Base 固定输入成功路径模拟后续区块余额已补足。真实钱包兼容性、5 秒时限、独立节点见证和主网结算待现场验证。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)
