@@ -138,6 +138,18 @@ export XONE_API_EVM_PREPARATION_DIR="$(mktemp -d)"
 unset XONE_API_EVM_PREPARATION_DIR
 ```
 
+#### Router02 独立本地模拟
+
+Router 配置了匹配的本地执行状态时，准备完成后点击「独立本地模拟」。页面会重算执行承诺，核对待签名交易、交易返回金额、付款人与收款人的余额变化、授权额度和执行费。ExactOut 按输入上限检查授权，未用预算留在付款账户。模拟使用本地上海规则，费用只涵盖本地 EVM 执行，不能据此判断链上最终扣款。
+
+在仓库根目录运行以下命令可用本地 Router、执行进程和 Chrome 验证两种报价模式。需要 Playwright 和 Chrome。若 Playwright 安装在项目外，请将 `PLAYWRIGHT_MODULE` 指向其模块目录。
+
+```sh
+export CARGO_TARGET_DIR="$PWD/dex-router/target"
+(cd dex-router && cargo build --locked -p xone-quote-api --example evm_dynamic_fee_harness)
+node frontend/test/evm-prepared-browser.mjs
+```
+
 ### EVM 外部钱包核签
 
 管理员可在「交易回执」中展开「EVM 外部钱包核签」，处理 Base V3 双池拆单和 Avalanche LFJ 单池或双跳。请使用受信任的 Router。远程连接使用 HTTPS，本机回环地址可用 HTTP。

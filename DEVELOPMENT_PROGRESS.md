@@ -2418,6 +2418,14 @@ BSC 钱包返回签名后再次核对后继区块与模拟摘要。核签与登�
 
 [前端单测](integration/artifacts/local/execution-round70.Fl4Jpc/finalunit.log)141 项通过。[Base 与 Avalanche](integration/artifacts/local/execution-round70.Fl4Jpc/finalevm.log)各拒绝一次错误哈希，未向 Router 发送原文。[回执与并发核签](integration/artifacts/local/execution-round70.Fl4Jpc/finalreceipt.log)通过。[BSC 浏览器](integration/artifacts/local/execution-round70.Fl4Jpc/finalproof.log)28 组中，4 组无文件模式各复查 14 次、核签 5 次，含登记摘要缺失与不符拒绝。12 组普通模式保留手动核签，另外 12 组只验证模拟。使用受控浏览器和上轮本地 VM 导出，未接入真实钱包，未广播。
 
+### 真实兑换第七十一轮（2026-12-13）
+
+[Router02 独立本地模拟](frontend/README.md#router02-独立本地模拟)核对准备交易、执行承诺、ABI 返回数组、授权、余额、费用和未用预算。Router 将执行进程读取的授权与准备时的 RPC 观察比对，ExactOut 按最高扣款披露授权要求。合法回滚和停机保留失败状态、实际收付和费用。修复页面重试时旧文案残留，每次拒绝后重新模拟可恢复成功显示。
+
+[本地 HTTP](integration/artifacts/local/execution-round71.j0KLzN/f71http.log)与[浏览器回放](integration/artifacts/local/execution-round71.j0KLzN/f71router/report.json)使用同一构建。两种模式均通过，拒绝两次资金不一致和 58 项浏览器变异。独立复算 ExactOut 未用预算 5×10¹⁸ 个输入原子。[两笔低 Gas 回滚](integration/artifacts/local/execution-round71.j0KLzN/f71low.log)均无代币收付，各消耗 49,986 Gas，扣费 11,344,765,975,848 wei。
+
+[API 与集成](integration/artifacts/local/execution-round71.j0KLzN/f71rust.log)224＋12 项通过，9 项默认忽略。[前端](integration/artifacts/local/execution-round71.j0KLzN/f71unit.log)143 项通过。初轮 BSC 回放期间重新构建导致执行程序身份检查失败，固定终版构建后[签名 VM 专项](integration/artifacts/local/execution-round71.j0KLzN/f71bsc.log)通过 4 次兑换和 4 次授权回滚。均为受控本地环境，未在主网广播，生产准入关闭。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

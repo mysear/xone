@@ -36,6 +36,153 @@ async fn post(api: &Api, uri: &str, payload: &Value, authorized: bool) -> (Statu
 }
 
 #[test]
+fn router_prepared_outcome_binds_funding_wire_and_full_allowance_limit() {
+    use sha2::{Digest, Sha256};
+    let token = format!("0x{:040x}", 1);
+    let caller = format!("0x{:040x}", 2);
+    let spender = format!("0x{:040x}", 3);
+    let tx = json!({"chain_key":"evm:31337","from":caller,"to":spender,"data":"0x1122","value":"0"});
+    let row = json!({"phase":"caller_allowance_before","target":token,
+        "calldata":format!("0xdd62ed3e{:064x}{:064x}",2,3),"output":format!("0x{:064x}",12)});
+    let output = |middle| format!("0x{:064x}{:064x}{:064x}{:064x}{:064x}",32,3,10,middle,17);
+    for exact_out in [false, true] {
+        let limit = if exact_out { "12" } else { "10" };
+        let component = json!({"required_input":limit,"binding_hash":"binding",
+            "unsigned_transaction":"0x0201","transaction":tx});
+        let input: WorkerPreparation = serde_json::from_value(json!({
+            "component":if exact_out { json!({"preparation":component}) } else { component },
+            "funding":{"snapshot_hash":"snapshot","caller":caller,"sell_token":token,
+                "spender":spender,"pending_nonce":"1","native_balance":"10000000",
+                "token_balance":"20","allowance":"12","base_fee_per_gas":"1"},
+            "fees":{"chain_id":"31337","nonce":"1","gas_limit":"100000",
+                "max_fee_per_gas":"5","max_priority_fee_per_gas":"1","max_network_fee":"500000"}
+        })).unwrap();
+        let mut quote = json!({"chainKey":"evm:31337","kind":"EXACT_IN","consumedIn":"10",
+            "grossBuyAmount":"17","routes":[{"path":{"edges":[{},{}]}}]});
+        let mut response = json!({
+            "bindingHash":"binding","transaction":tx,"transactionContext":input.transaction_context(),
+            "preparedExecution":{"unsigned_transaction_hash":hex::encode(Sha256::digest([2,1]))},
+            "verification":{"success":true},"costs":{"callerApproval":{"status":"UNKNOWN"}},
+            "outcome":{"execution":{"status":"SUCCESS","output":output(13),"return_classification":"OPAQUE"},
+                "matches_plan":true,"refund":"0",
+                "actual_input_consumed":"10","actual_buy_amount":"17",
+                "native_fees":{"caller_before":"10000000"},
+                "balances":{"caller_sell_before":"20","caller_sell_after":"10",
+                    "recipient_buy_before":"5","recipient_buy_after":"22"},
+                "observations":[row]}
+        });
+        if exact_out {
+            quote["kind"] = "EXACT_OUT".into();
+            quote["maxSellAmount"] = limit.into();
+            quote["routes"] = json!([{"edges":[{},{}],"amounts":["10","13","17"]}]);
+            response["outcome"]["unused_input_budget"] = "2".into();
+        }
+        response["quoteKind"] = quote["kind"].clone();
+        let mut accepted = response.clone();
+        check_prepared_outcome(&input, &quote, &mut accepted, false).unwrap();
+        let approval = &accepted["costs"]["callerApproval"];
+        assert_eq!(approval["status"], "SUFFICIENT");
+        assert_eq!(approval["scope"], "CALLER_ERC20_ALLOWANCE_FOR_INPUT_LIMIT");
+        assert_eq!(approval["authority"], "PROVIDED_LOCAL_STATE");
+        assert_eq!(approval["requiredInput"], limit);
+        assert_eq!(approval["observedAllowance"], "12");
+        assert_eq!(accepted["costs"]["approvalNative"], "0");
+        check_router_failure_receipts(&input, &quote, &response);
+        for (path, value) in [
+            ("/outcome/observations", json!([])),
+            ("/outcome/observations", json!([row,row])),
+            ("/outcome/observations/0/calldata", json!("0x01")),
+            ("/outcome/observations/0/output", json!(format!("0x{:064x}", 13))),
+            ("/outcome/unused_input_budget", json!("1")),
+            ("/outcome/refund", json!("2")),
+            ("/outcome/balances/recipient_buy_after", json!("21")),
+            ("/outcome/balances/caller_sell_after", json!("11")),
+            ("/outcome/native_fees/caller_before", json!("10000001")),
+            ("/transactionContext/nonce", json!(2)),
+            ("/transaction/data", json!("0x11")),
+            ("/preparedExecution/unsigned_transaction_hash", json!("wrong")),
+            ("/outcome/execution/output", json!("0x")),
+            ("/outcome/execution/output", json!(output(0))),
+            ("/outcome/execution/status", json!("REVERT")),
+            ("/outcome/matches_plan", json!(false)),
+            ("/verification/success", json!(false)),
+        ] {
+            let mut changed = response.clone();
+            if !exact_out && path == "/outcome/unused_input_budget" {
+                changed["outcome"]["unused_input_budget"] = value;
+            } else {
+                *changed.pointer_mut(path).unwrap() = value;
+            }
+            assert!(check_prepared_outcome(&input, &quote, &mut changed, false).is_err(), "{path}");
+            assert_eq!(changed["costs"]["callerApproval"]["status"], "UNKNOWN");
+        }
+        if exact_out {
+            let mut exact = input.clone();
+            exact.component["preparation"]["required_input"] = "10".into();
+            let mut tight = quote.clone();
+            tight["maxSellAmount"] = "10".into();
+            let mut no_remainder = response.clone();
+            no_remainder["outcome"]["unused_input_budget"] = "0".into();
+            check_prepared_outcome(&exact, &tight, &mut no_remainder, false).unwrap();
+            let mut changed = response.clone();
+            changed["outcome"]["execution"]["output"] = output(14).into();
+            assert!(check_prepared_outcome(&input, &quote, &mut changed, false).is_err());
+            // The observed allowance would fund the actual debit, but not the full limit.
+            let mut insufficient = input.clone();
+            insufficient.funding.allowance = "10".parse().unwrap();
+            response["outcome"]["observations"][0]["output"] = format!("0x{:064x}",10).into();
+            assert!(check_prepared_outcome(&insufficient, &quote, &mut response, false).is_err());
+        }
+    }
+}
+
+fn check_router_failure_receipts(input: &WorkerPreparation, quote: &Value, response: &Value) {
+    for status in ["REVERT", "HALT", "SUCCESS"] {
+        let mut failed = response.clone();
+        failed["verification"]["success"] = false.into();
+        failed["fees"] = json!({"evmFeeWei":"40000"});
+        let out = &mut failed["outcome"];
+        out["matches_plan"] = false.into();
+        out["execution"] = json!({"status":status,"output":"0x","return_classification":"EMPTY"});
+        // A nonmatching successful call actually transfers 9 in and 16 out.
+        // Revert and halt leave both token balances unchanged.
+        let (spent, bought) = if status == "SUCCESS" { (9, 16) } else { (0, 0) };
+        out["actual_input_consumed"] = spent.to_string().into();
+        out["actual_buy_amount"] = bought.to_string().into();
+        out["balances"]["caller_sell_after"] = (20 - spent).to_string().into();
+        out["balances"]["recipient_buy_after"] = (5 + bought).to_string().into();
+        if quote["kind"] == "EXACT_OUT" {
+            out["unused_input_budget"] = (12 - spent).to_string().into();
+        }
+        let diagnostics = out.clone();
+        check_prepared_outcome(input, quote, &mut failed, false).unwrap();
+        assert_eq!(failed["outcome"], diagnostics);
+        assert_eq!(failed["fees"]["evmFeeWei"], "40000");
+        assert_eq!(failed["verification"]["success"], false);
+        assert_eq!(failed["costs"]["callerApproval"]["status"], "SUFFICIENT");
+        for (path, value) in [
+            ("/transaction/data", json!("0x22")),
+            ("/outcome/observations", json!([])),
+            ("/outcome/balances/recipient_buy_after", json!("22")),
+            ("/outcome/balances/caller_sell_after", json!("10")),
+            ("/outcome/execution/status", json!("UNKNOWN")),
+            ("/outcome/matches_plan", json!(true)),
+            ("/verification/success", json!(true)),
+        ] {
+            let mut changed = failed.clone();
+            *changed.pointer_mut(path).unwrap() = value;
+            assert!(check_prepared_outcome(input, quote, &mut changed, false).is_err(), "{path}");
+        }
+        if status == "SUCCESS" {
+            // Changing only the classification cannot turn retained transfers
+            // into a legitimate revert.
+            failed["outcome"]["execution"]["status"] = "REVERT".into();
+            assert!(check_prepared_outcome(input, quote, &mut failed, false).is_err());
+        }
+    }
+}
+
+#[test]
 fn pancake_native_router_balance_error_maps_to_unprocessable() {
     assert_eq!(
         failure(err("EVM_PANCAKE_V3_ROUTER_NATIVE_BALANCE")).status,

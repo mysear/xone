@@ -1,6 +1,6 @@
 /** Replay the sanitized HTTP observations exported by pancake_prepared_signed_vm. */
 import assert from 'node:assert/strict';
-import {createHash} from 'node:crypto';
+import {router02Evidence} from './router02-evidence.js';
 import {mkdir,readFile,writeFile} from 'node:fs/promises';
 import {createRequire} from 'node:module';
 import path from 'node:path';
@@ -360,15 +360,8 @@ try{
   form.wire='0x02f9'+(payload.length/2).toString(16).padStart(4,'0')+payload;
   form.verified={quoteId:q.quoteId,preparationHash:p.preparationHash,signer:p.transaction.from,
     signatureVerified:true,templateMatched:true,submitted:false,productionReady:false};
-  const simulation={verified:false,matches_plan:true,actual_input_consumed:q.consumedIn,actual_buy_amount:q.grossBuyAmount};
-  const unsignedHash=createHash('sha256').update(Buffer.from(p.unsignedTransaction.slice(2),'hex')).digest('hex');
-  await page.route(origin+prefix+'/simulate-evm',route=>respond(route,{
-    quoteKind:q.kind,quoteId:q.quoteId,planHash:q.planHash,quoteViewId:q.quoteViewId,
-    apiPreparationHash:p.preparationHash,rpcPreparationHash:p.rpcPreparation.rpc_preparation_hash,
-    verification:{success:true},outcome:simulation,verified:false,authority:'PROVIDED_LOCAL_STATE',
-    fees:{chainFeeCompleteness:'LOCAL_EVM_ONLY',evmFeeWei:'1'},
-    preparedExecution:{preparation_hash:p.component.preparation_hash,unsigned_transaction_hash:unsignedHash,simulation}
-  }));
+  const simulation=router02Evidence(form);
+  await page.route(origin+prefix+'/simulate-evm',route=>respond(route,simulation));
   await page.clock.setFixedTime(new Date(form.quote.validity.expiresAtMs-2500));
   await page.goto(origin+'/?api='+encodeURIComponent(origin));
   await page.waitForFunction(()=>document.querySelector('#healthBadge').textContent==='已连接');

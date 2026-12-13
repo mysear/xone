@@ -731,40 +731,153 @@ pub(super) async fn verify(
 // The child supplies its own receipt and hashes. In addition to checking
 // their internal consistency, compare the result to the parent's RPC funding
 // observation, exact unsigned bytes and the amounts from the cached quote.
-fn check_pancake_outcome(prepared: &Prepared, quote: &Value, response: &Value) -> Result<()> {
+fn check_prepared_outcome(
+    input: &WorkerPreparation,
+    quote: &Value,
+    response: &mut Value,
+    pancake: bool,
+) -> Result<()> {
     use sha2::{Digest, Sha256};
     let bad = || err("SIMULATION_WORKER_PROTOCOL");
-    let input = prepared.worker_input();
-    let envelope = prepared.unsigned()?.strip_prefix("0x").ok_or_else(bad)?;
+    let exact_out = quote["kind"] == "EXACT_OUT";
+    let component = if exact_out && !pancake {
+        &input.component["preparation"]
+    } else {
+        &input.component
+    };
+    let envelope = component["unsigned_transaction"]
+        .as_str()
+        .and_then(|s| s.strip_prefix("0x"))
+        .ok_or_else(bad)?;
     let wire_hash = hex::encode(Sha256::digest(hex::decode(envelope).map_err(|_| bad())?));
     let replay = &response["preparedExecution"];
     let out = &response["outcome"];
     let amount = |v: &Value| serde_json::from_value::<Amount>(v.clone()).map_err(|_| bad());
-    let debit = amount(&quote["consumedIn"])?;
-    let credit = amount(&quote["grossBuyAmount"])?;
-    let limit = amount(&input.component["required_input"])?;
+    // A valid Router02 simulation can report a revert, a halt or an execution
+    // whose transfers do not match the quote. Reconcile the measured deltas
+    // even then, without discarding the worker's diagnostic fee evidence.
+    let success = response["verification"]["success"].as_bool().ok_or_else(bad)?;
+    let debit = amount(&out["actual_input_consumed"])?;
+    let credit = amount(&out["actual_buy_amount"])?;
+    let limit = amount(&component["required_input"])?;
     let balances = &out["balances"];
-    let exact_out = quote["kind"] == "EXACT_OUT";
-    let returned = if exact_out { &debit } else { &credit };
-    if response["bindingHash"] != input.component["binding_hash"]
+    if response["bindingHash"] != component["binding_hash"]
         || response["quoteKind"] != quote["kind"]
         || replay["unsigned_transaction_hash"] != wire_hash
-        || response["verification"]["success"] != true
-        || out["execution"]["output"] != format!("0x{}", hex::encode(returned.to_be_bytes()?))
-        || out["actual_input_consumed"] != quote["consumedIn"]
-        || out["actual_buy_amount"] != quote["grossBuyAmount"]
+        || (pancake && !success)
+        || (success && (out["actual_input_consumed"] != quote["consumedIn"]
+            || out["actual_buy_amount"] != quote["grossBuyAmount"]))
         || out["refund"] != "0"
         || out["native_fees"]["caller_before"] != json!(input.funding.native_balance)
-        || response["costs"]["callerApproval"]["observedAllowance"]
-            != json!(input.funding.allowance)
         || balances["caller_sell_before"] != json!(input.funding.token_balance)
         || amount(&balances["caller_sell_after"])?.0 + &debit.0 != input.funding.token_balance.0
         || amount(&balances["recipient_buy_before"])?.0 + &credit.0
             != amount(&balances["recipient_buy_after"])?.0
         || (exact_out && amount(&out["unused_input_budget"])?.0 + &debit.0 != limit.0)
-        || (!exact_out && (!out["unused_input_budget"].is_null() || debit != limit))
+        || (!exact_out && (!out["unused_input_budget"].is_null()
+            || quote["consumedIn"] != component["required_input"]))
     {
         return Err(bad());
+    }
+    if pancake {
+        let returned = if exact_out { &debit } else { &credit };
+        if out["execution"]["output"] != format!("0x{}", hex::encode(returned.to_be_bytes()?))
+            || response["costs"]["callerApproval"]["observedAllowance"]
+                != json!(input.funding.allowance)
+        {
+            return Err(bad());
+        }
+        return Ok(());
+    }
+
+    if out["matches_plan"] != success {
+        return Err(bad());
+    }
+    match out["execution"]["status"].as_str() {
+        Some("SUCCESS") => {
+            if success {
+                check_router_output(quote, out, &debit, &credit)?;
+            }
+        }
+        // Reverted or halted calls retain gas charges, but no token transfers.
+        Some("REVERT" | "HALT")
+            if !success && debit == Amount::zero() && credit == Amount::zero() => {}
+        _ => return Err(bad()),
+    }
+    let funding = &input.funding;
+    let requirement = crate::evm_approval::Requirement {
+        token: funding.sell_token.clone(),
+        owner: funding.caller.clone(),
+        spender: funding.spender.clone(),
+        input: limit,
+    };
+    let allowance = requirement
+        .observed_allowance(out, "caller_allowance_before")
+        .map_err(|_| bad())?;
+    let binding = component["binding_hash"].as_str().ok_or_else(bad)?;
+    let tx = &response["transaction"];
+    if allowance != funding.allowance
+        || allowance < requirement.input
+        || funding.token_balance < requirement.input
+        || (exact_out && component["required_input"] != quote["maxSellAmount"])
+        || tx["chain_key"] != quote["chainKey"]
+        || ["from", "to", "data", "value"]
+            .iter()
+            .any(|key| tx[*key] != component["transaction"][*key])
+        || response["transactionContext"] != json!(input.transaction_context())
+        || !response["costs"].is_object()
+    {
+        return Err(bad());
+    }
+    // The generic V2 worker discloses only the quoted debit. This preparation
+    // has a pinned allowance probe and must cover the complete encoded limit.
+    let mut approval = requirement.disclose(Some(&allowance), binding, "PROVIDED_LOCAL_STATE");
+    approval["scope"] = "CALLER_ERC20_ALLOWANCE_FOR_INPUT_LIMIT".into();
+    response["costs"]["callerApproval"] = approval;
+    response["costs"]["approvalNative"] = "0".into();
+    Ok(())
+}
+
+// Router02 returns an ABI uint256[] containing the input, each hop's
+// result and the final credit. ExactOut also pins every intermediate.
+fn check_router_output(quote: &Value, out: &Value, debit: &Amount, credit: &Amount) -> Result<()> {
+    let bad = || err("SIMULATION_WORKER_PROTOCOL");
+    let exact_out = quote["kind"] == "EXACT_OUT";
+    let route = &quote["routes"][0];
+    let path = route.get("path").unwrap_or(route);
+    let hops = path["edges"]
+        .as_array()
+        .filter(|v| !v.is_empty())
+        .ok_or_else(bad)?
+        .len();
+    let classification = if hops == 1 { "ABI_UINT256_ARRAY_2" } else { "OPAQUE" };
+    if out["execution"]["return_classification"] != classification
+        || (exact_out && route["amounts"].as_array().map(Vec::len) != Some(hops + 1))
+    {
+        return Err(bad());
+    }
+    let mut words = out["execution"]["output"]
+        .as_str()
+        .and_then(|s| s.strip_prefix("0x"))
+        .filter(|s| s.len() == (hops + 3) * 64)
+        .ok_or_else(bad)?
+        .as_bytes()
+        .chunks_exact(64);
+    if words.next() != Some(format!("{:064x}", 32).as_bytes())
+        || words.next() != Some(format!("{:064x}", hops + 1).as_bytes())
+    {
+        return Err(bad());
+    }
+    for (i, word) in words.enumerate() {
+        let value = Amount::from_be_bytes(&hex::decode(word).map_err(|_| bad())?)
+            .map_err(|_| bad())?;
+        if value == Amount::zero()
+            || (i == 0 && &value != debit)
+            || (i == hops && &value != credit)
+            || (exact_out && json!(value) != route["amounts"][i])
+        {
+            return Err(bad());
+        }
     }
     Ok(())
 }
@@ -1038,8 +1151,10 @@ pub(super) async fn simulate(
         .map_err(failure)?;
     current(&api, cached.view(), cached.context()).map_err(failure)?;
     api.check_quote_prices(cached.response()).map_err(failure)?;
-    if prepared.input.pancake_state_root.is_some() {
-        check_pancake_outcome(&prepared, cached.response(), &response).map_err(failure)?;
+    let pancake = prepared.input.pancake_state_root.is_some();
+    check_prepared_outcome(prepared.worker_input(), cached.response(), &mut response, pancake)
+        .map_err(failure)?;
+    if pancake {
         response["productionReady"] = false.into();
         response["independentExecutionVerified"] = false.into();
     }

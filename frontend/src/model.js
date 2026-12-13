@@ -1488,30 +1488,96 @@ export function evmPreparedSimulationAvailable(quote,chain) {
     (quote.chainKey==='evm:56'&&pools.length===1&&pools[0].protocol==='pancake-v3'&&
       pools[0].execution?.pancakeBlockContextRefresh===true));
 }
+function router02ReturnMatches(q,tx) {
+  const route=q.routes[0],path=route.path??route;
+  if (q.routes.length!==1 || !path.edges.length || path.tokens.length!==path.edges.length+1 ||
+      !path.edges.every(edge=>['uniswap-v2','uniswap-v2-complete'].includes(edge.protocol))) return false;
+  // Router02 returns one amount per token. ExactIn quotes only bind the
+  // endpoints, whereas ExactOut also supplies the full intermediate vector.
+  const count=path.tokens.length;
+  if (tx.return_classification!==(count===2?'ABI_UINT256_ARRAY_2':'OPAQUE') ||
+      typeof tx.output!=='string' || tx.output.length!==2+(2+count)*64 ||
+      !/^0x[0-9a-f]+$/.test(tx.output) || !tx.output.startsWith('0x'+abiWord(32)+abiWord(count)+abiWord(q.consumedIn)) ||
+      !tx.output.endsWith(abiWord(q.grossBuyAmount))) return false;
+  if (q.kind==='EXACT_OUT') return route.amounts.length===count && route.amounts.every(isAmount) &&
+    tx.output==='0x'+[32,count,...route.amounts].map(abiWord).join('');
+  for (let i=1;i<count-1;i++) if (tx.output.slice(2+(2+i)*64,2+(3+i)*64)===abiWord(0)) return false;
+  return q.kind==='EXACT_IN';
+}
+
+function router02ObservationsMatch(q,p,{observations,balances}) {
+  const f=p.fundingObservation,b=q.executionBinding;
+  const read=(phase,target,calldata,value)=>{
+    const rows=observations.filter(o=>o.phase===phase);
+    return rows.length===1 && rows[0].target===target && rows[0].calldata===calldata &&
+      rows[0].output==='0x'+abiWord(value) && rows[0].type===undefined && rows[0].slot===undefined;
+  };
+  return f.caller===b.caller && f.sell_token===b.sellToken && f.spender===p.transaction.to &&
+    isAmount(f.allowance) && BigInt(f.allowance)>=BigInt(p.inputLimit) &&
+    read('caller_allowance_before',b.sellToken,'0xdd62ed3e'+abiWord(b.caller)+abiWord(f.spender),f.allowance) &&
+    ['before','after'].every(phase=>
+      read('caller_sell_'+phase,b.sellToken,'0x70a08231'+abiWord(b.caller),balances['caller_sell_'+phase]) &&
+      read('recipient_buy_'+phase,b.buyToken,'0x70a08231'+abiWord(b.recipient),balances['recipient_buy_'+phase]));
+}
+
+function router02CostsMatch(q,p,e,{gas,price,cost,burned,returned,same}) {
+  const c=e.costs,f=p.fundingObservation,reserve=BigInt(p.maxNetworkFee);
+  return c.schemaVersion===1 && c.chainKey===q.chainKey && c.bindingHash===p.bindingHash &&
+    c.modelVersion==='xone-evm-native-cost/1' && c.payerCostModelVersion==='source-bound-native-payer/1' &&
+    c.nativeUnit==='EVM_NATIVE_ATOMS' && c.nativeKnownSubtotalKind==='GROSS_EXECUTION_CHARGE' &&
+    c.authority===e.authority && c.scope==='DECLARED_LOCAL_EVM_TRANSACTION' &&
+    c.chainFeeCompleteness==='LOCAL_EVM_ONLY' && c.deductedFromQuoteOutput===false &&
+    c.gasUnits===String(gas) && c.gasPriceNativePerUnit===String(price) &&
+    c.gasNative===String(cost) && c.nativeKnownSubtotal===String(cost) &&
+    c.maxExecutionReserveNative===String(reserve) && c.reserveHeadroomNative===String(reserve-cost) &&
+    c.payerNetNativeDebit===String(cost-returned) && c.priorityReturnedToPayerNative===String(returned) &&
+    sameJson(c.feeBreakdown,[{kind:'EVM_EXECUTION',amountNative:String(cost),
+      parts:{baseFeeBurnedNative:String(burned),priorityFeeNative:String(cost-burned)}}]) &&
+    sameJson(c.balanceReconciliation,{status:'MATCHED',scope:'ZERO_VALUE_BOUND_ERC20_TRANSACTION',
+      caller:f.caller,coinbase:e.executionCoinbase,sameAccount:same}) &&
+    sameJson(c.nativeFunding,{scope:'DECLARED_ZERO_VALUE_EVM_OPERATIONS',payer:f.caller,bindingHash:p.bindingHash,
+      sourceBalanceNative:f.native_balance,minimumOpeningBalanceNative:String(reserve),
+      totalNetDebitNative:String(cost-returned),additionalNativeRequired:'0'}) &&
+    c.approvalNative==='0' && sameJson(c.callerApproval,{...p.callerApproval,authority:e.authority});
+}
+
 // Both Pancake directions use the same flat preparation. Router02 ExactOut
 // additionally commits to an outer envelope containing the output target.
-async function pancakeWorkerMatches(q,p,e) {
+async function preparedWorkerMatches(q,p,e,pancake) {
   const {commitment_hash,...payload}=e.preparedExecution;
   const {execution:tx,native_fees:native,balances,observations}=e.outcome;
   const f=p.fundingObservation,fee=p.feeContext;
-  if (q.chainKey!=='evm:56'||p.executionAdapterVersion!=='pancake-v3/bsc-official-swap-router-single-1'||
-      p.component.preparation!==undefined||!digestHex(p.component.preparation_hash)||
-      payload.exact_out_preparation_hash!==undefined||e.bindingHash!==p.bindingHash||
+  const nested=!pancake && q.kind==='EXACT_OUT';
+  if (!digestHex(payload.preparation_hash) || (nested ? !digestHex(payload.exact_out_preparation_hash) :
+      payload.exact_out_preparation_hash!==undefined) || e.bindingHash!==p.bindingHash ||
       !sameJson(e.executor,p.binding.executor)||!sameJson(e.transaction,p.binding.transaction)||
       !sameJson(e.snapshotRef,q.snapshotRef)||!sameJson(e.outcome,payload.simulation)||
       e.verification.level!=='LOCAL_EVM_EXECUTED'||e.verification.verified!==false||
-      e.productionReady!==false||e.independentExecutionVerified!==false||
       e.outcome.authority!==e.authority||e.outcome.plan_validation!=='BOUND_REVALIDATED'||
-      e.outcome.simulator_version!=='provided-local-state/pancake-v3-shanghai-v1'||
       e.outcome.signed_transaction_hash!==undefined||e.outcome.refund!=='0'||
       e.outcome.unused_input_budget!==(q.kind==='EXACT_OUT'?String(BigInt(p.inputLimit)-BigInt(q.consumedIn)):undefined)||
-      tx.status!=='SUCCESS'||tx.return_classification!=='ABI_UINT256'||
-      tx.output!=='0x'+BigInt(p.binding.quoted_result).toString(16).padStart(64,'0')||
-      ![e.bundleHash,e.workerHash,e.outcome.source_fixture_hash,e.outcome.receipt_hash,
-        tx.logs_hash,tx.post_state_digest].every(digestHex)||
+      tx.status!=='SUCCESS'||![e.bundleHash,e.workerHash,e.outcome.source_fixture_hash,e.outcome.receipt_hash,
+        tx.post_state_digest].every(digestHex)||
       commitment_hash!==await executionDigest(payload)) return false;
+  if (pancake) {
+    if (q.chainKey!=='evm:56'||p.executionAdapterVersion!=='pancake-v3/bsc-official-swap-router-single-1'||
+        p.component.preparation!==undefined||e.productionReady!==false||e.independentExecutionVerified!==false||
+        e.outcome.simulator_version!=='provided-local-state/pancake-v3-shanghai-v1'||
+        tx.return_classification!=='ABI_UINT256'||!digestHex(tx.logs_hash)||
+        tx.output!=='0x'+abiWord(p.binding.quoted_result)) return false;
+  } else {
+    const version=e.outcome.simulator_version;
+    const atomic=['cancun','prague','osaka'].some(fork=>version==='provided-local-state/atomic-v2-'+fork+'-v2');
+    if (p.executionAdapterVersion!=='uniswap-v2-router02/1.1.0-beta.0' ||
+        e.executor.adapter_version!==p.executionAdapterVersion || e.simulationReviewHash!==undefined ||
+        ![e.productionReady,e.independentExecutionVerified,e.signed,e.submitted].every(v=>v===undefined||v===false) ||
+        ['approval','allowance_reset','wrap','op_fees'].some(key=>key in e.outcome) ||
+        !/^0x[0-9a-f]{40}$/.test(e.executionCoinbase) || tx.halt_reason!==null || !isHeight(tx.gas_refunded) ||
+        (atomic ? !digestHex(tx.logs_hash) : version!=='provided-local-state/shanghai-v2'||tx.logs_hash!==undefined) ||
+        !router02ReturnMatches(q,tx) || !router02ObservationsMatch(q,p,e.outcome)) return false;
+  }
   const nonce=BigInt(fee.nonce),gas=tx.gas_used;
-  if (!sameJson(e.transactionContext,{chain_id:56,nonce,gas_limit:BigInt(fee.gas_limit),
+  if (q.chainKey!=='evm:'+fee.chain_id || !sameJson(e.transactionContext,{chain_id:BigInt(fee.chain_id),nonce,gas_limit:BigInt(fee.gas_limit),
         gas_price:fee.max_fee_per_gas,max_priority_fee_per_gas:fee.max_priority_fee_per_gas})||
       !isHeight(tx.sender_nonce_before)||!isHeight(tx.sender_nonce_after)||
       BigInt(tx.sender_nonce_before)!==nonce||BigInt(tx.sender_nonce_after)!==nonce+1n||
@@ -1521,18 +1587,24 @@ async function pancakeWorkerMatches(q,p,e) {
   const base=BigInt(e.executionBaseFee),cap=BigInt(fee.max_fee_per_gas);
   const bid=base+BigInt(fee.max_priority_fee_per_gas);
   const price=bid<cap?bid:cap,cost=BigInt(gas)*price,burned=BigInt(gas)*base;
-  const allowance=observations.filter(o=>o.phase==='pancake_caller_allowance_before');
+  const same=!pancake && e.executionCoinbase===f.caller,returned=same?cost-burned:0n;
+  if (!pancake) {
+    if (!router02CostsMatch(q,p,e,{gas,price,cost,burned,returned,same})) return false;
+  } else {
+    const allowance=observations.filter(o=>o.phase==='pancake_caller_allowance_before');
+    if (allowance.length!==1 || allowance[0].target!==f.sell_token ||
+        allowance[0].output!=='0x'+abiWord(f.allowance)) return false;
+  }
   return base<=cap&&e.fees.evmGasUsed===gas&&e.fees.gasPriceWei===String(price)&&
     e.fees.evmFeeWei===String(cost)&&native.effective_gas_price===String(price)&&
     native.execution_fee===String(cost)&&native.base_fee_burned===String(burned)&&
     native.priority_fee_paid===String(cost-burned)&&native.caller_before===f.native_balance&&
-    BigInt(native.caller_before)-BigInt(native.caller_after)===cost&&
-    BigInt(native.coinbase_after)-BigInt(native.coinbase_before)===cost-burned&&
+    BigInt(native.caller_before)-BigInt(native.caller_after)===cost-returned&&
+    (same?native.coinbase_before===native.caller_before&&native.coinbase_after===native.caller_after:
+      BigInt(native.coinbase_after)-BigInt(native.coinbase_before)===cost-burned)&&
     balances.caller_sell_before===f.token_balance&&
     BigInt(balances.caller_sell_before)-BigInt(balances.caller_sell_after)===BigInt(q.consumedIn)&&
-    BigInt(balances.recipient_buy_after)-BigInt(balances.recipient_buy_before)===BigInt(q.grossBuyAmount)&&
-    allowance.length===1&&allowance[0].target===f.sell_token&&
-    allowance[0].output==='0x'+BigInt(f.allowance).toString(16).padStart(64,'0');
+    BigInt(balances.recipient_buy_after)-BigInt(balances.recipient_buy_before)===BigInt(q.grossBuyAmount);
 }
 
 // The Router checks the trie proofs. The browser can check their reported
@@ -1602,8 +1674,8 @@ export async function evmPreparedEvidenceMatches(quote,preparation,evidence,unsi
   if (refreshPancakeBlockContext&&!refreshPancakeSourceState) return false;
   if (refreshPancakeSourceState&&!checkPancakeSourceHeader) return false;
   if (!checkPancakeSourceState && (checkPancakeSourceHeader||evidence.sourceAccountProofs!==undefined)) return false;
-  if (!pancake) return !checkPancakeSourceState;
   try {
+    if (!pancake) return !checkPancakeSourceState && await preparedWorkerMatches(quote,preparation,evidence,false);
     if (refreshPancakeBlockContext) {
       if (!digestHex(evidence.simulationReviewHash) || evidence.simulationReviewHash!==await executionDigest({
         quoteId:quote.quoteId,apiPreparationHash:preparation.preparationHash,
@@ -1621,7 +1693,7 @@ export async function evmPreparedEvidenceMatches(quote,preparation,evidence,unsi
             preparation.binding.transaction,true,preparation.feeContext.gas_limit,pools)) return false;
     } else if (preparedCode!==undefined) return false;
     if (checkPancakeSourceState && !pancakeSourceMatches(quote,preparation,evidence,checkPancakeSourceHeader,refreshPancakeSourceState,refreshPancakeBlockContext,discoverPancakeStorage)) return false;
-    return await pancakeWorkerMatches(quote,preparation,evidence);
+    return await preparedWorkerMatches(quote,preparation,evidence,true);
   } catch (error) {
     if (error instanceof TypeError || error instanceof RangeError || error instanceof SyntaxError) return false;
     throw error;

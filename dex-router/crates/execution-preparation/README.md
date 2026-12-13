@@ -59,6 +59,21 @@ The runtime capability `execution.evmPreparation` is separate from the qualified
 Solana preparation and wallet interfaces. Unsupported pools or missing configured
 code identities fail closed; funding/approval blockers return no unsigned wire.
 
+### Simulate a prepared Router02 swap
+
+For a ready Router02 transaction with a matching local EVM bank, send an
+empty administrator POST to `/v1/quotes/{id}/preparations/{hash}/simulate-evm`.
+Use the API preparation hash. The worker reads the caller's allowance for
+the prepared spender. The Router compares this value with the observation
+used to prepare the transaction. For ExactOut, the required allowance
+covers the input limit, including unused budget. The simulated debit can
+be smaller. Unused budget stays in the caller's account.
+
+On success, `costs.callerApproval` reports the local observation with
+`authority: PROVIDED_LOCAL_STATE`. A zero `costs.approvalNative` means
+the simulated call required no additional approval transaction. It says
+nothing about current allowance or fees for a later on-chain execution.
+
 ### Simulate a prepared BSC Pancake V3 swap
 
 After `prepare-evm` returns `ready: true`, send an authenticated administrator

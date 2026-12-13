@@ -1,5 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {readFile} from 'node:fs/promises';
+import {parseQuoteResponse} from '../src/model.js';
+import {hash} from './build-fixture.js';
+import {router02Evidence} from './router02-evidence.js';
 import {poolCombinationText, poolSnapshotMatches, poolSnapshotPath, quoteRequest, quoteVerificationMatches} from '../src/model.js';
 import {positiveInteger,boundedInteger,routeView,estimateCandidatePools,snapshotView,snapshotHistoryGaps,snapshotTimestamp,escapeHtml,protocolBindingsMatch,singlePreparationPool,evmPreparationPools,evmPreparedSimulationAvailable,evmPreparedEvidenceMatches,evmFeeRequest} from '../src/model.js';
 test('only addressed quotes use mode and the unified endpoint, preserving atomic amounts', () => {
@@ -170,27 +174,55 @@ test('EVM independent simulation requires every selected pool runtime and retain
  const chain={chainKey:'evm:1',pools:[pool]};
  assert.equal(evmPreparedSimulationAvailable(q,chain),true);
  assert.equal(evmPreparedSimulationAvailable(q,{...chain,pools:[{...pool,execution:{evmPreparation:true}}]}),false);
- const hash='ab'.repeat(32);
- for(const kind of ['EXACT_IN','EXACT_OUT']){
-  const quote={...q,kind,consumedIn:'3',...(kind==='EXACT_OUT'?{maxSellAmount:'4'}:{})};
-  const inner={preparation_hash:'component'};
-  const p={ready:true,quoteViewId:'view',preparationHash:'api',rpcPreparation:{rpc_preparation_hash:'rpc'},requiredInput:'3',inputLimit:quote.maxSellAmount??'3',
-    component:kind==='EXACT_OUT'?{preparation:inner,exact_out_preparation_hash:'outer'}:inner};
-  const simulation={verified:false,matches_plan:true,actual_input_consumed:'3',actual_buy_amount:'9'};
-  const evidence={quoteKind:kind,quoteId:'q',planHash:'plan',quoteViewId:'view',apiPreparationHash:'api',rpcPreparationHash:'rpc',
-    verification:{success:true},outcome:simulation,verified:false,authority:'PROVIDED_LOCAL_STATE',fees:{chainFeeCompleteness:'LOCAL_EVM_ONLY'},
-    preparedExecution:{preparation_hash:'component',unsigned_transaction_hash:hash,exact_out_preparation_hash:'outer',simulation}};
-  assert.equal(await evmPreparedEvidenceMatches(quote,p,evidence,hash),true);
-  assert.equal(await evmPreparedEvidenceMatches(quote,p,{...evidence,outcome:{...simulation,actual_input_consumed:'4'}},hash),false);
-  assert.equal(await evmPreparedEvidenceMatches(quote,{...p,inputLimit:'5'},evidence,hash),false);
-  for(const field of ['quoteId','quoteViewId','apiPreparationHash','rpcPreparationHash']){
-   assert.equal(await evmPreparedEvidenceMatches(quote,p,{...evidence,[field]:'other'},hash),false);
-  }
-  assert.equal(await evmPreparedEvidenceMatches(quote,p,evidence,'00'.repeat(32)),false);
-  assert.equal(await evmPreparedEvidenceMatches(quote,p,{...evidence,verified:true},hash),false);
-  assert.equal(await evmPreparedEvidenceMatches(quote,p,{...evidence,authority:'PUBLIC_VERIFIED'},hash),false);
-  assert.equal(await evmPreparedEvidenceMatches(quote,p,{...evidence,preparedExecution:{...evidence.preparedExecution,
-    simulation:{...simulation,actual_buy_amount:'10'}}},hash),false);
+});
+for(const kind of ['in','out']) test('Router02 exact-'+kind+' requires complete worker evidence and funding',async()=>{
+ const form=parseQuoteResponse(await readFile(new URL('./evm-preparation/exact-'+kind+'.json',import.meta.url),'utf8'));
+ const {prepared:p,quote}=form;
+ const evidence=router02Evidence(form);
+ const digest=evidence.preparedExecution.unsigned_transaction_hash;
+ const matches=e=>evmPreparedEvidenceMatches(quote,p,e,digest);
+ assert.equal(await matches(evidence),true);
+ assert.equal(await evmPreparedEvidenceMatches(quote,{...p,inputLimit:'5'},evidence,digest),false);
+ assert.equal(await evmPreparedEvidenceMatches(quote,p,evidence,'00'.repeat(32)),false);
+ for(const key of ['quoteId','quoteViewId','apiPreparationHash','rpcPreparationHash','bindingHash','planHash']){
+  assert.equal(await matches({...evidence,[key]:'other'}),false,key);
+ }
+ for(const key of Object.keys(evidence)){
+  const partial={...evidence};
+  delete partial[key];
+  assert.equal(await matches(partial),false,key);
+ }
+ for(const change of [
+  e=>e.verified=true,
+  e=>e.authority='PUBLIC_VERIFIED',
+  e=>e.outcome.actual_input_consumed='4',
+  e=>e.preparedExecution.simulation.actual_buy_amount='10',
+  e=>e.costs.approvalNative=null,
+  e=>e.costs.callerApproval.authority='UNAVAILABLE',
+  e=>e.costs.callerApproval.requiredInput='0',
+  e=>e.costs.nativeFunding.sourceBalanceNative='0',
+  e=>e.costs.feeBreakdown[0].parts.priorityFeeNative='0'
+ ]){
+  const edited=structuredClone(evidence);
+  change(edited);
+  assert.equal(await matches(edited),false,String(change));
+ }
+ // Recompute the outer commitment so rejection must depend on the measurements.
+ for(const change of [
+  s=>s.balances.recipient_buy_after='0',
+  s=>s.native_fees.caller_after='0',
+  s=>s.observations.find(o=>o.phase==='caller_allowance_before').output='0x'+'0'.repeat(64),
+  s=>s.observations.push(s.observations[0]),
+  s=>s.observations.shift(),
+  s=>s.execution.sender_nonce_after++,
+  s=>s.unused_input_budget='1'
+ ]){
+  const edited=structuredClone(evidence),prep=edited.preparedExecution;
+  change(prep.simulation);
+  edited.outcome=structuredClone(prep.simulation);
+  delete prep.commitment_hash;
+  prep.commitment_hash=hash(prep);
+  assert.equal(await matches(edited),false,String(change));
  }
 });
 test('addressed ExactOut candidates require the matching chain, protocol and pool result', () => {
