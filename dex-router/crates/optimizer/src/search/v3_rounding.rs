@@ -1,11 +1,13 @@
 //! Fee steps can be thousands of atoms apart. Probe their endpoints near
 //! the continuous split, then let the normal budgeted replay price each plan.
 use super::{ReserveSplitRoute, MAX_V3_ROUNDING_BOUNDARIES, MAX_V3_ROUNDING_PROPOSALS};
-use crate::reserve_curve_bound::{equal_marginal_split, Curve, Quantity};
+use crate::constant_product_bound::PoolIndex;
+use crate::reserve_curve_bound::{equal_marginal_split, split_proposals_limited, Curve, Quantity};
 use num_bigint::BigUint;
 use num_traits::Zero;
 use std::collections::BTreeMap;
 use xone_domain::{slipstream_context, v3::V3State, Pool};
+use xone_routing::Edge;
 
 const DENOMINATOR: u64 = 1_000_000;
 
@@ -192,6 +194,71 @@ fn active_pair(
     plans
 }
 
+pub(super) fn ordinary_v3(edge: &Edge) -> bool {
+    matches!(edge.protocol.as_str(), "uniswap-v3" | "pancake-v3")
+}
+
+// Compose only for independent routes already admitted by the reserve scan.
+// The active band can end during a fill, so these curves stay local to
+// proposal generation and never reach the optimality proof.
+pub(super) fn active_routes(
+    index: &PoolIndex<'_>,
+    routes: &[&ReserveSplitRoute<'_>],
+    total: &BigUint,
+    quantity: Quantity,
+    max_splits: usize,
+    can_continue: impl Fn() -> bool,
+) -> Vec<Vec<(usize, BigUint)>> {
+    if !can_continue() || !routes.iter().any(|r| r.edges.iter().any(ordinary_v3)) {
+        return Vec::new();
+    }
+    let mut curves = Vec::with_capacity(routes.len());
+    for route in routes {
+        let mut path = Curve {
+            input: 1u8.into(),
+            output: 1u8.into(),
+            curvature: BigUint::zero(),
+        };
+        for edge in route.edges {
+            if !can_continue() {
+                return Vec::new();
+            }
+            let step = if ordinary_v3(edge) {
+                index
+                    .pools_by_id()
+                    .get(edge.pool_id.as_str())
+                    .and_then(|pool| Leg::new(pool, edge.zero_for_one))
+                    .map(|leg| leg.with_fee())
+            } else {
+                index.split_step_curve(edge, &can_continue)
+            };
+            let Some(step) = step else {
+                return Vec::new();
+            };
+            // For f(x) = Ax/(B+Cx), compose step(path(x)) in route order.
+            path.curvature = &step.input * path.curvature + step.curvature * &path.output;
+            path.input *= step.input;
+            path.output *= step.output;
+        }
+        curves.push(path);
+    }
+    let Some(best) = curves
+        .iter()
+        .max_by(|a, b| (&a.output * &b.input).cmp(&(&b.output * &a.input)))
+    else {
+        return Vec::new();
+    };
+    split_proposals_limited(
+        &curves,
+        (&best.output, &best.input),
+        total,
+        quantity,
+        max_splits,
+        super::MAX_V3_ACTIVE_ROUTE_PROPOSALS,
+        can_continue,
+    )
+}
+
 pub(super) fn direct_pair(
     pools: &BTreeMap<&str, &Pool>,
     routes: &[&ReserveSplitRoute<'_>],
@@ -275,6 +342,9 @@ fn rounded_neighbors(
 }
 
 #[cfg(test)]
+mod portfolio_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::search::{off_grid_proposals, OptimizationLimits};
@@ -282,7 +352,7 @@ mod tests {
     use xone_protocol_math::v3::{quote_exact_in, quote_exact_out};
     use xone_routing::Edge;
 
-    fn pool(fee: u64) -> Pool {
+    pub(super) fn pool(fee: u64) -> Pool {
         let mut p: Pool =
             serde_json::from_str(include_str!("../../../../test/contracts/v3-state.json")).unwrap();
         p.pool_id = format!("0x{fee:040x}");
@@ -295,6 +365,66 @@ mod tests {
         state.tick_words[0].bitmap = Amount(BigUint::from(1u8) << (256 - bit));
         state.tick_words[1].bitmap = Amount(BigUint::from(1u8) << bit);
         p
+    }
+
+    #[test]
+    fn mixed_v3_v2_uses_active_depth_and_retains_the_reserve_fallback() {
+        let mut v3 = pool(3000);
+        for tick in &mut v3.v3.as_mut().unwrap().ticks {
+            tick.liquidity_gross = "9000000000".parse().unwrap();
+            tick.liquidity_net = (i64::from(tick.tick.signum()) * 9_000_000_000).to_string();
+        }
+        let snapshot: xone_domain::Snapshot =
+            serde_json::from_str(include_str!("../../../../test/fixtures/evm/baseline.json"))
+                .unwrap();
+        let mut v2 = snapshot.pools[0].clone();
+        v2.token0.clone_from(&v3.token0);
+        v2.token1.clone_from(&v3.token1);
+        v2.reserve0 = "2000000000".parse().unwrap();
+        v2.reserve1 = v2.reserve0.clone();
+        let pools = [v3, v2];
+        let edges = pools.each_ref().map(|p| {
+            [Edge {
+                orca_two_hop: false,
+                from_token: None,
+                protocol: p.protocol.clone(),
+                pool_id: p.pool_id.clone(),
+                zero_for_one: true,
+                to: p.token1.clone(),
+            }]
+        });
+        let paths = || edges.iter().map(|path| path.as_slice());
+        let total = Amount(12_000_000u64.into());
+        let limits = OptimizationLimits {
+            parts: 20,
+            max_splits: 2,
+            max_evaluations: 12,
+        };
+        for quantity in [Quantity::Input, Quantity::Output] {
+            let plans = off_grid_proposals(
+                &pools,
+                paths().enumerate(),
+                &total,
+                limits,
+                quantity,
+                || true,
+            );
+            // Price and fee are identical, so allocate in proportion to
+            // 1:2 active depth, with 10:2 as the window-based fallback.
+            let first = &plans[0][0].1;
+            assert!((BigUint::from(3_999_999u64)..=BigUint::from(4_000_001u64)).contains(first));
+            let reserve = PoolIndex::new(&pools).unwrap().reserve_split_proposals(
+                paths(),
+                &total,
+                quantity,
+                limits.max_splits,
+                || true,
+            );
+            assert!(reserve[0][0].1 > BigUint::from(9_999_998u64));
+            assert!(plans.contains(&reserve[0]));
+            assert!(plans.len() <= reserve.len() + crate::MAX_V3_ACTIVE_ROUTE_PROPOSALS);
+            assert!(plans.iter().all(|plan| &plan[0].1 + &plan[1].1 == total.0));
+        }
     }
 
     #[test]

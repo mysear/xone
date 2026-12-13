@@ -44,7 +44,7 @@ def verify_search_policy(req, q, *, profile='grid'):
     _require(req['kind'] in ('EXACT_IN', 'EXACT_OUT') and q['kind'] == req['kind'], 'quote direction')
     limits = q['searchPolicyLimits']
     version = limits['policyVersion']
-    _require(version in {f'quote-search-policy/{i}' for i in range(192, 206)}, 'search version')
+    _require(version in {f'quote-search-policy/{i}' for i in range(192, 207)}, 'search version')
     revision = int(version.split('/')[1])
     if revision >= 203:
         forward, reverse = 'FORWARD_TOKEN_BEAM_V41', 'REVERSE_TOKEN_BEAM_V66'
@@ -88,6 +88,10 @@ def verify_search_policy(req, q, *, profile='grid'):
                                      policy='ACTIVE_LIQUIDITY_EQUAL_MARGINAL_WITH_ORDERED_REPLAY',
                                      maxLegs=32, maxPairs=32, maxBoundariesPerPair=4,
                                      maxProposalsPerPair=2)),
+        (206, 'v3ActiveRouteSplit', dict(
+            scope='INDEPENDENT_ROUTES_WITH_UNISWAP_V3_OR_PANCAKE_V3_EXCEPT_DIRECT_V3_PAIR',
+            policy='ACTIVE_LIQUIDITY_COMPOSED_CURVES_THEN_RESERVE_BOUND',
+            maxRoutes=32, maxProposalsPerSubset=2)),
     ):
         _require(_hash(limits.get(key)) == _hash(expected) if revision >= first else key not in limits, key)
         if first > 192:

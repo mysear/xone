@@ -1898,6 +1898,14 @@ Base 63,180,533 复查了 35 份压缩归档与 21 份同存储根 JSON。Uniswa
 
 [统一验收](integration/artifacts/local/quote-round204.HFkJrl/agrid204.log) 核对 56 条 EVM 原池回放和 16 条 Solana 本地 Bank 原生数学记录，分别覆盖 52、12 格。Solana 本地核对不计入主网验收。[双跳回放](integration/artifacts/local/quote-round204.HFkJrl/crust204.log) 10 份计划、20 次交换、20 次相邻拒绝、6 个保护边界和 21 个变异通过。旧版 /192 的四笔计划仍能复核，严格模式拒绝缺失六笔的报告。[Base 四格](integration/artifacts/local/quote-round204.HFkJrl/dbase204.log) 在并行编译时两次出现 QUOTE_EXPIRED，编译后以同一测试二进制及原五秒有效期通过，未调整生产参数。[路由、优化器与报价服务回归](integration/artifacts/local/quote-round204.HFkJrl/asuite204.log) 387 项通过，16 项忽略，0 项失败。独立代码审查和验收均通过。
 
+### 最佳兑换量第七十六轮（2026-12-13）
+
+[活跃流动性拆单](dex-router/crates/optimizer/src/search/v3_rounding.rs) 从普通 V3 双直达扩展到含 Uniswap V3 或 Pancake V3 的多池、多跳独立路线。策略 /206 按执行顺序组合各跳的价格、费率和流动性，按整单卖出或买入目标分配。每个独立集合最多 32 条路线、两个新增候选，原分配上限、去重、时间和整单评估预算继续生效。原双直达保留 /205 逻辑。活跃区间估算只用于选择试算金额，实际报价逐跳重算，数学上界仍由原曲线给出。
+
+[四池三路线](dex-router/crates/optimizer/src/search/v3_rounding/portfolio_tests.rs) 比较两条直达和一条双跳。200 亿原子单位的订单每格评估 16 次，与 20 份网格全部 231 种分配相比，两个方向的 ExactIn 均从 19,911,844,798 增至 19,912,106,977，ExactOut 均从 20,088,862,230 降至 20,088,591,949。独立整数复算确认网格最优分配为 10%、70%、20%。以上是构造样本的毛额差，不含网络费，不代表主网收益或全局最优。
+
+[统一回归](integration/artifacts/local/quote-round206.IacFTF/suite206.log) 396 项通过，30 项忽略，0 项失败。审查追加不同价格、深度和费率的双跳顺序反例，修复测试夹具所有权错误后[定向复验](integration/artifacts/local/quote-round206.IacFTF/fixopt206.log) 8 项通过。[跨链本地回放](integration/artifacts/local/quote-round206.IacFTF/grid206.log) 核对 EVM 52 格、Solana 本地 Bank 12 格，[以太坊双跳](integration/artifacts/local/quote-round206.IacFTF/eth206.log) 10 份计划通过。独立复核 154 条报价的策略披露，代码复审与验收无阻断。主网和部署现场范围不变。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

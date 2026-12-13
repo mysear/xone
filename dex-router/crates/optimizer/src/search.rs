@@ -20,6 +20,7 @@ use xone_routing::{Edge, PathQuote};
 mod v3_rounding;
 
 pub const MAX_BASE_MIXED_V3_PROPOSALS: usize = 2;
+pub const MAX_V3_ACTIVE_ROUTE_PROPOSALS: usize = 2;
 pub const MAX_V3_ROUNDING_BOUNDARIES: usize = 4;
 pub const MAX_V3_ROUNDING_PROPOSALS: usize = 2;
 pub const MAX_SPLITS: usize = xone_routing::MAX_SPLIT_PATHS;
@@ -1880,9 +1881,17 @@ pub(super) fn off_grid_proposals<'a>(
             limits.max_splits,
             &can_continue,
         );
-        let active = v3_rounding::direct_pair(
-            by_id, &selected, &total.0, proposals.first().map(Vec::as_slice), quantity, &can_continue,
-        );
+        let active = if selected.len() == 2 && selected.iter().all(|route| {
+            matches!(route.edges, [edge] if v3_rounding::ordinary_v3(edge))
+        }) {
+            v3_rounding::direct_pair(
+                by_id, &selected, &total.0, proposals.first().map(Vec::as_slice), quantity, &can_continue,
+            )
+        } else {
+            v3_rounding::active_routes(
+                &index, &selected, &total.0, quantity, limits.max_splits, &can_continue,
+            )
+        };
         // interleave_unique removes any overlap with the reserve fallback.
         for proposal in active.into_iter().chain(proposals) {
             if on_grid(

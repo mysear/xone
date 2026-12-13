@@ -187,7 +187,8 @@ def fetch_quote(base, token, quote, timeout):
         return response.code, value
 
 
-ACTIVE_CENTER_POLICIES = ("quote-search-policy/205",)
+ACTIVE_ROUTE_POLICIES = ("quote-search-policy/206",)
+ACTIVE_CENTER_POLICIES = ("quote-search-policy/205", *ACTIVE_ROUTE_POLICIES)
 BASE_MIXED_POLICIES = ("quote-search-policy/204", *ACTIVE_CENTER_POLICIES)
 TAIL_PROBE_POLICIES = ("quote-search-policy/203", *BASE_MIXED_POLICIES)
 V3_FEE_ROUNDING_POLICIES = ("quote-search-policy/200", "quote-search-policy/201",
@@ -205,6 +206,14 @@ def audit_shared_search(quote):
     probes = ("BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_GAPS_AND_TAILS" if version in TAIL_PROBE_POLICIES
               else "BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_AND_GAPS")
     require(limits.get("candidatePairProbePolicy") == probes, "invalid candidate pair probe policy")
+    if version in ACTIVE_ROUTE_POLICIES:
+        require(digest(limits.get("v3ActiveRouteSplit")) == digest({
+            "scope": "INDEPENDENT_ROUTES_WITH_UNISWAP_V3_OR_PANCAKE_V3_EXCEPT_DIRECT_V3_PAIR",
+            "policy": "ACTIVE_LIQUIDITY_COMPOSED_CURVES_THEN_RESERVE_BOUND",
+            "maxRoutes": 32, "maxProposalsPerSubset": 2,
+        }), "invalid V3 active route split policy")
+    else:
+        require("v3ActiveRouteSplit" not in limits, "legacy policy claims V3 active route split")
     if version in BASE_MIXED_POLICIES:
         require(digest(limits.get("baseMixedV3Split")) == digest({
             "scope": "BASE_SLIPSTREAM_CONTEXT_UNISWAP_V3_DIRECT_PAIR",

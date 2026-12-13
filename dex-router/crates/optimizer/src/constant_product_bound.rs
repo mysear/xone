@@ -623,6 +623,16 @@ impl PoolIndex<'_> {
         Some(scope.has_reserve_curve() || supports_v3_reserve_curve(pool))
     }
 
+    pub(super) fn split_step_curve(
+        &self,
+        edge: &Edge,
+        can_continue: impl Fn() -> bool,
+    ) -> Option<Curve> {
+        let pool = self.by_id.get(edge.pool_id.as_str())?;
+        let (output, input, scope) = step_rate(pool, edge)?;
+        step_curve(pool, edge, output, input, scope, can_continue)
+    }
+
     /// Two neighboring first-fill quantities for each execution order.
     /// Only a common segment on the specified side needs a change of units.
     pub(super) fn shared_branch_starts(

@@ -237,7 +237,28 @@ pub(super) fn split_proposals(
     max_splits: usize,
     can_continue: impl Fn() -> bool,
 ) -> Vec<Vec<(usize, BigUint)>> {
-    if !(2..=MAX_CURVES).contains(&curves.len())
+    split_proposals_limited(
+        curves,
+        max_rate,
+        amount,
+        quantity,
+        max_splits,
+        usize::MAX,
+        can_continue,
+    )
+}
+
+pub(super) fn split_proposals_limited(
+    curves: &[Curve],
+    max_rate: (&BigUint, &BigUint),
+    amount: &BigUint,
+    quantity: Quantity,
+    max_splits: usize,
+    limit: usize,
+    can_continue: impl Fn() -> bool,
+) -> Vec<Vec<(usize, BigUint)>> {
+    if limit == 0
+        || !(2..=MAX_CURVES).contains(&curves.len())
         || max_splits < 2
         || curves.iter().all(|curve| curve.curvature.is_zero())
     {
@@ -343,12 +364,18 @@ pub(super) fn split_proposals(
         }
         if proposal.len() > 1 && !proposals.contains(&proposal) {
             proposals.push(proposal);
+            if proposals.len() == limit {
+                return proposals;
+            }
         }
     }
     // Keep the existing single-remainder proposals ahead of these fallbacks.
     for proposal in shared_remainders.into_iter().take_while(|_| can_continue()) {
         if !proposals.contains(&proposal) {
             proposals.push(proposal);
+            if proposals.len() == limit {
+                return proposals;
+            }
         }
     }
     if let Some(center) = proposals.first().cloned() {
@@ -368,6 +395,9 @@ pub(super) fn split_proposals(
                 neighbor[receiver].1 += &atom;
                 if !proposals.contains(&neighbor) {
                     proposals.push(neighbor);
+                    if proposals.len() == limit {
+                        return proposals;
+                    }
                 }
             }
         }

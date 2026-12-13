@@ -356,7 +356,12 @@ async fn quotes_and_estimates_publish_the_same_policy_and_effective_request_limi
                 }
                 .unwrap();
                 let limits = &quote["searchPolicyLimits"];
-                assert_eq!(limits["policyVersion"], "quote-search-policy/205");
+                assert_eq!(limits["policyVersion"], "quote-search-policy/206");
+                assert_eq!(limits["v3ActiveRouteSplit"], json!({
+                    "scope": "INDEPENDENT_ROUTES_WITH_UNISWAP_V3_OR_PANCAKE_V3_EXCEPT_DIRECT_V3_PAIR",
+                    "policy": "ACTIVE_LIQUIDITY_COMPOSED_CURVES_THEN_RESERVE_BOUND",
+                    "maxRoutes": 32, "maxProposalsPerSubset": 2,
+                }));
                 assert_eq!(limits["baseMixedV3Split"], json!({
                     "scope": "BASE_SLIPSTREAM_CONTEXT_UNISWAP_V3_DIRECT_PAIR",
                     "policy": "ACTIVE_LIQUIDITY_EQUAL_MARGINAL_WITH_ORDERED_REPLAY",

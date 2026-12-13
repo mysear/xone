@@ -223,6 +223,30 @@ class QuoteWindowTest(unittest.TestCase):
             limits["v3FeeRounding"] = active
             commit(*strategies)
             self.assertEqual(joint.audit_shared_search(self.quote), rows)
+        routes = dict(scope="INDEPENDENT_ROUTES_WITH_UNISWAP_V3_OR_PANCAKE_V3_EXCEPT_DIRECT_V3_PAIR",
+                      policy="ACTIVE_LIQUIDITY_COMPOSED_CURVES_THEN_RESERVE_BOUND",
+                      maxRoutes=32, maxProposalsPerSubset=2)
+        limits["v3ActiveRouteSplit"] = routes
+        commit(*strategies)
+        with self.assertRaisesRegex(ValueError, "legacy policy claims V3 active route split"):
+            joint.audit_shared_search(self.quote)
+        limits["policyVersion"] = "quote-search-policy/206"
+        for direction, kind in enumerate(("EXACT_IN", "EXACT_OUT")):
+            self.quote["kind"] = kind
+            quality["candidateSearch"]["strategy"] = strategies[direction]
+            del limits["v3ActiveRouteSplit"]
+            commit(*strategies)
+            with self.assertRaisesRegex(ValueError, "invalid V3 active route split policy"):
+                joint.audit_shared_search(self.quote)
+            for invalid in (dict(routes, maxRoutes=33), dict(routes, maxProposalsPerSubset=3),
+                            dict(routes, scope="ALL_ROUTES"), dict(routes, policy="RESERVE_BOUND_ONLY")):
+                limits["v3ActiveRouteSplit"] = invalid
+                commit(*strategies)
+                with self.assertRaisesRegex(ValueError, "invalid V3 active route split policy"):
+                    joint.audit_shared_search(self.quote)
+            limits["v3ActiveRouteSplit"] = routes
+            commit(*strategies)
+            self.assertEqual(joint.audit_shared_search(self.quote), rows)
         del limits["finalCandidateRetentionPolicy"]
         commit("FORWARD_TOKEN_BEAM_V41", "REVERSE_TOKEN_BEAM_V66")
         with self.assertRaisesRegex(ValueError, "invalid direct retention policy"):

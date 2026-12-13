@@ -67,7 +67,7 @@ impl Api {
     }
 }
 
-const SEARCH_POLICY_VERSION: &str = "quote-search-policy/205";
+const SEARCH_POLICY_VERSION: &str = "quote-search-policy/206";
 const CANDIDATE_RESERVE_DIVISOR: u32 = 2;
 const ALLOCATION_RESERVE_DIVISOR: u32 = 4;
 const EVIDENCE_RESERVE_DIVISOR: u32 = 2;
@@ -119,6 +119,12 @@ pub(super) fn search_policy_limits(config: &xone_config::ConfigSnapshot) -> Valu
         "solanaCandidateCostAttemptTimeoutMs": candidate_costs::fee_attempt_timeout_ms(&config.simulation, true),
     });
     limits["policyVersion"] = SEARCH_POLICY_VERSION.into();
+    limits["v3ActiveRouteSplit"] = json!({
+        "scope": "INDEPENDENT_ROUTES_WITH_UNISWAP_V3_OR_PANCAKE_V3_EXCEPT_DIRECT_V3_PAIR",
+        "policy": "ACTIVE_LIQUIDITY_COMPOSED_CURVES_THEN_RESERVE_BOUND",
+        "maxRoutes": xone_optimizer::MAX_CURVES,
+        "maxProposalsPerSubset": xone_optimizer::MAX_V3_ACTIVE_ROUTE_PROPOSALS,
+    });
     limits["baseMixedV3Split"] = json!({
         "scope": "BASE_SLIPSTREAM_CONTEXT_UNISWAP_V3_DIRECT_PAIR",
         "policy": "ACTIVE_LIQUIDITY_EQUAL_MARGINAL_WITH_ORDERED_REPLAY",

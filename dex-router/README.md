@@ -273,6 +273,8 @@ node integration/tools/acceptance/arbitrum_v3.cjs "$out/replay" dex-router/targe
 
 每对池最多检查四个手续费边界，最多补充两个估计毛额更好的邻近候选。跨越初始化 tick 时，实际流动性可能变化。估计值只用于挑选候选，实际报价仍按完整路径重放，并与其他方案共用原有的仿真预算。用于证明金额上界的曲线保持不变。
 
+从 `quote-search-policy/206` 起，`searchPolicyLimits.v3ActiveRouteSplit` 披露多池和多跳的拆单策略。含 Uniswap V3 或 Pancake V3 的独立路线集合可按当前活跃流动性组合逐跳曲线。每个集合最多考虑 32 条路线，最多新增两个分配方案，保留原上界曲线给出的候选。恰好两条单跳普通 V3 路线仍使用上面的双池策略。新候选沿用整单评估预算和最大拆单数，实际成交量按池逐跳重算。
+
 沿用上面的依赖和构建产物，在仓库根目录执行。
 
 ```bash

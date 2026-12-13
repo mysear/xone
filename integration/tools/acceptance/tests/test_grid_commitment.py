@@ -154,7 +154,7 @@ class EvmCommitmentTest(unittest.TestCase):
         self.assertEqual(q, self.grid['rows'][0]['response'])
         original = limits['policyVersion']
         revision = int(original.split('/')[1])
-        versions = range(200, 206)
+        versions = range(200, 207)
         if revision in versions:
             # Use valid limits for the other version to isolate the strategy
             # mismatch, even when all downstream commitments are rebuilt.
@@ -179,6 +179,26 @@ class EvmCommitmentTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'v3FeeRounding'):
                     verify(grid, self.cap, self.cap_sha, self.vm)
             limits['v3FeeRounding'] = rounding
+            routes = dict(scope='INDEPENDENT_ROUTES_WITH_UNISWAP_V3_OR_PANCAKE_V3_EXCEPT_DIRECT_V3_PAIR',
+                          policy='ACTIVE_LIQUIDITY_COMPOSED_CURVES_THEN_RESERVE_BOUND',
+                          maxRoutes=32, maxProposalsPerSubset=2)
+            if revision >= 206:
+                for altered in (dict(routes, maxRoutes=33), dict(routes, maxProposalsPerSubset=3),
+                                dict(routes, scope='ALL_ROUTES'), dict(routes, policy='RESERVE_BOUND_ONLY')):
+                    limits['v3ActiveRouteSplit'] = altered
+                    sign()
+                    with self.assertRaisesRegex(ValueError, 'v3ActiveRouteSplit'):
+                        verify(grid, self.cap, self.cap_sha, self.vm)
+                del limits['v3ActiveRouteSplit']
+            else:
+                limits['v3ActiveRouteSplit'] = routes
+            sign()
+            with self.assertRaisesRegex(ValueError, 'v3ActiveRouteSplit'):
+                verify(grid, self.cap, self.cap_sha, self.vm)
+            if revision >= 206:
+                limits['v3ActiveRouteSplit'] = routes
+            else:
+                del limits['v3ActiveRouteSplit']
             if revision >= 204:
                 for key in ('maxLegs', 'maxPairs', 'maxBoundariesPerPair', 'maxProposalsPerPair'):
                     limits['baseMixedV3Split'] = {**mixed, key: mixed[key] + 1}
@@ -192,12 +212,16 @@ class EvmCommitmentTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'baseMixedV3Split'):
                 verify(grid, self.cap, self.cap_sha, self.vm)
             for other in versions:
-                # /204 and /205 retain /203's search strategies.
+                # /204 through /206 retain /203's search strategies.
                 if other == revision or min(other, revision) >= 203:
                     continue
                 limits['policyVersion'] = f'quote-search-policy/{other}'
                 limits['candidatePairProbePolicy'] = tails if other >= 203 else legacy
                 limits['v3FeeRounding'] = active_rounding if other >= 205 else legacy_rounding
+                if other >= 206:
+                    limits['v3ActiveRouteSplit'] = routes
+                else:
+                    limits.pop('v3ActiveRouteSplit', None)
                 if other >= 204:
                     limits['baseMixedV3Split'] = mixed
                 else:
