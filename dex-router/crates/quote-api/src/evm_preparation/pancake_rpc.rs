@@ -63,7 +63,7 @@ struct Bank {
     observation: Option<Observation>,
     proofs: Value,
     proof_reads: usize,
-    reorg_after_proofs: bool,
+    after_proofs: Option<Value>,
     pool: Pool,
     codes: Codes,
     anchor: Value,
@@ -97,7 +97,18 @@ impl Rpc {
         bank.header["stateRoot"] = root.clone();
         bank.proofs = proofs.clone();
         bank.proof_reads = 0;
-        bank.reorg_after_proofs = reorg;
+        bank.after_proofs = reorg.then(|| {
+            let mut moved = bank.header.clone();
+            moved["hash"] = json!(format!("0x{:064x}", 919));
+            moved
+        });
+    }
+
+    pub fn headers(&self, first: &Value, after: Option<Value>) {
+        let mut bank = self.bank.lock().unwrap();
+        bank.header = first.clone();
+        bank.after_proofs = after;
+        bank.proof_reads = 0;
     }
 
     pub fn proof_reads(&self) -> usize {
@@ -225,11 +236,12 @@ impl Bank {
             "eth_chainId" => json!("0x38"),
             "eth_getBlockByNumber" if target == "0x0" => json!({"number":"0x0","hash":GENESIS}),
             "eth_getBlockByNumber" if target == &self.header["number"] => {
-                let mut header = self.header.clone();
-                if self.reorg_after_proofs && self.proof_reads > 0 {
-                    header["hash"] = json!(format!("0x{:064x}", 919));
+                if self.proof_reads > 0 {
+                    if let Some(header) = &self.after_proofs {
+                        return header.clone();
+                    }
                 }
-                header
+                self.header.clone()
             }
             "eth_getProof" => {
                 assert_eq!(params[2], self.header["number"]);
@@ -325,7 +337,7 @@ pub async fn serve(pool: &Pool, snapshot: &SnapshotRef, codes: Codes, base_fee: 
         observation: None,
         proofs: Value::Null,
         proof_reads: 0,
-        reorg_after_proofs: false,
+        after_proofs: None,
         pool: pool.clone(),
         codes,
         anchor: json!({"blockHash":b.hash,"requireCanonical":true}),

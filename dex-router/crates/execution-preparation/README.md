@@ -94,6 +94,21 @@ When requested, require `sourceAccountProofs` with the preparation's
 header itself. `headerHashVerified` remains false. The proofs cover the
 source state, which excludes the simulated child block and its settlement.
 
+To bind that state root to the quoted block hash, request both checks.
+
+```json
+{"checkPancakeSourceState": true, "checkPancakeSourceHeader": true}
+```
+
+The Router recomputes the Keccak-256 hash of the RLP-encoded source
+header before reading account proofs and again after the last proof.
+Both hashes must match the block pinned by the quote and preparation.
+Requesting the header check alone fails. Require
+`sourceAccountProofs.headerHashVerified` to be true and `authority` to be
+`HASH_VERIFIED_HEADER_STATE_ROOT` in this mode. Reject a weaker response.
+This verifies the commitment to the state root. It does not establish
+validator consensus, chain finality or the simulated child block's fork rules.
+
 Check `apiPreparationHash`, `rpcPreparationHash`, `bindingHash` and
 `preparedExecution` against the reviewed transaction. A successful result
 describes execution against `PROVIDED_LOCAL_STATE`. Its fee scope is

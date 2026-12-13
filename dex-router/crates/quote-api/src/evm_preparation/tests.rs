@@ -269,7 +269,7 @@ async fn pancake_preparations(with_vm: bool) {
         max_response_bytes: 1 << 20,
     });
     let api = Api::new(config).unwrap();
-    api.replica.install_baseline(snapshot).unwrap();
+    api.replica.install_baseline(snapshot.clone()).unwrap();
     let chain = &pancake_worker::chain_options(&api).await;
     let router = &chain["pools"][0]["execution"]["evmRouter"];
     assert_eq!(router["pancakePoolHash"], hash(&pool).unwrap());
@@ -399,7 +399,8 @@ async fn pancake_preparations(with_vm: bool) {
                 &rpc,
                 &cases,
                 &report,
-                &pool,
+                &snapshot,
+                &codes,
                 std::path::Path::new(&path),
             )
             .await;

@@ -174,14 +174,88 @@ fn mainnet_requests_hash_is_part_of_the_execution_header_commitment() {
     assert!(verify_execution_header(&header, "prague").is_err());
 }
 
-fn verify_bor_header(block: &Value) -> Result<()> {
-    // Bor uses the execution header RLP with longer validator and seal data.
-    // A missing optional entry before a later one is encoded as empty RLP.
-    let tail_len = EXECUTION_HEADER_TAIL
+fn execution_header_tail(block: &Value) -> &'static [(&'static str, Option<usize>)] {
+    let len = EXECUTION_HEADER_TAIL
         .iter()
         .rposition(|(field, _)| !block[*field].is_null())
         .map_or(0, |last| last + 1);
-    verify_header_hash(block, &EXECUTION_HEADER_TAIL[..tail_len], 0, None)
+    &EXECUTION_HEADER_TAIL[..len]
+}
+
+fn verify_bor_header(block: &Value) -> Result<()> {
+    // Bor uses the execution header RLP with longer validator and seal data.
+    // A missing optional entry before a later one is encoded as empty RLP.
+    verify_header_hash(block, execution_header_tail(block), 0, None)
+}
+
+fn verify_bsc_header(block: &Value) -> Result<()> {
+    let bad = || err("EVM_NODE_RECEIPT_MISMATCH");
+    // BSC uses Geth's execution header encoding. Require a complete known
+    // suffix through at most requestsHash, without inferring a fork by date.
+    let tail = execution_header_tail(block);
+    if !matches!(tail.len(), 1 | 2 | 5 | 6)
+        || !block["balHash"].is_null()
+        || !block["slotNumber"].is_null()
+        || receipt_hex(&block["extraData"])?.len() < (32 + 65) * 2
+    {
+        return Err(bad());
+    }
+    for field in [
+        "number",
+        "gasLimit",
+        "gasUsed",
+        "blobGasUsed",
+        "excessBlobGas",
+    ] {
+        if !block[field].is_null() {
+            quantity_u64(&block[field])?;
+        }
+    }
+    // milliTimestamp is an RPC projection, not an extra RLP field. Its
+    // subsecond component is committed in mixHash.
+    let mix = receipt_bytes::<32>(&block["mixHash"])?;
+    let millis = u16::from_be_bytes([mix[30], mix[31]]);
+    let timestamp = quantity_u64(&block["timestamp"])?
+        .checked_mul(1000)
+        .and_then(|s| s.checked_add(u64::from(millis)))
+        .ok_or_else(bad)?;
+    if mix[..30] != [0; 30]
+        || millis >= 1000
+        || (!block["milliTimestamp"].is_null()
+            && quantity_u64(&block["milliTimestamp"])? != timestamp)
+    {
+        return Err(bad());
+    }
+    // Parlia includes validator and seal data. Match the BSC header sanity bound.
+    verify_header_hash(block, tail, tail.len(), Some(100 * 1024))
+}
+
+#[test]
+fn bsc_source_hash_commits_long_parlia_extra_data_and_complete_header() {
+    // Extracted from bsc-retry.qqq3a16C/010-finalized-header.json, response.result.
+    let header: Value = serde_json::from_str(include_str!(
+        "../../../test/fixtures/bsc/execution-header.json"
+    ))
+    .unwrap();
+    verify_bsc_header(&header).unwrap();
+    assert!(verify_execution_header(&header, "prague").is_err());
+    for (field, _) in EXECUTION_HEADER_FIELDS.iter().chain(&EXECUTION_HEADER_TAIL) {
+        let mut changed = header.clone();
+        changed[*field] = Value::Null;
+        assert!(verify_bsc_header(&changed).is_err(), "{field}");
+    }
+    for (field, value) in [
+        ("stateRoot", header["transactionsRoot"].clone()),
+        ("extraData", format!("0x{}", "00".repeat(280)).into()),
+        ("gasUsed", "0x00".into()),
+        ("milliTimestamp", "0x0".into()),
+        ("balHash", header["stateRoot"].clone()),
+        ("slotNumber", "0x0".into()),
+    ] {
+        let mut changed = header.clone();
+        changed[field] = value;
+        assert!(verify_bsc_header(&changed).is_err(), "{field}");
+    }
 }
 
 fn verify_header_hash(

@@ -114,6 +114,14 @@ pub(super) fn check(
 }
 
 pub(super) fn compare(out: &SimulationOutcome, row: &Value, exact_out: bool) {
+    compare_settlement(out, row, exact_out);
+    assert!(out.execution.gas_used.to_string() == row["gasUsed"]);
+    let fees = out.native_fees.as_ref().unwrap();
+    assert!(json!(fees.execution_fee) == row["fee"]);
+    assert!(json!(fees.caller_after) == row["mined"]["after"]["native"]);
+}
+
+pub(super) fn compare_settlement(out: &SimulationOutcome, row: &Value, exact_out: bool) {
     let mined = &row["mined"];
     let before = &mined["before"];
     let after = &mined["after"];
@@ -127,13 +135,10 @@ pub(super) fn compare(out: &SimulationOutcome, row: &Value, exact_out: bool) {
     let exec = &out.execution;
     assert_eq!(exec.status, EvmStatus::Success);
     assert_eq!(exec.logs_hash, Some(hash(&logs).unwrap()));
-    assert!(exec.gas_used.to_string() == row["gasUsed"]);
     assert!(exec.sender_nonce_before.to_string() == before["nonce"]);
     assert!(exec.sender_nonce_after.to_string() == after["nonce"]);
     let fees = out.native_fees.as_ref().unwrap();
-    assert!(json!(fees.execution_fee) == row["fee"]);
     assert!(json!(fees.caller_before) == before["native"]);
-    assert!(json!(fees.caller_after) == after["native"]);
     assert!(json!(out.actual_input_consumed) == row["spent"]);
     assert!(json!(out.actual_buy_amount) == row["received"]);
     assert!(json!(out.balances.caller_sell_before) == before["sell"]);

@@ -1,6 +1,6 @@
 use super::{
     err, header_fork, json, keccak256, quantity, quantity_u64, receipt_bytes, receipt_hex, rpc,
-    verify_bor_header, verify_execution_header, Api, Result, Value,
+    verify_bor_header, verify_bsc_header, verify_execution_header, Api, Result, Value,
 };
 use alloy_primitives::{Bytes, B256, U256};
 use alloy_trie::{proof::verify_proof, Nibbles, TrieAccount};
@@ -153,12 +153,16 @@ async fn account_proof_at(
 /// Verifies account state against the observed source header and checks the
 /// header hash and fixture ancestry on Polygon Bor.
 pub(crate) async fn verify_trident_accounts(api: &Api, fixture: &FixtureState) -> Result<Value> {
-    verify_fixture_accounts(api, fixture, None).await
+    verify_fixture_accounts(api, fixture, None, false).await
 }
 
-/// The account trie proves the supplied local state against the RPC header.
-/// This does not authenticate the header, the BSC fork or its finality.
-pub(crate) async fn verify_pancake_accounts(api: &Api, fixture: &FixtureState) -> Result<Value> {
+/// Optionally bind the trie root to the quoted BSC block hash. This does
+/// not verify the Parlia seal, consensus or finality.
+pub(crate) async fn verify_pancake_accounts(
+    api: &Api,
+    fixture: &FixtureState,
+    check_header: bool,
+) -> Result<Value> {
     let config = api.config.config.api.pancake_v3_preparation.as_ref()
         .ok_or_else(|| err("EVM_PREPARATION_NOT_CONFIGURED"))?;
     let anchor = &fixture.state_anchor;
@@ -172,13 +176,14 @@ pub(crate) async fn verify_pancake_accounts(api: &Api, fixture: &FixtureState) -
     if fixture.accounts.len().saturating_add(4) > config.max_calls {
         return Err(err("EVM_RPC_CALL_BUDGET"));
     }
-    verify_fixture_accounts(api, fixture, Some(config.max_response_bytes)).await
+    verify_fixture_accounts(api, fixture, Some(config.max_response_bytes), check_header).await
 }
 
 async fn verify_fixture_accounts(
     api: &Api,
     fixture: &FixtureState,
     mut bytes_left: Option<usize>,
+    check_bsc_header: bool,
 ) -> Result<Value> {
     let anchor = &fixture.state_anchor;
     let chain = &anchor.chain_key;
@@ -213,8 +218,9 @@ async fn verify_fixture_accounts(
             return Err(mismatch());
         }
     }
-    let header_hash_verified = chain == "evm:137";
-    if header_hash_verified {
+    if check_bsc_header {
+        verify_bsc_header(&source).map_err(|_| mismatch())?;
+    } else if chain == "evm:137" {
         verify_bor_header(&source)?;
         super::ancestors::verify(api, chain, fixture, &source).await?;
     }
@@ -253,9 +259,11 @@ async fn verify_fixture_accounts(
     if after["hash"] != source["hash"] || after["stateRoot"] != source["stateRoot"]
         || (chain == pancake_v3::CHAIN && ["number", "parentHash", "timestamp", "baseFeePerGas"]
             .iter().any(|&field| after[field] != source[field]))
+        || (check_bsc_header && verify_bsc_header(&after).is_err())
     {
         return Err(err("EVM_NODE_RECEIPT_REORGED"));
     }
+    let header_hash_verified = check_bsc_header || chain == "evm:137";
     Ok(json!({
         "scope":"FIXTURE_ACCOUNTS_AND_STORAGE",
         "authority": if header_hash_verified { "HASH_VERIFIED_HEADER_STATE_ROOT" } else { "RPC_OBSERVED_HEADER_STATE_ROOT" },

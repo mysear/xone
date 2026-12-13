@@ -150,6 +150,28 @@ async function fixtureState({rpc, read, parent, block, p, contracts, pool, image
   };
 }
 
+// Independently commit the Ganache parent trie to the controlled quote height.
+// No Parlia signature or consensus validity is implied by this test header.
+function projectedHeader(parent, anchor) {
+  const {RLP, keccak256, hexlify} = ethers.utils;
+  const header = {
+    parentHash:anchor.parent_hash, sha3Uncles:parent.sha3Uncles, miner:parent.miner,
+    stateRoot:parent.stateRoot, transactionsRoot:parent.transactionsRoot,
+    receiptsRoot:parent.receiptsRoot, logsBloom:parent.logsBloom, difficulty:'0x2',
+    number:hexValue(anchor.block_number), gasLimit:parent.gasLimit, gasUsed:parent.gasUsed,
+    timestamp:hexValue(anchor.timestamp), extraData:'0x'+'ab'.repeat(97),
+    mixHash:word(0), nonce:parent.nonce, baseFeePerGas:parent.baseFeePerGas
+  };
+  const quantity = v => BigInt(v) === 0n ? '0x' : hexlify(BigInt(v));
+  header.hash = keccak256(RLP.encode([
+    header.parentHash,header.sha3Uncles,header.miner,header.stateRoot,header.transactionsRoot,
+    header.receiptsRoot,header.logsBloom,quantity(header.difficulty),quantity(header.number),
+    quantity(header.gasLimit),quantity(header.gasUsed),quantity(header.timestamp),
+    header.extraData,header.mixHash,header.nonce,quantity(header.baseFeePerGas)
+  ]));
+  return header;
+}
+
 async function run({pool, timestamp, cases, wallet = false, proofs = false}) {
   stage = 'image';
   const image = poolImage(pool, timestamp);
@@ -316,6 +338,8 @@ async function run({pool, timestamp, cases, wallet = false, proofs = false}) {
           // anchor. The HTTP test prepares the same quote again at this root.
           const source = proofs ? {stateRoot:parent.stateRoot, accounts:{}} : undefined;
           if (source) {
+            stage = 'projected source header';
+            source.header = projectedHeader(parent, fixture.state_anchor);
             stage = 'parent account proofs';
             for (const {address,storage} of fixture.accounts) {
               const slots = storage.map(s => s.slot);

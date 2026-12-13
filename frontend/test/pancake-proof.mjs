@@ -1,4 +1,4 @@
-// Replay four proof-bearing responses from the prepared Router worker.
+// Replay each direction and quote kind with both proof policies.
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {readFile} from 'node:fs/promises';
@@ -8,27 +8,35 @@ import {evmPreparationMatches,evmPreparedEvidenceMatches,evmPreparedSimulationAv
 
 const directory=process.env.XONE_PANCAKE_PREP_DIR;
 assert(directory,'XONE_PANCAKE_PREP_DIR is required');
-const rows=parseQuoteResponse(await readFile(resolve(directory,'pancake-proof.json'),'utf8'));
-assert.equal(rows.length,4);
+const rows=[];
+for(const header of [false,true]){
+  const name=header?'pancake-header.json':'pancake-proof.json';
+  const cases=parseQuoteResponse(await readFile(resolve(directory,name),'utf8'));
+  assert.equal(cases.length,4);
+  rows.push(...cases.map(row=>({...row,header})));
+}
 const modes=new Set();
 let rejected=0;
-for(const {quote,chain,request,fees,prepared,evidence} of rows){
-  modes.add(quote.kind+request.sellToken);
+for(const {quote,chain,request,fees,prepared,evidence,header} of rows){
+  modes.add(quote.kind+request.sellToken+header);
   assert(evmPreparedSimulationAvailable(quote,chain));
   assert(await evmPreparationMatches(prepared,quote,request,chain,fees));
   const digest=createHash('sha256').update(Buffer.from(prepared.unsignedTransaction.slice(2),'hex')).digest('hex');
-  const matches=(e,selected=true)=>evmPreparedEvidenceMatches(quote,prepared,e,digest,selected);
+  const matches=(e,selected=true,verifyHeader=header)=>evmPreparedEvidenceMatches(quote,prepared,e,digest,selected,verifyHeader);
   assert(await matches(evidence));
   assert.equal(await matches(evidence,false),false);
-  rejected++;
+  assert.equal(await matches(evidence,true,!header),false);
+  rejected+=2;
   const {sourceAccountProofs:proof,...plain}=evidence;
   assert.equal(await matches(plain),false);
-  rejected++;
+  assert.equal(await matches(plain,false,true),false);
+  rejected+=2;
   const flip=s=>s.slice(0,-1)+(s.endsWith('0')?'1':'0');
+  const authority=header?'RPC_OBSERVED_HEADER_STATE_ROOT':'HASH_VERIFIED_HEADER_STATE_ROOT';
   for(const change of [
     {blockHash:flip(proof.blockHash)},{stateRoot:flip(proof.stateRoot)},
-    {scope:'ACCOUNTS_ONLY'},{authority:'HASH_VERIFIED_HEADER_STATE_ROOT'},
-    {headerHashVerified:true},{headerHashVerified:undefined},
+    {scope:'ACCOUNTS_ONLY'},{authority},{authority,headerHashVerified:!header},
+    {headerHashVerified:!header},{headerHashVerified:undefined},{headerHashVerified:String(header)},
     {accounts:0},{accounts:1},{accounts:253},{accounts:'8'},
     {storageSlots:0},{storageSlots:65537},{storageSlots:2.5}
   ]){
@@ -36,5 +44,5 @@ for(const {quote,chain,request,fees,prepared,evidence} of rows){
     rejected++;
   }
 }
-assert.equal(modes.size,4);
+assert.equal(modes.size,8);
 console.log(JSON.stringify({passed:rows.length,rejected}));

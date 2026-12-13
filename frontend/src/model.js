@@ -1528,13 +1528,14 @@ async function pancakeWorkerMatches(q,p,e) {
 
 // The Router checks the trie proofs. The browser can check their reported
 // scope against both header reads in the reviewed RPC preparation.
-function pancakeSourceMatches(quote,preparation,proof) {
+function pancakeSourceMatches(quote,preparation,proof,checkHeader) {
   const block=quote.snapshotRef.block;
   const height=evmQuantity(block.number_or_slot);
   const headers=preparation.rpcObservations.filter(r=>r.method==='eth_getBlockByNumber'&&
     sameJson(r.params,[height,false]));
   return proof?.scope==='FIXTURE_ACCOUNTS_AND_STORAGE'&&
-    proof.authority==='RPC_OBSERVED_HEADER_STATE_ROOT'&&proof.headerHashVerified===false&&
+    proof.authority===(checkHeader?'HASH_VERIFIED_HEADER_STATE_ROOT':'RPC_OBSERVED_HEADER_STATE_ROOT')&&
+    proof.headerHashVerified===checkHeader&&
     proof.blockHash===block.hash&&/^0x(?!0{64}$)[a-f0-9]{64}$/.test(proof.stateRoot)&&
     headers.length===2&&headers.every(({result})=>result.number===height&&
       result.hash===block.hash&&result.stateRoot===proof.stateRoot)&&
@@ -1542,7 +1543,7 @@ function pancakeSourceMatches(quote,preparation,proof) {
     Number.isSafeInteger(proof.storageSlots)&&proof.storageSlots>0&&proof.storageSlots<=65536;
 }
 
-export async function evmPreparedEvidenceMatches(quote,preparation,evidence,unsignedHash,checkPancakeSourceState=false) {
+export async function evmPreparedEvidenceMatches(quote,preparation,evidence,unsignedHash,checkPancakeSourceState=false,checkPancakeSourceHeader=false) {
   const kind=quote?.kind||'EXACT_IN';
   const route=quote?.routes?.[0];
   const pancake=(route?.path??route)?.edges?.[0]?.protocol==='pancake-v3';
@@ -1565,10 +1566,11 @@ export async function evmPreparedEvidenceMatches(quote,preparation,evidence,unsi
     && evidence.outcome?.actual_input_consumed===quote.consumedIn
     && evidence.outcome?.actual_buy_amount===quote.grossBuyAmount
     && result.simulation?.actual_buy_amount===quote.grossBuyAmount)) return false;
-  if (!checkPancakeSourceState && evidence.sourceAccountProofs!==undefined) return false;
+  if (typeof checkPancakeSourceState!=='boolean'||typeof checkPancakeSourceHeader!=='boolean') return false;
+  if (!checkPancakeSourceState && (checkPancakeSourceHeader||evidence.sourceAccountProofs!==undefined)) return false;
   if (!pancake) return !checkPancakeSourceState;
   try {
-    if (checkPancakeSourceState && !pancakeSourceMatches(quote,preparation,evidence.sourceAccountProofs)) return false;
+    if (checkPancakeSourceState && !pancakeSourceMatches(quote,preparation,evidence.sourceAccountProofs,checkPancakeSourceHeader)) return false;
     return await pancakeWorkerMatches(quote,preparation,evidence);
   } catch (error) {
     if (error instanceof TypeError || error instanceof RangeError || error instanceof SyntaxError) return false;

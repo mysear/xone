@@ -574,6 +574,8 @@ fn check_pancake_outcome(prepared: &Prepared, quote: &Value, response: &Value) -
 struct PreparedSimulationRequest {
     #[serde(default)]
     check_pancake_source_state: bool,
+    #[serde(default)]
+    check_pancake_source_header: bool,
 }
 
 /// Explicitly execute the cached RPC-prepared transaction in the configured local bank.
@@ -605,6 +607,9 @@ pub(super) async fn simulate(
         serde_json::from_slice::<PreparedSimulationRequest>(&body)
             .map_err(|_| failure(err("INVALID_SIMULATION_REQUEST")))?
     };
+    if options.check_pancake_source_header && !options.check_pancake_source_state {
+        return Err(failure(err("INVALID_SIMULATION_REQUEST")));
+    }
     if !api.has_evm_simulation() {
         return Err(failure(err("INDEPENDENT_SIMULATION_UNAVAILABLE")));
     }
@@ -687,7 +692,11 @@ pub(super) async fn simulate(
         };
         let proof = tokio::time::timeout_at(
             proof_deadline.into(),
-            evm_receipt::verify_pancake_accounts(&api, backend.fixture()),
+            evm_receipt::verify_pancake_accounts(
+                &api,
+                backend.fixture(),
+                options.check_pancake_source_header,
+            ),
         )
         .await
         .map_err(|_| timeout())?
