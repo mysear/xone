@@ -2681,6 +2681,14 @@ Base 高度 63,180,533 的 WETH/USDC Slipstream 新增[单池执行器](dex-rout
 
 本地 Shanghai 执行核对实际扣除的执行费，另以受控 Jovian 回执复算 L1 数据费及运营费。未广播公链交易，未验证主网结算或最终性。
 
+### 真实兑换第一百零八轮（2026-12-14）
+
+[Base 单池回放](integration/artifacts/local/execution-round108.Of2i35/g108replay/settlement.json)在第 106 轮的 HTTP 输入上，以 Ganache 和 REVM 分别执行 Slipstream 原池运行码。双向 ExactIn、ExactOut 各覆盖全量、十分之一、百分之一和十分之一带 50 bps 滑点，16 笔的指定金额、限额、实收实付、余授权和池状态变化一致。Ganache 取同槽最后一次写入，排除恢复原值的临时写入，拒绝未证明的槽及含回滚帧的成功轨迹。REVM 独立计算净变化，5 个槽共 56 处修改逐项一致。
+
+[双池两组回归](integration/artifacts/local/execution-round108.Of2i35/g108regr.log)各 4 笔通过。独立验收复算单池、双池共 24 笔结算和 96 项 HTTP 摘要。归档专项 4 项通过，模拟库与 REVM 数据库、执行用例合计 62 项通过、6 项默认忽略。双引擎对照使用测试代币账本，原代币运行码签名路径另行验证。未广播公链交易，主网结算和最终性待验。
+
+[本地签名专项](integration/artifacts/local/execution-round108.Of2i35/f108singleSign.log)使用新归档及原代币运行码完成 4 次成交与 4 次授权不足回滚，浏览器登记、双源回执和重启恢复通过。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

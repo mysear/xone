@@ -1,4 +1,4 @@
-//! Independent local Shanghai replay of the Base WETH/USDC two-pool archive.
+//! Independent local Shanghai replay of Base WETH/USDC archive calls.
 //! The caller supplies the validated archive_job and a strict image. The ledger
 //! is synthetic, and this path cannot attest the OP fork, fees or inclusion.
 use crate::revm_backend::{
@@ -19,9 +19,11 @@ const EXECUTOR: &str = "0x0000000000000000000000000000000000002090";
 // Pinned local solc 0.8.26 runtimes and the original contracts executed at
 // Base 63180533, including the Slipstream implementation and its dependencies.
 const EXECUTOR_SHA: &str = "9aecd976f98f98ee19cd9bc99fc2bf56e93123fa1981e226eb4696a8d29520a4";
+const SINGLE_SHA: &str = "d4068d2c2f5f521ff7fa8245099a20719488f807d1bce3a2751c664a247cd43e";
+const SLIP_STATE: &str = "9ae95678f0d3141db5f010a06bc87457e9c1f741c150c8dd08cc67008c23c271";
+const ARCHIVED_ORIGIN: &str = "0xbbed7fdf8465ac61d5662b38af06f3a25a9b3d66";
 const LEDGER_SHA: &str = "697abcfc97dec412e338828eff803598b354d6f834ae8d6863e073d2667fdeee";
-const RUNTIMES: [(&str, &str); 9] = [
-    (EXECUTOR, EXECUTOR_SHA),
+const RUNTIMES: [(&str, &str); 8] = [
     (WETH, LEDGER_SHA),
     (USDC, LEDGER_SHA),
     (
@@ -77,7 +79,7 @@ struct Leg {
 struct Call {
     exact: bool,
     zero: bool,
-    legs: [Leg; 2],
+    legs: Vec<Leg>,
     budget: Amount,
     deadline: u64,
 }
@@ -95,18 +97,26 @@ fn slot(owner: Address, index: U256) -> U256 {
     U256::from_be_slice(keccak256(key).as_slice())
 }
 
-// Reconstruct the nine static ABI words independently of the quote encoder.
+// Reconstruct the static ABI independently of the quote encoder. The caller
+// validates the exact leg count, order and pool identities first.
 fn calldata(
     c: &Call,
     sender: Address,
     receiver: Address,
-    spent: U256,
-    received: U256,
+    cap: U256,
+    floor: U256,
 ) -> Result<Vec<u8>> {
-    let selector =
-        keccak256(b"execute(bool,bool,bool,address,address,uint256,uint256,uint256,uint256)");
+    let split = c.legs.len() == 2;
+    let selector = if split {
+        keccak256(b"execute(bool,bool,bool,address,address,uint256,uint256,uint256,uint256)")
+    } else {
+        keccak256(b"executeSlipstream(bool,bool,address,address,uint256,uint256,uint256)")
+    };
     let mut bytes = selector[..4].to_vec();
-    for value in [c.exact, c.zero, c.legs[0].pool == SLIP] {
+    for value in [c.exact, c.zero]
+        .into_iter()
+        .chain(split.then_some(c.legs[0].pool == SLIP))
+    {
         bytes.extend(U256::from(u8::from(value)).to_be_bytes::<32>());
     }
     bytes.extend(address_word(sender));
@@ -114,7 +124,7 @@ fn calldata(
     for leg in &c.legs {
         bytes.extend(if c.exact { &leg.bought } else { &leg.sold }.to_be_bytes()?);
     }
-    bytes.extend(if c.exact { spent } else { received }.to_be_bytes::<32>());
+    bytes.extend(if c.exact { cap } else { floor }.to_be_bytes::<32>());
     bytes.extend(U256::from(c.deadline).to_be_bytes::<32>());
     Ok(bytes)
 }
@@ -164,6 +174,56 @@ pub fn replay(
     limits: ExecutionLimits,
     control: ExecutionControl,
 ) -> Result<Value> {
+    replay_call(
+        image,
+        block,
+        call,
+        origin,
+        recipient,
+        ledger_sha256,
+        None,
+        limits,
+        control,
+    )
+}
+
+/// Replay one direct Slipstream route with the original request's slippage.
+/// The caller supplies the bps separately from the executor's committed limits.
+pub fn replay_slipstream(
+    image: ImageData,
+    block: &Value,
+    call: &Value,
+    origin: &str,
+    recipient: &str,
+    ledger_sha256: &str,
+    slippage_bps: u16,
+    limits: ExecutionLimits,
+    control: ExecutionControl,
+) -> Result<Value> {
+    replay_call(
+        image,
+        block,
+        call,
+        origin,
+        recipient,
+        ledger_sha256,
+        Some(slippage_bps),
+        limits,
+        control,
+    )
+}
+
+fn replay_call(
+    image: ImageData,
+    block: &Value,
+    call: &Value,
+    origin: &str,
+    recipient: &str,
+    ledger_sha256: &str,
+    single_bps: Option<u16>,
+    limits: ExecutionLimits,
+    control: ExecutionControl,
+) -> Result<Value> {
     let block: BlockRef = serde_json::from_value(block.clone()).map_err(|_| invalid())?;
     let c: Call = serde_json::from_value(call.clone()).map_err(|_| invalid())?;
     if block.chain_key != "evm:8453"
@@ -172,10 +232,14 @@ pub fn replay(
         || block.hash != "0x1dfa68bc932bef7579dc936e2f1f1a4a836016701d1aa47c430fc76ef2617484"
         || block.parent_hash != "0x18389e5fadbc238abedc7453c37342d8c402eda18f0b3152bc6133e6df95c18a"
         || c.deadline < block.timestamp_ms / 1000
-        || !matches!(
-            (c.legs[0].pool.as_str(), c.legs[1].pool.as_str()),
-            (SLIP, UNI) | (UNI, SLIP)
-        )
+        || [origin, recipient]
+            .iter()
+            .any(|a| matches!(*a, WETH | USDC | EXECUTOR | UNI | SLIP))
+        || c.legs.iter().any(|leg| {
+            [leg.sold.0.bits(), leg.bought.0.bits()]
+                .into_iter()
+                .any(|bits| !(1..=255).contains(&bits))
+        })
         || ledger_sha256 != LEDGER_SHA
     {
         return Err(invalid());
@@ -185,14 +249,62 @@ pub fn replay(
     let target = address(EXECUTOR)?;
     let (sell, buy) = if c.zero { (WETH, USDC) } else { (USDC, WETH) };
     let budget = amount(&c.budget)?;
-    let spent = amount(&c.legs[0].sold)?
-        .checked_add(amount(&c.legs[1].sold)?)
-        .ok_or_else(invalid)?;
-    let received = amount(&c.legs[0].bought)?
-        .checked_add(amount(&c.legs[1].bought)?)
-        .ok_or_else(invalid)?;
+    let (domain, executor_sha, pool_hashes, spent, received, cap, floor) = match (
+        single_bps,
+        c.legs.as_slice(),
+    ) {
+        (Some(bps), [leg]) if bps <= 10_000 && leg.pool == SLIP && origin == ARCHIVED_ORIGIN => {
+            let spent = amount(&leg.sold)?;
+            let received = amount(&leg.bought)?;
+            // Compute in full precision before clipping to the caller's budget.
+            let (cap, floor) = if c.exact {
+                let padded = (&leg.sold.0 * (10_000u32 + u32::from(bps)) + 9_999u32) / 10_000u32;
+                (
+                    amount(&Amount::checked(padded.min(c.budget.0.clone()))?)?,
+                    received,
+                )
+            } else {
+                let minimum = &leg.bought.0 * (10_000u32 - u32::from(bps)) / 10_000u32;
+                (spent, amount(&Amount::checked(minimum)?)?)
+            };
+            (
+                "base-slipstream/1",
+                SINGLE_SHA,
+                json!({(SLIP):SLIP_STATE}),
+                spent,
+                received,
+                cap,
+                floor,
+            )
+        }
+        (None, [a, b])
+            if matches!(
+                (a.pool.as_str(), b.pool.as_str()),
+                (SLIP, UNI) | (UNI, SLIP)
+            ) =>
+        {
+            let spent = amount(&a.sold)?
+                .checked_add(amount(&b.sold)?)
+                .ok_or_else(invalid)?;
+            let received = amount(&a.bought)?
+                .checked_add(amount(&b.bought)?)
+                .ok_or_else(invalid)?;
+            let hashes = json!({(SLIP):SLIP_STATE, (UNI):"b970b99a850a4115f58dfd26a4e205aa4a0ccbf81f6fecc355e13b116fc26494"});
+            (
+                "base-v3-split/1",
+                EXECUTOR_SHA,
+                hashes,
+                spent,
+                received,
+                spent,
+                received,
+            )
+        }
+        _ => return Err(invalid()),
+    };
     let unspent = budget.checked_sub(spent).ok_or_else(invalid)?;
-    let input = calldata(&c, sender, receiver, spent, received)?;
+    let remaining = cap.checked_sub(spent).ok_or_else(invalid)?;
+    let input = calldata(&c, sender, receiver, cap, floor)?;
     let bound = &call["bound"];
     let mut payload = bound.clone();
     let digest = payload
@@ -200,28 +312,28 @@ pub fn replay(
         .ok_or_else(invalid)?
         .insert("binding_hash".to_owned(), json!(""))
         .ok_or_else(invalid)?;
-    if digest != hash(&("base-v3-split/1", &payload))?
+    if digest != hash(&(domain, &payload))?
+        || floor.is_zero()
         || (!c.exact && !unspent.is_zero())
         || bound["exact_out"] != c.exact
-        || bound["min_output"] != received.to_string()
-        || bound["max_input"] != spent.to_string()
-        || bound["pool_state_hashes"]
-            != json!({
-                (SLIP):"9ae95678f0d3141db5f010a06bc87457e9c1f741c150c8dd08cc67008c23c271",
-                (UNI):"b970b99a850a4115f58dfd26a4e205aa4a0ccbf81f6fecc355e13b116fc26494"
-            })
-        || bound["executor"] != json!({"target":EXECUTOR,"code_sha256":EXECUTOR_SHA})
+        || bound["min_output"] != floor.to_string()
+        || bound["max_input"] != cap.to_string()
+        || bound["pool_state_hashes"] != pool_hashes
+        || bound["executor"] != json!({"target":EXECUTOR,"code_sha256":executor_sha})
         || bound["transaction"]
             != json!({"chain_key":"evm:8453","from":origin,"to":EXECUTOR,"value":"0","data":format!("0x{}",hex::encode(&input))})
         || bound["allowance"]
-            != json!({"token":sell,"owner":origin,"spender":EXECUTOR,"amount":spent.to_string()})
+            != json!({"token":sell,"owner":origin,"spender":EXECUTOR,"amount":cap.to_string()})
     {
         return Err(invalid());
     }
     let (sell, buy) = (address(sell)?, address(buy)?);
     let image = Arc::new(StateImage::new(image).map_err(|_| err("BASE_REPLAY_IMAGE"))?);
     let pre = image.data();
-    for (addr, expected) in RUNTIMES {
+    for (addr, expected) in RUNTIMES.into_iter().chain([(EXECUTOR, executor_sha)]) {
+        if addr == UNI && single_bps.is_some() {
+            continue;
+        }
         let code = pre
             .accounts
             .get(&address(addr)?)
@@ -271,11 +383,14 @@ pub fn replay(
     let balance = |owner| slot(owner, U256::ZERO);
     let allowance = slot(target, slot(sender, U256::from(1)));
     ledger.insert((sell, balance(sender)), (budget, unspent));
-    ledger.insert((sell, allowance), (spent, U256::ZERO));
+    ledger.insert((sell, allowance), (cap, remaining));
     ledger.insert((buy, balance(receiver)), (U256::ZERO, received));
     let reserve = U256::from(1) << 160usize;
+    let mut pools = Vec::new();
     for leg in &c.legs {
-        let key = balance(address(&leg.pool)?);
+        let pool = address(&leg.pool)?;
+        pools.push(pool);
+        let key = balance(pool);
         let paid = reserve
             .checked_add(amount(&leg.sold)?)
             .ok_or_else(invalid)?;
@@ -286,22 +401,21 @@ pub fn replay(
         ledger.insert((buy, key), (reserve, sent));
     }
     let mut changes = BTreeMap::new();
+    let mut pool_changes = BTreeMap::new();
     for (account, state) in &output.result_and_state.state {
         if state.is_created() || state.is_selfdestructed() {
             return Err(err("BASE_REPLAY_ACCOUNT"));
         }
         for (key, value) in state.changed_storage_slots() {
             let change = (value.original_value(), value.present_value());
-            if *account == target
-                || ((*account == sell || *account == buy)
-                    && ledger.remove(&(*account, *key)) != Some(change))
-            {
+            let name = format!("{account:#x}:{key:#066x}");
+            let pair = [change.0.to_string(), change.1.to_string()];
+            if pools.contains(account) {
+                pool_changes.insert(name.clone(), pair.clone());
+            } else if ledger.remove(&(*account, *key)) != Some(change) {
                 return Err(err("BASE_REPLAY_UNEXPECTED_WRITE"));
             }
-            changes.insert(
-                format!("{account:#x}:{key:#066x}"),
-                [change.0.to_string(), change.1.to_string()],
-            );
+            changes.insert(name, pair);
         }
     }
     if !ledger.is_empty() {
@@ -313,7 +427,8 @@ pub fn replay(
         "image_sha256":image_digest(pre),"state_delta_sha256":hash(&changes)?,
         "storage_reads":telemetry.reads.storage,"instructions":telemetry.instructions,
         "spent":spent.to_string(),"received":received.to_string(),"unspent":unspent.to_string(),
-        "allowance_before":spent.to_string(),"allowance_after":"0","legs":call["legs"],
+        "allowance_before":cap.to_string(),"allowance_after":remaining.to_string(),"legs":call["legs"],
+        "pool_storage_delta":pool_changes,
         "call_result":format!("0x{}",hex::encode(expected)), "gas_used":result.gas_used(),
         "verified":false,"production":false,"submitted":false
     }))

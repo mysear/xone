@@ -96,13 +96,16 @@ async function run(job, compiled, exportImage) {
     // so an executor return value cannot stand in for an ERC20 balance change.
     const writes = [];
     const reverts = [];
-    const archivedWrites = new Set();
+    const archivedWrites = new Map();
     raw.on('ganache:vm:tx:step', ({data}) => {
       if (single && data.opcode.name === 'REVERT') reverts.push(address(data.address));
       if (data.opcode.name !== 'SSTORE') return;
       const addr = address(data.address);
       if (tokens.includes(addr)) writes.push([addr, word(data.stack.at(-1)), BigInt(data.stack.at(-2))]);
-      else if (exportImage && addr !== target) archivedWrites.add(addr + ':' + word(data.stack.at(-1)));
+      else if (exportImage && addr !== target) {
+        // A slot can be written repeatedly, including a temporary swap lock.
+        archivedWrites.set(addr + ':' + word(data.stack.at(-1)), String(BigInt(data.stack.at(-2))));
+      }
     });
     const rows = [];
     for (const call of calls) {
@@ -159,9 +162,11 @@ async function run(job, compiled, exportImage) {
       await assert.rejects(view(target, abi.encodeFunctionData('uniswapV3SwapCallback', [1, -1, '0x'])),
         {data: selector('InvalidPlan')});
       reset();
-      writes.length = 0;
+      writes.length = reverts.length = 0;
       archivedWrites.clear();
       const result = await view(target, bound.transaction.data);
+      // A caught revert would invalidate a last-write trace for the reverted frame.
+      if (single && exportImage) assert.equal(reverts.length, 0);
       assert.equal(atDeadline, result, 'inclusive last execution second');
       assert.deepEqual(abi.decodeFunctionResult(method, result).map(String), [String(dx), String(dy)]);
       let spent = 0n, received = 0n;
@@ -182,7 +187,8 @@ async function run(job, compiled, exportImage) {
         unspent: String(BigInt(budget) - dx), allowance_before: String(approved), allowance_after: String(approved - dx),
         legs, call_data: data, call_result: result, inclusive_deadline_checked: timestamp, ...trace(),
         ...(single ? {simulated_reverts: simulated} : {}),
-        ...(exportImage ? {storage_writes: [...archivedWrites]} : {}),
+        ...(exportImage ? {storage_writes: [...archivedWrites.keys()]} : {}),
+        ...(exportImage && single ? {pool_storage_final: Object.fromEntries(archivedWrites)} : {}),
         rejected: ['allowance', 'expired', 'caller', exact ? 'max_input' : 'min_output', 'inactive_callback']});
     }
     const result = {executor: config, compiler: solc.version(), ledger_sha256: codeHash(token), rows};

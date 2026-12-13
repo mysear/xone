@@ -29,6 +29,19 @@ def requests(pool):
                        maxSellAmount=str(budget))
 
 
+def pool_delta(before, writes, final):
+    require(len(writes) == len(final) and set(writes) == set(final) and final.keys() <= before.keys(),
+            'Slipstream unproven or inconsistent pool writes')
+    delta = {}
+    for key, value in final.items():
+        require(isinstance(value, str) and value.isascii() and value.isdecimal() and len(value) <= 78
+                and str(int(value)) == value and int(value) < 2**256, 'Slipstream invalid slot value')
+        if value != before[key]:
+            delta[key] = [before[key], value]
+    require(delta, 'Slipstream empty pool delta')
+    return delta
+
+
 def verify(grid, archive, *, revm_input=None, grid_sha256=None):
     entry, = (e for e in DEPLOYMENTS if e.name == 'base-aerodrome-slipstream')
     report, sha = read(archive / entry.name / 'report.json')
@@ -90,6 +103,11 @@ def verify(grid, archive, *, revm_input=None, grid_sha256=None):
         require(digest(json.dumps(accounts, separators=(',', ':')).encode()) ==
                 '10a8b90a3d9a5fcb02673134cd15b30b254d7b2af872456ccf7d798920e4cf17',
                 'Slipstream account image mismatch')
+        # Each call starts at the same pinned state. Only the route pool may
+        # change archived storage, never the implementation or fee modules.
+        before = {f'{pid}:0x{int(k, 16):064x}': str(int(v, 16))
+                  for account in accounts if account['address'].lower() == pid
+                  for k, v in account['storage']}
         command.append('--revm-input')
     vm = subprocess.run(command, input=json.dumps(job),
                         text=True, stdout=subprocess.PIPE, check=True, timeout=600)
@@ -109,7 +127,13 @@ def verify(grid, archive, *, revm_input=None, grid_sha256=None):
                 and row['rejected'] == ['allowance', 'expired', 'caller',
                                         'max_input' if bound['exact_out'] else 'min_output', 'inactive_callback'],
                 'Slipstream VM settlement')
-        row.update(quote_id=q['quoteId'], plan_hash=q['planHash'], kind=q['kind'])
+        row.update(quote_id=q['quoteId'], plan_hash=q['planHash'], kind=q['kind'],
+                   http_build_hash=source['build']['buildHash'],
+                   mock_funding_build_hash=source['fundingBuild']['buildHash'],
+                   mock_simulation_build_hash=source['simulationBuild']['buildHash'],
+                   mock_fee_build_hash=source['feeBuild']['buildHash'])
+        if revm_input is not None:
+            row['pool_storage_delta'] = pool_delta(before, row['storage_writes'], row.pop('pool_storage_final'))
     result.update(scope='BASE_ARCHIVED_SINGLE_SLIPSTREAM', block=block, prestate=proof, report_sha256=sha,
                   synthetic_erc20=True, executor_deployed_on_chain=False, production=False,
                   transactions_submitted=False, passed=True)

@@ -9,6 +9,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from base_execution import export_image
+from base_slipstream import pool_delta
 
 
 @unittest.skipUnless(os.environ.get('XONE_BASE_SLIPSTREAM_SIGNED_IMAGE'), 'requires Slipstream replay image')
@@ -69,6 +70,28 @@ class SlipstreamImage(unittest.TestCase):
                     self.export()
                 self.assertFalse(self.path.exists())
                 obj[field] = original
+
+    def test_pool_storage_delta(self):
+        pool, = self.job['pools']
+        account, = (a for a in self.job['accounts'] if a['address'].lower() == pool)
+        before = {f'{pool}:0x{int(k, 16):064x}': str(int(v, 16)) for k, v in account['storage']}
+        for row in self.reference['rows']:
+            writes = row['storage_writes']
+            delta = row['pool_storage_delta']
+            final = {key: before[key] for key in writes}
+            final.update({key: pair[1] for key, pair in delta.items()})
+            self.assertEqual(pool_delta(before, writes, final), delta)
+        key = writes[0]
+        with self.assertRaisesRegex(ValueError, 'empty pool delta'):
+            pool_delta(before, writes, {k: before[k] for k in writes})
+        for changed in [writes[:-1], writes + [key]]:
+            with self.assertRaisesRegex(ValueError, 'inconsistent pool writes'):
+                pool_delta(before, changed, final)
+        with self.assertRaisesRegex(ValueError, 'unproven'):
+            pool_delta({k: v for k, v in before.items() if k != key}, writes, final)
+        for value in ['-1', '01', str(2**256), 1]:
+            with self.assertRaisesRegex(ValueError, 'invalid slot value'):
+                pool_delta(before, writes, {**final, key: value})
 
 
 if __name__ == '__main__':

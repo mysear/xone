@@ -414,6 +414,11 @@ Base 代币证明用例在同一状态根下构建 WETH、USDC 代理及其实�
     "$XONE_GRID_REPORTS" "$out/slipstream-exec.json" --revm-input "$out/slipstream-revm.json"
   export XONE_BASE_SLIPSTREAM_SIGNED_IMAGE="$out/slipstream-revm.json"
   python3.11 -B "$tools/tests/test_base_slipstream.py"
+  (cd dex-router && XONE_BASE_REVM_GRID="$XONE_BASE_SLIPSTREAM_GRID_OUTPUT" \
+    XONE_BASE_REVM_INPUT="$out/slipstream-revm.json" \
+    XONE_BASE_REVM_OUTPUT="$out/slipstream-settlement.json" \
+    cargo test --locked -p xone-simulation --test base_split_replay -- \
+      archived_slipstream_matches_ganache --ignored --exact --nocapture --test-threads=1)
   (cd dex-router && cargo test --locked -p xone-quote-api --test mixed_pair_v3_exact_out -- \
     synthetic_base_signed_slipstream --ignored --exact --nocapture --test-threads=1)
 )
@@ -422,6 +427,8 @@ Base 代币证明用例在同一状态根下构建 WETH、USDC 代理及其实�
 测试将 Rust 生成的未签名交易放入本地 EVM，使用归档池代码和存储、模拟代币账本及授权。双向 ExactIn 和 ExactOut 分别覆盖三档零滑点金额和一档 50 bps 滑点金额，共 16 笔。ExactOut 分开核对输入预算、最高授权、实际支付和剩余授权。
 
 报告的 `simulated_reverts` 记录授权不足和限额失败的错误选择器、代币写入次数及 REVERT 路径。`eth_call` 会丢弃所有写入，因此只用于验证模拟执行。执行器地址仅在隔离的本地环境中使用。该测试不连接用户钱包，不部署公链合约，也不广播交易。
+
+独立 REVM 回放从相同固定块的归档重建调用，逐笔核对 HTTP 绑定、交易返回值、付款人支出、收款人实收、剩余预算和授权。Ganache 从成功调用的写入轨迹重建池的最终变化，REVM 从执行后的状态读取变化。`pool_storage_delta` 按池地址和存储槽索引，每项依次保存十进制的原值与最终值。多次写入同一槽时只比较最终结果，恢复原值的槽不计入。两套虚拟机在此步骤中都使用测试代币账本。
 
 单池专项分别检查普通构建、固定块资金与授权、仿真和费用估算。HTTP 节点使用本地受控响应。归档报价保留原调用者。核签专项使用临时测试钱包和对应的费率上下文，检查签名、登记、重启后查询和模拟回执。
 
@@ -452,7 +459,8 @@ Base 代币证明用例在同一状态根下构建 WETH、USDC 代理及其实�
     (cd dex-router && XONE_BASE_REVM_GRID="$out/$sample.json" \
       XONE_BASE_REVM_INPUT="$out/$sample-revm.json" \
       XONE_BASE_REVM_OUTPUT="$out/$sample-settlement.json" \
-      cargo test --locked -p xone-simulation --test base_split_replay -- --include-ignored --nocapture --test-threads=1)
+      cargo test --locked -p xone-simulation --test base_split_replay -- \
+        archived_splits_match_ganache_and_reject_incomplete_state --ignored --exact --nocapture --test-threads=1)
   done
   (cd dex-router && XONE_BASE_SIGNED_IMAGE="$out/base-grid-revm.json" \
     cargo test --locked -p xone-quote-api --test mixed_pair_v3_exact_out -- \

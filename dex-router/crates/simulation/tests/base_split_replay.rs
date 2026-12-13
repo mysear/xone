@@ -1,20 +1,23 @@
-//! Cross-engine replay of the addressed Base split grid. Only the token ledger,
+//! Cross-engine replay of the addressed Base grids. Only the token ledger,
 //! executor and explicitly identified fee accumulator are local models.
 use revm::primitives::{keccak256, AccountInfo, Address, Bytes, B256, KECCAK_EMPTY, U256};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, env, fs, sync::atomic::Ordering, time::Instant};
 use xone_simulation::{
-    base_split_replay::replay,
+    base_split_replay::{replay, replay_slipstream},
     revm_backend::{BoundReadLimits, ExecutionControl, ExecutionLimits, ImageData},
 };
 
 const UNI: &str = "0xd0b53d9277642d899df5c87a3966a349a798f224";
+const SLIP: &str = "0xb2cc224c1c9fee385f8ad6a55b4d94e92359dc59";
 const WETH: &str = "0x4200000000000000000000000000000000000006";
 const USDC: &str = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913";
 // Canonical digest of the six address -> runtime SHA256 pairs executed by
 // both directions at Base 63180533 (pool, implementation and fee dependencies).
 const RUNTIMES: &str = "d1ac0e6ae59fc9bd4d3b1155c1658b64fc1bd3106c9e9ee0385ee55b89bbf258";
+const SINGLE_RUNTIMES: &str = "8d69af551f15aaab8b5cb9c893f058045813fd5d5df9eae12146f7b7bf607bfb";
+const SINGLE_ACCOUNTS: &str = "10a8b90a3d9a5fcb02673134cd15b30b254d7b2af872456ccf7d798920e4cf17";
 
 fn text(value: &Value) -> &str {
     value.as_str().unwrap()
@@ -167,12 +170,55 @@ fn check_grid_row(source: &Value, job: &Value, call: &Value, row: &Value) {
         assert_eq!(build["planHash"], quote["planHash"]);
         assert_eq!(build["binding"], call["bound"]);
         assert_eq!(build["transaction"], call["bound"]["transaction"]);
+        if job["slipstreamOnly"] == true {
+            assert_eq!(build["executionAdapterVersion"], "xone-base-slipstream/1");
+        }
     }
 }
 
 #[test]
 #[ignore = "requires base_execution.py --require-http --revm-input"]
 fn archived_splits_match_ganache_and_reject_incomplete_state() {
+    check_archive(false);
+}
+
+#[test]
+#[ignore = "requires base_slipstream.py --revm-input"]
+fn archived_slipstream_matches_ganache() {
+    check_archive(true);
+}
+
+fn same_pool_delta(actual: &Value, expected: &Value) -> bool {
+    actual.as_object().is_some_and(|delta| !delta.is_empty()) && actual == expected
+}
+
+fn check_single_delta(actual: &Value, row: &Value, image: &ImageData) {
+    let delta = &actual["pool_storage_delta"];
+    let reference = &row["pool_storage_delta"];
+    assert!(same_pool_delta(delta, reference));
+    let pool = SLIP.parse().unwrap();
+    for (key, change) in delta.as_object().unwrap() {
+        let (address, slot) = key.split_once(':').unwrap();
+        assert_eq!(address, SLIP);
+        let index: U256 = slot.parse().unwrap();
+        assert_eq!(slot, format!("{index:#066x}"));
+        assert_eq!(change.as_array().unwrap().len(), 2);
+        assert_eq!(change[0], image.storage[&(pool, index)].to_string());
+        assert_ne!(change[0], change[1]);
+        assert!(row["storage_writes"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(key)));
+    }
+    let key = delta.as_object().unwrap().keys().next().unwrap();
+    let mut forged = reference.clone();
+    forged[key][1] = delta[key][0].clone();
+    assert!(!same_pool_delta(delta, &forged));
+    forged.as_object_mut().unwrap().remove(key);
+    assert!(!same_pool_delta(delta, &forged));
+}
+
+fn check_archive(single: bool) {
     let raw = fs::read(env::var_os("XONE_BASE_REVM_INPUT").unwrap()).unwrap();
     let input: Value = serde_json::from_slice(&raw).unwrap();
     let grid_bytes = fs::read(env::var_os("XONE_BASE_REVM_GRID").unwrap()).unwrap();
@@ -182,6 +228,15 @@ fn archived_splits_match_ganache_and_reject_incomplete_state() {
     let job = &input["job"];
     let block = &job["block"];
     let reference = &input["ganache"];
+    assert_eq!(job["slipstreamOnly"] == true, single);
+    if single {
+        assert_eq!(job["pools"], json!([SLIP]));
+        assert_eq!(reference["scope"], "BASE_ARCHIVED_SINGLE_SLIPSTREAM");
+        assert_eq!(
+            xone_domain::hash(&job["accounts"]).unwrap(),
+            SINGLE_ACCOUNTS
+        );
+    }
     assert_eq!(
         block["hash"],
         "0x1dfa68bc932bef7579dc936e2f1f1a4a836016701d1aa47c430fc76ef2617484"
@@ -205,21 +260,54 @@ fn archived_splits_match_ganache_and_reject_incomplete_state() {
     let mut sensitivity_count = 0;
     let calls = job["calls"].as_array().unwrap();
     let expected = reference["rows"].as_array().unwrap();
-    assert_eq!((calls.len(), expected.len(), sources.len()), (4, 4, 4));
+    let count = if single { 16 } else { 4 };
+    assert_eq!([calls.len(), expected.len(), sources.len()], [count; 3]);
     for ((call, row), source) in calls.iter().zip(expected).zip(sources) {
         check_grid_row(source, job, call, row);
         let zero = call["zero"].as_bool().unwrap();
-        assert!(seen.insert((zero, call["exact"].as_bool().unwrap())));
+        let exact = call["exact"].as_bool().unwrap();
+        let req = &source["request"];
+        let bps = u16::try_from(req["slippageBps"].as_u64().unwrap()).unwrap();
+        let mut divisor = 1;
+        if single {
+            let full: u64 = match (zero, exact) {
+                (true, false) => 900_000_000_000_000_000,
+                (true, true) => 1_500_000_000,
+                (false, false) => 350_000_000,
+                (false, true) => 210_000_000_000_000_000,
+            };
+            let fixed_amount = if exact {
+                assert_eq!(req["buyAmount"], row["received"]);
+                assert_eq!(req["buyAmount"], call["bound"]["min_output"]);
+                &req["buyAmount"]
+            } else {
+                assert_eq!(req["sellAmount"], row["spent"]);
+                assert_eq!(req["sellAmount"], call["bound"]["max_input"]);
+                &req["sellAmount"]
+            };
+            let fixed: u64 = text(fixed_amount).parse().unwrap();
+            divisor = [1, 10, 100]
+                .into_iter()
+                .find(|d| full / d == fixed)
+                .unwrap();
+            assert!(bps == 0 || (bps == 50 && divisor == 10));
+            assert_eq!(req["kind"], if exact { "EXACT_OUT" } else { "EXACT_IN" });
+            assert_eq!(req["sellToken"], if zero { WETH } else { USDC });
+            assert_eq!(req["buyToken"], if zero { USDC } else { WETH });
+        } else {
+            assert_eq!(bps, 0);
+        }
+        assert!(seen.insert((zero, exact, divisor, bps)));
         assert_eq!(
             xone_domain::hash(&row["executed_runtime_sha256"]).unwrap(),
-            RUNTIMES
+            if single { SINGLE_RUNTIMES } else { RUNTIMES }
         );
         for (address, digest) in row["executed_runtime_sha256"].as_object().unwrap() {
             assert_eq!(digest, &input["runtime_sha256"][address]);
         }
         let mut image = archived.clone();
         let defaults = &row["zero_initialized_fee_growth"];
-        if zero {
+        if zero || single {
             assert_eq!(*defaults, json!([]));
         } else {
             assert_eq!(*defaults, json!([format!("{UNI}:0x{:064x}", 2)]));
@@ -243,6 +331,11 @@ fn archived_splits_match_ganache_and_reject_incomplete_state() {
         );
 
         let run = |state: ImageData, request: &Value, budget, control| {
+            if single {
+                return replay_slipstream(
+                    state, block, request, origin, recipient, ledger, bps, budget, control,
+                );
+            }
             replay(
                 state, block, request, origin, recipient, ledger, budget, control,
             )
@@ -271,7 +364,40 @@ fn archived_splits_match_ganache_and_reject_incomplete_state() {
         let reject = |state, request: &Value| {
             run(state, request, limits(), ExecutionControl::default()).unwrap_err();
         };
-        if !zero {
+        if single {
+            check_single_delta(&actual, row, &image);
+            let mut wrong = call.clone();
+            let binding = &mut wrong["bound"];
+            binding["executor"]["code_sha256"] = json!("00".repeat(32));
+            binding["binding_hash"] = json!("");
+            binding["binding_hash"] =
+                json!(xone_domain::hash(&("base-slipstream/1", &*binding)).unwrap());
+            reject(image.clone(), &wrong);
+            replay(
+                image.clone(),
+                block,
+                call,
+                origin,
+                recipient,
+                ledger,
+                limits(),
+                ExecutionControl::default(),
+            )
+            .unwrap_err();
+            replay_slipstream(
+                image.clone(),
+                block,
+                call,
+                origin,
+                recipient,
+                ledger,
+                if bps == 0 { 50 } else { 0 },
+                limits(),
+                ExecutionControl::default(),
+            )
+            .unwrap_err();
+            actual["slippage_bps"] = json!(bps);
+        } else if !zero {
             // This accumulator is not in the historical proof. Explicitly
             // exercise ordinary and wrapping growth without asserting its value.
             let key = (UNI.parse().unwrap(), U256::from(2));
@@ -303,7 +429,10 @@ fn archived_splits_match_ganache_and_reject_incomplete_state() {
         let mut missing = image.clone();
         assert!(missing
             .storage
-            .remove(&(UNI.parse().unwrap(), U256::ZERO))
+            .remove(&(
+                (if single { SLIP } else { UNI }).parse().unwrap(),
+                U256::ZERO
+            ))
             .is_some());
         reject(missing, call);
         let mut missing = image.clone();
@@ -323,7 +452,12 @@ fn archived_splits_match_ganache_and_reject_incomplete_state() {
         let updated = format!("{}{:064x}", &calldata[..calldata.len() - 64], last);
         bound["transaction"]["data"] = json!(updated);
         bound["binding_hash"] = json!("");
-        let rehashed = xone_domain::hash(&("base-v3-split/1", &*bound)).unwrap();
+        let domain = if single {
+            "base-slipstream/1"
+        } else {
+            "base-v3-split/1"
+        };
+        let rehashed = xone_domain::hash(&(domain, &*bound)).unwrap();
         bound["binding_hash"] = json!(rehashed);
         reject(image.clone(), &expired);
         let mut low = limits();
@@ -354,7 +488,14 @@ fn archived_splits_match_ganache_and_reject_incomplete_state() {
             "cancelled",
             "deadline"
         ]);
-        if !zero {
+        if single {
+            actual["rejected"].as_array_mut().unwrap().extend([
+                json!("pool_delta"),
+                json!("rehashed_executor"),
+                json!("wrong_adapter"),
+                json!("slippage"),
+            ]);
+        } else if !zero {
             actual["rejected"]
                 .as_array_mut()
                 .unwrap()
@@ -362,8 +503,13 @@ fn archived_splits_match_ganache_and_reject_incomplete_state() {
         }
         rows.push(actual);
     }
-    assert_eq!(sensitivity_count, 4);
-    let report = json!({"scope":"BASE_ARCHIVED_SHANGHAI_REVM","block":block,"input_sha256":digest(&raw),
+    assert_eq!(sensitivity_count, if single { 0 } else { 4 });
+    let scope = if single {
+        "BASE_ARCHIVED_SLIPSTREAM_SHANGHAI_REVM"
+    } else {
+        "BASE_ARCHIVED_SHANGHAI_REVM"
+    };
+    let report = json!({"scope":scope,"block":block,"input_sha256":digest(&raw),
         "grid_sha256":input["grid_sha256"],"rows":rows,"synthetic_erc20":true,"production":false,
         "transactions_submitted":false,"passed":true,"sensitivity_count":sensitivity_count});
     let mut output = fs::File::create_new(env::var_os("XONE_BASE_REVM_OUTPUT").unwrap()).unwrap();
