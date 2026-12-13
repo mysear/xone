@@ -136,21 +136,40 @@ function quantity(value){
   return BigInt(value);
 }
 
-export function verifyEvmStorageProof(stateRoot,address,proof,codeHash,slots){
-  verify(proof && codeHash!==emptyCode && slots instanceof Map && slots.size>0 && slots.size<=16);
+function verifyContract(stateRoot,address,proof,codeHash,count){
+  verify(proof && codeHash!==emptyCode);
   verifyAccount(stateRoot,address,proof,codeHash,
-    {balance:quantity(proof.balance),nonce:quantity(proof.nonce)},slots.size);
-  const remaining=new Map(slots);
+    {balance:quantity(proof.balance),nonce:quantity(proof.nonce)},count);
+}
+
+export function verifyEvmContractProof(stateRoot,address,proof,codeHash){
+  verifyContract(stateRoot,address,proof,codeHash,0);
+  return true;
+}
+
+// Authenticate the full words before a token-specific layout decodes them.
+export function verifiedStorageWords(stateRoot,address,proof,codeHash,keys){
+  verify(keys instanceof Set && keys.size>0 && keys.size<=16);
+  verifyContract(stateRoot,address,proof,codeHash,keys.size);
+  const words=new Map();
   for(const row of proof.storageProof){
     verify(row && Object.keys(row).length===3 && ['key','value','proof'].every(k=>Object.hasOwn(row,k)));
     const key=typeof row.key==='string' && row.key.length===66?row.key:
       '0x'+quantity(row.key).toString(16).padStart(64,'0');
     bytes(key,32);
-    const value=remaining.get(key);
-    verify(remaining.delete(key));
+    verify(keys.has(key) && !words.has(key));
+    const value=quantity(row.value);
     const encoded=integer(row.value,value,256n);
     verifyPath(proof.storageHash,key,row.proof,value===0n?null:encoded,true);
+    words.set(key,value);
   }
-  verify(remaining.size===0);
+  verify(words.size===keys.size);
+  return words;
+}
+
+export function verifyEvmStorageProof(stateRoot,address,proof,codeHash,slots){
+  verify(slots instanceof Map && slots.size>0 && slots.size<=16);
+  const words=verifiedStorageWords(stateRoot,address,proof,codeHash,new Set(slots.keys()));
+  for(const [key,value] of slots)verify(words.get(key)===value);
   return true;
 }

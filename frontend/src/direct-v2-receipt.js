@@ -4,7 +4,7 @@ import {checkedType2Fee} from './router02-receipt.js';
 import {opFeeFields} from './v3-op-fees.js';
 import {directOpCharges} from './direct-v2-op-fees.js';
 import {evmHeaderHash} from './evm-block-roots.js';
-import {verifyEvmAccountProof,verifyEvmStorageProof} from './evm-account-proof.js';
+import {verifyEvmAccountProof,verifyEvmContractProof,verifyEvmStorageProof,verifiedStorageWords} from './evm-account-proof.js?v=direct-v2-proxy';
 
 const topic=text=>keccak256('0x'+Array.from(text,c=>c.charCodeAt(0).toString(16)).join(''));
 const transfer=topic('Transfer(address,address,uint256)');
@@ -22,7 +22,15 @@ function integer(value,bits=256){
   return BigInt(value);
 }
 
-// The archived, runtime-pinned layout describes direct Solidity mappings.
+// Base block 63180533. Keep in sync with base_settlement/token_proof.rs.
+const baseWeth='0x4200000000000000000000000000000000000006';
+const wethCode='0x8a3a1f6a9f9dce633117adee5b458245835a8645a8c8726a26382a4622508b1c';
+const baseUsdc='0x833589fcd6edb6e08f4c7c32d4f71b54bda02913';
+const usdcCode='0xa6705a10bb756b5dea144591118be77d7af0c3eee3bf2dfe2583dcb0364fefab';
+const pointer='0x7050c9e0f4ca769c69bd3a8ef740bc37934f8e2c036e5a723fd8ee048ed3f8c3';
+const implementation='0x2ce6311ddae708829bc0784c967b7d77d19fd779';
+const implementationCode='0x11b75a237997ab8328f65b2d5a55c10f0346d0a175741ed42ddf4f2c66b9e873';
+
 // eth_getProof takes physical keys; the storage trie hashes those keys again.
 const mappingSlot=(owner,slot)=>keccak256('0x'+word(owner)+word(slot));
 export async function checkTokenStorage(p,binding,meta,stateRoot,state,getProof,check){
@@ -36,12 +44,22 @@ export async function checkTokenStorage(p,binding,meta,stateRoot,state,getProof,
     const {balanceSlot,allowanceSlot}=layout;
     verify(balanceSlot!==allowanceSlot && [balanceSlot,allowanceSlot].every(n=>
       Number.isInteger(n) && n>=0 && n<=0xffffffff));
-    const sell=token===sellToken,slots=new Map();
+    const sell=token===sellToken,slots=new Map(),balances=new Set();
+    const codeHash=sell?state.sellCodeHash:state.buyCodeHash;
+    const base=p.transaction.chainId==='0x2105',usdc=base && token===baseUsdc;
+    if(base && token===baseWeth)verify(codeHash===wethCode && balanceSlot===3 && allowanceSlot===4);
+    // The known proxy must never fall back to a direct mapping on another chain or address.
+    verify(usdc===(codeHash===usdcCode));
+    if(usdc)verify(balanceSlot===9 && allowanceSlot===10);
     function expect(key,value){
       verify(!slots.has(key) || slots.get(key)===value);
       slots.set(key,value);
     }
-    const balance=(owner,value)=>expect(mappingSlot(owner,balanceSlot),value);
+    function balance(owner,value){
+      const key=mappingSlot(owner,balanceSlot);
+      expect(key,value);
+      balances.add(key);
+    }
     balance(sell?caller:recipient,sell?state.sell:state.buy);
     balance(executor,sell?state.heldIn:state.heldOut);
     balance(p.poolId,sell?state.poolIn:state.poolOut);
@@ -49,10 +67,21 @@ export async function checkTokenStorage(p,binding,meta,stateRoot,state,getProof,
       expect(mappingSlot(executor,mappingSlot(caller,allowanceSlot)),state.allowance);
       if(p.opFees)balance(state.feeRecipient,state.feeBalance);
     }
-    const proof=await getProof(token,[...slots.keys()]);
+    if(usdc)expect(pointer,BigInt(implementation));
+    const [proof,logic]=await Promise.all([
+      getProof(token,[...slots.keys()]),usdc?getProof(implementation,[]):null
+    ]);
     check();
-    const codeHash=sell?state.sellCodeHash:state.buyCodeHash;
-    verify(verifyEvmStorageProof(stateRoot,token,proof,codeHash,slots)===true);
+    if(!usdc){
+      verify(verifyEvmStorageProof(stateRoot,token,proof,codeHash,slots)===true);
+      return;
+    }
+    verify(verifyEvmContractProof(stateRoot,implementation,logic,implementationCode)===true);
+    const words=verifiedStorageWords(stateRoot,token,proof,codeHash,new Set(slots.keys()));
+    for(const [key,raw] of words){
+      // FiatTokenV2_2 reserves bit 255 for the blacklist flag only in balances.
+      verify((balances.has(key)?BigInt.asUintN(255,raw):raw)===slots.get(key));
+    }
   }));
 }
 

@@ -87,9 +87,26 @@ Each `token_storage_layouts` entry needs a `code_sha256` equal to the
 same address's `token_code_sha256` pin and two distinct unsigned 32-bit
 integers, `balance_slot` and `allowance_slot`. Use the Solidity mapping
 base slots for `balances[owner]` and `allowances[owner][spender]` from
-the reviewed runtime. Both must store plain uint256 values directly.
-Exclude proxies, packed balances, rebasing tokens and custom key schemes.
-The test exports use synthetic layouts and do not establish mainnet slots.
+the reviewed runtime. Both must store plain uint256 values directly,
+except for the pinned Base USDC profile below. Exclude all other proxies,
+packed balances, rebasing tokens and custom key schemes.
+
+Base token layouts use the deployed code at block 63,180,533.
+
+| Token | Runtime SHA-256 | Balance / allowance slots |
+|---|---|---|
+| WETH `0x4200000000000000000000000000000000000006` | `667c900c2c6da80d452501a9c6332e046384a0c438c3334ce6f71c86dd7b8735` | 3 / 4 |
+| USDC `0x833589fcd6edb6e08f4c7c32d4f71b54bda02913` | `98d785fcb1bf847f287adc2310759fd94cc13e754b974bc72131382e8266f607` | 9 / 10 |
+
+For Base USDC the browser verifies the proxy pointer at
+`0x7050c9e0f4ca769c69bd3a8ef740bc37934f8e2c036e5a723fd8ee048ed3f8c3`
+and the implementation account at `0x2ce6311ddae708829bc0784c967b7d77d19fd779`
+against the same root. The required implementation code Keccak-256 is
+`0x11b75a237997ab8328f65b2d5a55c10f0346d0a175741ed42ddf4f2c66b9e873`.
+After verifying the whole word, only balances exclude the blacklist flag
+in bit 255. Allowances retain all 256 bits. An upgrade requires a new review.
+Base fixture exports use these archived runtimes with synthetic state.
+BSC and Optimism fixtures use synthetic layouts and code.
 
 The pool descriptor publishes only its configured assets under
 `execution.directV2Router.tokenStorageLayouts`, keyed by token address

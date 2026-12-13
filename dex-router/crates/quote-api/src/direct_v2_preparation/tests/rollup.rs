@@ -97,7 +97,8 @@ async fn both_rollups_bind_fee_calls_to_the_complete_type_two_envelope() {
         let (api, node, server) = rollup_node::start(chain).await;
         let catalog = options(&api, &api.config.token, true).await;
         node.lock().unwrap().native = TOTAL;
-        for (sell, buy) in [(A, B), (B, A)] {
+        let [a, b] = rollup_node::tokens(chain);
+        for (sell, buy) in [(a, b), (b, a)] {
             for exact_out in [false, true] {
                 let q = quote(&api, chain, sell, buy, exact_out).await;
                 let id = q["quoteId"].as_str().unwrap();
@@ -153,7 +154,8 @@ async fn both_rollups_bind_fee_calls_to_the_complete_type_two_envelope() {
 async fn rollup_fee_and_state_failures_never_release_a_transaction() {
     for chain in ["evm:8453", "evm:10"] {
         let (api, node, server) = rollup_node::start(chain).await;
-        let q = quote(&api, chain, A, B, true).await;
+        let [sell, buy] = rollup_node::tokens(chain);
+        let q = quote(&api, chain, sell, buy, true).await;
         let id = q["quoteId"].as_str().unwrap();
         let spend = q["consumedIn"].as_str().unwrap().parse::<u64>().unwrap();
         for (error, calls) in [

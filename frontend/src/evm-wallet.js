@@ -1146,7 +1146,7 @@ function reviewDirectV2Providers(providers,archive,hash,current,previous){
       executor:{...meta.executor,factory:meta.factory,factory_code_sha256:meta.factoryCodeSha256},
       transactionContext:{...p.feeContext,gas_price:p.feeContext.max_fee_per_gas}};
     const proof={genesis_hash:meta.genesisHash,base_fee_per_gas:p.fundingObservation.base_fee_per_gas};
-    const {reviewDirectV2Block,directReceiptFields,checkTokenStorage}=await import('./direct-v2-receipt.js?v=direct-v2-storage');
+    const {reviewDirectV2Block,directReceiptFields,checkTokenStorage}=await import('./direct-v2-receipt.js?v=direct-v2-proxy');
     const inspect=(provider,observe)=>inspectEvmReceipt(provider,template,q,hash,check,observe,proof,async observation=>{
       const {parent,mined,index,receipt,before,after}=observation;
       const account=async(block,state)=>{

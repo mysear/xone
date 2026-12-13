@@ -82,16 +82,16 @@ export function accountState(utils,address,nonce,funds,tokens){
   const {keccak256,RLP}=utils;
   const accounts=[{address,nonce,balance:'0x'+funds.toString(16),codeHash:keccak256('0x'),
     storageHash:keccak256('0x80'),storageProof:[]}];
-  for(const [token,slots] of tokens){
+  for(const [token,slots,runtime] of tokens){
     const tree=secureTrie(utils,slots.filter(([,n])=>n!==0n).map(([k,n])=>[k,RLP.encode(bytes(n))]));
     const storageProof=slots.map(([key,n])=>({key,value:'0x'+n.toString(16),proof:tree.proof(key)}));
-    accounts.push({address:token,nonce:'0x1',balance:'0x0',codeHash:keccak256('0x6001'),
+    accounts.push({address:token,nonce:'0x1',balance:'0x0',codeHash:keccak256(runtime),
       storageHash:tree.root,storageProof});
   }
   const state=secureTrie(utils,accounts.map(a=>[a.address,
     RLP.encode([bytes(a.nonce),bytes(a.balance),a.storageHash,a.codeHash])]));
   for(const a of accounts)a.accountProof=state.proof(a.address);
-  return {stateRoot:state.root,proof:accounts[0],sell:accounts[1],buy:accounts[2]};
+  return {stateRoot:state.root,proof:accounts[0],sell:accounts[1],buy:accounts[2],logic:accounts[3]};
 }
 
 function transactionBody(t){

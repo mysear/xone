@@ -129,6 +129,25 @@ pub struct DirectV2TokenStorageLayout {
     pub allowance_slot: u32,
 }
 
+impl DirectV2TokenStorageLayout {
+    fn valid_for(&self, chain: &str, token: &str) -> bool {
+        // SHA-256 of deployed runtime bytes from Base block 63180533.
+        // The browser checks the USDC implementation at each observed root.
+        const USDC_PROXY: &str = "98d785fcb1bf847f287adc2310759fd94cc13e754b974bc72131382e8266f607";
+        const WETH: &str = "667c900c2c6da80d452501a9c6332e046384a0c438c3334ce6f71c86dd7b8735";
+        let slots = (self.balance_slot, self.allowance_slot);
+        match (chain, token) {
+            ("evm:8453", "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913") => {
+                self.code_sha256 == USDC_PROXY && slots == (9, 10)
+            }
+            ("evm:8453", "0x4200000000000000000000000000000000000006") => {
+                self.code_sha256 == WETH && slots == (3, 4)
+            }
+            _ => self.code_sha256 != USDC_PROXY && self.balance_slot != self.allowance_slot,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DirectV2PreparationConfig {
@@ -202,7 +221,7 @@ impl DirectV2PreparationConfig {
                 .any(|(token, pin)| self.token_code_sha256.get(token) != Some(pin))
             || self.token_storage_layouts.iter().any(|(token, layout)| {
                 self.token_code_sha256.get(token) != Some(&layout.code_sha256)
-                    || layout.balance_slot == layout.allowance_slot
+                    || !layout.valid_for(chain, token)
             })
         {
             return Err(invalid());

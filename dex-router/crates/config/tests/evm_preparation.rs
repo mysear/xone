@@ -109,6 +109,59 @@ fn direct_v2_storage_layouts_require_distinct_slots_and_matching_token_pins() {
 }
 
 #[test]
+fn direct_v2_base_layouts_bind_archived_runtimes_and_reject_proxy_reuse() {
+    let usdc = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913";
+    let weth = "0x4200000000000000000000000000000000000006";
+    let mut cfg = direct_v2();
+    cfg.op_oracle_code_sha256 = Some("ab".repeat(32));
+    for (address, sha, slot) in [
+        (
+            usdc,
+            "98d785fcb1bf847f287adc2310759fd94cc13e754b974bc72131382e8266f607",
+            9,
+        ),
+        (
+            weth,
+            "667c900c2c6da80d452501a9c6332e046384a0c438c3334ce6f71c86dd7b8735",
+            3,
+        ),
+    ] {
+        cfg.token_code_sha256.insert(address.into(), sha.into());
+        // Preparation alone does not require a storage layout.
+        cfg.validate("evm:8453").unwrap();
+        cfg.token_storage_layouts.insert(
+            address.into(),
+            xone_config::DirectV2TokenStorageLayout {
+                code_sha256: sha.into(),
+                balance_slot: slot,
+                allowance_slot: slot + 1,
+            },
+        );
+        cfg.validate("evm:8453").unwrap();
+        for (balance, allowance, code) in [
+            (slot + 2, slot + 1, sha),
+            (slot, slot + 2, sha),
+            (slot, slot + 1, "ab".repeat(32).as_str()),
+        ] {
+            let mut bad = cfg.clone();
+            let layout = bad.token_storage_layouts.get_mut(address).unwrap();
+            layout.balance_slot = balance;
+            layout.allowance_slot = allowance;
+            layout.code_sha256 = code.into();
+            bad.token_code_sha256.insert(address.into(), code.into());
+            assert!(bad.validate("evm:8453").is_err());
+        }
+    }
+    assert!(cfg.validate("evm:10").is_err());
+    let other = "0x0000000000000000000000000000000000000010";
+    let proxy = cfg.token_storage_layouts.remove(usdc).unwrap();
+    cfg.token_code_sha256
+        .insert(other.into(), proxy.code_sha256.clone());
+    cfg.token_storage_layouts.insert(other.into(), proxy);
+    assert!(cfg.validate("evm:8453").is_err());
+}
+
+#[test]
 fn direct_v2_checks_runtime_pins_aliases_and_allowance_subset() {
     let mut p = direct_v2();
     assert!(p.max_allowance_code_sha256.is_empty());

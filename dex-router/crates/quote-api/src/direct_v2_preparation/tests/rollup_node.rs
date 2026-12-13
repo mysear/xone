@@ -1,12 +1,44 @@
-//! Controlled OP Stack RPC. Only the factory and implementation runtimes
-//! come from chain evidence. All state, fees and call results are synthetic.
+//! Controlled OP Stack RPC. Factory and implementation runtimes and the
+//! exported Base token runtimes come from chain evidence. State is synthetic.
 use super::*;
 use xone_routing::exact_out::volatile_deployment;
 
 const ORACLE: &str = "0x420000000000000000000000000000000000000f";
 
+pub(super) fn tokens(chain: &str) -> [&'static str; 2] {
+    if chain == "evm:8453" && std::env::var_os("XONE_DIRECT_V2_FIXTURE_DIR").is_some() {
+        [WETH, USDC]
+    } else {
+        [A, B]
+    }
+}
+
+fn token_runtimes(tokens: [&str; 2]) -> [String; 2] {
+    if tokens == [A, B] {
+        return ["0x6001".into(), "0x6001".into()];
+    }
+    let path = std::env::var_os("XONE_BASE_PRESTATE").expect("set XONE_BASE_PRESTATE for export");
+    let input: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(input["chain_id"], "8453");
+    assert_eq!(
+        input["block"]["hash"],
+        "0x1dfa68bc932bef7579dc936e2f1f1a4a836016701d1aa47c430fc76ef2617484"
+    );
+    tokens.map(|address| {
+        let mut matches = input["deployments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["address"] == address);
+        let code = matches.next().unwrap()["code"].as_str().unwrap();
+        assert!(matches.next().is_none());
+        code.to_owned()
+    })
+}
+
 pub(super) struct Rollup {
     chain_id: u64,
+    tokens: [&'static str; 2],
     header: Value,
     factory: &'static str,
     code: std::collections::BTreeMap<&'static str, String>,
@@ -65,24 +97,26 @@ impl Rollup {
             self.oracle.push(data.to_owned());
             return json!(format!("0x{fee:064x}"));
         }
+        let [a, b] = self.tokens;
+        let token = self.tokens.contains(&to);
         let word = match (to, data) {
             (PAIR, "0xc45a0155") => address_word(self.factory),
-            (PAIR, "0x0dfe1681") => address_word(A),
-            (PAIR, "0xd21220a7") => address_word(B),
+            (PAIR, "0x0dfe1681") => address_word(a),
+            (PAIR, "0xd21220a7") => address_word(b),
             (PAIR, "0x0902f1ac") => {
                 let ts = u64::from_str_radix(&self.header["timestamp"].as_str().unwrap()[2..], 16)
                     .unwrap();
                 format!("{:064x}{:064x}{:064x}", 1000000, 2000000, ts - 2)
             }
             (PAIR, _) if data == selector("stable()") => "0".repeat(64),
-            (A | B, _) if data == format!("0x70a08231{}", address_word(PAIR)) => {
-                format!("{:064x}", if to == A { 1000000 } else { 2000000 })
+            _ if token && data == format!("0x70a08231{}", address_word(PAIR)) => {
+                format!("{:064x}", if to == a { 1000000 } else { 2000000 })
             }
-            (A | B, _) if data == format!("0x70a08231{}", address_word(caller())) => {
+            _ if token && data == format!("0x70a08231{}", address_word(caller())) => {
                 format!("{:064x}", 50000)
             }
-            (A | B, _)
-                if data
+            _ if token
+                && data
                     == format!(
                         "0xdd62ed3e{}{}",
                         address_word(caller()),
@@ -183,6 +217,14 @@ pub(super) async fn start(chain: &str) -> (Api, Arc<Mutex<Rollup>>, tokio::task:
         &implementation[2..]
     );
     let pair_hash = digest(&hex::decode(&pair).unwrap());
+    let [a, b] = tokens(chain);
+    let [code_a, code_b] = token_runtimes([a, b]);
+    let pins = [(a, &code_a), (b, &code_b)]
+        .map(|(address, runtime)| {
+            let bytes = hex::decode(runtime.strip_prefix("0x").unwrap()).unwrap();
+            (address.to_owned(), digest(&bytes))
+        })
+        .into();
     let code = [
         (
             factory,
@@ -199,8 +241,8 @@ pub(super) async fn start(chain: &str) -> (Api, Arc<Mutex<Rollup>>, tokio::task:
             ),
         ),
         (PAIR, format!("0x{pair}")),
-        (A, "0x6001".into()),
-        (B, "0x6001".into()),
+        (a, code_a),
+        (b, code_b),
         (EXECUTOR, "0x6002".into()),
         (caller(), "0x".into()),
         (ORACLE, "0x6006".into()),
@@ -213,7 +255,7 @@ pub(super) async fn start(chain: &str) -> (Api, Arc<Mutex<Rollup>>, tokio::task:
     block.timestamp_ms = 1_770_000_000_000;
     let pool:Pool=serde_json::from_value(json!({
         "chain_key":chain,"protocol":profile,"adapter_version":version,
-        "pool_id":PAIR,"token0":A,"token1":B,"token_behavior":"standard",
+        "pool_id":PAIR,"token0":a,"token1":b,"token_behavior":"standard",
         "fee_numerator":30,"fee_denominator":10000,"reserve0":"1000000","reserve1":"2000000",
         "stable":{"factory":factory,"factory_code_sha256":factory_hash,
             "implementation":implementation,"implementation_code_sha256":implementation_hash,
@@ -228,6 +270,7 @@ pub(super) async fn start(chain: &str) -> (Api, Arc<Mutex<Rollup>>, tokio::task:
         "stateRoot":format!("0x{:064x}",7),"baseFeePerGas":"0x1"});
     let node = Arc::new(Mutex::new(Rollup {
         chain_id,
+        tokens: [a, b],
         header,
         factory,
         code,
@@ -254,18 +297,18 @@ pub(super) async fn start(chain: &str) -> (Api, Arc<Mutex<Rollup>>, tokio::task:
         xone_config::DirectV2PreparationConfig {
             executor: EXECUTOR.into(),
             executor_code_sha256: digest(&[0x60, 2]),
-            token_code_sha256: [
-                (A.into(), digest(&[0x60, 1])),
-                (B.into(), digest(&[0x60, 1])),
-            ]
-            .into(),
+            token_storage_layouts: layouts(&pins),
+            token_code_sha256: pins,
             max_allowance_code_sha256: Default::default(),
-            token_storage_layouts: layouts(),
             pool_code_sha256: [(PAIR.into(), pair_hash)].into(),
             factory_code_sha256: factory_hash.into(),
             op_oracle_code_sha256: Some(digest(&[0x60, 6])),
         },
     );
+    // Includes independent Base runtime digest and mapping checks.
+    config.config.api.direct_v2_preparation[chain]
+        .validate(chain)
+        .unwrap();
     let api = Api::new(config).unwrap();
     api.replica.install_baseline(s).unwrap();
     let app = Router::new().route("/", post(rpc)).with_state(node.clone());

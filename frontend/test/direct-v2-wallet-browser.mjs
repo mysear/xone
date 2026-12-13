@@ -7,7 +7,7 @@ import {mkdir,readFile,writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {isDeepStrictEqual} from 'node:util';
-import {directV2Cases,directV2Codes} from './direct-v2-codes.js';
+import {baseTokens,directV2Cases,directV2Codes} from './direct-v2-codes.js';
 import {ledger,receiptFees} from './direct-v2-ledger.js';
 import {encodeTransactionTemplate, parseQuoteResponse, quoteRequest} from '../src/model.js';
 
@@ -264,8 +264,10 @@ async function exercise(browser,name){
     assert(!mock.methods.slice(calls).some(m=>['eth_accounts','eth_requestAccounts','eth_signTransaction'].includes(m)));
     mock.mode='dual receipt';
     const code={...directV2Codes(options.chains[0]),[fields.caller]:'0x'};
-    const make=(revert=false,payerCharges=charges)=>ledger(ethers.utils,{ready,fields,options},signed,code,charges,
-      {side:true,revert,payerCharges});
+    const base=chain==='8453';
+    const proofContracts=[fields.sellToken,fields.buyToken,...(base?[baseTokens.implementation]:[])];
+    const make=(revert=false,payerCharges=charges,logicCode)=>ledger(ethers.utils,{ready,fields,options},signed,code,charges,
+      {side:true,revert,payerCharges,flagged:base,logicCode});
     mock.mined=make();
     let peer=make();
     const url='https://direct-v2-witness.invalid/rpc';
@@ -315,8 +317,8 @@ async function exercise(browser,name){
       }else assert(!summary.includes('L1 属性交易'));
       for(const view of [mock.mined,peer]){
         assert.deepEqual([...view.proofReads].sort(),[view.parent.hash,view.block.hash].sort());
-        assert.equal(view.methods.filter(m=>m==='eth_getProof').length,12);
-        assert.deepEqual(view.tokenReads.slice().sort(),[fields.sellToken,fields.buyToken].flatMap(token=>
+        assert.equal(view.methods.filter(m=>m==='eth_getProof').length,base?16:12);
+        assert.deepEqual(view.tokenReads.slice().sort(),proofContracts.flatMap(token=>
           [[token,view.parent.hash],[token,view.block.hash]]).sort());
         assert(view.methods.includes('eth_getBlockReceipts'));
         assert(view.methods.includes('eth_getBlockByHash'));
@@ -377,6 +379,14 @@ async function exercise(browser,name){
     await page.click('#directV2ReceiptCheck');
     await receipt.filter({hasText:'双节点核账未通过'}).waitFor();
     assert(!(await receipt.textContent()).includes('REVERTED'));
+    if(base){
+      mock.mode='agreed replacement USDC implementation';
+      mock.mined=make(true,charges,'0x6001');
+      peer=make(true,charges,'0x6001');
+      await page.click('#directV2ReceiptCheck');
+      await receipt.filter({hasText:'双节点核账未通过'}).waitFor();
+      assert(!(await receipt.textContent()).includes('代币余额及授权已验证'));
+    }
     if(charges){
       mock.mode='agreed forged L1 price, fee and payer balance';
       mock.mined=make(true,repriced);

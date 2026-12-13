@@ -3,7 +3,7 @@ import {readFile} from 'node:fs/promises';
 import {createRequire} from 'node:module';
 import {join} from 'node:path';
 import test from 'node:test';
-import {directV2Cases,directV2Codes} from './direct-v2-codes.js';
+import {baseTokens,directV2Cases,directV2Codes} from './direct-v2-codes.js';
 import {parseQuoteResponse,encodeTransactionTemplate} from '../src/model.js';
 import {directV2ReviewPackage,reviewDirectV2WalletReceipt,reviewDirectV2Witness} from '../src/evm-wallet.js';
 import {ledger,receiptFees} from './direct-v2-ledger.js';
@@ -36,6 +36,8 @@ for(const name of directV2Cases){
       return t.skip('Set XONE_DIRECT_V2_TEST_CALLER to the local fixture wallet when exporting');
     const {ethers}=createRequire(import.meta.url)('../../integration/.runtime/stable-reference/node_modules/ethers');
     const chain=options.chains[0],code={...directV2Codes(chain),[p.caller]:'0x'};
+    const base=chain.chainKey==='evm:8453';
+    const proofContracts=[fields.sellToken,fields.buyToken,...(base?[baseTokens.implementation]:[])];
     const {signed,charges,repriced}=await transaction(ethers,p);
     const clock=t.mock.method(Date,'now',()=>now);
     const archive=parseQuoteResponse(encodeTransactionTemplate(
@@ -77,8 +79,8 @@ for(const name of directV2Cases){
     assert.deepEqual(covered.checkpoint,{number:position.blockNumber,hash:position.blockHash});
     for(const s of [left,right]){
       assert.deepEqual([...s.proofReads].sort(),[s.parent.hash,s.block.hash].sort());
-      assert.equal(s.methods.filter(m=>m==='eth_getProof').length,12);
-      assert.deepEqual(s.tokenReads.slice().sort(),[fields.sellToken,fields.buyToken].flatMap(token=>
+      assert.equal(s.methods.filter(m=>m==='eth_getProof').length,base?16:12);
+      assert.deepEqual(s.tokenReads.slice().sort(),proofContracts.flatMap(token=>
         [[token,s.parent.hash],[token,s.block.hash]]).sort());
       assert(s.methods.includes('eth_getBlockReceipts'));
       assert(s.methods.includes('eth_getBlockByHash'));
@@ -135,6 +137,36 @@ for(const name of directV2Cases){
       token.provider.request=async req=>req.method==='eth_getProof' && req.params[0]===fields.sellToken
         ?(req.params[2].blockHash===token.parent.hash?token.tokens.before.sell:token.tokens.after.sell):query(req);
       await assert.rejects(read(token));
+      if(base){
+        const {implementation,pointer,usdc}=baseTokens;
+        const flagged=make({revert,flagged:true});
+        const proxy=fields.sellToken===usdc?'sell':'buy';
+        for(const state of [flagged.tokens.before,flagged.tokens.after]){
+          const slots=state[proxy].storageProof;
+          assert.equal(slots.at(-1).key,pointer);
+          assert.equal(slots.at(-1).value,implementation);
+          assert.equal(BigInt(slots[1].value),1n<<255n);
+          assert.equal(state.logic.codeHash,ethers.utils.keccak256(code[implementation]));
+        }
+        assert.equal((await read(flagged)).status,revert?'REVERTED':'SUCCESS');
+        // Rebuild both state roots and block hashes. Even two agreeing proofs
+        // cannot substitute a different implementation or mask an allowance.
+        for(const change of [{pointerValue:BigInt(implementation)+1n},
+          {pointerValue:BigInt(implementation)|(1n<<255n)},{logicCode:'0x6001'},
+          ...(proxy==='sell'?[{allowanceBit:true}]:[])]){
+          const pair=[make({revert,...change}),make({revert,...change})];
+          await assert.rejects(read(pair[0]));
+          await assert.rejects(witness(...pair));
+        }
+        const misplaced=make({revert});
+        misplaced.tokens.after.logic=misplaced.tokens.before.logic;
+        await assert.rejects(read(misplaced));
+        const ignored=make({revert}),real=ignored.provider.request;
+        ignored.provider.request=async req=>req.method==='eth_getProof' && req.params[0]===implementation
+          ?(req.params[2].blockHash===ignored.parent.hash?ignored.tokens.before.logic:ignored.tokens.after.logic)
+          :real(req);
+        await assert.rejects(read(ignored));
+      }
     }
     const drift=make(),original=drift.provider.request;
     let parentReads=0;

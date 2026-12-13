@@ -130,7 +130,9 @@ DirectV2 成交和回滚均要求每个节点支持按规范区块哈希调用 `
 
 两种代币的账户证明需绑定已核对 SHA-256 的运行码。浏览器按核账包中 `directV2Router.tokenStorageLayouts` 的布局计算存储键，验证付款人的卖币余额、收款人的买币余额、执行器与池的两种代币余额、付款人给执行器的卖币授权，以及 Base 和 Optimism 的池外手续费接收方卖币余额。每项都在父块和收录块核对存储证明与合约查询结果。
 
-仅支持经配置确认、直接使用 Solidity 地址映射存放余额和嵌套地址映射存放授权的非代理代币。布局和运行码摘要随原始核账包保存，依赖配置方确认其对应关系。旧包缺少布局时仍可查询待收录状态，已收录交易无法通过核账。证明仅绑定所观察的区块头，浏览器未独立验证共识或主网最终性。
+普通代币需经配置确认，使用 Solidity 地址映射直接存放余额和嵌套地址映射存放授权。Base 的 WETH 和 USDC 另按区块 63,180,533 的[归档证据](../integration/tools/acceptance/base_token_layout.cjs)固定运行码和存储布局。WETH 使用槽 3、4，USDC 使用槽 9、10。代理代币仅支持该版本的 Base USDC。每个节点在父块和收录块都要证明代理的实现地址槽指向固定实现，并在同一状态根下核对实现账户的代码哈希。实现升级后，旧规则会拒绝核账。浏览器验证完整存储字后，仅对 USDC 余额移除最高位的黑名单标志，授权仍按 256 位核对。这项余额核验不能证明持有人可转账。
+
+布局和运行码摘要随原始核账包保存，依赖配置方确认其对应关系。旧包缺少布局时仍可查询待收录状态，已收录交易无法通过核账。证明仅绑定所观察的区块头，浏览器未独立验证共识或主网最终性。
 
 支持传统交易、类型 1、2、4，以及 BSC 类型 3 和 OP 系列的 `0x7e` 存款。每块最多 4096 笔交易和 16384 条日志，重编码交易每笔最多 128 KiB，整块合计最多 4 MiB。Worker 无法加载、字段不完整、超限、超时或链头复查不一致时，页面停止核账。双节点模式分别执行整块核对，按原有上限限制响应总量。
 
@@ -145,6 +147,7 @@ DirectV2 成交和回滚均要求每个节点支持按规范区块哈希调用 `
 ```sh
 export XONE_DIRECT_V2_FIXTURE_DIR="$(mktemp -d "$PWD/integration/artifacts/local/direct-v2-ui.XXXXXX")"
 export XONE_DIRECT_V2_TEST_CALLER=0x7e1798b1c51220c458bd32fe70dec467716d74fb
+export XONE_BASE_PRESTATE="$PWD/integration/test/source/deployment-catalog/evm-continuation-v2/anchor-iteration-ee66n2qk/base/prestate-evidence-v2.json"
 (cd dex-router && RUST_MIN_STACK=16777216 cargo test --locked -p xone-quote-api --lib direct_v2_preparation) &&
 node --test frontend/test/direct-v2-*.test.js &&
 node frontend/test/direct-v2-preparation-browser.mjs &&
@@ -153,6 +156,8 @@ XONE_BROWSER_OUTPUT="$(mktemp -d "$PWD/integration/artifacts/local/direct-v2-wal
 ```
 
 这里的地址仅供本地模拟钱包测试，请勿转入资产。测试需要仓库已有的合约归档、系统 `tar` 和本地 EVM 测试环境的 ethers。每次重新导出请使用新目录。签名测试不会连接用户钱包。
+
+Base 的四组钱包样本使用区块 63,180,533 归档的 WETH 和 USDC 运行码及模拟账本。另可从仓库根目录执行 `node integration/tools/acceptance/direct_v2_base_proxy.mjs`，在本地内存链中加载归档合约，核对余额、授权和代理实现证明，并验证代理升级后核账会被拒绝。脚本无需签名或外部 RPC。
 
 在仓库根目录执行 `node integration/tools/acceptance/direct_v2_op_attributes.mjs`，离线复验 Base 高度 65027083 和 Optimism 高度 160298309 的双节点归档。脚本用本地 `stable-reference` 的 ethers 重建区块内 Type 2 交易，核对签名、属性交易、回执和费用，仅输出摘要与计数。这里验证原链计费输入和算法，DirectV2 兑换的资金收付另由上述受控钱包用例验收。
 

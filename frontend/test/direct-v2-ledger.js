@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {fjordDataFee} from '../src/direct-v2-op-fees.js';
 import {opDeposit} from './direct-v2-deposit.js';
+import {baseTokens} from './direct-v2-codes.js';
 import {accountState,neighborTransaction,sealBlock} from './direct-v2-block.js';
 
 const quantity=n=>'0x'+BigInt(n).toString(16);
@@ -20,7 +21,8 @@ export function receiptFees(raw,gasPrice=400000){
 
 export function ledger(utils,{ready:p,fields,options},signed,code,charges,
   {revert=false,side=false,pending,lag=false,operatorOracle,depositRates=charges,payerCharges=charges,
-    parentOfParent=p.snapshotRef.block.hash,buyOffset=0n}={}){
+    parentOfParent=p.snapshotRef.block.hash,buyOffset=0n,flagged=false,
+    pointerValue=BigInt(baseTokens.implementation),logicCode,allowanceBit=false}={}){
   const {id}=utils;
   const {caller,recipient,poolId,opFees:op,transaction:t,fundingObservation:f}=p;
   const {sellToken:sell,buyToken:buy}=fields;
@@ -44,17 +46,29 @@ export function ledger(utils,{ready:p,fields,options},signed,code,charges,
     poolIn:poolIn+spent-fee,poolOut:poolOut-received,fee,heldIn:0n,heldOut:0n};
   const before={sell:BigInt(f.token_balance),buy:buyOffset,allowance:BigInt(f.allowance),
     balance:funds,poolIn,poolOut,fee:0n,heldIn:0n,heldOut:0n};
-  // Independent of the layout supplied by discovery. These synthetic contracts
-  // use balance/allowance mappings at (0,1) and (3,4), respectively.
+  // Independent of discovery. For Base, use the archive's mapping bases and
+  // the extra USDC implementation slot. Only the account contents are staged.
+  const base=options.chains[0].chainKey==='evm:8453';
   const slot=(owner,index)=>utils.keccak256(utils.defaultAbiCoder.encode(['address','uint256'],[owner,index]));
-  const [input,output]=orient(0,3);
+  const [input,output]=base?orient(3,9):orient(0,3);
   const sellKeys=[slot(caller,input),slot(t.to,input),slot(poolId,input),slot(t.to,slot(caller,input+1))];
   if(op)sellKeys.push(slot(feeRecipient,input));
   const buyKeys=[slot(recipient,output),slot(t.to,output),slot(poolId,output)];
-  const zip=(keys,values)=>keys.map((k,i)=>[k,values[i]]);
+  if(base)(forward?buyKeys:sellKeys).push(baseTokens.pointer);
+  function account(token,keys,values){
+    if(base && token===baseTokens.usdc){
+      // An untouched executor with zero visible balance can carry bit 255.
+      if(flagged)values[1]|=1n<<255n;
+      if(allowanceBit && token===sell)values[3]|=1n<<255n;
+      values.push(pointerValue);
+    }
+    assert.equal(keys.length,values.length);
+    return [token,keys.map((k,i)=>[k,values[i]]),code[token]];
+  }
   const accounts=(state,nonce)=>accountState(utils,caller,nonce,state.balance,[
-    [sell,zip(sellKeys,[state.sell,state.heldIn,state.poolIn,state.allowance,state.fee])],
-    [buy,zip(buyKeys,[state.buy,state.heldOut,state.poolOut])]
+    account(sell,sellKeys,[state.sell,state.heldIn,state.poolIn,state.allowance,...(op?[state.fee]:[])]),
+    account(buy,buyKeys,[state.buy,state.heldOut,state.poolOut]),
+    ...(base?[[baseTokens.implementation,[],logicCode??code[baseTokens.implementation]]]:[])
   ]);
   const initial=accounts(before,t.nonce),final=accounts(after,nextNonce);
   const parent={...anchor,number:quantity(BigInt(anchor.number)+1n),timestamp:quantity(BigInt(anchor.timestamp)+1n),
@@ -138,14 +152,14 @@ export function ledger(utils,{ready:p,fields,options},signed,code,charges,
       return !pending||pending==='SEEN_PENDING'?tx:null;
     if(method==='eth_getProof'){
       assert(!pending);
-      assert([caller,sell,buy].includes(arg));
-      const keys=arg===caller?[]:arg===sell?sellKeys:buyKeys;
+      assert([caller,sell,buy].includes(arg) || (base && arg===baseTokens.implementation));
+      const keys=arg===sell?sellKeys:arg===buy?buyKeys:[];
       assert.deepEqual(params,[arg,keys,{blockHash:at.blockHash,requireCanonical:true}]);
       if(![parent.hash,block.hash].includes(at.blockHash))
         throw Object.assign(new Error('unknown block'),{code:-32000});
       if(arg!==caller){
         tokenReads.push([arg,at.blockHash]);
-        return (at.blockHash===parent.hash?initial:final)[arg===sell?'sell':'buy'];
+        return (at.blockHash===parent.hash?initial:final)[arg===sell?'sell':arg===buy?'buy':'logic'];
       }
       proofReads.push(at.blockHash);
       return at.blockHash===parent.hash?proofs.before:proofs.after;

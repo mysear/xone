@@ -24,6 +24,8 @@ use xone_execution_plan::pancake_v3::GENESIS;
 const PAIR: &str = "0x16b9a82891338f9ba80e2d6970fdda79d1eb0dae";
 const A: &str = "0x55d398326f99059ff775485246999027b3197955";
 const B: &str = "0xbb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c";
+const WETH: &str = "0x4200000000000000000000000000000000000006";
+const USDC: &str = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913";
 // Only fixture exports may opt into an ephemeral test wallet's public address.
 fn caller() -> &'static str {
     static ADDRESS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -38,6 +40,8 @@ fn caller() -> &'static str {
         assert!(![
             A,
             B,
+            WETH,
+            USDC,
             PAIR,
             EXECUTOR,
             RECIPIENT,
@@ -52,20 +56,27 @@ const RECIPIENT: &str = "0x0000000000000000000000000000000000000034";
 const EXECUTOR: &str = "0x0000000000000000000000000000000000000035";
 const TENANT: &str = "controlled-direct-v2-quote-only";
 
-// Synthetic direct mappings for the controlled wallet replay only.
-fn layouts() -> std::collections::BTreeMap<String, xone_config::DirectV2TokenStorageLayout> {
-    [(A, 0, 1), (B, 3, 4)]
-        .map(|(token, balance_slot, allowance_slot)| {
+fn layouts(
+    pins: &std::collections::BTreeMap<String, String>,
+) -> std::collections::BTreeMap<String, xone_config::DirectV2TokenStorageLayout> {
+    pins.iter()
+        .map(|(token, pin)| {
+            let (balance_slot, allowance_slot) = match token.as_str() {
+                A => (0, 1),
+                B | WETH => (3, 4),
+                USDC => (9, 10),
+                _ => panic!("unknown fixture token"),
+            };
             (
-                token.into(),
+                token.clone(),
                 xone_config::DirectV2TokenStorageLayout {
-                    code_sha256: digest(&[0x60, 1]),
+                    code_sha256: pin.clone(),
                     balance_slot,
                     allowance_slot,
                 },
             )
         })
-        .into()
+        .collect()
 }
 
 fn snapshot() -> Snapshot {
@@ -245,18 +256,19 @@ fn api(s: Snapshot, url: String, configured: bool) -> Api {
     config.config.chains[0].genesis_hash = GENESIS.into();
     config.config.chains[0].rpc_urls = vec![url];
     if configured {
+        let pins = [
+            (A.into(), digest(&[0x60, 1])),
+            (B.into(), digest(&[0x60, 1])),
+        ]
+        .into();
         config.config.api.direct_v2_preparation.insert(
             "evm:56".into(),
             xone_config::DirectV2PreparationConfig {
                 executor: EXECUTOR.into(),
                 executor_code_sha256: digest(&[0x60, 2]),
-                token_code_sha256: [
-                    (A.into(), digest(&[0x60, 1])),
-                    (B.into(), digest(&[0x60, 1])),
-                ]
-                .into(),
+                token_storage_layouts: layouts(&pins),
+                token_code_sha256: pins,
                 max_allowance_code_sha256: [(A.into(), digest(&[0x60, 1]))].into(),
-                token_storage_layouts: layouts(),
                 pool_code_sha256: [(PAIR.into(), PANCAKE_PAIR_CODE_SHA256.into())].into(),
                 factory_code_sha256: PANCAKE_FACTORY_CODE_SHA256.into(),
                 op_oracle_code_sha256: None,
@@ -361,6 +373,18 @@ async fn options(api: &Api, token: &str, visible: bool) -> Value {
             );
         }
         let deployment = xone_routing::exact_out::volatile_deployment(chain);
+        let expected_layouts = if pair.token0 == WETH {
+            assert_eq!(pair.token1, USDC);
+            json!({
+                (WETH):{"codeSha256":pins[WETH],"balanceSlot":3,"allowanceSlot":4},
+                (USDC):{"codeSha256":pins[USDC],"balanceSlot":9,"allowanceSlot":10}
+            })
+        } else {
+            json!({
+                (A):{"codeSha256":digest(&[0x60,1]),"balanceSlot":0,"allowanceSlot":1},
+                (B):{"codeSha256":digest(&[0x60,1]),"balanceSlot":3,"allowanceSlot":4}
+            })
+        };
         assert_eq!(
             execution["directV2Router"],
             json!({
@@ -374,10 +398,7 @@ async fn options(api: &Api, token: &str, visible: bool) -> Value {
                 "factoryCodeSha256":cfg.factory_code_sha256,
                 "opOracleCodeSha256":cfg.op_oracle_code_sha256,
                 "tokenCodeSha256":pins,
-                "tokenStorageLayouts":{
-                    (A):{"codeSha256":digest(&[0x60,1]),"balanceSlot":0,"allowanceSlot":1},
-                    (B):{"codeSha256":digest(&[0x60,1]),"balanceSlot":3,"allowanceSlot":4}
-                },
+                "tokenStorageLayouts":expected_layouts,
                 "allowanceModes":modes
             })
         );
@@ -421,7 +442,7 @@ fn export_frontend(options: &Value, quote: &Value, fees: &Value, ready: &Value, 
         .unwrap()
         .parse::<u64>()
         .unwrap();
-    let direction = if binding["sellToken"] == A {
+    let direction = if binding["sellToken"] == chain["pools"][0]["token0"] {
         "forward"
     } else {
         "reverse"
