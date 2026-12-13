@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
-import {pancakeReceiptText,pancakeReceiptRequest,pancakeVerifiedTerms} from '../src/model.js';
+import {pancakeReceiptText,pancakeReceiptRequest,pancakeVerifiedTerms,pancakeTrackedPageMatches} from '../src/model.js';
 
 const hash='0x'+'12'.repeat(32);
 const success={
@@ -16,6 +16,49 @@ const success={
   receipt:{blockHash:'0x'+'34'.repeat(32),blockNumber:'100',gasUsed:'165117',effectiveGasPrice:'1000000007',
     networkFee:String(165117n*1000000007n),spent:'10000',received:'9969'}
 };
+const tracking={transactionHash:hash,status:'SUCCESS',revision:2,reorganizations:0,checkBalances:false,
+  checkWitness:false,checkFinality:false,blockNumber:success.receipt.blockNumber,blockHash:success.receipt.blockHash,coverage:null};
+
+test('Pancake journal pages enforce strict cursor, identity, status and option combinations',()=>{
+  const unseen={...tracking,transactionHash:'0x'+'99'.repeat(32),status:'NOT_OBSERVED',blockNumber:null,blockHash:null};
+  const page={items:[tracking,unseen],nextAfter:unseen.transactionHash};
+  assert(pancakeTrackedPageMatches(page,{limit:2}));
+  assert(pancakeTrackedPageMatches({items:[unseen],nextAfter:null},{after:hash}));
+  assert(pancakeTrackedPageMatches({items:[],nextAfter:null}));
+  assert(!pancakeTrackedPageMatches(page,{limit:2,after:hash}));
+  assert(!pancakeTrackedPageMatches(page,{limit:3}));
+  for(const patch of [{nextAfter:hash},{items:[unseen,tracking]},{items:[tracking,tracking]},
+    {items:[tracking,null]},{transaction:'raw'},{items:[]},{items:[tracking,{...unseen,coverage:'COVERED'}]}])
+    assert(!pancakeTrackedPageMatches({...page,...patch},{limit:2}));
+  for(const patch of [{status:'REGISTERED'},{checkWitness:1},{checkFinality:true,coverage:'NOT_COVERED'},
+    {blockHash:null},{blockNumber:'0'},{blockNumber:'01'},{status:'PENDING'},{coverage:'COVERED'},
+    {revision:0},{reorganizations:-1},{reorganizations:2},{revision:2**53},{extra:null}])
+    assert(!pancakeTrackedPageMatches({items:[{...tracking,...patch}],nextAfter:null}));
+});
+
+test('Pancake persisted observations match requested options, receipt and prior journal history',async()=>{
+  assert.deepEqual(pancakeReceiptRequest(hash,false,false,false,true),{transactionHash:hash,persist:true});
+  assert.throws(()=>pancakeReceiptRequest(hash,false,false,false,1));
+  const read=(row,previous=tracking)=>pancakeReceiptText({...success,tracking:row},hash,null,false,false,false,true,previous);
+  assert.match(await read(tracking),/已保存跟踪记录/);
+  await assert.rejects(pancakeReceiptText({...success,tracking},hash));
+  await assert.rejects(pancakeReceiptText(success,hash,null,false,false,false,true));
+  for(const patch of [{checkWitness:true},{transactionHash:'0x'+'ab'.repeat(32)},{status:'REVERTED'},
+    {revision:1},{blockNumber:'101'},{blockHash:'0x'+'cd'.repeat(32)},{reorganizations:1}])
+    await assert.rejects(read({...tracking,...patch}));
+  const old={...tracking,revision:1,blockHash:'0x'+'cd'.repeat(32)};
+  await assert.rejects(read(tracking,old));
+  assert.match(await read({...tracking,reorganizations:1},old),/重组 1 次/);
+  await assert.rejects(read(tracking,{...tracking,revision:1,checkBalances:true}));
+  const witnessed={...tracking,checkWitness:true,checkFinality:true,coverage:'COVERED'};
+  const finality={blockNumber:tracking.blockNumber,blockHash:tracking.blockHash,status:'COVERED'};
+  const response={...success,witness:{sources:2,matched:true},tracking:witnessed,finality};
+  assert.match(await pancakeReceiptText(response,hash,null,false,true,true,true),/已保存跟踪记录/);
+  await assert.rejects(pancakeReceiptText({...response,tracking:{...witnessed,coverage:'NOT_COVERED'}},hash,null,false,true,true,true));
+  await assert.rejects(pancakeReceiptText({...response,tracking:{...witnessed,reorganizations:1}},hash,null,false,true,true,true,
+    {...old,checkWitness:true,checkFinality:true,coverage:'COVERED'}));
+});
+
 test('Pancake hash, observed and pending states do not imply settlement',async()=>{
   assert.deepEqual(pancakeReceiptRequest(hash),{transactionHash:hash});
   assert.deepEqual(pancakeReceiptRequest(hash,false),{transactionHash:hash});

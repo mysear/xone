@@ -5,8 +5,10 @@ use super::{
     rpc, Amount, Api, Result, Value, ZERO_ADDRESS,
 };
 use crate::{
-    failure, local_simulation::Failure, read_execution_request, simulation_failure, Bucket,
-    HttpError,
+    execution_receipts::{pancake::Checks, Journal},
+    failure,
+    local_simulation::Failure,
+    read_execution_request, simulation_failure, Bucket, HttpError,
 };
 use axum::{
     extract::{Request, State},
@@ -40,6 +42,46 @@ struct Query {
     check_witness: bool,
     #[serde(default)]
     check_finality: bool,
+    #[serde(default)]
+    persist: bool,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Page {
+    #[serde(default, deserialize_with = "super::base_split::binding_digest")]
+    after: Option<String>,
+    #[serde(default, deserialize_with = "page_limit")]
+    limit: Option<usize>,
+}
+
+fn page_limit<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<usize>, D::Error> {
+    usize::deserialize(d).map(Some)
+}
+
+fn journal(api: &Api) -> Result<std::sync::MutexGuard<'_, Journal>> {
+    api.receipts
+        .as_ref()
+        .ok_or_else(|| err("RECEIPT_JOURNAL_UNAVAILABLE"))?
+        .lock()
+        .map_err(|_| err("RECEIPT_LOCK"))
+}
+
+pub(crate) async fn tracked(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    request: Request,
+) -> std::result::Result<Json<Value>, HttpError> {
+    let deadline =
+        Instant::now() + Duration::from_millis(api.config.config.simulation.timeout_ms.min(60000));
+    api.admit_admin(&headers, Bucket::Simulation)?;
+    let page: Page = read_execution_request(&api, request, deadline, INVALID).await?;
+    journal(&api)
+        .and_then(|j| j.pancake_page(page.after, page.limit.unwrap_or(4)))
+        .map(Json)
+        .map_err(failure)
 }
 
 pub(crate) async fn receipt(
@@ -65,11 +107,37 @@ pub(crate) async fn receipt(
         .clone()
         .try_acquire_owned()
         .map_err(|_| failure(err("RATE_LIMITED")))?;
-    tokio::time::timeout_at(deadline.into(), witness::query(&api, &query))
+    let checks = Checks {
+        balances: query.check_balances,
+        witness: query.check_witness,
+        finality: query.check_finality,
+    };
+    // Never hold the journal lock over a network call.
+    let revision = if query.persist {
+        Some(
+            journal(&api)
+                .and_then(|j| j.pancake_revision(&query.transaction_hash, checks))
+                .map_err(failure)?,
+        )
+    } else {
+        None
+    };
+    let mut observed = tokio::time::timeout_at(deadline.into(), witness::query(&api, &query))
         .await
         .map_err(|_| simulation_failure(Failure::new("SIMULATION_TIMEOUT", "pancake_receipt")))?
-        .map(Json)
-        .map_err(failure)
+        .map_err(failure)?;
+    if let Some(revision) = revision {
+        let record = crate::execution_receipts::pancake::Record::new(
+            &observed.public,
+            &observed.evidence,
+            checks,
+        )
+        .map_err(failure)?;
+        observed.public["tracking"] = journal(&api)
+            .and_then(|mut j| j.store_pancake(record, revision))
+            .map_err(failure)?;
+    }
+    Ok(Json(observed.public))
 }
 
 async fn identity(api: &Api) -> Result<()> {
@@ -210,7 +278,7 @@ async fn observe(api: &Api, query: &Query) -> Result<Observation> {
             if observed != block().await? {
                 return Err(bad());
             }
-            if query.check_witness {
+            if query.check_witness || query.persist {
                 evidence = witness::evidence(&observed, &receipt);
             }
         }
@@ -240,6 +308,7 @@ async fn reconcile(
     let hashes = block["transactions"].as_array().ok_or_else(bad)?;
     if !receipt_hex(&r["blockHash"]).is_ok_and(digest)
         || receipt_bytes::<32>(&r["blockHash"])? == [0; 32]
+        || r["blockHash"] == GENESIS
         || block["hash"] != r["blockHash"]
         || block["number"] != r["blockNumber"]
         || hashes.get(index) != Some(&tx["hash"])

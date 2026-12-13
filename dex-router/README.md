@@ -500,7 +500,7 @@ Ethereum 主网 Osaka、BPO1 和 BPO2 使用声明 `osaka` 的状态文件，并
 
 ## 查询 BSC Pancake V3 单池回执
 
-管理员向 `POST /v1/transactions/pancake-v3/receipt` 发送 JSON 对象，必填 `transactionHash`，可选布尔字段 `checkBalances`、`checkWitness` 和 `checkFinality` 默认关闭。哈希为 `0x` 加 64 位小写十六进制。查询使用当前配置的 BSC 节点，无需保存的报价、签名原文或登记日志。需要配置 `api.pancake_v3_preparation`，且当前副本仍支持对应池和代币。仅处理官方单池 Router 的 type 2 ExactIn 与 ExactOut 调用。
+管理员向 `POST /v1/transactions/pancake-v3/receipt` 发送 JSON 对象，必填 `transactionHash`，可选布尔字段 `checkBalances`、`checkWitness`、`checkFinality` 和 `persist` 默认关闭。哈希为 `0x` 加 64 位小写十六进制。查询使用当前配置的 BSC 节点，无需保存的报价、签名原文或登记日志。需要配置 `api.pancake_v3_preparation`，且当前副本仍支持对应池和代币。仅处理官方单池 Router 的 type 2 ExactIn 与 ExactOut 调用。
 
 | 状态 | 节点观察结果 |
 |---|---|
@@ -528,7 +528,17 @@ Ethereum 主网 Osaka、BPO1 和 BPO2 使用声明 `osaka` 的状态文件，并
 
 结果仅属 `NODE_OBSERVATION`。双节点一致无法证明运营方实际独立，也不能替代共识证明或执行验证。节点不一致、分叉或缺少所需能力时，查询失败，请检查节点后重试。
 
-从仓库根目录运行[本地签名与打包专项](crates/execution-preparation/README.md#signed-pancake-v3-execution-in-a-local-vm)后，可在同一终端运行 `node frontend/test/pancake-receipt-browser.mjs`。浏览器测试需要 Playwright 和 Chrome，使用 `XONE_PANCAKE_PREP_DIR` 中的 `pancake-receipts.json`、`pancake-balances.json` 和 `pancake-witness.json`。成交、回滚与余额来自隔离虚拟机，交易追踪接口、处理中、未观察到及双节点链头由本地服务模拟。
+### 保存和找回 BSC 回执
+
+配置 `api.transaction_receipt_journal` 后，可在回执请求中加入 `"persist":true`。写入前先升级所有使用该日志的读取器，旧版无法识别版本 18 的新记录。日志由单个 Router 实例独占，与其他链共用 4096 条记录和 16 MiB 文件上限。保存 BSC 观察无需开启交易提交，记录不含签名交易原文。
+
+保存成功时，响应中的 `tracking` 包含交易哈希、状态、三项核对开关、版本号 `revision` 和重组次数 `reorganizations`。未打包时 `blockNumber` 和 `blockHash` 为空。只有执行了覆盖检查的已打包交易才有 `coverage`。版本号从 1 起算，重复观察相同结果不追加日志。
+
+重启后，管理员可向 `POST /v1/transactions/pancake-v3/tracked` 发送 `{"limit":4}`。该接口只读本地记录，不访问节点。`items` 按交易哈希升序排列，每项与 `tracking` 格式相同。每页默认 4 条，允许 1 到 16 条。若 `nextAfter` 非空，将它作为下一页请求的 `after`。游标必须是当前日志中已有的交易哈希，结果不含该笔交易。翻页期间新增的记录可能排在游标之前，完整核对时请重新从首页开始。
+
+使用找回的交易哈希和三个核对开关重新查询回执。继续保存时可以增加核对项，关闭既有核对项、并发写入冲突、同块结果矛盾或已覆盖的交易发生回退时，服务返回 `RECEIPT_JOURNAL_CONFLICT`。请先重读日志再核对。历史交易超出覆盖窗口时，可省略 `persist` 和 `checkFinality` 单独复查，这不会改变已保存的记录。
+
+从仓库根目录运行[本地签名与打包专项](crates/execution-preparation/README.md#signed-pancake-v3-execution-in-a-local-vm)后，可在同一终端运行 `node frontend/test/pancake-receipt-browser.mjs`。浏览器测试需要 Playwright 和 Chrome，使用 `XONE_PANCAKE_PREP_DIR` 中的 `pancake-receipts.json`、`pancake-balances.json`、`pancake-witness.json` 和 `pancake-tracked.json`。成交、回滚与余额来自隔离虚拟机，交易追踪接口、处理中、未观察到及双节点链头由本地服务模拟。
 
 ## 范围与证据
 

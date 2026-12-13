@@ -232,7 +232,7 @@ async fn pancake_preparations(with_vm: bool) {
     config.config.routing.max_state_age_ms = 315360000000;
     if with_vm {
         // This fixture runs all receipt controls in one rate window.
-        config.config.api.requests_per_minute = 400;
+        config.config.api.requests_per_minute = 480;
     }
     config.config.chains[0].key = pancake_v3::CHAIN.into();
     config.config.chains[0].genesis_hash = pancake_v3::GENESIS.into();

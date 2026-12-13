@@ -12,6 +12,7 @@ use xone_execution_plan::Context;
 mod base;
 mod lfj;
 mod lfj_external;
+pub(crate) mod pancake;
 mod signed_build;
 pub(crate) use base::BaseRecord;
 pub use lfj::LfjReplayJournal;
@@ -107,6 +108,7 @@ enum StoredReceipt {
     LfjBranch(lfj::Branch),
     LfjExternal(lfj_external::Record),
     SignedBuild(SignedBuild),
+    Pancake(pancake::Record),
 }
 pub struct Journal {
     file: File,
@@ -117,6 +119,7 @@ pub struct Journal {
     lfj_chain: lfj::Chain,
     lfj_external: BTreeMap<(String, String), lfj_external::History>,
     signed_builds: BTreeMap<(String, String), SignedBuild>,
+    pancake: pancake::History,
     // Registration and the matching receipt occupy one logical slot.
     unobserved_builds: usize,
     sequence: u64,
@@ -133,6 +136,7 @@ impl Journal {
             + self.lfj_chain.len()
             + self.lfj_external.len()
             + self.unobserved_builds
+            + self.pancake.len()
     }
     pub fn open(path: &Path, max_pending: usize) -> Result<Self> {
         if !(1..=256).contains(&max_pending) {
@@ -200,6 +204,7 @@ impl Journal {
             lfj_chain: lfj::Chain::default(),
             lfj_external: BTreeMap::new(),
             signed_builds: BTreeMap::new(),
+            pancake: pancake::History::default(),
             unobserved_builds: 0,
             sequence: 0,
             last_hash: "0".repeat(64),
@@ -240,6 +245,7 @@ impl Journal {
                 StoredReceipt::LfjBranch(r) => journal.restore_lfj_branch(r)?,
                 StoredReceipt::LfjExternal(r) => journal.restore_lfj_external(r)?,
                 StoredReceipt::SignedBuild(r) => journal.restore_signed_build(r)?,
+                StoredReceipt::Pancake(r) => journal.pancake.restore(r)?,
             }
             if journal.record_count() > MAX_RECORDS {
                 return Err(err("RECEIPT_JOURNAL_LIMIT"));

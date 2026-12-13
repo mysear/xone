@@ -6,6 +6,8 @@ use xone_execution_plan::pancake_v3::{GENESIS, ROUTER};
 
 #[path = "pancake_balances.rs"]
 mod balances;
+#[path = "pancake_tracked.rs"]
+mod tracked;
 #[path = "pancake_witness.rs"]
 mod witness;
 
@@ -342,7 +344,10 @@ pub(super) async fn check(
     assert_eq!(export.len(), 16);
     assert_eq!(checked.len(), 8);
     assert_eq!(witnessed.len(), 8);
+    let tracked = tracked::check(&dual, rpc, second, report, cases, &witnessed).await;
     if let Some(dir) = std::env::var_os("XONE_PANCAKE_PREP_DIR") {
+        let path = std::path::Path::new(&dir).join("pancake-tracked.json");
+        serde_json::to_writer(std::fs::File::create_new(path).unwrap(), &tracked).unwrap();
         for (name, rows) in [
             ("pancake-receipts.json", &export),
             ("pancake-balances.json", &checked),

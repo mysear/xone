@@ -33,8 +33,8 @@ button:disabled{opacity:.45;cursor:not-allowed}.toolbar{flex-wrap:wrap}.executio
 #receiptHistory .history-filters { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 0 14px; }
 #receiptHistory .history-filters label:first-child { flex: 1 1 190px; min-width: 0; }
 #receiptHistory .auto-refresh { min-height: 36px; }
-:is(#historyItems, #evmHistoryItems) { list-style: none; padding: 0; margin: 0; }
-:is(#historyItems, #evmHistoryItems) li { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; padding: 12px 0; border-top: 1px solid #26385e; }
-:is(#historyItems, #evmHistoryItems) li > span { flex: 1 1 210px; min-width: 0; overflow-wrap: anywhere; font-size: 13px; color: #b9c6e2; }
-:is(#historyItems, #evmHistoryItems) :is(.history-open, .evm-history-open) { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
-:is(#historyItems, #evmHistoryItems) :is(.history-open, .evm-history-open)[aria-pressed="true"] { box-shadow: inset 0 0 0 1px #7dd3fc; }
+:is(#historyItems, #evmHistoryItems, #pancakeItems) { list-style: none; padding: 0; margin: 0; }
+:is(#historyItems, #evmHistoryItems, #pancakeItems) li { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; padding: 12px 0; border-top: 1px solid #26385e; }
+:is(#historyItems, #evmHistoryItems, #pancakeItems) li > span { flex: 1 1 210px; min-width: 0; overflow-wrap: anywhere; font-size: 13px; color: #b9c6e2; }
+:is(#historyItems, #evmHistoryItems, #pancakeItems) :is(.history-open, .evm-history-open) { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+:is(#historyItems, #evmHistoryItems, #pancakeItems) :is(.history-open, .evm-history-open)[aria-pressed="true"] { box-shadow: inset 0 0 0 1px #7dd3fc; }

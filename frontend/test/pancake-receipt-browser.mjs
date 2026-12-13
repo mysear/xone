@@ -13,6 +13,9 @@ await mkdir(output,{recursive:true});
 const rows=JSON.parse(await readFile(path.join(process.env.XONE_PANCAKE_PREP_DIR,'pancake-receipts.json'),'utf8'));
 const balances=JSON.parse(await readFile(path.join(process.env.XONE_PANCAKE_PREP_DIR,'pancake-balances.json'),'utf8'));
 const witnessed=JSON.parse(await readFile(path.join(process.env.XONE_PANCAKE_PREP_DIR,'pancake-witness.json'),'utf8'));
+const tracked=JSON.parse(await readFile(path.join(process.env.XONE_PANCAKE_PREP_DIR,'pancake-tracked.json'),'utf8'));
+assert.deepEqual(tracked.pages.map(p=>p.items.length),[4,1]);
+assert.deepEqual(tracked.pages.flatMap(p=>p.items),tracked.receipts.map(r=>r.tracking));
 assert.equal(rows.length,16);
 assert.equal(balances.length,8);
 assert.deepEqual(balances.map(({balances,...row})=>row),rows.filter(row=>row.receipt));
@@ -21,12 +24,13 @@ for(const status of ['NOT_OBSERVED','PENDING','SUCCESS','REVERTED'])
   assert.equal(new Set(rows.filter(r=>r.status===status).map(r=>r.transactionHash)).size,4);
 const origin='http://127.0.0.1:18472',token='local-admin',endpoint='/v1/transactions/pancake-v3/receipt';
 const browser=await chromium.launch({headless:true,channel:process.env.XONE_CHROME_CHANNEL||'chrome'});
-const calls=[],unexpected=[],errors=[];
+const historyEndpoint='/v1/transactions/pancake-v3/tracked';
+const calls=[],historyCalls=[],unexpected=[],errors=[];
 try{
   const page=await browser.newPage({viewport:{width:390,height:844},locale:'zh-CN'});
   page.setDefaultTimeout(6000);
   page.on('pageerror',error=>errors.push(error.message));
-  let reply;
+  let reply,historyReply;
   await page.route('**/*',async route=>{
     const req=route.request(),url=new URL(req.url()),name=url.pathname;
     if(url.origin===origin){
@@ -35,6 +39,13 @@ try{
         return route.fulfill({path:path.join(frontend,name==='/'?'index.html':name)});
       if(name==='/v1/quote-options'||name==='/alt/v1/quote-options')
         return route.fulfill({json:{chains:[{chainKey:'evm:56',ready:false,pools:[],tokens:[]}],limits:{maxHops:4}}});
+      if(req.method()==='POST' && name===historyEndpoint && historyReply){
+        const {json,wait}=historyReply;
+        historyReply=null;
+        historyCalls.push({body:req.postDataJSON(),admin:req.headers().authorization==='Bearer '+token});
+        if(wait) await wait;
+        return route.fulfill({json});
+      }
       if(req.method()==='POST'&&name===endpoint&&reply){
         const {json,wait}=reply;
         reply=null;
@@ -131,6 +142,60 @@ try{
   await result.filter({hasText:'核对失败'}).waitFor();
   const {finality:checkpoint,...dual}=verified;
   const {witness:matched,...single}=dual;
+  const save=page.locator('#pancakePersist'),load=page.locator('#pancakeLoad'),next=page.locator('#pancakeNext');
+  const items=page.locator('#pancakeItems li');
+  assert(!await save.isChecked() && await next.isDisabled());
+  for(const [index,snapshot] of tracked.pages.entries()){
+    historyReply={json:snapshot};
+    await (index?next:load).click();
+    await items.first().waitFor();
+    assert.deepEqual(historyCalls.at(-1),{body:index?{limit:4,after:tracked.pages[0].nextAfter}:{limit:4},admin:true});
+    assert.equal(await next.isEnabled(),Boolean(snapshot.nextAfter));
+    assert.equal(await items.count(),snapshot.items.length);
+    for(const [i,t] of snapshot.items.entries()){
+      const li=items.nth(i);
+      assert((await li.innerText()).includes(t.transactionHash));
+      assert(await li.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+      const before=calls.length;
+      await li.locator('button').click();
+      assert.equal(calls.length,before);
+      assert.equal(await input.inputValue(),t.transactionHash);
+      assert(!await save.isChecked());
+      assert.equal(await option.isChecked(),t.checkBalances);
+      assert.equal(await witness.isChecked(),t.checkWitness);
+      assert.equal(await finality.isChecked(),t.checkFinality);
+      if(t.checkWitness){
+        await save.check();
+        await witness.uncheck();
+        await button.click();
+        await result.filter({hasText:'保留已有检查项'}).waitFor();
+        assert.equal(calls.length,before);
+        await li.locator('button').click();
+      }
+      await save.check();
+      reply={json:tracked.receipts.find(r=>r.transactionHash===t.transactionHash)};
+      await button.click();
+      await result.filter({hasText:'已保存跟踪记录 · 版本 '+t.revision}).waitFor();
+      const body={transactionHash:t.transactionHash,persist:true};
+      for(const k of ['checkBalances','checkWitness','checkFinality']) if(t[k]) body[k]=true;
+      assert.deepEqual(calls.at(-1),{body,admin:true});
+    }
+  }
+  historyReply={json:{...tracked.pages[0],nextAfter:tracked.pages[0].items[0].transactionHash}};
+  await load.click();
+  await page.locator('#pancakeHistoryStatus').filter({hasText:'读取跟踪记录失败'}).waitFor();
+  assert.equal(await items.count(),0);
+  await input.fill(success.transactionHash);
+  assert(!await save.isChecked());
+  await option.check();
+  await witness.check();
+  await finality.check();
+  let resumeHistory;
+  historyReply={json:tracked.pages[0],wait:new Promise(resolve=>{resumeHistory=resolve;})};
+  const historyStarted=page.waitForRequest(r=>r.url()===origin+historyEndpoint);
+  await load.click();
+  await historyStarted;
+  const historyAborted=page.waitForEvent('requestfailed',{predicate:r=>r.url()===origin+historyEndpoint,timeout:20000});
   for(const [field,json] of [['#pancakeFinality',verified],['#pancakeWitness',dual],['#pancakeBalances',single],
     ['#pancakeHash',success],['#apiBase',success]]){
     let release;
@@ -148,12 +213,18 @@ try{
     assert(await button.isEnabled());
   }
   assert.equal(await input.inputValue(),'');
-  assert.equal(calls.length,40);
+  resumeHistory();
+  await historyAborted;
+  assert.equal(await items.count(),0);
+  assert.equal(await page.locator('#pancakeHistoryStatus').innerText(),'');
+  assert.equal(historyCalls.length,4);
+  assert.equal(calls.length,40+tracked.receipts.length);
   assert.deepEqual(errors,[]);
   assert.deepEqual(unexpected,[]);
   const report={passed:true,controlledRouter:true,vmObservations:rows.length,feeMismatchRejected:true,
     balanceObservations:balances.length,missingBalancesRejected:true,witnessObservations:witnessed.length,
-    witnessMismatchRejected:true,cancelledRequests:5,broadcasts:0};
+    witnessMismatchRejected:true,trackedPages:tracked.pages.length,restored:tracked.receipts.length,
+    invalidCursorRejected:true,cancelledRequests:6,broadcasts:0};
   await writeFile(path.join(output,'result.json'),JSON.stringify(report,null,2)+'\n');
   console.log(JSON.stringify(report));
 }finally{

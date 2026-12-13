@@ -1867,14 +1867,51 @@ const evmHash=value=>typeof value==='string' && value.startsWith('0x') &&
 function validPancakeChecks(balances,witness,finality){
   return [balances,witness,finality].every(value=>typeof value==='boolean') && (!finality || witness);
 }
-export function pancakeReceiptRequest(transactionHash,checkBalances=false,checkWitness=false,checkFinality=false){
+export function pancakeReceiptRequest(transactionHash,checkBalances=false,checkWitness=false,checkFinality=false,persist=false){
   if (!evmHash(transactionHash)) throw new Error('请填写有效的小写交易哈希');
-  if (!validPancakeChecks(checkBalances,checkWitness,checkFinality)) throw new Error('回执核对选项无效');
+  if (!validPancakeChecks(checkBalances,checkWitness,checkFinality) || typeof persist!=='boolean')
+    throw new Error('回执核对选项无效');
   const body={transactionHash};
   if(checkBalances) body.checkBalances=true;
   if(checkWitness) body.checkWitness=true;
   if(checkFinality) body.checkFinality=true;
+  if(persist) body.persist=true;
   return body;
+}
+
+function fields(value,keys){
+  return value && typeof value==='object' && !Array.isArray(value) && Object.keys(value).length===keys.length &&
+    keys.every(k=>Object.hasOwn(value,k));
+}
+function pancakeTrackingMatches(row,previous){
+  if(!fields(row,['transactionHash','status','revision','reorganizations','checkBalances','checkWitness',
+    'checkFinality','blockNumber','blockHash','coverage']) || !evmHash(row.transactionHash) ||
+    !validPancakeChecks(row.checkBalances,row.checkWitness,row.checkFinality) ||
+    row.status==='REGISTERED' || !observationMatches(row,previous)) return false;
+  const mined=['SUCCESS','REVERTED'].includes(row.status);
+  if(mined ? !unsigned64(row.blockNumber) || row.blockNumber==='0' || !evmHash(row.blockHash) || row.blockHash===bscGenesis :
+    row.blockNumber!==null || row.blockHash!==null) return false;
+  if(mined && row.checkFinality ? !['COVERED','NOT_COVERED'].includes(row.coverage) : row.coverage!==null) return false;
+  if(!previous) return true;
+  if(row.transactionHash!==previous.transactionHash ||
+    ['checkBalances','checkWitness','checkFinality'].some(k=>previous[k] && !row[k])) return false;
+  if(row.revision===previous.revision) return sameJson(row,previous);
+  if(previous.coverage==='COVERED' && (row.coverage!=='COVERED' ||
+    row.reorganizations!==previous.reorganizations)) return false;
+  if(!previous.blockHash) return true;
+  return previous.blockHash===row.blockHash ?
+    row.blockNumber===previous.blockNumber && row.status===previous.status :
+    row.reorganizations>previous.reorganizations;
+}
+export function pancakeTrackedPageMatches(page,{limit=4,after}={}){
+  if(!fields(page,['items','nextAfter']) || !Array.isArray(page.items) || !Number.isInteger(limit) ||
+    limit<1 || limit>16 || page.items.length>limit || (after!==undefined && !evmHash(after))) return false;
+  let cursor=after || '';
+  for(const row of page.items){
+    if(!pancakeTrackingMatches(row) || row.transactionHash<=cursor) return false;
+    cursor=row.transactionHash;
+  }
+  return page.nextAfter===null || (page.items.length===limit && page.nextAfter===cursor);
 }
 
 // Keep only public terms for a later comparison, even after quote expiry.
@@ -1889,20 +1926,18 @@ export function pancakeVerifiedTerms(quote,prepared,chain){
     maxPriorityFeePerGas:String(BigInt(tx.maxPriorityFeePerGas))};
 }
 
-export async function pancakeReceiptText(result,hash,expected,checkBalances=false,checkWitness=false,checkFinality=false){
+export async function pancakeReceiptText(result,hash,expected,checkBalances=false,checkWitness=false,checkFinality=false,
+  persist=false,previous=null){
   function check(ok){
     if (!ok) throw new Error('Pancake V3 回执核对失败');
-  }
-  function fields(value,keys){
-    return value && typeof value==='object' && Object.keys(value).length===keys.length &&
-      keys.every(k=>Object.hasOwn(value,k));
   }
   const mined=['SUCCESS','REVERTED'].includes(result?.status);
   const keys=['transactionHash','chainKey','status','authority','independentExecutionVerified','productionReady','swap','receipt'];
   if(checkBalances && mined) keys.push('balances');
   if(checkWitness) keys.push('witness');
   if(checkFinality && mined) keys.push('finality');
-  check(validPancakeChecks(checkBalances,checkWitness,checkFinality) && fields(result,keys) &&
+  if(persist) keys.push('tracking');
+  check(typeof persist==='boolean' && validPancakeChecks(checkBalances,checkWitness,checkFinality) && fields(result,keys) &&
     evmHash(hash) && result.transactionHash===hash &&
     result.chainKey==='evm:56' && result.authority==='NODE_OBSERVATION' &&
     result.independentExecutionVerified===false && result.productionReady===false);
@@ -1913,6 +1948,14 @@ export async function pancakeReceiptText(result,hash,expected,checkBalances=fals
   const source=checkWitness?'双节点观察一致':'单节点观察';
   const scope=checkFinality && mined?'仅核对节点标签，未独立验证最终性':'未验证最终性';
   const lines=['BSC · '+source+' · '+evmReceiptStates[status]+' · '+scope,'交易哈希 '+hash];
+  if(persist){
+    const t=result.tracking;
+    check(pancakeTrackingMatches(t,previous) && t.transactionHash===hash && t.status===status &&
+      t.checkBalances===checkBalances && t.checkWitness===checkWitness && t.checkFinality===checkFinality &&
+      t.blockNumber===(r?.blockNumber??null) && t.blockHash===(r?.blockHash??null) &&
+      t.coverage===(result.finality?.status??null));
+    lines.push('已保存跟踪记录 · 版本 '+t.revision+' · 重组 '+t.reorganizations+' 次');
+  }
   if(checkBalances && !mined) lines.push('尚无打包回执，暂无法核对余额和授权。');
   if(checkFinality && !mined) lines.push('尚无打包回执，暂无法检查 finalized 覆盖。');
   if (status==='NOT_OBSERVED') {

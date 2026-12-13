@@ -720,6 +720,10 @@ impl Api {
                 post(evm_receipt::pancake::receipt),
             )
             .route(
+                "/v1/transactions/pancake-v3/tracked",
+                post(evm_receipt::pancake::tracked),
+            )
+            .route(
                 "/v1/transactions/base-split/receipt",
                 post(evm_receipt::base_split::receipt),
             )

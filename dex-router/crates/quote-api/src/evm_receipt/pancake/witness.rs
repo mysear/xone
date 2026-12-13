@@ -30,9 +30,9 @@ pub(super) fn evidence(block: &Value, receipt: &Value) -> Value {
     })
 }
 
-pub(super) async fn query(api: &Api, request: &Query) -> Result<Value> {
+pub(super) async fn query(api: &Api, request: &Query) -> Result<Observation> {
     if !request.check_witness {
-        return Ok(observe(api, request).await?.public);
+        return observe(api, request).await;
     }
     let mut witness = api.clone();
     let config = &mut Arc::make_mut(&mut witness.config).config;
@@ -54,7 +54,7 @@ pub(super) async fn query(api: &Api, request: &Query) -> Result<Value> {
         let coverage = finality(api, &witness, &primary).await?;
         primary.public["finality"] = coverage;
     }
-    Ok(primary.public)
+    Ok(primary)
 }
 
 #[derive(PartialEq)]

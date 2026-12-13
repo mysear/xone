@@ -1,5 +1,5 @@
 import {createWalletRegistry,connectWallet,signPreparedTransaction} from './wallet.js';
-import {pancakeReceiptRequest, pancakeReceiptText, pancakeVerifiedTerms, evmRegistrationRecord, observationMatches, evmRegistrationFees, evmRegistrationRequest, evmRegistrationPreview, evmRegistrationRequestSigned, evmRegistrationResult, evmTrackedPageMatches, evmReceiptText, evmReceiptStates, receiptStates as states, trackedPageMatches, trackedReceiptMatches, executionBindingMatches, executionBindingRows, headPolicy, encodeQuoteRequest, parseQuoteResponse, quoteFreshnessMatches, quoteFreshnessRows, quoteRequest, quoteStateMessage, quoteBudgetText, retryAfterSeconds, quoteVerificationMatches, quoteFeesMatch, quoteFeeRows, sharedSingleRouteRows, orderedSingleRouteRows, solanaSingleRouteRows, quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, tridentBuildAvailable, tridentBuildMatches, singleBuildAvailable, singleBuildMatches, encodeTransactionTemplate, estimateCandidatePools, poolQuoteModes, poolCombinationText, poolSnapshotPath, poolSnapshotMatches, snapshotView, snapshotHistoryGaps, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, solanaPreparationMatches, solanaPriorityText, solanaAtomicPreparationAvailable, solanaAtomicPreparationMatches, solanaAtomicSimulationAvailable, preparedSignatureRequest, preparedSignatureMatches, evmPreparationPools, evmPreparationMatches, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=pancake-witness';
+import {pancakeTrackedPageMatches, pancakeReceiptRequest, pancakeReceiptText, pancakeVerifiedTerms, evmRegistrationRecord, observationMatches, evmRegistrationFees, evmRegistrationRequest, evmRegistrationPreview, evmRegistrationRequestSigned, evmRegistrationResult, evmTrackedPageMatches, evmReceiptText, evmReceiptStates, receiptStates as states, trackedPageMatches, trackedReceiptMatches, executionBindingMatches, executionBindingRows, headPolicy, encodeQuoteRequest, parseQuoteResponse, quoteFreshnessMatches, quoteFreshnessRows, quoteRequest, quoteStateMessage, quoteBudgetText, retryAfterSeconds, quoteVerificationMatches, quoteFeesMatch, quoteFeeRows, sharedSingleRouteRows, orderedSingleRouteRows, solanaSingleRouteRows, quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, tridentBuildAvailable, tridentBuildMatches, singleBuildAvailable, singleBuildMatches, encodeTransactionTemplate, estimateCandidatePools, poolQuoteModes, poolCombinationText, poolSnapshotPath, poolSnapshotMatches, snapshotView, snapshotHistoryGaps, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, solanaPreparationMatches, solanaPriorityText, solanaAtomicPreparationAvailable, solanaAtomicPreparationMatches, solanaAtomicSimulationAvailable, preparedSignatureRequest, preparedSignatureMatches, evmPreparationPools, evmPreparationMatches, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=pancake-tracked';
 const $ = id => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 const state = {metadata:{chains:[]}, optionsSeq:0, quoteSeq:0, prepareSeq:0, estimating:false, estimate:null, quote:null, preparation:null, transactionTemplate:null, independent:null, independentAbort:null, timer:null, debounce:null, optionsAbort:null, quoteAbort:null, prepareAbort:null};
@@ -1177,6 +1177,83 @@ let pancakeVerified=null,pancakePending=null;
 const pancakeHash=$('pancakeHash'),pancakeResult=$('pancakeResult'),pancakeLookup=$('pancakeLookup');
 const pancakeBalances=$('pancakeBalances');
 const pancakeWitness=$('pancakeWitness'),pancakeFinality=$('pancakeFinality');
+const pancakePersist=$('pancakePersist'),pancakeItems=$('pancakeItems'),pancakeHistoryStatus=$('pancakeHistoryStatus');
+let pancakePagePending=null,pancakeNextAfter=null,pancakePrevious=null;
+function resetPancakeHistory(){
+  pancakePagePending?.abort();
+  pancakePagePending=null;
+  pancakeNextAfter=null;
+  pancakeItems.replaceChildren();
+  pancakeHistoryStatus.textContent='';
+  $('pancakeLoad').disabled=false;
+  $('pancakeNext').disabled=true;
+}
+function pancakeRow(row){
+  const li=document.createElement('li'),info=document.createElement('span'),button=document.createElement('button');
+  const coverage=row.coverage===null?'':row.coverage==='COVERED'?' · finalized 已覆盖':' · finalized 尚未覆盖';
+  info.append(evmReceiptStates[row.status],row.blockNumber?' · 区块 '+row.blockNumber:'',coverage,
+    document.createElement('br'),'版本 '+row.revision+' · 重组 '+row.reorganizations+' 次',
+    document.createElement('br'),row.transactionHash);
+  button.type='button';
+  button.className='history-open secondary';
+  button.textContent='带入复查';
+  button.addEventListener('click',()=>{
+    if(!li.isConnected || connectionRevision.key!==connectionKey()) return;
+    cancelPancakeLookup();
+    pancakePrevious=row;
+    pancakeHash.value=row.transactionHash;
+    pancakeBalances.checked=row.checkBalances;
+    pancakeWitness.checked=row.checkWitness;
+    pancakeFinality.checked=row.checkFinality;
+    syncPancakeFinality();
+    pancakePersist.checked=false;
+    syncPancakePersist();
+    pancakeLookup.focus();
+  });
+  li.append(info,button);
+  return li;
+}
+async function loadPancakeHistory(after){
+  const connection=connectionRevision;
+  if(pancakePagePending || connection.key!==connectionKey()) return;
+  resetPancakeHistory();
+  const controller=new AbortController(),body={limit:4};
+  if(after) body.after=after;
+  const current=()=>pancakePagePending===controller && connectionRevision===connection && connection.key===connectionKey();
+  pancakePagePending=controller;
+  $('pancakeLoad').disabled=true;
+  pancakeHistoryStatus.textContent='正在读取跟踪日志…';
+  try{
+    const page=await request('/v1/transactions/pancake-v3/tracked',{
+      method:'POST',body:JSON.stringify(body),signal:controller.signal,isCurrent:current
+    });
+    if(!current()) return;
+    if(!pancakeTrackedPageMatches(page,body)) throw new Error('跟踪日志响应无效');
+    pancakeNextAfter=page.nextAfter;
+    pancakeItems.replaceChildren(...page.items.map(pancakeRow));
+    pancakeHistoryStatus.textContent=page.items.length?
+      '本页 '+page.items.length+' 笔日志快照，未查询节点。带入后请核对选项，再手动查询。':'暂无跟踪记录。';
+  }catch{
+    if(current()) pancakeHistoryStatus.textContent='读取跟踪记录失败，请检查管理权限和 Router 日志配置。';
+  }finally{
+    if(pancakePagePending===controller){
+      pancakePagePending=null;
+      $('pancakeLoad').disabled=false;
+      $('pancakeNext').disabled=!pancakeNextAfter;
+    }
+  }
+}
+$('pancakeLoad').addEventListener('click',()=>loadPancakeHistory());
+$('pancakeNext').addEventListener('click',()=>loadPancakeHistory(pancakeNextAfter));
+function syncPancakePersist(){
+  pancakeLookup.textContent=pancakePersist.checked?'查询并保存':'查询回执';
+}
+function changePancakeHash(){
+  cancelPancakeLookup();
+  pancakePrevious=null;
+  pancakePersist.checked=false;
+  syncPancakePersist();
+}
 function syncPancakeFinality(){
   pancakeFinality.disabled=!pancakeWitness.checked;
   if(pancakeFinality.disabled) pancakeFinality.checked=false;
@@ -1188,7 +1265,8 @@ function cancelPancakeLookup(){
   pancakeResult.textContent='';
 }
 function clearPancakeReceipt(){
-  cancelPancakeLookup();
+  resetPancakeHistory();
+  changePancakeHash();
   pancakeVerified=null;
   pancakeHash.value='';
   pancakeBalances.checked=false;
@@ -1198,7 +1276,11 @@ function clearPancakeReceipt(){
 }
 for(const id of ['apiBase','apiToken']) $(id).addEventListener('input',clearPancakeReceipt);
 window.addEventListener('pagehide',clearPancakeReceipt);
-pancakeHash.addEventListener('input',cancelPancakeLookup);
+pancakeHash.addEventListener('input',changePancakeHash);
+pancakePersist.addEventListener('change',()=>{
+  cancelPancakeLookup();
+  syncPancakePersist();
+});
 pancakeBalances.addEventListener('change',cancelPancakeLookup);
 pancakeWitness.addEventListener('change',()=>{
   syncPancakeFinality();
@@ -1207,20 +1289,24 @@ pancakeWitness.addEventListener('change',()=>{
 pancakeFinality.addEventListener('change',cancelPancakeLookup);
 $('pancakeUseVerified').addEventListener('click',()=>{
   if(!pancakeVerified) return;
-  cancelPancakeLookup();
+  changePancakeHash();
   pancakeHash.value=pancakeVerified.hash;
 });
 pancakeLookup.addEventListener('click',async()=>{
   const connection=connectionRevision,hash=pancakeHash.value,checkBalances=pancakeBalances.checked;
-  const checkWitness=pancakeWitness.checked,checkFinality=pancakeFinality.checked;
+  const checkWitness=pancakeWitness.checked,checkFinality=pancakeFinality.checked,persist=pancakePersist.checked;
   if(pancakePending || connection.key!==connectionKey()) return;
   let body;
-  try{body=pancakeReceiptRequest(hash,checkBalances,checkWitness,checkFinality);}
+  try{body=pancakeReceiptRequest(hash,checkBalances,checkWitness,checkFinality,persist);}
   catch(error){pancakeResult.textContent=error.message;return;}
+  if(persist && pancakePrevious && ['checkBalances','checkWitness','checkFinality'].some(k=>pancakePrevious[k] && !body[k])){
+    pancakeResult.textContent='保存时须保留已有检查项。若只想查询，请取消保存。';
+    return;
+  }
   const controller=new AbortController();
   const current=()=>pancakePending===controller && connection===connectionRevision &&
     connection.key===connectionKey() && pancakeHash.value===hash && pancakeBalances.checked===checkBalances &&
-    pancakeWitness.checked===checkWitness && pancakeFinality.checked===checkFinality;
+    pancakeWitness.checked===checkWitness && pancakeFinality.checked===checkFinality && pancakePersist.checked===persist;
   pancakePending=controller;
   pancakeLookup.disabled=true;
   pancakeResult.textContent='正在查询 BSC 节点…';
@@ -1230,10 +1316,16 @@ pancakeLookup.addEventListener('click',async()=>{
     });
     if(!current()) return;
     const text=await pancakeReceiptText(result,hash,pancakeVerified?.hash===hash?pancakeVerified.terms:null,
-      checkBalances,checkWitness,checkFinality);
-    if(current()) pancakeResult.textContent=text;
+      checkBalances,checkWitness,checkFinality,persist,pancakePrevious);
+    if(!current()) return;
+    if(persist){
+      if(result.tracking.revision!==pancakePrevious?.revision) resetPancakeHistory();
+      pancakePrevious=result.tracking;
+    }
+    pancakeResult.textContent=text;
   }catch{
-    if(current()) pancakeResult.textContent='回执查询或核对失败，请检查管理权限、交易哈希和节点状态。';
+    if(current()) pancakeResult.textContent=persist?'查询或核对失败，保存结果未确认。请检查日志配置和已有检查项，重新读取跟踪记录。':
+      '回执查询或核对失败，请检查管理权限、交易哈希和节点状态。';
   }finally{
     if(pancakePending===controller){
       pancakePending=null;

@@ -2320,6 +2320,12 @@ Base 双池与 Avalanche 单池、双跳核签请求支持 `persistBinding`。�
 
 [双节点专项](integration/artifacts/local/execution-round54.J6micB/firstvm262.log)以本地 VM 成交及回滚为基础，两个模拟 RPC 覆盖 16 份四态观察、8 份核账及标签结果、0 和 32 块边界、标签前进与 13 个异常、2 个配置或选项错误。[浏览器](integration/artifacts/local/execution-round54.J6micB/firstvm262-browser/result.json)、[登记流程](integration/artifacts/local/execution-round54.J6micB/finalregister262/result.json)、[前端](integration/artifacts/local/execution-round54.J6micB/finalcheck262.log)136 项、[接口](integration/artifacts/local/execution-round54.J6micB/firstapi262.log)34 项与[配置](integration/artifacts/local/execution-round54.J6micB/firstconfig262.log)24 项通过。独立验收复算 8 份检查点，已覆盖和未覆盖各 4 份。页面接受 40 个合法边界组合，拒绝 200 个异常组合。
 
+### 真实兑换第五十五轮（2026-12-13）
+
+[BSC 回执跟踪](dex-router/README.md#保存和找回-bsc-回执)复用交易日志，版本 18 保存交易哈希、检查项、状态、版本、重组计数及回执和余额摘要。按版本防止并发覆盖，拒绝同块矛盾、降低检查要求、已覆盖交易换块或失去覆盖。重启时重新校验历史分支。[页面](frontend/README.md#找回-bsc-跟踪记录)按哈希分页，带入检查选项后默认只读，显式保存才写入。旧版读取器须先升级。未保存签名原文，未向主网发送交易。
+
+[本地双节点与 VM](integration/artifacts/local/execution-round55.ImitPT/finalvm263.log)模拟 4 次分叉，重开日志后找回 5 笔记录，10 次冲突均拒绝。评审发现非零块误用创世哈希会导致整页不可读，已在回执与日志恢复入口修复并补验。首次专项误将未配置日志的响应断言为 HTTP 400，按既有错误映射修正为 422。[接口及日志](integration/artifacts/local/execution-round55.ImitPT/finalapi263.log)36 项、[前端](integration/artifacts/local/execution-round55.ImitPT/firstcheck263.log)138 项、[登记](integration/artifacts/local/execution-round55.ImitPT/firstregister263/result.json)与[浏览器找回](integration/artifacts/local/execution-round55.ImitPT/finalvm263-browser/result.json)通过。独立验收逐笔比对两页数据，页面拒绝 140 个异常组合。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

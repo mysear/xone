@@ -10,7 +10,7 @@ pub(super) struct History {
     next: Option<Value>,
 }
 
-fn height(obs: &Observation) -> u64 {
+pub(super) fn height(obs: &Observation) -> u64 {
     u64::from_str_radix(&obs.branch["block"]["number"].as_str().unwrap()[2..], 16).unwrap()
 }
 
@@ -36,7 +36,7 @@ impl History {
     }
 }
 
-fn tagged(obs: &Observation, n: u64) -> Observation {
+pub(super) fn tagged(obs: &Observation, n: u64) -> Observation {
     let mut result = obs.clone();
     let tx = height(obs);
     let block = &obs.branch["block"];
