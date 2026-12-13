@@ -15,9 +15,7 @@ const fees = {gas_limit: '2000000', max_fee_per_gas: '100000000000',
   max_priority_fee_per_gas: '1000000000', max_network_fee: '200000000000000000'};
 
 const oracleAddress = '0x420000000000000000000000000000000000000f';
-// The Base archive at 63180533 pins both the proxy's slot and its target.
-const baseUsdc = '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913';
-const implementation = '0x2ce6311ddae708829bc0784c967b7d77d19fd779';
+// Both archived USDC proxies use this slot but different implementations.
 const implementationSlot = '0x7050c9e0f4ca769c69bd3a8ef740bc37934f8e2c036e5a723fd8ee048ed3f8c3';
 const sha = data => createHash('sha256').update(data).digest('hex');
 const canonicalHash = obj => sha(JSON.stringify(obj, (_, value) =>
@@ -51,7 +49,7 @@ async function opEstimate(oracle, rpc, block, wire) {
 }
 
 async function prepareSwap({binary, input, executor, executorHash, poolCodes, rpc, p, binding, reference,
-  expectedFunding, dx, tokenHashes, oracle, capture, sell, preserve}) {
+  expectedFunding, dx, tokenHashes, oracle, capture, sell, preserve, proxy}) {
   const {transaction: tx, index} = binding;
   const genesis = await rpc('eth_getBlockByNumber', '0x0', false);
   const pinned = await rpc('eth_getBlockByNumber', 'latest', false);
@@ -72,8 +70,12 @@ async function prepareSwap({binary, input, executor, executorHash, poolCodes, rp
   const policy = {token: sell, code_sha256: tokenHashes[sell], mode: preserve ? 'PRESERVE_MAX' : 'DECREMENT'};
   const nonce = await rpc('eth_getTransactionCount', tx.from, 'pending');
   const chainId = Number(p.chain_key.slice(4));
-  const base = chainId === 8453;
-  if (base) assert(Object.hasOwn(tokenHashes, baseUsdc));
+  assert.equal(Boolean(proxy), chainId === 8453 || chainId === 10);
+  if (proxy) {
+    assert(Object.hasOwn(tokenHashes, proxy.usdc));
+    const code = await rpc('eth_getCode', proxy.implementation, pinned.number);
+    assert.equal(sha(ethers.utils.arrayify(code)), proxy.codeHash);
+  }
   const unsigned = {type: 2, chainId, nonce, to: tx.to, value: 0, data: tx.data, accessList: [],
     maxFeePerGas: quantity(fees.max_fee_per_gas), maxPriorityFeePerGas: quantity(fees.max_priority_fee_per_gas),
     gasLimit: quantity(fees.gas_limit)};
@@ -109,10 +111,10 @@ async function prepareSwap({binary, input, executor, executorHash, poolCodes, rp
     assert(['eth_getCode', 'eth_getStorageAt', 'eth_getBalance', 'eth_getTransactionCount', 'eth_call'].includes(method));
     const anchor = params.at(-1);
     assert.equal(anchor.requireCanonical, true);
-    if (base && ((method === 'eth_getStorageAt' && arg === baseUsdc) ||
-      (method === 'eth_getCode' && arg === implementation))) {
-      const field = arg === baseUsdc ? 'proxyPointer' : 'implementationCode';
-      if (arg === baseUsdc) assert.equal(pin, implementationSlot);
+    if (proxy && ((method === 'eth_getStorageAt' && arg === proxy.usdc) ||
+      (method === 'eth_getCode' && arg === proxy.implementation))) {
+      const field = arg === proxy.usdc ? 'proxyPointer' : 'implementationCode';
+      if (arg === proxy.usdc) assert.equal(pin, implementationSlot);
       if (anchor.blockHash !== header.hash) {
         proxyControls.add(field);
         if (mode === field + 'IgnoredHash') {
@@ -147,8 +149,8 @@ async function prepareSwap({binary, input, executor, executorHash, poolCodes, rp
       return null;
     }
     const value = await rpc(method, ...params.slice(0, -1), pinned.number);
-    if (base && method === 'eth_getStorageAt' && arg === baseUsdc) {
-      assert.equal(value, ethers.utils.hexZeroPad(implementation, 32));
+    if (proxy && method === 'eth_getStorageAt' && arg === proxy.usdc) {
+      assert.equal(value, ethers.utils.hexZeroPad(proxy.implementation, 32));
       if (mode === 'proxyPointer' || mode === 'proxyPadding') {
         touched = true;
         return mode === 'proxyPointer' ? ethers.constants.HashZero : '0x01' + value.slice(4);
@@ -168,7 +170,7 @@ async function prepareSwap({binary, input, executor, executorHash, poolCodes, rp
       codeReads.add(arg);
       if ((mode === 'executorCode' && arg === executor) || (mode === 'poolCode' && arg === p.pool_id)
         || (mode === 'oracleCode' && arg === oracleAddress)
-        || (mode === 'implementationCode' && arg === implementation)) {
+        || (mode === 'implementationCode' && arg === proxy?.implementation)) {
         touched = true;
         return '0x00';
       }
@@ -247,7 +249,7 @@ async function prepareSwap({binary, input, executor, executorHash, poolCodes, rp
       return report.error;
     }
     assert.equal(report.ok, true, test + ': ' + report.error);
-    if (base) assert.deepEqual(proxyReads, new Set(['proxyPointer', 'implementationCode']));
+    if (proxy) assert.deepEqual(proxyReads, new Set(['proxyPointer', 'implementationCode']));
     const {result, observations} = report.preparation;
     if (capture) assert.equal(report.original_plan_hash, binding.original_plan_hash);
     assert.equal(result.binding_hash, binding.binding_hash);
@@ -322,7 +324,7 @@ async function prepareSwap({binary, input, executor, executorHash, poolCodes, rp
     const faults = {executorCode: 'EVM_RPC_CODE_CHANGED', poolCode: 'EVM_RPC_CODE_CHANGED', reorg: 'EVM_RPC_BLOCK_CHANGED',
       ignoredHash: 'EVM_RPC_HASH_SELECTOR_IGNORED', nonce: 'EVM_RPC_PENDING_TRANSACTIONS',
       nonceChanged: 'PREPARATION_EVM_NONCE_CHANGED', simulation: 'EVM_DIRECT_V2_RETURN'};
-    if (base) Object.assign(faults, {
+    if (proxy) Object.assign(faults, {
       proxyPointer: 'EVM_RPC_CONTRACT_IDENTITY', proxyPadding: 'EVM_RPC_CONTRACT_IDENTITY',
       implementationCode: 'EVM_RPC_CODE_CHANGED', proxyPointerIgnoredHash: 'EVM_RPC_HASH_SELECTOR_IGNORED',
       implementationCodeIgnoredHash: 'EVM_RPC_HASH_SELECTOR_IGNORED'

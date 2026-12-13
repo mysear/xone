@@ -3,13 +3,31 @@ import test from 'node:test';
 import {readFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {rehash, withAllowance} from './direct-v2-funding.js';
-import {directV2PreparationMatches, directV2PreparationPool, parseQuoteResponse} from '../src/model.js';
+import {directV2AllowanceMatches, directV2PreparationMatches, directV2PreparationPool, parseQuoteResponse} from '../src/model.js';
 
 // These fixtures are generated from the real quote and preparation handlers.
 // Pin only the local test clock; keep the signed-over values unchanged.
 const dir = process.env.XONE_DIRECT_V2_FIXTURE_DIR;
 const flip = h => h.slice(0, -1) + (h.endsWith('0') ? '1' : '0');
 const more = n => String(BigInt(n) + 1n);
+
+test('DirectV2 archived maximum approval follows the chain, token and runtime together', () => {
+  const max=(1n<<256n)-1n;
+  for(const [chain,token,pin,mode] of [
+    ['evm:10','0x4200000000000000000000000000000000000006','8d75f3282b593592820b73745d79e2efb2dd9e7cf802bafac540f0d07d0caaa6','PRESERVE_MAX'],
+    ['evm:10','0x0b2c639c533813f4aa9d7837caf62653d097ff85','82b9f5bf79f2088c128f6881cad81e6d0996ddf79289b2bde7186fe2e55113aa','DECREMENT'],
+    ['evm:56','0xbb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c','e96eee25c3a063ffcfbe4ae2aa2c44e5c99ddf236adb7828676f6fd7f8605742','PRESERVE_MAX'],
+    ['evm:56','0x55d398326f99059ff775485246999027b3197955','a5a6d887c581c25cba4104e4281a530044ba59d718e62cdaa80ef89900299d50','DECREMENT']
+  ]){
+    const other=mode==='DECREMENT'?'PRESERVE_MAX':'DECREMENT';
+    assert(directV2AllowanceMatches(chain,token,max,mode,pin));
+    assert(!directV2AllowanceMatches(chain,token,max,other,pin));
+    assert(directV2AllowanceMatches(chain,token,max-1n,other,pin));
+    assert(!directV2AllowanceMatches(chain,flip(token),0n,mode,pin));
+    assert(!directV2AllowanceMatches(chain==='evm:56'?'evm:10':'evm:56',token,0n,mode,pin));
+    assert(directV2AllowanceMatches(chain,token,max,other,flip(pin)));
+  }
+});
 
 test('DirectV2 requires explicit pool admission', () => {
   const edge = {protocol:'pancake-v2', pool_id:'0x'+'ab'.repeat(20)};

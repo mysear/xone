@@ -1,8 +1,7 @@
 #!/usr/bin/env node
 'use strict';
 
-// Local execution only. The pair, its implementation and factory come from H.
-// Base uses archived WETH/USDC runtimes. Other chains use isolated ledgers.
+// Local execution only. Restore pairs and tokens from the same proven block.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -12,7 +11,7 @@ const {archiveSha256, candidate, compile, prestate} = require('./grid_v2.cjs');
 const {prepareSwap} = require('./direct_v2_rpc.cjs');
 const {submitSigned} = require('./direct_v2_signed.cjs');
 const {installOracle} = require('./base_fee_oracle.cjs');
-const {verifiedTokenAccounts} = require('./base_token_layout.cjs');
+const {tokenProfile} = require('./direct_v2_tokens.cjs');
 const root = path.resolve(__dirname, '../../..');
 const runtime = require('node:module').createRequire(path.join(root, 'integration/.runtime/stable-reference/package.json'));
 const {ethers} = runtime('ethers');
@@ -23,32 +22,15 @@ const executor = '0x00000000000000000000000000000000000d1ec7';
 const ids = ['bsc-pancake-v2', 'base-aerodrome-v2', 'optimism-velodrome-v2'];
 const maxAllowance = (1n << 256n) - 1n;
 const maxUsdcBalance = (1n << 255n) - 1n;
-const ledgerSource = preserve => `
-contract DirectLedger {
-    mapping(address => uint256) public balanceOf;
-    mapping(address => mapping(address => uint256)) public allowance;
-    event Transfer(address indexed from, address indexed to, uint256 amount);
-    function seed(address who, uint256 value) external { balanceOf[who] = value; }
-    function approve(address spender, uint256 value) external returns (bool) {
-        allowance[msg.sender][spender] = value;
-        return true;
-    }
-    function transfer(address to, uint256 amount) external returns (bool) {
-        return move(msg.sender, to, amount);
-    }
-    function transferFrom(address from, address to, uint256 amount) external returns (bool) {
-        ${preserve ? 'if (allowance[from][msg.sender] != type(uint256).max) ' : ''}allowance[from][msg.sender] -= amount;
-        return move(from, to, amount);
-    }
-    function move(address from, address to, uint256 amount) private returns (bool) {
-        balanceOf[from] -= amount;
-        balanceOf[to] += amount;
-        emit Transfer(from, to, amount);
-        return true;
-    }
-}`;
+const token = new ethers.utils.Interface([
+  'function balanceOf(address) view returns (uint256)',
+  'function allowance(address,address) view returns (uint256)',
+  'function approve(address,uint256) returns (bool)',
+  'event Transfer(address indexed from,address indexed to,uint256 amount)',
+  'event Approval(address indexed owner,address indexed spender,uint256 amount)',
+]);
 
-async function execute(contracts, d, p, reference, row, binding, prepare, base) {
+async function execute(contracts, d, p, reference, row, binding, prepare, {accounts, layouts}) {
   const {transaction: tx, recipient, deadline, index} = binding;
   const {caller, sellToken: sell, buyToken: buy} = row.request;
   const from = prepare?.wallet?.address.toLowerCase() ?? caller;
@@ -58,12 +40,12 @@ async function execute(contracts, d, p, reference, row, binding, prepare, base) 
   const unused = budget - dx;
   // A quote limit neither funds the account nor sets its approval.
   const maxMode = prepare?.funding === 'preserve';
-  const preserve = base ? sell === base.weth : maxMode;
+  const {preserve, packed, approval} = layouts[sell];
   const walletFunding = maxMode || prepare?.funding === 'wallet';
   // FiatTokenV2_2 reserves the high balance bit for the blacklist flag.
   // Only the staged balance is bounded. Budget and approvals remain uint256.
   const payer = walletFunding ? dx + 101n :
-    sell === base?.usdc && budget > maxUsdcBalance ? maxUsdcBalance : budget;
+    packed && budget > maxUsdcBalance ? maxUsdcBalance : budget;
   assert(payer >= dx);
   const allowance = maxMode ? (exactIn ? dx + 37n : maxAllowance) :
     walletFunding ? dx + (zero ? 0n : 37n) : budget;
@@ -74,7 +56,6 @@ async function execute(contracts, d, p, reference, row, binding, prepare, base) 
     assert(dx <= BigInt(row.response.maxSellAmount) && BigInt(row.response.maxSellAmount) <= budget);
   }
   const iface = new ethers.utils.Interface(contracts.DirectV2Swap.abi);
-  const token = new ethers.utils.Interface(contracts.DirectLedger.abi);
   const pair = new ethers.utils.Interface([...contracts.Pair.abi, 'function poolFees() view returns (address)']);
   const encode = (x, y, expiry) => iface.encodeFunctionData('swap',
     [pool, sell, buy, recipient, x, y, expiry]);
@@ -97,13 +78,17 @@ async function execute(contracts, d, p, reference, row, binding, prepare, base) 
   });
   const rpc = (method, ...params) => provider.request({method, params});
   const word = hex => ethers.utils.hexZeroPad(hex, 32);
+  async function install(account) {
+    const {address} = account;
+    await rpc('evm_setAccountCode', address, account.code);
+    for (const {key, value} of account.proof.storageProof)
+      await rpc('evm_setAccountStorageAt', address, word(key), word(value));
+  }
   async function restore(address, expected) {
     const account = d.deployments.find(a => a.address.toLowerCase() === address);
     assert(account && account.code !== '0x', address);
     assert.equal(digest(account.code), expected);
-    await rpc('evm_setAccountCode', address, account.code);
-    for (const {key, value} of account.proof.storageProof)
-      await rpc('evm_setAccountStorageAt', address, word(key), word(value));
+    await install(account);
   }
   async function callAt(height, to, name, ...args) {
     const abi = to === pool ? pair : token;
@@ -114,8 +99,7 @@ async function execute(contracts, d, p, reference, row, binding, prepare, base) 
   const slot = (key, index) => ethers.utils.solidityKeccak256(['uint256', 'uint256'], [key, index]);
   // Mutate only the snapshot branch so revocation does not consume the signed nonce.
   async function revoke() {
-    const index = base ? (sell === base.weth ? 4 : 10) : 1;
-    const allowance = slot(executor, slot(from, index));
+    const allowance = slot(executor, slot(from, layouts[sell].allowance));
     await rpc('evm_setAccountStorageAt', sell, allowance, word('0x00'));
   }
   let signed;
@@ -127,7 +111,7 @@ async function execute(contracts, d, p, reference, row, binding, prepare, base) 
       const feeBalance = () => feeRecipient ? amount('latest', sell, 'balanceOf', feeRecipient) : 0n;
       const start = await feeBalance();
       const context = {pool: p, plan: binding.replay_plan, executor_sha256: prepare.executorHash,
-        fee_recipient: feeRecipient, inputBudget: budget};
+        fee_recipient: feeRecipient, inputBudget: budget, sellLayout: layouts[sell]};
       signed = await submitSigned(prepare, rpc, reference.block, state, revoke, context);
       const end = await feeBalance();
       assert.equal(end - start, removedFee);
@@ -154,9 +138,8 @@ async function execute(contracts, d, p, reference, row, binding, prepare, base) 
   }
   const write = (to, name, ...args) => send(to, token.encodeFunctionData(name, args));
   async function seed(address, owner, value) {
-    if (!base) return write(address, 'seed', owner, value);
-    if (address === base.usdc) assert(BigInt(value) <= maxUsdcBalance);
-    const key = slot(owner, address === base.weth ? 3 : 9);
+    if (layouts[address].packed) assert(value <= maxUsdcBalance);
+    const key = slot(owner, layouts[address].balance);
     await rpc('evm_setAccountStorageAt', address, key, word(ethers.utils.hexlify(value)));
   }
   const amount = async (height, ...args) => BigInt((await callAt(height, ...args))[0].toString());
@@ -190,6 +173,15 @@ async function execute(contracts, d, p, reference, row, binding, prepare, base) 
         allowance: preserve && before.allowance === maxAllowance ? maxAllowance : before.allowance - dx,
         heldIn: before.heldIn, heldOut: before.heldOut});
       assert(r.logs.some(log => log.address === pool));
+      const approvals = r.logs.filter(log => log.topics[0] === token.getEventTopic('Approval'));
+      assert.equal(approvals.length, approval ? 1 : 0);
+      if (approval) {
+        assert.equal(approvals[0].address, sell);
+        const event = token.parseLog(approvals[0]).args;
+        assert.equal(event.owner.toLowerCase(), from);
+        assert.equal(event.spender.toLowerCase(), executor);
+        assert.equal(BigInt(event.amount.toString()), after.allowance);
+      }
       for (const [address, source, target, value] of [[sell, from, pool, dx], [buy, pool, recipient, dy]]) {
         const transfers = r.logs.filter(log => log.address === address && log.topics[0] === token.getEventTopic('Transfer'))
           .map(log => token.parseLog(log).args);
@@ -213,47 +205,38 @@ async function execute(contracts, d, p, reference, row, binding, prepare, base) 
     await rpc('evm_setAccountBalance', from, '0x56bc75e2d63100000');
     await rpc('evm_setAccountCode', executor, '0x' + contracts.DirectV2Swap.evm.deployedBytecode.object);
     const tokenHashes = {};
-    if (base) {
-      for (const {address, code, storage} of base.accounts) {
-        await rpc('evm_setAccountCode', address, code);
-        for (const [key, value] of storage)
-          await rpc('evm_setAccountStorageAt', address, word(key), word(value));
-      }
-    }
+    for (const account of accounts) await install(account);
     for (const i of [0, 1]) {
       const address = p['token' + i];
       assert.equal((await call(pool, 'token' + i))[0].toLowerCase(), address);
       const raw = (p.stable ?? p.v2.swap)['raw_balance' + i];
       assert.equal(raw, p['reserve' + i]);
-      if (base) {
-        const account = base.accounts[i];
-        assert.equal(address, account.address);
-        tokenHashes[address] = digest(account.code);
-        // Both pool balances are proven at H. Never replace them with the quote.
-        assert.equal(await amount('latest', address, 'balanceOf', pool), BigInt(raw));
-      } else {
-        const code = '0x' + contracts.DirectLedger.evm.deployedBytecode.object;
-        tokenHashes[address] = digest(code);
-        await rpc('evm_setAccountCode', address, code);
-        await seed(address, pool, raw);
-      }
+      assert.equal(address, accounts[i].address);
+      tokenHashes[address] = digest(accounts[i].code);
+      // Both pool balances are proven at H. Never replace them with the quote.
+      assert.equal(await amount('latest', address, 'balanceOf', pool), BigInt(raw));
     }
     // The Base archive includes the recipient's existing USDC balance. Read
     // the initial ledger before funding the payer, then check the full delta.
-    const holdings = walletFunding ? {recipient: 103n, heldIn: 107n, heldOut: 109n} : base ? {
+    const holdings = walletFunding ? {recipient: 103n, heldIn: 107n, heldOut: 109n} : {
       recipient: await amount('latest', buy, 'balanceOf', recipient),
       heldIn: await amount('latest', sell, 'balanceOf', executor),
       heldOut: await amount('latest', buy, 'balanceOf', executor),
-    } : {recipient: 0n, heldIn: 0n, heldOut: 0n};
+    };
     if (walletFunding) {
       await seed(buy, recipient, holdings.recipient);
       await seed(sell, executor, holdings.heldIn);
       await seed(buy, executor, holdings.heldOut);
     }
     await seed(sell, from, payer);
+    const proxy = accounts.length === 3 ? {
+      usdc: accounts.find(a => layouts[a.address]?.packed).address,
+      implementation: accounts[2].address,
+      codeHash: digest(accounts[2].code),
+    } : null;
     const preflight = expectedFunding => prepareSwap({...prepare, rpc, p, binding, reference, expectedFunding, dx, oracle, sell, preserve,
       capture: prepare.wallet ? value => { prepare.captured = value; } : undefined,
-      tokenHashes});
+      tokenHashes, proxy});
     const unapproved = prepare ? await preflight({payer, allowance: 0n, blocker: 'EVM_APPROVAL_REQUIRED'}) : undefined;
     await settle('NO_ALLOWANCE', tx.data, false);
     let shortAllowance, shortBalance;
@@ -293,14 +276,7 @@ async function main([example, input, directory, output, binary, verifier]) {
   assert(['wallet', 'budget', 'preserve'].includes(funding), 'invalid XONE_DIRECT_V2_FUNDING');
   if (funding !== 'budget') assert(binary && verifier, 'wallet funding requires signed replay');
   const source = fs.readFileSync(path.join(root, 'dex-router/evm/DirectV2Swap.sol'), 'utf8');
-  // Keep the executor's Solidity metadata identical across all funding modes.
-  const contracts = compile(source + ledgerSource(false));
-  const ledger = ledgerSource(funding === 'preserve');
-  if (funding === 'preserve') {
-    const alternate = compile(ledger).DirectLedger;
-    assert.notEqual(alternate.evm.deployedBytecode.object, contracts.DirectLedger.evm.deployedBytecode.object);
-    contracts.DirectLedger = alternate;
-  }
+  const contracts = compile(source);
   const executorHash = digest('0x' + contracts.DirectV2Swap.evm.deployedBytecode.object);
   const raw = fs.readFileSync(input), grid = JSON.parse(raw);
   const wallet = verifier ? ethers.Wallet.createRandom() : undefined;
@@ -335,36 +311,28 @@ async function main([example, input, directory, output, binary, verifier]) {
     assert.equal(p.chain_key, 'evm:' + d.chain_id);
     assert.equal(p.protocol, report.profile);
     assert.equal(p.token_behavior, 'standard');
-    let base;
-    if (id === 'base-aerodrome-v2') {
-      assert.equal(d.expected_block_hash, '0x1dfa68bc932bef7579dc936e2f1f1a4a836016701d1aa47c430fc76ef2617484');
-      process.env.XONE_BASE_PRESTATE ??= path.join(root,
-        'integration/test/source/deployment-catalog/evm-continuation-v2/anchor-iteration-ee66n2qk/base/prestate-evidence-v2.json');
-      const accounts = await verifiedTokenAccounts();
-      base = {accounts, weth: accounts[0].address, usdc: accounts[1].address};
-    }
+    const profile = tokenProfile(d, p);
     const rows = [];
     for (const binding of bindings) {
       const row = grid.rows[binding.index];
       if (row.archive_id !== id) continue;
       assert.equal(row.derived_snapshot, true);
-      rows.push(await execute(contracts, d, p, snapshot.reference, row, binding, prepare && {...prepare}, base));
+      rows.push(await execute(contracts, d, p, snapshot.reference, row, binding, prepare && {...prepare}, profile));
     }
     assert.equal(rows.length, 4, id);
     assert.equal(new Set(rows.map(r => r.kind + '/' + r.zero_for_one)).size, 4, id);
     pools.push({archive_id: id, archive_sha256: archiveSha256(id), report_sha256: sha(reportBytes),
-      token_model: base ? 'ARCHIVED_BASE_WETH_USDC_CONTROLLED_FUNDING' : 'DIRECT_LEDGER',
-      token_runtime_sha256: base && Object.fromEntries(base.accounts.map(a => [a.address, digest(a.code)])),
+      token_model: 'ARCHIVED_TOKENS_CONTROLLED_FUNDING',
+      token_runtime_sha256: Object.fromEntries(profile.accounts.map(a => [a.address, digest(a.code)])),
       block_hash: d.expected_block_hash, pool: p.pool_id, code_sha256: (p.stable ?? p.v2).code_sha256, rows});
   }
-  const result = {scope: 'ISOLATED_GANACHE_ORIGINAL_PAIRS_ARCHIVED_BASE_TOKENS', public_submission: false, funding,
+  const result = {scope: 'ISOLATED_GANACHE_ORIGINAL_PAIRS_ARCHIVED_TOKENS', public_submission: false, funding,
     signing: verifier ? {verifier_sha256: sha(fs.readFileSync(verifier)), temporary_caller: wallet.address.toLowerCase(),
       synthetic_jovian_deposit: true, raw_transaction_destination: 'IN_PROCESS_GANACHE_ONLY'} : undefined,
     preparation: binary ? {binary_sha256: sha(fs.readFileSync(binary)), synthetic_block_mapping: true,
       synthetic_genesis: true, op_fee_model: 'JOVIAN_IMPLEMENTATIONS_CONTROLLED_L1BLOCK',
       op_receipt_fees_verified: false, production_verified: false} : undefined,
-    grid_sha256: sha(raw), executor_sha256: executorHash, source_sha256: sha(source), ledger_sha256: sha(ledger),
-    ledger_runtime_sha256: digest('0x' + contracts.DirectLedger.evm.deployedBytecode.object), pools};
+    grid_sha256: sha(raw), executor_sha256: executorHash, source_sha256: sha(source), pools};
   fs.writeFileSync(output, JSON.stringify(result, (_, v) => typeof v === 'bigint' ? String(v) : v) + '\n', {flag: 'wx'});
   console.log(JSON.stringify({pools: pools.length, swaps: bindings.length, reverts: bindings.length * 3}));
 }

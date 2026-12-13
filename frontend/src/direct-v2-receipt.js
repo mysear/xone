@@ -1,4 +1,5 @@
 import {keccak256,v3WireHash} from './keccak.js';
+import {directTokenVersion} from './direct-v2-tokens.js';
 import {directV2AllowanceMatches} from './model.js?v=direct-v2-allowance';
 import {checkEvmBlockReceipts} from './evm-wallet.js';
 import {checkedType2Fee} from './router02-receipt.js';
@@ -24,27 +25,20 @@ function integer(value,bits=256){
   return BigInt(value);
 }
 
-// Base block 63180533. Keep in sync with base_settlement/token_proof.rs.
-const baseWeth='0x4200000000000000000000000000000000000006';
-const wethCode='0x8a3a1f6a9f9dce633117adee5b458245835a8645a8c8726a26382a4622508b1c';
-const baseUsdc='0x833589fcd6edb6e08f4c7c32d4f71b54bda02913';
-const usdcCode='0xa6705a10bb756b5dea144591118be77d7af0c3eee3bf2dfe2583dcb0364fefab';
 const pointer='0x7050c9e0f4ca769c69bd3a8ef740bc37934f8e2c036e5a723fd8ee048ed3f8c3';
-const implementation='0x2ce6311ddae708829bc0784c967b7d77d19fd779';
-const implementationCode='0x11b75a237997ab8328f65b2d5a55c10f0346d0a175741ed42ddf4f2c66b9e873';
 
 function checkTokenRuntime(chainId,token,codeHash){
-  const base=chainId==='0x2105',usdc=base && token===baseUsdc;
-  if(base && token===baseWeth)verify(codeHash===wethCode);
-  // The known proxy must never fall back to a direct mapping on another chain or address.
-  verify(usdc===(codeHash===usdcCode));
-  return usdc;
+  const version=directTokenVersion('evm:'+integer(chainId,64),token,codeHash);
+  verify(version!==null);
+  return version;
 }
 
 // The administrator's digest for the proxy alone cannot identify the logic
 // running behind it. Check the fixed deployment even without a balance layout.
 export async function checkDirectTokenVersion(chainId,token,code,stateRoot,pinned,check){
-  if(!checkTokenRuntime(chainId,token,v3WireHash(code)))return;
+  const version=checkTokenRuntime(chainId,token,v3WireHash(code));
+  if(!version?.implementation)return;
+  const {implementation,implementationCode,hash:usdcCode}=version;
   const [proof,logic,runtime]=await Promise.all([
     pinned('eth_getProof',token,[pointer]),pinned('eth_getProof',implementation,[]),
     pinned('eth_getCode',implementation)
@@ -70,9 +64,10 @@ export async function checkTokenStorage(p,binding,meta,stateRoot,state,getProof,
       Number.isInteger(n) && n>=0 && n<=0xffffffff));
     const sell=token===sellToken,slots=new Map(),balances=new Set();
     const codeHash=sell?state.sellCodeHash:state.buyCodeHash;
-    const usdc=checkTokenRuntime(p.transaction.chainId,token,codeHash);
-    if(p.transaction.chainId==='0x2105' && token===baseWeth)verify(balanceSlot===3 && allowanceSlot===4);
-    if(usdc)verify(balanceSlot===9 && allowanceSlot===10);
+    const version=checkTokenRuntime(p.transaction.chainId,token,codeHash);
+    verify(version===directTokenVersion('evm:'+integer(p.transaction.chainId,64),token,layout.codeSha256));
+    if(version)verify(balanceSlot===version.balanceSlot && allowanceSlot===version.allowanceSlot);
+    const {implementation,implementationCode}=version??{};
     function expect(key,value){
       verify(!slots.has(key) || slots.get(key)===value);
       slots.set(key,value);
@@ -89,12 +84,12 @@ export async function checkTokenStorage(p,binding,meta,stateRoot,state,getProof,
       expect(mappingSlot(executor,mappingSlot(caller,allowanceSlot)),state.allowance);
       if(p.opFees)balance(state.feeRecipient,state.feeBalance);
     }
-    if(usdc)expect(pointer,BigInt(implementation));
+    if(implementation)expect(pointer,BigInt(implementation));
     const [proof,logic]=await Promise.all([
-      getProof(token,[...slots.keys()]),usdc?getProof(implementation,[]):null
+      getProof(token,[...slots.keys()]),implementation?getProof(implementation,[]):null
     ]);
     check();
-    if(!usdc){
+    if(!implementation){
       verify(verifyEvmStorageProof(stateRoot,token,proof,codeHash,slots)===true);
       return;
     }
@@ -167,12 +162,12 @@ function checkEvents(logs,p,b,trade,balances,allowance){
     verify(log?.address===contract && log.topics.length===accounts.length+1 && log.topics[0]===signature &&
       accounts.every((a,j)=>log.topics[j+1]===indexed(a)) && log.data==='0x'+values.map(word).join(''));
   }
-  // Neither pinned Base token emits Approval when spending via transferFrom.
-  if(logs[0]?.topics[0]===approval){
-    verify(p.transaction.chainId!=='0x2105' || (sellToken!==baseWeth && sellToken!==baseUsdc));
+  const version=checkTokenRuntime(p.transaction.chainId,sellToken,p.allowancePolicy.code_sha256);
+  if(!version && logs[0]?.topics[0]===approval){
     event(sellToken,approval,[caller,executor],[allowance]);
   }
   event(sellToken,transfer,[caller,pair],[spent]);
+  if(version?.approvalAfterTransfer)event(sellToken,approval,[caller,executor],[allowance]);
   event(buyToken,transfer,[pair,recipient],[received]);
   if(poolFee>0n){
     event(sellToken,transfer,[pair,feeRecipient],[poolFee]);
@@ -259,8 +254,10 @@ export async function reviewDirectV2Block(p,q,hash,observation,check){
   check();
   // A temporary upgrade followed by a rollback can leave both endpoint
   // proofs unchanged. Check the authenticated receipts of all transactions.
-  if(t.chainId==='0x2105' && tokens.includes(baseUsdc)){
-    verify(!rows.some(row=>row.logs.some(log=>log.address===baseUsdc && log.topics[0]===upgraded)));
+  for(const token of tokens){
+    const hash=token===sellToken?before.sellCodeHash:before.buyCodeHash;
+    if(checkTokenRuntime(t.chainId,token,hash)?.implementation)
+      verify(!rows.some(row=>row.logs.some(log=>log.address===token && log.topics[0]===upgraded)));
   }
   if(!pancake){
     // checkEvmBlockReceipts binds all receipt positions to block.transactions.
@@ -284,7 +281,7 @@ export async function reviewDirectV2Block(p,q,hash,observation,check){
   if(success)verify(integer(block.timestamp,64)<=deadline);
   const preserve=p.allowancePolicy.mode==='PRESERVE_MAX' && before.allowance===max;
   verify(['DECREMENT','PRESERVE_MAX'].includes(p.allowancePolicy.mode) &&
-    directV2AllowanceMatches(q.chainKey,sellToken,before.allowance,p.allowancePolicy.mode) &&
+    directV2AllowanceMatches(q.chainKey,sellToken,before.allowance,p.allowancePolicy.mode,p.allowancePolicy.code_sha256) &&
     after.allowance===(preserve?max:before.allowance-spent));
   const poolFee=pancake?0n:spent*feeBps/10000n;
   checkBalances(p,b,{spent,received,poolFee,pancake,forward:edge.zero_for_one,feeRecipient},rows,index,before,after);

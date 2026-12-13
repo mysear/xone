@@ -263,6 +263,40 @@ fn base_funding_requires_the_archived_maximum_allowance_behaviour() {
 }
 
 #[test]
+fn op_and_bsc_runtime_rules_bind_chain_token_and_code() {
+    use AllowanceMode::{Decrement, PreserveMax};
+    let max = Amount::from_be_bytes(&[0xff; 32]).unwrap();
+    for (chain, token, pin, expected, event) in [
+        (10, OP_USDC, OP_USDC_SHA, Decrement, false),
+        (10, BASE_WETH, OP_WETH_SHA, PreserveMax, false),
+        (56, BSC_USDT, BSC_USDT_SHA, Decrement, true),
+        (56, BSC_WBNB, BSC_WBNB_SHA, PreserveMax, false),
+    ] {
+        let other_chain = if chain == 10 { 56 } else { 10 };
+        assert!(!admitted_runtime(chain, IMPLEMENTATION, pin));
+        for mode in [PreserveMax, Decrement] {
+            let mut policy = AllowancePolicy {
+                token: token.into(),
+                code_sha256: pin.into(),
+                mode,
+            };
+            assert_eq!(policy.emits_transfer_from_approval(chain), event);
+            assert!(!policy.emits_transfer_from_approval(other_chain));
+            assert!(policy.validate_funding(other_chain, &amount(0)).is_err());
+            policy.validate_funding(chain, &amount(0)).unwrap();
+            policy.validate_funding(chain, &amount(42)).unwrap();
+            assert_eq!(
+                policy.validate_funding(chain, &max).is_ok(),
+                mode == expected
+            );
+            policy.code_sha256 = "a".repeat(64);
+            policy.validate_funding(chain, &max).unwrap();
+            assert!(!policy.emits_transfer_from_approval(chain));
+        }
+    }
+}
+
+#[test]
 fn only_rollup_chains_require_an_oracle_pin() {
     let mut config = config();
     assert_eq!(oracle_pin(&config).unwrap(), None);

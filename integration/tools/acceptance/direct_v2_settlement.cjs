@@ -6,7 +6,7 @@ const flip = hex => hex.slice(0, -1) + (hex.endsWith('0') ? '1' : '0');
 // Keep changed values representable, including a fully funded uint256 account.
 const different = value => String(BigInt(value) === 0n ? 1n : BigInt(value) - 1n);
 
-function checkSettlementNegatives(check, patch, budget) {
+function checkSettlementNegatives(check, patch, budget, emitsApproval) {
   const {settlement} = patch;
   const {receipt, block, parent, transaction, before, after} = settlement;
   const rejected = {};
@@ -107,14 +107,23 @@ function checkSettlementNegatives(check, patch, budget) {
   }
   const [first, second, ...rest] = logs;
   checkLogs('reordered', [{...second, logIndex: first.logIndex}, {...first, logIndex: second.logIndex}, ...rest]);
-  checkLogs('emitters', [{...first, address: second.address}, {...second, address: first.address}, ...rest]);
-  // Neither archived Base token emits Approval during transferFrom. Reject
-  // even an event with the correct owner, spender and resulting allowance.
+  const output = emitsApproval ? 2 : 1;
+  assert.notEqual(first.address, logs[output].address);
+  checkLogs('emitters', logs.map((row, i) => i === 0 ? {...row, address: logs[output].address}
+    : i === output ? {...row, address: first.address} : row));
+  // Archived BSC USDT alone emits Approval, immediately after Transfer.
   const approval = {...first, topics: [
     '0x8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925',
     first.topics[1], '0x' + transaction.to.slice(2).padStart(64, '0')],
     data: '0x' + BigInt(after.allowance).toString(16).padStart(64, '0')};
   checkLogs('forgedApproval', [approval, ...logs.map(row => ({...row, logIndex: next(row.logIndex)}))]);
+  const approvals = logs.filter(row => row.topics[0] === approval.topics[0]);
+  assert.equal(approvals.length, emitsApproval ? 1 : 0);
+  if (emitsApproval) {
+    assert.deepEqual(second, {...approval, logIndex: second.logIndex});
+    checkLogs('missingApproval', [first, ...rest.map((row, i) => ({...row, logIndex: logs[i + 1].logIndex}))]);
+    edit(1, 'spender', {topics: [approval.topics[0], approval.topics[1], first.topics[2]]});
+  }
   const last = logs.at(-1);
   checkLogs('signatures', [{...first, topics: [last.topics[0], ...first.topics.slice(1)]},
     ...logs.slice(1, -1), {...last, topics: [first.topics[0], ...last.topics.slice(1)]}]);

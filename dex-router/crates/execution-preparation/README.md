@@ -88,7 +88,7 @@ same address's `token_code_sha256` pin and two distinct unsigned 32-bit
 integers, `balance_slot` and `allowance_slot`. Use the Solidity mapping
 base slots for `balances[owner]` and `allowances[owner][spender]` from
 the reviewed runtime. Both must store plain uint256 values directly,
-except for the pinned Base USDC profile below. Exclude all other proxies,
+except for the pinned Base and Optimism USDC profiles below. Exclude all other proxies,
 packed balances, rebasing tokens and custom key schemes.
 
 Base token layouts use the deployed code at block 63,180,533.
@@ -123,6 +123,23 @@ Leave Base USDC out of that map. At an initial allowance of `2^256 - 1`,
 the archived WETH preserves the allowance and USDC deducts the actual input.
 Preparation rejects a conflicting mode with `EVM_RPC_ALLOWANCE_POLICY`.
 Both tokens deduct the actual input from finite approvals in either mode.
+
+The following runtime pins activate the corresponding archive checks on
+Optimism and BSC. Other reviewed versions keep their configured policy.
+
+| Chain and token | Runtime SHA-256 | Balance / allowance slots | Maximum allowance |
+|---|---|---|---|
+| Optimism USDC `0x0b2c639c533813f4aa9d7837caf62653d097ff85` | `82b9f5bf79f2088c128f6881cad81e6d0996ddf79289b2bde7186fe2e55113aa` | 9 / 10 | Decrement |
+| Optimism WETH `0x4200000000000000000000000000000000000006` | `8d75f3282b593592820b73745d79e2efb2dd9e7cf802bafac540f0d07d0caaa6` | 3 / 4 | Preserve |
+| BSC USDT `0x55d398326f99059ff775485246999027b3197955` | `a5a6d887c581c25cba4104e4281a530044ba59d718e62cdaa80ef89900299d50` | 1 / 2 | Decrement |
+| BSC WBNB `0xbb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c` | `e96eee25c3a063ffcfbe4ae2aa2c44e5c99ddf236adb7828676f6fd7f8605742` | 3 / 4 | Preserve |
+
+For the Optimism USDC proxy, preparation checks the same pointer slot as
+Base, expecting `0xded3b9a8dbedc2f9cb725b55d0e686a81e6d06dc` with SHA-256
+`56bcfc1eb945d424ca7645b9f39728d73b70c204090a74aab4a66f41c8a0edea`.
+The signed settlement verifier requires BSC USDT to emit an Approval with
+the remaining allowance immediately after the input Transfer. The other
+archived tokens emit only Transfer during transferFrom.
 
 The pool descriptor publishes only its configured assets under
 `execution.directV2Router.tokenStorageLayouts`, keyed by token address

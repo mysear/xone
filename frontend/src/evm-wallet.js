@@ -463,7 +463,7 @@ async function directV2Preflight(provider,p,q,fields,chain,fees,check,expiresAtM
     ]);
     check();
     const balance=rpcInteger(native,256),amount=tokenQuantity(funds),allowance=tokenQuantity(approval);
-    verify(directV2AllowanceMatches(q.chainKey,fields.sellToken,allowance,p.allowancePolicy.mode));
+    verify(directV2AllowanceMatches(q.chainKey,fields.sellToken,allowance,p.allowancePolicy.mode,p.allowancePolicy.code_sha256));
     verify(code==='0x' && rpcInteger(nonce)===BigInt(tx.nonce) && tokenQuantity(owner)===BigInt(factory) &&
       balance>=BigInt(p.maxNetworkFee) && amount>=BigInt(p.requiredInput) && allowance>=BigInt(p.requiredInput));
     const f=p.fundingObservation;

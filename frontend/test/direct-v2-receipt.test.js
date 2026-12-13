@@ -3,11 +3,11 @@ import {readFile} from 'node:fs/promises';
 import {createRequire} from 'node:module';
 import {join} from 'node:path';
 import test from 'node:test';
-import {baseTokens,directV2Cases,directV2Codes} from './direct-v2-codes.js';
+import {baseTokens,bscDeployments,directV2Cases,directV2Codes} from './direct-v2-codes.js';
 import {parseQuoteResponse,encodeTransactionTemplate} from '../src/model.js';
 import {directV2ReviewPackage,reviewDirectV2WalletReceipt,reviewDirectV2Witness} from '../src/evm-wallet.js';
 import {ledger,receiptFees} from './direct-v2-ledger.js';
-import {withAllowance} from './direct-v2-funding.js';
+import {rehash,withAllowance} from './direct-v2-funding.js';
 
 const dir=process.env.XONE_DIRECT_V2_FIXTURE_DIR;
 const quantity=n=>'0x'+BigInt(n).toString(16);
@@ -73,6 +73,29 @@ for(const name of directV2Cases){
         }
       }
     }else assert.equal((await read(extra)).status,'SUCCESS');
+    if(chain.chainKey==='evm:56'){
+      // Keep the same trade, but replace the model token runtimes, layouts and
+      // commitments together. Each ordering is sealed into a fresh receipt root.
+      const pkg=structuredClone(archive);
+      const pool=pkg.chain.pools[0],meta=pool.execution.directV2Router;
+      const deployments=bscDeployments();
+      const runtime={...code};
+      for(const [token,balanceSlot] of [[pool.token0,1],[pool.token1,3]]){
+        runtime[token]=deployments.find(a=>a.address===token).code;
+        const codeSha256=ethers.utils.sha256(runtime[token]).slice(2);
+        meta.tokenCodeSha256[token]=codeSha256;
+        meta.tokenStorageLayouts[token]={codeSha256,balanceSlot,allowanceSlot:balanceSlot+1};
+      }
+      const prep=pkg.preparation;
+      prep.allowancePolicy.code_sha256=prep.component.allowance_policy.code_sha256=meta.tokenCodeSha256[fields.sellToken];
+      rehash(prep);
+      for(const emitApproval of [false,true,'after']){
+        const state=ledger(ethers.utils,fixture,signed,runtime,charges,{bscRuntime:true,emitApproval});
+        if(emitApproval===(fields.sellToken===pool.token0?'after':false))
+          assert.equal((await read(state,pkg)).status,'SUCCESS');
+        else await assert.rejects(read(state,pkg));
+      }
+    }
     const legacy=structuredClone(archive);
     delete legacy.chain.pools[0].execution.directV2Router.tokenStorageLayouts;
     assert.equal((await read(make({pending:'SEEN_PENDING'}),legacy)).status,'PENDING');

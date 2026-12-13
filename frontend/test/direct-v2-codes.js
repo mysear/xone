@@ -1,5 +1,6 @@
 // Keep the mock wallet's code reads independent of the API's SHA-256 pins.
 import {execFileSync} from 'node:child_process';
+import {createHash} from 'node:crypto';
 import {readFileSync} from 'node:fs';
 import assert from 'node:assert/strict';
 import {fileURLToPath} from 'node:url';
@@ -25,6 +26,14 @@ function baseCode(pool){
   assert.equal(proxy.proof.storageProof.find(row=>row.key===pointer).value,implementation);
   return Object.fromEntries([weth,usdc,implementation].map(address=>
     [address,deployments.find(d=>d.address===address).code]));
+}
+
+export function bscDeployments(){
+  const directory='integration/test/source/deployment-catalog';
+  const input=readFileSync(new URL('../../'+directory+'/evidence/fixed-evm-2026-11-28.tar.gz',import.meta.url));
+  assert.equal(createHash('sha256').update(input).digest('hex'),'4f19190de2bd8da36e0c1b28cfc34544ded0f86f5170a485190b0638fbe61cf4');
+  const member=directory+'/evm-continuation-v2/bsc-v2-getter-seed.umiwliu4/prestate-evidence.json';
+  return JSON.parse(execFileSync('tar',['-xzOf','-',member],{input,maxBuffer:8<<20})).deployments;
 }
 
 function archived(id,block,file){

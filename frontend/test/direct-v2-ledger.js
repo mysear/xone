@@ -37,7 +37,7 @@ export function ledger(utils,{ready:p,fields,options},signed,code,charges,
   {revert=false,side=false,pending,lag=false,operatorOracle,depositRates=charges,payerCharges=charges,
     parentOfParent=p.snapshotRef.block.hash,buyOffset=0n,flagged=false,
     pointerValue=BigInt(baseTokens.implementation),logicCode,allowanceBit=false,upgradeEmitter,
-    openingAllowance=BigInt(p.fundingObservation.allowance),preserve=false,emitApproval=false}={}){
+    openingAllowance=BigInt(p.fundingObservation.allowance),preserve=false,emitApproval=false,bscRuntime=false}={}){
   const {id}=utils;
   const {caller,recipient,poolId,opFees:op,transaction:t,fundingObservation:f}=p;
   const {sellToken:sell,buyToken:buy}=fields;
@@ -65,7 +65,7 @@ export function ledger(utils,{ready:p,fields,options},signed,code,charges,
   // the extra USDC implementation slot. Only the account contents are staged.
   const base=options.chains[0].chainKey==='evm:8453';
   const slot=(owner,index)=>utils.keccak256(utils.defaultAbiCoder.encode(['address','uint256'],[owner,index]));
-  const [input,output]=base?orient(3,9):orient(0,3);
+  const [input,output]=base?orient(3,9):orient(bscRuntime?1:0,3);
   const sellKeys=[slot(caller,input),slot(t.to,input),slot(poolId,input),slot(t.to,slot(caller,input+1))];
   if(op)sellKeys.push(slot(feeRecipient,input));
   const buyKeys=[slot(recipient,output),slot(t.to,output),slot(poolId,output)];
@@ -115,8 +115,10 @@ export function ledger(utils,{ready:p,fields,options},signed,code,charges,
   }
   const transfer='Transfer(address,address,uint256)';
   if(!revert){
-    if(emitApproval)emit(receipt,sell,'Approval(address,address,uint256)',[caller,t.to],[after.allowance]);
+    const approval=()=>emit(receipt,sell,'Approval(address,address,uint256)',[caller,t.to],[after.allowance]);
+    if(emitApproval===true)approval();
     emit(receipt,sell,transfer,[caller,poolId],[spent]);
+    if(emitApproval==='after')approval();
     emit(receipt,buy,transfer,[poolId,recipient],[received]);
     if(fee){
       emit(receipt,sell,transfer,[poolId,feeRecipient],[fee]);

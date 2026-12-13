@@ -1,4 +1,5 @@
 import {decodeBase64, encodeBase64} from './wallet.js';
+import {directTokenVersion} from './direct-v2-tokens.js';
 
 export function retryAfterSeconds(header) {
   const seconds = typeof header === 'string' && /^[0-9]+$/.test(header) ? Number(header) : 0;
@@ -2041,18 +2042,16 @@ export function directV2PreparationPool(q,chain) {
   } else if (!runtimeDigest(meta.opOracleCodeSha256)) return null;
   const tokens=edge.zero_for_one?[pool.token0,pool.token1]:[pool.token1,pool.token0];
   if (!Array.isArray(path.tokens) || path.tokens.length!==2 || !tokens.every((t,i)=>t===path.tokens[i] &&
-      runtimeDigest(meta.tokenCodeSha256?.[t]) && ['DECREMENT','PRESERVE_MAX'].includes(meta.allowanceModes?.[t])) ||
+      runtimeDigest(meta.tokenCodeSha256?.[t]) && directTokenVersion(chain.chainKey,t,meta.tokenCodeSha256[t])!==null &&
+      ['DECREMENT','PRESERVE_MAX'].includes(meta.allowanceModes?.[t])) ||
       b.sellToken!==tokens[0] || b.buyToken!==tokens[1] || edge.to!==tokens[1] ||
       (edge.from_token!=null && edge.from_token!==tokens[0])) return null;
   return pool;
 }
 
-// Only an unlimited allowance distinguishes the two archived Base runtimes.
-export function directV2AllowanceMatches(chainKey,token,allowance,mode) {
-  if (chainKey!=='evm:8453' || allowance!==(1n<<256n)-1n) return true;
-  if (token===baseSplitTokens[0]) return mode==='PRESERVE_MAX';
-  if (token===baseSplitTokens[1]) return mode==='DECREMENT';
-  return true;
+export function directV2AllowanceMatches(chainKey,token,allowance,mode,pin) {
+  const version=directTokenVersion(chainKey,token,pin);
+  return version!==null && (!version || allowance!==(1n<<256n)-1n || mode===version.mode);
 }
 
 async function directV2Funding(p,fees,transaction,snapshotHash,meta,sellToken,spend) {
@@ -2063,7 +2062,7 @@ async function directV2Funding(p,fees,transaction,snapshotHash,meta,sellToken,sp
   const {chain_key,from,to,data,value}=transaction;
   if (![native_balance,token_balance,allowance,base_fee_per_gas,gas_limit,max_fee_per_gas,
       max_priority_fee_per_gas,max_network_fee].every(isAmount) ||
-      !directV2AllowanceMatches(chain_key,sellToken,BigInt(allowance),meta.allowanceModes[sellToken]) ||
+      !directV2AllowanceMatches(chain_key,sellToken,BigInt(allowance),meta.allowanceModes[sellToken],meta.tokenCodeSha256[sellToken]) ||
       !sameJson(f,{snapshot_hash:snapshotHash,caller:from,sell_token:sellToken,spender:to,
         pending_nonce:nonce,native_balance,token_balance,allowance,base_fee_per_gas})) return null;
   const intrinsic=intrinsicGas(data), chain_id=chain_key.slice(4);

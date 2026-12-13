@@ -130,10 +130,16 @@ impl SettlementEvidence {
         let buy = &ctx.buy_token;
         let recipient = &ctx.recipient;
         let transfer = "Transfer(address,address,uint256)";
-        let mut logs = vec![
-            event(sell, transfer, &[&tx.from, pair], &[&spent])?,
-            event(buy, transfer, &[pair, recipient], &[&received])?,
-        ];
+        let mut logs = vec![event(sell, transfer, &[&tx.from, pair], &[&spent])?];
+        if checked.policy.emits_transfer_from_approval(tx.chain_id) {
+            logs.push(event(
+                sell,
+                "Approval(address,address,uint256)",
+                &[&tx.from, &tx.to],
+                &[&after.allowance],
+            )?);
+        }
+        logs.push(event(buy, transfer, &[pair, recipient], &[&received])?);
         if let Some(target) = &self.fee_recipient {
             if pancake || [pair, sell, buy, recipient, &tx.from, &tx.to].contains(&target) {
                 return Err(err(MISMATCH));

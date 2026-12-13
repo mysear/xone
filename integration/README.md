@@ -166,11 +166,11 @@ node integration/tools/acceptance/direct_v2.cjs \
 
 回放覆盖 BSC Pancake V2、Base Aerodrome V2 和 Optimism Velodrome V2 的波动池。每池分别执行两个方向的 ExactIn 和 ExactOut。Rust 按计划复算固定输入与输出，生成 DirectV2Swap 调用。ExactOut 只转入实际需要的数量，未用预算留在付款账户。合约直接从付款人向池付款，收款人直接从池取得输出。池状态变化导致固定金额无法成交时，调用回滚。
 
-回放从归档恢复池代码与状态。Base 另从同一固定区块 63,180,533 恢复 WETH、USDC 代理和实现的运行码与已证明的存储槽。默认读取 `integration/test/source/deployment-catalog/evm-continuation-v2/anchor-iteration-ee66n2qk/base/prestate-evidence-v2.json`，可通过 `XONE_BASE_PRESTATE` 指向同一份归档。两个池内代币余额直接读取归档恢复后的合约并与储备对照。测试在隔离链上设置钱包和执行器余额，由合约执行授权、扣款和转账。撤销授权分支直接清空授权槽，避免额外消耗钱包 nonce。
+每个池和两种代币均从该链同一固定区块的归档恢复运行码和已证明的存储槽。BSC 使用 USDT 和 WBNB，Base 与 Optimism 使用各自的 WETH、USDC 代理及实现。DirectV2 回放直接读取网格使用的归档，无需单独提供 `XONE_BASE_PRESTATE`。程序从恢复后的合约读取池内两种代币余额，与储备对照。测试在隔离链上设置钱包和执行器余额，由合约执行授权、扣款和转账。撤销授权分支直接清空授权槽，避免额外消耗钱包 nonce。
 
-Base 默认模式在设置付款人余额前读取收款人和执行器的初始余额，保留收款人已有的 USDC，按余额增量核对实际到账。USDC 的余额最高位是黑名单标志，默认付款人预置余额最多为 2²⁵⁵−1，必须足够支付实际输入。原报价预算和授权仍保留完整 256 位。归档未包含的账户槽在隔离链中按零初始化，不能据此认定主网余额为零。
+默认模式在设置付款人余额前读取收款人和执行器的初始余额，按余额增量核对实际到账。USDC 的余额最高位是黑名单标志，默认付款人预置余额最多为 2²⁵⁵−1，必须足够支付实际输入。原报价预算和授权仍保留完整 256 位。归档未包含的账户槽在隔离链中按零初始化，不能据此认定主网余额为零。
 
-BSC 和 Optimism 仍使用标准代币测试账本。报告按池记录 `token_model`，Base 的 `token_runtime_sha256` 包含两种代币及代理实现的代码摘要。核查成交、未授权、过期和相邻不可成交金额的结果只适用于该受控状态，不能证明当前主网版本、生产执行器部署、外部钱包核签或公网结算。
+报告按池记录 `token_model` 和 `token_runtime_sha256`，后者包含两种代币及适用的代理实现代码摘要。准备回放对 Base 和 Optimism 的 USDC 复核完整代理指针、实现代码及区块哈希选择器。核查成交、未授权、过期和相邻不可成交金额的结果只适用于该受控状态，不能证明当前主网版本、生产执行器部署、外部钱包核签或公网结算。
 
 #### 复验签名前的节点检查
 
@@ -235,7 +235,7 @@ node integration/tools/acceptance/direct_v2.cjs \
 
 授权默认逐笔扣减（`DECREMENT`），包括最大整数授权。如果已确认代币在最大授权时免扣减，可在 DirectV2 节点配置的 `max_allowance_code_sha256` 中登记地址及运行码 SHA-256。每项必须与 `token_code_sha256` 中同地址的摘要相同。节点核对运行码后，准备结果的 `allowance_policy` 会记录卖出代币、摘要与适用规则。应独立保存准备摘要。旧记录缺少授权规则时需重新准备。代理合约还需核实实际实现及升级状态。
 
-将签名回放命令的环境变量设为 `XONE_DIRECT_V2_FUNDING=preserve`，另用新文件保存报告。ExactOut 使用最大授权，Base WETH 和另两链的测试账本保留 2²⁵⁶−1，Base USDC 按实际支出扣减。ExactIn 使用有限授权，三链均按实际支出扣减。两种模式都核对付款人的实际代币扣款。
+将签名回放命令的环境变量设为 `XONE_DIRECT_V2_FUNDING=preserve`，另用新文件保存报告。ExactOut 使用最大授权，WETH 和 WBNB 保留 2²⁵⁶−1，USDC 和 USDT 按实际支出扣减。ExactIn 使用有限授权，三链均按实际支出扣减。两种模式都核对付款人的实际代币扣款。BSC 的 USDT 在扣减授权时另发出 Approval，核对付款人、执行器和剩余额度。
 
 ### 八链固定单池金额与计划复验
 

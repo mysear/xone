@@ -46,7 +46,7 @@ async function signedDataFee(rpc, wire) {
   return scaled(matches[0]) * 16000000001n / 1000000000000n;
 }
 
-async function submitSigned({wallet, verifier, captured}, rpc, block, state, revoke, {inputBudget, ...context}) {
+async function submitSigned({wallet, verifier, captured}, rpc, block, state, revoke, {inputBudget, sellLayout, ...context}) {
   let phase = 'sign';
   try {
     const {preparation, unsigned} = captured;
@@ -97,10 +97,9 @@ async function submitSigned({wallet, verifier, captured}, rpc, block, state, rev
         preparation: {result: {...data, preparation_hash: digest}, funding, fees}}, 'DIRECT_V2_PREPARATION_MISMATCH');
     }
     rejectPolicy('allowanceMode', {...policy, mode: policy.mode === 'PRESERVE_MAX' ? 'DECREMENT' : 'PRESERVE_MAX'});
-    if (chain === 8453 && funding.allowance === ethers.constants.MaxUint256.toString()) {
-      const usdc = policy.token === '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913';
-      assert.equal(policy.mode, usdc ? 'DECREMENT' : 'PRESERVE_MAX');
-      rejectPolicy('runtimeAllowanceMode', {...policy, mode: usdc ? 'PRESERVE_MAX' : 'DECREMENT'}, true);
+    if (funding.allowance === ethers.constants.MaxUint256.toString()) {
+      assert.equal(policy.mode, sellLayout.preserve ? 'PRESERVE_MAX' : 'DECREMENT');
+      rejectPolicy('runtimeAllowanceMode', {...policy, mode: sellLayout.preserve ? 'DECREMENT' : 'PRESERVE_MAX'}, true);
     }
     const code = policy.code_sha256;
     rejectPolicy('allowanceCode', {...policy, code_sha256: (code.startsWith('0') ? '1' : '0') + code.slice(1)});
@@ -188,7 +187,7 @@ async function submitSigned({wallet, verifier, captured}, rpc, block, state, rev
         // A finite approval does not distinguish the two modes. If the
         // parent instead has a max approval, its runtime policy must match.
         const max = ethers.constants.MaxUint256.toString();
-        if (chain === 8453 && funding.allowance !== max) {
+        if (funding.allowance !== max) {
           const mode = policy.mode === 'PRESERVE_MAX' ? 'DECREMENT' : 'PRESERVE_MAX';
           const data = {...commitment, allowance_policy: {...policy, mode}};
           const digest = canonicalHash(data);
@@ -254,7 +253,7 @@ async function submitSigned({wallet, verifier, captured}, rpc, block, state, rev
     assert.equal(BigInt(initial.native) - BigInt(after.native), debit);
     assert.equal(BigInt(after.nonce), BigInt(initial.nonce) + 1n);
     phase = 'settlement-negatives';
-    const failures = checkSettlementNegatives(check, patch, budget);
+    const failures = checkSettlementNegatives(check, patch, budget, sellLayout.approval);
     // Retain logs and balance evidence without the signed transaction or its signature fields.
     const settlement = {transaction_hash: hash, status: receipt.status, block_time: patch.block_time,
       block_number: header.number, parent_hash: header.parentHash, before: initial, after,

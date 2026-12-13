@@ -2833,6 +2833,12 @@ DirectV2 本地回放在 Base 63,180,533 恢复 Aerodrome 池、WETH、USDC 代�
 
 普通、准备、预算签名、钱包签名和[最大授权回放](integration/artifacts/local/execution-round129.JIX4bk/h129preserve.json)复用三池双向 ExactIn、ExactOut 共 12 个场景，每种模式各通过 12 笔成功与 36 笔预期回滚。三种签名模式另逐笔验证过期和撤销，在有限授权变为最大授权的反例中拒绝 16 次错误策略。Rust 报价接口 6 项、交易准备 7 项、模拟库 26 项通过，另 6 项 OP/Karst 原件测试按默认设置忽略。前端 240 项、浏览器准备与[钱包回放](integration/artifacts/local/execution-round129.JIX4bk/handoff/direct-v2-handoff.json)各 12 组通过。钱包资金和费用环境受控，BSC 与 Optimism 代币仍使用测试账本。未向公网广播，未验收当前主网版本。
 
+### 真实兑换第一百三十轮（2026-12-14）
+
+DirectV2 的三池回放移除模拟代币账本。BSC 136,159,243、Base 63,180,533、Optimism 160,113,647 均从各自的固定块证明恢复池、代币及代理实现，核对 8 份代币和实现代码、池余额槽与储备。Rust 和前端按链、地址和运行码校验授权策略，Optimism USDC 另校验代理指针与实现。签名成交中，6 笔 BSC USDT 在 Transfer 后发出包含剩余额度的 Approval，其他 30 笔未发出。三链包装原生币保留最大授权，稳定币继续扣减。
+
+普通、准备、预算签名、钱包签名和[最大授权回放](integration/artifacts/local/execution-round130.i34WBl/h130preserve.json)各通过同一组 12 笔成交与 36 笔预期回滚。三种签名模式另验证同哈希的 72 次过期或撤销授权回滚，拒绝 48 次父块和 12 次准备阶段的最大授权策略篡改。三池归档拒绝 27 组反例，两链代理各拒绝 92 组反例。Rust 报价接口 6 项、交易准备 8 项、模拟库 26 项通过，另 6 项 OP/Karst 原件测试默认忽略。前端 241 项、浏览器准备与[钱包回放](integration/artifacts/local/execution-round130.i34WBl/handoff/direct-v2-handoff.json)各 12 组通过。浏览器交接仍含受控样例。钱包资金、区块映射和 OP 费用参数受控，未验证真实 OP 收据费用、现行主网版本或公网结算。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

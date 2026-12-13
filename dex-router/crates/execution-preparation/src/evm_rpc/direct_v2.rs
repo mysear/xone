@@ -52,31 +52,56 @@ const IMPLEMENTATION_SLOT: &str =
     "0x7050c9e0f4ca769c69bd3a8ef740bc37934f8e2c036e5a723fd8ee048ed3f8c3";
 const IMPLEMENTATION: &str = "0x2ce6311ddae708829bc0784c967b7d77d19fd779";
 const IMPLEMENTATION_SHA: &str = "dcb3b7ca28662970d0a7cdad420e529fb837d7bf8a246b1a680c20e153db79e8";
+const OP_USDC: &str = "0x0b2c639c533813f4aa9d7837caf62653d097ff85";
+const OP_USDC_SHA: &str = "82b9f5bf79f2088c128f6881cad81e6d0996ddf79289b2bde7186fe2e55113aa";
+const OP_IMPLEMENTATION: &str = "0xded3b9a8dbedc2f9cb725b55d0e686a81e6d06dc";
+const OP_IMPLEMENTATION_SHA: &str =
+    "56bcfc1eb945d424ca7645b9f39728d73b70c204090a74aab4a66f41c8a0edea";
+const OP_WETH_SHA: &str = "8d75f3282b593592820b73745d79e2efb2dd9e7cf802bafac540f0d07d0caaa6";
+const BSC_USDT: &str = "0x55d398326f99059ff775485246999027b3197955";
+const BSC_USDT_SHA: &str = "a5a6d887c581c25cba4104e4281a530044ba59d718e62cdaa80ef89900299d50";
+const BSC_WBNB: &str = "0xbb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c";
+const BSC_WBNB_SHA: &str = "e96eee25c3a063ffcfbe4ae2aa2c44e5c99ddf236adb7828676f6fd7f8605742";
 
 fn admitted_runtime(chain: u64, token: &str, pin: &str) -> bool {
     match (chain, token) {
         (8453, BASE_USDC) => pin == BASE_USDC_SHA,
         (8453, BASE_WETH) => pin == BASE_WETH_SHA,
-        _ => pin != BASE_USDC_SHA,
+        // Do not apply archived OP/BSC behaviour to other operator-pinned
+        // runtimes. Conversely these exact pins are deployment-specific.
+        _ => match pin {
+            BASE_USDC_SHA => false,
+            OP_USDC_SHA => chain == 10 && token == OP_USDC,
+            OP_WETH_SHA => chain == 10 && token == BASE_WETH,
+            BSC_USDT_SHA => chain == 56 && token == BSC_USDT,
+            BSC_WBNB_SHA => chain == 56 && token == BSC_WBNB,
+            _ => true,
+        },
     }
 }
 
-async fn verify_base_usdc(rpc: &mut Rpc, control: &Value) -> Result<()> {
+async fn verify_usdc(
+    rpc: &mut Rpc,
+    control: &Value,
+    token: &str,
+    implementation: &str,
+    pin: &str,
+) -> Result<()> {
     rpc.require_unknown_block(
         "eth_getStorageAt",
-        json!([BASE_USDC, IMPLEMENTATION_SLOT, control]),
+        json!([token, IMPLEMENTATION_SLOT, control]),
     )
     .await?;
     let word = rpc
         .call(
             "eth_getStorageAt",
-            json!([BASE_USDC, IMPLEMENTATION_SLOT, rpc.anchor]),
+            json!([token, IMPLEMENTATION_SLOT, rpc.anchor]),
         )
         .await?;
-    address_result(&word, IMPLEMENTATION)?;
-    rpc.require_unknown_block("eth_getCode", json!([IMPLEMENTATION, control]))
+    address_result(&word, implementation)?;
+    rpc.require_unknown_block("eth_getCode", json!([implementation, control]))
         .await?;
-    rpc.code(IMPLEMENTATION, IMPLEMENTATION_SHA, false).await
+    rpc.code(implementation, pin, false).await
 }
 
 fn valid_pin(token: &str, pin: &str) -> bool {
@@ -95,20 +120,28 @@ impl AllowancePolicy {
     }
 
     /// Call after binding the sold token. Only an unlimited approval exposes
-    /// the difference between the two archived Base transferFrom behaviours.
+    /// the difference between the two archived transferFrom behaviours.
     pub fn validate_funding(&self, chain_id: u64, allowance: &Amount) -> Result<()> {
         if !admitted_runtime(chain_id, &self.token, &self.code_sha256) {
             return Err(err(POLICY_ERROR));
         }
-        if chain_id == 8453 && allowance.to_be_bytes()? == [0xff; 32] {
-            match (self.token.as_str(), self.mode) {
-                (BASE_WETH, AllowanceMode::Decrement) | (BASE_USDC, AllowanceMode::PreserveMax) => {
-                    return Err(err(POLICY_ERROR));
-                }
-                _ => {}
+        let expected = match (chain_id, self.code_sha256.as_str()) {
+            (8453, BASE_WETH_SHA) if self.token == BASE_WETH => AllowanceMode::PreserveMax,
+            (10, OP_WETH_SHA) | (56, BSC_WBNB_SHA) => AllowanceMode::PreserveMax,
+            (8453, BASE_USDC_SHA) | (10, OP_USDC_SHA) | (56, BSC_USDT_SHA) => {
+                AllowanceMode::Decrement
             }
+            _ => return Ok(()),
+        };
+        if self.mode != expected && allowance.to_be_bytes()? == [0xff; 32] {
+            return Err(err(POLICY_ERROR));
         }
         Ok(())
+    }
+
+    /// This pinned USDT implementation emits Approval after the input transfer.
+    pub fn emits_transfer_from_approval(&self, chain_id: u64) -> bool {
+        chain_id == 56 && self.token == BSC_USDT && self.code_sha256 == BSC_USDT_SHA
     }
 }
 
@@ -362,8 +395,28 @@ async fn run(
                 .filter(|s| digest(s) && admitted_runtime(chain, token, s))
                 .ok_or_else(|| err("EVM_RPC_TOKEN_NOT_ADMITTED"))?;
             rpc.code(token, pin, false).await?;
-            if chain == 8453 && token == BASE_USDC {
-                verify_base_usdc(&mut rpc, &control).await?;
+            match pin.as_str() {
+                BASE_USDC_SHA => {
+                    verify_usdc(
+                        &mut rpc,
+                        &control,
+                        token,
+                        IMPLEMENTATION,
+                        IMPLEMENTATION_SHA,
+                    )
+                    .await?;
+                }
+                OP_USDC_SHA => {
+                    verify_usdc(
+                        &mut rpc,
+                        &control,
+                        token,
+                        OP_IMPLEMENTATION,
+                        OP_IMPLEMENTATION_SHA,
+                    )
+                    .await?;
+                }
+                _ => {}
             }
         }
         verify_pool(&mut rpc, pool, &config.factory_code_sha256).await?;
