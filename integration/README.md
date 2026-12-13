@@ -212,7 +212,12 @@ done
     archived_base_bidirectional synthetic_base_signed_split --ignored --nocapture --test-threads=1)
   for sample in base-grid limited
   do
-    python3.11 "$tools/base_execution.py" "$out/$sample.json" "$XONE_GRID_REPORTS" "$out/$sample-exec.json" --require-http
+    python3.11 "$tools/base_execution.py" "$out/$sample.json" "$XONE_GRID_REPORTS" "$out/$sample-exec.json" \
+      --require-http --revm-input "$out/$sample-revm.json"
+    (cd dex-router && XONE_BASE_REVM_GRID="$out/$sample.json" \
+      XONE_BASE_REVM_INPUT="$out/$sample-revm.json" \
+      XONE_BASE_REVM_OUTPUT="$out/$sample-settlement.json" \
+      cargo test --locked -p xone-simulation --test base_split_replay -- --include-ignored --nocapture --test-threads=1)
   done
 )
 ```
@@ -222,6 +227,8 @@ done
 [费用参考工具](tools/acceptance/base_fee_oracle.cjs) 使用本地 `integration/.runtime/design-review/op-karst-reference/source/optimism-60360273aada79572fe2212497de578ad2fa249b/op-node/rollup/derive/jovian_upgrade_transactions.go` 中的 GasPriceOracle 和 L1Block 字节码。测试使用受控 Jovian 参数，验证费用输入编码与计算。测试的 Gas、费率、nonce、账户余额和分叉选择不代表 Base 历史区块的真实费用环境。
 
 `synthetic_base_signed_split` 单独使用测试身份和对应的 Slipstream 费率上下文，离线验证签名与原模板是否匹配。归档网格继续使用原始调用者。签名用例不计入两档八单的历史池回放，也不触发广播。
+
+`--revm-input` 导出原池账户、执行器和代币运行代码、交易与 Ganache 执行结果。导出时核对合约读取和写入的存储槽，包括首次写入前未读取的槽。除上述反向费用累计槽外，缺少原池存储值时停止。随后由 [REVM 回放](../dex-router/crates/simulation/tests/base_split_replay.rs) 从初始状态独立执行每单，检查调用者扣款、收款人到账、两个池的收付、剩余授权和未花预算，逐项与 Ganache 对照。两个引擎使用相同的受控账本和 Shanghai 规则。此处的 Gas 只用于本地执行核对，不代表 Base 网络实际收费。
 
 仅覆盖 WETH 与 USDC 的两个固定池以及普通账户直接调用。执行者和 Slipstream 费率对应的交易发起者必须一致。授权对象为该执行合约，ExactIn 按指定卖出量授权，ExactOut 按最高可支付金额授权。合约按计划顺序执行，每次只允许当前池回调扣款，未用输入留在调用者账户。代币余额、授权和执行器地址为本地模型，未部署到主网。
 

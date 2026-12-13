@@ -1,3 +1,4 @@
+pub mod base_split_replay;
 pub mod evm_fixture;
 pub mod op_transaction;
 pub mod prepared_evm;

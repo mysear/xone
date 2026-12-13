@@ -1966,6 +1966,16 @@ Base 63,180,533 复查了 35 份压缩归档与 21 份同存储根 JSON。Uniswa
 
 [统一回归](integration/artifacts/local/execution-round5.L9qDO3/suite213.log) 307 项通过、0 项失败、25 项默认忽略，其中两项网格和一项合成签名已显式通过。费用采用受控 Jovian 参数和估算 Gas。历史参考场景验证共用执行和费用逻辑，尚未证明 Base 双池交易在该高度的实际分叉、独立执行或结算。未使用真实用户签名，未广播。
 
+### 真实兑换第六轮（2026-12-13）
+
+[本地 REVM 执行](dex-router/crates/simulation/src/base_split_replay.rs) 在 Base 63,180,533 固定样本上独立编码交易，核对执行器、双池、依赖和测试账本的运行代码，按 Shanghai 规则执行原池双腿，检查执行器无残留写入。逐单核对 64 字节返回、付款人扣款、收款人到账、两池收付、授权和未用预算，记录初始镜像及存储变化摘要。镜像导出还检查首次写入前未读取的原池槽。复审增加原始网格 SHA-256 和每单四份 HTTP 构建摘要复算。旧命令因缺少新增的 `XONE_BASE_REVM_GRID` 中止，补入原文件后[上一轮网格](integration/artifacts/local/execution-round6.YPGGrW/old214.log)和[新生成网格](integration/artifacts/local/execution-round6.YPGGrW/audit214.log)均通过。
+
+[常规](integration/artifacts/local/execution-round6.YPGGrW/base-grid-audited.json)和[低预算](integration/artifacts/local/execution-round6.YPGGrW/limited-audited.json)共 8 单与 Ganache 对照，实际收付与预算一致，76 次异常检查通过。上一轮网格另复跑 8 单，新旧镜像、结算和存储变化摘要逐项相同。独立验收复算两批共 64 份 HTTP 摘要。另有[两档报价承诺检查](integration/artifacts/local/execution-round6.YPGGrW/py214.log)和[8 份变异](integration/artifacts/local/execution-round6.YPGGrW/mutation214.log)，覆盖同步篡改网格摘要、交易、预算和响应金额。
+
+反向四单仍缺 Uniswap 累计费用槽 2 的历史值。明确置零后，分别将该槽改为 1 和 256 位无符号最大值，8 次额外重放的收付、授权及剩余预算未变，存储变化摘要不同。未声明该槽时严格读取拒绝。该结果仅覆盖受控 ERC20 账本和指定的历史原池，不能证明主网实际费用状态、OP 分叉、历史成交或真实链上结算。
+
+[统一回归](integration/artifacts/local/execution-round6.YPGGrW/suite214.log) 344 项通过、0 项失败，25 项默认忽略，其中两档网格与合成签名已显式运行通过。未签署或广播真实交易。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

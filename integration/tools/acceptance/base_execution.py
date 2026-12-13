@@ -7,7 +7,7 @@ import subprocess
 
 from enriched_grid_test import canonical
 from grid_base_split import WETH, bind_grid, jobs_for, route_id
-from grid_parity import read, require
+from grid_parity import digest, read, require
 from grid_v3 import write_new
 
 
@@ -143,9 +143,41 @@ def archive_job(grid, archive, *, require_http=False):
     return job, runtimes, list(bindings.values())
 
 
-def verify(grid, archive, *, require_http=False):
-    job, runtimes, proofs = archive_job(grid, archive, require_http=require_http)
-    replay = subprocess.run(['node', Path(__file__).with_suffix('.cjs')], input=json.dumps(job),
+def export_image(path, grid_sha256, job, image, result):
+    # Ganache defaults absent slots to zero. REVM also reads a slot's original
+    # value on first SSTORE, even when there was no preceding SLOAD.
+    known = set()
+    hashes = {}
+    models = {*job['tokens'], result['executor']['target']}
+    for account in job['accounts']:
+        address = account['address'].lower()
+        if address in models or account['code'] == '0x':
+            continue
+        hashes[address] = digest(bytes.fromhex(account['code'][2:]))
+        known.update(f'{address}:0x{int(key, 16):064x}' for key, _ in account['storage'])
+    require(hashes == image['runtime_sha256']
+            and digest(bytes.fromhex(image['executor_runtime'][2:])) == result['executor']['code_sha256']
+            and digest(bytes.fromhex(image['ledger_runtime'][2:])) == result['ledger_sha256'],
+            'Base runtime commitment mismatch')
+    accumulator = '0xd0b53d9277642d899df5c87a3966a349a798f224:0x' + format(2, '064x')
+    for call, row in zip(job['calls'], result['rows'], strict=True):
+        missing = set(row['storage_reads']) - known
+        require(missing == set(row['zero_initialized_fee_growth'])
+                and missing <= (set() if call['zero'] else {accumulator}),
+                f'Unproven Base SLOAD: {sorted(missing)}')
+        missing_writes = set(row['storage_writes']) - known - missing
+        require(not missing_writes, f'Unproven Base SSTORE: {sorted(missing_writes)}')
+    payload = dict(image, grid_sha256=grid_sha256, job=job, ganache=result)
+    write_new(path, (json.dumps(payload, indent=2) + '\n').encode())
+
+
+def verify(grid, archive, *, require_http=False, revm_input=None, grid_sha256=None):
+    job, runtimes, proofs = archive_job(grid, archive, require_http=require_http or revm_input is not None)
+    command = ['node', Path(__file__).with_suffix('.cjs')]
+    if revm_input is not None:
+        require(grid_sha256, 'Base REVM export needs the original grid digest')
+        command.append('--revm-input')
+    replay = subprocess.run(command, input=json.dumps(job),
                             stdout=subprocess.PIPE, text=True, check=True, timeout=600)
     result = json.loads(replay.stdout)
     for row, source in zip(result['rows'], grid['rows'], strict=True):
@@ -169,20 +201,27 @@ def verify(grid, archive, *, require_http=False):
         if 'feeBuild' in source:
             row.update(mock_fee_build_hash=source['feeBuild']['buildHash'],
                        oracle_fee_estimate=source['feeBuild']['opFees']['estimate'])
-    return dict(result, scope='BASE_ARCHIVED_ATOMIC_SPLIT', block=job['block'], pool_sources=proofs,
-                synthetic_erc20=True, executor_deployed_on_chain=False, production=False,
-                transactions_submitted=False, passed=True)
+    result.update(scope='BASE_ARCHIVED_ATOMIC_SPLIT', block=job['block'], pool_sources=proofs,
+                  synthetic_erc20=True, executor_deployed_on_chain=False, production=False,
+                  transactions_submitted=False, passed=True)
+    if grid_sha256 is not None:
+        result['grid_sha256'] = grid_sha256
+    if revm_input is not None:
+        export_image(revm_input, grid_sha256, job, result.pop('image'), result)
+    return result
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--require-http', action='store_true',
                         help='Require default, mock-funded, mock-simulated and oracle fee HTTP builds')
+    parser.add_argument('--revm-input', type=Path,
+                        help='Export the strict REVM replay inputs and Ganache reference. Implies --require-http.')
     for name in ('grid', 'archive', 'output'):
         parser.add_argument(name, type=Path)
     args = parser.parse_args()
-    data, digest = read(args.grid)
-    payload = verify(data, args.archive, require_http=args.require_http)
-    payload['grid_sha256'] = digest
+    data, grid_sha256 = read(args.grid)
+    payload = verify(data, args.archive, require_http=args.require_http,
+                     revm_input=args.revm_input, grid_sha256=grid_sha256)
     write_new(args.output, (json.dumps(payload, indent=2) + '\n').encode())
     print('Verified four atomic Base splits, eight callbacks and twenty rejected calls.')

@@ -76,22 +76,24 @@ async function verifyFeeCalls(calls) {
   });
 }
 
-async function run(job, compiled) {
+async function run(job, compiled, exportImage) {
   const {pools, tokens, origin, recipient, calls, block} = job;
   await verifyFeeCalls(calls);
   const {abi, config, runtime, token} = compiled;
   const models = {[target]: runtime, [tokens[0]]: token, [tokens[1]]: token};
-  return withArchive(job, models, async ({raw, rpc, view, reset, trace}) => {
+  return withArchive(job, models, async ({raw, rpc, view, reset, trace, hashes}) => {
     const set = (addr, key, n) => rpc('evm_setAccountStorageAt', addr, key, word(n));
     const allowance = slot(target, slot(origin, 1));
     for (const pool of pools) for (const asset of tokens) await set(asset, slot(pool, 0), reserve);
     // eth_call discards all writes. Observe debits at the storage instruction
     // so an executor return value cannot stand in for an ERC20 balance change.
     const writes = [];
+    const archivedWrites = new Set();
     raw.on('ganache:vm:tx:step', ({data}) => {
       if (data.opcode.name !== 'SSTORE') return;
       const addr = address(data.address);
       if (tokens.includes(addr)) writes.push([addr, word(data.stack.at(-1)), BigInt(data.stack.at(-2))]);
+      else if (exportImage && addr !== target) archivedWrites.add(addr + ':' + word(data.stack.at(-1)));
     });
     const rows = [];
     for (const call of calls) {
@@ -119,6 +121,7 @@ async function run(job, compiled) {
         {data: selector('InvalidPlan')});
       reset();
       writes.length = 0;
+      archivedWrites.clear();
       const result = await view(target, bound.transaction.data);
       assert.equal(atDeadline, result, 'inclusive last execution second');
       assert.deepEqual(abi.decodeFunctionResult('execute', result).map(String), [String(dx), String(dy)]);
@@ -140,9 +143,14 @@ async function run(job, compiled) {
       rows.push({binding_hash: bound.binding_hash, spent: String(dx), received: String(dy),
         unspent: String(BigInt(budget) - dx), allowance_before: String(dx), allowance_after: '0',
         legs, call_data: data, call_result: result, inclusive_deadline_checked: timestamp, ...trace(),
+        ...(exportImage ? {storage_writes: [...archivedWrites]} : {}),
         rejected: ['allowance', 'expired', 'caller', exact ? 'max_input' : 'min_output', 'inactive_callback']});
     }
-    return {executor: config, compiler: solc.version(), ledger_sha256: codeHash(token), rows};
+    const result = {executor: config, compiler: solc.version(), ledger_sha256: codeHash(token), rows};
+    if (exportImage) {
+      result.image = {executor_runtime: runtime, ledger_runtime: token, runtime_sha256: hashes};
+    }
+    return result;
   });
 }
 
@@ -150,7 +158,7 @@ async function main() {
   const compiled = compile();
   const result = process.argv[2] === '--compile' ? compiled.config
     : process.argv[2] === '--compile-with-runtime' ? {config: compiled.config, runtime: compiled.runtime}
-    : await run(JSON.parse(fs.readFileSync(0, 'utf8')), compiled);
+    : await run(JSON.parse(fs.readFileSync(0, 'utf8')), compiled, process.argv[2] === '--revm-input');
   process.stdout.write(JSON.stringify(result) + '\n');
 }
 
