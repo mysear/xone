@@ -498,6 +498,25 @@ Ethereum 主网 Osaka、BPO1 和 BPO2 使用声明 `osaka` 的状态文件，并
 
 查看 `items[].receipt` 获取交易状态和结算信息。若该项带有 `error`，返回的是读取本页时的记录，可按签名单独重试。每次刷新消耗仿真配额，整页共享超时预算。并发写入时保留先写入的新记录，迟到的响应无法覆盖它。重复观察到相同结果时不追加日志，`updatedAtMs` 表示上次状态或证据变更时间。
 
+## 查询 BSC Pancake V3 单池回执
+
+管理员向 `POST /v1/transactions/pancake-v3/receipt` 发送仅含 `transactionHash` 的 JSON 对象。哈希为 `0x` 加 64 位小写十六进制。查询使用当前配置的 BSC 节点，无需保存的报价、签名原文或登记日志。需要配置 `api.pancake_v3_preparation`，且当前副本仍支持对应池和代币。仅处理官方单池 Router 的 type 2 ExactIn 与 ExactOut 调用。
+
+| 状态 | 节点观察结果 |
+|---|---|
+| `NOT_OBSERVED` | 未查到交易和回执。不能据此断定交易已失败。 |
+| `PENDING` | 已核对签名交易，尚未查到打包回执。 |
+| `SUCCESS` | 已核对打包交易、事件方向、整数收付及费用。 |
+| `REVERTED` | 交易回滚，收付为零，仍记录网络费。 |
+
+`swap` 给出签名交易中的付款人、收款人、池、币种和限额。已打包时，`receipt` 给出区块、耗气量、实际 Gas 单价、网络费及收付。金额按代币最小单位、费用按 wei 返回，均为十进制字符串。服务从节点取得原始交易核验签名，查询过程不签名、不广播。节点须支持 `eth_getRawTransactionByHash` 及所需的历史代码读取。
+
+对打包交易，服务按区块中的位置复算实际耗气量。非首笔会读取前一笔回执，末笔累计耗气必须等于区块总耗气。成功交易要求两条代币转账事件和一条池兑换事件。输入代币可在扣款转账前后附带一条付款人向 Router 授权的 `Approval` 事件。其他事件组合不在此入口的支持范围内。
+
+结果只具有 `NODE_OBSERVATION` 权威。事件金额不证明独立余额差，单次读取也不保证区块最终性。遇到分叉或节点响应不一致时应重新查询。
+
+从仓库根目录运行[本地签名与打包专项](crates/execution-preparation/README.md#signed-pancake-v3-execution-in-a-local-vm)后，可在同一终端运行 `node frontend/test/pancake-receipt-browser.mjs`。浏览器测试需要 Playwright 和 Chrome，使用 `XONE_PANCAKE_PREP_DIR` 中的 `pancake-receipts.json`。成交与回滚样本来自隔离虚拟机，处理中和未观察到由本地节点模拟。
+
 ## 范围与证据
 
 完整功能与未完成条件记录于上层 DEVELOPMENT_PROGRESS.md（唯一项目进度记录）。HTTP日志、重启和合成数据只能证明本地实现，不能替代Kafka事务、PG租约、真实链/协议数学、独立执行、多区HA及容量验收。

@@ -1210,6 +1210,7 @@ export function evmFeeRequest(gas, maximum, priority, budget) {
 
 const evmQuantity = n => '0x'+BigInt(n).toString(16);
 const abiWord = n => BigInt(n).toString(16).padStart(64,'0');
+const intrinsicGas=data=>data.slice(2).match(/../g).reduce((n,byte)=>n+(byte==='00'?4:16),21000);
 
 // Rebuild the exact EIP-1559 signing payload. Integer zero is the empty RLP
 // string, and the last item is an empty access list, not an empty string.
@@ -1424,7 +1425,7 @@ export async function evmPreparationMatches(p,q,fields,chain,fees) {
       !Array.isArray(p.rpcObservations)) return false;
   const {gas_limit,max_fee_per_gas,max_priority_fee_per_gas,max_network_fee}=fees;
   const reserve=BigInt(gas_limit)*BigInt(max_fee_per_gas);
-  const intrinsic=transaction.data.slice(2).match(/../g).reduce((n,byte)=>n+(byte==='00'?4:16),21000);
+  const intrinsic=intrinsicGas(transaction.data);
   if (BigInt(gas_limit)<intrinsic || BigInt(gas_limit)>15000000n || reserve>BigInt(max_network_fee) ||
       BigInt(max_fee_per_gas)<BigInt(max_priority_fee_per_gas) || BigInt(max_fee_per_gas)<BigInt(base_fee_per_gas)) return false;
   const blockers=[];
@@ -1862,6 +1863,94 @@ export const evmReceiptStates=Object.freeze({
 });
 const evmHash=value=>typeof value==='string' && value.startsWith('0x') &&
   digestHex(value.slice(2)) && BigInt(value)!==0n;
+
+export function pancakeReceiptRequest(transactionHash){
+  if (!evmHash(transactionHash)) throw new Error('请填写有效的小写交易哈希');
+  return {transactionHash};
+}
+
+// Keep only public terms for a later comparison, even after quote expiry.
+export function pancakeVerifiedTerms(quote,prepared,chain){
+  const pools=evmPreparationPools(quote,chain);
+  if (pools.length!==1 || pools[0].protocol!=='pancake-v3' || quote.chainKey!=='evm:56') return null;
+  const pool=pools[0], tx=prepared.transaction, b=quote.executionBinding;
+  return {kind:quote.kind,payer:tx.from,recipient:b.recipient,pool:pool.poolId,
+    sellToken:b.sellToken,buyToken:b.buyToken,feeTier:String(pool.execution.evmRouter.feeNumerator),
+    inputLimit:prepared.inputLimit,outputLimit:quote.minBuyAmount,deadline:String(Math.floor(b.expiresAtMs/1000)),
+    nonce:String(BigInt(tx.nonce)),gasLimit:String(BigInt(tx.gas)),maxFeePerGas:String(BigInt(tx.maxFeePerGas)),
+    maxPriorityFeePerGas:String(BigInt(tx.maxPriorityFeePerGas))};
+}
+
+export async function pancakeReceiptText(result,hash,expected){
+  function check(ok){
+    if (!ok) throw new Error('Pancake V3 回执核对失败');
+  }
+  function fields(value,keys){
+    return value && typeof value==='object' && Object.keys(value).length===keys.length &&
+      keys.every(k=>Object.hasOwn(value,k));
+  }
+  check(fields(result,['transactionHash','chainKey','status','authority','independentExecutionVerified',
+    'productionReady','swap','receipt']) && evmHash(hash) && result.transactionHash===hash &&
+    result.chainKey==='evm:56' && result.authority==='NODE_OBSERVATION' &&
+    result.independentExecutionVerified===false && result.productionReady===false);
+  const {status,swap:s,receipt:r}=result;
+  check(['NOT_OBSERVED','PENDING','SUCCESS','REVERTED'].includes(status));
+  const lines=['BSC · 单节点观察 · '+evmReceiptStates[status]+' · 未验证最终性','交易哈希 '+hash];
+  if (status==='NOT_OBSERVED') {
+    check(s===null && r===null);
+    return lines.join('\n');
+  }
+  check(fields(s,['kind','payer','recipient','pool','sellToken','buyToken','feeTier','inputLimit','outputLimit',
+    'deadline','nonce','gasLimit','maxFeePerGas','maxPriorityFeePerGas']) &&
+    ['EXACT_IN','EXACT_OUT'].includes(s.kind) && [s.payer,s.recipient,s.pool,s.sellToken,s.buyToken].every(evmAddress) &&
+    s.sellToken!==s.buyToken && unsigned64(s.feeTier) && BigInt(s.feeTier)<1000000n &&
+    [s.nonce,s.deadline,s.gasLimit].every(unsigned64) && s.deadline!=='0' && BigInt(s.nonce)<(1n<<64n)-1n &&
+    [s.inputLimit,s.outputLimit,s.maxFeePerGas,s.maxPriorityFeePerGas].every(isAmount) &&
+    [s.inputLimit,s.outputLimit].every(amount=>amount!=='0' && BigInt(amount)<(1n<<255n)) &&
+    BigInt(s.maxPriorityFeePerGas)<=BigInt(s.maxFeePerGas) &&
+    BigInt(s.maxFeePerGas)*BigInt(s.gasLimit)<(1n<<256n) &&
+    (!expected || sameJson(s,expected)));
+  const deployer='0x41ff9aa7e16b8b1a8a8dc4f0efacd93d02d071c9';
+  const excluded=[s.pool,deployer,'0x1b81d678ffb9c0263b24a97847620c99d213eb14','0x0bfbcf9fa4f9c56b0f40a671ad40e0805a091865'];
+  check([s.sellToken,s.buyToken,s.payer,s.recipient].every(a=>!excluded.includes(a)) &&
+    [s.payer,s.recipient].every(a=>a!==s.sellToken && a!==s.buyToken));
+  const {keccak256}=await import('./keccak.js');
+  const salt=keccak256('0x'+[s.sellToken,s.buyToken].sort().map(abiWord).join('')+abiWord(s.feeTier));
+  const poolHash=keccak256('0xff'+deployer.slice(2)+salt.slice(2)+
+    '6ce8eb472fa82df5469c6ab6d485f17c3ad13c8cd7af59b3d4a8026c5ce0f7e2');
+  check(s.pool==='0x'+poolHash.slice(-40));
+  const exactIn=s.kind==='EXACT_IN';
+  const amounts=exactIn?[s.inputLimit,s.outputLimit]:[s.outputLimit,s.inputLimit];
+  const data=(exactIn?'0x414bf389':'0xdb3e2198')+
+    [s.sellToken,s.buyToken,s.feeTier,s.recipient,s.deadline,...amounts,0].map(abiWord).join('');
+  const minimum=intrinsicGas(data);
+  check(BigInt(s.gasLimit)>=minimum);
+  lines.push('付款人 '+s.payer,'收款人 '+s.recipient,'交易池 '+s.pool,
+    '卖出 '+s.sellToken,'买入 '+s.buyToken,
+    (exactIn?'固定输入 ':'最高输入 ')+s.inputLimit+(exactIn?' · 最低输出 ':' · 固定输出 ')+s.outputLimit+'（最小单位）');
+  if (status==='PENDING') {
+    check(r===null);
+    return lines.join('\n');
+  }
+  check(fields(r,['blockHash','blockNumber','gasUsed','effectiveGasPrice','networkFee','spent','received']) &&
+    evmHash(r.blockHash) && unsigned64(r.blockNumber) && r.blockNumber!=='0' && unsigned64(r.gasUsed) &&
+    BigInt(r.gasUsed)>=minimum && BigInt(r.gasUsed)<=BigInt(s.gasLimit) &&
+    [r.effectiveGasPrice,r.networkFee,r.spent,r.received].every(isAmount) &&
+    BigInt(r.effectiveGasPrice)>=BigInt(s.maxPriorityFeePerGas) && BigInt(r.effectiveGasPrice)<=BigInt(s.maxFeePerGas) &&
+    BigInt(r.effectiveGasPrice)*BigInt(r.gasUsed)===BigInt(r.networkFee));
+  if (status==='SUCCESS') {
+    check(r.spent!=='0' && BigInt(r.spent)<=BigInt(s.inputLimit) && BigInt(r.received)>=BigInt(s.outputLimit) &&
+      BigInt(r.received)<(1n<<255n) &&
+      (exactIn ? r.spent===s.inputLimit : r.received===s.outputLimit));
+    lines.push('按事件核对 · 支付 '+r.spent+' · 收到 '+r.received+'（最小单位）');
+  } else {
+    check(r.spent==='0' && r.received==='0');
+    lines.push('兑换已回滚，无代币收付。');
+  }
+  lines.push('Gas 用量 '+r.gasUsed+' · 有效单价 '+r.effectiveGasPrice+' wei/Gas',
+    '网络费 '+r.networkFee+' wei','区块 '+r.blockNumber+' · '+r.blockHash);
+  return lines.join('\n');
+}
 const blockQuantity=value=>typeof value==='string' && /^0x(0|[1-9a-f][0-9a-f]{0,15})$/.test(value);
 function trackedKeys(row){
   return evmHash(row?.transactionHash) && digestHex(row.bindingHash) &&

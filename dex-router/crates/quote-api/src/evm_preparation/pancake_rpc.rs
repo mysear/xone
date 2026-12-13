@@ -4,6 +4,7 @@
 //! PANCAKE_V3_BSC_FACTORY. Production code checks their pinned SHA-256 digests.
 //! The block, balances and call returns are controlled. The optional signed
 //! replay supplies the same pool and token runtimes that it executes.
+use super::pancake_observation::Observation;
 use axum::{extract::State, routing::post, Json, Router};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -59,6 +60,7 @@ pub enum Mode {
 }
 
 struct Bank {
+    observation: Option<Observation>,
     pool: Pool,
     codes: Codes,
     anchor: Value,
@@ -87,6 +89,10 @@ impl Drop for Rpc {
 }
 
 impl Rpc {
+    pub fn observe(&self, observation: Option<Observation>) {
+        self.bank.lock().unwrap().observation = observation;
+    }
+
     pub fn expect(&self, quote: &Value, binding: &Value, mode: Mode) {
         let mut bank = self.bank.lock().unwrap();
         let tx = &binding["transaction"];
@@ -264,6 +270,10 @@ impl Bank {
 async fn handler(State(state): State<Arc<Mutex<Bank>>>, Json(req): Json<Value>) -> Json<Value> {
     let mut bank = state.lock().unwrap();
     let params = &req["params"];
+    if let Some(observation) = &mut bank.observation {
+        let result = observation.read(req["method"].as_str().unwrap(), params);
+        return Json(json!({"jsonrpc":"2.0","id":req["id"],"result":result}));
+    }
     let selector = params.as_array().unwrap().last();
     if selector.is_some_and(|s| {
         s["requireCanonical"] == true && s["blockHash"] != bank.anchor["blockHash"]
@@ -284,6 +294,7 @@ async fn handler(State(state): State<Arc<Mutex<Bank>>>, Json(req): Json<Value>) 
 pub async fn serve(pool: &Pool, snapshot: &SnapshotRef, codes: Codes, base_fee: u64) -> Rpc {
     let b = &snapshot.block;
     let bank = Arc::new(Mutex::new(Bank {
+        observation: None,
         pool: pool.clone(),
         codes,
         anchor: json!({"blockHash":b.hash,"requireCanonical":true}),

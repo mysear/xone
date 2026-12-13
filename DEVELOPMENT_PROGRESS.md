@@ -2302,6 +2302,12 @@ Base 双池与 Avalanche 单池、双跳核签请求支持 `persistBinding`。�
 
 [虚拟机专项](integration/artifacts/local/execution-round51.w8q3ji/firstvm259.log)双向 ExactIn 各支付 10000、收到 9969，双向 ExactOut 各支付 10032、收到 10000，预算剩余 51，均为原子单位。4 笔授权低于实际扣款一个单位的同交易回放全部回滚，核对写入槽位恢复与 gas 扣费。专项及[常规接口回归](integration/artifacts/local/execution-round51.w8q3ji/firstapi259.log)各通过 8 个导出样本并拒绝 356 个变造样本。[前端](integration/artifacts/local/execution-round51.w8q3ji/firstcheck259.log)127 项通过。BSC 主网状态、链特定费用、真实结算及最终性仍待现场验收。
 
+### 真实兑换第五十二轮（2026-12-13）
+
+[BSC 单池回执接口](dex-router/README.md#查询-bsc-pancake-v3-单池回执)和[前端查询](frontend/README.md#查询-bsc-单池回执)支持管理员在报价缓存清空后按交易哈希复查。Router 在当前配置与池目录下核对原始签名、双向限额、合约代码、打包块、事件及累计耗气，重读区块和回执。页面区分未观察到、处理中、成交和回滚，可带入最近核签哈希。授权事件只允许输入转账前后的一条匹配记录。单节点事件金额没有独立余额或最终性证明，未广播交易。
+
+[本地 VM 与接口](integration/artifacts/local/execution-round52.gGctCd/splitvm260.log)清空报价后匹配 16 份四态观察、12 个授权与耗气对照并拒绝 96 个异常响应。成交与回滚来自本地打包，其他状态由测试节点构造。[浏览器](integration/artifacts/local/execution-round52.gGctCd/splitvm260-browser/result.json)核对 16 份回执、迟到结果取消和费用异常，独立验收拒绝 176 个变造样本。[前端](integration/artifacts/local/execution-round52.gGctCd/finalcheck260.log)132 项与[登记回归](integration/artifacts/local/execution-round52.gGctCd/finalregister260/result.json)通过。并行测试曾两次在授权撤销检查时报价过期。将各故障注入改用独立报价，保留 5 秒期限和正常核签至撤销的同一报价后，[两轮](integration/artifacts/local/execution-round52.gGctCd/splitapi260.log)[并发回归](integration/artifacts/local/execution-round52.gGctCd/verifyapi260.log)均通过 34 项。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

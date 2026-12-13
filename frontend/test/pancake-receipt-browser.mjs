@@ -1,0 +1,98 @@
+/** Replay the sanitized HTTP observations exported by pancake_prepared_signed_vm. */
+import assert from 'node:assert/strict';
+import {mkdir,readFile,writeFile} from 'node:fs/promises';
+import {createRequire} from 'node:module';
+import path from 'node:path';
+import {fileURLToPath} from 'node:url';
+import {evmReceiptStates} from '../src/model.js';
+
+const {chromium}=createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE||'playwright');
+const frontend=fileURLToPath(new URL('../',import.meta.url));
+const output=process.env.XONE_BROWSER_OUTPUT||path.join(frontend,'../integration/artifacts/local/pancake-receipt-browser');
+await mkdir(output,{recursive:true});
+const rows=JSON.parse(await readFile(path.join(process.env.XONE_PANCAKE_PREP_DIR,'pancake-receipts.json'),'utf8'));
+assert.equal(rows.length,16);
+for(const status of ['NOT_OBSERVED','PENDING','SUCCESS','REVERTED'])
+  assert.equal(new Set(rows.filter(r=>r.status===status).map(r=>r.transactionHash)).size,4);
+const origin='http://127.0.0.1:18472',token='local-admin',endpoint='/v1/transactions/pancake-v3/receipt';
+const browser=await chromium.launch({headless:true,channel:process.env.XONE_CHROME_CHANNEL||'chrome'});
+const calls=[],unexpected=[],errors=[];
+try{
+  const page=await browser.newPage({viewport:{width:390,height:844},locale:'zh-CN'});
+  page.setDefaultTimeout(6000);
+  page.on('pageerror',error=>errors.push(error.message));
+  let reply;
+  await page.route('**/*',async route=>{
+    const req=route.request(),url=new URL(req.url()),name=url.pathname;
+    if(url.origin===origin){
+      if(name==='/favicon.ico')return route.fulfill({status:204});
+      if(['/', '/src/app.js','/src/model.js','/src/wallet.js','/src/keccak.js','/src/styles.css'].includes(name))
+        return route.fulfill({path:path.join(frontend,name==='/'?'index.html':name)});
+      if(name==='/v1/quote-options'||name==='/alt/v1/quote-options')
+        return route.fulfill({json:{chains:[{chainKey:'evm:56',ready:false,pools:[],tokens:[]}],limits:{maxHops:4}}});
+      if(req.method()==='POST'&&name===endpoint&&reply){
+        const {json,wait}=reply;
+        reply=null;
+        calls.push({body:req.postDataJSON(),admin:req.headers().authorization==='Bearer '+token});
+        if(wait) await wait;
+        return route.fulfill({json});
+      }
+    }
+    unexpected.push(req.method()+' '+name);
+    await route.abort();
+  });
+  await page.addInitScript(({origin,token})=>sessionStorage.setItem('xone-api-token:'+origin,token),{origin,token});
+  await page.goto(origin+'/?api='+encodeURIComponent(origin));
+  await page.waitForFunction(()=>document.querySelector('#healthBadge').textContent==='已连接');
+  await page.uncheck('#autoRefresh');
+  await page.click('#pancakeReceipt summary');
+  const input=page.locator('#pancakeHash'),button=page.locator('#pancakeLookup'),result=page.locator('#pancakeResult');
+  await input.fill('0x00');
+  await button.click();
+  assert.match(await result.innerText(),/有效的小写/);
+  assert.equal(calls.length,0);
+  for(const row of rows){
+    const {transactionHash,status,receipt}=row;
+    await input.fill(transactionHash);
+    reply={json:row};
+    await button.click();
+    await result.filter({hasText:evmReceiptStates[status]}).waitFor();
+    assert.deepEqual(calls.at(-1),{body:{transactionHash},admin:true});
+    const message=await result.innerText();
+    assert(message.includes(transactionHash) && message.includes('未验证最终性'));
+    if(receipt) assert(message.includes('网络费 '+receipt.networkFee+' wei') && message.includes(receipt.blockHash));
+    else assert(!message.includes('网络费'));
+    if(status==='SUCCESS') assert(message.includes('支付 '+receipt.spent+' · 收到 '+receipt.received));
+    if(status==='REVERTED') assert(message.includes('无代币收付'));
+    assert(await result.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+  }
+  const success=rows.find(r=>r.status==='SUCCESS');
+  await input.fill(success.transactionHash);
+  reply={json:{...success,receipt:{...success.receipt,networkFee:'0'}}};
+  await button.click();
+  await result.filter({hasText:'核对失败'}).waitFor();
+  for(const field of ['#pancakeHash','#apiBase']){
+    let release;
+    reply={json:success,wait:new Promise(resolve=>{release=resolve;})};
+    await input.fill(success.transactionHash);
+    const started=page.waitForRequest(req=>req.url()===origin+endpoint);
+    await button.click();
+    await started;
+    const aborted=page.waitForEvent('requestfailed',req=>req.url()===origin+endpoint);
+    await page.fill(field,field==='#apiBase'?origin+'/alt':'0x'+'66'.repeat(32));
+    release();
+    await aborted;
+    assert.equal(await result.textContent(),'');
+    assert(await button.isEnabled());
+  }
+  assert.equal(await input.inputValue(),'');
+  assert.equal(calls.length,19);
+  assert.deepEqual(errors,[]);
+  assert.deepEqual(unexpected,[]);
+  const report={passed:true,controlledRouter:true,vmObservations:rows.length,feeMismatchRejected:true,
+    cancelledRequests:2,broadcasts:0};
+  await writeFile(path.join(output,'result.json'),JSON.stringify(report,null,2)+'\n');
+  console.log(JSON.stringify(report));
+}finally{
+  await browser.close();
+}

@@ -15,6 +15,7 @@ mod base_settlement;
 pub(super) mod base_split;
 pub(super) mod lfj;
 mod native_simulation;
+pub(super) mod pancake;
 mod rpc_fixture;
 mod source_state;
 pub(super) mod tracked;

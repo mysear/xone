@@ -1,5 +1,5 @@
 import {createWalletRegistry,connectWallet,signPreparedTransaction} from './wallet.js';
-import {evmRegistrationRecord, observationMatches, evmRegistrationFees, evmRegistrationRequest, evmRegistrationPreview, evmRegistrationRequestSigned, evmRegistrationResult, evmTrackedPageMatches, evmReceiptText, evmReceiptStates, receiptStates as states, trackedPageMatches, trackedReceiptMatches, executionBindingMatches, executionBindingRows, headPolicy, encodeQuoteRequest, parseQuoteResponse, quoteFreshnessMatches, quoteFreshnessRows, quoteRequest, quoteStateMessage, quoteBudgetText, retryAfterSeconds, quoteVerificationMatches, quoteFeesMatch, quoteFeeRows, sharedSingleRouteRows, orderedSingleRouteRows, solanaSingleRouteRows, quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, tridentBuildAvailable, tridentBuildMatches, singleBuildAvailable, singleBuildMatches, encodeTransactionTemplate, estimateCandidatePools, poolQuoteModes, poolCombinationText, poolSnapshotPath, poolSnapshotMatches, snapshotView, snapshotHistoryGaps, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, solanaPreparationMatches, solanaPriorityText, solanaAtomicPreparationAvailable, solanaAtomicPreparationMatches, solanaAtomicSimulationAvailable, preparedSignatureRequest, preparedSignatureMatches, evmPreparationPools, evmPreparationMatches, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=pancake-readback';
+import {pancakeReceiptRequest, pancakeReceiptText, pancakeVerifiedTerms, evmRegistrationRecord, observationMatches, evmRegistrationFees, evmRegistrationRequest, evmRegistrationPreview, evmRegistrationRequestSigned, evmRegistrationResult, evmTrackedPageMatches, evmReceiptText, evmReceiptStates, receiptStates as states, trackedPageMatches, trackedReceiptMatches, executionBindingMatches, executionBindingRows, headPolicy, encodeQuoteRequest, parseQuoteResponse, quoteFreshnessMatches, quoteFreshnessRows, quoteRequest, quoteStateMessage, quoteBudgetText, retryAfterSeconds, quoteVerificationMatches, quoteFeesMatch, quoteFeeRows, sharedSingleRouteRows, orderedSingleRouteRows, solanaSingleRouteRows, quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, tridentBuildAvailable, tridentBuildMatches, singleBuildAvailable, singleBuildMatches, encodeTransactionTemplate, estimateCandidatePools, poolQuoteModes, poolCombinationText, poolSnapshotPath, poolSnapshotMatches, snapshotView, snapshotHistoryGaps, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, solanaPreparationMatches, solanaPriorityText, solanaAtomicPreparationAvailable, solanaAtomicPreparationMatches, solanaAtomicSimulationAvailable, preparedSignatureRequest, preparedSignatureMatches, evmPreparationPools, evmPreparationMatches, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=pancake-receipt';
 const $ = id => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 const state = {metadata:{chains:[]}, optionsSeq:0, quoteSeq:0, prepareSeq:0, estimating:false, estimate:null, quote:null, preparation:null, transactionTemplate:null, independent:null, independentAbort:null, timer:null, debounce:null, optionsAbort:null, quoteAbort:null, prepareAbort:null};
@@ -713,6 +713,11 @@ $('preparedCheck').addEventListener('click',async()=>{
     await checkPreparation(p,q);
     if(!current()) return;
     if(!preparedSignatureMatches(p,hash,response)) throw new Error();
+    const terms=pancakeVerifiedTerms(q,p,chain());
+    if(terms){
+      pancakeVerified={hash,terms};
+      $('pancakeUseVerified').hidden=false;
+    }
     status.textContent=`签名和交易模板一致 · 付款人 ${response.signer} · 交易哈希 ${hash} · 未登记、未广播。`;
   }catch{
     // Never render a remote error that could echo the signed transaction.
@@ -880,6 +885,7 @@ function connectionChanged() {
   clearReceiptContext();
   resetHistory();
   resetEvmHistory();
+  clearPancakeReceipt();
   clearRegistration();
   state.optionsAbort?.abort();
   invalidate();
@@ -1167,6 +1173,57 @@ $('walletSubmit').addEventListener('click',async()=>{
 
 // This panel follows externally signed builds only. Keep its cursor and node
 // observations separate from both the current quote and the Solana wallet.
+let pancakeVerified=null,pancakePending=null;
+const pancakeHash=$('pancakeHash'),pancakeResult=$('pancakeResult'),pancakeLookup=$('pancakeLookup');
+function cancelPancakeLookup(){
+  pancakePending?.abort();
+  pancakePending=null;
+  pancakeLookup.disabled=false;
+  pancakeResult.textContent='';
+}
+function clearPancakeReceipt(){
+  cancelPancakeLookup();
+  pancakeVerified=null;
+  pancakeHash.value='';
+  $('pancakeUseVerified').hidden=true;
+}
+for(const id of ['apiBase','apiToken']) $(id).addEventListener('input',clearPancakeReceipt);
+window.addEventListener('pagehide',clearPancakeReceipt);
+pancakeHash.addEventListener('input',cancelPancakeLookup);
+$('pancakeUseVerified').addEventListener('click',()=>{
+  if(!pancakeVerified) return;
+  cancelPancakeLookup();
+  pancakeHash.value=pancakeVerified.hash;
+});
+pancakeLookup.addEventListener('click',async()=>{
+  const connection=connectionRevision,hash=pancakeHash.value;
+  if(pancakePending || connection.key!==connectionKey()) return;
+  let body;
+  try{body=pancakeReceiptRequest(hash);}
+  catch(error){pancakeResult.textContent=error.message;return;}
+  const controller=new AbortController();
+  const current=()=>pancakePending===controller && connection===connectionRevision &&
+    connection.key===connectionKey() && pancakeHash.value===hash;
+  pancakePending=controller;
+  pancakeLookup.disabled=true;
+  pancakeResult.textContent='正在查询 BSC 节点…';
+  try{
+    const result=await request('/v1/transactions/pancake-v3/receipt',{
+      method:'POST',body:JSON.stringify(body),signal:controller.signal,isCurrent:current
+    });
+    if(!current()) return;
+    const text=await pancakeReceiptText(result,hash,pancakeVerified?.hash===hash?pancakeVerified.terms:null);
+    if(current()) pancakeResult.textContent=text;
+  }catch{
+    if(current()) pancakeResult.textContent='回执查询或核对失败，请检查管理权限、交易哈希和节点状态。';
+  }finally{
+    if(pancakePending===controller){
+      pancakePending=null;
+      pancakeLookup.disabled=false;
+    }
+  }
+});
+
 const evmHistory={cursors:[],page:null,pending:null};
 const evmChain=$('evmHistoryChain'), evmStatus=$('evmHistoryStatus'), evmDetail=$('evmHistoryReceipt');
 const evmItems=$('evmHistoryItems'), evmChecks=$('evmHistoryChecks');

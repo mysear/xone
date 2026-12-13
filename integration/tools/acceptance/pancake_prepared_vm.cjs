@@ -211,7 +211,7 @@ async function run({pool, timestamp, cases}) {
         stage = 'mining';
         writes.clear();
         const c = {balances, signedTransaction, hash:transactionHash};
-        const {block, rows:[{receipt, before, after}]} = await mineOrders(
+        const {block, rows:[{transaction, receipt, before, after}]} = await mineOrders(
           rpc, new Map([[transactionHash, {c, success}]]), timestamp);
         stage = 'settlement';
         assert.equal(block.parentHash, parent.hash);
@@ -244,6 +244,14 @@ async function run({pool, timestamp, cases}) {
         } else {
           Object.assign(results.at(-1), {revertGasUsed:String(gas), revertFee:String(fee)});
         }
+        // mineOrders already stripped the signature components. Keep the
+        // canonical block and receipt together before reverting this branch.
+        const code = {};
+        for (const [addr, expectedCode] of contracts) {
+          code[addr] = await rpc('eth_getCode', addr, block.number);
+          assert.equal(code[addr], expectedCode);
+        }
+        results.at(-1)[success ? 'mined' : 'reverted'] = {transaction, receipt, block, code};
         await rpc('miner_start');
         assert(await rpc('evm_revert', checkpoint));
       }
