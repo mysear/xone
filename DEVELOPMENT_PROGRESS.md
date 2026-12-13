@@ -2739,6 +2739,14 @@ Pancake V3 准备单、Base Slipstream 单池与双池拆单、Avalanche LFJ 单
 
 附加的 LFJ 原池回放未通过。[专项日志](integration/artifacts/local/execution-round114.l5HLpi/f114lfj.log)中的 Rust 签名与登记已通过，随后 `lfj_execution.cjs` 在读入历史报告时停止。[固定摘要](integration/tools/acceptance/lfj_commitment.py)以 `b677c2f6` 开头，第 91 轮归档摘要以 `7558ea16` 开头。快照和首笔请求一致，完整报告的来源关联仍须核实，未更改原校验条件。
 
+### 真实兑换第一百一十五轮（2026-12-14）
+
+[LFJ 单池回放](integration/README.md#avalanche-lfj-单池交易回放)增加显式固定输入模式，沿用 14 组回放中已固定的 Avalanche 区块、池、请求和实收量摘要，核对来源及历史缺口。VM 读取时再次验证报告摘要，记录本次网格、快照及输入摘要。原件模式仍拒绝与旧摘要不符的报告。第 114 轮缺失的原件仍未取得。
+
+在高度 101,598,757 [重新运行正常解析器与 Router](integration/artifacts/local/execution-round115.Rqmie4/f115replay/r01-public-lfj115-Rqmie4/fixed-replay-report.json)，状态证明、交易收据根、原合约和 getter 回放通过，公网请求为零。[第 91 轮归档配第 114 轮网格](integration/artifacts/local/execution-round115.Rqmie4/f115archive/lfj-exec.json)和[本轮重新生成的快照与交易](integration/artifacts/local/execution-round115.Rqmie4/f115fresh/lfj-exec.json)各通过 6 笔执行、42 个拒绝场景和 7 项专项测试。两次快照一致，每笔实付、实收、剩余额度、零退款及价格档变动一致，覆盖跨档和反向 ExactOut 多收 1 个最小单位。两次报价期限、交易载荷与绑定摘要有差异，分别核对各自的执行计划。每笔固定块和受控最新头调用在归档池状态上的写入一致。
+
+独立复核通过。另核对 14 份归档的输入摘要和 4 项网格对照测试。通用计划测试有 7 项因缺少整套 EVM 与 Bank 资料跳过。回放使用本地账本和受控账户，未验证主网实际成交、共识与最终性。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

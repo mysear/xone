@@ -1,22 +1,40 @@
 """Authenticate the six fixed LFJ requests and reconstruct their FAST plans."""
+import argparse
 import json
 from hashlib import sha256
 from pathlib import Path
 import sys
 
 from grid_commitment import _hash, _require, _route, _verify
+from grid_parity import fixed_input_digest, parse_json
 
 
+DEPLOYMENT = 'avalanche-lfj-v21'
 REPORT_SHA = 'b677c2f68f77b944c1dac8617cf2dc49fc0a00a555c43e6267d6219ba3486634'
 PROTOCOL_VIEW = 'bf5a319bd4fae738a6f4b4137d4ff435b8ee316aee02817c8f29e7ddb9c265d9'
 
 
-def verify_lfj(grid, directory):
-    raw = (Path(directory) / 'avalanche-lfj-v21' / 'report.json').read_bytes()
-    _require(sha256(raw).hexdigest() == REPORT_SHA, 'LFJ report')
-    report = json.loads(raw)
+def verify_lfj(grid, directory, *, fixed_inputs=False):
+    raw = (Path(directory) / DEPLOYMENT / 'report.json').read_bytes()
+    report_sha = sha256(raw).hexdigest()
+    _require(fixed_inputs is True or report_sha == REPORT_SHA, 'LFJ report')
+    report = parse_json(raw)
+    input_sha = fixed_input_digest(DEPLOYMENT, report)
     snapshot = report['parser_baseline']['body']
-    _require(_hash(grid['snapshot']) == _hash(snapshot), 'LFJ snapshot')
+    if fixed_inputs:
+        # The shared pin covers the reference and all pools. Bind the rest of
+        # this snapshot explicitly; the process logs do not authenticate it.
+        block = snapshot['reference']['block']
+        anchor = dict(height=block['number_or_slot'], hash=block['hash'])
+        _require(type(report['schema_version']) is int and report['schema_version'] == 1 and
+                 report['chain'] == 'avalanche' and report['profile'] == 'lfj-lb-v21' and
+                 _hash(report['fixed_H']) == _hash(anchor), 'LFJ identity')
+        metadata = {k: v for k, v in snapshot.items() if k not in ('reference', 'pools')}
+        expected = {'source': 'CURRENT_CHAIN_STATE', 'history_gaps': [
+            {'from': 1, 'to': anchor['height'] - 1, 'reason': 'HEAD_FIRST_HISTORY_DECOUPLED'}]}
+        _require(_hash(metadata) == _hash(expected), 'LFJ snapshot metadata')
+    snapshot_sha = _hash(snapshot)
+    _require(_hash(grid['snapshot']) == snapshot_sha, 'LFJ snapshot')
     pool, = snapshot['pools']
     forward = report['quote_request']
     reverse = dict(forward, sellToken=pool['token1'], buyToken=pool['token0'],
@@ -66,7 +84,17 @@ def verify_lfj(grid, directory):
                 _require(all(checked[k] == v for k, v in build.items() if k not in {
                     'authority', 'deploymentVerified', 'callerBalance', 'callerApproval', 'blockers'
                 }), 'LFJ RPC changed template')
+    return dict(mode='fixed-inputs' if fixed_inputs else 'original-report',
+                report_sha256=report_sha, original_report=report_sha == REPORT_SHA,
+                fixed_inputs_sha256=input_sha, snapshot_sha256=snapshot_sha)
 
 
 if __name__ == '__main__':
-    verify_lfj(json.load(sys.stdin), sys.argv[1])
+    cli = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    cli.add_argument('directory', type=Path)
+    cli.add_argument('--fixed-inputs', action='store_true',
+                     help='Verify a fresh replay against the fixed input pin without claiming original report identity')
+    args = cli.parse_args()
+    raw_grid = sys.stdin.buffer.read()
+    evidence = verify_lfj(parse_json(raw_grid), args.directory, fixed_inputs=args.fixed_inputs)
+    print(json.dumps(dict(evidence, grid_sha256=sha256(raw_grid).hexdigest())))

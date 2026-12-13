@@ -16,6 +16,25 @@ const target = '0x0000000000000000000000000000000000002180';
 const sha = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
 const selector = name => ethers.utils.id(name + '()').slice(0, 10);
 
+function verifyPreparation(build, request, dx) {
+    const {caller, sellToken: token} = request;
+    assert.equal(build.authority, 'QUOTE_PLAN');
+    assert.equal(build.executionAdapterVersion, 'xone-lfj-single/1');
+    assert.equal(build.quoteKind, request.kind);
+    assert.equal(build.requiresSignature, true);
+    assert.deepEqual(build.executorFee, {amount: '0', recipient: null});
+    for (const key of ['deploymentVerified', 'signed', 'submitted', 'verified', 'ready',
+        'productionReady', 'independentExecutionVerified']) {
+        assert.equal(build[key], false);
+    }
+    assert.deepEqual(build.blockers, ['INDEPENDENT_EXECUTION_REQUIRED', 'DEPLOYMENT_UNVERIFIED',
+        'CALLER_BALANCE_REQUIRED', 'CALLER_APPROVAL_REQUIRED', 'NATIVE_FEES_UNVERIFIED']);
+    const funding = {token, owner: caller, requiredInput: String(dx), authority: 'QUOTE_PLAN', status: 'UNKNOWN'};
+    assert.deepEqual(build.callerBalance, {...funding, observedBalance: null});
+    assert.deepEqual(build.callerApproval, {...funding, observedAllowance: null, additionalApprovalNative: null,
+        bindingHash: build.bindingHash, spender: target, scope: 'CALLER_ERC20_ALLOWANCE_FOR_QUOTED_INPUT'});
+}
+
 function verifyRpc(rpc, build, dx, dy, budget, header) {
     const {funding, simulation, call} = rpc;
     for (const checked of [funding, simulation]) {
@@ -134,14 +153,19 @@ async function run(grid, compiled, archive, requireHttp) {
         const limit = BigInt(q.minBuyAmount);
         const surplus = exact ? dy - BigInt(request.buyAmount) : 0n;
         assert(budget >= dx && dy >= limit && limit > 0n);
+        assert.equal(q.refund, '0');
         if (exact) {
             assert.equal(limit.toString(), request.buyAmount);
+            assert.equal(q.buyAmount, request.buyAmount);
+            assert.equal(q.maxSellAmount, String(dx));
+            assert.equal(q.inputBudget, String(budget));
             assert.equal(q.requiredSellAmount, String(dx));
             assert.equal(q.unusedInputBudget, String(budget - dx));
             assert.equal(q.outputSurplus, String(surplus));
             const input = await pair.getSwapIn(limit, zero);
             assert.deepEqual(input.slice(0, 2).map(String), [String(dx), '0']);
         } else {
+            assert.equal(q.sellAmount, request.sellAmount);
             assert.equal(dx, budget);
         }
         const output = await pair.getSwapOut(dx, zero);
@@ -152,6 +176,7 @@ async function run(grid, compiled, archive, requireHttp) {
         const encode = changes => abi.encodeFunctionData('execute', Object.assign([...args], changes));
         const data = encode({});
         const binding = build.binding;
+        verifyPreparation(build, request, dx);
         assert.equal(build.quoteId, q.quoteId);
         assert.equal(build.planHash, q.planHash);
         assert.deepEqual(build.snapshotRef, q.snapshotRef);
@@ -195,15 +220,30 @@ async function run(grid, compiled, archive, requireHttp) {
             await set(asset, mapping(id, 0), reserve[asset]);
         }
         const atDeadline = await call(encode({6: s.timestamp}));
-        reads.clear();
-        writes.length = 0;
-        executed.clear();
+        const trace = async tx => {
+            reads.clear();
+            writes.length = 0;
+            executed.clear();
+            const result = await rpc('eth_call', tx, 'latest');
+            assert.equal(result, atDeadline);
+            assert(executed.has(id) && executed.has(s.implementation));
+            for (const key of reads) assert(installed.has(key), 'missing LFJ state ' + key);
+            return result;
+        };
         // Replay exactly the transaction seen at the HTTP simulation boundary.
-        const result = checked ? await rpc('eth_call', measured.call[0], 'latest') : await call(build.transaction.data);
-        assert.equal(result, atDeadline);
+        const result = await trace(checked ? measured.call[0] : {to: target, from: caller, data, gas: '0xb71b00'});
         assert.deepEqual(abi.decodeFunctionResult('execute', result).map(String), [String(dx), String(dy)]);
-        assert(executed.has(id) && executed.has(s.implementation));
-        for (const key of reads) assert(installed.has(key), 'missing LFJ state ' + key);
+        if (measured?.latest) {
+            // The controlled next head retains the same pool image. Replay its
+            // complete type-2 call, including the lower gas cap, on that image.
+            const fixedWrites = writes.slice();
+            const tx = measured.latestCall[0];
+            await rpc('evm_setAccountNonce', caller, tx.nonce);
+            await rpc('evm_setAccountBalance', caller, ethers.utils.hexValue(BigInt(measured.latest.callerNativeBalance)));
+            assert.equal(await trace(tx), result);
+            assert.deepEqual(writes, fixedWrites, 'LFJ latest settlement changed');
+            checked.latest_writes_matched = true;
+        }
         const record = (asset, slot, amount) => {
             assert.deepEqual(writes.filter(([a, k]) => a === asset && k === slot).map(w => w[2]), [amount]);
         };
@@ -217,12 +257,15 @@ async function run(grid, compiled, archive, requireHttp) {
         record(id, word(5), zero ? packed(paid, delivered) : packed(delivered, paid));
         const changedBins = writes.filter(([a, k]) => a === id && bins.has(k)).map(([, k]) => bins.get(k));
         assert(changedBins.length && new Set(changedBins).size === changedBins.length);
-        rows.push({kind: request.kind, swap_for_y: zero, binding_hash: binding.binding_hash,
+        rows.push({kind: request.kind, swap_for_y: zero, quote_id: q.quoteId, plan_hash: q.planHash,
+            execution_binding_hash: q.executionBindingHash, binding_hash: binding.binding_hash,
+            input_budget: String(budget), refund: q.refund,
             rpc: checked,
             spent: String(dx), received: String(dy), output_surplus: String(surplus),
             unspent: String(budget - dx), allowance_before: String(dx), allowance_after: '0',
             bins: changedBins, slots_read: reads.size, call_data: data, call_result: result, rejected});
     }
+    assert.equal(rows.length, 6);
     assert.equal(combinations.size, 4);
     assert(rows.some(r => r.bins.length > 1), 'missing cross-bin execution');
     assert(rows.some(r => BigInt(r.output_surplus) > 0n), 'missing output surplus');
@@ -238,15 +281,31 @@ async function main() {
     if (process.argv[2] === '--compile-with-runtime') {
         return console.log(JSON.stringify({config: compiled.config, runtime: compiled.runtime}));
     }
-    const [file, directory, output, flag] = process.argv.slice(2);
-    assert(process.argv.length === 5 || (process.argv.length === 6 && ['--require-http', '--require-latest'].includes(flag)));
+    const [file, directory, output, ...flags] = process.argv.slice(2);
+    const fixed = flags.includes('--fixed-inputs');
+    const latest = flags.includes('--require-latest');
+    const http = flags.includes('--require-http');
+    assert(file && directory && output && flags.every(flag =>
+        ['--require-http', '--require-latest', '--fixed-inputs'].includes(flag)) &&
+        new Set(flags).size === flags.length && !(latest && http), 'invalid LFJ replay arguments');
     const raw = fs.readFileSync(file);
     // Preserve integers wider than JS Number when rebuilding canonical hashes.
-    execFileSync('python3.11', [path.join(__dirname, 'lfj_commitment.py'), directory], {input: raw});
+    const args = [path.join(__dirname, 'lfj_commitment.py'), directory];
+    if (fixed) args.push('--fixed-inputs');
+    const provenance = JSON.parse(execFileSync('python3.11', args, {input: raw, encoding: 'utf8'}));
+    assert.equal(provenance.mode, fixed ? 'fixed-inputs' : 'original-report');
+    assert.equal(provenance.grid_sha256, sha(raw), 'LFJ grid changed');
+    assert.match(provenance.report_sha256, /^[0-9a-f]{64}$/);
+    assert.match(provenance.fixed_inputs_sha256, /^[0-9a-f]{64}$/);
+    assert.match(provenance.snapshot_sha256, /^[0-9a-f]{64}$/);
+    assert.equal(typeof provenance.original_report, 'boolean');
+    if (!fixed) assert.equal(provenance.original_report, true);
     const grid = JSON.parse(raw);
-    if (flag === '--require-latest') assert(grid.rows.every(row => row.rpc?.latest), 'missing LFJ latest preflight');
-    const result = await withLfjArchive(directory, archive => run(grid, compiled, archive, Boolean(flag)));
-    result.grid_sha256 = sha(raw);
+    if (latest) assert(grid.rows.every(row => row.rpc?.latest), 'missing LFJ latest preflight');
+    const result = await withLfjArchive(directory, archive => run(grid, compiled, archive, http || latest),
+        provenance.report_sha256);
+    result.grid_sha256 = provenance.grid_sha256;
+    result.provenance = provenance;
     fs.writeFileSync(output, JSON.stringify(result, null, 2) + '\n', {flag: 'wx'});
     console.log('Verified ' + result.rows.length + ' LFJ swaps and ' +
         result.rows.reduce((n, row) => n + row.rejected.length, 0) + ' rejected calls.');

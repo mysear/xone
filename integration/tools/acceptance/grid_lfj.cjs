@@ -98,8 +98,12 @@ async function install(provider, pool, prestate) {
     return {pair, installed};
 }
 
-async function withLfjArchive(directory, run) {
+async function withLfjArchive(directory, run, expectedReportDigest) {
     const raw = fs.readFileSync(path.join(directory, id, 'report.json'));
+    const reportDigest = sha(raw);
+    if (expectedReportDigest !== undefined) {
+        assert.equal(reportDigest, expectedReportDigest, 'LFJ report changed');
+    }
     const report = JSON.parse(raw);
     const snapshot = report.parser_baseline.body;
     assert.equal(report.id, id);
@@ -121,7 +125,7 @@ async function withLfjArchive(directory, run) {
     try {
         const {pair, installed} = await install(new ethers.providers.Web3Provider(transport), pool, prestate);
         return await run({transport, pair, installed, pool, snapshot, archiveDigest,
-            reportDigest: sha(raw), sourceDigest: sha(source)});
+            reportDigest, sourceDigest: sha(source)});
     } finally {
         await transport.disconnect();
     }

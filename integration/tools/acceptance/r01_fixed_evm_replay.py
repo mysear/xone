@@ -21,6 +21,7 @@ TOOLS = Path(__file__).resolve().parent
 HISTORY = BASE / 'evm-continuation-v2'
 NORMAL = BASE / 'evm-normal-v4'
 ETHEREUM_ARCHIVE = 'ethereum-uniswap-26511767.tar.gz'
+LFJ_ARCHIVE = 'avalanche-lfj-v21-101598757.tar.gz'
 ETHEREUM_V3_QUOTER = {
     'path': 'integration/test/source/deployment-catalog/evidence/ethereum-uniswap-v3-quoter-26511767.json',
     'sha256': 'e46c57a9592600c24338a5e21a8e5e9e242a8a931947433c6800560041c2f856',
@@ -37,7 +38,7 @@ ARCHIVES = {
     'base-v3-aerodrome-v2-63180533.tar.gz': 'a4978ab541680182016564b6ed37dd6758acc49740169611ea7bad2512280493',
     'op-arbitrum-fixed-2026-11-28.tar.gz': 'd461ed5e2c3e698d247107f3814ff1a3cce562b7957cb3e428d093047ced31f3',
     'avalanche-uniswap-v3-101597996.tar.gz': '9de2500bc750f8428d89e93cda26ee3bb09741d543cba63c65774328d950e85f',
-    'avalanche-lfj-v21-101598757.tar.gz': 'f654014552fc0a2bad187beff4fd9adc111d40423b274b3201cd427a3bf87c35',
+    LFJ_ARCHIVE: 'f654014552fc0a2bad187beff4fd9adc111d40423b274b3201cd427a3bf87c35',
     'bsc-pancake-v3-136166651.tar.gz': '167e36ec2217ef40498ac0c9e6cc78aeaebcd4fa897a9aa3dfae9943075cc5fe',
 }
 
@@ -121,11 +122,11 @@ def invoke(args, log, timeout, cwd=ROOT, env=None):
                        check=True, timeout=timeout, cwd=cwd, env=env)
 
 
-def replay_blocks(out):
+def replay_blocks(out, deployments=DEPLOYMENTS):
     proofs = {}
     original_cases = {}
     receipt_inputs = []
-    for entry in DEPLOYMENTS:
+    for entry in deployments:
         if entry.block in proofs:
             continue
         block = HISTORY / entry.block
@@ -150,6 +151,8 @@ def replay_blocks(out):
     invoke(['go', 'test', '-count=1', '-v', './internal/chain/evm',
             '-run', '^TestPublicCatalogFixedReceiptRoot$'], receipt_log, 120,
            cwd=ROOT / 'chain-parser-go', env=env)
+    require('--- PASS: TestPublicCatalogFixedReceiptRoot (' in receipt_log.read_text(),
+            'FIXED_RECEIPT_REPLAY')
     return proofs, original_cases, reference(receipt_log)
 
 
@@ -237,7 +240,8 @@ def replay_deployment(entry, replay_paths, out, parser, router):
 
 
 def main():
-    cli = argparse.ArgumentParser(description=__doc__)
+    cli = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    cli.add_argument('--lfj-only', action='store_true', help='Replay only Avalanche LFJ v2.1 at height 101598757')
     cli.add_argument('--out', type=Path, required=True)
     cli.add_argument('--parser-bin', type=Path, required=True)
     cli.add_argument('--router-bin', type=Path, required=True)
@@ -251,30 +255,38 @@ def main():
             out.name.startswith('r01-public-') and not out.exists(), 'FIXED_REPLAY_OUTPUT')
     compiler = load_json(ROOT / 'integration/config/r01-evm-helper-compiler.json')
     read_blob(ROOT, compiler['blob'])
-    for filename, digest in ARCHIVES.items():
-        unpack(BASE / 'evidence' / filename, digest)
+    deployments = DEPLOYMENTS
+    if args.lfj_only:
+        deployments = tuple(entry for entry in DEPLOYMENTS if entry.name == 'avalanche-lfj-v21')
+        require(len(deployments) == 1, 'FIXED_LFJ_DEPLOYMENT')
+    for filename in ([LFJ_ARCHIVE] if args.lfj_only else ARCHIVES):
+        unpack(BASE / 'evidence' / filename, ARCHIVES[filename])
     replay_paths = NORMAL / out.name
     require(not replay_paths.exists(), 'FIXED_REPLAY_WORKSPACE')
     out.mkdir(parents=True)
     replay_paths.mkdir()
-    signed_swap_log = out / 'ethereum-uniswap-v3-signed-swap.log'
-    signed_swap_test = 'TestUniswapV3MinedMainnetReverseSwap'
-    invoke(['go', 'test', '-race', '-count=1', '-v', './internal/chain/evm',
-            '-run', f'^{signed_swap_test}$'], signed_swap_log, 120, cwd=ROOT / 'chain-parser-go')
-    require(f'--- PASS: {signed_swap_test} (' in signed_swap_log.read_text(),
-            'FIXED_SIGNED_SWAP_REPLAY')
-    proofs, original_cases, receipts = replay_blocks(out)
+    if not args.lfj_only:
+        signed_swap_log = out / 'ethereum-uniswap-v3-signed-swap.log'
+        signed_swap_test = 'TestUniswapV3MinedMainnetReverseSwap'
+        invoke(['go', 'test', '-race', '-count=1', '-v', './internal/chain/evm',
+                '-run', f'^{signed_swap_test}$'], signed_swap_log, 120, cwd=ROOT / 'chain-parser-go')
+        require(f'--- PASS: {signed_swap_test} (' in signed_swap_log.read_text(),
+                'FIXED_SIGNED_SWAP_REPLAY')
+    proofs, original_cases, receipts = replay_blocks(out, deployments)
     entries = []
-    for entry in DEPLOYMENTS:
+    for entry in deployments:
         original = original_cases[entry.block][entry.name]
         require(original['passed'] and original['actual_net_recipient'] == entry.amount,
                 'FIXED_REFERENCE_DELTA:' + entry.name)
         entries.append({'id': entry.name, 'chain': entry.chain, 'height': entry.height,
                         'amount_atomic': entry.amount, 'state_proof': proofs[entry.block],
                         **replay_deployment(entry, replay_paths, out, parser, router)})
-    report = {'passed': True, 'scope': 'fixed_block_gross_recipient_differential',
-              'receipts': receipts, 'ethereum_uniswap_v3_signed_swap_replay': reference(signed_swap_log),
-              'deployments': entries}
+    report = {'passed': True, 'scope': 'fixed_block_gross_recipient_differential', 'receipts': receipts}
+    if args.lfj_only:
+        report['scope'] = 'avalanche_lfj_v21_only_fixed_block_gross_recipient_differential'
+    else:
+        report['ethereum_uniswap_v3_signed_swap_replay'] = reference(signed_swap_log)
+    report['deployments'] = entries
     write_new(out / 'fixed-replay-report.json', (json.dumps(report, indent=2) + '\n').encode())
 
 

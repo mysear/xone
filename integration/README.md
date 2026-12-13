@@ -300,6 +300,18 @@ done
 
 ### Avalanche LFJ 单池交易回放
 
+默认模式要求历史 `avalanche-lfj-v21/report.json` 的完整 SHA-256 与 `lfj_commitment.py` 中的原件摘要一致。重新运行解析器与 Router 会产生新的运行记录。需要复验固定业务输入时，可以从仓库根目录单独重放 Avalanche 高度 101,598,757。
+
+```sh
+work=$(mktemp -d "$PWD/integration/artifacts/local/lfj-replay.XXXXXX")
+export XONE_GRID_REPORTS="$work/r01-public-${work##*/}"
+python3.11 -B integration/tools/acceptance/r01_fixed_evm_replay.py --lfj-only \
+  --out "$XONE_GRID_REPORTS" --parser-bin chain-parser-go/bin/chain-parser-go \
+  --router-bin dex-router/target/debug/dex-router
+```
+
+对重新生成的报告，在下方 `lfj_execution.cjs` 执行命令的 `--require-latest` 后追加 `--fixed-inputs`，并在运行 Python 测试前设置 `export XONE_LFJ_FIXED_INPUTS=1 XONE_LFJ_VM="$out/lfj-exec.json"`。此模式复用 `grid_parity.py` 的区块引用、池、正向请求和原合约实收量摘要，另核对链身份、快照来源和历史缺口。输出 `provenance` 记录实际报告、快照、固定输入和六笔交易网格的摘要。`original_report=false` 表示未匹配历史原件。这个模式只验收固定输入与本次执行，不能证明旧报告中的进程日志或二进制身份。
+
 使用前述固定网格的 `XONE_GRID_REPORTS` 目录和本地 Solidity、Ganache 依赖，从仓库根目录执行。脚本使用 Avalanche 高度 101,598,757 的 WAVAX/USDC 克隆合约、实现合约和已归档存储值。测试代币只模拟余额、转账与授权，执行规则使用 Shanghai。测试不会向链上发送交易。
 
 ```sh

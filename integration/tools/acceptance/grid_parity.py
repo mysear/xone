@@ -5,6 +5,7 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
 import subprocess
@@ -53,24 +54,42 @@ def unique(pairs):
     return obj
 
 
+def finite_number(value):
+    number = float(value)
+    require(math.isfinite(number), 'non-finite JSON number')
+    return number
+
+
+def parse_json(raw):
+    return json.loads(raw.decode('utf-8'), object_pairs_hook=unique,
+                      parse_float=finite_number, parse_constant=finite_number)
+
+
 def read(path):
     raw = path.read_bytes()
-    return json.loads(raw, object_pairs_hook=unique), digest(raw)
+    return parse_json(raw), digest(raw)
+
+
+def fixed_input_digest(name, report):
+    """Authenticate the fixed regression inputs, independently of per-run diagnostics."""
+    body = report['parser_baseline']['body']
+    data = [body['reference'], body['pools'], report['quote_request'], report['original_VM_recipient_delta']]
+    actual = digest(json.dumps(data, sort_keys=True, separators=(',', ':'), allow_nan=False).encode())
+    require(report['id'] == name and actual == PINS[name], 'fixed input mismatch')
+    return actual
 
 
 def archives(directory, errors):
     result = {}
-    for name, pin in PINS.items():
+    for name in PINS:
         try:
             a, sha = read(directory / name / 'report.json')
+            fixed_input_digest(name, a)
             body = a['parser_baseline']['body']
-            data = [body['reference'], body['pools'], a['quote_request'], a['original_VM_recipient_delta']]
-            actual = digest(json.dumps(data, sort_keys=True, separators=(',', ':')).encode())
-            require(a['id'] == name and actual == pin, 'fixed input mismatch')
             pool, = body['pools']
             key = pool['chain_key'], pool['pool_id']
             require(key not in result, 'duplicate archived pool')
-            result[key] = (name, sha, pool, body['reference'], a['quote_request'], str(data[-1]))
+            result[key] = (name, sha, pool, body['reference'], a['quote_request'], str(a['original_VM_recipient_delta']))
         except INVALID as exc:
             errors.append(f'{name}: {exc}')
     return result
