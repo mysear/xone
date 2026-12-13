@@ -2221,6 +2221,9 @@ fn failure(e: xone_domain::Error) -> HttpError {
         | "PREPARATION_OPTIONS_UNSUPPORTED"
         | "PREPARATION_QUOTE_INVALID"
         | "PREPARATION_SIMULATION_FEE_MISMATCH"
+        | "EVM_PANCAKE_V3_ROUTER_NATIVE_BALANCE"
+        | "EVM_PANCAKE_V3_SETTLEMENT_MISMATCH"
+        | "PANCAKE_LM_POOL_UNSUPPORTED"
         | "PREPARATION_SIMULATION_AMOUNT_MISMATCH" => StatusCode::UNPROCESSABLE_ENTITY,
         code if code.starts_with("EVM_RPC_")
             || code.starts_with("EVM_NODE_RECEIPT_")

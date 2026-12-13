@@ -1256,6 +1256,9 @@ function routerTransaction(q,pools) {
   let selector,words;
   if (pancake) {
     if (pools.length!==1 || q.chainKey!=='evm:56' || executor.target!=='0x1b81d678ffb9c0263b24a97847620c99d213eb14' ||
+        executor.factory!=='0x0bfbcf9fa4f9c56b0f40a671ad40e0805a091865' ||
+        executor.code_sha256!=='4697892c533f4b891875765d28fc24cfccf579834f41644c139e7a4986a08566' ||
+        executor.factory_code_sha256!=='d897214b5c44a04cf1e9be8546eaa60afd4bf29ad9ab17c16db40fa6c2c89d00' ||
         executor.adapter_version!=='pancake-v3/bsc-official-swap-router-single-1' ||
         !Number.isInteger(meta.feeNumerator) || meta.feeNumerator<0 || meta.feeNumerator>=1000000) return null;
     selector=exactOut?'0xdb3e2198':'0x414bf389';
@@ -1292,17 +1295,68 @@ async function routerBindingMatches(bound,q,fields,pools,router,chain) {
   return sameJson(bound,{...body,binding_hash:bound.binding_hash}) && await executionDigest(body)===bound.binding_hash;
 }
 
+async function pancakeReadsMatch(reads,rows,anchor,tx,pool) {
+  const {executor,feeNumerator,pancakeGetterHash}=pool.execution.evmRouter;
+  const {poolId,token0,token1}=pool;
+  const wbnb='0xbb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c';
+  const control=rows.find(row=>row?.method==='eth_getBalance' && row.result?.rpcError===true)?.params?.[1];
+  if (!evmHash(control?.blockHash) || control.blockHash===anchor.blockHash ||
+      !sameJson(control,{blockHash:control.blockHash,requireCanonical:true}) ||
+      !reads('eth_getBlockByNumber',['0x0',false],1,r=>r?.number==='0x0' &&
+        r.hash==='0x0d21840abff46b96c84b2ac9e10e4f5cdaeb5693cb665db62a2f3b02d2d57b5b')) return false;
+  for (const [method,...args] of [
+    ['eth_getBalance',tx.from],['eth_getTransactionCount',tx.from],['eth_getCode',tx.to],
+    ['eth_getStorageAt',executor.factory,'0x0'],['eth_call',{from:tx.from,to:tx.to,data:'0xc45a0155'}]
+  ]) {
+    if (!reads(method,[...args,control],1,r=>sameJson(r,{rpcError:true}))) return false;
+  }
+  const call=(to,data,predicate)=>reads('eth_call',[{from:tx.from,to,data},anchor],1,predicate);
+  const word=(to,data,n)=>call(to,data,r=>r==='0x'+abiWord(n));
+  if (!word(tx.to,'0xd5f39488','0x41ff9aa7e16b8b1a8a8dc4f0efacd93d02d071c9') || // deployer
+      !word(tx.to,'0x4aa4a4fc',wbnb) ||
+      !word(poolId,'0xc45a0155',executor.factory) || !word(poolId,'0x0dfe1681',token0) ||
+      !word(poolId,'0xd21220a7',token1) || !word(poolId,'0x540d4918',0) || // lmPool
+      !reads('eth_getStorageAt',[poolId,'0x10008',anchor],1,r=>r==='0x'+abiWord(0)) ||
+      !word(poolId,'0xddca3f43',feeNumerator)) return false;
+  for (const [a,b] of [[token0,token1],[token1,token0]]) {
+    if (!word(executor.factory,'0x1698ee82'+[a,b,feeNumerator].map(abiWord).join(''),poolId)) return false;
+  }
+  // Compare the exact slot0, liquidity, protocol fees, growth and current
+  // observation with the quote options. Signed ABI fields are sign-extended.
+  const words=[];
+  const getter=(data,count,signed)=>call(poolId,data,r=>{
+    if (typeof r!=='string' || r.length!==2+64*count || !/^0x[0-9a-f]+$/.test(r)) return false;
+    for (let i=0;i<count;i++){
+      const n=BigInt('0x'+r.slice(2+64*i,66+64*i));
+      words.push(String(i===signed?BigInt.asIntN(256,n):n));
+    }
+    return true;
+  });
+  return getter('0x3850c7bd',7,1) && getter('0x1a686502',1) && getter('0x1ad8b03b',2) &&
+    getter('0xf3058399',1) && getter('0x46141319',1) && getter('0x252c09d7'+abiWord(words[2]),4,1) &&
+    pancakeGetterHash===await executionDigest(words);
+}
+
 // Check the actual funding reads against the same block and caller. This
 // verifies response consistency, without claiming independent RPC consensus.
 async function observedFundingMatches(rows,q,f,tx,pancakeReady,gas,pools) {
   const block=q.snapshotRef.block, anchor={blockHash:block.hash,requireCanonical:true};
+  const pancake=pools[0].protocol==='pancake-v3', matched=new Set();
   function reads(method,params,count,predicate) {
     const values=rows.filter(r=>r?.method===method && sameJson(r.params,params));
+    if (pancake) for (const row of values) matched.add(row);
     return values.length===count && values.every(r=>predicate(r.result));
   }
   const equals=target=>value=>value===target;
   const {executor}=pools[0].execution.evmRouter;
   const pins=new Map([[executor.target,executor.code_sha256],[executor.factory,executor.factory_code_sha256]]);
+  if (pancake) {
+    const pool=pools[0], digest=pool.execution.evmRouter.pancakePoolCodeSha256;
+    if (pins.has(pool.poolId) || !digestHex(digest) || !await pancakeReadsMatch(reads,rows,anchor,tx,pool)) return false;
+    pins.set(pool.poolId,digest);
+    if (f.sell_token==='0xbb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c' &&
+        !reads('eth_getBalance',[tx.to,anchor],1,r=>r==='0x0')) return false;
+  }
   for (const pool of pools) {
     for (const token of [pool.token0,pool.token1]) {
       const digest=pool.execution.evmRouter.tokenCodeSha256[token];
@@ -1324,6 +1378,7 @@ async function observedFundingMatches(rows,q,f,tx,pancakeReady,gas,pools) {
   const height=evmQuantity(block.number_or_slot);
   const headers=rows.filter(r=>r?.method==='eth_getBlockByNumber' && sameJson(r.params,[height,false]));
   const header=headers[0]?.result;
+  if (pancake) for (const row of headers) matched.add(row);
   if (headers.length!==2 || !sameJson(header,headers[1].result) || header?.number!==height ||
       header.hash!==block.hash || header.parentHash!==block.parent_hash ||
       !isHeight(block.timestamp_ms) || BigInt(block.timestamp_ms)%1000n!==0n ||
@@ -1339,7 +1394,8 @@ async function observedFundingMatches(rows,q,f,tx,pancakeReady,gas,pools) {
     call('0x70a08231'+abiWord(f.caller),f.token_balance) &&
     call('0xdd62ed3e'+abiWord(f.caller)+abiWord(f.spender),f.allowance) &&
     (!pancakeReady || reads('eth_call',[{from:tx.from,to:tx.to,data:tx.data,value:'0x0',gas:evmQuantity(gas)},anchor],
-      1,equals('0x'+abiWord(q.kind==='EXACT_OUT'?q.consumedIn:q.grossBuyAmount))));
+      1,equals('0x'+abiWord(q.kind==='EXACT_OUT'?q.consumedIn:q.grossBuyAmount)))) &&
+    (!pancake || matched.size===rows.length);
 }
 
 async function checkedRouter(bound,q,fields,chain) {

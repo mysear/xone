@@ -120,6 +120,32 @@ pub(super) fn describe_router(api: &Api, pool: &Pool) -> Result<Value> {
     });
     if pancake {
         meta["pancakePoolHash"] = hash(pool)?.into();
+        let state = pool.v3.as_ref().ok_or_else(missing)?;
+        let fees = state.swap_fees.as_ref().ok_or_else(missing)?;
+        let oracle = state.oracle.as_ref().ok_or_else(missing)?;
+        let latest = &oracle.latest_observation;
+        meta["pancakePoolCodeSha256"] = json!(state.code_sha256);
+        // Only commit the getter words observed by pancake_v3_pool, in ABI
+        // order per call, without sending the tick ledger to the browser.
+        meta["pancakeGetterHash"] = hash(&[
+            state.sqrt_price_x96.to_string(),
+            state.tick.to_string(),
+            oracle.observation_index.to_string(),
+            oracle.observation_cardinality.to_string(),
+            oracle.observation_cardinality_next.to_string(),
+            state.fee_protocol.to_string(),
+            "1".to_owned(), // unlocked
+            state.liquidity.to_string(),
+            fees.protocol_fees0.to_string(),
+            fees.protocol_fees1.to_string(),
+            fees.fee_growth_global0_x128.to_string(),
+            fees.fee_growth_global1_x128.to_string(),
+            latest.block_timestamp.to_string(),
+            latest.tick_cumulative.clone(),
+            latest.seconds_per_liquidity_cumulative_x128.to_string(),
+            "1".to_owned(), // initialized
+        ])?
+        .into();
     }
     Ok(meta)
 }

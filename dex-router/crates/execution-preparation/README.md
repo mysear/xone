@@ -45,6 +45,10 @@ allowance. Call count, aggregate response bytes and total duration are bounded;
 redirects, retries and number-based state-read fallbacks are disabled. Errors do
 not contain the provider URL or server error messages. An unpredictable unknown
 block control checks balance/nonce/code/storage/call selector methods.
+For Router02 and Pancake V3, each of the five reads must reject the unknown
+hash explicitly. Successful replies and unrelated RPC errors both stop
+preparation. A provider that uses an unrecognized error format will also fail
+this check. The public observation keeps only an error marker.
 
 This produces `HASH_PINNED_RPC_OBSERVATION` evidence. It does not verify consensus,
 a current hardfork fee model, full L2 fees, or independent execution. The server
@@ -77,3 +81,26 @@ review the new preparation before signing.
 The endpoint neither stores nor broadcasts the signed bytes. It does not
 refresh balances, allowance or nonce, attest chain-specific fees, enable a
 simulation worker for Pancake, or establish settlement.
+
+### Pancake V3 local replay
+
+The [Pancake V3 preparation test](../quote-api/src/evm_preparation/tests.rs)
+uses the BSC SwapRouter and factory runtime bytes in
+[`test/fixtures/evm/pancake-v3`](../../test/fixtures/evm/pancake-v3).
+These came from read-only `eth_getCode` calls at `latest` on
+`https://bsc-dataseed.bnbchain.org` on 2026-12-13. Their SHA-256 digests
+match the executor identity pinned in the execution plan. The loopback
+provider returns controlled pool, token, account and call results. The
+fixture checks the preparation protocol and signature binding, without
+executing the downloaded bytecode or establishing a BSC historical state.
+
+Run from the repository root with an empty output directory. The first
+command inside the subshell exports ready and allowance-blocked responses for
+both token directions and quote kinds. The frontend check mutates the
+observations and recomputes the response hashes before checking rejection.
+
+```sh
+export XONE_PANCAKE_PREP_DIR="$(mktemp -d)"
+(cd dex-router && cargo test --locked -p xone-quote-api --lib -- evm_preparation) &&
+  node frontend/test/pancake-preparation.mjs
+```

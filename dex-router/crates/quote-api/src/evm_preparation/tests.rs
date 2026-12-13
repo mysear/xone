@@ -5,79 +5,36 @@ use xone_domain::{scope_hash, v3};
 #[path = "../../tests/support/prepared_signing.rs"]
 mod prepared_signing;
 
-// Exercise the signature boundary with the actual bound Pancake calldata
-// and a synthetic fee envelope. No live BSC funding observation is implied.
-async fn verify_pancake_cache(
-    api: &Api,
-    quote: &Value,
-    binding: &Value,
-    key: &secp256k1::SecretKey,
-) {
-    use alloy_rlp::{Encodable, Header};
-    let tx = &binding["transaction"];
-    let bytes = |field: &str| hex::decode(&tx[field].as_str().unwrap()[2..]).unwrap();
-    let mut fields = Vec::new();
-    for n in [56u64, 1, 2, 3, 500_000] {
-        n.encode(&mut fields);
-    }
-    bytes("to").as_slice().encode(&mut fields);
-    0u8.encode(&mut fields);
-    bytes("data").as_slice().encode(&mut fields);
-    fields.push(0xc0);
-    let mut wire = vec![2];
-    Header {
-        list: true,
-        payload_length: fields.len(),
-    }
-    .encode(&mut wire);
-    wire.extend(fields);
-    let wire = format!("0x{}", hex::encode(wire));
-    let request = prepared_signing::signed_request(&json!({"unsignedTransaction":wire}), key);
-    let digest = hash(&wire).unwrap();
-    let prepared = Prepared::store(
-        api,
-        digest.clone(),
-        "f".repeat(64),
-        Payload::VerifyOnly(wire),
-    )
-    .unwrap();
-    assert!(prepared.worker_input().is_err());
-    let id = quote["quoteId"].as_str().unwrap();
-    if quote["kind"] == "EXACT_OUT" {
-        api.exact_out_cache
-            .lock()
-            .unwrap()
-            .get_mut(id)
-            .unwrap()
-            .evm_preparation = Some(prepared);
-    } else {
-        api.cache
-            .lock()
-            .unwrap()
-            .get_mut(id)
-            .unwrap()
-            .evm_preparation = Some(prepared);
+#[path = "pancake_rpc.rs"]
+mod pancake_rpc;
+use pancake_rpc::Mode;
+
+async fn post(api: &Api, uri: &str, payload: &Value, authorized: bool) -> (StatusCode, Value) {
+    let mut request = HttpRequest::post(uri).header("content-type", "application/json");
+    if authorized {
+        request = request.header("authorization", format!("Bearer {}", api.config.token));
     }
     let response = api
         .handler()
         .oneshot(
-            HttpRequest::post(format!("/v1/quotes/{id}/preparations/{digest}/verify-evm"))
-                .header("authorization", format!("Bearer {}", api.config.token))
-                .header("content-type", "application/json")
-                .body(axum::body::Body::from(request.to_string()))
+            request
+                .body(axum::body::Body::from(payload.to_string()))
                 .unwrap(),
         )
         .await
         .unwrap();
     let status = response.status();
-    let verified: Value =
-        serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
-    assert_eq!(status, StatusCode::OK, "{:?}", verified["error"]);
-    assert_eq!(verified["signer"], tx["from"]);
-    assert_eq!(verified["transactionHash"], request["transactionHash"]);
-    assert_eq!(verified["signatureVerified"], true);
-    assert_eq!(verified["submitted"], false);
-    assert_eq!(verified["productionReady"], false);
+    let json =
+        serde_json::from_slice(&to_bytes(response.into_body(), 2 << 20).await.unwrap()).unwrap();
+    (status, json)
+}
+
+#[test]
+fn pancake_native_router_balance_error_maps_to_unprocessable() {
+    assert_eq!(
+        failure(err("EVM_PANCAKE_V3_ROUTER_NATIVE_BALANCE")).status,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
 }
 
 // A controlled no-LM execution profile, not a claim about a deployed pool.
@@ -121,10 +78,7 @@ async fn pancake_router_binds_both_single_directions() {
         }))
         .unwrap(),
     );
-    let tokens = BTreeMap::from([
-        (pool.token0.clone(), "11".repeat(32)),
-        (pool.token1.clone(), "22".repeat(32)),
-    ]);
+    let tokens = pancake_rpc::set_codes(&mut pool);
     let mut snapshot: Snapshot =
         serde_json::from_str(include_str!("../../../../test/fixtures/evm/baseline.json")).unwrap();
     snapshot.reference.block.chain_key = pancake_v3::CHAIN.into();
@@ -137,7 +91,8 @@ async fn pancake_router_binds_both_single_directions() {
     config.config.routing.max_state_age_ms = 315360000000;
     config.config.chains[0].key = pancake_v3::CHAIN.into();
     config.config.chains[0].genesis_hash = pancake_v3::GENESIS.into();
-    config.config.chains[0].rpc_urls = vec!["http://127.0.0.1:8545".into()];
+    let rpc = pancake_rpc::serve(&pool, &snapshot.reference).await;
+    config.config.chains[0].rpc_urls = vec![rpc.url.clone()];
     config.config.api.pancake_v3_preparation = Some(xone_config::PancakeV3PreparationConfig {
         token_code_sha256: tokens.clone(),
         timeout_ms: 5000,
@@ -163,57 +118,138 @@ async fn pancake_router_binds_both_single_directions() {
     let router = &chain["pools"][0]["execution"]["evmRouter"];
     assert_eq!(router["pancakePoolHash"], hash(&pool).unwrap());
     let (key, caller) = prepared_signing::identity();
-    for exact_out in [false, true] {
-        let mut request = json!({
-            "chainKey":pancake_v3::CHAIN, "caller":caller, "recipient":format!("0x{:040x}",52),
-            "slippageBps":50,"verification":"FAST","constraints":{"maxHops":1},
-            "sellToken":pool.token0,"buyToken":pool.token1
-        });
-        let (quote, binding, name) = if exact_out {
-            request["kind"] = "EXACT_OUT".into();
-            request["buyAmount"] = "10000".into();
-            request["maxSellAmount"] = "20000".into();
-            let q = api
-                .quote_exact_out(serde_json::from_value(request.clone()).unwrap())
-                .await
+    let fees = json!({"gas_limit":"500000","max_fee_per_gas":"3000000000",
+        "max_priority_fee_per_gas":"1000000000","max_network_fee":"1500000000000000"});
+    for (sell, buy, direction) in [
+        (&pool.token0, &pool.token1, "forward"),
+        (&pool.token1, &pool.token0, "reverse"),
+    ] {
+        for exact_out in [false, true] {
+            let mut request = json!({
+                "chainKey":pancake_v3::CHAIN, "caller":caller, "recipient":format!("0x{:040x}",52),
+                "slippageBps":50,"verification":"FAST","constraints":{"maxHops":1},
+                "sellToken":sell,"buyToken":buy
+            });
+            let (quote, binding, name) = if exact_out {
+                request["kind"] = "EXACT_OUT".into();
+                request["buyAmount"] = "10000".into();
+                request["maxSellAmount"] = "20000".into();
+                let q = api
+                    .quote_exact_out(serde_json::from_value(request.clone()).unwrap())
+                    .await
+                    .unwrap();
+                let cache = api.exact_out_cache.lock().unwrap();
+                let c = &cache[q["quoteId"].as_str().unwrap()];
+                let bound = pancake_v3::bind_exact_out(&c.plan, &c.view.pools, &tokens).unwrap();
+                assert_eq!(q["maxSellAmount"], json!(bound.required_input()));
+                assert!(bound.transaction().data.starts_with("0xdb3e2198"));
+                (q, bound.public_binding().unwrap(), "pancake-exact-out")
+            } else {
+                request["kind"] = "EXACT_IN".into();
+                request["sellAmount"] = "10000".into();
+                let q = api
+                    .quote(serde_json::from_value(request.clone()).unwrap())
+                    .await
+                    .unwrap();
+                let cache = api.cache.lock().unwrap();
+                let c = &cache[q["quoteId"].as_str().unwrap()];
+                let bound = pancake_v3::bind_exact_in(&c.plan, &c.view.pools, &tokens).unwrap();
+                assert_eq!(q["sellAmount"], json!(bound.required_input()));
+                assert!(bound.transaction().data.starts_with("0x414bf389"));
+                (q, bound.public_binding().unwrap(), "pancake-exact-in")
+            };
+            let mut body = binding.clone();
+            body["binding_hash"] = "".into();
+            assert_eq!(binding["binding_hash"], hash(&body).unwrap());
+            assert_eq!(binding["executor"], router["executor"]);
+            assert_eq!(binding["pool_state_hash"], router["pancakePoolHash"]);
+            let id = quote["quoteId"].as_str().unwrap();
+            let prepare = format!("/v1/quotes/{id}/prepare-evm");
+            let capture = |prepared: &Value, state: &str| {
+                if let Some(dir) = std::env::var_os("XONE_PANCAKE_PREP_DIR") {
+                    let kind = if exact_out { "out" } else { "in" };
+                    let file = std::fs::File::create_new(
+                        std::path::PathBuf::from(dir)
+                            .join(format!("pancake-{kind}-{direction}-{state}.json")),
+                    )
+                    .unwrap();
+                    serde_json::to_writer(file,&json!({"quote":quote,"request":request,"chain":chain,"fees":fees,"prepared":prepared})).unwrap();
+                }
+            };
+            for (mode, error) in [
+                (Mode::ControlError, "EVM_RPC_METHOD_FAILED"),
+                (Mode::Lm, "PANCAKE_LM_POOL_UNSUPPORTED"),
+                (Mode::Mismatch, "EVM_PANCAKE_V3_SETTLEMENT_MISMATCH"),
+                (Mode::NonceChanged, "PREPARATION_EVM_NONCE_CHANGED"),
+            ] {
+                rpc.expect(&quote, &binding, mode);
+                let (status, rejected) = post(&api, &prepare, &fees, true).await;
+                assert_eq!(rejected["error"], error);
+                assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+                assert!(rejected.get("unsignedTransaction").is_none());
+            }
+            rpc.expect(&quote, &binding, Mode::Ready);
+            let before = rpc.swap_calls();
+            let (status, p) = post(&api, &prepare, &fees, true).await;
+            assert_eq!(status, StatusCode::OK, "{:?}", p["error"]);
+            assert_eq!(rpc.swap_calls(), before + 1);
+            assert_eq!(p["ready"], true);
+            assert_eq!(p["binding"], binding);
+            assert_eq!(
+                p["rpcPreparation"]["rpc_observation"]["sameCalldataReturnChecked"],
+                true
+            );
+            assert_eq!(p["transaction"]["data"], binding["transaction"]["data"]);
+            assert_eq!(p["productionReady"], false);
+            capture(&p, "ready");
+            let selected = preparation::select(&api, id).unwrap();
+            assert!(selected.prepared().unwrap().worker_input().is_err());
+            let digest = p["preparationHash"].as_str().unwrap();
+            let path = format!("/v1/quotes/{id}/preparations/{digest}/verify-evm");
+            let signed = prepared_signing::signed_request(&p, &key);
+            assert_eq!(
+                post(&api, &path, &signed, false).await.0,
+                StatusCode::UNAUTHORIZED
+            );
+            let (status, verified) = post(&api, &path, &signed, true).await;
+            assert_eq!(status, StatusCode::OK, "{:?}", verified["error"]);
+            assert_eq!(
+                verified,
+                json!({"quoteId":id,"preparationHash":digest,
+            "transactionHash":signed["transactionHash"],"signer":caller,
+            "signatureVerified":true,"templateMatched":true,"submitted":false,"productionReady":false})
+            );
+            rpc.expect(&quote, &binding, Mode::Allowance);
+            let before = rpc.swap_calls();
+            let (status, blocked) = post(&api, &prepare, &fees, true).await;
+            assert_eq!(status, StatusCode::OK, "{:?}", blocked["error"]);
+            assert_eq!(blocked["ready"], false);
+            assert_eq!(blocked["blockers"], json!(["EVM_APPROVAL_REQUIRED"]));
+            assert_eq!(
+                blocked["rpcPreparation"]["rpc_observation"]["sameCalldataReturnChecked"],
+                false
+            );
+            assert!(blocked["unsignedTransaction"].is_null() && blocked["transaction"].is_null());
+            assert_eq!(rpc.swap_calls(), before);
+            capture(&blocked, "allowance");
+            let (status, expired) = post(&api, &path, &signed, true).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(expired["error"], "EVM_PREPARATION_UNKNOWN_OR_REPLACED");
+            if direction != "forward" {
+                continue;
+            }
+            if let Some(dir) = std::env::var_os("XONE_API_EVM_PREPARATION_DIR") {
+                let file = std::fs::File::create_new(
+                    std::path::PathBuf::from(dir).join(format!("{name}.json")),
+                )
                 .unwrap();
-            let cache = api.exact_out_cache.lock().unwrap();
-            let c = &cache[q["quoteId"].as_str().unwrap()];
-            let bound = pancake_v3::bind_exact_out(&c.plan, &c.view.pools, &tokens).unwrap();
-            assert_eq!(q["maxSellAmount"], json!(bound.required_input()));
-            assert!(bound.transaction().data.starts_with("0xdb3e2198"));
-            (q, bound.public_binding().unwrap(), "pancake-exact-out")
-        } else {
-            request["kind"] = "EXACT_IN".into();
-            request["sellAmount"] = "10000".into();
-            let q = api
-                .quote(serde_json::from_value(request.clone()).unwrap())
-                .await
-                .unwrap();
-            let cache = api.cache.lock().unwrap();
-            let c = &cache[q["quoteId"].as_str().unwrap()];
-            let bound = pancake_v3::bind_exact_in(&c.plan, &c.view.pools, &tokens).unwrap();
-            assert_eq!(q["sellAmount"], json!(bound.required_input()));
-            assert!(bound.transaction().data.starts_with("0x414bf389"));
-            (q, bound.public_binding().unwrap(), "pancake-exact-in")
-        };
-        let mut body = binding.clone();
-        body["binding_hash"] = "".into();
-        assert_eq!(binding["binding_hash"], hash(&body).unwrap());
-        assert_eq!(binding["executor"], router["executor"]);
-        assert_eq!(binding["pool_state_hash"], router["pancakePoolHash"]);
-        verify_pancake_cache(&api, &quote, &binding, &key).await;
-        if let Some(dir) = std::env::var_os("XONE_API_EVM_PREPARATION_DIR") {
-            let file = std::fs::File::create_new(
-                std::path::PathBuf::from(dir).join(format!("{name}.json")),
-            )
-            .unwrap();
-            serde_json::to_writer(
-                file,
-                &json!({"quote":quote,"binding":binding,"request":request,
+                serde_json::to_writer(
+                    file,
+                    &json!({"quote":quote,"binding":binding,"request":request,
                 "chain":chain,"caller":caller}),
-            )
-            .unwrap();
+                )
+                .unwrap();
+            }
         }
     }
 }

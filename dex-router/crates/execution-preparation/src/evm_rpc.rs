@@ -1306,9 +1306,7 @@ async fn resolve(
             json!([{"from":context.caller,"to":executor.target,"data":"0xc45a0155"},control]),
         ),
     ] {
-        if rpc.exchange(method, params).await?.is_ok() {
-            return Err(err("EVM_RPC_HASH_SELECTOR_IGNORED"));
-        }
+        rpc.require_unknown_block(method, params).await?;
     }
     rpc.code(&context.caller, "", true).await?;
     rpc.code(&executor.target, &executor.code_sha256, false)

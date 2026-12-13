@@ -1,0 +1,287 @@
+//! Controlled JSON-RPC for the single, no-LM Pancake V3 preparation fixture.
+//! The router and factory are the lowercase eth_getCode results retrieved from
+//! https://bsc-dataseed.bnbchain.org at "latest" on 2026-12-13 for ROUTER and
+//! PANCAKE_V3_BSC_FACTORY. Production code checks their pinned SHA-256 digests.
+//! The block, pool, token code, balances and call returns are synthetic.
+use axum::{extract::State, routing::post, Json, Router};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+};
+use xone_domain::{v3::PANCAKE_V3_BSC_FACTORY as FACTORY, Pool, SnapshotRef};
+use xone_execution_plan::pancake_v3::{DEPLOYER, GENESIS, ROUTER, WBNB};
+
+const ROUTER_CODE: &str = include_str!("../../../../test/fixtures/evm/pancake-v3/router.hex");
+const FACTORY_CODE: &str = include_str!("../../../../test/fixtures/evm/pancake-v3/factory.hex");
+const POOL: &str = "0x60005000";
+const TOKEN0: &str = "0x60015000";
+const TOKEN1: &str = "0x60025000";
+
+pub fn set_codes(pool: &mut Pool) -> BTreeMap<String, String> {
+    let digest = |code: &str| hex::encode(Sha256::digest(hex::decode(&code[2..]).unwrap()));
+    pool.v3.as_mut().unwrap().code_sha256 = digest(POOL);
+    BTreeMap::from([
+        (pool.token0.clone(), digest(TOKEN0)),
+        (pool.token1.clone(), digest(TOKEN1)),
+    ])
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Mode {
+    Ready,
+    Allowance,
+    Mismatch,
+    NonceChanged,
+    Lm,
+    ControlError,
+}
+
+struct Bank {
+    pool: Pool,
+    anchor: Value,
+    header: Value,
+    calls: BTreeMap<(String, String), String>,
+    mode: Mode,
+    caller: String,
+    sell: String,
+    swap: Value,
+    returned: u64,
+    limit: u64,
+    pending_reads: usize,
+    swaps: usize,
+}
+
+pub struct Rpc {
+    pub url: String,
+    bank: Arc<Mutex<Bank>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Rpc {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl Rpc {
+    pub fn expect(&self, quote: &Value, binding: &Value, mode: Mode) {
+        let mut bank = self.bank.lock().unwrap();
+        let tx = &binding["transaction"];
+        assert_eq!(tx["to"], ROUTER);
+        bank.mode = mode;
+        bank.caller = tx["from"].as_str().unwrap().into();
+        bank.sell = binding["context"]["sell_token"].as_str().unwrap().into();
+        bank.swap =
+            json!({"from":bank.caller,"to":ROUTER,"data":tx["data"],"gas":"0x7a120","value":"0x0"});
+        let (limit, returned) = if quote["kind"] == "EXACT_OUT" {
+            ("maxSellAmount", "consumedIn")
+        } else {
+            ("sellAmount", "grossBuyAmount")
+        };
+        bank.limit = quote[limit].as_str().unwrap().parse().unwrap();
+        bank.returned = quote[returned].as_str().unwrap().parse().unwrap();
+        bank.pending_reads = 0;
+    }
+
+    pub fn swap_calls(&self) -> usize {
+        self.bank.lock().unwrap().swaps
+    }
+}
+
+fn word(addr: &str) -> String {
+    format!("{:0>64}", &addr[2..])
+}
+
+fn selector(sig: &str) -> String {
+    format!("0x{}", hex::encode(&alloy_primitives::keccak256(sig)[..4]))
+}
+
+// Only the getters of this controlled pool are supported. Matching complete
+// arguments catches a swapped address or a lookup at the wrong fee tier.
+fn getters(pool: &Pool) -> BTreeMap<(String, String), String> {
+    let v3 = pool.v3.as_ref().unwrap();
+    let oracle = v3.oracle.as_ref().unwrap();
+    assert_eq!(v3.tick, 0);
+    assert_eq!(oracle.observation_index, 0);
+    let id = pool.pool_id.as_str();
+    let mut calls = BTreeMap::new();
+    let mut add = |target: &str, data: String, result: String| {
+        calls.insert((target.into(), data), format!("0x{result}"));
+    };
+    for (to, sig, address) in [
+        (ROUTER, "factory()", FACTORY),
+        (ROUTER, "deployer()", DEPLOYER),
+        (ROUTER, "WETH9()", WBNB),
+        (id, "factory()", FACTORY),
+        (id, "token0()", pool.token0.as_str()),
+        (id, "token1()", pool.token1.as_str()),
+    ] {
+        add(to, selector(sig), word(address));
+    }
+    for (a, b) in [(&pool.token0, &pool.token1), (&pool.token1, &pool.token0)] {
+        add(
+            FACTORY,
+            format!(
+                "{}{}{}{:064x}",
+                selector("getPool(address,address,uint24)"),
+                word(a),
+                word(b),
+                pool.fee_numerator
+            ),
+            word(id),
+        );
+    }
+    for sig in [
+        "lmPool()",
+        "feeGrowthGlobal0X128()",
+        "feeGrowthGlobal1X128()",
+    ] {
+        add(id, selector(sig), "0".repeat(64));
+    }
+    add(id, selector("protocolFees()"), "0".repeat(128));
+    add(
+        id,
+        selector("fee()"),
+        format!("{:064x}", pool.fee_numerator),
+    );
+    add(
+        id,
+        selector("liquidity()"),
+        hex::encode(v3.liquidity.to_be_bytes().unwrap()),
+    );
+    add(
+        id,
+        selector("slot0()"),
+        format!(
+            "{}{:064x}{:064x}{:064x}{:064x}{:064x}{:064x}",
+            hex::encode(v3.sqrt_price_x96.to_be_bytes().unwrap()),
+            0,
+            0,
+            1,
+            1,
+            v3.fee_protocol,
+            1
+        ),
+    );
+    add(
+        id,
+        format!("{}{:064x}", selector("observations(uint256)"), 0),
+        format!(
+            "{:064x}{:064x}{:064x}{:064x}",
+            oracle.latest_observation.block_timestamp, 0, 0, 1
+        ),
+    );
+    calls
+}
+
+impl Bank {
+    fn read(&mut self, method: &str, params: &Value) -> Value {
+        let target = &params[0];
+        match method {
+            "eth_chainId" => json!("0x38"),
+            "eth_getBlockByNumber" if target == "0x0" => json!({"number":"0x0","hash":GENESIS}),
+            "eth_getBlockByNumber" if target == &self.header["number"] => self.header.clone(),
+            "eth_getTransactionCount" if target == &self.caller && params[1] == "pending" => {
+                self.pending_reads += 1;
+                if self.mode == Mode::NonceChanged && self.pending_reads > 1 {
+                    json!("0x2")
+                } else {
+                    json!("0x1")
+                }
+            }
+            "eth_getStorageAt" if params == &json!([self.pool.pool_id, "0x10008", self.anchor]) => {
+                json!(format!("0x{:064x}", u8::from(self.mode == Mode::Lm)))
+            }
+            _ => {
+                assert_eq!(params[1], self.anchor);
+                match method {
+                    "eth_getCode" if target == ROUTER => json!(ROUTER_CODE.trim()),
+                    "eth_getCode" if target == FACTORY => json!(FACTORY_CODE.trim()),
+                    "eth_getCode" if target == &self.pool.pool_id => json!(POOL),
+                    "eth_getCode" if target == &self.pool.token0 => json!(TOKEN0),
+                    "eth_getCode" if target == &self.pool.token1 => json!(TOKEN1),
+                    "eth_getCode" if target == &self.caller => json!("0x"),
+                    "eth_getBalance" if target == &self.caller => json!("0xde0b6b3a7640000"),
+                    "eth_getTransactionCount" if target == &self.caller => json!("0x1"),
+                    "eth_call" if target == &self.swap => {
+                        self.swaps += 1;
+                        json!(format!(
+                            "0x{:064x}",
+                            self.returned + u64::from(self.mode == Mode::Mismatch)
+                        ))
+                    }
+                    "eth_call" => self.contract(target),
+                    _ => panic!("unexpected {method} for controlled pool"),
+                }
+            }
+        }
+    }
+
+    fn contract(&self, call: &Value) -> Value {
+        assert_eq!(call["from"], self.caller);
+        let addr = call["to"].as_str().unwrap();
+        let data = call["data"].as_str().unwrap();
+        if addr == self.sell {
+            if data == format!("0x70a08231{}", word(&self.caller)) {
+                return json!(format!("0x{:064x}", self.limit));
+            }
+            assert_eq!(
+                data,
+                format!("0xdd62ed3e{}{}", word(&self.caller), word(ROUTER))
+            );
+            return json!(format!(
+                "0x{:064x}",
+                self.limit - u64::from(self.mode == Mode::Allowance)
+            ));
+        }
+        json!(self.calls[&(addr.into(), data.into())])
+    }
+}
+
+async fn handler(State(state): State<Arc<Mutex<Bank>>>, Json(req): Json<Value>) -> Json<Value> {
+    let mut bank = state.lock().unwrap();
+    let params = &req["params"];
+    let selector = params.as_array().unwrap().last();
+    if selector.is_some_and(|s| {
+        s["requireCanonical"] == true && s["blockHash"] != bank.anchor["blockHash"]
+    }) {
+        let message = if bank.mode == Mode::ControlError {
+            "contract reverted"
+        } else {
+            "unknown block"
+        };
+        return Json(
+            json!({"jsonrpc":"2.0","id":req["id"],"error":{"code":-32000,"message":message}}),
+        );
+    }
+    let result = bank.read(req["method"].as_str().unwrap(), params);
+    Json(json!({"jsonrpc":"2.0","id":req["id"],"result":result}))
+}
+
+pub async fn serve(pool: &Pool, snapshot: &SnapshotRef) -> Rpc {
+    let b = &snapshot.block;
+    let bank = Arc::new(Mutex::new(Bank {
+        pool: pool.clone(),
+        anchor: json!({"blockHash":b.hash,"requireCanonical":true}),
+        header: json!({"number":format!("0x{:x}",b.number_or_slot),"hash":b.hash,"parentHash":b.parent_hash,
+            "timestamp":format!("0x{:x}",b.timestamp_ms/1000),"stateRoot":format!("0x{}","77".repeat(32)),"baseFeePerGas":"0x1"}),
+        calls: getters(pool),
+        mode: Mode::Ready,
+        caller: String::new(),
+        sell: String::new(),
+        swap: Value::Null,
+        returned: 0,
+        limit: 0,
+        pending_reads: 0,
+        swaps: 0,
+    }));
+    let app = Router::new()
+        .route("/", post(handler))
+        .with_state(bank.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    Rpc { url, bank, task }
+}
