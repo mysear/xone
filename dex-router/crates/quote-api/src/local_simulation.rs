@@ -1044,19 +1044,50 @@ impl LocalSimulation {
     ) -> super::quote_verification::VerifiedRouteScope<'a> {
         super::quote_verification::VerifiedRouteScope::new(config, &self.bundle, pools, exact_out)
     }
-    pub(super) fn covers_v3_pool(&self, pool: &xone_domain::Pool) -> bool {
-        let Some(executor) = self.bundle.v3_executor.as_ref()
-            .filter(|executor| executor.supports_pool(pool))
-        else {
-            return false;
-        };
-        let Some(state) = &pool.v3 else { return false; };
-        self.fixture_code_matches(&executor.target, &executor.code_sha256)
+    pub(super) fn v3_executor_for_pool(
+        &self,
+        pool: &xone_domain::Pool,
+    ) -> Option<&xone_execution_plan::v3_swap::Executor> {
+        let executor = self.bundle.v3_executor.as_ref().filter(|e| e.supports_pool(pool))?;
+        let state = pool.v3.as_ref()?;
+        (self.fixture_code_matches(&executor.target, &executor.code_sha256)
             && self.fixture_code_matches(&executor.factory, &executor.factory_code_sha256)
             && self.fixture_code_matches(&pool.pool_id, &state.code_sha256)
             && [&pool.token0, &pool.token1].into_iter().all(|token| {
                 self.fixture_code_matches(token, &executor.token_code_sha256[token])
-            })
+            }))
+        .then_some(executor)
+    }
+
+    pub(super) fn local_v3_binding(
+        &self,
+        config: &ConfigSnapshot,
+        cached: &Selection,
+    ) -> Result<xone_execution_plan::v3_swap::BoundSwap> {
+        let unsupported = || err("EXECUTION_ADAPTER_UNSUPPORTED");
+        let quote = cached.response();
+        if self.has_op_source()
+            || quote["verification"]["level"] != "INDICATIVE"
+            || cached.quote_verification_evidence().is_some()
+            || !quote["executionSelectionHash"].is_null()
+        {
+            return Err(unsupported());
+        }
+        let allowed = config.config.simulation.evm_allowed_targets(&cached.context().chain_key);
+        let order = self.v3_order(cached, allowed)?.ok_or_else(unsupported)?;
+        let pools = &cached.view().pools;
+        let bound = order.bind(pools)?;
+        for (address, digest) in &bound.code_dependencies {
+            if !self.fixture_code_matches(address, digest) {
+                return Err(unsupported());
+            }
+        }
+        if !self.fixture_code_matches(&bound.executor.target, &bound.executor.code_sha256)
+            || !self.fixture_code_matches(&bound.executor.factory, &bound.executor.factory_code_sha256)
+        {
+            return Err(unsupported());
+        }
+        Ok(bound)
     }
 
     pub(super) fn covers_mixed_pool(&self, pool: &xone_domain::Pool) -> bool {

@@ -414,6 +414,22 @@ node integration/tools/acceptance/arbitrum_v3.cjs "$out/replay" dex-router/targe
 
 回放逐笔核对两池询费时使用的交易数据，在每笔执行后恢复 Ganache 快照。执行费按交易回执的 Gas 用量乘以测试指定的 Gas 单价，加入模拟数据费后按签名测试价本换算一次，向上取整。[独立整数计算](../integration/tools/acceptance/arbitrum_v3_oracle.cjs)核对两条路径的兑换量、净额和获选计划。此对照只适用于给定价格区间内的两条直达路径，不能证明拆单最优或主网实际支出。
 
+#### 构建本地模拟的 Uniswap V3 交易模板
+
+查看 `GET /v1/quote-options` 的池级 `execution.v3LocalBuild`。使用带付款人、收款人的有效交易报价，向 `POST /v1/quotes/{id}/build` 单独提交 `{"checkV3LocalSimulation":true}`。此模式复用当前报价选中的标准 Uniswap V3 路径，按所配原版 SwapRouter 在本地执行。它不能与共享候选、独立节点核验、Base 双池或 LFJ 构建参数合用。已通过 VERIFIED 的报价沿用原有构建路径，需要签名的 OP 历史仿真另行处理。
+
+核对返回的 `transaction`、`transactionContext`、`routeLimits` 和 `approvalForMaximumInput`。ExactOut 的实际扣款与最高许可扣款可能不同。本地执行使用所配状态和费用模型，未复查最新区块。模板保持 `ready: false`，不签名、不广播。
+
+沿用上节的构建及依赖。在仓库根目录运行以下命令，复验单池和双池拆单的两个方向。浏览器检查需要 Playwright 和 Chrome。
+
+```bash
+out=$(mktemp -d)
+for mode in build build-split; do
+  node integration/tools/acceptance/arbitrum_v3.cjs "$out/$mode" dex-router/target/debug/examples/arbitrum_v3_harness "--$mode"
+  node frontend/test/v3-build-browser.mjs "$out/$mode"
+done
+```
+
 #### 复跑双池拆单与预算截断
 
 从 `quote-search-policy/200` 起，`searchPolicyLimits.v3FeeRounding` 披露双池取整策略。两条独立单跳路径都使用 Uniswap V3 或 Pancake V3 时，优化器保留连续曲线给出的首个拆单比例，再检查每条腿附近两个手续费取整边界。ExactIn 直接调整输入量。ExactOut 先按当前价格和流动性估计扣除手续费后进入池子的输入量，再从边界反推可分配的输出量。另一条腿承接余量。

@@ -2472,6 +2472,8 @@ fn shared_dag_evidence(
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BuildRequest {
+    #[serde(default, rename = "checkV3LocalSimulation")]
+    check_v3_local_simulation: bool,
     #[serde(default, rename = "checkLfjFunding")]
     check_lfj_funding: bool,
     #[serde(default, rename = "checkLfjSimulation")]
@@ -2573,6 +2575,22 @@ async fn build_transaction(
         (false, false, None, Some(signed)) => Some(LfjMode::Signed(signed)),
         _ => return Err(failure(err("INVALID_BUILD_REQUEST"))),
     };
+    let local_v3 = if request.check_v3_local_simulation {
+        if base_mode.is_some()
+            || lfj_mode.is_some()
+            || explicit_candidate
+            || request.execution_selection_hash.is_some()
+            || request.check_evm_simulation
+        {
+            return Err(failure(err("INVALID_BUILD_REQUEST")));
+        }
+        let cached = load_simulation_quote(&api, &id)?;
+        let backend = api.evm_simulation_for(&cached.context().chain_key)
+            .ok_or_else(|| failure(err("EXECUTION_ADAPTER_UNSUPPORTED")))?;
+        Some(backend.local_v3_binding(&api.config, &cached).map_err(failure)?)
+    } else {
+        None
+    };
     if let Some(mode) = lfj_mode {
         if base_mode.is_some()
             || explicit_candidate
@@ -2599,7 +2617,7 @@ async fn build_transaction(
             .ok_or_else(|| failure(err("EXECUTION_ADAPTER_UNSUPPORTED")));
     }
     let mut verified_router = false;
-    if api.has_evm_simulation() && !explicit_candidate {
+    if api.has_evm_simulation() && !explicit_candidate && local_v3.is_none() {
         let cached = load_simulation_quote(&api, &id)?;
         if let Some(backend) = api.evm_simulation_for(&cached.context().chain_key) {
             let effective = cached.response()["executionSelectionHash"].as_str();
@@ -2629,7 +2647,7 @@ async fn build_transaction(
         }
         return trident_execution::build_checked(&api, &id, deadline).await;
     }
-    if (shared || verified_router) && op_shared.is_none() {
+    if (shared || verified_router || local_v3.is_some()) && op_shared.is_none() {
         let Json(evidence) = run_simulation(
             &api,
             &id,
@@ -2679,6 +2697,13 @@ async fn build_transaction(
             response["independentExecutionVerified"] = true.into();
         }
         let current = load_simulation_quote(&api, &id)?;
+        if let Some(bound) = &local_v3 {
+            admission.check_cached(&api, &id)?;
+            candidate_costs::recheck_ordered_fee(current.response(), &evidence, current.context())
+                .map_err(failure)?;
+            router_build::attach_local_v3(&mut response, &evidence, current.response(), bound)
+                .map_err(failure)?;
+        }
         router_build::finish(&current, &mut response, Some(&evidence), explicit_candidate)
             .map_err(failure)?;
         return Ok(Json(response));
@@ -3631,10 +3656,12 @@ async fn quote_options(
                 };
                 let evm_local = router_local || pancake_local;
                 let evm_preparation = admission.is_admin() && (evm_preparation || pancake.is_some());
-                let concentrated_local = available && evm_backend.is_some_and(|backend| {
-                    backend.matches_snapshot(&v.reference, &configured.genesis_hash)
-                        && (backend.covers_v3_pool(pool) || backend.covers_mixed_pool(pool))
+                let matching_backend = evm_backend.filter(|backend| {
+                    available && backend.matches_snapshot(&v.reference, &configured.genesis_hash)
                 });
+                let v3_executor = matching_backend.and_then(|backend| backend.v3_executor_for_pool(pool));
+                let concentrated_local = v3_executor.is_some()
+                    || matching_backend.is_some_and(|backend| backend.covers_mixed_pool(pool));
                 let singleton = v4_execution::configuration(&api.config.config.api, pool);
                 let curve_ng = curve_ng_execution::executor(&api, pool);
                 let v4_template = available && singleton.is_some();
@@ -3711,6 +3738,16 @@ async fn quote_options(
                 entry["execution"]["solanaVerifiedQuote"] = (solana_verified_bank && local_sbf).into();
                 if concentrated_local {
                     entry["execution"]["evmIndependentLocalSimulation"] = true.into();
+                    if let Some(executor) = v3_executor.filter(|e| {
+                        admission.allows_verification("FAST")
+                            && matching_backend.is_some_and(|backend| !backend.has_op_source())
+                            && api.config.config.simulation.evm_allowed_targets(&configured.key)
+                                .contains(&e.target)
+                    }) {
+                        entry["execution"]["v3LocalBuild"] = router_build::describe_v3(pool, executor)
+                            .map_err(failure)?;
+                        entry["transactionBuildEndpoint"] = "/v1/quotes/{id}/build".into();
+                    }
                     if evm_backend.is_some_and(|backend| {
                         backend.fixture().execution_environment.is_arbitrum_v3_local()
                     }) {

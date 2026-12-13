@@ -189,6 +189,12 @@ node frontend/test/evm-prepared-browser.mjs
 
 可选检查会增加节点读取量。Base 可核对逐池余额，Avalanche 可核对授权额度。状态证明、代币证明和终局检查有额外的区块位置和节点要求。已保存的检查不会因取消勾选而关闭。详见 [Router 的交易跟踪说明](../dex-router/README.md)。
 
+### Uniswap V3 本地模拟与交易模板
+
+当 Router 为当前池提供原版 SwapRouter 本地执行能力时，填写付款人、收款人和金额，勾选「本地模拟并构建 Uniswap V3 交易模板」。点击「模拟并构建 V3 模板」后，页面请求本地执行并核对返回的交易。费用参数取自 Router 的本地执行环境。
+
+检查路径、收款人、最高扣款、最低到账、授权对象和期限后，可点击「下载交易模板」。拆单使用一笔 `multicall`，每条路线有独立的成交限制。固定输出时应核对授权能否覆盖最高付款额。模板不会签名或广播，模拟费用和账户状态仅适用于所选本地环境。实际提交前仍需用钱包核实最新授权、余额、nonce 和费用。
+
 ### V4、Infinity 和 Curve NG 未签名交易模板
 
 只对当前报价视图已配置执行器的单池路线开放下载。Uniswap V4 和 Pancake Infinity CL、Bin 支持 ExactIn 与 ExactOut，Curve StableSwap NG 仅支持 ExactIn。前端从报价和池元数据重建合约调用，核对执行器、付款人、收款人、资产、限额、期限和费用。Curve NG 的买卖索引取自池的完整资产列表。

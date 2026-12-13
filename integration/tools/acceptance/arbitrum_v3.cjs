@@ -18,8 +18,9 @@ const {defaultAbiCoder: abi, keccak256, sha256, hexZeroPad} = ethers.utils;
 const dir = path.resolve(process.argv[2]);
 const binary = path.resolve(process.argv[3]);
 const contentionTest=process.argv[4]==='--busy';
-const split = process.argv[4]==='--split'||contentionTest;
-assert(process.argv.length===4 || (split && process.argv.length===(contentionTest?6:5)),'unexpected arguments');
+const checkBuild=['--build','--build-split'].includes(process.argv[4]);
+const split = ['--split','--build-split'].includes(process.argv[4])||contentionTest;
+assert(process.argv.length===4 || ((split||checkBuild) && process.argv.length===(contentionTest?6:5)),'unexpected arguments');
 const busyPlans=6;
 const save = (name, data) => fs.writeFileSync(path.join(dir, name), JSON.stringify(data)+'\n', {flag:'wx'});
 const artifact = (pkg, name, digest) => {
@@ -306,7 +307,7 @@ async function captureQuote(setup, scenario, ready, exactOut, reverse, contentio
       assert.equal(error,'INDEPENDENT_SIMULATION_UNAVAILABLE');
       return error;
     }
-    const name=endpoint==='/v1/quotes'?'quote':'execution';
+    const name=endpoint==='/v1/quotes'?'quote':endpoint.endsWith('/build')?'build':'execution';
     fs.writeFileSync(path.join(dir,prefix+'-'+name+'.json'),raw+'\n',{flag:'wx'});
     return parseQuoteResponse(raw);
   }
@@ -352,6 +353,103 @@ async function checkComparisonView(q,req,comparison) {
     assert.equal(await executionBindingMatches(fields,altered,view),false,name);
   }
   return {...comparison,frontendMutationsRejected:Object.keys(mutations)};
+}
+
+async function verifyBuild(setup,ready,record,sim,winner) {
+  const {v3BuildAvailable,v3BuildMatches}=await import('../../../frontend/src/model.js');
+  const {hash}=await import('../../../frontend/test/build-fixture.js');
+  const {q,req,post,exactOut,prefix}=record;
+  const {from,recipient,router}=setup;
+  const endpoint='/v1/quotes/'+q.quoteId+'/build';
+  const request={checkV3LocalSimulation:true};
+  const conflicts=['checkEvmSimulation','checkBaseFunding','checkLfjSimulation','sharedDagCandidateHash'];
+  for(const key of conflicts){
+    const r=await fetch(ready.url+endpoint,{method:'POST',headers:{'content-type':'application/json'},
+      body:JSON.stringify({...request,[key]:key.endsWith('Hash')?'a'.repeat(64):true}),signal:AbortSignal.timeout(5000)});
+    assert.equal(r.status,400,key);
+    assert.equal((await r.json()).error,'INVALID_BUILD_REQUEST',key);
+  }
+  const build=await post(endpoint,request);
+  const {buildHash,...payload}=build;
+  assert.equal(buildHash,hash(payload));
+  assert.equal(build.simulationEvidenceHash,hash(sim));
+  assert.equal(build.executionScope,'SELECTED_QUOTE');
+  assert.equal(build.transactionCommitment,hash([sim.transaction,sim.transactionContext]));
+  for(const key of ['transaction','transactionContext','executor','bindingHash','fees','costs','bundleHash','routeLimits'])
+    assert.deepEqual(build[key],sim[key],key);
+  for(const key of ['planHash','quoteViewId','quoteId','snapshotRef','executionBindingHash'])
+    assert.deepEqual(build[key],q[key],key);
+  for(const key of ['signed','submitted','ready','verified','productionReady','independentExecutionVerified'])
+    assert.equal(build[key],false,key);
+  assert.equal(build.requiresSignature,true);
+  assert.equal(build.quoteKind,q.kind);
+  assert.equal(build.expiresAtMs,q.validity.expiresAtMs);
+  assert.equal(build.costsHash,q.executionBinding.costsHash);
+  assert.equal(build.executionAdapterVersion,'uniswap-v3-swap-router/2');
+  assert.equal(build.simulatorVersion,ready.simulator);
+  const limit=exactOut?q.maxSellAmount:q.sellAmount;
+  const approval=build.approvalForMaximumInput;
+  assert.equal(approval.requiredInput,limit);
+  assert.equal(approval.observedAllowance,'1000000000');
+  assert.equal(approval.status,'SUFFICIENT');
+  assert.equal(approval.spender,addr(router));
+  assert.equal(approval.owner,from);
+  assert.equal(approval.token,req.sellToken);
+  assert.equal(build.legs.length,winner.legs.length);
+  // Encode from Ganache's observed per-leg amounts and the quote, independently
+  // of both the build response and the browser's own ABI implementation.
+  const basis=BigInt(exactOut?q.consumedIn:q.grossBuyAmount);
+  const slack=exactOut?BigInt(limit)-basis:basis-BigInt(q.minBuyAmount);
+  let sum=0n,used=0n;
+  const calls=winner.legs.map(({input,output,fee},i)=>{
+    sum+=BigInt(exactOut?input:output);
+    const share=slack*sum/basis-used;
+    used+=share;
+    const maxInput=String(BigInt(input)+(exactOut?share:0n));
+    const minOutput=String(BigInt(output)-(exactOut?0n:share));
+    assert.deepEqual(build.routeLimits[i],{maxInput,minOutput});
+    const leg=build.legs[i];
+    assert.equal(leg.quoted_input,input);
+    assert.equal(leg.quoted_output,output);
+    assert.equal(leg.input_limit,maxInput);
+    assert.equal(leg.min_output,minOutput);
+    assert.equal(leg.hops[0].pool_id,addr(setup.pools.get(fee)));
+    const path=ethers.utils.solidityPack(['address','uint24','address'],
+      exactOut?[req.buyToken,fee,req.sellToken]:[req.sellToken,fee,req.buyToken]);
+    const expiry=Math.floor(q.validity.expiresAtMs/1000);
+    const args=[path,recipient,expiry,...(exactOut?[minOutput,maxInput]:[maxInput,minOutput])];
+    return router.interface.encodeFunctionData(exactOut?'exactOutput':'exactInput',[args]);
+  });
+  assert.equal(used,slack);
+  assert.equal(build.transaction.data,calls.length===1?calls[0]:router.interface.encodeFunctionData('multicall',[calls]));
+  const view=ready.view;
+  assert(v3BuildAvailable(q,view));
+  assert(await v3BuildMatches(build,q,from,view),'frontend rejected '+prefix);
+  assert.equal(await v3BuildMatches(build,q,recipient,view),false);
+  const mutations={
+    buildHash:b=>b.buildHash='0'.repeat(64),
+    binding:b=>b.executionBindingHash='f'.repeat(64),
+    simulation:b=>b.simulationEvidenceHash='invalid',
+    calldata:b=>b.transaction.data='0x',
+    nonce:b=>b.transactionContext.nonce++,
+    target:b=>b.executor.target=recipient,
+    limits:b=>b.routeLimits[0].maxInput='0',
+    debit:b=>b.legs[0].quoted_input='0',
+    allowance:b=>b.approvalForMaximumInput.requiredInput='0',
+    fee:b=>b.fees.evmFeeWei='0',
+    authority:b=>b.authority='PUBLIC_VERIFIED',
+    ...Object.fromEntries(['signed','submitted','ready','verified','productionReady','independentExecutionVerified']
+      .map(field=>[field,b=>b[field]=true]))
+  };
+  for (const [name,mutate] of Object.entries(mutations)) {
+    const changed=structuredClone(build);
+    delete changed.buildHash;
+    mutate(changed);
+    if(name==='calldata') changed.transactionCommitment=hash([changed.transaction,changed.transactionContext]);
+    if(name!=='buildHash') changed.buildHash=hash(changed);
+    assert.equal(await v3BuildMatches(changed,q,from,view),false,name);
+  }
+  return {prefix,buildHash,conflicts,mutationsRejected:Object.keys(mutations),callerMismatchRejected:true};
 }
 
 async function replay(provider,setup,scenario,ready,record) {
@@ -462,7 +560,7 @@ async function replay(provider,setup,scenario,ready,record) {
   const comparison=checkOrderedComparison(q,req,candidates,ranking?.scores);
   const orderedComparison=await checkComparisonView(q,req,comparison);
   return {scenario:contention??scenario.name,mode,direction,verifiedQuoteError,verifiedSimulationError,frontendFeesMatched:true,
-    orderedComparison,
+    orderedComparison,build:checkBuild?await verifyBuild(setup,ready,record,sim,winner):undefined,
     ...(contention?{requestHash:q.requestHash,quoteId:q.quoteId,priced,startedAtMs,
       expiresAtMs:q.validity.expiresAtMs,unavailableReasons:cost.unavailableReasons}:{}),
     input:q.consumedIn,output:q.grossBuyAmount,feeAtoms:q.feeAdjustedAmount.feeAtoms,budgetText,
@@ -527,7 +625,7 @@ print(json.dumps([p,[sign(i,a,1,10**10,until=a['timestamp_ms']+lifetime) for i i
       native_valuation:{observations_file:path.join(dir,'prices.json'),policies:prices[0]}});
     save('config-test.yaml',config);
     const rows=[];
-    const scenarios=contentionTest?['expensive']:split?['split','expensive','budget']:['single','equal','expensive'];
+    const scenarios=checkBuild?[split?'split':'single']:contentionTest?['expensive']:split?['split','expensive','budget']:['single','equal','expensive'];
     for(const name of scenarios) {
       // Restart the API between fee schedules to avoid cross-schedule cache hits.
       Object.assign(scenario,{name,single:name==='single',expensive:name==='expensive',budget:name==='budget'});
@@ -551,6 +649,15 @@ print(json.dumps([p,[sign(i,a,1,10**10,until=a['timestamp_ms']+lifetime) for i i
         const ready=JSON.parse(fs.readFileSync(file));
         assert.match(ready.url,/^http:\/\/127\.0\.0\.1:\d+$/);
         fs.renameSync(file,path.join(dir,name+'-ready.json'));
+        if(checkBuild){
+          const options=await fetch(ready.url+'/v1/quote-options',{signal:AbortSignal.timeout(5000)});
+          assert.equal(options.status,200);
+          const raw=await options.text();
+          fs.writeFileSync(path.join(dir,'quote-options.json'),raw+'\n',{flag:'wx'});
+          const {parseQuoteResponse}=await import('../../../frontend/src/model.js');
+          ready.view=parseQuoteResponse(raw).chains.find(c=>c.chainKey===chain);
+          assert(ready.view?.ready);
+        }
         for(const reverse of [false,true]) {
           for(const exactOut of [false,true]) {
             const records=await quotePair(setup,scenario,ready,exactOut,reverse);

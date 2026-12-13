@@ -344,6 +344,125 @@ export function encodeTransactionTemplate(template) {
   return canonicalJson(template);
 }
 
+const v3BuildVersion='uniswap-v3-swap-router/2';
+const v3PoolInitCode='e34f199b19b2b4f47f68442619d555527d244f78a3297ea89325f843f87b8b54';
+const v3Fields=new Set([
+  'quoteId','quoteViewId','planHash','snapshotRef','bindingHash','bundleHash','simulationEvidenceHash',
+  'transaction','transactionContext','costs','authority','verified','ready','blockers','requiresSignature',
+  'signed','submitted','routeLimits','executionAdapterVersion','executor','legs','codeDependencies','fees',
+  'simulatorVersion','executionBaseFee','executionCoinbase','productionReady','independentExecutionVerified',
+  'approvalForMaximumInput','transactionCommitment','quoteKind','expiresAtMs','executionScope',
+  'executionBindingHash','costsHash','buildHash'
+]);
+
+export function v3BuildAvailable(q,chain) {
+  if (!q?.chainKey?.startsWith('evm:') || q.chainKey!==chain?.chainKey ||
+      !['EXACT_IN','EXACT_OUT'].includes(q.kind) || q.executionSelectionHash!=null ||
+      q.verification?.level==='VERIFIED' || !Array.isArray(q.routes) || !q.routes.length || q.routes.length>8) return false;
+  const pools=new Map(chain.pools?.map(pool=>[pool.poolId,pool]));
+  let primary;
+  return q.routes.every(route=>{
+    const edges=q.kind==='EXACT_OUT'?route?.edges:route?.path?.edges;
+    return Array.isArray(edges) && edges.length>0 && edges.length<=8 && edges.every(edge=>{
+      const pool=pools.get(edge?.pool_id), profile=pool?.execution?.v3LocalBuild;
+      primary??=profile;
+      return profile && pool.available && pool.protocol==='uniswap-v3' && edge.protocol===pool.protocol &&
+        pool.transactionBuildEndpoint==='/v1/quotes/{id}/build' &&
+        pool.quoteModes?.includes(q.kind) && !pool.estimateOnlyQuoteModes?.includes(q.kind) &&
+        ['factory','target','factoryCodeSha256','codeSha256'].every(key=>profile[key]===primary[key]);
+    });
+  });
+}
+
+// The original SwapRouter uses a dynamic tuple and reverses both the fee
+// sequence and the tokens for exact-output paths. A multicall's offsets are
+// relative to the first offset word, excluding the array length.
+function v3SwapCall(tokens,fees,exactOut,b,leg) {
+  if (exactOut) {tokens.reverse();fees.reverse();}
+  const path=tokens[0].slice(2)+fees.map((fee,i)=>fee.toString(16).padStart(6,'0')+tokens[i+1].slice(2)).join('');
+  const amounts=exactOut?[leg.min_output,leg.input_limit]:[leg.input_limit,leg.min_output];
+  return (exactOut?'f28c0498':'c04b8d59')+[32,160,b.recipient,Math.floor(b.expiresAtMs/1000),...amounts,path.length/2]
+    .map(abiWord).join('')+path.padEnd(Math.ceil(path.length/64)*64,'0');
+}
+
+function v3Multicall(calls) {
+  if (calls.length===1) return '0x'+calls[0];
+  const offsets=[];
+  let data='';
+  for(const call of calls){
+    offsets.push(calls.length*32+data.length/2);
+    data+=abiWord(call.length/2)+call.padEnd(Math.ceil(call.length/64)*64,'0');
+  }
+  return '0xac9650d8'+[32,calls.length,...offsets].map(abiWord).join('')+data;
+}
+
+export async function v3Binding(q,chain,executor) {
+  if (!v3BuildAvailable(q,chain)) return null;
+  const {keccak256}=await import('./keccak.js');
+  const b=q.executionBinding,exactOut=q.kind==='EXACT_OUT';
+  const maximum=exactOut?q.maxSellAmount:q.consumedIn;
+  if (![b.caller,b.recipient,b.sellToken,b.buyToken,executor.target,executor.factory].every(evmAddress) ||
+      executor.target===executor.factory || b.recipient===executor.target ||
+      ![maximum,q.consumedIn,q.grossBuyAmount,q.minBuyAmount].every(isAmount) ||
+      q.consumedIn==='0' || q.grossBuyAmount==='0' || q.refund!=='0' ||
+      (exactOut?q.minBuyAmount!==q.grossBuyAmount || q.buyAmount!==q.minBuyAmount:
+        q.sellAmount!==q.consumedIn || q.maxSellAmount!=null) ||
+      !Number.isSafeInteger(b.expiresAtMs) || b.expiresAtMs<=0 ||
+      !digestHex(executor.code_sha256) || !digestHex(executor.factory_code_sha256) ||
+      Object.keys(executor).length!==5 || !executor.token_code_sha256 || Object.keys(executor.token_code_sha256).length>128 ||
+      !Object.entries(executor.token_code_sha256).every(([address,hash])=>evmAddress(address)&&digestHex(hash))) return null;
+  const pools=new Map(chain.pools.map(pool=>[pool.poolId,pool]));
+  const basis=BigInt(exactOut?q.consumedIn:q.grossBuyAmount);
+  const slack=exactOut?BigInt(maximum)-basis:basis-BigInt(q.minBuyAmount);
+  if(slack<0n) return null;
+  const legs=[],calls=[],dependencies={};
+  let input=0n,output=0n,assigned=0n;
+  for(const route of q.routes){
+    if (![route.amount_in,route.amount_out].every(x=>isAmount(x)&&x!=='0'&&BigInt(x)<(1n<<255n)) ||
+        (exactOut && ((route.target_output??route.amount_out)!==route.amount_out ||
+          Object.keys(route.intermediate_surplus??{}).length || Object.keys(route.intermediate_transfer_fees??{}).length))) return null;
+    input+=BigInt(route.amount_in);
+    output+=BigInt(route.amount_out);
+    // Cumulative division distributes all slippage atoms in route order.
+    const next=slack*(exactOut?input:output)/basis, share=next-assigned;
+    assigned=next;
+    const hops=[],fees=[],tokens=[b.sellToken],seen=new Set();
+    for(const edge of (exactOut?route.edges:route.path.edges)){
+      const pool=pools.get(edge.pool_id),m=pool.execution.v3LocalBuild;
+      if (!evmAddress(pool.poolId) || !evmAddress(pool.token0) || !evmAddress(pool.token1) ||
+          pool.token0>=pool.token1 || typeof edge.zero_for_one!=='boolean' || edge.from_token!=null || edge.orca_two_hop ||
+          seen.has(pool.poolId) || Object.hasOwn(executor.token_code_sha256,pool.poolId) ||
+          [b.caller,b.recipient,executor.target,executor.factory].includes(pool.poolId) ||
+          tokens.at(-1)!==(edge.zero_for_one?pool.token0:pool.token1) || edge.to!==(edge.zero_for_one?pool.token1:pool.token0) ||
+          !Number.isInteger(m.feeTier) || m.feeTier<0 || m.feeTier>=1000000 ||
+          executor.factory!==m.factory || executor.target!==m.target || executor.code_sha256!==m.codeSha256 ||
+          executor.factory_code_sha256!==m.factoryCodeSha256 || !digestHex(m.stateHash) || !digestHex(m.poolCodeSha256) ||
+          !digestHex(m.token0CodeSha256) || !digestHex(m.token1CodeSha256) ||
+          executor.token_code_sha256[pool.token0]!==m.token0CodeSha256 ||
+          executor.token_code_sha256[pool.token1]!==m.token1CodeSha256) return null;
+      const salt=keccak256('0x'+[pool.token0,pool.token1,m.feeTier].map(abiWord).join(''));
+      if (keccak256('0xff'+m.factory.slice(2)+salt.slice(2)+v3PoolInitCode).slice(-40)!==pool.poolId.slice(2)) return null;
+      seen.add(pool.poolId);
+      dependencies[pool.poolId]=m.poolCodeSha256;
+      dependencies[pool.token0]=m.token0CodeSha256;
+      dependencies[pool.token1]=m.token1CodeSha256;
+      hops.push({pool_id:pool.poolId,zero_for_one:edge.zero_for_one,state_hash:m.stateHash});
+      tokens.push(edge.to);
+      fees.push(m.feeTier);
+    }
+    if(tokens.at(-1)!==b.buyToken) return null;
+    const leg={hops,quoted_input:route.amount_in,quoted_output:route.amount_out,
+      input_limit:exactOut?String(BigInt(route.amount_in)+share):route.amount_in,
+      min_output:exactOut?route.amount_out:String(BigInt(route.amount_out)-share)};
+    legs.push(leg);
+    calls.push(v3SwapCall(tokens,fees,exactOut,b,leg));
+  }
+  if (String(input)!==q.consumedIn || String(output)!==q.grossBuyAmount) return null;
+  const transaction={chain_key:q.chainKey,from:b.caller,to:executor.target,value:'0',data:v3Multicall(calls)};
+  return {transaction,executor,legs,code_dependencies:dependencies,input_limit:maximum,min_output:q.minBuyAmount,
+    quoted_input:q.consumedIn,quoted_output:q.grossBuyAmount,exact_out:exactOut,binding_hash:''};
+}
+
 const templateFields=[
   'quoteId','quoteViewId','quoteKind','planHash','snapshotRef','bindingHash','executionBindingHash',
   'executionAdapterVersion','costsHash','executorFee','binding','transaction','callerApproval',
@@ -365,10 +484,96 @@ function templateMatchesQuote(build,q,caller,chain,fields) {
       !['EXACT_OUT','EXACT_IN'].includes(q.kind) || build.quoteId!==q.quoteId || build.quoteKind!==q.kind ||
       build.quoteViewId!==q.quoteViewId || build.planHash!==q.planHash ||
       build.executionBindingHash!==q.executionBindingHash || build.costsHash!==b.costsHash ||
-      !sameJson(build.executorFee,{amount:'0',recipient:null}) || build.productionReady!==false ||
-      !sameJson(build.routeSettlements,q.routeSettlements) ||
-      build.routeSettlementHash!==q.routeSettlementHash || !digestHex(build.bindingHash) || !digestHex(build.buildHash)) return false;
-  return true;
+      build.productionReady!==false || !digestHex(build.bindingHash) || !digestHex(build.buildHash)) return false;
+  return fields===v3Fields || (sameJson(build.executorFee,{amount:'0',recipient:null}) &&
+    sameJson(build.routeSettlements,q.routeSettlements) && build.routeSettlementHash===q.routeSettlementHash);
+}
+
+async function v3CostsMatch(build,q,bound) {
+  const {costs:c,fees,transactionContext:ctx,executionCoinbase:coinbase,executionBaseFee,bindingHash,authority}=build;
+  const ranking=q.quality?.costRanking,selected=ranking?.selectedExecution;
+  if (selected && (selected.bindingHash!==bindingHash || selected.bundleHash!==build.bundleHash ||
+      !sameJson(selected.transaction,bound.transaction) || !sameJson(selected.transactionContext,ctx) ||
+      selected.costs?.gasNative!==c.gasNative || selected.costs?.payerNetNativeDebit!==c.payerNetNativeDebit)) return false;
+  if (ranking?.costAdjustmentApplied && (!selected || !sameJson(selected.costs.arbitrumFeeEstimate,c.arbitrumFeeEstimate) ||
+      !sameJson(selected.costs.transactionEconomics,c.transactionEconomics))) return false;
+  const observedAllowance=c.callerApproval?.observedAllowance;
+  const approval={status:'SUFFICIENT',scope:'CALLER_ERC20_ALLOWANCE_FOR_QUOTED_INPUT',bindingHash,
+    token:q.executionBinding.sellToken,owner:bound.transaction.from,spender:bound.transaction.to,
+    requiredInput:bound.quoted_input,observedAllowance,authority,additionalApprovalNative:'0'};
+  if (!isAmount(observedAllowance) || BigInt(observedAllowance)<BigInt(bound.input_limit) ||
+      !sameJson(c.callerApproval,approval) || !sameJson(build.approvalForMaximumInput,
+        {...approval,scope:'CALLER_ERC20_ALLOWANCE_FOR_INPUT_LIMIT',requiredInput:bound.input_limit})) return false;
+  const priority=ctx.max_priority_fee_per_gas;
+  if (!isHeight(ctx.chain_id) || 'evm:'+ctx.chain_id!==q.chainKey || !isHeight(ctx.nonce) ||
+      !isHeight(ctx.gas_limit) || !isHeight(fees.evmGasUsed) || fees.evmGasUsed<21000 || fees.evmGasUsed>ctx.gas_limit ||
+      !isAmount(ctx.gas_price) || !isAmount(executionBaseFee) || !/^0x[0-9a-f]{40}$/.test(coinbase) ||
+      Object.keys(ctx).length!==(priority===undefined?4:5) ||
+      (priority!==undefined && (!isAmount(priority) || BigInt(priority)>BigInt(ctx.gas_price)))) return false;
+  const gas=BigInt(fees.evmGasUsed),cap=BigInt(ctx.gas_price),base=BigInt(executionBaseFee);
+  const price=priority===undefined || base+BigInt(priority)>cap?cap:base+BigInt(priority);
+  const fee=gas*price,burn=base*gas,tip=fee-burn,reserve=cap*BigInt(ctx.gas_limit);
+  const caller=approval.owner,sameAccount=caller===coinbase,returned=sameAccount?tip:0n;
+  if (base>cap || !isAmount(String(reserve)) || !sameJson(fees,{evmGasUsed:fees.evmGasUsed,
+      gasPriceWei:String(price),evmFeeWei:String(fee),chainFeeCompleteness:c.chainFeeCompleteness}) ||
+      c.scope!=='DECLARED_LOCAL_EVM_TRANSACTION' || c.authority!==authority || c.bindingHash!==bindingHash ||
+      c.chainKey!==q.chainKey || c.nativeUnit!=='EVM_NATIVE_ATOMS' || c.gasUnits!==String(gas) ||
+      c.gasPriceNativePerUnit!==String(price) || c.gasNative!==String(fee) || c.nativeKnownSubtotal!==String(fee) ||
+      c.maxExecutionReserveNative!==String(reserve) || c.reserveHeadroomNative!==String(reserve-fee) ||
+      c.payerNetNativeDebit!==String(fee-returned) || c.priorityReturnedToPayerNative!==String(returned) ||
+      c.deductedFromQuoteOutput!==false || c.totalNativeEstimate!==null || c.approvalNative!=='0' ||
+      !isAmount(c.nativeFunding?.sourceBalanceNative) || BigInt(c.nativeFunding.sourceBalanceNative)<reserve ||
+      !sameJson(c.nativeFunding,{scope:'DECLARED_ZERO_VALUE_EVM_OPERATIONS',payer:caller,bindingHash,
+        sourceBalanceNative:c.nativeFunding.sourceBalanceNative,minimumOpeningBalanceNative:String(reserve),
+        totalNetDebitNative:String(fee-returned),additionalNativeRequired:'0'}) ||
+      !sameJson(c.balanceReconciliation,{status:'MATCHED',scope:'ZERO_VALUE_BOUND_ERC20_TRANSACTION',caller,coinbase,sameAccount}) ||
+      !sameJson(c.feeBreakdown,[{kind:'EVM_EXECUTION',amountNative:String(fee),
+        parts:{baseFeeBurnedNative:String(burn),priorityFeeNative:String(tip)}}])) return false;
+  if (c.chainFeeCompleteness===arbitrumScope) {
+    const proof=c.arbitrumFeeEstimate,anchor=proof?.anchor,block=q.snapshotRef.block;
+    return q.chainKey==='evm:42161' && proof?.bindingHash===bindingHash && c.arbitrumFeeUnavailable==null &&
+      proof.source==='ARBITRUM_NODE_INTERFACE_GAS_ESTIMATE_L1_COMPONENT_V1' &&
+      proof.configHash===q.economicPolicyHash && proof.baseFee===anchor?.base_fee_per_gas &&
+      anchor.chain_key===q.chainKey && anchor.block_hash===block.hash && anchor.parent_hash===block.parent_hash &&
+      anchor.block_number===block.number_or_slot && Number.isSafeInteger(anchor.timestamp) &&
+      anchor.timestamp*1000===block.timestamp_ms &&
+      [proof.baseFee,proof.l1BaseFeeEstimate,proof.gasEstimateForL1,c.l1DataNative].every(x=>isAmount(x)&&x!=='0') &&
+      BigInt(proof.gasEstimateForL1)<=maxU64 && BigInt(c.l1DataNative)===BigInt(proof.baseFee)*BigInt(proof.gasEstimateForL1) &&
+      c.estimatedPayerNetNativeDebit===String(fee-returned+BigInt(c.l1DataNative)) &&
+      arbitrumRequestMatches(build,c);
+  }
+  return c.chainFeeCompleteness==='LOCAL_EVM_ONLY' && c.arbitrumFeeEstimate==null &&
+    c.l1DataNative===null && c.estimatedPayerNetNativeDebit==null;
+}
+
+export async function v3BuildMatches(build,q,caller,chain) {
+  try {
+    const version=q.chainKey==='evm:42161'?'provided-local-state/arbitrum-one-v3-local-shanghai-subset-v1':
+      'provided-local-state/uniswap-v3-swap-router-v4';
+    if (!v3BuildAvailable(q,chain) || !templateMatchesQuote(build,q,caller,chain,v3Fields) ||
+        !quoteVerificationMatches({kind:q.kind,verification:'FAST'},q) || !quoteFeesMatch({...q.executionBinding,kind:q.kind},q) ||
+        !protocolBindingsMatch(q,chain) || !executionStepsMatch(q,chain) ||
+        build.executionAdapterVersion!==v3BuildVersion || build.simulatorVersion!==version ||
+        build.expiresAtMs!==q.validity.expiresAtMs || build.executionScope!=='SELECTED_QUOTE' ||
+        build.authority!=='PROVIDED_LOCAL_STATE' || build.requiresSignature!==true ||
+        ['verified','ready','signed','submitted','independentExecutionVerified'].some(key=>build[key]!==false) ||
+        !sameJson(build.blockers,['LIVE_STATE_AND_COMPLETE_CHAIN_FEE_VALIDATION_REQUIRED']) ||
+        !digestHex(build.bundleHash) || !digestHex(build.simulationEvidenceHash)) return false;
+    const bound=await v3Binding(q,chain,build.executor);
+    if (!bound || !sameJson(build.transaction,bound.transaction) || !sameJson(build.legs,bound.legs) ||
+        !sameJson(build.codeDependencies,bound.code_dependencies) ||
+        !sameJson(build.routeLimits,bound.legs.map(leg=>({maxInput:leg.input_limit,minOutput:leg.min_output})))) return false;
+    const {buildHash,...body}=build;
+    const [binding,commitment,template,identity,costs]=await Promise.all([
+      executionDigest([v3BuildVersion,q.planHash,q.snapshotRef,bound]),
+      executionDigest([bound.transaction,build.transactionContext]),executionDigest(body),
+      executionDigestsMatch(q),v3CostsMatch(build,q,bound)
+    ]);
+    return binding===build.bindingHash && commitment===build.transactionCommitment && template===buildHash && identity && costs;
+  } catch (error) {
+    if (error instanceof TypeError || error instanceof RangeError || error instanceof SyntaxError) return false;
+    throw error;
+  }
 }
 
 export async function tridentBuildMatches(build,q,caller,chain) {
@@ -796,7 +1001,11 @@ export async function executionBindingMatches(fields,q,chain) {
     if (typeof q[key]!=='string' || !q[key] || b[key]!==q[key]) return false;
   }
   if (!withinRequestedAmounts(fields,q)) return false;
-  const maxHops=fields.constraints?.maxHops;
+  return executionStepsMatch(q,chain,fields.constraints?.maxHops) && executionDigestsMatch(q);
+}
+
+function executionStepsMatch(q,chain,maxHops) {
+  const b=q.executionBinding;
   if (maxHops!==undefined && (!Number.isSafeInteger(maxHops) || maxHops<1)) return false;
   const depths=[];
   const protocols=new Set(), touched=new Set(), views=new Set();
@@ -833,7 +1042,7 @@ export async function executionBindingMatches(fields,q,chain) {
   if (index!==b.steps.length || views.size!==Object.keys(q.protocolViewIds).length ||
       JSON.stringify([...protocols])!==JSON.stringify(b.allowedProtocols) ||
       JSON.stringify([...touched])!==JSON.stringify(b.touchedPoolIds)) return false;
-  return executionDigestsMatch(q);
+  return true;
 }
 
 async function executionDigestsMatch(q) {
@@ -2659,8 +2868,13 @@ function arbitrumEstimateMatches(q) {
 // the exact calldata and canonical source block used to estimate posting gas.
 export async function arbitrumCommitmentMatches(q) {
   if (!arbitrumEstimateMatches(q)) return false;
-  const {transaction:tx,transactionContext:ctx} = arbitrumExecution(q);
-  const {estimateHash,...proof} = q.costs.arbitrumFeeEstimate;
+  return await arbitrumRequestMatches(arbitrumExecution(q),q.costs) &&
+    (!q.executionSelectionHash || q.quality.costRanking.executionSelection?.arbitrumFeeEstimateHash ===
+      await executionDigest(q.costs.arbitrumFeeEstimate));
+}
+
+async function arbitrumRequestMatches({transaction:tx,transactionContext:ctx},costs) {
+  const {estimateHash,...proof} = costs.arbitrumFeeEstimate;
   if (!/^0x[a-f0-9]{40}$/.test(tx.to) || typeof tx.data !== 'string' || tx.data.length > 262146 ||
       !/^0x(?:[a-fA-F0-9]{2})*$/.test(tx.data) || !isAmount(tx.value) || !isAmount(ctx.gas_price) ||
       !isHeight(ctx.nonce) || !isHeight(ctx.gas_limit) || BigInt(ctx.gas_limit) === 0n ||
@@ -2679,9 +2893,7 @@ export async function arbitrumCommitmentMatches(q) {
   }
   const params = [call,{blockHash:proof.anchor.block_hash,requireCanonical:true}];
   return proof.requestHash === await executionDigest({method:'eth_call',params,transaction:tx,transactionContext:ctx}) &&
-    estimateHash === await executionDigest([proof,q.costs.l1DataNative,pricedDebit(q.costs)]) &&
-    (!q.executionSelectionHash || q.quality.costRanking.executionSelection?.arbitrumFeeEstimateHash ===
-      await executionDigest(q.costs.arbitrumFeeEstimate));
+    estimateHash === await executionDigest([proof,costs.l1DataNative,pricedDebit(costs)]);
 }
 
 function feeSourceMatches(quote, source) {

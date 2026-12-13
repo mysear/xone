@@ -1,5 +1,5 @@
 import {createWalletRegistry,connectWallet,signPreparedTransaction} from './wallet.js';
-import {pancakeTrackedPageMatches, pancakeReceiptRequest, pancakeReceiptText, pancakeRegistration, pancakeRegisteredPoolsMatch, evmRegistrationRecord, observationMatches, evmRegistrationFees, evmRegistrationRequest, evmRegistrationPreview, evmRegistrationRequestSigned, evmRegistrationResult, evmTrackedPageMatches, evmReceiptText, evmReceiptStates, receiptStates as states, trackedPageMatches, trackedReceiptMatches, executionBindingMatches, executionBindingRows, headPolicy, encodeQuoteRequest, parseQuoteResponse, quoteFreshnessMatches, quoteFreshnessRows, quoteRequest, quoteStateMessage, quoteBudgetText, retryAfterSeconds, quoteVerificationMatches, quoteFeesMatch, quoteFeeRows, sharedSingleRouteRows, orderedSingleRouteRows, solanaSingleRouteRows, quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, tridentBuildAvailable, tridentBuildMatches, singleBuildAvailable, singleBuildMatches, encodeTransactionTemplate, estimateCandidatePools, poolQuoteModes, poolCombinationText, poolSnapshotPath, poolSnapshotMatches, snapshotView, snapshotHistoryGaps, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, solanaPreparationMatches, solanaPriorityText, solanaAtomicPreparationAvailable, solanaAtomicPreparationMatches, solanaAtomicSimulationAvailable, preparedReviewMatches, preparedSignatureRequest, preparedSignatureMatches, evmPreparationPools, evmPreparationMatches, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, router02FailureText, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=router02-failure';
+import {pancakeTrackedPageMatches, pancakeReceiptRequest, pancakeReceiptText, pancakeRegistration, pancakeRegisteredPoolsMatch, evmRegistrationRecord, observationMatches, evmRegistrationFees, evmRegistrationRequest, evmRegistrationPreview, evmRegistrationRequestSigned, evmRegistrationResult, evmTrackedPageMatches, evmReceiptText, evmReceiptStates, receiptStates as states, trackedPageMatches, trackedReceiptMatches, executionBindingMatches, executionBindingRows, headPolicy, encodeQuoteRequest, parseQuoteResponse, quoteFreshnessMatches, quoteFreshnessRows, quoteRequest, quoteStateMessage, quoteBudgetText, retryAfterSeconds, quoteVerificationMatches, quoteFeesMatch, quoteFeeRows, sharedSingleRouteRows, orderedSingleRouteRows, solanaSingleRouteRows, quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, v3BuildAvailable, v3BuildMatches, tridentBuildAvailable, tridentBuildMatches, singleBuildAvailable, singleBuildMatches, encodeTransactionTemplate, estimateCandidatePools, poolQuoteModes, poolCombinationText, poolSnapshotPath, poolSnapshotMatches, snapshotView, snapshotHistoryGaps, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, solanaPreparationMatches, solanaPriorityText, solanaAtomicPreparationAvailable, solanaAtomicPreparationMatches, solanaAtomicSimulationAvailable, preparedReviewMatches, preparedSignatureRequest, preparedSignatureMatches, evmPreparationPools, evmPreparationMatches, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, router02FailureText, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=v3-local-template';
 const $ = id => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 const state = {metadata:{chains:[]}, optionsSeq:0, quoteSeq:0, prepareSeq:0, estimating:false, estimate:null, quote:null, preparation:null, transactionTemplate:null, independent:null, independentAbort:null, timer:null, debounce:null, optionsAbort:null, quoteAbort:null, prepareAbort:null};
@@ -45,6 +45,7 @@ function templateExpired(q) {
   return Date.now()>=Math.floor(q.validity.expiresAtMs/1000)*1000;
 }
 function templateValidator(q) {
+  if ($('v3LocalTemplate').checked) return v3BuildAvailable(q,chain())?v3BuildMatches:null;
   if (tridentBuildAvailable(q,chain())) return tridentBuildMatches;
   if (singleBuildAvailable(q,chain())) return singleBuildMatches;
   return null;
@@ -217,7 +218,7 @@ function renderPools() {
     const combination = poolCombinationText(pool, c.chainKey);
     return esc(poolQuoteModes(pool)) + (combination ? `<br><small>${esc(combination)}</small>` : '');
   };
-  $('poolTable').innerHTML=pools.length?`<table><thead><tr><th>协议</th><th>池快照</th><th>Adapter</th><th>协议视图 / 能力</th><th>Token0</th><th>Token1</th><th>报价模式</th><th>状态</th><th>Pool</th></tr></thead><tbody>${pools.map(p=>`<tr><td>${esc(p.protocol)}</td><td>${snapshotButton(p)}</td><td>${esc(p.adapterVersion)}</td><td>${esc(p.protocolViewId||'—')}<br>${esc(p.capabilities?.modelVersion||'—')}<br>${esc((p.execution?.preparation||p.execution?.evmPreparation)?'可准备待签名交易':p.capabilities?.executionBlocker||'执行未接入')}</td><td>${esc(p.token0)}</td><td>${esc(p.token1)}</td><td>${modesCell(p)}</td><td>${esc(p.available?'可用':p.unavailableReason||'不可用')}</td><td>${esc(p.poolId)}</td></tr>`).join('')}</tbody></table>`:'<p class="muted">当前链没有已发布池。</p>';
+  $('poolTable').innerHTML=pools.length?`<table><thead><tr><th>协议</th><th>池快照</th><th>Adapter</th><th>协议视图 / 能力</th><th>Token0</th><th>Token1</th><th>报价模式</th><th>状态</th><th>Pool</th></tr></thead><tbody>${pools.map(p=>`<tr><td>${esc(p.protocol)}</td><td>${snapshotButton(p)}</td><td>${esc(p.adapterVersion)}</td><td>${esc(p.protocolViewId||'—')}<br>${esc(p.capabilities?.modelVersion||'—')}<br>${esc((p.execution?.preparation||p.execution?.evmPreparation)?'可准备待签名交易':p.execution?.v3LocalBuild?'可本地模拟 V3 交易模板':p.capabilities?.executionBlocker||'执行未接入')}</td><td>${esc(p.token0)}</td><td>${esc(p.token1)}</td><td>${modesCell(p)}</td><td>${esc(p.available?'可用':p.unavailableReason||'不可用')}</td><td>${esc(p.poolId)}</td></tr>`).join('')}</tbody></table>`:'<p class="muted">当前链没有已发布池。</p>';
 }
 function modes() {
   const evm=chain()?.chainKey?.startsWith('evm:')===true;
@@ -225,7 +226,11 @@ function modes() {
     ? '调用方和收款方都须填写非零小写 EVM 地址（0x 加 40 位十六进制字符）。'
     : '获取交易报价时填写调用方和收款方。';
   const atomic=solanaAtomicPreparationAvailable(state.quote||state.estimate,chain());
-  $('evmFeeOptions').hidden=!evm;
+  const v3=$('v3LocalTemplate');
+  const showV3=evm && $('quoteVerification').value==='FAST' && chain().pools?.some(p=>p.available && p.execution?.v3LocalBuild);
+  v3.closest('label').hidden=!showV3;
+  if (!showV3) v3.checked=false;
+  $('evmFeeOptions').hidden=!evm || v3.checked;
   for(const id of ['sourceAccount','destinationAccount','createDestinationAta','wrapSourceSol','refundWrappedSource','unwrapDestinationSol','simulatePreparation']) $(id).closest('label').hidden=evm||atomic;
   document.querySelector('.wallet-panel').hidden=evm;
   const c=chain(); const exactOut=(c?.pools||[]).some(p=>p.available && (p.quoteModes||[]).includes('EXACT_OUT'));
@@ -268,6 +273,11 @@ function schedule() {
     if (!coolingDown() && connectionKey()===connectionRevision.key) $('quoteForm').requestSubmit();
   },700);
 }
+function v3Capabilities(metadata) {
+  return encodeTransactionTemplate((metadata?.pools??[])
+    .filter(pool=>pool.available && pool.execution?.v3LocalBuild)
+    .map(pool=>[pool.poolId,pool.transactionBuildEndpoint,pool.quoteModes,pool.estimateOnlyQuoteModes,pool.execution.v3LocalBuild]));
+}
 async function loadOptions(silent=false) {
   if (connectionRevision.key!==connectionKey()) return;
   if (silent && (state.optionsLoading || coolingDown())) return;
@@ -290,7 +300,10 @@ async function loadOptions(silent=false) {
     })),$('chainKey').value);
     const next=chain();
     const chainChanged=selected!==next?.chainKey;
-    const changed=oldId!==next?.viewId || chainChanged || old?.ready!==next?.ready || !protocolBindingsMatch(state.estimate,next) || !protocolBindingsMatch(state.quote,next);
+    // A backend can revoke local execution without changing the pool view.
+    // Compare before tokens() resets hidden controls, and cancel any pending quote.
+    const v3Changed=$('v3LocalTemplate').checked && v3Capabilities(old)!==v3Capabilities(next);
+    const changed=v3Changed || oldId!==next?.viewId || chainChanged || old?.ready!==next?.ready || !protocolBindingsMatch(state.estimate,next) || !protocolBindingsMatch(state.quote,next);
     const oldSell=$('sellToken').value, oldBuy=$('buyToken').value, oldHops=maxHopsInput.value;
     const oldKind=$('quoteKind').value;
     tokens(); badge('healthBadge','已连接','ok');
@@ -358,7 +371,7 @@ function updateExecutionButton() {
   const button=$('prepareButton');
   button.disabled=state.estimating || !chain()?.ready;
   const quote=state.quote||state.estimate;
-  button.textContent=templateValidator(quote)?'构建交易模板':
+  button.textContent=$('v3LocalTemplate').checked?'模拟并构建 V3 模板':templateValidator(quote)?'构建交易模板':
     preparationAvailable(quote)?'检查执行账户':'获取交易报价';
 }
 function showQuoteStateFailure(message) {
@@ -519,6 +532,7 @@ $('quoteForm').addEventListener('submit',async event=>{
 });
 async function prepareTrade(reviewFees=false){
   if (coolingDown()) return;
+  const requestedV3=$('v3LocalTemplate').checked;
   clearTimeout(state.debounce);
   $('stateNotice').textContent='';
   invalidateExecution('正在获取交易报价…');
@@ -556,10 +570,12 @@ async function prepareTrade(reviewFees=false){
       return;
     }
     const validateTemplate=templateValidator(q);
+    if (requestedV3 && validateTemplate!==v3BuildMatches) throw new Error('本地模拟要求所有路线均使用同一工厂的标准 Uniswap V3 SwapRouter。');
     if (validateTemplate) {
-      $('preparation').textContent='正在构建交易模板并核对报价区块…';
+      const localV3=validateTemplate===v3BuildMatches;
+      $('preparation').textContent=localV3?'正在本地模拟 V3 交易并核对模板…':'正在构建交易模板并核对报价区块…';
       const template=await request(`/v1/quotes/${encodeURIComponent(q.quoteId)}/build`,{
-        method:'POST',body:'{}',signal:controller.signal,quoteChainKey:q.chainKey
+        method:'POST',body:localV3?JSON.stringify({checkV3LocalSimulation:true}):'{}',signal:controller.signal,quoteChainKey:q.chainKey
       });
       if (!current()) return;
       const matches=await validateTemplate(template,q,caller.toLowerCase(),chain());
@@ -570,6 +586,14 @@ async function prepareTrade(reviewFees=false){
       state.transactionTemplate=template;
       $('downloadButton').textContent='下载交易模板';
       $('downloadButton').disabled=false;
+      if (localV3) {
+        $('independentButton').disabled=true;
+        const {transaction,approvalForMaximumInput,routeLimits,fees,costs}=template;
+        const limits=routeLimits.map((leg,i)=>`路线 ${i+1} 最高扣款 ${leg.maxInput}、最低到账 ${leg.minOutput}`).join(' · ');
+        const posting=costs.l1DataNative==null?'':` · L1 数据费估计 ${costs.l1DataNative} wei`;
+        $('preparation').textContent=`V3 本地模拟通过 · 未签名、未广播 · 区块 ${template.snapshotRef.block.number_or_slot} · 执行器 ${transaction.to} · 收款方 ${q.executionBinding.recipient} · 本地授权覆盖最高扣款 ${approvalForMaximumInput.requiredInput} · ${limits}（最小单位） · 执行费 ${fees.evmFeeWei} wei${posting} · 仅基于提供的本地状态，仍需核验实时状态和完整链费。`;
+        return;
+      }
       const edges=q.routes[0].path?.edges ?? q.routes[0].edges;
       $('independentButton').disabled=validateTemplate!==tridentBuildMatches || !edges.every(edge=>chain().pools.some(pool=>
         pool.poolId===edge.pool_id && pool.execution?.evmIndependentLocalSimulation===true));
@@ -1052,6 +1076,7 @@ $('downloadButton').addEventListener('click',async()=>{
   a.href=url;a.download=`xone-${template?'template':'unsigned'}-${q.quoteId}.json`;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
 });
 $('chainKey').addEventListener('change',()=>{
+  $('v3LocalTemplate').checked=false;
   clearQuoteAmounts(true, true);
   error('');
   invalidate();
@@ -1076,6 +1101,7 @@ for (const id of ['sellToken','buyToken','quoteKind','amount','maxSell','slippag
 });
 for (const id of ['caller','recipient']) $(id).addEventListener('input',()=>invalidateExecution('交易地址已变化，请重新检查'));
 $('quoteVerification').addEventListener('change',()=>invalidateExecution('验证方式已变化，请重新获取交易报价'));
+$('v3LocalTemplate').addEventListener('change',()=>invalidateExecution('模拟方式已变化，请重新获取交易报价'));
 for (const id of ['sourceAccount','destinationAccount','createDestinationAta','simulatePreparation','wrapSourceSol','refundWrappedSource','unwrapDestinationSol','evmGasLimit','evmMaxFee','evmPriorityFee','evmFeeBudget']) $(id).addEventListener('input',()=>{
   modes();
   resetPreparation('执行准备参数已变化，请重新检查');

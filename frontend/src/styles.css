@@ -9,6 +9,8 @@ button:disabled{opacity:.45;cursor:not-allowed}.toolbar{flex-wrap:wrap}.executio
 
 /* Keep chain-specific controls hidden even when component rules set display. */
 [hidden] { display: none !important; }
+.auto-refresh.v3-template { white-space: normal; align-items: flex-start; }
+#v3LocalTemplate { flex: none; }
 .pool-table button { padding: 6px 10px; }
 #poolSnapshot { margin: 16px 0; padding: 16px; background: #0b1429; border: 1px solid #344b79; border-radius: 12px; }
 #poolSnapshot .form-header { margin-bottom: 8px; }

@@ -3,7 +3,8 @@
 use super::{evm_approval::Requirement, local_simulation::Selection, now_ms, shared_candidates};
 use serde_json::{json, Value};
 use xone_domain::{err, hash, Amount, Result};
-use xone_execution_plan::Context;
+use xone_execution_plan::{v3_swap, Context};
+use xone_simulation::evm_fixture::{ARBITRUM_V3_SIMULATOR_VERSION, V3_SWAP_SIMULATOR_VERSION};
 
 fn bad() -> xone_domain::Error {
     err("SIMULATION_FAILED")
@@ -11,6 +12,74 @@ fn bad() -> xone_domain::Error {
 
 fn amount(value: &Value) -> Result<Amount> {
     value.as_str().ok_or_else(bad)?.parse().map_err(|_| bad())
+}
+
+pub(super) fn describe_v3(pool: &xone_domain::Pool, executor: &v3_swap::Executor) -> Result<Value> {
+    let state = pool.v3.as_ref().ok_or_else(bad)?;
+    Ok(json!({
+        "target":executor.target, "codeSha256":executor.code_sha256,
+        "factory":executor.factory, "factoryCodeSha256":executor.factory_code_sha256,
+        "token0CodeSha256":executor.token_code_sha256.get(&pool.token0).ok_or_else(bad)?,
+        "token1CodeSha256":executor.token_code_sha256.get(&pool.token1).ok_or_else(bad)?,
+        "poolCodeSha256":state.code_sha256, "feeTier":pool.fee_numerator, "stateHash":hash(pool)?,
+    }))
+}
+
+// Reconcile the local worker with the exact ordered binding constructed before
+// dispatch. A successful trial of another executor or a different split is not
+// a template for the selected quote.
+pub(super) fn attach_local_v3(
+    build: &mut Value,
+    evidence: &Value,
+    quote: &Value,
+    bound: &v3_swap::BoundSwap,
+) -> Result<()> {
+    let outcome = &evidence["outcome"];
+    let version = &outcome["simulator_version"];
+    let limits = bound.legs.iter().map(|leg| {
+        json!({"maxInput":leg.input_limit,"minOutput":leg.min_output})
+    }).collect::<Vec<_>>();
+    let limit = if bound.exact_out { "maxSellAmount" } else { "sellAmount" };
+    let kind = if bound.exact_out { "EXACT_OUT" } else { "EXACT_IN" };
+    if quote["verification"]["level"] != "INDICATIVE"
+        || quote["kind"] != kind
+        || quote["chainKey"] != bound.transaction.chain_key
+        || !quote["executionSelectionHash"].is_null()
+        || !matches!(version.as_str(), Some(V3_SWAP_SIMULATOR_VERSION | ARBITRUM_V3_SIMULATOR_VERSION))
+        || (version == ARBITRUM_V3_SIMULATOR_VERSION) != (quote["chainKey"] == "evm:42161")
+        || evidence["authority"] != "PROVIDED_LOCAL_STATE"
+        || evidence["verification"]["level"] != "LOCAL_EVM_EXECUTED"
+        || evidence["verification"]["success"] != true
+        || evidence["verified"] != false
+        || outcome["execution"]["status"] != "SUCCESS"
+        || outcome["matches_plan"] != true
+        || outcome["actual_input_consumed"] != quote["consumedIn"]
+        || outcome["actual_buy_amount"] != quote["grossBuyAmount"]
+        || quote["consumedIn"] != json!(bound.quoted_input)
+        || quote["grossBuyAmount"] != json!(bound.quoted_output)
+        || quote[limit] != json!(bound.input_limit)
+        || quote["minBuyAmount"] != json!(bound.min_output)
+        || evidence["bindingHash"] != bound.binding_hash
+        || evidence["transaction"] != json!(bound.transaction)
+        || evidence["executor"] != json!(bound.executor)
+        || evidence["routeLimits"] != json!(limits)
+        || amount(&evidence["costs"]["callerApproval"]["observedAllowance"])? < bound.input_limit
+    {
+        return Err(bad());
+    }
+    if version == ARBITRUM_V3_SIMULATOR_VERSION {
+        super::arbitrum_fee::audited_debit(evidence)?;
+    }
+    for key in ["executor", "fees", "executionBaseFee", "executionCoinbase"] {
+        build[key] = evidence[key].clone();
+    }
+    build["simulatorVersion"] = version.clone();
+    build["executionAdapterVersion"] = "uniswap-v3-swap-router/2".into();
+    build["legs"] = json!(bound.legs);
+    build["codeDependencies"] = json!(bound.code_dependencies);
+    build["productionReady"] = false.into();
+    build["independentExecutionVerified"] = false.into();
+    Ok(())
 }
 
 // All three shared executors encode their debit ceiling in calldata.
@@ -244,6 +313,89 @@ pub(super) fn finish(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_v3_requires_selected_binding_and_full_allowance() {
+        for exact_out in [false, true] {
+            let maximum = if exact_out { "101" } else { "100" };
+            let minimum = if exact_out { "40" } else { "39" };
+            let leg = v3_swap::Leg {
+                hops: vec![v3_swap::Hop {
+                    pool_id: "pool".into(),
+                    zero_for_one: true,
+                    state_hash: "state".into(),
+                }],
+                input_limit: maximum.parse().unwrap(),
+                min_output: minimum.parse().unwrap(),
+                quoted_input: "100".parse().unwrap(),
+                quoted_output: "40".parse().unwrap(),
+            };
+            let bound = v3_swap::BoundSwap {
+                transaction: xone_execution_plan::Transaction {
+                    chain_key: "evm:1".into(),
+                    from: "caller".into(),
+                    to: "router".into(),
+                    data: "0x1234".into(),
+                    value: Amount::zero(),
+                },
+                executor: v3_swap::Executor {
+                    target: "router".into(),
+                    code_sha256: "router-code".into(),
+                    factory: "factory".into(),
+                    factory_code_sha256: "factory-code".into(),
+                    token_code_sha256: Default::default(),
+                },
+                code_dependencies: Default::default(),
+                input_limit: leg.input_limit.clone(),
+                min_output: leg.min_output.clone(),
+                quoted_input: leg.quoted_input.clone(),
+                quoted_output: leg.quoted_output.clone(),
+                legs: vec![leg],
+                exact_out,
+                binding_hash: "binding".into(),
+            };
+            let kind = if exact_out { "EXACT_OUT" } else { "EXACT_IN" };
+            let quote = json!({
+                "kind":kind,"chainKey":"evm:1","verification":{"level":"INDICATIVE"},
+                "sellAmount":"100","maxSellAmount":maximum,"minBuyAmount":minimum,
+                "consumedIn":"100","grossBuyAmount":"40"
+            });
+            let evidence = json!({
+                "authority":"PROVIDED_LOCAL_STATE","verified":false,
+                "verification":{"level":"LOCAL_EVM_EXECUTED","success":true},
+                "outcome":{"simulator_version":V3_SWAP_SIMULATOR_VERSION,
+                    "execution":{"status":"SUCCESS"},"matches_plan":true,
+                    "actual_input_consumed":"100","actual_buy_amount":"40"},
+                "bindingHash":"binding","transaction":bound.transaction,"executor":bound.executor,
+                "routeLimits":[{"maxInput":maximum,"minOutput":minimum}],
+                "costs":{"callerApproval":{"observedAllowance":maximum}}
+            });
+            let mut build = json!({});
+            attach_local_v3(&mut build, &evidence, &quote, &bound).unwrap();
+            assert_eq!(build["legs"], json!(bound.legs));
+            assert_eq!(build["productionReady"], false);
+            assert_eq!(build["independentExecutionVerified"], false);
+            for (path, replacement) in [
+                ("/transaction/data", "0x5678"),
+                ("/executor/target", "other"),
+                ("/bindingHash", "other"),
+                ("/routeLimits/0/minOutput", "1"),
+                ("/outcome/actual_buy_amount", "41"),
+                ("/outcome/simulator_version", ARBITRUM_V3_SIMULATOR_VERSION),
+                ("/costs/callerApproval/observedAllowance", if exact_out { "100" } else { "99" }),
+            ] {
+                let mut changed = evidence.clone();
+                *changed.pointer_mut(path).unwrap() = replacement.into();
+                assert!(attach_local_v3(&mut build, &changed, &quote, &bound).is_err(), "{path}");
+            }
+            let mut changed = quote.clone();
+            changed["verification"]["level"] = "VERIFIED".into();
+            assert!(attach_local_v3(&mut build, &evidence, &changed, &bound).is_err());
+            let mut changed = quote;
+            changed["executionSelectionHash"] = "selected".into();
+            assert!(attach_local_v3(&mut build, &evidence, &changed, &bound).is_err());
+        }
+    }
 
     #[test]
     fn shared_prefix_checks_selected_limit_recipient_and_deadline() {

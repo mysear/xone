@@ -2432,6 +2432,14 @@ BSC 钱包返回签名后再次核对后继区块与模拟摘要。核签与登�
 
 [五档 Gas 回放](integration/artifacts/local/execution-round72.tUllxY/f72range.log)中，ExactIn 和 ExactOut 在 23,200 和 30,000 Gas 下中止，50,000 和 100,000 下回滚，125,000 下成功。8 次失败均无代币收付，模拟费用与余额一致。[本地 Chrome](integration/artifacts/local/execution-round72.tUllxY/f72router/report.json)完成 23 项流程检查、拒绝 78 项变异，正常 Gas 重试恢复。[前端](integration/artifacts/local/execution-round72.tUllxY/f72unit.log)146 项通过，BSC 模拟浏览器回归 28 组通过。未连接个人钱包或在主网广播，生产准入关闭。
 
+### 真实兑换第七十三轮（2026-12-13）
+
+标准 Uniswap V3 SwapRouter 支持在 FAST 报价显式选择本地模拟后下载未签名模板。服务端核对选中交易、分腿限额、实际收付与最高授权。前端复算 ABI 和费用，模拟能力撤销时终止在途请求。修复窄屏选项被挤压和两跳测试数据缺少池能力的问题。
+
+- [单池回放](integration/artifacts/local/execution-round73.RbMF77/f73single/replay/report.json) 和 [拆单回放](integration/artifacts/local/execution-round73.RbMF77/f73split/replay/report.json) 覆盖双向 ExactIn、ExactOut。独立解码 8 笔、12 条路线，浏览器下载比对、篡改拒绝、撤销中止全部通过。API 237 项通过、9 项忽略，前端 151 项通过，原有 Router02、BSC、Base、LFJ 浏览器回归通过。
+- 采用受控 Shanghai 环境及模拟 Arbitrum 数据费，多跳使用合成样例。未验证 Nitro 或现场节点，未签名、未广播。
+- 清理历史测试程序副本、增量缓存和重复测试输出，保留报告、源码、回放数据与 Linux 构建产物。复跑前需重新编译测试程序。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)
