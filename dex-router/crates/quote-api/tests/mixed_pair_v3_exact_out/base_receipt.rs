@@ -916,6 +916,7 @@ pub(super) async fn verify(
         assert_eq!(value["bindingHash"], build["bindingHash"]);
         assert_eq!(value["authority"], "NODE_OBSERVATION");
         assert_eq!(value["bindingSource"], "CALLER_SUPPLIED");
+        assert!(value.get("registrationReview").is_none());
         for k in [
             "quoteVerified",
             "finalized",

@@ -5,9 +5,10 @@ use super::{
     Journal, MAX_RECORDS,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::ops::Bound::{Excluded, Unbounded};
-use xone_domain::{err, hash, Result};
+use xone_domain::{err, hash, Amount, Result};
+use xone_execution_preparation::{evm::intrinsic_gas_lower_bound, evm_native_cost::reserve};
 
 const CORRUPT: &str = "RECEIPT_JOURNAL_CORRUPT";
 const CONFLICT: &str = "RECEIPT_JOURNAL_CONFLICT";
@@ -21,6 +22,23 @@ pub(crate) struct SignedBuild {
     pub transaction_hash: String,
     pub quote_id: String,
     pub binding: Value,
+    // Omit both fields entirely when rehashing existing v11 journals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    preview: Option<Preview>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    review_hash: Option<String>,
+}
+
+// Strict allowlist: never retain the envelope, signed bytes or an RPC response.
+#[derive(Clone, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Preview {
+    spent: Amount,
+    received: Amount,
+    nonce: u64,
+    gas_limit: u64,
+    max_fee_per_gas: Amount,
+    max_priority_fee_per_gas: Amount,
 }
 
 // Only expose recovery keys and the most recent local observation. In
@@ -37,10 +55,72 @@ pub(crate) struct SignedBuildSummary {
 }
 
 impl SignedBuild {
+    fn review_digest(&self) -> Result<String> {
+        hash(&(
+            "evm-registration-review/1",
+            &self.chain_key,
+            &self.genesis_hash,
+            &self.transaction_hash,
+            &self.quote_id,
+            &self.binding["binding_hash"],
+            &self.preview,
+        ))
+    }
+
+    pub(crate) fn registration_review(&self) -> Result<Option<Value>> {
+        let bad = || err(CORRUPT);
+        let p = match (self.schema_version, &self.preview, &self.review_hash) {
+            (11, None, None) => return Ok(None),
+            (12, Some(p), Some(id)) if *id == self.review_digest()? => p,
+            _ => return Err(bad()),
+        };
+        let b = &self.binding;
+        let data = b["transaction"]["data"].as_str().ok_or_else(bad)?;
+        if p.spent == Amount::zero()
+            || p.received == Amount::zero()
+            || p.nonce == u64::MAX
+            || p.gas_limit < intrinsic_gas_lower_bound(data).map_err(|_| bad())?
+            || p.gas_limit > 5_000_000
+            || p.max_priority_fee_per_gas > p.max_fee_per_gas
+            || reserve(p.gas_limit, &p.max_fee_per_gas).is_err()
+        {
+            return Err(bad());
+        }
+        let mixed = b.get("lfj_first").is_some();
+        // Both the selector and the complete ABI are validated in key().
+        let exact_out = if mixed {
+            data.starts_with("0xaf8363a6")
+        } else {
+            b["exact_out"].as_bool().ok_or_else(bad)?
+        };
+        let mut review = json!({
+            "kind":if exact_out {"EXACT_OUT"} else {"EXACT_IN"},
+            "spent":p.spent,"received":p.received,"maxInput":b["max_input"],"minOutput":b["min_output"],
+            "nonce":p.nonce.to_string(),"gasLimit":p.gas_limit.to_string(),
+            "maxFeePerGas":p.max_fee_per_gas,"maxPriorityFeePerGas":p.max_priority_fee_per_gas
+        });
+        if self.chain_key == "evm:8453" {
+            crate::evm_receipt::review_split(b, &p.spent, &p.received, &mut review)
+                .map_err(|_| bad())?;
+        } else {
+            if b["max_input"] != p.spent.to_string()
+                || b["expected_output"] != p.received.to_string()
+            {
+                return Err(bad());
+            }
+            if mixed {
+                review["intermediateSurplus"] = b["intermediate_surplus"].clone();
+                if exact_out {
+                    review["midInput"] = b["mid_input"].clone();
+                }
+            }
+        }
+        Ok(Some(review))
+    }
+
     fn key(&self) -> Result<(String, String)> {
         let binding = &self.binding;
-        if self.schema_version != 11
-            || !hex_hash(&self.genesis_hash)
+        if !hex_hash(&self.genesis_hash)
             || !hex_hash(&self.transaction_hash)
             || !digest(self.quote_id.strip_prefix("xo-").unwrap_or(&self.quote_id))
             || binding["transaction"]["chain_key"] != self.chain_key
@@ -63,6 +143,7 @@ impl SignedBuild {
                 .map_err(|_| err(CORRUPT))?,
             _ => return Err(err(CORRUPT)),
         }
+        self.registration_review()?;
         Ok((self.chain_key.clone(), self.transaction_hash.clone()))
     }
 }
@@ -207,6 +288,67 @@ impl Journal {
         Ok(())
     }
 
+    pub(crate) fn register_reviewed_build(
+        &mut self,
+        chain: &str,
+        genesis: &str,
+        response: &Value,
+    ) -> Result<()> {
+        let bad = || err("INVALID_BUILD_REQUEST");
+        let (sim, fees) = match chain {
+            "evm:8453" => (&response["baseSimulation"], &response["opFees"]["estimate"]),
+            "evm:43114" => (&response["lfjSimulation"], &response["lfjFees"]),
+            _ => return Err(bad()),
+        };
+        let envelope = &response["signedEnvelope"];
+        if envelope["signatureVerified"] != true
+            || envelope["templateMatched"] != true
+            || envelope["bindingPersisted"] != true
+            || sim["status"] != "SUCCEEDED"
+            || response["bindingHash"] != response["binding"]["binding_hash"]
+        {
+            return Err(bad());
+        }
+        let text = |v: &Value| v.as_str().map(str::to_owned).ok_or_else(bad);
+        let quantity = |v: &Value| {
+            let raw = v.as_str().ok_or_else(bad)?;
+            let n = raw.parse::<u64>().map_err(|_| bad())?;
+            if n.to_string() != raw {
+                return Err(bad());
+            }
+            Ok(n)
+        };
+        let amount = |v: &Value| {
+            v.as_str()
+                .ok_or_else(bad)?
+                .parse::<Amount>()
+                .map_err(|_| bad())
+        };
+        let mut build = SignedBuild {
+            schema_version: 12,
+            chain_key: chain.into(),
+            genesis_hash: genesis.into(),
+            transaction_hash: text(&envelope["transactionHash"])?,
+            quote_id: text(&response["quoteId"])?,
+            binding: response["binding"].clone(),
+            preview: Some(Preview {
+                spent: amount(&sim["spent"])?,
+                received: amount(&sim["received"])?,
+                nonce: quantity(&fees["nonce"])?,
+                gas_limit: quantity(&fees["gasLimit"])?,
+                max_fee_per_gas: amount(&fees["maxFeePerGas"])?,
+                max_priority_fee_per_gas: amount(&fees["maxPriorityFeePerGas"])?,
+            }),
+            review_hash: None,
+        };
+        build.review_hash = Some(build.review_digest()?);
+        if build.registration_review()?.ok_or_else(bad)?["kind"] != response["quoteKind"] {
+            return Err(bad());
+        }
+        self.insert_signed_build(build)
+    }
+
+    #[cfg(test)]
     pub(crate) fn register_signed_build(
         &mut self,
         chain: &str,
@@ -215,9 +357,6 @@ impl Journal {
         quote_id: &str,
         binding: &Value,
     ) -> Result<()> {
-        if !self.healthy {
-            return Err(err("RECEIPT_JOURNAL_UNAVAILABLE"));
-        }
         let build = SignedBuild {
             schema_version: 11,
             chain_key: chain.into(),
@@ -225,10 +364,26 @@ impl Journal {
             transaction_hash: tx.into(),
             quote_id: quote_id.into(),
             binding: binding.clone(),
+            preview: None,
+            review_hash: None,
         };
+        self.insert_signed_build(build)
+    }
+
+    fn insert_signed_build(&mut self, build: SignedBuild) -> Result<()> {
+        if !self.healthy {
+            return Err(err("RECEIPT_JOURNAL_UNAVAILABLE"));
+        }
         let key = build.key()?;
         if let Some(old) = self.signed_builds.get(&key) {
-            return if old == &build {
+            // A legacy registration is immutable. Do not invent an original
+            // estimate from a retry against a potentially later chain head.
+            return if old == &build
+                || (old.schema_version == 11
+                    && old.genesis_hash == build.genesis_hash
+                    && old.quote_id == build.quote_id
+                    && old.binding == build.binding)
+            {
                 Ok(())
             } else {
                 Err(err(CONFLICT))

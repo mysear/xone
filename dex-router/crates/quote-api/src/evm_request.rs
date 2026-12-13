@@ -47,15 +47,7 @@ impl SignedRequest {
             return Err(err("BUDGET_EXHAUSTED"));
         }
         check()?;
-        journal.register_signed_build(
-            chain,
-            genesis,
-            &self.transaction_hash,
-            response["quoteId"]
-                .as_str()
-                .ok_or_else(|| err("INVALID_BUILD_REQUEST"))?,
-            &response["binding"],
-        )
+        journal.register_reviewed_build(chain, genesis, response)
     }
 }
 

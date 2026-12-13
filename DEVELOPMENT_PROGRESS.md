@@ -2266,6 +2266,12 @@ Base 双池与 Avalanche 单池、双跳核签请求支持 `persistBinding`。�
 
 首次单池回放因浏览器启动延迟导致登记重试过期。调整测试顺序，在启动浏览器前完成登记幂等检查，未延长报价期限。[Base 4 笔](integration/artifacts/local/execution-round45.4ei9wC/finalbase253.log)、[Avalanche 单池 6 笔](integration/artifacts/local/execution-round45.4ei9wC/finalsingle253.log)、[双跳 5 笔](integration/artifacts/local/execution-round45.4ei9wC/finalmixed253.log)终版全部通过。浏览器用受控响应验证过期后直查，Router 重启回放另将同一批登记摘要与 15 组待打包、15 组成交及 12 组普通和带证明回执对照。仅本地合成交易，外部钱包提交与主网结算待现场验收。
 
+### 真实兑换第四十六轮（2026-12-13）
+
+[Router 登记日志](dex-router/README.md)版本 12 保存核签时的预计收付、nonce、Gas 参数与校验摘要。单笔回执从登记记录和交易绑定重建 `registrationReview`，列表不返回这些字段。[找回 EVM 交易](frontend/README.md#找回-evm-交易)在页面刷新或 Router 重启后仍能对照原始条件核账，并标明数据来源。本页预览与恢复信息同时存在时必须一致。旧版 11 记录仍可读取，不补造历史预览。写入版本 12 前须升级所有日志读取器。
+
+[Rust 定向测试](integration/artifacts/local/execution-round46.fv2QVt/firstrust254.log)33 项、[前端单测](integration/artifacts/local/execution-round46.fv2QVt/firstunit254.log)116 项通过。[EVM 找回](integration/artifacts/local/execution-round46.fv2QVt/firstevm254/result.json)、[核签直查](integration/artifacts/local/execution-round46.fv2QVt/firstregister254/result.json)、[Solana 找回](integration/artifacts/local/execution-round46.fv2QVt/firsthistory254/result.json)三组浏览器回归通过。[Base 4 笔](integration/artifacts/local/execution-round46.fv2QVt/firstbase254.log)、[Avalanche 单池 6 笔](integration/artifacts/local/execution-round46.fv2QVt/firstsingle254.log)和[双跳 5 笔](integration/artifacts/local/execution-round46.fv2QVt/firstmixed254.log)的登记预览与恢复结果逐项一致。移除客户端本地预览后，15 组待打包、15 组成交及 12 组普通和带证明回执均通过。只使用本地合成交易，外部钱包广播与主网结算待现场验收。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

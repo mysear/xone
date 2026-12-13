@@ -20,7 +20,9 @@ mod source_state;
 pub(super) mod tracked;
 mod transactions;
 pub(crate) use allowance::allowance_behavior;
-pub(crate) use base_settlement::{validate_binding as validate_base_binding, validate_token_proof};
+pub(crate) use base_settlement::{
+    review_split, validate_binding as validate_base_binding, validate_token_proof,
+};
 pub(super) use native_simulation::{
     compare as compare_simulation, recheck as recheck_simulation_context,
 };
@@ -65,11 +67,18 @@ fn signed_binding(
 
 // Annotate only after node comparison and journal validation. This is local
 // provenance, not an independent verification of the quote or settlement.
-fn annotate_build(result: &mut Value, build: Option<crate::execution_receipts::SignedBuild>) {
+fn annotate_build(
+    result: &mut Value,
+    build: Option<crate::execution_receipts::SignedBuild>,
+) -> Result<()> {
     if let Some(build) = build {
+        if let Some(review) = build.registration_review()? {
+            result["registrationReview"] = review;
+        }
         result["bindingSource"] = json!("SIGNED_BUILD");
         result["quoteId"] = json!(build.quote_id);
     }
+    Ok(())
 }
 
 #[derive(RlpEncodable)]

@@ -825,6 +825,69 @@ mod tests {
     }
 
     #[test]
+    fn signed_build_review_restarts_and_accepts_legacy_retries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("review");
+        let (binding, obs) = base_split_observation();
+        let chain = "evm:8453";
+        let genesis = obs["genesisHash"].as_str().unwrap();
+        let tx = obs["transactionHash"].as_str().unwrap();
+        let old_tx = format!("0x{}", "11".repeat(32));
+        let quote = "a".repeat(64);
+        let mut result = json!({
+            "quoteId":quote,"quoteKind":"EXACT_IN","binding":binding,"bindingHash":binding["binding_hash"],
+            "baseSimulation":{"status":"SUCCEEDED","spent":"110","received":"131"},
+            "opFees":{"estimate":{"nonce":"9","gasLimit":"600000","maxFeePerGas":"7","maxPriorityFeePerGas":"1"}},
+            "signedEnvelope":{"transactionHash":tx,"signatureVerified":true,"templateMatched":true,"bindingPersisted":true}
+        });
+        let mut j = Journal::open(&path, 1).unwrap();
+        j.register_signed_build(chain, genesis, &old_tx, &quote, &binding)
+            .unwrap();
+        j.register_reviewed_build(chain, genesis, &result).unwrap();
+        drop(j);
+        let mut j = Journal::open(&path, 1).unwrap();
+        let build = j.signed_build(chain, tx).unwrap().unwrap();
+        let review = build.registration_review().unwrap().unwrap();
+        assert_eq!(review["legs"][0]["amount"], "50");
+        assert_eq!(review["received"], "131");
+        j.register_reviewed_build(chain, genesis, &result).unwrap();
+        let mut altered = result.clone();
+        altered["baseSimulation"]["received"] = json!("132");
+        assert!(j.register_reviewed_build(chain, genesis, &altered).is_err());
+        result["signedEnvelope"]["transactionHash"] = json!(old_tx);
+        j.register_reviewed_build(chain, genesis, &result).unwrap();
+        assert!(j
+            .signed_build(chain, &old_tx)
+            .unwrap()
+            .unwrap()
+            .registration_review()
+            .unwrap()
+            .is_none());
+        assert_eq!(j.sequence, 2);
+        // Recompute the outer journal hash to exercise the registration's own digest.
+        let damaged = dir.path().join("damaged");
+        let mut bad = json!(build);
+        bad["preview"]["received"] = json!("132");
+        Journal::open(&damaged, 1).unwrap().append(&bad).unwrap();
+        assert!(Journal::open(&damaged, 1).is_err());
+        for (pointer, value) in [
+            ("/baseSimulation/spent", json!("109")),
+            ("/baseSimulation/received", json!("129")),
+            ("/opFees/estimate/maxPriorityFeePerGas", json!("8")),
+            ("/opFees/estimate/gasLimit", json!("21000")),
+            ("/opFees/estimate/nonce", json!("09")),
+            ("/signedEnvelope/signatureVerified", json!(false)),
+        ] {
+            let mut invalid = result.clone();
+            *invalid.pointer_mut(pointer).unwrap() = value;
+            assert!(
+                j.register_reviewed_build(chain, genesis, &invalid).is_err(),
+                "{pointer}"
+            );
+        }
+    }
+
+    #[test]
     fn signed_build_pages_seek_by_chain_and_restore_last_observation() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("signed-pages");

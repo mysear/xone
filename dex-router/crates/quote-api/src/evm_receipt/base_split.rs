@@ -239,7 +239,7 @@ async fn observe(api: &Api, request: ReceiptRequest, deadline: Instant) -> Resul
         super::annotate_build(
             &mut result,
             super::signed_binding(api, BASE, &transaction_hash, None, &binding)?,
-        );
+        )?;
         return Ok(result);
     }
     let journal = api
@@ -310,7 +310,7 @@ async fn observe(api: &Api, request: ReceiptRequest, deadline: Instant) -> Resul
         checks.pools,
         revision,
     )?;
-    super::annotate_build(&mut result, journal.signed_build(BASE, &transaction_hash)?);
+    super::annotate_build(&mut result, journal.signed_build(BASE, &transaction_hash)?)?;
     if let Some(point) = checkpoint {
         result["witnessCheckpoint"] = point;
     }

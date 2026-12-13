@@ -33,6 +33,46 @@ function sample(chainKey,status='SUCCESS'){
 }
 
 for(const chain of [base,avax]){
+  test(chain+' reconciles restored registrations and distinguishes local, journal and legacy evidence',()=>{
+    for(const status of ['NOT_OBSERVED','PENDING','SUCCESS','REVERTED']){
+      const {receipt,row,render}=sample(chain,status);
+      const {review,...listed}=row;
+      const restored=()=>evmReceiptText(receipt,chain,listed);
+      assert.doesNotMatch(restored(),/对账依据|差额/);
+      receipt.registrationReview=structuredClone(review);
+      assert.match(render(),/本页核签预览/);
+      assert.match(restored(),/Router 登记摘要/);
+      if(status==='SUCCESS') assert.match(restored(),/支出差额 0 · 到账差额 -1/);
+      else assert.doesNotMatch(restored(),/差额/);
+      // Independently valid estimates cannot replace a different local preview.
+      receipt.registrationReview.received=String(BigInt(review.received)+1n);
+      assert.throws(render);
+      if(status==='PENDING'){
+        receipt.registrationReview.nonce='11';
+        assert.throws(restored);
+      }
+    }
+  });
+
+  test(chain+' rejects malformed journal summaries even before inclusion and on list pages',()=>{
+    const {receipt,row}=sample(chain,'NOT_OBSERVED');
+    const {review,...listed}=row;
+    const invalid=[null,[],{}, {...review,kind:'other'}, {...review,spent:0}, {...review,minOutput:'0'},
+      {...review,received:'1'}, {...review,maxInput:'1'}, {...review,nonce:String(1n<<64n)},
+      {...review,gasLimit:'20999'}, {...review,maxPriorityFeePerGas:'8'}, {...review,signedTransaction:'invalid'}];
+    for(const registrationReview of invalid)
+      assert.throws(()=>evmReceiptText({...receipt,registrationReview},chain,listed));
+    const item={...listed,refresh:{status:'PENDING',revision:1,reorganizations:0}};
+    const page={chainKey:chain,items:[item],stopped:null,nextAfter:null};
+    const request={chainKey:chain,refresh:true};
+    assert(evmTrackedPageMatches(page,request));
+    item.registrationReview=review;
+    assert(!evmTrackedPageMatches(page,request));
+    delete item.registrationReview;
+    item.refresh.registrationReview=review;
+    assert(!evmTrackedPageMatches(page,request));
+  });
+
   test(chain+' records public limits only and reports exact signed deltas on success',()=>{
     const {row,render,receipt}=sample(chain);
     assert(!/transaction"|"data"|signed|wire|calldata|secret|tokenBalance/i.test(JSON.stringify(row)));
@@ -55,6 +95,45 @@ for(const chain of [base,avax]){
     }
   });
 }
+
+test('Base recovered exact output binds both receipt legs and the output target',()=>{
+  const {receipt,row}=sample(base);
+  const {review,...listed}=row;
+  const {settlement:s}=receipt;
+  const render=()=>evmReceiptText(receipt,base,listed);
+  const exact={...review,kind:'EXACT_OUT',spent:'9007199254740993',minOutput:s.received,received:s.received,
+    legs:s.legs.map(({pool,received})=>({pool,amount:received}))};
+  receipt.registrationReview=exact;
+  assert.match(render(),/支出差额 1 · 到账差额 0/);
+  const [a,b]=exact.legs;
+  for(const bad of [{minOutput:'1'},{recipient:review.sellToken},{legs:[b,a]},{legs:[a]},
+    {legs:[a,{...b,pool:a.pool}]},{legs:[a,{...b,amount:'1'}]},{legs:[{...a,data:'0x'},b]},
+    {legs:[{...a,amount:'2'},{...b,amount:String(BigInt(b.amount)-1n)}]}]){
+    receipt.registrationReview={...exact,...bad};
+    assert.throws(render);
+  }
+});
+
+test('LFJ recovered two-hop records enforce exact input and exact output surplus rules',()=>{
+  const {receipt,row}=sample(avax);
+  const {review,...listed}=row;
+  const render=()=>evmReceiptText(receipt,avax,listed);
+  const s=receipt.settlement;
+  Object.assign(s,{intermediateDelivered:'10',intermediateSpent:'10'});
+  receipt.registrationReview={...review,intermediateSurplus:'0'};
+  assert.match(render(),/到账差额 -1/);
+  Object.assign(s,{intermediateDelivered:'12',intermediateSurplus:'2'});
+  receipt.registrationReview.intermediateSurplus='2';
+  assert.throws(render);
+  const exact={...review,kind:'EXACT_OUT',received:s.received,midInput:'10',intermediateSurplus:'2'};
+  receipt.registrationReview=exact;
+  assert.match(render(),/中间币退款 2/);
+  for(const bad of [{kind:'EXACT_IN'},{midInput:'0'},{midInput:'9'},{intermediateSurplus:'1'},
+    {midInput:String(1n<<128n)},{received:review.received},{maxInput:String(BigInt(review.spent)+1n)}]){
+    receipt.registrationReview={...exact,...bad};
+    assert.throws(render);
+  }
+});
 
 test('Base binds the recipient, token pair, pool order, gas reserve and remaining input',()=>{
   for(const alter of [

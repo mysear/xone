@@ -133,7 +133,7 @@ async fn observe(api: &Api, mut request: ReceiptRequest, deadline: Instant) -> R
                 None,
                 &request.binding,
             )?,
-        );
+        )?;
         return Ok(result);
     }
     let journal = api
@@ -200,7 +200,7 @@ async fn observe(api: &Api, mut request: ReceiptRequest, deadline: Instant) -> R
     super::annotate_build(
         &mut result,
         journal.signed_build(CHAIN, &request.transaction_hash)?,
-    );
+    )?;
     result["journal"] = json!({"revision":saved.revision,"reorganizations":saved.reorganizations,
         "checkFinality":saved.finality.is_some(),"checkStateProof":saved.check_state_proof,
         "checkTokenProof":saved.check_token_proof,"checkPending":saved.check_pending,

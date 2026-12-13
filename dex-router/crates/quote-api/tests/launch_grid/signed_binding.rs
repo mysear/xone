@@ -54,6 +54,11 @@ pub fn registered(api: &Api, before: &str, signed: &Value, response: &Value) -> 
     let after = saved(api);
     let appended = after.strip_prefix(before).unwrap();
     assert_eq!(appended.lines().count(), 1);
+    let entry: Value = serde_json::from_str(appended).unwrap();
+    assert_eq!(entry["receipt"]["schemaVersion"], 12);
+    for private in ["signedTransaction", "unsignedTransaction", "signedEnvelope"] {
+        assert!(!appended.contains(private));
+    }
     let wire = signed["signedTransaction"].as_str().unwrap();
     assert!(!after.contains(&wire[wire.len() - 48..]));
     after
@@ -94,6 +99,24 @@ pub fn recovered(result: &Value, build: &Value, status: &str) {
     assert!(build["quoteId"].is_string());
     assert_eq!(result["quoteId"], build["quoteId"]);
     assert_eq!(result["journal"]["recovered"], true);
+    let review = &result["registrationReview"];
+    let base = result["chainKey"] == "evm:8453";
+    let (simulation, fees) = if base {
+        (&build["baseSimulation"], &build["opFees"]["estimate"])
+    } else {
+        (&build["lfjSimulation"], &build["lfjFees"])
+    };
+    assert_eq!(review["kind"], build["quoteKind"]);
+    for field in ["spent", "received"] {
+        assert!(simulation[field].is_string());
+        assert_eq!(review[field], simulation[field]);
+    }
+    assert_eq!(review["maxInput"], build["binding"]["max_input"]);
+    assert_eq!(review["minOutput"], build["binding"]["min_output"]);
+    for field in ["nonce", "gasLimit", "maxFeePerGas", "maxPriorityFeePerGas"] {
+        assert!(fees[field].is_string());
+        assert_eq!(review[field], fees[field]);
+    }
     for flag in [
         "quoteVerified",
         "verified",

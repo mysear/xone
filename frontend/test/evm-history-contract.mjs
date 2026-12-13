@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import {readFileSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
+import {isDeepStrictEqual} from 'node:util';
 import {evmTrackedPageMatches,evmReceiptText} from '../src/model.js';
 
 const {page,index,refresh,receipt,proofs,direct}=JSON.parse(readFileSync(0,'utf8'));
@@ -18,19 +19,29 @@ if(dir){
     original.refresh=JSON.parse(readFileSync(file+'.pending.json','utf8'));
     assert.equal(original.refresh.status,'PENDING');
   }
-  const detail=evmReceiptText(receipt,chainKey,original);
+  // An independent client has just the recovery keys and observation.
+  // Never use the original review as a fallback when exercising this path.
+  const {review,...keys}=original;
+  assert(review && isDeepStrictEqual(review,receipt.registrationReview));
+  const local=evmReceiptText(receipt,chainKey,original);
+  const detail=evmReceiptText(receipt,chainKey,keys);
+  assert(local.includes('本页核签预览') && detail.includes('Router 登记摘要'));
+  const changed={...review,nonce:review.nonce==='0'?'1':'0'};
+  assert.throws(()=>evmReceiptText({...receipt,registrationReview:changed},chainKey,original));
+  assert.throws(()=>evmReceiptText({...receipt,registrationReview:{...review,gasLimit:'0'}},chainKey,keys));
   if(direct && status==='PENDING'){
     assert(detail.includes('待打包') && !detail.includes('到账差额'));
     const {revision,reorganizations}=journal;
     writeFileSync(file+'.pending.json',JSON.stringify({status,revision,reorganizations}),{flag:'wx'});
   }else{
     assert.equal(status,'SUCCESS');
-    const {spent,received}=original.review;
+    const {spent,received}=review;
     const debit=BigInt(receipt.settlement.spent)-BigInt(spent);
     const credit=BigInt(receipt.settlement.received)-BigInt(received);
     assert(detail.includes('预计支出 '+spent+' · 预计到账 '+received+'（代币最小单位）') &&
       detail.includes('支出差额 '+debit+' · 到账差额 '+credit+'（'));
   }
+  console.log('EVM restored review passed',chainKey,direct?'direct':proofs?'proofs':'ordinary',status);
   console.log('EVM reconciliation passed',chainKey,direct?'direct':proofs?'proofs':'ordinary',status);
 }
 if(!direct)checkPage();
@@ -38,9 +49,11 @@ if(!direct)checkPage();
 function checkPage(){
   const {chainKey}=page;
   assert(evmTrackedPageMatches(page,{chainKey,refresh}));
+  assert(!JSON.stringify(page).includes('"registrationReview"'));
   const row=page.items[index];
   assert.equal((row.refresh || row).status,'SUCCESS');
   const text=evmReceiptText(receipt,chainKey,row);
+  assert(text.includes('Router 登记摘要') && text.includes('支出差额') && text.includes('到账差额'));
   const s=receipt.settlement;
   assert(text.includes('实际支出 '+s.spent+' · 实际到账 '+s.received+'（代币最小单位）'));
   const fee=chainKey==='evm:8453' ? s.fees.gross_charge : s.nativeFee;

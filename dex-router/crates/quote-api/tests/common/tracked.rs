@@ -113,6 +113,7 @@ pub async fn page(api: &Api, params: Value) -> Value {
     assert_eq!(page["chainKey"], *chain);
     assert!(page["stopped"].is_null());
     assert!(page["items"].is_array());
+    assert!(!page.to_string().contains("registrationReview"));
     page
 }
 

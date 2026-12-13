@@ -1524,6 +1524,9 @@ export function evmRegistrationRequest(chainKey,quoteId,fees){
   return {[chainKey==='evm:8453'?'checkBaseFees':'checkLfjLatest']:evmRegistrationFees(fees)};
 }
 
+const baseSplitTokens=['0x4200000000000000000000000000000000000006','0x833589fcd6edb6e08f4c7c32d4f71b54bda02913'];
+const basePools=['0xd0b53d9277642d899df5c87a3966a349a798f224','0xb2cc224c1c9fee385f8ad6a55b4d94e92359dc59'];
+
 // These three deployed families use fixed-width ABI words. Read the recipient
 // and inclusive deadline from the actual call that the wallet will sign.
 function registrationCall(build,base,simulation){
@@ -1543,7 +1546,7 @@ function registrationCall(build,base,simulation){
     evmAddress(recipient) && recipient!==tx.to && expiresAtMs>1000 && expiresAtMs<=8640000000000000 &&
     (mixed ? b.lfj_first===Boolean(words[0]) && build.recipient===recipient :
       exactOut===Boolean(words[0]) && b.exact_out===exactOut));
-  const tokens=base?['0x4200000000000000000000000000000000000006','0x833589fcd6edb6e08f4c7c32d4f71b54bda02913']:
+  const tokens=base?[...baseSplitTokens]:
     mixed?['0x152b9d0fdc40c096757f570a51e494bd4b943e50','0x9702230a8ea53601f5cd2dc00fdbc13d4df4a8c7']:
     ['0xb31f66aa3c1e785363f0875a1b74e27b85fd66c7','0xb97ef9ef8734c71904d8002f8b6bc66dd9c48a6e'];
   if(!words[mixed?0:1]) tokens.reverse();
@@ -1569,8 +1572,7 @@ function registrationCall(build,base,simulation){
 }
 
 function baseSplitPools(words){
-  const pools=['0xd0b53d9277642d899df5c87a3966a349a798f224','0xb2cc224c1c9fee385f8ad6a55b4d94e92359dc59'];
-  return words[2]?pools.reverse():pools;
+  return words[2]?[...basePools].reverse():basePools;
 }
 
 function registrationQuote(build,q,sim,{recipient,expiresAtMs,tokens,words,mixed}){
@@ -1819,7 +1821,8 @@ export function evmTrackedPageMatches(page,{chainKey,limit=4,refresh=false,after
   let cursor=after || '';
   for(const item of page.items){
     if(!trackedKeys(item) || item.transactionHash<=cursor || !observationMatches(item) ||
-        ['binding','signedTransaction','transaction','settlement','fees','review'].some(key=>key in item)) return false;
+        ['binding','signedTransaction','transaction','settlement','fees','review','registrationReview']
+          .some(key=>key in item || Object.hasOwn(item.refresh??{},key))) return false;
     const result=item.refresh;
     if(!refresh){
       if(result!==null) return false;
@@ -1918,6 +1921,40 @@ function evmEvidenceLines(result,included,base){
   return ['节点观测 · 未声明最终确认或报价验证',...(checks.length?['已复核 '+checks.join('、')]:[])];
 }
 
+// A recovered receipt has no browser-side transaction template. Validate
+// the journal's public projection before using it for any comparison.
+function checkRegistrationReview(review,base){
+  requireReceipt(review && typeof review==='object' && !Array.isArray(review));
+  const exactOut=review.kind==='EXACT_OUT',mixed=Object.hasOwn(review,'intermediateSurplus');
+  const amounts=['spent','received','maxInput','minOutput'];
+  const fields=['kind',...amounts,'nonce','gasLimit','maxFeePerGas','maxPriorityFeePerGas'];
+  if(base) fields.push('recipient','sellToken','buyToken','legs');
+  else if(mixed){
+    fields.push('intermediateSurplus');
+    if(exactOut) fields.push('midInput');
+  }
+  requireReceipt(Object.keys(review).length===fields.length && fields.every(k=>Object.hasOwn(review,k)) &&
+    (exactOut || review.kind==='EXACT_IN') && unsigned64(review.nonce) && BigInt(review.nonce)<maxU64 &&
+    amounts.every(k=>isAmount(review[k]) && review[k]!=='0' && (base || BigInt(review[k])<(1n<<128n))) &&
+    (base && exactOut ? BigInt(review.spent)<=BigInt(review.maxInput) : review.spent===review.maxInput) &&
+    BigInt(review.received)>=BigInt(review.minOutput));
+  evmRegistrationFees(review);
+  if(base){
+    const {sellToken,buyToken,recipient,legs}=review;
+    requireReceipt((!exactOut || review.received===review.minOutput) && evmAddress(recipient) &&
+      baseSplitTokens.includes(sellToken) && baseSplitTokens.includes(buyToken) &&
+      sellToken!==buyToken && Array.isArray(legs) && legs.length===2 &&
+      legs.every(leg=>basePools.includes(leg?.pool) && Object.keys(leg).length===2 &&
+        isAmount(leg.amount) && leg.amount!=='0' && BigInt(leg.amount)<(1n<<255n)) &&
+      legs[0].pool!==legs[1].pool &&
+      BigInt(legs[0].amount)+BigInt(legs[1].amount)===BigInt(exactOut?review.received:review.spent));
+  }else if(mixed){
+    requireReceipt(exactOut ? isAmount(review.midInput) && review.midInput!=='0' &&
+      isAmount(review.intermediateSurplus) && BigInt(review.midInput)+BigInt(review.intermediateSurplus)<(1n<<128n)
+      : review.intermediateSurplus==='0');
+  }
+}
+
 function reconciliationLines(result,review,base){
   const {status,pending,settlement:s}=result;
   if(status==='PENDING'){
@@ -1992,9 +2029,16 @@ export function evmReceiptText(result,chainKey,row){
     }else requireReceipt(p===null);
     lines.push('暂无收录回执，实际收付和费用未知');
   }
-  if(Object.hasOwn(row,'review')){
-    requireReceipt(row.chainKey===chainKey && row.review);
-    lines.push(...reconciliationLines(result,row.review,base));
+  const local=Object.hasOwn(row,'review'), recovered=Object.hasOwn(result,'registrationReview');
+  if(local || recovered){
+    if(local) requireReceipt(row.chainKey===chainKey && row.review);
+    if(recovered){
+      checkRegistrationReview(result.registrationReview,base);
+      if(local) requireReceipt(sameJson(result.registrationReview,row.review));
+    }
+    const review=local?row.review:result.registrationReview;
+    lines.push(local?'对账依据 · 本页核签预览':'对账依据 · Router 登记摘要',
+      ...reconciliationLines(result,review,base));
   }
   return [...lines,...evmEvidenceLines(result,included,base)].join('\n');
 }

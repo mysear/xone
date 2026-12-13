@@ -62,6 +62,34 @@ pub(crate) fn validate_binding(binding: &Value) -> Result<()> {
     bound_swap(binding).map(|_| ())
 }
 
+// Reconstruct the limits and ordered legs from the same ABI decoder used
+// for settlement. The other side of the trade is an estimate, not a limit.
+pub(crate) fn review_split(
+    binding: &Value,
+    spent: &Amount,
+    received: &Amount,
+    review: &mut Value,
+) -> Result<()> {
+    let swap = bound_swap(binding)?;
+    if spent > &swap.cap
+        || received < &swap.minimum
+        || (swap.exact_out && received != &swap.minimum)
+        || (!swap.exact_out && spent != &swap.cap)
+    {
+        return Err(bad());
+    }
+    review["recipient"] = swap.recipient.into();
+    review["sellToken"] = swap.sell.into();
+    review["buyToken"] = swap.buy.into();
+    review["legs"] = json!(swap
+        .pools
+        .into_iter()
+        .zip(swap.specified)
+        .map(|(pool, amount)| json!({"pool":pool,"amount":amount}))
+        .collect::<Vec<_>>());
+    Ok(())
+}
+
 fn bound_swap(binding: &Value) -> Result<Swap> {
     let tx = &binding["transaction"];
     let data = receipt_bytes::<{ 4 + 9 * 32 }>(&tx["data"])?;

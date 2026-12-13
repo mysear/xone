@@ -168,9 +168,11 @@ Avalanche C-Chain 的 WAVAX/USDC v2.1 池 `0xd446eb1660f766d533beceef890df7a69d2
 
 管理员可单独提交 `checkLfjSigned` 对象，传入上述费率对象 `fees`、构建结果中的 `bindingHash`、交易哈希 `transactionHash` 和外部签名交易 `signedTransaction`。服务在本地恢复签名账户，将 Avalanche 类型 2 交易的签名载荷与重新复查得到的未签名交易逐字节比较。成功时返回 `signedEnvelope` 核验结果。服务不会把原始签名交易发给 RPC 或在响应中回传。单节点复查无法保证节点同步或交易上链时状态不变，仍需独立验证和提交前复查。接口不代签、不广播。
 
-如需在服务重启后继续跟踪交易，可在 `checkLfjSigned` 或 `checkBaseSigned` 对象内加入 `"persistBinding":true`。先配置 `api.transaction_receipt_journal`，并确认所有读取该文件的实例均支持版本 11。核签成功且 `signedEnvelope.bindingPersisted` 为真时，服务已经保存链、创世块哈希、报价 ID、交易哈希和兑换绑定。此步骤不会广播交易，也不会生成节点观测记录。
+如需在服务重启后继续跟踪交易，可在 `checkLfjSigned` 或 `checkBaseSigned` 对象内加入 `"persistBinding":true`。先配置 `api.transaction_receipt_journal`。写入新记录前，请将读取该文件的实例升级到支持版本 12 的版本。旧版读取器无法识别新记录。核签成功且 `signedEnvelope.bindingPersisted` 为真时，服务已保存链、创世块哈希、报价 ID、交易哈希和兑换绑定。版本 12 还保存核签时的预计收付、nonce、Gas 参数和校验摘要。日志不保存 EVM 签名原文。此步骤不会广播交易，也不会生成节点观测记录。
 
 外部钱包提交后，首次查询对应链的回执接口即可发送 `{"transactionHash":"0x…","bindingHash":"…","persist":true,"checkPending":true}`，无需重传完整绑定。服务从日志恢复绑定，再查询节点。响应中的 `bindingSource` 为 `SIGNED_BUILD` 时，`quoteId` 指向本地核签时使用的报价。该标记只说明绑定来源，交易收录、结算和最终性仍须另行核对。
+
+版本 12 对应的单笔回执还会返回 `registrationReview`。其中 `spent`、`received` 为登记时的预计支出和到账，`maxInput`、`minOutput` 为执行限额。金额均以代币最小单位表示。实际成交请查看 `settlement`。原有版本 11 记录仍可查询，不返回此字段。分页列表仅返回跟踪所需的数据。
 
 若未保留这两个哈希，管理员可调用 `POST /v1/transactions/evm/tracked` 找回通过 `persistBinding` 登记的交易。发送 `{"chainKey":"evm:8453","limit":4}` 查询 Base，或使用 `evm:43114` 查询 Avalanche。默认每页 4 笔，最多 16 笔。结果按交易哈希升序排列，将 `nextAfter` 作为下一次请求的 `after`，直至 `nextAfter` 为空。遍历期间新增的交易可能排在游标之前，下次全量核对时请从首页开始。
 

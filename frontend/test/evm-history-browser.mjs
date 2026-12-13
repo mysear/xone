@@ -52,6 +52,27 @@ function receipt(chainKey,i){
   return result;
 }
 
+function withReview(chainKey,i){
+  const result=receipt(chainKey,i);
+  const summary={kind:'EXACT_IN',spent,received:String(BigInt(received)+1n),minOutput:received,maxInput:spent,
+    nonce:'9',gasLimit:'200000',maxFeePerGas:'25000000000',maxPriorityFeePerGas:'2'};
+  if(chainKey===base){
+    const s=result.settlement;
+    const sellToken='0x4200000000000000000000000000000000000006';
+    const buyToken='0x833589fcd6edb6e08f4c7c32d4f71b54bda02913';
+    const legs=[
+      {pool:'0xd0b53d9277642d899df5c87a3966a349a798f224',amount:'1'},
+      {pool:'0xb2cc224c1c9fee385f8ad6a55b4d94e92359dc59',amount:String(BigInt(spent)-1n)}
+    ];
+    Object.assign(summary,{sellToken,buyToken,recipient:s.recipient,legs,maxFeePerGas:'20'});
+    Object.assign(s,{sellToken,buyToken,unspentLimit:'0',legs:legs.map(({pool,amount},index)=>
+      ({pool,spent:amount,received:index?String(BigInt(received)-1n):'1'}))});
+    Object.assign(s.fees,{operator_gas_limit_reserve:'300',upfront_charge:'4020301',maximum_funding:'4020301',
+      operator_gas_refund:'0',total_gas_refund:'1000000'});
+  }else Object.assign(summary,{kind:'EXACT_OUT',received,midInput:'980',intermediateSurplus:'23'});
+  return {...result,registrationReview:summary};
+}
+
 const browser=await chromium.launch({headless:true,channel:process.env.XONE_CHROME_CHANNEL||'chrome'});
 const calls=[],unexpected=[],errors=[];
 try {
@@ -105,14 +126,27 @@ try {
   async function verify(chainKey,i){
     const {transactionHash,bindingHash}=keys(i);
     const endpoint='/v1/transactions/'+(chainKey===base?'base-split':'lfj')+'/receipt';
-    await action(rows.first(),endpoint,{transactionHash,bindingHash,persist:true,checkPending:true},receipt(chainKey,i));
+    const check=json=>action(rows.first(),endpoint,{transactionHash,bindingHash,persist:true,checkPending:true},json);
+    // Older registrations still expose the settlement but have no original estimate.
+    await check(receipt(chainKey,i));
     const text=await detail.innerText();
+    assert(!text.includes('Router 登记摘要') && !text.includes('到账差额'));
     assert(text.includes(spent)&&text.includes(received),text);
     assert(text.includes(chainKey===base?'3020301':'4500000000000000'),text);
     if(chainKey===avax)assert(text.includes('中间币退款 23'),text);
     assert((await items.locator('li').first().innerText()).includes('成功'));
     assert(await page.isDisabled('#walletSubmit'));
     assert(await page.isDisabled('#receiptRefresh'));
+    const reviewed=withReview(chainKey,i);
+    await check(reviewed);
+    const recovered=await detail.innerText();
+    assert(recovered.includes('Router 登记摘要') &&
+      recovered.includes('支出差额 0 · 到账差额 '+(chainKey===base?'-1':'0')));
+    reviewed.registrationReview.gasLimit='21000';
+    await check(reviewed);
+    assert((await detail.innerText()).includes('核对失败') && !(await detail.innerText()).includes('到账差额'));
+    await check(withReview(chainKey,i));
+    assert.equal(await detail.innerText(),recovered);
   }
 
   const first={chainKey:base,limit:4,refresh:false};
@@ -182,7 +216,8 @@ try {
   assert(!await page.evaluate(token=>document.body.innerText.includes(token)||location.href.includes(token)||
     Object.keys(sessionStorage).some(key=>key.startsWith('xone-last-transaction:')),token));
   const report={passed:true,controlledRouter:true,historyRequests:calls.filter(c=>c.name===tracked).length,
-    receiptRequests:calls.filter(c=>c.name!==tracked).length,broadcasts:0};
+    receiptRequests:calls.filter(c=>c.name!==tracked).length,legacyReceipts:2,restoredReviews:2,
+    invalidReviewsRejected:2,broadcasts:0};
   await writeFile(path.join(output,'result.json'),JSON.stringify(report,null,2));
   console.log(JSON.stringify(report));
 } finally {
