@@ -80,21 +80,25 @@ fn prove_storage(
     }
     for (entry, proof) in entries.iter().zip(storage) {
         let slot = receipt_bytes::<32>(&json!(entry.slot))?;
-        let value = quantity(&proof["value"])?.to_be_bytes()?;
-        if receipt_bytes::<32>(&proof["key"])? != slot {
-            return Err(mismatch());
-        }
-        let encoded = (value != [0; 32]).then(|| alloy_rlp::encode(U256::from_be_bytes(value)));
-        verify_proof(
-            storage_root,
-            Nibbles::unpack(keccak256(&slot)),
-            encoded,
-            &nodes(&proof["proof"])?,
-        )
-        .map_err(|_| mismatch())?;
-        read(entry, value)?;
+        read(entry, verify_word(storage_root, slot, proof)?)?;
     }
     Ok(())
+}
+
+pub(super) fn verify_word(storage_root: B256, slot: [u8; 32], proof: &Value) -> Result<[u8; 32]> {
+    let value = quantity(&proof["value"])?.to_be_bytes()?;
+    if receipt_bytes::<32>(&proof["key"])? != slot {
+        return Err(mismatch());
+    }
+    let encoded = (value != [0; 32]).then(|| alloy_rlp::encode(U256::from_be_bytes(value)));
+    verify_proof(
+        storage_root,
+        Nibbles::unpack(keccak256(&slot)),
+        encoded,
+        &nodes(&proof["proof"])?,
+    )
+    .map_err(|_| mismatch())?;
+    Ok(value)
 }
 
 async fn account_proof(

@@ -110,6 +110,9 @@ fn check_state_proof(binding: &Value, obs: &Value, proof: &Value) -> Result<()> 
 
 impl BaseRecord {
     fn schema(check_pending: bool, check_pool_balances: bool, observation: &Value) -> u32 {
+        if observation.get("tokenProof").is_some() {
+            return 16;
+        }
         if observation.get("stateProof").is_some() {
             return 15;
         }
@@ -163,6 +166,14 @@ impl BaseRecord {
         }
         if let Some(proof) = obs.get("stateProof") {
             check_state_proof(&binding, obs, proof)?;
+        }
+        if let Some(proof) = obs.get("tokenProof") {
+            if !self.check_balances || !self.check_pool_balances || obs.get("stateProof").is_none()
+            {
+                return Err(err(CORRUPT));
+            }
+            crate::evm_receipt::validate_token_proof(&self.binding, obs, proof)
+                .map_err(|_| err(CORRUPT))?;
         }
         if self.schema_version != Self::schema(self.check_pending, self.check_pool_balances, obs)
             || (self.check_pool_balances && !self.check_balances)
@@ -241,6 +252,7 @@ impl BaseRecord {
             || (old.check_pool_balances && !self.check_pool_balances)
             || (old.check_pending && !self.check_pending)
             || (before.get("stateProof").is_some() && after.get("stateProof").is_none())
+            || (before.get("tokenProof").is_some() && after.get("tokenProof").is_none())
             || (before.get("witness").is_some() && after.get("witness").is_none())
             || (before["witness"]["finalizedTagCoversReceipt"] == true
                 && (changed || after["witness"]["finalizedTagCoversReceipt"] != true))
@@ -259,11 +271,13 @@ impl BaseRecord {
         }
         if !changed && before != after {
             let mut comparable = after.clone();
-            if before.get("stateProof").is_none() {
-                comparable
-                    .as_object_mut()
-                    .ok_or_else(|| err(CORRUPT))?
-                    .remove("stateProof");
+            for field in ["stateProof", "tokenProof"] {
+                if before.get(field).is_none() {
+                    comparable
+                        .as_object_mut()
+                        .ok_or_else(|| err(CORRUPT))?
+                        .remove(field);
+                }
             }
             if before["blockHash"].is_null() {
                 comparable["status"] = before["status"].clone();

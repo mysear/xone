@@ -16,6 +16,8 @@ use xone_simulation::{
 };
 
 mod pool_audit;
+mod token_proof;
+pub(crate) use token_proof::validate_token_proof;
 
 const WETH: &str = "0x4200000000000000000000000000000000000006";
 const USDC: &str = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913";
@@ -57,10 +59,14 @@ struct Swap {
 }
 
 pub(crate) fn validate_binding(binding: &Value) -> Result<()> {
+    bound_swap(binding).map(|_| ())
+}
+
+fn bound_swap(binding: &Value) -> Result<Swap> {
     let tx = &binding["transaction"];
     let data = receipt_bytes::<{ 4 + 9 * 32 }>(&tx["data"])?;
     let target = receipt_bytes::<20>(&tx["to"])?;
-    decode(&data, &format!("0x{}", hex::encode(target)), binding).map(|_| ())
+    decode(&data, &format!("0x{}", hex::encode(target)), binding)
 }
 
 // Decode the signed payload independently. A self-consistent binding hash

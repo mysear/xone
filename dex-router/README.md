@@ -178,13 +178,13 @@ Avalanche C-Chain 的 WAVAX/USDC v2.1 池 `0xd446eb1660f766d533beceef890df7a69d2
 
 加入 `"refresh":true` 可逐笔复查并保存观测。服务会核对待打包状态，并保留该笔交易此前启用的检查。查看每项的 `refresh.status` 或 `refresh.error` 判断本次结果。失败项可通过对应链的回执接口单独重试。每笔复查消耗一次仿真请求额度。遇到配额或总时限不足时，`stopped` 给出原因，使用 `nextAfter` 继续处理剩余交易。查询和复查均不提交交易。
 
-复查时可用 `checks` 为当前页的每笔交易增加核账要求。翻页时请重复传入相同的 `checks`。成功写入日志后，省略检查项或传入 `false` 都不会关闭该笔交易已保存的检查。失败项不会保存本次新增的要求，重试时请再次指定。两条链均支持 `checkBalances`、`checkWitness`、`checkStateProof` 和 `checkFinality`。以下两个请求分别展示各链的额外选项。
+复查时可用 `checks` 为当前页的每笔交易增加核账要求。翻页时请重复传入相同的 `checks`。成功写入日志后，省略检查项或传入 `false` 都不会关闭该笔交易已保存的检查。失败项不会保存本次新增的要求，重试时请再次指定。两条链均支持 `checkBalances`、`checkWitness`、`checkStateProof`、`checkTokenProof` 和 `checkFinality`。以下两个请求分别展示各链的核账选项。
 
 ```json
 {"chainKey":"evm:8453","refresh":true,"checks":{"checkPoolBalances":true,"checkWitness":true}}
 ```
 
-Base 的 `checkPoolBalances` 自动开启余额核对。成交或回滚时检查两池、执行器和授权额度。指定 `checkStateProof` 时，交易必须是块内末笔。若要核对从回执到两端终局标签的连续区块头，可同时指定 `checkFinality`。仅在两端标签均已覆盖交易且处于下述验证范围内时使用。
+Base 的 `checkPoolBalances` 自动开启余额核对。成交或回滚时检查两池、执行器和授权额度。`checkTokenProof` 会同时开启逐池核账和账户证明。指定 `checkStateProof` 或 `checkTokenProof` 时，交易必须是块内末笔。若要核对从回执到两端终局标签的连续区块头，可同时指定 `checkFinality`。仅在两端标签均已覆盖交易且处于下述验证范围内时使用。
 
 ```json
 {"chainKey":"evm:43114","refresh":true,"checks":{"checkFinality":true,"checkTokenProof":true}}
@@ -277,7 +277,7 @@ Base 的 `aerodrome-slipstream-context` 池可与表中的 Base 池组合。动�
 
 如需逐池核账，指定 `"checkPoolBalances":true`。服务自动开启 `checkBalances`，在相同的交易前后状态读取两个池和执行器的两种代币余额，以及付款人授予执行器的卖出代币额度。结果见 `settlement.balances.poolAudit`。其中 `pools` 按池地址索引，卖出代币增加量和买入代币减少量必须分别等于该腿实际支出与到账量。`executor` 的两种余额均须保持不变。回滚时两池余额和授权也必须不变。
 
-`allowance.before` 和 `allowance.after` 记录授权额度。`behavior` 为 `DECREMENTED` 表示按实际支出扣减，为 `UNLIMITED_UNCHANGED` 表示成交前后均为 uint256 最大值，为 `REVERTED_UNCHANGED` 表示回滚后额度未变。这些读数来自节点，未提供账户存储证明。
+`allowance.before` 和 `allowance.after` 记录授权额度。`behavior` 为 `DECREMENTED` 表示按实际支出扣减，为 `UNLIMITED_UNCHANGED` 表示成交前后均为 uint256 最大值，为 `REVERTED_UNCHANGED` 表示回滚后额度未变。默认使用节点读数，可通过下述代币证明核对执行后的剩余额度。
 
 配置 `api.transaction_receipt_journal` 后，首次查询可同时传入 `"persist":true` 保存原始绑定与核账结果。服务重启后，向相同接口发送 `{"transactionHash":"0x…","bindingHash":"…","persist":true}` 即可恢复绑定并重新查询节点。请保存首次响应中的两个哈希。恢复和批量复查会沿用已开启的余额核对、逐池核账和待打包查询。Base 日志默认使用版本 2，开启待打包查询后使用版本 10。开启逐池核账后分别使用版本 12 和 13。旧记录可在复查时升级。日志保留首次待打包观测中四个签名字段的摘要，防止同一交易哈希在重启后出现矛盾的观测。原始签名交易不会写入 Base 记录。日志与 Solana 共用 16 MiB 容量和文件锁，启用 Base 记录前请确认所有读取此文件的服务版本支持该格式。
 
@@ -285,7 +285,11 @@ Base 的 `aerodrome-slipstream-context` 池可与表中的 Base 池组合。动�
 
 对块内最后一笔交易，可指定 `"checkStateProof":true` 自动开启余额核对，并按规范区块哈希读取 `eth_getProof`。服务用回执所在区块头的 `stateRoot` 验证每个原生币账户的执行后余额、付款人的 nonce 和执行器的代码哈希。若启用双节点复核，两端都要提供有效证明。无回执、交易后面还有其他交易或证明不符时，检查失败。
 
-`stateProof.nativeAccounts` 按地址返回十进制余额字符串，`stateProof.executorCodeHash` 为执行器字节码的 Keccak-256。核验范围限于上述块尾账户数据。交易前余额、代币余额和授权额度仍依赖节点读数。此选项可与 `checkPoolBalances`、`checkFinality` 组合，持久化后恢复与批量复查会继续要求账户证明。
+`stateProof.nativeAccounts` 按地址返回十进制余额字符串，`stateProof.executorCodeHash` 为执行器字节码的 Keccak-256。核验范围限于上述块尾账户数据。此选项可与 `checkPoolBalances`、`checkFinality` 组合，持久化后恢复与批量复查会继续要求账户证明。
+
+指定 `"checkTokenProof":true` 时，服务同时开启 `checkStateProof` 和 `checkPoolBalances`，在同一块尾状态根下验证 WETH 和 USDC 的账户与存储。核对范围包括付款人的卖币余额、收款人的买币余额、两个池和执行器各自的两种代币余额，以及付款人授予执行器的卖币额度。结果见 `tokenProof.tokens` 和 `tokenProof.allowance`。交易前的余额与授权仍取自节点观测。
+
+代币证明只支持已固定代码哈希的 Base WETH 和 USDC 版本。服务还核对 USDC 代理实现槽、实现地址 `0x2ce6311ddae708829bc0784c967b7d77d19fd779` 和实现代码哈希。未知版本或证明不符时检查失败。启用账户证明的日志使用版本 15，启用代币证明后使用版本 16。恢复和批量复查沿用已保存的证明要求。
 
 如需第二个节点复核，保留 Base 的单个主 RPC，在 `api.base_receipt_witness_rpc` 配置另一端点，并在回执请求中加入 `"checkWitness":true`。两端均须支持完整回执查询、按交易索引追踪和 `finalized` 标签。远端使用 HTTPS，配置检查会拒绝相同主机和已知共用运营商的地址。本地测试可使用两个端口不同的回环 HTTP 服务。不同地址本身无法证明运营商或故障域独立。
 
@@ -295,7 +299,7 @@ Base 的 `aerodrome-slipstream-context` 池可与表中的 Base 池组合。动�
 
 指定 `"checkFinality":true` 会自动开启双节点和余额核对。服务逐块验证回执到两端 `finalized` 标签的 Jovian 区块头与父哈希，核对重叠区间并复查规范链。两端都须覆盖该交易。结果中 `finality.blockNumber` 和 `finality.blockHash` 标识较低的公共头，`finality.finalizedTagCoversReceipt` 为真。该检查基于两端报告的区块头，未独立验证以太坊 L1 最终性，顶层 `finalized` 和 `verified` 仍为假。
 
-每端标签最多领先回执 64 个区块，额外证据预算为每端 16 MiB。超限返回 `EVM_NODE_RECEIPT_BODY_LIMIT`。无回执、标签落后或父链冲突时核验失败。持久化后，版本 14 的 Base 记录保留公共头，复查时继续执行严格检查并核对旧锚点。公共头推进会更新日志。若后续标签超出窗口，复查也会失败并保留上次成功记录。
+每端标签最多领先回执 64 个区块，额外证据预算为每端 16 MiB。超限返回 `EVM_NODE_RECEIPT_BODY_LIMIT`。无回执、标签落后或父链冲突时核验失败。持久化后，版本 14 及以上的 Base 记录保留公共头，复查时继续执行严格检查并核对旧锚点。公共头推进会更新日志。若后续标签超出窗口，复查也会失败并保留上次成功记录。
 
 BSC 上的 LM 池也可与普通 Pancake V3 组成同工厂多跳或拆单。组合报价校验池的部署、快照时间和 MasterChef 公共参数，按池维护奖励与迁移状态。仅使用 V3 的 LM 组合在 `quality.pathPolicy` 中标为 `SIMPLE_PATH_SINGLE_FACTORY_EXTERNAL_CALLBACK_FUNDING` 或 `ORDERED_SINGLE_FACTORY_EXTERNAL_CALLBACK_FUNDING`。独立 LM 单池报价沿用原有策略。
 

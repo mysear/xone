@@ -33,6 +33,7 @@ struct NodeChecks {
     balances: bool,
     pools: bool,
     state_proof: bool,
+    token_proof: bool,
     pending: bool,
 }
 
@@ -68,6 +69,8 @@ struct ReceiptRequest {
     check_pool_balances: bool,
     #[serde(default)]
     check_state_proof: bool,
+    #[serde(default)]
+    check_token_proof: bool,
     #[serde(default)]
     check_witness: bool,
     #[serde(default)]
@@ -186,6 +189,7 @@ pub(super) async fn refresh(
         check_balances: checks.check_balances,
         check_pool_balances: checks.check_pool_balances,
         check_state_proof: checks.check_state_proof,
+        check_token_proof: checks.check_token_proof,
         check_witness: checks.check_witness,
         check_finality: checks.check_finality,
         ..Default::default()
@@ -201,16 +205,19 @@ async fn observe(api: &Api, request: ReceiptRequest, deadline: Instant) -> Resul
         check_balances,
         check_pool_balances,
         check_state_proof,
+        check_token_proof,
         mut check_witness,
         check_finality,
         check_pending,
         persist,
     } = request;
     check_witness |= check_finality;
+    let check_state_proof = check_state_proof || check_token_proof;
     let mut checks = NodeChecks {
         balances: check_balances || check_pool_balances || check_witness || check_state_proof,
-        pools: check_pool_balances,
+        pools: check_pool_balances || check_token_proof,
         state_proof: check_state_proof,
+        token_proof: check_token_proof,
         pending: check_pending,
     };
     let registered = super::signed_binding(
@@ -265,6 +272,7 @@ async fn observe(api: &Api, request: ReceiptRequest, deadline: Instant) -> Resul
         checks.balances |= record.check_balances;
         checks.pools |= record.check_pool_balances;
         checks.state_proof |= record.observation.get("stateProof").is_some();
+        checks.token_proof |= record.observation.get("tokenProof").is_some();
         checks.pending |= record.check_pending;
         record.revision
     } else if let Some(build) = registered {
@@ -317,6 +325,9 @@ async fn observe(api: &Api, request: ReceiptRequest, deadline: Instant) -> Resul
     }
     if saved.observation.get("stateProof").is_some() {
         result["journal"]["checkStateProof"] = json!(true);
+    }
+    if saved.observation.get("tokenProof").is_some() {
+        result["journal"]["checkTokenProof"] = json!(true);
     }
     Ok(result)
 }
@@ -589,6 +600,9 @@ async fn query_node(
             &settlement.value["balances"],
         )
         .await?;
+    }
+    if checks.token_proof {
+        result["tokenProof"] = settlement.token_proof(api, &block).await?;
     }
     let latest = rpc(api, BASE, "eth_getBlockByNumber", at).await?;
     if latest["hash"] != block["hash"]

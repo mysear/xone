@@ -2194,6 +2194,12 @@ Base 双池与 Avalanche 单池、双跳核签请求支持 `persistBinding`。�
 
 [Base 双向四组](integration/artifacts/local/execution-round34.Hdjjuv/signed242.log)覆盖成交、回滚、付款人兼受益人、非末笔、无回执、损坏证明和证明有效但与账本不符的余额、nonce、代码。批量复查重启后见证节点证明错误时未改写日志。独立复算 8 组受控费用和原生币账户收支一致。[Avalanche 单池](integration/artifacts/local/execution-round34.Hdjjuv/single242.log)和[双跳](integration/artifacts/local/execution-round34.Hdjjuv/fresh242.log)通过。[统一回归](integration/artifacts/local/execution-round34.Hdjjuv/regress242.log)通过 344 项，失败 0 项，默认忽略 36 项。证明使用本地受控账户树，未向外部节点广播。Base 交易前余额、代币余额与授权仍为节点读数，主网现场验收待补。
 
+### 真实兑换第三十五轮（2026-12-13）
+
+[Base 代币存储证明](dex-router/crates/quote-api/src/evm_receipt/base_settlement/token_proof.rs)通过单笔或批量 `checkTokenProof` 开启，并自动要求账户证明与逐池核账。从同一块尾状态根核对付款人卖币、收款人买币、两池和执行器的代币余额以及剩余授权。固定 WETH 和 USDC 代码哈希，验证 USDC 代理指向、实现账户与代码哈希。版本 16 日志支持同块升级、恢复及防降级。
+
+[原合约读取](integration/artifacts/local/execution-round35.LQvXUF/layout243.log)在本地执行归档的 WETH、USDC 代理及实现字节码，12 项余额和授权读取通过。独立验收复核归档高度 63180533 的 3 份账户及 5 份存储证明。[Base 双向四组](integration/artifacts/local/execution-round35.LQvXUF/signed243.log)验证成交、回滚、代理及存储异常、重启与双节点复查。签名回放使用本地代币账本和受控状态树。[Avalanche 单池](integration/artifacts/local/execution-round35.LQvXUF/single243.log)和[双跳](integration/artifacts/local/execution-round35.LQvXUF/fresh243.log)通过。[统一回归](integration/artifacts/local/execution-round35.LQvXUF/regress243.log)通过 345 项，失败 0 项，默认忽略 36 项。仅支持块内末笔，交易前读数仍依赖节点，未向外部节点广播，现场验收待补。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

@@ -998,11 +998,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn base_state_proof_upgrade_binds_accounts_and_survives_restart() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("base-state");
-        let mut journal = Journal::open(&path, 1).unwrap();
+    fn base_state_observation() -> (Value, Value, Value) {
         let (binding, mut mined) = base_split_observation();
         let payer = binding["transaction"]["from"].as_str().unwrap();
         let hash = |byte: &str| format!("0x{}", byte.repeat(32));
@@ -1022,11 +1018,22 @@ mod tests {
         mined["settlement"] = json!({"status":"SUCCESS","balances":{
             "payerNativeAfter":"44","beneficiary":payer,"nonceBefore":9,"nonceAfter":10,
             "nativeAccounts":accounts}});
-        journal.base_record(&binding, &mined, true, 0).unwrap();
         let mut proved = mined.clone();
         proved["stateProof"] = json!({"blockHash":mined["blockHash"],"stateRoot":hash("dd"),
             "executor":binding["executor"]["target"],"executorCodeHash":hash("ee"),
             "payer":payer,"nonceAfter":10,"nativeAccounts":native});
+        (binding, mined, proved)
+    }
+
+    #[test]
+    fn base_state_proof_upgrade_binds_accounts_and_survives_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("base-state");
+        let mut journal = Journal::open(&path, 1).unwrap();
+        let (binding, mined, mut proved) = base_state_observation();
+        let payer = binding["transaction"]["from"].as_str().unwrap();
+        let hash = |byte: &str| format!("0x{}", byte.repeat(32));
+        journal.base_record(&binding, &mined, true, 0).unwrap();
         for (field, value) in [
             ("blockHash", json!(hash("aa"))),
             ("stateRoot", json!("0x01")),
@@ -1079,6 +1086,91 @@ mod tests {
                 .unwrap()
                 .revision,
             3
+        );
+    }
+
+    #[test]
+    fn base_token_proof_upgrade_preserves_the_proved_ledger() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("base-token");
+        let mut journal = Journal::open(&path, 1).unwrap();
+        let (binding, _, mut previous) = base_state_observation();
+        let sell = binding["allowance"]["token"].as_str().unwrap();
+        let buy = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913";
+        let owner = binding["allowance"]["owner"].as_str().unwrap();
+        let spender = binding["allowance"]["spender"].as_str().unwrap();
+        let recipient = format!("0x{:040x}", 102);
+        let settlement = &mut previous["settlement"];
+        settlement["sellToken"] = sell.into();
+        settlement["buyToken"] = buy.into();
+        settlement["recipient"] = recipient.clone().into();
+        let balances = &mut settlement["balances"];
+        balances["callerSellAfter"] = "0".into();
+        balances["recipientBuyAfter"] = "130".into();
+        journal.base_record(&binding, &previous, true, 0).unwrap();
+        let mut proved = previous.clone();
+        let mut pools = json!({});
+        let mut sold = json!({(owner):"0",(spender):"1"});
+        let mut bought = json!({(recipient):"130",(spender):"2"});
+        for pool in binding["pool_state_hashes"].as_object().unwrap().keys() {
+            pools[pool] = json!({"sell":{"after":"300"},"buy":{"after":"400"}});
+            sold[pool] = "300".into();
+            bought[pool] = "400".into();
+        }
+        proved["settlement"]["balances"]["poolAudit"] = json!({
+            "pools":pools,"executor":{"sell":{"after":"1"},"buy":{"after":"2"}},
+            "allowance":{"after":"0"}});
+        proved["tokenProof"] = json!({"blockHash":previous["blockHash"],
+        "stateRoot":previous["stateProof"]["stateRoot"],
+        "allowance":{"token":sell,"owner":owner,"spender":spender,"after":"0"},
+        "tokens":{
+            (sell):{"balances":sold,"codeHash":"0x8a3a1f6a9f9dce633117adee5b458245835a8645a8c8726a26382a4622508b1c"},
+            (buy):{"balances":bought,"codeHash":"0xa6705a10bb756b5dea144591118be77d7af0c3eee3bf2dfe2583dcb0364fefab",
+                "implementation":{"address":"0x2ce6311ddae708829bc0784c967b7d77d19fd779",
+                    "codeHash":"0x11b75a237997ab8328f65b2d5a55c10f0346d0a175741ed42ddf4f2c66b9e873"}}
+        }});
+        for pointer in [
+            "/stateProof".to_owned(),
+            "/tokenProof/stateRoot".to_owned(),
+            "/tokenProof/allowance/after".to_owned(),
+            format!("/tokenProof/tokens/{buy}/implementation/address"),
+            format!("/tokenProof/tokens/{sell}/balances/{owner}"),
+        ] {
+            let mut invalid = proved.clone();
+            *invalid.pointer_mut(&pointer).unwrap() = json!("7");
+            assert_eq!(
+                journal
+                    .base_record_with_pool_checks(&binding, &invalid, true, true, 1)
+                    .unwrap_err()
+                    .0,
+                "RECEIPT_JOURNAL_CORRUPT"
+            );
+        }
+        journal
+            .base_record_with_pool_checks(&binding, &proved, true, true, 1)
+            .unwrap();
+        drop(journal);
+        let mut journal = Journal::open(&path, 1).unwrap();
+        let mut downgraded = proved.clone();
+        downgraded.as_object_mut().unwrap().remove("tokenProof");
+        let mut replaced = proved.clone();
+        replaced["tokenProof"]["allowance"]["after"] = "8".into();
+        replaced["settlement"]["balances"]["poolAudit"]["allowance"]["after"] = "8".into();
+        for bad in [downgraded, replaced] {
+            assert_eq!(
+                journal
+                    .base_record_with_pool_checks(&binding, &bad, true, true, 2)
+                    .unwrap_err()
+                    .0,
+                "RECEIPT_JOURNAL_CONFLICT"
+            );
+        }
+        assert_eq!(
+            journal
+                .base_record_with_pool_checks(&binding, &proved, true, true, 2)
+                .unwrap()
+                .revision,
+            2
         );
     }
 

@@ -15,6 +15,7 @@ pub(super) enum Mode {
     PayerBalance,
     PayerNonce,
     ExecutorCode,
+    Tokens(super::token_proof::Mode),
 }
 
 pub(super) fn attach(
@@ -23,7 +24,7 @@ pub(super) fn attach(
     receipts: &mut Value,
     amounts: &Value,
     mode: Mode,
-) -> (Value, Value) {
+) -> (Value, Value, Value) {
     let payer = mock.q["executionBinding"]["caller"].as_str().unwrap();
     let executor = mock.build["transaction"]["to"].as_str().unwrap();
     let storage = keccak256([0x80]);
@@ -74,6 +75,10 @@ pub(super) fn attach(
         accounts[owner] = json!({"address":owner,"nonce":format!("0x{nonce:x}"),"balance":format!("0x{balance:x}"),
             "storageHash":format!("{storage:#x}"),"codeHash":format!("{digest:#x}"),"storageProof":[]});
     }
+    let mut tokens = Value::Null;
+    if let Mode::Tokens(scenario) = mode {
+        tokens = super::token_proof::attach(mock, amounts, scenario, &mut accounts, &mut leaves);
+    }
     leaves.sort_by_key(|(path, _, _)| *path);
     let paths: Vec<_> = leaves.iter().map(|(path, _, _)| *path).collect();
     let mut trie = HashBuilder::default().with_proof_retainer(ProofRetainer::new(paths));
@@ -94,6 +99,10 @@ pub(super) fn attach(
         accounts[payer]["accountProof"][0] = json!("0xc0");
     }
     commit_header(block);
+    if !tokens.is_null() {
+        tokens["blockHash"] = block["hash"].clone();
+        tokens["stateRoot"] = block["stateRoot"].clone();
+    }
     for receipt in receipts.as_array_mut().unwrap() {
         receipt["blockHash"] = block["hash"].clone();
         for log in receipt["logs"].as_array_mut().unwrap() {
@@ -105,6 +114,7 @@ pub(super) fn attach(
         json!({"blockHash":block["hash"],"stateRoot":block["stateRoot"],
         "payer":payer,"executor":executor,"executorCodeHash":format!("{code:#x}"),
         "nonceAfter":amounts["nonceAfter"],"nativeAccounts":native}),
+        tokens,
     )
 }
 

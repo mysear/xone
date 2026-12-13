@@ -168,7 +168,7 @@ async fn tracked_pool_checks(api: &Api, mock: &Mock<'_>, journal: &Path) {
         json!({"refresh":true,"checks":{"unexpected":true}}),
         json!({"refresh":true,"checks":null}),
         json!({"refresh":true,"checks":{"checkPoolBalances":null}}),
-        json!({"refresh":true,"checks":{"checkTokenProof":false}}),
+        json!({"refresh":true,"checks":{"checkStorageProof":false}}),
     ] {
         invalid["chainKey"] = json!("evm:8453");
         let result = tracked::request(&fresh, &fresh.config.token, invalid, 400).await;
