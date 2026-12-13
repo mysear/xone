@@ -178,6 +178,20 @@ Avalanche C-Chain 的 WAVAX/USDC v2.1 池 `0xd446eb1660f766d533beceef890df7a69d2
 
 加入 `"refresh":true` 可逐笔复查并保存观测。服务会核对待打包状态，并保留该笔交易此前启用的检查。查看每项的 `refresh.status` 或 `refresh.error` 判断本次结果。失败项可通过对应链的回执接口单独重试。每笔复查消耗一次仿真请求额度。遇到配额或总时限不足时，`stopped` 给出原因，使用 `nextAfter` 继续处理剩余交易。查询和复查均不提交交易。
 
+复查时可用 `checks` 为当前页的每笔交易增加核账要求。翻页时请重复传入相同的 `checks`。成功写入日志后，省略检查项或传入 `false` 都不会关闭该笔交易已保存的检查。失败项不会保存本次新增的要求，重试时请再次指定。两条链均支持 `checkBalances` 和 `checkWitness`。以下两个请求分别展示各链的额外选项。
+
+```json
+{"chainKey":"evm:8453","refresh":true,"checks":{"checkPoolBalances":true,"checkWitness":true}}
+```
+
+Base 的 `checkPoolBalances` 自动开启余额核对。成交或回滚时检查两池、执行器和授权额度。
+
+```json
+{"chainKey":"evm:43114","refresh":true,"checks":{"checkFinality":true,"checkTokenProof":true}}
+```
+
+Avalanche 的 `checkFinality` 自动开启双节点复核，`checkTokenProof` 自动开启 `checkStateProof`，后者开启余额核对。证明和终局检查沿用单笔回执的适用范围，尚无回执时会失败。仅查询日志时请省略 `checks`。传入 `null`、未知字段或其他链的专属字段会返回 `INVALID_RECEIPT_REQUEST`。
+
 Avalanche 的 BTC.b 与 USDT 可经 USDC 构建双向两跳 ExactIn 和 ExactOut 交易。仅支持 LFJ 池 `0x2d8c887a9b691f2b185d76cb3f7408163bc6717d` 和 Uniswap V3 池 `0x804226ca4edb38e7ef56d16d16e92dc3223347a0`。在 `api.lfj_v3_execution` 的 `evm:43114` 条目配置 [LfjV3Swap](evm/LfjV3Swap.sol) 的 `target` 与 `code_sha256`，并将地址加入模拟目标白名单。该地址需与单池执行器分开。默认关闭。
 
 向 `POST /v1/quotes/{id}/build` 提交 `{}` 获取 `xone-lfj-v3/1` 未签名模板。[构建器](crates/execution-plan/src/lfj_v3.rs) 重新计算两跳收付，仅要求授权实际输入。ExactOut 的 `binding.mid_delivered` 为第一跳交付量，`binding.mid_input` 为第二跳用量，差额转回 `intermediateSurplusRecipient` 指定的付款人。末跳超额随全部输出转给收款人。

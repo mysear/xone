@@ -2176,6 +2176,12 @@ Base 双池与 Avalanche 单池、双跳核签请求支持 `persistBinding`。�
 
 [签名回放](integration/artifacts/local/execution-round31.AFYbZl/finalsigned239.log)通过双向 ExactIn、ExactOut 共 4 笔成交和 4 笔授权不足回滚。节点夹具使用 Ganache 实测代币余额、授权、日志和 Gas，原生币账户按受控 Jovian 参数单独建模。[合成回执](integration/artifacts/local/execution-round31.AFYbZl/finalbase239.log)覆盖池间错账、执行器余额异常、授权扣减错误、恢复和双源分歧。首次并发运行错误 nonce 用例返回节点不可用，原版单独复跑通过，具体原因未确认。模拟节点改为主动关闭连接并补充失败诊断，两组专项复验通过。[Avalanche 单池](integration/artifacts/local/execution-round31.AFYbZl/single239.log)和[双跳](integration/artifacts/local/execution-round31.AFYbZl/fresh239.log)通过。[统一回归](integration/artifacts/local/execution-round31.AFYbZl/regress239.log)通过 340 项，失败 0 项，默认忽略 36 项，相关专项另跑。未向外部节点广播，现场验收待补。
 
+### 真实兑换第三十二轮（2026-12-13）
+
+[已登记交易批量复查](dex-router/crates/quote-api/src/evm_receipt/tracked.rs)支持随 `refresh:true` 传入 `checks`，从首次批量观测直接开启余额和见证核对。Base 可加逐池核账，Avalanche 可加终局、账户和代币证明。沿用单笔回执的检查依赖和日志恢复。拒绝只读查询附带检查、未知项、空值及跨链选项。检查要求按交易成功写入，失败重试和翻页时应重新指定。
+
+[Base 双向四组](integration/artifacts/local/execution-round32.Jk7SUF/signed240.log)均从登记记录批量开启待打包双节点逐池核账，重启后拒绝见证节点在两池间错分一个原子单位，保留原日志，节点恢复一致后成功入账。[Avalanche 单池](integration/artifacts/local/execution-round32.Jk7SUF/single240.log)和[双跳](integration/artifacts/local/execution-round32.Jk7SUF/fresh240.log)分别覆盖余额和账户证明异常、显式关闭或省略选项后仍拒绝错误代币证明和不足的终局证据，单笔复查确认全部开关保留。[统一回归](integration/artifacts/local/execution-round32.Jk7SUF/regress240.log)通过 341 项，失败 0 项，默认忽略 36 项，相关专项另跑。本地受控回放未向外部节点广播，现场验收待补。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

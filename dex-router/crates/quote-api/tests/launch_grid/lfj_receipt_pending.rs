@@ -146,6 +146,79 @@ async fn reject(api: &Api, obs: Observation, binding: &Value, modes: [Scenario; 
     );
 }
 
+async fn tracked_checks(
+    api: &Api,
+    archive: &Archive,
+    case: &Case,
+    success: &Value,
+    path: &std::path::Path,
+    genesis: &str,
+) {
+    use super::{serve, Scenario::*};
+    use crate::signed_binding::tracked;
+    let mut obs = observation(archive, case, success);
+    super::proofs::attach(&mut obs, archive, success, Found);
+    let obs = Arc::new(obs);
+    let primary = serve(obs.clone(), Found).await;
+    let enable = json!({"checkTokenProof":true,"checkFinality":true});
+    let disabled = json!({"checkBalances":false,"checkWitness":false,
+        "checkStateProof":false,"checkTokenProof":false,"checkFinality":false});
+    // The first hash is still REGISTERED. Reject invalid upgrades both
+    // before and after a successful refresh, reopening the journal each time.
+    for (mode, checks) in [
+        (
+            BadNative,
+            Some(json!({"checkBalances":true,"checkWitness":true})),
+        ),
+        (
+            AlteredProof,
+            Some(json!({"checkStateProof":true,"checkWitness":true})),
+        ),
+        (Found, Some(enable)),
+        (AlteredStorageNode, Some(disabled)),
+        (ShortFinality, None),
+        (Found, None),
+    ] {
+        let witness = serve(obs.clone(), mode).await;
+        let fresh = tracked::reopen(api, path, genesis, &primary.url, &witness.url);
+        let before = fs::read(path).unwrap();
+        let mut request = json!({"refresh":true,"limit":1});
+        if let Some(checks) = checks {
+            request["checks"] = checks;
+        }
+        let page = tracked::page(&fresh, request).await;
+        let item = &page["items"][0];
+        assert_eq!(item["transactionHash"], obs.receipt["transactionHash"]);
+        let result = &item["refresh"];
+        if mode != Found {
+            assert_eq!(result["error"], "EVM_NODE_RECEIPT_MISMATCH", "{mode:?}");
+        } else {
+            assert_eq!(result["status"], "SUCCESS", "{mode:?} {}", result["error"]);
+            assert_eq!(result["revision"], 1);
+        }
+        if mode != Found || item["status"] == "SUCCESS" {
+            assert!(fs::read(path).unwrap() == before);
+        }
+    }
+    let resume = json!({"transactionHash":obs.receipt["transactionHash"],
+        "bindingHash":case.latest["bindingHash"], "persist":true});
+    let (status, result) = query(api, obs, [Found; 2], resume, Some(path)).await;
+    assert_eq!(status, 200, "{}", result["error"]);
+    assert_eq!(result["journal"]["revision"], 1);
+    for flag in [
+        "checkBalances",
+        "checkWitness",
+        "checkFinality",
+        "checkStateProof",
+        "checkTokenProof",
+        "checkPending",
+        "recovered",
+    ] {
+        assert_eq!(result["journal"][flag], true, "{flag}");
+    }
+    println!("LFJ tracked checks: dual finality, state and token proofs retained after restart");
+}
+
 async fn tracked_swaps(
     api: &Api,
     archive: &Archive,
@@ -196,6 +269,10 @@ async fn tracked_swaps(
     let node = Node { url, reads, task };
     let fresh = tracked::reopen(api, &path, &genesis, &node.url, "");
     tracked::registered(&fresh, TENANT, &expected).await;
+    let invalid =
+        json!({"chainKey":"evm:43114","refresh":true,"checks":{"checkPoolBalances":false}});
+    let error = tracked::request(&fresh, &fresh.config.token, invalid, 400).await;
+    assert_eq!(error["error"], "INVALID_RECEIPT_REQUEST");
     assert_eq!(node.reads.load(Ordering::Relaxed), 0);
     let page = tracked::page(&fresh, json!({"refresh":true,"limit":2})).await;
     assert_eq!(
@@ -226,6 +303,13 @@ async fn tracked_swaps(
     assert_eq!(page["items"][0]["status"], "REGISTERED");
     assert_eq!(page["items"][1]["status"], "SUCCESS");
     assert_eq!(page["nextAfter"], expected[3].0);
+    drop(fresh);
+    let (case, row) = cases
+        .iter()
+        .zip(rows)
+        .find(|(_, row)| row["success"]["receipt"]["transactionHash"] == expected[0].0)
+        .unwrap();
+    tracked_checks(api, archive, case, &row["success"], &path, &genesis).await;
     // Each refresh consumes quota even when it fails. If the minute changes
     // during the first RPC, repeat in the new window with a fresh copy.
     let mut cursor = None;

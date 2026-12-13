@@ -91,12 +91,18 @@ pub(super) async fn refresh(
     api: &Api,
     row: &crate::execution_receipts::SignedBuildSummary,
     deadline: Instant,
+    checks: &super::tracked::LfjChecks,
 ) -> Result<Value> {
     let request = ReceiptRequest {
         transaction_hash: row.transaction_hash.clone(),
         binding_hash: Some(row.binding_hash.clone()),
         persist: true,
         check_pending: true,
+        check_balances: checks.check_balances,
+        check_witness: checks.check_witness,
+        check_finality: checks.check_finality,
+        check_state_proof: checks.check_state_proof,
+        check_token_proof: checks.check_token_proof,
         ..Default::default()
     };
     observe(api, request, deadline).await

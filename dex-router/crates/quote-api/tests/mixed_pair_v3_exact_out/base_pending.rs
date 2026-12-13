@@ -154,8 +154,72 @@ async fn tracked_swap(api: &Api, mock: &Mock<'_>, journal: &Path) {
     );
 }
 
+async fn tracked_pool_checks(api: &Api, mock: &Mock<'_>, journal: &Path) {
+    use crate::signed_binding::{saved, tracked};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tracked-pools");
+    fs::copy(journal, &path).unwrap();
+    let primary = mock.start(Pending, Head::Behind, true, None).await;
+    let witness = mock.start(Pending, Head::Behind, true, None).await;
+    let fresh = tracked::reopen(api, &path, mock.genesis, &primary.url, &witness.url);
+    let before = saved(&fresh);
+    for mut invalid in [
+        json!({"checks":{"checkPoolBalances":true}}),
+        json!({"refresh":true,"checks":{"unexpected":true}}),
+        json!({"refresh":true,"checks":null}),
+        json!({"refresh":true,"checks":{"checkPoolBalances":null}}),
+        json!({"refresh":true,"checks":{"checkTokenProof":false}}),
+    ] {
+        invalid["chainKey"] = json!("evm:8453");
+        let result = tracked::request(&fresh, &fresh.config.token, invalid, 400).await;
+        assert_eq!(result["error"], "INVALID_RECEIPT_REQUEST");
+    }
+    assert!(saved(&fresh) == before);
+    assert!(primary.calls.lock().unwrap().is_empty());
+    assert!(witness.calls.lock().unwrap().is_empty());
+    let page = tracked::page(
+        &fresh,
+        json!({"refresh":true,"checks":{"checkPoolBalances":true,"checkWitness":true}}),
+    )
+    .await;
+    let item = &page["items"][0];
+    assert_eq!(item["status"], "REGISTERED");
+    assert_eq!(item["refresh"]["status"], "PENDING");
+    assert_eq!(item["refresh"]["revision"], 1);
+    assert!(!witness.calls.lock().unwrap().is_empty());
+    drop(fresh);
+
+    // Only the witness misallocates one unit between pools. Detecting this
+    // after restart requires both persisted checks, even before first inclusion.
+    let success = mock.start(Success, Head::Behind, true, None).await;
+    let wrong = mock.start(WrongPoolBalance, Head::Behind, true, None).await;
+    let fresh = tracked::reopen(api, &path, mock.genesis, &success.url, &wrong.url);
+    let before = saved(&fresh);
+    let page = tracked::page(&fresh, json!({"refresh":true})).await;
+    let item = &page["items"][0];
+    assert_eq!(item["status"], "PENDING");
+    assert_eq!(item["refresh"]["error"], "EVM_NODE_RECEIPT_MISMATCH");
+    assert!(!wrong.calls.lock().unwrap().is_empty());
+    assert!(saved(&fresh) == before);
+    drop(fresh);
+
+    let good = mock.start(Success, Head::Behind, true, None).await;
+    let fresh = tracked::reopen(api, &path, mock.genesis, &success.url, &good.url);
+    let page = tracked::page(&fresh, json!({"refresh":true})).await;
+    let item = &page["items"][0];
+    assert_eq!(item["status"], "PENDING");
+    assert_eq!(item["refresh"]["status"], "SUCCESS");
+    assert_eq!(item["refresh"]["revision"], 2);
+    assert!(!good.calls.lock().unwrap().is_empty());
+    println!(
+        "Base tracked {}: pending pool checks, rejected witness allocation and recovery checked",
+        mock.q["kind"]
+    );
+}
+
 pub(super) async fn handoff(api: &Api, mock: &Mock<'_>, path: &Path) {
     tracked_swap(api, mock, path).await;
+    tracked_pool_checks(api, mock, path).await;
     let body = json!({"transactionHash":format!("{:#x}",keccak256(mock.wire)),
         "bindingHash":mock.build["bindingHash"],"persist":true,"checkPending":true,"checkWitness":true});
     let before = fs::read(path).unwrap();

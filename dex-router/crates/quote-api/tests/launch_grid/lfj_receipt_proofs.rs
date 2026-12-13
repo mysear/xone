@@ -85,7 +85,7 @@ fn successor(block: &Value) -> Value {
     next
 }
 
-fn attach(obs: &mut Observation, archive: &Archive, row: &Value, s: Scenario) {
+pub(super) fn attach(obs: &mut Observation, archive: &Archive, row: &Value, s: Scenario) {
     let r = &obs.receipt;
     let native = row["before"]["native"]
         .as_str()

@@ -24,6 +24,48 @@ struct PageRequest {
     limit: usize,
     #[serde(default)]
     refresh: bool,
+    // Require a JSON object when present, rejecting duplicates before
+    // decoding the chain-specific fields. Only omission defaults to null.
+    #[serde(default, deserialize_with = "base_split::binding_value")]
+    checks: Value,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct BaseChecks {
+    pub check_balances: bool,
+    pub check_witness: bool,
+    pub check_pool_balances: bool,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct LfjChecks {
+    pub check_balances: bool,
+    pub check_witness: bool,
+    pub check_finality: bool,
+    pub check_state_proof: bool,
+    pub check_token_proof: bool,
+}
+
+enum Checks {
+    Base(BaseChecks),
+    Lfj(LfjChecks),
+}
+
+// Validate even on empty pages, before reading the journal or sending RPCs.
+fn page_checks(chain: &str, refresh: bool, checks: Value) -> Result<Checks, HttpError> {
+    let value = match checks {
+        Value::Null => json!({}),
+        _ if !refresh => return Err(failure(err(INVALID))),
+        other => other,
+    };
+    match chain {
+        "evm:8453" => serde_json::from_value(value).map(Checks::Base),
+        "evm:43114" => serde_json::from_value(value).map(Checks::Lfj),
+        _ => return Err(failure(err(INVALID))),
+    }
+    .map_err(|_| failure(err(INVALID)))
 }
 
 fn default_limit() -> usize {
@@ -54,12 +96,11 @@ fn refresh_error(code: &str) -> Value {
     json!({"error":safe})
 }
 
-async fn refresh(api: &Api, chain: &str, row: &SignedBuildSummary, deadline: Instant) -> Value {
+async fn refresh(api: &Api, checks: &Checks, row: &SignedBuildSummary, deadline: Instant) -> Value {
     let observe = async {
-        match chain {
-            "evm:8453" => base_split::refresh(api, row, deadline).await,
-            "evm:43114" => lfj::refresh(api, row, deadline).await,
-            _ => Err(err(INVALID)),
+        match checks {
+            Checks::Base(options) => base_split::refresh(api, row, deadline, options).await,
+            Checks::Lfj(options) => lfj::refresh(api, row, deadline, options).await,
         }
     };
     match tokio::time::timeout_at(deadline.into(), observe).await {
@@ -114,9 +155,7 @@ pub(crate) async fn page(
         Instant::now() + Duration::from_millis(api.config.config.simulation.timeout_ms.min(60_000));
     api.admit_admin(&headers, Bucket::Simulation)?;
     let req: PageRequest = read_execution_request(&api, request, deadline, INVALID).await?;
-    if !matches!(req.chain_key.as_str(), "evm:8453" | "evm:43114") {
-        return Err(failure(err(INVALID)));
-    }
+    let checks = page_checks(&req.chain_key, req.refresh, req.checks)?;
     let chain = api
         .config
         .config
@@ -169,11 +208,44 @@ pub(crate) async fn page(
                     return page_result(&req.chain_key, items, next, Some("RATE_LIMITED"));
                 }
             }
-            item["refresh"] = refresh(&api, &req.chain_key, row, now + share).await;
+            item["refresh"] = refresh(&api, &checks, row, now + share).await;
         }
         items.push(item);
     }
     page_result(&req.chain_key, items, next, None)
+}
+
+#[test]
+fn checks_require_a_unique_object_and_a_matching_refresh() {
+    for raw in [
+        r#"null"#,
+        r#"[]"#,
+        r#"{"checkBalances":null}"#,
+        r#"{"checkBalances":true,"checkBalances":false}"#,
+    ] {
+        let body = format!(r#"{{"chainKey":"evm:8453","refresh":true,"checks":{raw}}}"#);
+        assert!(serde_json::from_str::<PageRequest>(&body).is_err(), "{raw}");
+    }
+    for chain in ["evm:8453", "evm:43114"] {
+        let req: PageRequest = serde_json::from_value(json!({"chainKey":chain})).unwrap();
+        assert!(page_checks(chain, false, req.checks).is_ok());
+        assert!(page_checks(chain, false, json!({})).is_err());
+        for bad in [
+            json!({"checkPending":false}),
+            json!({"checkWitness":"true"}),
+            json!({"checkBalances":1}),
+        ] {
+            assert!(page_checks(chain, true, bad).is_err());
+        }
+    }
+    let base = json!({"checkPoolBalances":false});
+    assert!(page_checks("evm:8453", true, base.clone()).is_ok());
+    assert!(page_checks("evm:43114", true, base).is_err());
+    for key in ["checkFinality", "checkStateProof", "checkTokenProof"] {
+        let lfj = json!({(key):false});
+        assert!(page_checks("evm:43114", true, lfj.clone()).is_ok());
+        assert!(page_checks("evm:8453", true, lfj).is_err());
+    }
 }
 
 #[test]
