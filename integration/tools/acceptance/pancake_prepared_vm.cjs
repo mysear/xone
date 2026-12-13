@@ -150,7 +150,7 @@ async function fixtureState({rpc, read, parent, block, p, contracts, pool, image
   };
 }
 
-async function run({pool, timestamp, cases, wallet = false}) {
+async function run({pool, timestamp, cases, wallet = false, proofs = false}) {
   stage = 'image';
   const image = poolImage(pool, timestamp);
   const token = ledger();
@@ -312,7 +312,20 @@ async function run({pool, timestamp, cases, wallet = false}) {
         if (success) {
           stage = 'fixture prestate';
           const fixture = await fixtureState({rpc, read, parent, block, p, contracts, pool, image, owner, recipient, accessed});
-          results.push({transactionHash, kind:q.kind, zeroForOne:sell===pool.token0, fixture,
+          // Keep actual trie proofs separate from the synthetic preparation
+          // anchor. The HTTP test prepares the same quote again at this root.
+          const source = proofs ? {stateRoot:parent.stateRoot, accounts:{}} : undefined;
+          if (source) {
+            stage = 'parent account proofs';
+            for (const {address,storage} of fixture.accounts) {
+              const slots = storage.map(s => s.slot);
+              const proof = await rpc('eth_getProof',address,slots,parent.number);
+              assert.equal(proof.address,address);
+              assert.deepEqual(proof.storageProof.map(s => s.key),slots);
+              source.accounts[address] = proof;
+            }
+          }
+          results.push({transactionHash, kind:q.kind, zeroForOne:sell===pool.token0, fixture, source,
             gasUsed:String(gas), fee:String(fee), spent:String(before.sell-after.sell),
             received:String(after.buy-before.buy), remaining:String(after.sell)});
         } else {

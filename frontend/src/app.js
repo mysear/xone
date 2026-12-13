@@ -1,5 +1,5 @@
 import {createWalletRegistry,connectWallet,signPreparedTransaction} from './wallet.js';
-import {pancakeTrackedPageMatches, pancakeReceiptRequest, pancakeReceiptText, pancakeRegistration, pancakeRegisteredPoolsMatch, evmRegistrationRecord, observationMatches, evmRegistrationFees, evmRegistrationRequest, evmRegistrationPreview, evmRegistrationRequestSigned, evmRegistrationResult, evmTrackedPageMatches, evmReceiptText, evmReceiptStates, receiptStates as states, trackedPageMatches, trackedReceiptMatches, executionBindingMatches, executionBindingRows, headPolicy, encodeQuoteRequest, parseQuoteResponse, quoteFreshnessMatches, quoteFreshnessRows, quoteRequest, quoteStateMessage, quoteBudgetText, retryAfterSeconds, quoteVerificationMatches, quoteFeesMatch, quoteFeeRows, sharedSingleRouteRows, orderedSingleRouteRows, solanaSingleRouteRows, quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, tridentBuildAvailable, tridentBuildMatches, singleBuildAvailable, singleBuildMatches, encodeTransactionTemplate, estimateCandidatePools, poolQuoteModes, poolCombinationText, poolSnapshotPath, poolSnapshotMatches, snapshotView, snapshotHistoryGaps, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, solanaPreparationMatches, solanaPriorityText, solanaAtomicPreparationAvailable, solanaAtomicPreparationMatches, solanaAtomicSimulationAvailable, preparedSignatureRequest, preparedSignatureMatches, evmPreparationPools, evmPreparationMatches, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=pancake-worker';
+import {pancakeTrackedPageMatches, pancakeReceiptRequest, pancakeReceiptText, pancakeRegistration, pancakeRegisteredPoolsMatch, evmRegistrationRecord, observationMatches, evmRegistrationFees, evmRegistrationRequest, evmRegistrationPreview, evmRegistrationRequestSigned, evmRegistrationResult, evmTrackedPageMatches, evmReceiptText, evmReceiptStates, receiptStates as states, trackedPageMatches, trackedReceiptMatches, executionBindingMatches, executionBindingRows, headPolicy, encodeQuoteRequest, parseQuoteResponse, quoteFreshnessMatches, quoteFreshnessRows, quoteRequest, quoteStateMessage, quoteBudgetText, retryAfterSeconds, quoteVerificationMatches, quoteFeesMatch, quoteFeeRows, sharedSingleRouteRows, orderedSingleRouteRows, solanaSingleRouteRows, quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, tridentBuildAvailable, tridentBuildMatches, singleBuildAvailable, singleBuildMatches, encodeTransactionTemplate, estimateCandidatePools, poolQuoteModes, poolCombinationText, poolSnapshotPath, poolSnapshotMatches, snapshotView, snapshotHistoryGaps, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, solanaPreparationMatches, solanaPriorityText, solanaAtomicPreparationAvailable, solanaAtomicPreparationMatches, solanaAtomicSimulationAvailable, preparedSignatureRequest, preparedSignatureMatches, evmPreparationPools, evmPreparationMatches, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=pancake-proof';
 const $ = id => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 const state = {metadata:{chains:[]}, optionsSeq:0, quoteSeq:0, prepareSeq:0, estimating:false, estimate:null, quote:null, preparation:null, transactionTemplate:null, independent:null, independentAbort:null, timer:null, debounce:null, optionsAbort:null, quoteAbort:null, prepareAbort:null};
@@ -62,6 +62,8 @@ function resetPreparation(message='') {
   resetWalletSigning();
   $('downloadButton').disabled=true;
   $('independentButton').disabled=true;
+  $('pancakeProofOption').hidden=true;
+  $('checkPancakeSourceState').checked=false;
   $('preparation').textContent=message;
 }
 function invalidateExecution(message='') {
@@ -609,6 +611,9 @@ async function prepareTrade(reviewFees=false){
       : singlePreparationPool(q,chain())?.execution?.independentLocalSimulation!==true);
     if(evm) {
       $('independentButton').disabled=!prepared.ready||!evmPreparedSimulationAvailable(q,chain());
+      const pools=evmPreparationPools(q,chain());
+      $('pancakeProofOption').hidden=$('independentButton').disabled||q.chainKey!=='evm:56'||
+        pools.length!==1||pools[0].protocol!=='pancake-v3';
       const router=registrationRouter();
       if(prepared.ready && router && !templateExpired(q) && connectionRevision.key===connectionKey()){
         $('preparedRouter').textContent=`Router ${router} · ${q.chainKey} · 付款人 ${prepared.transaction.from}`;
@@ -842,14 +847,26 @@ async function verifyPrepared(wallet){
   }
 }
 
+$('checkPancakeSourceState').addEventListener('change',()=>{
+  if ($('pancakeProofOption').hidden) return;
+  state.independentAbort?.abort();
+  state.independent=null;
+  $('independentButton').disabled=false;
+  $('preparation').textContent='证明选项已变化，请重新运行独立本地模拟。';
+});
 $('independentButton').addEventListener('click',async()=>{
   if (coolingDown()) return;
   const q=state.quote,p=state.preparation,template=state.transactionTemplate;
   const seq=state.quoteSeq,preparationSeq=state.prepareSeq;
   if(!q||(!template&&!p?.ready)||(template&&!tridentBuildAvailable(q,chain())))return;
-  const current=()=>seq===state.quoteSeq&&preparationSeq===state.prepareSeq;
+  const withProof=() => !$('pancakeProofOption').hidden && $('checkPancakeSourceState').checked;
+  const proof=withProof();
+  const controller=new AbortController();
+  const current=()=>seq===state.quoteSeq&&preparationSeq===state.prepareSeq&&
+    !controller.signal.aborted&&proof===withProof();
   if(Date.now()>=q.validity.expiresAtMs){invalidateExecution('交易报价已过期，请重新检查');return;}
-  state.independentAbort?.abort();state.independentAbort=new AbortController();state.independent=null;resetWalletSigning();$('independentButton').disabled=true;
+  state.independentAbort?.abort();state.independentAbort=controller;state.independent=null;resetWalletSigning();$('independentButton').disabled=true;
+  if (!$('pancakeProofOption').hidden) $('preparation').textContent=proof?'正在核对账户和存储证明并模拟交易…':'正在模拟交易…';
   try{
     if(template){
       if(templateExpired(q)){invalidateExecution('交易模板已过期，请重新检查');return;}
@@ -881,26 +898,35 @@ $('independentButton').addEventListener('click',async()=>{
       return;
     }
     if (!current() || state.preparation!==p) return;
-    const evidence=await request(`/v1/quotes/${encodeURIComponent(q.quoteId)}/preparations/${encodeURIComponent(p.preparationHash)}/${evm?'simulate-evm':'simulate-independent'}`,{method:'POST',signal:state.independentAbort.signal});
-    if(seq!==state.quoteSeq||preparationSeq!==state.prepareSeq||state.preparation!==p)return;
+    const evidence=await request(`/v1/quotes/${encodeURIComponent(q.quoteId)}/preparations/${encodeURIComponent(p.preparationHash)}/${evm?'simulate-evm':'simulate-independent'}`,{
+      method:'POST',signal:controller.signal,quoteChainKey:evm?q.chainKey:undefined,
+      body:proof?JSON.stringify({checkPancakeSourceState:true}):undefined
+    });
+    if(!current()||state.preparation!==p)return;
     if(evm) {
       if(!/^0x(?:[0-9a-f]{2})+$/i.test(p.unsignedTransaction))throw new Error('待签名交易格式无效');
       const bytes=Uint8Array.from(p.unsignedTransaction.slice(2).match(/../g),value=>Number.parseInt(value,16));
       const unsignedHash=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)),value=>value.toString(16).padStart(2,'0')).join('');
-      const matches=await evmPreparedEvidenceMatches(q,p,evidence,unsignedHash);
-      if(seq!==state.quoteSeq||preparationSeq!==state.prepareSeq||state.preparation!==p)return;
+      const matches=await evmPreparedEvidenceMatches(q,p,evidence,unsignedHash,proof);
+      if(!current()||state.preparation!==p)return;
       if(templateExpired(q)){invalidateExecution('EVM交易已过期，请重新检查');return;}
       validateQuoteView(q);
       if(!matches)throw new Error('独立模拟证据与当前EVM交易不一致');
       state.independent=evidence;
+      if (!$('pancakeProofOption').hidden) {
+        const summary=evidence.sourceAccountProofs;
+        $('preparation').textContent=proof
+          ?`已按 RPC 返回的状态根核对 ${summary.accounts} 个账户和 ${summary.storageSlots} 个存储槽，未独立验证区块头`
+          :'未请求 RPC 状态证明';
+      }
       $('preparation').textContent+=` · 本地EVM独立执行通过，实际输入 ${evidence.outcome.actual_input_consumed} / 到账 ${evidence.outcome.actual_buy_amount}，执行费 ${evidence.fees.evmFeeWei} wei（基于本地状态，生产资格未开放）`;
       return;
     }
     if(evidence.preparationHash!==p.preparationHash||evidence.planHash!==q.planHash||evidence.quoteViewId!==q.quoteViewId||evidence.success!==true)throw new Error('独立模拟证据与当前交易不一致');
     state.independent=evidence;refreshWalletActions();$('preparation').textContent+=` · 独立本地SBF模拟通过，实际输入 ${evidence.actualInput} / 到账 ${evidence.actualOutput}，CU ${evidence.unitsConsumed}，证据 ${evidence.evidenceHash}（${evidence.accountSource==='PREPARATION_RPC_CAPTURE'?'RPC账户快照，非历史银行证明':'受控银行'}，生产资格未开放）`;
     $('preparation').textContent+=nativeEconomicsText(evidence,{chainKey:q.chainKey,preparationHash:p.preparationHash});
-  }catch(e){if(seq===state.quoteSeq&&preparationSeq===state.prepareSeq&&e.name!=='AbortError'){$('preparation').textContent=`独立模拟失败：${e.message}`;state.independent=null;}}
-  finally{if(seq===state.quoteSeq&&preparationSeq===state.prepareSeq)$('independentButton').disabled=false;}
+  }catch(e){if(current()&&e.name!=='AbortError'){$('preparation').textContent=`独立模拟失败：${e.message}`;state.independent=null;}}
+  finally{if(current())$('independentButton').disabled=false;}
 });
 $('downloadButton').addEventListener('click',async()=>{
   const template=state.transactionTemplate,q=state.quote,prepared=state.preparation;

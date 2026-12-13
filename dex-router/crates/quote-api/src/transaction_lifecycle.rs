@@ -70,7 +70,7 @@ pub(super) async fn primary_rpc(
     method: &str,
     params: Value,
 ) -> Result<Value> {
-    rpc_at(api, rpc_endpoint(api, chain, None)?, method, params).await
+    primary_rpc_with_budget(api, chain, method, params, None).await
 }
 
 async fn rpc(
@@ -90,6 +90,28 @@ async fn rpc(
 }
 
 async fn rpc_at(api: &Api, url: &str, method: &str, params: Value) -> Result<Value> {
+    rpc_at_with_budget(api, url, method, params, None).await
+}
+
+// Evidence assembled from several RPCs must charge the raw envelope bytes,
+// including whitespace, before decoding the responses.
+pub(super) async fn primary_rpc_with_budget(
+    api: &Api,
+    chain: &str,
+    method: &str,
+    params: Value,
+    remaining: Option<&mut usize>,
+) -> Result<Value> {
+    rpc_at_with_budget(api, rpc_endpoint(api, chain, None)?, method, params, remaining).await
+}
+
+async fn rpc_at_with_budget(
+    api: &Api,
+    url: &str,
+    method: &str,
+    params: Value,
+    mut remaining: Option<&mut usize>,
+) -> Result<Value> {
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_millis(
@@ -114,6 +136,9 @@ async fn rpc_at(api: &Api, url: &str, method: &str, params: Value) -> Result<Val
     {
         if bytes.len() + chunk.len() > 8 * 1024 * 1024 {
             return Err(err("TRANSACTION_RPC_LIMIT"));
+        }
+        if let Some(left) = remaining.as_deref_mut() {
+            *left = left.checked_sub(chunk.len()).ok_or_else(|| err("EVM_RPC_RESPONSE_BUDGET"))?;
         }
         bytes.extend_from_slice(&chunk);
     }

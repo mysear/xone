@@ -62,6 +62,7 @@ pub(super) async fn check(
     let worker = worker.canonicalize().unwrap();
     let digest = executable_sha256(&worker).unwrap();
     let mut rows = Vec::new();
+    let mut proven = Vec::new();
     for (i, case) in cases.iter().enumerate() {
         let p = &case["prepared"];
         let id = p["quoteId"].as_str().unwrap();
@@ -146,6 +147,7 @@ pub(super) async fn check(
         assert_eq!(evidence["bundleHash"], hash(&bundle).unwrap());
         assert_eq!(evidence["workerHash"], digest);
         assert_eq!(evidence["verification"]["success"], true);
+        assert!(evidence.get("sourceAccountProofs").is_none());
         assert_eq!(evidence["authority"], "PROVIDED_LOCAL_STATE");
         assert_eq!(evidence["verification"]["verified"], false);
         for flag in [
@@ -183,11 +185,186 @@ pub(super) async fn check(
         let (status, body) = post(&server, &path, &json!({}), true).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         assert_eq!(body["error"], "EVM_PREPARATION_UNKNOWN_OR_REPLACED");
+        proven.push(prove_parent(api, rpc, case, row, bundle, &worker, i == 0).await);
     }
     assert_eq!(rows.len(), 4);
     if let Some(dir) = std::env::var_os("XONE_PANCAKE_PREP_DIR") {
         let path = Path::new(&dir).join("pancake-worker.json");
         serde_json::to_writer(std::fs::File::create_new(path).unwrap(), &rows).unwrap();
+        let path = Path::new(&dir).join("pancake-proof.json");
+        serde_json::to_writer(std::fs::File::create_new(path).unwrap(), &proven).unwrap();
     }
     eprintln!("Pancake HTTP worker matched 4 Ganache executions, rejected 20 worker mutations, 2 mismatched anchors, 1 changed search policy, 4 unauthorized and 4 replaced preparations");
+    eprintln!("Pancake verified 4 Ganache parent state roots and rejected 20 account, slot and reorg controls plus 2 proof budget overruns");
+}
+
+// The first replay used a synthetic root. Issue a fresh preparation through
+// the normal handler, using the trie root from the mined transaction's parent.
+// Only the root and the corresponding paths come from Ganache. The RPC block
+// identity remains the controlled quote anchor and is not a verified header.
+async fn prove_parent(
+    api: &Api,
+    rpc: &pancake_rpc::Rpc,
+    case: &Value,
+    row: &Value,
+    mut bundle: LocalSimulationBundle,
+    worker: &Path,
+    check_budgets: bool,
+) -> Value {
+    let anchor = &mut bundle.fixture.state_anchor;
+    let original = json!(anchor.state_root);
+    let root = &row["source"]["stateRoot"];
+    let proofs = &row["source"]["accounts"];
+    assert_ne!(root, &original);
+    anchor.state_root = Some(root.as_str().unwrap().into());
+    let server = configured(api, &bundle, worker);
+    let quote = &case["quote"];
+    let id = quote["quoteId"].as_str().unwrap();
+    let old = &case["prepared"];
+    rpc.expect(quote, &old["binding"], Mode::Ready);
+    rpc.source(root, proofs, false);
+    let (status, prepared) = post(
+        &server,
+        &format!("/v1/quotes/{id}/prepare-evm"),
+        &case["fees"],
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{:?}", prepared["error"]);
+    assert_eq!(prepared["ready"], true);
+    assert!(prepared["unsignedTransaction"] == old["unsignedTransaction"]);
+    assert_eq!(prepared["bindingHash"], old["bindingHash"]);
+    assert_ne!(prepared["preparationHash"], old["preparationHash"]);
+    let digest = prepared["preparationHash"].as_str().unwrap();
+    let path = format!("/v1/quotes/{id}/preparations/{digest}/simulate-evm");
+    let request = json!({"checkPancakeSourceState":true});
+    let fixture = &bundle.fixture;
+    let accounts = fixture.accounts.len();
+    let slots: usize = fixture.accounts.iter().map(|a| a.storage.len()).sum();
+    assert_eq!(proofs.as_object().unwrap().len(), accounts);
+    let sell = prepared["fundingObservation"]["sell_token"]
+        .as_str()
+        .unwrap();
+    let owner = prepared["fundingObservation"]["caller"].as_str().unwrap();
+    if check_budgets {
+        // Use valid minimum limits. Forty-five accounts plus four header
+        // calls exceed the call budget by one, before the first proof read.
+        let mut large = bundle.clone();
+        while large.fixture.accounts.len() < 45 {
+            let index = large.fixture.accounts.len();
+            large
+                .fixture
+                .accounts
+                .push(xone_simulation::evm_fixture::FixtureAccount {
+                    address: format!("0x{:040x}", 10_000 + index),
+                    exists: false,
+                    nonce: 0,
+                    code: "0x".into(),
+                    balance: xone_domain::Amount::zero(),
+                    storage: vec![],
+                });
+        }
+        let mut calls = configured(api, &large, worker);
+        let mut bytes = server.clone();
+        let mut padded = proofs.clone();
+        // Each individual response fits. The sum exceeds 256 KiB.
+        for proof in padded.as_object_mut().unwrap().values_mut() {
+            proof["padding"] = json!("x".repeat(64 * 1024));
+            assert!(serde_json::to_vec(proof).unwrap().len() < 256 * 1024);
+        }
+        for (limited, expected) in [
+            (&mut calls, "EVM_RPC_CALL_BUDGET"),
+            (&mut bytes, "EVM_RPC_RESPONSE_BUDGET"),
+        ] {
+            let config = &mut Arc::make_mut(&mut limited.config).config;
+            let policy = config.api.pancake_v3_preparation.as_mut().unwrap();
+            if expected == "EVM_RPC_CALL_BUDGET" {
+                policy.max_calls = 48;
+            } else {
+                policy.max_response_bytes = 256 * 1024;
+            }
+            config.validate("dex-router").unwrap();
+            rpc.source(root, &padded, false);
+            let before = limited.metrics.simulation_started.load(Ordering::Relaxed);
+            let (status, response) = post(limited, &path, &request, true).await;
+            assert!(!status.is_success());
+            assert_eq!(response["error"], expected);
+            assert_eq!(
+                limited.metrics.simulation_started.load(Ordering::Relaxed),
+                before
+            );
+            if expected == "EVM_RPC_CALL_BUDGET" {
+                assert_eq!(rpc.proof_reads(), 0);
+            } else {
+                assert!((2..accounts).contains(&rpc.proof_reads()));
+            }
+        }
+    }
+    // Change just one part of a genuine proof at a time. A moved head is
+    // injected only on the final header read, after all paths were served.
+    for fault in [
+        "balance",
+        "account path",
+        "missing slot",
+        "storage path",
+        "reorg",
+    ] {
+        let mut bad = proofs.clone();
+        match fault {
+            "balance" => bad[owner]["balance"] = json!("0x0"),
+            "account path" => bad[owner]["accountProof"][0] = json!("0xc0"),
+            "missing slot" => {
+                bad[sell]["storageProof"]
+                    .as_array_mut()
+                    .unwrap()
+                    .pop()
+                    .unwrap();
+            }
+            "storage path" => bad[sell]["storageProof"][0]["proof"][0] = json!("0xc0"),
+            "reorg" => (),
+            _ => unreachable!(),
+        }
+        let reorg = fault == "reorg";
+        rpc.source(root, &bad, reorg);
+        let before = server.metrics.simulation_started.load(Ordering::Relaxed);
+        let (status, response) = post(&server, &path, &request, true).await;
+        assert!(!status.is_success(), "{fault}");
+        assert_eq!(
+            server.metrics.simulation_started.load(Ordering::Relaxed),
+            before
+        );
+        let expected = if reorg {
+            "EVM_NODE_RECEIPT_REORGED"
+        } else {
+            "EVM_NODE_RECEIPT_SOURCE_STATE_MISMATCH"
+        };
+        assert_eq!(response["error"], expected, "{fault}");
+        assert!(rpc.proof_reads() > 0);
+        if reorg {
+            assert_eq!(rpc.proof_reads(), accounts);
+        }
+    }
+    rpc.source(root, proofs, false);
+    let (status, evidence) = post(&server, &path, &request, true).await;
+    assert_eq!(status, StatusCode::OK, "{:?}", evidence["error"]);
+    assert_eq!(rpc.proof_reads(), accounts);
+    assert_eq!(
+        evidence["sourceAccountProofs"],
+        json!({
+            "scope":"FIXTURE_ACCOUNTS_AND_STORAGE","authority":"RPC_OBSERVED_HEADER_STATE_ROOT",
+            "headerHashVerified":false,"blockHash":fixture.state_anchor.block_hash,
+            "stateRoot":root,"accounts":accounts,"storageSlots":slots
+        })
+    );
+    assert_eq!(evidence["apiPreparationHash"], digest);
+    assert_eq!(evidence["workerHash"], executable_sha256(worker).unwrap());
+    assert_eq!(evidence["bundleHash"], hash(&bundle).unwrap());
+    assert_eq!(evidence["verified"], false);
+    assert_eq!(evidence["productionReady"], false);
+    assert_eq!(evidence["independentExecutionVerified"], false);
+    let out = serde_json::from_value(evidence["outcome"].clone()).unwrap();
+    pancake_revm::compare(&out, row, quote["kind"] == "EXACT_OUT");
+    rpc.source(&original, &Value::Null, false);
+    json!({"quote":quote, "chain":chain_options(&server).await, "prepared":prepared,
+        "request":case["request"], "fees":case["fees"], "evidence":evidence})
 }

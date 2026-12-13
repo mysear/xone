@@ -2356,6 +2356,12 @@ Base 双池与 Avalanche 单池、双跳核签请求支持 `persistBinding`。�
 
 [统一验收](integration/artifacts/local/execution-round60.kqT4vn/verifiedvm268.log)通过 HTTP 处理器派发 4 次真实 dex-router 子进程，结果与 Ganache 一致。直接调用进程校验逻辑拒绝 20 项变异，接口另拒绝 2 个错锚、1 个策略变化、4 个未授权和 4 个已替换准备。前端专项 4 组通过、120 项篡改被拒。[Chrome](integration/artifacts/local/execution-round60.kqT4vn/verifiedvm268/acceptance-chrome.json)以实际导出响应回放 4 次按钮操作。常规回归通过 [API 222 项](integration/artifacts/local/execution-round60.kqT4vn/confirmapi268.log)、[模拟库 25 项](integration/artifacts/local/execution-round60.kqT4vn/firstsim268.log)、[准备库 18 项](integration/artifacts/local/execution-round60.kqT4vn/firstprep268.log)和[前端 139 项](integration/artifacts/local/execution-round60.kqT4vn/finalunit268.log)。默认忽略项未计入，历史 OP 向量未复跑。专项使用 180 秒报价有效期、受控 Shanghai 状态和测试代币，未验证 BSC 主网状态证明、实际分叉或最终性，生产准入关闭。
 
+### 真实兑换第六十一轮（2026-12-13）
+
+[BSC 已准备交易模拟](dex-router/crates/execution-preparation/README.md#simulate-a-prepared-bsc-pancake-v3-swap)增加可选 `checkPancakeSourceState`。[Router](dex-router/crates/quote-api/src/evm_receipt/source_state.rs)在派发前核验节点返回的账户存在性、nonce、余额、代码哈希和全部声明存储槽的 EIP-1186 证明，重读源块并复查准备实例。限制 RPC 次数、累计响应字节数和耗时。[页面](frontend/README.md#使用-bsc-浏览器钱包)勾选后要求证据与报价和准备区块一致，切换时取消之前的请求。空请求仍只做本地模拟。
+
+[统一专项](integration/artifacts/local/execution-round61.fcjeEY/firstvm269.log)在原受控报价头下使用 Ganache 成交前状态根重新准备，4 笔交易模板不变，每笔验证 8 个账户、39 个存储槽。[执行证据](integration/artifacts/local/execution-round61.fcjeEY/firstvm269/pancake-proof.json)的进程摘要、金额、余额和费用经独立复算一致。20 项账户、存储及重组异常和 2 项预算超限均未派发。前端证明专项 4 组通过、60 项异常被拒，[Chrome](integration/artifacts/local/execution-round61.fcjeEY/firstvm269-proof-browser/proof-browser.json)拦截回放覆盖未勾选、请求后缺证、切换选项和正确返回。[API](integration/artifacts/local/execution-round61.fcjeEY/firstapi269.log)222 项、[前端](integration/artifacts/local/execution-round61.fcjeEY/firstunit269.log)139 项通过。证明只对应 RPC 提供的状态根，区块头、主网分叉与最终性仍待验证。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

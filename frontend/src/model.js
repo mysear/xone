@@ -1526,7 +1526,23 @@ async function pancakeWorkerMatches(q,p,e) {
     allowance[0].output==='0x'+BigInt(f.allowance).toString(16).padStart(64,'0');
 }
 
-export async function evmPreparedEvidenceMatches(quote,preparation,evidence,unsignedHash) {
+// The Router checks the trie proofs. The browser can check their reported
+// scope against both header reads in the reviewed RPC preparation.
+function pancakeSourceMatches(quote,preparation,proof) {
+  const block=quote.snapshotRef.block;
+  const height=evmQuantity(block.number_or_slot);
+  const headers=preparation.rpcObservations.filter(r=>r.method==='eth_getBlockByNumber'&&
+    sameJson(r.params,[height,false]));
+  return proof?.scope==='FIXTURE_ACCOUNTS_AND_STORAGE'&&
+    proof.authority==='RPC_OBSERVED_HEADER_STATE_ROOT'&&proof.headerHashVerified===false&&
+    proof.blockHash===block.hash&&/^0x(?!0{64}$)[a-f0-9]{64}$/.test(proof.stateRoot)&&
+    headers.length===2&&headers.every(({result})=>result.number===height&&
+      result.hash===block.hash&&result.stateRoot===proof.stateRoot)&&
+    Number.isSafeInteger(proof.accounts)&&proof.accounts>=6&&proof.accounts<=252&&
+    Number.isSafeInteger(proof.storageSlots)&&proof.storageSlots>0&&proof.storageSlots<=65536;
+}
+
+export async function evmPreparedEvidenceMatches(quote,preparation,evidence,unsignedHash,checkPancakeSourceState=false) {
   const kind=quote?.kind||'EXACT_IN';
   const route=quote?.routes?.[0];
   const pancake=(route?.path??route)?.edges?.[0]?.protocol==='pancake-v3';
@@ -1549,8 +1565,10 @@ export async function evmPreparedEvidenceMatches(quote,preparation,evidence,unsi
     && evidence.outcome?.actual_input_consumed===quote.consumedIn
     && evidence.outcome?.actual_buy_amount===quote.grossBuyAmount
     && result.simulation?.actual_buy_amount===quote.grossBuyAmount)) return false;
-  if (!pancake) return true;
+  if (!checkPancakeSourceState && evidence.sourceAccountProofs!==undefined) return false;
+  if (!pancake) return !checkPancakeSourceState;
   try {
+    if (checkPancakeSourceState && !pancakeSourceMatches(quote,preparation,evidence.sourceAccountProofs)) return false;
     return await pancakeWorkerMatches(quote,preparation,evidence);
   } catch (error) {
     if (error instanceof TypeError || error instanceof RangeError || error instanceof SyntaxError) return false;

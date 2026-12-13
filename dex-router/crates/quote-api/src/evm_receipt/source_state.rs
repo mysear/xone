@@ -4,6 +4,8 @@ use super::{
 };
 use alloy_primitives::{Bytes, B256, U256};
 use alloy_trie::{proof::verify_proof, Nibbles, TrieAccount};
+use crate::transaction_lifecycle::primary_rpc_with_budget;
+use xone_execution_plan::pancake_v3;
 use xone_simulation::evm_fixture::{
     FixtureAccount, FixtureState, StorageEntry, BEACON_ROOTS_ADDRESS,
 };
@@ -116,6 +118,7 @@ async fn account_proof(
         root,
         account,
         expected_exists,
+        None,
     )
     .await
 }
@@ -127,13 +130,15 @@ async fn account_proof_at(
     root: B256,
     account: &FixtureAccount,
     expected_exists: Option<bool>,
+    bytes_left: Option<&mut usize>,
 ) -> Result<(Option<TrieAccount>, Value)> {
     let slots: Vec<_> = account.storage.iter().map(|entry| &entry.slot).collect();
-    let proof = rpc(
+    let proof = primary_rpc_with_budget(
         api,
         chain,
         "eth_getProof",
         json!([account.address, slots, selector]),
+        bytes_left,
     )
     .await?;
     let proved = verify_account(root, &account.address, expected_exists, &proof)?;
@@ -148,14 +153,49 @@ async fn account_proof_at(
 /// Verifies account state against the observed source header and checks the
 /// header hash and fixture ancestry on Polygon Bor.
 pub(crate) async fn verify_trident_accounts(api: &Api, fixture: &FixtureState) -> Result<Value> {
+    verify_fixture_accounts(api, fixture, None).await
+}
+
+/// The account trie proves the supplied local state against the RPC header.
+/// This does not authenticate the header, the BSC fork or its finality.
+pub(crate) async fn verify_pancake_accounts(api: &Api, fixture: &FixtureState) -> Result<Value> {
+    let config = api.config.config.api.pancake_v3_preparation.as_ref()
+        .ok_or_else(|| err("EVM_PREPARATION_NOT_CONFIGURED"))?;
+    let anchor = &fixture.state_anchor;
+    if anchor.chain_key != pancake_v3::CHAIN || anchor.genesis_hash != pancake_v3::GENESIS
+        || anchor.state_root.is_none() || anchor.base_fee_per_gas.is_none()
+        || fixture.execution_environment.chain_id != 56 || fixture.accounts.is_empty()
+    {
+        return Err(mismatch());
+    }
+    // Chain ID, genesis, H, one proof per account and a canonical re-read of H.
+    if fixture.accounts.len().saturating_add(4) > config.max_calls {
+        return Err(err("EVM_RPC_CALL_BUDGET"));
+    }
+    verify_fixture_accounts(api, fixture, Some(config.max_response_bytes)).await
+}
+
+async fn verify_fixture_accounts(
+    api: &Api,
+    fixture: &FixtureState,
+    mut bytes_left: Option<usize>,
+) -> Result<Value> {
     let anchor = &fixture.state_anchor;
     let chain = &anchor.chain_key;
     let height = format!("0x{:x}", anchor.block_number);
-    let (chain_id, genesis, source) = tokio::try_join!(
-        rpc(api, chain, "eth_chainId", json!([])),
-        rpc(api, chain, "eth_getBlockByNumber", json!(["0x0", false])),
-        rpc(api, chain, "eth_getBlockByNumber", json!([height, false])),
-    )?;
+    let (chain_id, genesis, source) = if let Some(left) = bytes_left.as_mut() {
+        (
+            primary_rpc_with_budget(api, chain, "eth_chainId", json!([]), Some(left)).await?,
+            primary_rpc_with_budget(api, chain, "eth_getBlockByNumber", json!(["0x0", false]), Some(left)).await?,
+            primary_rpc_with_budget(api, chain, "eth_getBlockByNumber", json!([height, false]), Some(left)).await?,
+        )
+    } else {
+        tokio::try_join!(
+            rpc(api, chain, "eth_chainId", json!([])),
+            rpc(api, chain, "eth_getBlockByNumber", json!(["0x0", false])),
+            rpc(api, chain, "eth_getBlockByNumber", json!([height, false])),
+        )?
+    };
     let observed_chain = quantity_u64(&chain_id)?;
     if format!("evm:{observed_chain}") != *chain
         || observed_chain != fixture.execution_environment.chain_id
@@ -195,6 +235,7 @@ pub(crate) async fn verify_trident_accounts(api: &Api, fixture: &FixtureState) -
             root,
             account,
             Some(account.exists),
+            bytes_left.as_mut(),
         )
         .await?;
         let proved = proved.unwrap_or_default();
@@ -206,8 +247,13 @@ pub(crate) async fn verify_trident_accounts(api: &Api, fixture: &FixtureState) -
         verify_storage(proved.storage_root, &account.storage, &proof)?;
         slots += account.storage.len();
     }
-    let after = rpc(api, chain, "eth_getBlockByNumber", json!([height, false])).await?;
-    if after["hash"] != source["hash"] || after["stateRoot"] != source["stateRoot"] {
+    let after = primary_rpc_with_budget(
+        api, chain, "eth_getBlockByNumber", json!([height, false]), bytes_left.as_mut(),
+    ).await?;
+    if after["hash"] != source["hash"] || after["stateRoot"] != source["stateRoot"]
+        || (chain == pancake_v3::CHAIN && ["number", "parentHash", "timestamp", "baseFeePerGas"]
+            .iter().any(|&field| after[field] != source[field]))
+    {
         return Err(err("EVM_NODE_RECEIPT_REORGED"));
     }
     Ok(json!({

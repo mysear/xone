@@ -61,6 +61,9 @@ pub enum Mode {
 
 struct Bank {
     observation: Option<Observation>,
+    proofs: Value,
+    proof_reads: usize,
+    reorg_after_proofs: bool,
     pool: Pool,
     codes: Codes,
     anchor: Value,
@@ -89,6 +92,18 @@ impl Drop for Rpc {
 }
 
 impl Rpc {
+    pub fn source(&self, root: &Value, proofs: &Value, reorg: bool) {
+        let mut bank = self.bank.lock().unwrap();
+        bank.header["stateRoot"] = root.clone();
+        bank.proofs = proofs.clone();
+        bank.proof_reads = 0;
+        bank.reorg_after_proofs = reorg;
+    }
+
+    pub fn proof_reads(&self) -> usize {
+        self.bank.lock().unwrap().proof_reads
+    }
+
     pub fn observe(&self, observation: Option<Observation>) {
         self.bank.lock().unwrap().observation = observation;
     }
@@ -209,7 +224,20 @@ impl Bank {
         match method {
             "eth_chainId" => json!("0x38"),
             "eth_getBlockByNumber" if target == "0x0" => json!({"number":"0x0","hash":GENESIS}),
-            "eth_getBlockByNumber" if target == &self.header["number"] => self.header.clone(),
+            "eth_getBlockByNumber" if target == &self.header["number"] => {
+                let mut header = self.header.clone();
+                if self.reorg_after_proofs && self.proof_reads > 0 {
+                    header["hash"] = json!(format!("0x{:064x}", 919));
+                }
+                header
+            }
+            "eth_getProof" => {
+                assert_eq!(params[2], self.header["number"]);
+                let proof = &self.proofs[target.as_str().unwrap()];
+                assert_eq!(proof["address"], *target);
+                self.proof_reads += 1;
+                proof.clone()
+            }
             "eth_getTransactionCount" if target == &self.caller && params[1] == "pending" => {
                 self.pending_reads += 1;
                 if self.mode == Mode::NonceChanged && self.pending_reads > 1 {
@@ -295,6 +323,9 @@ pub async fn serve(pool: &Pool, snapshot: &SnapshotRef, codes: Codes, base_fee: 
     let b = &snapshot.block;
     let bank = Arc::new(Mutex::new(Bank {
         observation: None,
+        proofs: Value::Null,
+        proof_reads: 0,
+        reorg_after_proofs: false,
         pool: pool.clone(),
         codes,
         anchor: json!({"blockHash":b.hash,"requireCanonical":true}),

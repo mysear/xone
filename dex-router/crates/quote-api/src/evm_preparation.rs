@@ -569,6 +569,13 @@ fn check_pancake_outcome(prepared: &Prepared, quote: &Value, response: &Value) -
     Ok(())
 }
 
+#[derive(Default, serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct PreparedSimulationRequest {
+    #[serde(default)]
+    check_pancake_source_state: bool,
+}
+
 /// Explicitly execute the cached RPC-prepared transaction in the configured local bank.
 pub(super) async fn simulate(
     State(api): State<Api>,
@@ -587,15 +594,17 @@ pub(super) async fn simulate(
     .await
     .map_err(|_| failure(err("SIMULATION_TIMEOUT")))?
     .map_err(|_| failure(err("INVALID_SIMULATION_REQUEST")))?;
-    if !body.is_empty() {
-        let value: Value = serde_json::from_slice(&body)
-            .map_err(|_| failure(err("INVALID_SIMULATION_REQUEST")))?;
-        if !value.is_object() {
+    let options = if body.is_empty() {
+        PreparedSimulationRequest::default()
+    } else {
+        // Struct deserialization also accepts positional arrays. Require an
+        // object and decode it directly so duplicate flags are rejected.
+        if body.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
             return Err(failure(err("INVALID_SIMULATION_REQUEST")));
         }
-        serde_json::from_value::<super::SimulationRequest>(value)
-            .map_err(|_| failure(err("INVALID_SIMULATION_REQUEST")))?;
-    }
+        serde_json::from_slice::<PreparedSimulationRequest>(&body)
+            .map_err(|_| failure(err("INVALID_SIMULATION_REQUEST")))?
+    };
     if !api.has_evm_simulation() {
         return Err(failure(err("INDEPENDENT_SIMULATION_UNAVAILABLE")));
     }
@@ -633,6 +642,9 @@ pub(super) async fn simulate(
         .cloned()
         .ok_or_else(|| failure(err("EVM_PREPARATION_UNKNOWN_OR_REPLACED")))?;
     let input = prepared.worker_input();
+    if options.check_pancake_source_state && prepared.input.pancake_state_root.is_none() {
+        return Err(failure(err("INVALID_SIMULATION_REQUEST")));
+    }
     if let Some(root) = &prepared.input.pancake_state_root {
         // Revalidate the policy and execution commitments before spending
         // a worker slot, even when the preparation digest still matches.
@@ -647,6 +659,52 @@ pub(super) async fn simulate(
     api.check_cached_state_policy(cached.view(), cached.response(), deadline)
         .await
         .map_err(failure)?;
+    let proofs = if options.check_pancake_source_state {
+        if !backend.uses_pancake_router()
+            || !backend.matches_snapshot(&cached.view().reference, pancake_v3::GENESIS)
+        {
+            return Err(failure(err("SIMULATION_ANCHOR_MISMATCH")));
+        }
+        let config = api
+            .config
+            .config
+            .api
+            .pancake_v3_preparation
+            .as_ref()
+            .ok_or_else(|| failure(err("EVM_PREPARATION_NOT_CONFIGURED")))?;
+        let proof_deadline =
+            deadline.min(Instant::now() + Duration::from_millis(config.timeout_ms));
+        let _permit = api
+            .permits
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| failure(err("RATE_LIMITED")))?;
+        let timeout = || {
+            simulation_failure(local_simulation::Failure::new(
+                "SIMULATION_TIMEOUT",
+                "pancake_source_state",
+            ))
+        };
+        let proof = tokio::time::timeout_at(
+            proof_deadline.into(),
+            evm_receipt::verify_pancake_accounts(&api, backend.fixture()),
+        )
+        .await
+        .map_err(|_| timeout())?
+        .map_err(failure)?;
+        if Instant::now() >= proof_deadline {
+            return Err(timeout());
+        }
+        // The RPC round trip may outlive a preparation or its view.
+        current(&api, cached.view(), cached.context()).map_err(failure)?;
+        let selected = preparation::select(&api, &id).map_err(failure)?;
+        if selected.prepared().is_none_or(|p| !p.same_entry(&prepared)) {
+            return Err(failure(err("EVM_PREPARATION_REPLACED")));
+        }
+        Some(proof)
+    } else {
+        None
+    };
     api.metrics
         .simulation_started
         .fetch_add(1, Ordering::Relaxed);
@@ -684,6 +742,9 @@ pub(super) async fn simulate(
     }
     response["apiPreparationHash"] = prepared.hash.into();
     response["rpcPreparationHash"] = prepared.rpc_hash.into();
+    if let Some(proofs) = proofs {
+        response["sourceAccountProofs"] = proofs;
+    }
     match cached {
         local_simulation::Selection::ExactIn(c) => publish_simulation(&api, &id, &c, response),
         local_simulation::Selection::ExactOut(c) => {

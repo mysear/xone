@@ -75,6 +75,25 @@ The local Shanghai execution block must extend the quote block. The RPC
 state root must match the supplied anchor. This comparison does not prove
 that the account data belongs to that root.
 
+For a cryptographic check of the supplied accounts, send the following
+JSON body to the same prepared Pancake endpoint.
+
+```json
+{"checkPancakeSourceState": true}
+```
+
+The Router requests EIP-1186 proofs from the configured BSC RPC for every
+account and storage slot in the local fixture. It checks account existence,
+nonce, balance, code hash and storage values against the source header's
+state root. A missing proof or a changed source block fails the request.
+The check is optional. An empty body or `{}` keeps the local replay path.
+
+When requested, require `sourceAccountProofs` with the preparation's
+`blockHash` and `stateRoot`, account and slot counts, and authority
+`RPC_OBSERVED_HEADER_STATE_ROOT`. The Router relies on the RPC for the
+header itself. `headerHashVerified` remains false. The proofs cover the
+source state, which excludes the simulated child block and its settlement.
+
 Check `apiPreparationHash`, `rpcPreparationHash`, `bindingHash` and
 `preparedExecution` against the reviewed transaction. A successful result
 describes execution against `PROVIDED_LOCAL_STATE`. Its fee scope is

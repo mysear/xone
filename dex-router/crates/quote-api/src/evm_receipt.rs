@@ -28,7 +28,9 @@ pub(super) use native_simulation::{
     compare as compare_simulation, recheck as recheck_simulation_context,
 };
 pub(super) use rpc_fixture::refresh as refresh_simulation_fixture;
-pub(super) use source_state::{verify_trident_accounts, verify_trident_execution_context};
+pub(super) use source_state::{
+    verify_pancake_accounts, verify_trident_accounts, verify_trident_execution_context,
+};
 
 // A registered hash is tied to a single build even when this particular
 // observation is read-only. A hash-only request can precede the first receipt.

@@ -389,7 +389,8 @@ async fn pancake_preparations(with_vm: bool) {
     }
     if let Some(registrations) = registrations {
         assert_eq!(cases.len(), 4);
-        let report = run_vm(&json!({"pool":pool,"timestamp":ts/1000,"cases":cases,"wallet":true}));
+        let report = run_vm(&json!({"pool":pool,"timestamp":ts/1000,"cases":cases,
+            "wallet":true,"proofs":worker.is_some()}));
         check_vm_report(&report, &cases, &pool);
         pancake_revm::check(&selections, &tokens, &cases, &report);
         if let Some(path) = worker {
