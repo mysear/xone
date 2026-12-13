@@ -329,6 +329,22 @@ done
 
 本地回放日志按高度保存核账结果，复验重复写入、同高度替换、重启及末行写入中断。签名原文不写入网格或日志。多笔核账要求块内全部交易均为同一执行器的已绑定 LFJ 订单，最多 256 笔。日志单条记录含换行最多 65,536 字节，超过限制时整块拒绝写入。本地替换测试无法证明主网交易包含性、分叉选择或最终性。
 
+### Base 与 OP 的标准 V3 签名费用回放
+
+在仓库根目录运行，使用已有的本地 Ganache、Solidity、Uniswap V3 原版合约和 Python 估值依赖。第一个脚本创建受控的原版 SwapRouter、工厂、池及测试代币账本。第二个脚本复用该账本，为两条链分别生成 Isthmus 的源块、后继块、费用属性与金库账户。
+
+```sh
+out=$(mktemp -d "$PWD/integration/artifacts/local/op-v3.XXXXXX")
+export CARGO_TARGET_DIR="$PWD/dex-router/target"
+(cd dex-router && cargo build --locked --offline -p xone-quote-api --example arbitrum_v3_harness) &&
+node integration/tools/acceptance/arbitrum_v3.cjs "$out/source" \
+  "$CARGO_TARGET_DIR/debug/examples/arbitrum_v3_harness" --build >"$out/source.log" &&
+node integration/tools/acceptance/op_v3.cjs "$out/replay" \
+  "$CARGO_TARGET_DIR/debug/examples/arbitrum_v3_harness" "$out/source"
+```
+
+查看 `$out/replay/report.json`。每个方向都由本地 HTTP 报价和构建，临时账户签名后在历史环境执行，验证实际金额、授权、执行费、L1 数据费及运营商费。钱包回执用受控 RPC 分别提供成功和回滚分支，检查单源与双源结果、缺失项和超限拒绝。区块标识、状态根与节点响应来自测试环境，不能用于证明主网部署或最终性。
+
 ### Avalanche LFJ 与 Uniswap V3 两跳执行回放
 
 使用 Avalanche 连续解析窗口结束于高度 32,617,510 的归档。将 `archive` 指向含见证和录制 RPC 的同一轮目录。从仓库根目录执行。

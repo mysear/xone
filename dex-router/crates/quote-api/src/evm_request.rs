@@ -15,7 +15,7 @@ impl V3SignedRequest {
     // Only the result goes back to the caller. The freshly simulated template
     // (including its fee evidence) must match the original unsigned build.
     pub(super) fn verify(
-        self,
+        &self,
         tx: &xone_execution_plan::Transaction,
         build: &Value,
     ) -> Result<Value> {
@@ -35,6 +35,13 @@ impl V3SignedRequest {
             "transactionHash":self.transaction_hash, "caller":tx.from,
             "signatureVerified":true, "submitted":false, "ready":false, "productionReady":false
         }))
+    }
+
+    pub(super) fn into_op(self) -> super::local_simulation::SignedOpRequest {
+        super::local_simulation::SignedOpRequest {
+            transaction_hash: self.transaction_hash,
+            signed_wire: self.signed_transaction,
+        }
     }
 }
 

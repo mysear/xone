@@ -1,6 +1,6 @@
-import {evmRegistrationPreview,evmRegistrationRequestSigned,evmPreparationMatches,v3BuildMatches,v3ReceiptWire,encodeTransactionTemplate,
+import {evmRegistrationPreview,evmRegistrationRequestSigned,evmPreparationMatches,v3BuildMatches,v3ReceiptWire,encodeTransactionTemplate,isOpV3Chain,
   evmPreparationPools,evmPreparedEvidenceMatches,preparedReviewMatches,preparedSignatureRequest,
-  directV2PreparationMatches,directV2ArchivedPreparationMatches,directV2PreparationPool} from './model.js?v=base-slipstream';
+  directV2PreparationMatches,directV2ArchivedPreparationMatches,directV2PreparationPool} from './model.js?v=v3-op-witness';
 import {keccak256,v3WireHash} from './keccak.js?v=v3-receipt';
 
 async function request(provider,method,params=[]){
@@ -193,7 +193,8 @@ async function v3Preflight(provider,template,quote,chain,checkCurrent,expiresAtM
   const {transaction:{from,to},transactionContext:ctx,executor,costs}=template;
   verify(await v3BuildMatches(template,quote,from,chain));
   checkCurrent();
-  const snapshot=quote.snapshotRef.block,proof=costs.arbitrumFeeEstimate?.anchor;
+  const op=ctx.chain_id===10 || ctx.chain_id===8453;
+  const snapshot=quote.snapshotRef.block,proof=op?template.sourceAnchor:costs.arbitrumFeeEstimate?.anchor;
   const isHash=h=>typeof h==='string' && /^0x[0-9a-f]{64}$/.test(h) && BigInt(h)!==0n;
   verify(snapshot.chain_key===quote.chainKey && Number.isSafeInteger(snapshot.number_or_slot) &&
     snapshot.number_or_slot>0 && Number.isSafeInteger(snapshot.timestamp_ms) && snapshot.timestamp_ms>0 &&
@@ -233,7 +234,11 @@ async function v3Preflight(provider,template,quote,chain,checkCurrent,expiresAtM
   ]);
   checkCurrent();
   const limit=BigInt(template.approvalForMaximumInput.requiredInput),expected=v3ReturnData(template);
-  const reserve=BigInt(ctx.gas_limit)*BigInt(ctx.gas_price)+BigInt(costs.l1DataNative??0);
+  // Historical OP prices bind a particular H -> H+1. Never apply the old
+  // funding cap to a newer head, or fall back to an execution-only budget.
+  const reserve=op?BigInt(template.preSignatureFeeReserve.maximumTotalFeeNative):
+    BigInt(ctx.gas_limit)*BigInt(ctx.gas_price)+BigInt(costs.l1DataNative??0);
+  if(op) verify(number===height && template.preSignatureFeeReserve.sourceBalanceCoversUpperBound===true);
   verify(code==='0x' && rpcInteger(nonce)===BigInt(ctx.nonce) && rpcInteger(next)===BigInt(ctx.nonce) &&
     rpcInteger(balance,256)>=reserve && tokenQuantity(funds)>=limit && tokenQuantity(allowance)>=limit &&
     typeof output==='string' && output.length===expected.length && output.toLowerCase()===expected);
@@ -516,6 +521,10 @@ export function checkedV3Wire(template,wire){
   verify(typeof wire==='string' && wire.length<=262146 && /^0x(?:[0-9a-f]{2})+$/i.test(wire));
   wire=wire.toLowerCase();
   const ctx=template.transactionContext,typed=ctx.max_priority_fee_per_gas!==undefined;
+  if(ctx.chain_id===10 || ctx.chain_id===8453){
+    const cap=template.preSignatureFeeReserve;
+    verify(cap?.sourceBalanceCoversUpperBound===true && (wire.length-2)/2<=cap.maximumSignedEnvelopeBytes);
+  }
   const start=typed?4:2;
   function payloadOffset(data){
     const tag=parseInt(data.slice(start,start+2),16);
@@ -596,6 +605,15 @@ export async function signV3Template(provider,template,quote,chain,current){
   try{
     const block=await bounded(review,10000);
     const signed=await bounded(sign,60000);
+    if(build.preSignatureFeeReserve){
+      // The signature prompt may outlive H. Recheck the unsigned call and
+      // funding only, never forwarding signed bytes to either RPC endpoint.
+      await bounded(async()=>{
+        const final=await v3Preflight(provider,...snapshot,check,expires);
+        verify(final.hash===block.hash);
+        await wallet();
+      },10000);
+    }
     return {...signed,...block};
   }finally{
     closed=true;
@@ -823,7 +841,7 @@ export function checkEvmBlockBalances(rows,binding,before,after,nonce,fee,amount
 const validHash=x=>typeof x==='string' && /^0x[0-9a-f]{64}$/.test(x) && BigInt(x)!==0n;
 
 function checkSameV3Header(first,header){
-  verify(['number','hash','parentHash','timestamp','stateRoot','baseFeePerGas','gasUsed','gasLimit',
+  verify(['number','hash','parentHash','timestamp','stateRoot','baseFeePerGas','gasUsed','gasLimit','miner',
     'transactionsRoot','receiptsRoot','withdrawalsRoot','blobGasUsed','excessBlobGas','parentBeaconBlockRoot']
     .every(k=>header[k]===first[k]));
   if(first.transactions!==undefined || header.transactions!==undefined)
@@ -966,7 +984,7 @@ async function inspectEvmReceipt(provider,template,quote,hash,check,observe,proo
   const [[network,genesis,reference],previous,canonical]=await Promise.all([anchors(),block(number-1n),block(number)]);
   verify(network===id && genesis.hash===origin.hash && genesis.number===origin.number &&
     [[reference,anchor],[previous,parent],[canonical,mined]].every(([a,b])=>
-      ['hash','number','timestamp','parentHash','stateRoot','baseFeePerGas','gasUsed','gasLimit'].every(k=>a[k]===b[k])) &&
+      ['hash','number','timestamp','parentHash','stateRoot','baseFeePerGas','gasUsed','gasLimit','miner'].every(k=>a[k]===b[k])) &&
     Array.isArray(canonical.transactions) && canonical.transactions.length===mined.transactions.length &&
     mined.transactions.every((id,i)=>canonical.transactions[i]===id));
   const result={...settlement,hash,blockHash:mined.hash,blockNumber:String(number),
@@ -976,16 +994,19 @@ async function inspectEvmReceipt(provider,template,quote,hash,check,observe,proo
 
 async function inspectV3Receipt(provider,template,quote,chain,hash,check,observe){
   verify(validHash(hash) && await v3BuildMatches(template,quote,template.transaction.from,chain));
-  const proof=template.costs.arbitrumFeeEstimate?.anchor;
+  const op=isOpV3Chain(quote.chainKey)?await import('./v3-op-fees.js'):null;
+  const proof=op?template.sourceAnchor:template.costs.arbitrumFeeEstimate?.anchor;
   return inspectEvmReceipt(provider,template,quote,hash,check,observe,proof,({tx,receipt,mined,rows,index,before,after})=>{
-    const fee=v3ReceiptFee(template,tx,receipt,mined);
+    const execution=v3ReceiptFee(template,tx,receipt,mined);
     const success=receipt.status==='0x1',binding=quote.executionBinding;
     checkEvmBlockReceipts(mined,rows,receipt,index);
+    const charges=op?op.v3OpReceiptFees(template,mined,receipt,rows[index],execution):{feeWei:String(execution)};
     if(success) verify(rpcInteger(mined.timestamp)<=BigInt(Math.floor(template.expiresAtMs/1000)));
     const amounts=success?v3SwapAmounts(template,binding.recipient,receipt.logs,rows.length>1?chain:null):{spent:0n,received:0n};
-    checkEvmBlockBalances(rows,binding,before,after,BigInt(template.transactionContext.nonce),fee,amounts);
+    const debit=BigInt(charges.payerNetDebitWei??charges.feeWei);
+    checkEvmBlockBalances(rows,binding,before,after,BigInt(template.transactionContext.nonce),debit,amounts);
     const {spent,received}=amounts;
-    return {status:success?'SUCCESS':'REVERTED',spent:String(spent),received:String(received),feeWei:String(fee),
+    return {status:success?'SUCCESS':'REVERTED',spent:String(spent),received:String(received),...charges,
       unusedInput:String(BigInt(template.approvalForMaximumInput.requiredInput)-spent)};
   });
 }
@@ -1243,10 +1264,11 @@ async function inspectEvmWitness(providers,template,quote,hash,previous,check,in
 
 export async function reviewV3Witness(primary,witness,template,quote,chain,hash,current,previous=null){
   verify(primary!==witness && [primary,witness].every(p=>typeof p?.request==='function'));
-  return timedV3Review(current,check=>{
+  return timedV3Review(current,async check=>{
     const [build,q,view,prior]=structuredClone([template,quote,chain,previous]);
     return inspectEvmWitness([primary,witness],build,q,hash,prior,check,
-      (provider,observe)=>inspectV3Receipt(provider,build,q,view,hash,check,observe));
+      (provider,observe)=>inspectV3Receipt(provider,build,q,view,hash,check,observe),
+      isOpV3Chain(q.chainKey)?(await import('./v3-op-fees.js')).opFeeFields:[]);
   });
 }
 

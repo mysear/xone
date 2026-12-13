@@ -1,5 +1,5 @@
 import {createWalletRegistry,connectWallet,signPreparedTransaction} from './wallet.js';
-import {pancakeTrackedPageMatches, pancakeReceiptRequest, pancakeReceiptText, pancakeRegistration, pancakeRegisteredPoolsMatch, evmRegistrationRecord, observationMatches, evmRegistrationFees, evmRegistrationRequest, evmRegistrationPreview, evmRegistrationRequestSigned, evmRegistrationResult, evmTrackedPageMatches, evmReceiptText, evmReceiptStates, receiptStates as states, trackedPageMatches, receiptUpdateMatches, solanaReceiptSource, executionBindingMatches, executionBindingRows, headPolicy, encodeQuoteRequest, parseQuoteResponse, quoteFreshnessMatches, quoteFreshnessRows, quoteRequest, quoteStateMessage, quoteBudgetText, retryAfterSeconds, quoteVerificationMatches, quoteFeesMatch, quoteFeeRows, sharedSingleRouteRows, orderedSingleRouteRows, solanaSingleRouteRows, quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, v3BuildAvailable, v3BuildMatches, tridentBuildAvailable, tridentBuildMatches, singleBuildAvailable, singleBuildMatches, encodeTransactionTemplate, estimateCandidatePools, poolQuoteModes, poolCombinationText, poolSnapshotPath, poolSnapshotMatches, snapshotView, snapshotHistoryGaps, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, solanaPreparationMatches, solanaPriorityText, solanaAtomicPreparationAvailable, solanaAtomicPreparationMatches, solanaAtomicSimulationAvailable, preparedReviewMatches, preparedSignatureRequest, preparedSignatureMatches, directV2PreparationPool, directV2PreparationMatches, evmPreparationPools, evmPreparationMatches, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, router02FailureText, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=solana-receipt-witness';
+import {pancakeTrackedPageMatches, pancakeReceiptRequest, pancakeReceiptText, pancakeRegistration, pancakeRegisteredPoolsMatch, evmRegistrationRecord, observationMatches, evmRegistrationFees, evmRegistrationRequest, evmRegistrationPreview, evmRegistrationRequestSigned, evmRegistrationResult, evmTrackedPageMatches, evmReceiptText, evmReceiptStates, receiptStates as states, trackedPageMatches, receiptUpdateMatches, solanaReceiptSource, executionBindingMatches, executionBindingRows, headPolicy, encodeQuoteRequest, parseQuoteResponse, quoteFreshnessMatches, quoteFreshnessRows, quoteRequest, quoteStateMessage, quoteBudgetText, retryAfterSeconds, quoteVerificationMatches, quoteFeesMatch, quoteFeeRows, sharedSingleRouteRows, orderedSingleRouteRows, solanaSingleRouteRows, quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, v3BuildAvailable, v3BuildMatches,isOpV3Chain,v3SignedFeesMatch,v3SignedWireDigest, tridentBuildAvailable, tridentBuildMatches, singleBuildAvailable, singleBuildMatches, encodeTransactionTemplate, estimateCandidatePools, poolQuoteModes, poolCombinationText, poolSnapshotPath, poolSnapshotMatches, snapshotView, snapshotHistoryGaps, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, solanaPreparationMatches, solanaPriorityText, solanaAtomicPreparationAvailable, solanaAtomicPreparationMatches, solanaAtomicSimulationAvailable, preparedReviewMatches, preparedSignatureRequest, preparedSignatureMatches, directV2PreparationPool, directV2PreparationMatches, evmPreparationPools, evmPreparationMatches, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, router02FailureText, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=v3-op-witness';
 const $ = id => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 const state = {metadata:{chains:[]}, optionsSeq:0, quoteSeq:0, prepareSeq:0, estimating:false, estimate:null, quote:null, preparation:null, transactionTemplate:null, independent:null, independentAbort:null, timer:null, debounce:null, optionsAbort:null, quoteAbort:null, prepareAbort:null};
@@ -237,7 +237,7 @@ function renderPools() {
       return e.evmPreparation?'可准备待签名交易（原路由器或 DirectV2）':'可准备待签名交易（DirectV2 单池）';
     }
     if (e?.preparation || e?.evmPreparation) return '可准备待签名交易';
-    return e?.v3LocalBuild?'可本地模拟 V3 交易模板':pool.capabilities?.executionBlocker||'执行未接入';
+    return e?.v3LocalBuild?(isOpV3Chain(c.chainKey)?'可构建 V3 历史回放模板':'可本地模拟 V3 交易模板'):pool.capabilities?.executionBlocker||'执行未接入';
   };
   $('poolTable').innerHTML=pools.length?`<table><thead><tr><th>协议</th><th>池快照</th><th>Adapter</th><th>协议视图 / 能力</th><th>Token0</th><th>Token1</th><th>报价模式</th><th>状态</th><th>Pool</th></tr></thead><tbody>${pools.map(p=>`<tr><td>${esc(p.protocol)}</td><td>${snapshotButton(p)}</td><td>${esc(p.adapterVersion)}</td><td>${esc(p.protocolViewId||'—')}<br>${esc(p.capabilities?.modelVersion||'—')}<br>${esc(executionLabel(p))}</td><td>${esc(p.token0)}</td><td>${esc(p.token1)}</td><td>${modesCell(p)}</td><td>${esc(p.available?'可用':p.unavailableReason||'不可用')}</td><td>${esc(p.poolId)}</td></tr>`).join('')}</tbody></table>`:'<p class="muted">当前链没有已发布池。</p>';
 }
@@ -250,6 +250,9 @@ function modes() {
   const v3=$('v3LocalTemplate');
   const showV3=evm && $('quoteVerification').value==='FAST' && chain().pools?.some(p=>p.available && p.execution?.v3LocalBuild);
   v3.closest('label').hidden=!showV3;
+  $('v3TemplateHint').textContent=isOpV3Chain(chain()?.chainKey)?
+    '构建 Uniswap V3 历史回放模板（签名前仅预留费用，签名后本地模拟，不广播）':
+    '本地模拟并构建 Uniswap V3 交易模板（使用服务端模拟费率，可选钱包签名，不广播）';
   if (!showV3) v3.checked=false;
   $('evmFeeOptions').hidden=!evm || v3.checked;
   const direct=$('directV2Choice');
@@ -433,7 +436,7 @@ function updateExecutionButton() {
   const button=$('prepareButton');
   button.disabled=state.estimating || !chain()?.ready;
   const quote=state.quote||state.estimate;
-  button.textContent=$('v3LocalTemplate').checked?'模拟并构建 V3 模板':useDirectV2(quote)?'准备 DirectV2 交易':templateValidator(quote)?'构建交易模板':
+  button.textContent=$('v3LocalTemplate').checked?(isOpV3Chain(quote?.chainKey)?'构建 V3 历史回放模板':'模拟并构建 V3 模板'):useDirectV2(quote)?'准备 DirectV2 交易':templateValidator(quote)?'构建交易模板':
     preparationAvailable(quote)?'检查执行账户':'获取交易报价';
 }
 function showQuoteStateFailure(message) {
@@ -653,7 +656,7 @@ async function prepareTrade(reviewFees=false){
     if (requestedV3 && validateTemplate!==v3BuildMatches) throw new Error('本地模拟要求所有路线均使用同一工厂的标准 Uniswap V3 SwapRouter。');
     if (validateTemplate) {
       const localV3=validateTemplate===v3BuildMatches;
-      $('preparation').textContent=localV3?'正在本地模拟 V3 交易并核对模板…':'正在构建交易模板并核对报价区块…';
+      $('preparation').textContent=localV3 && !isOpV3Chain(q.chainKey)?'正在本地模拟 V3 交易并核对模板…':'正在构建交易模板并核对报价区块…';
       const template=await request(`/v1/quotes/${encodeURIComponent(q.quoteId)}/build`,{
         method:'POST',body:localV3?JSON.stringify({checkV3LocalSimulation:true}):'{}',signal:controller.signal,quoteChainKey:q.chainKey
       });
@@ -667,6 +670,10 @@ async function prepareTrade(reviewFees=false){
       $('downloadButton').textContent='下载交易模板';
       $('downloadButton').disabled=false;
       if (localV3) {
+        const reserve=template.preSignatureFeeReserve;
+        const feeLimit=reserve?
+          `L1 数据费上限 ${reserve.maximumL1DataFeeNative} wei · 运营费上限 ${reserve.maximumOperatorFeeNative} wei · 总费用预留 ${reserve.maximumTotalFeeNative} wei`:
+          '另需核实链上附加费用';
         $('v3WalletReview').hidden=false;
         const router=v3SignedRouter(template);
         if(router){
@@ -675,7 +682,7 @@ async function prepareTrade(reviewFees=false){
           const {caller,recipient,sellToken,buyToken}=q.executionBinding;
           const cap=BigInt(ctx.gas_price)*BigInt(ctx.gas_limit);
           const tip=ctx.max_priority_fee_per_gas==null?'':' · 优先费上限 '+ctx.max_priority_fee_per_gas+' wei/Gas';
-          $('v3SignTerms').textContent=`网络 ${q.chainKey} · 付款人 ${caller} · 收款人 ${recipient} · 目标 ${tx.to} · 最高支出 ${approval.requiredInput}（${sellToken}） · 最低到账 ${q.minBuyAmount}（${buyToken}），均为最小单位 · nonce ${ctx.nonce} · Gas 上限 ${ctx.gas_limit} · 最高单价 ${ctx.gas_price} wei/Gas${tip} · Gas 费上限 ${cap} wei（另需核实链上附加费用） · 截止 ${new Date(Math.floor(q.validity.expiresAtMs/1000)*1000).toISOString()}`;
+          $('v3SignTerms').textContent=`网络 ${q.chainKey} · 付款人 ${caller} · 收款人 ${recipient} · 目标 ${tx.to} · 最高支出 ${approval.requiredInput}（${sellToken}） · 最低到账 ${q.minBuyAmount}（${buyToken}），均为最小单位 · nonce ${ctx.nonce} · Gas 上限 ${ctx.gas_limit} · 最高单价 ${ctx.gas_price} wei/Gas${tip} · Gas 费上限 ${cap} wei（${feeLimit}） · 截止 ${new Date(Math.floor(q.validity.expiresAtMs/1000)*1000).toISOString()}`;
           $('v3SignedPanel').hidden=false;
           $('v3SignedPanel').disabled=false;
         }
@@ -683,6 +690,10 @@ async function prepareTrade(reviewFees=false){
         $('independentButton').disabled=false;
         const {transaction,approvalForMaximumInput,routeLimits,fees,costs}=template;
         const limits=routeLimits.map((leg,i)=>`路线 ${i+1} 最高扣款 ${leg.maxInput}、最低到账 ${leg.minOutput}`).join(' · ');
+        if(reserve){
+          $('preparation').textContent=`V3 历史回放模板 · 未签名、未模拟、未广播 · 区块 ${template.sourceAnchor.block_number} → ${template.executionEnvironment.block_number} · 执行器 ${transaction.to} · 授权待核对 · ${limits}（最小单位） · 执行费上限 ${reserve.maximumExecutionFeeNative} wei · ${feeLimit}。签名后按历史区块复算，实际链费可能变化。`;
+          return;
+        }
         const posting=costs.l1DataNative==null?'':` · L1 数据费估计 ${costs.l1DataNative} wei`;
         $('preparation').textContent=`V3 本地模拟通过 · 未签名、未广播 · 区块 ${template.snapshotRef.block.number_or_slot} · 执行器 ${transaction.to} · 收款方 ${q.executionBinding.recipient} · 本地授权覆盖最高扣款 ${approvalForMaximumInput.requiredInput} · ${limits}（最小单位） · 执行费 ${fees.evmFeeWei} wei${posting} · 仅基于提供的本地状态，仍需核验实时状态和完整链费。`;
         return;
@@ -1545,7 +1556,7 @@ async function reviewV3Template(q,template,signed=false){
     if(provider.on && provider.removeListener){
       for(const event of walletEvents) provider.on(event,listener(event));
     }
-    const {verifyV3WalletTemplate,signV3Template,checkedV3Wire}=await import('./evm-wallet.js?v=v3-wallet-signature');
+    const {verifyV3WalletTemplate,signV3Template,checkedV3Wire}=await import('./evm-wallet.js?v=v3-op-witness');
     if(!checkCurrent()) throw new Error('交易条件已变化');
     const block=wallet?await signV3Template(provider,template,q,chain(),checkCurrent):
       await verifyV3WalletTemplate(provider,template,q,chain(),checkCurrent);
@@ -1554,6 +1565,8 @@ async function reviewV3Template(q,template,signed=false){
     if(signed){
       if(wallet) wire=block.signedTransaction;
       const transactionHash=checkedV3Wire(template,wire),buildHash=template.buildHash;
+      const op=isOpV3Chain(q.chainKey);
+      const wireHash=op?await v3SignedWireDigest(wire):null;
       if(wallet && block.transactionHash!==transactionHash) throw new Error();
       if(!checkCurrent() || coolingDown()) throw new Error();
       status.textContent='正在向已确认的 Router 发送签名原文核验…';
@@ -1567,6 +1580,10 @@ async function reviewV3Template(q,template,signed=false){
       const reply=await pending;
       const expected={quoteId:q.quoteId,buildHash,transactionHash,caller:template.transaction.from,
         signatureVerified:true,submitted:false,ready:false,productionReady:false};
+      if(op){
+        if(!v3SignedFeesMatch(template,reply?.opFees,wireHash)) throw new Error();
+        expected.opFees=reply.opFees;
+      }
       if(!checkCurrent() || !reply || Object.keys(reply).length!==Object.keys(expected).length ||
           !Object.entries(expected).every(([key,value])=>reply[key]===value)) throw new Error();
       validateQuoteView(q);
@@ -1576,7 +1593,9 @@ async function reviewV3Template(q,template,signed=false){
         $('v3SignedDownload').disabled=false;
       }
       setV3ReceiptHash(transactionHash);
-      status.textContent=`签名核验通过 · 交易哈希 ${transactionHash} · 钱包复核区块 ${block.number} · 未广播，完整链费仍需核实。`;
+      const f=reply.opFees;
+      const detail=op?`历史模拟执行费 ${f.evmFeeWei} wei · L1 数据费 ${f.l1DataFeeWei} wei · 运营费 ${f.operatorFeeWei} wei · 合计 ${f.totalChargedWei} wei · 付款人净扣款 ${f.payerNetDebitWei} wei`:'完整链费仍需核实';
+      status.textContent=`签名核验通过 · 交易哈希 ${transactionHash} · 钱包复核区块 ${block.number} · 未广播，${detail}。`;
       return;
     }
     status.textContent=`钱包节点只读复核通过 · 区块 ${block.number} · ${block.hash} · 仅适用于该区块，未签名、未广播，完整链费仍需核实。`;
@@ -1972,7 +1991,7 @@ v3Check.addEventListener('click',async()=>{
     }
     if(provider.on && provider.removeListener) for(const event of walletEvents) provider.on(event,onChange);
     v3Status.textContent=options?'正在向两个节点核账并检查 finalized 标签…':'正在向钱包节点查询回执与历史状态…';
-    const {reviewV3Receipt,reviewV3Witness}=await import('./evm-wallet.js?v=v3-moving-head');
+    const {reviewV3Receipt,reviewV3Witness}=await import('./evm-wallet.js?v=v3-op-witness');
     if(!current()) throw new Error();
     const r=options
       ?await reviewV3Witness(provider,receiptWitness(options.url,controller.signal),template,quote,view,hash,current,options.previous)
@@ -1983,7 +2002,9 @@ v3Check.addEventListener('click',async()=>{
     v3Status.textContent=r.status==='PENDING'
       ? summary+(options?witnessSummary(r):pendingSummary(r,false))
       : summary+' · '+(r.status==='SUCCESS'?'执行成功':'交易已回滚')+
-        settlementSummary(r,b)+(options?witnessSummary(r):' · 尚未确认最终性。');
+        settlementSummary(r,b,isOpV3Chain(quote.chainKey))+
+        (isOpV3Chain(quote.chainKey)?` · 执行费 ${r.executionFeeWei} wei · L1 数据费 ${r.l1FeeWei} wei · 运营费 ${r.operatorFeeWei} wei`:'')+
+        (options?witnessSummary(r):' · 尚未确认最终性。');
   }catch{
     if(seq===v3ReceiptSeq) v3Status.textContent=!validated?'核账包无效或与原文件摘要不符。':
       options?'双节点核账失败，请检查节点是否可用、支持跨域与历史查询，且提供一致的区块和交易状态。请稍后重查，避免重复提交。':

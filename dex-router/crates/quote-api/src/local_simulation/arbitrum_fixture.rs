@@ -6,14 +6,23 @@ use xone_simulation::{evm_fixture::ARBITRUM_V3_SIMULATOR_VERSION, worker::LocalS
 
 pub fn load(dir: &Path, tier: Option<u64>) -> (xone_config::ConfigSnapshot, Snapshot) {
     let config = xone_config::load(dir.join("config-test.yaml"), "dex-router").unwrap();
-    assert!(config
-        .config
-        .simulation
-        .arbitrum_fee_rpc_url
-        .as_deref()
-        .is_some_and(|url| url.starts_with("http://127.0.0.1:")));
     let bundle: LocalSimulationBundle =
         serde_json::from_slice(&fs::read(dir.join("bundle.json")).unwrap()).unwrap();
+    let fee_rpc = config.config.simulation.arbitrum_fee_rpc_url.as_deref();
+    if bundle.op_attributes_calldata.is_some() {
+        assert!(fee_rpc.is_none());
+        assert!(matches!(
+            bundle.fixture.state_anchor.chain_key.as_str(),
+            "evm:10" | "evm:8453"
+        ));
+        assert_eq!(bundle.fixture.execution_environment.fork, "op-isthmus");
+        assert!(config.config.chains.iter().all(|c| c
+            .rpc_urls
+            .iter()
+            .all(|u| u.starts_with("http://127.0.0.1:"))));
+    } else {
+        assert!(fee_rpc.is_some_and(|url| url.starts_with("http://127.0.0.1:")));
+    }
     let mut pools: Vec<Pool> =
         serde_json::from_slice(&fs::read(dir.join("pools.json")).unwrap()).unwrap();
     pools.sort_by_key(|pool| pool.fee_numerator);
@@ -45,10 +54,17 @@ pub fn load(dir: &Path, tier: Option<u64>) -> (xone_config::ConfigSnapshot, Snap
 }
 
 pub async fn listen(dir: &Path) -> TcpListener {
+    let bundle: LocalSimulationBundle =
+        serde_json::from_slice(&fs::read(dir.join("bundle.json")).unwrap()).unwrap();
+    let simulator = if bundle.op_attributes_calldata.is_some() {
+        "provided-local-state/op-signed-v1"
+    } else {
+        ARBITRUM_V3_SIMULATOR_VERSION
+    };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let ready = serde_json::json!({
         "url":format!("http://{}",listener.local_addr().unwrap()),
-        "simulator":ARBITRUM_V3_SIMULATOR_VERSION
+        "simulator":simulator
     });
     fs::write(dir.join("ready.tmp"), ready.to_string()).unwrap();
     fs::rename(dir.join("ready.tmp"), dir.join("ready.json")).unwrap();

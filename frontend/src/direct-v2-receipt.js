@@ -2,6 +2,7 @@ import {keccak256} from './keccak.js';
 import {checkEvmBlockReceipts} from './evm-wallet.js';
 import {checkedType2Fee} from './router02-receipt.js';
 import {verifyDirectV2Signer} from './direct-v2-signer.js';
+import {opFeeFields,opReceiptCharges} from './v3-op-fees.js';
 
 const topic=text=>keccak256('0x'+Array.from(text,c=>c.charCodeAt(0).toString(16)).join(''));
 const transfer=topic('Transfer(address,address,uint256)');
@@ -31,8 +32,6 @@ function checkBloom(row){
   verify(row.logsBloom==='0x'+bloom.toString(16).padStart(512,'0'));
 }
 
-const opFeeFields=['l1Fee','operatorFee','operatorFeeScalar','operatorFeeConstant',
-  'l1GasPrice','l1GasUsed','l1BlobBaseFee','l1BaseFeeScalar','l1BlobBaseFeeScalar','l1FeeScalar','daFootprintGasScalar'];
 export const directReceiptFields=Object.freeze([...opFeeFields,'logsBloom']);
 
 // Jovian fees are receipt observations, cross-checked against the payer's
@@ -47,11 +46,7 @@ function networkFees(p,r,target,execution,before,after,pancake){
         (r.operatorFeeScalar===undefined || r.operatorFeeConstant===undefined))){
       throw Error('DirectV2 回执缺少 L1 数据费或运营费证据。');
     }
-    l1=integer(r.l1Fee);
-    if(r.operatorFeeScalar!==undefined || r.operatorFeeConstant!==undefined){
-      operator=integer(r.operatorFeeConstant,64)+integer(r.operatorFeeScalar,32)*integer(r.gasUsed,64)*100n;
-      if(r.operatorFee!==undefined)verify(integer(r.operatorFee)===operator);
-    }else operator=integer(r.operatorFee);
+    ({l1,operator}=opReceiptCharges(r,'op-jovian'));
     verify(l1<=BigInt(p.opFees.l1_fee_upper_bound) && operator<=BigInt(p.opFees.operator_fee));
   }
   const total=execution+l1+operator;

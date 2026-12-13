@@ -2699,6 +2699,14 @@ Base 高度 63,180,533 的 WETH/USDC Slipstream 新增[单池执行器](dex-rout
 
 [回执、生命周期和配置单测](integration/artifacts/local/execution-round109.Xyiiok/f109unit.log)通过 40 项，[准备、独立模拟、失败费用及交易生命周期](integration/artifacts/local/execution-round109.Xyiiok/f109api.log)通过 29 项，另有上述 12 格专项 1 项通过。已复核本轮 Rust 改动行格式，配置及交易生命周期文件的旧格式差异保留。
 
+### 真实兑换第一百一十轮（2026-12-14）
+
+[Base 和 OP 标准 V3 签名费用](integration/README.md#base-与-op-的标准-v3-签名费用回放)接入原版 SwapRouter 的历史模板。两条链必须提供费用属性、状态根和基础费。签名前按完整编码长度预留执行、L1 数据及运营商费用，签名后核对交易原文和授权，在绑定的后继块环境重放。前端核对钱包节点的区块、资金、费用上限与回执；付款人同时是费用接收方时，按扣除返还后的净额对账。
+
+[新生成账本](integration/artifacts/local/execution-round110.gFoTTV/i110fresh/replay/report.json)和[复用旧账本](integration/artifacts/local/execution-round110.gFoTTV/i110paired/replay/report.json)分别通过同一批 16 格。每链双向 ExactIn、ExactOut 各验证传统和 EIP-1559 交易。ExactIn 支出 1,000,000 到账 996,999，ExactOut 支出 1,003,012 到账 1,000,000。EIP-1559 上限 50,000,000 wei/Gas，实际单价 22,000,000 wei/Gas。前端单测 174 项通过、16 项跳过，Arbitrum 单池和拆单浏览器回归通过。Rust 专项 24 项通过，14 项依赖额外输入的用例默认忽略，本轮 Rust 改动行格式检查通过。
+
+本轮使用 Isthmus 受控费用上下文与本地部署的原合约运行码。签名后的成功执行由本地模拟器核验，单源及双源成功和回滚回执使用合成节点响应。没有向公链广播，未验证主网实际路由部署或结算。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

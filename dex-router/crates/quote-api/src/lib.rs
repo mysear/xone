@@ -2648,7 +2648,10 @@ async fn build_transaction(
         }
     }
     let shared = explicit_candidate || request.execution_selection_hash.is_some();
-    let op_shared = if explicit_candidate && !request.check_evm_simulation {
+    // Historical OP calls need the exact signed bytes to measure data fees.
+    // Prepare a reserve first, without claiming a successful unsigned replay.
+    let op_template = if (explicit_candidate || local_v3.is_some()) && !request.check_evm_simulation
+    {
         let selected = load_simulation_quote(&api, &id)?;
         api.evm_simulation_for(&selected.context().chain_key)
             .filter(|backend| backend.has_op_source())
@@ -2663,7 +2666,7 @@ async fn build_transaction(
         }
         return trident_execution::build_checked(&api, &id, deadline).await;
     }
-    if (shared || verified_router || local_v3.is_some()) && op_shared.is_none() {
+    if (shared || verified_router || local_v3.is_some()) && op_template.is_none() {
         let Json(evidence) = run_simulation(
             &api,
             &id,
@@ -2733,7 +2736,7 @@ async fn build_transaction(
         }
         return Ok(Json(response));
     }
-    if op_shared.is_none() {
+    if op_template.is_none() {
         if let Some(response) = v4_execution::build(&api, &id, deadline)
             .await
             .map_err(failure)?
@@ -2753,8 +2756,8 @@ async fn build_transaction(
             return Ok(Json(response));
         }
     }
-    let op_build = if op_shared.is_some() {
-        op_shared
+    let op_build = if op_template.is_some() {
+        op_template
     } else if api.has_evm_simulation() {
         let selected = load_simulation_quote(&api, &id)?;
         api.evm_simulation_for(&selected.context().chain_key)
@@ -2818,8 +2821,44 @@ async fn build_transaction(
             response[field] = candidate_hash.into();
             response["sharedBasisPlanHash"] = basis;
         }
+        if let Some(bound) = &local_v3 {
+            admission.check_cached(&api, &id)?;
+            router_build::attach_op_v3(&mut response, current.response(), bound)
+                .map_err(failure)?;
+        }
         router_build::finish(&current, &mut response, None, explicit_candidate)
             .map_err(failure)?;
+        if let Some(signed) = request.check_v3_signed {
+            let bound = local_v3
+                .as_ref()
+                .ok_or_else(|| failure(err("INVALID_BUILD_REQUEST")))?;
+            let mut verified = signed
+                .verify(&bound.transaction, &response)
+                .map_err(failure)?;
+            let Json(replay) = run_simulation(
+                &api,
+                &id,
+                deadline,
+                SimulationRequest {
+                    signed_op_transaction: Some(signed.into_op()),
+                    ..Default::default()
+                },
+            )
+            .await?;
+            admission.check_cached(&api, &id)?;
+            verified["opFees"] = router_build::signed_op_v3_fees(
+                &response,
+                &replay,
+                bound,
+                &verified["transactionHash"],
+            )
+            .map_err(failure)?;
+            if Instant::now() >= deadline {
+                return Err(failure(err("BUDGET_EXHAUSTED")));
+            }
+            router_build::check_fresh(&current).map_err(failure)?;
+            return Ok(Json(verified));
+        }
         return Ok(Json(response));
     }
     if !shared && !verified_router && !request.check_evm_simulation {
@@ -3774,8 +3813,13 @@ async fn quote_options(
                     entry["execution"]["evmIndependentLocalSimulation"] = true.into();
                     if let Some(executor) = v3_executor.filter(|e| {
                         admission.allows_verification("FAST")
-                            && matching_backend.is_some_and(|backend| !backend.has_op_source())
-                            && api.config.config.simulation.evm_allowed_targets(&configured.key)
+                            && matching_backend
+                                .is_some_and(|backend| backend.supports_v3_template())
+                            && api
+                                .config
+                                .config
+                                .simulation
+                                .evm_allowed_targets(&configured.key)
                                 .contains(&e.target)
                     }) {
                         entry["execution"]["v3LocalBuild"] = router_build::describe_v3(pool, executor)

@@ -520,6 +520,10 @@ Ethereum 主网 Osaka、BPO1 和 BPO2 使用声明 `osaka` 的状态文件，并
 
 在固定历史 OP Mainnet 或 Base 状态中，`v3_executor` 和 `mixed_executor` 可与 `op_attributes_calldata` 一起使用。仿真要求与当前报价绑定的完整签名交易，以及状态文件中的费用角色账户和原生属性。构建响应给出待签名模板和费用预留。签名仿真可取得实际执行费、数据费和适用的 operator fee，权限级别为历史本地执行。
 
+对原版 V3 SwapRouter 使用 `checkV3LocalSimulation` 时，这两条链要求提供源块状态根、基础费和 OP 属性。模板的 `chainFeeCompleteness` 为 `AWAITING_SIGNED_ENVELOPE`。检查 `preSignatureFeeReserve` 中执行费、L1 数据费和运营商费上限，付款人余额必须覆盖总上限。此时还没有已签交易的执行结果。
+
+管理员使用同一报价和模板摘要提交 `checkV3Signed` 后，Router 核验签名和调用内容，再从源块状态按指定后继块环境本地执行。返回的 `opFees` 绑定签名交易字节和费用属性摘要。只有实际收付、授权、费用和预留约束均通过时才返回核签结果。该入口不会广播，也不把历史证据升级为当前链上的成交证明。
+
 历史 OP Mainnet 和 Base 也可用 `split_executor` 对标准 V2 的顺序拆单执行同样的签名费用审计。状态文件须提供拆单执行器、Router02、池、代币及所需账户状态，付款人须已有授权。ExactIn 和 ExactOut 都核对池的实际执行顺序、逐腿到账和付款人余额，再使用实测链费参加同快照比较。
 
 配置标准 V2 共享后缀执行器时，`POST /v1/quotes/{id}/build` 可接收报价 `quality.sharedSuffix.candidateHash` 对应的 `sharedSuffixCandidateHash`。服务按报价快照重放选中的 ExactIn 或 ExactOut 候选，校验授权和成交后返回绑定报价、候选、仿真证据和 calldata 的未签名交易模板。模板的权威为 `PROVIDED_LOCAL_STATE`，`ready` 和 `verified` 均为 `false`。

@@ -354,6 +354,12 @@ const v3Fields=new Set([
   'approvalForMaximumInput','transactionCommitment','quoteKind','expiresAtMs','executionScope',
   'executionBindingHash','costsHash','buildHash'
 ]);
+const opV3Fields=new Set([...v3Fields].filter(key=>![
+  'simulationEvidenceHash','costs','fees','simulatorVersion','executionBaseFee','executionCoinbase'
+].includes(key)).concat(['purpose','rpcTransaction','sourceAnchor','executionEnvironment','requiredSigners',
+  'maximumExecutionReserveNative','preSignatureFeeReserve','completeChainFeeNative','chainFeeCompleteness']));
+
+export const isOpV3Chain=key=>key==='evm:10' || key==='evm:8453';
 
 export function v3BuildAvailable(q,chain) {
   if (!q?.chainKey?.startsWith('evm:') || q.chainKey!==chain?.chainKey ||
@@ -485,7 +491,7 @@ function templateMatchesQuote(build,q,caller,chain,fields) {
       build.quoteViewId!==q.quoteViewId || build.planHash!==q.planHash ||
       build.executionBindingHash!==q.executionBindingHash || build.costsHash!==b.costsHash ||
       build.productionReady!==false || !digestHex(build.bindingHash) || !digestHex(build.buildHash)) return false;
-  return fields===v3Fields || (sameJson(build.executorFee,{amount:'0',recipient:null}) &&
+  return fields===v3Fields || fields===opV3Fields || (sameJson(build.executorFee,{amount:'0',recipient:null}) &&
     sameJson(build.routeSettlements,q.routeSettlements) && build.routeSettlementHash===q.routeSettlementHash);
 }
 
@@ -546,19 +552,105 @@ async function v3CostsMatch(build,q,bound) {
     c.l1DataNative===null && c.estimatedPayerNetNativeDebit==null;
 }
 
+// OP transactions have no unsigned execution result. Bind the maximum cost
+// of the exact call, including the RLP space for a full-width signature.
+async function opV3ReserveMatches(build,q,bound) {
+  const {transaction:t,transactionContext:c,sourceAnchor:a,executionEnvironment:e,bindingHash,
+    preSignatureFeeReserve:r}=build;
+  const {v3OpFork}=await import('./v3-op-fees.js');
+  const block=q.snapshotRef.block,tip=c.max_priority_fee_per_gas;
+  if (build.purpose!=='LOCAL_HISTORICAL_OP_SIGNED_SIMULATION' ||
+      build.chainFeeCompleteness!=='AWAITING_SIGNED_ENVELOPE' || build.completeChainFeeNative!==null ||
+      !sameJson(build.requiredSigners,[t.from]) || !sameJson(build.blockers,['SIGNED_OP_CHAIN_COST_AND_FUNDING_VALIDATION_REQUIRED']) ||
+      !sameJson(build.approvalForMaximumInput,{owner:t.from,token:q.executionBinding.sellToken,spender:t.to,
+        bindingHash,requiredInput:bound.input_limit,scope:'CALLER_ERC20_ALLOWANCE_FOR_INPUT_LIMIT',
+        authority:'QUOTE_PLAN',status:'UNKNOWN',observedAllowance:null,additionalApprovalNative:null}) ||
+      !fields(a,['chain_key','block_hash','block_number','parent_hash','timestamp','genesis_hash','state_root','base_fee_per_gas']) ||
+      a.chain_key!==q.chainKey || a.block_hash!==block.hash || a.block_number!==block.number_or_slot ||
+      a.parent_hash!==block.parent_hash || !Number.isSafeInteger(a.timestamp) || a.timestamp*1000!==block.timestamp_ms ||
+      ![a.genesis_hash,a.state_root,a.block_hash,a.parent_hash,e.block_hash].every(evmHash) ||
+      a.block_hash===a.parent_hash || a.genesis_hash===a.block_hash || !isAmount(a.base_fee_per_gas) ||
+      !isHeight(c.chain_id) || 'evm:'+c.chain_id!==q.chainKey || e.chain_id!==c.chain_id ||
+      !Number.isSafeInteger(a.block_number) || !Number.isSafeInteger(e.block_number) ||
+      e.block_number!==a.block_number+1 || e.parent_hash!==a.block_hash || e.block_hash===a.block_hash ||
+      !Number.isSafeInteger(e.timestamp) || e.timestamp<a.timestamp || e.timestamp*1000>=build.expiresAtMs ||
+      !e.fork || e.fork!==v3OpFork(c.chain_id,e.timestamp) || !/^0x[0-9a-f]{40}$/.test(e.coinbase) ||
+      !isHeight(c.nonce) || !isHeight(c.gas_limit) || !isHeight(e.gas_limit) || c.gas_limit<21000 || c.gas_limit>e.gas_limit ||
+      !isAmount(c.gas_price) || !isAmount(e.base_fee) || BigInt(c.gas_price)<BigInt(e.base_fee) ||
+      (tip!==undefined && (!isAmount(tip) || BigInt(tip)>BigInt(c.gas_price))) ||
+      Object.keys(c).length!==(tip===undefined?4:5)) return false;
+  const hex=n=>'0x'+BigInt(n).toString(16);
+  const rpc={from:t.from,to:t.to,data:t.data,value:'0x0',chainId:hex(c.chain_id),nonce:hex(c.nonce),gas:hex(c.gas_limit),
+    ...(tip===undefined?{type:'0x0',gasPrice:hex(c.gas_price)}:
+      {type:'0x2',maxFeePerGas:hex(c.gas_price),maxPriorityFeePerGas:hex(tip),accessList:[]})};
+  const maxV=tip===undefined?2n*BigInt(c.chain_id)+36n:1n;
+  const bytes=(v3ReceiptWire(build,maxV,(1n<<256n)-1n,(1n<<255n)-1n).length-2)/2;
+  const execution=BigInt(c.gas_price)*BigInt(c.gas_limit);
+  const selected=q.quality?.costRanking?.preSignatureFeeReserves?.selected;
+  return sameJson(build.rpcTransaction,rpc) && r.modelVersion==='xone-op-template-fee-reserve/1' &&
+    r.scope==='UNSIGNED_OP_CALL_TEMPLATE_WITH_FIXED_FIELDS' && r.bindingHash===bindingHash &&
+    r.transactionTemplateHash===await executionDigest(rpc) && digestHex(r.rollupAttributesSha256) &&
+    r.maximumSignedEnvelopeBytes===bytes && r.sourceBalanceCoversUpperBound===true &&
+    r.maximumExecutionFeeNative===String(execution) && build.maximumExecutionReserveNative===r.maximumExecutionFeeNative &&
+    [r.maximumL1DataFeeNative,r.maximumOperatorFeeNative,r.maximumTotalFeeNative].every(isAmount) &&
+    (['op-isthmus','op-jovian','op-karst'].includes(e.fork) || r.maximumOperatorFeeNative==='0') &&
+    execution+BigInt(r.maximumL1DataFeeNative)+BigInt(r.maximumOperatorFeeNative)===BigInt(r.maximumTotalFeeNative) &&
+    (!selected || (selected.bundleHash===build.bundleHash && sameJson(selected.sourceAnchor,a) &&
+      sameJson(selected.preSignatureFeeReserve,r)));
+}
+
+// A payer can also receive one or more of the OP fee credits. Both
+// signed simulation and receipt review reconcile the net balance change.
+export function v3OpPayerDebit({executionEnvironment:e,transaction:t},execution,gas,data,operator) {
+  const base=BigInt(e.base_fee)*gas;
+  const credits=[[e.coinbase,execution-base],['0x4200000000000000000000000000000000000019',base],
+    ['0x420000000000000000000000000000000000001a',data],['0x420000000000000000000000000000000000001b',operator]];
+  return credits.reduce((net,[address,value])=>address===t.from?net-value:net,execution+data+operator);
+}
+
+// The signed fee response must refer to the actual byte sequence sent for
+// verification. The template is still unsigned and is never mutated here.
+export function v3SignedFeesMatch(build,f,wireHash) {
+  const {transactionContext:c,executionEnvironment:e,preSignatureFeeReserve:r}=build;
+  if (!fields(f,['evmGasUsed','gasPriceWei','evmFeeWei','l1DataFeeWei','operatorFeeWei','totalChargedWei',
+      'payerNetDebitWei','chainFeeCompleteness','maximumFundingNative','rollupAttributesSha256',
+      'signedEnvelopeSha256','observedAllowance']) ||
+      f.chainFeeCompleteness!=='SIGNED_LOCAL_HISTORICAL_OP_TRANSACTION' ||
+      f.rollupAttributesSha256!==r.rollupAttributesSha256 || f.signedEnvelopeSha256!==wireHash ||
+      !digestHex(f.signedEnvelopeSha256) || !isHeight(f.evmGasUsed) || f.evmGasUsed<21000 || f.evmGasUsed>c.gas_limit ||
+      ![f.gasPriceWei,f.evmFeeWei,f.l1DataFeeWei,f.operatorFeeWei,f.totalChargedWei,
+        f.payerNetDebitWei,f.maximumFundingNative,f.observedAllowance].every(isAmount) ||
+      BigInt(f.observedAllowance)<BigInt(build.approvalForMaximumInput.requiredInput)) return false;
+  const gas=BigInt(f.evmGasUsed),base=BigInt(e.base_fee),cap=BigInt(c.gas_price);
+  const offered=c.max_priority_fee_per_gas===undefined?cap:base+BigInt(c.max_priority_fee_per_gas);
+  const price=offered<cap?offered:cap;
+  const data=BigInt(f.l1DataFeeWei),operator=BigInt(f.operatorFeeWei);
+  const gross=gas*price+data+operator;
+  return f.gasPriceWei===String(price) && f.evmFeeWei===String(gas*price) &&
+    data<=BigInt(r.maximumL1DataFeeNative) && operator<=BigInt(r.maximumOperatorFeeNative) &&
+    f.maximumFundingNative===String(BigInt(r.maximumExecutionFeeNative)+data+BigInt(r.maximumOperatorFeeNative)) &&
+    f.totalChargedWei===String(gross) && gross<=BigInt(f.maximumFundingNative) &&
+    f.payerNetDebitWei===String(v3OpPayerDebit(build,gas*price,gas,data,operator));
+}
+
+export function v3SignedWireDigest(wire){
+  return sha256Hex(Uint8Array.from(wire.slice(2).match(/../g),x=>parseInt(x,16)));
+}
+
 export async function v3BuildMatches(build,q,caller,chain) {
   try {
+    const op=isOpV3Chain(q.chainKey);
     const version=q.chainKey==='evm:42161'?'provided-local-state/arbitrum-one-v3-local-shanghai-subset-v1':
       'provided-local-state/uniswap-v3-swap-router-v4';
-    if (!v3BuildAvailable(q,chain) || !templateMatchesQuote(build,q,caller,chain,v3Fields) ||
+    if (!v3BuildAvailable(q,chain) || !templateMatchesQuote(build,q,caller,chain,op?opV3Fields:v3Fields) ||
         !quoteVerificationMatches({kind:q.kind,verification:'FAST'},q) || !quoteFeesMatch({...q.executionBinding,kind:q.kind},q) ||
         !protocolBindingsMatch(q,chain) || !executionStepsMatch(q,chain) ||
-        build.executionAdapterVersion!==v3BuildVersion || build.simulatorVersion!==version ||
+        build.executionAdapterVersion!==v3BuildVersion || (!op && build.simulatorVersion!==version) ||
         build.expiresAtMs!==q.validity.expiresAtMs || build.executionScope!=='SELECTED_QUOTE' ||
         build.authority!=='PROVIDED_LOCAL_STATE' || build.requiresSignature!==true ||
         ['verified','ready','signed','submitted','independentExecutionVerified'].some(key=>build[key]!==false) ||
-        !sameJson(build.blockers,['LIVE_STATE_AND_COMPLETE_CHAIN_FEE_VALIDATION_REQUIRED']) ||
-        !digestHex(build.bundleHash) || !digestHex(build.simulationEvidenceHash)) return false;
+        !digestHex(build.bundleHash) || (!op && (!sameJson(build.blockers,['LIVE_STATE_AND_COMPLETE_CHAIN_FEE_VALIDATION_REQUIRED']) ||
+          !digestHex(build.simulationEvidenceHash)))) return false;
     const bound=await v3Binding(q,chain,build.executor);
     if (!bound || !sameJson(build.transaction,bound.transaction) || !sameJson(build.legs,bound.legs) ||
         !sameJson(build.codeDependencies,bound.code_dependencies) ||
@@ -567,7 +659,7 @@ export async function v3BuildMatches(build,q,caller,chain) {
     const [binding,commitment,template,identity,costs]=await Promise.all([
       executionDigest([v3BuildVersion,q.planHash,q.snapshotRef,bound]),
       executionDigest([bound.transaction,build.transactionContext]),executionDigest(body),
-      executionDigestsMatch(q),v3CostsMatch(build,q,bound)
+      executionDigestsMatch(q),op?opV3ReserveMatches(build,q,bound):v3CostsMatch(build,q,bound)
     ]);
     return binding===build.bindingHash && commitment===build.transactionCommitment && template===buildHash && identity && costs;
   } catch (error) {

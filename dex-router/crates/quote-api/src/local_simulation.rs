@@ -1059,6 +1059,20 @@ impl LocalSimulation {
         .then_some(executor)
     }
 
+    // Base and OP builds need the historical attributes and an identifiable
+    // source state. A generic EVM replay cannot price these transactions.
+    pub(super) fn supports_v3_template(&self) -> bool {
+        let anchor = &self.fixture().state_anchor;
+        match anchor.chain_key.as_str() {
+            "evm:10" | "evm:8453" => {
+                self.has_op_source()
+                    && anchor.state_root.is_some()
+                    && anchor.base_fee_per_gas.is_some()
+            }
+            _ => !self.has_op_source(),
+        }
+    }
+
     pub(super) fn local_v3_binding(
         &self,
         config: &ConfigSnapshot,
@@ -1066,7 +1080,7 @@ impl LocalSimulation {
     ) -> Result<xone_execution_plan::v3_swap::BoundSwap> {
         let unsupported = || err("EXECUTION_ADAPTER_UNSUPPORTED");
         let quote = cached.response();
-        if self.has_op_source()
+        if !self.supports_v3_template()
             || quote["verification"]["level"] != "INDICATIVE"
             || cached.quote_verification_evidence().is_some()
             || !quote["executionSelectionHash"].is_null()
