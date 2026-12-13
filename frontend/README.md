@@ -160,6 +160,27 @@ export CARGO_TARGET_DIR="$PWD/dex-router/target"
 node frontend/test/evm-prepared-browser.mjs
 ```
 
+二跳和三跳复验使用 `dex-router/test/contracts/v2-path-execution.json` 中原版 Router02 的本地成交记录。完成上面的构建后，在仓库根目录运行以下命令。每个方向和报价模式使用独立的输出目录。若校验时报上游文件缺失（包括发布包中的 `.DS_Store`），按[原始合约包说明](../integration/tools/reference/evm-execution/README.md)运行 `evm-execution-fetch.py` 恢复完整依赖后再验。
+
+```sh
+(
+set -e
+python3 -B integration/tools/acceptance/v2_path_reference_check.py
+out=$(mktemp -d "$PWD/integration/artifacts/local/router02-path.XXXXXX")
+for mode in EXACT_IN EXACT_OUT; do
+  for hops in 2 3; do
+    for reverse in false true; do
+      id="$mode-$hops-$reverse"
+      XONE_EVM_PATH_CASE="$id" XONE_EVM_PREPARED_BROWSER_OUTPUT="$out/$id" \
+        node frontend/test/evm-prepared-browser.mjs
+    done
+  done
+done
+)
+```
+
+路径样本保留了账户、存储、池储备和成交金额。原件缺少交易前的完整区块头，回环 RPC 在测试中补齐头字段，使用执行区块的基础费。浏览器钱包接口回放受控数据。这些检查仅用于验证交易准备、执行模拟和钱包复核的一致性，不能证明公网节点状态。
+
 ### EVM 外部钱包核签
 
 管理员可在「交易回执」中展开「EVM 外部钱包核签」，处理 Base V3 双池拆单和 Avalanche LFJ 单池或双跳。请使用受信任的 Router。远程连接使用 HTTPS，本机回环地址可用 HTTP。

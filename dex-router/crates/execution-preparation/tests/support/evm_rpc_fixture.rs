@@ -169,7 +169,11 @@ fn bank_slot(case: &Value, contract: &Value, data: &str) -> String {
         inner[32..].copy_from_slice(&keccak(&outer));
         keccak(&inner)
     };
-    let slot = format!("0x{}", hex::encode(slot));
+    // Both the retained ERC20 allowance and the V2 factory getPair
+    // mappings are nested address mappings rooted at storage slot 2.
+    stored_word(case, contract, &format!("0x{}", hex::encode(slot))).into()
+}
+fn stored_word<'a>(case: &'a Value, contract: &Value, slot: &str) -> &'a str {
     case["accounts"]
         .as_array()
         .unwrap()
@@ -180,10 +184,41 @@ fn bank_slot(case: &Value, contract: &Value, data: &str) -> String {
         .unwrap()
         .iter()
         .find(|s| s["slot"] == slot)
-        .expect("declared token storage")["value"]
+        .expect("declared bank storage")["value"]
         .as_str()
         .unwrap()
-        .into()
+}
+fn path_getter(s: &Server, call: &Value) -> Value {
+    let target = &call["to"];
+    let data = call["data"].as_str().unwrap();
+    let slot = |n: u64| stored_word(&s.case, target, &format!("0x{n:064x}"));
+    match data {
+        "0xc45a0155" if *target == s.config.executor.target => {
+            json!(word(&s.config.executor.factory))
+        }
+        "0xc45a0155" => json!(slot(5)),
+        "0x0dfe1681" => json!(slot(6)),
+        "0xd21220a7" => json!(slot(7)),
+        "0x0902f1ac" => {
+            // The pair packs uint112 reserve0, uint112 reserve1 and uint32 timestamp.
+            let packed = &slot(8)[2..];
+            json!(format!(
+                "0x{:0>64}{:0>64}{:0>64}",
+                &packed[36..],
+                &packed[8..36],
+                &packed[..8]
+            ))
+        }
+        "0x5909c0d5" => json!(slot(9)),
+        "0x5a3d5493" => json!(slot(10)),
+        _ if data.starts_with("0xe6a43905") && *target == s.config.executor.factory
+            || data.starts_with("0x70a08231")
+            || data.starts_with("0xdd62ed3e") =>
+        {
+            json!(bank_slot(&s.case, target, data))
+        }
+        _ => panic!("Unexpected path getter"),
+    }
 }
 #[derive(Clone)]
 struct Server {
@@ -250,6 +285,10 @@ async fn respond(State(s): State<Server>, Json(q): Json<Value>) -> Json<Value> {
                     code
                 }
             }
+            "eth_getStorageAt" if s.mode == "bank-path" => {
+                assert_eq!(params[1], "0xc");
+                json!(stored_word(&s.case, &params[0], &format!("0x{:064x}", 12)))
+            }
             "eth_getStorageAt" => json!(if s.mode == "lock" {
                 format!("0x{}", "0".repeat(64))
             } else {
@@ -300,6 +339,7 @@ async fn respond(State(s): State<Server>, Json(q): Json<Value>) -> Json<Value> {
             } else {
                 "0x3635c9adc5dea00000"
             }),
+            "eth_call" if s.mode == "bank-path" => path_getter(&s, &params[0]),
             "eth_call" => {
                 let call = &params[0];
                 let mut found = None;
@@ -354,7 +394,73 @@ pub async fn serve(
     Arc<Mutex<Vec<Value>>>,
     tokio::task::JoinHandle<()>,
 ) {
-    let (b, p, mut c, case) = fixture();
+    let (b, p, c, case) = fixture();
+    let (c, requests, task) = listen(mode, c, case).await;
+    (b, p, c, requests, task)
+}
+
+// v2-path-execution retains the accounts and anchor but not the original
+// header. Its synthetic state root is a local digest, not a trie proof.
+pub async fn serve_path(c: &Value) -> (RpcConfig, tokio::task::JoinHandle<()>) {
+    let mut case = c["fixture"].clone();
+    let anchor = &case["state_anchor"];
+    let env = &case["execution_environment"];
+    assert_eq!(anchor["chain_key"], "evm:31337");
+    assert_eq!(env["parent_hash"], anchor["block_hash"]);
+    let config = RpcConfig {
+        url: String::new(),
+        chain_key: anchor["chain_key"].as_str().unwrap().into(),
+        genesis_hash: anchor["genesis_hash"].as_str().unwrap().into(),
+        executor: serde_json::from_value(c["executor"].clone()).unwrap(),
+        token_code_sha256: c["pools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|pool| [&pool["token0"], &pool["token1"]])
+            .map(|token| {
+                let account = case["accounts"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|a| a["address"] == *token)
+                    .unwrap();
+                let code = hex::decode(&account["code"].as_str().unwrap()[2..]).unwrap();
+                assert!(!code.is_empty());
+                (
+                    token.as_str().unwrap().to_owned(),
+                    format!("{:x}", Sha256::digest(code)),
+                )
+            })
+            .collect(),
+        timeout_ms: 15000,
+        max_calls: 128,
+        max_response_bytes: 2 * 1024 * 1024,
+    };
+    let header = json!({
+        "number": format!("0x{:x}", anchor["block_number"].as_u64().unwrap()),
+        "hash": anchor["block_hash"],
+        "parentHash": anchor["parent_hash"],
+        "timestamp": format!("0x{:x}", anchor["timestamp"].as_u64().unwrap()),
+        "stateRoot": format!("0x{}", hash(&case["accounts"]).unwrap()),
+        "gasLimit": format!("0x{:x}", env["gas_limit"].as_u64().unwrap()),
+        "baseFeePerGas": format!("0x{:x}", env["base_fee"].as_str().unwrap().parse::<u64>().unwrap()),
+        "xoneSyntheticHeader": true
+    });
+    case["evidence"] = json!({"preblock_header": header});
+    case["transaction"] = c["transaction"].clone();
+    let (config, _, task) = listen("bank-path", config, case).await;
+    (config, task)
+}
+
+async fn listen(
+    mode: &str,
+    mut c: RpcConfig,
+    case: Value,
+) -> (
+    RpcConfig,
+    Arc<Mutex<Vec<Value>>>,
+    tokio::task::JoinHandle<()>,
+) {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let state = Server {
         case,
@@ -372,5 +478,5 @@ pub async fn serve(
         .await
         .unwrap();
     });
-    (b, p, c, requests, task)
+    (c, requests, task)
 }

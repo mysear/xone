@@ -12,7 +12,15 @@ import {hash} from './build-fixture.js';
 import {parseQuoteResponse} from '../src/model.js';
 const require=createRequire(import.meta.url),{chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright');
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../..');
-const output=process.env.XONE_EVM_PREPARED_BROWSER_OUTPUT||path.join(root,'integration/artifacts/local/evm-prepared-browser');
+const caseId=process.env.XONE_EVM_PATH_CASE;
+let pathCase;
+if(caseId!==undefined){
+ assert.match(caseId,/^EXACT_(IN|OUT)-[23]-(true|false)$/);
+ const corpus=JSON.parse(await readFile(path.join(root,'dex-router/test/contracts/v2-path-execution.json'),'utf8'));
+ pathCase=corpus.cases.find(c=>c.id===caseId);
+ assert(pathCase && pathCase.expected.status===1);
+}
+const output=process.env.XONE_EVM_PREPARED_BROWSER_OUTPUT||path.join(root,'integration/artifacts/local/evm-prepared-browser',caseId??'');
 await mkdir(output,{recursive:true});
 const allowed={'/':'index.html','/src/app.js':'src/app.js','/src/model.js':'src/model.js','/src/wallet.js':'src/wallet.js','/src/styles.css':'src/styles.css'};
 allowed['/src/evm-wallet.js']='src/evm-wallet.js';
@@ -118,16 +126,59 @@ async function checkReplays(kind,response,evidence,envelope,committed,expected){
   report.checks.push(`${kind}_valid_retry_replaces_previous_failure`);
  }finally{await page.unroute(url,intercept);}
 }
-// Replay the retained bank reads captured by the real preparation endpoint.
-// Only the complete type-2 call comes from the independent worker.
+// Recover each amount from the archived swap's reserve changes. This is
+// independent of both the new quote and the local worker's ABI response.
+function pathAmounts(c,q,p){
+ const route=q.routes[0],{tokens,edges}=route.path??route;
+ assert.equal(q.routes.length,1);
+ assert.deepEqual(tokens,c.path);
+ assert.equal(edges.length,tokens.length-1);
+ assert.equal(p.transaction.from,c.transaction.from);
+ assert.equal(p.transaction.to,c.transaction.to);
+ assert.equal(q.executionBinding.recipient,c.recipient);
+ assert.equal(q.snapshotRef.block.hash,c.fixture.state_anchor.block_hash);
+ assert.equal(BigInt(p.transaction.nonce),BigInt(c.transaction_context.nonce));
+ const amounts=[c.amount_in];
+ for(const [i,edge] of edges.entries()){
+  const before=c.pools.find(pool=>pool.pool_id===edge.pool_id);
+  const after=c.expected.post_pools.find(pool=>pool.pool_id===edge.pool_id);
+  const a=edge.zero_for_one?0:1,b=1-a;
+  assert.equal(before['token'+a],tokens[i]);
+  assert.equal(before['token'+b],tokens[i+1]);
+  assert.equal(BigInt(after['reserve'+a])-BigInt(before['reserve'+a]),BigInt(amounts[i]));
+  const sent=BigInt(before['reserve'+b])-BigInt(after['reserve'+b]);
+  assert(sent>0n);
+  amounts.push(String(sent));
+ }
+ assert.equal(amounts.at(-1),c.amount_out);
+ assert.equal(q.consumedIn,c.expected.actual_input);
+ assert.equal(q.grossBuyAmount,c.expected.actual_output);
+ if(c.kind==='EXACT_OUT')assert.deepEqual(route.amounts,amounts);
+ report.pathCase={id:c.id,kind:c.kind,tokens,pools:edges.map(edge=>edge.pool_id),amounts,
+  syntheticHeader:true,reference:'RETAINED_SWAP_RESERVE_DELTAS'};
+ return amounts;
+}
+
+// Replay bank reads captured by the preparation endpoint. The complete
+// type-2 call comes from the worker. The optional getAmountsOut reply is
+// reconstructed from the archived swap, not from the worker under test.
 async function checkRouterWallet(kind,q,p,e){
  const button='#router02WalletCheck',status='#router02WalletStatus';
  const {actual_input_consumed:spent,actual_buy_amount:received,execution}=e.outcome;
  const word=n=>BigInt(n).toString(16).padStart(64,'0');
- assert.equal(execution.output,'0x'+[32,2,spent,received].map(word).join(''));
+ const amounts=pathCase?pathAmounts(pathCase,q,p):[spent,received];
+ const expected='0x'+[32,amounts.length,...amounts].map(word).join('');
+ assert.equal(execution.output,expected);
+ const getter=pathCase && kind==='EXACT_IN'?
+  '0xd06ca61f'+[spent,64,pathCase.path.length,...pathCase.path].map(word).join(''):null;
+ const intermediates=amounts.slice(1,-1).map((_,i)=>{
+  const changed=amounts.slice();
+  changed[i+1]=increment(changed[i+1]);
+  return '0x'+[32,changed.length,...changed].map(word).join('');
+ });
  const block=q.snapshotRef.block;
  assert(await page.isVisible(button));
- await page.evaluate(({rows,tx,executor,token,limit,anchor,output})=>{
+ await page.evaluate(({rows,tx,executor,token,limit,anchor,output,getter,expected,intermediates})=>{
   const key=value=>JSON.stringify(value,(_,x)=>x && typeof x==='object' && !Array.isArray(x)
    ?Object.fromEntries(Object.keys(x).sort().map(k=>[k,x[k]])):x);
   const values=new Map(rows.map(r=>[key([r.method,r.params]),r.result]));
@@ -174,7 +225,12 @@ async function checkRouterWallet(kind,q,p,e){
     if(method==='eth_call' && arg.data===tx.data){
      if(key(arg)!==key(tx))return unexpected('type2Transaction');
      const wrong=output.slice(0,-64)+(BigInt('0x'+output.slice(-64))+1n).toString(16).padStart(64,'0');
-     return change('returnAmount',change('trailingData',output,output+'00'),wrong);
+     const checked=intermediates.reduce((value,bad,i)=>change('intermediate'+i,value,bad),output);
+     return change('returnAmount',change('trailingData',checked,output+'00'),wrong);
+    }
+    if(getter && method==='eth_call' && arg.data===getter){
+     if(key(arg)!==key({from:tx.from,to:tx.to,data:getter}))return unexpected('getAmountsOut');
+     return change('getterMismatch',expected,intermediates[0]);
     }
     const value=values.get(key([method,params]));
     if(typeof value!=='string')return unexpected(method);
@@ -188,10 +244,12 @@ async function checkRouterWallet(kind,q,p,e){
    }};
   };
  },{rows:p.rpcObservations,tx:p.transaction,executor:p.binding.executor,token:p.fundingObservation.sell_token,
-   limit:p.inputLimit,anchor:block,output:execution.output});
+   limit:p.inputLimit,anchor:block,output:execution.output,getter,expected,intermediates});
  const rejected=['chain','genesis','anchor','head','callerCode','factoryCode','routerCode','tokenCode',
   'factoryAddress','nativeBalance','confirmedNonce','pending','latePending','tokenBalance','allowance',
   'returnAmount','trailingData','ignorePin'];
+ rejected.push(...intermediates.map((_,i)=>'intermediate'+i));
+ if(getter)rejected.push('getterMismatch');
  for(const mode of [null,...rejected,null]){
   await page.evaluate(m=>window.routerWalletRun(m),mode);
   await page.click(button);
@@ -281,16 +339,25 @@ async function checkLowGas(kind,gas,status){
  report.checks.push(key+'_preserves_fee_and_zero_token_transfers');
 }
 report.harnessSha256=sha(await readFile(binary));
+if(pathCase) report.scope='RETAINED_ROUTER02_PATH_SYNTHETIC_HEADER_PREPARED_BROWSER_WORKER';
 try{
  let info;for(let i=0;i<300;i++){try{info=JSON.parse(await readFile(infoFile,'utf8'));break;}catch{}if(child.exitCode!==null)throw Error(`harness exited ${child.exitCode}`);await new Promise(resolve=>setTimeout(resolve,100));}assert(info,'harness startup timeout');
+ if(pathCase){
+  assert.deepEqual(info.pathCase,{id:caseId,kind:pathCase.kind,path:pathCase.path,syntheticHeader:true});
+  assert.equal(info.request.sellAmount,pathCase.amount_in);
+  assert.equal(info.exactOutRequest.buyAmount,pathCase.amount_out);
+ }
  browser=await chromium.launch({headless:true,channel:process.env.XONE_CHROME_CHANNEL||'chrome'});report.browserVersion=browser.version();page=await browser.newPage({viewport:{width:1360,height:1100},locale:'zh-CN'});
  await page.goto(`${origin}/?api=${encodeURIComponent(info.api)}`);await page.uncheck('#autoQuote');await page.uncheck('#autoRefresh');await page.fill('#apiToken',info.token);await page.locator('#apiToken').dispatchEvent('change');
  await page.waitForFunction(()=>Array.from(document.querySelector('#chainKey').options).some(o=>o.value==='evm:31337'));
- await page.selectOption('#chainKey','evm:31337');await page.selectOption('#sellToken',info.request.sellToken);await page.selectOption('#buyToken',info.request.buyToken);await page.fill('#caller',info.request.caller);await page.fill('#recipient',info.request.recipient);await page.fill('#maxHops','1');
- await page.fill('#evmGasLimit','500000');await page.fill('#evmMaxFee','2000000000');await page.fill('#evmPriorityFee','1');await page.fill('#evmFeeBudget','1000000000000000');
+ await page.selectOption('#chainKey','evm:31337');await page.selectOption('#sellToken',info.request.sellToken);await page.selectOption('#buyToken',info.request.buyToken);await page.fill('#caller',info.request.caller);await page.fill('#recipient',info.request.recipient);
+ await page.fill('#maxHops',String(pathCase?pathCase.path.length-1:1));
+ const gas=String(pathCase?.transaction_context.gas_limit??500000),price=pathCase?.transaction_context.gas_price??'2000000000';
+ await page.fill('#evmGasLimit',gas);await page.fill('#evmMaxFee',price);await page.fill('#evmPriorityFee','1');await page.fill('#evmFeeBudget',String(BigInt(gas)*BigInt(price)));
  let exactIn;let currentPreparation;
- for(const kind of ['EXACT_IN','EXACT_OUT']){
-  await page.selectOption('#quoteKind',kind);if(kind==='EXACT_IN')await page.fill('#amount',info.request.sellAmount);else{await page.fill('#amount',exactIn.grossBuyAmount);await page.fill('#maxSell',info.exactOutRequest.maxSellAmount);}
+ const kinds=pathCase?[pathCase.kind]:['EXACT_IN','EXACT_OUT'];
+ for(const kind of kinds){
+  await page.selectOption('#quoteKind',kind);if(kind==='EXACT_IN')await page.fill('#amount',info.request.sellAmount);else{await page.fill('#amount',pathCase?info.exactOutRequest.buyAmount:exactIn.grossBuyAmount);await page.fill('#maxSell',info.exactOutRequest.maxSellAmount);}
   const endpoint=kind==='EXACT_IN'?'/v1/quote':'/v1/quote-exact-out';
   const isQuote=r=>r.url()===info.api+endpoint&&r.request().method()==='POST';
   const quoted=page.waitForResponse(isQuote);
@@ -325,6 +392,12 @@ try{
   await page.waitForFunction(()=>document.querySelector('#preparation').textContent.includes('本地EVM独立执行通过'));report.checks.push(`${kind}_actual_wire_hash_balances_fees_and_browser_digest_agree`);
   assert(await page.locator('#walletSign').isDisabled());assert(await page.locator('#walletSubmit').isDisabled());assert(await page.locator('.wallet-panel').isHidden());report.checks.push(`${kind}_wallet_and_production_boundary_stays_closed`);
   await writeFile(path.join(output,`${kind}-evidence.json`),raw+'\n');await page.screenshot({path:path.join(output,`${kind}-desktop.png`),fullPage:true});
+  if(pathCase){
+   await checkRouterWallet(kind,q,p,evidence);
+   report.checks.push(kind+'_worker_amounts_match_retained_reserve_changes_at_every_hop');
+   currentPreparation=p;
+   continue;
+  }
   await checkMutations(kind,sr,evidence);
   report.checks.push(`${kind}_contradictory_execution_and_recommitted_receipts_rejected`);
   await checkLowGas(kind,50000,'REVERT');
@@ -338,7 +411,7 @@ try{
   await checkRouterWallet(kind,restored.q,restored.p,restored.e);
   report.checks.push(kind+'_normal_gas_recovers_after_failed_execution');
  }
- report.checks.push('changed_unsigned_wire_digest_is_rejected_by_browser');
+ if(!pathCase)report.checks.push('changed_unsigned_wire_digest_is_rejected_by_browser');
  // Re-prepare after editing fees; the old UI result and transaction cannot survive the change.
  await page.fill('#evmPriorityFee','2');assert(await page.locator('#downloadButton').isDisabled());assert(await page.locator('#independentButton').isDisabled());report.checks.push('changed_fee_context_clears_old_wire_and_independent_evidence');
  assert(await page.isHidden('#router02WalletReview'));
@@ -349,7 +422,7 @@ try{
  await page.setViewportSize({width:390,height:844});await page.screenshot({path:path.join(output,'mobile-complete.png'),fullPage:true});
  assert(await page.locator('#evmFeeOptions').isVisible());report.checks.push('mobile_layout_keeps_fee_and_result_details_visible');
  report.artifacts={};
- for(const file of ['EXACT_IN-evidence.json','EXACT_OUT-evidence.json','EXACT_IN-desktop.png','EXACT_OUT-desktop.png','mobile-complete.png',...diagnostics])report.artifacts[file]=sha(await readFile(path.join(output,file)));
+ for(const file of [...kinds.flatMap(kind=>[kind+'-evidence.json',kind+'-desktop.png']),'mobile-complete.png',...diagnostics])report.artifacts[file]=sha(await readFile(path.join(output,file)));
  report.passed=true;
 }catch(error){report.error=String(error.stack||error);if(page)await page.screenshot({path:path.join(output,'failure.png'),fullPage:true}).catch(()=>{});throw error;}
 finally{await writeFile(path.join(output,'report.json'),JSON.stringify(report,null,2)+'\n');await browser?.close();child.kill('SIGTERM');server.close();log.end();await rm(temp,{recursive:true,force:true});}

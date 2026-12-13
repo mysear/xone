@@ -1,4 +1,5 @@
 //! Actual HTTP and same-executable worker over a retained original Router bank.
+//! Path preparation uses a controlled RPC header over retained accounts.
 //! No external RPC, signing, or transaction submission.
 #[path = "../../execution-preparation/tests/support/evm_rpc_fixture.rs"]
 mod bank;
@@ -24,6 +25,8 @@ async fn main() {
     let mut reference = bound.plan.snapshot;
     let mut sell_amount = bound.plan.allocation.sell_amount;
     let mut buy_amount = bound.plan.allocation.gross_buy_amount;
+    let prepared_http = std::env::var("XONE_EVM_PREPARED_HTTP").ok();
+    let mut path_case = None;
     if let Ok(case_id) = std::env::var("XONE_EVM_PATH_CASE") {
         let raw = if let Ok(path) = std::env::var("XONE_CANDIDATE_COST_CORPUS") {
             std::fs::read_to_string(path).unwrap()
@@ -56,6 +59,11 @@ async fn main() {
         reference.block.timestamp_ms = f["state_anchor"]["timestamp"].as_u64().unwrap() * 1000;
         reference.scope_hash = xone_domain::scope_hash(&pools).unwrap();
         reference.adapter_set_hash = hash(&vec![xone_domain::v2_swap::ADAPTER]).unwrap();
+        if let Some(mode) = prepared_http.as_deref() {
+            assert_eq!(mode, "bank");
+            assert!(std::env::var_os("XONE_CANDIDATE_COST_CORPUS").is_none());
+            path_case = Some(c.clone());
+        }
     }
     let mut split_executor = None;
     let mut shared_suffix_executor = None;
@@ -72,6 +80,7 @@ async fn main() {
         .or_else(|| shared.clone())
         .or_else(|| std::env::var("XONE_SPLIT_BANK").ok())
     {
+        assert!(path_case.is_none(), "prepared path cannot use a split bank");
         let report: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         let mut binding = report["binding"].clone();
         let mut bank = &report["executionBank"];
@@ -191,19 +200,22 @@ async fn main() {
     }
     let original_tx: TransactionContext =
         serde_json::from_value(original["transaction_context"].clone()).unwrap();
-    let prepared_http = std::env::var("XONE_EVM_PREPARED_HTTP").ok();
     let mut rpc_task = None;
-    if prepared_http.is_some() {
-        assert!(
-            std::env::var("XONE_EVM_PATH_CASE").is_err(),
-            "prepared harness uses retained complete single bank"
-        );
+    if let Some(case) = &path_case {
+        // The path corpus has no pre-block header. Use the execution base
+        // fee consistently for both the controlled RPC and the worker.
+        fixture.state_anchor.base_fee_per_gas =
+            Some(fixture.execution_environment.base_fee.clone());
+        let (ready, task) = bank::serve_path(case).await;
+        rpc = ready;
+        rpc_task = Some(task);
+    } else if let Some(mode) = prepared_http.as_deref() {
         let value = original["evidence"]["preblock_header"]["baseFeePerGas"]
             .as_str()
             .unwrap();
         let amount = u64::from_str_radix(&value[2..], 16).unwrap();
         fixture.state_anchor.base_fee_per_gas = Some(amount.to_string().parse().unwrap());
-        let (_, _, ready, _, task) = bank::serve(prepared_http.as_deref().unwrap()).await;
+        let (_, _, ready, _, task) = bank::serve(mode).await;
         rpc = ready;
         rpc_task = Some(task);
     }
@@ -405,7 +417,11 @@ async fn main() {
     let snapshot = Snapshot {
         reference,
         pools,
-        source: "RETAINED_ORIGINAL_ROUTER_PROVIDED_BANK".into(),
+        source: if path_case.is_some() {
+            "RETAINED_ROUTER_PATH_ACCOUNTS_SYNTHETIC_RPC_HEADER".into()
+        } else {
+            "RETAINED_ORIGINAL_ROUTER_PROVIDED_BANK".into()
+        },
         history_gaps: vec![],
         history_gap_archive: None,
     };
@@ -415,12 +431,16 @@ async fn main() {
     let api = xone_quote_api::Api::new(config).unwrap();
     api.replica.install_baseline(snapshot).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let info: Value = json!({"api":format!("http://{}",listener.local_addr().unwrap()),
+    let mut info: Value = json!({"api":format!("http://{}",listener.local_addr().unwrap()),
         "token":api.config.token,"request":request,"exactOutRequest":exact_out_request,"maxFeePerGas":max_fee,
         "executionBaseFee":bundle.fixture.execution_environment.base_fee,
         "executionCoinbase":bundle.fixture.execution_environment.coinbase,
         "counterfactualCoinbaseAlias":native_alias,
         "bundleHash":hash(&bundle).unwrap(),"unsigned":true,"submitted":false});
+    if let Some(case) = path_case {
+        info["pathCase"] = json!({"id":case["id"],"kind":case["kind"],
+            "path":case["path"],"syntheticHeader":true});
+    }
     // Readers use the presence of info_path as the startup signal.
     let mut ready = tempfile::NamedTempFile::new_in(info_path.parent().unwrap()).unwrap();
     serde_json::to_writer_pretty(ready.as_file_mut(), &info).unwrap();
