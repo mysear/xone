@@ -83,6 +83,7 @@ impl Budget {
 
 pub(super) struct Proof {
     pub block: Value,
+    pub state_root: Value,
     pub wire: Vec<u8>,
     pub commitment: Value,
     anchor: u64,
@@ -105,6 +106,129 @@ impl Proof {
 
 fn settled(block: &Value) -> Result<u64> {
     quantity_u64(&block["settledHeight"])
+}
+
+// A node tag is an observation, not a consensus proof. Authenticate the
+// continuous path to the receipt's settling header, not just its height.
+const MAX_FINALITY_DISTANCE: u64 = 64;
+
+struct Path {
+    hashes: BTreeMap<u64, Value>,
+    budget: Budget,
+}
+
+async fn tag(api: &Api, budget: &mut Budget) -> Result<Value> {
+    let block = rpc(
+        api,
+        CHAIN,
+        "eth_getBlockByNumber",
+        json!(["finalized", false]),
+    )
+    .await?;
+    if block.is_null() {
+        return Err(err(MISMATCH));
+    }
+    budget.charge(serde_json::to_vec(&block).map_err(|_| err(MISMATCH))?.len())?;
+    verify_header(&block, quantity_u64(&block["number"])?)?;
+    Ok(block)
+}
+
+impl Path {
+    fn link(parent: &Value, child: &Value) -> Result<()> {
+        if child["parentHash"] != parent["hash"]
+            || quantity_u64(&child["timestamp"])? < quantity_u64(&parent["timestamp"])?
+            || (!parent["settledHeight"].is_null() && settled(child)? < settled(parent)?)
+        {
+            return Err(err(MISMATCH));
+        }
+        Ok(())
+    }
+
+    async fn read(api: &Api, anchor: u64, hash: &Value) -> Result<Self> {
+        let mut budget = Budget(16 * 1024 * 1024);
+        let mut child = tag(api, &mut budget).await?;
+        let tip = quantity_u64(&child["number"])?;
+        if tip.checked_sub(anchor).ok_or_else(|| err(MISMATCH))? > MAX_FINALITY_DISTANCE {
+            return Err(err(LIMIT));
+        }
+        let mut hashes = BTreeMap::from([(tip, child["hash"].clone())]);
+        for n in (anchor..tip).rev() {
+            let parent = budget.block(api, n).await?;
+            Self::link(&parent, &child)?;
+            hashes.insert(n, parent["hash"].clone());
+            child = parent;
+        }
+        if child["hash"] != *hash {
+            return Err(err(MISMATCH));
+        }
+        Ok(Self { hashes, budget })
+    }
+
+    fn tip(&self) -> Result<u64> {
+        self.hashes
+            .last_key_value()
+            .map(|(&n, _)| n)
+            .ok_or_else(|| err(MISMATCH))
+    }
+
+    async fn recheck(&mut self, api: &Api, common: u64, anchor: u64) -> Result<()> {
+        let tip = self.tip()?;
+        let mut latest = tag(api, &mut self.budget).await?;
+        let n = quantity_u64(&latest["number"])?;
+        if n < tip {
+            return Err(err("SNAPSHOT_REORGED"));
+        }
+        if n - anchor > MAX_FINALITY_DISTANCE {
+            return Err(err(LIMIT));
+        }
+        for height in (tip..n).rev() {
+            let parent = self.budget.block(api, height).await?;
+            Self::link(&parent, &latest)?;
+            latest = parent;
+        }
+        if latest["hash"] != self.hashes[&tip] {
+            return Err(err("SNAPSHOT_REORGED"));
+        }
+        for height in BTreeSet::from([anchor, common, tip]) {
+            if self.budget.block(api, height).await?["hash"] != self.hashes[&height] {
+                return Err(err("SNAPSHOT_REORGED"));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) async fn finality(
+    api: &Api,
+    witness: &Api,
+    commitment: &Value,
+    previous: Option<&(u64, String)>,
+) -> Result<Value> {
+    let anchor = quantity_u64(&commitment["anchorNumber"])?;
+    let hash = &commitment["anchorHash"];
+    let (mut left, mut right) = tokio::try_join!(
+        Path::read(api, anchor, hash),
+        Path::read(witness, anchor, hash)
+    )?;
+    let common = left.tip()?.min(right.tip()?);
+    if left.hashes[&common] != right.hashes[&common] {
+        return Err(err("EVM_NODE_RECEIPT_WITNESS_MISMATCH"));
+    }
+    if let Some((height, pinned)) = previous {
+        if *height > common
+            || left.hashes.get(height).and_then(Value::as_str) != Some(pinned.as_str())
+        {
+            return Err(err("RECEIPT_JOURNAL_CONFLICT"));
+        }
+    }
+    tokio::try_join!(
+        left.recheck(api, common, anchor),
+        right.recheck(witness, common, anchor)
+    )?;
+    Ok(
+        json!({"commonNumber":format!("0x{common:x}"),"commonHash":left.hashes[&common],
+        "anchorNumber":commitment["anchorNumber"],"anchorHash":hash,"finalizedTagCoversAnchor":true}),
+    )
 }
 
 /// Collect the unique contiguous header path from the start of the settled
@@ -232,6 +356,7 @@ pub(super) async fn prove(api: &Api, receipt: &Value) -> Result<Proof> {
     let commitment = json!({"kind":fork,"windowStart":format!("0x{start:x}"),"windowEnd":format!("0x{end:x}"),
         "anchorNumber":head["number"],"anchorHash":head["hash"],"receiptsRoot":head["receiptsRoot"]});
     Ok(Proof {
+        state_root: head["stateRoot"].clone(),
         block: headers.remove(&height).ok_or_else(|| err(MISMATCH))?,
         wire: wire.ok_or_else(|| err(MISMATCH))?,
         commitment,

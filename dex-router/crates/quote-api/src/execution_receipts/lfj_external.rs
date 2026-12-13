@@ -14,6 +14,10 @@ use xone_simulation::lfj_settlement::validate_receipt_binding;
 const CORRUPT: &str = "RECEIPT_JOURNAL_CORRUPT";
 const CONFLICT: &str = "RECEIPT_JOURNAL_CONFLICT";
 
+fn disabled(value: &bool) -> bool {
+    !value
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Record {
@@ -22,6 +26,11 @@ pub(crate) struct Record {
     pub reorganizations: u64,
     pub check_balances: bool,
     pub check_witness: bool,
+    // Omit inactive extensions to preserve schema 6 entry hashes.
+    #[serde(default, skip_serializing_if = "disabled")]
+    pub check_state_proof: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finality: Option<(u64, String)>,
     pub binding: Value,
     pub genesis_hash: String,
     transaction_hash: String,
@@ -35,6 +44,8 @@ struct Inclusion {
     anchor_hash: String,
     commitment_hash: String,
     balances_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    state_proof_hash: Option<String>,
     settlement: Settlement,
 }
 
@@ -57,7 +68,7 @@ pub(super) struct History {
     latest: Record,
     // Retain evidence even when a transaction temporarily disappears.
     blocks: BTreeMap<String, (Settlement, Option<String>)>,
-    anchors: BTreeMap<String, String>,
+    anchors: BTreeMap<String, (String, Option<String>)>,
 }
 
 impl Inclusion {
@@ -87,6 +98,7 @@ impl Inclusion {
                 &result["transactionIndex"],
             ))?,
             balances_hash: balances.as_ref().map(hash).transpose()?,
+            state_proof_hash: result.get("stateProof").map(hash).transpose()?,
             settlement: serde_json::from_value(settlement).map_err(|_| err(CORRUPT))?,
         }))
     }
@@ -100,6 +112,8 @@ impl Inclusion {
             || !digest(&self.commitment_hash)
             || self.balances_hash.is_some() != record.check_balances
             || self.balances_hash.as_deref().is_some_and(|v| !digest(v))
+            || self.state_proof_hash.is_some() != record.check_state_proof
+            || self.state_proof_hash.as_deref().is_some_and(|v| !digest(v))
             || decimal(&s.nonce)? == u64::MAX
             || gas < 21_000
             || s.native_fee.0 != &s.effective_gas_price.0 * gas
@@ -146,7 +160,14 @@ impl Inclusion {
 
 impl Record {
     fn key(&self) -> Result<(String, String)> {
-        if self.schema_version != 6
+        let extended = self.finality.is_some() || self.check_state_proof;
+        if self.schema_version != (if extended { 7 } else { 6 })
+            || (extended && self.inclusion.is_none())
+            || (self.check_state_proof && !self.check_balances)
+            || self
+                .finality
+                .as_ref()
+                .is_some_and(|(n, h)| !self.check_witness || *n == 0 || !hex_hash(h))
             || !hex_hash(&self.genesis_hash)
             || !hex_hash(&self.transaction_hash)
         {
@@ -174,6 +195,11 @@ impl Record {
             || self.genesis_hash != old.genesis_hash
             || (old.check_balances && !self.check_balances)
             || (old.check_witness && !self.check_witness)
+            || (old.check_state_proof && !self.check_state_proof)
+            || (old.finality.is_some()
+                && (old.finality != self.finality
+                    || old.inclusion.as_ref().map(|i| &i.anchor_hash)
+                        != self.inclusion.as_ref().map(|i| &i.anchor_hash)))
         {
             return Err(err(CONFLICT));
         }
@@ -188,7 +214,10 @@ impl Record {
             if history
                 .anchors
                 .get(&info.anchor_hash)
-                .is_some_and(|h| h != &info.commitment_hash)
+                .is_some_and(|(h, proof)| {
+                    h != &info.commitment_hash
+                        || (proof.is_some() && proof != &info.state_proof_hash)
+                })
             {
                 return Err(err(CONFLICT));
             }
@@ -196,6 +225,7 @@ impl Record {
         if self.inclusion == old.inclusion
             && old.check_balances == self.check_balances
             && old.check_witness == self.check_witness
+            && old.finality == self.finality
         {
             return Ok((old.revision, old.reorganizations));
         }
@@ -222,9 +252,10 @@ impl Journal {
                 info.block_hash.clone(),
                 (info.settlement.clone(), info.balances_hash.clone()),
             );
-            history
-                .anchors
-                .insert(info.anchor_hash.clone(), info.commitment_hash.clone());
+            history.anchors.insert(
+                info.anchor_hash.clone(),
+                (info.commitment_hash.clone(), info.state_proof_hash.clone()),
+            );
         }
         history.latest = record;
     }
@@ -262,8 +293,30 @@ impl Journal {
         if !self.healthy {
             return Err(err("RECEIPT_JOURNAL_UNAVAILABLE"));
         }
+        let check_state_proof = result.get("stateProof").is_some();
+        let mut finality = None;
+        if let Some(value) = result.get("finality") {
+            let n = value["commonNumber"]
+                .as_str()
+                .and_then(|s| s.strip_prefix("0x"))
+                .and_then(|s| u64::from_str_radix(s, 16).ok())
+                .ok_or_else(|| err(CORRUPT))?;
+            let h = value["commonHash"].as_str().ok_or_else(|| err(CORRUPT))?;
+            if value["finalizedTagCoversAnchor"] != true
+                || value["anchorHash"] != result["receiptCommitment"]["anchorHash"]
+            {
+                return Err(err(CORRUPT));
+            }
+            finality = Some((n, h.to_owned()));
+        }
         let mut record = Record {
-            schema_version: 6,
+            schema_version: if check_state_proof || finality.is_some() {
+                7
+            } else {
+                6
+            },
+            check_state_proof,
+            finality,
             revision: 0,
             reorganizations: 0,
             binding: binding.clone(),
@@ -283,6 +336,18 @@ impl Journal {
         let history = self.lfj_external.get(&key);
         if history.map_or(0, |h| h.latest.revision) != expected_revision {
             return Err(err(CONFLICT));
+        }
+        // The RPC verifier checked that the previous checkpoint is still
+        // on both paths. Normal tip progress alone is not a new settlement.
+        if let Some(old) = history.and_then(|h| h.latest.finality.as_ref()) {
+            if record
+                .finality
+                .as_ref()
+                .is_none_or(|new| new.0 < old.0 || (new.0 == old.0 && new.1 != old.1))
+            {
+                return Err(err(CONFLICT));
+            }
+            record.finality = Some(old.clone());
         }
         if history.is_none() && self.record_count() >= MAX_RECORDS {
             return Err(err("RECEIPT_JOURNAL_LIMIT"));

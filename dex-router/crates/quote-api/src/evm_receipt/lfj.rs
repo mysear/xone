@@ -24,6 +24,7 @@ use xone_simulation::lfj_settlement::{reconcile_receipt, validate_receipt_bindin
 
 mod balances;
 mod coreth;
+mod proof;
 const CHAIN: &str = "evm:43114";
 const INVALID: &str = "INVALID_RECEIPT_REQUEST";
 const MISMATCH: &str = "EVM_NODE_RECEIPT_MISMATCH";
@@ -42,6 +43,10 @@ struct ReceiptRequest {
     check_balances: bool,
     #[serde(default)]
     check_witness: bool,
+    #[serde(default)]
+    check_finality: bool,
+    #[serde(default)]
+    check_state_proof: bool,
 }
 
 pub(crate) async fn receipt(
@@ -79,8 +84,10 @@ pub(crate) async fn receipt(
 }
 
 async fn observe(api: &Api, mut request: ReceiptRequest, deadline: Instant) -> Result<Value> {
+    request.check_witness |= request.check_finality;
+    request.check_balances |= request.check_state_proof;
     if !request.persist {
-        return query_nodes(api, &request).await;
+        return query_nodes(api, &request, None).await;
     }
     let journal = api
         .receipts
@@ -97,6 +104,7 @@ async fn observe(api: &Api, mut request: ReceiptRequest, deadline: Instant) -> R
         .map_err(|_| err("RECEIPT_LOCK"))?
         .lfj_external_load(&request.transaction_hash, id)?;
     let recovered = request.binding_hash.is_some();
+    let pinned = previous.as_ref().and_then(|old| old.finality.clone());
     let revision = if let Some(old) = previous {
         if !api
             .config
@@ -114,6 +122,8 @@ async fn observe(api: &Api, mut request: ReceiptRequest, deadline: Instant) -> R
         }
         request.check_balances |= old.check_balances;
         request.check_witness |= old.check_witness;
+        request.check_state_proof |= old.check_state_proof;
+        request.check_finality |= old.finality.is_some();
         old.revision
     } else if recovered {
         return Err(err("RECEIPT_NOT_FOUND"));
@@ -122,7 +132,7 @@ async fn observe(api: &Api, mut request: ReceiptRequest, deadline: Instant) -> R
     };
     // Never hold the file lock's mutex across the RPC calls. A concurrent
     // refresh must still match our revision when we commit the observation.
-    let mut result = query_nodes(api, &request).await?;
+    let mut result = query_nodes(api, &request, pinned.as_ref()).await?;
     let mut journal = journal.lock().map_err(|_| err("RECEIPT_LOCK"))?;
     if Instant::now() >= deadline {
         return Err(err("SIMULATION_TIMEOUT"));
@@ -130,11 +140,16 @@ async fn observe(api: &Api, mut request: ReceiptRequest, deadline: Instant) -> R
     let saved =
         journal.lfj_external_record(&request.binding, &result, request.check_balances, revision)?;
     result["journal"] = json!({"revision":saved.revision,"reorganizations":saved.reorganizations,
+        "checkFinality":saved.finality.is_some(),"checkStateProof":saved.check_state_proof,
         "checkBalances":saved.check_balances,"checkWitness":saved.check_witness,"recovered":recovered});
     Ok(result)
 }
 
-async fn query_nodes(api: &Api, request: &ReceiptRequest) -> Result<Value> {
+async fn query_nodes(
+    api: &Api,
+    request: &ReceiptRequest,
+    pinned: Option<&(u64, String)>,
+) -> Result<Value> {
     let config = &api.config.config;
     let binding = &request.binding;
     let executors = if binding.get("lfj_first").is_some() {
@@ -181,6 +196,10 @@ async fn query_nodes(api: &Api, request: &ReceiptRequest) -> Result<Value> {
         return Err(err("EVM_NODE_RECEIPT_WITNESS_MISMATCH"));
     }
     primary["witness"] = json!({"sources":2,"matched":true});
+    if request.check_finality {
+        primary["finality"] =
+            coreth::finality(api, &witness, &primary["receiptCommitment"], pinned).await?;
+    }
     Ok(primary)
 }
 
@@ -213,6 +232,9 @@ async fn query(
         "transactionIndex":receipt["transactionIndex"],"status":"NOT_OBSERVED","settlement":null,
     });
     if receipt.is_null() {
+        if request.check_state_proof || request.check_finality {
+            return Err(err(MISMATCH));
+        }
         return Ok(result);
     }
     if receipt["transactionHash"] != *tx
@@ -244,6 +266,10 @@ async fn query(
         settlement["balances"] =
             balances::check(api, &proof.block, &receipt, &request.binding, &settlement).await?;
         result["balancesVerified"] = json!(true);
+    }
+    if request.check_state_proof {
+        result["stateProof"] =
+            proof::check(api, &proof, &receipt, &bytes, &settlement["balances"]).await?;
     }
     proof.recheck(api).await?;
     result["status"] = settlement["status"].clone();

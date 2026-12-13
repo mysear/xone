@@ -2116,6 +2116,16 @@ Avalanche 外部回执接口新增[独立余额核对](dex-router/crates/quote-a
 
 本轮余额来自受控节点的交易前后观测，未完成独立状态树证明、真实主网交易和终局验收。未对外广播，生产准入关闭。
 
+### 真实兑换第二十三轮（2026-12-13）
+
+Avalanche LFJ 外部回执新增两项独立检查。`checkStateProof` 开启余额核对，按 [Coreth 账户证明](dex-router/crates/quote-api/src/evm_receipt/lfj/proof.rs)验证付款人原生余额、nonce 和执行器代码哈希，仅适用于执行块末笔且该块位于结算窗口末尾。`checkFinality` 开启双节点复核，核对[结算头至两个 finalized 头的父哈希链](dex-router/crates/quote-api/src/evm_receipt/lfj/coreth.rs)及共同高度。每节点最多 64 个后继高度，额外预算 16 MiB，超限拒绝。版本 7 日志保留首次共同高度与哈希或账户证明摘要，兼容版本 6。
+
+[单池](integration/artifacts/local/execution-round23.4tp5CU/resingle231.log)与[双跳](integration/artifacts/local/execution-round23.4tp5CU/final231.log)覆盖成功、回滚、两个选项独立及组合启用、重启防降级、分叉、错误账户叶、覆盖不足及超限拒绝。[旧模板](integration/artifacts/local/execution-round23.4tp5CU/old231.log)和 [Base](integration/artifacts/local/execution-round23.4tp5CU/base231.log)兼容通过。独立验收复算了 99,656,725 至 99,656,733 的 9 个区块头，Rust 用后继结算状态根验证 9 个存在账户并拒绝将 2 个缺失账户作为存在账户。
+
+[统一回归](integration/artifacts/local/execution-round23.4tp5CU/regress231.log)通过 329 项，失败 0 项，默认忽略 36 项，本轮相关专项已另跑。
+
+代币余额仍来自受控节点观测，未将历史归档中有矛盾的存储槽作为余额证据。双节点标签覆盖不代表共识证明，顶层 `finalized` 保持为假。未对外广播或进行主网成交验收。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

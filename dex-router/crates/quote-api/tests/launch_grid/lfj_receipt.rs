@@ -7,6 +7,8 @@ use super::{
 };
 #[path = "lfj_receipt_accounts.rs"]
 mod accounts;
+#[path = "lfj_receipt_proofs.rs"]
+mod proofs;
 #[path = "../common/receipt_wire.rs"]
 mod wire;
 use alloy_primitives::keccak256;
@@ -65,6 +67,15 @@ enum Scenario {
     Shifted,
     Replacement,
     NewAnchor,
+    ShortFinality,
+    FarFinality,
+    LongerFinality,
+    ForkFinality,
+    BrokenLink,
+    AlteredProof,
+    WrongPayerLeaf,
+    WrongExecutorLeaf,
+    EthereumLeaf,
 }
 
 fn number(v: &Value) -> u64 {
@@ -239,6 +250,7 @@ fn events(case: &Case, receipt: &Value, s: Scenario) -> Vec<Value> {
 }
 
 struct Observation {
+    evidence: Option<proofs::Evidence>,
     accounts: accounts::Balances,
     block: Value,
     child: Option<Value>,
@@ -458,6 +470,7 @@ fn mined(
     };
     assert!(code.is_string());
     Observation {
+        evidence: None,
         accounts: accounts::Balances::new(case, obs, &r),
         block,
         child,
@@ -499,14 +512,19 @@ fn respond(obs: &Observation, s: Scenario, count: &AtomicUsize, req: Value) -> J
                 obs.receipt.clone()
             }
         }
+        "eth_getProof" => obs.evidence.as_ref().unwrap().account(obs, s, params),
+        "eth_getBlockByNumber" if params[0] == "finalized" => {
+            assert_eq!(params[1], false);
+            obs.evidence.as_ref().unwrap().tip(s)
+        }
         "eth_getBlockByNumber" => {
             assert_eq!(params[1], false);
             let mut header = std::iter::once(block)
                 .chain(obs.child.iter())
                 .chain(obs.window.iter().flat_map(|w| [&w.start, &w.waiting]))
                 .find(|b| b["number"] == params[0])
-                .unwrap()
-                .clone();
+                .cloned()
+                .unwrap_or_else(|| obs.evidence.as_ref().unwrap().header(s, &params[0]));
             let reads = count.fetch_add(1, Ordering::Relaxed);
             if s == Reorg && reads >= 1 + usize::from(obs.child.is_some()) {
                 header["stateRoot"] = json!(format!("0x{}", "dc".repeat(32)));
@@ -782,6 +800,7 @@ pub(super) async fn check(api: &Api, archive: &Archive, cases: &[Case], rows: &[
         verify(api, archive, &cases[0], &rows[0]["success"], s, prefix).await;
     }
     accounts::check(api, archive, cases, rows).await;
+    proofs::check(api, archive, cases, rows).await;
     println!(
         "LFJ receipt HTTP: {} successes and reverts, absence, paired witness and {} rejections",
         cases.len(),

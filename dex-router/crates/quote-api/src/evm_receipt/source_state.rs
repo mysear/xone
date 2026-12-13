@@ -12,7 +12,7 @@ fn mismatch() -> xone_domain::Error {
     err("EVM_NODE_RECEIPT_SOURCE_STATE_MISMATCH")
 }
 
-fn nodes(value: &Value) -> Result<Vec<Bytes>> {
+pub(super) fn nodes(value: &Value) -> Result<Vec<Bytes>> {
     let nodes = value.as_array().ok_or_else(mismatch)?;
     if nodes.len() > 65 {
         return Err(mismatch());
