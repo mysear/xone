@@ -319,15 +319,19 @@ Base 代币证明用例在同一状态根下构建 WETH、USDC 代理及其实�
 
 [费用参考工具](tools/acceptance/base_fee_oracle.cjs) 使用本地 `integration/.runtime/design-review/op-karst-reference/source/optimism-60360273aada79572fe2212497de578ad2fa249b/op-node/rollup/derive/jovian_upgrade_transactions.go` 中的 GasPriceOracle 和 L1Block 字节码。测试使用受控 Jovian 参数，验证费用输入编码与计算。测试的 Gas、费率、nonce、账户余额和分叉选择不代表 Base 历史区块的真实费用环境。
 
-`synthetic_base_signed_split` 使用临时钱包和对应的 Slipstream 费率上下文，离线验证签名与原模板是否匹配。指定 `XONE_BASE_SIGNED_IMAGE` 后，测试把核签通过的交易经标准输入交给[本地执行脚本](tools/acceptance/base_signed.cjs)。脚本在内存 Ganache 中恢复两个池及其依赖，分别执行足额授权和少一个最小单位授权的场景。归档网格继续使用原始调用者。临时钱包的执行结果单独统计，不向外部节点发送交易。
+`synthetic_base_signed_split` 使用临时钱包和对应的 Slipstream 费率上下文，离线验证签名与原模板是否匹配。指定 `XONE_BASE_SIGNED_IMAGE` 后，测试把核签通过的交易经标准输入交给[本地执行脚本](tools/acceptance/base_signed.cjs)。脚本先验证归档区块头、WETH、USDC 代理及其实现的账户与存储证明，再在内存 Ganache 中恢复两池与这些代币合约，分别执行足额授权和少一个最小单位授权的场景。归档网格继续使用原始调用者。临时钱包的执行结果单独统计，不向外部节点发送交易。
 
-临时钱包继承归档调用者在 Slipstream 费用合约中的费率配置。代币账本、资金、授权、执行器和区块环境均由测试设置。此处核对的是本地 EVM 执行费。Base 的 L1 数据费和运营费另用上面的费用参考工具复算。
+临时钱包继承归档调用者在 Slipstream 费用合约中的费率配置。签名回放使用归档代币字节码。测试设置池的代币余额、付款人资金和授权、执行器余额与本地区块环境。未签名网格仍使用简化代币账本。本地 EVM 仅计执行费，Base 的 L1 数据费和运营费另用上面的费用参考工具复算。
+
+[交易前后证明核验](../dex-router/crates/quote-api/tests/mixed_pair_v3_exact_out/base_signed_proofs.rs)重算本地 Shanghai 父子区块头、交易根和回执根。子块只有这笔签名交易，因此可分别从父块和子块的状态根核对付款人、收款人、执行器与两个池的相关代币余额、剩余授权和 USDC 实现槽。这里验证的是本地执行的状态变化。
+
+Ganache 7.9.2 对失败回执的状态使用单字节 `0x00`。本地上海回放只按该版本的编码核对回滚回执根。下述 Jovian 夹具与生产回执校验仍按标准 RLP 整数零编码为 `0x80`。
 
 [待打包用例](../dex-router/crates/quote-api/tests/mixed_pair_v3_exact_out/base_pending.rs) 在 ExactIn 与 ExactOut 下分别检查单节点和双节点观测。用同一付款人重新签署 Gas 不足或改动调用数据的交易，验证服务拒绝这两种请求。另检查原文与字段冲突、查询期间出现回执、重启后保留双节点和待打包检查、成交回执消失及重新打包后回滚。
 
 同一测试还将签名交易和 L1 属性存款放入[合成 Jovian 区块](../dex-router/crates/quote-api/tests/mixed_pair_v3_exact_out/base_receipt.rs)。每次从没有报价缓存的新服务实例调用 `POST /v1/transactions/base-split/receipt`。WETH 与 USDC 两个方向分别覆盖 ExactIn 和 ExactOut，检查成功、回滚、未观测、权限、区块替换、签名、绑定、代码、交易根、回执根、存款 nonce、逐腿转账、费用和数据占用量。成功时 `unspentLimit` 以签名调用中的输入上限为准，可能小于原始报价请求的预算余量。回执和区块由本地 RPC 桩提供，不证明主网收付或最终性。
 
-启用 `XONE_BASE_SIGNED_IMAGE` 后，另将同笔签名交易在 Ganache 中实际产生的日志与 Gas 用量放入受控 Jovian 区块，重建交易根、回执根和区块头。重启后通过回执接口开启 `checkPoolBalances`，用 Ganache 实测的交易前后代币余额和授权额度响应节点查询。成交时核对两池的 `Swap`、四条 `Transfer` 和逐池收付，回滚时核对零收付及额度不变，两种情况均检查执行器保留原有余额。
+启用 `XONE_BASE_SIGNED_IMAGE` 后，另将同笔签名交易在 Ganache 中实际产生的日志与 Gas 用量放入受控 Jovian 区块，重建交易根、回执根和区块头。重启后通过回执接口开启 `checkTokenProof`，用 Ganache 实测的交易前后代币余额和授权额度响应节点查询。成交时核对两池的 `Swap`、四条 `Transfer` 和逐池收付，回滚时核对零收付及额度不变，两种情况均检查执行器保留原有余额。
 
 Ganache 本地账本只扣 Shanghai 执行费。HTTP 用例单独设置原生币初始余额，按实测 Gas 和受控 Jovian 参数复算付款人及费用账户的余额变化、L1 数据费、运营费和退款。另构造缺失、重复、提前或字段错误的池事件，重新计算区块承诺后检查接口是否拒绝。余额反例包括两池合计正确但分配错误、执行器余额异常和授权扣减错误。
 

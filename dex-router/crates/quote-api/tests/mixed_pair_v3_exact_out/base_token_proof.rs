@@ -9,9 +9,10 @@ use serde_json::{json, Value};
 use std::{fs, path::Path, sync::OnceLock};
 
 const WETH: &str = "0x4200000000000000000000000000000000000006";
-const USDC: &str = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913";
-const IMPL: &str = "0x2ce6311ddae708829bc0784c967b7d77d19fd779";
-const POINTER: &str = "0x7050c9e0f4ca769c69bd3a8ef740bc37934f8e2c036e5a723fd8ee048ed3f8c3";
+pub(crate) const USDC: &str = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913";
+pub(crate) const IMPL: &str = "0x2ce6311ddae708829bc0784c967b7d77d19fd779";
+pub(crate) const POINTER: &str =
+    "0x7050c9e0f4ca769c69bd3a8ef740bc37934f8e2c036e5a723fd8ee048ed3f8c3";
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum Mode {
@@ -25,7 +26,7 @@ pub(super) enum Mode {
     ImplCode,
 }
 
-fn code(owner: &str) -> B256 {
+pub(crate) fn code(owner: &str) -> B256 {
     static ARCHIVE: OnceLock<Value> = OnceLock::new();
     let archive = ARCHIVE.get_or_init(|| {
         serde_json::from_slice(&fs::read(std::env::var_os("XONE_BASE_PRESTATE").unwrap()).unwrap())
@@ -42,7 +43,7 @@ fn code(owner: &str) -> B256 {
     digest
 }
 
-fn mapping(owner: &str, key: B256) -> B256 {
+pub(crate) fn mapping(owner: &str, key: B256) -> B256 {
     let mut buf = [0u8; 64];
     buf[12..32].copy_from_slice(&hex::decode(&owner[2..]).unwrap());
     buf[32..].copy_from_slice(key.as_slice());

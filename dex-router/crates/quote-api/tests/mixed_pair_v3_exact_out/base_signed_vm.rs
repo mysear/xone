@@ -2,6 +2,8 @@
 //! feeds its measured gas and logs into the synthetic Jovian receipt tests.
 use alloy_primitives::{keccak256, U256};
 use serde_json::{json, Value};
+#[path = "base_signed_proofs.rs"]
+mod proofs;
 use std::{
     env,
     path::PathBuf,
@@ -165,6 +167,7 @@ pub(super) fn verify(q: &Value, registered: &Value, signed: &Value) -> Option<Va
             amount(&row["before"]["native"]),
             amount(&row["after"]["native"]) + U256::from(fee)
         );
+        proofs::verify(q, binding, signed, row);
         check_tokens(q, binding, amount(budget), row, success);
         row["signedEstimate"] = registered["signedEnvelope"]["fees"]["cost"].clone();
         row["bindingHash"] = registered["bindingHash"].clone();

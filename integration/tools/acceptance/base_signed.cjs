@@ -9,6 +9,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const {ethers} = require(path.resolve(__dirname, '../../.runtime/stable-reference/node_modules/ethers'));
 const {compile} = require('./base_execution.cjs');
+const {verifiedTokenAccounts} = require('./base_token_layout.cjs');
 const {address, withArchive, word} = require('./grid_v3.cjs');
 const {mineOrders} = require('./lfj_receipts.cjs');
 const slot = (owner, index) => ethers.utils.solidityKeccak256(['uint256', 'uint256'], [owner, index]);
@@ -19,30 +20,37 @@ const slip = '0xb2cc224c1c9fee385f8ad6a55b4d94e92359dc59';
 const moduleAddress = '0x090b2a6bb475c00e2256e2095a60887cd710803b';
 const reserve = 1n << 160n;
 
-// Preserve the old call-only ledger for the archived unsigned grid. This
-// model emits transfers inside the EVM so that a revert removes them too.
-const ledger = `// SPDX-License-Identifier: MIT
-pragma solidity 0.8.26;
-contract Ledger {
-    mapping(address => uint256) public balanceOf;
-    mapping(address => mapping(address => uint256)) public allowance;
-    event Transfer(address indexed from, address indexed to, uint256 amount);
-    error Allowance();
-    function transfer(address to, uint256 n) external returns (bool) {
-        return move(msg.sender, to, n);
-    }
-    function transferFrom(address from, address to, uint256 n) external returns (bool) {
-        if (allowance[from][msg.sender] < n) revert Allowance();
-        allowance[from][msg.sender] -= n;
-        return move(from, to, n);
-    }
-    function move(address from, address to, uint256 n) private returns (bool) {
-        balanceOf[from] -= n;
-        balanceOf[to] += n;
-        emit Transfer(from, to, n);
-        return true;
-    }
-}`;
+const tokenAbi = new ethers.utils.Interface([
+  'function balanceOf(address) view returns (uint256)',
+  'function allowance(address,address) view returns (uint256)',
+]);
+const pointer = '0x7050c9e0f4ca769c69bd3a8ef740bc37934f8e2c036e5a723fd8ee048ed3f8c3';
+
+// Replace only the explicitly modeled funding slots. Keep the archive's
+// proxy, pause state and implementation, and track every read during mining.
+async function fundTokens(job, pools, sell, owner, recipient, budget, dx) {
+  const [weth, usdc] = job.tokens;
+  const balanceKey = (token, holder) => slot(holder, token === weth ? 3 : 9);
+  const allowance = slot(target, slot(owner, sell === weth ? 4 : 10));
+  const accounts = await verifiedTokenAccounts();
+  const keys = new Map(accounts.map(a => [a.address, []]));
+  for (const token of job.tokens) {
+    const account = accounts.find(a => a.address === token);
+    const storage = new Map(account.storage);
+    const fund = (key, value) => {
+      storage.set(key, word(value));
+      keys.get(token).push(key);
+    };
+    for (const p of pools) fund(balanceKey(token, p), reserve);
+    fund(balanceKey(token, target), token === sell ? 31n : 37n);
+    fund(balanceKey(token, token === sell ? owner : recipient), token === sell ? budget : 0n);
+    if (token === sell) fund(allowance, dx);
+    if (token === usdc) keys.get(token).push(pointer);
+    account.storage = [...storage];
+  }
+  job.accounts = job.accounts.filter(a => !keys.has(a.address)).concat(accounts);
+  return {balanceKey, allowance, keys};
+}
 
 function archive(owner) {
   const {job} = JSON.parse(fs.readFileSync(process.env.XONE_BASE_SIGNED_IMAGE, 'utf8'));
@@ -78,7 +86,7 @@ async function run({signedTransaction, transactionHash, binding, budget}) {
   assert.deepEqual(tx.accessList, []);
   assert.deepEqual(binding.transaction, {chain_key:'evm:8453', from:owner, to:target, value:'0', data:tx.data});
   const {job, modeled} = archive(owner);
-  const {abi, config, token, runtime} = compile('BaseV3Split', target, ledger);
+  const {abi, config, runtime} = compile('BaseV3Split', target);
   assert.deepEqual(binding.executor, config);
   const [exact, zero, slipFirst, caller, to, first, second, limit] = abi.decodeFunctionData('execute', tx.data);
   assert.equal(owner, caller.toLowerCase());
@@ -92,11 +100,11 @@ async function run({signedTransaction, transactionHash, binding, budget}) {
   assert(BigInt(budget) >= dx);
   assert.deepEqual(binding.allowance, {token:sell, owner, spender:target, amount:String(dx)});
   const native = exact ? 100000000n : 5000000n;
-  return withArchive(job, {[target]:runtime, [sell]:token, [buy]:token}, async ({raw, rpc, view, reset, trace}) => {
+  const {balanceKey, allowance, keys} = await fundTokens(job, pools, sell, owner, recipient, BigInt(budget), dx);
+  return withArchive(job, {[target]:runtime}, async ({raw, rpc, view, reset, trace}) => {
     const set = (a, key, n) => rpc('evm_setAccountStorageAt', a, key, word(n));
     const read = async (a, key, at = 'latest') => decimal(await rpc('eth_getStorageAt', a, key, at));
-    const allowance = slot(target, slot(owner, 1));
-    const balance = (token, who) => read(token, slot(who, 0));
+    const balance = (token, who) => read(token, balanceKey(token, who));
     async function balances() {
       const point = {
         nonce:decimal(await rpc('eth_getTransactionCount', owner, 'latest')),
@@ -108,10 +116,27 @@ async function run({signedTransaction, transactionHash, binding, budget}) {
       for (const p of pools) point.pools[p] = {sell:await balance(sell, p), buy:await balance(buy, p)};
       return point;
     }
-    for (const p of pools) for (const t of job.tokens) await set(t, slot(p, 0), reserve);
-    await set(sell, slot(target, 0), 31n);
-    await set(buy, slot(target, 0), 37n);
-    await set(sell, slot(owner, 0), BigInt(budget));
+    // Run getters outside the transaction trace so they cannot supply
+    // missing execution evidence. Bind both proof sets to explicit heights.
+    async function prove(point, height) {
+      const check = async (token, fn, args, expected) => {
+        const data = tokenAbi.encodeFunctionData(fn, args);
+        const result = await rpc('eth_call', {from:owner, to:token, data}, height);
+        assert.equal(result, word(expected));
+      };
+      await check(sell, 'allowance', [owner, target], point.allowance);
+      await check(sell, 'balanceOf', [owner], point.payerSell);
+      await check(buy, 'balanceOf', [recipient], point.recipientBuy);
+      for (const [who, amounts] of [[target, point.executor], ...Object.entries(point.pools)]) {
+        await check(sell, 'balanceOf', [who], amounts.sell);
+        await check(buy, 'balanceOf', [who], amounts.buy);
+      }
+      const proofs = {};
+      for (const [contract, slots] of keys) {
+        proofs[contract] = await rpc('eth_getProof', contract, slots, height);
+      }
+      return proofs;
+    }
     await rpc('evm_setAccountNonce', owner, '0x9');
     await rpc('evm_setAccountBalance', owner, ethers.utils.hexValue(native));
     // Empty blocks have a constant historical timestamp. Ganache's integer
@@ -132,7 +157,11 @@ async function run({signedTransaction, transactionHash, binding, budget}) {
       const approval = success ? dx : dx - 1n;
       await set(sell, allowance, approval);
       const parent = await rpc('eth_getBlockByNumber', 'latest', false);
-      if (!success) await assert.rejects(view(target, tx.data), {data:ethers.utils.id('Allowance()').slice(0, 10)});
+      if (!success) {
+        const reason = zero ? '0x' : '0x08c379a0' + ethers.utils.defaultAbiCoder.encode(
+          ['string'], ['ERC20: transfer amount exceeds allowance']).slice(2);
+        await assert.rejects(view(target, tx.data), {data:reason});
+      }
       reset();
       payments.length = 0;
       writes.clear();
@@ -141,6 +170,8 @@ async function run({signedTransaction, transactionHash, binding, budget}) {
       const {block, rows:[{receipt, before, after}]} = await mineOrders(rpc, orders, job.block.timestamp_ms / 1000);
       assert.equal(block.parentHash, parent.hash);
       const evidence = trace();
+      for (const contract of keys.keys()) assert(evidence.executed_runtime_sha256[contract]);
+      assert(evidence.storage_reads.includes(sell + ':' + allowance));
       assert(evidence.storage_reads.includes(moduleAddress + ':' + modeled));
       assert(pools.every(p => [...writes.values()].some(([a]) => a === p)));
       assert.equal(before.nonce, '9');
@@ -183,10 +214,12 @@ async function run({signedTransaction, transactionHash, binding, budget}) {
           assert.equal(await read(a, key), await read(a, key, parent.number));
         }
       }
+      before.proofs = await prove(before, parent.number);
+      after.proofs = await prove(after, block.number);
       await rpc('miner_start');
       assert(await rpc('evm_revert', checkpoint));
       assert.equal((await rpc('eth_getBlockByNumber', 'latest', false)).hash, root.hash);
-      return {block, receipt, before, after};
+      return {parentHeader:parent, block, receipt, before, after};
     }
     const success = await branch(true);
     const revert = await branch(false);

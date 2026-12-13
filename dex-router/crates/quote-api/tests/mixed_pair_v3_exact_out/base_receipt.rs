@@ -465,7 +465,7 @@ mod pool_audit;
 #[path = "base_state_proof.rs"]
 mod state_proof;
 #[path = "base_token_proof.rs"]
-mod token_proof;
+pub(super) mod token_proof;
 #[path = "base_witness.rs"]
 mod witness;
 use witness::Head;

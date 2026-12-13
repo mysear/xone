@@ -2200,6 +2200,12 @@ Base 双池与 Avalanche 单池、双跳核签请求支持 `persistBinding`。�
 
 [原合约读取](integration/artifacts/local/execution-round35.LQvXUF/layout243.log)在本地执行归档的 WETH、USDC 代理及实现字节码，12 项余额和授权读取通过。独立验收复核归档高度 63180533 的 3 份账户及 5 份存储证明。[Base 双向四组](integration/artifacts/local/execution-round35.LQvXUF/signed243.log)验证成交、回滚、代理及存储异常、重启与双节点复查。签名回放使用本地代币账本和受控状态树。[Avalanche 单池](integration/artifacts/local/execution-round35.LQvXUF/single243.log)和[双跳](integration/artifacts/local/execution-round35.LQvXUF/fresh243.log)通过。[统一回归](integration/artifacts/local/execution-round35.LQvXUF/regress243.log)通过 345 项，失败 0 项，默认忽略 36 项。仅支持块内末笔，交易前读数仍依赖节点，未向外部节点广播，现场验收待补。
 
+### 真实兑换第三十六轮（2026-12-13）
+
+[Base 签名回放](integration/tools/acceptance/base_signed.cjs)改用归档 WETH、USDC 代理和实现合约。加载前验证高度 63180533 的区块头、3 份账户和 14 个存储槽证明。[原合约读取](integration/artifacts/local/execution-round36.EHH3Qe/finallayout244.log)通过 12 项。池储备对应的代币余额、临时钱包资金和授权仍由测试设置。[Rust 独立核验](dex-router/crates/quote-api/tests/mixed_pair_v3_exact_out/base_signed_proofs.rs)从本地父子区块头验证交易根、回执根及执行前后的代币账户和存储证明。首次回滚回执根不符，经最小复现和独立编码确认 Ganache 7.9.2 将失败状态编码成单字节 `0x00`。该处理仅用于本地 Ganache 回滚回执，生产及 Jovian 标准编码保持不变。
+
+[最终签名回放](integration/artifacts/local/execution-round36.EHH3Qe/clean244.log)通过双向 ExactIn、ExactOut 共 4 笔成交和 4 笔授权少一个原子单位的回滚。[两套未签名网格](integration/artifacts/local/execution-round36.EHH3Qe/replay244.log)保留简化代币账本，Ganache 与 REVM 复算一致。[统一回归](integration/artifacts/local/execution-round36.EHH3Qe/regress244.log)通过 345 项，失败 0 项，默认忽略 36 项。本轮只验证受控环境的交易前后证明，生产回执接口的交易前读数仍依赖节点，未向外部节点广播，现场结算待验。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)
