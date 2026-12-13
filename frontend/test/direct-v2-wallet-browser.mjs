@@ -375,6 +375,38 @@ async function exercise(browser,name){
         blockHash,transactionsRoot,receiptsRoot,parentStateRoot:peer.parent.stateRoot,stateRoot:peer.block.stateRoot};
     }
     const success=await settlement(false);
+    assert((await receipt.textContent()).includes('检查点即收录块'));
+    if(name===directV2Cases[0]){
+      mock.mode='trusted checkpoint';
+      const advanced=()=>ledger(ethers.utils,{ready,fields,options},signed,code,charges,
+        {side:true,descendants:2,finalizedDepth:2});
+      mock.mined=advanced();
+      peer=advanced();
+      const checkpoint=peer.children[0];
+      const callsBefore=[mock.mined.methods.length,peer.methods.length];
+      await page.fill('#directV2TrustedNumber',String(BigInt(checkpoint.number)));
+      assert.equal(await receipt.textContent(),'');
+      await page.click('#directV2ReceiptCheck');
+      await receipt.filter({hasText:'请成对填写可信检查点'}).waitFor();
+      assert.deepEqual([mock.mined.methods.length,peer.methods.length],callsBefore);
+      await page.fill('#directV2TrustedHash',checkpoint.hash);
+      assert.equal(await receipt.textContent(),'');
+      await page.click('#directV2ReceiptCheck');
+      await receipt.filter({hasText:'已匹配外部可信检查点'}).waitFor();
+      const matched=await receipt.textContent();
+      for(const expected of [checkpoint.hash,'1 个连续父块链接','未独立验证最终性','SUCCESS'])
+        assert(matched.includes(expected),expected);
+      await page.fill('#directV2TrustedHash',word(999));
+      assert.equal(await receipt.textContent(),'');
+      await page.click('#directV2ReceiptCheck');
+      await receipt.filter({hasText:'双节点核账未通过'}).waitFor();
+      assert(!(await receipt.textContent()).includes('SUCCESS'));
+      await page.fill('#directV2TrustedHash','');
+      await page.fill('#directV2TrustedNumber','');
+      assert.equal(await receipt.textContent(),'');
+      mock.mined=make();
+      peer=make();
+    }
     mock.mode='agreed forged side transaction';
     for(const view of [mock.mined,peer])view.full.transactions.at(-1).nonce='0x2';
     await page.click('#directV2ReceiptCheck');

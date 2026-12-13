@@ -1790,11 +1790,15 @@ function witnessOptions(prefix){
   const local=host=>['localhost','127.0.0.1','[::1]'].includes(host);
   if(url.username || url.password || (url.protocol!=='https:' &&
     !(url.protocol==='http:' && local(location.hostname) && local(url.hostname)))) throw new Error();
-  const blockNumber=$(prefix+'PreviousNumber').value.trim(),blockHash=$(prefix+'PreviousHash').value.trim().toLowerCase();
-  if(!blockNumber && !blockHash) return {url,previous:null};
+  return {url,previous:witnessPoint(prefix+'Previous')};
+}
+
+function witnessPoint(prefix){
+  const blockNumber=$(prefix+'Number').value.trim(),blockHash=$(prefix+'Hash').value.trim().toLowerCase();
+  if(!blockNumber && !blockHash) return null;
   if(!/^[1-9]\d{0,19}$/.test(blockNumber) || BigInt(blockNumber)>=(1n<<64n) ||
     !/^0x[0-9a-f]{64}$/.test(blockHash) || !BigInt(blockHash)) throw new Error();
-  return {url,previous:{blockNumber,blockHash}};
+  return {blockNumber,blockHash};
 }
 
 function receiptWitness(url,signal){
@@ -1850,6 +1854,14 @@ function witnessSummary(result){
     ?'所填原区块哈希与规范链不符，'+(result.status==='PENDING'?'当前暂无回执':'交易当前已收录'):'';
   const detail=prior?' · '+prior+'（无法证明历史收录）':'';
   if(result.status==='PENDING') return detail+pendingSummary(result,true);
+  if(result.coverage==='HEIGHT_ONLY') return detail+' · 双节点 finalized 高度已达收录高度，但距离超过 128 块，未验证连续区块链接。可填写更接近收录块的可信检查点。未独立验证最终性。';
+  if(result.ancestry){
+    const {source,links}=result.ancestry;
+    const origin=source==='TRUSTED'?'已匹配外部可信检查点，最终性取决于所选来源':'双节点 finalized 标签已覆盖交易区块';
+    const path=links===0?'检查点即收录块':'已核对从收录块至检查点的 '+links+' 个连续父块链接';
+    return detail+' · '+origin+' · 检查点 '+result.checkpoint.number+' · '+result.checkpoint.hash+
+      ' · '+path+' · 未独立验证最终性。';
+  }
   return detail+' · 双节点 finalized 标签'+(result.coverage==='COVERED'?'已':'尚未')+'覆盖交易区块'+
     ' · 共同检查点 '+result.checkpoint.number+' · '+result.checkpoint.hash+' · 未独立验证最终性。';
 }
@@ -1879,7 +1891,9 @@ function bindReceiptReview(prefix){
     button.disabled=false;
     status.textContent=message;
   }
-  for(const field of ['ExpectedHash','ReceiptHash','ReceiptFile','WitnessEnabled','WitnessUrl','PreviousNumber','PreviousHash']){
+  const inputs=['ExpectedHash','ReceiptHash','ReceiptFile','WitnessEnabled','WitnessUrl','PreviousNumber','PreviousHash'];
+  if(direct) inputs.push('TrustedNumber','TrustedHash');
+  for(const field of inputs){
     $(prefix+field).addEventListener('input',()=>reset());
   }
   button.addEventListener('click',async()=>{
@@ -1902,6 +1916,13 @@ function bindReceiptReview(prefix){
       catch{
         status.textContent='核账未通过。请填写无凭据、查询参数和片段的公共 HTTPS RPC 地址。原区块高度和哈希需成对填写。';
         return;
+      }
+      if(direct){
+        try{options.trusted=witnessPoint('directV2Trusted');}
+        catch{
+          status.textContent='核账未通过。请成对填写可信检查点的十进制高度和 0x 开头的区块哈希。';
+          return;
+        }
       }
     }
     const review={provider,controller:new AbortController(),changed:()=>{
@@ -1932,7 +1953,7 @@ function bindReceiptReview(prefix){
       const inspect=direct?reviewDirectV2WalletReceipt:reviewRouter02WalletReceipt;
       const witness=direct?reviewDirectV2Witness:reviewRouter02Witness;
       const r=options
-        ?await witness(provider,receiptWitness(options.url,review.controller.signal),pack,hash,current,options.previous)
+        ?await witness(provider,receiptWitness(options.url,review.controller.signal),pack,hash,current,options.previous,options.trusted)
         :await inspect(provider,pack,hash,current);
       if(!current()) throw new Error();
       const summary=pack.quote.chainKey+' · '+hash+' · '+r.status;
@@ -1950,6 +1971,7 @@ function bindReceiptReview(prefix){
           (options?witnessSummary(r):' · 尚未确认最终性。');
     }catch{
       if(active===review) reset(!matched?'核账未通过。请核对核账包、原文件摘要和交易哈希。':
+        options?.trusted?'双节点核账未通过。请核对两节点的收录与 finalized 状态、可信检查点及其与收录块的距离（最多 128 块）。避免重复提交。':
         options?'双节点核账未通过。请确认节点支持跨域和历史查询，且提供一致的区块和交易状态。请稍后重查，避免重复提交。':
         '核账未通过。请检查交易模板、钱包网络、区块回执和历史余额，稍后重查，避免重复提交。');
     }finally{

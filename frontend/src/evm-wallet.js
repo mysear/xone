@@ -1200,9 +1200,9 @@ export async function directV2ReviewPackage(p,q,fields,chain,fees,hash){
   return directV2Archive(p,q,fields,chain,fees,hash,directV2PreparationMatches);
 }
 
-function reviewDirectV2Providers(providers,archive,hash,current,previous){
+function reviewDirectV2Providers(providers,archive,hash,current,previous,trusted=null){
   return timedV3Review(current,async check=>{
-    const [saved,prior]=structuredClone([archive,previous]);
+    const [saved,prior,checkpoint]=structuredClone([archive,previous,trusted]);
     const {preparation:p,quote:q,chain,fields}=saved;
     const expected=await directV2Archive(p,q,fields,chain,p.feeContext,hash,directV2ArchivedPreparationMatches);
     verify(encodeTransactionTemplate(expected)===encodeTransactionTemplate(saved));
@@ -1250,7 +1250,7 @@ function reviewDirectV2Providers(providers,archive,hash,current,previous){
       return reviewDirectV2Block(p,q,hash,{...observation,deposit,fullBlock,parentProof,minedProof},check);
     });
     if(providers.length===1) return (await inspect(providers[0])).result;
-    return inspectEvmWitness(providers,template,q,hash,prior,check,inspect,directReceiptFields);
+    return inspectEvmWitness(providers,template,q,hash,prior,check,inspect,directReceiptFields,checkpoint);
   });
 }
 
@@ -1258,9 +1258,9 @@ export async function reviewDirectV2WalletReceipt(provider,archive,hash,current)
   return reviewDirectV2Providers([provider],archive,hash,current,null);
 }
 
-export async function reviewDirectV2Witness(primary,witness,archive,hash,current,previous=null){
+export async function reviewDirectV2Witness(primary,witness,archive,hash,current,previous=null,trusted=null){
   verify(primary!==witness && [primary,witness].every(p=>typeof p?.request==='function'));
-  return reviewDirectV2Providers([primary,witness],archive,hash,current,previous);
+  return reviewDirectV2Providers([primary,witness],archive,hash,current,previous,trusted);
 }
 
 export async function router02ReviewPackage(p,q,fields,chain,fees,hash){
@@ -1322,11 +1322,42 @@ function receiptIdentity(r,extraFields){
       log.blockHash,log.blockNumber,log.removed??false])]);
 }
 
-// A common finalized tag is only an observation by two providers. Pin the
-// sampled heights, including adjacent parent links, without claiming a full
-// ancestry proof across arbitrary distances or downloading the entire chain.
-async function inspectEvmWitness(providers,template,quote,hash,previous,check,inspect,extraFields=[]){
+const maxCheckpointLinks=128n;
+
+// Parent links prove ancestry up to an observed or supplied execution hash.
+// The consensus finality of that hash is outside the execution RPC proof.
+export async function checkDirectAncestry(chainId,provider,mined,end,canonical,check){
+  const inclusion=rpcInteger(mined.number);
+  verify(typeof end==='bigint' && end>=inclusion && end<(1n<<64n) && end-inclusion<=maxCheckpointLinks);
+  const {evmHeaderHash}=await import('./evm-block-roots.js');
+  check();
+  const time=h=>rpcInteger(h.timestamp)*1000n+(chainId==='0x38'?BigInt(h.mixHash):0n);
+  let parent=mined;
+  verify(evmHeaderHash(chainId,parent)===parent.hash);
+  for(let start=inclusion+1n;start<=end;start+=4n){
+    check();
+    const batch=[];
+    for(let n=start;n<start+4n && n<=end;n++)batch.push(canonical(provider,n));
+    const headers=await Promise.all(batch);
+    check();
+    for(const header of headers){
+      verify(rpcInteger(header.number)===rpcInteger(parent.number)+1n && header.parentHash===parent.hash &&
+        evmHeaderHash(chainId,header)===header.hash);
+      // Base can produce multiple blocks per second. Its RPC timestampMs
+      // projection is optional and is not committed by the execution header.
+      verify(chainId==='0x2105'?time(header)>=time(parent):time(header)>time(parent));
+      parent=header;
+    }
+  }
+  return parent.hash;
+}
+
+async function inspectEvmWitness(providers,template,quote,hash,previous,check,inspect,extraFields=[],trusted=null){
   const anchorHeight=BigInt(quote.snapshotRef.block.number_or_slot);
+  if(trusted!==null){
+    verify(template.directV2 && typeof trusted.blockNumber==='string' && /^[1-9][0-9]{0,19}$/.test(trusted.blockNumber) &&
+      BigInt(trusted.blockNumber)>anchorHeight && BigInt(trusted.blockNumber)<(1n<<64n) && validHash(trusted.blockHash));
+  }
   if(previous!==null){
     verify(typeof previous.blockNumber==='string' && /^[1-9][0-9]{0,19}$/.test(previous.blockNumber) &&
       BigInt(previous.blockNumber)>anchorHeight && BigInt(previous.blockNumber)<(1n<<64n) &&
@@ -1369,18 +1400,38 @@ async function inspectEvmWitness(providers,template,quote,hash,previous,check,in
     verify(observe(header)===height);
     return header;
   };
-  let checkpoint=null,coverage=null,prior=null;
+  let checkpoint=null,coverage=null,prior=null,ancestry;
   const inclusion=mined?rpcInteger(mined.number):null;
-  let tags;
+  const trustedHeight=trusted===null?null:BigInt(trusted.blockNumber);
+  if(trusted!==null)verify(mined && trustedHeight>=inclusion && trustedHeight-inclusion<=maxCheckpointLinks);
+  let tags,low;
   if(mined){
     const first=await Promise.all(providers.map(p=>block(p,'finalized')));
     check();
     tags=first.map(observe);
-    const low=tags[0]<=tags[1]?tags[0]:tags[1];
+    low=tags[0]<=tags[1]?tags[0]:tags[1];
     checkpoint={number:String(low),hash:byHeight.get(low)};
     coverage=low>=inclusion?'COVERED':'NOT_COVERED';
     await Promise.all(providers.map((p,i)=>canonical(p,tags[i])));
     check();
+    if(trusted!==null){
+      verify(trustedHeight<=low);
+      checkpoint={number:trusted.blockNumber,hash:trusted.blockHash};
+    }
+    if(template.directV2 && coverage==='COVERED'){
+      // In RPC mode walk each provider to its own first finalized tag.
+      // An external hash instead fixes the common endpoint for both walks.
+      const ends=tags.map(tag=>trustedHeight??tag);
+      if(ends.some(end=>end-inclusion>maxCheckpointLinks))coverage='HEIGHT_ONLY';
+      else{
+        await Promise.all(providers.map(async(p,i)=>{
+          const last=await checkDirectAncestry(template.transaction.chainId,p,mined,ends[i],canonical,check);
+          verify(last===(trusted===null?first[i].hash:trusted.blockHash));
+        }));
+        check();
+        ancestry={source:trusted===null?'RPC':'TRUSTED',links:Number(BigInt(checkpoint.number)-inclusion)};
+      }
+    }
   }
   await Promise.all(providers.map(async(p,i)=>{
     const tag=mined?observe(await block(p,'finalized')):null;
@@ -1394,7 +1445,7 @@ async function inspectEvmWitness(providers,template,quote,hash,previous,check,in
     else await (i===0?left:right).follow(head,left.start<right.start?left.start:right.start);
     const heights=new Set([0n,anchorHeight]);
     if(previous) heights.add(oldHeight);
-    if(mined) for(const n of [tags[i],tag,BigInt(checkpoint.number),inclusion]) heights.add(n);
+    if(mined) for(const n of [tags[i],tag,low,BigInt(checkpoint.number),inclusion]) heights.add(n);
     await Promise.all([...heights].map(async n=>{
       const header=await canonical(p,n);
       if(n===oldHeight && n!==inclusion && Array.isArray(header.transactions))
@@ -1410,7 +1461,7 @@ async function inspectEvmWitness(providers,template,quote,hash,previous,check,in
       (!byHash.has(previous.blockHash) || byHash.get(previous.blockHash)===oldHeight));
     prior=unchanged?'UNCHANGED':'ORPHANED';
   }
-  return {...result,coverage,checkpoint,prior};
+  return {...result,coverage,checkpoint,prior,...(ancestry?{ancestry}:{})};
 }
 
 export async function reviewV3Witness(primary,witness,template,quote,chain,hash,current,previous=null){

@@ -7,6 +7,7 @@ import {baseTokens,bscDeployments,directV2Cases,directV2Codes} from './direct-v2
 import {parseQuoteResponse,encodeTransactionTemplate} from '../src/model.js';
 import {directV2ReviewPackage,reviewDirectV2WalletReceipt,reviewDirectV2Witness} from '../src/evm-wallet.js';
 import {ledger,receiptFees} from './direct-v2-ledger.js';
+import {sealBlock} from './direct-v2-block.js';
 import {rehash,withAllowance} from './direct-v2-funding.js';
 
 const dir=process.env.XONE_DIRECT_V2_FIXTURE_DIR;
@@ -15,6 +16,71 @@ const word=n=>'0x'+BigInt(n).toString(16).padStart(64,'0');
 const data=values=>'0x'+values.map(x=>word(x).slice(2)).join('');
 const other='0x0000000000000000000000000000000000000041';
 const depositMethod='eth_getTransactionByBlockHashAndIndex';
+const point=header=>({blockNumber:String(BigInt(header.number)),blockHash:header.hash});
+
+async function checkAncestry(make,witness,utils){
+  const tip=(finalizedDepth,descendants=finalizedDepth)=>make({descendants,finalizedDepth});
+  const low=tip(2,5),high=tip(5);
+  const covered=await witness(low,high);
+  assert.equal(covered.coverage,'COVERED');
+  assert.deepEqual(covered.ancestry,{source:'RPC',links:2});
+  assert.deepEqual(covered.checkpoint,{number:point(low.children[1]).blockNumber,hash:low.children[1].hash});
+
+  const trusted=point(low.children[0]);
+  const pinned=await witness(low,high,null,trusted);
+  assert.deepEqual(pinned.ancestry,{source:'TRUSTED',links:1});
+  assert.equal(pinned.coverage,'COVERED');
+  assert.deepEqual(pinned.checkpoint,{number:trusted.blockNumber,hash:trusted.blockHash});
+  for(const invalid of [
+    point(low.parent),point(high.children[2]),{...trusted,blockHash:word(71)},
+    {...trusted,blockNumber:'0'+trusted.blockNumber},{blockNumber:trusted.blockNumber}
+  ])await assert.rejects(witness(low,high,null,invalid));
+  const unknown=()=>make({pending:'UNKNOWN'});
+  await assert.rejects(witness(unknown(),unknown(),null,trusted));
+
+  // The lower finalized tag must not conceal an invalid path on the other node.
+  const damaged=tip(5);
+  damaged.children[2].stateRoot=word(72);
+  await assert.rejects(witness(tip(2),damaged));
+  // Both providers advertise the same correctly hashed suffix, but it links
+  // to an unrelated block. Neither agreement nor a trusted tip repairs this.
+  function detached(){
+    const chain=tip(5);
+    for(const [i,child] of chain.children.entries()){
+      if(i<2)continue;
+      child.parentHash=i===2?word(73):chain.children[i-1].hash;
+      sealBlock(utils,child,[],[],false);
+    }
+    return chain;
+  }
+  const fork=detached();
+  await assert.rejects(witness(fork,detached()));
+  await assert.rejects(witness(fork,detached(),null,point(fork.children.at(-1))));
+
+  // A reorg between tag and canonical reads must invalidate the result.
+  const moved=tip(5),read=moved.provider.request;
+  let observed=false;
+  moved.provider.request=async request=>{
+    const header=await read(request);
+    if(request.method==='eth_getBlockByNumber' && request.params[0]==='finalized'){
+      if(observed)return moved.children[3];
+      observed=true;
+    }
+    return header;
+  };
+  await assert.rejects(witness(high,moved));
+  assert(observed);
+
+  const limit=tip(128),beyond=tip(129);
+  const edge=await witness(limit,tip(128));
+  assert.deepEqual(edge.ancestry,{source:'RPC',links:128});
+  const distant=await witness(limit,beyond);
+  assert.equal(distant.coverage,'HEIGHT_ONLY');
+  assert.equal(distant.ancestry,undefined);
+  await assert.rejects(witness(beyond,tip(129),null,point(beyond.children.at(-1))));
+  const nearby=await witness(limit,beyond,null,trusted);
+  assert.deepEqual(nearby.ancestry,{source:'TRUSTED',links:1});
+}
 
 // Derive a signed RPC transaction locally. No raw wire goes into the archive.
 async function transaction(ethers,p){
@@ -48,8 +114,8 @@ for(const name of directV2Cases){
     clock.mock.mockImplementation(()=>Number(p.deadlineMs)+60000);
     const make=opts=>ledger(ethers.utils,fixture,signed,code,charges,opts);
     const read=(state,pkg=archive,hash=signed.hash)=>reviewDirectV2WalletReceipt(state.provider,pkg,hash,()=>true);
-    const witness=(primary,peer,previous=null)=>reviewDirectV2Witness(
-      primary.provider,peer.provider,archive,signed.hash,()=>true,previous);
+    const witness=(primary,peer,previous=null,trusted=null)=>reviewDirectV2Witness(
+      primary.provider,peer.provider,archive,signed.hash,()=>true,previous,trusted);
     // Seal all logs into the receipt root, including a correctly populated
     // Approval. Both Base runtimes spend silently, unlike optional emitters.
     const extra=make({emitApproval:true});
@@ -122,6 +188,7 @@ for(const name of directV2Cases){
     assert.equal(covered.parentStateRoot,left.parent.stateRoot);
     assert.equal(covered.stateRoot,left.block.stateRoot);
     assert.equal(covered.coverage,'COVERED');
+    assert.deepEqual(covered.ancestry,{source:'RPC',links:0});
     assert.equal(covered.prior,'UNCHANGED');
     assert.deepEqual(covered.checkpoint,{number:position.blockNumber,hash:position.blockHash});
     for(const s of [left,right]){
@@ -138,7 +205,27 @@ for(const name of directV2Cases){
     assert.equal(lag.status,'REVERTED');
     assert.equal(lag.prior,'ORPHANED');
     assert.equal(lag.coverage,'NOT_COVERED');
+    assert.equal(lag.ancestry,undefined);
     assert.deepEqual(lag.checkpoint,{number:String(BigInt(left.anchor.number)),hash:left.anchor.hash});
+    if(name===directV2Cases[0])await checkAncestry(make,witness,ethers.utils);
+    if(p.opFees && name.endsWith('forward-EXACT_IN')){
+      const tip=()=>make({descendants:1,finalizedDepth:1});
+      assert.deepEqual((await witness(tip(),tip())).ancestry,{source:'RPC',links:1});
+      const retimed=delta=>{
+        const view=tip(),child=view.children[0];
+        child.timestamp=quantity(BigInt(view.block.timestamp)+delta);
+        sealBlock(ethers.utils,child,[],[],true);
+        return view;
+      };
+      const sameSecond=[retimed(0n),retimed(0n)];
+      if(base){
+        // Only one provider exposes subsecond detail.
+        const child=sameSecond[0].children[0];
+        child.timestampMs=quantity(BigInt(child.timestamp)*1000n+200n);
+        assert.deepEqual((await witness(...sameSecond)).ancestry,{source:'RPC',links:1});
+      }else await assert.rejects(witness(...sameSecond));
+      await assert.rejects(witness(retimed(-1n),retimed(-1n)));
+    }
     // Even both RPCs reporting the same fee-preserving shift cannot replace
     // an authenticated balance. Exercise each side of the block separately.
     for(const revert of [false,true]){

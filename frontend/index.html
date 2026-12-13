@@ -274,6 +274,9 @@
         <p class="details">如需复查，请成对填写上次查询同一交易时记录的区块高度和哈希。只能检查原区块是否仍在规范链上，无法证明历史收录。两个节点报告的 finalized 标签也不能独立证明最终性。</p>
         <label>原收录区块高度（可选，十进制）<input id="directV2PreviousNumber" inputmode="numeric" maxlength="20" autocomplete="off" /></label>
         <label>原收录区块哈希（可选）<input id="directV2PreviousHash" placeholder="0x…" autocomplete="off" spellcheck="false" /></label>
+        <p class="details">如已从独立可信来源取得本链已终结的区块，可成对填写下方检查点。请选择收录块或其后 128 块内的区块。页面只核对区块链接，检查点的最终性取决于你的来源。填写后若无法核实，双节点核账会停止。</p>
+        <label>可信检查点高度（可选，十进制）<input id="directV2TrustedNumber" inputmode="numeric" maxlength="20" autocomplete="off" /></label>
+        <label>可信检查点哈希（可选）<input id="directV2TrustedHash" placeholder="0x…" autocomplete="off" spellcheck="false" /></label>
       </fieldset>
       <button id="directV2ReceiptCheck" type="button">只读核账</button>
       <p id="directV2ReceiptStatus" class="details" role="status"></p>

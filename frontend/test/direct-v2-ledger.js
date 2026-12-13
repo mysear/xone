@@ -20,7 +20,7 @@ export function receiptFees(raw,gasPrice=400000){
 }
 
 export function ledger(utils,{ready:p,fields,options},signed,code,charges,
-  {revert=false,side=false,pending,replacement,descendants=0,lag=false,operatorOracle,depositRates=charges,payerCharges=charges,
+  {revert=false,side=false,pending,replacement,descendants=0,finalizedDepth=0,lag=false,operatorOracle,depositRates=charges,payerCharges=charges,
     parentOfParent=p.snapshotRef.block.hash,buyOffset=0n,flagged=false,
     pointerValue=BigInt(baseTokens.implementation),logicCode,allowanceBit=false,upgradeEmitter,
     openingAllowance=BigInt(p.fundingObservation.allowance),preserve=false,emitApproval=false,bscRuntime=false}={}){
@@ -154,7 +154,7 @@ export function ledger(utils,{ready:p,fields,options},signed,code,charges,
     if(method==='eth_getBlockByNumber'){
       if(arg==='0x0') return {number:arg,hash:meta.genesisHash};
       if(arg==='latest') return children.at(-1)??block;
-      if(arg==='finalized') return lag?anchor:block;
+      if(arg==='finalized') return lag?anchor:finalizedDepth?children[finalizedDepth-1]:block;
       if(arg===anchor.number) return anchor;
       if(arg===parent.number) return parent;
       if(arg===block.number) return block;
