@@ -22,6 +22,7 @@ use xone_execution_preparation::evm_native_cost;
 
 mod balances;
 mod swap;
+mod witness;
 use swap::Swap;
 
 const INVALID: &str = "INVALID_RECEIPT_REQUEST";
@@ -35,6 +36,10 @@ struct Query {
     transaction_hash: String,
     #[serde(default)]
     check_balances: bool,
+    #[serde(default)]
+    check_witness: bool,
+    #[serde(default)]
+    check_finality: bool,
 }
 
 pub(crate) async fn receipt(
@@ -51,6 +56,7 @@ pub(crate) async fn receipt(
         .strip_prefix("0x")
         .is_some_and(digest)
         || query.transaction_hash == format!("0x{:064x}", 0)
+        || (query.check_finality && !query.check_witness)
     {
         return Err(failure(err(INVALID)));
     }
@@ -59,7 +65,7 @@ pub(crate) async fn receipt(
         .clone()
         .try_acquire_owned()
         .map_err(|_| failure(err("RATE_LIMITED")))?;
-    tokio::time::timeout_at(deadline.into(), observe(&api, &query))
+    tokio::time::timeout_at(deadline.into(), witness::query(&api, &query))
         .await
         .map_err(|_| simulation_failure(Failure::new("SIMULATION_TIMEOUT", "pancake_receipt")))?
         .map(Json)
@@ -120,7 +126,15 @@ fn pins(api: &Api, swap: &Swap) -> Result<Vec<(String, String)>> {
     ])
 }
 
-async fn observe(api: &Api, query: &Query) -> Result<Value> {
+#[derive(PartialEq)]
+struct Observation {
+    public: Value,
+    // Keep block and log evidence private. Public amounts alone don't bind
+    // the transaction position, allowance event, or pool state in Swap.
+    evidence: Value,
+}
+
+async fn observe(api: &Api, query: &Query) -> Result<Observation> {
     let hash = query.transaction_hash.as_str();
     let config = &api.config.config;
     if config.api.pancake_v3_preparation.is_none() {
@@ -138,6 +152,7 @@ async fn observe(api: &Api, query: &Query) -> Result<Value> {
     let read_tx = || rpc(api, CHAIN, "eth_getTransactionByHash", json!([hash]));
     let receipt = read_receipt().await?;
     let tx = read_tx().await?;
+    let mut evidence = Value::Null;
     let mut result = json!({"chainKey":CHAIN,"transactionHash":hash,"authority":"NODE_OBSERVATION","status":"NOT_OBSERVED",
  "independentExecutionVerified":false,"productionReady":false,"swap":null,"receipt":null});
     if !tx.is_null() {
@@ -195,6 +210,9 @@ async fn observe(api: &Api, query: &Query) -> Result<Value> {
             if observed != block().await? {
                 return Err(bad());
             }
+            if query.check_witness {
+                evidence = witness::evidence(&observed, &receipt);
+            }
         }
     } else if !receipt.is_null() {
         return Err(bad());
@@ -205,7 +223,10 @@ async fn observe(api: &Api, query: &Query) -> Result<Value> {
     if read_receipt().await? != receipt {
         return Err(bad());
     }
-    Ok(result)
+    Ok(Observation {
+        public: result,
+        evidence,
+    })
 }
 
 async fn reconcile(

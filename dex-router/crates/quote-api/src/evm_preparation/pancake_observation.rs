@@ -6,6 +6,8 @@ use xone_execution_plan::pancake_v3::{GENESIS, ROUTER};
 
 #[path = "pancake_balances.rs"]
 mod balances;
+#[path = "pancake_witness.rs"]
+mod witness;
 
 const URI: &str = "/v1/transactions/pancake-v3/receipt";
 
@@ -20,6 +22,7 @@ pub(super) struct Observation {
     receipts: usize,
     change_block: bool,
     change_receipt: bool,
+    history: witness::History,
 }
 
 impl Observation {
@@ -85,6 +88,7 @@ impl Observation {
                 }
                 block.clone()
             }
+            "eth_getBlockByNumber" => self.history.read(params),
             "eth_getTransactionByHash" if by_hash => self.branch["transaction"].clone(),
             "eth_getTransactionReceipt"
                 if !self.previous.is_null() && params == &json!([block["transactions"][0]]) =>
@@ -155,9 +159,22 @@ fn expected(pool: &Pool, case: &Value, row: &Value, status: &str) -> Value {
     body
 }
 
-pub(super) async fn check(api: &Api, rpc: &Rpc, pool: &Pool, report: &Value, cases: &[Value]) {
+pub(super) async fn check(
+    api: &Api,
+    rpc: &Rpc,
+    second: &Rpc,
+    pool: &Pool,
+    report: &Value,
+    cases: &[Value],
+) {
     let mut export = Vec::new();
     let mut checked = Vec::new();
+    let mut witnessed = Vec::new();
+    let mut dual = api.clone();
+    std::sync::Arc::make_mut(&mut dual.config)
+        .config
+        .api
+        .pancake_receipt_witness_rpc = second.url.clone();
     let mut rejected = 0;
     for (index, (case, row)) in cases
         .iter()
@@ -187,8 +204,23 @@ pub(super) async fn check(api: &Api, rpc: &Rpc, pool: &Pool, report: &Value, cas
                 }
             }
             let expected = expected(pool, case, row, status);
-            if let Some(response) = balances::check(api, rpc, observation.clone(), &expected).await
+            let response = balances::check(api, rpc, observation.clone(), &expected).await;
+            if index == 0 && status == "SUCCESS" {
+                witness::controls(api, &dual, rpc, second, &observation, &expected).await;
+            }
+            if let Some(result) = witness::check(
+                &dual,
+                rpc,
+                second,
+                &observation,
+                &expected,
+                response.as_ref(),
+            )
+            .await
             {
+                witnessed.push(result);
+            }
+            if let Some(response) = response {
                 checked.push(response);
             }
             rpc.observe(Some(observation));
@@ -309,15 +341,21 @@ pub(super) async fn check(api: &Api, rpc: &Rpc, pool: &Pool, report: &Value, cas
     }
     assert_eq!(export.len(), 16);
     assert_eq!(checked.len(), 8);
+    assert_eq!(witnessed.len(), 8);
     if let Some(dir) = std::env::var_os("XONE_PANCAKE_PREP_DIR") {
         for (name, rows) in [
             ("pancake-receipts.json", &export),
             ("pancake-balances.json", &checked),
+            ("pancake-witness.json", &witnessed),
         ] {
             let file = std::fs::File::create_new(std::path::Path::new(&dir).join(name)).unwrap();
             serde_json::to_writer(file, rows).unwrap();
         }
     }
+    eprintln!(
+        "Pancake matched 16 two-node observations and {} finalized balance checks",
+        witnessed.len()
+    );
     eprintln!(
         "Pancake checked {} VM balance pairs with transaction boundary and mutation controls",
         checked.len()

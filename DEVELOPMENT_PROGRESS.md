@@ -2314,6 +2314,12 @@ Base 双池与 Avalanche 单池、双跳核签请求支持 `persistBinding`。�
 
 [本地 VM 与接口](integration/artifacts/local/execution-round53.LRKb0C/firstvm261.log)使用 8 份成交与回滚快照，模拟非末笔交易和追踪接口，拒绝 84 个核账异常。[浏览器](integration/artifacts/local/execution-round53.LRKb0C/firstvm261-browser/result.json)覆盖 16 份基础回执和 8 份核账结果。[前端](integration/artifacts/local/execution-round53.LRKb0C/firstcheck261.log)134 项、[接口回归](integration/artifacts/local/execution-round53.LRKb0C/firstapi261.log)34 项和[登记流程](integration/artifacts/local/execution-round53.LRKb0C/firstregister261/result.json)通过。独立验收逐项复算 8 份结果，页面模型拒绝 200 个异常组合。
 
+### 真实兑换第五十四轮（2026-12-13）
+
+[BSC 单池回执](dex-router/README.md#查询-bsc-pancake-v3-单池回执)和[查询页面](frontend/README.md#查询-bsc-单池回执)新增双节点复核和 finalized 覆盖检查，均默认关闭。双端分别核对交易、块内位置、事件和可选余额。对已打包交易可检查两个节点的 finalized 标签，沿父哈希链连接交易块与两端检查点，报告初次读取的较低高度是否已覆盖。允许重读时同链前进，总跨度上限 32 块。结果仍为节点观察，主网节点兼容性、独立故障域与共识证明未验收。
+
+[双节点专项](integration/artifacts/local/execution-round54.J6micB/firstvm262.log)以本地 VM 成交及回滚为基础，两个模拟 RPC 覆盖 16 份四态观察、8 份核账及标签结果、0 和 32 块边界、标签前进与 13 个异常、2 个配置或选项错误。[浏览器](integration/artifacts/local/execution-round54.J6micB/firstvm262-browser/result.json)、[登记流程](integration/artifacts/local/execution-round54.J6micB/finalregister262/result.json)、[前端](integration/artifacts/local/execution-round54.J6micB/finalcheck262.log)136 项、[接口](integration/artifacts/local/execution-round54.J6micB/firstapi262.log)34 项与[配置](integration/artifacts/local/execution-round54.J6micB/firstconfig262.log)24 项通过。独立验收复算 8 份检查点，已覆盖和未覆盖各 4 份。页面接受 40 个合法边界组合，拒绝 200 个异常组合。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

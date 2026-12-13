@@ -62,7 +62,10 @@
             <p class="details">管理员可在报价过期后按交易哈希复查。只读查询当前 Router 的节点，不签名、不广播。</p>
             <label>交易哈希<input id="pancakeHash" autocomplete="off" spellcheck="false" placeholder="0x 开头的 64 位小写十六进制" /></label>
             <label class="auto-refresh"><input type="checkbox" id="pancakeBalances" /> 核对余额和授权</label>
-            <p class="details">核对已打包交易需要节点支持按区块哈希读取历史状态，并支持 debug_traceCall 按 txIndex 追踪交易前状态（prestateTracer 和 callTracer）。</p>
+            <p class="details">核账需要节点支持按区块哈希读取历史状态，并支持 debug_traceCall 按 txIndex 追踪交易前状态（prestateTracer 和 callTracer）。</p>
+            <label class="auto-refresh"><input type="checkbox" id="pancakeWitness" /> 双节点复核</label>
+            <label class="auto-refresh"><input type="checkbox" id="pancakeFinality" disabled /> 检查 finalized 覆盖</label>
+            <p class="details">双节点复核需要配置第二个节点。可同时检查两个节点的 finalized 标签是否都已覆盖交易区块，检查所需的父链跨度最多 32 块。</p>
             <div class="execution-buttons">
               <button type="button" id="pancakeUseVerified" class="secondary" hidden>带入最近核签哈希</button>
               <button type="button" id="pancakeLookup" class="secondary">查询回执</button>
@@ -186,6 +189,6 @@
       <div id="poolTable" class="pool-table"></div>
     </section>
   </main>
-  <script src="src/app.js?v=pancake-balances" type="module"></script>
+  <script src="src/app.js?v=pancake-witness" type="module"></script>
 </body>
 </html>

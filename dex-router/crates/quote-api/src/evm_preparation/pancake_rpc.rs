@@ -18,7 +18,7 @@ use xone_execution_plan::pancake_v3::{DEPLOYER, GENESIS, ROUTER, WBNB};
 const ROUTER_CODE: &str = include_str!("../../../../test/fixtures/evm/pancake-v3/router.hex");
 const FACTORY_CODE: &str = include_str!("../../../../test/fixtures/evm/pancake-v3/factory.hex");
 
-#[derive(serde::Deserialize)]
+#[derive(Clone, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Codes {
     pool_code: String,

@@ -163,6 +163,9 @@ pub struct Api {
     /// Optional second RPC for Avalanche LFJ receipt observations.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub lfj_receipt_witness_rpc: String,
+    /// Optional second RPC for BSC Pancake V3 receipt observations.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pancake_receipt_witness_rpc: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub solana_runtime_manifest: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1023,6 +1026,10 @@ pub fn validate_lfj_receipt_witness(primary: &str, witness: &str) -> Result<()> 
     validate_receipt_witness(primary, witness, "LFJ_RECEIPT_WITNESS_CONFIG")
 }
 
+pub fn validate_pancake_receipt_witness(primary: &str, witness: &str) -> Result<()> {
+    validate_receipt_witness(primary, witness, "PANCAKE_RECEIPT_WITNESS_CONFIG")
+}
+
 fn validate_receipt_witness(primary: &str, witness: &str, code: &'static str) -> Result<()> {
     let invalid = || err(code);
     let parse = |endpoint: &str| {
@@ -1367,6 +1374,7 @@ fn check_role_schema(value: &serde_json::Value, expected: &str) -> Result<()> {
                     "lfj_v3_execution",
                     "base_receipt_witness_rpc",
                     "lfj_receipt_witness_rpc",
+                    "pancake_receipt_witness_rpc",
                     "quote_view_budget",
                     "tenants",
                 ],
@@ -1472,6 +1480,11 @@ mod role_schema_tests {
             ),
             (
                 json!({"api": {"base_v3_split_execution": {}}}),
+                "chain-parser-rust",
+                "dex-router",
+            ),
+            (
+                json!({"api": {"pancake_receipt_witness_rpc": ""}}),
                 "chain-parser-rust",
                 "dex-router",
             ),
@@ -1839,6 +1852,12 @@ impl Config {
             }
         }
         for (key, witness, enabled, code) in [
+            (
+                "evm:56",
+                &self.api.pancake_receipt_witness_rpc,
+                self.api.pancake_v3_preparation.is_some(),
+                "PANCAKE_RECEIPT_WITNESS_CONFIG",
+            ),
             (
                 "evm:8453",
                 &self.api.base_receipt_witness_rpc,

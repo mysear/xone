@@ -42,6 +42,56 @@ const rolledBack={...success,status:'REVERTED',receipt:{...success.receipt,spent
   balances:{transactionIndex:'1',afterPoint:'BLOCK_END',before,after:charged,allowanceBehavior:'REVERTED_UNCHANGED'}};
 const checked=row=>pancakeReceiptText(row,hash,success.swap,true);
 
+const witness={sources:2,matched:true};
+const finality={status:'COVERED',blockNumber:'100',blockHash:success.receipt.blockHash};
+const otherHash='0x'+'71'.repeat(32);
+test('Pancake dual observation requires two matching sources even before mining',async()=>{
+  assert.deepEqual(pancakeReceiptRequest(hash,false,true),{transactionHash:hash,checkWitness:true});
+  assert.deepEqual(pancakeReceiptRequest(hash,true,true,true),
+    {transactionHash:hash,checkBalances:true,checkWitness:true,checkFinality:true});
+  for(const flags of [[false,false,true],[false,null,false],[false,true,1]]){
+    assert.throws(()=>pancakeReceiptRequest(hash,...flags));
+    await assert.rejects(pancakeReceiptText(success,hash,null,...flags));
+  }
+  for(const status of ['PENDING','NOT_OBSERVED']){
+    const row={...success,status,swap:status==='PENDING'?success.swap:null,receipt:null,witness};
+    assert.match(await pancakeReceiptText(row,hash,null,true,true,true),/双节点观察一致[\s\S]*暂无法检查 finalized/);
+    await assert.rejects(pancakeReceiptText({...row,finality},hash,null,true,true,true));
+    await assert.rejects(pancakeReceiptText({...row,witness:null},hash,null,false,true));
+  }
+  const dual={...success,witness};
+  assert.match(await pancakeReceiptText(dual,hash,null,false,true),/双节点观察一致.*未验证最终性/);
+  await assert.rejects(pancakeReceiptText(dual,hash));
+  await assert.rejects(pancakeReceiptText(success,hash,null,false,true));
+  await assert.rejects(pancakeReceiptText(dual,hash,null,false,true,true));
+  await assert.rejects(pancakeReceiptText({...dual,finality},hash,null,false,true));
+  for(const change of [{sources:1},{sources:'2'},{matched:false},{matched:1},{verified:true}]){
+    await assert.rejects(pancakeReceiptText({...dual,witness:{...witness,...change}},hash,null,false,true));
+  }
+});
+
+test('Pancake finalized checkpoint must agree with the receipt within the ancestry window',async()=>{
+  const inspect=(row,checkpoint)=>pancakeReceiptText({...row,witness,finality:checkpoint},hash,null,true,true,true);
+  for(const row of [settled,rolledBack]){
+    assert.match(await inspect(row,finality),/未独立验证最终性[\s\S]*已覆盖交易区块/);
+    const above={...finality,blockNumber:'132',blockHash:otherHash};
+    const below={...above,blockNumber:'68',status:'NOT_COVERED'};
+    assert.match(await inspect(row,above),/已覆盖交易区块/);
+    assert.match(await inspect(row,below),/尚未覆盖交易区块/);
+    for(const bad of [null,{...finality,status:'NOT_COVERED'},{...finality,blockHash:otherHash},
+      {...finality,blockNumber:'101'},{...above,status:'NOT_COVERED'},{...below,status:'COVERED'},
+      {...above,blockNumber:'133'},{...below,blockNumber:'67'},{...above,blockNumber:'0101'},
+      {...above,blockNumber:102},{...above,blockHash:'0x'+'00'.repeat(32)},{...above,verified:true}]){
+      await assert.rejects(inspect(row,bad));
+    }
+  }
+  const early={...settled,receipt:{...success.receipt,blockNumber:'2'}};
+  const genesis={status:'NOT_COVERED',blockNumber:'0',blockHash:'0x0d21840abff46b96c84b2ac9e10e4f5cdaeb5693cb665db62a2f3b02d2d57b5b'};
+  assert.match(await inspect(early,genesis),/尚未覆盖交易区块/);
+  await assert.rejects(inspect(early,{...genesis,blockHash:otherHash}));
+  await assert.rejects(inspect(early,{...genesis,blockNumber:'1'}));
+});
+
 test('Pancake requires the exact requested evidence and checks transaction boundaries',async()=>{
   await assert.rejects(pancakeReceiptText(settled,hash));
   await assert.rejects(checked(success));

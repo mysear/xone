@@ -14,6 +14,43 @@ fn declaration() -> EvmPreparationConfig {
         "token_code_sha256":{"0x0000000000000000000000000000000000000010":"22".repeat(32),"0x0000000000000000000000000000000000000020":"33".repeat(32)},
         "timeout_ms":5000,"max_calls":128,"max_response_bytes":2097152})).unwrap()
 }
+
+#[test]
+fn pancake_witness_requires_pinned_preparation_and_distinct_operator() {
+    let mut c = config();
+    assert!(c.api.pancake_receipt_witness_rpc.is_empty());
+    assert!(serde_json::to_value(&c.api)
+        .unwrap()
+        .get("pancake_receipt_witness_rpc")
+        .is_none());
+    c.chains[0].key = "evm:56".into();
+    c.chains[0].genesis_hash =
+        "0x0d21840abff46b96c84b2ac9e10e4f5cdaeb5693cb665db62a2f3b02d2d57b5b".into();
+    c.chains[0].rpc_urls = vec!["http://127.0.0.1:19999".into()];
+    c.api.pancake_receipt_witness_rpc = "http://localhost:20000".into();
+    assert_eq!(
+        c.validate("dex-router").unwrap_err().0,
+        "PANCAKE_RECEIPT_WITNESS_CONFIG"
+    );
+    c.api.pancake_v3_preparation = Some(xone_config::PancakeV3PreparationConfig {
+        token_code_sha256: declaration().token_code_sha256,
+        timeout_ms: 5000,
+        max_calls: 64,
+        max_response_bytes: 1 << 20,
+    });
+    c.validate("dex-router").unwrap();
+    for invalid in [
+        "http://localhost:19999/other",
+        "http://user@localhost:20000",
+        "file:///tmp/witness",
+    ] {
+        c.api.pancake_receipt_witness_rpc = invalid.into();
+        assert_eq!(
+            c.validate("dex-router").unwrap_err().0,
+            "PANCAKE_RECEIPT_WITNESS_CONFIG"
+        );
+    }
+}
 #[test]
 fn explicit_operator_declaration_is_optional_and_requires_one_pinned_evm_chain() {
     let mut c = config();

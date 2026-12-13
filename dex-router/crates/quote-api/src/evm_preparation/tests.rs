@@ -236,7 +236,8 @@ async fn pancake_preparations(with_vm: bool) {
     }
     config.config.chains[0].key = pancake_v3::CHAIN.into();
     config.config.chains[0].genesis_hash = pancake_v3::GENESIS.into();
-    let rpc = pancake_rpc::serve(&pool, &snapshot.reference, codes, base_fee).await;
+    let rpc = pancake_rpc::serve(&pool, &snapshot.reference, codes.clone(), base_fee).await;
+    let reference = snapshot.reference.clone();
     config.config.chains[0].rpc_urls = vec![rpc.url.clone()];
     config.config.api.pancake_v3_preparation = Some(xone_config::PancakeV3PreparationConfig {
         token_code_sha256: tokens.clone(),
@@ -402,6 +403,7 @@ async fn pancake_preparations(with_vm: bool) {
         // Receipt lookup must work independently of the quote and preparation.
         api.cache.lock().unwrap().clear();
         api.exact_out_cache.lock().unwrap().clear();
-        pancake_observation::check(&api, &rpc, &pool, &report, &cases).await;
+        let witness = pancake_rpc::serve(&pool, &reference, codes, base_fee).await;
+        pancake_observation::check(&api, &rpc, &witness, &pool, &report, &cases).await;
     }
 }

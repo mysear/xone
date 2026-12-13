@@ -1296,6 +1296,7 @@ async function routerBindingMatches(bound,q,fields,pools,router,chain) {
   return sameJson(bound,{...body,binding_hash:bound.binding_hash}) && await executionDigest(body)===bound.binding_hash;
 }
 
+const bscGenesis='0x0d21840abff46b96c84b2ac9e10e4f5cdaeb5693cb665db62a2f3b02d2d57b5b';
 async function pancakeReadsMatch(reads,rows,anchor,tx,pool) {
   const {executor,feeNumerator,pancakeGetterHash}=pool.execution.evmRouter;
   const {poolId,token0,token1}=pool;
@@ -1303,8 +1304,7 @@ async function pancakeReadsMatch(reads,rows,anchor,tx,pool) {
   const control=rows.find(row=>row?.method==='eth_getBalance' && row.result?.rpcError===true)?.params?.[1];
   if (!evmHash(control?.blockHash) || control.blockHash===anchor.blockHash ||
       !sameJson(control,{blockHash:control.blockHash,requireCanonical:true}) ||
-      !reads('eth_getBlockByNumber',['0x0',false],1,r=>r?.number==='0x0' &&
-        r.hash==='0x0d21840abff46b96c84b2ac9e10e4f5cdaeb5693cb665db62a2f3b02d2d57b5b')) return false;
+      !reads('eth_getBlockByNumber',['0x0',false],1,r=>r?.number==='0x0' && r.hash===bscGenesis)) return false;
   for (const [method,...args] of [
     ['eth_getBalance',tx.from],['eth_getTransactionCount',tx.from],['eth_getCode',tx.to],
     ['eth_getStorageAt',executor.factory,'0x0'],['eth_call',{from:tx.from,to:tx.to,data:'0xc45a0155'}]
@@ -1864,10 +1864,17 @@ export const evmReceiptStates=Object.freeze({
 const evmHash=value=>typeof value==='string' && value.startsWith('0x') &&
   digestHex(value.slice(2)) && BigInt(value)!==0n;
 
-export function pancakeReceiptRequest(transactionHash,checkBalances=false){
+function validPancakeChecks(balances,witness,finality){
+  return [balances,witness,finality].every(value=>typeof value==='boolean') && (!finality || witness);
+}
+export function pancakeReceiptRequest(transactionHash,checkBalances=false,checkWitness=false,checkFinality=false){
   if (!evmHash(transactionHash)) throw new Error('请填写有效的小写交易哈希');
-  if (typeof checkBalances!=='boolean') throw new Error('余额核对选项无效');
-  return checkBalances?{transactionHash,checkBalances}:{transactionHash};
+  if (!validPancakeChecks(checkBalances,checkWitness,checkFinality)) throw new Error('回执核对选项无效');
+  const body={transactionHash};
+  if(checkBalances) body.checkBalances=true;
+  if(checkWitness) body.checkWitness=true;
+  if(checkFinality) body.checkFinality=true;
+  return body;
 }
 
 // Keep only public terms for a later comparison, even after quote expiry.
@@ -1882,7 +1889,7 @@ export function pancakeVerifiedTerms(quote,prepared,chain){
     maxPriorityFeePerGas:String(BigInt(tx.maxPriorityFeePerGas))};
 }
 
-export async function pancakeReceiptText(result,hash,expected,checkBalances=false){
+export async function pancakeReceiptText(result,hash,expected,checkBalances=false,checkWitness=false,checkFinality=false){
   function check(ok){
     if (!ok) throw new Error('Pancake V3 回执核对失败');
   }
@@ -1891,15 +1898,23 @@ export async function pancakeReceiptText(result,hash,expected,checkBalances=fals
       keys.every(k=>Object.hasOwn(value,k));
   }
   const mined=['SUCCESS','REVERTED'].includes(result?.status);
-  check(typeof checkBalances==='boolean' && fields(result,['transactionHash','chainKey','status','authority',
-    'independentExecutionVerified','productionReady','swap','receipt',...(checkBalances && mined?['balances']:[])]) &&
+  const keys=['transactionHash','chainKey','status','authority','independentExecutionVerified','productionReady','swap','receipt'];
+  if(checkBalances && mined) keys.push('balances');
+  if(checkWitness) keys.push('witness');
+  if(checkFinality && mined) keys.push('finality');
+  check(validPancakeChecks(checkBalances,checkWitness,checkFinality) && fields(result,keys) &&
     evmHash(hash) && result.transactionHash===hash &&
     result.chainKey==='evm:56' && result.authority==='NODE_OBSERVATION' &&
     result.independentExecutionVerified===false && result.productionReady===false);
   const {status,swap:s,receipt:r}=result;
   check(['NOT_OBSERVED','PENDING','SUCCESS','REVERTED'].includes(status));
-  const lines=['BSC · 单节点观察 · '+evmReceiptStates[status]+' · 未验证最终性','交易哈希 '+hash];
+  if(checkWitness) check(fields(result.witness,['sources','matched']) &&
+    result.witness.sources===2 && result.witness.matched===true);
+  const source=checkWitness?'双节点观察一致':'单节点观察';
+  const scope=checkFinality && mined?'仅核对节点标签，未独立验证最终性':'未验证最终性';
+  const lines=['BSC · '+source+' · '+evmReceiptStates[status]+' · '+scope,'交易哈希 '+hash];
   if(checkBalances && !mined) lines.push('尚无打包回执，暂无法核对余额和授权。');
+  if(checkFinality && !mined) lines.push('尚无打包回执，暂无法检查 finalized 覆盖。');
   if (status==='NOT_OBSERVED') {
     check(s===null && r===null);
     return lines.join('\n');
@@ -1953,6 +1968,16 @@ export async function pancakeReceiptText(result,hash,expected,checkBalances=fals
   }
   lines.push('Gas 用量 '+r.gasUsed+' · 有效单价 '+r.effectiveGasPrice+' wei/Gas',
     '网络费 '+r.networkFee+' wei','区块 '+r.blockNumber+' · '+r.blockHash);
+  if(checkFinality){
+    const f=result.finality;
+    check(fields(f,['status','blockNumber','blockHash']) && unsigned64(f.blockNumber) && evmHash(f.blockHash) &&
+      (f.blockNumber==='0')===(f.blockHash===bscGenesis));
+    const distance=BigInt(f.blockNumber)-BigInt(r.blockNumber);
+    check(distance>=-32n && distance<=32n && (distance===0n)===(f.blockHash===r.blockHash) &&
+      f.status===(distance>=0n?'COVERED':'NOT_COVERED'));
+    lines.push('双节点 finalized '+(distance>=0n?'已覆盖':'尚未覆盖')+'交易区块',
+      '共同检查点 '+f.blockNumber+' · '+f.blockHash);
+  }
   if(checkBalances){
     const b=result.balances;
     check(fields(b,['transactionIndex','afterPoint','before','after','allowanceBehavior']) &&
