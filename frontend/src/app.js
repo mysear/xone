@@ -69,7 +69,8 @@ function resetPreparation(message='') {
   $('v3SignedPanel').hidden=true;
   $('v3SignedRouter').textContent='';
   $('v3SignTerms').textContent='';
-  $('v3ReceiptDigest').textContent='';
+  setV3ReceiptHash(null);
+  $('v3SaveReceipt').disabled=false;
   $('v3WalletStatus').textContent='';
   $('pancakeProofOption').hidden=true;
   $('pancakeSourceMode').value='local';
@@ -977,6 +978,14 @@ function v3SignedRouter(template){
   const pools=new Set(chain().pools.filter(p=>p.execution?.v3SignedCheck===true).map(p=>p.poolId));
   return template.legs.every(leg=>leg.hops.every(hop=>pools.has(hop.pool_id)))?registrationRouter():null;
 }
+// The receipt binding survives one-time wire retrieval, but not a new
+// signature attempt or template. Never put the wire in the archive.
+let v3ReceiptHash=null;
+function setV3ReceiptHash(hash){
+  v3ReceiptHash=hash;
+  $('v3ReceiptDigest').textContent='';
+  $('v3SaveReceipt').textContent=hash?'下载已绑定交易哈希的 V3 核账包':'下载 V3 核账包（未绑定交易哈希）';
+}
 let v3Download=null;
 function discardV3Download(){
   const item=v3Download;
@@ -1062,6 +1071,10 @@ async function reviewV3Template(q,template,signed=false){
   let wire=signed && !wallet?$('v3SignedWire').value.toLowerCase():'';
   const router=$('v3SignedRouter').textContent,connection=connectionRevision;
   clearV3Signed();
+  if(signed){
+    setV3ReceiptHash(null);
+    $('v3SaveReceipt').disabled=true;
+  }
   $('v3SignedPanel').disabled=true;
   const controller=new AbortController();
   state.independentAbort?.abort();
@@ -1139,6 +1152,7 @@ async function reviewV3Template(q,template,signed=false){
           caller:template.transaction.from,network:'0x'+BigInt(template.transactionContext.chain_id).toString(16)};
         $('v3SignedDownload').disabled=false;
       }
+      setV3ReceiptHash(transactionHash);
       status.textContent=`签名核验通过 · 交易哈希 ${transactionHash} · 钱包复核区块 ${block.number} · 未广播，完整链费仍需核实。`;
       return;
     }
@@ -1154,6 +1168,7 @@ async function reviewV3Template(q,template,signed=false){
       else{
         button.disabled=false;
         $('v3SignedPanel').disabled=false;
+        $('v3SaveReceipt').disabled=false;
       }
     }
   }
@@ -1274,22 +1289,27 @@ async function receiptDigest(bytes){
 }
 $('v3SaveReceipt').addEventListener('click',async()=>{
   const template=state.transactionTemplate,q=state.quote;
-  if(!template || !q || $('v3WalletReview').hidden) return;
+  if(!template || !q || $('v3WalletReview').hidden || $('v3SaveReceipt').disabled) return;
+  const transactionHash=v3ReceiptHash,review=state.independentAbort;
+  const current=()=>template===state.transactionTemplate && q===state.quote &&
+    review===state.independentAbort && transactionHash===v3ReceiptHash;
   try{
     const view=v3ReceiptChain(chain(),q,template);
     if(!await v3BuildMatches(template,q,$('caller').value.trim().toLowerCase(),view)) throw new Error();
-    if(template!==state.transactionTemplate || q!==state.quote) return;
-    const blob=new Blob([encodeTransactionTemplate({template,quote:q,chain:view})],{type:'application/json'});
+    if(!current()) return;
+    const archive={template,quote:q,chain:view};
+    if(transactionHash) archive.transactionHash=transactionHash;
+    const blob=new Blob([encodeTransactionTemplate(archive)],{type:'application/json'});
     if(blob.size>receiptLimit) throw new Error();
     const digest=await receiptDigest(await blob.arrayBuffer());
-    if(template!==state.transactionTemplate || q!==state.quote) return;
+    if(!current()) return;
     $('v3ReceiptDigest').textContent=digest;
     const a=document.createElement('a');
     const url=URL.createObjectURL(blob);
-    a.href=url;a.download='xone-v3-receipt-'+template.buildHash+'.json';a.click();
+    a.href=url;a.download='xone-v3-receipt-'+(transactionHash||template.buildHash)+'.json';a.click();
     setTimeout(()=>URL.revokeObjectURL(url),1000);
   }catch{
-    if(template===state.transactionTemplate) $('v3WalletStatus').textContent='无法保存核账包，请检查报价和模板。';
+    if(current()) $('v3WalletStatus').textContent='无法保存核账包，请检查报价和模板。';
   }
 });
 
@@ -1365,9 +1385,9 @@ for(const id of ['v3ExpectedHash','v3TransactionHash','v3ReceiptFile','v3Witness
 v3Check.addEventListener('click',async()=>{
   const file=$('v3ReceiptFile').files[0];
   const expected=$('v3ExpectedHash').value.trim().toLowerCase();
-  const hash=$('v3TransactionHash').value.trim().toLowerCase();
-  if(!file || file.size>receiptLimit || !/^[0-9a-f]{64}$/.test(expected) || !/^0x[0-9a-f]{64}$/.test(hash) || !BigInt(hash)){
-    v3Status.textContent='请提供不超过 8 MiB 的核账包、64 位文件摘要及 0x 开头的交易哈希。';
+  const supplied=$('v3TransactionHash').value.trim().toLowerCase();
+  if(!file || file.size>receiptLimit || !/^[0-9a-f]{64}$/.test(expected)){
+    v3Status.textContent='请提供不超过 8 MiB 的核账包和 64 位文件摘要。';
     return;
   }
   let options;
@@ -1390,7 +1410,14 @@ v3Check.addEventListener('click',async()=>{
   try{
     const bytes=await file.arrayBuffer();
     if(await receiptDigest(bytes)!==expected) throw new Error();
-    const {template,quote,chain:view}=parseQuoteResponse(new TextDecoder('utf-8',{fatal:true}).decode(bytes));
+    if(!current()) throw new Error();
+    const archive=parseQuoteResponse(new TextDecoder('utf-8',{fatal:true}).decode(bytes));
+    const {template,quote,chain:view}=archive;
+    const hash=Object.hasOwn(archive,'transactionHash')?archive.transactionHash:supplied;
+    if(typeof hash!=='string' || !/^0x[0-9a-f]{64}$/.test(hash) || !BigInt(hash) || (supplied && supplied!==hash)){
+      v3Status.textContent='交易哈希缺失、无效或与核账包不符。请核对 0x 开头的交易哈希。';
+      return;
+    }
     if(!await v3BuildMatches(template,quote,template.transaction.from,view)) throw new Error();
     validated=true;
     if(!current()) throw new Error();

@@ -5,6 +5,7 @@ import {createHash} from 'node:crypto';
 import {readFile,writeFile} from 'node:fs/promises';
 import {createRequire} from 'node:module';
 import {fileURLToPath} from 'node:url';
+import {isDeepStrictEqual} from 'node:util';
 import path from 'node:path';
 import {encodeTransactionTemplate,parseQuoteResponse,v3ReceiptWire} from '../src/model.js';
 import {hash} from './build-fixture.js';
@@ -124,7 +125,7 @@ async function walletChecks(page,b){
 
 // Reconstruct the controlled VM's mined transaction in memory. Do not put
 // signed bytes in the replay report, request history or assertion diagnostics.
-async function signatureChecks(page,template,build,probe){
+async function signatureChecks(page,template,build,probe,archive){
   const {success}=JSON.parse(await load(build.prefix+'-receipts.json'));
   const tx=success.records.find(row=>row.method==='eth_getTransactionByHash').result;
   const wire=v3ReceiptWire(template,tx.v,tx.r,tx.s);
@@ -163,11 +164,12 @@ async function signatureChecks(page,template,build,probe){
   await run('allowance',false,0);
   await run(null,true,1);
   await run(null,false,2);
-  const wallet=await signOnlyChecks(page,template,probe,wire,digest);
+  await archive(digest);
+  const wallet=await signOnlyChecks(page,template,probe,wire,digest,archive);
   return {transactionHash:digest,trustRequired:true,preflightRejected:true,wrongHashRejected:true,cleared:true,wallet};
 }
 
-async function signOnlyChecks(page,template,probe,wire,digest){
+async function signOnlyChecks(page,template,probe,wire,digest,archive){
   const sign='#v3WalletSign',trust='#v3WalletTrust',download='#v3SignedDownload';
   const {transaction:t,transactionContext:c}=template;
   const tx={type:'0x0',from:t.from,to:t.to,data:t.data,value:'0x0',gas:quantity(c.gas_limit),
@@ -209,7 +211,7 @@ async function signOnlyChecks(page,template,probe,wire,digest){
     };
   },{wire,digest,tx});
   let downloads=0;
-  page.on('download',()=>downloads++);
+  page.on('download',file=>{if(!file.suggestedFilename().endsWith('.json'))downloads++;});
   const run=async(fault,expectedPrompts,expectedRouter)=>{
     probe.badReply=fault==='router';
     await page.evaluate(value=>{window.walletFault=value;},fault);
@@ -234,6 +236,7 @@ async function signOnlyChecks(page,template,probe,wire,digest){
   await page.evaluate(()=>document.querySelector('#v3WalletSign').click());
   assert.equal(await page.evaluate(()=>window.signLog.accounts),0);
   await run('allowance',0,2);
+  await archive();
   await run('unsupported',1,2);
   await run('switch',2,2);
   await run('tamper',3,2);
@@ -248,6 +251,7 @@ async function signOnlyChecks(page,template,probe,wire,digest){
     assert((await readFile(await file.path(),'utf8'))===wire);
   }finally{await file.delete();}
   assert(await page.isDisabled(download));
+  await archive(digest);
   await run(null,6,5);
   await page.evaluate(()=>window.changeV3Account());
   assert(await page.isDisabled(download));
@@ -256,18 +260,26 @@ async function signOnlyChecks(page,template,probe,wire,digest){
     tamperRejected:true,wrongHashRejected:true,oneTimeDownload:true,accountInvalidated:true};
 }
 
-async function downloadReceipt(page,template,q){
+async function downloadReceipt(page,template,q,original,transactionHash){
   const downloaded=page.waitForEvent('download');
   await page.click('#v3SaveReceipt');
   const file=await downloaded;
+  assert.equal(file.suggestedFilename(),'xone-v3-receipt-'+(transactionHash||template.buildHash)+'.json');
   const buffer=await readFile(await file.path());
   await file.delete();
   const digest=createHash('sha256').update(buffer).digest('hex');
   assert.equal(await page.textContent('#v3ReceiptDigest'),digest);
   const receipt=parseQuoteResponse(buffer.toString());
+  if(original){
+    const expected=parseQuoteResponse(original.file.buffer.toString());
+    if(transactionHash)expected.transactionHash=transactionHash;
+    // No field other than the verified hash may be added, including nested
+    // raw bytes or signature components. Do not print the archive on failure.
+    assert(isDeepStrictEqual(receipt,expected),'unexpected V3 receipt archive contents');
+  }
   assert.deepEqual(receipt.template,template);
   assert.deepEqual(receipt.quote,q);
-  assert.deepEqual(Object.keys(receipt).sort(),['chain','quote','template']);
+  if(!transactionHash)assert.deepEqual(Object.keys(receipt).sort(),['chain','quote','template']);
   assert.deepEqual(receipt.chain.pools.map(p=>p.poolId).sort(),
     [...new Set(template.legs.flatMap(l=>l.hops.map(h=>h.pool_id)))].sort());
   return {digest,file:{name:'receipt.json',mimeType:'application/json',buffer}};
@@ -275,7 +287,7 @@ async function downloadReceipt(page,template,q){
 
 // Replay the VM's mined responses after a page reload. The two branches
 // share a transaction hash but have different block hashes and outcomes.
-async function minedReceipt(page,review,sample,expected,fallback){
+async function minedReceipt(page,review,sample,expected,fallback,enteredHash){
   const {hash,records}=sample;
   assert.equal(hash,expected.hash);
   const receipts=records.find(r=>r.method==='eth_getBlockReceipts').result;
@@ -309,7 +321,7 @@ async function minedReceipt(page,review,sample,expected,fallback){
       throw Error('Unexpected wallet request');
     }};
   },{records,code,receipts,fallback});
-  await page.fill('#v3TransactionHash',hash);
+  await page.fill('#v3TransactionHash',enteredHash);
   const text=await review();
   const log=await page.evaluate(()=>window.minedLog);
   assert.deepEqual(log.unexpected,[]);
@@ -380,7 +392,7 @@ async function witnessReceipt(page,review,samples,wallet){
   return {reIncluded:true,covered:true,lagged:true,invalidUrlsRejected:4,badIdRejected:true};
 }
 
-async function restoreReceipt(page,{file,digest},template,build){
+async function restoreReceipt(page,{file,digest},bound,template,build){
   await page.clock.setFixedTime(new Date(template.expiresAtMs+60000));
   await page.reload();
   await page.waitForFunction(()=>document.querySelector('#healthBadge').textContent==='已连接');
@@ -425,6 +437,10 @@ async function restoreReceipt(page,{file,digest},template,build){
   assert.match(await review(),/摘要不符/);
   assert.deepEqual(await page.evaluate(()=>window.receiptLog),[]);
   await page.setInputFiles('#v3ReceiptFile',file);
+  await page.fill('#v3TransactionHash','');
+  assert.match(await review(),/交易哈希/);
+  assert.deepEqual(await page.evaluate(()=>window.receiptLog),[]);
+  await page.fill('#v3TransactionHash',hash);
   assert.match(await review(),/暂无回执/);
   await page.evaluate(()=>{window.holdReceipt=true;});
   await page.click('#v3ReceiptCheck');
@@ -437,14 +453,30 @@ async function restoreReceipt(page,{file,digest},template,build){
   const calls=await page.evaluate(()=>window.receiptLog);
   assert(!calls.includes('unexpected'));
   assert(calls.includes('eth_getTransactionReceipt'));
+  const boundHash=build.signature.result.transactionHash;
+  for(const transactionHash of [null,0,'','0x1234','0x'+'0'.repeat(64)]){
+    const buffer=Buffer.from(encodeTransactionTemplate({...parseQuoteResponse(file.buffer.toString()),transactionHash}));
+    await page.setInputFiles('#v3ReceiptFile',{...file,buffer});
+    await page.fill('#v3ExpectedHash',createHash('sha256').update(buffer).digest('hex'));
+    await page.fill('#v3TransactionHash',boundHash);
+    assert.match(await review(),/交易哈希/);
+  }
+  await page.setInputFiles('#v3ReceiptFile',bound.file);
+  await page.fill('#v3ExpectedHash',bound.digest);
+  for(const wrong of [hash,'0x1234']){
+    await page.fill('#v3TransactionHash',wrong);
+    assert.match(await review(),/交易哈希/);
+  }
+  assert.deepEqual(await page.evaluate(()=>window.receiptLog),calls);
   const samples=JSON.parse(await load(build.prefix+'-receipts.json'));
-  const success=await minedReceipt(page,review,samples.success,build.wallet.multiSuccess.result,false);
-  const reverted=await minedReceipt(page,review,samples.reverted,build.wallet.multiReverted.result,true);
+  const success=await minedReceipt(page,review,samples.success,build.wallet.multiSuccess.result,false,'');
+  const reverted=await minedReceipt(page,review,samples.reverted,build.wallet.multiReverted.result,true,boundHash);
+  await page.fill('#v3TransactionHash','');
   const witness=await witnessReceipt(page,review,samples,build.wallet);
   assert.notEqual(success.blockHash,reverted.blockHash);
   assert(await page.isDisabled('#downloadButton'));
   return {restoredAfterExpiry:true,mismatchRejected:true,maxBlockTamperRejected:true,pending:true,cancelled:true,
-    success,reverted,witness};
+    boundHashRestored:true,invalidBindingRejected:true,conflictRejectedBeforeRpc:true,success,reverted,witness};
 }
 
 const results=[];
@@ -522,19 +554,26 @@ try{
     assert.match(status,/V3 本地模拟通过/);
     assert.match(status,/未签名、未广播/);
     const wallet=await walletChecks(page,template);
-    const signature=await signatureChecks(page,template,row.build,probe);
     const receiptFile=await downloadReceipt(page,template,q);
+    let bound;
+    const archive=async transactionHash=>{
+      const saved=await downloadReceipt(page,template,q,receiptFile,transactionHash);
+      if(transactionHash)bound=saved;
+    };
+    const signature=await signatureChecks(page,template,row.build,probe,archive);
     const downloaded=page.waitForEvent('download');
     await page.click('#downloadButton');
     const file=await downloaded;
     assert.equal(file.suggestedFilename(),'xone-template-'+q.quoteId+'.json');
     assert.deepEqual(parseQuoteResponse(await readFile(await file.path(),'utf8')),template);
     await file.delete();
+    assert.match(await prepare(),/V3 本地模拟通过/);
+    await archive();
     reply=altered;
     assert.match(await prepare(),/交易模板与当前报价不一致/);
     assert(await page.isDisabled('#downloadButton'));
-    assert.equal(requests.length,4);
-    for(let i=0;i<4;i+=2){
+    assert.equal(requests.length,6);
+    for(let i=0;i<6;i+=2){
       assert.equal(requests[i].mode,q.kind);
       assert.equal(requests[i].caller,b.caller);
       assert.equal(requests[i].recipient,b.recipient);
@@ -560,8 +599,8 @@ try{
     assert(await page.isVisible('#evmFeeOptions'));
     assert(await page.isDisabled('#downloadButton'));
     assert(await page.isEnabled('#prepareButton'));
-    const receipt=await restoreReceipt(page,receiptFile,template,row.build);
-    assert.equal(requests.length,5);
+    const receipt=await restoreReceipt(page,receiptFile,bound,template,row.build);
+    assert.equal(requests.length,7);
     assert.deepEqual(unexpected,[]);
     results.push({prefix,buildHash,downloadMatched:true,invalidated:true,revocationAborted:true,wallet,receipt,signature});
     await page.close();

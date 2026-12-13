@@ -50,8 +50,8 @@
         <div id="v3WalletReview" hidden>
           <p class="details">「发送交易到钱包节点只读复核」会发送付款人、收款人和完整交易数据，仅查询和模拟，不连接账户、不签名、不广播。</p>
           <p id="v3WalletStatus" class="details" aria-live="polite"></p>
-          <p class="details">外部提交前请下载核账包，并单独保存下载时显示的文件 SHA-256 摘要。文件含交易地址和报价，请妥善保管。</p>
-          <button type="button" class="secondary" id="v3SaveReceipt">下载 V3 核账包</button>
+          <p class="details">外部提交前请下载核账包，单独保存下方的 SHA-256 文件摘要。核签通过后重新下载的包会绑定交易哈希，不含签名原文。包内含交易地址和报价，请妥善保管。</p>
+          <button type="button" class="secondary" id="v3SaveReceipt">下载 V3 核账包（未绑定交易哈希）</button>
           <p id="v3ReceiptDigest" class="details" role="status"></p>
           <fieldset id="v3SignedPanel" hidden>
             <legend>可选 · 核验外部钱包签名</legend>
@@ -224,10 +224,10 @@
 
     <details id="v3Receipt" class="card receipt-panel">
       <summary>Uniswap V3 外部交易核账</summary>
-      <p class="details">报价过期或刷新后仍可核账。请选择原核账包，填写下载时另存的文件摘要和外部钱包提供的交易哈希。文件仅在本地读取，不会替换当前报价。</p>
+      <p class="details">报价过期或刷新后仍可核账。请选择原核账包并填写下载时另存的文件摘要。已绑定交易哈希的包可直接核账，手填哈希必须与包内一致。其他包请填写外部钱包提供的交易哈希。文件仅在本地读取，不会替换当前报价。</p>
       <label>V3 核账包（JSON）<input id="v3ReceiptFile" type="file" accept=".json,application/json" /></label>
       <label>原核账包摘要（SHA-256）<input id="v3ExpectedHash" autocomplete="off" spellcheck="false" /></label>
-      <label>交易哈希<input id="v3TransactionHash" placeholder="0x…" autocomplete="off" spellcheck="false" /></label>
+      <label>交易哈希（已绑定时可留空）<input id="v3TransactionHash" placeholder="0x…" autocomplete="off" spellcheck="false" /></label>
       <label class="auto-refresh"><input id="v3WitnessEnabled" type="checkbox" autocomplete="off" /> 再向第二个节点核账并检查 finalized 标签</label>
       <fieldset id="v3WitnessOptions" hidden>
         <legend>双节点只读核账</legend>
@@ -262,6 +262,6 @@
       <div id="poolTable" class="pool-table"></div>
     </section>
   </main>
-  <script src="src/app.js?v=v3-wallet-signature" type="module"></script>
+  <script src="src/app.js?v=v3-receipt-binding" type="module"></script>
 </body>
 </html>

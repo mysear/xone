@@ -2489,6 +2489,13 @@ V3 外部核账可显式增加第二个只读节点。双方各自核算交易�
 - [单池](integration/artifacts/local/execution-round80.oq9ZSS/h80single/replay/report.json)和[拆单](integration/artifacts/local/execution-round80.oq9ZSS/h80split/replay/report.json)覆盖双向 ExactIn、ExactOut。8 次导出在独立快照执行 32 个分支，核对成功、回滚、同块其他转账、费用和出块后重复提交。旧模式回放 32 个分支、前端单测 159 项、Router 浏览器检查 23 项通过。
 - 仅用测试账户和本地 Shanghai 子集，区块头适配、L1 数据费及最终性标签为模拟。未验证 Nitro、外部钱包或并发派发，未向公网广播。
 
+### 真实兑换第八十一轮（2026-12-14）
+
+V3 钱包签名或手工导入签名通过 Router 核验后，下载的核账包保存该笔交易哈希，不保存签名原文。取回一次性签名文件后仍能下载核账包。重新核签和重建模板清除旧绑定。用户凭核账包及另存的文件摘要即可恢复核账。旧包仍需手填交易哈希，非法绑定或哈希冲突在查询节点前拒绝。
+
+- [单池](integration/artifacts/local/execution-round81.OaHlHW/f81single/replay/v3-browser.json)与[拆单](integration/artifacts/local/execution-round81.OaHlHW/f81split/replay/v3-browser.json)覆盖双向 ExactIn、ExactOut。8 组新样本通过本地 Router 核签、下载和隔离执行，另用第 80 轮 8 组样本复验兼容性。前端单测 159 项和 Router 浏览器检查 23 项通过。
+- 文件摘要须另存并核对。核验交易哈希不证明已广播或已成交。本轮仍使用隔离 Ganache、模拟费用及最终性标签。
+
 ### 第八十轮交付效率复盘（2026-12-09）
 
 早期提交在 11 月 10–12 日同时推进解析、ExactOut、Solana 路由和无签名兑换准备。此次复盘进一步确认，主网组合已覆盖 13/16，剩余 Solana 组合依赖同节点冻结 Bank，Base 旧窗口依赖两个固定高度的原始证明，现场还依赖获批部署和实际故障域。再开计算或交易分支会扩大在途范围，这些取证仍需完成。设计的主备故障隔离、同一候选证据和可复算状态继续作为退出条件。 [首批链设计验收](XONE_SYSTEM_DESIGN.md#23-测试基准与上线验收)

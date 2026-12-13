@@ -1,6 +1,7 @@
 // The quote was selected by the running harness. Both build requests go back
 // to that same loopback Router while its quote and the VM snapshot are live.
 import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
 import {readFile} from 'node:fs/promises';
 import {createRequire} from 'node:module';
 import {fileURLToPath} from 'node:url';
@@ -26,13 +27,17 @@ export async function liveWalletHandoff({dir,prefix,url,template,quote,wallet,re
   const endpoint='/v1/quotes/'+encodeURIComponent(quoteId)+'/build';
   const {chromium}=createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE||'playwright');
   const browser=await chromium.launch({channel:process.env.XONE_CHROME_CHANNEL||'chrome'});
-  let stage='setup',fault='',authorized=false,requestedDownload=false;
-  let quotes=0,builds=0,accounts=0,signatures=0,downloads=0,wire,transactionHash;
+  let stage='setup',fault='',authorized=false;
+  let quotes=0,builds=0,accounts=0,signatures=0,downloads=0,archives=0,wire,transactionHash;
   try{
     const page=await browser.newPage({acceptDownloads:true,serviceWorkers:'block'});
     page.setDefaultTimeout(12000);
     page.on('pageerror',()=>{fault='page';});
-    page.on('download',()=>{if(!requestedDownload || ++downloads!==1)fault='download';});
+    page.on('download',file=>{
+      if(stage==='download' && file.suggestedFilename()==='xone-v3-'+transactionHash+'.txt' && ++downloads===1)return;
+      if(stage==='archive' && file.suggestedFilename()==='xone-v3-receipt-'+transactionHash+'.json' && ++archives===1)return;
+      fault='download';
+    });
     await page.exposeFunction('vmRequest',async payload=>{
       const {method}=payload;
       try{
@@ -126,12 +131,28 @@ export async function liveWalletHandoff({dir,prefix,url,template,quote,wallet,re
     assert(builds===2 && accounts===1 && signatures===1 && !downloads && !fault);
     assert((await page.textContent('#v3WalletStatus')).includes(transactionHash));
     stage='download';
-    requestedDownload=true;
     const [file]=await Promise.all([page.waitForEvent('download'),page.click('#v3SignedDownload')]);
     let downloaded;
     try{downloaded=await readFile(await file.path(),'utf8');}
     finally{await file.delete();}
     assert(!fault && downloads===1 && downloaded===wire && v3WireHash(downloaded)===transactionHash &&
+      await page.isDisabled('#v3SignedDownload'));
+    // The signed export is spent. The separate accounting archive must still
+    // identify those exact bytes without another signature or wallet call.
+    authorized=false;
+    stage='archive';
+    const [archive]=await Promise.all([page.waitForEvent('download'),page.click('#v3SaveReceipt')]);
+    let bytes;
+    try{bytes=await readFile(await archive.path());}
+    finally{await archive.delete();}
+    assert.equal(await page.textContent('#v3ReceiptDigest'),createHash('sha256').update(bytes).digest('hex'));
+    const raw=bytes.toString('utf8');
+    assert(!raw.toLowerCase().includes(downloaded.slice(2).toLowerCase()));
+    const receipt=parseQuoteResponse(raw);
+    assert.deepEqual(Object.keys(receipt).sort(),['chain','quote','template','transactionHash']);
+    assert(receipt.transactionHash===transactionHash && isDeepStrictEqual(receipt.template,template) &&
+      isDeepStrictEqual(receipt.quote,quote) && receipt.chain.chainKey===quote.chainKey);
+    assert(!fault && archives===1 && downloads===1 && signatures===1 && accounts===1 && builds===2 &&
       await page.isDisabled('#v3SignedDownload'));
     return {wire:downloaded,transactionHash};
   }catch{
