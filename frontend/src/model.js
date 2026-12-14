@@ -2998,6 +2998,80 @@ function registrationQuote(build,q,sim,{recipient,expiresAtMs,tokens,legs,mixed}
   }
 }
 
+// Runtime pins for the two fixed-pool executors compiled by
+// integration/tools/acceptance/base_execution.cjs. A build cannot supply its own trust root.
+const baseApprovalExecutors=new Map([
+  ['xone-base-v3-split/1',{
+    sha:'9aecd976f98f98ee19cd9bc99fc2bf56e93123fa1981e226eb4696a8d29520a4',
+    hash:'0x676a222e593c618295f3f049d3693f7338468197669c256afc7dfa39794fcd78'
+  }],
+  ['xone-base-slipstream/1',{
+    sha:'d4068d2c2f5f521ff7fa8245099a20719488f807d1bce3a2751c664a247cd43e',
+    hash:'0x11f47012d01ffdf64141fc2263b60866231f6299cfb8e9a0c3b73f3c829363a8'
+  }]
+]);
+
+export function baseApprovalExecutorHash(version){
+  return baseApprovalExecutors.get(version)?.hash;
+}
+
+export function baseApprovalAllowed(chainKey,token,spender,owner){
+  return chainKey==='evm:8453' && baseSplitTokens.includes(token) && baseAccount(spender) && baseAccount(owner);
+}
+
+export async function baseFundingPlan(build,q,chain){
+  const {transaction:tx,binding,bindingHash,executionAdapterVersion:version}=build;
+  const pin=baseApprovalExecutors.get(version),{from:owner,to:spender}=tx;
+  const {sellToken:token,costsHash}=q.executionBinding,exactOut=q.kind==='EXACT_OUT';
+  const requiredInput=exactOut?q.maxSellAmount:q.consumedIn;
+  registrationCheck(pin && chain.ready===true && chain.chainKey===q.chainKey &&
+    baseApprovalAllowed(q.chainKey,token,spender,owner) && owner!==spender &&
+    q.snapshotRef.block.chain_key===q.chainKey && selectedQuoteMatches(q,owner,chain) &&
+    quoteVerificationMatches({kind:q.kind,verification:'FAST'},q) &&
+    quoteFeesMatch({...q.executionBinding,kind:q.kind},q) && protocolBindingsMatch(q,chain) &&
+    executionStepsMatch(q,chain,1) && await executionDigestsMatch(q) &&
+    [bindingHash,q.planHash,q.quoteViewId].every(digestHex) && binding.pool_state_hashes &&
+    isAmount(requiredInput) && BigInt(requiredInput)<(1n<<256n)-1n);
+  // Funding has no simulation. Decode the call against the quoted amounts only.
+  const amounts={spent:q.consumedIn,received:q.grossBuyAmount};
+  const call=registrationCall(build,true,amounts);
+  registrationQuote(build,q,amounts,call);
+  registrationCheck(q.routes.every((route,i)=>{
+    const [edge]=exactOut?route.edges:route.path.edges;
+    return edge.protocol===(call.legs[i].pool===basePools[0]?'uniswap-v3':'aerodrome-slipstream-context') &&
+      edge.zero_for_one===(token===baseSplitTokens[0]) && edge.to===call.tokens[1];
+  }));
+  const transaction={chain_key:q.chainKey,from:owner,to:spender,data:tx.data,value:'0'};
+  const bound={transaction,executor:{target:spender,code_sha256:pin.sha},
+    allowance:{token,owner,spender,amount:requiredInput},pool_state_hashes:binding.pool_state_hashes,
+    min_output:q.minBuyAmount,max_input:requiredInput,exact_out:exactOut,plan_hash:q.planHash,binding_hash:''};
+  registrationCheck(bindingHash===await executionDigest([version.slice(5),bound]));
+  const {observedAllowance}=build.callerApproval,{observedBalance}=build.callerBalance;
+  registrationCheck(isAmount(observedAllowance) && isAmount(observedBalance));
+  const insufficient=BigInt(observedBalance)<BigInt(requiredInput),low=BigInt(observedAllowance)<BigInt(requiredInput);
+  const authority='FIXED_BLOCK_RPC';
+  const callerApproval={status:low?'APPROVAL_REQUIRED':'SUFFICIENT',scope:'CALLER_ERC20_ALLOWANCE_FOR_QUOTED_INPUT',
+    bindingHash,token,owner,spender,requiredInput,observedAllowance,authority,additionalApprovalNative:low?null:'0'};
+  const expected={quoteId:q.quoteId,quoteKind:q.kind,quoteViewId:q.quoteViewId,snapshotRef:q.snapshotRef,planHash:q.planHash,
+    executionBindingHash:q.executionBindingHash,costsHash,routeSettlementHash:q.routeSettlementHash??null,
+    executionAdapterVersion:version,binding:{...bound,binding_hash:bindingHash},bindingHash,transaction,
+    authority,deploymentVerified:true,callerApproval,
+    callerBalance:{owner,token,requiredInput,status:insufficient?'INSUFFICIENT':'SUFFICIENT',observedBalance,authority},
+    opFees:{status:'UNKNOWN'},executorFee:{amount:'0',recipient:null},
+    verified:false,ready:false,productionReady:false,independentExecutionVerified:false,
+    requiresSignature:true,signed:false,submitted:false,
+    blockers:['INDEPENDENT_EXECUTION_REQUIRED','OP_FEES_UNKNOWN','LIVE_STATE_CHECK_REQUIRED',
+      ...(insufficient?['CALLER_BALANCE_REQUIRED']:[]),...(low?['CALLER_ALLOWANCE_REQUIRED']:[])]};
+  const buildHash=await executionDigest(expected);
+  registrationCheck(sameJson(build,{...expected,buildHash}));
+  if(insufficient)throw Object.assign(new Error('Base 卖币余额不足，请补足后重新取价。'),{code:'BASE_BALANCE_REQUIRED'});
+  return low?{bindingHash,executionAdapterVersion:version,approvalForMaximumInput:callerApproval,preparationHash:buildHash}:null;
+}
+
+export async function baseFundingApproval(build,q,chain){
+  return Boolean(await baseFundingPlan(build,q,chain));
+}
+
 function registrationTemplate(build,chainKey,quoteId,fees,quote){
   evmRegistrationRequest(chainKey,quoteId,fees);
   const base=chainKey==='evm:8453',tx=build?.transaction,b=build?.binding;

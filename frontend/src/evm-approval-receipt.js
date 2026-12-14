@@ -9,7 +9,8 @@ import {approvalOpCharges} from './direct-v2-op-fees.js';
 import {opFeeFields} from './v3-op-fees.js';
 import {verifyEvmSigner} from './evm-signer.js';
 import {keccak256,v3WireHash} from './keccak.js';
-import {encodeTransactionTemplate,routerBalanceProofRequired,ethereumUsdc,v3ApprovalAllowed} from './model.js?v=direct-v2-allowance';
+import {encodeTransactionTemplate,routerBalanceProofRequired,ethereumUsdc,v3ApprovalAllowed,
+  baseApprovalExecutorHash,baseApprovalAllowed} from './model.js?v=direct-v2-allowance';
 
 const word=n=>BigInt(n).toString(16).padStart(64,'0');
 const topic=keccak256('0x'+Array.from('Approval(address,address,uint256)',c=>c.charCodeAt(0).toString(16)).join(''));
@@ -30,16 +31,18 @@ export function validateApprovalPackage(pkg){
   const direct=executionAdapterVersion==='direct-v2/1';
   const router=executionAdapterVersion==='uniswap-v2-router02/1.1.0-beta.0';
   const v3=executionAdapterVersion==='uniswap-v3-swap-router/2';
+  const base=baseApprovalExecutorHash(executionAdapterVersion);
   verify(direct?['evm:56','evm:10','evm:8453'].includes(chainKey):
     router?['evm:1','evm:31337'].includes(chainKey):
     v3?v3ApprovalAllowed(chainKey,token,spender):
+    base?baseApprovalAllowed(chainKey,token,spender,owner):
       executionAdapterVersion==='pancake-v3/bsc-official-swap-router-single-1' && chainKey==='evm:56' &&
       spender==='0x1b81d678ffb9c0263b24a97847620c99d213eb14');
   verify([owner,token,spender].every(address) && new Set([owner,token,spender]).size===3 &&
     typeof quoteId==='string' && digest(quoteId.replace(/^xo-/,'')) && digest(preparationHash) && digest(bindingHash) &&
     [quoteBlockHash,blockHash].every(validHash) &&
     decimal(blockNumber) && BigInt(blockNumber)>0n && BigInt(blockNumber)<1n<<64n &&
-    Number.isSafeInteger(expiresAtMs) && expiresAtMs>0 && expiresAtMs%1000===0 &&
+    Number.isSafeInteger(expiresAtMs) && expiresAtMs>0 && (base || expiresAtMs%1000===0) &&
     decimal(observedAllowance) && decimal(requiredInput) && BigInt(observedAllowance)<BigInt(requiredInput) &&
     BigInt(requiredInput)<(1n<<256n)-1n);
   const amount=observedAllowance==='0'?requiredInput:'0';
@@ -106,6 +109,12 @@ async function allowance(provider,pkg,header,check){
   check();
   const value=tokenQuantity(result),codeHash=account.codeHash;
   verify(verifyEvmContractProof(stateRoot,token,account,codeHash));
+  const executorHash=baseApprovalExecutorHash(pkg.executionAdapterVersion);
+  if(executorHash){
+    const executor=await pinned('eth_getProof',spender,[]);
+    check();
+    verify(verifyEvmContractProof(stateRoot,spender,executor,executorHash));
+  }
   if(chainKey===ethereumUsdc.chain && token===ethereumUsdc.token)
     await verifyRouterProxy(chainKey,token,codeHash,stateRoot,pinned,check);
   const key=routerBalanceProofRequired(chainKey)?routerAllowanceKey(chainKey,token,codeHash,owner,spender,pkg.executionAdapterVersion):

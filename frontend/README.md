@@ -481,6 +481,36 @@ Base 单池仅支持指定的 WETH/USDC Slipstream 池，需要 Router 单独配
 4. 核签结果中的费用是估算值。Avalanche 要求余额覆盖最高预留。Base 预览时会提示余额是否不足以支付预估费用，核签后再复算最高资金需求。Base 余额不足时仍可核签和登记，请在广播前确认资金充足。
 5. 核签与登记不会广播。登记成功后，点击「核对本笔回执」可直接用交易哈希和绑定摘要查询，无需翻页。外部钱包提交的必须是同一笔已签名交易。更换 nonce、费率或交易内容会改变交易哈希。
 
+#### Base Slipstream 单池与 V3 拆单授权
+
+1. 在报价表单选择 Base 的 WETH 和 USDC，填写金额、付款人和收款人。选用 FAST，关闭标准 V3 模板和 DirectV2 选项。点击「获取 Base 报价并检查授权（Slipstream 单池或 V3 拆单）」。
+2. 页面用新报价向 Router 请求 `checkBaseFunding`，检查报价区块的卖币余额及授权。此步骤不估算兑换费用。余额不足时先补足余额。授权已经充足时可直接进入「EVM 外部钱包核签」重新取价并复查费用。
+3. 授权不足时，在「Base 卖币授权不足」中核对代币、执行器和金额，点击「用钱包节点复查授权」。钱包节点需要支持按区块哈希查询历史状态和 `eth_getProof`。页面核对执行器运行码、代币及授权存储证明，USDC 还需验证代理和实现合约。下载前会再次复查。
+4. 已有非零额度时先归零。额度为零时，授权上限以当前执行器绑定的最高输入为准。下载的是未签名的 ERC-20 调用，需在外部钱包另行核对并执行。每次授权后先[核对授权回执](#外部钱包授权后核账)，再取新报价。重新取价后如执行器或扣款上限发生变化，请重新核对授权。
+
+此入口不会签名、登记或广播兑换交易。授权后仍需完成费用复查、模拟和独立核签。Slipstream 单池和 V3 拆单使用各自的执行器，不能共用授权。
+
+在仓库根目录复验时，沿用[授权调用复验](#本地复验授权调用)的归档、Chrome、Playwright 和本地 VM 配置。设置 `XONE_GRID_REPORTS` 和 `XONE_BASE_PRESTATE` 后执行以下命令。
+
+```sh
+(
+  set -e
+  export RUST_MIN_STACK=16777216
+  export XONE_BASE_APPROVAL_DIR=$(mktemp -d)
+  trap 'rm -rf -- "$XONE_BASE_APPROVAL_DIR"' EXIT
+  compiler=integration/tools/acceptance/base_execution.cjs
+  XONE_BASE_SLIPSTREAM_EXECUTOR_JSON=$(node "$compiler" --compile-slipstream-with-runtime)
+  XONE_BASE_SPLIT_EXECUTOR_JSON=$(node "$compiler" --compile-with-runtime)
+  export XONE_BASE_SLIPSTREAM_EXECUTOR_JSON XONE_BASE_SPLIT_EXECUTOR_JSON
+  (cd dex-router && cargo test --locked -p xone-quote-api --test mixed_pair_v3_exact_out base_approval_wallet_grid -- --ignored)
+  node --test frontend/test/base-approval.test.js
+  node frontend/test/base-approval-browser.mjs
+  node frontend/test/base-approval-vm.mjs
+)
+```
+
+报价使用 Base 固定区块的池数据，付款人、授权额度、执行器和钱包节点状态由测试环境提供。浏览器下载的授权调用在隔离账本中使用归档的 WETH 和 USDC 合约执行。该检查不能证明公网部署或付款人的历史资金状态。
+
 #### Base 和 Avalanche 可选广播
 
 [静态部署白名单](src/registration-policy.js) 默认空。部署方审核执行器后，可按网络 `chainKey`、适配器版本 `adapterVersion`、执行器地址 `target` 和运行时代码摘要 `codeSha256` 配置允许的组合。只有当前报价在本页通过浏览器钱包签名、核签并登记后，才可能出现广播选项。手动填写或编辑哈希、原文后无法在此广播。Base 核签后若余额不足以覆盖最高资金需求，页面也会关闭广播。

@@ -49,7 +49,7 @@ const layouts=new Map([
     '0xded3b9a8dbedc2f9cb725b55d0e686a81e6d06dc','0x24c6e8b8e0aaea31861e014c15e9da1564402d3512eb474d46def8e8bb2b2259']]
 ]);
 
-function allowanceState({chainKey,token,spender},value,height,nonce='0x4'){
+function allowanceState({chainKey,token,spender},value,height,nonce='0x4',executorRuntime){
   // Base and Optimism deploy distinct WETH runtimes at the same address.
   const [index,hash,implementation,logicHash]=chainKey==='evm:10' && token===baseTokens.weth?
     [4,'0x779bbf2a738ef09d961c945116197e2ac764c1b39304b2b4418cd4e42668b173']:
@@ -57,6 +57,7 @@ function allowanceState({chainKey,token,spender},value,height,nonce='0x4'){
   const slot=(address,base)=>u.keccak256(u.defaultAbiCoder.encode(['address','uint256'],[address,base]));
   const slots=[[slot(spender,slot(owner,index)),BigInt(value)]];
   const contracts=[[token,slots,null,hash]];
+  if(executorRuntime)contracts.push([spender,[],executorRuntime]);
   if(implementation){
     slots.push([baseTokens.pointer,BigInt(implementation)]);
     contracts.push([implementation,[],null,logicHash]);
@@ -65,7 +66,7 @@ function allowanceState({chainKey,token,spender},value,height,nonce='0x4'){
   contracts.push(['0x0000000000000000000000000000000000000040',[[word(1),height]],'0x6000']);
   const trie=accountState(u,owner,nonce,1000000n,contracts);
   return {stateRoot:trie.stateRoot,value:word(value),proof(address,keys){
-    const account=[trie.proof,trie.sell,trie.buy].find(a=>a.address===address);
+    const account=trie.accounts.find(a=>a.address===address);
     assert(account);
     const storageProof=keys.map(key=>{
       const entry=account.storageProof.find(row=>row.key===key);
@@ -89,7 +90,7 @@ function seal(chain,b,txs,rows){
   for(const row of [...txs,...rows,...rows.flatMap(r=>r.logs)])row.blockHash=b.hash;
 }
 
-export function ledger(pkg=approval(),fault=''){
+export function ledger(pkg=approval(),fault='',executorRuntime){
   const {token,spender,amount,transaction:{chainId,data}}=pkg;
   assert.equal(pkg.owner,owner);
   const speedup=['speedup','speedupRevert','speedupChanged','speedupBadEvent'].includes(fault);
@@ -111,7 +112,7 @@ export function ledger(pkg=approval(),fault=''){
   // On re-inclusion the same signed call belongs to its child.
   const sibling={number:quantity(first),parentHash:pkg.blockHash,timestamp:quantity(time),
     baseFeePerGas:'0x3',gasLimit:quantity(30000000),gasUsed:'0x0',stateRoot:word(57),transactions:[]};
-  const prior=tracking?allowanceState(pkg,pkg.observedAllowance,first,'0x3'):null;
+  const prior=tracking?allowanceState(pkg,pkg.observedAllowance,first,'0x3',executorRuntime):null;
   if(prior)sibling.stateRoot=prior.stateRoot;
   seal(network,sibling,[],[]);
   const moved=fault==='reincluded'||tracking,height=moved?first+1n:first;
@@ -137,8 +138,8 @@ export function ledger(pkg=approval(),fault=''){
     fault==='amount'||fault==='speedupBadEvent'?100:granted]);
   const reverted=fault==='revert'||fault==='speedupRevert';
   const value=reverted?pkg.observedAllowance:granted;
-  const mined=allowanceState(pkg,value,height);
-  const latest=allowanceState(pkg,fault==='changed'||fault==='speedupChanged'?17:value,height+1n);
+  const mined=allowanceState(pkg,value,height,'0x4',executorRuntime);
+  const latest=allowanceState(pkg,fault==='changed'||fault==='speedupChanged'?17:value,height+1n,'0x4',executorRuntime);
   const log={...event,address:token,logIndex:'0x0',removed:false,transactionHash:hash,
     transactionIndex:shared.transactionIndex,blockNumber:shared.blockNumber};
   const row={...shared,transactionHash:hash,status:reverted?'0x0':'0x1',gasUsed:quantity(46000),

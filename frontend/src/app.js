@@ -1,4 +1,4 @@
-import {routerBalanceProofRequired,solanaIntermediatePlan,solanaReplayBinding,solanaReplayMatches,encodeSolanaIntent,decodeSolanaIntent,solanaIntentMatches,pinSolanaTerminal} from './model.js?v=v3-chain-scope';
+import {baseFundingApproval,routerBalanceProofRequired,solanaIntermediatePlan,solanaReplayBinding,solanaReplayMatches,encodeSolanaIntent,decodeSolanaIntent,solanaIntentMatches,pinSolanaTerminal} from './model.js?v=v3-chain-scope';
 import {createWalletRegistry,connectWallet,signPreparedTransaction,walletConnectionMatches} from './wallet.js';
 import {pancakeTrackedPageMatches, pancakeReceiptRequest, pancakeReceiptText, pancakeRegistration, pancakeRegisteredPoolsMatch, evmRegistrationRecord, observationMatches, evmRegistrationFees, evmRegistrationRequest, evmRegistrationPreview, evmRegistrationRequestSigned, evmRegistrationResult, evmTrackedPageMatches, evmReceiptText, evmReceiptStates, receiptStates as states, trackedPageMatches, receiptUpdateMatches, solanaReceiptSource, executionBindingMatches, executionBindingRows, headPolicy, encodeQuoteRequest, parseQuoteResponse, quoteFreshnessMatches, quoteFreshnessRows, quoteRequest, quoteStateMessage, quoteBudgetText, retryAfterSeconds, quoteVerificationMatches, quoteFeesMatch, quoteFeeRows, sharedSingleRouteRows, orderedSingleRouteRows, solanaSingleRouteRows, quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, v3BuildAvailable, v3BuildMatches,isOpV3Chain,v3SignedFeesMatch, tridentBuildAvailable, tridentBuildMatches, singleBuildAvailable, singleBuildMatches, encodeTransactionTemplate, estimateCandidatePools, poolQuoteModes, poolCombinationText, poolSnapshotPath, poolSnapshotMatches, snapshotView, snapshotHistoryGaps, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, solanaPreparationMatches, solanaPriorityText, solanaAtomicPreparationAvailable, solanaAtomicPreparationMatches, solanaAtomicSimulationAvailable, preparedReviewMatches, preparedSignatureRequest, preparedSignatureMatches, directV2PreparationPool, directV2PreparationMatches, evmPreparationPools, evmPreparationMatches, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, router02FailureText, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=v3-chain-scope';
 const $ = id => document.getElementById(id);
@@ -63,6 +63,8 @@ function resetPreparation(message='') {
   state.independentAbort?.abort();
   state.preparation=null;
   state.directV2=null;
+  state.baseFunding=null;
+  state.baseFundingPending=false;
   state.transactionTemplate=null;
   $('downloadButton').textContent='下载待签名交易';
   state.independent=null;
@@ -446,11 +448,17 @@ function preparationAvailable(q=state.quote) {
 }
 function updateExecutionButton() {
   const button=$('prepareButton');
-  button.disabled=state.estimating || !chain()?.ready || Boolean(approvalReview?.v3);
+  button.disabled=state.estimating || !chain()?.ready || state.baseFundingPending || Boolean(approvalReview?.v3 || approvalReview?.base);
   const approvalButton=$('v3ApprovalQuote');
   approvalButton.hidden=!$('v3LocalTemplate').checked || !routerBalanceProofRequired(chain()?.chainKey) ||
     $('quoteVerification').value!=='FAST' || Boolean(state.transactionTemplate);
   approvalButton.disabled=button.disabled || approvalButton.hidden;
+  const baseApproval=$('baseApprovalQuote');
+  baseApproval.hidden=chain()?.chainKey!=='evm:8453' || $('quoteVerification').value!=='FAST' ||
+    $('v3LocalTemplate').checked || $('directV2Choice').checked ||
+    !chain().pools?.some(p=>p.available && p.protocol==='aerodrome-slipstream-context' &&
+      [p.token0,p.token1].includes($('sellToken').value) && [p.token0,p.token1].includes($('buyToken').value));
+  baseApproval.disabled=button.disabled || baseApproval.hidden;
   const quote=state.quote||state.estimate;
   button.textContent=$('v3LocalTemplate').checked?(isOpV3Chain(quote?.chainKey)?'构建 V3 历史回放模板':'模拟并构建 V3 模板'):useDirectV2(quote)?'准备 DirectV2 交易':templateValidator(quote)?'构建交易模板':
     preparationAvailable(quote)?'检查执行账户':'获取交易报价';
@@ -611,10 +619,22 @@ $('quoteForm').addEventListener('submit',async event=>{
   }
   finally {if(seq===state.quoteSeq){state.estimating=false;updateExecutionButton();}}
 });
-async function prepareTrade(reviewFees=false,approvalOnly=false){
-  if (coolingDown() || approvalReview?.v3) return;
+async function prepareTrade(reviewFees=false,approvalOnly=null){
+  if (coolingDown() || approvalReview?.v3 || approvalReview?.base) return;
   const requestedV3=$('v3LocalTemplate').checked;
-  if(approvalOnly && (!requestedV3 || $('v3ApprovalQuote').disabled || $('v3ApprovalQuote').hidden))return;
+  if(approvalOnly==='v3' && (!requestedV3 || $('v3ApprovalQuote').disabled || $('v3ApprovalQuote').hidden))return;
+  if(approvalOnly==='base'){
+    if($('baseApprovalQuote').disabled || $('baseApprovalQuote').hidden) return;
+    if(!registrationRouter() || connectionRevision.key!==connectionKey()){
+      $('preparation').textContent='请先确认 HTTPS 或本机回环地址的 HTTP Router。';
+      return;
+    }
+    if(registration.pending || registration.signing || registration.broadcast){
+      $('preparation').textContent='请先完成或取消外部钱包核签。';
+      return;
+    }
+    clearRegistration();
+  }
   const requestedDirect=$('directV2Choice').checked;
   clearTimeout(state.debounce);
   $('stateNotice').textContent='';
@@ -622,6 +642,7 @@ async function prepareTrade(reviewFees=false,approvalOnly=false){
   const seq=state.quoteSeq, prepSeq=state.prepareSeq;
   const controller=new AbortController();
   state.prepareAbort=controller;
+  state.baseFundingPending=approvalOnly==='base';
   const current=()=>seq===state.quoteSeq && prepSeq===state.prepareSeq;
   if(reviewFees){
     registration.pending=controller;
@@ -630,6 +651,7 @@ async function prepareTrade(reviewFees=false,approvalOnly=false){
   }
   $('prepareButton').disabled=true;
   $('v3ApprovalQuote').disabled=true;
+  $('baseApprovalQuote').disabled=true;
   try {
     const caller=$('caller').value.trim(), recipient=$('recipient').value.trim();
     const body={...makeRequest(),caller,recipient,verification:$('quoteVerification').value};
@@ -645,6 +667,31 @@ async function prepareTrade(reviewFees=false,approvalOnly=false){
     state.quote=q;
     modes();
     renderQuote(q,comparisonRows);
+    if(approvalOnly==='base'){
+      if(q.chainKey!=='evm:8453' || templateExpired(q)) throw new Error('请重新获取 Base 交易报价。');
+      $('preparation').textContent='正在核对 Base 报价区块的卖币余额和授权…';
+      const funding=await request('/v1/quotes/'+encodeURIComponent(q.quoteId)+'/build',{
+        method:'POST',body:JSON.stringify({checkBaseFunding:true}),signal:controller.signal,quoteChainKey:q.chainKey
+      });
+      if(!current() || state.quote!==q) return;
+      const required=await baseFundingApproval(funding,q,chain());
+      if(!current() || state.quote!==q) return;
+      validateQuoteView(q);
+      if(templateExpired(q)) throw new Error('Base 交易报价已过期，请重新取价。');
+      if(!required){
+        $('preparation').textContent='报价区块的卖币余额和授权额度充足。请在 EVM 外部钱包核签面板重新取价并复查费用。';
+        return;
+      }
+      state.baseFunding=funding;
+      const a=funding.callerApproval;
+      $('evmApprovalLegend').textContent='Base 卖币授权不足 · 独立授权调用';
+      $('evmApprovalStatus').textContent='卖币合约 '+a.token+' · 授权对象 '+a.spender+' · 已授权 '+a.observedAllowance+
+        ' · 所需 '+a.requiredInput+'（卖币最小单位）。请复查钱包最新状态。';
+      $('evmApprovalPanel').hidden=false;
+      $('evmApprovalCheck').disabled=false;
+      $('preparation').textContent='已检查报价区块的资金，尚未模拟兑换或估算网络费。';
+      return;
+    }
     if(reviewFees){
       registration.pending=null;
       registrationControls();
@@ -867,11 +914,15 @@ async function prepareTrade(reviewFees=false,approvalOnly=false){
       else $('preparation').textContent=message;
     }
   } finally {
-    if (current()) updateExecutionButton();
+    if (current()) {
+      state.baseFundingPending=false;
+      updateExecutionButton();
+    }
   }
 }
 $('prepareButton').addEventListener('click',()=>prepareTrade());
-$('v3ApprovalQuote').addEventListener('click',()=>prepareTrade(false,true));
+$('v3ApprovalQuote').addEventListener('click',()=>prepareTrade(false,'v3'));
+$('baseApprovalQuote').addEventListener('click',()=>prepareTrade(false,'base'));
 let preparedPending=null,preparedWallet=null,router02Signing=null,pancakeSigned=null;
 function preparedReviewMode(){
   const mode=$('pancakeSourceMode').value;
@@ -1408,7 +1459,7 @@ for(const id of ['apiBase','apiToken']) $(id).addEventListener('input',cancelEvm
 window.addEventListener('pagehide',cancelEvmApproval);
 $('evmApprovalCheck').addEventListener('click',async()=>{
   const quote=state.quote,template=state.transactionTemplate,connection=connectionRevision;
-  const prepared=template??state.directV2??state.preparation;
+  const base=state.baseFunding,prepared=base??template??state.directV2??state.preparation;
   if(!quote || $('evmApprovalPanel').hidden || $('evmApprovalCheck').disabled) return;
   const v3=Boolean(template) || !prepared;
   if(v3 && (!routerBalanceProofRequired(quote.chainKey) || templateValidator(quote)!==v3BuildMatches ||
@@ -1419,8 +1470,9 @@ $('evmApprovalCheck').addEventListener('click',async()=>{
     return;
   }
   const current=()=>approvalReview===review && provider===window.ethereum && connection===connectionRevision &&
-    connection.key===connectionKey() && quote===state.quote && prepared===(state.transactionTemplate??state.directV2??state.preparation) &&
-    (!v3 || (templateValidator(quote)===v3BuildMatches && quote.executionBinding.caller===$('caller').value.trim().toLowerCase() &&
+    connection.key===connectionKey() && quote===state.quote && prepared===(state.baseFunding??state.transactionTemplate??state.directV2??state.preparation) &&
+    (!v3 || templateValidator(quote)===v3BuildMatches) &&
+    (!(v3 || base) || (quote.executionBinding.caller===$('caller').value.trim().toLowerCase() &&
       quote.executionBinding.recipient===$('recipient').value.trim().toLowerCase())) &&
     quote.quoteViewId===chain()?.viewId && !templateExpired(quote) && !$('evmApprovalPanel').hidden;
   const changed=()=>{if(approvalReview===review) cancelEvmApproval();};
@@ -1438,11 +1490,11 @@ $('evmApprovalCheck').addEventListener('click',async()=>{
       accounts[0].toLowerCase()===quote.executionBinding.caller) connecting=false;
     else changed();
   };
-  const listener=event=>v3 && event==='accountsChanged'?accountChanged:changed;
-  const review={provider,current,changed,listener,v3};
+  const listener=event=>(v3 || base) && event==='accountsChanged'?accountChanged:changed;
+  const review={provider,current,changed,listener,v3,base:Boolean(base)};
   approvalReview=review;
+  if(v3 || base) updateExecutionButton();
   if(v3){
-    updateExecutionButton();
     clearV3Signed();
     $('v3SignedPanel').disabled=true;
     $('independentButton').disabled=true;
@@ -1454,12 +1506,13 @@ $('evmApprovalCheck').addEventListener('click',async()=>{
   $('evmApprovalStatus').textContent='正在核对钱包、合约和当前授权，并只读模拟授权调用…';
   try{
     for(const event of walletEvents) provider.on(event,listener(event));
-    const module=v3?await import('./evm-wallet.js?v=v3-chain-scope'):await import('./evm-approval.js');
+    const module=(v3 || base)?await import('./evm-wallet.js?v=v3-chain-scope'):await import('./evm-approval.js');
     review.check=async()=>{
       if(!current()) throw new Error();
       validateQuoteView(quote);
       const prior=review.terms?.head;
-      const result=template?await module.reviewV3Approval(wallet,template,quote,chain(),current,prior):
+      const result=base?await module.reviewBaseApproval(wallet,base,quote,chain(),current,prior):
+        template?await module.reviewV3Approval(wallet,template,quote,chain(),current,prior):
         v3?await module.reviewV3QuoteApproval(wallet,quote,chain(),current,prior):
         await module.reviewEvmApproval(provider,{prepared,quote,fields:preparedEvmFields(),chain:chain(),fees:evmFees()},current,prior);
       if(!current()) throw new Error();
@@ -1468,6 +1521,10 @@ $('evmApprovalCheck').addEventListener('click',async()=>{
     };
     const result=await review.check();
     if(!current()) return changed();
+    if(base && result===null){
+      invalidateExecution('本次复查的授权额度充足。请在 EVM 外部钱包核签面板重新取价并复查费用。');
+      return;
+    }
     if(v3 && result===null){
       clearEvmApproval();
       updateExecutionButton();
@@ -2909,7 +2966,7 @@ state.timer=setInterval(()=>{
   }
   if(walletState.signed) refreshWalletActions();
   if (state.quote && (now>=state.quote.validity.expiresAtMs ||
-      ((!$('preparedVerify').hidden || !$('router02WalletReview').hidden || state.transactionTemplate || state.directV2) && templateExpired(state.quote)))) invalidateExecution('交易报价已过期，请重新检查');
+      ((!$('preparedVerify').hidden || !$('router02WalletReview').hidden || state.transactionTemplate || state.directV2 || state.baseFunding) && templateExpired(state.quote)))) invalidateExecution('交易报价已过期，请重新检查');
 },1000);
 function resetWalletSigning(){
   if(walletState.signed) $('walletStatus').textContent='本次签名已从页面清除。';
@@ -4030,6 +4087,10 @@ reg('Broadcast').addEventListener('click',async()=>{
 });
 
 async function registrationAction(verify){
+  if(state.baseFundingPending || state.baseFunding){
+    reg('Status').textContent='正在检查 Base 授权，请完成复查后重新获取交易报价。';
+    return;
+  }
   if(registration.pending || registration.signing || registration.broadcast || connectionKey()!==connectionRevision.key) return;
   if(coolingDown()){reg('Status').textContent='Router 正在限流，请稍后重试。';return;}
   if(!verify) clearRegistration();

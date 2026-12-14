@@ -73,10 +73,22 @@ function tokenLayout(chainId,token,meta,codeHash){
 // Preflight needs only the two funding slots. The proxy pointer and its
 // implementation are proved separately by checkDirectTokenVersion at this root.
 export async function checkDirectFunding(tx,fields,meta,root,codeHashes,state,pinned,check){
-  const {from,to,chainId}=tx,{sellToken,buyToken}=fields;
+  const {chainId}=tx,{sellToken,buyToken}=fields;
   const sellHash=codeHashes.get(sellToken);
-  const {balanceSlot,allowanceSlot,version}=tokenLayout(chainId,sellToken,meta,sellHash);
+  const layout=tokenLayout(chainId,sellToken,meta,sellHash);
   tokenLayout(chainId,buyToken,meta,codeHashes.get(buyToken));
+  return proveFunding(tx,sellToken,sellHash,layout,root,state,pinned,check);
+}
+
+export function checkBaseTokenFunding(tx,sellToken,sellHash,root,state,pinned,check){
+  const version=checkTokenRuntime(tx.chainId,sellToken,sellHash);
+  verify(tx.chainId==='0x2105' && version && version.hash===sellHash);
+  const {balanceSlot,allowanceSlot}=version;
+  return proveFunding(tx,sellToken,sellHash,{balanceSlot,allowanceSlot,version},root,state,pinned,check);
+}
+
+async function proveFunding({from,to},sellToken,sellHash,layout,root,state,pinned,check){
+  const {balanceSlot,allowanceSlot,version}=layout;
   const balanceKey=mappingSlot(from,balanceSlot);
   const allowanceKey=mappingSlot(to,mappingSlot(from,allowanceSlot));
   const [payer,token]=await Promise.all([

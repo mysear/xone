@@ -5,6 +5,8 @@ use xone_execution_plan::{exact_out::build, Context};
 use xone_optimizer::exact_out::ExactOutAllocation;
 use xone_quote_api::Api;
 
+#[path = "mixed_pair_v3_exact_out/base_approval.rs"]
+mod base_approval;
 #[path = "mixed_pair_v3_exact_out/base_receipt.rs"]
 mod base_receipt;
 #[path = "mixed_pair_v3_exact_out/base_signed_vm.rs"]
@@ -1149,6 +1151,18 @@ async fn base_rpc_build(
     oracle: Option<std::sync::Arc<std::sync::Mutex<FeeOracle>>>,
     signer: Option<(&secp256k1::SecretKey, &Value)>,
 ) -> (Value, Option<Value>) {
+    base_rpc_observation(api, q, (runtime, None), build, simulate, oracle, signer).await
+}
+
+async fn base_rpc_observation(
+    api: &Api,
+    q: &Value,
+    (runtime, wallet): (&str, Option<&Value>),
+    build: &Value,
+    simulate: bool,
+    oracle: Option<std::sync::Arc<std::sync::Mutex<FeeOracle>>>,
+    signer: Option<(&secp256k1::SecretKey, &Value)>,
+) -> (Value, Option<Value>) {
     use axum::{routing::post, Json, Router};
     use std::sync::{
         atomic::{AtomicU8, Ordering},
@@ -1159,7 +1173,10 @@ async fn base_rpc_build(
     let mut checked = api.clone();
     let chain = &mut std::sync::Arc::make_mut(&mut checked.config).config.chains[0];
     chain.rpc_urls = vec![format!("http://{}", listener.local_addr().unwrap())];
-    let genesis = format!("0x{}", "ab".repeat(32));
+    let genesis = match wallet {
+        Some(w) => w["genesis"].as_str().unwrap().to_owned(),
+        None => format!("0x{}", "ab".repeat(32)),
+    };
     chain.genesis_hash = genesis.clone();
     let block = &q["snapshotRef"]["block"];
     let hash = block["hash"].clone();
@@ -1169,6 +1186,7 @@ async fn base_rpc_build(
         "transactions":[deposit["hash"]],
         "timestamp":format!("0x{:x}",block["timestamp_ms"].as_u64().unwrap()/1000),
         "stateRoot":format!("0x{}","cd".repeat(32)), "baseFeePerGas":"0x3", "gasLimit":"0x1c9c380"});
+    let header = wallet.map_or(header, |w| w["header"].clone());
     let runtime = runtime.to_owned();
     let caller = q["executionBinding"]["caller"].clone();
     let owner_word = format!("{:0>64}", &caller.as_str().unwrap()[2..]);
@@ -1183,7 +1201,12 @@ async fn base_rpc_build(
         .unwrap();
     assert!(spent <= required);
     let received: u128 = q["grossBuyAmount"].as_str().unwrap().parse().unwrap();
-    let allowance = if simulate || q["kind"] == "EXACT_OUT" {
+    let balance = wallet.map_or(required, |w| {
+        w["balance"].as_str().unwrap().parse().unwrap()
+    });
+    let allowance = if let Some(w) = wallet {
+        w["allowance"].as_str().unwrap().parse::<u128>().unwrap()
+    } else if simulate || q["kind"] == "EXACT_OUT" {
         required
     } else {
         0
@@ -1306,7 +1329,7 @@ async fn base_rpc_build(
                                 allowance
                             } else {
                                 assert_eq!(params[0]["data"], balance_call);
-                                required
+                                balance
                             };
                             json!(format!("0x{amount:064x}"))
                         }
@@ -1360,7 +1383,7 @@ async fn base_rpc_build(
     } else {
         assert_eq!(seen.load(Ordering::Relaxed), 0);
         assert!(result.get("baseSimulation").is_none());
-        if allowance == 0 {
+        if allowance == 0 && wallet.is_none() {
             let skipped =
                 base_post(&checked, q, json!({"checkBaseSimulation":true}), 200, None).await;
             assert_eq!(seen.load(Ordering::Relaxed), LATEST);
@@ -1382,7 +1405,7 @@ async fn base_rpc_build(
     assert_eq!(result["deploymentVerified"], true);
     assert_eq!(
         result["callerBalance"]["observedBalance"],
-        required.to_string()
+        balance.to_string()
     );
     assert_eq!(
         result["callerApproval"]["observedAllowance"],
