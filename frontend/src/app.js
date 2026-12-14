@@ -2299,35 +2299,41 @@ function settlementSummary(r,b,direct=false){
 function approvalReceiptText(r){
   const label={SUCCESS:'授权交易成功',REVERTED:'授权交易回滚',PENDING:'待打包',
     UNSEEN:'节点未观察到交易',REORGED:'原收录已失效'};
-  const lines=[r.status+' · '+label[r.status],r.chainKey+' · 授权交易哈希 '+r.transactionHash];
+  const lines=[r.status+' · '+label[r.status],r.chainKey+' · 原授权交易哈希 '+r.transactionHash];
   if(r.witness){
     lines.push('双节点复核一致 · 共同观测区块 '+r.headNumber+' · '+r.headHash);
-    if(r.checkpoint) lines.push('共同 finalized 高度 '+r.checkpoint.number+' · '+r.checkpoint.hash,
-      r.coverage==='COVERED'?'COVERED · 两个节点均已覆盖收录区块。':'NOT_COVERED · 尚未共同覆盖收录区块，请稍后重查。');
   }
   if(r.reorg) lines.push('原收录发生变化，可能出现重组。请重新核对。');
-  if(r.status==='SUCCESS'||r.status==='REVERTED'){
-    lines.push('收录区块 '+r.blockNumber+' · '+r.blockHash,
-      '执行费 '+r.executionFeeWei+' wei（Gas '+r.gasUsed+' × '+r.effectiveGasPrice+' wei）');
-    if(r.chainKey==='evm:8453'||r.chainKey==='evm:10')
-      lines.push('L1 数据费 '+r.l1FeeWei+' wei · 运营商费用 '+r.operatorFeeWei+' wei · 网络费合计 '+r.feeWei+' wei');
-    lines.push('收录块末额度 '+r.blockAllowance+(r.witness?' · 共同观测额度 ':' · 当前额度 ')+r.currentAllowance+'（卖币最小单位）');
-    if(!r.witness) lines.push('额度观测区块 '+r.headNumber+' · '+r.headHash);
-    if(r.allowanceChanged) lines.push('观测额度与本次授权目标不一致，请核对同块及后续操作。');
-    if(r.status==='REVERTED') lines.push('本次调用未设置额度，执行费仍会扣除。');
-  }else{
+  const mined=r.status==='SUCCESS'||r.status==='REVERTED';
+  if(!mined){
     if(r.pendingNonce!==undefined) lines.push('已核验待打包交易的签名 · nonce '+r.pendingNonce);
     if(r.accountNonce!==undefined){
       if(!r.witness) lines.push('观测区块 '+r.headNumber+' · '+r.headHash);
       lines.push('付款账户当前 nonce '+r.accountNonce);
       if(r.replacement){
         lines.push('已核验同一付款人的同 nonce 替换交易 '+r.replacement.transactionHash,
-          '替换交易收录区块 '+r.replacement.blockNumber+' · '+r.replacement.blockHash,
-          '替换交易的用途和授权结果需另行核对。');
+          '替换交易收录区块 '+r.replacement.blockNumber+' · '+r.replacement.blockHash);
+        if(r.replacementMatches===false) lines.push('替换交易与文件中的授权调用不同，需另行核对其用途。');
       }else if(r.nonceConsumed) lines.push('原 nonce 已消耗，本次回查未能确认替换交易。');
       else lines.push('观测区块中原 nonce 尚未消耗。');
     }
-    lines.push('尚无法确认授权结果，请稍后重查，勿重复提交。');
+    if(!r.replacementReceipt) lines.push('尚无法确认授权结果，请稍后重查，勿重复提交。');
+  }
+  const receipt=mined?r:r.replacementReceipt;
+  if(receipt){
+    if(mined) lines.push('收录区块 '+receipt.blockNumber+' · '+receipt.blockHash);
+    else lines.push('原交易仍未见，以下结果仅对应与文件授权调用相同的替换交易。勿重复提交。',
+      '替换交易 '+receipt.status+' · '+label[receipt.status]);
+    const target=mined?'收录区块':'替换交易收录区块';
+    if(r.checkpoint) lines.push('共同 finalized 高度 '+r.checkpoint.number+' · '+r.checkpoint.hash,
+      r.coverage==='COVERED'?'COVERED · 两个节点均已覆盖'+target+'。':'NOT_COVERED · 尚未共同覆盖'+target+'，请稍后重查。');
+    lines.push('执行费 '+receipt.executionFeeWei+' wei（Gas '+receipt.gasUsed+' × '+receipt.effectiveGasPrice+' wei）');
+    if(r.chainKey==='evm:8453'||r.chainKey==='evm:10')
+      lines.push('L1 数据费 '+receipt.l1FeeWei+' wei · 运营商费用 '+receipt.operatorFeeWei+' wei · 网络费合计 '+receipt.feeWei+' wei');
+    lines.push('收录块末额度 '+receipt.blockAllowance+(r.witness?' · 共同观测额度 ':' · 当前额度 ')+receipt.currentAllowance+'（卖币最小单位）');
+    if(!r.witness) lines.push('额度观测区块 '+receipt.headNumber+' · '+receipt.headHash);
+    if(receipt.allowanceChanged) lines.push('观测额度与本次授权目标不一致，请核对同块及后续操作。');
+    if(receipt.status==='REVERTED') lines.push('本次调用未设置额度，执行费仍会扣除。');
   }
   lines.push((r.witness?'双节点一致不能证明独立故障域或主网最终性。':'单节点结果不能证明最终性。')+
     '继续授权或兑换前请重新取价并复查实际额度。');
@@ -2369,7 +2375,7 @@ function bindApprovalReceipt(){
       finalized.checked=false;
     }
     consentText.textContent=dual.checked
-      ?'我已核对文件条款和第二节点地址，同意向两个节点发送交易哈希、相关地址、额度和账户 nonce 查询，并按需回查区块。仅只读核账，不连接账户、不签名、不广播。'
+      ?'我已核对文件条款和第二节点地址，同意向两个节点查询原交易和替换交易、相关地址、额度和账户 nonce，并按需回查区块。仅只读核账，不连接账户、不签名、不广播。'
       :singleText;
     reset();
   }

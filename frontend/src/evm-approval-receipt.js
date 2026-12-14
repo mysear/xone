@@ -174,35 +174,51 @@ async function inspectDropped(provider,pkg,result,pair,check){
   const height=BigInt(head.number),nonce=await nonceAt(head);
   Object.assign(result,{headNumber:String(height),headHash:head.hash,
     accountNonce:String(nonce),nonceConsumed:nonce>expected});
-  let child=head,count=nonce;
+  let child=head,count=nonce,matched;
   for(let n=height;count>expected && n>floor && height-n<16n;n--){
     const parent=await canonical(provider,n-1n);
     verify(child.parentHash===parent.hash && rpcInteger(child.timestamp)>=rpcInteger(parent.timestamp));
     const before=await nonceAt(parent);
     verify(before<=count);
     if(before<=expected){
-      const {findReplacement}=await import('./direct-v2-replacement.js');
-      const other=await findReplacement(provider,child,
+      const {findReplacementCall}=await import('./direct-v2-replacement.js');
+      const other=await findReplacementCall(provider,child,
         {chainId,from:owner,nonce:'0x'+expected.toString(16)},result.transactionHash,check);
-      if(other)result.replacement=other;
+      if(!other)break;
+      result.replacement=other.reference;
+      const {to,value,data}=pkg.transaction;
+      result.replacementMatches=other.to===to && other.value===value && other.input===data;
+      if(result.replacementMatches){
+        // Use the ordinary mined-approval verifier at the same observation
+        // height. No pending history is passed, so a missing receipt cannot
+        // start another replacement search or be mistaken for success.
+        matched=await inspect(provider,pkg,other.reference.transactionHash,{},
+          pair??{common:head,observe:pinHeader},check);
+        verify(matched.mined && matched.result.blockHash===other.reference.blockHash &&
+          matched.result.blockNumber===other.reference.blockNumber);
+        result.replacementReceipt=matched.result;
+      }
       break;
     }
     child=parent;
     count=before;
   }
-  return async()=>{
+  async function recheck(){
+    if(matched)await matched.recheck();
     const latest=await read('latest'),end=BigInt(latest.number);
     verify(end>=height && end-height<=16n);
     if(end>height){
       verify(await checkDirectAncestry(chainId,provider,head,end,canonical,check)===latest.hash);
       verify(await nonceAt(latest)===nonce);
+      if(matched)verify(await allowance(provider,pkg,latest,check)===matched.result.currentAllowance);
     }
     for(const block of new Set([child,head])){
       const again=await read(block.number);
       verify(sameExecutionHeader(block,again) && same(block.transactions,again.transactions));
     }
     await anchor();
-  };
+  }
+  return {matched,recheck};
 }
 
 async function inspect(provider,pkg,transactionHash,{previous,pending},pair,check){
@@ -228,14 +244,14 @@ async function inspect(provider,pkg,transactionHash,{previous,pending},pair,chec
     }else verify(r===null);
   }
   const result={transactionHash,chainKey,reorg};
-  let mined=null,recheckDropped;
+  let mined=null,dropped;
   if(r===null){
     verify(tx===null || (tx.blockHash===null && tx.blockNumber===null && tx.transactionIndex===null));
     result.status=reorg?'REORGED':tx===null?'UNSEEN':'PENDING';
     if(!previous && tx!==null) result.pendingNonce=String(rpcInteger(tx.nonce));
     if(pending!==undefined && tx===null){
       result.pendingNonce=pending;
-      recheckDropped=await inspectDropped(provider,pkg,result,pair,check);
+      dropped=await inspectDropped(provider,pkg,result,pair,check);
     }
   }else{
     verify(tx && r.transactionHash===transactionHash && r.contractAddress===null &&
@@ -289,7 +305,7 @@ async function inspect(provider,pkg,transactionHash,{previous,pending},pair,chec
   }
   async function recheck(){
     check();
-    if(recheckDropped)await recheckDropped();
+    if(dropped)await dropped.recheck();
     const [lastTx,lastReceipt]=await read();
     verify(same(tx,lastTx) && same(r,lastReceipt));
     if(prior){
@@ -299,7 +315,8 @@ async function inspect(provider,pkg,transactionHash,{previous,pending},pair,chec
     }
     await network();
   }
-  if(pair)return {result,mined,recheck,seen:tx!==null,prior:prior?.transactions,receipt:receiptIdentity(r,directReceiptFields)};
+  if(pair)return {result,mined:dropped?.matched?.mined??mined,recheck,seen:tx!==null,prior:prior?.transactions,
+    receipt:dropped?.matched?.receipt??receiptIdentity(r,directReceiptFields)};
   await recheck();
   return result;
 }
@@ -388,7 +405,7 @@ async function inspectPair(providers,pkg,hash,history,finalized,check){
     await walk(p,common,latest,16n);
     if(mined){
       // A newer head may already have consumed the shared allowance.
-      if(end>low)verify(await allowance(p,pkg,latest,check)===result.currentAllowance);
+      if(end>low)verify(await allowance(p,pkg,latest,check)===(result.replacementReceipt??result).currentAllowance);
       await canonical(p,inclusion);
     }
     await canonical(p,low);

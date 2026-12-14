@@ -9,7 +9,7 @@ function verify(ok){
 // The caller has proved that the EOA nonce crossed the expected value in
 // this block. A crossing alone is not evidence of a signed replacement:
 // e.g. EIP-7702 can also advance an authority's nonce.
-export async function findReplacement(provider,header,{chainId,from,nonce},hash,check){
+export async function findReplacementCall(provider,header,{chainId,from,nonce},hash,check){
   const block=structuredClone(header);
   check();
   verify(block.transactions.length>0 && block.transactions.length<=4096 && !block.transactions.includes(hash));
@@ -39,5 +39,11 @@ export async function findReplacement(provider,header,{chainId,from,nonce},hash,
   const parity=legacy?((BigInt(tx.v)-27n)&1n):BigInt(tx.yParity??tx.v);
   verify(tx.hash!==hash && (!legacy || tx.yParity==null || tx.yParity==='0x'+parity.toString(16)));
   verifyEvmSigner(encodeBlockTransaction(chainId,tx,true),from,parity,BigInt(tx.r),BigInt(tx.s));
-  return {transactionHash:tx.hash,blockNumber:String(BigInt(block.number)),blockHash:block.hash};
+  return {reference:{transactionHash:tx.hash,blockNumber:String(BigInt(block.number)),blockHash:block.hash},
+    to:tx.to,value:tx.value,input:tx.input};
+}
+
+export async function findReplacement(provider,header,payer,hash,check){
+  const match=await findReplacementCall(provider,header,payer,hash,check);
+  return match?.reference??null;
 }

@@ -175,6 +175,7 @@ try{
     node.mode=peer.mode='absent';
     const replaced=await query('同 nonce 替换交易');
     assert(replaced.includes('UNSEEN') && replaced.includes(other) && replaced.includes(node.block.hash));
+    assert(replaced.includes('授权调用不同') && !replaced.includes('收录块末额度'));
     assert(!replaced.includes('授权交易成功') && replaced.includes('勿重复提交'));
     assert.equal(replaced.includes('双节点复核一致'),dual);
     assert(node.reads.includes('eth_getProof'));
@@ -190,6 +191,42 @@ try{
     await field('Hash').fill(node.hash);
     node.mode=peer.mode='absent';
     assert(!(await query('UNSEEN')).includes(other));
+    assert.deepEqual([...node.unexpected,...peer.unexpected,...unexpected],[]);
+    await field('Clear').click();
+  }
+  // A fee change preserves the call. Only the replacement has a receipt.
+  for(const [fault,dual] of [['speedup',false],['speedupRevert',false],['speedupChanged',true]]){
+    node=ledger(ethereum,fault);
+    peer=ledger(ethereum,fault);
+    await upload(ethereum);
+    await field('Terms').filter({hasText:ethereum.chainKey}).waitFor();
+    await field('Hash').fill(node.hash);
+    if(dual){
+      await field('WitnessEnabled').check();
+      await url.fill(endpoint);
+      await field('Finalized').check();
+      peer.finalized=peer.sibling;
+    }
+    assert((await field('ConsentText').textContent()).includes('替换交易'));
+    await query('PENDING');
+    node.mode=peer.mode='absent';
+    const reverted=fault==='speedupRevert';
+    const text=await query(reverted?'替换交易 REVERTED':'替换交易 SUCCESS');
+    assert(text.startsWith('UNSEEN') && text.includes('原授权交易哈希 '+node.hash));
+    assert(text.includes('同 nonce 替换交易 '+node.tx.hash) && text.includes('原交易仍未见'));
+    assert.equal(await field('Hash').inputValue(),node.hash);
+    assert(text.includes('执行费 '+String(BigInt(node.row.gasUsed)*BigInt(node.row.effectiveGasPrice))+' wei'));
+    assert(text.includes('收录块末额度 '+(reverted?ethereum.observedAllowance:ethereum.amount)));
+    if(reverted)assert(text.includes('本次调用未设置额度') && !text.includes('SUCCESS'));
+    if(dual){
+      assert(text.includes('共同观测额度 17') && text.includes('观测额度与本次授权目标不一致'));
+      assert(text.includes('NOT_COVERED · 尚未共同覆盖替换交易收录区块'));
+      peer.finalized=peer.block;
+      assert((await query('COVERED · 两个节点均已覆盖替换交易收录区块')).includes(peer.block.hash));
+      peer.forkHead();
+      const failed=await query('核账未通过');
+      assert(!failed.includes('SUCCESS') && !failed.includes('共同观测额度'));
+    }else assert(!text.includes('finalized') && !peer.reads.length);
     assert.deepEqual([...node.unexpected,...peer.unexpected,...unexpected],[]);
     await field('Clear').click();
   }

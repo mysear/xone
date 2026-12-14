@@ -92,15 +92,16 @@ function seal(chain,b,txs,rows){
 export function ledger(pkg=approval(),fault=''){
   const {token,spender,amount,transaction:{chainId,data}}=pkg;
   assert.equal(pkg.owner,owner);
-  const replaced=['replacement','forgedReplacement'].includes(fault);
+  const speedup=['speedup','speedupRevert','speedupChanged','speedupBadEvent'].includes(fault);
+  const replaced=speedup || ['replacement','forgedReplacement'].includes(fault);
   const tracking=replaced || fault==='unspent';
   const key=fault==='signer'||fault==='forgedReplacement'?new u.SigningKey(u.id('other local fixture')):signer;
   const type=fault==='legacy'||fault==='unprotected'?0:fault==='type1'?1:2;
   const network=Number(chainId);
   const accessList=type===1?[{address:token,storageKeys:[word(12)]}]:[];
   const body={type,chainId:fault==='unprotected'?0:network,nonce:3,
-    ...(type===2?{maxPriorityFeePerGas:2,maxFeePerGas:9}:{gasPrice:5}),
-    gasLimit:80000,to:token,value:0,data:fault==='input'||replaced?abi.encodeFunctionData('approve',[spender,12]):data,
+    ...(type===2?{maxPriorityFeePerGas:speedup?3:2,maxFeePerGas:speedup?12:9}:{gasPrice:5}),
+    gasLimit:80000,to:token,value:0,data:fault==='input'||(replaced&&!speedup)?abi.encodeFunctionData('approve',[spender,12]):data,
     ...(type!==0?{accessList}:{})};
   const signature=key.signDigest(u.keccak256(u.serializeTransaction(body)));
   const wire=u.serializeTransaction(body,signature),hash=u.keccak256(wire);
@@ -117,29 +118,31 @@ export function ledger(pkg=approval(),fault=''){
   const shared={from:owner,to:token,type:quantity(type),transactionIndex:op?'0x1':'0x0',blockNumber:quantity(height)};
   const v=type!==0?signature.recoveryParam:u.parseTransaction(wire).v;
   const tx={...shared,hash,chainId:quantity(body.chainId),input:body.data,nonce:'0x3',gas:quantity(body.gasLimit),value:'0x0',
-    ...(type!==0?{accessList}:{}),...(type===2?{maxPriorityFeePerGas:'0x2',maxFeePerGas:'0x9'}:{}),
-    gasPrice:'0x5',r:signature.r,s:signature.s,v:quantity(v)};
+    ...(type!==0?{accessList}:{}),...(type===2?{maxPriorityFeePerGas:quantity(body.maxPriorityFeePerGas),
+      maxFeePerGas:quantity(body.maxFeePerGas)}:{}),
+    gasPrice:speedup?'0x6':'0x5',r:signature.r,s:signature.s,v:quantity(v)};
   // The original pending wire and the same-nonce transaction in the block
   // are independently signed. No transaction fields come from a claimed nonce.
   let pending=tx;
   if(replaced){
-    const original={...body,data};
+    const original={...body,data,maxPriorityFeePerGas:2,maxFeePerGas:9};
     const sig=signer.signDigest(u.keccak256(u.serializeTransaction(original)));
-    pending={...tx,input:data,r:sig.r,s:sig.s,v:quantity(sig.recoveryParam),
+    pending={...tx,input:data,maxPriorityFeePerGas:'0x2',maxFeePerGas:'0x9',gasPrice:'0x5',
+      r:sig.r,s:sig.s,v:quantity(sig.recoveryParam),
       hash:u.keccak256(u.serializeTransaction(original,sig))};
     assert.notEqual(pending.hash,hash);
   }
-  const granted=replaced?12:amount;
+  const granted=replaced&&!speedup?12:amount;
   const event=abi.encodeEventLog(abi.getEvent('Approval'),[owner,fault==='spender'?token:spender,
-    fault==='amount'?100:granted]);
-  const reverted=fault==='revert';
+    fault==='amount'||fault==='speedupBadEvent'?100:granted]);
+  const reverted=fault==='revert'||fault==='speedupRevert';
   const value=reverted?pkg.observedAllowance:granted;
   const mined=allowanceState(pkg,value,height);
-  const latest=allowanceState(pkg,fault==='changed'?17:value,height+1n);
+  const latest=allowanceState(pkg,fault==='changed'||fault==='speedupChanged'?17:value,height+1n);
   const log={...event,address:token,logIndex:'0x0',removed:false,transactionHash:hash,
     transactionIndex:shared.transactionIndex,blockNumber:shared.blockNumber};
   const row={...shared,transactionHash:hash,status:reverted?'0x0':'0x1',gasUsed:quantity(46000),
-    cumulativeGasUsed:quantity(46000),contractAddress:null,effectiveGasPrice:fault==='fee'?'0x6':'0x5',
+    cumulativeGasUsed:quantity(46000),contractAddress:null,effectiveGasPrice:fault==='fee'?'0x6':tx.gasPrice,
     logs:reverted||fault==='missing'?[]:[log]};
   const block={number:shared.blockNumber,parentHash:moved?sibling.hash:pkg.blockHash,timestamp:quantity(time+Number(moved)),
     baseFeePerGas:'0x3',gasLimit:quantity(30000000),gasUsed:row.gasUsed,stateRoot:mined.stateRoot,transactions:[hash]};
@@ -164,6 +167,10 @@ export function ledger(pkg=approval(),fault=''){
     const [arg,option]=params;
     if(method==='eth_chainId')return chainId;
     if(method==='eth_getTransactionByHash'||method==='eth_getTransactionReceipt'){
+      if(speedup && arg===hash){
+        assert.equal(state.mode,'absent');
+        return method==='eth_getTransactionReceipt'?row:tx;
+      }
       assert.equal(arg,pending.hash);
       if(state.mode==='absent')return null;
       if(method==='eth_getTransactionReceipt')return state.mode==='pending'?null:row;

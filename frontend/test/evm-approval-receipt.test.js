@@ -45,10 +45,97 @@ test('a dropped approval needs a verified pending nonce and a proved same-signer
       assert.equal(result.accountNonce,'4');
       assert.equal(result.nonceConsumed,true);
       assert.deepEqual(result.replacement,expected);
+      assert.equal(result.replacementMatches,false);
+      assert.equal(result.replacementReceipt,undefined);
       assert.equal(result.currentAllowance,undefined);
     }
     assert.equal(dual.coverage,null);
     assert.equal(dual.checkpoint,null);
+  }
+});
+
+test('a repriced approval binds the replacement receipt, fees and allowance to its own hash',{skip:!file},async()=>{
+  const {approval,ledger}=await import('./evm-approval-receipt-fixture.mjs');
+  for(const network of [1,56,31337,8453,10]){
+    const pkg=approval(network),a=ledger(pkg,'speedup'),b=ledger(pkg,'speedup');
+    const pending=await witness(a,b,pkg);
+    assert.equal(pending.transactionHash,ledger(pkg).hash);
+    assert.notEqual(a.tx.hash,pending.transactionHash);
+    assert.equal(a.tx.input,pkg.transaction.data);
+    a.mode=b.mode='absent';
+    const single=await review(a,pkg,pending);
+    const direct=await reviewApprovalReceipt(a,pkg,a.tx.hash,()=>true);
+    const dual=await witness(a,b,pkg,single);
+    for(const result of [single,dual]){
+      assert.equal(result.status,'UNSEEN');
+      assert.equal(result.transactionHash,pending.transactionHash);
+      assert.equal(result.currentAllowance,undefined);
+      assert.equal(result.replacementMatches,true);
+      assert.equal(result.replacement.transactionHash,a.tx.hash);
+      assert.deepEqual(result.replacementReceipt,direct);
+    }
+    assert.equal(direct.status,'SUCCESS');
+    assert.equal(direct.transactionHash,a.tx.hash);
+    assert.equal(direct.blockHash,a.block.hash);
+    assert.equal(direct.executionFeeWei,'276000');
+    assert.equal(direct.feeWei,String(276000n+BigInt(a.row.l1Fee??0)+BigInt(a.row.operatorFee??0)));
+    assert.equal(direct.blockAllowance,pkg.amount);
+    assert.equal(direct.currentAllowance,pkg.amount);
+    assert.equal(dual.coverage,'COVERED');
+    assert.equal(dual.checkpoint.hash,a.block.hash);
+  }
+});
+
+test('a repriced approval can revert or have its allowance changed after inclusion',{skip:!file},async()=>{
+  const {approval,ledger}=await import('./evm-approval-receipt-fixture.mjs');
+  for(const fault of ['speedupRevert','speedupChanged']){
+    const pkg=approval(1),a=ledger(pkg,fault),b=ledger(pkg,fault);
+    const pending=await review(a,pkg);
+    a.mode=b.mode='absent';
+    b.finalized=b.sibling;
+    const single=await review(a,pkg,pending);
+    const dual=await witness(a,b,pkg,pending);
+    assert.equal(dual.coverage,'NOT_COVERED');
+    assert.equal(dual.checkpoint.hash,b.sibling.hash);
+    const r=dual.replacementReceipt,reverted=fault==='speedupRevert';
+    assert.deepEqual(r,single.replacementReceipt);
+    assert.equal(r.status,reverted?'REVERTED':'SUCCESS');
+    assert.equal(r.feeWei,'276000');
+    assert.equal(r.blockAllowance,reverted?pkg.observedAllowance:pkg.amount);
+    assert.equal(r.currentAllowance,reverted?pkg.observedAllowance:'17');
+    assert.equal(r.allowanceChanged,true);
+  }
+});
+
+test('replacement approval fails on inconsistent receipt, event, allowance proof or peer',{skip:!file},async()=>{
+  const {approval,ledger}=await import('./evm-approval-receipt-fixture.mjs');
+  const pkg=approval(1),a=ledger(pkg,'speedup'),b=ledger(pkg,'speedupRevert');
+  const pending=await witness(a,b,pkg);
+  a.mode=b.mode='absent';
+  await assert.rejects(witness(a,b,pkg,pending));
+  const mismatch=ledger(pkg,'speedupBadEvent');
+  mismatch.mode='absent';
+  await assert.rejects(review(mismatch,pkg,pending));
+  for(const fault of ['missing','drift','proof']){
+    const node=ledger(pkg,'speedup'),read=node.request;
+    node.mode='absent';
+    let tampered=false,reads=0;
+    node.request=async req=>{
+      const value=await read(req);
+      if(fault==='proof' && req.method==='eth_getProof' && req.params[0]===pkg.token &&
+          req.params[1].length && req.params[2].blockHash===node.head.hash){
+        tampered=true;
+        value.storageProof[0].value='0x0';
+      }
+      if(req.method==='eth_getTransactionReceipt' && req.params[0]===node.tx.hash &&
+          (fault==='missing'||fault==='drift' && ++reads===2)){
+        tampered=true;
+        return null;
+      }
+      return value;
+    };
+    await assert.rejects(review(node,pkg,pending));
+    assert(tampered,fault);
   }
 });
 
