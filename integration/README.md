@@ -480,6 +480,7 @@ node integration/tools/acceptance/op_v3.cjs "$out/forks" \
 先完成上面的 Base 与 OP 回放，保留同一个 `out` 目录。以下命令在仓库根目录运行。每次复验使用新的输出目录。
 
 ```sh
+export XONE_V3_APPROVAL_FIXTURES="$out/v3-approval"
 node integration/tools/acceptance/portable_v3.cjs "$out/portable" \
   "$CARGO_TARGET_DIR/debug/examples/arbitrum_v3_harness" &&
 python3.11 -B integration/tools/acceptance/v3_execution_handoff.py \
@@ -489,6 +490,18 @@ XONE_V3_HANDOFF_DIRS="$out/portable:$out/source:$out/replay" \
 ```
 
 Ethereum、Polygon、Avalanche 和 Arbitrum 的标准 V3 路径使用本地 Ganache 账本。Base 和 OP 核签后执行历史模拟，回执由受控节点提供。每条链检查两个兑换方向和 ExactIn、ExactOut，合计 24 格。Base 和 OP 在同一格内分别跑传统交易与 EIP-1559，合计 32 个样本。各笔在本次生成的报价与签名之间核对计划和收付。测试钱包、代币及合约均来自隔离环境，未沿用第二阶段固定主网报价的交易身份，也不提供公链交易或独立故障域证明。
+
+#### Ethereum 从零授权到兑换结算
+
+上面的回放还会创建一套初始授权为零的隔离账本。每种方向和金额模式都从同一个初始快照开始。先检查未获授权时兑换模拟失败，再在本地执行报价阶段准备的授权调用。授权收录后重新读取账户、池状态和区块头，启动新的本地 Router 实例取价。签名核验和兑换均使用新的交易模板，最后分别核对授权与兑换的回执、费用和剩余额度。
+
+在同一终端中运行以下检查，保留授权前后的 `bundle.json` 文件。四组授权与兑换结果独立于六链的 32 个样本。离线检查核对摘要与采集的账户状态。签名交易原文不写入摘要，交易哈希、回执和兑换后的余额由回放程序在运行时核验。两端核账读取同一隔离账本，无法证明公网最终性或独立故障域。
+
+```sh
+export XONE_V3_APPROVAL_GRANTS="$XONE_V3_APPROVAL_FIXTURES/no-allowance/grants.json"
+python3.11 -B integration/tools/acceptance/v3_approval_handoff.py "$XONE_V3_APPROVAL_GRANTS" &&
+python3.11 -B integration/tools/acceptance/tests/test_v3_approval_handoff.py
+```
 
 ### Avalanche LFJ 与 Uniswap V3 两跳执行回放
 

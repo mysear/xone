@@ -18,11 +18,12 @@ const save=(dir,name,value)=>fs.writeFileSync(path.join(dir,name),JSON.stringify
 const coinbase='0x000000000000000000000000000000000000beef';
 const quantity=n=>BigInt(n).toString();
 
-async function prepare(dir,g,id,fork,initialApproval){
+async function prepare(dir,g,id,fork,initialApproval,previous){
   const provider=new ethers.providers.Web3Provider(g);
   const captured={};
-  const setup=await bank(provider,{checkBuild:true,split:false,beneficiary:coinbase,initialApproval,
-    write:(key,value)=>{captured[key]=value;}});
+  const write=(key,value)=>{captured[key]=value;};
+  const setup=previous?await previous.recapture(write):
+    await bank(provider,{checkBuild:true,split:false,beneficiary:coinbase,initialApproval,write});
   const bundle=captured['bundle.json'],pools=captured['pools.json'];
   const {fixture,transaction_context:ctx}=bundle;
   const {state_anchor:h,execution_environment:e}=fixture;
@@ -71,17 +72,33 @@ async function prepare(dir,g,id,fork,initialApproval){
 async function run(dir,binary,id,fork,initialApproval=true){
   fs.mkdirSync(dir);
   const {parseQuoteResponse,v3BuildMatches}=await import('../../../frontend/src/model.js');
-  const {checkPortableV3Wallet}=await import('../../../frontend/test/portable-v3-wallet.mjs');
+  const {checkPortableV3Wallet,checkUnapprovedV3Quote,mineV3Grant,settleGrantedV3}=
+    await import('../../../frontend/test/portable-v3-wallet.mjs');
   const g=ganache.provider({chain:{chainId:id,hardfork:'shanghai'},
     miner:{coinbase,blockGasLimit:30000000,timestampIncrement:0},
     wallet:{deterministic:true},logging:{quiet:true}});
   const rpc=(method,...params)=>g.request({method,params});
   const rows=[];
-  let child;
-  try{
-    const {setup,pool,env}=await prepare(dir,g,id,fork,initialApproval);
-    const {from:caller,recipient,tokens}=setup;
-    child=spawn(binary,[dir,'3000'],{stdio:'inherit'});
+  async function receiptGas(hash,blockHash,feeWei){
+    const receipt=await rpc('eth_getTransactionReceipt',hash);
+    assert.equal(receipt.status,'0x1');
+    assert.equal(receipt.blockHash,blockHash);
+    const gasUsed=quantity(receipt.gasUsed),effectiveGasPrice=quantity(receipt.effectiveGasPrice);
+    assert.equal(String(BigInt(gasUsed)*BigInt(effectiveGasPrice)),feeWei);
+    return {gasUsed,effectiveGasPrice};
+  }
+  const workers=new Set();
+  async function stop(child){
+    if(child.pid && child.exitCode===null && child.signalCode===null){
+      const exited=once(child,'exit');
+      child.kill();
+      await exited;
+    }
+    workers.delete(child);
+  }
+  async function openApi(dir,pool){
+    const child=spawn(binary,[dir,'3000'],{stdio:'inherit'});
+    workers.add(child);
     await once(child,'spawn');
     const ready=path.join(dir,'ready.json');
     for(let n=0;!fs.existsSync(ready);n++){
@@ -104,33 +121,75 @@ async function run(dir,binary,id,fork,initialApproval=true){
     const chain=(await http('/v1/quote-options')).chains.find(c=>c.chainKey===pool.chain_key);
     assert(chain?.ready);
     save(dir,'chain.json',chain);
+    return {chain,http,simulator,child};
+  }
+  try{
+    const initial=await prepare(dir,g,id,fork,initialApproval);
+    const {setup,pool}=initial;
+    const {from:caller,recipient,tokens}=setup;
+    const original=await openApi(dir,pool);
     for(const reverse of [false,true])for(const mode of ['EXACT_IN','EXACT_OUT']){
       const snapshot=await rpc('evm_snapshot');
       const [sell,buy]=reverse?[tokens[1],tokens[0]]:tokens;
       const sellToken=sell.address.toLowerCase(),buyToken=buy.address.toLowerCase();
       const request={chainKey:pool.chain_key,mode,caller,recipient,sellToken,buyToken,verification:'FAST',slippageBps:50,
         ...(mode==='EXACT_OUT'?{buyAmount:'1000000',maxSellAmount:'1100000'}:{sellAmount:'1000000'})};
-      const quote=await http('/v1/quotes',request);
+      let {chain,http,simulator}=original;
+      let {env}=initial;
+      let quote=await http('/v1/quotes',request);
       assert.deepEqual(quote.executionBinding.touchedPoolIds,[pool.pool_id]);
-      const endpoint='/v1/quotes/'+quote.quoteId+'/build';
+      const endpoint=()=>'/v1/quotes/'+quote.quoteId+'/build';
+      let evidence,grantedApi;
       if(!initialApproval){
         // Fresh deployment, not an allowance override on a simulated swap.
         // Only try building after the independent quote review has succeeded.
-        const {checkUnapprovedV3Quote}=await import('../../../frontend/test/portable-v3-wallet.mjs');
         const spender=setup.router.address.toLowerCase();
         assert((await sell.allowance(caller,spender)).isZero());
         const approval=await checkUnapprovedV3Quote({g,quote,chain,spender});
-        const failed=await http(endpoint,{checkV3LocalSimulation:true},422);
+        const failed=await http(endpoint(),{checkV3LocalSimulation:true},422);
         assert.equal(failed.error,'SIMULATION_FAILED');
         assert(!failed.transaction && !failed.buildHash);
         assert((await sell.allowance(caller,spender)).isZero());
-        rows.push({mode,sellToken,buyToken,approval,buildError:failed.error});
-        assert(await rpc('evm_revert',snapshot));
-        continue;
+        const block=quote.snapshotRef.block;
+        const anchor={quoteId:quote.quoteId,blockHash:block.hash,blockNumber:String(block.number_or_slot)};
+        const grant=await mineV3Grant({g,approval});
+        assert.equal(BigInt(grant.blockNumber),BigInt(anchor.blockNumber)+1n);
+        const {parentHash}=await rpc('eth_getBlockByHash',grant.blockHash,false);
+        assert.equal(parentHash,anchor.blockHash);
+        assert.equal((await sell.allowance(caller,spender)).toString(),approval.amount);
+        evidence={mode,sellToken,buyToken,approval,buildError:failed.error,anchor,
+          grant:{...grant,parentHash,...await receiptGas(grant.hash,grant.blockHash,grant.feeWei),status:'SUCCESS'},
+          publicTransactionsSubmitted:false};
+
+        // The first worker only knows the unapproved snapshot. Capture the
+        // new nonce, token storage and gas schedule from this same ledger.
+        const nextDir=path.join(dir,mode+'-'+sellToken);
+        fs.mkdirSync(nextDir);
+        const fresh=await prepare(nextDir,g,id,fork,false,setup);
+        assert.equal(fresh.pool.pool_id,pool.pool_id);
+        env=fresh.env;
+        grantedApi=await openApi(nextDir,fresh.pool);
+        ({chain,http,simulator}=grantedApi);
+        const next=await http('/v1/quotes',request);
+        assert.notEqual(next.quoteId,quote.quoteId);
+        assert.equal(next.snapshotRef.block.hash,grant.blockHash);
+        assert.equal(String(next.snapshotRef.block.number_or_slot),grant.blockNumber);
+        assert.deepEqual(next.executionBinding.touchedPoolIds,[pool.pool_id]);
+        for(const key of ['caller','recipient','sellToken','buyToken'])
+          assert.equal(next.executionBinding[key],request[key]);
+        for(const key of ['kind','consumedIn','grossBuyAmount','maxSellAmount','minBuyAmount'])
+          assert.equal(next[key],quote[key]);
+        quote=next;
       }
-      const build=await http(endpoint,{checkV3LocalSimulation:true});
+      const build=await http(endpoint(),{checkV3LocalSimulation:true});
       assert.equal(build.simulatorVersion,simulator);
       assert(await v3BuildMatches(build,quote,caller,chain));
+      if(evidence){
+        assert.equal(BigInt(build.transactionContext.nonce),BigInt(evidence.grant.nonce)+1n);
+        assert.equal(build.transaction.to,evidence.approval.spender);
+        assert.equal(build.approvalForMaximumInput.requiredInput,evidence.approval.amount);
+        assert.equal(build.approvalForMaximumInput.observedAllowance,evidence.approval.amount);
+      }
       const {buildHash,bindingHash}=build;
       const balances=async()=>Promise.all([sell.balanceOf(caller),buy.balanceOf(recipient),
         sell.allowance(caller,build.transaction.to),rpc('eth_getBalance',caller,'latest')])
@@ -141,7 +200,7 @@ async function run(dir,binary,id,fork,initialApproval=true){
         const digest=keccak256(signedTransaction);
         if(!verified){
           transactionHash=digest;
-          verified=await http(endpoint,{checkV3LocalSimulation:true,
+          verified=await http(endpoint(),{checkV3LocalSimulation:true,
             checkV3Signed:{buildHash,transactionHash,signedTransaction}});
           assert.deepEqual(verified,{quoteId:quote.quoteId,buildHash,transactionHash,caller,
             signatureVerified:true,submitted:false,ready:false,productionReady:false});
@@ -169,9 +228,10 @@ async function run(dir,binary,id,fork,initialApproval=true){
           before:before.map(String),after:after.map(String)});
         return transactionHash;
       }
-      const {success,reverted}=await checkPortableV3Wallet({g,build,quote,chain,mine});
-      assert.equal(branches.length,2);
-      for(const result of [success,reverted]){
+      const input={g,build,quote,chain,mine};
+      const {success,reverted}=evidence?{success:await settleGrantedV3(input)}:await checkPortableV3Wallet(input);
+      assert.equal(branches.length,evidence?1:2);
+      for(const result of evidence?[success]:[success,reverted]){
         const branch=branches.find(b=>b.failed===(result===reverted));
         assert.equal(result.hash,transactionHash);
         if(id===1){
@@ -190,22 +250,33 @@ async function run(dir,binary,id,fork,initialApproval=true){
         assert.equal(result.feeWei,branch.feeWei);
       }
       assert.equal(success.status,'SUCCESS');
-      assert.equal(reverted.status,'REVERTED');
       assert.equal(success.spent,quote.consumedIn);
       assert.equal(success.received,quote.grossBuyAmount);
       assert.equal(BigInt(success.unusedInput),BigInt(build.approvalForMaximumInput.requiredInput)-BigInt(success.spent));
-      rows.push({chain:pool.chain_key,mode,sellToken,buyToken,quoteId:quote.quoteId,planHash:quote.planHash,
-        bindingHash,buildHash,transactionHash,paid:success.spent,received:success.received,
-        feeWei:success.feeWei,unusedInput:success.unusedInput,request,quote,build,verified,success,reverted,branches});
+      if(evidence){
+        const {hash,blockHash,feeWei,status,spent,received,unusedInput,allowanceAfter}=success;
+        const block=await rpc('eth_getBlockByHash',blockHash,false);
+        assert.equal(block.parentHash,evidence.grant.blockHash);
+        assert.equal(BigInt(block.number),BigInt(evidence.grant.blockNumber)+1n);
+        assert.equal(allowanceAfter,unusedInput);
+        assert.notEqual(hash,evidence.grant.hash);
+        assert.equal(verified.signatureVerified,true);
+        rows.push({...evidence,swap:{parentHash:block.parentHash,quoteId:quote.quoteId,quoteBlockHash:quote.snapshotRef.block.hash,
+          quoteBlockNumber:String(quote.snapshotRef.block.number_or_slot),hash,blockHash,blockNumber:quantity(block.number),
+          feeWei,...await receiptGas(hash,blockHash,feeWei),nonce:String(build.transactionContext.nonce),
+          status,spent,received,unusedInput,allowanceAfter}});
+        await stop(grantedApi.child);
+      }else{
+        assert.equal(reverted.status,'REVERTED');
+        rows.push({chain:pool.chain_key,mode,sellToken,buyToken,quoteId:quote.quoteId,planHash:quote.planHash,
+          bindingHash,buildHash,transactionHash,paid:success.spent,received:success.received,
+          feeWei:success.feeWei,unusedInput:success.unusedInput,request,quote,build,verified,success,reverted,branches});
+      }
       assert(await rpc('evm_revert',snapshot));
     }
     return rows;
   }finally{
-    if(child?.pid && child.exitCode===null && child.signalCode===null){
-      const exited=once(child,'exit');
-      child.kill();
-      await exited;
-    }
+    await Promise.all([...workers].map(stop));
     await g.disconnect();
   }
 }
@@ -220,7 +291,7 @@ async function main(){
     const grants=await run(dir,binary,1,'cancun',false);
     assert.equal(new Set(grants.map(r=>r.mode+'/'+r.sellToken)).size,4);
     save(dir,'grants.json',grants);
-    console.log('V3 approval without an executable swap template verified',grants.length);
+    console.log('V3 zero allowance, grant receipt, fresh quote and mined swap verified',grants.length);
   }
   const rows=[];
   for(const [id,fork] of [[1,'cancun'],[137,'polygon-v3-local'],[43114,'avalanche-v3-local']]){

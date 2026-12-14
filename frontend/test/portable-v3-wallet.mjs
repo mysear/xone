@@ -5,7 +5,7 @@ import {mkdir,readFile,writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {createRequire} from 'node:module';
 import {reviewV3Approval,reviewV3QuoteApproval,reviewV3Receipt,reviewV3Witness,signV3Template,verifyV3WalletTemplate} from '../src/evm-wallet.js';
-import {validateApprovalPackage} from '../src/evm-approval-receipt.js';
+import {reviewApprovalReceipt,reviewApprovalWitness,validateApprovalPackage} from '../src/evm-approval-receipt.js';
 import {v3BroadcastAllowed} from '../src/v3-policy.js';
 import {encodeTransactionTemplate,v3BuildMatches} from '../src/model.js';
 import {evmHeaderHash} from '../src/evm-block-roots.js';
@@ -91,42 +91,13 @@ export async function checkUnapprovedV3Quote({g,quote,chain,spender}){
   return approval;
 }
 
-export async function checkPortableV3Wallet({g,build,quote,chain,mine}){
-  const rpc=(method,...params)=>g.request({method,params});
-  const {from,to}=build.transaction;
-  const {chain_id:id}=build.transactionContext;
-  assert([1,137,43114].includes(id));
-  assert.equal(typeof g.getOptions,'function');
-  assert.match(await rpc('web3_clientVersion'),/^Ganache\//i);
-  assert.equal(await rpc('eth_chainId'),hex(id));
-  assert(await v3BuildMatches(build,quote,from,chain));
-  await checkPolicy(build,quote,chain);
-  const reject=async mutate=>{
-    const {buildHash,...body}=structuredClone(build);
-    mutate(body);
-    assert.equal(await v3BuildMatches({...body,buildHash:hash(body)},quote,from,chain),false);
-  };
-  await reject(b=>{b.transactionContext.chain_id=id===1?137:1;});
-  await reject(b=>{b.simulatorVersion=id===1?'provided-local-state/polygon-v3-local-shanghai-subset-v1':
-    'provided-local-state/uniswap-v3-swap-router-v4';});
-  await reject(b=>{b.transaction.to=from;});
-  if(id!==1){
-    await reject(b=>{b.executionEnvironment.fork='cancun';});
-    await reject(b=>{b.executionEnvironment.parent_beacon_block_root=b.sourceAnchor.state_root;});
-    await reject(b=>{b.executionEnvironment.block_number++;});
-    await reject(b=>{b.executionEnvironment.block_hash=b.sourceAnchor.genesis_hash;});
-    await reject(b=>{b.sourceAnchor.block_hash=b.sourceAnchor.parent_hash;});
-    const view=structuredClone(chain);
-    for(const pool of view.pools) delete pool.execution.localSimulationModel;
-    assert.equal(await v3BuildMatches(build,quote,from,view),false);
-  }
-
-  const block=tag=>rpc('eth_getBlockByNumber',tag,false);
+function ledgerViews(rpc,id,from,to,quote,grantToken){
+  const block=(tag,full=false)=>rpc('eth_getBlockByNumber',tag,full);
   // ApprovedToken (arbitrum_v3.cjs, checkBuild) declares balanceOf at slot
   // 0 and allowance at slot 1. Derive physical keys independently with ethers.
   const slot=(address,base)=>utils.keccak256(utils.defaultAbiCoder.encode(['address','uint256'],[address,base]));
-  const {sellToken,buyToken,recipient}=quote.executionBinding;
-  const balances=new Map([[sellToken,slot(from,0)],[buyToken,slot(recipient,0)]]);
+  const {sellToken,buyToken,recipient}=quote?.executionBinding??{sellToken:grantToken};
+  const balances=quote?new Map([[sellToken,slot(from,0)],[buyToken,slot(recipient,0)]]):null;
   const allowanceKey=slot(to,slot(from,1));
   const allowanceCall=new utils.Interface(['function allowance(address,address) view returns (uint256)'])
     .encodeFunctionData('allowance',[from,to]);
@@ -142,7 +113,7 @@ export async function checkPortableV3Wallet({g,build,quote,chain,mine}){
         return rpc(method,arg);
       }
       if(method==='eth_getBlockByNumber'){
-        const header=await block(arg==='finalized'?'latest':arg);
+        const header=await block(arg==='finalized'?'latest':arg,tag);
         if(wrongRoot && arg===hex(quote.snapshotRef.block.number_or_slot))
           return {...header,stateRoot:header.parentHash};
         if(alternate?.original===header.hash) return {...alternate.header};
@@ -175,7 +146,9 @@ export async function checkPortableV3Wallet({g,build,quote,chain,mine}){
         assert.equal((await block(header.number)).hash,key);
         if(method==='eth_getProof'){
           assert.equal(id,1);
-          const keys=arg===sellToken?[balances.get(arg),allowanceKey]:!preflight && arg===buyToken?[balances.get(arg)]:[];
+          if(grantToken)assert.equal(arg,grantToken);
+          const keys=grantToken?(tag.length?[allowanceKey]:[]):
+            arg===sellToken?[balances.get(arg),allowanceKey]:!preflight && arg===buyToken?[balances.get(arg)]:[];
           assert.deepEqual(tag,keys);
           const proof=await rpc(method,arg,tag,header.number);
           assert.equal(proof.storageProof.length,tag.length);
@@ -204,6 +177,108 @@ export async function checkPortableV3Wallet({g,build,quote,chain,mine}){
       return result;
     }};
   }
+  return {node,block,slot,balances,allowanceKey,allowanceCall};
+}
+
+async function grantLedger(g,owner){
+  assert.equal(typeof g.getOptions,'function');
+  const rpc=(method,...params)=>g.request({method,params});
+  assert.match(await rpc('web3_clientVersion'),/^Ganache\//i);
+  assert.equal(await rpc('eth_chainId'),'0x1');
+  assert.equal((await rpc('eth_accounts'))[0],owner);
+  return rpc;
+}
+
+// The isolated wallet selects its own gas and nonce for the exact exported
+// call. Keep the signed transaction in Ganache, never in the report.
+export async function mineV3Grant({g,approval}){
+  const {owner,spender,token,amount,transaction}=validateApprovalPackage(approval);
+  assert.equal(approval.action,'APPROVE');
+  assert.equal(approval.chainKey,'evm:1');
+  const rpc=await grantLedger(g,owner);
+  const {node,block}=ledgerViews(rpc,1,owner,spender,null,token);
+  assert.equal((await block('latest')).hash,approval.blockHash);
+  const balance=async()=>BigInt(await rpc('eth_getBalance',owner,'latest'));
+  const count=async()=>BigInt(await rpc('eth_getTransactionCount',owner,'latest'));
+  const nonce=await count(),before=await balance();
+  const hash=await rpc('eth_sendTransaction',{...transaction,type:'0x2',nonce:hex(nonce),
+    gas:hex(100000),maxFeePerGas:hex(2000000000),maxPriorityFeePerGas:hex(1000000000)});
+  const receipt=await rpc('eth_getTransactionReceipt',hash);
+  assert.equal(receipt.status,'0x1');
+  const feeWei=String(BigInt(receipt.gasUsed)*BigInt(receipt.effectiveGasPrice));
+  assert.equal(before-await balance(),BigInt(feeWei));
+  assert.equal(await count(),nonce+1n);
+  const one=await reviewApprovalReceipt(node(),approval,hash,current);
+  assert.equal(one.status,'SUCCESS');
+  assert.equal(one.feeWei,feeWei);
+  assert.equal(one.blockAllowance,amount);
+  assert.equal(one.currentAllowance,amount);
+  const {blockHash,blockNumber}=one;
+  assert.equal(blockHash,receipt.blockHash);
+  assert.equal(BigInt(blockNumber),BigInt(approval.blockNumber)+1n);
+  const both=await reviewApprovalWitness(node(),node(),approval,hash,current,null,true);
+  assert.deepEqual(both,{...one,witness:true,coverage:'COVERED',checkpoint:{number:blockNumber,hash:blockHash}});
+  return {hash,blockHash,blockNumber,nonce:String(nonce),feeWei};
+}
+
+export async function settleGrantedV3({g,build,quote,chain,mine}){
+  const {from,to}=build.transaction;
+  const rpc=await grantLedger(g,from);
+  assert.equal(quote.chainKey,'evm:1');
+  assert(await v3BuildMatches(build,quote,from,chain));
+  const {node,block}=ledgerViews(rpc,1,from,to,quote);
+  assert.equal((await block('latest')).hash,quote.snapshotRef.block.hash);
+  assert.equal(await reviewV3QuoteApproval(node({preflight:true}),quote,chain,current),null);
+  let prompts=0;
+  const wallet=node({preflight:true,onSign:()=>assert.equal(++prompts,1)});
+  const {signedTransaction,transactionHash}=await signV3Template(wallet,build,quote,chain,current);
+  assert.equal(prompts,1);
+  assert.equal(utils.keccak256(signedTransaction),transactionHash);
+  assert.equal(await mine(signedTransaction,false),transactionHash);
+  const one=await reviewV3Receipt(node(),build,quote,chain,transactionHash,current);
+  assert.equal(one.status,'SUCCESS');
+  assert.equal(one.spent,quote.consumedIn);
+  assert.equal(one.received,quote.grossBuyAmount);
+  assert.equal(one.allowanceBefore,build.approvalForMaximumInput.requiredInput);
+  assert.equal(one.allowanceAfter,String(BigInt(one.allowanceBefore)-BigInt(one.spent)));
+  assert.equal(one.unusedInput,one.allowanceAfter);
+  const both=await reviewV3Witness(node(),node(),build,quote,chain,transactionHash,current);
+  assert.deepEqual(both,{...one,coverage:'COVERED',prior:null,ancestry:{source:'RPC',links:0},
+    checkpoint:{number:one.blockNumber,hash:one.blockHash}});
+  return one;
+}
+
+export async function checkPortableV3Wallet({g,build,quote,chain,mine}){
+  const rpc=(method,...params)=>g.request({method,params});
+  const {from,to}=build.transaction;
+  const {chain_id:id}=build.transactionContext;
+  assert([1,137,43114].includes(id));
+  assert.equal(typeof g.getOptions,'function');
+  assert.match(await rpc('web3_clientVersion'),/^Ganache\//i);
+  assert.equal(await rpc('eth_chainId'),hex(id));
+  assert(await v3BuildMatches(build,quote,from,chain));
+  await checkPolicy(build,quote,chain);
+  const reject=async mutate=>{
+    const {buildHash,...body}=structuredClone(build);
+    mutate(body);
+    assert.equal(await v3BuildMatches({...body,buildHash:hash(body)},quote,from,chain),false);
+  };
+  await reject(b=>{b.transactionContext.chain_id=id===1?137:1;});
+  await reject(b=>{b.simulatorVersion=id===1?'provided-local-state/polygon-v3-local-shanghai-subset-v1':
+    'provided-local-state/uniswap-v3-swap-router-v4';});
+  await reject(b=>{b.transaction.to=from;});
+  if(id!==1){
+    await reject(b=>{b.executionEnvironment.fork='cancun';});
+    await reject(b=>{b.executionEnvironment.parent_beacon_block_root=b.sourceAnchor.state_root;});
+    await reject(b=>{b.executionEnvironment.block_number++;});
+    await reject(b=>{b.executionEnvironment.block_hash=b.sourceAnchor.genesis_hash;});
+    await reject(b=>{b.sourceAnchor.block_hash=b.sourceAnchor.parent_hash;});
+    const view=structuredClone(chain);
+    for(const pool of view.pools) delete pool.execution.localSimulationModel;
+    assert.equal(await v3BuildMatches(build,quote,from,view),false);
+  }
+  const {sellToken,buyToken,recipient}=quote.executionBinding;
+  const {node,block,slot,balances,allowanceKey,allowanceCall}=ledgerViews(rpc,id,from,to,quote);
   const sign=wallet=>signV3Template(wallet,build,quote,chain,current);
   const addresses=new Set([from,to,build.executor.factory,...Object.keys(build.codeDependencies)]);
   const head=await block('latest');

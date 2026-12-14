@@ -2294,6 +2294,8 @@ export function directV2PreparationPool(q,chain) {
 // Full uint256 balance and allowance mappings of fixed, non-proxy runtimes. Broadcast
 // checks the SHA-256 deployment pin, settlement checks the same runtime's
 // Keccak hash in the account trie. An RPC cannot supply a mapping index.
+const controlledV3Token={chain:'evm:1',tokens:['0x5b1869d9a4c187f2eaa108f3062412ecf0526b24',
+  '0xcfeb869f69431e42cdb54a4f4f105c19c080a601'],slot:0,allowanceSlot:1,mode:'DECREMENT'};
 const routerTokenLayouts=[
   // Ethereum DAI and WETH9. See test/router-storage-history.mjs.
   {chain:'evm:1',tokens:['0x6b175474e89094c44da98b954eedeac495271d0f'],slot:2,
@@ -2305,10 +2307,13 @@ const routerTokenLayouts=[
     sha:'5566bf50796faf93c9b6f6adacd3b32c70bfe16b48ffc59db6cd144cbdc89739',
     hash:'0xd0a06b12ac47863b5c7be4185c2deaad1c61557033f56c7d4ea74429cbb25e23'},
   // Controlled SwapRouter ledger (ApprovedToken in arbitrum_v3.cjs).
-  {chain:'evm:1',tokens:['0x5b1869d9a4c187f2eaa108f3062412ecf0526b24','0xcfeb869f69431e42cdb54a4f4f105c19c080a601'],slot:0,
-    allowanceSlot:1,mode:'DECREMENT',
+  {...controlledV3Token,
     sha:'d2a365e4e6376d4170fc4e4f0b27eabd13c003a916dff72c992063c5510570f7',
     hash:'0x2d6eabce021ef10b318483ad1eb065e1c5b3150a3101bb1c47a9948c59085647'},
+  // The deployment without prior grants also emits Approval on approve().
+  {...controlledV3Token,
+    sha:'8f328b9e8d860545d5e654a44619de590fabe9ef520e20603fa0ce856b842692',
+    hash:'0xf17eb3aeba892daa568123ac1fe58f78ba3c250ab3309b866d750c7e6674e578'},
   // Local Router02 ledger deploys the same test token at multiple addresses.
   {chain:'evm:31337',slot:1,
     allowanceSlot:2,mode:'PRESERVE_MAX',

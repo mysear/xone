@@ -166,7 +166,7 @@ Ethereum、BSC 及本地测试链 31337 支持受 EIP-155 保护的传统交易�
 
 授权核账用例对 Optimism 的测试地址映射执行拒绝检查，另用该网络登记的代币地址构造隔离账本，验证归零、限额授权和费用。Pancake V3 下载测试使用模拟代币地址，核账正例单独使用 BSC 登记的 WBNB。测试未向公网提交交易。
 
-复验 Ethereum 标准 V3 时，在[六链标准 V3 交接](../integration/README.md#六链标准-v3-报价与签名结算交接)的 `portable_v3.cjs` 命令前执行 `export XONE_V3_APPROVAL_FIXTURES="$out/v3-approval"`，使用全新的输出目录。回放结束后运行 `node frontend/test/v3-approval-browser.mjs`。浏览器读取本轮隔离账本生成的报价、模板和钱包响应。测试代币的授权调用未发出 Approval 事件，授权回执用例另用含事件的受控区块。
+复验 Ethereum 标准 V3 时，先运行[六链标准 V3 交接](../integration/README.md#六链标准-v3-报价与签名结算交接)，再在同一终端运行 `node frontend/test/v3-approval-browser.mjs`。浏览器读取本轮隔离账本生成的报价、模板和钱包响应。另有[从零授权到兑换结算的回放](../integration/README.md#ethereum-从零授权到兑换结算)，使用会发出 Approval 事件的测试代币，分别核对授权和兑换的链上记录。
 
 ### DirectV2 单池预检与下载
 

@@ -61,8 +61,8 @@ async function bank(provider,{checkBuild:withEvents=checkBuild,split:useSplit=sp
  }`:'contract ApprovedToken is ReferenceToken {';
   const source = helpers + `
 ${tokenBase}
- mapping(address=>mapping(address=>uint256)) public allowance;
- function approve(address to,uint256 n) external returns(bool){allowance[msg.sender][to]=n;return true;}
+ mapping(address=>mapping(address=>uint256)) public allowance;${initialApproval?'':'\n event Approval(address indexed owner,address indexed spender,uint256 value);'}
+ function approve(address to,uint256 n) external returns(bool){allowance[msg.sender][to]=n;${initialApproval?'':'emit Approval(msg.sender,to,n);'}return true;}
  function transferFrom(address from,address to,uint256 n) external returns(bool){
    require(allowance[from][msg.sender]>=n && balanceOf[from]>=n && balanceOf[to]+n>=balanceOf[to]);
    allowance[from][msg.sender]-=n;balanceOf[from]-=n;balanceOf[to]+=n;${withEvents?'emit Transfer(from,to,n);':''}return true;
@@ -103,18 +103,28 @@ ${tokenBase}
     if(initialApproval)await mined(token.approve(addr(router),'1000000000'));
   }
 
+  const deployed={from,recipient,tokens,router,sell,buy,pools,factory,beneficiary};
+  const recapture=async output=>({...await captureBank(provider,deployed,output),
+    from,recipient,tokens,router,sell,buy,pools,recapture});
+  return recapture(write);
+}
+
+// Re-read the deployed ledger after an approval rather than altering a saved
+// allowance or nonce. All values belong to one canonical Ganache block.
+async function captureBank(provider,{from,recipient,router,sell,buy,pools,factory,beneficiary},write){
   const state = await provider.send('eth_getBlockByNumber',['latest',false]);
+  const blockTag=state.number;
   const h = {chain_key:chain,genesis_hash:genesis,block_number:528150485,block_hash:state.hash,
     parent_hash:state.parentHash,timestamp:Number(state.timestamp),state_root:state.stateRoot,
     base_fee_per_gas:String(sourceFee)};
   const accounts = [];
   async function capture(address, slots=[]) {
-    const code = await provider.getCode(address);
-    const balance = await provider.getBalance(address);
-    const nonce = await provider.getTransactionCount(address);
+    const code = await provider.getCode(address,blockTag);
+    const balance = await provider.getBalance(address,blockTag);
+    const nonce = await provider.getTransactionCount(address,blockTag);
     const storage = [];
     for (const slot of slots) {
-      const raw = await provider.getStorageAt(address,word(slot));
+      const raw = await provider.getStorageAt(address,word(slot),blockTag);
       storage.push({slot:word(slot),value:raw==='0x'?word(0):hexZeroPad(raw,32)});
     }
     accounts.push({address,exists:code!=='0x'||nonce>0||!balance.isZero(),
@@ -134,31 +144,32 @@ ${tokenBase}
   const projections = [];
   for (const [fee,pool] of pools) {
     // Both fee tiers place the initialized boundaries in bitmap words -1 and 0.
-    const spacing = await pool.tickSpacing();
+    const spacing = await pool.tickSpacing({blockTag});
     assert.equal(spacing,fee===500?10:60);
     const poolHash = await capture(addr(pool),[0,1,2,3,4,8,mapping(-1,6,'int16'),mapping(0,6,'int16')]);
     const ticks = [], tick_words = [], growth = [];
     for (const tick of [-600,600]) {
-      const row = await pool.ticks(tick);
+      const row = await pool.ticks(tick,{blockTag});
       ticks.push({tick,liquidity_gross:String(row.liquidityGross),liquidity_net:String(row.liquidityNet)});
       growth.push({tick,fee_growth_outside0_x128:String(row.feeGrowthOutside0X128),
         fee_growth_outside1_x128:String(row.feeGrowthOutside1X128)});
     }
-    for (const word_pos of [-1,0]) tick_words.push({word_pos,bitmap:String(await pool.tickBitmap(word_pos))});
-    const slot = await pool.slot0();
-    const fees = await pool.protocolFees();
+    for (const word_pos of [-1,0]) tick_words.push({word_pos,bitmap:String(await pool.tickBitmap(word_pos,{blockTag}))});
+    const slot = await pool.slot0({blockTag});
+    const fees = await pool.protocolFees({blockTag});
     projections.push({chain_key:chain,pool_id:addr(pool),protocol:'uniswap-v3',token0:sell,token1:buy,
       reserve0:'0',reserve1:'0',fee_numerator:fee,fee_denominator:1000000,adapter_version:'uniswap-v3/core-1',
       token_behavior:'standard',v3:{sqrt_price_x96:String(slot.sqrtPriceX96),tick:Number(slot.tick),
-        liquidity:String(await pool.liquidity()),tick_spacing:spacing,factory:addr(factory),
+        liquidity:String(await pool.liquidity({blockTag})),tick_spacing:spacing,factory:addr(factory),
         factory_code_sha256:factoryHash,code_sha256:poolHash,max_steps:512,tick_words,ticks,
-        swap_fees:{fee_growth_global0_x128:String(await pool.feeGrowthGlobal0X128()),
-          fee_growth_global1_x128:String(await pool.feeGrowthGlobal1X128()),
+        swap_fees:{fee_growth_global0_x128:String(await pool.feeGrowthGlobal0X128({blockTag})),
+          fee_growth_global1_x128:String(await pool.feeGrowthGlobal1X128({blockTag})),
           protocol_fees0:String(fees[0]),protocol_fees1:String(fees[1]),ticks:growth}}});
   }
+  assert.equal((await provider.send('eth_getBlockByNumber',['latest',false])).hash,state.hash);
   write('pool.json',projections.find(p=>p.fee_numerator===3000));
   write('pools.json',projections);
-  const context={chain_id:42161,nonce:await provider.getTransactionCount(from),
+  const context={chain_id:42161,nonce:accounts.find(account=>account.address===from).nonce,
     gas_price:'20000000',gas_limit:1500000};
   write('bundle.json',{schema_version:1,v3_executor:{target:addr(router),code_sha256:routerHash,
     factory:addr(factory),factory_code_sha256:factoryHash,token_code_sha256:tokenHashes},
@@ -168,7 +179,7 @@ ${tokenBase}
       gas_limit:30000000,base_fee:'20000000',
       prevrandao:'0x000000000002917e0000000001948375000000000000003d0001000000000000'}},
     transaction_context:context});
-  return {h,from,recipient,tokens,router,sell,buy,context,pools};
+  return {h,context};
 }
 
 const {checkRanking,checkSplitRanking,checkOrderedComparison}=require('./arbitrum_v3_oracle.cjs');
