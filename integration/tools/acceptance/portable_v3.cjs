@@ -159,6 +159,10 @@ async function run(dir,binary,id,fork){
       for(const result of [success,reverted]){
         const branch=branches.find(b=>b.failed===(result===reverted));
         assert.equal(result.hash,transactionHash);
+        if(id===1){
+          assert.equal(result.allowanceBefore,branch.before[2]);
+          assert.equal(result.allowanceAfter,branch.after[2]);
+        }
         if(id===1 && branch.failed){
           // Keep the original VM identity separate from the test header
           // used to replay a canonical zero-status receipt.

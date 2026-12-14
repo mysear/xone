@@ -59,6 +59,37 @@ class HandoffTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     check_row(scope, row)
 
+    def test_proven_allowance(self):
+        samples = {s['transactionHash']: s for s in self.report['samples'] if 'allowanceBefore' in s}
+        self.assertEqual(len(samples), 4)
+        for scope, original in self.rows:
+            if scope != PORTABLE or original['chain'] != 'evm:1':
+                row = deepcopy(original)
+                row['success']['allowanceBefore'] = '0'
+                with self.assertRaises(ValueError):
+                    check_row(scope, row)
+                continue
+            sample = samples[original['transactionHash']]
+            for failed, name in ((False, 'success'), (True, 'reverted')):
+                row = deepcopy(original)
+                branch = next(b for b in row['branches'] if b['failed'] == failed)
+                for key, side in (('allowanceBefore', 'before'), ('allowanceAfter', 'after')):
+                    expected = branch[side][2]
+                    sample_key = 'revertAllowance' + side.capitalize() if failed else key
+                    self.assertEqual(sample[sample_key], expected)
+                    del row[name][key]
+                    with self.assertRaises(ValueError):
+                        check_row(scope, row)
+                    row[name][key] = str(int(expected) + 1)
+                    with self.assertRaises(ValueError):
+                        check_row(scope, row)
+                    row[name][key] = expected
+                # Identical offsets in both reports preserve every delta.
+                for key, side in (('allowanceBefore', 'before'), ('allowanceAfter', 'after')):
+                    row[name][key] = branch[side][2] = str(int(branch[side][2]) + 1)
+                with self.assertRaises(ValueError):
+                    check_row(scope, row)
+
     def test_replay_identity(self):
         replayed = [s for s in self.report['samples'] if s.get('canonicalReceiptReplay')]
         self.assertEqual(len(replayed), 4)

@@ -115,10 +115,14 @@ async function branch(rpc,q,p,wire,hash,expired,accounts,review){
   const token=async(to,owner)=>BigInt(await rpc('eth_call',{
     to,data:'0x70a08231'+owner.slice(2).padStart(64,'0')
   },'latest'));
+  const allowance=async()=>BigInt(await rpc('eth_call',{
+    to:sellToken,data:'0xdd62ed3e'+word(from)+word(p.transaction.to)
+  },'latest'));
+  const max=(1n<<256n)-1n;
   const balances=async()=>{
-    const [sell,buy,native,count]=await Promise.all([token(sellToken,from),token(buyToken,recipient),
-      rpc('eth_getBalance',from,'latest'),rpc('eth_getTransactionCount',from,'latest')]);
-    return {sell,buy,balance:BigInt(native),nonce:BigInt(count)};
+    const [sell,buy,native,count,approved]=await Promise.all([token(sellToken,from),token(buyToken,recipient),
+      rpc('eth_getBalance',from,'latest'),rpc('eth_getTransactionCount',from,'latest'),allowance()]);
+    return {sell,buy,balance:BigInt(native),nonce:BigInt(count),allowance:approved};
   };
   let sends=0;
   async function submit(){
@@ -130,9 +134,19 @@ async function branch(rpc,q,p,wire,hash,expired,accounts,review){
   }
   try{
     const donors=accounts?await fundDonors(rpc,q.executionBinding,accounts,token):null;
+    const limited=donors!==null && q.kind==='EXACT_OUT';
+    assert.equal(await allowance(),max);
+    if(limited){
+      // Only in this isolated branch, cap the archived MAX approval before
+      // the parent block. The actual transferFrom must consume only spent.
+      const owner=keccak256('0x'+word(from)+word(2));
+      const key=keccak256('0x'+word(p.transaction.to)+word(owner));
+      await rpc('evm_setAccountStorageAt',sellToken,key,'0x'+word(p.inputLimit));
+    }
     if(expired)await rpc('evm_mine',deadline+1);
     const parent=await header();
     const before=await balances();
+    assert.equal(before.allowance,limited?BigInt(p.inputLimit):max);
     assert.equal(before.nonce,BigInt(nonce));
     const hashes=donors?await mineBatch(rpc,p.transaction,q.executionBinding,donors,submit):[await submit()];
     const index=donors?1:0;
@@ -166,6 +180,7 @@ async function branch(rpc,q,p,wire,hash,expired,accounts,review){
     const received=after.buy-before.buy-BigInt(donors?giftOut:0);
     const fee=before.balance-after.balance;
     assert.equal(spent,expired?0n:BigInt(q.consumedIn));
+    assert.equal(after.allowance,limited?before.allowance-spent:max);
     assert.equal(received,expired?0n:BigInt(q.grossBuyAmount));
     assert.equal(fee,BigInt(receipt.gasUsed)*BigInt(receipt.effectiveGasPrice));
     assert(fee>0n && fee<=BigInt(p.maxNetworkFee));
@@ -179,8 +194,10 @@ async function branch(rpc,q,p,wire,hash,expired,accounts,review){
     assert.equal(audit.transactionIndex,String(index));
     assert.equal(audit.transactionCount,hashes.length);
     const {receiptsRoot}=canonical.block;
-    const browserReview=review?await review({rpc,parent,block,rows,tx,audit,fullBlock,receiptsRoot}):null;
-    return {...audit,transactionHash:hash,blockHash:block.hash,nonceBefore:String(before.nonce),
+    const approval={allowanceBefore:String(before.allowance),allowanceAfter:String(after.allowance),
+      allowanceSource:limited?'LOCAL_INPUT_LIMIT_SLOT_INJECTION':'ORIGINAL_MAX'};
+    const browserReview=review?await review({rpc,parent,block,rows,tx,audit,fullBlock,receiptsRoot,...approval}):null;
+    return {...audit,...approval,transactionHash:hash,blockHash:block.hash,nonceBefore:String(before.nonce),
       transactionsRoot:block.transactionsRoot,vmReceiptsRoot:block.receiptsRoot,receiptsRoot,
       ...(donors?{giftIn,giftOut,browserReview,globalLogIndexSource:'eth_getLogs',funding:'LOCAL_DONOR_BALANCE_SLOT_INJECTION',
         sellBefore:String(before.sell),sellAfter:String(after.sell),buyBefore:String(before.buy),buyAfter:String(after.buy)}:{}),

@@ -214,6 +214,13 @@ def check_fees(scope, row, chain_id, tx_type):
             branch, result = branches[failed], row[name]
             before, after = (list(map(int, branch[k])) for k in ('before', 'after'))
             fee = int(branch['gasUsed'], 16)*price
+            if chain_id == 1:
+                # ApprovedToken starts at 1e9. The failed branch clears only
+                # this allowance before the signed transaction is mined.
+                initial = 0 if failed else 1_000_000_000
+                require(result.get('allowanceBefore') == branch['before'][2] == str(initial)
+                        and result.get('allowanceAfter') == branch['after'][2] == str(initial-int(result['spent'])),
+                        'Ethereum proven router allowance')
             if chain_id == 1 and failed:
                 # The raw Ganache receipt commits a noncanonical zero status.
                 # Never substitute its canonical replay for the VM identity.
@@ -265,6 +272,8 @@ def check_row(scope, row):
     for name, status in [('success', 'SUCCESS'), ('reverted', 'REVERTED')]:
         item = row[name]
         check_location(item)
+        if scope != PORTABLE or chain_id != 1:
+            require(not {'allowanceBefore', 'allowanceAfter'}.intersection(item), 'unexpected allowance evidence')
         if not (scope == PORTABLE and chain_id == 1 and name == 'reverted'):
             require(not {'canonicalReceiptReplay', 'ganacheBlockHash', 'replayBlockHash'}.intersection(item),
                     'unexpected receipt replay')
@@ -300,7 +309,10 @@ def check_row(scope, row):
                 feeWei=row['success']['feeWei'], revertFeeWei=row['reverted']['feeWei'])
     if scope == PORTABLE and chain_id == 1:
         sample.update(canonicalReceiptReplay=True, ganacheBlockHash=row['reverted']['ganacheBlockHash'],
-                      replayBlockHash=row['reverted']['blockHash'])
+                      replayBlockHash=row['reverted']['blockHash'],
+                      allowanceBefore=row['success']['allowanceBefore'], allowanceAfter=row['success']['allowanceAfter'],
+                      revertAllowanceBefore=row['reverted']['allowanceBefore'],
+                      revertAllowanceAfter=row['reverted']['allowanceAfter'])
     return sample
 
 

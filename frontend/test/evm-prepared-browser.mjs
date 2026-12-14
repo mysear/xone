@@ -315,6 +315,11 @@ async function checkRouterWallet(kind,q,p,e){
    assert(BigInt(branch.feeWei)>0n && BigInt(branch.feeWei)<=BigInt(p.maxNetworkFee));
    assert.equal(branch.feeWei,String(BigInt(branch.gasUsed)*BigInt(branch.effectiveGasPrice)));
    assert.equal(branch.unusedInput,String(BigInt(p.inputLimit)-BigInt(branch.spent)));
+   const limited=multi && kind==='EXACT_OUT';
+   const approved=limited?BigInt(p.inputLimit):(1n<<256n)-1n;
+   assert.equal(branch.allowanceSource,limited?'LOCAL_INPUT_LIMIT_SLOT_INJECTION':'ORIGINAL_MAX');
+   assert.equal(branch.allowanceBefore,String(approved));
+   assert.equal(branch.allowanceAfter,String(limited?approved-BigInt(branch.spent):approved));
    assert.equal(branch.expired,expired);
    assert.equal(branch.vmReceiptsRoot!==branch.receiptsRoot,expired);
    assert.equal(branch.status,expired?'REVERTED':'SUCCESS');
@@ -333,12 +338,12 @@ async function checkRouterWallet(kind,q,p,e){
     assert.equal(branch.browserReview.syntheticHeight,true);
     assert.deepEqual(branch.browserReview.observations,['UNKNOWN','SEEN_PENDING','NONCE_CONSUMED']);
     assert.deepEqual(branch.browserReview.rejected,['digest','hash','preparation','balance','payerPath','routerCode','stalePair',
-     'balanceKey','balanceValue','balancePath','ignoredProofPin','reorg',
+     'balanceKey','balanceValue','balancePath','allowanceKey','allowanceValue','allowancePath','ignoredProofPin','reorg',
      'rereadRoot','parentHeader','transactionsRoot','receiptsRoot','targetBloom']);
     const witness=branch.browserReview.witness;
     for(const key of ['syntheticFinalized','covered','lagged','reIncluded','disappeared'])assert.equal(witness[key],true);
     assert.deepEqual(witness.observations,branch.browserReview.observations);
-    assert.deepEqual(witness.rejected,['url','finalizedConflict','shiftedBalances','shiftedToken','missingTokenProof','neighborWire','pendingDisagreement']);
+    assert.deepEqual(witness.rejected,['url','finalizedConflict','shiftedBalances','shiftedToken','shiftedAllowance','missingTokenProof','neighborWire','pendingDisagreement']);
     assert.equal(branch.giftIn,7);
     assert.equal(branch.giftOut,11);
     assert.equal(branch.funding,'LOCAL_DONOR_BALANCE_SLOT_INJECTION');

@@ -2212,10 +2212,11 @@ function witnessSummary(result){
 }
 
 function settlementSummary(r,b,direct=false){
+  const allowance=r.allowanceAfter===undefined?'':' · 卖币授权（最小单位） · 父块末 '+r.allowanceBefore+' · 收录块末 '+r.allowanceAfter;
   return ' · 区块 '+r.blockNumber+' · '+r.blockHash+' · 块内交易索引 '+r.transactionIndex+'（从 0 开始，共 '+r.transactionCount+' 笔）'+
     ' · 付款人 '+b.caller+' 实付 '+r.spent+'（'+b.sellToken+
-    '），未使用额度 '+r.unusedInput+' · 收款人 '+b.recipient+' 实收 '+r.received+'（'+b.buyToken+
-    '），均为最小单位 · '+(direct?'网络费合计':'回执 Gas 费')+' '+r.feeWei+' wei';
+    '），'+(allowance?'本笔输入上限的':'')+'未使用额度 '+r.unusedInput+' · 收款人 '+b.recipient+' 实收 '+r.received+'（'+b.buyToken+
+    '），均为最小单位'+allowance+' · '+(direct?'网络费合计':'回执 Gas 费')+' '+r.feeWei+' wei';
 }
 
 function approvalReceiptText(r){

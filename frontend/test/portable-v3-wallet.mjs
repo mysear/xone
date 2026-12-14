@@ -78,8 +78,12 @@ export async function checkPortableV3Wallet({g,build,quote,chain,mine}){
   const slot=(address,base)=>utils.keccak256(utils.defaultAbiCoder.encode(['address','uint256'],[address,base]));
   const {sellToken,buyToken,recipient}=quote.executionBinding;
   const balances=new Map([[sellToken,slot(from,0)],[buyToken,slot(recipient,0)]]);
+  const allowanceKey=slot(to,slot(from,1));
+  const allowanceCall=new utils.Interface(['function allowance(address,address) view returns (uint256)'])
+    .encodeFunctionData('allowance',[from,to]);
   let prompts=0;
-  function node({sign=false,wrongFee=false,wrongRoot=false,alternate,credit=0n,alterFull,inspectProof,offsetToken}={}){
+  function node({sign=false,wrongFee=false,wrongRoot=false,alternate,credit=0n,alterFull,inspectProof,
+    offsetToken,inspectAllowance}={}){
     const original=hash=>alternate?.header.hash===hash?alternate.original:hash;
     return {async request({method,params=[]}){
       const [arg,tag]=params;
@@ -116,12 +120,16 @@ export async function checkPortableV3Wallet({g,build,quote,chain,mine}){
         assert.equal((await block(header.number)).hash,key);
         if(method==='eth_getProof'){
           assert.equal(id,1);
-          assert.deepEqual(tag,balances.has(arg)?[balances.get(arg)]:[]);
+          assert.deepEqual(tag,arg===sellToken?[balances.get(arg),allowanceKey]:balances.has(arg)?[balances.get(arg)]:[]);
           const proof=await rpc(method,arg,tag,header.number);
           assert.equal(proof.storageProof.length,tag.length);
-          if(tag.length)assert.equal(BigInt(proof.storageProof[0].key),BigInt(tag[0]));
+          for(const [i,k] of tag.entries())assert.equal(BigInt(proof.storageProof[i].key),BigInt(k));
           inspectProof?.(proof,arg,ref.blockHash);
           return proof;
+        }
+        if(inspectAllowance && method==='eth_call' && arg.to===sellToken && arg.data===allowanceCall){
+          const value=await rpc(method,arg,header.number);
+          return inspectAllowance(value,ref.blockHash);
         }
         if(offsetToken && method==='eth_call' && arg.to===offsetToken && arg.data.startsWith('0x70a08231'))
           return utils.hexZeroPad(hex(BigInt(await rpc(method,arg,header.number))+1n),32);
@@ -191,12 +199,19 @@ export async function checkPortableV3Wallet({g,build,quote,chain,mine}){
     const ledger=options=>node({alternate:mined===original?undefined:{original:original.hash,header:mined},...options});
     const paired=w=>reviewV3Witness(ledger(),w,build,quote,chain,transactionHash,current);
     const observed=[new Set(),new Set(),new Set()];
-    const tracked=i=>ledger({inspectProof:(proof,address,hash)=>{
+    const calls=[new Set(),new Set(),new Set()];
+    const allowanceAt=hash=>reverted?0n:1000000000n-(hash===mined.parentHash?0n:BigInt(quote.consumedIn));
+    const tracked=i=>ledger({inspectAllowance:(value,hash)=>{
+      assert.equal(BigInt(value),allowanceAt(hash));
+      calls[i].add(hash);
+      return value;
+    },inspectProof:(proof,address,hash)=>{
       if(address===buyToken || address===sellToken){
         const atParent=hash===mined.parentHash;
         const value=address===buyToken ? (atParent || reverted?0n:BigInt(quote.grossBuyAmount)) :
           1000000000n-(atParent || reverted?0n:BigInt(quote.consumedIn));
         assert.equal(BigInt(proof.storageProof[0].value),value);
+        if(address===sellToken)assert.equal(BigInt(proof.storageProof[1].value),allowanceAt(hash));
       }
       observed[i].add(hash+address);
     }});
@@ -205,6 +220,11 @@ export async function checkPortableV3Wallet({g,build,quote,chain,mine}){
     const addresses=[from,to,build.executor.factory,...Object.keys(build.codeDependencies)];
     const expected=new Set(id===1?[mined.parentHash,mined.hash].flatMap(h=>addresses.map(a=>h+a)):[]);
     for(const reads of observed)assert.deepEqual(reads,expected);
+    for(const reads of calls)assert.deepEqual(reads,new Set(id===1?[mined.parentHash,mined.hash]:[]));
+    if(id===1){
+      assert.equal(one.allowanceBefore,String(allowanceAt(mined.parentHash)));
+      assert.equal(one.allowanceAfter,String(allowanceAt(mined.hash)));
+    }
     assert.deepEqual(both,{...one,coverage:'COVERED',prior:null,
       checkpoint:{number:String(BigInt(receipt.blockNumber)),hash:mined.hash}});
     assert.equal(one.status,reverted?'REVERTED':'SUCCESS');
@@ -228,6 +248,30 @@ export async function checkPortableV3Wallet({g,build,quote,chain,mine}){
     await assert.rejects(single(node({alternate})));
     if(id===1){
       await assert.rejects(single(node({alternate,credit})));
+      for(const [at,change] of [
+        [mined.parentHash,row=>{row.key=slot(from,slot(to,1));}],
+        [mined.hash,row=>{row.value=hex(BigInt(row.value)+1n);}],
+        [mined.parentHash,row=>{row.proof=[];}]
+      ]){
+        let touched=false;
+        const bad=ledger({inspectProof:(proof,token,hash)=>{
+          if(token!==sellToken || hash!==at)return;
+          change(proof.storageProof[1]);
+          touched=true;
+        }});
+        await assert.rejects(paired(bad));
+        assert(touched);
+      }
+      // Both providers agree on the same false absolute amount. The delta
+      // is unchanged, including on rollback, so proof verification is essential.
+      const shifted=value=>utils.hexZeroPad(hex(BigInt(value)+1n),32);
+      await assert.rejects(single(ledger({inspectAllowance:shifted})));
+      const peer=()=>ledger({inspectAllowance:shifted,inspectProof:(proof,token)=>{
+        if(token!==sellToken)return;
+        const row=proof.storageProof[1];
+        row.value=hex(BigInt(row.value)+1n);
+      }});
+      await assert.rejects(reviewV3Witness(peer(),peer(),build,quote,chain,transactionHash,current));
       for(const [token,hash,change] of [
         [sellToken,mined.parentHash,row=>{row.key=slot(recipient,0);}],
         [buyToken,mined.parentHash,row=>{row.proof=[];}],
@@ -308,12 +352,26 @@ export async function checkPortableV3Wallet({g,build,quote,chain,mine}){
 
   // Alter only the synthetic token's allowance mapping. The sender nonce
   // remains unchanged, so both branches consume the same signed bytes.
+  if(id===1){
+    // ApprovedToken decrements even a maximum allowance. Isolate this
+    // branch from both the unmodified successful run and the zero rollback.
+    const maximum=(1n<<256n)-1n,snapshot=await rpc('evm_snapshot');
+    try{
+      await rpc('evm_setAccountStorageAt',sellToken,allowanceKey,hex(maximum));
+      assert.equal(await rpc('eth_sendRawTransaction',signedTransaction),transactionHash);
+      const high=await single(node());
+      assert.equal(high.status,'SUCCESS');
+      assert.equal(high.allowanceBefore,String(maximum));
+      assert.equal(high.allowanceAfter,String(maximum-BigInt(quote.consumedIn)));
+    }finally{
+      assert(await rpc('evm_revert',snapshot));
+    }
+  }
   const snap=await rpc('evm_snapshot');
   let reverted;
   try{
-    const key=slot(to,slot(from,1));
-    assert(BigInt(await rpc('eth_getStorageAt',sellToken,key,'latest'))>=BigInt(build.approvalForMaximumInput.requiredInput));
-    await rpc('evm_setAccountStorageAt',sellToken,key,utils.hexZeroPad('0x00',32));
+    assert(BigInt(await rpc('eth_getStorageAt',sellToken,allowanceKey,'latest'))>=BigInt(build.approvalForMaximumInput.requiredInput));
+    await rpc('evm_setAccountStorageAt',sellToken,allowanceKey,utils.hexZeroPad('0x00',32));
     reverted=await settle(true);
   }finally{
     assert(await rpc('evm_revert',snap));

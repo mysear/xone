@@ -3,7 +3,7 @@ import {evmRegistrationPreview,evmRegistrationRequestSigned,evmPreparationMatche
   evmPreparationPools,evmPreparedEvidenceMatches,preparedReviewMatches,preparedSignatureRequest,
   preparedSignatureMatches,pancakeRegistration,pancakeRegisteredPoolsMatch,
   directV2PreparationMatches,directV2ArchivedPreparationMatches,directV2PreparationPool,
-  directV2AllowanceMatches,routerBalanceProofRequired,routerBalanceSlot} from './model.js?v=direct-v2-allowance';
+  directV2AllowanceMatches,routerBalanceProofRequired,routerBalanceSlot,routerAllowanceLayout} from './model.js?v=direct-v2-allowance';
 import {keccak256,v3WireHash} from './keccak.js?v=v3-receipt';
 import {verifyEvmSigner} from './evm-signer.js';
 
@@ -792,6 +792,7 @@ function v3ReceiptFee(template,tx,receipt,block){
 const eventTopic=text=>keccak256('0x'+Array.from(text,c=>c.charCodeAt(0).toString(16)).join(''));
 const swapTopic=eventTopic('Swap(address,address,int256,int256,uint160,uint128,int24)');
 const transferTopic=eventTopic('Transfer(address,address,uint256)');
+const approvalTopic=eventTopic('Approval(address,address,uint256)');
 const paddedAddress=address=>address.slice(2).padStart(64,'0');
 
 // The pool emits after its callback, so even exact-output logs are in
@@ -861,9 +862,38 @@ export function routerBalanceKey(chainKey,token,codeHash,owner){
   return keccak256('0x'+paddedAddress(owner)+directWord(slot));
 }
 
+export function routerAllowanceKey(chainKey,token,codeHash,owner,spender){
+  const layout=routerAllowanceLayout(chainKey,token,codeHash);
+  verify(layout && [owner,spender].every(address=>typeof address==='string' && /^0x[0-9a-f]{40}$/.test(address)));
+  const inner=keccak256('0x'+paddedAddress(owner)+directWord(layout.slot));
+  return keccak256('0x'+paddedAddress(spender)+inner.slice(2));
+}
+
+// The audited transferFrom implementations never emit Approval. A permit
+// or another debit from this owner can mask a change between block ends.
+// Transfer lacks a spender, so an adjacent debit is ambiguous even when
+// the observed allowance delta happens to equal the target swap's spend.
+export function verifyRouterAllowance(chainKey,token,codeHash,owner,spender,rows,index,before,after,spent){
+  const layout=routerAllowanceLayout(chainKey,token,codeHash);
+  const max=(1n<<256n)-1n;
+  verify(layout && ['DECREMENT','PRESERVE_MAX'].includes(layout.mode) &&
+    [before,after,spent].every(value=>typeof value==='bigint' && value>=0n && value<=max) &&
+    spent<=before && rows[index].status===(spent===0n?'0x0':'0x1'));
+  const payer='0x'+paddedAddress(owner),router='0x'+paddedAddress(spender);
+  for(const [i,row] of rows.entries()){
+    for(const log of row.logs){
+      if(log.address!==token || log.topics[1]!==payer) continue;
+      if(log.topics[0]===approvalTopic) verify(log.topics.length===3 && log.topics[2]!==router);
+      if(log.topics[0]===transferTopic) verify(i===index);
+    }
+  }
+  verify(after===(layout.mode==='PRESERVE_MAX' && before===max?max:before-spent));
+  return true;
+}
+
 // The parent and inclusion block are read concurrently. Limit each to three
 // proof reads per batch, including the payer, and keep the EIP-1898 controls.
-async function verifyRouterAccounts(pinned,root,chainKey,from,binding,state,codeHashes,check){
+async function verifyRouterAccounts(pinned,root,chainKey,from,to,binding,state,codeHashes,check){
   const {verifyEvmAccountProof,verifyEvmContractProof,verifyEvmStorageProof}=await import('./evm-account-proof.js?v=direct-v2-proxy');
   const {sellToken,buyToken,recipient}=binding;
   verify(validHash(root) && !codeHashes.has(from) && sellToken!==buyToken);
@@ -872,6 +902,10 @@ async function verifyRouterAccounts(pinned,root,chainKey,from,binding,state,code
     const key=routerBalanceKey(chainKey,token,codeHashes.get(token),owner);
     balances.set(token,new Map([[key,value]]));
   }
+  const allowanceKey=routerAllowanceKey(chainKey,sellToken,codeHashes.get(sellToken),from,to);
+  const sellSlots=balances.get(sellToken);
+  verify(!sellSlots.has(allowanceKey));
+  sellSlots.set(allowanceKey,state.allowance);
   const addresses=[from,...codeHashes.keys()];
   for(let i=0;i<addresses.length;i+=3){
     check();
@@ -904,14 +938,19 @@ async function v3BlockBalances(provider,template,binding,block,proofChain,check)
       codeHashes.set(address,hash);
     }
   }
-  const [nonce,balance,sell,buy,caller]=await Promise.all([
+  const [nonce,balance,sell,buy,caller,approval]=await Promise.all([
     pinned('eth_getTransactionCount',from),pinned('eth_getBalance',from),
     funds(binding.sellToken,from),funds(binding.buyToken,binding.recipient),pinned('eth_getCode',from),
+    proofChain?pinned('eth_call',{from,to:binding.sellToken,data:'0xdd62ed3e'+directWord(from)+directWord(to)}):null,
     ...pins.map(checkCode)
   ]);
   verify(caller==='0x');
   const state={nonce:rpcInteger(nonce),balance:rpcInteger(balance,256),sell:tokenQuantity(sell),buy:tokenQuantity(buy)};
-  if(proofChain) await verifyRouterAccounts(pinned,block.stateRoot,proofChain,from,binding,state,codeHashes,check);
+  if(proofChain){
+    state.sellCodeHash=codeHashes.get(binding.sellToken);
+    state.allowance=tokenQuantity(approval);
+    await verifyRouterAccounts(pinned,block.stateRoot,proofChain,from,to,binding,state,codeHashes,check);
+  }
   if(!template.directV2) return state;
   const {poolId,opFees}=template.directV2,{sellToken,buyToken}=binding;
   state.sellCodeHash=codeHashes.get(sellToken);
@@ -1246,6 +1285,11 @@ async function inspectEvmReceipt(provider,template,quote,hash,check,observe,proo
     const fullBlock=await request(provider,'eth_getBlockByHash',[mined.hash,true]);
     await checkInclusion({chainId,block:mined,fullBlock,rows,index,signedHex},check);
     check();
+    verify(before.sellCodeHash===after.sellCodeHash);
+    verifyRouterAllowance(quote.chainKey,quote.executionBinding.sellToken,before.sellCodeHash,t.from,t.to,
+      rows,index,before.allowance,after.allowance,BigInt(settlement.spent));
+    settlement.allowanceBefore=String(before.allowance);
+    settlement.allowanceAfter=String(after.allowance);
   }
   const [[network,genesis,reference],previous,canonical]=await Promise.all([anchors(),block(number-1n),block(number)]);
   if(template.directV2 || ethereum){
