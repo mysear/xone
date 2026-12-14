@@ -17,6 +17,7 @@ var errBaselineAttemptBudget = errors.New("BASELINE_ATTEMPT_BUDGET_EXCEEDED")
 type baselineAttempt struct {
 	deadline   time.Time
 	publishing bool
+	initial    initialDeferrals
 }
 
 func newBaselineAttempt(chain config.Chain) *baselineAttempt {

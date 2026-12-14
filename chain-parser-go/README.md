@@ -50,6 +50,10 @@ history:
 
 ## 环境配置与调试
 
+使用静态池清单的在线 EVM 链可同时设置 `baseline_attempt_budget_ms` 和 `max_initial_pool_deferrals`（整数 1–31）。默认关闭暂缓。首次建基线时，如果首批最多 32 个池中有池出现可定位的特定读取错误（如 HTTP 503），解析器可在同一截止时间内重读其余池。每次暂缓一个池，不从下一批补位。超出上限、没有剩余池或链身份校验失败时，本次建基线失败。已有发布范围、分叉恢复和显式扩池请求不允许这样缩小范围。
+
+首次发布后，查看 `GET /internal/chains/{chain}/source-status` 的 `recovery.initial_deferred_pools` 可获得暂缓池的 ID、协议和错误码。数据源恢复后，向 `POST /internal/chains/{chain}/ensure-pool-scope` 提交 `pool_ids` 和当前的 `expected_online_generation`。扩池成功后，相应记录自动清除。暂缓清单仅存于内存，重启后恢复已发布范围，排查遗漏时需与静态配置比对。
+
 在线 EVM 链可以在 `chains` 的单链配置中添加可选的 `startup_priority`。下面的示例以 Ethereum 的 WETH、USDC 和一个近期活跃池为调度线索。
 
 ```yaml

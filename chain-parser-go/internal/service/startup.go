@@ -65,7 +65,7 @@ func (s *Service) initializeChain(ctx context.Context, chain config.Chain, actor
 			return false, err
 		}
 	}
-	return true, s.reanchorAttempt(ctx, chain, false, nil, nil, attempt)
+	return true, s.initialBaseline(ctx, chain, attempt)
 }
 
 // Revocation and writer cleanup are shared by startup and ordinary polling.

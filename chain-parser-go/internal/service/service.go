@@ -481,8 +481,13 @@ func (s *Service) reanchorAttempt(parent context.Context, chain config.Chain, fo
 	if err != nil {
 		return err
 	}
-	defer s.stores[chain.Key].ReleaseScopeBuffer(buffer)
 	store := s.stores[chain.Key]
+	defer func() {
+		if err := store.ReleaseScopeBuffer(buffer); err != nil && len(attempt.initial.next) != 0 {
+			attempt.initial.next = nil
+			result = errors.Join(result, err)
+		}
+	}()
 	old, oldHistoryGaps := store.DurableRefAndHistoryGaps()
 	revoked := store.ReorgRevoked()
 	if w := s.session(chain.Key); w != nil {
@@ -550,6 +555,9 @@ func (s *Service) reanchorAttempt(parent context.Context, chain config.Chain, fo
 		if e != nil {
 			if failedPool >= 0 {
 				blocked = &chain.Pools[failedPool]
+				if !fork && fixed == nil && stateCtx.Err() == nil {
+					attempt.initial.exclude(chain.Pools, failedPool, e)
+				}
 			}
 			return e
 		}
@@ -656,7 +664,7 @@ func (s *Service) reanchorAttempt(parent context.Context, chain config.Chain, fo
 	}
 	endCapture()
 	ctx = sidecarContext
-	s.observeQualifiedScope(snapshot)
+	s.observeQualifiedScope(snapshot, attempt.initial.deferred...)
 	s.recordHistoryBaseline(ctx, chain, snapshot)
 	if err := s.tickRuntimeSources(ctx, chain); err != nil {
 		s.log.Event("warn", "catalog_qualification_pending", map[string]any{"chain_key": chain.Key, "error_code": err.Error()})

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -53,6 +54,7 @@ type scopeRestoreStats struct {
 	attempts, success, failures, rejected uint64
 	expiredTailReanchors                  uint64
 	lastFailure                           recoveryFailure
+	initialDeferred                       []recoveryFailure
 	firstQualified                        bool
 	firstElapsed, lastElapsed             time.Duration
 	targetPools, lastPools                int
@@ -98,7 +100,7 @@ func (s *Service) setScopeTarget(chain string, count int) {
 		stats.mu.Unlock()
 	}
 }
-func (s *Service) observeQualifiedScope(snapshot domain.Snapshot) {
+func (s *Service) observeQualifiedScope(snapshot domain.Snapshot, deferred ...recoveryFailure) {
 	if len(snapshot.Pools) == 0 {
 		return
 	}
@@ -113,6 +115,10 @@ func (s *Service) observeQualifiedScope(snapshot domain.Snapshot) {
 		stats.firstElapsed = time.Since(s.constructedAt)
 	}
 	stats.lastPools = len(snapshot.Pools)
+	stats.initialDeferred = append(stats.initialDeferred, deferred...)
+	stats.initialDeferred = slices.DeleteFunc(stats.initialDeferred, func(f recoveryFailure) bool {
+		return slices.ContainsFunc(snapshot.Pools, func(p domain.Pool) bool { return p.PoolID == f.PoolID })
+	})
 	if stats.targetPools == 0 {
 		stats.targetPools = len(snapshot.Pools)
 	}
@@ -129,6 +135,9 @@ func (s *Service) scopeRecoveryStatus(chain string) map[string]any {
 	status["expired_tail_reanchor_attempts"] = stats.expiredTailReanchors
 	if stats.lastFailure.Code != "" {
 		status["last_failure"] = stats.lastFailure
+	}
+	if len(stats.initialDeferred) > 0 {
+		status["initial_deferred_pools"] = slices.Clone(stats.initialDeferred)
 	}
 	if stats.firstQualified {
 		status["first_qualified_snapshot_ms"] = stats.firstElapsed.Milliseconds()

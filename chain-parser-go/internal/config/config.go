@@ -445,6 +445,7 @@ type Chain struct {
 	StartupPriority        *StartupPriority      `json:"startup_priority,omitempty"`
 
 	BaselineAttemptBudgetMS   *uint64 `json:"baseline_attempt_budget_ms,omitempty"`
+	MaxInitialPoolDeferrals   *uint64 `json:"max_initial_pool_deferrals,omitempty"`
 	SolanaRPCAccountBatchSize *int    `json:"solana_rpc_account_batch_size,omitempty"`
 }
 type Config struct {
@@ -888,6 +889,12 @@ func (c Config) Validate(expected string) error {
 				*budget == 0 || *budget > math.MaxInt64/uint64(time.Millisecond) {
 				return errors.New("CHAIN_BASELINE_ATTEMPT_BUDGET_INVALID")
 			}
+		}
+		// The validated attempt budget binds all retries to one online RPC owner.
+		if limit := ch.MaxInitialPoolDeferrals; limit != nil && (expected != "chain-parser-go" ||
+			ch.BaselineAttemptBudgetMS == nil || len(ch.Pools) == 0 || ch.DynamicCatalog != nil ||
+			*limit == 0 || *limit > 31) {
+			return errors.New("CHAIN_MAX_INITIAL_POOL_DEFERRALS_INVALID")
 		}
 		if size := ch.SolanaRPCAccountBatchSize; size != nil &&
 			(!strings.HasPrefix(ch.Key, "solana:") || ch.Confirmation != "finalized" || *size < 2 || *size > 100) {
@@ -1671,16 +1678,11 @@ func requireConfigFields(doc map[string]any) error {
 			if strings.EqualFold(key, "max_state_age_ms") && (key != "max_state_age_ms" || value == nil) {
 				return errors.New("CHAIN_MAX_STATE_AGE_INVALID")
 			}
-			if strings.EqualFold(key, "baseline_attempt_budget_ms") {
-				// JSON remarshal would otherwise turn YAML 1.0 into an integer.
-				if key != "baseline_attempt_budget_ms" {
-					return errors.New("CHAIN_BASELINE_ATTEMPT_BUDGET_INVALID")
-				}
-				switch value.(type) {
-				case int, int64, uint64:
-				default:
-					return errors.New("CHAIN_BASELINE_ATTEMPT_BUDGET_INVALID")
-				}
+			if strings.EqualFold(key, "baseline_attempt_budget_ms") && (key != "baseline_attempt_budget_ms" || !chainInteger(value)) {
+				return errors.New("CHAIN_BASELINE_ATTEMPT_BUDGET_INVALID")
+			}
+			if strings.EqualFold(key, "max_initial_pool_deferrals") && (key != "max_initial_pool_deferrals" || !chainInteger(value)) {
+				return errors.New("CHAIN_MAX_INITIAL_POOL_DEFERRALS_INVALID")
 			}
 		}
 		for _, key := range []string{"key", "owner_service", "assignment_version", "genesis_hash", "rpc_urls", "pools", "confirmation_tag", "auto_reorg_window"} {
@@ -1690,4 +1692,14 @@ func requireConfigFields(doc map[string]any) error {
 		}
 	}
 	return nil
+}
+
+// Check before JSON remarshal turns YAML 1.0 into an integer.
+func chainInteger(value any) bool {
+	switch value.(type) {
+	case int, int64, uint64:
+		return true
+	default:
+		return false
+	}
 }
