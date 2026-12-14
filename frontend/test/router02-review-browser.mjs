@@ -56,11 +56,20 @@ function walletView(p,q,state){
   assert.equal(headers.get(quantity(height)).hash,q.snapshotRef.block.hash);
   const mined=quantity(height+2n),prev=quantity(height+1n);
   headers.set(prev,valid.parent);
-  const counts=new Map(),pinned=new Set(),changes=new Set();
+  const counts=new Map(),pinned=new Set(),changes=new Set(),proofs=new Set();
+  function checkProofs(){
+    const addresses=new Set([p.transaction.from,p.transaction.to,p.binding.executor.factory]);
+    for(const row of p.rpcObservations)if(row.method==='eth_getCode')addresses.add(row.params[0]);
+    assert(addresses.has(q.executionBinding.sellToken) && addresses.has(q.executionBinding.buyToken));
+    assert(p.binding.touched_pool_ids.every(address=>addresses.has(address)));
+    const expected=new Set();
+    for(const hash of valid.heights.keys())for(const address of addresses)expected.add(hash+address);
+    assert.deepEqual(proofs,expected);
+  }
   const request=async({method,params=[]},mode)=>{
     const {parent,block,rows:receipts,fullBlock,tx,heights}=variants.get(mode)??valid;
     headers.set(mined,block);
-    const [arg,pin]=params;
+    const [arg]=params,pin=params.at(-1);
     const pending=Object.hasOwn(pendingMessages,mode);
     counts.set(method,(counts.get(method)??0)+1);
     if(method==='eth_chainId')return quantity(31337);
@@ -130,13 +139,44 @@ function walletView(p,q,state){
       }
       return receipts;
     }
-    assert(['eth_call','eth_getBalance','eth_getCode','eth_getTransactionCount'].includes(method));
+    assert(['eth_call','eth_getBalance','eth_getCode','eth_getTransactionCount','eth_getProof'].includes(method));
+    if(method==='eth_getProof')assert.deepEqual(params,[arg,[],pin]);
     assert(pin.requireCanonical===true);
     if(!heights.has(pin.blockHash)){
       assert(heights.has(flip(pin.blockHash)));
+      if(mode==='ignoredProofPin' && method==='eth_getProof' && arg===p.binding.executor.factory){
+        changes.add(mode);
+        return rpc(method,arg,[],heights.get(flip(pin.blockHash)));
+      }
       return 'unknownBlock';
     }
     pinned.add(pin.blockHash);
+    if(method==='eth_getProof'){
+      // The adapter changes only the header links and height. Prove each
+      // account at the original VM height against the unchanged state root.
+      const proof=await rpc(method,arg,[],heights.get(pin.blockHash));
+      if(mode==='valid')proofs.add(pin.blockHash+arg);
+      if(mode==='payerPath' && arg===tx.from && pin.blockHash===parent.hash){
+        changes.add(mode);
+        return {...proof,accountProof:proof.accountProof.map((node,i)=>i===0?flip(node):node)};
+      }
+      if(mode==='routerCode' && arg===tx.to && pin.blockHash===block.hash){
+        changes.add(mode);
+        return {...proof,codeHash:flip(proof.codeHash)};
+      }
+      if(mode==='stalePair' && arg===p.binding.touched_pool_ids.at(-1) && pin.blockHash===block.hash){
+        const stale=await rpc(method,arg,[],heights.get(parent.hash));
+        assert.equal(stale.codeHash,proof.codeHash);
+        assert.notDeepEqual(stale.accountProof,proof.accountProof);
+        changes.add(mode);
+        return stale;
+      }
+      if(mode==='missingTokenProof' && arg===q.executionBinding.buyToken && pin.blockHash===block.hash){
+        changes.add(mode);
+        return null;
+      }
+      return proof;
+    }
     const result=await rpc(method,arg,heights.get(pin.blockHash));
     // Model a competing transaction consuming the same nonce on this branch.
     if(mode==='NONCE_CONSUMED' && method==='eth_getTransactionCount'){
@@ -153,7 +193,7 @@ function walletView(p,q,state){
     }
     return result;
   };
-  return {request,counts,pinned,changes,block:valid.block,parent:valid.parent};
+  return {request,counts,pinned,changes,proofs,checkProofs,block:valid.block,parent:valid.parent};
 }
 
 // Intercept the second provider at the HTTP boundary. Both test views use
@@ -192,6 +232,7 @@ async function checkWitness(page,p,q,state){
     peer.counts.clear();
     peer.pinned.clear();
     peer.changes.clear();
+    peer.proofs.clear();
     await page.evaluate(m=>{window.reviewMode=m;},primary);
     await page.click(button);
     await page.waitForFunction(sel=>!document.querySelector(sel).disabled,button);
@@ -216,6 +257,7 @@ async function checkWitness(page,p,q,state){
   for(const item of [audit.status,'实付 '+audit.spent+'（','实收 '+audit.received+'（','Gas 费 '+audit.feeWei+' wei'])
     assert(covered.includes(item));
   assert.deepEqual(peer.pinned,new Set([block.hash,parent.hash]));
+  peer.checkProofs();
   assert(peer.changes.has('finalized'));
   const reads=Object.fromEntries(peer.counts);
   for(const method of ['eth_getTransactionByHash','eth_getBlockReceipts','eth_getBlockByHash','eth_getCode',
@@ -230,6 +272,8 @@ async function checkWitness(page,p,q,state){
   assert(peer.changes.has('finalized'));
   assert.match(await review('valid','shifted'),/双节点核账未通过/);
   assert(peer.changes.has(parent.hash) && peer.changes.has(block.hash));
+  assert.match(await review('valid','missingTokenProof'),/双节点核账未通过/);
+  assert(peer.changes.has('missingTokenProof') && !peer.changes.has('finalized'));
   assert.match(await review('valid','neighborWire'),/双节点核账未通过/);
   assert(peer.changes.has('neighborWire') && !peer.changes.has('finalized'));
   const extra={};
@@ -253,12 +297,12 @@ async function checkWitness(page,p,q,state){
   await page.uncheck('#router02WitnessEnabled');
   assert.equal(await page.textContent(status),'');
   return {syntheticFinalized:true,covered:true,lagged:true,reIncluded:true,disappeared:true,
-    rejected:['url','finalizedConflict','shiftedBalances','neighborWire','pendingDisagreement'],observations,reads,...extra};
+    rejected:['url','finalizedConflict','shiftedBalances','missingTokenProof','neighborWire','pendingDisagreement'],observations,reads,...extra};
 }
 
 export async function reviewSettlement(source,{file,digest},p,q,hash,state,isolatedSend){
   const page=isolatedSend?await source.context().newPage():await source.context().browser().newPage();
-  const {request,counts,pinned,changes,block,parent}=walletView(p,q,state);
+  const {request,counts,pinned,changes,proofs,checkProofs,block,parent}=walletView(p,q,state);
   const {audit}=state;
   const rejected=[];
   let failed=false;
@@ -340,17 +384,19 @@ export async function reviewSettlement(source,{file,digest},p,q,hash,state,isola
     }
     await check('balance');
     assert(changes.has('balance'));
-    for(const mode of ['reorg','rereadRoot','parentHeader','transactionsRoot','receiptsRoot','targetBloom']){
+    for(const mode of ['payerPath','routerCode','stalePair','ignoredProofPin','reorg','rereadRoot','parentHeader','transactionsRoot','receiptsRoot','targetBloom']){
       await check(mode);
       assert(changes.has(mode));
     }
     pinned.clear();
     counts.clear();
+    proofs.clear();
     const text=await check('valid');
     for(const item of [audit.status,block.hash,'实付 '+audit.spent+'（','实收 '+audit.received+'（',
       '未使用额度 '+audit.unusedInput+' ·','Gas 费 '+audit.feeWei+' wei'])
       assert(text.includes(item));
     assert.deepEqual(pinned,new Set([block.hash,parent.hash]));
+    checkProofs();
     for(const method of ['eth_getTransactionByHash','eth_getTransactionReceipt','eth_getBlockReceipts','eth_getBlockByHash',
       'eth_getCode','eth_getTransactionCount','eth_getBalance','eth_call'])assert(counts.has(method));
     const reads=Object.fromEntries(counts);

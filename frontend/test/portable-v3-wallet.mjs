@@ -44,7 +44,7 @@ export async function checkPortableV3Wallet({g,build,quote,chain,mine}){
 
   const block=tag=>rpc('eth_getBlockByNumber',tag,false);
   let prompts=0;
-  function node({sign=false,wrongFee=false,wrongRoot=false,alternate,credit=0n,alterFull}={}){
+  function node({sign=false,wrongFee=false,wrongRoot=false,alternate,credit=0n,alterFull,inspectProof}={}){
     const original=hash=>alternate?.header.hash===hash?alternate.original:hash;
     return {async request({method,params=[]}){
       const [arg,tag]=params;
@@ -71,13 +71,21 @@ export async function checkPortableV3Wallet({g,build,quote,chain,mine}){
         alterFull?.(full);
         return full;
       }
-      if(pinned.has(method)){
+      if(pinned.has(method) || method==='eth_getProof'){
         if(method==='eth_getTransactionCount' && tag==='pending') return rpc(method,...params);
-        assert(tag.requireCanonical);
-        const key=original(tag.blockHash);
+        const ref=params.at(-1);
+        assert.equal(ref.requireCanonical,true);
+        const key=original(ref.blockHash);
         const header=await rpc('eth_getBlockByHash',key,false);
         if(!header) throw Object.assign(new Error('unknown block'),{code:-32000});
         assert.equal((await block(header.number)).hash,key);
+        if(method==='eth_getProof'){
+          assert.equal(id,1);
+          assert.deepEqual(tag,[]);
+          const proof=await rpc(method,arg,tag,header.number);
+          inspectProof?.(proof,arg,ref.blockHash);
+          return proof;
+        }
         if(alternate?.original===header.hash && method==='eth_getBalance' && arg===from)
           return hex(BigInt(await rpc(method,arg,header.number))+credit);
         return rpc(method,arg,header.number);
@@ -100,11 +108,37 @@ export async function checkPortableV3Wallet({g,build,quote,chain,mine}){
   const {signedTransaction,transactionHash}=await signV3Template(node({sign:true}),build,quote,chain,current);
   assert.equal(prompts,1);
   assert.equal(utils.keccak256(signedTransaction),transactionHash);
+  const single=w=>reviewV3Receipt(w,build,quote,chain,transactionHash,current);
+  async function replayHeader(original,receipt){
+    const fullBlock=await rpc('eth_getBlockByHash',original.hash,true);
+    return canonicalGanacheBlock({chainId:'0x1',block:original,fullBlock,rows:[receipt],index:0,
+      signedHex:signedTransaction}).block;
+  }
+  // Give the payer the actual priority fee in an isolated mining branch.
+  // A forged balance adjustment would disagree with the account trie.
+  async function asMiner(reverted){
+    const snap=await rpc('evm_snapshot'),miner=await rpc('eth_coinbase');
+    try{
+      assert(await rpc('miner_setEtherbase',from));
+      assert.equal(await rpc('eth_sendRawTransaction',signedTransaction),transactionHash);
+      const receipt=await rpc('eth_getTransactionReceipt',transactionHash);
+      assert.equal(receipt.status,reverted?'0x0':'0x1');
+      const original=await block(receipt.blockNumber);
+      assert.equal(original.miner,from);
+      const header=await replayHeader(original,receipt);
+      const result=await single(node({alternate:{original:original.hash,header}}));
+      assert.equal(result.blockHash,header.hash);
+      return result;
+    }finally{
+      assert(await rpc('miner_setEtherbase',miner));
+      assert(await rpc('evm_revert',snap));
+    }
+  }
   async function settle(reverted){
+    const beneficiary=id===1?await asMiner(reverted):null;
     assert.equal(await mine(signedTransaction,reverted),transactionHash);
     const receipt=await rpc('eth_getTransactionReceipt',transactionHash);
     assert.equal(receipt.status,reverted?'0x0':'0x1');
-    const single=w=>reviewV3Receipt(w,build,quote,chain,transactionHash,current);
     const original=await block(receipt.blockNumber);
     let mined=original;
     if(id===1 && reverted){
@@ -112,15 +146,18 @@ export async function checkPortableV3Wallet({g,build,quote,chain,mine}){
       // before replaying the same EVM outcome under a canonical receipt root.
       await assert.rejects(single(node()),/交易、回执或区块头与收录区块不一致/);
       await assert.rejects(reviewV3Witness(node(),node(),build,quote,chain,transactionHash,current));
-      const fullBlock=await rpc('eth_getBlockByHash',original.hash,true);
-      mined=canonicalGanacheBlock({chainId:'0x1',block:original,fullBlock,rows:[receipt],index:0,
-        signedHex:signedTransaction}).block;
+      mined=await replayHeader(original,receipt);
       assert.notEqual(mined.hash,original.hash);
     }
     const ledger=options=>node({alternate:mined===original?undefined:{original:original.hash,header:mined},...options});
     const paired=w=>reviewV3Witness(ledger(),w,build,quote,chain,transactionHash,current);
-    const one=await single(ledger());
-    const both=await paired(ledger());
+    const observed=[new Set(),new Set(),new Set()];
+    const tracked=i=>ledger({inspectProof:(_,address,hash)=>observed[i].add(hash+address)});
+    const one=await single(tracked(0));
+    const both=await reviewV3Witness(tracked(1),tracked(2),build,quote,chain,transactionHash,current);
+    const addresses=[from,to,build.executor.factory,...Object.keys(build.codeDependencies)];
+    const expected=new Set(id===1?[mined.parentHash,mined.hash].flatMap(h=>addresses.map(a=>h+a)):[]);
+    for(const reads of observed)assert.deepEqual(reads,expected);
     assert.deepEqual(both,{...one,coverage:'COVERED',prior:null,
       checkpoint:{number:String(BigInt(receipt.blockNumber)),hash:mined.hash}});
     assert.equal(one.status,reverted?'REVERTED':'SUCCESS');
@@ -139,10 +176,25 @@ export async function checkPortableV3Wallet({g,build,quote,chain,mine}){
       return {original:original.hash,header};
     }
     const alternate=alternateHeader({miner:from});
-    const aliased=await single(node({alternate,credit}));
-    assert.deepEqual(aliased,{...one,blockHash:alternate.header.hash,payerNetDebitWei:String(net)});
+    const aliased=beneficiary??await single(node({alternate,credit}));
+    assert.deepEqual(aliased,{...one,blockHash:beneficiary?.blockHash??alternate.header.hash,payerNetDebitWei:String(net)});
     await assert.rejects(single(node({alternate})));
     if(id===1){
+      await assert.rejects(single(node({alternate,credit})));
+      for(const [target,hash,field] of [[from,mined.parentHash,'nonce'],[from,mined.hash,'balance'],
+        [to,mined.hash,'codeHash'],[build.executor.factory,mined.parentHash,'accountProof'],
+        [quote.executionBinding.sellToken,mined.hash,'codeHash']]){
+        let touched=false;
+        const tampered=ledger({inspectProof:(proof,address,at)=>{
+          if(target!==address || hash!==at)return;
+          touched=true;
+          if(field==='accountProof')proof.accountProof=[];
+          else if(field==='codeHash')proof.codeHash=utils.keccak256('0x');
+          else proof[field]=hex(BigInt(proof[field])+1n);
+        }});
+        await assert.rejects(target===from?single(tampered):paired(tampered));
+        assert(touched);
+      }
       // Both peers agree on a self-consistent header. Only reconstruction
       // from the actual transaction or receipt can refute each wrong root.
       for(const key of ['transactionsRoot','receiptsRoot']){

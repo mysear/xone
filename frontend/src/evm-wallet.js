@@ -855,20 +855,40 @@ export function v3SwapAmounts(template,recipient,logs,chain){
   return {spent,received};
 }
 
-async function v3BlockBalances(provider,template,binding,blockHash){
+// The parent and inclusion block are read concurrently. Limit each to three
+// proof reads per batch, including the payer, and keep the EIP-1898 controls.
+async function verifyRouterAccounts(pinned,root,from,state,codeHashes,check){
+  const {verifyEvmAccountProof,verifyEvmContractProof}=await import('./evm-account-proof.js?v=direct-v2-proxy');
+  verify(validHash(root) && !codeHashes.has(from));
+  const addresses=[from,...codeHashes.keys()];
+  for(let i=0;i<addresses.length;i+=3){
+    check();
+    await Promise.all(addresses.slice(i,i+3).map(async address=>{
+      const proof=await pinned('eth_getProof',address,[]);
+      check();
+      if(address===from) verify(verifyEvmAccountProof(root,address,proof,state));
+      else verify(verifyEvmContractProof(root,address,proof,codeHashes.get(address)));
+    }));
+  }
+}
+
+async function v3BlockBalances(provider,template,binding,block,ethereum,check){
   const {executor,transaction:{from,to}}=template;
-  const pinned=pinnedReader(provider,blockHash);
+  const pinned=pinnedReader(provider,block.hash);
   const funds=(token,owner)=>pinned('eth_call',{from,to:token,data:'0x70a08231'+paddedAddress(owner)});
   const pins=[[to,executor.code_sha256],[executor.factory,executor.factory_code_sha256],
     ...Object.entries(template.codeDependencies)];
-  const tokenHashes=new Map();
+  const codeHashes=new Map();
   async function checkCode([address,digest]){
     const code=await pinned('eth_getCode',address);
     verify(await runtimeDigest(code)===digest);
     // Hash the exact same bytes for the account leaf. Runtime code can be
     // much larger than the wallet's single-transaction keccak256 limit.
-    if(template.directV2 && (address===binding.sellToken || address===binding.buyToken))
-      tokenHashes.set(address,v3WireHash(code));
+    if(ethereum || (template.directV2 && (address===binding.sellToken || address===binding.buyToken))){
+      const hash=v3WireHash(code);
+      verify(!codeHashes.has(address) || codeHashes.get(address)===hash);
+      codeHashes.set(address,hash);
+    }
   }
   const [nonce,balance,sell,buy,caller]=await Promise.all([
     pinned('eth_getTransactionCount',from),pinned('eth_getBalance',from),
@@ -877,10 +897,11 @@ async function v3BlockBalances(provider,template,binding,blockHash){
   ]);
   verify(caller==='0x');
   const state={nonce:rpcInteger(nonce),balance:rpcInteger(balance,256),sell:tokenQuantity(sell),buy:tokenQuantity(buy)};
+  if(ethereum) await verifyRouterAccounts(pinned,block.stateRoot,from,state,codeHashes,check);
   if(!template.directV2) return state;
   const {poolId,opFees}=template.directV2,{sellToken,buyToken}=binding;
-  state.sellCodeHash=tokenHashes.get(sellToken);
-  state.buyCodeHash=tokenHashes.get(buyToken);
+  state.sellCodeHash=codeHashes.get(sellToken);
+  state.buyCodeHash=codeHashes.get(buyToken);
   const call=(target,data)=>pinned('eth_call',{from,to:target,data}).then(tokenQuantity);
   const [allowance,heldIn,heldOut,poolIn,poolOut,factory]=await Promise.all([
     call(sellToken,'0xdd62ed3e'+directWord(from)+directWord(to)),
@@ -1194,7 +1215,8 @@ async function inspectEvmReceipt(provider,template,quote,hash,check,observe,proo
   const multiple=mined.transactions.length>1;
   const rows=multiple?await readV3BlockReceipts(provider,mined,check):[receipt];
   check();
-  const [before,after]=await Promise.all([parent,mined].map(b=>v3BlockBalances(provider,template,quote.executionBinding,b.hash)));
+  const [before,after]=await Promise.all([parent,mined].map(b=>
+    v3BlockBalances(provider,template,quote.executionBinding,b,ethereum,check)));
   check();
   // Keep the verified wire local to this provider and out of the result.
   let signedHex;
@@ -1417,6 +1439,32 @@ async function validateRouter02Archive(saved,hash){
   verify(encodeTransactionTemplate(expected)===encodeTransactionTemplate(saved));
 }
 
+// Matches xone-domain v2_swap::PAIR_CODE_SHA256. Only route pairs can add
+// dependencies: a caller-supplied RPC transcript must not select addresses.
+const router02PairCode='8b5db55fa9ab3b9527508d4abe0b39eb588bf310270c8e04b3f38214e8ba63b4';
+async function bindRouter02Pairs(p,q,chain,dependencies){
+  const pools=evmPreparationPools(q,chain);
+  verify(pools.length>0 && pools.length===chain.pools.length);
+  const anchor=q.snapshotRef.block.hash;
+  const reads=p.rpcObservations.filter(row=>row.method==='eth_getCode');
+  const {from,to}=p.transaction;
+  const {factory}=p.binding.executor;
+  for(const {poolId} of pools){
+    verify(poolId!==from && poolId!==to && poolId!==factory && !Object.hasOwn(dependencies,poolId));
+    const rows=reads.filter(row=>row.params[0]===poolId);
+    verify(rows.length===1 && rows[0].params.length===2 &&
+      rows[0].params[1].blockHash===anchor && rows[0].params[1].requireCanonical===true &&
+      Object.keys(rows[0].params[1]).length===2 && await runtimeDigest(rows[0].result)===router02PairCode);
+    dependencies[poolId]=router02PairCode;
+  }
+  // The existing archive verifier checks each caller, router, factory and
+  // token read at the anchor. Allow only the additional negative control.
+  const control=reads.filter(row=>row.params[1]?.blockHash!==anchor);
+  verify(control.length===1 && control[0].params.length===2 && control[0].params[0]===to &&
+    validHash(control[0].params[1].blockHash) && control[0].params[1].requireCanonical===true &&
+    control[0].result?.rpcError===true && reads.length===new Set([from,to,factory,...Object.keys(dependencies)]).size+1);
+}
+
 function reviewRouter02Providers(providers,archive,hash,current,previous){
   return timedV3Review(current,async check=>{
     const [saved,prior]=structuredClone([archive,previous]);
@@ -1434,6 +1482,8 @@ function reviewRouter02Providers(providers,archive,hash,current,previous){
     for(const pool of chain.pools) Object.assign(codeDependencies,pool.execution.evmRouter.tokenCodeSha256);
     const template={transaction:p.transaction,executor:p.binding.executor,codeDependencies,
       transactionContext:{...p.feeContext,gas_price:max_fee_per_gas}};
+    if(ethereumRouter(template,q)) await bindRouter02Pairs(p,q,chain,codeDependencies);
+    check();
     const {reviewRouter02Block}=await import('./router02-receipt.js');
     const inspect=(provider,observe)=>inspectEvmReceipt(provider,template,q,hash,check,observe,proof,({tx,receipt,mined,rows,before,after},observeWire)=>
       reviewRouter02Block(p,q,hash,tx,receipt,mined,rows,before,after,observeWire));
