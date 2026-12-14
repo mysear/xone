@@ -1970,6 +1970,7 @@ def published_scope_handoff(parent, child):
             and new['journal_seq'] > old['journal_seq']
             and new['block']['chain_key'] == old['block']['chain_key']
             and new['block']['number_or_slot'] > old['block']['number_or_slot']
+            and new['block']['timestamp_ms'] >= old['block']['timestamp_ms']
             and parent['owner_source']['session_id'] != child['owner_source']['session_id']
             and all(old[field] == new[field] for field in scope_fields))
 
@@ -2147,17 +2148,78 @@ def verify_publication_journal(records, observations, chain, *, label='handoff')
                 f'{error}-binding')
 
 
+def verify_committed_observations(observations):
+    error = 'native-capture-publication-witness'
+    require(isinstance(observations, list) and len(observations) == 2, error)
+    for row in observations:
+        require(isinstance(row, dict) and set(row) == {'snapshot_ref', 'owner_source'}
+                and isinstance(row['owner_source'], dict) and isinstance(row['snapshot_ref'], dict), error)
+        block = row['snapshot_ref'].get('block')
+        witness = row['owner_source'].get('finalized_witness')
+        require(isinstance(block, dict) and isinstance(witness, dict) and is_hex(witness.get('source_sha256'))
+                and type(witness.get('parent_slot')) is int and type(witness.get('slot')) is int
+                and type(block.get('number_or_slot')) is int
+                and 0 <= witness['parent_slot'] < witness['slot'] == block['number_or_slot'] < 1 << 64
+                and all(isinstance(block.get(key), str) and block[key] for key in ('hash', 'parent_hash'))
+                and witness.get('blockhash') == block['hash']
+                and witness.get('previous_blockhash') == block['parent_hash'], error)
+
+
+def verify_committed_transition(before, after):
+    error = 'native-capture-scope-handoff-origin'
+    old, new = before['owner_source'], after['owner_source']
+    proof = new['scope_transition']
+    origin = proof.get('previous_native')
+    require('scope_transition' not in old and isinstance(origin, dict)
+            and type(proof.get('version')) is int and proof['version'] == 1
+            and type(proof.get('shared_count')) is int and 0 < proof['shared_count'] < 1 << 64
+            and all(isinstance(source.get(key), str) and source[key]
+                    for source in (old, new) for key in ('source_id', 'session_id'))
+            and all(is_hex(old.get(key)) for key in ('manifest_sha256', 'catalog_identity', 'wal_record_sha256'))
+            and proof.get('previous_manifest_sha256') == old['manifest_sha256']
+            and all(old[key] == origin.get(key)
+                    for key in ('source_id', 'session_id', 'catalog_identity', 'wal_record_sha256'))
+            and all(type(old.get(key)) is int and type(origin.get(key)) is int
+                    and 0 <= old[key] == origin[key] < 1 << 64 for key in ('bank_id', 'wal_generation', 'wal_cursor')),
+            error)
+    # Older owners omitted all four projection fields from both observations.
+    if any(key in source for source in (old, new)
+           for key in ('proto_commit', 'manifest_bytes', 'catalog_revision', 'bank_account_state')):
+        state = old.get('bank_account_state')
+        require(type(old.get('catalog_revision')) is int and type(origin.get('catalog_revision')) is int
+                and 0 < old['catalog_revision'] == origin['catalog_revision'] < 1 << 64
+                and isinstance(state, dict) and set(state) == {'scope_sha256', 'state_sha256'}
+                and all(is_hex(value) for value in state.values()) and proof.get('previous_accounts') == state, error)
+    first, witness = proof.get('first_bank'), new['finalized_witness']
+    previous = before['snapshot_ref']['block']
+    require(isinstance(first, dict) and type(first.get('slot')) is int
+            and type(first.get('bank_id')) is int and 0 <= first['bank_id'] < 1 << 64
+            and proof.get('source_id') == new['source_id'] and proof.get('session_id') == new['session_id']
+            and is_hex(proof.get('first_manifest_sha256'))
+            and isinstance(proof.get('first_bank_blockhash'), str) and proof['first_bank_blockhash']
+            and previous['number_or_slot'] < first['slot'] <= witness['slot'], error)
+    # The first Bank in the new session need not be the first published Bank.
+    if first['slot'] == witness['slot']:
+        require(type(new.get('bank_id')) is int and first['bank_id'] == new['bank_id']
+                and proof['first_bank_blockhash'] == witness['blockhash']
+                and proof['first_manifest_sha256'] == new.get('manifest_sha256')
+                and witness['parent_slot'] == previous['number_or_slot']
+                and witness['previous_blockhash'] == previous['hash'], error)
+    else:
+        require(witness['parent_slot'] >= first['slot'] and (witness['parent_slot'] != first['slot']
+                or witness['previous_blockhash'] == proof['first_bank_blockhash']), error)
+
+
 def committed_handoff_for_scope(receipt, chain, cursor, approved):
     require(isinstance(receipt, dict) and set(receipt) == {'observations', 'journal'},
             'native-capture-committed-handoff-shape')
     observations, records = receipt['observations'], receipt['journal']
-    require(isinstance(observations, list) and len(observations) == 2
-            and all(isinstance(row['owner_source'].get('finalized_witness'), dict) for row in observations),
-            'native-capture-publication-witness')
+    verify_committed_observations(observations)
     before, after = (row['snapshot_ref']['journal_seq'] for row in observations)
     require(type(before) is int and type(after) is int and 0 < before < after < 1 << 64 and after > cursor,
             'native-capture-committed-handoff-cursor')
     require(published_scope_handoff(*observations), 'native-capture-scope-handoff')
+    verify_committed_transition(*observations)
     verify_publication_journal(records, observations, chain)
     witnessed = {}
     for label, observation, record in zip(('before', 'after'), observations, records, strict=True):
@@ -2174,15 +2236,12 @@ def committed_native_bank_pair_for_scope(receipt, chain, cursor, approved):
     require(isinstance(receipt, dict) and set(receipt) == {'observations', 'journal'},
             'native-capture-committed-bank-pair-shape')
     observations, records = receipt['observations'], receipt['journal']
-    require(isinstance(observations, list) and len(observations) == 2
-            and all(isinstance(row, dict) and set(row) == {'snapshot_ref', 'owner_source'}
-                    and isinstance(row['owner_source'], dict)
-                    and isinstance(row['owner_source'].get('finalized_witness'), dict)
-                    for row in observations), 'native-capture-publication-witness')
+    verify_committed_observations(observations)
     first, second = (row['snapshot_ref'] for row in observations)
     sequence = second['journal_seq']
     catalog = observations[0]['owner_source'].get('catalog_identity')
     require(type(sequence) is int and 0 < sequence < 1 << 64
+            and all('scope_transition' not in row['owner_source'] for row in observations)
             and consecutive_live_banks(first, second, allow_generation_advance=True)
             and is_hex(catalog) and catalog == observations[1]['owner_source'].get('catalog_identity')
             and observations[1]['owner_source']['finalized_witness'].get('parent_slot') == first['block']['number_or_slot'],

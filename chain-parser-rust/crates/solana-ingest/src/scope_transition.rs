@@ -76,6 +76,42 @@ impl ScopeTransitionProof {
         &self.previous_manifest_sha256
     }
 
+    pub(crate) fn previous_accounts(&self) -> &BankAccountState {
+        &self.previous_accounts
+    }
+
+    // The first Bank may precede the first *published* Bank in the new
+    // session. Only bind IDs and manifest hashes when the slots coincide.
+    pub(crate) fn matches_publication(
+        &self,
+        source_id: &str,
+        session_id: &str,
+        bank_id: u64,
+        manifest_sha256: &str,
+        witness: &crate::rpc::FinalizedBankWitness,
+    ) -> bool {
+        let previous = &self.previous.block;
+        if self.version != 1
+            || self.shared_count == 0
+            || self.source_id != source_id
+            || self.session_id != session_id
+            || self.first_bank.slot <= previous.number_or_slot
+            || self.first_bank.slot > witness.slot
+        {
+            return false;
+        }
+        if self.first_bank.slot == witness.slot {
+            return self.first_bank.bank_id == bank_id
+                && self.first_bank_blockhash == witness.blockhash
+                && self.first_manifest_sha256 == manifest_sha256
+                && witness.parent_slot == previous.number_or_slot
+                && witness.previous_blockhash == previous.hash;
+        }
+        witness.parent_slot >= self.first_bank.slot
+            && (witness.parent_slot != self.first_bank.slot
+                || witness.previous_blockhash == self.first_bank_blockhash)
+    }
+
     pub(crate) fn previous_evidence(&self) -> Option<StreamEvidence> {
         let previous = self.previous_native.as_ref()?;
         Some(StreamEvidence {

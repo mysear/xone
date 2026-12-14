@@ -497,12 +497,30 @@ class NativeArchiveWitnessTests(unittest.TestCase):
             reference = observation['snapshot_ref']
             reference.update(scope_hash=bank.canonical_json_digest(scopes[label]),
                              online_generation=1 + index, journal_seq=first_sequence + index)
-            observation['owner_source'] = dict(session_id=f'session-{index}', finalized_witness={})
+            block = reference['block']
+            observation['owner_source'] = dict(
+                source_id='primary', session_id=f'session-{index}', bank_id=100 + index,
+                wal_generation=1, wal_cursor=10 + index, wal_record_sha256='f' * 64,
+                manifest_sha256=('b' if index else 'a') * 64, manifest_bytes=1024, proto_commit='fixture',
+                catalog_identity='a' * 64, catalog_revision=1,
+                bank_account_state=dict(scope_sha256='d' * 64, state_sha256='e' * 64),
+                finalized_witness=dict(source_sha256='c' * 64, slot=block['number_or_slot'],
+                                       blockhash=block['hash'], parent_slot=42 if index else 40,
+                                       previous_blockhash=block['parent_hash']))
             pools = [{'pool_id': pool_id} for pool_id in scopes[label]]
             record_id = f"{reference['block']['chain_key']}/{reference['online_generation']}/{reference['journal_seq']}"
             records.append(dict(reference=copy.deepcopy(reference), kind='ONLINE_BASELINE_COMMIT', record_id=record_id,
                                 pools=pools, payload_hash=bank.canonical_json_digest(pools)))
-        observations[1]['owner_source']['scope_transition'] = {'previous': copy.deepcopy(observations[0]['snapshot_ref'])}
+        old, new = (row['owner_source'] for row in observations)
+        origin = {key: old[key] for key in ('source_id', 'session_id', 'bank_id', 'wal_generation', 'wal_cursor',
+                                             'wal_record_sha256', 'catalog_identity', 'catalog_revision')}
+        new['scope_transition'] = dict(
+            version=1, previous=copy.deepcopy(observations[0]['snapshot_ref']), previous_native=origin,
+            previous_accounts=old['bank_account_state'].copy(), previous_manifest_sha256=old['manifest_sha256'],
+            source_id=new['source_id'], session_id=new['session_id'], first_bank=dict(slot=44, bank_id=new['bank_id']),
+            first_bank_blockhash='second', first_manifest_sha256=new['manifest_sha256'],
+            parent_accounts=old['bank_account_state'].copy(), shared_accounts=old['bank_account_state'].copy(),
+            shared_count=1)
         return {'observations': observations, 'journal': records}
 
     def capture_committed_handoff(self, directory, scopes, replies):
@@ -537,9 +555,6 @@ class NativeArchiveWitnessTests(unittest.TestCase):
         receipt = self.committed_handoff({'before': pools, 'after': pools}, 8)
         first, second = receipt['observations']
         second['owner_source'].pop('scope_transition')
-        for row in (first, second):
-            row['owner_source']['catalog_identity'] = 'a' * 64
-        second['owner_source']['finalized_witness']['parent_slot'] = first['snapshot_ref']['block']['number_or_slot']
         sealed = object()
 
         def capture_archive(_parser, _config, _archives, _log, timeout, observe, published, *,
@@ -569,6 +584,62 @@ class NativeArchiveWitnessTests(unittest.TestCase):
                                        for row in receipt['observations']])
         self.assertEqual(records, receipt['journal'])
         self.assertEqual(bank.committed_native_bank_pair_for_scope(receipt, 'solana:localnet', 9, pools), (9, [], []))
+
+    def test_committed_capture_rejects_unbound_finalized_witnesses_before_archive_reads(self):
+        pools = [b58encode(bytes(32))]
+        scopes = {'before': pools, 'after': sorted([*pools, b58encode(b'a' * 32)])}
+        for verify, approved in ((bank.committed_handoff_for_scope, scopes),
+                                 (bank.committed_native_bank_pair_for_scope, pools)):
+            receipt = self.committed_handoff(scopes if approved is scopes else dict(before=pools, after=pools), 8)
+            if approved is pools:
+                receipt['observations'][1]['owner_source'].pop('scope_transition')
+            for index in (0, 1):
+                for field, value in (('slot', 41), ('blockhash', 'wrong'), ('previous_blockhash', 'wrong'),
+                                     ('parent_slot', 44), ('source_sha256', 'unbound')):
+                    with self.subTest(verify=verify.__name__, index=index, field=field):
+                        invalid = copy.deepcopy(receipt)
+                        invalid['observations'][index]['owner_source']['finalized_witness'][field] = value
+                        with self.assertRaisesRegex(VerificationError, 'native-capture-publication-witness'):
+                            verify(invalid, 'solana:localnet', 0, approved)
+
+    def test_committed_handoff_checks_origin_and_allows_intermediate_banks(self):
+        pools = [b58encode(bytes(32))]
+        scopes = {'before': pools, 'after': sorted([*pools, b58encode(b'a' * 32)])}
+        receipt = self.committed_handoff(scopes, 8)
+        regressed = copy.deepcopy(receipt)
+        regressed['observations'][1]['snapshot_ref']['block']['timestamp_ms'] = 999
+        regressed['journal'][1]['reference']['block']['timestamp_ms'] = 999
+        with self.assertRaisesRegex(VerificationError, 'native-capture-scope-handoff'):
+            bank.committed_handoff_for_scope(regressed, 'solana:localnet', 0, scopes)
+        for path, value in (('previous_native.wal_cursor', 11), ('previous_native.source_id', 'other'),
+                            ('previous_native.wal_generation', True), ('previous_native.catalog_revision', 3),
+                            ('previous_manifest_sha256', 'd' * 64), ('previous_accounts.state_sha256', 'f' * 64),
+                            ('first_manifest_sha256', 'a' * 64), ('first_bank.bank_id', 102),
+                            ('first_bank_blockhash', 'other'), ('session_id', 'other')):
+            with self.subTest(path=path):
+                invalid = copy.deepcopy(receipt)
+                target = invalid['observations'][1]['owner_source']['scope_transition']
+                *keys, field = path.split('.')
+                for key in keys:
+                    target = target[key]
+                target[field] = value
+                with self.assertRaisesRegex(VerificationError, 'native-capture-scope-handoff-origin'):
+                    bank.committed_handoff_for_scope(invalid, 'solana:localnet', 0, scopes)
+        for row in receipt['observations']:
+            for key in ('proto_commit', 'manifest_bytes', 'catalog_revision', 'bank_account_state'):
+                row['owner_source'].pop(key)
+        self.assertEqual(bank.committed_handoff_for_scope(receipt, 'solana:localnet', 0, scopes)[0], 9)
+        after = receipt['observations'][1]
+        after['snapshot_ref']['block']['parent_hash'] = 'intermediate'
+        receipt['journal'][1]['reference'] = copy.deepcopy(after['snapshot_ref'])
+        source = after['owner_source']
+        source['finalized_witness'].update(parent_slot=43, previous_blockhash='intermediate')
+        source['scope_transition'].update(first_bank=dict(slot=43, bank_id=90), first_bank_blockhash='intermediate',
+                                          first_manifest_sha256='d' * 64)
+        self.assertEqual(bank.committed_handoff_for_scope(receipt, 'solana:localnet', 0, scopes)[0], 9)
+        source['scope_transition']['first_bank_blockhash'] = 'wrong'
+        with self.assertRaisesRegex(VerificationError, 'native-capture-scope-handoff-origin'):
+            bank.committed_handoff_for_scope(receipt, 'solana:localnet', 0, scopes)
 
     def test_native_pair_archive_revalidates_both_journal_rows_against_the_replayed_banks(self):
         with tempfile.TemporaryDirectory() as temporary:

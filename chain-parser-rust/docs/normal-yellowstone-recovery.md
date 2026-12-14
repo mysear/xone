@@ -1038,7 +1038,21 @@ The Parser retains the two committed publication references, original source
 evidence, and their journal records within one writer epoch. The authenticated
 `GET /internal/chains/{chain}/scope-handoff?after={journal_seq}` returns the next
 committed handoff, or `null` while none is available. The collector can recover
-the exact pair after a newer Bank has replaced `/baseline`. Older builds use
+the exact pair after a newer Bank has replaced `/baseline`. On reads after a
+restart the Parser rechecks both finalized witnesses against the recorded
+blocks. It matches the previous session, WAL cursor and digest, Bank ID,
+manifest and catalog to the transition proof. Current records also bind the
+previous account commitment and catalog revision. The original format omitted
+all four optional lineage fields on both observations. A missing field in a
+current record does not by itself select that legacy format.
+
+For both ordinary Bank pairs and handoffs, the Parser checks each baseline's
+record ID, pool payload hash and scope before returning the journal records.
+The collector checks the witnesses and handoff origin before fetching the
+archive. These checks establish internal consistency. Independent validation
+still requires replaying the original WAL and Bank records.
+
+Older builds use
 live baseline sampling. Replay
 requires the approved sets again. It uses `--verify-scope-handoff` with the same segment
 and Bank pin syntax as above. The auditor verifies the new session's

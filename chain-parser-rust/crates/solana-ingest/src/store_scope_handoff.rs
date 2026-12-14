@@ -56,17 +56,20 @@ struct Observation {
 }
 
 impl Observation {
+    fn witnessed(&self) -> bool {
+        let block = &self.snapshot_ref.block;
+        let witness = &self.owner_source.finalized_witness;
+        witness.matches_bank(
+            block.number_or_slot,
+            &block.hash,
+            witness.parent_slot,
+            &block.parent_hash,
+        )
+    }
+
     fn from_snapshot(snapshot_ref: SnapshotRef, source: StreamEvidence) -> Option<Self> {
         let witness = source.finalized_witness?;
-        let block = &snapshot_ref.block;
-        if source.kind != "YELLOWSTONE_INDEPENDENT_VERSIONED_BANK"
-            || !witness.matches_bank(
-                block.number_or_slot,
-                &block.hash,
-                witness.parent_slot,
-                &block.parent_hash,
-            )
-        {
+        if source.kind != "YELLOWSTONE_INDEPENDENT_VERSIONED_BANK" {
             return None;
         }
         Some(Self {
@@ -126,17 +129,11 @@ fn consecutive_native_refs(before: &SnapshotRef, after: &SnapshotRef) -> bool {
 fn is_witnessed_native_pair(before: &Observation, after: &Observation) -> bool {
     let first = &before.snapshot_ref.block;
     let second = &after.snapshot_ref.block;
-    let first_witness = &before.owner_source.finalized_witness;
     consecutive_native_refs(&before.snapshot_ref, &after.snapshot_ref)
         && before.owner_source.catalog_identity == after.owner_source.catalog_identity
         && before.owner_source.scope_transition.is_none()
         && after.owner_source.scope_transition.is_none()
-        && first_witness.matches_bank(
-            first.number_or_slot,
-            &first.hash,
-            first_witness.parent_slot,
-            &first.parent_hash,
-        )
+        && before.witnessed()
         && after.owner_source.finalized_witness.matches_bank(
             second.number_or_slot,
             &second.hash,
@@ -196,6 +193,7 @@ pub(super) fn stage_native_bank_pair(
 fn is_pool_handoff(before: &SnapshotRef, after: &SnapshotRef) -> bool {
     before.block.chain_key == after.block.chain_key
         && before.block.number_or_slot < after.block.number_or_slot
+        && before.block.timestamp_ms <= after.block.timestamp_ms
         && before.scope_hash != after.scope_hash
         && before.online_generation < after.online_generation
         && before.journal_seq < after.journal_seq
@@ -204,6 +202,49 @@ fn is_pool_handoff(before: &SnapshotRef, after: &SnapshotRef) -> bool {
         && before.schema_version == after.schema_version
         && before.owner_service == after.owner_service
         && before.owner_assignment_version == after.owner_assignment_version
+}
+
+fn is_witnessed_handoff(before: &Observation, after: &Observation) -> bool {
+    let old = &before.owner_source;
+    let new = &after.owner_source;
+    let Some(proof) = &new.scope_transition else {
+        return false;
+    };
+    let Some(origin) = &proof.previous_native else {
+        return false;
+    };
+    // The original handoff format omitted all four lineage fields on both
+    // observations. Do not treat a single missing origin field as that format.
+    let legacy = [old, new].iter().all(|source| {
+        source.proto_commit.is_none()
+            && source.manifest_bytes.is_none()
+            && source.catalog_revision.is_none()
+            && source.bank_account_state.is_none()
+    });
+    is_pool_handoff(&before.snapshot_ref, &after.snapshot_ref)
+        && old.scope_transition.is_none()
+        && before.witnessed()
+        && after.witnessed()
+        && proof.previous() == &before.snapshot_ref
+        && old.session_id != new.session_id
+        && old.source_id == origin.source_id
+        && old.session_id == origin.session_id
+        && old.bank_id == origin.bank_id
+        && old.wal_generation == origin.wal_generation
+        && old.wal_cursor == origin.wal_cursor
+        && old.wal_record_sha256 == origin.wal_record_sha256
+        && old.manifest_sha256 == proof.previous_manifest_sha256()
+        && old.catalog_identity == origin.catalog_identity
+        && (legacy
+            || (old.catalog_revision == Some(origin.catalog_revision)
+                && old.bank_account_state.as_ref() == Some(proof.previous_accounts())))
+        && proof.matches_publication(
+            &new.source_id,
+            &new.session_id,
+            new.bank_id,
+            &new.manifest_sha256,
+            &new.finalized_witness,
+        )
 }
 
 pub(super) fn stage(
@@ -235,13 +276,8 @@ pub(super) fn stage(
     let Ok(mut previous_source) = serde_json::from_str::<StreamEvidence>(&previous.source) else {
         return Ok(());
     };
-    if proof.previous() != &previous.reference
-        || !is_pool_handoff(&previous.reference, &next.reference)
-        || proof.previous_manifest_sha256() != previous_source.manifest_sha256
-        || proof.previous_native.as_ref() != Some(&ScopeTransitionOrigin::from(&previous_source))
-        || previous_source.session_id == after.owner_source.session_id
-        || store.baseline_record(&previous.reference)?.is_none()
-    {
+    // Manifest pool IDs are retained only in the proof, not OwnerSource.
+    if proof.previous_native.as_ref() != Some(&ScopeTransitionOrigin::from(&previous_source)) {
         return Ok(());
     }
     // The predecessor can itself be the result of an earlier scope handoff.
@@ -249,6 +285,11 @@ pub(super) fn stage(
     let Some(before) = Observation::from_snapshot(previous.reference, previous_source) else {
         return Ok(());
     };
+    if !is_witnessed_handoff(&before, &after)
+        || store.baseline_record(&before.snapshot_ref)?.is_none()
+    {
+        return Ok(());
+    }
     batch.put(
         handoff_key(next.reference.journal_seq),
         serde_json::to_vec(&[before, after]).map_err(|_| err("SCOPE_HANDOFF_ENCODING"))?,
@@ -370,14 +411,7 @@ impl Store {
             serde_json::from_slice(&value).map_err(|_| err("SCOPE_HANDOFF_CORRUPT"))?;
         let [before, after] = &observations;
         if key.as_ref() != handoff_key(after.snapshot_ref.journal_seq).as_bytes()
-            || !is_pool_handoff(&before.snapshot_ref, &after.snapshot_ref)
-            || before.owner_source.scope_transition.is_some()
-            || after
-                .owner_source
-                .scope_transition
-                .as_ref()
-                .map(ScopeTransitionProof::previous)
-                != Some(&before.snapshot_ref)
+            || !is_witnessed_handoff(before, after)
         {
             return Err(err("SCOPE_HANDOFF_CORRUPT"));
         }
@@ -413,6 +447,16 @@ impl Store {
         let record: Record = serde_json::from_slice(&bytes).map_err(|_| err("JOURNAL_CORRUPT"))?;
         if &record.reference != reference || record.kind != BASELINE_COMMIT {
             return Ok(None);
+        }
+        if record.record_id
+            != format!(
+                "{}/{}/{}",
+                reference.block.chain_key, reference.online_generation, reference.journal_seq
+            )
+            || record.validate_payload().is_err()
+            || xone_domain::scope_hash(&record.pools)? != reference.scope_hash
+        {
+            return Err(err("JOURNAL_CORRUPT"));
         }
         Ok(Some(record))
     }

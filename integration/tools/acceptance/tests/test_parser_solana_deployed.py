@@ -442,6 +442,10 @@ class DeployedSolanaAttachmentTests(unittest.TestCase):
         first, end = (row['snapshot_ref'] for row in self.observations)
         first['block'].update(hash=bank.b58encode(b'a' * 32), parent_hash=bank.b58encode(b'b' * 32))
         end['block'].update(hash=bank.b58encode(b'c' * 32), parent_hash=first['block']['hash'])
+        for row in self.observations:
+            block = row['snapshot_ref']['block']
+            row['owner_source']['finalized_witness'].update(
+                blockhash=block['hash'], previous_blockhash=block['parent_hash'])
         plan = dict(self.plan, bank_pair_end=end)
         attachment = copy.deepcopy(self.attachment)
         attachment['publication']['request'] = f'{PAIR_ROUTE}?ending={end["journal_seq"]}'

@@ -23,6 +23,9 @@ pub(crate) use history_gap_ledger::{index_pending, read_page, restored_floor};
 #[path = "store_scope_handoff.rs"]
 mod scope_handoff;
 pub(crate) use scope_handoff::NativeCommitPair;
+#[cfg(test)]
+#[path = "store_scope_handoff_tests.rs"]
+mod scope_handoff_tests;
 
 fn journal_key(sequence: u64) -> String {
     format!("journal/{sequence:020}")
