@@ -88,14 +88,32 @@ fn observation(
             .unwrap()
             + u128::from(partial)
     };
-    let wire = &swap.approvals[if partial { 2 } else { usize::from(reset) }];
+    let replaced = fault == Scenario::Replacement;
+    let wire = &swap.approvals[if replaced {
+        3
+    } else if partial {
+        2
+    } else {
+        usize::from(reset)
+    }];
     let hash = format!("{:#x}", keccak256(bytes(&json!(wire))));
     let body = json!({"transactionHash":hash,"owner":a["owner"],"token":a["token"],
         "spender":a["spender"],"amount":amount.to_string(),
         "executionAdapterVersion":swap.latest["executionAdapterVersion"],
         "checkWitness":true, "checkFinality":true, "checkTokenProof":true});
+    let mut latest = swap.latest.clone();
+    let scale = if replaced { 2 } else { 1 };
+    let cap = latest["lfjFees"]["maxFeePerGas"]
+        .as_str()
+        .unwrap()
+        .parse::<u64>()
+        .unwrap()
+        * scale;
+    let tip = 100_000_000 * scale;
+    latest["lfjFees"]["maxFeePerGas"] = json!(cap.to_string());
+    latest["lfjFees"]["maxPriorityFeePerGas"] = json!(tip.to_string());
     let case = Case {
-        latest: swap.latest.clone(),
+        latest,
         signed_transaction: wire.clone(),
         approvals: Default::default(),
     };
@@ -132,6 +150,13 @@ fn observation(
         code: archive.code.clone(),
         implementation: archive.implementation.clone(),
     });
+    obs.pending = json!({
+        "hash": hash, "from":a["owner"], "to":a["token"],
+        "input":format!("0x095ea7b3{}{amount:064x}",word(&a["spender"])),
+        "type":"0x2", "chainId":"0xa86a", "value":"0x0", "nonce":"0x8",
+        "gas":hex_num(600_000),"maxFeePerGas":hex_num(cap),"maxPriorityFeePerGas":hex_num(tip),
+        "accessList":[], "blockHash":null,"blockNumber":null,"transactionIndex":null
+    });
     obs.code = archive.code[a["spender"].as_str().unwrap()].clone();
     obs.accounts.allowance["after"] = json!(if partial {
         "1".to_owned()
@@ -145,16 +170,23 @@ fn observation(
 }
 
 async fn query(api: &Api, obs: &Arc<Observation>, body: &Value, s: Scenario) -> (u16, Value) {
+    let peer = if s == Scenario::Disagree {
+        Scenario::Absent
+    } else {
+        s
+    };
+    query_pair(api, obs, body, s, peer).await
+}
+
+async fn query_pair(
+    api: &Api,
+    obs: &Arc<Observation>,
+    body: &Value,
+    s: Scenario,
+    witness: Scenario,
+) -> (u16, Value) {
     let node = serve(obs.clone(), s).await;
-    let peer = serve(
-        obs.clone(),
-        if s == Scenario::Disagree {
-            Scenario::Absent
-        } else {
-            Scenario::Found
-        },
-    )
-    .await;
+    let peer = serve(obs.clone(), witness).await;
     let mut fresh = Api::new((*api.config).clone()).unwrap();
     let cfg = &mut Arc::make_mut(&mut fresh.config).config;
     cfg.chains[0].rpc_urls = vec![node.url.clone()];
@@ -186,11 +218,140 @@ fn export(index: usize, label: &str, body: &Value, response: &Value) {
     }
 }
 
+fn pending_request(mut body: Value) -> Value {
+    body["checkPending"] = json!(true);
+    body["checkFinality"] = json!(false);
+    body["checkTokenProof"] = json!(false);
+    body
+}
+
+async fn pending_checks(api: &Api, archive: &Archive, swap: &Case, sample: &Value, i: usize) {
+    use Scenario::*;
+    let mut original = Value::Null;
+    for (reset, mode) in [(false, Found), (true, Found), (false, Replacement)] {
+        let (obs, request) = observation(archive, swap, sample, reset, false, mode);
+        let obs = Arc::new(obs);
+        let body = pending_request(request);
+        let (code, value) = query(api, &obs, &body, Pending).await;
+        assert_eq!(code, 200, "pending: {}", value["error"]);
+        assert_eq!(value["status"], "PENDING");
+        assert_eq!(value["transactionHash"], body["transactionHash"]);
+        assert_eq!(value["amount"], body["amount"]);
+        assert_eq!(value["witness"], json!({"sources":2,"matched":true}));
+        assert!(value["settlement"].is_null() && value["blockHash"].is_null());
+        for field in ["receiptCommitment", "tokenProof", "finality"] {
+            assert!(value.get(field).is_none());
+        }
+        for field in ["submitted", "broadcast", "verified", "finalized"] {
+            assert_eq!(value[field], false);
+        }
+        let terms = json!({"nonce":"8","gasLimit":"600000",
+            "maxFeePerGas":number(&obs.pending["maxFeePerGas"]).to_string(),
+            "maxPriorityFeePerGas":number(&obs.pending["maxPriorityFeePerGas"]).to_string()});
+        assert_eq!(value["pending"], terms);
+        if mode == Replacement {
+            assert_ne!(body["transactionHash"], original["transactionHash"]);
+            assert_eq!(body["amount"], original["amount"]);
+            for key in ["maxFeePerGas", "maxPriorityFeePerGas"] {
+                let price = |v: &Value| v[key].as_str().unwrap().parse::<u64>().unwrap();
+                assert_eq!(price(&terms), 2 * price(&original["pending"]));
+            }
+            export(i, "replacedPending", &body, &value);
+            let (code, included) = query(api, &obs, &body, Found).await;
+            assert_eq!(code, 200, "replacement: {}", included["error"]);
+            assert_eq!(included["status"], "SUCCESS");
+            assert_eq!(included.get("pending"), Some(&Value::Null));
+            for (key, expected) in terms.as_object().unwrap() {
+                assert_eq!(included["settlement"][key], *expected);
+            }
+            assert_eq!(included["settlement"]["allowanceAfter"], body["amount"]);
+            export(i, "replaced", &body, &included);
+            continue;
+        }
+        // Both directions of a grant/reset substitution must be rejected,
+        // even if the pending RPC metadata agrees with the altered request.
+        let (mut forged, _) = observation(archive, swap, sample, reset, false, Found);
+        let mut changed = body.clone();
+        changed["amount"] = if reset {
+            original["amount"].clone()
+        } else {
+            json!("0")
+        };
+        let amount: u128 = changed["amount"].as_str().unwrap().parse().unwrap();
+        forged.pending["input"] =
+            json!(format!("0x095ea7b3{}{amount:064x}", word(&body["spender"])));
+        assert_eq!(
+            query(api, &Arc::new(forged), &changed, Pending).await.0,
+            422
+        );
+        if reset {
+            continue;
+        }
+        export(i, "pending", &body, &value);
+        original = value;
+        let (code, unseen) = query(api, &obs, &body, Absent).await;
+        assert_eq!(code, 200);
+        assert_eq!(unseen["status"], "NOT_OBSERVED");
+        assert_eq!(unseen.get("pending"), Some(&Value::Null));
+        export(i, "unseen", &body, &unseen);
+        if i != 0 {
+            continue;
+        }
+        for option in ["checkFinality", "checkTokenProof"] {
+            let mut strong = body.clone();
+            strong[option] = json!(true);
+            assert_eq!(query(api, &obs, &strong, Pending).await.0, 422);
+        }
+        for peer in [Found, Absent] {
+            assert_eq!(query_pair(api, &obs, &body, Pending, peer).await.0, 422);
+        }
+        let mut single = body.clone();
+        single["checkWitness"] = json!(false);
+        let (status, pending) = query(api, &obs, &single, Pending).await;
+        assert_eq!(status, 200);
+        assert_eq!(pending["pending"], terms);
+        assert!(pending.get("witness").is_none());
+        for fault in [PendingRace, MissingWire] {
+            assert_eq!(query(api, &obs, &single, fault).await.0, 422);
+        }
+        for field in [
+            "nonce",
+            "gas",
+            "maxFeePerGas",
+            "maxPriorityFeePerGas",
+            "chainId",
+            "to",
+            "from",
+            "hash",
+            "input",
+            "value",
+            "transactionIndex",
+            "blockHash",
+            "blockNumber",
+            "accessList",
+            "raw",
+        ] {
+            let (mut bad, _) = observation(archive, swap, sample, false, false, Found);
+            if field == "raw" {
+                bad.raw = swap.approvals[3].clone();
+            } else {
+                bad.pending[field] = json!("0x1");
+            }
+            assert_eq!(
+                query(api, &Arc::new(bad), &single, Pending).await.0,
+                422,
+                "{field}"
+            );
+        }
+    }
+}
+
 pub(super) async fn check(api: &Api, archive: &Archive, cases: &[Case], rows: &[Value]) {
     use Scenario::*;
     assert!(!cases.is_empty() && cases.len() == rows.len());
     for (i, (swap, row)) in cases.iter().zip(rows).enumerate() {
         let sample = &row["success"];
+        pending_checks(api, archive, swap, sample, i).await;
         let archived = &row["archived"]["success"];
         let (pair, request) = observation(archive, swap, archived, false, false, Followed);
         let (status, result) = query(api, &Arc::new(pair), &request, Found).await;
@@ -295,4 +456,5 @@ pub(super) async fn check(api: &Api, archive: &Archive, cases: &[Case], rows: &[
         }
     }
     println!("LFJ approvals: {} grants, resets, reverts, absent receipts, same-block partial spends and last-call mismatch rejections, witnessed Coreth allowance proofs", cases.len());
+    println!("LFJ pending approvals: {} grants and resets, same-nonce repricing, inclusion, mismatches, receipt races and witness disagreement", cases.len());
 }

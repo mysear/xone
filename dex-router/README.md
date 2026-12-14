@@ -224,11 +224,16 @@ ExactIn 调用 `executeExactIn`，把第一跳实际收到的 USDC 全部投入�
 | `executionAdapterVersion` | `xone-lfj-single/1` 或 `xone-lfj-v3/1` |
 | `owner`、`token`、`spender` | 付款人、卖币和已配置的对应执行器。单池支持 WAVAX、USDC，双跳支持 BTC.b、USDT |
 | `amount` | 授权调用的十进制整数字符串，归零传 `"0"` |
+| `checkPending` | 没有回执时核对待打包授权原文，已收录时补充签名中的 Gas 和费率上限 |
 | `checkWitness` | 使用 Router 配置的第二节点复核 |
 | `checkFinality` | 同时复核两个节点的 finalized 标签及祖先关系 |
 | `checkTokenProof` | 核对代币合约和分区存储中的授权额度，代理代币同时核对实现 |
 
 服务将签名人、代币合约、授权对象和金额与实际调用逐项比对，并核对交易根、回执根和授权事件。`NOT_OBSERVED` 表示尚未查到回执，不能据此判断交易已丢弃。`SUCCESS` 和 `REVERTED` 都会返回 `settlement`，其中 `fee` 是实际 Gas 费用，`allowanceAfter` 是执行块末额度。同一块内的其他调用可能改变额度。Helicon 延后结算时，代币证明要求交易区块处于结算窗口末尾。节点提供的 finalized 标签不能独立证明共识最终性。
+
+指定 `"checkPending":true` 后，节点若报告交易仍在等待打包，服务会读取原始签名交易并核对链、签名人、哈希、目标代币、授权调用和费用字段，再检查回执是否在查询期间出现。通过后返回 `PENDING`。`pending` 内的 `nonce`、`gasLimit`、`maxFeePerGas` 和 `maxPriorityFeePerGas` 均为十进制字符串。费用上限不表示已扣款。未查到交易时仍返回 `NOT_OBSERVED`。如果同时要求存储证明或 finalized 标签覆盖，未收录时查询会失败。
+
+已收录时，`checkPending` 会让 `settlement` 同时返回签名费用上限。要复查调费交易，分别提供原交易和新交易的哈希，每次都要核对同一付款人、同一授权条款和签名中的 nonce。没有原交易的验签记录时，单凭授权文件不能判断两笔交易是替换关系。Router 不在授权回执中返回或保存签名原文。
 
 #### Avalanche 兑换回执
 

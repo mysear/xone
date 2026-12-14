@@ -7,12 +7,13 @@ import {receiptSamples} from './lfj-approval-receipt-fixture.mjs';
 const {chromium}=createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE||'playwright');
 const origin='http://127.0.0.1:18577';
 const rows=await receiptSamples();
+const pendingRows=await receiptSamples(true);
 const browser=await chromium.launch({headless:true,channel:process.env.XONE_CHROME_CHANNEL||'chrome'});
 try{
   const page=await browser.newPage({serviceWorkers:'block'});
   page.setDefaultTimeout(8000);
   const unexpected=[];
-  let expected,requests=0,hold;
+  let expected,requests=0,hold,queue=[];
   page.on('pageerror',e=>unexpected.push(e.message));
   await page.route('**/*',async route=>{
     const req=route.request(),url=new URL(req.url());
@@ -28,7 +29,7 @@ try{
        expected && isDeepStrictEqual(req.postDataJSON(),expected.request)){
       requests++;
       const {response}=expected;
-      expected=null;
+      expected=queue.shift();
       if(hold){
         hold.seen();
         await hold.promise;
@@ -76,7 +77,69 @@ try{
     }
   }
   assert.equal(requests,8);
+  for(const route of ['single','mixed']){
+    const get=mode=>pendingRows.find(r=>r.route===route && r.mode===mode);
+    const original=get('pending'),unseen=get('unseen'),candidate=get('replacedPending'),settled=get('replaced');
+    const query=async(sequence,match)=>{
+      const count=requests;
+      [expected,...queue]=sequence;
+      await field('Consent').check();
+      await field('Check').click();
+      await field('Status').filter({hasText:match}).waitFor();
+      assert.equal(requests-count,sequence.length);
+      assert(await field('Check').isDisabled());
+      return field('Status').innerText();
+    };
+    await field('Clear').click();
+    await upload(original.pkg);
+    await field('Terms').filter({hasText:original.pkg.spender}).waitFor();
+    await field('Hash').fill(original.request.transactionHash);
+    await field('LfjPending').check();
+    await field('LfjWitness').check();
+    await query([unseen],'NOT_OBSERVED');
+    assert(await field('LfjReplacement').isDisabled());
+    await query([original],'PENDING');
+    await field('Consent').check();
+    await field('LfjReplacement').fill(original.request.transactionHash);
+    assert(await field('Consent').isDisabled());
+    await field('LfjReplacement').fill(settled.request.transactionHash);
+    assert(await field('Check').isDisabled());
+    assert((await field('ConsentText').innerText()).includes('替换哈希'));
+    const wrong=structuredClone(candidate);
+    wrong.response.pending.nonce='9';
+    await query([original,wrong],'核账未通过');
+    await query([unseen,candidate,original],'核账未通过');
+    const waiting=await query([original,candidate,original,candidate],'调费替换候选');
+    assert(waiting.includes('无法确认替换') && !waiting.includes('SUCCESS'));
+    const success=await query([unseen,settled,unseen,settled],'SUCCESS');
+    assert(success.includes('NOT_OBSERVED') && success.includes(original.request.transactionHash) &&
+      success.includes(settled.request.transactionHash) && success.includes('费率已变化'));
+    await field('LfjFinality').check();
+    const {anchorNumber,anchorHash}=settled.response.receiptCommitment;
+    const withFinality=(offset,byte)=>{
+      const sample=structuredClone(settled);
+      sample.request.checkFinality=true;
+      sample.response.finality={anchorNumber,anchorHash,finalizedTagCoversAnchor:true,
+        commonNumber:'0x'+(BigInt(anchorNumber)+offset).toString(16),commonHash:'0x'+byte.repeat(32)};
+      return sample;
+    };
+    const earlier=withFinality(1n,'ae'),later=withFinality(2n,'bf');
+    await query([unseen,later,unseen,earlier],'核账未通过');
+    await query([unseen,earlier,unseen,withFinality(1n,'cf')],'核账未通过');
+    const advanced=await query([unseen,earlier,unseen,later],'SUCCESS');
+    assert(advanced.includes('共同高度 '+BigInt(later.response.finality.commonNumber)));
+    await field('LfjFinality').uncheck();
+    await query([unseen,candidate,unseen,candidate],'收录发生变化');
+    assert(await field('LfjReplacement').isDisabled());
+    await query([original],'PENDING');
+    await field('LfjWitness').uncheck();
+    assert(await field('LfjReplacement').isDisabled());
+  }
   const absent=rows.find(r=>r.route==='mixed' && r.mode==='absent');
+  await field('Clear').click();
+  await upload(absent.pkg);
+  await field('Terms').filter({hasText:absent.pkg.spender}).waitFor();
+  await field('Hash').fill(absent.request.transactionHash);
   expected={...absent,response:{...absent.response,owner:absent.pkg.spender}};
   await field('Consent').check();
   await field('Check').click();
@@ -95,5 +158,5 @@ try{
   await field('Clear').click();
   assert(await field('Lfj').isHidden() && await field('WitnessEnabled').isVisible());
   assert.deepEqual(unexpected,[]);
-  console.log('LFJ approval receipts: 8 browser checks, consent, mismatch rejection and cancellation passed.');
+  console.log('LFJ approval receipts: both routes, pending, repricing, reorg, consent, mismatch and cancellation passed.');
 }finally{await browser.close();}

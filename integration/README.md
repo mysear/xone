@@ -634,6 +634,8 @@ LFJ 单池和双跳签名专项还会用同一批临时交易验证 `POST /v1/tr
 
 浏览器测试核对最新区块预检返回的报价、执行器及授权金额。下载的调用在隔离的 Ganache 账本上使用归档代币合约执行。测试使用受控余额和授权，不提供主网资金证明。
 
+单池和双跳回放共生成 11 组、88 份授权回执样本。调费场景先验签原待打包交易，再核对替换交易的序号、调用和费用。浏览器分别检查共同 finalized 高度正常推进、倒退和同高哈希冲突。
+
 在仓库根目录执行 `export XONE_EVM_HISTORY_CHECK="$PWD/frontend/test/evm-history-contract.mjs"` 后运行上述 Avalanche 单池、双跳和下文 Base 签名专项，可同时检查前端与 Router 的数据格式。测试从日志列表选出成交记录，将交易哈希和绑定摘要交给对应的单笔回执接口，再通过标准输入把两次接口响应交给页面使用的校验与展示函数。浏览器交互可另用 `node frontend/test/evm-history-browser.mjs` 检查，浏览器用例采用受控响应。
 
 要把核签时的预览与同一笔回执对照，需同时设置上述 `XONE_EVM_REGISTRATION_CHECK` 和 `XONE_EVM_HISTORY_CHECK`，并在每组专项启动前单独执行 `export XONE_EVM_RECONCILIATION_DIR="$(mktemp -d)"`。临时目录以交易哈希和绑定摘要索引公开的核账字段，不写入交易原文。测试重启 Router 后按同一组键查询，先核对待打包交易，再核对收录后的结算与费用。列表和带证明的回放使用独立日志，分别从登记状态复核。

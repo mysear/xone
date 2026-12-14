@@ -3684,8 +3684,15 @@ function requireReceipt(ok){
 
 // This endpoint rechecks the signed approval call, not the originating quote.
 // Match all requested evidence before rendering any success or fee information.
-export function lfjApprovalReceiptText(result,request){
-  const {checkWitness,checkFinality,checkTokenProof,...call}=request;
+function lfjApprovalTerms({nonce,gasLimit,maxFeePerGas,maxPriorityFeePerGas}){
+  requireReceipt(unsigned64(nonce) && unsigned64(gasLimit) && BigInt(gasLimit)>=21000n &&
+    [maxFeePerGas,maxPriorityFeePerGas].every(isAmount) &&
+    BigInt(maxPriorityFeePerGas)<=BigInt(maxFeePerGas) && BigInt(gasLimit)*BigInt(maxFeePerGas)<1n<<256n);
+  return {nonce,gasLimit,maxFeePerGas,maxPriorityFeePerGas};
+}
+
+export function lfjApprovalReceiptText(result,request,original=null){
+  const {checkWitness,checkFinality,checkTokenProof,checkPending=false,...call}=request;
   const {status,settlement:s,blockHash,blockNumber,transactionIndex,
     receiptCommitment:c,finality:f,tokenProof:p}=result;
   const expected={...call,chainKey:'evm:43114',genesisHash:avalancheGenesis,status,blockHash,blockNumber,
@@ -3696,10 +3703,40 @@ export function lfjApprovalReceiptText(result,request){
     expected.witness={sources:2,matched:true};
     lines.push('Router 双节点复核一致');
   }
+  if(checkPending)expected.pending=null;
+  if(original){
+    // The first pending observation belongs to this panel only. An unseen
+    // second hash conveys neither a signed nonce nor a replacement.
+    requireReceipt(checkPending && original.status==='PENDING' &&
+      ['owner','token','spender','amount','executionAdapterVersion'].every(k=>original[k]===call[k]) &&
+      Boolean(original.witness)===checkWitness);
+    if(status!=='NOT_OBSERVED'){
+      const terms=lfjApprovalTerms(result.pending??s);
+      if(original.transactionHash===call.transactionHash){
+        requireReceipt(sameJson(original.pending,terms));
+      }else{
+        requireReceipt(terms.nonce===original.pending.nonce &&
+          (terms.maxFeePerGas!==original.pending.maxFeePerGas ||
+           terms.maxPriorityFeePerGas!==original.pending.maxPriorityFeePerGas));
+        lines.push('相同授权调用与 nonce，费率已变化。'+(status==='PENDING'?'仍待打包，无法确认替换。':''));
+      }
+    }
+  }
+  if(status==='PENDING'){
+    requireReceipt(checkPending && !checkFinality && !checkTokenProof && s===null &&
+      blockHash===null && blockNumber===null && transactionIndex===null);
+    const terms=lfjApprovalTerms(result.pending);
+    expected.pending=terms;
+    requireReceipt(sameJson(result,expected));
+    return [...lines,'Router 已核对签名 · nonce '+terms.nonce+' · Gas 上限 '+terms.gasLimit,
+      '最高单价 '+terms.maxFeePerGas+' · 优先费上限 '+terms.maxPriorityFeePerGas+' wei/Gas',
+      '尚无收录回执，不能确认授权生效。请勿重复提交。'].join('\n');
+  }
   if(status==='NOT_OBSERVED'){
     requireReceipt(!checkFinality && !checkTokenProof && s===null && blockHash===null && blockNumber===null &&
       transactionIndex===null && sameJson(result,expected));
-    return [...lines,'暂未查到授权回执，无法确认交易是否待打包。请稍后重查，勿重复提交。'].join('\n');
+    return [...lines,checkPending?'节点未查到回执或待打包交易，不能断定交易已丢弃或替换。':
+      '暂未查到授权回执，无法确认交易是否待打包。请稍后重查，勿重复提交。'].join('\n');
   }
   requireReceipt(['SUCCESS','REVERTED'].includes(status) && evmHash(blockHash) &&
     blockQuantity(blockNumber) && BigInt(blockNumber)>0n && blockQuantity(transactionIndex) &&
@@ -3708,6 +3745,11 @@ export function lfjApprovalReceiptText(result,request){
     BigInt(s.gasUsed)*BigInt(s.effectiveGasPrice)===BigInt(s.fee));
   expected.settlement={nonce:s.nonce,gasUsed:s.gasUsed,effectiveGasPrice:s.effectiveGasPrice,
     fee:s.fee,allowanceAfter:s.allowanceAfter};
+  if(checkPending){
+    Object.assign(expected.settlement,lfjApprovalTerms(s));
+    requireReceipt(BigInt(s.gasUsed)<=BigInt(s.gasLimit) && BigInt(s.effectiveGasPrice)<=BigInt(s.maxFeePerGas));
+    lines.push('Gas 上限 '+s.gasLimit+' · 最高单价 '+s.maxFeePerGas+' · 优先费上限 '+s.maxPriorityFeePerGas+' wei/Gas');
+  }
   requireReceipt([c.windowStart,c.windowEnd,c.anchorNumber].every(blockQuantity) &&
     evmHash(c.anchorHash) && evmHash(c.receiptsRoot));
   const height=BigInt(blockNumber),anchor=BigInt(c.anchorNumber);

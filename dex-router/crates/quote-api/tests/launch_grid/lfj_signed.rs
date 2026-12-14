@@ -28,7 +28,7 @@ pub(super) struct Case {
     // Sign the preceding ERC-20 call with the same ephemeral owner. Never
     // serialize these wires into the swap VM input or the browser fixtures.
     #[serde(skip)]
-    pub approvals: [String; 3],
+    pub approvals: [String; 4],
 }
 
 pub(super) const SINGLE_CAP: u64 = 10_000_000_000;
@@ -39,6 +39,10 @@ pub(super) fn fees(cap: u64) -> Value {
 }
 
 pub(super) fn request(key: &SecretKey, latest: &Value, nonce: u64, cap: u64) -> Value {
+    sign(key, latest, nonce, cap, 100_000_000)
+}
+
+fn sign(key: &SecretKey, latest: &Value, nonce: u64, cap: u64, tip: u64) -> Value {
     let envelope = |fields: &[u8]| {
         let mut bytes = vec![2];
         alloy_rlp::Header {
@@ -50,7 +54,7 @@ pub(super) fn request(key: &SecretKey, latest: &Value, nonce: u64, cap: u64) -> 
         bytes
     };
     let mut fields = Vec::new();
-    for n in [43114, nonce, 100_000_000, cap, 600_000] {
+    for n in [43114, nonce, tip, cap, 600_000] {
         n.encode(&mut fields);
     }
     let bytes = |k: &str| hex::decode(&latest["transaction"][k].as_str().unwrap()[2..]).unwrap();
@@ -79,7 +83,9 @@ pub(super) fn request(key: &SecretKey, latest: &Value, nonce: u64, cap: u64) -> 
         n[n.iter().position(|b| *b != 0).unwrap()..].encode(&mut fields);
     }
     let wire = envelope(&fields);
-    json!({"fees":fees(expected_cap),"bindingHash":latest["bindingHash"],
+    let mut params = fees(expected_cap);
+    params["maxPriorityFeePerGas"] = json!(tip.to_string());
+    json!({"fees":params,"bindingHash":latest["bindingHash"],
         "transactionHash":format!("{:#x}",keccak256(&wire)),"signedTransaction":format!("0x{}",hex::encode(wire))})
 }
 
@@ -181,13 +187,14 @@ pub(super) async fn verify(
         .unwrap()
         .parse::<u128>()
         .unwrap();
-    // The last wire is only for a same-block partial spend control.
-    let approvals = [input, 0, input + 1].map(|amount| {
+    // Grant, reset, same-block partial spend, and a replacement grant. The
+    // replacement keeps the owner, calldata and nonce but doubles both caps.
+    let approvals = [(input, 1), (0, 1), (input + 1, 1), (input, 2)].map(|(amount, scale)| {
         let spender = &approval["spender"].as_str().unwrap()[2..];
         let call = json!({"transaction":{"to":approval["token"],
             "data":format!("0x095ea7b3{spender:0>64}{amount:064x}")},
-            "lfjFees":{"maxFeePerGas":cap.to_string()}});
-        request(key, &call, 8, cap)["signedTransaction"]
+            "lfjFees":{"maxFeePerGas":(cap * scale).to_string()}});
+        sign(key, &call, 8, cap * scale, 100_000_000 * scale)["signedTransaction"]
             .as_str()
             .unwrap()
             .to_owned()

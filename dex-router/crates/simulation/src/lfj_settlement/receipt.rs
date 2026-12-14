@@ -226,6 +226,15 @@ struct SignedTerms {
     priority: Amount,
 }
 
+impl SignedTerms {
+    fn summary(&self) -> Value {
+        json!({
+            "nonce": self.nonce.to_string(), "gasLimit": self.gas_limit.to_string(),
+            "maxFeePerGas": self.cap, "maxPriorityFeePerGas": self.priority
+        })
+    }
+}
+
 fn signed_terms(
     tx: &Transaction,
     intrinsic: u64,
@@ -262,23 +271,18 @@ fn signed_terms(
 /// Authenticate the pending wire against the same call as an included swap.
 /// Signed fee limits imply neither inclusion nor an actual execution charge.
 pub fn reconcile_pending(tx_hash: &str, wire: &str, binding: &Value) -> Result<Value> {
+    let route = route(binding).map_err(|_| bad())?;
+    pending_terms(&route.swap.tx, route.swap.intrinsic, tx_hash, wire)
+}
+
+fn pending_terms(tx: &Transaction, intrinsic: u64, tx_hash: &str, wire: &str) -> Result<Value> {
     if tx_hash.len() != 66 || wire.len() > 2 + 2 * MAX_SWAP_WIRE {
         return Err(bad());
     }
     let bytes = hex::decode(digits(&json!(wire))?).map_err(|_| bad())?;
-    let route = route(binding).map_err(|_| bad())?;
-    let terms = signed_terms(
-        &route.swap.tx,
-        route.swap.intrinsic,
-        &json!(tx_hash),
-        &bytes,
-    )
-    .map_err(|_| bad())?;
+    let terms = signed_terms(tx, intrinsic, &json!(tx_hash), &bytes).map_err(|_| bad())?;
     evm_native_cost::reserve(terms.gas_limit, &terms.cap).map_err(|_| bad())?;
-    Ok(json!({
-        "nonce": terms.nonce.to_string(), "gasLimit": terms.gas_limit.to_string(),
-        "maxFeePerGas": terms.cap, "maxPriorityFeePerGas": terms.priority
-    }))
+    Ok(terms.summary())
 }
 
 /// Reconcile an included external swap. Expired transactions can revert
@@ -298,25 +302,26 @@ fn included(
     wire: &[u8],
     tx: &Transaction,
     intrinsic: u64,
-) -> Result<(bool, u64, u64, evm_native_cost::NativeCost)> {
+) -> Result<(bool, SignedTerms, u64, evm_native_cost::NativeCost)> {
     let index = usize::try_from(number(&receipt["transactionIndex"])?).map_err(|_| bad())?;
     let success = match text(&receipt["status"])? {
         "0x1" => true,
         "0x0" => false,
         _ => return Err(bad()),
     };
-    let SignedTerms {
-        nonce,
-        gas_limit,
-        cap,
-        priority,
-    } = signed_terms(tx, intrinsic, &receipt["transactionHash"], wire)?;
+    let terms = signed_terms(tx, intrinsic, &receipt["transactionHash"], wire)?;
     let gas = number(&receipt["gasUsed"])?;
     let timestamp = number(&block["timestamp"])?;
     let cumulative = number(&receipt["cumulativeGasUsed"])?;
     let previous = cumulative.checked_sub(gas).ok_or_else(bad)?;
     let base = quantity(&block["baseFeePerGas"])?;
-    let cost = evm_native_cost::measured_native_cost(gas, gas_limit, &base, &cap, Some(&priority))?;
+    let cost = evm_native_cost::measured_native_cost(
+        gas,
+        terms.gas_limit,
+        &base,
+        &terms.cap,
+        Some(&terms.priority),
+    )?;
     if block["transactions"][index] != receipt["transactionHash"]
         || block["hash"] != receipt["blockHash"]
         || block["number"] != receipt["blockNumber"]
@@ -326,7 +331,7 @@ fn included(
         || !matches!(receipt.get("contractAddress"), Some(Value::Null))
         || gas < intrinsic
         || (index == 0) != (previous == 0)
-        || previous.checked_add(gas_limit).ok_or_else(bad)? > number(&block["gasLimit"])?
+        || previous.checked_add(terms.gas_limit).ok_or_else(bad)? > number(&block["gasLimit"])?
         // Under Helicon SAE the transaction block's gasUsed does not
         // bound its receipts. The caller verifies the settling window.
         || (timestamp < HELICON && cumulative > number(&block["gasUsed"])?)
@@ -334,61 +339,96 @@ fn included(
     {
         return Err(bad());
     }
-    Ok((success, nonce, gas, cost))
+    Ok((success, terms, gas, cost))
 }
 
-/// Match the signed approve calldata, receipt and sole allowed event. The
-/// block-end allowance is a separate read because later swaps can consume it.
-pub fn reconcile_approval(
-    block: &Value,
-    receipt: &Value,
-    wire: &[u8],
-    owner: &str,
-    token: &str,
-    spender: &str,
-    amount: &Amount,
-) -> Result<(bool, Value)> {
-    for address in [owner, token, spender] {
-        super::validate_address(address)?;
-    }
-    let mut abi = Vec::with_capacity(68);
-    abi.extend_from_slice(&keccak256(b"approve(address,uint256)")[..4]);
-    abi.extend_from_slice(&[0; 12]);
-    abi.extend_from_slice(&data::<20>(&json!(spender))?);
-    abi.extend_from_slice(&amount.to_be_bytes()?);
-    let tx = Transaction {
-        chain_key: "evm:43114".into(),
-        from: owner.into(),
-        to: token.into(),
-        data: format!("0x{}", hex::encode(&abi)),
-        value: Amount::zero(),
-    };
-    let (success, nonce, gas, cost) = included(block, receipt, wire, &tx, super::intrinsic(&abi))?;
-    match (
-        success,
-        receipt["logs"].as_array().ok_or_else(bad)?.as_slice(),
-    ) {
-        (true, [log]) => {
-            let mut next = number(&log["logIndex"])?;
-            indexed_log(receipt, log, (token, owner, spender), APPROVAL, &mut next)?;
-            if data::<32>(&log["data"])? != amount.to_be_bytes()? {
-                return Err(bad());
-            }
+/// A single ABI encoding for matching both pending and mined approvals.
+pub struct ApprovalCall<'a> {
+    tx: Transaction,
+    intrinsic: u64,
+    spender: &'a str,
+    amount: &'a Amount,
+}
+
+impl<'a> ApprovalCall<'a> {
+    pub fn new(owner: &str, token: &str, spender: &'a str, amount: &'a Amount) -> Result<Self> {
+        for address in [owner, token, spender] {
+            super::validate_address(address)?;
         }
-        (false, []) => {}
-        _ => return Err(bad()),
+        let mut abi = Vec::with_capacity(68);
+        abi.extend_from_slice(&keccak256(b"approve(address,uint256)")[..4]);
+        abi.extend_from_slice(&[0; 12]);
+        abi.extend_from_slice(&data::<20>(&json!(spender))?);
+        abi.extend_from_slice(&amount.to_be_bytes()?);
+        let tx = Transaction {
+            chain_key: "evm:43114".into(),
+            from: owner.into(),
+            to: token.into(),
+            data: format!("0x{}", hex::encode(&abi)),
+            value: Amount::zero(),
+        };
+        Ok(Self {
+            tx,
+            intrinsic: super::intrinsic(&abi),
+            spender,
+            amount,
+        })
     }
-    Ok((
-        success,
-        json!({"nonce":nonce.to_string(),"gasUsed":gas.to_string(),
-        "effectiveGasPrice":cost.effective_gas_price,"fee":cost.execution_fee}),
-    ))
+
+    pub fn transaction(&self) -> &Transaction {
+        &self.tx
+    }
+
+    pub fn pending(&self, hash: &str, wire: &str) -> Result<Value> {
+        pending_terms(&self.tx, self.intrinsic, hash, wire)
+    }
+
+    /// Match the signed approve calldata, receipt and sole allowed event. The
+    /// block-end allowance is a separate read because later swaps can consume it.
+    pub fn included(
+        &self,
+        block: &Value,
+        receipt: &Value,
+        wire: &[u8],
+        include_terms: bool,
+    ) -> Result<(bool, Value)> {
+        let (success, terms, gas, cost) = included(block, receipt, wire, &self.tx, self.intrinsic)?;
+        match (
+            success,
+            receipt["logs"].as_array().ok_or_else(bad)?.as_slice(),
+        ) {
+            (true, [log]) => {
+                let mut next = number(&log["logIndex"])?;
+                indexed_log(
+                    receipt,
+                    log,
+                    (&self.tx.to, &self.tx.from, self.spender),
+                    APPROVAL,
+                    &mut next,
+                )?;
+                if data::<32>(&log["data"])? != self.amount.to_be_bytes()? {
+                    return Err(bad());
+                }
+            }
+            (false, []) => {}
+            _ => return Err(bad()),
+        }
+        let mut settlement = if include_terms {
+            terms.summary()
+        } else {
+            json!({"nonce":terms.nonce.to_string()})
+        };
+        settlement["gasUsed"] = json!(gas.to_string());
+        settlement["effectiveGasPrice"] = json!(cost.effective_gas_price);
+        settlement["fee"] = json!(cost.execution_fee);
+        Ok((success, settlement))
+    }
 }
 
 fn check(block: &Value, receipt: &Value, wire: &[u8], binding: &Value) -> Result<Value> {
     let mut route = route(binding)?;
     let swap = &route.swap;
-    let (success, nonce, gas, cost) = included(block, receipt, wire, &swap.tx, swap.intrinsic)?;
+    let (success, terms, gas, cost) = included(block, receipt, wire, &swap.tx, swap.intrinsic)?;
     if success && number(&block["timestamp"])? > swap.deadline {
         return Err(bad());
     }
@@ -415,7 +455,7 @@ fn check(block: &Value, receipt: &Value, wire: &[u8], binding: &Value) -> Result
         "spent": if success { route.swap.input } else { Amount::zero() },
         "received": if success { route.swap.output } else { Amount::zero() },
         "intermediateDelivered": mid.delivered, "intermediateSpent": mid.spent,
-        "intermediateSurplus": mid.surplus, "nonce": nonce.to_string(),
+        "intermediateSurplus": mid.surplus, "nonce": terms.nonce.to_string(),
         "gasUsed": gas.to_string(), "effectiveGasPrice": cost.effective_gas_price, "nativeFee": cost.execution_fee
     }))
 }

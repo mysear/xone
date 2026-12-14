@@ -2455,17 +2455,34 @@ function bindApprovalReceipt(){
   const consentText=$('evmApprovalReceiptConsentText'),singleText=consentText.textContent;
   const lfj=$('evmApprovalReceiptLfj'),peer=$('evmApprovalReceiptLfjWitness');
   const coverage=$('evmApprovalReceiptLfjFinality'),proof=$('evmApprovalReceiptLfjProof');
+  const pending=$('evmApprovalReceiptLfjPending'),replacement=$('evmApprovalReceiptLfjReplacement');
+  const prior=$('evmApprovalReceiptLfjPrior');
+  let original=null,lastInclusion=null;
   let source=null,active=null,previous=null,approved=null;
   const txHash=()=>hash.value.trim().toLowerCase();
   const viaRouter=()=>source?.pkg?.chainKey==='evm:43114';
-  const checks=()=>({checkWitness:peer.checked,checkFinality:coverage.checked,checkTokenProof:proof.checked});
+  const checks=()=>({checkWitness:peer.checked,checkFinality:coverage.checked,checkTokenProof:proof.checked,
+    checkPending:pending.checked});
+  const otherHash=()=>replacement.value.trim().toLowerCase();
+  function clearOriginal(){
+    original=lastInclusion=null;
+    replacement.value=prior.textContent='';
+    replacement.disabled=true;
+  }
+  function hasOriginal(){
+    return original && original.item===source && original.connection===connectionRevision &&
+      original.result.transactionHash===txHash() && Boolean(original.result.witness)===peer.checked && pending.checked;
+  }
   function routerReady(){
     return window.isSecureContext && connectionRevision.key===connectionKey() && registrationRouter();
   }
   function controls(){
     height.disabled=blockHash.disabled=!dual.checked || previous?.pendingNonce===undefined;
     if(height.disabled) height.value=blockHash.value='';
+    if(!hasOriginal())clearOriginal();
+    const other=otherHash();
     consent.disabled=!!active || !source?.pkg || (viaRouter()?!routerReady():dual.checked && !url.value.trim()) ||
+      (other && (other===txHash() || !/^0x[0-9a-f]{64}$/.test(other) || !BigInt(other))) ||
       !/^0x[0-9a-f]{64}$/.test(txHash()) || !BigInt(txHash());
     button.disabled=consent.disabled || !consent.checked;
   }
@@ -2494,14 +2511,17 @@ function bindApprovalReceipt(){
       url.value='';
       if(coverage.checked)peer.checked=true;
       peer.disabled=coverage.checked;
+      if(!hasOriginal())clearOriginal();
       const address=routerReady();
       consentText.textContent=address
-        ? '我同意向管理员 Router '+address+' 发送交易哈希、付款人、卖币合约、授权对象、金额、执行器版本和检查选项。仅只读核账，不上传原文件、不签名、不广播。'
+        ? '我同意向管理员 Router '+address+' 发送交易哈希、付款人、卖币合约、授权对象、金额、执行器版本和检查选项。'+
+          (otherHash()?'先复查原交易，仍待打包或未见时查询替换哈希并复查两笔结果。额度证明和 finalized 检查仅用于替换交易。':'')+
+          '仅只读核账，不上传原文件、不签名、不广播。'
         : '请使用安全连接并确认 HTTPS 或本机 Router 地址和管理员令牌。';
       reset();
       return;
     }
-    peer.disabled=peer.checked=coverage.checked=proof.checked=false;
+    peer.disabled=peer.checked=coverage.checked=proof.checked=pending.checked=false;
     if(!dual.checked){
       url.value='';
       finalized.checked=false;
@@ -2512,10 +2532,10 @@ function bindApprovalReceipt(){
     reset();
   }
   for(const input of [dual,url,finalized,height,blockHash]) input.addEventListener('input',witnessChanged);
-  for(const field of [peer,coverage,proof])field.addEventListener('input',witnessChanged);
+  for(const field of [peer,coverage,proof,pending,replacement])field.addEventListener('input',witnessChanged);
   for(const field of [apiBase,$('apiToken')]){
-    field.addEventListener('input',()=>{if(viaRouter())witnessChanged();});
-    field.addEventListener('change',()=>{if(viaRouter())queueMicrotask(witnessChanged);});
+    field.addEventListener('input',()=>{if(viaRouter()){clearOriginal();witnessChanged();}});
+    field.addEventListener('change',()=>{if(viaRouter()){clearOriginal();queueMicrotask(witnessChanged);}});
   }
   function clear(){
     file.value=hash.value=terms.textContent='';
@@ -2526,9 +2546,9 @@ function bindApprovalReceipt(){
   $('evmApprovalReceiptClear').addEventListener('click',clear);
   panel.addEventListener('toggle',()=>{if(!panel.open) clear();});
   window.addEventListener('pagehide',clear);
-  hash.addEventListener('input',()=>{previous=null;reset();});
+  hash.addEventListener('input',()=>{previous=null;clearOriginal();if(viaRouter())witnessChanged();else reset();});
   consent.addEventListener('change',()=>{
-    approved=consent.checked && viaRouter()?{connection:connectionRevision,id:txHash(),checks:checks()}:null;
+    approved=consent.checked && viaRouter()?{connection:connectionRevision,id:txHash(),checks:checks(),other:otherHash(),original}:null;
     controls();
   });
   file.addEventListener('input',async()=>{
@@ -2560,7 +2580,8 @@ function bindApprovalReceipt(){
     const item=source,approval=approved;
     const current=()=>approval && approved===approval && panel.open && consent.checked && item===source &&
       item.file===file.files[0] && approval.connection===connectionRevision && routerReady() &&
-      approval.id===txHash() && JSON.stringify(approval.checks)===JSON.stringify(checks());
+      approval.id===txHash() && JSON.stringify(approval.checks)===JSON.stringify(checks()) &&
+      approval.other===otherHash() && original===approval.original && (!approval.other || hasOriginal());
     if(!current())return reset('核账条件已变化，请重新确认。');
     const attempt={controller:new AbortController()};
     active=attempt;
@@ -2570,13 +2591,57 @@ function bindApprovalReceipt(){
       if(active===attempt)reset('查询超时，请稍后复查。勿重复提交。');
     },65000);
     try{
-      const body=item.request(item.pkg,approval.id,approval.checks);
-      const result=await request('/v1/transactions/lfj/approval-receipt',{
-        method:'POST',body:JSON.stringify(body),signal:attempt.controller.signal,isCurrent:current
-      });
-      if(active!==attempt)return;
-      if(!current())return reset('核账条件已变化，请重新确认。');
-      reset(lfjApprovalReceiptText(result,body));
+      const read=async(id,flags)=>{
+        if(!current())throw new Error();
+        const body=item.request(item.pkg,id,flags);
+        const result=await request('/v1/transactions/lfj/approval-receipt',{
+          method:'POST',body:JSON.stringify(body),signal:attempt.controller.signal,isCurrent:current
+        });
+        if(!current())throw new Error();
+        return {result,text:lfjApprovalReceiptText(result,body,original?.result)};
+      };
+      const {id,other,checks:flags}=approval;
+      const firstFlags=other?{...flags,checkFinality:false,checkTokenProof:false}:flags;
+      const first=await read(id,firstFlags);
+      if(!current())return;
+      if(first.result.settlement){
+        clearOriginal();
+        witnessChanged();
+        return reset(first.text+(other?'\n原交易已收录，未查询替换哈希。请按原哈希重新核对所需证明。':''));
+      }
+      if(!other){
+        if(first.result.status==='PENDING'){
+          original={item,connection:approval.connection,result:first.result};
+          replacement.disabled=false;
+          prior.textContent='已验签原待打包交易 '+id+' · nonce '+first.result.pending.nonce;
+        }
+        return reset(first.text);
+      }
+      const second=await read(other,flags);
+      // A transaction can be mined or disappear between independent lookups.
+      // Never combine a stale original with a newer candidate receipt.
+      const recheck=async(observed,key,options)=>{
+        const again=await read(key,options);
+        const expected={...observed.result};
+        const prior=expected.finality,next=again.result.finality;
+        // Both reads validated the proof. Only the common finalized head may advance.
+        if(prior && next && BigInt(next.commonNumber)>BigInt(prior.commonNumber) &&
+          next.commonHash!==prior.commonHash){
+          expected.finality={...prior,commonNumber:next.commonNumber,commonHash:next.commonHash};
+        }
+        if(encodeTransactionTemplate(expected)!==encodeTransactionTemplate(again.result))throw new Error();
+        return again;
+      };
+      await recheck(first,id,firstFlags);
+      const latest=await recheck(second,other,flags);
+      if(!current())return;
+      if(lastInclusion?.transactionHash===other && lastInclusion.blockHash!==latest.result.blockHash){
+        clearOriginal();
+        witnessChanged();
+        return reset('替换交易收录发生变化，已清除对照记录。请重新核账，勿重复提交。');
+      }
+      if(latest.result.settlement)lastInclusion=latest.result;
+      reset('原交易\n'+first.text+'\n调费替换候选\n'+latest.text);
     }catch{
       if(active===attempt)reset('Avalanche 核账未通过。请检查 Router 管理员权限、交易哈希和节点证明支持。未降低核验要求，勿重复提交。');
     }

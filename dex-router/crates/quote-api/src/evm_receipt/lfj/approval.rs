@@ -2,8 +2,8 @@
 //! binding or a quote. Expiry does not prevent checking a historical receipt.
 use super::{
     coreth, digest, err, failure, identity, json, proof, quantity_u64, read_execution_request,
-    receipt_hex, rpc, simulation_failure, witness_api, Api, Bucket, Failure, HttpError,
-    LfjSingleExecutor, Result, Value, CHAIN, INVALID, MISMATCH,
+    receipt_hex, rpc, simulation_failure, transactions, witness_api, Api, Bucket, Failure,
+    HttpError, LfjSingleExecutor, Result, Value, CHAIN, INVALID, MISMATCH,
 };
 use axum::{
     extract::{Request, State},
@@ -14,7 +14,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::time::{Duration, Instant};
 use xone_domain::{protocols::validate_address, singleton::ZERO_ADDRESS, Amount};
-use xone_simulation::lfj_settlement::reconcile_approval;
+use xone_simulation::lfj_settlement::ApprovalCall;
 
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -31,6 +31,8 @@ struct Approval {
     check_finality: bool,
     #[serde(default)]
     check_token_proof: bool,
+    #[serde(default)]
+    check_pending: bool,
 }
 
 pub(crate) async fn approval_receipt(
@@ -136,9 +138,24 @@ async fn query(
         "status":"NOT_OBSERVED","settlement":null,"blockHash":receipt["blockHash"],
         "blockNumber":receipt["blockNumber"],"transactionIndex":receipt["transactionIndex"]
     });
+    let call = ApprovalCall::new(&r.owner, &r.token, &r.spender, &r.amount)?;
+    if r.check_pending {
+        result["pending"] = Value::Null;
+    }
     if receipt.is_null() {
         if r.check_finality || r.check_token_proof {
             return Err(err(MISMATCH));
+        }
+        if r.check_pending {
+            let hash = &r.transaction_hash;
+            result["pending"] =
+                transactions::pending_call(api, CHAIN, hash, &json!(call.transaction()), |wire| {
+                    call.pending(hash, wire)
+                })
+                .await?;
+            if !result["pending"].is_null() {
+                result["status"] = json!("PENDING");
+            }
         }
         return Ok(result);
     }
@@ -151,16 +168,9 @@ async fn query(
         return Err(err(MISMATCH));
     }
     let mut proof = coreth::prove(api, &receipt).await?;
-    let (success, mut settlement) = reconcile_approval(
-        &proof.block,
-        &receipt,
-        &proof.wire,
-        &r.owner,
-        &r.token,
-        &r.spender,
-        &r.amount,
-    )
-    .map_err(|_| err(MISMATCH))?;
+    let (success, mut settlement) = call
+        .included(&proof.block, &receipt, &proof.wire, r.check_pending)
+        .map_err(|_| err(MISMATCH))?;
     let code = rpc(
         api,
         CHAIN,

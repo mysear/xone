@@ -57,12 +57,12 @@ export function validateApprovalPackage(pkg){
   return pkg;
 }
 
-export function lfjApprovalReceiptRequest(pkg,transactionHash,{checkWitness,checkFinality,checkTokenProof}){
+export function lfjApprovalReceiptRequest(pkg,transactionHash,{checkWitness,checkFinality,checkTokenProof,checkPending=false}){
   const {chainKey,owner,token,spender,amount,executionAdapterVersion}=validateApprovalPackage(pkg);
   verify(chainKey==='evm:43114' && validHash(transactionHash) &&
-    [checkWitness,checkFinality,checkTokenProof].every(v=>typeof v==='boolean'));
+    [checkWitness,checkFinality,checkTokenProof,checkPending].every(v=>typeof v==='boolean'));
   return {transactionHash,owner,token,spender,amount,executionAdapterVersion,
-    checkWitness:checkWitness||checkFinality,checkFinality,checkTokenProof};
+    checkWitness:checkWitness||checkFinality,checkFinality,checkTokenProof,...(checkPending?{checkPending}:{})};
 }
 
 function signedCall(tx,expected,hash){

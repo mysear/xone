@@ -372,7 +372,12 @@ fn mined(
     let mut r = obs["receipt"].clone();
     let tx_hash = r["transactionHash"].clone();
     let gas = number(&r["gasUsed"]);
-    let price = number(&block["baseFeePerGas"]) + 100_000_000;
+    let tip = case.latest["lfjFees"]["maxPriorityFeePerGas"]
+        .as_str()
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    let price = number(&block["baseFeePerGas"]) + tip;
     r["effectiveGasPrice"] = hex_num(if s == WrongFee { price + 1 } else { price });
     r["blockNumber"] = hex_num(height);
     if s != Archived && r["status"] == "0x1" {

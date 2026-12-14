@@ -6,20 +6,39 @@ pub(super) const MAX_TRANSACTIONS: usize = 4096;
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 const READ_CONCURRENCY: usize = 4;
 
+pub(super) async fn pending(api: &Api, chain: &str, hash: &str, binding: &Value) -> Result<Value> {
+    pending_call(
+        api,
+        chain,
+        hash,
+        &binding["transaction"],
+        |wire| match chain {
+            "evm:43114" => xone_simulation::lfj_settlement::reconcile_pending(hash, wire, binding),
+            "evm:8453" => super::base_settlement::reconcile_pending(hash, wire, binding),
+            _ => Err(err("EVM_NODE_RECEIPT_MISMATCH")),
+        },
+    )
+    .await
+}
+
 // A node can lose the transaction or mine it between reads. Authenticate the
 // envelope independently, then reject a receipt that appeared during lookup.
-pub(super) async fn pending(api: &Api, chain: &str, hash: &str, binding: &Value) -> Result<Value> {
+pub(super) async fn pending_call(
+    api: &Api,
+    chain: &str,
+    hash: &str,
+    call: &Value,
+    reconcile: impl FnOnce(&str) -> Result<Value>,
+) -> Result<Value> {
     const MISMATCH: &str = "EVM_NODE_RECEIPT_MISMATCH";
-    type Reconcile = fn(&str, &str, &Value) -> Result<Value>;
-    let (chain_id, reconcile): (&str, Reconcile) = match chain {
-        "evm:43114" => ("0xa86a", xone_simulation::lfj_settlement::reconcile_pending),
-        "evm:8453" => ("0x2105", super::base_settlement::reconcile_pending),
+    let chain_id = match chain {
+        "evm:43114" => "0xa86a",
+        "evm:8453" => "0x2105",
         _ => return Err(err(MISMATCH)),
     };
     let tx = rpc(api, chain, "eth_getTransactionByHash", json!([hash])).await?;
     let mut summary = Value::Null;
     if !tx.is_null() {
-        let call = &binding["transaction"];
         if tx["hash"] != hash
             || tx["type"] != "0x2"
             || tx["chainId"] != chain_id
@@ -36,7 +55,7 @@ pub(super) async fn pending(api: &Api, chain: &str, hash: &str, binding: &Value)
         }
         let raw = rpc(api, chain, "eth_getRawTransactionByHash", json!([hash])).await?;
         let wire = raw.as_str().ok_or_else(|| err(MISMATCH))?;
-        summary = reconcile(hash, wire, binding).map_err(|_| err(MISMATCH))?;
+        summary = reconcile(wire).map_err(|_| err(MISMATCH))?;
         for (field, signed) in [
             ("nonce", "nonce"),
             ("gas", "gasLimit"),

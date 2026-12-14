@@ -326,6 +326,10 @@
         <legend>Avalanche LFJ · Router 只读核账</legend>
         <p class="details">仅核对指定交易哈希，需管理员权限。使用 Router 配置的节点，不调用浏览器钱包。核对收录区块和块末额度，不自动查找替换交易。双节点检查不能独立验证共识最终性。</p>
         <label class="auto-refresh"><input id="evmApprovalReceiptLfjWitness" type="checkbox" autocomplete="off" /> 使用 Router 的第二个节点复核</label>
+        <label class="auto-refresh"><input id="evmApprovalReceiptLfjPending" type="checkbox" autocomplete="off" /> 查询并验签待打包交易（无回执时不能同时要求额度证明或 finalized 覆盖）</label>
+        <label>调费替换交易哈希（可选）<input id="evmApprovalReceiptLfjReplacement" placeholder="先核对原待打包授权" autocomplete="off" spellcheck="false" disabled /></label>
+        <p class="details">先在本页查到已验签的待打包授权，再保留原哈希并填写替换哈希。仅对照同一授权调用和 nonce。更换文件、原哈希、Router、见证模式，取消待打包检查或关闭面板会清除对照记录。</p>
+        <p id="evmApprovalReceiptLfjPrior" class="details"></p>
         <label class="auto-refresh"><input id="evmApprovalReceiptLfjFinality" type="checkbox" autocomplete="off" /> 检查双节点 finalized 标签覆盖回执锚点（仅限近期已收录交易）</label>
         <label class="auto-refresh"><input id="evmApprovalReceiptLfjProof" type="checkbox" autocomplete="off" /> 要求 Coreth 代币额度存储证明（仅限结算窗口末块）</label>
       </fieldset>
