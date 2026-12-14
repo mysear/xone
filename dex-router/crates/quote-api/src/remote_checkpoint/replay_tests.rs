@@ -151,6 +151,131 @@ fn archive_object_metadata_requires_one_complete_versioned_https_response() {
 }
 
 #[tokio::test]
+async fn archive_shards_bind_every_versioned_read_in_order() {
+    let boot = super::tests::sharded_boot();
+    let f = fixture(boot.clone()).await;
+    let stored = f.state.lock().unwrap();
+    let gateway = "https://archive.example/checkpoints";
+    let catalog: Catalog = serde_json::from_slice(&stored.catalog).unwrap();
+    let manifest = &catalog.manifest;
+    let parts = manifest.parts().unwrap();
+    assert!(parts.len() >= 2);
+    let start = unix_ns().unwrap() - 1_000_000_000;
+    let read = |index: u64, name: &str, size: usize| {
+        let url = reqwest::Url::parse(&format!("{gateway}/public-v2/{}/{name}", manifest.sha256))
+            .unwrap();
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            "x-amz-request-id",
+            format!("Request-{index}").parse().unwrap(),
+        );
+        headers.insert("x-amz-id-2", "SomeAWSHostId+/=".parse().unwrap());
+        headers.insert("x-amz-version-id", "ver+1".parse().unwrap());
+        let time = start + index * 2_000_000;
+        object_read(&url, &headers, size, time, time + 1_000_000)
+    };
+    let first = read(0, "manifest.json", stored.manifest.len());
+    let reads = parts
+        .iter()
+        .enumerate()
+        .map(|(i, part)| read(i as u64 + 1, &part.name, part.size))
+        .collect::<Vec<_>>();
+    let install = |manifest_sha256, object_reads| {
+        ArchiveRecoveryAttempt {
+            manifest_sha256,
+            payload_sha256: manifest.sha256.clone(),
+            checkpoint_reference: boot.snapshot.reference.clone(),
+            checkpoint_cursor: boot.cursor.clone(),
+            started_unix_ns: start,
+            object_reads,
+        }
+        .installed(
+            &boot.snapshot.reference,
+            &boot.cursor,
+            Some("1234567890abcdef1234567890abcdef"),
+        )
+        .unwrap()
+    };
+    let complete = |observations| ArchiveObjectReads::complete(first.clone(), &parts, observations);
+    let receipt = install(catalog.manifest_sha256.clone(), complete(reads.clone()));
+    assert_eq!(receipt.version(), 3);
+    let mut body = serde_json::to_value(&receipt).unwrap();
+    let objects = &body["object_reads"];
+    assert_eq!(objects.as_object().unwrap().len(), parts.len() + 1);
+    assert_eq!(objects["manifest"], json!(first));
+    for (index, read) in reads.iter().enumerate() {
+        assert_eq!(objects[format!("shard_{index:04}")], json!(read));
+    }
+    if let Some(path) = std::env::var_os("XONE_ARCHIVE_RECEIPT_OUT") {
+        #[derive(serde::Serialize)]
+        struct Example<'a> {
+            manifest: &'a checkpoint::Manifest,
+            receipt: Value,
+            gateway_base_url: &'a str,
+        }
+        body["version"] = receipt.version().into();
+        body["scope"] = "ROUTER_ARCHIVE_RECOVERY".into();
+        body["chain_key"] = manifest.reference.block.chain_key.clone().into();
+        let config = &f.api.config;
+        body["config"] = json!({"release":config.release,"public_hash":config.public_hash,"economic_hash":config.economic_hash});
+        serde_json::to_writer(
+            std::fs::File::create_new(path).unwrap(),
+            &Example {
+                manifest,
+                receipt: body,
+                gateway_base_url: gateway,
+            },
+        )
+        .unwrap();
+    }
+
+    for mode in [
+        "missing", "short", "size", "request", "url", "overlap", "late",
+    ] {
+        let mut altered = reads.clone();
+        let last = altered.last_mut().unwrap().as_mut().unwrap();
+        match mode {
+            "missing" => altered[0] = None,
+            "short" => {
+                altered.pop();
+            }
+            "size" => last.size += 1,
+            "request" => last
+                .request_id
+                .clone_from(&first.as_ref().unwrap().request_id),
+            "url" => last
+                .url_sha256
+                .clone_from(&reads[0].as_ref().unwrap().url_sha256),
+            "overlap" => last.read_unix_ns = reads[0].as_ref().unwrap().read_unix_ns,
+            "late" => last.read_unix_ns[1] = u64::MAX,
+            _ => unreachable!(),
+        }
+        let fallback = install(catalog.manifest_sha256.clone(), complete(altered));
+        assert_eq!(fallback.version(), 1, "{mode}");
+        assert!(serde_json::to_value(fallback)
+            .unwrap()
+            .get("object_reads")
+            .is_none());
+    }
+
+    // A legacy single object above the shard threshold still has a v2 receipt.
+    let mut legacy = manifest.clone();
+    legacy.shard_sha256.clear();
+    let raw = serde_json::to_vec(&legacy).unwrap();
+    let whole = read(1, "bootstrap.pb", stored.payload.len());
+    let legacy_reads = ArchiveObjectReads::complete(
+        read(0, "manifest.json", raw.len()),
+        &legacy.parts().unwrap(),
+        vec![whole.clone()],
+    );
+    let legacy_receipt = install(hex::encode(Sha256::digest(raw)), legacy_reads);
+    assert_eq!(legacy_receipt.version(), 2);
+    let legacy_body = serde_json::to_value(legacy_receipt).unwrap();
+    assert_eq!(legacy_body["object_reads"]["payload"], json!(whole));
+    assert_eq!(legacy_body["object_reads"].as_object().unwrap().len(), 2);
+}
+
+#[tokio::test]
 #[ignore = "requires explicitly owned Kafka and exercises bounded replay before any public activation"]
 async fn older_remote_checkpoint_replays_actual_kafka_privately_then_publishes_only_attested_head()
 {

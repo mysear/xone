@@ -14,7 +14,7 @@ from parser_fis_zone_evidence import aws_time, items
 
 PROVIDER_SCOPE = 'AWS_S3_REGIONAL_VERSIONED_OBJECTS'
 HEAD_SCOPE = 'AWS_S3_HEAD_OBJECT'
-OBJECTS = {'manifest': 'manifest.json', 'payload': 'bootstrap.pb'}
+SHARD_BYTES = 1 << 20
 PROVIDER_FIELDS = {'scope', 'region', 'account_id', 'bucket', 'prefix', 'gateway_base_url', 'principal_arn',
                    'cloudtrail', 'objects', 'clock_uncertainty_ms'}
 OBSERVATION_FIELDS = {'url_sha256', 'request_id', 'host_id_sha256', 'version_id', 'storage_class', 'size', 'read_unix_ns'}
@@ -49,29 +49,50 @@ def gateway_directory(raw, payload_sha256):
     return f'https://{authority}{parsed.path}/public-v2/{payload_sha256}'
 
 
-def object_times(receipt, expected, manifest, recovery, zone, clock_ms):
+def archive_objects(manifest, pin, manifest_size):
+    """Derive ordered (object key suffix, size, digest) from the pinned public-v2 manifest."""
+    objects = {'manifest': ('manifest.json', manifest_size, pin)}
+    size = manifest['size']
+    if 'shard_sha256' not in manifest:
+        objects['payload'] = ('bootstrap.pb', size, manifest['sha256'])
+        return objects
+    hashes = manifest['shard_sha256']
+    require(isinstance(hashes, str) and SHARD_BYTES < size <= MAX_OBJECT_BYTES,
+            'FIELD_ARCHIVE_CHECKPOINT_MANIFEST')
+    pins = hashes.split(',')
+    require(len(pins) == (size + SHARD_BYTES - 1) // SHARD_BYTES
+            and all(digest(checksum) and checksum != '0' * 64 for checksum in pins),
+            'FIELD_ARCHIVE_CHECKPOINT_MANIFEST')
+    for i, checksum in enumerate(pins):
+        count = min(SHARD_BYTES, size - i * SHARD_BYTES)
+        objects[f'shard_{i:04d}'] = (f'bootstrap-{i:04d}.pb', count, checksum)
+    return objects
+
+
+def object_times(receipt, expected, objects, recovery, zone, clock_ms):
     data = receipt['object_reads']
-    require(fields(data, set(OBJECTS)), 'FIELD_ARCHIVE_PROVIDER_OBJECT_READS')
+    require(fields(data, objects.keys()), 'FIELD_ARCHIVE_PROVIDER_OBJECT_READS')
     last_end = receipt['recovery_unix_ns'][0]
     clock = clock_ms * NS_PER_MS
-    for role, leaf in OBJECTS.items():
+    request_ids = set()
+    for role, (leaf, size, _) in objects.items():
         entry = data[role]
         require(fields(entry, OBSERVATION_FIELDS) and matches(REQUEST_ID, entry['request_id'])
+                and entry['request_id'] not in request_ids
                 and digest(entry['host_id_sha256']) and entry['host_id_sha256'] != '0' * 64
                 and matches(VERSION_ID, entry['version_id']) and entry['version_id'] != 'null'
                 and ',' not in entry['version_id']
                 and (entry['storage_class'] is None or matches(r'[A-Z0-9_]{1,64}', entry['storage_class']))
-                and uint(entry['size'], 1, MAX_HEAD_BYTES if role == 'manifest' else MAX_OBJECT_BYTES)
+                and uint(entry['size'], size, size)
                 and entry['url_sha256'] == sha256(f'{expected}/{leaf}'.encode()).hexdigest(),
                 'FIELD_ARCHIVE_PROVIDER_OBJECT_READS')
+        request_ids.add(entry['request_id'])
         times = entry['read_unix_ns']
         require(isinstance(times, list) and len(times) == 2 and uint(times[0], last_end)
                 and uint(times[1], times[0] + 1, receipt['recovery_unix_ns'][1])
                 and zone[0] <= recovery[0] <= times[0] - clock < times[1] + clock <= recovery[1] <= zone[1],
                 'FIELD_ARCHIVE_PROVIDER_OBJECT_TIME')
         last_end = times[1]
-    require(data['manifest']['request_id'] != data['payload']['request_id']
-            and data['payload']['size'] == manifest['size'], 'FIELD_ARCHIVE_PROVIDER_OBJECT_READS')
     return data
 
 
@@ -140,24 +161,24 @@ def trail_access(record, policy, object_read, key, zone, recovery_clock_ms):
     return record['eventID']
 
 
-def verify_provider_archive(root, provider, receipt, manifest, recovery, zone, recovery_clock_ms):
+def verify_provider_archive(root, provider, receipt, objects, recovery, zone, recovery_clock_ms):
     """Return the corroborated placement report or an explicit missing-evidence reason."""
     require(fields(provider, PROVIDER_FIELDS) and provider['scope'] == PROVIDER_SCOPE
             and matches(REGION, provider['region']) and matches(r'[0-9]{12}', provider['account_id'])
             and matches(r'[a-z0-9][a-z0-9-]{1,61}[a-z0-9]', provider['bucket'])
             and matches(r'(?:[A-Za-z0-9_-]+/)*', provider['prefix'])
             and matches(r'arn:aws:iam::[0-9]{12}:role/[A-Za-z0-9+=,.@_/-]{1,512}', provider['principal_arn'])
-            and uint(provider['clock_uncertainty_ms'], 0, 60_000) and fields(provider['objects'], set(OBJECTS)),
+            and uint(provider['clock_uncertainty_ms'], 0, 60_000) and fields(provider['objects'], objects.keys()),
             'FIELD_ARCHIVE_PROVIDER_APPROVAL')
     expected = gateway_directory(provider['gateway_base_url'], receipt['payload_sha256'])
     if 'object_reads' not in receipt:
         return None, 'FIELD_ARCHIVE_PROVIDER_RESPONSE_IDS_MISSING'
-    reads = object_times(receipt, expected, manifest, recovery, zone, recovery_clock_ms)
+    reads = object_times(receipt, expected, objects, recovery, zone, recovery_clock_ms)
     trail_path, trail_pin = approved_input(root, provider['cloudtrail'])
     trail = items(pinned_json(trail_path, trail_pin, MAX_CLOUDTRAIL_BYTES), 'Records', 'FIELD_ARCHIVE_PROVIDER_CLOUDTRAIL')
     require(len(trail) <= MAX_PROVIDER_EVENTS, 'FIELD_ARCHIVE_PROVIDER_CLOUDTRAIL')
     storage_classes, head_pins, event_ids = {}, {}, set()
-    for role, leaf in OBJECTS.items():
+    for role, (leaf, _, expected_sha256) in objects.items():
         read = reads[role]
         key = f'{provider["prefix"]}public-v2/{receipt["payload_sha256"]}/{leaf}'
         events = [record for record in trail if record.get('requestID') == read['request_id']]
@@ -170,12 +191,11 @@ def verify_provider_archive(root, provider, receipt, manifest, recovery, zone, r
         require(event not in event_ids, 'FIELD_ARCHIVE_PROVIDER_CLOUDTRAIL')
         event_ids.add(event)
         head_path, head_pins[role] = approved_input(root, provider['objects'][role])
-        expected_sha256 = receipt[f'{role}_sha256']
         storage_classes[role] = versioned_head(pinned_json(head_path, head_pins[role], MAX_HEAD_BYTES),
                                                provider, key, read, expected_sha256)
         if storage_classes[role] is None:
             return None, 'FIELD_ARCHIVE_PROVIDER_FULL_CHECKSUM_MISSING'
-    require(len({trail_pin, *head_pins.values()}) == 3, 'FIELD_ARCHIVE_PROVIDER_REUSED_INPUT')
+    require(len({trail_pin, *head_pins.values()}) == 1 + len(objects), 'FIELD_ARCHIVE_PROVIDER_REUSED_INPUT')
     return dict(scope=PROVIDER_SCOPE, region=provider['region'], storage_classes=storage_classes,
                 cloudtrail_sha256=trail_pin, object_head_sha256=head_pins,
                 request_ids={role: read['request_id'] for role, read in reads.items()}), None

@@ -8,9 +8,9 @@ from parser_field_evidence import CaptureReader, digest, fields, matches, requir
 from parser_field_fault import NS_PER_MS
 from parser_field_router import approved_input, bind_router_runtime, observation_bounds, snapshot_key
 from parser_field_router_sampler import ARCHIVE_CAPTURE_SCOPE, archive_path, validate_router_policy
-from parser_field_sampler import MAX_CAPTURE_BYTES, MAX_POLICY_BYTES, pinned_json
+from parser_field_sampler import MAX_CAPTURE_BYTES, MAX_POLICY_BYTES, pinned_json, pinned_json_with_size
 from parser_runtime_receipt import read_runtime_receipt
-from parser_s3_archive_evidence import verify_provider_archive
+from parser_s3_archive_evidence import MAX_OBJECT_BYTES, archive_objects, verify_provider_archive
 
 
 SCOPE = 'FIELD_ROUTER_ARCHIVE_RECOVERY'
@@ -25,7 +25,6 @@ RECEIPT_FIELDS = {'version', 'scope', 'chain_key', 'config', 'manifest_sha256', 
                   'topic_id', 'recovery_unix_ns'}
 MANIFEST_FIELDS = {'schema_version', 'codec', 'reference', 'cursor', 'payload', 'sha256', 'size'}
 MAX_MANIFEST_BYTES = 64 << 10
-MAX_PAYLOAD_BYTES = 64 << 20
 MAX_OFFSET = (1 << 63) - 1
 MAX_CLOCK_UNCERTAINTY_MS = 60_000
 PUBLISHED_KINDS = {'ONLINE_BASELINE_COMMIT', 'BLOCK_COMMIT', 'REORG_COMMIT'}
@@ -52,8 +51,8 @@ def read_archive_samples(capture, policy, policy_sha256):
         start, end = observation_bounds(wire, clock)
         if wire['status'] == 200:
             version = body.get('version') if isinstance(body, dict) else None
-            expected = RECEIPT_FIELDS | ({'object_reads'} if version == 2 else set())
-            require(wire['failure'] is None and fields(body, expected) and uint(version, 1, 2)
+            expected = RECEIPT_FIELDS | ({'object_reads'} if version in (2, 3) else set())
+            require(wire['failure'] is None and fields(body, expected) and uint(version, 1, 3)
                     and body['scope'] == RECEIPT_SCOPE and body['chain_key'] == policy['chain_key']
                     and body['config'] == policy['config'], 'FIELD_ARCHIVE_ROUTER_RECEIPT')
             require(receipt is None or snapshot_key(receipt) == snapshot_key(body), 'FIELD_ARCHIVE_RECEIPT_CHANGED')
@@ -74,16 +73,18 @@ def read_archive_manifest(root, approved):
     path, pin = approved_input(root, approved['manifest'])
     require(digest(approved['payload_sha256']) and approved['payload_sha256'] != '0' * 64 and pin != '0' * 64,
             'FIELD_ARCHIVE_CHECKPOINT_DIGEST')
-    manifest = pinned_json(path, pin, MAX_MANIFEST_BYTES)
-    require(fields(manifest, MANIFEST_FIELDS) and uint(manifest['schema_version'], 2, 2)
+    manifest, size = pinned_json_with_size(path, pin, MAX_MANIFEST_BYTES)
+    require((fields(manifest, MANIFEST_FIELDS) or fields(manifest, MANIFEST_FIELDS | {'shard_sha256'}))
+            and uint(manifest['schema_version'], 2, 2)
             and manifest['codec'] == 'dex.v1.OwnerBootstrap/protobuf' and manifest['payload'] == 'bootstrap.pb'
-            and manifest['sha256'] == approved['payload_sha256'] and uint(manifest['size'], 1, MAX_PAYLOAD_BYTES)
+            and manifest['sha256'] == approved['payload_sha256'] and uint(manifest['size'], 1, MAX_OBJECT_BYTES)
             and isinstance(manifest['reference'], dict) and fields(manifest['cursor'], {'topic', 'partition', 'next_offset'}),
             'FIELD_ARCHIVE_CHECKPOINT_MANIFEST')
-    return manifest, pin
+    return manifest, pin, archive_objects(manifest, pin, size)
 
 
 def verify_archive_manifest(manifest, pin, receipt):
+    require(receipt['version'] in (1, 3 if 'shard_sha256' in manifest else 2), 'FIELD_ARCHIVE_ROUTER_RECEIPT')
     require(receipt['manifest_sha256'] == pin and receipt['payload_sha256'] == manifest['sha256'],
             'FIELD_ARCHIVE_CHECKPOINT_DIGEST')
     cursor = receipt['checkpoint_cursor']
@@ -184,7 +185,7 @@ def verify_archive_recovery(approval_path, approval_sha256, *, parser_release, c
     require(policy['chain_key'] == report['chain_key'], 'FIELD_ARCHIVE_APPROVED_CHAIN')
     capture_path, capture_pin = approved_input(root, approval['capture'])
     receipt, samples = read_archive_samples(pinned_json(capture_path, capture_pin, MAX_CAPTURE_BYTES), policy, policy_pin)
-    manifest, manifest_pin = read_archive_manifest(root, approval['checkpoint'])
+    manifest, manifest_pin, objects = read_archive_manifest(root, approval['checkpoint'])
     result = dict(version=version, scope=SCOPE, verdict='INCONCLUSIVE', router_archive_recovery_verified=False,
                   router_accepted_sockets_verified=False,
                   archive_independent_fault_domain_verified=False, archive_provider=None,
@@ -193,6 +194,8 @@ def verify_archive_recovery(approval_path, approval_sha256, *, parser_release, c
                   event_id=approval['event_id'], native_event_id=approval['native_event_id'],
                   evidence_interval_sha256=journal.get('evidence_sha256'),
                   isolation_interval_unix_ns=list(zone))
+    if 'shard_sha256' in manifest:
+        result.update(checkpoint_shard_count=len(objects) - 1, checkpoint_payload_size=manifest['size'])
     if all(row['wire']['status'] is None for row in samples):
         check_runtime_without_http(root, approval['runtime'], candidate, approval['manifest_sha256'], parser_instances)
         return dict(result, reason='FIELD_ARCHIVE_RECEIPT_MISSING')
@@ -203,6 +206,8 @@ def verify_archive_recovery(approval_path, approval_sha256, *, parser_release, c
         return dict(result, reason='FIELD_ARCHIVE_RECEIPT_MISSING')
     start_unit, activated_unit = verify_journal_recovery(receipt, checkpoints, journal_units)
     verify_archive_manifest(manifest, manifest_pin, receipt)
+    if 'object_reads' in receipt:
+        require(fields(receipt['object_reads'], objects.keys()), 'FIELD_ARCHIVE_PROVIDER_OBJECT_READS')
     recovery, lower_ns, index = verify_recovery_time(receipt, samples, runtime, policy, zone,
                                                     approval['recovery_clock_uncertainty_ms'])
     if index is None:
@@ -223,7 +228,7 @@ def verify_archive_recovery(approval_path, approval_sha256, *, parser_release, c
         provider = approval['provider']
         if provider is None:
             return dict(result, verdict='INCONCLUSIVE', reason='FIELD_ARCHIVE_PROVIDER_APPROVAL_MISSING')
-        verified, missing = verify_provider_archive(root, provider, receipt, manifest, recovery, zone,
+        verified, missing = verify_provider_archive(root, provider, receipt, objects, recovery, zone,
                                                      approval['recovery_clock_uncertainty_ms'])
         if missing is not None:
             return dict(result, verdict='INCONCLUSIVE', reason=missing)

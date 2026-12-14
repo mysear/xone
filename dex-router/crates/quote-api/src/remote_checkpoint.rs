@@ -2,6 +2,7 @@
 //! objects, and re-attest the same catalogue before handing state to recovery.
 use super::{Api, Duration};
 use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 use xone_domain::{err, Result, SnapshotRef};
 use xone_kafka_transport::{
@@ -37,7 +38,61 @@ pub(super) struct ArchiveRecoveryReceipt {
 #[derive(Clone, serde::Serialize)]
 struct ArchiveObjectReads {
     manifest: ObjectReadObservation,
-    payload: ObjectReadObservation,
+    #[serde(flatten)]
+    parts: BTreeMap<String, ObjectReadObservation>,
+}
+
+impl ArchiveObjectReads {
+    // Parts come from the pinned manifest, including legacy single-object
+    // checkpoints above the shard threshold. Missing metadata drops the
+    // entire provider claim without invalidating a verified bootstrap.
+    fn complete(
+        manifest: Option<ObjectReadObservation>,
+        parts: &[checkpoint::PayloadPart<'_>],
+        observations: Vec<Option<ObjectReadObservation>>,
+    ) -> Option<Self> {
+        let manifest = manifest?;
+        if parts.is_empty() || observations.len() != parts.len() {
+            return None;
+        }
+        let mut reads = BTreeMap::new();
+        for (index, (part, observation)) in parts.iter().zip(observations).enumerate() {
+            let read = observation?;
+            if read.size != part.size {
+                return None;
+            }
+            let role = if parts.len() == 1 {
+                "payload".to_owned()
+            } else {
+                format!("shard_{index:04}")
+            };
+            reads.insert(role, read);
+        }
+        Some(Self {
+            manifest,
+            parts: reads,
+        })
+    }
+
+    fn within_recovery(&self, started: u64, finished: u64) -> bool {
+        let mut requests = BTreeSet::new();
+        let mut urls = BTreeSet::new();
+        let mut previous = started;
+        // Zero-padded shard keys sort in the order the downloader read them.
+        for read in std::iter::once(&self.manifest).chain(self.parts.values()) {
+            let [start, end] = read.read_unix_ns;
+            if start < previous
+                || start >= end
+                || end > finished
+                || !requests.insert(&read.request_id)
+                || !urls.insert(&read.url_sha256)
+            {
+                return false;
+            }
+            previous = end;
+        }
+        true
+    }
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -80,25 +135,19 @@ impl ArchiveRecoveryAttempt {
             activated_cursor: cursor.clone(),
             topic_id: topic_id?.into(),
             recovery_unix_ns: [self.started_unix_ns, finished_unix_ns],
-            object_reads: self.object_reads.filter(|reads| {
-                let manifest = reads.manifest.read_unix_ns;
-                let payload = reads.payload.read_unix_ns;
-                self.started_unix_ns <= manifest[0]
-                    && manifest[1] <= payload[0]
-                    && payload[1] <= finished_unix_ns
-                    && reads.manifest.request_id != reads.payload.request_id
-                    && reads.manifest.url_sha256 != reads.payload.url_sha256
-            }),
+            object_reads: self
+                .object_reads
+                .filter(|reads| reads.within_recovery(self.started_unix_ns, finished_unix_ns)),
         })
     }
 }
 
 impl ArchiveRecoveryReceipt {
     pub(super) fn version(&self) -> u32 {
-        if self.object_reads.is_some() {
-            2
-        } else {
-            1
+        match &self.object_reads {
+            None => 1,
+            Some(reads) if reads.parts.len() == 1 => 2,
+            Some(_) => 3,
         }
     }
 
@@ -300,8 +349,9 @@ impl Api {
             return Err(err("CHECKPOINT_CATALOG_CONTENT"));
         }
         let mut payload = Vec::with_capacity(downloaded.size as usize);
-        let mut payload_read = None;
-        for part in downloaded.parts()? {
+        let parts = downloaded.parts()?;
+        let mut observations = Vec::with_capacity(parts.len());
+        for part in &parts {
             let (raw, observation) = download(
                 &client,
                 &format!("{directory}/{}", part.name),
@@ -313,16 +363,10 @@ impl Api {
                 return Err(err("CHECKPOINT_PAYLOAD_CHECKSUM"));
             }
             payload.extend_from_slice(&raw);
-            // The v2 receipt attests exactly one payload GET. Never present a
-            // single shard's request ID as proof of the complete download.
-            if downloaded.shard_sha256.is_empty() {
-                payload_read = observation;
-            }
+            observations.push(observation);
         }
         let boot = checkpoint::decode(&manifest, &payload, &catalog.manifest_sha256, maximum)?;
-        let reads = manifest_read
-            .zip(payload_read)
-            .map(|(manifest, payload)| ArchiveObjectReads { manifest, payload });
+        let reads = ArchiveObjectReads::complete(manifest_read, &parts, observations);
         Ok((boot, reads))
     }
     pub(crate) async fn remote_bootstrap(&self, source: &str, chain: &str) -> Result<Bootstrap> {

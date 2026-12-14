@@ -646,6 +646,31 @@ class ParserStage1FieldTests(unittest.TestCase):
         self.assertIn(ARCHIVE_PLACEMENT_SCOPE, result['missing_design_scope_inputs'])
         self.assertNotIn(ARCHIVE_ISOLATION_SCOPE, result['unproven_design_scopes'])
 
+    def test_sharded_archive_placement_requires_the_complete_object_set(self):
+        chain = 'solana:mainnet-beta'
+        case = self.add_archive_placement_cases()[chain]
+        row = self.operational['cases'][case]
+        archive = row['isolated_archive_recovery']
+        provider = archive['archive_provider']
+        archive.update(checkpoint_shard_count=2, checkpoint_payload_size=(1 << 20) + 1)
+        self.assertEqual(self.verify()['missing_archive_placement_chains'], [chain])
+        for key, value in (('storage_classes', 'STANDARD'), ('object_head_sha256', 'c' * 64),
+                           ('request_ids', 'LASTSHARD0001')):
+            data = provider[key]
+            data.update(shard_0000=data.pop('payload'), shard_0001=value)
+        self.assertEqual(self.verify()['missing_archive_placement_chains'], [])
+        for name, value in (('checkpoint_shard_count', 3), ('checkpoint_payload_size', 1 << 20),
+                            ('checkpoint_shard_count', None), ('checkpoint_payload_size', True)):
+            with self.subTest(field=name, value=value):
+                row['isolated_archive_recovery'] = dict(archive, **{name: value})
+                self.assertEqual(self.verify()['missing_archive_placement_chains'], [chain])
+        for field in ('storage_classes', 'object_head_sha256', 'request_ids'):
+            with self.subTest(field=field):
+                incomplete = deepcopy(provider)
+                del incomplete[field]['shard_0001']
+                row['isolated_archive_recovery'] = dict(archive, archive_provider=incomplete)
+                self.assertEqual(self.verify()['missing_archive_placement_chains'], [chain])
+
     def test_archive_provider_roles_and_pins_do_not_substitute_for_recovery(self):
         chain = 'evm:8453'
         case = self.add_archive_placement_cases()[chain]

@@ -41,12 +41,16 @@ def ready_height(owner):
 
 
 def pinned_json(path, digest, limit):
+    return pinned_json_with_size(path, digest, limit)[0]
+
+
+def pinned_json_with_size(path, digest, limit):
     require(is_hex(digest), 'an independently recorded lowercase SHA-256 is required')
     require(path.is_file() and not path.is_symlink(), 'evidence input must be a regular file')
     with path.open('rb') as stream:
         raw = stream.read(limit + 1)
     require(len(raw) <= limit and sha256(raw).hexdigest() == digest, 'evidence size or SHA-256 mismatch')
-    return json.loads(raw, object_pairs_hook=unique_object)
+    return json.loads(raw, object_pairs_hook=unique_object), len(raw)
 
 
 def normalized_host(host):

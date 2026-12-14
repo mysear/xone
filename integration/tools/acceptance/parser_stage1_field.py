@@ -11,7 +11,7 @@ from parser_field_operational import (
 )
 from parser_field_slo import SCOPE as SLO_SCOPE, WINDOW_FIELDS, launch_targets
 from parser_field_zone import OUTAGE_SCOPE
-from parser_s3_archive_evidence import PROVIDER_SCOPE, REGION, REQUEST_ID, STORAGE_CLASSES
+from parser_s3_archive_evidence import MAX_OBJECT_BYTES, PROVIDER_SCOPE, REGION, REQUEST_ID, SHARD_BYTES, STORAGE_CLASSES
 from parser_stage1_field_placement import DESIGN_SCOPE as REPLICA_DESIGN_SCOPE, SCOPE as REPLICA_PLACEMENT_SCOPE
 from parser_stage1_field_sources import DESIGN_SCOPE as SOURCE_DESIGN_SCOPE, SCOPE as SOURCE_SCOPE
 
@@ -256,7 +256,14 @@ def approved_archive_recovery(row, manifest):
 def approved_archive_placement(row):
     archive, handoff = row['isolated_archive_recovery'], row['router_handoff']
     provider = archive.get('archive_provider')
-    objects = {'manifest', 'payload'}
+    if 'checkpoint_shard_count' in archive or 'checkpoint_payload_size' in archive:
+        count, size = archive.get('checkpoint_shard_count'), archive.get('checkpoint_payload_size')
+        if not (uint(size, SHARD_BYTES + 1, MAX_OBJECT_BYTES) and uint(count, 2)
+                and count == (size + SHARD_BYTES - 1) // SHARD_BYTES):
+            return False
+        objects = {'manifest'} | {f'shard_{i:04d}' for i in range(count)}
+    else:
+        objects = {'manifest', 'payload'}
     return (archive.get('archive_independent_fault_domain_verified') is True
             and fields(provider, {'scope', 'region', 'storage_classes', 'cloudtrail_sha256',
                                   'object_head_sha256', 'request_ids'})
@@ -267,6 +274,7 @@ def approved_archive_placement(row):
                     for storage in provider['storage_classes'].values())
             and fields(provider['object_head_sha256'], objects)
             and all(digest(pin) for pin in provider['object_head_sha256'].values())
+            and len({provider['cloudtrail_sha256'], *provider['object_head_sha256'].values()}) == len(objects) + 1
             and fields(provider['request_ids'], objects)
             and all(matches(REQUEST_ID, request) for request in provider['request_ids'].values())
             and len(set(provider['request_ids'].values())) == len(objects)

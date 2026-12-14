@@ -1357,9 +1357,11 @@ PostgreSQL 批准使用 `FIELD_PARSER_POSTGRES_RECOVERY`，固定独立端点清
 
 `parser_terminal_fault_receipt.py` 使用已有 `--armed` 文件及摘要，通过 `observe-exit` 绑定候选进程并观察 pidfd 终止边沿。旧节点的复返状态与另一进程关联，并核对新主推进及旧主拒权。磁盘观测用 `observe-disk` 核对已批准的实际 KV 挂载，用 `observe-kernel` 留存同一磁盘代次的原生块写入或刷盘错误。受控复验使用前后挂载、设备和内核原件。 [Linux pidfd 语义](https://man7.org/linux/man-pages/man2/pidfd_open.2.html)
 
-独立归档仍使用 `--archive-recovery`。v2 批准增加 `provider`，把实际 Router 从同一版清单和 Bootstrap 恢复时观察到的两个请求，分别与独立批准的 CloudTrail `GetObject` 数据事件和版本化 `HeadObject` 原件对应。读取必须绑定确切对象版本、两个对象的 SHA-256、存储类别、物理 Topic UUID 及已验证隔离窗口。只有八链均具有同一候选构建的独立归档证据才关闭该门槛。原有 v1 回执仍可复验隔离期间的恢复。 [S3 对象数据事件](https://docs.aws.amazon.com/AmazonS3/latest/userguide/cloudtrail-request-identification.html) · [GetObject 版本与摘要](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html)
+独立归档复验使用 `--archive-recovery`。批准文件使用 v2，包含 `provider`。每次读取都须对应独立批准的 CloudTrail `GetObject` 数据事件和版本化 `HeadObject` 原件。复验还会核对存储类别、物理 Topic UUID 和隔离窗口。只有八链均具有同一候选构建的独立归档证据才关闭该门槛。 [S3 对象数据事件](https://docs.aws.amazon.com/AmazonS3/latest/userguide/cloudtrail-request-identification.html) · [GetObject 版本与摘要](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html)
 
-现场使用启用版本控制的区域 S3 bucket。归档网关以批准的 IAM role 按确定的版本读取两个对象，透传 S3 版本和两个请求标识。保留相应 CloudTrail 原始 `Records`。独立观测方用 `head-object --expected-bucket-owner ... --version-id ... --checksum-mode ENABLED` 固定同版对象的完整 SHA-256 响应。 [HeadObject 响应](https://docs.aws.amazon.com/AmazonS3/latest/API/API_HeadObject.html)
+Router 的恢复回执版本与批准文件版本分开。单文件回执 v2 的 `object_reads` 包含 `manifest`、`payload`。分片回执 v3 则包含 `manifest` 和从 `shard_0000` 开始连续编号的所有分片。批准文件的 `provider.objects` 使用相同键名。清单的 `shard_sha256` 以逗号按顺序列出每片的 SHA-256，对象名依次为 `bootstrap-0000.pb`、`bootstrap-0001.pb` 等。每片为 1 MiB，末片按剩余长度核对。目录名仍使用完整载荷的 SHA-256。旧清单未列出分片时，继续读取 `bootstrap.pb`。
+
+现场使用启用版本控制的区域 S3 bucket。归档网关以批准的 IAM role 读取指定版本，逐对象透传 S3 版本和请求标识。保留相应 CloudTrail 原始 `Records`。独立观测方用 `head-object --expected-bucket-owner ... --version-id ... --checksum-mode ENABLED` 固定每个对象同一版本的完整 SHA-256 响应。若数据恢复成功但读取标识不全，Router 返回 v1 回执，只能复验恢复过程，无法证明独立归档所在的故障域。 [HeadObject 响应](https://docs.aws.amazon.com/AmazonS3/latest/API/API_HeadObject.html)
 
 首批汇总可加 `--field-operational-plan APPROVAL SHA256 INPUTS`，同时提供候选构建清单和独立摘要。批准文件的 `scope` 为 `FIELD_PARSER_OPERATIONAL_TAKEOVER_CAMPAIGN`，并固定 `manifest_sha256`、`targets_sha256`、`window` 和 `cases`。`window` 使用 UTC 毫秒整数 `start_unix_ms`、`end_unix_ms`。每个用例固定 `chain_key`、`event_id`、`mode`、`max_handoff_ms`、`max_router_recovery_ms` 和 `pins`。`version: 2` 用例还须固定 `max_parser_recovery_ms`，从演练就绪信号计至首次合格 Parser 响应结束。`max_handoff_ms` 覆盖故障保持、恢复、旧主拒绝和后续新主观测，因此可以分别验收恢复速度与完整演练时长。`process_fault`、`ec2_node_fault` 和 `ebs_volume_fault` 仍可使用 v1，`zone_fault` 使用 v2。
 

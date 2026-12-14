@@ -208,8 +208,7 @@ pub(super) async fn fixture(boot: Bootstrap) -> Fixture {
         task,
     }
 }
-#[tokio::test]
-async fn remote_checkpoint_shards_are_verified_before_activation() {
+pub(super) fn sharded_boot() -> Bootstrap {
     let mut expected = boot();
     for index in 100..12100 {
         let mut pool = expected.snapshot.pools[0].clone();
@@ -218,6 +217,12 @@ async fn remote_checkpoint_shards_are_verified_before_activation() {
     }
     expected.snapshot.reference.scope_hash =
         xone_domain::scope_hash(&expected.snapshot.pools).unwrap();
+    expected
+}
+
+#[tokio::test]
+async fn remote_checkpoint_shards_are_verified_before_activation() {
+    let expected = sharded_boot();
     let mut f = fixture(expected.clone()).await;
     Arc::get_mut(&mut f.api.config).unwrap().config.journal.request_timeout_ms = 30000;
     let downloaded = f.api.remote_bootstrap(&f.owner, "evm:31337").await.unwrap();
