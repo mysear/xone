@@ -723,6 +723,10 @@ impl Api {
                 post(evm_receipt::lfj::receipt),
             )
             .route(
+                "/v1/transactions/lfj/approval-receipt",
+                post(evm_receipt::lfj::approval_receipt),
+            )
+            .route(
                 "/v1/transactions/pancake-v3/receipt",
                 post(evm_receipt::pancake::receipt),
             )

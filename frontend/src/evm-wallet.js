@@ -4,7 +4,7 @@ import {evmRegistrationPreview,evmRegistrationRequestSigned,evmPreparationMatche
   preparedSignatureMatches,pancakeRegistration,pancakeRegisteredPoolsMatch,
   directV2PreparationMatches,directV2ArchivedPreparationMatches,directV2PreparationPool,
   directV2AllowanceMatches,routerBalanceProofRequired,routerBalanceSlot,routerAllowanceLayout,ethereumUsdc,v3ApprovalAllowed,
-  v3QuoteApprovalPlan,v3QuoteApprovalDigest,baseFundingPlan,baseApprovalExecutorHash,lfjFundingPlan} from './model.js?v=direct-v2-allowance';
+  v3QuoteApprovalPlan,v3QuoteApprovalDigest,baseFundingPlan,baseApprovalExecutorHash,lfjFundingPlan,avalancheGenesis} from './model.js?v=direct-v2-allowance';
 import {keccak256,v3WireHash} from './keccak.js?v=v3-receipt';
 import {verifyEvmSigner} from './evm-signer.js';
 
@@ -255,8 +255,7 @@ async function routerApprovalCall(pinned,plan,quote,head,expiresAtMs,observed,pr
     transaction:{chainId:quantity(quote.chainKey.slice(4)),...call},
     signed:false,submitted:false};
   // Coreth wallet reads do not establish an Ethereum receipt or state proof.
-  if(quote.chainKey==='evm:43114' && ['xone-lfj-single/1','xone-lfj-v3/1'].includes(plan.executionAdapterVersion))
-    return {...entry,authority:'WALLET_RPC_OBSERVATION'};
+  if(quote.chainKey==='evm:43114')entry.authority='WALLET_RPC_OBSERVATION';
   const {validateApprovalPackage}=await import('./evm-approval-receipt.js');
   return validateApprovalPackage(entry);
 }
@@ -474,7 +473,6 @@ export async function reviewBaseApproval(provider,build,quote,chain,current,befo
   return result;
 }
 
-const avalancheGenesis='0x31ced5b9beb7f8782b014660da0cb18cc409f121f408186886e1ca3e8eeca96b';
 const lfjUsdc='0xb97ef9ef8734c71904d8002f8b6bc66dd9c48a6e';
 const lfjUsdt='0x9702230a8ea53601f5cd2dc00fdbc13d4df4a8c7';
 // Same deployments as execution-preparation/evm_rpc/lfj_single{,/mixed}.rs.

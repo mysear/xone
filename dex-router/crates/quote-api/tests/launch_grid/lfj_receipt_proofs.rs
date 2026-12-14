@@ -30,6 +30,12 @@ impl Evidence {
         );
         let mut account = self.accounts[args[0].as_str().unwrap()].clone();
         assert!(account.is_object());
+        if obs.approval.is_some() {
+            account["storageProof"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|p| args[1].as_array().unwrap().contains(&p["key"]));
+        }
         tokens::select(&mut account, args, s, &obs.accounts.allowance);
         if s == Scenario::AlteredProof && args[0] == obs.receipt["from"] {
             account["accountProof"][0] = json!("0xc0");
@@ -94,7 +100,8 @@ pub(super) fn attach(obs: &mut Observation, archive: &Archive, row: &Value, s: S
         .unwrap()
         - u128::from(number(&r["gasUsed"])) * u128::from(number(&r["effectiveGasPrice"]));
     let caller = r["from"].as_str().unwrap();
-    let executor = r["to"].as_str().unwrap();
+    // An approve transaction targets the token, not the spender.
+    let executor = obs.accounts.allowance["spender"].as_str().unwrap();
     let empty = keccak256([0x80u8]);
     let code = if s == Scenario::WrongExecutorLeaf {
         keccak256([1u8])
@@ -107,7 +114,11 @@ pub(super) fn attach(obs: &mut Observation, archive: &Archive, row: &Value, s: S
     let base = [
         (
             caller,
-            10u64,
+            if obs.approval.is_some() && obs.previous.is_none() {
+                9u64
+            } else {
+                10u64
+            },
             native + u128::from(s == Scenario::WrongPayerLeaf),
             keccak256([]),
             true,

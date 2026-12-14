@@ -214,6 +214,24 @@ ExactIn 调用 `executeExactIn`，把第一跳实际收到的 USDC 全部投入�
 
 旧版执行器仅支持 ExactOut。启用 ExactIn 前需部署含 `executeExactIn` 的新版合约，并同时更新 `target`、`code_sha256` 和目标白名单。模板构建阶段不会读取节点上的运行时代码。
 
+#### Avalanche 卖币授权回执
+
+管理员可用 `POST /v1/transactions/lfj/approval-receipt` 核对外部钱包提交的 ERC-20 授权。请求只包含授权条款、交易哈希和可选检查开关。服务不接收私钥，不代签或广播。过期报价的授权仍可核账。
+
+| 字段 | 要求 |
+|---|---|
+| `transactionHash` | 外部钱包返回的类型 2 授权交易哈希 |
+| `executionAdapterVersion` | `xone-lfj-single/1` 或 `xone-lfj-v3/1` |
+| `owner`、`token`、`spender` | 付款人、卖币和已配置的对应执行器。单池支持 WAVAX、USDC，双跳支持 BTC.b、USDT |
+| `amount` | 授权调用的十进制整数字符串，归零传 `"0"` |
+| `checkWitness` | 使用 Router 配置的第二节点复核 |
+| `checkFinality` | 同时复核两个节点的 finalized 标签及祖先关系 |
+| `checkTokenProof` | 核对代币合约和分区存储中的授权额度，代理代币同时核对实现 |
+
+服务将签名人、代币合约、授权对象和金额与实际调用逐项比对，并核对交易根、回执根和授权事件。`NOT_OBSERVED` 表示尚未查到回执，不能据此判断交易已丢弃。`SUCCESS` 和 `REVERTED` 都会返回 `settlement`，其中 `fee` 是实际 Gas 费用，`allowanceAfter` 是执行块末额度。同一块内的其他调用可能改变额度。Helicon 延后结算时，代币证明要求交易区块处于结算窗口末尾。节点提供的 finalized 标签不能独立证明共识最终性。
+
+#### Avalanche 兑换回执
+
 管理员可调用 `POST /v1/transactions/lfj/receipt` 查询外部钱包已提交的 Avalanche LFJ 单池或 LFJ/V3 双跳交易。请求中传入交易哈希 `transactionHash` 和构建响应中的完整 `binding`。服务从节点读取原始交易，核对签名、执行器、调用参数、交易根和回执根。可在 `api.lfj_receipt_witness_rpc` 配置另一节点并在请求中指定 `"checkWitness":true`。不同节点地址本身无法证明运营商或故障域独立。
 
 `receiptCommitment` 给出回执承诺的来源。早期 Coreth 区块使用自身的回执根。Helicon 激活后，`coreth-sae` 使用首个覆盖目标高度的后继结算头，核对 `windowStart` 至 `windowEnd` 的完整回执序列与日志 Bloom，并在返回前重查目标块和结算头。每个节点最多向后查询 32 个高度，结算窗口最多 16 块、4,096 笔交易，证据预算 16 MiB。证据不足或超限时返回错误。执行器代码来自按交易区块哈希读取的节点结果，不构成账户状态证明。

@@ -1,4 +1,4 @@
-import {baseFundingApproval,lfjFundingApproval,routerBalanceProofRequired,solanaIntermediatePlan,solanaReplayBinding,solanaReplayMatches,encodeSolanaIntent,decodeSolanaIntent,solanaIntentMatches,pinSolanaTerminal} from './model.js?v=v3-chain-scope';
+import {baseFundingApproval,lfjFundingApproval,lfjApprovalReceiptText,routerBalanceProofRequired,solanaIntermediatePlan,solanaReplayBinding,solanaReplayMatches,encodeSolanaIntent,decodeSolanaIntent,solanaIntentMatches,pinSolanaTerminal} from './model.js?v=v3-chain-scope';
 import {createWalletRegistry,connectWallet,signPreparedTransaction,walletConnectionMatches} from './wallet.js';
 import {pancakeTrackedPageMatches, pancakeReceiptRequest, pancakeReceiptText, pancakeRegistration, pancakeRegisteredPoolsMatch, evmRegistrationRecord, observationMatches, evmRegistrationFees, evmRegistrationRequest, evmRegistrationPreview, evmRegistrationRequestSigned, evmRegistrationResult, evmTrackedPageMatches, evmReceiptText, evmReceiptStates, receiptStates as states, trackedPageMatches, receiptUpdateMatches, solanaReceiptSource, executionBindingMatches, executionBindingRows, headPolicy, encodeQuoteRequest, parseQuoteResponse, quoteFreshnessMatches, quoteFreshnessRows, quoteRequest, quoteStateMessage, quoteBudgetText, retryAfterSeconds, quoteVerificationMatches, quoteFeesMatch, quoteFeeRows, sharedSingleRouteRows, orderedSingleRouteRows, solanaSingleRouteRows, quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, v3BuildAvailable, v3BuildMatches,isOpV3Chain,v3SignedFeesMatch, tridentBuildAvailable, tridentBuildMatches, singleBuildAvailable, singleBuildMatches, encodeTransactionTemplate, estimateCandidatePools, poolQuoteModes, poolCombinationText, poolSnapshotPath, poolSnapshotMatches, snapshotView, snapshotHistoryGaps, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, solanaPreparationMatches, solanaPriorityText, solanaAtomicPreparationAvailable, solanaAtomicPreparationMatches, solanaAtomicSimulationAvailable, preparedReviewMatches, preparedSignatureRequest, preparedSignatureMatches, directV2PreparationPool, directV2PreparationMatches, evmPreparationPools, evmPreparationMatches, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, router02FailureText, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=v3-chain-scope';
 const $ = id => document.getElementById(id);
@@ -2453,12 +2453,19 @@ function bindApprovalReceipt(){
   const finalized=$('evmApprovalReceiptFinalized'),options=$('evmApprovalReceiptWitnessOptions');
   const height=$('evmApprovalReceiptReplacementNumber'),blockHash=$('evmApprovalReceiptReplacementHash');
   const consentText=$('evmApprovalReceiptConsentText'),singleText=consentText.textContent;
-  let source=null,active=null,previous=null;
+  const lfj=$('evmApprovalReceiptLfj'),peer=$('evmApprovalReceiptLfjWitness');
+  const coverage=$('evmApprovalReceiptLfjFinality'),proof=$('evmApprovalReceiptLfjProof');
+  let source=null,active=null,previous=null,approved=null;
   const txHash=()=>hash.value.trim().toLowerCase();
+  const viaRouter=()=>source?.pkg?.chainKey==='evm:43114';
+  const checks=()=>({checkWitness:peer.checked,checkFinality:coverage.checked,checkTokenProof:proof.checked});
+  function routerReady(){
+    return window.isSecureContext && connectionRevision.key===connectionKey() && registrationRouter();
+  }
   function controls(){
     height.disabled=blockHash.disabled=!dual.checked || previous?.pendingNonce===undefined;
     if(height.disabled) height.value=blockHash.value='';
-    consent.disabled=!!active || !source?.pkg || (dual.checked && !url.value.trim()) ||
+    consent.disabled=!!active || !source?.pkg || (viaRouter()?!routerReady():dual.checked && !url.value.trim()) ||
       !/^0x[0-9a-f]{64}$/.test(txHash()) || !BigInt(txHash());
     button.disabled=consent.disabled || !consent.checked;
   }
@@ -2468,16 +2475,33 @@ function bindApprovalReceipt(){
     if(old){
       clearTimeout(old.timer);
       old.controller.abort();
-      for(const event of walletEvents){
+      if(old.provider)for(const event of walletEvents){
         try{old.provider.removeListener(event,old.cancel);}catch{ /* Detached callbacks check identity. */ }
       }
     }
     status.textContent=message;
+    approved=null;
     consent.checked=false;
     controls();
   }
   function witnessChanged(){
-    options.hidden=!dual.checked;
+    const remote=viaRouter();
+    lfj.hidden=!remote;
+    $('evmApprovalReceiptLocalInfo').hidden=$('evmApprovalReceiptLocalWitness').hidden=remote;
+    options.hidden=remote || !dual.checked;
+    if(remote){
+      dual.checked=finalized.checked=false;
+      url.value='';
+      if(coverage.checked)peer.checked=true;
+      peer.disabled=coverage.checked;
+      const address=routerReady();
+      consentText.textContent=address
+        ? '我同意向管理员 Router '+address+' 发送交易哈希、付款人、卖币合约、授权对象、金额、执行器版本和检查选项。仅只读核账，不上传原文件、不签名、不广播。'
+        : '请使用安全连接并确认 HTTPS 或本机 Router 地址和管理员令牌。';
+      reset();
+      return;
+    }
+    peer.disabled=peer.checked=coverage.checked=proof.checked=false;
     if(!dual.checked){
       url.value='';
       finalized.checked=false;
@@ -2488,6 +2512,11 @@ function bindApprovalReceipt(){
     reset();
   }
   for(const input of [dual,url,finalized,height,blockHash]) input.addEventListener('input',witnessChanged);
+  for(const field of [peer,coverage,proof])field.addEventListener('input',witnessChanged);
+  for(const field of [apiBase,$('apiToken')]){
+    field.addEventListener('input',()=>{if(viaRouter())witnessChanged();});
+    field.addEventListener('change',()=>{if(viaRouter())queueMicrotask(witnessChanged);});
+  }
   function clear(){
     file.value=hash.value=terms.textContent='';
     source=previous=null;
@@ -2498,33 +2527,63 @@ function bindApprovalReceipt(){
   panel.addEventListener('toggle',()=>{if(!panel.open) clear();});
   window.addEventListener('pagehide',clear);
   hash.addEventListener('input',()=>{previous=null;reset();});
-  consent.addEventListener('change',controls);
+  consent.addEventListener('change',()=>{
+    approved=consent.checked && viaRouter()?{connection:connectionRevision,id:txHash(),checks:checks()}:null;
+    controls();
+  });
   file.addEventListener('input',async()=>{
     const item={file:file.files[0]};
     source=item;
     previous=null;
     terms.textContent='';
-    reset();
+    witnessChanged();
     if(!item.file) return;
     try{
       if(item.file.size>65536) throw new Error();
-      const {validateApprovalPackage,reviewApprovalReceipt,reviewApprovalWitness}=await import('./evm-approval-receipt.js');
+      const {validateApprovalPackage,reviewApprovalReceipt,reviewApprovalWitness,lfjApprovalReceiptRequest}=await import('./evm-approval-receipt.js');
       const bytes=await item.file.arrayBuffer();
       if(source!==item) return;
       const pkg=validateApprovalPackage(parseQuoteResponse(new TextDecoder('utf-8',{fatal:true}).decode(bytes)));
       item.pkg=pkg;
       item.review=reviewApprovalReceipt;
       item.witness=reviewApprovalWitness;
+      item.request=lfjApprovalReceiptRequest;
       terms.textContent=['文件条款（尚未核账） · '+pkg.chainKey+' · '+(pkg.action==='RESET'?'归零':'限额授权'),
         '付款人 '+pkg.owner,'卖币合约 '+pkg.token,'授权对象 '+pkg.spender,
         '本次设置为 '+pkg.amount+'（卖币最小单位）'].join('\n');
-      controls();
+      witnessChanged();
     }catch{
       if(source===item) reset('核账未通过。请选择不超过 64 KiB 的原始未签名授权调用 JSON。');
     }
   });
+  async function routerReview(){
+    const item=source,approval=approved;
+    const current=()=>approval && approved===approval && panel.open && consent.checked && item===source &&
+      item.file===file.files[0] && approval.connection===connectionRevision && routerReady() &&
+      approval.id===txHash() && JSON.stringify(approval.checks)===JSON.stringify(checks());
+    if(!current())return reset('核账条件已变化，请重新确认。');
+    const attempt={controller:new AbortController()};
+    active=attempt;
+    controls();
+    status.textContent='正在通过 Router 复查 Avalanche 授权回执…';
+    attempt.timer=setTimeout(()=>{
+      if(active===attempt)reset('查询超时，请稍后复查。勿重复提交。');
+    },65000);
+    try{
+      const body=item.request(item.pkg,approval.id,approval.checks);
+      const result=await request('/v1/transactions/lfj/approval-receipt',{
+        method:'POST',body:JSON.stringify(body),signal:attempt.controller.signal,isCurrent:current
+      });
+      if(active!==attempt)return;
+      if(!current())return reset('核账条件已变化，请重新确认。');
+      reset(lfjApprovalReceiptText(result,body));
+    }catch{
+      if(active===attempt)reset('Avalanche 核账未通过。请检查 Router 管理员权限、交易哈希和节点证明支持。未降低核验要求，勿重复提交。');
+    }
+  }
   button.addEventListener('click',async()=>{
     if(!panel.open || active || button.disabled || !consent.checked) return;
+    if(viaRouter())return routerReview();
     const provider=window.ethereum,item=source,id=txHash();
     if(!window.isSecureContext || !provider?.request || !provider.on || !provider.removeListener)
       return reset('核账未通过。请使用提供钱包节点的安全浏览器连接。');
@@ -2568,7 +2627,7 @@ function bindApprovalReceipt(){
         :'核账未通过。请检查交易哈希、文件、钱包网络与历史查询支持，勿重复提交。');
     }
   });
-  return ()=>{if(active && active.provider!==window.ethereum) active.cancel();};
+  return ()=>{if(active?.provider && active.provider!==window.ethereum) active.cancel();};
 }
 const watchApprovalReceipt=bindApprovalReceipt();
 

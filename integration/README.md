@@ -612,7 +612,8 @@ LFJ 单池和双跳签名专项还会用同一批临时交易验证 `POST /v1/tr
   out=$(mktemp -d)
   trap 'rm -rf -- "$out"' EXIT
   export XONE_LFJ_PREFLIGHT_DIR="$out/preflight"
-  mkdir "$XONE_LFJ_PREFLIGHT_DIR"
+  export XONE_LFJ_APPROVAL_RECEIPT_DIR="$out/approval-receipts"
+  mkdir "$XONE_LFJ_PREFLIGHT_DIR" "$XONE_LFJ_APPROVAL_RECEIPT_DIR"
   export XONE_GRID_OUTPUT="$out/single.json" XONE_AVALANCHE_OUTPUT="$out/mixed.json"
   export XONE_LFJ_SIGNED_VM="$tools/lfj_signed.cjs" XONE_LFJ_V3_SIGNED_VM="$tools/lfj_v3.cjs"
   export XONE_EVM_REGISTRATION_CHECK="$PWD/frontend/test/evm-registration-contract.mjs"
@@ -626,6 +627,8 @@ LFJ 单池和双跳签名专项还会用同一批临时交易验证 `POST /v1/tr
   node --test frontend/test/lfj-approval.test.js
   node frontend/test/lfj-approval-browser.mjs
   node frontend/test/lfj-approval-vm.mjs
+  node --test frontend/test/lfj-approval-receipt.test.js
+  node frontend/test/lfj-approval-receipt-browser.mjs
 )
 ```
 

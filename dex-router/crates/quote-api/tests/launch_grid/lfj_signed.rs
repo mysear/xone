@@ -25,6 +25,10 @@ pub(super) fn identity() -> (SecretKey, String) {
 pub(super) struct Case {
     pub latest: Value,
     pub signed_transaction: String,
+    // Sign the preceding ERC-20 call with the same ephemeral owner. Never
+    // serialize these wires into the swap VM input or the browser fixtures.
+    #[serde(skip)]
+    pub approvals: [String; 3],
 }
 
 pub(super) const SINGLE_CAP: u64 = 10_000_000_000;
@@ -171,8 +175,26 @@ pub(super) async fn verify(
             "signature leaked to RPC"
         );
     }
+    let approval = &latest["callerApproval"];
+    let input = approval["requiredInput"]
+        .as_str()
+        .unwrap()
+        .parse::<u128>()
+        .unwrap();
+    // The last wire is only for a same-block partial spend control.
+    let approvals = [input, 0, input + 1].map(|amount| {
+        let spender = &approval["spender"].as_str().unwrap()[2..];
+        let call = json!({"transaction":{"to":approval["token"],
+            "data":format!("0x095ea7b3{spender:0>64}{amount:064x}")},
+            "lfjFees":{"maxFeePerGas":cap.to_string()}});
+        request(key, &call, 8, cap)["signedTransaction"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    });
     Case {
         latest: latest.clone(),
         signed_transaction: signed["signedTransaction"].as_str().unwrap().into(),
+        approvals,
     }
 }

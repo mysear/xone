@@ -2920,6 +2920,14 @@ const lfjExecutors=new Map([
     pools:['0x2d8c887a9b691f2b185d76cb3f7408163bc6717d','0x804226ca4edb38e7ef56d16d16e92dc3223347a0']}]
 ]);
 
+export const avalancheGenesis='0x31ced5b9beb7f8782b014660da0cb18cc409f121f408186886e1ca3e8eeca96b';
+export function lfjApprovalAllowed(version,token,owner,spender){
+  const executor=lfjExecutors.get(version);
+  return Boolean(executor && (version==='xone-lfj-v3/1'?lfjMixedTokens:lfjSingleTokens).includes(token) &&
+    [owner,spender].every(evmAddress) && owner!==spender &&
+    ![...lfjSingleTokens,...lfjMixedTokens,...executor.pools].some(a=>a===owner || a===spender));
+}
+
 // These adapters use fixed-width ABI words. Read the recipient
 // and inclusive deadline from the actual call that the wallet will sign.
 function registrationCall(build,base,simulation){
@@ -3088,8 +3096,7 @@ export async function lfjFundingPlan(build,q,chain){
   const {sellToken:token,costsHash}=q.executionBinding,exactOut=q.kind==='EXACT_OUT';
   const requiredInput=q.consumedIn,block=q.snapshotRef.block;
   registrationCheck(pin && chain.ready===true && chain.chainKey===q.chainKey && q.chainKey==='evm:43114' &&
-    block.chain_key===q.chainKey && evmHash(block.hash) && [owner,spender].every(evmAddress) && owner!==spender &&
-    ![...lfjSingleTokens,...lfjMixedTokens,...pin.pools].some(a=>a===owner || a===spender) &&
+    block.chain_key===q.chainKey && evmHash(block.hash) && lfjApprovalAllowed(version,token,owner,spender) &&
     selectedQuoteMatches(q,owner,chain) && quoteVerificationMatches({kind:q.kind,verification:'FAST'},q) &&
     quoteFeesMatch({...q.executionBinding,kind:q.kind},q) && protocolBindingsMatch(q,chain) &&
     executionStepsMatch(q,chain,pin.pools.length) && await executionDigestsMatch(q) &&
@@ -3673,6 +3680,65 @@ export function evmTrackedPageMatches(page,{chainKey,limit=4,refresh=false,after
 
 function requireReceipt(ok){
   if(!ok) throw new Error('节点回执与已登记交易或结算数据不一致');
+}
+
+// This endpoint rechecks the signed approval call, not the originating quote.
+// Match all requested evidence before rendering any success or fee information.
+export function lfjApprovalReceiptText(result,request){
+  const {checkWitness,checkFinality,checkTokenProof,...call}=request;
+  const {status,settlement:s,blockHash,blockNumber,transactionIndex,
+    receiptCommitment:c,finality:f,tokenProof:p}=result;
+  const expected={...call,chainKey:'evm:43114',genesisHash:avalancheGenesis,status,blockHash,blockNumber,
+    transactionIndex,authority:'NODE_OBSERVATION',submitted:false,broadcast:false,verified:false,finalized:false,
+    settlement:s};
+  const lines=[status+' · '+evmReceiptStates[status],'Avalanche · 授权交易 '+call.transactionHash];
+  if(checkWitness){
+    expected.witness={sources:2,matched:true};
+    lines.push('Router 双节点复核一致');
+  }
+  if(status==='NOT_OBSERVED'){
+    requireReceipt(!checkFinality && !checkTokenProof && s===null && blockHash===null && blockNumber===null &&
+      transactionIndex===null && sameJson(result,expected));
+    return [...lines,'暂未查到授权回执，无法确认交易是否待打包。请稍后重查，勿重复提交。'].join('\n');
+  }
+  requireReceipt(['SUCCESS','REVERTED'].includes(status) && evmHash(blockHash) &&
+    blockQuantity(blockNumber) && BigInt(blockNumber)>0n && blockQuantity(transactionIndex) &&
+    BigInt(transactionIndex)<4096n && unsigned64(s.nonce) && unsigned64(s.gasUsed) && BigInt(s.gasUsed)>=21000n &&
+    [s.effectiveGasPrice,s.fee,s.allowanceAfter].every(isAmount) &&
+    BigInt(s.gasUsed)*BigInt(s.effectiveGasPrice)===BigInt(s.fee));
+  expected.settlement={nonce:s.nonce,gasUsed:s.gasUsed,effectiveGasPrice:s.effectiveGasPrice,
+    fee:s.fee,allowanceAfter:s.allowanceAfter};
+  requireReceipt([c.windowStart,c.windowEnd,c.anchorNumber].every(blockQuantity) &&
+    evmHash(c.anchorHash) && evmHash(c.receiptsRoot));
+  const height=BigInt(blockNumber),anchor=BigInt(c.anchorNumber);
+  requireReceipt(c.kind==='coreth'
+    ? c.windowStart===blockNumber && c.windowEnd===blockNumber && c.anchorNumber===blockNumber && c.anchorHash===blockHash
+    : c.kind==='coreth-sae' && BigInt(c.windowStart)<=height && height<=BigInt(c.windowEnd) &&
+      BigInt(c.windowEnd)-BigInt(c.windowStart)<16n && BigInt(c.windowEnd)<anchor && anchor-height<=32n &&
+      c.anchorHash!==blockHash);
+  expected.receiptCommitment={kind:c.kind,windowStart:c.windowStart,windowEnd:c.windowEnd,
+    anchorNumber:c.anchorNumber,anchorHash:c.anchorHash,receiptsRoot:c.receiptsRoot};
+  lines.push('收录区块 '+height+' · '+blockHash+' · 交易索引 '+BigInt(transactionIndex),
+    '回执锚点 '+anchor+' · '+c.anchorHash,'nonce '+s.nonce+' · 网络费 '+s.fee+' wei',
+    '收录块末额度 '+s.allowanceAfter+'（卖币最小单位）');
+  if(checkTokenProof){
+    requireReceipt(c.windowEnd===blockNumber && evmHash(p.stateRoot));
+    expected.tokenProof={blockHash,anchorHash:c.anchorHash,stateRoot:p.stateRoot,owner:call.owner,
+      token:call.token,spender:call.spender,allowanceAfter:s.allowanceAfter};
+    lines.push('Router 已核对 Coreth 额度存储证明');
+  }
+  if(checkFinality){
+    requireReceipt(checkWitness && blockQuantity(f.commonNumber) && evmHash(f.commonHash) &&
+      BigInt(f.commonNumber)>=anchor && BigInt(f.commonNumber)-anchor<=64n &&
+      (anchor===BigInt(f.commonNumber))===(f.commonHash===c.anchorHash));
+    expected.finality={anchorNumber:c.anchorNumber,anchorHash:c.anchorHash,commonNumber:f.commonNumber,
+      commonHash:f.commonHash,finalizedTagCoversAnchor:true};
+    lines.push('双节点 finalized 标签覆盖回执锚点 · 共同高度 '+BigInt(f.commonNumber));
+  }
+  requireReceipt(sameJson(result,expected));
+  if(status==='SUCCESS' && s.allowanceAfter!==call.amount)lines.push('块末额度与本次授权金额不同，可能已被其他交易改变。');
+  lines.push('以上为 Router 节点观测，未独立验证最终性。继续授权或兑换前请重新取价并复查实际额度。');
+  return lines.join('\n');
 }
 function baseSettlementLines(s){
   const f=s.fees;

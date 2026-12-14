@@ -10,7 +10,7 @@ import {opFeeFields} from './v3-op-fees.js';
 import {verifyEvmSigner} from './evm-signer.js';
 import {keccak256,v3WireHash} from './keccak.js';
 import {encodeTransactionTemplate,routerBalanceProofRequired,ethereumUsdc,v3ApprovalAllowed,
-  baseApprovalExecutorHash,baseApprovalAllowed} from './model.js?v=direct-v2-allowance';
+  baseApprovalExecutorHash,baseApprovalAllowed,lfjApprovalAllowed} from './model.js?v=direct-v2-allowance';
 
 const word=n=>BigInt(n).toString(16).padStart(64,'0');
 const topic=keccak256('0x'+Array.from('Approval(address,address,uint256)',c=>c.charCodeAt(0).toString(16)).join(''));
@@ -32,7 +32,9 @@ export function validateApprovalPackage(pkg){
   const router=executionAdapterVersion==='uniswap-v2-router02/1.1.0-beta.0';
   const v3=executionAdapterVersion==='uniswap-v3-swap-router/2';
   const base=baseApprovalExecutorHash(executionAdapterVersion);
-  verify(direct?['evm:56','evm:10','evm:8453'].includes(chainKey):
+  const lfj=chainKey==='evm:43114';
+  verify(lfj?lfjApprovalAllowed(executionAdapterVersion,token,owner,spender):
+    direct?['evm:56','evm:10','evm:8453'].includes(chainKey):
     router?['evm:1','evm:31337'].includes(chainKey):
     v3?v3ApprovalAllowed(chainKey,token,spender):
     base?baseApprovalAllowed(chainKey,token,spender,owner):
@@ -42,16 +44,25 @@ export function validateApprovalPackage(pkg){
     typeof quoteId==='string' && digest(quoteId.replace(/^xo-/,'')) && digest(preparationHash) && digest(bindingHash) &&
     [quoteBlockHash,blockHash].every(validHash) &&
     decimal(blockNumber) && BigInt(blockNumber)>0n && BigInt(blockNumber)<1n<<64n &&
-    Number.isSafeInteger(expiresAtMs) && expiresAtMs>0 && (base || expiresAtMs%1000===0) &&
+    Number.isSafeInteger(expiresAtMs) && expiresAtMs>0 && (base || lfj || expiresAtMs%1000===0) &&
     decimal(observedAllowance) && decimal(requiredInput) && BigInt(observedAllowance)<BigInt(requiredInput) &&
-    BigInt(requiredInput)<(1n<<256n)-1n);
+    BigInt(requiredInput)<(lfj?1n<<128n:(1n<<256n)-1n));
   const amount=observedAllowance==='0'?requiredInput:'0';
   const transaction={chainId:'0x'+BigInt(chainKey.slice(4)).toString(16),from:owner,to:token,
     value:'0x0',data:'0x095ea7b3'+word(spender)+word(amount)};
   verify(same(pkg,{action:amount==='0'?'RESET':'APPROVE',chainKey,owner,token,spender,amount,requiredInput,
     observedAllowance,quoteId,quoteBlockHash,preparationHash,bindingHash,executionAdapterVersion,
-    blockHash,blockNumber,expiresAtMs,transaction,signed:false,submitted:false}));
+    blockHash,blockNumber,expiresAtMs,transaction,signed:false,submitted:false,
+    ...(lfj?{authority:'WALLET_RPC_OBSERVATION'}:{})}));
   return pkg;
+}
+
+export function lfjApprovalReceiptRequest(pkg,transactionHash,{checkWitness,checkFinality,checkTokenProof}){
+  const {chainKey,owner,token,spender,amount,executionAdapterVersion}=validateApprovalPackage(pkg);
+  verify(chainKey==='evm:43114' && validHash(transactionHash) &&
+    [checkWitness,checkFinality,checkTokenProof].every(v=>typeof v==='boolean'));
+  return {transactionHash,owner,token,spender,amount,executionAdapterVersion,
+    checkWitness:checkWitness||checkFinality,checkFinality,checkTokenProof};
 }
 
 function signedCall(tx,expected,hash){
@@ -130,7 +141,7 @@ async function allowance(provider,pkg,header,check){
 const pendingReviews=new WeakMap();
 async function review(provider,pkg,hash,current,previous,dual,finalized,replacementPoint=null){
   validateApprovalPackage(pkg);
-  verify(validHash(hash));
+  verify(pkg.chainKey!=='evm:43114' && validHash(hash));
   const key=encodeTransactionTemplate(pkg);
   const saved=pendingReviews.get(previous);
   if(saved){

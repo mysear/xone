@@ -16,8 +16,8 @@ mod mixed;
 mod receipt;
 pub use mixed::v3_swap_deltas;
 pub use receipt::{
-    receipt_accounts, reconcile_pending, reconcile_receipt, validate_receipt_binding,
-    ReceiptAccounts,
+    receipt_accounts, reconcile_approval, reconcile_pending, reconcile_receipt,
+    validate_receipt_binding, ReceiptAccounts,
 };
 
 /// Maximum number of complete signed swap observations accepted per local replay.

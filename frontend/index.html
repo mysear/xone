@@ -52,7 +52,7 @@
         <fieldset id="evmFeeOptions" hidden><legend>EVM交易费用上限</legend><label>Gas上限<input id="evmGasLimit" value="500000" inputmode="numeric" /></label><label>最高Gas单价（wei）<input id="evmMaxFee" value="3000000000" inputmode="numeric" /></label><label>优先费上限（wei）<input id="evmPriorityFee" value="1000000000" inputmode="numeric" /></label><label>最高网络费预算（wei）<input id="evmFeeBudget" value="1500000000000000" inputmode="numeric" /></label></fieldset><label>输入账户（可选：Token 默认 ATA，原生 SOL 默认用户）<input id="sourceAccount" autocomplete="off" /></label><label>输出账户（可选：Token 默认 ATA，原生 SOL 默认用户）<input id="destinationAccount" autocomplete="off" /></label><label class="auto-refresh"><input id="createDestinationAta" type="checkbox" /> 缺失收款 ATA 时加入创建指令（按 Token 扩展计租金）</label><label class="auto-refresh"><input id="wrapSourceSol" type="checkbox" /> 输入为 WSOL 时用 SOL 补足余额</label><label class="auto-refresh"><input id="refundWrappedSource" type="checkbox" /> 用独立临时WSOL输入账户，兑换后收回余量和租金</label><label class="auto-refresh"><input id="unwrapDestinationSol" type="checkbox" /> 将本次收到的WSOL解包为SOL（调用方即收款方）</label><label class="auto-refresh"><input id="simulatePreparation" type="checkbox" /> 只读模拟并核对实际到账</label>
         <fieldset id="evmApprovalPanel" hidden>
           <legend id="evmApprovalLegend">卖币授权不足 · 独立授权调用</legend>
-          <p id="evmApprovalLfjNotice" class="details" hidden>Avalanche 授权复查仅使用钱包 RPC 观测，未验证 Coreth 状态证明。请在外部钱包核对授权回执和实际额度，本页不支持导入此授权文件核账。</p>
+          <p id="evmApprovalLfjNotice" class="details" hidden>Avalanche 授权复查仅使用钱包 RPC 观测，未验证 Coreth 状态证明。外部钱包执行后，可在「卖币授权交易核账」导入原文件，通过管理员 Router 复查回执和块末额度。</p>
           <p class="details">复查会请求连接付款账户，并将授权调用发给钱包节点做只读模拟。页面不签名、不广播。授权允许指定合约转走代币，报价过期不会撤销授权。</p>
           <button id="evmApprovalCheck" type="button" class="secondary" disabled>用钱包节点复查授权</button>
           <p id="evmApprovalStatus" class="details" role="status"></p>
@@ -312,14 +312,24 @@
 
     <details id="evmApprovalReceipt" class="card receipt-panel">
       <summary>卖币授权交易核账</summary>
-      <p class="details">报价过期或刷新后仍可核账。请切换钱包到授权网络，选择页面下载的未签名授权调用，填写外部钱包实际执行授权的交易哈希。文件仅在本地读取，切勿选择签名文件。</p>
+      <p class="details">报价过期或刷新后仍可核账。请选择页面下载的未签名授权调用，填写外部钱包实际执行授权的交易哈希。切勿选择签名文件。Avalanche LFJ 使用管理员 Router，其他支持的网络在本地通过钱包节点核对。</p>
+      <div id="evmApprovalReceiptLocalInfo">
+      <p class="details">本地核账请将钱包切换至授权网络。文件仅在本地读取。</p>
       <p class="details">若已验签的待打包交易在复查时消失，页面会核对付款账户的交易序号（nonce），默认向前查找最多 16 个区块，止于授权复查块。核对到相同授权调用后，再次查询会自动复查已找到的区块。</p>
       <p class="details">刷新、关闭面板、清除、更换文件或修改交易哈希会清除对照记录。此后仍可直接填写替换交易哈希核对授权结果，但无法据此证明它替换了原交易。</p>
       <p class="details">若替换交易的合约地址、转账金额和调用数据与授权文件相同，页面会继续核对替换交易的回执、费用和额度。此时 finalized 检查针对替换交易的收录区块。</p>
+      </div>
       <label>原授权调用（JSON）<input id="evmApprovalReceiptFile" type="file" accept=".json,application/json" /></label>
       <p id="evmApprovalReceiptTerms" class="details"></p>
       <label>授权交易哈希<input id="evmApprovalReceiptHash" placeholder="0x…" autocomplete="off" spellcheck="false" /></label>
-      <label class="auto-refresh"><input id="evmApprovalReceiptWitnessEnabled" type="checkbox" autocomplete="off" /> 用第二个节点复核授权交易</label>
+      <fieldset id="evmApprovalReceiptLfj" hidden>
+        <legend>Avalanche LFJ · Router 只读核账</legend>
+        <p class="details">仅核对指定交易哈希，需管理员权限。使用 Router 配置的节点，不调用浏览器钱包。核对收录区块和块末额度，不自动查找替换交易。双节点检查不能独立验证共识最终性。</p>
+        <label class="auto-refresh"><input id="evmApprovalReceiptLfjWitness" type="checkbox" autocomplete="off" /> 使用 Router 的第二个节点复核</label>
+        <label class="auto-refresh"><input id="evmApprovalReceiptLfjFinality" type="checkbox" autocomplete="off" /> 检查双节点 finalized 标签覆盖回执锚点（仅限近期已收录交易）</label>
+        <label class="auto-refresh"><input id="evmApprovalReceiptLfjProof" type="checkbox" autocomplete="off" /> 要求 Coreth 代币额度存储证明（仅限结算窗口末块）</label>
+      </fieldset>
+      <label class="auto-refresh" id="evmApprovalReceiptLocalWitness"><input id="evmApprovalReceiptWitnessEnabled" type="checkbox" autocomplete="off" /> 用第二个节点复核授权交易</label>
       <fieldset id="evmApprovalReceiptWitnessOptions" hidden>
         <legend>双节点核账</legend>
         <p class="details">请选择独立于钱包节点且允许跨域查询的公共 HTTPS 服务。请勿填写凭据或密钥。任一节点无法验证或结果冲突时停止核账。</p>

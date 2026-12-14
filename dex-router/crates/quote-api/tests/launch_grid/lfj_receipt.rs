@@ -7,6 +7,8 @@ use super::{
 };
 #[path = "lfj_receipt_accounts.rs"]
 mod accounts;
+#[path = "lfj_approval_receipt.rs"]
+mod approval;
 #[path = "lfj_receipt_pending.rs"]
 mod pending;
 #[path = "lfj_receipt_proofs.rs"]
@@ -268,6 +270,7 @@ fn events(case: &Case, receipt: &Value, s: Scenario) -> Vec<Value> {
 }
 
 struct Observation {
+    approval: Option<approval::Contracts>,
     evidence: Option<proofs::Evidence>,
     pending: Value,
     accounts: accounts::Balances,
@@ -375,7 +378,9 @@ fn mined(
     if s != Archived && r["status"] == "0x1" {
         r["logs"] = json!(events(case, &r, s));
     }
-    // Keep the target behind a genuine reverted call for the paired check.
+    // Paired puts a revert first. Followed and the approval/swap pair put
+    // the target first, so its event need not equal the final allowance.
+    let followed = s == Followed || (s == Archived && previous.is_some());
     let mut receipts = Vec::new();
     let mut wires = Vec::new();
     let mut hashes = Vec::new();
@@ -402,7 +407,7 @@ fn mined(
         raw = "0x02".into();
     }
     hashes.push(tx_hash.clone());
-    if s == Followed {
+    if followed {
         let (other, _) = prior.as_mut().unwrap();
         other["transactionIndex"] = hex_num(1);
         r["transactionIndex"] = hex_num(0);
@@ -422,12 +427,19 @@ fn mined(
     block["parentHash"] = original;
     block["number"] = hex_num(height);
     block["timestamp"] = hex_num(time);
-    if s != Followed {
+    if !followed {
         block["gasUsed"] = r["cumulativeGasUsed"].clone();
     }
     if s == Replacement {
         block["stateRoot"] = json!(format!("0x{}", "aa".repeat(32)));
     }
+    let mut bloom = bytes(&r["logsBloom"]);
+    if let Some((other, _)) = &prior {
+        for (entry, other) in bloom.iter_mut().zip(bytes(&other["logsBloom"])) {
+            *entry |= other;
+        }
+    }
+    let bloom = json!(format!("0x{}", hex::encode(bloom)));
     if hel {
         // SAE header gas is not the sum of this execution block's receipts.
         block["gasUsed"] = archive.header["gasUsed"].clone();
@@ -437,7 +449,7 @@ fn mined(
         block["logsBloom"] = json!(format!("0x{}", "00".repeat(256)));
         block["receiptsRoot"] = json!(root(&[]));
     } else {
-        block["logsBloom"] = r["logsBloom"].clone();
+        block["logsBloom"] = bloom.clone();
         block["receiptsRoot"] = receipt_root.clone();
     }
     if s == WrongBloom && !hel {
@@ -447,6 +459,18 @@ fn mined(
     r["blockHash"] = block["hash"].clone();
     if let Some((prev, _)) = &mut prior {
         prev["blockHash"] = block["hash"].clone();
+        if followed {
+            let first = r["logs"].as_array().unwrap().len();
+            let hash = prev["transactionHash"].clone();
+            for (i, log) in prev["logs"].as_array_mut().unwrap().iter_mut().enumerate() {
+                log["removed"] = json!(false);
+                log["blockHash"] = block["hash"].clone();
+                log["blockNumber"] = hex_num(height);
+                log["transactionHash"] = hash.clone();
+                log["transactionIndex"] = hex_num(1);
+                log["logIndex"] = hex_num((first + i) as u64);
+            }
+        }
     }
     let index = r["transactionIndex"].clone();
     for (i, log) in r["logs"].as_array_mut().unwrap().iter_mut().enumerate() {
@@ -471,7 +495,7 @@ fn mined(
         next["transactions"] = json!([]);
         next["transactionsRoot"] = json!(root(&[]));
         next["gasUsed"] = json!("0x0");
-        next["logsBloom"] = r["logsBloom"].clone();
+        next["logsBloom"] = bloom;
         if s == WrongBloom {
             next["logsBloom"] = json!(format!("0x{}", "00".repeat(256)));
         }
@@ -489,6 +513,7 @@ fn mined(
     };
     assert!(code.is_string());
     Observation {
+        approval: None,
         evidence: None,
         pending: Value::Null,
         accounts: accounts::Balances::new(case, obs, &r),
@@ -519,6 +544,16 @@ fn respond(obs: &Observation, s: Scenario, count: &AtomicUsize, req: Value) -> J
     let params = &req["params"];
     let hash = &obs.receipt["transactionHash"];
     let result = match req["method"].as_str().unwrap() {
+        "eth_getBlockByNumber"
+            if params[0] == "0x0" && obs.approval.is_some() && s != WrongGenesis =>
+        {
+            json!({"number":"0x0","hash":super::rpc::GENESIS})
+        }
+        method @ ("eth_getCode" | "eth_getStorageAt" | "eth_call") if obs.approval.is_some() => obs
+            .approval
+            .as_ref()
+            .unwrap()
+            .respond(obs, s, method, params),
         "eth_chainId" => json!("0xa86a"),
         "eth_getBlockByNumber" if params[0] == "0x0" => {
             let byte = if s == WrongGenesis { "cd" } else { "ab" };
@@ -570,7 +605,7 @@ fn respond(obs: &Observation, s: Scenario, count: &AtomicUsize, req: Value) -> J
         "eth_getBlockReceipts" => {
             assert_eq!(params, &json!([block["hash"]]));
             match &obs.previous {
-                Some((r, _)) if s == Followed => json!([obs.receipt, r]),
+                Some((r, _)) if r["transactionIndex"] == "0x1" => json!([obs.receipt, r]),
                 Some((r, _)) => json!([r, obs.receipt]),
                 None => json!([obs.receipt]),
             }
@@ -624,10 +659,20 @@ async fn serve(obs: Arc<Observation>, s: Scenario) -> Node {
 }
 
 async fn request(fresh: &Api, body: &Value, token: &str, wire: &str) -> (u16, Value) {
+    post_receipt(fresh, body, token, wire, "/v1/transactions/lfj/receipt").await
+}
+
+async fn post_receipt(
+    fresh: &Api,
+    body: &Value,
+    token: &str,
+    wire: &str,
+    path: &str,
+) -> (u16, Value) {
     let response = fresh
         .handler()
         .oneshot(
-            Request::post("/v1/transactions/lfj/receipt")
+            Request::post(path)
                 .header("authorization", format!("Bearer {token}"))
                 .header("content-type", "application/json")
                 .body(Body::from(body.to_string()))
@@ -799,6 +844,7 @@ pub(super) async fn check(
     signed_journal: &std::path::Path,
 ) {
     use Scenario::*;
+    approval::check(api, archive, cases, rows).await;
     for (case, row) in cases.iter().zip(rows) {
         proofs::check_archived(api, archive, case, &row["archived"]).await;
         verify(api, archive, case, &row["success"], Found, None).await;

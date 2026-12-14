@@ -1,5 +1,10 @@
 use super::{err, json, token_read, Amount, Api, BalancePoint, Context, Result};
 
+pub(super) fn call(owner: &str, token: &str, executor: &str) -> serde_json::Value {
+    let data = format!("0xdd62ed3e{:0>64}{:0>64}", &owner[2..], &executor[2..]);
+    json!({"from":owner,"to":token,"data":data,"gas":"0x30d40"})
+}
+
 pub(super) async fn read(
     api: &Api,
     context: &Context,
@@ -7,12 +12,7 @@ pub(super) async fn read(
     before: BalancePoint<'_>,
     after: BalancePoint<'_>,
 ) -> Result<(Amount, Amount)> {
-    let data = format!(
-        "0xdd62ed3e{:0>64}{:0>64}",
-        &context.caller[2..],
-        &executor[2..]
-    );
-    let call = json!({"from":context.caller,"to":context.sell_token,"data":data,"gas":"0x30d40"});
+    let call = call(&context.caller, &context.sell_token, executor);
     tokio::try_join!(
         token_read(api, &context.chain_key, call.clone(), before),
         token_read(api, &context.chain_key, call, after),

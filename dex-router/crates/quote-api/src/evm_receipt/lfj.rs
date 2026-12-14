@@ -22,6 +22,8 @@ use std::{
 use xone_config::LfjSingleExecutor;
 use xone_simulation::lfj_settlement::{reconcile_receipt, validate_receipt_binding};
 
+mod approval;
+pub(crate) use approval::approval_receipt;
 mod balances;
 mod coreth;
 mod proof;
@@ -244,8 +246,44 @@ async fn query_nodes(
     if !request.check_witness {
         return query(api, request, executor, &chain.genesis_hash).await;
     }
-    let url = &config.api.lfj_receipt_witness_rpc;
-    xone_config::validate_lfj_receipt_witness(&chain.rpc_urls[0], url)?;
+    let witness = witness_api(api, &chain.rpc_urls[0])?;
+    let (primary, secondary) = tokio::try_join!(
+        query(api, request, executor, &chain.genesis_hash),
+        query(&witness, request, executor, &chain.genesis_hash)
+    )?;
+    agree(
+        api,
+        &witness,
+        primary,
+        secondary,
+        request.check_finality,
+        pinned,
+    )
+    .await
+}
+
+async fn agree(
+    api: &Api,
+    witness: &Api,
+    mut primary: Value,
+    secondary: Value,
+    check_finality: bool,
+    pinned: Option<&(u64, String)>,
+) -> Result<Value> {
+    if primary != secondary {
+        return Err(err("EVM_NODE_RECEIPT_WITNESS_MISMATCH"));
+    }
+    primary["witness"] = json!({"sources":2,"matched":true});
+    if check_finality {
+        primary["finality"] =
+            coreth::finality(api, witness, &primary["receiptCommitment"], pinned).await?;
+    }
+    Ok(primary)
+}
+
+fn witness_api(api: &Api, primary: &str) -> Result<Api> {
+    let url = &api.config.config.api.lfj_receipt_witness_rpc;
+    xone_config::validate_lfj_receipt_witness(primary, url)?;
     let mut witness = api.clone();
     Arc::make_mut(&mut witness.config)
         .config
@@ -254,27 +292,10 @@ async fn query_nodes(
         .find(|c| c.key == CHAIN)
         .ok_or_else(|| err("LFJ_RECEIPT_WITNESS_CONFIG"))?
         .rpc_urls = vec![url.clone()];
-    let (mut primary, secondary) = tokio::try_join!(
-        query(api, request, executor, &chain.genesis_hash),
-        query(&witness, request, executor, &chain.genesis_hash)
-    )?;
-    if primary != secondary {
-        return Err(err("EVM_NODE_RECEIPT_WITNESS_MISMATCH"));
-    }
-    primary["witness"] = json!({"sources":2,"matched":true});
-    if request.check_finality {
-        primary["finality"] =
-            coreth::finality(api, &witness, &primary["receiptCommitment"], pinned).await?;
-    }
-    Ok(primary)
+    Ok(witness)
 }
 
-async fn query(
-    api: &Api,
-    request: &ReceiptRequest,
-    executor: &LfjSingleExecutor,
-    genesis_hash: &str,
-) -> Result<Value> {
+async fn identity(api: &Api, genesis_hash: &str) -> Result<()> {
     if quantity_u64(&rpc(api, CHAIN, "eth_chainId", json!([])).await?)? != 43114 {
         return Err(err("EVM_RPC_WRONG_CHAIN"));
     }
@@ -287,6 +308,16 @@ async fn query(
     {
         return Err(err("EVM_RPC_WRONG_GENESIS"));
     }
+    Ok(())
+}
+
+async fn query(
+    api: &Api,
+    request: &ReceiptRequest,
+    executor: &LfjSingleExecutor,
+    genesis_hash: &str,
+) -> Result<Value> {
+    identity(api, genesis_hash).await?;
     let tx = &request.transaction_hash;
     let receipt = rpc(api, CHAIN, "eth_getTransactionReceipt", json!([tx])).await?;
     let mut result = json!({

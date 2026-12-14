@@ -7,7 +7,7 @@ use alloy_rlp::RlpEncodable;
 use alloy_trie::{proof::verify_proof, Nibbles};
 
 mod token;
-pub(super) use token::tokens;
+pub(super) use token::{approval, approval_token, tokens};
 
 // Coreth commits a fifth field that is not part of the EIP-1186 response.
 // Reconstruct both canonical boolean encodings and require inclusion, never

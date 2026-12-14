@@ -15,7 +15,7 @@ pub(super) const USDT_IMPL: &str = "0xba2a995bd4ab9e605454ccef88169352cd5f75a6";
 const V3: &str = "0x804226ca4edb38e7ef56d16d16e92dc3223347a0";
 const MIXED_PAIR: &str = "0x2d8c887a9b691f2b185d76cb3f7408163bc6717d";
 const NATIVE: u64 = 1_000_000_000_000_000_000;
-const GENESIS: &str = "0x31ced5b9beb7f8782b014660da0cb18cc409f121f408186886e1ca3e8eeca96b";
+pub(super) const GENESIS: &str = "0x31ced5b9beb7f8782b014660da0cb18cc409f121f408186886e1ca3e8eeca96b";
 
 pub(super) struct Archive {
     pub(super) header: Value,

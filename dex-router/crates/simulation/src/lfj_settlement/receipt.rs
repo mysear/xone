@@ -8,7 +8,7 @@ use super::{
 };
 use crate::op_transaction::authenticate_evm_user;
 use revm::primitives::{keccak256, Address, TxKind, B256};
-use xone_execution_plan::lfj_v3::BoundSwap;
+use xone_execution_plan::{lfj_v3::BoundSwap, Transaction};
 
 const APPROVAL: &[u8] = b"Approval(address,address,uint256)";
 const HELICON: u64 = 1_790_089_200;
@@ -226,21 +226,26 @@ struct SignedTerms {
     priority: Amount,
 }
 
-fn signed_terms(swap: &Swap, hash: &Value, wire: &[u8]) -> Result<SignedTerms> {
+fn signed_terms(
+    tx: &Transaction,
+    intrinsic: u64,
+    hash: &Value,
+    wire: &[u8],
+) -> Result<SignedTerms> {
     let user = authenticate_evm_user(
         43114,
         B256::from(data::<32>(hash)?),
-        Address::from(data::<20>(&json!(swap.tx.from))?),
+        Address::from(data::<20>(&json!(tx.from))?),
         wire,
         MAX_SWAP_WIRE,
     )?;
     let env = user.environment();
     if user.transaction_type() != 2
-        || env.transact_to != TxKind::Call(Address::from(data::<20>(&json!(swap.tx.to))?))
+        || env.transact_to != TxKind::Call(Address::from(data::<20>(&json!(tx.to))?))
         || !env.access_list.is_empty()
         || !env.value.is_zero()
-        || env.gas_limit < swap.intrinsic
-        || swap.tx.data != format!("0x{}", hex::encode(&env.data))
+        || env.gas_limit < intrinsic
+        || tx.data != format!("0x{}", hex::encode(&env.data))
     {
         return Err(bad());
     }
@@ -262,7 +267,13 @@ pub fn reconcile_pending(tx_hash: &str, wire: &str, binding: &Value) -> Result<V
     }
     let bytes = hex::decode(digits(&json!(wire))?).map_err(|_| bad())?;
     let route = route(binding).map_err(|_| bad())?;
-    let terms = signed_terms(&route.swap, &json!(tx_hash), &bytes).map_err(|_| bad())?;
+    let terms = signed_terms(
+        &route.swap.tx,
+        route.swap.intrinsic,
+        &json!(tx_hash),
+        &bytes,
+    )
+    .map_err(|_| bad())?;
     evm_native_cost::reserve(terms.gas_limit, &terms.cap).map_err(|_| bad())?;
     Ok(json!({
         "nonce": terms.nonce.to_string(), "gasLimit": terms.gas_limit.to_string(),
@@ -281,9 +292,13 @@ pub fn reconcile_receipt(
     check(block, receipt, wire, binding).map_err(|_| bad())
 }
 
-fn check(block: &Value, receipt: &Value, wire: &[u8], binding: &Value) -> Result<Value> {
-    let mut route = route(binding)?;
-    let swap = &route.swap;
+fn included(
+    block: &Value,
+    receipt: &Value,
+    wire: &[u8],
+    tx: &Transaction,
+    intrinsic: u64,
+) -> Result<(bool, u64, u64, evm_native_cost::NativeCost)> {
     let index = usize::try_from(number(&receipt["transactionIndex"])?).map_err(|_| bad())?;
     let success = match text(&receipt["status"])? {
         "0x1" => true,
@@ -295,22 +310,21 @@ fn check(block: &Value, receipt: &Value, wire: &[u8], binding: &Value) -> Result
         gas_limit,
         cap,
         priority,
-    } = signed_terms(swap, &receipt["transactionHash"], wire)?;
+    } = signed_terms(tx, intrinsic, &receipt["transactionHash"], wire)?;
     let gas = number(&receipt["gasUsed"])?;
     let timestamp = number(&block["timestamp"])?;
     let cumulative = number(&receipt["cumulativeGasUsed"])?;
     let previous = cumulative.checked_sub(gas).ok_or_else(bad)?;
     let base = quantity(&block["baseFeePerGas"])?;
     let cost = evm_native_cost::measured_native_cost(gas, gas_limit, &base, &cap, Some(&priority))?;
-    if (success && timestamp > swap.deadline)
-        || block["transactions"][index] != receipt["transactionHash"]
+    if block["transactions"][index] != receipt["transactionHash"]
         || block["hash"] != receipt["blockHash"]
         || block["number"] != receipt["blockNumber"]
         || receipt["type"] != "0x2"
-        || receipt["from"] != swap.tx.from
-        || receipt["to"] != swap.tx.to
+        || receipt["from"] != tx.from
+        || receipt["to"] != tx.to
         || !matches!(receipt.get("contractAddress"), Some(Value::Null))
-        || gas < swap.intrinsic
+        || gas < intrinsic
         || (index == 0) != (previous == 0)
         || previous.checked_add(gas_limit).ok_or_else(bad)? > number(&block["gasLimit"])?
         // Under Helicon SAE the transaction block's gasUsed does not
@@ -318,6 +332,64 @@ fn check(block: &Value, receipt: &Value, wire: &[u8], binding: &Value) -> Result
         || (timestamp < HELICON && cumulative > number(&block["gasUsed"])?)
         || quantity(&receipt["effectiveGasPrice"])? != cost.effective_gas_price
     {
+        return Err(bad());
+    }
+    Ok((success, nonce, gas, cost))
+}
+
+/// Match the signed approve calldata, receipt and sole allowed event. The
+/// block-end allowance is a separate read because later swaps can consume it.
+pub fn reconcile_approval(
+    block: &Value,
+    receipt: &Value,
+    wire: &[u8],
+    owner: &str,
+    token: &str,
+    spender: &str,
+    amount: &Amount,
+) -> Result<(bool, Value)> {
+    for address in [owner, token, spender] {
+        super::validate_address(address)?;
+    }
+    let mut abi = Vec::with_capacity(68);
+    abi.extend_from_slice(&keccak256(b"approve(address,uint256)")[..4]);
+    abi.extend_from_slice(&[0; 12]);
+    abi.extend_from_slice(&data::<20>(&json!(spender))?);
+    abi.extend_from_slice(&amount.to_be_bytes()?);
+    let tx = Transaction {
+        chain_key: "evm:43114".into(),
+        from: owner.into(),
+        to: token.into(),
+        data: format!("0x{}", hex::encode(&abi)),
+        value: Amount::zero(),
+    };
+    let (success, nonce, gas, cost) = included(block, receipt, wire, &tx, super::intrinsic(&abi))?;
+    match (
+        success,
+        receipt["logs"].as_array().ok_or_else(bad)?.as_slice(),
+    ) {
+        (true, [log]) => {
+            let mut next = number(&log["logIndex"])?;
+            indexed_log(receipt, log, (token, owner, spender), APPROVAL, &mut next)?;
+            if data::<32>(&log["data"])? != amount.to_be_bytes()? {
+                return Err(bad());
+            }
+        }
+        (false, []) => {}
+        _ => return Err(bad()),
+    }
+    Ok((
+        success,
+        json!({"nonce":nonce.to_string(),"gasUsed":gas.to_string(),
+        "effectiveGasPrice":cost.effective_gas_price,"fee":cost.execution_fee}),
+    ))
+}
+
+fn check(block: &Value, receipt: &Value, wire: &[u8], binding: &Value) -> Result<Value> {
+    let mut route = route(binding)?;
+    let swap = &route.swap;
+    let (success, nonce, gas, cost) = included(block, receipt, wire, &swap.tx, swap.intrinsic)?;
+    if success && number(&block["timestamp"])? > swap.deadline {
         return Err(bad());
     }
     let remaining = receipt["logs"].as_array().ok_or_else(bad)?;

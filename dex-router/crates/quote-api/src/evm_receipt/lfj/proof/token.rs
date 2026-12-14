@@ -217,13 +217,13 @@ impl<'a> Plan<'a> {
     }
 }
 
-pub(in super::super) async fn tokens(api: &Api, proof: &Proof, balances: &Value) -> Result<Value> {
+pub(in super::super) fn approval_token(token: &str, mixed: bool) -> bool {
+    matches!((mixed, token), (true, BTC | USDT) | (false, WAVAX | USDC))
+}
+
+async fn read_plan(api: &Api, proof: &Proof, plan: &Plan<'_>) -> Result<(Value, Option<Delegate>)> {
     let bad = || err(MISMATCH);
     let root = B256::from(receipt_bytes::<32>(&proof.state_root)?);
-    let observed = balances["tokens"]
-        .as_object()
-        .filter(|m| !m.is_empty())
-        .ok_or_else(bad)?;
     let read = |address: &str, slots: Vec<String>| {
         rpc(
             api,
@@ -232,21 +232,101 @@ pub(in super::super) async fn tokens(api: &Api, proof: &Proof, balances: &Value)
             json!([address, slots, {"blockHash":proof.block["hash"],"requireCanonical":true}]),
         )
     };
+    let response = read(plan.token, plan.slots()).await?;
+    let (after, implementation) = plan.verify(root, &response).map_err(|_| bad())?;
+    if let Some(d) = &implementation {
+        let response = read(&d.address, vec![]).await?;
+        let leaf = account(root, &json!(d.address), &response, 0).map_err(|_| bad())?;
+        if leaf.code_hash != d.code {
+            return Err(bad());
+        }
+    }
+    Ok((after, implementation))
+}
+
+/// Observe the implementation and allowance at the end of the execution
+/// block. A later call in the same block may have spent the allowance.
+pub(in super::super) async fn approval(
+    api: &Api,
+    proof: &Proof,
+    token: &str,
+    owner: &str,
+    spender: &str,
+    prove: bool,
+) -> Result<(String, Option<Value>)> {
+    use super::super::super::{allowance, receipt_hex, token_read, BalancePoint};
+    let hash = proof.block["hash"].as_str().ok_or_else(|| err(MISMATCH))?;
+    let at = json!({"blockHash":hash,"requireCanonical":true});
+    let check_code = |address: &str, expected: B256| {
+        let params = json!([address, at]);
+        async move {
+            let code = rpc(api, CHAIN, "eth_getCode", params).await?;
+            let bytes = hex::decode(receipt_hex(&code)?).map_err(|_| err(MISMATCH))?;
+            if B256::from(keccak256(&bytes)) != expected {
+                return Err(err(MISMATCH));
+            }
+            Ok(())
+        }
+    };
+    let layout = layout(token)?;
+    check_code(token, layout.code).await?;
+    let implementation = if let Some(slot) = layout.proxy {
+        let raw = rpc(
+            api,
+            CHAIN,
+            "eth_getStorageAt",
+            json!([token, format!("{slot:#x}"), at]),
+        )
+        .await?;
+        let d = delegate(token, receipt_bytes::<32>(&raw)?.into())?;
+        check_code(&d.address, d.code).await?;
+        Some(d.address)
+    } else {
+        None
+    };
+    let after = token_read(
+        api,
+        CHAIN,
+        allowance::call(owner, token, spender),
+        BalancePoint::Block(hash, None),
+    )
+    .await?
+    .to_string();
+    if !prove {
+        return Ok((after, None));
+    }
+    if proof.commitment["windowEnd"] != proof.block["number"] {
+        return Err(err(MISMATCH));
+    }
+    let mut plan = Plan {
+        token,
+        layout,
+        keys: BTreeMap::new(),
+        allowance: None,
+    };
+    plan.include_allowance(&json!({"owner":owner,"spender":spender,"after":after}))?;
+    let (_, proven) = read_plan(api, proof, &plan).await?;
+    if proven.map(|d| d.address) != implementation {
+        return Err(err(MISMATCH));
+    }
+    let evidence = json!({"stateRoot":proof.state_root,"anchorHash":proof.commitment["anchorHash"],
+        "blockHash":hash,"token":token,"owner":owner,"spender":spender,"allowanceAfter":after});
+    Ok((after, Some(evidence)))
+}
+
+pub(in super::super) async fn tokens(api: &Api, proof: &Proof, balances: &Value) -> Result<Value> {
+    let bad = || err(MISMATCH);
+    let observed = balances["tokens"]
+        .as_object()
+        .filter(|m| !m.is_empty())
+        .ok_or_else(bad)?;
     let allowance = balances.get("allowance");
     let checks = observed.iter().map(|(token, owners)| async move {
         let mut plan = Plan::new(token, owners)?;
         if let Some(observation) = allowance.filter(|a| a["token"] == token.as_str()) {
             plan.include_allowance(observation)?;
         }
-        let response = read(token, plan.slots()).await?;
-        let (after, implementation) = plan.verify(root, &response).map_err(|_| bad())?;
-        if let Some(d) = implementation {
-            let response = read(&d.address, vec![]).await?;
-            let leaf = account(root, &json!(d.address), &response, 0).map_err(|_| bad())?;
-            if leaf.code_hash != d.code {
-                return Err(bad());
-            }
-        }
+        let (after, _) = read_plan(api, proof, &plan).await?;
         if plan
             .keys
             .values()
