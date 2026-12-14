@@ -1,8 +1,10 @@
 // Only an in-process Ganache test ledger may sign or mine here. The two
 // read-only adapters share that ledger. The finalized tag is controlled.
 import assert from 'node:assert/strict';
+import {readFile} from 'node:fs/promises';
 import {createRequire} from 'node:module';
 import {reviewV3Receipt,reviewV3Witness,signV3Template} from '../src/evm-wallet.js';
+import {v3BroadcastAllowed} from '../src/v3-policy.js';
 import {v3BuildMatches} from '../src/model.js';
 import {evmHeaderHash} from '../src/evm-block-roots.js';
 import {hash} from './build-fixture.js';
@@ -13,6 +15,33 @@ const current=()=>true;
 const hex=n=>'0x'+BigInt(n).toString(16);
 const pinned=new Set(['eth_getBalance','eth_getCode','eth_getTransactionCount','eth_call']);
 
+// Exercise only the deployment policy. Keep the default module unapproved
+// and never pass its in-memory test replacement to the wallet.
+async function checkPolicy(build,quote,chain){
+  assert.equal(v3BroadcastAllowed(build,quote,chain),false);
+  const file=new URL('../src/v3-policy.js',import.meta.url);
+  const approved=[{chainKey:quote.chainKey,target:build.executor.target,codeSha256:build.executor.code_sha256}];
+  const source=(await readFile(file,'utf8')).replace('const approved=[];','const approved='+JSON.stringify(approved)+';')
+    .replace("'./model.js?v=v3-chain-scope'",JSON.stringify(new URL('./model.js?v=v3-chain-scope',file).href));
+  const {v3BroadcastAllowed:allowed}=await import('data:text/javascript;base64,'+Buffer.from(source).toString('base64'));
+  assert.equal(allowed(build,quote,chain),true);
+  if(quote.chainKey!=='evm:1')return;
+  const misplacedDai='5ce810033426a017721777f241665c27bdd4663ca8a1c27558b4b372a1731f4e';
+  for(const token of [quote.executionBinding.sellToken,quote.executionBinding.buyToken]){
+    for(const field of ['dependency','executor','pool','unknown','misplaced']){
+      const [template,view]=structuredClone([build,chain]);
+      const pool=view.pools.find(p=>p.poolId===template.legs[0].hops[0].pool_id);
+      assert([pool.token0,pool.token1].includes(token));
+      const pin=field==='misplaced'?misplacedDai:'1'.repeat(64);
+      const all=field==='misplaced'||field==='unknown';
+      if(all||field==='dependency')template.codeDependencies[token]=pin;
+      if(all||field==='executor')template.executor.token_code_sha256[token]=pin;
+      if(all||field==='pool')pool.execution.v3LocalBuild[token===pool.token0?'token0CodeSha256':'token1CodeSha256']=pin;
+      assert.equal(allowed(template,quote,view),false,field);
+    }
+  }
+}
+
 export async function checkPortableV3Wallet({g,build,quote,chain,mine}){
   const rpc=(method,...params)=>g.request({method,params});
   const {from,to}=build.transaction;
@@ -22,6 +51,7 @@ export async function checkPortableV3Wallet({g,build,quote,chain,mine}){
   assert.match(await rpc('web3_clientVersion'),/^Ganache\//i);
   assert.equal(await rpc('eth_chainId'),hex(id));
   assert(await v3BuildMatches(build,quote,from,chain));
+  await checkPolicy(build,quote,chain);
   const reject=async mutate=>{
     const {buildHash,...body}=structuredClone(build);
     mutate(body);
@@ -43,8 +73,13 @@ export async function checkPortableV3Wallet({g,build,quote,chain,mine}){
   }
 
   const block=tag=>rpc('eth_getBlockByNumber',tag,false);
+  // ApprovedToken (arbitrum_v3.cjs, checkBuild) declares balanceOf at slot
+  // 0 and allowance at slot 1. Derive physical keys independently with ethers.
+  const slot=(address,base)=>utils.keccak256(utils.defaultAbiCoder.encode(['address','uint256'],[address,base]));
+  const {sellToken,buyToken,recipient}=quote.executionBinding;
+  const balances=new Map([[sellToken,slot(from,0)],[buyToken,slot(recipient,0)]]);
   let prompts=0;
-  function node({sign=false,wrongFee=false,wrongRoot=false,alternate,credit=0n,alterFull,inspectProof}={}){
+  function node({sign=false,wrongFee=false,wrongRoot=false,alternate,credit=0n,alterFull,inspectProof,offsetToken}={}){
     const original=hash=>alternate?.header.hash===hash?alternate.original:hash;
     return {async request({method,params=[]}){
       const [arg,tag]=params;
@@ -81,11 +116,15 @@ export async function checkPortableV3Wallet({g,build,quote,chain,mine}){
         assert.equal((await block(header.number)).hash,key);
         if(method==='eth_getProof'){
           assert.equal(id,1);
-          assert.deepEqual(tag,[]);
+          assert.deepEqual(tag,balances.has(arg)?[balances.get(arg)]:[]);
           const proof=await rpc(method,arg,tag,header.number);
+          assert.equal(proof.storageProof.length,tag.length);
+          if(tag.length)assert.equal(BigInt(proof.storageProof[0].key),BigInt(tag[0]));
           inspectProof?.(proof,arg,ref.blockHash);
           return proof;
         }
+        if(offsetToken && method==='eth_call' && arg.to===offsetToken && arg.data.startsWith('0x70a08231'))
+          return utils.hexZeroPad(hex(BigInt(await rpc(method,arg,header.number))+1n),32);
         if(alternate?.original===header.hash && method==='eth_getBalance' && arg===from)
           return hex(BigInt(await rpc(method,arg,header.number))+credit);
         return rpc(method,arg,header.number);
@@ -152,7 +191,15 @@ export async function checkPortableV3Wallet({g,build,quote,chain,mine}){
     const ledger=options=>node({alternate:mined===original?undefined:{original:original.hash,header:mined},...options});
     const paired=w=>reviewV3Witness(ledger(),w,build,quote,chain,transactionHash,current);
     const observed=[new Set(),new Set(),new Set()];
-    const tracked=i=>ledger({inspectProof:(_,address,hash)=>observed[i].add(hash+address)});
+    const tracked=i=>ledger({inspectProof:(proof,address,hash)=>{
+      if(address===buyToken || address===sellToken){
+        const atParent=hash===mined.parentHash;
+        const value=address===buyToken ? (atParent || reverted?0n:BigInt(quote.grossBuyAmount)) :
+          1000000000n-(atParent || reverted?0n:BigInt(quote.consumedIn));
+        assert.equal(BigInt(proof.storageProof[0].value),value);
+      }
+      observed[i].add(hash+address);
+    }});
     const one=await single(tracked(0));
     const both=await reviewV3Witness(tracked(1),tracked(2),build,quote,chain,transactionHash,current);
     const addresses=[from,to,build.executor.factory,...Object.keys(build.codeDependencies)];
@@ -181,6 +228,35 @@ export async function checkPortableV3Wallet({g,build,quote,chain,mine}){
     await assert.rejects(single(node({alternate})));
     if(id===1){
       await assert.rejects(single(node({alternate,credit})));
+      for(const [token,hash,change] of [
+        [sellToken,mined.parentHash,row=>{row.key=slot(recipient,0);}],
+        [buyToken,mined.parentHash,row=>{row.proof=[];}],
+        [sellToken,mined.hash,row=>{row.value=hex(BigInt(row.value)+1n);}],
+        [buyToken,mined.hash,row=>{row.proof[0]=utils.keccak256(row.proof[0]);}]
+      ]){
+        let touched=false;
+        const bad=ledger({inspectProof:(proof,address,at)=>{
+          if(address!==token || at!==hash)return;
+          change(proof.storageProof[0]);
+          touched=true;
+        }});
+        await assert.rejects(token===sellToken?single(bad):paired(bad));
+        assert(touched);
+      }
+      // Identical offsets at both heights preserve the transfer delta. A
+      // matching forged proof value must still fail against the trie path.
+      for(const token of balances.keys()){
+        await assert.rejects(single(ledger({offsetToken:token})));
+        let touched=false;
+        const peer=()=>ledger({offsetToken:token,inspectProof:(proof,address)=>{
+          if(address!==token)return;
+          const row=proof.storageProof[0];
+          row.value=hex(BigInt(row.value)+1n);
+          touched=true;
+        }});
+        await assert.rejects(reviewV3Witness(peer(),peer(),build,quote,chain,transactionHash,current));
+        assert(touched);
+      }
       for(const [target,hash,field] of [[from,mined.parentHash,'nonce'],[from,mined.hash,'balance'],
         [to,mined.hash,'codeHash'],[build.executor.factory,mined.parentHash,'accountProof'],
         [quote.executionBinding.sellToken,mined.hash,'codeHash']]){
@@ -235,11 +311,9 @@ export async function checkPortableV3Wallet({g,build,quote,chain,mine}){
   const snap=await rpc('evm_snapshot');
   let reverted;
   try{
-    const slot=(address,base)=>utils.keccak256(utils.defaultAbiCoder.encode(['address','uint256'],[address,base]));
-    const sell=quote.executionBinding.sellToken;
     const key=slot(to,slot(from,1));
-    assert(BigInt(await rpc('eth_getStorageAt',sell,key,'latest'))>=BigInt(build.approvalForMaximumInput.requiredInput));
-    await rpc('evm_setAccountStorageAt',sell,key,utils.hexZeroPad('0x00',32));
+    assert(BigInt(await rpc('eth_getStorageAt',sellToken,key,'latest'))>=BigInt(build.approvalForMaximumInput.requiredInput));
+    await rpc('evm_setAccountStorageAt',sellToken,key,utils.hexZeroPad('0x00',32));
     reverted=await settle(true);
   }finally{
     assert(await rpc('evm_revert',snap));

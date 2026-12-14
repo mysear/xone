@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {readFile} from 'node:fs/promises';
+import {createRequire} from 'node:module';
 import {shanghaiHash} from './ganache-receipts.mjs';
 import {encodeTransactionTemplate,parseQuoteResponse} from '../src/model.js';
 
+const {utils}=createRequire(import.meta.url)('../../integration/.runtime/stable-reference/node_modules/ethers');
 const sha=buffer=>createHash('sha256').update(buffer).digest('hex');
 const quantity=n=>'0x'+BigInt(n).toString(16);
 const flip=s=>s.slice(0,-1)+(parseInt(s.at(-1),16)^1).toString(16);
@@ -46,8 +48,13 @@ function continuation(q,state,corrupt){
   return {parent,block,rows,fullBlock,tx:link(state.tx),heights};
 }
 
-function walletView(p,q,state){
+function walletView(p,q,state,shifted){
   const {rpc}=state;
+  // Both fixture families use the same ERC20 runtime. Independently derive
+  // balanceOf's physical keys from the donor funding layout in the VM.
+  const {sellToken,buyToken,recipient}=q.executionBinding;
+  const slot=owner=>utils.keccak256(utils.defaultAbiCoder.encode(['address','uint256'],[owner,1]));
+  const keys=new Map([[sellToken,[slot(p.transaction.from)]],[buyToken,[slot(recipient)]]]);
   const valid=continuation(q,state);
   const variants=new Map(['transactionsRoot','receiptsRoot'].map(key=>[key,continuation(q,state,key)]));
   const height=BigInt(q.snapshotRef.block.number_or_slot);
@@ -140,7 +147,7 @@ function walletView(p,q,state){
       return receipts;
     }
     assert(['eth_call','eth_getBalance','eth_getCode','eth_getTransactionCount','eth_getProof'].includes(method));
-    if(method==='eth_getProof')assert.deepEqual(params,[arg,[],pin]);
+    if(method==='eth_getProof')assert.deepEqual(params,[arg,keys.get(arg)??[],pin]);
     assert(pin.requireCanonical===true);
     if(!heights.has(pin.blockHash)){
       assert(heights.has(flip(pin.blockHash)));
@@ -154,8 +161,23 @@ function walletView(p,q,state){
     if(method==='eth_getProof'){
       // The adapter changes only the header links and height. Prove each
       // account at the original VM height against the unchanged state root.
-      const proof=await rpc(method,arg,[],heights.get(pin.blockHash));
+      const proof=await rpc(method,arg,params[1],heights.get(pin.blockHash));
+      assert.equal(proof.storageProof.length,params[1].length);
       if(mode==='valid')proofs.add(pin.blockHash+arg);
+      const [row]=proof.storageProof;
+      if(mode==='balanceKey' && arg===buyToken && pin.blockHash===parent.hash){
+        changes.add(mode);
+        return {...proof,storageProof:[{...row,key:flip(row.key)}]};
+      }
+      if(mode==='balanceValue' && arg===sellToken && pin.blockHash===parent.hash){
+        changes.add(mode);
+        return {...proof,storageProof:[{...row,value:quantity(BigInt(row.value)+1n)}]};
+      }
+      if(mode==='balancePath' && arg===buyToken && pin.blockHash===block.hash){
+        assert(row.proof.length>0);
+        changes.add(mode);
+        return {...proof,storageProof:[{...row,proof:row.proof.map((v,i)=>i===0?flip(v):v)}]};
+      }
       if(mode==='payerPath' && arg===tx.from && pin.blockHash===parent.hash){
         changes.add(mode);
         return {...proof,accountProof:proof.accountProof.map((node,i)=>i===0?flip(node):node)};
@@ -178,6 +200,11 @@ function walletView(p,q,state){
       return proof;
     }
     const result=await rpc(method,arg,heights.get(pin.blockHash));
+    if(mode==='shiftedToken' && method==='eth_call' && arg.to===buyToken){
+      assert.equal(arg.data,'0x70a08231'+recipient.slice(2).padStart(64,'0'));
+      await shifted(pin.blockHash);
+      return utils.hexZeroPad(quantity(BigInt(result)+1n),32);
+    }
     // Model a competing transaction consuming the same nonce on this branch.
     if(mode==='NONCE_CONSUMED' && method==='eth_getTransactionCount'){
       assert(arg===tx.from && pin.blockHash===parent.hash && result===tx.nonce);
@@ -198,8 +225,7 @@ function walletView(p,q,state){
 
 // Intercept the second provider at the HTTP boundary. Both test views use
 // the same VM, but can report distinct heads, observations and finality tags.
-async function checkWitness(page,p,q,state){
-  const peer=walletView(p,q,state);
+async function checkWitness(page,p,q,state,peer,shifts){
   const {block,parent}=peer;
   const {audit}=state;
   const number=BigInt(q.snapshotRef.block.number_or_slot)+2n;
@@ -272,6 +298,9 @@ async function checkWitness(page,p,q,state){
   assert(peer.changes.has('finalized'));
   assert.match(await review('valid','shifted'),/双节点核账未通过/);
   assert(peer.changes.has(parent.hash) && peer.changes.has(block.hash));
+  assert.match(await review('shiftedToken'),/双节点核账未通过/);
+  assert.equal(shifts.size,4);
+  assert(!peer.changes.has('finalized'));
   assert.match(await review('valid','missingTokenProof'),/双节点核账未通过/);
   assert(peer.changes.has('missingTokenProof') && !peer.changes.has('finalized'));
   assert.match(await review('valid','neighborWire'),/双节点核账未通过/);
@@ -297,12 +326,23 @@ async function checkWitness(page,p,q,state){
   await page.uncheck('#router02WitnessEnabled');
   assert.equal(await page.textContent(status),'');
   return {syntheticFinalized:true,covered:true,lagged:true,reIncluded:true,disappeared:true,
-    rejected:['url','finalizedConflict','shiftedBalances','missingTokenProof','neighborWire','pendingDisagreement'],observations,reads,...extra};
+    rejected:['url','finalizedConflict','shiftedBalances','shiftedToken','missingTokenProof','neighborWire','pendingDisagreement'],observations,reads,...extra};
 }
 
 export async function reviewSettlement(source,{file,digest},p,q,hash,state,isolatedSend){
   const page=isolatedSend?await source.context().newPage():await source.context().browser().newPage();
-  const {request,counts,pinned,changes,proofs,checkProofs,block,parent}=walletView(p,q,state);
+  // Both nodes report the same offset at both heights. Preserve the token
+  // delta and ensure neither review can fail before both have seen the lie.
+  const shifts=new Set();
+  let release;
+  const ready=new Promise(resolve=>{release=resolve;});
+  const shifted=side=>hash=>{
+    shifts.add(side+hash);
+    if(shifts.size===4)release();
+    return ready;
+  };
+  const {request,counts,pinned,changes,proofs,checkProofs,block,parent}=walletView(p,q,state,shifted('wallet'));
+  const peer=walletView(p,q,state,shifted('witness'));
   const {audit}=state;
   const rejected=[];
   let failed=false;
@@ -384,7 +424,8 @@ export async function reviewSettlement(source,{file,digest},p,q,hash,state,isola
     }
     await check('balance');
     assert(changes.has('balance'));
-    for(const mode of ['payerPath','routerCode','stalePair','ignoredProofPin','reorg','rereadRoot','parentHeader','transactionsRoot','receiptsRoot','targetBloom']){
+    for(const mode of ['payerPath','routerCode','stalePair','balanceKey','balanceValue','balancePath',
+      'ignoredProofPin','reorg','rereadRoot','parentHeader','transactionsRoot','receiptsRoot','targetBloom']){
       await check(mode);
       assert(changes.has(mode));
     }
@@ -400,7 +441,7 @@ export async function reviewSettlement(source,{file,digest},p,q,hash,state,isola
     for(const method of ['eth_getTransactionByHash','eth_getTransactionReceipt','eth_getBlockReceipts','eth_getBlockByHash',
       'eth_getCode','eth_getTransactionCount','eth_getBalance','eth_call'])assert(counts.has(method));
     const reads=Object.fromEntries(counts);
-    const witness=await checkWitness(page,p,q,state);
+    const witness=await checkWitness(page,p,q,state,peer,shifts);
     assert(!failed);
     await page.fill('#router02ReceiptHash','');
     assert.equal(await page.textContent('#router02ReceiptStatus'),'');

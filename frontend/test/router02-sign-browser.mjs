@@ -9,6 +9,33 @@ const require=createRequire(import.meta.url);
 const {ethers}=require('../../integration/.runtime/stable-reference/node_modules/ethers');
 const ganache=require('../../integration/.runtime/stable-reference/node_modules/ganache');
 
+// Run against the same approved executor module as the isolated send.
+// No preparation digest or execution check can mask a policy regression.
+async function checkBroadcastLayouts(page,pack){
+ const results=await page.evaluate(async raw=>{
+  const {parseQuoteResponse}=await import('/src/model.js');
+  const {router02BroadcastAllowed}=await import('/src/router02-policy.js');
+  const {preparation,quote,chain}=parseQuoteResponse(raw);
+  const allowed=view=>router02BroadcastAllowed(preparation,quote,view);
+  const checks=[allowed(chain)];
+  // Ethereum DAI at block 26439090 is a recognized runtime, but cannot
+  // describe either of these local chain 31337 endpoints.
+  const dai='5ce810033426a017721777f241665c27bdd4663ca8a1c27558b4b372a1731f4e';
+  for(const token of [quote.executionBinding.sellToken,quote.executionBinding.buyToken]){
+   for(const digest of ['f'.repeat(64),dai,null]){
+    const copy=structuredClone(chain);
+    const pool=copy.pools.find(p=>p.token0===token || p.token1===token);
+    const codes=pool.execution.evmRouter.tokenCodeSha256;
+    if(digest===null)delete codes[token];
+    else codes[token]=digest;
+    checks.push(allowed(copy));
+   }
+  }
+  return checks;
+ },pack.file.buffer.toString());
+ assert.deepEqual(results,[true,false,false,false,false,false,false]);
+}
+
 // The two original corpora use different public test accounts. Keep signing
 // inside a disposable local provider and never give the page a private key.
 export async function checkRouter02Signing(page,q,p,pathCase,localSettlement=false){
@@ -188,6 +215,7 @@ export async function checkRouter02Signing(page,q,p,pathCase,localSettlement=fal
   assert.equal(await page.evaluate(()=>window.routerSigningListeners()),0);
   assert.equal(sends,0);
   if(enabled){
+   await checkBroadcastLayouts(page,pack);
    // Retain the download-only flow above. Issue a separate approval for
    // a second verification of the same deterministic local signature.
    mode='broadcast';

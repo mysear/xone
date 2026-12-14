@@ -3,7 +3,7 @@ import {evmRegistrationPreview,evmRegistrationRequestSigned,evmPreparationMatche
   evmPreparationPools,evmPreparedEvidenceMatches,preparedReviewMatches,preparedSignatureRequest,
   preparedSignatureMatches,pancakeRegistration,pancakeRegisteredPoolsMatch,
   directV2PreparationMatches,directV2ArchivedPreparationMatches,directV2PreparationPool,
-  directV2AllowanceMatches} from './model.js?v=direct-v2-allowance';
+  directV2AllowanceMatches,routerBalanceProofRequired,routerBalanceSlot} from './model.js?v=direct-v2-allowance';
 import {keccak256,v3WireHash} from './keccak.js?v=v3-receipt';
 import {verifyEvmSigner} from './evm-signer.js';
 
@@ -855,24 +855,38 @@ export function v3SwapAmounts(template,recipient,logs,chain){
   return {spent,received};
 }
 
+export function routerBalanceKey(chainKey,token,codeHash,owner){
+  const slot=routerBalanceSlot(chainKey,token,codeHash);
+  verify(slot!==undefined && validHash(codeHash) && typeof owner==='string' && /^0x[0-9a-f]{40}$/.test(owner));
+  return keccak256('0x'+paddedAddress(owner)+directWord(slot));
+}
+
 // The parent and inclusion block are read concurrently. Limit each to three
 // proof reads per batch, including the payer, and keep the EIP-1898 controls.
-async function verifyRouterAccounts(pinned,root,from,state,codeHashes,check){
-  const {verifyEvmAccountProof,verifyEvmContractProof}=await import('./evm-account-proof.js?v=direct-v2-proxy');
-  verify(validHash(root) && !codeHashes.has(from));
+async function verifyRouterAccounts(pinned,root,chainKey,from,binding,state,codeHashes,check){
+  const {verifyEvmAccountProof,verifyEvmContractProof,verifyEvmStorageProof}=await import('./evm-account-proof.js?v=direct-v2-proxy');
+  const {sellToken,buyToken,recipient}=binding;
+  verify(validHash(root) && !codeHashes.has(from) && sellToken!==buyToken);
+  const balances=new Map();
+  for(const [token,owner,value] of [[sellToken,from,state.sell],[buyToken,recipient,state.buy]]){
+    const key=routerBalanceKey(chainKey,token,codeHashes.get(token),owner);
+    balances.set(token,new Map([[key,value]]));
+  }
   const addresses=[from,...codeHashes.keys()];
   for(let i=0;i<addresses.length;i+=3){
     check();
     await Promise.all(addresses.slice(i,i+3).map(async address=>{
-      const proof=await pinned('eth_getProof',address,[]);
+      const slots=balances.get(address);
+      const proof=await pinned('eth_getProof',address,slots?[...slots.keys()]:[]);
       check();
       if(address===from) verify(verifyEvmAccountProof(root,address,proof,state));
+      else if(slots) verify(verifyEvmStorageProof(root,address,proof,codeHashes.get(address),slots));
       else verify(verifyEvmContractProof(root,address,proof,codeHashes.get(address)));
     }));
   }
 }
 
-async function v3BlockBalances(provider,template,binding,block,ethereum,check){
+async function v3BlockBalances(provider,template,binding,block,proofChain,check){
   const {executor,transaction:{from,to}}=template;
   const pinned=pinnedReader(provider,block.hash);
   const funds=(token,owner)=>pinned('eth_call',{from,to:token,data:'0x70a08231'+paddedAddress(owner)});
@@ -884,7 +898,7 @@ async function v3BlockBalances(provider,template,binding,block,ethereum,check){
     verify(await runtimeDigest(code)===digest);
     // Hash the exact same bytes for the account leaf. Runtime code can be
     // much larger than the wallet's single-transaction keccak256 limit.
-    if(ethereum || (template.directV2 && (address===binding.sellToken || address===binding.buyToken))){
+    if(proofChain || (template.directV2 && (address===binding.sellToken || address===binding.buyToken))){
       const hash=v3WireHash(code);
       verify(!codeHashes.has(address) || codeHashes.get(address)===hash);
       codeHashes.set(address,hash);
@@ -897,7 +911,7 @@ async function v3BlockBalances(provider,template,binding,block,ethereum,check){
   ]);
   verify(caller==='0x');
   const state={nonce:rpcInteger(nonce),balance:rpcInteger(balance,256),sell:tokenQuantity(sell),buy:tokenQuantity(buy)};
-  if(ethereum) await verifyRouterAccounts(pinned,block.stateRoot,from,state,codeHashes,check);
+  if(proofChain) await verifyRouterAccounts(pinned,block.stateRoot,proofChain,from,binding,state,codeHashes,check);
   if(!template.directV2) return state;
   const {poolId,opFees}=template.directV2,{sellToken,buyToken}=binding;
   state.sellCodeHash=codeHashes.get(sellToken);
@@ -1161,7 +1175,7 @@ function headerPins(){
 // The local Shanghai fixtures use Ethereum's execution header and trie formats.
 // DirectV2 additionally checks state proofs in its own inclusion audit.
 function ethereumRouter(template,quote){
-  return !template.directV2 && ['evm:1','evm:31337'].includes(quote.chainKey);
+  return !template.directV2 && routerBalanceProofRequired(quote.chainKey);
 }
 
 // Both swap routers need the same canonical chain checks. Keep the execution
@@ -1216,7 +1230,7 @@ async function inspectEvmReceipt(provider,template,quote,hash,check,observe,proo
   const rows=multiple?await readV3BlockReceipts(provider,mined,check):[receipt];
   check();
   const [before,after]=await Promise.all([parent,mined].map(b=>
-    v3BlockBalances(provider,template,quote.executionBinding,b,ethereum,check)));
+    v3BlockBalances(provider,template,quote.executionBinding,b,ethereum?quote.chainKey:null,check)));
   check();
   // Keep the verified wire local to this provider and out of the result.
   let signedHex;

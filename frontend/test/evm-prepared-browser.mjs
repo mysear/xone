@@ -332,18 +332,22 @@ async function checkRouterWallet(kind,q,p,e){
     assert.equal(branch.browserReview.packageSha256,signed.result.packageSha256);
     assert.equal(branch.browserReview.syntheticHeight,true);
     assert.deepEqual(branch.browserReview.observations,['UNKNOWN','SEEN_PENDING','NONCE_CONSUMED']);
-    assert.deepEqual(branch.browserReview.rejected,['digest','hash','preparation','balance','payerPath','routerCode','stalePair','ignoredProofPin','reorg',
+    assert.deepEqual(branch.browserReview.rejected,['digest','hash','preparation','balance','payerPath','routerCode','stalePair',
+     'balanceKey','balanceValue','balancePath','ignoredProofPin','reorg',
      'rereadRoot','parentHeader','transactionsRoot','receiptsRoot','targetBloom']);
     const witness=branch.browserReview.witness;
     for(const key of ['syntheticFinalized','covered','lagged','reIncluded','disappeared'])assert.equal(witness[key],true);
     assert.deepEqual(witness.observations,branch.browserReview.observations);
-    assert.deepEqual(witness.rejected,['url','finalizedConflict','shiftedBalances','missingTokenProof','neighborWire','pendingDisagreement']);
+    assert.deepEqual(witness.rejected,['url','finalizedConflict','shiftedBalances','shiftedToken','missingTokenProof','neighborWire','pendingDisagreement']);
     assert.equal(branch.giftIn,7);
     assert.equal(branch.giftOut,11);
     assert.equal(branch.funding,'LOCAL_DONOR_BALANCE_SLOT_INJECTION');
     assert.equal(branch.globalLogIndexSource,'eth_getLogs');
     assert.equal(BigInt(branch.sellBefore)-BigInt(branch.sellAfter),BigInt(branch.spent)-7n);
     assert.equal(BigInt(branch.buyAfter)-BigInt(branch.buyBefore),BigInt(branch.received)+11n);
+    // All path fixtures start with a zero recipient balance. Its parent
+    // proof must establish absence; the gift creates a leaf even on revert.
+    if(pathCase)assert.equal(branch.buyBefore,'0');
     for(const name of ['giftAmount0','giftAmount2','ignoreGifts','reorderedReceipts','targetRowFee'])
      assert(branch.rejected.includes(name));
    }
