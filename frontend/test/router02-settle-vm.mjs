@@ -6,7 +6,7 @@ import {createRequire} from 'node:module';
 import {preparedSignatureRequest} from '../src/model.js';
 import {keccak256} from '../src/keccak.js';
 import {checkRouter02Receipt} from './router02-receipt.mjs';
-import {canonicalGanacheBlock} from './ganache-receipts.mjs';
+import {canonicalGanacheBlock,shanghaiHash} from './ganache-receipts.mjs';
 import {evmHeaderHash} from '../src/evm-block-roots.js';
 
 const require=createRequire(import.meta.url);
@@ -225,6 +225,46 @@ async function isolated(bank,multi,run){
   }finally{
     await vm.disconnect();
   }
+}
+
+// The archive does not contain an authenticated header for its synthetic
+// quote. Present an H+1 continuation with the rebuilt VM's actual state
+// trie. The browser independently checks this header and every proof.
+export async function router02PreflightState(q,p,getter){
+  const bank=await retainedState(q,p);
+  return isolated(bank,false,async rpc=>{
+    const {from,to}=p.transaction,{sellToken}=q.executionBinding;
+    const block=await rpc('eth_getBlockByNumber','latest',false);
+    assert.equal(shanghaiHash(block),block.hash);
+    const anchor=q.snapshotRef.block;
+    const head={...block,parentHash:anchor.hash,number:quantity(BigInt(anchor.number_or_slot)+1n),
+      timestamp:quantity(BigInt(anchor.timestamp_ms)/1000n+1n)};
+    head.hash=shanghaiHash(head);
+    const ownerSlot=keccak256('0x'+word(from)+word(2));
+    const slots=[keccak256('0x'+word(from)+word(1)),keccak256('0x'+word(to)+word(ownerSlot))];
+    const {tokens,edges}=q.routes[0].path??q.routes[0];
+    const addresses=[...new Set([from,to,p.binding.executor.factory,...tokens,...edges.map(e=>e.pool_id)])];
+    const values=[];
+    async function capture(method,...args){
+      const result=await rpc(method,...args,block.number);
+      values.push({method,params:[...args,{blockHash:head.hash,requireCanonical:true}],result});
+      return result;
+    }
+    for(const address of addresses){
+      await capture('eth_getCode',address);
+      await capture('eth_getProof',address,address===sellToken?slots:[]);
+    }
+    await capture('eth_getBalance',from);
+    const nonce=await capture('eth_getTransactionCount',from);
+    assert.equal(nonce,p.transaction.nonce);
+    assert.equal(nonce,await rpc('eth_getTransactionCount',from,'pending'));
+    for(const data of ['0x70a08231'+word(from),'0xdd62ed3e'+word(from)+word(to)])
+      await capture('eth_call',{from,to:sellToken,data});
+    await capture('eth_call',{from,to,data:'0xc45a0155'});
+    const output=await rpc('eth_call',p.transaction,block.number);
+    const amounts=getter?await rpc('eth_call',{from,to,data:getter},block.number):null;
+    return {head,values,nonce,addresses,output,amounts};
+  });
 }
 
 export async function settleRouter02(q,p,wire,transactionHash,review){

@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {createRequire} from 'node:module';
-import {reviewV3Receipt,reviewV3Witness,signV3Template} from '../src/evm-wallet.js';
+import {reviewV3Receipt,reviewV3Witness,signV3Template,verifyV3WalletTemplate} from '../src/evm-wallet.js';
 import {v3BroadcastAllowed} from '../src/v3-policy.js';
 import {v3BuildMatches} from '../src/model.js';
 import {evmHeaderHash} from '../src/evm-block-roots.js';
@@ -81,15 +81,15 @@ export async function checkPortableV3Wallet({g,build,quote,chain,mine}){
   const allowanceKey=slot(to,slot(from,1));
   const allowanceCall=new utils.Interface(['function allowance(address,address) view returns (uint256)'])
     .encodeFunctionData('allowance',[from,to]);
-  let prompts=0;
-  function node({sign=false,wrongFee=false,wrongRoot=false,alternate,credit=0n,alterFull,inspectProof,
+  function node({onSign,preflight=false,wrongFee=false,wrongRoot=false,alternate,credit=0n,alterFull,inspectProof,
     offsetToken,inspectAllowance}={}){
     const original=hash=>alternate?.header.hash===hash?alternate.original:hash;
     return {async request({method,params=[]}){
       const [arg,tag]=params;
       if(method==='eth_requestAccounts'||method==='eth_accounts') return rpc('eth_accounts');
       if(method==='eth_signTransaction'){
-        assert(sign && ++prompts===1);
+        assert(onSign);
+        onSign();
         return rpc(method,arg);
       }
       if(method==='eth_getBlockByNumber'){
@@ -120,7 +120,8 @@ export async function checkPortableV3Wallet({g,build,quote,chain,mine}){
         assert.equal((await block(header.number)).hash,key);
         if(method==='eth_getProof'){
           assert.equal(id,1);
-          assert.deepEqual(tag,arg===sellToken?[balances.get(arg),allowanceKey]:balances.has(arg)?[balances.get(arg)]:[]);
+          const keys=arg===sellToken?[balances.get(arg),allowanceKey]:!preflight && arg===buyToken?[balances.get(arg)]:[];
+          assert.deepEqual(tag,keys);
           const proof=await rpc(method,arg,tag,header.number);
           assert.equal(proof.storageProof.length,tag.length);
           for(const [i,k] of tag.entries())assert.equal(BigInt(proof.storageProof[i].key),BigInt(k));
@@ -148,12 +149,65 @@ export async function checkPortableV3Wallet({g,build,quote,chain,mine}){
       return result;
     }};
   }
-  if(id!==1){
-    await assert.rejects(signV3Template(node({wrongRoot:true,sign:true}),build,quote,chain,current));
+  const sign=wallet=>signV3Template(wallet,build,quote,chain,current);
+  const addresses=new Set([from,to,build.executor.factory,...Object.keys(build.codeDependencies)]);
+  const head=await block('latest');
+  let prompts=0;
+  const proofReads=[new Set(),new Set()];
+  const wallet=node({preflight:true,onSign:()=>assert.equal(++prompts,1),inspectProof:(proof,address,hash)=>{
+    assert.equal(hash,head.hash);
+    proofReads[prompts].add(address);
+  }});
+  if(id===1){
+    const checked=await verifyV3WalletTemplate(wallet,build,quote,chain,current);
+    assert.equal(checked.hash,head.hash);
+    assert.deepEqual(proofReads[0],addresses);
+    proofReads[0].clear();
+    // Keep balance and allowance above the required limit. Only an exact
+    // proof check can reject these altered reads before prompting the user.
+    for(const fault of ['payer','pool','balance','allowance','ignoredPin','header','reread','afterSign']){
+      let signed=0,changed=false,proofSeen=false;
+      const peer=node({preflight:true,onSign:()=>assert.equal(++signed,1),inspectProof:(proof,address)=>{
+        proofSeen=true;
+        if(fault==='payer' && address===from){
+          proof.balance=hex(BigInt(proof.balance)+1n);
+          changed=true;
+        }
+        if(fault==='pool' && address===quote.executionBinding.touchedPoolIds[0]){
+          proof.codeHash=head.stateRoot;
+          changed=true;
+        }
+        if(address===sellToken && (fault==='balance'||fault==='allowance'||(fault==='afterSign' && signed))){
+          const row=proof.storageProof[fault==='balance'?0:1];
+          row.value=hex(BigInt(row.value)+1n);
+          changed=true;
+        }
+      }});
+      await assert.rejects(sign({async request(req){
+        const {method,params}=req;
+        if(fault==='ignoredPin' && method==='eth_getProof' && params[0]===sellToken &&
+            params.at(-1).blockHash!==head.hash){
+          changed=true;
+          return rpc(method,sellToken,params[1],head.number);
+        }
+        const value=await peer.request(req);
+        if(method==='eth_getBlockByNumber' && value.hash===head.hash &&
+            (fault==='header'||(fault==='reread' && proofSeen && params[0]===head.number))){
+          changed=true;
+          return {...value,transactionsRoot:head.stateRoot};
+        }
+        return value;
+      }}));
+      assert(changed,fault);
+      assert.equal(signed,fault==='afterSign'?1:0,fault);
+    }
+  }else{
+    await assert.rejects(sign(node({wrongRoot:true,onSign:()=>prompts++})));
     assert.equal(prompts,0);
   }
-  const {signedTransaction,transactionHash}=await signV3Template(node({sign:true}),build,quote,chain,current);
+  const {signedTransaction,transactionHash}=await sign(wallet);
   assert.equal(prompts,1);
+  for(const reads of proofReads)assert.deepEqual(reads,id===1?addresses:new Set());
   assert.equal(utils.keccak256(signedTransaction),transactionHash);
   const single=w=>reviewV3Receipt(w,build,quote,chain,transactionHash,current);
   async function replayHeader(original,receipt){
@@ -217,8 +271,7 @@ export async function checkPortableV3Wallet({g,build,quote,chain,mine}){
     }});
     const one=await single(tracked(0));
     const both=await reviewV3Witness(tracked(1),tracked(2),build,quote,chain,transactionHash,current);
-    const addresses=[from,to,build.executor.factory,...Object.keys(build.codeDependencies)];
-    const expected=new Set(id===1?[mined.parentHash,mined.hash].flatMap(h=>addresses.map(a=>h+a)):[]);
+    const expected=new Set(id===1?[mined.parentHash,mined.hash].flatMap(h=>Array.from(addresses,a=>h+a)):[]);
     for(const reads of observed)assert.deepEqual(reads,expected);
     for(const reads of calls)assert.deepEqual(reads,new Set(id===1?[mined.parentHash,mined.hash]:[]));
     if(id===1){

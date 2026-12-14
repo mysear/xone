@@ -169,9 +169,8 @@ function pathAmounts(c,q,p){
  return amounts;
 }
 
-// Replay bank reads captured by the preparation endpoint. The complete
-// type-2 call comes from the worker. The optional getAmountsOut reply is
-// reconstructed from the archived swap, not from the worker under test.
+// Preserve the preparation anchor and use a reconstructed Ganache state
+// for the latest reads. Check the VM call against the worker and archive.
 async function checkRouterWallet(kind,q,p,e){
  const button='#router02WalletCheck',status='#router02WalletStatus';
  const {actual_input_consumed:spent,actual_buy_amount:received,execution}=e.outcome;
@@ -186,17 +185,21 @@ async function checkRouterWallet(kind,q,p,e){
   changed[i+1]=increment(changed[i+1]);
   return '0x'+[32,changed.length,...changed].map(word).join('');
  });
- const block=q.snapshotRef.block;
+ const {router02PreflightState}=await import('./router02-settle-vm.mjs');
+ const {head,values:vmReads,nonce,addresses,output:vmOutput,amounts:quoted}=await router02PreflightState(q,p,getter);
+ assert.equal(vmOutput,execution.output);
+ if(getter)assert.equal(quoted,expected);
+ const pair=(q.routes[0].path??q.routes[0]).edges.at(-1).pool_id;
  assert(await page.isVisible(button));
- await page.evaluate(({rows,tx,executor,token,limit,anchor,output,getter,expected,intermediates})=>{
+ await page.evaluate(({rows,tx,executor,token,limit,head,nonce,pair,vmOutput,getter,expected,intermediates})=>{
   const key=value=>JSON.stringify(value,(_,x)=>x && typeof x==='object' && !Array.isArray(x)
    ?Object.fromEntries(Object.keys(x).sort().map(k=>[k,x[k]])):x);
   const values=new Map(rows.map(r=>[key([r.method,r.params]),r.result]));
   const codeTargets=new Map([[tx.from,'callerCode'],[tx.to,'routerCode'],[executor.factory,'factoryCode'],[token,'tokenCode']]);
-  const height='0x'+BigInt(anchor.number_or_slot).toString(16);
+  const flip=value=>value.slice(0,-1)+(parseInt(value.at(-1),16)^1).toString(16);
   const belowLimit='0x'+(BigInt(limit)-1n).toString(16).padStart(64,'0');
   window.routerWalletRun=mode=>{
-   const log=window.routerWalletLog={unexpected:[],changes:[],controls:[],reads:[]};
+   const log=window.routerWalletLog={unexpected:[],changes:[],controls:[],reads:[],proofs:[]};
    function change(label,value,bad){
     log.reads.push(label);
     if(label!==mode)return value;
@@ -212,37 +215,58 @@ async function checkRouterWallet(kind,q,p,e){
    window.ethereum={on:(event,fn)=>listeners.set(event,fn),
     removeListener(event,fn){if(listeners.get(event)===fn)listeners.delete(event);},
     request:async({method,params=[]})=>{
-    const [arg,pin]=params;
+    const [arg]=params,pin=params.at(-1);
     if(method==='eth_chainId')return change('chain',values.get(key([method,params])),'0x1');
     if(method==='eth_getBlockByNumber'){
-     const tag=arg==='latest'?height:arg;
-     const header=values.get(key([method,[tag,false]]));
+     const header=arg==='latest'||arg===head.number?head:values.get(key([method,[arg,false]]));
      if(!header || pin!==false)return unexpected(method);
-     const label=tag==='0x0'?'genesis':arg==='latest'?'head':'anchor';
+     if(arg===head.number)return change('rereadRoot',head,{...head,receiptsRoot:flip(head.receiptsRoot)});
+     const label=arg==='0x0'?'genesis':arg==='latest'?'head':'anchor';
      return change(label,header,{...header,hash:'0x'+'ab'.repeat(32)});
     }
     if(method==='eth_getTransactionCount' && pin==='pending' && arg===tx.from){
      const label=log.reads.includes('pending')?'latePending':'pending';
-     return change(label,values.get(key([method,params])),'0x0');
+     return change(label,nonce,'0x0');
     }
-    if(!['eth_getBalance','eth_getTransactionCount','eth_getCode','eth_call'].includes(method) ||
+    if(!['eth_getBalance','eth_getTransactionCount','eth_getCode','eth_call','eth_getProof'].includes(method) ||
        pin?.requireCanonical!==true || !pin.blockHash)return unexpected(method);
-    if(pin.blockHash!==anchor.hash){
+    if(pin.blockHash!==head.hash){
      log.controls.push(method);
      if(mode==='ignorePin' && method==='eth_call')return change('ignorePin',null,'0x');
+     if(mode==='ignoreProofPin' && method==='eth_getProof')return change('ignoreProofPin',null,{});
      throw Object.assign(Error('unknown block'),{code:-32000});
     }
     if(method==='eth_call' && arg.data===tx.data){
      if(key(arg)!==key(tx))return unexpected('type2Transaction');
-     const wrong=output.slice(0,-64)+(BigInt('0x'+output.slice(-64))+1n).toString(16).padStart(64,'0');
-     const checked=intermediates.reduce((value,bad,i)=>change('intermediate'+i,value,bad),output);
-     return change('returnAmount',change('trailingData',checked,output+'00'),wrong);
+     const wrong=vmOutput.slice(0,-64)+(BigInt('0x'+vmOutput.slice(-64))+1n).toString(16).padStart(64,'0');
+     const checked=intermediates.reduce((value,bad,i)=>change('intermediate'+i,value,bad),vmOutput);
+     return change('returnAmount',change('trailingData',checked,vmOutput+'00'),wrong);
     }
     if(getter && method==='eth_call' && arg.data===getter){
      if(key(arg)!==key({from:tx.from,to:tx.to,data:getter}))return unexpected('getAmountsOut');
      return change('getterMismatch',expected,intermediates[0]);
     }
     const value=values.get(key([method,params]));
+    if(method==='eth_getProof'){
+     if(!value)return unexpected(method);
+     log.proofs.push(arg);
+     const bad=structuredClone(value);
+     if(arg===tx.from){
+      bad.accountProof[0]=flip(bad.accountProof[0]);
+      return change('payerProof',value,bad);
+     }
+     if(arg===pair){
+      bad.codeHash=flip(bad.codeHash);
+      return change('pairProof',value,bad);
+     }
+     if(arg===token){
+      const badBalance=structuredClone(value);
+      badBalance.storageProof[0].key=flip(badBalance.storageProof[0].key);
+      bad.storageProof[1].value='0x0';
+      return change('allowanceProof',change('balanceProof',value,badBalance),bad);
+     }
+     return value;
+    }
     if(typeof value!=='string')return unexpected(method);
     if(method==='eth_getCode')return change(codeTargets.get(arg)??'otherCode',value,'0x6000');
     if(method==='eth_getBalance')return change('nativeBalance',value,'0x0');
@@ -253,11 +277,11 @@ async function checkRouterWallet(kind,q,p,e){
     return unexpected(method);
    }};
   };
- },{rows:p.rpcObservations,tx:p.transaction,executor:p.binding.executor,token:p.fundingObservation.sell_token,
-   limit:p.inputLimit,anchor:block,output:execution.output,getter,expected,intermediates});
+ },{rows:[...p.rpcObservations,...vmReads],tx:p.transaction,executor:p.binding.executor,token:p.fundingObservation.sell_token,
+   limit:p.inputLimit,head,nonce,pair,vmOutput,getter,expected,intermediates});
  const rejected=['chain','genesis','anchor','head','callerCode','factoryCode','routerCode','tokenCode',
   'factoryAddress','nativeBalance','confirmedNonce','pending','latePending','tokenBalance','allowance',
-  'returnAmount','trailingData','ignorePin'];
+  'returnAmount','trailingData','ignorePin','ignoreProofPin','payerProof','pairProof','balanceProof','allowanceProof','rereadRoot'];
  rejected.push(...intermediates.map((_,i)=>'intermediate'+i));
  if(getter)rejected.push('getterMismatch');
  for(const mode of [null,...rejected,null]){
@@ -271,11 +295,12 @@ async function checkRouterWallet(kind,q,p,e){
    assert.match(text,/钱包节点只读复核失败/,kind+' '+mode);
   }else{
    assert.match(text,/钱包节点只读复核通过/);
-   for(const value of [block.hash,'区块 '+block.number_or_slot,'模拟返回输入 '+spent,'模拟返回输出 '+received,
+   for(const value of [head.hash,'区块 '+BigInt(head.number),'模拟返回输入 '+spent,'模拟返回输出 '+received,
                        '未核对交易后余额','未签名、未广播'])
     assert(text.includes(value),text);
-   for(const read of rejected.filter(label=>label!=='ignorePin'))assert(log.reads.includes(read),read);
-   assert.deepEqual(new Set(log.controls),new Set(['eth_getBalance','eth_getCode','eth_getTransactionCount','eth_call']));
+   for(const read of rejected.filter(label=>!label.startsWith('ignore')))assert(log.reads.includes(read),read);
+   assert.deepEqual(log.proofs.sort(),[...addresses].sort());
+   assert.deepEqual(new Set(log.controls),new Set(['eth_getBalance','eth_getCode','eth_getTransactionCount','eth_call','eth_getProof']));
   }
  }
  await page.evaluate(()=>window.routerWalletChange());

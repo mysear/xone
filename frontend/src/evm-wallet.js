@@ -208,6 +208,35 @@ function v3WalletCall({transaction:{from,to,data},transactionContext:ctx}){
   return tx;
 }
 
+async function routerHeadCheck(chainId,anchor,head,check){
+  const [{evmHeaderHash},{sameExecutionHeader}]=await Promise.all([
+    import('./evm-block-roots.js'),import('./evm-block-transactions.js')
+  ]);
+  check();
+  verify(evmHeaderHash(chainId,head)===head.hash &&
+    (head.number!==anchor.number || sameExecutionHeader(anchor,head)));
+  return sameExecutionHeader;
+}
+
+async function finishRouterPreflight(provider,before,check,same,anchor,head,reference,canonical,result){
+  if(same) verify(same(anchor,reference) && same(head,canonical));
+  const prior=await checkSigningHead(provider,before,canonical,check);
+  if(same && before) verify(same(before.anchor,anchor) && same(before.head,prior));
+  // Only the first internal pass of signWithReview retains the headers.
+  return same && before===null ? {...result,anchor,head} : result;
+}
+
+async function checkRouterCode(pinned,address,digest,codeHashes){
+  const code=await pinned('eth_getCode',address);
+  verify(await runtimeDigest(code)===digest);
+  // Bind the same runtime bytes to the SHA-256 pin and the account leaf.
+  if(codeHashes){
+    const hash=v3WireHash(code);
+    verify(!codeHashes.has(address) || codeHashes.get(address)===hash);
+    codeHashes.set(address,hash);
+  }
+}
+
 async function v3Preflight(provider,template,quote,chain,checkCurrent,expiresAtMs,before){
   const {transaction:{from,to},transactionContext:ctx,executor,costs}=template;
   verify(await v3BuildMatches(template,quote,from,chain));
@@ -240,6 +269,8 @@ async function v3Preflight(provider,template,quote,chain,checkCurrent,expiresAtM
     rpcInteger(head.baseFeePerGas,256)<=BigInt(ctx.gas_price) && rpcInteger(head.gasLimit)>=BigInt(ctx.gas_limit));
 
   const tx=v3WalletCall(template);
+  const compare=routerBalanceProofRequired(quote.chainKey)?await routerHeadCheck(tx.chainId,anchor,head,checkCurrent):null;
+  const codeHashes=compare?new Map():null;
   const pinned=pinnedReader(provider,head.hash);
   const pending=()=>request(provider,'eth_getTransactionCount',[from,'pending']);
   const readToken=data=>pinned('eth_call',{from,to:quote.executionBinding.sellToken,data});
@@ -249,7 +280,7 @@ async function v3Preflight(provider,template,quote,chain,checkCurrent,expiresAtM
   const [nonce,next,balance,code,funds,allowance,output]=await Promise.all([
     pinned('eth_getTransactionCount',from),pending(),pinned('eth_getBalance',from),pinned('eth_getCode',from),
     readToken('0x70a08231'+word(from)),readToken('0xdd62ed3e'+word(from)+word(to)),pinned('eth_call',tx),
-    ...pins.map(async([address,digest])=>verify(await runtimeDigest(await pinned('eth_getCode',address))===digest))
+    ...pins.map(([address,digest])=>checkRouterCode(pinned,address,digest,codeHashes))
   ]);
   checkCurrent();
   const limit=BigInt(template.approvalForMaximumInput.requiredInput),expected=v3ReturnData(template);
@@ -261,13 +292,14 @@ async function v3Preflight(provider,template,quote,chain,checkCurrent,expiresAtM
   verify(code==='0x' && rpcInteger(nonce)===BigInt(ctx.nonce) && rpcInteger(next)===BigInt(ctx.nonce) &&
     rpcInteger(balance,256)>=reserve && tokenQuantity(funds)>=limit && tokenQuantity(allowance)>=limit &&
     typeof output==='string' && output.length===expected.length && output.toLowerCase()===expected);
+  if(compare) await verifyRouterFunding(pinned,head,quote,tx,codeHashes,nonce,balance,funds,allowance,checkCurrent);
   const [[network,genesis,reference],canonical,last]=await Promise.all([references(),block(quantity(number)),pending()]);
   checkCurrent();
   verify(network===id && genesis?.number===origin.number && genesis.hash===origin.hash &&
     fields.every(k=>reference?.[k]===anchor[k]) && [...fields,'gasLimit'].every(k=>canonical?.[k]===head[k]) &&
     rpcInteger(last)===BigInt(ctx.nonce));
-  await checkSigningHead(provider,before,canonical,checkCurrent);
-  return {number:String(number),hash:head.hash};
+  return finishRouterPreflight(provider,before,checkCurrent,compare,anchor,head,reference,canonical,
+    {number:String(number),hash:head.hash});
 }
 
 // Router02, DirectV2, standard V3 and Pancake use whole-second cutoffs.
@@ -622,25 +654,31 @@ async function router02Preflight(provider,p,q,fields,chain,fees,check,expiresAtM
     time*1000n<BigInt(expiresAtMs) && (q.validity.maxBlock==null || number<=BigInt(q.validity.maxBlock)) &&
     rpcInteger(head.baseFeePerGas,256)<=BigInt(tx.maxFeePerGas) && rpcInteger(head.gasLimit)>=BigInt(tx.gas));
 
+  const compare=routerBalanceProofRequired(q.chainKey)?await routerHeadCheck(tx.chainId,anchor,head,check):null;
+  const codeHashes=compare?new Map():null;
   const pinned=pinnedReader(provider,head.hash);
   const pending=()=>request(provider,'eth_getTransactionCount',[from,'pending']);
   const word=n=>BigInt(n).toString(16).padStart(64,'0');
   const read=data=>pinned('eth_call',{from,to:q.executionBinding.sellToken,data});
-  const pins=new Map([[to,executor.code_sha256],[executor.factory,executor.factory_code_sha256]]);
-  for(const pool of evmPreparationPools(q,chain)){
-    for(const token of [pool.token0,pool.token1]) pins.set(token,pool.execution.evmRouter.tokenCodeSha256[token]);
+  const pools=evmPreparationPools(q,chain),dependencies={};
+  for(const pool of pools){
+    for(const token of [pool.token0,pool.token1]) dependencies[token]=pool.execution.evmRouter.tokenCodeSha256[token];
   }
+  if(compare) await bindRouter02Pairs(p,q,pools,dependencies);
+  check();
+  const pins=[[to,executor.code_sha256],[executor.factory,executor.factory_code_sha256],...Object.entries(dependencies)];
   const [nonce,next,balance,code,funds,allowance,factory]=await Promise.all([
     pinned('eth_getTransactionCount',from),pending(),pinned('eth_getBalance',from),pinned('eth_getCode',from),
     read('0x70a08231'+word(from)),read('0xdd62ed3e'+word(from)+word(to)),
     pinned('eth_call',{from,to,data:'0xc45a0155'}),
-    ...Array.from(pins,async([address,digest])=>verify(await runtimeDigest(await pinned('eth_getCode',address))===digest))
+    ...pins.map(([address,digest])=>checkRouterCode(pinned,address,digest,codeHashes))
   ]);
   check();
   const limit=BigInt(p.inputLimit);
   verify(code==='0x' && rpcInteger(nonce)===BigInt(tx.nonce) && rpcInteger(next)===BigInt(tx.nonce) &&
     rpcInteger(balance,256)>=BigInt(p.maxNetworkFee) && tokenQuantity(funds)>=limit &&
     tokenQuantity(allowance)>=limit && tokenQuantity(factory)===BigInt(executor.factory));
+  if(compare) await verifyRouterFunding(pinned,head,q,tx,codeHashes,nonce,balance,funds,allowance,check);
 
   const route=q.routes[0],{tokens}=route.path??route;
   const output=await pinned('eth_call',tx);
@@ -663,8 +701,8 @@ async function router02Preflight(provider,p,q,fields,chain,fees,check,expiresAtM
   check();
   verify(network===id && genesis.number===origin.number && genesis.hash===origin.hash && same(reference,anchor) &&
     same(canonical,head) && canonical.gasLimit===head.gasLimit && rpcInteger(last)===BigInt(tx.nonce));
-  await checkSigningHead(provider,before,canonical,check);
-  return {number:String(number),hash:head.hash,spent:q.consumedIn,received:q.grossBuyAmount};
+  return finishRouterPreflight(provider,before,check,compare,anchor,head,reference,canonical,
+    {number:String(number),hash:head.hash,spent:q.consumedIn,received:q.grossBuyAmount});
 }
 
 function verifyTransactionSigner(template,v,r,s){
@@ -891,15 +929,25 @@ export function verifyRouterAllowance(chainKey,token,codeHash,owner,spender,rows
   return true;
 }
 
-// The parent and inclusion block are read concurrently. Limit each to three
-// proof reads per batch, including the payer, and keep the EIP-1898 controls.
-async function verifyRouterAccounts(pinned,root,chainKey,from,to,binding,state,codeHashes,check){
+async function verifyRouterFunding(pinned,head,quote,tx,codeHashes,nonce,balance,funds,allowance,check){
+  const state={nonce:rpcInteger(nonce),balance:rpcInteger(balance,256),sell:tokenQuantity(funds),
+    allowance:tokenQuantity(allowance)};
+  await verifyRouterAccounts(pinned,head.stateRoot,quote.chainKey,tx.from,tx.to,quote.executionBinding,
+    state,codeHashes,check,true);
+  check();
+}
+
+// Limit each block to three concurrent proof reads, including the payer.
+// Preflight proves the sell-side funding and checks the destination layout;
+// only settlement needs the recipient's actual buy-side balances.
+async function verifyRouterAccounts(pinned,root,chainKey,from,to,binding,state,codeHashes,check,fundingOnly=false){
   const {verifyEvmAccountProof,verifyEvmContractProof,verifyEvmStorageProof}=await import('./evm-account-proof.js?v=direct-v2-proxy');
   const {sellToken,buyToken,recipient}=binding;
   verify(validHash(root) && !codeHashes.has(from) && sellToken!==buyToken);
   const balances=new Map();
   for(const [token,owner,value] of [[sellToken,from,state.sell],[buyToken,recipient,state.buy]]){
     const key=routerBalanceKey(chainKey,token,codeHashes.get(token),owner);
+    if(fundingOnly && token===buyToken) continue;
     balances.set(token,new Map([[key,value]]));
   }
   const allowanceKey=routerAllowanceKey(chainKey,sellToken,codeHashes.get(sellToken),from,to);
@@ -927,16 +975,9 @@ async function v3BlockBalances(provider,template,binding,block,proofChain,check)
   const pins=[[to,executor.code_sha256],[executor.factory,executor.factory_code_sha256],
     ...Object.entries(template.codeDependencies)];
   const codeHashes=new Map();
-  async function checkCode([address,digest]){
-    const code=await pinned('eth_getCode',address);
-    verify(await runtimeDigest(code)===digest);
-    // Hash the exact same bytes for the account leaf. Runtime code can be
-    // much larger than the wallet's single-transaction keccak256 limit.
-    if(proofChain || (template.directV2 && (address===binding.sellToken || address===binding.buyToken))){
-      const hash=v3WireHash(code);
-      verify(!codeHashes.has(address) || codeHashes.get(address)===hash);
-      codeHashes.set(address,hash);
-    }
+  function checkCode([address,digest]){
+    const prove=proofChain || (template.directV2 && (address===binding.sellToken || address===binding.buyToken));
+    return checkRouterCode(pinned,address,digest,prove?codeHashes:null);
   }
   const [nonce,balance,sell,buy,caller,approval]=await Promise.all([
     pinned('eth_getTransactionCount',from),pinned('eth_getBalance',from),
@@ -1500,9 +1541,8 @@ async function validateRouter02Archive(saved,hash){
 // Matches xone-domain v2_swap::PAIR_CODE_SHA256. Only route pairs can add
 // dependencies: a caller-supplied RPC transcript must not select addresses.
 const router02PairCode='8b5db55fa9ab3b9527508d4abe0b39eb588bf310270c8e04b3f38214e8ba63b4';
-async function bindRouter02Pairs(p,q,chain,dependencies){
-  const pools=evmPreparationPools(q,chain);
-  verify(pools.length>0 && pools.length===chain.pools.length);
+async function bindRouter02Pairs(p,q,pools,dependencies){
+  verify(pools.length>0);
   const anchor=q.snapshotRef.block.hash;
   const reads=p.rpcObservations.filter(row=>row.method==='eth_getCode');
   const {from,to}=p.transaction;
@@ -1540,7 +1580,11 @@ function reviewRouter02Providers(providers,archive,hash,current,previous){
     for(const pool of chain.pools) Object.assign(codeDependencies,pool.execution.evmRouter.tokenCodeSha256);
     const template={transaction:p.transaction,executor:p.binding.executor,codeDependencies,
       transactionContext:{...p.feeContext,gas_price:max_fee_per_gas}};
-    if(ethereumRouter(template,q)) await bindRouter02Pairs(p,q,chain,codeDependencies);
+    if(ethereumRouter(template,q)){
+      const pools=evmPreparationPools(q,chain);
+      verify(pools.length===chain.pools.length);
+      await bindRouter02Pairs(p,q,pools,codeDependencies);
+    }
     check();
     const {reviewRouter02Block}=await import('./router02-receipt.js');
     const inspect=(provider,observe)=>inspectEvmReceipt(provider,template,q,hash,check,observe,proof,({tx,receipt,mined,rows,before,after},observeWire)=>
