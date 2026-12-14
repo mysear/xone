@@ -1,7 +1,8 @@
 import {directV2PreparationMatches,directV2PreparationPool,evmPreparationMatches,
-  evmPreparationPools,encodeTransactionTemplate,ethereumUsdc} from './model.js?v=direct-v2-allowance';
+  evmPreparationPools,encodeTransactionTemplate,routerBalanceProofRequired} from './model.js?v=direct-v2-allowance';
 import {request,preparedAccount,timedPreflight,wholeSecondExpiry,checkSigningHead,pinnedReader,
-  runtimeDigest,rpcInteger,tokenQuantity,validHash,checkRouterCode,verifyRouterFunding} from './evm-wallet.js?v=direct-v2-allowance';
+  runtimeDigest,rpcInteger,tokenQuantity,validHash,checkRouterCode,verifyRouterFunding,
+  router02Dependencies} from './evm-wallet.js?v=direct-v2-allowance';
 import {v3WireHash} from './keccak.js?v=v3-receipt';
 
 const quantity=n=>'0x'+BigInt(n).toString(16);
@@ -23,8 +24,23 @@ async function inspect(provider,{prepared:p,quote:q,fields,chain,fees},before,ch
   const {chainKey}=q,chainId=quantity(chainKey.slice(4));
   const pools=direct?[]:evmPreparationPools(q,chain);
   const meta=direct?directV2PreparationPool(q,chain).execution.directV2Router:pools[0].execution.evmRouter;
-  const usdcRoute=chainKey===ethereumUsdc.chain &&
-    pools.some(pool=>[pool.token0,pool.token1].includes(ethereumUsdc.token));
+  const router=p.executionAdapterVersion==='uniswap-v2-router02/1.1.0-beta.0';
+  let dependencies,hashHeader;
+  let compare=sameHeader;
+  if(router){
+    verify(routerBalanceProofRequired(chainKey));
+    dependencies=await router02Dependencies(p,q,pools);
+    const {factory,factory_code_sha256}=meta.executor;
+    verify(new Set([owner,spender,factory]).size===3 &&
+      [owner,spender,factory].every(a=>!Object.hasOwn(dependencies,a)));
+    dependencies[factory]=factory_code_sha256;
+    const [{evmHeaderHash},{sameExecutionHeader}]=await Promise.all([
+      import('./evm-block-roots.js'),import('./evm-block-transactions.js')
+    ]);
+    hashHeader=evmHeaderHash;
+    compare=sameExecutionHeader;
+    check();
+  }
   // DirectV2 spends the quoted amount. Router02 and Pancake ExactOut can
   // consume up to the input limit, which the preparation checks separately.
   const required=BigInt(requiredInput),observed=BigInt(observedAllowance);
@@ -50,9 +66,9 @@ async function inspect(provider,{prepared:p,quote:q,fields,chain,fees},before,ch
     rpcInteger(anchor.number)===height && anchor.hash===snapshot.hash && anchor.parentHash===snapshot.parent_hash &&
     rpcInteger(anchor.timestamp)*1000n===BigInt(snapshot.timestamp_ms) && validHash(anchor.stateRoot) &&
     rpcInteger(anchor.baseFeePerGas,256)===BigInt(f.base_fee_per_gas) &&
-    (direct || sameHeader(anchor,recorded(quantity(height)))) &&
+    (direct || compare(anchor,recorded(quantity(height)))) &&
     [head.hash,head.parentHash,head.stateRoot].every(validHash) && head.hash!==head.parentHash && head.hash!==genesis &&
-    number>=height && (number===height)===(head.hash===anchor.hash) && (number!==height || sameHeader(anchor,head)) &&
+    number>=height && (number===height)===(head.hash===anchor.hash) && (number!==height || compare(anchor,head)) &&
     (number===height+1n)===(head.parentHash===anchor.hash) && time>=rpcInteger(anchor.timestamp) &&
     time*1000n<BigInt(expiresAtMs) && (q.validity.maxBlock==null || number<=BigInt(q.validity.maxBlock)) &&
     rpcInteger(head.baseFeePerGas,256)<=BigInt(fees.max_fee_per_gas));
@@ -85,21 +101,18 @@ async function inspect(provider,{prepared:p,quote:q,fields,chain,fees},before,ch
       }
       // The allowance slot belongs to the swap spender, not the token receiving approve.
       await checkDirectFunding({chainId,from:owner,to:spender},fields,meta,header.stateRoot,hashes,state,pinned,check);
-    }else if(usdcRoute){
+    }else if(router){
       // A blocked preparation has no swap transaction. Bind the approved
       // spender, not the approval transaction's destination, to the proof.
-      const {evmHeaderHash}=await import('./evm-block-roots.js');
-      check();
-      verify(evmHeaderHash(chainId,header)===header.hash);
+      verify(hashHeader(chainId,header)===header.hash);
       const hashes=new Map([[token,v3WireHash(code)],[spender,v3WireHash(executor)]]);
-      for(const pool of pools){
-        for(const address of [pool.token0,pool.token1]){
-          if(!hashes.has(address)){
-            await checkRouterCode(pinned,address,pool.execution.evmRouter.tokenCodeSha256[address],hashes);
-            check();
-          }
-        }
-      }
+      const [factory]=await Promise.all([
+        pinned('eth_call',{from:owner,to:spender,data:'0xc45a0155'}),
+        ...Object.entries(dependencies).filter(([address])=>address!==token)
+          .map(([address,digest])=>checkRouterCode(pinned,address,digest,hashes))
+      ]);
+      check();
+      verify(tokenQuantity(factory)===BigInt(meta.executor.factory));
       await verifyRouterFunding(pinned,header,q,{from:owner,to:spender},hashes,count,native,funds,allowance,check);
     }
     check();
@@ -110,9 +123,10 @@ async function inspect(provider,{prepared:p,quote:q,fields,chain,fees},before,ch
   check();
   verify(tokenQuantity(result)===1n);
   const [network,quoted,latest,last]=await references();
-  verify(network.number==='0x0' && network.hash===genesis && sameHeader(anchor,quoted) &&
-    sameHeader(head,latest) && nonce===last);
-  await checkSigningHead(provider,before,latest,check);
+  verify(network.number==='0x0' && network.hash===genesis && compare(anchor,quoted) &&
+    compare(head,latest) && nonce===last);
+  const prior=await checkSigningHead(provider,before,latest,check);
+  if(router && prior) verify(hashHeader(chainId,prior)===prior.hash);
   await preparedAccount(provider,transaction,check,expiresAtMs);
   return {action:observed===0n?'APPROVE':'RESET',chainKey,owner,token,spender,amount,requiredInput,observedAllowance,
     quoteId:q.quoteId,quoteBlockHash:anchor.hash,preparationHash:p.preparationHash,bindingHash:p.bindingHash,

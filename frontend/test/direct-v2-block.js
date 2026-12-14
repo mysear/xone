@@ -91,7 +91,7 @@ export function accountState(utils,address,nonce,funds,tokens){
   const state=secureTrie(utils,accounts.map(a=>[a.address,
     RLP.encode([bytes(a.nonce),bytes(a.balance),a.storageHash,a.codeHash])]));
   for(const a of accounts)a.accountProof=state.proof(a.address);
-  return {stateRoot:state.root,proof:accounts[0],sell:accounts[1],buy:accounts[2],logic:accounts[3]};
+  return {stateRoot:state.root,accounts,proof:accounts[0],sell:accounts[1],buy:accounts[2],logic:accounts[3]};
 }
 
 function transactionBody(t){

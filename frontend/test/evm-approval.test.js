@@ -4,6 +4,8 @@ import {readFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {parseQuoteResponse,v3QuoteApprovalDigest} from '../src/model.js';
 import {reviewEvmApproval} from '../src/evm-approval.js';
+import {evmHeaderHash} from '../src/evm-block-roots.js';
+import {routerApprovalState} from './router02-approval-state.mjs';
 import {hash} from './build-fixture.js';
 
 const word=n=>BigInt(n).toString(16).padStart(64,'0');
@@ -31,6 +33,7 @@ if(recordings)test('V3 quote-only grant and reset bind the observed account proo
   }
 });
 
+const states=new WeakMap();
 function build(t,existing='0'){
   const {quote,request:fields,chain,fees,prepared:p}=parseQuoteResponse(data);
   t.mock.method(Date,'now',()=>quote.validity.expiresAtMs-3000);
@@ -38,39 +41,32 @@ function build(t,existing='0'){
     p.fundingObservation.allowance=p.callerApproval.observedAllowance=existing;
     p.rpcObservations.find(row=>row.method==='eth_call' && row.params[0].data.startsWith('0xdd62ed3e'))
       .result='0x'+word(existing);
-    const rpc=p.rpcPreparation;
-    p.component.funding_observation_hash=hash(p.fundingObservation);
-    delete p.component.preparation_hash;
-    p.component.preparation_hash=hash(p.component);
-    rpc.component=structuredClone(p.component);
-    rpc.rpc_observation.captureHash=hash(p.rpcObservations);
-    delete rpc.rpc_preparation_hash;
-    rpc.rpc_preparation_hash=hash(rpc);
-    delete p.preparationHash;
-    p.preparationHash=hash(p);
   }
+  states.set(p,routerApprovalState(quote,p,chain));
   return {quote,fields,chain,fees,prepared:p};
 }
 
 function wallet({prepared:p},fault,before){
   const {caller,sell_token,spender,pending_nonce,native_balance,token_balance,allowance}=p.fundingObservation;
-  const [origin,anchor]=p.rpcObservations.filter(r=>r.method==='eth_getBlockByNumber').map(r=>r.result);
-  const first={...anchor,parentHash:anchor.hash,hash:'0x'+'a'.repeat(64),number:hex(BigInt(anchor.number)+1n),
-    timestamp:hex(BigInt(anchor.timestamp)+1n)};
+  const origin=p.rpcObservations.find(r=>r.method==='eth_getBlockByNumber').result;
+  const {anchor,head:first,proof}=states.get(p);
   const replacement={...first,hash:'0x'+'b'.repeat(64)};
-  const head=before?{...first,parentHash:fault==='parent'?replacement.hash:first.hash,hash:'0x'+'c'.repeat(64),
-    number:hex(BigInt(first.number)+1n),timestamp:hex(BigInt(first.timestamp)+1n)}:first;
-  const calls=[],simulations=[];
+  const head=before?{...first,parentHash:fault==='parent'?replacement.hash:first.hash,
+    number:hex(BigInt(first.number)+1n),timestamp:hex(BigInt(first.timestamp)+1n)}:{...first};
+  if(before)head.hash=evmHeaderHash('0x7a69',head);
+  if(fault==='headRoot')head.stateRoot=anchor.stateRoot;
+  const calls=[],simulations=[],proofs=[];
   let latest=0;
-  return {calls,simulations,async request({method,params}){
+  return {calls,simulations,proofs,async request({method,params}){
     calls.push(method);
-    const [arg,pin]=params;
+    const arg=params[0],pin=params.at(-1);
     if(method==='eth_chainId')return hex(p.feeContext.chain_id);
     if(method==='eth_requestAccounts')return [caller];
     if(method==='eth_accounts')return fault==='account'?[spender]:[caller];
     if(method==='eth_getBlockByNumber'){
       if(arg==='0x0')return origin;
       if(arg===anchor.number)return anchor;
+      if(arg===head.number)return head;
       if(arg===first.number)return fault==='replacement'?replacement:first;
       if(arg==='latest')return fault==='reorg' && ++latest>1?anchor:head;
     }
@@ -79,7 +75,20 @@ function wallet({prepared:p},fault,before){
     const current=pin.blockHash===head.hash;
     if(!current && pin.blockHash!==anchor.hash){
       if(fault==='pin')return '0x0';
+      if(method==='eth_getProof' && fault==='proofPin')return {};
       throw Object.assign(new Error('unknown block'),{code:-32000});
+    }
+    if(method==='eth_getProof'){
+      const source=current?head:anchor;
+      proofs.push([source.number,arg]);
+      const row=proof(current && fault==='staleProof'?anchor:source,arg,params[1]);
+      if(fault==='payerProof' && !current && arg===caller)row.accountProof[0]='0x80';
+      if(fault==='spenderProof' && current && arg===spender)row.codeHash='0x'+word(1);
+      if(fault==='factoryProof' && current && arg===p.binding.executor.factory)row.balance='0x1';
+      if(fault==='pairProof' && current && arg===p.binding.touched_pool_ids[0])row.accountProof.pop();
+      if(fault==='balanceProof' && current && arg===sell_token)row.storageProof[0].value='0x1';
+      if(fault==='allowanceProof' && !current && arg===sell_token)row.storageProof[1].key='0x'+word(2);
+      return row;
     }
     if(method==='eth_getCode'){
       if(arg===caller)return '0x';
@@ -91,6 +100,10 @@ function wallet({prepared:p},fault,before){
     if(method==='eth_getTransactionCount')return hex(pending_nonce);
     assert.equal(method,'eth_call');
     assert.equal(arg.from,caller);
+    if(arg.to===spender){
+      assert.equal(arg.data,'0xc45a0155');
+      return '0x'+word(fault==='factory'?caller:p.binding.executor.factory);
+    }
     assert.equal(arg.to,sell_token);
     if(arg.data==='0x70a08231'+word(caller))return '0x'+word(current && fault==='balance'?0:token_balance);
     if(arg.data==='0xdd62ed3e'+word(caller)+word(spender))return '0x'+word(current && fault==='allowance'?1:allowance);
@@ -111,6 +124,11 @@ for(const existing of ['0','7']){
     assert.equal(report.action,existing==='0'?'APPROVE':'RESET');
     assert.equal(report.amount,amount);
     assert.deepEqual(provider.simulations,[tx]);
+    const {anchor,head}=states.get(p);
+    const addresses=[owner,spender,p.binding.executor.factory,...p.binding.touched_pool_ids,token,input.fields.buyToken];
+    for(const {number} of [anchor,head]){
+      assert.deepEqual(provider.proofs.filter(([n])=>n===number).map(([,a])=>a).sort(),addresses.sort());
+    }
     assert.deepEqual(report.transaction,{...tx,chainId:hex(p.feeContext.chain_id)});
     assert.equal(provider.calls.some(m=>/sign|send/i.test(m)),false);
     assert(!report.signed && !report.submitted);
@@ -127,6 +145,16 @@ test('download requires the original reviewed head to remain canonical after an 
   assert.deepEqual(next.transaction,first.transaction);
   await assert.rejects(repeat('parent'));
   await assert.rejects(repeat('replacement'));
+});
+
+test('Router02 approval requires authentic account and token proofs before simulation',async t=>{
+  const input=build(t);
+  for(const fault of ['proofPin','headRoot','factory','payerProof','spenderProof','factoryProof','pairProof',
+    'balanceProof','allowanceProof','staleProof']){
+    const provider=wallet(input,fault);
+    await assert.rejects(reviewEvmApproval(provider,input,()=>true),undefined,fault);
+    assert.equal(provider.simulations.length,0,fault);
+  }
 });
 
 test('approval rejects changed funding, code, headers, identity, simulation and ignored hash pins',async t=>{

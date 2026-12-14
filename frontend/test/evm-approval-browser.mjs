@@ -8,6 +8,8 @@ import {encodeTransactionTemplate,parseQuoteResponse} from '../src/model.js';
 import {directV2Cases,directV2Codes} from './direct-v2-codes.js';
 import {fundingBlock} from './direct-v2-proof.js';
 import {withAllowance} from './direct-v2-funding.js';
+import {routerApprovalState} from './router02-approval-state.mjs';
+import {evmHeaderHash} from '../src/evm-block-roots.js';
 
 const require=createRequire(import.meta.url);
 const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright');
@@ -30,7 +32,7 @@ async function directCase(name,zero=false){
   return {chain,quote,request,fees,prepared,now,trie,code};
 }
 
-function mockWallet({chain,quote,request,prepared:p,trie,code}){
+function mockWallet({chain,quote,request,prepared:p,trie,code,routerState}){
   const rows=p.rpcObservations?.filter(r=>!r.result?.rpcError);
   const recorded=tag=>rows.find(r=>r.method==='eth_getBlockByNumber' && r.params[0]===tag).result;
   const genesis=trie?{hash:chain.pools[0].execution.directV2Router.genesisHash,number:'0x0'}:recorded('0x0');
@@ -40,7 +42,8 @@ function mockWallet({chain,quote,request,prepared:p,trie,code}){
   const f=p.fundingObservation,chainId=quantity(chain.chainKey.slice(4));
   const required=trie?quote.consumedIn:p.inputLimit;
   const amount=f.allowance==='0'?required:'0';
-  const state={reads:0,controls:0,calls:0,changed:false,unexpected:[],anchor,head:anchor,priorReads:0};
+  const state={reads:0,controls:0,calls:0,changed:false,unexpected:[],anchor,head:routerState?.head??anchor,priorReads:0,
+    proofs:new Map(),corruptions:0};
   const balance=tokenAbi.encodeFunctionData('balanceOf',[owner]);
   const allowance=tokenAbi.encodeFunctionData('allowance',[owner,spender]);
   const approve=tokenAbi.encodeFunctionData('approve',[spender,amount]);
@@ -73,6 +76,30 @@ function mockWallet({chain,quote,request,prepared:p,trie,code}){
         if(runtime)return runtime;
       }
       if(method==='eth_getProof' && trie)return trie.proof(arg,params[1]);
+      if(method==='eth_getProof' && routerState){
+        const quoted=tag.blockHash===anchor.hash;
+        const source=quoted?routerState.anchor:routerState.head;
+        assert.equal(source.stateRoot,(quoted?anchor:state.head).stateRoot);
+        const proof=routerState.proof(source,arg,params[1]);
+        if(!state.proofs.has(tag.blockHash))state.proofs.set(tag.blockHash,new Set());
+        state.proofs.get(tag.blockHash).add(arg);
+        if(quoted && state.fault==='anchorProof' && arg===owner){
+          proof.accountProof[0]='0x80';
+          state.corruptions++;
+        }
+        if(!quoted && state.fault==='factoryProof' && arg===p.binding.executor.factory){
+          proof.codeHash='0x'+'ff'.repeat(32);
+          state.corruptions++;
+        }
+        if(!quoted && state.fault==='allowanceProof' && arg===token){
+          assert.equal(proof.storageProof.length,2);
+          proof.storageProof[1].value='0x1';
+          state.corruptions++;
+        }
+        return proof;
+      }
+      if(routerState && method==='eth_call' && arg.from===owner && arg.to===spender && arg.data==='0xc45a0155')
+        return rows.find(r=>r.method===method && r.params[0].to===spender && r.params[0].data===arg.data).result;
       if(method==='eth_call' && arg.from===owner && arg.to===token){
         if(arg.data===balance)return word(f.token_balance);
         if(arg.data===allowance)return word(state.changed?required:f.allowance);
@@ -88,18 +115,25 @@ function mockWallet({chain,quote,request,prepared:p,trie,code}){
   return state;
 }
 
-// Build a successor or a sibling on the simulated Router02 wallet only.
-// Keep the quote anchor and the contract state fixed throughout both reads.
-function child(parent,byte){
-  return {...parent,parentHash:parent.hash,hash:'0x'+byte.repeat(32),
+// Keep the wallet state root unchanged while changing the observed chain.
+function sibling(head){
+  const header={...head,extraData:head.extraData==='0xef'?'0xfe':'0xef'};
+  header.hash=evmHeaderHash('0x7a69',header);
+  return header;
+}
+
+function child(parent){
+  const header={...parent,parentHash:parent.hash,
     timestamp:quantity(BigInt(parent.timestamp)+1n),number:quantity(BigInt(parent.number)+1n)};
+  header.hash=evmHeaderHash('0x7a69',header);
+  return header;
 }
 
 async function exercise(browser,fixture,scenario='download'){
   const {quote:q,prepared:p,request:r,chain,fees,trie}=fixture;
   const wallet=mockWallet(fixture);
   const moves=['advance','sibling','rollback','fork','displaced'].includes(scenario);
-  if(moves)wallet.head=child(wallet.anchor,'ab');
+  const corrupt=scenario.endsWith('Proof');
   const page=await browser.newPage({acceptDownloads:true,locale:'zh-CN',serviceWorkers:'block'});
   let requests=0,downloads=0,saved;
   page.on('pageerror',()=>wallet.unexpected.push('pageerror'));
@@ -160,24 +194,30 @@ async function exercise(browser,fixture,scenario='download'){
     await page.click('#evmApprovalCheck');
     await page.locator('#evmApprovalConsent:enabled').waitFor();
     assert(wallet.controls>0 && wallet.calls===1 && await download.isDisabled());
+    if(fixture.routerState){
+      const {executor}=p.binding;
+      const expected=new Set([r.caller,r.sellToken,r.buyToken,executor.target,executor.factory,...q.executionBinding.touchedPoolIds]);
+      for(const block of [wallet.anchor,wallet.head])assert.deepEqual(wallet.proofs.get(block.hash),expected);
+    }
     await consent.check();
     assert(await download.isEnabled());
     if(['advance','fork','displaced'].includes(scenario)){
-      const sibling=child(wallet.anchor,'ef');
+      const other=sibling(wallet.head);
       // Exercise both the new child's parent and the independent canonical
       // lookup of the height approved by the user before downloading.
-      wallet.prior=scenario==='advance'?wallet.head:sibling;
-      wallet.head=child(scenario==='fork'?sibling:wallet.head,'cd');
+      wallet.prior=scenario==='advance'?wallet.head:other;
+      wallet.head=child(scenario==='fork'?other:wallet.head);
     }
-    if(scenario==='sibling')wallet.head=child(wallet.anchor,'ef');
+    if(scenario==='sibling')wallet.head=sibling(wallet.head);
     if(scenario==='rollback')wallet.head=wallet.anchor;
     if(scenario==='account'){
       await page.evaluate(()=>window.ethereum.emit('accountsChanged'));
     }else if(scenario==='expiry'){
       await page.clock.setFixedTime(new Date(q.validity.expiresAtMs+1000));
       await download.click();
-    }else if(['changed','sibling','rollback','fork','displaced'].includes(scenario)){
+    }else if(corrupt || ['changed','sibling','rollback','fork','displaced'].includes(scenario)){
       wallet.changed=scenario==='changed';
+      if(corrupt)wallet.fault=scenario;
       await download.click();
     }else{
       const pending=page.waitForEvent('download');
@@ -201,6 +241,10 @@ async function exercise(browser,fixture,scenario='download'){
     await page.locator('#evmApprovalPanel').waitFor({state:'hidden'});
     assert(await download.isDisabled() && await page.isDisabled('#downloadButton'));
     if(moves)assert.equal(wallet.calls,2,'Both approval calls must simulate successfully');
+    if(corrupt){
+      assert.equal(wallet.corruptions,1);
+      assert.equal(wallet.calls,1,'Reject corrupted proof before simulating the second approval');
+    }
     if(scenario==='advance'||scenario==='displaced')assert.equal(wallet.priorReads,1);
     assert.equal(downloads,['download','advance'].includes(scenario)?1:0);
     assert.deepEqual(wallet.unexpected,[]);
@@ -217,7 +261,9 @@ const browser=await chromium.launch({headless:true,channel:process.env.XONE_CHRO
 try{
   const router=await read(process.env.XONE_API_EVM_PREPARATION_DIR?
     join(process.env.XONE_API_EVM_PREPARATION_DIR,'blocked.json'):new URL('./evm-preparation/blocked.json',import.meta.url));
-  for(const mode of ['download','account','changed','expiry','advance','sibling','rollback','fork','displaced'])
+  router.routerState=routerApprovalState(router.quote,router.prepared,router.chain);
+  for(const mode of ['download','account','changed','expiry','advance','sibling','rollback','fork','displaced',
+    'anchorProof','factoryProof','allowanceProof'])
     await exercise(browser,router,mode);
   for(const kind of ['in','out'])for(const direction of ['forward','reverse'])
     await exercise(browser,await read(join(process.env.XONE_PANCAKE_PREP_DIR,'pancake-'+kind+'-'+direction+'-allowance.json')));
@@ -229,5 +275,5 @@ try{
     await mkdir(output,{recursive:true});
     await writeFile(join(output,'approvals.json'),encodeTransactionTemplate(direct),{flag:'wx'});
   }
-  console.log('ERC20 approval browser passed 30 unsigned calls and 7 invalidation scenarios.');
+  console.log('ERC20 approval browser passed 30 unsigned calls and 10 invalidation scenarios.');
 }finally{await browser.close();}

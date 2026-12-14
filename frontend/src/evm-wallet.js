@@ -728,11 +728,8 @@ async function router02Preflight(provider,p,q,fields,chain,fees,check,expiresAtM
   const pending=()=>request(provider,'eth_getTransactionCount',[from,'pending']);
   const word=n=>BigInt(n).toString(16).padStart(64,'0');
   const read=data=>pinned('eth_call',{from,to:q.executionBinding.sellToken,data});
-  const pools=evmPreparationPools(q,chain),dependencies={};
-  for(const pool of pools){
-    for(const token of [pool.token0,pool.token1]) dependencies[token]=pool.execution.evmRouter.tokenCodeSha256[token];
-  }
-  if(compare) await bindRouter02Pairs(p,q,pools,dependencies);
+  const pools=evmPreparationPools(q,chain);
+  const dependencies=await router02Dependencies(p,q,pools);
   check();
   const pins=[[to,executor.code_sha256],[executor.factory,executor.factory_code_sha256],...Object.entries(dependencies)];
   const [nonce,next,balance,code,funds,allowance,factory]=await Promise.all([
@@ -1646,11 +1643,22 @@ async function validateRouter02Archive(saved,hash){
 // Matches xone-domain v2_swap::PAIR_CODE_SHA256. Only route pairs can add
 // dependencies: a caller-supplied RPC transcript must not select addresses.
 const router02PairCode='8b5db55fa9ab3b9527508d4abe0b39eb588bf310270c8e04b3f38214e8ba63b4';
+export async function router02Dependencies(p,q,pools){
+  const dependencies={};
+  for(const pool of pools){
+    for(const token of [pool.token0,pool.token1]) dependencies[token]=pool.execution.evmRouter.tokenCodeSha256[token];
+  }
+  if(routerBalanceProofRequired(q.chainKey)) await bindRouter02Pairs(p,q,pools,dependencies);
+  return dependencies;
+}
+
 async function bindRouter02Pairs(p,q,pools,dependencies){
   verify(pools.length>0);
   const anchor=q.snapshotRef.block.hash;
   const reads=p.rpcObservations.filter(row=>row.method==='eth_getCode');
-  const {from,to}=p.transaction;
+  // A blocked preparation has no swap transaction. Its caller approval
+  // binds the payer and router through evmPreparationMatches.
+  const {owner:from,spender:to}=p.callerApproval;
   const {factory}=p.binding.executor;
   for(const {poolId} of pools){
     verify(poolId!==from && poolId!==to && poolId!==factory && !Object.hasOwn(dependencies,poolId));
