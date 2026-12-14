@@ -491,6 +491,12 @@ XONE_V3_HANDOFF_DIRS="$out/portable:$out/source:$out/replay" \
 
 Ethereum、Polygon、Avalanche 和 Arbitrum 的标准 V3 路径使用本地 Ganache 账本。Base 和 OP 核签后执行历史模拟，回执由受控节点提供。每条链检查两个兑换方向和 ExactIn、ExactOut，合计 24 格。Base 和 OP 在同一格内分别跑传统交易与 EIP-1559，合计 32 个样本。各笔在本次生成的报价与签名之间核对计划和收付。测试钱包、代币及合约均来自隔离环境，未沿用第二阶段固定主网报价的交易身份，也不提供公链交易或独立故障域证明。
 
+#### Ethereum 标准 V3 调费替换核账
+
+在上面的回放前设置 `export XONE_V3_REPRICE_BROWSER=1` 并配置 Playwright 和 Chrome，可在隔离账本中通过页面执行单节点及双节点复查。两个节点读取同一账本。浏览器仅发起只读查询。
+
+`portable_v3.cjs` 在独立快照中签名执行同 nonce 的替换交易。传统交易和 Type 2 各覆盖双向 ExactIn、ExactOut 的成交和过期回滚。结果分别写入 `$out/portable/1/replacements.json` 和 `$out/portable/ethereum-type2/replacements.json`。核对时按 `gasUsed × effectiveGasPrice` 复算执行费。付款人兼任费用接收方时，净扣款按 `gasUsed × baseFeePerGas` 计算。回滚样本保留 Ganache 原块哈希，核账使用规范回执重建的测试块。原交易仍为 `PENDING`，只在回退快照后才执行原交易。两种格式共用原有授权检查，仅传统交易导出授权样本。
+
 #### Ethereum 从零授权到兑换结算
 
 上面的回放还会创建一套初始授权为零的隔离账本。每种方向和金额模式都从同一个初始快照开始。先检查未获授权时兑换模拟失败，再在本地执行报价阶段准备的授权调用。授权收录后重新读取账户、池状态和区块头，启动新的本地 Router 实例取价。签名核验和兑换均使用新的交易模板，最后分别核对授权与兑换的回执、费用和剩余额度。

@@ -55,6 +55,7 @@ async function prepare(dir,g,id,fork,options,previous){
     fixture.accounts.push({address,exists:false,nonce:0,balance:'0',code:'0x',storage:[]});
   }
   Object.assign(ctx,{chain_id:id,gas_price:'2000000000'});
+  if(options.dynamicFee)ctx.max_priority_fee_per_gas='1000000000';
   for(const pool of pools) pool.chain_key=chain;
   const config=read(path.join(root,'dex-router/config/config-test.yaml'));
   config.chains=[{...config.chains[0],key:chain,genesis_hash:genesis.hash,rpc_urls:['http://127.0.0.1:1']}];
@@ -79,7 +80,7 @@ async function run(dir,binary,id,fork,options={}){
     miner:{coinbase,blockGasLimit:30000000,timestampIncrement:0},
     wallet:{deterministic:true},logging:{quiet:true}});
   const rpc=(method,...params)=>g.request({method,params});
-  const rows=[];
+  const rows=[],repriced=[];
   async function receiptGas(hash,blockHash,feeWei){
     const receipt=await rpc('eth_getTransactionReceipt',hash);
     assert.equal(receipt.status,'0x1');
@@ -245,8 +246,16 @@ async function run(dir,binary,id,fork,options={}){
           before:before.map(String),after:after.map(String)});
         return transactionHash;
       }
-      const input={g,build,quote,chain,mine};
-      const {success,reverted}=evidence?{success:await settleGrantedV3(input)}:await checkPortableV3Wallet(input);
+      const input={g,build,quote,chain,mine,balances};
+      const {success,reverted,replacements}=evidence?{success:await settleGrantedV3(input)}:await checkPortableV3Wallet(input);
+      if(!evidence && id===1){
+        assert.equal(replacements.length,2);
+        for(const row of replacements){
+          assert.equal(row.type,options.dynamicFee?'0x2':'0x0');
+          assert.equal(row.transactionHash,transactionHash);
+          repriced.push(row);
+        }
+      }
       assert.equal(branches.length,evidence?1:2);
       for(const result of evidence?[success]:[success,reverted]){
         const branch=branches.find(b=>b.failed===(result===reverted));
@@ -291,6 +300,11 @@ async function run(dir,binary,id,fork,options={}){
       }
       assert(await rpc('evm_revert',snapshot));
     }
+    if(repriced.length){
+      assert.equal(repriced.length,8);
+      save(dir,'replacements.json',repriced);
+      console.log('V3 fee replacements verified',repriced[0].type,repriced.length);
+    }
     return rows;
   }finally{
     await Promise.all([...workers].map(stop));
@@ -319,6 +333,7 @@ async function main(){
     console.log('V3 controlled chain completed',id);
   }
   assert.equal(new Set(rows.map(r=>r.transactionHash)).size,12);
+  await run(path.join(out,'ethereum-type2'),binary,1,'cancun',{dynamicFee:true});
   const {encodeTransactionTemplate}=await import('../../../frontend/src/model.js');
   fs.writeFileSync(path.join(out,'report.json'),encodeTransactionTemplate({
     scope:'CONTROLLED_V3_LOCAL_REPLAY_AND_GANACHE_MINING',publicTransactionsSubmitted:false,rows})+'\n',{flag:'wx'});

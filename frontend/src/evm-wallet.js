@@ -1273,12 +1273,10 @@ async function inspectMissingEvmReceipt(provider,template,hash,check,observe,anc
       const prior=await readNonce(parent);
       verify(prior<=nonce);
       if(prior===expected){
-        const {findReplacement,findReplacementCall}=await import('./direct-v2-replacement.js');
+        const {findReplacementCall}=await import('./direct-v2-replacement.js');
         check();
         const payer={chainId:proofChain,from:t.from,nonce:quantity(expected)};
-        if(reviewReplacement)return findReplacementCall(provider,child,payer,hash,check,t);
-        const reference=await findReplacement(provider,child,payer,hash,check);
-        return reference && {reference};
+        return findReplacementCall(provider,child,payer,hash,check,t);
       }
       child=parent;
       nonce=prior;
@@ -1482,17 +1480,40 @@ function inspectSwapReceipt(provider,template,quote,hash,check,observe,proof,aud
   return inspectEvmReceipt(provider,template,quote,hash,check,observe,proof,audit(hash,false),replacement);
 }
 
+// Reconstruct only the price fields of the observed signature. The original
+// verified build remains the authority for the chain, nonce and entire call.
+function repricedV3Terms(template,tx){
+  const c=template.transactionContext;
+  const typed=c.max_priority_fee_per_gas!==undefined;
+  const cap=rpcInteger(typed?tx.maxFeePerGas:tx.gasPrice,256);
+  const context={...c,gas_price:String(cap)};
+  const terms={originalGasBudgetWei:String(BigInt(c.gas_price)*BigInt(c.gas_limit)),
+    inputLimit:String(template.approvalForMaximumInput.requiredInput)};
+  if(typed){
+    const tip=rpcInteger(tx.maxPriorityFeePerGas,256);
+    verify(tip<=cap && (cap!==BigInt(c.gas_price) || tip!==BigInt(c.max_priority_fee_per_gas)));
+    context.max_priority_fee_per_gas=String(tip);
+    terms.maxFeePerGas=String(cap);
+    terms.maxPriorityFeePerGas=String(tip);
+  }else{
+    verify(cap!==BigInt(c.gas_price));
+    terms.gasPrice=String(cap);
+  }
+  return {signing:{transaction:template.transaction,transactionContext:context},terms};
+}
+
 async function inspectV3Receipt(provider,template,quote,chain,hash,check,observe){
   verify(validHash(hash) && await v3BuildMatches(template,quote,template.transaction.from,chain));
   const op=isOpV3Chain(quote.chainKey)?await import('./v3-op-fees.js'):null;
   const proof=template.sourceAnchor??template.costs?.arbitrumFeeEstimate?.anchor;
-  return inspectEvmReceipt(provider,template,quote,hash,check,observe,proof,async ({tx,receipt,mined,rows,index,before,after},observeWire)=>{
-    const {execution,wire}=v3ReceiptFee(template,tx,receipt,mined);
+  const audit=(_id,repriced)=>async ({tx,receipt,mined,rows,index,before,after},observeWire)=>{
+    const {signing,terms}=repriced?repricedV3Terms(template,tx):{signing:template};
+    const {execution,wire}=v3ReceiptFee(signing,tx,receipt,mined);
     observeWire(wire);
     const success=receipt.status==='0x1',binding=quote.executionBinding;
     checkEvmBlockReceipts(mined,rows,receipt,index);
     const charges=op?await op.v3OpReceiptFees(template,mined,receipt,rows[index],execution,wire):{feeWei:String(execution)};
-    if(['evm:1','evm:137','evm:43114'].includes(quote.chainKey)){
+    if(ethereumRouter(template,quote) || ['evm:137','evm:43114'].includes(quote.chainKey)){
       verify(typeof mined.miner==='string' && /^0x[0-9a-f]{40}$/.test(mined.miner));
       if(mined.miner===binding.caller){
         // A beneficiary receives the priority component even on a revert.
@@ -1507,9 +1528,13 @@ async function inspectV3Receipt(provider,template,quote,chain,hash,check,observe
     const debit=BigInt(charges.payerNetDebitWei??charges.feeWei);
     checkEvmBlockBalances(rows,binding,before,after,BigInt(template.transactionContext.nonce),debit,amounts);
     const {spent,received}=amounts;
-    return {status:success?'SUCCESS':'REVERTED',spent:String(spent),received:String(received),...charges,
+    return {status:success?'SUCCESS':'REVERTED',spent:String(spent),received:String(received),...charges,...terms,
       unusedInput:String(BigInt(template.approvalForMaximumInput.requiredInput)-spent)};
-  });
+  };
+  // The V3 build keeps gas and nonce in the signing context, unlike the
+  // RPC-shaped Router02 and DirectV2 calls used by the replacement matcher.
+  const transaction={type:'0x0',...v3WalletCall(template)};
+  return inspectSwapReceipt(provider,{...template,transaction},quote,hash,check,observe,proof,audit);
 }
 
 async function timedV3Review(current,inspect){

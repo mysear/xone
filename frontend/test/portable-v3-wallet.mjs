@@ -147,9 +147,9 @@ function ledgerViews(rpc,id,from,to,quote,grantToken){
       }
       if(method==='eth_getBlockReceipts'){
         assert.equal(id,1);
-        const header=await rpc('eth_getBlockByHash',arg,false);
-        assert.equal(header.hash,arg);
-        return Promise.all(header.transactions.map(hash=>rpc('eth_getTransactionReceipt',hash)));
+        const header=await rpc('eth_getBlockByHash',original(arg),false);
+        assert.equal(header.hash,original(arg));
+        return Promise.all(header.transactions.map(hash=>this.request({method:'eth_getTransactionReceipt',params:[hash]})));
       }
       if(pinned.has(method) || method==='eth_getProof'){
         if(method==='eth_getTransactionCount' && tag==='pending') return rpc(method,...params);
@@ -188,7 +188,7 @@ function ledgerViews(rpc,id,from,to,quote,grantToken){
       }
       assert(['eth_chainId','eth_getTransactionReceipt','eth_getTransactionByHash'].includes(method));
       const result=await rpc(method,...params);
-      if(alternate && result.blockHash===alternate.original){
+      if(alternate && result?.blockHash===alternate.original){
         result.blockHash=alternate.header.hash;
         for(const log of result.logs??[])log.blockHash=result.blockHash;
       }
@@ -308,7 +308,7 @@ export async function settleGrantedV3({g,build,quote,chain,mine}){
   return one;
 }
 
-export async function checkPortableV3Wallet({g,build,quote,chain,mine}){
+export async function checkPortableV3Wallet({g,build,quote,chain,mine,balances:readBalances}){
   const rpc=(method,...params)=>g.request({method,params});
   const {from,to}=build.transaction;
   const {chain_id:id}=build.transactionContext;
@@ -421,7 +421,9 @@ export async function checkPortableV3Wallet({g,build,quote,chain,mine}){
         }
       }
       const dir=process.env.XONE_V3_APPROVAL_FIXTURES;
-      if(dir && sellToken<buyToken){
+      // The approval fixtures have one canonical legacy recording per case.
+      // A second Ethereum run exercises type 2 without exporting duplicates.
+      if(dir && sellToken<buyToken && build.transactionContext.max_priority_fee_per_gas===undefined){
         await mkdir(dir,{recursive:true});
         const record=(name,result)=>writeFile(join(dir,(quoteOnly?'QUOTE-':'')+quote.kind+'-'+name+'.json'),
           encodeTransactionTemplate({quote,...(quoteOnly?{}:{build}),chain,reads,approval:result}),{flag:'wx'});
@@ -607,10 +609,84 @@ export async function checkPortableV3Wallet({g,build,quote,chain,mine}){
     assert.deepEqual(await single(node()),absent);
   }
   if(id===1)await checkMissing();
-  async function replayHeader(original,receipt){
+  async function replayHeader(original,receipt,signedHex=signedTransaction){
     const fullBlock=await rpc('eth_getBlockByHash',original.hash,true);
-    return canonicalGanacheBlock({chainId:'0x1',block:original,fullBlock,rows:[receipt],index:0,
-      signedHex:signedTransaction}).block;
+    return canonicalGanacheBlock({chainId:'0x1',block:original,fullBlock,rows:[receipt],index:0,signedHex}).block;
+  }
+  // Sign the same swap with the same nonce in a disposable branch. The
+  // original build and signature never change, even after observing a fill.
+  const replacements=[];
+  async function checkRepriced(reverted){
+    const snapshot=await rpc('evm_snapshot'),miner=await rpc('eth_coinbase');
+    const c=build.transactionContext,typed=c.max_priority_fee_per_gas!==undefined;
+    const beneficiary=sellToken<buyToken;
+    try{
+      if(beneficiary)assert(await rpc('miner_setEtherbase',from));
+      const before=await readBalances();
+      const price=typed?{type:'0x2',maxFeePerGas:hex(4000000000),maxPriorityFeePerGas:hex(3000000000),accessList:[]}:
+        {type:'0x0',gasPrice:hex(50000000000)};
+      const raw=await rpc('eth_signTransaction',{from,to,data:build.transaction.data,value:'0x0',chainId:hex(id),
+        gas:hex(c.gas_limit),nonce:hex(c.nonce),...price});
+      const hash=utils.keccak256(raw);
+      assert.notEqual(hash,transactionHash);
+      assert.equal(await rpc('eth_sendRawTransaction',raw),hash);
+      const receipt=await rpc('eth_getTransactionReceipt',hash),after=await readBalances();
+      assert.equal(receipt.status,reverted?'0x0':'0x1');
+      const original=await block(receipt.blockNumber);
+      let header=original;
+      if(reverted){
+        await assert.rejects(single(node()),/交易、回执或区块头与收录区块不一致/);
+        header=await replayHeader(original,receipt,raw);
+        assert.notEqual(header.hash,original.hash);
+      }
+      const peer=()=>node({alternate:reverted?{original:original.hash,header}:undefined});
+      const result=await single(peer()),r=result.replacementReceipt;
+      assert.equal(result.status,'PENDING');
+      assert.equal(result.hash,transactionHash);
+      assert.equal(result.observation,'NONCE_CONSUMED');
+      assert.deepEqual(result.replacement,{transactionHash:hash,blockHash:header.hash,blockNumber:String(BigInt(header.number))});
+      assert.equal(r.hash,hash);
+      assert.equal(r.blockHash,header.hash);
+      assert.equal(r.status,reverted?'REVERTED':'SUCCESS');
+      const used=BigInt(receipt.gasUsed),base=BigInt(header.baseFeePerGas),effective=BigInt(receipt.effectiveGasPrice);
+      assert.equal(effective,typed?base+BigInt(price.maxPriorityFeePerGas):BigInt(price.gasPrice));
+      assert.equal(r.feeWei,String(used*effective));
+      assert.equal(r.originalGasBudgetWei,String(BigInt(c.gas_limit)*BigInt(c.gas_price)));
+      for(const field of typed?['maxFeePerGas','maxPriorityFeePerGas']:['gasPrice'])
+        assert.equal(r[field],String(BigInt(price[field])));
+      assert.equal(r.payerNetDebitWei,beneficiary?String(used*base):undefined);
+      assert.equal(r.payerNetDebitWei??r.feeWei,String(before[3]-after[3]));
+      assert.equal(r.spent,String(before[0]-after[0]));
+      assert.equal(r.received,String(after[1]-before[1]));
+      assert.equal(r.allowanceBefore,String(before[2]));
+      assert.equal(r.allowanceAfter,String(after[2]));
+      assert.equal(r.spent,reverted?'0':quote.consumedIn);
+      assert.equal(r.received,reverted?'0':quote.grossBuyAmount);
+      assert.equal(r.inputLimit,build.approvalForMaximumInput.requiredInput);
+      assert.equal(r.unusedInput,String(BigInt(r.inputLimit)-BigInt(r.spent)));
+      assert.deepEqual(await pairedReview(peer(),peer()),{...result,coverage:null,checkpoint:null,prior:null});
+      await assert.rejects(reviewV3Receipt(peer(),build,quote,chain,hash,current));
+      let reads=0;
+      const bad=peer();
+      await assert.rejects(pairedReview(peer(),{async request(req){
+        const value=await bad.request(req);
+        if(req.method==='eth_getTransactionReceipt' && req.params[0]===hash && ++reads===2)
+          return {...value,effectiveGasPrice:hex(effective+1n)};
+        return value;
+      }}));
+      assert.equal(reads,2);
+      if(process.env.XONE_V3_REPRICE_BROWSER==='1' && beneficiary && quote.kind==='EXACT_IN'){
+        const {reviewRepricedBrowser}=await import('./v3-repriced-browser.mjs');
+        await reviewRepricedBrowser({build,quote,chain,transactionHash,node:peer,result});
+        console.log('V3 repriced browser verified',price.type,r.status);
+      }
+      replacements.push({kind:quote.kind,sellToken,buyToken,transactionHash,type:price.type,beneficiary,
+        ganacheBlockHash:original.hash,baseFeePerGas:String(base),gasUsed:String(used),effectiveGasPrice:String(effective),
+        before:before.map(String),after:after.map(String),result});
+    }finally{
+      if(beneficiary)assert(await rpc('miner_setEtherbase',miner));
+      assert(await rpc('evm_revert',snapshot));
+    }
   }
   // Give the payer the actual priority fee in an isolated mining branch.
   // A forged balance adjustment would disagree with the account trie.
@@ -633,6 +709,7 @@ export async function checkPortableV3Wallet({g,build,quote,chain,mine}){
     }
   }
   async function settle(reverted){
+    if(id===1)await checkRepriced(reverted);
     const beneficiary=id===1?await asMiner(reverted):null;
     assert.equal(await mine(signedTransaction,reverted),transactionHash);
     const receipt=await rpc('eth_getTransactionReceipt',transactionHash);
@@ -856,5 +933,5 @@ export async function checkPortableV3Wallet({g,build,quote,chain,mine}){
   }
   const success=await settle(false);
   assert.notEqual(success.blockHash,reverted.blockHash);
-  return {success,reverted};
+  return {success,reverted,replacements};
 }

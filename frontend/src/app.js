@@ -2266,18 +2266,23 @@ function pendingSummary(result,witness){
       ' · 区块 '+blockNumber+' · '+blockHash+'。未独立验证最终性，不能据此认定原交易成交。请核对钱包记录，避免重复提交。';
     const r=result.replacementReceipt;
     if(!r)return detail;
-    const direct=r.originalMaxNetworkFee!==undefined;
+    const direct=r.originalMaxNetworkFee!==undefined,v3=r.originalGasBudgetWei!==undefined;
     const fees=direct?' · 替换交易执行费 '+r.executionFeeWei+' wei · L1 数据费 '+r.l1FeeWei+
       ' wei · 运营费 '+r.operatorFeeWei+' wei · 网络费合计 '+r.feeWei+' wei · 原网络费上限 '+r.originalMaxNetworkFee+
       ' wei'+(BigInt(r.feeWei)>BigInt(r.originalMaxNetworkFee)?'（实际网络费超出原网络费上限）':''):
       ' · 替换交易执行费 '+r.feeWei+' wei';
+    const budget=v3?' · 原执行费上限 '+r.originalGasBudgetWei+' wei'+
+      (BigInt(r.feeWei)>BigInt(r.originalGasBudgetWei)?'（实际执行费超出原执行费上限）':'')+
+      (r.payerNetDebitWei===undefined?'':' · 付款人净扣款 '+r.payerNetDebitWei+' wei'):'';
+    const terms=r.gasPrice!==undefined && v3?' · Gas 单价 '+r.gasPrice+' wei':
+      ' · 每 Gas 费用上限 '+r.maxFeePerGas+' wei · 优先费上限 '+r.maxPriorityFeePerGas+' wei';
     return detail+'\n以下仅为调整费用后的替换交易结果。替换交易 '+r.status+
       (r.status==='SUCCESS'?' 执行成功':' 已回滚，仍会扣除执行费')+
       ' · 输入上限 '+r.inputLimit+' · 实耗 '+r.spent+' · 实收 '+r.received+
-      '（各自代币最小单位） · 收录块末剩余授权 '+(direct?r.remainingAllowance:r.allowanceAfter)+'（卖币最小单位）'+
+      '（各自代币最小单位）'+(v3?' · 本笔输入上限的未使用额度 '+r.unusedInput:'')+
+      ' · 收录块末剩余授权 '+(direct?r.remainingAllowance:r.allowanceAfter)+'（卖币最小单位）'+
       (direct?' · 池外转出手续费 '+r.poolFee+'（卖币最小单位）':'')+
-      fees+' · 每 Gas 费用上限 '+r.maxFeePerGas+
-      ' wei · 优先费上限 '+r.maxPriorityFeePerGas+' wei';
+      fees+budget+terms;
   }
   const detail=result.observation==='SEEN_PENDING'?'已查到匹配的待打包交易':
     result.observation==='NONCE_CONSUMED'?'未查到该交易，付款人的链上 nonce 已超过本笔 nonce。无法确认交易是否被替换或成交':
@@ -2726,7 +2731,7 @@ v3Check.addEventListener('click',async()=>{
     const b=quote.executionBinding;
     const summary=quote.chainKey+' · '+hash;
     v3Status.textContent=r.status==='PENDING'
-      ? summary+(options?witnessSummary(r):pendingSummary(r,false))
+      ? summary+' · 原交易 PENDING'+(options?witnessSummary(r):pendingSummary(r,false))
       : summary+' · '+(r.status==='SUCCESS'?'执行成功':'交易已回滚')+
         settlementSummary(r,b,isOpV3Chain(quote.chainKey))+
         (r.payerNetDebitWei!=null && r.payerNetDebitWei!==r.feeWei?` · 付款人净扣款 ${r.payerNetDebitWei} wei`:'')+

@@ -44,15 +44,14 @@ export async function findReplacementCall(provider,header,{chainId,from,nonce},h
   if(original){
     // Only fee caps can change. A self-transfer, a different gas limit,
     // or an access list is still a replacement, but not a repriced swap.
-    result.repriced=tx.type==='0x2' && tx.type===original.type && tx.chainId===original.chainId &&
-      tx.to===original.to && tx.input===original.data && tx.value===original.value && tx.gas===original.gas &&
-      Array.isArray(tx.accessList) && !tx.accessList.length &&
+    // A protected legacy transaction commits the chain ID through v even
+    // when the RPC omits chainId. Never treat v=27/28 as a local reprice.
+    const changed=legacy?BigInt(tx.v)>=35n && tx.gasPrice!==original.gasPrice:
+      tx.type==='0x2' && Array.isArray(tx.accessList) && !tx.accessList.length &&
       (tx.maxFeePerGas!==original.maxFeePerGas || tx.maxPriorityFeePerGas!==original.maxPriorityFeePerGas);
+    result.repriced=tx.type===original.type && chainId===original.chainId &&
+      tx.to===original.to && tx.input===original.data && tx.value===original.value && tx.gas===original.gas &&
+      changed;
   }
   return result;
-}
-
-export async function findReplacement(provider,header,payer,hash,check){
-  const match=await findReplacementCall(provider,header,payer,hash,check);
-  return match?.reference??null;
 }
