@@ -188,7 +188,7 @@ def slipstream_exact_out_reference(row, case, getter_calls, read, *, pin_hash):
 def execute(directory,probe_path,output,parser_bin=None,router_bin=None,permit_getter_rejection=False,timeout_seconds=35,
             *, reverse_expected_amount=None, getter_timeout_seconds=180,
             check_slipstream_exact_out=False, slipstream_quoter_rpc_urls=(),
-            slipstream_quoter_report=None):
+            slipstream_quoter_report=None, grid_replay=None):
     require(type(timeout_seconds) is int and 1 <= timeout_seconds <= 180,'NORMAL_PROCESS_TIMEOUT_BUDGET')
     require(type(getter_timeout_seconds) is int and 1 <= getter_timeout_seconds <= 600,
             'NORMAL_GETTER_TIMEOUT_BUDGET')
@@ -262,6 +262,7 @@ def execute(directory,probe_path,output,parser_bin=None,router_bin=None,permit_g
         check_slipstream_exact_out=check_slipstream_exact_out,
         slipstream_quoter_input=quoter_input,
         slipstream_reverse_quoter_input=quoter_reverse_input,
+        grid_replay=grid_replay,
     )
     q = result.get('quote', {}).get('body', {})
     gross=q.get('grossBuyAmount');quoted=result['normal_parser_router_quote_observed'];delta=int(case['recipient_after'])-int(case['recipient_before']);exact=not permit_getter_rejection and quoted and int(gross)==delta==int(case['actual_net_recipient'])

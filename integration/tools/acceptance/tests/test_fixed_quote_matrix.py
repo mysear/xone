@@ -89,15 +89,19 @@ class ProcessCoverageTest(unittest.TestCase):
     """A complete amount matrix must not imply a full process replay."""
     def setUp(self):
         self.evm, self.solana = [], []
+        deployments = iter(('ethereum-uniswap-v2', 'ethereum-uniswap-v2-dai-weth', 'ethereum-uniswap-v3',
+                            'base-uniswap-v3', 'base-aerodrome-v2', 'base-aerodrome-slipstream',
+                            'bsc-pancake-v2', 'bsc-pancake-v3', 'arbitrum-uniswap-v3', 'optimism-uniswap-v3',
+                            'optimism-velodrome-v2', 'polygon-uniswap-v3', 'avalanche-uniswap-v3', 'avalanche-lfj-v21'))
         for row in samples():
             row['policyVersion'] = handoff.POLICY
             if row['chainKey'].startswith('solana:'):
                 self.solana.append(row)
                 continue
-            protocol = row['protocol']
-            row.update(case=f"{row['chainKey']}-{protocol}-{row['pool']}",
-                       derived_snapshot='-v2' in protocol,
-                       report_sha256='a' * 64)
+            if len(self.evm) % 4 == 0:
+                case = next(deployments)
+            row.update(case=case, derived_snapshot=case in matrix.grid_parser_plans.PROCESS_VIEWS,
+                       report_sha256=matrix.grid_parity.digest(case.encode()))
             self.evm.append(row)
         self.gaps = {r['case'] for r in self.evm if r['protocol'] in ('uniswap-v2', 'pancake-v2')}
 
@@ -115,8 +119,9 @@ class ProcessCoverageTest(unittest.TestCase):
                 row['error'] = 'GRID_PROCESS_MISSING'
             else:
                 row.update(sold=cell['amount_in'], bought=cell['amount_out'], plan_hash=cell['planHash'])
-                if source == 'PROCESS_REPLAY':
-                    row['process_execution_binding_hash'] = f'{i:064x}'
+                prefix = 'xo-' if cell['kind'] == 'EXACT_OUT' else ''
+                row.update(process_execution_binding_hash=f'{i:064x}', process_plan_hash=f'{i + 100:064x}',
+                           process_quote_id=prefix + f'{i + 200:064x}', process_policy_version=cell['policyVersion'])
             rows.append(row)
         counts = Counter(row['source'] for row in rows)
         return dict(requests=rows, sources=dict(counts), expected_requests=56, matched_plans=56 - counts['MISSING'],
@@ -130,11 +135,17 @@ class ProcessCoverageTest(unittest.TestCase):
                                          process_grid=Path('plans.json') if paths else None,
                                          process_reports=Path('process') if paths else None,
                                          factory_supplement=None, require_evm_process=strict)
-        source = {}
+        source, evm = {}, deepcopy(self.evm)
         if paths:
-            source['evm_process'] = matrix.process_summary(self.evm, self.verification(gaps))
+            verification = self.verification(gaps)
+            process = matrix.process_summary(evm, verification)
+            for cell, request in zip(evm, verification['requests'], strict=True):
+                cell['process_evidence'] = matrix.process_evidence(request)
+            pins = {f"{r['case']}/report.json": r['report_sha256'] for r in self.evm}
+            pins.update({f'{name}/router-binary': 'router' for name in matrix.grid_parity.PINS})
+            source['evm_process'] = dict(process, inputs_sha256=pins)
         solana = dict(binaries=dict(router='router'), fresh_original_SBF_execution=True, bound_cells=12)
-        with patch.object(matrix, 'evm_plans', return_value=(self.evm, source)), \
+        with patch.object(matrix, 'evm_plans', return_value=(evm, source)), \
                 patch.object(matrix, 'solana_plans', return_value=(self.solana, solana)):
             return matrix.run(args)
 
@@ -152,6 +163,8 @@ class ProcessCoverageTest(unittest.TestCase):
         self.assertEqual(report['matched_cells'], 64)
         partial = report['evm_process']
         self.assertEqual(partial['status'], 'PARTIAL')
+        self.assertEqual((partial['http_quotes'], partial['strict_http_quotes']), (50, 44))
+        self.assertEqual(len(handoff.verify_matrix(report, 'router')), 68)
         self.assertEqual((partial['matched_plans'], partial['strict_plans']), (50, 44))
         self.assertEqual((partial['matched_cells'], partial['strict_cells']), (48, 44))
         self.assertEqual(len(partial['missing']), 4)
@@ -171,11 +184,82 @@ class ProcessCoverageTest(unittest.TestCase):
         self.assertTrue(report['passed'])
         self.assertEqual(report['evm_process']['status'], 'COMPLETE')
         self.assertEqual(len(handoff.verify_matrix(report, 'router', require_evm_process=True)), 68)
-        for key in ('matched_plans', 'strict_plans', 'strict_cells'):
+        for key in ('matched_plans', 'strict_plans', 'strict_cells', 'http_quotes', 'strict_http_quotes'):
             wrong = deepcopy(report)
             wrong['evm_process'][key] -= 1
             with self.subTest(key=key), self.assertRaises(ValueError):
                 handoff.verify_matrix(wrong, 'router', require_evm_process=True)
+
+    def test_all_sources_require_distinct_bound_http_replies(self):
+        for source, gaps in [('ORIGINAL_COMPLETE', set()), ('PROCESS_REPLAY', set()),
+                             ('ORIGINAL_EXACT_IN_ONLY', self.gaps)]:
+            verification = self.verification(gaps)
+            first, second = [r for r in verification['requests'] if r['source'] == source and r['kind'] == 'EXACT_IN'][:2]
+            for field in ('process_execution_binding_hash', 'process_quote_id', 'process_plan_hash'):
+                for value in (None, 'bad', second[field]):
+                    changed = deepcopy(verification)
+                    changed['requests'][first['index']][field] = value
+                    with self.subTest(source=source, key=field, value=value), self.assertRaisesRegex(ValueError, field):
+                        matrix.process_summary(self.evm, changed)
+            first['process_policy_version'] = 'quote-search-policy/207'
+            with self.assertRaisesRegex(ValueError, 'HTTP policy'):
+                matrix.process_summary(self.evm, verification)
+        verification = self.verification(self.gaps)
+        absent = next(r for r in verification['requests'] if r['source'] == 'MISSING')
+        absent['process_quote_id'] = 'xo-' + 'f' * 64
+        with self.assertRaisesRegex(ValueError, 'missing request'):
+            matrix.process_summary(self.evm, verification)
+
+    def test_handoff_rechecks_requests_instead_of_trusting_complete_counters(self):
+        report = self.report(set(), strict=True)
+        for mutation in ('empty', 'snapshot-only', 'wrong-build', 'mixed-policy', 'duplicate', 'substitution',
+                         'report-hash', 'wrong-pool', 'wrong-source', 'wrong-delta'):
+            wrong = deepcopy(report)
+            process = wrong['evm_process']
+            rows = process['requests']
+            if mutation == 'empty':
+                rows.clear()
+            elif mutation == 'snapshot-only':
+                del rows[0]['process_quote_id']
+            elif mutation == 'wrong-build':
+                process['inputs_sha256']['ethereum-uniswap-v2/router-binary'] = 'old'
+            elif mutation == 'mixed-policy':
+                rows[0]['process_policy_version'] = 'quote-search-policy/207'
+            elif mutation == 'duplicate':
+                rows[0]['process_plan_hash'] = rows[1]['process_plan_hash']
+            elif mutation == 'substitution':
+                rows[0]['process_plan_hash'] = 'f' * 64
+            elif mutation == 'report-hash':
+                rows[0]['report_sha256'] = 'd' * 64
+            elif mutation == 'wrong-pool':
+                rows[0]['pool'] = 'different'
+            elif mutation == 'wrong-source':
+                rows[0]['source'] = 'ORIGINAL_COMPLETE'
+            else:
+                rows[0]['sold'] = '18'
+            if mutation != 'substitution':
+                process['requests_sha256'] = handoff.canonical(rows)
+            with self.subTest(mutation=mutation), self.assertRaises(ValueError):
+                handoff.verify_matrix(wrong, 'router', require_evm_process=True)
+
+    def test_rehashed_process_identity_substitution_cannot_replace_the_verified_cell(self):
+        for gaps, source in [(set(), 'PROCESS_REPLAY'), (set(), 'ORIGINAL_COMPLETE'),
+                             (self.gaps, 'ORIGINAL_EXACT_IN_ONLY')]:
+            report = self.report(gaps)
+            for field in ('process_quote_id', 'process_plan_hash', 'process_execution_binding_hash',
+                          'process_policy_version', 'report_sha256'):
+                bad = deepcopy(report)
+                summary = bad['evm_process']
+                row = next(r for r in summary['requests'] if r['source'] == source and r['kind'] == 'EXACT_IN')
+                row[field] = 'quote-search-policy/207' if field == 'process_policy_version' else 'f' * 64
+                if field == 'report_sha256':
+                    summary['inputs_sha256'][row['archive_id'] + '/report.json'] = row[field]
+                summary['requests_sha256'] = handoff.canonical(summary['requests'])
+                with self.subTest(source=source, field=field), self.assertRaisesRegex(ValueError, 'identity or report'):
+                    handoff.verify_matrix(bad, 'router', require_evm_process=not gaps)
+            del report['evm_process']
+            with self.assertRaisesRegex(ValueError, 'missing EVM process summary'):
+                handoff.verify_matrix(report, 'router')
 
     def test_process_comparison_is_bound_to_the_same_vm_request(self):
         for key, value in [('index', 1), ('kind', 'EXACT_OUT'), ('zero_for_one', False),
@@ -274,6 +358,7 @@ class ProcessCoverageTest(unittest.TestCase):
                     patch.object(matrix.enriched_grid_test, 'verify'), \
                     patch.object(matrix.grid_parser_plans, 'verify') as verify, \
                     patch.object(matrix, 'process_summary', return_value={}):
+                verify.return_value = dict(requests=[])
                 matrix.evm_plans(root, root, root / 'matrix.json', args)
                 self.assertIs(verify.call_args.args[6], vm)
                 self.assertEqual(verify.call_args.args[7], args.factory_supplement)

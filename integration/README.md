@@ -364,7 +364,9 @@ XONE_GRID_CASE_DIR="$out" python3.11 integration/tools/acceptance/tests/test_gri
 
 ### 用正常解析进程复验五个 V2 池
 
-先完成上节的固定归档和派生计划对照。下列命令从仓库根目录执行，`out` 使用 `integration/artifacts/local` 下的绝对路径。运行器校验原始报告和归档摘要，在本机回放同块 RPC，固定 Go 与 Rust 二进制，并通过 HTTP 开发日志传递快照。完整进程报告只接受 Go 解析器产出的基线。派生数据用于核对状态，不注入基线。
+先用本版 [14 池固定回放](#三链-v2-单池执行回放)生成原始报告，再完成固定归档和派生计划对照。下列命令从仓库根目录执行，`out` 使用 `integration/artifacts/local` 下的绝对路径。运行器校验原始报告和归档摘要，在本机回放同块 RPC，固定 Go 与 Rust 二进制，并通过 HTTP 开发日志传递快照。完整进程报告只接受 Go 解析器产出的基线。派生数据用于核对状态，不注入基线。
+
+原始回放在同一运行中的 Router 上对 9 个状态完整的池分别请求双向 ExactIn 和 ExactOut。其余 5 个池先请求双向 ExactIn，补齐状态后再请求四种报价。正向实收作为反向卖出量，各方向的 ExactIn 实收作为该方向的 ExactOut 目标。缺少这些 HTTP 响应的旧报告须重新采集。每个池的报价须来自同一快照，按各自的请求、有效期和进程策略复算计划与执行绑定，并与原合约金额比对。
 
 ```sh
 (cd chain-parser-go && go build -trimpath -o bin/chain-parser-go ./cmd/chain-parser) &&
@@ -832,6 +834,8 @@ python3 integration/tools/acceptance/multihop_commitment.py "$out/fixed_eth_mult
 ```
 
 为 `fixed_quote_matrix.py` 或 `quote_handoff.py` 增加 `--process-grid "$out/process-plans.json" --process-reports "$XONE_GRID_PROCESS_REPORTS"` 可同时核对正常解析进程。使用补件时还须提供同一份 `--factory-supplement "$out/verified/supplement.json"`。查看 `evm_process` 区分未检查、部分覆盖和完整覆盖。加 `--require-evm-process` 后，缺少完整进程证明时即使 64 格固定金额全部匹配也返回非零。
+
+`evm_process.http_quotes` 统计已核验的正常进程 HTTP 报价。`strict_http_quotes` 只统计四种报价齐全的池。14 个池最多 56 份报价，两个 Ethereum V2 池属于同一协议组合，按链、协议、方向、模式去重后共 52 格。正常进程报价与固定网格是同一组请求的两种复验方式，不能相加计算交接总数。
 
 报告只覆盖离线固定样本。Solana 仍使用三个不同槽位，Base 沿用前述代币模型、回调和缺失费用累计槽限制。共享池在本地 Geth 上核对计划、执行、费用和预算。采集前后的 Router 摘要可与 Solana 归档对照，Rust 测试生成的 EVM 样本按策略与原件逐笔核对。该结果不授予生产准入，未签名或广播主网交易。
 

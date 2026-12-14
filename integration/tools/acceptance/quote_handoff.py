@@ -48,6 +48,34 @@ def check_budget(grid, cap):
         verify_base_budget(row)
 
 
+def check_process_build(pins, router):
+    routers = [(Path(path).parent.name, pin) for path, pin in pins.items() if Path(path).name == 'router-binary']
+    require(len(routers) == len(PINS) and dict(routers) == dict.fromkeys(PINS, router),
+            'EVM process router binary mismatch')
+
+
+def check_process_rows(process, plans, router):
+    # Matrix assembly groups by family. Restore the VM request order without
+    # conflating the two Ethereum V2 deployments, then recompute the counts.
+    pins = process['inputs_sha256']
+    check_process_build(pins, router)
+    reports = [(Path(path).parent.name, pin) for path, pin in pins.items() if Path(path).name == 'report.json']
+    hashes = dict(reports)
+    require(len(reports) == len(PINS) and hashes.keys() == PINS.keys(), 'wrong process report inventory')
+    cells = {(p['case'], p['kind'], p['direction']): p for p in plans if p['chainKey'].startswith('evm:')}
+    ordered = []
+    for request in process['requests']:
+        case = request['archive_id']
+        key = case, request['kind'], request['direction']
+        require(key in cells and hashes.get(case) == request['report_sha256'], 'unbound process HTTP request')
+        plan = cells.pop(key)
+        require(plan.get('process_evidence') == fixed_quote_matrix.process_evidence(request),
+                'process HTTP identity or report mismatch')
+        ordered.append(plan)
+    require(not cells and canonical(fixed_quote_matrix.process_summary(ordered, process)) == canonical(process),
+            'inconsistent process HTTP coverage')
+
+
 def verify_matrix(matrix, router, require_evm_process=False, *, policy=POLICY):
     require(policy in POLICIES, 'unsupported handoff policy')
     if require_evm_process:
@@ -64,6 +92,14 @@ def verify_matrix(matrix, router, require_evm_process=False, *, policy=POLICY):
     plans = [p for cell in matrix['cells'] for p in cell['plans']]
     require(len(plans) == 68 and all(p['policyVersion'] == policy for p in plans),
             'fixed plan policy mismatch')
+    process = matrix.get('evm_process')
+    if process is not None and process != dict(status='NOT_CHECKED', full_grid_complete=False):
+        try:
+            check_process_rows(process, plans, router)
+        except (KeyError, TypeError, AttributeError) as exc:
+            raise ValueError('invalid EVM process evidence') from exc
+    else:
+        require(all('process_evidence' not in plan for plan in plans), 'missing EVM process summary')
     return plans
 
 
@@ -99,9 +135,7 @@ def run(args, folder):
     files = {}
     process_pins = fixed_quote_matrix.process_inputs(args)
     if process_pins:
-        routers = [pin for path, pin in process_pins.items() if Path(path).name == 'router-binary']
-        require(len(routers) == len(PINS) and set(routers) == {builds['router']},
-                'EVM process router binary mismatch')
+        check_process_build(process_pins, builds['router'])
 
     def load(path):
         data, files[path] = read(path)
@@ -176,6 +210,7 @@ def run(args, folder):
         require(digest(path.read_bytes()) == sha, f'input changed during replay: {path}')
     return dict(policy=policy, router_sha256=builds['router'], harness_sha256=builds['harness'],
                 binary_scope=dict(router='SOLANA_BOUND_GRID_ARCHIVED_PROCESS',
+                                  evm_process='ROUTER_HTTP_FIXED_REPLAY' if process_pins else 'NOT_CHECKED',
                                   harness='SHARED_GETH_DAG_CAPTURE_DIGEST',
                                   evm_grids='RUST_TEST_FIXTURES_POLICY_ONLY'),
                 checked_quotes=sum(map(len, identities.values())),

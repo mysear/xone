@@ -13,6 +13,7 @@ import tarfile
 from r01_public_catalog import ROOT, load_json, read_blob, require
 from r01_public_catalog_capture import reference, write_new
 from r01_public_catalog_evm_normal import execute as execute_normal
+from r01_public_catalog_evm_process import GridProbe
 from r01_public_catalog_slipstream_archive import rebuild as rebuild_slipstream
 from r01_public_catalog_slipstream_normal import execute as execute_slipstream
 
@@ -190,8 +191,23 @@ def verify_ethereum_v3_quoter(quoter, report):
         require(len(sources) == 2, 'FIXED_QUOTER_TWO_SOURCES')
 
 
+# These five original baselines support ExactIn. ExactOut needs the
+# additional same-block state replayed by grid_parser_process.
+# Reports contain per-run paths and timing. Pin the original inputs and
+# capture bytes across runs, then bind the full report digest within a run.
+# The BSC capture embeds the current replay directory; pin its probe instead.
+V2_CAPTURES = {
+    'base-aerodrome-v2': '941270fcec1f3c4e9eb3e1db24eac1fb09ea7c72a7b2b1fcce68e33e2ed4a1f4',
+    'optimism-velodrome-v2': '39b1b8729a1de7508c230c8e0a1fdd4fb4185afa11477a3b4c7957b00849cef8',
+    'ethereum-uniswap-v2': '2d327c513bf1ad6eead9e98f15943a2fa3423756835e9a8d910467d4d1e303d1',
+    'ethereum-uniswap-v2-dai-weth': '438b3daf225eaf9df1c63d70db9e2d5933108b212a2880959559a07e4d5a9153',
+    'bsc-pancake-v2': None,
+}
+
+
 def replay_deployment(entry, replay_paths, out, parser, router):
     result_dir = out / entry.name
+    grid = GridProbe(exact_out=entry.name not in V2_CAPTURES)
     quoter = None
     if not entry.normal:
         rebuilt = replay_paths / 'slipstream-archive'
@@ -202,7 +218,7 @@ def replay_deployment(entry, replay_paths, out, parser, router):
             [responses / '0x0ad08370c76ff426f534bb2affd9b5555338ee68.code.json'], rebuilt,
         )
         execute_slipstream(rebuilt / 'capture.json', replay_paths / 'slipstream-getters',
-                           result_dir, parser, router, 6)
+                           result_dir, parser, router, 6, grid_replay=grid)
         bound = load_json(result_dir / 'proof-bound-report.json')
         require(bound['passed'] is True and bound['router_pool_gross'] == entry.amount,
                 'FIXED_SLIPSTREAM_COMPARISON')
@@ -222,7 +238,8 @@ def replay_deployment(entry, replay_paths, out, parser, router):
             quoter = json.loads(read_blob(ROOT, ETHEREUM_V3_QUOTER))
         reverse_expected = quoter['output_atomic_units']['USDC to WETH'] if quoter else None
         bound = execute_normal(case, probe, result_dir, parser, router, timeout_seconds=150,
-                               reverse_expected_amount=reverse_expected, getter_timeout_seconds=600 if lfj else 180)
+                               reverse_expected_amount=reverse_expected, getter_timeout_seconds=600 if lfj else 180,
+                               grid_replay=grid)
         require(bound['id'] == entry.name and bound['anchor']['height'] == entry.height and
                 bound['status'] == 'QUALIFIED_FINITE_NORMAL_REFERENCE_DIFFERENTIAL' and
                 bound['quantities']['router_pool_gross'] == entry.amount,
@@ -231,6 +248,9 @@ def replay_deployment(entry, replay_paths, out, parser, router):
     require(report['id'] == entry.name and report['quote']['status'] == 200 and
             report['unrecorded_rpc_requests'] == [] and report['network_requests_during_process_replay'] == 0,
             'FIXED_NORMAL_RPC_INVENTORY:' + entry.name)
+    require(report['process_reverse_exact_in']['reply']['status'] == 200
+            and (len(report['process_exact_out']) == 2 if grid.exact_out else 'process_exact_out' not in report),
+            'FIXED_NORMAL_GRID_INCOMPLETE:' + entry.name)
     result = {'normal_report': reference(result_dir / 'report.json')}
     if quoter:
         verify_ethereum_v3_quoter(quoter, report)

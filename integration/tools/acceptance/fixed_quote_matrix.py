@@ -5,6 +5,7 @@ from collections import Counter, defaultdict
 import hashlib
 import json
 from pathlib import Path
+import re
 import subprocess
 
 from configuration import ROOT
@@ -29,7 +30,7 @@ def add_process_args(parser):
     parser.add_argument('--process-reports', type=Path, help='Go/Rust grid_parser_process replay directory')
     parser.add_argument('--factory-supplement', type=Path, help='original EIP-1186 factory proofs, if used')
     parser.add_argument('--require-evm-process', action='store_true',
-                        help='require all 56 addressed EVM requests on complete Parser baselines')
+                        help='require 56 verified Router HTTP replies on complete Parser baselines')
 
 
 def process_inputs(args):
@@ -57,13 +58,25 @@ def process_inputs(args):
     return pins
 
 
+def process_evidence(row):
+    fields = ('archive_id', 'report_sha256', 'source')
+    if row['source'] != 'MISSING':
+        fields += ('plan_hash', 'process_quote_id', 'process_plan_hash',
+                   'process_execution_binding_hash', 'process_policy_version')
+    return {field: row[field] for field in fields}
+
+
 def process_summary(cells, verification):
     """Join verified Parser plans to amount samples without substituting derived plans."""
     directions = {(kind, 'ZERO_FOR_ONE' if zero else 'ONE_FOR_ZERO') for kind, zero in QUOTE_DIRECTIONS}
     expected = {(chain, family, kind, direction) for chain, family in targets()[0] if chain.startswith('evm:')
                 for kind, direction in directions}
-    require(len(cells) == verification['expected_requests'] == 56, 'wrong EVM process inventory')
+    require(len(cells) == verification['expected_requests'] == 56
+            and verification['production'] is False and verification['freshness_claimed'] is False,
+            'wrong EVM process inventory or scope')
     requests, matched, strict = [], set(), set()
+    identities = {field: set() for field in ('process_quote_id', 'process_plan_hash', 'process_execution_binding_hash')}
+    versions = set()
     pools = defaultdict(dict)
     missing_pools = set(verification['missing_process_reports'])
     for i, (cell, evidence) in enumerate(zip(cells, verification['requests'], strict=True)):
@@ -71,7 +84,8 @@ def process_summary(cells, verification):
         chain, family = cell['chainKey'], protocol_family(cell['protocol'])
         key = chain, family, kind, direction
         source = evidence['source']
-        require(key in expected and evidence['index'] == i and evidence['archive_id'] == case
+        require(key in expected and type(evidence['index']) is int and evidence['index'] == i
+                and evidence['archive_id'] == case and cell['derived_snapshot'] is (case in grid_parser_plans.PROCESS_VIEWS)
                 and evidence['block_hash'] == cell['hash'] and evidence['kind'] == kind
                 and evidence['zero_for_one'] is (direction == 'ZERO_FOR_ONE'), 'process request mismatch')
         if case in missing_pools:
@@ -80,13 +94,22 @@ def process_summary(cells, verification):
         else:
             require(source == ('PROCESS_REPLAY' if cell['derived_snapshot'] else 'ORIGINAL_COMPLETE'),
                     'invalid process source')
-        if source == 'PROCESS_REPLAY':
-            require(evidence['process_execution_binding_hash'], 'missing process execution binding')
-        else:
+        if source != 'PROCESS_REPLAY':
             require(evidence['report_sha256'] == cell['report_sha256'], 'original report changed')
-        if source != 'MISSING':
+        if source == 'MISSING':
+            require(not identities.keys() & evidence.keys() and 'process_policy_version' not in evidence,
+                    'missing request claims HTTP evidence')
+        else:
             require(evidence['sold'] == cell['amount_in'] and evidence['bought'] == cell['amount_out']
                     and evidence['plan_hash'], 'process amount or commitment mismatch')
+            require(evidence.get('process_policy_version') == cell['policyVersion'], 'process HTTP policy mismatch')
+            versions.add(cell['policyVersion'])
+            for field, seen in identities.items():
+                value = evidence.get(field)
+                prefix = 'xo-' if field == 'process_quote_id' and kind == 'EXACT_OUT' else ''
+                require(isinstance(value, str) and re.fullmatch(prefix + '[0-9a-f]{64}', value)
+                        and value not in seen, 'missing, invalid or duplicate ' + field)
+                seen.add(value)
             matched.add(key)
         pool = (case, chain, family, cell['pool'], cell['hash'])
         require((kind, direction) not in pools[pool], 'duplicate process direction')
@@ -95,7 +118,8 @@ def process_summary(cells, verification):
 
     strict_plans = 0
     archives = {p[0] for p in pools}
-    require(len(pools) == len(archives) == 14 and archives >= missing_pools, 'wrong process pools')
+    require(len(pools) == 14 and archives == grid_parity.PINS.keys() and archives >= missing_pools
+            and len(missing_pools) == len(verification['missing_process_reports']), 'wrong process pools')
     for (case, chain, family, _, _), group in pools.items():
         require(set(group) == directions, 'incomplete process pool')
         if case not in missing_pools:
@@ -103,16 +127,24 @@ def process_summary(cells, verification):
             strict_plans += len(group)
             strict.update((chain, family, kind, direction) for kind, direction in group)
     counts = Counter(row['source'] for row in requests)
-    require(dict(counts) == verification['sources'] and verification['matched_plans'] == len(cells) - counts['MISSING']
+    http_quotes = len(identities['process_quote_id'])
+    require(len(versions) == 1 and dict(counts) == verification['sources']
+            and verification['matched_plans'] == http_quotes == len(cells) - counts['MISSING']
             and verification['full_grid_complete'] is (not missing_pools), 'process count mismatch')
     missing = [dict(chain=c, family=f, kind=k, direction=d) for c, f, k, d in sorted(expected - matched)]
-    return dict(verification, requests=requests, status='PARTIAL' if missing_pools else 'COMPLETE',
+    return dict(verification, requests=requests, requests_sha256=enriched_grid_test.canonical(requests),
+                status='PARTIAL' if missing_pools else 'COMPLETE',
+                http_quotes=http_quotes, http_policy_version=versions.pop(), strict_http_quotes=strict_plans,
                 strict_plans=strict_plans, expected_cells=len(expected), matched_cells=len(matched),
                 strict_cells=len(strict), missing=missing)
 
 
 def process_complete(summary):
-    return (summary.get('full_grid_complete') is True and summary.get('status') == 'COMPLETE'
+    requests = summary.get('requests')
+    return (isinstance(requests, list) and len(requests) == 56
+            and summary.get('requests_sha256') == enriched_grid_test.canonical(requests)
+            and summary.get('full_grid_complete') is True and summary.get('status') == 'COMPLETE'
+            and summary.get('strict_http_quotes') == summary.get('http_quotes') == 56
             and summary.get('strict_plans') == summary.get('matched_plans') == 56
             and summary.get('strict_cells') == summary.get('matched_cells') == 52)
 
@@ -152,6 +184,10 @@ def evm_plans(directory, reports, output, args=None):
                                                 plans, vm, getattr(args, 'factory_supplement', None))
         require(process_inputs(args) == pins, 'process inputs changed during replay')
         source['evm_process'] = dict(process_summary(cells, verification), inputs_sha256=pins)
+        # Preserve the verified HTTP identities at the VM request they cover.
+        # These come from the checked process reports, never a supplied summary.
+        for cell, request in zip(cells, verification['requests'], strict=True):
+            cell['process_evidence'] = process_evidence(request)
     return cells, source
 
 
@@ -232,7 +268,7 @@ def run(args):
     process = sources.get('evm', {}).pop('evm_process',
                                          dict(status='INVALID' if supplied else 'NOT_CHECKED', full_grid_complete=False))
     if getattr(args, 'require_evm_process', False) and not process_complete(process):
-        errors.append('incomplete EVM process coverage: require 56 plans on complete Parser baselines')
+        errors.append('incomplete EVM process coverage: require 56 Router HTTP replies on complete Parser baselines')
     try:
         report = assemble(samples, sources, errors)
     except (KeyError, TypeError, ValueError) as exc:

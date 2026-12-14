@@ -203,6 +203,56 @@ def read_http(url,token,body=None,*,timeout=10):
         return {'status':e.code,'body':value}
     except (OSError,ValueError) as e:return {'status':None,'error':str(e)}
 
+class GridProbe:
+    """Exercise the addressed launch grid on the still-running single-pool Router."""
+
+    def __init__(self, *, exact_out):
+        self.exact_out = exact_out
+
+    def configure(self, chain, result):
+        """The original replay uses the captured Parser configuration unchanged."""
+
+    def probe(self, router, token, result):
+        reference = result['parser_baseline']['body']['reference']
+        forward = result['quote_request']
+        quote = result['quote']['body']
+
+        def check(request, body, error):
+            require(body['kind'] == request['kind'] and body['snapshotRef'] == reference
+                    and body['quoteViewId'] == quote['quoteViewId']
+                    and body['quoteId'] and body['planHash'] and body['executionBindingHash']
+                    and body.get('estimateOnly') is not True and body['refund'] == '0'
+                    and int(body['grossBuyAmount']) > 0, error)
+            if request['kind'] == 'EXACT_IN':
+                require(body['consumedIn'] == request['sellAmount'], error)
+            else:
+                require(body['grossBuyAmount'] == body['buyAmount'] == request['buyAmount']
+                        and body['consumedIn'] == body['requiredSellAmount']
+                        and int(body['requiredSellAmount']) > 0, error)
+
+        require(forward['kind'] == 'EXACT_IN' and forward['caller'] and forward['recipient']
+                and result['pool_gross_equals_original_VM_recipient_delta'], 'GRID_PROCESS_FORWARD')
+        check(forward, quote, 'GRID_PROCESS_FORWARD')
+        reverse = dict(forward, sellToken=forward['buyToken'], buyToken=forward['sellToken'],
+                       sellAmount=quote['grossBuyAmount'])
+        reply = read_http(router + '/v1/quote', token, reverse)
+        result['process_reverse_exact_in'] = dict(request=reverse, reply=reply)
+        require(reply['status'] == 200, 'GRID_PROCESS_REVERSE')
+        check(reverse, reply['body'], 'GRID_PROCESS_REVERSE')
+        if not self.exact_out:
+            return
+
+        result['process_exact_out'] = []
+        for request, exact_in in ((forward, quote), (reverse, reply['body'])):
+            out = dict(request, kind='EXACT_OUT', buyAmount=exact_in['grossBuyAmount'],
+                       maxSellAmount=str(2**256 - 1), slippageBps=0)
+            del out['sellAmount']
+            response = read_http(router + '/v1/quote-exact-out', token, out)
+            result['process_exact_out'].append(dict(request=out, reply=response))
+            require(response['status'] == 200, 'GRID_PROCESS_EXACT_OUT')
+            check(out, response['body'], 'GRID_PROCESS_EXACT_OUT_BINDING')
+
+
 def run(directory,output,timeout=35,parser_bin=None,router_bin=None,rpc_factory=None,freshness_ms=FRESHNESS,
         reverse_expected_amount=None, check_slipstream_exact_out=False, slipstream_quoter_input=None,
         slipstream_reverse_quoter_input=None, *, grid_replay=None):

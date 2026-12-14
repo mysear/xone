@@ -47,6 +47,59 @@ class QuoterObservationTests(unittest.TestCase):
             fixed.verify_ethereum_v3_quoter(quoter, report)
 
 
+class GridProbeTests(unittest.TestCase):
+    def setUp(self):
+        self.forward = dict(chainKey='evm:1', kind='EXACT_IN', sellToken='A', buyToken='B', sellAmount='200',
+                            caller='sender', recipient='recipient', slippageBps=50, verification='FAST')
+        self.reverse = dict(self.forward, sellToken='B', buyToken='A', sellAmount='100')
+        self.report = dict(parser_baseline=dict(body=dict(reference='block')), quote_request=self.forward,
+                           quote=self.reply('200', '100'), pool_gross_equals_original_VM_recipient_delta=True)
+        self.responses = [self.reply('100', '198'), self.reply('199', '100', True), self.reply('100', '198', True)]
+
+    @staticmethod
+    def reply(sold, bought, out=False):
+        body = dict(kind='EXACT_OUT' if out else 'EXACT_IN', quoteId='quote', planHash='plan',
+                    executionBindingHash='execution', quoteViewId='view', snapshotRef='block',
+                    consumedIn=sold, grossBuyAmount=bought, refund='0')
+        if out:
+            body.update(requiredSellAmount=sold, buyAmount=bought)
+        return dict(status=200, body=body)
+
+    def test_grid_preserves_addresses_and_uses_each_output_as_its_own_target(self):
+        with patch.object(process, 'read_http', side_effect=self.responses) as read:
+            process.GridProbe(exact_out=True).probe('router', 'token', self.report)
+        out = dict(chainKey='evm:1', kind='EXACT_OUT', caller='sender', recipient='recipient',
+                   maxSellAmount=str(2**256 - 1), slippageBps=0, verification='FAST')
+        requests = [dict(out, sellToken='A', buyToken='B', buyAmount='100'),
+                    dict(out, sellToken='B', buyToken='A', buyAmount='198')]
+        self.assertEqual([call.args for call in read.call_args_list],
+                         [('router/v1/quote', 'token', self.reverse),
+                          ('router/v1/quote-exact-out', 'token', requests[0]),
+                          ('router/v1/quote-exact-out', 'token', requests[1])])
+        self.assertEqual(self.report['process_reverse_exact_in'], dict(request=self.reverse, reply=self.responses[0]))
+        self.assertEqual(self.report['process_exact_out'],
+                         [dict(request=req, reply=reply) for req, reply in zip(requests, self.responses[1:], strict=True)])
+
+    def test_original_v2_only_requests_addressed_reverse(self):
+        with patch.object(process, 'read_http', return_value=self.responses[0]) as read:
+            process.GridProbe(exact_out=False).probe('router', 'token', self.report)
+        read.assert_called_once_with('router/v1/quote', 'token', self.reverse)
+        self.assertNotIn('process_exact_out', self.report)
+
+    def test_grid_rejects_rejected_estimated_stale_and_mismatched_directions(self):
+        probe = process.GridProbe(exact_out=True)
+        for index, change in [(0, dict(snapshotRef='other')), (0, dict(estimateOnly=True)),
+                              (1, dict(buyAmount='198')), (1, dict(executionBindingHash='')),
+                              (2, dict(quoteViewId='other')), (2, dict(requiredSellAmount='99'))]:
+            with self.subTest(index=index, change=change), patch.dict(self.responses[index]['body'], change), \
+                    patch.object(process, 'read_http', side_effect=self.responses), \
+                    self.assertRaisesRegex(ValueError, 'GRID_PROCESS_'):
+                probe.probe('router', 'token', self.report)
+        with patch.object(process, 'read_http', return_value=dict(status=503)), \
+                self.assertRaisesRegex(ValueError, 'GRID_PROCESS_REVERSE'):
+            probe.probe('router', 'token', self.report)
+
+
 class PublicProcessTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

@@ -12,6 +12,20 @@ import quote_handoff as gate
 
 
 class HandoffTest(unittest.TestCase):
+    def test_process_router_digest_must_cover_each_deployment_once(self):
+        pins = {f'original/{case}/router-binary': 'router' for case in gate.PINS}
+        gate.check_process_build(pins, 'router')
+        first, second = list(pins)[:2]
+        for mutation in ('missing', 'other-build', 'duplicate'):
+            bad = pins.copy()
+            del bad[first]
+            if mutation == 'other-build':
+                bad[first] = 'old'
+            if mutation == 'duplicate':
+                bad['replay/' + second] = 'router'
+            with self.subTest(mutation=mutation), self.assertRaisesRegex(ValueError, 'router binary mismatch'):
+                gate.check_process_build(bad, 'router')
+
     def test_matrix_defaults_to_grid_edges_and_requires_explicit_archive_policy(self):
         old, new = 'quote-search-policy/207', 'quote-search-policy/208'
         plans = [dict(policyVersion=old) for _ in range(68)]
@@ -82,6 +96,33 @@ class HandoffTest(unittest.TestCase):
 @unittest.skipUnless(os.environ.get('XONE_GRID_CASE_DIR') and os.environ.get('XONE_HANDOFF_DIR'),
                      'requires original fixed and supplemental grids')
 class CapturedHandoffTest(unittest.TestCase):
+    def test_process_http_evidence_cannot_be_removed_or_reassigned(self):
+        matrix, _ = read(Path(os.environ['XONE_GRID_CASE_DIR']) / 'matrix.json')
+        if matrix.get('evm_process', {}).get('status') not in ('COMPLETE', 'PARTIAL'):
+            self.skipTest('requires optional EVM process reports')
+        router = matrix['sources']['solana']['binaries']['router']
+        policy, = matrix['policy_versions']
+        process = matrix['evm_process']
+        self.assertEqual(process['http_quotes'], process['matched_plans'])
+        self.assertEqual(process['strict_http_quotes'], process['strict_plans'])
+        self.assertEqual(process['http_policy_version'], policy)
+        for source in set(process['sources']) - {'MISSING'}:
+            for field in ('process_plan_hash', 'process_quote_id', 'process_execution_binding_hash',
+                          'process_policy_version'):
+                bad = deepcopy(matrix)
+                row = next(r for r in bad['evm_process']['requests'] if r['source'] == source)
+                del row[field]
+                bad['evm_process']['requests_sha256'] = gate.canonical(bad['evm_process']['requests'])
+                with self.subTest(source=source, field=field), self.assertRaises(ValueError):
+                    gate.verify_matrix(bad, router, policy=policy)
+            bad = deepcopy(matrix)
+            process = bad['evm_process']
+            row = next(r for r in process['requests'] if r['source'] == source and r['kind'] == 'EXACT_IN')
+            row.update(process_quote_id='1' * 64, process_plan_hash='2' * 64, process_execution_binding_hash='3' * 64)
+            process['requests_sha256'] = gate.canonical(process['requests'])
+            with self.subTest(source=source), self.assertRaisesRegex(ValueError, 'identity or report'):
+                gate.verify_matrix(bad, router, policy=policy)
+
     def test_matrix_requires_one_version_and_binary(self):
         matrix, _ = read(Path(os.environ['XONE_GRID_CASE_DIR']) / 'matrix.json')
         router = matrix['sources']['solana']['binaries']['router']

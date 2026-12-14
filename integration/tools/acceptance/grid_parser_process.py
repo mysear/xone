@@ -15,22 +15,11 @@ import time
 from grid_parser_rpc import GridRPC
 from grid_parity import fixed_input_digest, read
 from r01_fixed_evm_replay import ARCHIVES, BASE, DEPLOYMENTS, NORMAL, TOOLS, invoke, unpack
+from r01_fixed_evm_replay import V2_CAPTURES as CAPTURES
 from r01_public_catalog import ROOT, json_blob, load_json, require, sha256
 from r01_public_catalog_capture import write_new
 from r01_public_catalog_evm_normal import prepare, validate_cache, validate_probe
-from r01_public_catalog_evm_process import read_http, run
-
-
-# Reports contain per-run paths and timing. Pin the original inputs and
-# capture bytes across runs, then bind the full report digest within a run.
-# The BSC capture embeds the current replay directory; pin its probe instead.
-CAPTURES = {
-    'base-aerodrome-v2': '941270fcec1f3c4e9eb3e1db24eac1fb09ea7c72a7b2b1fcce68e33e2ed4a1f4',
-    'optimism-velodrome-v2': '39b1b8729a1de7508c230c8e0a1fdd4fb4185afa11477a3b4c7957b00849cef8',
-    'ethereum-uniswap-v2': '2d327c513bf1ad6eead9e98f15943a2fa3423756835e9a8d910467d4d1e303d1',
-    'ethereum-uniswap-v2-dai-weth': '438b3daf225eaf9df1c63d70db9e2d5933108b212a2880959559a07e4d5a9153',
-    'bsc-pancake-v2': None,
-}
+from r01_public_catalog_evm_process import GridProbe, run
 
 
 def original_reports(reports):
@@ -57,8 +46,9 @@ def original_reports(reports):
     return originals
 
 
-class GridReplay:
+class GridReplay(GridProbe):
     def __init__(self, original, fields, digest):
+        super().__init__(exact_out=True)
         self.original = original
         self.fields = fields
         self.digest = digest
@@ -98,31 +88,8 @@ class GridReplay:
         require(baseline['pools'] == [expected] and baseline['source'] == 'CURRENT_CHAIN_STATE'
                 and baseline['reference']['block'] == old['reference']['block']
                 and baseline['history_gaps'] == old['history_gaps'], 'GRID_PROCESS_PARSER_OUTPUT')
-        forward = result['quote_request']
-        quote = result['quote']['body']
-        require(forward == self.original['quote_request']
-                and quote['snapshotRef'] == baseline['reference']
-                and result['pool_gross_equals_original_VM_recipient_delta'], 'GRID_PROCESS_FORWARD')
-        reverse = dict(forward, sellToken=forward['buyToken'], buyToken=forward['sellToken'],
-                       sellAmount=quote['grossBuyAmount'])
-        reply = read_http(router + '/v1/quote', token, reverse)
-        result['process_reverse_exact_in'] = dict(request=reverse, reply=reply)
-        require(reply['status'] == 200 and reply['body']['snapshotRef'] == baseline['reference']
-                and reply['body']['quoteViewId'] == quote['quoteViewId'], 'GRID_PROCESS_REVERSE')
-        result['process_exact_out'] = []
-        for request, exact_in in ((forward, quote), (reverse, reply['body'])):
-            out = dict(request, kind='EXACT_OUT', buyAmount=exact_in['grossBuyAmount'],
-                       maxSellAmount=str(2**256 - 1), slippageBps=0)
-            del out['sellAmount']
-            response = read_http(router + '/v1/quote-exact-out', token, out)
-            result['process_exact_out'].append(dict(request=out, reply=response))
-            require(response['status'] == 200, 'GRID_PROCESS_EXACT_OUT')
-            body = response['body']
-            require(body['kind'] == 'EXACT_OUT' and body['snapshotRef'] == baseline['reference']
-                    and body['quoteViewId'] == quote['quoteViewId'] and body['quoteId'] and body['planHash']
-                    and body['grossBuyAmount'] == body['buyAmount'] == out['buyAmount']
-                    and body['consumedIn'] == body['requiredSellAmount'] and body['refund'] == '0'
-                    and int(body['requiredSellAmount']) > 0, 'GRID_PROCESS_EXACT_OUT_BINDING')
+        require(result['quote_request'] == self.original['quote_request'], 'GRID_PROCESS_FORWARD')
+        super().probe(router, token, result)
 
 
 def restore_pancake_capture(original, checked, log):

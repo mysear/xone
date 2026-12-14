@@ -36,7 +36,7 @@ class ContextRPC(FixedRPC):
         return row['value']
 
 
-def execute(capture_path, work, output, parser_bin, router_bin, jobs):
+def execute(capture_path, work, output, parser_bin, router_bin, jobs, *, grid_replay=None):
     capture = load_json(capture_path)
     require(capture['public_batches'] == [] and capture['call_count'] == 0, 'SLIPSTREAM_PRESEEDED_GETTERS')
     row = capture['catalog_row']
@@ -83,7 +83,7 @@ def execute(capture_path, work, output, parser_bin, router_bin, jobs):
     require(replay_age_ms >= 0, 'SLIPSTREAM_FUTURE_REPLAY_HEIGHT')
     result = run(work, output, 45, parser_bin, router_bin,
                  rpc_factory=lambda source, calls, refs: ContextRPC(source, calls, refs, origin, values),
-                 freshness_ms=max(60000, replay_age_ms + 120000))
+                 freshness_ms=max(60000, replay_age_ms + 120000), grid_replay=grid_replay)
     amount = result.get('quote', {}).get('body', {}).get('grossBuyAmount')
     passed = (result['normal_parser_router_quote_observed'] and amount == case['actual_net_recipient'] and
               result['pool_gross_equals_original_VM_recipient_delta'] and not result.get('error') and

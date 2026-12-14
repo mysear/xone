@@ -149,8 +149,7 @@ def process_report(directory, case, fields_sha, original, original_sha, expected
     old = original['parser_baseline']['body']
     snapshot = report['parser_baseline']['body']
     ref = dict(old['reference'], adapter_set_hash=expected['reference']['adapter_set_hash'])
-    require(snapshot == dict(old, pools=expected['pools'], reference=ref)
-            and len(report['process_exact_out']) == 2, f'{name}: process state mismatch')
+    require(snapshot == dict(old, pools=expected['pools'], reference=ref), f'{name}: process state mismatch')
     pool, = snapshot['pools']
     anchor = {'blockHash': ref['block']['hash'], 'requireCanonical': True}
     if 'stable' in pool:
@@ -198,6 +197,51 @@ def check_plan(row, case, snapshot, template):
     require(key == plan['plan_hash'] == q['planHash'], 'invalid plan commitment')
     verify_grid_commitment(req, q, plan)
     return key
+
+
+def process_probes(report, partial):
+    """Match the pinned VM order, including the two explicit gaps on a reserve-only pool."""
+    forward = dict(request=report['quote_request'], reply=report['quote'])
+    reverse = report.get('process_reverse_exact_in')
+    require(isinstance(reverse, dict), 'missing reverse ExactIn probe')
+    if partial:
+        require('process_exact_out' not in report, 'unexpected ExactOut on incomplete baseline')
+        return forward, None, reverse, None
+    out = report.get('process_exact_out')
+    require(isinstance(out, list) and len(out) == 2 and all(isinstance(p, dict) for p in out),
+            'expected two ExactOut probes')
+    return forward, out[0], reverse, out[1]
+
+
+def check_process_quote(probe, row, case, report, seen):
+    """Rebuild the live binding from the independent allocation and the process deadline."""
+    name = case['archive_id']
+    live = probe['reply']
+    expected, q = row['response'], live['body']
+    policy = q['searchPolicyLimits']['policyVersion']
+    require(policy == expected['searchPolicyLimits']['policyVersion']
+            and q['searchPolicyHash'] == report['quote']['body']['searchPolicyHash'],
+            f'{name}: mixed process search policy')
+    require(type(live['status']) is int and live['status'] == 200
+            and canonical(probe['request']) == canonical(row['request'])
+            and canonical(q['snapshotRef']) == canonical(report['parser_baseline']['body']['reference'])
+            and q['quoteViewId'] == expected['quoteViewId']
+            and q['protocolViewIds'] == expected['protocolViewIds']
+            and canonical(q['graphVersion']) == canonical(expected['graphVersion'])
+            and q['kind'] == case['kind'] and q['consumedIn'] == case['reference_amount_in']
+            and q['grossBuyAmount'] == case['reference_amount_out']
+            and canonical(q['routes']) == canonical(expected['routes']), f'{name}: process quote mismatch')
+    # Process and in-memory grids use different limits and economic policy hashes.
+    plan = row['execution_plan']
+    context = dict(plan['context'], deadline_ms=q['validity']['expiresAtMs'])
+    live_plan = dict(plan, context=context, economic_policy_hash=q['economicPolicyHash'], plan_hash=q['planHash'])
+    verify_grid_commitment(probe['request'], q, live_plan, process=True)
+    for field in ('quoteId', 'planHash', 'executionBindingHash'):
+        identity = (field, q[field])
+        require(identity not in seen, f'{name}: duplicate process {field}')
+        seen.add(identity)
+    return dict(process_execution_binding_hash=q['executionBindingHash'], process_quote_id=q['quoteId'],
+                process_plan_hash=q['planHash'], process_policy_version=policy)
 
 
 def verify(grid, root, archives, cap, cap_sha, enriched, vm, supplement=None):
@@ -250,8 +294,12 @@ def verify(grid, root, archives, cap, cap_sha, enriched, vm, supplement=None):
                     f'{name}: only explicit evidence gaps can be skipped')
         check_process_run(archives / name, name, original, builds)
         reports[name] = original, sha
+    policies = {row['response']['searchPolicyLimits']['policyVersion']
+                for data in (cap, enriched, grid) for row in data['rows']}
+    require(len(policies) == 1, 'mixed search policies across parser and reference grids')
+    probes = {name: process_probes(report, name in missing) for name, (report, _) in reports.items()}
     rows = iter(grid['rows'])
-    summary, commitments = [], set()
+    summary, commitments, live_ids = [], set(), set()
     views = {}
     for i, case in enumerate(vm['rows']):
         name = case['archive_id']
@@ -278,32 +326,7 @@ def verify(grid, root, archives, cap, cap_sha, enriched, vm, supplement=None):
         require(key not in commitments, 'duplicate plan hash')
         commitments.add(key)
         entry.update(plan_hash=key, sold=case['reference_amount_in'], bought=case['reference_amount_out'])
-        if entry['source'] == 'PROCESS_REPLAY':
-            if case['kind'] == 'EXACT_OUT':
-                probe = report['process_exact_out'][i % 4 // 2]
-            elif i % 4 == 0:
-                probe = {'request': report['quote_request'], 'reply': report['quote']}
-            else:
-                probe = report['process_reverse_exact_in']
-            live = probe['reply']
-            q = live['body']
-            require(probe['request'] == row['request'] and live['status'] == 200
-                    and q['quoteId'] and q['planHash'] and q.get('estimateOnly') is not True
-                    and q['snapshotRef'] == snapshot['reference'] and q['kind'] == case['kind']
-                    and q['quoteViewId'] == report['quote']['body']['quoteViewId']
-                    and q['protocolViewIds'] == row['response']['protocolViewIds']
-                    and canonical(q['graphVersion']) == canonical(row['response']['graphVersion'])
-                    and q['consumedIn'] == entry['sold'] and q['grossBuyAmount'] == entry['bought']
-                    and (case['kind'] == 'EXACT_IN' or q['requiredSellAmount'] == entry['sold'])
-                    and q['routes'] == row['response']['routes'], f'{name}: process quote mismatch')
-            # The process uses a chain-specific policy and a separate request
-            # clock. Rebuild its plan from the independently replayed allocation.
-            plan = row['execution_plan']
-            context = dict(plan['context'], deadline_ms=q['validity']['expiresAtMs'])
-            live_plan = dict(plan, context=context, economic_policy_hash=q['economicPolicyHash'],
-                             plan_hash=q['planHash'])
-            verify_grid_commitment(probe['request'], q, live_plan, process=True)
-            entry['process_execution_binding_hash'] = q['executionBindingHash']
+        entry.update(check_process_quote(probes[name][i % 4], row, case, report, live_ids))
     return {'full_grid_complete': not missing, 'process_manifest_sha256': manifest_sha,
             'expected_requests': 56, 'matched_plans': len(commitments),
             'sources': dict(Counter(e['source'] for e in summary)), 'missing_process_reports': missing,

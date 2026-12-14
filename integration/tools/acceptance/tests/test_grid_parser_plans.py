@@ -2,6 +2,7 @@
 from copy import deepcopy
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -9,9 +10,86 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from grid_parser_plans import check_factory, check_supplement
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from grid_parser_plans import check_factory, check_process_quote, check_supplement, process_probes
 import grid_parser_process as process
 import grid_parity
+from test_grid_commitment import rehash
+
+
+class ProbeInventoryTest(unittest.TestCase):
+    def test_only_explicit_partial_reports_can_omit_exact_out(self):
+        report = dict(quote_request='request', quote='reply', process_reverse_exact_in={'side': 'reverse'})
+        first = dict(request='request', reply='reply')
+        self.assertEqual(process_probes(report, True), (first, None, report['process_reverse_exact_in'], None))
+        with self.assertRaisesRegex(ValueError, 'ExactOut'):
+            process_probes(report, False)
+        for bad in ([], [{}], [{}, {}, {}], [None, None], {'0': {}, '1': {}}):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, 'ExactOut'):
+                process_probes(dict(report, process_exact_out=bad), False)
+        a, b = dict(side='out-forward'), dict(side='out-reverse')
+        report['process_exact_out'] = [a, b]
+        self.assertEqual(process_probes(report, False), (first, a, report['process_reverse_exact_in'], b))
+        with self.assertRaisesRegex(ValueError, 'incomplete baseline'):
+            process_probes(report, True)
+        del report['process_reverse_exact_in']
+        with self.assertRaisesRegex(ValueError, 'reverse ExactIn'):
+            process_probes(report, False)
+
+
+@unittest.skipUnless(os.environ.get('XONE_GRID_REPORTS') and os.environ.get('XONE_GRID_CASE_DIR'),
+                     'requires fixed EVM process reports and VM replay')
+class LiveQuoteTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        grid = Path(os.environ['XONE_GRID_CASE_DIR'])
+        archives = Path(os.environ['XONE_GRID_REPORTS'])
+        cap, _ = grid_parity.read(grid / 'fixed_evm_capability_grid.json')
+        vm, _ = grid_parity.read(grid / 'plan-vm.json')
+        cls.probes = []
+        for i, (row, case) in enumerate(zip(cap['rows'], vm['rows'], strict=True)):
+            name = case['archive_id']
+            if i % 4 == 0:
+                report, _ = grid_parity.read(archives / name / 'report.json')
+                probes = process_probes(report, name in process.CAPTURES)
+            probe = probes[i % 4]
+            if probe is not None:
+                cls.probes.append((probe, row, case, report))
+
+    def test_original_complete_and_exact_in_only_bindings(self):
+        self.assertEqual(len(self.probes), 46)
+        seen = set()
+        for probe, row, case, report in self.probes:
+            with self.subTest(archive=case['archive_id'], kind=case['kind'], side=case['zero_for_one']):
+                live = probe['reply']['body']
+                actual = check_process_quote(probe, row, case, report, seen)
+                self.assertEqual(actual, dict(process_execution_binding_hash=live['executionBindingHash'],
+                                              process_quote_id=live['quoteId'], process_plan_hash=live['planHash'],
+                                              process_policy_version=live['searchPolicyLimits']['policyVersion']))
+                with self.assertRaisesRegex(ValueError, 'duplicate process'):
+                    check_process_quote(probe, row, case, report, seen)
+                altered = deepcopy(probe)
+                quote = altered['reply']['body']
+                quote['executionBinding']['caller'] = ''
+                rehash(quote)
+                with self.assertRaisesRegex(ValueError, 'execution binding'):
+                    check_process_quote(altered, row, case, report, set())
+
+    def test_mixed_policy_swapped_direction_and_in_memory_quote(self):
+        for kind in ('EXACT_IN', 'EXACT_OUT'):
+            forward, reverse = [p for p in self.probes if p[2]['kind'] == kind][:2]
+            probe, row, case, report = forward
+            altered = deepcopy(probe)
+            altered['reply']['body']['searchPolicyLimits']['policyVersion'] = 'quote-search-policy/0'
+            with self.assertRaisesRegex(ValueError, 'mixed process search policy'):
+                check_process_quote(altered, row, case, report, set())
+            with self.assertRaisesRegex(ValueError, 'process quote mismatch'):
+                check_process_quote(reverse[0], row, case, report, set())
+            # Even replacing the forward response itself cannot turn an
+            # independently generated test-grid quote into an HTTP transcript.
+            offline = dict(request=row['request'], reply=dict(status=200, body=row['response']))
+            with self.assertRaisesRegex(ValueError, 'fixed search limits'):
+                check_process_quote(offline, row, case, dict(report, quote=offline['reply']), set())
 
 
 class OriginalReportTest(unittest.TestCase):
