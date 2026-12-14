@@ -139,6 +139,157 @@ fn configured(
     (config, snapshot)
 }
 
+fn check_expiry_requests(node: &Bank, signature: &Value, slot: u64) {
+    let requests = node.requests.lock().unwrap();
+    let review = &requests[requests.len() - 4..];
+    assert_eq!(review[0]["method"], "getGenesisHash");
+    assert_eq!(review[1]["method"], "getBlockHeight");
+    assert_eq!(
+        review[1]["params"],
+        json!([{"commitment":"finalized","minContextSlot":slot}])
+    );
+    assert_eq!(review[2]["method"], "getSignatureStatuses");
+    assert_eq!(
+        review[2]["params"],
+        json!([[signature],{"searchTransactionHistory":true}])
+    );
+    assert_eq!(review[3]["method"], "getTransaction");
+    assert_eq!(review[3]["params"][0], *signature);
+    assert_eq!(review[3]["params"][1]["commitment"], "finalized");
+}
+
+#[tokio::test]
+async fn dual_expiry_releases_capacity_and_late_finality_recovers_after_restart() {
+    let bank = Bank::token2022(1);
+    let witness = Bank::token2022(1);
+    let (url, task) = bank.serve().await;
+    let (other, witness_task) = witness.serve().await;
+    let directory = tempfile::tempdir().unwrap();
+    let journal = directory.path().join("receipts.ndjson");
+    let (mut config, snapshot) = configured(&bank, &[url.clone(), other.clone()], &journal);
+    config.config.api.transaction_max_pending = 1;
+    let api = Api::new(config.clone()).unwrap();
+    api.replica.install_baseline(snapshot).unwrap();
+    let sent = submit(&api, &bank, "1000").await;
+    let path = format!("/v1/transactions/{}", sent["signature"].as_str().unwrap());
+    let slot = sent["feePreflight"]["minimumSendContextSlot"]
+        .as_u64()
+        .unwrap();
+    bank.include_after_preparation();
+    *witness.transactions.lock().unwrap() = bank.transactions.lock().unwrap().clone();
+    let pending = std::fs::read(&journal).unwrap();
+    *bank.mode.lock().unwrap() = "expiry_primary".into();
+    let unavailable = "RECEIPT_WITNESS_UNAVAILABLE";
+    let mismatch = "RECEIPT_WITNESS_MISMATCH";
+    for (mode, error) in [
+        ("wrong_chain", mismatch),
+        ("expiry_visible", mismatch),
+        ("expiry_only_tx", mismatch),
+        ("expiry_boundary", unavailable),
+        ("expiry_stale", unavailable),
+        ("expiry_unavailable", unavailable),
+    ] {
+        *witness.mode.lock().unwrap() = mode.into();
+        rejected(&api, &path, error).await;
+        assert!(std::fs::read(&journal).unwrap() == pending, "{mode}");
+    }
+    *witness.mode.lock().unwrap() = "expiry_witness".into();
+    for (mode, error) in [
+        ("expiry_boundary", unavailable),
+        ("expiry_only_tx", mismatch),
+    ] {
+        *bank.mode.lock().unwrap() = mode.into();
+        rejected(&api, &path, error).await;
+        assert!(std::fs::read(&journal).unwrap() == pending, "{mode}");
+    }
+    assert_eq!(
+        page(&api, json!({})).await["items"],
+        json!([{"receipt":sent}])
+    );
+    *bank.mode.lock().unwrap() = "ready".into();
+    *witness.mode.lock().unwrap() = "ready".into();
+    let (submit_path, payload, signature) = signed_request(&api, &bank, "999").await;
+    let (status, busy) = call(&api, &submit_path, payload.clone()).await;
+    assert_eq!(status, 429);
+    assert_eq!(busy["error"], "SUBMISSION_BUSY");
+
+    *bank.mode.lock().unwrap() = "expiry_primary".into();
+    *witness.mode.lock().unwrap() = "expiry_witness".into();
+    for node in [&bank, &witness] {
+        node.requests.lock().unwrap().clear();
+    }
+    let (status, expired) = call(&api, &path, Value::Null).await;
+    assert_eq!(status, 200, "{}", expired["error"]);
+    assert_eq!(expired["state"], "EXPIRED");
+    assert_eq!(
+        expired["error"],
+        json!({
+            "code":"SIGNATURE_NOT_OBSERVED","height":1_000_000_000u64,
+            "expiryReview":{
+                "primaryFingerprint":solana_rpc_fingerprint(&url),
+                "witnessFingerprint":solana_rpc_fingerprint(&other),
+                "lastValidBlockHeight":999_999_999u64,
+                "primaryHeight":1_000_000_000u64,"witnessHeight":1_000_000_003u64,
+                "primaryContextSlot":slot,"witnessContextSlot":slot+2
+            }
+        })
+    );
+    for node in [&bank, &witness] {
+        check_expiry_requests(node, &sent["signature"], slot);
+        *node.mode.lock().unwrap() = "expiry_later".into();
+    }
+    let sealed = std::fs::read(&journal).unwrap();
+    *bank.mode.lock().unwrap() = "expiry_regressed".into();
+    rejected(&api, &path, unavailable).await;
+    assert!(std::fs::read(&journal).unwrap() == sealed);
+    assert_eq!(
+        page(&api, json!({})).await["items"],
+        json!([{"receipt":expired}])
+    );
+    *bank.mode.lock().unwrap() = "expiry_later".into();
+    let (status, refreshed) = call(&api, &path, Value::Null).await;
+    assert_eq!(status, 200);
+    assert_eq!(refreshed, expired);
+    assert!(std::fs::read(&journal).unwrap() == sealed);
+    *bank.mode.lock().unwrap() = "ready".into();
+    *witness.mode.lock().unwrap() = "ready".into();
+    let (status, next) = call(&api, &submit_path, payload).await;
+    assert_eq!(status, 200, "{}", next["error"]);
+    assert_eq!(next["state"], "SUBMITTED");
+    assert_eq!(next["signature"], signature);
+    drop(api);
+
+    let api = Api::new(config).unwrap();
+    let (status, recovered) = call(&api, &path, Value::Null).await;
+    assert_eq!(status, 200, "{}", recovered["error"]);
+    assert_eq!(recovered["state"], "FINALIZED");
+    assert_eq!(recovered["signature"], sent["signature"]);
+    assert!(recovered["error"].is_null());
+    assert_eq!(recovered["settlement"]["actualOutput"], "1000");
+    check_witness(&recovered, &url, &other);
+    for (node, sends) in [(&bank, 2), (&witness, 0)] {
+        assert_eq!(
+            node.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|m| *m == "sendTransaction")
+                .count(),
+            sends
+        );
+    }
+    if let Some(dir) = std::env::var_os("XONE_EXPIRY_FIXTURE_DIR").filter(|d| !d.is_empty()) {
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, receipt) in [("expired.json", &expired), ("recovered.json", &recovered)] {
+            assert!(receipt.get("signedTransaction").is_none());
+            let file = std::fs::File::create_new(Path::new(&dir).join(name)).unwrap();
+            serde_json::to_writer(file, receipt).unwrap();
+        }
+    }
+    task.abort();
+    witness_task.abort();
+}
+
 #[tokio::test]
 async fn finalized_block_review_precedes_any_signed_rpc_and_allows_a_clean_retry() {
     let bank = Bank::token2022(1);

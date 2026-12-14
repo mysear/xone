@@ -1512,7 +1512,32 @@ function settlementAncestryMatches(block,slot,anchor) {
     !seen.has(child.previousBlockhash) && Boolean(solanaBytes(child.previousBlockhash,32)?.some(Boolean));
 }
 
+function expiryMatches(r) {
+  const e=r.error;
+  if (e==null || !Object.hasOwn(e,'expiryReview')) return true;
+  const x=e.expiryReview,fee=r.feePreflight,original=fee?.finalizedBlockReview;
+  // Older public receipts may lack the pre-send review or the entire
+  // preflight. Require every available binding, including legacy limits.
+  const minimum=fee==null ? 0 : fee.minimumSendContextSlot;
+  return r.state==='EXPIRED' && r.slot==null && r.confirmationStatus==null &&
+    r.settlement==null && r.failureFee==null && r.witness==null && r.legacyObservationHash==null &&
+    fields(e,['code','height','expiryReview']) && e.code==='SIGNATURE_NOT_OBSERVED' &&
+    fields(x,['primaryFingerprint','witnessFingerprint','lastValidBlockHeight','primaryHeight',
+      'witnessHeight','primaryContextSlot','witnessContextSlot']) &&
+    digestHex(x.primaryFingerprint) && digestHex(x.witnessFingerprint) &&
+    x.primaryFingerprint!==x.witnessFingerprint &&
+    (!original || (original.primaryFingerprint===x.primaryFingerprint &&
+      (original.witnessFingerprint===null || original.witnessFingerprint===x.witnessFingerprint))) &&
+    [minimum,x.lastValidBlockHeight,x.primaryHeight,x.witnessHeight,x.primaryContextSlot,x.witnessContextSlot]
+      .every(n=>Number.isSafeInteger(n) && n>=0) &&
+    ((!original && (fee==null || !Object.hasOwn(fee,'blockhashValidity'))) ||
+      x.lastValidBlockHeight===fee?.blockhashValidity?.lastValidBlockHeight) && e.height===x.primaryHeight &&
+    Math.min(x.primaryHeight,x.witnessHeight)>x.lastValidBlockHeight &&
+    Math.min(x.primaryContextSlot,x.witnessContextSlot)>=minimum;
+}
+
 function preSendReviewMatches(r) {
+  if (!expiryMatches(r)) return false;
   const fee=r.feePreflight;
   const anchor=fee?.finalizedBlockReview?.accountBlock;
   if (r.witness?.block && Object.hasOwn(r.witness.block,'ancestry') && !anchor) return false;
@@ -1558,8 +1583,13 @@ export async function solanaReplayMatches(r,expected) {
 
 export function solanaReceiptSource(r) {
   const review=r.feePreflight?.finalizedBlockReview;
-  const prefix=review && preSendReviewMatches(r)
+  const valid=preSendReviewMatches(r);
+  const prefix=review && valid
     ? ' · 提交前区块复核（'+(review.witnessFingerprint?'双源':'单源')+' RPC）' : '';
+  if (r.state==='EXPIRED' && valid && r.error?.expiryReview) {
+    const x=r.error.expiryReview;
+    return prefix+` · 双源 RPC 过期复查（主节点高度 ${x.primaryHeight}，见证节点高度 ${x.witnessHeight}） · 均未查到交易，仍可复查`;
+  }
   if (!['FINALIZED','FAILED'].includes(r.state)) return prefix;
   if (r.witness==null) return prefix+' · 单源 RPC，未核对第二节点';
   const b=r.witness.block;
@@ -1618,6 +1648,20 @@ export function trackedReceiptMatches(r,chainKey,plan) {
   return r.settlement==null;
 }
 
+function signatureAfterExpiry(r) {
+  const minimum=r.feePreflight==null ? 0 : r.feePreflight.minimumSendContextSlot;
+  if (!Number.isSafeInteger(minimum) || minimum<0 || !Number.isSafeInteger(r.slot) || r.slot<minimum) return false;
+  switch (r.state) {
+    case 'PROCESSED': return r.confirmationStatus==='processed';
+    case 'CONFIRMED': return r.confirmationStatus==='confirmed';
+    case 'FINALIZED':
+    case 'FAILED': return r.confirmationStatus==='finalized';
+    case 'RECEIPT_PENDING':
+    case 'SETTLEMENT_MISMATCH': return ['processed','confirmed','finalized'].includes(r.confirmationStatus);
+    default: return false;
+  }
+}
+
 export function receiptUpdateMatches(prior,next,plan) {
   // Session recovery initially knows only the signature. Once a field is
   // known, a later observation must belong to that same submission.
@@ -1627,6 +1671,9 @@ export function receiptUpdateMatches(prior,next,plan) {
       ['quoteId','caller','recipient','sellToken','buyToken','preparationHash','evidenceHash',
         'transactionSha256','createdAtMs'].some(key=>prior[key]!==undefined && prior[key]!==next[key]) ||
       (Object.hasOwn(prior,'feePreflight') && !sameJson(prior.feePreflight,next.feePreflight))) return false;
+  if (prior.error?.expiryReview && (next.state==='EXPIRED'
+      ? !sameJson(prior.error.expiryReview,next.error?.expiryReview)
+      : !signatureAfterExpiry(next))) return false;
   if (!['FINALIZED','FAILED'].includes(prior.state)) return true;
   // A terminal observation can gain a witness but cannot change its outcome.
   return (!prior.witness || sameJson(prior.witness,next.witness) ||
@@ -1700,7 +1747,9 @@ export async function decodeSolanaIntent(router,raw) {
   if (typeof raw!=='string' || raw.length>1024) throw error;
   let record;
   try {record=JSON.parse(raw);} catch {throw error;}
-  if (!record || ![1,2,3].includes(record.version) || Object.keys(record).length!==[0,10,13,14][record.version] ||
+  const expiry=record!=null && Object.hasOwn(record,'expiryHash');
+  if (!record || ![1,2,3].includes(record.version) || Object.keys(record).length!==[0,10,13,14][record.version]+Number(expiry) ||
+      (expiry && (!digestHex(record.expiryHash) || record.terminalHash!==null)) ||
       (record.version===3 && !digestHex(record.anchorHash)) ||
       (record.version>=2 && (!digestHex(record.blocksHash) ||
         !(record.primaryFingerprint===null || digestHex(record.primaryFingerprint)) ||
@@ -1751,6 +1800,9 @@ export async function solanaIntentMatches(local,next) {
   if (!receiptUpdateMatches(local.intent,next,local.intermediates) || !await blockLinkMatches(next)) return false;
   const c=local.commitment;
   if (!c) return true; // Signature-only legacy session.
+  if (c.expiryHash && (next.state==='EXPIRED'
+      ? !next.error?.expiryReview || c.expiryHash!==await executionDigest([next.feePreflight,next.error.expiryReview])
+      : !signatureAfterExpiry(next))) return false;
   if (c.version>=2) {
     const review=next.feePreflight?.finalizedBlockReview;
     if (!review || (c.version===3 && (!review.accountBlock ||
@@ -1783,11 +1835,19 @@ export async function solanaIntentMatches(local,next) {
 export async function pinSolanaTerminal(router,local,next) {
   const c=local?.commitment;
   const terminal=['FINALIZED','FAILED'].includes(next.state);
-  if (!c || c.signature!==next.signature || (!terminal && (c.version<2 || c.reviewHash))) return null;
+  const expiry=next.error?.expiryReview;
+  if (!c || c.signature!==next.signature ||
+      (!terminal && !expiry && !c.expiryHash && (c.version<2 || c.reviewHash))) return null;
   const {checksum,...body}=c;
   if (checksum!==await sessionChecksum(router,body) || !await solanaIntentMatches(local,next))
     throw Error('终态回执与本地交易不一致');
   if (c.version>=2 && !c.reviewHash) body.reviewHash=await executionDigest(next.feePreflight.finalizedBlockReview);
+  if (expiry) {
+    if (c.expiryHash) return null;
+    body.expiryHash=await executionDigest([next.feePreflight,expiry]);
+  } else {
+    delete body.expiryHash;
+  }
   if (!terminal) return sealIntent(router,body);
   const witnessHash=next.witness?await executionDigest(next.witness):null;
   if (c.terminalHash && c.witnessHash===witnessHash) return null;

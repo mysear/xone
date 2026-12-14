@@ -587,7 +587,7 @@ pub(crate) async fn submit(
         .map_err(failure)?;
     Ok(Json(receipt.public()))
 }
-fn receipt_minimum_slot(receipt: &Receipt) -> Result<u64> {
+pub(crate) fn receipt_minimum_slot(receipt: &Receipt) -> Result<u64> {
     let prepared = receipt.preparation["observedSlot"]
         .as_u64()
         .ok_or_else(|| err("RECEIPT_META_MISSING"))?;
@@ -1014,6 +1014,10 @@ fn requires_pair(api: &Api, chain_key: &str, preparation: &Value) -> bool {
 fn needs_pair(api: &Api, record: &Receipt) -> bool {
     requires_pair(api, &record.context.chain_key, &record.preparation)
         || record
+            .error
+            .as_ref()
+            .is_some_and(|e| e.get("expiryReview").is_some())
+        || record
             .fee_preflight
             .as_ref()
             .is_some_and(|fee| fee["finalizedBlockReview"]["witnessFingerprint"].is_string())
@@ -1160,6 +1164,7 @@ async fn refresh(api: &Api, prior: &Receipt) -> Result<Receipt> {
         .fee_preflight
         .as_ref()
         .and_then(|fee| fee.get("finalizedBlockReview"))
+        .or_else(|| prior.error.as_ref()?.get("expiryReview"))
     else {
         return refresh_from(
             api,
@@ -1184,6 +1189,7 @@ async fn refresh(api: &Api, prior: &Receipt) -> Result<Receipt> {
         .ok_or_else(|| err("PREPARATION_RPC_SOURCE_CHANGED"))?;
     let witness = review["witnessFingerprint"]
         .as_str()
+        .or_else(|| prior.error.as_ref()?["expiryReview"]["witnessFingerprint"].as_str())
         .map(|id| witness_endpoint(api, key, primary, Some(id)))
         .transpose()?;
     refresh_from(api, prior, primary, witness).await
@@ -1204,6 +1210,16 @@ async fn refresh_from(
         Observer::Single
     };
     let (mut record, meta) = observe(api, primary, prior, mode).await?;
+    // A lagging height with no signature cannot invalidate an earlier
+    // finalized expiry observation or release its pinned pair.
+    if record.state == TransactionState::Unknown
+        && prior
+            .error
+            .as_ref()
+            .is_some_and(|e| e.get("expiryReview").is_some())
+    {
+        return Err(err("RECEIPT_WITNESS_UNAVAILABLE"));
+    }
     // A single inconsistent response must not permanently seal the journal
     // when the chain is configured for paired observation.
     if paired && record.state == TransactionState::SettlementMismatch {
@@ -1216,11 +1232,14 @@ async fn refresh_from(
             return Err(err("RECEIPT_WITNESS_MISMATCH"));
         }
     }
-    if paired && can_witness(&record) {
-        let witness = match pinned_witness {
-            Some(url) => url,
-            None => witness_endpoint(api, &record.context.chain_key, primary, None)?,
-        };
+    let resolve_witness = || match pinned_witness {
+        Some(url) => Ok(url),
+        None => witness_endpoint(api, &prior.context.chain_key, primary, None),
+    };
+    if paired && record.state == TransactionState::Expired {
+        record.error = Some(review_expiry(api, primary, resolve_witness()?, &record).await?);
+    } else if paired && can_witness(&record) {
+        let witness = resolve_witness()?;
         let (mut other, other_meta) = observe(api, witness, prior, Observer::Witness)
             .await
             .map_err(|error| match error.0.as_str() {
@@ -1259,18 +1278,13 @@ enum Observer {
     Witness,
 }
 
-async fn observe(
+async fn signature_status(
     api: &Api,
     url: &str,
-    prior: &Receipt,
-    mode: Observer,
-) -> Result<(Receipt, Option<Value>)> {
-    let mut record = prior.clone();
-    let mut metadata = None;
-    let signature = &prior.signature;
-    genesis_at(api, url, &record.genesis_hash).await?;
-    let minimum_slot = receipt_minimum_slot(&record)?;
-    let response = rpc_at(
+    signature: &str,
+    minimum_slot: u64,
+) -> Result<(u64, Value)> {
+    let mut response = rpc_at(
         api,
         url,
         "getSignatureStatuses",
@@ -1281,11 +1295,91 @@ async fn observe(
         .as_u64()
         .filter(|slot| *slot >= minimum_slot)
         .ok_or_else(|| err("RECEIPT_STALE_RPC"))?;
-    let values = response["value"]
-        .as_array()
+    let values = response
+        .get_mut("value")
+        .and_then(Value::as_array_mut)
         .filter(|v| v.len() == 1)
         .ok_or_else(|| err("TRANSACTION_RPC_INVALID"))?;
-    let value = &values[0];
+    Ok((status_context_slot, values[0].take()))
+}
+
+async fn expiry_observation(
+    api: &Api,
+    url: &str,
+    record: &Receipt,
+    minimum_slot: u64,
+    last_valid: u64,
+) -> Result<(u64, u64)> {
+    let unavailable = || err("RECEIPT_WITNESS_UNAVAILABLE");
+    let genesis = rpc_at(api, url, "getGenesisHash", json!([]))
+        .await
+        .map_err(|_| unavailable())?;
+    if genesis.as_str().ok_or_else(unavailable)? != record.genesis_hash {
+        return Err(err("RECEIPT_WITNESS_MISMATCH"));
+    }
+    // Query both history surfaces after finalized expiry, never reuse the
+    // earlier status that prompted the primary's confirmed height check.
+    let height = rpc_at(
+        api,
+        url,
+        "getBlockHeight",
+        json!([{"commitment":"finalized","minContextSlot":minimum_slot}]),
+    )
+    .await
+    .map_err(|_| unavailable())?
+    .as_u64()
+    .filter(|height| *height > last_valid)
+    .ok_or_else(unavailable)?;
+    let (slot, status) = signature_status(api, url, &record.signature, minimum_slot)
+        .await
+        .map_err(|_| unavailable())?;
+    if !status.is_null()
+        || !transaction_metadata(api, url, record, "finalized")
+            .await
+            .map_err(|_| unavailable())?
+            .is_null()
+    {
+        return Err(err("RECEIPT_WITNESS_MISMATCH"));
+    }
+    Ok((height, slot))
+}
+
+async fn review_expiry(api: &Api, primary: &str, witness: &str, record: &Receipt) -> Result<Value> {
+    let minimum_slot = receipt_minimum_slot(record)?;
+    let last_valid = record.preparation["lastValidBlockHeight"]
+        .as_u64()
+        .ok_or_else(|| err("TRANSACTION_RPC_INVALID"))?;
+    let deadline = Duration::from_millis(api.config.config.api.quote_timeout_ms.clamp(1000, 15000));
+    let ((height, slot), (other_height, other_slot)) = tokio::time::timeout(deadline, async {
+        tokio::try_join!(
+            expiry_observation(api, primary, record, minimum_slot, last_valid),
+            expiry_observation(api, witness, record, minimum_slot, last_valid),
+        )
+    })
+    .await
+    .map_err(|_| err("RECEIPT_WITNESS_UNAVAILABLE"))??;
+    record.expiry_review_for(
+        &xone_execution_preparation::solana_rpc_fingerprint(primary),
+        &xone_execution_preparation::solana_rpc_fingerprint(witness),
+        height,
+        other_height,
+        slot,
+        other_slot,
+    )
+}
+
+async fn observe(
+    api: &Api,
+    url: &str,
+    prior: &Receipt,
+    mode: Observer,
+) -> Result<(Receipt, Option<Value>)> {
+    let mut record = prior.clone();
+    let mut metadata = None;
+    genesis_at(api, url, &record.genesis_hash).await?;
+    let minimum_slot = receipt_minimum_slot(&record)?;
+    let (status_context_slot, value) =
+        signature_status(api, url, &prior.signature, minimum_slot).await?;
     if mode == Observer::Witness
         && (value.is_null()
             || matches!(

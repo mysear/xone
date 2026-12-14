@@ -5,6 +5,7 @@ import {createRequire} from 'node:module';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {hash} from './build-fixture.js';
+import {expiryFixture} from './expiry-fixture.js';
 
 const {chromium}=createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE||'playwright');
 const frontend=fileURLToPath(new URL('../',import.meta.url));
@@ -43,6 +44,7 @@ function snapshot(body) {
   const items=body.after?[{receipt:receipt(7,'UNKNOWN')},{receipt:receipt(8)}]
     :[2,3,4,5,6].map(i=>({receipt:receipt(i)}));
   if(!body.activeOnly)items[0]={receipt:receipt(2,'FINALIZED')};
+  if(!body.after)items[4].receipt=expiryFixture(receipt(6));
   if(body.refresh){
     items[0].error='RECEIPT_STALE_RPC';
     items[1].receipt=paired(8);
@@ -51,6 +53,7 @@ function snapshot(body) {
 }
 const browser=await chromium.launch({headless:true,channel:process.env.XONE_CHROME_CHANNEL||'chrome'});
 const history=[],reads=[],verifications=[],unexpected=[],errors=[];
+let expiryReads=0;
 try {
   const page=await browser.newPage({viewport:{width:1360,height:1080},locale:'zh-CN'});
   page.on('pageerror',e=>errors.push(e.message));
@@ -69,6 +72,12 @@ try {
         const body=req.postDataJSON();
         history.push({body,admin:req.headers().authorization==='Bearer '+token});
         return route.fulfill({json:snapshot(body)});
+      }
+      if(name==='/v1/transactions/'+signature(6)&&req.method()==='GET'){
+        expiryReads++;
+        const expired=expiryFixture(receipt(6));
+        delete expired.error.expiryReview;
+        return route.fulfill({json:expired});
       }
       if(name==='/v1/transactions/'+signature(7)&&req.method()==='GET'){
         if(url.search){
@@ -123,6 +132,13 @@ try {
   }
   await load('historyLoad',first,5);
   assert(await page.isDisabled('#historyPrev'));
+  const expiryText=/双源 RPC 过期复查.*主节点高度 81.*见证节点高度 83.*仍可复查/;
+  assert.match(await page.locator('#historyItems li').last().innerText(),expiryText);
+  await rows.last().click();
+  assert.match(await page.innerText('#transactionReceipt'),expiryText);
+  await page.click('#receiptRefresh');
+  await page.locator('#transactionReceipt').filter({hasText:'保留上次结果'}).waitFor();
+  assert.match(await page.innerText('#transactionReceipt'),expiryText);
   const second={...first,after:signature(6)};
   await load('historyNext',second,2);
   assert(await page.isDisabled('#historyNext'));
@@ -265,8 +281,9 @@ try {
   assert.deepEqual(unexpected,[]);
   assert.deepEqual(errors,[]);
   assert.equal(reads.length,3);
+  assert.equal(expiryReads,1);
   assert.deepEqual(verifications,[['?verifyBlock=true',true],['?verifyBlock=true',true]]);
-  const report={passed:true,controlledRouter:true,historyRequests:history.length,singleReads:reads.length,
+  const report={passed:true,controlledRouter:true,historyRequests:history.length,singleReads:reads.length+expiryReads,
     blockVerifications:verifications.length,broadcasts:0};
   await writeFile(path.join(output,'result.json'),JSON.stringify(report,null,2));
   console.log(JSON.stringify(report));

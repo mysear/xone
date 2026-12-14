@@ -633,6 +633,15 @@ pub(super) async fn rpc(State(b): State<Bank>, Json(q): Json<Value>) -> Json<Val
                     "parentSlot":quote_slot - 1,"blockTime":timestamp})
             }
         }
+        "getBlockHeight" if mode.starts_with("expiry_") => match mode.as_str() {
+            "expiry_boundary" if q["params"][0]["commitment"] == "finalized" => {
+                json!(999_999_999u64)
+            }
+            "expiry_witness" => json!(1_000_000_003u64),
+            "expiry_later" => json!(1_000_000_005u64),
+            "expiry_regressed" => json!(999_999_999u64),
+            _ => json!(1_000_000_000u64),
+        },
         "getBlockHeight" => json!(if mode == "expire_after_send"
             && !b.transactions.lock().unwrap().is_empty()
         {
@@ -678,6 +687,16 @@ pub(super) async fn rpc(State(b): State<Bank>, Json(q): Json<Value>) -> Json<Val
                 );
             }
             json!(signature)
+        }
+        // Hide the executed transaction temporarily to exercise late recovery.
+        "getSignatureStatuses" if mode.starts_with("expiry_") && mode != "expiry_visible" => {
+            let observed = match mode.as_str() {
+                "expiry_witness" => slot + 2,
+                "expiry_later" => slot + 4,
+                "expiry_stale" => slot - 1,
+                _ => slot,
+            };
+            json!({"context":{"slot":observed},"value":[null]})
         }
         "getSignatureStatuses" => {
             let values=q["params"][0].as_array().unwrap().iter().map(|s|{
@@ -744,6 +763,10 @@ pub(super) async fn rpc(State(b): State<Bank>, Json(q): Json<Value>) -> Json<Val
                 block
             }
         }
+        "getTransaction" if mode == "expiry_unavailable" => {
+            return Json(json!({"jsonrpc":"2.0","id":q["id"]}));
+        }
+        "getTransaction" if mode.starts_with("expiry_") && mode != "expiry_only_tx" => Value::Null,
         "getTransaction" => {
             let mut tx = b
                 .transactions

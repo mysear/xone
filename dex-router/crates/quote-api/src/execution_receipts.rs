@@ -10,6 +10,7 @@ use std::{
 use xone_domain::{err, hash, Result};
 use xone_execution_plan::Context;
 mod base;
+mod expiry;
 mod lfj;
 mod lfj_external;
 pub(crate) mod pancake;
@@ -45,15 +46,12 @@ pub enum State {
     SettlementMismatch,
 }
 impl State {
-    // Expiry frees a pending slot but a later history lookup can still find the fill.
+    // A later history lookup can still find a fill after expiry.
     pub(crate) fn refreshable(&self) -> bool {
         !matches!(
             self,
             Self::Finalized | Self::Failed | Self::SettlementMismatch
         )
-    }
-    pub fn finished(&self) -> bool {
-        !self.refreshable() || *self == Self::Expired
     }
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -118,11 +116,8 @@ impl Receipt {
         }
         hash(&identity)
     }
-    // The witness commits to the original intent and the exact terminal outcome.
-    // Observation time is not evidence and may differ after a restart.
-    pub(crate) fn witness_for(&self, primary: &str, witness: &str) -> Result<Value> {
+    fn validate_sources(&self, primary: &str, witness: &str) -> Result<()> {
         let invalid = || err("RECEIPT_WITNESS_INVALID");
-        let slot = self.slot.ok_or_else(invalid)?;
         if !lfj::digest(primary)
             || !lfj::digest(witness)
             || primary == witness
@@ -135,7 +130,6 @@ impl Receipt {
                         || (!review["witnessFingerprint"].is_null()
                             && review["witnessFingerprint"] != witness)
                 })
-            || self.confirmation_status.as_deref() != Some("finalized")
             || self
                 .preparation
                 .get("rpcSourceSelection")
@@ -144,6 +138,17 @@ impl Receipt {
                         || source["selectedSourceFingerprint"] != primary
                 })
         {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+    // The witness commits to the original intent and the exact terminal outcome.
+    // Observation time is not evidence and may differ after a restart.
+    pub(crate) fn witness_for(&self, primary: &str, witness: &str) -> Result<Value> {
+        let invalid = || err("RECEIPT_WITNESS_INVALID");
+        let slot = self.slot.ok_or_else(invalid)?;
+        self.validate_sources(primary, witness)?;
+        if self.confirmation_status.as_deref() != Some("finalized") {
             return Err(invalid());
         }
         match (
@@ -441,6 +446,7 @@ impl Journal {
         {
             return Err(err("RECEIPT_WITNESS_INVALID"));
         }
+        r.validate_expiry()?;
         if let Some(witness) = &r.witness {
             let primary = witness["primaryFingerprint"].as_str().unwrap_or_default();
             let secondary = witness["witnessFingerprint"].as_str().unwrap_or_default();
@@ -454,7 +460,12 @@ impl Journal {
             }
         }
         if let Some(old) = self.records.get(&r.signature) {
-            if old.identity()? != r.identity()? || r.updated_at_ms < old.updated_at_ms {
+            if old.identity()? != r.identity()?
+                || r.updated_at_ms < old.updated_at_ms
+                || (old.expiry_review().is_some()
+                    && (r.state == State::Unknown
+                        || (r.state == State::Expired && r.error != old.error)))
+            {
                 return Err(err("RECEIPT_TRANSITION_INVALID"));
             }
             if !old.state.refreshable() {
@@ -527,7 +538,7 @@ impl Journal {
     pub(crate) fn update_solana_if_current(
         &mut self,
         prior: &Receipt,
-        next: Receipt,
+        mut next: Receipt,
     ) -> Result<Receipt> {
         self.require_healthy()?;
         let current = self
@@ -544,9 +555,14 @@ impl Journal {
             }
             return Ok(current.clone());
         }
+        // Keep the first valid paired proof throughout this expiry, even
+        // if a later RPC response reports a lower height or context slot.
+        if current.same_expiry_sources(&next) && current.error != next.error {
+            next.validate_expiry()?;
+            next.error = current.error.clone();
+        }
         self.validate(&next)?;
-        // Keep the first proof of expiry as the chain advances. A lower
-        // height or any other change still gets its own durable observation.
+        // Single-source observations retain their historical height policy.
         let mut comparable = current.clone();
         comparable.updated_at_ms = next.updated_at_ms;
         if let (Some(before), Some(after), Some(error)) = (
@@ -583,7 +599,7 @@ impl Journal {
             || self
                 .records
                 .values()
-                .filter(|r| !r.state.finished())
+                .filter(|r| r.occupies_pending())
                 .count()
                 >= self.max_pending
         {
@@ -597,6 +613,9 @@ impl Journal {
         self.persist_solana(receipt)
     }
     fn persist_solana(&mut self, receipt: Receipt) -> Result<()> {
+        if receipt.missing_expiry_review() {
+            return Err(err("RECEIPT_WITNESS_INVALID"));
+        }
         self.append_with_limit(&receipt, receipt.entry_limit()?)?;
         self.records.insert(receipt.signature.clone(), receipt);
         Ok(())

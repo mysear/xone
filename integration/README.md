@@ -116,6 +116,23 @@ export PYTHONDONTWRITEBYTECODE=1
 )
 ```
 
+### Solana 双源过期复查
+
+沿用上面的 Python 环境，从仓库根目录执行。见证端仍能查到签名或终局高度尚未超过有效期时，第二笔请求应被容量限制挡住。两端都过期且均查不到签名和交易后，才允许新提交。重启后还可复查第一笔的迟到成交。两端查询结果只代表当时的观察。
+
+```sh
+(
+  set -eu
+  samples=$(mktemp -d)
+  trap 'rm -rf -- "$samples"' EXIT
+  export XONE_EXPIRY_FIXTURE_DIR="$samples"
+  (cd dex-router && cargo test --locked --offline -p xone-quote-api \
+    --test transaction_lifecycle dual_expiry_releases_capacity_and_late_finality_recovers_after_restart)
+  test -s "$samples/expired.json" && test -s "$samples/recovered.json"
+  (cd frontend && node --test test/receipt-history.test.js)
+)
+```
+
 ### Solana 提交前区块复核
 
 沿用上面的 Python 环境，在仓库根目录运行。测试节点在签名后分别返回错误创世哈希、分叉块或缺块。检查主节点和见证节点都没有收到签名交易，发送日志保持为空。恢复一致后允许同一请求提交，重复请求不再调用节点。重启后用拥有相同账本的第三节点替换见证节点，检查拒绝改用新来源。

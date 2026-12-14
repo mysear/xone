@@ -1,10 +1,115 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {trackedPageMatches,receiptUpdateMatches,solanaReceiptSource} from '../src/model.js';
+import {readFile} from 'node:fs/promises';
+import path from 'node:path';
+import {expiryFixture} from './expiry-fixture.js';
+import {trackedPageMatches,receiptUpdateMatches,solanaReceiptSource,solanaReplayMatches,
+  encodeSolanaIntent,decodeSolanaIntent,pinSolanaTerminal,solanaIntentMatches} from '../src/model.js';
 
 const chainKey='solana:mainnet-beta';
 const request={chainKey,limit:2,activeOnly:true,refresh:false};
 const signature=n=>'1'.repeat(63)+n;
+
+const validPage=r=>trackedPageMatches({chainKey:r.chainKey,items:[{receipt:r}],nextAfter:null,
+  productionReady:false},{...request,chainKey:r.chainKey,activeOnly:false});
+
+test('paired expiry binds both RPCs, validity, context and session without sealing the outcome',async()=>{
+  const r=expiryFixture({...page().items[0].receipt,caller:'payer',preparationHash:'a'.repeat(64),
+    transactionSha256:'b'.repeat(64),evidenceHash:'c'.repeat(64)});
+  assert(validPage(r));
+  assert(await solanaReplayMatches(r));
+  assert.match(solanaReceiptSource(r),/主节点高度 81.*见证节点高度 83.*仍可复查/);
+  const legacy=structuredClone(r);
+  delete legacy.error.expiryReview;
+  assert(validPage(legacy));
+  assert.doesNotMatch(solanaReceiptSource(legacy),/过期复查/);
+  assert(receiptUpdateMatches(legacy,r));
+  assert(!receiptUpdateMatches(r,legacy));
+  for(const patch of [
+    {primaryFingerprint:'0'.repeat(64)},{witnessFingerprint:'1'.repeat(64)},
+    {witnessFingerprint:r.error.expiryReview.primaryFingerprint},{lastValidBlockHeight:79},
+    {witnessHeight:80},{primaryHeight:80},{primaryHeight:82},{primaryContextSlot:119},
+    {witnessContextSlot:119},{witnessHeight:2**53},{primaryContextSlot:120.5},{extra:true}
+  ]){
+    const bad=structuredClone(r);
+    Object.assign(bad.error.expiryReview,patch);
+    assert(!validPage(bad));
+    assert(!receiptUpdateMatches(legacy,bad));
+    assert(!await solanaReplayMatches(bad));
+    assert.doesNotMatch(solanaReceiptSource(bad),/过期复查/);
+  }
+  for(const patch of [{state:'UNKNOWN'},{slot:120},{confirmationStatus:'confirmed'},{witness:{}},
+    {settlement:{}},{failureFee:{}},{error:{...r.error,expiryReview:null}},
+    {error:{...r.error,code:'OTHER'}},{feePreflight:{...r.feePreflight,minimumSendContextSlot:121}},
+    {feePreflight:{...r.feePreflight,blockhashValidity:{lastValidBlockHeight:79}}}])
+    assert(!validPage({...r,...patch}));
+  const router='http://localhost:9876';
+  const raw=await encodeSolanaIntent(router,{...r,replayBinding:r.feePreflight.signedSimulation.bindingHash},[],
+    {quote:{kind:'EXACT_IN',minBuyAmount:'970'},preparation:{quoteKind:'EXACT_IN',requiredInput:'1000',quotedInput:'1000'}});
+  const pinned=await pinSolanaTerminal(router,await decodeSolanaIntent(router,raw),r);
+  const local=await decodeSolanaIntent(router,pinned.raw);
+  assert(await solanaIntentMatches(local,r));
+  assert(!await solanaIntentMatches(local,legacy));
+  const processed={...r,state:'PROCESSED',slot:123,confirmationStatus:'processed',error:null};
+  for(const bad of [{...r,state:'UNKNOWN',error:null},{...processed,slot:119},{...processed,confirmationStatus:null}]){
+    assert(!receiptUpdateMatches(r,bad));
+    assert(!await solanaIntentMatches(local,bad));
+  }
+  assert(await solanaIntentMatches(local,processed));
+  const second=structuredClone(r);
+  second.error.expiryReview.witnessHeight++;
+  assert(!await solanaIntentMatches(local,second));
+  const reopened=await decodeSolanaIntent(router,(await pinSolanaTerminal(router,local,processed)).raw);
+  assert(await solanaIntentMatches(reopened,second));
+  const repinned=await decodeSolanaIntent(router,(await pinSolanaTerminal(router,reopened,second)).raw);
+  assert(await solanaIntentMatches(repinned,second));
+  assert(!await solanaIntentMatches(repinned,r));
+  assert(!await solanaIntentMatches(repinned,legacy));
+});
+
+test('legacy receipt upgrades check the preflight fields that were originally recorded',async()=>{
+  const r=expiryFixture({...page().items[0].receipt,preparationHash:'a'.repeat(64),
+    transactionSha256:'b'.repeat(64),evidenceHash:'c'.repeat(64)});
+  const oldFee={...r.feePreflight};
+  delete oldFee.finalizedBlockReview;
+  for(const feePreflight of [null,{minimumSendContextSlot:120},oldFee]){
+    const upgraded={...r,feePreflight};
+    const prior={...upgraded,error:{code:'SIGNATURE_NOT_OBSERVED',height:81}};
+    assert(validPage(upgraded));
+    assert(await solanaReplayMatches(upgraded));
+    assert(receiptUpdateMatches(prior,upgraded));
+    assert(!receiptUpdateMatches(upgraded,prior));
+    assert.match(solanaReceiptSource(upgraded),/双源 RPC 过期复查/);
+    assert.doesNotMatch(solanaReceiptSource(upgraded),/提交前区块复核/);
+  }
+  assert(!validPage({...r,feePreflight:{...oldFee,minimumSendContextSlot:121}}));
+  assert(!validPage({...r,feePreflight:{...oldFee,blockhashValidity:{lastValidBlockHeight:79}}}));
+});
+
+const fixtureDir=process.env.XONE_EXPIRY_FIXTURE_DIR;
+if(fixtureDir)test('Router expiry proof and late finalized fill round-trip through public history',async()=>{
+  const load=async name=>JSON.parse(await readFile(path.join(fixtureDir,name+'.json'),'utf8'));
+  const expired=await load('expired'),recovered=await load('recovered');
+  assert.equal(expired.state,'EXPIRED');
+  assert.equal(recovered.state,'FINALIZED');
+  for(const r of [expired,recovered]){
+    assert(validPage(r));
+    assert(await solanaReplayMatches(r));
+  }
+  assert(receiptUpdateMatches(expired,recovered));
+  for(const fee of [null,{...expired.feePreflight}]){
+    if(fee)delete fee.finalizedBlockReview;
+    const legacy={...expired,feePreflight:fee};
+    assert(validPage(legacy));
+    assert(await solanaReplayMatches(legacy));
+    assert.match(solanaReceiptSource(legacy),/双源 RPC 过期复查/);
+  }
+  assert.match(solanaReceiptSource(expired),/主节点高度 1000000000.*见证节点高度 1000000003/);
+  assert.doesNotMatch(solanaReceiptSource(recovered),/过期复查/);
+  const bad=structuredClone(expired);
+  bad.error.expiryReview.witnessContextSlot=expired.feePreflight.minimumSendContextSlot-1;
+  assert(!validPage(bad));
+});
 function page(){
   const items=[2,3].map(n=>({receipt:{
     signature:signature(n),chainKey,signed:true,sendAttempted:true,productionReady:false,
