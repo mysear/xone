@@ -28,7 +28,8 @@ export function registrationFixture(chainKey='evm:8453'){
   const result={quoteId,quoteKind:'EXACT_IN',bindingHash,planHash,transaction,
     executionBindingHash:'e'.repeat(64),costsHash:'8'.repeat(64),quoteViewId:'7'.repeat(64),routeSettlementHash:'a'.repeat(64),
     executionAdapterVersion:base?'xone-base-v3-split/1':'xone-lfj-single/1',
-    snapshotRef:{block:{chain_key:chainKey,hash:blockHash,number_or_slot:1234,timestamp_ms:1700000000000}},authority:base?'FIXED_BLOCK_RPC':'LATEST_BLOCK_RPC',
+    snapshotRef:{block:{chain_key:chainKey,hash:blockHash,parent_hash:'0x'+'d'.repeat(64),
+      number_or_slot:1234,timestamp_ms:1700000000000}},authority:base?'FIXED_BLOCK_RPC':'LATEST_BLOCK_RPC',
     binding:{transaction,executor:{target:to,code_sha256:codeHash},binding_hash:bindingHash,plan_hash:planHash,
       allowance:{owner,token,spender:to,amount:spent},min_output:minimum,max_input:spent,exact_out:false},
     callerApproval:{owner,token,spender:to,requiredInput:spent,observedAllowance:spent,status:'SUFFICIENT',bindingHash},
@@ -49,7 +50,6 @@ export function registrationFixture(chainKey='evm:8453'){
         total_gas_refund:'700000',operator_gas_refund:'0',execution_gas_refund:'700000',
         execution_fee:'3500000',operator_fee:'2',l1_data_fee:'11',gross_charge:'3500013',maximum_funding:'4200013'}}});
   }else{
-    result.snapshotRef.block.parent_hash='0x'+'d'.repeat(64);
     result.binding.expected_output=received;
     result.lfjSimulation={...simulation,quoteBlockHash:blockHash,scope:'SINGLE_RPC_PINNED_LATEST',
       latest:{number:1234,hash:blockHash,isSnapshot:true}};

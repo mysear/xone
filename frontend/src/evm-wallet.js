@@ -73,68 +73,59 @@ async function requireUnknownBlock(provider,method,args,blockHash){
   throw new Error('钱包节点未按指定区块哈希读取。');
 }
 
-// Pin execution and funding to the wallet head. LFJ also verifies the token
-// deployments at the Router's prior observation.
+// Pin the simulation and its funding proofs to the same wallet account reads.
 async function preflight(provider,result,tx,expiresAtMs,checkCurrent,quote,before,signedMaximum){
-  const snapshot=result.snapshotRef.block;
-  const height=snapshot.number_or_slot;
-  const {maxBlock}=quote.validity;
   const base=result.transaction.chain_key==='evm:8453';
-  verify(Number.isSafeInteger(height) && height>=0);
-  const lfj=base?null:await lfjWalletWindow(provider,result,quote,tx,checkCurrent,expiresAtMs);
-  const [anchor,head]=lfj?[lfj.anchor,lfj.head]:await Promise.all([
-    request(provider,'eth_getBlockByNumber',[quantity(height),false]),
-    request(provider,'eth_getBlockByNumber',['latest',false])
-  ]);
+  const review=await (base?baseWalletWindow:lfjWalletWindow)(provider,result,quote,tx,checkCurrent,expiresAtMs);
   checkCurrent();
-  const number=rpcInteger(head?.number),time=rpcInteger(head.timestamp);
-  verify(rpcInteger(anchor?.number)===BigInt(height) && anchor.hash===snapshot.hash &&
-    validHash(head.hash) &&
-    number>=BigInt(height) && (number===BigInt(height))===(head.hash===anchor.hash) &&
-    time>0n && time*1000n<BigInt(expiresAtMs) && (maxBlock==null || number<=BigInt(maxBlock)) &&
-    rpcInteger(head.baseFeePerGas,256)<=BigInt(tx.maxFeePerGas) && rpcInteger(head.gasLimit)>=BigInt(tx.gas));
-  if(snapshot.timestamp_ms!=null){
-    verify(Number.isSafeInteger(snapshot.timestamp_ms) && snapshot.timestamp_ms>=0 &&
-      time>=BigInt(snapshot.timestamp_ms)/1000n);
-  }
+  const {head}=review;
+  verify(rpcInteger(head.timestamp)>0n && rpcInteger(head.baseFeePerGas,256)<=BigInt(tx.maxFeePerGas) &&
+    rpcInteger(head.gasLimit)>=BigInt(tx.gas));
   const pinned=pinnedReader(provider,head.hash);
-  const token=data=>pinned('eth_call',{from:tx.from,to:result.binding.allowance.token,data});
-  const word=address=>address.slice(2).padStart(64,'0');
-  const [block,funds,allowance,implementations]=await Promise.all([
-    verifyEvmWalletState(provider,result,tx,head,checkCurrent,signedMaximum),
-    token('0x70a08231'+word(tx.from)),token('0xdd62ed3e'+word(tx.from)+word(tx.to)),
-    lfj?.accounts()
+  const account=walletAccount(pinned,tx);
+  const [block,state,implementations]=await Promise.all([
+    checkWalletExecution(provider,result,tx,head,checkCurrent,signedMaximum,account),
+    base?review.readFunding(head,account):walletTokenFunding(pinned,tx,result.binding.allowance.token),
+    base?null:review.accounts()
   ]);
   checkCurrent();
   const limit=BigInt(result.binding.max_input);
-  verify(tokenQuantity(funds)>=limit && tokenQuantity(allowance)>=limit);
-  if(lfj){
-    if(before)verify(implementations===before.implementations);
-    await lfj.recheck(before);
-    return {hash:block.blockHash,number:block.blockNumber,implementations,header:lfj.header};
-  }
-  const canonical=await request(provider,'eth_getBlockByNumber',[quantity(number),false]);
-  checkCurrent();
-  verify(rpcInteger(canonical?.number)===number && canonical.hash===head.hash && canonical.parentHash===head.parentHash);
-  await checkSigningHead(provider,before,canonical,checkCurrent);
-  return {hash:block.blockHash,number:block.blockNumber};
+  verify(state.sell>=limit && state.allowance>=limit);
+  if(before)verify(implementations===before.implementations);
+  await review.recheck(before);
+  return {hash:block.blockHash,number:block.blockNumber,implementations,header:review.header};
+}
+
+function walletAccount(pinned,tx){
+  return Promise.all([pinned('eth_getCode',tx.to),pinned('eth_getTransactionCount',tx.from),
+    pinned('eth_getBalance',tx.from)]);
+}
+
+async function walletTokenFunding(pinned,{from,to},token){
+  const read=data=>pinned('eth_call',{from,to:token,data});
+  const [funds,approval]=await Promise.all([
+    read('0x70a08231'+directWord(from)),read('0xdd62ed3e'+directWord(from)+directWord(to))
+  ]);
+  return {sell:tokenQuantity(funds),allowance:tokenQuantity(approval)};
 }
 
 // Compare a reviewed type-2 call with a selected block's execution state.
 // The signing path separately checks the quote, canonical anchors and expiry.
 export async function verifyEvmWalletState(provider,result,tx,head,checkCurrent,signedMaximum){
   checkCurrent();
+  return checkWalletExecution(provider,result,tx,head,checkCurrent,signedMaximum);
+}
+
+async function checkWalletExecution(provider,result,tx,head,checkCurrent,signedMaximum,account){
   const number=rpcInteger(head?.number);
-  verify(typeof head.hash==='string' && /^0x[0-9a-f]{64}$/.test(head.hash) && BigInt(head.hash)!==0n);
+  verify(validHash(head.hash));
   const base=result.transaction.chain_key==='evm:8453';
   verify((base || result.transaction.chain_key==='evm:43114') && tx.chainId===(base?'0x2105':'0xa86a'));
   const simulation=base?result.baseSimulation:result.lfjSimulation;
   const pinned=pinnedReader(provider,head.hash);
-  const [code,nonce,pending,balance,output]=await Promise.all([
-    pinned('eth_getCode',tx.to),
-    pinned('eth_getTransactionCount',tx.from),
+  const [[code,nonce,balance],pending,output]=await Promise.all([
+    account??walletAccount(pinned,tx),
     request(provider,'eth_getTransactionCount',[tx.from,'pending']),
-    pinned('eth_getBalance',tx.from),
     pinned('eth_call',tx)
   ]);
   checkCurrent();
@@ -395,22 +386,19 @@ export async function reviewV3Approval(provider,template,quote,chain,current,bef
 
 const baseGenesis='0xf712aa9241cc24369b143cf6dce85f0902a9731e70d66818a3a5845b296c73dd';
 
-async function baseApprovalPreflight(provider,build,q,chain,before,check,expiresAtMs){
-  const plan=await baseFundingPlan(build,q,chain);
-  check();
-  if(!plan)return null;
+async function baseWalletWindow(provider,build,q,tx,check,expiresAtMs){
   const [{checkBaseTokenFunding,checkDirectTokenVersion},{verifyEvmContractProof},{sameExecutionHeader:same},{evmHeaderHash}]=
     await Promise.all([import('./direct-v2-receipt.js?v=direct-v2-allowance'),import('./evm-account-proof.js?v=direct-v2-proxy'),
       import('./evm-block-transactions.js'),import('./evm-block-roots.js')]);
-  const {owner:from,spender:to,token,requiredInput,observedAllowance}=plan.approvalForMaximumInput;
-  const {buyToken}=q.executionBinding,tx={from,to,chainId:'0x2105'};
+  check();
+  const {from,to}=tx,{sellToken:token,buyToken}=q.executionBinding;
   const snapshot=q.snapshotRef.block,height=BigInt(snapshot.number_or_slot),quotedTime=BigInt(snapshot.timestamp_ms);
-  verify(height>0n && [snapshot.hash,snapshot.parent_hash].every(validHash) &&
-    snapshot.hash!==snapshot.parent_hash && snapshot.hash!==baseGenesis);
-  await preparedAccount(provider,tx,check,expiresAtMs,!before);
+  verify(Number.isSafeInteger(snapshot.number_or_slot) && Number.isSafeInteger(snapshot.timestamp_ms) &&
+    quotedTime>0n && height>0n && [snapshot.hash,snapshot.parent_hash].every(validHash) &&
+    snapshot.hash!==snapshot.parent_hash && snapshot.hash!==baseGenesis && token===build.binding.allowance.token);
   const block=tag=>request(provider,'eth_getBlockByNumber',[tag,false]);
   const pending=()=>request(provider,'eth_getTransactionCount',[from,'pending']);
-  const [origin,anchor,head,nonce]=await Promise.all([block('0x0'),block(quantity(height)),block('latest'),pending()]);
+  const [origin,anchor,head,nonce]=await Promise.all([block('0x0'),block(quantity(height)),block('latest'),tx.nonce??pending()]);
   check();
   const number=rpcInteger(head.number),time=rpcInteger(head.timestamp);
   verify(origin.number==='0x0' && origin.hash===baseGenesis && rpcInteger(anchor.number)===height &&
@@ -421,43 +409,62 @@ async function baseApprovalPreflight(provider,build,q,chain,before,check,expires
     (number===height+1n)===(head.parentHash===anchor.hash) && quotedTime<=time*1000n &&
     time*1000n<BigInt(expiresAtMs) && (q.validity.maxBlock==null || number<=BigInt(q.validity.maxBlock)));
 
-  async function readFunding(header){
-    verify(evmHeaderHash(tx.chainId,header)===header.hash);
+  verify(evmHeaderHash(tx.chainId,head)===head.hash);
+  async function readFunding(header,account){
+    if(header!==head)verify(evmHeaderHash(tx.chainId,header)===header.hash);
     const root=header.stateRoot,pinned=pinnedReader(provider,header.hash);
-    const balanceCall=data=>pinned('eth_call',{from,to:token,data});
-    const [executor,proof,sellCode,buyCode,buyProof,native,count,funds,approval]=await Promise.all([
-      pinned('eth_getCode',to),pinned('eth_getProof',to,[]),
+    const [[executor,count,native],proof,sellCode,buyCode,buyProof,tokens]=await Promise.all([
+      account??walletAccount(pinned,tx),pinned('eth_getProof',to,[]),
       pinned('eth_getCode',token),pinned('eth_getCode',buyToken),pinned('eth_getProof',buyToken,[]),
-      pinned('eth_getBalance',from),pinned('eth_getTransactionCount',from),
-      balanceCall('0x70a08231'+directWord(from)),balanceCall('0xdd62ed3e'+directWord(from)+directWord(to))
+      walletTokenFunding(pinned,tx,token)
     ]);
     check();
-    const executorHash=baseApprovalExecutorHash(plan.executionAdapterVersion);
-    verify(await runtimeDigest(executor)===build.binding.executor.code_sha256 && v3WireHash(executor)===executorHash &&
-      verifyEvmContractProof(root,to,proof,executorHash));
+    const executorHash=v3WireHash(executor);
+    // A swap's executor digest comes from the reviewed template. A separate
+    // approval is only allowed for the compiled, pinned deployments.
+    if(!account)verify(executorHash===baseApprovalExecutorHash(build.executionAdapterVersion) &&
+      await runtimeDigest(executor)===build.binding.executor.code_sha256);
+    verify(verifyEvmContractProof(root,to,proof,executorHash));
     const [sellHash,buyHash]=await Promise.all([
       checkDirectTokenVersion(tx.chainId,token,sellCode,root,pinned,check),
       checkDirectTokenVersion(tx.chainId,buyToken,buyCode,root,pinned,check)
     ]);
     check();
     verify(verifyEvmContractProof(root,buyToken,buyProof,buyHash));
-    const state={nonce:rpcInteger(count),balance:rpcInteger(native,256),sell:tokenQuantity(funds),allowance:tokenQuantity(approval)};
+    const state={nonce:rpcInteger(count),balance:rpcInteger(native,256),...tokens};
     await checkBaseTokenFunding(tx,token,sellHash,root,state,pinned,check);
-    verify(state.sell>=BigInt(requiredInput) && state.allowance===BigInt(observedAllowance) &&
-      (header.hash!==anchor.hash || state.sell===BigInt(build.callerBalance.observedBalance)) &&
-      (header.hash!==head.hash || state.nonce===rpcInteger(nonce)));
     check();
+    if(header.hash===head.hash)verify(state.nonce===rpcInteger(nonce));
+    return state;
   }
-  await readFunding(anchor);
-  if(number!==height)await readFunding(head);
+  async function recheck(before){
+    const [genesis,reference,canonical,last]=await Promise.all([block('0x0'),block(quantity(height)),block(quantity(number)),pending()]);
+    check();
+    verify(genesis.number===origin.number && genesis.hash===origin.hash && same(reference,anchor) &&
+      same(canonical,head) && last===nonce);
+    const prior=await checkSigningHead(provider,before,canonical,check);
+    if(before?.header)verify(same(prior,before.header) && rpcInteger(prior.timestamp)<=time);
+  }
+  return {anchor,head,header:head,readFunding,recheck};
+}
+
+async function baseApprovalPreflight(provider,build,q,chain,before,check,expiresAtMs){
+  const plan=await baseFundingPlan(build,q,chain);
+  check();
+  if(!plan)return null;
+  const {owner:from,spender:to,requiredInput,observedAllowance}=plan.approvalForMaximumInput;
+  const tx={from,to,chainId:'0x2105'};
+  await preparedAccount(provider,tx,check,expiresAtMs,!before);
+  const {anchor,head,readFunding,recheck}=await baseWalletWindow(provider,build,q,tx,check,expiresAtMs);
+  for(const header of anchor.hash===head.hash?[anchor]:[anchor,head]){
+    const state=await readFunding(header);
+    verify(state.sell>=BigInt(requiredInput) && state.allowance===BigInt(observedAllowance) &&
+      (header.hash!==anchor.hash || state.sell===BigInt(build.callerBalance.observedBalance)));
+  }
   const result=await routerApprovalCall(pinnedReader(provider,head.hash),plan,q,head,expiresAtMs,
     BigInt(observedAllowance),plan.preparationHash);
   check();
-  const [genesis,reference,canonical,last]=await Promise.all([block('0x0'),block(quantity(height)),block(quantity(number)),pending()]);
-  check();
-  verify(genesis.number===origin.number && genesis.hash===origin.hash && same(reference,anchor) &&
-    same(canonical,head) && last===nonce);
-  await checkSigningHead(provider,before,canonical,check);
+  await recheck(before);
   await preparedAccount(provider,tx,check,expiresAtMs);
   return result;
 }

@@ -9,8 +9,10 @@ import {parseQuoteResponse} from '../src/model.js';
 
 const {chromium}=createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE||'playwright');
 const origin='http://127.0.0.1:18476',token='local-registration-flow';
-const assets=new Set(['/index.html','/src/app.js','/src/model.js','/src/styles.css',
-  '/src/wallet.js','/src/evm-wallet.js','/src/keccak.js','/src/evm-signer.js','/src/direct-v2-broadcast.js']);
+export const registrationAssets=new Set(['/index.html','/src/app.js','/src/model.js','/src/styles.css',
+  '/src/wallet.js','/src/evm-wallet.js','/src/keccak.js','/src/evm-signer.js','/src/direct-v2-broadcast.js',
+  '/src/direct-v2-receipt.js','/src/evm-account-proof.js','/src/evm-block-transactions.js','/src/evm-block-roots.js',
+  '/src/router02-receipt.js','/src/direct-v2-op-fees.js','/src/v3-op-fees.js','/src/op-data-fees.js']);
 const encode=value=>JSON.stringify(value,(_,v)=>typeof v==='bigint'?JSON.rawJSON(v.toString()):v);
 
 // Only this observation is synthetic. The separate Rust recovery sequence
@@ -28,8 +30,8 @@ export function directObservation(chainKey,quoteId,transactionHash,bindingHash,r
 }
 
 export async function checkRegistrationFlow(input,expected,preflight,stage){
-  await runRegistrationFlow(input,expected,preflight,stage,false);
-  if(expected.chainId==='0xa86a')await runRegistrationFlow(input,expected,preflight,stage,true);
+  const funded=await runRegistrationFlow(input,expected,preflight,stage,false);
+  if(funded)await runRegistrationFlow(input,expected,preflight,stage,true);
 }
 
 async function runRegistrationFlow(input,expected,preflight,stage,drift){
@@ -58,8 +60,8 @@ async function runRegistrationFlow(input,expected,preflight,stage,drift){
   const lost=base?order.sellToken.toLowerCase()>order.buyToken.toLowerCase():kind==='EXACT_OUT';
   const outcome=lost?'UNKNOWN':'SUBMITTED';
   let broadcasting=false,sends=0,changed=false;
-  // In the second run only the final broadcaster sees changed bytecode.
-  // Exercise the intermediate USDC on the mixed path, and input on single.
+  // Only the final broadcaster sees changed Base allowance evidence or
+  // changed LFJ bytecode (intermediate USDC on mixed, input on single).
   const asset=build.executionAdapterVersion==='xone-lfj-v3/1'?
     '0xb97ef9ef8734c71904d8002f8b6bc66dd9c48a6e':order.sellToken;
   const browser=await chromium.launch({headless:true,channel:process.env.XONE_CHROME_CHANNEL||'chrome'});
@@ -77,7 +79,7 @@ async function runRegistrationFlow(input,expected,preflight,stage,drift){
         if(name==='/favicon.ico')return route.fulfill({status:204});
         if(name==='/src/registration-policy.js')return route.fulfill({contentType:'application/javascript',
           body:policy.replace('const approved=[];','const approved='+JSON.stringify([deployment])+';')});
-        if(assets.has(name))return route.fulfill({path:fileURLToPath(new URL('..'+name,import.meta.url))});
+        if(registrationAssets.has(name))return route.fulfill({path:fileURLToPath(new URL('..'+name,import.meta.url))});
       }
       const [method,path,body,response]=steps[index]??[];
       if(url.origin===origin && !url.search && req.method()===method && name===path &&
@@ -100,7 +102,14 @@ async function runRegistrationFlow(input,expected,preflight,stage,drift){
       if(broadcasting){
         try{
           const response=finalReads.read(method,params);
-          if(drift && method==='eth_getCode' && params[0]===asset && params[1].blockHash===finalReads.head.hash){
+          if(drift && base && method==='eth_getProof' && params[0]===asset &&
+              params[1].length===2 && params[2].blockHash===finalReads.head.hash){
+            const proof=structuredClone(response.result);
+            proof.storageProof[1].value='0x0';
+            changed=true;
+            return {result:proof};
+          }
+          if(drift && !base && method==='eth_getCode' && params[0]===asset && params[1].blockHash===finalReads.head.hash){
             changed=true;
             return {result:'0x6000'};
           }
@@ -205,7 +214,7 @@ async function runRegistrationFlow(input,expected,preflight,stage,drift){
       assert(!await field('BroadcastConsent').isChecked() && await field('Broadcast').isDisabled());
       await field('BroadcastConsent').check();
       assert(await field('Broadcast').isEnabled() && sends===0);
-      stage(drift?'refuse changed LFJ token before submission':'wallet submission '+outcome);
+      stage(drift?(base?'refuse changed Base allowance proof':'refuse changed LFJ token before submission'):'wallet submission '+outcome);
       broadcasting=true;
       await field('Broadcast').evaluate(button=>{button.click();button.click();});
       if(drift){
@@ -238,7 +247,7 @@ async function runRegistrationFlow(input,expected,preflight,stage,drift){
     assert(detail.includes(signed.transactionHash) && detail.includes(quote.quoteId) &&
       !detail.includes(signed.signedTransaction) && !detail.includes('到账差额'));
     assert(index===steps.length && signatures===1 && !unexpected);
-    if(!funded)return;
+    if(!funded)return false;
     stage('local receipt recovery '+outcome);
     steps.push(steps[0],['POST',direct.endpoint,direct.body,direct.json]);
     await page.reload();
@@ -254,6 +263,7 @@ async function runRegistrationFlow(input,expected,preflight,stage,drift){
     const recovered=await page.locator('#evmHistoryReceipt').innerText();
     assert(recovered.includes(signed.transactionHash) && recovered.includes(quote.quoteId));
     assert(index===steps.length && signatures===1 && sends===1 && !unexpected);
+    return true;
   }finally{
     await browser.close();
   }

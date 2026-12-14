@@ -81,14 +81,13 @@ try {
   // prompting, including every nonce read and unknown-block control.
   // Concurrent reads may arrive in any order.
   function preflight(nowMs){
-    const remaining=walletReads(build,runtime,nowMs,quote.executionBinding.buyToken);
-    const identityReads=base?0:build.executionAdapterVersion==='xone-lfj-v3/1'?8:5;
-    assert(remaining.filter(r=>r.error).length===6+2*identityReads);
-    const head=remaining.find(r=>r.method==='eth_getBlockByNumber' && r.params[0]==='latest').result;
     // Base ExactIn deliberately lacks funds at the quote block. Model a
-    // later top-up for the wallet without changing any Router evidence.
-    if(base && !estimate.nativeBalanceCoversEstimate)
-      remaining.find(r=>r.method==='eth_getBalance' && !r.error).result='0x5f5e100';
+    // later top-up in both the wallet balance and its account proof.
+    const topUp=base && !estimate.nativeBalanceCoversEstimate?100000000n:undefined;
+    const remaining=walletReads(build,runtime,nowMs,quote.executionBinding.buyToken,topUp);
+    const pins=base?15:build.executionAdapterVersion==='xone-lfj-v3/1'?22:16;
+    assert(remaining.filter(r=>r.error).length===pins);
+    const head=remaining.find(r=>r.method==='eth_getBlockByNumber' && r.params[0]==='latest').result;
     return {
       head,complete:()=>remaining.length===0,
       read(method,params){

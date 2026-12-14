@@ -8,7 +8,7 @@ import {fileURLToPath} from 'node:url';
 import {hashes,registrationFixture} from './evm-registration-fixture.js';
 import {keccak256} from '../src/keccak.js';
 import {walletReads,walletRead} from './evm-wallet-rpc.js';
-import {directObservation} from './evm-registration-flow.mjs';
+import {directObservation,registrationAssets} from './evm-registration-flow.mjs';
 
 const {chromium}=createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE||'playwright');
 const frontend=fileURLToPath(new URL('../',import.meta.url));
@@ -42,8 +42,7 @@ try {
         return route.fulfill({contentType:'application/javascript',
           body:source+'\nwindow.seedQuote=q=>{state.quote=q;};'});
       }
-      if(['/', '/src/model.js','/src/wallet.js','/src/evm-wallet.js','/src/keccak.js','/src/evm-signer.js',
-        '/src/registration-policy.js','/src/direct-v2-broadcast.js','/src/styles.css'].includes(name))
+      if(name==='/' || name==='/src/registration-policy.js' || registrationAssets.has(name))
         return route.fulfill({path:path.join(frontend,name==='/'?'index.html':name)});
       if(name==='/v1/quote-options'||name==='/alt/v1/quote-options')
         return route.fulfill({json:{chains:[base,avax].map(chainKey=>({chainKey,ready:true,pools:[],

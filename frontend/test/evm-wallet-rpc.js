@@ -1,6 +1,7 @@
 import {isDeepStrictEqual} from 'node:util';
 import {readFileSync} from 'node:fs';
 import {gunzipSync} from 'node:zlib';
+import {baseWalletReads} from './evm-base-wallet-rpc.js';
 
 export const fixtureRuntime='0x60006000f3';
 const quantity=value=>'0x'+BigInt(value).toString(16);
@@ -73,7 +74,7 @@ function lfjReads(reads,result,buyToken,anchor,latest,pin){
 
 // Read-only EIP-1193 responses, independent of the wallet implementation.
 // The head advances beyond both the quote and any LFJ Router recheck.
-export function walletReads(result,runtime=fixtureRuntime,nowMs=Date.now(),buyToken=usdc){
+export function walletReads(result,runtime=fixtureRuntime,nowMs=Date.now(),buyToken,nativeBalance){
   const {from,to,data,chain_key:chain}=result.transaction;
   const block=result.snapshotRef.block;
   const base=chain==='evm:8453';
@@ -92,7 +93,7 @@ export function walletReads(result,runtime=fixtureRuntime,nowMs=Date.now(),buyTo
     maxPriorityFeePerGas:quantity(estimate.maxPriorityFeePerGas)};
   const amounts=[simulation.spent,simulation.received];
   if(result.executionAdapterVersion==='xone-lfj-v3/1') amounts.push(simulation.intermediateSurplus);
-  const balance=base?estimate.nativeBalance:result.callerNativeBalance;
+  const balance=base?(nativeBalance??estimate.nativeBalance):result.callerNativeBalance;
   const {allowance,max_input}=result.binding;
   const tokenRead=data=>({method:'eth_call',params:[{from,to:allowance.token,data},pin],result:'0x'+word(max_input)});
   const reads=[
@@ -107,7 +108,8 @@ export function walletReads(result,runtime=fixtureRuntime,nowMs=Date.now(),buyTo
     tokenRead('0xdd62ed3e'+word(from)+word(to)),
     {method:'eth_getBlockByNumber',params:[latest.number,false],result:structuredClone(latest)}
   ];
-  if(!base)lfjReads(reads,result,buyToken,anchor,latest,pin);
+  if(base)baseWalletReads(reads,result,buyToken,anchor,latest,pin,runtime,nonce,balance);
+  else lfjReads(reads,result,buyToken??usdc,anchor,latest,pin);
   // Pin controls differ from the valid hash only in its low bit.
   for(const {method,params} of reads.filter(r=>r.params.at(-1)?.requireCanonical)){
     const hash=params.at(-1).blockHash;
