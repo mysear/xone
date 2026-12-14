@@ -39,10 +39,37 @@ const sequencer = '0xa4b000000000000000000073657175656e636572';
 const sourceFee = BigInt('0x1314470');
 const posterGas = 321n;
 
+// Use the captured contracts with controlled funding and newly deployed pools.
+// The two WETH transactions occupy the original mock token deployment nonces,
+// so the factory and router retain their deterministic test addresses.
+async function installEthereumPair(provider,signer,from,funder,erc20,mined){
+  const {evidence,proxy,implementation}=await import('../../../frontend/test/router-usdc-archive.mjs');
+  const weth=evidence.deployments.find(d=>d.address==='0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2');
+  assert.equal(keccak256(weth.code),'0xd0a06b12ac47863b5c7be4185c2deaad1c61557033f56c7d4ea74429cbb25e23');
+  for(const {address,code} of [proxy,implementation,weth]){
+    await provider.send('evm_setAccountCode',[address,code]);
+    assert.equal(await provider.getCode(address),code);
+  }
+  for(const {key,value} of proxy.proof.storageProof)
+    await provider.send('evm_setAccountStorageAt',[proxy.address,key,word(value)]);
+  const tokens=[proxy,weth].map(d=>new ethers.Contract(d.address,erc20,signer));
+  const liquidity=1000000000000000n,payer=1000000000n;
+  for(const [owner,n] of [[funder,liquidity],[from,payer]])
+    await provider.send('evm_setAccountStorageAt',[proxy.address,mapping(owner,9),word(n)]);
+  await mined(signer.sendTransaction({to:weth.address,data:'0xd0e30db0',value:liquidity+payer}));
+  await mined(tokens[1].transfer(funder,liquidity));
+  for(const token of tokens){
+    assert.equal(String(await token.balanceOf(from)),String(payer));
+    assert.equal(String(await token.balanceOf(funder)),String(liquidity));
+  }
+  return {tokens,implementation:implementation.address,proxySlots:proxy.proof.storageProof.map(s=>s.key)};
+}
+
 async function bank(provider,{checkBuild:withEvents=checkBuild,split:useSplit=split,write=save,beneficiary=sequencer,
-  seedAllowance}={}) {
+  seedAllowance,ethereumPair=false}={}) {
   const approvalFlow=seedAllowance!==undefined;
   if(approvalFlow)assert(withEvents && ['0','1'].includes(seedAllowance));
+  if(ethereumPair)assert(approvalFlow && (await provider.getNetwork()).chainId===1);
   const pins = require('../reference/v3-exact-out/source-pins.json');
   const core = 'v3-staker/node_modules/@uniswap/v3-core';
   const factoryArtifact = artifact(core,'UniswapV3Factory',pins.uniswap.factory_artifact_sha256);
@@ -84,12 +111,13 @@ ${tokenBase}
   }
   const mined = async tx => assert.equal((await (await tx).wait()).status,1);
   const caller = await deploy(ReferenceCaller);
-  const tokens = [await deploy(ApprovedToken),await deploy(ApprovedToken)].sort((a,b)=>addr(a).localeCompare(addr(b)));
+  const archive=ethereumPair?await installEthereumPair(provider,signer,from,addr(caller),ApprovedToken.abi,mined):null;
+  const tokens = archive?.tokens??[await deploy(ApprovedToken),await deploy(ApprovedToken)].sort((a,b)=>addr(a).localeCompare(addr(b)));
   const [sell,buy] = tokens.map(addr);
   const factory = await deploy(factoryArtifact);
-  const router = await deploy(routerArtifact,addr(factory),weth);
+  const router = await deploy(routerArtifact,addr(factory),archive?buy:weth);
   const pools = new Map();
-  for (const t of tokens) await mined(t.mint(addr(caller),'1000000000000000'));
+  if(!archive)for (const t of tokens) await mined(t.mint(addr(caller),'1000000000000000'));
   for (const fee of [500,3000]) {
     await mined(factory.createPool(sell,buy,fee,{gasLimit:16000000}));
     const pool = new ethers.Contract(await factory.getPool(sell,buy,fee),poolArtifact.abi,signer);
@@ -101,11 +129,11 @@ ${tokenBase}
   }
   assert.notEqual(addr(pools.get(500)),addr(pools.get(3000)));
   for (const token of tokens) {
-    await mined(token.mint(from,'1000000000'));
+    if(!archive)await mined(token.mint(from,'1000000000'));
     if(seedAllowance!=='0')await mined(token.approve(addr(router),seedAllowance??'1000000000'));
   }
 
-  const deployed={from,recipient,tokens,router,sell,buy,pools,factory,beneficiary};
+  const deployed={from,recipient,tokens,router,sell,buy,pools,factory,beneficiary,archive};
   const recapture=async output=>({...await captureBank(provider,deployed,output),
     from,recipient,tokens,router,sell,buy,pools,recapture});
   return recapture(write);
@@ -113,7 +141,7 @@ ${tokenBase}
 
 // Re-read the deployed ledger after an approval rather than altering a saved
 // allowance or nonce. All values belong to one canonical Ganache block.
-async function captureBank(provider,{from,recipient,router,sell,buy,pools,factory,beneficiary},write){
+async function captureBank(provider,{from,recipient,router,sell,buy,pools,factory,beneficiary,archive},write){
   const state = await provider.send('eth_getBlockByNumber',['latest',false]);
   const blockTag=state.number;
   const h = {chain_key:chain,genesis_hash:genesis,block_number:528150485,block_hash:state.hash,
@@ -134,11 +162,14 @@ async function captureBank(provider,{from,recipient,router,sell,buy,pools,factor
     return sha256(code).slice(2);
   }
   for (const a of [from,recipient,beneficiary]) await capture(a);
+  if(archive)await capture(archive.implementation);
   const tokenHashes = {};
   for (const token of [sell,buy]) {
+    const balanceSlot=archive?(token===sell?9:3):0;
     tokenHashes[token] = await capture(token,[
-      ...[from,recipient,...Array.from(pools.values(),addr),addr(router)].map(a=>mapping(a,0)),
-      mapping(addr(router),mapping(from,1))
+      ...(archive && token===sell?archive.proxySlots:[]),
+      ...[from,recipient,...Array.from(pools.values(),addr),addr(router)].map(a=>mapping(a,balanceSlot)),
+      mapping(addr(router),mapping(from,balanceSlot+1))
     ]);
   }
   const routerHash = await capture(addr(router),[0]);

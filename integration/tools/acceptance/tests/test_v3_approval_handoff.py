@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from grid_parity import read
-from v3_approval_handoff import verify, verify_row
+from v3_approval_handoff import ALLOWANCE_SLOT, LOGIC, POINTER, SLOTS, USDC, WETH, verify, verify_row
 
 
 @unittest.skipUnless(os.getenv('XONE_V3_APPROVAL_GRANTS'), 'requires local V3 grants')
@@ -199,6 +199,57 @@ class ResetHandoffTest(unittest.TestCase):
                 with self.subTest(path=path, field=field), patch('v3_approval_handoff.read', corrupted):
                     with self.assertRaisesRegex(ValueError, 'captured'):
                         verify(self.rows, self.directory, True)
+
+
+@unittest.skipUnless(os.getenv('XONE_V3_USDC_GRANTS') and os.getenv('XONE_V3_USDC_RESET_GRANTS'),
+                     'requires archived USDC/WETH grants and resets')
+class ArchivedTokenHandoffTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.flows = []
+        for reset, name in [(False, 'XONE_V3_USDC_GRANTS'), (True, 'XONE_V3_USDC_RESET_GRANTS')]:
+            grants = Path(os.environ[name])
+            rows, _ = read(grants)
+            totals = verify(rows, grants.parent, reset, archived=True)
+            cls.flows.append((rows, grants.parent, reset, totals))
+
+    def test_scope_and_fees(self):
+        for rows, directory, reset, totals in self.flows:
+            with self.assertRaises(ValueError):
+                verify(rows, directory, reset)
+            with self.assertRaises(ValueError):
+                verify(rows, directory, not reset, archived=True)
+            self.assertEqual({(mode, token) for mode, token, *_ in totals},
+                             {(mode, token) for mode in ('EXACT_IN', 'EXACT_OUT') for token in (USDC, WETH)})
+            for row, (_, _, approval, swap, total) in zip(rows, totals):
+                fees = int(row['grant']['feeWei']) + (int(row['reset']['grant']['feeWei']) if reset else 0)
+                self.assertEqual((approval, swap, total), (fees, int(row['swap']['feeWei']), fees + swap))
+
+    def test_archived_runtime_and_storage(self):
+        for rows, directory, reset, _ in self.flows:
+            for sell in (USDC, WETH):
+                row = next(r for r in rows if r['sellToken'] == sell)
+                branch = directory / (row['mode'] + '-' + sell)
+                for path in ([directory, branch / 'reset', branch] if reset else [directory, branch]):
+                    for address, slot in [(LOGIC, None), (USDC, None), (WETH, None), (USDC, POINTER),
+                                          (USDC, SLOTS[USDC][0]), (USDC, SLOTS[USDC][1]),
+                                          (sell, SLOTS[sell][2]), (row['buyToken'], SLOTS[row['buyToken']][2])]:
+                        def corrupt(name):
+                            bundle, raw = read(name)
+                            if name == path / 'bundle.json':
+                                account = next(a for a in bundle['fixture']['accounts'] if a['address'] == address)
+                                if slot is None:
+                                    account['code'] += '00'
+                                else:
+                                    word = next(w for w in account['storage'] if w['slot'] == slot)
+                                    if slot == SLOTS[address][2]:
+                                        word['slot'] = ALLOWANCE_SLOT
+                                    else:
+                                        word['value'] = f"0x{int(word['value'], 16) ^ (1 << 255):064x}"
+                            return bundle, raw
+                        with self.subTest(path=path, address=address, slot=slot), patch('v3_approval_handoff.read', corrupt):
+                            with self.assertRaisesRegex(ValueError, 'captured'):
+                                verify(rows, directory, reset, archived=True)
 
 
 if __name__ == '__main__':

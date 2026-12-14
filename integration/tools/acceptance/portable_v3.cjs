@@ -18,12 +18,12 @@ const save=(dir,name,value)=>fs.writeFileSync(path.join(dir,name),JSON.stringify
 const coinbase='0x000000000000000000000000000000000000beef';
 const quantity=n=>BigInt(n).toString();
 
-async function prepare(dir,g,id,fork,seedAllowance,previous){
+async function prepare(dir,g,id,fork,options,previous){
   const provider=new ethers.providers.Web3Provider(g);
   const captured={};
   const write=(key,value)=>{captured[key]=value;};
   const setup=previous?await previous.recapture(write):
-    await bank(provider,{checkBuild:true,split:false,beneficiary:coinbase,seedAllowance,write});
+    await bank(provider,{checkBuild:true,split:false,beneficiary:coinbase,...options,write});
   const bundle=captured['bundle.json'],pools=captured['pools.json'];
   const {fixture,transaction_context:ctx}=bundle;
   const {state_anchor:h,execution_environment:e}=fixture;
@@ -69,7 +69,8 @@ async function prepare(dir,g,id,fork,seedAllowance,previous){
   return {setup,pool:pools.find(p=>p.fee_numerator===3000),env:e};
 }
 
-async function run(dir,binary,id,fork,seedAllowance){
+async function run(dir,binary,id,fork,options={}){
+  const {seedAllowance}=options;
   fs.mkdirSync(dir);
   const {parseQuoteResponse,v3BuildMatches}=await import('../../../frontend/src/model.js');
   const {checkPortableV3Wallet,checkUnapprovedV3Quote,mineV3Grant,settleGrantedV3}=
@@ -124,7 +125,7 @@ async function run(dir,binary,id,fork,seedAllowance){
     return {chain,http,simulator,child};
   }
   try{
-    const initial=await prepare(dir,g,id,fork,seedAllowance);
+    const initial=await prepare(dir,g,id,fork,options);
     const {setup,pool}=initial;
     const {from:caller,recipient,tokens}=setup;
     const original=await openApi(dir,pool);
@@ -162,7 +163,7 @@ async function run(dir,binary,id,fork,seedAllowance){
         // Each worker sees one snapshot. Read the new nonce, allowance and
         // gas schedule after each mined call before obtaining the next quote.
         if(grantedApi)await stop(grantedApi.child);
-        const fresh=await prepare(nextDir,g,id,fork,seedAllowance,setup);
+        const fresh=await prepare(nextDir,g,id,fork,options,setup);
         assert.equal(fresh.pool.pool_id,pool.pool_id);
         env=fresh.env;
         grantedApi=await openApi(nextDir,fresh.pool);
@@ -303,9 +304,10 @@ async function main(){
   fs.mkdirSync(out);
   if(process.env.XONE_V3_APPROVAL_FIXTURES){
     fs.mkdirSync(process.env.XONE_V3_APPROVAL_FIXTURES,{recursive:true});
-    for(const [name,seed] of [['no-allowance','0'],['reset-allowance','1']]){
+    for(const ethereumPair of [false,true])for(const seedAllowance of ['0','1']){
+      const name=(ethereumPair?'usdc-':'')+(seedAllowance==='0'?'no-allowance':'reset-allowance');
       const dir=path.join(process.env.XONE_V3_APPROVAL_FIXTURES,name);
-      const grants=await run(dir,binary,1,'cancun',seed);
+      const grants=await run(dir,binary,1,'cancun',{seedAllowance,ethereumPair});
       assert.equal(new Set(grants.map(r=>r.mode+'/'+r.sellToken)).size,4);
       save(dir,'grants.json',grants);
       console.log('V3',name,'grant receipt, fresh quote and mined swap verified',grants.length);

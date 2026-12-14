@@ -16,6 +16,10 @@ const {utils}=createRequire(import.meta.url)('../../integration/.runtime/stable-
 const current=()=>true;
 const hex=n=>'0x'+BigInt(n).toString(16);
 const pinned=new Set(['eth_getBalance','eth_getCode','eth_getTransactionCount','eth_call']);
+const usdc='0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48';
+const weth='0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2';
+const logic='0x43506849d7c04f9138d1a2050bbf3a0c054402dd';
+const pointer='0x7050c9e0f4ca769c69bd3a8ef740bc37934f8e2c036e5a723fd8ee048ed3f8c3';
 
 // Exercise only the deployment policy. Keep the default module unapproved
 // and never pass its in-memory test replacement to the wallet.
@@ -50,7 +54,7 @@ export async function checkUnapprovedV3Quote({g,quote,chain,spender,observedAllo
   const rpc=(method,...params)=>g.request({method,params});
   assert.match(await rpc('web3_clientVersion'),/^Ganache\//i);
   assert.equal(await rpc('eth_chainId'),'0x1');
-  const {caller,sellToken}=quote.executionBinding,anchor=quote.snapshotRef.block;
+  const {caller,sellToken,buyToken,recipient}=quote.executionBinding,anchor=quote.snapshotRef.block;
   const limit=quote.kind==='EXACT_IN'?quote.sellAmount:quote.maxSellAmount;
   assert(BigInt(observedAllowance)>=0n && BigInt(observedAllowance)<BigInt(limit));
   const reset=observedAllowance!=='0',amount=reset?'0':limit;
@@ -73,8 +77,13 @@ export async function checkUnapprovedV3Quote({g,quote,chain,spender,observedAllo
     assert.equal((await rpc('eth_getBlockByNumber',tag,false)).hash,anchor.hash);
     if(method==='eth_getProof')proofs.add(params[0]);
     if(method==='eth_call'){
-      assert.equal(params[0].to,sellToken);
-      if(params[0].data===data)calls++;
+      if(params[0].to===sellToken){
+        if(params[0].data===data)calls++;
+      }else{
+        assert.equal(buyToken,usdc);
+        assert.equal(params[0].to,buyToken);
+        assert.equal(params[0].data,'0x70a08231'+recipient.slice(2).padStart(64,'0'));
+      }
     }
     return rpc(method,...params.slice(0,-1),tag);
   }};
@@ -89,19 +98,22 @@ export async function checkUnapprovedV3Quote({g,quote,chain,spender,observedAllo
   assert.deepEqual(await reviewV3QuoteApproval(wallet,quote,chain,current,
     {number:approval.blockNumber,hash:approval.blockHash}),approval);
   assert.equal(calls,2);
-  for(const account of [caller,spender,sellToken,quote.executionBinding.buyToken,
+  if([sellToken,buyToken].includes(usdc))assert(proofs.has(logic));
+  for(const account of [caller,spender,sellToken,buyToken,
     ...quote.executionBinding.touchedPoolIds])assert(proofs.has(account));
   return approval;
 }
 
 function ledgerViews(rpc,id,from,to,quote,grantToken){
   const block=(tag,full=false)=>rpc('eth_getBlockByNumber',tag,full);
-  // ApprovedToken (arbitrum_v3.cjs, checkBuild) declares balanceOf at slot
-  // 0 and allowance at slot 1. Derive physical keys independently with ethers.
+  // Derive keys independently of the wallet. Each of ApprovedToken, FiatToken
+  // and WETH9 stores its allowance mapping immediately after its balances.
   const slot=(address,base)=>utils.keccak256(utils.defaultAbiCoder.encode(['address','uint256'],[address,base]));
   const {sellToken,buyToken,recipient}=quote?.executionBinding??{sellToken:grantToken};
-  const balances=quote?new Map([[sellToken,slot(from,0)],[buyToken,slot(recipient,0)]]):null;
-  const allowanceKey=slot(to,slot(from,1));
+  const base=token=>token===usdc?9:token===weth?3:0;
+  const balances=quote?new Map([[sellToken,slot(from,base(sellToken))],
+    [buyToken,slot(recipient,base(buyToken))]]):null;
+  const allowanceKey=slot(to,slot(from,base(sellToken)+1));
   const allowanceCall=new utils.Interface(['function allowance(address,address) view returns (uint256)'])
     .encodeFunctionData('allowance',[from,to]);
   function node({onSign,preflight=false,wrongFee=false,wrongRoot=false,alternate,credit=0n,alterFull,inspectProof,
@@ -149,9 +161,14 @@ function ledgerViews(rpc,id,from,to,quote,grantToken){
         assert.equal((await block(header.number)).hash,key);
         if(method==='eth_getProof'){
           assert.equal(id,1);
-          if(grantToken)assert.equal(arg,grantToken);
-          const keys=grantToken?(tag.length?[allowanceKey]:[]):
-            arg===sellToken?[balances.get(arg),allowanceKey]:!preflight && arg===buyToken?[balances.get(arg)]:[];
+          let keys=[];
+          if(arg===logic)assert([sellToken,buyToken].includes(usdc));
+          else if(arg===usdc && tag[0]===pointer)keys=[pointer];
+          else if(grantToken){
+            assert.equal(arg,grantToken);
+            if(tag.length)keys=[allowanceKey];
+          }else if(arg===sellToken)keys=[balances.get(arg),allowanceKey];
+          else if(arg===buyToken && (!preflight || buyToken===usdc))keys=[balances.get(arg)];
           assert.deepEqual(tag,keys);
           const proof=await rpc(method,arg,tag,header.number);
           assert.equal(proof.storageProof.length,tag.length);
@@ -269,6 +286,25 @@ export async function settleGrantedV3({g,build,quote,chain,mine}){
   const both=await reviewV3Witness(node(),node(),build,quote,chain,transactionHash,current);
   assert.deepEqual(both,{...one,coverage:'COVERED',prior:null,ancestry:{source:'RPC',links:0},
     checkpoint:{number:one.blockNumber,hash:one.blockHash}});
+  // Even a correct swap receipt cannot replace authentication of the proxy
+  // before execution and its delegate after execution on the witness node.
+  const {sellToken,buyToken}=quote.executionBinding;
+  if([sellToken,buyToken].includes(usdc)){
+    for(const [target,at] of [[usdc,quote.snapshotRef.block.hash],[logic,one.blockHash]]){
+      let changed=false;
+      const witness=node({inspectProof:(proof,address,hash)=>{
+        if(address!==target || hash!==at)return;
+        if(address===usdc){
+          const [row]=proof.storageProof;
+          if(!row || BigInt(row.key)!==BigInt(pointer))return;
+          row.value='0x1';
+        }else proof.codeHash=transactionHash;
+        changed=true;
+      }});
+      await assert.rejects(reviewV3Witness(node(),witness,build,quote,chain,transactionHash,current));
+      assert(changed);
+    }
+  }
   return one;
 }
 

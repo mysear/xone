@@ -497,12 +497,17 @@ Ethereum、Polygon、Avalanche 和 Arbitrum 的标准 V3 路径使用本地 Gana
 
 另一套账本先给路由合约授权 1 个最小单位。每次回放先核对归零回执及额度，再从归零块重新取价，按新报价授权。授权收录后再次取价并兑换。归零、限额授权和兑换各占用一个 nonce，三笔交易分别计费。每个卖币的两种金额模式从同一初始快照重放相同的归零调用，因此可得到相同的归零交易哈希。
 
-在同一终端中运行以下检查，保留各次采集的 `bundle.json` 文件。两套账本各四组，独立于六链的 32 个样本。离线检查核对摘要与采集的账户状态。签名交易原文不写入摘要，交易哈希、回执和兑换后的余额由回放程序在运行时核验。两端核账读取同一隔离账本，无法证明公网最终性或独立故障域。
+另外两套账本从 Ethereum 高度 26511767 的[归档](test/source/deployment-catalog/evidence/ethereum-uniswap-26511767.tar.gz)读取 USDC 代理、实现合约和 WETH 的运行码，在原代币地址上分别回放零授权与先归零两条路径。钱包余额、授权、池与流动性在隔离环境中设置，不能据此推断历史持有人的授权或成交情况。
+
+在同一终端中运行以下检查，保留各次采集的 `bundle.json` 文件。四套账本各四组，独立于六链的 32 个样本。离线检查核对摘要与采集的账户状态。签名交易原文不写入摘要，交易哈希、回执和兑换后的余额由回放程序在运行时核验。两端核账读取同一隔离账本，无法证明公网最终性或独立故障域。
 
 ```sh
 export XONE_V3_APPROVAL_GRANTS="$XONE_V3_APPROVAL_FIXTURES/no-allowance/grants.json"
 export XONE_V3_RESET_GRANTS="$XONE_V3_APPROVAL_FIXTURES/reset-allowance/grants.json"
-python3.11 -B integration/tools/acceptance/v3_approval_handoff.py "$XONE_V3_APPROVAL_GRANTS" --resets "$XONE_V3_RESET_GRANTS" &&
+export XONE_V3_USDC_GRANTS="$XONE_V3_APPROVAL_FIXTURES/usdc-no-allowance/grants.json"
+export XONE_V3_USDC_RESET_GRANTS="$XONE_V3_APPROVAL_FIXTURES/usdc-reset-allowance/grants.json"
+python3.11 -B integration/tools/acceptance/v3_approval_handoff.py "$XONE_V3_APPROVAL_GRANTS" \
+  --resets "$XONE_V3_RESET_GRANTS" --usdc "$XONE_V3_USDC_GRANTS" --usdc-resets "$XONE_V3_USDC_RESET_GRANTS" &&
 python3.11 -B integration/tools/acceptance/tests/test_v3_approval_handoff.py
 ```
 
