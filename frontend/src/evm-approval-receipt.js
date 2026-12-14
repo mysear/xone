@@ -1,13 +1,14 @@
 import {request,timedPreflight,pinnedReader,tokenQuantity,rpcInteger,validHash,headerPins,receiptIdentity,checkDirectAncestry,
-  readV3BlockReceipts,checkEvmBlockReceipts} from './evm-wallet.js?v=direct-v2-allowance';
+  readV3BlockReceipts,checkEvmBlockReceipts,routerAllowanceKey} from './evm-wallet.js?v=direct-v2-allowance';
 import {encodeBlockTransaction,sameExecutionHeader,checkInclusion} from './evm-block-transactions.js';
 import {evmHeaderHash} from './evm-block-roots.js';
-import {directReceiptFields} from './direct-v2-receipt.js?v=direct-v2-allowance';
+import {directReceiptFields,directApprovalKey} from './direct-v2-receipt.js?v=direct-v2-allowance';
+import {verifyEvmContractProof,verifyEvmStorageProof} from './evm-account-proof.js?v=direct-v2-proxy';
 import {approvalOpCharges} from './direct-v2-op-fees.js';
 import {opFeeFields} from './v3-op-fees.js';
 import {verifyEvmSigner} from './evm-signer.js';
 import {keccak256,v3WireHash} from './keccak.js';
-import {encodeTransactionTemplate} from './model.js?v=direct-v2-allowance';
+import {encodeTransactionTemplate,routerBalanceProofRequired} from './model.js?v=direct-v2-allowance';
 
 const word=n=>BigInt(n).toString(16).padStart(64,'0');
 const topic=keccak256('0x'+Array.from('Approval(address,address,uint256)',c=>c.charCodeAt(0).toString(16)).join(''));
@@ -92,10 +93,22 @@ async function priorBlock(blockAt,previous,pkg,hash){
   return block;
 }
 
-async function allowance(provider,{token,owner,spender},header){
-  const result=await pinnedReader(provider,header.hash)('eth_call',
-    {to:token,data:'0xdd62ed3e'+word(owner)+word(spender)});
-  return String(tokenQuantity(result));
+async function allowance(provider,pkg,header,check){
+  const {chainKey,token,owner,spender}=pkg,{stateRoot}=header;
+  const pinned=pinnedReader(provider,header.hash);
+  const [result,account]=await Promise.all([
+    pinned('eth_call',{to:token,data:'0xdd62ed3e'+word(owner)+word(spender)}),
+    pinned('eth_getProof',token,[])
+  ]);
+  check();
+  const value=tokenQuantity(result),codeHash=account.codeHash;
+  verify(verifyEvmContractProof(stateRoot,token,account,codeHash));
+  const key=routerBalanceProofRequired(chainKey)?routerAllowanceKey(chainKey,token,codeHash,owner,spender):
+    await directApprovalKey({chainKey,token,owner,spender},codeHash,stateRoot,pinned,check);
+  const proof=await pinned('eth_getProof',token,[key]);
+  check();
+  verify(verifyEvmStorageProof(stateRoot,token,proof,codeHash,new Map([[key,value]])));
+  return String(value);
 }
 
 async function inspect(provider,pkg,transactionHash,previous,pair,check){
@@ -163,8 +176,8 @@ async function inspect(provider,pkg,transactionHash,previous,pair,check){
       validHash(head.hash) && evmHeaderHash(chainId,head)===head.hash &&
       (number===height)===(head.hash===block.hash) && (number===height+1n)===(head.parentHash===block.hash));
     check();
-    const blockAllowance=await allowance(provider,pkg,block);
-    const currentAllowance=number===height?blockAllowance:await allowance(provider,pkg,head);
+    const blockAllowance=await allowance(provider,pkg,block,check);
+    const currentAllowance=number===height?blockAllowance:await allowance(provider,pkg,head,check);
     const canonical=await blockAt(block.number);
     verify(sameExecutionHeader(block,canonical));
     if(number!==height)verify(sameExecutionHeader(head,await blockAt(head.number)));
@@ -275,7 +288,7 @@ async function inspectPair(providers,pkg,hash,previous,finalized,check){
     await walk(p,common,latest,16n);
     if(mined){
       // A newer head may already have consumed the shared allowance.
-      if(end>low)verify(await allowance(p,pkg,latest)===result.currentAllowance);
+      if(end>low)verify(await allowance(p,pkg,latest,check)===result.currentAllowance);
       await canonical(p,inclusion);
     }
     await canonical(p,low);

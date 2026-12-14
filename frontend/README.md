@@ -125,6 +125,8 @@ DirectV2、Router02 和 Pancake V3 的交易准备只被 `EVM_APPROVAL_REQUIRED`
 
 Ethereum、BSC 及本地测试链 31337 支持受 EIP-155 保护的传统交易和类型 1、2 交易。Base 的 Jovian 和 Optimism 的 Jovian、Karst 规则下仅支持类型 2 授权交易，升级块除外。页面核对收录块首笔 L1 属性交易、签名交易字节及回执费率，缺少所需证据时核账停止。节点需支持完整区块、历史回执和按区块哈希读取合约状态。
 
+核账节点还需支持按区块哈希调用 `eth_getProof`。页面分别对照收录块和最新观测块的状态根，核验卖币合约的代码哈希，以及付款人给指定授权对象的额度存储槽。双节点复核使用两端共同观测的高度。Base 和 Optimism 的 USDC 还会核对代理指向及实现合约的代码哈希。未识别的代币版本、缺少证明或证明与 `allowance` 查询不一致时，页面停止核账。
+
 #### 本地复验授权调用
 
 从仓库根目录运行。先将 `XONE_GRID_REPORTS` 指向已有的[三链 V2 归档报告目录](../integration/README.md#三链-v2-单池执行回放)。需要本机 Chrome、Playwright 和 `integration/.runtime/stable-reference` 中的 ethers 与 Ganache。可用 `PLAYWRIGHT_MODULE` 指定 Playwright 模块目录。
@@ -157,6 +159,8 @@ Ethereum、BSC 及本地测试链 31337 支持受 EIP-155 保护的传统交易�
 ```
 
 浏览器脚本将 DirectV2 的下载结果写入 `$XONE_BROWSER_OUTPUT/approvals.json`。VM 脚本在本地 Shanghai 环境执行 12 组归零和限额授权调用，使用 BSC、Base 和 Optimism 归档代币运行码，Optimism 使用测试地址映射。账户、授权对象、资金和初始额度均受控。此项只验证调用与合约运行码的兼容性，未验证主网部署，实际操作仍须在归零确认后重新取价。
+
+授权核账用例对 Optimism 的测试地址映射执行拒绝检查，另用该网络登记的代币地址构造隔离账本，验证归零、限额授权和费用。Pancake V3 下载测试使用模拟代币地址，核账正例单独使用 BSC 登记的 WBNB。测试未向公网提交交易。
 
 ### DirectV2 单池预检与下载
 

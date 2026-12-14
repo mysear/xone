@@ -115,7 +115,31 @@ try{
   assert(covered.includes(node.block.hash) && covered.includes('共同观测额度 '+pkg.amount));
   peer.mode='absent';
   assert(!(await query('核账未通过')).includes('SUCCESS'));
-  peer.mode='mined';
+  assert.deepEqual([...node.unexpected,...peer.unexpected,...unexpected],[]);
+  const ethereum=approval(1);
+  node=ledger(ethereum,'changed');
+  peer=ledger(ethereum,'changed');
+  await upload(ethereum);
+  await field('Terms').filter({hasText:ethereum.chainKey}).waitFor();
+  await field('Hash').fill(node.hash);
+  const changed=await query('SUCCESS');
+  assert(changed.includes('收录块末额度 '+ethereum.amount+' · 共同观测额度 17'));
+  assert(node.reads.includes('eth_getProof') && peer.reads.includes('eth_getProof'));
+  // The witness still agrees with both eth_call values and every header.
+  // A broken allowance proof must clear the earlier successful observation.
+  const read=peer.request;
+  let tampered=false;
+  peer.request=async req=>{
+    const value=await read(req);
+    if(req.method!=='eth_getProof'||!req.params[1].length||req.params[2].blockHash!==peer.head.hash)return value;
+    const invalid=structuredClone(value);
+    invalid.storageProof[0].proof=[];
+    tampered=true;
+    return invalid;
+  };
+  const rejected=await query('核账未通过');
+  assert(tampered && !rejected.includes('SUCCESS') && !rejected.includes('共同观测额度'));
+  peer.request=read;
   // A changed endpoint must cancel a blocked witness read and clear consent.
   hold=Promise.withResolvers();
   const started=page.waitForRequest(endpoint);
@@ -130,5 +154,5 @@ try{
   assert(!await field('WitnessEnabled').isChecked() && !await field('Finalized').isChecked());
   assert.equal(await status.textContent(),'');
   assert.deepEqual([...node.unexpected,...peer.unexpected,...unexpected],[]);
-  console.log('Expired approval: single and dual reads, reorg, finalized coverage, divergence and cancellation passed.');
+  console.log('Expired approval: single and dual reads, reorg, allowance proofs, finalized coverage, divergence and cancellation passed.');
 }finally{await browser.close();}

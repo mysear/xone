@@ -2,7 +2,8 @@
 // export. No RPC server receives a signed transaction or a signing request.
 import assert from 'node:assert/strict';
 import {createRequire} from 'node:module';
-import {sealBlock} from './direct-v2-block.js';
+import {accountState,sealBlock} from './direct-v2-block.js';
+import {baseTokens} from './direct-v2-codes.js';
 import {opDeposit} from './direct-v2-deposit.js';
 import {receiptFees} from './direct-v2-ledger.js';
 
@@ -13,16 +14,63 @@ const abi=new u.Interface(['function approve(address,uint256)','function allowan
   'event Approval(address indexed owner,address indexed spender,uint256 amount)']);
 const quantity=n=>'0x'+BigInt(n).toString(16);
 const word=n=>u.hexZeroPad(quantity(n),32);
+const weth='0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2';
+const wbnb='0xbb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c';
+const usdt='0x55d398326f99059ff775485246999027b3197955';
+const opUsdc='0x0b2c639c533813f4aa9d7837caf62653d097ff85';
+const localToken='0x'+'12'.repeat(20);
 export function approval(chain=56,pancake=false){
-  const token='0x'+'12'.repeat(20),spender=pancake?'0x1b81d678ffb9c0263b24a97847620c99d213eb14':'0x'+'34'.repeat(20);
+  const token=({1:weth,56:wbnb,10:opUsdc,8453:baseTokens.usdc,31337:localToken})[chain];
+  const spender=pancake?'0x1b81d678ffb9c0263b24a97847620c99d213eb14':'0x'+'34'.repeat(20);
   return {action:'APPROVE',chainKey:'evm:'+chain,owner,token,spender,amount:'89',
     requiredInput:'89',observedAllowance:'0',quoteId:'ab'.repeat(32),quoteBlockHash:word(8),
     preparationHash:'cd'.repeat(32),bindingHash:'ef'.repeat(32),
     executionAdapterVersion:pancake?'pancake-v3/bsc-official-swap-router-single-1':
-      chain===56?'direct-v2/1':'uniswap-v2-router02/1.1.0-beta.0',
+      [56,8453,10].includes(chain)?'direct-v2/1':'uniswap-v2-router02/1.1.0-beta.0',
     blockHash:word(9),blockNumber:'10',expiresAtMs:1600000000000,
     transaction:{chainId:quantity(chain),from:owner,to:token,value:'0x0',data:abi.encodeFunctionData('approve',[spender,89])},
     signed:false,submitted:false};
+}
+
+// The synthetic state commits the deployed code hashes directly. Keep slot
+// indices and runtime pins independent of the wallet's layout selector.
+const layouts=new Map([
+  [weth,[4,'0xd0a06b12ac47863b5c7be4185c2deaad1c61557033f56c7d4ea74429cbb25e23']],
+  [localToken,[2,'0x476f12a64f633ace0a770407de65dce50d3eb237c70815536cb36c92cb1dc697']],
+  [wbnb,[4,'0xb7d84205eaaf83ce7b3940c6beaad6d22790255e34a9a2b486aa8cdfff118fe6']],
+  [usdt,[2,'0x97a48aa4c129657440dafdacd4c836389734d28cc4a0ca7403e68da660a74a59']],
+  [baseTokens.weth,[4,'0x8a3a1f6a9f9dce633117adee5b458245835a8645a8c8726a26382a4622508b1c']],
+  [baseTokens.usdc,[10,'0xa6705a10bb756b5dea144591118be77d7af0c3eee3bf2dfe2583dcb0364fefab',
+    baseTokens.implementation,'0x11b75a237997ab8328f65b2d5a55c10f0346d0a175741ed42ddf4f2c66b9e873']],
+  [opUsdc,[10,'0xaad43333d28e146557f1c682e8a4226743fb231fdd00a577512233bd9e920008',
+    '0xded3b9a8dbedc2f9cb725b55d0e686a81e6d06dc','0x24c6e8b8e0aaea31861e014c15e9da1564402d3512eb474d46def8e8bb2b2259']]
+]);
+
+function allowanceState({chainKey,token,spender},value,height){
+  // Base and Optimism deploy distinct WETH runtimes at the same address.
+  const [index,hash,implementation,logicHash]=chainKey==='evm:10' && token===baseTokens.weth?
+    [4,'0x779bbf2a738ef09d961c945116197e2ac764c1b39304b2b4418cd4e42668b173']:
+    layouts.get(token)??[4,u.keccak256('0x6001')];
+  const slot=(address,base)=>u.keccak256(u.defaultAbiCoder.encode(['address','uint256'],[address,base]));
+  const slots=[[slot(spender,slot(owner,index)),BigInt(value)]];
+  const contracts=[[token,slots,null,hash]];
+  if(implementation){
+    slots.push([baseTokens.pointer,BigInt(implementation)]);
+    contracts.push([implementation,[],null,logicHash]);
+  }
+  // A distinct unrelated account keeps proofs from adjacent roots non-interchangeable.
+  contracts.push(['0x0000000000000000000000000000000000000040',[[word(1),height]],'0x6000']);
+  const trie=accountState(u,owner,'0x4',1000000n,contracts);
+  return {stateRoot:trie.stateRoot,value:word(value),proof(address,keys){
+    const account=[trie.sell,trie.buy].find(a=>a.address===address);
+    assert(account);
+    const storageProof=keys.map(key=>{
+      const entry=account.storageProof.find(row=>row.key===key);
+      assert(entry);
+      return entry;
+    });
+    return structuredClone({...account,storageProof});
+  }};
 }
 
 function seal(chain,b,txs,rows){
@@ -67,13 +115,16 @@ export function ledger(pkg=approval(),fault=''){
   const event=abi.encodeEventLog(abi.getEvent('Approval'),[owner,fault==='spender'?token:spender,
     fault==='amount'?100:amount]);
   const reverted=fault==='revert';
+  const value=reverted?pkg.observedAllowance:amount;
+  const mined=allowanceState(pkg,value,height);
+  const latest=allowanceState(pkg,fault==='changed'?17:value,height+1n);
   const log={...event,address:token,logIndex:'0x0',removed:false,transactionHash:hash,
     transactionIndex:shared.transactionIndex,blockNumber:shared.blockNumber};
   const row={...shared,transactionHash:hash,status:reverted?'0x0':'0x1',gasUsed:quantity(46000),
     cumulativeGasUsed:quantity(46000),contractAddress:null,effectiveGasPrice:fault==='fee'?'0x6':'0x5',
     logs:reverted||fault==='missing'?[]:[log]};
   const block={number:shared.blockNumber,parentHash:moved?sibling.hash:pkg.blockHash,timestamp:quantity(time+Number(moved)),
-    baseFeePerGas:'0x3',gasLimit:quantity(30000000),gasUsed:row.gasUsed,stateRoot:word(55),transactions:[hash]};
+    baseFeePerGas:'0x3',gasLimit:quantity(30000000),gasUsed:row.gasUsed,stateRoot:mined.stateRoot,transactions:[hash]};
   const transactions=[tx],rows=[row];
   if(op){
     const fees=receiptFees(wire),deposit=opDeposit(block,fees);
@@ -87,7 +138,7 @@ export function ledger(pkg=approval(),fault=''){
   }
   seal(network,block,transactions,rows);
   const head={...block,number:quantity(height+1n),timestamp:quantity(time+Number(moved)+1),parentHash:block.hash,
-    stateRoot:word(56),gasUsed:'0x0',transactions:[]};
+    stateRoot:latest.stateRoot,gasUsed:'0x0',transactions:[]};
   seal(network,head,[],[]);
   const allowance=abi.encodeFunctionData('allowance',[owner,spender]);
   const state={hash,block,head,tx,row,mode:'mined',canonical:'original',priorReads:0,reads:[],unexpected:[],async request({method,params}){
@@ -120,14 +171,16 @@ export function ledger(pkg=approval(),fault=''){
       assert.equal(arg,block.hash);
       return rows;
     }
-    if(method==='eth_call'){
+    if(method==='eth_call'||method==='eth_getProof'){
+      const pin=method==='eth_call'?option:params[2];
+      assert.equal(pin.requireCanonical,true);
+      if(![head.hash,block.hash,...Array.from(state.extensions.values(),b=>b.hash)].includes(pin.blockHash) && fault!=='pin')
+        throw Object.assign(Error('unknown block'),{code:-32000});
+      const snapshot=pin.blockHash===block.hash?mined:latest;
+      if(method==='eth_getProof')return snapshot.proof(arg,option);
       assert.equal(arg.to,token);
       assert.equal(arg.data,allowance);
-      assert.equal(option.requireCanonical,true);
-      if(![head.hash,block.hash,...Array.from(state.extensions.values(),b=>b.hash)].includes(option.blockHash) && fault!=='pin')
-        throw Object.assign(Error('unknown block'),{code:-32000});
-      if(reverted)return word(pkg.observedAllowance);
-      return word(fault==='changed' && option.blockHash===head.hash?17:amount);
+      return snapshot.value;
     }
     state.unexpected.push(method);
     throw Error('unexpected wallet request');
@@ -139,7 +192,7 @@ export function ledger(pkg=approval(),fault=''){
   state.finalized=block;
   state.extensions=new Map();
   state.forkHead=()=>{
-    head.stateRoot=word(12345);
+    head.timestamp=quantity(BigInt(head.timestamp)+1n);
     seal(network,head,[],[]);
   };
   // Extend a local fork with independently RLP-sealed empty headers. The
@@ -148,7 +201,7 @@ export function ledger(pkg=approval(),fault=''){
     for(let i=0;i<count;i++){
       const parent=state.tip;
       const child={...parent,parentHash:parent.hash,number:quantity(BigInt(parent.number)+1n),
-        timestamp:quantity(BigInt(parent.timestamp)+1n),stateRoot:word(BigInt(parent.stateRoot)+1n)};
+        timestamp:quantity(BigInt(parent.timestamp)+1n)};
       seal(network,child,[],[]);
       state.extensions.set(child.number,child);
       state.tip=child;

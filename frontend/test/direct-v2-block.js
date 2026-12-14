@@ -82,10 +82,10 @@ export function accountState(utils,address,nonce,funds,tokens){
   const {keccak256,RLP}=utils;
   const accounts=[{address,nonce,balance:'0x'+funds.toString(16),codeHash:keccak256('0x'),
     storageHash:keccak256('0x80'),storageProof:[]}];
-  for(const [token,slots,runtime] of tokens){
+  for(const [token,slots,runtime,codeHash=keccak256(runtime)] of tokens){
     const tree=secureTrie(utils,slots.filter(([,n])=>n!==0n).map(([k,n])=>[k,RLP.encode(bytes(n))]));
     const storageProof=slots.map(([key,n])=>({key,value:'0x'+n.toString(16),proof:tree.proof(key)}));
-    accounts.push({address:token,nonce:'0x1',balance:'0x0',codeHash:keccak256(runtime),
+    accounts.push({address:token,nonce:'0x1',balance:'0x0',codeHash,
       storageHash:tree.root,storageProof});
   }
   const state=secureTrie(utils,accounts.map(a=>[a.address,

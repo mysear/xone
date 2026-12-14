@@ -20,12 +20,38 @@ const file=process.env.XONE_APPROVAL_RECEIPT_INPUT;
 const review=(node,pkg,previous)=>reviewApprovalReceipt(node,pkg,node.hash,()=>true,previous);
 const witness=(a,b,pkg,previous=null,finalized=true)=>
   reviewApprovalWitness(a,b,pkg,a.hash,()=>true,previous,finalized);
-test('all 24 browser approvals retain the exact payer, amount and call after expiry',{skip:!file},async()=>{
-  const {ledger}=await import('./evm-approval-receipt-fixture.mjs');
+test('all 24 browser approvals bind signed calls and require a known token deployment',{skip:!file},async()=>{
+  const {approval,ledger}=await import('./evm-approval-receipt-fixture.mjs');
+  const {baseTokens}=await import('./direct-v2-codes.js');
   const packages=JSON.parse(await readFile(file,'utf8'));
   assert.equal(packages.length,24);
-  for(const pkg of packages){
-    assert.deepEqual(validateApprovalPackage(pkg),pkg);
+  const opTokens=new Map([
+    ['0x55d398326f99059ff775485246999027b3197955',approval(10).token],
+    ['0xbb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c',baseTokens.weth]
+  ]);
+  let unsupported=0;
+  for(const exported of packages){
+    assert.deepEqual(validateApprovalPackage(exported),exported);
+    let pkg=exported;
+    if(exported.chainKey==='evm:10'){
+      // The OP preparation mock uses BSC addresses and synthetic token code.
+      // Its signed call can be included but has no known OP allowance layout.
+      const token=opTokens.get(exported.token);
+      assert(token);
+      const unknown=ledger(exported);
+      await assert.rejects(review(unknown,exported));
+      assert(unknown.reads.includes('eth_getProof'));
+      assert.deepEqual(unknown.unexpected,[]);
+      await assert.rejects(witness(unknown,ledger(exported),exported));
+      unsupported++;
+      // Exercise each reset/grant and its OP fees separately on a controlled
+      // ledger with the OP USDC or WETH deployment and the same calldata.
+      pkg={...exported,token,transaction:{...exported.transaction,to:token}};
+      assert.deepEqual(validateApprovalPackage(pkg),pkg);
+      const reverted=await review(ledger(pkg,'revert'),pkg);
+      assert.equal(reverted.status,'REVERTED');
+      assert.equal(reverted.currentAllowance,pkg.observedAllowance);
+    }
     const node=ledger(pkg),result=await review(node,pkg);
     assert.equal(result.status,'SUCCESS');
     assert.equal(result.transactionHash,node.hash);
@@ -55,6 +81,75 @@ test('all 24 browser approvals retain the exact payer, amount and call after exp
       await assert.rejects(witness(peer,node,pkg));
     }
     assert.deepEqual(node.unexpected,[]);
+  }
+  assert.equal(unsupported,8);
+});
+
+test('approval allowance binds both observed heights to the token and its allowance slot',{skip:!file},async()=>{
+  const {approval,ledger}=await import('./evm-approval-receipt-fixture.mjs');
+  const {baseTokens}=await import('./direct-v2-codes.js');
+  const fake='0x'+'fe'.repeat(32);
+  for(const pkg of [approval(1),approval(31337),approval(56),approval(56,true),approval(10),approval(8453)]){
+    const honest=ledger(pkg,'changed');
+    const result=await witness(honest,ledger(pkg,'changed'),pkg);
+    assert.equal(result.blockAllowance,pkg.amount);
+    assert.equal(result.currentAllowance,'17');
+    assert.equal(result.allowanceChanged,true);
+    const unpinned=ledger(pkg),serve=unpinned.request;
+    let ignored=false;
+    unpinned.request=async req=>{
+      if(req.method==='eth_getProof' && ![unpinned.block.hash,unpinned.head.hash].includes(req.params[2].blockHash)){
+        ignored=true;
+        return serve({...req,params:[req.params[0],req.params[1],{blockHash:unpinned.block.hash,requireCanonical:true}]});
+      }
+      return serve(req);
+    };
+    await assert.rejects(review(unpinned,pkg));
+    assert(ignored);
+    const proxy=pkg.chainKey==='evm:10'||pkg.chainKey==='evm:8453';
+    for(const [target,fault] of [['block','code'],['block','key'],['block','path'],['head','value'],
+      ['head','crossHeight'],['head','call'],['tip','path'],...(proxy?[['head','logic'],['block','pointer']]:[])]){
+      const bad=ledger(pkg,'changed'),read=bad.request;
+      if(target==='tip')bad.extend();
+      const hash=bad[target].hash;
+      let changed=false;
+      bad.request=async req=>{
+        const value=await read(req);
+        if(req.params.at(-1)?.blockHash!==hash)return value;
+        if(fault==='call' && req.method==='eth_call'){
+          changed=true;
+          return fake;
+        }
+        if(req.method!=='eth_getProof')return value;
+        if(fault==='logic' && req.params[0]!==pkg.token){
+          changed=true;
+          return {...value,codeHash:fake};
+        }
+        if(req.params[0]!==pkg.token || !req.params[1].length)return value;
+        const clone=structuredClone(value),slot=clone.storageProof[0];
+        if((slot.key===baseTokens.pointer)!==(fault==='pointer'))return value;
+        if(fault==='code')clone.codeHash=fake;
+        else if(fault==='key')slot.key=fake;
+        else if(fault==='pointer')slot.value='0x1';
+        else if(fault==='value')slot.value='0x10';
+        else if(fault==='path')slot.proof=[];
+        else if(fault==='crossHeight'){
+          changed=true;
+          return read({...req,params:[pkg.token,req.params[1],{blockHash:bad.block.hash,requireCanonical:true}]});
+        }else return value;
+        changed=true;
+        return clone;
+      };
+      const reason=[pkg.chainKey,target,fault].join(' ');
+      if(target!=='tip'){
+        await assert.rejects(review(bad,pkg),undefined,reason);
+        assert(changed,reason);
+        changed=false;
+      }
+      await assert.rejects(witness(honest,bad,pkg),undefined,reason);
+      assert(changed,reason);
+      assert.deepEqual(bad.unexpected,[]);
+    }
   }
 });
 

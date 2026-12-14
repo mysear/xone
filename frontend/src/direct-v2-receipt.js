@@ -33,26 +33,42 @@ function checkTokenRuntime(chainId,token,codeHash){
   return version;
 }
 
-// The administrator's digest for the proxy alone cannot identify the logic
-// running behind it. Check the fixed deployment even without a balance layout.
+// A proxy code hash alone cannot identify its active implementation.
+async function proveImplementation(version,stateRoot,pinned,check){
+  const {token,implementation,implementationCode,hash}=version;
+  const [proof,logic]=await Promise.all([
+    pinned('eth_getProof',token,[pointer]),pinned('eth_getProof',implementation,[])
+  ]);
+  check();
+  verify(verifyEvmStorageProof(stateRoot,token,proof,hash,new Map([[pointer,BigInt(implementation)]])) &&
+    verifyEvmContractProof(stateRoot,implementation,logic,implementationCode));
+}
+
 export async function checkDirectTokenVersion(chainId,token,code,stateRoot,pinned,check){
   const codeHash=v3WireHash(code);
   const version=checkTokenRuntime(chainId,token,codeHash);
   if(!version?.implementation)return codeHash;
-  const {implementation,implementationCode,hash:usdcCode}=version;
-  const [proof,logic,runtime]=await Promise.all([
-    pinned('eth_getProof',token,[pointer]),pinned('eth_getProof',implementation,[]),
-    pinned('eth_getCode',implementation)
+  const [runtime]=await Promise.all([
+    pinned('eth_getCode',version.implementation),proveImplementation(version,stateRoot,pinned,check)
   ]);
   check();
-  verify(verifyEvmStorageProof(stateRoot,token,proof,usdcCode,new Map([[pointer,BigInt(implementation)]])) &&
-    verifyEvmContractProof(stateRoot,implementation,logic,implementationCode) &&
-    v3WireHash(runtime)===implementationCode);
+  verify(v3WireHash(runtime)===version.implementationCode);
   return codeHash;
 }
 
 // eth_getProof takes physical keys; the storage trie hashes those keys again.
 const mappingSlot=(owner,slot)=>keccak256('0x'+word(owner)+word(slot));
+
+// Standalone approval files carry no trusted pool configuration. Only a
+// recorded deployment can identify the allowance slot on these networks.
+export async function directApprovalKey(pkg,codeHash,stateRoot,pinned,check){
+  const {chainKey,token,owner,spender}=pkg;
+  const version=directTokenVersion(chainKey,token,codeHash);
+  verify(version && version.hash===codeHash);
+  if(version.implementation)await proveImplementation(version,stateRoot,pinned,check);
+  return mappingSlot(spender,mappingSlot(owner,version.allowanceSlot));
+}
+
 function tokenLayout(chainId,token,meta,codeHash){
   const layouts=meta.tokenStorageLayouts,layout=layouts?.[token];
   verify(layout && Object.keys(layouts).length===2 && Object.keys(layout).length===3 &&
