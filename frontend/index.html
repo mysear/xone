@@ -354,6 +354,7 @@
       <summary>Router02 外部交易核账</summary>
       <div id="router02BroadcastHistory" hidden></div>
       <p class="details">刷新或报价过期后仍可使用。请切换钱包到交易网络，选择原核账包并填入下载时另存的摘要和交易哈希。文件仅在本地读取，请勿上传签名原文。</p>
+      <p class="details">若原交易未见回执，页面会核对付款人的交易序号。若发现仅调整费用上限的同序号替换交易，还会查询其回执和收付，单独显示替换结果。该结果不证明原交易成交或替换交易已达到最终性。</p>
       <label>Router02 核账包（JSON）<input id="router02ReceiptFile" type="file" accept=".json,application/json" /></label>
       <label>原核账包摘要（SHA-256）<input id="router02ExpectedHash" autocomplete="off" spellcheck="false" /></label>
       <label>交易哈希<input id="router02ReceiptHash" placeholder="0x…" autocomplete="off" spellcheck="false" /></label>

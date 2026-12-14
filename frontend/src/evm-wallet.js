@@ -1211,7 +1211,7 @@ const maxPendingAdvance=16n;
 // A nonce increase alone cannot identify a replacement. Search at most the
 // last 16 candidate blocks and their parents, without crossing the quote.
 const maxReplacementBlocks=16n;
-async function inspectMissingEvmReceipt(provider,template,hash,check,observe,anchor,origin,anchors,block,proofChain){
+async function inspectMissingEvmReceipt(provider,template,hash,check,observe,anchor,origin,anchors,block,proofChain,reviewReplacement){
   const {transaction:t,transactionContext:c}=template;
   const [roots,accounts,transactions]=proofChain?await Promise.all([
     import('./evm-block-roots.js'),import('./evm-account-proof.js'),import('./evm-block-transactions.js')
@@ -1273,9 +1273,12 @@ async function inspectMissingEvmReceipt(provider,template,hash,check,observe,anc
       const prior=await readNonce(parent);
       verify(prior<=nonce);
       if(prior===expected){
-        const {findReplacement}=await import('./direct-v2-replacement.js');
+        const {findReplacement,findReplacementCall}=await import('./direct-v2-replacement.js');
         check();
-        return findReplacement(provider,child,{chainId:proofChain,from:t.from,nonce:quantity(expected)},hash,check);
+        const payer={chainId:proofChain,from:t.from,nonce:quantity(expected)};
+        if(reviewReplacement)return findReplacementCall(provider,child,payer,hash,check,t);
+        const reference=await findReplacement(provider,child,payer,hash,check);
+        return reference && {reference};
       }
       child=parent;
       nonce=prior;
@@ -1284,6 +1287,7 @@ async function inspectMissingEvmReceipt(provider,template,hash,check,observe,anc
   }
   const other=proofChain && first.nonce>expected?await replacement():null;
   check();
+  const repriced=other?.repriced?await reviewReplacement(other.reference):null;
   let previous=head;
   async function follow(last,low){
     check();
@@ -1316,6 +1320,17 @@ async function inspectMissingEvmReceipt(provider,template,hash,check,observe,anc
       }
     }
     checkSameV3Header(last,parent);
+    if(repriced){
+      const {transactionHash,blockNumber}=other.reference;
+      const [canonical,receipt,tx]=await Promise.all([block(BigInt(blockNumber)),
+        request(provider,'eth_getTransactionReceipt',[transactionHash]),
+        request(provider,'eth_getTransactionByHash',[transactionHash])]);
+      check();
+      verify(transactions.sameExecutionHeader(repriced.mined,canonical) &&
+        encodeTransactionTemplate(canonical.transactions)===encodeTransactionTemplate(repriced.mined.transactions) &&
+        receiptIdentity(receipt,['logsBloom'])===receiptIdentity(repriced.receipt,['logsBloom']) &&
+        encodeTransactionTemplate(tx)===encodeTransactionTemplate(repriced.tx));
+    }
     previous=last;
   }
   await follow(await latest(),start);
@@ -1326,8 +1341,9 @@ async function inspectMissingEvmReceipt(provider,template,hash,check,observe,anc
   checkSameV3Header(anchor,reference);
   if(proofChain)verify(transactions.sameExecutionHeader(anchor,reference));
   const result={status:'PENDING',hash,observation:first.observation};
-  if(other)result.replacement=other;
-  return {result,receipt,start,follow,nonce:first.nonce};
+  if(other)result.replacement=other.reference;
+  if(repriced)result.replacementReceipt=repriced.result;
+  return {result,receipt,start,follow,nonce:first.nonce,repriced};
 }
 
 // The header at height H also commits to the hash at H-1. Pin both so a
@@ -1357,7 +1373,7 @@ function ethereumRouter(template,quote){
 
 // Both swap routers need the same canonical chain checks. Keep the execution
 // audit between the first read and the final canonicality check.
-async function inspectEvmReceipt(provider,template,quote,hash,check,observe,proof,audit){
+async function inspectEvmReceipt(provider,template,quote,hash,check,observe,proof,audit,reviewReplacement){
   const {transaction:t,transactionContext:c}=template;
   verify(validHash(hash));
   check();
@@ -1382,9 +1398,12 @@ async function inspectEvmReceipt(provider,template,quote,hash,check,observe,proo
   check();
   const ethereum=ethereumRouter(template,quote);
   if(receipt===null){
+    // A replacement must already be mined in the authenticated nonce
+    // crossing block. Never recursively look for another replacement.
+    verify(reviewReplacement!==null);
     // Standard V3 carries the chain ID in its verified signing context.
     const proofChain=template.directV2 || ethereum?quantity(c.chain_id):null;
-    return inspectMissingEvmReceipt(provider,template,hash,check,observe,anchor,origin,anchors,block,proofChain);
+    return inspectMissingEvmReceipt(provider,template,hash,check,observe,anchor,origin,anchors,block,proofChain,reviewReplacement);
   }
   const number=rpcInteger(receipt.blockNumber);
   verify(number>height && validHash(receipt.blockHash) && receipt.transactionHash===hash &&
@@ -1447,7 +1466,7 @@ async function inspectEvmReceipt(provider,template,quote,hash,check,observe,proo
     mined.transactions.every((id,i)=>canonical.transactions[i]===id));
   const result={...settlement,hash,blockHash:mined.hash,blockNumber:String(number),
     transactionIndex:String(index),transactionCount:mined.transactions.length};
-  return {result,receipt,mined,rows,before,after};
+  return {result,receipt,mined,rows,before,after,tx};
 }
 
 async function inspectV3Receipt(provider,template,quote,chain,hash,check,observe){
@@ -1700,8 +1719,17 @@ function reviewRouter02Providers(providers,archive,hash,current,previous){
     }
     check();
     const {reviewRouter02Block}=await import('./router02-receipt.js');
-    const inspect=(provider,observe)=>inspectEvmReceipt(provider,template,q,hash,check,observe,proof,({tx,receipt,mined,rows,before,after},observeWire)=>
-      reviewRouter02Block(p,q,hash,tx,receipt,mined,rows,before,after,observeWire));
+    const inspect=(provider,observe)=>{
+      const audit=(id,repriced)=>({tx,receipt,mined,rows,before,after},observeWire)=>
+        reviewRouter02Block(p,q,id,tx,receipt,mined,rows,before,after,observeWire,repriced);
+      const replacement=async reference=>{
+        const id=reference.transactionHash;
+        const matched=await inspectEvmReceipt(provider,template,q,id,check,observe,proof,audit(id,true),null);
+        verify(matched.result.blockHash===reference.blockHash && matched.result.blockNumber===reference.blockNumber);
+        return matched;
+      };
+      return inspectEvmReceipt(provider,template,q,hash,check,observe,proof,audit(hash,false),replacement);
+    };
     if(providers.length===1) return (await inspect(providers[0])).result;
     return inspectEvmWitness(providers,template,q,hash,prior,check,inspect);
   });
@@ -1795,11 +1823,15 @@ async function inspectEvmWitness(providers,template,quote,hash,previous,check,in
   // disagreement about both absolute balances or the surrounding transfers.
   verify(encodeTransactionTemplate(result)===encodeTransactionTemplate(right.result) &&
     identify(right.receipt)===identity);
-  if(mined){
-    verify(['before','after'].every(phase=>Object.keys(left[phase]).every(k=>left[phase][k]===right[phase][k])) &&
-      left.rows.length===right.rows.length &&
-      left.rows.every((row,i)=>identify(row)===identify(right.rows[i])));
-  }else verify(left.nonce===right.nonce);
+  if(!mined)verify(left.nonce===right.nonce);
+  if(mined || left.repriced){
+    // A matched replacement has its own receipts and balances. Its inclusion
+    // must never be used as a finalized checkpoint for the missing original.
+    const a=left.repriced??left,b=right.repriced??right;
+    verify(['before','after'].every(phase=>Object.keys(a[phase]).every(k=>a[phase][k]===b[phase][k])) &&
+      a.rows.length===b.rows.length &&
+      a.rows.every((row,i)=>identify(row)===identify(b.rows[i])));
+  }
   const block=(provider,tag)=>request(provider,'eth_getBlockByNumber',[tag,false]);
   const canonical=async(provider,height)=>{
     const header=await block(provider,quantity(height));

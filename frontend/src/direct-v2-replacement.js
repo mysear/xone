@@ -9,7 +9,7 @@ function verify(ok){
 // The caller has proved that the EOA nonce crossed the expected value in
 // this block. A crossing alone is not evidence of a signed replacement:
 // e.g. EIP-7702 can also advance an authority's nonce.
-export async function findReplacementCall(provider,header,{chainId,from,nonce},hash,check){
+export async function findReplacementCall(provider,header,{chainId,from,nonce},hash,check,original){
   const block=structuredClone(header);
   check();
   verify(block.transactions.length>0 && block.transactions.length<=4096 && !block.transactions.includes(hash));
@@ -39,8 +39,17 @@ export async function findReplacementCall(provider,header,{chainId,from,nonce},h
   const parity=legacy?((BigInt(tx.v)-27n)&1n):BigInt(tx.yParity??tx.v);
   verify(tx.hash!==hash && (!legacy || tx.yParity==null || tx.yParity==='0x'+parity.toString(16)));
   verifyEvmSigner(encodeBlockTransaction(chainId,tx,true),from,parity,BigInt(tx.r),BigInt(tx.s));
-  return {reference:{transactionHash:tx.hash,blockNumber:String(BigInt(block.number)),blockHash:block.hash},
+  const result={reference:{transactionHash:tx.hash,blockNumber:String(BigInt(block.number)),blockHash:block.hash},
     to:tx.to,value:tx.value,input:tx.input};
+  if(original){
+    // Only fee caps can change. A self-transfer, a different gas limit,
+    // or an access list is still a replacement, but not a repriced swap.
+    result.repriced=tx.type==='0x2' && tx.type===original.type && tx.chainId===original.chainId &&
+      tx.to===original.to && tx.input===original.data && tx.value===original.value && tx.gas===original.gas &&
+      Array.isArray(tx.accessList) && !tx.accessList.length &&
+      (tx.maxFeePerGas!==original.maxFeePerGas || tx.maxPriorityFeePerGas!==original.maxPriorityFeePerGas);
+  }
+  return result;
 }
 
 export async function findReplacement(provider,header,payer,hash,check){

@@ -1,5 +1,6 @@
 import {keccak256} from './keccak.js';
-import {verifyPreparedSigner,v3ReceiptWire} from './model.js';
+import {verifyPreparedSigner,v3ReceiptWire,v3SigningWire} from './model.js';
+import {verifyEvmSigner} from './evm-signer.js';
 import {checkEvmBlockReceipts,checkEvmBlockBalances} from './evm-wallet.js';
 
 const topic=text=>keccak256('0x'+Array.from(text,c=>c.charCodeAt(0).toString(16)).join(''));
@@ -20,6 +21,10 @@ function integer(value,bits=64){
 // The caller supplies a previously verified preparation and signed hash.
 // Reconstruct the signed bytes, including the access list and fee caps.
 export async function checkedType2Fee(p,hash,tx,r,block,observeWire){
+  return checkFee(p,hash,tx,r,block,observeWire,false);
+}
+
+async function checkFee(p,hash,tx,r,block,observeWire,feeReplacement){
   const t=p.transaction;
   const index=integer(r.transactionIndex),height=integer(block.number);
   verify(digest(hash) && digest(block.hash) && height>0n && Array.isArray(block.transactions) &&
@@ -28,11 +33,13 @@ export async function checkedType2Fee(p,hash,tx,r,block,observeWire){
   verify([tx,r].every(x=>x.type==='0x2' && x.from===t.from && x.to===t.to &&
     x.blockHash===block.hash && x.blockNumber===block.number && x.transactionIndex===r.transactionIndex) &&
     r.transactionHash===hash && tx.hash===hash && r.contractAddress===null && ['0x0','0x1'].includes(r.status));
-  verify(['type','chainId','nonce','gas','maxFeePerGas','maxPriorityFeePerGas','value'].every(k=>tx[k]===t[k]) &&
+  const feesChanged=tx.maxFeePerGas!==t.maxFeePerGas || tx.maxPriorityFeePerGas!==t.maxPriorityFeePerGas;
+  verify(feesChanged===feeReplacement &&
+    ['type','chainId','nonce','gas','value'].every(k=>tx[k]===t[k]) &&
     tx.value==='0x0' && tx.input===t.data && (tx.data==null || tx.data===t.data) &&
     Array.isArray(tx.accessList) && !tx.accessList.length && tx.authorizationList==null &&
     tx.blobVersionedHashes==null && tx.maxFeePerBlobGas==null);
-  const cap=integer(t.maxFeePerGas,256),tip=integer(t.maxPriorityFeePerGas,256),base=integer(block.baseFeePerGas,256);
+  const cap=integer(tx.maxFeePerGas,256),tip=integer(tx.maxPriorityFeePerGas,256),base=integer(block.baseFeePerGas,256);
   const effective=base+tip<cap?base+tip:cap;
   const used=integer(r.gasUsed),cumulative=integer(r.cumulativeGasUsed),total=integer(block.gasUsed);
   verify(base<=cap && tip<=cap && integer(r.effectiveGasPrice,256)===effective && integer(tx.gasPrice,256)===effective &&
@@ -41,10 +48,15 @@ export async function checkedType2Fee(p,hash,tx,r,block,observeWire){
   const v=integer(tx.v);
   verify(v<=1n && (tx.yParity==null || integer(tx.yParity)===v) &&
     [tx.r,tx.s].every(x=>typeof x==='string' && /^0x[0-9a-f]{1,64}$/.test(x)));
-  const transactionContext={chain_id:t.chainId,nonce:t.nonce,gas_limit:t.gas,
-    gas_price:t.maxFeePerGas,max_priority_fee_per_gas:t.maxPriorityFeePerGas};
-  const wire=v3ReceiptWire({transaction:t,transactionContext},v,tx.r,tx.s);
-  await verifyPreparedSigner(p,hash,wire);
+  const envelope={transaction:t,transactionContext:{chain_id:t.chainId,nonce:t.nonce,gas_limit:t.gas,
+    gas_price:tx.maxFeePerGas,max_priority_fee_per_gas:tx.maxPriorityFeePerGas}};
+  const wire=v3ReceiptWire(envelope,v,tx.r,tx.s);
+  if(feeReplacement){
+    // Only the replacement's own signature can authorize its new fee caps.
+    // Never treat it as a signature over the original preparation.
+    verify(p.ready===true && keccak256(wire)===hash);
+    verifyEvmSigner(v3SigningWire(envelope),t.from,v,BigInt(tx.r),BigInt(tx.s));
+  }else await verifyPreparedSigner(p,hash,wire);
   if(observeWire) observeWire(wire);
   return used*effective;
 }
@@ -87,6 +99,10 @@ function amountsFromLogs(r,router,caller,recipient,tokens,edges,exactOut){
 // Checks the signed transaction and events. Canonical chain membership and
 // balance deltas must still be checked independently by the caller.
 export async function reviewRouter02Receipt(p,q,hash,tx,r,block,observeWire){
+  return reviewReceipt(p,q,hash,tx,r,block,observeWire,false);
+}
+
+async function reviewReceipt(p,q,hash,tx,r,block,observeWire,feeReplacement){
   const t=p.transaction,b=q.executionBinding,exactOut=q.kind==='EXACT_OUT';
   verify(p.executionAdapterVersion==='uniswap-v2-router02/1.1.0-beta.0' && p.quoteId===q.quoteId &&
     p.quoteKind===q.kind && p.planHash===q.planHash && p.executionBindingHash===q.executionBindingHash &&
@@ -104,7 +120,7 @@ export async function reviewRouter02Receipt(p,q,hash,tx,r,block,observeWire){
   const args=exactOut?[q.buyAmount,limit]:[limit,minimum];
   verify(limit===BigInt(exactOut?q.maxSellAmount:q.sellAmount) && minimum>0n &&
     t.data===(exactOut?'0x8803dbee':'0x38ed1739')+[...args,160,b.recipient,deadline,tokens.length,...tokens].map(word).join(''));
-  const feeWei=String(await checkedType2Fee(p,hash,tx,r,block,observeWire));
+  const feeWei=String(await checkFee(p,hash,tx,r,block,observeWire,feeReplacement));
   if(r.status==='0x0'){
     verify(Array.isArray(r.logs) && r.logs.length===0);
     return {status:'REVERTED',spent:'0',received:'0',unusedInput:String(limit),feeWei,amounts:[]};
@@ -119,8 +135,8 @@ export async function reviewRouter02Receipt(p,q,hash,tx,r,block,observeWire){
 
 // The caller supplies the ordered receipts and snapshots at the parent and
 // mined block. Only the signed transaction contributes to the trade amounts.
-export async function reviewRouter02Block(p,q,hash,tx,receipt,block,rows,before,after,observeWire){
-  const result=await reviewRouter02Receipt(p,q,hash,tx,receipt,block,observeWire);
+export async function reviewRouter02Block(p,q,hash,tx,receipt,block,rows,before,after,observeWire,feeReplacement=false){
+  const result=await reviewReceipt(p,q,hash,tx,receipt,block,observeWire,feeReplacement);
   const index=Number(integer(receipt.transactionIndex));
   checkEvmBlockReceipts(block,rows,receipt,index);
   verify(rows.every((r,i)=>address(r.from) && (i===index || r.from!==p.transaction.from)));
@@ -130,5 +146,7 @@ export async function reviewRouter02Block(p,q,hash,tx,receipt,block,rows,before,
   }
   checkEvmBlockBalances(rows,q.executionBinding,before,after,integer(p.transaction.nonce),
     BigInt(result.feeWei),{spent:BigInt(result.spent),received:BigInt(result.received)});
+  if(feeReplacement)Object.assign(result,{inputLimit:p.inputLimit,
+    maxFeePerGas:String(BigInt(tx.maxFeePerGas)),maxPriorityFeePerGas:String(BigInt(tx.maxPriorityFeePerGas))});
   return {...result,transactionIndex:String(index),transactionCount:rows.length};
 }

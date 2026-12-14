@@ -7,6 +7,7 @@ import {evmHeaderHash} from '../src/evm-block-roots.js';
 import {reviewApprovalReceipt,reviewApprovalWitness,validateApprovalPackage} from '../src/evm-approval-receipt.js';
 import {signRouter02Wallet,router02ReviewPackage,reviewRouter02WalletReceipt,reviewRouter02Witness} from '../src/evm-wallet.js';
 import {rebuild} from './router02-settle-vm.mjs';
+import {reviewRepricedSwap} from './router02-repriced-swap.mjs';
 
 const ganache=createRequire(import.meta.url)('../../integration/.runtime/stable-reference/node_modules/ganache');
 const word=n=>BigInt(n).toString(16).padStart(64,'0');
@@ -136,7 +137,7 @@ export async function createApprovalVm(pathCase,allowance){
       grant={hash,blockHash:receipt.blockHash,allowanceAfter:amount,feeWei,nonce:String(count)};
       return {...grant};
     }
-    async function swap({info,p,q,fields,chain,fees}){
+    async function swap({info,p,q,fields,chain,fees},display){
       assert.match(info.api,/^http:\/\/127\.0\.0\.1:\d+$/);
       assert.equal(q.snapshotRef.block.hash,grant.blockHash);
       assert.equal(p.transaction.from,from);
@@ -170,6 +171,10 @@ export async function createApprovalVm(pathCase,allowance){
       const balances=()=>Promise.all([tokens(sell,from),tokens(pathCase.path.at(-1),pathCase.recipient),balance()]);
       const [sold,bought,native]=await balances();
       assert.equal(String(native),state.payerBalance);
+      const replacement=await reviewRepricedSwap({rpc,reader,archive,balances,approved,display,
+        expired:count===BigInt(pathCase.transaction_context.nonce)+2n});
+      assert.deepEqual(await balances(),[sold,bought,native]);
+      assert.equal(await approved(),p.inputLimit);
       assert.equal(await rpc('eth_getTransactionByHash',hash),null);
       assert.equal(await rpc('eth_getTransactionCount',from,'pending'),hex(count));
       assert.equal((await block('latest')).hash,head.hash);
@@ -193,7 +198,7 @@ export async function createApprovalVm(pathCase,allowance){
       assert.equal(await approved(),allowanceAfter);
       const pair=await reviewRouter02Witness(reader(),reader(),archive,hash,()=>true);
       for(const key of Object.keys(result))assert.deepEqual(pair[key],result[key]);
-      return {hash,blockHash:mined.hash,status,nonce:String(count),spent,received,feeWei,allowanceAfter};
+      return {hash,blockHash:mined.hash,status,nonce:String(count),spent,received,feeWei,allowanceAfter,replacement};
     }
     return {state,request,execute,refresh,swap,close:()=>vm.disconnect()};
   }catch(error){

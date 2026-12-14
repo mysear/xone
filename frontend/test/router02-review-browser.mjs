@@ -22,6 +22,7 @@ function checkPending(text,mode,source,view){
     assert(text.includes(source+'暂无原交易回执。'+pendingMessages[mode]+' '+tx.hash));
     assert(text.includes('区块 '+BigInt(block.number)+' · '+block.hash));
     assert(text.includes('不能据此认定原交易成交'));
+    assert.doesNotMatch(text,/替换交易 (SUCCESS|REVERTED)/);
   }else assert(text.includes(source+'暂无回执，'+pendingMessages[mode]));
   assert(text.includes('避免重复提交'));
 }

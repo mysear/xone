@@ -4,13 +4,14 @@ import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
 import {once} from 'node:events';
 import {createServer} from 'node:http';
+import {createHash} from 'node:crypto';
 import {mkdtemp,readFile,rm,writeFile} from 'node:fs/promises';
 import {createRequire} from 'node:module';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
 import {fileURLToPath} from 'node:url';
-import {parseQuoteResponse} from '../src/model.js';
+import {encodeTransactionTemplate,parseQuoteResponse} from '../src/model.js';
 import {createApprovalVm} from './router02-approval-vm.mjs';
 
 const root=fileURLToPath(new URL('../../',import.meta.url));
@@ -241,6 +242,42 @@ async function withRouter(c,vm,dir,step,work){
   }
 }
 
+async function displayReplacement(browser,api,node,archive,r){
+  const page=await browser.newPage({locale:'zh-CN',serviceWorkers:'block'});
+  try{
+    await page.goto(origin+'/?api='+encodeURIComponent(api));
+    await page.uncheck('#autoQuote');
+    await page.uncheck('#autoRefresh');
+    await page.exposeFunction('readReplacement',async req=>{
+      try{return await node.request(req);}
+      catch(error){
+        if(error.code===-32000)return 'unknownBlock';
+        throw error;
+      }
+    });
+    await page.evaluate(()=>{
+      window.ethereum={on(){},removeListener(){},async request(req){
+        const result=await window.readReplacement(req);
+        if(result==='unknownBlock')throw Object.assign(Error('unknown block'),{code:-32000});
+        return result;
+      }};
+    });
+    const buffer=Buffer.from(encodeTransactionTemplate(archive));
+    await page.click('#router02Receipt summary');
+    await page.setInputFiles('#router02ReceiptFile',{name:'review.json',mimeType:'application/json',buffer});
+    await page.fill('#router02ExpectedHash',createHash('sha256').update(buffer).digest('hex'));
+    await page.fill('#router02ReceiptHash',archive.transactionHash);
+    await page.click('#router02ReceiptCheck');
+    await page.locator('#router02ReceiptCheck:enabled').waitFor();
+    const text=await page.textContent('#router02ReceiptStatus');
+    for(const part of [archive.transactionHash,'PENDING',r.hash,'替换交易 '+r.status,'实耗 '+r.spent,
+      '实收 '+r.received,'输入上限 '+r.inputLimit,'剩余授权 '+r.allowanceAfter,
+      '替换交易执行费 '+r.feeWei+' wei','每 Gas 费用上限 '+r.maxFeePerGas+' wei',
+      '优先费上限 '+r.maxPriorityFeePerGas+' wei','不能据此认定原交易成交'])
+      assert(text.includes(part),text);
+  }finally{await page.close();}
+}
+
 async function run(browser,c,allowance,dir){
   const vm=await createApprovalVm(c,allowance);
   try{
@@ -277,7 +314,7 @@ async function run(browser,c,allowance,dir){
       const {p,q}=build;
       assert(!quotes.has(q.quoteId));
       assert.equal(p.inputLimit,approvals.at(-1).amount);
-      const receipt=await vm.swap(build);
+      const receipt=await vm.swap(build,displayReplacement.bind(null,browser,info.api));
       assert.equal(receipt.nonce,String(nonce));
       assert.equal(receipt.status,'SUCCESS');
       assert.equal(receipt.spent,q.consumedIn);

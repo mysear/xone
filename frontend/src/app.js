@@ -2262,8 +2262,16 @@ function pendingSummary(result,witness){
   const source=witness?'双节点':'钱包节点';
   if(result.replacement){
     const {transactionHash,blockNumber,blockHash}=result.replacement;
-    return ' · '+source+'暂无原交易回执。已核验同一付款人和 nonce 的另一笔签名交易 '+transactionHash+
+    const detail=' · '+source+'暂无原交易回执。已核验同一付款人和 nonce 的另一笔签名交易 '+transactionHash+
       ' · 区块 '+blockNumber+' · '+blockHash+'。未独立验证最终性，不能据此认定原交易成交。请核对钱包记录，避免重复提交。';
+    const r=result.replacementReceipt;
+    if(!r)return detail;
+    return detail+'\n以下仅为调整费用后的替换交易结果。替换交易 '+r.status+
+      (r.status==='SUCCESS'?' 执行成功':' 已回滚，仍会扣除执行费')+
+      ' · 输入上限 '+r.inputLimit+' · 实耗 '+r.spent+' · 实收 '+r.received+
+      '（各自代币最小单位） · 收录块末剩余授权 '+r.allowanceAfter+'（卖币最小单位）'+
+      ' · 替换交易执行费 '+r.feeWei+' wei · 每 Gas 费用上限 '+r.maxFeePerGas+
+      ' wei · 优先费上限 '+r.maxPriorityFeePerGas+' wei';
   }
   const detail=result.observation==='SEEN_PENDING'?'已查到匹配的待打包交易':
     result.observation==='NONCE_CONSUMED'?'未查到该交易，付款人的链上 nonce 已超过本笔 nonce。无法确认交易是否被替换或成交':
