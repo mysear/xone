@@ -18,12 +18,12 @@ const save=(dir,name,value)=>fs.writeFileSync(path.join(dir,name),JSON.stringify
 const coinbase='0x000000000000000000000000000000000000beef';
 const quantity=n=>BigInt(n).toString();
 
-async function prepare(dir,g,id,fork,initialApproval,previous){
+async function prepare(dir,g,id,fork,seedAllowance,previous){
   const provider=new ethers.providers.Web3Provider(g);
   const captured={};
   const write=(key,value)=>{captured[key]=value;};
   const setup=previous?await previous.recapture(write):
-    await bank(provider,{checkBuild:true,split:false,beneficiary:coinbase,initialApproval,write});
+    await bank(provider,{checkBuild:true,split:false,beneficiary:coinbase,seedAllowance,write});
   const bundle=captured['bundle.json'],pools=captured['pools.json'];
   const {fixture,transaction_context:ctx}=bundle;
   const {state_anchor:h,execution_environment:e}=fixture;
@@ -69,7 +69,7 @@ async function prepare(dir,g,id,fork,initialApproval,previous){
   return {setup,pool:pools.find(p=>p.fee_numerator===3000),env:e};
 }
 
-async function run(dir,binary,id,fork,initialApproval=true){
+async function run(dir,binary,id,fork,seedAllowance){
   fs.mkdirSync(dir);
   const {parseQuoteResponse,v3BuildMatches}=await import('../../../frontend/src/model.js');
   const {checkPortableV3Wallet,checkUnapprovedV3Quote,mineV3Grant,settleGrantedV3}=
@@ -124,7 +124,7 @@ async function run(dir,binary,id,fork,initialApproval=true){
     return {chain,http,simulator,child};
   }
   try{
-    const initial=await prepare(dir,g,id,fork,initialApproval);
+    const initial=await prepare(dir,g,id,fork,seedAllowance);
     const {setup,pool}=initial;
     const {from:caller,recipient,tokens}=setup;
     const original=await openApi(dir,pool);
@@ -140,32 +140,29 @@ async function run(dir,binary,id,fork,initialApproval=true){
       assert.deepEqual(quote.executionBinding.touchedPoolIds,[pool.pool_id]);
       const endpoint=()=>'/v1/quotes/'+quote.quoteId+'/build';
       let evidence,grantedApi;
-      if(!initialApproval){
-        // Fresh deployment, not an allowance override on a simulated swap.
-        // Only try building after the independent quote review has succeeded.
+      async function approveAndRequote(observedAllowance,nextDir){
         const spender=setup.router.address.toLowerCase();
-        assert((await sell.allowance(caller,spender)).isZero());
-        const approval=await checkUnapprovedV3Quote({g,quote,chain,spender});
+        const allowance=async()=>String(await sell.allowance(caller,spender));
+        assert.equal(await allowance(),observedAllowance);
+        const approval=await checkUnapprovedV3Quote({g,quote,chain,spender,observedAllowance});
+        assert.equal(approval.action,observedAllowance==='0'?'APPROVE':'RESET');
         const failed=await http(endpoint(),{checkV3LocalSimulation:true},422);
         assert.equal(failed.error,'SIMULATION_FAILED');
         assert(!failed.transaction && !failed.buildHash);
-        assert((await sell.allowance(caller,spender)).isZero());
+        assert.equal(await allowance(),observedAllowance);
         const block=quote.snapshotRef.block;
         const anchor={quoteId:quote.quoteId,blockHash:block.hash,blockNumber:String(block.number_or_slot)};
-        const grant=await mineV3Grant({g,approval});
+        const grant=await mineV3Grant({g,approval,quote,chain});
         assert.equal(BigInt(grant.blockNumber),BigInt(anchor.blockNumber)+1n);
         const {parentHash}=await rpc('eth_getBlockByHash',grant.blockHash,false);
         assert.equal(parentHash,anchor.blockHash);
-        assert.equal((await sell.allowance(caller,spender)).toString(),approval.amount);
-        evidence={mode,sellToken,buyToken,approval,buildError:failed.error,anchor,
-          grant:{...grant,parentHash,...await receiptGas(grant.hash,grant.blockHash,grant.feeWei),status:'SUCCESS'},
-          publicTransactionsSubmitted:false};
+        assert.equal(await allowance(),approval.amount);
+        const gas=await receiptGas(grant.hash,grant.blockHash,grant.feeWei);
 
-        // The first worker only knows the unapproved snapshot. Capture the
-        // new nonce, token storage and gas schedule from this same ledger.
-        const nextDir=path.join(dir,mode+'-'+sellToken);
-        fs.mkdirSync(nextDir);
-        const fresh=await prepare(nextDir,g,id,fork,false,setup);
+        // Each worker sees one snapshot. Read the new nonce, allowance and
+        // gas schedule after each mined call before obtaining the next quote.
+        if(grantedApi)await stop(grantedApi.child);
+        const fresh=await prepare(nextDir,g,id,fork,seedAllowance,setup);
         assert.equal(fresh.pool.pool_id,pool.pool_id);
         env=fresh.env;
         grantedApi=await openApi(nextDir,fresh.pool);
@@ -180,6 +177,25 @@ async function run(dir,binary,id,fork,initialApproval=true){
         for(const key of ['kind','consumedIn','grossBuyAmount','maxSellAmount','minBuyAmount'])
           assert.equal(next[key],quote[key]);
         quote=next;
+        return {approval,buildError:failed.error,anchor,grant:{...grant,parentHash,...gas,status:'SUCCESS'}};
+      }
+      if(seedAllowance!==undefined){
+        const nextDir=path.join(dir,mode+'-'+sellToken);
+        fs.mkdirSync(nextDir);
+        evidence={mode,sellToken,buyToken,publicTransactionsSubmitted:false};
+        if(seedAllowance!=='0'){
+          const resetDir=path.join(nextDir,'reset');
+          fs.mkdirSync(resetDir);
+          evidence.reset=await approveAndRequote(seedAllowance,resetDir);
+          assert.equal(evidence.reset.approval.amount,'0');
+        }
+        Object.assign(evidence,await approveAndRequote('0',nextDir));
+        if(evidence.reset){
+          assert.equal(BigInt(evidence.grant.nonce),BigInt(evidence.reset.grant.nonce)+1n);
+          assert.equal(evidence.approval.requiredInput,evidence.reset.approval.requiredInput);
+          assert.notEqual(evidence.approval.preparationHash,evidence.reset.approval.preparationHash);
+          assert.notEqual(quote.quoteId,evidence.reset.anchor.quoteId);
+        }
       }
       const build=await http(endpoint(),{checkV3LocalSimulation:true});
       assert.equal(build.simulatorVersion,simulator);
@@ -286,12 +302,14 @@ async function main(){
   const [out,binary]=process.argv.slice(2).map(p=>path.resolve(p));
   fs.mkdirSync(out);
   if(process.env.XONE_V3_APPROVAL_FIXTURES){
-    const dir=path.join(process.env.XONE_V3_APPROVAL_FIXTURES,'no-allowance');
-    fs.mkdirSync(path.dirname(dir),{recursive:true});
-    const grants=await run(dir,binary,1,'cancun',false);
-    assert.equal(new Set(grants.map(r=>r.mode+'/'+r.sellToken)).size,4);
-    save(dir,'grants.json',grants);
-    console.log('V3 zero allowance, grant receipt, fresh quote and mined swap verified',grants.length);
+    fs.mkdirSync(process.env.XONE_V3_APPROVAL_FIXTURES,{recursive:true});
+    for(const [name,seed] of [['no-allowance','0'],['reset-allowance','1']]){
+      const dir=path.join(process.env.XONE_V3_APPROVAL_FIXTURES,name);
+      const grants=await run(dir,binary,1,'cancun',seed);
+      assert.equal(new Set(grants.map(r=>r.mode+'/'+r.sellToken)).size,4);
+      save(dir,'grants.json',grants);
+      console.log('V3',name,'grant receipt, fresh quote and mined swap verified',grants.length);
+    }
   }
   const rows=[];
   for(const [id,fork] of [[1,'cancun'],[137,'polygon-v3-local'],[43114,'avalanche-v3-local']]){

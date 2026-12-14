@@ -3,6 +3,7 @@ from copy import deepcopy
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from grid_parity import read
@@ -124,6 +125,80 @@ class ApprovalHandoffTest(unittest.TestCase):
             row['approval']['transaction']['data'] = '0x095ea7b3'
             with self.assertRaises(ValueError):
                 verify_row(row)
+
+
+@unittest.skipUnless(os.getenv('XONE_V3_RESET_GRANTS'), 'requires local V3 resets')
+class ResetHandoffTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        grants = Path(os.environ['XONE_V3_RESET_GRANTS'])
+        cls.directory = grants.parent
+        cls.rows, _ = read(grants)
+        cls.totals = verify(cls.rows, cls.directory, True)
+
+    def test_reset_totals(self):
+        for row, (mode, sell, approval, swap, total) in zip(self.rows, self.totals):
+            self.assertEqual((mode, sell), (row['mode'], row['sellToken']))
+            self.assertEqual(approval, int(row['reset']['grant']['feeWei']) + int(row['grant']['feeWei']))
+            self.assertEqual(swap, int(row['swap']['feeWei']))
+            self.assertEqual(total, approval + swap)
+        with self.assertRaises(ValueError):
+            verify(self.rows, self.directory)
+
+    def test_reset_required_and_bound(self):
+        for original in self.rows:
+            for section, key, value in (
+                ('approval', 'action', 'APPROVE'), ('approval', 'amount', '1'),
+                ('approval', 'observedAllowance', '0'), ('approval', 'requiredInput', '1'),
+                ('approval', 'transaction', original['approval']['transaction']),
+                ('approval', 'preparationHash', original['approval']['preparationHash']),
+                ('grant', 'nonce', original['grant']['nonce']), ('grant', 'feeWei', '1'),
+                ('grant', 'status', 'REVERTED'), ('grant', 'hash', original['swap']['hash']),
+                ('grant', 'blockHash', original['grant']['blockHash']),
+            ):
+                with self.subTest(section=section, key=key, mode=original['mode']):
+                    row = deepcopy(original)
+                    row['reset'][section][key] = value
+                    with self.assertRaises(ValueError):
+                        verify_row(row, True)
+            row = deepcopy(original)
+            row['reset']['anchor']['quoteId'] = row['reset']['approval']['quoteId'] = row['anchor']['quoteId']
+            with self.assertRaises(ValueError):
+                verify_row(row, True)
+            del row['reset']
+            with self.assertRaises(ValueError):
+                verify_row(row, True)
+
+    def test_shared_reset_only_with_same_token(self):
+        for count in (1, 2):
+            rows = deepcopy(self.rows)
+            matching = [r for r in rows if r['sellToken'] == rows[0]['sellToken']]
+            other = next(r for r in rows if r['sellToken'] != rows[0]['sellToken'])
+            for row in matching[:count]:
+                row['reset']['grant']['hash'] = other['reset']['grant']['hash']
+                verify_row(row, True)
+            with self.assertRaises(ValueError):
+                verify(rows, self.directory, True)
+
+    def test_intermediate_state(self):
+        row = self.rows[0]
+        branch = self.directory / (row['mode'] + '-' + row['sellToken'])
+        for path in (self.directory, branch / 'reset', branch):
+            for field in ('balance', 'allowance'):
+                def corrupted(name):
+                    bundle, raw = read(name)
+                    if name == path / 'bundle.json':
+                        accounts = bundle['fixture']['accounts']
+                        if field == 'balance':
+                            payer = next(a for a in accounts if a['address'] == row['approval']['owner'])
+                            payer['balance'] = str(int(payer['balance']) + 1)
+                        else:
+                            token = next(a for a in accounts if a['address'] == row['sellToken'])
+                            token['storage'] = []
+                    return bundle, raw
+                with self.subTest(path=path, field=field), patch('v3_approval_handoff.read', corrupted):
+                    with self.assertRaisesRegex(ValueError, 'captured'):
+                        verify(self.rows, self.directory, True)
 
 
 if __name__ == '__main__':

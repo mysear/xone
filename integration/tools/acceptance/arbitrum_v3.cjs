@@ -40,7 +40,9 @@ const sourceFee = BigInt('0x1314470');
 const posterGas = 321n;
 
 async function bank(provider,{checkBuild:withEvents=checkBuild,split:useSplit=split,write=save,beneficiary=sequencer,
-  initialApproval=true}={}) {
+  seedAllowance}={}) {
+  const approvalFlow=seedAllowance!==undefined;
+  if(approvalFlow)assert(withEvents && ['0','1'].includes(seedAllowance));
   const pins = require('../reference/v3-exact-out/source-pins.json');
   const core = 'v3-staker/node_modules/@uniswap/v3-core';
   const factoryArtifact = artifact(core,'UniswapV3Factory',pins.uniswap.factory_artifact_sha256);
@@ -61,8 +63,8 @@ async function bank(provider,{checkBuild:withEvents=checkBuild,split:useSplit=sp
  }`:'contract ApprovedToken is ReferenceToken {';
   const source = helpers + `
 ${tokenBase}
- mapping(address=>mapping(address=>uint256)) public allowance;${initialApproval?'':'\n event Approval(address indexed owner,address indexed spender,uint256 value);'}
- function approve(address to,uint256 n) external returns(bool){allowance[msg.sender][to]=n;${initialApproval?'':'emit Approval(msg.sender,to,n);'}return true;}
+ mapping(address=>mapping(address=>uint256)) public allowance;${approvalFlow?'\n event Approval(address indexed owner,address indexed spender,uint256 value);':''}
+ function approve(address to,uint256 n) external returns(bool){allowance[msg.sender][to]=n;${approvalFlow?'emit Approval(msg.sender,to,n);':''}return true;}
  function transferFrom(address from,address to,uint256 n) external returns(bool){
    require(allowance[from][msg.sender]>=n && balanceOf[from]>=n && balanceOf[to]+n>=balanceOf[to]);
    allowance[from][msg.sender]-=n;balanceOf[from]-=n;balanceOf[to]+=n;${withEvents?'emit Transfer(from,to,n);':''}return true;
@@ -100,7 +102,7 @@ ${tokenBase}
   assert.notEqual(addr(pools.get(500)),addr(pools.get(3000)));
   for (const token of tokens) {
     await mined(token.mint(from,'1000000000'));
-    if(initialApproval)await mined(token.approve(addr(router),'1000000000'));
+    if(seedAllowance!=='0')await mined(token.approve(addr(router),seedAllowance??'1000000000'));
   }
 
   const deployed={from,recipient,tokens,router,sell,buy,pools,factory,beneficiary};

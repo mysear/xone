@@ -46,14 +46,16 @@ async function checkPolicy(build,quote,chain){
 
 // No template, execution trace or simulated allowance exists on this ledger.
 // Translate EIP-1898 pins to the height of the actual Ganache quote block.
-export async function checkUnapprovedV3Quote({g,quote,chain,spender}){
+export async function checkUnapprovedV3Quote({g,quote,chain,spender,observedAllowance='0'}){
   const rpc=(method,...params)=>g.request({method,params});
   assert.match(await rpc('web3_clientVersion'),/^Ganache\//i);
   assert.equal(await rpc('eth_chainId'),'0x1');
   const {caller,sellToken}=quote.executionBinding,anchor=quote.snapshotRef.block;
   const limit=quote.kind==='EXACT_IN'?quote.sellAmount:quote.maxSellAmount;
+  assert(BigInt(observedAllowance)>=0n && BigInt(observedAllowance)<BigInt(limit));
+  const reset=observedAllowance!=='0',amount=reset?'0':limit;
   const data=new utils.Interface(['function approve(address,uint256) returns (bool)'])
-    .encodeFunctionData('approve',[spender,limit]);
+    .encodeFunctionData('approve',[spender,amount]);
   const proofs=new Set();
   let calls=0;
   const wallet={async request({method,params=[]}){
@@ -78,9 +80,10 @@ export async function checkUnapprovedV3Quote({g,quote,chain,spender}){
   }};
   const approval=await reviewV3QuoteApproval(wallet,quote,chain,current);
   assert.deepEqual(validateApprovalPackage(approval),approval);
-  assert.equal(approval.action,'APPROVE');
-  assert.equal(approval.amount,limit);
-  assert.equal(approval.observedAllowance,'0');
+  assert.equal(approval.action,reset?'RESET':'APPROVE');
+  assert.equal(approval.requiredInput,limit);
+  assert.equal(approval.amount,amount);
+  assert.equal(approval.observedAllowance,observedAllowance);
   assert.equal(approval.blockHash,anchor.hash);
   assert.deepEqual(approval.transaction,{chainId:'0x1',from:caller,to:sellToken,value:'0x0',data});
   assert.deepEqual(await reviewV3QuoteApproval(wallet,quote,chain,current,
@@ -191,13 +194,20 @@ async function grantLedger(g,owner){
 
 // The isolated wallet selects its own gas and nonce for the exact exported
 // call. Keep the signed transaction in Ganache, never in the report.
-export async function mineV3Grant({g,approval}){
-  const {owner,spender,token,amount,transaction}=validateApprovalPackage(approval);
-  assert.equal(approval.action,'APPROVE');
+export async function mineV3Grant({g,approval,quote,chain}){
+  const {owner,spender,token,amount,transaction,observedAllowance}=validateApprovalPackage(approval);
+  const reset=approval.action==='RESET';
+  assert.equal(approval.quoteId,quote.quoteId);
+  assert.equal(approval.quoteBlockHash,quote.snapshotRef.block.hash);
   assert.equal(approval.chainKey,'evm:1');
   const rpc=await grantLedger(g,owner);
-  const {node,block}=ledgerViews(rpc,1,owner,spender,null,token);
+  const {node,block,allowanceKey}=ledgerViews(rpc,1,owner,spender,null,token);
   assert.equal((await block('latest')).hash,approval.blockHash);
+  const allowance=async()=>{
+    const word=await rpc('eth_getStorageAt',token,allowanceKey,'latest');
+    return word==='0x'?'0':String(BigInt(word));
+  };
+  assert.equal(await allowance(),observedAllowance);
   const balance=async()=>BigInt(await rpc('eth_getBalance',owner,'latest'));
   const count=async()=>BigInt(await rpc('eth_getTransactionCount',owner,'latest'));
   const nonce=await count(),before=await balance();
@@ -208,6 +218,7 @@ export async function mineV3Grant({g,approval}){
   const feeWei=String(BigInt(receipt.gasUsed)*BigInt(receipt.effectiveGasPrice));
   assert.equal(before-await balance(),BigInt(feeWei));
   assert.equal(await count(),nonce+1n);
+  assert.equal(await allowance(),amount);
   const one=await reviewApprovalReceipt(node(),approval,hash,current);
   assert.equal(one.status,'SUCCESS');
   assert.equal(one.feeWei,feeWei);
@@ -218,6 +229,19 @@ export async function mineV3Grant({g,approval}){
   assert.equal(BigInt(blockNumber),BigInt(approval.blockNumber)+1n);
   const both=await reviewApprovalWitness(node(),node(),approval,hash,current,null,true);
   assert.deepEqual(both,{...one,witness:true,coverage:'COVERED',checkpoint:{number:blockNumber,hash:blockHash}});
+  // Rechecking the previous download against the new head must never
+  // reproduce its terms. Only the orchestrator's fresh quote may proceed.
+  const wallet=ledgerViews(rpc,1,owner,spender,quote).node({preflight:true});
+  const rechecked=await reviewV3QuoteApproval(wallet,quote,chain,current,
+    {number:approval.blockNumber,hash:approval.blockHash});
+  if(reset){
+    assert.equal(rechecked.action,'APPROVE');
+    assert.equal(rechecked.amount,approval.requiredInput);
+    assert.equal(rechecked.observedAllowance,'0');
+    assert.equal(rechecked.blockHash,blockHash);
+    assert.notEqual(rechecked.preparationHash,approval.preparationHash);
+    assert.notEqual(rechecked.transaction.data,transaction.data);
+  }else assert.equal(rechecked,null);
   return {hash,blockHash,blockNumber,nonce:String(nonce),feeWei};
 }
 
