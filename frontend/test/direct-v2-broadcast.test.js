@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {broadcastDirectV2Wallet,broadcastRouter02Wallet,broadcastV3Wallet,v3BroadcastHistory} from '../src/evm-wallet.js';
+import {broadcastDirectV2Wallet,broadcastRouter02Wallet,broadcastV3Wallet,v3BroadcastHistory,
+  broadcastPancakeWallet,pancakeBroadcastHistory} from '../src/evm-wallet.js';
 import {submitOnce,readBroadcasts} from '../src/direct-v2-broadcast.js';
 import {router02BroadcastAllowed} from '../src/router02-policy.js';
 
@@ -10,6 +11,7 @@ const archive={preparation:{transaction:tx},transactionHash:hash,block:2n**63n};
 const check=()=>true;
 const router02='uniswap-v2-router02/1.1.0-beta.0';
 const v3='uniswap-v3-swap-router/2';
+const pancake='pancake-v3/bsc-official-swap-router-single-1';
 const prepare=send=>async()=>({archive,recheck:check,send});
 const history=()=>readBroadcasts(check);
 
@@ -108,7 +110,21 @@ test('V3 uses the template context for its reservation and rejects altered archi
   assert.equal(sends,1);
 });
 
-test('V3, Router02 and DirectV2 isolate history but share live and durable nonce reservations',async t=>{
+test('Pancake requires consent, reviewed simulation and deployment approval before wallet access',async t=>{
+  const {rows}=browser(t);
+  const prepared={transaction:tx,executionAdapterVersion:pancake,ready:true};
+  const quote={chainKey:'evm:56',validity:{expiresAtMs:Date.now()+60000}};
+  let requests=0;
+  const provider={request(){requests++;}};
+  for(const [consent,mode] of [[false,'context'],[1,'context'],[true,null],[true,'offline'],[true,'context'],[true,'discovery']]){
+    const simulation=mode?{mode,evidence:{simulationReviewHash:'a'.repeat(64)}}:null;
+    await assert.rejects(broadcastPancakeWallet(provider,{prepared,quote,chain:{},simulation},check,consent,hash,'0x',{},check));
+  }
+  assert.equal(requests,0);
+  assert.equal(rows.size,0);
+});
+
+test('Pancake, V3, Router02 and DirectV2 isolate history but share live and durable nonce reservations',async t=>{
   const {rows}=browser(t);
   const direct='direct-v2/1';
   let preparations=0;
@@ -123,6 +139,7 @@ test('V3, Router02 and DirectV2 isolate history but share live and durable nonce
     });
   };
   const sending=run(router02,'0x2');
+  await assert.rejects(run(pancake,'0x2'),/nonce/);
   await assert.rejects(run(direct,'0x2'),/nonce/);
   await assert.rejects(run(v3,'0x2'),/nonce/);
   const routerRecord=await sending;
@@ -133,8 +150,12 @@ test('V3, Router02 and DirectV2 isolate history but share live and durable nonce
   const v3Record=await run(v3,'0x4');
   await assert.rejects(run(router02,'0x4'),/nonce/);
   await assert.rejects(run(direct,'0x4'),/nonce/);
-  assert.equal(preparations,3);
-  assert.equal(rows.size,3);
+  const pancakeRecord=await run(pancake,'0x5');
+  for(const adapter of [direct,router02,v3,pancake]) await assert.rejects(run(adapter,'0x5'),/nonce/);
+  assert.equal(preparations,4);
+  assert.equal(rows.size,4);
+  assert.deepEqual(await readBroadcasts(check,pancake),[pancakeRecord]);
+  assert.deepEqual(await pancakeBroadcastHistory(),[]);
   assert.deepEqual(await readBroadcasts(check,v3),[v3Record]);
   assert.deepEqual(await readBroadcasts(check,direct),[directRecord]);
   assert.deepEqual(await readBroadcasts(check,router02),[routerRecord]);

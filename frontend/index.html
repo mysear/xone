@@ -154,6 +154,13 @@
               <p class="details">签名前将通过钱包节点复查余额、授权、费用和模拟收付。请核对付款人、收款人和限额。仅请求签名，不广播。</p>
               <label class="auto-refresh"><input id="preparedWalletTrust" type="checkbox" autocomplete="off" disabled /> 我已核对交易和上方 Router 地址，同意钱包签名后将签名原文发送给该 Router 核签</label>
               <button type="button" id="preparedWalletSign" disabled>钱包签名并核签</button>
+              <fieldset id="pancakeBroadcastPanel" hidden>
+                <legend>可选 · 广播已核签登记的 Pancake V3 交易</legend>
+                <p class="details">广播会动用真实资金，失败仍可能扣费。请对照下方交易哈希，确认未通过其他渠道发送。停止等待不能撤回已发送的交易。</p>
+                <label class="auto-refresh"><input id="pancakeBroadcastConsent" type="checkbox" autocomplete="off" disabled /> 我已核对交易条款、哈希和费用，同意在本机保存核账信息，并授权向钱包节点提交一次已核签原文。</label>
+                <button type="button" id="pancakeBroadcast" disabled>广播已登记的真实交易</button>
+                <button type="button" class="secondary" id="pancakeBroadcastCancel">取消并清除原文</button>
+              </fieldset>
             </fieldset>
             <p id="preparedManualReview" class="details" aria-live="polite" hidden></p>
             <label>交易哈希<input id="preparedHash" autocomplete="off" spellcheck="false" maxlength="66" /></label>
@@ -164,6 +171,7 @@
           </details>
           <details id="pancakeReceipt">
             <summary>查询 BSC · Pancake V3 单池回执</summary>
+            <div id="pancakeBroadcastHistory" hidden></div>
             <p class="details">管理员可在报价过期后按交易哈希复查。默认只读，不签名、不广播。</p>
             <label>交易哈希<input id="pancakeHash" autocomplete="off" spellcheck="false" placeholder="0x 开头的 64 位小写十六进制" /></label>
             <label class="auto-refresh"><input type="checkbox" id="pancakeBalances" /> 核对余额和授权</label>

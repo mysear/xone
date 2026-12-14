@@ -5,8 +5,10 @@ import {createRequire} from 'node:module';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {parseQuoteResponse} from '../src/model.js';
+import {keccak256} from '../src/keccak.js';
 import {pancakeWalletProvider} from './pancake-wallet-rpc.js';
 import {pancakeTestSignature} from './pancake-test-signer.mjs';
+import {checkPancakeBroadcast} from './pancake-broadcast-check.mjs';
 
 const {chromium}=createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE||'playwright');
 const frontend=fileURLToPath(new URL('../',import.meta.url));
@@ -33,10 +35,15 @@ for(const mode of ['proof','header','refresh','context','discovery','code','rpc'
   assert.equal(rows.length,4);
   cases.push(...rows.map(row=>({...row,mode})));
 }
+const policy=await readFile(path.join(frontend,'src/pancake-policy.js'),'utf8');
+assert(policy.includes('const approved=[];'));
+const rpc=cases.filter(c=>c.mode==='rpc');
+const broadcastCases=[{...rpc[0],broadcast:'disabled'},...rpc.map(c=>({...c,broadcast:'approved'}))];
+const broadcasts=[];
 const browser=await chromium.launch({headless:true,channel:process.env.XONE_CHROME_CHANNEL||'chrome'});
 const errors=[],results=[];
 try{
-  for(const {chain,request,quote,prepared,evidence,mode,review,verified:verification,registered} of cases){
+  for(const {chain,request,quote,prepared,evidence,mode,review,verified:verification,registered,broadcast} of [...cases,...broadcastCases]){
     const code=mode==='code'||mode==='rpc',discovery=mode==='discovery'||code,context=mode==='context'||discovery,header=mode!=='proof',refresh=mode==='refresh'||context;
     const page=await browser.newPage({viewport:{width:390,height:844},locale:'zh-CN'});
     page.setDefaultTimeout(8000);
@@ -47,7 +54,7 @@ try{
     const {sourceAccountProofs:proof,...plain}=evidence;
     const calls=[];
     const wire=await pancakeTestSignature(prepared);
-    const reviews=[],verifications=[];
+    const reviews=[],verifications=[],receipts=[];
     let reviewed=review && {...review,simulationReviewHash:'0'.repeat(64)};
     let registration=registered;
     let response=plain;
@@ -57,7 +64,12 @@ try{
       const req=route.request(),url=new URL(req.url()),name=url.pathname;
       if(url.origin===origin){
         if(name==='/favicon.ico')return route.fulfill({status:204});
-        if(['/', '/src/app.js','/src/model.js','/src/wallet.js','/src/evm-wallet.js','/src/keccak.js','/src/evm-signer.js','/src/styles.css'].includes(name))
+        if(name==='/src/pancake-policy.js' && broadcast==='approved'){
+          const allow=[{chainKey:quote.chainKey,target:prepared.transaction.to,codeSha256:prepared.binding.executor.code_sha256}];
+          return route.fulfill({contentType:'text/javascript',body:policy.replace('const approved=[];','const approved='+JSON.stringify(allow)+';')});
+        }
+        if(['/', '/src/app.js','/src/model.js','/src/wallet.js','/src/evm-wallet.js','/src/keccak.js','/src/evm-signer.js',
+            '/src/pancake-policy.js','/src/direct-v2-broadcast.js','/src/styles.css'].includes(name))
           return route.fulfill({path:path.join(frontend,name==='/'?'index.html':name)});
         if(name==='/v1/quote-options') return reply(route,{chains:[chain],limits:{maxHops:1}});
         if(req.method()==='POST' && name==='/v1/quotes') return reply(route,quote);
@@ -65,7 +77,14 @@ try{
         if(review && req.method()==='POST' && name===target.replace('simulate-evm','review-evm') &&
             req.headers().authorization==='Bearer local-admin'){
           reviews.push(req.postDataJSON());
-          return reply(route,reviews.length===3?{...review,simulationReviewHash:'0'.repeat(64)}:await reviewed);
+          return reply(route,!broadcast && reviews.length===3?{...review,simulationReviewHash:'0'.repeat(64)}:await reviewed);
+        }
+        if(broadcast && req.method()==='POST' && name==='/v1/transactions/pancake-v3/receipt' &&
+            req.headers().authorization==='Bearer local-admin'){
+          receipts.push(req.postDataJSON());
+          return reply(route,{chainKey:quote.chainKey,transactionHash:keccak256(wire),status:'PENDING',
+            authority:'NODE_OBSERVATION',independentExecutionVerified:false,productionReady:false,
+            swap:registered.tracking.registration.swap,receipt:null});
         }
         if(req.method()==='POST' && name===target.replace('simulate-evm','verify-evm') &&
             req.headers().authorization==='Bearer local-admin'){
@@ -189,6 +208,17 @@ try{
         Object.assign(window.ethereum.head,{hash:c.blockHash,timestamp:hex(c.timestamp),gasLimit:hex(c.gasLimit),
           baseFeePerGas:hex(c.baseFee),mixHash:c.prevrandao,miner:c.coinbase});
       },c);
+      if(broadcast){
+        reviewed=review;
+        const outcome=await checkPancakeBroadcast(page,{
+          approved:broadcast==='approved',quote,prepared,wire,reviews,verifications,receipts,
+          reviewHash:evidence.simulationReviewHash,
+          invalidate:bad=>{reviewed=bad?{...review,simulationReviewHash:'0'.repeat(64)}:review;}
+        });
+        broadcasts.push({kind:quote.kind,forward:request.sellToken===chain.pools[0].token0,outcome});
+        await page.close();
+        continue;
+      }
       await attempt();
       assert.equal(await prompts(),0);
       const reviewBody={simulationReviewHash:evidence.simulationReviewHash};
@@ -290,7 +320,8 @@ try{
     await page.close();
   }
   assert.deepEqual(errors,[]);
-  const report=JSON.stringify({passed:true,intercepted:true,results});
+  assert.equal(broadcasts.length,5);
+  const report=JSON.stringify({passed:true,intercepted:true,results,broadcasts});
   if(process.env.XONE_BROWSER_OUTPUT){
     await mkdir(process.env.XONE_BROWSER_OUTPUT,{recursive:true});
     await writeFile(path.join(process.env.XONE_BROWSER_OUTPUT,'proof-browser.json'),report);

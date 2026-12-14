@@ -844,7 +844,7 @@ async function prepareTrade(reviewFees=false){
   }
 }
 $('prepareButton').addEventListener('click',()=>prepareTrade());
-let preparedPending=null,preparedWallet=null,router02Signing=null;
+let preparedPending=null,preparedWallet=null,router02Signing=null,pancakeSigned=null;
 function preparedReviewMode(){
   const mode=$('pancakeSourceMode').value;
   return !$('pancakeProofOption').hidden && ['context','discovery'].includes(mode)?mode:null;
@@ -888,8 +888,15 @@ function preparedControls(){
   if(consent.disabled) consent.checked=false;
   $('router02Broadcast').disabled=consent.disabled || !consent.checked;
   $('router02SignCancel').textContent=router02Signing?.broadcasting?'停止等待并清除原文':'取消并清除原文';
+  const confirm=$('pancakeBroadcastConsent');
+  $('pancakeBroadcastPanel').hidden=!pancakeSigned;
+  confirm.disabled=!pancakeSigned || !!preparedPending;
+  if(confirm.disabled) confirm.checked=false;
+  $('pancakeBroadcast').disabled=confirm.disabled || !confirm.checked;
+  $('pancakeBroadcastCancel').textContent=pancakeSigned?.sending?'停止等待并清除原文':'取消并清除原文';
 }
 function disconnectPreparedWallet(message=''){
+  discardPancakeSignature();
   const wallet=preparedWallet;
   preparedWallet=null;
   if(wallet?.changed){
@@ -971,6 +978,7 @@ function clearPreparedInputs(){
 }
 for(const id of ['preparedHash','preparedWire','preparedRegister']){
   $(id).addEventListener('input',()=>{
+    discardPancakeSignature();
     discardRouter02Signature();
     $('preparedWalletTrust').checked=false;
     preparedControls();
@@ -1177,6 +1185,7 @@ async function verifyPrepared(wallet){
   const q=state.quote,p=state.preparation,panel=$('preparedVerify'),status=$('preparedStatus');
   const trust=$(wallet?'preparedWalletTrust':'preparedTrust');
   if(!q || !p?.ready || panel.hidden || !panel.open || preparedPending || !trust.checked || trust.disabled) return;
+  discardPancakeSignature();
   const connection=connectionRevision,controller=new AbortController();
   const mode=preparedReviewMode(),evidence=state.independent;
   if(mode && !evidence?.simulationReviewHash) return;
@@ -1236,6 +1245,20 @@ async function verifyPrepared(wallet){
     await checkPreparation(p,q);
     if(!current()) return;
     if(!preparedSignatureMatches(p,hash,response,register?registration:null,reviewHash)) throw new Error();
+    if(wallet && register && mode && response.tracking.status==='REGISTERED'){
+      const allowed=await import('./pancake-policy.js').then(
+        policy=>policy.pancakeBroadcastAllowed(p,q,chain()),()=>false);
+      if(!current()) return;
+      if(allowed && !templateExpired(q)){
+        const build={prepared:p,quote:q,chain:chain(),fields:preparedEvmFields(),fees:evmFees(),simulation:{mode,evidence}};
+        pancakeSigned={wallet,build,hash,wire,response,controller,reviewSimulation,
+          valid:()=>connection===connectionRevision && connection.key===connectionKey() &&
+            wallet===preparedWallet && wallet.provider===window.ethereum && !controller.signal.aborted &&
+            panel.open && !panel.hidden && q===state.quote && p===state.preparation &&
+            mode===preparedReviewMode() && evidence===state.independent &&
+            q.quoteViewId===chain()?.viewId && !templateExpired(q) && !!registrationRouter()};
+      }
+    }
     if(registration){
       pancakeVerified={hash,terms:registration.swap,tracking:response.tracking};
       if(register) resetPancakeHistory();
@@ -1252,6 +1275,7 @@ async function verifyPrepared(wallet){
       register?'核签或登记结果未确认，请检查交易信息和日志配置，并读取跟踪首页复查。':
       '核签未通过，请核对哈希、签名账户、交易原文和报价有效期。';
   }finally{
+    wire='';
     if(preparedPending===controller){
       if(wallet && window.ethereum!==wallet.provider) disconnectPreparedWallet('钱包已变化，请重新连接。');
       if(wallet) wallet.pending=null;
@@ -1262,11 +1286,55 @@ async function verifyPrepared(wallet){
   }
 }
 
+function discardPancakeSignature(message){
+  const item=pancakeSigned;
+  if(!item) return;
+  pancakeSigned=null;
+  item.wire='';
+  item.controller.abort();
+  if(preparedPending===item.controller){
+    preparedPending=null;
+    item.wallet.pending=null;
+    clearPreparedInputs();
+  }else preparedControls();
+  $('preparedStatus').textContent=message || (item.sending
+    ?'已停止等待。交易可能已发送，请按原哈希复查，勿重发。'
+    :'已清除已登记交易的签名原文。')+' · 交易哈希 '+item.hash;
+}
+$('pancakeBroadcastConsent').addEventListener('change',preparedControls);
+$('pancakeBroadcastCancel').addEventListener('click',()=>discardPancakeSignature());
+$('pancakeBroadcast').addEventListener('click',async()=>{
+  const item=pancakeSigned,consent=$('pancakeBroadcastConsent').checked;
+  if(!item?.wire || !consent || preparedPending || $('pancakeBroadcastPanel').hidden ||
+      $('pancakeBroadcast').disabled) return;
+  if(!item.valid() || coolingDown()) return discardPancakeSignature();
+  preparedPending=item.wallet.pending=item.controller;
+  item.sending=true;
+  clearPreparedInputs();
+  $('preparedStatus').textContent='正在复查已登记交易，复查通过后向钱包节点提交一次…';
+  const current=()=>pancakeSigned===item && preparedPending===item.controller && item.valid();
+  try{
+    await checkPreparation(item.build.prepared,item.build.quote);
+    const {broadcastPancakeWallet}=await import('./evm-wallet.js?v=v3-block-receipts');
+    if(!current()) throw new Error();
+    const result=await broadcastPancakeWallet(item.wallet.provider,item.build,current,consent,
+      item.hash,item.wire,item.response,item.reviewSimulation);
+    if(item!==pancakeSigned) return;
+    const outcome=result.status==='SUBMITTED'?'SUBMITTED · 钱包节点已接收，待核账':'UNKNOWN · 广播结果未知';
+    discardPancakeSignature(outcome+' · 交易哈希 '+item.hash+'。请在 BSC 回执中按原哈希复查，勿重发。');
+  }catch{
+    if(item===pancakeSigned) discardPancakeSignature('广播未确认，请按原交易哈希 '+item.hash+' 复查，勿重发。');
+  }finally{
+    loadBroadcastHistory('pancake');
+  }
+});
+
 function evmPreparationText(prepared){
   const limits=`预计输入 ${prepared.requiredInput} · 最高扣款 ${prepared.inputLimit} 最小单位 · 授权对象 ${prepared.callerApproval.spender}`;
   return prepared.ready?`EVM账户检查通过 · 固定块 ${prepared.snapshotRef.block.number_or_slot} · ${limits} · 最高网络费预留 ${prepared.maxNetworkFee} wei · nonce ${BigInt(prepared.transaction.nonce)} · 可下载待签名交易。链特定费用与生产资格仍待验证。`:`EVM资金条件未满足：${prepared.blockers.join(', ')}。\n${limits}。授权或余额改变后请重新准备。`;
 }
 function resetPancakeReview(){
+  discardPancakeSignature();
   if(preparedWallet?.pending) disconnectPreparedWallet('模拟条件已变化，请重新连接并确认。');
   cancelManualVerification();
   clearPreparedInputs();
@@ -2161,6 +2229,15 @@ const watchRouter02Receipt=bindReceiptReview('router02');
 const watchDirectV2Receipt=bindReceiptReview('directV2');
 
 function restoreBroadcastArchive(prefix,{archive,transactionHash,digest}){
+  if(prefix==='pancake'){
+    changePancakeHash();
+    pancakeHash.value=transactionHash;
+    pancakePrevious=archive.registrationResponse.tracking;
+    pancakeVerified={hash:transactionHash,terms:pancakePrevious.registration.swap,tracking:pancakePrevious};
+    $('pancakeUseVerified').hidden=false;
+    pancakeResult.textContent='已载入本地登记信息。请对照另存的交易哈希和当前 Router，按需选择检查项后查询回执。';
+    return;
+  }
   const transfer=new DataTransfer();
   const name=prefix==='directV2'?'direct-v2':prefix;
   const file=new File([encodeTransactionTemplate(archive)],'xone-'+name+'-receipt-'+transactionHash+'.json',
@@ -2173,7 +2250,7 @@ function restoreBroadcastArchive(prefix,{archive,transactionHash,digest}){
   $(prefix==='v3'?'v3TransactionHash':prefix+'ReceiptHash').value=transactionHash;
   $(prefix+'ReceiptStatus').textContent='已载入本地核账包。请对照另存的交易哈希与摘要，核对网络、原收录区块和见证选项后点击只读核账。';
 }
-const broadcastHistorySeq={directV2:0,router02:0,v3:0};
+const broadcastHistorySeq={directV2:0,router02:0,v3:0,pancake:0};
 async function loadBroadcastHistory(prefix){
   const seq=++broadcastHistorySeq[prefix],section=$(prefix+'BroadcastHistory');
   section.replaceChildren();
@@ -2418,6 +2495,7 @@ state.timer=setInterval(()=>{
   watchRouter02Receipt();
   watchDirectV2Receipt();
   if(router02Signing && !router02Signing.current()) discardRouter02Signature();
+  if(pancakeSigned && !pancakeSigned.valid()) discardPancakeSignature();
   if (!$('retryNotice').hidden) renderCooldown();
   if (now>=nextPoll) {
     nextPoll=now+10000;

@@ -1,5 +1,6 @@
 import {evmRegistrationPreview,evmRegistrationRequestSigned,evmPreparationMatches,v3BuildMatches,v3ReceiptWire,v3SigningWire,encodeTransactionTemplate,isOpV3Chain,
   evmPreparationPools,evmPreparedEvidenceMatches,preparedReviewMatches,preparedSignatureRequest,
+  preparedSignatureMatches,pancakeRegistration,pancakeRegisteredPoolsMatch,
   directV2PreparationMatches,directV2ArchivedPreparationMatches,directV2PreparationPool,
   directV2AllowanceMatches} from './model.js?v=direct-v2-allowance';
 import {keccak256,v3WireHash} from './keccak.js?v=v3-receipt';
@@ -1269,11 +1270,16 @@ function archiveChain({chainKey,viewId,snapshotRef,evmPoolStateHash,protocolView
     }
     const {executor,feeNumerator,tokenCodeSha256:codes}=p.execution.evmRouter;
     const evmRouter={executor,feeNumerator,tokenCodeSha256:{[token0]:codes[token0],[token1]:codes[token1]}};
+    if(protocol==='pancake-v3'){
+      const {pancakePoolHash,pancakeGetterHash,pancakePoolCodeSha256}=p.execution.evmRouter;
+      Object.assign(evmRouter,{pancakePoolHash,pancakeGetterHash,pancakePoolCodeSha256});
+    }
     return {poolId,protocol,adapterVersion,protocolViewId,available,token0,token1,
       execution:{evmPreparation:p.execution.evmPreparation,evmRouter}};
   });
   verify(selected.length===ids.size && views.length===Object.keys(quote.protocolViewIds).length);
-  return {chainKey,viewId,snapshotRef,...(direct?{}:{evmPoolStateHash}),protocolViews:views,pools:selected};
+  const useStateHash=!direct && selected[0]?.protocol!=='pancake-v3';
+  return {chainKey,viewId,snapshotRef,...(useStateHash?{evmPoolStateHash}:{}),protocolViews:views,pools:selected};
 }
 
 async function directV2Archive(p,q,fields,chain,fees,hash,matches){
@@ -1367,14 +1373,19 @@ export async function router02ReviewPackage(p,q,fields,chain,fees,hash){
 
 // Both local history and manually loaded files must reproduce the original
 // review package independently of the current quote or wallet.
-async function validateRouter02Archive(saved,hash){
-  const {preparation:p,quote:q,chain}=saved;
+function archivedPreparationInputs(p,q,context){
   const {caller,recipient,sellToken,buyToken}=q.executionBinding;
   const fields={caller,recipient,sellToken,buyToken,kind:q.kind,chainKey:q.chainKey,
     sellAmount:q.sellAmount,buyAmount:q.buyAmount,maxSellAmount:q.inputBudget,
-    slippageBps:p.binding.plan.context.slippage_bps};
+    slippageBps:context.slippage_bps};
   const {gas_limit,max_fee_per_gas,max_priority_fee_per_gas,max_network_fee}=p.feeContext;
   const fees={gas_limit,max_fee_per_gas,max_priority_fee_per_gas,max_network_fee};
+  return {fields,fees};
+}
+
+async function validateRouter02Archive(saved,hash){
+  const {preparation:p,quote:q,chain}=saved;
+  const {fields,fees}=archivedPreparationInputs(p,q,p.binding.plan.context);
   const expected=await router02ReviewPackage(p,q,fields,chain,fees,hash);
   verify(encodeTransactionTemplate(expected)===encodeTransactionTemplate(saved));
 }
@@ -1669,7 +1680,7 @@ async function pancakePreflight(provider,prepared,quote,pool,expiresAtMs,checkCu
   return {hash:head.hash,number:String(number)};
 }
 
-export async function signPancakeTransaction(provider,build,current,reviewSimulation){
+function pancakeWalletReview(provider,build,current,reviewSimulation){
   const {prepared,quote,fields,chain,fees,simulation}=structuredClone(build);
   const expiresAtMs=wholeSecondExpiry(quote);
   const tx=prepared.transaction;
@@ -1707,6 +1718,12 @@ export async function signPancakeTransaction(provider,build,current,reviewSimula
     }
     return block;
   }
+  return {prepared,quote,chain,simulation,expiresAtMs,active,review};
+}
+
+export async function signPancakeTransaction(provider,build,current,reviewSimulation){
+  const {prepared,simulation,expiresAtMs,active,review}=pancakeWalletReview(provider,build,current,reviewSimulation);
+  const tx=prepared.transaction;
   async function sign(node,check){
     check();
     const response=await request(node,'eth_signTransaction',[structuredClone(tx)]);
@@ -1719,6 +1736,47 @@ export async function signPancakeTransaction(provider,build,current,reviewSimula
   const result={...signed,blockHash:after.hash,blockNumber:after.number};
   if(simulation) result.simulationReviewHash=simulation.evidence.simulationReviewHash;
   return result;
+}
+
+const pancakeAdapter='pancake-v3/bsc-official-swap-router-single-1';
+
+// Reconstruct the public registration without retaining the signed wire,
+// the user's Router connection or the simulation's account proof bundle.
+async function pancakeArchive(p,q,chain,hash,response,reviewHash){
+  const view=archiveChain(chain,q);
+  const registration=pancakeRegistration(q,p,view,reviewHash);
+  const {fields,fees}=archivedPreparationInputs(p,q,p.binding.context);
+  verify(p.executionAdapterVersion===pancakeAdapter && registration && reviewHash!==undefined &&
+    preparedSignatureMatches(p,hash,response,registration,reviewHash) && response.tracking.status==='REGISTERED' &&
+    await pancakeRegisteredPoolsMatch({items:[response.tracking]}) &&
+    await evmPreparationMatches(p,q,fields,view,fees));
+  return {version:1,preparation:p,quote:q,chain:view,transactionHash:hash,registrationResponse:response};
+}
+
+export async function pancakeBroadcastHistory(){
+  const {readBroadcasts}=await import('./direct-v2-broadcast.js');
+  return readBroadcasts(async saved=>{
+    const {preparation:p,quote:q,chain,transactionHash,registrationResponse:response}=saved;
+    const expected=await pancakeArchive(p,q,chain,transactionHash,response,response.simulationReviewHash);
+    return encodeTransactionTemplate(expected)===encodeTransactionTemplate(saved);
+  },pancakeAdapter);
+}
+
+export async function broadcastPancakeWallet(provider,build,current,consent,hash,wire,registrationResponse,reviewSimulation){
+  verify(consent===true && current()===true);
+  const {prepared,quote,chain,simulation,expiresAtMs,active,review}=
+    pancakeWalletReview(provider,build,current,reviewSimulation);
+  const response=structuredClone(registrationResponse);
+  const reviewHash=simulation?.evidence?.simulationReviewHash;
+  verify(reviewHash && ['context','discovery'].includes(simulation.mode));
+  const {pancakeBroadcastAllowed}=await import('./pancake-policy.js');
+  const allowed=()=>active() && Date.now()<expiresAtMs && pancakeBroadcastAllowed(prepared,quote,chain)===true;
+  return broadcastOnce(provider,prepared.transaction,expiresAtMs,allowed,async()=>{
+    await preparedSignatureRequest(prepared,hash,wire,true,reviewHash);
+    const archive=await pancakeArchive(prepared,quote,chain,hash,response,reviewHash);
+    await timedPreflight(provider,review,[null],expiresAtMs,allowed);
+    return {archive,wire};
+  });
 }
 
 // Called only after the user reviews a build and explicitly requests a signature.
