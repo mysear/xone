@@ -510,12 +510,20 @@ async function exercise(browser,name){
     const adjusted=await repricedLedger(ethers.utils,wallet,{ready,fields,options},signed,code);
     for(const revert of [false,true]){
       mock.mode='dual repriced swap '+(revert?'reverted':'successful');
-      mock.mined=adjusted({revert});
-      peer=adjusted({revert});
+      mock.mined=adjusted({revert,finalizedDepth:1});
+      peer=adjusted({revert,lag:revert});
+      if(revert){
+        await page.fill('#directV2ReplacementNumber',String(BigInt(peer.block.number)));
+        await page.fill('#directV2ReplacementHash',peer.block.hash);
+      }
       await page.click('#directV2ReceiptCheck');
       const status='替换交易 '+(revert?'REVERTED':'SUCCESS');
       await receipt.filter({hasText:'PENDING'}).filter({hasText:status}).waitFor();
       const summary=await receipt.textContent();
+      const checkpoint=revert?peer.anchor:peer.block;
+      assert(summary.includes(revert?'替换交易 NOT_COVERED':'替换交易 COVERED'),summary);
+      assert(summary.includes('检查点 '+BigInt(checkpoint.number)+' · '+checkpoint.hash),summary);
+      assert(!summary.includes('双节点 finalized 标签已覆盖交易区块'),summary);
       for(const expected of [mock.hash,peer.tx.hash,peer.block.hash,'未独立验证最终性',
         '实耗 '+(revert?'0':ready.requiredInput),'实收 '+(revert?'0':ready.grossBuyAmount),
         '收录块末剩余授权 '+peer.after.allowance,'池外转出手续费 '+peer.after.fee,
@@ -524,6 +532,8 @@ async function exercise(browser,name){
         '网络费合计 '+peer.total+' wei','原网络费上限 '+ready.maxNetworkFee+' wei','实际网络费超出原网络费上限'])
         assert(summary.includes(expected),expected);
     }
+    await page.fill('#directV2ReplacementNumber','');
+    await page.fill('#directV2ReplacementHash','');
     mock.mode='dual alternate transaction';
     const consumed=()=>ledger(ethers.utils,{ready,fields,options},signed,code,charges,
       {pending:'NONCE_CONSUMED',descendants:1});

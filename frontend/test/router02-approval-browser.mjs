@@ -242,7 +242,7 @@ async function withRouter(c,vm,dir,step,work){
   }
 }
 
-async function displayReplacement(browser,api,node,archive,r){
+async function displayReplacement(browser,api,node,archive,r,peer){
   const page=await browser.newPage({locale:'zh-CN',serviceWorkers:'block'});
   try{
     await page.goto(origin+'/?api='+encodeURIComponent(api));
@@ -275,6 +275,35 @@ async function displayReplacement(browser,api,node,archive,r){
       '替换交易执行费 '+r.feeWei+' wei','每 Gas 费用上限 '+r.maxFeePerGas+' wei',
       '优先费上限 '+r.maxPriorityFeePerGas+' wei','不能据此认定原交易成交'])
       assert(text.includes(part),text);
+    assert(!text.includes('finalized'));
+    const url='https://router02-witness.invalid/rpc';
+    const headers={'access-control-allow-origin':origin,'access-control-allow-methods':'POST',
+      'access-control-allow-headers':'content-type'};
+    let tags=0;
+    await page.route(url,async route=>{
+      const req=route.request();
+      if(req.method()==='OPTIONS')return route.fulfill({status:204,headers});
+      const payload=req.postDataJSON(),json={jsonrpc:'2.0',id:payload.id};
+      if(payload.method==='eth_getBlockByNumber' && payload.params[0]==='finalized')tags++;
+      try{json.result=await peer.request(payload);}
+      catch(error){
+        if(error.code!==-32000)throw error;
+        json.error={code:-32000,message:'unknown block'};
+      }
+      return route.fulfill({headers,json});
+    });
+    await page.check('#router02WitnessEnabled');
+    await page.fill('#router02WitnessUrl',url);
+    await page.fill('#router02ReplacementNumber',r.blockNumber);
+    await page.fill('#router02ReplacementHash',r.blockHash);
+    await page.click('#router02ReceiptCheck');
+    await page.locator('#router02ReceiptCheck:enabled').waitFor();
+    const paired=await page.textContent('#router02ReceiptStatus');
+    assert(tags>=2,paired);
+    for(const part of [archive.transactionHash,'PENDING',r.hash,'替换交易 '+r.status,
+      '替换交易 COVERED','双节点 finalized 标签已覆盖替换交易区块','检查点 '+r.blockNumber+' · '+r.blockHash])
+      assert(paired.includes(part),paired);
+    assert(!paired.includes('双节点 finalized 标签已覆盖交易区块'));
   }finally{await page.close();}
 }
 

@@ -82,6 +82,69 @@ async function checkAncestry(make,witness,utils){
   assert.deepEqual(nearby.ancestry,{source:'TRUSTED',links:1});
 }
 
+async function checkReplacementAncestry(swapped,witness,utils){
+  // The pending transaction can only be attributed to a nonce crossing
+  // within the last sixteen blocks, even when both tips are finalized.
+  const tip=(finalizedDepth,descendants=finalizedDepth)=>swapped({descendants,finalizedDepth});
+  const last=tip(15),near=tip(2,15);
+  const {replacementReceipt:r}=await witness(last,near);
+  assert.deepEqual(r.ancestry,{source:'RPC',links:2});
+  assert.deepEqual(r.checkpoint,{number:point(near.children[1]).blockNumber,hash:near.children[1].hash});
+  const edge=await witness(last,tip(15));
+  assert.deepEqual(edge.replacementReceipt.ancestry,{source:'RPC',links:15});
+  const outside=await witness(tip(16),tip(16));
+  assert.equal(outside.observation,'NONCE_CONSUMED');
+  assert.equal(outside.replacementReceipt,undefined);
+  assert.equal(outside.coverage,null);
+  assert.equal(outside.checkpoint,null);
+  const location=point(last.block);
+  const historical=(a,b,block=location)=>witness(a,b,null,null,block);
+  const recovered=await historical(tip(16),tip(16));
+  assert.equal(recovered.status,'PENDING');
+  assert.equal(recovered.coverage,null);
+  assert.equal(recovered.checkpoint,null);
+  assert.equal(recovered.replacementReceipt.hash,r.hash);
+  assert.deepEqual(recovered.replacementReceipt.ancestry,{source:'RPC',links:16});
+  const limit=tip(128),far=tip(129);
+  const covered=await historical(limit,tip(128));
+  assert.deepEqual(covered.replacementReceipt.ancestry,{source:'RPC',links:128});
+  const distant=await historical(limit,far);
+  assert.equal(distant.replacementReceipt.coverage,'HEIGHT_ONLY');
+  assert.equal(distant.replacementReceipt.ancestry,undefined);
+  assert.deepEqual(distant.replacementReceipt.checkpoint,covered.replacementReceipt.checkpoint);
+  for(const invalid of [{...location,blockHash:word(91)},point(last.children[0]),point(last.parent),
+    {...location,blockNumber:'0'+location.blockNumber}]){
+    await assert.rejects(historical(tip(16),tip(16),invalid));
+  }
+  await assert.rejects(witness(limit,far,null,point(limit.children[0]),location));
+  // A trusted checkpoint and previous position are for the original hash.
+  await assert.rejects(witness(last,near,null,point(last.children[0])));
+  await assert.rejects(witness(last,near,point(last.block)));
+
+  const moved=tip(3),read=moved.provider.request;
+  let tags=0;
+  moved.provider.request=async request=>{
+    if(request.method==='eth_getBlockByNumber' && request.params[0]==='finalized' && ++tags===2)
+      return moved.children[1];
+    return read(request);
+  };
+  await assert.rejects(witness(tip(3),moved));
+  assert.equal(tags,2);
+  const conflict=tip(2),query=conflict.provider.request;
+  conflict.provider.request=async request=>request.method==='eth_getBlockByNumber' && request.params[0]==='finalized'
+    ?{...conflict.children[1],hash:word(88)}:query(request);
+  await assert.rejects(witness(tip(2),conflict));
+
+  // Both nodes agree on the fork, but its predecessor is unrelated.
+  function detached(){
+    const view=tip(2);
+    view.children[1].parentHash=word(89);
+    sealBlock(utils,view.children[1],[],[],false);
+    return view;
+  }
+  await assert.rejects(witness(detached(),detached()));
+}
+
 // Derive a signed RPC transaction locally. No raw wire goes into the archive.
 async function transaction(ethers,p){
   const wallet=new ethers.Wallet(ethers.utils.id('xone-direct-v2-local-fixture-only'));
@@ -114,8 +177,8 @@ for(const name of directV2Cases){
     clock.mock.mockImplementation(()=>Number(p.deadlineMs)+60000);
     const make=opts=>ledger(ethers.utils,fixture,signed,code,charges,opts);
     const read=(state,pkg=archive,hash=signed.hash)=>reviewDirectV2WalletReceipt(state.provider,pkg,hash,()=>true);
-    const witness=(primary,peer,previous=null,trusted=null)=>reviewDirectV2Witness(
-      primary.provider,peer.provider,archive,signed.hash,()=>true,previous,trusted);
+    const witness=(primary,peer,previous=null,trusted=null,replacementPoint=null)=>reviewDirectV2Witness(
+      primary.provider,peer.provider,archive,signed.hash,()=>true,previous,trusted,replacementPoint);
     // Seal all logs into the receipt root, including a correctly populated
     // Approval. Both Base runtimes spend silently, unlike optional emitters.
     const extra=make({emitApproval:true});
@@ -523,6 +586,7 @@ for(const name of directV2Cases){
     await assert.rejects(witness(make({pending:'UNKNOWN'}),make({pending:'NONCE_CONSUMED'})));
     const consumed=opts=>make({pending:'NONCE_CONSUMED',...opts});
     const swapped=await repricedLedger(ethers.utils,wallet,fixture,signed,code);
+    if(name===directV2Cases[0])await checkReplacementAncestry(swapped,witness,ethers.utils);
     for(const revert of [false,true]){
       const view=swapped({revert});
       const pending=await read(view);
@@ -547,15 +611,26 @@ for(const name of directV2Cases){
       assert.equal(r.executionFeeWei,String(BigInt(view.tx.gasPrice)*BigInt(view.receipt.gasUsed)));
       assert.equal(r.l1FeeWei,String(BigInt(view.receipt.l1Fee??0)));
       assert.equal(r.operatorFeeWei,String(BigInt(view.receipt.operatorFee??0)));
-      const pair=await witness(view,swapped({revert}),position);
+      assert.equal(r.coverage,undefined);
+      assert.equal(r.checkpoint,undefined);
+      assert.equal(r.ancestry,undefined);
+      const pair=await witness(view,swapped({revert,lag:revert}),position);
       assert.equal(pair.status,'PENDING');
       assert.equal(pair.coverage,null);
       assert.equal(pair.checkpoint,null);
-      assert.deepEqual(pair.replacementReceipt,r);
+      assert.equal(pair.ancestry,undefined);
+      assert.equal(pair.prior,'ORPHANED');
+      const checkpoint=revert?view.anchor:view.block;
+      assert.deepEqual(pair.replacementReceipt,{...r,coverage:revert?'NOT_COVERED':'COVERED',
+        checkpoint:{number:point(checkpoint).blockNumber,hash:checkpoint.hash},
+        ...(revert?{}:{ancestry:{source:'RPC',links:0}})});
     }
     // Substituting the competing hash into a package cannot bypass the
     // original signing terms, even with a consistent block and payer proof.
     const adjusted=swapped();
+    const different=consumed();
+    await assert.rejects(witness(different,consumed(),null,null,point(different.block)));
+    await assert.rejects(witness(left,right,null,null,position));
     await assert.rejects(read(adjusted,{...archive,transactionHash:adjusted.tx.hash},adjusted.tx.hash));
     await assert.rejects(witness(swapped(),consumed()));
     for(const field of charges?['effectiveGasPrice','l1Fee']:['effectiveGasPrice']){

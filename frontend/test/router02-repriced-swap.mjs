@@ -10,7 +10,7 @@ function replay(node,raw,{block,fullBlock,rows},damage=false){
   return {async request(req){
     const {method,params=[]}=req;
     const [arg]=params;
-    if(method==='eth_getBlockByNumber' && (arg==='latest'||arg===block.number)){
+    if(method==='eth_getBlockByNumber' && (arg==='latest'||arg==='finalized'||arg===block.number)){
       assert.equal(params[1],false);
       return block;
     }
@@ -44,7 +44,7 @@ export async function reviewRepricedSwap({rpc,reader,archive,balances,approved,d
     const canonical=canonicalGanacheBlock({chainId:'0x7a69',block,fullBlock,rows:[receipt],index:0,signedHex});
     const view=bad=>replay(reader(),block,canonical,bad);
     const single=node=>reviewRouter02WalletReceipt(node,archive,original,()=>true);
-    const dual=peer=>reviewRouter02Witness(view(),peer,archive,original,()=>true);
+    const dual=(peer,point=null)=>reviewRouter02Witness(view(),peer,archive,original,()=>true,null,point);
     if(expired)await assert.rejects(single(reader()));
     const result=await single(view());
     assert.equal(result.hash,original);
@@ -52,6 +52,8 @@ export async function reviewRepricedSwap({rpc,reader,archive,balances,approved,d
     assert.equal(result.observation,'NONCE_CONSUMED');
     assert.equal(result.replacement.transactionHash,hash);
     const r=result.replacementReceipt;
+    assert.equal(r.coverage,undefined);
+    assert.equal(r.checkpoint,undefined);
     assert.equal(r.status,expired?'REVERTED':'SUCCESS');
     assert.equal(r.hash,hash);
     assert.equal(r.blockHash,canonical.block.hash);
@@ -71,9 +73,21 @@ export async function reviewRepricedSwap({rpc,reader,archive,balances,approved,d
     const pair=await dual(view());
     assert.equal(pair.status,'PENDING');
     assert.equal(pair.coverage,null);
-    assert.deepEqual(pair.replacementReceipt,r);
+    assert.equal(pair.checkpoint,null);
+    assert.equal(pair.ancestry,undefined);
+    assert.deepEqual(pair.replacementReceipt,{...r,coverage:'COVERED',
+      checkpoint:{number:r.blockNumber,hash:r.blockHash},ancestry:{source:'RPC',links:0}});
+    const point={blockNumber:r.blockNumber,blockHash:r.blockHash};
+    assert.deepEqual(await dual(view(),point),pair);
+    await assert.rejects(dual(view(),{...point,blockHash:canonical.block.parentHash}));
+    const parent=await rpc('eth_getBlockByHash',canonical.block.parentHash,false);
+    const peer=view();
+    const behind=await dual({request:req=>req.method==='eth_getBlockByNumber' && req.params[0]==='finalized'
+      ?Promise.resolve(parent):peer.request(req)});
+    assert.deepEqual(behind.replacementReceipt,{...r,coverage:'NOT_COVERED',
+      checkpoint:{number:String(BigInt(parent.number)),hash:parent.hash}});
     await assert.rejects(dual(view(true)));
-    if(display)await display(view(),archive,r);
+    if(display)await display(view(),archive,r,view());
     return {...r,vmBlockHash:block.hash};
   }finally{
     assert(await rpc('evm_revert',snapshot));

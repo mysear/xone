@@ -2212,7 +2212,7 @@ function witnessUrl(prefix){
 }
 
 function witnessOptions(prefix){
-  return {url:witnessUrl(prefix),previous:witnessPoint(prefix+'Previous')};
+  return {url:witnessUrl(prefix),previous:witnessPoint(prefix+'Previous'),replacementPoint:witnessPoint(prefix+'Replacement')};
 }
 
 function witnessPoint(prefix){
@@ -2282,7 +2282,7 @@ function pendingSummary(result,witness){
       '（各自代币最小单位）'+(v3?' · 本笔输入上限的未使用额度 '+r.unusedInput:'')+
       ' · 收录块末剩余授权 '+(direct?r.remainingAllowance:r.allowanceAfter)+'（卖币最小单位）'+
       (direct?' · 池外转出手续费 '+r.poolFee+'（卖币最小单位）':'')+
-      fees+budget+terms;
+      fees+budget+terms+(witness?'\n替换交易 '+r.coverage+coverageSummary(r,true):'');
   }
   const detail=result.observation==='SEEN_PENDING'?'已查到匹配的待打包交易':
     result.observation==='NONCE_CONSUMED'?'未查到该交易，付款人的链上 nonce 已超过本笔 nonce。无法确认交易是否被替换或成交':
@@ -2295,16 +2295,24 @@ function witnessSummary(result){
     ?'所填原区块哈希与规范链不符，'+(result.status==='PENDING'?'当前暂无回执':'交易当前已收录'):'';
   const detail=prior?' · '+prior+'（无法证明历史收录）':'';
   if(result.status==='PENDING') return detail+pendingSummary(result,true);
-  if(result.coverage==='HEIGHT_ONLY') return detail+' · 双节点 finalized 高度已达收录高度，但距离超过 128 块，未验证连续区块链接。可填写更接近收录块的可信检查点。未独立验证最终性。';
+  return detail+coverageSummary(result,false);
+}
+
+function coverageSummary(result,replacement){
+  const target=replacement?'替换交易区块':'交易区块';
+  const point=result.checkpoint.number+' · '+result.checkpoint.hash;
+  if(result.coverage==='HEIGHT_ONLY'){
+    const hint=replacement?' · 共同检查点 '+point+' · ':'可填写更接近收录块的可信检查点。';
+    return ' · 双节点 finalized 高度已达收录高度，但距离超过 128 块，未验证连续区块链接。'+hint+'未独立验证最终性。';
+  }
   if(result.ancestry){
     const {source,links}=result.ancestry;
-    const origin=source==='TRUSTED'?'已匹配外部可信检查点，最终性取决于所选来源':'双节点 finalized 标签已覆盖交易区块';
+    const origin=source==='TRUSTED'?'已匹配外部可信检查点，最终性取决于所选来源':'双节点 finalized 标签已覆盖'+target;
     const path=links===0?'检查点即收录块':'已核对从收录块至检查点的 '+links+' 个连续父块链接';
-    return detail+' · '+origin+' · 检查点 '+result.checkpoint.number+' · '+result.checkpoint.hash+
-      ' · '+path+' · 未独立验证最终性。';
+    return ' · '+origin+' · 检查点 '+point+' · '+path+' · 未独立验证最终性。';
   }
-  return detail+' · 双节点 finalized 标签'+(result.coverage==='COVERED'?'已':'尚未')+'覆盖交易区块'+
-    ' · 共同检查点 '+result.checkpoint.number+' · '+result.checkpoint.hash+' · 未独立验证最终性。';
+  return ' · 双节点 finalized 标签'+(result.coverage==='COVERED'?'已':'尚未')+'覆盖'+target+
+    ' · 共同检查点 '+point+' · 未独立验证最终性。';
 }
 
 function settlementSummary(r,b,direct=false){
@@ -2498,7 +2506,8 @@ function bindReceiptReview(prefix){
     button.disabled=false;
     status.textContent=message;
   }
-  const inputs=['ExpectedHash','ReceiptHash','ReceiptFile','WitnessEnabled','WitnessUrl','PreviousNumber','PreviousHash'];
+  const inputs=['ExpectedHash','ReceiptHash','ReceiptFile','WitnessEnabled','WitnessUrl','PreviousNumber','PreviousHash',
+    'ReplacementNumber','ReplacementHash'];
   if(direct) inputs.push('TrustedNumber','TrustedHash');
   for(const field of inputs){
     $(prefix+field).addEventListener('input',()=>reset());
@@ -2521,13 +2530,17 @@ function bindReceiptReview(prefix){
     if($(prefix+'WitnessEnabled').checked){
       try{options=witnessOptions(prefix);}
       catch{
-        status.textContent='核账未通过。请填写无凭据、查询参数和片段的公共 HTTPS RPC 地址。原区块高度和哈希需成对填写。';
+        status.textContent='核账未通过。请填写无凭据、查询参数和片段的公共 HTTPS RPC 地址。原区块高度和哈希需成对填写。替换交易的区块高度和哈希也需成对填写。';
         return;
       }
       if(direct){
         try{options.trusted=witnessPoint('directV2Trusted');}
         catch{
           status.textContent='核账未通过。请成对填写可信检查点的十进制高度和 0x 开头的区块哈希。';
+          return;
+        }
+        if(options.trusted && options.replacementPoint){
+          status.textContent='核账未通过。复查替换交易时请清空原交易的可信检查点。';
           return;
         }
       }
@@ -2560,7 +2573,8 @@ function bindReceiptReview(prefix){
       const inspect=direct?reviewDirectV2WalletReceipt:reviewRouter02WalletReceipt;
       const witness=direct?reviewDirectV2Witness:reviewRouter02Witness;
       const r=options
-        ?await witness(provider,receiptWitness(options.url,review.controller.signal),pack,hash,current,options.previous,options.trusted)
+        ?await witness(provider,receiptWitness(options.url,review.controller.signal),pack,hash,current,options.previous,
+          ...(direct?[options.trusted]:[]),options.replacementPoint)
         :await inspect(provider,pack,hash,current);
       if(!current()) throw new Error();
       const summary=pack.quote.chainKey+' · '+hash+' · '+r.status;
@@ -2578,6 +2592,7 @@ function bindReceiptReview(prefix){
           (options?witnessSummary(r):' · 尚未确认最终性。');
     }catch{
       if(active===review) reset(!matched?'核账未通过。请核对核账包、原文件摘要和交易哈希。':
+        options?.replacementPoint?'双节点核账未通过。请核对替换交易的收录区块高度和区块哈希，并确认两节点可提供一致的历史证明。避免重复提交。':
         options?.trusted?'双节点核账未通过。请核对两节点的收录与 finalized 状态、可信检查点及其与收录块的距离（最多 128 块）。避免重复提交。':
         options?'双节点核账未通过。请确认节点支持跨域和历史查询，且提供一致的区块和交易状态。请稍后重查，避免重复提交。':
         '核账未通过。请检查交易模板、钱包网络、区块回执和历史余额，稍后重查，避免重复提交。');
@@ -2676,7 +2691,7 @@ function resetV3Receipt(){
   v3Status.textContent='';
 }
 for(const id of ['v3ExpectedHash','v3TransactionHash','v3ReceiptFile','v3WitnessEnabled','v3WitnessUrl',
-  'v3PreviousNumber','v3PreviousHash']) $(id).addEventListener('input',resetV3Receipt);
+  'v3PreviousNumber','v3PreviousHash','v3ReplacementNumber','v3ReplacementHash']) $(id).addEventListener('input',resetV3Receipt);
 v3Check.addEventListener('click',async()=>{
   const file=$('v3ReceiptFile').files[0];
   const expected=$('v3ExpectedHash').value.trim().toLowerCase();
@@ -2689,7 +2704,7 @@ v3Check.addEventListener('click',async()=>{
   if($('v3WitnessEnabled').checked){
     try{options=witnessOptions('v3');}
     catch{
-      v3Status.textContent='请填写无凭据、查询参数和片段的公共 HTTPS RPC 地址。原区块高度和哈希需成对填写。';
+      v3Status.textContent='请填写无凭据、查询参数和片段的公共 HTTPS RPC 地址。原区块高度和哈希需成对填写。替换交易的区块高度和哈希也需成对填写。';
       return;
     }
   }
@@ -2725,7 +2740,8 @@ v3Check.addEventListener('click',async()=>{
     const {reviewV3Receipt,reviewV3Witness}=await import('./evm-wallet.js?v=v3-chain-scope');
     if(!current()) throw new Error();
     const r=options
-      ?await reviewV3Witness(provider,receiptWitness(options.url,controller.signal),template,quote,view,hash,current,options.previous)
+      ?await reviewV3Witness(provider,receiptWitness(options.url,controller.signal),template,quote,view,hash,current,
+        options.previous,options.replacementPoint)
       :await reviewV3Receipt(provider,template,quote,view,hash,current);
     if(!current()) throw new Error();
     const b=quote.executionBinding;
@@ -2739,6 +2755,7 @@ v3Check.addEventListener('click',async()=>{
         (options?witnessSummary(r):' · 尚未确认最终性。');
   }catch{
     if(seq===v3ReceiptSeq) v3Status.textContent=!validated?'核账包无效或与原文件摘要不符。':
+      options?.replacementPoint?'双节点核账失败，请核对替换交易的收录区块高度和区块哈希，并确认两节点可提供一致的历史证明。避免重复提交。':
       options?'双节点核账失败，请检查节点是否可用、支持跨域与历史查询，且提供一致的区块和交易状态。请稍后重查，避免重复提交。':
       '核账失败，请核对网络、历史状态和区块回执是否完整，以及余额变化能否归因。请稍后重查，避免重复提交。';
   }finally{

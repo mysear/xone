@@ -82,6 +82,26 @@ export async function reviewRepricedBrowser({build,quote,chain,transactionHash,n
       if(r.payerNetDebitWei!==undefined)assert(text.includes('付款人净扣款 '+r.payerNetDebitWei+' wei'));
       assert.doesNotMatch(text,/undefined|NaN|已覆盖交易区块/);
       assert.equal(witnessed>0,dual);
+      if(!dual){
+        assert.doesNotMatch(text,/finalized|检查点|COVERED/);
+        continue;
+      }
+      const coverage='替换交易 COVERED · 双节点 finalized 标签已覆盖替换交易区块 · 检查点 '+
+        r.blockNumber+' · '+r.blockHash+' · 检查点即收录块 · 未独立验证最终性。';
+      assert(text.includes(coverage),text);
+      const reads=witnessed;
+      await page.fill('#v3ReplacementNumber',r.blockNumber);
+      assert.equal(await page.textContent('#v3ReceiptStatus'),'');
+      await page.click('#v3ReceiptCheck');
+      assert.match(await page.textContent('#v3ReceiptStatus'),/替换交易的区块高度和哈希也需成对填写/);
+      assert.equal(witnessed,reads);
+      await page.fill('#v3ReplacementHash',r.blockHash);
+      assert.equal(await page.textContent('#v3ReceiptStatus'),'');
+      await page.click('#v3ReceiptCheck');
+      await page.waitForFunction(()=>!document.querySelector('#v3ReceiptCheck').disabled);
+      const checked=await page.textContent('#v3ReceiptStatus');
+      assert(witnessed>reads && checked.includes('原交易 PENDING') && checked.includes(coverage),checked);
+      assert.deepEqual(unexpected,[]);
     }
   }finally{await browser.close();}
 }

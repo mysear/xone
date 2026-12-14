@@ -342,6 +342,9 @@
         <p class="details">如需复查，请成对填写上次查询同一交易时记录的区块高度和哈希。只能检查原区块是否仍在规范链上，无法证明历史收录。两个节点报告的 finalized 标签也不能独立证明最终性。</p>
         <label>原收录区块高度（可选，十进制）<input id="directV2PreviousNumber" inputmode="numeric" maxlength="20" autocomplete="off" /></label>
         <label>原收录区块哈希（可选）<input id="directV2PreviousHash" placeholder="0x…" autocomplete="off" spellcheck="false" /></label>
+        <p class="details">若替换交易已超出自动回查的 16 个区块，请将上次记录的替换交易收录区块填在下方，保留原交易哈希。节点须重新核验该块中的签名和调用。不能同时填写可信检查点。</p>
+        <label>替换交易收录区块高度（可选，十进制）<input id="directV2ReplacementNumber" inputmode="numeric" maxlength="20" autocomplete="off" /></label>
+        <label>替换交易收录区块哈希（可选）<input id="directV2ReplacementHash" placeholder="0x…" autocomplete="off" spellcheck="false" /></label>
         <p class="details">如已从独立可信来源取得本链已终结的区块，可成对填写下方检查点。请选择收录块或其后 128 块内的区块。页面只核对区块链接，检查点的最终性取决于你的来源。填写后若无法核实，双节点核账会停止。</p>
         <label>可信检查点高度（可选，十进制）<input id="directV2TrustedNumber" inputmode="numeric" maxlength="20" autocomplete="off" /></label>
         <label>可信检查点哈希（可选）<input id="directV2TrustedHash" placeholder="0x…" autocomplete="off" spellcheck="false" /></label>
@@ -366,6 +369,9 @@
         <p class="details">如需复查，请成对填写上次查询同一交易时记录的区块高度和哈希。只能检查原区块是否仍在规范链上，无法证明历史收录。两个节点报告的 finalized 标签也不能独立证明最终性。</p>
         <label>原收录区块高度（可选，十进制）<input id="router02PreviousNumber" inputmode="numeric" maxlength="20" autocomplete="off" /></label>
         <label>原收录区块哈希（可选）<input id="router02PreviousHash" placeholder="0x…" autocomplete="off" spellcheck="false" /></label>
+        <p class="details">Ethereum 和本地链 31337 支持复查调费替换交易。若替换交易已超出自动回查的 16 个区块，请将上次记录的替换交易收录区块填在下方，保留原交易哈希。节点须重新核验该块中的签名和调用。</p>
+        <label>替换交易收录区块高度（可选，十进制）<input id="router02ReplacementNumber" inputmode="numeric" maxlength="20" autocomplete="off" /></label>
+        <label>替换交易收录区块哈希（可选）<input id="router02ReplacementHash" placeholder="0x…" autocomplete="off" spellcheck="false" /></label>
       </fieldset>
       <p class="details">默认只向钱包节点查询交易、区块回执及相关地址的历史余额，不签名、不广播。若付款人在同一区块另发交易，或转账事件与余额无法核对，将无法确认结算。单节点结果不保证最终性。</p>
       <button id="router02ReceiptCheck" type="button">只读核账</button>
@@ -386,6 +392,9 @@
         <p class="details">如需复查，请成对填写上次查询同一交易时记录的区块高度和哈希。这里只检查所填区块是否仍在规范链上，无法证明历史收录。节点报告的 finalized 标签不代表独立验证了链上最终性。</p>
         <label>原收录区块高度（可选，十进制）<input id="v3PreviousNumber" inputmode="numeric" maxlength="20" autocomplete="off" /></label>
         <label>原收录区块哈希（可选）<input id="v3PreviousHash" placeholder="0x…" autocomplete="off" spellcheck="false" /></label>
+        <p class="details">Ethereum 和本地链 31337 支持复查调费替换交易。若替换交易已超出自动回查的 16 个区块，请将上次记录的替换交易收录区块填在下方，保留原交易哈希。节点须重新核验该块中的签名和调用。</p>
+        <label>替换交易收录区块高度（可选，十进制）<input id="v3ReplacementNumber" inputmode="numeric" maxlength="20" autocomplete="off" /></label>
+        <label>替换交易收录区块哈希（可选）<input id="v3ReplacementHash" placeholder="0x…" autocomplete="off" spellcheck="false" /></label>
       </fieldset>
       <p class="details">点击后向浏览器钱包节点查询交易哈希和相关地址的历史状态，不签名、不广播。暂无回执时，会查询交易和付款人在最新区块的 nonce。区块有多笔交易时，会请求整块回执，节点不支持时改为逐笔查询。</p>
       <p class="details">多笔交易的区块需用标准 ERC-20 Transfer 事件核对余额变化。若回执不全、事件与余额不符，或付款人的原生币余额变化和 nonce 无法单独归因，核账将失败。结果不保证最终性。</p>

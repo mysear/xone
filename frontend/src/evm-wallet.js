@@ -1214,7 +1214,7 @@ const maxPendingAdvance=16n;
 // A nonce increase alone cannot identify a replacement. Search at most the
 // last 16 candidate blocks and their parents, without crossing the quote.
 const maxReplacementBlocks=16n;
-async function inspectMissingEvmReceipt(provider,template,hash,check,observe,anchor,origin,anchors,block,proofChain,reviewReplacement){
+async function inspectMissingEvmReceipt(provider,template,hash,check,observe,anchor,origin,anchors,block,proofChain,{review,point}){
   const {transaction:t,transactionContext:c}=template;
   const [roots,accounts,transactions]=proofChain?await Promise.all([
     import('./evm-block-roots.js'),import('./evm-account-proof.js'),import('./evm-block-transactions.js')
@@ -1266,8 +1266,21 @@ async function inspectMissingEvmReceipt(provider,template,hash,check,observe,anc
   };
   const first=await sample(head);
   async function replacement(){
-    let child=head,nonce=first.nonce;
-    for(let n=start;n>height && start-n<maxReplacementBlocks;n--){
+    // A saved point is only a lookup hint. Authenticate the indicated
+    // block and both account states, without scanning back from the tip.
+    let child=head,nonce=first.nonce,top=start;
+    if(point){
+      top=BigInt(point.blockNumber);
+      verify(top<=start);
+      child=await block(top);
+      check();
+      validate(child,top);
+      verify(child.hash===point.blockHash && rpcInteger(child.timestamp)<=rpcInteger(head.timestamp));
+      nonce=await readNonce(child);
+      verify(nonce>expected && nonce<=first.nonce);
+    }
+    const limit=point?1n:maxReplacementBlocks;
+    for(let n=top;n>height && top-n<limit;n--){
       check();
       const parent=await block(n-1n);
       check();
@@ -1288,7 +1301,8 @@ async function inspectMissingEvmReceipt(provider,template,hash,check,observe,anc
   }
   const other=proofChain && first.nonce>expected?await replacement():null;
   check();
-  const repriced=other?.repriced?await reviewReplacement(other.reference):null;
+  if(point)verify(other?.repriced);
+  const repriced=other?.repriced?await review(other.reference):null;
   let previous=head;
   async function follow(last,low){
     check();
@@ -1375,7 +1389,7 @@ function ethereumRouter(template,quote){
 
 // Both swap routers need the same canonical chain checks. Keep the execution
 // audit between the first read and the final canonicality check.
-async function inspectEvmReceipt(provider,template,quote,hash,check,observe,proof,audit,reviewReplacement){
+async function inspectEvmReceipt(provider,template,quote,hash,check,observe,proof,audit,replacement){
   const {transaction:t,transactionContext:c}=template;
   verify(validHash(hash));
   check();
@@ -1402,11 +1416,12 @@ async function inspectEvmReceipt(provider,template,quote,hash,check,observe,proo
   if(receipt===null){
     // A replacement must already be mined in the authenticated nonce
     // crossing block. Never recursively look for another replacement.
-    verify(reviewReplacement!==null);
+    verify(replacement!==null);
     // Standard V3 carries the chain ID in its verified signing context.
     const proofChain=template.directV2 || ethereum?quantity(c.chain_id):null;
-    return inspectMissingEvmReceipt(provider,template,hash,check,observe,anchor,origin,anchors,block,proofChain,reviewReplacement);
+    return inspectMissingEvmReceipt(provider,template,hash,check,observe,anchor,origin,anchors,block,proofChain,replacement);
   }
+  verify(!replacement?.point);
   const number=rpcInteger(receipt.blockNumber);
   verify(number>height && validHash(receipt.blockHash) && receipt.transactionHash===hash &&
     receipt.contractAddress===null && ['0x0','0x1'].includes(receipt.status));
@@ -1473,14 +1488,20 @@ async function inspectEvmReceipt(provider,template,quote,hash,check,observe,proo
 
 // Only an authenticated nonce crossing can enter the fee-only audit. Bind
 // its full accounting to that exact inclusion, separate from the original.
-function inspectSwapReceipt(provider,template,quote,hash,check,observe,proof,audit,receiptFields=['logsBloom']){
-  const replacement=async reference=>{
+function inspectSwapReceipt(provider,template,quote,hash,check,observe,proof,audit,point=null,receiptFields=['logsBloom']){
+  if(point!==null){
+    verify(observe && (template.directV2 || ethereumRouter(template,quote)) &&
+      typeof point.blockNumber==='string' && /^[1-9][0-9]{0,19}$/.test(point.blockNumber) &&
+      BigInt(point.blockNumber)>BigInt(quote.snapshotRef.block.number_or_slot) &&
+      BigInt(point.blockNumber)<(1n<<64n) && validHash(point.blockHash));
+  }
+  const review=async reference=>{
     const id=reference.transactionHash;
     const matched=await inspectEvmReceipt(provider,template,quote,id,check,observe,proof,audit(id,true),null);
     verify(matched.result.blockHash===reference.blockHash && matched.result.blockNumber===reference.blockNumber);
     return {...matched,receiptFields};
   };
-  return inspectEvmReceipt(provider,template,quote,hash,check,observe,proof,audit(hash,false),replacement);
+  return inspectEvmReceipt(provider,template,quote,hash,check,observe,proof,audit(hash,false),{review,point});
 }
 
 // Reconstruct only the price fields of the observed signature. The original
@@ -1505,7 +1526,7 @@ function repricedV3Terms(template,tx){
   return {signing:{transaction:template.transaction,transactionContext:context},terms};
 }
 
-async function inspectV3Receipt(provider,template,quote,chain,hash,check,observe){
+async function inspectV3Receipt(provider,template,quote,chain,hash,check,observe,point){
   verify(validHash(hash) && await v3BuildMatches(template,quote,template.transaction.from,chain));
   const op=isOpV3Chain(quote.chainKey)?await import('./v3-op-fees.js'):null;
   const proof=template.sourceAnchor??template.costs?.arbitrumFeeEstimate?.anchor;
@@ -1537,7 +1558,7 @@ async function inspectV3Receipt(provider,template,quote,chain,hash,check,observe
   // The V3 build keeps gas and nonce in the signing context, unlike the
   // RPC-shaped Router02 and DirectV2 calls used by the replacement matcher.
   const transaction={type:'0x0',...v3WalletCall(template)};
-  return inspectSwapReceipt(provider,{...template,transaction},quote,hash,check,observe,proof,audit);
+  return inspectSwapReceipt(provider,{...template,transaction},quote,hash,check,observe,proof,audit,point);
 }
 
 async function timedV3Review(current,inspect){
@@ -1611,9 +1632,10 @@ export async function directV2ReviewPackage(p,q,fields,chain,fees,hash){
   return directV2Archive(p,q,fields,chain,fees,hash,directV2PreparationMatches);
 }
 
-function reviewDirectV2Providers(providers,archive,hash,current,previous,trusted=null){
+function reviewDirectV2Providers(providers,archive,hash,current,previous,trusted=null,replacementPoint=null){
   return timedV3Review(current,async check=>{
-    const [saved,prior,checkpoint]=structuredClone([archive,previous,trusted]);
+    const [saved,prior,checkpoint,point]=structuredClone([archive,previous,trusted,replacementPoint]);
+    verify(checkpoint===null || point===null);
     const {preparation:p,quote:q,chain,fields}=saved;
     const expected=await directV2Archive(p,q,fields,chain,p.feeContext,hash,directV2ArchivedPreparationMatches);
     verify(encodeTransactionTemplate(expected)===encodeTransactionTemplate(saved));
@@ -1663,7 +1685,7 @@ function reviewDirectV2Providers(providers,archive,hash,current,previous,trusted
       return review(p,q,id,{...observation,deposit,fullBlock,parentProof,minedProof},check);
     };
     const inspect=(provider,observe)=>
-      inspectSwapReceipt(provider,template,q,hash,check,observe,proof,audit(provider),directReceiptFields);
+      inspectSwapReceipt(provider,template,q,hash,check,observe,proof,audit(provider),point,directReceiptFields);
     if(providers.length===1) return (await inspect(providers[0])).result;
     return inspectEvmWitness(providers,template,q,hash,prior,check,inspect,directReceiptFields,checkpoint);
   });
@@ -1673,9 +1695,9 @@ export async function reviewDirectV2WalletReceipt(provider,archive,hash,current)
   return reviewDirectV2Providers([provider],archive,hash,current,null);
 }
 
-export async function reviewDirectV2Witness(primary,witness,archive,hash,current,previous=null,trusted=null){
+export async function reviewDirectV2Witness(primary,witness,archive,hash,current,previous=null,trusted=null,replacementPoint=null){
   verify(primary!==witness && [primary,witness].every(p=>typeof p?.request==='function'));
-  return reviewDirectV2Providers([primary,witness],archive,hash,current,previous,trusted);
+  return reviewDirectV2Providers([primary,witness],archive,hash,current,previous,trusted,replacementPoint);
 }
 
 export async function router02ReviewPackage(p,q,fields,chain,fees,hash){
@@ -1740,9 +1762,9 @@ async function bindRouter02Pairs(p,q,pools,dependencies){
     control[0].result?.rpcError===true && reads.length===new Set([from,to,factory,...Object.keys(dependencies)]).size+1);
 }
 
-function reviewRouter02Providers(providers,archive,hash,current,previous){
+function reviewRouter02Providers(providers,archive,hash,current,previous,replacementPoint=null){
   return timedV3Review(current,async check=>{
-    const [saved,prior]=structuredClone([archive,previous]);
+    const [saved,prior,point]=structuredClone([archive,previous,replacementPoint]);
     const {preparation:p,quote:q,chain}=saved;
     const {max_fee_per_gas}=p.feeContext;
     await validateRouter02Archive(saved,hash);
@@ -1766,7 +1788,7 @@ function reviewRouter02Providers(providers,archive,hash,current,previous){
     const {reviewRouter02Block}=await import('./router02-receipt.js');
     const audit=(id,repriced)=>({tx,receipt,mined,rows,before,after},observeWire)=>
       reviewRouter02Block(p,q,id,tx,receipt,mined,rows,before,after,observeWire,repriced);
-    const inspect=(provider,observe)=>inspectSwapReceipt(provider,template,q,hash,check,observe,proof,audit);
+    const inspect=(provider,observe)=>inspectSwapReceipt(provider,template,q,hash,check,observe,proof,audit,point);
     if(providers.length===1) return (await inspect(providers[0])).result;
     return inspectEvmWitness(providers,template,q,hash,prior,check,inspect);
   });
@@ -1776,9 +1798,9 @@ export async function reviewRouter02WalletReceipt(provider,archive,hash,current)
   return reviewRouter02Providers([provider],archive,hash,current,null);
 }
 
-export async function reviewRouter02Witness(primary,witness,archive,hash,current,previous=null){
+export async function reviewRouter02Witness(primary,witness,archive,hash,current,previous=null,replacementPoint=null){
   verify(primary!==witness && [primary,witness].every(p=>typeof p?.request==='function'));
-  return reviewRouter02Providers([primary,witness],archive,hash,current,previous);
+  return reviewRouter02Providers([primary,witness],archive,hash,current,previous,replacementPoint);
 }
 
 // Equal totals can hide changed OP fee inputs, including on the last receipt
@@ -1875,12 +1897,15 @@ async function inspectEvmWitness(providers,template,quote,hash,previous,check,in
     verify(observe(header)===height);
     return header;
   };
+  // Follow the included transaction's own block. An earlier observation
+  // or a caller-supplied checkpoint still refers to the original hash.
+  const settled=mined??left.repriced?.mined;
   let checkpoint=null,coverage=null,prior=null,ancestry;
-  const inclusion=mined?rpcInteger(mined.number):null;
+  const inclusion=settled?rpcInteger(settled.number):null;
   const trustedHeight=trusted===null?null:BigInt(trusted.blockNumber);
   if(trusted!==null)verify(mined && trustedHeight>=inclusion && trustedHeight-inclusion<=maxCheckpointLinks);
   let tags,low;
-  if(mined){
+  if(settled){
     const first=await Promise.all(providers.map(p=>block(p,'finalized')));
     check();
     tags=first.map(observe);
@@ -1900,7 +1925,7 @@ async function inspectEvmWitness(providers,template,quote,hash,previous,check,in
       if(ends.some(end=>end-inclusion>maxCheckpointLinks))coverage='HEIGHT_ONLY';
       else{
         await Promise.all(providers.map(async(p,i)=>{
-          const last=await checkDirectAncestry(quantity(template.transactionContext.chain_id),p,mined,ends[i],canonical,check);
+          const last=await checkDirectAncestry(quantity(template.transactionContext.chain_id),p,settled,ends[i],canonical,check);
           verify(last===(trusted===null?first[i].hash:trusted.blockHash));
         }));
         check();
@@ -1909,21 +1934,21 @@ async function inspectEvmWitness(providers,template,quote,hash,previous,check,in
     }
   }
   await Promise.all(providers.map(async(p,i)=>{
-    const tag=mined?observe(await block(p,'finalized')):null;
+    const tag=settled?observe(await block(p,'finalized')):null;
     check();
-    if(mined) verify(tag>=tags[i]);
+    if(settled) verify(tag>=tags[i]);
     const head=await block(p,'latest');
     check();
     const latest=observe(head);
     verify(!previous || latest>=oldHeight);
-    if(mined) verify(latest>=tag && latest>=inclusion);
-    else await (i===0?left:right).follow(head,left.start<right.start?left.start:right.start);
+    if(settled) verify(latest>=tag && latest>=inclusion);
+    if(!mined) await (i===0?left:right).follow(head,left.start<right.start?left.start:right.start);
     const heights=new Set([0n,anchorHeight]);
     if(previous) heights.add(oldHeight);
-    if(mined) for(const n of [tags[i],tag,low,BigInt(checkpoint.number),inclusion]) heights.add(n);
+    if(settled) for(const n of [tags[i],tag,low,BigInt(checkpoint.number),inclusion]) heights.add(n);
     await Promise.all([...heights].map(async n=>{
       const header=await canonical(p,n);
-      if(n===oldHeight && n!==inclusion && Array.isArray(header.transactions))
+      if(n===oldHeight && (!mined || n!==inclusion) && Array.isArray(header.transactions))
         verify(!header.transactions.includes(hash));
     }));
     check();
@@ -1932,19 +1957,22 @@ async function inspectEvmWitness(providers,template,quote,hash,previous,check,in
   }));
   if(previous){
     const unchanged=byHeight.get(oldHeight)===previous.blockHash;
-    verify((!unchanged || inclusion===oldHeight) &&
+    verify((!unchanged || (mined && inclusion===oldHeight)) &&
       (!byHash.has(previous.blockHash) || byHash.get(previous.blockHash)===oldHeight));
     prior=unchanged?'UNCHANGED':'ORPHANED';
   }
-  return {...result,coverage,checkpoint,prior,...(ancestry?{ancestry}:{})};
+  const evidence={coverage,checkpoint,...(ancestry?{ancestry}:{})};
+  if(left.repriced)return {...result,coverage:null,checkpoint:null,prior,
+    replacementReceipt:{...result.replacementReceipt,...evidence}};
+  return {...result,...evidence,prior};
 }
 
-export async function reviewV3Witness(primary,witness,template,quote,chain,hash,current,previous=null){
+export async function reviewV3Witness(primary,witness,template,quote,chain,hash,current,previous=null,replacementPoint=null){
   verify(primary!==witness && [primary,witness].every(p=>typeof p?.request==='function'));
   return timedV3Review(current,async check=>{
-    const [build,q,view,prior]=structuredClone([template,quote,chain,previous]);
+    const [build,q,view,prior,point]=structuredClone([template,quote,chain,previous,replacementPoint]);
     return inspectEvmWitness([primary,witness],build,q,hash,prior,check,
-      (provider,observe)=>inspectV3Receipt(provider,build,q,view,hash,check,observe),
+      (provider,observe)=>inspectV3Receipt(provider,build,q,view,hash,check,observe,point),
       isOpV3Chain(q.chainKey)?(await import('./v3-op-fees.js')).opFeeFields:[]);
   });
 }

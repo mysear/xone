@@ -534,7 +534,7 @@ export async function checkPortableV3Wallet({g,build,quote,chain,mine,balances:r
   assert.equal(utils.keccak256(signedTransaction),transactionHash);
   assert.equal(utils.parseTransaction(signedTransaction).chainId,id);
   const single=w=>reviewV3Receipt(w,build,quote,chain,transactionHash,current);
-  const pairedReview=(a,b)=>reviewV3Witness(a,b,build,quote,chain,transactionHash,current);
+  const pairedReview=(a,b,point=null)=>reviewV3Witness(a,b,build,quote,chain,transactionHash,current,null,point);
   async function checkMissing(){
     const absent={status:'PENDING',hash:transactionHash,observation:'UNKNOWN'};
     const paired={coverage:null,checkpoint:null,prior:null};
@@ -676,7 +676,15 @@ export async function checkPortableV3Wallet({g,build,quote,chain,mine,balances:r
       assert.equal(r.received,reverted?'0':quote.grossBuyAmount);
       assert.equal(r.inputLimit,build.approvalForMaximumInput.requiredInput);
       assert.equal(r.unusedInput,String(BigInt(r.inputLimit)-BigInt(r.spent)));
-      assert.deepEqual(await pairedReview(peer(),peer()),{...result,coverage:null,checkpoint:null,prior:null});
+      const expectedWitness=(end,links)=>({coverage:'COVERED',
+        checkpoint:{number:String(BigInt(end.number)),hash:end.hash},ancestry:{source:'RPC',links}});
+      const expectedPair=witness=>({...result,coverage:null,checkpoint:null,prior:null,replacementReceipt:{...r,...witness}});
+      assert(!Object.hasOwn(r,'coverage') && !Object.hasOwn(r,'checkpoint') && !Object.hasOwn(r,'ancestry'));
+      const both=await pairedReview(peer(),peer());
+      assert.deepEqual(both,expectedPair(expectedWitness(header,0)));
+      const {coverage,checkpoint,ancestry}=both.replacementReceipt;
+      const point={blockNumber:r.blockNumber,blockHash:r.blockHash};
+      await assert.rejects(pairedReview(peer(),peer(),{...point,blockHash:header.parentHash}));
       await assert.rejects(reviewV3Receipt(peer(),build,quote,chain,hash,current));
       // Both fixtures deploy the same contracts. Matching addresses cannot
       // make a receipt from the other signing domain a valid witness.
@@ -700,7 +708,18 @@ export async function checkPortableV3Wallet({g,build,quote,chain,mine,balances:r
       }
       replacements.push({kind:quote.kind,sellToken,buyToken,transactionHash,type:price.type,beneficiary,
         ganacheBlockHash:original.hash,baseFeePerGas:String(base),gasUsed:String(used),effectiveGasPrice:String(effective),
-        before:before.map(String),after:after.map(String),result});
+        before:before.map(String),after:after.map(String),result,witness:{coverage,checkpoint,ancestry}});
+      if(!reverted && beneficiary && quote.kind==='EXACT_IN'){
+        // Once the replacement falls outside automatic discovery, the saved
+        // block can locate it but cannot stand in for its signature or receipt.
+        for(let i=1;i<=17;i++)await rpc('evm_mine',Number(BigInt(header.timestamp))+i);
+        const end=await block('latest');
+        const missing=await pairedReview(peer(),peer());
+        assert.equal(missing.observation,'NONCE_CONSUMED');
+        assert.equal(missing.replacement,undefined);
+        assert.equal(missing.replacementReceipt,undefined);
+        assert.deepEqual(await pairedReview(peer(),peer(),point),expectedPair(expectedWitness(end,17)));
+      }
     }finally{
       if(beneficiary)assert(await rpc('miner_setEtherbase',miner));
       assert(await rpc('evm_revert',snapshot));

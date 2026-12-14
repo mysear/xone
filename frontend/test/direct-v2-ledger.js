@@ -30,8 +30,8 @@ export async function repricedLedger(utils,wallet,fixture,original,code){
   assert.notEqual(hash,original.hash);
   const signed={...t,maxFeePerGas,maxPriorityFeePerGas,hash,v:quantity(v),r,s,input:t.data};
   const charges=p.opFees?receiptFees(raw):null;
-  return ({revert=false,fees=charges}={})=>{
-    const view=ledger(utils,fixture,signed,code,fees,{revert,descendants:1,openingFunds:10n**23n});
+  return ({revert=false,fees=charges,descendants=1,finalizedDepth=0,lag=false}={})=>{
+    const view=ledger(utils,fixture,signed,code,fees,{revert,descendants,finalizedDepth,lag,openingFunds:10n**23n});
     const rpc=view.provider.request;
     view.provider.request=req=>req.method==='eth_getTransactionByHash' && req.params[0]===original.hash?
       Promise.resolve(null):rpc(req);
