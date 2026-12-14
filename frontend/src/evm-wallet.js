@@ -1113,10 +1113,9 @@ const maxPendingAdvance=16n;
 // A nonce increase alone cannot identify a replacement. Search at most the
 // last 16 candidate blocks and their parents, without crossing the quote.
 const maxReplacementBlocks=16n;
-async function inspectMissingV3Receipt(provider,template,hash,check,observe,anchor,origin,anchors,block){
+async function inspectMissingEvmReceipt(provider,template,hash,check,observe,anchor,origin,anchors,block,proofChain){
   const {transaction:t,transactionContext:c}=template;
-  const direct=template.directV2;
-  const [roots,accounts,transactions]=direct?await Promise.all([
+  const [roots,accounts,transactions]=proofChain?await Promise.all([
     import('./evm-block-roots.js'),import('./evm-account-proof.js'),import('./evm-block-transactions.js')
   ]):[];
   check();
@@ -1130,11 +1129,11 @@ async function inspectMissingV3Receipt(provider,template,hash,check,observe,anch
       (number===height+1n)===(header.parentHash===anchor.hash) && rpcInteger(header.timestamp)>=rpcInteger(anchor.timestamp) &&
       Array.isArray(header.transactions) && header.transactions.length<=4096 &&
       header.transactions.every(validHash) && !header.transactions.includes(hash));
-    if(direct)verify(roots.evmHeaderHash(t.chainId,header)===header.hash &&
+    if(proofChain)verify(roots.evmHeaderHash(proofChain,header)===header.hash &&
       new Set(header.transactions).size===header.transactions.length);
     if(number===height){
       checkSameV3Header(anchor,header);
-      if(direct)verify(transactions.sameExecutionHeader(anchor,header));
+      if(proofChain)verify(transactions.sameExecutionHeader(anchor,header));
     }
   }
   validate(head,start);
@@ -1143,11 +1142,11 @@ async function inspectMissingV3Receipt(provider,template,hash,check,observe,anch
   async function readNonce(header){
     const pinned=pinnedReader(provider,header.hash);
     const [value,proof]=await Promise.all([pinned('eth_getTransactionCount',t.from),
-      direct?pinned('eth_getProof',t.from,[]):null]);
+      proofChain?pinned('eth_getProof',t.from,[]):null]);
     check();
     const nonce=rpcInteger(value);
     verify(nonce>=expected);
-    if(direct){
+    if(proofChain){
       verify(header.hash!==anchor.hash || nonce===expected);
       verify(accounts.verifyEvmAccountProof(header.stateRoot,t.from,proof,
         {nonce,balance:rpcInteger(proof.balance,256)}));
@@ -1178,14 +1177,14 @@ async function inspectMissingV3Receipt(provider,template,hash,check,observe,anch
       if(prior===expected){
         const {findReplacement}=await import('./direct-v2-replacement.js');
         check();
-        return findReplacement(provider,child,template,hash,check);
+        return findReplacement(provider,child,{chainId:proofChain,from:t.from,nonce:quantity(expected)},hash,check);
       }
       child=parent;
       nonce=prior;
     }
     return null;
   }
-  const other=direct && first.nonce>expected?await replacement():null;
+  const other=proofChain && first.nonce>expected?await replacement():null;
   check();
   let previous=head;
   async function follow(last,low){
@@ -1227,7 +1226,7 @@ async function inspectMissingV3Receipt(provider,template,hash,check,observe,anch
   verify(receipt===null && rpcInteger(network)===BigInt(c.chain_id));
   checkSameV3Header(origin,genesis);
   checkSameV3Header(anchor,reference);
-  if(direct)verify(transactions.sameExecutionHeader(anchor,reference));
+  if(proofChain)verify(transactions.sameExecutionHeader(anchor,reference));
   const result={status:'PENDING',hash,observation:first.observation};
   if(other)result.replacement=other;
   return {result,receipt,start,follow,nonce:first.nonce};
@@ -1283,7 +1282,12 @@ async function inspectEvmReceipt(provider,template,quote,hash,check,observe,proo
   check();
   const receipt=await request(provider,'eth_getTransactionReceipt',[hash]);
   check();
-  if(receipt===null) return inspectMissingV3Receipt(provider,template,hash,check,observe,anchor,origin,anchors,block);
+  const ethereum=ethereumRouter(template,quote);
+  if(receipt===null){
+    // Standard V3 carries the chain ID in its verified signing context.
+    const proofChain=template.directV2 || ethereum?quantity(c.chain_id):null;
+    return inspectMissingEvmReceipt(provider,template,hash,check,observe,anchor,origin,anchors,block,proofChain);
+  }
   const number=rpcInteger(receipt.blockNumber);
   verify(number>height && validHash(receipt.blockHash) && receipt.transactionHash===hash &&
     receipt.contractAddress===null && ['0x0','0x1'].includes(receipt.status));
@@ -1297,7 +1301,6 @@ async function inspectEvmReceipt(provider,template,quote,hash,check,observe,proo
     mined.parentHash===parent.hash && mined.hash!==parent.hash && rpcInteger(mined.number)===number &&
     rpcInteger(parent.number)===number-1n && (number===height+1n)===(parent.hash===anchor.hash) &&
     rpcInteger(mined.timestamp)>=rpcInteger(parent.timestamp) && rpcInteger(parent.timestamp)>=rpcInteger(anchor.timestamp));
-  const ethereum=ethereumRouter(template,quote);
   if((template.directV2 || ethereum) && !observe){
     const {pinHeader}=headerPins();
     for(const header of [origin,anchor,parent,mined]) pinHeader(header);
@@ -1711,14 +1714,14 @@ async function inspectEvmWitness(providers,template,quote,hash,previous,check,in
       verify(trustedHeight<=low);
       checkpoint={number:trusted.blockNumber,hash:trusted.blockHash};
     }
-    if(template.directV2 && coverage==='COVERED'){
+    if((template.directV2 || ethereum) && coverage==='COVERED'){
       // In RPC mode walk each provider to its own first finalized tag.
       // An external hash instead fixes the common endpoint for both walks.
       const ends=tags.map(tag=>trustedHeight??tag);
       if(ends.some(end=>end-inclusion>maxCheckpointLinks))coverage='HEIGHT_ONLY';
       else{
         await Promise.all(providers.map(async(p,i)=>{
-          const last=await checkDirectAncestry(template.transaction.chainId,p,mined,ends[i],canonical,check);
+          const last=await checkDirectAncestry(quantity(template.transactionContext.chain_id),p,mined,ends[i],canonical,check);
           verify(last===(trusted===null?first[i].hash:trusted.blockHash));
         }));
         check();

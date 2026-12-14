@@ -9,9 +9,7 @@ function verify(ok){
 // The caller has proved that the EOA nonce crossed the expected value in
 // this block. A crossing alone is not evidence of a signed replacement:
 // e.g. EIP-7702 can also advance an authority's nonce.
-export async function findReplacement(provider,header,template,hash,check){
-  const {chainId,from}=template.transaction;
-  const nonce='0x'+BigInt(template.transactionContext.nonce).toString(16);
+export async function findReplacement(provider,header,{chainId,from,nonce},hash,check){
   const block=structuredClone(header);
   check();
   verify(block.transactions.length>0 && block.transactions.length<=4096 && !block.transactions.includes(hash));

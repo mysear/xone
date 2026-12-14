@@ -274,6 +274,11 @@ def check_row(scope, row):
         check_location(item)
         if scope != PORTABLE or chain_id != 1:
             require(not {'allowanceBefore', 'allowanceAfter'}.intersection(item), 'unexpected allowance evidence')
+            require('ancestry' not in item, 'unexpected execution ancestry')
+        else:
+            ancestry = item.get('ancestry')
+            require(ancestry == dict(source='RPC', links=0) and type(ancestry['links']) is int,
+                    'Ethereum inclusion-height ancestry')
         if not (scope == PORTABLE and chain_id == 1 and name == 'reverted'):
             require(not {'canonicalReceiptReplay', 'ganacheBlockHash', 'replayBlockHash'}.intersection(item),
                     'unexpected receipt replay')

@@ -32,7 +32,7 @@ allowed['/src/router02-policy.js']='src/router02-policy.js';
 allowed['/src/direct-v2-broadcast.js']='src/direct-v2-broadcast.js';
 allowed['/src/keccak.js']='src/keccak.js';
 allowed['/src/evm-signer.js']='src/evm-signer.js';
-for(const name of ['evm-block-transactions','evm-block-roots','evm-block-worker','evm-account-proof']){
+for(const name of ['evm-block-transactions','evm-block-roots','evm-block-worker','evm-account-proof','direct-v2-replacement']){
  allowed['/src/'+name+'.js']='src/'+name+'.js';
 }
 const server=createServer(async(req,res)=>{try{const file=allowed[new URL(req.url,'http://local').pathname];if(!file){res.writeHead(404);return res.end();}res.setHeader('Content-Type',file.endsWith('.js')?'application/javascript':file.endsWith('.css')?'text/css':'text/html');res.end(await readFile(path.join(root,'frontend',file)));}catch{res.writeHead(500);res.end();}});
@@ -362,13 +362,13 @@ async function checkRouterWallet(kind,q,p,e){
     assert.equal(branch.browserReview.packageSha256,signed.result.packageSha256);
     assert.equal(branch.browserReview.syntheticHeight,true);
     assert.deepEqual(branch.browserReview.observations,['UNKNOWN','SEEN_PENDING','NONCE_CONSUMED']);
-    assert.deepEqual(branch.browserReview.rejected,['digest','hash','preparation','balance','payerPath','routerCode','stalePair',
+    assert.deepEqual(branch.browserReview.rejected,['digest','hash','preparation','balance','nonceProof','replacementWire','payerPath','routerCode','stalePair',
      'balanceKey','balanceValue','balancePath','allowanceKey','allowanceValue','allowancePath','ignoredProofPin','reorg',
      'rereadRoot','parentHeader','transactionsRoot','receiptsRoot','targetBloom']);
     const witness=branch.browserReview.witness;
     for(const key of ['syntheticFinalized','covered','lagged','reIncluded','disappeared'])assert.equal(witness[key],true);
     assert.deepEqual(witness.observations,branch.browserReview.observations);
-    assert.deepEqual(witness.rejected,['url','finalizedConflict','shiftedBalances','shiftedToken','shiftedAllowance','missingTokenProof','neighborWire','pendingDisagreement']);
+    assert.deepEqual(witness.rejected,['url','badLink','finalizedConflict','shiftedBalances','shiftedToken','shiftedAllowance','missingTokenProof','neighborWire','replacementReceipt','pendingDisagreement']);
     assert.equal(branch.giftIn,7);
     assert.equal(branch.giftOut,11);
     assert.equal(branch.funding,'LOCAL_DONOR_BALANCE_SLOT_INJECTION');

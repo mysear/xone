@@ -12,8 +12,19 @@ const flip=s=>s.slice(0,-1)+(parseInt(s.at(-1),16)^1).toString(16);
 const pendingMessages={
   UNKNOWN:'未查到该交易，无法确认是否已提交',
   SEEN_PENDING:'已查到匹配的待打包交易',
-  NONCE_CONSUMED:'未查到该交易，付款人的链上 nonce 已超过本笔 nonce。无法确认交易是否被替换或成交'
+  NONCE_CONSUMED:'已核验同一付款人和 nonce 的另一笔签名交易'
 };
+
+function checkPending(text,mode,source,view){
+  assert(text.includes('PENDING') && !text.includes('finalized'));
+  if(mode==='NONCE_CONSUMED'){
+    const {block,tx}=view;
+    assert(text.includes(source+'暂无原交易回执。'+pendingMessages[mode]+' '+tx.hash));
+    assert(text.includes('区块 '+BigInt(block.number)+' · '+block.hash));
+    assert(text.includes('不能据此认定原交易成交'));
+  }else assert(text.includes(source+'暂无回执，'+pendingMessages[mode]));
+  assert(text.includes('避免重复提交'));
+}
 
 export async function downloadReview(page,p,q,hash,wire){
   const [download]=await Promise.all([page.waitForEvent('download'),page.click('#router02ReceiptDownload')]);
@@ -61,6 +72,18 @@ function walletView(p,q,state,shifted){
     [p.transaction.from,p.transaction.to]).slice(2);
   const keys=new Map([[sellToken,[slot(p.transaction.from),approvalKey]],[buyToken,[slot(recipient)]]]);
   const valid=continuation(q,state);
+  const other=continuation(q,state.replacement);
+  assert.equal(other.parent.hash,valid.parent.hash);
+  assert.notEqual(other.tx.hash,valid.tx.hash);
+  // Synthetic empty successors allow the witness to check a nonzero path.
+  const successor=(b,delta=1n)=>{
+    const empty=utils.keccak256('0x80');
+    const next={...b,number:quantity(BigInt(b.number)+1n),parentHash:b.hash,
+      timestamp:quantity(BigInt(b.timestamp)+delta),gasUsed:'0x0',logsBloom:'0x'+'00'.repeat(256),
+      transactions:[],transactionsRoot:empty,receiptsRoot:empty};
+    return {...next,hash:shanghaiHash(next)};
+  };
+  const middle=successor(valid.block),end=successor(middle);
   const variants=new Map(['transactionsRoot','receiptsRoot'].map(key=>[key,continuation(q,state,key)]));
   const height=BigInt(q.snapshotRef.block.number_or_slot);
   const headers=new Map(p.rpcObservations.filter(r=>r.method==='eth_getBlockByNumber')
@@ -79,14 +102,22 @@ function walletView(p,q,state,shifted){
     assert.deepEqual(proofs,expected);
   }
   const request=async({method,params=[]},mode)=>{
-    const {parent,block,rows:receipts,fullBlock,tx,heights}=variants.get(mode)??valid;
+    const replaced=['NONCE_CONSUMED','nonceProof','replacementWire','replacementReceipt'].includes(mode);
+    const {parent,block,rows:receipts,fullBlock,tx,heights}=replaced?other:variants.get(mode)??valid;
     headers.set(mined,block);
     const [arg]=params,pin=params.at(-1);
-    const pending=Object.hasOwn(pendingMessages,mode);
+    const pending=replaced || Object.hasOwn(pendingMessages,mode);
     counts.set(method,(counts.get(method)??0)+1);
     if(method==='eth_chainId')return quantity(31337);
     if(method==='eth_getBlockByNumber'){
-      if(arg==='latest' && pin===false)return headers.get(pending?prev:mined);
+      if(['extended','badLink'].includes(mode)){
+        if(['latest','finalized',end.number].includes(arg))return end;
+        if(arg===middle.number){
+          changes.add(mode);
+          return mode==='badLink'?{...middle,stateRoot:flip(middle.stateRoot)}:middle;
+        }
+      }
+      if(arg==='latest' && pin===false)return headers.get(pending && !replaced?prev:mined);
       if(arg==='finalized' && pin===false){
         assert(!pending);
         changes.add('finalized');
@@ -112,6 +143,10 @@ function walletView(p,q,state,shifted){
     if(method==='eth_getBlockByHash'){
       assert.equal(arg,block.hash);
       assert.equal(pin,true);
+      if(mode==='replacementWire'){
+        changes.add(mode);
+        return {...fullBlock,transactions:[{...tx,value:'0x1'}]};
+      }
       if(variants.has(mode))changes.add(mode);
       if(mode==='neighborWire'){
         changes.add(mode);
@@ -124,7 +159,7 @@ function walletView(p,q,state,shifted){
       return fullBlock;
     }
     if(method==='eth_getTransactionReceipt'){
-      if(pending && arg===tx.hash)return null;
+      if(pending && arg===valid.tx.hash)return null;
       const row=receipts.find(r=>r.transactionHash===arg);
       assert(row);
       if(mode==='targetBloom' && arg===tx.hash){
@@ -134,13 +169,17 @@ function walletView(p,q,state,shifted){
       return row;
     }
     if(method==='eth_getTransactionByHash'){
-      assert.equal(arg,tx.hash);
+      assert.equal(arg,valid.tx.hash);
       if(mode==='SEEN_PENDING')return {...tx,blockHash:null,blockNumber:null,transactionIndex:null,gasPrice:tx.maxFeePerGas};
       if(pending)return null;
       return {...tx,blockNumber:mined};
     }
     if(method==='eth_getBlockReceipts'){
       assert.equal(arg,block.hash);
+      if(mode==='replacementReceipt'){
+        changes.add(mode);
+        return [{...receipts[0],status:'0x0'}];
+      }
       if(mode==='neighbor'){
         // Change only the first donation's price. The target receipt, logs,
         // gas totals and all pinned balances remain valid on each provider.
@@ -163,6 +202,15 @@ function walletView(p,q,state,shifted){
       return 'unknownBlock';
     }
     pinned.add(pin.blockHash);
+    if(replaced && pin.blockHash===block.hash){
+      assert.equal(arg,tx.from);
+      if(method==='eth_getTransactionCount')return state.replacement.count;
+      assert.equal(method,'eth_getProof');
+      const {proof}=state.replacement;
+      if(mode!=='nonceProof')return proof;
+      changes.add(mode);
+      return {...proof,accountProof:proof.accountProof.map((v,i)=>i===0?flip(v):v)};
+    }
     if(method==='eth_getProof'){
       // The adapter changes only the header links and height. Prove each
       // account at the original VM height against the unchanged state root.
@@ -232,11 +280,6 @@ function walletView(p,q,state,shifted){
       const offset=state.allowanceSource==='ORIGINAL_MAX'?-1n:1n;
       return utils.hexZeroPad(quantity(BigInt(result)+offset),32);
     }
-    // Model a competing transaction consuming the same nonce on this branch.
-    if(mode==='NONCE_CONSUMED' && method==='eth_getTransactionCount'){
-      assert(arg===tx.from && pin.blockHash===parent.hash && result===tx.nonce);
-      return quantity(BigInt(result)+1n);
-    }
     if(mode==='balance' && method==='eth_getBalance' && pin.blockHash===block.hash){
       changes.add(mode);
       return quantity(BigInt(result)+1n);
@@ -247,7 +290,7 @@ function walletView(p,q,state,shifted){
     }
     return result;
   };
-  return {request,counts,pinned,changes,proofs,checkProofs,block:valid.block,parent:valid.parent};
+  return {request,counts,pinned,changes,proofs,checkProofs,block:valid.block,parent:valid.parent,other,end};
 }
 
 // Intercept the second provider at the HTTP boundary. Both test views use
@@ -306,7 +349,7 @@ async function checkWitness(page,p,q,state,peer,shifts){
   const covered=await review('valid');
   assert.match(covered,/所填原区块哈希与规范链一致/);
   assert.match(covered,/双节点 finalized 标签已覆盖交易区块/);
-  assert(covered.includes('共同检查点 '+number+' · '+block.hash));
+  assert(covered.includes('检查点 '+number+' · '+block.hash+' · 检查点即收录块'));
   assert(covered.includes(allowanceText(state)));
   for(const item of [audit.status,'实付 '+audit.spent+'（','实收 '+audit.received+'（','Gas 费 '+audit.feeWei+' wei'])
     assert(covered.includes(item));
@@ -317,6 +360,11 @@ async function checkWitness(page,p,q,state,peer,shifts){
   for(const method of ['eth_getTransactionByHash','eth_getBlockReceipts','eth_getBlockByHash','eth_getCode',
     'eth_getTransactionCount','eth_getBalance','eth_call'])assert(reads[method]>0);
   assert(reads.eth_getTransactionReceipt>=2);
+  const extended=await review('extended');
+  assert(extended.includes('检查点 '+(number+2n)+' · '+peer.end.hash));
+  assert(extended.includes('已核对从收录块至检查点的 2 个连续父块链接') && peer.changes.has('extended'));
+  assert.match(await review('extended','badLink'),/双节点核账未通过/);
+  assert(peer.changes.has('badLink'));
   await previous(number-1n,flip(parent.hash));
   const lag=await review('valid','lag');
   assert.match(lag,/所填原区块哈希与规范链不符，交易当前已收录/);
@@ -343,20 +391,23 @@ async function checkWitness(page,p,q,state,peer,shifts){
     extra.neighborRejected=true;
   }
   const observations=[];
-  for(const [key,message] of Object.entries(pendingMessages)){
+  for(const key of Object.keys(pendingMessages)){
     const text=await review(key);
     assert.match(text,/所填原区块哈希与规范链不符，当前暂无回执/);
-    assert(text.includes('双节点暂无回执，'+message) && !text.includes('finalized'));
-    assert.deepEqual(peer.pinned,new Set([parent.hash]));
+    checkPending(text,key,'双节点',peer.other);
+    assert.deepEqual(peer.pinned,new Set(key==='NONCE_CONSUMED'?[parent.hash,peer.other.block.hash]:[parent.hash]));
+    assert(peer.counts.get('eth_getProof')>=3);
     assert(peer.counts.get('eth_getTransactionCount')>=3);
     observations.push(key);
   }
+  assert.match(await review('NONCE_CONSUMED','replacementReceipt'),/双节点核账未通过/);
+  assert(peer.changes.has('replacementReceipt'));
   assert.match(await review('UNKNOWN','NONCE_CONSUMED'),/双节点核账未通过/);
   assert(peer.counts.get('eth_getTransactionCount')>=2);
   await page.uncheck('#router02WitnessEnabled');
   assert.equal(await page.textContent(status),'');
   return {syntheticFinalized:true,covered:true,lagged:true,reIncluded:true,disappeared:true,
-    rejected:['url','finalizedConflict','shiftedBalances','shiftedToken','shiftedAllowance','missingTokenProof','neighborWire','pendingDisagreement'],observations,reads,...extra};
+    rejected:['url','badLink','finalizedConflict','shiftedBalances','shiftedToken','shiftedAllowance','missingTokenProof','neighborWire','replacementReceipt','pendingDisagreement'],observations,reads,...extra};
 }
 
 export async function reviewSettlement(source,{file,digest},p,q,hash,state,isolatedSend){
@@ -375,7 +426,7 @@ export async function reviewSettlement(source,{file,digest},p,q,hash,state,isola
     if(barrier.seen.size===4)barrier.release();
     return barrier.ready;
   };
-  const {request,counts,pinned,changes,proofs,checkProofs,block,parent}=walletView(p,q,state,shifted('wallet'));
+  const {request,counts,pinned,changes,proofs,checkProofs,block,parent,other}=walletView(p,q,state,shifted('wallet'));
   const peer=walletView(p,q,state,shifted('witness'));
   const {audit}=state;
   const rejected=[];
@@ -444,13 +495,13 @@ export async function reviewSettlement(source,{file,digest},p,q,hash,state,isola
     await check('preparation',{...file,buffer},sha(buffer));
     assert.equal(counts.size,0);
     const observations=[];
-    for(const [mode,message] of Object.entries(pendingMessages)){
+    for(const mode of Object.keys(pendingMessages)){
       counts.clear();
       pinned.clear();
       const text=await check(mode);
-      assert(text.includes('PENDING · 钱包节点暂无回执，'+message+'。请先核对钱包记录并稍后重查，避免重复提交。'));
-      assert.deepEqual(pinned,new Set([parent.hash]));
-      for(const method of ['eth_getTransactionReceipt','eth_getTransactionByHash','eth_getTransactionCount'])
+      checkPending(text,mode,'钱包节点',other);
+      assert.deepEqual(pinned,new Set(mode==='NONCE_CONSUMED'?[parent.hash,other.block.hash]:[parent.hash]));
+      for(const method of ['eth_getTransactionReceipt','eth_getTransactionByHash','eth_getTransactionCount','eth_getProof'])
         assert(counts.get(method)>=2);
       await page.evaluate(()=>window.switchWalletNetwork());
       assert.match(await page.textContent('#router02ReceiptStatus'),/钱包状态已变化/);
@@ -458,7 +509,7 @@ export async function reviewSettlement(source,{file,digest},p,q,hash,state,isola
     }
     await check('balance');
     assert(changes.has('balance'));
-    for(const mode of ['payerPath','routerCode','stalePair','balanceKey','balanceValue','balancePath',
+    for(const mode of ['nonceProof','replacementWire','payerPath','routerCode','stalePair','balanceKey','balanceValue','balancePath',
       'allowanceKey','allowanceValue','allowancePath',
       'ignoredProofPin','reorg','rereadRoot','parentHeader','transactionsRoot','receiptsRoot','targetBloom']){
       await check(mode);

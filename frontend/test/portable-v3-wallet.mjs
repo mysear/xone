@@ -110,6 +110,12 @@ export async function checkPortableV3Wallet({g,build,quote,chain,mine}){
         alterFull?.(full);
         return full;
       }
+      if(method==='eth_getBlockReceipts'){
+        assert.equal(id,1);
+        const header=await rpc('eth_getBlockByHash',arg,false);
+        assert.equal(header.hash,arg);
+        return Promise.all(header.transactions.map(hash=>rpc('eth_getTransactionReceipt',hash)));
+      }
       if(pinned.has(method) || method==='eth_getProof'){
         if(method==='eth_getTransactionCount' && tag==='pending') return rpc(method,...params);
         const ref=params.at(-1);
@@ -210,6 +216,92 @@ export async function checkPortableV3Wallet({g,build,quote,chain,mine}){
   for(const reads of proofReads)assert.deepEqual(reads,id===1?addresses:new Set());
   assert.equal(utils.keccak256(signedTransaction),transactionHash);
   const single=w=>reviewV3Receipt(w,build,quote,chain,transactionHash,current);
+  const pairedReview=(a,b)=>reviewV3Witness(a,b,build,quote,chain,transactionHash,current);
+  async function checkMissing(){
+    const absent={status:'PENDING',hash:transactionHash,observation:'UNKNOWN'};
+    const paired={coverage:null,checkpoint:null,prior:null};
+    assert.deepEqual(await single(node()),absent);
+    assert.deepEqual(await pairedReview(node(),node()),{...absent,...paired});
+    const snap=await rpc('evm_snapshot');
+    try{
+      // Spend this nonce on a transfer in a disposable branch. The signed
+      // swap never enters the VM until this branch has been discarded.
+      const other=await rpc('eth_sendTransaction',{from,to:from,value:'0x0',gas:'0x5208',nonce:hex(build.transactionContext.nonce)});
+      assert.notEqual(other,transactionHash);
+      const included=await block('latest');
+      assert.equal(included.parentHash,head.hash);
+      assert.deepEqual(included.transactions,[other]);
+      const consumed={...absent,observation:'NONCE_CONSUMED'};
+      const replaced={...consumed,replacement:{transactionHash:other,
+        blockNumber:String(BigInt(included.number)),blockHash:included.hash}};
+      assert.deepEqual(await single(node()),replaced);
+      const reads=[new Set(),new Set()];
+      const tracked=i=>node({inspectProof:(_,address,hash)=>{
+        assert.equal(address,from);
+        reads[i].add(hash);
+      }});
+      assert.deepEqual(await pairedReview(tracked(0),tracked(1)),{...replaced,...paired});
+      for(const seen of reads)assert.deepEqual(seen,new Set([head.hash,included.hash]));
+      // The RPC sender projections are not part of either trie. If a peer
+      // reports no matching sender, do not infer a replacement from nonce
+      // alone. Two peers must agree on whether a candidate was found.
+      const noCandidate=()=>{
+        const peer=node({alterFull:full=>{full.transactions[0].from=to;}});
+        return {async request(req){
+          const value=await peer.request(req);
+          if(req.method==='eth_getBlockReceipts')value[0].from=to;
+          return value;
+        }};
+      };
+      assert.deepEqual(await single(noCandidate()),consumed);
+      assert.deepEqual(await pairedReview(noCandidate(),noCandidate()),{...consumed,...paired});
+      await assert.rejects(pairedReview(node(),noCandidate()));
+      for(const fault of ['nonce','parentProof','signature','receipt','reread']){
+        let changed=false;
+        const peer=node({inspectProof:(proof,_,at)=>{
+          if(fault==='nonce' && at===included.hash){
+            proof.nonce=hex(BigInt(proof.nonce)+1n);
+            changed=true;
+          }
+          if(fault==='parentProof' && at===head.hash){
+            proof.accountProof=[];
+            changed=true;
+          }
+        },alterFull:full=>{
+          if(fault!=='signature')return;
+          full.transactions[0].s=hex(BigInt(full.transactions[0].s)^1n);
+          changed=true;
+        }});
+        const bad={async request(req){
+          const value=await peer.request(req);
+          if(fault==='receipt' && req.method==='eth_getBlockReceipts'){
+            changed=true;
+            value[0].status='0x0';
+          }
+          if(fault==='reread' && req.method==='eth_getBlockByNumber' && req.params[0]===included.number){
+            changed=true;
+            return {...value,transactionsRoot:head.stateRoot};
+          }
+          return value;
+        }};
+        await assert.rejects(fault==='nonce'?single(bad):pairedReview(node(),bad));
+        assert(changed,fault);
+      }
+      // Exercise the search boundary once. More distant nonce consumption
+      // stays inconclusive rather than naming a transaction beyond the cap.
+      if(quote.kind==='EXACT_IN' && sellToken<buyToken){
+        for(let i=0;i<15;i++)await rpc('evm_mine');
+        assert.deepEqual(await single(node()),replaced);
+        await rpc('evm_mine');
+        assert.deepEqual(await single(node()),consumed);
+      }
+    }finally{
+      assert(await rpc('evm_revert',snap));
+    }
+    assert.equal((await block('latest')).hash,head.hash);
+    assert.deepEqual(await single(node()),absent);
+  }
+  if(id===1)await checkMissing();
   async function replayHeader(original,receipt){
     const fullBlock=await rpc('eth_getBlockByHash',original.hash,true);
     return canonicalGanacheBlock({chainId:'0x1',block:original,fullBlock,rows:[receipt],index:0,
@@ -278,8 +370,36 @@ export async function checkPortableV3Wallet({g,build,quote,chain,mine}){
       assert.equal(one.allowanceBefore,String(allowanceAt(mined.parentHash)));
       assert.equal(one.allowanceAfter,String(allowanceAt(mined.hash)));
     }
-    assert.deepEqual(both,{...one,coverage:'COVERED',prior:null,
+    assert.deepEqual(both,{...one,coverage:'COVERED',prior:null,...(id===1?{ancestry:{source:'RPC',links:0}}:{}),
       checkpoint:{number:String(BigInt(receipt.blockNumber)),hash:mined.hash}});
+    if(id===1 && !reverted){
+      const snap=await rpc('evm_snapshot');
+      try{
+        for(let i=1;i<=3;i++)await rpc('evm_mine',Number(BigInt(mined.timestamp))+i);
+        const end=await block('latest');
+        assert.deepEqual(await paired(ledger()),{...both,ancestry:{source:'RPC',links:3},
+          checkpoint:{number:String(BigInt(end.number)),hash:end.hash}});
+        // Both peers advertise the same finalized hash and tampered interior
+        // header. Their agreement cannot substitute for the hash and links.
+        for(const field of ['parentHash','stateRoot']){
+          let changed=false;
+          const middle=hex(BigInt(mined.number)+2n);
+          const forged=()=>{
+            const p=ledger();
+            return {async request(req){
+              const value=await p.request(req);
+              if(req.method!=='eth_getBlockByNumber'||req.params[0]!==middle)return value;
+              changed=true;
+              return {...value,[field]:head.hash};
+            }};
+          };
+          await assert.rejects(pairedReview(forged(),forged()));
+          assert(changed,field);
+        }
+      }finally{
+        assert(await rpc('evm_revert',snap));
+      }
+    }
     assert.equal(one.status,reverted?'REVERTED':'SUCCESS');
     assert.equal(one.spent,reverted?'0':quote.consumedIn);
     assert.equal(one.received,reverted?'0':quote.grossBuyAmount);

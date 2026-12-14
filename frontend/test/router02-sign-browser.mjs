@@ -272,7 +272,10 @@ export async function checkRouter02Signing(page,q,p,pathCase,localSettlement=fal
    wire=null;
    try{
     const {settleRouter02}=await import('./router02-settle-vm.mjs');
-    settlement=await settleRouter02(q,p,enabled?captured:downloaded,digest,
+    // Sign a separate zero-value self-transfer inside the disposable test
+    // provider. It never reaches the page or the reviewed swap's ledger.
+    const alternate=await vm.request({method:'eth_signTransaction',params:[{...tx,to:tx.from,data:'0x',value:'0x0'}]});
+    settlement=await settleRouter02(q,p,enabled?captured:downloaded,digest,alternate,
       state=>reviewSettlement(page,pack,p,q,digest,state,isolatedSend));
    }catch(error){
     // Provider errors may embed the complete signed transaction.

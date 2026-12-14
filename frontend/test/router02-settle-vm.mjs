@@ -106,7 +106,33 @@ async function blockReceipts(rpc,block){
   return rows;
 }
 
-async function branch(rpc,q,p,wire,hash,expired,accounts,review){
+async function replacementBlock(rpc,parent,from,nonce,wire){
+  const snap=await rpc('evm_snapshot');
+  try{
+    const hash=await rpc('eth_sendRawTransaction',wire);
+    const block=await rpc('eth_getBlockByNumber','latest',false);
+    assert.equal(block.parentHash,parent.hash);
+    assert.deepEqual(block.transactions,[hash]);
+    const fullBlock=await rpc('eth_getBlockByHash',block.hash,true);
+    const [tx]=fullBlock.transactions;
+    assert.equal(tx.from,from);
+    assert.equal(tx.to,from);
+    assert.equal(tx.nonce,nonce);
+    const rows=await blockReceipts(rpc,block);
+    assert.equal(rows[0].status,'0x1');
+    canonicalGanacheBlock({chainId:'0x7a69',block,fullBlock,rows,index:0,signedHex:wire});
+    const proof=await rpc('eth_getProof',from,[],block.number);
+    const count=await rpc('eth_getTransactionCount',from,block.number);
+    assert.equal(count,quantity(BigInt(nonce)+1n));
+    assert.equal(proof.nonce,count);
+    return {parent,block,fullBlock,rows,tx,receiptsRoot:block.receiptsRoot,proof,count};
+  }finally{
+    assert(await rpc('evm_revert',snap));
+    assert.equal((await rpc('eth_getBlockByNumber','latest',false)).hash,parent.hash);
+  }
+}
+
+async function branch(rpc,q,p,wire,hash,expired,accounts,review,alternate){
   const {from,nonce}=p.transaction;
   const {sellToken,buyToken,recipient}=q.executionBinding;
   const deadline=Math.floor(q.validity.expiresAtMs/1000);
@@ -148,6 +174,7 @@ async function branch(rpc,q,p,wire,hash,expired,accounts,review){
     const before=await balances();
     assert.equal(before.allowance,limited?BigInt(p.inputLimit):max);
     assert.equal(before.nonce,BigInt(nonce));
+    const replacement=donors?await replacementBlock(rpc,parent,from,nonce,alternate):null;
     const hashes=donors?await mineBatch(rpc,p.transaction,q.executionBinding,donors,submit):[await submit()];
     const index=donors?1:0;
     assert.equal(hashes[index],hash);
@@ -196,7 +223,7 @@ async function branch(rpc,q,p,wire,hash,expired,accounts,review){
     const {receiptsRoot}=canonical.block;
     const approval={allowanceBefore:String(before.allowance),allowanceAfter:String(after.allowance),
       allowanceSource:limited?'LOCAL_INPUT_LIMIT_SLOT_INJECTION':'ORIGINAL_MAX'};
-    const browserReview=review?await review({rpc,parent,block,rows,tx,audit,fullBlock,receiptsRoot,...approval}):null;
+    const browserReview=review?await review({rpc,parent,block,rows,tx,audit,fullBlock,receiptsRoot,replacement,...approval}):null;
     return {...audit,...approval,transactionHash:hash,blockHash:block.hash,nonceBefore:String(before.nonce),
       transactionsRoot:block.transactionsRoot,vmReceiptsRoot:block.receiptsRoot,receiptsRoot,
       ...(donors?{giftIn,giftOut,browserReview,globalLogIndexSource:'eth_getLogs',funding:'LOCAL_DONOR_BALANCE_SLOT_INJECTION',
@@ -267,7 +294,7 @@ export async function router02PreflightState(q,p,getter){
   });
 }
 
-export async function settleRouter02(q,p,wire,transactionHash,review){
+export async function settleRouter02(q,p,wire,transactionHash,alternate,review){
   assert(q.chainKey==='evm:31337' && BigInt(p.transaction.chainId)===31337n);
   await preparedSignatureRequest(p,transactionHash,wire);
   const bank=await retainedState(q,p);
@@ -277,7 +304,7 @@ export async function settleRouter02(q,p,wire,transactionHash,review){
   }));
   // A reverted batch may leave a pending hash in Ganache's transaction
   // index. Fresh VMs keep duplicate protection strict across both batches.
-  const batch=expired=>isolated(bank,true,rpc=>branch(rpc,q,p,wire,transactionHash,expired,bank.accounts,review));
+  const batch=expired=>isolated(bank,true,rpc=>branch(rpc,q,p,wire,transactionHash,expired,bank.accounts,review,alternate));
   const multiSuccess=await batch(false),multiReverted=await batch(true);
   assert.equal(new Set([success,reverted,multiSuccess,multiReverted].map(r=>r.blockHash)).size,4);
   return {chainId:31337,transactionHash,success,reverted,multiSuccess,multiReverted};

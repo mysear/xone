@@ -22,6 +22,20 @@ class HandoffTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 verify(rows)
 
+    def test_ancestry(self):
+        for scope, original in self.rows:
+            ethereum = scope == PORTABLE and original['chain'] == 'evm:1'
+            for name in ('success', 'reverted'):
+                for value in ([None, dict(source='RPC', links=1), dict(source='RPC', links=False),
+                               dict(source='TRUSTED', links=0)] if ethereum else [dict(source='RPC', links=0)]):
+                    row = deepcopy(original)
+                    if value is None:
+                        del row[name]['ancestry']
+                    else:
+                        row[name]['ancestry'] = value
+                    with self.assertRaises(ValueError):
+                        check_row(scope, row)
+
     def test_mutations(self):
         for scope, original in self.rows:
             for section, key, value in (
