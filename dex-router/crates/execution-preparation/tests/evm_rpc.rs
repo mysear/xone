@@ -5,6 +5,75 @@ use std::collections::BTreeMap;
 use xone_domain::hash;
 use xone_execution_plan::{bind_v2_execution, build};
 use xone_execution_preparation::evm_rpc::{self, Bound};
+
+#[test]
+fn approval_refresh_requires_the_mined_payer_and_exact_grant() {
+    use serde_json::{json, Value};
+    let corpus: Value = serde_json::from_reader(
+        std::fs::File::open(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../test/contracts/v2-path-execution.json"
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let case = corpus["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == "EXACT_OUT-3-true")
+        .unwrap();
+    let anchor = &case["fixture"]["state_anchor"];
+    // The retained ledger has nonce 24. Reset and grant use successive
+    // nonces; the 50 bps cap rounds up by one atomic unit.
+    let valid = json!({
+        "header":{"number":"0x1a","timestamp":"0x69000000","baseFeePerGas":"0x1",
+            "gasLimit":"0x1c9c380","hash":format!("0x{}", "aa".repeat(32)),
+            "parentHash":format!("0x{}", "bb".repeat(32))},
+        "genesisHash":anchor["genesis_hash"],
+        "payerNonce":26,"payerBalance":"998989900000000000000",
+        "allowance":"342421864916893507182",
+        "slot":"0x0dd16ce9e5018fd84ccf000bc3063baf8123924b0129b5e31fda785d51821087"
+    });
+    let mut refreshed = case.clone();
+    source::apply_approval_state(&mut refreshed, &valid);
+    let payer = refreshed["fixture"]["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["address"] == case["transaction"]["from"])
+        .unwrap();
+    assert_eq!(payer["nonce"], valid["payerNonce"]);
+    assert_eq!(payer["balance"], valid["payerBalance"]);
+    assert_eq!(refreshed["transaction_context"]["nonce"], payer["nonce"]);
+    for (field, value) in [
+        ("payerBalance", Value::Null),
+        ("payerNonce", Value::Null),
+        ("payerNonce", json!(24)),
+        ("payerNonce", json!(27)),
+        ("payerBalance", json!("998990014351277926598")),
+        ("allowance", json!("0")),
+        ("allowance", json!("342421864916893507183")),
+        ("allowance", json!("342421864916893507181")),
+        ("slot", json!(format!("0x{}", "00".repeat(32)))),
+    ] {
+        let mut state = valid.clone();
+        if value.is_null() {
+            state.as_object_mut().unwrap().remove(field);
+        } else {
+            state[field] = value;
+        }
+        assert!(
+            std::panic::catch_unwind(|| {
+                source::apply_approval_state(&mut case.clone(), &state)
+            })
+            .is_err(),
+            "accepted invalid {field}: {}",
+            state[field]
+        );
+    }
+}
+
 #[tokio::test]
 async fn fixed_original_state_is_checked_and_rpc_commitment_is_bound() {
     let (b, p, c, requests, task) = serve("ready").await;

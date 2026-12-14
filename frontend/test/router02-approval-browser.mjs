@@ -1,5 +1,5 @@
 // A real loopback Router and the wallet read the same controlled path bank.
-// Only the isolated VM runs downloaded calls. The page has no send method.
+// Only the isolated VM signs and executes. The page has no send method.
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
 import {once} from 'node:events';
@@ -89,8 +89,12 @@ async function review(browser,info,c,vm,fault){
     await page.goto(origin+'/?api='+encodeURIComponent(api));
     await page.uncheck('#autoQuote');
     await page.uncheck('#autoRefresh');
+    const options=page.waitForResponse(res=>res.url()===api+'/v1/quote-options' &&
+      res.request().method()==='GET' && res.status()===200);
     await page.fill('#apiToken',info.token);
     await page.locator('#apiToken').dispatchEvent('change');
+    const chain=parseQuoteResponse(await (await options).text()).chains.find(row=>row.chainKey===c.fixture.state_anchor.chain_key);
+    assert.equal(chain.snapshotRef.block.hash,header.hash);
     await page.waitForFunction(()=>Array.from(document.querySelector('#chainKey').options).some(o=>o.value==='evm:31337'));
     await page.selectOption('#chainKey','evm:31337');
     for(const id of ['sellToken','buyToken'])await page.selectOption('#'+id,r[id]);
@@ -110,24 +114,55 @@ async function review(browser,info,c,vm,fault){
       const res=await page.waitForResponse(r=>r.request().method()==='POST' && match(r.url()));
       const body=await res.text();
       assert.equal(res.status(),200,body.slice(0,300));
-      return parseQuoteResponse(body);
+      return [parseQuoteResponse(body),res.request().postData()?res.request().postDataJSON():null];
     };
-    const [q,p]=await Promise.all([
+    const [[q,{mode,...params}],[p,fees]]=await Promise.all([
       response(url=>url===api+'/v1/quotes'),response(url=>url.endsWith('/prepare-evm')),
       page.click('#prepareButton')
     ]);
     assert.equal(q.kind,c.kind);
+    assert.equal(mode,q.kind);
     assert.equal(q.snapshotRef.block.hash,header.hash);
+    assert.equal(p.snapshotRef.block.hash,header.hash);
     assert.equal(q.routes.length,1);
     assert.deepEqual((q.routes[0].path??q.routes[0]).tokens,c.path);
-    assert.deepEqual(p.blockers,['EVM_APPROVAL_REQUIRED']);
-    assert.equal(p.ready,false);
     assert.equal(p.quoteId,q.quoteId);
     const limit=exactOut?q.maxSellAmount:q.sellAmount;
     assert.equal(p.inputLimit,limit);
     assert.equal(p.callerApproval.requiredInput,limit);
     assert.equal(p.callerApproval.observedAllowance,allowance);
     if(exactOut)assert(BigInt(limit)>BigInt(q.consumedIn));
+    if(vm.state.payerNonce!==undefined){
+      assert.equal(p.fundingObservation.pending_nonce,String(vm.state.payerNonce));
+      assert.equal(p.fundingObservation.native_balance,vm.state.payerBalance);
+    }
+    if(BigInt(allowance)>1n){
+      assert.equal(allowance,limit);
+      assert.equal(p.ready,true);
+      assert.deepEqual(p.blockers,[]);
+      assert.equal(BigInt(p.transaction.nonce),BigInt(vm.state.payerNonce));
+      await page.locator('#independentButton:enabled').waitFor();
+      const [[evidence]]=await Promise.all([
+        response(url=>url.endsWith('/simulate-evm')),page.click('#independentButton')
+      ]);
+      assert.equal(evidence.apiPreparationHash,p.preparationHash);
+      assert.equal(evidence.planHash,q.planHash);
+      assert.equal(evidence.quoteViewId,q.quoteViewId);
+      assert.equal(evidence.verification.success,true);
+      assert.equal(evidence.outcome.actual_input_consumed,q.consumedIn);
+      assert.equal(evidence.outcome.actual_buy_amount,q.grossBuyAmount);
+      assert.equal(q.consumedIn,c.amount_in);
+      assert.equal(q.grossBuyAmount,c.amount_out);
+      assert.deepEqual(evidence.costs.callerApproval,{...p.callerApproval,authority:'PROVIDED_LOCAL_STATE'});
+      await page.locator('#preparation').filter({hasText:'本地EVM独立执行通过'}).waitFor();
+      await page.click('#router02WalletCheck');
+      await page.locator('#router02WalletStatus').filter({hasText:'钱包节点只读复核通过'}).waitFor();
+      assert.equal(downloads,0);
+      assert.deepEqual(unexpected,[]);
+      return {info,p,q,fields:{...params,kind:mode},chain,fees};
+    }
+    assert.deepEqual(p.blockers,['EVM_APPROVAL_REQUIRED']);
+    assert.equal(p.ready,false);
     await page.locator('#evmApprovalCheck:enabled').waitFor();
     assert.equal(proofs.size,0);
     assert(await page.isDisabled('#downloadButton'));
@@ -177,16 +212,16 @@ async function review(browser,info,c,vm,fault){
     return saved;
   }catch(error){
     console.error(c.id,allowance,{fault,simulations,corruptions,downloads,unexpected},
-      (await page.textContent('#preparation')).slice(0,140),(await page.textContent('#error')).slice(0,180));
+      (await page.textContent('#preparation')).slice(0,140),(await page.textContent('#error')).slice(0,180),
+      (await page.textContent('#router02WalletStatus')).slice(0,120));
     throw error;
   }finally{await page.close();}
 }
 
-async function run(browser,c,allowance,dir){
-  const vm=await createApprovalVm(c,allowance);
+async function withRouter(c,vm,dir,step,work){
   let child;
   try{
-    const file=join(dir,'info.json'),state=join(dir,'state.json');
+    const file=join(dir,step+'-info.json'),state=join(dir,step+'-state.json');
     await writeFile(state,JSON.stringify(vm.state),{flag:'wx'});
     child=spawn(join(examples,'evm_dynamic_fee_harness'),[file,origin],{cwd:root,stdio:['ignore','ignore','inherit'],
       env:{...process.env,XONE_EVM_PATH_CASE:c.id,XONE_EVM_APPROVAL_STATE:state,XONE_EVM_PREPARED_HTTP:'bank'}});
@@ -195,22 +230,64 @@ async function run(browser,c,allowance,dir){
     assert.match(info.api,/^http:\/\/127\.0\.0\.1:\d+$/);
     assert.deepEqual(info.pathCase.path,c.path);
     assert.equal(info.pathCase.id,c.id);
-    // Exercise both intermediate-token and non-first-pair proof failures.
-    const fault=allowance==='0' && c.path.length>2?c.path[1]:pairs(c).at(-1);
-    await review(browser,info,c,vm,fault);
-    const approval=await review(browser,info,c,vm);
-    const receipt=await vm.execute(approval);
-    assert.equal(String(receipt.allowanceAfter),approval.amount);
-    console.log(JSON.stringify({id:c.id,action:approval.action,amount:approval.amount,rejected:fault,
-      feeWei:String(receipt.feeWei),hash:receipt.hash,status:'SUCCESS',publicTransactionsSubmitted:false}));
+    assert.equal(info.pathCase.syntheticHeader,false);
+    return await work(info);
   }finally{
     if(child?.pid && child.exitCode===null && child.signalCode===null){
       const exit=once(child,'exit');
       child.kill();
       await exit;
     }
-    await vm.close();
   }
+}
+
+async function run(browser,c,allowance,dir){
+  const vm=await createApprovalVm(c,allowance);
+  try{
+    // A Router instance sees one snapshot. Start again at the actual
+    // inclusion block after each approval, without restoring the wallet.
+    const fault=allowance==='0' && c.path.length>2?c.path[1]:pairs(c).at(-1);
+    const approvals=[],quotes=new Set();
+    const payer=c.fixture.accounts.find(row=>row.address===c.transaction.from);
+    let nonce=BigInt(payer.nonce),balance=BigInt(payer.balance);
+    for(const action of allowance==='0'?['APPROVE']:['RESET','APPROVE']){
+      const approval=await withRouter(c,vm,dir,action,async info=>{
+        if(!approvals.length)await review(browser,info,c,vm,fault);
+        return review(browser,info,c,vm);
+      });
+      assert.equal(approval.action,action);
+      assert(!quotes.has(approval.quoteId));
+      quotes.add(approval.quoteId);
+      const receipt=await vm.execute(approval);
+      assert.equal(receipt.allowanceAfter,approval.amount);
+      assert.equal(receipt.nonce,String(nonce));
+      nonce++;
+      balance-=BigInt(receipt.feeWei);
+      await vm.refresh();
+      assert.equal(vm.state.header.hash,receipt.blockHash);
+      assert.equal(vm.state.header.parentHash,approval.blockHash);
+      assert.equal(vm.state.allowance,approval.amount);
+      assert.equal(vm.state.payerBalance,String(balance));
+      assert.equal(BigInt(vm.state.payerNonce),nonce);
+      approvals.push({action,quoteId:approval.quoteId,quoteBlockHash:approval.quoteBlockHash,
+        amount:approval.amount,requiredInput:approval.requiredInput,...receipt});
+    }
+    const swap=await withRouter(c,vm,dir,'swap',async info=>{
+      const build=await review(browser,info,c,vm);
+      const {p,q}=build;
+      assert(!quotes.has(q.quoteId));
+      assert.equal(p.inputLimit,approvals.at(-1).amount);
+      const receipt=await vm.swap(build);
+      assert.equal(receipt.nonce,String(nonce));
+      assert.equal(receipt.status,'SUCCESS');
+      assert.equal(receipt.spent,q.consumedIn);
+      assert.equal(receipt.received,q.grossBuyAmount);
+      assert.equal(receipt.allowanceAfter,String(BigInt(p.inputLimit)-BigInt(receipt.spent)));
+      return {quoteId:q.quoteId,quoteBlockHash:q.snapshotRef.block.hash,inputLimit:p.inputLimit,...receipt};
+    });
+    console.log(JSON.stringify({id:c.id,initialAllowance:allowance,rejected:fault,approvals,swap,
+      publicTransactionsSubmitted:false}));
+  }finally{await vm.close();}
 }
 
 const corpus=JSON.parse(await readFile(join(root,'dex-router/test/contracts/v2-path-execution.json'),'utf8'));
@@ -233,5 +310,5 @@ try{
       finally{await rm(dir,{recursive:true,force:true});}
     }
   }
-  console.log('Router02 path approval VM executions and failed proof rechecks:',2*ids.length);
+  console.log('Router02 approval, fresh quote, signed swap and failed proof rechecks:',2*ids.length);
 }finally{server.close();await browser.close();}

@@ -1,10 +1,11 @@
 // A disposable ledger for both the API snapshot and the wallet reads.
-// Only the test driver can execute a checked approval on this ledger.
+// Only the test driver can execute checked approvals and swaps on this ledger.
 import assert from 'node:assert/strict';
 import {createRequire} from 'node:module';
 import {keccak256} from '../src/keccak.js';
 import {evmHeaderHash} from '../src/evm-block-roots.js';
 import {reviewApprovalReceipt,reviewApprovalWitness,validateApprovalPackage} from '../src/evm-approval-receipt.js';
+import {signRouter02Wallet,router02ReviewPackage,reviewRouter02WalletReceipt,reviewRouter02Witness} from '../src/evm-wallet.js';
 import {rebuild} from './router02-settle-vm.mjs';
 
 const ganache=createRequire(import.meta.url)('../../integration/.runtime/stable-reference/node_modules/ganache');
@@ -50,7 +51,8 @@ export async function createApprovalVm(pathCase,allowance){
   function reader(){
     return {async request(req){
       const {method,params}=req;
-      if(method==='eth_getTransactionByHash'||method==='eth_getTransactionReceipt')return rpc(method,...params);
+      if(['eth_getTransactionByHash','eth_getTransactionReceipt','eth_getBlockByHash'].includes(method))
+        return rpc(method,...params);
       if(method==='eth_getBlockReceipts'){
         const header=await rpc('eth_getBlockByHash',params[0],false);
         return Promise.all(header.transactions.map(hash=>rpc('eth_getTransactionReceipt',hash)));
@@ -67,18 +69,41 @@ export async function createApprovalVm(pathCase,allowance){
     await rebuild(rpc,accounts);
     await rpc('evm_setAccountStorageAt',sell,slot,'0x'+word(allowance));
     await rpc('evm_mine',anchor.timestamp);
-    const header=await block('latest');
+    let header=await block('latest');
     assert.equal(header.hash,evmHeaderHash('0x7a69',header));
     assert.equal(Number(header.timestamp),anchor.timestamp);
     assert.equal(await approved(),allowance);
     // A marker account changes the root without touching the route.
     const marker='0x0000000000000000000000000000000000000040';
     assert(!accounts.some(a=>a.address===marker));
-    await rpc('evm_setAccountBalance',marker,'0x1');
-    const head=await block('latest');
-    assert.equal(head.parentHash,header.hash);
-    assert.notEqual(head.stateRoot,header.stateRoot);
-    assert.equal(head.hash,evmHeaderHash('0x7a69',head));
+    let head,grant;
+    const state={header,slot,allowance,genesisHash};
+    async function advance(){
+      await rpc('evm_setAccountBalance',marker,header.number);
+      head=await block('latest');
+      assert.equal(head.parentHash,header.hash);
+      assert.notEqual(head.stateRoot,header.stateRoot);
+      assert.equal(head.hash,evmHeaderHash('0x7a69',head));
+    }
+    await advance();
+    async function refresh(){
+      // Read the actual receipt block before advancing. No account or
+      // allowance override is permitted after the initial fixture setup.
+      const mined=await block('latest');
+      assert.equal(mined.parentHash,head.hash);
+      assert.equal(mined.hash,grant.blockHash);
+      assert.equal(mined.hash,evmHeaderHash('0x7a69',mined));
+      assert.deepEqual(mined.transactions,[grant.hash]);
+      const payerNonce=Number(await nonce());
+      assert(Number.isSafeInteger(payerNonce));
+      assert.equal(BigInt(payerNonce),BigInt(grant.nonce)+1n);
+      header=mined;
+      allowance=await approved();
+      assert.equal(allowance,grant.allowanceAfter);
+      Object.assign(state,{header,allowance,payerNonce,payerBalance:String(await balance())});
+      await advance();
+      return state;
+    }
     async function execute(approval){
       const {transaction,amount}=validateApprovalPackage(approval);
       assert.equal(approval.chainKey,anchor.chain_key);
@@ -108,9 +133,69 @@ export async function createApprovalVm(pathCase,allowance){
       // Two independent reads of one VM do not establish network finality.
       const pair=await reviewApprovalWitness(reader(),reader(),approval,hash,()=>true);
       assert.deepEqual(pair,{...result,witness:true,coverage:null,checkpoint:null});
-      return {hash,blockHash:receipt.blockHash,allowanceAfter:amount,feeWei};
+      grant={hash,blockHash:receipt.blockHash,allowanceAfter:amount,feeWei,nonce:String(count)};
+      return {...grant};
     }
-    return {state:{header,slot,allowance,genesisHash},request,execute,close:()=>vm.disconnect()};
+    async function swap({info,p,q,fields,chain,fees}){
+      assert.match(info.api,/^http:\/\/127\.0\.0\.1:\d+$/);
+      assert.equal(q.snapshotRef.block.hash,grant.blockHash);
+      assert.equal(p.transaction.from,from);
+      assert.equal(p.transaction.to,to);
+      assert.equal(p.transaction.chainId,'0x7a69');
+      assert.equal(p.inputLimit,grant.allowanceAfter);
+      assert.equal(await approved(),p.inputLimit);
+      const count=await nonce();
+      assert.equal(count,BigInt(grant.nonce)+1n);
+      assert.equal(BigInt(p.transaction.nonce),count);
+      assert.equal((await block('latest')).hash,head.hash);
+      // Only this local driver has signing and submission capability.
+      const node=reader();
+      const signer={request:async req=>{
+        if(req.method!=='eth_signTransaction')return node.request(req);
+        assert.deepEqual(req.params,[p.transaction]);
+        return rpc(req.method,...req.params);
+      }};
+      const signed=await signRouter02Wallet(signer,p,q,fields,chain,fees,()=>true);
+      const {transactionHash:hash,signedTransaction}=signed;
+      const endpoint=info.api+'/v1/quotes/'+encodeURIComponent(q.quoteId)+'/preparations/'+p.preparationHash+'/verify-evm';
+      const check=await fetch(endpoint,{method:'POST',redirect:'error',signal:AbortSignal.timeout(15000),
+        headers:{'Content-Type':'application/json',Authorization:'Bearer '+info.token},body:JSON.stringify(signed)});
+      assert.equal(check.status,200);
+      const verified=await check.json();
+      assert(!JSON.stringify(verified).includes(signedTransaction.slice(2)));
+      assert.deepEqual(verified,{transactionHash:hash,signer:from,quoteId:q.quoteId,preparationHash:p.preparationHash,
+        submitted:false,productionReady:false,templateMatched:true,signatureVerified:true});
+      const archive=await router02ReviewPackage(p,q,fields,chain,fees,hash);
+      const tokens=async(token,owner)=>BigInt(await rpc('eth_call',{to:token,data:'0x70a08231'+word(owner)},'latest'));
+      const balances=()=>Promise.all([tokens(sell,from),tokens(pathCase.path.at(-1),pathCase.recipient),balance()]);
+      const [sold,bought,native]=await balances();
+      assert.equal(String(native),state.payerBalance);
+      assert.equal(await rpc('eth_getTransactionByHash',hash),null);
+      assert.equal(await rpc('eth_getTransactionCount',from,'pending'),hex(count));
+      assert.equal((await block('latest')).hash,head.hash);
+      assert.equal(await rpc('eth_sendRawTransaction',signedTransaction),hash);
+      const mined=await block('latest');
+      assert.equal(mined.parentHash,head.hash);
+      assert.deepEqual(mined.transactions,[hash]);
+      const result=await reviewRouter02WalletReceipt(reader(),archive,hash,()=>true);
+      assert.equal(result.status,'SUCCESS');
+      assert.equal(result.blockHash,mined.hash);
+      const {status,spent,received,feeWei,allowanceAfter}=result;
+      const [left,right,remaining]=await balances();
+      assert.equal(await nonce(),count+1n);
+      assert.equal(native-remaining,BigInt(feeWei));
+      assert.equal(sold-left,BigInt(spent));
+      assert.equal(right-bought,BigInt(received));
+      assert.equal(spent,q.consumedIn);
+      assert.equal(received,q.grossBuyAmount);
+      assert.equal(result.allowanceBefore,p.inputLimit);
+      assert.equal(allowanceAfter,String(BigInt(p.inputLimit)-BigInt(spent)));
+      assert.equal(await approved(),allowanceAfter);
+      const pair=await reviewRouter02Witness(reader(),reader(),archive,hash,()=>true);
+      for(const key of Object.keys(result))assert.deepEqual(pair[key],result[key]);
+      return {hash,blockHash:mined.hash,status,nonce:String(count),spent,received,feeWei,allowanceAfter};
+    }
+    return {state,request,execute,refresh,swap,close:()=>vm.disconnect()};
   }catch(error){
     await vm.disconnect();
     throw error;

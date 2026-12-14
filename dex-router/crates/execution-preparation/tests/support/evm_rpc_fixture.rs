@@ -402,8 +402,56 @@ pub async fn serve(
     (b, p, c, requests, task)
 }
 
-// Only the controlled approval path replaces the retained allowance. Use the
-// locally mined header for both the API snapshot and the wallet's proof root.
+// A mined approval changes both the RPC payer and the simulation context.
+// Always start from the retained case, never the previous worker's state.
+fn refresh_approval_payer(c: &mut Value, state: &Value, allowance: &Amount) {
+    let (nonce, balance) = match (state.get("payerNonce"), state.get("payerBalance")) {
+        (None, None) => {
+            assert!(matches!(state["allowance"].as_str(), Some("0" | "1")));
+            return;
+        }
+        (Some(n), Some(b)) => (
+            n.as_u64().unwrap(),
+            b.as_str().unwrap().parse::<Amount>().unwrap(),
+        ),
+        _ => panic!("payer nonce and balance must be captured together"),
+    };
+    let original = c["transaction_context"]["nonce"].as_u64().unwrap();
+    let steps = nonce.checked_sub(original).unwrap();
+    assert!(nonce < (1u64 << 53) && matches!(steps, 1 | 2));
+    if allowance == &Amount::zero() {
+        assert_eq!(steps, 1, "reset must precede a new grant");
+    } else {
+        // Match the controlled path request's 50 bps slippage, not the
+        // potentially much larger input budget.
+        let input = c["amount_in"].as_str().unwrap().parse::<Amount>().unwrap();
+        if c["kind"] == "EXACT_OUT" {
+            assert_eq!(allowance.0, (input.0 * 10_050u64 + 9_999u64) / 10_000u64);
+        } else {
+            assert_eq!(allowance, &input);
+        }
+    }
+    let owner = c["transaction"]["from"].clone();
+    let payer = c["fixture"]["accounts"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|a| a["address"] == owner)
+        .unwrap();
+    assert_eq!(payer["nonce"], original);
+    let prior_balance = payer["balance"]
+        .as_str()
+        .unwrap()
+        .parse::<Amount>()
+        .unwrap();
+    assert!(balance < prior_balance);
+    payer["balance"] = state["payerBalance"].clone();
+    payer["nonce"] = nonce.into();
+    c["transaction_context"]["nonce"] = nonce.into();
+}
+
+// Use the locally mined header for both the API snapshot and the wallet's
+// proof root, including snapshots taken after a reset or a fresh grant.
 pub fn apply_approval_state(c: &mut Value, state: &Value) {
     let header = &state["header"];
     let quantity = |field: &str| {
@@ -421,8 +469,12 @@ pub fn apply_approval_state(c: &mut Value, state: &Value) {
         &word(spender)[2..]
     ));
     assert_eq!(state["slot"], key);
-    let allowance = state["allowance"].as_str().unwrap();
-    assert!(matches!(allowance, "0" | "1"));
+    let allowance = state["allowance"]
+        .as_str()
+        .unwrap()
+        .parse::<Amount>()
+        .unwrap();
+    refresh_approval_payer(c, state, &allowance);
     let sell = c["path"][0].clone();
     let f = &mut c["fixture"];
     let token = f["accounts"]
@@ -437,7 +489,7 @@ pub fn apply_approval_state(c: &mut Value, state: &Value) {
         .iter_mut()
         .find(|s| s["slot"] == key)
         .expect("retained sell allowance");
-    slot["value"] = format!("0x{allowance:0>64}").into();
+    slot["value"] = format!("0x{:064x}", allowance.0).into();
 
     let height = quantity("number");
     let timestamp = quantity("timestamp");
