@@ -446,7 +446,11 @@ function preparationAvailable(q=state.quote) {
 }
 function updateExecutionButton() {
   const button=$('prepareButton');
-  button.disabled=state.estimating || !chain()?.ready;
+  button.disabled=state.estimating || !chain()?.ready || Boolean(approvalReview?.v3);
+  const approvalButton=$('v3ApprovalQuote');
+  approvalButton.hidden=!$('v3LocalTemplate').checked || chain()?.chainKey!=='evm:1' ||
+    $('quoteVerification').value!=='FAST' || Boolean(state.transactionTemplate);
+  approvalButton.disabled=button.disabled || approvalButton.hidden;
   const quote=state.quote||state.estimate;
   button.textContent=$('v3LocalTemplate').checked?(isOpV3Chain(quote?.chainKey)?'构建 V3 历史回放模板':'模拟并构建 V3 模板'):useDirectV2(quote)?'准备 DirectV2 交易':templateValidator(quote)?'构建交易模板':
     preparationAvailable(quote)?'检查执行账户':'获取交易报价';
@@ -607,9 +611,10 @@ $('quoteForm').addEventListener('submit',async event=>{
   }
   finally {if(seq===state.quoteSeq){state.estimating=false;updateExecutionButton();}}
 });
-async function prepareTrade(reviewFees=false){
-  if (coolingDown()) return;
+async function prepareTrade(reviewFees=false,approvalOnly=false){
+  if (coolingDown() || approvalReview?.v3) return;
   const requestedV3=$('v3LocalTemplate').checked;
+  if(approvalOnly && (!requestedV3 || $('v3ApprovalQuote').disabled || $('v3ApprovalQuote').hidden))return;
   const requestedDirect=$('directV2Choice').checked;
   clearTimeout(state.debounce);
   $('stateNotice').textContent='';
@@ -624,6 +629,7 @@ async function prepareTrade(reviewFees=false){
     reg('Status').textContent='正在获取新的交易报价…';
   }
   $('prepareButton').disabled=true;
+  $('v3ApprovalQuote').disabled=true;
   try {
     const caller=$('caller').value.trim(), recipient=$('recipient').value.trim();
     const body={...makeRequest(),caller,recipient,verification:$('quoteVerification').value};
@@ -670,6 +676,17 @@ async function prepareTrade(reviewFees=false){
     }
     const validateTemplate=templateValidator(q);
     if (requestedV3 && validateTemplate!==v3BuildMatches) throw new Error('本地模拟要求所有路线均使用同一工厂的标准 Uniswap V3 SwapRouter。');
+    if(approvalOnly){
+      if(q.chainKey!=='evm:1' || validateTemplate!==v3BuildMatches || templateExpired(q))
+        throw new Error('请重新获取 Ethereum 标准 V3 交易报价。');
+      $('evmApprovalLegend').textContent='V3 卖币授权 · 构建模板前复查';
+      $('evmApprovalStatus').textContent='付款人 '+q.executionBinding.caller+' · 卖币 '+q.executionBinding.sellToken+
+        ' · 所需 '+(q.kind==='EXACT_OUT'?q.maxSellAmount:q.consumedIn)+'（卖币最小单位）。尚未模拟兑换或预留网络费。';
+      $('evmApprovalPanel').hidden=false;
+      $('evmApprovalCheck').disabled=false;
+      $('preparation').textContent='已获取交易报价，请用钱包节点复查授权。';
+      return;
+    }
     if (validateTemplate) {
       const localV3=validateTemplate===v3BuildMatches;
       $('preparation').textContent=localV3 && !isOpV3Chain(q.chainKey)?'正在本地模拟 V3 交易并核对模板…':'正在构建交易模板并核对报价区块…';
@@ -854,6 +871,7 @@ async function prepareTrade(reviewFees=false){
   }
 }
 $('prepareButton').addEventListener('click',()=>prepareTrade());
+$('v3ApprovalQuote').addEventListener('click',()=>prepareTrade(false,true));
 let preparedPending=null,preparedWallet=null,router02Signing=null,pancakeSigned=null;
 function preparedReviewMode(){
   const mode=$('pancakeSourceMode').value;
@@ -1391,9 +1409,10 @@ window.addEventListener('pagehide',cancelEvmApproval);
 $('evmApprovalCheck').addEventListener('click',async()=>{
   const quote=state.quote,template=state.transactionTemplate,connection=connectionRevision;
   const prepared=template??state.directV2??state.preparation;
-  if(!quote || !prepared || $('evmApprovalPanel').hidden || $('evmApprovalCheck').disabled) return;
-  if(template && (quote.chainKey!=='evm:1' || templateValidator(quote)!==v3BuildMatches ||
-    $('independentButton').disabled || v3Download || v3ReceiptHash)) return;
+  if(!quote || $('evmApprovalPanel').hidden || $('evmApprovalCheck').disabled) return;
+  const v3=Boolean(template) || !prepared;
+  if(v3 && (quote.chainKey!=='evm:1' || templateValidator(quote)!==v3BuildMatches ||
+    (template && $('independentButton').disabled) || v3Download || v3ReceiptHash)) return;
   const provider=window.ethereum;
   if(!window.isSecureContext || !provider?.request || !provider.on || !provider.removeListener){
     $('evmApprovalStatus').textContent='请在安全连接下使用支持账户和网络变更通知的浏览器钱包。';
@@ -1401,7 +1420,8 @@ $('evmApprovalCheck').addEventListener('click',async()=>{
   }
   const current=()=>approvalReview===review && provider===window.ethereum && connection===connectionRevision &&
     connection.key===connectionKey() && quote===state.quote && prepared===(state.transactionTemplate??state.directV2??state.preparation) &&
-    (!template || (templateValidator(quote)===v3BuildMatches && template.transaction.from===$('caller').value.trim().toLowerCase())) &&
+    (!v3 || (templateValidator(quote)===v3BuildMatches && quote.executionBinding.caller===$('caller').value.trim().toLowerCase() &&
+      quote.executionBinding.recipient===$('recipient').value.trim().toLowerCase())) &&
     quote.quoteViewId===chain()?.viewId && !templateExpired(quote) && !$('evmApprovalPanel').hidden;
   const changed=()=>{if(approvalReview===review) cancelEvmApproval();};
   // A connection prompt may announce the selected payer. Only allow that
@@ -1415,13 +1435,14 @@ $('evmApprovalCheck').addEventListener('click',async()=>{
   }};
   const accountChanged=accounts=>{
     if(connecting && Array.isArray(accounts) && typeof accounts[0]==='string' &&
-      accounts[0].toLowerCase()===template.transaction.from) connecting=false;
+      accounts[0].toLowerCase()===quote.executionBinding.caller) connecting=false;
     else changed();
   };
-  const listener=event=>template && event==='accountsChanged'?accountChanged:changed;
-  const review={provider,current,changed,listener};
+  const listener=event=>v3 && event==='accountsChanged'?accountChanged:changed;
+  const review={provider,current,changed,listener,v3};
   approvalReview=review;
-  if(template){
+  if(v3){
+    updateExecutionButton();
     clearV3Signed();
     $('v3SignedPanel').disabled=true;
     $('independentButton').disabled=true;
@@ -1433,21 +1454,27 @@ $('evmApprovalCheck').addEventListener('click',async()=>{
   $('evmApprovalStatus').textContent='正在核对钱包、合约和当前授权，并只读模拟授权调用…';
   try{
     for(const event of walletEvents) provider.on(event,listener(event));
-    const inspect=template?(await import('./evm-wallet.js?v=v3-chain-scope')).reviewV3Approval:
-      (await import('./evm-approval.js')).reviewEvmApproval;
+    const module=v3?await import('./evm-wallet.js?v=v3-chain-scope'):await import('./evm-approval.js');
     review.check=async()=>{
       if(!current()) throw new Error();
       validateQuoteView(quote);
-      const result=template?await inspect(wallet,template,quote,chain(),current,review.terms?.head):
-        await inspect(provider,{prepared,quote,fields:preparedEvmFields(),chain:chain(),fees:evmFees()},current,review.terms?.head);
+      const prior=review.terms?.head;
+      const result=template?await module.reviewV3Approval(wallet,template,quote,chain(),current,prior):
+        v3?await module.reviewV3QuoteApproval(wallet,quote,chain(),current,prior):
+        await module.reviewEvmApproval(provider,{prepared,quote,fields:preparedEvmFields(),chain:chain(),fees:evmFees()},current,prior);
       if(!current()) throw new Error();
       validateQuoteView(quote);
       return result;
     };
     const result=await review.check();
     if(!current()) return changed();
-    if(template && result===null){
+    if(v3 && result===null){
       clearEvmApproval();
+      updateExecutionButton();
+      if(!template){
+        $('preparation').textContent='本次复查的授权额度充足，无需下载授权调用。请模拟并构建 V3 模板以核对兑换和费用。';
+        return;
+      }
       $('v3SignedPanel').disabled=false;
       $('independentButton').disabled=false;
       $('v3SaveReceipt').disabled=false;

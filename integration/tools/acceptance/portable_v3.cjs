@@ -18,10 +18,10 @@ const save=(dir,name,value)=>fs.writeFileSync(path.join(dir,name),JSON.stringify
 const coinbase='0x000000000000000000000000000000000000beef';
 const quantity=n=>BigInt(n).toString();
 
-async function prepare(dir,g,id,fork){
+async function prepare(dir,g,id,fork,initialApproval){
   const provider=new ethers.providers.Web3Provider(g);
   const captured={};
-  const setup=await bank(provider,{checkBuild:true,split:false,beneficiary:coinbase,
+  const setup=await bank(provider,{checkBuild:true,split:false,beneficiary:coinbase,initialApproval,
     write:(key,value)=>{captured[key]=value;}});
   const bundle=captured['bundle.json'],pools=captured['pools.json'];
   const {fixture,transaction_context:ctx}=bundle;
@@ -68,7 +68,7 @@ async function prepare(dir,g,id,fork){
   return {setup,pool:pools.find(p=>p.fee_numerator===3000),env:e};
 }
 
-async function run(dir,binary,id,fork){
+async function run(dir,binary,id,fork,initialApproval=true){
   fs.mkdirSync(dir);
   const {parseQuoteResponse,v3BuildMatches}=await import('../../../frontend/src/model.js');
   const {checkPortableV3Wallet}=await import('../../../frontend/test/portable-v3-wallet.mjs');
@@ -79,7 +79,7 @@ async function run(dir,binary,id,fork){
   const rows=[];
   let child;
   try{
-    const {setup,pool,env}=await prepare(dir,g,id,fork);
+    const {setup,pool,env}=await prepare(dir,g,id,fork,initialApproval);
     const {from:caller,recipient,tokens}=setup;
     child=spawn(binary,[dir,'3000'],{stdio:'inherit'});
     await once(child,'spawn');
@@ -90,15 +90,15 @@ async function run(dir,binary,id,fork){
     }
     const {url,simulator}=read(ready);
     assert.match(url,/^http:\/\/127\.0\.0\.1:\d+$/);
-    async function http(endpoint,body){
+    async function http(endpoint,body,expected=200){
       const res=await fetch(url+endpoint,{method:body?'POST':'GET',redirect:'error',signal:AbortSignal.timeout(65000),
         headers:{'content-type':'application/json'},body:body?JSON.stringify(body):undefined});
       const raw=await res.text();
       if(body?.checkV3Signed) assert(!raw.toLowerCase().includes(body.checkV3Signed.signedTransaction.slice(2)));
       const value=parseQuoteResponse(raw);
-      if(!res.ok)console.error('V3 HTTP',id,endpoint.split('/').at(-1),res.status,
+      if(res.status!==expected)console.error('V3 HTTP',id,endpoint.split('/').at(-1),res.status,
         /^[A-Z_]{1,80}$/.test(value.error)?value.error:'INVALID_STATUS');
-      assert.equal(res.status,200);
+      assert.equal(res.status,expected);
       return value;
     }
     const chain=(await http('/v1/quote-options')).chains.find(c=>c.chainKey===pool.chain_key);
@@ -113,6 +113,21 @@ async function run(dir,binary,id,fork){
       const quote=await http('/v1/quotes',request);
       assert.deepEqual(quote.executionBinding.touchedPoolIds,[pool.pool_id]);
       const endpoint='/v1/quotes/'+quote.quoteId+'/build';
+      if(!initialApproval){
+        // Fresh deployment, not an allowance override on a simulated swap.
+        // Only try building after the independent quote review has succeeded.
+        const {checkUnapprovedV3Quote}=await import('../../../frontend/test/portable-v3-wallet.mjs');
+        const spender=setup.router.address.toLowerCase();
+        assert((await sell.allowance(caller,spender)).isZero());
+        const approval=await checkUnapprovedV3Quote({g,quote,chain,spender});
+        const failed=await http(endpoint,{checkV3LocalSimulation:true},422);
+        assert.equal(failed.error,'SIMULATION_FAILED');
+        assert(!failed.transaction && !failed.buildHash);
+        assert((await sell.allowance(caller,spender)).isZero());
+        rows.push({mode,sellToken,buyToken,approval,buildError:failed.error});
+        assert(await rpc('evm_revert',snapshot));
+        continue;
+      }
       const build=await http(endpoint,{checkV3LocalSimulation:true});
       assert.equal(build.simulatorVersion,simulator);
       assert(await v3BuildMatches(build,quote,caller,chain));
@@ -199,6 +214,14 @@ async function main(){
   assert.equal(process.argv.length,4);
   const [out,binary]=process.argv.slice(2).map(p=>path.resolve(p));
   fs.mkdirSync(out);
+  if(process.env.XONE_V3_APPROVAL_FIXTURES){
+    const dir=path.join(process.env.XONE_V3_APPROVAL_FIXTURES,'no-allowance');
+    fs.mkdirSync(path.dirname(dir),{recursive:true});
+    const grants=await run(dir,binary,1,'cancun',false);
+    assert.equal(new Set(grants.map(r=>r.mode+'/'+r.sellToken)).size,4);
+    save(dir,'grants.json',grants);
+    console.log('V3 approval without an executable swap template verified',grants.length);
+  }
   const rows=[];
   for(const [id,fork] of [[1,'cancun'],[137,'polygon-v3-local'],[43114,'avalanche-v3-local']]){
     rows.push(...await run(path.join(out,String(id)),binary,id,fork));

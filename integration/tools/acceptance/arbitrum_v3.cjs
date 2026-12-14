@@ -39,7 +39,8 @@ const sequencer = '0xa4b000000000000000000073657175656e636572';
 const sourceFee = BigInt('0x1314470');
 const posterGas = 321n;
 
-async function bank(provider,{checkBuild:withEvents=checkBuild,split:useSplit=split,write=save,beneficiary=sequencer}={}) {
+async function bank(provider,{checkBuild:withEvents=checkBuild,split:useSplit=split,write=save,beneficiary=sequencer,
+  initialApproval=true}={}) {
   const pins = require('../reference/v3-exact-out/source-pins.json');
   const core = 'v3-staker/node_modules/@uniswap/v3-core';
   const factoryArtifact = artifact(core,'UniswapV3Factory',pins.uniswap.factory_artifact_sha256);
@@ -99,7 +100,7 @@ ${tokenBase}
   assert.notEqual(addr(pools.get(500)),addr(pools.get(3000)));
   for (const token of tokens) {
     await mined(token.mint(from,'1000000000'));
-    await mined(token.approve(addr(router),'1000000000'));
+    if(initialApproval)await mined(token.approve(addr(router),'1000000000'));
   }
 
   const state = await provider.send('eth_getBlockByNumber',['latest',false]);

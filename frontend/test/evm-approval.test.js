@@ -1,13 +1,36 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
-import {parseQuoteResponse} from '../src/model.js';
+import {join} from 'node:path';
+import {parseQuoteResponse,v3QuoteApprovalDigest} from '../src/model.js';
 import {reviewEvmApproval} from '../src/evm-approval.js';
 import {hash} from './build-fixture.js';
 
 const word=n=>BigInt(n).toString(16).padStart(64,'0');
 const hex=n=>'0x'+BigInt(n).toString(16);
 const data=await readFile(new URL('./evm-preparation/blocked.json',import.meta.url),'utf8');
+
+test('V3 quote-only approval commits the confirmed nonce even above Number precision',async()=>{
+  const quote={quoteId:'xo-'+'a'.repeat(64),executionBindingHash:'b'.repeat(64)};
+  const binding='c'.repeat(64),nonce=1n<<53n;
+  const digest=await v3QuoteApprovalDigest(quote,binding,nonce);
+  assert.equal(digest,hash(['v3-quote-approval/1',quote.quoteId,quote.executionBindingHash,binding,String(nonce)]));
+  assert.notEqual(await v3QuoteApprovalDigest(quote,binding,nonce+1n),digest);
+});
+
+const recordings=process.env.XONE_V3_APPROVAL_FIXTURES;
+if(recordings)test('V3 quote-only grant and reset bind the observed account proof nonce',async()=>{
+  for(const mode of ['EXACT_IN','EXACT_OUT'])for(const action of ['APPROVE','RESET']){
+    const file=join(recordings,'QUOTE-'+mode+'-'+action+'.json');
+    const {quote,reads,approval}=parseQuoteResponse(await readFile(file,'utf8'));
+    const proof=reads.find(r=>r.method==='eth_getProof' && r.params[0]===approval.owner &&
+      r.params[2].blockHash===approval.blockHash && r.result);
+    const nonce=BigInt(proof.result.nonce);
+    assert.equal(await v3QuoteApprovalDigest(quote,approval.bindingHash,nonce),approval.preparationHash);
+    assert.notEqual(await v3QuoteApprovalDigest(quote,approval.bindingHash,nonce+1n),approval.preparationHash);
+  }
+});
+
 function build(t,existing='0'){
   const {quote,request:fields,chain,fees,prepared:p}=parseQuoteResponse(data);
   t.mock.method(Date,'now',()=>quote.validity.expiresAtMs-3000);

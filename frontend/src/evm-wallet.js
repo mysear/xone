@@ -3,7 +3,8 @@ import {evmRegistrationPreview,evmRegistrationRequestSigned,evmPreparationMatche
   evmPreparationPools,evmPreparedEvidenceMatches,preparedReviewMatches,preparedSignatureRequest,
   preparedSignatureMatches,pancakeRegistration,pancakeRegisteredPoolsMatch,
   directV2PreparationMatches,directV2ArchivedPreparationMatches,directV2PreparationPool,
-  directV2AllowanceMatches,routerBalanceProofRequired,routerBalanceSlot,routerAllowanceLayout} from './model.js?v=direct-v2-allowance';
+  directV2AllowanceMatches,routerBalanceProofRequired,routerBalanceSlot,routerAllowanceLayout,
+  v3QuoteApprovalPlan,v3QuoteApprovalDigest} from './model.js?v=direct-v2-allowance';
 import {keccak256,v3WireHash} from './keccak.js?v=v3-receipt';
 import {verifyEvmSigner} from './evm-signer.js';
 
@@ -237,8 +238,8 @@ async function checkRouterCode(pinned,address,digest,codeHashes){
   }
 }
 
-async function v3ApprovalCall(pinned,template,quote,head,expiresAtMs,observed){
-  const {owner,token,spender,requiredInput}=template.approvalForMaximumInput;
+async function v3ApprovalCall(pinned,plan,quote,head,expiresAtMs,observed,preparationHash){
+  const {owner,token,spender,requiredInput}=plan.approvalForMaximumInput;
   const limit=BigInt(requiredInput);
   verify(new Set([owner,token,spender]).size===3 && limit>0n && limit<(1n<<256n)-1n);
   if(observed>=limit)return null;
@@ -250,22 +251,28 @@ async function v3ApprovalCall(pinned,template,quote,head,expiresAtMs,observed){
   const {validateApprovalPackage}=await import('./evm-approval-receipt.js');
   return validateApprovalPackage({action:observed===0n?'APPROVE':'RESET',chainKey:quote.chainKey,owner,token,spender,amount,
     requiredInput,observedAllowance:String(observed),quoteId:quote.quoteId,quoteBlockHash:quote.snapshotRef.block.hash,
-    preparationHash:template.buildHash,bindingHash:template.bindingHash,executionAdapterVersion:template.executionAdapterVersion,
+    preparationHash,bindingHash:plan.bindingHash,executionAdapterVersion:plan.executionAdapterVersion,
     blockHash:head.hash,blockNumber:String(rpcInteger(head.number)),expiresAtMs,transaction:{chainId:'0x1',...call},
     signed:false,submitted:false});
 }
 
 async function v3Preflight(provider,template,quote,chain,checkCurrent,expiresAtMs,before,approvalOnly=false){
-  const {transaction:{from,to},transactionContext:ctx,executor,costs}=template;
-  verify(await v3BuildMatches(template,quote,from,chain));
+  verify(await v3BuildMatches(template,quote,template.transaction.from,chain));
+  return readV3State(provider,quote,checkCurrent,expiresAtMs,before,{template,approvalOnly});
+}
+
+async function readV3State(provider,quote,checkCurrent,expiresAtMs,before,{template,approvalOnly,plan=template}){
+  const {executor,approvalForMaximumInput:{owner:from,spender:to,requiredInput}}=plan;
+  const ctx=template?.transactionContext,costs=template?.costs;
+  const chainId=template?ctx.chain_id:1;
   checkCurrent();
-  const tx=v3WalletCall(template);
+  const tx=template?v3WalletCall(template):{from,to,chainId:'0x1'};
   if(approvalOnly){
-    verify(quote.chainKey==='evm:1' && ctx.chain_id===1);
+    verify(quote.chainKey==='evm:1' && chainId===1);
     await preparedAccount(provider,tx,checkCurrent,expiresAtMs,!before);
   }
-  const op=ctx.chain_id===10 || ctx.chain_id===8453;
-  const snapshot=quote.snapshotRef.block,proof=template.sourceAnchor??costs?.arbitrumFeeEstimate?.anchor;
+  const op=chainId===10 || chainId===8453;
+  const snapshot=quote.snapshotRef.block,proof=template?.sourceAnchor??costs?.arbitrumFeeEstimate?.anchor;
   const isHash=h=>typeof h==='string' && /^0x[0-9a-f]{64}$/.test(h) && BigInt(h)!==0n;
   verify(snapshot.chain_key===quote.chainKey && Number.isSafeInteger(snapshot.number_or_slot) &&
     snapshot.number_or_slot>0 && Number.isSafeInteger(snapshot.timestamp_ms) && snapshot.timestamp_ms>0 &&
@@ -277,7 +284,7 @@ async function v3Preflight(provider,template,quote,chain,checkCurrent,expiresAtM
   ]);
   const [[id,origin,anchor],head]=await Promise.all([references(),block('latest')]);
   checkCurrent();
-  verify(rpcInteger(id)===BigInt(ctx.chain_id) && rpcInteger(origin?.number)===0n && isHash(origin.hash) &&
+  verify(rpcInteger(id)===BigInt(chainId) && rpcInteger(origin?.number)===0n && isHash(origin.hash) &&
     rpcInteger(anchor?.number)===height && anchor.hash===snapshot.hash && anchor.hash!==origin.hash &&
     anchor.parentHash===snapshot.parent_hash && rpcInteger(anchor.timestamp)*1000n===BigInt(snapshot.timestamp_ms) &&
     isHash(anchor.stateRoot) && (!proof || (origin.hash===proof.genesis_hash && anchor.stateRoot===proof.state_root &&
@@ -289,7 +296,7 @@ async function v3Preflight(provider,template,quote,chain,checkCurrent,expiresAtM
     (number!==height || fields.every(k=>head[k]===anchor[k])) &&
     (number!==height+1n || head.parentHash===anchor.hash) && time>=rpcInteger(anchor.timestamp) &&
     time*1000n<BigInt(expiresAtMs) && (quote.validity.maxBlock==null || number<=BigInt(quote.validity.maxBlock)) &&
-    rpcInteger(head.baseFeePerGas,256)<=BigInt(ctx.gas_price) && rpcInteger(head.gasLimit)>=BigInt(ctx.gas_limit));
+    (!template || (rpcInteger(head.baseFeePerGas,256)<=BigInt(ctx.gas_price) && rpcInteger(head.gasLimit)>=BigInt(ctx.gas_limit))));
 
   const compare=routerBalanceProofRequired(quote.chainKey)?await routerHeadCheck(tx.chainId,anchor,head,checkCurrent):null;
   const codeHashes=compare?new Map():null;
@@ -298,7 +305,7 @@ async function v3Preflight(provider,template,quote,chain,checkCurrent,expiresAtM
   const readToken=data=>pinned('eth_call',{from,to:quote.executionBinding.sellToken,data});
   const word=address=>address.slice(2).padStart(64,'0');
   const pins=[[to,executor.code_sha256],[executor.factory,executor.factory_code_sha256],
-    ...Object.entries(template.codeDependencies)];
+    ...Object.entries(plan.codeDependencies)];
   const [nonce,next,balance,code,funds,allowance,output]=await Promise.all([
     pinned('eth_getTransactionCount',from),pending(),pinned('eth_getBalance',from),pinned('eth_getCode',from),
     readToken('0x70a08231'+word(from)),readToken('0xdd62ed3e'+word(from)+word(to)),
@@ -306,26 +313,33 @@ async function v3Preflight(provider,template,quote,chain,checkCurrent,expiresAtM
     ...pins.map(([address,digest])=>checkRouterCode(pinned,address,digest,codeHashes))
   ]);
   checkCurrent();
-  const limit=BigInt(template.approvalForMaximumInput.requiredInput),observed=tokenQuantity(allowance);
+  const limit=BigInt(requiredInput),observed=tokenQuantity(allowance);
+  const accountNonce=rpcInteger(nonce),native=rpcInteger(balance,256);
+  verify(code==='0x' && rpcInteger(next)===accountNonce && tokenQuantity(funds)>=limit);
   // Historical OP prices bind a particular H -> H+1. Never apply the old
   // funding cap to a newer head, or fall back to an execution-only budget.
-  const reserve=op?BigInt(template.preSignatureFeeReserve.maximumTotalFeeNative):
-    BigInt(ctx.gas_limit)*BigInt(ctx.gas_price)+BigInt(costs.l1DataNative??0);
-  if(op) verify(number===height && template.preSignatureFeeReserve.sourceBalanceCoversUpperBound===true);
-  verify(code==='0x' && rpcInteger(nonce)===BigInt(ctx.nonce) && rpcInteger(next)===BigInt(ctx.nonce) &&
-    rpcInteger(balance,256)>=reserve && tokenQuantity(funds)>=limit);
+  if(template){
+    const reserve=op?BigInt(template.preSignatureFeeReserve.maximumTotalFeeNative):
+      BigInt(ctx.gas_limit)*BigInt(ctx.gas_price)+BigInt(costs.l1DataNative??0);
+    if(op) verify(number===height && template.preSignatureFeeReserve.sourceBalanceCoversUpperBound===true);
+    verify(accountNonce===BigInt(ctx.nonce) && native>=reserve);
+  }else{
+    // A quote alone cannot estimate the external wallet's approval fee.
+    verify(approvalOnly && native>0n);
+  }
   if(!approvalOnly){
     const expected=v3ReturnData(template);
     verify(observed>=limit && typeof output==='string' && output.length===expected.length && output.toLowerCase()===expected);
   }
   if(compare) await verifyRouterFunding(pinned,head,quote,tx,codeHashes,nonce,balance,funds,allowance,checkCurrent);
-  const approval=approvalOnly?await v3ApprovalCall(pinned,template,quote,head,expiresAtMs,observed):null;
+  const approval=approvalOnly?await v3ApprovalCall(pinned,plan,quote,head,expiresAtMs,observed,
+    template?template.buildHash:await v3QuoteApprovalDigest(quote,plan.bindingHash,accountNonce)):null;
   checkCurrent();
   const [[network,genesis,reference],canonical,last]=await Promise.all([references(),block(quantity(number)),pending()]);
   checkCurrent();
   verify(network===id && genesis?.number===origin.number && genesis.hash===origin.hash &&
     fields.every(k=>reference?.[k]===anchor[k]) && [...fields,'gasLimit'].every(k=>canonical?.[k]===head[k]) &&
-    rpcInteger(last)===BigInt(ctx.nonce));
+    rpcInteger(last)===accountNonce);
   if(approvalOnly){
     verify(compare(anchor,reference) && compare(head,canonical));
     await checkSigningHead(provider,before,canonical,checkCurrent);
@@ -373,6 +387,18 @@ export async function verifyV3WalletTemplate(provider,template,quote,chain,curre
 export async function reviewV3Approval(provider,template,quote,chain,current,before=null){
   const inputs=[template,quote,chain,before],original=encodeTransactionTemplate(inputs);
   const review=(wallet,build,q,view,prior,check,deadline)=>v3Preflight(wallet,build,q,view,check,deadline,prior,true);
+  const result=await timedPreflight(provider,review,inputs,wholeSecondExpiry(quote),current);
+  verify(encodeTransactionTemplate(inputs)===original);
+  return result;
+}
+
+export async function reviewV3QuoteApproval(provider,quote,chain,current,before=null){
+  const inputs=[quote,chain,before],original=encodeTransactionTemplate(inputs);
+  const review=async(wallet,q,view,prior,check,deadline)=>{
+    const plan=await v3QuoteApprovalPlan(q,view);
+    verify(plan);
+    return readV3State(wallet,q,check,deadline,prior,{plan,approvalOnly:true});
+  };
   const result=await timedPreflight(provider,review,inputs,wholeSecondExpiry(quote),current);
   verify(encodeTransactionTemplate(inputs)===original);
   return result;

@@ -482,17 +482,23 @@ const templateFields=[
 const settlementFields=['routeSettlements','routeSettlementHash'];
 const tridentTemplateFields=new Set([...templateFields,...settlementFields,'nodeObservation']);
 
-function templateMatchesQuote(build,q,caller,chain,fields) {
+function selectedQuoteMatches(q,caller,chain) {
   const b=q?.executionBinding;
-  if (!build || !b || q.estimateOnly || q.quoteViewId!==chain.viewId ||
-      Object.keys(build).some(key=>!fields.has(key)) ||
-      !q.snapshotRef?.block?.hash || !sameJson(build.snapshotRef,q.snapshotRef) || !sameJson(q.snapshotRef,chain.snapshotRef) ||
+  if (!b || q.estimateOnly || q.quoteViewId!==chain.viewId ||
+      !q.snapshotRef?.block?.hash || !sameJson(q.snapshotRef,chain.snapshotRef) ||
       b.version!=='xone-execution-binding/1' || b.maxSellAmount!==(q.maxSellAmount??null) ||
       b.executionSelectionHash!==null || q.executionSelectionHash!=null || !q.costs ||
       ['chainKey','planHash','requestHash','quoteViewId','consumedIn','grossBuyAmount','minBuyAmount','refund']
         .some(key=>typeof q[key]!=='string'||q[key]!==b[key]) ||
       b.caller!==caller || b.expiresAtMs!==q.validity?.expiresAtMs || b.mode!==q.kind ||
-      !['EXACT_OUT','EXACT_IN'].includes(q.kind) || build.quoteId!==q.quoteId || build.quoteKind!==q.kind ||
+      !['EXACT_OUT','EXACT_IN'].includes(q.kind)) return false;
+  return true;
+}
+
+function templateMatchesQuote(build,q,caller,chain,fields) {
+  const b=q?.executionBinding;
+  if (!build || !selectedQuoteMatches(q,caller,chain) || Object.keys(build).some(key=>!fields.has(key)) ||
+      !sameJson(build.snapshotRef,q.snapshotRef) || build.quoteId!==q.quoteId || build.quoteKind!==q.kind ||
       build.quoteViewId!==q.quoteViewId || build.planHash!==q.planHash ||
       build.executionBindingHash!==q.executionBindingHash || build.costsHash!==b.costsHash ||
       build.productionReady!==false || !digestHex(build.bindingHash) || !digestHex(build.buildHash)) return false;
@@ -673,6 +679,41 @@ function portableV3ContextMatches(build,q,fork){
     [a.base_fee_per_gas,e.base_fee].every(n=>isAmount(n)&&n!=='0') &&
     e.base_fee===build.executionBaseFee && e.coinbase===build.executionCoinbase &&
     isHeight(e.gas_limit) && ctx.gas_limit<=e.gas_limit && /^0x[0-9a-f]{64}$/.test(e.prevrandao);
+}
+
+// Derive only the approval terms. No build, simulated costs or signature
+// authority is implied by an indicative quote and its deployment metadata.
+export async function v3QuoteApprovalPlan(q,chain) {
+  const b=q.executionBinding;
+  if(q.chainKey!=='evm:1' || chain.ready!==true || !b || !v3BuildAvailable(q,chain) ||
+      !selectedQuoteMatches(q,b.caller,chain) || !quoteVerificationMatches({kind:q.kind,verification:'FAST'},q) ||
+      !quoteFeesMatch({...b,kind:q.kind},q) || !protocolBindingsMatch(q,chain) ||
+      !executionStepsMatch(q,chain) || !await executionDigestsMatch(q)) return null;
+  if(q.kind==='EXACT_OUT' && (!isAmount(q.inputBudget) || q.requiredSellAmount!==q.consumedIn ||
+      !isAmount(q.maxSellAmount) || BigInt(q.maxSellAmount)>BigInt(q.inputBudget))) return null;
+  const touched=new Set(b.touchedPoolIds);
+  const pools=chain.pools.filter(pool=>touched.has(pool.poolId));
+  if(!pools.length || pools.length!==touched.size) return null;
+  const profile=pools[0].execution.v3LocalBuild;
+  const pins=new Map();
+  for(const pool of pools){
+    const m=pool.execution.v3LocalBuild;
+    for(const [token,digest] of [[pool.token0,m.token0CodeSha256],[pool.token1,m.token1CodeSha256]]){
+      if(pins.has(token) && pins.get(token)!==digest) return null;
+      pins.set(token,digest);
+    }
+  }
+  const executor={target:profile.target,factory:profile.factory,code_sha256:profile.codeSha256,
+    factory_code_sha256:profile.factoryCodeSha256,token_code_sha256:Object.fromEntries(pins)};
+  const bound=await v3Binding(q,chain,executor);
+  if(!bound || pins.has(executor.target) || pins.has(executor.factory)) return null;
+  const bindingHash=await executionDigest([v3BuildVersion,q.planHash,q.snapshotRef,bound]);
+  return {bindingHash,executionAdapterVersion:v3BuildVersion,executor,codeDependencies:bound.code_dependencies,
+    approvalForMaximumInput:{owner:b.caller,token:b.sellToken,spender:executor.target,requiredInput:bound.input_limit}};
+}
+
+export function v3QuoteApprovalDigest(q,bindingHash,nonce) {
+  return executionDigest(['v3-quote-approval/1',q.quoteId,q.executionBindingHash,bindingHash,String(nonce)]);
 }
 
 export async function v3BuildMatches(build,q,caller,chain) {

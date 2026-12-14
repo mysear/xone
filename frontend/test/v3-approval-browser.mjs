@@ -14,8 +14,10 @@ const frontend=fileURLToPath(new URL('../',import.meta.url));
 const dir=process.env.XONE_V3_APPROVAL_FIXTURES;
 const load=async(kind,action)=>parseQuoteResponse(await readFile(join(dir,kind+'-'+action+'.json'),'utf8'));
 
-async function exercise(browser,kind,action,fault=''){
-  const {quote:q,build,chain,reads,approval}=await load(kind,action);
+async function exercise(browser,kind,action,fault='',quoteOnly=false){
+  const fixture=name=>load((quoteOnly?'QUOTE-':'')+kind,name);
+  const {quote:q,build,chain,reads,approval}=await fixture(action);
+  if(quoteOnly)assert.equal(build,undefined);
   const binding=q.executionBinding;
   assert.equal(q.chainKey,'evm:1');
   assert.equal(q.kind,kind);
@@ -61,7 +63,7 @@ async function exercise(browser,kind,action,fault=''){
     }
     if(url.origin===origin && req.method()==='POST'){
       if(path==='/v1/quotes')return json(q);
-      if(path==='/v1/quotes/'+q.quoteId+'/build' && !req.postDataJSON().checkV3Signed)return json(build);
+      if(!quoteOnly && path==='/v1/quotes/'+q.quoteId+'/build' && !req.postDataJSON().checkV3Signed)return json(build);
     }
     unexpected.push(path);
     return route.abort();
@@ -78,33 +80,40 @@ async function exercise(browser,kind,action,fault=''){
     if(kind==='EXACT_OUT')await page.fill('#maxSell','1100000');
     await page.fill('#caller',binding.caller);
     await page.fill('#recipient',binding.recipient);
+    assert(await page.isHidden('#v3ApprovalQuote'));
     await page.check('#v3LocalTemplate');
-    await page.click('#prepareButton');
+    assert(await page.isVisible('#v3ApprovalQuote'));
+    await page.click(quoteOnly?'#v3ApprovalQuote':'#prepareButton');
     await page.waitForFunction(()=>!document.querySelector('#prepareButton').disabled);
     assert(await page.isVisible('#evmApprovalPanel'),await page.textContent('#preparation'));
+    assert.equal(await page.isHidden('#v3ApprovalQuote'),!quoteOnly);
+    assert.equal(await page.isHidden('#v3WalletReview'),quoteOnly);
     await page.click('#evmApprovalCheck');
     await page.waitForFunction(()=>document.querySelector('#evmApprovalPanel').hidden ||
       !document.querySelector('#evmApprovalConsent').disabled);
     if(action==='SUFFICIENT'){
-      assert.match(await page.textContent('#v3WalletStatus'),/额度充足/);
-      for(const id of ['independentButton','v3SignedPanel','downloadButton','v3SaveReceipt'])
-        assert(await page.isEnabled('#'+id));
+      assert.match(await page.textContent(quoteOnly?'#preparation':'#v3WalletStatus'),/额度充足/);
+      assert(await page.isEnabled('#prepareButton'));
+      assert.equal(await page.$eval('#v3SignedPanel',panel=>panel.disabled),quoteOnly);
+      for(const id of ['independentButton','v3WalletTrust','downloadButton','v3SaveReceipt'])
+        assert.equal(await page.isEnabled('#'+id),!quoteOnly,id);
       assert.equal(calls.length,0);
     }else{
       assert.equal(approval.action,action);
       assert(await page.isEnabled('#evmApprovalConsent'),await page.textContent('#preparation'));
       assert((await page.textContent('#evmApprovalStatus')).includes(approval.spender));
-      for(const id of ['independentButton','v3WalletTrust','downloadButton','v3SaveReceipt','evmApprovalDownload'])
+      for(const id of ['prepareButton','v3ApprovalQuote','independentButton','v3WalletTrust','downloadButton','v3SaveReceipt','evmApprovalDownload'])
         assert(await page.isDisabled('#'+id));
       await page.check('#evmApprovalConsent');
       if(fault==='account')await page.evaluate(()=>window.disconnectWalletForTest());
       else if(fault==='quote')await page.fill('#amount','2');
       else{
-        if(fault==='rollback')recording=(await load(kind,'SUFFICIENT')).reads;
-        if(fault==='changed')recording=(await load(kind,'CHANGED')).reads;
+        if(fault==='rollback')recording=(await fixture('SUFFICIENT')).reads;
+        if(fault==='changed')recording=(await fixture('CHANGED')).reads;
         await page.click('#evmApprovalDownload');
       }
       await page.waitForSelector('#evmApprovalPanel',{state:'hidden'});
+      assert(await page.isEnabled('#prepareButton'));
       if(fault==='changed'||fault==='rollback'){
         const latest=recheck.find(r=>r.method==='eth_getBlockByNumber' && r.params[0]==='latest').result;
         assert.deepEqual(calls,[approval.transaction.data]);
@@ -130,16 +139,18 @@ async function exercise(browser,kind,action,fault=''){
     assert.equal(downloads.length,action==='SUFFICIENT'||fault?0:1);
     assert.deepEqual(unexpected,[]);
   }catch(error){
-    console.error(kind,action,fault,unexpected,(await page.textContent('#preparation')).slice(0,100));
+    console.error(kind,action,fault,{quoteOnly},unexpected,(await page.textContent('#preparation')).slice(0,100));
     throw error;
   }finally{await page.close();}
 }
 
 const browser=await chromium.launch({headless:true,channel:process.env.XONE_CHROME_CHANNEL||'chrome'});
 try{
-  for(const kind of ['EXACT_IN','EXACT_OUT']){
-    for(const action of ['RESET','APPROVE','SUFFICIENT'])await exercise(browser,kind,action);
+  for(const quoteOnly of [true,false]){
+    for(const kind of ['EXACT_IN','EXACT_OUT']){
+      for(const action of ['RESET','APPROVE','SUFFICIENT'])await exercise(browser,kind,action,'',quoteOnly);
+    }
+    for(const fault of ['account','quote','rollback','changed'])await exercise(browser,'EXACT_OUT','RESET',fault,quoteOnly);
   }
-  for(const fault of ['account','quote','rollback','changed'])await exercise(browser,'EXACT_OUT','RESET',fault);
-  console.log('V3 Ethereum approval browser passed six allowance branches and four invalidation checks.');
+  console.log('V3 Ethereum approval browser passed twelve allowance branches and eight invalidation checks before and after build.');
 }finally{await browser.close();}
