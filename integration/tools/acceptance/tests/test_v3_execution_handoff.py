@@ -5,7 +5,7 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from v3_execution_handoff import ARB, OP, check_row, load, verify
+from v3_execution_handoff import ARB, OP, PORTABLE, check_row, load, verify
 
 
 @unittest.skipUnless(os.getenv('XONE_V3_HANDOFF_DIRS'), 'requires local V3 HTTP reports')
@@ -56,6 +56,37 @@ class HandoffTest(unittest.TestCase):
             if scope != ARB:
                 row = deepcopy(original)
                 row['success']['checkpoint']['hash'] = '0x' + '1' * 64
+                with self.assertRaises(ValueError):
+                    check_row(scope, row)
+
+    def test_replay_identity(self):
+        replayed = [s for s in self.report['samples'] if s.get('canonicalReceiptReplay')]
+        self.assertEqual(len(replayed), 4)
+        for scope, original in self.rows:
+            for failed, name in ((False, 'success'), (True, 'reverted')):
+                row = deepcopy(original)
+                result = row[name]
+                if not (scope == PORTABLE and row['chain'] == 'evm:1' and failed):
+                    result['canonicalReceiptReplay'] = True
+                    with self.assertRaises(ValueError):
+                        check_row(scope, row)
+                    continue
+                branch = next(b for b in row['branches'] if b['failed'])
+                sample = next(s for s in replayed if s['transactionHash'] == row['transactionHash'])
+                self.assertEqual(sample['ganacheBlockHash'], branch['blockHash'])
+                self.assertEqual(sample['replayBlockHash'], result['blockHash'])
+                self.assertNotEqual(branch['blockHash'], result['blockHash'])
+                for item, key, value in (
+                    (branch, 'canonicalReceiptReplay', False), (result, 'canonicalReceiptReplay', 1),
+                    (branch, 'blockHash', result['blockHash']), (branch, 'replayBlockHash', branch['blockHash']),
+                    (result, 'ganacheBlockHash', result['blockHash']),
+                ):
+                    previous = item[key]
+                    item[key] = value
+                    with self.assertRaises(ValueError):
+                        check_row(scope, row)
+                    item[key] = previous
+                branch['blockHash'] = result['ganacheBlockHash'] = result['blockHash']
                 with self.assertRaises(ValueError):
                     check_row(scope, row)
 

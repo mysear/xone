@@ -214,7 +214,21 @@ def check_fees(scope, row, chain_id, tx_type):
             branch, result = branches[failed], row[name]
             before, after = (list(map(int, branch[k])) for k in ('before', 'after'))
             fee = int(branch['gasUsed'], 16)*price
-            require(branch['blockHash'] == result['blockHash'] and branch['feeWei'] == result['feeWei'] == str(fee)
+            if chain_id == 1 and failed:
+                # The raw Ganache receipt commits a noncanonical zero status.
+                # Never substitute its canonical replay for the VM identity.
+                original = branch['blockHash']
+                require(branch.get('canonicalReceiptReplay') is True and result.get('canonicalReceiptReplay') is True
+                        and isinstance(original, str) and re.fullmatch('0x[0-9a-f]{64}', original) and int(original, 16)
+                        and original == result.get('ganacheBlockHash') and original != result['blockHash']
+                        and branch.get('replayBlockHash') == result['blockHash']
+                        and 'ganacheBlockHash' not in branch and 'replayBlockHash' not in result,
+                        'Ethereum revert VM or replay identity')
+            else:
+                require(branch['blockHash'] == result['blockHash']
+                        and not {'canonicalReceiptReplay', 'ganacheBlockHash', 'replayBlockHash'}.intersection(branch),
+                        'unexpected VM replay')
+            require(branch['feeWei'] == result['feeWei'] == str(fee)
                     and before[3]-after[3] == fee and before[0]-after[0] == before[2]-after[2] == int(result['spent'])
                     and after[1]-before[1] == int(result['received']), 'mined balance changes')
     else:
@@ -251,6 +265,9 @@ def check_row(scope, row):
     for name, status in [('success', 'SUCCESS'), ('reverted', 'REVERTED')]:
         item = row[name]
         check_location(item)
+        if not (scope == PORTABLE and chain_id == 1 and name == 'reverted'):
+            require(not {'canonicalReceiptReplay', 'ganacheBlockHash', 'replayBlockHash'}.intersection(item),
+                    'unexpected receipt replay')
         if scope != ARB:
             number = q['snapshotRef']['block']['number_or_slot'] + 1
             if scope == PORTABLE and name == 'reverted':
@@ -276,11 +293,15 @@ def check_row(scope, row):
                 and row['buyToken'] == b['buyToken'] and row['paid'] == sold and row['received'] == bought
                 and row['feeWei'] == row['success']['feeWei'] and row['unusedInput'] == row['success']['unusedInput'],
                 'summary mismatch')
-    return dict(chain=chain, mode=mode, direction=direction, transactionType=tx_type, source=scope,
+    sample = dict(chain=chain, mode=mode, direction=direction, transactionType=tx_type, source=scope,
                 quoteId=q['quoteId'], planHash=q['planHash'], executionBindingHash=q['executionBindingHash'],
                 bindingHash=build['bindingHash'], buildHash=build['buildHash'], transactionHash=tx_hash,
                 paid=sold, received=bought, unusedInput=row['success']['unusedInput'],
                 feeWei=row['success']['feeWei'], revertFeeWei=row['reverted']['feeWei'])
+    if scope == PORTABLE and chain_id == 1:
+        sample.update(canonicalReceiptReplay=True, ganacheBlockHash=row['reverted']['ganacheBlockHash'],
+                      replayBlockHash=row['reverted']['blockHash'])
+    return sample
 
 
 def verify(rows):

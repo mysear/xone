@@ -32,6 +32,9 @@ allowed['/src/router02-policy.js']='src/router02-policy.js';
 allowed['/src/direct-v2-broadcast.js']='src/direct-v2-broadcast.js';
 allowed['/src/keccak.js']='src/keccak.js';
 allowed['/src/evm-signer.js']='src/evm-signer.js';
+for(const name of ['evm-block-transactions','evm-block-roots','evm-block-worker']){
+ allowed['/src/'+name+'.js']='src/'+name+'.js';
+}
 const server=createServer(async(req,res)=>{try{const file=allowed[new URL(req.url,'http://local').pathname];if(!file){res.writeHead(404);return res.end();}res.setHeader('Content-Type',file.endsWith('.js')?'application/javascript':file.endsWith('.css')?'text/css':'text/html');res.end(await readFile(path.join(root,'frontend',file)));}catch{res.writeHead(500);res.end();}});
 await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));const origin=`http://127.0.0.1:${server.address().port}`;
 const target=process.env.CARGO_TARGET_DIR||path.join(root,'integration/.runtime/design-review-target');
@@ -313,21 +316,28 @@ async function checkRouterWallet(kind,q,p,e){
    assert.equal(branch.feeWei,String(BigInt(branch.gasUsed)*BigInt(branch.effectiveGasPrice)));
    assert.equal(branch.unusedInput,String(BigInt(p.inputLimit)-BigInt(branch.spent)));
    assert.equal(branch.expired,expired);
+   assert.equal(branch.vmReceiptsRoot!==branch.receiptsRoot,expired);
    assert.equal(branch.status,expired?'REVERTED':'SUCCESS');
    assert.equal(branch.spent,expired?'0':spent);
    assert.equal(branch.received,expired?'0':received);
    assert.deepEqual(branch.amounts,expired?[]:amounts);
    if(multi){
     assert.equal(branch.browserReview.status,branch.status);
-    assert.equal(branch.browserReview.blockHash,branch.blockHash);
+    assert.equal(branch.browserReview.vmBlockHash,branch.blockHash);
+    assert.notEqual(branch.browserReview.blockHash,branch.blockHash);
+    for(const root of ['transactionsRoot','receiptsRoot']){
+     assert.match(branch[root],/^0x[0-9a-f]{64}$/);
+     assert.equal(branch.browserReview[root],branch[root]);
+    }
     assert.equal(branch.browserReview.packageSha256,signed.result.packageSha256);
     assert.equal(branch.browserReview.syntheticHeight,true);
     assert.deepEqual(branch.browserReview.observations,['UNKNOWN','SEEN_PENDING','NONCE_CONSUMED']);
-    assert.deepEqual(branch.browserReview.rejected,['digest','hash','preparation','balance','reorg']);
+    assert.deepEqual(branch.browserReview.rejected,['digest','hash','preparation','balance','reorg',
+     'rereadRoot','parentHeader','transactionsRoot','receiptsRoot','targetBloom']);
     const witness=branch.browserReview.witness;
     for(const key of ['syntheticFinalized','covered','lagged','reIncluded','disappeared'])assert.equal(witness[key],true);
     assert.deepEqual(witness.observations,branch.browserReview.observations);
-    assert.deepEqual(witness.rejected,['url','finalizedConflict','shiftedBalances','pendingDisagreement']);
+    assert.deepEqual(witness.rejected,['url','finalizedConflict','shiftedBalances','neighborWire','pendingDisagreement']);
     assert.equal(branch.giftIn,7);
     assert.equal(branch.giftOut,11);
     assert.equal(branch.funding,'LOCAL_DONOR_BALANCE_SLOT_INJECTION');

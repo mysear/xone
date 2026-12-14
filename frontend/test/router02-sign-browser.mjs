@@ -223,7 +223,7 @@ export async function checkRouter02Signing(page,q,p,pathCase,localSettlement=fal
       state=>reviewSettlement(page,pack,p,q,digest,state,isolatedSend));
    }catch(error){
     // Provider errors may embed the complete signed transaction.
-    const locations=String(error?.stack).match(/router02-[a-z-]+\.m?js:\d+:\d+/g)??[];
+    const locations=String(error?.stack).match(/(?:router02-[a-z-]+\.m?js|evm-block-(?:roots|transactions)\.js):\d+:\d+/g)??[];
     throw Error('Isolated Router02 settlement failed '+locations.slice(0,6).join(' '));
    }finally{downloaded=null;}
   }

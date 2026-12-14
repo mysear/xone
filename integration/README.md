@@ -475,6 +475,8 @@ node integration/tools/acceptance/op_v3.cjs "$out/forks" \
 
 ### 六链标准 V3 报价与签名结算交接
 
+其中 4 份 Ethereum 回滚样本使用[规范编码重建的测试块](../frontend/README.md#ethereum-交易与回执收录核验)。报告用 `canonicalReceiptReplay` 标记这些样本，`ganacheBlockHash` 对应隔离链实际执行的原块，`replayBlockHash` 对应核账使用的测试块。两个哈希必须不同。其余样本不允许携带这些字段。
+
 先完成上面的 Base 与 OP 回放，保留同一个 `out` 目录。以下命令在仓库根目录运行。每次复验使用新的输出目录。
 
 ```sh

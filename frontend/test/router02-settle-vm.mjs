@@ -6,6 +6,8 @@ import {createRequire} from 'node:module';
 import {preparedSignatureRequest} from '../src/model.js';
 import {keccak256} from '../src/keccak.js';
 import {checkRouter02Receipt} from './router02-receipt.mjs';
+import {canonicalGanacheBlock} from './ganache-receipts.mjs';
+import {evmHeaderHash} from '../src/evm-block-roots.js';
 
 const require=createRequire(import.meta.url);
 const ganache=require('../../integration/.runtime/stable-reference/node_modules/ganache');
@@ -141,6 +143,11 @@ async function branch(rpc,q,p,wire,hash,expired,accounts,review){
     assert.equal(BigInt(block.timestamp)>BigInt(deadline),expired);
     const tx=await rpc('eth_getTransactionByHash',hash);
     const rows=await blockReceipts(rpc,block),receipt=rows[index];
+    // Verify the original VM headers and both tries before the browser
+    // harness moves this state onto a synthetic continuation of the quote.
+    const fullBlock=await rpc('eth_getBlockByHash',block.hash,true);
+    assert.equal(evmHeaderHash('0x7a69',parent),parent.hash);
+    const canonical=canonicalGanacheBlock({chainId:'0x7a69',block,fullBlock,rows,index,signedHex:wire});
     if(donors){
       for(const i of [0,2]){
         assert.equal(rows[i].status,'0x1');
@@ -171,8 +178,10 @@ async function branch(rpc,q,p,wire,hash,expired,accounts,review){
     assert.equal(audit.feeWei,String(fee));
     assert.equal(audit.transactionIndex,String(index));
     assert.equal(audit.transactionCount,hashes.length);
-    const browserReview=review?await review({rpc,parent,block,rows,tx,audit}):null;
+    const {receiptsRoot}=canonical.block;
+    const browserReview=review?await review({rpc,parent,block,rows,tx,audit,fullBlock,receiptsRoot}):null;
     return {...audit,transactionHash:hash,blockHash:block.hash,nonceBefore:String(before.nonce),
+      transactionsRoot:block.transactionsRoot,vmReceiptsRoot:block.receiptsRoot,receiptsRoot,
       ...(donors?{giftIn,giftOut,browserReview,globalLogIndexSource:'eth_getLogs',funding:'LOCAL_DONOR_BALANCE_SLOT_INJECTION',
         sellBefore:String(before.sell),sellAfter:String(after.sell),buyBefore:String(before.buy),buyAfter:String(after.buy)}:{}),
       nonceAfter:String(after.nonce),duplicateBlocked:true,gasUsed:String(BigInt(receipt.gasUsed)),
@@ -194,7 +203,7 @@ async function isolated(bank,multi,run){
     return await run(rpc);
   }catch(error){
     // A rejected RPC can contain the whole signed transaction.
-    const frames=String(error?.stack).match(/router02-(?:settle-vm|receipt|review-browser)\.mjs:\d+:\d+/g);
+    const frames=String(error?.stack).match(/(?:router02-(?:settle-vm|receipt|review-browser)\.mjs|evm-block-(?:roots|transactions)\.js):\d+:\d+/g);
     throw new Error('Router02 isolated execution failed '+(frames??[]).join(' '));
   }finally{
     await vm.disconnect();

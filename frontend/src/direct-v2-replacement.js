@@ -1,5 +1,4 @@
-import {encodeBlockTransaction} from './evm-block-transactions.js';
-import {checkInclusion} from './direct-v2-receipt.js?v=direct-v2-allowance';
+import {encodeBlockTransaction,checkInclusion} from './evm-block-transactions.js';
 import {readV3BlockReceipts,request} from './evm-wallet.js';
 import {verifyEvmSigner} from './evm-signer.js';
 

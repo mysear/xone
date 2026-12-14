@@ -1137,6 +1137,12 @@ function headerPins(){
   return {byHeight,byHash,pin,pinHeader};
 }
 
+// The local Shanghai fixtures use Ethereum's execution header and trie formats.
+// DirectV2 additionally checks state proofs in its own inclusion audit.
+function ethereumRouter(template,quote){
+  return !template.directV2 && ['evm:1','evm:31337'].includes(quote.chainKey);
+}
+
 // Both swap routers need the same canonical chain checks. Keep the execution
 // audit between the first read and the final canonicality check.
 async function inspectEvmReceipt(provider,template,quote,hash,check,observe,proof,audit){
@@ -1176,7 +1182,8 @@ async function inspectEvmReceipt(provider,template,quote,hash,check,observe,proo
     mined.parentHash===parent.hash && mined.hash!==parent.hash && rpcInteger(mined.number)===number &&
     rpcInteger(parent.number)===number-1n && (number===height+1n)===(parent.hash===anchor.hash) &&
     rpcInteger(mined.timestamp)>=rpcInteger(parent.timestamp) && rpcInteger(parent.timestamp)>=rpcInteger(anchor.timestamp));
-  if(template.directV2 && !observe){
+  const ethereum=ethereumRouter(template,quote);
+  if((template.directV2 || ethereum) && !observe){
     const {pinHeader}=headerPins();
     for(const header of [origin,anchor,parent,mined]) pinHeader(header);
   }
@@ -1189,10 +1196,23 @@ async function inspectEvmReceipt(provider,template,quote,hash,check,observe,proo
   check();
   const [before,after]=await Promise.all([parent,mined].map(b=>v3BlockBalances(provider,template,quote.executionBinding,b.hash)));
   check();
-  const settlement=await audit({tx,receipt,parent,mined,rows,index,before,after});
+  // Keep the verified wire local to this provider and out of the result.
+  let signedHex;
+  const settlement=await audit({tx,receipt,parent,mined,rows,index,before,after},wire=>{signedHex=wire;});
   check();
+  if(ethereum){
+    const chainId=quantity(c.chain_id);
+    const [{evmHeaderHash},{checkInclusion}]=await Promise.all([
+      import('./evm-block-roots.js'),import('./evm-block-transactions.js')
+    ]);
+    check();
+    verify(evmHeaderHash(chainId,parent)===parent.hash && receipt.logsBloom===rows[index].logsBloom);
+    const fullBlock=await request(provider,'eth_getBlockByHash',[mined.hash,true]);
+    await checkInclusion({chainId,block:mined,fullBlock,rows,index,signedHex},check);
+    check();
+  }
   const [[network,genesis,reference],previous,canonical]=await Promise.all([anchors(),block(number-1n),block(number)]);
-  if(template.directV2){
+  if(template.directV2 || ethereum){
     const {sameExecutionHeader}=await import('./evm-block-transactions.js');
     verify(sameExecutionHeader(mined,canonical) && sameExecutionHeader(parent,previous) && sameExecutionHeader(anchor,reference));
     if(number===height+1n) verify(sameExecutionHeader(anchor,parent));
@@ -1211,8 +1231,9 @@ async function inspectV3Receipt(provider,template,quote,chain,hash,check,observe
   verify(validHash(hash) && await v3BuildMatches(template,quote,template.transaction.from,chain));
   const op=isOpV3Chain(quote.chainKey)?await import('./v3-op-fees.js'):null;
   const proof=template.sourceAnchor??template.costs?.arbitrumFeeEstimate?.anchor;
-  return inspectEvmReceipt(provider,template,quote,hash,check,observe,proof,async ({tx,receipt,mined,rows,index,before,after})=>{
+  return inspectEvmReceipt(provider,template,quote,hash,check,observe,proof,async ({tx,receipt,mined,rows,index,before,after},observeWire)=>{
     const {execution,wire}=v3ReceiptFee(template,tx,receipt,mined);
+    observeWire(wire);
     const success=receipt.status==='0x1',binding=quote.executionBinding;
     checkEvmBlockReceipts(mined,rows,receipt,index);
     const charges=op?await op.v3OpReceiptFees(template,mined,receipt,rows[index],execution,wire):{feeWei:String(execution)};
@@ -1414,8 +1435,8 @@ function reviewRouter02Providers(providers,archive,hash,current,previous){
     const template={transaction:p.transaction,executor:p.binding.executor,codeDependencies,
       transactionContext:{...p.feeContext,gas_price:max_fee_per_gas}};
     const {reviewRouter02Block}=await import('./router02-receipt.js');
-    const inspect=(provider,observe)=>inspectEvmReceipt(provider,template,q,hash,check,observe,proof,({tx,receipt,mined,rows,before,after})=>
-      reviewRouter02Block(p,q,hash,tx,receipt,mined,rows,before,after));
+    const inspect=(provider,observe)=>inspectEvmReceipt(provider,template,q,hash,check,observe,proof,({tx,receipt,mined,rows,before,after},observeWire)=>
+      reviewRouter02Block(p,q,hash,tx,receipt,mined,rows,before,after,observeWire));
     if(providers.length===1) return (await inspect(providers[0])).result;
     return inspectEvmWitness(providers,template,q,hash,prior,check,inspect);
   });
@@ -1483,7 +1504,8 @@ async function inspectEvmWitness(providers,template,quote,hash,previous,check,in
   }
   const oldHeight=previous===null?null:BigInt(previous.blockNumber);
   const {byHeight,byHash,pinHeader}=headerPins(),headers=new Map();
-  const compareExecutionHeader=template.directV2
+  const ethereum=ethereumRouter(template,quote);
+  const compareExecutionHeader=template.directV2 || ethereum
     ?(await import('./evm-block-transactions.js')).sameExecutionHeader:null;
   check();
   function observe(header){
@@ -1501,7 +1523,8 @@ async function inspectEvmWitness(providers,template,quote,hash,previous,check,in
   const [left,right]=await Promise.all(providers.map(p=>inspect(p,observe)));
   check();
   const {result,mined}=left;
-  const identify=row=>receiptIdentity(row,extraFields);
+  const fields=ethereum?[...extraFields,'logsBloom']:extraFields;
+  const identify=row=>receiptIdentity(row,fields);
   const identity=identify(left.receipt);
   // Compare ordered hop amounts as well as totals. Equal deltas can mask
   // disagreement about both absolute balances or the surrounding transfers.

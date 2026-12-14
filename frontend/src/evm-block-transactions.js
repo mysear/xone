@@ -118,3 +118,30 @@ export function verifyDirectBlock({chainId,block,fullBlock,rows,index,signedHex}
   }
   return verifyEvmBlockRoots(chainId,block,raw,rows);
 }
+
+export async function checkInclusion(payload,check){
+  check();
+  if(typeof window==='undefined'){
+    verify(verifyDirectBlock(payload)===true);
+    return;
+  }
+  // Keep the wallet UI responsive while rebuilding Keccak tries. The enclosing
+  // review deadline and connection revision also govern this local work.
+  const worker=new Worker(new URL('./evm-block-worker.js',import.meta.url),{type:'module'});
+  let timer;
+  try{
+    const valid=await new Promise((resolve,reject)=>{
+      worker.onmessage=({data})=>resolve(data);
+      worker.onerror=event=>{event.preventDefault();resolve(false);};
+      worker.onmessageerror=()=>resolve(false);
+      timer=setInterval(()=>{
+        try{check();}catch(error){reject(error);}
+      },100);
+      worker.postMessage(payload);
+    });
+    verify(valid===true);
+  }finally{
+    clearInterval(timer);
+    worker.terminate();
+  }
+}

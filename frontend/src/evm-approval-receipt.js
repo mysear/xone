@@ -1,8 +1,8 @@
 import {request,timedPreflight,pinnedReader,tokenQuantity,rpcInteger,validHash,headerPins,receiptIdentity,checkDirectAncestry,
   readV3BlockReceipts,checkEvmBlockReceipts} from './evm-wallet.js?v=direct-v2-allowance';
-import {encodeBlockTransaction,sameExecutionHeader} from './evm-block-transactions.js';
+import {encodeBlockTransaction,sameExecutionHeader,checkInclusion} from './evm-block-transactions.js';
 import {evmHeaderHash} from './evm-block-roots.js';
-import {checkInclusion,directReceiptFields} from './direct-v2-receipt.js?v=direct-v2-allowance';
+import {directReceiptFields} from './direct-v2-receipt.js?v=direct-v2-allowance';
 import {approvalOpCharges} from './direct-v2-op-fees.js';
 import {opFeeFields} from './v3-op-fees.js';
 import {verifyEvmSigner} from './evm-signer.js';

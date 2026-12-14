@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {readFile} from 'node:fs/promises';
+import {shanghaiHash} from './ganache-receipts.mjs';
 import {encodeTransactionTemplate,parseQuoteResponse} from '../src/model.js';
 
 const sha=buffer=>createHash('sha256').update(buffer).digest('hex');
@@ -29,22 +30,36 @@ export async function downloadReview(page,p,q,hash,wire){
   }finally{await download.delete();}
 }
 
-// Rebase the two mined headers onto a synthetic continuation of the archived
-// quote. Only the height and parent link change. Historical state reads still
-// use the two Ganache heights identified by their original block hashes.
-function walletView(p,q,{rpc,parent,block,rows,tx}){
+// Keep both canonical roots when moving the Shanghai state past the quote.
+function continuation(q,state,corrupt){
+  const height=BigInt(q.snapshotRef.block.number_or_slot);
+  const parent={...state.parent,number:quantity(height+1n),parentHash:q.snapshotRef.block.hash};
+  parent.hash=shanghaiHash(parent);
+  const block={...state.block,number:quantity(height+2n),parentHash:parent.hash,receiptsRoot:state.receiptsRoot};
+  // Commit the wrong root in a *valid* header, consistently across all RPCs.
+  if(corrupt)block[corrupt]=flip(block[corrupt]);
+  block.hash=shanghaiHash(block);
+  const link=item=>({...item,blockHash:block.hash,blockNumber:block.number});
+  const rows=state.rows.map(row=>({...link(row),logs:row.logs.map(link)}));
+  const fullBlock={...block,transactions:state.fullBlock.transactions.map(link)};
+  const heights=new Map([[parent.hash,state.parent.number],[block.hash,state.block.number]]);
+  return {parent,block,rows,fullBlock,tx:link(state.tx),heights};
+}
+
+function walletView(p,q,state){
+  const {rpc}=state;
+  const valid=continuation(q,state);
+  const variants=new Map(['transactionsRoot','receiptsRoot'].map(key=>[key,continuation(q,state,key)]));
   const height=BigInt(q.snapshotRef.block.number_or_slot);
   const headers=new Map(p.rpcObservations.filter(r=>r.method==='eth_getBlockByNumber')
     .map(r=>[r.params[0],r.result]));
   assert.equal(headers.get(quantity(height)).hash,q.snapshotRef.block.hash);
   const mined=quantity(height+2n),prev=quantity(height+1n);
-  headers.set(prev,{...parent,number:prev,parentHash:q.snapshotRef.block.hash});
-  headers.set(mined,{...block,number:mined});
-  const receipts=rows.map(row=>({...row,blockNumber:mined,
-    logs:row.logs.map(log=>({...log,blockNumber:mined}))}));
-  const heights=new Map([[parent.hash,parent.number],[block.hash,block.number]]);
+  headers.set(prev,valid.parent);
   const counts=new Map(),pinned=new Set(),changes=new Set();
   const request=async({method,params=[]},mode)=>{
+    const {parent,block,rows:receipts,fullBlock,tx,heights}=variants.get(mode)??valid;
+    headers.set(mined,block);
     const [arg,pin]=params;
     const pending=Object.hasOwn(pendingMessages,mode);
     counts.set(method,(counts.get(method)??0)+1);
@@ -59,18 +74,42 @@ function walletView(p,q,{rpc,parent,block,rows,tx}){
       }
       assert(pin===false && headers.has(arg));
       const header=headers.get(arg);
-      if(mode==='reorg' && arg===mined && !changes.has('first')){
-        changes.add('first');
-      }else if(mode==='reorg' && arg===mined){
+      if(mode==='parentHeader' && arg===prev){
         changes.add(mode);
-        return {...header,hash:flip(header.hash)};
+        return {...header,stateRoot:flip(header.stateRoot)};
+      }
+      if(['reorg','rereadRoot'].includes(mode) && arg===mined){
+        if(changes.has(mode+'First')){
+          changes.add(mode);
+          const key=mode==='reorg'?'hash':'receiptsRoot';
+          return {...header,[key]:flip(header[key])};
+        }
+        changes.add(mode+'First');
       }
       return header;
+    }
+    if(method==='eth_getBlockByHash'){
+      assert.equal(arg,block.hash);
+      assert.equal(pin,true);
+      if(variants.has(mode))changes.add(mode);
+      if(mode==='neighborWire'){
+        changes.add(mode);
+        const copy=structuredClone(fullBlock);
+        const gift=copy.transactions[0];
+        assert.notEqual(gift.hash,tx.hash);
+        gift.input=flip(gift.input);
+        return copy;
+      }
+      return fullBlock;
     }
     if(method==='eth_getTransactionReceipt'){
       if(pending && arg===tx.hash)return null;
       const row=receipts.find(r=>r.transactionHash===arg);
       assert(row);
+      if(mode==='targetBloom' && arg===tx.hash){
+        changes.add(mode);
+        return {...row,logsBloom:flip(row.logsBloom)};
+      }
       return row;
     }
     if(method==='eth_getTransactionByHash'){
@@ -114,14 +153,15 @@ function walletView(p,q,{rpc,parent,block,rows,tx}){
     }
     return result;
   };
-  return {request,counts,pinned,changes};
+  return {request,counts,pinned,changes,block:valid.block,parent:valid.parent};
 }
 
 // Intercept the second provider at the HTTP boundary. Both test views use
 // the same VM, but can report distinct heads, observations and finality tags.
 async function checkWitness(page,p,q,state){
   const peer=walletView(p,q,state);
-  const {block,parent,audit}=state;
+  const {block,parent}=peer;
+  const {audit}=state;
   const number=BigInt(q.snapshotRef.block.number_or_slot)+2n;
   const url='https://router02-witness.invalid/rpc';
   const headers={'access-control-allow-origin':new URL(page.url()).origin,
@@ -178,7 +218,7 @@ async function checkWitness(page,p,q,state){
   assert.deepEqual(peer.pinned,new Set([block.hash,parent.hash]));
   assert(peer.changes.has('finalized'));
   const reads=Object.fromEntries(peer.counts);
-  for(const method of ['eth_getTransactionByHash','eth_getBlockReceipts','eth_getCode',
+  for(const method of ['eth_getTransactionByHash','eth_getBlockReceipts','eth_getBlockByHash','eth_getCode',
     'eth_getTransactionCount','eth_getBalance','eth_call'])assert(reads[method]>0);
   assert(reads.eth_getTransactionReceipt>=2);
   await previous(number-1n,flip(parent.hash));
@@ -190,6 +230,8 @@ async function checkWitness(page,p,q,state){
   assert(peer.changes.has('finalized'));
   assert.match(await review('valid','shifted'),/双节点核账未通过/);
   assert(peer.changes.has(parent.hash) && peer.changes.has(block.hash));
+  assert.match(await review('valid','neighborWire'),/双节点核账未通过/);
+  assert(peer.changes.has('neighborWire') && !peer.changes.has('finalized'));
   const extra={};
   if(p.binding.touched_pool_ids.length===1){
     assert.match(await review('valid','neighbor'),/双节点核账未通过/);
@@ -211,13 +253,13 @@ async function checkWitness(page,p,q,state){
   await page.uncheck('#router02WitnessEnabled');
   assert.equal(await page.textContent(status),'');
   return {syntheticFinalized:true,covered:true,lagged:true,reIncluded:true,disappeared:true,
-    rejected:['url','finalizedConflict','shiftedBalances','pendingDisagreement'],observations,reads,...extra};
+    rejected:['url','finalizedConflict','shiftedBalances','neighborWire','pendingDisagreement'],observations,reads,...extra};
 }
 
 export async function reviewSettlement(source,{file,digest},p,q,hash,state,isolatedSend){
   const page=isolatedSend?await source.context().newPage():await source.context().browser().newPage();
-  const {request,counts,pinned,changes}=walletView(p,q,state);
-  const {block,parent,audit}=state;
+  const {request,counts,pinned,changes,block,parent}=walletView(p,q,state);
+  const {audit}=state;
   const rejected=[];
   let failed=false;
   try{
@@ -298,8 +340,10 @@ export async function reviewSettlement(source,{file,digest},p,q,hash,state,isola
     }
     await check('balance');
     assert(changes.has('balance'));
-    await check('reorg');
-    assert(changes.has('reorg'));
+    for(const mode of ['reorg','rereadRoot','parentHeader','transactionsRoot','receiptsRoot','targetBloom']){
+      await check(mode);
+      assert(changes.has(mode));
+    }
     pinned.clear();
     counts.clear();
     const text=await check('valid');
@@ -307,14 +351,15 @@ export async function reviewSettlement(source,{file,digest},p,q,hash,state,isola
       '未使用额度 '+audit.unusedInput+' ·','Gas 费 '+audit.feeWei+' wei'])
       assert(text.includes(item));
     assert.deepEqual(pinned,new Set([block.hash,parent.hash]));
-    for(const method of ['eth_getTransactionByHash','eth_getTransactionReceipt','eth_getBlockReceipts',
+    for(const method of ['eth_getTransactionByHash','eth_getTransactionReceipt','eth_getBlockReceipts','eth_getBlockByHash',
       'eth_getCode','eth_getTransactionCount','eth_getBalance','eth_call'])assert(counts.has(method));
     const reads=Object.fromEntries(counts);
     const witness=await checkWitness(page,p,q,state);
     assert(!failed);
     await page.fill('#router02ReceiptHash','');
     assert.equal(await page.textContent('#router02ReceiptStatus'),'');
-    return {status:audit.status,blockHash:block.hash,packageSha256:digest,syntheticHeight:true,
+    return {status:audit.status,blockHash:block.hash,vmBlockHash:state.block.hash,packageSha256:digest,syntheticHeight:true,
+      transactionsRoot:block.transactionsRoot,receiptsRoot:block.receiptsRoot,
       rejected,observations,pendingInvalidated:true,reads,witness};
   }finally{await page.close();}
 }

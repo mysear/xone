@@ -86,7 +86,7 @@ function amountsFromLogs(r,router,caller,recipient,tokens,edges,exactOut){
 
 // Checks the signed transaction and events. Canonical chain membership and
 // balance deltas must still be checked independently by the caller.
-export async function reviewRouter02Receipt(p,q,hash,tx,r,block){
+export async function reviewRouter02Receipt(p,q,hash,tx,r,block,observeWire){
   const t=p.transaction,b=q.executionBinding,exactOut=q.kind==='EXACT_OUT';
   verify(p.executionAdapterVersion==='uniswap-v2-router02/1.1.0-beta.0' && p.quoteId===q.quoteId &&
     p.quoteKind===q.kind && p.planHash===q.planHash && p.executionBindingHash===q.executionBindingHash &&
@@ -104,7 +104,7 @@ export async function reviewRouter02Receipt(p,q,hash,tx,r,block){
   const args=exactOut?[q.buyAmount,limit]:[limit,minimum];
   verify(limit===BigInt(exactOut?q.maxSellAmount:q.sellAmount) && minimum>0n &&
     t.data===(exactOut?'0x8803dbee':'0x38ed1739')+[...args,160,b.recipient,deadline,tokens.length,...tokens].map(word).join(''));
-  const feeWei=String(await checkedType2Fee(p,hash,tx,r,block));
+  const feeWei=String(await checkedType2Fee(p,hash,tx,r,block,observeWire));
   if(r.status==='0x0'){
     verify(Array.isArray(r.logs) && r.logs.length===0);
     return {status:'REVERTED',spent:'0',received:'0',unusedInput:String(limit),feeWei,amounts:[]};
@@ -119,8 +119,8 @@ export async function reviewRouter02Receipt(p,q,hash,tx,r,block){
 
 // The caller supplies the ordered receipts and snapshots at the parent and
 // mined block. Only the signed transaction contributes to the trade amounts.
-export async function reviewRouter02Block(p,q,hash,tx,receipt,block,rows,before,after){
-  const result=await reviewRouter02Receipt(p,q,hash,tx,receipt,block);
+export async function reviewRouter02Block(p,q,hash,tx,receipt,block,rows,before,after,observeWire){
+  const result=await reviewRouter02Receipt(p,q,hash,tx,receipt,block,observeWire);
   const index=Number(integer(receipt.transactionIndex));
   checkEvmBlockReceipts(block,rows,receipt,index);
   verify(rows.every((r,i)=>address(r.from) && (i===index || r.from!==p.transaction.from)));

@@ -5,6 +5,7 @@ import {checkedType2Fee} from './router02-receipt.js';
 import {opFeeFields} from './v3-op-fees.js';
 import {directOpCharges} from './direct-v2-op-fees.js';
 import {evmHeaderHash} from './evm-block-roots.js';
+import {checkInclusion} from './evm-block-transactions.js';
 import {verifyEvmAccountProof,verifyEvmContractProof,verifyEvmStorageProof,verifiedStorageWords} from './evm-account-proof.js?v=direct-v2-proxy';
 
 const topic=text=>keccak256('0x'+Array.from(text,c=>c.charCodeAt(0).toString(16)).join(''));
@@ -127,35 +128,6 @@ export async function checkTokenStorage(p,binding,meta,stateRoot,state,getProof,
       verify((balances.has(key)?BigInt.asUintN(255,raw):raw)===slots.get(key));
     }
   }));
-}
-
-export async function checkInclusion(payload,check){
-  check();
-  if(typeof window==='undefined'){
-    const {verifyDirectBlock}=await import('./evm-block-transactions.js');
-    check();
-    verify(verifyDirectBlock(payload)===true);
-    return;
-  }
-  // Keep the wallet UI responsive while rebuilding Keccak tries. The enclosing
-  // review deadline and connection revision also govern this local work.
-  const worker=new Worker(new URL('./evm-block-worker.js',import.meta.url),{type:'module'});
-  let timer;
-  try{
-    const valid=await new Promise((resolve,reject)=>{
-      worker.onmessage=({data})=>resolve(data);
-      worker.onerror=event=>{event.preventDefault();resolve(false);};
-      worker.onmessageerror=()=>resolve(false);
-      timer=setInterval(()=>{
-        try{check();}catch(error){reject(error);}
-      },100);
-      worker.postMessage(payload);
-    });
-    verify(valid===true);
-  }finally{
-    clearInterval(timer);
-    worker.terminate();
-  }
 }
 
 export const directReceiptFields=Object.freeze([...opFeeFields,'logsBloom']);

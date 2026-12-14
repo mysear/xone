@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 // Independent, fixed-shape oracle for the in-memory DirectV2 ledger. Its
 // only trie keys are RLP(0), RLP(1), RLP(2), i.e. 80, 01, 02. Every value
 // is long enough that branches reference their children by digest.
-function smallRoot({RLP,keccak256},values){
+export function smallRoot({RLP,keccak256},values){
   assert(values.length>=1 && values.length<=3 && values.every(v=>v.length>66));
   const hash=node=>keccak256(RLP.encode(node));
   if(values.length===1)return hash(['0x2080',values[0]]);
