@@ -2331,6 +2331,7 @@ function approvalReceiptText(r){
     lines.push('双节点复核一致 · 共同观测区块 '+r.headNumber+' · '+r.headHash);
   }
   if(r.reorg) lines.push('原收录发生变化，可能出现重组。请重新核对。');
+  if(r.replacementOrphaned) lines.push('此前记录的替换区块哈希已与规范链不符，已重新回查近期区块。');
   const mined=r.status==='SUCCESS'||r.status==='REVERTED';
   if(!mined){
     if(r.pendingNonce!==undefined) lines.push('已核验待打包交易的签名 · nonce '+r.pendingNonce);
@@ -2373,10 +2374,13 @@ function bindApprovalReceipt(){
   const consent=$('evmApprovalReceiptConsent'),button=$('evmApprovalReceiptCheck');
   const dual=$('evmApprovalReceiptWitnessEnabled'),url=$('evmApprovalReceiptWitnessUrl');
   const finalized=$('evmApprovalReceiptFinalized'),options=$('evmApprovalReceiptWitnessOptions');
+  const height=$('evmApprovalReceiptReplacementNumber'),blockHash=$('evmApprovalReceiptReplacementHash');
   const consentText=$('evmApprovalReceiptConsentText'),singleText=consentText.textContent;
   let source=null,active=null,previous=null;
   const txHash=()=>hash.value.trim().toLowerCase();
   function controls(){
+    height.disabled=blockHash.disabled=!dual.checked || previous?.pendingNonce===undefined;
+    if(height.disabled) height.value=blockHash.value='';
     consent.disabled=!!active || !source?.pkg || (dual.checked && !url.value.trim()) ||
       !/^0x[0-9a-f]{64}$/.test(txHash()) || !BigInt(txHash());
     button.disabled=consent.disabled || !consent.checked;
@@ -2406,7 +2410,7 @@ function bindApprovalReceipt(){
       :singleText;
     reset();
   }
-  for(const input of [dual,url,finalized]) input.addEventListener('input',witnessChanged);
+  for(const input of [dual,url,finalized,height,blockHash]) input.addEventListener('input',witnessChanged);
   function clear(){
     file.value=hash.value=terms.textContent='';
     source=previous=null;
@@ -2448,10 +2452,13 @@ function bindApprovalReceipt(){
     if(!window.isSecureContext || !provider?.request || !provider.on || !provider.removeListener)
       return reset('核账未通过。请使用提供钱包节点的安全浏览器连接。');
     const enabled=dual.checked,endpoint=url.value,coverage=finalized.checked;
-    let witness;
+    const pointNumber=height.value,pointHash=blockHash.value;
+    let witness,replacementPoint;
     if(enabled){
       try{witness=witnessUrl('evmApprovalReceipt');}
       catch{return reset('核账未通过。请填写无凭据、查询参数和片段的公共 HTTPS RPC 地址。');}
+      try{replacementPoint=witnessPoint('evmApprovalReceiptReplacement');}
+      catch{return reset('核账未通过。请同时填写替换交易的十进制区块高度和区块哈希，或将两项留空。');}
     }
     const attempt={provider,controller:new AbortController(),cancel:()=>{
       if(active===attempt) reset('核账未通过。钱包或查询条件已变化，请重新核账。');
@@ -2459,7 +2466,7 @@ function bindApprovalReceipt(){
     active=attempt;
     const current=()=>active===attempt && panel.open && provider===window.ethereum &&
       source===item && item.file===file.files[0] && id===txHash() && enabled===dual.checked &&
-      endpoint===url.value && coverage===finalized.checked;
+      endpoint===url.value && coverage===finalized.checked && pointNumber===height.value && pointHash===blockHash.value;
     controls();
     status.textContent=enabled?'正在通过两个节点核对授权交易与链上额度…':'正在核对授权交易与链上额度…';
     attempt.timer=setTimeout(()=>{
@@ -2471,12 +2478,12 @@ function bindApprovalReceipt(){
         if(!current()) return attempt.cancel();
       }
       const result=enabled
-        ?await item.witness(provider,receiptWitness(witness,attempt.controller.signal),item.pkg,id,current,previous,coverage)
+        ?await item.witness(provider,receiptWitness(witness,attempt.controller.signal),item.pkg,id,current,previous,coverage,replacementPoint)
         :await item.review(provider,item.pkg,id,current,previous);
       if(!current()) return attempt.cancel();
       // Keep the original verified object. Inclusion history takes precedence
       // over a later pending observation when checking a possible reorg.
-      if(result.status==='SUCCESS'||result.status==='REVERTED'||(!previous && result.status==='PENDING')) previous=result;
+      if(result.status==='SUCCESS'||result.status==='REVERTED'||result.pendingNonce!==undefined) previous=result;
       reset(approvalReceiptText(result));
     }catch{
       if(active===attempt) reset(enabled

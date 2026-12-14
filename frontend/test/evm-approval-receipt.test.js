@@ -18,8 +18,9 @@ test('Ethereum 17000000 independently binds the pre-Shanghai header and 102 rece
 // The optional grid uses the integration project's local ethers installation.
 const file=process.env.XONE_APPROVAL_RECEIPT_INPUT;
 const review=(node,pkg,previous)=>reviewApprovalReceipt(node,pkg,node.hash,()=>true,previous);
-const witness=(a,b,pkg,previous=null,finalized=true)=>
-  reviewApprovalWitness(a,b,pkg,a.hash,()=>true,previous,finalized);
+const witness=(a,b,pkg,previous=null,finalized=true,replacementPoint=null)=>
+  reviewApprovalWitness(a,b,pkg,a.hash,()=>true,previous,finalized,replacementPoint);
+const position=block=>({blockNumber:String(BigInt(block.number)),blockHash:block.hash});
 
 test('a dropped approval needs a verified pending nonce and a proved same-signer replacement',{skip:!file},async()=>{
   const {approval,ledger}=await import('./evm-approval-receipt-fixture.mjs');
@@ -84,6 +85,106 @@ test('a repriced approval binds the replacement receipt, fees and allowance to i
     assert.equal(dual.coverage,'COVERED');
     assert.equal(dual.checkpoint.hash,a.block.hash);
   }
+});
+
+test('a verified replacement survives the search window and can first be found by block',{skip:!file},async()=>{
+  const {approval,ledger}=await import('./evm-approval-receipt-fixture.mjs');
+  for(const network of [1,56,31337,8453,10]){
+    const pkg=approval(network),a=ledger(pkg,'speedupChanged'),b=ledger(pkg,'speedupChanged');
+    const pending=await witness(a,b,pkg);
+    a.mode=b.mode='absent';
+    const known=await review(a,pkg,pending);
+    const point=position(a.block);
+    a.extend(16);
+    b.extend(16);
+    // The pending observation alone contains no replacement hint, even
+    // when an independent check of this same hash has already found one.
+    const missed=await witness(a,b,pkg,pending);
+    assert.equal(missed.nonceConsumed,true);
+    assert.equal(missed.replacement,undefined);
+    const manual=await witness(a,b,pkg,missed,true,point);
+    // Mutating a public result cannot redirect the private lookup.
+    known.replacement.blockHash=a.sibling.hash;
+    known.replacement.transactionHash=a.hash;
+    const fromSingle=await witness(a,b,pkg,known);
+    assert.deepEqual(fromSingle,manual);
+    assert.equal(manual.status,'UNSEEN');
+    assert.equal(manual.replacementMatches,true);
+    assert.equal(manual.replacement.transactionHash,a.tx.hash);
+    assert.equal(manual.coverage,'COVERED');
+    assert.equal(manual.checkpoint.hash,a.block.hash);
+    const restored=await review(a,pkg,manual);
+    assert.deepEqual(restored.replacementReceipt,manual.replacementReceipt);
+    assert.equal(restored.replacementReceipt.status,'SUCCESS');
+    assert.equal(restored.replacementReceipt.blockAllowance,pkg.amount);
+    assert.equal(restored.replacementReceipt.currentAllowance,'17');
+    assert.equal(restored.replacementReceipt.headHash,a.tip.hash);
+    assert.equal(restored.replacementReceipt.feeWei,known.replacementReceipt.feeWei);
+    assert.notEqual(restored.replacementReceipt.headHash,known.replacementReceipt.headHash);
+  }
+});
+
+test('historical hints do not authorize a nonce, a different call or an unproved crossing',{skip:!file},async()=>{
+  const {approval,ledger}=await import('./evm-approval-receipt-fixture.mjs');
+  const pkg=approval(1),a=ledger(pkg,'speedup'),b=ledger(pkg,'speedup');
+  const point=position(a.block),pending=await review(a,pkg);
+  await assert.rejects(witness(a,b,pkg,pending,true,point));
+  a.mode=b.mode='absent';
+  a.extend(16);
+  b.extend(16);
+  for(const previous of [null,{...pending},{pendingNonce:'3'}])
+    await assert.rejects(witness(a,b,pkg,previous,true,point));
+  for(const invalid of [position(a.head),position(a.tip),{...point,blockHash:a.sibling.hash},
+    {...point,blockNumber:pkg.blockNumber},{...point,blockNumber:'0'+point.blockNumber},
+    {...point,blockNumber:String(BigInt(a.tip.number)+1n)}])
+    await assert.rejects(witness(a,b,pkg,pending,true,invalid));
+  const x=ledger(pkg,'replacement'),y=ledger(pkg,'replacement');
+  x.mode=y.mode='absent';
+  await assert.rejects(witness(x,y,pkg,pending,true,position(x.block)));
+  for(const header of [b.block,b.sibling]){
+    const read=b.request;
+    let altered=false;
+    b.request=async req=>{
+      const value=await read(req);
+      if(req.method!=='eth_getProof' || req.params[0]!==pkg.owner || req.params[2].blockHash!==header.hash)
+        return value;
+      altered=true;
+      return {...value,nonce:'0x8'};
+    };
+    await assert.rejects(witness(a,b,pkg,pending,true,point));
+    assert(altered);
+    b.request=read;
+  }
+});
+
+test('a saved replacement cannot survive a fork and finalized coverage remains bounded',{skip:!file},async()=>{
+  const {approval,ledger}=await import('./evm-approval-receipt-fixture.mjs');
+  const pkg=approval(1),a=ledger(pkg,'speedup'),b=ledger(pkg,'speedup');
+  const pending=await review(a,pkg);
+  a.mode=b.mode='absent';
+  const known=await witness(a,b,pkg,pending);
+  const x=ledger(pkg,'speedupRevert'),y=ledger(pkg,'speedupRevert');
+  x.mode=y.mode='absent';
+  assert.equal(x.tx.hash,a.tx.hash);
+  assert.notEqual(x.block.hash,a.block.hash);
+  await assert.rejects(witness(x,y,pkg,known,true,position(a.block)));
+  await assert.rejects(witness(a,y,pkg,known));
+  const fork=await witness(x,y,pkg,known);
+  assert.equal(fork.replacementOrphaned,true);
+  assert.equal(fork.replacementReceipt.status,'REVERTED');
+  assert.equal(fork.replacementReceipt.blockHash,x.block.hash);
+  assert.equal(fork.replacementReceipt.currentAllowance,pkg.observedAllowance);
+  x.finalized=x.extend(31);
+  y.finalized=y.extend(31);
+  const limit=await witness(x,y,pkg,pending,true,position(x.block));
+  assert.equal(limit.coverage,'COVERED');
+  assert.equal(limit.checkpoint.hash,x.tip.hash);
+  assert.equal(limit.replacementReceipt.status,'REVERTED');
+  y.finalized=y.extend();
+  await assert.rejects(witness(x,y,pkg,limit));
+  const unchecked=await witness(x,y,pkg,limit,false);
+  assert.equal(unchecked.coverage,null);
+  assert.equal(unchecked.replacementReceipt.status,'REVERTED');
 });
 
 test('a repriced approval can revert or have its allowance changed after inclusion',{skip:!file},async()=>{

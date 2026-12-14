@@ -119,7 +119,7 @@ async function allowance(provider,pkg,header,check){
 // An external wallet chooses the nonce. Carry it only from a signed pending
 // observation returned by this module, never from a file or caller-supplied field.
 const pendingReviews=new WeakMap();
-async function review(provider,pkg,hash,current,previous,dual,finalized){
+async function review(provider,pkg,hash,current,previous,dual,finalized,replacementPoint=null){
   validateApprovalPackage(pkg);
   verify(validHash(hash));
   const key=encodeTransactionTemplate(pkg);
@@ -128,16 +128,27 @@ async function review(provider,pkg,hash,current,previous,dual,finalized){
     verify(saved.key===key && saved.hash===hash && saved.nonce===previous.pendingNonce &&
       previous.transactionHash===hash && previous.chainKey===pkg.chainKey);
   }else verify(!previous || previous.pendingNonce===undefined && previous.status!=='PENDING');
-  const history={previous:saved?null:previous,pending:saved?.nonce};
+  const history={previous:saved?null:previous,pending:saved?.nonce,remembered:saved?.point};
+  if(replacementPoint!==null){
+    const {blockNumber,blockHash}=replacementPoint;
+    verify(dual && saved && decimal(blockNumber) && BigInt(blockNumber)>BigInt(pkg.blockNumber) &&
+      BigInt(blockNumber)<1n<<64n && validHash(blockHash) && blockHash!==pkg.blockHash);
+    history.requested={blockNumber,blockHash};
+  }
   const result=await timedPreflight(provider,dual?inspectPair:inspect,
     [pkg,hash,history,dual?finalized:null],Date.now()+30000,current,30000);
-  if(result.pendingNonce!==undefined) pendingReviews.set(result,{key,hash,nonce:result.pendingNonce});
+  if(result.pendingNonce!==undefined){
+    // Never read a location back from a mutable result object. Only a
+    // previously verified, matching approval earns a private lookup hint.
+    const point=result.replacementReceipt?{...result.replacement}:undefined;
+    pendingReviews.set(result,{key,hash,nonce:result.pendingNonce,point});
+  }
   return result;
 }
 
 // A missing transaction may simply have dropped out of a node's pending
 // index. Only a proved nonce crossing identifies a block worth inspecting.
-async function inspectDropped(provider,pkg,result,pair,check){
+async function inspectDropped(provider,pkg,result,pair,check,requested,remembered){
   const {owner,transaction:{chainId}}=pkg;
   const floor=BigInt(pkg.blockNumber),expected=BigInt(result.pendingNonce);
   const {pin,pinHeader}=headerPins();
@@ -174,13 +185,31 @@ async function inspectDropped(provider,pkg,result,pair,check){
   const height=BigInt(head.number),nonce=await nonceAt(head);
   Object.assign(result,{headNumber:String(height),headHash:head.hash,
     accountNonce:String(nonce),nonceConsumed:nonce>expected});
-  let child=head,count=nonce,matched;
-  for(let n=height;count>expected && n>floor && height-n<16n;n--){
+  const point=requested??remembered;
+  let child=head,count=nonce,matched,located,crossingParent;
+  if(point){
+    const at=BigInt(point.blockNumber);
+    verify(at<=height);
+    located=await canonical(provider,at);
+    if(located.hash!==point.blockHash){
+      // A remembered block can be orphaned. Start a fresh bounded search;
+      // a user-specified mismatch must never silently choose another block.
+      verify(!requested);
+      result.replacementOrphaned=true;
+    }else{
+      child=located;
+      count=await nonceAt(child);
+      verify(count>expected && count<=nonce && rpcInteger(child.timestamp)<=rpcInteger(head.timestamp));
+    }
+  }
+  const targeted=!!point && !result.replacementOrphaned,top=BigInt(child.number);
+  for(let n=top;count>expected && n>floor && top-n<(targeted?1n:16n);n--){
     const parent=await canonical(provider,n-1n);
     verify(child.parentHash===parent.hash && rpcInteger(child.timestamp)>=rpcInteger(parent.timestamp));
     const before=await nonceAt(parent);
     verify(before<=count);
     if(before<=expected){
+      crossingParent=parent;
       const {findReplacementCall}=await import('./direct-v2-replacement.js');
       const other=await findReplacementCall(provider,child,
         {chainId,from:owner,nonce:'0x'+expected.toString(16)},result.transactionHash,check);
@@ -203,6 +232,9 @@ async function inspectDropped(provider,pkg,result,pair,check){
     child=parent;
     count=before;
   }
+  if(targeted){
+    verify(matched && (requested!==undefined || result.replacement.transactionHash===remembered.transactionHash));
+  }
   async function recheck(){
     if(matched)await matched.recheck();
     const latest=await read('latest'),end=BigInt(latest.number);
@@ -212,7 +244,7 @@ async function inspectDropped(provider,pkg,result,pair,check){
       verify(await nonceAt(latest)===nonce);
       if(matched)verify(await allowance(provider,pkg,latest,check)===matched.result.currentAllowance);
     }
-    for(const block of new Set([child,head])){
+    for(const block of new Set([child,head,located,crossingParent].filter(Boolean))){
       const again=await read(block.number);
       verify(sameExecutionHeader(block,again) && same(block.transactions,again.transactions));
     }
@@ -221,7 +253,7 @@ async function inspectDropped(provider,pkg,result,pair,check){
   return {matched,recheck};
 }
 
-async function inspect(provider,pkg,transactionHash,{previous,pending},pair,check){
+async function inspect(provider,pkg,transactionHash,{previous,pending,requested,remembered},pair,check){
   const {chainKey,transaction,owner,spender,token,amount}=pkg,{chainId}=transaction;
   const network=async()=>verify(await request(provider,'eth_chainId')===chainId);
   const read=()=>Promise.all([request(provider,'eth_getTransactionByHash',[transactionHash]),
@@ -231,6 +263,7 @@ async function inspect(provider,pkg,transactionHash,{previous,pending},pair,chec
   check();
   const [tx,r]=await read();
   check();
+  if(requested)verify(pending!==undefined && tx===null && r===null);
   const wire=tx===null?null:signedCall(tx,transaction,transactionHash);
   const prior=previous?await priorBlock(blockAt,previous,pkg,transactionHash):null;
   if(pair && prior)pair.observe(prior);
@@ -251,7 +284,7 @@ async function inspect(provider,pkg,transactionHash,{previous,pending},pair,chec
     if(!previous && tx!==null) result.pendingNonce=String(rpcInteger(tx.nonce));
     if(pending!==undefined && tx===null){
       result.pendingNonce=pending;
-      dropped=await inspectDropped(provider,pkg,result,pair,check);
+      dropped=await inspectDropped(provider,pkg,result,pair,check,requested,remembered);
     }
   }else{
     verify(tx && r.transactionHash===transactionHash && r.contractAddress===null &&
@@ -417,8 +450,8 @@ async function inspectPair(providers,pkg,hash,history,finalized,check){
     checkpoint:checkpoint?{number:String(BigInt(checkpoint.number)),hash:checkpoint.hash}:null};
 }
 
-export async function reviewApprovalWitness(primary,witness,pkg,hash,current,previous=null,finalized=false){
+export async function reviewApprovalWitness(primary,witness,pkg,hash,current,previous=null,finalized=false,replacementPoint=null){
   verify(typeof finalized==='boolean' && primary!==witness &&
     [primary,witness].every(p=>typeof p?.request==='function'));
-  return review([primary,witness],pkg,hash,current,previous,true,finalized);
+  return review([primary,witness],pkg,hash,current,previous,true,finalized,replacementPoint);
 }

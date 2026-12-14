@@ -230,6 +230,56 @@ try{
     assert.deepEqual([...node.unexpected,...peer.unexpected,...unexpected],[]);
     await field('Clear').click();
   }
+  // A signed pending observation survives witness edits. An out-of-window
+  // block can locate a matching call but cannot supply an unverified nonce.
+  const height=field('ReplacementNumber'),blockHash=field('ReplacementHash');
+  node=ledger(ethereum,'speedupChanged');
+  peer=ledger(ethereum,'speedupChanged');
+  await upload(ethereum);
+  await field('Terms').filter({hasText:ethereum.chainKey}).waitFor();
+  await field('Hash').fill(node.hash);
+  assert(await height.isDisabled() && await blockHash.isDisabled());
+  await query('PENDING');
+  node.mode=peer.mode='absent';
+  node.extend(17);
+  peer.extend(17);
+  await field('WitnessEnabled').check();
+  await url.fill(endpoint);
+  await field('Finalized').check();
+  assert((await query('未能确认替换交易')).includes('UNSEEN'));
+  const reads=node.reads.length+peer.reads.length;
+  await consent.check();
+  await height.fill(String(BigInt(node.block.number)));
+  await query('请同时填写');
+  assert.equal(node.reads.length+peer.reads.length,reads);
+  await blockHash.fill(node.head.hash);
+  assert(!(await query('核账未通过')).includes('SUCCESS'));
+  await blockHash.fill(node.block.hash);
+  const located=await query('COVERED · 两个节点均已覆盖替换交易收录区块');
+  assert(located.startsWith('UNSEEN') && located.includes(node.tx.hash) && located.includes('共同观测额度 17'));
+  await height.fill('');
+  await blockHash.fill('');
+  assert.equal(await status.textContent(),'');
+  assert((await query('替换交易 SUCCESS')).includes(node.block.hash));
+  await field('WitnessEnabled').uncheck();
+  assert((await query('替换交易 SUCCESS')).includes('当前额度 17'));
+  node=ledger(ethereum,'speedupRevert');
+  node.mode='absent';
+  const fork=await query('替换交易 REVERTED');
+  assert(fork.includes('此前记录的替换区块哈希') && !fork.includes('SUCCESS'));
+  await field('WitnessEnabled').check();
+  await url.fill(endpoint);
+  await height.fill(String(BigInt(node.block.number)));
+  await blockHash.fill(node.block.hash);
+  await field('Hash').fill(node.tx.hash);
+  assert(await height.isDisabled() && await blockHash.isDisabled());
+  assert.equal(await height.inputValue()+await blockHash.inputValue(),'');
+  peer=ledger(ethereum,'speedupRevert');
+  peer.mode='absent';
+  const direct=await query('REVERTED');
+  assert(!direct.includes('同 nonce 替换交易') && !direct.includes('此前记录的替换区块哈希'));
+  assert.deepEqual([...node.unexpected,...peer.unexpected,...unexpected],[]);
+  await field('Clear').click();
   // A consumed nonce outside the search window must not name a replacement.
   for(const [fault,text] of [['unspent','尚未消耗'],['replacement','未能确认替换交易']]){
     node=ledger(ethereum,fault);

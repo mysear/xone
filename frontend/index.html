@@ -309,7 +309,8 @@
     <details id="evmApprovalReceipt" class="card receipt-panel">
       <summary>卖币授权交易核账</summary>
       <p class="details">报价过期或刷新后仍可核账。请切换钱包到授权网络，选择页面下载的未签名授权调用，填写外部钱包实际执行授权的交易哈希。文件仅在本地读取，切勿选择签名文件。</p>
-      <p class="details">若已验签的待打包交易在复查时消失，页面会核对付款账户的交易序号（nonce），必要时从观测区块向前查找最多 16 个区块，止于授权复查块。关闭面板、清除、更换文件或修改哈希将清除本次对照记录。</p>
+      <p class="details">若已验签的待打包交易在复查时消失，页面会核对付款账户的交易序号（nonce），默认向前查找最多 16 个区块，止于授权复查块。核对到相同授权调用后，再次查询会自动复查已找到的区块。</p>
+      <p class="details">刷新、关闭面板、清除、更换文件或修改交易哈希会清除对照记录。此后仍可直接填写替换交易哈希核对授权结果，但无法据此证明它替换了原交易。</p>
       <p class="details">若替换交易的合约地址、转账金额和调用数据与授权文件相同，页面会继续核对替换交易的回执、费用和额度。此时 finalized 检查针对替换交易的收录区块。</p>
       <label>原授权调用（JSON）<input id="evmApprovalReceiptFile" type="file" accept=".json,application/json" /></label>
       <p id="evmApprovalReceiptTerms" class="details"></p>
@@ -319,6 +320,9 @@
         <legend>双节点核账</legend>
         <p class="details">请选择独立于钱包节点且允许跨域查询的公共 HTTPS 服务。请勿填写凭据或密钥。任一节点无法验证或结果冲突时停止核账。</p>
         <label>第二节点 RPC 地址<input id="evmApprovalReceiptWitnessUrl" type="url" autocomplete="off" spellcheck="false" maxlength="2048" placeholder="https://…" /></label>
+        <p class="details">本页验签过原待打包交易后，若替换交易已超出 16 块回查范围，可同时填写其区块高度和区块哈希。保留上方原交易哈希。两项留空时自动复查。</p>
+        <label>替换交易收录区块高度（可选，十进制）<input id="evmApprovalReceiptReplacementNumber" inputmode="numeric" maxlength="20" autocomplete="off" disabled /></label>
+        <label>替换交易收录区块哈希（可选）<input id="evmApprovalReceiptReplacementHash" placeholder="0x…" autocomplete="off" spellcheck="false" disabled /></label>
         <label class="auto-refresh"><input id="evmApprovalReceiptFinalized" type="checkbox" autocomplete="off" /> 检查两个节点的 finalized 标签是否已覆盖收录区块（仅限近期交易）</label>
       </fieldset>
       <label class="auto-refresh"><input id="evmApprovalReceiptConsent" type="checkbox" autocomplete="off" disabled /> <span id="evmApprovalReceiptConsentText">我已核对文件条款，同意向钱包节点查询原交易和替换交易、相关地址、额度和账户 nonce，并按需回查区块。仅只读核账，不连接账户、不签名、不广播。</span></label>
