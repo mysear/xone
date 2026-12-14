@@ -7,6 +7,10 @@ import {evmRegistrationPreview,evmRegistrationRequestSigned,evmPreparationMatche
 import {keccak256,v3WireHash} from './keccak.js?v=v3-receipt';
 import {verifyEvmSigner} from './evm-signer.js';
 
+// Share the same read-only RPC controls with the separate ERC-20 approval flow.
+export {preparedAccount,timedPreflight,wholeSecondExpiry,checkSigningHead,pinnedReader,
+  runtimeDigest,rpcInteger,tokenQuantity,validHash};
+
 export async function request(provider,method,params=[]){
   try{
     // Never echo provider diagnostics. They may contain the entire signed wire.

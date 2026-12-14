@@ -52,6 +52,7 @@ function templateValidator(q) {
   return null;
 }
 function resetPreparation(message='') {
+  clearEvmApproval();
   clearDirectV2Review();
   $('directV2WalletReview').hidden=true;
   resetRouter02Review();
@@ -658,6 +659,7 @@ async function prepareTrade(reviewFees=false){
       // Keep DirectV2 separate from registration and simulation worker state.
       $('preparation').textContent=directV2Text(direct);
       state.directV2=direct;
+      offerEvmApproval(direct);
       $('downloadButton').disabled=!direct.ready;
       $('directV2WalletReview').hidden=!direct.ready;
       const layouts=directV2PreparationPool(q,chain()).execution.directV2Router.tokenStorageLayouts;
@@ -753,6 +755,7 @@ async function prepareTrade(reviewFees=false){
       ? !solanaAtomicSimulationAvailable(q,chain())
       : singlePreparationPool(q,chain())?.execution?.independentLocalSimulation!==true);
     if(evm) {
+      offerEvmApproval(prepared);
       $('independentButton').disabled=!prepared.ready||!evmPreparedSimulationAvailable(q,chain());
       const pools=evmPreparationPools(q,chain());
       if(prepared.ready && prepared.executionAdapterVersion==='uniswap-v2-router02/1.1.0-beta.0' && !templateExpired(q)){
@@ -1347,6 +1350,107 @@ $('pancakeSourceMode').addEventListener('change',()=>{
   $('independentButton').disabled=false;
   $('preparation').textContent='模拟模式已变化，请重新运行独立本地模拟。';
 });
+let approvalReview=null;
+function clearEvmApproval(){
+  const old=approvalReview;
+  approvalReview=null;
+  if(old) for(const event of walletEvents){
+    try{old.provider.removeListener(event,old.changed);}
+    catch{ /* A detached review cannot enable a download. */ }
+  }
+  $('evmApprovalPanel').hidden=true;
+  $('evmApprovalStatus').textContent='';
+  $('evmApprovalCheck').disabled=true;
+  $('evmApprovalConsent').checked=false;
+  $('evmApprovalConsent').disabled=true;
+  $('evmApprovalDownload').disabled=true;
+}
+function offerEvmApproval(p){
+  if(p.ready!==false || p.blockers.length!==1 || p.blockers[0]!=='EVM_APPROVAL_REQUIRED') return;
+  $('evmApprovalPanel').hidden=false;
+  $('evmApprovalCheck').disabled=false;
+  $('evmApprovalStatus').textContent='授权对象 '+p.callerApproval.spender+' · 已授权 '+p.callerApproval.observedAllowance+
+    ' · 所需 '+p.callerApproval.requiredInput+'（卖币最小单位）。已有非零额度时本次只能归零。';
+}
+function cancelEvmApproval(){
+  if(approvalReview) invalidateExecution('钱包、连接或交易条件已变化，请重新取价并复查授权。');
+}
+function approvalTerms({blockHash,blockNumber,...terms}){
+  return {head:{hash:blockHash,number:blockNumber},binding:encodeTransactionTemplate(terms)};
+}
+for(const id of ['apiBase','apiToken']) $(id).addEventListener('input',cancelEvmApproval);
+window.addEventListener('pagehide',cancelEvmApproval);
+$('evmApprovalCheck').addEventListener('click',async()=>{
+  const quote=state.quote,prepared=state.directV2??state.preparation,connection=connectionRevision;
+  if(!quote || !prepared || $('evmApprovalPanel').hidden || $('evmApprovalCheck').disabled) return;
+  const provider=window.ethereum;
+  if(!window.isSecureContext || !provider?.request || !provider.on || !provider.removeListener){
+    $('evmApprovalStatus').textContent='请在安全连接下使用支持账户和网络变更通知的浏览器钱包。';
+    return;
+  }
+  const current=()=>approvalReview===review && provider===window.ethereum && connection===connectionRevision &&
+    connection.key===connectionKey() && quote===state.quote && prepared===(state.directV2??state.preparation) &&
+    quote.quoteViewId===chain()?.viewId && !templateExpired(quote) && !$('evmApprovalPanel').hidden;
+  const changed=()=>{if(approvalReview===review) cancelEvmApproval();};
+  const review={provider,current,changed};
+  approvalReview=review;
+  $('evmApprovalCheck').disabled=true;
+  $('evmApprovalStatus').textContent='正在核对钱包、合约和当前授权，并只读模拟授权调用…';
+  try{
+    for(const event of walletEvents) provider.on(event,changed);
+    const {reviewEvmApproval}=await import('./evm-approval.js');
+    review.check=async()=>{
+      if(!current()) throw new Error();
+      validateQuoteView(quote);
+      const result=await reviewEvmApproval(provider,{prepared,quote,fields:preparedEvmFields(),chain:chain(),fees:evmFees()},
+        current,review.terms?.head);
+      if(!current()) throw new Error();
+      validateQuoteView(quote);
+      return result;
+    };
+    const result=await review.check();
+    if(!current()) return changed();
+    review.terms=approvalTerms(result);
+    const {chainKey,owner,token,spender,observedAllowance,requiredInput,amount,action,blockNumber,blockHash}=result;
+    $('evmApprovalStatus').textContent=[
+      chainKey+' · 付款人 '+owner,'卖币合约 '+token,'授权对象 '+spender,
+      '现有额度 '+observedAllowance+' · 所需 '+requiredInput+' · 本次设置为 '+amount+'（卖币最小单位）',
+      action==='RESET'?'本次仅归零。确认归零后重新取价，才能准备新的限额授权。':'本次仅授予所需额度。确认授权后重新取价，再准备兑换。',
+      '只读复查区块 '+blockNumber+' · '+blockHash,
+      '授权交易另计网络费。请在外部钱包重新核对合约、额度、nonce 和费用。'
+    ].join('\n');
+    $('evmApprovalConsent').disabled=false;
+  }catch{
+    if(approvalReview===review) invalidateExecution('授权复查未通过，请检查钱包、额度和报价有效期后重新取价。');
+  }
+});
+$('evmApprovalConsent').addEventListener('change',()=>{
+  $('evmApprovalDownload').disabled=!approvalReview?.terms || !approvalReview.current() ||
+    $('evmApprovalConsent').disabled || !$('evmApprovalConsent').checked;
+});
+$('evmApprovalDownload').addEventListener('click',async()=>{
+  const review=approvalReview,consent=$('evmApprovalConsent');
+  if(!review?.terms || $('evmApprovalDownload').disabled || consent.disabled || !consent.checked) return;
+  consent.disabled=true;
+  $('evmApprovalDownload').disabled=true;
+  try{
+    const result=await review.check();
+    // A second successful preflight may advance the head. The quote anchor,
+    // approval calldata and every other term must remain exactly as reviewed.
+    if(!review.current() || !consent.checked || approvalTerms(result).binding!==review.terms.binding) return review.changed();
+    const url=URL.createObjectURL(new Blob([encodeTransactionTemplate(result)],{type:'application/json'}));
+    const link=document.createElement('a');
+    link.href=url;
+    link.download='xone-approval-'+result.quoteId+'.json';
+    link.click();
+    setTimeout(()=>URL.revokeObjectURL(url),1000);
+    invalidateExecution('已下载未签名授权调用，未发送。请在外部钱包核对，等待'+
+      (result.action==='RESET'?'归零确认后重新取价并准备限额授权。':'授权确认后重新取价并准备兑换。'));
+  }catch{
+    if(approvalReview===review) invalidateExecution('授权复查或下载失败，请重新取价并核对授权。');
+  }
+});
+
 let directV2Review=null;
 function clearDirectV2Review(message=''){
   const old=directV2Review;
@@ -2500,6 +2604,7 @@ $('apiToken').addEventListener('change',connectionChanged);
 let nextPoll=Date.now()+10000;
 state.timer=setInterval(()=>{
   const now=Date.now();
+  if(approvalReview && !approvalReview.current()) cancelEvmApproval();
   if(directV2Review && !directV2Review.current()) directV2Review.changed();
   if(router02Review && router02Review.provider!==window.ethereum) router02Review.changed();
   watchRouter02Receipt();

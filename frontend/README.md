@@ -100,6 +100,47 @@ api:
 
 ## 执行准备
 
+### 单独准备卖币授权
+
+DirectV2、Router02 和 Pancake V3 的交易准备只被 `EVM_APPROVAL_REQUIRED` 阻止时，页面显示「卖币授权不足」。如果同时缺少代币或支付网络费的原生币，先处理余额问题并重新取价。
+
+1. 在安全连接下点击「用钱包节点复查授权」。连接付款账户后，页面核对网络、合约、余额和授权，并只读模拟 ERC-20 `approve`。该操作会向钱包节点披露账户和授权调用。
+2. 核对卖币合约、授权对象和额度（代币最小单位）。如果已有非零额度，本次只能将其归零。额度为零时，DirectV2 使用报价的实际扣款，Router02 和 Pancake V3 使用输入上限。页面不提供无限授权。
+3. 勾选确认后点击「复查并下载授权调用」。页面再次复查，允许最新区块向前推进。区块回退、同高度哈希改变、报价锚点或授权条款变化均取消下载。JSON 记录最后复查的区块。`transaction` 是独立未签名调用，`to` 是卖币合约，`data` 指定授权对象和额度，原生币转账额为零。页面不请求签名或发送交易。
+4. 如需执行，请在外部钱包重新核对网络、合约、授权对象、额度、nonce 和费用。授权交易单独收费。归零确认后重新取价，才能准备限额授权。限额授权确认后再次取价、检查执行账户和兑换条款。
+
+**报价过期不会撤销已上链的授权。** 授权对象可在额度内转走代币。下载后页面清除当前交易报价，请勿复用旧文件。若授权对象变更或不再兑换，请在钱包中检查和管理剩余额度。
+
+#### 本地复验授权调用
+
+从仓库根目录运行。先将 `XONE_GRID_REPORTS` 指向已有的[三链 V2 归档报告目录](../integration/README.md#三链-v2-单池执行回放)。需要本机 Chrome、Playwright 和 `integration/.runtime/stable-reference` 中的 ethers 与 Ganache。可用 `PLAYWRIGHT_MODULE` 指定 Playwright 模块目录。
+
+```sh
+(
+  set -e
+  : "${XONE_GRID_REPORTS:?请先设置固定网格报告目录}"
+  work=$(mktemp -d)
+  trap 'rm -rf -- "$work"' EXIT
+  export XONE_DIRECT_V2_FIXTURE_DIR="$work/direct" XONE_PANCAKE_PREP_DIR="$work/pancake"
+  export XONE_API_EVM_PREPARATION_DIR="$work/router" XONE_BROWSER_OUTPUT="$work/browser"
+  mkdir "$work/direct" "$work/pancake" "$work/router" "$work/browser"
+  export XONE_DIRECT_V2_TEST_CALLER=0x7e1798b1c51220c458bd32fe70dec467716d74fb
+  export XONE_BASE_PRESTATE="$PWD/integration/test/source/deployment-catalog/evm-continuation-v2/anchor-iteration-ee66n2qk/base/prestate-evidence-v2.json"
+  export RUST_MIN_STACK=16777216
+  (
+    cd dex-router
+    cargo test --offline --locked -p xone-quote-api --lib direct_v2_preparation
+    cargo test --offline --locked -p xone-quote-api --lib pancake_router_binds_both_single_directions
+    cargo test --offline --locked -p xone-quote-api --test evm_preparation
+  )
+  node --test frontend/test/evm-approval.test.js
+  node frontend/test/evm-approval-browser.mjs
+  node frontend/test/evm-approval-vm.mjs
+)
+```
+
+浏览器脚本将 DirectV2 的下载结果写入 `$XONE_BROWSER_OUTPUT/approvals.json`。VM 脚本在本地 Shanghai 环境执行 12 组归零和限额授权调用，使用 BSC、Base 和 Optimism 归档代币运行码，Optimism 使用测试地址映射。账户、授权对象、资金和初始额度均受控。此项只验证调用与合约运行码的兼容性，未验证主网部署，实际操作仍须在归零确认后重新取价。
+
 ### DirectV2 单池预检与下载
 
 管理员可在已配置的 BSC Pancake V2、Base Aerodrome V2 和 Optimism Velodrome V2 波动池上准备交易。先确认 [Router 的执行器和代币配置](../dex-router/crates/execution-preparation/README.md#prepare-a-directv2swap-transaction)，再填写付款人、收款人、兑换量和费用上限。页面使用当前报价请求 `POST /v1/quotes/{id}/prepare-direct-v2`。
