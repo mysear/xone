@@ -1,9 +1,18 @@
 import {encodeTransactionTemplate,parseQuoteResponse} from './model.js?v=direct-v2-allowance';
 
-// Preserve earlier DirectV2 reservations. Router02 and DirectV2 compete
-// for the same account nonce even when their execution targets differ.
+// Preserve earlier DirectV2 reservations. All adapters compete for the
+// same account nonce even when their execution targets differ.
 const prefix='xone:direct-v2:broadcast:v1:';
 const keyFor=({chainId,from,nonce})=>prefix+'evm:'+BigInt(chainId)+':'+from.toLowerCase()+':'+BigInt(nonce);
+
+function archiveKey(archive){
+  if(Object.hasOwn(archive,'template')){
+    if(Object.hasOwn(archive,'preparation')) return null;
+    const {transaction,transactionContext}=archive.template;
+    return keyFor({chainId:transactionContext.chain_id,nonce:transactionContext.nonce,from:transaction.from});
+  }
+  return keyFor(archive.preparation.transaction);
+}
 
 async function digestOf(archive){
   const bytes=new TextEncoder().encode(encodeTransactionTemplate(archive));
@@ -28,7 +37,7 @@ export async function submitOnce(tx,check,prepare,timeoutMs=30000){
     const raw=encodeTransactionTemplate(record);
     await recheck();
     check();
-    if(keyFor(archive.preparation.transaction)!==key || localStorage.getItem(key)!==null)
+    if(archiveKey(archive)!==key || localStorage.getItem(key)!==null)
       throw new Error('交易已变化或已有提交记录，未广播。');
     localStorage.setItem(key,raw);
     if(localStorage.getItem(key)!==raw) throw new Error('无法保存交易记录，未广播。');
@@ -74,8 +83,8 @@ export async function readBroadcasts(validate,adapter){
     if(raw===null) continue;
     try{
       const {status,transactionHash,digest,archive}=parseQuoteResponse(raw);
-      if(adapter && archive.preparation.executionAdapterVersion!==adapter) continue;
-      if(!['SUBMITTED','UNKNOWN'].includes(status) || keyFor(archive.preparation.transaction)!==key ||
+      if(adapter && (archive.template??archive.preparation).executionAdapterVersion!==adapter) continue;
+      if(!['SUBMITTED','UNKNOWN'].includes(status) || archiveKey(archive)!==key ||
         archive.transactionHash!==transactionHash || digest!==await digestOf(archive) ||
         !await validate(archive)) continue;
       records.push({status,transactionHash,digest,archive});

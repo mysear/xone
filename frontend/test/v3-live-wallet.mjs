@@ -12,7 +12,7 @@ import {v3WireHash} from '../src/keccak.js';
 
 const frontend=fileURLToPath(new URL('../',import.meta.url));
 const assets=new Set(['/','/src/app.js','/src/model.js','/src/wallet.js',
-  '/src/evm-wallet.js','/src/evm-signer.js','/src/keccak.js','/src/styles.css']);
+  '/src/evm-wallet.js','/src/evm-signer.js','/src/keccak.js','/src/styles.css','/src/v3-policy.js']);
 const methods=new Set(['eth_requestAccounts','eth_accounts','eth_chainId','eth_getBlockByNumber',
   'eth_getBalance','eth_getTransactionCount','eth_call','eth_getCode','eth_signTransaction']);
 
@@ -129,6 +129,7 @@ export async function liveWalletHandoff({dir,prefix,url,template,quote,wallet,re
     await page.click('#v3WalletSign');
     await page.waitForFunction(()=>!document.querySelector('#independentButton').disabled);
     assert(builds===2 && accounts===1 && signatures===1 && !downloads && !fault);
+    assert(await page.isHidden('#v3BroadcastPanel') && await page.isDisabled('#v3Broadcast'));
     assert((await page.textContent('#v3WalletStatus')).includes(transactionHash));
     stage='download';
     const [file]=await Promise.all([page.waitForEvent('download'),page.click('#v3SignedDownload')]);
@@ -155,8 +156,10 @@ export async function liveWalletHandoff({dir,prefix,url,template,quote,wallet,re
     assert(!fault && archives===1 && downloads===1 && signatures===1 && accounts===1 && builds===2 &&
       await page.isDisabled('#v3SignedDownload'));
     return {wire:downloaded,transactionHash};
-  }catch{
+  }catch(error){
     // Playwright and RPC diagnostics can contain a broadcastable transaction.
+    const frame=String(error?.stack).match(/v3-live-wallet\.mjs:\d+:\d+/)?.[0];
+    console.error('V3 local browser stage',stage,fault,frame);
     throw new Error('V3 live wallet handoff failed: '+(fault||stage));
   }finally{
     await browser.close();

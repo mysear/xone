@@ -355,7 +355,7 @@ export async function reviewV3InVm(provider,template,quote,chain,tokens,saveSamp
     const height=BigInt(head.number)+offset;
     const control='0x'+(BigInt(head.hash)^1n).toString(16).padStart(64,'0');
     const controls=new Set(),reads=new Set();
-    let output;
+    let output,swapReads=0;
     async function request({method,params=[]}){
       const arg=params[0],tag=params.at(-1);
       if(method==='eth_chainId') return rpc(method);
@@ -389,7 +389,9 @@ export async function reviewV3InVm(provider,template,quote,chain,tokens,saveSamp
       if(method==='eth_call' && arg.data===data){
         assert.deepEqual(arg,{from,to,data,value:'0x0',gas:hex(ctx.gas_limit),gasPrice:hex(ctx.gas_price),
           nonce:hex(ctx.nonce),chainId:hex(ctx.chain_id)});
-        assert.equal(output,undefined);
+        // The live browser repeats its preflight after signing. Both
+        // simulations must return the same bytes at this pinned head.
+        if(++swapReads>1)assert.equal(result,output);
         output=result;
       }
       return result;
@@ -414,6 +416,7 @@ export async function reviewV3InVm(provider,template,quote,chain,tokens,saveSamp
         if(method==='eth_signTransaction'){
           assert.equal(++signatures,1);
           assert.equal(accountRequests,1);
+          assert.equal(swapReads,1);
           assert.match(output,/^0x[0-9a-f]+$/);
           assert.deepEqual(controls,methods);
           assert.deepEqual(reads,methods);
@@ -444,6 +447,7 @@ export async function reviewV3InVm(provider,template,quote,chain,tokens,saveSamp
     }else{
       checked=await verifyV3WalletTemplate(wallet,template,quote,chain,()=>true);
     }
+    assert.equal(swapReads,live?2:1);
     assert.deepEqual(checked,{number:String(height),hash:head.hash});
     assert.deepEqual(controls,methods);
     assert.deepEqual(reads,methods);

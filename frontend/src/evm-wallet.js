@@ -334,25 +334,56 @@ export async function broadcastRouter02Wallet(provider,p,q,fields,chain,fees,cur
     });
 }
 
+// Only an already signed template is eligible. Reconstruct the exact
+// transaction from the wallet bytes before any request to its node.
+export async function broadcastV3Wallet(provider,template,quote,chain,current,consent,hash,wire){
+  verify(consent===true && current()===true);
+  const [build,q,view]=structuredClone([template,quote,chain]);
+  const expires=wholeSecondExpiry(q);
+  const {v3BroadcastAllowed}=await import('./v3-policy.js');
+  const active=()=>current()===true && Number.isSafeInteger(expires) && Date.now()<expires &&
+    template.buildHash===build.buildHash && quote.quoteId===q.quoteId &&
+    quote.validity.expiresAtMs===q.validity.expiresAtMs && v3BroadcastAllowed(build,q,view)===true;
+  verify(active() && validHash(hash) && checkedV3Wire(build,wire)===hash);
+  return broadcastOnce(provider,v3WalletCall(build),expires,active,async()=>{
+    await verifyV3WalletTemplate(provider,build,q,view,active);
+    return {archive:{template:build,quote:q,chain:view,transactionHash:hash},wire};
+  });
+}
+
 async function broadcastPreparedWallet(provider,p,q,fields,chain,fees,current,loadPolicy,prepare){
   const snapshot=structuredClone([p,q,fields,chain,fees]);
   const [prepared,quote,,network]=snapshot;
   const expires=wholeSecondExpiry(quote);
-  const [allowed,{submitOnce}]=await Promise.all([loadPolicy(),import('./direct-v2-broadcast.js')]);
+  const allowed=await loadPolicy();
   const active=()=>current()===true && Number.isSafeInteger(expires) && Date.now()<expires &&
     prepared.preparationHash===p.preparationHash && prepared.unsignedTransaction===p.unsignedTransaction &&
     quote.quoteId===q.quoteId && quote.validity.expiresAtMs===q.validity.expiresAtMs &&
     allowed(prepared,quote,network)===true;
+  return broadcastOnce(provider,prepared.transaction,expires,active,()=>prepare(snapshot,active));
+}
+
+async function broadcastOnce(provider,tx,expires,active,prepare){
+  const {submitOnce}=await import('./direct-v2-broadcast.js');
   const check=()=>verify(active());
   check();
-  return submitOnce(prepared.transaction,check,async()=>{
-    const {archive,wire}=await prepare(snapshot,active);
+  return submitOnce(tx,check,async()=>{
+    const {archive,wire}=await prepare();
     return {
       archive,
-      recheck:()=>timedPreflight(provider,preparedAccount,[prepared.transaction],expires,active),
+      recheck:()=>timedPreflight(provider,preparedAccount,[tx],expires,active),
       send:()=>request(provider,'eth_sendRawTransaction',[wire])
     };
   });
+}
+
+export async function v3BroadcastHistory(){
+  const {readBroadcasts}=await import('./direct-v2-broadcast.js');
+  return readBroadcasts(async archive=>{
+    const {template,quote,chain,transactionHash}=archive;
+    return Object.keys(archive).length===4 && validHash(transactionHash) &&
+      await v3BuildMatches(template,quote,template.transaction.from,chain);
+  },'uniswap-v3-swap-router/2');
 }
 
 export async function directV2BroadcastHistory(){

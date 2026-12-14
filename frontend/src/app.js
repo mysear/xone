@@ -262,7 +262,7 @@ function modes() {
     '构建 Uniswap V3 历史回放模板（签名前仅预留费用，签名后本地模拟，不广播）':
     ['evm:137','evm:43114'].includes(chain()?.chainKey)?
     '构建 Uniswap V3 交易模板（仅模拟上海升级 EVM 的部分功能，未验证主网结算）':
-    '本地模拟并构建 Uniswap V3 交易模板（使用服务端模拟费率，可选钱包签名，不广播）';
+    '本地模拟并构建 Uniswap V3 交易模板（使用服务端模拟费率，可选钱包签名，默认不广播）';
   if (!showV3) v3.checked=false;
   $('evmFeeOptions').hidden=!evm || v3.checked;
   const direct=$('directV2Choice');
@@ -1546,15 +1546,72 @@ function setV3ReceiptHash(hash){
   $('v3SaveReceipt').textContent=hash?'下载已绑定交易哈希的 V3 核账包':'下载 V3 核账包（未绑定交易哈希）';
 }
 let v3Download=null;
+function v3BroadcastControls(){
+  const item=v3Download,consent=$('v3BroadcastConsent');
+  $('v3BroadcastPanel').hidden=!item?.allowed;
+  consent.disabled=!item?.allowed || !!item.broadcasting || $('v3SignedDownload').disabled;
+  if(consent.disabled) consent.checked=false;
+  $('v3Broadcast').disabled=consent.disabled || !consent.checked;
+  $('v3BroadcastCancel').textContent=item?.broadcasting?'停止等待并清除原文':'取消并清除原文';
+}
 function discardV3Download(){
   const item=v3Download;
   v3Download=null;
   $('v3SignedDownload').disabled=true;
+  v3BroadcastControls();
   if(item){
+    if(item.broadcasting){
+      $('v3SignedPanel').disabled=false;
+      $('independentButton').disabled=!state.transactionTemplate;
+      $('v3WalletStatus').textContent='已停止等待，交易可能已发送。请按原交易哈希 '+item.transactionHash+' 复查，勿重发。';
+    }
     item.wire='';
     item.detach();
   }
 }
+$('v3BroadcastConsent').addEventListener('change',v3BroadcastControls);
+$('v3BroadcastCancel').addEventListener('click',()=>{
+  if(!v3Download) return;
+  if(!v3Download.broadcasting) $('v3WalletStatus').textContent='已取消本次操作并清除原文。';
+  discardV3Download();
+});
+$('v3Broadcast').addEventListener('click',async()=>{
+  const item=v3Download,consent=$('v3BroadcastConsent').checked;
+  if(!item?.allowed || !item.wire || item.broadcasting || !consent ||
+    $('v3BroadcastPanel').hidden || $('v3Broadcast').disabled || $('v3SignedDownload').disabled) return;
+  const current=()=>v3Download===item && item.current() && v3ReceiptHash===item.transactionHash;
+  if(!current()){
+    discardV3Download();
+    $('v3WalletStatus').textContent='交易状态已变化，已清除原文。';
+    return;
+  }
+  const template=state.transactionTemplate,q=state.quote;
+  item.broadcasting=true;
+  $('independentButton').disabled=true;
+  $('v3SignedPanel').disabled=true;
+  $('v3SignedDownload').disabled=true;
+  v3BroadcastControls();
+  $('v3WalletStatus').textContent='正在复查已核签交易，复查通过后向钱包节点提交一次…';
+  try{
+    const {broadcastV3Wallet}=await import('./evm-wallet.js?v=v3-chain-scope');
+    if(!current()) throw new Error();
+    validateQuoteView(q);
+    const result=await broadcastV3Wallet(item.provider,template,q,v3ReceiptChain(chain(),q,template),
+      current,consent,item.transactionHash,item.wire);
+    if(v3Download!==item) return;
+    discardV3Download();
+    const outcome=result.status==='SUBMITTED'?'SUBMITTED · 钱包节点已接收，待核账':'UNKNOWN · 广播结果未知';
+    $('v3WalletStatus').textContent=outcome+' · 交易哈希 '+item.transactionHash+'。请在 V3 外部交易核账中选择本地记录，勿重发。';
+    $('v3ReceiptDigest').textContent=result.digest;
+  }catch{
+    if(v3Download===item){
+      discardV3Download();
+      $('v3WalletStatus').textContent='广播未确认。请按原交易哈希 '+item.transactionHash+' 复查，勿重发。';
+    }
+  }finally{
+    loadBroadcastHistory('v3');
+  }
+});
 function clearV3Signed(){
   discardV3Download();
   $('v3WalletTrust').checked=false;
@@ -1587,6 +1644,7 @@ $('v3SignedDownload').addEventListener('click',async()=>{
   const item=v3Download;
   if(!item || $('v3SignedDownload').disabled) return;
   $('v3SignedDownload').disabled=true;
+  v3BroadcastControls();
   let timer;
   try{
     if(!item.current()) throw new Error();
@@ -1646,8 +1704,9 @@ async function reviewV3Template(q,template,signed=false){
   const onChange=()=>{
     walletChange.abort();
     if(v3Download?.current===checkCurrent){
+      const sending=v3Download.broadcasting;
       discardV3Download();
-      status.textContent='钱包状态已变化，已清除下载内容。';
+      if(!sending) status.textContent='钱包状态已变化，已清除下载内容。';
     }
   };
   // A first connection can announce the requested account. Any different
@@ -1715,9 +1774,14 @@ async function reviewV3Template(q,template,signed=false){
           !Object.entries(expected).every(([key,value])=>reply[key]===value)) throw new Error();
       validateQuoteView(q);
       if(wallet){
-        v3Download={wire:block.signedTransaction,transactionHash,provider,current:checkCurrent,detach,
+        // A deployment without the optional policy still supports sign-only export.
+        const allowed=!op && await import('./v3-policy.js').then(
+          policy=>policy.v3BroadcastAllowed(template,q,v3ReceiptChain(chain(),q,template)),()=>false);
+        if(!checkCurrent()) throw new Error();
+        v3Download={wire:block.signedTransaction,transactionHash,provider,current:checkCurrent,detach,allowed,
           caller:template.transaction.from,network:'0x'+BigInt(template.transactionContext.chain_id).toString(16)};
         $('v3SignedDownload').disabled=false;
+        v3BroadcastControls();
       }
       setV3ReceiptHash(transactionHash);
       const f=reply.opFees;
@@ -2098,7 +2162,7 @@ const watchDirectV2Receipt=bindReceiptReview('directV2');
 
 function restoreBroadcastArchive(prefix,{archive,transactionHash,digest}){
   const transfer=new DataTransfer();
-  const name=prefix==='router02'?'router02':'direct-v2';
+  const name=prefix==='directV2'?'direct-v2':prefix;
   const file=new File([encodeTransactionTemplate(archive)],'xone-'+name+'-receipt-'+transactionHash+'.json',
     {type:'application/json'});
   transfer.items.add(file);
@@ -2106,18 +2170,18 @@ function restoreBroadcastArchive(prefix,{archive,transactionHash,digest}){
   input.files=transfer.files;
   input.dispatchEvent(new Event('input'));
   $(prefix+'ExpectedHash').value=digest;
-  $(prefix+'ReceiptHash').value=transactionHash;
+  $(prefix==='v3'?'v3TransactionHash':prefix+'ReceiptHash').value=transactionHash;
   $(prefix+'ReceiptStatus').textContent='已载入本地核账包。请对照另存的交易哈希与摘要，核对网络、原收录区块和见证选项后点击只读核账。';
 }
-const broadcastHistorySeq={directV2:0,router02:0};
+const broadcastHistorySeq={directV2:0,router02:0,v3:0};
 async function loadBroadcastHistory(prefix){
   const seq=++broadcastHistorySeq[prefix],section=$(prefix+'BroadcastHistory');
   section.replaceChildren();
   section.hidden=true;
   try{
     if(!Object.keys(localStorage).some(key=>key.startsWith('xone:direct-v2:broadcast:v1:'))) return;
-    const {directV2BroadcastHistory,router02BroadcastHistory}=await import('./evm-wallet.js?v=direct-v2-allowance');
-    const records=await (prefix==='router02'?router02BroadcastHistory():directV2BroadcastHistory());
+    const wallet=await import('./evm-wallet.js?v=direct-v2-allowance');
+    const records=await wallet[prefix+'BroadcastHistory']();
     if(seq!==broadcastHistorySeq[prefix] || !records.length) return;
     const title=document.createElement('p');
     title.textContent='此浏览器的提交记录。点击载入核账包，提交状态不代表实际成交。';

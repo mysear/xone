@@ -45,7 +45,7 @@
           <option value="FAST">FAST · 快速报价，未独立验证</option>
           <option value="VERIFIED">VERIFIED · 要求独立验证，不可用时拒绝报价</option>
         </select></label>
-        <label class="auto-refresh v3-template" hidden><input id="v3LocalTemplate" type="checkbox" /> <span id="v3TemplateHint">本地模拟并构建 Uniswap V3 交易模板（使用服务端模拟费率，可选钱包签名，不广播）</span></label>
+        <label class="auto-refresh v3-template" hidden><input id="v3LocalTemplate" type="checkbox" /> <span id="v3TemplateHint">本地模拟并构建 Uniswap V3 交易模板（使用服务端模拟费率，可选钱包签名，默认不广播）</span></label>
         <label class="auto-refresh v3-template" hidden><input id="directV2Choice" type="checkbox" /> 使用 DirectV2 单池执行器（可选钱包复查和仅签名）。不选时使用原路由器。</label>
         <fieldset id="evmFeeOptions" hidden><legend>EVM交易费用上限</legend><label>Gas上限<input id="evmGasLimit" value="500000" inputmode="numeric" /></label><label>最高Gas单价（wei）<input id="evmMaxFee" value="3000000000" inputmode="numeric" /></label><label>优先费上限（wei）<input id="evmPriorityFee" value="1000000000" inputmode="numeric" /></label><label>最高网络费预算（wei）<input id="evmFeeBudget" value="1500000000000000" inputmode="numeric" /></label></fieldset><label>输入账户（可选：Token 默认 ATA，原生 SOL 默认用户）<input id="sourceAccount" autocomplete="off" /></label><label>输出账户（可选：Token 默认 ATA，原生 SOL 默认用户）<input id="destinationAccount" autocomplete="off" /></label><label class="auto-refresh"><input id="createDestinationAta" type="checkbox" /> 缺失收款 ATA 时加入创建指令（按 Token 扩展计租金）</label><label class="auto-refresh"><input id="wrapSourceSol" type="checkbox" /> 输入为 WSOL 时用 SOL 补足余额</label><label class="auto-refresh"><input id="refundWrappedSource" type="checkbox" /> 用独立临时WSOL输入账户，兑换后收回余量和租金</label><label class="auto-refresh"><input id="unwrapDestinationSol" type="checkbox" /> 将本次收到的WSOL解包为SOL（调用方即收款方）</label><label class="auto-refresh"><input id="simulatePreparation" type="checkbox" /> 只读模拟并核对实际到账</label>
         <div id="directV2WalletReview" hidden>
@@ -88,7 +88,7 @@
             <legend>可选 · 核验外部钱包签名</legend>
             <p class="details">Router <span id="v3SignedRouter"></span></p>
             <p id="v3SignTerms" class="details"></p>
-            <p class="details">两种核签方式都会先复核模板，再向上方 Router 发送可广播的签名原文。任何持有人都可能提交交易，即使报价已过期仍可能扣除 Gas。原文发送或下载后无法撤回。页面不会广播交易。</p>
+            <p class="details">两种核签方式都会先复核模板，再向上方 Router 发送可广播的签名原文。任何持有人都可能提交交易，即使报价已过期仍可能扣除 Gas。原文发送或下载后无法撤回。核签操作不会广播交易。</p>
             <label class="auto-refresh v3-template"><input id="v3WalletTrust" type="checkbox" autocomplete="off" /> 我已核对交易并信任上方 Router，授权本次连接浏览器钱包、请求仅签名并发送原文核验</label>
             <button type="button" class="secondary" id="v3WalletSign" disabled>请求钱包仅签名并核验</button>
             <button type="button" class="secondary" id="v3SignedDownload" disabled>下载已核签交易原文（一次）</button>
@@ -96,6 +96,13 @@
             <label>已签名交易原文（0x 开头）<input id="v3SignedWire" type="password" autocomplete="off" spellcheck="false" maxlength="262146" /></label>
             <label class="auto-refresh v3-template"><input id="v3SignedTrust" type="checkbox" autocomplete="off" /> 我信任上方 Router，授权本次发送原文核签</label>
             <button type="button" class="secondary" id="v3SignedCheck" disabled>复核模板并核验签名</button>
+          </fieldset>
+          <fieldset id="v3BroadcastPanel" hidden>
+            <legend>可选 · 广播已核签的 V3 交易</legend>
+            <p class="details">这会动用真实资金，失败仍可能扣除 Gas。模拟费用不能代表完整链费。请先保存核账包和摘要，确认未通过其他渠道提交。停止等待不能撤销已发送的交易。</p>
+            <label class="auto-refresh"><input id="v3BroadcastConsent" type="checkbox" autocomplete="off" disabled /> 我已核对交易哈希、账户、限额和费用，同意在本机保存核账包，并授权向钱包节点提交一次已核签原文。</label>
+            <button type="button" id="v3Broadcast" disabled>广播已核签的真实交易</button>
+            <button type="button" class="secondary" id="v3BroadcastCancel">取消并清除原文</button>
           </fieldset>
         </div>
         <div id="pancakeProofOption" hidden>
@@ -320,6 +327,7 @@
     </details>
     <details id="v3Receipt" class="card receipt-panel">
       <summary>Uniswap V3 外部交易核账</summary>
+      <div id="v3BroadcastHistory" hidden></div>
       <p class="details">报价过期或刷新后仍可核账。请选择原核账包并填写下载时另存的文件摘要。已绑定交易哈希的包可直接核账，手填哈希必须与包内一致。其他包请填写外部钱包提供的交易哈希。文件仅在本地读取，不会替换当前报价。</p>
       <label>V3 核账包（JSON）<input id="v3ReceiptFile" type="file" accept=".json,application/json" /></label>
       <label>原核账包摘要（SHA-256）<input id="v3ExpectedHash" autocomplete="off" spellcheck="false" /></label>

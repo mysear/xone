@@ -131,6 +131,11 @@ async function signatureChecks(page,template,build,probe,archive){
   const wire=v3ReceiptWire(template,tx.v,tx.r,tx.s);
   const digest=utils.keccak256(wire);
   assert.equal(digest,build.signature.result.transactionHash);
+  if(build.wallet.handoff){
+    assert.equal(build.wallet.handoff.transactionHash,digest);
+    for(const branch of ['success','reverted','multiSuccess','multiReverted'])
+      assert.equal(build.wallet[branch].result.hash,digest);
+  }
   const button='#v3SignedCheck',trust='#v3SignedTrust',input='#v3SignedWire';
   assert(await page.isVisible('#v3SignedPanel'));
   assert((await page.textContent('#v3SignedRouter')).includes(origin));
@@ -152,6 +157,7 @@ async function signatureChecks(page,template,build,probe,archive){
     assert(!status.includes(wire));
     assert(!(await page.inputValue(input)));
     assert(!await page.isChecked(trust));
+    assert(await page.isHidden('#v3BroadcastPanel'));
     assert(await page.isDisabled(button));
     assert.equal(probe.count,count);
     assert.equal(probe.invalid,false);
@@ -183,7 +189,7 @@ async function signOnlyChecks(page,template,probe,wire,digest,archive){
     gasPrice:BigInt(c.gas_price),to:t.to,data:t.data,value:0});
   await page.evaluate(({wire,digest,tx,wrongWire})=>{
     const previous=window.ethereum.request;
-    const log=window.signLog={prompt:0,accounts:0,connects:0,invalid:false};
+    const log=window.signLog={prompt:0,accounts:0,connects:0,invalid:false,sends:0};
     const handlers=new Map();
     window.ethereum={
       on(name,listener){
@@ -198,6 +204,17 @@ async function signOnlyChecks(page,template,probe,wire,digest,archive){
           log.accounts++;
           if(method==='eth_requestAccounts')log.connects++;
           return [fault==='switched'?tx.to:tx.from];
+        }
+        if(method==='eth_sendRawTransaction'){
+          log.sends++;
+          const key='xone:direct-v2:broadcast:v1:evm:'+BigInt(tx.chainId)+':'+tx.from+':'+BigInt(tx.nonce);
+          const saved=localStorage.getItem(key);
+          const record=saved && JSON.parse(saved);
+          if(!window.sendApproved || params.length!==1 || params[0]!==wire ||
+              record?.transactionHash!==digest || record.status!=='UNKNOWN' ||
+              JSON.stringify([localStorage,sessionStorage]).includes(wire.slice(2)))log.invalid=true;
+          if(window.dropResponse)throw Error('Lost test acknowledgement');
+          return digest;
         }
         if(method!=='eth_signTransaction')return previous(payload);
         log.prompt++;
@@ -234,6 +251,8 @@ async function signOnlyChecks(page,template,probe,wire,digest,archive){
     assert(!await page.isChecked(trust));
     assert(await page.isDisabled(sign));
     assert.equal(await page.isEnabled(download),!fault);
+    assert.equal(await page.isVisible('#v3BroadcastPanel'),!fault);
+    assert(await page.isDisabled('#v3Broadcast') && !await page.isChecked('#v3BroadcastConsent'));
     const log=await page.evaluate(()=>window.signLog);
     assert.equal(log.prompt,expectedPrompts);
     assert.equal(log.connects,before[0]+1);
@@ -271,8 +290,27 @@ async function signOnlyChecks(page,template,probe,wire,digest,archive){
   await page.evaluate(()=>window.changeV3Account());
   assert(await page.isDisabled(download));
   assert.equal(downloads,1);
+  assert(await page.isHidden('#v3BroadcastPanel'));
+  // A separate explicit approval must submit exactly the bytes reconstructed
+  // from the Ganache transaction, without another wallet or Router signature.
+  await run(null,++prompts,6);
+  const drop=template.quoteKind==='EXACT_OUT',outcome=drop?'UNKNOWN':'SUBMITTED';
+  await page.check('#v3BroadcastConsent');
+  assert.equal(await page.evaluate(()=>window.signLog.sends),0);
+  await page.evaluate(value=>{window.sendApproved=true;window.dropResponse=value;},drop);
+  await page.locator('#v3Broadcast:enabled').evaluate(button=>{button.click();button.click();});
+  await page.locator('#v3WalletStatus').filter({hasText:outcome}).waitFor();
+  const text=await page.textContent('#v3WalletStatus'),log=await page.evaluate(()=>window.signLog);
+  assert(text.includes(digest) && !text.includes(wire) && !log.invalid);
+  assert.equal(log.sends,1);
+  assert.equal(log.prompt,prompts);
+  assert.equal(probe.count,6);
+  assert.equal(downloads,1);
+  assert(await page.isDisabled(download));
+  assert(!(await page.evaluate(()=>JSON.stringify([localStorage,sessionStorage]))).includes(wire.slice(2)));
   return {signOnly:true,preflightRejected:true,unsupportedRejected:true,switchRejected:true,
-    tamperRejected:true,wrongHashRejected:true,oneTimeDownload:true,accountInvalidated:true};
+    tamperRejected:true,wrongHashRejected:true,oneTimeDownload:true,accountInvalidated:true,
+    isolatedSend:outcome,rawMatchesMined:true};
 }
 
 async function downloadReceipt(page,template,q,original,transactionHash){
@@ -543,6 +581,11 @@ async function restoreReceipt(page,{file,digest},bound,template,build){
     assert.match(await review(),/交易哈希/);
   }
   assert.deepEqual(await page.evaluate(()=>window.receiptLog),calls);
+  await page.click('#v3BroadcastHistory button');
+  assert.equal(await page.inputValue('#v3TransactionHash'),boundHash);
+  assert.equal(await page.inputValue('#v3ExpectedHash'),bound.digest);
+  assert.equal(await page.evaluate(()=>document.querySelector('#directV2BroadcastHistory').hidden &&
+    document.querySelector('#router02BroadcastHistory').hidden),true);
   const samples=JSON.parse(await load(build.prefix+'-receipts.json'));
   const success=await minedReceipt(page,review,samples.success,build.wallet.multiSuccess.result,false,'');
   const reverted=await minedReceipt(page,review,samples.reverted,build.wallet.multiReverted.result,true,boundHash);
@@ -578,7 +621,14 @@ try{
       const json=body=>route.fulfill({contentType:'application/json',body});
       if(url.origin===origin && req.method()==='GET'){
         if(name==='/favicon.ico')return route.fulfill({status:204});
-        if(['/', '/src/app.js','/src/model.js','/src/wallet.js','/src/evm-wallet.js','/src/evm-signer.js','/src/keccak.js','/src/styles.css'].includes(name))
+        if(name==='/src/v3-policy.js'){
+          const source=await readFile(path.join(frontend,name),'utf8');
+          const approved=[{chainKey:q.chainKey,target:template.executor.target,codeSha256:template.executor.code_sha256}];
+          assert(source.includes('const approved=[];'));
+          return route.fulfill({contentType:'application/javascript',
+            body:source.replace('const approved=[];','const approved='+JSON.stringify(approved)+';')});
+        }
+        if(['/', '/src/app.js','/src/model.js','/src/wallet.js','/src/evm-wallet.js','/src/evm-signer.js','/src/keccak.js','/src/styles.css','/src/direct-v2-broadcast.js'].includes(name))
           return route.fulfill({path:path.join(frontend,name==='/'?'index.html':name)});
         if(name==='/v1/quote-options')return json(metadata);
       }
