@@ -47,7 +47,7 @@ function providerFor(ready,chain,q,blocked){
     [abi.encodeFunctionData('getL1FeeUpperBound',[(ready.unsignedTransaction.length-2)/2]),word(opFees.l1_fee_upper_bound)],
     [abi.encodeFunctionData('getOperatorFee',[tx.gas]),word(opFees.operator_fee)]
   ]);
-  const state={mode:'valid',methods:[],failed:false,signs:0,simulations:0};
+  const state={mode:'valid',methods:[],failed:false,signs:0,simulations:0,sends:0};
   async function respond(method,params){
     const arg=params[0],pin=params.at(-1);
     const moved=state.signs>state.beforeSign &&
@@ -75,6 +75,12 @@ function providerFor(ready,chain,q,blocked){
         to:unsigned.to,value:unsigned.value,data:unsigned.data,accessList:unsigned.accessList});
       if(state.mode==='cancel') await new Promise(resolve=>{state.release=resolve;});
       return raw;
+    }
+    if(method==='eth_sendRawTransaction'){
+      assert(state.broadcast && ++state.sends===1 && params.length===1);
+      // Same deterministic signer and exact bytes as the download-only path.
+      assert(ethers.utils.keccak256(arg)===state.hash);
+      return state.broadcast==='wrongHash'?word(123):state.hash;
     }
     if(method==='eth_getTransactionCount' && pin==='pending'){
       assert(arg===tx.from);
@@ -150,6 +156,7 @@ async function exercise(browser,name){
   await page.exposeFunction('walletRPC',mock.respond);
   await page.addInitScript(()=>{
     const listeners=new Map();
+    let wire;
     window.ethereum={
       on(event,fn){
         if(!listeners.has(event)) listeners.set(event,new Set());
@@ -158,7 +165,16 @@ async function exercise(browser,name){
       removeListener(event,fn){listeners.get(event)?.delete(fn);},
       emit(event,value){listeners.get(event)?.forEach(fn=>fn(value));},
       async request(req){
+        if(req.method==='eth_sendRawTransaction'){
+          const persisted=Object.entries(localStorage).filter(([k])=>k.startsWith('xone:direct-v2:broadcast:v1:'));
+          if(!wire || wire!==req.params[0] || persisted.length!==1 ||
+              !persisted[0][1].includes(window.expectedHash) || persisted[0][1].includes(wire.slice(2)))
+            throw new Error('Missing durable intent');
+        }
         const value=await window.walletRPC(req);
+        if(req.method==='eth_signTransaction') wire=value;
+        if(req.method==='eth_sendRawTransaction' && window.dropResponse)
+          throw new Error('Simulated transport loss');
         if(value===null && req.params.at(-1)?.requireCanonical)
           throw Object.assign(new Error('unknown block'),{code:-32000});
         return value;
@@ -169,7 +185,18 @@ async function exercise(browser,name){
   const json=value=>({contentType:'application/json',body:encodeTransactionTemplate(value)});
   await page.route('**/*',async route=>{
     const req=route.request(),url=new URL(req.url()),path=url.pathname;
+    if(sensitive([req.url(),req.headers(),req.postData()])){
+      unexpected=true;
+      return route.abort();
+    }
     if(url.origin===origin && req.method()==='GET'){
+      if(path==='/src/direct-v2-policy.js' && mock.broadcast){
+        const source=await readFile(new URL('..'+path,import.meta.url),'utf8');
+        const {target,code_sha256}=pool.execution.directV2Router.executor;
+        const approved=[{chainKey:q.chainKey,target,codeSha256:code_sha256}];
+        return route.fulfill({contentType:'application/javascript',
+          body:source.replace('const approved=[];', 'const approved='+JSON.stringify(approved)+';')});
+      }
       if(path==='/'||/^\/src\/[\w-]+\.(?:js|css)$/.test(path))
         return route.fulfill({path:fileURLToPath(new URL('..'+(path==='/'?'/index.html':path),import.meta.url))});
       if(path==='/favicon.ico') return route.fulfill({status:204});
@@ -183,6 +210,9 @@ async function exercise(browser,name){
     unexpected=true;
     return route.abort();
   });
+  function sensitive(value){
+    return Boolean(mock.signatureR && JSON.stringify(value).includes(mock.signatureR));
+  }
   const status=text=>page.locator('#directV2WalletStatus').filter({hasText:text}).waitFor();
   async function review(){
     mock.mode='valid';
@@ -200,8 +230,7 @@ async function exercise(browser,name){
     await page.check('#directV2Consent');
     await page.click('#directV2Sign');
   }
-  try{
-    await page.goto(origin+'/');
+  async function prepare(){
     await page.uncheck('#autoQuote');
     await page.uncheck('#autoRefresh');
     for(const id of ['chainKey','sellToken','buyToken']) await page.selectOption('#'+id,fields[id]);
@@ -214,8 +243,13 @@ async function exercise(browser,name){
     await page.fill('#evmFeeBudget',fees.max_network_fee);
     await page.click('#prepareButton');
     await page.locator('#directV2WalletCheck:enabled').waitFor();
+  }
+  try{
+    await page.goto(origin+'/');
+    await prepare();
     assert.equal(mock.methods.length,0);
     await review();
+    assert(await page.isHidden('#directV2BroadcastPanel'));
     await page.evaluate(()=>window.ethereum.emit('chainChanged','0x1'));
     assert(await page.isHidden('#directV2SignPanel'));
     await review();
@@ -268,6 +302,7 @@ async function exercise(browser,name){
       const hash=ethers.utils.keccak256(raw);
       mock.hash=hash;
       const decoded=ethers.utils.parseTransaction(raw);
+      mock.signatureR=decoded.r.slice(2);
       charges=ready.opFees?receiptFees(raw):null;
       if(charges)repriced=receiptFees(raw,200000);
       signed={...ready.transaction,hash,v:quantity(decoded.v),r:decoded.r,s:decoded.s,input:decoded.data};
@@ -491,8 +526,70 @@ async function exercise(browser,name){
     await page.uncheck('#directV2WitnessEnabled');
     assert.equal(await receipt.textContent(),'');
     assert.equal(downloads,2);
+    assert(!mock.methods.includes('eth_sendRawTransaction'));
+
+    // Activate only this deployment in the intercepted test module. No
+    // browser setting or RPC response enables broadcasting in production.
+    answer=ready;
+    mock.mined=null;
+    mock.broadcast=direction==='forward'?'ack':mode==='EXACT_IN'?'lost':'wrongHash';
+    const expected=mock.broadcast==='ack'?'SUBMITTED':'UNKNOWN';
+    const signatures=mock.signs;
+    async function broadcast(){
+      await page.reload();
+      await prepare();
+      await review();
+      mock.mode='broadcast '+mock.broadcast;
+      await page.locator('#directV2BroadcastPanel').waitFor();
+      assert(!await page.isChecked('#directV2BroadcastConsent'));
+      assert(await page.isDisabled('#directV2Broadcast'));
+      await page.check('#directV2Consent');
+      assert(await page.isDisabled('#directV2Broadcast'));
+      await page.uncheck('#directV2Consent');
+      await page.check('#directV2BroadcastConsent');
+      assert(await page.isDisabled('#directV2Sign'));
+      await page.evaluate(({hash,drop})=>{
+        window.expectedHash=hash;
+        window.dropResponse=drop;
+      },{hash:mock.hash,drop:mock.broadcast==='lost'});
+      await page.locator('#directV2Broadcast:enabled').evaluate(button=>{
+        button.click();
+        button.click();
+      });
+    }
+    await broadcast();
+    await status(expected);
+    assert((await page.textContent('#directV2WalletStatus')).includes(mock.hash));
+    const saved=await page.evaluate(()=>[Object.entries(localStorage),Object.entries(sessionStorage)]);
+    assert(!sensitive(saved) && !sensitive(await page.textContent('body')));
+    const key='xone:direct-v2:broadcast:v1:'+q.chainKey+':'+fields.caller+':'+BigInt(ready.transaction.nonce);
+    const persisted=parseQuoteResponse(saved[0].find(([k])=>k===key)[1]);
+    assert(persisted.transactionHash===mock.hash && persisted.status===expected && persisted.digest===digest);
+    assert.equal(mock.sends,1);
+    assert.equal(mock.signs,signatures+1);
+    await broadcast();
+    await status('广播未确认');
+    assert.equal(mock.sends,1);
+    assert.equal(mock.signs,signatures+1);
+    mock.mode='restored '+mock.broadcast;
+    await page.reload();
+    await page.click('#directV2Receipt > summary');
+    await page.click('#directV2BroadcastHistory button');
+    mock.mode='selected '+mock.broadcast;
+    assert(await page.inputValue('#directV2ReceiptHash')===mock.hash);
+    assert(await page.inputValue('#directV2ExpectedHash')===digest);
+    await page.click('#directV2ReceiptCheck');
+    await receipt.filter({hasText:'PENDING'}).waitFor();
+    mock.mode='settling '+mock.broadcast;
+    mock.mined=make();
+    await page.click('#directV2ReceiptCheck');
+    await receipt.filter({hasText:'SUCCESS'}).filter({hasText:mock.hash}).waitFor();
+    assert((await receipt.textContent()).includes('实收 '+ready.grossBuyAmount));
+    assert.equal(mock.sends,1);
+    assert.equal(mock.signs,signatures+1);
+    assert.equal(downloads,2);
     assert(!mock.failed && !unexpected);
-    console.log(name,'verified read-only review, signing, blocker, export, digest, reload, dual success/revert, alternate nonce, reorg and disagreement');
+    console.log(name,'verified read-only review, signing, blocker, export, digest, reload, dual success/revert, alternate nonce, reorg, disagreement and simulated send',mock.broadcast);
     return {chainKey:q.chainKey,direction,mode,quoteId:q.quoteId,planHash:q.planHash,
       executionBindingHash:q.executionBindingHash,preparationHash:ready.preparationHash,
       transactionHash:mock.hash,reviewSha256:digest,success,reverted};

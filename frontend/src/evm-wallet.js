@@ -309,6 +309,40 @@ export async function signDirectV2Wallet(provider,p,q,fields,chain,fees,current)
   return signPreparedWallet(provider,p,q,fields,chain,fees,current,true);
 }
 
+export async function broadcastDirectV2Wallet(provider,p,q,fields,chain,fees,current,consent){
+  verify(consent===true && current()===true);
+  const snapshot=structuredClone([p,q,fields,chain,fees]);
+  const [prepared,quote,,network]=snapshot;
+  const expires=wholeSecondExpiry(quote);
+  const [{directV2BroadcastAllowed},{submitOnce}]=await Promise.all([
+    import('./direct-v2-policy.js'),import('./direct-v2-broadcast.js')
+  ]);
+  const active=()=>current()===true && Number.isSafeInteger(expires) && Date.now()<expires &&
+    prepared.preparationHash===p.preparationHash && prepared.unsignedTransaction===p.unsignedTransaction &&
+    quote.quoteId===q.quoteId && quote.validity.expiresAtMs===q.validity.expiresAtMs &&
+    directV2BroadcastAllowed(prepared,quote,network)===true;
+  const check=()=>verify(active());
+  check();
+  return submitOnce(prepared.transaction,check,async()=>{
+    const signed=await signDirectV2Wallet(provider,...snapshot,active);
+    const archive=await directV2ReviewPackage(...snapshot,signed.transactionHash);
+    return {
+      archive,
+      recheck:()=>timedPreflight(provider,preparedAccount,[prepared.transaction],expires,active),
+      send:()=>request(provider,'eth_sendRawTransaction',[signed.signedTransaction])
+    };
+  });
+}
+
+export async function directV2BroadcastHistory(){
+  const {readBroadcasts}=await import('./direct-v2-broadcast.js');
+  return readBroadcasts(async archive=>{
+    const {preparation:p,quote:q,fields,chain,transactionHash}=archive;
+    const expected=await directV2Archive(p,q,fields,chain,p.feeContext,transactionHash,directV2ArchivedPreparationMatches);
+    return encodeTransactionTemplate(expected)===encodeTransactionTemplate(archive);
+  });
+}
+
 export async function signRouter02Wallet(provider,p,q,fields,chain,fees,current){
   return signPreparedWallet(provider,p,q,fields,chain,fees,current,false);
 }
@@ -336,6 +370,16 @@ async function signWithReview(provider,review,sign,expires,current){
   return {signed,after};
 }
 
+async function preparedAccount(provider,tx,check,_deadline,connect=false){
+  check();
+  const accounts=await request(provider,connect?'eth_requestAccounts':'eth_accounts');
+  check();
+  verify(Array.isArray(accounts) && typeof accounts[0]==='string' && accounts[0].toLowerCase()===tx.from);
+  const id=await request(provider,'eth_chainId');
+  check();
+  verify(rpcInteger(id)===BigInt(tx.chainId));
+}
+
 // Only the explicit sign action may request accounts. The wallet prompt can
 // outlive a balance, allowance or nonce, so repeat the pinned checks before
 // releasing the signature.
@@ -349,19 +393,10 @@ async function signPreparedWallet(provider,p,q,fields,chain,fees,current,direct)
   const active=()=>current()===true && p.preparationHash===prepared.preparationHash &&
     p.unsignedTransaction===prepared.unsignedTransaction && q.quoteId===quote.quoteId &&
     q.validity.expiresAtMs===expires;
-  async function wallet(check,connect=false){
-    check();
-    const accounts=await request(provider,connect?'eth_requestAccounts':'eth_accounts');
-    check();
-    verify(Array.isArray(accounts) && typeof accounts[0]==='string' && accounts[0].toLowerCase()===tx.from);
-    const id=await request(provider,'eth_chainId');
-    check();
-    verify(rpcInteger(id)===BigInt(tx.chainId));
-  }
   async function review(node,before,check,deadline){
-    await wallet(check,!before);
+    await preparedAccount(node,tx,check,deadline,!before);
     const block=await preflight(node,...snapshot,check,deadline,before);
-    await wallet(check);
+    await preparedAccount(node,tx,check,deadline);
     return block;
   }
   async function sign(node,check){

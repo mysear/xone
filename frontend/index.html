@@ -57,8 +57,14 @@
             <legend>可选 · 仅签名并下载</legend>
             <p class="details" id="directV2Terms"></p>
             <p class="details">签名文件可用于广播，任何持有人都可能提交交易，即使兑换过期仍可能扣除 Gas。请妥善保管。取消页面操作不能撤销钱包中的签名。</p>
-            <label class="auto-refresh"><input id="directV2Consent" type="checkbox" /> 我已核对交易并同意连接付款账户、仅签名并下载原文。页面不会上传签名或广播交易。</label>
+            <label class="auto-refresh"><input id="directV2Consent" type="checkbox" /> 我已核对交易并同意连接付款账户、仅签名并下载原文。此操作不会上传签名或广播交易。</label>
             <button type="button" id="directV2Sign" disabled>钱包仅签名并下载</button>
+          </fieldset>
+          <fieldset id="directV2BroadcastPanel" hidden>
+            <legend>可选 · 通过钱包节点广播</legend>
+            <p class="details">将使用真实资金。交易一旦发送就无法用页面取消，失败也可能扣除网络费。请勿同时通过其他页面、钱包或签名文件提交。</p>
+            <label class="auto-refresh"><input id="directV2BroadcastConsent" type="checkbox" autocomplete="off" disabled /> 我已核对上方账户、金额、执行器与费用，同意在此浏览器保存核账包，并授权钱包签名后向钱包节点提交一次。</label>
+            <button type="button" id="directV2Broadcast" disabled>签名并广播真实交易</button>
           </fieldset>
         </div>
         <div id="directV2Archive" hidden>
@@ -265,6 +271,7 @@
 
     <details id="directV2Receipt" class="card receipt-panel">
       <summary>DirectV2 外部交易核账</summary>
+      <div id="directV2BroadcastHistory" hidden></div>
       <p class="details">报价过期后仍可核账。切换钱包到交易网络，选择原核账包并填写另存的摘要和交易哈希。文件仅在本地读取，请勿选择签名文件。只读查询会向钱包节点发送交易哈希、账户与合约地址，不连接账户、不签名、不广播。</p>
       <label>DirectV2 核账包（JSON）<input id="directV2ReceiptFile" type="file" accept=".json,application/json" /></label>
       <label>原核账包摘要（SHA-256）<input id="directV2ExpectedHash" autocomplete="off" spellcheck="false" /></label>
