@@ -2266,11 +2266,17 @@ function pendingSummary(result,witness){
       ' · 区块 '+blockNumber+' · '+blockHash+'。未独立验证最终性，不能据此认定原交易成交。请核对钱包记录，避免重复提交。';
     const r=result.replacementReceipt;
     if(!r)return detail;
+    const direct=r.originalMaxNetworkFee!==undefined;
+    const fees=direct?' · 替换交易执行费 '+r.executionFeeWei+' wei · L1 数据费 '+r.l1FeeWei+
+      ' wei · 运营费 '+r.operatorFeeWei+' wei · 网络费合计 '+r.feeWei+' wei · 原网络费上限 '+r.originalMaxNetworkFee+
+      ' wei'+(BigInt(r.feeWei)>BigInt(r.originalMaxNetworkFee)?'（实际网络费超出原网络费上限）':''):
+      ' · 替换交易执行费 '+r.feeWei+' wei';
     return detail+'\n以下仅为调整费用后的替换交易结果。替换交易 '+r.status+
       (r.status==='SUCCESS'?' 执行成功':' 已回滚，仍会扣除执行费')+
       ' · 输入上限 '+r.inputLimit+' · 实耗 '+r.spent+' · 实收 '+r.received+
-      '（各自代币最小单位） · 收录块末剩余授权 '+r.allowanceAfter+'（卖币最小单位）'+
-      ' · 替换交易执行费 '+r.feeWei+' wei · 每 Gas 费用上限 '+r.maxFeePerGas+
+      '（各自代币最小单位） · 收录块末剩余授权 '+(direct?r.remainingAllowance:r.allowanceAfter)+'（卖币最小单位）'+
+      (direct?' · 池外转出手续费 '+r.poolFee+'（卖币最小单位）':'')+
+      fees+' · 每 Gas 费用上限 '+r.maxFeePerGas+
       ' wei · 优先费上限 '+r.maxPriorityFeePerGas+' wei';
   }
   const detail=result.observation==='SEEN_PENDING'?'已查到匹配的待打包交易':

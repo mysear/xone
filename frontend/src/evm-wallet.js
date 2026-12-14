@@ -1322,13 +1322,14 @@ async function inspectMissingEvmReceipt(provider,template,hash,check,observe,anc
     checkSameV3Header(last,parent);
     if(repriced){
       const {transactionHash,blockNumber}=other.reference;
+      const fields=repriced.receiptFields;
       const [canonical,receipt,tx]=await Promise.all([block(BigInt(blockNumber)),
         request(provider,'eth_getTransactionReceipt',[transactionHash]),
         request(provider,'eth_getTransactionByHash',[transactionHash])]);
       check();
       verify(transactions.sameExecutionHeader(repriced.mined,canonical) &&
         encodeTransactionTemplate(canonical.transactions)===encodeTransactionTemplate(repriced.mined.transactions) &&
-        receiptIdentity(receipt,['logsBloom'])===receiptIdentity(repriced.receipt,['logsBloom']) &&
+        receiptIdentity(receipt,fields)===receiptIdentity(repriced.receipt,fields) &&
         encodeTransactionTemplate(tx)===encodeTransactionTemplate(repriced.tx));
     }
     previous=last;
@@ -1469,6 +1470,18 @@ async function inspectEvmReceipt(provider,template,quote,hash,check,observe,proo
   return {result,receipt,mined,rows,before,after,tx};
 }
 
+// Only an authenticated nonce crossing can enter the fee-only audit. Bind
+// its full accounting to that exact inclusion, separate from the original.
+function inspectSwapReceipt(provider,template,quote,hash,check,observe,proof,audit,receiptFields=['logsBloom']){
+  const replacement=async reference=>{
+    const id=reference.transactionHash;
+    const matched=await inspectEvmReceipt(provider,template,quote,id,check,observe,proof,audit(id,true),null);
+    verify(matched.result.blockHash===reference.blockHash && matched.result.blockNumber===reference.blockNumber);
+    return {...matched,receiptFields};
+  };
+  return inspectEvmReceipt(provider,template,quote,hash,check,observe,proof,audit(hash,false),replacement);
+}
+
 async function inspectV3Receipt(provider,template,quote,chain,hash,check,observe){
   verify(validHash(hash) && await v3BuildMatches(template,quote,template.transaction.from,chain));
   const op=isOpV3Chain(quote.chainKey)?await import('./v3-op-fees.js'):null;
@@ -1586,8 +1599,9 @@ function reviewDirectV2Providers(providers,archive,hash,current,previous,trusted
       executor:{...meta.executor,factory:meta.factory,factory_code_sha256:meta.factoryCodeSha256},
       transactionContext:{...p.feeContext,gas_price:p.feeContext.max_fee_per_gas}};
     const proof={genesis_hash:meta.genesisHash,base_fee_per_gas:p.fundingObservation.base_fee_per_gas};
-    const {reviewDirectV2Block,directReceiptFields,checkTokenStorage}=await import('./direct-v2-receipt.js?v=direct-v2-allowance');
-    const inspect=(provider,observe)=>inspectEvmReceipt(provider,template,q,hash,check,observe,proof,async observation=>{
+    const {reviewDirectV2Block,reviewRepricedDirectV2Block,directReceiptFields,checkTokenStorage}=
+      await import('./direct-v2-receipt.js?v=direct-v2-allowance');
+    const audit=provider=>(id,repriced)=>async observation=>{
       const {parent,mined,index,receipt,before,after}=observation;
       const account=async(block,state)=>{
         const pinned=pinnedReader(provider,block.hash);
@@ -1617,8 +1631,11 @@ function reviewDirectV2Providers(providers,archive,hash,current,previous,trusted
         after.operatorOracleFee=tokenQuantity(await pinned('eth_call',{from:p.caller,to:directOracle,data}));
         check();
       }
-      return reviewDirectV2Block(p,q,hash,{...observation,deposit,fullBlock,parentProof,minedProof},check);
-    });
+      const review=repriced?reviewRepricedDirectV2Block:reviewDirectV2Block;
+      return review(p,q,id,{...observation,deposit,fullBlock,parentProof,minedProof},check);
+    };
+    const inspect=(provider,observe)=>
+      inspectSwapReceipt(provider,template,q,hash,check,observe,proof,audit(provider),directReceiptFields);
     if(providers.length===1) return (await inspect(providers[0])).result;
     return inspectEvmWitness(providers,template,q,hash,prior,check,inspect,directReceiptFields,checkpoint);
   });
@@ -1719,17 +1736,9 @@ function reviewRouter02Providers(providers,archive,hash,current,previous){
     }
     check();
     const {reviewRouter02Block}=await import('./router02-receipt.js');
-    const inspect=(provider,observe)=>{
-      const audit=(id,repriced)=>({tx,receipt,mined,rows,before,after},observeWire)=>
-        reviewRouter02Block(p,q,id,tx,receipt,mined,rows,before,after,observeWire,repriced);
-      const replacement=async reference=>{
-        const id=reference.transactionHash;
-        const matched=await inspectEvmReceipt(provider,template,q,id,check,observe,proof,audit(id,true),null);
-        verify(matched.result.blockHash===reference.blockHash && matched.result.blockNumber===reference.blockNumber);
-        return matched;
-      };
-      return inspectEvmReceipt(provider,template,q,hash,check,observe,proof,audit(hash,false),replacement);
-    };
+    const audit=(id,repriced)=>({tx,receipt,mined,rows,before,after},observeWire)=>
+      reviewRouter02Block(p,q,id,tx,receipt,mined,rows,before,after,observeWire,repriced);
+    const inspect=(provider,observe)=>inspectSwapReceipt(provider,template,q,hash,check,observe,proof,audit);
     if(providers.length===1) return (await inspect(providers[0])).result;
     return inspectEvmWitness(providers,template,q,hash,prior,check,inspect);
   });

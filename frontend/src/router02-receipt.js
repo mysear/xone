@@ -24,6 +24,10 @@ export async function checkedType2Fee(p,hash,tx,r,block,observeWire){
   return checkFee(p,hash,tx,r,block,observeWire,false);
 }
 
+export async function checkedRepricedType2Fee(p,hash,tx,r,block,observeWire){
+  return checkFee(p,hash,tx,r,block,observeWire,true);
+}
+
 async function checkFee(p,hash,tx,r,block,observeWire,feeReplacement){
   const t=p.transaction;
   const index=integer(r.transactionIndex),height=integer(block.number);

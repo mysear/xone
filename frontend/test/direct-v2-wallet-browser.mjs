@@ -8,7 +8,7 @@ import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {isDeepStrictEqual} from 'node:util';
 import {baseTokens,directV2Cases,directV2Codes} from './direct-v2-codes.js';
-import {ledger,receiptFees} from './direct-v2-ledger.js';
+import {ledger,receiptFees,repricedLedger} from './direct-v2-ledger.js';
 import {fundingBlock} from './direct-v2-proof.js';
 import {encodeTransactionTemplate, parseQuoteResponse, quoteRequest} from '../src/model.js';
 
@@ -506,6 +506,23 @@ async function exercise(browser,name){
       for(const view of [mock.mined,peer])Object.assign(view.receipt,repriced);
       await page.click('#directV2ReceiptCheck');
       await receipt.filter({hasText:'双节点核账未通过'}).waitFor();
+    }
+    const adjusted=await repricedLedger(ethers.utils,wallet,{ready,fields,options},signed,code);
+    for(const revert of [false,true]){
+      mock.mode='dual repriced swap '+(revert?'reverted':'successful');
+      mock.mined=adjusted({revert});
+      peer=adjusted({revert});
+      await page.click('#directV2ReceiptCheck');
+      const status='替换交易 '+(revert?'REVERTED':'SUCCESS');
+      await receipt.filter({hasText:'PENDING'}).filter({hasText:status}).waitFor();
+      const summary=await receipt.textContent();
+      for(const expected of [mock.hash,peer.tx.hash,peer.block.hash,'未独立验证最终性',
+        '实耗 '+(revert?'0':ready.requiredInput),'实收 '+(revert?'0':ready.grossBuyAmount),
+        '收录块末剩余授权 '+peer.after.allowance,'池外转出手续费 '+peer.after.fee,
+        '替换交易执行费 '+BigInt(peer.tx.gasPrice)*BigInt(peer.receipt.gasUsed)+' wei',
+        'L1 数据费 '+BigInt(peer.receipt.l1Fee??0)+' wei','运营费 '+BigInt(peer.receipt.operatorFee??0)+' wei',
+        '网络费合计 '+peer.total+' wei','原网络费上限 '+ready.maxNetworkFee+' wei','实际网络费超出原网络费上限'])
+        assert(summary.includes(expected),expected);
     }
     mock.mode='dual alternate transaction';
     const consumed=()=>ledger(ethers.utils,{ready,fields,options},signed,code,charges,

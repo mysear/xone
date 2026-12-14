@@ -1,7 +1,7 @@
 import {keccak256,v3WireHash} from './keccak.js';
 import {directTokenVersion,directV2AllowanceMatches} from './model.js?v=direct-v2-allowance';
 import {checkEvmBlockReceipts} from './evm-wallet.js';
-import {checkedType2Fee} from './router02-receipt.js';
+import {checkedType2Fee,checkedRepricedType2Fee} from './router02-receipt.js';
 import {opFeeFields} from './v3-op-fees.js';
 import {directOpCharges} from './direct-v2-op-fees.js';
 import {evmHeaderHash} from './evm-block-roots.js';
@@ -138,8 +138,11 @@ export const directReceiptFields=Object.freeze([...opFeeFields,'logsBloom']);
 
 // Compare the receipt against the inclusion block's L1 information before
 // checking the payer's native balance delta and the separate reserves.
-function networkFees(p,r,target,execution,before,after,pancake,block,signedHex,deposit){
+function networkFees(p,r,target,execution,before,after,pancake,block,signedHex,deposit,replacement){
   verify(directReceiptFields.every(k=>Object.hasOwn(r,k)===Object.hasOwn(target,k) && r[k]===target[k]));
+  // Repricing changes the signed execution reserve only. Keep both OP
+  // limits and recompute the data charge from the actual included bytes.
+  let reserve=replacement?BigInt(replacement.gas)*BigInt(replacement.maxFeePerGas):BigInt(p.maxNetworkFee);
   let l1=0n,operator=0n;
   if(pancake){
     verify(p.opFees===null && opFeeFields.every(k=>!Object.hasOwn(r,k)));
@@ -147,10 +150,12 @@ function networkFees(p,r,target,execution,before,after,pancake,block,signedHex,d
     const charges=directOpCharges(p.transaction.chainId,block.timestamp,signedHex,r,after.operatorOracleFee,block,deposit);
     verify(charges.attributesTransactionHash===deposit.hash);
     ({l1,operator}=charges);
-    verify(l1<=BigInt(p.opFees.l1_fee_upper_bound) && operator<=BigInt(p.opFees.operator_fee));
+    const l1Limit=BigInt(p.opFees.l1_fee_upper_bound),operatorLimit=BigInt(p.opFees.operator_fee);
+    verify(l1<=l1Limit && operator<=operatorLimit);
+    if(replacement) reserve+=l1Limit+operatorLimit;
   }
   const total=execution+l1+operator;
-  verify(total<=BigInt(p.maxNetworkFee) && before.balance-after.balance===total);
+  verify(total<=reserve && before.balance-after.balance===total);
   return {feeWei:String(total),executionFeeWei:String(execution),l1FeeWei:String(l1),operatorFeeWei:String(operator)};
 }
 
@@ -226,6 +231,14 @@ function checkBalances(p,b,trade,rows,index,before,after){
 // The caller supplies a locally verified preparation, the canonical block
 // as observed by its RPC and two snapshots pinned to the adjacent hashes.
 export async function reviewDirectV2Block(p,q,hash,observation,check){
+  return reviewBlock(p,q,hash,observation,check,false);
+}
+
+export async function reviewRepricedDirectV2Block(p,q,hash,observation,check){
+  return reviewBlock(p,q,hash,observation,check,true);
+}
+
+async function reviewBlock(p,q,hash,observation,check,repriced){
   const {tx,receipt,parent,mined:block,rows,before,after,deposit,fullBlock,parentProof,minedProof}=observation;
   const t=p.transaction,b=q.executionBinding,exactOut=q.kind==='EXACT_OUT',pancake=q.chainKey==='evm:56';
   const {sellToken,buyToken,caller,recipient}=b;
@@ -245,7 +258,8 @@ export async function reviewDirectV2Block(p,q,hash,observation,check){
     p.inputLimit===(exactOut?q.maxSellAmount:q.sellAmount) && (exactOut?output===BigInt(q.buyAmount):output>=BigInt(q.minBuyAmount)) &&
     t.data==='0x8fa8cf48'+[p.poolId,sellToken,buyToken,recipient,input,output,deadline].map(word).join(''));
   let signedHex;
-  const execution=await checkedType2Fee(p,hash,tx,receipt,block,wire=>{signedHex=wire;});
+  const verifyFee=repriced?checkedRepricedType2Fee:checkedType2Fee;
+  const execution=await verifyFee(p,hash,tx,receipt,block,wire=>{signedHex=wire;});
   const index=Number(integer(receipt.transactionIndex,64));
   checkEvmBlockReceipts(block,rows,receipt,index);
   // The inclusion header commits to the previous state through its parent
@@ -279,7 +293,7 @@ export async function reviewDirectV2Block(p,q,hash,observation,check){
     verify(fields.every(k=>typeof state[k]==='bigint' && state[k]>=0n && state[k]<=max) && state.nonce<1n<<64n);
   }
   verify(before.nonce===integer(t.nonce,64) && after.nonce===before.nonce+1n);
-  const charges=networkFees(p,receipt,rows[index],execution,before,after,pancake,block,signedHex,deposit);
+  const charges=networkFees(p,receipt,rows[index],execution,before,after,pancake,block,signedHex,deposit,repriced?tx:null);
   const success=receipt.status==='0x1',spent=success?input:0n,received=success?output:0n;
   if(success)verify(integer(block.timestamp,64)<=deadline);
   const preserve=p.allowancePolicy.mode==='PRESERVE_MAX' && before.allowance===max;
@@ -291,6 +305,8 @@ export async function reviewDirectV2Block(p,q,hash,observation,check){
   return {status:success?'SUCCESS':'REVERTED',spent:String(spent),received:String(received),unusedInput:String(budget-spent),
     transactionsRoot:block.transactionsRoot,receiptsRoot:block.receiptsRoot,
     parentStateRoot:parent.stateRoot,stateRoot:block.stateRoot,
+    ...(repriced && {inputLimit:p.inputLimit,originalMaxNetworkFee:p.maxNetworkFee,
+      maxFeePerGas:String(BigInt(tx.maxFeePerGas)),maxPriorityFeePerGas:String(BigInt(tx.maxPriorityFeePerGas))}),
     ...(!pancake && {attributesTransactionHash:deposit.hash,attributesSourceHash:deposit.sourceHash}),
     ...charges,poolFee:String(poolFee),remainingAllowance:String(after.allowance),amounts:success?[String(spent),String(received)]:[],
     transactionIndex:String(index),transactionCount:rows.length};

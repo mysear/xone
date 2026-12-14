@@ -19,11 +19,32 @@ export function receiptFees(raw,gasPrice=400000){
   return {...rates,l1Fee:quantity(l1),l1GasUsed:quantity(l1GasUsed),operatorFee:rates.operatorFeeConstant};
 }
 
+// The original hash remains missing. Only the competing wire is mined.
+// A top-up between quote and parent funds a price above the initial reserve.
+export async function repricedLedger(utils,wallet,fixture,original,code){
+  const p=fixture.ready,t=p.transaction;
+  const maxFeePerGas='0xab123456789abc',maxPriorityFeePerGas='0x13b16b00b51fcd';
+  const raw=await wallet.signTransaction({type:2,chainId:Number(t.chainId),nonce:Number(t.nonce),
+    gasLimit:t.gas,maxFeePerGas,maxPriorityFeePerGas,to:t.to,value:t.value,data:t.data,accessList:[]});
+  const {hash,v,r,s}=utils.parseTransaction(raw);
+  assert.notEqual(hash,original.hash);
+  const signed={...t,maxFeePerGas,maxPriorityFeePerGas,hash,v:quantity(v),r,s,input:t.data};
+  const charges=p.opFees?receiptFees(raw):null;
+  return ({revert=false,fees=charges}={})=>{
+    const view=ledger(utils,fixture,signed,code,fees,{revert,descendants:1,openingFunds:10n**23n});
+    const rpc=view.provider.request;
+    view.provider.request=req=>req.method==='eth_getTransactionByHash' && req.params[0]===original.hash?
+      Promise.resolve(null):rpc(req);
+    return view;
+  };
+}
+
 export function ledger(utils,{ready:p,fields,options},signed,code,charges,
   {revert=false,side=false,pending,replacement,descendants=0,finalizedDepth=0,lag=false,operatorOracle,depositRates=charges,payerCharges=charges,
     parentOfParent=p.snapshotRef.block.hash,buyOffset=0n,flagged=false,
     pointerValue=BigInt(baseTokens.implementation),logicCode,allowanceBit=false,upgradeEmitter,
-    openingAllowance=BigInt(p.fundingObservation.allowance),preserve=false,emitApproval=false,bscRuntime=false}={}){
+    openingAllowance=BigInt(p.fundingObservation.allowance),openingFunds=BigInt(p.fundingObservation.native_balance),
+    preserve=false,emitApproval=false,bscRuntime=false}={}){
   const {id}=utils;
   const {caller,recipient,poolId,opFees:op,transaction:t,fundingObservation:f}=p;
   const {sellToken:sell,buyToken:buy}=fields;
@@ -34,7 +55,7 @@ export function ledger(utils,{ready:p,fields,options},signed,code,charges,
   const consumed=pending==='NONCE_CONSUMED',empty=pending && !consumed;
   const spent=revert||pending?0n:BigInt(p.requiredInput),received=revert||pending?0n:BigInt(p.grossBuyAmount);
   const fee=op?spent*30n/10000n:0n;
-  const gas=consumed?25300n:100000n,price=BigInt(f.base_fee_per_gas)+BigInt(t.maxPriorityFeePerGas);
+  const gas=consumed?25300n:100000n,price=BigInt(f.base_fee_per_gas)+BigInt(signed.maxPriorityFeePerGas);
   const total=gas*price+(op?BigInt(payerCharges.l1Fee)+BigInt(payerCharges.operatorFee):0n);
   const b=p.snapshotRef.block;
   const anchor={number:quantity(b.number_or_slot),hash:b.hash,parentHash:b.parent_hash,
@@ -42,7 +63,7 @@ export function ledger(utils,{ready:p,fields,options},signed,code,charges,
     gasLimit:'0x1c9c380',gasUsed:'0x0',stateRoot:word(7),transactions:[]};
   // Keep the quoted snapshot immutable. A separate canonical parent commits
   // the initial account independently of the post-inclusion proof.
-  const funds=BigInt(f.native_balance),nextNonce=quantity(BigInt(t.nonce)+1n);
+  const funds=openingFunds,nextNonce=quantity(BigInt(t.nonce)+1n);
   const after={sell:BigInt(f.token_balance)-spent+(side?7n:0n),buy:received+buyOffset,
     allowance:openingAllowance-(preserve?0n:spent),balance:funds-total,
     poolIn:poolIn+spent-fee,poolOut:poolOut-received,fee,heldIn:0n,heldOut:0n};

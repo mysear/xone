@@ -213,8 +213,13 @@ async function exercise(browser,fixture,scenario='download'){
     if(scenario==='account'){
       await page.evaluate(()=>window.ethereum.emit('accountsChanged'));
     }else if(scenario==='expiry'){
-      await page.clock.setFixedTime(new Date(q.validity.expiresAtMs+1000));
+      // Expire at click dispatch, after Playwright's actionability checks
+      // but before the download handler. A timer cannot interleave here.
+      await download.evaluate((button,expired)=>{
+        button.addEventListener('click',()=>{Date.now=()=>expired;},{capture:true,once:true});
+      },q.validity.expiresAtMs+1000);
       await download.click();
+      assert.equal(wallet.calls,1,'Expired approval must not simulate again');
     }else if(corrupt || ['changed','sibling','rollback','fork','displaced'].includes(scenario)){
       wallet.changed=scenario==='changed';
       if(corrupt)wallet.fault=scenario;

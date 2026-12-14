@@ -6,7 +6,7 @@ import test from 'node:test';
 import {baseTokens,bscDeployments,directV2Cases,directV2Codes} from './direct-v2-codes.js';
 import {parseQuoteResponse,encodeTransactionTemplate} from '../src/model.js';
 import {directV2ReviewPackage,reviewDirectV2WalletReceipt,reviewDirectV2Witness} from '../src/evm-wallet.js';
-import {ledger,receiptFees} from './direct-v2-ledger.js';
+import {ledger,receiptFees,repricedLedger} from './direct-v2-ledger.js';
 import {sealBlock} from './direct-v2-block.js';
 import {rehash,withAllowance} from './direct-v2-funding.js';
 
@@ -92,7 +92,7 @@ async function transaction(ethers,p){
     data:u.data,accessList:u.accessList});
   const {hash,v,r,s}=ethers.utils.parseTransaction(raw);
   return {signed:{...p.transaction,hash,v:quantity(v),r,s,input:u.data},charges:p.opFees?receiptFees(raw):null,
-    repriced:p.opFees?receiptFees(raw,200000):null};
+    repriced:p.opFees?receiptFees(raw,200000):null,wallet};
 }
 
 for(const name of directV2Cases){
@@ -105,7 +105,7 @@ for(const name of directV2Cases){
     const chain=options.chains[0],code={...directV2Codes(chain),[p.caller]:'0x'};
     const base=chain.chainKey==='evm:8453';
     const proofContracts=[fields.sellToken,fields.buyToken,...(base?[baseTokens.implementation]:[])];
-    const {signed,charges,repriced}=await transaction(ethers,p);
+    const {signed,charges,repriced,wallet}=await transaction(ethers,p);
     const clock=t.mock.method(Date,'now',()=>now);
     const archive=parseQuoteResponse(encodeTransactionTemplate(
       await directV2ReviewPackage(p,q,fields,chain,fees,signed.hash)));
@@ -508,18 +508,75 @@ for(const name of directV2Cases){
       const replacement=consumed?{transactionHash:view.tx.hash,blockNumber:String(BigInt(view.block.number)),
         blockHash:view.block.hash}:undefined;
       assert.deepEqual(result.replacement,replacement);
+      assert.equal(result.replacementReceipt,undefined);
       assert.equal(result.status,'PENDING');
       assert.equal(result.observation,pending);
       const observed=await witness(make({pending}),make({pending}),position);
       assert.equal(observed.status,'PENDING');
       assert.equal(observed.observation,pending);
       assert.deepEqual(observed.replacement,replacement);
+      assert.equal(observed.replacementReceipt,undefined);
       assert.equal(observed.prior,'ORPHANED');
       assert.equal(observed.coverage,null);
       assert.equal(observed.checkpoint,null);
     }
     await assert.rejects(witness(make({pending:'UNKNOWN'}),make({pending:'NONCE_CONSUMED'})));
     const consumed=opts=>make({pending:'NONCE_CONSUMED',...opts});
+    const swapped=await repricedLedger(ethers.utils,wallet,fixture,signed,code);
+    for(const revert of [false,true]){
+      const view=swapped({revert});
+      const pending=await read(view);
+      assert.equal(pending.hash,signed.hash);
+      assert.equal(pending.status,'PENDING');
+      assert.equal(pending.observation,'NONCE_CONSUMED');
+      assert.deepEqual(pending.replacement,{transactionHash:view.tx.hash,...point(view.block)});
+      const r=pending.replacementReceipt;
+      assert.equal(r.hash,view.tx.hash);
+      assert.equal(r.status,revert?'REVERTED':'SUCCESS');
+      assert.equal(r.inputLimit,p.inputLimit);
+      assert.equal(r.spent,revert?'0':p.requiredInput);
+      assert.equal(r.received,revert?'0':p.grossBuyAmount);
+      assert.equal(r.unusedInput,revert?p.inputBudget:p.unusedInputBudget);
+      assert.equal(r.remainingAllowance,String(view.after.allowance));
+      assert.equal(r.poolFee,String(view.after.fee));
+      assert.equal(r.maxFeePerGas,String(BigInt(view.tx.maxFeePerGas)));
+      assert.equal(r.maxPriorityFeePerGas,String(BigInt(view.tx.maxPriorityFeePerGas)));
+      assert.equal(r.originalMaxNetworkFee,p.maxNetworkFee);
+      assert(view.total>BigInt(p.maxNetworkFee));
+      assert.equal(r.feeWei,String(view.total));
+      assert.equal(r.executionFeeWei,String(BigInt(view.tx.gasPrice)*BigInt(view.receipt.gasUsed)));
+      assert.equal(r.l1FeeWei,String(BigInt(view.receipt.l1Fee??0)));
+      assert.equal(r.operatorFeeWei,String(BigInt(view.receipt.operatorFee??0)));
+      const pair=await witness(view,swapped({revert}),position);
+      assert.equal(pair.status,'PENDING');
+      assert.equal(pair.coverage,null);
+      assert.equal(pair.checkpoint,null);
+      assert.deepEqual(pair.replacementReceipt,r);
+    }
+    // Substituting the competing hash into a package cannot bypass the
+    // original signing terms, even with a consistent block and payer proof.
+    const adjusted=swapped();
+    await assert.rejects(read(adjusted,{...archive,transactionHash:adjusted.tx.hash},adjusted.tx.hash));
+    await assert.rejects(witness(swapped(),consumed()));
+    for(const field of charges?['effectiveGasPrice','l1Fee']:['effectiveGasPrice']){
+      const changed=swapped(),rpc=changed.provider.request;
+      let reads=0;
+      changed.provider.request=async req=>{
+        const value=await rpc(req);
+        if(req.method==='eth_getTransactionReceipt' && req.params[0]===changed.tx.hash && ++reads===2)
+          return {...value,[field]:quantity(BigInt(value[field])+1n)};
+        return value;
+      };
+      await assert.rejects(witness(swapped(),changed));
+      assert(reads>=2);
+    }
+    if(charges){
+      // Both peers charge the original wire's Fjord fee. Account proofs,
+      // rates and receipts agree with one another but not the mined bytes.
+      assert.notEqual(adjusted.receipt.l1Fee,charges.l1Fee);
+      await assert.rejects(read(swapped({fees:charges})));
+      await assert.rejects(witness(swapped({fees:charges}),swapped({fees:charges})));
+    }
     const older=consumed({descendants:2});
     const priorMatch=await read(older);
     assert.equal(priorMatch.replacement.transactionHash,older.tx.hash);
