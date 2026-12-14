@@ -1,6 +1,7 @@
 // Replay the Router's own responses through the unmodified web app. Neither
 // Playwright traces nor page diagnostics may be retained with signed bytes.
 import assert from 'node:assert/strict';
+import {readFile} from 'node:fs/promises';
 import {createRequire} from 'node:module';
 import {isDeepStrictEqual} from 'node:util';
 import {fileURLToPath} from 'node:url';
@@ -9,7 +10,7 @@ import {parseQuoteResponse} from '../src/model.js';
 const {chromium}=createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE||'playwright');
 const origin='http://127.0.0.1:18476',token='local-registration-flow';
 const assets=new Set(['/index.html','/src/app.js','/src/model.js','/src/styles.css',
-  '/src/wallet.js','/src/evm-wallet.js','/src/keccak.js','/src/evm-signer.js']);
+  '/src/wallet.js','/src/evm-wallet.js','/src/keccak.js','/src/evm-signer.js','/src/direct-v2-broadcast.js']);
 const encode=value=>JSON.stringify(value,(_,v)=>typeof v==='bigint'?JSON.rawJSON(v.toString()):v);
 
 // Only this observation is synthetic. The separate Rust recovery sequence
@@ -40,18 +41,31 @@ export async function checkRegistrationFlow(input,expected,preflight,stage){
     ['POST',endpoint,{[base?'checkBaseSigned':'checkLfjSigned']:{...signed,persistBinding:true}},registered]
   ];
   let index=0,unexpected=false,signing=false,signatures=0,consented=false;
+  const policy=await readFile(new URL('../src/registration-policy.js',import.meta.url),'utf8');
+  assert(policy.includes('const approved=[];'));
+  const deployment={chainKey:order.chainKey,target:expected.to,codeSha256:build.binding.executor.code_sha256,
+    adapterVersion:build.executionAdapterVersion};
+  const key='xone:direct-v2:broadcast:v1:'+order.chainKey+':'+expected.from.toLowerCase()+':'+BigInt(expected.nonce);
+  // Only Base ExactOut has sufficient funds in the signed fee report.
+  // Alternate acknowledgement by direction there and by order kind on LFJ.
+  const lost=base?order.sellToken.toLowerCase()>order.buyToken.toLowerCase():kind==='EXACT_OUT';
+  const outcome=lost?'UNKNOWN':'SUBMITTED';
+  let broadcasting=false,sends=0;
   const browser=await chromium.launch({headless:true,channel:process.env.XONE_CHROME_CHANNEL||'chrome'});
   try{
     const page=await browser.newPage({serviceWorkers:'block'});
     page.setDefaultTimeout(6000);
     page.on('pageerror',()=>{unexpected=true;});
     const nowMs=quote.validity.expiresAtMs-4000,reads=preflight(nowMs),recheck=preflight(nowMs);
+    const finalReads=preflight(nowMs);
     await page.clock.setFixedTime(new Date(nowMs));
     await page.route('**/*',async route=>{
       const req=route.request(),url=new URL(req.url());
       const name=url.pathname==='/'?'/index.html':url.pathname;
       if(url.origin===origin && req.method()==='GET'){
         if(name==='/favicon.ico')return route.fulfill({status:204});
+        if(name==='/src/registration-policy.js')return route.fulfill({contentType:'application/javascript',
+          body:policy.replace('const approved=[];','const approved='+JSON.stringify([deployment])+';')});
         if(assets.has(name))return route.fulfill({path:fileURLToPath(new URL('..'+name,import.meta.url))});
       }
       const [method,path,body,response]=steps[index]??[];
@@ -64,9 +78,18 @@ export async function checkRegistrationFlow(input,expected,preflight,stage){
       unexpected=true;
       await route.abort();
     });
-    await page.exposeFunction('walletRequest',({method,params})=>{
+    await page.exposeFunction('walletRequest',({method,params,reserved})=>{
       if(method==='eth_requestAccounts'||method==='eth_accounts')return {result:[expected.from]};
       if(method==='eth_chainId')return {result:expected.chainId};
+      if(broadcasting && method==='eth_sendRawTransaction' && !sends && reserved &&
+          finalReads.complete() && isDeepStrictEqual(params,[signed.signedTransaction])){
+        sends++;
+        return lost?{error:{code:-32000,message:'Lost response'}}:{result:signed.transactionHash};
+      }
+      if(broadcasting){
+        try{return finalReads.read(method,params);}
+        catch{unexpected=true;throw new Error('Unexpected submission request');}
+      }
       if(signing && method!=='eth_signTransaction'){
         try{return (signatures?recheck:reads).read(method,params);}
         catch{unexpected=true;throw new Error('Unexpected wallet read');}
@@ -78,18 +101,20 @@ export async function checkRegistrationFlow(input,expected,preflight,stage){
       unexpected=true;
       throw new Error('Unexpected wallet call');
     });
-    await page.addInitScript(({origin,token})=>{
+    await page.addInitScript(({origin,token,key,hash})=>{
       sessionStorage.setItem('xone-api-token:'+origin,token);
       window.ethereum={
         async request(args){
           // Preserve the numeric provider error code across Playwright.
-          const {result,error}=await window.walletRequest(args);
+          const stored=JSON.parse(localStorage.getItem(key));
+          const reserved=stored?.transactionHash===hash && stored.status==='UNKNOWN';
+          const {result,error}=await window.walletRequest({...args,reserved});
           if(error)throw error;
           return result;
         },
         on(){},removeListener(){}
       };
-    },{origin,token});
+    },{origin,token,key,hash:signed.transactionHash});
     stage('options');
     await page.goto(origin+'/?api='+encodeURIComponent(origin));
     await page.waitForFunction(()=>document.querySelector('#healthBadge').textContent==='已连接');
@@ -139,6 +164,7 @@ export async function checkRegistrationFlow(input,expected,preflight,stage){
     assert(signedStatus.includes(reads.head.hash) && signedStatus.includes(BigInt(reads.head.number).toString()));
     assert(await field('Hash').inputValue()===signed.transactionHash);
     assert(await field('Wire').inputValue()===signed.signedTransaction);
+    assert(await field('BroadcastPanel').isHidden());
     stage('explicit registration');
     await field('Persist').check();
     assert(await field('Verify').isDisabled() && !await field('Trust').isChecked());
@@ -151,6 +177,31 @@ export async function checkRegistrationFlow(input,expected,preflight,stage){
     assert(status.includes('已登记') && status.includes('未广播') && status.includes(signed.transactionHash));
     assert(!await field('Wire').inputValue() && !status.includes(signed.signedTransaction));
     assert(index===steps.length && signatures===1 && !unexpected);
+    // The wallet's later top-up cannot replace missing funding in the
+    // signed Base fee report at the quote block.
+    const funded=!base || registered.signedEnvelope.fees.nativeBalanceCoversMaximum;
+    if(funded){
+      stage('separate broadcast approval');
+      await field('BroadcastPanel').waitFor({state:'visible'});
+      assert(!await field('BroadcastConsent').isChecked() && await field('Broadcast').isDisabled());
+      await field('BroadcastConsent').check();
+      assert(await field('Broadcast').isEnabled() && sends===0);
+      stage('wallet submission '+outcome);
+      broadcasting=true;
+      await field('Broadcast').evaluate(button=>{button.click();button.click();});
+      await field('Status').filter({hasText:outcome}).waitFor();
+      broadcasting=false;
+      assert(sends===1 && signatures===1 && !unexpected && finalReads.complete());
+      assert(await page.evaluate(({key,outcome,wire})=>{
+        const stored=JSON.parse(localStorage.getItem(key));
+        return stored?.status===outcome && !JSON.stringify(localStorage).includes(wire) &&
+          !JSON.stringify(sessionStorage).includes(wire) && !document.documentElement.outerHTML.includes(wire);
+      },{key,outcome,wire:signed.signedTransaction}));
+    }else{
+      stage('insufficient maximum funding');
+      assert(await field('BroadcastPanel').isHidden() && await field('Broadcast').isDisabled());
+      assert(!sends && await page.evaluate(k=>localStorage.getItem(k)===null,key));
+    }
     stage('post-expiry direct receipt');
     await page.clock.setFixedTime(new Date(quote.validity.expiresAtMs+1000));
     const direct=directObservation(order.chainKey,quote.quoteId,signed.transactionHash,signed.bindingHash);
@@ -161,6 +212,22 @@ export async function checkRegistrationFlow(input,expected,preflight,stage){
     assert(detail.includes(signed.transactionHash) && detail.includes(quote.quoteId) &&
       !detail.includes(signed.signedTransaction) && !detail.includes('到账差额'));
     assert(index===steps.length && signatures===1 && !unexpected);
+    if(!funded)return;
+    stage('local receipt recovery '+outcome);
+    steps.push(steps[0],['POST',direct.endpoint,direct.body,direct.json]);
+    await page.reload();
+    await page.waitForFunction(()=>document.querySelector('#healthBadge').textContent==='已连接');
+    await page.uncheck('#autoRefresh');
+    await page.click('#evmHistory summary');
+    if(!base)await page.selectOption('#evmHistoryChain',order.chainKey);
+    const record=page.locator('#evmHistoryLocal button').filter({hasText:signed.transactionHash});
+    await record.waitFor();
+    assert(index===steps.length-1 && !unexpected && (await record.innerText()).includes(outcome));
+    await record.click();
+    await page.waitForFunction(()=>document.querySelector('#evmHistoryReceipt').textContent.includes('节点未观察到交易'));
+    const recovered=await page.locator('#evmHistoryReceipt').innerText();
+    assert(recovered.includes(signed.transactionHash) && recovered.includes(quote.quoteId));
+    assert(index===steps.length && signatures===1 && sends===1 && !unexpected);
   }finally{
     await browser.close();
   }

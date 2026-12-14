@@ -1,4 +1,5 @@
 import {evmRegistrationPreview,evmRegistrationRequestSigned,evmPreparationMatches,v3BuildMatches,v3ReceiptWire,v3SigningWire,encodeTransactionTemplate,isOpV3Chain,
+  evmRegistrationRecord,evmRegistrationResult,validateEvmRegistrationRecord,
   evmPreparationPools,evmPreparedEvidenceMatches,preparedReviewMatches,preparedSignatureRequest,
   preparedSignatureMatches,pancakeRegistration,pancakeRegisteredPoolsMatch,
   directV2PreparationMatches,directV2ArchivedPreparationMatches,directV2PreparationPool,
@@ -69,7 +70,7 @@ async function requireUnknownBlock(provider,method,args,blockHash){
 
 // Read the quote anchor and the wallet node's head separately. Every state
 // read below is pinned to this head except the pending nonce by definition.
-async function preflight(provider,result,tx,expiresAtMs,checkCurrent,maxBlock,before){
+async function preflight(provider,result,tx,expiresAtMs,checkCurrent,maxBlock,before,signedMaximum){
   const snapshot=result.snapshotRef.block;
   const height=snapshot.number_or_slot;
   verify(Number.isSafeInteger(height) && height>=0);
@@ -101,7 +102,7 @@ async function preflight(provider,result,tx,expiresAtMs,checkCurrent,maxBlock,be
   const token=data=>pinned('eth_call',{from:tx.from,to:result.binding.allowance.token,data});
   const word=address=>address.slice(2).padStart(64,'0');
   const [block,intermediate,funds,allowance]=await Promise.all([
-    verifyEvmWalletState(provider,result,tx,head,checkCurrent),
+    verifyEvmWalletState(provider,result,tx,head,checkCurrent,signedMaximum),
     checkIntermediate?request(provider,'eth_getBlockByNumber',[quantity(latest.number),false]):null,
     token('0x70a08231'+word(tx.from)),token('0xdd62ed3e'+word(tx.from)+word(tx.to))
   ]);
@@ -120,7 +121,7 @@ async function preflight(provider,result,tx,expiresAtMs,checkCurrent,maxBlock,be
 
 // Compare a reviewed type-2 call with a selected block's execution state.
 // The signing path separately checks the quote, canonical anchors and expiry.
-export async function verifyEvmWalletState(provider,result,tx,head,checkCurrent){
+export async function verifyEvmWalletState(provider,result,tx,head,checkCurrent,signedMaximum){
   checkCurrent();
   const number=rpcInteger(head?.number);
   verify(typeof head.hash==='string' && /^0x[0-9a-f]{64}$/.test(head.hash) && BigInt(head.hash)!==0n);
@@ -136,8 +137,8 @@ export async function verifyEvmWalletState(provider,result,tx,head,checkCurrent)
     pinned('eth_call',tx)
   ]);
   checkCurrent();
-  // The signed Base envelope has its own L1 data price. Only the unsigned
-  // estimate and the operator fee for estimated gas are available here.
+  // When a Base signature exists, also cover its full operator reserve and
+  // L1 data fee. They may exceed the original unsigned estimate.
   let needed=BigInt(tx.gas)*BigInt(tx.maxFeePerGas);
   if(base){
     const e=result.opFees.estimate;
@@ -146,6 +147,7 @@ export async function verifyEvmWalletState(provider,result,tx,head,checkCurrent)
   verify(rpcInteger(nonce)===BigInt(tx.nonce) && rpcInteger(pending)===BigInt(tx.nonce) &&
     await runtimeDigest(code)===result.binding.executor.code_sha256);
   checkCurrent();
+  if(signedMaximum!==undefined && signedMaximum>needed) needed=signedMaximum;
   if(rpcInteger(balance,256)<needed){
     throw Object.assign(new Error('钱包原生币余额不足以覆盖交易费用。'),{code:'INSUFFICIENT_NATIVE_BALANCE'});
   }
@@ -1779,12 +1781,12 @@ export async function broadcastPancakeWallet(provider,build,current,consent,hash
   });
 }
 
-// Called only after the user reviews a build and explicitly requests a signature.
-// Never substitute a send method, even if the wallet cannot return raw bytes.
-export async function signEvmTransaction(provider,build,current){
-  const {result,quote,terms:{chainKey,quoteId,fees},preview,expiresAtMs}=structuredClone({
+// The sign and submit actions independently check the pinned execution state.
+function evmWalletReview(provider,build,current,signedMaximum){
+  const snapshot=structuredClone({
     result:build.result,quote:build.quote,terms:build.terms,preview:build.preview,expiresAtMs:build.expiresAtMs
   });
+  const {result,quote,terms:{chainKey,fees},preview,expiresAtMs}=snapshot;
   const {from,to,data}=result.transaction;
   function active(){
     if(!build.quote || current()!==true || expiresAtMs!==build.expiresAtMs) return false;
@@ -1808,10 +1810,16 @@ export async function signEvmTransaction(provider,build,current){
     maxFeePerGas:quantity(fees.maxFeePerGas),maxPriorityFeePerGas:quantity(fees.maxPriorityFeePerGas)};
   async function review(node,before,check,deadline){
     await checkWallet(check);
-    const block=await preflight(node,result,tx,deadline,check,quote.validity.maxBlock,before);
+    const block=await preflight(node,result,tx,deadline,check,quote.validity.maxBlock,before,signedMaximum);
     await checkWallet(check);
     return block;
   }
+  return {snapshot,tx,active,review};
+}
+
+export async function signEvmTransaction(provider,build,current){
+  const {snapshot,active,tx,review}=evmWalletReview(provider,build,current);
+  const {result,quote,terms:{chainKey,quoteId,fees},expiresAtMs}=snapshot;
   async function sign(node,check){
     check();
     const response=await request(node,'eth_signTransaction',[structuredClone(tx)]);
@@ -1823,4 +1831,39 @@ export async function signEvmTransaction(provider,build,current){
   }
   const {signed,after}=await signWithReview(provider,review,sign,expiresAtMs,active);
   return {...signed,blockHash:after.hash,blockNumber:after.number};
+}
+
+// Only the public fields needed to recover the Router journal survive.
+// In particular, do not persist the Router response or wallet connection.
+export async function evmBroadcastHistory(){
+  const {readBroadcasts}=await import('./direct-v2-broadcast.js');
+  return readBroadcasts(({version,from,row,transactionHash,...extra})=>{
+    if(version!==1 || !row || transactionHash!==row.transactionHash || Object.keys(extra).length ||
+      typeof from!=='string' || !/^0x[0-9a-f]{40}$/.test(from)) return false;
+    validateEvmRegistrationRecord(row);
+    return true;
+  });
+}
+
+export async function broadcastEvmWallet(provider,build,current,consent,hash,wire,registrationResponse){
+  verify(consent===true && current()===true);
+  const {chainKey,quoteId,fees}=build.terms;
+  evmRegistrationResult(registrationResponse,build.result,chainKey,quoteId,fees,hash,true);
+  let signedMaximum;
+  if(chainKey==='evm:8453'){
+    const signedFees=registrationResponse.signedEnvelope.fees;
+    verify(signedFees.nativeBalanceCoversMaximum===true);
+    signedMaximum=BigInt(signedFees.cost.maximum_funding);
+  }
+  const {snapshot,tx,active,review}=evmWalletReview(provider,build,current,signedMaximum);
+  const {result,quote,expiresAtMs}=snapshot;
+  const row=evmRegistrationRecord(snapshot,hash);
+  validateEvmRegistrationRecord(row);
+  const {evmBroadcastAllowed}=await import('./registration-policy.js');
+  const allowed=()=>active() && Date.now()<expiresAtMs && evmBroadcastAllowed(result,quote)===true;
+  return broadcastOnce(provider,tx,expiresAtMs,allowed,async()=>{
+    await evmRegistrationRequestSigned(result,chainKey,quoteId,snapshot.terms.fees,hash,wire,true,quote);
+    await timedPreflight(provider,review,[null],expiresAtMs,allowed);
+    return {archive:{version:1,from:tx.from,row,transactionHash:hash},wire};
+  });
 }

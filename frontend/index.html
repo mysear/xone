@@ -213,7 +213,7 @@
           </details>
           <details id="evmRegistration">
             <summary>EVM 外部钱包核签</summary>
-            <p class="details">报价有效期可能仅 5 秒。请先填写费率，可提前连接支持 eth_signTransaction 的浏览器钱包。也可下载交易交给外部钱包签名。页面不会广播。</p>
+            <p class="details">报价有效期可能仅 5 秒。请先填写费率，可提前连接支持 eth_signTransaction 的浏览器钱包。也可下载交易交给外部钱包签名。核签与登记不会广播。</p>
             <button id="evmRegConnect" type="button" class="secondary">连接 EVM 钱包</button>
             <p id="evmRegWallet" class="details" aria-live="polite">未连接。仅可对当前交易报价请求钱包签名。</p>
             <label>交易网络
@@ -250,6 +250,12 @@
               <button id="evmRegHistory" type="button" class="secondary" hidden>查看登记列表</button>
             </div>
             <p id="evmRegStatus" class="details" aria-live="polite"></p>
+            <div id="evmRegBroadcastPanel" hidden>
+              <p class="details">将再次复查并向钱包节点发送已登记的交易。交易可能扣款，即使执行失败也可能产生费用。请求发出后无法撤回。</p>
+              <label class="auto-refresh"><input id="evmRegBroadcastConsent" type="checkbox" disabled /> 我已核对哈希、网络、收款人、收付限额和费用，确认未在其他渠道提交，同意广播本笔真实交易。</label>
+              <button id="evmRegBroadcast" type="button" disabled>广播已登记的真实交易</button>
+              <button id="evmRegBroadcastCancel" type="button" class="secondary">取消并清除原文</button>
+            </div>
           </details>
           <details id="evmHistory">
             <summary>找回 EVM 交易</summary>
@@ -260,6 +266,7 @@
                 <option value="evm:43114">Avalanche · LFJ 单池与双跳</option>
               </select>
             </label>
+            <div id="evmHistoryLocal" hidden></div>
             <fieldset id="evmHistoryChecks">
               <legend>刷新和单笔核对时追加检查</legend>
               <div>

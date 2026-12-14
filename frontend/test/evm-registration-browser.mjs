@@ -42,7 +42,8 @@ try {
         return route.fulfill({contentType:'application/javascript',
           body:source+'\nwindow.seedQuote=q=>{state.quote=q;};'});
       }
-      if(['/', '/src/model.js','/src/wallet.js','/src/evm-wallet.js','/src/keccak.js','/src/evm-signer.js','/src/styles.css'].includes(name))
+      if(['/', '/src/model.js','/src/wallet.js','/src/evm-wallet.js','/src/keccak.js','/src/evm-signer.js',
+        '/src/registration-policy.js','/src/direct-v2-broadcast.js','/src/styles.css'].includes(name))
         return route.fulfill({path:path.join(frontend,name==='/'?'index.html':name)});
       if(name==='/v1/quote-options'||name==='/alt/v1/quote-options')
         return route.fulfill({json:{chains:[base,avax].map(chainKey=>({chainKey,ready:true,pools:[],
@@ -110,6 +111,7 @@ try {
       assert(await field('Hash').inputValue()===f.transactionHash);
       assert(await field('Wire').inputValue()===f.signedTransaction);
       assert(!await field('Trust').isChecked() && await field('Verify').isDisabled());
+      await field('Persist').setChecked(persist);
       await field('Trust').check();
     }else await confirm(f,persist);
     const request={fees:f.fees,transactionHash:f.transactionHash,bindingHash:f.result.bindingHash,
@@ -127,6 +129,7 @@ try {
     assert(await field('Verify').isDisabled());
     assert(await field('History').isVisible()===(!denied && persist));
     assert(await field('Receipt').isVisible()===(!denied && persist));
+    assert(await field('BroadcastPanel').isHidden() && await field('Broadcast').isDisabled());
     if(!denied){
       const status=await field('Status').innerText();
       assert(status.includes('未广播') && status.includes(persist?'已登记':'未登记'));
@@ -356,6 +359,11 @@ try {
   const head=walletRead(reads,'eth_getBlockByNumber',['latest',false]);
   assert((await field('Status').innerText()).includes(head.hash));
   await verify(f,false,false,true);
+  // Even a successful wallet registration cannot enable the empty policy.
+  await build(f,true);
+  await field('Sign').click();
+  await page.waitForFunction(()=>document.querySelector('#evmRegWire').value.length>0);
+  await verify(f,true,false,true);
   for(const [event,data] of [['accountsChanged',[]],['chainChanged','0xa86a']]){
     if(event==='chainChanged')await connect();
     await build(f,true);
@@ -372,19 +380,19 @@ try {
   const methods=await page.evaluate(()=>testWallet.methods);
   const allowed=new Set(['eth_requestAccounts','eth_accounts','eth_chainId','eth_signTransaction',...reads.map(r=>r.method)]);
   assert(methods.every(m=>allowed.has(m)));
-  assert.equal(methods.filter(m=>m==='eth_signTransaction').length,6);
+  assert.equal(methods.filter(m=>m==='eth_signTransaction').length,7);
   await page.evaluate(()=>window.seedQuote(null));
   await build(f);
   await confirm(f,false);
   await page.clock.fastForward(600000);
   await cleared();
   assert((await field('Status').innerText()).includes('过期'));
-  assert.equal(requests,18);
+  assert.equal(requests,20);
   assert.equal(unexpected,0);
   assert.equal(errors,0);
-  const report={passed:true,controlledRouter:true,builds:10,verifyOnly:2,registered:1,denied:1,
+  const report={passed:true,controlledRouter:true,builds:11,verifyOnly:2,registered:2,denied:1,
     walletIgnoredPinRejected:true,walletInsufficientBalanceRejected:true,walletSimulationMismatchRejected:true,
-    walletSigned:1,walletRefused:1,walletRevokedAfterPrompt:true,wrongSignerBlockedLocally:{manual:2,wallet:1},
+    walletSigned:2,broadcastDisabled:true,walletRefused:1,walletRevokedAfterPrompt:true,wrongSignerBlockedLocally:{manual:2,wallet:1},
     lateWalletResultsRejected:2,pastedIdSigningDisabled:true,
     directReceiptReads:4,receiptMismatchRejected:true,lateReceiptCancelled:true,
     quoteInputGuards:true,quoteErrorsPreserved:2,lateQuoteRejected:true,duplicateBlocked:true,

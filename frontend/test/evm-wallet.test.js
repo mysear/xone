@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {connectEvmWallet,signEvmTransaction,verifyEvmWalletState} from '../src/evm-wallet.js';
+import {broadcastEvmWallet,connectEvmWallet,signEvmTransaction,verifyEvmWalletState} from '../src/evm-wallet.js';
 import {keccak256} from '../src/keccak.js';
-import {evmRegistrationPreview} from '../src/model.js';
+import {evmRegistrationPreview,evmRegistrationRecord,validateEvmRegistrationRecord} from '../src/model.js';
 import {hashes,registrationFixture} from './evm-registration-fixture.js';
 import {walletReads,walletRead} from './evm-wallet-rpc.js';
 
@@ -35,7 +35,39 @@ function fixture(chainKey='evm:8453'){
     sign:(current=()=>true)=>signEvmTransaction(provider,build,current)};
 }
 
+test('Base requires the signed maximum even if the unsigned estimate is funded',async()=>{
+  const {build,reads,provider}=fixture();
+  const [,head,,,,balance,call]=reads;
+  const maximum=BigInt(registrationFixture().verified.signedEnvelope.fees.cost.maximum_funding);
+  const check=required=>verifyEvmWalletState(provider,build.result,call.params[0],head.result,()=>{},required);
+  balance.result='0x'+(maximum-1n).toString(16);
+  await check();
+  await assert.rejects(check(maximum),{code:'INSUFFICIENT_NATIVE_BALANCE'});
+  balance.result='0x'+maximum.toString(16);
+  await check(maximum);
+});
+
 for(const [chainKey,transactionHash] of Object.entries(hashes)){
+  test(chainKey+' refuses unregistered or unapproved sends without contacting the wallet',async()=>{
+    const {provider,methods,build,signedTransaction}=fixture(chainKey);
+    const {verified}=registrationFixture(chainKey);
+    const send=(consent,current=true)=>broadcastEvmWallet(provider,build,()=>current,consent,
+      transactionHash,signedTransaction,verified);
+    await assert.rejects(send(1),/钱包节点复查/);
+    await assert.rejects(send(true,false),/钱包节点复查/);
+    await assert.rejects(send(true),/钱包节点复查/);
+    delete verified.signedEnvelope.bindingPersisted;
+    await assert.rejects(send(true),/核签结果不一致/);
+    assert.deepEqual(methods,[]);
+  });
+  test(chainKey+' requires a public registration with consistent amounts and no extra data',()=>{
+    const row=evmRegistrationRecord(fixture(chainKey).build,transactionHash);
+    validateEvmRegistrationRecord(row);
+    assert.throws(()=>validateEvmRegistrationRecord({...row,status:'PENDING'}));
+    assert.throws(()=>validateEvmRegistrationRecord({...row,signedTransaction:'unexpected'}));
+    assert.throws(()=>validateEvmRegistrationRecord({...row,review:{...row.review,maxInput:'1'}}));
+    assert.throws(()=>validateEvmRegistrationRecord({...row,review:{...row.review,wire:'unexpected'}}));
+  });
   test(chainKey+' rejects a different signer even when wallet account, template and hash agree',async()=>{
     const {answers,sign,methods}=fixture(chainKey);
     const {foreign}=registrationFixture(chainKey);

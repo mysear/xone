@@ -1,6 +1,8 @@
 //! Rebuild the execution environment from H and H+1 using only a stale
 //! read-set template. The independent header encoder lives in the VM harness.
 use super::*;
+use crate::execution_receipts::Journal;
+use std::sync::Mutex;
 use xone_simulation::evm_fixture::{FixtureAccount, FixtureBlockHash};
 
 #[path = "pancake_code.rs"]
@@ -16,6 +18,7 @@ pub(super) async fn check(
     source: &Value,
     mut expected: LocalSimulationBundle,
     worker: &Path,
+    key: &secp256k1::SecretKey,
 ) -> (Value, Value, Value) {
     let child = &source["child"];
     let mut stale = expected.clone();
@@ -56,7 +59,10 @@ pub(super) async fn check(
     let miner = template.accounts.pop().unwrap();
     assert_eq!(miner.address, env.coinbase);
     execution.coinbase = template.accounts.last().unwrap().address.clone();
-    let server = configured(api, &stale, worker);
+    let dir = tempfile::tempdir().unwrap();
+    let journal = dir.path().join("context.journal");
+    let mut server = configured(api, &stale, worker);
+    server.receipts = Some(Arc::new(Mutex::new(Journal::open(&journal, 8).unwrap())));
     let chain = chain_options(&server).await;
     let options = &chain["pools"][0]["execution"];
     assert_eq!(options["pancakeBlockContextRefresh"], true);
@@ -223,14 +229,45 @@ pub(super) async fn check(
         server.metrics.simulation_started.load(Ordering::Relaxed),
         before + 1
     );
+    // Sign this H+1 preparation itself. Discovery and RPC-only replays have
+    // their own simulation commitments and cannot authorize this transaction.
+    let review_path = path.replace("/simulate-evm", "/review-evm");
+    let verify_path = path.replace("/simulate-evm", "/verify-evm");
+    let body = json!({"simulationReviewHash":evidence["simulationReviewHash"]});
+    let (status, review) = post(&server, &review_path, &body, true).await;
+    assert_eq!(status, StatusCode::OK);
+    let prepared = &refreshed["prepared"];
+    assert_eq!(review["simulationReviewHash"], body["simulationReviewHash"]);
+    assert_eq!(review["apiPreparationHash"], prepared["preparationHash"]);
+    let mut signed = prepared_signing::signed_request(prepared, key);
+    signed["simulationReviewHash"] = body["simulationReviewHash"].clone();
+    let initial = journal.metadata().unwrap().len();
+    let (status, verified) = post(&server, &verify_path, &signed, true).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(verified["transactionHash"], signed["transactionHash"]);
+    assert_eq!(verified["signatureVerified"], true);
+    assert_eq!(
+        verified["simulationReviewHash"],
+        body["simulationReviewHash"]
+    );
+    assert_eq!(journal.metadata().unwrap().len(), initial);
+    signed["persistBinding"] = true.into();
+    let (status, registered) = post(&server, &verify_path, &signed, true).await;
+    assert_eq!(status, StatusCode::OK);
+    let tracking = &registered["tracking"];
+    assert_eq!(tracking["transactionHash"], verified["transactionHash"]);
+    assert_eq!(
+        tracking["registration"]["simulationReviewHash"],
+        body["simulationReviewHash"]
+    );
+    let saved = journal.metadata().unwrap().len();
+    assert!(saved > initial);
+    let wire = &signed["signedTransaction"].as_str().unwrap()[2..];
+    assert!(!verified.to_string().contains(wire));
+    assert!(!registered.to_string().contains(wire));
+    assert!(!std::fs::read_to_string(&journal).unwrap().contains(wire));
     // A successful replay without a proven child must invalidate the previous
     // review for this same cached preparation, even when the swap is unchanged.
-    let review_path = path.replace("/simulate-evm", "/review-evm");
-    let body = json!({"simulationReviewHash":evidence["simulationReviewHash"]});
-    assert_eq!(
-        post(&server, &review_path, &body, true).await.0,
-        StatusCode::OK
-    );
     let matching = configured(api, &expected, worker);
     let (status, local) = post(&matching, path, &json!({}), true).await;
     assert_eq!(status, StatusCode::OK, "{:?}", local["error"]);
@@ -238,11 +275,18 @@ pub(super) async fn check(
     let (status, rejected) = post(&server, &review_path, &body, true).await;
     assert!(!status.is_success());
     assert_eq!(rejected["error"], "EVM_PREPARATION_REVIEW_MISMATCH");
+    let (status, rejected) = post(&server, &verify_path, &signed, true).await;
+    assert!(!status.is_success());
+    assert_eq!(rejected["error"], "EVM_PREPARATION_REVIEW_MISMATCH");
+    assert_eq!(journal.metadata().unwrap().len(), saved);
     let mut output = refreshed.clone();
     output["chain"] = chain;
     output["evidence"] = evidence;
     let discovery =
         pancake_discovery::check(api, rpc, &output, path, source, stale.clone(), worker).await;
     let code = pancake_code::check(api, rpc, &discovery, path, source, stale, worker).await;
+    output["review"] = review;
+    output["verified"] = verified;
+    output["registered"] = registered;
     (output, discovery, code)
 }

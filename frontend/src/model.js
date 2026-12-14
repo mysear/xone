@@ -3526,6 +3526,12 @@ function checkRegistrationReview(review,base){
   }
 }
 
+export function validateEvmRegistrationRecord(row){
+  requireReceipt(['evm:8453','evm:43114'].includes(row?.chainKey) && trackedKeys(row) &&
+    row.status==='REGISTERED' && observationMatches(row) && Object.keys(row).length===8);
+  checkRegistrationReview(row.review,row.chainKey==='evm:8453');
+}
+
 function reconciliationLines(result,review,base){
   const {status,pending,settlement:s}=result;
   if(status==='PENDING'){

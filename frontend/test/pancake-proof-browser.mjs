@@ -38,7 +38,8 @@ for(const mode of ['proof','header','refresh','context','discovery','code','rpc'
 const policy=await readFile(path.join(frontend,'src/pancake-policy.js'),'utf8');
 assert(policy.includes('const approved=[];'));
 const rpc=cases.filter(c=>c.mode==='rpc');
-const broadcastCases=[{...rpc[0],broadcast:'disabled'},...rpc.map(c=>({...c,broadcast:'approved'}))];
+const contexts=cases.filter(c=>c.mode==='context');
+const broadcastCases=[{...rpc[0],broadcast:'disabled'},...[...rpc,...contexts].map(c=>({...c,broadcast:'approved'}))];
 const broadcasts=[];
 const browser=await chromium.launch({headless:true,channel:process.env.XONE_CHROME_CHANNEL||'chrome'});
 const errors=[],results=[];
@@ -54,6 +55,13 @@ try{
     const {sourceAccountProofs:proof,...plain}=evidence;
     const calls=[];
     const wire=await pancakeTestSignature(prepared);
+    const walletCase=mode==='rpc'||!!broadcast;
+    if(walletCase){
+      assert.equal(verification.transactionHash,keccak256(wire));
+      assert.equal(registered.tracking.transactionHash,verification.transactionHash);
+      assert.equal(registered.tracking.registration.simulationReviewHash,evidence.simulationReviewHash);
+      assert.equal(review.simulationReviewHash,evidence.simulationReviewHash);
+    }
     const reviews=[],verifications=[],receipts=[];
     let reviewed=review && {...review,simulationReviewHash:'0'.repeat(64)};
     let registration=registered;
@@ -107,7 +115,7 @@ try{
       return route.abort();
     });
     await page.addInitScript(origin=>sessionStorage.setItem('xone-api-token:'+origin,'local-admin'),origin);
-    if(mode==='rpc'){
+    if(walletCase){
       assert(review);
       const {transaction,snapshotRef:{block},rpcObservations}=prepared;
       await page.addInitScript(pancakeWalletProvider,{prepared:{transaction,snapshotRef:{block},rpcObservations},wire,install:true});
@@ -137,7 +145,7 @@ try{
       await choice.selectOption(mode);
     }
     if(context){
-      if(mode==='rpc'){
+      if(walletCase){
         await page.click('#preparedVerify summary');
         await page.click('#preparedWalletConnect');
         await page.locator('#preparedWalletStatus').filter({hasText:request.caller}).waitFor();
@@ -192,7 +200,7 @@ try{
     if(context) wanted.refreshPancakeBlockContext=true;
     if(discovery) wanted.discoverPancakeStorage=true;
     assert.deepEqual(calls,context?(canSwitch?[wanted,wanted,wanted]:[wanted,wanted]):[null,wanted,wanted,wanted]);
-    if(mode==='rpc'){
+    if(walletCase){
       const c=proof.executionContext,trust=page.locator('#preparedWalletTrust');
       const attempt=async()=>{
         await trust.check();
@@ -215,7 +223,7 @@ try{
           reviewHash:evidence.simulationReviewHash,
           invalidate:bad=>{reviewed=bad?{...review,simulationReviewHash:'0'.repeat(64)}:review;}
         });
-        broadcasts.push({kind:quote.kind,forward:request.sellToken===chain.pools[0].token0,outcome});
+        broadcasts.push({mode,kind:quote.kind,forward:request.sellToken===chain.pools[0].token0,outcome});
         await page.close();
         continue;
       }
@@ -320,7 +328,8 @@ try{
     await page.close();
   }
   assert.deepEqual(errors,[]);
-  assert.equal(broadcasts.length,5);
+  assert.equal(broadcasts.filter(b=>b.mode==='rpc').length,5);
+  assert.equal(broadcasts.filter(b=>b.mode==='context').length,4);
   const report=JSON.stringify({passed:true,intercepted:true,results,broadcasts});
   if(process.env.XONE_BROWSER_OUTPUT){
     await mkdir(process.env.XONE_BROWSER_OUTPUT,{recursive:true});

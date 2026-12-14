@@ -6,6 +6,11 @@ const prefix='xone:direct-v2:broadcast:v1:';
 const keyFor=({chainId,from,nonce})=>prefix+'evm:'+BigInt(chainId)+':'+from.toLowerCase()+':'+BigInt(nonce);
 
 function archiveKey(archive){
+  if(Object.hasOwn(archive,'row')){
+    if(Object.hasOwn(archive,'template') || Object.hasOwn(archive,'preparation')) return null;
+    const {chainKey,review}=archive.row;
+    return keyFor({chainId:chainKey.slice(4),nonce:review.nonce,from:archive.from});
+  }
   if(Object.hasOwn(archive,'template')){
     if(Object.hasOwn(archive,'preparation')) return null;
     const {transaction,transactionContext}=archive.template;

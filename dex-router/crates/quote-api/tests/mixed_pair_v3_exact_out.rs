@@ -87,6 +87,12 @@ fn configured_snapshot(
             .allowed_targets
             .push(executor.target.clone());
         let deployments = if pools.len() == 1 && pools[0].slipstream_context.is_some() {
+            if max_evaluations.is_none() {
+                // The archived Slipstream grid shares one simulation bucket
+                // across all Api clones: 16 * 4 builds, 8 skipped simulations,
+                // 4 * 21 rejection probes and the final reorg check.
+                cfg.config.api.requests_per_minute = cfg.config.api.requests_per_minute.max(157);
+            }
             &mut cfg.config.api.base_slipstream_execution
         } else {
             &mut cfg.config.api.base_v3_split_execution

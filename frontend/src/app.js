@@ -2250,25 +2250,35 @@ function restoreBroadcastArchive(prefix,{archive,transactionHash,digest}){
   $(prefix==='v3'?'v3TransactionHash':prefix+'ReceiptHash').value=transactionHash;
   $(prefix+'ReceiptStatus').textContent='已载入本地核账包。请对照另存的交易哈希与摘要，核对网络、原收录区块和见证选项后点击只读核账。';
 }
-const broadcastHistorySeq={directV2:0,router02:0,v3:0,pancake:0};
+const broadcastHistorySeq={directV2:0,router02:0,v3:0,pancake:0,evm:0};
 async function loadBroadcastHistory(prefix){
-  const seq=++broadcastHistorySeq[prefix],section=$(prefix+'BroadcastHistory');
+  const registered=prefix==='evm';
+  const seq=++broadcastHistorySeq[prefix],section=$(registered?'evmHistoryLocal':prefix+'BroadcastHistory');
   section.replaceChildren();
   section.hidden=true;
   try{
     if(!Object.keys(localStorage).some(key=>key.startsWith('xone:direct-v2:broadcast:v1:'))) return;
     const wallet=await import('./evm-wallet.js?v=direct-v2-allowance');
-    const records=await wallet[prefix+'BroadcastHistory']();
+    const history=await wallet[prefix+'BroadcastHistory']();
+    const records=registered?history.filter(record=>record.archive.row.chainKey===evmChain.value):history;
     if(seq!==broadcastHistorySeq[prefix] || !records.length) return;
     const title=document.createElement('p');
-    title.textContent='此浏览器的提交记录。点击载入核账包，提交状态不代表实际成交。';
+    title.textContent=registered?'此浏览器的提交记录。请确认当前 Router 是登记时的可信地址。点击交易哈希查询并保存回执，提交状态不代表实际成交。':
+      '此浏览器的提交记录。点击载入核账包，提交状态不代表实际成交。';
     section.append(title);
     for(const record of records){
       const button=document.createElement('button');
       button.type='button';
       button.className='secondary details';
-      button.textContent=`${record.archive.quote.chainKey} · ${record.status} · ${record.transactionHash}`;
-      button.addEventListener('click',()=>restoreBroadcastArchive(prefix,record));
+      const chainKey=registered?record.archive.row.chainKey:record.archive.quote.chainKey;
+      button.textContent=`${chainKey} · ${record.status} · ${record.transactionHash}`;
+      if(registered){
+        button.disabled=Boolean(evmHistory.pending);
+        button.addEventListener('click',()=>{
+          if(button.isConnected && chainKey===evmChain.value && registrationRouter())
+            queryEvmHistory(evmHistory.cursors,true,record.archive.row);
+        });
+      }else button.addEventListener('click',()=>restoreBroadcastArchive(prefix,record));
       section.append(button);
     }
     section.hidden=false;
@@ -3180,8 +3190,10 @@ function evmControls(){
   $('evmHistoryContinue').hidden=!page?.stopped;
   $('evmHistoryContinue').disabled=busy || !page?.stopped;
   for(const button of evmItems.querySelectorAll('button')) button.disabled=busy;
+  for(const button of $('evmHistoryLocal').querySelectorAll('button')) button.disabled=busy;
 }
 function resetEvmHistory(){
+  loadBroadcastHistory('evm');
   evmHistory.pending?.abort();
   evmHistory.pending=null;
   evmHistory.page=null;
@@ -3267,7 +3279,8 @@ async function queryEvmHistory(cursors,refresh=false,row=null){
       // Check both records before advancing either one.
       const matched=registered?.transactionHash===row.transactionHash ? registered : null;
       const listed=evmHistory.page?.items.find(item=>item.transactionHash===row.transactionHash);
-      if(matched && listed) evmReceiptText(result,chainKey,listed);
+      if(listed && listed!==row) evmReceiptText(result,chainKey,listed);
+      if(matched && matched!==row) evmReceiptText(result,chainKey,row);
       const detail=evmReceiptText(result,chainKey,matched || row);
       if(Object.keys(checks).some(key=>result.journal[key]!==true))
         throw new Error('回执未包含所选检查要求');
@@ -3321,10 +3334,10 @@ for(const id of ['evmHistoryNext','evmHistoryContinue']){
     if(next) queryEvmHistory([...evmHistory.cursors,next],id==='evmHistoryContinue');
   });
 }
-// External-wallet handoff is independent of the Solana signing state. Keep
-// only the unsigned build or public receipt terms. Never display the signed wire.
+// Keep a wallet signature only for this handoff. Public receipt terms outlive it.
 const reg=id=>$('evmReg'+id);
-const registration={pending:null,build:null,quote:null,expiry:null,signing:null,receipt:null};
+const registration={pending:null,build:null,quote:null,expiry:null,signing:null,receipt:null,
+  signed:null,broadcast:null};
 let evmWallet=null;
 function walletMatches(build){
   return Boolean(evmWallet?.account && build?.quote && build.quote===state.quote &&
@@ -3332,7 +3345,13 @@ function walletMatches(build){
     Date.now()<build.expiresAtMs);
 }
 function registrationControls(){
-  const busy=Boolean(registration.pending || registration.signing), ready=Boolean(registration.build) && !busy;
+  const item=registration.broadcast,consent=reg('BroadcastConsent');
+  reg('BroadcastPanel').hidden=!item;
+  consent.disabled=!item || item.sending;
+  if(consent.disabled) consent.checked=false;
+  reg('Broadcast').disabled=consent.disabled || !consent.checked;
+  reg('BroadcastCancel').textContent=item?.sending?'停止等待并清除原文':'取消并清除原文';
+  const busy=Boolean(registration.pending || registration.signing || item), ready=Boolean(registration.build) && !busy;
   reg('Connect').disabled=Boolean(registration.pending || (evmWallet && !evmWallet.account));
   reg('Connect').textContent=evmWallet?.account?'断开 EVM 钱包':'连接 EVM 钱包';
   reg('Sign').disabled=!ready || !walletMatches(registration.build);
@@ -3348,7 +3367,19 @@ function registrationControls(){
   reg('Verify').disabled=reg('Trust').disabled || !reg('Trust').checked;
   reg('Verify').textContent=reg('Persist').checked?'核签并登记':'仅核签';
 }
+function discardRegistrationBroadcast(message){
+  const item=registration.broadcast;
+  if(!item) return;
+  clearTimeout(item.expiry);
+  item.wire='';
+  registration.broadcast=null;
+  reg('Status').textContent=message || (item.sending?'已停止等待，提交可能已发出，请核对回执，勿重发。':'已清除原文。')+
+    ' 交易哈希 '+item.hash;
+  registrationControls();
+}
 function resetRegistrationSignature(){
+  registration.signed=null;
+  discardRegistrationBroadcast();
   registration.signing=null;
   reg('Hash').value='';
   reg('Wire').value='';
@@ -3356,6 +3387,8 @@ function resetRegistrationSignature(){
   reg('Persist').checked=false;
 }
 function clearRegistration(message=''){
+  if(registration.broadcast?.sending)
+    message+=' 已停止等待，交易可能已提交，请按原哈希 '+registration.broadcast.hash+' 核对回执，勿重发。';
   const pending=registration.receipt?.pending;
   if(pending && pending===evmHistory.pending){
     pending.abort();
@@ -3383,6 +3416,7 @@ function clearRegistration(message=''){
   registrationControls();
 }
 function invalidateCurrentRegistration(){
+  discardRegistrationBroadcast();
   if(registration.quote) clearRegistration('当前交易报价已失效，请重新取价。');
 }
 function registrationRouter(){
@@ -3433,6 +3467,7 @@ for(const id of ['Quote','Gas','MaxFee','Priority','Chain','apiBase','apiToken']
 }
 for(const id of ['Hash','Wire','Persist']){
   reg(id).addEventListener('input',()=>{
+    if(id!=='Persist') registration.signed=null;
     if(registration.signing) resetRegistrationSignature();
     reg('Trust').checked=false;
     reg('Status').textContent='';
@@ -3441,6 +3476,15 @@ for(const id of ['Hash','Wire','Persist']){
   });
 }
 reg('Trust').addEventListener('change',registrationControls);
+$('evmRegistration').addEventListener('toggle',()=>{
+  if(!$('evmRegistration').open){
+    discardRegistrationBroadcast();
+    if(registration.signing || registration.signed){
+      resetRegistrationSignature();
+      registrationControls();
+    }
+  }
+});
 const walletEvents=['accountsChanged','chainChanged','disconnect'];
 function disconnectEvmWallet(message){
   const wallet=evmWallet;
@@ -3512,6 +3556,7 @@ reg('Sign').addEventListener('click',async()=>{
   try{
     const signed=await wallet.signEvmTransaction(wallet.provider,build,current);
     if(!current()) return;
+    registration.signed={wallet,hash:signed.transactionHash};
     reg('Hash').value=signed.transactionHash;
     reg('Wire').value=signed.signedTransaction;
     reg('Trust').checked=false;
@@ -3555,8 +3600,41 @@ reg('Receipt').addEventListener('click',()=>{
   if(row) queryEvmHistory(evmHistory.cursors,true,row);
 });
 
+function broadcastCurrent(item){
+  const {build,wallet}=item;
+  return registration.broadcast===item && $('evmRegistration').open && wallet===evmWallet &&
+    wallet.provider===window.ethereum && walletMatches(build) && !templateExpired(build.quote) &&
+    build.connection===connectionRevision && build.connection.key===connectionKey() &&
+    JSON.stringify(build.terms)===JSON.stringify(registrationTerms());
+}
+reg('BroadcastConsent').addEventListener('change',registrationControls);
+reg('BroadcastCancel').addEventListener('click',()=>discardRegistrationBroadcast());
+reg('Broadcast').addEventListener('click',async()=>{
+  const item=registration.broadcast,consent=reg('BroadcastConsent').checked;
+  if(!item?.wire || item.sending || !consent || reg('Broadcast').disabled || reg('BroadcastPanel').hidden) return;
+  const current=()=>broadcastCurrent(item);
+  if(!current()) return discardRegistrationBroadcast();
+  item.sending=true;
+  registrationControls();
+  reg('Status').textContent='正在复查已登记交易，复查通过后向钱包节点提交一次…';
+  try{
+    const {broadcastEvmWallet}=await import('./evm-wallet.js?v=base-slipstream');
+    if(!current()) throw new Error();
+    const record=await broadcastEvmWallet(item.wallet.provider,item.build,current,consent,
+      item.hash,item.wire,item.response);
+    if(registration.broadcast!==item) return;
+    const status=record.status==='SUBMITTED'?'SUBMITTED · 钱包节点已接收，待核账':'UNKNOWN · 广播结果未知';
+    discardRegistrationBroadcast(status+' · 交易哈希 '+item.hash+'。请核对回执，勿重发。');
+  }catch{
+    if(registration.broadcast===item)
+      discardRegistrationBroadcast('广播未确认，请按原交易哈希 '+item.hash+' 复查，勿重发。');
+  }finally{
+    loadBroadcastHistory('evm');
+  }
+});
+
 async function registrationAction(verify){
-  if(registration.pending || registration.signing || connectionKey()!==connectionRevision.key) return;
+  if(registration.pending || registration.signing || registration.broadcast || connectionKey()!==connectionRevision.key) return;
   if(coolingDown()){reg('Status').textContent='Router 正在限流，请稍后重试。';return;}
   if(!verify) clearRegistration();
   const build=registration.build, connection=connectionRevision;
@@ -3586,11 +3664,16 @@ async function registrationAction(verify){
     registration.quote=quote;
     registration.pending=controller;
     reg('History').hidden=true;
-    let body;
+    let body,wire,allowed=false;
     if(verify){
-      const wire=reg('Wire').value;
+      wire=reg('Wire').value;
       registrationControls();
       reg('Status').textContent='正在本地核对交易哈希和签名人…';
+      if(persist && registration.signed?.hash===hash && walletMatches(build)){
+        allowed=await import('./registration-policy.js').then(
+          policy=>policy.evmBroadcastAllowed(build.result,quote),()=>false);
+        if(!current()) return;
+      }
       body=await evmRegistrationRequestSigned(build.result,chainKey,quoteId,fees,hash,wire,persist,quote??undefined);
       if(!current()) return;
       if(controller.signal.aborted || !$('evmRegistration').open || registration.build!==build ||
@@ -3620,12 +3703,23 @@ async function registrationAction(verify){
     if(verify){
       const text=evmRegistrationResult(result,build.result,chainKey,quoteId,fees,hash,persist);
       const row=persist?evmRegistrationRecord(build,hash):null;
+      const signed=registration.signed;
       registration.pending=null;
       clearRegistration(text);
       if(row){
         registration.receipt={row,connection,pending:null};
         reg('Receipt').hidden=false;
         reg('History').hidden=false;
+        if(allowed && signed?.hash===hash &&
+            (chainKey!=='evm:8453' || result.signedEnvelope.fees.nativeBalanceCoversMaximum===true)){
+          const item={wallet:signed.wallet,build,hash,wire,response:result,sending:false};
+          registration.broadcast=item;
+          if(!broadcastCurrent(item)) return discardRegistrationBroadcast();
+          item.expiry=setTimeout(()=>{
+            if(registration.broadcast===item) discardRegistrationBroadcast();
+          },Math.min(2147483647,build.expiresAtMs-Date.now(),Math.floor(quote.validity.expiresAtMs/1000)*1000-Date.now()));
+          registrationControls();
+        }
       }
       return;
     }
@@ -3658,6 +3752,7 @@ async function registrationAction(verify){
     clearTimeout(timeout);
     if(registration.pending===controller){
       registration.pending=null;
+      registration.signed=null;
       reg('Wire').value='';
       reg('Trust').checked=false;
       registrationControls();

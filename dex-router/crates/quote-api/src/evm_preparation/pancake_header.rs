@@ -164,7 +164,7 @@ pub(super) async fn check(
     let refreshed =
         check_refresh(&api, &rpc, &verified, &path, source, bundle.clone(), worker).await;
     let (context, discovery, code) =
-        pancake_context::check(&api, &rpc, &refreshed, &path, source, bundle, worker).await;
+        pancake_context::check(&api, &rpc, &refreshed, &path, source, bundle, worker, key).await;
     let fileless =
         pancake_fileless::check(&api, &rpc, snapshot, case, row, &code, worker, key).await;
     (verified, refreshed, context, discovery, code, fileless)
