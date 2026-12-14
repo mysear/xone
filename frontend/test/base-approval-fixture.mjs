@@ -28,12 +28,13 @@ function state(block,spender,runtime,mode,child=false){
   ];
   // Distinguish the child's proofs even when the ERC-20 state is unchanged.
   if(child)contracts.push(['0x0000000000000000000000000000000000000040',[[word(1),block.number_or_slot]],'0x6000']);
-  const trie=accountState(u,owner,'0x3',10n**19n,contracts);
+  const nonce='0x3',nativeBalance=String(10n**19n);
+  const trie=accountState(u,owner,nonce,BigInt(nativeBalance),contracts);
   const header={number:quantity(block.number_or_slot),parentHash:block.parent_hash,
     timestamp:quantity(BigInt(block.timestamp_ms)/1000n),baseFeePerGas:'0x3',gasLimit:quantity(30000000),
     gasUsed:'0x0',stateRoot:trie.stateRoot,transactions:[]};
   sealBlock(u,header,[],[],true);
-  return {code,trie,wallet:{owner,genesis,header,balance,allowance}};
+  return {code,trie,wallet:{owner,genesis,header,balance,allowance,nonce,nativeBalance}};
 }
 
 if(process.argv[1]===fileURLToPath(import.meta.url)){
@@ -46,7 +47,7 @@ if(process.argv[1]===fileURLToPath(import.meta.url)){
 export async function baseApprovalFixture({slip=true,exactOut=false,reverse=false,allowance='0'}={}){
   const file=[slip?'slip':'split',reverse,exactOut,allowance].join('-')+'.json';
   const raw=await readFile(join(process.env.XONE_BASE_APPROVAL_DIR,file),'utf8');
-  const {quote,options,request,build,runtime}=parseQuoteResponse(raw);
+  const {quote,options,request,build,runtime,feesRequest,feesBuild}=parseQuoteResponse(raw);
   const chain=options.chains.find(c=>c.chainKey==='evm:8453');
   const block=quote.snapshotRef.block,spender=build.transaction.to;
   let latest=state(block,spender,runtime,allowance);
@@ -106,5 +107,5 @@ export async function baseApprovalFixture({slip=true,exactOut=false,reverse=fals
     snapshots.set(latest.wallet.header.hash,latest);
     return structuredClone(latest.wallet.header);
   };
-  return {quote,options,chain,build,request,runtime,provider,now:quote.validity.expiresAtMs-4000};
+  return {quote,options,chain,build,request,runtime,feesRequest,feesBuild,provider,now:quote.validity.expiresAtMs-4000};
 }

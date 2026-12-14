@@ -250,7 +250,7 @@ Base 的 `aerodrome-slipstream-context` 池可与表中的 Base 池组合。动�
 
 `baseSimulation.latest.isSnapshot` 只说明查询链头时它是否仍是报价区块。链头推进后，结果仍对应原报价区块。`baseSimulation.gasEstimate` 为空表示缺少可校验的固定块估计。有值时 `estimatedBaseFee` 按估算的 Gas 量乘以该块的基础费计算，不含优先费、L1 数据费和运营费。仿真成功也不会开放签名或广播。
 
-如需估算四项费用，向同一构建接口单独提交 `checkBaseFees` 对象。参数使用十进制字符串，两个费率的单位均为 wei/Gas。下列数值仅供本地测试。
+建议先提交 `{"checkBaseFunding":true}` 检查卖币余额和授权。资金充足时，向同一报价的构建接口单独提交 `checkBaseFees` 对象估算四项费用，并比对两次响应的 `executionAdapterVersion` 和 `bindingHash`。若余额或额度不足，费用检查返回 HTTP 422 和 `BASE_V3_SPLIT_FUNDING_REQUIRED`。补充资金或授权后须重新取价。参数使用十进制字符串，两个费率的单位均为 wei/Gas。下列数值仅供本地测试。
 
 ```json
 {"checkBaseFees":{"gasLimit":"600000","maxFeePerGas":"7","maxPriorityFeePerGas":"5"}}

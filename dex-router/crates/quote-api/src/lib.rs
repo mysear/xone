@@ -2201,6 +2201,7 @@ fn failure(e: xone_domain::Error) -> HttpError {
         | "LFJ_NONCE_EXHAUSTED"
         | "LFJ_GAS_UNAVAILABLE"
         | "LFJ_FUNDING_REQUIRED"
+        | "BASE_V3_SPLIT_FUNDING_REQUIRED"
         | "BASE_V3_SPLIT_BINDING_MISMATCH"
         | "LFJ_RECEIPT_BINDING_MISMATCH"
         | "INDEPENDENT_SIMULATION_UNAVAILABLE"

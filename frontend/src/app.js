@@ -642,8 +642,10 @@ async function prepareTrade(reviewFees=false,approvalOnly=null){
   const seq=state.quoteSeq, prepSeq=state.prepareSeq;
   const controller=new AbortController();
   state.prepareAbort=controller;
-  state.baseFundingPending=approvalOnly==='base';
+  const checkBase=approvalOnly==='base' || (reviewFees && reg('Chain').value==='evm:8453');
+  state.baseFundingPending=checkBase;
   const current=()=>seq===state.quoteSeq && prepSeq===state.prepareSeq;
+  const preparing=()=>current() && (!reviewFees || registration.pending===controller);
   if(reviewFees){
     registration.pending=controller;
     registrationControls();
@@ -659,7 +661,7 @@ async function prepareTrade(reviewFees=false,approvalOnly=null){
     const comparisonRows=q.chainKey.startsWith('solana:')
       ? await solanaSingleRouteRows(body,q) : q.executionSelectionHash
         ? await sharedSingleRouteRows(body,q) : await orderedSingleRouteRows(body,q);
-    if (!current() || (reviewFees && registration.pending!==controller)) return;
+    if (!preparing()) return;
     validateQuoteView(q);
     if(q.estimateOnly || !q.quoteId || !q.planHash || !(q.validity?.expiresAtMs>Date.now())) {
       throw new Error('交易报价已失效，请重新获取');
@@ -667,37 +669,49 @@ async function prepareTrade(reviewFees=false,approvalOnly=null){
     state.quote=q;
     modes();
     renderQuote(q,comparisonRows);
-    if(approvalOnly==='base'){
-      if(q.chainKey!=='evm:8453' || templateExpired(q)) throw new Error('请重新获取 Base 交易报价。');
+    let funding;
+    if(checkBase){
+      if(q.chainKey!=='evm:8453' || templateExpired(q)) throw new Error('Base 交易报价已过期或网络不一致，请重新取价。');
       $('preparation').textContent='正在核对 Base 报价区块的卖币余额和授权…';
-      const funding=await request('/v1/quotes/'+encodeURIComponent(q.quoteId)+'/build',{
-        method:'POST',body:JSON.stringify({checkBaseFunding:true}),signal:controller.signal,quoteChainKey:q.chainKey
+      if(reviewFees) reg('Status').textContent=$('preparation').textContent;
+      funding=await request('/v1/quotes/'+encodeURIComponent(q.quoteId)+'/build',{
+        method:'POST',body:JSON.stringify({checkBaseFunding:true}),signal:controller.signal,quoteChainKey:q.chainKey,
+        isCurrent:preparing
       });
-      if(!current() || state.quote!==q) return;
+      if(!preparing() || state.quote!==q) return;
       const required=await baseFundingApproval(funding,q,chain());
-      if(!current() || state.quote!==q) return;
+      if(!preparing() || state.quote!==q) return;
       validateQuoteView(q);
       if(templateExpired(q)) throw new Error('Base 交易报价已过期，请重新取价。');
-      if(!required){
+      if(required){
+        state.baseFunding=funding;
+        const a=funding.callerApproval;
+        $('evmApprovalLegend').textContent='Base 卖币授权不足 · 独立授权调用';
+        $('evmApprovalStatus').textContent='卖币合约 '+a.token+' · 授权对象 '+a.spender+' · 已授权 '+a.observedAllowance+
+          ' · 所需 '+a.requiredInput+'（卖币最小单位）。请复查钱包最新状态。';
+        $('evmApprovalPanel').hidden=false;
+        $('evmApprovalCheck').disabled=false;
+        $('preparation').textContent='已检查报价区块的资金，尚未模拟兑换或估算网络费。';
+        if(reviewFees){
+          registration.pending=null;
+          registrationControls();
+          reg('Status').textContent='Base 卖币授权不足，未复查费用。请在上方复查授权，核对授权回执后重新取价。';
+          $('evmApprovalCheck').focus();
+        }
+        return;
+      }
+      if(!reviewFees){
         $('preparation').textContent='报价区块的卖币余额和授权额度充足。请在 EVM 外部钱包核签面板重新取价并复查费用。';
         return;
       }
-      state.baseFunding=funding;
-      const a=funding.callerApproval;
-      $('evmApprovalLegend').textContent='Base 卖币授权不足 · 独立授权调用';
-      $('evmApprovalStatus').textContent='卖币合约 '+a.token+' · 授权对象 '+a.spender+' · 已授权 '+a.observedAllowance+
-        ' · 所需 '+a.requiredInput+'（卖币最小单位）。请复查钱包最新状态。';
-      $('evmApprovalPanel').hidden=false;
-      $('evmApprovalCheck').disabled=false;
-      $('preparation').textContent='已检查报价区块的资金，尚未模拟兑换或估算网络费。';
-      return;
+      state.baseFundingPending=false;
     }
     if(reviewFees){
       registration.pending=null;
       registrationControls();
       reg('Quote').value=q.quoteId;
       $('preparation').textContent='已获取交易报价，请在 EVM 外部钱包核签面板复查。';
-      await registrationAction(false);
+      await registrationAction(false,funding);
       return;
     }
     if (!requestedV3 && (requestedDirect || useDirectV2(q))) {
@@ -880,7 +894,7 @@ async function prepareTrade(reviewFees=false,approvalOnly=null){
     const priority=solanaPriorityText(prepared);
     $('preparation').textContent=prepared.ready?`账户检查通过 · 观察 slot ${prepared.observedSlot} · 交易费 ${prepared.feeLamports} lamports${priority?' · '+priority:''} · 创建租金 ${prepared.rentLamports||0} lamports${wrapText}${closeText}${tokenFeeText}${intermediateFeeText}${nativeText}${prefundText}${sourcePrefundText}${prepared.sourceAccountCreation?' · 已加入输入WSOL账户创建指令':''}${prepared.accountCreation?' · 已加入收款 ATA 创建指令':''}${prepared.simulation?.success?' · RPC模拟到账 '+prepared.simulation.actualOutput+(prepared.unwrapDestinationSol||prepared.destinationNativeSol?' lamports SOL':''):''} · 待签名，生产独立验证仍未完成`:`账户准备未满足：${(prepared.blockers||[]).join(', ')}。目标账户：${prepared.destinationTokenAccount}`;
   } catch(e) {
-    if (current() && (!reviewFees || registration.pending===controller)) {
+    if (preparing()) {
       // The quote request has finished. Invalidation must not treat its
       // specific error as cancellation by new form input.
       if(reviewFees){
@@ -4086,7 +4100,7 @@ reg('Broadcast').addEventListener('click',async()=>{
   }
 });
 
-async function registrationAction(verify){
+async function registrationAction(verify,funding){
   if(state.baseFundingPending || state.baseFunding){
     reg('Status').textContent='正在检查 Base 授权，请完成复查后重新获取交易报价。';
     return;
@@ -4150,7 +4164,8 @@ async function registrationAction(verify){
     reg('Status').textContent=verify?'正在核验外部签名…':'正在复查交易和费用…';
     sent=true;
     const result=await request('/v1/quotes/'+encodeURIComponent(quoteId)+'/build',{
-      method:'POST',body:JSON.stringify(body),signal:controller.signal,isCurrent:current
+      method:'POST',body:JSON.stringify(body),signal:controller.signal,isCurrent:current,
+      quoteChainKey:funding?chainKey:undefined
     });
     if(!current()) return;
     if(verify && Date.now()>=build.expiresAtMs){
@@ -4178,6 +4193,18 @@ async function registrationAction(verify){
           registrationControls();
         }
       }
+      return;
+    }
+    // Both observations must describe the same call and funds at the same fixed block.
+    if(funding && ['quoteId','quoteKind','quoteViewId','snapshotRef','planHash','executionBindingHash',
+      'costsHash','routeSettlementHash','executionAdapterVersion','binding','bindingHash','transaction',
+      'callerApproval','callerBalance'].some(key=>
+        encodeTransactionTemplate(result[key])!==encodeTransactionTemplate(funding[key]))){
+      clearRegistration('费用复查与 Base 资金检查不一致，请重新取价。');
+      return;
+    }
+    if(funding && templateExpired(quote)){
+      clearRegistration('Base 交易报价已过期，请重新取价。');
       return;
     }
     const preview=evmRegistrationPreview(result,chainKey,quoteId,fees,quote??undefined);

@@ -150,8 +150,15 @@ pub(super) async fn verify(
     let retry = build(api, q, body, StatusCode::OK).await;
     assert_eq!(retry["signedEnvelope"], registered["signedEnvelope"]);
     assert!(crate::signed_binding::saved(api) == saved);
-    crate::signed_binding::check_frontend(api, (req, q), latest, &signed, &checked, &registered)
-        .await;
+    crate::signed_binding::check_frontend(
+        api,
+        (req, q, None),
+        latest,
+        &signed,
+        &checked,
+        &registered,
+    )
+    .await;
     let captured = serde_json::to_string(&*log.lock().unwrap())
         .unwrap()
         .to_ascii_lowercase();

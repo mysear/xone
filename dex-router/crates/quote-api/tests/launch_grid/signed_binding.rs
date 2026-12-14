@@ -67,7 +67,7 @@ pub fn registered(api: &Api, before: &str, signed: &Value, response: &Value) -> 
 // Browser startup may outlast the quote. Finish all live retries first.
 pub async fn check_frontend(
     api: &Api,
-    (request, quote): (&Value, &Value),
+    (request, quote, funding): (&Value, &Value, Option<&Value>),
     build: &Value,
     signed: &Value,
     checked: &Value,
@@ -83,10 +83,13 @@ pub async fn check_frontend(
             .stdin(Stdio::piped())
             .spawn()
             .unwrap();
-        let sample = serde_json::json!({
+        let mut sample = serde_json::json!({
             "options":options, "request":request,
             "quote":quote, "build":build, "signed":signed, "checked":checked, "registered":response
         });
+        if let Some(funding) = funding {
+            sample["funding"] = funding.clone();
+        }
         serde_json::to_writer(child.stdin.take().unwrap(), &sample).unwrap();
         assert!(child.wait().unwrap().success());
     }

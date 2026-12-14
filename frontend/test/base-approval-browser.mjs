@@ -1,4 +1,4 @@
-// Real quotation and funding responses, an isolated read-only wallet, and
+// Real quotation, funding and fee responses, an isolated read-only wallet, and
 // no registration, signature or broadcast endpoint.
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
@@ -16,22 +16,44 @@ const origin='http://127.0.0.1:18494';
 const browser=await chromium.launch({headless:true,channel:process.env.XONE_CHROME_CHANNEL||'chrome'});
 const downloads=[];
 
-async function exercise(config,fault=''){
-  const {quote,build,request,options,provider,now}=await baseApprovalFixture(config);
+function rehash(build){
+  delete build.buildHash;
+  build.buildHash=createHash('sha256').update(encodeTransactionTemplate(build)).digest('hex');
+}
+
+async function exercise(config,fault='',reviewFees=true){
+  const {quote,build,request,options,provider,now,feesRequest,feesBuild}=await baseApprovalFixture(config);
   const {kind,...fields}=request;
+  const sufficient=config.allowance==='sufficient';
+  const endpoint='/v1/quotes/'+quote.quoteId+'/build';
   const page=await browser.newPage({serviceWorkers:'block'});
   page.setDefaultTimeout(8000);
   const unexpected=[],files=[],walletCalls=[];
   const steps=[['GET','/v1/quote-options',null,options],['POST','/v1/quotes',{...fields,mode:kind},quote],
-    ['POST','/v1/quotes/'+quote.quoteId+'/build',{checkBaseFunding:true},build]];
+    ['POST',endpoint,{checkBaseFunding:true},build]];
+  if(reviewFees && sufficient && !['fundingEdit','fundingExpiry'].includes(fault)){
+    assert.deepEqual(feesBuild.binding,build.binding);
+    assert.equal(feesBuild.executionAdapterVersion,build.executionAdapterVersion);
+    assert.equal(feesBuild.quoteId,quote.quoteId);
+    steps.push(['POST',endpoint,feesRequest,feesBuild]);
+  }
   if(fault==='spender')build.callerApproval.spender=fields.caller;
   if(fault==='balance'){
     // Keep the funding report internally consistent to exercise the
     // low-balance message separately from the malformed-spender rejection.
     Object.assign(build.callerBalance,{observedBalance:'0',status:'INSUFFICIENT'});
     build.blockers.splice(-1,0,'CALLER_BALANCE_REQUIRED');
-    delete build.buildHash;
-    build.buildHash=createHash('sha256').update(encodeTransactionTemplate(build)).digest('hex');
+    rehash(build);
+  }
+  // These still look sufficient to the standalone fee preview. They must
+  // match the preceding funding response from the same block as well.
+  if(fault==='binding'){
+    feesBuild.binding.binding_hash=feesBuild.bindingHash=feesBuild.callerApproval.bindingHash='2'.repeat(64);
+    rehash(feesBuild);
+  }
+  if(fault==='allowance'){
+    feesBuild.callerApproval.observedAllowance=String(BigInt(build.callerApproval.observedAllowance)+1n);
+    rehash(feesBuild);
   }
   try{
     await page.clock.setFixedTime(new Date(now));
@@ -88,19 +110,72 @@ async function exercise(config,fault=''){
     await page.fill('#slippageBps',String(fields.slippageBps));
     await page.fill('#maxHops',String(fields.constraints.maxHops));
     for(const id of ['caller','recipient'])await page.fill('#'+id,fields[id]);
-    await page.click('#baseApprovalQuote');
-    await page.waitForFunction(()=>!document.querySelector('#baseApprovalQuote').disabled);
+    if(reviewFees){
+      const fees=feesRequest?.checkBaseFees??{gasLimit:'600000',maxFeePerGas:'7',maxPriorityFeePerGas:'5'};
+      await page.click('#evmRegistration summary');
+      await page.fill('#evmRegGas',fees.gasLimit);
+      await page.fill('#evmRegMaxFee',fees.maxFeePerGas);
+      await page.fill('#evmRegPriority',fees.maxPriorityFeePerGas);
+      if(fault.endsWith('Edit') || fault.endsWith('Expiry')){
+        // Interleave the change after the HTTP response arrives, before
+        // the app consumes its body. Aborting fetch alone cannot save it.
+        await page.evaluate(({fault,end})=>{
+          const text=Response.prototype.text;
+          let builds=0;
+          Response.prototype.text=async function(){
+            const raw=await text.call(this);
+            if(this.url.endsWith('/build') && ++builds===(fault.startsWith('fees')?2:1)){
+              if(fault.endsWith('Expiry'))Date.now=()=>end;
+              else{
+                const field=document.querySelector('#evmRegPriority');
+                field.value='4';
+                field.dispatchEvent(new Event('input',{bubbles:true}));
+              }
+            }
+            return raw;
+          };
+        },{fault,end:quote.validity.expiresAtMs+1000});
+      }
+    }
+    await page.click(reviewFees?'#evmRegFetch':'#baseApprovalQuote');
+    await page.waitForFunction(()=>!document.querySelector('#baseApprovalQuote').disabled &&
+      !document.querySelector('#evmRegFetch').disabled);
     assert.deepEqual(unexpected,[]);
     assert.equal(steps.length,0);
     assert.equal(walletCalls.length,0);
     assert(await page.isDisabled('#downloadButton'));
     assert(await page.isDisabled('#evmRegSign'));
-    if(config.allowance==='sufficient' || fault==='spender' || fault==='balance'){
+    assert(await page.isDisabled('#evmRegVerify'));
+    const status=await page.textContent('#evmRegStatus');
+    const preview=await page.textContent('#evmRegPreview');
+    if(reviewFees && sufficient && !fault){
       assert(await page.isHidden('#evmApprovalPanel'));
-      if(!fault)assert.match(await page.textContent('#preparation'),/授权额度充足/);
-      if(fault==='balance')assert.match(await page.textContent('#preparation'),/卖币余额不足/);
+      assert.equal(await page.inputValue('#evmRegQuote'),quote.quoteId);
+      for(const part of ['已对照当前交易报价',build.transaction.to,fields.recipient,build.executionAdapterVersion,
+        quote.snapshotRef.block.hash,'预估网络费 '+feesBuild.opFees.estimate.totalFee+' wei'])assert(preview.includes(part));
+      const file=page.waitForEvent('download');
+      await page.click('#evmRegDownload');
+      assert.equal(await readFile(await (await file).path(),'utf8'),feesBuild.opFees.estimate.unsignedTransaction);
+      assert.deepEqual(walletCalls,[]);
+      assert.deepEqual(unexpected,[]);
       return;
     }
+    assert.equal(preview,'');
+    assert(await page.isDisabled('#evmRegDownload'));
+    if(sufficient || fault==='spender' || fault==='balance'){
+      assert(await page.isHidden('#evmApprovalPanel'));
+      if(!fault)assert.match(await page.textContent('#preparation'),/授权额度充足/);
+      if(fault==='balance')assert.match(status,/余额不足/);
+      if(['spender','binding','allowance'].includes(fault))assert.match(status,/不一致/);
+      if(fault.endsWith('Expiry'))assert.match(status,/过期/);
+      if(fault.endsWith('Edit')){
+        assert.equal(await page.inputValue('#evmRegPriority'),'4');
+        assert.equal(status,'');
+      }
+      assert.equal(files.length,0);
+      return;
+    }
+    if(reviewFees)assert.match(status,/授权不足/);
     await page.click('#evmApprovalCheck');
     await page.locator('#evmApprovalConsent:enabled').waitFor();
     assert(walletCalls.includes('eth_getProof') && walletCalls.includes('eth_call'));
@@ -127,24 +202,27 @@ async function exercise(config,fault=''){
       assert.equal(pkg.observedAllowance,config.allowance);
       assert.equal(pkg.amount,config.allowance==='0'?build.binding.max_input:'0');
       assert.equal(pkg.executionAdapterVersion,build.executionAdapterVersion);
-      downloads.push(pkg);
+      if(reviewFees)downloads.push(pkg);
     }
     await page.locator('#evmApprovalPanel').waitFor({state:'hidden'});
     assert.equal(files.length,fault?0:1);
     assert.deepEqual(unexpected,[]);
   }catch(error){
     console.error(config,fault,unexpected,steps.length,await page.textContent('#preparation'),
-      await page.textContent('#evmApprovalStatus'));
+      await page.textContent('#evmApprovalStatus'),await page.textContent('#evmRegStatus'));
     throw error;
   }finally{await page.close();}
 }
 
 try{
   for(const slip of [true,false])for(const exactOut of [false,true])for(const reverse of [false,true])
-    for(const allowance of ['0','1'])await exercise({slip,exactOut,reverse,allowance});
-  await exercise({allowance:'sufficient'});
+    for(const allowance of ['0','1','sufficient'])await exercise({slip,exactOut,reverse,allowance});
+  await exercise({allowance:'sufficient'},'',false);
+  await exercise({allowance:'0'},'',false);
   for(const fault of ['spender','balance','account','form','changed','expiry'])await exercise({allowance:'0'},fault);
+  for(const fault of ['binding','allowance','fundingEdit','feesEdit','fundingExpiry','feesExpiry'])
+    await exercise({allowance:'sufficient'},fault);
   assert.equal(downloads.length,16);
   await writeFile(join(process.env.XONE_BASE_APPROVAL_DIR,'downloads.json'),encodeTransactionTemplate(downloads));
-  console.log('Base authorization browser verified 16 unsigned downloads, sufficient funding and 6 rejection cases.');
+  console.log('Base verified 16 approval and 8 unsigned swap downloads, 2 standalone checks and 12 rejection cases.');
 }finally{await browser.close();}

@@ -1212,7 +1212,12 @@ async fn base_rpc_observation(
         0
     };
     let fees = oracle.is_some();
-    let native = if q["kind"] == "EXACT_OUT" {
+    let nonce = wallet
+        .map_or("0x9", |w| w["nonce"].as_str().unwrap())
+        .to_owned();
+    let native = if let Some(w) = wallet {
+        w["nativeBalance"].as_str().unwrap().parse::<u64>().unwrap()
+    } else if q["kind"] == "EXACT_OUT" {
         100_000_000u64
     } else {
         // Covers the L2 execution cap (600000 * 7), but not the total estimate.
@@ -1220,7 +1225,7 @@ async fn base_rpc_observation(
     };
     let data = &build["transaction"]["data"];
     let tx = if fees {
-        json!({"type":"0x2","chainId":"0x2105","nonce":"0x9","gas":"0x927c0","value":"0x0",
+        json!({"type":"0x2","chainId":"0x2105","nonce":nonce,"gas":"0x927c0","value":"0x0",
                "maxFeePerGas":"0x7","maxPriorityFeePerGas":"0x5","from":caller,"to":target,
                "data":data,"accessList":[]})
     } else {
@@ -1308,7 +1313,7 @@ async fn base_rpc_observation(
                     assert_eq!(params[1], json!({"blockHash":hash,"requireCanonical":true}));
                     match method {
                         "eth_getBalance" if params[0] == caller => json!(format!("0x{native:x}")),
-                        "eth_getTransactionCount" if params[0] == caller => json!("0x9"),
+                        "eth_getTransactionCount" if params[0] == caller => json!(nonce),
                         "eth_call" if params[0]["to"] == ORACLE => {
                             let data = &params[0]["data"];
                             assert_eq!(params[0], json!({"from":caller,"to":ORACLE,"data":data}));
@@ -1348,7 +1353,37 @@ async fn base_rpc_observation(
     } else {
         json!({"checkBaseFunding":true})
     };
+    if fees && allowance < required {
+        let error = base_post(
+            &checked,
+            q,
+            request,
+            422,
+            Some("BASE_V3_SPLIT_FUNDING_REQUIRED"),
+        )
+        .await;
+        assert!(fee_calls.lock().unwrap().is_empty());
+        assert_eq!(seen.load(Ordering::Relaxed), 0);
+        server.abort();
+        return (error, None);
+    }
+    let funding = if signed_calls {
+        Some(base_post(&checked, q, json!({"checkBaseFunding":true}), 200, None).await)
+    } else {
+        None
+    };
     let result = base_post(&checked, q, request, 200, None).await;
+    if let Some(observation) = &funding {
+        assert_eq!(observation["callerApproval"]["status"], "SUFFICIENT");
+        for field in [
+            "bindingHash",
+            "transaction",
+            "callerApproval",
+            "callerBalance",
+        ] {
+            assert_eq!(observation[field], result[field]);
+        }
+    }
     if fees {
         let calls = fee_calls.lock().unwrap();
         assert_eq!(calls.len(), 8);
@@ -1361,7 +1396,7 @@ async fn base_rpc_observation(
         assert_eq!(estimate["nativeBalance"], native.to_string());
         assert_eq!(
             estimate["nativeBalanceCoversEstimate"],
-            q["kind"] == "EXACT_OUT"
+            wallet.is_some() || q["kind"] == "EXACT_OUT"
         );
         assert_eq!(estimate["operatorFee"], "50000017");
     }
@@ -1396,7 +1431,18 @@ async fn base_rpc_observation(
         }
     }
     let execution = match signer {
-        Some((key, req)) => verify_base_signed(&checked, req, q, &result, key, &forbidden).await,
+        Some((key, req)) => {
+            verify_base_signed(
+                &checked,
+                req,
+                q,
+                funding.as_ref().unwrap(),
+                &result,
+                key,
+                &forbidden,
+            )
+            .await
+        }
         None => None,
     };
     server.abort();
@@ -1478,6 +1524,7 @@ async fn verify_base_signed(
     api: &Api,
     req: &Value,
     q: &Value,
+    funding: &Value,
     build: &Value,
     key: &secp256k1::SecretKey,
     forbidden: &std::sync::Mutex<Vec<String>>,
@@ -1592,7 +1639,15 @@ async fn verify_base_signed(
     let retry = base_post(api, q, body, 200, None).await;
     assert_eq!(retry["signedEnvelope"], registered["signedEnvelope"]);
     assert!(signed_binding::saved(api) == saved);
-    signed_binding::check_frontend(api, (req, q), build, &signed, &checked, &registered).await;
+    signed_binding::check_frontend(
+        api,
+        (req, q, Some(funding)),
+        build,
+        &signed,
+        &checked,
+        &registered,
+    )
+    .await;
     println!("synthetic Base {}: signed L1 fee {l1}, gross {}, maximum {}, funded {funded}, 7 rejected builds", q["kind"], cost["gross_charge"], cost["maximum_funding"]);
     base_signed_vm::verify(q, &registered, &signed)
 }

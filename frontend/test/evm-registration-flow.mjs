@@ -28,7 +28,7 @@ export function directObservation(chainKey,quoteId,transactionHash,bindingHash,r
 }
 
 export async function checkRegistrationFlow(input,expected,preflight,stage){
-  const {options,request,quote,build,signed,registered}=parseQuoteResponse(input);
+  const {options,request,quote,funding,build,signed,registered}=parseQuoteResponse(input);
   const {kind, ...fields}=request;
   // The transaction endpoint names the original quote's kind "mode".
   const order={...fields,mode:kind};
@@ -37,9 +37,11 @@ export async function checkRegistrationFlow(input,expected,preflight,stage){
   const steps=[
     ['GET','/v1/quote-options',null,options],
     ['POST','/v1/quotes',order,quote],
+    ...(base?[['POST',endpoint,{checkBaseFunding:true},funding]]:[]),
     ['POST',endpoint,{[base?'checkBaseFees':'checkLfjLatest']:fees},build],
     ['POST',endpoint,{[base?'checkBaseSigned':'checkLfjSigned']:{...signed,persistBinding:true}},registered]
   ];
+  const signatureIndex=steps.length-1;
   let index=0,unexpected=false,signing=false,signatures=0,consented=false;
   const policy=await readFile(new URL('../src/registration-policy.js',import.meta.url),'utf8');
   assert(policy.includes('const approved=[];'));
@@ -70,7 +72,7 @@ export async function checkRegistrationFlow(input,expected,preflight,stage){
       }
       const [method,path,body,response]=steps[index]??[];
       if(url.origin===origin && !url.search && req.method()===method && name===path &&
-          req.headers().authorization==='Bearer '+token && (index!==3 || consented) &&
+          req.headers().authorization==='Bearer '+token && (index!==signatureIndex || consented) &&
           (method==='GET' || isDeepStrictEqual(req.postDataJSON(),body))){
         index++;
         return route.fulfill({contentType:'application/json',body:encode(response)});
@@ -142,7 +144,8 @@ export async function checkRegistrationFlow(input,expected,preflight,stage){
     stage('quote and preview');
     await field('Fetch').click();
     await page.waitForFunction(()=>!document.querySelector('#evmRegFetch').disabled);
-    stage(['options request','quote request',unexpected?'build request':'quote validation','preview validation'][index]??'unexpected request');
+    stage(['options request','quote request',unexpected?'build request':'quote validation',
+      ...(base?['funding validation']:[]),'preview validation'][index]??'unexpected request');
     if(index===2 && !unexpected){
       const message=await page.locator('#preparation').innerText();
       // Report only a fixed label, never the Router or wallet message.
@@ -150,7 +153,7 @@ export async function checkRegistrationFlow(input,expected,preflight,stage){
         if(message.includes(label))stage('quote validation '+label);
       }
     }
-    assert(index===3 && !unexpected && !signatures);
+    assert(index===signatureIndex && !unexpected && !signatures);
     assert(await field('Quote').inputValue()===quote.quoteId && await field('Sign').isEnabled());
     assert((await field('Preview').innerText()).includes('已对照当前交易报价'));
     assert(await field('Verify').isDisabled() && !await field('Persist').isChecked());
@@ -159,7 +162,7 @@ export async function checkRegistrationFlow(input,expected,preflight,stage){
     await field('Sign').click();
     await page.waitForFunction(()=>!document.querySelector('#evmRegSign').disabled);
     signing=false;
-    assert(signatures===1 && recheck.complete() && index===3 && !unexpected);
+    assert(signatures===1 && recheck.complete() && index===signatureIndex && !unexpected);
     const signedStatus=await field('Status').innerText();
     assert(signedStatus.includes(reads.head.hash) && signedStatus.includes(BigInt(reads.head.number).toString()));
     assert(await field('Hash').inputValue()===signed.transactionHash);
@@ -169,7 +172,7 @@ export async function checkRegistrationFlow(input,expected,preflight,stage){
     await field('Persist').check();
     assert(await field('Verify').isDisabled() && !await field('Trust').isChecked());
     await field('Trust').check();
-    assert(index===3 && !unexpected);
+    assert(index===signatureIndex && !unexpected);
     consented=true;
     await field('Verify').click();
     await field('History').waitFor({state:'visible'});

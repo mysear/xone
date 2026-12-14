@@ -472,7 +472,9 @@ done
 Base 单池仅支持指定的 WETH/USDC Slipstream 池，需要 Router 单独配置 `api.base_slipstream_execution`。请核对原报价的调用者、收款人、方向和金额。ExactOut 的最高输入可能高于预计支出，核账时以实际支出计算授权扣减。
 
 1. 在主报价表单填好币对、金额、付款人、收款人和滑点。核签面板选择相同网络，填入 Gas 上限、最高单价和优先费上限。费率单位为 wei/Gas。可提前连接浏览器钱包。
-2. 点击「获取报价并复查费用」，页面将请求新交易报价，用这笔报价复查费用并展示交易，等待你核对执行器、付款人、收款人、代币、金额和期限。Base 使用报价区块估算，Avalanche 复查单个节点的最新状态。这一步不会请求钱包签名。
+2. 点击「获取报价并复查费用」，页面将请求新交易报价。请核对执行器、付款人、收款人、代币、金额和期限。这一步不会请求钱包签名。
+   - Base 单池和拆单先检查报价区块的卖币余额及额度。余额不足时请补足后重新取价。额度不足时，页面显示[独立授权操作](#base-slipstream-单池与-v3-拆单授权)，停止费用复查。完成授权后重新点击「获取报价并复查费用」。资金充足时，页面继续用同一报价复查费用，并核对两次构建的执行器版本和交易绑定。
+   - Avalanche 复查单个节点的最新状态。
    - 如需沿用有效报价，可选择当前交易报价，再点击「复查费用与交易」。若仅粘贴同一 Router 上的其他报价 ID，页面没有原报价可供比对，请自行对照原始交易条件。
 3. 选择以下一种签名方式。**不要输入私钥或助记词。** 交易原文可用于广播。签名后请再次确认 Router 地址和交易内容，点击核签才会发给 Router。默认只核签。只有显式勾选登记并核验成功，才会将本次绑定保存到已配置的 Router 日志中。
    - 浏览器钱包支持 `eth_signTransaction` 时，可在取价前点击「连接 EVM 钱包」。当前交易报价的付款人和网络须与钱包匹配。点击「请求钱包仅签名」后，页面先通过钱包节点只读复查，检查通过才会请求签名。请在钱包内再次核对并批准。页面在本地核对交易字段和签名人，核对通过后填入交易哈希和原文。
@@ -499,6 +501,7 @@ Base 单池仅支持指定的 WETH/USDC Slipstream 池，需要 Router 单独配
   export XONE_BASE_APPROVAL_DIR=$(mktemp -d)
   trap 'rm -rf -- "$XONE_BASE_APPROVAL_DIR"' EXIT
   compiler=integration/tools/acceptance/base_execution.cjs
+  export XONE_BASE_FEE_ORACLE="$PWD/integration/tools/acceptance/base_fee_oracle.cjs"
   XONE_BASE_SLIPSTREAM_EXECUTOR_JSON=$(node "$compiler" --compile-slipstream-with-runtime)
   XONE_BASE_SPLIT_EXECUTOR_JSON=$(node "$compiler" --compile-with-runtime)
   export XONE_BASE_SLIPSTREAM_EXECUTOR_JSON XONE_BASE_SPLIT_EXECUTOR_JSON
