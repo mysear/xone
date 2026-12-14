@@ -50,6 +50,10 @@ history:
 
 ## 环境配置与调试
 
+即使落后块数在 `startup.max_tail_blocks` 以内，逐块追赶也要求每个待提交块满足该链的时效限制。解析器核验整段父子关系后，如果首个待提交的中间块已经过期，会直接按已观测的链头重建基线，把跳过的区间登记为历史缺口。仅旧游标过期时仍可逐块追赶。Avalanche 原子结算继续按整组的终块判断时效。
+
+在 `/internal/chains/{chain}/source-status` 查看 `recovery.expired_tail_reanchor_attempts`，或查询 `xone_expired_tail_reanchor_attempts_total`。计数表示因中间块过期而尝试重锚的次数，恢复结果需结合最新发布高度和就绪状态核对。
+
 在线 RPC 解析器可在每个 EVM 链配置中设置 `baseline_attempt_budget_ms`。例如，设为 `15000` 时，一次 HEAD_FIRST 基线采集共用 15 秒。启动时从首次链身份核验开始计时，运行中从重新选取基线开始。切换数据源、重试和状态验证均沿用本次截止时间。省略时沿用原有时限，显式填写时须为正整数毫秒。
 
 初始探测等待和写入会话恢复先行完成。达到采集时限后返回 `BASELINE_ATTEMPT_BUDGET_EXCEEDED`，迟到的结果不得提交。父请求和租约原有的限制仍然有效。写入代次分配及已开始的持久提交沿用各自的超时规则。采集时限不改变状态新鲜度、最终性和就绪条件。

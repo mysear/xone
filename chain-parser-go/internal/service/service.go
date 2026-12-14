@@ -888,6 +888,23 @@ func (s *Service) syncChain(ctx context.Context, ch config.Chain) error {
 			return s.recoverForkFrom(stateCtx, ch, current, nil, &forkObservation{head: head, tail: tail})
 		}
 	}
+	// Staged and sequential reads both publish each intermediate block.
+	// Avalanche settlement publishes a whole group at its final boundary.
+	if tailErr == nil && !settlement && head.Number-published.Number > 1 {
+		first := tail[published.Number+1]
+		if beaconView != nil {
+			first = beaconView.firstAncestor
+		} else if parliaView != nil {
+			first, _ = parliaView.proof.FinalizedAncestor(published.Number + 1)
+		}
+		if expiredPinnedTail(published, head, first, uint64(time.Now().UnixMilli()), s.cfg.Config.MaxBaselineAgeMS(ch.Key)) {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			s.observeExpiredTail(ch.Key)
+			return reanchorHead()
+		}
+	}
 	a, selection, err := s.runtimeScopeAdapter(ctx, ch, current)
 	if err != nil {
 		if errors.Is(err, errHistoricalFactoryRequalificationPending) && tailErr == nil {

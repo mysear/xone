@@ -74,6 +74,16 @@ func (window ParliaWindow) FinalizedReference() domain.BlockRef {
 	return window.references[window.Finalized.Height]
 }
 
+// FinalizedAncestor returns a verified header from the anchor through the
+// finalized block. Later headers in the vote window are not yet finalized.
+func (window ParliaWindow) FinalizedAncestor(height uint64) (domain.BlockRef, bool) {
+	if height < window.Anchor.Height || height > window.Finalized.Height {
+		return domain.BlockRef{}, false
+	}
+	ref, ok := window.references[height]
+	return ref, ok
+}
+
 func (window ParliaWindow) CoversFinalizedReference(block domain.BlockRef) bool {
 	return block.ChainKey == "evm:56" && block.Number <= window.Finalized.Height && window.references[block.Number] == block
 }

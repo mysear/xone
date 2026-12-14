@@ -20,6 +20,7 @@ type beaconOwnerView struct {
 	proof                       *provenance.VerifiedExecutionFinality
 	checkpointAge, finalizedAge uint64
 	hashes                      map[uint64]string
+	firstAncestor               domain.BlockRef
 }
 
 func (s *Service) beaconContext(ctx context.Context, ch config.Chain) (context.Context, *beaconOwnerView, error) {
@@ -112,6 +113,9 @@ func (v *beaconOwnerView) admitTail(ctx context.Context, head, base domain.Block
 		return err
 	}
 	v.hashes = hashes
+	// The backwards walk leaves head at the first unpublished child.
+	// Retain its verified clock only after the full walk was admitted.
+	v.firstAncestor = head
 	return nil
 }
 

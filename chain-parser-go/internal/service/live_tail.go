@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"xone/chain-parser-go/internal/bootstrap"
 	"xone/chain-parser-go/internal/chain/evm"
 	"xone/chain-parser-go/internal/config"
 	"xone/chain-parser-go/internal/domain"
@@ -14,6 +15,15 @@ import (
 )
 
 var errObservedTailFork = errors.New("INGEST_OBSERVED_TAIL_FORK")
+
+// Only call after the entire branch has been pinned. Timestamps on that
+// branch are nondecreasing, so the first block that must be committed is
+// sufficient. A stale cursor alone does not imply that this child is stale.
+func expiredPinnedTail(base, head, first domain.BlockRef, now, maxAge uint64) bool {
+	return head.ChainKey == base.ChainKey && first.Hash != "" && first.Extends(base) &&
+		first.Number < head.Number && first.TimestampMS <= head.TimestampMS &&
+		bootstrap.CheckTimestampMS(first.TimestampMS, now, maxAge) == bootstrap.ErrBaselineTooOld
+}
 
 type tailHeaderReads struct {
 	number func(context.Context, string) (domain.BlockRef, error)

@@ -51,10 +51,19 @@ func (s *Service) writeHistoryMetrics(ctx context.Context, w io.Writer) {
 type scopeRestoreStats struct {
 	mu                                    sync.Mutex
 	attempts, success, failures, rejected uint64
+	expiredTailReanchors                  uint64
 	firstQualified                        bool
 	firstElapsed, lastElapsed             time.Duration
 	targetPools, lastPools                int
 	generation                            uint64
+}
+
+func (s *Service) observeExpiredTail(chain string) {
+	if stats := s.scopeTimings[chain]; stats != nil {
+		stats.mu.Lock()
+		stats.expiredTailReanchors++
+		stats.mu.Unlock()
+	}
 }
 
 func (s *Service) startScopeMetrics(chain string) func(error) {
@@ -116,6 +125,7 @@ func (s *Service) scopeRecoveryStatus(chain string) map[string]any {
 	stats.mu.Lock()
 	defer stats.mu.Unlock()
 	status := map[string]any{"observed": stats.firstQualified, "restore_attempts": stats.attempts, "restore_successes": stats.success, "restore_failures": stats.failures, "old_write_rejections": stats.rejected, "last_restore_ms": stats.lastElapsed.Milliseconds(), "target_scope_pool_count": stats.targetPools, "last_qualified_pool_count": stats.lastPools, "online_generation": stats.generation, "history_blocks_readiness": false}
+	status["expired_tail_reanchor_attempts"] = stats.expiredTailReanchors
 	if stats.firstQualified {
 		status["first_qualified_snapshot_ms"] = stats.firstElapsed.Milliseconds()
 	}
@@ -124,6 +134,7 @@ func (s *Service) scopeRecoveryStatus(chain string) map[string]any {
 func (s *Service) writeRecoveryMetrics(w io.Writer) {
 	for chain, stats := range s.scopeTimings {
 		stats.mu.Lock()
+		fmt.Fprintf(w, "xone_expired_tail_reanchor_attempts_total{chain=%q} %d\n", chain, stats.expiredTailReanchors)
 		fmt.Fprintf(w, "xone_scope_restore_attempts_total{chain=%q} %d\nxone_scope_restore_success_total{chain=%q} %d\nxone_scope_restore_failures_total{chain=%q} %d\nxone_old_scope_write_rejected_total{chain=%q} %d\nxone_target_scope_pool_count{chain=%q} %d\nxone_last_scope_restore_seconds{chain=%q} %.9f\n", chain, stats.attempts, chain, stats.success, chain, stats.failures, chain, stats.rejected, chain, stats.targetPools, chain, stats.lastElapsed.Seconds())
 		if stats.firstQualified {
 			fmt.Fprintf(w, "xone_first_qualified_snapshot_seconds{chain=%q} %.9f\n", chain, stats.firstElapsed.Seconds())

@@ -41,6 +41,30 @@ func parliaTestCommittee(t *testing.T, start byte) (parliaCommittee, []*bls.Secr
 	return committee, signers
 }
 
+func TestParliaFinalizedAncestorBounds(t *testing.T) {
+	window := ParliaWindow{
+		Anchor:     ParliaBlock{Height: 1000},
+		Finalized:  ParliaBlock{Height: 1003},
+		references: make(map[uint64]domain.BlockRef),
+	}
+	for _, height := range []uint64{999, 1000, 1001, 1003, 1004} {
+		window.references[height] = domain.BlockRef{
+			ChainKey: "evm:56", Number: height, TimestampMS: height * 1000,
+			Hash: common.Hash{byte(height)}.Hex(), ParentHash: common.Hash{byte(height - 1)}.Hex(),
+		}
+	}
+	for _, height := range []uint64{1000, 1001, 1003} {
+		if ref, ok := window.FinalizedAncestor(height); !ok || ref != window.references[height] {
+			t.Fatalf("missing finalized header at %d: %+v", height, ref)
+		}
+	}
+	for _, height := range []uint64{999, 1002, 1004} {
+		if ref, ok := window.FinalizedAncestor(height); ok || ref != (domain.BlockRef{}) {
+			t.Fatalf("unexpected header at %d: %+v", height, ref)
+		}
+	}
+}
+
 func TestParliaAnchorRotationPreservesFinality(t *testing.T) {
 	oldAnchor := ParliaBlock{Height: 1000, Hash: common.Hash{1}}
 	newAnchor := ParliaBlock{Height: 2000, Hash: common.Hash{2}}
