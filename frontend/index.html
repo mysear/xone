@@ -309,6 +309,7 @@
     <details id="evmApprovalReceipt" class="card receipt-panel">
       <summary>卖币授权交易核账</summary>
       <p class="details">报价过期或刷新后仍可核账。请切换钱包到授权网络，选择页面下载的未签名授权调用，填写外部钱包实际执行授权的交易哈希。文件仅在本地读取，切勿选择签名文件。</p>
+      <p class="details">若已验签的待打包交易在复查时消失，页面会核对付款账户的交易序号（nonce），必要时从观测区块向前查找最多 16 个区块，止于授权复查块。关闭面板、清除、更换文件或修改哈希将清除本次对照记录。</p>
       <label>原授权调用（JSON）<input id="evmApprovalReceiptFile" type="file" accept=".json,application/json" /></label>
       <p id="evmApprovalReceiptTerms" class="details"></p>
       <label>授权交易哈希<input id="evmApprovalReceiptHash" placeholder="0x…" autocomplete="off" spellcheck="false" /></label>
@@ -319,7 +320,7 @@
         <label>第二节点 RPC 地址<input id="evmApprovalReceiptWitnessUrl" type="url" autocomplete="off" spellcheck="false" maxlength="2048" placeholder="https://…" /></label>
         <label class="auto-refresh"><input id="evmApprovalReceiptFinalized" type="checkbox" autocomplete="off" /> 检查两个节点的 finalized 标签是否已覆盖收录区块（仅限近期交易）</label>
       </fieldset>
-      <label class="auto-refresh"><input id="evmApprovalReceiptConsent" type="checkbox" autocomplete="off" disabled /> <span id="evmApprovalReceiptConsentText">我已核对文件条款，同意向钱包节点发送交易哈希、相关地址和额度查询。仅只读核账，不连接账户、不签名、不广播。</span></label>
+      <label class="auto-refresh"><input id="evmApprovalReceiptConsent" type="checkbox" autocomplete="off" disabled /> <span id="evmApprovalReceiptConsentText">我已核对文件条款，同意向钱包节点发送交易哈希、相关地址、额度和账户 nonce 查询，并按需回查区块。仅只读核账，不连接账户、不签名、不广播。</span></label>
       <button id="evmApprovalReceiptCheck" type="button" disabled>只读核账</button>
       <button id="evmApprovalReceiptClear" type="button" class="secondary">清除</button>
       <p id="evmApprovalReceiptStatus" class="details" role="status"></p>

@@ -4,7 +4,7 @@ import {request,timedPreflight,pinnedReader,tokenQuantity,rpcInteger,validHash,h
 import {encodeBlockTransaction,sameExecutionHeader,checkInclusion} from './evm-block-transactions.js';
 import {evmHeaderHash} from './evm-block-roots.js';
 import {directReceiptFields,directApprovalKey} from './direct-v2-receipt.js?v=direct-v2-allowance';
-import {verifyEvmContractProof,verifyEvmStorageProof} from './evm-account-proof.js?v=direct-v2-proxy';
+import {verifyEvmAccountProof,verifyEvmContractProof,verifyEvmStorageProof} from './evm-account-proof.js?v=direct-v2-proxy';
 import {approvalOpCharges} from './direct-v2-op-fees.js';
 import {opFeeFields} from './v3-op-fees.js';
 import {verifyEvmSigner} from './evm-signer.js';
@@ -116,7 +116,96 @@ async function allowance(provider,pkg,header,check){
   return String(value);
 }
 
-async function inspect(provider,pkg,transactionHash,previous,pair,check){
+// An external wallet chooses the nonce. Carry it only from a signed pending
+// observation returned by this module, never from a file or caller-supplied field.
+const pendingReviews=new WeakMap();
+async function review(provider,pkg,hash,current,previous,dual,finalized){
+  validateApprovalPackage(pkg);
+  verify(validHash(hash));
+  const key=encodeTransactionTemplate(pkg);
+  const saved=pendingReviews.get(previous);
+  if(saved){
+    verify(saved.key===key && saved.hash===hash && saved.nonce===previous.pendingNonce &&
+      previous.transactionHash===hash && previous.chainKey===pkg.chainKey);
+  }else verify(!previous || previous.pendingNonce===undefined && previous.status!=='PENDING');
+  const history={previous:saved?null:previous,pending:saved?.nonce};
+  const result=await timedPreflight(provider,dual?inspectPair:inspect,
+    [pkg,hash,history,dual?finalized:null],Date.now()+30000,current,30000);
+  if(result.pendingNonce!==undefined) pendingReviews.set(result,{key,hash,nonce:result.pendingNonce});
+  return result;
+}
+
+// A missing transaction may simply have dropped out of a node's pending
+// index. Only a proved nonce crossing identifies a block worth inspecting.
+async function inspectDropped(provider,pkg,result,pair,check){
+  const {owner,transaction:{chainId}}=pkg;
+  const floor=BigInt(pkg.blockNumber),expected=BigInt(result.pendingNonce);
+  const {pin,pinHeader}=headerPins();
+  pin(floor,pkg.blockHash);
+  const read=async tag=>{
+    check();
+    const h=await request(provider,'eth_getBlockByNumber',[tag,false]);
+    check();
+    verify(evmHeaderHash(chainId,h)===h.hash && pinHeader(h)>=floor &&
+      (tag==='latest' || h.number===tag) && Array.isArray(h.transactions) &&
+      h.transactions.length<=4096 && h.transactions.every(validHash) &&
+      new Set(h.transactions).size===h.transactions.length && !h.transactions.includes(result.transactionHash));
+    pair?.observe(h);
+    return h;
+  };
+  const canonical=(_,height)=>read('0x'+height.toString(16));
+  const nonceAt=async h=>{
+    const pinned=pinnedReader(provider,h.hash);
+    const [value,proof]=await Promise.all([
+      pinned('eth_getTransactionCount',owner),pinned('eth_getProof',owner,[])
+    ]);
+    check();
+    const nonce=rpcInteger(value);
+    verify(verifyEvmAccountProof(h.stateRoot,owner,proof,{nonce,balance:rpcInteger(proof.balance,256)}));
+    return nonce;
+  };
+  const anchor=async()=>{
+    const header=await request(provider,'eth_getBlockByNumber',['0x'+floor.toString(16),false]);
+    check();
+    verify(rpcInteger(header.number)===floor && header.hash===pkg.blockHash);
+  };
+  await anchor();
+  const head=await read(pair?.common.number??'latest');
+  const height=BigInt(head.number),nonce=await nonceAt(head);
+  Object.assign(result,{headNumber:String(height),headHash:head.hash,
+    accountNonce:String(nonce),nonceConsumed:nonce>expected});
+  let child=head,count=nonce;
+  for(let n=height;count>expected && n>floor && height-n<16n;n--){
+    const parent=await canonical(provider,n-1n);
+    verify(child.parentHash===parent.hash && rpcInteger(child.timestamp)>=rpcInteger(parent.timestamp));
+    const before=await nonceAt(parent);
+    verify(before<=count);
+    if(before<=expected){
+      const {findReplacement}=await import('./direct-v2-replacement.js');
+      const other=await findReplacement(provider,child,
+        {chainId,from:owner,nonce:'0x'+expected.toString(16)},result.transactionHash,check);
+      if(other)result.replacement=other;
+      break;
+    }
+    child=parent;
+    count=before;
+  }
+  return async()=>{
+    const latest=await read('latest'),end=BigInt(latest.number);
+    verify(end>=height && end-height<=16n);
+    if(end>height){
+      verify(await checkDirectAncestry(chainId,provider,head,end,canonical,check)===latest.hash);
+      verify(await nonceAt(latest)===nonce);
+    }
+    for(const block of new Set([child,head])){
+      const again=await read(block.number);
+      verify(sameExecutionHeader(block,again) && same(block.transactions,again.transactions));
+    }
+    await anchor();
+  };
+}
+
+async function inspect(provider,pkg,transactionHash,{previous,pending},pair,check){
   const {chainKey,transaction,owner,spender,token,amount}=pkg,{chainId}=transaction;
   const network=async()=>verify(await request(provider,'eth_chainId')===chainId);
   const read=()=>Promise.all([request(provider,'eth_getTransactionByHash',[transactionHash]),
@@ -139,10 +228,15 @@ async function inspect(provider,pkg,transactionHash,previous,pair,check){
     }else verify(r===null);
   }
   const result={transactionHash,chainKey,reorg};
-  let mined=null;
+  let mined=null,recheckDropped;
   if(r===null){
     verify(tx===null || (tx.blockHash===null && tx.blockNumber===null && tx.transactionIndex===null));
     result.status=reorg?'REORGED':tx===null?'UNSEEN':'PENDING';
+    if(!previous && tx!==null) result.pendingNonce=String(rpcInteger(tx.nonce));
+    if(pending!==undefined && tx===null){
+      result.pendingNonce=pending;
+      recheckDropped=await inspectDropped(provider,pkg,result,pair,check);
+    }
   }else{
     verify(tx && r.transactionHash===transactionHash && r.contractAddress===null &&
       r.from===owner && r.to===token && r.type===tx.type && validHash(r.blockHash) &&
@@ -195,6 +289,7 @@ async function inspect(provider,pkg,transactionHash,previous,pair,check){
   }
   async function recheck(){
     check();
+    if(recheckDropped)await recheckDropped();
     const [lastTx,lastReceipt]=await read();
     verify(same(tx,lastTx) && same(r,lastReceipt));
     if(prior){
@@ -210,14 +305,13 @@ async function inspect(provider,pkg,transactionHash,previous,pair,check){
 }
 
 export async function reviewApprovalReceipt(provider,pkg,hash,current,previous=null){
-  validateApprovalPackage(pkg);
-  verify(validHash(hash));
-  return timedPreflight(provider,inspect,[pkg,hash,previous,null],Date.now()+30000,current,30000);
+  return review(provider,pkg,hash,current,previous,false);
 }
 
 // Each node proves inclusion and reads allowance at the same pinned head.
 // Never combine an execution result from one fork with allowance from another.
-async function inspectPair(providers,pkg,hash,previous,finalized,check){
+async function inspectPair(providers,pkg,hash,history,finalized,check){
+  const {previous}=history;
   const chainId=pkg.transaction.chainId;
   const {pinHeader,pin}=headerPins();
   const anchorHeight=BigInt(pkg.blockNumber);
@@ -263,7 +357,7 @@ async function inspectPair(providers,pkg,hash,previous,finalized,check){
   const pair={common,observe};
   const [left,right]=await Promise.all(providers.map(async p=>{
     await canonical(p,low);
-    return inspect(p,pkg,hash,previous,pair,check);
+    return inspect(p,pkg,hash,history,pair,check);
   }));
   check();
   verify(left.seen===right.seen && left.receipt===right.receipt &&
@@ -307,8 +401,7 @@ async function inspectPair(providers,pkg,hash,previous,finalized,check){
 }
 
 export async function reviewApprovalWitness(primary,witness,pkg,hash,current,previous=null,finalized=false){
-  validateApprovalPackage(pkg);
-  verify(validHash(hash) && typeof finalized==='boolean' && primary!==witness &&
+  verify(typeof finalized==='boolean' && primary!==witness &&
     [primary,witness].every(p=>typeof p?.request==='function'));
-  return timedPreflight([primary,witness],inspectPair,[pkg,hash,previous,finalized],Date.now()+30000,current,30000);
+  return review([primary,witness],pkg,hash,current,previous,true,finalized);
 }

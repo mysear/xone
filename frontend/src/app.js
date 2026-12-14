@@ -2315,7 +2315,20 @@ function approvalReceiptText(r){
     if(!r.witness) lines.push('额度观测区块 '+r.headNumber+' · '+r.headHash);
     if(r.allowanceChanged) lines.push('观测额度与本次授权目标不一致，请核对同块及后续操作。');
     if(r.status==='REVERTED') lines.push('本次调用未设置额度，执行费仍会扣除。');
-  }else lines.push('尚无法确认授权结果，请稍后重查，勿重复提交。');
+  }else{
+    if(r.pendingNonce!==undefined) lines.push('已核验待打包交易的签名 · nonce '+r.pendingNonce);
+    if(r.accountNonce!==undefined){
+      if(!r.witness) lines.push('观测区块 '+r.headNumber+' · '+r.headHash);
+      lines.push('付款账户当前 nonce '+r.accountNonce);
+      if(r.replacement){
+        lines.push('已核验同一付款人的同 nonce 替换交易 '+r.replacement.transactionHash,
+          '替换交易收录区块 '+r.replacement.blockNumber+' · '+r.replacement.blockHash,
+          '替换交易的用途和授权结果需另行核对。');
+      }else if(r.nonceConsumed) lines.push('原 nonce 已消耗，本次回查未能确认替换交易。');
+      else lines.push('观测区块中原 nonce 尚未消耗。');
+    }
+    lines.push('尚无法确认授权结果，请稍后重查，勿重复提交。');
+  }
   lines.push((r.witness?'双节点一致不能证明独立故障域或主网最终性。':'单节点结果不能证明最终性。')+
     '继续授权或兑换前请重新取价并复查实际额度。');
   return lines.join('\n');
@@ -2356,7 +2369,7 @@ function bindApprovalReceipt(){
       finalized.checked=false;
     }
     consentText.textContent=dual.checked
-      ?'我已核对文件条款和第二节点地址，同意向两个节点发送交易哈希、相关地址和额度查询。仅只读核账，不连接账户、不签名、不广播。'
+      ?'我已核对文件条款和第二节点地址，同意向两个节点发送交易哈希、相关地址、额度和账户 nonce 查询，并按需回查区块。仅只读核账，不连接账户、不签名、不广播。'
       :singleText;
     reset();
   }
@@ -2428,7 +2441,9 @@ function bindApprovalReceipt(){
         ?await item.witness(provider,receiptWitness(witness,attempt.controller.signal),item.pkg,id,current,previous,coverage)
         :await item.review(provider,item.pkg,id,current,previous);
       if(!current()) return attempt.cancel();
-      if(result.status==='SUCCESS'||result.status==='REVERTED') previous=result;
+      // Keep the original verified object. Inclusion history takes precedence
+      // over a later pending observation when checking a possible reorg.
+      if(result.status==='SUCCESS'||result.status==='REVERTED'||(!previous && result.status==='PENDING')) previous=result;
       reset(approvalReceiptText(result));
     }catch{
       if(active===attempt) reset(enabled

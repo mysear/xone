@@ -49,7 +49,7 @@ const layouts=new Map([
     '0xded3b9a8dbedc2f9cb725b55d0e686a81e6d06dc','0x24c6e8b8e0aaea31861e014c15e9da1564402d3512eb474d46def8e8bb2b2259']]
 ]);
 
-function allowanceState({chainKey,token,spender},value,height){
+function allowanceState({chainKey,token,spender},value,height,nonce='0x4'){
   // Base and Optimism deploy distinct WETH runtimes at the same address.
   const [index,hash,implementation,logicHash]=chainKey==='evm:10' && token===baseTokens.weth?
     [4,'0x779bbf2a738ef09d961c945116197e2ac764c1b39304b2b4418cd4e42668b173']:
@@ -63,9 +63,9 @@ function allowanceState({chainKey,token,spender},value,height){
   }
   // A distinct unrelated account keeps proofs from adjacent roots non-interchangeable.
   contracts.push(['0x0000000000000000000000000000000000000040',[[word(1),height]],'0x6000']);
-  const trie=accountState(u,owner,'0x4',1000000n,contracts);
+  const trie=accountState(u,owner,nonce,1000000n,contracts);
   return {stateRoot:trie.stateRoot,value:word(value),proof(address,keys){
-    const account=[trie.sell,trie.buy].find(a=>a.address===address);
+    const account=[trie.proof,trie.sell,trie.buy].find(a=>a.address===address);
     assert(account);
     const storageProof=keys.map(key=>{
       const entry=account.storageProof.find(row=>row.key===key);
@@ -92,13 +92,15 @@ function seal(chain,b,txs,rows){
 export function ledger(pkg=approval(),fault=''){
   const {token,spender,amount,transaction:{chainId,data}}=pkg;
   assert.equal(pkg.owner,owner);
-  const key=fault==='signer'?new u.SigningKey(u.id('other local fixture')):signer;
+  const replaced=['replacement','forgedReplacement'].includes(fault);
+  const tracking=replaced || fault==='unspent';
+  const key=fault==='signer'||fault==='forgedReplacement'?new u.SigningKey(u.id('other local fixture')):signer;
   const type=fault==='legacy'||fault==='unprotected'?0:fault==='type1'?1:2;
   const network=Number(chainId);
   const accessList=type===1?[{address:token,storageKeys:[word(12)]}]:[];
   const body={type,chainId:fault==='unprotected'?0:network,nonce:3,
     ...(type===2?{maxPriorityFeePerGas:2,maxFeePerGas:9}:{gasPrice:5}),
-    gasLimit:80000,to:token,value:0,data:fault==='input'?abi.encodeFunctionData('approve',[spender,12]):data,
+    gasLimit:80000,to:token,value:0,data:fault==='input'||replaced?abi.encodeFunctionData('approve',[spender,12]):data,
     ...(type!==0?{accessList}:{})};
   const signature=key.signDigest(u.keccak256(u.serializeTransaction(body)));
   const wire=u.serializeTransaction(body,signature),hash=u.keccak256(wire);
@@ -108,17 +110,30 @@ export function ledger(pkg=approval(),fault=''){
   // On re-inclusion the same signed call belongs to its child.
   const sibling={number:quantity(first),parentHash:pkg.blockHash,timestamp:quantity(time),
     baseFeePerGas:'0x3',gasLimit:quantity(30000000),gasUsed:'0x0',stateRoot:word(57),transactions:[]};
+  const prior=tracking?allowanceState(pkg,pkg.observedAllowance,first,'0x3'):null;
+  if(prior)sibling.stateRoot=prior.stateRoot;
   seal(network,sibling,[],[]);
-  const moved=fault==='reincluded',height=moved?first+1n:first;
+  const moved=fault==='reincluded'||tracking,height=moved?first+1n:first;
   const shared={from:owner,to:token,type:quantity(type),transactionIndex:op?'0x1':'0x0',blockNumber:quantity(height)};
   const v=type!==0?signature.recoveryParam:u.parseTransaction(wire).v;
   const tx={...shared,hash,chainId:quantity(body.chainId),input:body.data,nonce:'0x3',gas:quantity(body.gasLimit),value:'0x0',
     ...(type!==0?{accessList}:{}),...(type===2?{maxPriorityFeePerGas:'0x2',maxFeePerGas:'0x9'}:{}),
     gasPrice:'0x5',r:signature.r,s:signature.s,v:quantity(v)};
+  // The original pending wire and the same-nonce transaction in the block
+  // are independently signed. No transaction fields come from a claimed nonce.
+  let pending=tx;
+  if(replaced){
+    const original={...body,data};
+    const sig=signer.signDigest(u.keccak256(u.serializeTransaction(original)));
+    pending={...tx,input:data,r:sig.r,s:sig.s,v:quantity(sig.recoveryParam),
+      hash:u.keccak256(u.serializeTransaction(original,sig))};
+    assert.notEqual(pending.hash,hash);
+  }
+  const granted=replaced?12:amount;
   const event=abi.encodeEventLog(abi.getEvent('Approval'),[owner,fault==='spender'?token:spender,
-    fault==='amount'?100:amount]);
+    fault==='amount'?100:granted]);
   const reverted=fault==='revert';
-  const value=reverted?pkg.observedAllowance:amount;
+  const value=reverted?pkg.observedAllowance:granted;
   const mined=allowanceState(pkg,value,height);
   const latest=allowanceState(pkg,fault==='changed'?17:value,height+1n);
   const log={...event,address:token,logIndex:'0x0',removed:false,transactionHash:hash,
@@ -144,21 +159,21 @@ export function ledger(pkg=approval(),fault=''){
     stateRoot:latest.stateRoot,gasUsed:'0x0',transactions:[]};
   seal(network,head,[],[]);
   const allowance=abi.encodeFunctionData('allowance',[owner,spender]);
-  const state={hash,block,head,tx,row,mode:'mined',canonical:'original',priorReads:0,reads:[],unexpected:[],async request({method,params}){
+  const state={hash:pending.hash,block,head,tx,row,mode:tracking?'pending':'mined',canonical:'original',priorReads:0,reads:[],unexpected:[],async request({method,params}){
     state.reads.push(method);
     const [arg,option]=params;
     if(method==='eth_chainId')return chainId;
     if(method==='eth_getTransactionByHash'||method==='eth_getTransactionReceipt'){
-      assert.equal(arg,hash);
+      assert.equal(arg,pending.hash);
       if(state.mode==='absent')return null;
       if(method==='eth_getTransactionReceipt')return state.mode==='pending'?null:row;
-      if(state.mode==='pending')return {...tx,blockNumber:null,blockHash:null,transactionIndex:null};
+      if(state.mode==='pending')return {...pending,blockNumber:null,blockHash:null,transactionIndex:null};
       return tx;
     }
     if(method==='eth_getBlockByNumber'){
       if(arg==='0x0')return state.genesis;
       if(arg===state.anchor.number)return state.anchor;
-      if(arg==='latest')return state.tip;
+      if(arg==='latest')return tracking && (state.mode==='pending'||fault==='unspent')?sibling:state.tip;
       if(arg==='finalized')return state.finalized;
       if(arg===head.number)return head;
       if(state.extensions.has(arg))return state.extensions.get(arg);
@@ -170,16 +185,26 @@ export function ledger(pkg=approval(),fault=''){
       assert.equal(arg,block.number);
       return option?{...block,transactions}:block;
     }
+    if(method==='eth_getBlockByHash'){
+      assert.equal(arg,block.hash);
+      assert.equal(option,true);
+      return structuredClone({...block,transactions});
+    }
     if(method==='eth_getBlockReceipts'){
       assert.equal(arg,block.hash);
       return rows;
     }
-    if(method==='eth_call'||method==='eth_getProof'){
-      const pin=method==='eth_call'?option:params[2];
+    if(method==='eth_call'||method==='eth_getProof'||method==='eth_getTransactionCount'){
+      const pin=method==='eth_getProof'?params[2]:option;
       assert.equal(pin.requireCanonical,true);
-      if(![head.hash,block.hash,...Array.from(state.extensions.values(),b=>b.hash)].includes(pin.blockHash) && fault!=='pin')
+      if(!(tracking && pin.blockHash===sibling.hash) &&
+        ![head.hash,block.hash,...Array.from(state.extensions.values(),b=>b.hash)].includes(pin.blockHash) && fault!=='pin')
         throw Object.assign(Error('unknown block'),{code:-32000});
-      const snapshot=pin.blockHash===block.hash?mined:latest;
+      const snapshot=pin.blockHash===sibling.hash?prior:pin.blockHash===block.hash?mined:latest;
+      if(method==='eth_getTransactionCount'){
+        assert.equal(arg,owner);
+        return snapshot.proof(arg,[]).nonce;
+      }
       if(method==='eth_getProof')return snapshot.proof(arg,option);
       assert.equal(arg.to,token);
       assert.equal(arg.data,allowance);

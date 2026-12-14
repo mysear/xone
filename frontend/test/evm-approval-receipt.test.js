@@ -20,6 +20,98 @@ const file=process.env.XONE_APPROVAL_RECEIPT_INPUT;
 const review=(node,pkg,previous)=>reviewApprovalReceipt(node,pkg,node.hash,()=>true,previous);
 const witness=(a,b,pkg,previous=null,finalized=true)=>
   reviewApprovalWitness(a,b,pkg,a.hash,()=>true,previous,finalized);
+
+test('a dropped approval needs a verified pending nonce and a proved same-signer replacement',{skip:!file},async()=>{
+  const {approval,ledger}=await import('./evm-approval-receipt-fixture.mjs');
+  for(const network of [1,56,31337,8453,10]){
+    const pkg=approval(network),a=ledger(pkg,'replacement'),b=ledger(pkg,'replacement');
+    const pending=await review(a,pkg);
+    assert.equal(pending.status,'PENDING');
+    assert.equal(pending.pendingNonce,'3');
+    a.mode=b.mode='absent';
+    const unknown=await review(a,pkg);
+    assert.equal(unknown.status,'UNSEEN');
+    assert.equal(unknown.pendingNonce,undefined);
+    assert.equal(unknown.replacement,undefined);
+    assert(!a.reads.includes('eth_getBlockByHash'));
+    const expected={transactionHash:a.block.transactions.at(-1),blockHash:a.block.hash,
+      blockNumber:String(BigInt(a.block.number))};
+    assert.notEqual(expected.transactionHash,a.hash);
+    const single=await review(a,pkg,pending);
+    const dual=await witness(a,b,pkg,single);
+    for(const result of [single,dual]){
+      assert.equal(result.status,'UNSEEN');
+      assert.equal(result.pendingNonce,'3');
+      assert.equal(result.accountNonce,'4');
+      assert.equal(result.nonceConsumed,true);
+      assert.deepEqual(result.replacement,expected);
+      assert.equal(result.currentAllowance,undefined);
+    }
+    assert.equal(dual.coverage,null);
+    assert.equal(dual.checkpoint,null);
+  }
+});
+
+test('dropped approval distinguishes an available nonce from a crossing outside the search window',{skip:!file},async()=>{
+  const {approval,ledger}=await import('./evm-approval-receipt-fixture.mjs');
+  const pkg=approval(1);
+  const a=ledger(pkg,'unspent'),b=ledger(pkg,'unspent');
+  const pending=await witness(a,b,pkg);
+  a.mode=b.mode='absent';
+  const free=await witness(a,b,pkg,pending);
+  assert.equal(free.status,'UNSEEN');
+  assert.equal(free.accountNonce,'3');
+  assert.equal(free.nonceConsumed,false);
+  assert.equal(free.replacement,undefined);
+  assert(!a.reads.includes('eth_getBlockByHash'));
+  const node=ledger(pkg,'replacement');
+  node.mode='absent';
+  node.extend(14); // The crossing is the sixteenth candidate.
+  const last=await review(node,pkg,free);
+  assert.equal(last.replacement.transactionHash,node.block.transactions[0]);
+  node.extend();
+  node.reads.length=0;
+  const stale=await review(node,pkg,last);
+  assert.equal(stale.nonceConsumed,true);
+  assert.equal(stale.replacement,undefined);
+  assert(!node.reads.includes('eth_getBlockByHash'));
+});
+
+test('a dropped approval rejects invented history, conflicting nodes and corrupted replacement evidence',{skip:!file},async()=>{
+  const {approval,ledger}=await import('./evm-approval-receipt-fixture.mjs');
+  const pkg=approval(1),node=ledger(pkg,'replacement');
+  const pending=await review(node,pkg);
+  node.mode='absent';
+  await assert.rejects(review(node,pkg,{...pending}));
+  await assert.rejects(review(node,{...pkg,quoteId:'aa'.repeat(32)},pending));
+  await assert.rejects(review(ledger(pkg,'legacy'),pkg,pending));
+  const forged=ledger(pkg,'forgedReplacement');
+  forged.mode='absent';
+  await assert.rejects(review(forged,pkg,pending));
+  assert(forged.reads.includes('eth_getBlockByHash'));
+  const fork=ledger(pkg,'replacement');
+  fork.mode='absent';
+  fork.forkHead();
+  await assert.rejects(witness(node,fork,pkg,pending));
+  for(const method of ['eth_getProof','eth_getTransactionCount','eth_getBlockByHash','eth_getBlockReceipts']){
+    const bad=ledger(pkg,'replacement'),read=bad.request;
+    bad.mode='absent';
+    let changed=false;
+    bad.request=async req=>{
+      const result=structuredClone(await read(req));
+      if(req.method!==method)return result;
+      changed=true;
+      if(method==='eth_getProof')result.accountProof[0]='0x80';
+      if(method==='eth_getTransactionCount')return '0x5';
+      if(method==='eth_getBlockByHash')result.transactions[0].input='0x';
+      if(method==='eth_getBlockReceipts')result[0].status='0x0';
+      return result;
+    };
+    await assert.rejects(witness(node,bad,pkg,pending),undefined,method);
+    assert(changed,method);
+  }
+});
+
 test('standard V3 external approvals bind Ethereum reset and grant calls',{skip:!file},async()=>{
   const {approval,ledger}=await import('./evm-approval-receipt-fixture.mjs');
   const executionAdapterVersion='uniswap-v3-swap-router/2';

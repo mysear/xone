@@ -154,5 +154,59 @@ try{
   assert(!await field('WitnessEnabled').isChecked() && !await field('Finalized').isChecked());
   assert.equal(await status.textContent(),'');
   assert.deepEqual([...node.unexpected,...peer.unexpected,...unexpected],[]);
-  console.log('Expired approval: single and dual reads, reorg, allowance proofs, finalized coverage, divergence and cancellation passed.');
+  // The file contains no signed nonce. Only a remembered pending signature
+  // can link a later missing transaction to an authenticated replacement.
+  hold=null;
+  await page.click('#evmApprovalReceipt summary');
+  for(const dual of [false,true]){
+    node=ledger(ethereum,'replacement');
+    peer=ledger(ethereum,'replacement');
+    const other=node.block.transactions.at(-1);
+    assert.notEqual(other,node.hash);
+    await upload(ethereum);
+    await field('Terms').filter({hasText:ethereum.chainKey}).waitFor();
+    await field('Hash').fill(node.hash);
+    if(dual){
+      await field('WitnessEnabled').check();
+      await url.fill(endpoint);
+    }
+    node.mode=peer.mode='pending';
+    assert((await query('PENDING')).includes('nonce 3'));
+    node.mode=peer.mode='absent';
+    const replaced=await query('同 nonce 替换交易');
+    assert(replaced.includes('UNSEEN') && replaced.includes(other) && replaced.includes(node.block.hash));
+    assert(!replaced.includes('授权交易成功') && replaced.includes('勿重复提交'));
+    assert.equal(replaced.includes('双节点复核一致'),dual);
+    assert(node.reads.includes('eth_getProof'));
+    assert.equal(peer.reads.includes('eth_getProof'),dual);
+    await field('Hash').fill('');
+    await field('Hash').fill(node.hash);
+    assert(!(await query('UNSEEN')).includes(other));
+    node.mode=peer.mode='pending';
+    await query('PENDING');
+    await field('Clear').click();
+    await upload(ethereum);
+    await field('Terms').filter({hasText:ethereum.chainKey}).waitFor();
+    await field('Hash').fill(node.hash);
+    node.mode=peer.mode='absent';
+    assert(!(await query('UNSEEN')).includes(other));
+    assert.deepEqual([...node.unexpected,...peer.unexpected,...unexpected],[]);
+    await field('Clear').click();
+  }
+  // A consumed nonce outside the search window must not name a replacement.
+  for(const [fault,text] of [['unspent','尚未消耗'],['replacement','未能确认替换交易']]){
+    node=ledger(ethereum,fault);
+    await upload(ethereum);
+    await field('Terms').filter({hasText:ethereum.chainKey}).waitFor();
+    await field('Hash').fill(node.hash);
+    await query('PENDING');
+    node.mode='absent';
+    if(fault==='replacement')node.extend(16);
+    const missing=await query(text);
+    assert(missing.includes('UNSEEN') && !missing.includes('替换交易收录区块'));
+    if(fault==='replacement')assert(!missing.includes(node.block.transactions.at(-1)));
+    assert.deepEqual([...node.unexpected,...unexpected],[]);
+    await field('Clear').click();
+  }
+  console.log('Expired approval: single and dual reads, replacement, reorg, allowance proofs, finalized coverage, divergence and cancellation passed.');
 }finally{await browser.close();}
