@@ -14,6 +14,8 @@ use std::time::Duration;
 use tokio::time::Instant;
 use xone_config::Chain;
 use xone_domain::{err, hash, scope_hash, Amount, BlockRef, Result, Snapshot, SnapshotRef};
+#[path = "baseline_selection.rs"]
+pub(crate) mod baseline_selection;
 pub const TOKEN_PROGRAM: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
 pub const CPMM_PROGRAM: &str = "CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C";
 pub(crate) const MAX_ACCOUNT_SHARDS: usize = 32;
@@ -319,7 +321,7 @@ impl Rpc {
         ch: &Chain,
         recorder: Option<&Recorder>,
     ) -> Result<Snapshot> {
-        self.select_current_baseline(ch, recorder, None, None, |_, _| Ok(()))
+        self.select_current_baseline(ch, recorder, None, None, None, |_, _| Ok(()))
             .await
     }
     pub(crate) async fn select_current_baseline(
@@ -328,18 +330,32 @@ impl Rpc {
         recorder: Option<&Recorder>,
         previous_finalized: Option<&BlockRef>,
         deadline: Option<Instant>,
+        selection: Option<&baseline_selection::Selection>,
         admit: impl Fn(&Snapshot, Option<u64>) -> Result<()>,
     ) -> Result<Snapshot> {
         check_confirmation(ch)?;
         let committed_floor = previous_finalized
             .filter(|block| block.chain_key == ch.key && ch.confirmation_tag == "finalized")
             .map(|block| block.number_or_slot);
+        let selection = match selection {
+            Some(stats) if stats.matches(ch)? => Some(stats),
+            _ => None,
+        };
+        let plan = selection.map(|stats| stats.plan()).transpose()?;
         let mut last = err("NO_HEALTHY_PROVIDER");
-        for (index, url) in ch.rpc_urls.iter().enumerate() {
+        for index in 0..ch.rpc_urls.len() {
+            let (provider, budget) = plan.as_ref().map_or(
+                (index, baseline_selection::Budget::Equal),
+                |attempts| attempts[index],
+            );
+            let url = &ch.rpc_urls[provider];
+            let started = Instant::now();
             let remaining_providers = ch.rpc_urls.len() - index;
             let attempt_deadline = deadline
                 .filter(|_| remaining_providers > 1)
-                .map(|end| provider_deadline(end, remaining_providers));
+                .map(|end| {
+                    budget.deadline(started, end, provider_deadline(end, remaining_providers))
+                });
             let mut reader = BaselineReader {
                 max_bytes: self.max_bytes,
                 min_shard_slot: committed_floor,
@@ -352,41 +368,29 @@ impl Rpc {
                     sequences: vec![],
                 },
             };
-            match reader.current_baseline(ch).await {
-                Ok((snapshot, parent_slot)) => {
-                    // Record a completed read only if the decoded state belongs to
-                    // the same bank, and let another provider supply a valid read.
-                    if let Err(error) = snapshot.validate(&ch.owner_service, ch.assignment_version)
-                    {
-                        last = error;
-                        continue;
-                    }
-                    if let Err(error) = admit(&snapshot, parent_slot) {
-                        last = error;
-                        continue;
-                    }
-                    let slot = snapshot.reference.block.number_or_slot;
-                    let ancestor = if let Some(previous) =
-                        previous_finalized.filter(|previous| slot > previous.number_or_slot)
-                    {
-                        let Some(parent) = parent_slot.filter(|parent| *parent < slot) else {
-                            last = err("BLOCK_PARENT_SLOT_INVALID");
-                            continue;
-                        };
-                        (parent > previous.number_or_slot).then_some(previous)
-                    } else {
-                        None
-                    };
-                    if let Some(previous) = ancestor {
-                        match reader.check_finalized_ancestor(ch, previous).await {
-                            Ok(()) => {}
-                            Err(error) if error.0.starts_with("SOURCE_WAL_") => return Err(error),
-                            Err(error) => {
-                                last = error;
-                                continue;
-                            }
-                        }
-                    }
+            let read = async {
+                let (snapshot, parent_slot) = reader.current_baseline(ch).await?;
+                snapshot.validate(&ch.owner_service, ch.assignment_version)?;
+                admit(&snapshot, parent_slot)?;
+                let slot = snapshot.reference.block.number_or_slot;
+                let ancestor = if let Some(previous) =
+                    previous_finalized.filter(|previous| slot > previous.number_or_slot)
+                {
+                    let parent = parent_slot
+                        .filter(|parent| *parent < slot)
+                        .ok_or_else(|| err("BLOCK_PARENT_SLOT_INVALID"))?;
+                    (parent > previous.number_or_slot).then_some(previous)
+                } else {
+                    None
+                };
+                if let Some(previous) = ancestor {
+                    reader.check_finalized_ancestor(ch, previous).await?;
+                }
+                Ok::<_, xone_domain::Error>((snapshot, ancestor))
+            }
+            .await;
+            match read {
+                Ok((snapshot, ancestor)) => {
                     if let BaselineInput::Network {
                         recorder: Some(recorder),
                         sequences,
@@ -403,10 +407,23 @@ impl Rpc {
                             )
                             .await?;
                     }
+                    // Never credit a cancelled/incomplete WAL read, nor a late
+                    // response whose synchronous validation crossed the deadline.
+                    if let Some(stats) = selection {
+                        let now = Instant::now();
+                        if deadline.is_some_and(|end| now < end) {
+                            stats.succeeded(provider, now.duration_since(started))?;
+                        }
+                    }
                     return Ok(snapshot);
                 }
                 Err(e) if e.0.starts_with("SOURCE_WAL_") => return Err(e),
-                Err(e) => last = e,
+                Err(e) => {
+                    if let Some(stats) = selection {
+                        stats.failed(provider)?;
+                    }
+                    last = e;
+                }
             }
         }
         Err(last)

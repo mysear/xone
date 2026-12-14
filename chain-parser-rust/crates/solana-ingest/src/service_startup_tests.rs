@@ -18,6 +18,7 @@ struct Provider {
     parent_hash_of_100: Arc<AtomicU8>,
     parent_of_103: Arc<AtomicU64>,
     genesis_calls: Arc<AtomicU64>,
+    genesis_delay_ms: Arc<AtomicU64>,
     account_reads: Arc<AtomicU64>,
     unavailable_calls: Arc<AtomicU64>,
     resume: Arc<tokio::sync::Semaphore>,
@@ -49,6 +50,10 @@ async fn rpc_reply(State(p): State<Provider>, Json(q): Json<Value>) -> axum::res
         p.genesis_calls.fetch_add(1, Ordering::AcqRel);
         if p.fault.load(Ordering::Acquire) == 3 {
             p.resume.acquire().await.unwrap().forget();
+        }
+        let delay = p.genesis_delay_ms.load(Ordering::Acquire);
+        if delay > 0 {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
         }
     }
     let slot = p.slot.load(Ordering::Acquire);
@@ -181,6 +186,7 @@ async fn serve_provider(
         parent_hash_of_100: Arc::new(AtomicU8::new(71)),
         parent_of_103: Arc::new(AtomicU64::new(100)),
         genesis_calls: Arc::new(AtomicU64::new(0)),
+        genesis_delay_ms: Arc::new(AtomicU64::new(0)),
         account_reads: Arc::new(AtomicU64::new(0)),
         unavailable_calls: Arc::new(AtomicU64::new(0)),
         resume: Arc::new(tokio::sync::Semaphore::new(0)),
@@ -546,6 +552,187 @@ async fn rust_partial_startup_isolates_rpc_failure_in_both_orders_and_tick_recov
             std::fs::remove_dir_all(path).unwrap();
         }
     }
+}
+
+#[tokio::test]
+async fn baseline_rpc_selection_uses_qualified_reads_and_can_recover() {
+    for budget in [None, Some(10_000)] {
+        let (mut chain, slow, slow_task) = provider("selection", 0, 70).await;
+        slow.genesis_delay_ms.store(500, Ordering::Release);
+        let (backup, fast, fast_task) = provider("selection", 0, 70).await;
+        chain.rpc_urls.extend(backup.rpc_urls);
+        chain.baseline_attempt_budget_ms = budget;
+        let (mut cfg, path) = configuration(vec![chain.clone()]);
+        cfg.config.startup.max_baseline_age_ms = 120_000;
+        cfg.config.journal.request_timeout_ms = 10_000;
+        cfg.token = "selection-fixture".into();
+        let parser = Parser::new(cfg).unwrap();
+        let advance = |slot| {
+            for node in [&slow, &fast] {
+                node.slot.store(slot, Ordering::Release);
+            }
+        };
+        let calls = || [&slow, &fast].map(|p| p.genesis_calls.load(Ordering::Acquire));
+        let observation = || async {
+            let mut auth = HeaderMap::new();
+            auth.insert("authorization", "Bearer selection-fixture".parse().unwrap());
+            let Json(report) = status(State(parser.clone()), auth, Path(chain.key.clone()))
+                .await
+                .unwrap();
+            assert!(!report.to_string().contains("127.0.0.1"));
+            report
+        };
+
+        // Identical four finalized reads, only the budget setting differs.
+        // Count actual requests rather than imposing a startup latency target.
+        advance(106);
+        parser.start().await.unwrap();
+        assert_eq!(calls(), [1, 0]);
+        for slot in 107..=109 {
+            advance(slot);
+            parser.reanchor(&chain, false).await.unwrap();
+            let block = parser.current(&chain.key).unwrap().reference.block;
+            assert_eq!(block.number_or_slot, slot);
+        }
+        assert_eq!(
+            chain_status(&parser, &chain.key).await,
+            StatusCode::UNAUTHORIZED
+        );
+        let report = observation().await;
+        if budget.is_none() {
+            assert_eq!(calls(), [4, 0]);
+            assert!(report.get("baseline_rpc_selection").is_none());
+        } else {
+            assert_eq!(calls(), [1, 3]);
+            let selected = &report["baseline_rpc_selection"];
+            let providers = &selected["providers"];
+            let ids = [&chain.rpc_urls[0], &chain.rpc_urls[1]]
+                .map(|url| crate::rpc::source_fingerprint(url));
+            assert_eq!(selected["last_selected_sha256"], ids[1]);
+            assert_eq!(providers[0]["source_sha256"], ids[0]);
+            assert_eq!(providers[1]["source_sha256"], ids[1]);
+            assert_eq!(providers[0]["successful_reads"], 1);
+            assert_eq!(providers[1]["successful_reads"], 3);
+            assert!(
+                providers[0]["estimated_us"].as_u64().unwrap()
+                    > providers[1]["estimated_us"].as_u64().unwrap()
+            );
+
+            // The fast source serves valid account bytes from a stale bank.
+            // Only the slower source can supply the next qualified baseline.
+            fast.timestamp
+                .store(now_ms() / 1000 - 3600, Ordering::Release);
+            advance(110);
+            parser.reanchor(&chain, false).await.unwrap();
+            assert_eq!(calls(), [2, 4]);
+            let fallback = &observation().await["baseline_rpc_selection"];
+            assert_eq!(fallback["last_selected_sha256"], ids[0]);
+            let stale = &fallback["providers"][1];
+            assert_eq!(stale["successful_reads"], 3);
+            assert_eq!(stale["failed_reads"], 1);
+            assert_eq!(stale["estimated_us"], providers[1]["estimated_us"]);
+            assert_eq!(stale["cooling"], true);
+            advance(111);
+            parser.reanchor(&chain, false).await.unwrap();
+            assert_eq!(calls(), [3, 4]);
+
+            // Cooling cannot remove the only remaining healthy fallback.
+            slow.fault.store(1, Ordering::Release);
+            fast.timestamp
+                .store(slow.timestamp.load(Ordering::Acquire), Ordering::Release);
+            advance(112);
+            parser.reanchor(&chain, false).await.unwrap();
+            assert!(slow.unavailable_calls.load(Ordering::Acquire) > 0);
+            assert_eq!(calls(), [3, 5]);
+            let recovered = &observation().await["baseline_rpc_selection"];
+            assert_eq!(recovered["last_selected_sha256"], ids[1]);
+            assert_eq!(recovered["providers"][1]["cooling"], false);
+        }
+        parser.close().await;
+        drop(parser);
+        slow_task.abort();
+        fast_task.abort();
+        std::fs::remove_dir_all(path).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn baseline_rpc_selection_promoted_backup_can_exceed_half_the_budget() {
+    let (mut chain, offline, offline_task) = provider("selection-budget", 1, 70).await;
+    let (backup, healthy, healthy_task) = provider("selection-budget", 0, 70).await;
+    chain.rpc_urls.extend(backup.rpc_urls);
+    // More than the original 1050 ms equal share, leaving 900 ms for
+    // accounts, validation and publication within the owner deadline.
+    chain.baseline_attempt_budget_ms = Some(2_100);
+    healthy.genesis_delay_ms.store(1_200, Ordering::Release);
+    let (mut cfg, path) = configuration(vec![chain.clone()]);
+    cfg.config.startup.max_baseline_age_ms = 120_000;
+    cfg.config.journal.request_timeout_ms = 10_000;
+    let parser = Parser::new(cfg).unwrap();
+    let id = crate::rpc::source_fingerprint(&chain.rpc_urls[1]);
+    for slot in 106..=108 {
+        healthy.slot.store(slot, Ordering::Release);
+        if slot == 106 {
+            parser.start().await.unwrap();
+        } else {
+            parser.reanchor(&chain, false).await.unwrap();
+        }
+        let reads = slot - 105;
+        let block = parser.current(&chain.key).unwrap().reference.block;
+        assert_eq!(block.number_or_slot, slot);
+        assert_eq!(offline.unavailable_calls.load(Ordering::Acquire), 1);
+        assert_eq!(healthy.genesis_calls.load(Ordering::Acquire), reads);
+        let Json(report) = status(
+            State(parser.clone()),
+            HeaderMap::new(),
+            Path(chain.key.clone()),
+        )
+        .await
+        .unwrap();
+        let selection = &report["baseline_rpc_selection"];
+        assert_eq!(selection["last_selected_sha256"], id);
+        let sources = &selection["providers"];
+        assert_eq!(sources[0]["failed_reads"], 1);
+        assert_eq!(sources[0]["cooling"], true);
+        assert_eq!(sources[1]["successful_reads"], reads);
+        assert_eq!(sources[1]["failed_reads"], 0);
+        assert_eq!(sources[1]["cooling"], false);
+    }
+    parser.close().await;
+    drop(parser);
+    offline_task.abort();
+    healthy_task.abort();
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[tokio::test]
+async fn baseline_rpc_selection_isolated_across_chains_with_shared_endpoints() {
+    let (mut a, first, first_task) = provider("selection-shared", 0, 70).await;
+    let (backup, second, second_task) = provider("selection-shared", 0, 70).await;
+    a.rpc_urls.extend(backup.rpc_urls);
+    a.baseline_attempt_budget_ms = Some(10_000);
+    let mut b = a.clone();
+    b.key.push_str("-peer");
+    let (mut cfg, path) = configuration(vec![a.clone(), b.clone()]);
+    cfg.config.journal.request_timeout_ms = 10_000;
+    let parser = Parser::new(cfg).unwrap();
+    parser.reanchor(&a, true).await.unwrap();
+    parser.reanchor(&b, true).await.unwrap();
+    assert_eq!(first.genesis_calls.load(Ordering::Acquire), 2);
+    assert_eq!(second.genesis_calls.load(Ordering::Acquire), 0);
+    parser.reanchor(&a, false).await.unwrap();
+    assert_eq!(second.genesis_calls.load(Ordering::Acquire), 1);
+    let Json(status_b) = status(State(parser.clone()), HeaderMap::new(), Path(b.key))
+        .await
+        .unwrap();
+    let observations = &status_b["baseline_rpc_selection"]["providers"];
+    assert_eq!(observations[0]["successful_reads"], 1);
+    assert_eq!(observations[1]["successful_reads"], 0);
+    parser.close().await;
+    drop(parser);
+    first_task.abort();
+    second_task.abort();
+    std::fs::remove_dir_all(path).unwrap();
 }
 
 #[tokio::test]

@@ -1,3 +1,4 @@
+use crate::rpc::baseline_selection::Selection;
 use crate::session::Writer;
 use crate::source_wal::{configured_wal, Recorder, SourceWal};
 use crate::{rpc::Rpc, store::Store};
@@ -229,6 +230,7 @@ pub struct Parser {
     pub logger: Logger,
     stores: Arc<BTreeMap<String, Arc<Mutex<Store>>>>,
     rpc: Rpc,
+    baseline_selections: Arc<BTreeMap<String, Selection>>,
     history: Arc<crate::history_runtime::HistoryRuntime>,
     source_wals: Arc<BTreeMap<String, Recorder>>,
     source: Option<SnapshotSource>,
@@ -266,10 +268,14 @@ impl Parser {
             );
         }
         let mut source_wals = BTreeMap::new();
+        let mut baseline_selections = BTreeMap::new();
         if source.is_none() {
             for chain in &config.config.chains {
                 if config.config.yellowstone.contains_key(&chain.key) {
                     continue;
+                }
+                if chain.baseline_attempt_budget_ms.is_some() && chain.rpc_urls.len() > 1 {
+                    baseline_selections.insert(chain.key.clone(), Selection::new(chain)?);
                 }
                 let (path, limits) = configured_wal(&config, &chain.key);
                 let wal = SourceWal::open(&path, &chain.key, limits)?;
@@ -339,6 +345,7 @@ impl Parser {
             logger,
             stores,
             rpc,
+            baseline_selections: Arc::new(baseline_selections),
             history,
             source_wals: Arc::new(source_wals),
             source,
@@ -725,6 +732,7 @@ impl Parser {
                     self.source_wals.get(&chain.key),
                     previous,
                     Some(deadline),
+                    self.baseline_selections.get(&chain.key),
                     |snapshot, parent| self.check_rpc_baseline(snapshot, previous, parent),
                 ),
             ) => result.map_err(|_| budget.rpc_timeout())?,
@@ -1737,6 +1745,9 @@ async fn status(
     s.authorize(&headers).map_err(failure)?;
     let snapshot = s.checked_current(&chain).await.map_err(failure)?;
     let mut status = json!({"ready":true,"snapshot_ref":snapshot.reference,"history_gaps":snapshot.history_gaps,"readiness_scope":"PARSER_STATE_SCOPE"});
+    if let Some(selection) = s.baseline_selections.get(&chain) {
+        status["baseline_rpc_selection"] = selection.status().map_err(failure)?;
+    }
     if let Some(archive) = snapshot.history_gap_archive {
         status["history_gap_archive"] = json!(archive);
     }

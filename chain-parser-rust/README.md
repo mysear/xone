@@ -36,6 +36,12 @@ GET /internal/chains/{chain}/baseline、/status、/journal?after={seq} 提供own
 
 主备 RPC 切换共用本轮预算。超出配置的采集预算时返回 `BASELINE_ATTEMPT_BUDGET_EXCEEDED`，迟到的快照不得发布。恢复持久写入及已开始的提交仍保留原有的事务和租约约束。
 
+配置预算且同链有多个 RPC 时，首次按配置顺序读取。后续利用正常读取依次尝试未采样和样本满 5 分钟的来源，无需额外探测。样本有效时优先选择预计耗时最短的来源。首次成功使用实测耗时，后续将新值与原估计各取一半。单源读取或校验失败后冷却 30 秒，其他来源不可用时仍可回退。未配置预算时保留配置顺序。
+
+未取得耗时样本时，各来源均分剩余预算。已有样本时，为健康来源按预测耗时预留最多 20% 的额外时间，并保留回退机会。即使未采样的来源排在前面，也要给后面的健康来源留出读取时间。整体截止时间不变。
+
+认证状态接口 `/internal/chains/{chain}/status` 的 `baseline_rpc_selection` 按配置顺序列出来源指纹、成功与失败次数、最近一次成功耗时、估计耗时（微秒）和冷却状态。计时包含快照校验、必要的祖先检查和来源 WAL 写入。整轮取消可能中断计数。`last_selected_sha256` 仅表示最近合格读取的来源，发布与就绪状态需另行核对。统计按链隔离，重启后重新采样。
+
 `config` 只有 `config-dev.yaml`、`config-test.yaml`、`config-prod.yaml` 三个完整配置文件，不使用 manifest、配置版本、文件清单或文件摘要。`make run CONFIG=config/config-test.yaml` 可选择环境；`--check-config` 只校验所选文件，不连接数据源。
 
 开发配置连接 Solana 官方主网 RPC 与 Pocket Network，在 finalized 账户响应的 context slot 读取区块，解码已固定程序版本的 Raydium CPMM 池。服务监听本机 8092 端口。测试配置供本地回归使用。生产模板需要填写 RPC、Kafka、控制面及认证参数，并挂载证书。 [生产连接配置](../README.md#kafka--postgresql-集成)
