@@ -981,6 +981,44 @@ pub(super) struct PreferredOrdered {
     score: SharedObjective,
 }
 
+// Only ordered route allocations have a position on the search grid.
+// Keep the primary plan's position with its comparison evidence on promotion.
+fn replace_grid_position(
+    quality: &mut serde_json::Map<String, Value>,
+    primary: &mut serde_json::Map<String, Value>,
+    replacement: Option<&Selection>,
+) {
+    let Some(search) = quality.get_mut("allocationSearch").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let Some(previous) = search.remove("selectedOutsideGrid") else {
+        return;
+    };
+    primary.insert("selectedOutsideGrid".into(), previous);
+    let Some(selected) = replacement else {
+        return;
+    };
+    let Some(parts) = search.get("gridParts").and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok()).filter(|&n| n > 0) else {
+        return;
+    };
+    let on_grid = match selected {
+        Selection::ExactIn(c) => {
+            let allocation = &c.plan.allocation;
+            xone_optimizer::allocation_on_grid(
+                &allocation.sell_amount, parts, allocation.routes.iter().map(|r| &r.amount_in),
+            )
+        }
+        Selection::ExactOut(c) => {
+            let allocation = &c.plan.allocation;
+            xone_optimizer::allocation_on_grid(
+                &allocation.target_output, parts, allocation.routes.iter().map(|r| r.output_target()),
+            )
+        }
+    };
+    search.insert("selectedOutsideGrid".into(), (!on_grid).into());
+}
+
 impl PreferredOrdered {
     pub(super) fn plan_hash(&self) -> &str {
         match self.selection.as_ref() {
@@ -1071,6 +1109,7 @@ impl PreferredOrdered {
                 primary[key] = value;
             }
         }
+        replace_grid_position(quality, primary.as_object_mut().ok_or_else(bad)?, Some(&self.selection));
         quality.insert("primaryOrderedPlan".into(), primary);
         quality.insert("costRanking".into(), ranking);
         quality.insert("optimalityClaim".into(), if self.fee.is_some() {
@@ -1078,9 +1117,6 @@ impl PreferredOrdered {
         } else {
             "GROSS_RANKED_INDEPENDENTLY_VERIFIED_CANDIDATES"
         }.into());
-        if let Some(search) = quote["quality"]["allocationSearch"].as_object_mut() {
-            search.remove("selectedOutsideGrid");
-        }
         let mut selection = self.selection.as_ref().clone();
         match &mut selection {
             Selection::ExactIn(c) => c.response = quote.clone(),
@@ -1665,6 +1701,7 @@ fn apply_shared_selection(
     ordered.insert("planHash".into(), quote["planHash"].clone());
     let mut bounds = serde_json::Map::new();
     if let Some(quality) = quote["quality"].as_object_mut() {
+        replace_grid_position(quality, &mut ordered, None);
         for key in ["objectiveBound", "graphObjectiveBound", "singleRouteBaseline"] {
             if let Some(value) = quality.remove(key) {
                 bounds.insert(key.into(), value);
@@ -2880,6 +2917,52 @@ fn audit_native_funding(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn grid_position_follows_the_ordered_plan_after_promotion() {
+        let (api, _, in_id, out_id) = crate::cache_gc::tests::populated().await;
+        let input = Selection::ExactIn(api.cache.lock().unwrap()[&in_id].clone());
+        let output = Selection::ExactOut(api.exact_out_cache.lock().unwrap()[&out_id].clone());
+        for selected in [input, output] {
+            let exact_out = matches!(selected, Selection::ExactOut(_));
+            let mut quote = selected.response().clone();
+            let edges = if exact_out {
+                quote["routes"][0]["edges"].clone()
+            } else {
+                quote["routes"][0]["path"]["edges"].clone()
+            };
+            let choice = json!({
+                "scope": SHARED_GROSS_SCOPE, "kind": "SHARED_DAG",
+                "steps": [{"edges": edges}], "input": quote["consumedIn"],
+                "output": quote["grossBuyAmount"], "minBuyAmount": quote["minBuyAmount"],
+                "maxSellAmount": quote["maxSellAmount"], "candidateHash": "shared",
+            });
+            quote["quality"]["allocationSearch"]["offGridEvaluations"] = 1.into();
+            quote["quality"]["allocationSearch"]["selectedOutsideGrid"] = true.into();
+            let mut shared = quote.clone();
+            apply_shared_selection(&selected, &mut shared, &choice, &Value::Null, exact_out).unwrap();
+            let quality = &mut shared["quality"];
+            assert!(quality["allocationSearch"].get("selectedOutsideGrid").is_none());
+            assert_eq!(quality["allocationSearch"]["offGridEvaluations"], 1);
+            assert_eq!(quality["orderedExecution"]["selectedOutsideGrid"], true);
+            crate::quote_verification::mark_shared_basis(quality).unwrap();
+            assert_eq!(quality["sharedBasis"]["selectedOutsideGrid"], true);
+            assert_eq!(quality["orderedExecutionAvailable"], false);
+
+            // An independently verified single route is always on the grid,
+            // even when the primary ordered proposal came from refinement.
+            let score = SharedObjective::new(
+                serde_json::from_value(quote["consumedIn"].clone()).unwrap(),
+                serde_json::from_value(quote["grossBuyAmount"].clone()).unwrap(),
+                &Amount::zero(), exact_out,
+            );
+            quote["planHash"] = "primary".into();
+            let replacement = PreferredOrdered { selection: Arc::new(selected), fee: None, score };
+            replacement.promote(&mut quote, &Amount::zero()).unwrap();
+            assert_eq!(quote["quality"]["primaryOrderedPlan"]["selectedOutsideGrid"], true);
+            assert_eq!(quote["quality"]["allocationSearch"]["selectedOutsideGrid"], false);
+        }
+    }
 
     #[test]
     fn gross_ordered_alternatives_keep_the_best_bounded_amounts_in_both_directions() {

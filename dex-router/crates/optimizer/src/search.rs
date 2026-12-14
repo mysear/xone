@@ -2003,6 +2003,8 @@ pub struct OptimizationResult {
     pub single_route_evaluations: usize,
     pub evaluations: usize,
     pub budget_exhausted: bool,
+    /// Allocation work was cut by its own limit, independently of pricing or time.
+    pub allocation_limit_hit: bool,
     pub refinement_deadline_hit: bool,
     /// Every ordered allocation on the declared integer grid was considered.
     /// This does not establish an optimum between grid points or outside paths.
@@ -3288,6 +3290,39 @@ fn optimize_inner<'a>(
         solver.evaluate_off_grid(&mut off_grid, limits.max_evaluations)?;
         let mut step = initial_step.clone();
         let mut finished = BTreeSet::new();
+        let mut paused = Vec::new();
+        let neighbors = |solver: &Solver<'_, '_, '_>, center: &[(usize, BigUint)], step: &BigUint,
+                         completed: &GridReplays, seen: &mut BTreeSet<_>| -> Result<_> {
+            Ok(if step.is_zero() {
+                let grid = SplitGrid {
+                    total: input,
+                    parts: limits.parts,
+                    exhaustive: split_grid_exhaustive,
+                    completed,
+                    uses_widths: true,
+                };
+                let qualify = |_: &mut [(usize, BigUint)]| solver.check_time().map(|()| true);
+                let uncovered = |plan: &mut [(usize, BigUint)]| {
+                    solver.check_time()?;
+                    Ok(!grid.covered(plan))
+                };
+                let mut neighbors = merge_split_route_neighbors(center, seen, uncovered)?;
+                neighbors.extend(shared_split_order_neighbors(
+                    &grid, center, pools, |index| &paths[index].edges,
+                    seen, qualify,
+                )?);
+                let alternatives = || (0..paths.len()).filter(|&path| solver.can_split[path]);
+                neighbors.extend(expand_split_route_neighbors(
+                    center, splits, alternatives(), seen, uncovered,
+                )?);
+                neighbors.extend(split_route_replacements(
+                    &grid, center, alternatives(), seen, qualify,
+                )?);
+                neighbors
+            } else {
+                integer_split_neighbors(input, limits.parts, center, step, seen)
+            }.into_iter())
+        };
         let mut evaluation_end = None;
         while solver.execution.refinement_until.is_some()
             && off_grid.len() == 0
@@ -3312,35 +3347,7 @@ fn optimize_inner<'a>(
                 }
             };
             let replacing = step.is_zero();
-            off_grid = if replacing {
-                let grid = SplitGrid {
-                    total: input,
-                    parts: limits.parts,
-                    exhaustive: split_grid_exhaustive,
-                    completed: &completed,
-                    uses_widths: true,
-                };
-                let qualify = |_: &mut [(usize, BigUint)]| solver.check_time().map(|()| true);
-                let uncovered = |plan: &mut [(usize, BigUint)]| {
-                    solver.check_time()?;
-                    Ok(!grid.covered(plan))
-                };
-                let mut neighbors = merge_split_route_neighbors(&center, &mut off_grid_seeds, uncovered)?;
-                neighbors.extend(shared_split_order_neighbors(
-                    &grid, &center, pools, |index| &paths[index].edges,
-                    &mut off_grid_seeds, qualify,
-                )?);
-                let alternatives = || (0..paths.len()).filter(|&path| solver.can_split[path]);
-                neighbors.extend(expand_split_route_neighbors(
-                    &center, splits, alternatives(), &mut off_grid_seeds, uncovered,
-                )?);
-                neighbors.extend(split_route_replacements(
-                    &grid, &center, alternatives(), &mut off_grid_seeds, qualify,
-                )?);
-                neighbors
-            } else {
-                integer_split_neighbors(input, limits.parts, &center, &step, &mut off_grid_seeds)
-            }.into_iter();
+            off_grid = neighbors(&solver, &center, &step, &completed, &mut off_grid_seeds)?;
             if off_grid.len() == 0 {
                 if replacing {
                     finished.insert(split_topology(&center));
@@ -3360,8 +3367,16 @@ fn optimize_inner<'a>(
                 replacing.then_some(&mut completed),
             )?;
             if solver.evaluations == end && end < limits.max_evaluations {
-                solver.exhausted = true;
+                // This is a handoff to another topology. Postponed neighbors
+                // can still be evaluated within the request's remaining budget.
                 postponed.extend(off_grid.by_ref());
+                if grid_exhaustive {
+                    if let Some(next) = solver.local_off_grid_center(&finished)? {
+                        if split_topology(&next) == split_topology(&center) && (!replacing || next != center) {
+                            paused.push((next, if replacing { initial_step.clone() } else { step.clone() }));
+                        }
+                    }
+                }
                 finished.insert(split_topology(&center));
                 step.clone_from(&initial_step);
                 evaluation_end = None;
@@ -3385,10 +3400,31 @@ fn optimize_inner<'a>(
                 input, OptimizationLimits { max_evaluations: limits.max_evaluations - solver.evaluations, ..limits },
                 &[], &off_grid_seeds, || solver.check_time(),
             )?.into_iter();
+            if !paused.is_empty() {
+                off_grid_seeds.extend(off_grid.as_slice().iter().cloned());
+            }
             solver.evaluate_off_grid(&mut off_grid, limits.max_evaluations)?;
+        }
+        // The next finer step or order change need not have been queued at
+        // handoff. Check for an actual missed neighbor after all backfills.
+        for (center, mut step) in paused {
+            while off_grid.len() == 0 {
+                solver.check_time()?;
+                off_grid = neighbors(&solver, &center, &step, &completed, &mut off_grid_seeds)?;
+                if step.is_zero() {
+                    break;
+                }
+                step >>= 1;
+            }
         }
         Ok(())
     });
+    // Pending proposals witness an allocation limit only on a normal return.
+    // A deadline, traversal cutoff or failed price check can also leave them queued.
+    let allocation_limit_hit = solver.exhausted
+        || (refinement.is_ok()
+            && (seed_limited
+                || ((off_grid.len() != 0 || !postponed.is_empty()) && attained_amount_bound.is_none())));
     let (refinement_deadline_hit, work_exhausted) = solver
         .execution
         .finish_allocation(refinement, solver.has_proposal())?;
@@ -3396,11 +3432,10 @@ fn optimize_inner<'a>(
     // An interrupted check leaves that candidate's eligibility unknown,
     // even if the enumeration reached every grid point.
     grid_exhaustive &= !candidate_checks_interrupted;
-    solver.exhausted |= seed_limited
+    solver.exhausted = allocation_limit_hit
         || refinement_deadline_hit
         || work_exhausted
-        || candidate_checks_interrupted
-        || ((off_grid.len() != 0 || !postponed.is_empty()) && attained_amount_bound.is_none());
+        || candidate_checks_interrupted;
     let ordered_execution_available = solver.best.is_some();
     let shared_split_candidates = solver.shared_splits.into_entries();
     let allocation = solver.best.or_else(|| shared_split_candidates.first().cloned()).ok_or_else(|| {
@@ -3445,6 +3480,7 @@ fn optimize_inner<'a>(
         single_route_evaluations,
         evaluations: solver.evaluations,
         budget_exhausted: solver.exhausted,
+        allocation_limit_hit,
         refinement_deadline_hit,
         grid_exhaustive: grid_exhaustive
             && !work_exhausted

@@ -241,10 +241,13 @@ fn verify(
             Some("quote-search-policy/205") => 205,
             Some("quote-search-policy/206") => 206,
             Some("quote-search-policy/207") => 207,
+            Some("quote-search-policy/208") => 208,
             _ => return Err("PROJECT_SEARCH_POLICY".into()),
         };
-        let (forward, reverse) = if version >= 203 {
+        let (forward, reverse) = if version >= 208 {
             (xone_routing::EXACT_IN_SEARCH_STRATEGY, xone_routing::exact_out::SEARCH_STRATEGY)
+        } else if version >= 203 {
+            ("FORWARD_TOKEN_BEAM_V41", "REVERSE_TOKEN_BEAM_V66")
         } else if version == 202 {
             ("FORWARD_TOKEN_BEAM_V40", "REVERSE_TOKEN_BEAM_V65")
         } else if version == 201 {
@@ -299,8 +302,10 @@ fn verify(
             "maxLegs":32,"maxPairs":32,"maxBoundariesPerPair":4,
             "maxProposalsPerPair":2,
         });
-        let probes = if version >= 203 {
+        let probes = if version >= 208 {
             xone_routing::CANDIDATE_PAIR_PROBE_POLICY
+        } else if version >= 203 {
+            "BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_GAPS_AND_TAILS"
         } else {
             "BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_AND_GAPS"
         };

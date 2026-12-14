@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 import subprocess
 
-from base_split_commitment import verify_base_commitment
+from base_split_commitment import WETH, verify_base_commitment
 from enriched_grid_test import canonical
 from grid_parity import PINS, digest, read, require
 from grid_v3 import DEPLOYMENTS, prestate, write_new
@@ -15,7 +15,6 @@ from grid_v3 import DEPLOYMENTS, prestate, write_new
 PROFILES = {'base-aerodrome-slipstream': 'aerodrome-slipstream-context',
             'base-uniswap-v3': 'uniswap-v3'}
 POLICY = 'BASE_SLIPSTREAM_ORDERED_ROUTES_ORIGIN_BOUND_EXTERNAL_CALLBACK_FUNDING'
-WETH = '0x4200000000000000000000000000000000000006'
 USDC = '0x833589fcd6edb6e08f4c7c32d4f71b54bda02913'
 
 

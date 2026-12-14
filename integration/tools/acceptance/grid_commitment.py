@@ -44,9 +44,11 @@ def verify_search_policy(req, q, *, profile='grid'):
     _require(req['kind'] in ('EXACT_IN', 'EXACT_OUT') and q['kind'] == req['kind'], 'quote direction')
     limits = q['searchPolicyLimits']
     version = limits['policyVersion']
-    _require(version in {f'quote-search-policy/{i}' for i in range(192, 208)}, 'search version')
+    _require(version in {f'quote-search-policy/{i}' for i in range(192, 209)}, 'search version')
     revision = int(version.split('/')[1])
-    if revision >= 203:
+    if revision >= 208:
+        forward, reverse = 'FORWARD_TOKEN_BEAM_V42', 'REVERSE_TOKEN_BEAM_V67'
+    elif revision >= 203:
         forward, reverse = 'FORWARD_TOKEN_BEAM_V41', 'REVERSE_TOKEN_BEAM_V66'
     elif revision == 202:
         forward, reverse = 'FORWARD_TOKEN_BEAM_V40', 'REVERSE_TOKEN_BEAM_V65'
@@ -67,8 +69,9 @@ def verify_search_policy(req, q, *, profile='grid'):
                  'sharedCurveSeeds')
         base['sharedCurveSeeds'] = dict(seeds, maxProposalsPerPair=4)
     if revision >= 203:
-        _require(limits.get('candidatePairProbePolicy') == 'BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_GAPS_AND_TAILS',
-                 'candidatePairProbePolicy')
+        expected = ('BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_GAPS_TAILS_AND_GRID_EDGES' if revision >= 208
+                    else 'BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_GAPS_AND_TAILS')
+        _require(limits.get('candidatePairProbePolicy') == expected, 'candidatePairProbePolicy')
         # Restore only this checked field for the /192 fingerprint. The
         # request commitment below still uses the actual, unmodified limits.
         base['candidatePairProbePolicy'] = 'BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_AND_GAPS'

@@ -33,11 +33,6 @@ pub(super) fn publish(quality: &mut Value) {
         || search["traversalBudget"]["budgetExhausted"] == true
         || quality["traversalBudget"]["budgetExhausted"] == true;
 
-    // Pending plans count unfinished work, not the cause of interruption.
-    let allocation_limit = allocation["budgetExhausted"] == true
-        && !allocation_deadline
-        && !pricing_interrupted
-        && !traversal;
     let reasons = [
         (
             "CANDIDATE_LIMIT",
@@ -50,7 +45,7 @@ pub(super) fn publish(quality: &mut Value) {
             "CANDIDATE_DEADLINE",
             search["refinementDeadlineHit"] == true,
         ),
-        ("ALLOCATION_LIMIT", allocation_limit),
+        ("ALLOCATION_LIMIT", allocation["allocationLimitHit"] == true),
         ("ALLOCATION_DEADLINE", allocation_deadline),
         ("SHARED_BRANCH_LIMIT", branch_limit),
         ("SHARED_DAG_INTEGER_LIMIT", shared["sharedDag"]["integerTruncated"] == true),
@@ -165,6 +160,26 @@ mod tests {
     }
 
     #[test]
+    fn allocation_limit_can_coexist_with_other_interruptions() {
+        let mut quality = json!({
+            "allocationSearch": {"budgetExhausted":true, "allocationLimitHit":false,
+                "evaluations":2, "maxEvaluations":2},
+            "costRanking":{"optimizer":{"interrupted_candidates":1}}
+        });
+        publish(&mut quality);
+        assert_eq!(quality["budgetReasons"], json!(["PRICING_INTERRUPTED"]));
+        quality["allocationSearch"]["allocationLimitHit"] = true.into();
+        publish(&mut quality);
+        assert_eq!(quality["budgetReasons"], json!(["ALLOCATION_LIMIT", "PRICING_INTERRUPTED"]));
+        quality["traversalBudget"] = json!({"budgetExhausted":true});
+        quality["allocationSearch"]["refinementDeadlineHit"] = true.into();
+        publish(&mut quality);
+        assert_eq!(quality["budgetReasons"], json!([
+            "TRAVERSAL_LIMIT", "ALLOCATION_LIMIT", "ALLOCATION_DEADLINE", "PRICING_INTERRUPTED"
+        ]));
+    }
+
+    #[test]
     fn late_or_optional_interruptions_alone_are_visible() {
         for (mut quality, reason) in [
             (
@@ -189,7 +204,7 @@ mod tests {
                 "ALLOCATION_DEADLINE",
             ),
             (
-                json!({"allocationSearch":{"budgetExhausted":true}}),
+                json!({"allocationSearch":{"budgetExhausted":true, "allocationLimitHit":true}}),
                 "ALLOCATION_LIMIT",
             ),
         ] {

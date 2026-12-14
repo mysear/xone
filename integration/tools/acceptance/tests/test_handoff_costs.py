@@ -51,6 +51,13 @@ class HandoffCosts(unittest.TestCase):
                             lambda q: q['quality']['costRanking'].update({field: replacement}))
         self.reject('exact-out/verified-quote.json', lambda q: q['quality']['budgetReasons'].remove('VERIFICATION_LIMIT'))
         self.reject('exact-in/quote.json', lambda q: q['quality']['allocationSearch'].update(offGridPending=0))
+        for name in ('exact-in/quote.json', 'exact-out/verified-quote.json'):
+            for field, value in [('allocationLimitHit', False), ('selectedOutsideGrid', False),
+                                 ('offGridEvaluations', 1), ('refinementDeadlineHit', True)]:
+                with self.subTest(name=name, field=field):
+                    self.reject(name, lambda q: q['quality']['allocationSearch'].update({field: value}))
+            if self.policy == 'quote-search-policy/208':
+                self.reject(name, lambda q: q['quality']['allocationSearch'].pop('allocationLimitHit'))
         self.reject('exact-in/verified-quote.json',
                     lambda q: q['quality']['verifiedExecutionSearch'].update(comparableOrderedCandidates=2))
 

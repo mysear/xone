@@ -956,6 +956,55 @@ fn split_size_ranking_keeps_a_small_pool_that_full_order_ranking_discards() {
 }
 
 #[test]
+fn exact_out_pruning_keeps_the_first_grid_shard_despite_a_better_sixteenth() {
+    let reserves = [(1_000_000, 1_000_000), (110_270, 101_000), (225_400, 200_000)];
+    let pools = [1, 2, 3]
+        .into_iter()
+        .zip(reserves)
+        .map(|(id, (x, y))| bound_pool(id, x, y))
+        .collect::<Vec<_>>();
+    let graph = Graph::build(&pools).unwrap();
+    for target in [100_000, 100_001] {
+        // Independently enumerate the payment for every ordered pair and
+        // each cumulative grid boundary, including both single routes.
+        let payment = |i: usize, quantity: u64| {
+            let (x, y) = reserves[i];
+            (1000 * x * quantity).div_ceil(997 * (y - quantity))
+        };
+        let mut best = u64::MAX;
+        for i in 0..3 {
+            for j in 0..3 {
+                if i != j {
+                    for part in 0..=20 {
+                        let q = target * part / 20;
+                        best = best.min(payment(i, q) + payment(j, target - q));
+                    }
+                }
+            }
+        }
+        assert_eq!(best, 111_050 + (target - 100_000));
+        let output = amount(target);
+        let limited = xone_routing::exact_out::search(
+            &graph, &pools, SELL, BUY, &output,
+            Budget { split_parts: 20, max_hops: 1, max_candidates: 2, max_expansions: 100 },
+            xone_routing::SearchExecution { max_pools_per_hop: None, control: None, funds: None },
+        ).unwrap();
+        let selected = xone_optimizer::exact_out::optimize_with_limits(
+            &pools, &limited.candidates, &output, &amount(1_000_000),
+            OptimizationLimits { parts: 20, max_splits: 2, max_evaluations: 10_000 },
+            OptimizationExecution { budget: None, funds: None },
+        ).unwrap();
+        assert_eq!(selected.allocation.required_input, amount(best), "target={target}, probes={}, dropped={}, retained={:?}",
+                   limited.evaluations, limited.candidate_limit_dropped, limited.candidates);
+        assert_eq!(limited.candidate_limit_dropped, 1);
+        assert!(limited.evaluations <= 100);
+        for expected in &pools[..2] {
+            assert!(limited.candidates.iter().any(|p| p.edges[0].pool_id == expected.pool_id));
+        }
+    }
+}
+
+#[test]
 fn one_evaluation_can_verify_a_balanced_split_of_partial_routes() {
     let first: Pool =
         serde_json::from_str(include_str!("../../../test/contracts/v3-state.json")).unwrap();

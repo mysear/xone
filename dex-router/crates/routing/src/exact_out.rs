@@ -18,7 +18,7 @@ use xone_domain::{err, pancake_bsc_lm::PROFILE as BSC_LM, Amount, Pool, Result};
 use xone_domain::slipstream_context::PROFILE as SLIPSTREAM;
 use xone_domain::lfj::PROFILE as LFJ;
 
-pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V66";
+pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V67";
 pub const MAX_SHARED_CURVE_REPRICINGS: usize = 4;
 pub const SHARED_CURVE_REPRICING_LIMIT: &str = "EXACT_OUT_SHARED_CURVE_REPRICING_LIMIT";
 
@@ -2827,7 +2827,7 @@ fn search_candidates_inner(
                 &retained_cover,
                 candidates.iter().map(|candidate| (candidate.edges.as_slice(), candidate.output_target())),
                 &state,
-                (output, refinement.map(|(_, limit)| limit)),
+                (output, refinement.map(|(_, limit)| limit), split_parts),
                 |edges| split_family(edges, funds.is_some(), |id| state.get(id)),
                 remaining,
                 requires_first,

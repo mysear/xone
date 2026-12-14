@@ -786,18 +786,16 @@ fn exact_in_seeded_splits_are_scored_only_once_within_the_bounded_search() {
     assert_eq!(result.ranking.evaluated_candidates, seen.len());
 }
 
-#[test]
-fn rejected_or_unverified_routes_cannot_win_raw_or_priced_ranking() {
-    let pools = [bound_pool(1, 10_000, 15_000), bound_pool(2, 10_000, 12_000)];
-    let input = amount(101);
-    let output = amount(100);
-    let exact_in = paths_for_pair(&pools, SELL, BUY, 101, 2);
-    let exact_out = xone_routing::exact_out::search(
-        &Graph::build(&pools).unwrap(),
-        &pools,
+fn direct_exact_out_paths(
+    pools: &[Pool],
+    output: &Amount,
+) -> Vec<xone_routing::exact_out::ExactOutPathQuote> {
+    xone_routing::exact_out::search(
+        &Graph::build(pools).unwrap(),
+        pools,
         SELL,
         BUY,
-        &output,
+        output,
         Budget {
             split_parts: 2,
             max_hops: 1,
@@ -811,7 +809,56 @@ fn rejected_or_unverified_routes_cannot_win_raw_or_priced_ranking() {
         },
     )
     .unwrap()
-    .candidates;
+    .candidates
+}
+
+#[test]
+fn interrupted_pricing_does_not_mask_or_imply_an_allocation_limit() {
+    let pools = [
+        bound_pool(1, 10_000, 15_000),
+        bound_pool(2, 10_000, 12_000),
+        bound_pool(3, 10_000, 11_000),
+    ];
+    let refinement = || RefinementExecution {
+        execution: execution(),
+        refine_until: Instant::now() + Duration::from_secs(10),
+    };
+    for count in [2, 3] {
+        let pools = &pools[..count];
+        let input = amount(101);
+        let output = amount(100);
+        let exact_in = paths_for_pair(pools, SELL, BUY, 101, 2);
+        let exact_out = direct_exact_out_paths(pools, &output);
+        assert_eq!((exact_in.len(), exact_out.len()), (count, count));
+        let checks = || [CandidateCost::Priced(amount(3)), CandidateCost::Interrupted].into_iter();
+        let mut assess_in = checks();
+        let mut assess_out = checks();
+        let result_in = xone_optimizer::optimize_with_candidate_checks(
+            pools, &exact_in, &input, limits(2, 1, 2), refinement(),
+            &mut |_| Ok(assess_in.next().unwrap()),
+        ).unwrap();
+        let result_out = xone_optimizer::exact_out::optimize_with_candidate_checks(
+            pools, &exact_out, &output, &amount(300), limits(2, 1, 2), refinement(),
+            &mut |_| Ok(assess_out.next().unwrap()),
+        ).unwrap();
+        assert_eq!(result_in.ranking.interrupted_candidates, 1);
+        assert_eq!(result_out.ranking.interrupted_candidates, 1);
+        let sell = result_in.optimization;
+        let buy = result_out.optimization;
+        assert_eq!((sell.evaluations, buy.evaluations), (2, 2));
+        assert!(sell.budget_exhausted && buy.budget_exhausted);
+        assert_eq!(sell.allocation_limit_hit, count > 2);
+        assert_eq!(buy.allocation_limit_hit, count > 2);
+    }
+}
+
+#[test]
+fn rejected_or_unverified_routes_cannot_win_raw_or_priced_ranking() {
+    let pools = [bound_pool(1, 10_000, 15_000), bound_pool(2, 10_000, 12_000)];
+    let input = amount(101);
+    let output = amount(100);
+    let exact_in = paths_for_pair(&pools, SELL, BUY, 101, 2);
+    let exact_out = direct_exact_out_paths(&pools, &output);
     let refinement = || RefinementExecution {
         execution: execution(),
         refine_until: Instant::now() + Duration::from_secs(10),

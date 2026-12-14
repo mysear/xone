@@ -2,6 +2,7 @@
 from pathlib import Path
 
 from grid_parity import read
+from handoff_shared import verify_dag_allocation
 from joint_quote_window import (digest, integer, local_single_score, quote_quality, require, sha256,
                                 shared_candidate_version, shared_settlement)
 
@@ -10,19 +11,14 @@ def _budget(q, verified):
     quality, limits = q['quality'], q['searchPolicyLimits']
     ranking = quality['costRanking']
     optimizer = ranking['optimizer']
-    allocation = quality['allocationSearch']
+    verify_dag_allocation(q)
     rows = ranking['candidateExecutions']
     # FAST can prune an execution when even a zero fee cannot beat the leader.
     # VERIFIED on this bank retains both single routes and both split orders.
     dominated = integer(optimizer.get('zero_fee_dominated_candidates', 0))
     attempts = integer(ranking['simulationAttempts'])
     shared = integer(ranking['sharedSimulationAttempts'])
-    require(allocation['evaluations'] == allocation['maxEvaluations'] == limits['maxAllocationEvaluations']
-            == optimizer['evaluated_candidates'] == allocation['gridPlanCountLowerBound'] == 4
-            and allocation['gridPlanCountExact'] is True and allocation['exhaustiveWithinGrid'] is True
-            and allocation['singleRouteEvaluations'] == allocation['gridRefinementEvaluations'] == 2
-            and allocation['offGridPending'] == 2 and allocation['unattemptedSingleRoutes'] == 0
-            and allocation['budgetExhausted'] is True and quality['budgetExhausted'] is True
+    require(optimizer['evaluated_candidates'] == 4
             and quality['optimalityClaim'] == 'LOCAL_EXECUTION_FEE_OBJECTIVE_WITHIN_EVALUATED_ALLOCATIONS',
             'DAG allocation coverage')
     require(attempts == len(rows) == optimizer['priced_candidates'] == 4 - dominated

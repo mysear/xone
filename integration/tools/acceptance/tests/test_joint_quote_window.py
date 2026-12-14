@@ -287,8 +287,30 @@ class QuoteWindowTest(unittest.TestCase):
             limits["v3ActiveSharedSplit"] = shared
             commit(*strategies)
             self.assertEqual(joint.audit_shared_search(self.quote), rows)
+        grid_strategies = ("FORWARD_TOKEN_BEAM_V42", "REVERSE_TOKEN_BEAM_V67")
+        grid_probes = "BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_GAPS_TAILS_AND_GRID_EDGES"
+        for revision, expected, probes, wrong, other in (
+            (207, strategies, TAIL_PROBES, grid_strategies, grid_probes),
+            (208, grid_strategies, grid_probes, strategies, TAIL_PROBES),
+        ):
+            limits["policyVersion"] = f"quote-search-policy/{revision}"
+            for direction, kind in enumerate(("EXACT_IN", "EXACT_OUT")):
+                self.quote["kind"] = kind
+                quality["candidateSearch"]["strategy"] = expected[direction]
+                limits["candidatePairProbePolicy"] = other
+                commit(*expected)
+                with self.assertRaisesRegex(ValueError, "candidate pair probe"):
+                    joint.audit_shared_search(self.quote)
+                limits["candidatePairProbePolicy"] = probes
+                quality["candidateSearch"]["strategy"] = wrong[direction]
+                commit(*wrong)
+                with self.assertRaisesRegex(ValueError, "search policy commitment"):
+                    joint.audit_shared_search(self.quote)
+                quality["candidateSearch"]["strategy"] = expected[direction]
+                commit(*expected)
+                self.assertEqual(joint.audit_shared_search(self.quote), rows)
         del limits["finalCandidateRetentionPolicy"]
-        commit("FORWARD_TOKEN_BEAM_V41", "REVERSE_TOKEN_BEAM_V66")
+        commit(*grid_strategies)
         with self.assertRaisesRegex(ValueError, "invalid direct retention policy"):
             joint.audit_shared_search(self.quote)
 

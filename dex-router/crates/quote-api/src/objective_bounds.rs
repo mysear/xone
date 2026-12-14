@@ -92,6 +92,7 @@ pub(super) struct QuoteBounds {
     retained_mismatch: bool,
     graph: Option<GraphBoundEvaluation>,
     stopped_at_bound: bool,
+    allocation_limit_hit: bool,
     single_route_evaluations: usize,
     unattempted_single_routes: usize,
     independent_grid_evaluations: usize,
@@ -103,6 +104,7 @@ pub(super) struct QuoteBounds {
 pub(super) struct AllocationBounds<'a> {
     pub(super) funds: Option<xone_routing::Funds<'a>>,
     pub(super) deadline_hit: bool,
+    pub(super) allocation_limit_hit: bool,
     pub(super) attained: Option<Bound>,
     pub(super) single_route_evaluations: usize,
     pub(super) independent_grid_evaluations: usize,
@@ -181,6 +183,7 @@ impl QuoteBounds {
             quality["allocationSearch"]["stoppedAtAmountBound"] = true.into();
         }
         let allocation = &mut quality["allocationSearch"];
+        allocation["allocationLimitHit"] = self.allocation_limit_hit.into();
         allocation["singleRouteEvaluations"] = self.single_route_evaluations.into();
         allocation["unattemptedSingleRoutes"] = self.unattempted_single_routes.into();
         allocation["independentGridEvaluations"] = self.independent_grid_evaluations.into();
@@ -296,6 +299,7 @@ pub(super) fn evaluate<'a>(
         retained_paths: (paths.len() <= 16).then(|| json!(paths)),
         retained_pool_state_hash,
         stopped_at_bound: allocation.attained.is_some(),
+        allocation_limit_hit: allocation.allocation_limit_hit,
         single_route_evaluations: allocation.single_route_evaluations,
         unattempted_single_routes: paths.len().saturating_sub(allocation.single_route_evaluations),
         independent_grid_evaluations: allocation.independent_grid_evaluations,

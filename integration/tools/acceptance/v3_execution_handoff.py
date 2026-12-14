@@ -7,6 +7,7 @@ import re
 
 from enriched_grid_test import canonical
 from grid_parity import read, require
+from joint_quote_window import ACTIVE_SHARED_POLICIES, audit_search_policy
 
 
 PORTABLE = 'CONTROLLED_V3_LOCAL_REPLAY_AND_GANACHE_MINING'
@@ -60,7 +61,8 @@ def load(portable, arbitrum, op):
 def check_quote(q, chain, sold, bought, out):
     b, snap, mode = q['executionBinding'], q['snapshotRef'], q['kind']
     expires = q['validity']['expiresAtMs']
-    require(q['searchPolicyLimits']['policyVersion'] == 'quote-search-policy/207'
+    audit_search_policy(q)
+    require(q['searchPolicyLimits']['policyVersion'] in ACTIVE_SHARED_POLICIES
             and q['engineVersion'] == ('xone-router-exact-out/0.1' if out else 'xone-router/0.1')
             and q['verification']['level'] == 'INDICATIVE' and q['quoteViewId'] == canonical(snap)
             and snap['block']['chain_key'] == chain and snap['block']['timestamp_ms'] < expires,
@@ -322,6 +324,7 @@ def check_row(scope, row):
 
 
 def verify(rows):
+    require(len({r['quote']['searchPolicyLimits']['policyVersion'] for _, r in rows}) == 1, 'mixed V3 search policies')
     samples = [check_row(scope, row) for scope, row in rows]
     cells = {(r['chain'], r['mode'], r['direction']) for r in samples}
     variants = {(r['chain'], r['mode'], r['direction'], r['transactionType']) for r in samples}

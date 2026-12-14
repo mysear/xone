@@ -763,8 +763,13 @@ fn original_raw_wallets_registered_cash_managed_and_trader_deltas() {
         }
         assert_eq!(tokens.len(), 4, "{h}: 2 underlying + 2 distinct BPT");
         let mut candidate = load(&b, h);
+        xone_domain::validate_pool_dependencies(candidate.values()).unwrap();
         let before = value(&candidate);
-        evaluate_path(&mut candidate, &[], &a(1)).unwrap();
+        assert_eq!(
+            evaluate_path(&mut candidate, &[], &a(1)),
+            Err(xone_domain::err("INVALID_PATH")),
+            "{h}"
+        );
         assert_eq!(value(&candidate), before);
     }
     assert_eq!(wallets, 42);

@@ -49,6 +49,29 @@ pub struct Allocation {
     #[serde(skip)]
     pub route_amounts: Vec<ExactInAmountTrace>,
 }
+/// Check a replacement ordered allocation against the same cumulative-floor
+/// boundaries used when searching. ExactOut uses targets, not surplus delivery.
+pub fn allocation_on_grid<'a>(
+    total: &Amount,
+    parts: usize,
+    amounts: impl IntoIterator<Item = &'a Amount>,
+) -> bool {
+    !total.0.is_zero()
+        && parts > 0
+        && search::on_grid(total, parts, amounts.into_iter().map(|q| &q.0))
+}
+
+#[test]
+fn replacement_grid_uses_cumulative_integer_boundaries() {
+    let total = Amount(11u32.into());
+    let small = Amount(3u32.into());
+    let large = Amount(8u32.into());
+    assert!(allocation_on_grid(&total, 3, [&small, &large]));
+    assert!(!allocation_on_grid(&total, 3, [&large, &small]));
+    assert!(!allocation_on_grid(&total, 0, [&total]));
+    assert!(!allocation_on_grid(&Amount::zero(), 3, [&small]));
+}
+
 pub fn evaluate_allocation(
     pools: &[Pool],
     routes: &[AllocatedRoute],

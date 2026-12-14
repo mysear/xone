@@ -7,6 +7,7 @@ import subprocess
 
 import fixed_quote_matrix
 import grid_base_split
+from base_split_commitment import verify_base_budget
 from enriched_grid_test import DERIVATIVES, canonical, proof_path
 from grid_parity import INVALID, PINS, digest, read, require
 from handoff_costs import verify_costs
@@ -14,7 +15,8 @@ from handoff_shared import verify_shared
 import multihop_commitment
 
 
-POLICY = 'quote-search-policy/207'
+POLICY = 'quote-search-policy/208'
+POLICIES = (POLICY, 'quote-search-policy/207')
 
 
 def write(path, data):
@@ -42,25 +44,25 @@ def check_budget(grid, cap):
         q = row['response']
         require(q['searchPolicyLimits']['maxAllocationEvaluations'] == cap,
                 'wrong Base budget profile')
-        search = q['quality']['allocationSearch']
-        require(search['exhaustiveWithinGrid'] is (cap == 1000)
-                and len(q['routes']) == 2, 'Base grid coverage or split')
+        require(len(q['routes']) == 2, 'Base grid coverage or split')
+        verify_base_budget(row)
 
 
-def verify_matrix(matrix, router, require_evm_process=False):
+def verify_matrix(matrix, router, require_evm_process=False, *, policy=POLICY):
+    require(policy in POLICIES, 'unsupported handoff policy')
     if require_evm_process:
         require(fixed_quote_matrix.process_complete(matrix.get('evm_process', {})),
                 'incomplete EVM process coverage')
     require(matrix['passed'] is True and not matrix['errors'] and not matrix['missing']
             and matrix['matched_cells'] == matrix['expected_cells'] == len(matrix['cells']) == 64
-            and matrix['checked_plans'] == 68 and matrix['policy_versions'] == [POLICY],
+            and matrix['checked_plans'] == 68 and matrix['policy_versions'] == [policy],
             f"fixed matrix coverage or version: {matrix['errors'][:2]}")
     solana = matrix['sources']['solana']
     require(solana['binaries']['router'] == router, 'Solana router binary mismatch')
     require(solana['fresh_original_SBF_execution'] is True and solana['bound_cells'] == 12,
             'missing bound original-program replay')
     plans = [p for cell in matrix['cells'] for p in cell['plans']]
-    require(len(plans) == 68 and all(p['policyVersion'] == POLICY for p in plans),
+    require(len(plans) == 68 and all(p['policyVersion'] == policy for p in plans),
             'fixed plan policy mismatch')
     return plans
 
@@ -75,8 +77,8 @@ def check_identities(groups):
                    for q in group] for name, group in groups.items()}
 
 
-def check_shared(dag, quotes, shared, costs):
-    require(shared['policy'] == POLICY, 'shared policy mismatch')
+def check_shared(dag, quotes, shared, costs, *, policy=POLICY):
+    require(policy in POLICIES and shared['policy'] == policy, 'shared policy mismatch')
     for mode in ('exact-in', 'exact-out'):
         for level, filename in [('FAST', 'quote.json'), ('VERIFIED', 'verified-quote.json')]:
             q = quotes[dag / mode / filename]
@@ -89,6 +91,8 @@ def check_shared(dag, quotes, shared, costs):
 
 
 def run(args, folder):
+    policy = getattr(args, 'policy', POLICY)
+    require(policy in POLICIES, 'unsupported handoff policy')
     grid, extra = args.grid_dir, args.supplement_dir
     dag = extra / 'dag'
     builds = check_builds(extra, args.router, args.harness)
@@ -127,17 +131,17 @@ def run(args, folder):
                   base=[r['response'] for r in base['rows']],
                   base_limited=[r['response'] for r in limited['rows']], shared=list(quotes.values()))
     for row in cap['rows'] + addressed['rows']:
-        require(row['response']['searchPolicyLimits']['policyVersion'] == POLICY, 'mixed EVM policy')
+        require(row['response']['searchPolicyLimits']['policyVersion'] == policy, 'mixed EVM policy')
     for name, group in groups.items():
-        require(all(q['searchPolicyLimits']['policyVersion'] == POLICY for q in group),
+        require(all(q['searchPolicyLimits']['policyVersion'] == policy for q in group),
                 'mixed search policy: ' + name)
     for mode in ('exact-in', 'exact-out'):
         for name in ('ready.json', 'alternative-1.json', 'verified-alternative-1.json',
                      'verified-simulation.json'):
             load(dag / mode / name)
-    shared = verify_shared(dag, POLICY)
-    costs = verify_costs(dag, POLICY)
-    check_shared(dag, quotes, shared, costs)
+    shared = verify_shared(dag, policy)
+    costs = verify_costs(dag, policy)
+    check_shared(dag, quotes, shared, costs, policy=policy)
     for name, sha in shared['files'].items():
         require(files.setdefault(dag / name, sha) == sha, 'shared input changed during replay')
 
@@ -148,7 +152,8 @@ def run(args, folder):
     matrix_args.output = matrix_path
     matrix = fixed_quote_matrix.run(matrix_args)
     write(matrix_path, matrix)
-    groups['single_pool'] = verify_matrix(matrix, builds['router'], getattr(args, 'require_evm_process', False))
+    groups['single_pool'] = verify_matrix(matrix, builds['router'], getattr(args, 'require_evm_process', False),
+                                          policy=policy)
     process = matrix['evm_process']
     require(process.get('inputs_sha256', {}) == process_pins, 'process inputs changed during matrix replay')
     identities = check_identities(groups)
@@ -169,7 +174,7 @@ def run(args, folder):
     require(fixed_quote_matrix.process_inputs(args) == process_pins, 'process inputs changed during handoff')
     for path, sha in files.items():
         require(digest(path.read_bytes()) == sha, f'input changed during replay: {path}')
-    return dict(policy=POLICY, router_sha256=builds['router'], harness_sha256=builds['harness'],
+    return dict(policy=policy, router_sha256=builds['router'], harness_sha256=builds['harness'],
                 binary_scope=dict(router='SOLANA_BOUND_GRID_ARCHIVED_PROCESS',
                                   harness='SHARED_GETH_DAG_CAPTURE_DIGEST',
                                   evm_grids='RUST_TEST_FIXTURES_POLICY_ONLY'),
@@ -185,6 +190,7 @@ def run(args, folder):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     fixed_quote_matrix.add_process_args(parser)
+    parser.add_argument('--policy', choices=POLICIES, default=POLICY, help='require a single policy across all groups')
     for name in ('grid-dir', 'supplement-dir', 'evm-reports', 'catalog', 'bank-directory',
                  'router', 'harness', 'output'):
         parser.add_argument('--' + name, required=True, type=Path)

@@ -55,6 +55,15 @@ def audit(quote, request, paths, book, exact, high, fixture, records, name, fee_
     interrupted = fee_seed and high
     reasons = ['SIMULATION_LIMIT', 'PRICING_INTERRUPTED'] if interrupted else (
         [] if fee_seed else ['CANDIDATE_LIMIT'])
+    # The fixture evaluates every retained single route. Interrupted pricing
+    # leaves eligibility unresolved but does not cut the allocation search.
+    allocation = quality['allocationSearch']
+    require(allocation['allocationLimitHit'] is False and allocation['refinementDeadlineHit'] is False
+            and allocation['evaluations'] == allocation['singleRouteEvaluations'] == count
+            and allocation['unattemptedSingleRoutes'] == 0
+            and allocation['budgetExhausted'] is interrupted
+            and allocation['exhaustiveWithinGrid'] is (not interrupted),
+            f'{name}: retained route coverage or allocation budget misreported')
     require(quality['budgetReasons'] == reasons and quality['budgetExhausted'] is bool(reasons)
             and ranking['simulationBudgetExhausted'] is interrupted
             and ranking['unavailableReasons'] == ({'MAX_SIMULATION_PLANS': 1} if interrupted else {})
@@ -62,7 +71,9 @@ def audit(quote, request, paths, book, exact, high, fixture, records, name, fee_
             and optimizer['interrupted_candidates'] == int(interrupted)
             and optimizer['evaluated_candidates'] == count - int(interrupted)
             and optimizer.get('zero_fee_dominated_candidates', 0) == (0 if high else count - 1),
-            'Candidate truncation, zero-fee bounds or execution budget misreported')
+            f'{name}: candidate truncation, zero-fee bounds or execution budget misreported: '
+            f'expected {reasons}, got {quality["budgetReasons"]}, '
+            f'unavailable {ranking["unavailableReasons"]}, interrupted {optimizer["interrupted_candidates"]}')
     require(quote['searchPolicyLimits']['singleRouteCostSeedOrder']
             == 'BOUNDED_FEES_RESERVE_BEST_FUNDABLE_FULL_DIRECT_AFTER_GROSS_LEADER'
             and ranking['costAdjustmentApplied'] is True

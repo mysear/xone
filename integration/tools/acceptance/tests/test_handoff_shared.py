@@ -8,14 +8,40 @@ from unittest.mock import patch
 sys.path.append(str(Path(__file__).resolve().parents[1]))
 
 
+class DagAllocationTest(unittest.TestCase):
+    def test_exhaustive_grid_with_pending_off_grid_plans(self):
+        from handoff_shared import verify_dag_allocation
+        limits = dict(policyVersion='quote-search-policy/207', maxAllocationEvaluations=4, splitParts=2)
+        search = dict(evaluations=4, maxEvaluations=4, gridPlanCountLowerBound=4, gridParts=2,
+                      gridPlanCountExact=True, exhaustiveWithinGrid=True, singleRouteEvaluations=2,
+                      gridRefinementEvaluations=2, offGridPending=2, unattemptedSingleRoutes=0,
+                      refinementDeadlineHit=False, budgetExhausted=True)
+        quality = dict(allocationSearch=search, budgetExhausted=True, budgetReasons=['ALLOCATION_LIMIT'])
+        quote = dict(quality=quality, searchPolicyLimits=limits)
+        verify_dag_allocation(quote)
+        limits['policyVersion'] = 'quote-search-policy/208'
+        with self.assertRaisesRegex(ValueError, 'DAG allocation limit'):
+            verify_dag_allocation(quote)
+        search['allocationLimitHit'] = True
+        verify_dag_allocation(quote)
+        for field, value in [('allocationLimitHit', False), ('selectedOutsideGrid', False),
+                             ('offGridEvaluations', 1), ('refinementDeadlineHit', True)]:
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, 'DAG allocation'):
+                quality['allocationSearch'] = dict(search, **{field: value})
+                verify_dag_allocation(quote)
+
+
 @unittest.skipUnless(os.environ.get('XONE_HANDOFF_DAG'), 'requires a shared Geth refresh archive')
 class SharedHandoffTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         import handoff_shared
+        from quote_handoff import POLICIES
         cls.mod = handoff_shared
         cls.root = Path(os.environ['XONE_HANDOFF_DAG'])
-        cls.policy = 'quote-search-policy/207'
+        quote, _ = handoff_shared.read(cls.root / 'exact-in' / 'verified-quote.json')
+        cls.policy = quote['searchPolicyLimits']['policyVersion']
+        cls.other, = (version for version in POLICIES if version != cls.policy)
 
     def test_both_modes(self):
         result = self.mod.verify_shared(self.root, self.policy)
@@ -24,7 +50,7 @@ class SharedHandoffTest(unittest.TestCase):
             self.assertFalse(mode['ready'])
             self.assertEqual(mode['steps'], 5)
         with self.assertRaises(ValueError):
-            self.mod.verify_shared(self.root, 'quote-search-policy/206')
+            self.mod.verify_shared(self.root, self.other)
 
     def test_missing_or_altered_archive(self):
         original = self.mod.read

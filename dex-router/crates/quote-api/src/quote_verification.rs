@@ -116,6 +116,13 @@ impl<'a> VerifiedRouteScope<'a> {
     }
 }
 
+pub(super) fn mark_shared_basis(quality: &mut Value) -> Result<()> {
+    let basis = quality.as_object_mut().and_then(|fields| fields.remove("orderedExecution"));
+    quality["sharedBasis"] = basis.ok_or_else(|| err("EXECUTION_SELECTION_HASH_MISMATCH"))?;
+    quality["orderedExecutionAvailable"] = false.into();
+    Ok(())
+}
+
 pub(super) fn bind_quote_id(identity: Value, quote: &mut Value) -> Result<String> {
     let id = quote_id(identity, quote)?;
     quote["quoteId"] = id.clone().into();
@@ -243,8 +250,7 @@ fn quote_ids_bind_the_final_selection_for_both_amount_directions() {
         let second_id = bind_quote_id(identity.clone(), &mut shared).unwrap();
         assert_ne!(second_id, first_id);
         assert_eq!(shared["quoteId"], second_id);
-        shared["quality"]["sharedBasis"] = shared["quality"].as_object_mut().unwrap()
-            .remove("orderedExecution").unwrap();
+        mark_shared_basis(&mut shared["quality"]).unwrap();
         assert_eq!(bind_quote_id(identity.clone(), &mut shared).unwrap(), second_id);
 
         shared["quality"]["sharedBasis"]["routeSettlements"][0]["routeIndex"] = 1.into();
@@ -585,10 +591,7 @@ impl Api {
                         *response = promoted;
                     }
                     if !ordered_execution_available {
-                        let quality = &mut response["quality"];
-                        let basis = quality.as_object_mut().and_then(|fields| fields.remove("orderedExecution"));
-                        quality["sharedBasis"] = basis.ok_or_else(|| err("EXECUTION_SELECTION_HASH_MISMATCH"))?;
-                        quality["orderedExecutionAvailable"] = false.into();
+                        mark_shared_basis(&mut response["quality"])?;
                     }
                     if !shared {
                         candidate_costs::publish_ordered_baseline(

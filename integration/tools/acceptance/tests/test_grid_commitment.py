@@ -154,13 +154,14 @@ class EvmCommitmentTest(unittest.TestCase):
         self.assertEqual(q, self.grid['rows'][0]['response'])
         original = limits['policyVersion']
         revision = int(original.split('/')[1])
-        versions = range(200, 208)
+        versions = range(200, 209)
         if revision in versions:
             # Use valid limits for the other version to isolate the strategy
             # mismatch, even when all downstream commitments are rebuilt.
             probes = limits['candidatePairProbePolicy']
             legacy = 'BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_AND_GAPS'
             tails = 'BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_GAPS_AND_TAILS'
+            edges = 'BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_GAPS_TAILS_AND_GRID_EDGES'
             mixed = dict(scope='BASE_SLIPSTREAM_CONTEXT_UNISWAP_V3_DIRECT_PAIR',
                          policy='ACTIVE_LIQUIDITY_EQUAL_MARGINAL_WITH_ORDERED_REPLAY',
                          maxLegs=32, maxPairs=32, maxBoundariesPerPair=4, maxProposalsPerPair=2)
@@ -248,10 +249,10 @@ class EvmCommitmentTest(unittest.TestCase):
                 verify(grid, self.cap, self.cap_sha, self.vm)
             for other in versions:
                 # /204 through /207 retain /203's search strategies.
-                if other == revision or min(other, revision) >= 203:
+                if other == revision or (203 <= min(other, revision) and max(other, revision) <= 207):
                     continue
                 limits['policyVersion'] = f'quote-search-policy/{other}'
-                limits['candidatePairProbePolicy'] = tails if other >= 203 else legacy
+                limits['candidatePairProbePolicy'] = edges if other >= 208 else tails if other >= 203 else legacy
                 limits['v3FeeRounding'] = active_rounding if other >= 205 else legacy_rounding
                 limits['sharedCurveSeeds']['maxProposalsPerPair'] = 8 if other >= 207 else 4
                 if other >= 207:
@@ -271,7 +272,7 @@ class EvmCommitmentTest(unittest.TestCase):
                     verify(grid, self.cap, self.cap_sha, self.vm)
             limits.clear()
             limits.update(self.grid['rows'][0]['response']['searchPolicyLimits'])
-            limits['candidatePairProbePolicy'] = legacy if probes == tails else tails
+            limits['candidatePairProbePolicy'] = edges if probes == tails else tails
             sign()
             with self.assertRaisesRegex(ValueError, 'candidatePairProbePolicy|fixed search limits'):
                 verify(grid, self.cap, self.cap_sha, self.vm)

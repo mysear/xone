@@ -187,7 +187,8 @@ def fetch_quote(base, token, quote, timeout):
         return response.code, value
 
 
-ACTIVE_SHARED_POLICIES = ("quote-search-policy/207",)
+GRID_EDGE_POLICIES = ("quote-search-policy/208",)
+ACTIVE_SHARED_POLICIES = ("quote-search-policy/207", *GRID_EDGE_POLICIES)
 ACTIVE_ROUTE_POLICIES = ("quote-search-policy/206", *ACTIVE_SHARED_POLICIES)
 ACTIVE_CENTER_POLICIES = ("quote-search-policy/205", *ACTIVE_ROUTE_POLICIES)
 BASE_MIXED_POLICIES = ("quote-search-policy/204", *ACTIVE_CENTER_POLICIES)
@@ -200,11 +201,12 @@ FEE_SEED_POLICIES = ("quote-search-policy/197", *FUNDABLE_DIRECT_POLICIES)
 COMPARISON_POLICIES = ("quote-search-policy/195", "quote-search-policy/196", *FEE_SEED_POLICIES)
 
 
-def audit_shared_search(quote):
-    """Counters are cumulative over all tried bases, including unsuccessful candidates."""
+def audit_search_policy(quote):
+    """Bind the revision, probe schedule and both directional strategy identifiers."""
     quality, limits = quote["quality"], quote["searchPolicyLimits"]
     version = limits["policyVersion"]
-    probes = ("BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_GAPS_AND_TAILS" if version in TAIL_PROBE_POLICIES
+    probes = ("BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_GAPS_TAILS_AND_GRID_EDGES" if version in GRID_EDGE_POLICIES
+              else "BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_GAPS_AND_TAILS" if version in TAIL_PROBE_POLICIES
               else "BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_AND_GAPS")
     require(limits.get("candidatePairProbePolicy") == probes, "invalid candidate pair probe policy")
     active_shared = version in ACTIVE_SHARED_POLICIES
@@ -257,7 +259,9 @@ def audit_shared_search(quote):
     else:
         require("singleRouteCostSeedOrder" not in limits, "legacy policy claims fee seed order")
     if version in FUNDABLE_DIRECT_POLICIES:
-        if version in TAIL_PROBE_POLICIES:
+        if version in GRID_EDGE_POLICIES:
+            strategies = {"EXACT_IN": "FORWARD_TOKEN_BEAM_V42", "EXACT_OUT": "REVERSE_TOKEN_BEAM_V67"}
+        elif version in TAIL_PROBE_POLICIES:
             strategies = {"EXACT_IN": "FORWARD_TOKEN_BEAM_V41", "EXACT_OUT": "REVERSE_TOKEN_BEAM_V66"}
         elif version == "quote-search-policy/202":
             strategies = {"EXACT_IN": "FORWARD_TOKEN_BEAM_V40", "EXACT_OUT": "REVERSE_TOKEN_BEAM_V65"}
@@ -281,6 +285,13 @@ def audit_shared_search(quote):
             and quote["searchPolicyHash"] == digest(dict(version=version, limits=limits,
                 economicPolicyHash=quote["economicPolicyHash"], exactInStrategy=strategies["EXACT_IN"],
                 exactOutStrategy=strategies["EXACT_OUT"])), "invalid shared search policy commitment")
+
+
+def audit_shared_search(quote):
+    """Counters are cumulative over all tried bases, including unsuccessful candidates."""
+    audit_search_policy(quote)
+    quality, limits = quote["quality"], quote["searchPolicyLimits"]
+    version = limits["policyVersion"]
     if version in ("quote-search-policy/192", "quote-search-policy/193"):
         require("sharedV2BranchSearch" not in limits and "sharedSearch" not in quality,
                 "legacy quote mixes different shared search policies")

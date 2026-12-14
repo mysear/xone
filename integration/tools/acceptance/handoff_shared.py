@@ -114,6 +114,25 @@ def _check_execution(quote, proof, simulation, build):
                 and int(after) - int(before) == sign * int(quote[amount]), 'DAG balance delta')
 
 
+def verify_dag_allocation(quote):
+    # All four ordered grid plans were tried, but two off-grid plans remain.
+    # The selected DAG consists of execution steps, not ordered grid legs.
+    quality, limits = quote['quality'], quote['searchPolicyLimits']
+    search = quality['allocationSearch']
+    if limits['policyVersion'] == 'quote-search-policy/208' or 'allocationLimitHit' in search:
+        require(search.get('allocationLimitHit') is True, 'DAG allocation limit')
+    require(search['evaluations'] == search['maxEvaluations'] == limits['maxAllocationEvaluations']
+            == search['gridPlanCountLowerBound'] == 4
+            and search['gridParts'] == limits['splitParts'] == 2
+            and search['gridPlanCountExact'] is True and search['exhaustiveWithinGrid'] is True
+            and search['singleRouteEvaluations'] == search['gridRefinementEvaluations'] == 2
+            and search.get('offGridPending') == 2 and search['unattemptedSingleRoutes'] == 0
+            and 'offGridEvaluations' not in search and 'selectedOutsideGrid' not in search
+            and search['refinementDeadlineHit'] is False and search['budgetExhausted'] is True
+            and quality['budgetExhausted'] is True and 'ALLOCATION_LIMIT' in quality['budgetReasons'],
+            'DAG allocation coverage')
+
+
 def _mode(load, label, policy):
     exact = label == 'exact-out'
     prefix = 'exact-out-bank/' if exact else ''
@@ -131,6 +150,7 @@ def _mode(load, label, policy):
             and quote['routeKind'] == 'SHARED_DAG' and quote['searchPolicyLimits']['policyVersion'] == policy
             and unified['quoteHash'] == digest(quote) and unified['quoteId'] == quote['quoteId']
             and unified['evidenceId'] == digest(proof), 'DAG request, policy or identity')
+    verify_dag_allocation(quote)
     tx_time = int(execution['timestamp'], 16)
     require(block == binding['block'] and block['hash'] == source['hash'] == execution['parentHash']
             and block['parent_hash'] == source['parentHash'] and block['number_or_slot'] == int(source['number'], 16)

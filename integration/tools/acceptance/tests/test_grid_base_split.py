@@ -8,9 +8,20 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from base_split_commitment import verify_base_commitment
+from base_split_commitment import _outside_grid, verify_base_commitment
 from grid_base_split import bind_grid
+from quote_handoff import check_budget
 from test_grid_commitment import rehash
+
+
+class GridBoundaryTest(unittest.TestCase):
+    def test_cumulative_floor_checks_every_ordered_boundary(self):
+        # floor(10 * i / 4) gives 2, 5, 7, 10. The middle leg of 3 is valid.
+        self.assertFalse(_outside_grid(10, 4, [2, 3, 2, 3]))
+        self.assertTrue(_outside_grid(10, 4, [2, 2, 3, 3]))
+        self.assertTrue(_outside_grid(10, 4, [3, 2, 2, 3]))
+        with self.assertRaisesRegex(ValueError, 'allocation total'):
+            _outside_grid(10, 4, [2, 3, 2])
 
 
 @unittest.skipUnless(os.environ.get('XONE_BASE_GRID_OUTPUT'), 'requires Base archived split grid')
@@ -22,6 +33,9 @@ class BaseSplitCommitments(unittest.TestCase):
 
     def test_complete_and_unique(self):
         self.assertEqual(len(bind_grid(self.grid)), 4)
+        reversed_grid = dict(rows=self.rows[::-1])
+        self.assertEqual(len(bind_grid(reversed_grid)), 4)
+        check_budget(reversed_grid, self.rows[0]['response']['searchPolicyLimits']['maxAllocationEvaluations'])
         for rows in (self.rows[:-1], self.rows[:-1] + [self.rows[0]]):
             with self.assertRaises(ValueError):
                 bind_grid(dict(rows=rows))
@@ -65,6 +79,34 @@ class BaseSplitCommitments(unittest.TestCase):
             bad['response']['quality']['budgetReasons'] = [] if cap == 12 else ['ALLOCATION_LIMIT']
             with self.assertRaisesRegex(ValueError, 'Base allocation budget'):
                 verify_base_commitment(bad)
+
+    def test_selected_grid_and_limit_at_both_gates(self):
+        for index, row in enumerate(self.rows):
+            q = row['response']
+            cap = q['searchPolicyLimits']['maxAllocationEvaluations']
+            search = q['quality']['allocationSearch']
+            mutations = [('selectedOutsideGrid', not search.get('selectedOutsideGrid')),
+                         ('allocationLimitHit', cap != 12), ('refinementDeadlineHit', True),
+                         ('gridParts', 1), ('gridPlanCountLowerBound', 1), ('offGridEvaluations', 0)]
+            if q['searchPolicyLimits']['policyVersion'] == 'quote-search-policy/208':
+                mutations.append(('allocationLimitHit', None))
+                mutations.extend([('offGridPending', 1234), ('offGridPending', 0)])
+                if cap == 12:
+                    pending = search['offGridPending']
+                    mutations.extend([('offGridPending', None), ('offGridPending', float(pending)),
+                                      ('offGridPending', 2 if pending == 3 else 3)])
+            for field, value in mutations:
+                with self.subTest(index=index, field=field, value=value):
+                    bad = deepcopy(self.grid)
+                    altered = bad['rows'][index]['response']['quality']['allocationSearch']
+                    if value is None:
+                        del altered[field]
+                    else:
+                        altered[field] = value
+                    with self.assertRaises(ValueError):
+                        bind_grid(bad)
+                    with self.assertRaises(ValueError):
+                        check_budget(bad, cap)
 
     def test_rehashed_execution_and_settlement(self):
         for index, row in enumerate(self.rows):

@@ -9,6 +9,7 @@ from pathlib import Path
 
 from enriched_grid_test import canonical
 from grid_parity import read, require
+from joint_quote_window import audit_search_policy
 from r01_public_catalog_capture import write_new
 
 
@@ -200,12 +201,15 @@ def verify_commitment(row, settlement, ordered_pools):
     # Mirror the request identity. The wire request omits the
     # null constraints field that the router includes when hashing.
     limits, policy = q['searchPolicyLimits'], q['economicPolicyHash']
-    engine, strategy = (('xone-router/0.1', 'FORWARD_TOKEN_BEAM_V41') if exact_in else
-                        ('xone-router-exact-out/0.1', 'REVERSE_TOKEN_BEAM_V66'))
-    search = canonical(dict(version=limits['policyVersion'], economicPolicyHash=policy, limits=limits,
-                            exactInStrategy='FORWARD_TOKEN_BEAM_V41', exactOutStrategy='REVERSE_TOKEN_BEAM_V66'))
-    require(canonical(limits) == LIMITS and q['searchPolicyHash'] == search and q['engineVersion'] == engine
-            and q['quality']['candidateSearch']['strategy'] == strategy, 'LFJ/V3 fixed search policy')
+    audit_search_policy(q)
+    engine = 'xone-router/0.1' if exact_in else 'xone-router-exact-out/0.1'
+    strategy, search = q['quality']['candidateSearch']['strategy'], q['searchPolicyHash']
+    # Compare to the original /207 limits after checking the actual commitment.
+    base = limits
+    if limits['policyVersion'] == 'quote-search-policy/208':
+        base = dict(limits, policyVersion='quote-search-policy/207',
+                    candidatePairProbePolicy='BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_GAPS_AND_TAILS')
+    require(canonical(base) == LIMITS and q['engineVersion'] == engine, 'LFJ/V3 fixed search policy')
     amount_fields = {'sellAmount'} if exact_in else {'buyAmount', 'maxSellAmount'}
     require(set(req) == {'kind', 'chainKey', 'verification', 'slippageBps', 'caller', 'recipient',
                          'buyToken', 'sellToken'} | amount_fields
@@ -379,6 +383,8 @@ def verify_window(rows, last, require_build=False, require_both=False, require_r
                            for row, (first, second), paid in zip(rows[2:], orders, [3315, 303375], strict=True))
         orders *= 2
     if require_build or require_both:
+        require(len({r['response']['searchPolicyLimits']['policyVersion'] for r in rows}) == 1,
+                'mixed Avalanche search policies')
         enriched = dict(v3, v3=dict(v3['v3'], factory_code_sha256=V3_FACTORY))
         pools = {pool['pool_id']: canonical(pool) for pool in (lfj, enriched)}
         for row, settlement, order in zip(rows, settlements, orders, strict=True):

@@ -143,10 +143,10 @@ impl Api {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    pub(super) async fn populated() -> (Api, Snapshot, String, String) {
+    pub(crate) async fn populated() -> (Api, Snapshot, String, String) {
         populated_with_budget(QuoteViewBudget::default()).await
     }
 

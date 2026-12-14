@@ -13,7 +13,8 @@ async function check(dir, kind) {
   const read = async file => JSON.parse(await readFile(join(dir, file), 'utf8'));
   const quote = parseQuoteResponse(await readFile(join(dir,'verified-quote.json'),'utf8'));
   const policy = quote.searchPolicyLimits?.policyVersion;
-  const activeShared = policy === 'quote-search-policy/207';
+  const gridEdges = policy === 'quote-search-policy/208';
+  const activeShared = gridEdges || policy === 'quote-search-policy/207';
   const seeds = quote.searchPolicyLimits?.sharedCurveSeeds;
   if (activeShared || seeds !== undefined) assert.equal(seeds?.maxProposalsPerPair, activeShared ? 8 : 4);
   if (activeShared) assert.equal(seeds?.maxPairs, 4);
@@ -64,9 +65,11 @@ async function check(dir, kind) {
     });
     assert.equal(quote.searchPolicyLimits.finalCandidateRetentionPolicy,
       'KEEP_FULL_FALLBACK_AND_SPLIT_COVER_THEN_BEST_FUNDABLE_FULL_DIRECT');
-    assert.equal(quote.searchPolicyLimits.candidatePairProbePolicy, tails ?
-      'BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_GAPS_AND_TAILS' : 'BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_AND_GAPS');
-    const [exactInStrategy,exactOutStrategy] = tails ? ['FORWARD_TOKEN_BEAM_V41','REVERSE_TOKEN_BEAM_V66']
+    assert.equal(quote.searchPolicyLimits.candidatePairProbePolicy, gridEdges ?
+      'BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_GAPS_TAILS_AND_GRID_EDGES' :
+      tails ? 'BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_GAPS_AND_TAILS' : 'BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_AND_GAPS');
+    const [exactInStrategy,exactOutStrategy] = gridEdges ? ['FORWARD_TOKEN_BEAM_V42','REVERSE_TOKEN_BEAM_V67']
+      : tails ? ['FORWARD_TOKEN_BEAM_V41','REVERSE_TOKEN_BEAM_V66']
       : compete ? ['FORWARD_TOKEN_BEAM_V40','REVERSE_TOKEN_BEAM_V65']
       : reachable ? ['FORWARD_TOKEN_BEAM_V39','REVERSE_TOKEN_BEAM_V64']
       : ['FORWARD_TOKEN_BEAM_V38','REVERSE_TOKEN_BEAM_V63'];
@@ -201,10 +204,12 @@ async function check(dir, kind) {
     reject({costs:{...quote.costs,executionSelectionHash:'different'}});
     totals.shared++;
   }
+  return policy;
 }
 
 for (const root of roots) {
-  await check(join(root, 'exact-in'), 'EXACT_IN');
-  await check(join(root, 'exact-out'), 'EXACT_OUT');
+  const exactInPolicy = await check(join(root, 'exact-in'), 'EXACT_IN');
+  const exactOutPolicy = await check(join(root, 'exact-out'), 'EXACT_OUT');
+  assert.equal(exactInPolicy, exactOutPolicy, `mixed search policies in ${root}`);
 }
 console.log(JSON.stringify(totals));

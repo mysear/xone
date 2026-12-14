@@ -498,9 +498,9 @@ pub struct SearchResult {
     pub max_labels_per_token: usize,
     pub dropped_labels: usize,
 }
-pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V41";
+pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V42";
 pub const MAX_CAPACITY_REFINEMENT_PROBES: usize = 4;
-pub const CANDIDATE_PAIR_PROBE_POLICY: &str = "BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_GAPS_AND_TAILS";
+pub const CANDIDATE_PAIR_PROBE_POLICY: &str = "BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_GAPS_TAILS_AND_GRID_EDGES";
 const CAPACITY_REFINEMENT_CUTOFF: &str = "CAPACITY_REFINEMENT_CUTOFF";
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -610,7 +610,7 @@ fn best_disjoint_pair<'a, 'p>(
     retained: &'a BTreeMap<Vec<Edge>, Amount>,
     candidates: impl Iterator<Item = (&'a [Edge], &'a Amount)>,
     pools: &BTreeMap<String, Pool>,
-    (target, max_total): (&'a Amount, Option<&Amount>),
+    (target, max_total, parts): (&'a Amount, Option<&Amount>, usize),
     split_family: impl Fn(&[Edge]) -> Option<SplitFamily<'p>>,
     other_slots: usize,
     requires_first: impl Fn(&[Edge]) -> bool,
@@ -775,8 +775,69 @@ fn best_disjoint_pair<'a, 'p>(
                 price_pair(left, right, &(max - &offset))?;
             }
         }
+        // A fixed tail fraction can miss the first profitable grid shard.
+        // Cumulative floors give different sizes in the two execution orders
+        // when the total has a remainder. The quote cache charges each route
+        // and quantity only once, including overlaps with earlier probes.
+        let first = &target.0 / parts;
+        let last = &target.0 * (parts - 1) / parts;
+        for (left, right, min, max) in alternative_amounts {
+            if !check_deadline()? {
+                break;
+            }
+            let (_, _, _, left_first, _) = &routes[left];
+            let (_, _, _, right_first, _) = &routes[right];
+            for boundary in [&first, &last] {
+                if !right_first && boundary >= &min && boundary <= &max {
+                    price_pair(left, right, boundary)?;
+                }
+                if !left_first {
+                    let reverse = &target.0 - boundary;
+                    if reverse >= min && reverse <= max {
+                        price_pair(left, right, &reverse)?;
+                    }
+                }
+            }
+        }
     }
     Ok((best, comparisons_limited))
+}
+
+#[test]
+fn grid_edge_probes_respect_execution_order_and_cache_repeated_quotes() {
+    let routes = ["a", "b", "c"].map(|pool| vec![Edge {
+        pool_id: pool.into(), protocol: "uniswap-v2".into(), from_token: None,
+        to: "buy".into(), zero_for_one: true, orca_two_hop: false,
+    }]);
+    let amount = |n: u32| Amount(n.into());
+    let target = amount(101);
+    // For twenty parts the nonempty grid edges in order are 5 and 95.
+    // The complements in the opposite order are 96 and 6.
+    for (first, desired) in [("a", 5), ("a", 95), ("b", 6), ("b", 96)] {
+        let mut seen = BTreeSet::new();
+        let (cover, limited) = best_disjoint_pair(
+            Some((&routes[0], &target)),
+            &BTreeMap::new(),
+            routes[1..].iter().map(|route| (route.as_slice(), &target)),
+            &BTreeMap::new(),
+            (&target, None, 20),
+            |_| Some(SplitFamily::General),
+            1,
+            |edges| edges[0].pool_id == first,
+            |total, best| total > best,
+            || Ok(true),
+            |edges, quantity| {
+                assert!(seen.insert((edges[0].pool_id.clone(), quantity.clone())));
+                Ok(Some(if edges[0].pool_id == "b" && *quantity == amount(101 - desired) {
+                    target.clone()
+                } else {
+                    quantity.clone()
+                }))
+            },
+        ).unwrap();
+        assert!(!limited);
+        assert_eq!(cover.unwrap()[&routes[0]], amount(desired));
+    }
 }
 
 #[test]
@@ -801,7 +862,7 @@ fn disjoint_pairs_compete_with_a_priced_capacity_cover() {
 
     let exact_in = best_disjoint_pair(
         None, &retained, routes.iter().zip(&capacities).map(|(route, capacity)| (route.as_slice(), capacity)),
-        &BTreeMap::new(), (&target, None), |_| Some(SplitFamily::General), 5, |_| false, |a, b| a > b, || Ok(true),
+        &BTreeMap::new(), (&target, None, 4), |_| Some(SplitFamily::General), 5, |_| false, |a, b| a > b, || Ok(true),
         |route, quantity| Ok(price(route, quantity, 28, 45)),
     ).unwrap();
     assert_eq!(exact_in, (Some(expected.clone()), false));
@@ -810,7 +871,7 @@ fn disjoint_pairs_compete_with_a_priced_capacity_cover() {
         let limit = amount(input_cap);
         let exact_out = best_disjoint_pair(
             None, &retained, routes.iter().zip(&capacities).map(|(route, capacity)| (route.as_slice(), capacity)),
-            &BTreeMap::new(), (&target, Some(&limit)), |_| Some(SplitFamily::General), 5, |_| false, |a, b| a < b, || Ok(true),
+            &BTreeMap::new(), (&target, Some(&limit), 4), |_| Some(SplitFamily::General), 5, |_| false, |a, b| a < b, || Ok(true),
             |route, quantity| Ok(price(route, quantity, 20, pair_price)),
         ).unwrap();
         assert_eq!(exact_out, (improves.then(|| expected.clone()), false));
@@ -837,7 +898,7 @@ fn disjoint_pairs_can_fill_the_gap_between_observed_capacities() {
             &BTreeMap::new(),
             routes.iter().zip(&observed).map(|(route, capacity)| (route.as_slice(), capacity)),
             &BTreeMap::new(),
-            (&target, max_total.as_ref()),
+            (&target, max_total.as_ref(), 4),
             |_| Some(SplitFamily::General),
             2,
             |_| false,
@@ -1306,7 +1367,7 @@ fn exact_out_candidate_truncation_retains_a_cover_that_can_settle_in_order() {
         &cover,
         probes.iter().map(|(edges, capacity, _)| (edges.as_slice(), capacity)),
         &pools,
-        (&target, Some(&max_input)),
+        (&target, Some(&max_input), 4),
         |_| Some(SplitFamily::General),
         2,
         requires_first,
@@ -3535,7 +3596,7 @@ fn search_candidates_inner(
                 &retained_cover,
                 found.iter().map(|candidate| (candidate.0.edges.as_slice(), &candidate.0.amount_in)),
                 &base,
-                (input, None),
+                (input, None, split_parts),
                 |edges| (funds.is_none() || edges.iter().all(|edge| edge.protocol != xone_domain::trident::PROFILE))
                     .then_some(SplitFamily::General),
                 remaining,

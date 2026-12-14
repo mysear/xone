@@ -12,6 +12,25 @@ import quote_handoff as gate
 
 
 class HandoffTest(unittest.TestCase):
+    def test_matrix_defaults_to_grid_edges_and_requires_explicit_archive_policy(self):
+        old, new = 'quote-search-policy/207', 'quote-search-policy/208'
+        plans = [dict(policyVersion=old) for _ in range(68)]
+        cells = [dict(plans=[p]) for p in plans[:64]]
+        cells[0]['plans'].extend(plans[64:])
+        solana = dict(binaries=dict(router='router'), fresh_original_SBF_execution=True, bound_cells=12)
+        matrix = dict(passed=True, errors=[], missing=[], matched_cells=64, expected_cells=64,
+                      cells=cells, checked_plans=68, policy_versions=[old], sources=dict(solana=solana))
+        with self.assertRaisesRegex(ValueError, 'coverage or version'):
+            gate.verify_matrix(matrix, 'router')
+        self.assertEqual(len(gate.verify_matrix(matrix, 'router', policy=old)), 68)
+        matrix['policy_versions'] = [new]
+        for plan in plans[1:]:
+            plan['policyVersion'] = new
+        with self.assertRaisesRegex(ValueError, 'plan policy mismatch'):
+            gate.verify_matrix(matrix, 'router')
+        plans[0]['policyVersion'] = new
+        self.assertEqual(len(gate.verify_matrix(matrix, 'router')), 68)
+
     def test_router_and_harness_have_distinct_capture_digests(self):
         with TemporaryDirectory() as tmp:
             extra = Path(tmp)
@@ -66,9 +85,10 @@ class CapturedHandoffTest(unittest.TestCase):
     def test_matrix_requires_one_version_and_binary(self):
         matrix, _ = read(Path(os.environ['XONE_GRID_CASE_DIR']) / 'matrix.json')
         router = matrix['sources']['solana']['binaries']['router']
-        self.assertEqual(len(gate.verify_matrix(matrix, router)), 68)
+        policy, = matrix['policy_versions']
+        self.assertEqual(len(gate.verify_matrix(matrix, router, policy=policy)), 68)
         with self.assertRaisesRegex(ValueError, 'binary mismatch'):
-            gate.verify_matrix(matrix, '0' * 64)
+            gate.verify_matrix(matrix, '0' * 64, policy=policy)
         for mutation in ('incomplete', 'failed', 'mixed', 'unbound', 'stale'):
             altered = deepcopy(matrix)
             if mutation == 'incomplete':
@@ -76,13 +96,13 @@ class CapturedHandoffTest(unittest.TestCase):
             elif mutation == 'failed':
                 altered['errors'].append('missing VM')
             elif mutation == 'mixed':
-                altered['cells'][0]['plans'][0]['policyVersion'] = 'quote-search-policy/206'
+                altered['cells'][0]['plans'][0]['policyVersion'] = next(v for v in gate.POLICIES if v != policy)
             elif mutation == 'unbound':
                 altered['sources']['solana']['bound_cells'] = 0
             else:
                 altered['sources']['solana']['fresh_original_SBF_execution'] = False
             with self.subTest(mutation=mutation), self.assertRaises(ValueError):
-                gate.verify_matrix(altered, router)
+                gate.verify_matrix(altered, router, policy=policy)
 
     def test_base_profiles_are_not_interchangeable(self):
         normal, _ = read(Path(os.environ['XONE_GRID_CASE_DIR']) / 'base-grid.json')

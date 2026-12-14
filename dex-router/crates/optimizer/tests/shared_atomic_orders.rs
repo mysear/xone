@@ -295,9 +295,10 @@ fn replay(
     exact_out: bool,
     first: usize,
     shard: u64,
+    total: u64,
 ) -> Option<u64> {
     let mut score = 0;
-    for (branch, mut quantity) in [(first, shard), (1 - first, 61 - shard)] {
+    for (branch, mut quantity) in [(first, shard), (1 - first, total - shard)] {
         if quantity == 0 {
             continue;
         }
@@ -324,6 +325,167 @@ fn replay(
         score += quantity;
     }
     Some(score)
+}
+
+#[test]
+fn local_refinement_quota_is_not_a_cut_when_both_orders_finish() {
+    let reserves = [(1000, 3000); 3];
+    let mut pairs = pools([reserves[0]; 4]);
+    pairs.remove(2);
+    let graph = Graph::build(&pairs).unwrap();
+    let sell = &pairs[0].token0;
+    let buy = &pairs[2].token1;
+    let total = amount(3);
+    let budget = Budget {
+        split_parts: 2,
+        ..BUDGET
+    };
+    let inputs = xone_routing::search(&graph, &pairs, sell, buy, &total, budget).unwrap();
+    let outputs = xone_routing::exact_out::search(
+        &graph,
+        &pairs,
+        sell,
+        buy,
+        &total,
+        budget,
+        SearchExecution {
+            max_pools_per_hop: None,
+            control: None,
+            funds: None,
+        },
+    )
+    .unwrap();
+    assert_eq!((inputs.candidates.len(), outputs.candidates.len()), (2, 2));
+
+    // Each execution order admits one full order, the [1, 2] grid
+    // split and its [2, 1] off-grid neighbor. Replay the shared suffix
+    // against the reserves left by the first route.
+    let scores = |exact_out| {
+        (0..2)
+            .flat_map(|first| (1..=3).map(move |shard| (first, shard)))
+            .map(|(first, shard)| replay(reserves, false, exact_out, first, shard, 3).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let best_buy = amount(scores(false).into_iter().max().unwrap());
+    let best_sell = amount(scores(true).into_iter().min().unwrap());
+    for max_evaluations in [5, 6, 7] {
+        let limits = OptimizationLimits {
+            parts: 2,
+            max_evaluations,
+            ..LIMITS
+        };
+        let end = Instant::now() + Duration::from_secs(10);
+        let input = optimize_with_refinement_cutoff(
+            &pairs,
+            &inputs.candidates,
+            &total,
+            &Amount::zero(),
+            limits,
+            execution(),
+            end,
+        )
+        .unwrap();
+        let output = exact_out::optimize_with_refinement_cutoff(
+            &pairs,
+            &outputs.candidates,
+            &total,
+            &amount(1000),
+            limits,
+            execution(),
+            end,
+        )
+        .unwrap();
+        assert_eq!(input.allocation.gross_buy_amount, best_buy);
+        assert_eq!(output.allocation.required_input, best_sell);
+        assert!(input.grid_exhaustive && output.grid_exhaustive);
+        let expected = max_evaluations.min(6);
+        assert_eq!(
+            (input.evaluations, output.evaluations),
+            (expected, expected)
+        );
+        assert_eq!(
+            (input.off_grid_evaluations, output.off_grid_evaluations),
+            (expected - 4, expected - 4)
+        );
+        let truncated = max_evaluations < 6;
+        assert_eq!(
+            (input.budget_exhausted, output.budget_exhausted),
+            (truncated, truncated),
+            "max_evaluations={max_evaluations}"
+        );
+        assert_eq!(
+            (input.allocation_limit_hit, output.allocation_limit_hit),
+            (truncated, truncated),
+            "max_evaluations={max_evaluations}"
+        );
+    }
+}
+
+#[test]
+fn topology_quota_reports_unvisited_order_after_integer_refinement() {
+    use xone_optimizer::{cost_scoring::CandidateCost, RefinementExecution};
+    for (out, n, reserves) in [(false, 256, (1000, 3000)), (true, 160, (3000, 1000))] {
+        let mut pairs = pools([reserves; 4]);
+        pairs.remove(2);
+        let graph = Graph::build(&pairs).unwrap();
+        let sell = &pairs[0].token0;
+        let buy = &pairs[2].token1;
+        let total = amount(n);
+        let budget = Budget { split_parts: 2, ..BUDGET };
+        for cap in [34, 35] {
+            let limits = OptimizationLimits { parts: 2, max_evaluations: cap, ..LIMITS };
+            let refinement = RefinementExecution {
+                execution: execution(),
+                refine_until: Instant::now() + Duration::from_secs(10),
+            };
+            // Price the two orders around different centers. At 34 evaluations
+            // all queued work drains, but the first order ends just before
+            // trying its best quantities in reverse order.
+            let mut reversed = false;
+            let mut fee = |id: &str, shard: &Amount, gross: &Amount| {
+                let x = shard.to_string().parse::<u64>().unwrap();
+                let y = gross.to_string().parse::<u64>().unwrap();
+                let penalty = if x == n {
+                    1000
+                } else if id == pairs[0].pool_id {
+                    x.abs_diff(12)
+                } else {
+                    reversed |= x == n - 12;
+                    500 + x.abs_diff(n / 2)
+                };
+                let base = if out { 10_000u64.checked_sub(y).unwrap() } else { 1000 + y };
+                Ok(CandidateCost::Priced(amount(base + penalty)))
+            };
+            let (evaluations, cut, pending) = if out {
+                let paths = xone_routing::exact_out::search(
+                    &graph, &pairs, sell, buy, &total, budget,
+                    SearchExecution { max_pools_per_hop: None, control: None, funds: None },
+                ).unwrap();
+                let o = exact_out::optimize_with_candidate_checks(
+                    &pairs, &paths.candidates, &total, &amount(999_999), limits, refinement,
+                    &mut |a| {
+                        let first = &a.routes[0];
+                        fee(&first.edges[0].pool_id, first.output_target(), &a.required_input)
+                    },
+                ).unwrap().optimization;
+                (o.evaluations, o.allocation_limit_hit, o.off_grid_pending)
+            } else {
+                let paths = xone_routing::search(&graph, &pairs, sell, buy, &total, budget).unwrap();
+                let o = xone_optimizer::optimize_with_candidate_checks(
+                    &pairs, &paths.candidates, &total, limits, refinement,
+                    &mut |a| {
+                        let first = &a.routes[0];
+                        fee(&first.path.edges[0].pool_id, &first.amount_in, &a.gross_buy_amount)
+                    },
+                ).unwrap().optimization;
+                (o.evaluations, o.allocation_limit_hit, o.off_grid_pending)
+            };
+            assert_eq!(evaluations, cap);
+            assert_eq!(reversed, cap == 35);
+            assert_eq!(cut, !reversed, "out={out}, cap={cap}");
+            assert_eq!(pending, usize::from(!reversed));
+        }
+    }
 }
 
 #[test]
@@ -374,7 +536,7 @@ fn shared_prefix_and_suffix_reach_the_integer_oracle_in_each_direction() {
             let mut oracle = Vec::new();
             for first in 0..2 {
                 for shard in 1..=61 {
-                    if let Some(score) = replay(reserves, prefix, exact_out, first, shard) {
+                    if let Some(score) = replay(reserves, prefix, exact_out, first, shard, 61) {
                         oracle.push((score, first, shard));
                     }
                 }

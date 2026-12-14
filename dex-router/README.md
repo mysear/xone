@@ -89,6 +89,8 @@ Make会使用本项目锁文件。`make check`包含格式、静态检查、测�
 
 ExactIn、ExactOut 和免地址估算都在 `quality.budgetReasons` 列出本次计算实际触发的限制。数组非空时 `quality.budgetExhausted` 为 `true`。例如 `["CANDIDATE_LIMIT", "SIMULATION_LIMIT"]` 表示候选路线被裁剪，且有方案因仿真次数上限未能完成费用比较。仅用完最后一次额度且所有工作已完成时，数组仍为空。数组为空也不代表全局最优。
 
+`quality.allocationSearch.allocationLimitHit` 单独记录分配搜索因自身额度不足而跳过的工作。某一组路径用完局部配额后，剩余方案仍可用请求的剩余额度补算。如果定价中断且分配次数也不足，`budgetReasons` 同时列出 `PRICING_INTERRUPTED` 和 `ALLOCATION_LIMIT`。仅定价中断时不据此推断分配次数不足。
+
 成功响应只提供已经完整计算的金额。判断方案是否经过独立仿真时，请另查验证结果。预算内无法得到完整方案时，HTTP 504 返回 `BUDGET_EXHAUSTED` 或 `TRAVERSAL_BUDGET_EXHAUSTED`。
 
 收到 HTTP 429 后，按响应头 `Retry-After` 指定的秒数暂停请求。分钟配额用尽时，等待时间向上取整至下一分钟窗口，范围为 1 到 60 秒。并发容量暂满时建议等待 1 秒。允许的跨域客户端也可读取该响应头。
@@ -353,6 +355,8 @@ Solana 的 finalized RPC 快照会保留已记录的停机缺口。历史交易�
 整单候选的毛输出或所需输入达到保留路径的金额界，并且完整整数枚举超过评估额度时，纯金额排序可提前结束。`quality.allocationSearch.stoppedAtAmountBound` 标记此情形，`quality.objectiveBound` 给出该金额界和零差距。费用评分仍继续比较可行方案。
 
 对具备有限流动性模型的独立路径，限时求解器按共同边际价格生成网格外整数分配，再逐跳复算实际成交并评估费用。模型涵盖原有储备型 V2，以及使用已验证 tick 窗口流动性上限的 Uniswap V3 和 Pancake V3。`quality.allocationSearch.offGridEvaluations` 报告已评估的网格外分配数量，`selectedOutsideGrid` 标记最终选中方案的位置。`exhaustiveWithinGrid` 仍表示配置网格的覆盖情况。
+
+当报价带有 `selectedOutsideGrid` 且最终改选另一份有序方案时，原标记保留在 `quality.primaryOrderedPlan`，新标记按最终各路的卖出量或目标买入量重新计算。共享池合并后的执行步骤不适用有序拆单网格，此时从 `allocationSearch` 移除该标记，原标记随有序方案保留在 `quality.orderedExecution`。仅有共享执行可用时，原标记随数学基础保留在 `quality.sharedBasis`。
 
 当本次搜索找到可行的整单单路径时，`quality.singleRouteBaseline.selectedRawImprovement` 返回选中方案相对该基线的带符号金额差，以最小单位的十进制字符串表示。ExactIn 减去基线毛输出，ExactOut 用基线所需输入减去选中方案的所需输入。正值表示原始金额改善，负值可出现在按执行费用排名的报价中。`quality.allocationSearch.configuredMaxSplits` 是配置上限，`maxSplits` 是由保留路径数量和有效分配粒度进一步约束的上限。
 
@@ -732,6 +736,8 @@ Solana 双节点核账时，主节点初判过期后，系统会在同一超时�
 从 `quote-search-policy/202` 起，每跳允许至少两个池时，即使直达池已占满名额，搜索也会在原预算内尝试一条续路。按完整路径的收付金额比较，保留最佳全额直达，其余名额优先考虑更好的全额路径，再比分片汇率。若没有全额路径，保留一个可完成续路的池参与拆单。每跳只允许一个池时仍优先全额直达。
 
 从 `quote-search-policy/203` 起，两个互不冲突的池或路径参与拆单且候选数即将超限时，搜索在已有试算后，按可行分配区间从两端向内取八分之一、十六分之一的整数偏移量。这给只适合承接小额的池参与分配的机会。新增试算与原搜索共用预算，仍按实际金额选择已验证的分配。
+
+从 `quote-search-policy/208` 起，候选裁剪前还会试算配置网格的首个和末个拆分点。ExactIn 按卖出总量分配，ExactOut 按目标买入总量分配。按执行顺序对累计数量向下取整，剩余原子单位交给后一路。以 100,001 分 20 份为例，第一路可取 5,000，最后一路可取 5,001。只比较符合容量及顺序限制的方案，同一路径同一数量复用试算结果。该步骤沿用原搜索预算。
 
 `GET /v1/quote-options` 报告配置上限。成功响应的 `quality.candidateSearch` 分别标记每跳池数截断和候选遍历截断，`quality.traversalBudget` 报告累计消耗。搜索截断后仍无法完成分配时，接口会返回预算错误。
 
