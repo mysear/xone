@@ -8,7 +8,7 @@ import {keccak256,v3WireHash} from './keccak.js?v=v3-receipt';
 import {verifyEvmSigner} from './evm-signer.js';
 
 // Share the same read-only RPC controls with the separate ERC-20 approval flow.
-export {preparedAccount,timedPreflight,wholeSecondExpiry,checkSigningHead,pinnedReader,
+export {preparedAccount,timedPreflight,wholeSecondExpiry,checkSigningHead,pinnedReader,headerPins,receiptIdentity,
   runtimeDigest,rpcInteger,tokenQuantity,validHash};
 
 export async function request(provider,method,params=[]){
@@ -1134,7 +1134,7 @@ function headerPins(){
     if(number>0n) pin(number-1n,header.parentHash);
     return number;
   }
-  return {byHeight,byHash,pinHeader};
+  return {byHeight,byHash,pin,pinHeader};
 }
 
 // Both swap routers need the same canonical chain checks. Keep the execution

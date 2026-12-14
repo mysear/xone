@@ -9,10 +9,27 @@ const browser=await chromium.launch({headless:true,channel:process.env.XONE_CHRO
 try{
   const page=await browser.newPage({locale:'zh-CN',serviceWorkers:'block'});
   page.setDefaultTimeout(8000);
-  const pkg=approval(),node=ledger(pkg),unexpected=[];
+  const pkg=approval(),unexpected=[];
+  let node=ledger(pkg),peer=ledger(pkg),hold;
+  const endpoint=origin+'/approval-rpc';
   page.on('pageerror',()=>unexpected.push('pageerror'));
-  await page.route('**/*',route=>{
+  await page.route('**/*',async route=>{
     const req=route.request(),{origin:host,pathname:path}=new URL(req.url());
+    if(req.method()==='POST' && req.url()===endpoint){
+      const {id,method,params}=req.postDataJSON();
+      assert(!req.headers().authorization && !req.headers().referer && !req.headers().cookie);
+      if(hold){
+        await hold.promise;
+        return route.abort();
+      }
+      const json={id,jsonrpc:'2.0'};
+      try{json.result=await peer.request({method,params});}
+      catch(error){
+        if(error.code!==-32000)unexpected.push(method);
+        json.error={code:-32000,message:'unknown block'};
+      }
+      return route.fulfill({json});
+    }
     if(req.method()==='GET' && host===origin){
       if(path==='/favicon.ico')return route.fulfill({status:204});
       if(path==='/'||/^\/src\/[\w-]+\.(?:js|css)$/.test(path))
@@ -65,6 +82,53 @@ try{
   await field('Clear').click();
   assert.equal(await field('Hash').inputValue(),'');
   assert.equal(await field('Terms').textContent(),'');
-  assert.deepEqual([...node.unexpected,...unexpected],[]);
-  console.log('Expired authorization package: invalid import rejected, explicit reads, pending, inclusion and reorg passed.');
+  assert.deepEqual([...node.unexpected,...peer.reads,...unexpected],[]);
+  node=ledger(pkg,'reincluded');
+  peer=ledger(pkg,'reincluded');
+  peer.extend();
+  peer.finalized=peer.sibling;
+  const consent=field('Consent'),check=field('Check'),url=field('WitnessUrl'),status=field('Status');
+  await upload(pkg);
+  await field('Terms').filter({hasText:pkg.spender}).waitFor();
+  await field('Hash').fill(node.hash);
+  await consent.check();
+  await field('WitnessEnabled').check();
+  assert(await consent.isDisabled() && !await consent.isChecked());
+  await url.fill(endpoint+'?unsafe=1');
+  const query=async text=>{
+    assert(!await consent.isChecked() && await check.isDisabled());
+    await consent.check();
+    await check.click();
+    await status.filter({hasText:text}).waitFor();
+    assert(await check.isDisabled());
+    return status.innerText();
+  };
+  await query('核账未通过');
+  assert.equal(node.reads.length+peer.reads.length,0);
+  await url.fill(endpoint);
+  await consent.check();
+  await field('Finalized').check();
+  const waiting=await query('NOT_COVERED');
+  assert(waiting.includes('双节点') && waiting.includes('共同') && waiting.includes(node.head.hash));
+  peer.finalized=peer.block;
+  const covered=await query('COVERED · 两个节点');
+  assert(covered.includes(node.block.hash) && covered.includes('共同观测额度 '+pkg.amount));
+  peer.mode='absent';
+  assert(!(await query('核账未通过')).includes('SUCCESS'));
+  peer.mode='mined';
+  // A changed endpoint must cancel a blocked witness read and clear consent.
+  hold=Promise.withResolvers();
+  const started=page.waitForRequest(endpoint);
+  await consent.check();
+  await check.click();
+  await started;
+  await url.fill(endpoint+'/new');
+  hold.resolve();
+  assert(await check.isDisabled() && !await consent.isChecked());
+  await page.click('#evmApprovalReceipt summary');
+  await page.waitForFunction(()=>document.querySelector('#evmApprovalReceiptWitnessUrl').value==='');
+  assert(!await field('WitnessEnabled').isChecked() && !await field('Finalized').isChecked());
+  assert.equal(await status.textContent(),'');
+  assert.deepEqual([...node.unexpected,...peer.unexpected,...unexpected],[]);
+  console.log('Expired approval: single and dual reads, reorg, finalized coverage, divergence and cancellation passed.');
 }finally{await browser.close();}

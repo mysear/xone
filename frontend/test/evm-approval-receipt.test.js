@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {readFile} from 'node:fs/promises';
 import {evmHeaderHash,evmReceiptWire,evmTrieRoot} from '../src/evm-block-roots.js';
-import {validateApprovalPackage,reviewApprovalReceipt} from '../src/evm-approval-receipt.js';
+import {validateApprovalPackage,reviewApprovalReceipt,reviewApprovalWitness} from '../src/evm-approval-receipt.js';
 
 test('Ethereum 17000000 independently binds the pre-Shanghai header and 102 receipts',async()=>{
   const url=new URL('../../integration/test/source/chain-receipt-vectors/ethereum/vector.json',import.meta.url);
@@ -18,6 +18,8 @@ test('Ethereum 17000000 independently binds the pre-Shanghai header and 102 rece
 // The optional grid uses the integration project's local ethers installation.
 const file=process.env.XONE_APPROVAL_RECEIPT_INPUT;
 const review=(node,pkg,previous)=>reviewApprovalReceipt(node,pkg,node.hash,()=>true,previous);
+const witness=(a,b,pkg,previous=null,finalized=true)=>
+  reviewApprovalWitness(a,b,pkg,a.hash,()=>true,previous,finalized);
 test('all 24 browser approvals retain the exact payer, amount and call after expiry',{skip:!file},async()=>{
   const {ledger}=await import('./evm-approval-receipt-fixture.mjs');
   const packages=JSON.parse(await readFile(file,'utf8'));
@@ -33,13 +35,133 @@ test('all 24 browser approvals retain the exact payer, amount and call after exp
     assert.equal(result.executionFeeWei,'230000');
     const l1=BigInt(node.row.l1Fee??0),operator=BigInt(node.row.operatorFee??0);
     assert.equal(result.feeWei,String(230000n+l1+operator));
+    const peer=ledger(pkg);
+    peer.extend();
+    peer.finalized=peer.head;
+    const both=await witness(node,peer,pkg);
+    assert.equal(both.status,'SUCCESS');
+    assert.equal(both.witness,true);
+    assert.equal(both.headHash,node.head.hash);
+    assert.equal(both.currentAllowance,pkg.amount);
+    assert.equal(both.coverage,'COVERED');
+    assert.equal(both.checkpoint.hash,node.block.hash);
+    assert.equal(both.checkpoint.number,result.blockNumber);
+    assert.equal(both.feeWei,result.feeWei);
     if(pkg.chainKey!=='evm:56'){
       assert.equal(result.l1FeeWei,String(l1));
       assert.equal(result.operatorFeeWei,'307');
       node.row.l1Fee='0x1';
       await assert.rejects(review(node,pkg));
+      await assert.rejects(witness(peer,node,pkg));
     }
     assert.deepEqual(node.unexpected,[]);
+  }
+});
+
+test('dual approval reviews require matching transaction, history and common canonical state',{skip:!file},async()=>{
+  const {approval,ledger}=await import('./evm-approval-receipt-fixture.mjs');
+  const pkg=approval(),a=ledger(pkg),b=ledger(pkg);
+  await assert.rejects(witness(a,a,pkg));
+  for(const field of ['genesis','anchor']){
+    const bad=ledger(pkg);
+    bad[field].hash='0x'+'be'.repeat(32);
+    await assert.rejects(witness(a,bad,pkg));
+  }
+  for(const [mode,status] of [['absent','UNSEEN'],['pending','PENDING']]){
+    a.mode=mode;
+    await assert.rejects(witness(a,b,pkg));
+    b.mode=mode;
+    const result=await witness(a,b,pkg);
+    assert.equal(result.status,status);
+    assert.equal(result.checkpoint,null);
+    assert.equal(result.coverage,null);
+  }
+  a.mode=b.mode='mined';
+  const original=await witness(a,b,pkg,null,false);
+  assert.equal(original.status,'SUCCESS');
+  assert.equal(original.coverage,null);
+  assert.equal(original.checkpoint,null);
+  for(const fault of ['fee','input','signer','changed','revert','pin','reincluded']){
+    await assert.rejects(witness(a,ledger(pkg,fault),pkg),undefined,fault);
+  }
+  const reverted=await witness(ledger(pkg,'revert'),ledger(pkg,'revert'),pkg);
+  assert.equal(reverted.status,'REVERTED');
+  assert.equal(reverted.coverage,'COVERED');
+  a.mode=b.mode='absent';
+  assert.equal((await witness(a,b,pkg,original)).status,'UNSEEN');
+  const left=ledger(pkg,'reincluded'),right=ledger(pkg,'reincluded');
+  left.mode=right.mode='absent';
+  await assert.rejects(witness(a,right,pkg,original));
+  assert.equal((await witness(left,right,pkg,original)).status,'REORGED');
+  left.mode=right.mode='mined';
+  left.finalized=left.sibling;
+  const moved=await witness(left,right,pkg,original);
+  assert.equal(moved.status,'SUCCESS');
+  assert.equal(moved.reorg,true);
+  assert.equal(moved.coverage,'NOT_COVERED');
+  assert.equal(moved.checkpoint.hash,left.sibling.hash);
+  left.finalized=left.block;
+  assert.equal((await witness(left,right,pkg,moved)).coverage,'COVERED');
+});
+
+test('a moving finalized tag cannot upgrade coverage mid-review or retreat',{skip:!file},async()=>{
+  const {approval,ledger}=await import('./evm-approval-receipt-fixture.mjs');
+  const pkg=approval();
+  for(const advance of [true,false]){
+    const primary=ledger(pkg,'reincluded'),peer=ledger(pkg,'reincluded'),read=peer.request;
+    peer.finalized=advance?peer.sibling:peer.head;
+    let tags=0;
+    peer.request=async req=>{
+      if(req.method==='eth_getBlockByNumber' && req.params[0]==='finalized' && ++tags===2)
+        peer.finalized=advance?peer.head:peer.sibling;
+      return read(req);
+    };
+    if(advance){
+      const result=await witness(primary,peer,pkg);
+      assert.deepEqual(result.checkpoint,{number:String(BigInt(peer.sibling.number)),hash:peer.sibling.hash});
+      assert.equal(result.coverage,'NOT_COVERED');
+    }else await assert.rejects(witness(primary,peer,pkg));
+    assert.equal(tags,2);
+  }
+});
+
+test('dual approval bounds and independently sealed fork conflicts',{skip:!file},async()=>{
+  const {approval,ledger}=await import('./evm-approval-receipt-fixture.mjs');
+  const pkg=approval(1),a=ledger(pkg),b=ledger(pkg);
+  b.extend(16);
+  assert.equal((await witness(a,b,pkg)).headHash,a.head.hash);
+  b.extend();
+  await assert.rejects(witness(a,b,pkg));
+  a.extend(31);
+  b.extend(14);
+  a.finalized=a.tip;
+  b.finalized=b.tip;
+  assert.equal((await witness(a,b,pkg)).coverage,'COVERED');
+  a.finalized=a.extend();
+  b.finalized=b.extend();
+  await assert.rejects(witness(a,b,pkg));
+  const unchanged=ledger(pkg);
+  const conflict=ledger(pkg);
+  conflict.forkHead();
+  await assert.rejects(witness(unchanged,conflict,pkg));
+  const bad=ledger(pkg);
+  bad.finalized=null;
+  await assert.rejects(witness(unchanged,bad,pkg));
+  assert.equal((await witness(unchanged,bad,pkg,null,false)).status,'SUCCESS');
+  // During the read the witness advances one height. Both the newer
+  // canonical block and the observed allowance must remain compatible.
+  for(const changed of [false,true]){
+    const node=ledger(pkg),read=node.request;
+    let heads=0;
+    node.request=async req=>{
+      if(req.method==='eth_getBlockByNumber' && req.params[0]==='latest' && ++heads===2)node.extend();
+      if(changed && req.method==='eth_call' && req.params[1].blockHash===node.tip.hash && heads>1)
+        return '0x'+'0'.repeat(64);
+      return read(req);
+    };
+    if(changed)await assert.rejects(witness(unchanged,node,pkg));
+    else assert.equal((await witness(unchanged,node,pkg)).headHash,unchanged.head.hash);
+    assert.equal(heads,2);
   }
 });
 

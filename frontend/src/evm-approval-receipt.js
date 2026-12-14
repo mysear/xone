@@ -1,4 +1,4 @@
-import {request,timedPreflight,pinnedReader,tokenQuantity,rpcInteger,validHash,
+import {request,timedPreflight,pinnedReader,tokenQuantity,rpcInteger,validHash,headerPins,receiptIdentity,checkDirectAncestry,
   readV3BlockReceipts,checkEvmBlockReceipts} from './evm-wallet.js?v=direct-v2-allowance';
 import {encodeBlockTransaction,sameExecutionHeader} from './evm-block-transactions.js';
 import {evmHeaderHash} from './evm-block-roots.js';
@@ -92,7 +92,13 @@ async function priorBlock(blockAt,previous,pkg,hash){
   return block;
 }
 
-async function inspect(provider,pkg,transactionHash,previous,check){
+async function allowance(provider,{token,owner,spender},header){
+  const result=await pinnedReader(provider,header.hash)('eth_call',
+    {to:token,data:'0xdd62ed3e'+word(owner)+word(spender)});
+  return String(tokenQuantity(result));
+}
+
+async function inspect(provider,pkg,transactionHash,previous,pair,check){
   const {chainKey,transaction,owner,spender,token,amount}=pkg,{chainId}=transaction;
   const network=async()=>verify(await request(provider,'eth_chainId')===chainId);
   const read=()=>Promise.all([request(provider,'eth_getTransactionByHash',[transactionHash]),
@@ -104,6 +110,7 @@ async function inspect(provider,pkg,transactionHash,previous,check){
   check();
   const wire=tx===null?null:signedCall(tx,transaction,transactionHash);
   const prior=previous?await priorBlock(blockAt,previous,pkg,transactionHash):null;
+  if(pair && prior)pair.observe(prior);
   const reorg=!!prior && prior.hash!==previous.blockHash;
   if(prior){
     check();
@@ -114,6 +121,7 @@ async function inspect(provider,pkg,transactionHash,previous,check){
     }else verify(r===null);
   }
   const result={transactionHash,chainKey,reorg};
+  let mined=null;
   if(r===null){
     verify(tx===null || (tx.blockHash===null && tx.blockNumber===null && tx.transactionIndex===null));
     result.status=reorg?'REORGED':tx===null?'UNSEEN':'PENDING';
@@ -125,6 +133,8 @@ async function inspect(provider,pkg,transactionHash,previous,check){
     const reviewed=BigInt(pkg.blockNumber);
     verify(height>reviewed && index<4096);
     const block=await blockAt(r.blockNumber);
+    if(pair)pair.observe(block);
+    mined=block;
     verify(block.number===r.blockNumber && block.hash===r.blockHash &&
       (height===reviewed+1n)===(block.parentHash===pkg.blockHash) && Array.isArray(block.transactions) &&
       block.transactions.length<=4096 && block.transactions[index]===transactionHash);
@@ -148,15 +158,13 @@ async function inspect(provider,pkg,transactionHash,previous,check){
 
     // A later transaction can consume or replace this allowance, even in
     // the same block. Keep actual state separate from the Approval event.
-    const head=await blockAt('latest'),number=rpcInteger(head.number);
+    const head=pair?.common??await blockAt('latest'),number=rpcInteger(head.number);
     verify(number>=height && (!prior || number>=BigInt(prior.number)) &&
       validHash(head.hash) && evmHeaderHash(chainId,head)===head.hash &&
       (number===height)===(head.hash===block.hash) && (number===height+1n)===(head.parentHash===block.hash));
-    const allowance=async header=>String(tokenQuantity(await pinnedReader(provider,header.hash)('eth_call',
-      {to:token,data:'0xdd62ed3e'+word(owner)+word(spender)})));
     check();
-    const blockAllowance=await allowance(block);
-    const currentAllowance=number===height?blockAllowance:await allowance(head);
+    const blockAllowance=await allowance(provider,pkg,block);
+    const currentAllowance=number===height?blockAllowance:await allowance(provider,pkg,head);
     const canonical=await blockAt(block.number);
     verify(sameExecutionHeader(block,canonical));
     if(number!==height)verify(sameExecutionHeader(head,await blockAt(head.number)));
@@ -166,20 +174,122 @@ async function inspect(provider,pkg,transactionHash,previous,check){
       allowanceChanged:blockAllowance!==amount || currentAllowance!==amount,
       ...fees(tx,r,block,fullBlock.transactions[0],wire,chainId)});
   }
-  check();
-  const [lastTx,lastReceipt]=await read();
-  verify(same(tx,lastTx) && same(r,lastReceipt));
-  if(prior){
+  async function recheck(){
     check();
-    const last=await priorBlock(blockAt,previous,pkg,transactionHash);
-    verify(sameExecutionHeader(prior,last) && same(prior.transactions,last.transactions));
+    const [lastTx,lastReceipt]=await read();
+    verify(same(tx,lastTx) && same(r,lastReceipt));
+    if(prior){
+      check();
+      const last=await priorBlock(blockAt,previous,pkg,transactionHash);
+      verify(sameExecutionHeader(prior,last) && same(prior.transactions,last.transactions));
+    }
+    await network();
   }
-  await network();
+  if(pair)return {result,mined,recheck,seen:tx!==null,prior:prior?.transactions,receipt:receiptIdentity(r,directReceiptFields)};
+  await recheck();
   return result;
 }
 
 export async function reviewApprovalReceipt(provider,pkg,hash,current,previous=null){
   validateApprovalPackage(pkg);
   verify(validHash(hash));
-  return timedPreflight(provider,inspect,[pkg,hash,previous],Date.now()+30000,current,30000);
+  return timedPreflight(provider,inspect,[pkg,hash,previous,null],Date.now()+30000,current,30000);
+}
+
+// Each node proves inclusion and reads allowance at the same pinned head.
+// Never combine an execution result from one fork with allowance from another.
+async function inspectPair(providers,pkg,hash,previous,finalized,check){
+  const chainId=pkg.transaction.chainId;
+  const {pinHeader,pin}=headerPins();
+  const anchorHeight=BigInt(pkg.blockNumber);
+  // Genesis predates modern execution headers. Compare its identity, not
+  // its fork-specific RLP. The saved review hash must also remain canonical.
+  async function references(p){
+    check();
+    const [chain,origin,anchor]=await Promise.all([
+      request(p,'eth_chainId'),request(p,'eth_getBlockByNumber',['0x0',false]),
+      request(p,'eth_getBlockByNumber',['0x'+anchorHeight.toString(16),false])
+    ]);
+    check();
+    verify(chain===chainId && origin.number==='0x0' && validHash(origin.hash) &&
+      rpcInteger(anchor.number)===anchorHeight && anchor.hash===pkg.blockHash &&
+      origin.hash!==anchor.hash && origin.hash!==pkg.quoteBlockHash);
+    pin(0n,origin.hash);
+    pin(anchorHeight,anchor.hash);
+  }
+  function observe(header){
+    verify(evmHeaderHash(chainId,header)===header.hash);
+    return pinHeader(header);
+  }
+  async function header(provider,tag){
+    check();
+    const block=await request(provider,'eth_getBlockByNumber',[tag,false]);
+    check();
+    observe(block);
+    return block;
+  }
+  async function canonical(provider,n){
+    const block=await header(provider,'0x'+n.toString(16));
+    verify(BigInt(block.number)===n);
+    return block;
+  }
+  const lower=([a,b])=>BigInt(a.number)<=BigInt(b.number)?a:b;
+  const heads=await Promise.all(providers.map(async p=>{
+    await references(p);
+    return header(p,'latest');
+  }));
+  const common=lower(heads),low=BigInt(common.number);
+  verify(low>=anchorHeight && (!previous || low>=BigInt(previous.blockNumber)) &&
+    heads.every(h=>BigInt(h.number)-low<=16n));
+  const pair={common,observe};
+  const [left,right]=await Promise.all(providers.map(async p=>{
+    await canonical(p,low);
+    return inspect(p,pkg,hash,previous,pair,check);
+  }));
+  check();
+  verify(left.seen===right.seen && left.receipt===right.receipt &&
+    (!previous || same(left.prior,right.prior)) && same(left.result,right.result));
+  const {result,mined}=left;
+  const tags=mined && finalized?await Promise.all(providers.map(p=>header(p,'finalized'))):null;
+  const checkpoint=tags?lower(tags):null;
+  const inclusion=mined?BigInt(mined.number):null;
+  // Verify all links in both directions, including when the lower reported
+  // finalized tag predates inclusion. Height alone never establishes coverage.
+  async function walk(p,a,b,limit){
+    const first=lower([a,b]),last=first===a?b:a,end=BigInt(last.number);
+    verify(end-BigInt(first.number)<=limit);
+    verify(await checkDirectAncestry(chainId,p,first,end,canonical,check)===last.hash);
+  }
+  await Promise.all(providers.map(async(p,i)=>{
+    let lastTag=null;
+    if(tags){
+      await walk(p,mined,tags[i],32n);
+      await canonical(p,BigInt(checkpoint.number));
+      lastTag=await header(p,'finalized');
+      verify(BigInt(lastTag.number)>=BigInt(tags[i].number) && BigInt(lastTag.number)<=inclusion+32n);
+      await walk(p,tags[i],lastTag,32n);
+      await canonical(p,BigInt(tags[i].number));
+    }
+    const latest=await header(p,'latest'),end=BigInt(latest.number);
+    verify(end>=BigInt(heads[i].number) && (!lastTag || end>=BigInt(lastTag.number)));
+    await walk(p,common,latest,16n);
+    if(mined){
+      // A newer head may already have consumed the shared allowance.
+      if(end>low)verify(await allowance(p,pkg,latest)===result.currentAllowance);
+      await canonical(p,inclusion);
+    }
+    await canonical(p,low);
+    await references(p);
+    await (i===0?left:right).recheck();
+  }));
+  return {...result,witness:true,headNumber:String(low),headHash:common.hash,
+    coverage:checkpoint?(BigInt(checkpoint.number)>=inclusion?'COVERED':'NOT_COVERED'):null,
+    checkpoint:checkpoint?{number:String(BigInt(checkpoint.number)),hash:checkpoint.hash}:null};
+}
+
+export async function reviewApprovalWitness(primary,witness,pkg,hash,current,previous=null,finalized=false){
+  validateApprovalPackage(pkg);
+  verify(validHash(hash) && typeof finalized==='boolean' && primary!==witness &&
+    [primary,witness].every(p=>typeof p?.request==='function'));
+  return timedPreflight([primary,witness],inspectPair,[pkg,hash,previous,finalized],Date.now()+30000,current,30000);
 }

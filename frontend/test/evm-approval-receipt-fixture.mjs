@@ -102,7 +102,12 @@ export function ledger(pkg=approval(),fault=''){
       return tx;
     }
     if(method==='eth_getBlockByNumber'){
-      if(arg==='latest'||arg===head.number)return head;
+      if(arg==='0x0')return state.genesis;
+      if(arg===state.anchor.number)return state.anchor;
+      if(arg==='latest')return state.tip;
+      if(arg==='finalized')return state.finalized;
+      if(arg===head.number)return head;
+      if(state.extensions.has(arg))return state.extensions.get(arg);
       if(arg===sibling.number && !option){
         if(state.canonical==='missing')return null;
         if(state.canonical==='drift')return ++state.priorReads===1?sibling:block;
@@ -119,7 +124,7 @@ export function ledger(pkg=approval(),fault=''){
       assert.equal(arg.to,token);
       assert.equal(arg.data,allowance);
       assert.equal(option.requireCanonical,true);
-      if(![head.hash,block.hash].includes(option.blockHash) && fault!=='pin')
+      if(![head.hash,block.hash,...Array.from(state.extensions.values(),b=>b.hash)].includes(option.blockHash) && fault!=='pin')
         throw Object.assign(Error('unknown block'),{code:-32000});
       if(reverted)return word(pkg.observedAllowance);
       return word(fault==='changed' && option.blockHash===head.hash?17:amount);
@@ -127,5 +132,28 @@ export function ledger(pkg=approval(),fault=''){
     state.unexpected.push(method);
     throw Error('unexpected wallet request');
   }};
+  state.genesis={number:'0x0',hash:word(1111)};
+  state.anchor={number:quantity(pkg.blockNumber),hash:pkg.blockHash};
+  state.tip=head;
+  state.sibling=sibling;
+  state.finalized=block;
+  state.extensions=new Map();
+  state.forkHead=()=>{
+    head.stateRoot=word(12345);
+    seal(network,head,[],[]);
+  };
+  // Extend a local fork with independently RLP-sealed empty headers. The
+  // numbered reads, latest and finalized tags can move independently.
+  state.extend=(count=1)=>{
+    for(let i=0;i<count;i++){
+      const parent=state.tip;
+      const child={...parent,parentHash:parent.hash,number:quantity(BigInt(parent.number)+1n),
+        timestamp:quantity(BigInt(parent.timestamp)+1n),stateRoot:word(BigInt(parent.stateRoot)+1n)};
+      seal(network,child,[],[]);
+      state.extensions.set(child.number,child);
+      state.tip=child;
+    }
+    return state.tip;
+  };
   return state;
 }

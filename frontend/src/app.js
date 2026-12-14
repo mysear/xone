@@ -2124,14 +2124,18 @@ $('v3SaveReceipt').addEventListener('click',async()=>{
 });
 
 // This transport never shares the Router's authorization headers or stored settings.
-function witnessOptions(prefix){
+function witnessUrl(prefix){
   const raw=$(prefix+'WitnessUrl').value.trim();
   if(!/^https?:\/\/[^/]/i.test(raw) || raw.length>2048 || /[\s\\?#@]/.test(raw)) throw new Error();
   const url=new URL(raw);
   const local=host=>['localhost','127.0.0.1','[::1]'].includes(host);
   if(url.username || url.password || (url.protocol!=='https:' &&
     !(url.protocol==='http:' && local(location.hostname) && local(url.hostname)))) throw new Error();
-  return {url,previous:witnessPoint(prefix+'Previous')};
+  return url;
+}
+
+function witnessOptions(prefix){
+  return {url:witnessUrl(prefix),previous:witnessPoint(prefix+'Previous')};
 }
 
 function witnessPoint(prefix){
@@ -2218,18 +2222,24 @@ function approvalReceiptText(r){
   const label={SUCCESS:'授权交易成功',REVERTED:'授权交易回滚',PENDING:'待打包',
     UNSEEN:'节点未观察到交易',REORGED:'原收录已失效'};
   const lines=[r.status+' · '+label[r.status],r.chainKey+' · 授权交易哈希 '+r.transactionHash];
+  if(r.witness){
+    lines.push('双节点复核一致 · 共同观测区块 '+r.headNumber+' · '+r.headHash);
+    if(r.checkpoint) lines.push('共同 finalized 高度 '+r.checkpoint.number+' · '+r.checkpoint.hash,
+      r.coverage==='COVERED'?'COVERED · 两个节点均已覆盖收录区块。':'NOT_COVERED · 尚未共同覆盖收录区块，请稍后重查。');
+  }
   if(r.reorg) lines.push('原收录发生变化，可能出现重组。请重新核对。');
   if(r.status==='SUCCESS'||r.status==='REVERTED'){
     lines.push('收录区块 '+r.blockNumber+' · '+r.blockHash,
       '执行费 '+r.executionFeeWei+' wei（Gas '+r.gasUsed+' × '+r.effectiveGasPrice+' wei）');
     if(r.chainKey==='evm:8453'||r.chainKey==='evm:10')
       lines.push('L1 数据费 '+r.l1FeeWei+' wei · 运营商费用 '+r.operatorFeeWei+' wei · 网络费合计 '+r.feeWei+' wei');
-    lines.push('收录块末额度 '+r.blockAllowance+' · 当前额度 '+r.currentAllowance+'（卖币最小单位）',
-      '额度观测区块 '+r.headNumber+' · '+r.headHash);
+    lines.push('收录块末额度 '+r.blockAllowance+(r.witness?' · 共同观测额度 ':' · 当前额度 ')+r.currentAllowance+'（卖币最小单位）');
+    if(!r.witness) lines.push('额度观测区块 '+r.headNumber+' · '+r.headHash);
     if(r.allowanceChanged) lines.push('观测额度与本次授权目标不一致，请核对同块及后续操作。');
     if(r.status==='REVERTED') lines.push('本次调用未设置额度，执行费仍会扣除。');
   }else lines.push('尚无法确认授权结果，请稍后重查，勿重复提交。');
-  lines.push('单节点结果不能证明最终性。继续授权或兑换前请重新取价并复查实际额度。');
+  lines.push((r.witness?'双节点一致不能证明独立故障域或主网最终性。':'单节点结果不能证明最终性。')+
+    '继续授权或兑换前请重新取价并复查实际额度。');
   return lines.join('\n');
 }
 
@@ -2237,10 +2247,14 @@ function bindApprovalReceipt(){
   const panel=$('evmApprovalReceipt'),file=$('evmApprovalReceiptFile'),hash=$('evmApprovalReceiptHash');
   const terms=$('evmApprovalReceiptTerms'),status=$('evmApprovalReceiptStatus');
   const consent=$('evmApprovalReceiptConsent'),button=$('evmApprovalReceiptCheck');
+  const dual=$('evmApprovalReceiptWitnessEnabled'),url=$('evmApprovalReceiptWitnessUrl');
+  const finalized=$('evmApprovalReceiptFinalized'),options=$('evmApprovalReceiptWitnessOptions');
+  const consentText=$('evmApprovalReceiptConsentText'),singleText=consentText.textContent;
   let source=null,active=null,previous=null;
   const txHash=()=>hash.value.trim().toLowerCase();
   function controls(){
-    consent.disabled=!!active || !source?.pkg || !/^0x[0-9a-f]{64}$/.test(txHash()) || !BigInt(txHash());
+    consent.disabled=!!active || !source?.pkg || (dual.checked && !url.value.trim()) ||
+      !/^0x[0-9a-f]{64}$/.test(txHash()) || !BigInt(txHash());
     button.disabled=consent.disabled || !consent.checked;
   }
   function reset(message=''){
@@ -2248,6 +2262,7 @@ function bindApprovalReceipt(){
     active=null;
     if(old){
       clearTimeout(old.timer);
+      old.controller.abort();
       for(const event of walletEvents){
         try{old.provider.removeListener(event,old.cancel);}catch{ /* Detached callbacks check identity. */ }
       }
@@ -2256,10 +2271,23 @@ function bindApprovalReceipt(){
     consent.checked=false;
     controls();
   }
+  function witnessChanged(){
+    options.hidden=!dual.checked;
+    if(!dual.checked){
+      url.value='';
+      finalized.checked=false;
+    }
+    consentText.textContent=dual.checked
+      ?'我已核对文件条款和第二节点地址，同意向两个节点发送交易哈希、相关地址和额度查询。仅只读核账，不连接账户、不签名、不广播。'
+      :singleText;
+    reset();
+  }
+  for(const input of [dual,url,finalized]) input.addEventListener('input',witnessChanged);
   function clear(){
     file.value=hash.value=terms.textContent='';
     source=previous=null;
-    reset();
+    dual.checked=false;
+    witnessChanged();
   }
   $('evmApprovalReceiptClear').addEventListener('click',clear);
   panel.addEventListener('toggle',()=>{if(!panel.open) clear();});
@@ -2275,12 +2303,13 @@ function bindApprovalReceipt(){
     if(!item.file) return;
     try{
       if(item.file.size>65536) throw new Error();
-      const {validateApprovalPackage,reviewApprovalReceipt}=await import('./evm-approval-receipt.js');
+      const {validateApprovalPackage,reviewApprovalReceipt,reviewApprovalWitness}=await import('./evm-approval-receipt.js');
       const bytes=await item.file.arrayBuffer();
       if(source!==item) return;
       const pkg=validateApprovalPackage(parseQuoteResponse(new TextDecoder('utf-8',{fatal:true}).decode(bytes)));
       item.pkg=pkg;
       item.review=reviewApprovalReceipt;
+      item.witness=reviewApprovalWitness;
       terms.textContent=['文件条款（尚未核账） · '+pkg.chainKey+' · '+(pkg.action==='RESET'?'归零':'限额授权'),
         '付款人 '+pkg.owner,'卖币合约 '+pkg.token,'授权对象 '+pkg.spender,
         '本次设置为 '+pkg.amount+'（卖币最小单位）'].join('\n');
@@ -2294,14 +2323,21 @@ function bindApprovalReceipt(){
     const provider=window.ethereum,item=source,id=txHash();
     if(!window.isSecureContext || !provider?.request || !provider.on || !provider.removeListener)
       return reset('核账未通过。请使用提供钱包节点的安全浏览器连接。');
-    const attempt={provider,cancel:()=>{
+    const enabled=dual.checked,endpoint=url.value,coverage=finalized.checked;
+    let witness;
+    if(enabled){
+      try{witness=witnessUrl('evmApprovalReceipt');}
+      catch{return reset('核账未通过。请填写无凭据、查询参数和片段的公共 HTTPS RPC 地址。');}
+    }
+    const attempt={provider,controller:new AbortController(),cancel:()=>{
       if(active===attempt) reset('核账未通过。钱包或查询条件已变化，请重新核账。');
     }};
     active=attempt;
     const current=()=>active===attempt && panel.open && provider===window.ethereum &&
-      source===item && item.file===file.files[0] && id===txHash();
+      source===item && item.file===file.files[0] && id===txHash() && enabled===dual.checked &&
+      endpoint===url.value && coverage===finalized.checked;
     controls();
-    status.textContent='正在核对授权交易与链上额度…';
+    status.textContent=enabled?'正在通过两个节点核对授权交易与链上额度…':'正在核对授权交易与链上额度…';
     attempt.timer=setTimeout(()=>{
       if(active===attempt) reset('核账未通过。查询超时，请稍后重查。');
     },30000);
@@ -2310,12 +2346,16 @@ function bindApprovalReceipt(){
         provider.on(event,attempt.cancel);
         if(!current()) return attempt.cancel();
       }
-      const result=await item.review(provider,item.pkg,id,current,previous);
+      const result=enabled
+        ?await item.witness(provider,receiptWitness(witness,attempt.controller.signal),item.pkg,id,current,previous,coverage)
+        :await item.review(provider,item.pkg,id,current,previous);
       if(!current()) return attempt.cancel();
       if(result.status==='SUCCESS'||result.status==='REVERTED') previous=result;
       reset(approvalReceiptText(result));
     }catch{
-      if(active===attempt) reset('核账未通过。请检查交易哈希、文件、钱包网络与历史查询支持，勿重复提交。');
+      if(active===attempt) reset(enabled
+        ?'双节点核账未通过。请核对网络、节点支持和区块跨度，稍后重查。未采用单节点结果，勿重复提交。'
+        :'核账未通过。请检查交易哈希、文件、钱包网络与历史查询支持，勿重复提交。');
     }
   });
   return ()=>{if(active && active.provider!==window.ethereum) active.cancel();};
