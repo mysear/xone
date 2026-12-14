@@ -12,6 +12,7 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone)]
 struct Provider {
+    first_pool: Option<String>, // Fault 6 omits this pool's data only.
     fault: Arc<AtomicU8>, // 0: normal, 1: offline, 2: wrong genesis, 3: paused, 4: forked head, 5: missing parent slot
     slot: Arc<AtomicU64>,
     head_slot: Arc<AtomicU64>,
@@ -83,11 +84,19 @@ async fn rpc_reply(State(p): State<Provider>, Json(q): Json<Value>) -> axum::res
                 .iter()
                 .map(|id| {
                     let key = id.as_str().unwrap();
+                    if p.fault.load(Ordering::Acquire) == 6 && p.first_pool.as_deref() == Some(key) {
+                        return Value::Null;
+                    }
                     let mut value = p.accounts.get(key).cloned().unwrap_or(Value::Null);
                     if key == orca_support::CLOCK {
                         let mut clock =
                             STANDARD.decode(value["data"][0].as_str().unwrap()).unwrap();
-                        orca_support::put64(&mut clock, 0, slot);
+                        let clock_slot = if p.fault.load(Ordering::Acquire) == 7 {
+                            slot + 1
+                        } else {
+                            slot
+                        };
+                        orca_support::put64(&mut clock, 0, clock_slot);
                         orca_support::put64(&mut clock, 32, p.timestamp.load(Ordering::Acquire));
                         value["data"][0] = json!(STANDARD.encode(clock));
                     }
@@ -180,6 +189,7 @@ async fn serve_provider(
     accounts: BTreeMap<String, Value>,
 ) -> (Chain, Provider, tokio::task::JoinHandle<()>) {
     let state = Provider {
+        first_pool: chain.pools.first().map(|pool| pool.id.clone()),
         fault: Arc::new(AtomicU8::new(fault)),
         slot: Arc::new(AtomicU64::new(100)),
         head_slot: Arc::new(AtomicU64::new(100)),
@@ -552,6 +562,198 @@ async fn rust_partial_startup_isolates_rpc_failure_in_both_orders_and_tick_recov
             std::fs::remove_dir_all(path).unwrap();
         }
     }
+}
+
+#[tokio::test]
+async fn baseline_last_failure_distinguishes_shared_clock_and_exclusive_pool() {
+    let mut a = orca_support::Fixture::new(false);
+    let mut b = orca_support::Fixture::with_pair(false, orca_support::key(7), orca_support::key(8));
+    // The two fixtures share program/configuration/clock but own distinct
+    // pool, mint, vault and tick-array accounts.
+    for (index, offset) in [(1, 133), (2, 213)] {
+        let vault = orca_support::key(20 + index as u8);
+        let original = std::mem::replace(&mut b.pool.accounts[index], vault.clone());
+        let balance = b.accounts.remove(&original).unwrap();
+        b.accounts.insert(vault.clone(), balance);
+        orca_support::put_key(
+            &mut b.accounts.get_mut(&b.pool.id).unwrap().data,
+            offset,
+            &vault,
+        );
+    }
+    a.chain.pools = vec![a.pool, b.pool];
+    a.accounts.extend(b.accounts);
+    let accounts = a
+        .accounts
+        .into_iter()
+        .map(|(id, account)| {
+            (
+                id,
+                json!({"owner":account.owner,"data":[STANDARD.encode(account.data),"base64"],
+            "executable":account.executable,"lamports":account.lamports}),
+            )
+        })
+        .collect();
+    let (chain, node, task) =
+        serve_provider("joint", 0, 70, now_ms() / 1000, a.chain, accounts).await;
+    let (mut cfg, path) = configuration(vec![chain.clone()]);
+    cfg.token = "shared-test".into();
+    cfg.config.journal.request_timeout_ms = 10_000;
+    let parser = Parser::new(cfg).unwrap();
+    let ready = || async {
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", "Bearer shared-test".parse().unwrap());
+        let Json(report) = status(State(parser.clone()), headers, Path(chain.key.clone()))
+            .await
+            .unwrap();
+        assert_eq!(report["ready"], true);
+        report
+    };
+    parser.start().await.unwrap();
+    let original = parser.current(&chain.key).unwrap();
+    assert_eq!(original.pools.len(), 2);
+    node.fault.store(7, Ordering::Release);
+    assert_eq!(
+        parser.reanchor(&chain, false).await.unwrap_err().0,
+        "CLOCK_CONTEXT_MISMATCH"
+    );
+    assert_eq!(
+        ready().await["baseline_last_failure"],
+        json!({"error_code":"CLOCK_CONTEXT_MISMATCH"})
+    );
+    assert_eq!(parser.current(&chain.key).unwrap(), original);
+    node.fault.store(0, Ordering::Release);
+    parser.reanchor(&chain, false).await.unwrap();
+    assert!(ready().await.get("baseline_last_failure").is_none());
+    assert_eq!(parser.current(&chain.key).unwrap(), original);
+
+    node.fault.store(6, Ordering::Release);
+    assert_eq!(
+        parser.reanchor(&chain, false).await.unwrap_err().0,
+        "ACCOUNT_MISSING"
+    );
+    assert_eq!(
+        ready().await["baseline_last_failure"],
+        json!({"error_code":"ACCOUNT_MISSING",
+        "pool_id":chain.pools[0].id,"protocol":chain.pools[0].protocol})
+    );
+    assert_eq!(parser.current(&chain.key).unwrap(), original);
+    node.fault.store(0, Ordering::Release);
+    node.slot.store(101, Ordering::Release);
+    parser.reanchor(&chain, false).await.unwrap();
+    assert!(ready().await.get("baseline_last_failure").is_none());
+    let next = parser.current(&chain.key).unwrap();
+    assert_eq!(next.reference.block.number_or_slot, 101);
+    assert_eq!(
+        next.reference.journal_seq,
+        original.reference.journal_seq + 1
+    );
+    parser.close().await;
+    drop(parser);
+    task.abort();
+    let _ = task.await;
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[tokio::test]
+async fn baseline_last_failure_tracks_only_the_terminal_provider_and_clears_on_commit() {
+    let (mut chain, first, first_task) = provider("blocked", 6, 70).await;
+    let (backup, second, second_task) = provider("blocked", 6, 70).await;
+    chain.rpc_urls.extend(backup.rpc_urls);
+    let (peer, _, peer_task) = provider("unaffected", 0, 72).await;
+    let (mut cfg, path) = configuration(vec![chain.clone(), peer.clone()]);
+    cfg.token = "diagnostic-test".into();
+    cfg.config.journal.request_timeout_ms = 10_000;
+    let parser = Parser::new(cfg).unwrap();
+    let authenticated = || {
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", "Bearer diagnostic-test".parse().unwrap());
+        headers
+    };
+    let report = || async {
+        let (code, Json(body)) = status(
+            State(parser.clone()),
+            authenticated(),
+            Path(chain.key.clone()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!body.to_string().contains("127.0.0.1"));
+        body["baseline_last_failure"].clone()
+    };
+    assert_eq!(
+        parser.reanchor(&chain, false).await.unwrap_err().0,
+        "ACCOUNT_MISSING"
+    );
+    let (_, Json(denied)) = status(
+        State(parser.clone()),
+        HeaderMap::new(),
+        Path(chain.key.clone()),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(denied, json!({"error":"UNAUTHORIZED"}));
+    assert_eq!(
+        report().await,
+        json!({"error_code":"ACCOUNT_MISSING",
+        "pool_id":chain.pools[0].id,"protocol":chain.pools[0].protocol})
+    );
+    let (_, Json(unaffected)) = status(
+        State(parser.clone()),
+        authenticated(),
+        Path(peer.key.clone()),
+    )
+    .await
+    .unwrap_err();
+    assert!(unaffected.get("baseline_last_failure").is_none());
+
+    // The first source still fails at the pool, but the terminal failure
+    // belongs to the chain. A successful fallback clears both diagnostics.
+    second.fault.store(2, Ordering::Release);
+    assert_eq!(
+        parser.reanchor(&chain, false).await.unwrap_err().0,
+        "RPC_WRONG_GENESIS"
+    );
+    assert_eq!(report().await, json!({"error_code":"RPC_WRONG_GENESIS"}));
+    second.fault.store(0, Ordering::Release);
+    parser.reanchor(&chain, false).await.unwrap();
+    let Json(ready) = status(
+        State(parser.clone()),
+        authenticated(),
+        Path(chain.key.clone()),
+    )
+    .await
+    .unwrap();
+    assert!(ready.get("baseline_last_failure").is_none());
+    assert_eq!(
+        parser
+            .current(&chain.key)
+            .unwrap()
+            .reference
+            .online_generation,
+        1
+    );
+    assert_eq!(first.account_reads.load(Ordering::Acquire), 3);
+
+    let mut temporary = chain.clone();
+    temporary.pools[0].id = "https://private.invalid/secret".into();
+    assert_eq!(
+        rpc_failure_report(
+            Some(&chain),
+            &temporary,
+            Some(0),
+            "https://private.invalid/secret"
+        ),
+        json!({"error_code":"BASELINE_FAILED"})
+    );
+    parser.close().await;
+    drop(parser);
+    for task in [first_task, second_task, peer_task] {
+        task.abort();
+        let _ = task.await;
+    }
+    std::fs::remove_dir_all(path).unwrap();
 }
 
 #[tokio::test]

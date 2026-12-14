@@ -50,6 +50,8 @@ history:
 
 ## 环境配置与调试
 
+认证接口 `/internal/chains/{chain}/source-status` 中的 `recovery.last_failure` 记录最近一次基线恢复失败的 `error_code`。能确定在哪个池读取失败时，同时返回 `pool_id` 和 `protocol`。例如，读取第二个池时节点返回 503，状态会标明该池及 `RPC_TRANSIENT`，这不能单独证明池已失效。之后若区块头读取失败，新的链级原因会替换旧记录，不再列出该池。新基线发布成功后清除记录。诊断按链保存在内存中，不参与就绪判定。
+
 即使落后块数在 `startup.max_tail_blocks` 以内，逐块追赶也要求每个待提交块满足该链的时效限制。解析器核验整段父子关系后，如果首个待提交的中间块已经过期，会直接按已观测的链头重建基线，把跳过的区间登记为历史缺口。仅旧游标过期时仍可逐块追赶。Avalanche 原子结算继续按整组的终块判断时效。
 
 在 `/internal/chains/{chain}/source-status` 查看 `recovery.expired_tail_reanchor_attempts`，或查询 `xone_expired_tail_reanchor_attempts_total`。计数表示因中间块过期而尝试重锚的次数，恢复结果需结合最新发布高度和就绪状态核对。

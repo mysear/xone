@@ -148,6 +148,9 @@ func TestBaselineAttemptStalledIdentityIsolatedAndRecovers(t *testing.T) {
 	if node.identityReads.Load() != 1 || node.stateReads.Load() != 0 {
 		t.Fatal("expired identity triggered additional reads")
 	}
+	if got := s.scopeRecoveryStatus(slow.Key)["last_failure"]; got != (recoveryFailure{Code: "BASELINE_ATTEMPT_BUDGET_EXCEEDED"}) {
+		t.Fatalf("startup identity timeout diagnostic: %+v", got)
+	}
 	assertStartupBaselineHTTP(t, s, slow.Key, http.StatusServiceUnavailable)
 	unblock()
 	s.Tick(context.Background())

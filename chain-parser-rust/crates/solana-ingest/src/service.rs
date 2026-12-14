@@ -231,6 +231,7 @@ pub struct Parser {
     stores: Arc<BTreeMap<String, Arc<Mutex<Store>>>>,
     rpc: Rpc,
     baseline_selections: Arc<BTreeMap<String, Selection>>,
+    baseline_failures: Arc<Mutex<BTreeMap<String, Value>>>,
     history: Arc<crate::history_runtime::HistoryRuntime>,
     source_wals: Arc<BTreeMap<String, Recorder>>,
     source: Option<SnapshotSource>,
@@ -346,6 +347,7 @@ impl Parser {
             stores,
             rpc,
             baseline_selections: Arc::new(baseline_selections),
+            baseline_failures: Arc::default(),
             history,
             source_wals: Arc::new(source_wals),
             source,
@@ -537,6 +539,41 @@ impl Parser {
         .map_err(|_| err("PARSER_REANCHOR_TASK"))?
     }
     async fn reanchor_locked(&self, chain: &Chain, startup: bool) -> Result<()> {
+        let mut failed_pool = None;
+        let result = self
+            .recover_baseline(chain, startup, &mut failed_pool)
+            .await;
+        if self.source_wals.contains_key(&chain.key) {
+            let report = result.as_ref().err().map(|error| {
+                let configured = self
+                    .config
+                    .config
+                    .chains
+                    .iter()
+                    .find(|c| c.key == chain.key);
+                rpc_failure_report(configured, chain, failed_pool, &error.0)
+            });
+            // The chain actor serializes attempts. A failed publication must
+            // replace the old reason, not look like a successful recovery.
+            let mut failures = self
+                .baseline_failures
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(report) = report {
+                failures.insert(chain.key.clone(), report);
+            } else {
+                failures.remove(&chain.key);
+            }
+        }
+        result
+    }
+
+    async fn recover_baseline(
+        &self,
+        chain: &Chain,
+        startup: bool,
+        failed_pool: &mut Option<usize>,
+    ) -> Result<()> {
         self.check_startup_open()?;
         if self.source.is_none() && self.config.config.yellowstone.contains_key(&chain.key) {
             return Err(err("STREAM_RECOVERY_OWNS_CHAIN"));
@@ -587,8 +624,13 @@ impl Parser {
         let mut snapshot: Snapshot = if let Some(source) = &self.source {
             source(chain)?
         } else {
-            self.select_rpc_baseline(chain, previous.as_ref().filter(|_| finalized), deadline)
-                .await?
+            self.select_rpc_baseline(
+                chain,
+                previous.as_ref().filter(|_| finalized),
+                deadline,
+                failed_pool,
+            )
+            .await?
         };
         self.check_startup_open()?;
         deadline.check_attempt()?;
@@ -599,8 +641,15 @@ impl Parser {
         self.check_rpc_baseline(&snapshot, previous.as_ref().filter(|_| finalized), None)?;
         deadline.check_attempt()?;
         if let Some(pg) = authority {
-            self.confirm_rpc_takeover_anchor(pg, chain, &mut previous, &mut snapshot, deadline)
-                .await?;
+            self.confirm_rpc_takeover_anchor(
+                pg,
+                chain,
+                &mut previous,
+                &mut snapshot,
+                deadline,
+                failed_pool,
+            )
+            .await?;
         }
         // A new finalized snapshot does not establish the history between old anchors.
         // Reconciliation can commit a prepared snapshot with additional durable gaps.
@@ -719,6 +768,7 @@ impl Parser {
         chain: &Chain,
         previous: Option<&BlockRef>,
         budget: BaselineDeadline,
+        failed_pool: &mut Option<usize>,
     ) -> Result<Snapshot> {
         let deadline = budget.rpc_deadline();
         let mut stop = self.stream_stop.subscribe();
@@ -733,6 +783,7 @@ impl Parser {
                     previous,
                     Some(deadline),
                     self.baseline_selections.get(&chain.key),
+                    failed_pool,
                     |snapshot, parent| self.check_rpc_baseline(snapshot, previous, parent),
                 ),
             ) => result.map_err(|_| budget.rpc_timeout())?,
@@ -824,6 +875,7 @@ impl Parser {
         previous: &mut Option<BlockRef>,
         snapshot: &mut Snapshot,
         deadline: BaselineDeadline,
+        failed_pool: &mut Option<usize>,
     ) -> Result<()> {
         let mut writer = self.writers[&chain.key].lock().await;
         if writer.is_some() {
@@ -857,6 +909,7 @@ impl Parser {
                                 rpc: tokio::time::Instant::now() + rpc_remaining,
                                 ..deadline
                             },
+                            failed_pool,
                         )
                         .await?;
                 }
@@ -1737,14 +1790,60 @@ async fn execution_bank(
     Ok(Json(proof))
 }
 
+fn rpc_failure_report(
+    configured: Option<&Chain>,
+    chain: &Chain,
+    failed_pool: Option<usize>,
+    code: &str,
+) -> Value {
+    // Domain errors use fixed uppercase identifiers. Do not export free-form
+    // transport/storage messages, response bodies or temporary scope values.
+    let safe = code.contains('_')
+        && code.len() <= 96
+        && code
+            .bytes()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_');
+    let mut report = json!({"error_code": if safe { code } else { "BASELINE_FAILED" }});
+    if let (Some(owner), Some(pool)) = (configured, failed_pool.and_then(|i| chain.pools.get(i))) {
+        if let Some(known) = owner
+            .pools
+            .iter()
+            .find(|p| p.id == pool.id && p.protocol == pool.protocol)
+        {
+            if matches!((serde_json::to_vec(known), serde_json::to_vec(pool)), (Ok(a), Ok(b)) if a == b)
+            {
+                report["pool_id"] = json!(known.id);
+                report["protocol"] = json!(known.protocol);
+            }
+        }
+    }
+    report
+}
+
 async fn status(
     State(s): State<Parser>,
     headers: HeaderMap,
     Path(chain): Path<String>,
 ) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
     s.authorize(&headers).map_err(failure)?;
-    let snapshot = s.checked_current(&chain).await.map_err(failure)?;
+    let current = s.checked_current(&chain).await;
+    let diagnostic = s
+        .baseline_failures
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&chain)
+        .cloned();
+    let snapshot = current.map_err(|error| {
+        let (code, Json(mut body)) = failure(error);
+        if let Some(report) = &diagnostic {
+            body["baseline_last_failure"] = report.clone();
+        }
+        (code, Json(body))
+    })?;
     let mut status = json!({"ready":true,"snapshot_ref":snapshot.reference,"history_gaps":snapshot.history_gaps,"readiness_scope":"PARSER_STATE_SCOPE"});
+    if let Some(report) = diagnostic {
+        status["baseline_last_failure"] = report;
+    }
     if let Some(selection) = s.baseline_selections.get(&chain) {
         status["baseline_rpc_selection"] = selection.status().map_err(failure)?;
     }

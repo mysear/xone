@@ -52,6 +52,7 @@ type scopeRestoreStats struct {
 	mu                                    sync.Mutex
 	attempts, success, failures, rejected uint64
 	expiredTailReanchors                  uint64
+	lastFailure                           recoveryFailure
 	firstQualified                        bool
 	firstElapsed, lastElapsed             time.Duration
 	targetPools, lastPools                int
@@ -126,6 +127,9 @@ func (s *Service) scopeRecoveryStatus(chain string) map[string]any {
 	defer stats.mu.Unlock()
 	status := map[string]any{"observed": stats.firstQualified, "restore_attempts": stats.attempts, "restore_successes": stats.success, "restore_failures": stats.failures, "old_write_rejections": stats.rejected, "last_restore_ms": stats.lastElapsed.Milliseconds(), "target_scope_pool_count": stats.targetPools, "last_qualified_pool_count": stats.lastPools, "online_generation": stats.generation, "history_blocks_readiness": false}
 	status["expired_tail_reanchor_attempts"] = stats.expiredTailReanchors
+	if stats.lastFailure.Code != "" {
+		status["last_failure"] = stats.lastFailure
+	}
 	if stats.firstQualified {
 		status["first_qualified_snapshot_ms"] = stats.firstElapsed.Milliseconds()
 	}

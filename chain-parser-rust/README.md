@@ -32,6 +32,10 @@ GET /internal/chains/{chain}/baseline、/status、/journal?after={seq} 提供own
 
 ## 环境配置与调试
 
+在线 RPC 基线恢复失败时，认证接口 `/internal/chains/{chain}/status` 返回 `baseline_last_failure.error_code`。能确定阻塞池并核对配置时，附带 `pool_id` 和 `protocol`。共享账户或多池联合校验无法定位到单池时只保留错误码。多来源回退只报告最后一次失败。接口在没有可用快照时仍返回 503，已有合格快照时可同时查看当前引用和最近一次失败。
+
+基线恢复成功后清除诊断。同一槽位、相同状态通过完整复验也会清除诊断，此时无需重复提交。记录按链保存在内存中，不参与就绪判定。
+
 在线 RPC 解析器可在每个 Solana 链配置中设置 `baseline_attempt_budget_ms`。例如，设为 `2000` 时，一轮 HEAD_FIRST 基线采集最多占用 2 秒的 RPC 预算。该值只能收紧已有时限。省略时沿用原有时限，显式填写时须为正整数毫秒。Yellowstone 流使用自己的恢复规则，不接受该选项。
 
 主备 RPC 切换共用本轮预算。超出配置的采集预算时返回 `BASELINE_ATTEMPT_BUDGET_EXCEEDED`，迟到的快照不得发布。恢复持久写入及已开始的提交仍保留原有的事务和租约约束。

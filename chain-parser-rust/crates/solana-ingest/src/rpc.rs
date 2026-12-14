@@ -321,7 +321,7 @@ impl Rpc {
         ch: &Chain,
         recorder: Option<&Recorder>,
     ) -> Result<Snapshot> {
-        self.select_current_baseline(ch, recorder, None, None, None, |_, _| Ok(()))
+        self.select_current_baseline(ch, recorder, None, None, None, &mut None, |_, _| Ok(()))
             .await
     }
     pub(crate) async fn select_current_baseline(
@@ -331,6 +331,7 @@ impl Rpc {
         previous_finalized: Option<&BlockRef>,
         deadline: Option<Instant>,
         selection: Option<&baseline_selection::Selection>,
+        failed_pool: &mut Option<usize>,
         admit: impl Fn(&Snapshot, Option<u64>) -> Result<()>,
     ) -> Result<Snapshot> {
         check_confirmation(ch)?;
@@ -357,6 +358,7 @@ impl Rpc {
                     budget.deadline(started, end, provider_deadline(end, remaining_providers))
                 });
             let mut reader = BaselineReader {
+                failed_pool: None,
                 max_bytes: self.max_bytes,
                 min_shard_slot: committed_floor,
                 next_shard_floor: None,
@@ -421,6 +423,11 @@ impl Rpc {
                 Err(e) => {
                     if let Some(stats) = selection {
                         stats.failed(provider)?;
+                    }
+                    // Only the terminal error can be attributed. A later
+                    // provider, timeout or WAL failure supersedes this attempt.
+                    if remaining_providers == 1 {
+                        *failed_pool = reader.failed_pool;
                     }
                     last = e;
                 }
@@ -521,6 +528,7 @@ enum BaselineInput<'a> {
     },
 }
 struct BaselineReader<'a> {
+    failed_pool: Option<usize>,
     max_bytes: usize,
     min_shard_slot: Option<u64>,
     next_shard_floor: Option<u64>,
@@ -559,6 +567,7 @@ pub async fn replay_baseline(
         return Err(err("SOURCE_WAL_REPLAY_PROVIDER"));
     }
     let mut reader = BaselineReader {
+        failed_pool: None,
         max_bytes: limits.max_response_bytes,
         min_shard_slot: read.min_shard_slot,
         next_shard_floor: None,
@@ -585,6 +594,16 @@ pub async fn replay_baseline(
 }
 
 impl BaselineReader<'_> {
+    // Resolve a failed batch member only on the error path. Shared accounts
+    // (clock, programs, mints, etc.) cannot identify one blocking pool.
+    fn dependency<T>(&mut self, ch: &Chain, id: &str, result: Result<T>) -> Result<T> {
+        result.inspect_err(|_| {
+            if matches!(self.input, BaselineInput::Network { .. }) {
+                self.failed_pool = unique_dependency_owner(ch, id);
+            }
+        })
+    }
+
     async fn current_baseline(&mut self, ch: &Chain) -> Result<(Snapshot, Option<u64>)> {
         let mut result = self.baseline_at(ch).await;
         if ch.solana_rpc_account_batch_size.is_none() {
@@ -908,7 +927,8 @@ impl BaselineReader<'_> {
         let mut orca_oracles = BTreeSet::new();
         let mut adaptive_oracles = BTreeSet::new();
         let mut sparse_orca_arrays = BTreeSet::new();
-        for p in &ch.pools {
+        for (index, p) in ch.pools.iter().enumerate() {
+            self.failed_pool = Some(index);
             match p.protocol.as_str() {
                 xone_domain::pump::PROFILE
                 | xone_domain::pump::MIGRATION_PROFILE
@@ -971,6 +991,7 @@ impl BaselineReader<'_> {
                 _ => return Err(err("PROTOCOL_LAYOUT_UNSUPPORTED")),
             }
         }
+        self.failed_pool = None;
         ids.extend(creator_ids.iter().cloned());
         ids.extend(meteora_ids.iter().cloned());
         ids.extend(pump_ids.iter().cloned());
@@ -1017,7 +1038,12 @@ impl BaselineReader<'_> {
         // decoder retains its strict non-executable Account contract.
         let accounts = archived_ids
             .iter()
-            .map(|id| Ok((id.clone(), Account::decode(&values[id])?)))
+            .map(|id| {
+                Ok((
+                    id.clone(),
+                    self.dependency(ch, id, Account::decode(&values[id]))?,
+                ))
+            })
             .collect::<Result<BTreeMap<_, _>>>()?;
         if let Some(observed) = &observation {
             if slot < observed.slot {
@@ -1033,13 +1059,17 @@ impl BaselineReader<'_> {
                 if !raydium && !orca {
                     continue;
                 }
-                let state = crate::raydium::RpcAccount::decode(&values[&pool.id])?;
+                let state = self.dependency(
+                    ch,
+                    &pool.id,
+                    crate::raydium::RpcAccount::decode(&values[&pool.id]),
+                )?;
                 let starts = if raydium {
-                    crate::raydium_clmm::refreshed_tick_window(pool, &state)?
+                    crate::raydium_clmm::refreshed_tick_window(pool, &state)
                 } else {
-                    crate::orca::refreshed_tick_window(pool, &state)?
+                    crate::orca::refreshed_tick_window(pool, &state)
                 };
-                if let Some(starts) = starts {
+                if let Some(starts) = self.dependency(ch, &pool.id, starts)? {
                     let adjusted = &mut updated.get_or_insert_with(|| ch.clone()).pools[index];
                     let window = if raydium {
                         adjusted
@@ -1072,13 +1102,20 @@ impl BaselineReader<'_> {
                 let absent = clmm_arrays.contains(id) && value.is_null();
                 Ok((
                     id.clone(),
-                    crate::raydium_clmm::decode_rpc_account(value, absent)?,
+                    self.dependency(
+                        ch,
+                        id,
+                        crate::raydium_clmm::decode_rpc_account(value, absent),
+                    )?,
                 ))
             })
             .collect::<Result<BTreeMap<_, _>>>()?;
         let creator_accounts = creator_ids
             .iter()
-            .map(|id| Ok((id.clone(), crate::raydium::RpcAccount::decode(&values[id])?)))
+            .map(|id| {
+                let decoded = crate::raydium::RpcAccount::decode(&values[id]);
+                Ok((id.clone(), self.dependency(ch, id, decoded)?))
+            })
             .collect::<Result<BTreeMap<_, _>>>()?;
         let orca_accounts = orca_ids
             .iter()
@@ -1088,21 +1125,25 @@ impl BaselineReader<'_> {
                 } else {
                     ""
                 };
-                Ok((
-                    id.clone(),
-                    if adaptive_oracles.contains(id) {
-                        crate::orca::decode_adaptive_rpc_account(&values[id])?
-                    } else {
-                        crate::orca::decode_rpc_account_with_sparse(
-                            id, oracle, &values[id], sparse_orca_arrays.contains(id),
-                        )?
-                    },
-                ))
+                let decoded = if adaptive_oracles.contains(id) {
+                    crate::orca::decode_adaptive_rpc_account(&values[id])
+                } else {
+                    crate::orca::decode_rpc_account_with_sparse(
+                        id,
+                        oracle,
+                        &values[id],
+                        sparse_orca_arrays.contains(id),
+                    )
+                };
+                Ok((id.clone(), self.dependency(ch, id, decoded)?))
             })
             .collect::<Result<BTreeMap<_, _>>>()?;
         let pump_accounts = pump_ids
             .iter()
-            .map(|id| Ok((id.clone(), crate::pump::decode_account(&values[id])?)))
+            .map(|id| {
+                let decoded = crate::pump::decode_account(&values[id]);
+                Ok((id.clone(), self.dependency(ch, id, decoded)?))
+            })
             .collect::<Result<BTreeMap<_, _>>>()?;
         let meteora_accounts = meteora_ids
             .iter()
@@ -1111,7 +1152,7 @@ impl BaselineReader<'_> {
                 let account = if meteora_arrays.contains(id) && value.is_null() {
                     crate::raydium::RpcAccount::absent()
                 } else {
-                    crate::raydium::RpcAccount::decode(value)?
+                    self.dependency(ch, id, crate::raydium::RpcAccount::decode(value))?
                 };
                 Ok((id.clone(), account))
             })
@@ -1151,6 +1192,10 @@ impl BaselineReader<'_> {
             validate_bank_anchor(&block, slot)?;
         }
         let mut pools = Vec::new();
+        // Semantic decoders inspect a complete account map. The pool being
+        // visited cannot identify an error in shared clock, program or mint
+        // state. Only an isolated scope can be attributed without a key.
+        self.failed_pool = (ch.pools.len() == 1).then_some(0);
         for p in &ch.pools {
             pools.push(
                 if matches!(
@@ -1190,6 +1235,7 @@ impl BaselineReader<'_> {
                 },
             );
         }
+        self.failed_pool = None;
         if pinned_bank {
             let after = self
                 .call(
@@ -1471,6 +1517,20 @@ pub fn skipped_slots(
         }
     }
     Ok((from..=to).filter(|s| !seen.contains(s)).collect())
+}
+
+fn unique_dependency_owner(ch: &Chain, id: &str) -> Option<usize> {
+    let mut scope = ch.clone();
+    let pools = std::mem::take(&mut scope.pools);
+    let mut owner = None;
+    for (index, pool) in pools.into_iter().enumerate() {
+        scope.pools.push(pool);
+        if required_scope(&scope).ok()?.contains(id) && owner.replace(index).is_some() {
+            return None;
+        }
+        scope.pools.clear();
+    }
+    owner
 }
 
 /// Exact dependency closure for the currently admitted catalog, including

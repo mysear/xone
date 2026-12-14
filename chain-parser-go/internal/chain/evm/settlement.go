@@ -103,7 +103,7 @@ func (a *Adapter) ReadSettlement(ctx context.Context, start uint64, head domain.
 			return empty, nil, nil, err
 		}
 	}
-	pools, err := a.readPoolsAt(ctx, stateBlock, tip)
+	pools, _, err := a.readPoolsAt(ctx, stateBlock, tip)
 	if err != nil {
 		return empty, nil, nil, err
 	}

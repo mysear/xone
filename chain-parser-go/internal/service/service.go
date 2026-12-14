@@ -380,9 +380,15 @@ func (s *Service) reanchorScopeAt(ctx context.Context, chain config.Chain, fork 
 func (s *Service) reanchorAttempt(parent context.Context, chain config.Chain, fork bool, requested []string, fixed *domain.BlockRef, attempt *baselineAttempt) (result error) {
 	ctx, cancel := attempt.limit(parent)
 	defer cancel()
+	var blocked *config.PoolConfig
 	defer func() {
 		if !attempt.publishing && attempt.check(parent) == errBaselineAttemptBudget {
 			result = errBaselineAttemptBudget
+		}
+		// A cold catalog can return without publishing a replacement.
+		// Only a real publication clears the preceding recovery failure.
+		if result != nil || attempt.publishing {
+			s.observeRecoveryResult(chain.Key, result, blocked)
 		}
 	}()
 	// A different chain may already have opened the HTTP service while this
@@ -540,8 +546,11 @@ func (s *Service) reanchorAttempt(parent context.Context, chain config.Chain, fo
 				}
 			}()
 		}
-		block, pools, e := a.ReadState(stateCtx, anchorTag, false)
+		block, pools, failedPool, e := a.ReadBaselineState(stateCtx, anchorTag)
 		if e != nil {
+			if failedPool >= 0 {
+				blocked = &chain.Pools[failedPool]
+			}
 			return e
 		}
 		if fixed != nil && block != *fixed {

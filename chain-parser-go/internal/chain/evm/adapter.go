@@ -320,8 +320,17 @@ func (a *Adapter) plainBlock(ctx context.Context, tag string, requireReference b
 	return b, providerID, e
 }
 func (a *Adapter) ReadState(ctx context.Context, tag string, complete bool) (domain.BlockRef, []domain.Pool, error) {
-	b, p, _, e := a.readState(ctx, tag, complete, nil)
+	b, p, _, e := a.readState(ctx, tag, complete, nil, nil)
 	return b, p, e
+}
+
+// ReadBaselineState also reports the index in Chain.Pools of a blocking
+// read, or -1 for a successful read or a failure outside an individual pool.
+// Keep diagnostics separate from the original error (including sentinels).
+func (a *Adapter) ReadBaselineState(ctx context.Context, tag string) (domain.BlockRef, []domain.Pool, int, error) {
+	failed := -1
+	b, p, _, err := a.readState(ctx, tag, false, nil, &failed)
+	return b, p, failed, err
 }
 
 // ReadCatalogCandidateState distinguishes an uninitialized V3 pool from an
@@ -333,7 +342,7 @@ func (a *Adapter) ReadCatalogCandidateState(ctx context.Context, tag string, tic
 // ReadStateWithRoot returns the state root retained by the final anchor check.
 func (a *Adapter) ReadStateWithRoot(ctx context.Context, tag string) (domain.BlockRef, []domain.Pool, string, error) {
 	var root string
-	b, p, _, e := a.readState(ctx, tag, false, &root)
+	b, p, _, e := a.readState(ctx, tag, false, &root, nil)
 	return b, p, root, e
 }
 func (a *Adapter) ReadComplete(ctx context.Context, tag string) (domain.BlockRef, []domain.Pool, []domain.SwapFact, error) {
@@ -342,7 +351,7 @@ func (a *Adapter) ReadComplete(ctx context.Context, tag string) (domain.BlockRef
 }
 
 func (a *Adapter) ReadCompleteFacts(ctx context.Context, tag string) (domain.BlockRef, []domain.Pool, domain.FactBlock, error) {
-	return a.readState(ctx, tag, true, nil)
+	return a.readState(ctx, tag, true, nil, nil)
 }
 
 var (
@@ -387,7 +396,7 @@ func (a *Adapter) ReadCommittedReceipts(ctx context.Context, expected domain.Blo
 	return block, receipts, nil
 }
 
-func (a *Adapter) readState(ctx context.Context, tag string, completeBlock bool, stateRoot *string) (domain.BlockRef, []domain.Pool, domain.FactBlock, error) {
+func (a *Adapter) readState(ctx context.Context, tag string, completeBlock bool, stateRoot *string, failedPool *int) (domain.BlockRef, []domain.Pool, domain.FactBlock, error) {
 	ctx, cancel := context.WithTimeout(ctx, a.Client.HTTP.Timeout)
 	defer cancel()
 	b, e := a.readBlock(ctx, tag, true)
@@ -430,8 +439,11 @@ func (a *Adapter) readState(ctx context.Context, tag string, completeBlock bool,
 			return ref, nil, domain.FactBlock{}, e
 		}
 	}
-	pools, stateErr := a.readPoolsAt(ctx, b, ref)
+	pools, index, stateErr := a.readPoolsAt(ctx, b, ref)
 	if stateErr != nil && !errors.Is(stateErr, ErrV3PoolUninitialized) {
+		if failedPool != nil {
+			*failedPool = index
+		}
 		return ref, nil, domain.FactBlock{}, stateErr
 	}
 	if stateErr != nil && len(a.Chain.Pools) == 1 {
@@ -497,6 +509,9 @@ func (a *Adapter) readState(ctx context.Context, tag string, completeBlock bool,
 		if e = ctx.Err(); e != nil {
 			return ref, nil, domain.FactBlock{}, e
 		}
+		if failedPool != nil {
+			*failedPool = index
+		}
 		return ref, nil, domain.FactBlock{}, stateErr
 	}
 	if completeBlock && a.OnComplete != nil {
@@ -520,31 +535,31 @@ func (a *Adapter) readState(ctx context.Context, tag string, completeBlock bool,
 	return ref, pools, facts, nil
 }
 
-func (a *Adapter) readPoolsAt(ctx context.Context, b RawBlock, ref domain.BlockRef) ([]domain.Pool, error) {
+func (a *Adapter) readPoolsAt(ctx context.Context, b RawBlock, ref domain.BlockRef) ([]domain.Pool, int, error) {
 	observed, e := blockReference(a.Chain.Key, b)
 	if e != nil {
-		return nil, e
+		return nil, -1, e
 	}
 	if observed != ref {
-		return nil, errors.New("POOL_STATE_BLOCK_BINDING")
+		return nil, -1, errors.New("POOL_STATE_BLOCK_BINDING")
 	}
 	stateReader, e := a.nativeStateReader(ctx, b)
 	if e != nil {
-		return nil, e
+		return nil, -1, e
 	}
 	pools := make([]domain.Pool, 0, len(a.Chain.Pools))
 	remainingPoolBytes := a.Client.MaxBytes
 	anchor := map[string]any{"blockHash": b.Hash, "requireCanonical": true}
-	for _, p := range a.Chain.Pools {
+	for index, p := range a.Chain.Pools {
 		profile, ok := domain.Protocol(p.Protocol)
 		if !ok {
-			return nil, errors.New("PROTOCOL_UNSUPPORTED")
+			return nil, index, errors.New("PROTOCOL_UNSUPPORTED")
 		}
 		var pool domain.Pool
 		if p.Protocol == domain.TridentProtocol {
 			v := p.TridentConstantProduct
 			if v == nil || v.TWAP == nil || len(v.ExpectedTokenCodeSHA256) != 2 || p.FeeNumerator > domain.TridentFeeDenominator {
-				return nil, errors.New("TRIDENT_CONFIG_REQUIRED")
+				return nil, index, errors.New("TRIDENT_CONFIG_REQUIRED")
 			}
 			var implementations [2]*domain.TridentContractIdentity
 			copy(implementations[:], v.TokenImplementations)
@@ -571,7 +586,7 @@ func (a *Adapter) readPoolsAt(ctx context.Context, b RawBlock, ref domain.BlockR
 		} else if profile.Family == "singleton-advanced" {
 			v := p.SingletonAdvanced
 			if v == nil {
-				return nil, errors.New("SINGLETON_ADVANCED_CONFIG_REQUIRED")
+				return nil, index, errors.New("SINGLETON_ADVANCED_CONFIG_REQUIRED")
 			}
 			state := v.StateAt(b.Hash)
 			observed, err := stateReader.ReadSingletonAdvanced(ctx, SingletonAdvancedReadConfig{State: state, TickWordRadius: v.TickWordRadius, MaxInitializedTicks: v.MaxInitializedTicks, MaxSteps: v.MaxSteps})
@@ -655,24 +670,24 @@ func (a *Adapter) readPoolsAt(ctx context.Context, b RawBlock, ref domain.BlockR
 			if b.nativeSession != nil {
 				e = b.nativeSession.stateReadError(e)
 			}
-			return nil, e
+			return nil, index, e
 		}
 		encoded, err := json.Marshal(pool)
 		if err != nil {
-			return nil, err
+			return nil, index, err
 		}
 		if len(encoded) > remainingPoolBytes-256 {
-			return nil, errors.New("POOL_STATE_BUDGET")
+			return nil, index, errors.New("POOL_STATE_BUDGET")
 		}
 		remainingPoolBytes -= len(encoded) + 256
 		if b.nativeSession != nil {
 			if err = b.nativeSession.retainPool(encoded); err != nil {
-				return nil, err
+				return nil, index, err
 			}
 		}
 		pools = append(pools, pool)
 	}
-	return pools, nil
+	return pools, -1, nil
 }
 
 func (a *Adapter) ConfirmBlock(ctx context.Context, block domain.BlockRef) error {

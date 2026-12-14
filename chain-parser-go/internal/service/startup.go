@@ -56,9 +56,12 @@ func (s *Service) initializeChain(ctx context.Context, chain config.Chain, actor
 			err = identity(read)
 		}
 		if expired := attempt.check(read); expired != nil {
-			return false, expired
+			err = expired
 		}
 		if err != nil {
+			// The shared attempt ended before reanchorAttempt could record it.
+			// No pool was read, even if the preceding attempt failed in one.
+			s.observeRecoveryResult(chain.Key, err, nil)
 			return false, err
 		}
 	}
