@@ -19,6 +19,7 @@ mod lfj_external;
 pub(crate) mod pancake;
 mod signed_build;
 mod signed_solana;
+pub(crate) mod submission;
 pub(crate) use base::BaseRecord;
 pub use lfj::LfjReplayJournal;
 pub(crate) use signed_build::{SignedBuild, SignedBuildSummary};
@@ -273,6 +274,7 @@ enum StoredReceipt {
 }
 pub struct Journal {
     file: File,
+    submissions: BTreeMap<String, submission::Flight>,
     records: BTreeMap<String, Receipt>,
     base_records: BTreeMap<(String, String), BaseRecord>,
     lfj_records: BTreeMap<u64, lfj::Record>,
@@ -358,6 +360,7 @@ impl Journal {
         }
         let mut journal = Self {
             file,
+            submissions: BTreeMap::new(),
             records: BTreeMap::new(),
             base_records: BTreeMap::new(),
             lfj_records: BTreeMap::new(),

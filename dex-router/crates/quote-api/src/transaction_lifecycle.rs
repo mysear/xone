@@ -468,68 +468,81 @@ pub(crate) async fn submit(
         return Err(failure(err("SIGNED_TRANSACTION_INVALID")));
     }
     let signature = bs58::encode(&raw[1..65]).into_string();
-    if let Some(existing) = journal(&api)
-        .map_err(failure)?
-        .lock()
-        .map_err(|_| failure(err("RECEIPT_LOCK")))?
-        .get(&signature)
+    use execution_receipts::submission::{admit, Admission};
+    let existing = match admit(
+        journal(&api).map_err(failure)?,
+        &api.permits,
+        signature,
+        &id,
+        &preparation,
+        &request.evidence_hash,
+        &raw,
+    )
+    .map_err(failure)?
     {
-        if existing.quote_id != id || existing.preparation["preparationHash"] != preparation {
-            return Err(failure(err("PREPARATION_QUOTE_MISMATCH")));
+        Admission::Stored(existing) => existing,
+        Admission::Wait(mut replies) => {
+            return replies
+                .recv()
+                .await
+                .map_err(|_| failure(err("TRANSACTION_SUBMISSION_INTERRUPTED")))?
+                .map(Json)
+                .map_err(failure);
         }
-        if existing.evidence_hash != request.evidence_hash {
-            return Err(failure(err("INDEPENDENT_SIMULATION_REQUIRED")));
+        Admission::Start(leader) => {
+            let result = submit_once(&api, id, preparation, request).await;
+            return leader.finish(result).map(Json).map_err(failure);
         }
-        verify(
-            &decode(
-                existing.preparation["unsignedTransaction"]
-                    .as_str()
-                    .ok_or_else(|| failure(err("SIGNED_TRANSACTION_INVALID")))?,
-            )
-            .map_err(failure)?,
-            &raw,
-            &existing.context.caller,
-        )
-        .map_err(failure)?;
-        return Ok(Json(existing.public()));
+    };
+    if existing.quote_id != id || existing.preparation["preparationHash"] != preparation {
+        return Err(failure(err("PREPARATION_QUOTE_MISMATCH")));
     }
-    let _permit = api
-        .permits
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| failure(err("RATE_LIMITED")))?;
-    let (p, info, raw) = signed(&api, &id, &preparation, &request).map_err(failure)?;
-    solana_simulation::check_current_policy(&api, &p)
-        .await
-        .map_err(failure)?;
+    if existing.evidence_hash != request.evidence_hash {
+        return Err(failure(err("INDEPENDENT_SIMULATION_REQUIRED")));
+    }
+    verify(
+        &decode(
+            existing.preparation["unsignedTransaction"]
+                .as_str()
+                .ok_or_else(|| failure(err("SIGNED_TRANSACTION_INVALID")))?,
+        )
+        .map_err(failure)?,
+        &raw,
+        &existing.context.caller,
+    )
+    .map_err(failure)?;
+    Ok(Json(existing.public()))
+}
+
+async fn submit_once(
+    api: &Api,
+    id: String,
+    preparation: String,
+    request: SubmissionRequest,
+) -> Result<Value> {
+    let (p, info, raw) = signed(api, &id, &preparation, &request)?;
+    solana_simulation::check_current_policy(api, &p).await?;
     let chain = api
         .config
         .config
         .chains
         .iter()
         .find(|c| c.key == p.context.chain_key)
-        .ok_or_else(|| failure(err("UNKNOWN_CHAIN")))?;
+        .ok_or_else(|| err("UNKNOWN_CHAIN"))?;
     // Do not give an RPC a broadcastable transaction until the local
     // signed execution has reproduced the exact reviewed settlement.
     let signed_simulation = solana_simulation::signed_replay(
-        &api,
+        api,
         &p,
         &chain.genesis_hash,
         &request.signed_transaction,
         &info,
     )
-    .await
-    .map_err(failure)?;
-    solana_simulation::check_current_policy(&api, &p)
-        .await
-        .map_err(failure)?;
-    let mut preflight = preflight(&api, &p, &raw, &chain.genesis_hash)
-        .await
-        .map_err(failure)?;
+    .await?;
+    solana_simulation::check_current_policy(api, &p).await?;
+    let mut preflight = preflight(api, &p, &raw, &chain.genesis_hash).await?;
     preflight.witness["signedSimulation"] = signed_simulation;
-    solana_simulation::check_current_policy(&api, &p)
-        .await
-        .map_err(failure)?;
+    solana_simulation::check_current_policy(api, &p).await?;
     let now = now_ms();
     let receipt = Receipt {
         schema_version: 4,
@@ -552,19 +565,17 @@ pub(crate) async fn submit(
         settlement: None,
         error: None,
     };
-    let (mut receipt, reserved) = journal(&api)
-        .map_err(failure)?
+    let (mut receipt, reserved) = journal(api)?
         .lock()
-        .map_err(|_| failure(err("RECEIPT_LOCK")))?
-        .reserve(receipt)
-        .map_err(failure)?;
+        .map_err(|_| err("RECEIPT_LOCK"))?
+        .reserve(receipt)?;
     if !reserved {
-        return Ok(Json(receipt.public()));
+        return Ok(receipt.public());
     }
     // A durable SUBMITTING intent precedes this call. An uncertain result is
     // reconciled by signature; never automatically send it again.
     let prior = receipt.clone();
-    let response=rpc(&api,&receipt.context.chain_key,&receipt.preparation,"sendTransaction",json!([STANDARD.encode(raw),{"encoding":"base64","skipPreflight":false,"preflightCommitment":"confirmed","maxRetries":0,"minContextSlot":preflight.minimum_send_slot}])).await;
+    let response=rpc(api,&receipt.context.chain_key,&receipt.preparation,"sendTransaction",json!([STANDARD.encode(raw),{"encoding":"base64","skipPreflight":false,"preflightCommitment":"confirmed","maxRetries":0,"minContextSlot":preflight.minimum_send_slot}])).await;
     receipt.updated_at_ms = now_ms();
     match response {
         Ok(value) if value.as_str() == Some(receipt.signature.as_str()) => {
@@ -579,13 +590,11 @@ pub(crate) async fn submit(
             receipt.error = Some(json!({"code":error.0}));
         }
     }
-    let receipt = journal(&api)
-        .map_err(failure)?
+    let receipt = journal(api)?
         .lock()
-        .map_err(|_| failure(err("RECEIPT_LOCK")))?
-        .update_solana_if_current(&prior, receipt)
-        .map_err(failure)?;
-    Ok(Json(receipt.public()))
+        .map_err(|_| err("RECEIPT_LOCK"))?
+        .update_solana_if_current(&prior, receipt)?;
+    Ok(receipt.public())
 }
 pub(crate) fn receipt_minimum_slot(receipt: &Receipt) -> Result<u64> {
     let prepared = receipt.preparation["observedSlot"]

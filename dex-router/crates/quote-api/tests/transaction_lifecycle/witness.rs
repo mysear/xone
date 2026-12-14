@@ -194,7 +194,7 @@ async fn rejected(api: &Api, path: &str, code: &str) {
     assert_eq!(response["error"], code);
 }
 
-fn configured(
+pub(super) fn configured(
     bank: &Bank,
     urls: &[String],
     journal: &std::path::Path,
@@ -216,6 +216,122 @@ fn configured(
     c.transaction_max_pending = 2;
     c.transaction_receipt_journal = journal.to_str().unwrap().into();
     (config, snapshot)
+}
+
+// Drive the HTTP futures in this task, so dropping one cancels precisely that
+// request. The one available execution permit belongs to the paused leader.
+pub(super) async fn parked_submit<'a>(
+    api: &'a Api,
+    path: &'a str,
+    payload: &Value,
+    hold: Option<&super::concurrent::Hold>,
+) -> impl std::future::Future<Output = (axum::http::StatusCode, Value)> + 'a {
+    let mut request = Box::pin(call(api, path, payload.clone()));
+    tokio::select! {
+        biased;
+        (status, _) = &mut request => panic!("submit completed before release: {status}"),
+        _ = async {
+            if let Some(hold) = hold {
+                hold.wait().await;
+            }
+        } => {}
+    }
+    request
+}
+
+pub(super) fn count_rpc(bank: &Bank, method: &str) -> usize {
+    bank.calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|name| name.as_str() == method)
+        .count()
+}
+
+#[tokio::test]
+async fn failed_preflight_is_shared_and_abandoning_a_waiter_does_not_cancel_retry() {
+    let (dir, bank, hold, api, task) = super::concurrent::setup("simulateTransaction").await;
+    let (path, payload, signature) = signed_request(&api, &bank, "1000").await;
+    let simulations = count_rpc(&bank, "simulateTransaction");
+    *bank.mode.lock().unwrap() = "preflight_simulation_stale".into();
+    hold.arm();
+    let leader = parked_submit(&api, &path, &payload, Some(&hold)).await;
+    let waiter = parked_submit(&api, &path, &payload, None).await;
+    hold.release();
+    let first = leader.await;
+    let repeated = tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
+        .await
+        .expect("waiter stranded by failed preflight");
+    assert_eq!(first.1["error"], "PREPARATION_STALE_RPC");
+    assert_eq!(repeated, first);
+    assert_eq!(count_rpc(&bank, "simulateTransaction"), simulations + 1);
+    assert_eq!(count_rpc(&bank, "sendTransaction"), 0);
+    let journal = dir.path().join("receipts.ndjson");
+    assert_eq!(std::fs::metadata(journal).unwrap().len(), 0);
+
+    *bank.mode.lock().unwrap() = "ready".into();
+    hold.arm();
+    let retry = parked_submit(&api, &path, &payload, Some(&hold)).await;
+    drop(parked_submit(&api, &path, &payload, None).await);
+    hold.release();
+    let (status, receipt) = retry.await;
+    assert_eq!(status, 200);
+    assert_eq!(receipt["state"], "SUBMITTED");
+    assert_eq!(receipt["signature"], signature);
+    assert_eq!(count_rpc(&bank, "simulateTransaction"), simulations + 2);
+    assert_eq!(count_rpc(&bank, "sendTransaction"), 1);
+    task.abort();
+}
+
+#[tokio::test]
+async fn interrupted_submit_never_promotes_a_waiter_or_resends_a_durable_intent() {
+    for method in ["simulateTransaction", "sendTransaction"] {
+        let (dir, bank, hold, api, task) = super::concurrent::setup(method).await;
+        let (path, payload, signature) = signed_request(&api, &bank, "1000").await;
+        let simulations = count_rpc(&bank, "simulateTransaction");
+        hold.arm();
+        let leader = parked_submit(&api, &path, &payload, Some(&hold)).await;
+        let waiter = parked_submit(&api, &path, &payload, None).await;
+        drop(leader);
+        hold.release();
+        let (status, error) = tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
+            .await
+            .expect("waiter stranded by cancelled leader");
+        assert_eq!(status, 422);
+        assert_eq!(error["error"], "TRANSACTION_SUBMISSION_INTERRUPTED");
+        assert_eq!(count_rpc(&bank, "simulateTransaction"), simulations + 1);
+        let sent = method == "sendTransaction";
+        assert_eq!(count_rpc(&bank, "sendTransaction"), usize::from(sent));
+        let journal = dir.path().join("receipts.ndjson");
+        assert_eq!(std::fs::metadata(journal).unwrap().len() > 0, sent);
+        if sent {
+            // The Bank executed the transaction, but the Router never got
+            // the acknowledgement. Only the durable reservation survives.
+            let config = (*api.config).clone();
+            drop(api);
+            let restarted = Api::new(config).unwrap();
+            let before = bank.calls.lock().unwrap().len();
+            let (status, restored) = call(&restarted, &path, payload).await;
+            assert_eq!(status, 200);
+            assert_eq!(restored["state"], "SUBMITTING");
+            assert_eq!(restored["signature"], signature);
+            assert_eq!(bank.calls.lock().unwrap().len(), before);
+            let lookup = format!("/v1/transactions/{}", signature.as_str().unwrap());
+            let (status, settled) = call(&restarted, &lookup, Value::Null).await;
+            assert_eq!(status, 200);
+            assert_eq!(settled["state"], "FINALIZED");
+            assert_eq!(settled["settlement"]["verified"], true);
+            assert_eq!(count_rpc(&bank, "simulateTransaction"), simulations + 1);
+        } else {
+            let (status, retry) = call(&api, &path, payload).await;
+            assert_eq!(status, 200);
+            assert_eq!(retry["state"], "SUBMITTED");
+            assert_eq!(retry["signature"], signature);
+            assert_eq!(count_rpc(&bank, "simulateTransaction"), simulations + 2);
+        }
+        assert_eq!(count_rpc(&bank, "sendTransaction"), 1);
+        task.abort();
+    }
 }
 
 fn check_expiry_requests(node: &Bank, signature: &Value, slot: u64) {

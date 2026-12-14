@@ -1,3 +1,5 @@
+#[path = "transaction_lifecycle/concurrent.rs"]
+mod concurrent;
 #[path = "support/execution_bank.rs"]
 mod execution_bank;
 #[path = "support/signed_simulation.rs"]
@@ -230,12 +232,8 @@ async fn wallet_submission_requires_signature_evidence_confirmation_and_durable_
             );
             assert_eq!(first.0, StatusCode::OK, "{}", first.1["error"]);
             assert_eq!(second.0, StatusCode::OK, "{}", second.1["error"]);
-            assert!(first.1["feePreflight"] == second.1["feePreflight"]);
-            if first.1["state"] == "SUBMITTED" {
-                first
-            } else {
-                second
-            }
+            assert!(first.1 == second.1);
+            first
         } else {
             call(&api, &format!("{prefix}/submit"), request.clone()).await
         };
