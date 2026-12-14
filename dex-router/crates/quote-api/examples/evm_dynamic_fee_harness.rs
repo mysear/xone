@@ -26,6 +26,12 @@ async fn main() {
     let mut sell_amount = bound.plan.allocation.sell_amount;
     let mut buy_amount = bound.plan.allocation.gross_buy_amount;
     let prepared_http = std::env::var("XONE_EVM_PREPARED_HTTP").ok();
+    let approval_state: Option<Value> = std::env::var_os("XONE_EVM_APPROVAL_STATE").map(|path| {
+        assert_eq!(prepared_http.as_deref(), Some("bank"));
+        assert!(std::env::var("XONE_EVM_PATH_CASE").is_ok());
+        assert!(std::env::var_os("XONE_CANDIDATE_COST_CORPUS").is_none());
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    });
     let mut path_case = None;
     if let Ok(case_id) = std::env::var("XONE_EVM_PATH_CASE") {
         let raw = if let Ok(path) = std::env::var("XONE_CANDIDATE_COST_CORPUS") {
@@ -33,13 +39,16 @@ async fn main() {
         } else {
             include_str!("../../../test/contracts/v2-path-execution.json").into()
         };
-        let doc: Value = serde_json::from_str(&raw).unwrap();
+        let mut doc: Value = serde_json::from_str(&raw).unwrap();
         let c = doc["cases"]
-            .as_array()
+            .as_array_mut()
             .unwrap()
-            .iter()
+            .iter_mut()
             .find(|c| c["id"] == case_id)
             .expect("declared path case");
+        if let Some(state) = &approval_state {
+            bank::apply_approval_state(c, state);
+        }
         let f = &c["fixture"];
         original = f.clone();
         original["transaction_context"] = c["transaction_context"].clone();
@@ -206,7 +215,8 @@ async fn main() {
         // fee consistently for both the controlled RPC and the worker.
         fixture.state_anchor.base_fee_per_gas =
             Some(fixture.execution_environment.base_fee.clone());
-        let (ready, task) = bank::serve_path(case).await;
+        let header = approval_state.as_ref().map(|state| &state["header"]);
+        let (ready, task) = bank::serve_path(case, header).await;
         rpc = ready;
         rpc_task = Some(task);
     } else if let Some(mode) = prepared_http.as_deref() {
@@ -417,7 +427,9 @@ async fn main() {
     let snapshot = Snapshot {
         reference,
         pools,
-        source: if path_case.is_some() {
+        source: if approval_state.is_some() {
+            "CONTROLLED_ROUTER_PATH_APPROVAL_LEDGER".into()
+        } else if path_case.is_some() {
             "RETAINED_ROUTER_PATH_ACCOUNTS_SYNTHETIC_RPC_HEADER".into()
         } else {
             "RETAINED_ORIGINAL_ROUTER_PROVIDED_BANK".into()
@@ -439,7 +451,7 @@ async fn main() {
         "bundleHash":hash(&bundle).unwrap(),"unsigned":true,"submitted":false});
     if let Some(case) = path_case {
         info["pathCase"] = json!({"id":case["id"],"kind":case["kind"],
-            "path":case["path"],"syntheticHeader":true});
+            "path":case["path"],"syntheticHeader":approval_state.is_none()});
     }
     // Readers use the presence of info_path as the startup signal.
     let mut ready = tempfile::NamedTempFile::new_in(info_path.parent().unwrap()).unwrap();

@@ -31,7 +31,7 @@ async function retainedState(q,p){
   return bank;
 }
 
-async function rebuild(rpc,accounts){
+export async function rebuild(rpc,accounts){
   for(const {address,balance,nonce,code,storage} of accounts){
     await rpc('evm_setAccountBalance',address,quantity(balance));
     await rpc('evm_setAccountNonce',address,quantity(nonce));

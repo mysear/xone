@@ -148,6 +148,9 @@ pub fn request() -> Request {
     }
 }
 fn bank_slot(case: &Value, contract: &Value, data: &str) -> String {
+    stored_word(case, contract, &mapping_key(data)).into()
+}
+fn mapping_key(data: &str) -> String {
     use tiny_keccak::{Hasher, Keccak};
     let keccak = |bytes: &[u8]| {
         let mut out = [0u8; 32];
@@ -171,7 +174,7 @@ fn bank_slot(case: &Value, contract: &Value, data: &str) -> String {
     };
     // Both the retained ERC20 allowance and the V2 factory getPair
     // mappings are nested address mappings rooted at storage slot 2.
-    stored_word(case, contract, &format!("0x{}", hex::encode(slot))).into()
+    format!("0x{}", hex::encode(slot))
 }
 fn stored_word<'a>(case: &'a Value, contract: &Value, slot: &str) -> &'a str {
     case["accounts"]
@@ -399,9 +402,76 @@ pub async fn serve(
     (b, p, c, requests, task)
 }
 
-// v2-path-execution retains the accounts and anchor but not the original
+// Only the controlled approval path replaces the retained allowance. Use the
+// locally mined header for both the API snapshot and the wallet's proof root.
+pub fn apply_approval_state(c: &mut Value, state: &Value) {
+    let header = &state["header"];
+    let quantity = |field: &str| {
+        u64::from_str_radix(
+            header[field].as_str().unwrap().strip_prefix("0x").unwrap(),
+            16,
+        )
+        .unwrap()
+    };
+    let owner = c["transaction"]["from"].as_str().unwrap();
+    let spender = c["executor"]["target"].as_str().unwrap();
+    let key = mapping_key(&format!(
+        "0xdd62ed3e{}{}",
+        &word(owner)[2..],
+        &word(spender)[2..]
+    ));
+    assert_eq!(state["slot"], key);
+    let allowance = state["allowance"].as_str().unwrap();
+    assert!(matches!(allowance, "0" | "1"));
+    let sell = c["path"][0].clone();
+    let f = &mut c["fixture"];
+    let token = f["accounts"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|a| a["address"] == sell)
+        .unwrap();
+    let slot = token["storage"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|s| s["slot"] == key)
+        .expect("retained sell allowance");
+    slot["value"] = format!("0x{allowance:0>64}").into();
+
+    let height = quantity("number");
+    let timestamp = quantity("timestamp");
+    let base_fee = quantity("baseFeePerGas").to_string();
+    let anchor = &mut f["state_anchor"];
+    assert_eq!(anchor["chain_key"], "evm:31337");
+    assert!(height > 0 && state["genesisHash"].is_string());
+    anchor["genesis_hash"] = state["genesisHash"].clone();
+    anchor["block_number"] = height.into();
+    anchor["block_hash"] = header["hash"].clone();
+    anchor["parent_hash"] = header["parentHash"].clone();
+    anchor["timestamp"] = timestamp.into();
+    let env = &mut f["execution_environment"];
+    env["parent_hash"] = header["hash"].clone();
+    env["block_number"] = (height + 1).into();
+    env["timestamp"] = (timestamp + 1).into();
+    env["base_fee"] = base_fee.into();
+    env["gas_limit"] = quantity("gasLimit").into();
+    // A hypothetical child, never an inclusion claim for the retained swap.
+    env["block_hash"] = format!("0x{}", hash(&("approval-child", &*env)).unwrap()).into();
+    for pool in c["pools"].as_array_mut().unwrap() {
+        let swap = &mut pool["v2"]["swap"];
+        swap["bank_block_number"] = height.into();
+        swap["bank_block_hash"] = header["hash"].clone();
+        swap["bank_unix_timestamp"] = timestamp.into();
+    }
+}
+
+// Without a controlled approval ledger the retained path has no pre-block
 // header. Its synthetic state root is a local digest, not a trie proof.
-pub async fn serve_path(c: &Value) -> (RpcConfig, tokio::task::JoinHandle<()>) {
+pub async fn serve_path(
+    c: &Value,
+    approval_header: Option<&Value>,
+) -> (RpcConfig, tokio::task::JoinHandle<()>) {
     let mut case = c["fixture"].clone();
     let anchor = &case["state_anchor"];
     let env = &case["execution_environment"];
@@ -446,7 +516,7 @@ pub async fn serve_path(c: &Value) -> (RpcConfig, tokio::task::JoinHandle<()>) {
         "baseFeePerGas": format!("0x{:x}", env["base_fee"].as_str().unwrap().parse::<u64>().unwrap()),
         "xoneSyntheticHeader": true
     });
-    case["evidence"] = json!({"preblock_header": header});
+    case["evidence"] = json!({"preblock_header": approval_header.unwrap_or(&header)});
     case["transaction"] = c["transaction"].clone();
     let (config, _, task) = listen("bank-path", config, case).await;
     (config, task)
