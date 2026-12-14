@@ -73,6 +73,8 @@ pub struct Receipt {
     pub evidence_hash: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fee_preflight: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) local_send_skipped: Option<String>,
     pub state: State,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
@@ -86,10 +88,45 @@ pub struct Receipt {
     pub witness: Option<Value>,
 }
 impl Receipt {
+    // This local fact is separate from external observations of the same
+    // signature. It can only be established by the initial dispatch guard.
+    fn validate_local_skip(&self, old: Option<&Self>) -> Result<()> {
+        let was_skipped = old.and_then(|r| r.local_send_skipped.as_deref());
+        let reason = self.local_send_skipped.as_deref();
+        let marker = self
+            .error
+            .as_ref()
+            .is_some_and(|e| e["code"] == "TRANSACTION_LOCAL_SEND_SKIPPED");
+        let invalid = || err("RECEIPT_TRANSITION_INVALID");
+        if was_skipped == reason && !marker {
+            return Ok(());
+        }
+        if was_skipped.is_some()
+            || self.schema_version != 5
+            || !marker
+            || !matches!(reason, Some("QUOTE_EXPIRED" | "QUOTE_STATE_CHANGED"))
+            || (reason == Some("QUOTE_EXPIRED")) != (self.updated_at_ms >= self.context.deadline_ms)
+        {
+            return Err(invalid());
+        }
+        let mut expected = old
+            .filter(|r| r.state == State::Submitting)
+            .ok_or_else(invalid)?
+            .clone();
+        expected.state = State::Unknown;
+        expected.updated_at_ms = self.updated_at_ms;
+        expected.local_send_skipped = self.local_send_skipped.clone();
+        expected.error = Some(json!({"code":"TRANSACTION_LOCAL_SEND_SKIPPED","reason":reason}));
+        if &expected != self {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
     // Only the canonical encoded path can use the additional space. Do not
     // expand the allowance for unrelated receipt fields or journal padding.
     fn entry_limit(&self) -> Result<usize> {
-        if self.schema_version == 4 {
+        if self.schema_version >= 4 {
             if let Some(path) = self
                 .witness
                 .as_ref()
@@ -212,7 +249,7 @@ impl Receipt {
         let blockhash = block["blockhash"].as_str().ok_or_else(invalid)?;
         let previous = block["previousBlockhash"].as_str().ok_or_else(invalid)?;
         let count = block["signatureCount"].as_u64().ok_or_else(invalid)?;
-        let linked = self.schema_version == 4;
+        let linked = self.schema_version >= 4;
         if block.as_object().map(|v| v.len()) != Some(if linked { 7 } else { 6 })
             || !valid_blockhash(blockhash)
             || !valid_blockhash(previous)
@@ -237,6 +274,10 @@ impl Receipt {
     }
     pub fn public(&self) -> Value {
         let mut public = json!({"signature":self.signature,"transactionSha256":self.transaction_sha256,"chainKey":self.context.chain_key,"caller":self.context.caller,"recipient":self.context.recipient,"sellToken":self.context.sell_token,"buyToken":self.context.buy_token,"quoteId":self.quote_id,"preparationHash":self.preparation["preparationHash"],"evidenceHash":self.evidence_hash,"feePreflight":self.fee_preflight,"state":self.state,"createdAtMs":self.created_at_ms,"updatedAtMs":self.updated_at_ms,"confirmationStatus":self.confirmation_status,"slot":self.slot,"settlement":self.settlement,"failureFee":self.failure_fee,"error":self.error,"witness":self.witness,"signed":true,"sendAttempted":true,"productionReady":false});
+        if let Some(reason) = &self.local_send_skipped {
+            public["sendAttempted"] = json!(false);
+            public["localSendSkipped"] = json!(reason);
+        }
         // Let a browser with a pinned v1 receipt verify the predecessor of
         // this proof. Keep the duplicate digest out of the journal.
         if let Some(w) = self.witness.as_ref().filter(|w| w.get("block").is_some()) {
@@ -437,7 +478,7 @@ impl Journal {
             .fee_preflight
             .as_ref()
             .and_then(|fee| fee.get("finalizedBlockReview"));
-        if !matches!(r.schema_version, 1..=4)
+        if !matches!(r.schema_version, 1..=5)
             || (r.schema_version >= 3) != review.is_some()
             || (r.schema_version == 1
                 && r.fee_preflight
@@ -464,14 +505,16 @@ impl Journal {
             let secondary = witness["witnessFingerprint"].as_str().unwrap_or_default();
             let expected = match witness.get("block") {
                 Some(block) => r.block_witness_for(primary, secondary, block)?,
-                None if r.schema_version == 4 => return Err(err("RECEIPT_WITNESS_INVALID")),
+                None if r.schema_version >= 4 => return Err(err("RECEIPT_WITNESS_INVALID")),
                 None => r.witness_for(primary, secondary)?,
             };
             if witness != &expected {
                 return Err(err("RECEIPT_WITNESS_INVALID"));
             }
         }
-        if let Some(old) = self.records.get(&r.signature) {
+        let old = self.records.get(&r.signature);
+        r.validate_local_skip(old)?;
+        if let Some(old) = old {
             if old.identity()? != r.identity()?
                 || r.updated_at_ms < old.updated_at_ms
                 || (old.expiry_review().is_some()
@@ -621,6 +664,34 @@ impl Journal {
         self.update(receipt.clone())?;
         Ok((receipt, true))
     }
+
+    // Do not release the journal lock between the fsync and the decision.
+    // A concurrent refresh must not replace the reservation in this interval.
+    pub(super) fn reserve_for_send(
+        &mut self,
+        receipt: Receipt,
+        view_current: impl FnOnce() -> bool,
+    ) -> Result<(Receipt, bool)> {
+        let (mut receipt, reserved) = self.reserve(receipt)?;
+        if !reserved {
+            return Ok((receipt, false));
+        }
+        let valid = view_current();
+        let now = crate::now_ms();
+        let reason = if now >= receipt.context.deadline_ms {
+            "QUOTE_EXPIRED"
+        } else if !valid {
+            "QUOTE_STATE_CHANGED"
+        } else {
+            return Ok((receipt, true));
+        };
+        receipt.updated_at_ms = now.max(receipt.created_at_ms);
+        receipt.state = State::Unknown;
+        receipt.local_send_skipped = Some(reason.into());
+        receipt.error = Some(json!({"code":"TRANSACTION_LOCAL_SEND_SKIPPED","reason":reason}));
+        self.update(receipt.clone())?;
+        Ok((receipt, false))
+    }
     pub fn update(&mut self, receipt: Receipt) -> Result<()> {
         self.validate(&receipt)?;
         self.persist_solana(receipt)
@@ -698,6 +769,7 @@ mod tests {
             preparation: json!({"preparationHash":"p"}),
             evidence_hash: "e".into(),
             fee_preflight: None,
+            local_send_skipped: None,
             state: State::Submitting,
             created_at_ms: 1,
             updated_at_ms: 1,

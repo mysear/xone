@@ -249,6 +249,50 @@ pub(super) fn count_rpc(bank: &Bank, method: &str) -> usize {
 }
 
 #[tokio::test]
+async fn post_simulation_blockhash_faults_leave_no_intent_and_allow_retry() {
+    let bank = Bank::token2022(1);
+    let (url, task) = bank.serve().await;
+    let dir = tempfile::tempdir().unwrap();
+    let journal = dir.path().join("receipts.ndjson");
+    let (config, snapshot) = configured(&bank, &[url], &journal);
+    let api = Api::new(config.clone()).unwrap();
+    api.replica.install_baseline(snapshot).unwrap();
+    let (path, payload, signature) = signed_request(&api, &bank, "1000").await;
+    for (mode, expected) in [
+        ("post_simulation_regressed", "PREPARATION_STALE_RPC"),
+        ("post_simulation_expired", "PREPARATION_BLOCKHASH_EXPIRED"),
+        ("post_simulation_stale", "PREPARATION_STALE_RPC"),
+        ("post_simulation_invalid", "PREPARATION_BLOCKHASH_EXPIRED"),
+    ] {
+        *bank.mode.lock().unwrap() = mode.into();
+        let simulations = count_rpc(&bank, "simulateTransaction");
+        let heights = count_rpc(&bank, "getBlockHeight");
+        let (status, error) = call(&api, &path, payload.clone()).await;
+        assert!(!status.is_success(), "{mode}");
+        assert_eq!(error["error"], expected, "{mode}");
+        assert_eq!(count_rpc(&bank, "simulateTransaction"), simulations + 1);
+        assert_eq!(count_rpc(&bank, "getBlockHeight"), heights + 2);
+        assert_eq!(count_rpc(&bank, "sendTransaction"), 0);
+        assert_eq!(std::fs::metadata(&journal).unwrap().len(), 0);
+    }
+    *bank.mode.lock().unwrap() = "ready".into();
+    let (status, sent) = call(&api, &path, payload.clone()).await;
+    assert_eq!(status, 200, "{}", sent["error"]);
+    assert_eq!(sent["signature"], signature);
+    assert_eq!(sent["state"], "SUBMITTED");
+    assert_eq!(count_rpc(&bank, "sendTransaction"), 1);
+    drop(api);
+
+    let calls = bank.calls.lock().unwrap().len();
+    let restarted = Api::new(config).unwrap();
+    let (status, replay) = call(&restarted, &path, payload).await;
+    assert_eq!(status, 200);
+    assert_eq!(replay, sent);
+    assert_eq!(bank.calls.lock().unwrap().len(), calls);
+    task.abort();
+}
+
+#[tokio::test]
 async fn failed_preflight_is_shared_and_abandoning_a_waiter_does_not_cancel_retry() {
     let (dir, bank, hold, api, task) = super::concurrent::setup("simulateTransaction").await;
     let (path, payload, signature) = signed_request(&api, &bank, "1000").await;
@@ -633,8 +677,33 @@ async fn distinct_witness_required_for_finality_failure_and_legacy_reconciliatio
     *bank.mode.lock().unwrap() = "ready".into();
     drop(api);
     bank.include_after_preparation();
+    let v4_path = directory.path().join("schema-v4.ndjson");
+    copy_journal(&journal, &v4_path, |r| {
+        assert_eq!(r["schemaVersion"], 5);
+        r["schemaVersion"] = json!(4);
+        let fee = &mut r["feePreflight"];
+        assert_eq!(fee["modelVersion"], "xone-solana-fee-preflight/2");
+        fee["modelVersion"] = json!("xone-solana-fee-preflight/1");
+        assert!(fee
+            .as_object_mut()
+            .unwrap()
+            .remove("finalBlockhashValidity")
+            .is_some());
+        assert_eq!(fee["simulationObservedSlot"], fee["minimumSendContextSlot"]);
+    });
+    let mut v4_config = config.clone();
+    v4_config.config.api.transaction_receipt_journal = v4_path.to_str().unwrap().into();
+    let restored = Api::new(v4_config).unwrap();
+    let v4_page = page(&restored, json!({})).await;
+    assert_eq!(v4_page["items"].as_array().unwrap().len(), 2);
+    for item in v4_page["items"].as_array().unwrap() {
+        let fee = &item["receipt"]["feePreflight"];
+        assert_eq!(fee["modelVersion"], "xone-solana-fee-preflight/1");
+        assert!(fee.get("finalBlockhashValidity").is_none());
+    }
+    drop(restored);
     let v3_path = directory.path().join("schema-v3.ndjson");
-    copy_journal(&journal, &v3_path, |r| {
+    copy_journal(&v4_path, &v3_path, |r| {
         assert_eq!(r["schemaVersion"], 4);
         r["schemaVersion"] = json!(3);
         assert!(r["feePreflight"]["finalizedBlockReview"]
@@ -803,7 +872,7 @@ async fn distinct_witness_required_for_finality_failure_and_legacy_reconciliatio
         )
     };
     let paired_path = directory.path().join("paired-v1.ndjson");
-    // Replay from the submitted state so v3 hashes never depend on v4 identity.
+    // Replay from the submitted state so v3 hashes never depend on the current identity.
     let mut v3 = config.clone();
     v3.config.api.transaction_receipt_journal = v3_path.to_str().unwrap().into();
     let api = Api::new(v3).unwrap();
@@ -816,7 +885,7 @@ async fn distinct_witness_required_for_finality_failure_and_legacy_reconciliatio
         assert!(r["witness"]["block"].is_object());
         assert!(r["witness"]["block"].get("ancestry").is_none());
     }
-    let v4 = [success, &failure];
+    let current_records = [success, &failure];
     let success = &v3_success;
     let failure = v3_failure;
     paired_v1_copy(&v3_path, &paired_path, [success, &failure]);
@@ -872,7 +941,11 @@ async fn distinct_witness_required_for_finality_failure_and_legacy_reconciliatio
     drop(api);
     let before = calls();
     let sealed = std::fs::read(&paired_path).unwrap();
-    for (restart, records) in [(config, v4), (legacy, v4), (paired, [success, &failure])] {
+    for (restart, records) in [
+        (config, current_records),
+        (legacy, current_records),
+        (paired, [success, &failure]),
+    ] {
         let api = Api::new(restart).unwrap();
         for expected in records {
             let (status, restored) = call(&api, &path(expected), Value::Null).await;

@@ -633,6 +633,21 @@ pub(super) async fn rpc(State(b): State<Bank>, Json(q): Json<Value>) -> Json<Val
                     "parentSlot":quote_slot - 1,"blockTime":timestamp})
             }
         }
+        "getBlockHeight"
+            if mode == "preflight_advancing" && q["params"][0]["minContextSlot"] == slot + 5 =>
+        {
+            json!(999_999_999u64) // Last valid height is inclusive.
+        }
+        "getBlockHeight"
+            if mode.starts_with("post_simulation_")
+                && q["params"][0]["minContextSlot"] == slot + 1 =>
+        {
+            match mode.as_str() {
+                "post_simulation_regressed" => json!(999),
+                "post_simulation_expired" => json!(1_000_000_000u64),
+                _ => json!(1001),
+            }
+        }
         "getBlockHeight" if mode.starts_with("expiry_") => match mode.as_str() {
             "expiry_boundary" if q["params"][0]["commitment"] == "finalized" => {
                 json!(999_999_999u64)
@@ -650,7 +665,10 @@ pub(super) async fn rpc(State(b): State<Bank>, Json(q): Json<Value>) -> Json<Val
             1000
         }),
         "isBlockhashValid" => {
+            let minimum = &q["params"][1]["minContextSlot"];
             let observed = match mode.as_str() {
+                "preflight_advancing" if minimum == slot + 5 => slot + 6,
+                "post_simulation_invalid" if minimum == slot + 1 => slot + 1,
                 "preflight_advancing" | "preflight_fee_stale" => {
                     assert_eq!(q["params"][1]["minContextSlot"], slot + 1);
                     slot + 2
@@ -658,11 +676,13 @@ pub(super) async fn rpc(State(b): State<Bank>, Json(q): Json<Value>) -> Json<Val
                 mode if mode.starts_with("preflight_") => slot + 1,
                 _ => slot,
             };
-            json!({"context":{"slot":observed},"value":mode!="expire_after_send"||b.transactions.lock().unwrap().is_empty()})
+            let invalid = mode == "post_simulation_invalid" && minimum == slot + 1
+                || mode == "expire_after_send" && !b.transactions.lock().unwrap().is_empty();
+            json!({"context":{"slot":observed},"value":!invalid})
         }
         "sendTransaction" => {
             if mode == "preflight_advancing" {
-                assert_eq!(q["params"][1]["minContextSlot"], slot + 5);
+                assert_eq!(q["params"][1]["minContextSlot"], slot + 6);
             }
             let encoded = q["params"][0].as_str().unwrap();
             let wire = STANDARD.decode(encoded).unwrap();
@@ -676,7 +696,7 @@ pub(super) async fn rpc(State(b): State<Bank>, Json(q): Json<Value>) -> Json<Val
                 } else {
                     let mut tx = wallet_worker(&b, "execute", encoded, &mode).await;
                     if mode == "preflight_advancing" {
-                        tx["slot"] = (slot + 5).into();
+                        tx["slot"] = (slot + 6).into();
                     }
                     b.transactions.lock().unwrap().insert(signature.clone(), tx);
                 }
@@ -704,7 +724,7 @@ pub(super) async fn rpc(State(b): State<Bank>, Json(q): Json<Value>) -> Json<Val
                 if mode=="failure_disappeared" { Value::Null } else if let Some(tx)=tx.filter(|v|v["dropped"]!=true){json!({"slot":tx["slot"],"confirmations":Value::Null,"confirmationStatus":if mode=="submit_pending"||mode=="failure_processed"{"processed"}else if mode=="submit_confirmed"||mode=="failure_confirmed"{"confirmed"}else{"finalized"},"err":if mode=="failure_error_type"{json!(false)}else{tx["meta"]["err"].clone()}})}else{Value::Null}
             }).collect::<Vec<_>>();
             let context_slot = if mode == "preflight_advancing" {
-                slot + 5
+                slot + 6
             } else {
                 values
                     .iter()
@@ -871,6 +891,9 @@ pub(super) async fn rpc(State(b): State<Bank>, Json(q): Json<Value>) -> Json<Val
             if mode == "preflight_advancing" {
                 assert_eq!(q["params"][1]["minContextSlot"], slot + 4);
                 response["context"]["slot"] = (slot + 5).into();
+            }
+            if mode.starts_with("post_simulation_") {
+                response["context"]["slot"] = (slot + 1).into();
             }
             if mode == "preflight_simulation_mismatch" {
                 response["context"]["slot"] = (slot + 1).into();

@@ -241,6 +241,9 @@ async fn wallet_submission_requires_signature_evidence_confirmation_and_durable_
         assert!(receipt["signature"] == signed["signature"]);
         signed_simulation::check(&receipt, &unsigned_evidence);
         let fee_witness = receipt["feePreflight"].clone();
+        let last = &fee_witness["finalBlockhashValidity"];
+        assert_eq!(last["lastValidBlockHeight"], p["lastValidBlockHeight"]);
+        assert_eq!(last["recentBlockhash"], p["recentBlockhash"]);
         assert_eq!(
             fee_witness["finalizedBlockReview"],
             json!({
@@ -283,13 +286,22 @@ async fn wallet_submission_requires_signature_evidence_confirmation_and_durable_
             assert_eq!(fee_witness["feeObservedSlot"], slot + 3);
             assert_eq!(fee_witness["accountObservedSlot"], slot + 4);
             assert_eq!(fee_witness["simulationObservedSlot"], slot + 5);
-            assert_eq!(fee_witness["minimumSendContextSlot"], slot + 5);
+            assert_eq!(last["blockHeight"], p["lastValidBlockHeight"]);
+            assert_eq!(fee_witness["minimumSendContextSlot"], slot + 6);
             let trace = bank.requests.lock().unwrap().clone();
-            let sent = trace
+            let checks: Vec<_> = trace
                 .iter()
-                .find(|q| q["method"] == "sendTransaction")
-                .unwrap();
-            assert_eq!(sent["params"][1]["minContextSlot"], slot + 5);
+                .rev()
+                .take_while(|q| q["method"] != "simulateTransaction")
+                .collect();
+            assert_eq!(checks.len(), 3);
+            assert_eq!(checks[2]["method"], "getBlockHeight");
+            assert_eq!(checks[2]["params"][0]["minContextSlot"], slot + 5);
+            assert_eq!(checks[1]["method"], "isBlockhashValid");
+            assert_eq!(checks[1]["params"][0], p["recentBlockhash"]);
+            assert_eq!(checks[1]["params"][1]["minContextSlot"], slot + 5);
+            assert_eq!(checks[0]["method"], "sendTransaction");
+            assert_eq!(checks[0]["params"][1]["minContextSlot"], slot + 6);
         }
         assert_eq!(
             receipt["state"],

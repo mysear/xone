@@ -1,6 +1,7 @@
 //! A v2 send intent binds the signed SBF execution and RPC preflight.
 //! V3 also binds the finalized headers and sources reviewed before submission.
 //! V4 links a paired settlement back to the reviewed account block.
+//! V5 requires a second blockhash observation after signed RPC simulation.
 //! Recovery verifies the commitments without replaying the RPCs.
 use super::{lfj::digest, Receipt};
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -154,6 +155,49 @@ fn validate_review(prepared: &Value, review: &Value, linked: bool) -> Result<()>
     Ok(())
 }
 
+fn validate_send_window(prepared: &Value, fee: &Value, raw: &[u8], accounts: usize) -> Result<()> {
+    let corrupt = || err("RECEIPT_JOURNAL_CORRUPT");
+    let initial = &fee["blockhashValidity"];
+    let last = &fee["finalBlockhashValidity"];
+    let read = |v: &Value| v.as_u64().ok_or_else(corrupt);
+    let minimum =
+        crate::transaction_lifecycle::minimum_preflight_slot(prepared).map_err(|_| corrupt())?;
+    let expiry = read(&prepared["lastValidBlockHeight"])?;
+    // verify() already checked this legacy single-signature message. Its
+    // 1232-byte limit always puts the account count in one compact byte.
+    let offset = 65 + 3 + 1 + accounts * 32;
+    let recent = bs58::encode(raw.get(offset..offset + 32).ok_or_else(corrupt)?).into_string();
+    if prepared["recentBlockhash"] != recent
+        || fee["preparationMinimumContextSlot"] != minimum
+        || initial["minimumContextSlot"] != minimum
+        || last["minimumContextSlot"] != fee["simulationObservedSlot"]
+        || last["observedSlot"] != fee["minimumSendContextSlot"]
+        || read(&last["blockHeight"])? < read(&initial["blockHeight"])?
+        || read(&last["blockHeight"])? > expiry
+        || ![
+            minimum,
+            read(&initial["observedSlot"])?,
+            read(&fee["feeObservedSlot"])?,
+            read(&fee["accountObservedSlot"])?,
+            read(&fee["simulationObservedSlot"])?,
+            read(&last["observedSlot"])?,
+        ]
+        .is_sorted()
+    {
+        return Err(corrupt());
+    }
+    for observation in [initial, last] {
+        if observation.as_object().is_none_or(|obj| obj.len() != 6)
+            || observation["authority"] != "CONFIRMED_RPC_OBSERVATION"
+            || observation["recentBlockhash"] != recent
+            || observation["lastValidBlockHeight"] != expiry
+        {
+            return Err(corrupt());
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn validate(receipt: &Receipt) -> Result<()> {
     let corrupt = || err("RECEIPT_JOURNAL_CORRUPT");
     let prepared = &receipt.preparation;
@@ -165,14 +209,22 @@ pub(super) fn validate(receipt: &Receipt) -> Result<()> {
         validate_review(
             prepared,
             &fee["finalizedBlockReview"],
-            receipt.schema_version == 4,
+            receipt.schema_version >= 4,
         )?;
     }
+    let model = if receipt.schema_version == 5 {
+        "xone-solana-fee-preflight/2"
+    } else {
+        if fee.get("finalBlockhashValidity").is_some() {
+            return Err(corrupt());
+        }
+        "xone-solana-fee-preflight/1"
+    };
     let execution = &fee["signedSimulation"];
     if !bound(prepared, "preparationHash")?
         || !bound(execution, "bindingHash")?
         || prepared["quoteId"] != receipt.quote_id
-        || fee["modelVersion"] != "xone-solana-fee-preflight/1"
+        || fee["modelVersion"] != model
         || fee["chainKey"] != receipt.context.chain_key
         || fee["genesisHash"] != receipt.genesis_hash
         || fee["preparationHash"] != prepared["preparationHash"]
@@ -191,6 +243,9 @@ pub(super) fn validate(receipt: &Receipt) -> Result<()> {
         .decode(&receipt.signed_transaction)
         .map_err(|_| corrupt())?;
     let info = verify(&unsigned, &raw, &receipt.context.caller).map_err(|_| corrupt())?;
+    if receipt.schema_version == 5 {
+        validate_send_window(prepared, fee, &raw, info.account_keys.len())?;
+    }
     if info.signature != receipt.signature
         || info.transaction_sha256 != receipt.transaction_sha256
         || fee["feeMessageSha256"] != info.message_sha256
@@ -316,6 +371,111 @@ mod tests {
         execution.as_object_mut().unwrap().remove("bindingHash");
         execution["bindingHash"] = json!(hash(execution).unwrap());
         r
+    }
+
+    fn send_intent() -> Receipt {
+        let mut r = reviewed_intent();
+        r.schema_version = 5;
+        let p = &mut r.preparation;
+        let recent = bs58::encode([0u8; 32]).into_string();
+        p["recentBlockhash"] = json!(recent);
+        p["lastValidBlockHeight"] = json!(40);
+        p["costs"] = json!({"accountObservedSlot":45,"networkFeeNative":"5000",
+            "modelVersion":"xone-solana-native-cost/1","status":"MESSAGE_BOUND_RPC_ESTIMATE",
+            "feeMinimumContextSlot":45,"feeObservedSlot":46});
+        p.as_object_mut().unwrap().remove("preparationHash");
+        p["preparationHash"] = hash(p).unwrap().into();
+        let fee = r.fee_preflight.as_mut().unwrap();
+        fee["modelVersion"] = json!("xone-solana-fee-preflight/2");
+        fee["preparationHash"] = p["preparationHash"].clone();
+        fee["finalizedBlockReview"]["accountBlock"] = json!({"slot":45,
+            "blockhash":p["finalizedBlocks"]["accounts"]["blockhash"]});
+        let observation = |minimum, observed, height| {
+            json!({"authority":"CONFIRMED_RPC_OBSERVATION",
+            "minimumContextSlot":minimum,"observedSlot":observed,"blockHeight":height,
+            "recentBlockhash": recent,"lastValidBlockHeight":40})
+        };
+        fee["preparationMinimumContextSlot"] = json!(46);
+        fee["blockhashValidity"] = observation(46, 47, 39);
+        fee["feeObservedSlot"] = json!(48);
+        fee["accountObservedSlot"] = json!(49);
+        fee["simulationObservedSlot"] = json!(50);
+        fee["finalBlockhashValidity"] = observation(50, 51, 40);
+        fee["minimumSendContextSlot"] = json!(51);
+        let s = &mut fee["signedSimulation"];
+        s["preparationHash"] = p["preparationHash"].clone();
+        s.as_object_mut().unwrap().remove("bindingHash");
+        s["bindingHash"] = hash(s).unwrap().into();
+        r
+    }
+
+    #[test]
+    fn send_window_rejects_inconsistent_observations() {
+        let original = send_intent();
+        validate(&original).unwrap();
+        for (path, value) in [
+            ("/minimumSendContextSlot", json!(50)),
+            ("/accountObservedSlot", json!(51)),
+            ("/feeObservedSlot", json!(46)),
+            ("/blockhashValidity/minimumContextSlot", json!(45)),
+            ("/blockhashValidity/blockHeight", json!(41)),
+            ("/finalBlockhashValidity/minimumContextSlot", json!(49)),
+            ("/finalBlockhashValidity/recentBlockhash", json!("wrong")),
+            ("/finalBlockhashValidity/lastValidBlockHeight", json!(41)),
+            ("/finalBlockhashValidity/blockHeight", json!(41)),
+            ("/finalBlockhashValidity", Value::Null),
+            ("/modelVersion", json!("xone-solana-fee-preflight/1")),
+        ] {
+            let mut bad = original.clone();
+            *bad.fee_preflight
+                .as_mut()
+                .unwrap()
+                .pointer_mut(path)
+                .unwrap() = value;
+            assert!(validate(&bad).is_err(), "{path}");
+        }
+    }
+
+    #[test]
+    fn post_fsync_guard_persists_skip_across_restart_and_later_observations() {
+        use crate::execution_receipts::State;
+        for (reason, current) in [("QUOTE_EXPIRED", true), ("QUOTE_STATE_CHANGED", false)] {
+            let mut intent = send_intent();
+            if !current {
+                intent.context.deadline_ms = u64::MAX;
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("journal");
+            let mut journal = Journal::open(&path, 1).unwrap();
+            let (mut skipped, send) = journal
+                .reserve_for_send(intent.clone(), || {
+                    assert!(std::fs::metadata(&path).unwrap().len() > 0);
+                    current
+                })
+                .unwrap();
+            assert!(!send);
+            assert_eq!(skipped.state, State::Unknown);
+            assert_eq!(skipped.public()["localSendSkipped"], reason);
+            assert_eq!(skipped.public()["sendAttempted"], false);
+            assert_eq!(skipped.public()["error"]["reason"], reason);
+            drop(journal);
+            let mut journal = Journal::open(&path, 1).unwrap();
+            assert_eq!(
+                journal.reserve_for_send(intent, || panic!()).unwrap(),
+                (skipped.clone(), false)
+            );
+            skipped.error = Some(json!({"code":"SIGNATURE_NOT_OBSERVED","height":39}));
+            journal.update(skipped.clone()).unwrap();
+            skipped.local_send_skipped = None;
+            assert!(journal.update(skipped.clone()).is_err());
+            drop(journal);
+            let restored = Journal::open(&path, 1)
+                .unwrap()
+                .get(&skipped.signature)
+                .unwrap();
+            assert_eq!(restored.public()["sendAttempted"], false);
+            assert_eq!(restored.public()["localSendSkipped"], reason);
+        }
     }
 
     #[test]

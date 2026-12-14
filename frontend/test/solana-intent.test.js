@@ -74,6 +74,21 @@ test('multiple Solana intents keep only validated wires and preserve independent
   assert(await solanaIntentMatches(first,{...pending,signature}));
 });
 
+test('twenty v4 intents fit with full fingerprints and terminal or expiry pins',async()=>{
+  const rows=await Promise.all(Array.from('23456789ABCDEFGHJKLM',async(c,i)=>{
+    const body={version:4,blocksHash:hash('blocks'),anchorHash:hash('anchor'),primaryFingerprint:hash('source'),
+      reviewHash:hash('review'),signature:'3'+'1'.repeat(86)+c,intentHash:hash(c),exactIn:false,
+      limitsHash:hash('limits'),accountHash:hash('accounts'),creationMask:'1010101',
+      terminalHash:i%2?hash('terminal'):null,witnessHash:i%2?hash('witness'):null,
+      ...i%2?{}:{expiryHash:hash('expiry')}};
+    const raw=JSON.stringify({...body,checksum:hash(['xone-solana-session',router,body])});
+    assert(raw.length<=1024);
+    return decodeSolanaIntent(router,raw);
+  }));
+  assert.equal(rows.length,20);
+  assert.deepEqual(await decodeSolanaIntents(router,await encodeSolanaIntents(router,rows)),rows);
+});
+
 test('Solana session fails as a whole on reordered, corrupt, duplicate or excess records',async()=>{
   assert.equal(solanaIntentLimit,20);
   const local=await restore();
@@ -278,6 +293,50 @@ test('settlement ancestry counts actual links across skipped slots',()=>{
   }
 });
 
+test('Solana checks both validity observations and remembers a local dispatch skip across reload',async()=>{
+  const anchor={slot:5,parentSlot:3,blockhash:key(2),previousBlockhash:key(3),timestampMs:1000};
+  const quote={...limits.quote,chainKey:identity.chainKey,snapshotRef:{block:{chain_key:identity.chainKey,
+    number_or_slot:5,hash:key(2),parent_hash:key(3),timestamp_ms:1000}}};
+  const preparation={...limits.preparation,ready:true,observedSlot:5,costs:{accountObservedSlot:5,feeObservedSlot:6},
+    finalizedBlocks:{relationship:'SAME_SLOT',quote:anchor,accounts:anchor},recentBlockhash:key(4),lastValidBlockHeight:80};
+  const local=await restore({quote,preparation});
+  assert.equal(local.commitment.version,4);
+  const a={authority:'CONFIRMED_RPC_OBSERVATION',recentBlockhash:key(4),minimumContextSlot:6,observedSlot:7,
+    blockHeight:77,lastValidBlockHeight:80};
+  const b={...a,minimumContextSlot:10,observedSlot:11,blockHeight:80};
+  const fee={...pending.feePreflight,modelVersion:'xone-solana-fee-preflight/2',
+    finalizedBlockReview:{accountBlock:{slot:5,blockhash:key(2)},blocksHash:hash(preparation.finalizedBlocks),
+      primaryFingerprint:witness.primaryFingerprint,witnessFingerprint:null},
+    preparationMinimumContextSlot:6,feeObservedSlot:8,accountObservedSlot:9,simulationObservedSlot:10,
+    blockhashValidity:a,finalBlockhashValidity:b,minimumSendContextSlot:11};
+  const submitted={...pending,feePreflight:fee};
+  assert(await solanaIntentMatches(local,submitted));
+  for(const bad of [
+    {preparationMinimumContextSlot:5},{feeObservedSlot:6},{accountObservedSlot:7},{simulationObservedSlot:8},
+    {minimumSendContextSlot:10},{blockhashValidity:{...a,authority:'other'}},{finalBlockhashValidity:null},
+    ...[{observedSlot:9},{minimumContextSlot:9},{recentBlockhash:key(5)},{lastValidBlockHeight:81},
+      {blockHeight:76},{blockHeight:81},{blockHeight:1.5},{extra:true}].map(change=>({finalBlockhashValidity:{...b,...change}}))
+  ]) assert(!receiptUpdateMatches(intent,{...pending,feePreflight:{...fee,...bad}}));
+  for(const patch of [{recentBlockhash:key(5)},{lastValidBlockHeight:81}])
+    assert(!await solanaIntentMatches(local,{...pending,feePreflight:{...fee,
+      blockhashValidity:{...a,...patch},finalBlockhashValidity:{...b,...patch}}}));
+  const reason='QUOTE_STATE_CHANGED';
+  const skipped={...submitted,state:'UNKNOWN',sendAttempted:false,localSendSkipped:reason,
+    error:{code:'TRANSACTION_LOCAL_SEND_SKIPPED',reason}};
+  assert.match(solanaReceiptSource(skipped),/本 Router 未发送.*其他渠道仍可能广播/);
+  assert(await solanaIntentMatches(local,skipped));
+  for(const patch of [{state:'SUBMITTED'},{sendAttempted:true},{slot:12},{error:null},
+    {localSendSkipped:'OTHER'},{localSendSkipped:'QUOTE_EXPIRED'},{error:{...skipped.error,extra:true}}])
+    assert(!receiptUpdateMatches(intent,{...skipped,...patch}));
+  const pinned=await decodeSolanaIntent(router,(await pinSolanaTerminal(router,local,skipped)).raw);
+  const later={...final,slot:12,feePreflight:fee,sendAttempted:false,localSendSkipped:reason};
+  assert(await solanaIntentMatches(pinned,later));
+  assert(!await solanaIntentMatches(pinned,submitted));
+  assert(!receiptUpdateMatches(skipped,submitted));
+  assert(!await solanaIntentMatches(pinned,{...later,localSendSkipped:'QUOTE_EXPIRED'}));
+  assert(!await solanaIntentMatches(pinned,{...later,feePreflight:{...fee,feeObservedSlot:7}}));
+});
+
 const presend=process.env.XONE_PRESEND_FIXTURE_DIR;
 if(presend)for(const protocol of ['raydium-cpmm-creator','raydium-clmm-static','orca-whirlpools-static'])
   for(const direction of ['forward','reverse'])for(const kind of ['exact-in','exact-out']){
@@ -297,9 +356,22 @@ if(presend)for(const protocol of ['raydium-cpmm-creator','raydium-clmm-static','
         preparationHash:prepared.preparationHash,evidenceHash:receipt.evidenceHash,replayBinding:signedSimulation.bindingHash};
       const raw=await encodeSolanaIntent(router,signed,solanaIntermediatePlan(prepared),{quote,preparation:prepared});
       const local=await decodeSolanaIntent(router,raw);
+      assert.equal(local.commitment.version,4);
+      const fee=receipt.feePreflight;
+      assert.equal(fee.modelVersion,'xone-solana-fee-preflight/2');
+      assert.equal(fee.finalBlockhashValidity.minimumContextSlot,fee.simulationObservedSlot);
+      assert.equal(fee.finalBlockhashValidity.observedSlot,fee.minimumSendContextSlot);
+      assert.equal(fee.finalBlockhashValidity.recentBlockhash,prepared.recentBlockhash);
+      assert.equal(fee.finalBlockhashValidity.lastValidBlockHeight,prepared.lastValidBlockHeight);
       assert(await solanaReplayMatches(receipt,signed.replayBinding));
       assert(await solanaIntentMatches(local,receipt));
       const pinned=await decodeSolanaIntent(router,(await pinSolanaTerminal(router,local,receipt)).raw);
+      assert(pinned.raw.length<=1024);
+      const legacy=structuredClone(receipt);
+      delete legacy.feePreflight.finalBlockhashValidity;
+      legacy.feePreflight.modelVersion='xone-solana-fee-preflight/1';
+      assert(await solanaReplayMatches(legacy));
+      assert(!await solanaIntentMatches(local,legacy));
       assert(await solanaIntentMatches(pinned,receipt));
       for(const mutate of [b=>delete b.ancestry,b=>b.ancestry[0].slot++,b=>b.parentSlot--,
         b=>b.ancestry[0].previousBlockhash=b.blockhash,b=>b.ancestry.reverse().push(b.ancestry[0])]){

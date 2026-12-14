@@ -1579,8 +1579,40 @@ function expiryMatches(r) {
     Math.min(x.primaryContextSlot,x.witnessContextSlot)>=minimum;
 }
 
+const solanaFeeV2='xone-solana-fee-preflight/2';
+const slotOrHeight=n=>Number.isSafeInteger(n) && n>=0;
+function dispatchMatches(r) {
+  const fee=r.feePreflight,skipped=Object.hasOwn(r,'localSendSkipped');
+  const initial=r.error?.code==='TRANSACTION_LOCAL_SEND_SKIPPED';
+  if (fee?.modelVersion!==solanaFeeV2)
+    return !skipped && !initial && (!fee || !Object.hasOwn(fee,'finalBlockhashValidity'));
+  if (r.sendAttempted!==!skipped || (initial && !skipped)) return false;
+  if (skipped) {
+    if (!['QUOTE_EXPIRED','QUOTE_STATE_CHANGED'].includes(r.localSendSkipped) ||
+        ['SUBMITTING','SUBMITTED'].includes(r.state) || (initial && r.state!=='UNKNOWN')) return false;
+    if (r.state==='UNKNOWN' && (r.slot!=null || r.confirmationStatus!=null || r.settlement!=null ||
+        r.failureFee!=null || r.witness!=null || r.legacyObservationHash!=null ||
+        !(initial ? fields(r.error,['code','reason']) && r.error.reason===r.localSendSkipped :
+          r.error?.code==='SIGNATURE_NOT_OBSERVED' && fields(r.error,['code','height']) &&
+          slotOrHeight(r.error.height) && r.error.height<=fee.blockhashValidity?.lastValidBlockHeight))) return false;
+  }
+  const a=fee.blockhashValidity,b=fee.finalBlockhashValidity;
+  const valid=x=>fields(x,['authority','recentBlockhash','minimumContextSlot','observedSlot','blockHeight','lastValidBlockHeight']) &&
+    x.authority==='CONFIRMED_RPC_OBSERVATION' && solanaBytes(x.recentBlockhash,32)?.some(Boolean) &&
+    [x.minimumContextSlot,x.observedSlot,x.blockHeight,x.lastValidBlockHeight].every(slotOrHeight) &&
+    x.minimumContextSlot<=x.observedSlot && x.blockHeight<=x.lastValidBlockHeight;
+  const anchor=fee.finalizedBlockReview?.accountBlock;
+  return valid(a) && valid(b) && a.recentBlockhash===b.recentBlockhash &&
+    a.lastValidBlockHeight===b.lastValidBlockHeight && a.blockHeight<=b.blockHeight &&
+    anchor?.slot<=a.minimumContextSlot && fee.preparationMinimumContextSlot===a.minimumContextSlot &&
+    [fee.feeObservedSlot,fee.accountObservedSlot].every(slotOrHeight) &&
+    a.observedSlot<=fee.feeObservedSlot && fee.feeObservedSlot<=fee.accountObservedSlot &&
+    fee.accountObservedSlot<=fee.simulationObservedSlot && fee.simulationObservedSlot===b.minimumContextSlot &&
+    b.observedSlot===fee.minimumSendContextSlot && (r.slot==null || (slotOrHeight(r.slot) && r.slot>=b.observedSlot));
+}
+
 function preSendReviewMatches(r) {
-  if (!expiryMatches(r)) return false;
+  if (!expiryMatches(r) || !dispatchMatches(r)) return false;
   const fee=r.feePreflight;
   const anchor=fee?.finalizedBlockReview?.accountBlock;
   if (r.witness?.block && Object.hasOwn(r.witness.block,'ancestry') && !anchor) return false;
@@ -1611,7 +1643,7 @@ export async function solanaReplayMatches(r,expected) {
   const s=fee.signedSimulation;
   if (!s || s.modelVersion!=='xone-solana-signed-sbf/1' || Object.keys(s).length!==20 ||
       s.signed!==true || s.submitted!==false || s.independentProductionVerification!==false ||
-      fee.modelVersion!=='xone-solana-fee-preflight/1' || fee.chainKey!==r.chainKey ||
+      !['xone-solana-fee-preflight/1',solanaFeeV2].includes(fee.modelVersion) || fee.chainKey!==r.chainKey ||
       s.signature!==r.signature || s.unsignedEvidenceHash!==r.evidenceHash ||
       s.messageSha256!==fee.feeMessageSha256 || s.feeLamports!==fee.networkFeeNative ||
       ['preparationHash','transactionSha256'].some(k=>s[k]!==r[k] || s[k]!==fee[k]) ||
@@ -1627,8 +1659,13 @@ export async function solanaReplayMatches(r,expected) {
 export function solanaReceiptSource(r) {
   const review=r.feePreflight?.finalizedBlockReview;
   const valid=preSendReviewMatches(r);
-  const prefix=review && valid
+  let prefix=review && valid
     ? ' · 提交前区块复核（'+(review.witnessFingerprint?'双源':'单源')+' RPC）' : '';
+  if (valid && r.feePreflight?.modelVersion===solanaFeeV2) {
+    const x=r.feePreflight.finalBlockhashValidity;
+    prefix+=` · 模拟后复核区块哈希 · 观察槽 ${x.observedSlot} · 区块高度 ${x.blockHeight} / 最后有效高度 ${x.lastValidBlockHeight}`;
+    if (r.localSendSkipped) prefix+=` · ${r.localSendSkipped==='QUOTE_EXPIRED'?'报价已过期':'报价视图已变化'}，本 Router 未发送。其他渠道仍可能广播，请按原签名查询，勿重复发送。`;
+  }
   if (r.state==='EXPIRED' && valid && r.error?.expiryReview) {
     const x=r.error.expiryReview;
     return prefix+` · 双源 RPC 过期复查（主节点高度 ${x.primaryHeight}，见证节点高度 ${x.witnessHeight}） · 均未查到交易，仍可复查`;
@@ -1678,7 +1715,7 @@ export function trackedReceiptMatches(r,chainKey,plan) {
   if (!r || r.chainKey!==chainKey || !solanaBytes(r.signature,64) ||
       typeof chainKey!=='string' || !chainKey.startsWith('solana:') || !receiptWitnessMatches(r) || !preSendReviewMatches(r) ||
       typeof r.state!=='string' || !Object.hasOwn(receiptStates,r.state) ||
-      r.signed!==true || r.sendAttempted!==true || r.productionReady!==false ||
+      r.signed!==true || r.sendAttempted!==!Object.hasOwn(r,'localSendSkipped') || r.productionReady!==false ||
       ![r.quoteId,r.recipient,r.sellToken,r.buyToken].every(v=>typeof v==='string' && v.length>0) ||
       !Number.isSafeInteger(r.createdAtMs) || !Number.isSafeInteger(r.updatedAtMs) ||
       r.createdAtMs<0 || r.updatedAtMs<r.createdAtMs || r.updatedAtMs>8640000000000000 ||
@@ -1711,6 +1748,8 @@ export function receiptUpdateMatches(prior,next,plan) {
   if (!next || next.signature!==prior.signature || !trackedReceiptMatches(next,prior.chainKey??next.chainKey,plan) ||
       (prior.replayBinding!==undefined && prior.replayBinding!==next.feePreflight?.signedSimulation?.bindingHash) ||
       (prior.updatedAtMs!=null && next.updatedAtMs<prior.updatedAtMs) ||
+      (Object.hasOwn(prior,'sendAttempted') && (prior.sendAttempted!==next.sendAttempted ||
+        prior.localSendSkipped!==next.localSendSkipped)) ||
       ['quoteId','caller','recipient','sellToken','buyToken','preparationHash','evidenceHash',
         'transactionSha256','createdAtMs'].some(key=>prior[key]!==undefined && prior[key]!==next[key]) ||
       (Object.hasOwn(prior,'feePreflight') && !sameJson(prior.feePreflight,next.feePreflight))) return false;
@@ -1774,6 +1813,13 @@ export async function encodeSolanaIntent(router,intent,intermediates,{preparatio
     Object.assign(binding,{version:3,blocksHash:await executionDigest([await executionDigest(p.finalizedBlocks),{slot,blockhash}]),
       anchorHash:await executionDigest({slot,blockhash,parentSlot,previousBlockhash}),
       primaryFingerprint:source?.selectedSourceFingerprint??null,reviewHash:null});
+    if (Object.hasOwn(p,'recentBlockhash') || Object.hasOwn(p,'lastValidBlockHeight')) {
+      const minimum=p.costs?.feeObservedSlot??p.observedSlot;
+      if (!solanaBytes(p.recentBlockhash,32)?.some(Boolean) || !slotOrHeight(p.lastValidBlockHeight) ||
+          !slotOrHeight(minimum) || minimum<slot) throw Error('交易准备的有效区块范围不一致');
+      binding.version=4;
+      binding.blocksHash=await executionDigest([binding.blocksHash,p.recentBlockhash,p.lastValidBlockHeight,minimum]);
+    }
   }
   const {raw}=await sealIntent(router,{
     ...binding,signature:intent.signature,intentHash,exactIn,
@@ -1792,9 +1838,9 @@ export async function decodeSolanaIntent(router,raw) {
   let record;
   try {record=JSON.parse(raw);} catch {throw error;}
   const expiry=record!=null && Object.hasOwn(record,'expiryHash');
-  if (!record || ![1,2,3].includes(record.version) || Object.keys(record).length!==[0,10,13,14][record.version]+Number(expiry) ||
+  if (!record || ![1,2,3,4].includes(record.version) || Object.keys(record).length!==[0,10,13,14,14][record.version]+Number(expiry) ||
       (expiry && (!digestHex(record.expiryHash) || record.terminalHash!==null)) ||
-      (record.version===3 && !digestHex(record.anchorHash)) ||
+      (record.version>=3 && !digestHex(record.anchorHash)) ||
       (record.version>=2 && (!digestHex(record.blocksHash) ||
         !(record.primaryFingerprint===null || digestHex(record.primaryFingerprint)) ||
         !(record.reviewHash===null || digestHex(record.reviewHash)))) ||
@@ -1874,6 +1920,11 @@ function observedSolanaOutcome(r) {
     BigInt(s.actualOutput)>=BigInt(s.minBuyAmount);
 }
 
+function sessionReviewHash(version,r) {
+  return executionDigest(version===4?[r.feePreflight,r.sendAttempted,r.localSendSkipped??null]:
+    r.feePreflight.finalizedBlockReview);
+}
+
 // Called alongside solanaReplayMatches. A self-consistent replay returned by
 // the server still has to match the digest computed at signing time.
 export async function solanaIntentMatches(local,next) {
@@ -1886,11 +1937,17 @@ export async function solanaIntentMatches(local,next) {
       : !signatureAfterExpiry(next))) return false;
   if (c.version>=2) {
     const review=next.feePreflight?.finalizedBlockReview;
-    if (!review || (c.version===3 && (!review.accountBlock ||
+    if (!review || (c.version>=3 && (!review.accountBlock ||
         (next.witness && c.anchorHash!==await executionDigest(next.witness.block.ancestry[0])))) ||
-        (c.version===3?await executionDigest([review.blocksHash,review.accountBlock]):review.blocksHash)!==c.blocksHash ||
         (c.primaryFingerprint && (review.primaryFingerprint!==c.primaryFingerprint || !review.witnessFingerprint)) ||
-        (c.reviewHash && c.reviewHash!==await executionDigest(review))) return false;
+        (c.reviewHash && c.reviewHash!==await sessionReviewHash(c.version,next))) return false;
+    let blocks=c.version>=3?await executionDigest([review.blocksHash,review.accountBlock]):review.blocksHash;
+    if (c.version===4) {
+      if (next.feePreflight.modelVersion!==solanaFeeV2) return false;
+      const {recentBlockhash,lastValidBlockHeight,minimumContextSlot}=next.feePreflight.blockhashValidity;
+      blocks=await executionDigest([blocks,recentBlockhash,lastValidBlockHeight,minimumContextSlot]);
+    }
+    if (blocks!==c.blocksHash) return false;
   }
   const replay=next.feePreflight?.signedSimulation?.bindingHash;
   if (c.signature!==next.signature || !digestHex(replay) || !observedSolanaOutcome(next) ||
@@ -1922,7 +1979,7 @@ export async function pinSolanaTerminal(router,local,next) {
   const {checksum,...body}=c;
   if (checksum!==await sessionChecksum(router,body) || !await solanaIntentMatches(local,next))
     throw Error('终态回执与本地交易不一致');
-  if (c.version>=2 && !c.reviewHash) body.reviewHash=await executionDigest(next.feePreflight.finalizedBlockReview);
+  if (c.version>=2 && !c.reviewHash) body.reviewHash=await sessionReviewHash(c.version,next);
   if (expiry) {
     if (c.expiryHash) return null;
     body.expiryHash=await executionDigest([next.feePreflight,expiry]);

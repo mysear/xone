@@ -60,10 +60,14 @@ independent.evidenceHash=evidenceHash;
 const simulation={...execution,signedEvidenceHash,modelVersion:'xone-solana-signed-sbf/1',signature:walletSignature,
   transactionSha256,messageSha256,preparationHash,unsignedEvidenceHash:evidenceHash,
   signed:true,submitted:false,independentProductionVerification:false};
+const validity={authority:'CONFIRMED_RPC_OBSERVATION',recentBlockhash:preparation.recentBlockhash,
+  minimumContextSlot:5,observedSlot:5,blockHeight:4,lastValidBlockHeight:preparation.lastValidBlockHeight};
 const feePreflight={chainKey,preparationHash,transactionSha256,feeMessageSha256:messageSha256,
   finalizedBlockReview:{primaryFingerprint:hash('primary'),witnessFingerprint:null,blocksHash:hash(preparation.finalizedBlocks),
     accountBlock:{slot:anchor.slot,blockhash:anchor.blockhash}},
-  networkFeeNative:'5000',minimumSendContextSlot:5,modelVersion:'xone-solana-fee-preflight/1',
+  networkFeeNative:'5000',minimumSendContextSlot:5,modelVersion:'xone-solana-fee-preflight/2',
+  preparationMinimumContextSlot:5,feeObservedSlot:5,accountObservedSlot:5,simulationObservedSlot:5,
+  blockhashValidity:validity,finalBlockhashValidity:{...validity},
   signedSimulation:{...simulation,bindingHash:hash(simulation)}};
 const receipt={...binding,chainKey,quoteId:quote.quoteId,preparationHash,evidenceHash,signature:verified.signature,
   transactionSha256:verified.transactionSha256,signed:true,sendAttempted:true,productionReady:false,feePreflight,
@@ -83,17 +87,26 @@ async function priorSubmission(n){
   const messageSha256=digest(bytes);
   const replay={...simulation,signature,transactionSha256,messageSha256,signedEvidenceHash:hash(n)};
   const replayBinding=hash(replay);
+  const recentBlockhash=base58(bytes.subarray(68,100));
   const row={...receipt,signature,transactionSha256,settlement:{...receipt.settlement,transactionSha256},
     feePreflight:{...feePreflight,transactionSha256,feeMessageSha256:messageSha256,
+      blockhashValidity:{...validity,recentBlockhash},finalBlockhashValidity:{...validity,recentBlockhash},
       signedSimulation:{...replay,bindingHash:replayBinding}}};
   earlier.set(signature,row);
   const intent={...row,replayBinding};
-  const raw=await encodeSolanaIntent(origin,intent,[{...transit,created:false}],{preparation,quote});
+  const raw=await encodeSolanaIntent(origin,intent,[{...transit,created:false}],{preparation:{...preparation,recentBlockhash},quote});
   return {intent,raw};
 }
 let previousPage;
 function observation(mode){
   const altered=structuredClone(receipt);
+  if(mode==='missingFinal')delete altered.feePreflight.finalBlockhashValidity;
+  if(mode==='downgraded'){
+    delete altered.feePreflight.finalBlockhashValidity;
+    altered.feePreflight.modelVersion='xone-solana-fee-preflight/1';
+  }
+  if(mode==='wrongValidity')for(const key of ['blockhashValidity','finalBlockhashValidity'])
+    altered.feePreflight[key].lastValidBlockHeight++;
   if(mode==='wrongIntent')altered.recipient=binding.buyToken;
   if(mode==='wrongBlocks')altered.feePreflight.finalizedBlockReview.blocksHash=hash('other');
   if(mode==='missingBlocks')delete altered.feePreflight.finalizedBlockReview;
@@ -219,12 +232,13 @@ try{
     assert.deepEqual(Object.keys(entry).sort(),['accountHash','anchorHash','blocksHash','checksum','creationMask','exactIn','intentHash',
       'limitsHash','primaryFingerprint','reviewHash','signature','terminalHash','version','witnessHash']);
     assert.equal(entry.exactIn,true);
-    assert.equal(entry.version,3);
-    assert.equal(entry.blocksHash,hash([hash(preparation.finalizedBlocks),feePreflight.finalizedBlockReview.accountBlock]));
+    assert.equal(entry.version,4);
+    const blocks=hash([hash(preparation.finalizedBlocks),feePreflight.finalizedBlockReview.accountBlock]);
+    assert.equal(entry.blocksHash,hash([blocks,preparation.recentBlockhash,preparation.lastValidBlockHeight,5]));
     const {timestampMs,...header}=anchor;
     assert.equal(entry.anchorHash,hash(header));
     assert(value.length<=1024);
-    assert.equal(entry.reviewHash,final?hash(feePreflight.finalizedBlockReview):null);
+    assert.equal(entry.reviewHash,final?hash([feePreflight,true,null]):null);
     assert.equal(entry.signature,walletSignature);
     assert.equal(entry.creationMask,'0');
     assert.equal(!!entry.terminalHash,final);
@@ -384,13 +398,14 @@ try{
   // observed receipt cannot be allowed to establish its own expectations.
   const pending=await checkStorage(false);
   for(const fault of ['wrongWire','wrongStatus','staleSlot','overBudget','belowMinimum',
-    'changedBudget','changedMinimum','partialFill',
+    'changedBudget','changedMinimum','partialFill','missingFinal','downgraded','wrongValidity',
     'wrongIntent','wrongReplay','wrongTransit','missingTransit','wrongBlocks','missingBlocks','changedAnchor','removedAnchor']){
     await reload(fault);
     assert.equal(await stored(),pending);
   }
   await reload('normal');
   await waitForRecovery('已核对本次签名意图');
+  await waitForReceipt('模拟后复核区块哈希 · 观察槽 5 · 区块高度 4 / 最后有效高度 100');
   const pinned=await checkStorage(true);
   await reload('wrongSettlement');
   assert.equal(await stored(),pinned);

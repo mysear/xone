@@ -279,7 +279,7 @@ struct Preflight {
     minimum_send_slot: u64,
     witness: Value,
 }
-fn minimum_preflight_slot(prepared: &Value) -> Result<u64> {
+pub(super) fn minimum_preflight_slot(prepared: &Value) -> Result<u64> {
     let observed = prepared["observedSlot"]
         .as_u64()
         .ok_or_else(|| err("TRANSACTION_RPC_INVALID"))?;
@@ -323,11 +323,19 @@ pub(super) async fn observe_blockhash<'a>(
     api: &Api,
     p: &'a solana_simulation::Prepared,
 ) -> Result<BlockhashObservation<'a>> {
+    observe_blockhash_at(api, p, minimum_preflight_slot(&p.result)?, 0).await
+}
+
+async fn observe_blockhash_at<'a>(
+    api: &Api,
+    p: &'a solana_simulation::Prepared,
+    slot: u64,
+    minimum_height: u64,
+) -> Result<BlockhashObservation<'a>> {
     let chain = &p.context.chain_key;
     let last = p.result["lastValidBlockHeight"]
         .as_u64()
         .ok_or_else(|| err("PREPARATION_BLOCKHASH_EXPIRED"))?;
-    let slot = minimum_preflight_slot(&p.result)?;
     let height = rpc(
         api,
         chain,
@@ -338,6 +346,9 @@ pub(super) async fn observe_blockhash<'a>(
     .await?
     .as_u64()
     .ok_or_else(|| err("TRANSACTION_RPC_INVALID"))?;
+    if height < minimum_height {
+        return Err(err("PREPARATION_STALE_RPC"));
+    }
     if height > last {
         return Err(err("PREPARATION_BLOCKHASH_EXPIRED"));
     }
@@ -444,12 +455,16 @@ async fn preflight(
     xone_execution_preparation::verify_simulated_settlement(
         &p.context, &p.result, before, after, cost,
     )?;
+    // The fee and signed simulation can span several slots. The earlier
+    // blockhash observation cannot authorize a send at the later slot.
+    let final_validity =
+        observe_blockhash_at(api, p, simulated_slot, blockhash.block_height).await?;
     Ok(Preflight {
-        minimum_send_slot: simulated_slot,
-        witness: json!({"modelVersion":"xone-solana-fee-preflight/1","sourceAuthority":"SUBMISSION_RPC_OBSERVATION","sameBankClaimed":false,"historicalBankVerified":false,"independentProductionVerification":false,
+        minimum_send_slot: final_validity.observed_slot,
+        witness: json!({"modelVersion":"xone-solana-fee-preflight/2","sourceAuthority":"SUBMISSION_RPC_OBSERVATION","sameBankClaimed":false,"historicalBankVerified":false,"independentProductionVerification":false,
             "feeMessageSha256":message_sha256,"transactionSha256":format!("{:x}",Sha256::digest(raw)),"preparationHash":p.result["preparationHash"],"chainKey":chain,"genesisHash":expected_genesis,"feeCommitment":"confirmed","feeResultHashEncoding":"CANONICAL_DECODED_RESULT_SHA256","networkFeeNative":cost.to_string(),"nativeUnit":"LAMPORTS",
             "finalizedBlockReview":review,"preparationMinimumContextSlot":blockhash.minimum_context_slot,"blockhashValidity":blockhash,"feeObservedSlot":fee_slot,"accountObservedSlot":observed,"simulationObservedSlot":simulated_slot,
-            "minimumSendContextSlot":simulated_slot,"observedAtMs":now_ms(),"feeResultHash":hash(&fee)?}),
+            "minimumSendContextSlot":final_validity.observed_slot,"finalBlockhashValidity":final_validity,"observedAtMs":now_ms(),"feeResultHash":hash(&fee)?}),
     })
 }
 
@@ -545,7 +560,7 @@ async fn submit_once(
     solana_simulation::check_current_policy(api, &p).await?;
     let now = now_ms();
     let receipt = Receipt {
-        schema_version: 4,
+        schema_version: 5,
         signature: info.signature.clone(),
         transaction_sha256: info.transaction_sha256,
         signed_transaction: request.signed_transaction,
@@ -555,6 +570,7 @@ async fn submit_once(
         preparation: p.result,
         evidence_hash: request.evidence_hash,
         fee_preflight: Some(preflight.witness),
+        local_send_skipped: None,
         failure_fee: None,
         witness: None,
         state: TransactionState::Submitting,
@@ -565,17 +581,34 @@ async fn submit_once(
         settlement: None,
         error: None,
     };
+    let params = json!([STANDARD.encode(raw),{"encoding":"base64","skipPreflight":false,
+        "preflightCommitment":"confirmed","maxRetries":0,
+        "minContextSlot":preflight.minimum_send_slot}]);
+    let prior = receipt.clone();
     let (mut receipt, reserved) = journal(api)?
         .lock()
         .map_err(|_| err("RECEIPT_LOCK"))?
-        .reserve(receipt)?;
+        .reserve_for_send(receipt, || {
+            api.check_view(&p.view).is_ok()
+                && api
+                    .replica
+                    .view(&chain.key)
+                    .is_ok_and(|live| live.view_id == p.view.view_id)
+                && p.view.is_valid()
+        })?;
     if !reserved {
         return Ok(receipt.public());
     }
     // A durable SUBMITTING intent precedes this call. An uncertain result is
     // reconciled by signature; never automatically send it again.
-    let prior = receipt.clone();
-    let response=rpc(api,&receipt.context.chain_key,&receipt.preparation,"sendTransaction",json!([STANDARD.encode(raw),{"encoding":"base64","skipPreflight":false,"preflightCommitment":"confirmed","maxRetries":0,"minContextSlot":preflight.minimum_send_slot}])).await;
+    let response = rpc(
+        api,
+        &receipt.context.chain_key,
+        &receipt.preparation,
+        "sendTransaction",
+        params,
+    )
+    .await;
     receipt.updated_at_ms = now_ms();
     match response {
         Ok(value) if value.as_str() == Some(receipt.signature.as_str()) => {

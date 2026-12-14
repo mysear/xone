@@ -98,7 +98,11 @@ if(fixtureDir)test('Router expiry proof and late finalized fill round-trip throu
   }
   assert(receiptUpdateMatches(expired,recovered));
   for(const fee of [null,{...expired.feePreflight}]){
-    if(fee)delete fee.finalizedBlockReview;
+    if(fee){
+      fee.modelVersion='xone-solana-fee-preflight/1';
+      delete fee.finalBlockhashValidity;
+      delete fee.finalizedBlockReview;
+    }
     const legacy={...expired,feePreflight:fee};
     assert(validPage(legacy));
     assert(await solanaReplayMatches(legacy));
