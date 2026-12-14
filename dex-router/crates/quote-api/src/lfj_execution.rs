@@ -20,15 +20,19 @@ pub(super) enum Mode<'a> {
     Funding,
     Simulation,
     Latest(&'a LfjFees),
+    Preflight(&'a LfjFees),
     Signed(&'a SignedRequest),
 }
 
 impl<'a> Mode<'a> {
-    fn fees(self) -> Option<&'a LfjFees> {
+    fn observation(self) -> evm_rpc::LfjMode<'a> {
+        use evm_rpc::LfjMode;
         match self {
-            Self::Latest(fees) => Some(fees),
-            Self::Signed(request) => Some(&request.fees),
-            _ => None,
+            Self::Latest(fees) => LfjMode::Latest(fees),
+            Self::Preflight(fees) => LfjMode::Preflight(fees),
+            Self::Signed(request) => LfjMode::Latest(&request.fees),
+            Self::Simulation => LfjMode::Fixed { simulate: true },
+            Self::Template | Self::Funding => LfjMode::Fixed { simulate: false },
         }
     }
 }
@@ -207,8 +211,7 @@ async fn observe(
                 &view.reference,
                 &view.pools,
                 b,
-                !matches!(mode, Mode::Funding),
-                mode.fees(),
+                mode.observation(),
                 deadline,
             )
             .await
@@ -219,29 +222,16 @@ async fn observe(
                 .iter()
                 .find(|p| b.pool_state_hashes.contains_key(&p.pool_id))
                 .ok_or_else(|| failure(err("MISSING_POOL")))?;
-            if let Some(fees) = mode.fees() {
-                evm_rpc::preflight_lfj_single(
-                    url,
-                    &chain.genesis_hash,
-                    &view.reference,
-                    pool,
-                    b,
-                    fees,
-                    deadline,
-                )
-                .await
-            } else {
-                evm_rpc::observe_lfj_single(
-                    url,
-                    &chain.genesis_hash,
-                    &view.reference,
-                    pool,
-                    b,
-                    matches!(mode, Mode::Simulation),
-                    deadline,
-                )
-                .await
-            }
+            evm_rpc::observe_lfj_single(
+                url,
+                &chain.genesis_hash,
+                &view.reference,
+                pool,
+                b,
+                mode.observation(),
+                deadline,
+            )
+            .await
         }
     }
     .map_err(failure)?;
@@ -400,7 +390,7 @@ fn template(
             "xone-lfj-v3/1",
         ),
     };
-    let latest = mode.fees().is_some();
+    let latest = !matches!(mode.observation(), evm_rpc::LfjMode::Fixed { .. });
     let authority = if latest {
         "LATEST_BLOCK_RPC"
     } else if observation.is_some() {
@@ -434,7 +424,7 @@ fn template(
     if approval["status"] != "SUFFICIENT" {
         blockers.push("CALLER_APPROVAL_REQUIRED");
     }
-    if !latest {
+    if !latest || balance != "SUFFICIENT" || approval["status"] != "SUFFICIENT" {
         blockers.push("NATIVE_FEES_UNVERIFIED");
     }
     let covers = observation.and_then(|o| {
@@ -497,16 +487,25 @@ fn template(
                 result["lfjSimulation"]["intermediateSurplus"] = json!(o.intermediate_surplus);
             }
             if latest {
+                result["lfjSimulation"]["quoteBlockHash"] =
+                    q["snapshotRef"]["block"]["hash"].clone();
+                result["lfjSimulation"]["scope"] = json!("SINGLE_RPC_PINNED_LATEST");
+                if !funded
+                    && (!matches!(mode, Mode::Preflight(_))
+                        || o.preflight.is_some()
+                        || o.gas_estimate.is_some())
+                {
+                    return Err(err("LFJ_FUNDING_REQUIRED"));
+                }
+            }
+            if latest && funded {
                 let fees = o
                     .preflight
                     .as_ref()
                     .ok_or_else(|| err("PREPARATION_SIMULATION_FAILED"))?;
-                if !funded || o.native_balance < fees.maximum_funding {
+                if o.native_balance < fees.maximum_funding {
                     return Err(err("LFJ_FUNDING_REQUIRED"));
                 }
-                result["lfjSimulation"]["quoteBlockHash"] =
-                    q["snapshotRef"]["block"]["hash"].clone();
-                result["lfjSimulation"]["scope"] = json!("SINGLE_RPC_PINNED_LATEST");
                 result["lfjFees"] = json!(fees);
                 result["lfjFees"]["nativeBalanceCoversMaximum"] = json!(true);
                 result["lfjFees"]["status"] = json!("ESTIMATED");

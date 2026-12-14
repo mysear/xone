@@ -15,6 +15,7 @@ pub(super) const USDT_IMPL: &str = "0xba2a995bd4ab9e605454ccef88169352cd5f75a6";
 const V3: &str = "0x804226ca4edb38e7ef56d16d16e92dc3223347a0";
 const MIXED_PAIR: &str = "0x2d8c887a9b691f2b185d76cb3f7408163bc6717d";
 const NATIVE: u64 = 1_000_000_000_000_000_000;
+const GENESIS: &str = "0x31ced5b9beb7f8782b014660da0cb18cc409f121f408186886e1ca3e8eeca96b";
 
 pub(super) struct Archive {
     pub(super) header: Value,
@@ -52,22 +53,36 @@ enum Case {
     ShortReserve,
     LowFee,
     ShortLatestAllowance,
+    Preflight,
+    PreflightBalance,
+    PreflightAllowance,
+    PreflightZero,
+    PreflightDrift,
 }
 
 impl Case {
-    fn latest(self) -> bool {
+    fn preflight(self) -> bool {
         use Case::*;
         matches!(
             self,
-            Latest
-                | HeadDrift
-                | Pending
-                | PendingDrift
-                | Expired
-                | ShortReserve
-                | LowFee
-                | ShortLatestAllowance
+            Preflight | PreflightBalance | PreflightAllowance | PreflightZero | PreflightDrift
         )
+    }
+
+    fn latest(self) -> bool {
+        use Case::*;
+        self.preflight()
+            || matches!(
+                self,
+                Latest
+                    | HeadDrift
+                    | Pending
+                    | PendingDrift
+                    | Expired
+                    | ShortReserve
+                    | LowFee
+                    | ShortLatestAllowance
+            )
     }
 }
 
@@ -220,6 +235,17 @@ impl Archive {
         let reserve = cap * 600_000;
         let simulation = json!({"checkLfjSimulation":true});
         if matches!(order, Order::Fixed(0)) {
+            for mut conflict in [
+                json!({"checkLfjLatest":signed::fees(cap)}),
+                json!({"checkLfjFunding":true}),
+                json!({"checkLfjSimulation":true}),
+                json!({"checkBaseFees":signed::fees(cap)}),
+                json!({"checkEvmSimulation":true}),
+            ] {
+                conflict["checkLfjPreflight"] = signed::fees(cap);
+                let error = build(api, q, conflict, StatusCode::BAD_REQUEST).await;
+                assert_eq!(error["error"], "INVALID_BUILD_REQUEST");
+            }
             for extra in ["checkLfjFunding", "checkBaseSimulation"] {
                 let error = build(
                     api,
@@ -264,7 +290,13 @@ impl Archive {
             &req["sellAmount"]
         };
         let mut checks = if matches!(order, Order::Synthetic(..)) {
-            vec![Latest]
+            vec![
+                Preflight,
+                PreflightBalance,
+                PreflightAllowance,
+                PreflightZero,
+                Latest,
+            ]
         } else {
             vec![Funding, Simulation, Latest]
         };
@@ -276,6 +308,7 @@ impl Archive {
                 ChangedBlock,
                 WrongImplementation,
                 HeadDrift,
+                PreflightDrift,
                 Pending,
                 PendingDrift,
             ]);
@@ -305,15 +338,19 @@ impl Archive {
             ]);
         }
         let mut evidence = json!({});
+        let mut reports = json!({});
         for case in checks {
-            let allowance =
-                required - u128::from(matches!(case, ShortAllowance | ShortLatestAllowance));
+            let allowance = match case {
+                PreflightZero | PreflightDrift => 0,
+                ShortAllowance | ShortLatestAllowance | PreflightAllowance => required - 1,
+                _ => required,
+            };
             let native = match case {
                 LowNative => 1,
                 ShortReserve => reserve - 1,
                 _ => NATIVE,
             };
-            let balance = if case == ShortBalance {
+            let balance = if matches!(case, ShortBalance | PreflightBalance) {
                 (required - 1).to_string()
             } else if matches!(order, Order::Synthetic(..)) && token == USDC {
                 // The exact-out quote can allow uint256::MAX, but FiatTokenV2_2
@@ -363,7 +400,11 @@ impl Archive {
             let hash = head["hash"].clone();
             let expected_hash = hash.clone();
             let implementation = self.implementation.clone();
-            let genesis = format!("0x{}", "ab".repeat(32));
+            let genesis = if case.preflight() {
+                GENESIS.to_owned()
+            } else {
+                format!("0x{}", "ab".repeat(32))
+            };
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let mut checked = api.clone();
             let chain = &mut Arc::make_mut(&mut checked.config).config.chains[0];
@@ -396,7 +437,9 @@ impl Archive {
                         }
                         "eth_getBlockByNumber" if p[0] == "latest" => {
                             let mut latest = head;
-                            if case == HeadDrift && log.iter().any(|r: &Value| r["params"] == *p) {
+                            if matches!(case, HeadDrift | PreflightDrift)
+                                && log.iter().any(|r: &Value| r["params"] == *p)
+                            {
                                 latest["hash"] = json!(format!("0x{}", "cc".repeat(32)));
                             }
                             if case == ChangedLatestMillis {
@@ -507,7 +550,9 @@ impl Archive {
             let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
             let error = match case {
                 WrongOutput | WrongSurplus => Some("EVM_RPC_LFJ_SIMULATION_AMOUNT_MISMATCH"),
-                ChangedBlock | ChangedLatestMillis | HeadDrift => Some("EVM_RPC_BLOCK_CHANGED"),
+                ChangedBlock | ChangedLatestMillis | HeadDrift | PreflightDrift => {
+                    Some("EVM_RPC_BLOCK_CHANGED")
+                }
                 Pending => Some("EVM_RPC_PENDING_TRANSACTIONS"),
                 PendingDrift => Some("PREPARATION_EVM_NONCE_CHANGED"),
                 Expired => Some("QUOTE_EXPIRED"),
@@ -519,7 +564,9 @@ impl Archive {
                 ChangedProxy | ChangedUsdtProxy => Some("EVM_RPC_CONTRACT_IDENTITY"),
                 _ => None,
             };
-            let body = if case.latest() {
+            let body = if case.preflight() {
+                json!({"checkLfjPreflight":signed::fees(cap)})
+            } else if case.latest() {
                 let mut fees = signed::fees(cap);
                 if case == LowFee {
                     fees["maxFeePerGas"] = json!("7000000000");
@@ -544,9 +591,46 @@ impl Archive {
             )
             .await;
             if let Order::Synthetic(key, cases) = &mut order {
-                cases.push(signed::verify(&checked, req, q, key, &result, &calls).await);
-                server.abort();
-                continue;
+                if case == PreflightAllowance {
+                    // A valid signature cannot authorize a skipped simulation.
+                    let before = crate::signed_binding::saved(&checked);
+                    let mut signed = signed::request(key, &reports["build"], 9, cap);
+                    signed["persistBinding"] = json!(true);
+                    let error = build(
+                        &checked,
+                        q,
+                        json!({"checkLfjSigned":signed}),
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                    )
+                    .await;
+                    assert_eq!(error["error"], "LFJ_FUNDING_REQUIRED");
+                    assert!(crate::signed_binding::saved(&checked) == before);
+                }
+                if case == Latest {
+                    assert_eq!(reports["build"], result);
+                    if let Some(dir) = std::env::var_os("XONE_LFJ_PREFLIGHT_DIR") {
+                        let dir = PathBuf::from(dir);
+                        std::fs::create_dir_all(&dir).unwrap();
+                        let prefix = if mixed { "mixed" } else { "single" };
+                        let file = dir.join(format!("{prefix}-{}.json", cases.len()));
+                        // Only export the four unsigned preflight responses and public RPC inputs.
+                        reports["options"] =
+                            crate::signed_binding::get_json(api, "/v1/quote-options").await;
+                        reports["request"] = req.clone();
+                        reports["quote"] = q.clone();
+                        reports["fees"] = signed::fees(cap);
+                        reports["genesis"] = json!(GENESIS);
+                        reports["header"] = self.header.clone();
+                        reports["head"] = next_header(&self.header, None);
+                        reports["code"] = (*self.code).clone();
+                        reports["implementation"] = json!(self.implementation);
+                        serde_json::to_writer(std::fs::File::create_new(file).unwrap(), &reports)
+                            .unwrap();
+                    }
+                    cases.push(signed::verify(&checked, req, q, key, &result, &calls).await);
+                    server.abort();
+                    continue;
+                }
             }
             server.abort();
             if let Some(reason) = error {
@@ -594,7 +678,14 @@ impl Archive {
                 assert_eq!(result[k], false);
             }
             let log = calls.lock().unwrap();
-            let funded = !matches!(case, ShortBalance | ShortAllowance);
+            let funded = !matches!(
+                case,
+                ShortBalance
+                    | ShortAllowance
+                    | PreflightBalance
+                    | PreflightAllowance
+                    | PreflightZero
+            );
             let executed = funded && case != Funding;
             let tx_requests = log
                 .iter()
@@ -611,13 +702,40 @@ impl Archive {
                 }
             );
             let sim = &result["lfjSimulation"];
+            if case.preflight() {
+                assert_eq!(sim["blockHash"], expected_hash);
+                assert_eq!(sim["quoteBlockHash"], self.header["hash"]);
+                assert_eq!(sim["scope"], "SINGLE_RPC_PINNED_LATEST");
+                assert_eq!(sim["latest"]["hash"], expected_hash);
+                assert_eq!(
+                    log.iter().filter(|r| r["params"][0] == "latest").count(),
+                    if case == PreflightAllowance { 3 } else { 2 }
+                );
+                if !funded {
+                    assert!(result.get("lfjFees").is_none());
+                    assert!(result.get("signedEnvelope").is_none());
+                    assert!(result["blockers"]
+                        .as_array()
+                        .unwrap()
+                        .contains(&json!("NATIVE_FEES_UNVERIFIED")));
+                    assert!(!log.iter().any(|r| r["method"] == "eth_getTransactionCount"));
+                }
+                let key = match case {
+                    Preflight => "build",
+                    PreflightBalance => "shortBalance",
+                    PreflightAllowance => "shortAllowance",
+                    PreflightZero => "zeroAllowance",
+                    _ => unreachable!(),
+                };
+                reports[key] = result.clone();
+            }
             if case == Funding {
                 assert!(sim.is_null());
                 evidence["funding"] = result;
             } else if !funded {
                 assert_eq!(sim["status"], "SKIPPED");
                 assert_eq!(sim["reason"], "INSUFFICIENT_FUNDING");
-                let blocker = if case == ShortBalance {
+                let blocker = if matches!(case, ShortBalance | PreflightBalance) {
                     "CALLER_BALANCE_REQUIRED"
                 } else {
                     "CALLER_APPROVAL_REQUIRED"

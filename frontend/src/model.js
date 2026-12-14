@@ -2908,6 +2908,18 @@ const baseSplitTokens=['0x4200000000000000000000000000000000000006','0x833589fcd
 const basePools=['0xd0b53d9277642d899df5c87a3966a349a798f224','0xb2cc224c1c9fee385f8ad6a55b4d94e92359dc59'];
 const baseAccount=value=>evmAddress(value) && !baseSplitTokens.includes(value) && !basePools.includes(value);
 
+const lfjUsdc='0xb97ef9ef8734c71904d8002f8b6bc66dd9c48a6e';
+const lfjSingleTokens=['0xb31f66aa3c1e785363f0875a1b74e27b85fd66c7',lfjUsdc];
+const lfjMixedTokens=['0x152b9d0fdc40c096757f570a51e494bd4b943e50','0x9702230a8ea53601f5cd2dc00fdbc13d4df4a8c7'];
+// Compiled by lfj_execution.cjs and lfj_v3.cjs. The Router cannot choose the
+// runtime that will be trusted to spend an allowance.
+const lfjExecutors=new Map([
+  ['xone-lfj-single/1',{sha:'25888b69dddfbba0a9736d1cecf6f193cca47d5beb42fdc08b2ceded011fd926',
+    pools:['0xd446eb1660f766d533beceef890df7a69d26f7d1']}],
+  ['xone-lfj-v3/1',{sha:'e7bc4b39d2cf9874a43ba201f6d3cc03bd679fd101da0becfd9585741d18bd03',
+    pools:['0x2d8c887a9b691f2b185d76cb3f7408163bc6717d','0x804226ca4edb38e7ef56d16d16e92dc3223347a0']}]
+]);
+
 // These adapters use fixed-width ABI words. Read the recipient
 // and inclusive deadline from the actual call that the wallet will sign.
 function registrationCall(build,base,simulation){
@@ -2928,9 +2940,7 @@ function registrationCall(build,base,simulation){
     evmAddress(recipient) && recipient!==tx.to && expiresAtMs>1000 && expiresAtMs<=8640000000000000 &&
     (mixed ? b.lfj_first===Boolean(words[0]) && build.recipient===recipient :
       exactOut===Boolean(words[0]) && b.exact_out===exactOut));
-  const tokens=base?[...baseSplitTokens]:
-    mixed?['0x152b9d0fdc40c096757f570a51e494bd4b943e50','0x9702230a8ea53601f5cd2dc00fdbc13d4df4a8c7']:
-    ['0xb31f66aa3c1e785363f0875a1b74e27b85fd66c7','0xb97ef9ef8734c71904d8002f8b6bc66dd9c48a6e'];
+  const tokens=[...(base?baseSplitTokens:mixed?lfjMixedTokens:lfjSingleTokens)];
   if(!words[mixed?0:1]) tokens.reverse();
   registrationCheck(b.allowance.token===tokens[0] &&
     [simulation.spent,simulation.received,b.max_input,b.min_output].every(v=>isAmount(v)&&v!=='0') &&
@@ -3070,6 +3080,80 @@ export async function baseFundingPlan(build,q,chain){
 
 export async function baseFundingApproval(build,q,chain){
   return Boolean(await baseFundingPlan(build,q,chain));
+}
+
+export async function lfjFundingPlan(build,q,chain){
+  const {transaction:tx,binding:b,bindingHash,executionAdapterVersion:version,callerNativeBalance}=build;
+  const pin=lfjExecutors.get(version),{from:owner,to:spender}=tx;
+  const {sellToken:token,costsHash}=q.executionBinding,exactOut=q.kind==='EXACT_OUT';
+  const requiredInput=q.consumedIn,block=q.snapshotRef.block;
+  registrationCheck(pin && chain.ready===true && chain.chainKey===q.chainKey && q.chainKey==='evm:43114' &&
+    block.chain_key===q.chainKey && evmHash(block.hash) && [owner,spender].every(evmAddress) && owner!==spender &&
+    ![...lfjSingleTokens,...lfjMixedTokens,...pin.pools].some(a=>a===owner || a===spender) &&
+    selectedQuoteMatches(q,owner,chain) && quoteVerificationMatches({kind:q.kind,verification:'FAST'},q) &&
+    quoteFeesMatch({...q.executionBinding,kind:q.kind},q) && protocolBindingsMatch(q,chain) &&
+    executionStepsMatch(q,chain,pin.pools.length) && await executionDigestsMatch(q) &&
+    [bindingHash,q.planHash,q.quoteViewId].every(digestHex) && isAmount(callerNativeBalance) &&
+    isAmount(requiredInput) && BigInt(requiredInput)<(1n<<128n));
+  // These are quoted amounts only. A SKIPPED observation is not a swap simulation.
+  const amounts={spent:requiredInput,received:q.grossBuyAmount,intermediateSurplus:b.intermediate_surplus};
+  const call=registrationCall(build,false,amounts),{mixed,recipient,tokens}=call;
+  registrationQuote(build,q,amounts,call);
+  const route=q.routes[0],edges=exactOut?route.edges:route.path.edges;
+  const forward=token===(mixed?lfjMixedTokens:lfjSingleTokens)[0];
+  const pools=forward?pin.pools:[...pin.pools].reverse();
+  registrationCheck(edges.length===pools.length && Object.keys(b.pool_state_hashes).length===pools.length &&
+    edges.every((edge,i)=>{
+      const v3=mixed && edge.pool_id===pin.pools[1];
+      return edge.pool_id===pools[i] && digestHex(b.pool_state_hashes[edge.pool_id]) &&
+        edge.protocol===(v3?'uniswap-v3':'lfj-lb-v21') && edge.zero_for_one===(v3?!forward:forward) &&
+        edge.to===(i===edges.length-1?tokens[1]:lfjUsdc);
+    }));
+  const transaction={chain_key:q.chainKey,from:owner,to:spender,data:tx.data,value:'0'};
+  const outputSurplus=exactOut?String(BigInt(q.grossBuyAmount)-BigInt(q.minBuyAmount)):'0';
+  const bound={transaction,executor:{target:spender,code_sha256:pin.sha},
+    allowance:{token,owner,spender,amount:requiredInput},pool_state_hashes:b.pool_state_hashes,
+    min_output:q.minBuyAmount,max_input:requiredInput,expected_output:q.grossBuyAmount,output_surplus:outputSurplus,
+    plan_hash:q.planHash,binding_hash:''};
+  if(mixed){
+    const settlement=q.routeSettlements[0];
+    const mid=exactOut?settlement.hops[1].amountIn:settlement.amounts[1];
+    const delivered=exactOut?settlement.hops[0].amountDelivered:mid;
+    Object.assign(bound,{lfj_first:forward,mid_input:mid,mid_delivered:delivered,
+      intermediate_surplus:exactOut?settlement.hops[0].intermediateSurplus:'0'});
+  }else bound.exact_out=exactOut;
+  registrationCheck(bindingHash===await executionDigest([version.slice(5),bound]));
+  const {observedAllowance}=build.callerApproval,{observedBalance}=build.callerBalance;
+  registrationCheck(isAmount(observedAllowance) && isAmount(observedBalance));
+  const insufficient=BigInt(observedBalance)<BigInt(requiredInput),low=BigInt(observedAllowance)<BigInt(requiredInput);
+  const authority='LATEST_BLOCK_RPC',latest=build.lfjSimulation.latest;
+  registrationCheck((insufficient || low) && Number.isSafeInteger(latest.number) &&
+    latest.number>=block.number_or_slot && evmHash(latest.hash) &&
+    (latest.number===block.number_or_slot)===(latest.hash===block.hash));
+  const callerApproval={status:low?'APPROVAL_REQUIRED':'SUFFICIENT',scope:'CALLER_ERC20_ALLOWANCE_FOR_QUOTED_INPUT',
+    bindingHash,token,owner,spender,requiredInput,observedAllowance,authority,additionalApprovalNative:low?null:'0'};
+  const expected={quoteId:q.quoteId,quoteKind:q.kind,quoteViewId:q.quoteViewId,snapshotRef:q.snapshotRef,planHash:q.planHash,
+    executionBindingHash:q.executionBindingHash,costsHash,routeSettlementHash:q.routeSettlementHash??null,
+    executionAdapterVersion:version,binding:{...bound,binding_hash:bindingHash},bindingHash,transaction,
+    authority,deploymentVerified:true,callerApproval,callerNativeBalance,
+    callerBalance:{owner,token,requiredInput,status:insufficient?'INSUFFICIENT':'SUFFICIENT',observedBalance,authority},
+    lfjSimulation:{status:'SKIPPED',reason:'INSUFFICIENT_FUNDING',scope:'SINGLE_RPC_PINNED_LATEST',
+      blockHash:latest.hash,quoteBlockHash:block.hash,spent:null,received:null,gasEstimate:null,
+      latest:{number:latest.number,hash:latest.hash,isSnapshot:latest.hash===block.hash},nativeBalanceCoversBaseFee:null,
+      ...(mixed?{intermediateSurplus:null}:{})},
+    ...(mixed?{intermediateSurplus:q.intermediateSurplus??{},intermediateSurplusRecipient:owner,outputSurplus,recipient}:{}),
+    executorFee:{amount:'0',recipient:null},verified:false,ready:false,productionReady:false,independentExecutionVerified:false,
+    requiresSignature:true,signed:false,submitted:false,
+    blockers:['INDEPENDENT_EXECUTION_REQUIRED','PRE_SUBMISSION_RECHECK_REQUIRED',
+      ...(insufficient?['CALLER_BALANCE_REQUIRED']:[]),...(low?['CALLER_APPROVAL_REQUIRED']:[]),'NATIVE_FEES_UNVERIFIED']};
+  const buildHash=await executionDigest(expected);
+  registrationCheck(sameJson(build,{...expected,buildHash}));
+  if(insufficient)throw Object.assign(new Error('Avalanche 卖币余额不足，请补足后重新取价。'),{code:'LFJ_BALANCE_REQUIRED'});
+  return {bindingHash,executionAdapterVersion:version,approvalForMaximumInput:callerApproval,preparationHash:buildHash};
+}
+
+export async function lfjFundingApproval(build,q,chain){
+  return Boolean(await lfjFundingPlan(build,q,chain));
 }
 
 function registrationTemplate(build,chainKey,quoteId,fees,quote){

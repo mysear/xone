@@ -1,4 +1,4 @@
-import {baseFundingApproval,routerBalanceProofRequired,solanaIntermediatePlan,solanaReplayBinding,solanaReplayMatches,encodeSolanaIntent,decodeSolanaIntent,solanaIntentMatches,pinSolanaTerminal} from './model.js?v=v3-chain-scope';
+import {baseFundingApproval,lfjFundingApproval,routerBalanceProofRequired,solanaIntermediatePlan,solanaReplayBinding,solanaReplayMatches,encodeSolanaIntent,decodeSolanaIntent,solanaIntentMatches,pinSolanaTerminal} from './model.js?v=v3-chain-scope';
 import {createWalletRegistry,connectWallet,signPreparedTransaction,walletConnectionMatches} from './wallet.js';
 import {pancakeTrackedPageMatches, pancakeReceiptRequest, pancakeReceiptText, pancakeRegistration, pancakeRegisteredPoolsMatch, evmRegistrationRecord, observationMatches, evmRegistrationFees, evmRegistrationRequest, evmRegistrationPreview, evmRegistrationRequestSigned, evmRegistrationResult, evmTrackedPageMatches, evmReceiptText, evmReceiptStates, receiptStates as states, trackedPageMatches, receiptUpdateMatches, solanaReceiptSource, executionBindingMatches, executionBindingRows, headPolicy, encodeQuoteRequest, parseQuoteResponse, quoteFreshnessMatches, quoteFreshnessRows, quoteRequest, quoteStateMessage, quoteBudgetText, retryAfterSeconds, quoteVerificationMatches, quoteFeesMatch, quoteFeeRows, sharedSingleRouteRows, orderedSingleRouteRows, solanaSingleRouteRows, quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, v3BuildAvailable, v3BuildMatches,isOpV3Chain,v3SignedFeesMatch, tridentBuildAvailable, tridentBuildMatches, singleBuildAvailable, singleBuildMatches, encodeTransactionTemplate, estimateCandidatePools, poolQuoteModes, poolCombinationText, poolSnapshotPath, poolSnapshotMatches, snapshotView, snapshotHistoryGaps, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, solanaPreparationMatches, solanaPriorityText, solanaAtomicPreparationAvailable, solanaAtomicPreparationMatches, solanaAtomicSimulationAvailable, preparedReviewMatches, preparedSignatureRequest, preparedSignatureMatches, directV2PreparationPool, directV2PreparationMatches, evmPreparationPools, evmPreparationMatches, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, router02FailureText, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=v3-chain-scope';
 const $ = id => document.getElementById(id);
@@ -63,7 +63,7 @@ function resetPreparation(message='') {
   state.independentAbort?.abort();
   state.preparation=null;
   state.directV2=null;
-  state.baseFunding=null;
+  state.approvalFunding=null;
   state.baseFundingPending=false;
   state.transactionTemplate=null;
   $('downloadButton').textContent='下载待签名交易';
@@ -448,7 +448,7 @@ function preparationAvailable(q=state.quote) {
 }
 function updateExecutionButton() {
   const button=$('prepareButton');
-  button.disabled=state.estimating || !chain()?.ready || state.baseFundingPending || Boolean(approvalReview?.v3 || approvalReview?.base);
+  button.disabled=state.estimating || !chain()?.ready || state.baseFundingPending || Boolean(approvalReview?.v3 || approvalReview?.funding);
   const approvalButton=$('v3ApprovalQuote');
   approvalButton.hidden=!$('v3LocalTemplate').checked || !routerBalanceProofRequired(chain()?.chainKey) ||
     $('quoteVerification').value!=='FAST' || Boolean(state.transactionTemplate);
@@ -620,7 +620,7 @@ $('quoteForm').addEventListener('submit',async event=>{
   finally {if(seq===state.quoteSeq){state.estimating=false;updateExecutionButton();}}
 });
 async function prepareTrade(reviewFees=false,approvalOnly=null){
-  if (coolingDown() || approvalReview?.v3 || approvalReview?.base) return;
+  if (coolingDown() || approvalReview?.v3 || approvalReview?.funding) return;
   const requestedV3=$('v3LocalTemplate').checked;
   if(approvalOnly==='v3' && (!requestedV3 || $('v3ApprovalQuote').disabled || $('v3ApprovalQuote').hidden))return;
   if(approvalOnly==='base'){
@@ -684,14 +684,7 @@ async function prepareTrade(reviewFees=false,approvalOnly=null){
       validateQuoteView(q);
       if(templateExpired(q)) throw new Error('Base 交易报价已过期，请重新取价。');
       if(required){
-        state.baseFunding=funding;
-        const a=funding.callerApproval;
-        $('evmApprovalLegend').textContent='Base 卖币授权不足 · 独立授权调用';
-        $('evmApprovalStatus').textContent='卖币合约 '+a.token+' · 授权对象 '+a.spender+' · 已授权 '+a.observedAllowance+
-          ' · 所需 '+a.requiredInput+'（卖币最小单位）。请复查钱包最新状态。';
-        $('evmApprovalPanel').hidden=false;
-        $('evmApprovalCheck').disabled=false;
-        $('preparation').textContent='已检查报价区块的资金，尚未模拟兑换或估算网络费。';
+        offerFundingApproval(funding);
         if(reviewFees){
           registration.pending=null;
           registrationControls();
@@ -711,7 +704,7 @@ async function prepareTrade(reviewFees=false,approvalOnly=null){
       registrationControls();
       reg('Quote').value=q.quoteId;
       $('preparation').textContent='已获取交易报价，请在 EVM 外部钱包核签面板复查。';
-      await registrationAction(false,funding);
+      await registrationAction(false,{funding,lfjPreflight:q.chainKey==='evm:43114'});
       return;
     }
     if (!requestedV3 && (requestedDirect || useDirectV2(q))) {
@@ -1449,11 +1442,23 @@ function clearEvmApproval(){
     catch{ /* A detached review cannot enable a download. */ }
   }
   $('evmApprovalPanel').hidden=true;
+  $('evmApprovalLfjNotice').hidden=true;
   $('evmApprovalStatus').textContent='';
   $('evmApprovalCheck').disabled=true;
   $('evmApprovalConsent').checked=false;
   $('evmApprovalConsent').disabled=true;
   $('evmApprovalDownload').disabled=true;
+}
+function offerFundingApproval(funding){
+  state.approvalFunding=funding;
+  const a=funding.callerApproval,lfj=funding.transaction.chain_key==='evm:43114';
+  $('evmApprovalLegend').textContent=(lfj?'Avalanche LFJ':'Base')+' 卖币授权不足 · 独立授权调用';
+  $('evmApprovalStatus').textContent='卖币合约 '+a.token+' · 授权对象 '+a.spender+' · 已授权 '+a.observedAllowance+
+    ' · 所需 '+a.requiredInput+'（卖币最小单位）。请复查钱包最新状态。';
+  $('evmApprovalLfjNotice').hidden=!lfj;
+  $('evmApprovalPanel').hidden=false;
+  $('evmApprovalCheck').disabled=false;
+  $('preparation').textContent='已检查'+(lfj?'节点最新区块':'报价区块')+'的资金，尚未模拟兑换或估算网络费。';
 }
 function offerEvmApproval(p){
   if(p.ready!==false || p.blockers.length!==1 || p.blockers[0]!=='EVM_APPROVAL_REQUIRED') return;
@@ -1473,7 +1478,7 @@ for(const id of ['apiBase','apiToken']) $(id).addEventListener('input',cancelEvm
 window.addEventListener('pagehide',cancelEvmApproval);
 $('evmApprovalCheck').addEventListener('click',async()=>{
   const quote=state.quote,template=state.transactionTemplate,connection=connectionRevision;
-  const base=state.baseFunding,prepared=base??template??state.directV2??state.preparation;
+  const funding=state.approvalFunding,prepared=funding??template??state.directV2??state.preparation;
   if(!quote || $('evmApprovalPanel').hidden || $('evmApprovalCheck').disabled) return;
   const v3=Boolean(template) || !prepared;
   if(v3 && (!routerBalanceProofRequired(quote.chainKey) || templateValidator(quote)!==v3BuildMatches ||
@@ -1484,9 +1489,9 @@ $('evmApprovalCheck').addEventListener('click',async()=>{
     return;
   }
   const current=()=>approvalReview===review && provider===window.ethereum && connection===connectionRevision &&
-    connection.key===connectionKey() && quote===state.quote && prepared===(state.baseFunding??state.transactionTemplate??state.directV2??state.preparation) &&
+    connection.key===connectionKey() && quote===state.quote && prepared===(state.approvalFunding??state.transactionTemplate??state.directV2??state.preparation) &&
     (!v3 || templateValidator(quote)===v3BuildMatches) &&
-    (!(v3 || base) || (quote.executionBinding.caller===$('caller').value.trim().toLowerCase() &&
+    (!(v3 || funding) || (quote.executionBinding.caller===$('caller').value.trim().toLowerCase() &&
       quote.executionBinding.recipient===$('recipient').value.trim().toLowerCase())) &&
     quote.quoteViewId===chain()?.viewId && !templateExpired(quote) && !$('evmApprovalPanel').hidden;
   const changed=()=>{if(approvalReview===review) cancelEvmApproval();};
@@ -1504,10 +1509,10 @@ $('evmApprovalCheck').addEventListener('click',async()=>{
       accounts[0].toLowerCase()===quote.executionBinding.caller) connecting=false;
     else changed();
   };
-  const listener=event=>(v3 || base) && event==='accountsChanged'?accountChanged:changed;
-  const review={provider,current,changed,listener,v3,base:Boolean(base)};
+  const listener=event=>(v3 || funding) && event==='accountsChanged'?accountChanged:changed;
+  const review={provider,current,changed,listener,v3,funding:Boolean(funding)};
   approvalReview=review;
-  if(v3 || base) updateExecutionButton();
+  if(v3 || funding) updateExecutionButton();
   if(v3){
     clearV3Signed();
     $('v3SignedPanel').disabled=true;
@@ -1520,12 +1525,13 @@ $('evmApprovalCheck').addEventListener('click',async()=>{
   $('evmApprovalStatus').textContent='正在核对钱包、合约和当前授权，并只读模拟授权调用…';
   try{
     for(const event of walletEvents) provider.on(event,listener(event));
-    const module=(v3 || base)?await import('./evm-wallet.js?v=v3-chain-scope'):await import('./evm-approval.js');
+    const module=(v3 || funding)?await import('./evm-wallet.js?v=v3-chain-scope'):await import('./evm-approval.js');
+    const reviewFunding=quote.chainKey==='evm:43114'?module.reviewLfjApproval:module.reviewBaseApproval;
     review.check=async()=>{
       if(!current()) throw new Error();
       validateQuoteView(quote);
       const prior=review.terms?.head;
-      const result=base?await module.reviewBaseApproval(wallet,base,quote,chain(),current,prior):
+      const result=funding?await reviewFunding(wallet,funding,quote,chain(),current,prior):
         template?await module.reviewV3Approval(wallet,template,quote,chain(),current,prior):
         v3?await module.reviewV3QuoteApproval(wallet,quote,chain(),current,prior):
         await module.reviewEvmApproval(provider,{prepared,quote,fields:preparedEvmFields(),chain:chain(),fees:evmFees()},current,prior);
@@ -1535,7 +1541,7 @@ $('evmApprovalCheck').addEventListener('click',async()=>{
     };
     const result=await review.check();
     if(!current()) return changed();
-    if(base && result===null){
+    if(funding && result===null){
       invalidateExecution('本次复查的授权额度充足。请在 EVM 外部钱包核签面板重新取价并复查费用。');
       return;
     }
@@ -2980,7 +2986,7 @@ state.timer=setInterval(()=>{
   }
   if(walletState.signed) refreshWalletActions();
   if (state.quote && (now>=state.quote.validity.expiresAtMs ||
-      ((!$('preparedVerify').hidden || !$('router02WalletReview').hidden || state.transactionTemplate || state.directV2 || state.baseFunding) && templateExpired(state.quote)))) invalidateExecution('交易报价已过期，请重新检查');
+      ((!$('preparedVerify').hidden || !$('router02WalletReview').hidden || state.transactionTemplate || state.directV2 || state.approvalFunding) && templateExpired(state.quote)))) invalidateExecution('交易报价已过期，请重新检查');
 },1000);
 function resetWalletSigning(){
   if(walletState.signed) $('walletStatus').textContent='本次签名已从页面清除。';
@@ -3930,7 +3936,10 @@ reg('Current').addEventListener('click',()=>{
 });
 for(const id of ['Quote','Gas','MaxFee','Priority','Chain','apiBase','apiToken']){
   const field=id.startsWith('api')?$(id):reg(id);
-  field.addEventListener('input',()=>clearRegistration());
+  field.addEventListener('input',()=>{
+    if(state.approvalFunding) invalidateExecution('交易条件已变化，请重新获取报价并复查授权。');
+    clearRegistration();
+  });
 }
 for(const id of ['Hash','Wire','Persist']){
   reg(id).addEventListener('input',()=>{
@@ -4100,9 +4109,9 @@ reg('Broadcast').addEventListener('click',async()=>{
   }
 });
 
-async function registrationAction(verify,funding){
-  if(state.baseFundingPending || state.baseFunding){
-    reg('Status').textContent='正在检查 Base 授权，请完成复查后重新获取交易报价。';
+async function registrationAction(verify,{funding,lfjPreflight=false}={}){
+  if(state.baseFundingPending || state.approvalFunding){
+    reg('Status').textContent='正在检查卖币授权，请完成复查后重新获取交易报价。';
     return;
   }
   if(registration.pending || registration.signing || registration.broadcast || connectionKey()!==connectionRevision.key) return;
@@ -4128,7 +4137,8 @@ async function registrationAction(verify,funding){
       clearRegistration('当前交易报价已变化，请重新复查。');
       return;
     }
-    if(quote && (quote.chainKey!==chainKey || templateExpired(quote))){
+    if((lfjPreflight && (!quote || chainKey!=='evm:43114')) ||
+       (quote && (quote.chainKey!==chainKey || templateExpired(quote)))){
       clearRegistration('当前交易报价已过期或网络不一致，请重新取价。');
       return;
     }
@@ -4157,6 +4167,8 @@ async function registrationAction(verify,funding){
       }
     }else{
       body=evmRegistrationRequest(chainKey,quoteId,fees);
+      // Only a fresh, locally bound quote may expose the authorization path.
+      if(lfjPreflight) body={checkLfjPreflight:body.checkLfjLatest};
     }
     reg('Wire').value='';
     reg('Trust').checked=false;
@@ -4165,7 +4177,7 @@ async function registrationAction(verify,funding){
     sent=true;
     const result=await request('/v1/quotes/'+encodeURIComponent(quoteId)+'/build',{
       method:'POST',body:JSON.stringify(body),signal:controller.signal,isCurrent:current,
-      quoteChainKey:funding?chainKey:undefined
+      quoteChainKey:funding || lfjPreflight?chainKey:undefined
     });
     if(!current()) return;
     if(verify && Date.now()>=build.expiresAtMs){
@@ -4194,6 +4206,33 @@ async function registrationAction(verify,funding){
         }
       }
       return;
+    }
+    if(lfjPreflight){
+      const skipped=result.lfjSimulation?.status==='SKIPPED';
+      if(skipped){
+        try{
+          if(!await lfjFundingApproval(result,quote,chain())) throw new Error();
+        }catch(error){
+          if(!current()) return;
+          const message=error?.code==='LFJ_BALANCE_REQUIRED'?'Avalanche 卖币余额不足，请补足余额后重新取价。':
+            '无法确认 Avalanche 资金检查结果，请重新取价。';
+          clearRegistration(message);
+          $('preparation').textContent=message;
+          return;
+        }
+      }
+      if(!current()) return;
+      if(state.quote!==quote || templateExpired(quote)){
+        clearRegistration('Avalanche 交易报价已变化或过期，请重新取价。');
+        return;
+      }
+      validateQuoteView(quote);
+      if(skipped){
+        offerFundingApproval(result);
+        reg('Status').textContent='Avalanche 卖币授权不足，未复查费用。请在上方复查授权，在外部钱包确认授权回执后重新取价。';
+        $('evmApprovalCheck').focus();
+        return;
+      }
     }
     // Both observations must describe the same call and funds at the same fixed block.
     if(funding && ['quoteId','quoteKind','quoteViewId','snapshotRef','planHash','executionBindingHash',

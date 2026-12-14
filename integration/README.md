@@ -601,6 +601,36 @@ LFJ 单池和双跳签名专项还会用同一批临时交易验证 `POST /v1/tr
 
 如需从主报价表单开始复验，在设置 `XONE_EVM_REGISTRATION_CHECK` 后再执行 `export XONE_EVM_FLOW_CHECK=1`。需要 Chrome 和 Playwright，可用 `PLAYWRIGHT_MODULE` 指定模块目录。Rust 签名专项为浏览器提供同一 Router 的币对选项、原始报价请求和各步响应。浏览器加载原页面，选择币对、填入交易条件和费率，点击「获取报价并复查费用」，再分步请求钱包签名和确认登记。测试在本地拦截 HTTP 请求并核对请求体，不连接真实钱包或向外广播。
 
+#### Avalanche LFJ 授权预检回放
+
+沿用上文单池与双跳的本地合约、归档、Chrome 和 Playwright 配置。在仓库根目录设置 `XONE_GRID_REPORTS`、`XONE_AVALANCHE_WINDOW`、`XONE_AVALANCHE_WITNESS` 和 `XONE_AVALANCHE_RPC` 后运行。两个 Rust 专项共用一个临时目录保存未签名材料，原有签名通过标准输入交给核签脚本。
+
+```sh
+(
+  set -e
+  tools="$PWD/integration/tools/acceptance"
+  out=$(mktemp -d)
+  trap 'rm -rf -- "$out"' EXIT
+  export XONE_LFJ_PREFLIGHT_DIR="$out/preflight"
+  mkdir "$XONE_LFJ_PREFLIGHT_DIR"
+  export XONE_GRID_OUTPUT="$out/single.json" XONE_AVALANCHE_OUTPUT="$out/mixed.json"
+  export XONE_LFJ_SIGNED_VM="$tools/lfj_signed.cjs" XONE_LFJ_V3_SIGNED_VM="$tools/lfj_v3.cjs"
+  export XONE_EVM_REGISTRATION_CHECK="$PWD/frontend/test/evm-registration-contract.mjs"
+  export XONE_EVM_FLOW_CHECK=1 XONE_LFJ_V3_BOTH=1 RUST_MIN_STACK=16777216
+  XONE_LFJ_EXECUTOR_JSON=$(node "$tools/lfj_execution.cjs" --compile-with-runtime)
+  XONE_LFJ_V3_EXECUTOR_JSON=$(node "$tools/lfj_v3.cjs" --compile)
+  XONE_LFJ_V3_RUNTIME=$(node "$tools/lfj_v3.cjs" --runtime)
+  export XONE_LFJ_EXECUTOR_JSON XONE_LFJ_V3_EXECUTOR_JSON XONE_LFJ_V3_RUNTIME
+  (cd dex-router && cargo test --locked -p xone-quote-api --test launch_grid -- fixed_lfj_execution_grid --ignored --exact)
+  (cd dex-router && cargo test --locked -p xone-quote-api --test mixed_pair_v3_exact_out -- archived_avalanche_lfj_v3_multihop --ignored --exact)
+  node --test frontend/test/lfj-approval.test.js
+  node frontend/test/lfj-approval-browser.mjs
+  node frontend/test/lfj-approval-vm.mjs
+)
+```
+
+浏览器测试核对最新区块预检返回的报价、执行器及授权金额。下载的调用在隔离的 Ganache 账本上使用归档代币合约执行。测试使用受控余额和授权，不提供主网资金证明。
+
 在仓库根目录执行 `export XONE_EVM_HISTORY_CHECK="$PWD/frontend/test/evm-history-contract.mjs"` 后运行上述 Avalanche 单池、双跳和下文 Base 签名专项，可同时检查前端与 Router 的数据格式。测试从日志列表选出成交记录，将交易哈希和绑定摘要交给对应的单笔回执接口，再通过标准输入把两次接口响应交给页面使用的校验与展示函数。浏览器交互可另用 `node frontend/test/evm-history-browser.mjs` 检查，浏览器用例采用受控响应。
 
 要把核签时的预览与同一笔回执对照，需同时设置上述 `XONE_EVM_REGISTRATION_CHECK` 和 `XONE_EVM_HISTORY_CHECK`，并在每组专项启动前单独执行 `export XONE_EVM_RECONCILIATION_DIR="$(mktemp -d)"`。临时目录以交易哈希和绑定摘要索引公开的核账字段，不写入交易原文。测试重启 Router 后按同一组键查询，先核对待打包交易，再核对收录后的结算与费用。列表和带证明的回放使用独立日志，分别从登记状态复核。

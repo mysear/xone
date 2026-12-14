@@ -86,14 +86,7 @@ async fn pending_nonce(rpc: &mut Rpc) -> Result<u64> {
     )
 }
 
-async fn envelope(
-    rpc: &mut Rpc,
-    fees: &LfjFees,
-    tx: &Transaction,
-    header: &Value,
-    control: &Value,
-    native: &Amount,
-) -> Result<Eip1559Transaction> {
+fn validate_fee_limits(fees: &LfjFees, tx: &Transaction, header: &Value) -> Result<()> {
     if fees.gas_limit < evm::intrinsic_gas_lower_bound(&tx.data)?
         || fees.gas_limit > GAS_LIMIT.min(uint64(&header["gasLimit"])?)
         || fees.max_priority_fee_per_gas > fees.max_fee_per_gas
@@ -101,6 +94,16 @@ async fn envelope(
     {
         return Err(err("LFJ_FEE_LIMIT"));
     }
+    Ok(())
+}
+
+async fn envelope(
+    rpc: &mut Rpc,
+    fees: &LfjFees,
+    tx: &Transaction,
+    control: &Value,
+    native: &Amount,
+) -> Result<Eip1559Transaction> {
     if native < &evm_native_cost::reserve(fees.gas_limit, &fees.max_fee_per_gas)? {
         return Err(err("LFJ_FUNDING_REQUIRED"));
     }
@@ -275,9 +278,14 @@ fn settlement(
     Ok((SwapSimulation { spent, received }, surplus))
 }
 
-enum Mode<'a> {
-    Fixed { simulate: bool },
+pub enum Mode<'a> {
+    Fixed {
+        simulate: bool,
+    },
     Latest(&'a LfjFees),
+    /// Report insufficient sell balance or allowance at the canonical head
+    /// without constructing an envelope. All other latest checks stay strict.
+    Preflight(&'a LfjFees),
 }
 
 pub async fn observe_lfj_single(
@@ -286,7 +294,7 @@ pub async fn observe_lfj_single(
     snapshot: &SnapshotRef,
     pool: &Pool,
     bound: &BoundSwap,
-    simulate: bool,
+    mode: Mode<'_>,
     deadline: Instant,
 ) -> Result<LfjObservation> {
     observe(
@@ -294,29 +302,7 @@ pub async fn observe_lfj_single(
         genesis_hash,
         snapshot,
         validate(snapshot, pool, bound)?,
-        Mode::Fixed { simulate },
-        deadline,
-    )
-    .await
-}
-
-/// Recheck the bound quote at one canonical head and construct an unsigned
-/// type-2 envelope. This never signs or sends the transaction.
-pub async fn preflight_lfj_single(
-    url: &str,
-    genesis_hash: &str,
-    snapshot: &SnapshotRef,
-    pool: &Pool,
-    bound: &BoundSwap,
-    fees: &LfjFees,
-    deadline: Instant,
-) -> Result<LfjObservation> {
-    observe(
-        url,
-        genesis_hash,
-        snapshot,
-        validate(snapshot, pool, bound)?,
-        Mode::Latest(fees),
+        mode,
         deadline,
     )
     .await
@@ -332,7 +318,7 @@ async fn observe(
 ) -> Result<LfjObservation> {
     let (simulate, fees, max_calls) = match mode {
         Mode::Fixed { simulate } => (simulate, None, if simulate { 25 } else { 20 }),
-        Mode::Latest(fees) => (true, Some(fees), 31),
+        Mode::Latest(fees) | Mode::Preflight(fees) => (true, Some(fees), 31),
     };
     let now = Instant::now();
     let deadline = deadline.min(now + Duration::from_secs(5));
@@ -478,18 +464,17 @@ async fn observe(
             preflight: None,
         };
         if simulate {
-            if &observation.allowance >= input && &observation.balance >= input {
+            let funded = &observation.allowance >= input && &observation.balance >= input;
+            if !funded && matches!(mode, Mode::Latest(_)) {
+                return Err(err("LFJ_FUNDING_REQUIRED"));
+            }
+            if let Some(fees) = fees {
+                validate_fee_limits(fees, tx, header)?;
+            }
+            if funded {
                 let transaction = match fees {
                     Some(fees) => Some(
-                        envelope(
-                            &mut rpc,
-                            fees,
-                            tx,
-                            header,
-                            &control,
-                            &observation.native_balance,
-                        )
-                        .await?,
+                        envelope(&mut rpc, fees, tx, &control, &observation.native_balance).await?,
                     ),
                     None => None,
                 };
@@ -520,8 +505,6 @@ async fn observe(
                         .ok_or_else(|| err("LFJ_GAS_UNAVAILABLE"))?;
                     observation.preflight = Some(estimate(tx, gas)?);
                 }
-            } else if fees.is_some() {
-                return Err(err("LFJ_FUNDING_REQUIRED"));
             }
             observation.latest = Some(match latest {
                 Some((head, header)) => {

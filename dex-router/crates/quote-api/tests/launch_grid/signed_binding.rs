@@ -21,7 +21,10 @@ pub fn saved(api: &Api) -> String {
 // The browser sends an explicit hop limit. Include it before the quote is
 // hashed, leaving the archived reference requests and ordinary runs intact.
 pub fn browser_constraints(api: &Api, request: &mut Value) {
-    if std::env::var_os("XONE_EVM_REGISTRATION_CHECK").is_some() {
+    if std::env::var_os("XONE_EVM_REGISTRATION_CHECK").is_some()
+        || (request["chainKey"] == "evm:43114"
+            && std::env::var_os("XONE_LFJ_PREFLIGHT_DIR").is_some())
+    {
         request["constraints"]["maxHops"] = api.config.config.routing.max_hops.into();
     }
 }

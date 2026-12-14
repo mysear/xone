@@ -34,7 +34,7 @@ pub(super) fn fees(cap: u64) -> Value {
     json!({"gasLimit":"600000","maxFeePerGas":cap.to_string(),"maxPriorityFeePerGas":"100000000"})
 }
 
-fn request(key: &SecretKey, latest: &Value, nonce: u64, cap: u64) -> Value {
+pub(super) fn request(key: &SecretKey, latest: &Value, nonce: u64, cap: u64) -> Value {
     let envelope = |fields: &[u8]| {
         let mut bytes = vec![2];
         alloy_rlp::Header {
@@ -95,14 +95,16 @@ pub(super) async fn verify(
     build_as(api, q, json!({}), StatusCode::OK, TENANT).await;
     let denied = build_as(api, q, body.clone(), StatusCode::FORBIDDEN, TENANT).await;
     assert_eq!(denied["error"], "TENANT_POLICY_DENIED");
-    let conflict = build(
-        api,
-        q,
-        json!({"checkLfjSigned":signed,"checkLfjLatest":fees(cap)}),
-        StatusCode::BAD_REQUEST,
-    )
-    .await;
-    assert_eq!(conflict["error"], "INVALID_BUILD_REQUEST");
+    for mode in ["checkLfjLatest", "checkLfjPreflight"] {
+        let conflict = build(
+            api,
+            q,
+            json!({"checkLfjSigned":signed,(mode):fees(cap)}),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+        assert_eq!(conflict["error"], "INVALID_BUILD_REQUEST");
+    }
     let checked = build(api, q, body, StatusCode::OK).await;
     let mut expected = latest.clone();
     expected["signedEnvelope"] = json!({"transactionHash":signed["transactionHash"],"signatureVerified":true,"templateMatched":true,"scope":"LOCAL_TYPE_2_ENVELOPE"});

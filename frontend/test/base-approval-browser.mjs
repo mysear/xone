@@ -5,14 +5,12 @@ import {createHash} from 'node:crypto';
 import {readFile,writeFile} from 'node:fs/promises';
 import {createRequire} from 'node:module';
 import {join} from 'node:path';
-import {fileURLToPath} from 'node:url';
-import {isDeepStrictEqual} from 'node:util';
+import {openApprovalPage} from './approval-browser-setup.mjs';
 import {encodeTransactionTemplate,parseQuoteResponse} from '../src/model.js';
 import {validateApprovalPackage} from '../src/evm-approval-receipt.js';
 import {baseApprovalFixture} from './base-approval-fixture.mjs';
 
 const {chromium}=createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE||'playwright');
-const origin='http://127.0.0.1:18494';
 const browser=await chromium.launch({headless:true,channel:process.env.XONE_CHROME_CHANNEL||'chrome'});
 const downloads=[];
 
@@ -28,7 +26,7 @@ async function exercise(config,fault='',reviewFees=true){
   const endpoint='/v1/quotes/'+quote.quoteId+'/build';
   const page=await browser.newPage({serviceWorkers:'block'});
   page.setDefaultTimeout(8000);
-  const unexpected=[],files=[],walletCalls=[];
+  let unexpected;
   const steps=[['GET','/v1/quote-options',null,options],['POST','/v1/quotes',{...fields,mode:kind},quote],
     ['POST',endpoint,{checkBaseFunding:true},build]];
   if(reviewFees && sufficient && !['fundingEdit','fundingExpiry'].includes(fault)){
@@ -56,60 +54,9 @@ async function exercise(config,fault='',reviewFees=true){
     rehash(feesBuild);
   }
   try{
-    await page.clock.setFixedTime(new Date(now));
-    page.on('download',file=>files.push(file));
-    page.on('pageerror',error=>unexpected.push(error.message));
-    await page.route('**/*',async route=>{
-      const req=route.request(),url=new URL(req.url()),path=url.pathname;
-      if(url.origin===origin && req.method()==='GET'){
-        if(path==='/favicon.ico')return route.fulfill({status:204});
-        if(path==='/' || /^\/src\/[\w-]+\.(js|css)$/.test(path))
-          return route.fulfill({path:fileURLToPath(new URL('..'+(path==='/'?'/index.html':path),import.meta.url))});
-      }
-      const [method,endpoint,body,result]=steps[0]??[];
-      if(url.origin===origin && !url.search && path===endpoint && req.method()===method &&
-        (method==='GET'||isDeepStrictEqual(req.postDataJSON(),body))){
-        steps.shift();
-        return route.fulfill({contentType:'application/json',body:encodeTransactionTemplate(result)});
-      }
-      unexpected.push(path);
-      return route.abort();
-    });
-    await page.exposeFunction('readBase',async req=>{
-      walletCalls.push(req.method);
-      if(!/^eth_(get\w+|chainId|accounts|requestAccounts|call)$/.test(req.method)){
-        unexpected.push(req.method);
-        throw Error('Unexpected wallet action');
-      }
-      // Playwright drops custom Error fields, including the JSON-RPC code.
-      try{return {result:await provider.request(req)};}
-      catch(error){
-        if(error.code===-32000)return {error:{code:error.code,message:error.message}};
-        throw error;
-      }
-    });
-    await page.addInitScript(()=>{
-      const events=new Map();
-      window.ethereum={request:async req=>{
-          const {result,error}=await window.readBase(req);
-          if(error)throw Object.assign(Error(error.message),{code:error.code});
-          return result;
-        },
-        on:(name,fn)=>events.set(name,fn),removeListener:name=>events.delete(name),
-        emit:name=>events.get(name)?.([])};
-    });
-    await page.goto(origin+'/?api='+encodeURIComponent(origin));
-    await page.waitForFunction(()=>document.querySelector('#healthBadge').textContent==='已连接');
-    await page.uncheck('#autoRefresh');
-    await page.uncheck('#autoQuote');
-    for(const id of ['chainKey','sellToken','buyToken'])await page.selectOption('#'+id,fields[id]);
-    await page.selectOption('#quoteKind',kind);
-    await page.selectOption('#quoteVerification',fields.verification);
-    await page.fill('#amount',kind==='EXACT_IN'?fields.sellAmount:fields.buyAmount);
-    if(kind==='EXACT_OUT')await page.fill('#maxSell',fields.maxSellAmount);
-    await page.fill('#slippageBps',String(fields.slippageBps));
-    await page.fill('#maxHops',String(fields.constraints.maxHops));
-    for(const id of ['caller','recipient'])await page.fill('#'+id,fields[id]);
+    const observed=await openApprovalPage(page,{now,provider,request,steps});
+    unexpected=observed.unexpected;
+    const {files,walletCalls}=observed;
     if(reviewFees){
       const fees=feesRequest?.checkBaseFees??{gasLimit:'600000',maxFeePerGas:'7',maxPriorityFeePerGas:'5'};
       await page.click('#evmRegistration summary');

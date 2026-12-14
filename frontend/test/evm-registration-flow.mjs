@@ -38,7 +38,7 @@ export async function checkRegistrationFlow(input,expected,preflight,stage){
     ['GET','/v1/quote-options',null,options],
     ['POST','/v1/quotes',order,quote],
     ...(base?[['POST',endpoint,{checkBaseFunding:true},funding]]:[]),
-    ['POST',endpoint,{[base?'checkBaseFees':'checkLfjLatest']:fees},build],
+    ['POST',endpoint,{[base?'checkBaseFees':'checkLfjPreflight']:fees},build],
     ['POST',endpoint,{[base?'checkBaseSigned':'checkLfjSigned']:{...signed,persistBinding:true}},registered]
   ];
   const signatureIndex=steps.length-1;

@@ -130,6 +130,11 @@ mod tests {
     fn lfj_preflight_requires_unambiguous_fee_and_signature_objects() {
         let fees = r#"{"gasLimit":"600000","maxFeePerGas":"7","maxPriorityFeePerGas":"5"}"#;
         let latest = format!(r#"{{"checkLfjLatest":{fees}}}"#);
+        let preflight = latest.replace("checkLfjLatest", "checkLfjPreflight");
+        assert!(serde_json::from_str::<BuildRequest>(&preflight)
+            .unwrap()
+            .check_lfj_preflight
+            .is_some());
         let signed = format!(
             r#"{{"checkLfjSigned":{{"fees":{fees},"bindingHash":"binding","transactionHash":"hash","signedTransaction":"wire"}}}}"#
         );
@@ -142,6 +147,9 @@ mod tests {
             .check_lfj_signed
             .is_some());
         for invalid in [
+            preflight.replace(fees, "null"),
+            preflight.replace(fees, r#"["600000","7","5"]"#),
+            preflight.replace(r#""600000""#, r#""600000","gasLimit":"600001""#),
             latest.replace(fees, "null"),
             latest.replace(fees, r#"["600000","7","5"]"#),
             latest.replace(r#""600000""#, r#""600000","gasLimit":"600001""#),

@@ -2,8 +2,8 @@
 //! and return data from the WAVAX/USDC single-pool executor.
 use super::{
     address_result, data, digest, err, hash, json, observe, selector, uint_word, word_address,
-    Amount, Instant, LfjFees, LfjObservation, Mode, Pool, Result, Route, Rpc, SnapshotRef, Value,
-    CHAIN, INVALID, USDC, USDC_IMPL, USDC_IMPL_SHA, ZERO_ADDRESS,
+    Amount, Instant, LfjObservation, Mode, Pool, Result, Route, Rpc, SnapshotRef, Value, CHAIN,
+    INVALID, USDC, USDC_IMPL, USDC_IMPL_SHA, ZERO_ADDRESS,
 };
 use xone_execution_plan::lfj_v3::BoundSwap;
 
@@ -216,18 +216,15 @@ fn validate<'a>(
 
 /// Check a recomputed two-hop binding at its quote block, or pin one
 /// latest head and simulate the full unsigned envelope when fees are supplied.
-#[allow(clippy::too_many_arguments)]
 pub async fn observe_lfj_v3(
     url: &str,
     genesis_hash: &str,
     snapshot: &SnapshotRef,
     pools: &[Pool],
     bound: &BoundSwap,
-    simulate: bool,
-    fees: Option<&LfjFees>,
+    mode: Mode<'_>,
     deadline: Instant,
 ) -> Result<LfjObservation> {
-    let mode = fees.map_or(Mode::Fixed { simulate }, Mode::Latest);
     observe(
         url,
         genesis_hash,

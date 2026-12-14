@@ -2501,6 +2501,12 @@ struct BuildRequest {
     check_lfj_latest: Option<xone_execution_preparation::evm_rpc::LfjFees>,
     #[serde(
         default,
+        rename = "checkLfjPreflight",
+        deserialize_with = "evm_request::optional_object"
+    )]
+    check_lfj_preflight: Option<xone_execution_preparation::evm_rpc::LfjFees>,
+    #[serde(
+        default,
         rename = "checkLfjSigned",
         deserialize_with = "evm_request::optional_object"
     )]
@@ -2586,12 +2592,14 @@ async fn build_transaction(
         request.check_lfj_simulation,
         request.check_lfj_latest.as_ref(),
         request.check_lfj_signed.as_ref(),
+        request.check_lfj_preflight.as_ref(),
     ) {
-        (false, false, None, None) => None,
-        (true, false, None, None) => Some(LfjMode::Funding),
-        (false, true, None, None) => Some(LfjMode::Simulation),
-        (false, false, Some(fees), None) => Some(LfjMode::Latest(fees)),
-        (false, false, None, Some(signed)) => Some(LfjMode::Signed(signed)),
+        (false, false, None, None, None) => None,
+        (true, false, None, None, None) => Some(LfjMode::Funding),
+        (false, true, None, None, None) => Some(LfjMode::Simulation),
+        (false, false, Some(fees), None, None) => Some(LfjMode::Latest(fees)),
+        (false, false, None, Some(signed), None) => Some(LfjMode::Signed(signed)),
+        (false, false, None, None, Some(fees)) => Some(LfjMode::Preflight(fees)),
         _ => return Err(failure(err("INVALID_BUILD_REQUEST"))),
     };
     let local_v3 = if request.check_v3_local_simulation {

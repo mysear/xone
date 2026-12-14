@@ -4,7 +4,7 @@ import {evmRegistrationPreview,evmRegistrationRequestSigned,evmPreparationMatche
   preparedSignatureMatches,pancakeRegistration,pancakeRegisteredPoolsMatch,
   directV2PreparationMatches,directV2ArchivedPreparationMatches,directV2PreparationPool,
   directV2AllowanceMatches,routerBalanceProofRequired,routerBalanceSlot,routerAllowanceLayout,ethereumUsdc,v3ApprovalAllowed,
-  v3QuoteApprovalPlan,v3QuoteApprovalDigest,baseFundingPlan,baseApprovalExecutorHash} from './model.js?v=direct-v2-allowance';
+  v3QuoteApprovalPlan,v3QuoteApprovalDigest,baseFundingPlan,baseApprovalExecutorHash,lfjFundingPlan} from './model.js?v=direct-v2-allowance';
 import {keccak256,v3WireHash} from './keccak.js?v=v3-receipt';
 import {verifyEvmSigner} from './evm-signer.js';
 
@@ -248,13 +248,17 @@ async function routerApprovalCall(pinned,plan,quote,head,expiresAtMs,observed,pr
   const amount=observed===0n?requiredInput:'0';
   const call={from:owner,to:token,value:'0x0',data:'0x095ea7b3'+directWord(spender)+directWord(amount)};
   verify(tokenQuantity(await pinned('eth_call',call))===1n);
-  const {validateApprovalPackage}=await import('./evm-approval-receipt.js');
-  return validateApprovalPackage({action:observed===0n?'APPROVE':'RESET',chainKey:quote.chainKey,owner,token,spender,amount,
+  const entry={action:observed===0n?'APPROVE':'RESET',chainKey:quote.chainKey,owner,token,spender,amount,
     requiredInput,observedAllowance:String(observed),quoteId:quote.quoteId,quoteBlockHash:quote.snapshotRef.block.hash,
     preparationHash,bindingHash:plan.bindingHash,executionAdapterVersion:plan.executionAdapterVersion,
     blockHash:head.hash,blockNumber:String(rpcInteger(head.number)),expiresAtMs,
     transaction:{chainId:quantity(quote.chainKey.slice(4)),...call},
-    signed:false,submitted:false});
+    signed:false,submitted:false};
+  // Coreth wallet reads do not establish an Ethereum receipt or state proof.
+  if(quote.chainKey==='evm:43114' && ['xone-lfj-single/1','xone-lfj-v3/1'].includes(plan.executionAdapterVersion))
+    return {...entry,authority:'WALLET_RPC_OBSERVATION'};
+  const {validateApprovalPackage}=await import('./evm-approval-receipt.js');
+  return validateApprovalPackage(entry);
 }
 
 async function v3Preflight(provider,template,quote,chain,checkCurrent,expiresAtMs,before,approvalOnly=false){
@@ -466,6 +470,102 @@ async function baseApprovalPreflight(provider,build,q,chain,before,check,expires
 export async function reviewBaseApproval(provider,build,quote,chain,current,before=null){
   const inputs=[build,quote,chain,before],original=encodeTransactionTemplate(inputs);
   const result=await timedPreflight(provider,baseApprovalPreflight,inputs,quote.validity.expiresAtMs,current);
+  verify(encodeTransactionTemplate(inputs)===original);
+  return result;
+}
+
+const avalancheGenesis='0x31ced5b9beb7f8782b014660da0cb18cc409f121f408186886e1ca3e8eeca96b';
+const lfjUsdc='0xb97ef9ef8734c71904d8002f8b6bc66dd9c48a6e';
+const lfjUsdt='0x9702230a8ea53601f5cd2dc00fdbc13d4df4a8c7';
+// Same deployments as execution-preparation/evm_rpc/lfj_single{,/mixed}.rs.
+const lfjTokenDigests=new Map([
+  ['0xb31f66aa3c1e785363f0875a1b74e27b85fd66c7','cf07f3aad9dd1b07fe152671800a0e0aaf0ee5b6ff79f22e99a1bd2af30ddf7b'],
+  ['0x152b9d0fdc40c096757f570a51e494bd4b943e50','04c21a87869e6bb763c7295c707de253b07065ff13d659aeff5df235b3c1147b'],
+  [lfjUsdc,'ccab4c280b0a8e99df4bf4e2e5032339dd13caf00a881dafaed08a91fef6041b'],
+  [lfjUsdt,'f493237b9d26fcb9d47fc3685d30e1e17c8302b5d84071394e77642cfa14cfcb']
+]);
+
+async function checkLfjToken(pinned,token,mixed){
+  verify(await runtimeDigest(await pinned('eth_getCode',token))===lfjTokenDigests.get(token));
+  if(token!==lfjUsdc && token!==lfjUsdt)return;
+  const tether=token===lfjUsdt;
+  const slot=tether?'0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc':
+    '0x7050c9e0f4ca769c69bd3a8ef740bc37934f8e2c036e5a723fd8ee048ed3f8c3';
+  const pointer=tokenQuantity(await pinned('eth_getStorageAt',token,slot));
+  const old=mixed && pointer===0xa3fa3d254bf6af295b5b22cc6730b04144314890n;
+  const [address,digest]=tether?
+    ['0xba2a995bd4ab9e605454ccef88169352cd5f75a6','5506ae021c4f4b3ed2329d8f1c9ebdb93e3cfffeed75f3ae617cf89839af2f70']:
+    old?['0xa3fa3d254bf6af295b5b22cc6730b04144314890','9626ec2b89d40e38b61b83b02bb7e1fae360a6f714cae2f9f8256e7c0ec7273a']:
+      ['0x30dfe0469803bce76f8f62ac24b18d33d3d6ffe6','95d3a9f8c3a69eb15b2ed15821608f8da86dbb0300e3df90833ee1313f11d4d1'];
+  verify(pointer===BigInt(address) && await runtimeDigest(await pinned('eth_getCode',address))===digest);
+}
+
+function lfjBlockTime(block){
+  verify([block.hash,block.parentHash,block.stateRoot].every(validHash) && block.hash!==block.parentHash &&
+    block.hash!==avalancheGenesis);
+  const seconds=rpcInteger(block.timestamp);
+  if(block.timestampMilliseconds===undefined)return seconds*1000n;
+  const ms=rpcInteger(block.timestampMilliseconds);
+  verify(ms/1000n===seconds);
+  return ms;
+}
+
+async function lfjApprovalPreflight(provider,build,q,chain,before,check,expiresAtMs){
+  const plan=await lfjFundingPlan(build,q,chain);
+  const {owner:from,spender:to,token,observedAllowance,requiredInput}=plan.approvalForMaximumInput;
+  const mixed=plan.executionAdapterVersion==='xone-lfj-v3/1',tx={from,to,chainId:'0xa86a'};
+  const snapshot=q.snapshotRef.block,latest=build.lfjSimulation.latest;
+  const block=tag=>request(provider,'eth_getBlockByNumber',[tag,false]);
+  const pending=()=>request(provider,'eth_getTransactionCount',[from,'pending']);
+  await preparedAccount(provider,tx,check,expiresAtMs,!before);
+  const [origin,anchor,observed,head,nonce]=await Promise.all([block('0x0'),block(quantity(snapshot.number_or_slot)),
+    block(quantity(latest.number)),block('latest'),pending()]);
+  check();
+  const number=rpcInteger(head.number),time=lfjBlockTime(head);
+  const same=(a,b)=>['number','hash','parentHash','stateRoot','timestamp','timestampMilliseconds','gasLimit','baseFeePerGas']
+    .every(key=>a[key]===b[key]);
+  verify(origin.number==='0x0' && origin.hash===avalancheGenesis &&
+    rpcInteger(anchor.number)===BigInt(snapshot.number_or_slot) && anchor.hash===snapshot.hash &&
+    anchor.parentHash===snapshot.parent_hash && lfjBlockTime(anchor)/1000n===BigInt(snapshot.timestamp_ms)/1000n &&
+    observed.hash===latest.hash && rpcInteger(observed.number)===BigInt(latest.number) &&
+    (latest.isSnapshot?same(anchor,observed):(observed.parentHash===anchor.hash)===(latest.number===snapshot.number_or_slot+1)) &&
+    number>=BigInt(latest.number) && (number===BigInt(latest.number)?same(head,observed):
+      head.hash!==observed.hash && (number===BigInt(latest.number)+1n)===(head.parentHash===observed.hash)) &&
+    lfjBlockTime(anchor)<=lfjBlockTime(observed) && lfjBlockTime(observed)<=time && time<BigInt(expiresAtMs) &&
+    (q.validity.maxBlock==null || number<=BigInt(q.validity.maxBlock)));
+  async function readFunding(header){
+    const pinned=pinnedReader(provider,header.hash);
+    const read=data=>pinned('eth_call',{from,to:token,data});
+    const [runtime,caller,count,native,funds,allowance]=await Promise.all([
+      pinned('eth_getCode',to),pinned('eth_getCode',from),pinned('eth_getTransactionCount',from),pinned('eth_getBalance',from),
+      read('0x70a08231'+directWord(from)),read('0xdd62ed3e'+directWord(from)+directWord(to)),
+      ...[token,q.executionBinding.buyToken,...(mixed?[lfjUsdc]:[])].map(asset=>checkLfjToken(pinned,asset,mixed))
+    ]);
+    check();
+    verify(caller==='0x' && await runtimeDigest(runtime)===build.binding.executor.code_sha256 &&
+      tokenQuantity(allowance)===BigInt(observedAllowance) && tokenQuantity(funds)>=BigInt(requiredInput) &&
+      rpcInteger(native,256)>0n && rpcInteger(count)===rpcInteger(nonce) && (header.hash!==observed.hash ||
+        (tokenQuantity(funds)===BigInt(build.callerBalance.observedBalance) && rpcInteger(native,256)===BigInt(build.callerNativeBalance))));
+    check();
+  }
+  await readFunding(observed);
+  if(head.hash!==observed.hash)await readFunding(head);
+  const result=await routerApprovalCall(pinnedReader(provider,head.hash),plan,q,head,expiresAtMs,
+    BigInt(observedAllowance),plan.preparationHash);
+  check();
+  const [genesis,reference,router,canonical,current,last]=await Promise.all([block('0x0'),block(anchor.number),
+    block(observed.number),block(head.number),block('latest'),pending()]);
+  check();
+  verify(genesis.number===origin.number && genesis.hash===origin.hash && same(reference,anchor) &&
+    same(router,observed) && same(canonical,head) && same(current,head) && last===nonce);
+  await checkSigningHead(provider,before,canonical,check);
+  await preparedAccount(provider,tx,check,expiresAtMs);
+  return result;
+}
+
+export async function reviewLfjApproval(provider,build,quote,chain,current,before=null){
+  const inputs=[build,quote,chain,before],original=encodeTransactionTemplate(inputs);
+  const result=await timedPreflight(provider,lfjApprovalPreflight,inputs,quote.validity.expiresAtMs,current);
   verify(encodeTransactionTemplate(inputs)===original);
   return result;
 }

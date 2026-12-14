@@ -19,8 +19,8 @@ mod base_split_signed;
 pub mod direct_v2;
 mod lfj_single;
 pub use lfj_single::{
-    observe_lfj_single, observe_lfj_v3, preflight_lfj_single, validate_lfj_v3_binding, LfjFees,
-    LfjObservation, LfjPreflight,
+    observe_lfj_single, observe_lfj_v3, validate_lfj_v3_binding, LfjFees, LfjObservation,
+    LfjPreflight, Mode as LfjMode,
 };
 pub use base_split_fees::{estimate_base_v3_split, BaseSplitFeeEstimate, BaseSplitFees};
 pub use base_split_signed::{

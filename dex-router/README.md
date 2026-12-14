@@ -166,6 +166,8 @@ Avalanche C-Chain 的 WAVAX/USDC v2.1 池 `0xd446eb1660f766d533beceef890df7a69d2
 
 单独提交 `{"checkLfjLatest":{"gasLimit":"600000","maxFeePerGas":"50000000000","maxPriorityFeePerGas":"1000000000"}}` 可按单个节点报告的最新区块复查。参数为十进制字符串，费率单位为 wei/Gas，示例值仅展示格式。查看 `lfjSimulation.quoteBlockHash` 与 `lfjSimulation.blockHash` 区分报价块和复查块。复查要求交易计数与 pending 一致、仿真收付与计划相符、Gas 可估算且 AVAX 足以覆盖费用上限。`lfjFees` 包含未签名交易、预估基础费、优先费、合计及按 Gas 上限和最高费率计算的最大资金需求。
 
+单池和双跳都可将上面的费率对象放在 `checkLfjPreflight` 字段中，单独发起最新区块预检。卖币余额和授权都充足时，结果与 `checkLfjLatest` 一致。卖币余额或授权不足时，预检保留交易模板和绑定，返回 `lfjSimulation.status=SKIPPED`、`reason=INSUFFICIENT_FUNDING`。此时检查 `callerBalance` 和 `callerApproval`，响应不含 `lfjFees` 或核签结果。完成充值或授权后重新取价。直接使用 `checkLfjLatest` 或 `checkLfjSigned` 仍会拒绝资金不足的请求。
+
 管理员可单独提交 `checkLfjSigned` 对象，传入上述费率对象 `fees`、构建结果中的 `bindingHash`、交易哈希 `transactionHash` 和外部签名交易 `signedTransaction`。服务在本地恢复签名账户，将 Avalanche 类型 2 交易的签名载荷与重新复查得到的未签名交易逐字节比较。成功时返回 `signedEnvelope` 核验结果。服务不会把原始签名交易发给 RPC 或在响应中回传。单节点复查无法保证节点同步或交易上链时状态不变，仍需独立验证和提交前复查。接口不代签、不广播。
 
 如需在服务重启后继续跟踪交易，可在 `checkLfjSigned` 或 `checkBaseSigned` 对象内加入 `"persistBinding":true`。先配置 `api.transaction_receipt_journal`。写入新记录前，请将读取该文件的实例升级到支持版本 12 的版本。旧版读取器无法识别新记录。核签成功且 `signedEnvelope.bindingPersisted` 为真时，服务已保存链、创世块哈希、报价 ID、交易哈希和兑换绑定。版本 12 还保存核签时的预计收付、nonce、Gas 参数和校验摘要。日志不保存 EVM 签名原文。此步骤不会广播交易，也不会生成节点观测记录。
@@ -200,7 +202,7 @@ Avalanche 的 BTC.b 与 USDT 可经 USDC 构建双向两跳 ExactIn 和 ExactOut
 
 ExactIn 调用 `executeExactIn`，把第一跳实际收到的 USDC 全部投入第二跳。构建时的中间量用于核对报价，执行时按余额增量支付，执行器原有的 USDC 余额须保持不变。任一跳未花完指定输入或最终实收低于 `binding.min_output` 时，整笔回滚。
 
-组合路线也可单独使用上述 `checkLfjFunding`、`checkLfjSimulation`、`checkLfjLatest` 或管理员专用的 `checkLfjSigned`。按报价中的池顺序选用执行器。节点检查包括两座池、工厂、LFJ 实现及三种代币的代码，还会读取 USDC 和 USDT 代理槽并核对实现。成功的仿真须返回与报价一致的卖出量、到账量和退回付款人的 USDC 最小单位数。最后一项见 `lfjSimulation.intermediateSurplus`，跳过仿真时为空。核签会比对相应方法的完整调用数据和最新 nonce。检查结果仅反映单个节点的状态，`ready` 仍为 `false`，不会自动提交交易。
+组合路线也可单独使用上述 `checkLfjFunding`、`checkLfjSimulation`、`checkLfjPreflight`、`checkLfjLatest` 或管理员专用的 `checkLfjSigned`。按报价中的池顺序选用执行器。节点检查包括两座池、工厂、LFJ 实现及三种代币的代码，还会读取 USDC 和 USDT 代理槽并核对实现。成功的仿真须返回与报价一致的卖出量、到账量和退回付款人的 USDC 最小单位数。最后一项见 `lfjSimulation.intermediateSurplus`，跳过仿真时为空。核签会比对相应方法的完整调用数据和最新 nonce。检查结果仅反映单个节点的状态，`ready` 仍为 `false`，不会自动提交交易。
 
 本地回放可用 `xone_simulation::lfj_settlement::reconcile_mixed` 核对单笔签名交易。调用方提供可信的报价绑定、费用上限和本地虚拟机观测。成功时，两池事件和余额变动须与固定快照报价逐项一致，包括 ExactIn 的中间量和最终实收。合约允许在最低到账量以上成交，固定快照核账的判据更严格。回滚时核对费用和 nonce，并确认代币及授权没有变化。该结果无法证明主网收录或终局。
 
