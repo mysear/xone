@@ -46,6 +46,31 @@ fn chain_age_can_only_tighten_baseline_and_quote_limits() {
 }
 
 #[test]
+fn baseline_attempt_budget_only_applies_to_online_rpc_owners() {
+    let service = if env!("CARGO_MANIFEST_DIR").contains("chain-parser-rust") {
+        "chain-parser-rust"
+    } else {
+        "dex-router"
+    };
+    let mut cfg = xone_config::load("../../config/config-test.yaml", service)
+        .unwrap()
+        .config;
+    assert!(serde_json::to_value(&cfg.chains[0])
+        .unwrap()
+        .get("baseline_attempt_budget_ms")
+        .is_none());
+    for ms in [0, 1, 9_223_372_036_854, 9_223_372_036_855, u64::MAX] {
+        cfg.chains[0].baseline_attempt_budget_ms = Some(ms);
+        let result = cfg.validate(service);
+        if service == "chain-parser-rust" && (1..=9_223_372_036_854).contains(&ms) {
+            result.unwrap();
+        } else {
+            assert_eq!(result.unwrap_err().0, "CHAIN_BASELINE_ATTEMPT_BUDGET_INVALID");
+        }
+    }
+}
+
+#[test]
 fn evm_confirmation_policy_rejects_historical_pending_and_unknown_tags() {
     let mut snapshot = xone_config::load(
         concat!(env!("CARGO_MANIFEST_DIR"), "/../../config/config-test.yaml"),
@@ -72,8 +97,10 @@ fn evm_confirmation_policy_rejects_historical_pending_and_unknown_tags() {
         analysis_interval_ms: 0,
         solana_rpc_account_batch_size: None,
         max_state_age_ms: None,
+        baseline_attempt_budget_ms: None,
         solana_capture_execution_accounts: false,
     }];
+    snapshot.config.chains[0].baseline_attempt_budget_ms = Some(5_000);
     for tag in ["latest", "safe", "finalized"] {
         snapshot.config.chains[0].confirmation_tag = tag.into();
         snapshot.config.validate("chain-parser-go").unwrap();

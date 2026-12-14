@@ -42,19 +42,27 @@ func (s *Service) initializeChain(ctx context.Context, chain config.Chain, actor
 		}
 		s.setSession(chain.Key, session)
 	}
+	// Probe readiness and lease/prepared-journal recovery precede collection.
+	// Both identity checks and the subsequent reads share one attempt.
+	attempt := newBaselineAttempt(chain)
 	if a := s.adapters[chain.Key]; a != nil {
+		read, cancel := attempt.limit(ctx)
+		defer cancel()
 		identity := func(observe context.Context) error { return a.Client.VerifyEVM(observe, chain.Key, chain.Genesis) }
 		var err error
 		if s.rawMaintenance != nil {
-			err = s.rawMaintenance.Observe(ctx, chain.Key, RawObserveIdentity, identity)
+			err = s.rawMaintenance.Observe(read, chain.Key, RawObserveIdentity, identity)
 		} else {
-			err = identity(ctx)
+			err = identity(read)
+		}
+		if expired := attempt.check(read); expired != nil {
+			return false, expired
 		}
 		if err != nil {
 			return false, err
 		}
 	}
-	return true, s.reanchor(ctx, chain, false)
+	return true, s.reanchorAttempt(ctx, chain, false, nil, nil, attempt)
 }
 
 // Revocation and writer cleanup are shared by startup and ordinary polling.

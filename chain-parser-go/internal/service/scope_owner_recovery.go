@@ -311,7 +311,7 @@ func (r *currentOwnerRecoverySource) ReleaseBuffer(_ context.Context, b bootstra
 	return r.service.stores[r.chain.Key].ReleaseScopeBuffer(b.ID)
 }
 
-func (s *Service) publishRecoveredScope(ctx context.Context, chain config.Chain, snapshot domain.Snapshot, buffer string, previous domain.SnapshotRef, selection *RuntimeScopeSelection) error {
+func (s *Service) publishRecoveredScope(ctx, owner context.Context, attempt *baselineAttempt, chain config.Chain, snapshot domain.Snapshot, buffer string, previous domain.SnapshotRef, selection *RuntimeScopeSelection) error {
 	store := s.stores[chain.Key]
 	if len(snapshot.Pools) == 0 {
 		return errors.New("EMPTY_POOL_SCOPE")
@@ -327,7 +327,7 @@ func (s *Service) publishRecoveredScope(ctx context.Context, chain config.Chain,
 		stateLimit = 64 << 20
 	}
 	diskLimits := bootstrap.FileScopeLimits{MaxJobs: 1, MaxAccountBytes: budget, MaxRetainedJobs: 64, MaxSnapshotBytes: stateLimit, AttemptLeaseMS: s.cfg.Config.Control.LeaseTTLMS, MaxAuthorityLeaseMS: s.cfg.Config.Control.LeaseTTLMS}
-	backend := &ownerScopeBackend{maintenance: s.rawMaintenance, runtimeGate: s.runtimeScopeGate(ctx, selection, snapshot), fence: fence, ctx: ctx, store: store, session: s.session(chain.Key), snapshot: snapshot}
+	backend := &ownerScopeBackend{maintenance: s.rawMaintenance, runtimeGate: s.runtimeScopeGate(owner, selection, snapshot), fence: fence, ctx: owner, store: store, session: s.session(chain.Key), snapshot: snapshot}
 	if old := s.recovery(chain.Key); old != nil {
 		if e := old.Close(); e != nil {
 			return e
@@ -356,6 +356,9 @@ func (s *Service) publishRecoveredScope(ctx context.Context, chain config.Chain,
 	dependencies := []bootstrap.ScopeDependency{}
 	var total uint64
 	for _, pool := range snapshot.Pools {
+		if err := attempt.check(ctx); err != nil {
+			return err
+		}
 		data, err := json.Marshal(pool)
 		if err != nil {
 			return err
@@ -378,7 +381,8 @@ func (s *Service) publishRecoveredScope(ctx context.Context, chain config.Chain,
 	anchor := bootstrap.ScopeAnchor{Height: ref.Block.Number, Hash: ref.Block.Hash, TimestampMS: ref.Block.TimestampMS, Cursor: ref.JournalSeq}
 	source.candidate = bootstrap.BaselineCandidate{Fence: fence, Anchor: anchor, Source: "owner-current-source:" + chain.Key, Kind: bootstrap.CurrentChainState, PoolIDs: ids, Dependencies: dependencies, AccountHashes: hashes}
 	source.candidate.ContentHash = bootstrap.BaselineHash(source.candidate)
-	controller, e := bootstrap.NewScopeController(bootstrap.ScopeConfig{Fence: fence, Limits: limits, Catalog: catalog, TrustedSources: []string{source.candidate.Source}}, engine, now)
+	scope := baselineScopeStore{ScopeStore: engine, attempt: attempt, owner: owner}
+	controller, e := bootstrap.NewScopeController(bootstrap.ScopeConfig{Fence: fence, Limits: limits, Catalog: catalog, TrustedSources: []string{source.candidate.Source}}, scope, now)
 	if e != nil {
 		return e
 	}
@@ -389,7 +393,7 @@ func (s *Service) publishRecoveredScope(ctx context.Context, chain config.Chain,
 	if e = controller.Recover(ctx, job.ID, source); e != nil {
 		return e
 	}
-	proof, e := engine.OnlineCommit(ctx, job.ID)
+	proof, e := engine.OnlineCommit(owner, job.ID)
 	if e != nil {
 		return e
 	}

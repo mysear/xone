@@ -81,7 +81,7 @@ type Service struct {
 	sessionsMu        sync.RWMutex
 	recoveryMu        sync.Mutex
 	source            SnapshotSource
-	sourceMu          sync.Mutex
+	sourceGate        chan struct{}
 	control           *control.Postgres
 	sessions          map[string]*writerSession
 	cfg               *config.Snapshot
@@ -169,6 +169,7 @@ func newService(cfg *config.Snapshot, source SnapshotSource, controls rpc.BlockH
 	runContext, runCancel := context.WithCancel(context.Background())
 	s := &Service{runContext: runContext, runCancel: runCancel, actors: map[string]*chainActor{}, checkpointContext: checkpointContext, checkpointStop: checkpointStop, checkpointGate: make(chan struct{}, 1), constructedAt: time.Now(), scopeTimings: map[string]*scopeRestoreStats{}, recoveries: map[string]*bootstrap.EmbeddedScopeStore{}, cfg: cfg, source: source, stores: map[string]*reducer.Store{}, adapters: map[string]*evm.Adapter{}, log: observability.New(os.Stdout, "chain-parser-go", cfg.Config.Service.Role, cfg.Release, cfg.PublicHash, cfg.Config.Logging)}
 	s.manualProbes = manualProbes
+	s.sourceGate = make(chan struct{}, 1)
 	s.rawSources = map[string]*rawRecorder{}
 	s.wake = make(chan struct{}, 1)
 	for _, chain := range cfg.Config.Chains {
@@ -365,7 +366,18 @@ func (s *Service) reanchorScope(ctx context.Context, chain config.Chain, fork bo
 	return s.reanchorScopeAt(ctx, chain, fork, requested, nil)
 }
 
-func (s *Service) reanchorScopeAt(ctx context.Context, chain config.Chain, fork bool, requested []string, fixed *domain.BlockRef) (result error) {
+func (s *Service) reanchorScopeAt(ctx context.Context, chain config.Chain, fork bool, requested []string, fixed *domain.BlockRef) error {
+	return s.reanchorAttempt(ctx, chain, fork, requested, fixed, newBaselineAttempt(chain))
+}
+
+func (s *Service) reanchorAttempt(parent context.Context, chain config.Chain, fork bool, requested []string, fixed *domain.BlockRef, attempt *baselineAttempt) (result error) {
+	ctx, cancel := attempt.limit(parent)
+	defer cancel()
+	defer func() {
+		if !attempt.publishing && attempt.check(parent) == errBaselineAttemptBudget {
+			result = errBaselineAttemptBudget
+		}
+	}()
 	// A different chain may already have opened the HTTP service while this
 	// chain is still acquiring its writer. Control requests cannot use the
 	// local-development publication path in the absence of that Kafka lease.
@@ -421,14 +433,27 @@ func (s *Service) reanchorScopeAt(ctx context.Context, chain config.Chain, fork 
 	}
 	finishMetrics := s.startScopeMetrics(chain.Key)
 	defer func() { finishMetrics(result) }()
-	sidecarContext := ctx
+	// Retain the checked finality views for the commit gates and sidecars,
+	// without making their lifetime depend on the acquisition deadline.
+	sidecarContext := parent
+	if beaconView != nil {
+		sidecarContext = evm.WithBeaconExecutionFinality(sidecarContext, beaconView.proof)
+		sidecarContext = context.WithValue(sidecarContext, beaconOwnerKey{}, beaconView)
+	}
+	if parliaView != nil {
+		sidecarContext = context.WithValue(sidecarContext, parliaOwnerKey{}, parliaView)
+	}
+	owner := sidecarContext
 	endCapture := func() {}
 	if s.rawMaintenance != nil {
-		captured, finish, err := s.rawMaintenance.BeginBaselineCapture(ctx, chain.Key)
+		captured, finish, err := s.rawMaintenance.BeginBaselineCapture(owner, chain.Key)
 		if err != nil {
 			return err
 		}
-		ctx = captured
+		owner = captured
+		var stop context.CancelFunc
+		ctx, stop = attempt.limit(owner)
+		defer stop()
 		endCapture = finish
 		defer finish()
 	}
@@ -457,9 +482,17 @@ func (s *Service) reanchorScopeAt(ctx context.Context, chain config.Chain, fork 
 	var snapshot domain.Snapshot
 	if s.source != nil {
 		var e error
-		s.sourceMu.Lock()
+		select {
+		case s.sourceGate <- struct{}{}:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		if e = attempt.check(ctx); e != nil {
+			<-s.sourceGate
+			return e
+		}
 		snapshot, e = s.source(ctx, chain)
-		s.sourceMu.Unlock()
+		<-s.sourceGate
 		if e != nil {
 			return e
 		}
@@ -562,15 +595,23 @@ func (s *Service) reanchorScopeAt(ctx context.Context, chain config.Chain, fork 
 	if e := s.verifyRuntimeAnchor(ctx, chain, snapshot.Reference.Block); e != nil {
 		return e
 	}
+	if e := attempt.check(ctx); e != nil {
+		return e
+	}
 	if w := s.session(chain.Key); w != nil {
-		if e := w.baseline(ctx, &snapshot, fork); e != nil {
+		// Generation allocation has its own bounded PG operation. Its elapsed
+		// time still counts against the same acquisition deadline.
+		if e := w.baseline(owner, &snapshot, fork); e != nil {
+			return e
+		}
+		if e := attempt.check(ctx); e != nil {
 			return e
 		}
 	}
 	if e := s.bindParliaSnapshot(ctx, &snapshot); e != nil {
 		return e
 	}
-	if e := s.publishRecoveredScope(ctx, chain, snapshot, buffer, old, selection); e != nil {
+	if e := s.publishRecoveredScope(ctx, owner, attempt, chain, snapshot, buffer, old, selection); e != nil {
 		return e
 	}
 	endCapture()

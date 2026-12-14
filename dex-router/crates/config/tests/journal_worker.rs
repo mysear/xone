@@ -26,6 +26,7 @@ fn continuous_analytics_is_explicit_go_only_read_only_journal_role() {
             analysis_interval_ms: 60000,
             solana_rpc_account_batch_size: None,
             max_state_age_ms: None,
+            baseline_attempt_budget_ms: None,
             solana_capture_execution_accounts: false,
         }];
         config.service.mode = mode.into();

@@ -48,6 +48,41 @@ mod chain_workers;
 pub type SnapshotSource = Arc<dyn Fn(&Chain) -> Result<Snapshot> + Send + Sync>;
 const MAX_HISTORY_GAP_ARCHIVE_BYTES: usize = 8 << 20;
 
+#[derive(Clone, Copy)]
+struct BaselineDeadline {
+    rpc: tokio::time::Instant,
+    attempt: Option<tokio::time::Instant>,
+}
+
+impl BaselineDeadline {
+    fn new(rpc_ms: u64, attempt_ms: Option<u64>) -> Self {
+        let now = tokio::time::Instant::now();
+        Self {
+            rpc: now + Duration::from_millis(rpc_ms),
+            attempt: attempt_ms.map(|ms| now + Duration::from_millis(ms)),
+        }
+    }
+
+    fn rpc_deadline(self) -> tokio::time::Instant {
+        self.attempt.map_or(self.rpc, |end| end.min(self.rpc))
+    }
+
+    fn rpc_timeout(self) -> xone_domain::Error {
+        if self.attempt.is_some_and(|end| end <= self.rpc) {
+            err("BASELINE_ATTEMPT_BUDGET_EXCEEDED")
+        } else {
+            err("BASELINE_DEADLINE")
+        }
+    }
+
+    fn check_attempt(self) -> Result<()> {
+        if self.attempt.is_some_and(|end| tokio::time::Instant::now() >= end) {
+            return Err(err("BASELINE_ATTEMPT_BUDGET_EXCEEDED"));
+        }
+        Ok(())
+    }
+}
+
 fn verify_archive_page(
     page: &crate::store::LedgerPage,
     pin: &crate::store::LedgerPin,
@@ -463,13 +498,31 @@ impl Parser {
         Ok(())
     }
     pub async fn reanchor(&self, chain: &Chain, startup: bool) -> Result<()> {
+        // A caller may narrow the RPC provider set or request a shorter
+        // attempt. Its copy of the chain cannot lift the owner's deadline.
+        let configured = self
+            .config
+            .config
+            .chains
+            .iter()
+            .find(|item| item.key == chain.key)
+            .ok_or_else(|| err("UNKNOWN_CHAIN"))?;
+        if let Some(ms) = chain.baseline_attempt_budget_ms {
+            if !(1..=xone_config::MAX_BASELINE_ATTEMPT_BUDGET_MS).contains(&ms) {
+                return Err(err("CHAIN_BASELINE_ATTEMPT_BUDGET_INVALID"));
+            }
+        }
         let gate = self
             .chain_actors
             .get(&chain.key)
             .ok_or_else(|| err("UNKNOWN_CHAIN"))?;
         let actor = gate.clone().lock_owned().await;
         let parser = self.clone();
-        let chain = chain.clone();
+        let mut chain = chain.clone();
+        if let Some(limit) = configured.baseline_attempt_budget_ms {
+            let requested = chain.baseline_attempt_budget_ms.unwrap_or(limit);
+            chain.baseline_attempt_budget_ms = Some(requested.min(limit));
+        }
         spawn_owned_scope_recovery(actor, async move {
             parser.reanchor_locked(&chain, startup).await
         })
@@ -519,8 +572,11 @@ impl Parser {
             previous =
                 finalized_rpc_floor(previous, writer.as_ref().and_then(Writer::committed_floor))?;
         }
-        let deadline = tokio::time::Instant::now()
-            + Duration::from_millis(self.config.config.journal.request_timeout_ms);
+        // Finish durable recovery before starting a fresh source attempt.
+        let deadline = BaselineDeadline::new(
+            self.config.config.journal.request_timeout_ms,
+            chain.baseline_attempt_budget_ms,
+        );
         let mut snapshot: Snapshot = if let Some(source) = &self.source {
             source(chain)?
         } else {
@@ -528,11 +584,13 @@ impl Parser {
                 .await?
         };
         self.check_startup_open()?;
+        deadline.check_attempt()?;
         snapshot.validate(&chain.owner_service, chain.assignment_version)?;
         if snapshot.reference.block.chain_key != chain.key {
             return Err(err("BASELINE_WRONG_CHAIN"));
         }
         self.check_rpc_baseline(&snapshot, previous.as_ref().filter(|_| finalized), None)?;
+        deadline.check_attempt()?;
         if let Some(pg) = authority {
             self.confirm_rpc_takeover_anchor(pg, chain, &mut previous, &mut snapshot, deadline)
                 .await?;
@@ -566,6 +624,9 @@ impl Parser {
                 });
             }
         }
+        // Late synchronous decoding or history checks cannot admit a snapshot.
+        // Once admitted, never drop a commit future on an acquisition timeout.
+        deadline.check_attempt()?;
         self.commit_snapshot(chain, snapshot, startup, None).await?;
         Ok(())
     }
@@ -650,8 +711,9 @@ impl Parser {
         &self,
         chain: &Chain,
         previous: Option<&BlockRef>,
-        deadline: tokio::time::Instant,
+        budget: BaselineDeadline,
     ) -> Result<Snapshot> {
+        let deadline = budget.rpc_deadline();
         let mut stop = self.stream_stop.subscribe();
         tokio::select! {
             biased;
@@ -665,7 +727,7 @@ impl Parser {
                     Some(deadline),
                     |snapshot, parent| self.check_rpc_baseline(snapshot, previous, parent),
                 ),
-            ) => result.map_err(|_| err("BASELINE_DEADLINE"))?,
+            ) => result.map_err(|_| budget.rpc_timeout())?,
         }
     }
 
@@ -753,15 +815,20 @@ impl Parser {
         chain: &Chain,
         previous: &mut Option<BlockRef>,
         snapshot: &mut Snapshot,
-        deadline: tokio::time::Instant,
+        deadline: BaselineDeadline,
     ) -> Result<()> {
         let mut writer = self.writers[&chain.key].lock().await;
         if writer.is_some() {
             return Ok(());
         }
-        let rpc_remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        deadline.check_attempt()?;
+        let rpc_remaining = deadline.rpc.saturating_duration_since(tokio::time::Instant::now());
         let mut opened = self.open_snapshot_writer(pg, chain).await?;
         let result = async {
+            // Writer reconciliation can durably apply prepared records. Charge
+            // the elapsed time without cancelling that work or extending the
+            // absolute attempt deadline for the second provider selection.
+            deadline.check_attempt()?;
             let actual = finalized_rpc_floor(previous.clone(), opened.committed_floor())?;
             if actual != *previous {
                 if let Some(floor) = actual
@@ -778,13 +845,17 @@ impl Parser {
                         .select_rpc_baseline(
                             chain,
                             Some(floor),
-                            tokio::time::Instant::now() + rpc_remaining,
+                            BaselineDeadline {
+                                rpc: tokio::time::Instant::now() + rpc_remaining,
+                                ..deadline
+                            },
                         )
                         .await?;
                 }
                 *previous = actual;
             }
             self.check_rpc_baseline(snapshot, previous.as_ref(), None)?;
+            deadline.check_attempt()?;
             self.check_startup_open()
         }
         .await;

@@ -32,6 +32,10 @@ GET /internal/chains/{chain}/baseline、/status、/journal?after={seq} 提供own
 
 ## 环境配置与调试
 
+在线 RPC 解析器可在每个 Solana 链配置中设置 `baseline_attempt_budget_ms`。例如，设为 `2000` 时，一轮 HEAD_FIRST 基线采集最多占用 2 秒的 RPC 预算。该值只能收紧已有时限。省略时沿用原有时限，显式填写时须为正整数毫秒。Yellowstone 流使用自己的恢复规则，不接受该选项。
+
+主备 RPC 切换共用本轮预算。超出配置的采集预算时返回 `BASELINE_ATTEMPT_BUDGET_EXCEEDED`，迟到的快照不得发布。恢复持久写入及已开始的提交仍保留原有的事务和租约约束。
+
 `config` 只有 `config-dev.yaml`、`config-test.yaml`、`config-prod.yaml` 三个完整配置文件，不使用 manifest、配置版本、文件清单或文件摘要。`make run CONFIG=config/config-test.yaml` 可选择环境；`--check-config` 只校验所选文件，不连接数据源。
 
 开发配置连接 Solana 官方主网 RPC 与 Pocket Network，在 finalized 账户响应的 context slot 读取区块，解码已固定程序版本的 Raydium CPMM 池。服务监听本机 8092 端口。测试配置供本地回归使用。生产模板需要填写 RPC、Kafka、控制面及认证参数，并挂载证书。 [生产连接配置](../README.md#kafka--postgresql-集成)

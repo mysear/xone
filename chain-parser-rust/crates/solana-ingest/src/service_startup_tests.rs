@@ -362,6 +362,123 @@ async fn rust_slow_rpc_allows_peer_start_and_commit_and_bounds_pending_work() {
 }
 
 #[tokio::test]
+async fn baseline_attempt_budget_is_per_chain_and_renews_on_retry() {
+    let (mut slow, paused, slow_task) = provider("budget-slow", 3, 70).await;
+    let (peer, _, peer_task) = provider("budget-peer", 0, 72).await;
+    slow.baseline_attempt_budget_ms = Some(750);
+    let (mut cfg, path) = configuration(vec![slow.clone(), peer.clone()]);
+    cfg.config.journal.request_timeout_ms = 10_000;
+    let parser = Parser::new(cfg).unwrap();
+    parser.start().await.unwrap();
+    // Startup returns on the first healthy chain. The slower worker records
+    // its own timeout independently, before it can be retried by tick.
+    let before = parser.current(&peer.key).unwrap();
+    wait_until(|| parser.pending_start(&slow.key)).await;
+    assert_eq!(
+        parser.pending_starts.lock().unwrap()[&slow.key],
+        "BASELINE_ATTEMPT_BUDGET_EXCEEDED"
+    );
+    assert!(paused.genesis_calls.load(Ordering::Acquire) > 0);
+    assert!(parser.current(&slow.key).is_err());
+    assert!(parser.stores[&slow.key]
+        .lock()
+        .unwrap()
+        .journal(0, 10)
+        .unwrap()
+        .is_empty());
+    paused.fault.store(0, Ordering::Release);
+    paused.resume.add_permits(1);
+    parser.tick().await;
+    assert_eq!(parser.current(&peer.key).unwrap(), before);
+    assert_eq!(parser.current(&slow.key).unwrap().reference.online_generation, 1);
+    assert!(!parser.pending_start(&slow.key));
+    parser.close().await;
+    slow_task.abort();
+    peer_task.abort();
+    drop(parser);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[tokio::test]
+async fn baseline_attempt_budget_rejects_late_success_before_commit() {
+    let mut chain = xone_config::load("../../config/config-test.yaml", "chain-parser-rust")
+        .unwrap()
+        .config
+        .chains
+        .remove(0);
+    let (mut cfg, path) = configuration(vec![chain.clone()]);
+    cfg.config.chains[0].baseline_attempt_budget_ms = Some(1);
+    let source = Arc::new(|_: &Chain| {
+        std::thread::sleep(Duration::from_millis(10));
+        Ok(crate::owner_baseline::snapshot(now_ms()))
+    });
+    let parser = Parser::with_source(cfg, Some(source)).unwrap();
+    assert_eq!(
+        parser.start().await.unwrap_err().0,
+        "BASELINE_ATTEMPT_BUDGET_EXCEEDED"
+    );
+    for requested in [None, Some(60_000)] {
+        chain.baseline_attempt_budget_ms = requested;
+        assert_eq!(
+            parser.reanchor(&chain, false).await.unwrap_err().0,
+            "BASELINE_ATTEMPT_BUDGET_EXCEEDED"
+        );
+    }
+    for invalid in [0, u64::MAX] {
+        chain.baseline_attempt_budget_ms = Some(invalid);
+        assert_eq!(
+            parser.reanchor(&chain, false).await.unwrap_err().0,
+            "CHAIN_BASELINE_ATTEMPT_BUDGET_INVALID"
+        );
+    }
+    assert!(parser.current(&chain.key).is_err());
+    assert!(parser.stores[&chain.key]
+        .lock()
+        .unwrap()
+        .journal(0, 10)
+        .unwrap()
+        .is_empty());
+    parser.close().await;
+    drop(parser);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[tokio::test]
+async fn baseline_attempt_budget_reanchor_accepts_a_shorter_deadline() {
+    let (mut chain, _, task) = provider("budget-request", 3, 70).await;
+    chain.baseline_attempt_budget_ms = Some(10_000);
+    let (mut cfg, path) = configuration(vec![chain.clone()]);
+    cfg.config.journal.request_timeout_ms = 5_000;
+    let parser = Parser::new(cfg).unwrap();
+    chain.baseline_attempt_budget_ms = Some(100);
+    assert_eq!(
+        parser.reanchor(&chain, false).await.unwrap_err().0,
+        "BASELINE_ATTEMPT_BUDGET_EXCEEDED"
+    );
+    assert!(parser.current(&chain.key).is_err());
+    parser.close().await;
+    task.abort();
+    drop(parser);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn baseline_attempt_budget_never_extends_rpc_and_survives_takeover() {
+    for configured in [None, Some(5_000)] {
+        let budget = BaselineDeadline::new(100, configured);
+        assert_eq!(budget.rpc_deadline(), budget.rpc);
+        assert_eq!(budget.rpc_timeout().0, "BASELINE_DEADLINE");
+    }
+    let initial = BaselineDeadline::new(5_000, Some(100));
+    let second = BaselineDeadline {
+        rpc: initial.rpc + Duration::from_secs(2),
+        ..initial
+    };
+    assert_eq!(second.rpc_deadline(), initial.rpc_deadline());
+    assert_eq!(second.rpc_timeout().0, "BASELINE_ATTEMPT_BUDGET_EXCEEDED");
+}
+
+#[tokio::test]
 async fn rust_partial_startup_isolates_rpc_failure_in_both_orders_and_tick_recovers() {
     for fault in [1, 2] {
         for failed_first in [true, false] {

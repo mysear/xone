@@ -50,6 +50,10 @@ history:
 
 ## 环境配置与调试
 
+在线 RPC 解析器可在每个 EVM 链配置中设置 `baseline_attempt_budget_ms`。例如，设为 `15000` 时，一次 HEAD_FIRST 基线采集共用 15 秒。启动时从首次链身份核验开始计时，运行中从重新选取基线开始。切换数据源、重试和状态验证均沿用本次截止时间。省略时沿用原有时限，显式填写时须为正整数毫秒。
+
+初始探测等待和写入会话恢复先行完成。达到采集时限后返回 `BASELINE_ATTEMPT_BUDGET_EXCEEDED`，迟到的结果不得提交。父请求和租约原有的限制仍然有效。写入代次分配及已开始的持久提交沿用各自的超时规则。采集时限不改变状态新鲜度、最终性和就绪条件。
+
 `config` 只有 `config-dev.yaml`、`config-test.yaml`、`config-prod.yaml` 三个完整配置文件，不使用 manifest、配置版本、文件清单或文件摘要。`make run CONFIG=config/config-test.yaml` 可选择环境；`--check-config` 只校验所选文件，不连接数据源。
 
 开发配置通过 MEV Blocker 和 PublicNode 连接 Ethereum 主网，以 finalized 块锚定 Uniswap V2 DAI/WETH 池，核验正文、回执和状态证明。服务监听本机 8091 端口，测试配置供本地回归使用。部署时需填写真实 RPC、Kafka 和 PostgreSQL 地址，并挂载认证材料。PostgreSQL 的 DSN secret 须显式包含 `sslmode=verify-full`、`sslrootcert`、`sslcert` 和 `sslkey`。客户端在 PostgreSQL 启动认证前完成 TLS 握手，验证服务端证书和主机名，并要求服务端请求客户端证书。Kafka 使用 `security_protocol=SSL` 及 `tls_ca_file`、`tls_cert_file`、`tls_key_file`，broker 需强制验证客户端证书。`--check-config` 会读取证书和私钥，检查证书格式与密钥匹配情况。

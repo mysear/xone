@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 	"unicode"
 
 	"gopkg.in/yaml.v3"
@@ -442,7 +443,8 @@ type Chain struct {
 	ReorgWindow            uint64                `json:"auto_reorg_window"`
 	MaxStateAgeMS          *uint64               `json:"max_state_age_ms,omitempty"`
 
-	SolanaRPCAccountBatchSize *int `json:"solana_rpc_account_batch_size,omitempty"`
+	BaselineAttemptBudgetMS   *uint64 `json:"baseline_attempt_budget_ms,omitempty"`
+	SolanaRPCAccountBatchSize *int    `json:"solana_rpc_account_batch_size,omitempty"`
 }
 type Config struct {
 	Control    Control    `json:"control"`
@@ -872,6 +874,14 @@ func (c Config) Validate(expected string) error {
 	for _, ch := range c.Chains {
 		if age := ch.MaxStateAgeMS; age != nil && (*age == 0 || *age > 315360000000) {
 			return errors.New("CHAIN_MAX_STATE_AGE_INVALID")
+		}
+		if budget := ch.BaselineAttemptBudgetMS; budget != nil {
+			owner := expected == "chain-parser-go" && strings.HasPrefix(ch.Key, "evm:") ||
+				expected == "chain-parser-rust" && strings.HasPrefix(ch.Key, "solana:")
+			if !owner || ch.Owner != expected || c.Service.Role != "online" || c.Service.Mode != "rpc" ||
+				*budget == 0 || *budget > math.MaxInt64/uint64(time.Millisecond) {
+				return errors.New("CHAIN_BASELINE_ATTEMPT_BUDGET_INVALID")
+			}
 		}
 		if size := ch.SolanaRPCAccountBatchSize; size != nil &&
 			(!strings.HasPrefix(ch.Key, "solana:") || ch.Confirmation != "finalized" || *size < 2 || *size > 100) {
@@ -1633,7 +1643,7 @@ func requireConfigFields(doc map[string]any) error {
 		}
 	}
 	// encoding/json matches keys case-insensitively. A second spelling must
-	// not replace a validated chain list or clear a configured age limit.
+	// not replace a validated chain list or clear a configured limit.
 	for section := range doc {
 		if section != "chains" && strings.EqualFold(section, "chains") {
 			return errors.New("CONFIG_CHAINS_TYPE")
@@ -1651,6 +1661,17 @@ func requireConfigFields(doc map[string]any) error {
 		for key, value := range m {
 			if strings.EqualFold(key, "max_state_age_ms") && (key != "max_state_age_ms" || value == nil) {
 				return errors.New("CHAIN_MAX_STATE_AGE_INVALID")
+			}
+			if strings.EqualFold(key, "baseline_attempt_budget_ms") {
+				// JSON remarshal would otherwise turn YAML 1.0 into an integer.
+				if key != "baseline_attempt_budget_ms" {
+					return errors.New("CHAIN_BASELINE_ATTEMPT_BUDGET_INVALID")
+				}
+				switch value.(type) {
+				case int, int64, uint64:
+				default:
+					return errors.New("CHAIN_BASELINE_ATTEMPT_BUDGET_INVALID")
+				}
 			}
 		}
 		for _, key := range []string{"key", "owner_service", "assignment_version", "genesis_hash", "rpc_urls", "pools", "confirmation_tag", "auto_reorg_window"} {

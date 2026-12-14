@@ -20,6 +20,19 @@ fn stream() -> serde_json::Value {
         "manifest_directory":"bank-manifests","catalog_file":"admitted-catalog.json"})
 }
 #[test]
+fn stream_owner_rejects_rpc_baseline_attempt_budget() {
+    let mut v = configured();
+    let chain = v["chains"][0]["key"].as_str().unwrap().to_owned();
+    v["yellowstone"] = json!({chain:stream()});
+    v["chains"][0]["baseline_attempt_budget_ms"] = json!(500);
+    let config: Config = serde_json::from_value(v).unwrap();
+    assert_eq!(
+        config.validate("chain-parser-rust").unwrap_err().0,
+        "CHAIN_BASELINE_ATTEMPT_BUDGET_INVALID"
+    );
+}
+
+#[test]
 fn normal_config_consumes_public_yellowstone_without_token() {
     let mut v = configured();
     let chain = v["chains"][0]["key"].as_str().unwrap().to_owned();

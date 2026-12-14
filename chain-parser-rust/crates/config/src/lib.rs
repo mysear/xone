@@ -29,6 +29,10 @@ use std::{
     path::{Path, PathBuf},
 };
 use xone_domain::{err, hash, validate_chain, Amount, Result};
+
+// Largest whole millisecond duration supported by both owner runtimes.
+pub const MAX_BASELINE_ATTEMPT_BUDGET_MS: u64 = 9_223_372_036_854;
+
 macro_rules! config_struct {($name:ident {$($f:ident:$ty:ty),* $(,)?})=>{#[derive(Clone,Debug,Serialize,Deserialize)] #[serde(deny_unknown_fields)] pub struct $name {$(pub $f:$ty),*}};}
 config_struct!(Service {
     name: String,
@@ -768,6 +772,8 @@ pub struct Chain {
     pub solana_rpc_account_batch_size: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_state_age_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_attempt_budget_ms: Option<u64>,
     /// Resolved from the admitted Yellowstone catalog.
     #[serde(skip)]
     pub solana_capture_execution_accounts: bool,
@@ -1356,6 +1362,16 @@ fn check_role_schema(value: &serde_json::Value, expected: &str) -> Result<()> {
     if value["chains"].as_array().is_some_and(|chains| {
         chains.iter().any(|chain| {
             chain
+                .get("baseline_attempt_budget_ms")
+                .is_some_and(|value| !value.is_u64())
+        })
+    }) {
+        return Err(err("CHAIN_BASELINE_ATTEMPT_BUDGET_INVALID"));
+    }
+
+    if value["chains"].as_array().is_some_and(|chains| {
+        chains.iter().any(|chain| {
+            chain
                 .get("max_state_age_ms")
                 .is_some_and(serde_json::Value::is_null)
         })
@@ -1448,6 +1464,19 @@ fn check_role_schema(value: &serde_json::Value, expected: &str) -> Result<()> {
 mod role_schema_tests {
     use super::check_role_schema;
     use serde_json::json;
+
+    #[test]
+    fn baseline_attempt_budget_requires_an_unsigned_integer() {
+        for value in [json!(null), json!("1"), json!(-1), json!(1.0), json!(true)] {
+            let document = json!({"chains": [{}, {"baseline_attempt_budget_ms": value}]});
+            assert_eq!(
+                check_role_schema(&document, "chain-parser-rust")
+                    .unwrap_err()
+                    .0,
+                "CHAIN_BASELINE_ATTEMPT_BUDGET_INVALID"
+            );
+        }
+    }
 
     #[test]
     fn explicit_null_chain_age_does_not_disable_the_limit() {
@@ -2451,6 +2480,23 @@ impl Config {
         }
         let mut seen = std::collections::BTreeSet::new();
         for c in &self.chains {
+            if let Some(ms) = c.baseline_attempt_budget_ms {
+                let rpc_owner = match expected {
+                    "chain-parser-go" => c.key.starts_with("evm:"),
+                    "chain-parser-rust" => {
+                        c.key.starts_with("solana:") && !self.yellowstone.contains_key(&c.key)
+                    }
+                    _ => false,
+                };
+                if !(1..=MAX_BASELINE_ATTEMPT_BUDGET_MS).contains(&ms)
+                    || self.service.role != "online"
+                    || self.service.mode != "rpc"
+                    || c.owner_service != expected
+                    || !rpc_owner
+                {
+                    return Err(err("CHAIN_BASELINE_ATTEMPT_BUDGET_INVALID"));
+                }
+            }
             if c.max_state_age_ms
                 .is_some_and(|age| !(1..=315_360_000_000).contains(&age))
             {
