@@ -49,7 +49,7 @@
         <label class="auto-refresh v3-template" hidden><input id="directV2Choice" type="checkbox" /> 使用 DirectV2 单池执行器（可选钱包复查和仅签名）。不选时使用原路由器。</label>
         <fieldset id="evmFeeOptions" hidden><legend>EVM交易费用上限</legend><label>Gas上限<input id="evmGasLimit" value="500000" inputmode="numeric" /></label><label>最高Gas单价（wei）<input id="evmMaxFee" value="3000000000" inputmode="numeric" /></label><label>优先费上限（wei）<input id="evmPriorityFee" value="1000000000" inputmode="numeric" /></label><label>最高网络费预算（wei）<input id="evmFeeBudget" value="1500000000000000" inputmode="numeric" /></label></fieldset><label>输入账户（可选：Token 默认 ATA，原生 SOL 默认用户）<input id="sourceAccount" autocomplete="off" /></label><label>输出账户（可选：Token 默认 ATA，原生 SOL 默认用户）<input id="destinationAccount" autocomplete="off" /></label><label class="auto-refresh"><input id="createDestinationAta" type="checkbox" /> 缺失收款 ATA 时加入创建指令（按 Token 扩展计租金）</label><label class="auto-refresh"><input id="wrapSourceSol" type="checkbox" /> 输入为 WSOL 时用 SOL 补足余额</label><label class="auto-refresh"><input id="refundWrappedSource" type="checkbox" /> 用独立临时WSOL输入账户，兑换后收回余量和租金</label><label class="auto-refresh"><input id="unwrapDestinationSol" type="checkbox" /> 将本次收到的WSOL解包为SOL（调用方即收款方）</label><label class="auto-refresh"><input id="simulatePreparation" type="checkbox" /> 只读模拟并核对实际到账</label>
         <fieldset id="evmApprovalPanel" hidden>
-          <legend>卖币授权不足 · 独立授权调用</legend>
+          <legend id="evmApprovalLegend">卖币授权不足 · 独立授权调用</legend>
           <p class="details">复查会请求连接付款账户，并将授权调用发给钱包节点做只读模拟。页面不签名、不广播。授权允许指定合约转走代币，报价过期不会撤销授权。</p>
           <button id="evmApprovalCheck" type="button" class="secondary" disabled>用钱包节点复查授权</button>
           <p id="evmApprovalStatus" class="details" role="status"></p>

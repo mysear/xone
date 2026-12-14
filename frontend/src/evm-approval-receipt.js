@@ -28,8 +28,10 @@ export function validateApprovalPackage(pkg){
     preparationHash,bindingHash,executionAdapterVersion,blockHash,blockNumber,expiresAtMs}=pkg;
   const direct=executionAdapterVersion==='direct-v2/1';
   const router=executionAdapterVersion==='uniswap-v2-router02/1.1.0-beta.0';
+  const v3=executionAdapterVersion==='uniswap-v3-swap-router/2';
   verify(direct?['evm:56','evm:10','evm:8453'].includes(chainKey):
     router?['evm:1','evm:31337'].includes(chainKey):
+    v3?chainKey==='evm:1':
       executionAdapterVersion==='pancake-v3/bsc-official-swap-router-single-1' && chainKey==='evm:56' &&
       spender==='0x1b81d678ffb9c0263b24a97847620c99d213eb14');
   verify([owner,token,spender].every(address) && new Set([owner,token,spender]).size===3 &&

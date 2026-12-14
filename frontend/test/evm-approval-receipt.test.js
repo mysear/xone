@@ -20,6 +20,25 @@ const file=process.env.XONE_APPROVAL_RECEIPT_INPUT;
 const review=(node,pkg,previous)=>reviewApprovalReceipt(node,pkg,node.hash,()=>true,previous);
 const witness=(a,b,pkg,previous=null,finalized=true)=>
   reviewApprovalWitness(a,b,pkg,a.hash,()=>true,previous,finalized);
+test('standard V3 external approvals bind Ethereum reset and grant calls',{skip:!file},async()=>{
+  const {approval,ledger}=await import('./evm-approval-receipt-fixture.mjs');
+  const executionAdapterVersion='uniswap-v3-swap-router/2';
+  const grant={...approval(1),executionAdapterVersion};
+  const reset={...grant,action:'RESET',amount:'0',observedAllowance:'88',
+    transaction:{...grant.transaction,data:grant.transaction.data.slice(0,-64)+'0'.repeat(64)}};
+  for(const pkg of [reset,grant]){
+    const result=await witness(ledger(pkg),ledger(pkg),pkg);
+    assert.equal(result.status,'SUCCESS');
+    assert.equal(result.blockAllowance,pkg.amount);
+    assert.equal(result.currentAllowance,pkg.amount);
+    const reverted=await review(ledger(pkg,'revert'),pkg);
+    assert.equal(reverted.status,'REVERTED');
+    assert.equal(reverted.currentAllowance,pkg.observedAllowance);
+    await assert.rejects(review(ledger(pkg,'spender'),pkg));
+  }
+  for(const network of [31337,56,10,8453])
+    assert.throws(()=>validateApprovalPackage({...approval(network),executionAdapterVersion}));
+});
 test('all 24 browser approvals bind signed calls and require a known token deployment',{skip:!file},async()=>{
   const {approval,ledger}=await import('./evm-approval-receipt-fixture.mjs');
   const {baseTokens}=await import('./direct-v2-codes.js');

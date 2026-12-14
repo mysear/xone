@@ -1,11 +1,13 @@
 // Only an in-process Ganache test ledger may sign or mine here. The two
 // read-only adapters share that ledger. The finalized tag is controlled.
 import assert from 'node:assert/strict';
-import {readFile} from 'node:fs/promises';
+import {mkdir,readFile,writeFile} from 'node:fs/promises';
+import {join} from 'node:path';
 import {createRequire} from 'node:module';
-import {reviewV3Receipt,reviewV3Witness,signV3Template,verifyV3WalletTemplate} from '../src/evm-wallet.js';
+import {reviewV3Approval,reviewV3Receipt,reviewV3Witness,signV3Template,verifyV3WalletTemplate} from '../src/evm-wallet.js';
+import {validateApprovalPackage} from '../src/evm-approval-receipt.js';
 import {v3BroadcastAllowed} from '../src/v3-policy.js';
-import {v3BuildMatches} from '../src/model.js';
+import {encodeTransactionTemplate,v3BuildMatches} from '../src/model.js';
 import {evmHeaderHash} from '../src/evm-block-roots.js';
 import {hash} from './build-fixture.js';
 import {canonicalGanacheBlock} from './ganache-receipts.mjs';
@@ -158,6 +160,95 @@ export async function checkPortableV3Wallet({g,build,quote,chain,mine}){
   const sign=wallet=>signV3Template(wallet,build,quote,chain,current);
   const addresses=new Set([from,to,build.executor.factory,...Object.keys(build.codeDependencies)]);
   const head=await block('latest');
+  async function checkApproval(action){
+    const limit=BigInt(build.approvalForMaximumInput.requiredInput);
+    const observed=action==='RESET'?limit-1n:0n;
+    const amount=action==='RESET'?0n:limit;
+    const snap=await rpc('evm_snapshot');
+    try{
+      // Change only the live allowance. The build and historical approval
+      // stay untouched, including the payer's swap nonce.
+      if(action!=='SUFFICIENT')
+        await rpc('evm_setAccountStorageAt',sellToken,allowanceKey,utils.hexZeroPad(hex(observed),32));
+      let live=await block('latest');
+      const reads=[],proofs=new Set();
+      const peer=node({preflight:true,inspectProof:(_,address,hash)=>{
+        assert.equal(hash,live.hash);
+        proofs.add(address);
+      }});
+      const provider={async request({method,params=[]}){
+        const row={method,params};
+        reads.push(row);
+        if(method==='eth_call')assert.equal(params[0].to,sellToken);
+        try{
+          row.result=await peer.request({method,params});
+          return row.result;
+        }catch(error){
+          assert.equal(error.code,-32000);
+          row.error={code:error.code,message:error.message};
+          throw error;
+        }
+      }};
+      const review=(wallet,before)=>reviewV3Approval(wallet,build,quote,chain,current,before);
+      const approval=await review(provider);
+      assert.deepEqual(proofs,addresses);
+      if(action==='SUFFICIENT')assert.equal(approval,null);
+      else{
+        assert.deepEqual(validateApprovalPackage(approval),approval);
+        assert.equal(approval.action,action);
+        assert.equal(approval.preparationHash,build.buildHash);
+        assert.equal(approval.bindingHash,build.bindingHash);
+        assert.equal(approval.executionAdapterVersion,build.executionAdapterVersion);
+        assert.equal(approval.observedAllowance,String(observed));
+        assert.equal(approval.requiredInput,String(limit));
+        assert.equal(approval.amount,String(amount));
+        assert.equal(approval.blockHash,live.hash);
+        const abi=new utils.Interface(['function approve(address,uint256) returns (bool)']);
+        const data=abi.encodeFunctionData('approve',[to,amount]);
+        assert.deepEqual(approval.transaction,{from,to:sellToken,value:'0x0',data,chainId:'0x1'});
+        const before={number:approval.blockNumber,hash:approval.blockHash};
+        assert.deepEqual(await review(provider,before),approval);
+        assert.equal(reads.filter(r=>r.result && r.method==='eth_call' && r.params[0].data===data).length,2);
+        await assert.rejects(review(peer,{...before,hash:head.hash}));
+        for(const fault of ['allowance','simulation']){
+          let changed=false;
+          await assert.rejects(review({async request(req){
+            const result=await peer.request(req);
+            if(req.method==='eth_call' && req.params[0].data===(fault==='simulation'?data:allowanceCall)){
+              changed=true;
+              return utils.hexZeroPad(hex(fault==='simulation'?0n:observed+1n),32);
+            }
+            return result;
+          }}));
+          assert(changed);
+        }
+      }
+      const dir=process.env.XONE_V3_APPROVAL_FIXTURES;
+      if(dir && sellToken<buyToken){
+        await mkdir(dir,{recursive:true});
+        await writeFile(join(dir,quote.kind+'-'+action+'.json'),
+          encodeTransactionTemplate({quote,build,chain,reads,approval}),{flag:'wx'});
+        if(quote.kind==='EXACT_OUT' && action==='RESET'){
+          // Another transaction has satisfied the limit. Prove the new state
+          // at a child of the reviewed head, keeping the original swap nonce.
+          await rpc('evm_setAccountStorageAt',sellToken,allowanceKey,utils.hexZeroPad(hex(limit),32));
+          live=await block('latest');
+          assert.equal(live.parentHash,approval.blockHash);
+          assert.equal(BigInt(live.number),BigInt(approval.blockNumber)+1n);
+          reads.length=0;
+          proofs.clear();
+          const next=await review(provider,{number:approval.blockNumber,hash:approval.blockHash});
+          assert.equal(next,null);
+          assert.deepEqual(proofs,addresses);
+          await writeFile(join(dir,'EXACT_OUT-CHANGED.json'),
+            encodeTransactionTemplate({quote,build,chain,reads,approval:next}),{flag:'wx'});
+        }
+      }
+    }finally{
+      assert(await rpc('evm_revert',snap));
+      assert.equal((await block('latest')).hash,head.hash);
+    }
+  }
   let prompts=0;
   const proofReads=[new Set(),new Set()];
   const wallet=node({preflight:true,onSign:()=>assert.equal(++prompts,1),inspectProof:(proof,address,hash)=>{
@@ -165,6 +256,7 @@ export async function checkPortableV3Wallet({g,build,quote,chain,mine}){
     proofReads[prompts].add(address);
   }});
   if(id===1){
+    for(const action of ['SUFFICIENT','RESET','APPROVE'])await checkApproval(action);
     const checked=await verifyV3WalletTemplate(wallet,build,quote,chain,current);
     assert.equal(checked.hash,head.hash);
     assert.deepEqual(proofReads[0],addresses);
