@@ -49,6 +49,7 @@ export function registrationFixture(chainKey='evm:8453'){
         total_gas_refund:'700000',operator_gas_refund:'0',execution_gas_refund:'700000',
         execution_fee:'3500000',operator_fee:'2',l1_data_fee:'11',gross_charge:'3500013',maximum_funding:'4200013'}}});
   }else{
+    result.snapshotRef.block.parent_hash='0x'+'d'.repeat(64);
     result.binding.expected_output=received;
     result.lfjSimulation={...simulation,quoteBlockHash:blockHash,scope:'SINGLE_RPC_PINNED_LATEST',
       latest:{number:1234,hash:blockHash,isSnapshot:true}};

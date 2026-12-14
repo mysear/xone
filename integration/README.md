@@ -601,6 +601,8 @@ LFJ 单池和双跳签名专项还会用同一批临时交易验证 `POST /v1/tr
 
 如需从主报价表单开始复验，在设置 `XONE_EVM_REGISTRATION_CHECK` 后再执行 `export XONE_EVM_FLOW_CHECK=1`。需要 Chrome 和 Playwright，可用 `PLAYWRIGHT_MODULE` 指定模块目录。Rust 签名专项为浏览器提供同一 Router 的币对选项、原始报价请求和各步响应。浏览器加载原页面，选择币对、填入交易条件和费率，点击「获取报价并复查费用」，再分步请求钱包签名和确认登记。测试在本地拦截 HTTP 请求并核对请求体，不连接真实钱包或向外广播。
 
+Avalanche 签名回放还使用仓库内的合约代码样本，双跳路径需设置 `XONE_AVALANCHE_RPC` 以读取历史代理实现。每笔订单分别回放正常提交和广播前代码变化。单池改变卖币代码，双跳改变中间币 USDC 代码。后一种情况下，页面应清除签名原文，不发送交易，也不创建本机广播记录。
+
 #### Avalanche LFJ 授权预检回放
 
 沿用上文单池与双跳的本地合约、归档、Chrome 和 Playwright 配置。在仓库根目录设置 `XONE_GRID_REPORTS`、`XONE_AVALANCHE_WINDOW`、`XONE_AVALANCHE_WITNESS` 和 `XONE_AVALANCHE_RPC` 后运行。两个 Rust 专项共用一个临时目录保存未签名材料，原有签名通过标准输入交给核签脚本。

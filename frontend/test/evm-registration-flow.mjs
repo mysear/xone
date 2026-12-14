@@ -28,6 +28,11 @@ export function directObservation(chainKey,quoteId,transactionHash,bindingHash,r
 }
 
 export async function checkRegistrationFlow(input,expected,preflight,stage){
+  await runRegistrationFlow(input,expected,preflight,stage,false);
+  if(expected.chainId==='0xa86a')await runRegistrationFlow(input,expected,preflight,stage,true);
+}
+
+async function runRegistrationFlow(input,expected,preflight,stage,drift){
   const {options,request,quote,funding,build,signed,registered}=parseQuoteResponse(input);
   const {kind, ...fields}=request;
   // The transaction endpoint names the original quote's kind "mode".
@@ -52,7 +57,11 @@ export async function checkRegistrationFlow(input,expected,preflight,stage){
   // Alternate acknowledgement by direction there and by order kind on LFJ.
   const lost=base?order.sellToken.toLowerCase()>order.buyToken.toLowerCase():kind==='EXACT_OUT';
   const outcome=lost?'UNKNOWN':'SUBMITTED';
-  let broadcasting=false,sends=0;
+  let broadcasting=false,sends=0,changed=false;
+  // In the second run only the final broadcaster sees changed bytecode.
+  // Exercise the intermediate USDC on the mixed path, and input on single.
+  const asset=build.executionAdapterVersion==='xone-lfj-v3/1'?
+    '0xb97ef9ef8734c71904d8002f8b6bc66dd9c48a6e':order.sellToken;
   const browser=await chromium.launch({headless:true,channel:process.env.XONE_CHROME_CHANNEL||'chrome'});
   try{
     const page=await browser.newPage({serviceWorkers:'block'});
@@ -89,7 +98,14 @@ export async function checkRegistrationFlow(input,expected,preflight,stage){
         return lost?{error:{code:-32000,message:'Lost response'}}:{result:signed.transactionHash};
       }
       if(broadcasting){
-        try{return finalReads.read(method,params);}
+        try{
+          const response=finalReads.read(method,params);
+          if(drift && method==='eth_getCode' && params[0]===asset && params[1].blockHash===finalReads.head.hash){
+            changed=true;
+            return {result:'0x6000'};
+          }
+          return response;
+        }
         catch{unexpected=true;throw new Error('Unexpected submission request');}
       }
       if(signing && method!=='eth_signTransaction'){
@@ -189,9 +205,16 @@ export async function checkRegistrationFlow(input,expected,preflight,stage){
       assert(!await field('BroadcastConsent').isChecked() && await field('Broadcast').isDisabled());
       await field('BroadcastConsent').check();
       assert(await field('Broadcast').isEnabled() && sends===0);
-      stage('wallet submission '+outcome);
+      stage(drift?'refuse changed LFJ token before submission':'wallet submission '+outcome);
       broadcasting=true;
       await field('Broadcast').evaluate(button=>{button.click();button.click();});
+      if(drift){
+        await field('Status').filter({hasText:'广播未确认'}).waitFor();
+        assert(changed && !sends && signatures===1 && !unexpected);
+        assert(await field('BroadcastPanel').isHidden() && !await field('Wire').inputValue());
+        assert(await page.evaluate(k=>localStorage.getItem(k)===null,key));
+        return;
+      }
       await field('Status').filter({hasText:outcome}).waitFor();
       broadcasting=false;
       assert(sends===1 && signatures===1 && !unexpected && finalReads.complete());

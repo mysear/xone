@@ -1525,7 +1525,7 @@ $('evmApprovalCheck').addEventListener('click',async()=>{
   $('evmApprovalStatus').textContent='正在核对钱包、合约和当前授权，并只读模拟授权调用…';
   try{
     for(const event of walletEvents) provider.on(event,listener(event));
-    const module=(v3 || funding)?await import('./evm-wallet.js?v=v3-chain-scope'):await import('./evm-approval.js');
+    const module=(v3 || funding)?await import('./evm-wallet.js?v=lfj-wallet-window'):await import('./evm-approval.js');
     const reviewFunding=quote.chainKey==='evm:43114'?module.reviewLfjApproval:module.reviewBaseApproval;
     review.check=async()=>{
       if(!current()) throw new Error();
@@ -4120,7 +4120,7 @@ reg('Connect').addEventListener('click',async()=>{
       reg('Wallet').textContent='请在安全页面连接浏览器钱包，或使用手动签名。';
       return;
     }
-    const {connectEvmWallet,signEvmTransaction}=await import('./evm-wallet.js?v=base-slipstream');
+    const {connectEvmWallet,signEvmTransaction}=await import('./evm-wallet.js?v=lfj-wallet-window');
     if(evmWallet!==wallet) return;
     const {account,chainKey}=await connectEvmWallet(provider);
     if(evmWallet!==wallet) return;
@@ -4218,7 +4218,7 @@ reg('Broadcast').addEventListener('click',async()=>{
   registrationControls();
   reg('Status').textContent='正在复查已登记交易，复查通过后向钱包节点提交一次…';
   try{
-    const {broadcastEvmWallet}=await import('./evm-wallet.js?v=base-slipstream');
+    const {broadcastEvmWallet}=await import('./evm-wallet.js?v=lfj-wallet-window');
     if(!current()) throw new Error();
     const record=await broadcastEvmWallet(item.wallet.provider,item.build,current,consent,
       item.hash,item.wire,item.response);

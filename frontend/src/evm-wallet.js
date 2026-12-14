@@ -73,20 +73,23 @@ async function requireUnknownBlock(provider,method,args,blockHash){
   throw new Error('钱包节点未按指定区块哈希读取。');
 }
 
-// Read the quote anchor and the wallet node's head separately. Every state
-// read below is pinned to this head except the pending nonce by definition.
-async function preflight(provider,result,tx,expiresAtMs,checkCurrent,maxBlock,before,signedMaximum){
+// Pin execution and funding to the wallet head. LFJ also verifies the token
+// deployments at the Router's prior observation.
+async function preflight(provider,result,tx,expiresAtMs,checkCurrent,quote,before,signedMaximum){
   const snapshot=result.snapshotRef.block;
   const height=snapshot.number_or_slot;
+  const {maxBlock}=quote.validity;
+  const base=result.transaction.chain_key==='evm:8453';
   verify(Number.isSafeInteger(height) && height>=0);
-  const [anchor,head]=await Promise.all([
+  const lfj=base?null:await lfjWalletWindow(provider,result,quote,tx,checkCurrent,expiresAtMs);
+  const [anchor,head]=lfj?[lfj.anchor,lfj.head]:await Promise.all([
     request(provider,'eth_getBlockByNumber',[quantity(height),false]),
     request(provider,'eth_getBlockByNumber',['latest',false])
   ]);
   checkCurrent();
   const number=rpcInteger(head?.number),time=rpcInteger(head.timestamp);
   verify(rpcInteger(anchor?.number)===BigInt(height) && anchor.hash===snapshot.hash &&
-    typeof head.hash==='string' && /^0x[0-9a-f]{64}$/.test(head.hash) && BigInt(head.hash)!==0n &&
+    validHash(head.hash) &&
     number>=BigInt(height) && (number===BigInt(height))===(head.hash===anchor.hash) &&
     time>0n && time*1000n<BigInt(expiresAtMs) && (maxBlock==null || number<=BigInt(maxBlock)) &&
     rpcInteger(head.baseFeePerGas,256)<=BigInt(tx.maxFeePerGas) && rpcInteger(head.gasLimit)>=BigInt(tx.gas));
@@ -94,28 +97,21 @@ async function preflight(provider,result,tx,expiresAtMs,checkCurrent,maxBlock,be
     verify(Number.isSafeInteger(snapshot.timestamp_ms) && snapshot.timestamp_ms>=0 &&
       time>=BigInt(snapshot.timestamp_ms)/1000n);
   }
-  const base=result.transaction.chain_key==='evm:8453';
-  const simulation=base?result.baseSimulation:result.lfjSimulation;
-  const latest=simulation.latest;
-  if(!base){
-    verify(Number.isSafeInteger(latest?.number) && latest.number>=height && latest.hash===simulation.blockHash &&
-      (latest.number===height)===(latest.hash===anchor.hash) && number>=BigInt(latest.number) &&
-      (number===BigInt(latest.number))===(head.hash===latest.hash));
-  }
-  const checkIntermediate=!base && latest.number>height && BigInt(latest.number)<number;
   const pinned=pinnedReader(provider,head.hash);
   const token=data=>pinned('eth_call',{from:tx.from,to:result.binding.allowance.token,data});
   const word=address=>address.slice(2).padStart(64,'0');
-  const [block,intermediate,funds,allowance]=await Promise.all([
+  const [block,funds,allowance,implementations]=await Promise.all([
     verifyEvmWalletState(provider,result,tx,head,checkCurrent,signedMaximum),
-    checkIntermediate?request(provider,'eth_getBlockByNumber',[quantity(latest.number),false]):null,
-    token('0x70a08231'+word(tx.from)),token('0xdd62ed3e'+word(tx.from)+word(tx.to))
+    token('0x70a08231'+word(tx.from)),token('0xdd62ed3e'+word(tx.from)+word(tx.to)),
+    lfj?.accounts()
   ]);
   checkCurrent();
   const limit=BigInt(result.binding.max_input);
   verify(tokenQuantity(funds)>=limit && tokenQuantity(allowance)>=limit);
-  if(checkIntermediate){
-    verify(rpcInteger(intermediate?.number)===BigInt(latest.number) && intermediate.hash===latest.hash);
+  if(lfj){
+    if(before)verify(implementations===before.implementations);
+    await lfj.recheck(before);
+    return {hash:block.blockHash,number:block.blockNumber,implementations,header:lfj.header};
   }
   const canonical=await request(provider,'eth_getBlockByNumber',[quantity(number),false]);
   checkCurrent();
@@ -496,32 +492,42 @@ async function checkLfjToken(pinned,token,mixed){
     old?['0xa3fa3d254bf6af295b5b22cc6730b04144314890','9626ec2b89d40e38b61b83b02bb7e1fae360a6f714cae2f9f8256e7c0ec7273a']:
       ['0x30dfe0469803bce76f8f62ac24b18d33d3d6ffe6','95d3a9f8c3a69eb15b2ed15821608f8da86dbb0300e3df90833ee1313f11d4d1'];
   verify(pointer===BigInt(address) && await runtimeDigest(await pinned('eth_getCode',address))===digest);
+  return address;
 }
 
+const graniteActivation=1_763_568_000n;
 function lfjBlockTime(block){
   verify([block.hash,block.parentHash,block.stateRoot].every(validHash) && block.hash!==block.parentHash &&
     block.hash!==avalancheGenesis);
   const seconds=rpcInteger(block.timestamp);
-  if(block.timestampMilliseconds===undefined)return seconds*1000n;
+  if(block.timestampMilliseconds===undefined){
+    verify(seconds<graniteActivation);
+    return seconds*1000n;
+  }
   const ms=rpcInteger(block.timestampMilliseconds);
   verify(ms/1000n===seconds);
   return ms;
 }
 
-async function lfjApprovalPreflight(provider,build,q,chain,before,check,expiresAtMs){
-  const plan=await lfjFundingPlan(build,q,chain);
-  const {owner:from,spender:to,token,observedAllowance,requiredInput}=plan.approvalForMaximumInput;
-  const mixed=plan.executionAdapterVersion==='xone-lfj-v3/1',tx={from,to,chainId:'0xa86a'};
+// Both approval and swap require the Router's observation to remain
+// canonical, even when the wallet is already reading a newer block.
+async function lfjWalletWindow(provider,build,q,tx,check,expiresAtMs){
+  const mixed=build.executionAdapterVersion==='xone-lfj-v3/1';
   const snapshot=q.snapshotRef.block,latest=build.lfjSimulation.latest;
+  verify(Number.isSafeInteger(snapshot.number_or_slot) && snapshot.number_or_slot>0 &&
+    Number.isSafeInteger(snapshot.timestamp_ms) && snapshot.timestamp_ms>0 &&
+    Number.isSafeInteger(latest?.number) && latest.number>=snapshot.number_or_slot &&
+    latest.hash===build.lfjSimulation.blockHash && latest.isSnapshot===(latest.number===snapshot.number_or_slot) &&
+    latest.isSnapshot===(latest.hash===snapshot.hash));
   const block=tag=>request(provider,'eth_getBlockByNumber',[tag,false]);
-  const pending=()=>request(provider,'eth_getTransactionCount',[from,'pending']);
-  await preparedAccount(provider,tx,check,expiresAtMs,!before);
+  const pending=()=>request(provider,'eth_getTransactionCount',[tx.from,'pending']);
+  // Swap execution independently checks the pending nonce against the template.
   const [origin,anchor,observed,head,nonce]=await Promise.all([block('0x0'),block(quantity(snapshot.number_or_slot)),
-    block(quantity(latest.number)),block('latest'),pending()]);
+    block(quantity(latest.number)),block('latest'),tx.nonce??pending()]);
   check();
   const number=rpcInteger(head.number),time=lfjBlockTime(head);
-  const same=(a,b)=>['number','hash','parentHash','stateRoot','timestamp','timestampMilliseconds','gasLimit','baseFeePerGas']
-    .every(key=>a[key]===b[key]);
+  const fields=['number','hash','parentHash','stateRoot','timestamp','timestampMilliseconds','gasLimit','baseFeePerGas'];
+  const same=(a,b)=>fields.every(key=>a[key]===b[key]);
   verify(origin.number==='0x0' && origin.hash===avalancheGenesis &&
     rpcInteger(anchor.number)===BigInt(snapshot.number_or_slot) && anchor.hash===snapshot.hash &&
     anchor.parentHash===snapshot.parent_hash && lfjBlockTime(anchor)/1000n===BigInt(snapshot.timestamp_ms)/1000n &&
@@ -531,32 +537,60 @@ async function lfjApprovalPreflight(provider,build,q,chain,before,check,expiresA
       head.hash!==observed.hash && (number===BigInt(latest.number)+1n)===(head.parentHash===observed.hash)) &&
     lfjBlockTime(anchor)<=lfjBlockTime(observed) && lfjBlockTime(observed)<=time && time<BigInt(expiresAtMs) &&
     (q.validity.maxBlock==null || number<=BigInt(q.validity.maxBlock)));
+  async function accounts(){
+    const assets=[q.executionBinding.sellToken,q.executionBinding.buyToken,...(mixed?[lfjUsdc]:[])];
+    async function inspect(header){
+      const pinned=pinnedReader(provider,header.hash);
+      const [caller,...addresses]=await Promise.all([pinned('eth_getCode',tx.from),
+        ...assets.map(asset=>checkLfjToken(pinned,asset,mixed))]);
+      check();
+      verify(caller==='0x');
+      // Mixed routes support two historical USDC implementations. A switch
+      // during this review still requires a fresh quote and simulation.
+      return addresses.join(',');
+    }
+    const [first,current]=await Promise.all([inspect(observed),head.hash===observed.hash?null:inspect(head)]);
+    verify(current===null || current===first);
+    return first;
+  }
+  async function recheck(before){
+    const [genesis,reference,router,canonical,current,last]=await Promise.all([block('0x0'),block(anchor.number),
+      block(observed.number),block(head.number),block('latest'),pending()]);
+    check();
+    verify(genesis.number===origin.number && genesis.hash===origin.hash && same(reference,anchor) &&
+      same(router,observed) && same(canonical,head) && same(current,head) && last===nonce);
+    const prior=await checkSigningHead(provider,before,canonical,check);
+    if(before?.header)verify(same(prior,before.header) && lfjBlockTime(prior)<=time);
+  }
+  const header=Object.fromEntries(fields.map(key=>[key,head[key]]));
+  return {anchor,head,observed,nonce,accounts,recheck,header};
+}
+
+async function lfjApprovalPreflight(provider,build,q,chain,before,check,expiresAtMs){
+  const plan=await lfjFundingPlan(build,q,chain);
+  const {owner:from,spender:to,token,observedAllowance,requiredInput}=plan.approvalForMaximumInput;
+  const tx={from,to,chainId:'0xa86a'};
+  await preparedAccount(provider,tx,check,expiresAtMs,!before);
+  const {head,observed,nonce,accounts,recheck}=await lfjWalletWindow(provider,build,q,tx,check,expiresAtMs);
   async function readFunding(header){
     const pinned=pinnedReader(provider,header.hash);
     const read=data=>pinned('eth_call',{from,to:token,data});
-    const [runtime,caller,count,native,funds,allowance]=await Promise.all([
-      pinned('eth_getCode',to),pinned('eth_getCode',from),pinned('eth_getTransactionCount',from),pinned('eth_getBalance',from),
-      read('0x70a08231'+directWord(from)),read('0xdd62ed3e'+directWord(from)+directWord(to)),
-      ...[token,q.executionBinding.buyToken,...(mixed?[lfjUsdc]:[])].map(asset=>checkLfjToken(pinned,asset,mixed))
+    const [runtime,count,native,funds,allowance]=await Promise.all([
+      pinned('eth_getCode',to),pinned('eth_getTransactionCount',from),pinned('eth_getBalance',from),
+      read('0x70a08231'+directWord(from)),read('0xdd62ed3e'+directWord(from)+directWord(to))
     ]);
     check();
-    verify(caller==='0x' && await runtimeDigest(runtime)===build.binding.executor.code_sha256 &&
+    verify(await runtimeDigest(runtime)===build.binding.executor.code_sha256 &&
       tokenQuantity(allowance)===BigInt(observedAllowance) && tokenQuantity(funds)>=BigInt(requiredInput) &&
       rpcInteger(native,256)>0n && rpcInteger(count)===rpcInteger(nonce) && (header.hash!==observed.hash ||
         (tokenQuantity(funds)===BigInt(build.callerBalance.observedBalance) && rpcInteger(native,256)===BigInt(build.callerNativeBalance))));
     check();
   }
-  await readFunding(observed);
-  if(head.hash!==observed.hash)await readFunding(head);
+  await Promise.all([accounts(),readFunding(observed),head.hash===observed.hash?null:readFunding(head)]);
   const result=await routerApprovalCall(pinnedReader(provider,head.hash),plan,q,head,expiresAtMs,
     BigInt(observedAllowance),plan.preparationHash);
   check();
-  const [genesis,reference,router,canonical,current,last]=await Promise.all([block('0x0'),block(anchor.number),
-    block(observed.number),block(head.number),block('latest'),pending()]);
-  check();
-  verify(genesis.number===origin.number && genesis.hash===origin.hash && same(reference,anchor) &&
-    same(router,observed) && same(canonical,head) && same(current,head) && last===nonce);
-  await checkSigningHead(provider,before,canonical,check);
+  await recheck(before);
   await preparedAccount(provider,tx,check,expiresAtMs);
   return result;
 }
@@ -2373,7 +2407,7 @@ function evmWalletReview(provider,build,current,signedMaximum){
     maxFeePerGas:quantity(fees.maxFeePerGas),maxPriorityFeePerGas:quantity(fees.maxPriorityFeePerGas)};
   async function review(node,before,check,deadline){
     await checkWallet(check);
-    const block=await preflight(node,result,tx,deadline,check,quote.validity.maxBlock,before,signedMaximum);
+    const block=await preflight(node,result,tx,deadline,check,quote,before,signedMaximum);
     await checkWallet(check);
     return block;
   }

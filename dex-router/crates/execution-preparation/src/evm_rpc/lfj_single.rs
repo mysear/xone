@@ -18,6 +18,7 @@ mod mixed;
 pub use mixed::{observe_lfj_v3, validate_lfj_v3_binding};
 
 const CHAIN: &str = "evm:43114";
+const GRANITE: u64 = 1_763_568_000;
 const PAIR: &str = "0xd446eb1660f766d533beceef890df7a69d26f7d1";
 const WAVAX: &str = "0xb31f66aa3c1e785363f0875a1b74e27b85fd66c7";
 const USDC: &str = "0xb97ef9ef8734c71904d8002f8b6bc66dd9c48a6e";
@@ -131,9 +132,12 @@ fn block_time(header: &Value) -> Result<u64> {
         }
         return Ok(ms);
     }
-    seconds
-        .checked_mul(1000)
-        .ok_or_else(|| err("EVM_RPC_BLOCK_CHANGED"))
+    // Granite headers commit to milliseconds. Rounding down can admit an
+    // expired quote during its last second.
+    if seconds >= GRANITE {
+        return Err(err("EVM_RPC_BLOCK_CHANGED"));
+    }
+    Ok(seconds * 1000)
 }
 
 fn unchanged(before: &Value, after: &Value) -> Result<()> {
@@ -572,6 +576,19 @@ mod tests {
         gas.gas_units = 500_000;
         gas.base_fee_per_gas = "11".parse().unwrap();
         assert!(estimate(envelope(), &gas).is_err());
+    }
+
+    #[test]
+    fn avalanche_granite_requires_milliseconds_at_activation() {
+        let mut header = json!({"timestamp":format!("0x{:x}", GRANITE - 1)});
+        assert_eq!(block_time(&header).unwrap(), (GRANITE - 1) * 1000);
+        for seconds in [GRANITE, GRANITE + 1] {
+            header = json!({"timestamp":format!("0x{seconds:x}")});
+            assert!(block_time(&header).is_err());
+            let ms = seconds * 1000 + 999;
+            header["timestampMilliseconds"] = json!(format!("0x{ms:x}"));
+            assert_eq!(block_time(&header).unwrap(), ms);
+        }
     }
 
     #[test]

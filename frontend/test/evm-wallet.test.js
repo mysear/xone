@@ -165,8 +165,11 @@ for(const [chainKey,transactionHash] of Object.entries(hashes)){
         if(outcome==='wrongParent') head.parentHash='0x'+'ef'.repeat(32);
         if(outcome==='missingParent') delete head.parentHash;
         f.reads[1].result=head;
+        const old=previous.result.hash,unknown='0x'+(BigInt(old)^1n).toString(16).padStart(64,'0');
         for(const r of f.reads){
-          if(r.params[1]?.blockHash) r.params[1].blockHash=r.error?hash.slice(0,-1)+'7':hash;
+          const pin=r.params.at(-1);
+          if(pin?.blockHash===old)pin.blockHash=hash;
+          if(pin?.blockHash===unknown)pin.blockHash=hash.slice(0,-1)+'7';
         }
         f.reads.push({method:'eth_getBlockByNumber',params:[head.number,false],result:head});
         if(outcome==='fork')previous.result.hash='0x'+'dc'.repeat(32);
@@ -233,14 +236,16 @@ for(const [chainKey,transactionHash] of Object.entries(hashes)){
   });
 
   test(chainKey+' requires each pinned method to reject the unknown block, without fallback',async()=>{
-    for(const method of ['eth_getCode','eth_getTransactionCount','eth_getBalance','eth_call']){
+    const methods=['eth_getCode','eth_getTransactionCount','eth_getBalance','eth_call'];
+    if(chainKey==='evm:43114')methods.push('eth_getStorageAt');
+    for(const method of methods){
       for(const error of [null,{code:-32601,message:'unknown block'},{code:-32000,message:'unknown block error'},
           {code:'-32000',message:'block not found'},{code:-32001,message:'timeout'}]){
         const f=fixture(chainKey);
         const control=f.reads.find(r=>r.method===method && r.error);
         control.error=error;
         // A node silently serving latest may return exactly the expected bytes.
-        control.result=f.reads.find(r=>r.method===method && r.params[1].blockHash===f.reads[1].result.hash).result;
+        control.result=f.reads.find(r=>r.method===method && r.params.at(-1).blockHash===f.reads[1].result.hash).result;
         await assert.rejects(f.sign());
         assert(!f.methods.includes('eth_signTransaction'));
       }
@@ -268,7 +273,98 @@ test('LFJ rechecks the intermediate Router head at its exact height and rejects 
     }else{
       assert.equal((await f.sign()).blockNumber,'1236');
     }
-    assert.equal(f.methods.filter(name=>name==='eth_getBlockByNumber').length,fork?3:8);
+    assert.equal(f.methods.filter(name=>name==='eth_getBlockByNumber').length,fork?4:18);
+  }
+});
+
+test('LFJ requires wallet block milliseconds from Granite activation onward',async()=>{
+  const granite=1_763_568_000;
+  for(const seconds of [granite-1,granite,granite+1]){
+    const f=fixture('evm:43114');
+    for(const index of [1,9]){
+      const block=f.reads[index].result;
+      block.timestamp='0x'+seconds.toString(16);
+      delete block.timestampMilliseconds;
+    }
+    if(seconds<granite)assert.equal((await f.sign()).transactionHash,hashes['evm:43114']);
+    else{
+      await assert.rejects(f.sign());
+      assert(!f.methods.includes('eth_signTransaction'));
+    }
+  }
+});
+
+test('LFJ uses the wallet block millisecond at the exact quote deadline',async()=>{
+  for(const offset of [-1,0]){
+    const f=fixture('evm:43114'),expires=f.build.expiresAtMs-357;
+    f.build.expiresAtMs=expires;
+    f.build.quote.validity.expiresAtMs=expires;
+    f.build.quote.executionBinding.expiresAtMs=expires;
+    for(const index of [1,9]){
+      const block=f.reads[index].result;
+      block.timestamp='0x'+Math.floor(expires/1000).toString(16);
+      block.timestampMilliseconds='0x'+(expires+offset).toString(16);
+    }
+    if(offset<0)assert.equal((await f.sign()).transactionHash,hashes['evm:43114']);
+    else{
+      await assert.rejects(f.sign());
+      assert(!f.methods.includes('eth_signTransaction'));
+    }
+  }
+});
+
+test('LFJ rejects changed genesis, latest head and pending nonce during a single review',async()=>{
+  for(const [method,tag] of [['eth_getBlockByNumber','0x0'],['eth_getBlockByNumber','latest'],
+    ['eth_getTransactionCount','pending']]){
+    const f=fixture('evm:43114');
+    let reads=0;
+    f.answers[method]=params=>{
+      const value=walletRead(f.reads,method,params);
+      if(!params.includes(tag) || ++reads===1)return value;
+      return tag==='pending'?'0xa':{...value,hash:'0x'+'ca'.repeat(32)};
+    };
+    await assert.rejects(f.sign());
+    assert.equal(reads,2);
+    assert(!f.methods.includes('eth_signTransaction'));
+  }
+});
+
+test('LFJ rejects chain or token drift before prompting and discards signatures after drift',async()=>{
+  for(const phase of ['before','after']){
+    for(const change of [
+      r=>r.genesis.result.hash='0x'+'12'.repeat(32),
+      r=>r.anchor.result.parentHash='0x'+'23'.repeat(32),
+      r=>r.head.result.parentHash='0x'+'34'.repeat(32),
+      r=>r.head.result.timestampMilliseconds='0x'+(BigInt(r.head.result.timestamp)*1000n+1000n).toString(16),
+      r=>r.canonical.result.stateRoot='0x'+'45'.repeat(32),
+      r=>r.caller.result='0x6000',
+      r=>r.sell.result='0x6000',
+      r=>r.buy.result='0x6000',
+      r=>r.pointer.result='0x'+'56'.repeat(32),
+      r=>r.implementation.result='0x6000',
+      r=>r.routerCaller.result='0x6000',
+      r=>r.routerSell.result='0x6000',
+      r=>r.routerImplementation.result='0x6000'
+    ]){
+      const f=fixture('evm:43114');
+      const {sellToken,buyToken}=f.build.quote.executionBinding;
+      const [anchor,head,,,,,,,,canonical]=f.reads;
+      const genesis=f.reads.find(r=>r.method==='eth_getBlockByNumber' && r.params[0]==='0x0');
+      const pinned=(method,address,block=head.result.hash)=>f.reads.find(r=>r.method===method &&
+        r.params[0]===address && r.params.at(-1).blockHash===block);
+      const code=(address,block)=>pinned('eth_getCode',address,block);
+      const pointer=pinned('eth_getStorageAt',buyToken);
+      const implementation='0x'+pointer.result.slice(-40);
+      const rows={genesis,anchor,head,canonical,caller:code(f.account),sell:code(sellToken),buy:code(buyToken),
+        pointer,implementation:code(implementation),routerCaller:code(f.account,anchor.result.hash),
+        routerSell:code(sellToken,anchor.result.hash),routerImplementation:code(implementation,anchor.result.hash)};
+      assert(Object.values(rows).every(Boolean));
+      if(phase==='before')change(rows);
+      else f.answers.eth_signTransaction=()=>{change(rows);return f.signedTransaction;};
+      await assert.rejects(f.sign(),phase+' '+change.toString());
+      assert.equal(f.methods.filter(m=>m==='eth_signTransaction').length,phase==='before'?0:1);
+      assert(!f.methods.some(m=>m.startsWith('eth_send')));
+    }
   }
 });
 

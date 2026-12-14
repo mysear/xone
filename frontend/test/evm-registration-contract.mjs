@@ -78,11 +78,12 @@ try {
   assert(/^0x(?:[0-9a-fA-F]{2})+$/.test(runtime));
   assert(createHash('sha256').update(Buffer.from(runtime.slice(2),'hex')).digest('hex')===build.binding.executor.code_sha256);
   // Each independent run must consume all pinned reads before and after
-  // prompting, including both nonce checks and all six unknown-block controls.
+  // prompting, including every nonce read and unknown-block control.
   // Concurrent reads may arrive in any order.
   function preflight(nowMs){
-    const remaining=walletReads(build,runtime,nowMs);
-    assert(remaining.filter(r=>r.error).length===6);
+    const remaining=walletReads(build,runtime,nowMs,quote.executionBinding.buyToken);
+    const identityReads=base?0:build.executionAdapterVersion==='xone-lfj-v3/1'?8:5;
+    assert(remaining.filter(r=>r.error).length===6+2*identityReads);
     const head=remaining.find(r=>r.method==='eth_getBlockByNumber' && r.params[0]==='latest').result;
     // Base ExactIn deliberately lacks funds at the quote block. Model a
     // later top-up for the wallet without changing any Router evidence.
