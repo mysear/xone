@@ -75,7 +75,9 @@ pub(super) async fn verify(
             err("TRANSACTION_RPC_UNAVAILABLE")
         }
     })??;
+    let accounts = &p.result["finalizedBlocks"]["accounts"];
     Ok(json!({
+        "accountBlock":{"slot":accounts["slot"],"blockhash":accounts["blockhash"]},
         "primaryFingerprint":solana_rpc_fingerprint(primary),
         "witnessFingerprint":witness.map(solana_rpc_fingerprint),
         "blocksHash":hash(&p.result["finalizedBlocks"])?,

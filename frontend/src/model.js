@@ -1443,7 +1443,8 @@ function receiptWitnessMatches(r) {
       w.slot<0 || w.slot!==r.slot || r.confirmationStatus!=='finalized') return false;
   if (hasBlock) {
     const b=w.block;
-    if (!b || typeof b!=='object' || Array.isArray(b) || Object.keys(b).length!==6 ||
+    if (!b || typeof b!=='object' || Array.isArray(b) ||
+        Object.keys(b).length!==(Object.hasOwn(b,'ancestry')?7:6) ||
         !solanaBytes(b.blockhash,32)?.some(Boolean) || !solanaBytes(b.previousBlockhash,32)?.some(Boolean) ||
         b.blockhash===b.previousBlockhash || !Number.isSafeInteger(b.parentSlot) || b.parentSlot<0 ||
         b.parentSlot>=w.slot || !Number.isSafeInteger(b.signatureCount) || b.signatureCount>65536 ||
@@ -1490,11 +1491,42 @@ async function blockLinkMatches(r) {
     'xone-solana-receipt-witness/2',r.legacyObservationHash,r.witness.block]);
 }
 
+function settlementAncestryMatches(block,slot,anchor) {
+  const path=block?.ancestry;
+  if (!Array.isArray(path) || path.length<1 || path.length>160 ||
+      path[0]?.slot!==anchor.slot || path[0]?.blockhash!==anchor.blockhash ||
+      !Number.isSafeInteger(slot) || !solanaBytes(block.blockhash,32)?.some(Boolean)) return false;
+  const seen=new Set([block.blockhash]);
+  let child=block;
+  for (let i=path.length-1;i>=0;i--) {
+    const b=path[i];
+    if (!fields(b,['slot','blockhash','parentSlot','previousBlockhash']) ||
+        !Number.isSafeInteger(b.slot) || b.slot>=slot || child.parentSlot!==b.slot ||
+        child.previousBlockhash!==b.blockhash || seen.has(b.blockhash) ||
+        !solanaBytes(b.blockhash,32)?.some(Boolean)) return false;
+    seen.add(b.blockhash);
+    child=b;
+    slot=b.slot;
+  }
+  return Number.isSafeInteger(child.parentSlot) && child.parentSlot>=0 && child.parentSlot<slot &&
+    !seen.has(child.previousBlockhash) && Boolean(solanaBytes(child.previousBlockhash,32)?.some(Boolean));
+}
+
 function preSendReviewMatches(r) {
   const fee=r.feePreflight;
+  const anchor=fee?.finalizedBlockReview?.accountBlock;
+  if (r.witness?.block && Object.hasOwn(r.witness.block,'ancestry') && !anchor) return false;
   if (!fee || !Object.hasOwn(fee,'finalizedBlockReview')) return true;
   const review=fee.finalizedBlockReview;
-  if (!fields(review,['primaryFingerprint','witnessFingerprint','blocksHash']) ||
+  const keys=['primaryFingerprint','witnessFingerprint','blocksHash'];
+  if (anchor) {
+    keys.push('accountBlock');
+    if (!fields(anchor,['slot','blockhash']) || !Number.isSafeInteger(anchor.slot) || anchor.slot<=0 ||
+        !solanaBytes(anchor.blockhash,32)?.some(Boolean) ||
+        (r.witness && (!digestHex(r.legacyObservationHash) || r.witness.slot!==r.slot ||
+          !settlementAncestryMatches(r.witness.block,r.slot,anchor)))) return false;
+  }
+  if (!fields(review,keys) ||
       !fee.signedSimulation || !digestHex(review.blocksHash) || !digestHex(review.primaryFingerprint)) return false;
   const {primaryFingerprint:primary,witnessFingerprint:secondary}=review;
   if (r.witness && r.witness.primaryFingerprint!==primary) return false;
@@ -1531,7 +1563,8 @@ export function solanaReceiptSource(r) {
   if (!['FINALIZED','FAILED'].includes(r.state)) return prefix;
   if (r.witness==null) return prefix+' · 单源 RPC，未核对第二节点';
   const b=r.witness.block;
-  return prefix+' · 双源 RPC 核对一致'+(b ? ` · 区块 ${b.blockhash} · 父槽 ${b.parentSlot} · 签名位置 ${b.signatureIndex+1}/${b.signatureCount} · 未独立验证共识最终性` : '');
+  const links=b?.ancestry ? ` · 回溯 ${b.ancestry.length} 条父链接至账户槽 ${b.ancestry[0].slot}` : '';
+  return prefix+' · 双源 RPC 核对一致'+(b ? ` · 区块 ${b.blockhash} · 父槽 ${b.parentSlot} · 签名位置 ${b.signatureIndex+1}/${b.signatureCount}${links} · 未独立验证共识最终性` : '');
 }
 
 // Path ends pay the recipient. Orca's first native two-hop leg transfers
@@ -1647,7 +1680,9 @@ export async function encodeSolanaIntent(router,intent,intermediates,{preparatio
         (source?.policy!=='ONE_ENDPOINT_PER_ATTEMPT' || !digestHex(source.selectedSourceFingerprint) ||
         !Number.isSafeInteger(source.configuredSources) || source.configuredSources<2)))
       throw Error('交易准备的区块或来源不一致');
-    Object.assign(binding,{version:2,blocksHash:await executionDigest(p.finalizedBlocks),
+    const {slot,blockhash,parentSlot,previousBlockhash}=p.finalizedBlocks.accounts;
+    Object.assign(binding,{version:3,blocksHash:await executionDigest([await executionDigest(p.finalizedBlocks),{slot,blockhash}]),
+      anchorHash:await executionDigest({slot,blockhash,parentSlot,previousBlockhash}),
       primaryFingerprint:source?.selectedSourceFingerprint??null,reviewHash:null});
   }
   const {raw}=await sealIntent(router,{
@@ -1665,8 +1700,9 @@ export async function decodeSolanaIntent(router,raw) {
   if (typeof raw!=='string' || raw.length>1024) throw error;
   let record;
   try {record=JSON.parse(raw);} catch {throw error;}
-  if (!record || ![1,2].includes(record.version) || Object.keys(record).length!==(record.version===2?13:10) ||
-      (record.version===2 && (!digestHex(record.blocksHash) ||
+  if (!record || ![1,2,3].includes(record.version) || Object.keys(record).length!==[0,10,13,14][record.version] ||
+      (record.version===3 && !digestHex(record.anchorHash)) ||
+      (record.version>=2 && (!digestHex(record.blocksHash) ||
         !(record.primaryFingerprint===null || digestHex(record.primaryFingerprint)) ||
         !(record.reviewHash===null || digestHex(record.reviewHash)))) ||
       typeof record.exactIn!=='boolean' || !digestHex(record.limitsHash) ||
@@ -1715,9 +1751,11 @@ export async function solanaIntentMatches(local,next) {
   if (!receiptUpdateMatches(local.intent,next,local.intermediates) || !await blockLinkMatches(next)) return false;
   const c=local.commitment;
   if (!c) return true; // Signature-only legacy session.
-  if (c.version===2) {
+  if (c.version>=2) {
     const review=next.feePreflight?.finalizedBlockReview;
-    if (!review || review.blocksHash!==c.blocksHash ||
+    if (!review || (c.version===3 && (!review.accountBlock ||
+        (next.witness && c.anchorHash!==await executionDigest(next.witness.block.ancestry[0])))) ||
+        (c.version===3?await executionDigest([review.blocksHash,review.accountBlock]):review.blocksHash)!==c.blocksHash ||
         (c.primaryFingerprint && (review.primaryFingerprint!==c.primaryFingerprint || !review.witnessFingerprint)) ||
         (c.reviewHash && c.reviewHash!==await executionDigest(review))) return false;
   }
@@ -1745,11 +1783,11 @@ export async function solanaIntentMatches(local,next) {
 export async function pinSolanaTerminal(router,local,next) {
   const c=local?.commitment;
   const terminal=['FINALIZED','FAILED'].includes(next.state);
-  if (!c || c.signature!==next.signature || (!terminal && (c.version!==2 || c.reviewHash))) return null;
+  if (!c || c.signature!==next.signature || (!terminal && (c.version<2 || c.reviewHash))) return null;
   const {checksum,...body}=c;
   if (checksum!==await sessionChecksum(router,body) || !await solanaIntentMatches(local,next))
     throw Error('终态回执与本地交易不一致');
-  if (c.version===2 && !c.reviewHash) body.reviewHash=await executionDigest(next.feePreflight.finalizedBlockReview);
+  if (c.version>=2 && !c.reviewHash) body.reviewHash=await executionDigest(next.feePreflight.finalizedBlockReview);
   if (!terminal) return sealIntent(router,body);
   const witnessHash=next.witness?await executionDigest(next.witness):null;
   if (c.terminalHash && c.witnessHash===witnessHash) return null;

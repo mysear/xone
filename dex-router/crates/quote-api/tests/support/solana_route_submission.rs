@@ -108,11 +108,17 @@ async fn submit_pair(split: bool, exact_out: bool) {
         .lock()
         .unwrap()
         .insert(signature.to_owned(), tx);
+    bank.include_after_preparation();
+    observer.include_after_preparation();
     let api = Api::new(config.clone()).unwrap();
     assert!(call(&api, &submit, payload).await == sent);
     let path = format!("/v1/transactions/{signature}");
     let receipt = call(&api, &path, Value::Null).await;
     assert_eq!(receipt["state"], "FINALIZED");
+    assert_eq!(
+        receipt["witness"]["block"]["ancestry"],
+        crate::execution_bank::expected_ancestry(&prepared)
+    );
     assert!(receipt["feePreflight"] == sent["feePreflight"]);
     assert_eq!(
         receipt["witness"]["primaryFingerprint"],

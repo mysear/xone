@@ -6,6 +6,7 @@ use sha2::{Digest, Sha256};
 use xone_execution_plan::solana_signed::{verify, SignedTransaction};
 
 mod block_review;
+mod settlement_chain;
 pub(crate) mod tracked;
 
 #[derive(Deserialize)]
@@ -111,15 +112,28 @@ async fn rpc_at_with_budget(
     url: &str,
     method: &str,
     params: Value,
-    mut remaining: Option<&mut usize>,
+    remaining: Option<&mut usize>,
 ) -> Result<Value> {
-    let client = reqwest::Client::builder()
+    read_rpc(&rpc_client(api)?, url, method, params, remaining).await
+}
+
+fn rpc_client(api: &Api) -> Result<reqwest::Client> {
+    reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_millis(
             api.config.config.api.quote_timeout_ms.clamp(1000, 15000),
         ))
         .build()
-        .map_err(|_| err("TRANSACTION_RPC_UNAVAILABLE"))?;
+        .map_err(|_| err("TRANSACTION_RPC_UNAVAILABLE"))
+}
+
+async fn read_rpc(
+    client: &reqwest::Client,
+    url: &str,
+    method: &str,
+    params: Value,
+    mut remaining: Option<&mut usize>,
+) -> Result<Value> {
     let mut response = client
         .post(url)
         .json(&json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}))
@@ -518,7 +532,7 @@ pub(crate) async fn submit(
         .map_err(failure)?;
     let now = now_ms();
     let receipt = Receipt {
-        schema_version: 3,
+        schema_version: 4,
         signature: info.signature.clone(),
         transaction_sha256: info.transaction_sha256,
         signed_transaction: request.signed_transaction,
@@ -1086,7 +1100,7 @@ fn block_membership(block: &Value, slot: u64, signature: &str) -> Result<Value> 
     }))
 }
 
-async fn finalized_block(api: &Api, url: &str, slot: u64, signature: &str) -> Result<Value> {
+async fn finalized_block(api: &Api, url: &str, slot: u64, record: &Receipt) -> Result<Value> {
     let block = rpc_at(
         api,
         url,
@@ -1099,9 +1113,10 @@ async fn finalized_block(api: &Api, url: &str, slot: u64, signature: &str) -> Re
     .await
     .map_err(|e| match e.0.as_str() {
         "TRANSACTION_RPC_UNAVAILABLE" => err("RECEIPT_WITNESS_UNAVAILABLE"),
+        "TRANSACTION_RPC_LIMIT" if record.schema_version >= 4 => err("RECEIPT_WITNESS_UNAVAILABLE"),
         _ => err("RECEIPT_WITNESS_MISMATCH"),
     })?;
-    block_membership(&block, slot, signature)
+    block_membership(&block, slot, &record.signature)
 }
 
 async fn verify_legacy_block(api: &Api, prior: &Receipt) -> Result<Receipt> {
@@ -1224,14 +1239,7 @@ async fn refresh_from(
             return Err(err("RECEIPT_WITNESS_MISMATCH"));
         }
         let slot = record.slot.ok_or_else(|| err("RECEIPT_WITNESS_MISMATCH"))?;
-        let (block, peer) = tokio::join!(
-            finalized_block(api, primary, slot, &record.signature),
-            finalized_block(api, witness, slot, &record.signature)
-        );
-        let block = block?;
-        if block != peer? {
-            return Err(err("RECEIPT_WITNESS_MISMATCH"));
-        }
+        let block = settlement_chain::paired_block(api, primary, witness, slot, &record).await?;
         record.witness = Some(record.block_witness_for(
             &xone_execution_preparation::solana_rpc_fingerprint(primary),
             &xone_execution_preparation::solana_rpc_fingerprint(witness),

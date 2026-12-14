@@ -168,9 +168,17 @@ test('pre-send block review binds the prepared source and the first observed pai
     rpcSourceSelection:{selectedSourceFingerprint:witness.primaryFingerprint,
       policy:'ONE_ENDPOINT_PER_ATTEMPT',configuredSources:2}};
   const local=await restore({quote,preparation});
-  const review={blocksHash:hash(preparation.finalizedBlocks),primaryFingerprint:witness.primaryFingerprint,
+  const review={accountBlock:{slot:5,blockhash:key(2)},blocksHash:hash(preparation.finalizedBlocks),primaryFingerprint:witness.primaryFingerprint,
     witnessFingerprint:witness.witnessFingerprint};
   const checked={...pending,feePreflight:{...pending.feePreflight,finalizedBlockReview:review}};
+  const {anchorHash,checksum,...v2}=local.commitment;
+  v2.version=2;
+  v2.blocksHash=review.blocksHash;
+  const old=await decodeSolanaIntent(router,JSON.stringify({...v2,checksum:hash(['xone-solana-session',router,v2])}));
+  const previous=structuredClone(checked);
+  delete previous.feePreflight.finalizedBlockReview.accountBlock;
+  assert(await solanaIntentMatches(old,previous));
+  assert(!await solanaIntentMatches(local,previous));
   const change=fields=>({...checked,feePreflight:{...checked.feePreflight,finalizedBlockReview:{...review,...fields}}});
   assert(await solanaIntentMatches(local,checked));
   assert.match(solanaReceiptSource(checked),/提交前区块复核（双源 RPC）/);
@@ -182,6 +190,42 @@ test('pre-send block review binds the prepared source and the first observed pai
   assert(!await solanaIntentMatches(pinned,change({witnessFingerprint:hash('replacement')})));
   assert(!await solanaIntentMatches(pinned,{...final,feePreflight:checked.feePreflight,witness}));
   assert.equal(await pinSolanaTerminal(router,pinned,checked),null);
+  const {timestampMs,...first}=anchor;
+  const block={blockhash:key(4),previousBlockhash:first.blockhash,parentSlot:5,signatureIndex:0,
+    signatureCount:1,signaturesHash:hash('order'),ancestry:[first]};
+  const terminal={...final,feePreflight:checked.feePreflight,legacyObservationHash:witness.observationHash,
+    witness:{...witness,block,observationHash:hash(['xone-solana-receipt-witness/2',witness.observationHash,block])}};
+  assert(await solanaIntentMatches(pinned,terminal));
+  assert.match(solanaReceiptSource(terminal),/回溯 1 条父链接至账户槽 5/);
+  const saved=await pinSolanaTerminal(router,pinned,terminal);
+  assert(saved.raw.length<=1024);
+  assert(await solanaIntentMatches(await decodeSolanaIntent(router,saved.raw),terminal));
+  for(const change of [b=>delete b.ancestry,b=>b.ancestry[0].parentSlot--,
+    b=>b.ancestry[0].blockhash=key(8),b=>b.ancestry[0].previousBlockhash=b.blockhash,
+    b=>b.ancestry[0].slot++,b=>b.ancestry.push(b.ancestry[0]),b=>b.parentSlot--]){
+    const bad=structuredClone(terminal);
+    change(bad.witness.block);
+    bad.witness.observationHash=hash(['xone-solana-receipt-witness/2',witness.observationHash,bad.witness.block]);
+    assert(!await solanaIntentMatches(pinned,bad),String(change));
+  }
+});
+
+test('settlement ancestry counts actual links across skipped slots',()=>{
+  const digits='123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
+  const id=i=>'1'.repeat(30)+digits[5+Math.floor(i/58)]+digits[i%58];
+  for(const count of [1,2,160,161]){
+    const ancestry=Array.from({length:count},(_,i)=>({slot:10+2*i,parentSlot:8+2*i,
+      blockhash:id(i+1),previousBlockhash:id(i)}));
+    const slot=10+2*count;
+    const block={blockhash:id(count+1),previousBlockhash:id(count),parentSlot:slot-2,ancestry,
+      signatureIndex:0,signatureCount:1,signaturesHash:hash('order')};
+    const feePreflight={...pending.feePreflight,finalizedBlockReview:{
+      accountBlock:{slot:10,blockhash:id(1)},blocksHash:hash('blocks'),
+      primaryFingerprint:witness.primaryFingerprint,witnessFingerprint:witness.witnessFingerprint}};
+    const next={...final,slot,feePreflight,legacyObservationHash:witness.observationHash,
+      witness:{...witness,slot,block,observationHash:hash(['xone-solana-receipt-witness/2',witness.observationHash,block])}};
+    assert.equal(receiptUpdateMatches(intent,next),count<=160);
+  }
 });
 
 const presend=process.env.XONE_PRESEND_FIXTURE_DIR;
@@ -193,6 +237,9 @@ if(presend)for(const protocol of ['raydium-cpmm-creator','raydium-clmm-static','
       assert(await solanaPreparationMatches(prepared,quote,receipt.caller));
       const {finalizedBlockReview:review,signedSimulation}=receipt.feePreflight;
       assert.equal(review.blocksHash,hash(prepared.finalizedBlocks));
+      const {timestampMs,...anchor}=prepared.finalizedBlocks.accounts;
+      assert.deepEqual(review.accountBlock,{slot:anchor.slot,blockhash:anchor.blockhash});
+      assert.deepEqual(receipt.witness.block.ancestry[0],anchor);
       assert.equal(review.primaryFingerprint,prepared.rpcSourceSelection.selectedSourceFingerprint);
       assert.equal(review.witnessFingerprint,receipt.witness.witnessFingerprint);
       const signed={...quote.executionBinding,chainKey:quote.chainKey,quoteId:quote.quoteId,
@@ -204,6 +251,13 @@ if(presend)for(const protocol of ['raydium-cpmm-creator','raydium-clmm-static','
       assert(await solanaIntentMatches(local,receipt));
       const pinned=await decodeSolanaIntent(router,(await pinSolanaTerminal(router,local,receipt)).raw);
       assert(await solanaIntentMatches(pinned,receipt));
+      for(const mutate of [b=>delete b.ancestry,b=>b.ancestry[0].slot++,b=>b.parentSlot--,
+        b=>b.ancestry[0].previousBlockhash=b.blockhash,b=>b.ancestry.reverse().push(b.ancestry[0])]){
+        const altered=structuredClone(receipt);
+        mutate(altered.witness.block);
+        altered.witness.observationHash=hash(['xone-solana-receipt-witness/2',altered.legacyObservationHash,altered.witness.block]);
+        assert(!await solanaIntentMatches(local,altered),String(mutate));
+      }
       const fork=structuredClone(prepared.finalizedBlocks);
       fork.accounts.blockhash=key(9);
       const changed=structuredClone(receipt);

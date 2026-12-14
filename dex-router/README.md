@@ -585,6 +585,8 @@ Polygon PoS 和 Avalanche C-Chain 的标准 ERC-20 V3 SwapRouter 本地执行分
 
 新双源核账还会从两个节点并行读取该槽位的 finalized `getBlock`，只请求区块和交易首签名列表。每个响应最多 8 MiB，最多接受 65,536 条签名。双方的区块哈希、父块哈希、父槽位和有序签名列表摘要必须一致，目标签名必须恰好出现一次。父槽位可因跳槽而不相邻。缺失区块、非法签名、重复签名或任何分歧都会中止刷新并保留原记录。
 
+从第 4 版日志起，`feePreflight.finalizedBlockReview.accountBlock` 保存账户采集槽和区块哈希。双源核账要求交易收录槽严格晚于该槽。两个节点各按父槽回溯，核对每个中间块的 finalized 块头，直到与提交前已复核的账户块相连。最多核对 160 条父链接，跳过的槽位不计数。每端中间块响应合计最多 1 MiB，两端签名列表及父链查询共用配置查询超时（限制在 1 至 15 秒）。成功和失败回执的 `witness.block.ancestry` 都按槽位升序保留账户块和中间块的槽、哈希、父槽及父哈希，收录块单列在 `witness.block`。缺块、超限、超时或分叉时保留原记录。旧版回执不补造父链证明。
+
 双源核对通过后，`receipt.witness` 提供 `primaryFingerprint`、`witnessFingerprint`、`slot` 和 `observationHash`。新记录的 `witness.block` 还保存 `blockhash`、`previousBlockhash`、`parentSlot`、从零开始的 `signatureIndex`、`signatureCount` 和 `signaturesHash`。日志摘要绑定原始意图、两端来源、区块归属及结算或失败结果。单源终局和旧日志可能没有这份证据。为无见证的旧记录补证时，使用包含终态的刷新请求，两个节点的结果还须与原记录一致。已有见证的终局和 `SETTLEMENT_MISMATCH` 直接读取日志，不会自动改写旧版见证。两端观察一致仍需另验实际故障域独立性和共识最终性。
 
 管理员可用 `GET /v1/transactions/{signature}?verifyBlock=true` 为只有旧版双源见证的 `FINALIZED` 或 `FAILED` 回执补验区块。服务按原指纹分别定位主节点和见证节点，配置顺序改变或插入新节点不改变两端角色。两端须重新核对已签名交易、完整终局和区块归属。原来源缺失、节点分歧或与旧结算不符时保留原记录，可在恢复后重试。已有区块见证时直接返回，无双源见证时拒绝补验。补验不重发交易。带区块见证的公开回执还提供顶层 `legacyObservationHash`，可与同一终局的旧版 `witness.observationHash` 比对。

@@ -60,7 +60,8 @@ const simulation={...execution,signedEvidenceHash,modelVersion:'xone-solana-sign
   transactionSha256,messageSha256,preparationHash,unsignedEvidenceHash:evidenceHash,
   signed:true,submitted:false,independentProductionVerification:false};
 const feePreflight={chainKey,preparationHash,transactionSha256,feeMessageSha256:messageSha256,
-  finalizedBlockReview:{primaryFingerprint:hash('primary'),witnessFingerprint:null,blocksHash:hash(preparation.finalizedBlocks)},
+  finalizedBlockReview:{primaryFingerprint:hash('primary'),witnessFingerprint:null,blocksHash:hash(preparation.finalizedBlocks),
+    accountBlock:{slot:anchor.slot,blockhash:anchor.blockhash}},
   networkFeeNative:'5000',minimumSendContextSlot:5,modelVersion:'xone-solana-fee-preflight/1',
   signedSimulation:{...simulation,bindingHash:hash(simulation)}};
 const receipt={...binding,chainKey,quoteId:quote.quoteId,preparationHash,evidenceHash,signature:verified.signature,
@@ -75,6 +76,8 @@ function observation(mode){
   if(mode==='wrongIntent')altered.recipient=binding.buyToken;
   if(mode==='wrongBlocks')altered.feePreflight.finalizedBlockReview.blocksHash=hash('other');
   if(mode==='missingBlocks')delete altered.feePreflight.finalizedBlockReview;
+  if(mode==='changedAnchor')altered.feePreflight.finalizedBlockReview.accountBlock.slot--;
+  if(mode==='removedAnchor')delete altered.feePreflight.finalizedBlockReview.accountBlock;
   if(mode==='wrongSettlement')altered.settlement.actualOutput='17';
   if(mode==='wrongWire')altered.settlement.transactionSha256=hash('different transaction');
   if(mode==='wrongStatus')altered.confirmationStatus='confirmed';
@@ -173,11 +176,14 @@ try{
   const actions=()=>[prompts,verifications,submissions];
   async function checkStorage(final){
     const value=await stored(),entry=JSON.parse(value);
-    assert.deepEqual(Object.keys(entry).sort(),['accountHash','blocksHash','checksum','creationMask','exactIn','intentHash',
+    assert.deepEqual(Object.keys(entry).sort(),['accountHash','anchorHash','blocksHash','checksum','creationMask','exactIn','intentHash',
       'limitsHash','primaryFingerprint','reviewHash','signature','terminalHash','version','witnessHash']);
     assert.equal(entry.exactIn,true);
-    assert.equal(entry.version,2);
-    assert.equal(entry.blocksHash,hash(preparation.finalizedBlocks));
+    assert.equal(entry.version,3);
+    assert.equal(entry.blocksHash,hash([hash(preparation.finalizedBlocks),feePreflight.finalizedBlockReview.accountBlock]));
+    const {timestampMs,...header}=anchor;
+    assert.equal(entry.anchorHash,hash(header));
+    assert(value.length<=1024);
     assert.equal(entry.reviewHash,final?hash(feePreflight.finalizedBlockReview):null);
     assert.equal(entry.signature,walletSignature);
     assert.equal(entry.creationMask,'0');
@@ -296,7 +302,7 @@ try{
   const pending=await checkStorage(false);
   for(const fault of ['wrongWire','wrongStatus','staleSlot','overBudget','belowMinimum',
     'changedBudget','changedMinimum','partialFill',
-    'wrongIntent','wrongReplay','wrongTransit','missingTransit','wrongBlocks','missingBlocks']){
+    'wrongIntent','wrongReplay','wrongTransit','missingTransit','wrongBlocks','missingBlocks','changedAnchor','removedAnchor']){
     await reload(fault);
     assert.equal(await stored(),pending);
   }

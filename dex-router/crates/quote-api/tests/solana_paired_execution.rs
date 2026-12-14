@@ -146,6 +146,7 @@ async fn execute(
         json!({
             "primaryFingerprint":solana_rpc_fingerprint(&primary),
             "witnessFingerprint":solana_rpc_fingerprint(&secondary),
+            "accountBlock":{"slot":prepared["observedSlot"],"blockhash":prepared["finalizedBlocks"]["accounts"]["blockhash"]},
             "blocksHash":xone_domain::hash(&prepared["finalizedBlocks"]).unwrap()
         })
     );
@@ -193,6 +194,8 @@ async fn execute(
         .lock()
         .unwrap()
         .insert(signature.into(), tx);
+    bank.include_after_preparation();
+    witness.include_after_preparation();
     let path = format!("/v1/transactions/{signature}");
     let api = Api::new(config.clone()).unwrap();
     let receipt = call(&api, &path, Value::Null).await;
@@ -236,6 +239,7 @@ async fn execute(
             "blockhash":bs58::encode([9; 32]).into_string(),
             "previousBlockhash":bs58::encode([10; 32]).into_string(),
             "parentSlot":receipt["slot"].as_u64().unwrap()-2,
+            "ancestry":execution_bank::expected_ancestry(&prepared),
             "signatureIndex":1,
             "signatureCount":3,
             "signaturesHash":xone_domain::hash(&signatures).unwrap()
@@ -251,6 +255,14 @@ async fn execute(
             .map(|r| &r["params"][0])
             .collect();
         assert_eq!(slots, [&receipt["slot"]]);
+        let anchor = prepared["observedSlot"].as_u64().unwrap();
+        let intermediates = requests
+            .iter()
+            .filter(|r| r["method"] == "getBlock" && r["params"][1]["transactionDetails"] == "none")
+            .map(|r| r["params"][0].as_u64().unwrap())
+            .filter(|n| *n != anchor)
+            .collect::<Vec<_>>();
+        assert_eq!(intermediates, [anchor + 4, anchor + 2]);
     }
     drop(api);
     let trace = || {
@@ -280,6 +292,8 @@ async fn execute(
             "getGenesisHash",
             "getSignatureStatuses",
             "getTransaction",
+            "getBlock",
+            "getBlock",
             "getBlock"
         ]
     );

@@ -515,6 +515,55 @@ fn lineage_block(mode: &str, quote: u64, timestamp: u64, requested: u64, anchor:
         "parentSlot":parent,"blockTime":timestamp + depth / 2})
 }
 
+impl Bank {
+    // The local SBF worker executes at the captured Bank. Model later
+    // inclusion separately, leaving its transaction bytes and metadata intact.
+    pub fn include_after_preparation(&self) {
+        let pool = serde_json::from_value(self.data["pool"].clone()).unwrap();
+        let (anchor, _) = block_position(&pool);
+        for tx in self.transactions.lock().unwrap().values_mut() {
+            tx["slot"] = json!(anchor + 6);
+        }
+    }
+}
+
+pub fn expected_ancestry(prepared: &Value) -> Value {
+    let block = &prepared["finalizedBlocks"]["accounts"];
+    let slot = block["slot"].as_u64().unwrap();
+    let hash = |n: u8| bs58::encode([n; 32]).into_string();
+    json!([
+        {"slot":slot,"blockhash":block["blockhash"],"parentSlot":block["parentSlot"],
+         "previousBlockhash":block["previousBlockhash"]},
+        {"slot":slot+2,"blockhash":hash(12),"parentSlot":slot,"previousBlockhash":block["blockhash"]},
+        {"slot":slot+4,"blockhash":hash(10),"parentSlot":slot+2,"previousBlockhash":hash(12)}
+    ])
+}
+
+fn settlement_parent(mode: &str, slot: u64, anchor: u64, timestamp: u64, data: &Value) -> Value {
+    let hash = |n: u8| json!(bs58::encode([n; 32]).into_string());
+    let (current, previous, parent) = if slot == anchor + 4 {
+        (hash(10), hash(12), anchor + 2)
+    } else if slot == anchor + 2 {
+        let previous = match mode {
+            "settlement_gap" => return Value::Null,
+            "settlement_fork" => hash(14),
+            "candidate_fee_same_bank" => data["blockhash"].clone(),
+            _ => data["genesis"].clone(),
+        };
+        let parent = if mode == "settlement_cross" {
+            anchor - 1
+        } else {
+            anchor
+        };
+        (hash(12), previous, parent)
+    } else {
+        // A bad parent slot in the signatures response.
+        (hash(19), hash(20), anchor)
+    };
+    json!({"blockhash":current,"previousBlockhash":previous,"parentSlot":parent,
+        "blockTime":timestamp + 1})
+}
+
 pub(super) async fn rpc(State(b): State<Bank>, Json(q): Json<Value>) -> Json<Value> {
     let method = q["method"].as_str().unwrap();
     b.calls.lock().unwrap().push(method.into());
@@ -548,6 +597,9 @@ pub(super) async fn rpc(State(b): State<Bank>, Json(q): Json<Value>) -> Json<Val
                 Value::Null
             } else if lineage_depth(&mode) > 0 && requested != quote_slot {
                 lineage_block(&mode, quote_slot, timestamp, requested, &d["genesis"])
+            } else if requested > quote_slot + 1 {
+                assert_eq!(q["params"][1]["rewards"], false);
+                settlement_parent(&mode, requested, quote_slot, timestamp, d)
             } else if requested == quote_slot + 1 {
                 let parent = if mode == "conflicting_account_block" {
                     &d["blockhash"]
@@ -635,7 +687,12 @@ pub(super) async fn rpc(State(b): State<Bank>, Json(q): Json<Value>) -> Json<Val
             let context_slot = if mode == "preflight_advancing" {
                 slot + 5
             } else {
-                slot
+                values
+                    .iter()
+                    .filter_map(|v| v["slot"].as_u64())
+                    .max()
+                    .unwrap_or(slot)
+                    .max(slot)
             };
             json!({"context":{"slot":context_slot},"value":values})
         }

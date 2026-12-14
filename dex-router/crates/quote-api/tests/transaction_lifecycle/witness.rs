@@ -19,6 +19,20 @@ fn check_witness(receipt: &Value, primary: &str, secondary: &str) {
     );
     assert_eq!(proof["slot"], receipt["slot"]);
     let block = &proof["block"];
+    let anchor = &receipt["feePreflight"]["finalizedBlockReview"]["accountBlock"];
+    let ancestry = block["ancestry"].as_array().unwrap();
+    assert_eq!(ancestry.len(), 3);
+    assert_eq!(ancestry[0]["slot"], anchor["slot"]);
+    assert_eq!(ancestry[0]["blockhash"], anchor["blockhash"]);
+    for (i, header) in ancestry.iter().enumerate() {
+        let next = ancestry.get(i + 1).unwrap_or(block);
+        assert_eq!(
+            header["slot"],
+            anchor["slot"].as_u64().unwrap() + 2 * i as u64
+        );
+        assert_eq!(header["slot"], next["parentSlot"]);
+        assert_eq!(header["blockhash"], next["previousBlockhash"]);
+    }
     assert_eq!(block["parentSlot"], receipt["slot"].as_u64().unwrap() - 2);
     assert_eq!(block["blockhash"], bs58::encode([9; 32]).into_string());
     assert_eq!(
@@ -39,18 +53,34 @@ fn check_witness(receipt: &Value, primary: &str, secondary: &str) {
     assert!(!public.contains(primary) && !public.contains(secondary));
 }
 
-// Recreate pre-block journal entries from the two terminal executions. Opening
-// this copy checks both the v1 digests and the original signed intents.
-fn paired_v1_copy(source: &Path, dest: &Path, expected: [&Value; 2]) {
+fn copy_journal(source: &Path, dest: &Path, mut transform: impl FnMut(&mut Value)) {
     let mut previous = None;
     let mut output = String::new();
-    let mut converted = 0;
     for line in std::fs::read_to_string(source).unwrap().lines() {
         let mut entry: Value = serde_json::from_str(line).unwrap();
         if let Some(hash) = previous {
             entry["previousHash"] = hash;
         }
-        let receipt = &mut entry["receipt"];
+        transform(&mut entry["receipt"]);
+        let digest = xone_domain::hash(&json!([
+            entry["sequence"],
+            entry["previousHash"],
+            entry["receipt"]
+        ]))
+        .unwrap();
+        previous = Some(json!(digest));
+        entry["entryHash"] = json!(digest);
+        output.push_str(&entry.to_string());
+        output.push('\n');
+    }
+    std::fs::write(dest, output).unwrap();
+}
+
+// Recreate pre-block journal entries from v3 terminal executions. Opening
+// this copy checks both the v1 digests and the original signed intents.
+fn paired_v1_copy(source: &Path, dest: &Path, expected: [&Value; 2]) {
+    let mut converted = 0;
+    copy_journal(source, dest, |receipt| {
         if receipt["witness"].get("block").is_some() {
             let original = expected
                 .iter()
@@ -64,19 +94,8 @@ fn paired_v1_copy(source: &Path, dest: &Path, expected: [&Value; 2]) {
             );
             converted += 1;
         }
-        let digest = xone_domain::hash(&json!([
-            entry["sequence"],
-            entry["previousHash"],
-            entry["receipt"]
-        ]))
-        .unwrap();
-        previous = Some(json!(digest));
-        entry["entryHash"] = json!(digest);
-        output.push_str(&entry.to_string());
-        output.push('\n');
-    }
+    });
     assert_eq!(converted, 2);
-    std::fs::write(dest, output).unwrap();
 }
 
 fn export_pair(name: &str, before: &Value, after: &Value) {
@@ -235,6 +254,12 @@ async fn removing_a_prepared_witness_cannot_downgrade_finality() {
     *witness.transactions.lock().unwrap() = bank.transactions.lock().unwrap().clone();
     config.config.chains[1].rpc_urls.insert(1, other.clone());
     let api = Api::new(config).unwrap();
+    // Even matching RPCs cannot place a new fill in an already finalized Bank.
+    let initial = std::fs::read(&journal).unwrap();
+    rejected(&api, &path, "RECEIPT_WITNESS_MISMATCH").await;
+    assert!(std::fs::read(&journal).unwrap() == initial);
+    bank.include_after_preparation();
+    witness.include_after_preparation();
     let (status, receipt) = call(&api, &path, Value::Null).await;
     assert_eq!(status, 200);
     assert_eq!(receipt["state"], "FINALIZED");
@@ -261,6 +286,17 @@ async fn distinct_witness_required_for_finality_failure_and_legacy_reconciliatio
     let failed = submit(&api, &bank, "999").await;
     *bank.mode.lock().unwrap() = "ready".into();
     drop(api);
+    bank.include_after_preparation();
+    let v3_path = directory.path().join("schema-v3.ndjson");
+    copy_journal(&journal, &v3_path, |r| {
+        assert_eq!(r["schemaVersion"], 4);
+        r["schemaVersion"] = json!(3);
+        assert!(r["feePreflight"]["finalizedBlockReview"]
+            .as_object_mut()
+            .unwrap()
+            .remove("accountBlock")
+            .is_some());
+    });
     let path = |r: &Value| format!("/v1/transactions/{}", r["signature"].as_str().unwrap());
     let success_path = path(&sent);
     let failure_path = path(&failed);
@@ -330,6 +366,8 @@ async fn distinct_witness_required_for_finality_failure_and_legacy_reconciliatio
         ("block_fork", mismatch),
         ("block_parent", mismatch),
         ("block_parent_slot", mismatch),
+        ("settlement_gap", unavailable),
+        ("settlement_fork", mismatch),
         ("block_order", mismatch),
     ] {
         *witness.mode.lock().unwrap() = mode.into();
@@ -345,10 +383,15 @@ async fn distinct_witness_required_for_finality_failure_and_legacy_reconciliatio
         "block_bad_parent",
         "block_same_hash",
         "block_bad_hash",
+        "settlement_cross",
+        "settlement_fork",
     ] {
         *bank.mode.lock().unwrap() = mode.into();
         *witness.mode.lock().unwrap() = mode.into();
         rejected(&api, &success_path, mismatch).await;
+        if mode.starts_with("settlement_") {
+            rejected(&api, &failure_path, mismatch).await;
+        }
     }
     *bank.mode.lock().unwrap() = "ready".into();
     assert!(std::fs::read(&journal).unwrap() == initial);
@@ -414,7 +457,23 @@ async fn distinct_witness_required_for_finality_failure_and_legacy_reconciliatio
         )
     };
     let paired_path = directory.path().join("paired-v1.ndjson");
-    paired_v1_copy(&journal, &paired_path, [success, &failure]);
+    // Replay from the submitted state so v3 hashes never depend on v4 identity.
+    let mut v3 = config.clone();
+    v3.config.api.transaction_receipt_journal = v3_path.to_str().unwrap().into();
+    let api = Api::new(v3).unwrap();
+    let (status, v3_success) = call(&api, &success_path, Value::Null).await;
+    assert_eq!(status, 200);
+    let (status, v3_failure) = call(&api, &failure_path, Value::Null).await;
+    assert_eq!(status, 200);
+    drop(api);
+    for r in [&v3_success, &v3_failure] {
+        assert!(r["witness"]["block"].is_object());
+        assert!(r["witness"]["block"].get("ancestry").is_none());
+    }
+    let v4 = [success, &failure];
+    let success = &v3_success;
+    let failure = v3_failure;
+    paired_v1_copy(&v3_path, &paired_path, [success, &failure]);
     let mut paired = config.clone();
     paired.config.api.transaction_receipt_journal = paired_path.to_str().unwrap().into();
     let initial = std::fs::read(&paired_path).unwrap();
@@ -467,9 +526,9 @@ async fn distinct_witness_required_for_finality_failure_and_legacy_reconciliatio
     drop(api);
     let before = calls();
     let sealed = std::fs::read(&paired_path).unwrap();
-    for restart in [config, legacy, paired] {
+    for (restart, records) in [(config, v4), (legacy, v4), (paired, [success, &failure])] {
         let api = Api::new(restart).unwrap();
-        for expected in [success, &failure] {
+        for expected in records {
             let (status, restored) = call(&api, &path(expected), Value::Null).await;
             assert_eq!(status, 200);
             assert_eq!(restored["witness"], expected["witness"]);

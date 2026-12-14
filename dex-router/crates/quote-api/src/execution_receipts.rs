@@ -21,7 +21,10 @@ pub(crate) use signed_build::{SignedBuild, SignedBuildSummary};
 pub(crate) use signed_solana::finalized_headers;
 
 const MAX_RECORDS: usize = 4096;
+const MAX_ENTRY_BYTES: usize = 64 << 10;
+const MAX_ANCESTRY_BYTES: usize = 32 << 10;
 pub(crate) const MAX_BLOCK_SIGNATURES: usize = 65_536;
+pub(crate) const MAX_SETTLEMENT_LINKS: usize = 160;
 
 pub(crate) fn valid_blockhash(s: &str) -> bool {
     s.len() <= 44 && xone_domain::raydium::validate_pubkey(s).is_ok()
@@ -80,6 +83,25 @@ pub struct Receipt {
     pub witness: Option<Value>,
 }
 impl Receipt {
+    // Only the canonical encoded path can use the additional space. Do not
+    // expand the allowance for unrelated receipt fields or journal padding.
+    fn entry_limit(&self) -> Result<usize> {
+        if self.schema_version == 4 {
+            if let Some(path) = self
+                .witness
+                .as_ref()
+                .and_then(|w| w["block"].get("ancestry"))
+            {
+                let bytes = serde_json::to_vec(path).map_err(|_| err("RECEIPT_JOURNAL_CORRUPT"))?;
+                if bytes.len() > MAX_ANCESTRY_BYTES {
+                    return Err(err("RECEIPT_JOURNAL_LIMIT"));
+                }
+                return Ok(MAX_ENTRY_BYTES + bytes.len());
+            }
+        }
+        Ok(MAX_ENTRY_BYTES)
+    }
+
     fn expiry_height(&self) -> Option<u64> {
         let error = self.error.as_ref()?;
         if self.state != State::Expired || error["code"] != "SIGNATURE_NOT_OBSERVED" {
@@ -175,7 +197,8 @@ impl Receipt {
         let blockhash = block["blockhash"].as_str().ok_or_else(invalid)?;
         let previous = block["previousBlockhash"].as_str().ok_or_else(invalid)?;
         let count = block["signatureCount"].as_u64().ok_or_else(invalid)?;
-        if block.as_object().map(|v| v.len()) != Some(6)
+        let linked = self.schema_version == 4;
+        if block.as_object().map(|v| v.len()) != Some(if linked { 7 } else { 6 })
             || !valid_blockhash(blockhash)
             || !valid_blockhash(previous)
             || blockhash == previous
@@ -185,6 +208,9 @@ impl Receipt {
             || !lfj::digest(block["signaturesHash"].as_str().ok_or_else(invalid)?)
         {
             return Err(invalid());
+        }
+        if linked {
+            signed_solana::validate_ancestry(&self.preparation, block)?;
         }
         proof["observationHash"] = json!(hash(&(
             "xone-solana-receipt-witness/2",
@@ -344,11 +370,18 @@ impl Journal {
                 break;
             };
             let line = &bytes[offset..offset + end];
-            if line.len() > 65536 {
+            if line.len() > MAX_ENTRY_BYTES + MAX_ANCESTRY_BYTES {
                 return Err(err("RECEIPT_JOURNAL_LIMIT"));
             }
             let entry: Entry<StoredReceipt> =
                 serde_json::from_slice(line).map_err(|_| err("RECEIPT_JOURNAL_CORRUPT"))?;
+            let limit = match &entry.receipt {
+                StoredReceipt::Solana(r) => r.entry_limit()?,
+                _ => MAX_ENTRY_BYTES,
+            };
+            if line.len() > limit {
+                return Err(err("RECEIPT_JOURNAL_LIMIT"));
+            }
             if entry.sequence != journal.sequence + 1
                 || entry.previous_hash != journal.last_hash
                 || entry.entry_hash
@@ -387,8 +420,8 @@ impl Journal {
             .fee_preflight
             .as_ref()
             .and_then(|fee| fee.get("finalizedBlockReview"));
-        if !matches!(r.schema_version, 1..=3)
-            || (r.schema_version == 3) != review.is_some()
+        if !matches!(r.schema_version, 1..=4)
+            || (r.schema_version >= 3) != review.is_some()
             || (r.schema_version == 1
                 && r.fee_preflight
                     .as_ref()
@@ -413,6 +446,7 @@ impl Journal {
             let secondary = witness["witnessFingerprint"].as_str().unwrap_or_default();
             let expected = match witness.get("block") {
                 Some(block) => r.block_witness_for(primary, secondary, block)?,
+                None if r.schema_version == 4 => return Err(err("RECEIPT_WITNESS_INVALID")),
                 None => r.witness_for(primary, secondary)?,
             };
             if witness != &expected {
@@ -563,11 +597,14 @@ impl Journal {
         self.persist_solana(receipt)
     }
     fn persist_solana(&mut self, receipt: Receipt) -> Result<()> {
-        self.append(&receipt)?;
+        self.append_with_limit(&receipt, receipt.entry_limit()?)?;
         self.records.insert(receipt.signature.clone(), receipt);
         Ok(())
     }
     fn append(&mut self, receipt: &impl Serialize) -> Result<()> {
+        self.append_with_limit(receipt, MAX_ENTRY_BYTES)
+    }
+    fn append_with_limit(&mut self, receipt: &impl Serialize, limit: usize) -> Result<()> {
         self.require_healthy()?;
         let sequence = self
             .sequence
@@ -582,7 +619,7 @@ impl Journal {
         };
         let mut bytes = serde_json::to_vec(&entry).map_err(|_| err("RECEIPT_JOURNAL_CORRUPT"))?;
         bytes.push(b'\n');
-        if bytes.len() > 65536 || self.bytes + bytes.len() as u64 > 16 * 1024 * 1024 {
+        if bytes.len() > limit || self.bytes + bytes.len() as u64 > 16 * 1024 * 1024 {
             return Err(err("RECEIPT_JOURNAL_LIMIT"));
         }
         if self

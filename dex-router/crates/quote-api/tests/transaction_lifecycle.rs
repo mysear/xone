@@ -248,6 +248,7 @@ async fn wallet_submission_requires_signature_evidence_confirmation_and_durable_
             json!({
                 "primaryFingerprint":xone_execution_preparation::solana_rpc_fingerprint(&url),
                 "witnessFingerprint":null,
+                "accountBlock":{"slot":p["observedSlot"],"blockhash":p["finalizedBlocks"]["accounts"]["blockhash"]},
                 "blocksHash":xone_domain::hash(&p["finalizedBlocks"]).unwrap()
             })
         );
