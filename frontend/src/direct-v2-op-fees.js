@@ -77,19 +77,23 @@ export function directOpCharges(chainId,timestamp,signedHex,r,operatorOracleFee,
   return receiptCharges(fork,r,deposit,fjordDataFee(signedHex,r),operatorOracleFee===0n);
 }
 
-// Offline only. The archive reader verifies both block roots and recovers
-// the Type 2 signer. Match v3WireHash's 128 KiB ceiling for other routers.
-// No operator oracle is available here, so require both deposit parameters
-// to be zero even if the receipt explicitly discloses them.
-export function historicalOpCharges(chainId,block,deposit,wire,r){
+// Both callers verify the block roots and recover the signer before pricing
+// the exact Type 2 envelope. The attributes deposit binds omitted zeros.
+function includedOpCharges(chainId,block,deposit,wire,r){
   const fork=verifyDirectOpAttributes(chainId,block,deposit,r);
   verify(r.type==='0x2' && v3WireHash(wire)===r.transactionHash);
-  // verifyDirectOpAttributes binds each field, including an omitted zero,
-  // to the authenticated L1 attributes transaction.
+  return receiptCharges(fork,r,deposit,signedDataFee(wire,r,131072),true);
+}
+
+export {includedOpCharges as approvalOpCharges};
+
+// Offline archives require zero operator parameters even when the receipt
+// explicitly discloses both fields.
+export function historicalOpCharges(chainId,block,deposit,wire,r){
   for(const field of ['operatorFeeScalar','operatorFeeConstant']){
     verify(!Object.hasOwn(r,field) || opQuantity(r[field])===0n);
   }
-  return receiptCharges(fork,r,deposit,signedDataFee(wire,r,131072),true);
+  return includedOpCharges(chainId,block,deposit,wire,r);
 }
 
 function receiptCharges(fork,r,deposit,data,allowOmittedZero){

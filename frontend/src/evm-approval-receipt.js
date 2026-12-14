@@ -1,0 +1,185 @@
+import {request,timedPreflight,pinnedReader,tokenQuantity,rpcInteger,validHash,
+  readV3BlockReceipts,checkEvmBlockReceipts} from './evm-wallet.js?v=direct-v2-allowance';
+import {encodeBlockTransaction,sameExecutionHeader} from './evm-block-transactions.js';
+import {evmHeaderHash} from './evm-block-roots.js';
+import {checkInclusion,directReceiptFields} from './direct-v2-receipt.js?v=direct-v2-allowance';
+import {approvalOpCharges} from './direct-v2-op-fees.js';
+import {opFeeFields} from './v3-op-fees.js';
+import {verifyEvmSigner} from './evm-signer.js';
+import {keccak256,v3WireHash} from './keccak.js';
+import {encodeTransactionTemplate} from './model.js?v=direct-v2-allowance';
+
+const word=n=>BigInt(n).toString(16).padStart(64,'0');
+const topic=keccak256('0x'+Array.from('Approval(address,address,uint256)',c=>c.charCodeAt(0).toString(16)).join(''));
+const same=(a,b)=>encodeTransactionTemplate(a)===encodeTransactionTemplate(b);
+const address=a=>typeof a==='string' && /^0x[0-9a-f]{40}$/.test(a) && BigInt(a)!==0n;
+const rollup=chainId=>chainId==='0x2105' || chainId==='0xa';
+const digest=h=>typeof h==='string' && /^[0-9a-f]{64}$/.test(h) && validHash('0x'+h);
+const decimal=n=>typeof n==='string' && /^(0|[1-9][0-9]{0,77})$/.test(n);
+function verify(ok){
+  if(!ok)throw Error('授权文件、交易或区块回执不一致，请核对网络及原始记录。');
+}
+
+// The public download describes the intended call. It contains neither
+// the original quote nor wallet-selected fees. Never authorize a swap from it.
+export function validateApprovalPackage(pkg){
+  const {chainKey,owner,token,spender,observedAllowance,requiredInput,quoteId,quoteBlockHash,
+    preparationHash,bindingHash,executionAdapterVersion,blockHash,blockNumber,expiresAtMs}=pkg;
+  const direct=executionAdapterVersion==='direct-v2/1';
+  const router=executionAdapterVersion==='uniswap-v2-router02/1.1.0-beta.0';
+  verify(direct?['evm:56','evm:10','evm:8453'].includes(chainKey):
+    router?['evm:1','evm:31337'].includes(chainKey):
+      executionAdapterVersion==='pancake-v3/bsc-official-swap-router-single-1' && chainKey==='evm:56' &&
+      spender==='0x1b81d678ffb9c0263b24a97847620c99d213eb14');
+  verify([owner,token,spender].every(address) && new Set([owner,token,spender]).size===3 &&
+    typeof quoteId==='string' && digest(quoteId.replace(/^xo-/,'')) && digest(preparationHash) && digest(bindingHash) &&
+    [quoteBlockHash,blockHash].every(validHash) &&
+    decimal(blockNumber) && BigInt(blockNumber)>0n && BigInt(blockNumber)<1n<<64n &&
+    Number.isSafeInteger(expiresAtMs) && expiresAtMs>0 && expiresAtMs%1000===0 &&
+    decimal(observedAllowance) && decimal(requiredInput) && BigInt(observedAllowance)<BigInt(requiredInput) &&
+    BigInt(requiredInput)<(1n<<256n)-1n);
+  const amount=observedAllowance==='0'?requiredInput:'0';
+  const transaction={chainId:'0x'+BigInt(chainKey.slice(4)).toString(16),from:owner,to:token,
+    value:'0x0',data:'0x095ea7b3'+word(spender)+word(amount)};
+  verify(same(pkg,{action:amount==='0'?'RESET':'APPROVE',chainKey,owner,token,spender,amount,requiredInput,
+    observedAllowance,quoteId,quoteBlockHash,preparationHash,bindingHash,executionAdapterVersion,
+    blockHash,blockNumber,expiresAtMs,transaction,signed:false,submitted:false}));
+  return pkg;
+}
+
+function signedCall(tx,expected,hash){
+  const {chainId,from,to,data}=expected;
+  verify(tx.hash===hash && tx.from===from && tx.to===to && tx.input===data && tx.value==='0x0' &&
+    ['0x0','0x1','0x2'].includes(tx.type) && (!rollup(chainId) || tx.type==='0x2') && rpcInteger(tx.gas)>=21000n);
+  const wire=encodeBlockTransaction(chainId,tx);
+  verify(v3WireHash(wire)===hash);
+  const parity=tx.type==='0x0'?BigInt(tx.v)-35n-2n*BigInt(chainId):BigInt(tx.yParity??tx.v);
+  verifyEvmSigner(encodeBlockTransaction(chainId,tx,true),from,parity,BigInt(tx.r),BigInt(tx.s));
+  if(tx.type==='0x2')verify(rpcInteger(tx.maxPriorityFeePerGas,256)<=rpcInteger(tx.maxFeePerGas,256));
+  return wire;
+}
+
+function fees(tx,r,block,deposit,wire,chainId){
+  const base=rpcInteger(block.baseFeePerGas,256),used=rpcInteger(r.gasUsed);
+  const cap=rpcInteger(tx.type==='0x2'?tx.maxFeePerGas:tx.gasPrice,256);
+  const bid=tx.type==='0x2'?base+rpcInteger(tx.maxPriorityFeePerGas,256):cap;
+  const price=bid<cap?bid:cap;
+  verify(cap>=base && price===rpcInteger(r.effectiveGasPrice,256) &&
+    (tx.gasPrice==null || price===rpcInteger(tx.gasPrice,256)) &&
+    used>=21000n && used<=rpcInteger(tx.gas) && rpcInteger(tx.gas)<=rpcInteger(block.gasLimit));
+  let l1=0n,operator=0n;
+  if(rollup(chainId)){
+    const charges=approvalOpCharges(chainId,block,deposit,wire,r);
+    verify(charges.attributesTransactionHash===deposit.hash);
+    ({l1,operator}=charges);
+  }else verify(opFeeFields.every(k=>!Object.hasOwn(r,k)));
+  return {gasUsed:String(used),effectiveGasPrice:String(price),executionFeeWei:String(used*price),
+    l1FeeWei:String(l1),operatorFeeWei:String(operator),feeWei:String(used*price+l1+operator)};
+}
+
+// An index miss does not establish a reorg. Revisit the original height by
+// number and compare its canonical header and transaction list across reads.
+async function priorBlock(blockAt,previous,pkg,hash){
+  const {blockNumber,blockHash,transactionIndex}=previous;
+  verify(previous.transactionHash===hash && previous.chainKey===pkg.chainKey && validHash(blockHash) &&
+    decimal(blockNumber) && BigInt(blockNumber)>BigInt(pkg.blockNumber) && BigInt(blockNumber)<1n<<64n &&
+    decimal(transactionIndex) && BigInt(transactionIndex)<4096n);
+  const tag='0x'+BigInt(blockNumber).toString(16),block=await blockAt(tag);
+  verify(block?.number===tag && validHash(block.hash) && evmHeaderHash(pkg.transaction.chainId,block)===block.hash &&
+    Array.isArray(block.transactions) && block.transactions.length<=4096 && block.transactions.every(validHash) &&
+    new Set(block.transactions).size===block.transactions.length);
+  if(block.hash===blockHash)verify(block.transactions[Number(transactionIndex)]===hash);
+  return block;
+}
+
+async function inspect(provider,pkg,transactionHash,previous,check){
+  const {chainKey,transaction,owner,spender,token,amount}=pkg,{chainId}=transaction;
+  const network=async()=>verify(await request(provider,'eth_chainId')===chainId);
+  const read=()=>Promise.all([request(provider,'eth_getTransactionByHash',[transactionHash]),
+    request(provider,'eth_getTransactionReceipt',[transactionHash])]);
+  const blockAt=(tag,full=false)=>request(provider,'eth_getBlockByNumber',[tag,full]);
+  await network();
+  check();
+  const [tx,r]=await read();
+  check();
+  const wire=tx===null?null:signedCall(tx,transaction,transactionHash);
+  const prior=previous?await priorBlock(blockAt,previous,pkg,transactionHash):null;
+  const reorg=!!prior && prior.hash!==previous.blockHash;
+  if(prior){
+    check();
+    if(r?.blockNumber===prior.number){
+      verify(r.blockHash===prior.hash && prior.transactions[Number(rpcInteger(r.transactionIndex))]===transactionHash);
+    }else if(reorg){
+      verify(!prior.transactions.includes(transactionHash));
+    }else verify(r===null);
+  }
+  const result={transactionHash,chainKey,reorg};
+  if(r===null){
+    verify(tx===null || (tx.blockHash===null && tx.blockNumber===null && tx.transactionIndex===null));
+    result.status=reorg?'REORGED':tx===null?'UNSEEN':'PENDING';
+  }else{
+    verify(tx && r.transactionHash===transactionHash && r.contractAddress===null &&
+      r.from===owner && r.to===token && r.type===tx.type && validHash(r.blockHash) &&
+      ['blockHash','blockNumber','transactionIndex'].every(k=>r[k]===tx[k]));
+    const height=rpcInteger(r.blockNumber),index=Number(rpcInteger(r.transactionIndex));
+    const reviewed=BigInt(pkg.blockNumber);
+    verify(height>reviewed && index<4096);
+    const block=await blockAt(r.blockNumber);
+    verify(block.number===r.blockNumber && block.hash===r.blockHash &&
+      (height===reviewed+1n)===(block.parentHash===pkg.blockHash) && Array.isArray(block.transactions) &&
+      block.transactions.length<=4096 && block.transactions[index]===transactionHash);
+    if(prior){
+      const oldHeight=BigInt(prior.number);
+      verify((height===oldHeight+1n)===(block.parentHash===prior.hash) &&
+        (oldHeight===height+1n)===(prior.parentHash===block.hash));
+    }
+    check();
+    const [fullBlock,rows]=await Promise.all([blockAt(block.number,true),readV3BlockReceipts(provider,block,check)]);
+    checkEvmBlockReceipts(block,rows,r,index);
+    verify(directReceiptFields.every(k=>Object.hasOwn(r,k)===Object.hasOwn(rows[index],k) && r[k]===rows[index][k]));
+    await checkInclusion({chainId,block,fullBlock,rows,index,signedHex:wire},check);
+    check();
+    const success=r.status==='0x1';
+    if(success){
+      const [event]=r.logs;
+      verify(r.logs.length===1 && event.address===token && event.data==='0x'+word(amount) &&
+        same(event.topics,[topic,'0x'+word(owner),'0x'+word(spender)]));
+    }else verify(r.status==='0x0' && r.logs.length===0);
+
+    // A later transaction can consume or replace this allowance, even in
+    // the same block. Keep actual state separate from the Approval event.
+    const head=await blockAt('latest'),number=rpcInteger(head.number);
+    verify(number>=height && (!prior || number>=BigInt(prior.number)) &&
+      validHash(head.hash) && evmHeaderHash(chainId,head)===head.hash &&
+      (number===height)===(head.hash===block.hash) && (number===height+1n)===(head.parentHash===block.hash));
+    const allowance=async header=>String(tokenQuantity(await pinnedReader(provider,header.hash)('eth_call',
+      {to:token,data:'0xdd62ed3e'+word(owner)+word(spender)})));
+    check();
+    const blockAllowance=await allowance(block);
+    const currentAllowance=number===height?blockAllowance:await allowance(head);
+    const canonical=await blockAt(block.number);
+    verify(sameExecutionHeader(block,canonical));
+    if(number!==height)verify(sameExecutionHeader(head,await blockAt(head.number)));
+    Object.assign(result,{status:success?'SUCCESS':'REVERTED',blockNumber:String(height),blockHash:block.hash,
+      transactionIndex:String(index),
+      headNumber:String(number),headHash:head.hash,blockAllowance,currentAllowance,
+      allowanceChanged:blockAllowance!==amount || currentAllowance!==amount,
+      ...fees(tx,r,block,fullBlock.transactions[0],wire,chainId)});
+  }
+  check();
+  const [lastTx,lastReceipt]=await read();
+  verify(same(tx,lastTx) && same(r,lastReceipt));
+  if(prior){
+    check();
+    const last=await priorBlock(blockAt,previous,pkg,transactionHash);
+    verify(sameExecutionHeader(prior,last) && same(prior.transactions,last.transactions));
+  }
+  await network();
+  return result;
+}
+
+export async function reviewApprovalReceipt(provider,pkg,hash,current,previous=null){
+  validateApprovalPackage(pkg);
+  verify(validHash(hash));
+  return timedPreflight(provider,inspect,[pkg,hash,previous],Date.now()+30000,current,30000);
+}

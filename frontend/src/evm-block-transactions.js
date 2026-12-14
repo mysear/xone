@@ -47,7 +47,7 @@ export function encodeBlockTransaction(chainId,t,signing=false){
   verify(type==='0x3' || (t.blobVersionedHashes==null && t.maxFeePerBlobGas==null));
   verify(type==='0x4' || t.authorizationList==null);
   if(type==='0x7e'){
-    verify(!signing && chainId!=='0x38' && (t.isSystemTx===undefined || t.isSystemTx===false) &&
+    verify(!signing && ['0xa','0x2105'].includes(chainId) && (t.isSystemTx===undefined || t.isSystemTx===false) &&
       t.accessList==null && t.maxFeePerGas==null && t.maxPriorityFeePerGas==null);
     return '0x7e'+list([bytes(t.sourceHash,32),bytes(t.from,20),recipient,number(t.mint??'0x0'),
       value,gas,'80',input]);
@@ -69,7 +69,7 @@ export function encodeBlockTransaction(chainId,t,signing=false){
   const fields=[number(t.chainId),nonce,...fees,gas,recipient,value,input,accessList(t.accessList)];
   if(type==='0x3'){
     const hashes=boundedList(t.blobVersionedHashes,4096);
-    verify(chainId==='0x38' && t.to!==null && hashes.length>0 &&
+    verify(['0x1','0x7a69','0x38'].includes(chainId) && t.to!==null && hashes.length>0 &&
       hashes.every(hash=>typeof hash==='string' && hash.startsWith('0x01')));
     fields.push(number(t.maxFeePerBlobGas),list(hashes.map(hash=>bytes(hash,32))));
   }
@@ -91,7 +91,7 @@ export function sameExecutionHeader(a,b){
 }
 
 export function encodeBlockTransactions(chainId,block,fullBlock){
-  verify(['0x38','0xa','0x2105'].includes(chainId) && sameExecutionHeader(block,fullBlock) &&
+  verify(['0x1','0x7a69','0x38','0xa','0x2105'].includes(chainId) && sameExecutionHeader(block,fullBlock) &&
     Array.isArray(block.transactions) && block.transactions.length>0 && block.transactions.length<=4096 &&
     Array.isArray(fullBlock.transactions) && block.transactions.length===fullBlock.transactions.length);
   const raw=[];

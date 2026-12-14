@@ -111,6 +111,16 @@ DirectV2、Router02 和 Pancake V3 的交易准备只被 `EVM_APPROVAL_REQUIRED`
 
 **报价过期不会撤销已上链的授权。** 授权对象可在额度内转走代币。下载后页面清除当前交易报价，请勿复用旧文件。若授权对象变更或不再兑换，请在钱包中检查和管理剩余额度。
 
+#### 外部钱包授权后核账
+
+1. 将浏览器钱包切换到授权时的网络，展开「卖币授权交易核账」。选择本页下载的原始未签名授权调用 JSON（最多 64 KiB），填写外部钱包返回的授权交易哈希。报价过期或刷新后仍可查询。归零与限额授权是两笔交易，分别使用各自的文件和哈希。
+2. 核对文件中的付款人、卖币合约、授权对象与额度。勾选同意后点击「只读核账」。文件在浏览器本地读取，钱包节点会收到交易哈希、相关地址和额度查询。页面不请求连接账户、签名或广播。
+3. 收录后查看执行结果、执行费、收录块末和最新观测区块的额度。执行费按 Gas 用量和有效单价计算。Base 和 Optimism 还会显示 L1 数据费、运营商费用及三项合计。回滚也可能付费。即使交易成功，其他调用也可能已消耗或修改额度，请重新取价并复查。若节点未见交易或仍待打包，请稍后重查，勿重复提交。
+
+保持面板打开，使用相同文件和哈希再次勾选查询，可复查上次收录是否变化。关闭面板、清除、修改输入或刷新会丢弃该对照记录。单节点观测不能证明最终性。文件中的历史报价和准备摘要仅供对照，核账不会恢复旧报价的有效性。
+
+Ethereum、BSC 及本地测试链 31337 支持受 EIP-155 保护的传统交易和类型 1、2 交易。Base 的 Jovian 和 Optimism 的 Jovian、Karst 规则下仅支持类型 2 授权交易，升级块除外。页面核对收录块首笔 L1 属性交易、签名交易字节及回执费率，缺少所需证据时核账停止。节点需支持完整区块、历史回执和按区块哈希读取合约状态。
+
 #### 本地复验授权调用
 
 从仓库根目录运行。先将 `XONE_GRID_REPORTS` 指向已有的[三链 V2 归档报告目录](../integration/README.md#三链-v2-单池执行回放)。需要本机 Chrome、Playwright 和 `integration/.runtime/stable-reference` 中的 ethers 与 Ganache。可用 `PLAYWRIGHT_MODULE` 指定 Playwright 模块目录。
@@ -136,6 +146,9 @@ DirectV2、Router02 和 Pancake V3 的交易准备只被 `EVM_APPROVAL_REQUIRED`
   node --test frontend/test/evm-approval.test.js
   node frontend/test/evm-approval-browser.mjs
   node frontend/test/evm-approval-vm.mjs
+  XONE_APPROVAL_RECEIPT_INPUT="$XONE_BROWSER_OUTPUT/approvals.json" node --test frontend/test/evm-approval-receipt.test.js
+  node --test frontend/test/approval-op-fees.test.js
+  node frontend/test/evm-approval-receipt-browser.mjs
 )
 ```
 

@@ -11,8 +11,8 @@ function check(ok){
   if(!ok)throw Error('交易、回执或区块头与收录区块不一致。');
 }
 function rollup(chain){
-  check(['0x38','0xa','0x2105'].includes(chain));
-  return chain!=='0x38';
+  check(['0x1','0x7a69','0x38','0xa','0x2105'].includes(chain));
+  return chain==='0xa' || chain==='0x2105';
 }
 function bytes(value,size){
   check(typeof value==='string' && value.length<=2+2*maxValue && value.length%2===0 &&
@@ -69,7 +69,7 @@ export function evmHeaderHash(chain,block){
   const length=tail.findLastIndex(key=>block[key]!=null)+1;
   check((op?length===6:[1,2,5,6].includes(length)) && block.balHash==null && block.slotNumber==null);
   const extra=bytes(block.extraData),mix=bytes(block.mixHash,32);
-  if(op)check(extra.length<=64);
+  if(chain!=='0x38')check(extra.length<=64);
   else{
     // Parlia commits the subsecond offset in mixHash, not as a separate field.
     const millis=BigInt('0x'+mix);

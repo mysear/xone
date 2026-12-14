@@ -132,6 +132,10 @@ function rawTransaction(u,t){
   if(t.type==='0x7e')return '0x7e'+u.RLP.encode([
     t.sourceHash,t.from,t.to,bytes(t.mint),bytes(t.value),bytes(t.gas),'0x',t.input
   ]).slice(2);
+  if(t.type==='0x0'||t.type==='0x1')return u.serializeTransaction({
+    type:Number(t.type),chainId:Number(t.chainId),nonce:t.nonce,gasLimit:t.gas,value:t.value,
+    to:t.to,data:t.input,gasPrice:t.gasPrice,...(t.type==='0x1'?{accessList:t.accessList}:{})
+  },{v:Number(t.v),r:t.r,s:t.s});
   return u.serializeTransaction(transactionBody(t),{v:Number(t.v),r:t.r,s:t.s});
 }
 

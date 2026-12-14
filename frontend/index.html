@@ -305,6 +305,18 @@
       </div></section>
     </section>
 
+    <details id="evmApprovalReceipt" class="card receipt-panel">
+      <summary>卖币授权交易核账</summary>
+      <p class="details">报价过期或刷新后仍可核账。请切换钱包到授权网络，选择页面下载的未签名授权调用，填写外部钱包实际执行授权的交易哈希。文件仅在本地读取，切勿选择签名文件。</p>
+      <label>原授权调用（JSON）<input id="evmApprovalReceiptFile" type="file" accept=".json,application/json" /></label>
+      <p id="evmApprovalReceiptTerms" class="details"></p>
+      <label>授权交易哈希<input id="evmApprovalReceiptHash" placeholder="0x…" autocomplete="off" spellcheck="false" /></label>
+      <label class="auto-refresh"><input id="evmApprovalReceiptConsent" type="checkbox" autocomplete="off" disabled /> 我已核对文件条款，同意向钱包节点发送交易哈希、相关地址和额度查询。仅只读核账，不连接账户、不签名、不广播。</label>
+      <button id="evmApprovalReceiptCheck" type="button" disabled>只读核账</button>
+      <button id="evmApprovalReceiptClear" type="button" class="secondary">清除</button>
+      <p id="evmApprovalReceiptStatus" class="details" role="status"></p>
+    </details>
+
     <details id="directV2Receipt" class="card receipt-panel">
       <summary>DirectV2 外部交易核账</summary>
       <div id="directV2BroadcastHistory" hidden></div>
