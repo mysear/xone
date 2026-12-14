@@ -6,7 +6,7 @@ const assert = require('node:assert/strict');
 const {createHash} = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
-const {prestate, archiveSha256} = require('./grid_v2.cjs');
+const {prestate, archivePrestate, archiveSha256} = require('./grid_v2.cjs');
 const runtime = require('node:module').createRequire(
   path.resolve(__dirname, '../../.runtime/stable-reference/package.json'));
 const {ethers} = runtime('ethers');
@@ -34,13 +34,18 @@ const pairs = {
   'bsc-pancake-v2': ['pancake-v2', '0x16b9a82891338f9ba80e2d6970fdda79d1eb0dae'],
 };
 
-async function pairState(p, block, code, slots, view, values) {
-  const {factory, code_sha256} = p.v2;
+const factoryHashes = {
+  'uniswap-v2': '3abc53f12a9cb8ae37ebfada9efc261c1ab4c2759d161e341a49bf67df3f8321',
+  'pancake-v2': '74aa65f879c1865d63680e869d990a43a151431b52836929dd0d166e4f056f7f',
+};
+
+async function pairFactory(p, code, view) {
+  const {factory} = p.v2;
   const factoryHash = code.get(factory);
+  assert.equal(factoryHash, factoryHashes[p.protocol]);
   let factorySource;
   if (p.protocol === 'uniswap-v2') {
     assert.equal(p.chain_key, 'evm:1');
-    assert.equal(factoryHash, '3abc53f12a9cb8ae37ebfada9efc261c1ab4c2759d161e341a49bf67df3f8321');
     // Neither Ethereum prestate captured slot 5. Bind the pair to the factory
     // via the core 1.0.1 creation hash pinned in reference/v2-complete.
     const salt = ethers.utils.solidityKeccak256(['address', 'address'], [p.token0, p.token1]);
@@ -49,10 +54,15 @@ async function pairState(p, block, code, slots, view, values) {
     factorySource = 'CREATE2';
   } else {
     assert.equal(p.chain_key, 'evm:56');
-    assert.equal(factoryHash, '74aa65f879c1865d63680e869d990a43a151431b52836929dd0d166e4f056f7f');
     assert.equal((await view(p.pool_id, 'factory')).toLowerCase(), factory);
     factorySource = 'PAIR_GETTER';
   }
+  return {factoryHash, factorySource};
+}
+
+async function pairState(p, block, code, slots, view, values) {
+  const {factory, code_sha256} = p.v2;
+  const {factoryHash, factorySource} = await pairFactory(p, code, view);
   const [r0, r1, timestamp] = await view(p.pool_id, 'getReserves');
   assert.deepEqual([r0.toString(), r1.toString()], [p.reserve0, p.reserve1]);
   // Both pinned pair runtimes guard swap using the non-public unlocked slot.
@@ -89,10 +99,57 @@ async function balances(directory, id, parser) {
   assert.equal(block.timestamp_ms, Number(BigInt(d.block.timestamp)) * 1000);
   if (parser) await parser.prepare(d, p);
 
+  return withArchiveView(d, p, parser, async (view, code, slots, traces, executed) => {
+    assert.equal(code.get(p.pool_id), (pairs[id] ? p.v2 : p.stable).code_sha256);
+    if (samples[id]) assert.equal(code.get(p.stable.implementation), p.stable.implementation_code_sha256);
+    const values = [];
+    for (const key of ['token0', 'token1']) {
+      const token = (await view(p.pool_id, key)).toLowerCase();
+      assert.equal(token, p[key]);
+      if (samples[id]) assert(executed.has(p.stable.implementation), 'missing pool implementation');
+      values.push((await view(token, 'balanceOf', p.pool_id)).toString());
+    }
+    return {
+      archive_id: id, block_hash: block.hash, state_root: d.block.stateRoot, pool: p.pool_id,
+      token0: p.token0, token1: p.token1, raw_balance0: values[0], raw_balance1: values[1],
+      archive_sha256: archiveSha256(id), report_sha256: sha(reportBytes), traces,
+      ...(pairs[id] ? await pairState(p, block, code, slots, view, values) : {}),
+      ...(parser ? await parser.fields(d, p, view) : {}),
+    };
+  });
+}
+
+async function archiveFactory(id, parser) {
+  const d = await archivePrestate(id);
+  const [protocol, pool_id] = pairs[id];
+  const factories = d.deployments.filter(a => sha(ethers.utils.arrayify(a.code)) === factoryHashes[protocol]);
+  assert.equal(factories.length, 1, 'ambiguous factory runtime');
+  const factory = factories[0].address.toLowerCase();
+  const pair = d.deployments.find(a => a.address.toLowerCase() === pool_id);
+  // Both pinned V2 pairs store the ordered token addresses in slots 6 and 7.
+  // Derive the storage keys before loading the VM, then cross-check both getters.
+  const token = index => ethers.utils.hexZeroPad(
+    pair.proof.storageProof.find(slot => BigInt(slot.key) === index).value, 20).toLowerCase();
+  const token0 = token(6n), token1 = token(7n);
+  const p = {protocol, pool_id, chain_key: 'evm:' + d.chain_id, token0, token1, v2: {factory}};
+  await parser.prepare(d, p);
+  return withArchiveView(d, p, parser, async (view, code, slots, traces) => {
+    assert.equal((await view(pool_id, 'token0')).toLowerCase(), token0);
+    assert.equal((await view(pool_id, 'token1')).toLowerCase(), token1);
+    const {factorySource} = await pairFactory(p, code, view);
+    return {
+      archive_id: id, archive_sha256: archiveSha256(id), block_hash: d.expected_block_hash,
+      state_root: d.block.stateRoot, pool: pool_id, token0, token1, factory, factory_source: factorySource,
+      traces, ...await parser.fields(d, p, view),
+    };
+  });
+}
+
+async function withArchiveView(d, p, parser, inspect) {
   const chainId = Number(d.chain_id);
   const raw = ganache.provider({
     wallet: {totalAccounts: 0}, logging: {quiet: true}, miner: {timestampIncrement: 0},
-    chain: {chainId, networkId: chainId, hardfork: 'shanghai', time: new Date(block.timestamp_ms)},
+    chain: {chainId, networkId: chainId, hardfork: 'shanghai', time: new Date(Number(BigInt(d.block.timestamp)) * 1000)},
   });
   const rpc = (method, ...params) => raw.request({method, params});
   const code = new Map(), slots = new Map(), traces = [];
@@ -133,8 +190,6 @@ async function balances(directory, id, parser) {
         if (BigInt(value)) await rpc('evm_setAccountStorageAt', addr, word(key), word(value));
       }
     }
-    assert.equal(code.get(p.pool_id), (pairs[id] ? p.v2 : p.stable).code_sha256);
-    if (samples[id]) assert.equal(code.get(p.stable.implementation), p.stable.implementation_code_sha256);
     raw.on('ganache:vm:tx:step', ({data}) => {
       executed.add(address(data.codeAddress));
       const op = data.opcode.name;
@@ -144,20 +199,7 @@ async function balances(directory, id, parser) {
       if (['CALL', 'CALLCODE', 'DELEGATECALL', 'STATICCALL'].includes(op))
         targets.add('0x' + word(data.stack.at(-2)).slice(-40));
     });
-    const values = [];
-    for (const key of ['token0', 'token1']) {
-      const token = (await view(p.pool_id, key)).toLowerCase();
-      assert.equal(token, p[key]);
-      if (samples[id]) assert(executed.has(p.stable.implementation), 'missing pool implementation');
-      values.push((await view(token, 'balanceOf', p.pool_id)).toString());
-    }
-    return {
-      archive_id: id, block_hash: block.hash, state_root: d.block.stateRoot, pool: p.pool_id,
-      token0: p.token0, token1: p.token1, raw_balance0: values[0], raw_balance1: values[1],
-      archive_sha256: archiveSha256(id), report_sha256: sha(reportBytes), traces,
-      ...(pairs[id] ? await pairState(p, block, code, slots, view, values) : {}),
-      ...(parser ? await parser.fields(d, p, view) : {}),
-    };
+    return await inspect(view, code, slots, traces, executed);
   } finally {
     await raw.disconnect();
   }
@@ -173,7 +215,7 @@ async function main(args) {
   fs.writeFileSync(output, JSON.stringify({rows}) + '\n', {flag: 'wx'});
 }
 
-module.exports = {balances};
+module.exports = {balances, archiveFactory, pairIds: Object.keys(pairs)};
 
 if (require.main === module) main(process.argv.slice(2)).catch(err => {
   console.error(err.stack.slice(0, 1000));

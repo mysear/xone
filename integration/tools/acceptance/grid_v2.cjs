@@ -70,7 +70,7 @@ function compile(extra = '') {
   return output.contracts['Probe.sol'];
 }
 
-async function prestate(id, report) {
+async function archivePrestate(id) {
   const [name, digest, dir, file = 'prestate-evidence.json'] = archives[id];
   const root = 'integration/test/source/deployment-catalog';
   const archive = fs.readFileSync(path.join(ROOT, root, 'evidence', name + '.tar.gz'));
@@ -79,12 +79,17 @@ async function prestate(id, report) {
   const d = JSON.parse(execFileSync('tar', ['-xzOf', '-', member], {input: archive, maxBuffer: 8 << 20}));
   const h = verifyHeader(d.chain, d.block);
   assert.equal(h.hash, d.expected_block_hash);
-  assert.equal(h.hash, report.fixed_H.hash);
-  assert.equal(h.height, report.fixed_H.height);
   assert.equal(h.chain_id, String(d.chain_id));
   assert.deepEqual(d.missing_proofs, []);
   // Same secure trie primitive as r01_public_catalog_evm_commitments.cjs.
   await verifyPrestate({...d, chain_id: '1'}, [], {allowAbsentRPCZeroHashes: true});
+  return d;
+}
+
+async function prestate(id, report) {
+  const d = await archivePrestate(id);
+  assert.equal(d.expected_block_hash, report.fixed_H.hash);
+  assert.equal(Number(BigInt(d.block.number)), report.fixed_H.height);
   return d;
 }
 
@@ -222,7 +227,7 @@ async function main([input, directory, output]) {
   if (errors.length) process.exitCode = 1;
 }
 
-module.exports = {prestate, archiveSha256: id => archives[id][1], compile, source, invariantError, candidate};
+module.exports = {prestate, archivePrestate, archiveSha256: id => archives[id][1], compile, source, invariantError, candidate};
 
 if (require.main === module) main(process.argv.slice(2)).catch(err => {
   console.error(err.stack.slice(0, 1000));

@@ -384,7 +384,20 @@ python3.11 "$tools/grid_parser_plans.py" "$XONE_GRID_OUTPUT" "$XONE_GRID_PROCESS
 
 默认要求 56 条全部通过。若仅缺少明确列出的工厂证明，用新输出路径、为 Rust 命令设置 `XONE_GRID_PARTIAL=1` 并给 Python 核验命令添加 `--partial`，可复核已具备的部分。Rust 只处理四个方向与模式组合齐全的池。Python 另核对缺证池原有的 ExactIn，逐条记录来源和缺项，`full_grid_complete` 仍为假。
 
-可先离线生成按链、区块和工厂合并的只读请求。将响应按请求 ID 存为 `1.json`、`2.json`，再导入到新目录。
+**先检查历史证明。** 按[固定块复验准备步骤](test/source/deployment-catalog/README.md#fresh-evm-anchors)安装 `stable-reference` 与 `receipt-root-reference` 两套 Node 依赖。随后可在仓库根目录直接从入库的固定归档生成请求和核验补件，无需 Go、Rust 构建或旧回放目录。第一条 Python 命令离线运行，第二条还会向环境变量 `BSC_RPC_URL` 指定的 HTTPS 历史节点请求 BSC 证明。每条命令使用新的输出目录。
+
+```sh
+tools=integration/tools/acceptance
+mkdir -p integration/artifacts/local
+proof_out=$(mktemp -d "$PWD/integration/artifacts/local/factory.XXXXXXXX")
+responses=integration/test/source/deployment-catalog/evidence/ethereum-uniswap-v2-factory-26511767
+python3.11 -B "$tools/grid_factory_proofs.py" --from-archives "$proof_out/offline" --responses "$responses" --partial
+python3.11 -B "$tools/grid_factory_proofs.py" --from-archives "$proof_out/verified" --responses "$responses" --rpc evm:56 BSC_RPC_URL
+```
+
+查看 `summary.json` 的 `complete` 和 `missing`。仅导入 Ethereum 时仍缺 BSC。可将 `requests.json` 中 BSC 的原始请求交给历史节点，把返回的 `2.json` 和已入库的 `1.json` 放在同一个新目录，通过 `--responses` 离线导入。同一请求只能选文件或 RPC 其中一种来源。核验通过后将 `supplement.json` 交给正常进程复验。补件本身不能证明正常进程已完成解析或报价。
+
+如果已经生成五池进程原始报告，可使用下列入口同时核对报告。将响应按请求 ID 存为 `1.json`、`2.json`，再导入到新目录。
 
 ```sh
 python3.11 "$tools/grid_factory_proofs.py" "$XONE_GRID_REPORTS" "$out/requests"

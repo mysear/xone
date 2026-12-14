@@ -26,15 +26,20 @@ def generate_fields(reports, output, supplement=None):
     # Derive requests from the pinned state, never from operator-supplied keys.
     # With a supplement, the same verifier reopens both tries and executes
     # getPair in both directions in the archived factory runtime.
-    originals = original_reports(reports)
-    command = ['node', Path(__file__).with_name('grid_parser_fields.cjs'), reports, output]
+    originals = original_reports(reports) if reports is not None else None
+    source = reports if reports is not None else '--from-archives'
+    command = ['node', Path(__file__).with_name('grid_parser_fields.cjs'), source, output]
     if supplement is not None:
         command.append(supplement)
     subprocess.run(command, check=True, timeout=300)
     fields, _ = read(output)
-    require(sorted(r['archive_id'] for r in fields['rows']) == sorted(originals)
-            and all(r['report_sha256'] == originals[r['archive_id']][1] for r in fields['rows']),
-            'factory field source mismatch')
+    if originals is None:
+        require([r['archive_id'] for r in fields['rows']] == list(CHAINS)
+                and all('report_sha256' not in r for r in fields['rows']), 'factory archive source mismatch')
+    else:
+        require(sorted(r['archive_id'] for r in fields['rows']) == sorted(originals)
+                and all(r['report_sha256'] == originals[r['archive_id']][1] for r in fields['rows']),
+                'factory field source mismatch')
     return fields
 
 
@@ -71,9 +76,17 @@ def requests_for(fields):
 def split_response(group, response):
     req = group['request']
     address, keys, anchor = req['params']
-    require(isinstance(response, dict) and set(response) == {'jsonrpc', 'id', 'result'}
-            and response['jsonrpc'] == '2.0' and type(response['id']) is int and response['id'] == req['id'],
+    require(isinstance(response, dict) and response.get('jsonrpc') == '2.0'
+            and type(response.get('id')) is int and response['id'] == req['id'],
             'factory RPC response mismatch')
+    if set(response) == {'jsonrpc', 'id', 'error'}:
+        error = response['error']
+        require(isinstance(error, dict) and set(error) <= {'code', 'message', 'data'}
+                and type(error.get('code')) is int and isinstance(error.get('message'), str),
+                'factory RPC response mismatch')
+        # A provider may echo its full endpoint in message or data.
+        raise ValueError(f"{group['chain_key']}: factory RPC error code {error['code']}")
+    require(set(response) == {'jsonrpc', 'id', 'result'}, 'factory RPC response mismatch')
     proof = response['result']
     require(isinstance(proof, dict) and isinstance(proof.get('address'), str)
             and proof['address'].lower() == address and isinstance(proof.get('storageProof'), list),
@@ -97,13 +110,15 @@ def encode(value):
 
 def main(argv=None):
     cli = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    cli.add_argument('reports', type=Path)
+    cli.add_argument('--from-archives', action='store_true', help='Use pinned V2 archives without process reports')
+    cli.add_argument('reports', type=Path, nargs='?')
     cli.add_argument('output', type=Path)
-    source = cli.add_mutually_exclusive_group()
-    source.add_argument('--responses', type=Path, help='Directory of <request id>.json RPC responses')
-    source.add_argument('--rpc', action='append', nargs=2, metavar=('CHAIN_KEY', 'HTTPS_URL_ENV'))
+    cli.add_argument('--responses', type=Path, help='Directory of <request id>.json RPC responses')
+    cli.add_argument('--rpc', action='append', nargs=2, metavar=('CHAIN_KEY', 'HTTPS_URL_ENV'))
     cli.add_argument('--partial', action='store_true', help='Allow a nonempty verified subset')
     args = cli.parse_args(argv)
+    if args.from_archives != (args.reports is None):
+        cli.error('provide either REPORTS OUTPUT or --from-archives OUTPUT')
     endpoints = dict(args.rpc or [])
     require(len(endpoints) == len(args.rpc or []) and set(endpoints) <= set(CHAINS.values())
             and all(os.environ.get(env) for env in endpoints.values()), 'invalid chain or missing endpoint')
@@ -111,15 +126,23 @@ def main(argv=None):
         require(args.responses.is_dir(), 'missing responses directory')
     out = args.output
     out.mkdir(parents=True)
-    fields = generate_fields(args.reports, out / 'parser-fields.json')
+    fields = generate_fields(args.reports, out / ('archive-fields.json' if args.from_archives else 'parser-fields.json'))
     groups = requests_for(fields)
     write_new(out / 'requests.json', encode(dict(groups=groups)))
+    local = {}
+    if args.responses:
+        for group in groups:
+            key = group['request']['id']
+            path = args.responses / f'{key}.json'
+            if path.is_file():
+                require(group['chain_key'] not in endpoints, 'duplicate factory response source')
+                local[key] = path
     rows, missing = [], []
     for group in groups:
         chain, req = group['chain_key'], group['request']
         file = f"{req['id']}.json"
-        if args.responses and (args.responses / file).is_file():
-            with (args.responses / file).open('rb') as stream:
+        if req['id'] in local:
+            with local[req['id']].open('rb') as stream:
                 raw = stream.read(MAX_BYTES + 1)
             require(len(raw) <= MAX_BYTES, 'factory response size limit')
         elif chain in endpoints:

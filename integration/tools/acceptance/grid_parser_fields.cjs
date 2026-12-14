@@ -7,11 +7,9 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const {createHash} = require('node:crypto');
 const path = require('node:path');
-const {balances} = require('./grid_v2_balances.cjs');
+const {balances, archiveFactory, pairIds} = require('./grid_v2_balances.cjs');
 const {verifyPrestate, storageTrieKey} = require('./r01_public_catalog_proof.cjs');
 const {ethers} = require(path.resolve(__dirname, '../../.runtime/stable-reference/node_modules/ethers'));
-const ids = ['base-aerodrome-v2', 'optimism-velodrome-v2', 'ethereum-uniswap-v2',
-  'ethereum-uniswap-v2-dai-weth', 'bsc-pancake-v2'];
 
 function registrySlot(first, second) {
   const hash = (address, slot) => ethers.utils.keccak256(
@@ -71,8 +69,10 @@ async function fields(d, p, view) {
 }
 
 async function main(args) {
-  assert([2, 3].includes(args.length), 'grid_parser_fields.cjs REPORT_ROOT NEW_OUTPUT [SUPPLEMENT]');
+  assert([2, 3].includes(args.length), 'grid_parser_fields.cjs (REPORT_ROOT|--from-archives) NEW_OUTPUT [SUPPLEMENT]');
   const [root, output, file] = args;
+  const archived = root === '--from-archives';
+  const ids = archived ? pairIds : ['base-aerodrome-v2', 'optimism-velodrome-v2', ...pairIds];
   const supplements = new Map();
   let supplement_sha256;
   if (file) {
@@ -90,9 +90,8 @@ async function main(args) {
   const rows = [];
   for (const id of ids) {
     const supplement = supplements.get(id);
-    const row = await balances(root, id, {
-      prepare: (d, p) => prepare(d, p, supplement), fields,
-    });
+    const parser = {prepare: (d, p) => prepare(d, p, supplement), fields};
+    const row = archived ? await archiveFactory(id, parser) : await balances(root, id, parser);
     if (supplement) {
       row.supplement_sha256 = supplement_sha256;
       row.factory_proof = supplement.proof;
