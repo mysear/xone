@@ -1,6 +1,6 @@
-import {baseFundingApproval,lfjFundingApproval,lfjApprovalReceiptText,routerBalanceProofRequired,solanaIntermediatePlan,solanaReplayBinding,solanaReplayMatches,encodeSolanaIntent,decodeSolanaIntent,solanaIntentMatches,pinSolanaTerminal} from './model.js?v=v3-chain-scope';
+import {baseFundingApproval,lfjFundingApproval,lfjApprovalReceiptText,routerBalanceProofRequired,solanaIntermediatePlan,solanaReplayBinding,solanaReplayMatches,encodeSolanaIntent,decodeSolanaIntent,solanaIntentMatches,pinSolanaTerminal,decodeSolanaIntents,encodeSolanaIntents,solanaIntentLimit} from './model.js?v=solana-intents';
 import {createWalletRegistry,connectWallet,signPreparedTransaction,walletConnectionMatches} from './wallet.js';
-import {pancakeTrackedPageMatches, pancakeReceiptRequest, pancakeReceiptText, pancakeRegistration, pancakeRegisteredPoolsMatch, evmRegistrationRecord, observationMatches, evmRegistrationFees, evmRegistrationRequest, evmRegistrationPreview, evmRegistrationRequestSigned, evmRegistrationResult, evmTrackedPageMatches, evmReceiptText, evmReceiptStates, receiptStates as states, trackedPageMatches, receiptUpdateMatches, solanaReceiptSource, executionBindingMatches, executionBindingRows, headPolicy, encodeQuoteRequest, parseQuoteResponse, quoteFreshnessMatches, quoteFreshnessRows, quoteRequest, quoteStateMessage, quoteBudgetText, retryAfterSeconds, quoteVerificationMatches, quoteFeesMatch, quoteFeeRows, sharedSingleRouteRows, orderedSingleRouteRows, solanaSingleRouteRows, quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, v3BuildAvailable, v3BuildMatches,isOpV3Chain,v3SignedFeesMatch, tridentBuildAvailable, tridentBuildMatches, singleBuildAvailable, singleBuildMatches, encodeTransactionTemplate, estimateCandidatePools, poolQuoteModes, poolCombinationText, poolSnapshotPath, poolSnapshotMatches, snapshotView, snapshotHistoryGaps, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, solanaPreparationMatches, solanaPriorityText, solanaAtomicPreparationAvailable, solanaAtomicPreparationMatches, solanaAtomicSimulationAvailable, preparedReviewMatches, preparedSignatureRequest, preparedSignatureMatches, directV2PreparationPool, directV2PreparationMatches, evmPreparationPools, evmPreparationMatches, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, router02FailureText, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=v3-chain-scope';
+import {pancakeTrackedPageMatches, pancakeReceiptRequest, pancakeReceiptText, pancakeRegistration, pancakeRegisteredPoolsMatch, evmRegistrationRecord, observationMatches, evmRegistrationFees, evmRegistrationRequest, evmRegistrationPreview, evmRegistrationRequestSigned, evmRegistrationResult, evmTrackedPageMatches, evmReceiptText, evmReceiptStates, receiptStates as states, trackedPageMatches, receiptUpdateMatches, solanaReceiptSource, executionBindingMatches, executionBindingRows, headPolicy, encodeQuoteRequest, parseQuoteResponse, quoteFreshnessMatches, quoteFreshnessRows, quoteRequest, quoteStateMessage, quoteBudgetText, retryAfterSeconds, quoteVerificationMatches, quoteFeesMatch, quoteFeeRows, sharedSingleRouteRows, orderedSingleRouteRows, solanaSingleRouteRows, quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, v3BuildAvailable, v3BuildMatches,isOpV3Chain,v3SignedFeesMatch, tridentBuildAvailable, tridentBuildMatches, singleBuildAvailable, singleBuildMatches, encodeTransactionTemplate, estimateCandidatePools, poolQuoteModes, poolCombinationText, poolSnapshotPath, poolSnapshotMatches, snapshotView, snapshotHistoryGaps, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, solanaPreparationMatches, solanaPriorityText, solanaAtomicPreparationAvailable, solanaAtomicPreparationMatches, solanaAtomicSimulationAvailable, preparedReviewMatches, preparedSignatureRequest, preparedSignatureMatches, directV2PreparationPool, directV2PreparationMatches, evmPreparationPools, evmPreparationMatches, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, router02FailureText, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=solana-intents';
 const $ = id => document.getElementById(id);
 const params = new URLSearchParams(location.search);
 const state = {metadata:{chains:[]}, optionsSeq:0, quoteSeq:0, prepareSeq:0, estimating:false, estimate:null, quote:null, preparation:null, transactionTemplate:null, independent:null, independentAbort:null, timer:null, debounce:null, optionsAbort:null, quoteAbort:null, prepareAbort:null};
@@ -1233,7 +1233,7 @@ async function downloadRouter02(receipt){
       if(!item.current()) throw new Error();
       $('router02ReceiptDigest').textContent=digest;
     }else{
-      const {verifyPreparedSigner}=await import('./model.js?v=v3-chain-scope');
+      const {verifyPreparedSigner}=await import('./model.js?v=solana-intents');
       if(!item.current()) throw new Error();
       await verifyPreparedSigner(state.preparation,item.hash,item.wire);
       if(!item.current()) throw new Error();
@@ -3127,7 +3127,7 @@ function selectedWallet(){
 function walletSigningReady(){
   const {quote:q,preparation:p,independent:e}=state,connection=walletState.connection;
   const caller=$('caller').value.trim();
-  return Boolean(connection && connection.wallet===selectedWallet() && q?.chainKey.startsWith('solana:') &&
+  return Boolean(!walletState.recoveryBlocked && connection && connection.wallet===selectedWallet() && q?.chainKey.startsWith('solana:') &&
     connectionRevision.key===connectionKey() && q.chainKey===$('chainKey').value && q.quoteViewId===chain()?.viewId &&
     q.executionBinding?.caller===caller && walletConnectionMatches(connection,q.chainKey,caller) &&
     p?.ready===true && p.preparationHash!==walletState.capacityBlockedPreparation &&
@@ -3240,50 +3240,81 @@ function recoveryNotice(text=''){
   $('receiptRecovery').textContent=text;
   $('receiptRecovery').hidden=!text;
 }
-function persistSubmission(address,raw,previous){
-  const key=`xone-last-transaction:${address}`;
+let receiptSession=null;
+function updateStorageNotice(){
+  const notice=$('receiptStorageNotice');
+  const hidden=!unsavedReceipts.has(receiptSession?.address);
+  if(notice.hidden===hidden)return;
+  notice.hidden=hidden;
+  notice.textContent=notice.hidden?'':'最新核对记录仅在本页保留，重载后可能丢失。';
+}
+function localSubmission(signature){
+  return receiptSession?.locals.find(local=>local.intent.signature===signature);
+}
+function showLocalSignatures(){
+  updateStorageNotice();
+  const locals=receiptSession?.locals??[],select=$('receiptLocalSelect');
+  select.replaceChildren(...locals.map(({intent:{signature}},i)=>
+    new Option((i===0?'最近提交':'第 '+(i+1)+' 笔')+' · '+signature,signature)));
+  $('receiptLocalPanel').hidden=!locals.length;
+  $('receiptLocalCount').textContent=`当前 Router 已保留 ${locals.length} / ${solanaIntentLimit} 笔，最新提交在前。`+
+    (locals.length===solanaIntentLimit?'再提交新签名将移除最早一笔的本机核对记录，请先保存签名。':'');
+}
+async function readSubmissions(address){
+  let raw=unsavedReceipts.get(address);
+  if(raw===undefined){
+    try{raw=sessionStorage.getItem(`xone-last-transaction:${address}`);}
+    catch{recoveryNotice('会话存储不可用，无法恢复上次签名。');}
+  }
+  return {address,raw,locals:raw==null?[]:await decodeSolanaIntents(address,raw)};
+}
+// All pins and new submissions replace the entire session in one write.
+// Never overwrite storage after an independent modification or failed read.
+function persistSubmissions(previous,locals,raw){
+  const {address}=previous,key=`xone-last-transaction:${address}`;
+  let saved=false;
   try{
-    if(previous!==undefined && (unsavedReceipts.has(address) || sessionStorage.getItem(key)!==previous)){
-      unsavedReceipts.set(address,raw);
-      return;
+    if(!unsavedReceipts.has(address) && previous.raw!==undefined && sessionStorage.getItem(key)===previous.raw){
+      sessionStorage.setItem(key,raw);
+      saved=true;
     }
-    sessionStorage.setItem(key,raw);
-    unsavedReceipts.delete(address);
-  }catch{
-    unsavedReceipts.set(address,raw);
-  }
+  }catch{ /* Preserve all commitments in memory if session storage fails. */ }
+  if(!saved)unsavedReceipts.set(address,raw);
+  receiptSession={address,raw,locals};
+  updateStorageNotice();
 }
-function submissionNotice(signature){
-  const local=walletState.submittedPlan;
-  if(!local)return;
-  const scope=unsavedReceipts.has(walletState.receiptBase)?'最新核对记录仅在本页保留，重载后可能丢失。':'';
-  if(signature && signature!==local.intent.signature){
-    recoveryNotice(scope);
-    return;
-  }
+function submissionNotice(signature,verified=true){
+  const local=localSubmission(signature);
+  if(!local)return recoveryNotice();
   recoveryNotice(!local.commitment?'旧版记录仅保存了签名，无法核对原签名意图。':
-    (signature?'已核对本次签名意图':'等待核对本次签名意图')+(scope?' · '+scope:''));
+    (verified?'已核对本次签名意图':'等待核对本次签名意图'));
 }
-// The journal may not supply its own expected accounts or replace the first
-// terminal observation. Commit only after validating the entire response.
-async function bindSubmission(next,current){
-  const local=walletState.submittedPlan;
-  if(!local || next?.signature!==local.intent.signature)return true;
-  const address=walletState.receiptBase;
-  if(!await solanaIntentMatches(local,next))return false;
-  const pin=await pinSolanaTerminal(address,local,next);
-  if(!current() || local!==walletState.submittedPlan || !matchesWalletReceipt(null,next))return false;
-  if(pin && pin.raw!==local.raw){
-    persistSubmission(address,pin.raw,local.raw);
-    Object.assign(local,pin);
+// A whole page is one observation. Stage all local pin upgrades, including
+// those for unselected signatures, before publishing any of them.
+async function bindSubmissions(receipts,current){
+  if(!current())return false;
+  const session=receiptSession;
+  const updates=new Map();
+  for(const next of receipts){
+    const local=localSubmission(next.signature);
+    if(!local)continue;
+    if(!await solanaIntentMatches(local,next))return false;
+    const pin=await pinSolanaTerminal(session.address,local,next);
+    if(!current() || session!==receiptSession || !matchesSelectedOrSubmitted(next))return false;
+    updates.set(local,{...local,...pin,observed:next});
   }
-  local.observed=next;
+  if(!updates.size)return current();
+  const locals=session.locals.map(local=>updates.get(local)??local);
+  const changed=locals.some((local,i)=>local.raw!==session.locals[i].raw);
+  const raw=changed?await encodeSolanaIntents(session.address,locals):session.raw;
+  if(!current() || session!==receiptSession)return false;
+  if(changed)persistSubmissions(session,locals,raw);
+  else receiptSession={...session,locals};
   return true;
 }
 function matchesWalletReceipt(prior,next){
-  const local=walletState.submittedPlan;
-  if(local && next?.signature===local.intent.signature &&
-      !receiptUpdateMatches(local.observed??local.intent,next,local.intermediates)) return false;
+  const local=localSubmission(next?.signature);
+  if(local && !receiptUpdateMatches(local.observed??local.intent,next,local.intermediates))return false;
   return !prior || receiptUpdateMatches(prior,next);
 }
 function matchesSelectedOrSubmitted(receipt){
@@ -3313,7 +3344,8 @@ function showReceipt(receipt){
   if(walletState.historical) $('transactionReceipt').prepend('历史回执 · ');
 }
 function clearReceiptContext(){
-  walletState.submittedPlan=null;
+  receiptSession=null;
+  showLocalSignatures();
   walletState.recoveryBlocked=false;
   recoveryNotice();
   journalView.single?.abort();
@@ -3347,7 +3379,7 @@ async function refreshReceipt(automatic=false,verifyBlock=false){
     if(!current()||base()!==address)return;
     if(verifyBlock && !next?.witness?.block)throw new Error('未取得双源区块见证');
     if(!matchesWalletReceipt(receipt,next) || !await solanaReplayMatches(next,receipt.replayBinding) ||
-        !await bindSubmission(next,current))
+        !await bindSubmissions([next],()=>current() && !single?.signal.aborted))
       throw new Error('回执与所选交易不一致');
     if(!current()||base()!==address)return;
     showReceipt(next);
@@ -3388,6 +3420,8 @@ function historyBusy(){return Boolean(journalView.pending || journalView.single 
   walletState.receiptBase===null || walletState.recoveryBlocked);}
 function historyControls(){
   const busy=historyBusy();
+  $('receiptLocalOpen').disabled=busy;
+  $('receiptLocalSelect').disabled=busy;
   if(walletState.historical) $('receiptRefresh').disabled=busy;
   $('receiptVerifyBlock').disabled=busy;
   $('historyLoad').disabled=busy;
@@ -3489,8 +3523,7 @@ async function loadHistory(cursors,refresh=false){
       if(!matchesSelectedOrSubmitted(receipt))
         throw new Error('回执与当前记录不一致');
     }
-    const submitted=page.items.find(item=>item.receipt.signature===walletState.submittedPlan?.intent.signature);
-    if(submitted && !await bindSubmission(submitted.receipt,current))
+    if(!await bindSubmissions(page.items.map(item=>item.receipt),()=>current() && !controller.signal.aborted))
       throw new Error('回执与当前记录不一致');
     if(!current())return;
     const selected=page.items.find(item=>isSelected(item.receipt));
@@ -3515,6 +3548,35 @@ $('historyRefresh').addEventListener('click',()=>loadHistory(journalView.cursors
 $('historyNext').addEventListener('click',()=>loadHistory([...journalView.cursors,journalView.next]));
 $('historyPrev').addEventListener('click',()=>loadHistory(journalView.cursors.slice(0,-1)));
 
+function blockRecovery(){
+  walletState.recoveryBlocked=true;
+  refreshWalletActions();
+  $('receiptRefresh').disabled=true;
+  recoveryNotice('恢复记录损坏或与当前 Router 不一致，已停止回执查询。请通过钱包核对交易，勿重复发送。');
+  $('transactionReceipt').textContent='无法核对上次提交。';
+  historyControls();
+}
+
+function selectSubmission(local,historical){
+  ++walletState.receiptSeq;
+  clearTimeout(walletState.timer);
+  walletState.receipt=local.observed??local.intent;
+  walletState.historical=historical;
+  $('historyItems').querySelector('[aria-pressed="true"]')?.setAttribute('aria-pressed','false');
+  $('receiptLocalSelect').value=local.intent.signature;
+  $('receiptVerifyBlock').hidden=true;
+  $('receiptRefresh').disabled=false;
+  submissionNotice(local.intent.signature,false);
+  $('transactionReceipt').textContent='正在查询 · 签名 '+local.intent.signature;
+}
+$('receiptLocalOpen').addEventListener('click',()=>{
+  if(historyBusy() || connectionRevision.key!==connectionKey() || receiptSession?.address!==base())return;
+  const local=localSubmission($('receiptLocalSelect').value);
+  if(!local)return;
+  selectSubmission(local,true);
+  refreshReceipt();
+});
+
 async function resumeReceipt(){
   const address=base();
   if(walletState.receiptBase===address)return;
@@ -3522,28 +3584,21 @@ async function resumeReceipt(){
   walletState.receiptBase=address;
   const seq=walletState.receiptSeq;
   const current=()=>seq===walletState.receiptSeq && connectionRevision.key===connectionKey();
-  let raw=unsavedReceipts.get(address);
-  if(!raw){
-    try{raw=sessionStorage.getItem(`xone-last-transaction:${address}`);}
-    catch{recoveryNotice('会话存储不可用，无法恢复上次签名。');}
-  }
-  walletState.recoveryBlocked=raw!=null;
+  walletState.recoveryBlocked=true;
   historyControls();
-  if(raw==null)return;
   try{
-    const local=await decodeSolanaIntent(address,raw);
+    const session=await readSubmissions(address);
     if(!current())return;
-    walletState.submittedPlan=local;
-    walletState.receipt=local.intent;
+    receiptSession=session;
     walletState.recoveryBlocked=false;
+    refreshWalletActions();
+    showLocalSignatures();
     historyControls();
-    submissionNotice();
-    $('receiptRefresh').disabled=false;
+    if(!session.locals.length)return;
+    selectSubmission(session.locals[0],false);
     refreshReceipt(true);
   }catch{
-    if(!current())return;
-    recoveryNotice('恢复记录损坏或与当前 Router 不一致，已停止回执查询。请通过钱包核对交易，勿重复发送。');
-    $('transactionReceipt').textContent='无法核对上次提交。';
+    if(current())blockRecovery();
   }
 }
 $('walletSubmit').addEventListener('click',async()=>{
@@ -3572,13 +3627,32 @@ $('walletSubmit').addEventListener('click',async()=>{
   walletState.receiptBase=address;
   $('receiptRefresh').disabled=true;
   $('transactionReceipt').textContent=`正在提交 · 签名 ${signed.signature}`;
-  const {intent,raw}=signed.plan;
-  walletState.submittedPlan=signed.plan;
-  walletState.recoveryBlocked=false;
-  persistSubmission(address,raw);
-  submissionNotice();
+  const {intent}=signed.plan;
   const current=()=>connection===connectionRevision && connection.key===connectionKey();
+  let attempted=false;
   try{
+    const previous=receiptSession??await readSubmissions(address);
+    if(!current())return;
+    if(previous.address!==address)throw new Error();
+    const existing=previous.locals.find(item=>item.intent.signature===signed.signature);
+    if(existing){
+      receiptSession=previous;
+      showLocalSignatures();
+      selectSubmission(existing,true);
+      $('transactionReceipt').textContent='本机已记录该签名，请查询原交易，勿重复提交。';
+      return;
+    }
+    const locals=[signed.plan,...previous.locals.slice(0,solanaIntentLimit-1)];
+    const raw=await encodeSolanaIntents(address,locals);
+    if(!current())return;
+    if(!signed.isCurrent() || coolingDown()){
+      $('transactionReceipt').textContent='交易条件已变化或 Router 正在限流，本次未提交。请重新检查。';
+      return;
+    }
+    persistSubmissions(previous,locals,raw);
+    showLocalSignatures();
+    submissionNotice(signed.signature,false);
+    attempted=true;
     const receipt=await request(`/v1/quotes/${encodeURIComponent(q.quoteId)}/preparations/${encodeURIComponent(p.preparationHash)}/submit`,{
       method:'POST',signal:AbortSignal.timeout(65000),body:JSON.stringify({signedTransaction:signed.signedTransaction,evidenceHash:signed.evidenceHash,confirm:true})
     }).catch(error=>{
@@ -3587,7 +3661,7 @@ $('walletSubmit').addEventListener('click',async()=>{
     });
     if(!current())return;
     if(!matchesWalletReceipt(intent,receipt) || !await solanaReplayMatches(receipt,intent.replayBinding) ||
-        !await bindSubmission(receipt,current))
+        !await bindSubmissions([receipt],current))
       throw new Error('回执与提交交易不一致');
     if(!current())return;
     resetWalletSigning();
@@ -3595,6 +3669,7 @@ $('walletSubmit').addEventListener('click',async()=>{
     await refreshReceipt(true);
   }catch(e){
     if(current()){
+      if(!attempted){blockRecovery();return;}
       walletState.receipt=intent;
       if(e instanceof ReceiptJournalLimit)walletState.capacityBlockedPreparation=p.preparationHash;
       $('transactionReceipt').textContent=`发送结果待查询：${e.message} · 签名 ${signed.signature}，不会自动重复广播`;

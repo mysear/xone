@@ -5,6 +5,7 @@ import {createHash,generateKeyPairSync,sign} from 'node:crypto';
 import {readFile} from 'node:fs/promises';
 import {createRequire} from 'node:module';
 import {hash} from './build-fixture.js';
+import {decodeSolanaIntents,encodeSolanaIntent,encodeSolanaIntents,solanaIntentLimit} from '../src/model.js';
 
 const {chromium}=createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE||'playwright');
 const origin='http://127.0.0.1:18818';
@@ -71,6 +72,26 @@ const receipt={...binding,chainKey,quoteId:quote.quoteId,preparationHash,evidenc
     actualPersistentRentLamports:'0',intermediateAccounts:[{...transit,creditedTokenAmount:'1',rentDepositNative:'0'}]}};
 const endpoint='/v1/quotes/'+ids.quoteId+'/preparations/'+preparationHash;
 const storageKey='xone-last-transaction:'+origin;
+// Earlier submissions have distinct blockhashes and signatures. Only the
+// compact commitments will be installed in the browser's session storage.
+const earlier=new Map();
+async function priorSubmission(n){
+  const bytes=Buffer.from(message);
+  bytes.fill(n,68,100);
+  const signed=sign(null,bytes,payer.privateKey);
+  const signature=base58(signed),transactionSha256=digest(Buffer.concat([Buffer.of(1),signed,bytes]));
+  const messageSha256=digest(bytes);
+  const replay={...simulation,signature,transactionSha256,messageSha256,signedEvidenceHash:hash(n)};
+  const replayBinding=hash(replay);
+  const row={...receipt,signature,transactionSha256,settlement:{...receipt.settlement,transactionSha256},
+    feePreflight:{...feePreflight,transactionSha256,feeMessageSha256:messageSha256,
+      signedSimulation:{...replay,bindingHash:replayBinding}}};
+  earlier.set(signature,row);
+  const intent={...row,replayBinding};
+  const raw=await encodeSolanaIntent(origin,intent,[{...transit,created:false}],{preparation,quote});
+  return {intent,raw};
+}
+let previousPage;
 function observation(mode){
   const altered=structuredClone(receipt);
   if(mode==='wrongIntent')altered.recipient=binding.buyToken;
@@ -124,6 +145,13 @@ try{
     const deny=()=>{unexpected++;return route.abort();};
     if(url.origin!==origin)return deny();
     if(req.method()==='GET'){
+      const previous=earlier.get(path.slice('/v1/transactions/'.length));
+      if(previous && path==='/v1/transactions/'+previous.signature){
+        queries++;
+        const row=structuredClone(previous);
+        if(mode==='changedPrior')row.settlement.actualOutput='9';
+        return route.fulfill({json:row});
+      }
       if(path==='/v1/transactions/'+receipt.signature){
         queries++;
         if(mode==='journalLimit'||mode==='journalReadLimit')
@@ -147,6 +175,11 @@ try{
     const body=req.postDataJSON();
     if(path==='/v1/transactions/solana/tracked'){
       if(body.chainKey!==chainKey || body.activeOnly || body.limit!==5 || body.refresh)return deny();
+      if(previousPage){
+        const items=previousPage.map(signature=>({receipt:structuredClone(earlier.get(signature))}));
+        if(mode==='badLastRow')items.at(-1).receipt.recipient=binding.buyToken;
+        return route.fulfill({json:{chainKey,productionReady:false,items,nextAfter:null}});
+      }
       const rows=[2,3,4,5,6].map(n=>({receipt:{...receipt,signature:'1'.repeat(63)+n,feePreflight:null}}));
       const cursor=rows.at(-1).receipt.signature;
       if(!body.after)return route.fulfill({json:{chainKey,productionReady:false,items:rows,nextAfter:cursor}});
@@ -174,6 +207,8 @@ try{
   const signButton=page.locator('#walletSign'),submit=page.locator('#walletSubmit');
   const consent=page.locator('#confirmSubmission');
   const recovered=page.locator('#receiptRecovery');
+  const storageWarning=page.locator('#receiptStorageNotice');
+  const waitForStorageWarning=()=>storageWarning.filter({hasText:'仅在本页保留'}).waitFor();
   const stored=()=>page.evaluate(key=>sessionStorage.getItem(key),storageKey);
   const replaceStored=value=>page.evaluate(([key,value])=>sessionStorage.setItem(key,value),[storageKey,value]);
   const waitForReceipt=text=>page.locator('#transactionReceipt').filter({hasText:text}).waitFor();
@@ -418,17 +453,18 @@ try{
   await page.evaluate(()=>sessionStorage.clear());
   await start();
   await requestSignature('normal');
-  await page.evaluate(key=>{
+  const disableStorageWrites=()=>page.evaluate(key=>{
     const write=Storage.prototype.setItem;
     Storage.prototype.setItem=function(name,value){
       if(name===key)throw new DOMException('Storage quota exceeded','QuotaExceededError');
       return write.call(this,name,value);
     };
   },storageKey);
+  await disableStorageWrites();
   mode='missingReplay';
   await submit.click();
   await page.waitForFunction(()=>!window.fixture.walletState.submitting);
-  await waitForRecovery('仅在本页保留');
+  await waitForStorageWarning();
   assert.equal(await stored(),null);
   const fallback=actions();
   mode='wrongIntent';
@@ -439,6 +475,125 @@ try{
   await waitForReceipt('已最终确认');
   assert.deepEqual(actions(),fallback);
   assert.equal(submissions,6);
+
+  // Start with a full Router session. A new submission evicts exactly the
+  // oldest intent and preserves the order and evidence of all other rows.
+  const priorPlans=await Promise.all(Array.from({length:solanaIntentLimit},(_,i)=>priorSubmission(10+i)));
+  await start();
+  await replaceStored(await encodeSolanaIntents(origin,priorPlans));
+  await requestSignature('normal');
+  await submit.click();
+  await page.waitForFunction(()=>!window.fixture.walletState.submitting);
+  await waitForReceipt('已最终确认');
+  assert.equal(submissions,7);
+  const full=await stored();
+  const active=[walletSignature,...priorPlans.slice(0,-1).map(x=>x.intent.signature)];
+  const options=()=>page.locator('#receiptLocalSelect option').evaluateAll(rows=>rows.map(row=>row.value));
+  assert.deepEqual(await options(),active);
+  const restored=await decodeSolanaIntents(origin,full);
+  assert.equal(restored[0].raw,pinned);
+  assert.deepEqual(restored.slice(1).map(x=>x.raw),priorPlans.slice(0,-1).map(x=>x.raw));
+  assert.match(await page.innerText('#receiptLocalCount'),/20 \/ 20/);
+  assert(![validWire,caller,transactionSha256,transit.address].some(value=>full.includes(value)));
+  // Replaying a previously signed request must not replace its pinned result.
+  await start();
+  await requestSignature('normal');
+  await submit.click();
+  await waitForReceipt('本机已记录该签名');
+  assert.equal(submissions,7);
+  assert.equal(await stored(),full);
+  const beforeRecovery=actions();
+  await page.setViewportSize({width:390,height:844});
+  await reload('normal');
+  assert.deepEqual(await options(),active);
+  assert.equal(await page.inputValue('#receiptLocalSelect'),walletSignature);
+  for(const selector of ['#receiptLocalSelect','#receiptLocalOpen']){
+    const bounds=await page.locator(selector).boundingBox();
+    assert(bounds && bounds.x>=0 && bounds.x+bounds.width<=390,selector+' exceeds mobile viewport');
+  }
+
+  // Neither old intent has a terminal pin yet. A mismatched second row
+  // must not fix the first row's terminal evidence, even in memory.
+  previousPage=active.slice(1,3).sort();
+  await page.click('#receiptHistory summary');
+  await page.fill('#historyChain',chainKey);
+  await page.check('#historyAll');
+  mode='badLastRow';
+  await page.click('#historyLoad');
+  await page.locator('#historyStatus').filter({hasText:'查询失败'}).waitFor();
+  assert.equal(await rows.count(),0);
+  assert.equal(await stored(),full);
+  earlier.get(previousPage[0]).settlement.actualOutput='5';
+  mode='normal';
+  await page.click('#historyLoad');
+  await page.waitForFunction(()=>document.querySelectorAll('#historyItems .history-open').length===2);
+  const pinnedPage=await stored(),locals=await decodeSolanaIntents(origin,pinnedPage);
+  assert.deepEqual(locals.map(x=>x.intent.signature),active);
+  assert(locals.slice(1,3).every(x=>x.commitment.terminalHash));
+  assert.equal(locals[0].raw,pinned);
+  assert.deepEqual(locals.slice(3).map(x=>x.raw),restored.slice(3).map(x=>x.raw));
+
+  async function selectLocal(id,fault='normal'){
+    mode=fault;
+    const priorReads=queries;
+    await page.selectOption('#receiptLocalSelect',id);
+    await page.click('#receiptLocalOpen');
+    if(fault==='normal'){
+      await waitForReceipt(id);
+      await waitForReceipt('已最终确认');
+      await waitForRecovery('已核对本次签名意图');
+    }else await waitForReceipt('回执查询未完成');
+    assert.equal(queries,priorReads+1);
+    assert.deepEqual(actions(),beforeRecovery);
+  }
+  await reload('normal');
+  await selectLocal(previousPage[0],'changedPrior');
+  assert.equal(await stored(),pinnedPage);
+  await selectLocal(previousPage[0]);
+  assert.equal(await stored(),pinnedPage);
+  await switchRouter(origin+'/alt');
+  assert(await page.isHidden('#receiptLocalPanel'));
+  await switchRouter(origin);
+  await waitForReceipt(walletSignature);
+  await waitForReceipt('已最终确认');
+  assert.deepEqual(await options(),active);
+  // Pin an unselected row while the latest transaction remains on screen.
+  // A storage failure must be visible even before the row is opened.
+  await waitForRecovery('已核对本次签名意图');
+  const previousNotice=await recovered.textContent();
+  const latestReceipt=await page.textContent('#transactionReceipt');
+  assert(await storageWarning.isHidden());
+  await disableStorageWrites();
+  previousPage=[active[4]];
+  const summary=page.locator('#receiptHistory');
+  if(!await summary.evaluate(el=>el.open))await summary.locator('summary').click();
+  await page.fill('#historyChain',chainKey);
+  await page.check('#historyAll');
+  await page.click('#historyLoad');
+  await rows.first().waitFor();
+  assert.equal(await rows.first().getAttribute('aria-pressed'),'false');
+  await waitForStorageWarning();
+  assert.equal(await recovered.textContent(),previousNotice);
+  assert.equal(await page.textContent('#transactionReceipt'),latestReceipt);
+  assert.equal(await stored(),pinnedPage);
+  await switchRouter(origin+'/alt');
+  assert(await storageWarning.isHidden());
+  await switchRouter(origin);
+  await waitForReceipt(walletSignature);
+  await waitForReceipt('已最终确认');
+  await waitForStorageWarning();
+  await selectLocal(active[4],'changedPrior');
+  // This intent never appeared in the paginated journal. A failed storage
+  // write must preserve its pin in memory across Router switches.
+  await selectLocal(active[3]);
+  await waitForStorageWarning();
+  assert.equal(await stored(),pinnedPage);
+  await switchRouter(origin+'/alt');
+  await switchRouter(origin);
+  await waitForReceipt(walletSignature);
+  await waitForReceipt('已最终确认');
+  await selectLocal(active[3],'changedPrior');
+  assert.equal(await stored(),pinnedPage);
   assert.equal(unexpected,0);
   console.log(JSON.stringify({passed:true,prompts,verifications,submissions,queries,intercepted:true,publicTransactionsSubmitted:false}));
 }finally{

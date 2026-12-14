@@ -1784,10 +1784,11 @@ export async function encodeSolanaIntent(router,intent,intermediates,{preparatio
   return raw;
 }
 
+const solanaIntentSize=1024;
 export async function decodeSolanaIntent(router,raw) {
   if (solanaBytes(raw,64)) return {intent:{signature:raw},raw};
   const error=Error('本地交易记录已损坏或与 Router 不一致');
-  if (typeof raw!=='string' || raw.length>1024) throw error;
+  if (typeof raw!=='string' || raw.length>solanaIntentSize) throw error;
   let record;
   try {record=JSON.parse(raw);} catch {throw error;}
   const expiry=record!=null && Object.hasOwn(record,'expiryHash');
@@ -1806,6 +1807,43 @@ export async function decodeSolanaIntent(router,raw) {
   const {checksum,...body}=record;
   if (checksum!==await sessionChecksum(router,body)) throw error;
   return {intent:{signature:record.signature},raw,commitment:record};
+}
+
+// The caller supplies newest-first order. Seal the entire list so moving or
+// dropping an otherwise valid commitment can't silently change the default.
+export const solanaIntentLimit=20;
+const invalidIntents=()=>Error('本地交易列表已损坏或与 Router 不一致');
+async function restoreIntents(router,records) {
+  const locals=await Promise.all(records.map(raw=>decodeSolanaIntent(router,raw)));
+  if (new Set(locals.map(local=>local.intent.signature)).size!==locals.length) throw invalidIntents();
+  return locals;
+}
+
+export async function encodeSolanaIntents(router,locals) {
+  if (!Array.isArray(locals) || !locals.length || locals.length>solanaIntentLimit) throw invalidIntents();
+  // Live plans can include full receipts and wallet context. Only a validated
+  // single-record wire is eligible for persistence.
+  const records=Array.from(locals,local=>local?.raw);
+  const restored=await restoreIntents(router,records);
+  if (restored.some((local,i)=>local.intent.signature!==locals[i]?.intent?.signature)) throw invalidIntents();
+  if (records.length===1) return records[0];
+  const body={version:1,records};
+  return JSON.stringify({...body,checksum:await sessionChecksum(router,body)});
+}
+
+export async function decodeSolanaIntents(router,raw) {
+  // Bound parsing before allocation, including escaped quotes in nested JSON.
+  if (typeof raw!=='string' || raw.length>128+solanaIntentLimit*(2*solanaIntentSize+3)) throw invalidIntents();
+  if (!raw.startsWith('{"version":1,"records":')) return [await decodeSolanaIntent(router,raw)];
+  let envelope;
+  try {envelope=JSON.parse(raw);} catch {throw invalidIntents();}
+  const {records,checksum}=envelope;
+  if (!Array.isArray(records) || records.length<2 || records.length>solanaIntentLimit ||
+      records.some(row=>typeof row!=='string' || row.length>solanaIntentSize) || !digestHex(checksum))
+    throw invalidIntents();
+  const body={version:1,records};
+  if (raw!==JSON.stringify({...body,checksum}) || checksum!==await sessionChecksum(router,body)) throw invalidIntents();
+  return restoreIntents(router,records);
 }
 
 function terminalHash(r) {

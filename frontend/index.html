@@ -134,6 +134,12 @@
           <button id="receiptVerifyBlock" type="button" class="secondary" hidden>双源复核区块</button>
         </div><p id="transactionReceipt" class="details" aria-live="polite">当前 Router 暂无已提交交易回执。</p>
           <p id="receiptRecovery" class="details" aria-live="polite" hidden></p>
+          <p id="receiptStorageNotice" class="details" aria-live="polite" hidden></p>
+          <div id="receiptLocalPanel" hidden>
+            <label>本标签页提交的 Solana 签名<select id="receiptLocalSelect"></select></label>
+            <p id="receiptLocalCount" class="details" aria-live="polite"></p>
+            <button id="receiptLocalOpen" type="button" class="secondary">查询所选签名</button>
+          </div>
           <details id="preparedVerify" hidden>
             <summary>核验已准备的 EVM 交易签名</summary>
             <p class="details">管理员可将外部钱包签好的 type 2 交易发给下方 Router。任何拿到原文的人都可能广播交易。核签操作仅核对签名和交易模板，不会自动广播。</p>

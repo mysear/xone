@@ -4,6 +4,7 @@ import {readFile} from 'node:fs/promises';
 import path from 'node:path';
 import {hash} from './build-fixture.js';
 import {decodeSolanaIntent,encodeSolanaIntent,pinSolanaTerminal,solanaIntentMatches,
+  decodeSolanaIntents,encodeSolanaIntents,solanaIntentLimit,
   receiptUpdateMatches,solanaReplayMatches,solanaReceiptSource,parseQuoteResponse,
   solanaIntermediatePlan,solanaPreparationMatches} from '../src/model.js';
 
@@ -47,6 +48,55 @@ test('session contains only public signature and commitments, legacy is a valid 
   assert.equal(await pinSolanaTerminal(router,old,final),null);
   await assert.rejects(encodeSolanaIntent(router,{...intent,replayBinding:null},plan,limits));
   await assert.rejects(encodeSolanaIntent(router,intent,[...plan].reverse(),limits));
+});
+
+test('multiple Solana intents keep only validated wires and preserve independent terminal pins',async()=>{
+  const older=await restore();
+  const signature='1'.repeat(63)+'2';
+  const newer=await decodeSolanaIntent(router,await encodeSolanaIntent(router,{...intent,signature},plan,limits));
+  const legacy=await decodeSolanaIntent(router,'1'.repeat(63)+'3');
+  for(const local of [older,legacy]){
+    assert.equal(await encodeSolanaIntents(router,[local]),local.raw);
+    assert.deepEqual(await decodeSolanaIntents(router,local.raw),[local]);
+  }
+  const live={...newer,intent:{...intent,signature},observed:pending,signedTransaction:'never-save'};
+  const wire=await encodeSolanaIntents(router,[live,older,legacy]);
+  const body={version:1,records:[newer.raw,older.raw,legacy.raw]};
+  assert.deepEqual(JSON.parse(wire),{...body,checksum:hash(['xone-solana-session',router,body])});
+  const locals=await decodeSolanaIntents(router,wire);
+  assert.deepEqual(locals,[newer,older,legacy]);
+  Object.assign(locals[1],await pinSolanaTerminal(router,locals[1],final));
+  const [first,second,last]=await decodeSolanaIntents(router,await encodeSolanaIntents(router,locals));
+  assert.deepEqual(first,newer);
+  assert.deepEqual(last,legacy);
+  assert(await solanaIntentMatches(second,final));
+  assert(!await solanaIntentMatches(second,pending));
+  assert(await solanaIntentMatches(first,{...pending,signature}));
+});
+
+test('Solana session fails as a whole on reordered, corrupt, duplicate or excess records',async()=>{
+  assert.equal(solanaIntentLimit,20);
+  const local=await restore();
+  const legacy=await Promise.all(Array.from('23456789ABCDEFGHJKLM',c=>decodeSolanaIntent(router,'1'.repeat(63)+c)));
+  const full=[local,...legacy.slice(1)];
+  const raw=await encodeSolanaIntents(router,full);
+  assert.deepEqual(await decodeSolanaIntents(router,raw),full);
+  const {records,checksum}=JSON.parse(raw);
+  const seal=rows=>JSON.stringify({version:1,records:rows,checksum:hash(['xone-solana-session',router,{version:1,records:rows}])});
+  for(const bad of [raw.slice(0,-1),raw+' ',raw.repeat(100),
+    JSON.stringify({version:1,records:[...records].reverse(),checksum}),
+    JSON.stringify({version:1,records:records.slice(1),checksum}),
+    JSON.stringify({version:1,records,checksum,signedTransaction:'unexpected'}),
+    seal([]),seal([local.raw]),seal([local.raw,identity.signature]),seal([...records,legacy[0].raw]),
+    seal([local.raw,raw]),seal([local.raw,'broken']),seal([local.raw,legacy[0].raw,null])])
+    await assert.rejects(decodeSolanaIntents(router,bad));
+  await assert.rejects(decodeSolanaIntents(router+'2',raw));
+  const oldOnly=await encodeSolanaIntents(router,legacy);
+  await assert.rejects(decodeSolanaIntents(router+'2',oldOnly));
+  for(const invalid of [[],[...legacy,local],[local,local],[{...local,intent:legacy[0].intent}],
+    [local,{...legacy[0],raw:'malformed'}]])
+    await assert.rejects(encodeSolanaIntents(router,invalid));
+  await assert.rejects(encodeSolanaIntents(router+'2',[local,legacy[0]]));
 });
 
 test('restored intent checks the original replay and intermediate identity and rent after pending',async()=>{
