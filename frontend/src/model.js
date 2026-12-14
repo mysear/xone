@@ -2291,12 +2291,21 @@ export function directV2PreparationPool(q,chain) {
   return pool;
 }
 
-// Full uint256 balance and allowance mappings of fixed, non-proxy runtimes. Broadcast
+// Balance and allowance mappings of fixed deployments. Broadcast
 // checks the SHA-256 deployment pin, settlement checks the same runtime's
 // Keccak hash in the account trie. An RPC cannot supply a mapping index.
 const controlledV3Token={chain:'evm:1',tokens:['0x5b1869d9a4c187f2eaa108f3062412ecf0526b24',
   '0xcfeb869f69431e42cdb54a4f4f105c19c080a601'],slot:0,allowanceSlot:1,mode:'DECREMENT'};
+// Ethereum block 26511767. The proxy hash alone does not identify FiatTokenV2_2.
+export const ethereumUsdc=Object.freeze({
+  chain:'evm:1',token:'0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48',
+  sha:'c1bcd4dc4f30c4dcf6c9fe462abeaf2efefc065dcb4dec74996e471f1ce219b4',
+  hash:'0xd80d4b7c890cb9d6a4893e6b52bc34b56b25335cb13716e0d1d31383e6b41505',
+  implementation:'0x43506849d7c04f9138d1a2050bbf3a0c054402dd',
+  implementationCode:'0xcdfb7d322961af3acae7a8f7ee8b69c205b36f576cc5b077f170c7eb8ecbe3ea'
+});
 const routerTokenLayouts=[
+  {...ethereumUsdc,tokens:[ethereumUsdc.token],slot:9,allowanceSlot:10,mode:'DECREMENT'},
   // Ethereum DAI and WETH9. See test/router-storage-history.mjs.
   {chain:'evm:1',tokens:['0x6b175474e89094c44da98b954eedeac495271d0f'],slot:2,
     allowanceSlot:3,mode:'PRESERVE_MAX',

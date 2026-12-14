@@ -1,7 +1,8 @@
 import {directV2PreparationMatches,directV2PreparationPool,evmPreparationMatches,
-  evmPreparationPools,encodeTransactionTemplate} from './model.js?v=direct-v2-allowance';
+  evmPreparationPools,encodeTransactionTemplate,ethereumUsdc} from './model.js?v=direct-v2-allowance';
 import {request,preparedAccount,timedPreflight,wholeSecondExpiry,checkSigningHead,pinnedReader,
-  runtimeDigest,rpcInteger,tokenQuantity,validHash} from './evm-wallet.js?v=direct-v2-allowance';
+  runtimeDigest,rpcInteger,tokenQuantity,validHash,checkRouterCode,verifyRouterFunding} from './evm-wallet.js?v=direct-v2-allowance';
+import {v3WireHash} from './keccak.js?v=v3-receipt';
 
 const quantity=n=>'0x'+BigInt(n).toString(16);
 const word=n=>BigInt(n).toString(16).padStart(64,'0');
@@ -20,8 +21,10 @@ async function inspect(provider,{prepared:p,quote:q,fields,chain,fees},before,ch
   check();
   const {owner,token,spender,requiredInput,observedAllowance}=p.callerApproval;
   const {chainKey}=q,chainId=quantity(chainKey.slice(4));
-  const meta=direct?directV2PreparationPool(q,chain).execution.directV2Router:
-    evmPreparationPools(q,chain)[0].execution.evmRouter;
+  const pools=direct?[]:evmPreparationPools(q,chain);
+  const meta=direct?directV2PreparationPool(q,chain).execution.directV2Router:pools[0].execution.evmRouter;
+  const usdcRoute=chainKey===ethereumUsdc.chain &&
+    pools.some(pool=>[pool.token0,pool.token1].includes(ethereumUsdc.token));
   // DirectV2 spends the quoted amount. Router02 and Pancake ExactOut can
   // consume up to the input limit, which the preparation checks separately.
   const required=BigInt(requiredInput),observed=BigInt(observedAllowance);
@@ -82,6 +85,22 @@ async function inspect(provider,{prepared:p,quote:q,fields,chain,fees},before,ch
       }
       // The allowance slot belongs to the swap spender, not the token receiving approve.
       await checkDirectFunding({chainId,from:owner,to:spender},fields,meta,header.stateRoot,hashes,state,pinned,check);
+    }else if(usdcRoute){
+      // A blocked preparation has no swap transaction. Bind the approved
+      // spender, not the approval transaction's destination, to the proof.
+      const {evmHeaderHash}=await import('./evm-block-roots.js');
+      check();
+      verify(evmHeaderHash(chainId,header)===header.hash);
+      const hashes=new Map([[token,v3WireHash(code)],[spender,v3WireHash(executor)]]);
+      for(const pool of pools){
+        for(const address of [pool.token0,pool.token1]){
+          if(!hashes.has(address)){
+            await checkRouterCode(pinned,address,pool.execution.evmRouter.tokenCodeSha256[address],hashes);
+            check();
+          }
+        }
+      }
+      await verifyRouterFunding(pinned,header,q,{from:owner,to:spender},hashes,count,native,funds,allowance,check);
     }
     check();
   }

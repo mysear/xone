@@ -105,10 +105,12 @@ test('all 24 browser approvals bind signed calls and require a known token deplo
 });
 
 test('approval allowance binds both observed heights to the token and its allowance slot',{skip:!file},async()=>{
-  const {approval,ledger}=await import('./evm-approval-receipt-fixture.mjs');
+  const {approval,ledger,ethereumUsdc}=await import('./evm-approval-receipt-fixture.mjs');
   const {baseTokens}=await import('./direct-v2-codes.js');
   const fake='0x'+'fe'.repeat(32);
-  for(const pkg of [approval(1),approval(31337),approval(56),approval(56,true),approval(10),approval(8453)]){
+  const eth=approval(1),usdc={...eth,token:ethereumUsdc,transaction:{...eth.transaction,to:ethereumUsdc}};
+  for(const pkg of [eth,usdc,{...usdc,executionAdapterVersion:'uniswap-v3-swap-router/2'},
+    approval(31337),approval(56),approval(56,true),approval(10),approval(8453)]){
     const honest=ledger(pkg,'changed');
     const result=await witness(honest,ledger(pkg,'changed'),pkg);
     assert.equal(result.blockAllowance,pkg.amount);
@@ -125,7 +127,7 @@ test('approval allowance binds both observed heights to the token and its allowa
     };
     await assert.rejects(review(unpinned,pkg));
     assert(ignored);
-    const proxy=pkg.chainKey==='evm:10'||pkg.chainKey==='evm:8453';
+    const proxy=pkg.token===ethereumUsdc||pkg.chainKey==='evm:10'||pkg.chainKey==='evm:8453';
     for(const [target,fault] of [['block','code'],['block','key'],['block','path'],['head','value'],
       ['head','crossHeight'],['head','call'],['tip','path'],...(proxy?[['head','logic'],['block','pointer']]:[])]){
       const bad=ledger(pkg,'changed'),read=bad.request;

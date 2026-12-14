@@ -6,7 +6,8 @@ import {opFeeFields} from './v3-op-fees.js';
 import {directOpCharges} from './direct-v2-op-fees.js';
 import {evmHeaderHash} from './evm-block-roots.js';
 import {checkInclusion} from './evm-block-transactions.js';
-import {verifyEvmAccountProof,verifyEvmContractProof,verifyEvmStorageProof,verifiedStorageWords} from './evm-account-proof.js?v=direct-v2-proxy';
+import {verifyEvmAccountProof,verifyEvmContractProof,verifyEvmStorageProof,verifiedStorageWords,
+  fiatPointer as pointer,proveImplementation} from './evm-account-proof.js?v=direct-v2-proxy';
 
 const topic=text=>keccak256('0x'+Array.from(text,c=>c.charCodeAt(0).toString(16)).join(''));
 const transfer=topic('Transfer(address,address,uint256)');
@@ -25,23 +26,10 @@ function integer(value,bits=256){
   return BigInt(value);
 }
 
-const pointer='0x7050c9e0f4ca769c69bd3a8ef740bc37934f8e2c036e5a723fd8ee048ed3f8c3';
-
 function checkTokenRuntime(chainId,token,codeHash){
   const version=directTokenVersion('evm:'+integer(chainId,64),token,codeHash);
   verify(version!==null);
   return version;
-}
-
-// A proxy code hash alone cannot identify its active implementation.
-async function proveImplementation(version,stateRoot,pinned,check){
-  const {token,implementation,implementationCode,hash}=version;
-  const [proof,logic]=await Promise.all([
-    pinned('eth_getProof',token,[pointer]),pinned('eth_getProof',implementation,[])
-  ]);
-  check();
-  verify(verifyEvmStorageProof(stateRoot,token,proof,hash,new Map([[pointer,BigInt(implementation)]])) &&
-    verifyEvmContractProof(stateRoot,implementation,logic,implementationCode));
 }
 
 export async function checkDirectTokenVersion(chainId,token,code,stateRoot,pinned,check){

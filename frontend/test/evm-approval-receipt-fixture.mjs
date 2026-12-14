@@ -17,6 +17,7 @@ const word=n=>u.hexZeroPad(quantity(n),32);
 const weth='0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2';
 const wbnb='0xbb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c';
 const usdt='0x55d398326f99059ff775485246999027b3197955';
+export const ethereumUsdc='0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48';
 const opUsdc='0x0b2c639c533813f4aa9d7837caf62653d097ff85';
 const localToken='0x'+'12'.repeat(20);
 export function approval(chain=56,pancake=false){
@@ -35,6 +36,8 @@ export function approval(chain=56,pancake=false){
 // The synthetic state commits the deployed code hashes directly. Keep slot
 // indices and runtime pins independent of the wallet's layout selector.
 const layouts=new Map([
+  [ethereumUsdc,[10,'0xd80d4b7c890cb9d6a4893e6b52bc34b56b25335cb13716e0d1d31383e6b41505',
+    '0x43506849d7c04f9138d1a2050bbf3a0c054402dd','0xcdfb7d322961af3acae7a8f7ee8b69c205b36f576cc5b077f170c7eb8ecbe3ea']],
   [weth,[4,'0xd0a06b12ac47863b5c7be4185c2deaad1c61557033f56c7d4ea74429cbb25e23']],
   [localToken,[2,'0x476f12a64f633ace0a770407de65dce50d3eb237c70815536cb36c92cb1dc697']],
   [wbnb,[4,'0xb7d84205eaaf83ce7b3940c6beaad6d22790255e34a9a2b486aa8cdfff118fe6']],

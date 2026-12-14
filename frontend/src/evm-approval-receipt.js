@@ -1,5 +1,6 @@
 import {request,timedPreflight,pinnedReader,tokenQuantity,rpcInteger,validHash,headerPins,receiptIdentity,checkDirectAncestry,
-  readV3BlockReceipts,checkEvmBlockReceipts,routerAllowanceKey} from './evm-wallet.js?v=direct-v2-allowance';
+  readV3BlockReceipts,checkEvmBlockReceipts,routerAllowanceKey,verifyRouterProxy,
+  checkRouterUpgrades} from './evm-wallet.js?v=direct-v2-allowance';
 import {encodeBlockTransaction,sameExecutionHeader,checkInclusion} from './evm-block-transactions.js';
 import {evmHeaderHash} from './evm-block-roots.js';
 import {directReceiptFields,directApprovalKey} from './direct-v2-receipt.js?v=direct-v2-allowance';
@@ -8,7 +9,7 @@ import {approvalOpCharges} from './direct-v2-op-fees.js';
 import {opFeeFields} from './v3-op-fees.js';
 import {verifyEvmSigner} from './evm-signer.js';
 import {keccak256,v3WireHash} from './keccak.js';
-import {encodeTransactionTemplate,routerBalanceProofRequired} from './model.js?v=direct-v2-allowance';
+import {encodeTransactionTemplate,routerBalanceProofRequired,ethereumUsdc} from './model.js?v=direct-v2-allowance';
 
 const word=n=>BigInt(n).toString(16).padStart(64,'0');
 const topic=keccak256('0x'+Array.from('Approval(address,address,uint256)',c=>c.charCodeAt(0).toString(16)).join(''));
@@ -105,6 +106,8 @@ async function allowance(provider,pkg,header,check){
   check();
   const value=tokenQuantity(result),codeHash=account.codeHash;
   verify(verifyEvmContractProof(stateRoot,token,account,codeHash));
+  if(chainKey===ethereumUsdc.chain && token===ethereumUsdc.token)
+    await verifyRouterProxy(chainKey,token,codeHash,stateRoot,pinned,check);
   const key=routerBalanceProofRequired(chainKey)?routerAllowanceKey(chainKey,token,codeHash,owner,spender):
     await directApprovalKey({chainKey,token,owner,spender},codeHash,stateRoot,pinned,check);
   const proof=await pinned('eth_getProof',token,[key]);
@@ -164,6 +167,7 @@ async function inspect(provider,pkg,transactionHash,previous,pair,check){
     verify(directReceiptFields.every(k=>Object.hasOwn(r,k)===Object.hasOwn(rows[index],k) && r[k]===rows[index][k]));
     await checkInclusion({chainId,block,fullBlock,rows,index,signedHex:wire},check);
     check();
+    checkRouterUpgrades(chainKey,[token],rows);
     const success=r.status==='0x1';
     if(success){
       const [event]=r.logs;

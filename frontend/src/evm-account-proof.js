@@ -147,6 +147,19 @@ export function verifyEvmContractProof(stateRoot,address,proof,codeHash){
   return true;
 }
 
+// FiatTokenProxy keeps the implementation in the ZeppelinOS pointer slot.
+// Authenticate it and the implementation account against the very same root.
+export const fiatPointer='0x7050c9e0f4ca769c69bd3a8ef740bc37934f8e2c036e5a723fd8ee048ed3f8c3';
+export async function proveImplementation(version,stateRoot,pinned,check){
+  const {token,implementation,implementationCode,hash}=version;
+  const [proof,logic]=await Promise.all([
+    pinned('eth_getProof',token,[fiatPointer]),pinned('eth_getProof',implementation,[])
+  ]);
+  check();
+  verify(verifyEvmStorageProof(stateRoot,token,proof,hash,new Map([[fiatPointer,BigInt(implementation)]])) &&
+    verifyEvmContractProof(stateRoot,implementation,logic,implementationCode));
+}
+
 // Authenticate the full words before a token-specific layout decodes them.
 export function verifiedStorageWords(stateRoot,address,proof,codeHash,keys){
   verify(keys instanceof Set && keys.size>0 && keys.size<=16);

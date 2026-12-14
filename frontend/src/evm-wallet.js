@@ -3,7 +3,7 @@ import {evmRegistrationPreview,evmRegistrationRequestSigned,evmPreparationMatche
   evmPreparationPools,evmPreparedEvidenceMatches,preparedReviewMatches,preparedSignatureRequest,
   preparedSignatureMatches,pancakeRegistration,pancakeRegisteredPoolsMatch,
   directV2PreparationMatches,directV2ArchivedPreparationMatches,directV2PreparationPool,
-  directV2AllowanceMatches,routerBalanceProofRequired,routerBalanceSlot,routerAllowanceLayout,
+  directV2AllowanceMatches,routerBalanceProofRequired,routerBalanceSlot,routerAllowanceLayout,ethereumUsdc,
   v3QuoteApprovalPlan,v3QuoteApprovalDigest} from './model.js?v=direct-v2-allowance';
 import {keccak256,v3WireHash} from './keccak.js?v=v3-receipt';
 import {verifyEvmSigner} from './evm-signer.js';
@@ -227,7 +227,7 @@ async function finishRouterPreflight(provider,before,check,same,anchor,head,refe
   return same && before===null ? {...result,anchor,head} : result;
 }
 
-async function checkRouterCode(pinned,address,digest,codeHashes){
+export async function checkRouterCode(pinned,address,digest,codeHashes){
   const code=await pinned('eth_getCode',address);
   verify(await runtimeDigest(code)===digest);
   // Bind the same runtime bytes to the SHA-256 pin and the account leaf.
@@ -899,6 +899,7 @@ const eventTopic=text=>keccak256('0x'+Array.from(text,c=>c.charCodeAt(0).toStrin
 const swapTopic=eventTopic('Swap(address,address,int256,int256,uint160,uint128,int24)');
 const transferTopic=eventTopic('Transfer(address,address,uint256)');
 const approvalTopic=eventTopic('Approval(address,address,uint256)');
+const upgradedTopic=eventTopic('Upgraded(address)');
 const paddedAddress=address=>address.slice(2).padStart(64,'0');
 
 // The pool emits after its callback, so even exact-output logs are in
@@ -962,6 +963,30 @@ export function v3SwapAmounts(template,recipient,logs,chain){
   return {spent,received};
 }
 
+export async function verifyRouterProxy(chainKey,token,codeHash,root,pinned,check){
+  verify(chainKey===ethereumUsdc.chain && token===ethereumUsdc.token && codeHash===ethereumUsdc.hash);
+  const {proveImplementation}=await import('./evm-account-proof.js?v=direct-v2-proxy');
+  check();
+  await proveImplementation(ethereumUsdc,root,pinned,check);
+  return true;
+}
+
+export function checkRouterUpgrades(chainKey,tokens,rows){
+  // Block-end proofs cannot detect a temporary upgrade followed by rollback.
+  if(chainKey===ethereumUsdc.chain && tokens.includes(ethereumUsdc.token))
+    verify(!rows.some(row=>row.logs.some(log=>log.address===ethereumUsdc.token && log.topics[0]===upgradedTopic)));
+  return true;
+}
+
+export function verifyRouterBalance(chainKey,token,codeHash,value){
+  verify(routerBalanceSlot(chainKey,token,codeHash)!==undefined && validHash(codeHash) &&
+    typeof value==='bigint' && value>=0n && value<(1n<<256n));
+  // Bit 255 is the FiatTokenV2_2 blacklist flag. Never mask it out when
+  // matching the raw storage word against a spendable balance.
+  if(chainKey===ethereumUsdc.chain && token===ethereumUsdc.token)verify(value<(1n<<255n));
+  return true;
+}
+
 export function routerBalanceKey(chainKey,token,codeHash,owner){
   const slot=routerBalanceSlot(chainKey,token,codeHash);
   verify(slot!==undefined && validHash(codeHash) && typeof owner==='string' && /^0x[0-9a-f]{40}$/.test(owner));
@@ -997,7 +1022,7 @@ export function verifyRouterAllowance(chainKey,token,codeHash,owner,spender,rows
   return true;
 }
 
-async function verifyRouterFunding(pinned,head,quote,tx,codeHashes,nonce,balance,funds,allowance,check){
+export async function verifyRouterFunding(pinned,head,quote,tx,codeHashes,nonce,balance,funds,allowance,check){
   const state={nonce:rpcInteger(nonce),balance:rpcInteger(balance,256),sell:tokenQuantity(funds),
     allowance:tokenQuantity(allowance)};
   await verifyRouterAccounts(pinned,head.stateRoot,quote.chainKey,tx.from,tx.to,quote.executionBinding,
@@ -1012,10 +1037,18 @@ async function verifyRouterAccounts(pinned,root,chainKey,from,to,binding,state,c
   const {verifyEvmAccountProof,verifyEvmContractProof,verifyEvmStorageProof}=await import('./evm-account-proof.js?v=direct-v2-proxy');
   const {sellToken,buyToken,recipient}=binding;
   verify(validHash(root) && !codeHashes.has(from) && sellToken!==buyToken);
+  if(chainKey===ethereumUsdc.chain && codeHashes.has(ethereumUsdc.token)){
+    await verifyRouterProxy(chainKey,ethereumUsdc.token,codeHashes.get(ethereumUsdc.token),root,pinned,check);
+    if(fundingOnly && buyToken===ethereumUsdc.token){
+      state.buy=tokenQuantity(await pinned('eth_call',{from,to:buyToken,data:'0x70a08231'+paddedAddress(recipient)}));
+      check();
+    }
+  }
   const balances=new Map();
   for(const [token,owner,value] of [[sellToken,from,state.sell],[buyToken,recipient,state.buy]]){
     const key=routerBalanceKey(chainKey,token,codeHashes.get(token),owner);
-    if(fundingOnly && token===buyToken) continue;
+    if(fundingOnly && token===buyToken && value===undefined) continue;
+    verifyRouterBalance(chainKey,token,codeHashes.get(token),value);
     balances.set(token,new Map([[key,value]]));
   }
   const allowanceKey=routerAllowanceKey(chainKey,sellToken,codeHashes.get(sellToken),from,to);
@@ -1397,6 +1430,7 @@ async function inspectEvmReceipt(provider,template,quote,hash,check,observe,proo
     const fullBlock=await request(provider,'eth_getBlockByHash',[mined.hash,true]);
     await checkInclusion({chainId,block:mined,fullBlock,rows,index,signedHex},check);
     check();
+    checkRouterUpgrades(quote.chainKey,Object.keys(template.codeDependencies),rows);
     verify(before.sellCodeHash===after.sellCodeHash);
     verifyRouterAllowance(quote.chainKey,quote.executionBinding.sellToken,before.sellCodeHash,t.from,t.to,
       rows,index,before.allowance,after.allowance,BigInt(settlement.spent));
