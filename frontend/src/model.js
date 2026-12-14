@@ -685,7 +685,7 @@ function portableV3ContextMatches(build,q,fork){
 // authority is implied by an indicative quote and its deployment metadata.
 export async function v3QuoteApprovalPlan(q,chain) {
   const b=q.executionBinding;
-  if(q.chainKey!=='evm:1' || chain.ready!==true || !b || !v3BuildAvailable(q,chain) ||
+  if(!routerBalanceProofRequired(q.chainKey) || chain.ready!==true || !b || !v3BuildAvailable(q,chain) ||
       !selectedQuoteMatches(q,b.caller,chain) || !quoteVerificationMatches({kind:q.kind,verification:'FAST'},q) ||
       !quoteFeesMatch({...b,kind:q.kind},q) || !protocolBindingsMatch(q,chain) ||
       !executionStepsMatch(q,chain) || !await executionDigestsMatch(q)) return null;
@@ -695,10 +695,12 @@ export async function v3QuoteApprovalPlan(q,chain) {
   const pools=chain.pools.filter(pool=>touched.has(pool.poolId));
   if(!pools.length || pools.length!==touched.size) return null;
   const profile=pools[0].execution.v3LocalBuild;
+  if(!v3ApprovalAllowed(q.chainKey,b.sellToken,profile.target)) return null;
   const pins=new Map();
   for(const pool of pools){
     const m=pool.execution.v3LocalBuild;
     for(const [token,digest] of [[pool.token0,m.token0CodeSha256],[pool.token1,m.token1CodeSha256]]){
+      if(q.chainKey==='evm:31337' && routerBalanceSlot(q.chainKey,token,digest,v3BuildVersion)===undefined) return null;
       if(pins.has(token) && pins.get(token)!==digest) return null;
       pins.set(token,digest);
     }
@@ -2294,7 +2296,7 @@ export function directV2PreparationPool(q,chain) {
 // Balance and allowance mappings of fixed deployments. Broadcast
 // checks the SHA-256 deployment pin, settlement checks the same runtime's
 // Keccak hash in the account trie. An RPC cannot supply a mapping index.
-const controlledV3Token={chain:'evm:1',tokens:['0x5b1869d9a4c187f2eaa108f3062412ecf0526b24',
+const controlledV3Token={chain:'evm:1',localAdapter:v3BuildVersion,tokens:['0x5b1869d9a4c187f2eaa108f3062412ecf0526b24',
   '0xcfeb869f69431e42cdb54a4f4f105c19c080a601'],slot:0,allowanceSlot:1,mode:'DECREMENT'};
 // Ethereum block 26511767. The proxy hash alone does not identify FiatTokenV2_2.
 export const ethereumUsdc=Object.freeze({
@@ -2332,16 +2334,23 @@ const routerTokenLayouts=[
 export function routerBalanceProofRequired(chainKey){
   return chainKey==='evm:1' || chainKey==='evm:31337';
 }
-function routerTokenLayout(chainKey,token,digest){
+export function v3ApprovalAllowed(chainKey,token,spender){
+  return chainKey==='evm:1' || (chainKey==='evm:31337' && controlledV3Token.tokens.includes(token) &&
+    spender==='0xc89ce4735882c9f0f0fe26686c53074e09b0d550');
+}
+function routerTokenLayout(chainKey,token,digest,adapter){
   if(!evmAddress(token)) return undefined;
-  return routerTokenLayouts.find(({chain,tokens,sha,hash})=>chain===chainKey &&
+  // Only the isolated V3 ledger reproduces both ApprovedToken deployments
+  // at the same deterministic addresses. Never alias the Router02 layout.
+  const localV3=chainKey==='evm:31337' && adapter===v3BuildVersion;
+  return routerTokenLayouts.find(({chain,tokens,sha,hash,localAdapter})=>(localV3?localAdapter===adapter:chain===chainKey) &&
     (sha===digest || hash===digest) && (tokens?tokens.includes(token):chain==='evm:31337'));
 }
-export function routerBalanceSlot(chainKey,token,digest){
-  return routerTokenLayout(chainKey,token,digest)?.slot;
+export function routerBalanceSlot(chainKey,token,digest,adapter){
+  return routerTokenLayout(chainKey,token,digest,adapter)?.slot;
 }
-export function routerAllowanceLayout(chainKey,token,codeHash){
-  const layout=routerTokenLayout(chainKey,token,codeHash);
+export function routerAllowanceLayout(chainKey,token,codeHash,adapter){
+  const layout=routerTokenLayout(chainKey,token,codeHash,adapter);
   if(layout && codeHash===layout.hash) return {slot:layout.allowanceSlot,mode:layout.mode};
 }
 

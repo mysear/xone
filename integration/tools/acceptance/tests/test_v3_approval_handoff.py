@@ -252,5 +252,64 @@ class ArchivedTokenHandoffTest(unittest.TestCase):
                                 verify(rows, directory, reset, archived=True)
 
 
+@unittest.skipUnless(os.getenv('XONE_V3_LOCAL_31337_DIR'), 'requires --local-31337 output')
+class Local31337HandoffTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.flows = []
+        for reset, name in [(False, 'no-allowance'), (True, 'reset-allowance')]:
+            directory = Path(os.environ['XONE_V3_LOCAL_31337_DIR']) / name
+            rows, _ = read(directory / 'grants.json')
+            verify(rows, directory, reset, chain_id=31337)
+            cls.flows.append((rows, directory, reset))
+
+    def test_chain_and_pair(self):
+        for rows, directory, reset in self.flows:
+            with self.assertRaises(ValueError):
+                verify(rows, directory, reset)
+            with self.assertRaises(ValueError):
+                verify(rows, directory, reset, archived=True, chain_id=31337)
+            row = rows[0]
+            with self.assertRaises(ValueError):
+                verify_row({**row, 'sellToken': USDC, 'buyToken': WETH}, reset, chain_id=31337)
+            for step in (['grant', 'reset'] if reset else ['grant']):
+                for field in ('chainKey', 'chainId'):
+                    altered = deepcopy(row)
+                    approval = (altered if step == 'grant' else altered['reset'])['approval']
+                    if field == 'chainKey':
+                        approval[field] = 'evm:1'
+                    else:
+                        approval['transaction'][field] = '0x1'
+                    with self.subTest(step=step, field=field), self.assertRaises(ValueError):
+                        verify_row(altered, reset, chain_id=31337)
+
+    def test_captured_chain_and_pins(self):
+        for rows, directory, reset in self.flows:
+            row = rows[0]
+            branch = directory / (row['mode'] + '-' + row['sellToken'])
+            for path in ([directory, branch / 'reset', branch] if reset else [directory, branch]):
+                for field in ('anchor', 'context', 'environment', 'fork', 'pin', 'sellToken', 'buyToken'):
+                    def corrupted(name):
+                        bundle, raw = read(name)
+                        if name == path / 'bundle.json':
+                            fixture = bundle['fixture']
+                            if field == 'anchor':
+                                fixture['state_anchor']['chain_key'] = 'evm:1'
+                            elif field == 'context':
+                                bundle['transaction_context']['chain_id'] = 1
+                            elif field == 'environment':
+                                fixture['execution_environment']['chain_id'] = 1
+                            elif field == 'fork':
+                                fixture['execution_environment']['fork'] = 'shanghai'
+                            elif field == 'pin':
+                                bundle['v3_executor']['token_code_sha256'][row['buyToken']] = '0' * 64
+                            else:
+                                next(a for a in fixture['accounts'] if a['address'] == row[field])['code'] = '0x00'
+                        return bundle, raw
+                    with self.subTest(path=path, field=field), patch('v3_approval_handoff.read', corrupted):
+                        with self.assertRaisesRegex(ValueError, 'captured'):
+                            verify(rows, directory, reset, chain_id=31337)
+
+
 if __name__ == '__main__':
     unittest.main()

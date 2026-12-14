@@ -9,7 +9,7 @@ import {approvalOpCharges} from './direct-v2-op-fees.js';
 import {opFeeFields} from './v3-op-fees.js';
 import {verifyEvmSigner} from './evm-signer.js';
 import {keccak256,v3WireHash} from './keccak.js';
-import {encodeTransactionTemplate,routerBalanceProofRequired,ethereumUsdc} from './model.js?v=direct-v2-allowance';
+import {encodeTransactionTemplate,routerBalanceProofRequired,ethereumUsdc,v3ApprovalAllowed} from './model.js?v=direct-v2-allowance';
 
 const word=n=>BigInt(n).toString(16).padStart(64,'0');
 const topic=keccak256('0x'+Array.from('Approval(address,address,uint256)',c=>c.charCodeAt(0).toString(16)).join(''));
@@ -32,7 +32,7 @@ export function validateApprovalPackage(pkg){
   const v3=executionAdapterVersion==='uniswap-v3-swap-router/2';
   verify(direct?['evm:56','evm:10','evm:8453'].includes(chainKey):
     router?['evm:1','evm:31337'].includes(chainKey):
-    v3?chainKey==='evm:1':
+    v3?v3ApprovalAllowed(chainKey,token,spender):
       executionAdapterVersion==='pancake-v3/bsc-official-swap-router-single-1' && chainKey==='evm:56' &&
       spender==='0x1b81d678ffb9c0263b24a97847620c99d213eb14');
   verify([owner,token,spender].every(address) && new Set([owner,token,spender]).size===3 &&
@@ -108,7 +108,7 @@ async function allowance(provider,pkg,header,check){
   verify(verifyEvmContractProof(stateRoot,token,account,codeHash));
   if(chainKey===ethereumUsdc.chain && token===ethereumUsdc.token)
     await verifyRouterProxy(chainKey,token,codeHash,stateRoot,pinned,check);
-  const key=routerBalanceProofRequired(chainKey)?routerAllowanceKey(chainKey,token,codeHash,owner,spender):
+  const key=routerBalanceProofRequired(chainKey)?routerAllowanceKey(chainKey,token,codeHash,owner,spender,pkg.executionAdapterVersion):
     await directApprovalKey({chainKey,token,owner,spender},codeHash,stateRoot,pinned,check);
   const proof=await pinned('eth_getProof',token,[key]);
   check();

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the controlled Ethereum V3 approval, requote and settlement sequence."""
+"""Check the controlled Ethereum or local 31337 V3 approval, requote and settlement sequence."""
 import argparse
 from hashlib import sha256
 from pathlib import Path
@@ -10,6 +10,7 @@ from v3_execution_handoff import CALLER, KINDS, ROUTER, TOKENS
 
 # ApprovedToken.allowance[CALLER][ROUTER], keccak(ROUTER || keccak(CALLER || uint256(1))).
 ALLOWANCE_SLOT = '0x853efc392a14b2627ecd33eebf46a6a7ef8e98537319a07da5a049664f5bb60f'
+APPROVED_TOKEN_SHA = '8f328b9e8d860545d5e654a44619de590fabe9ef520e20603fa0ce856b842692'
 USDC = '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48'
 WETH = '0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2'
 LOGIC = '0x43506849d7c04f9138d1a2050bbf3a0c054402dd'
@@ -50,7 +51,7 @@ def digest(value, prefix='0x'):
             and int(value[len(prefix):], 16), 'invalid digest')
 
 
-def verify_call(step, sell, limit, reset):
+def verify_call(step, sell, limit, reset, chain_id):
     anchor, approval, grant = (step[key] for key in ('anchor', 'approval', 'grant'))
     require(step['buildError'] == 'SIMULATION_FAILED', 'unexpected initial build')
     fields(anchor, 'quoteId blockHash blockNumber')
@@ -61,7 +62,7 @@ def verify_call(step, sell, limit, reset):
     digest(anchor['blockHash'])
     digest(approval['preparationHash'], '')
     digest(approval['bindingHash'], '')
-    require(approval['chainKey'] == 'evm:1' and approval['action'] == ('RESET' if reset else 'APPROVE')
+    require(approval['chainKey'] == f'evm:{chain_id}' and approval['action'] == ('RESET' if reset else 'APPROVE')
             and approval['executionAdapterVersion'] == 'uniswap-v3-swap-router/2'
             and approval['signed'] is False and approval['submitted'] is False
             and approval['owner'] == CALLER and approval['spender'] == ROUTER and approval['token'] == sell
@@ -73,11 +74,12 @@ def verify_call(step, sell, limit, reset):
     amount = 0 if reset else limit
     data = f'0x095ea7b3{int(ROUTER, 16):064x}{amount:064x}'
     require(approval['amount'] == str(amount) and approval['requiredInput'] == str(limit) and
-            approval['transaction'] == {'chainId': '0x1', 'from': CALLER, 'to': sell, 'value': '0x0',
+            approval['transaction'] == {'chainId': hex(chain_id), 'from': CALLER, 'to': sell, 'value': '0x0',
                                         'data': data}, 'approval calldata or limit')
 
 
-def verify_row(row, resets=False, archived=False):
+def verify_row(row, resets=False, archived=False, *, chain_id=1):
+    require(chain_id == 1 or (chain_id == 31337 and not archived), 'unsupported approval chain or token pair')
     fields(row, 'mode sellToken buyToken approval buildError anchor grant swap publicTransactionsSubmitted'
            + (' reset' if resets else ''))
     mode, sell, buy = row['mode'], row['sellToken'], row['buyToken']
@@ -90,12 +92,12 @@ def verify_row(row, resets=False, archived=False):
     # Same 3000-tier pool, one million atoms and 50 bps slippage as the six-chain grid.
     spent, received = (1003012, 1000000) if out else (1000000, 996999)
     limit = (spent * 10050 + 9999) // 10000 if out else spent
-    verify_call(row, sell, limit, False)
+    verify_call(row, sell, limit, False, chain_id)
     quotes, mined = [anchor, swap], [grant, swap]
     if resets:
         reset = row['reset']
         fields(reset, 'anchor approval buildError grant')
-        verify_call(reset, sell, limit, True)
+        verify_call(reset, sell, limit, True, chain_id)
         require(all(anchor[k] == reset['grant'][k] for k in ('blockNumber', 'blockHash'))
                 and all(row['approval'][k] != reset['approval'][k] for k in ('bindingHash', 'preparationHash')),
                 'missing fresh grant quote')
@@ -123,10 +125,11 @@ def verify_row(row, resets=False, archived=False):
     return mode, sell
 
 
-def payer_balance(bundle, quote_block, transaction):
+def payer_balance(bundle, quote_block, transaction, chain_id):
     fixture, ctx = bundle['fixture'], bundle['transaction_context']
     anchor, env = fixture['state_anchor'], fixture['execution_environment']
-    require(anchor['chain_key'] == 'evm:1' and ctx['chain_id'] == env['chain_id'] == 1
+    require(anchor['chain_key'] == f'evm:{chain_id}' and ctx['chain_id'] == env['chain_id'] == chain_id
+            and (chain_id != 31337 or env['fork'] == 'cancun')
             and anchor['block_hash'] == quote_block['blockHash'] == env['parent_hash']
             and str(anchor['block_number']) == quote_block['blockNumber']
             and str(env['block_number']) == transaction['blockNumber']
@@ -151,17 +154,21 @@ def check_word(account, slot, expected, name):
     require(words == [f'0x{expected:064x}'], 'captured ' + name)
 
 
-def check_tokens(bundle, sell, expected, seed):
-    if sell in TOKENS:
+def check_tokens(bundle, sell, expected, seed, chain_id):
+    if sell in TOKENS and chain_id == 1:
         check_word(captured(bundle, sell), ALLOWANCE_SLOT, expected, 'allowance')
         return
-    require(bundle['v3_executor']['token_code_sha256'] == {t: RUNTIMES[t] for t in SLOTS},
+    local = chain_id == 31337
+    runtimes = dict.fromkeys(TOKENS, APPROVED_TOKEN_SHA) if local else RUNTIMES
+    require(bundle['v3_executor']['token_code_sha256'] == {t: runtimes[t] for t in (TOKENS if local else SLOTS)},
             'captured executor token pins')
-    for address, pin in RUNTIMES.items():
+    for address, pin in runtimes.items():
         account = captured(bundle, address)
         code = account['code']
         require(isinstance(code, str) and re.fullmatch(r'0x[0-9a-f]+', code)
                 and sha256(bytes.fromhex(code[2:])).hexdigest() == pin, 'captured runtime')
+        if local:
+            check_word(account, ALLOWANCE_SLOT, expected if address == sell else seed, 'allowance')
         if address == USDC:
             check_word(account, POINTER, int(LOGIC, 16), 'USDC implementation')
         if address in SLOTS:
@@ -173,11 +180,11 @@ def check_tokens(bundle, sell, expected, seed):
             check_word(account, allowance, expected if address == sell else seed, 'allowance')
 
 
-def verify(rows, directory, resets=False, archived=False):
+def verify(rows, directory, resets=False, archived=False, *, chain_id=1):
     require(type(rows) is list and len(rows) == 4, 'expected four approval flows')
     tokens = (USDC, WETH) if archived else TOKENS
-    require({verify_row(row, resets, archived) for row in rows} == {(mode, token) for mode in KINDS for token in tokens},
-            'missing approval direction or mode')
+    require({verify_row(row, resets, archived, chain_id=chain_id) for row in rows}
+            == {(mode, token) for mode in KINDS for token in tokens}, 'missing approval direction or mode')
     # Every branch rewinds to the same initial ledger.
     starts = [row['reset'] if resets else row for row in rows]
     origins = {(r['anchor']['blockHash'], r['anchor']['blockNumber'], r['grant']['nonce']) for r in starts}
@@ -202,14 +209,14 @@ def verify(rows, directory, resets=False, archived=False):
         steps = [(row, branch, swap)]
         if resets:
             steps.insert(0, (row['reset'], branch / 'reset', row['grant']))
-        start = payer_balance(initial, steps[0][0]['anchor'], steps[0][0]['grant'])
-        check_tokens(initial, sell, int(resets), int(resets))
+        start = payer_balance(initial, steps[0][0]['anchor'], steps[0][0]['grant'], chain_id)
+        check_tokens(initial, sell, int(resets), int(resets), chain_id)
         before = start
         for step, path, following in steps:
             refreshed, _ = read(path / 'bundle.json')
             grant = step['grant']
-            after = payer_balance(refreshed, grant, following)
-            check_tokens(refreshed, sell, number(step['approval']['amount']), int(resets))
+            after = payer_balance(refreshed, grant, following, chain_id)
+            check_tokens(refreshed, sell, number(step['approval']['amount']), int(resets), chain_id)
             anchor = refreshed['fixture']['state_anchor']
             require(anchor['parent_hash'] == grant['parentHash']
                     and anchor['genesis_hash'] == initial['fixture']['state_anchor']['genesis_hash'],
@@ -236,11 +243,16 @@ if __name__ == '__main__':
     parser.add_argument('--resets', type=Path)
     parser.add_argument('--usdc', type=Path)
     parser.add_argument('--usdc-resets', type=Path)
+    parser.add_argument('--local-31337', action='store_true', help='require chain 31337 and pinned ApprovedToken runtimes')
     args = parser.parse_args()
+    if args.local_31337 and (args.usdc or args.usdc_resets):
+        parser.error('archived USDC/WETH grants require Ethereum')
+    chain_id = 31337 if args.local_31337 else 1
+    network = 'local 31337' if args.local_31337 else 'Ethereum'
     for grants, reset, archived in [(args.grants, False, False), (args.resets, True, False),
                                     (args.usdc, False, True), (args.usdc_resets, True, True)]:
         if grants is None:
             continue
-        for mode, token, approval, swap, total in verify(read(grants)[0], grants.parent, reset, archived):
+        for mode, token, approval, swap, total in verify(read(grants)[0], grants.parent, reset, archived, chain_id=chain_id):
             print(f'{mode} {token} reset={reset} approvalWei={approval} swapWei={swap} totalWei={total}')
-        print(f'Verified 4 controlled Ethereum V3 approval and swap flows (reset={reset}, archived={archived}).')
+        print(f'Verified 4 controlled {network} V3 approval and swap flows (reset={reset}, archived={archived}).')

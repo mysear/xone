@@ -11,7 +11,11 @@ import {encodeTransactionTemplate,parseQuoteResponse} from '../src/model.js';
 const {chromium}=createRequire(import.meta.url)(process.env.PLAYWRIGHT_MODULE||'playwright');
 const origin='http://127.0.0.1:18492';
 const frontend=fileURLToPath(new URL('../',import.meta.url));
-const dir=process.env.XONE_V3_APPROVAL_FIXTURES;
+const local=process.argv[2]==='--local-31337';
+assert.equal(process.argv.length,local?3:2);
+const chainId=local?31337:1;
+const fixtures=process.env.XONE_V3_APPROVAL_FIXTURES;
+const dir=local?join(fixtures,String(chainId)):fixtures;
 const load=async(kind,action)=>parseQuoteResponse(await readFile(join(dir,kind+'-'+action+'.json'),'utf8'));
 
 async function exercise(browser,kind,action,fault='',quoteOnly=false){
@@ -19,7 +23,8 @@ async function exercise(browser,kind,action,fault='',quoteOnly=false){
   const {quote:q,build,chain,reads,approval}=await fixture(action);
   if(quoteOnly)assert.equal(build,undefined);
   const binding=q.executionBinding;
-  assert.equal(q.chainKey,'evm:1');
+  assert.equal(q.chainKey,'evm:'+chainId);
+  assert.equal(chain.chainKey,q.chainKey);
   assert.equal(q.kind,kind);
   const page=await browser.newPage({acceptDownloads:true});
   page.setDefaultTimeout(8000);
@@ -100,6 +105,8 @@ async function exercise(browser,kind,action,fault='',quoteOnly=false){
       assert.equal(calls.length,0);
     }else{
       assert.equal(approval.action,action);
+      assert.equal(approval.chainKey,q.chainKey);
+      assert.equal(approval.transaction.chainId,'0x'+chainId.toString(16));
       assert(await page.isEnabled('#evmApprovalConsent'),await page.textContent('#preparation'));
       assert((await page.textContent('#evmApprovalStatus')).includes(approval.spender));
       for(const id of ['prepareButton','v3ApprovalQuote','independentButton','v3WalletTrust','downloadButton','v3SaveReceipt','evmApprovalDownload'])
@@ -152,5 +159,5 @@ try{
     }
     for(const fault of ['account','quote','rollback','changed'])await exercise(browser,'EXACT_OUT','RESET',fault,quoteOnly);
   }
-  console.log('V3 Ethereum approval browser passed twelve allowance branches and eight invalidation checks before and after build.');
+  console.log('V3',local?'31337':'Ethereum','approval browser passed twelve allowance branches and eight invalidation checks before and after build.');
 }finally{await browser.close();}

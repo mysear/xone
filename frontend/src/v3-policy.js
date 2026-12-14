@@ -21,7 +21,7 @@ export function v3BroadcastAllowed(template,quote,chain){
     for(const token of [sellToken,buyToken]){
       const digest=template.codeDependencies?.[token];
       if(!/^[0-9a-f]{64}$/.test(digest) || digest!==executor.token_code_sha256?.[token] ||
-          routerBalanceSlot(key,token,digest)===undefined) return false;
+          routerBalanceSlot(key,token,digest,template.executionAdapterVersion)===undefined) return false;
     }
   }
   return Array.isArray(template.legs) && template.legs.length===quote.routes.length &&

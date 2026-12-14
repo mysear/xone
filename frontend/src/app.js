@@ -1,4 +1,4 @@
-import {solanaIntermediatePlan,solanaReplayBinding,solanaReplayMatches,encodeSolanaIntent,decodeSolanaIntent,solanaIntentMatches,pinSolanaTerminal} from './model.js?v=v3-chain-scope';
+import {routerBalanceProofRequired,solanaIntermediatePlan,solanaReplayBinding,solanaReplayMatches,encodeSolanaIntent,decodeSolanaIntent,solanaIntentMatches,pinSolanaTerminal} from './model.js?v=v3-chain-scope';
 import {createWalletRegistry,connectWallet,signPreparedTransaction,walletConnectionMatches} from './wallet.js';
 import {pancakeTrackedPageMatches, pancakeReceiptRequest, pancakeReceiptText, pancakeRegistration, pancakeRegisteredPoolsMatch, evmRegistrationRecord, observationMatches, evmRegistrationFees, evmRegistrationRequest, evmRegistrationPreview, evmRegistrationRequestSigned, evmRegistrationResult, evmTrackedPageMatches, evmReceiptText, evmReceiptStates, receiptStates as states, trackedPageMatches, receiptUpdateMatches, solanaReceiptSource, executionBindingMatches, executionBindingRows, headPolicy, encodeQuoteRequest, parseQuoteResponse, quoteFreshnessMatches, quoteFreshnessRows, quoteRequest, quoteStateMessage, quoteBudgetText, retryAfterSeconds, quoteVerificationMatches, quoteFeesMatch, quoteFeeRows, sharedSingleRouteRows, orderedSingleRouteRows, solanaSingleRouteRows, quoteFundingRows, positiveInteger, boundedInteger, minimumQuoteHops, routeView, v3BuildAvailable, v3BuildMatches,isOpV3Chain,v3SignedFeesMatch, tridentBuildAvailable, tridentBuildMatches, singleBuildAvailable, singleBuildMatches, encodeTransactionTemplate, estimateCandidatePools, poolQuoteModes, poolCombinationText, poolSnapshotPath, poolSnapshotMatches, snapshotView, snapshotHistoryGaps, snapshotTimestamp, protocolBindingsMatch, singlePreparationPool, solanaPreparationMatches, solanaPriorityText, solanaAtomicPreparationAvailable, solanaAtomicPreparationMatches, solanaAtomicSimulationAvailable, preparedReviewMatches, preparedSignatureRequest, preparedSignatureMatches, directV2PreparationPool, directV2PreparationMatches, evmPreparationPools, evmPreparationMatches, evmPreparedSimulationAvailable, evmPreparedEvidenceMatches, router02FailureText, evmFeeRequest, nativeEconomicsText, failedFeeText, escapeHtml as esc} from './model.js?v=v3-chain-scope';
 const $ = id => document.getElementById(id);
@@ -448,7 +448,7 @@ function updateExecutionButton() {
   const button=$('prepareButton');
   button.disabled=state.estimating || !chain()?.ready || Boolean(approvalReview?.v3);
   const approvalButton=$('v3ApprovalQuote');
-  approvalButton.hidden=!$('v3LocalTemplate').checked || chain()?.chainKey!=='evm:1' ||
+  approvalButton.hidden=!$('v3LocalTemplate').checked || !routerBalanceProofRequired(chain()?.chainKey) ||
     $('quoteVerification').value!=='FAST' || Boolean(state.transactionTemplate);
   approvalButton.disabled=button.disabled || approvalButton.hidden;
   const quote=state.quote||state.estimate;
@@ -677,8 +677,8 @@ async function prepareTrade(reviewFees=false,approvalOnly=false){
     const validateTemplate=templateValidator(q);
     if (requestedV3 && validateTemplate!==v3BuildMatches) throw new Error('本地模拟要求所有路线均使用同一工厂的标准 Uniswap V3 SwapRouter。');
     if(approvalOnly){
-      if(q.chainKey!=='evm:1' || validateTemplate!==v3BuildMatches || templateExpired(q))
-        throw new Error('请重新获取 Ethereum 标准 V3 交易报价。');
+      if(!routerBalanceProofRequired(q.chainKey) || validateTemplate!==v3BuildMatches || templateExpired(q))
+        throw new Error('请重新获取 Ethereum 或本地链 31337 的标准 V3 交易报价。');
       $('evmApprovalLegend').textContent='V3 卖币授权 · 构建模板前复查';
       $('evmApprovalStatus').textContent='付款人 '+q.executionBinding.caller+' · 卖币 '+q.executionBinding.sellToken+
         ' · 所需 '+(q.kind==='EXACT_OUT'?q.maxSellAmount:q.consumedIn)+'（卖币最小单位）。尚未模拟兑换或预留网络费。';
@@ -722,7 +722,7 @@ async function prepareTrade(reviewFees=false,approvalOnly=false){
         $('independentButton').textContent='发送交易到钱包节点只读复核';
         $('independentButton').disabled=false;
         const {transaction,approvalForMaximumInput,routeLimits,fees,costs}=template;
-        if(q.chainKey==='evm:1'){
+        if(routerBalanceProofRequired(q.chainKey)){
           $('evmApprovalLegend').textContent='V3 卖币授权 · 可选钱包复查';
           $('evmApprovalStatus').textContent='本地模拟未核对钱包当前授权。授权对象 '+transaction.to+
             ' · 所需 '+approvalForMaximumInput.requiredInput+'（卖币最小单位）。额度不足时可单独准备授权。';
@@ -1411,7 +1411,7 @@ $('evmApprovalCheck').addEventListener('click',async()=>{
   const prepared=template??state.directV2??state.preparation;
   if(!quote || $('evmApprovalPanel').hidden || $('evmApprovalCheck').disabled) return;
   const v3=Boolean(template) || !prepared;
-  if(v3 && (quote.chainKey!=='evm:1' || templateValidator(quote)!==v3BuildMatches ||
+  if(v3 && (!routerBalanceProofRequired(quote.chainKey) || templateValidator(quote)!==v3BuildMatches ||
     (template && $('independentButton').disabled) || v3Download || v3ReceiptHash)) return;
   const provider=window.ethereum;
   if(!window.isSecureContext || !provider?.request || !provider.on || !provider.removeListener){

@@ -495,7 +495,23 @@ Ethereum、Polygon、Avalanche 和 Arbitrum 的标准 V3 路径使用本地 Gana
 
 在上面的回放前设置 `export XONE_V3_REPRICE_BROWSER=1` 并配置 Playwright 和 Chrome，可在隔离账本中通过页面执行单节点及双节点复查。两个节点读取同一账本。浏览器仅发起只读查询。
 
-`portable_v3.cjs` 在独立快照中签名执行同 nonce 的替换交易。传统交易和 Type 2 各覆盖双向 ExactIn、ExactOut 的成交和过期回滚。结果分别写入 `$out/portable/1/replacements.json` 和 `$out/portable/ethereum-type2/replacements.json`。核对时按 `gasUsed × effectiveGasPrice` 复算执行费。付款人兼任费用接收方时，净扣款按 `gasUsed × baseFeePerGas` 计算。回滚样本保留 Ganache 原块哈希，核账使用规范回执重建的测试块。原交易仍为 `PENDING`，只在回退快照后才执行原交易。两种格式共用原有授权检查，仅传统交易导出授权样本。
+`portable_v3.cjs` 在独立快照中签名执行同 nonce 的替换交易。传统交易和 Type 2 各覆盖双向 ExactIn、ExactOut 的成交和因授权清零而回滚。结果分别写入 `$out/portable/1/replacements.json` 和 `$out/portable/ethereum-type2/replacements.json`。核对时按 `gasUsed × effectiveGasPrice` 复算执行费。付款人兼任费用接收方时，净扣款按 `gasUsed × baseFeePerGas` 计算。回滚样本保留 Ganache 原块哈希，核账使用规范回执重建的测试块。原交易仍为 `PENDING`，只在回退快照后才执行原交易。两种格式共用原有授权检查，仅传统交易导出授权样本。
+
+#### 本地链 31337 标准 V3 回放
+
+在仓库根目录使用新的输出目录。设置 `CARGO_TARGET_DIR`，配置 Playwright 和 Chrome，编译同一版本的报价服务示例。以下命令只在隔离账本中执行，沿用 Rust 的 Cancun 执行上下文和 Ganache 的 Shanghai 本地执行环境。
+
+```sh
+export XONE_V3_APPROVAL_FIXTURES="$out/v3-approval"
+(cd dex-router && cargo build --locked -p xone-quote-api --example arbitrum_v3_harness) &&
+XONE_V3_REPRICE_BROWSER=1 node integration/tools/acceptance/portable_v3.cjs \
+  "$out/local" "$CARGO_TARGET_DIR/debug/examples/arbitrum_v3_harness" --local-31337 &&
+node frontend/test/v3-approval-browser.mjs --local-31337 &&
+python3.11 -B integration/tools/acceptance/v3_approval_handoff.py --local-31337 \
+  "$out/local/no-allowance/grants.json" --resets "$out/local/reset-allowance/grants.json"
+```
+
+授权场景分别从零额度和已有 1 个最小单位开始。每次归零或授权后重新取价，再用新模板签名和结算。授权浏览器录制文件位于 `$XONE_V3_APPROVAL_FIXTURES/31337`。原交易结果保存在 `$out/local/report.json`，传统交易和 Type 2 调费结果分别保存在 `$out/local/31337/replacements.json` 和 `$out/local/31337-type2/replacements.json`。回滚分支先清零卖币授权，使用规范编码重建的回执测试块复查。以上结果只用于本地验证，单独保存，不计入六链样本。
 
 #### Ethereum 从零授权到兑换结算
 

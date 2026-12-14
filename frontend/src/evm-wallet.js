@@ -3,7 +3,7 @@ import {evmRegistrationPreview,evmRegistrationRequestSigned,evmPreparationMatche
   evmPreparationPools,evmPreparedEvidenceMatches,preparedReviewMatches,preparedSignatureRequest,
   preparedSignatureMatches,pancakeRegistration,pancakeRegisteredPoolsMatch,
   directV2PreparationMatches,directV2ArchivedPreparationMatches,directV2PreparationPool,
-  directV2AllowanceMatches,routerBalanceProofRequired,routerBalanceSlot,routerAllowanceLayout,ethereumUsdc,
+  directV2AllowanceMatches,routerBalanceProofRequired,routerBalanceSlot,routerAllowanceLayout,ethereumUsdc,v3ApprovalAllowed,
   v3QuoteApprovalPlan,v3QuoteApprovalDigest} from './model.js?v=direct-v2-allowance';
 import {keccak256,v3WireHash} from './keccak.js?v=v3-receipt';
 import {verifyEvmSigner} from './evm-signer.js';
@@ -252,7 +252,8 @@ async function v3ApprovalCall(pinned,plan,quote,head,expiresAtMs,observed,prepar
   return validateApprovalPackage({action:observed===0n?'APPROVE':'RESET',chainKey:quote.chainKey,owner,token,spender,amount,
     requiredInput,observedAllowance:String(observed),quoteId:quote.quoteId,quoteBlockHash:quote.snapshotRef.block.hash,
     preparationHash,bindingHash:plan.bindingHash,executionAdapterVersion:plan.executionAdapterVersion,
-    blockHash:head.hash,blockNumber:String(rpcInteger(head.number)),expiresAtMs,transaction:{chainId:'0x1',...call},
+    blockHash:head.hash,blockNumber:String(rpcInteger(head.number)),expiresAtMs,
+    transaction:{chainId:quantity(quote.chainKey.slice(4)),...call},
     signed:false,submitted:false});
 }
 
@@ -264,11 +265,11 @@ async function v3Preflight(provider,template,quote,chain,checkCurrent,expiresAtM
 async function readV3State(provider,quote,checkCurrent,expiresAtMs,before,{template,approvalOnly,plan=template}){
   const {executor,approvalForMaximumInput:{owner:from,spender:to,requiredInput}}=plan;
   const ctx=template?.transactionContext,costs=template?.costs;
-  const chainId=template?ctx.chain_id:1;
+  const chainId=template?ctx.chain_id:Number(quote.chainKey.slice(4));
   checkCurrent();
-  const tx=template?v3WalletCall(template):{from,to,chainId:'0x1'};
+  const tx=template?v3WalletCall(template):{from,to,chainId:quantity(chainId)};
   if(approvalOnly){
-    verify(quote.chainKey==='evm:1' && chainId===1);
+    verify(v3ApprovalAllowed(quote.chainKey,quote.executionBinding.sellToken,to) && quote.chainKey==='evm:'+chainId);
     await preparedAccount(provider,tx,checkCurrent,expiresAtMs,!before);
   }
   const op=chainId===10 || chainId===8453;
@@ -331,7 +332,8 @@ async function readV3State(provider,quote,checkCurrent,expiresAtMs,before,{templ
     const expected=v3ReturnData(template);
     verify(observed>=limit && typeof output==='string' && output.length===expected.length && output.toLowerCase()===expected);
   }
-  if(compare) await verifyRouterFunding(pinned,head,quote,tx,codeHashes,nonce,balance,funds,allowance,checkCurrent);
+  if(compare) await verifyRouterFunding(pinned,head,quote,tx,codeHashes,nonce,balance,funds,allowance,checkCurrent,
+    plan.executionAdapterVersion);
   const approval=approvalOnly?await v3ApprovalCall(pinned,plan,quote,head,expiresAtMs,observed,
     template?template.buildHash:await v3QuoteApprovalDigest(quote,plan.bindingHash,accountNonce)):null;
   checkCurrent();
@@ -975,8 +977,8 @@ export function checkRouterUpgrades(chainKey,tokens,rows){
   return true;
 }
 
-export function verifyRouterBalance(chainKey,token,codeHash,value){
-  verify(routerBalanceSlot(chainKey,token,codeHash)!==undefined && validHash(codeHash) &&
+export function verifyRouterBalance(chainKey,token,codeHash,value,adapter){
+  verify(routerBalanceSlot(chainKey,token,codeHash,adapter)!==undefined && validHash(codeHash) &&
     typeof value==='bigint' && value>=0n && value<(1n<<256n));
   // Bit 255 is the FiatTokenV2_2 blacklist flag. Never mask it out when
   // matching the raw storage word against a spendable balance.
@@ -984,14 +986,14 @@ export function verifyRouterBalance(chainKey,token,codeHash,value){
   return true;
 }
 
-export function routerBalanceKey(chainKey,token,codeHash,owner){
-  const slot=routerBalanceSlot(chainKey,token,codeHash);
+export function routerBalanceKey(chainKey,token,codeHash,owner,adapter){
+  const slot=routerBalanceSlot(chainKey,token,codeHash,adapter);
   verify(slot!==undefined && validHash(codeHash) && typeof owner==='string' && /^0x[0-9a-f]{40}$/.test(owner));
   return keccak256('0x'+paddedAddress(owner)+directWord(slot));
 }
 
-export function routerAllowanceKey(chainKey,token,codeHash,owner,spender){
-  const layout=routerAllowanceLayout(chainKey,token,codeHash);
+export function routerAllowanceKey(chainKey,token,codeHash,owner,spender,adapter){
+  const layout=routerAllowanceLayout(chainKey,token,codeHash,adapter);
   verify(layout && [owner,spender].every(address=>typeof address==='string' && /^0x[0-9a-f]{40}$/.test(address)));
   const inner=keccak256('0x'+paddedAddress(owner)+directWord(layout.slot));
   return keccak256('0x'+paddedAddress(spender)+inner.slice(2));
@@ -1001,8 +1003,8 @@ export function routerAllowanceKey(chainKey,token,codeHash,owner,spender){
 // or another debit from this owner can mask a change between block ends.
 // Transfer lacks a spender, so an adjacent debit is ambiguous even when
 // the observed allowance delta happens to equal the target swap's spend.
-export function verifyRouterAllowance(chainKey,token,codeHash,owner,spender,rows,index,before,after,spent){
-  const layout=routerAllowanceLayout(chainKey,token,codeHash);
+export function verifyRouterAllowance(chainKey,token,codeHash,owner,spender,rows,index,before,after,spent,adapter){
+  const layout=routerAllowanceLayout(chainKey,token,codeHash,adapter);
   const max=(1n<<256n)-1n;
   verify(layout && ['DECREMENT','PRESERVE_MAX'].includes(layout.mode) &&
     [before,after,spent].every(value=>typeof value==='bigint' && value>=0n && value<=max) &&
@@ -1019,18 +1021,18 @@ export function verifyRouterAllowance(chainKey,token,codeHash,owner,spender,rows
   return true;
 }
 
-export async function verifyRouterFunding(pinned,head,quote,tx,codeHashes,nonce,balance,funds,allowance,check){
+export async function verifyRouterFunding(pinned,head,quote,tx,codeHashes,nonce,balance,funds,allowance,check,adapter){
   const state={nonce:rpcInteger(nonce),balance:rpcInteger(balance,256),sell:tokenQuantity(funds),
     allowance:tokenQuantity(allowance)};
   await verifyRouterAccounts(pinned,head.stateRoot,quote.chainKey,tx.from,tx.to,quote.executionBinding,
-    state,codeHashes,check,true);
+    state,codeHashes,check,true,adapter);
   check();
 }
 
 // Limit each block to three concurrent proof reads, including the payer.
 // Preflight proves the sell-side funding and checks the destination layout;
 // only settlement needs the recipient's actual buy-side balances.
-async function verifyRouterAccounts(pinned,root,chainKey,from,to,binding,state,codeHashes,check,fundingOnly=false){
+async function verifyRouterAccounts(pinned,root,chainKey,from,to,binding,state,codeHashes,check,fundingOnly,adapter){
   const {verifyEvmAccountProof,verifyEvmContractProof,verifyEvmStorageProof}=await import('./evm-account-proof.js?v=direct-v2-proxy');
   const {sellToken,buyToken,recipient}=binding;
   verify(validHash(root) && !codeHashes.has(from) && sellToken!==buyToken);
@@ -1043,12 +1045,12 @@ async function verifyRouterAccounts(pinned,root,chainKey,from,to,binding,state,c
   }
   const balances=new Map();
   for(const [token,owner,value] of [[sellToken,from,state.sell],[buyToken,recipient,state.buy]]){
-    const key=routerBalanceKey(chainKey,token,codeHashes.get(token),owner);
+    const key=routerBalanceKey(chainKey,token,codeHashes.get(token),owner,adapter);
     if(fundingOnly && token===buyToken && value===undefined) continue;
-    verifyRouterBalance(chainKey,token,codeHashes.get(token),value);
+    verifyRouterBalance(chainKey,token,codeHashes.get(token),value,adapter);
     balances.set(token,new Map([[key,value]]));
   }
-  const allowanceKey=routerAllowanceKey(chainKey,sellToken,codeHashes.get(sellToken),from,to);
+  const allowanceKey=routerAllowanceKey(chainKey,sellToken,codeHashes.get(sellToken),from,to,adapter);
   const sellSlots=balances.get(sellToken);
   verify(!sellSlots.has(allowanceKey));
   sellSlots.set(allowanceKey,state.allowance);
@@ -1088,7 +1090,8 @@ async function v3BlockBalances(provider,template,binding,block,proofChain,check)
   if(proofChain){
     state.sellCodeHash=codeHashes.get(binding.sellToken);
     state.allowance=tokenQuantity(approval);
-    await verifyRouterAccounts(pinned,block.stateRoot,proofChain,from,to,binding,state,codeHashes,check);
+    await verifyRouterAccounts(pinned,block.stateRoot,proofChain,from,to,binding,state,codeHashes,check,false,
+      template.executionAdapterVersion);
   }
   if(!template.directV2) return state;
   const {poolId,opFees}=template.directV2,{sellToken,buyToken}=binding;
@@ -1448,7 +1451,7 @@ async function inspectEvmReceipt(provider,template,quote,hash,check,observe,proo
     checkRouterUpgrades(quote.chainKey,Object.keys(template.codeDependencies),rows);
     verify(before.sellCodeHash===after.sellCodeHash);
     verifyRouterAllowance(quote.chainKey,quote.executionBinding.sellToken,before.sellCodeHash,t.from,t.to,
-      rows,index,before.allowance,after.allowance,BigInt(settlement.spent));
+      rows,index,before.allowance,after.allowance,BigInt(settlement.spent),template.executionAdapterVersion);
     settlement.allowanceBefore=String(before.allowance);
     settlement.allowanceAfter=String(after.allowance);
   }

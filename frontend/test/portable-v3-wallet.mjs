@@ -15,6 +15,12 @@ import {canonicalGanacheBlock} from './ganache-receipts.mjs';
 const {utils}=createRequire(import.meta.url)('../../integration/.runtime/stable-reference/node_modules/ethers');
 const current=()=>true;
 const hex=n=>'0x'+BigInt(n).toString(16);
+const proofChains=new Set([1,31337]);
+function proofChainId(quote){
+  const id=Number(quote.chainKey.slice(4));
+  assert(proofChains.has(id) && quote.chainKey==='evm:'+id);
+  return id;
+}
 const pinned=new Set(['eth_getBalance','eth_getCode','eth_getTransactionCount','eth_call']);
 const usdc='0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48';
 const weth='0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2';
@@ -31,7 +37,7 @@ async function checkPolicy(build,quote,chain){
     .replace("'./model.js?v=v3-chain-scope'",JSON.stringify(new URL('./model.js?v=v3-chain-scope',file).href));
   const {v3BroadcastAllowed:allowed}=await import('data:text/javascript;base64,'+Buffer.from(source).toString('base64'));
   assert.equal(allowed(build,quote,chain),true);
-  if(quote.chainKey!=='evm:1')return;
+  if(!proofChains.has(build.transactionContext.chain_id))return;
   const misplacedDai='5ce810033426a017721777f241665c27bdd4663ca8a1c27558b4b372a1731f4e';
   for(const token of [quote.executionBinding.sellToken,quote.executionBinding.buyToken]){
     for(const field of ['dependency','executor','pool','unknown','misplaced']){
@@ -53,7 +59,8 @@ async function checkPolicy(build,quote,chain){
 export async function checkUnapprovedV3Quote({g,quote,chain,spender,observedAllowance='0'}){
   const rpc=(method,...params)=>g.request({method,params});
   assert.match(await rpc('web3_clientVersion'),/^Ganache\//i);
-  assert.equal(await rpc('eth_chainId'),'0x1');
+  const id=proofChainId(quote);
+  assert.equal(await rpc('eth_chainId'),hex(id));
   const {caller,sellToken,buyToken,recipient}=quote.executionBinding,anchor=quote.snapshotRef.block;
   const limit=quote.kind==='EXACT_IN'?quote.sellAmount:quote.maxSellAmount;
   assert(BigInt(observedAllowance)>=0n && BigInt(observedAllowance)<BigInt(limit));
@@ -94,7 +101,7 @@ export async function checkUnapprovedV3Quote({g,quote,chain,spender,observedAllo
   assert.equal(approval.amount,amount);
   assert.equal(approval.observedAllowance,observedAllowance);
   assert.equal(approval.blockHash,anchor.hash);
-  assert.deepEqual(approval.transaction,{chainId:'0x1',from:caller,to:sellToken,value:'0x0',data});
+  assert.deepEqual(approval.transaction,{chainId:hex(id),from:caller,to:sellToken,value:'0x0',data});
   assert.deepEqual(await reviewV3QuoteApproval(wallet,quote,chain,current,
     {number:approval.blockNumber,hash:approval.blockHash}),approval);
   assert.equal(calls,2);
@@ -135,7 +142,7 @@ function ledgerViews(rpc,id,from,to,quote,grantToken){
         return header;
       }
       if(method==='eth_getBlockByHash'){
-        assert.equal(id,1);
+        assert(proofChains.has(id));
         assert.equal(tag,true);
         const full=await rpc(method,original(arg),true);
         if(alternate?.original===full.hash){
@@ -146,7 +153,7 @@ function ledgerViews(rpc,id,from,to,quote,grantToken){
         return full;
       }
       if(method==='eth_getBlockReceipts'){
-        assert.equal(id,1);
+        assert(proofChains.has(id));
         const header=await rpc('eth_getBlockByHash',original(arg),false);
         assert.equal(header.hash,original(arg));
         return Promise.all(header.transactions.map(hash=>this.request({method:'eth_getTransactionReceipt',params:[hash]})));
@@ -160,7 +167,7 @@ function ledgerViews(rpc,id,from,to,quote,grantToken){
         if(!header) throw Object.assign(new Error('unknown block'),{code:-32000});
         assert.equal((await block(header.number)).hash,key);
         if(method==='eth_getProof'){
-          assert.equal(id,1);
+          assert(proofChains.has(id));
           let keys=[];
           if(arg===logic)assert([sellToken,buyToken].includes(usdc));
           else if(arg===usdc && tag[0]===pointer)keys=[pointer];
@@ -200,11 +207,11 @@ function ledgerViews(rpc,id,from,to,quote,grantToken){
   return {node,block,slot,balances,allowanceKey,allowanceCall};
 }
 
-async function grantLedger(g,owner){
+async function grantLedger(g,owner,id){
   assert.equal(typeof g.getOptions,'function');
   const rpc=(method,...params)=>g.request({method,params});
   assert.match(await rpc('web3_clientVersion'),/^Ganache\//i);
-  assert.equal(await rpc('eth_chainId'),'0x1');
+  assert.equal(await rpc('eth_chainId'),hex(id));
   assert.equal((await rpc('eth_accounts'))[0],owner);
   return rpc;
 }
@@ -216,9 +223,10 @@ export async function mineV3Grant({g,approval,quote,chain}){
   const reset=approval.action==='RESET';
   assert.equal(approval.quoteId,quote.quoteId);
   assert.equal(approval.quoteBlockHash,quote.snapshotRef.block.hash);
-  assert.equal(approval.chainKey,'evm:1');
-  const rpc=await grantLedger(g,owner);
-  const {node,block,allowanceKey}=ledgerViews(rpc,1,owner,spender,null,token);
+  const id=proofChainId(quote);
+  assert.equal(approval.chainKey,quote.chainKey);
+  const rpc=await grantLedger(g,owner,id);
+  const {node,block,allowanceKey}=ledgerViews(rpc,id,owner,spender,null,token);
   assert.equal((await block('latest')).hash,approval.blockHash);
   const allowance=async()=>{
     const word=await rpc('eth_getStorageAt',token,allowanceKey,'latest');
@@ -248,7 +256,7 @@ export async function mineV3Grant({g,approval,quote,chain}){
   assert.deepEqual(both,{...one,witness:true,coverage:'COVERED',checkpoint:{number:blockNumber,hash:blockHash}});
   // Rechecking the previous download against the new head must never
   // reproduce its terms. Only the orchestrator's fresh quote may proceed.
-  const wallet=ledgerViews(rpc,1,owner,spender,quote).node({preflight:true});
+  const wallet=ledgerViews(rpc,id,owner,spender,quote).node({preflight:true});
   const rechecked=await reviewV3QuoteApproval(wallet,quote,chain,current,
     {number:approval.blockNumber,hash:approval.blockHash});
   if(reset){
@@ -264,10 +272,10 @@ export async function mineV3Grant({g,approval,quote,chain}){
 
 export async function settleGrantedV3({g,build,quote,chain,mine}){
   const {from,to}=build.transaction;
-  const rpc=await grantLedger(g,from);
-  assert.equal(quote.chainKey,'evm:1');
+  const id=proofChainId(quote);
+  const rpc=await grantLedger(g,from,id);
   assert(await v3BuildMatches(build,quote,from,chain));
-  const {node,block}=ledgerViews(rpc,1,from,to,quote);
+  const {node,block}=ledgerViews(rpc,id,from,to,quote);
   assert.equal((await block('latest')).hash,quote.snapshotRef.block.hash);
   assert.equal(await reviewV3QuoteApproval(node({preflight:true}),quote,chain,current),null);
   let prompts=0;
@@ -312,7 +320,9 @@ export async function checkPortableV3Wallet({g,build,quote,chain,mine,balances:r
   const rpc=(method,...params)=>g.request({method,params});
   const {from,to}=build.transaction;
   const {chain_id:id}=build.transactionContext;
-  assert([1,137,43114].includes(id));
+  const prove=proofChains.has(id);
+  assert(prove || [137,43114].includes(id));
+  assert.equal(quote.chainKey,'evm:'+id);
   assert.equal(typeof g.getOptions,'function');
   assert.match(await rpc('web3_clientVersion'),/^Ganache\//i);
   assert.equal(await rpc('eth_chainId'),hex(id));
@@ -324,10 +334,10 @@ export async function checkPortableV3Wallet({g,build,quote,chain,mine,balances:r
     assert.equal(await v3BuildMatches({...body,buildHash:hash(body)},quote,from,chain),false);
   };
   await reject(b=>{b.transactionContext.chain_id=id===1?137:1;});
-  await reject(b=>{b.simulatorVersion=id===1?'provided-local-state/polygon-v3-local-shanghai-subset-v1':
+  await reject(b=>{b.simulatorVersion=prove?'provided-local-state/polygon-v3-local-shanghai-subset-v1':
     'provided-local-state/uniswap-v3-swap-router-v4';});
   await reject(b=>{b.transaction.to=from;});
-  if(id!==1){
+  if(!prove){
     await reject(b=>{b.executionEnvironment.fork='cancun';});
     await reject(b=>{b.executionEnvironment.parent_beacon_block_root=b.sourceAnchor.state_root;});
     await reject(b=>{b.executionEnvironment.block_number++;});
@@ -391,7 +401,7 @@ export async function checkPortableV3Wallet({g,build,quote,chain,mine,balances:r
         assert.equal(approval.blockHash,live.hash);
         const abi=new utils.Interface(['function approve(address,uint256) returns (bool)']);
         const data=abi.encodeFunctionData('approve',[to,amount]);
-        assert.deepEqual(approval.transaction,{from,to:sellToken,value:'0x0',data,chainId:'0x1'});
+        assert.deepEqual(approval.transaction,{from,to:sellToken,value:'0x0',data,chainId:hex(id)});
         const before={number:approval.blockNumber,hash:approval.blockHash};
         assert.deepEqual(await review(provider,before),approval);
         assert.equal(reads.filter(r=>r.result && r.method==='eth_call' && r.params[0].data===data).length,2);
@@ -420,10 +430,10 @@ export async function checkPortableV3Wallet({g,build,quote,chain,mine,balances:r
           assert(changed);
         }
       }
-      const dir=process.env.XONE_V3_APPROVAL_FIXTURES;
-      // The approval fixtures have one canonical legacy recording per case.
-      // A second Ethereum run exercises type 2 without exporting duplicates.
-      if(dir && sellToken<buyToken && build.transactionContext.max_priority_fee_per_gas===undefined){
+      const fixtures=process.env.XONE_V3_APPROVAL_FIXTURES;
+      // Keep the existing Ethereum paths and record each chain only once.
+      if(fixtures && sellToken<buyToken && build.transactionContext.max_priority_fee_per_gas===undefined){
+        const dir=id===1?fixtures:join(fixtures,String(id));
         await mkdir(dir,{recursive:true});
         const record=(name,result)=>writeFile(join(dir,(quoteOnly?'QUOTE-':'')+quote.kind+'-'+name+'.json'),
           encodeTransactionTemplate({quote,...(quoteOnly?{}:{build}),chain,reads,approval:result}),{flag:'wx'});
@@ -454,7 +464,7 @@ export async function checkPortableV3Wallet({g,build,quote,chain,mine,balances:r
     assert.equal(hash,head.hash);
     proofReads[prompts].add(address);
   }});
-  if(id===1){
+  if(prove){
     for(const mutate of [
       q=>{q.validity.expiresAtMs=Date.now()-1000;},
       q=>{q.executionBinding.caller=to;},
@@ -520,8 +530,9 @@ export async function checkPortableV3Wallet({g,build,quote,chain,mine,balances:r
   }
   const {signedTransaction,transactionHash}=await sign(wallet);
   assert.equal(prompts,1);
-  for(const reads of proofReads)assert.deepEqual(reads,id===1?addresses:new Set());
+  for(const reads of proofReads)assert.deepEqual(reads,prove?addresses:new Set());
   assert.equal(utils.keccak256(signedTransaction),transactionHash);
+  assert.equal(utils.parseTransaction(signedTransaction).chainId,id);
   const single=w=>reviewV3Receipt(w,build,quote,chain,transactionHash,current);
   const pairedReview=(a,b)=>reviewV3Witness(a,b,build,quote,chain,transactionHash,current);
   async function checkMissing(){
@@ -608,10 +619,10 @@ export async function checkPortableV3Wallet({g,build,quote,chain,mine,balances:r
     assert.equal((await block('latest')).hash,head.hash);
     assert.deepEqual(await single(node()),absent);
   }
-  if(id===1)await checkMissing();
+  if(prove)await checkMissing();
   async function replayHeader(original,receipt,signedHex=signedTransaction){
     const fullBlock=await rpc('eth_getBlockByHash',original.hash,true);
-    return canonicalGanacheBlock({chainId:'0x1',block:original,fullBlock,rows:[receipt],index:0,signedHex}).block;
+    return canonicalGanacheBlock({chainId:hex(id),block:original,fullBlock,rows:[receipt],index:0,signedHex}).block;
   }
   // Sign the same swap with the same nonce in a disposable branch. The
   // original build and signature never change, even after observing a fill.
@@ -628,6 +639,7 @@ export async function checkPortableV3Wallet({g,build,quote,chain,mine,balances:r
       const raw=await rpc('eth_signTransaction',{from,to,data:build.transaction.data,value:'0x0',chainId:hex(id),
         gas:hex(c.gas_limit),nonce:hex(c.nonce),...price});
       const hash=utils.keccak256(raw);
+      assert.equal(utils.parseTransaction(raw).chainId,id);
       assert.notEqual(hash,transactionHash);
       assert.equal(await rpc('eth_sendRawTransaction',raw),hash);
       const receipt=await rpc('eth_getTransactionReceipt',hash),after=await readBalances();
@@ -666,6 +678,12 @@ export async function checkPortableV3Wallet({g,build,quote,chain,mine,balances:r
       assert.equal(r.unusedInput,String(BigInt(r.inputLimit)-BigInt(r.spent)));
       assert.deepEqual(await pairedReview(peer(),peer()),{...result,coverage:null,checkpoint:null,prior:null});
       await assert.rejects(reviewV3Receipt(peer(),build,quote,chain,hash,current));
+      // Both fixtures deploy the same contracts. Matching addresses cannot
+      // make a receipt from the other signing domain a valid witness.
+      const otherChain=peer();
+      await assert.rejects(pairedReview(peer(),{async request(req){
+        return req.method==='eth_chainId'?hex(id===1?31337:1):otherChain.request(req);
+      }}));
       let reads=0;
       const bad=peer();
       await assert.rejects(pairedReview(peer(),{async request(req){
@@ -678,7 +696,7 @@ export async function checkPortableV3Wallet({g,build,quote,chain,mine,balances:r
       if(process.env.XONE_V3_REPRICE_BROWSER==='1' && beneficiary && quote.kind==='EXACT_IN'){
         const {reviewRepricedBrowser}=await import('./v3-repriced-browser.mjs');
         await reviewRepricedBrowser({build,quote,chain,transactionHash,node:peer,result});
-        console.log('V3 repriced browser verified',price.type,r.status);
+        console.log('V3 repriced browser verified',price.type,r.status,quote.chainKey);
       }
       replacements.push({kind:quote.kind,sellToken,buyToken,transactionHash,type:price.type,beneficiary,
         ganacheBlockHash:original.hash,baseFeePerGas:String(base),gasUsed:String(used),effectiveGasPrice:String(effective),
@@ -709,14 +727,14 @@ export async function checkPortableV3Wallet({g,build,quote,chain,mine,balances:r
     }
   }
   async function settle(reverted){
-    if(id===1)await checkRepriced(reverted);
-    const beneficiary=id===1?await asMiner(reverted):null;
+    if(prove)await checkRepriced(reverted);
+    const beneficiary=prove?await asMiner(reverted):null;
     assert.equal(await mine(signedTransaction,reverted),transactionHash);
     const receipt=await rpc('eth_getTransactionReceipt',transactionHash);
     assert.equal(receipt.status,reverted?'0x0':'0x1');
     const original=await block(receipt.blockNumber);
     let mined=original;
-    if(id===1 && reverted){
+    if(prove && reverted){
       // Ganache commits a noncanonical zero status. Reject that exact block
       // before replaying the same EVM outcome under a canonical receipt root.
       await assert.rejects(single(node()),/交易、回执或区块头与收录区块不一致/);
@@ -745,16 +763,16 @@ export async function checkPortableV3Wallet({g,build,quote,chain,mine,balances:r
     }});
     const one=await single(tracked(0));
     const both=await reviewV3Witness(tracked(1),tracked(2),build,quote,chain,transactionHash,current);
-    const expected=new Set(id===1?[mined.parentHash,mined.hash].flatMap(h=>Array.from(addresses,a=>h+a)):[]);
+    const expected=new Set(prove?[mined.parentHash,mined.hash].flatMap(h=>Array.from(addresses,a=>h+a)):[]);
     for(const reads of observed)assert.deepEqual(reads,expected);
-    for(const reads of calls)assert.deepEqual(reads,new Set(id===1?[mined.parentHash,mined.hash]:[]));
-    if(id===1){
+    for(const reads of calls)assert.deepEqual(reads,new Set(prove?[mined.parentHash,mined.hash]:[]));
+    if(prove){
       assert.equal(one.allowanceBefore,String(allowanceAt(mined.parentHash)));
       assert.equal(one.allowanceAfter,String(allowanceAt(mined.hash)));
     }
-    assert.deepEqual(both,{...one,coverage:'COVERED',prior:null,...(id===1?{ancestry:{source:'RPC',links:0}}:{}),
+    assert.deepEqual(both,{...one,coverage:'COVERED',prior:null,...(prove?{ancestry:{source:'RPC',links:0}}:{}),
       checkpoint:{number:String(BigInt(receipt.blockNumber)),hash:mined.hash}});
-    if(id===1 && !reverted){
+    if(prove && !reverted){
       const snap=await rpc('evm_snapshot');
       try{
         for(let i=1;i<=3;i++)await rpc('evm_mine',Number(BigInt(mined.timestamp))+i);
@@ -794,14 +812,14 @@ export async function checkPortableV3Wallet({g,build,quote,chain,mine,balances:r
     assert(credit>0n);
     function alternateHeader(changes){
       const header={...mined,...changes};
-      if(id===1)header.hash=evmHeaderHash('0x1',header);
+      if(prove)header.hash=evmHeaderHash(hex(id),header);
       return {original:original.hash,header};
     }
     const alternate=alternateHeader({miner:from});
     const aliased=beneficiary??await single(node({alternate,credit}));
     assert.deepEqual(aliased,{...one,blockHash:beneficiary?.blockHash??alternate.header.hash,payerNetDebitWei:String(net)});
     await assert.rejects(single(node({alternate})));
-    if(id===1){
+    if(prove){
       await assert.rejects(single(node({alternate,credit})));
       for(const [at,change] of [
         [mined.parentHash,row=>{row.key=slot(from,slot(to,1));}],
@@ -901,13 +919,13 @@ export async function checkPortableV3Wallet({g,build,quote,chain,mine,balances:r
       }
     }
     await assert.rejects(paired(ledger({wrongFee:true})));
-    if(id!==1) await assert.rejects(paired(node({wrongRoot:true})));
+    if(!prove) await assert.rejects(paired(node({wrongRoot:true})));
     return mined===original?both:{...both,ganacheBlockHash:original.hash,canonicalReceiptReplay:true};
   }
 
   // Alter only the synthetic token's allowance mapping. The sender nonce
   // remains unchanged, so both branches consume the same signed bytes.
-  if(id===1){
+  if(prove){
     // ApprovedToken decrements even a maximum allowance. Isolate this
     // branch from both the unmodified successful run and the zero rollback.
     const maximum=(1n<<256n)-1n,snapshot=await rpc('evm_snapshot');

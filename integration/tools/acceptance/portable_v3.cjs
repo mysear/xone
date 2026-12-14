@@ -45,11 +45,12 @@ async function prepare(dir,g,id,fork,options,previous){
   Object.assign(e,{chain_id:id,fork,block_number:Number(next.number),block_hash:next.hash,
     parent_hash:next.parentHash,timestamp:Number(next.timestamp),coinbase,
     gas_limit:Number(next.gasLimit),base_fee:quantity(next.baseFeePerGas),prevrandao:next.mixHash});
-  if(id===1){
-    // The local Ethereum fixture supplies an explicit Cancun context. The
+  if(fork==='cancun'){
+    // Both controlled ledgers supply an explicit Cancun context. The
     // Shanghai VM has no beacon roots contract, so no system write is assumed.
     e.excess_blob_gas=0;
-    e.parent_beacon_block_root=keccak256(toUtf8Bytes('controlled-ethereum-v3/'+h.block_hash));
+    const domain=id===1?'controlled-ethereum-v3':'controlled-31337-v3';
+    e.parent_beacon_block_root=keccak256(toUtf8Bytes(domain+'/'+h.block_hash));
     const address='0x000f3df6d732807ef1319fb7b8bb8522d0beac02';
     assert.equal(await provider.getCode(address),'0x');
     fixture.accounts.push({address,exists:false,nonce:0,balance:'0',code:'0x',storage:[]});
@@ -72,6 +73,7 @@ async function prepare(dir,g,id,fork,options,previous){
 
 async function run(dir,binary,id,fork,options={}){
   const {seedAllowance}=options;
+  const proved=id===1 || id===31337;
   fs.mkdirSync(dir);
   const {parseQuoteResponse,v3BuildMatches}=await import('../../../frontend/src/model.js');
   const {checkPortableV3Wallet,checkUnapprovedV3Quote,mineV3Grant,settleGrantedV3}=
@@ -128,6 +130,8 @@ async function run(dir,binary,id,fork,options={}){
   try{
     const initial=await prepare(dir,g,id,fork,options);
     const {setup,pool}=initial;
+    assert.equal(BigInt(await rpc('eth_chainId')),BigInt(id));
+    assert.equal(pool.chain_key,'evm:'+id);
     const {from:caller,recipient,tokens}=setup;
     const original=await openApi(dir,pool);
     for(const reverse of [false,true])for(const mode of ['EXACT_IN','EXACT_OUT']){
@@ -147,6 +151,8 @@ async function run(dir,binary,id,fork,options={}){
         const allowance=async()=>String(await sell.allowance(caller,spender));
         assert.equal(await allowance(),observedAllowance);
         const approval=await checkUnapprovedV3Quote({g,quote,chain,spender,observedAllowance});
+        assert.equal(approval.chainKey,pool.chain_key);
+        assert.equal(BigInt(approval.transaction.chainId),BigInt(id));
         assert.equal(approval.action,observedAllowance==='0'?'APPROVE':'RESET');
         const failed=await http(endpoint(),{checkV3LocalSimulation:true},422);
         assert.equal(failed.error,'SIMULATION_FAILED');
@@ -200,6 +206,7 @@ async function run(dir,binary,id,fork,options={}){
         }
       }
       const build=await http(endpoint(),{checkV3LocalSimulation:true});
+      assert.equal(build.transactionContext.chain_id,id);
       assert.equal(build.simulatorVersion,simulator);
       assert(await v3BuildMatches(build,quote,caller,chain));
       if(evidence){
@@ -248,7 +255,7 @@ async function run(dir,binary,id,fork,options={}){
       }
       const input={g,build,quote,chain,mine,balances};
       const {success,reverted,replacements}=evidence?{success:await settleGrantedV3(input)}:await checkPortableV3Wallet(input);
-      if(!evidence && id===1){
+      if(!evidence && proved){
         assert.equal(replacements.length,2);
         for(const row of replacements){
           assert.equal(row.type,options.dynamicFee?'0x2':'0x0');
@@ -260,11 +267,11 @@ async function run(dir,binary,id,fork,options={}){
       for(const result of evidence?[success]:[success,reverted]){
         const branch=branches.find(b=>b.failed===(result===reverted));
         assert.equal(result.hash,transactionHash);
-        if(id===1){
+        if(proved){
           assert.equal(result.allowanceBefore,branch.before[2]);
           assert.equal(result.allowanceAfter,branch.after[2]);
         }
-        if(id===1 && branch.failed){
+        if(proved && branch.failed){
           // Keep the original VM identity separate from the test header
           // used to replay a canonical zero-status receipt.
           assert.equal(result.canonicalReceiptReplay,true);
@@ -312,28 +319,43 @@ async function run(dir,binary,id,fork,options={}){
   }
 }
 
+async function checkGrants(out,binary,id,ethereumPair){
+  for(const seedAllowance of ['0','1']){
+    const name=(ethereumPair?'usdc-':'')+(seedAllowance==='0'?'no-allowance':'reset-allowance');
+    const dir=path.join(out,name);
+    const grants=await run(dir,binary,id,'cancun',{seedAllowance,ethereumPair});
+    assert.equal(new Set(grants.map(r=>r.mode+'/'+r.sellToken)).size,4);
+    save(dir,'grants.json',grants);
+    console.log('V3',name,'grant receipt, fresh quote and mined swap verified',grants.length);
+  }
+}
+
 async function main(){
-  assert.equal(process.argv.length,4);
-  const [out,binary]=process.argv.slice(2).map(p=>path.resolve(p));
+  const local=process.argv[4]==='--local-31337';
+  assert.equal(process.argv.length,local?5:4);
+  const [out,binary]=process.argv.slice(2,4).map(p=>path.resolve(p));
   fs.mkdirSync(out);
-  if(process.env.XONE_V3_APPROVAL_FIXTURES){
-    fs.mkdirSync(process.env.XONE_V3_APPROVAL_FIXTURES,{recursive:true});
-    for(const ethereumPair of [false,true])for(const seedAllowance of ['0','1']){
-      const name=(ethereumPair?'usdc-':'')+(seedAllowance==='0'?'no-allowance':'reset-allowance');
-      const dir=path.join(process.env.XONE_V3_APPROVAL_FIXTURES,name);
-      const grants=await run(dir,binary,1,'cancun',{seedAllowance,ethereumPair});
-      assert.equal(new Set(grants.map(r=>r.mode+'/'+r.sellToken)).size,4);
-      save(dir,'grants.json',grants);
-      console.log('V3',name,'grant receipt, fresh quote and mined swap verified',grants.length);
-    }
-  }
   const rows=[];
-  for(const [id,fork] of [[1,'cancun'],[137,'polygon-v3-local'],[43114,'avalanche-v3-local']]){
-    rows.push(...await run(path.join(out,String(id)),binary,id,fork));
-    console.log('V3 controlled chain completed',id);
+  if(local){
+    // Keep this ledger and its reports independent of the six-chain handoff.
+    await checkGrants(out,binary,31337,false);
+    for(const dynamicFee of [false,true]){
+      const dir=path.join(out,dynamicFee?'31337-type2':'31337');
+      rows.push(...await run(dir,binary,31337,'cancun',{dynamicFee}));
+    }
+  }else{
+    const fixtures=process.env.XONE_V3_APPROVAL_FIXTURES;
+    if(fixtures){
+      fs.mkdirSync(fixtures,{recursive:true});
+      for(const ethereumPair of [false,true])await checkGrants(fixtures,binary,1,ethereumPair);
+    }
+    for(const [id,fork] of [[1,'cancun'],[137,'polygon-v3-local'],[43114,'avalanche-v3-local']]){
+      rows.push(...await run(path.join(out,String(id)),binary,id,fork));
+      console.log('V3 controlled chain completed',id);
+    }
+    await run(path.join(out,'ethereum-type2'),binary,1,'cancun',{dynamicFee:true});
   }
-  assert.equal(new Set(rows.map(r=>r.transactionHash)).size,12);
-  await run(path.join(out,'ethereum-type2'),binary,1,'cancun',{dynamicFee:true});
+  assert.equal(new Set(rows.map(r=>r.transactionHash)).size,local?8:12);
   const {encodeTransactionTemplate}=await import('../../../frontend/src/model.js');
   fs.writeFileSync(path.join(out,'report.json'),encodeTransactionTemplate({
     scope:'CONTROLLED_V3_LOCAL_REPLAY_AND_GANACHE_MINING',publicTransactionsSubmitted:false,rows})+'\n',{flag:'wx'});

@@ -22,7 +22,11 @@ pub fn load(dir: &Path, tier: Option<u64>) -> (xone_config::ConfigSnapshot, Snap
                 xone_simulation::worker::historical_op_attributes(env, attributes)
                     .expect("historical OP fork and L1 attributes");
             }
-            ("evm:1", None) => assert_eq!(env.fork, "cancun"),
+            ("evm:1" | "evm:31337", None) => {
+                assert_eq!(chain, format!("evm:{}", env.chain_id));
+                assert_eq!(bundle.transaction_context.chain_id, env.chain_id);
+                assert_eq!(env.fork, "cancun");
+            }
             ("evm:137", None) => assert_eq!(env.fork, "polygon-v3-local"),
             ("evm:43114", None) => assert_eq!(env.fork, "avalanche-v3-local"),
             _ => panic!("unexpected V3 harness chain"),
