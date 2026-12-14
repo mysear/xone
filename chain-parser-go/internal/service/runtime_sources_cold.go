@@ -65,6 +65,7 @@ func (s *Service) coldCatalogEntries(ctx context.Context, chain config.Chain, he
 	// Match the initial scope limit while still checking later candidates
 	// if earlier pools are waiting for initialization.
 	initialPools := min(initialOwnerPoolLimit, r.options.Config.MaxPools)
+	var order *startupOrder
 	options.VerifyCurrent = func(ctx context.Context, a ingest.CatalogAnchor) error {
 		if a != anchor || !r.seedRevisionValid(revision, anchor.Hash) {
 			return ingest.ErrFactoryStale
@@ -84,6 +85,12 @@ func (s *Service) coldCatalogEntries(ctx context.Context, chain config.Chain, he
 	options.Publish = func(ctx context.Context, batch ingest.CatalogBatch) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		if order != nil {
+			// Scheduling must not change the order of the published scope.
+			sort.Slice(batch.Entries, func(i, j int) bool {
+				return batch.Entries[i].Candidate.LogIndex < batch.Entries[j].Candidate.LogIndex
+			})
 		}
 		for _, admission := range batch.Entries {
 			entry, ok := staged[admission.Candidate.ID]
@@ -112,6 +119,13 @@ func (s *Service) coldCatalogEntries(ctx context.Context, chain config.Chain, he
 		r.mu.Unlock()
 		if err != nil {
 			return err
+		}
+		if chain.StartupPriority != nil && len(candidates) > initialPools {
+			if order == nil {
+				o := newStartupOrder(chain.StartupPriority)
+				order = &o
+			}
+			order.orderCandidates(candidates)
 		}
 		return discovery.Admit(ctx, ingest.CatalogOnline, anchor, candidates)
 	}

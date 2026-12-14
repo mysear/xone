@@ -442,6 +442,7 @@ type Chain struct {
 	Confirmation           string                `json:"confirmation_tag"`
 	ReorgWindow            uint64                `json:"auto_reorg_window"`
 	MaxStateAgeMS          *uint64               `json:"max_state_age_ms,omitempty"`
+	StartupPriority        *StartupPriority      `json:"startup_priority,omitempty"`
 
 	BaselineAttemptBudgetMS   *uint64 `json:"baseline_attempt_budget_ms,omitempty"`
 	SolanaRPCAccountBatchSize *int    `json:"solana_rpc_account_batch_size,omitempty"`
@@ -874,6 +875,11 @@ func (c Config) Validate(expected string) error {
 	for _, ch := range c.Chains {
 		if age := ch.MaxStateAgeMS; age != nil && (*age == 0 || *age > 315360000000) {
 			return errors.New("CHAIN_MAX_STATE_AGE_INVALID")
+		}
+		if p := ch.StartupPriority; p != nil && (expected != "chain-parser-go" ||
+			ch.Owner != expected || !strings.HasPrefix(ch.Key, "evm:") ||
+			c.Service.Role != "online" || c.Service.Mode != "rpc" || !p.valid()) {
+			return errors.New("CHAIN_STARTUP_PRIORITY_INVALID")
 		}
 		if budget := ch.BaselineAttemptBudgetMS; budget != nil {
 			owner := expected == "chain-parser-go" && strings.HasPrefix(ch.Key, "evm:") ||
@@ -1659,6 +1665,9 @@ func requireConfigFields(doc map[string]any) error {
 			return errors.New("CONFIG_CHAIN_TYPE")
 		}
 		for key, value := range m {
+			if strings.EqualFold(key, "startup_priority") && (key != "startup_priority" || !validPriorityFields(value)) {
+				return errors.New("CHAIN_STARTUP_PRIORITY_INVALID")
+			}
 			if strings.EqualFold(key, "max_state_age_ms") && (key != "max_state_age_ms" || value == nil) {
 				return errors.New("CHAIN_MAX_STATE_AGE_INVALID")
 			}

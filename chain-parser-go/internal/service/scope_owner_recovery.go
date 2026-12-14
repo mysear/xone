@@ -436,12 +436,7 @@ func (s *Service) targetScopeChain(chain config.Chain, requested []string) (conf
 		wanted[id] = true
 	}
 	if len(wanted) == 0 {
-		for _, p := range chain.Pools {
-			wanted[p.ID] = true
-			if len(wanted) == initialOwnerPoolLimit {
-				break
-			}
-		}
+		selectInitialPools(chain, wanted)
 	}
 	selected := chain
 	selected.Pools = make([]config.PoolConfig, 0, len(wanted))
