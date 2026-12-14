@@ -126,6 +126,8 @@ try{
     if(req.method()==='GET'){
       if(path==='/v1/transactions/'+receipt.signature){
         queries++;
+        if(mode==='journalLimit'||mode==='journalReadLimit')
+          return route.fulfill({status:507,json:{error:'RECEIPT_JOURNAL_LIMIT'}});
         return route.fulfill({json:observation(mode)});
       }
       if(path==='/v1/quote-options'||path==='/alt/v1/quote-options')
@@ -161,6 +163,9 @@ try{
     }
     if(path===endpoint+'/submit'&&body.confirm===true){
       submissions++;
+      if(mode==='journalLimit')return route.fulfill({status:507,json:{error:'RECEIPT_JOURNAL_LIMIT'}});
+      if(mode==='journalReadLimit')return route.fulfill({json:{
+        ...receipt,state:'SUBMITTED',slot:null,confirmationStatus:null,settlement:null}});
       return route.fulfill({json:mode==='missingReplay'?{...receipt,feePreflight:null}:
         mode==='wrongReceipt'?{...receipt,transactionSha256:hash('wrong')}:receipt});
     }
@@ -293,6 +298,49 @@ try{
   await page.evaluate(()=>sessionStorage.clear());
   await start();
   await requestSignature('normal');
+  mode='journalLimit';
+  await submit.click();
+  await page.waitForFunction(()=>!window.fixture.walletState.submitting);
+  await blocked();
+  assert(await signButton.isDisabled());
+  assert(await page.isHidden('#retryNotice'));
+  assert.equal(submissions,2);
+  assert.equal(queries,2);
+  const capacityMessage=await page.innerText('#transactionReceipt');
+  assert.match(capacityMessage,/发送结果待查询.*回执日志容量受限.*勿重签或重发/);
+  assert(capacityMessage.includes(walletSignature));
+  assert.doesNotMatch(capacityMessage,/未广播|发送失败/);
+  const capacityIntent=await checkStorage(false),afterLimit=actions();
+  await page.click('#receiptRefresh');
+  await waitForReceipt('回执查询未完成');
+  assert.match(await page.innerText('#transactionReceipt'),/回执日志容量受限/);
+  assert.equal(await stored(),capacityIntent);
+  mode='normal';
+  await page.click('#receiptRefresh');
+  await waitForReceipt('已最终确认');
+  await checkStorage(true);
+  assert.deepEqual(actions(),afterLimit);
+  await page.evaluate(()=>sessionStorage.clear());
+  await start();
+  await requestSignature('normal');
+  mode='journalReadLimit';
+  const beforeRead=queries;
+  await submit.click();
+  await page.waitForFunction(()=>!window.fixture.walletState.submitting);
+  await blocked();
+  assert(await signButton.isDisabled());
+  assert.equal(submissions,3);
+  assert.equal(queries,beforeRead+1);
+  assert.match(await page.innerText('#transactionReceipt'),/回执查询未完成.*回执日志容量受限.*保留上次结果/);
+  const afterReadLimit=actions();
+  mode='normal';
+  await page.click('#receiptRefresh');
+  await waitForReceipt('已最终确认');
+  await checkStorage(true);
+  assert.deepEqual(actions(),afterReadLimit);
+  await page.evaluate(()=>sessionStorage.clear());
+  await start();
+  await requestSignature('normal');
   mode='missingReplay';
   await submit.click();
   await page.waitForFunction(()=>!window.fixture.walletState.submitting);
@@ -352,7 +400,7 @@ try{
   await page.waitForFunction(()=>document.querySelectorAll('#historyItems .history-open').length===1);
   await rows.first().click();
   assert(await page.locator('#transactionReceipt').evaluate(el=>el.textContent.includes('签名后本地 SBF 复算')));
-  assert.equal(submissions,3);
+  assert.equal(submissions,5);
   assert.deepEqual(actions(),beforeHistory);
   // A damaged record must not silently fall back to signature-only recovery.
   const count=queries;
@@ -390,7 +438,7 @@ try{
   await page.click('#receiptRefresh');
   await waitForReceipt('已最终确认');
   assert.deepEqual(actions(),fallback);
-  assert.equal(submissions,4);
+  assert.equal(submissions,6);
   assert.equal(unexpected,0);
   console.log(JSON.stringify({passed:true,prompts,verifications,submissions,queries,intercepted:true,publicTransactionsSubmitted:false}));
 }finally{

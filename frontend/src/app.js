@@ -122,6 +122,12 @@ function renderCooldown() {
 function connectionKey() {return apiBase.value+'\n'+$('apiToken').value;}
 let connectionRevision={key:connectionKey(),address:apiBase.value};
 class QuoteStateError extends Error {}
+class ReceiptJournalLimit extends Error {}
+function receiptError(code) {
+  return code==='RECEIPT_JOURNAL_LIMIT'
+    ? '回执日志容量受限（RECEIPT_JOURNAL_LIMIT），请联系管理员并按原签名或交易哈希核查，勿重签或重发'
+    : code;
+}
 async function request(path, {isCurrent, quoteChainKey, ...options}={}, keepRaw=false) {
   const connection=connectionRevision;
   // A text input can change before blur commits the new Router and its token.
@@ -146,6 +152,7 @@ async function request(path, {isCurrent, quoteChainKey, ...options}={}, keepRaw=
     const message=quoteStateMessage(quoteChainKey,body);
     if (message) throw new QuoteStateError(message);
   }
+  if (!response.ok && body?.error==='RECEIPT_JOURNAL_LIMIT') throw new ReceiptJournalLimit(receiptError(body.error));
   if (!response.ok) throw new Error(body?.error || body?.message || `HTTP ${response.status}`);
   return keepRaw ? {body, raw} : body;
 }
@@ -2230,7 +2237,8 @@ function walletSigningReady(){
   return Boolean(connection && connection.wallet===selectedWallet() && q?.chainKey.startsWith('solana:') &&
     connectionRevision.key===connectionKey() && q.chainKey===$('chainKey').value && q.quoteViewId===chain()?.viewId &&
     q.executionBinding?.caller===caller && walletConnectionMatches(connection,q.chainKey,caller) &&
-    p?.ready===true && e?.success===true && p.quoteId===q.quoteId && e.quoteId===q.quoteId &&
+    p?.ready===true && p.preparationHash!==walletState.capacityBlockedPreparation &&
+    e?.success===true && p.quoteId===q.quoteId && e.quoteId===q.quoteId &&
     e.preparationHash===p.preparationHash && e.planHash===q.planHash && e.quoteViewId===q.quoteViewId &&
     Date.now()<q.validity.expiresAtMs && submissionAvailable());
 }
@@ -2461,6 +2469,11 @@ async function refreshReceipt(automatic=false,verifyBlock=false){
     if(!walletState.historical && !['FINALIZED','FAILED','EXPIRED','SETTLEMENT_MISMATCH'].includes(next.state)){walletState.timer=setTimeout(()=>{if(current())refreshReceipt(true);},2000);}
   }catch(e){
     if(!current())return;
+    if(e instanceof ReceiptJournalLimit && receipt.preparationHash &&
+        receipt.preparationHash===state.preparation?.preparationHash){
+      walletState.capacityBlockedPreparation=receipt.preparationHash;
+      refreshWalletActions();
+    }
     if(receipt.state){
       showReceipt(receipt);
       $('transactionReceipt').prepend(`回执查询未完成（${e.message}），保留上次结果 · `);
@@ -2506,7 +2519,7 @@ function isSelected(receipt){
 }
 function showHistorical({receipt,error}){
   showReceipt(receipt);
-  if(error) $('transactionReceipt').prepend(`刷新失败（${error}），显示本地快照 · `);
+  if(error) $('transactionReceipt').prepend(`刷新失败（${receiptError(error)}），显示本地快照 · `);
 }
 function historyStatus(message){
   const list=$('historyItems');
@@ -2522,7 +2535,7 @@ function historyRow(item,address,refreshed){
   const {receipt,error}=item;
   const li=document.createElement('li'), info=document.createElement('span');
   const date=new Date(receipt.updatedAtMs).toLocaleString('zh-CN',{hour12:false});
-  const source=error ? `刷新失败（${error}），显示本地快照` :
+  const source=error ? `刷新失败（${receiptError(error)}），显示本地快照` :
     refreshed && !['FINALIZED','FAILED','SETTLEMENT_MISMATCH'].includes(receipt.state) ? '已复查' : '日志记录';
   if(error) li.dataset.failed=error;
   const stateLabel=document.createElement('strong');
@@ -2675,7 +2688,10 @@ $('walletSubmit').addEventListener('click',async()=>{
   try{
     const receipt=await request(`/v1/quotes/${encodeURIComponent(q.quoteId)}/preparations/${encodeURIComponent(p.preparationHash)}/submit`,{
       method:'POST',signal:AbortSignal.timeout(65000),body:JSON.stringify({signedTransaction:signed.signedTransaction,evidenceHash:signed.evidenceHash,confirm:true})
-    }).catch(()=>{throw new Error('未收到有效的 Router 提交响应');});
+    }).catch(error=>{
+      if(error instanceof ReceiptJournalLimit)throw error;
+      throw new Error('未收到有效的 Router 提交响应');
+    });
     if(!current())return;
     if(!matchesWalletReceipt(intent,receipt) || !await solanaReplayMatches(receipt,intent.replayBinding) ||
         !await bindSubmission(receipt,current))
@@ -2687,6 +2703,7 @@ $('walletSubmit').addEventListener('click',async()=>{
   }catch(e){
     if(current()){
       walletState.receipt=intent;
+      if(e instanceof ReceiptJournalLimit)walletState.capacityBlockedPreparation=p.preparationHash;
       $('transactionReceipt').textContent=`发送结果待查询：${e.message} · 签名 ${signed.signature}，不会自动重复广播`;
       $('receiptRefresh').disabled=false;
       resetWalletSigning();
@@ -2903,7 +2920,7 @@ function evmRow(row){
   label.textContent='日志 · '+evmSummary(row);
   info.append(label);
   if(row.refresh){
-    const message=row.refresh.error ? `复查失败（${row.refresh.error}），保留日志记录` : '本次观察 · '+evmSummary(row.refresh);
+    const message=row.refresh.error ? `复查失败（${receiptError(row.refresh.error)}），保留日志记录` : '本次观察 · '+evmSummary(row.refresh);
     info.append(document.createElement('br'),message);
   }
   info.append(document.createElement('br'),'交易 '+row.transactionHash);

@@ -10,6 +10,9 @@ use std::{
 use xone_domain::{err, hash, Result};
 use xone_execution_plan::Context;
 mod base;
+mod capacity;
+#[cfg(test)]
+mod capacity_tests;
 mod expiry;
 mod lfj;
 mod lfj_external;
@@ -22,6 +25,7 @@ pub(crate) use signed_build::{SignedBuild, SignedBuildSummary};
 pub(crate) use signed_solana::finalized_headers;
 
 const MAX_RECORDS: usize = 4096;
+const MAX_JOURNAL_BYTES: u64 = 16 << 20;
 const MAX_ENTRY_BYTES: usize = 64 << 10;
 const MAX_ANCESTRY_BYTES: usize = 32 << 10;
 pub(crate) const MAX_BLOCK_SIGNATURES: usize = 65_536;
@@ -100,13 +104,18 @@ impl Receipt {
         Ok(MAX_ENTRY_BYTES)
     }
 
-    fn expiry_height(&self) -> Option<u64> {
+    fn unobserved_height(&self) -> Option<u64> {
         let error = self.error.as_ref()?;
-        if self.state != State::Expired || error["code"] != "SIGNATURE_NOT_OBSERVED" {
+        if error["code"] != "SIGNATURE_NOT_OBSERVED" {
             return None;
         }
         let last = self.preparation["lastValidBlockHeight"].as_u64()?;
-        error["height"].as_u64().filter(|height| *height > last)
+        let height = error["height"].as_u64()?;
+        match self.state {
+            State::Unknown if height <= last => Some(height),
+            State::Expired if height > last => Some(height),
+            _ => None,
+        }
     }
     fn identity(&self) -> Result<String> {
         let mut identity = json!({"schemaVersion":self.schema_version,"signature":self.signature,"transactionSha256":self.transaction_sha256,"signedTransaction":self.signed_transaction,"context":self.context,"genesisHash":self.genesis_hash,"quoteId":self.quote_id,"preparation":self.preparation,"evidenceHash":self.evidence_hash,"createdAtMs":self.created_at_ms});
@@ -336,15 +345,15 @@ impl Journal {
             return Err(err("RECEIPT_JOURNAL_PATH"));
         }
         let size = metadata.len();
-        if size > 16 * 1024 * 1024 {
+        if size > MAX_JOURNAL_BYTES {
             return Err(err("RECEIPT_JOURNAL_LIMIT"));
         }
         let mut bytes = Vec::new();
         (&mut file)
-            .take(16 * 1024 * 1024 + 1)
+            .take(MAX_JOURNAL_BYTES + 1)
             .read_to_end(&mut bytes)
             .map_err(|_| err("RECEIPT_JOURNAL_UNAVAILABLE"))?;
-        if bytes.len() > 16 * 1024 * 1024 {
+        if bytes.len() as u64 > MAX_JOURNAL_BYTES {
             return Err(err("RECEIPT_JOURNAL_LIMIT"));
         }
         let mut journal = Self {
@@ -562,15 +571,16 @@ impl Journal {
             next.error = current.error.clone();
         }
         self.validate(&next)?;
-        // Single-source observations retain their historical height policy.
+        // Polling without a signature must not fill the journal before expiry.
+        // After expiry a single-source height regression remains observable.
         let mut comparable = current.clone();
         comparable.updated_at_ms = next.updated_at_ms;
         if let (Some(before), Some(after), Some(error)) = (
-            current.expiry_height(),
-            next.expiry_height(),
+            current.unobserved_height(),
+            next.unobserved_height(),
             &mut comparable.error,
         ) {
-            if after > before {
+            if current.state == State::Unknown || after > before {
                 error["height"] = json!(after);
             }
         }
@@ -616,14 +626,19 @@ impl Journal {
         if receipt.missing_expiry_review() {
             return Err(err("RECEIPT_WITNESS_INVALID"));
         }
-        self.append_with_limit(&receipt, receipt.entry_limit()?)?;
+        self.append_with_limit(&receipt, receipt.entry_limit()?, Some(&receipt))?;
         self.records.insert(receipt.signature.clone(), receipt);
         Ok(())
     }
     fn append(&mut self, receipt: &impl Serialize) -> Result<()> {
-        self.append_with_limit(receipt, MAX_ENTRY_BYTES)
+        self.append_with_limit(receipt, MAX_ENTRY_BYTES, None)
     }
-    fn append_with_limit(&mut self, receipt: &impl Serialize, limit: usize) -> Result<()> {
+    fn append_with_limit(
+        &mut self,
+        receipt: &impl Serialize,
+        limit: usize,
+        solana: Option<&Receipt>,
+    ) -> Result<()> {
         self.require_healthy()?;
         let sequence = self
             .sequence
@@ -638,9 +653,10 @@ impl Journal {
         };
         let mut bytes = serde_json::to_vec(&entry).map_err(|_| err("RECEIPT_JOURNAL_CORRUPT"))?;
         bytes.push(b'\n');
-        if bytes.len() > limit || self.bytes + bytes.len() as u64 > 16 * 1024 * 1024 {
+        if bytes.len() > limit {
             return Err(err("RECEIPT_JOURNAL_LIMIT"));
         }
+        self.check_append_capacity(bytes.len() as u64, solana)?;
         if self
             .file
             .write_all(&bytes)

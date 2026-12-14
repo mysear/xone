@@ -53,6 +53,16 @@ fn check_witness(receipt: &Value, primary: &str, secondary: &str) {
     assert!(!public.contains(primary) && !public.contains(secondary));
 }
 
+fn rehash_entry(entry: &mut Value) {
+    let digest = xone_domain::hash(&json!([
+        entry["sequence"],
+        entry["previousHash"],
+        entry["receipt"]
+    ]))
+    .unwrap();
+    entry["entryHash"] = json!(digest);
+}
+
 fn copy_journal(source: &Path, dest: &Path, mut transform: impl FnMut(&mut Value)) {
     let mut previous = None;
     let mut output = String::new();
@@ -62,18 +72,87 @@ fn copy_journal(source: &Path, dest: &Path, mut transform: impl FnMut(&mut Value
             entry["previousHash"] = hash;
         }
         transform(&mut entry["receipt"]);
-        let digest = xone_domain::hash(&json!([
-            entry["sequence"],
-            entry["previousHash"],
-            entry["receipt"]
-        ]))
-        .unwrap();
-        previous = Some(json!(digest));
-        entry["entryHash"] = json!(digest);
+        rehash_entry(&mut entry);
+        previous = Some(entry["entryHash"].clone());
         output.push_str(&entry.to_string());
         output.push('\n');
     }
     std::fs::write(dest, output).unwrap();
+}
+
+// Keep a valid hash chain of repeated observations and leave exactly 128 KiB.
+fn fill_journal(path: &Path) {
+    const ROW: usize = 64 << 10;
+    let original = std::fs::read_to_string(path).unwrap();
+    let mut lines = original.lines();
+    let first = lines.next().unwrap();
+    let mut entry: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+    assert!(lines.next().is_none());
+    assert_eq!(entry["receipt"]["state"], "SUBMITTED");
+    let mut bytes = first.as_bytes().to_vec();
+    bytes.resize(ROW - 1, b' ');
+    bytes.push(b'\n');
+    for index in 2..=254 {
+        if index > 2 {
+            entry["sequence"] = json!(index);
+            entry["previousHash"] = entry["entryHash"].clone();
+            rehash_entry(&mut entry);
+        }
+        serde_json::to_writer(&mut bytes, &entry).unwrap();
+        assert!(bytes.len() < index * ROW);
+        bytes.resize(index * ROW - 1, b' ');
+        bytes.push(b'\n');
+    }
+    std::fs::write(path, bytes).unwrap();
+}
+
+#[tokio::test]
+async fn near_full_journal_refuses_a_new_send_but_settles_the_previous_one() {
+    let bank = Bank::token2022(1);
+    let witness = Bank::token2022(1);
+    let (url, task) = bank.serve().await;
+    let (other, witness_task) = witness.serve().await;
+    let directory = tempfile::tempdir().unwrap();
+    let journal = directory.path().join("receipts.ndjson");
+    let (config, snapshot) = configured(&bank, &[url.clone(), other.clone()], &journal);
+    let api = Api::new(config.clone()).unwrap();
+    api.replica.install_baseline(snapshot.clone()).unwrap();
+    let sent = submit(&api, &bank, "1000").await;
+    drop(api);
+    fill_journal(&journal);
+    let before = std::fs::read(&journal).unwrap();
+    let api = Api::new(config.clone()).unwrap();
+    api.replica.install_baseline(snapshot).unwrap();
+    let (path, payload, _) = signed_request(&api, &bank, "999").await;
+    let (status, response) = call(&api, &path, payload).await;
+    assert_eq!(status, 507);
+    assert_eq!(response["error"], "RECEIPT_JOURNAL_LIMIT");
+    assert!(std::fs::read(&journal).unwrap() == before);
+    bank.include_after_preparation();
+    *witness.transactions.lock().unwrap() = bank.transactions.lock().unwrap().clone();
+    let path = format!("/v1/transactions/{}", sent["signature"].as_str().unwrap());
+    let (status, fill) = call(&api, &path, Value::Null).await;
+    assert_eq!(status, 200);
+    assert_eq!(fill["state"], "FINALIZED");
+    assert_eq!(fill["settlement"]["actualOutput"], "1000");
+    check_witness(&fill, &url, &other);
+    drop(api);
+    let api = Api::new(config).unwrap();
+    let history = page(&api, json!({"activeOnly":false})).await;
+    assert!(history["items"] == json!([{"receipt":fill}]));
+    for (node, sends) in [(&bank, 1), (&witness, 0)] {
+        assert_eq!(
+            node.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|m| *m == "sendTransaction")
+                .count(),
+            sends
+        );
+    }
+    task.abort();
+    witness_task.abort();
 }
 
 // Recreate pre-block journal entries from v3 terminal executions. Opening

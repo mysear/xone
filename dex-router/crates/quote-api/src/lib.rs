@@ -2256,6 +2256,7 @@ fn failure(e: xone_domain::Error) -> HttpError {
         }
         "PREPARATION_NOT_FOUND" | "RECEIPT_NOT_FOUND" | "CHAIN_NOT_FOUND" | "POOL_NOT_FOUND" => StatusCode::NOT_FOUND,
         "SUBMISSION_BUSY" | "SBF_SIMULATION_BUSY" => StatusCode::TOO_MANY_REQUESTS,
+        "RECEIPT_JOURNAL_LIMIT" => StatusCode::INSUFFICIENT_STORAGE,
         code if code.starts_with("SIGNED_")
             || code.starts_with("WALLET_")
             || code.starts_with("TRANSACTION_")
@@ -4302,6 +4303,20 @@ mod rate_limit_tests {
         ] {
             assert_eq!(quota_retry_after_secs(now), seconds);
         }
+    }
+
+    #[tokio::test]
+    async fn receipt_journal_capacity_is_not_a_retryable_rate_limit() {
+        let response = failure(err("RECEIPT_JOURNAL_LIMIT")).into_response();
+        assert_eq!(response.status(), StatusCode::INSUFFICIENT_STORAGE);
+        assert!(!response.headers().contains_key("retry-after"));
+        let bytes = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({"error":"RECEIPT_JOURNAL_LIMIT"})
+        );
     }
 
     #[tokio::test]

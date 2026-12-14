@@ -116,6 +116,16 @@ export PYTHONDONTWRITEBYTECODE=1
 )
 ```
 
+### 共享回执日志容量
+
+沿用上面的 Python 环境，在仓库根目录执行。测试用临时目录保存首笔交易和带哈希链的重复观察，将日志填到只剩 128 KiB，重启后检查第二笔提交返回 HTTP 507，文件字节不变，节点只收到第一笔发送。第一笔仍应完成双源核账，重启后可读。钱包场景使用拦截的本地请求，检查容量错误后保留原签名并允许手动复查。
+
+```sh
+(cd dex-router && cargo test --locked --offline -p xone-quote-api --lib execution_receipts::capacity_tests && \
+  cargo test --locked --offline -p xone-quote-api --test transaction_lifecycle near_full_journal_refuses_a_new_send_but_settles_the_previous_one)
+(cd frontend && node test/solana-wallet-browser.mjs)
+```
+
 ### Solana 双源过期复查
 
 沿用上面的 Python 环境，从仓库根目录执行。见证端仍能查到签名或终局高度尚未超过有效期时，第二笔请求应被容量限制挡住。两端都过期且均查不到签名和交易后，才允许新提交。重启后还可复查第一笔的迟到成交。两端查询结果只代表当时的观察。
