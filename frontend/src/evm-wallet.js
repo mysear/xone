@@ -311,25 +311,46 @@ export async function signDirectV2Wallet(provider,p,q,fields,chain,fees,current)
 
 export async function broadcastDirectV2Wallet(provider,p,q,fields,chain,fees,current,consent){
   verify(consent===true && current()===true);
+  return broadcastPreparedWallet(provider,p,q,fields,chain,fees,current,
+    async()=> (await import('./direct-v2-policy.js')).directV2BroadcastAllowed,
+    async(snapshot,active)=>{
+      const signed=await signDirectV2Wallet(provider,...snapshot,active);
+      const archive=await directV2ReviewPackage(...snapshot,signed.transactionHash);
+      return {archive,wire:signed.signedTransaction};
+    });
+}
+
+// Router02 already has a verified download in memory. Recheck its exact
+// bytes and the live funding state without requesting a second signature.
+export async function broadcastRouter02Wallet(provider,p,q,fields,chain,fees,current,consent,hash,wire){
+  verify(consent===true && current()===true);
+  return broadcastPreparedWallet(provider,p,q,fields,chain,fees,current,
+    async()=> (await import('./router02-policy.js')).router02BroadcastAllowed,
+    async(snapshot,active)=>{
+      await preparedSignatureRequest(snapshot[0],hash,wire);
+      const archive=await router02ReviewPackage(...snapshot,hash);
+      await verifyRouter02Wallet(provider,...snapshot,active);
+      return {archive,wire};
+    });
+}
+
+async function broadcastPreparedWallet(provider,p,q,fields,chain,fees,current,loadPolicy,prepare){
   const snapshot=structuredClone([p,q,fields,chain,fees]);
   const [prepared,quote,,network]=snapshot;
   const expires=wholeSecondExpiry(quote);
-  const [{directV2BroadcastAllowed},{submitOnce}]=await Promise.all([
-    import('./direct-v2-policy.js'),import('./direct-v2-broadcast.js')
-  ]);
+  const [allowed,{submitOnce}]=await Promise.all([loadPolicy(),import('./direct-v2-broadcast.js')]);
   const active=()=>current()===true && Number.isSafeInteger(expires) && Date.now()<expires &&
     prepared.preparationHash===p.preparationHash && prepared.unsignedTransaction===p.unsignedTransaction &&
     quote.quoteId===q.quoteId && quote.validity.expiresAtMs===q.validity.expiresAtMs &&
-    directV2BroadcastAllowed(prepared,quote,network)===true;
+    allowed(prepared,quote,network)===true;
   const check=()=>verify(active());
   check();
   return submitOnce(prepared.transaction,check,async()=>{
-    const signed=await signDirectV2Wallet(provider,...snapshot,active);
-    const archive=await directV2ReviewPackage(...snapshot,signed.transactionHash);
+    const {archive,wire}=await prepare(snapshot,active);
     return {
       archive,
       recheck:()=>timedPreflight(provider,preparedAccount,[prepared.transaction],expires,active),
-      send:()=>request(provider,'eth_sendRawTransaction',[signed.signedTransaction])
+      send:()=>request(provider,'eth_sendRawTransaction',[wire])
     };
   });
 }
@@ -340,7 +361,15 @@ export async function directV2BroadcastHistory(){
     const {preparation:p,quote:q,fields,chain,transactionHash}=archive;
     const expected=await directV2Archive(p,q,fields,chain,p.feeContext,transactionHash,directV2ArchivedPreparationMatches);
     return encodeTransactionTemplate(expected)===encodeTransactionTemplate(archive);
-  });
+  },'direct-v2/1');
+}
+
+export async function router02BroadcastHistory(){
+  const {readBroadcasts}=await import('./direct-v2-broadcast.js');
+  return readBroadcasts(async archive=>{
+    await validateRouter02Archive(archive,archive.transactionHash);
+    return true;
+  },'uniswap-v2-router02/1.1.0-beta.0');
 }
 
 export async function signRouter02Wallet(provider,p,q,fields,chain,fees,current){
@@ -1305,20 +1334,26 @@ export async function router02ReviewPackage(p,q,fields,chain,fees,hash){
   return archive;
 }
 
-// The caller checks the original file digest before parsing. Reconstruct the
-// quoted constraints and funding evidence independently of current form data.
+// Both local history and manually loaded files must reproduce the original
+// review package independently of the current quote or wallet.
+async function validateRouter02Archive(saved,hash){
+  const {preparation:p,quote:q,chain}=saved;
+  const {caller,recipient,sellToken,buyToken}=q.executionBinding;
+  const fields={caller,recipient,sellToken,buyToken,kind:q.kind,chainKey:q.chainKey,
+    sellAmount:q.sellAmount,buyAmount:q.buyAmount,maxSellAmount:q.inputBudget,
+    slippageBps:p.binding.plan.context.slippage_bps};
+  const {gas_limit,max_fee_per_gas,max_priority_fee_per_gas,max_network_fee}=p.feeContext;
+  const fees={gas_limit,max_fee_per_gas,max_priority_fee_per_gas,max_network_fee};
+  const expected=await router02ReviewPackage(p,q,fields,chain,fees,hash);
+  verify(encodeTransactionTemplate(expected)===encodeTransactionTemplate(saved));
+}
+
 function reviewRouter02Providers(providers,archive,hash,current,previous){
   return timedV3Review(current,async check=>{
     const [saved,prior]=structuredClone([archive,previous]);
     const {preparation:p,quote:q,chain}=saved;
-    const {caller,recipient,sellToken,buyToken}=q.executionBinding;
-    const fields={caller,recipient,sellToken,buyToken,kind:q.kind,chainKey:q.chainKey,
-      sellAmount:q.sellAmount,buyAmount:q.buyAmount,maxSellAmount:q.inputBudget,
-      slippageBps:p.binding.plan.context.slippage_bps};
-    const {gas_limit,max_fee_per_gas,max_priority_fee_per_gas,max_network_fee}=p.feeContext;
-    const fees={gas_limit,max_fee_per_gas,max_priority_fee_per_gas,max_network_fee};
-    const expected=await router02ReviewPackage(p,q,fields,chain,fees,hash);
-    verify(encodeTransactionTemplate(expected)===encodeTransactionTemplate(saved));
+    const {max_fee_per_gas}=p.feeContext;
+    await validateRouter02Archive(saved,hash);
     check();
     const genesis=p.rpcObservations.filter(r=>r.method==='eth_getBlockByNumber' &&
       r.params.length===2 && r.params[0]==='0x0' && r.params[1]===false);

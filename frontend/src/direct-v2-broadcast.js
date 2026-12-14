@@ -1,5 +1,7 @@
 import {encodeTransactionTemplate,parseQuoteResponse} from './model.js?v=direct-v2-allowance';
 
+// Preserve earlier DirectV2 reservations. Router02 and DirectV2 compete
+// for the same account nonce even when their execution targets differ.
 const prefix='xone:direct-v2:broadcast:v1:';
 const keyFor=({chainId,from,nonce})=>prefix+'evm:'+BigInt(chainId)+':'+from.toLowerCase()+':'+BigInt(nonce);
 
@@ -60,7 +62,7 @@ export async function submitOnce(tx,check,prepare,timeoutMs=30000){
   });
 }
 
-export async function readBroadcasts(validate){
+export async function readBroadcasts(validate,adapter){
   const keys=[];
   for(let i=0;i<localStorage.length;i++){
     const key=localStorage.key(i);
@@ -72,6 +74,7 @@ export async function readBroadcasts(validate){
     if(raw===null) continue;
     try{
       const {status,transactionHash,digest,archive}=parseQuoteResponse(raw);
+      if(adapter && archive.preparation.executionAdapterVersion!==adapter) continue;
       if(!['SUBMITTED','UNKNOWN'].includes(status) || keyFor(archive.preparation.transaction)!==key ||
         archive.transactionHash!==transactionHash || digest!==await digestOf(archive) ||
         !await validate(archive)) continue;

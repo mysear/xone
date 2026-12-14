@@ -214,8 +214,8 @@ async function checkWitness(page,p,q,state){
     rejected:['url','finalizedConflict','shiftedBalances','pendingDisagreement'],observations,reads,...extra};
 }
 
-export async function reviewSettlement(source,{file,digest},p,q,hash,state){
-  const page=await source.context().browser().newPage();
+export async function reviewSettlement(source,{file,digest},p,q,hash,state,isolatedSend){
+  const page=isolatedSend?await source.context().newPage():await source.context().browser().newPage();
   const {request,counts,pinned,changes}=walletView(p,q,state);
   const {block,parent,audit}=state;
   const rejected=[];
@@ -244,6 +244,24 @@ export async function reviewSettlement(source,{file,digest},p,q,hash,state){
     });
     await page.click('#router02Receipt summary');
     const input='#router02ReceiptFile',button='#router02ReceiptCheck';
+    if(isolatedSend){
+      const saved=page.locator('#router02BroadcastHistory button');
+      await saved.click();
+      assert((await saved.textContent()).includes(isolatedSend));
+      assert.equal(await page.inputValue('#router02ReceiptHash'),hash);
+      assert.equal(await page.inputValue('#router02ExpectedHash'),digest);
+      assert.equal(counts.size,0);
+      await page.evaluate(()=>{window.reviewMode='valid';});
+      await page.click(button);
+      await page.waitForFunction(sel=>!document.querySelector(sel).disabled,button);
+      const text=await page.textContent('#router02ReceiptStatus');
+      for(const value of [hash,audit.status,block.hash,'实付 '+audit.spent+'（','实收 '+audit.received+'（'])
+        assert(text.includes(value));
+      assert(!failed && counts.has('eth_getTransactionReceipt'));
+      counts.clear();
+      pinned.clear();
+      changes.clear();
+    }
     const check=async(mode,upload=file,expected=digest,id=hash)=>{
       await page.evaluate(mode=>{window.reviewMode=mode;},mode);
       await page.setInputFiles(input,upload);

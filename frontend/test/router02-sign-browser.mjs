@@ -21,6 +21,9 @@ export async function checkRouter02Signing(page,q,p,pathCase,localSettlement=fal
  const trust='#router02SignTrust',sign='#router02Sign',download='#router02SignedDownload';
  const receipt='#router02ReceiptDownload';
  const binding='testRouter02Sign'+q.kind;
+ const enabled=pathCase && localSettlement;
+ const consent='#router02BroadcastConsent',send='#router02Broadcast';
+ let captured=null,sends=0,isolatedSend;
  let mode,wire,digest,active=false,verified=0,requests=0,downloads=0,fault=false;
  const onDownload=()=>{downloads++;};
  const verify=async route=>{
@@ -44,6 +47,31 @@ export async function checkRouter02Signing(page,q,p,pathCase,localSettlement=fal
  };
  try{
   assert.equal((await vm.request({method:'eth_accounts',params:[]}))[0],tx.from);
+  if(enabled){
+   // Only the isolated multi-hop run replaces the empty deployment list.
+   const source=await readFile(new URL('../src/router02-policy.js',import.meta.url),'utf8');
+   const approved=[{chainKey:q.chainKey,target:tx.to,codeSha256:p.binding.executor.code_sha256}];
+   assert(source.includes('const approved=[];'));
+   await page.route('**/src/router02-policy.js*',route=>route.fulfill({
+    contentType:'application/javascript',
+    body:source.replace('const approved=[];','const approved='+JSON.stringify(approved)+';')
+   }));
+   await page.exposeFunction(binding+'Send',(params,saved)=>{
+    sends++;
+    try{
+     assert(mode==='broadcast' && !active && wire && sends===1);
+     assert(isDeepStrictEqual(params,[wire]) && ethers.utils.keccak256(wire)===digest);
+     assert(!saved.includes(wire.slice(2)));
+     const record=JSON.parse(saved);
+     assert(record.status==='UNKNOWN' && record.transactionHash===digest);
+     captured=params[0];
+     return digest;
+    }catch{
+     fault=true;
+     throw Error('Isolated wallet send mismatch');
+    }
+   });
+  }
   await page.exposeFunction(binding,async payload=>{
    try{
     assert(active && !wire && isDeepStrictEqual(payload,[tx]));
@@ -74,7 +102,7 @@ export async function checkRouter02Signing(page,q,p,pathCase,localSettlement=fal
    mode=scenario;
    wire=digest=null;
    const before=requests;
-   await page.evaluate(({mode,binding,caller})=>{
+   await page.evaluate(({mode,binding,caller,key,drop})=>{
     window.routerWalletRun(mode);
     const rpc=window.ethereum.request;
     const {on,removeListener}=window.ethereum;
@@ -95,6 +123,11 @@ export async function checkRouter02Signing(page,q,p,pathCase,localSettlement=fal
       return [caller];
      }
      if(method==='eth_accounts')return [caller];
+     if(method==='eth_sendRawTransaction'){
+      const hash=await window[binding+'Send'](params,localStorage.getItem(key));
+      if(drop)throw new Error('Simulated missing acknowledgement');
+      return hash;
+     }
      if(method==='eth_signTransaction'){
       const value=await window[binding](params);
       if(mode==='cancel')document.querySelector('#router02SignCancel').click();
@@ -105,7 +138,8 @@ export async function checkRouter02Signing(page,q,p,pathCase,localSettlement=fal
         params[1]==='pending' && calls.includes('eth_signTransaction'))return '0x0';
      return rpc(payload);
     };
-   },{mode,binding,caller:tx.from});
+   },{mode,binding,caller:tx.from,drop:q.kind==='EXACT_OUT',
+    key:'xone:direct-v2:broadcast:v1:'+q.chainKey+':'+tx.from+':'+BigInt(tx.nonce)});
    assert(await page.isDisabled(sign) && await page.isDisabled(download) && await page.isDisabled(receipt));
    await page.check(trust);
    assert.deepEqual(await page.evaluate(()=>window.routerSigningLog),[]);
@@ -124,12 +158,15 @@ export async function checkRouter02Signing(page,q,p,pathCase,localSettlement=fal
    assert(!await page.isChecked(trust) && await page.isDisabled(sign));
    assert((await page.inputValue('#preparedWire'))==='');
    if(!success){
+    assert(await page.isHidden('#router02BroadcastPanel'));
     assert(await page.isDisabled(download),mode);
     assert(await page.isDisabled(receipt),mode);
     assert.equal(await page.evaluate(()=>window.routerSigningListeners()),0,mode);
     continue;
    }
    assert.match(await page.textContent('#preparedStatus'),/签名和交易模板一致/);
+   assert.equal(await page.isVisible('#router02BroadcastPanel'),enabled);
+   assert(await page.isDisabled(send) && !await page.isChecked(consent));
    assert.equal((await page.evaluate(()=>window.routerWalletLog.reads)).filter(v=>v==='returnAmount').length,2);
    if(mode==='invalidate'){
     await page.evaluate(()=>window.routerWalletChange());
@@ -149,14 +186,41 @@ export async function checkRouter02Signing(page,q,p,pathCase,localSettlement=fal
   }finally{await file.delete();}
   assert(downloads===2 && await page.isDisabled(download) && await page.isDisabled('#walletSubmit'));
   assert.equal(await page.evaluate(()=>window.routerSigningListeners()),0);
+  assert.equal(sends,0);
+  if(enabled){
+   // Retain the download-only flow above. Issue a separate approval for
+   // a second verification of the same deterministic local signature.
+   mode='broadcast';
+   wire=null;
+   const before=verified;
+   await page.check(trust);
+   active=true;
+   await page.click(sign);
+   await page.waitForFunction(sel=>!document.querySelector(sel).disabled,consent);
+   active=false;
+   assert(verified===before+1 && wire===downloaded && !fault);
+   assert(await page.isDisabled(send) && !await page.isChecked(consent));
+   await page.check(consent);
+   assert.equal(sends,0);
+   await page.locator(send+':enabled').evaluate(button=>{button.click();button.click();});
+   isolatedSend=q.kind==='EXACT_IN'?'SUBMITTED':'UNKNOWN';
+   await page.waitForFunction(()=>document.querySelector('#router02BroadcastPanel').hidden);
+   const status=await page.textContent('#preparedStatus');
+   assert(!fault && sends===1 && captured===downloaded);
+   assert(status.includes(isolatedSend) && status.includes(digest));
+   assert.equal(await page.textContent('#router02ReceiptDigest'),pack.digest);
+   assert.equal(await page.evaluate(()=>window.routerSigningLog.filter(m=>m==='eth_signTransaction').length),2);
+   assert(await page.isDisabled(download) && downloads===2);
+   assert(!(await page.evaluate(()=>JSON.stringify([localStorage,sessionStorage]))).includes(wire.slice(2)));
+  }
   await page.click('#preparedVerify summary');
   let settlement;
   if(localSettlement===true){
    wire=null;
    try{
     const {settleRouter02}=await import('./router02-settle-vm.mjs');
-    settlement=await settleRouter02(q,p,downloaded,digest,
-      state=>reviewSettlement(page,pack,p,q,digest,state));
+    settlement=await settleRouter02(q,p,enabled?captured:downloaded,digest,
+      state=>reviewSettlement(page,pack,p,q,digest,state,isolatedSend));
    }catch(error){
     // Provider errors may embed the complete signed transaction.
     const locations=String(error?.stack).match(/router02-[a-z-]+\.m?js:\d+:\d+/g)??[];
@@ -164,10 +228,11 @@ export async function checkRouter02Signing(page,q,p,pathCase,localSettlement=fal
    }finally{downloaded=null;}
   }
   return {rejected,settlement,result:{transactionHash:digest,preparationHash:p.preparationHash,
-   verified,downloads,packageSha256:pack.digest,initialAccountEventAccepted:true,accountChangeInvalidated:true,submitted:false}};
+   verified,downloads,packageSha256:pack.digest,initialAccountEventAccepted:true,accountChangeInvalidated:true,submitted:false,isolatedSend}};
  }finally{
   active=false;
   wire=null;
+  captured=null;
   page.off('download',onDownload);
   await page.unroute('**/verify-evm',verify);
   await vm.disconnect();

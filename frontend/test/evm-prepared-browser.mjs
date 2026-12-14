@@ -28,6 +28,8 @@ await mkdir(output,{recursive:true});
 const allowed={'/':'index.html','/src/app.js':'src/app.js','/src/model.js':'src/model.js','/src/wallet.js':'src/wallet.js','/src/styles.css':'src/styles.css'};
 allowed['/src/evm-wallet.js']='src/evm-wallet.js';
 allowed['/src/router02-receipt.js']='src/router02-receipt.js';
+allowed['/src/router02-policy.js']='src/router02-policy.js';
+allowed['/src/direct-v2-broadcast.js']='src/direct-v2-broadcast.js';
 allowed['/src/keccak.js']='src/keccak.js';
 allowed['/src/evm-signer.js']='src/evm-signer.js';
 const server=createServer(async(req,res)=>{try{const file=allowed[new URL(req.url,'http://local').pathname];if(!file){res.writeHead(404);return res.end();}res.setHeader('Content-Type',file.endsWith('.js')?'application/javascript':file.endsWith('.css')?'text/css':'text/html');res.end(await readFile(path.join(root,'frontend',file)));}catch{res.writeHead(500);res.end();}});
@@ -285,6 +287,10 @@ async function checkRouterWallet(kind,q,p,e){
  report.rejected[kind+'_sign']=signed.rejected;
  (report.signatures??={})[kind]=signed.result;
  report.checks.push(kind+'_router02_sign_only_verified_and_downloaded_once');
+ if(localSettlement && pathCase){
+  assert.equal(signed.result.isolatedSend,kind==='EXACT_IN'?'SUBMITTED':'UNKNOWN');
+  report.checks.push(kind+'_verified_bytes_submitted_once_and_recovered_after_reload');
+ }
  if(localSettlement){
   const {transactionHash,preparationHash}=signed.result;
   const vm=signed.settlement;
@@ -416,7 +422,9 @@ try{
   assert.equal(info.request.sellAmount,pathCase.amount_in);
   assert.equal(info.exactOutRequest.buyAmount,pathCase.amount_out);
  }
- browser=await chromium.launch({headless:true,channel:process.env.XONE_CHROME_CHANNEL||'chrome'});report.browserVersion=browser.version();page=await browser.newPage({viewport:{width:1360,height:1100},locale:'zh-CN'});
+ browser=await chromium.launch({headless:true,channel:process.env.XONE_CHROME_CHANNEL||'chrome'});report.browserVersion=browser.version();
+ const context=await browser.newContext({viewport:{width:1360,height:1100},locale:'zh-CN'});
+ page=await context.newPage();
  await page.goto(`${origin}/?api=${encodeURIComponent(info.api)}`);await page.uncheck('#autoQuote');await page.uncheck('#autoRefresh');await page.fill('#apiToken',info.token);await page.locator('#apiToken').dispatchEvent('change');
  await page.waitForFunction(()=>Array.from(document.querySelector('#chainKey').options).some(o=>o.value==='evm:31337'));
  await page.selectOption('#chainKey','evm:31337');await page.selectOption('#sellToken',info.request.sellToken);await page.selectOption('#buyToken',info.request.buyToken);await page.fill('#caller',info.request.caller);await page.fill('#recipient',info.request.recipient);

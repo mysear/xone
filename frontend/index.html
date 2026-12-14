@@ -118,7 +118,7 @@
           <p id="receiptRecovery" class="details" aria-live="polite" hidden></p>
           <details id="preparedVerify" hidden>
             <summary>核验已准备的 EVM 交易签名</summary>
-            <p class="details">管理员可将外部钱包签好的 type 2 交易发给下方 Router。任何拿到原文的人都可能广播交易。默认仅核对签名和交易模板，此处不广播。</p>
+            <p class="details">管理员可将外部钱包签好的 type 2 交易发给下方 Router。任何拿到原文的人都可能广播交易。核签操作仅核对签名和交易模板，不会自动广播。</p>
             <p id="preparedRouter" class="details"></p>
             <fieldset id="router02SignPanel" hidden>
               <legend>浏览器钱包 · Router02</legend>
@@ -131,6 +131,12 @@
               <p id="router02ReceiptDigest" class="details" role="status"></p>
               <button type="button" class="secondary" id="router02SignedDownload" disabled>下载已核签交易原文（一次）</button>
               <button type="button" class="secondary" id="router02SignCancel" disabled>取消并清除原文</button>
+              <fieldset id="router02BroadcastPanel" hidden>
+                <legend>可选 · 广播已核签的 Router02 交易</legend>
+                <p class="details">此操作会使用真实资金，无需再次签名。交易发出后无法撤销，失败也可能扣除网络费。请确认该交易未由其他渠道提交。</p>
+                <label class="auto-refresh"><input id="router02BroadcastConsent" type="checkbox" autocomplete="off" disabled /> 我已核对上方账户、合约、金额和费用，授权在浏览器保存核账包并将本次已核签交易向钱包节点提交一次。</label>
+                <button type="button" id="router02Broadcast" disabled>广播已核签的真实交易</button>
+              </fieldset>
             </fieldset>
             <label id="preparedRegisterOption" class="auto-refresh" hidden><input id="preparedRegister" type="checkbox" autocomplete="off" /> 核签后登记 BSC 交易哈希和报价条款，其他管理员也能查看</label>
             <fieldset id="preparedWallet" hidden>
@@ -294,6 +300,7 @@
 
     <details id="router02Receipt" class="card receipt-panel">
       <summary>Router02 外部交易核账</summary>
+      <div id="router02BroadcastHistory" hidden></div>
       <p class="details">刷新或报价过期后仍可使用。请切换钱包到交易网络，选择原核账包并填入下载时另存的摘要和交易哈希。文件仅在本地读取，请勿上传签名原文。</p>
       <label>Router02 核账包（JSON）<input id="router02ReceiptFile" type="file" accept=".json,application/json" /></label>
       <label>原核账包摘要（SHA-256）<input id="router02ExpectedHash" autocomplete="off" spellcheck="false" /></label>

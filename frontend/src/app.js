@@ -880,8 +880,14 @@ function preparedControls(){
   if(approval.disabled) approval.checked=false;
   $('router02Sign').disabled=approval.disabled || !approval.checked;
   $('router02SignCancel').disabled=!router02Signing;
-  $('router02SignedDownload').disabled=!router02Signing?.wire || !!router02Signing.downloading;
+  $('router02SignedDownload').disabled=!router02Signing?.wire || !!router02Signing.downloading || !!preparedPending;
   $('router02ReceiptDownload').disabled=$('router02SignedDownload').disabled;
+  const consent=$('router02BroadcastConsent');
+  $('router02BroadcastPanel').hidden=!router02Signing?.broadcastAllowed;
+  consent.disabled=$('router02BroadcastPanel').hidden || $('router02SignedDownload').disabled;
+  if(consent.disabled) consent.checked=false;
+  $('router02Broadcast').disabled=consent.disabled || !consent.checked;
+  $('router02SignCancel').textContent=router02Signing?.broadcasting?'停止等待并清除原文':'取消并清除原文';
 }
 function disconnectPreparedWallet(message=''){
   const wallet=preparedWallet;
@@ -1000,7 +1006,9 @@ function discardRouter02Signature(message=''){
     try{item.provider.removeListener(event,item.listener(event));}
     catch{ /* Old callbacks check the active operation before acting. */ }
   }
-  $('preparedStatus').textContent=message;
+  $('preparedStatus').textContent=item.broadcasting
+    ?'已停止等待并清除原文。交易可能已发送，无法撤回。请按原交易哈希 '+item.hash+' 复查，勿重发。'
+    :message;
   if(preparedPending===item.controller){
     preparedPending=null;
     clearPreparedInputs();
@@ -1062,7 +1070,9 @@ $('router02Sign').addEventListener('click',async()=>{
     });
     if(!current() || !preparedSignatureMatches(p,hash,response)) throw new Error();
     await checkPreparation(p,q);
+    const {router02BroadcastAllowed}=await import('./router02-policy.js');
     if(!current()) throw new Error();
+    item.broadcastAllowed=router02BroadcastAllowed(p,q,chain());
     Object.assign(item,{wire,hash,caller:p.transaction.from,network:p.transaction.chainId});
     preparedPending=null;
     clearPreparedInputs();
@@ -1073,9 +1083,40 @@ $('router02Sign').addEventListener('click',async()=>{
       '钱包复核、签名或核验未通过，未发送签名原文。');
   }
 });
+$('router02BroadcastConsent').addEventListener('change',preparedControls);
+$('router02Broadcast').addEventListener('click',async()=>{
+  const item=router02Signing,consent=$('router02BroadcastConsent').checked;
+  if(!item?.wire || !item.broadcastAllowed || !consent || preparedPending || item.downloading ||
+      $('router02BroadcastPanel').hidden || $('router02Broadcast').disabled) return;
+  if(!item.current()) return discardRouter02Signature('交易状态已变化，请重新复查。');
+  item.broadcasting=true;
+  preparedPending=item.controller;
+  clearPreparedInputs();
+  $('preparedStatus').textContent='正在复查已核签交易，复查通过后向钱包节点提交一次…';
+  try{
+    const p=state.preparation,q=state.quote;
+    await checkPreparation(p,q);
+    const {broadcastRouter02Wallet}=await import('./evm-wallet.js?v=router02-receipt');
+    if(!item.current()) throw new Error();
+    const result=await broadcastRouter02Wallet(item.provider,p,q,preparedEvmFields(),chain(),evmFees(),
+      item.current,consent,item.hash,item.wire);
+    if(router02Signing!==item) return;
+    item.broadcasting=false;
+    const outcome=result.status==='SUBMITTED'?'SUBMITTED · 钱包节点已接收，待核账':'UNKNOWN · 广播结果未知';
+    discardRouter02Signature(outcome+' · 交易哈希 '+item.hash+'。请在 Router02 外部交易核账中选择本地记录，勿重发。');
+    $('router02ReceiptDigest').textContent=result.digest;
+  }catch{
+    if(router02Signing===item){
+      item.broadcasting=false;
+      discardRouter02Signature('广播未确认。请核对钱包和本地记录，按原交易哈希 '+item.hash+' 复查，勿重发。');
+    }
+  }finally{
+    loadBroadcastHistory('router02');
+  }
+});
 async function downloadRouter02(receipt){
   const item=router02Signing;
-  if(!item?.wire || item.downloading) return;
+  if(!item?.wire || item.downloading || preparedPending) return;
   item.downloading=true;
   preparedControls();
   let timer;
@@ -1423,7 +1464,7 @@ $('directV2Broadcast').addEventListener('click',async()=>{
   }catch{
     if(directV2Review===review) clearDirectV2Review('广播未确认。请检查本地提交记录及钱包。如已有记录，请按原交易哈希复查，勿重复提交。');
   }finally{
-    loadDirectV2History();
+    loadBroadcastHistory('directV2');
   }
 });
 
@@ -2055,28 +2096,29 @@ function bindReceiptReview(prefix){
 const watchRouter02Receipt=bindReceiptReview('router02');
 const watchDirectV2Receipt=bindReceiptReview('directV2');
 
-function restoreDirectV2Archive({archive,transactionHash,digest}){
+function restoreBroadcastArchive(prefix,{archive,transactionHash,digest}){
   const transfer=new DataTransfer();
-  const file=new File([encodeTransactionTemplate(archive)],'xone-direct-v2-receipt-'+transactionHash+'.json',
+  const name=prefix==='router02'?'router02':'direct-v2';
+  const file=new File([encodeTransactionTemplate(archive)],'xone-'+name+'-receipt-'+transactionHash+'.json',
     {type:'application/json'});
   transfer.items.add(file);
-  const input=$('directV2ReceiptFile');
+  const input=$(prefix+'ReceiptFile');
   input.files=transfer.files;
   input.dispatchEvent(new Event('input'));
-  $('directV2ExpectedHash').value=digest;
-  $('directV2ReceiptHash').value=transactionHash;
-  $('directV2ReceiptStatus').textContent='已载入本地核账包。请对照另存的交易哈希与摘要，核对网络、原收录区块和见证选项后点击只读核账。';
+  $(prefix+'ExpectedHash').value=digest;
+  $(prefix+'ReceiptHash').value=transactionHash;
+  $(prefix+'ReceiptStatus').textContent='已载入本地核账包。请对照另存的交易哈希与摘要，核对网络、原收录区块和见证选项后点击只读核账。';
 }
-let broadcastHistorySeq=0;
-async function loadDirectV2History(){
-  const seq=++broadcastHistorySeq,section=$('directV2BroadcastHistory');
+const broadcastHistorySeq={directV2:0,router02:0};
+async function loadBroadcastHistory(prefix){
+  const seq=++broadcastHistorySeq[prefix],section=$(prefix+'BroadcastHistory');
   section.replaceChildren();
   section.hidden=true;
   try{
     if(!Object.keys(localStorage).some(key=>key.startsWith('xone:direct-v2:broadcast:v1:'))) return;
-    const {directV2BroadcastHistory}=await import('./evm-wallet.js?v=direct-v2-allowance');
-    const records=await directV2BroadcastHistory();
-    if(seq!==broadcastHistorySeq || !records.length) return;
+    const {directV2BroadcastHistory,router02BroadcastHistory}=await import('./evm-wallet.js?v=direct-v2-allowance');
+    const records=await (prefix==='router02'?router02BroadcastHistory():directV2BroadcastHistory());
+    if(seq!==broadcastHistorySeq[prefix] || !records.length) return;
     const title=document.createElement('p');
     title.textContent='此浏览器的提交记录。点击载入核账包，提交状态不代表实际成交。';
     section.append(title);
@@ -2085,20 +2127,23 @@ async function loadDirectV2History(){
       button.type='button';
       button.className='secondary details';
       button.textContent=`${record.archive.quote.chainKey} · ${record.status} · ${record.transactionHash}`;
-      button.addEventListener('click',()=>restoreDirectV2Archive(record));
+      button.addEventListener('click',()=>restoreBroadcastArchive(prefix,record));
       section.append(button);
     }
     section.hidden=false;
   }catch{
-    if(seq!==broadcastHistorySeq) return;
+    if(seq!==broadcastHistorySeq[prefix]) return;
     section.textContent='无法读取本地提交记录，请使用另存的核账包或在钱包中核对交易，勿重复提交。';
     section.hidden=false;
   }
 }
+function refreshBroadcastHistory(){
+  for(const prefix of Object.keys(broadcastHistorySeq)) loadBroadcastHistory(prefix);
+}
 window.addEventListener('storage',event=>{
-  if(!event.key || event.key.startsWith('xone:direct-v2:broadcast:v1:')) loadDirectV2History();
+  if(!event.key || event.key.startsWith('xone:direct-v2:broadcast:v1:')) refreshBroadcastHistory();
 });
-loadDirectV2History();
+refreshBroadcastHistory();
 
 let v3ReceiptSeq=0,v3ReceiptAbort;
 const v3Check=$('v3ReceiptCheck'),v3Status=$('v3ReceiptStatus');
