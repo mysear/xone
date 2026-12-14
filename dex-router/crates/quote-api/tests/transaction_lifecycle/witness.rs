@@ -63,7 +63,7 @@ fn rehash_entry(entry: &mut Value) {
     entry["entryHash"] = json!(digest);
 }
 
-fn copy_journal(source: &Path, dest: &Path, mut transform: impl FnMut(&mut Value)) {
+pub(super) fn copy_journal(source: &Path, dest: &Path, mut transform: impl FnMut(&mut Value)) {
     let mut previous = None;
     let mut output = String::new();
     for line in std::fs::read_to_string(source).unwrap().lines() {
@@ -81,7 +81,7 @@ fn copy_journal(source: &Path, dest: &Path, mut transform: impl FnMut(&mut Value
 }
 
 // Keep a valid hash chain of repeated observations and leave exactly 128 KiB.
-fn fill_journal(path: &Path) {
+fn fill_journal(path: &Path, slot: u64) {
     const ROW: usize = 64 << 10;
     let original = std::fs::read_to_string(path).unwrap();
     let mut lines = original.lines();
@@ -93,6 +93,13 @@ fn fill_journal(path: &Path) {
     bytes.resize(ROW - 1, b' ');
     bytes.push(b'\n');
     for index in 2..=254 {
+        // Dispatch happens once. Subsequent polls can see the same execution
+        // at processed commitment until both nodes report finality.
+        if index == 3 {
+            entry["receipt"]["state"] = json!("PROCESSED");
+            entry["receipt"]["confirmationStatus"] = json!("processed");
+            entry["receipt"]["slot"] = json!(slot);
+        }
         if index > 2 {
             entry["sequence"] = json!(index);
             entry["previousHash"] = entry["entryHash"].clone();
@@ -119,7 +126,12 @@ async fn near_full_journal_refuses_a_new_send_but_settles_the_previous_one() {
     api.replica.install_baseline(snapshot.clone()).unwrap();
     let sent = submit(&api, &bank, "1000").await;
     drop(api);
-    fill_journal(&journal);
+    bank.include_after_preparation();
+    let signature = sent["signature"].as_str().unwrap();
+    let slot = bank.transactions.lock().unwrap()[signature]["slot"]
+        .as_u64()
+        .unwrap();
+    fill_journal(&journal, slot);
     let before = std::fs::read(&journal).unwrap();
     let api = Api::new(config.clone()).unwrap();
     api.replica.install_baseline(snapshot).unwrap();
@@ -128,9 +140,8 @@ async fn near_full_journal_refuses_a_new_send_but_settles_the_previous_one() {
     assert_eq!(status, 507);
     assert_eq!(response["error"], "RECEIPT_JOURNAL_LIMIT");
     assert!(std::fs::read(&journal).unwrap() == before);
-    bank.include_after_preparation();
     *witness.transactions.lock().unwrap() = bank.transactions.lock().unwrap().clone();
-    let path = format!("/v1/transactions/{}", sent["signature"].as_str().unwrap());
+    let path = format!("/v1/transactions/{signature}");
     let (status, fill) = call(&api, &path, Value::Null).await;
     assert_eq!(status, 200);
     assert_eq!(fill["state"], "FINALIZED");

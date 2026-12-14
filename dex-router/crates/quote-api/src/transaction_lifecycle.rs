@@ -915,11 +915,6 @@ fn settlement(receipt: &Receipt, tx: &Value) -> Result<Value> {
     if p["operation"] == xone_execution_preparation::SOLANA_CLASSIC_ATOMIC_ROUTE {
         verify_receipt_token_program(meta, source, p["sourceTokenProgram"].as_str())?;
         verify_receipt_token_program(meta, destination, p["destinationTokenProgram"].as_str())?;
-        if i128::from(native_before) - i128::from(native_after)
-            != i128::from(fee) + i128::from(persistent)
-        {
-            return Err(err("RECEIPT_AMOUNT_MISMATCH"));
-        }
     }
     let paid = if p["refundWrappedSource"] == true
         || (p["sourceNativeSol"] == true && c.sell_token == xone_domain::pump::NATIVE_SOL)
@@ -963,13 +958,60 @@ fn settlement(receipt: &Receipt, tx: &Value) -> Result<Value> {
         end.checked_sub(start)
             .ok_or_else(|| err("RECEIPT_AMOUNT_MISMATCH"))?
     };
+    settlement_summary(
+        receipt,
+        paid,
+        received,
+        fee,
+        persistent,
+        i128::from(native_after) - i128::from(native_before),
+        intermediate_credits,
+    )
+}
+
+// The RPC reader and journal replay must apply the same swap limits and
+// rebuild the same public economics from actual (not estimated) amounts.
+pub(crate) fn settlement_summary(
+    receipt: &Receipt,
+    paid: u64,
+    received: u64,
+    fee: u64,
+    persistent: u64,
+    payer_delta: i128,
+    intermediate_credits: Vec<Value>,
+) -> Result<Value> {
+    let p = &receipt.preparation;
+    let c = &receipt.context;
+    let mismatch = || err("RECEIPT_AMOUNT_MISMATCH");
+    if receipt.schema_version == 5
+        && (!matches!(p["quoteKind"].as_str(), Some("EXACT_IN" | "EXACT_OUT"))
+            || p.get("minBuyAmount").is_none())
+    {
+        return Err(mismatch());
+    }
+    // Native input/output and temporary WSOL closures are reconciled by
+    // native_economics. For SPL-only fills the payer funds retained wraps too.
+    if p["operation"] == xone_execution_preparation::SOLANA_CLASSIC_ATOMIC_ROUTE
+        || (receipt.schema_version == 5
+            && p["sourceNativeSol"] != true
+            && p["destinationNativeSol"] != true
+            && p["refundWrappedSource"] != true
+            && p["unwrapDestinationSol"] != true)
+    {
+        let wrap = amount(p, "wrapLamports")?;
+        if payer_delta != -i128::from(fee) - i128::from(persistent) - i128::from(wrap) {
+            return Err(mismatch());
+        }
+    }
     let minimum = if p.get("minBuyAmount").is_some() {
         amount(p, "minBuyAmount")?
     } else if p["quoteKind"] == "EXACT_OUT" {
         amount(p, "quotedOutput")?
     } else {
         u64::try_from(
-            u128::from(amount(p, "quotedOutput")?) * u128::from(10000 - c.slippage_bps) / 10000,
+            u128::from(amount(p, "quotedOutput")?)
+                * u128::from(10000u16.checked_sub(c.slippage_bps).ok_or_else(mismatch)?)
+                / 10000,
         )
         .map_err(|_| err("RECEIPT_AMOUNT_MISMATCH"))?
     };
@@ -980,7 +1022,7 @@ fn settlement(receipt: &Receipt, tx: &Value) -> Result<Value> {
     {
         return Err(err("RECEIPT_AMOUNT_MISMATCH"));
     }
-    let mut observation = json!({"verified":true,"actualInput":paid.to_string(),"actualOutput":received.to_string(),"minBuyAmount":minimum.to_string(),"maxSellAmount":p["requiredInput"],"feeLamports":fee.to_string(),"actualPersistentRentLamports":persistent.to_string(),"payerLamportDelta":(i128::from(native_after)-i128::from(native_before)).to_string(),"settlementAsset":p["settlementAsset"],"transactionSha256":info.transaction_sha256});
+    let mut observation = json!({"verified":true,"actualInput":paid.to_string(),"actualOutput":received.to_string(),"minBuyAmount":minimum.to_string(),"maxSellAmount":p["requiredInput"],"feeLamports":fee.to_string(),"actualPersistentRentLamports":persistent.to_string(),"payerLamportDelta":payer_delta.to_string(),"settlementAsset":p["settlementAsset"],"transactionSha256":receipt.transaction_sha256});
     if !intermediate_credits.is_empty() {
         observation["intermediateAccounts"] = json!(intermediate_credits);
     }

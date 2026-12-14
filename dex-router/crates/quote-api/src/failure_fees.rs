@@ -65,7 +65,7 @@ fn tokens(meta: &Value, phase: &str, accounts: usize) -> Result<BTreeMap<usize, 
     }
     Ok(result)
 }
-fn instruction_failure(value: &Value, instructions: usize) -> bool {
+pub(crate) fn instruction_failure(value: &Value, instructions: usize) -> bool {
     let Some(object) = value.as_object().filter(|o| o.len() == 1) else {
         return false;
     };
@@ -125,8 +125,32 @@ pub(crate) fn observed(receipt: &Receipt, tx: &Value, status_error: &Value) -> R
     if pre != post {
         return Err(err("RECEIPT_FAILURE_TOKEN_MISMATCH"));
     }
+    for (account, mint, owner) in required_accounts(receipt) {
+        let index = info
+            .account_keys
+            .iter()
+            .position(|key| receipt.preparation[account].as_str() == Some(key))
+            .ok_or_else(|| err("RECEIPT_META_MISSING"))?;
+        let token = pre.get(&index).ok_or_else(|| err("RECEIPT_META_MISSING"))?;
+        if &token.0 != mint || &token.1 != owner {
+            return Err(err("RECEIPT_TOKEN_IDENTITY"));
+        }
+    }
+    Ok(projection(
+        receipt,
+        meta_error,
+        fee,
+        (before[0], after[0]),
+        (before.len(), pre.len()),
+        (&hash(tx)?, &hash(meta)?),
+    ))
+}
+
+pub(crate) fn required_accounts(
+    receipt: &Receipt,
+) -> impl Iterator<Item = (&'static str, &String, &String)> {
     let p = &receipt.preparation;
-    for (account, mint, owner, existing) in [
+    [
         (
             "sourceTokenAccount",
             &receipt.context.sell_token,
@@ -141,22 +165,34 @@ pub(crate) fn observed(receipt: &Receipt, tx: &Value, status_error: &Value) -> R
                 && p["accountCreation"] != true
                 && p["unwrapDestinationSol"] != true,
         ),
-    ] {
-        if existing {
-            let index = info
-                .account_keys
-                .iter()
-                .position(|key| p[account].as_str() == Some(key))
-                .ok_or_else(|| err("RECEIPT_META_MISSING"))?;
-            let token = pre.get(&index).ok_or_else(|| err("RECEIPT_META_MISSING"))?;
-            if &token.0 != mint || &token.1 != owner {
-                return Err(err("RECEIPT_TOKEN_IDENTITY"));
-            }
-        }
-    }
-    Ok(
-        json!({"modelVersion":"xone-solana-failed-fee/1","sourceAuthority":"RPC_TRANSACTION_RECEIPT","scope":"FAILED_PREPARED_RECENT_BLOCKHASH_INSTRUCTION","chainKey":receipt.context.chain_key,"preparationHash":p["preparationHash"],"transactionSha256":info.transaction_sha256,"signature":info.signature,"slot":receipt.slot,"nativeUnit":"LAMPORTS","networkFeeNative":fee.to_string(),"payerNativeBefore":before[0].to_string(),"payerNativeAfter":after[0].to_string(),"payerLamportDelta":(-i128::from(fee)).to_string(),"nativeAccountCount":before.len(),"tokenAccountCount":pre.len(),"observedNativeRollbackMatched":true,"observedTokenRollbackMatched":true,"retainedRentDepositNative":"0","settlementApplied":false,"netBuyAmountEstimate":Value::Null,"netSellAmountEstimate":Value::Null,"quoteRankingApplied":false,"historicalBankVerified":false,"independentProductionVerification":false,"transactionResultHash":hash(tx)?,"metaProjectionHash":hash(meta)?,"onchainError":meta_error}),
-    )
+    ]
+    .into_iter()
+    .filter_map(|(account, mint, owner, existing)| existing.then_some((account, mint, owner)))
+}
+
+pub(crate) fn projection(
+    receipt: &Receipt,
+    meta_error: &Value,
+    fee: u64,
+    (before, after): (u64, u64),
+    (accounts, tokens): (usize, usize),
+    (tx_hash, meta_hash): (&str, &str),
+) -> Value {
+    json!({
+        "modelVersion":"xone-solana-failed-fee/1","sourceAuthority":"RPC_TRANSACTION_RECEIPT",
+        "scope":"FAILED_PREPARED_RECENT_BLOCKHASH_INSTRUCTION","chainKey":receipt.context.chain_key,
+        "preparationHash":receipt.preparation["preparationHash"],"transactionSha256":receipt.transaction_sha256,
+        "signature":receipt.signature,"slot":receipt.slot,"nativeUnit":"LAMPORTS",
+        "networkFeeNative":fee.to_string(),"payerNativeBefore":before.to_string(),
+        "payerNativeAfter":after.to_string(),"payerLamportDelta":(-i128::from(fee)).to_string(),
+        "nativeAccountCount":accounts,"tokenAccountCount":tokens,
+        "observedNativeRollbackMatched":true,"observedTokenRollbackMatched":true,
+        "retainedRentDepositNative":"0","settlementApplied":false,
+        "netBuyAmountEstimate":Value::Null,"netSellAmountEstimate":Value::Null,
+        "quoteRankingApplied":false,"historicalBankVerified":false,
+        "independentProductionVerification":false,"transactionResultHash":tx_hash,
+        "metaProjectionHash":meta_hash,"onchainError":meta_error
+    })
 }
 
 #[cfg(test)]

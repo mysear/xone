@@ -437,6 +437,44 @@ mod tests {
     }
 
     #[test]
+    fn paired_intent_cannot_rewind_dispatch_or_seal_a_single_source_mismatch() {
+        use crate::execution_receipts::State;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal");
+        let mut journal = Journal::open(&path, 1).unwrap();
+        let intent = send_intent();
+        journal.reserve(intent.clone()).unwrap();
+        let mut submitted = intent.clone();
+        submitted.state = State::Submitted;
+        let mut unknown = intent.clone();
+        unknown.state = State::Unknown;
+        unknown.error = Some(json!({"code":"TRANSACTION_RPC_UNAVAILABLE"}));
+        journal.validate(&unknown).unwrap();
+        journal.update(submitted.clone()).unwrap();
+        for rewind in [intent.clone(), submitted, unknown] {
+            assert_eq!(
+                journal.update(rewind).unwrap_err().0,
+                "RECEIPT_TRANSITION_INVALID"
+            );
+        }
+        let mut mismatch = intent.clone();
+        mismatch.state = State::SettlementMismatch;
+        mismatch.slot = Some(51);
+        mismatch.confirmation_status = Some("finalized".into());
+        mismatch.error = Some(json!({"code":"RECEIPT_AMOUNT_MISMATCH"}));
+        assert_eq!(
+            journal.update(mismatch.clone()).unwrap_err().0,
+            "RECEIPT_WITNESS_INVALID"
+        );
+        journal.append(&mismatch).unwrap();
+        drop(journal);
+        assert_eq!(
+            Journal::open(&path, 1).err().unwrap().0,
+            "RECEIPT_WITNESS_INVALID"
+        );
+    }
+
+    #[test]
     fn post_fsync_guard_persists_skip_across_restart_and_later_observations() {
         use crate::execution_receipts::State;
         for (reason, current) in [("QUOTE_EXPIRED", true), ("QUOTE_STATE_CHANGED", false)] {

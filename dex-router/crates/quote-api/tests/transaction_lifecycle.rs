@@ -333,7 +333,7 @@ async fn wallet_submission_requires_signature_evidence_confirmation_and_durable_
         );
         // Simulate server restart: only the fsynced journal survives, no quote/prep cache.
         drop(api);
-        let api = xone_quote_api::Api::new(config).unwrap();
+        let api = xone_quote_api::Api::new(config.clone()).unwrap();
         api.replica.install_baseline(snapshot).unwrap();
         let path = format!("/v1/transactions/{}", signed["signature"].as_str().unwrap());
         let (status, receipt) = call(&api, &path, Value::Null).await;
@@ -349,6 +349,13 @@ async fn wallet_submission_requires_signature_evidence_confirmation_and_durable_
             _ => "FINALIZED",
         };
         assert_eq!(receipt["state"], expected, "{mode}: {receipt}");
+        if matches!(
+            mode,
+            "ready" | "send_fail" | "submit_pending" | "submit_confirmed"
+        ) {
+            let minimum = fee_witness["minimumSendContextSlot"].as_u64().unwrap();
+            check_recovery(config, expected, minimum);
+        }
         if mode == "expire_after_send" {
             let page = tracked::page(&api, json!({})).await;
             assert_eq!(page["items"][0]["receipt"], receipt);
@@ -381,5 +388,64 @@ async fn wallet_submission_requires_signature_evidence_confirmation_and_durable_
         if let Some(task) = owner_task {
             task.abort();
         }
+    }
+}
+
+// Single-source observations have no witness digest. Rewrite the hash chain
+// too, so recovery must check the contents of the first observation itself.
+fn check_recovery(mut config: xone_config::ConfigSnapshot, state: &str, minimum: u64) {
+    let original = std::path::PathBuf::from(&config.config.api.transaction_receipt_journal);
+    let copy = original.with_file_name("rehash.ndjson");
+    config.config.api.transaction_receipt_journal = copy.to_str().unwrap().into();
+    witness::copy_journal(&original, &copy, |_| {});
+    drop(xone_quote_api::Api::new(config.clone()).unwrap());
+
+    let reject = |field: &str, replacement: Value| {
+        let mut changed = false;
+        witness::copy_journal(&original, &copy, |r| {
+            if r["state"] != state {
+                return;
+            }
+            assert_eq!(r["schemaVersion"], 5);
+            assert!(r["witness"].is_null());
+            if field == "/failureFee" {
+                // Omitted optional fields must stay omitted after deserialization.
+                assert!(r.as_object_mut().unwrap().remove("failureFee").is_some());
+            } else {
+                let value = r.pointer_mut(field).unwrap();
+                assert_ne!(value, &replacement);
+                *value = replacement.clone();
+            }
+            changed = true;
+        });
+        assert!(changed);
+        let error = xone_quote_api::Api::new(config.clone())
+            .err()
+            .unwrap_or_else(|| panic!("accepted {state} with inconsistent {field}"));
+        assert_eq!(error.0, "RECEIPT_JOURNAL_CORRUPT", "{state} {field}");
+    };
+    reject("/slot", json!(minimum - 1));
+    reject("/confirmationStatus", Value::Null);
+    match state {
+        "FINALIZED" | "CONFIRMED" => {
+            reject("/settlement/verified", json!(false));
+            reject("/settlement/actualInput", json!("0"));
+            reject("/settlement/actualOutput", json!("999"));
+            reject("/settlement/minBuyAmount", json!("999"));
+            reject("/settlement/payerLamportDelta", json!("0"));
+            reject("/settlement/costs/networkFeeNative", json!("5001"));
+            reject("/settlement/transactionSha256", json!("0".repeat(64)));
+            reject("/settlement", Value::Null);
+        }
+        "FAILED" => {
+            reject("/failureFee/payerLamportDelta", json!("-5001"));
+            reject("/failureFee/networkFeeNative", json!("5001"));
+            reject("/failureFee/observedTokenRollbackMatched", json!(false));
+            reject("/failureFee/transactionSha256", json!("0".repeat(64)));
+            reject("/failureFee", Value::Null);
+            reject("/error", Value::Null);
+        }
+        "PROCESSED" => reject("/settlement", json!({"verified":true})),
+        _ => unreachable!(),
     }
 }

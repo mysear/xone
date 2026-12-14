@@ -14,9 +14,11 @@ mod capacity;
 #[cfg(test)]
 mod capacity_tests;
 mod expiry;
+mod failure;
 mod lfj;
 mod lfj_external;
 pub(crate) mod pancake;
+mod settlement;
 mod signed_build;
 mod signed_solana;
 pub(crate) mod submission;
@@ -514,6 +516,30 @@ impl Journal {
         }
         let old = self.records.get(&r.signature);
         r.validate_local_skip(old)?;
+        if r.schema_version == 5 {
+            settlement::validate(r)?;
+            failure::validate(r)?;
+            // Dispatch is a single event. A refresh may observe a previously
+            // unknown signature, but cannot rewind it and dispatch again.
+            let send_result = r.state == State::Submitted
+                || (r.state == State::Unknown && r.unobserved_height().is_none());
+            if (r.state == State::Submitting && old.is_some())
+                || (send_result && !old.is_some_and(|prior| prior.state == State::Submitting))
+            {
+                return Err(err("RECEIPT_TRANSITION_INVALID"));
+            }
+            // A paired observer rejects a mismatch before appending. Never
+            // accept a single-source terminal mismatch during replay either.
+            if r.state == State::SettlementMismatch
+                && (review.is_some_and(|v| !v["witnessFingerprint"].is_null())
+                    || r.preparation["rpcSourceSelection"]["configuredSources"]
+                        .as_u64()
+                        .is_some_and(|n| n > 1)
+                    || old.is_some_and(|prior| prior.expiry_review().is_some()))
+            {
+                return Err(err("RECEIPT_WITNESS_INVALID"));
+            }
+        }
         if let Some(old) = old {
             if old.identity()? != r.identity()?
                 || r.updated_at_ms < old.updated_at_ms
