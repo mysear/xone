@@ -19,6 +19,39 @@ const reports = {
   'ethereum-uniswap-v2': 'b545e852ec94aeaa3e2903507280fe1f7e265e66975a3fa1962eba079061b4f7',
   'ethereum-uniswap-v2-dai-weth': 'b42e662c2a85a00cd27b5ddd9b06cdede010d296c5289004aac88e723d48e32e',
 };
+const fixedInputs = {
+  'ethereum-uniswap-v2': 'cb97b6a903197dcb4ac6332165856d2f276572528430f4f75255336e52c1ecce',
+  'ethereum-uniswap-v2-dai-weth': '90ba1de9ce4d25842d31546e21a6809b72b66b13625120de3abbae19ddb61f44',
+  'bsc-pancake-v2': '2abb13b399db8837c33a6c718d7c77363398520cea85b7ec426d3b0d2f43f16a',
+};
+
+function fixedReport(directory, id) {
+  const raw = fs.readFileSync(path.join(directory, id, 'report.json'));
+  const report = JSON.parse(raw);
+  const {reference, pools} = report.parser_baseline.body;
+  assert.equal(report.id, id);
+  assert.equal(canonical([reference, pools, report.quote_request, report.original_VM_recipient_delta]),
+    fixedInputs[id]);
+  return {report, digest: sha(raw)};
+}
+
+function pairDigest(directory, proofs) {
+  // Original captures required only the two Ethereum reports. For regenerated
+  // bundles authenticate the complete three-row file used by the Rust grid.
+  if (proofs.every(p => p.report_sha256 === reports[p.archive_id]))
+    return '0519adab043eeab79fdfa101bc1755e08ca5fba703e3c9c25af42cb40dad4ad4';
+  const raw = fs.readFileSync(process.env.XONE_GRID_PAIRS || path.join(directory, '..', 'pairs.json'));
+  const {rows} = JSON.parse(raw);
+  assert.deepEqual(raw, Buffer.from(JSON.stringify({rows}) + '\n'));
+  assert.equal(rows.length, 3);
+  assert.deepEqual(rows.slice(0, 2), proofs);
+  assert.equal(rows[2].archive_id, 'bsc-pancake-v2');
+  assert.equal(rows[2].report_sha256, fixedReport(directory, rows[2].archive_id).digest);
+  for (const row of rows) row.report_sha256 = '0'.repeat(64);
+  assert.equal(sha(JSON.stringify({rows}) + '\n'),
+    '1d1ff1e384b61f4a24965ff5496f877b323ce5f097bb24fa7368c8c3b7454255');
+  return sha(raw);
+}
 
 function canonical(value) {
   return sha(JSON.stringify(value, (_, v) => v && typeof v === 'object' && !Array.isArray(v)
@@ -89,10 +122,8 @@ contract TwoPairs {
 async function restore(directory) {
   const states = [], pools = [], proofs = [], parents = [];
   let snapshot;
-  for (const [id, digest] of Object.entries(reports)) {
-    const raw = fs.readFileSync(path.join(directory, id, 'report.json'));
-    assert.equal(sha(raw), digest);
-    const report = JSON.parse(raw);
+  for (const id of Object.keys(reports)) {
+    const {report, digest} = fixedReport(directory, id);
     const state = await prestate(id, report);
     const proof = await balances(directory, id);
     assert.equal(proof.report_sha256, digest);
@@ -110,12 +141,13 @@ async function restore(directory) {
     Object.assign(parent.reference, {adapter_set_hash: canonical([pool.adapter_version]),
       journal_seq: 2, online_generation: 2});
     parents.push({archive_id: id, original_snapshot_ref: body.reference, snapshot: parent,
-      pair_evidence_sha256: '0519adab043eeab79fdfa101bc1755e08ca5fba703e3c9c25af42cb40dad4ad4',
       pair_evidence: proof});
     pools.push(pool);
     states.push(state);
     proofs.push(proof);
   }
+  const bundle = pairDigest(directory, proofs);
+  for (const parent of parents) parent.pair_evidence_sha256 = bundle;
   assert.equal(pools[0].token1, pools[1].token1);
   snapshot.pools = [...pools].sort((a, b) => a.pool_id.localeCompare(b.pool_id));
   snapshot.source = 'local-eth-multihop-replay';

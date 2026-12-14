@@ -62,6 +62,7 @@ test/source/**
 !test/source/**/*.cjs
 !test/source/**/*.sh
 !test/source/**/*.md
+!test/source/deployment-catalog/evidence/ethereum-uniswap-v2-factory-26511767/1.json
 test/source/**/sources/
 test/source/**/official-inputs/
 test/source/**/historical-tool-snapshots/

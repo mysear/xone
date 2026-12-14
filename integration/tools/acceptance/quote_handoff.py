@@ -7,7 +7,8 @@ import subprocess
 
 import fixed_quote_matrix
 import grid_base_split
-from grid_parity import INVALID, digest, read, require
+from enriched_grid_test import DERIVATIVES, canonical, proof_path
+from grid_parity import INVALID, PINS, digest, read, require
 from handoff_costs import verify_costs
 from handoff_shared import verify_shared
 import multihop_commitment
@@ -46,7 +47,10 @@ def check_budget(grid, cap):
                 and len(q['routes']) == 2, 'Base grid coverage or split')
 
 
-def verify_matrix(matrix, router):
+def verify_matrix(matrix, router, require_evm_process=False):
+    if require_evm_process:
+        require(fixed_quote_matrix.process_complete(matrix.get('evm_process', {})),
+                'incomplete EVM process coverage')
     require(matrix['passed'] is True and not matrix['errors'] and not matrix['missing']
             and matrix['matched_cells'] == matrix['expected_cells'] == len(matrix['cells']) == 64
             and matrix['checked_plans'] == 68 and matrix['policy_versions'] == [POLICY],
@@ -89,6 +93,11 @@ def run(args, folder):
     dag = extra / 'dag'
     builds = check_builds(extra, args.router, args.harness)
     files = {}
+    process_pins = fixed_quote_matrix.process_inputs(args)
+    if process_pins:
+        routers = [pin for path, pin in process_pins.items() if Path(path).name == 'router-binary']
+        require(len(routers) == len(PINS) and set(routers) == {builds['router']},
+                'EVM process router binary mismatch')
 
     def load(path):
         data, files[path] = read(path)
@@ -98,6 +107,11 @@ def run(args, folder):
     # or producer pass flags are used as a substitute for the references.
     cap = load(grid / 'fixed_evm_capability_grid.json')
     addressed = load(grid / 'fixed_enriched_plan_grid.json')
+    for name in PINS:
+        load(args.evm_reports / name / 'report.json')
+    if canonical({r['archive_id']: r for r in addressed['derived_snapshots']}) != DERIVATIVES:
+        for kind in ('pair', 'balance'):
+            load(proof_path(args.evm_reports, kind))
     for name in ('summary.json', 'cpmm/result.json', 'clmm/result.json', 'orca/result.json'):
         load(grid / 'bound' / name)
     load(args.catalog)
@@ -128,11 +142,15 @@ def run(args, folder):
         require(files.setdefault(dag / name, sha) == sha, 'shared input changed during replay')
 
     matrix_path = folder / 'matrix.json'
-    matrix = fixed_quote_matrix.run(argparse.Namespace(
-        evm_grid_dir=grid, evm_reports=args.evm_reports, solana_bound=grid / 'bound',
-        catalog=args.catalog, bank_directory=args.bank_directory, output=matrix_path))
+    matrix_args = argparse.Namespace(**vars(args))
+    matrix_args.evm_grid_dir = grid
+    matrix_args.solana_bound = grid / 'bound'
+    matrix_args.output = matrix_path
+    matrix = fixed_quote_matrix.run(matrix_args)
     write(matrix_path, matrix)
-    groups['single_pool'] = verify_matrix(matrix, builds['router'])
+    groups['single_pool'] = verify_matrix(matrix, builds['router'], getattr(args, 'require_evm_process', False))
+    process = matrix['evm_process']
+    require(process.get('inputs_sha256', {}) == process_pins, 'process inputs changed during matrix replay')
     identities = check_identities(groups)
     vm_path = folder / 'multihop-vm.json'
     with (folder / 'multihop.log').open('xb') as log:
@@ -140,7 +158,7 @@ def run(args, folder):
                         args.evm_reports, vm_path, '--require-protection'],
                        check=True, stdout=log, stderr=subprocess.STDOUT, timeout=600)
     require(multihop_commitment.verify(hops, files[hop_path], read(vm_path)[0],
-                                      require_protection=True) == 10, 'Ethereum coverage')
+                                      require_protection=True, reports=args.evm_reports) == 10, 'Ethereum coverage')
     for data, filename in [(base, 'base-vm.json'), (limited, 'limited-vm.json')]:
         result = grid_base_split.verify_grid(data, args.evm_reports)
         require(result['matched_cells'] == 4 and all(
@@ -148,6 +166,7 @@ def run(args, folder):
             'missing Base split or full-size reference')
         write(folder / filename, result)
     require(check_builds(extra, args.router, args.harness) == builds, 'binary changed during replay')
+    require(fixed_quote_matrix.process_inputs(args) == process_pins, 'process inputs changed during handoff')
     for path, sha in files.items():
         require(digest(path.read_bytes()) == sha, f'input changed during replay: {path}')
     return dict(policy=POLICY, router_sha256=builds['router'], harness_sha256=builds['harness'],
@@ -155,16 +174,17 @@ def run(args, folder):
                                   harness='SHARED_GETH_DAG_CAPTURE_DIGEST',
                                   evm_grids='RUST_TEST_FIXTURES_POLICY_ONLY'),
                 checked_quotes=sum(map(len, identities.values())),
-                fixed_cells=matrix['matched_cells'], identities=identities, shared=shared, costs=costs,
+                fixed_cells=matrix['matched_cells'], evm_process=process, identities=identities, shared=shared, costs=costs,
                 base_evaluation_caps=[1000, 12], base_synthetic_callback_and_tokens=True,
                 solana_separate_slots=True, original_bank_verified=False,
-                inputs_sha256={str(path): sha for path, sha in files.items()},
+                inputs_sha256={str(path): sha for path, sha in files.items()} | process_pins,
                 evidence_sha256={str(p.relative_to(folder)): digest(p.read_bytes())
                                  for p in sorted(folder.rglob('*.json'))})
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    fixed_quote_matrix.add_process_args(parser)
     for name in ('grid-dir', 'supplement-dir', 'evm-reports', 'catalog', 'bank-directory',
                  'router', 'harness', 'output'):
         parser.add_argument('--' + name, required=True, type=Path)

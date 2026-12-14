@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """Re-execute fixed pool references for addressed plans, never live admission."""
 import argparse
-from collections import defaultdict
+from collections import Counter, defaultdict
+import hashlib
 import json
 from pathlib import Path
+import subprocess
 
 from configuration import ROOT
 import enriched_grid_test
 import grid_parity
+import grid_parser_plans
 from grid_parity import read, require
 from quote_window_coverage import QUOTE_DIRECTIONS, protocol_family
 
@@ -21,7 +24,101 @@ def targets():
     return pairs, sha
 
 
-def evm_plans(directory, reports, output):
+def add_process_args(parser):
+    parser.add_argument('--process-grid', type=Path, help='Rust fixed_parser_plan_grid output')
+    parser.add_argument('--process-reports', type=Path, help='Go/Rust grid_parser_process replay directory')
+    parser.add_argument('--factory-supplement', type=Path, help='original EIP-1186 factory proofs, if used')
+    parser.add_argument('--require-evm-process', action='store_true',
+                        help='require all 56 addressed EVM requests on complete Parser baselines')
+
+
+def process_inputs(args):
+    grid, root = getattr(args, 'process_grid', None), getattr(args, 'process_reports', None)
+    supplement = getattr(args, 'factory_supplement', None)
+    if grid is None and root is None and supplement is None:
+        return {}
+    require(grid is not None and root is not None, 'supply --process-grid and --process-reports together')
+    paths = [grid, root / 'manifest.json', root / 'parser-fields.json']
+    if supplement is not None:
+        paths.append(supplement)
+    # Only visit known archive identifiers. The process verifier checks which
+    # reports must exist, the binary identities and every report binding.
+    for name in grid_parity.PINS:
+        replay = name in grid_parser_plans.PROCESS_VIEWS and (root / name / 'report.json').exists()
+        directory = (root if replay else args.evm_reports) / name
+        paths.extend(directory / leaf for leaf in ('report.json', 'parser-binary', 'router-binary'))
+    pins = {}
+    for path in paths:
+        with path.open('rb') as stream:
+            pins[str(path)] = hashlib.file_digest(stream, 'sha256').hexdigest()
+    for binary in ('parser-binary', 'router-binary'):
+        hashes = {pin for path, pin in pins.items() if Path(path).name == binary}
+        require(len(hashes) <= 1, f'mixed process builds: {binary}')
+    return pins
+
+
+def process_summary(cells, verification):
+    """Join verified Parser plans to amount samples without substituting derived plans."""
+    directions = {(kind, 'ZERO_FOR_ONE' if zero else 'ONE_FOR_ZERO') for kind, zero in QUOTE_DIRECTIONS}
+    expected = {(chain, family, kind, direction) for chain, family in targets()[0] if chain.startswith('evm:')
+                for kind, direction in directions}
+    require(len(cells) == verification['expected_requests'] == 56, 'wrong EVM process inventory')
+    requests, matched, strict = [], set(), set()
+    pools = defaultdict(dict)
+    missing_pools = set(verification['missing_process_reports'])
+    for i, (cell, evidence) in enumerate(zip(cells, verification['requests'], strict=True)):
+        case, kind, direction = cell['case'], cell['kind'], cell['direction']
+        chain, family = cell['chainKey'], protocol_family(cell['protocol'])
+        key = chain, family, kind, direction
+        source = evidence['source']
+        require(key in expected and evidence['index'] == i and evidence['archive_id'] == case
+                and evidence['block_hash'] == cell['hash'] and evidence['kind'] == kind
+                and evidence['zero_for_one'] is (direction == 'ZERO_FOR_ONE'), 'process request mismatch')
+        if case in missing_pools:
+            require(cell['derived_snapshot'] and source == ('MISSING' if kind == 'EXACT_OUT' else 'ORIGINAL_EXACT_IN_ONLY'),
+                    'wrong partial process source')
+        else:
+            require(source == ('PROCESS_REPLAY' if cell['derived_snapshot'] else 'ORIGINAL_COMPLETE'),
+                    'invalid process source')
+        if source == 'PROCESS_REPLAY':
+            require(evidence['process_execution_binding_hash'], 'missing process execution binding')
+        else:
+            require(evidence['report_sha256'] == cell['report_sha256'], 'original report changed')
+        if source != 'MISSING':
+            require(evidence['sold'] == cell['amount_in'] and evidence['bought'] == cell['amount_out']
+                    and evidence['plan_hash'], 'process amount or commitment mismatch')
+            matched.add(key)
+        pool = (case, chain, family, cell['pool'], cell['hash'])
+        require((kind, direction) not in pools[pool], 'duplicate process direction')
+        pools[pool][kind, direction] = source
+        requests.append(dict(evidence, chain=chain, family=family, pool=cell['pool'], direction=direction))
+
+    strict_plans = 0
+    archives = {p[0] for p in pools}
+    require(len(pools) == len(archives) == 14 and archives >= missing_pools, 'wrong process pools')
+    for (case, chain, family, _, _), group in pools.items():
+        require(set(group) == directions, 'incomplete process pool')
+        if case not in missing_pools:
+            require(len(set(group.values())) == 1, 'mixed process pool')
+            strict_plans += len(group)
+            strict.update((chain, family, kind, direction) for kind, direction in group)
+    counts = Counter(row['source'] for row in requests)
+    require(dict(counts) == verification['sources'] and verification['matched_plans'] == len(cells) - counts['MISSING']
+            and verification['full_grid_complete'] is (not missing_pools), 'process count mismatch')
+    missing = [dict(chain=c, family=f, kind=k, direction=d) for c, f, k, d in sorted(expected - matched)]
+    return dict(verification, requests=requests, status='PARTIAL' if missing_pools else 'COMPLETE',
+                strict_plans=strict_plans, expected_cells=len(expected), matched_cells=len(matched),
+                strict_cells=len(strict), missing=missing)
+
+
+def process_complete(summary):
+    return (summary.get('full_grid_complete') is True and summary.get('status') == 'COMPLETE'
+            and summary.get('strict_plans') == summary.get('matched_plans') == 56
+            and summary.get('strict_cells') == summary.get('matched_cells') == 52)
+
+
+def evm_plans(directory, reports, output, args=None):
+    pins = process_inputs(args)
     cap_path = directory / 'fixed_evm_capability_grid.json'
     cap, cap_sha = read(cap_path)
     plans, sha = read(directory / 'fixed_enriched_plan_grid.json')
@@ -30,7 +127,7 @@ def evm_plans(directory, reports, output):
     # snapshots whose same-block evidence is pinned by the enriched verifier.
     vm = grid_parity.evaluate(cap_path, reports, output, [])
     require(not vm['errors'], f"offline VM failed: {vm['errors'][:3]}")
-    enriched_grid_test.verify(plans, cap, cap_sha, vm)
+    enriched_grid_test.verify(plans, cap, cap_sha, vm, archives=reports)
     cells = []
     for row, ref in zip(plans['rows'], vm['rows'], strict=True):
         q = row['response']
@@ -46,8 +143,16 @@ def evm_plans(directory, reports, output):
             policyVersion=q['searchPolicyLimits']['policyVersion'], searchPolicyHash=q['searchPolicyHash'],
             quoteId=q['quoteId'], planHash=q['planHash'], executionBindingHash=q['executionBindingHash'],
             derived_snapshot=row['derived_snapshot'], report_sha256=ref['report_sha256']))
-    return cells, dict(scope=vm['scope'], plan_grid_sha256=sha, capability_grid_sha256=cap_sha,
-                       engines=vm['evidence'], derived_snapshots=len(plans['derived_snapshots']))
+    source = dict(scope=vm['scope'], plan_grid_sha256=sha, capability_grid_sha256=cap_sha,
+                  engines=vm['evidence'], derived_snapshots=len(plans['derived_snapshots']))
+    if pins:
+        process_grid, grid_sha = read(args.process_grid)
+        require(grid_sha == pins[str(args.process_grid)], 'process grid changed before replay')
+        verification = grid_parser_plans.verify(process_grid, args.process_reports, reports, cap, cap_sha,
+                                                plans, vm, getattr(args, 'factory_supplement', None))
+        require(process_inputs(args) == pins, 'process inputs changed during replay')
+        source['evm_process'] = dict(process_summary(cells, verification), inputs_sha256=pins)
+    return cells, source
 
 
 def solana_plans(directory, catalog, bank_directory):
@@ -112,24 +217,32 @@ def assemble(samples, sources, errors):
 def run(args):
     samples, sources, errors = [], {}, []
     for label, verify, inputs in (
-        ('evm', evm_plans, (args.evm_grid_dir, args.evm_reports, args.output)),
+        ('evm', evm_plans, (args.evm_grid_dir, args.evm_reports, args.output, args)),
         ('solana', solana_plans, (args.solana_bound, args.catalog, args.bank_directory)),
     ):
         try:
             cells, source = verify(*inputs)
-        except grid_parity.INVALID as exc:
+        except (*grid_parity.INVALID, subprocess.SubprocessError, StopIteration) as exc:
             errors.append(f'{label}: {exc}')
         else:
             samples.extend(cells)
             sources[label] = source
+    supplied = any(getattr(args, name, None) is not None
+                   for name in ('process_grid', 'process_reports', 'factory_supplement'))
+    process = sources.get('evm', {}).pop('evm_process',
+                                         dict(status='INVALID' if supplied else 'NOT_CHECKED', full_grid_complete=False))
+    if getattr(args, 'require_evm_process', False) and not process_complete(process):
+        errors.append('incomplete EVM process coverage: require 56 plans on complete Parser baselines')
     try:
-        return assemble(samples, sources, errors)
+        report = assemble(samples, sources, errors)
     except (KeyError, TypeError, ValueError) as exc:
-        return assemble([], sources, [*errors, f'invalid combined inventory: {exc}'])
+        report = assemble([], sources, [*errors, f'invalid combined inventory: {exc}'])
+    return dict(report, evm_process=process)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    add_process_args(parser)
     for name in ('evm-grid-dir', 'evm-reports', 'solana-bound', 'catalog', 'bank-directory', 'output'):
         parser.add_argument('--' + name, type=Path, required=True)
     args = parser.parse_args()

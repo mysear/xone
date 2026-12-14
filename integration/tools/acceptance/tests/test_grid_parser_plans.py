@@ -4,10 +4,44 @@ from hashlib import sha256
 import json
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from grid_parser_plans import check_factory, check_supplement
+import grid_parser_process as process
+import grid_parity
+
+
+class OriginalReportTest(unittest.TestCase):
+    def test_fresh_diagnostics_preserve_the_fixed_inputs_not_the_whole_file_digest(self):
+        name = 'base-aerodrome-v2'
+        deployment = next(d for d in process.DEPLOYMENTS if d.name == name)
+        capture = process.NORMAL / deployment.normal / 'capture.json'
+        block = dict(hash='0x' + 'ab' * 32, number_or_slot=deployment.height)
+        body = dict(reference=dict(block=block), pools=[dict(pool_id='example')])
+        report = dict(id=name, parser_baseline=dict(body=body), quote_request=dict(amount='42'),
+                      original_VM_recipient_delta=deployment.amount, normal_parser_router_quote_observed=True,
+                      pool_gross_equals_original_VM_recipient_delta=True, network_requests_during_process_replay=0,
+                      unrecorded_rpc_requests=[], fixed_H=dict(hash=block['hash'], height=deployment.height),
+                      capture=dict(path=str(capture.relative_to(process.ROOT)), sha256=process.CAPTURES[name]))
+        raw = [body['reference'], body['pools'], report['quote_request'], deployment.amount]
+        pin = sha256(json.dumps(raw, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        with TemporaryDirectory() as tmp, patch.dict(grid_parity.PINS, {name: pin}), \
+                patch.object(process, 'CAPTURES', {name: process.CAPTURES[name]}):
+            path = Path(tmp) / name / 'report.json'
+            path.parent.mkdir()
+            path.write_text(json.dumps(report))
+            first = process.original_reports(Path(tmp))[name][1]
+            path.write_text(json.dumps(dict(report, elapsed_ms=14)))
+            self.assertNotEqual(process.original_reports(Path(tmp))[name][1], first)
+            for change in (dict(quote_request=dict(amount='43')), dict(network_requests_during_process_replay=1),
+                           dict(capture=dict(report['capture'], sha256='0' * 64)),
+                           dict(normal_parser_router_quote_observed=False)):
+                path.write_text(json.dumps(dict(report, **change)))
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    process.original_reports(Path(tmp))
 
 
 class FactoryTranscriptTest(unittest.TestCase):

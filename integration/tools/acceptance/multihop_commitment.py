@@ -3,7 +3,7 @@
 import argparse
 from pathlib import Path
 
-from enriched_grid_test import canonical
+from enriched_grid_test import canonical, original_proofs, report_directory, report_hashes
 from grid_commitment import verify_grid_commitment
 from grid_parity import INVALID, read, require
 
@@ -71,11 +71,20 @@ def check_protection(index, row, replay, original, control):
     require(canonical(replay) == canonical(expected), 'VM protection or caller balance')
 
 
-def verify(grid, grid_sha, vm, *, require_protection=False):
+def verify(grid, grid_sha, vm, *, require_protection=False, reports=None):
     require(grid['source'] == 'LOCAL_ETH_MULTIHOP_PLAN_REPLAY' and grid['offline'] is True
             and grid['production'] is False and grid['parser_output'] is False
             and grid['freshness_claimed'] is False and grid['errors'] == [], 'offline scope')
-    require(canonical(grid['parents']) == PARENTS and canonical(grid['snapshot']) == SNAPSHOT,
+    parents = grid['parents']
+    if canonical(parents) != PARENTS:
+        directory = report_directory(reports)
+        hashes = report_hashes(directory, ('ethereum-uniswap-v2', 'ethereum-uniswap-v2-dai-weth', 'bsc-pancake-v2'))
+        parents = original_proofs(parents, directory, hashes)
+    elif reports is not None:
+        hashes = report_hashes(reports, ('ethereum-uniswap-v2', 'ethereum-uniswap-v2-dai-weth'))
+        require(all(p['pair_evidence']['report_sha256'] == hashes[p['archive_id']] for p in parents),
+                'wrong historical report')
+    require(canonical(parents) == PARENTS and canonical(grid['snapshot']) == SNAPSHOT,
             'wrong archive or derived snapshot')
     require(vm['grid_sha256'] == grid_sha and vm['engine'] == 'ORIGINAL_UNISWAP_V2_TWO_PAIR_OFFLINE_EVM'
             and vm['transactions_submitted'] is False and vm['simulated_caller_funding'] is True

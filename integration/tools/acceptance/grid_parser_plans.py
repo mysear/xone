@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
 
+from configuration import ROOT
 from enriched_grid_test import canonical, fill, verify as verify_reference
 from grid_commitment import verify_grid_commitment
 from grid_parity import PINS, digest, read, require
@@ -92,44 +93,63 @@ def check_factory(pool, field, trace, anchor):
             'wrong factory proof response or anchor')
 
 
-def process_report(directory, case, fields_sha, original, original_sha, expected, field):
-    name = case['id']
-    report, sha = read(directory / 'report.json')
-    require(sha == case['report_sha256'] and report['id'] == name
-            and report['original_report_sha256'] == original_sha
-            and report['parser_fields_sha256'] == fields_sha
-            and report['process_exit_codes'] == [0, 0]
-            and report['binary_source_changed'] == {'parser': False, 'router': False}
+def check_process_run(directory, name, report, builds):
+    """Check the process that supplied this baseline, including original ExactIn fallbacks."""
+    require(report['id'] == name and report['process_exit_codes'] == [0, 0]
+            and all(type(code) is int for code in report['process_exit_codes'])
+            and set(report['binary_source_changed']) == set(report['binaries']) == {'parser', 'router'}
+            and all(value is False for value in report['binary_source_changed'].values())
             and report['normal_parser_router_quote_observed'] is True
             and report['pool_gross_equals_original_VM_recipient_delta'] is True
+            and type(report['network_requests_during_process_replay']) is int
             and report['network_requests_during_process_replay'] == 0
+            and report['production_build_executed'] is False and report['current_quote_freshness_claimed'] is False
             and not report.get('error') and report['unrecorded_rpc_requests'] == [] and report['rpc_trace']
-            and all(r['error'] is None for r in report['rpc_trace'])
-            and all(report[k] == original[k] for k in
-                    ('fixed_H', 'chain', 'quote_request', 'original_VM_recipient_delta', 'capture', 'original_VM_reference')),
+            and all(r['error'] is None for r in report['rpc_trace']),
             f'{name}: invalid process evidence')
     for service in ('parser', 'router'):
         binary = report['binaries'][service]
         path = directory / (service + '-binary')
-        require(path.resolve() == (Path(__file__).resolve().parents[3] / binary['pinned']).resolve(),
+        require(path.is_file() and not path.is_symlink() and path.stat().st_size > 0
+                and binary['pinned'] == str(path.resolve().relative_to(ROOT)),
                 f'{name}: wrong pinned binary')
         with path.open('rb') as stream:
             require(hashlib.file_digest(stream, 'sha256').hexdigest() == binary['sha256'],
                     f'{name}: changed binary')
+        source = (ROOT / binary['source']).resolve()
+        require(binary['source'] == str(source.relative_to(ROOT)) and source != path.resolve(),
+                f'{name}: wrong binary source')
+        if service not in builds:
+            require(source.is_file(), f'{name}: missing binary source')
+            with source.open('rb') as stream:
+                builds[service] = (source, hashlib.file_digest(stream, 'sha256').hexdigest())
+        require(builds[service] == (source, binary['sha256']), f'{name}: mixed or changed {service} build')
+    snapshot = report['parser_baseline']['body']
+    ref = snapshot['reference']
+    require(report['parser_baseline']['status'] == 200 and snapshot['source'] == 'CURRENT_CHAIN_STATE'
+            and report['profile'] == snapshot['pools'][0]['protocol']
+            and report['quote']['status'] == 200 and report['quote']['body']['snapshotRef'] == ref
+            and report['quote']['body']['grossBuyAmount'] == report['original_VM_recipient_delta']
+            and all(report[key]['status'] == 200 and report[key]['body']['ready'] is True
+                    and report[key]['body']['snapshot_ref'] == ref for key in ('parser_status', 'router_status')),
+            f'{name}: process state mismatch')
+
+
+def process_report(directory, case, fields_sha, original, original_sha, expected, field, builds):
+    name = case['id']
+    report, sha = read(directory / 'report.json')
+    require(sha == case['report_sha256'] and report['original_report_sha256'] == original_sha
+            and report['parser_fields_sha256'] == fields_sha
+            and all(report[k] == original[k] for k in
+                    ('fixed_H', 'chain', 'quote_request', 'original_VM_recipient_delta', 'capture', 'original_VM_reference')),
+            f'{name}: invalid process evidence')
+    check_process_run(directory, name, report, builds)
     # Use the *observed* baseline for every plan. The independently pinned
     # same-block derivative is a state oracle only, never a source of quotes.
     old = original['parser_baseline']['body']
     snapshot = report['parser_baseline']['body']
     ref = dict(old['reference'], adapter_set_hash=expected['reference']['adapter_set_hash'])
-    require(report['parser_baseline']['status'] == 200
-            and snapshot == dict(old, pools=expected['pools'], reference=ref)
-            and snapshot['source'] == 'CURRENT_CHAIN_STATE'
-            and report['profile'] == snapshot['pools'][0]['protocol']
-            and report['quote']['status'] == 200
-            and report['quote']['body']['snapshotRef'] == ref
-            and report['quote']['body']['grossBuyAmount'] == original['original_VM_recipient_delta']
-            and all(report[key]['status'] == 200 and report[key]['body']['ready'] is True
-                    and report[key]['body']['snapshot_ref'] == ref for key in ('parser_status', 'router_status'))
+    require(snapshot == dict(old, pools=expected['pools'], reference=ref)
             and len(report['process_exact_out']) == 2, f'{name}: process state mismatch')
     pool, = snapshot['pools']
     anchor = {'blockHash': ref['block']['hash'], 'requireCanonical': True}
@@ -181,7 +201,7 @@ def check_plan(row, case, snapshot, template):
 
 
 def verify(grid, root, archives, cap, cap_sha, enriched, vm, supplement=None):
-    verify_reference(enriched, cap, cap_sha, vm)
+    verify_reference(enriched, cap, cap_sha, vm, archives=archives)
     derived = {r['archive_id']: r['snapshot'] for r in enriched['derived_snapshots']}
     oracles = {r['archive_id']: r.get('pair_evidence') or r['balance_evidence']
                for r in enriched['derived_snapshots']}
@@ -207,7 +227,7 @@ def verify(grid, root, archives, cap, cap_sha, enriched, vm, supplement=None):
             and grid['errors'] == [] and grid['mixed_routes'] == 0 and grid['expected_requests'] == 56
             and len(grid['rows']) == grid['execution_plan_rows'] == grid['single_pool_cells'] == 56 - 4 * len(missing),
             'inconsistent process plan coverage')
-    reports = {}
+    reports, builds = {}, {}
     for name in PINS:
         original, sha = read(archives / name / 'report.json')
         report_hashes = {r['report_sha256'] for r in vm['rows'] if r['archive_id'] == name}
@@ -219,7 +239,8 @@ def verify(grid, root, archives, cap, cap_sha, enriched, vm, supplement=None):
                     f'{name}: wrong field source')
             if name not in missing:
                 require(proof['missing'] == [] and not cases[name].get('error'), f'{name}: incomplete evidence')
-                reports[name] = process_report(root / name, cases[name], fields_sha, original, sha, derived[name], proof)
+                reports[name] = process_report(root / name, cases[name], fields_sha, original, sha,
+                                               derived[name], proof, builds)
                 continue
             require('factory_proof' not in proof
                     and 'v2' in derived[name]['pools'][0]
@@ -227,6 +248,7 @@ def verify(grid, root, archives, cap, cap_sha, enriched, vm, supplement=None):
                     and cases[name]['error'] == 'GRID_PROCESS_MISSING:' + json.dumps(proof['missing'])
                     and cases[name]['report_sha256'] is None and not (root / name / 'report.json').exists(),
                     f'{name}: only explicit evidence gaps can be skipped')
+        check_process_run(archives / name, name, original, builds)
         reports[name] = original, sha
     rows = iter(grid['rows'])
     summary, commitments = [], set()

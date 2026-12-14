@@ -26,6 +26,20 @@ python3 integration/tools/acceptance/r01_fixed_evm_replay.py \
 
 每次运行使用一个尚未创建的 `r01-public-` 输出目录。`fixed-replay-report.json` 记录状态证明、Go 回执核验日志和 14 项常规服务报价的路径与摘要。Ethereum Uniswap V3 另报反向数量、QuoterV2 归档摘要及历史签名成交回放日志的路径与摘要。双向报价逐笔核对两个来源的同块调用与结果，反向报价省略调用方和收款方。固定块回放关闭后台历史补洞。回放要求 HTTP 200、逐项匹配原池实际收款，且没有未归档的 RPC 请求或回放期间的公网请求。此复验覆盖池级毛额和一笔历史成交的 Gas 与回执。新交易的主网广播和生产执行资格另有独立验收。
 
+### Ethereum Uniswap V2 双向工厂注册证明
+
+高度 26,511,767 的[原始响应](evidence/ethereum-uniswap-v2-factory-26511767/1.json)由 [MEV Blocker 公共 RPC](https://rpc.mevblocker.io) 返回，SHA-256 为 `e772116c4d93a548fb7e71aa49576f932ec13234c8ed8c8978e4886b4262209a`。同一条 `eth_getProof` 按区块哈希 `0x48ab82e7129eccd5b626d74dbdb9d60f5e3825272f7f89b1afa89b2c8df8abef` 查询 Uniswap V2 工厂的四个映射槽，覆盖 USDC/WETH 与 DAI/WETH 各自的两种代币顺序。
+
+在仓库根目录使用上节重放结果离线导入。工具从已固定的原归档取得区块头和状态根，核对账户及存储证明，再运行原工厂的 `getPair` 双向查询。通过后生成 `supplement.json`，供 `grid_parser_process.py --supplement` 使用。此处 `--partial` 允许仅导入 Ethereum 的两池，BSC 的证明仍单独列为缺失。
+
+```sh
+responses=integration/test/source/deployment-catalog/evidence/ethereum-uniswap-v2-factory-26511767
+printf '%s  %s\n' e772116c4d93a548fb7e71aa49576f932ec13234c8ed8c8978e4886b4262209a "$responses/1.json" | shasum -a 256 -c - &&
+python3.11 -B integration/tools/acceptance/grid_factory_proofs.py \
+  integration/artifacts/local/r01-public-fixed-suite \
+  integration/artifacts/local/ethereum-v2-factory-26511767 --responses "$responses" --partial
+```
+
 ### Ethereum Current V2 原高度回采
 
 [回采归档](evidence/ethereum-historical-current-v2/)保留高度 26,438,995 和 26,439,090 的各 34 条 RPC 记录。QuickNode 提供状态证明，Tenderly 提供独立区块及回执。两家均保留按精确哈希取得的父区块头，离线测试分别验证其原生区块头哈希和父子费用衔接，并验证篡改父区块头会被拒绝。离线测试也核对原清单中的块哈希、池配置和完整池状态，并在高度 26,439,090 执行原 WETH 和池字节码，验证报价到账量以及多取一个最小单位的回退。回采归档使用各自的摘要。R01 聚合仍依赖原封存输入。

@@ -384,6 +384,15 @@ python3.11 "$tools/grid_parser_plans.py" "$XONE_GRID_OUTPUT" "$XONE_GRID_PROCESS
 
 默认要求 56 条全部通过。若仅缺少明确列出的工厂证明，用新输出路径、为 Rust 命令设置 `XONE_GRID_PARTIAL=1` 并给 Python 核验命令添加 `--partial`，可复核已具备的部分。Rust 只处理四个方向与模式组合齐全的池。Python 另核对缺证池原有的 ExactIn，逐条记录来源和缺项，`full_grid_complete` 仍为假。
 
+可先离线生成按链、区块和工厂合并的只读请求。将响应按请求 ID 存为 `1.json`、`2.json`，再导入到新目录。
+
+```sh
+python3.11 "$tools/grid_factory_proofs.py" "$XONE_GRID_REPORTS" "$out/requests"
+python3.11 "$tools/grid_factory_proofs.py" "$XONE_GRID_REPORTS" "$out/verified" --responses "$out/responses"
+```
+
+也可将第二条命令的 `--responses "$out/responses"` 换为 `--rpc evm:1 ETH_RPC_URL --rpc evm:56 BSC_RPC_URL`，两个环境变量分别指定 HTTPS 历史节点。只具备一条链时可只传对应节点并加 `--partial`。核验双向注册槽和状态根后，将 `$out/verified/supplement.json` 作为上述 `--supplement` 参数，重新生成进程报告和计划。跨次回放校验固定输入，每次运行内核对完整报告摘要，勿混用不同批次的报告和派生文件。
+
 ### Base 同块双池拆单对照
 
 使用 Base 63,180,533 的 Aerodrome Slipstream 和 Uniswap V3 固定池，按归档中的调用者计算 Slipstream 费率。在仓库根目录沿用上文的 `XONE_GRID_REPORTS` 和离线 VM 依赖。两组均使用 20 份网格，分别允许 1,000 次和 12 次分配评估。
@@ -806,6 +815,8 @@ python3 integration/tools/acceptance/multihop_commitment.py "$out/fixed_eth_mult
     --router "$router" --harness "$harness" --output "$supplement/handoff.json"
 )
 ```
+
+为 `fixed_quote_matrix.py` 或 `quote_handoff.py` 增加 `--process-grid "$out/process-plans.json" --process-reports "$XONE_GRID_PROCESS_REPORTS"` 可同时核对正常解析进程。使用补件时还须提供同一份 `--factory-supplement "$out/verified/supplement.json"`。查看 `evm_process` 区分未检查、部分覆盖和完整覆盖。加 `--require-evm-process` 后，缺少完整进程证明时即使 64 格固定金额全部匹配也返回非零。
 
 报告只覆盖离线固定样本。Solana 仍使用三个不同槽位，Base 沿用前述代币模型、回调和缺失费用累计槽限制。共享池在本地 Geth 上核对计划、执行、费用和预算。采集前后的 Router 摘要可与 Solana 归档对照，Rust 测试生成的 EVM 样本按策略与原件逐笔核对。该结果不授予生产准入，未签名或广播主网交易。
 

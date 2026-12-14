@@ -1,11 +1,15 @@
 """Matrix accounting independent of optional local archives."""
+from collections import Counter
+from copy import deepcopy
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import fixed_quote_matrix as matrix
+import quote_handoff as handoff
 from quote_window_coverage import PROFILE_FAMILIES, SOLANA_FAMILIES
 
 
@@ -79,6 +83,206 @@ class MatrixTest(unittest.TestCase):
         self.assertFalse(result['passed'])
         self.assertEqual(len(result['missing']), 64)
         self.assertIn('duplicate plan', result['errors'][0])
+
+
+class ProcessCoverageTest(unittest.TestCase):
+    """A complete amount matrix must not imply a full process replay."""
+    def setUp(self):
+        self.evm, self.solana = [], []
+        for row in samples():
+            row['policyVersion'] = handoff.POLICY
+            if row['chainKey'].startswith('solana:'):
+                self.solana.append(row)
+                continue
+            protocol = row['protocol']
+            row.update(case=f"{row['chainKey']}-{protocol}-{row['pool']}",
+                       derived_snapshot='-v2' in protocol,
+                       report_sha256='a' * 64)
+            self.evm.append(row)
+        self.gaps = {r['case'] for r in self.evm if r['protocol'] in ('uniswap-v2', 'pancake-v2')}
+
+    def verification(self, gaps):
+        rows = []
+        for i, cell in enumerate(self.evm):
+            if cell['case'] in gaps:
+                source = 'ORIGINAL_EXACT_IN_ONLY' if cell['kind'] == 'EXACT_IN' else 'MISSING'
+            else:
+                source = 'PROCESS_REPLAY' if cell['derived_snapshot'] else 'ORIGINAL_COMPLETE'
+            row = dict(index=i, archive_id=cell['case'], block_hash=cell['hash'], kind=cell['kind'],
+                       report_sha256=cell['report_sha256'], zero_for_one=cell['direction'] == 'ZERO_FOR_ONE',
+                       source=source)
+            if source == 'MISSING':
+                row['error'] = 'GRID_PROCESS_MISSING'
+            else:
+                row.update(sold=cell['amount_in'], bought=cell['amount_out'], plan_hash=cell['planHash'])
+                if source == 'PROCESS_REPLAY':
+                    row['process_execution_binding_hash'] = f'{i:064x}'
+            rows.append(row)
+        counts = Counter(row['source'] for row in rows)
+        return dict(requests=rows, sources=dict(counts), expected_requests=56, matched_plans=56 - counts['MISSING'],
+                    process_manifest_sha256='c' * 64, missing_process_reports=sorted(gaps),
+                    production=False, freshness_claimed=False, full_grid_complete=not gaps)
+
+    def report(self, gaps=None, strict=False):
+        paths = gaps is not None
+        args = matrix.argparse.Namespace(evm_grid_dir=None, evm_reports=None, output=None,
+                                         solana_bound=None, catalog=None, bank_directory=None,
+                                         process_grid=Path('plans.json') if paths else None,
+                                         process_reports=Path('process') if paths else None,
+                                         factory_supplement=None, require_evm_process=strict)
+        source = {}
+        if paths:
+            source['evm_process'] = matrix.process_summary(self.evm, self.verification(gaps))
+        solana = dict(binaries=dict(router='router'), fresh_original_SBF_execution=True, bound_cells=12)
+        with patch.object(matrix, 'evm_plans', return_value=(self.evm, source)), \
+                patch.object(matrix, 'solana_plans', return_value=(self.solana, solana)):
+            return matrix.run(args)
+
+    def test_legacy_amount_report_does_not_authorize_process_handoff(self):
+        report = self.report()
+        self.assertEqual(report['evm_process']['status'], 'NOT_CHECKED')
+        self.assertEqual(len(handoff.verify_matrix(report, 'router')), 68)
+        with self.assertRaises(ValueError):
+            handoff.verify_matrix(report, 'router', require_evm_process=True)
+        self.assertFalse(self.report(strict=True)['passed'])
+
+    def test_partial_process_coverage_keeps_duplicate_ethereum_deployments_separate(self):
+        report = self.report(self.gaps)
+        self.assertTrue(report['passed'])
+        self.assertEqual(report['matched_cells'], 64)
+        partial = report['evm_process']
+        self.assertEqual(partial['status'], 'PARTIAL')
+        self.assertEqual((partial['matched_plans'], partial['strict_plans']), (50, 44))
+        self.assertEqual((partial['matched_cells'], partial['strict_cells']), (48, 44))
+        self.assertEqual(len(partial['missing']), 4)
+        self.assertFalse(self.report(self.gaps, strict=True)['passed'])
+        with self.assertRaises(ValueError):
+            handoff.verify_matrix(report, 'router', require_evm_process=True)
+
+        # The other ETH pool covers all four family cells but cannot close this pool's gap.
+        one = {next(case for case in self.gaps if 'uniswap' in case)}
+        report = self.report(one)
+        self.assertEqual(report['evm_process']['strict_cells'], 52)
+        self.assertEqual(report['evm_process']['strict_plans'], 52)
+        self.assertFalse(self.report(one, strict=True)['passed'])
+
+    def test_full_process_handoff_requires_every_plan(self):
+        report = self.report(set(), strict=True)
+        self.assertTrue(report['passed'])
+        self.assertEqual(report['evm_process']['status'], 'COMPLETE')
+        self.assertEqual(len(handoff.verify_matrix(report, 'router', require_evm_process=True)), 68)
+        for key in ('matched_plans', 'strict_plans', 'strict_cells'):
+            wrong = deepcopy(report)
+            wrong['evm_process'][key] -= 1
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                handoff.verify_matrix(wrong, 'router', require_evm_process=True)
+
+    def test_process_comparison_is_bound_to_the_same_vm_request(self):
+        for key, value in [('index', 1), ('kind', 'EXACT_OUT'), ('zero_for_one', False),
+                           ('archive_id', 'other'), ('block_hash', 'other'), ('sold', '18'),
+                           ('bought', '22'), ('source', 'DERIVED')]:
+            verification = self.verification(set())
+            verification['requests'][0][key] = value
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                matrix.process_summary(self.evm, verification)
+        for source, key in [('ORIGINAL_COMPLETE', 'report_sha256'), ('PROCESS_REPLAY', 'process_execution_binding_hash')]:
+            verification = self.verification(set())
+            next(r for r in verification['requests'] if r['source'] == source)[key] = ''
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                matrix.process_summary(self.evm, verification)
+
+    def make_process_files(self, args):
+        for name in matrix.grid_parity.PINS:
+            replay = name in ('base-aerodrome-v2', 'optimism-velodrome-v2')
+            directory = (args.process_reports if replay else args.evm_reports) / name
+            directory.mkdir(parents=True)
+            for leaf in ('report.json', 'parser-binary', 'router-binary'):
+                (directory / leaf).write_text(leaf)
+
+    def test_process_reports_cannot_mix_router_or_parser_builds(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            args = matrix.argparse.Namespace(process_reports=root, process_grid=root / 'plans.json',
+                                             evm_reports=root / 'archives')
+            for name in ('manifest.json', 'parser-fields.json', 'plans.json'):
+                (root / name).write_text('{}')
+            self.make_process_files(args)
+            pins = matrix.process_inputs(args)
+            for case in (root / 'optimism-velodrome-v2', args.evm_reports / 'polygon-uniswap-v3',
+                         args.evm_reports / 'bsc-pancake-v2'):
+                for leaf in ('parser-binary', 'router-binary'):
+                    self.assertIn(str(case / leaf), pins)
+                    (case / leaf).write_text('other-build')
+                    with self.subTest(case=case, leaf=leaf), self.assertRaisesRegex(ValueError, 'mixed process builds'):
+                        matrix.process_inputs(args)
+                    (case / leaf).write_text(leaf)
+
+    def test_original_complete_and_exact_in_fallback_require_normal_process(self):
+        plans = matrix.grid_parser_plans
+        with TemporaryDirectory() as tmp, patch.object(plans, 'ROOT', Path(tmp).resolve()):
+            builds = {}
+            for name in ('polygon-uniswap-v3', 'bsc-pancake-v2'):
+                case = plans.ROOT / name
+                case.mkdir()
+                binaries = {}
+                for service in ('parser', 'router'):
+                    data = service.encode()
+                    (plans.ROOT / service).write_bytes(data)
+                    file = case / (service + '-binary')
+                    file.write_bytes(data)
+                    binaries[service] = dict(source=service, pinned=str(file.relative_to(plans.ROOT)),
+                                             sha256=matrix.grid_parity.digest(data))
+                ref = dict(block='fixed')
+                snapshot = dict(reference=ref, source='CURRENT_CHAIN_STATE', pools=[dict(protocol='v')])
+                status = dict(status=200, body=dict(ready=True, snapshot_ref=ref))
+                report = dict(id=name, profile='v', binaries=binaries, process_exit_codes=[0, 0],
+                              binary_source_changed=dict(parser=False, router=False),
+                              normal_parser_router_quote_observed=True, pool_gross_equals_original_VM_recipient_delta=True,
+                              network_requests_during_process_replay=0, production_build_executed=False,
+                              current_quote_freshness_claimed=False, unrecorded_rpc_requests=[], rpc_trace=[dict(error=None)],
+                              parser_baseline=dict(status=200, body=snapshot), original_VM_recipient_delta='2',
+                              quote=dict(status=200, body=dict(snapshotRef=ref, grossBuyAmount='2')),
+                              parser_status=status, router_status=deepcopy(status))
+                plans.check_process_run(case, name, report, builds)
+                for path, value in [('normal_parser_router_quote_observed', False), ('process_exit_codes', [1, 1]),
+                                    ('binaries', {}), ('binaries.router.sha256', '0' * 64),
+                                    ('binaries.parser.pinned', 'wrong'), ('binary_source_changed.router', True),
+                                    ('binaries.parser.source', 'router'), ('parser_status.body.ready', False),
+                                    ('router_status.body.ready', False), ('network_requests_during_process_replay', 1),
+                                    ('unrecorded_rpc_requests', ['eth_call']), ('production_build_executed', True)]:
+                    bad = deepcopy(report)
+                    target = bad
+                    *keys, leaf = path.split('.')
+                    for key in keys:
+                        target = target[key]
+                    target[leaf] = value
+                    with self.subTest(name=name, mutation=path), self.assertRaises(ValueError):
+                        plans.check_process_run(case, name, bad, builds)
+
+    def test_parser_replay_receives_fresh_vm_and_detects_input_change(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            args = matrix.argparse.Namespace(process_reports=root, process_grid=root / 'plans.json',
+                                             evm_reports=root / 'archives', factory_supplement=root / 'supplement.json')
+            self.make_process_files(args)
+            for name in ('manifest.json', 'parser-fields.json', 'supplement.json', 'plans.json',
+                         'fixed_evm_capability_grid.json'):
+                (root / name).write_text('{}')
+            (root / 'fixed_enriched_plan_grid.json').write_text('{"rows":[],"derived_snapshots":[]}')
+            vm = dict(rows=[], errors=[], scope='vm', evidence={})
+            with patch.object(matrix.grid_parity, 'evaluate', return_value=vm), \
+                    patch.object(matrix.enriched_grid_test, 'verify'), \
+                    patch.object(matrix.grid_parser_plans, 'verify') as verify, \
+                    patch.object(matrix, 'process_summary', return_value={}):
+                matrix.evm_plans(root, root, root / 'matrix.json', args)
+                self.assertIs(verify.call_args.args[6], vm)
+                self.assertEqual(verify.call_args.args[7], args.factory_supplement)
+                verify.side_effect = lambda *a: args.factory_supplement.write_text('changed')
+                with self.assertRaisesRegex(ValueError, 'inputs changed'):
+                    matrix.evm_plans(root, root, root / 'matrix.json', args)
+            args.process_grid = None
+            with self.assertRaises(ValueError):
+                matrix.process_inputs(args)
 
 
 if __name__ == '__main__':

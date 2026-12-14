@@ -13,6 +13,7 @@ import subprocess
 import time
 
 from grid_parser_rpc import GridRPC
+from grid_parity import fixed_input_digest, read
 from r01_fixed_evm_replay import ARCHIVES, BASE, DEPLOYMENTS, NORMAL, TOOLS, invoke, unpack
 from r01_public_catalog import ROOT, json_blob, load_json, require, sha256
 from r01_public_catalog_capture import write_new
@@ -20,15 +21,40 @@ from r01_public_catalog_evm_normal import prepare, validate_cache, validate_prob
 from r01_public_catalog_evm_process import read_http, run
 
 
-# These are the original reserve-only report bytes used by the capability grid.
-# A new parser run must never be mistaken for its own reference.
-ORIGINALS = {
-    'base-aerodrome-v2': '2d38007c491c1ed2d18c75f1c378ce74e74ac042a1c15e5fa6b885edb48f98b0',
-    'optimism-velodrome-v2': '021d7910b958745dd196b3caff3420f732be5b8603a6c6ac851ced647a85840a',
-    'ethereum-uniswap-v2': 'b545e852ec94aeaa3e2903507280fe1f7e265e66975a3fa1962eba079061b4f7',
-    'ethereum-uniswap-v2-dai-weth': 'b42e662c2a85a00cd27b5ddd9b06cdede010d296c5289004aac88e723d48e32e',
-    'bsc-pancake-v2': 'be0be976279d5fa70f980ae980147aacebc4723930ebc106618af07ad7d176a0',
+# Reports contain per-run paths and timing. Pin the original inputs and
+# capture bytes across runs, then bind the full report digest within a run.
+# The BSC capture embeds the current replay directory; pin its probe instead.
+CAPTURES = {
+    'base-aerodrome-v2': '941270fcec1f3c4e9eb3e1db24eac1fb09ea7c72a7b2b1fcce68e33e2ed4a1f4',
+    'optimism-velodrome-v2': '39b1b8729a1de7508c230c8e0a1fdd4fb4185afa11477a3b4c7957b00849cef8',
+    'ethereum-uniswap-v2': '2d327c513bf1ad6eead9e98f15943a2fa3423756835e9a8d910467d4d1e303d1',
+    'ethereum-uniswap-v2-dai-weth': '438b3daf225eaf9df1c63d70db9e2d5933108b212a2880959559a07e4d5a9153',
+    'bsc-pancake-v2': None,
 }
+
+
+def original_reports(reports):
+    originals = {}
+    for name, pin in CAPTURES.items():
+        original, digest = read(reports / name / 'report.json')
+        fixed_input_digest(name, original)
+        entry = next(item for item in DEPLOYMENTS if item.name == name)
+        block = original['parser_baseline']['body']['reference']['block']
+        require(original['fixed_H']['hash'] == block['hash']
+                and original['fixed_H']['height'] == block['number_or_slot'] == entry.height
+                and original['original_VM_recipient_delta'] == entry.amount
+                and original['normal_parser_router_quote_observed'] is True
+                and original['pool_gross_equals_original_VM_recipient_delta'] is True
+                and original['network_requests_during_process_replay'] == 0
+                and original['unrecorded_rpc_requests'] == [], 'GRID_PROCESS_ORIGINAL:' + name)
+        capture = original['capture']
+        if pin is not None:
+            require(capture['sha256'] == pin and ROOT / capture['path'] == NORMAL / entry.normal / 'capture.json',
+                    'GRID_PROCESS_CAPTURE_PIN:' + name)
+        else:
+            require(Path(capture['path']).name == 'capture.json', 'GRID_PROCESS_CAPTURE_PIN:' + name)
+        originals[name] = original, digest
+    return originals
 
 
 class GridReplay:
@@ -125,9 +151,9 @@ def restore_pancake_capture(original, checked, log):
     return json_blob(ROOT, original['capture'])
 
 
-def replay(original, fields, digest, output, args):
+def replay(original, report_sha, fields, digest, output, args):
     name = original['id']
-    require(fields['report_sha256'] == ORIGINALS[name]
+    require(fields['report_sha256'] == report_sha
             and fields['block_hash'] == original['fixed_H']['hash'], 'GRID_PROCESS_ANCHOR')
     directory = (ROOT / original['capture']['path']).parent
     checked = output / (name + '-getter-recheck.json')
@@ -140,6 +166,8 @@ def replay(original, fields, digest, output, args):
         invoke(['node', TOOLS / 'r01_public_catalog_evm_readonly.cjs', ROOT / probe['input']['path'], checked],
                log, 180)
     probe = json_blob(ROOT, capture['getter_execution'])
+    require(capture['original_execution'] == original['original_VM_reference']
+            and probe['anchor'] == original['fixed_H'], 'GRID_PROCESS_ORIGINAL_EXECUTION')
     validate_probe(probe)
     validate_cache(capture, probe)
     # Re-execute all original getters, not just the additional balance calls.
@@ -168,8 +196,8 @@ def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument('reports', type=Path)
     cli.add_argument('output', type=Path)
-    cli.add_argument('--parser', type=Path, default=ROOT / 'chain-parser-go/bin/chain-parser-go')
-    cli.add_argument('--router', type=Path, default=ROOT / 'dex-router/target/debug/dex-router')
+    cli.add_argument('--parser', '--parser-bin', type=Path, default=ROOT / 'chain-parser-go/bin/chain-parser-go')
+    cli.add_argument('--router', '--router-bin', type=Path, default=ROOT / 'dex-router/target/debug/dex-router')
     cli.add_argument('--supplement', type=Path)
     cli.add_argument('--timeout', type=int, default=150)
     args = cli.parse_args()
@@ -180,11 +208,7 @@ def main():
     for binary in (args.parser, args.router):
         require(binary.resolve().is_relative_to(ROOT) and binary.is_file() and os.access(binary, os.X_OK),
                 'GRID_PROCESS_BINARY')
-    originals = {}
-    for name, digest in ORIGINALS.items():
-        data = (reports / name / 'report.json').read_bytes()
-        require(sha256(data) == digest, 'GRID_PROCESS_ORIGINAL:' + name)
-        originals[name] = json.loads(data)
+    originals = original_reports(reports)
     # Existing archive helper verifies SHA256 and refuses to replace any file.
     for filename in ('fixed-evm-2026-11-28.tar.gz', 'op-arbitrum-fixed-2026-11-28.tar.gz',
                      'base-v3-aerodrome-v2-63180533.tar.gz', 'ethereum-uniswap-26511767.tar.gz',
@@ -199,19 +223,20 @@ def main():
     data = path.read_bytes()
     digest = sha256(data)
     rows = json.loads(data)['rows']
-    require(sorted(r['archive_id'] for r in rows) == sorted(ORIGINALS), 'GRID_PROCESS_ROW_SET')
+    require(sorted(r['archive_id'] for r in rows) == sorted(originals), 'GRID_PROCESS_ROW_SET')
     cases = []
     for row in rows:
         name = row['archive_id']
         error = None
         try:
-            replay(originals[name], row, digest, output, args)
+            replay(*originals[name], row, digest, output, args)
         except (ValueError, OSError, subprocess.SubprocessError) as exc:
             error = str(exc)
         report = output / name / 'report.json'
         cases.append(dict(id=name, passed=error is None, error=error,
                           report_sha256=sha256(report.read_bytes()) if report.exists() else None))
     require(sha256(path.read_bytes()) == digest, 'GRID_PROCESS_FIELDS_CHANGED')
+    require(original_reports(reports) == originals, 'GRID_PROCESS_ORIGINAL_CHANGED')
     passed = all(c['passed'] for c in cases)
     manifest = dict(schema_version=1, passed=passed, cases=cases, parser_fields_sha256=digest)
     write_new(output / 'manifest.json', (json.dumps(manifest, indent=2) + '\n').encode())

@@ -3,10 +3,11 @@
 import argparse
 from copy import deepcopy
 import json
+import os
 from pathlib import Path
 
 from grid_commitment import verify_grid_commitment
-from grid_parity import digest, read, require
+from grid_parity import PINS, digest, fixed_input_digest, parse_json, read, require
 from quote_window_coverage import single_pool_amounts
 
 # Canonical fixed inputs only. No quote IDs, deadlines, policy versions or local paths.
@@ -14,6 +15,7 @@ TEMPLATES = '65b500f6de50b867cc637b02d7d5ad149a8a3a8b1f1543cb0a92e21592fc5697'
 # Original addressed requests and HTTP 404 bodies, including the state-specific reason.
 REJECTIONS = '8e60fd1c46463104765f3c955ac2e58d8e6cd56254063a5f12458adc10a214b0'
 VM_ROWS = 'f521876668b129d4aaf5e1f73194bd197f210dbb16353ce9085194ec5dc9e44b'
+REPLAY_VM_ROWS = 'c67807e2839096280f10e810ba1ab5ca55e02cf23568eca0bd78bfd24d94eff4'
 # {archive_id: protocol@adapter_version} from the 14 original parser baselines.
 ORIGINAL_PROFILES = '23c26b76627269f12072562512d24e74e9560dd033f128fb1aec0ed65b13c5d6'
 # Ordered fixed /43 capability views and full routes, including factory and
@@ -24,10 +26,63 @@ ENRICHED_ROUTES = '5416464b684838f41fcc2579ee52fc9f55985f6885a355b786bcdd23f9e8c
 # Five snapshots reconstructed independently from report.json and --pairs / balance
 # evidence, incrementing generation and journal and updating the Uniswap adapter.
 DERIVATIVES = '66104ff0a81e4a9b744bf5475b0b1397c967a7390d993982fe4e422e56c7607d'
+# Report hashes in the original pair and balance proof bundles. Reconstruct
+# those exact bytes only after binding the current bundles to the current run.
+ORIGINAL_REPORTS = {
+    'base-aerodrome-v2': '2d38007c491c1ed2d18c75f1c378ce74e74ac042a1c15e5fa6b885edb48f98b0',
+    'optimism-velodrome-v2': '021d7910b958745dd196b3caff3420f732be5b8603a6c6ac851ced647a85840a',
+    'ethereum-uniswap-v2': 'b545e852ec94aeaa3e2903507280fe1f7e265e66975a3fa1962eba079061b4f7',
+    'ethereum-uniswap-v2-dai-weth': 'b42e662c2a85a00cd27b5ddd9b06cdede010d296c5289004aac88e723d48e32e',
+    'bsc-pancake-v2': 'be0be976279d5fa70f980ae980147aacebc4723930ebc106618af07ad7d176a0',
+}
 
 
 def canonical(value):
     return digest(json.dumps(value, sort_keys=True, separators=(',', ':')).encode())
+
+
+def report_directory(archives):
+    directory = archives or os.getenv('XONE_GRID_REPORTS')
+    require(directory, 'regenerated proof requires fixed archive reports')
+    return Path(directory)
+
+
+def report_hashes(archives, names):
+    hashes = {}
+    for name in names:
+        report, hashes[name] = read(archives / name / 'report.json')
+        fixed_input_digest(name, report)
+    return hashes
+
+
+def proof_path(archives, kind):
+    return Path(os.getenv('XONE_GRID_' + kind.upper() + 'S', archives.parent / (kind + 's.json')))
+
+
+def original_proofs(rows, archives, hashes):
+    result = deepcopy(rows)
+    for kind in ('pair', 'balance'):
+        key = kind + '_evidence'
+        parents = [row for row in result if key in row]
+        if not parents:
+            continue
+        raw = proof_path(archives, kind).read_bytes()
+        bundle_sha = digest(raw)
+        proofs = parse_json(raw)['rows']
+        by_id = {proof['archive_id']: proof for proof in proofs}
+        require(len(by_id) == len(proofs), 'duplicate proof')
+        for name, proof in by_id.items():
+            require(proof['report_sha256'] == hashes[name], 'proof from another report')
+            field = b'"report_sha256":"' + hashes[name].encode() + b'"'
+            require(raw.count(field) == 1, 'ambiguous proof digest')
+            raw = raw.replace(field, b'"report_sha256":"' + ORIGINAL_REPORTS[name].encode() + b'"')
+        for parent in parents:
+            name = parent['archive_id']
+            require(parent[key + '_sha256'] == bundle_sha and canonical(parent[key]) == canonical(by_id[name]),
+                    'wrong derived proof or bundle')
+            parent[key]['report_sha256'] = ORIGINAL_REPORTS[name]
+            parent[key + '_sha256'] = digest(raw)
+    return result
 
 
 def fill(row, case, reference, pool=None):
@@ -75,11 +130,18 @@ def verify_gap(gap, old, case, source):
             'wrong addressless fallback')
 
 
-def verify(grid, cap, cap_sha, vm):
+def verify(grid, cap, cap_sha, vm, *, archives=None):
     require(vm['scope'] == 'FIXED_EVM_OFFLINE_VM' and vm['grid_sha256'] == cap_sha
             and vm['independent_amount_parity_verified'] is True and vm['errors'] == []
-            and vm['matched_rows'] == 56 and vm['matched_cells'] == 52
-            and canonical(vm['rows']) == VM_ROWS, 'wrong VM reference or grid digest')
+            and vm['matched_rows'] == 56 and vm['matched_cells'] == 52,
+            'wrong VM reference or grid digest')
+    hashes = None
+    if archives is not None or canonical(vm['rows']) != VM_ROWS:
+        archives = report_directory(archives)
+        hashes = report_hashes(archives, PINS)
+        require(all(row['report_sha256'] == hashes[row['archive_id']] for row in vm['rows'])
+                and canonical([dict(row, report_sha256='0' * 64) for row in vm['rows']]) == REPLAY_VM_ROWS,
+                'wrong VM row or archive report')
     require(grid['source'] == 'LOCAL_ENRICHED_EVM_PLAN_REPLAY' and grid['plan_replay'] is True
             and grid['parser_output'] is False and grid['execution_plan_rows'] == 56
             and cap['source'] == 'FIXED_EVM_PARSER_ARCHIVE' and cap['capability_replay'] is True
@@ -93,7 +155,10 @@ def verify(grid, cap, cap_sha, vm):
             and canonical(cap['missing_execution_plans']) == REJECTIONS, 'wrong original requests')
     gaps = {r['index']: r for r in cap['missing_execution_plans']}
     derived = {d['archive_id']: d for d in grid['derived_snapshots']}
-    require(len(grid['derived_snapshots']) == 5 and canonical(derived) == DERIVATIVES,
+    fixed = grid['derived_snapshots']
+    if hashes and canonical(derived) != DERIVATIVES:
+        fixed = original_proofs(fixed, archives, hashes)
+    require(len(fixed) == 5 and canonical({row['archive_id']: row for row in fixed}) == DERIVATIVES,
             'wrong derived snapshot or proof')
     commitments, profiles, views = set(), {}, {}
     for i, (row, old, case) in enumerate(zip(grid['rows'], cap['rows'], vm['rows'], strict=True)):
