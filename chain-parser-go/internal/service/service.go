@@ -50,6 +50,7 @@ type Service struct {
 	parliaProof       atomic.Pointer[parliaOwnerView]
 	constructedAt     time.Time
 	scopeTimings      map[string]*scopeRestoreStats
+	baselineRouting   map[string]*baselineSelection
 	historyMu         sync.Mutex
 	historyRuntime    map[string]*HistoryRuntime
 	historyScheduler  *HistoryScheduler
@@ -172,6 +173,7 @@ func newService(cfg *config.Snapshot, source SnapshotSource, controls rpc.BlockH
 	s.sourceGate = make(chan struct{}, 1)
 	s.rawSources = map[string]*rawRecorder{}
 	s.wake = make(chan struct{}, 1)
+	s.baselineRouting = make(map[string]*baselineSelection)
 	for _, chain := range cfg.Config.Chains {
 		s.actorLocked(chain.Key)
 	}
@@ -190,6 +192,11 @@ func newService(cfg *config.Snapshot, source SnapshotSource, controls rpc.BlockH
 				return nil, err
 			}
 			client.SetBlockHashControls(controls)
+			if chain.BaselineAttemptBudgetMS != nil && len(chain.RPCURLs) > 1 {
+				if peers := client.Providers(); len(peers) > 1 {
+					s.baselineRouting[chain.Key] = &baselineSelection{}
+				}
+			}
 			s.adapters[chain.Key] = &evm.Adapter{Client: client, Chain: chain, OnlineMaxAgeMS: cfg.Config.MaxBaselineAgeMS(chain.Key)}
 			if chain.OPOrigin != nil {
 				s.adapters[chain.Key].OPOriginProofFile = cfg.Resolve(chain.OPOrigin.ProofFile)
@@ -480,6 +487,7 @@ func (s *Service) reanchorAttempt(parent context.Context, chain config.Chain, fo
 		}
 	}
 	var snapshot domain.Snapshot
+	var sample *baselineSample
 	if s.source != nil {
 		var e error
 		select {
@@ -514,6 +522,23 @@ func (s *Service) reanchorAttempt(parent context.Context, chain config.Chain, fo
 		}
 		if group, _ := ctx.Value(rawCaptureKey{}).(*rawCapture); group != nil {
 			stateCtx = group.captureNativeBody(stateCtx)
+		}
+		// Track only the current state read. Identity, explicit witnesses,
+		// pinned recovery and subsequent confirmation keep their own routing.
+		if selector := s.baselineRouting[chain.Key]; selector != nil && fixed == nil && chain.BaselineAttemptBudgetMS != nil {
+			stateCtx, sample, err = selector.begin(stateCtx, chain, a.Client.Providers())
+			if err != nil {
+				return err
+			}
+			defer func() {
+				if sample != nil && !sample.qualified && parent.Err() == nil && !errors.Is(result, rpc.ErrRecordingFailed) {
+					// A provider timing out under our budget should not lead
+					// every subsequent attempt. Never penalize caller cancellation.
+					if ctx.Err() == nil || context.Cause(ctx) == errBaselineAttemptBudget && sample.read.Failed(sample.preferred.id) {
+						sample.reject()
+					}
+				}
+			}()
 		}
 		block, pools, e := a.ReadState(stateCtx, anchorTag, false)
 		if e != nil {
@@ -598,6 +623,9 @@ func (s *Service) reanchorAttempt(parent context.Context, chain config.Chain, fo
 	if e := attempt.check(ctx); e != nil {
 		return e
 	}
+	if sample != nil {
+		sample.qualify()
+	}
 	if w := s.session(chain.Key); w != nil {
 		// Generation allocation has its own bounded PG operation. Its elapsed
 		// time still counts against the same acquisition deadline.
@@ -613,6 +641,9 @@ func (s *Service) reanchorAttempt(parent context.Context, chain config.Chain, fo
 	}
 	if e := s.publishRecoveredScope(ctx, owner, attempt, chain, snapshot, buffer, old, selection); e != nil {
 		return e
+	}
+	if sample != nil {
+		sample.commit()
 	}
 	endCapture()
 	ctx = sidecarContext
@@ -1123,7 +1154,11 @@ func (s *Service) Handler() http.Handler {
 		}
 		snapshot, ready := store.Current()
 		ready = ready && s.canServeReference(r.Context(), snapshot.Reference)
-		write(w, 200, map[string]any{"ready": ready, "snapshot_ref": snapshot.Reference, "history_gaps": snapshot.HistoryGaps, "readiness_scope": "PARSER_STATE_SCOPE"})
+		report := map[string]any{"ready": ready, "snapshot_ref": snapshot.Reference, "history_gaps": snapshot.HistoryGaps, "readiness_scope": "PARSER_STATE_SCOPE"}
+		if selector := s.baselineRouting[r.PathValue("chain")]; selector != nil {
+			report["baseline_rpc_selection"] = selector.status()
+		}
+		write(w, 200, report)
 	})
 	mux.HandleFunc("GET /internal/chains/{chain}/journal", func(w http.ResponseWriter, r *http.Request) {
 		store := s.stores[r.PathValue("chain")]

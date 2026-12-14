@@ -31,6 +31,7 @@ type Client struct {
 	blockHashControls BlockHashControlSource
 	stateScope        bool
 	statePeer         string
+	baselinePrimary   bool
 }
 
 func New(urls []string, timeout time.Duration, maxBytes int) *Client {
@@ -297,11 +298,27 @@ func (c *Client) callWithProvider(ctx context.Context, method string, params any
 		return "", errors.New("NO_HEALTHY_PROVIDER")
 	}
 	preferStatePeer := c.stateScope && (method == "eth_call" || method == "eth_getCode")
-	var promotedPeer string
+	var peer, promotedPeer string
 	if preferStatePeer {
 		c.mu.Lock()
-		peer := c.statePeer
+		peer = c.statePeer
 		c.mu.Unlock()
+	}
+	// Pinned clients opt in only for primary reads. Witnesses and
+	// auxiliary proof clients retain their independent source selection.
+	var read *BaselineRead
+	if len(c.URLs) > 1 || c.baselinePrimary {
+		read, _ = ctx.Value(baselineReadKey{}).(*BaselineRead)
+	}
+	if read != nil && (peer == "" || !slices.Contains(urls, peer)) {
+		for _, url := range urls {
+			if endpointID(url) == read.preferred {
+				peer = url
+				break
+			}
+		}
+	}
+	if peer != "" {
 		for i := 1; i < len(urls); i++ {
 			if urls[i] == peer {
 				copy(urls[1:i+1], urls[:i])
@@ -336,6 +353,10 @@ func (c *Client) callWithProvider(ctx context.Context, method string, params any
 			if attempts >= max {
 				break
 			}
+			var started time.Time
+			if read != nil {
+				started = time.Now()
+			}
 			attemptErr := c.attemptValidated(ctx, url, method, params, out, validate)
 			if errors.Is(attemptErr, errProviderCooling) {
 				// Local deferral does not consume a network attempt.
@@ -346,6 +367,9 @@ func (c *Client) callWithProvider(ctx context.Context, method string, params any
 				continue
 			}
 			attempts++
+			if read != nil && !errors.Is(attemptErr, ErrRecordingFailed) && !errors.Is(attemptErr, context.Canceled) {
+				read.observe(endpointID(url), attemptErr == nil, started)
+			}
 			if probeBulkReceipts && Classify(attemptErr) == Unsupported {
 				unsupportedErr, unsupportedID = attemptErr, endpointID(url)
 				unsupportedProviders++

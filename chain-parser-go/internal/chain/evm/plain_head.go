@@ -14,7 +14,8 @@ import (
 var errHeadProviderDisagreement = errors.New("HEAD_PROVIDER_DISAGREEMENT")
 
 func (a *Adapter) selectFreshPlainHead(ctx context.Context, tag, originalProvider string, original domain.BlockRef) (RawBlock, error) {
-	_, providers := a.Client.ProviderClients()
+	rpc.RejectBaselineProvider(ctx, originalProvider)
+	providers, promoted := a.Client.PrimaryProviderClients(ctx)
 	backups := providers[:0]
 	for _, provider := range providers {
 		if provider.Providers()[0].ID != originalProvider {
@@ -30,7 +31,7 @@ func (a *Adapter) selectFreshPlainHead(ctx context.Context, tag, originalProvide
 		if err := ctx.Err(); err != nil {
 			return RawBlock{}, err
 		}
-		attempt, stop := context.WithTimeout(ctx, time.Until(deadline)/time.Duration(len(backups)-i))
+		attempt, stop := context.WithTimeout(ctx, provider.PrimaryReadTimeout(ctx, deadline, len(backups)-i))
 		peer := *a
 		peer.Client = provider
 		block, stale, err := peer.probePlainHead(rpc.WithTransportFailureScope(attempt, ctx), tag, anchors)
@@ -61,6 +62,10 @@ func (a *Adapter) selectFreshPlainHead(ctx context.Context, tag, originalProvide
 		}
 		switch rpc.Classify(err) {
 		case rpc.IdentityMismatch, rpc.Transient, rpc.Unavailable, rpc.RateLimited, rpc.InvalidResponse:
+		case rpc.Unsupported, rpc.InvalidRequest:
+			if provider != promoted {
+				return RawBlock{}, err
+			}
 		case rpc.Deadline:
 			if !errors.Is(attemptErr, context.DeadlineExceeded) {
 				return RawBlock{}, err

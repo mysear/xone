@@ -54,6 +54,10 @@ history:
 
 初始探测等待和写入会话恢复先行完成。达到采集时限后返回 `BASELINE_ATTEMPT_BUDGET_EXCEEDED`，迟到的结果不得提交。父请求和租约原有的限制仍然有效。写入代次分配及已开始的持久提交沿用各自的超时规则。采集时限不改变状态新鲜度、最终性和就绪条件。
 
+配置基线预算且同链有多个不同 RPC 时，在线当前状态读取优先使用预计最快取得合格快照的来源。首次按配置顺序，后续用正常读取尝试未采样或样本已满 5 分钟的来源。有效估计与新耗时各占一半。失败来源冷却 30 秒，仍可参与回退。身份核验、独立见证和指定块恢复保持原有顺序。范围变更或进程重启后重新采样。
+
+认证接口 `/internal/chains/{chain}/status` 的 `baseline_rpc_selection` 展示来源标识、耗时估计（微秒）、成功和失败次数、冷却状态与混源读取数。耗时从状态读取开始，包含快照和锚点校验，只有发布成功后才更新估计。多源共同完成的状态读取记入 `mixed_reads`，不更新单源估计。`last_selected_id` 表示最后一次计入估计的来源，就绪状态仍以 `ready` 为准。
+
 `config` 只有 `config-dev.yaml`、`config-test.yaml`、`config-prod.yaml` 三个完整配置文件，不使用 manifest、配置版本、文件清单或文件摘要。`make run CONFIG=config/config-test.yaml` 可选择环境；`--check-config` 只校验所选文件，不连接数据源。
 
 开发配置通过 MEV Blocker 和 PublicNode 连接 Ethereum 主网，以 finalized 块锚定 Uniswap V2 DAI/WETH 池，核验正文、回执和状态证明。服务监听本机 8091 端口，测试配置供本地回归使用。部署时需填写真实 RPC、Kafka 和 PostgreSQL 地址，并挂载认证材料。PostgreSQL 的 DSN secret 须显式包含 `sslmode=verify-full`、`sslrootcert`、`sslcert` 和 `sslkey`。客户端在 PostgreSQL 启动认证前完成 TLS 握手，验证服务端证书和主机名，并要求服务端请求客户端证书。Kafka 使用 `security_protocol=SSL` 及 `tls_ca_file`、`tls_cert_file`、`tls_key_file`，broker 需强制验证客户端证书。`--check-config` 会读取证书和私钥，检查证书格式与密钥匹配情况。

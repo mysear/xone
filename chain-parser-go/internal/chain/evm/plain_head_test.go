@@ -90,6 +90,21 @@ func TestPlainHeadFallbackRequiresFreshAndConsistentProvider(t *testing.T) {
 				if err != nil || got.Number != 101 || got.Hash != fresh.Hash {
 					t.Fatalf("qualified peer head = %v, error = %v", got, err)
 				}
+				ids := adapter.Client.Providers()
+				tracked, read := rpc.TrackBaselineRead(t.Context(), ids[0].ID)
+				if got, err := adapter.Header(tracked, "latest"); err != nil || got.Hash != fresh.Hash {
+					t.Fatalf("tracked fallback = %v, %v", got, err)
+				}
+				if id, mixed := read.Result(); id != "" || !mixed || !read.Failed(ids[0].ID) {
+					t.Fatalf("stale primary received sole credit: %q, mixed=%v", id, mixed)
+				}
+				tracked, read = rpc.TrackBaselineRead(t.Context(), ids[1].ID)
+				if got, err := adapter.Header(tracked, "latest"); err != nil || got.Hash != fresh.Hash {
+					t.Fatalf("preferred primary = %v, %v", got, err)
+				}
+				if id, mixed := read.Result(); id != ids[1].ID || mixed {
+					t.Fatalf("preferred primary lost credit: %q, mixed=%v", id, mixed)
+				}
 			} else if err == nil || err.Error() != tc.wantError {
 				t.Fatalf("head = %v, error = %v, want %s", got, err, tc.wantError)
 			}

@@ -64,7 +64,7 @@ func (a *Adapter) verifyNativeReceiptWitnessesBudget(ctx context.Context, expect
 	if len(providers) < 2 {
 		return errors.New("RECEIPT_WITNESS_SOURCE_REQUIRED")
 	}
-	reader, _, err := newNativeProofScope(ctx, a, limits, "")
+	reader, _, err := newNativeProofScope(ctx, a, limits, "", false)
 	if err != nil {
 		return witnessFailure("RECEIPT_WITNESS_UNAVAILABLE", "body", 0, expected.Block.Number, err)
 	}
@@ -186,7 +186,7 @@ func (a *Adapter) VerifyNativeHistoricalHeaderWitnesses(ctx context.Context, tag
 	if validate == nil {
 		return errors.New("NATIVE_WITNESS_EXPECTED_PROOF_REQUIRED")
 	}
-	reader, providers, err := newNativeProofScope(ctx, a, limits, "")
+	reader, providers, err := newNativeProofScope(ctx, a, limits, "", false)
 	if err != nil {
 		return err
 	}

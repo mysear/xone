@@ -7,7 +7,6 @@ import (
 	"errors"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -70,7 +69,7 @@ func (a *Adapter) ReadChainCommittedBlock(ctx context.Context, tag string) (RawB
 	}
 	ctx, cancel := context.WithTimeout(ctx, a.Client.HTTP.Timeout)
 	defer cancel()
-	_, providers := a.Client.ProviderClients()
+	providers, promoted := a.Client.PrimaryProviderClients(ctx)
 	if len(providers) == 0 {
 		return empty, errors.New("NO_HEALTHY_PROVIDER")
 	}
@@ -80,7 +79,7 @@ func (a *Adapter) ReadChainCommittedBlock(ctx context.Context, tag string) (RawB
 		if err := ctx.Err(); err != nil {
 			return empty, err
 		}
-		attempt, stop := context.WithTimeout(ctx, time.Until(deadline)/time.Duration(len(providers)-i))
+		attempt, stop := context.WithTimeout(ctx, provider.PrimaryReadTimeout(ctx, deadline, len(providers)-i))
 		provider.HTTP = withProofBudget(provider.HTTP, &budget)
 		block, readErr := a.readChainCommittedBlock(rpc.WithTransportFailureScope(attempt, ctx), provider, tag, genesis, &budget)
 		attemptErr := attempt.Err()
@@ -100,6 +99,10 @@ func (a *Adapter) ReadChainCommittedBlock(ctx context.Context, tag string) (RawB
 		}
 		switch rpc.Classify(err) {
 		case rpc.Unavailable, rpc.Transient, rpc.RateLimited:
+		case rpc.Unsupported, rpc.InvalidRequest:
+			if provider != promoted {
+				return empty, err
+			}
 		case rpc.Deadline:
 			if !errors.Is(attemptErr, context.DeadlineExceeded) {
 				return empty, err

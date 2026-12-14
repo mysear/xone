@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
-	"time"
 
 	"xone/chain-parser-go/internal/bootstrap"
 	"xone/chain-parser-go/internal/rpc"
@@ -22,6 +21,7 @@ type nativeProofReader struct {
 	ctx                 context.Context
 	cancel              context.CancelFunc
 	client              *rpc.Client
+	promoted            *rpc.Client
 	baseMaxBytes        int
 	budget              receiptProofBudget
 	chainKey            string
@@ -41,7 +41,7 @@ type proofEndpointIdentity struct {
 }
 
 func openNativeProofReader(ctx context.Context, a *Adapter, limits ReceiptProofLimits, proofURL string) (*nativeProofReader, error) {
-	r, providers, err := newNativeProofScope(ctx, a, limits, proofURL)
+	r, providers, err := newNativeProofScope(ctx, a, limits, proofURL, proofURL == "")
 	if err != nil {
 		return nil, err
 	}
@@ -52,7 +52,7 @@ func openNativeProofReader(ctx context.Context, a *Adapter, limits ReceiptProofL
 	return r, nil
 }
 
-func newNativeProofScope(ctx context.Context, a *Adapter, limits ReceiptProofLimits, proofURL string) (*nativeProofReader, []*rpc.Client, error) {
+func newNativeProofScope(ctx context.Context, a *Adapter, limits ReceiptProofLimits, proofURL string, primary bool) (*nativeProofReader, []*rpc.Client, error) {
 	if err := limits.validate(); err != nil {
 		return nil, nil, err
 	}
@@ -74,16 +74,20 @@ func newNativeProofScope(ctx context.Context, a *Adapter, limits ReceiptProofLim
 	}
 	ctx, cancel := context.WithTimeout(ctx, a.Client.HTTP.Timeout)
 	var providers []*rpc.Client
-	if proofURL == "" {
-		_, providers = a.Client.ProviderClients()
-	} else {
+	var promoted *rpc.Client
+	if proofURL != "" {
 		providers = a.Client.ProofProvider(proofURL)
+	} else if primary {
+		providers, promoted = a.Client.PrimaryProviderClients(ctx)
+	} else {
+		_, providers = a.Client.ProviderClients()
 	}
 	if len(providers) == 0 {
 		cancel()
 		return nil, nil, errors.New("NO_HEALTHY_PROVIDER")
 	}
 	r := &nativeProofReader{ctx: ctx, cancel: cancel, baseMaxBytes: a.Client.MaxBytes, budget: receiptProofBudget{remaining: limits.MaxBytes}, chainKey: a.Chain.Key, genesis: genesis, limits: limits, preferNumberedProof: proofURL != "" && a.Chain.ProofRPCBlockNumber}
+	r.promoted = promoted
 	return r, providers, nil
 }
 
@@ -102,7 +106,7 @@ func readNativeProofWithBudget[T any](ctx context.Context, a *Adapter, limits Re
 	if accountEndpoint != nil {
 		proofURL = a.Chain.ProofRPCURL
 	}
-	r, providers, err := newNativeProofScope(ctx, a, limits, proofURL)
+	r, providers, err := newNativeProofScope(ctx, a, limits, proofURL, accountEndpoint == nil)
 	if err != nil {
 		return empty, 0, err
 	}
@@ -123,7 +127,7 @@ func readNativeProofWithBudget[T any](ctx context.Context, a *Adapter, limits Re
 		if err = scope.Err(); err != nil {
 			return empty, 0, err
 		}
-		attempt, cancel := context.WithTimeout(scope, time.Until(deadline)/time.Duration(len(providers)-index))
+		attempt, cancel := context.WithTimeout(scope, provider.PrimaryReadTimeout(scope, deadline, len(providers)-index))
 		r.ctx = rpc.WithTransportFailureScope(attempt, scope)
 		r.fullBodyDigest = [32]byte{}
 		var result T
@@ -152,6 +156,9 @@ func readNativeProofWithBudget[T any](ctx context.Context, a *Adapter, limits Re
 			err = attemptErr
 		}
 		if err == bootstrap.ErrBaselineTooOld {
+			if accountEndpoint == nil {
+				rpc.RejectBaselineProvider(ctx, provider.Providers()[0].ID)
+			}
 			continue
 		}
 		if errors.Is(err, ErrPinnedBlockMismatch) {
@@ -164,8 +171,8 @@ func readNativeProofWithBudget[T any](ctx context.Context, a *Adapter, limits Re
 		}
 		switch rpc.Classify(err) {
 		case rpc.Unavailable, rpc.Transient, rpc.RateLimited, rpc.AccessDenied, rpc.BudgetExceeded:
-		case rpc.Unsupported:
-			if accountEndpoint == nil {
+		case rpc.Unsupported, rpc.InvalidRequest:
+			if provider != r.promoted && (accountEndpoint == nil || rpc.Classify(err) == rpc.InvalidRequest) {
 				return empty, 0, err
 			}
 		case rpc.Deadline:

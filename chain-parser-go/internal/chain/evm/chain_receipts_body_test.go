@@ -77,6 +77,9 @@ func testChainBodyCommitmentsPublic(t *testing.T, name string) {
 			if fault == "header-root" {
 				vector.Block["transactionsRoot"] = "0x" + strings.Repeat("01", 32)
 			}
+			// The OP fallback needs more than half of the two-second body
+			// window. It must still fit after promotion on the next read.
+			slowFallback := name == "optimism-regolith" && fault == "unavailable-source"
 			var rawCalls atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				var req struct {
@@ -109,6 +112,9 @@ func testChainBodyCommitmentsPublic(t *testing.T, name string) {
 					if tag == "0x0" {
 						result = map[string]any{"hash": source.GenesisHash}
 					} else {
+						if slowFallback {
+							time.Sleep(1200 * time.Millisecond)
+						}
 						result = vector.Block
 					}
 				case "eth_getRawTransactionByHash":
@@ -149,7 +155,13 @@ func testChainBodyCommitmentsPublic(t *testing.T, name string) {
 				urls = []string{first.URL, server.URL}
 			}
 			a := Adapter{Client: rpc.New(urls, 5*time.Second, budget), Chain: config.Chain{Key: v.ChainKey, Genesis: fingerprint, BlockIntegrity: ChainBodyCommitmentsV1}}
-			block, err := a.ReadChainCommittedBlock(context.Background(), v.Block.Number)
+			ctx := t.Context()
+			var first *rpc.BaselineRead
+			if slowFallback {
+				a.Client.HTTP.Timeout = 2 * time.Second
+				ctx, first = rpc.TrackBaselineRead(ctx, a.Client.Providers()[0].ID)
+			}
+			block, err := a.ReadChainCommittedBlock(ctx, v.Block.Number)
 			if fault == "none" || fault == "unavailable-source" {
 				if err != nil {
 					t.Fatal(err)
@@ -159,6 +171,24 @@ func testChainBodyCommitmentsPublic(t *testing.T, name string) {
 				}
 				if int(rawCalls.Load()) != wantTransactions {
 					t.Fatal(rawCalls.Load())
+				}
+				if fault == "unavailable-source" {
+					peers := a.Client.Providers()
+					var cost time.Duration
+					if slowFallback {
+						id, mixed := first.Result()
+						if mixed || id != peers[1].ID || !first.Failed(peers[0].ID) || first.FirstSuccessStart().IsZero() {
+							t.Fatalf("first fallback = %q, mixed=%v", id, mixed)
+						}
+						cost = time.Since(first.FirstSuccessStart())
+					}
+					ctx, read := rpc.TrackBudgetedBaselineRead(t.Context(), peers[1].ID, cost, 0, true)
+					if got, err := a.ReadChainCommittedBlock(ctx, v.Block.Number); err != nil || got.Hash != block.Hash {
+						t.Fatalf("preferred body = %v, %v", got.Hash, err)
+					}
+					if id, mixed := read.Result(); id != peers[1].ID || mixed || a.Client.Providers()[0].Attempts != peers[0].Attempts {
+						t.Fatalf("preferred body read lost primary selection: %q, mixed=%v", id, mixed)
+					}
 				}
 			} else if err == nil {
 				t.Fatal("accepted body proof fault", fault)

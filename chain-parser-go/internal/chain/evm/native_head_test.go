@@ -519,6 +519,16 @@ func TestNativeReadCompleteUsesAnAlternateMovingHeadAndStillWitnessesTheBody(t *
 	if first.fullReads.Load() == 0 || second.fullReads.Load() == 0 {
 		t.Fatalf("publication skipped a source witness: %d/%d", first.fullReads.Load(), second.fullReads.Load())
 	}
+	ids := a.Client.Providers()
+	ctx, read := rpc.TrackBaselineRead(t.Context(), ids[1].ID)
+	witnesses := first.fullReads.Load()
+	ref, _, err = a.ReadState(ctx, "finalized", false)
+	if err != nil || ref.Hash != hash.Hex() || first.tagReads.Load() != 1 || second.tagReads.Load() != 2 {
+		t.Fatalf("preferred native head = %+v, %v; tag reads %d/%d", ref, err, first.tagReads.Load(), second.tagReads.Load())
+	}
+	if id, mixed := read.Result(); id != ids[1].ID || mixed || first.fullReads.Load() <= witnesses {
+		t.Fatalf("native primary %q mixed=%v, first witness reads %d -> %d", id, mixed, witnesses, first.fullReads.Load())
+	}
 }
 
 func TestNativeMovingProofFailoverPinsTheObservedTarget(t *testing.T) {
