@@ -1210,6 +1210,33 @@ go test -count=1 -timeout=5m -v ./internal/service -run '^TestPublicPolygonFacto
 
 自定义来源的子测试名按顺序为 `source-1` 和 `source-2`。用 `-run` 过滤掉部分来源或协议只适合诊断。核对顶层测试明确显示 `PASS`，不能只检查进程退出码。两个不同主机也不能证明部署在独立故障域。 `XONE_LFJ_MIXED_WINDOW=1` 只检查 Avalanche 混合窗口状态，顶层工厂验收标为跳过。
 
+#### Avalanche LFJ 固定块双向报价
+
+下面的命令在仓库根目录运行，使用已经构建的 `dex-router/target/release/dex-router`。为同一次采集和回放显式启用树索引。目录校验访问官方 RPC 与 Tenderly，采集文件只记录官方 RPC 在块 29155735 的状态请求。固定块上的池状态由两个本机代理共用一份原件，缺项拒绝回放。区块头、链身份和两端原合约报价仍需要联网。
+
+```bash
+(
+  set -e
+  mkdir -p integration/artifacts/local
+  run_dir=$(mktemp -d "$PWD/integration/artifacts/local/lfj.XXXXXX")
+  export XONE_LFJ_BIN_TREE=1
+  (
+    cd chain-parser-go
+    go build -o "$run_dir/owner" ./cmd/chain-parser
+    XONE_PUBLIC_EVM_FACTORY=1 XONE_LFJ_MIXED_WINDOW=0 \
+    XONE_PUBLIC_EVM_FACTORY_RPC_43114=https://api.avax.network/ext/bc/C/rpc,https://avalanche-mainnet.gateway.tenderly.co \
+    XONE_LFJ_RPC_CAPTURE="$run_dir/state.jsonl" \
+    go test -count=1 -v -timeout=25m ./internal/service -run '^TestPublicAvalancheLfjV21FactoryAdmission$'
+  )
+  python3.11 -B integration/tools/acceptance/r02_public_factory_process.py \
+    --case avalanche-lfj-quote --parser-bin "$run_dir/owner" \
+    --router-bin "$PWD/dex-router/target/release/dex-router" \
+    --lfj-rpc-replay "$run_dir/state.jsonl" --capture-directory "$run_dir/quote"
+)
+```
+
+普通双源测试默认用索引树。指定采集路径时，旧命令默认保留逐档读取。用 `XONE_LFJ_BIN_TREE=0` 可显式选择逐档对照。复验时检查两端的 121 个非空档位及完整状态摘要，再检查 `quote/report.json` 的四份同快照估算。此流程只验证固定高度，不覆盖连续区块或真实交易。
+
 ### 首批链区块解析窗口
 
 Go Parser 的 `--parser-only` 可使用下表中的固定窗口采集和重放。每次采集保留两个公开 RPC 来源的响应，核对创池回执、已发布池范围、连续提交及交易事实。V3 窗口还核对新池初始化和流动性事件。传入 `--restart-owner` 会在目标块重启 Parser、复核恢复的快照并继续处理后继块。

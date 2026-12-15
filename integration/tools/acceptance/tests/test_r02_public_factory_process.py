@@ -1,4 +1,6 @@
+import hashlib
 import json
+import os
 from contextlib import ExitStack, redirect_stderr
 from dataclasses import replace
 from io import StringIO
@@ -19,7 +21,8 @@ from r02_public_factory_process import (
     CASES, LFJRouterFollower, SLIPSTREAM_SUCCESSOR_ARCHIVE, SLIPSTREAM_SWAP, archived_factory_sources, check_probe_audit,
     factory_receipt_logs, factory_source_hosts, load_slipstream_successors, prefetch_evm_block, prefetch_receipts,
     probe_archive_digests, proxy, rpc_host_digest, rpc_request_key, slipstream_reference, refresh_provider_at_head,
-    run, verify_probe_archive, with_follow_factory,
+    run, verify_probe_archive, with_follow_factory, LFJ_LIQUIDITY_HASH, LFJ_POOL, LFJ_TREE_SOURCES, LFJ_STATE_METHODS,
+    lfj_recorded_state, run_lfj_quote,
 )
 from public_evm_window import fact_decoder_base
 from parser_pool_witness import endpoint_ids
@@ -91,6 +94,77 @@ class LFJRouterFollowerTests(unittest.TestCase):
 
 
 class CapturedRPCProxyTests(unittest.TestCase):
+    def test_tree_root_discriminates_replay_mode_before_any_network_call(self):
+        anchor = dict(blockHash=LFJ_LIQUIDITY_HASH, requireCanonical=True)
+        with (TemporaryDirectory() as tmp, patch.dict(os.environ),
+              patch('r02_public_factory_process.checked_reference', side_effect=RuntimeError('witness')) as witness):
+            path = Path(tmp) / 'state.jsonl'
+            for slot, enabled in [('0x8', True), ('0x4', False)]:
+                row = dict(method='eth_getStorageAt', params=[LFJ_POOL['id'], slot, anchor], result='0x10')
+                path.write_bytes(json.dumps(row).encode() + b'\r\n')
+                digest = hashlib.sha256()
+                lfj_recorded_state(path, LFJ_LIQUIDITY_HASH, digest=digest)
+                self.assertEqual(digest.hexdigest(), hashlib.sha256(path.read_bytes()).hexdigest())
+                for configured in (False, True):
+                    if configured:
+                        os.environ['XONE_LFJ_BIN_TREE'] = '1'
+                    else:
+                        os.environ.pop('XONE_LFJ_BIN_TREE', None)
+                    witness.reset_mock()
+                    if configured == enabled:
+                        with self.assertRaisesRegex(RuntimeError, 'witness'):
+                            run_lfj_quote(Path(tmp), None, None, path)
+                        witness.assert_called_once()
+                    else:
+                        with self.assertRaisesRegex(ValueError, 'LFJ_TREE_REPLAY_MODE_MISMATCH'):
+                            run_lfj_quote(Path(tmp), None, None, path)
+                        witness.assert_not_called()
+
+    def test_tree_replay_requires_an_archive_before_contacting_witnesses(self):
+        with (patch.dict(os.environ, XONE_LFJ_BIN_TREE='1'),
+              patch('r02_public_factory_process.checked_reference') as reference,
+              self.assertRaisesRegex(ValueError, 'LFJ_TREE_REPLAY_REQUIRED')):
+            run_lfj_quote(Path('.'), None, None)
+        reference.assert_not_called()
+
+    def test_tree_state_replay_binds_both_transports_and_refuses_partial_batch(self):
+        anchor = dict(blockHash=LFJ_LIQUIDITY_HASH, requireCanonical=True)
+        rows = [
+            dict(method='eth_getStorageAt', params=['pool', '0x8', anchor], result='0x10'),
+            dict(method='eth_getCode', params=['multicall', anchor], result='0x20'),
+            dict(method='eth_call', params=[dict(to='multicall', data='0xab'), anchor], result='0x30'),
+        ]
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'state.jsonl'
+            path.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+            recorded = lfj_recorded_state(path, LFJ_LIQUIDITY_HASH)
+            with self.assertRaisesRegex(ValueError, 'LFJ_REPLAY_STATE'):
+                lfj_recorded_state(path, '0x' + '0' * 64)
+            with path.open('a') as output:
+                output.write(json.dumps(dict(rows[0], result='0xff')) + '\n')
+            with self.assertRaisesRegex(ValueError, 'LFJ_REPLAY_DISAGREEMENT'):
+                lfj_recorded_state(path, LFJ_LIQUIDITY_HASH)
+
+        def send(url, requests):
+            with urlopen(Request(url, data=json.dumps(requests).encode()), timeout=3) as reply:
+                return json.load(reply)
+
+        requests = [dict(jsonrpc='2.0', id=i, method=row['method'], params=row['params'])
+                    for i, row in enumerate(rows)]
+        with (ExitStack() as stack, redirect_stderr(StringIO()),
+              patch('r02_public_factory_process.subprocess.run') as upstream):
+            for source in LFJ_TREE_SOURCES:
+                missing = Event()
+                url = proxy(stack, source, lambda: 29155735, recorded, offline_methods=LFJ_STATE_METHODS,
+                            offline_miss=missing)
+                self.assertEqual([item['result'] for item in send(url, requests)], ['0x10', '0x20', '0x30'])
+                self.assertFalse(missing.is_set())
+                with self.assertRaises(HTTPError) as failure:
+                    send(url, [requests[2], dict(requests[0], params=['pool', '0x9', anchor])])
+                self.assertEqual(failure.exception.code, 502)
+                self.assertTrue(missing.is_set())
+            upstream.assert_not_called()
+
     def test_replacement_sources_keep_legacy_archive_identity_and_witness_disjointness(self):
         case = CASES['arbitrum-sushi-v2-follow']
         current = factory_source_hosts(case.sources)

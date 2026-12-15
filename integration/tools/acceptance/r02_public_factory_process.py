@@ -82,6 +82,8 @@ AVALANCHE_FACTORY = '0x740b1c1de25031c31ff4fc9a62f554a55cdc1bad'
 AVALANCHE_CREATION = '0xd4c8000698e4051df7b50773c5e5ea7012ea935fbe4a7ec6c44509bab2d5d60a'
 LFJ_LIQUIDITY_BLOCK = 29155735
 LFJ_LIQUIDITY_HASH = '0x280da44631e42c808643ce14a6e3fef90571dc942ea5531219aa0debfd8ad24a'
+LFJ_STATE_METHODS = ('eth_call', 'eth_getCode', 'eth_getStorageAt')
+LFJ_TREE_SOURCES = ('https://api.avax.network/ext/bc/C/rpc', 'https://avalanche-mainnet.gateway.tenderly.co')
 LFJ_SETTLED_WINDOW = (
     (98608164, 98608172, '0xda8d0d6ffc7a3c56c02bbc5ccb6c28fbce53c673bc3dbb838052682d29bfde48'),
     (98608170, 98608173, '0xd6d4f660a8c205ddb2a2b66975997124edd1932b8fe2909897f7eb7cf3daad36'),
@@ -744,7 +746,8 @@ def prefetch_receipts(case, *, sealed=None):
 
 
 def proxy(stack, source, current_height, recorded=None, *, record_state=False, retain_all=False, offline=False,
-          offline_miss=None, available=None, allowed_methods=None, proof_archive=None, supplement=None):
+          offline_miss=None, available=None, allowed_methods=None, proof_archive=None, supplement=None,
+          offline_methods=()):
     class Server(ThreadingHTTPServer):
         request_queue_size = 128
 
@@ -841,7 +844,7 @@ def proxy(stack, source, current_height, recorded=None, *, record_state=False, r
                         reply['error'] = recorded_errors[key]
                     replies.append(reply)
                 status = 200
-            elif offline:
+            elif offline or any(request['method'] in offline_methods for request in requests):
                 missing = tuple(sorted({request['method'] for request, key in zip(requests, keys, strict=True)
                                         if (recorded is None or key not in recorded) and key not in recorded_errors}))
                 if offline_miss is not None:
@@ -1760,15 +1763,19 @@ def lfj_reference(endpoint, case, mixed, *, include_direct=False):
     return amounts
 
 
-def lfj_recorded_state(path, block_hash):
+def lfj_recorded_state(path, block_hash, *, digest=None):
     require(0 < path.stat().st_size <= 16 << 20, 'LFJ_REPLAY_SIZE')
     anchor = dict(blockHash=block_hash, requireCanonical=True)
     recorded = {}
-    with path.open() as file:
+    with path.open('rb') as file:
         for line in file:
-            row = json.loads(line)
-            require(row['method'] in ('eth_call', 'eth_getCode', 'eth_getStorageAt')
-                    and row['params'][-1] == anchor and isinstance(row['result'], str)
+            if digest is not None:
+                digest.update(line)
+            row = json.loads(line, object_pairs_hook=unique_json_pairs)
+            require(isinstance(row, dict) and row.get('method') in LFJ_STATE_METHODS
+                    and isinstance(row.get('params'), list) and row['params']
+                    and row['params'][-1] == anchor and row['params'][-1]['requireCanonical'] is True
+                    and isinstance(row.get('result'), str)
                     and row['result'].startswith('0x'), 'LFJ_REPLAY_STATE')
             key = rpc_request_key(row['method'], row['params'])
             require(recorded.setdefault(key, row['result']) == row['result'], 'LFJ_REPLAY_DISAGREEMENT')
@@ -1828,8 +1835,13 @@ def run_lfj_quote(out, parser_binary, router_binary, replay_path=None, *, mixed=
                   lfj_v21_state_proof=False, proof_rpc=None, proof_rpc_block_number=False, proof_rpc_storage_batch_size=0):
     case = replace(CASES['avalanche'], new_pool=LFJ_POOL['id'])
     pools = [LFJ_POOL]
-    if settled or os.environ.get('XONE_LFJ_BIN_MULTICALL') == '1':
-        pools[0] = dict(LFJ_POOL, lfj=dict(LFJ_POOL['lfj'], bin_read_multicall=True, bin_read_tree=settled))
+    tree_replay = not mixed and not settled and os.environ.get('XONE_LFJ_BIN_TREE') == '1'
+    if tree_replay:
+        require(replay_path is not None, 'LFJ_TREE_REPLAY_REQUIRED')
+        case = replace(case, sources=LFJ_TREE_SOURCES)
+    if settled or tree_replay or os.environ.get('XONE_LFJ_BIN_MULTICALL') == '1':
+        pools[0] = dict(LFJ_POOL, lfj=dict(LFJ_POOL['lfj'], bin_read_multicall=True,
+                                          bin_read_tree=settled or tree_replay))
     if mixed:
         case = replace(case,
                        sources=('https://avalanche-mainnet.gateway.tenderly.co', case.sources[1]),
@@ -1844,14 +1856,24 @@ def run_lfj_quote(out, parser_binary, router_binary, replay_path=None, *, mixed=
     else:
         case = replace(case, quote_height=LFJ_LIQUIDITY_BLOCK, quote_hash=LFJ_LIQUIDITY_HASH)
     quote_sources = (case.sources[0], 'https://avalanche-mainnet.gateway.tenderly.co') if settled else case.sources
+    replay_digest = hashlib.sha256()
+    recorded = lfj_recorded_state(replay_path, case.quote_hash, digest=replay_digest) if replay_path else None
+    if recorded is not None and not mixed and not settled:
+        # Only the indexed reader requests this implementation's TreeUint24 root.
+        # Detect an omitted mode switch before the legacy proxy can fetch live state.
+        root = rpc_request_key('eth_getStorageAt', [
+            LFJ_POOL['id'], '0x8', dict(blockHash=case.quote_hash, requireCanonical=True)])
+        require((root in recorded) == tree_replay, 'LFJ_TREE_REPLAY_MODE_MISMATCH')
     reference = checked_reference(case, quote_sources, lambda block, endpoint: lfj_reference(endpoint, block, mixed))
     token = secrets.token_urlsafe(32)
     parser_port, router_port = free_port(), free_port()
     parser, router = f'http://127.0.0.1:{parser_port}', f'http://127.0.0.1:{router_port}'
     base = dict(key=case.chain, owner_service='chain-parser-go', assignment_version=1,
                 genesis_hash=case.genesis, confirmation_tag='finalized' if settled else 'safe', auto_reorg_window=8)
-    recorded = lfj_recorded_state(replay_path, case.quote_hash) if replay_path else None
-    recorded_sources = {case.sources[0]: recorded}
+    # Both parser transports must use the same retained state on failover.
+    # The contract amounts above are independently read from both live RPCs.
+    recorded_sources = dict.fromkeys(case.sources, recorded) if tree_replay else {case.sources[0]: recorded}
+    missing = threading.Event() if tree_replay else None
     head = case.quote_height
     if settled:
         head = LFJ_SETTLED_WINDOW[0][1]
@@ -1859,7 +1881,9 @@ def run_lfj_quote(out, parser_binary, router_binary, replay_path=None, *, mixed=
                                prefetch_bulk_receipts=(False, True))
         recorded_sources = prefetch_receipts(receipt_case)
     with ExitStack() as stack:
-        readers = [proxy(stack, endpoint, lambda: head, recorded_sources.get(endpoint)) for endpoint in case.sources]
+        readers = [proxy(stack, endpoint, lambda: head, recorded_sources.get(endpoint),
+                         offline_methods=LFJ_STATE_METHODS if tree_replay else (), offline_miss=missing)
+                   for endpoint in case.sources]
         parser_cfg = config_for('chain-parser-go', out / 'parser', token, parser_port)
         parser_cfg['history']['enabled'] = False
         parser_cfg['journal'].update(poll_interval_ms=5000, request_timeout_ms=60000)
@@ -1889,6 +1913,11 @@ def run_lfj_quote(out, parser_binary, router_binary, replay_path=None, *, mixed=
         quotes = check_lfj_quotes(router, token, case, reference)
         report = dict(block=case.quote_height, **quotes,
                       quote_reference_source_count=len(quote_sources), recorded_state_calls=len(recorded or {}))
+        if tree_replay:
+            require(not missing.is_set(), 'LFJ_TREE_REPLAY_MISS')
+            report.update(bin_read_tree=True, bin_read_multicall=True, recorded_state_source_count=1,
+                          recorded_state_sha256=replay_digest.hexdigest(), startup_seconds=startup_seconds,
+                          quote_reference_hosts_sha256=factory_source_hosts(quote_sources))
         if lfj_v21_state_proof:
             report['lfj_v21_state_proof'] = True
             report['dedicated_proof_rpc'] = bool(proof_rpc)

@@ -38,6 +38,8 @@ type publicLfjLiquidity struct {
 	height   uint64
 	hash     string
 	reserves [2]domain.Amount
+	bins     int
+	digest   string
 }
 
 func TestPublicEthereumFactoryAdmission(t *testing.T) {
@@ -185,13 +187,8 @@ func TestPublicPolygonFactoryAdmission(t *testing.T) {
 		}})
 }
 
-func TestPublicAvalancheLfjV21FactoryAdmission(t *testing.T) {
-	if os.Getenv("XONE_PUBLIC_EVM_FACTORY") != "1" {
-		t.Skip("requires live Avalanche C-Chain RPC")
-	}
-	chain, genesis := "evm:43114", "0x31ced5b9beb7f8782b014660da0cb18cc409f121f408186886e1ca3e8eeca96b"
-	endpoints := []string{"docs-demo.avalanche-mainnet.quiknode.pro/ext/bc/C/rpc", "api.avax.network/ext/bc/C/rpc"}
-	sample := publicFactorySample{
+func avalancheLfjSample(indexed bool) publicFactorySample {
+	return publicFactorySample{
 		deployment: config.FactoryDeployment{
 			Address: "0x8e42f2f4101563bf679975178e880fd87d3efd4e", Version: ingest.LfjV21Factory,
 			ProvenanceID: "lfj-v21-avalanche-original", FactoryCodeSHA256: "229e8c0acf88aedd83d54f83ab3f88600a103dc82f00f4b7e6a4989379a023b6",
@@ -199,7 +196,7 @@ func TestPublicAvalancheLfjV21FactoryAdmission(t *testing.T) {
 			PoolImplementationCodeSHA256: "4aee3bec3110018e4fcfb94dff0855577520c1a4d18a03ac5aeade434368d55c",
 			Since:                        29154475,
 			MaxSteps:                     8192,
-			Lfj: &config.LfjDiscoveryConfig{MaxBins: 4096, TokenCodeSHA256: map[string]string{
+			Lfj: &config.LfjDiscoveryConfig{BinReadTree: indexed, BinReadMulticall: indexed, MaxBins: 4096, TokenCodeSHA256: map[string]string{
 				"0xb31f66aa3c1e785363f0875a1b74e27b85fd66c7": "cf07f3aad9dd1b07fe152671800a0e0aaf0ee5b6ff79f22e99a1bd2af30ddf7b",
 				"0xb97ef9ef8734c71904d8002f8b6bc66dd9c48a6e": "ccab4c280b0a8e99df4bf4e2e5032339dd13caf00a881dafaed08a91fef6041b",
 			}},
@@ -212,9 +209,83 @@ func TestPublicAvalancheLfjV21FactoryAdmission(t *testing.T) {
 		liquidity: &publicLfjLiquidity{
 			height: 29155735, hash: "0x280da44631e42c808643ce14a6e3fef90571dc942ea5531219aa0debfd8ad24a",
 			reserves: [2]domain.Amount{"35346534653465345948", "2799999965"},
+			// The previous link-by-link replay committed the generation-2
+			// catalog anchor and complete domain.Pool via catalogPoolStateDigest.
+			bins: 121, digest: "0x3137bcb1c2fc9a58c39cf33679cd70675b7d4faf0a8bb615243cadf01be57c2c",
 		},
 	}
-	if os.Getenv("XONE_LFJ_MIXED_WINDOW") == "1" {
+}
+
+func lfjFactoryIndexed(mixed bool, capture, setting string, configured bool) (bool, error) {
+	if mixed {
+		// Mixed-window diagnostics have their own multicall switch.
+		return false, nil
+	}
+	if !configured {
+		// Preserve the link-by-link requests expected by existing replay consumers.
+		return capture == "", nil
+	}
+	switch setting {
+	case "0":
+		return false, nil
+	case "1":
+		return true, nil
+	default:
+		return false, fmt.Errorf("XONE_LFJ_BIN_TREE must be 0 or 1")
+	}
+}
+
+func TestFactoryRPCLfjIndexSelection(t *testing.T) {
+	for _, tc := range []struct {
+		name, capture, setting string
+		configured, mixed      bool
+		indexed, invalid       bool
+	}{
+		{name: "default", indexed: true},
+		{name: "legacy-capture", capture: "trace"},
+		{name: "indexed-capture", capture: "trace", setting: "1", configured: true, indexed: true},
+		{name: "legacy-explicit", setting: "0", configured: true},
+		{name: "legacy-capture-explicit", capture: "trace", setting: "0", configured: true},
+		{name: "mixed", setting: "1", configured: true, mixed: true},
+		{name: "mixed-capture", capture: "trace", mixed: true},
+		{name: "empty", configured: true, invalid: true},
+		{name: "unknown", setting: "2", configured: true, invalid: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			indexed, err := lfjFactoryIndexed(tc.mixed, tc.capture, tc.setting, tc.configured)
+			if (err != nil) != tc.invalid || indexed != tc.indexed {
+				t.Fatalf("indexed=%t err=%v", indexed, err)
+			}
+		})
+	}
+}
+
+func TestFactoryRPCLfjReadModes(t *testing.T) {
+	for _, indexed := range []bool{false, true} {
+		sample := avalancheLfjSample(indexed)
+		pool, ok := sample.deployment.LfjPool(sample.pool, "0xb31f66aa3c1e785363f0875a1b74e27b85fd66c7",
+			"0xb97ef9ef8734c71904d8002f8b6bc66dd9c48a6e", sample.binStep)
+		if !ok || pool.Lfj == nil || !pool.Lfj.ParallelBinTraversal ||
+			pool.Lfj.BinReadTree != indexed || pool.Lfj.BinReadMulticall != indexed {
+			t.Fatalf("unexpected LFJ discovery configuration for indexed=%t", indexed)
+		}
+	}
+}
+
+func TestPublicAvalancheLfjV21FactoryAdmission(t *testing.T) {
+	if os.Getenv("XONE_PUBLIC_EVM_FACTORY") != "1" {
+		t.Skip("requires live Avalanche C-Chain RPC")
+	}
+	chain, genesis := "evm:43114", "0x31ced5b9beb7f8782b014660da0cb18cc409f121f408186886e1ca3e8eeca96b"
+	endpoints := []string{"docs-demo.avalanche-mainnet.quiknode.pro/ext/bc/C/rpc", "api.avax.network/ext/bc/C/rpc"}
+	mixed := os.Getenv("XONE_LFJ_MIXED_WINDOW") == "1"
+	setting, configured := os.LookupEnv("XONE_LFJ_BIN_TREE")
+	indexed, err := lfjFactoryIndexed(mixed, os.Getenv("XONE_LFJ_RPC_CAPTURE"), setting, configured)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sample := avalancheLfjSample(indexed)
+	if mixed {
 		t.Run("mixed-window-state", func(t *testing.T) {
 			const height = 33000000
 			const blockHash = "0xbb88edda33c3cbb82b5e6d48b844ccd20e8ce80d854bcc7cf41279ebe103765f"
@@ -575,9 +646,11 @@ func testPublicFactoryAdmission(t *testing.T, chain, genesis string, endpoints [
 						later := ingest.CatalogAnchor{Chain: chain, Height: liquid.height, Hash: liquid.hash, Generation: 2}
 						laterFence := fence
 						laterFence.Generation = later.Generation
+						start := time.Now()
 						if err := restored.Revalidate(ctx, later, laterFence); err != nil {
-							t.Fatal("revalidate after liquidity:", err)
+							t.Fatalf("revalidate after liquidity indexed=%t elapsed=%s: %v", sample.deployment.Lfj.BinReadTree, time.Since(start), err)
 						}
+						elapsed := time.Since(start)
 						next := restored.CatalogSnapshot(namespace)
 						if !next.Ready || next.Anchor != later || next.Fence != laterFence || len(next.Entries) != 1 {
 							t.Fatal("liquid pool missing from current catalog:", next.LastError)
@@ -599,12 +672,15 @@ func testPublicFactoryAdmission(t *testing.T, chain, genesis string, endpoints [
 							}
 						}
 						digest := entry.Admission.StateDigest
+						if len(state.Bins) != liquid.bins || digest != liquid.digest {
+							t.Fatalf("liquid bins=%d state=%s, want bins=%d state=%s", len(state.Bins), digest, liquid.bins, liquid.digest)
+						}
 						if firstLiquidityDigest == "" {
 							firstLiquidityDigest = digest
 						} else if digest != firstLiquidityDigest {
 							t.Fatalf("liquid state digest = %s, want %s", digest, firstLiquidityDigest)
 						}
-						t.Logf("liquid pool=%s block=%d bins=%d state=%s", sample.pool, liquid.height, len(state.Bins), digest)
+						t.Logf("liquid pool=%s block=%d bins=%d state=%s indexed=%t elapsed=%s", sample.pool, liquid.height, len(state.Bins), digest, sample.deployment.Lfj.BinReadTree, elapsed)
 					}
 					validated++
 				})
