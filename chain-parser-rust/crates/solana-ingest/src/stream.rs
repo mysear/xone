@@ -1976,6 +1976,9 @@ impl FrameWal {
             return Err(err("STREAM_WAL_REOPEN_REQUIRED"));
         }
         self.validate_cursor(cursor)?;
+        self.persist_checkpoint(cursor)
+    }
+    fn persist_checkpoint(&mut self, cursor: &WalCursor) -> Result<()> {
         if cursor.sequence < self.cursor.sequence {
             return Err(err("STREAM_WAL_CURSOR_REGRESSION"));
         }
@@ -2001,7 +2004,12 @@ impl FrameWal {
         {
             return Err(err("STREAM_OWNER_WAL_BINDING"));
         }
-        self.checkpoint(&proof.cursor)
+        // read() already checked this non-zero sequence, decoded the frame
+        // and matched its full cursor above, under the same exclusive borrow.
+        if self.poisoned {
+            return Err(err("STREAM_WAL_REOPEN_REQUIRED"));
+        }
+        self.persist_checkpoint(&proof.cursor)
     }
     /// Complete deterministic replay, with exact original session and generation.
     /// The callback must use Admission::Replay. A saved processing cursor is only

@@ -464,6 +464,16 @@ pub fn restore_snapshot(
     record: &CapturedFrame,
     cfg: &YellowstoneConfig,
 ) -> Result<Snapshot> {
+    restore_with_source(chain, bank, timestamp_ms, record, cfg).map(|(snapshot, _)| snapshot)
+}
+
+pub(crate) fn restore_with_source(
+    chain: &Chain,
+    bank: &CommittedBank,
+    timestamp_ms: u64,
+    record: &CapturedFrame,
+    cfg: &YellowstoneConfig,
+) -> Result<(Snapshot, ManifestRecoverySource)> {
     let source = ManifestRecoverySource::from_committed(
         chain,
         bank,
@@ -476,5 +486,5 @@ pub fn restore_snapshot(
     source
         .verify_complete(chain)
         .map_err(|e| err(&e.to_string()))?;
-    rpc::snapshot_from_bank(chain, bank, timestamp_ms)
+    Ok((rpc::snapshot_from_bank(chain, bank, timestamp_ms)?, source))
 }

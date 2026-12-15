@@ -1816,6 +1816,9 @@ impl Parser {
                         })
                     };
                     finalized_block_deadline = None;
+                    if !planned_handoff || published_in_session {
+                        self.stream_update(&chain.key, |s| s.phase = "VALIDATING_BANK".into());
+                    }
                     let _actor = self.chain_actors[&chain.key].lock().await;
                     if *stop.borrow() {
                         return Ok(());
@@ -1913,14 +1916,7 @@ impl Parser {
                     let material=ScopeMaterial{chain:admitted.clone(),bank:full,
                         intermediate_parents: std::mem::take(&mut intermediate_parents),
                         parent_account_state,receipt:record.clone(),timestamp_ms:proof.manifest.timestamp_ms,source:String::new(),session_payload_bytes};
-                    let subset=Self::bank_subset(&material,&target)?;
-                    let mut snapshot = crate::manifest_recovery::restore_snapshot(
-                        &target,
-                        &subset,
-                        proof.manifest.timestamp_ms,
-                        &record,
-                        cfg,
-                    )?;
+                    let (mut snapshot, verified) = self.verified_scope(&target, material.clone())?;
                     let evidence = StreamEvidence {
                         version: 1,
                         kind: "YELLOWSTONE_INDEPENDENT_VERSIONED_BANK".into(),
@@ -2026,12 +2022,18 @@ impl Parser {
                         }
                     };
                     let mut material=material;material.source=snapshot.source.clone();
-                    if self.commit_snapshot(&target, snapshot, false, Some(material.clone())).await? {
+                    if !planned_handoff || published_in_session {
+                        self.stream_update(&chain.key, |s| s.phase = "PUBLISHING_BANK".into());
+                    }
+                    if self.commit_snapshot(&target, snapshot, false, Some(verified)).await? {
                         replay_sufficient = false;
                     }
                     *self.ingest_refs[&chain.key].lock().map_err(|_|err("SOURCE_REFS_LOCK"))? = proofs.values().flat_map(|pending|[pending.proof.manifest.bank.blockhash.clone(),pending.proof.manifest.parent.blockhash.clone()]).collect();
                     // Checkpoint belongs to the committed owner state. Failed or
                     // ambiguous checkpoints force revocation and a new session.
+                    if !planned_handoff || published_in_session {
+                        self.stream_update(&chain.key, |s| s.phase = "CHECKPOINTING_BANK".into());
+                    }
                     let committed_wal=self.stores[&chain.key].lock().map_err(|_|err("STATE_LOCK_POISONED"))?.committed_wal()?;
                     if committed_wal.wal_generation != record.wal_generation
                         || committed_wal.session_id != record.frame.source.session_id

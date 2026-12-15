@@ -291,3 +291,12 @@ at 500 ms intervals. Inspect `prewarm.jsonl` for completed samples,
 the journal evidence. Every successful observation must match its commit.
 The old scope must quote at two or more distinct slots. A passing handoff
 alone does not establish uninterrupted service.
+
+Each sample records the Parser phase, WAL generation, cursors and Bank slots
+around the baseline, options and quote requests. Compare `before_baseline`
+and `after_baseline` with `before_quote` and `after_quote`. These are separate
+observations. The Router polls independently and can lag the Parser.
+During normal publication, `VALIDATING_BANK`, `PUBLISHING_BANK` and
+`CHECKPOINTING_BANK` distinguish local work from the finalized witness RPC.
+The first planned handoff keeps its existing readiness checks while the
+incoming subscription prepares its first publication.

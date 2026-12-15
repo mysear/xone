@@ -377,6 +377,35 @@ async fn rust_slow_rpc_allows_peer_start_and_commit_and_bounds_pending_work() {
     }
 }
 
+// Only inspect the evidence after a failure. Reading WAL status on the hot
+// path would compete with the very writes these wall-clock tests measure.
+fn budget_failure(
+    parser: &Parser,
+    chain: &Chain,
+    provider: &Provider,
+    started: std::time::Instant,
+) -> String {
+    let elapsed = started.elapsed();
+    let pending = parser
+        .pending_starts
+        .lock()
+        .unwrap()
+        .get(&chain.key)
+        .cloned();
+    let wal = parser.source_wals[&chain.key].status();
+    let selection = parser
+        .baseline_selections
+        .get(&chain.key)
+        .map(|s| s.status());
+    format!(
+        "chain={} elapsed={elapsed:?} budget_ms={:?} pending={pending:?} genesis_calls={} account_reads={} wal={wal:?} selection={selection:?}",
+        chain.key,
+        chain.baseline_attempt_budget_ms,
+        provider.genesis_calls.load(Ordering::Acquire),
+        provider.account_reads.load(Ordering::Acquire),
+    )
+}
+
 #[tokio::test]
 async fn baseline_attempt_budget_is_per_chain_and_renews_on_retry() {
     let (mut slow, paused, slow_task) = provider("budget-slow", 3, 70).await;
@@ -404,9 +433,16 @@ async fn baseline_attempt_budget_is_per_chain_and_renews_on_retry() {
         .is_empty());
     paused.fault.store(0, Ordering::Release);
     paused.resume.add_permits(1);
+    let started = std::time::Instant::now();
     parser.tick().await;
     assert_eq!(parser.current(&peer.key).unwrap(), before);
-    assert_eq!(parser.current(&slow.key).unwrap().reference.online_generation, 1);
+    let recovered = parser.current(&slow.key).unwrap_or_else(|e| {
+        panic!(
+            "retry failed: {e:?} {}",
+            budget_failure(&parser, &slow, &paused, started)
+        )
+    });
+    assert_eq!(recovered.reference.online_generation, 1);
     assert!(!parser.pending_start(&slow.key));
     parser.close().await;
     slow_task.abort();
@@ -877,11 +913,19 @@ async fn baseline_rpc_selection_promoted_backup_can_exceed_half_the_budget() {
     let id = crate::rpc::source_fingerprint(&chain.rpc_urls[1]);
     for slot in 106..=108 {
         healthy.slot.store(slot, Ordering::Release);
-        if slot == 106 {
-            parser.start().await.unwrap();
+        let started = std::time::Instant::now();
+        let attempt = if slot == 106 {
+            parser.start().await
         } else {
-            parser.reanchor(&chain, false).await.unwrap();
-        }
+            parser.reanchor(&chain, false).await
+        };
+        attempt.unwrap_or_else(|e| {
+            panic!(
+                "slot {slot} failed: {e:?} offline_calls={} {}",
+                offline.unavailable_calls.load(Ordering::Acquire),
+                budget_failure(&parser, &chain, &healthy, started),
+            )
+        });
         let reads = slot - 105;
         let block = parser.current(&chain.key).unwrap().reference.block;
         assert_eq!(block.number_or_slot, slot);

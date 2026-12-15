@@ -169,7 +169,9 @@ fn availability(rows: &[Value], key: &str) -> Value {
     json!({"failed":failed,"samples":rows.len(),"failure_runs":runs})
 }
 
-async fn probe(router: &Router, request: &Value, row: &mut Value) {
+async fn probe(router: &Router, request: &Value, row: &mut Value, stream: impl Fn() -> Value) {
+    row["before_options"] = stream();
+    let options_start = Instant::now();
     let options: Value = router
         .client
         .get(format!("{}/v1/quote-options", router.url))
@@ -181,9 +183,11 @@ async fn probe(router: &Router, request: &Value, row: &mut Value) {
         .json()
         .await
         .unwrap();
+    row["options_ms"] = json!(options_start.elapsed().as_millis());
     let state = &options["chains"][0];
     row["router_ready"] = json!(state["ready"].as_bool().unwrap());
     row["router_ref"] = state["snapshotRef"].clone();
+    row["before_quote"] = stream();
     let start = Instant::now();
     let response = router
         .client
@@ -194,6 +198,8 @@ async fn probe(router: &Router, request: &Value, row: &mut Value) {
         .unwrap();
     let status = response.status().as_u16();
     let body: Value = response.json().await.unwrap();
+    row["quote_ms"] = json!(start.elapsed().as_millis());
+    row["after_quote"] = stream();
     match status {
         200 => {
             assert_eq!(body["estimateOnly"], true);
@@ -207,7 +213,6 @@ async fn probe(router: &Router, request: &Value, row: &mut Value) {
         }
         _ => panic!("unexpected prewarm quote: {status} {body}"),
     }
-    row["quote_ms"] = json!(start.elapsed().as_millis());
     row["http_status"] = json!(status);
     row["quoted"] = json!(status == 200);
     row["response"] = body;
@@ -355,12 +360,32 @@ pub(super) async fn check(
     let mut parser_errors = BTreeMap::<String, usize>::new();
     let mut samples = fs::File::create_new(output.join("prewarm.jsonl")).unwrap();
     let mut last_parser = old.clone();
+    // Bound each request with local observations only. A phase change can
+    // still occur between observations. Never infer readiness from them.
+    let stream = || {
+        let Ok(s) = parser.stream_status(&chain.key) else {
+            return Value::Null;
+        };
+        json!({
+            "elapsed_ms": start.elapsed().as_millis(),
+            "phase": s.phase,
+            "wal_generation": s.wal_generation,
+            "session_committed": s.session_committed,
+            "captured_cursor": s.captured_cursor,
+            "committed_cursor": s.committed_cursor,
+            "received_bank_slot": s.received_bank_slot,
+            "complete_bank_slot": s.complete_bank_slot,
+            "published_bank_slot": s.published_bank_slot,
+        })
+    };
     let after = tokio::time::timeout(Duration::from_secs(120), async {
         let mut interval = tokio::time::interval(Duration::from_millis(500));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             interval.tick().await;
             let mut row = json!({"elapsed_ms":start.elapsed().as_millis()});
+            row["before_baseline"] = stream();
+            let baseline_start = Instant::now();
             let response = rpc
                 .http
                 .get(format!("{base}/baseline"))
@@ -369,6 +394,8 @@ pub(super) async fn check(
                 .unwrap();
             let status = response.status().as_u16();
             let snapshot: Value = response.json().await.unwrap();
+            row["baseline_ms"] = json!(baseline_start.elapsed().as_millis());
+            row["after_baseline"] = stream();
             row["parser_status"] = json!(status);
             row["parser_ready"] = json!(status == 200);
             if status == 200 {
@@ -406,7 +433,7 @@ pub(super) async fn check(
                     .or_default() += 1;
                 row["parser_error"] = snapshot;
             }
-            probe(router, request, &mut row).await;
+            probe(router, request, &mut row, &stream).await;
             // Keep all completed samples even if a later HTTP request,
             // invariant or the overall handoff deadline fails.
             use std::io::Write;

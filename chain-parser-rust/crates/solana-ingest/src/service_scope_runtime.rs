@@ -19,6 +19,17 @@ pub(super) struct ScopeMaterial {
     pub source: String,
     pub session_payload_bytes: Option<u64>,
 }
+// The source is built and verified on the exact immutable subset used by the
+// decoder. Only this module can construct the pair used for publication.
+pub(super) struct VerifiedScope {
+    material: ScopeMaterial,
+    source: ManifestRecoverySource,
+}
+impl VerifiedScope {
+    pub(super) fn material(&self) -> &ScopeMaterial {
+        &self.material
+    }
+}
 struct PublishRequest {
     cancel: Cancellation,
     job: ScopeJob,
@@ -87,12 +98,25 @@ impl Parser {
             transactions: bank.transactions.clone(),
         })
     }
+    pub(super) fn verified_scope(
+        &self,
+        chain: &Chain,
+        material: ScopeMaterial,
+    ) -> Result<(Snapshot, VerifiedScope)> {
+        let cfg = self.config.config.yellowstone.get(&chain.key)
+            .ok_or_else(|| err("SCOPE_STREAM_CONFIG"))?;
+        let subset = Self::bank_subset(&material, chain)?;
+        let (snapshot, source) = crate::manifest_recovery::restore_with_source(
+            chain, &subset, material.timestamp_ms, &material.receipt, cfg,
+        )?;
+        Ok((snapshot, VerifiedScope { material, source }))
+    }
     pub(super) fn prepare_cached_scope(
         &self,
         original: &Chain,
         ids: &[String],
         deadline: Option<tokio::time::Instant>,
-    ) -> Result<(Chain, Snapshot, ScopeMaterial)> {
+    ) -> Result<(Chain, Snapshot, VerifiedScope)> {
         super::check_scope_budget(deadline)?;
         let material = self
             .certified
@@ -133,8 +157,8 @@ impl Parser {
                 );
             }
         }
-        let bank = Self::bank_subset(&material, &target)?;
-        let mut snapshot = crate::rpc::snapshot_from_bank(&target, &bank, material.timestamp_ms)?;
+        let (mut snapshot, verified) = self.verified_scope(&target, material)?;
+        let material = verified.material();
         let published = self.stores[&original.key]
             .lock()
             .map_err(|_| err("STATE_LOCK_POISONED"))?
@@ -146,7 +170,7 @@ impl Parser {
         snapshot.source = material.source.clone();
         snapshot.history_gaps = published.history_gaps;
         snapshot.history_gap_archive = published.history_gap_archive;
-        Ok((target, snapshot, material))
+        Ok((target, snapshot, verified))
     }
 
     // Called under the original actor and only before a publication starts.
@@ -302,9 +326,10 @@ impl Parser {
         &self,
         chain: &Chain,
         snapshot: Snapshot,
-        material: ScopeMaterial,
+        verified: VerifiedScope,
         mut writer: Option<&mut Writer>,
     ) -> Result<()> {
+        let VerifiedScope { material, mut source } = verified;
         if material.chain.key != chain.key || material.chain.genesis_hash != chain.genesis_hash {
             return Err(err("SCOPE_SOURCE_CHAIN_CHANGED"));
         }
@@ -386,17 +411,6 @@ impl Parser {
             .await
             .map_err(|_| err("SCOPE_WORKER_JOIN"))?
             .map_err(scope_error)?;
-        let subset = Self::bank_subset(&material, chain)?;
-        let mut source = ManifestRecoverySource::from_committed(
-            chain,
-            &subset,
-            material.timestamp_ms,
-            &material.receipt,
-            cfg.max_stream_bytes as u64,
-            100,
-        )
-        .map_err(scope_error)?;
-        source.verify_complete(chain).map_err(scope_error)?;
         source.estimates = self.scope_timing.restore_estimates(
             &snapshot.reference, &material.receipt.frame.source.source_id,
         );

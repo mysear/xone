@@ -442,6 +442,78 @@ async fn last_authority_io_rechecks_receipt_session() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn verified_scope_rejects_incomplete_receipts_and_missing_accounts() {
+    let mut h = Harness::new().await;
+    let parser = Parser::new(h.cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    let c = h.connection().await;
+    h.save_manifest(&h.manifest(&c, 100));
+    h.send_block(&c, 100, true).await;
+    wait(&parser, |s| s.phase == "LIVE").await;
+    let key = "solana:localnet";
+    let mut material = parser.certified.lock().unwrap()[key].clone();
+    let chain = &h.cfg.config.chains[0];
+    let (snapshot, _) = parser.verified_scope(chain, material.clone()).unwrap();
+    assert_eq!(snapshot.reference.block.number_or_slot, 100);
+    let mut invalid = material.clone();
+    invalid.receipt.cursor.sequence = 0;
+    assert!(parser.verified_scope(chain, invalid).is_err());
+    let mut subset = Parser::bank_subset(&material, chain).unwrap();
+    subset.accounts.clear();
+    material.bank = std::sync::Arc::new(subset);
+    assert!(parser.verified_scope(chain, material).is_err());
+    parser.close().await;
+}
+
+#[test]
+fn owner_checkpoint_requires_exact_unreversed_frame() {
+    let dir = Temp::new();
+    let chain = "solana:localnet";
+    let limits = FrameWalLimits {
+        max_frame_bytes: 4096,
+        max_total_bytes: 16_384,
+        max_records: 8,
+    };
+    let mut wal = FrameWal::open(&dir.0, chain, limits).unwrap();
+    let mut capture = |sequence| {
+        wal.capture(RawFrame {
+            source: SourceSession { source_id: "source".into(), session_id: "session".into() },
+            sequence,
+            receive_timestamp_ms: sequence,
+            protobuf: vec![1, 2, 3],
+        }).unwrap()
+    };
+    let first = capture(1);
+    let second = capture(2);
+    let mut proof = crate::owner_scope::CommittedWal {
+        chain: chain.into(),
+        source_id: "source".into(),
+        session_id: "session".into(),
+        wal_generation: wal.generation(),
+        cursor: WalCursor::start(),
+        bank: BankId { slot: 100, bank_id: 100 },
+        blockhash: "bank".into(),
+        commit_id: "owner".into(),
+        finalized_witness: None,
+    };
+    assert!(wal.commit_checkpoint(&proof).is_err());
+    proof.cursor = second.clone();
+    proof.cursor.record_sha256 = first.record_sha256.clone();
+    assert_eq!(wal.commit_checkpoint(&proof).unwrap_err().0, "STREAM_OWNER_WAL_BINDING");
+    proof.cursor = second.clone();
+    proof.wal_generation += 1;
+    assert_eq!(wal.commit_checkpoint(&proof).unwrap_err().0, "STREAM_OWNER_WAL_BINDING");
+    assert_eq!(wal.recovery_cursor(), WalCursor::start());
+    proof.wal_generation = wal.generation();
+    wal.commit_checkpoint(&proof).unwrap();
+    proof.cursor = first;
+    assert_eq!(wal.commit_checkpoint(&proof).unwrap_err().0, "STREAM_WAL_CURSOR_REGRESSION");
+    drop(wal);
+    let reopened = FrameWal::open(&dir.0, chain, limits).unwrap();
+    assert_eq!(reopened.recovery_cursor(), second);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn scope_metrics_recheck_live_receipt_and_catalog_at_same_slot() {
     let mut h = Harness::new().await;
     let parser = Parser::new(h.cfg.clone()).unwrap();

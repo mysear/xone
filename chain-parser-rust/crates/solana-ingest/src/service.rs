@@ -954,7 +954,7 @@ impl Parser {
         chain: &Chain,
         mut snapshot: Snapshot,
         startup: bool,
-        scope: Option<ScopeMaterial>,
+        scope: Option<scope_runtime::VerifiedScope>,
     ) -> Result<bool> {
         self.check_startup_open()?;
         let max_history_gaps = if scope.is_some() {
@@ -991,7 +991,8 @@ impl Parser {
                 if let Some((_, _, archive)) = active.committed_floor_evidence() {
                     snapshot.history_gap_archive = archive.cloned();
                 }
-                if let Some(material) = &scope {
+                if let Some(verified) = &scope {
+                    let material = verified.material();
                     let parent = &material.bank.parent;
                     normal_stream::check_finalized_bank_position(
                         &snapshot.reference.block, parent, &material.intermediate_parents, &floor.block,

@@ -140,26 +140,40 @@ fn io(e: xone_domain::Error) -> ScopeError {
 fn db_lock(db: &Mutex<Store>) -> ScopeResult<MutexGuard<'_, Store>> {
     db.lock().map_err(|_| ScopeError::StoreClosed)
 }
+// The scope controller repeatedly reads the same ledger between durable
+// transitions. Cache one bounded decode per open store, never a readiness
+// verdict. Every read still requires the exact current RocksDB bytes.
+#[derive(Default)]
+pub(crate) struct LedgerDecode(Mutex<Option<(Vec<u8>, Ledger)>>);
+const MAX_DECODE_INPUT_BYTES: usize = 1024 * 1024;
+
 fn load(db: &Store) -> ScopeResult<Option<Ledger>> {
     if db.uncertain {
         return Err(ScopeError::StoreClosed);
     }
-    let value = db
-        .db
-        .get(KEY)
-        .map_err(|_| ScopeError::StoreCorrupt)?
-        .map(|raw| serde_json::from_slice::<Ledger>(&raw).map_err(|_| ScopeError::StoreCorrupt))
-        .transpose()?;
-    if value.as_ref().is_some_and(|v| {
-        v.version != 1
-            || !crate::scope::valid_fence(&v.fence)
-            || v.jobs
-                .iter()
-                .any(|(id, e)| *id != e.job.id || !valid_job_shape(&e.job))
-    }) {
+    let raw = db.db.get_pinned(KEY).map_err(|_| ScopeError::StoreCorrupt)?;
+    let mut cached = db.scope_decode.0.lock().map_err(|_| ScopeError::StoreClosed)?;
+    let Some(raw) = raw else {
+        *cached = None;
+        return Ok(None);
+    };
+    if let Some((bytes, ledger)) = cached.as_ref() {
+        if bytes.as_slice() == &*raw {
+            return Ok(Some(ledger.clone()));
+        }
+    }
+    *cached = None;
+    let ledger: Ledger = serde_json::from_slice(&raw).map_err(|_| ScopeError::StoreCorrupt)?;
+    if ledger.version != 1
+        || !crate::scope::valid_fence(&ledger.fence)
+        || ledger.jobs.iter().any(|(id, e)| *id != e.job.id || !valid_job_shape(&e.job))
+    {
         return Err(ScopeError::StoreCorrupt);
     }
-    Ok(value)
+    if raw.len() <= MAX_DECODE_INPUT_BYTES {
+        *cached = Some((raw.to_vec(), ledger.clone()));
+    }
+    Ok(Some(ledger))
 }
 fn encoded(l: &Ledger, max: u64) -> ScopeResult<Vec<u8>> {
     let b = serde_json::to_vec(l).map_err(|_| ScopeError::StoreCorrupt)?;
@@ -1618,6 +1632,58 @@ impl Store {
 #[cfg(test)]
 mod budget_tests {
     use super::*;
+
+    #[test]
+    fn ledger_decode_requires_exact_current_bytes_and_an_open_store() {
+        let path = std::env::temp_dir().join(format!(
+            "xone-ledger-decode-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        let mut db = Store::open(&path, "chain-parser-rust", 1).unwrap();
+        let mut row = serde_json::json!({
+            "version": 1, "max_bytes": 2000000, "session": db.scope_session, "until": 5000,
+            "fence": {
+                "chain_key": "solana:localnet", "chain_identity": "localnet",
+                "owner": "chain-parser-rust", "assignment": 1, "generation": 1,
+                "canonical_epoch": 1, "writer_epoch": 1,
+                "adapter_version": "adapter", "schema_version": "1"
+            },
+            "jobs": {}, "data": {}, "commits": {}, "intent": null
+        });
+        let save = |value: &serde_json::Value| {
+            db.db.put(KEY, serde_json::to_vec(value).unwrap()).unwrap();
+        };
+        save(&row);
+        let mut first = load(&db).unwrap().unwrap();
+        assert!(db.scope_decode.0.lock().unwrap().is_some());
+        first.demands.insert("new".into(), vec!["pool".into()]);
+        assert!(load(&db).unwrap().unwrap().demands.is_empty());
+
+        // Same length, different authority. A hit cannot skip the DB read.
+        row["until"] = serde_json::json!(4000);
+        save(&row);
+        assert_eq!(load(&db).unwrap().unwrap().until, 4000);
+        row["version"] = serde_json::json!(2);
+        save(&row);
+        assert!(matches!(load(&db), Err(ScopeError::StoreCorrupt)));
+        row["version"] = serde_json::json!(1);
+        row["demands"] = serde_json::json!({"large": ["x".repeat(MAX_DECODE_INPUT_BYTES)]});
+        save(&row);
+        assert!(load(&db).unwrap().is_some());
+        assert!(db.scope_decode.0.lock().unwrap().is_none());
+        row["demands"] = serde_json::json!({});
+        save(&row);
+        assert!(load(&db).unwrap().is_some());
+        db.db.delete(KEY).unwrap();
+        assert!(load(&db).unwrap().is_none());
+        save(&row);
+        assert!(load(&db).unwrap().is_some());
+        db.mark_uncertain();
+        assert!(matches!(load(&db), Err(ScopeError::StoreClosed)));
+        drop(db);
+        std::fs::remove_dir_all(path).unwrap();
+    }
 
     #[test]
     fn archive_handoff_detaches_active_references_durably_until_verified() {
