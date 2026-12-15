@@ -308,6 +308,7 @@ class QuoteWindowTest(unittest.TestCase):
             (215, shared_strategies, grid_probes, pair_strategies, TAIL_PROBES),
             (216, pair_strategies, grid_probes, shared_strategies, TAIL_PROBES),
             (217, pair_strategies, grid_probes, shared_strategies, TAIL_PROBES),
+            (218, pair_strategies, grid_probes, shared_strategies, TAIL_PROBES),
         ):
             limits["policyVersion"] = f"quote-search-policy/{revision}"
             if revision >= 211:
@@ -323,7 +324,7 @@ class QuoteWindowTest(unittest.TestCase):
                 if revision >= 216:
                     limits["sharedPairReserveSeeds"] = joint.PAIR_RESERVE_LIMITS
                 if revision >= 217:
-                    limits["sharedV2BranchTripleSeed"] = joint.BRANCH_TRIPLE_LIMITS
+                    limits["sharedV2BranchTripleSeed"] = joint.BRANCH_LIMITS_BY_POLICY[limits["policyVersion"]]
                 quality.update(costRanking=dict(version="xone-cost-unavailable-ranking/1",
                                                 costAdjustmentApplied=False), allocationSearch={})
                 quality["candidateSearch"].update(candidateLimitDropped=1, droppedLabels=0,
@@ -445,17 +446,23 @@ class QuoteWindowTest(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "sharedV2BranchTripleSeed"):
                         joint.audit_shared_search(self.quote)
                     del limits["sharedV2BranchTripleSeed"]
-                if revision == 217:
+                if revision >= 217:
                     seed = limits.pop("sharedV2BranchTripleSeed")
                     commit(*expected)
                     with self.assertRaisesRegex(ValueError, "sharedV2BranchTripleSeed"):
                         joint.audit_shared_search(self.quote)
                     for key, value in dict(maxAtoms=129, maxBranchHops=3, maxEstimates=8002,
-                                           maxProposals=True, extra=True).items():
+                                           maxProposals=True, maxExactOutAtoms=513,
+                                           maxExactOutEstimates=130305.0, extra=True).items():
                         limits["sharedV2BranchTripleSeed"] = dict(seed, **{key: value})
                         commit(*expected)
                         with self.subTest(field=key), self.assertRaisesRegex(ValueError, "sharedV2BranchTripleSeed"):
                             joint.audit_shared_search(self.quote)
+                    limits["sharedV2BranchTripleSeed"] = (joint.BRANCH_TRIPLE_LIMITS if revision == 218
+                                                          else joint.BRANCH_OUTPUT_LIMITS)
+                    commit(*expected)
+                    with self.assertRaisesRegex(ValueError, "sharedV2BranchTripleSeed"):
+                        joint.audit_shared_search(self.quote)
                     limits["sharedV2BranchTripleSeed"] = seed
         del limits["finalCandidateRetentionPolicy"]
         commit(*pair_strategies)
@@ -555,7 +562,7 @@ class QuoteWindowTest(unittest.TestCase):
                        budgetReasons=["FEE_PROBE_PATH_LIMIT"])
         quote = dict(searchPolicyLimits=limits, quality=quality)
         joint.audit_bounded_search(quote)
-        for version in range(211, 218):
+        for version in range(211, 219):
             for invalid in (None, 2, 3.0, True):
                 newer = dict(limits, policyVersion=f"quote-search-policy/{version}")
                 if invalid is not None:

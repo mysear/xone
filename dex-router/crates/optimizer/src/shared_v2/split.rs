@@ -12,6 +12,10 @@ pub const MAX_BRANCH_TRIPLE_ATOMS: usize = crate::MAX_SHARED_PAIR_ATOMS;
 pub const MAX_BRANCH_TRIPLE_HOPS: usize = 2;
 pub const MAX_BRANCH_TRIPLE_ESTIMATES: usize =
     (MAX_BRANCH_TRIPLE_ATOMS - 1) * (MAX_BRANCH_TRIPLE_ATOMS - 2) / 2;
+// The branches must fund the suffix input, which can exceed the user's output target.
+pub const MAX_BRANCH_TRIPLE_OUTPUT_ATOMS: usize = 512;
+pub const MAX_BRANCH_TRIPLE_OUTPUT_ESTIMATES: usize =
+    (MAX_BRANCH_TRIPLE_OUTPUT_ATOMS - 1) * (MAX_BRANCH_TRIPLE_OUTPUT_ATOMS - 2) / 2;
 pub const MAX_BRANCH_TRIPLE_PROPOSALS: usize = 1;
 
 fn split_count(parts: usize, branches: usize) -> usize {
@@ -110,10 +114,19 @@ pub(super) fn branches_share_pool(branches: &[&[Edge]]) -> bool {
 
 /// Only called for a disjoint fork after the ordinary branch search. Avoid
 /// repeating its exhaustive integer grid when every positive split fit.
-pub(super) fn triple_total(amount: &BigUint, branches: &[&[Edge]]) -> Option<usize> {
+pub(super) fn triple_total(
+    amount: &BigUint,
+    branches: &[&[Edge]],
+    exact_out: bool,
+) -> Option<usize> {
     let total = amount.to_usize()?;
+    let limit = if exact_out {
+        MAX_BRANCH_TRIPLE_OUTPUT_ATOMS
+    } else {
+        MAX_BRANCH_TRIPLE_ATOMS
+    };
     (branches.len() == 3
-        && (3..=MAX_BRANCH_TRIPLE_ATOMS).contains(&total)
+        && (3..=limit).contains(&total)
         && split_count(total, 3) > BRANCH_EVALUATIONS / 3 - 1
         && branches.iter().all(|path| (1..=MAX_BRANCH_TRIPLE_HOPS).contains(&path.len())))
         .then_some(total)
@@ -132,7 +145,9 @@ pub(super) fn triple_seed(
         if !can_continue() {
             return None;
         }
-        prices.push(crate::search::independent_v2_prices(state, branch, quantity, total - 2)?);
+        prices.push(crate::search::independent_v2_prices(
+            state, branch, quantity, total - 2, can_continue,
+        )?);
     }
     let mut best = None;
     for a in 1..total - 1 {
@@ -141,6 +156,9 @@ pub(super) fn triple_seed(
         }
         let Some(first) = prices[0][a] else { continue };
         for b in 1..total - a {
+            if b % 128 == 0 && !can_continue() {
+                return None;
+            }
             let c = total - a - b;
             let (Some(second), Some(third)) = (prices[1][b], prices[2][c]) else { continue };
             let Some(sum) = first.checked_add(second).and_then(|n| n.checked_add(third)) else {
@@ -356,6 +374,25 @@ pub(super) fn refine(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn triple_limits_apply_to_branch_units_by_direction() {
+        let edges = ["a", "b", "c"].map(|id| Edge {
+            orca_two_hop: false,
+            pool_id: id.into(),
+            protocol: "uniswap-v2-complete".into(),
+            zero_for_one: true,
+            from_token: None,
+            to: "out".into(),
+        });
+        let branches = edges.each_ref().map(std::slice::from_ref);
+        for (out, limit, estimates) in [(false, 128usize, 8001), (true, 512, 130305)] {
+            assert_eq!(triple_total(&limit.into(), &branches, out), Some(limit));
+            assert_eq!(triple_total(&(limit + 1).into(), &branches, out), None);
+            assert_eq!(split_count(limit, 3), estimates);
+        }
+        assert_eq!(triple_total(&(BigUint::one() << 200usize), &branches, true), None);
+    }
 
     #[test]
     fn branch_grids_report_only_capacity_limited_resolution() {

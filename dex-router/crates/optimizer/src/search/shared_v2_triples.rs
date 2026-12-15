@@ -126,6 +126,7 @@ pub(crate) fn independent_v2_prices(
     path: &[Edge],
     quantity: Quantity,
     max_units: usize,
+    can_continue: &dyn Fn() -> bool,
 ) -> Option<Vec<Option<u128>>> {
     let mut steps = path.iter()
         .map(|edge| Step::from_pool(pools.get(&edge.pool_id)?, edge, false))
@@ -133,9 +134,15 @@ pub(crate) fn independent_v2_prices(
     if matches!(quantity, Quantity::Output) {
         steps.reverse();
     }
-    Some((0..=max_units)
-        .map(|units| steps.iter().try_fold(units as u128, |n, step| step.exchange(n, quantity)))
-        .collect())
+    let mut prices = Vec::with_capacity(max_units + 1);
+    prices.push(None);
+    for units in 1..=max_units {
+        if units % 128 == 0 && !can_continue() {
+            return None;
+        }
+        prices.push(steps.iter().try_fold(units as u128, |n, step| step.exchange(n, quantity)));
+    }
+    Some(prices)
 }
 
 fn rank<const N: usize>(

@@ -195,19 +195,30 @@ fn disjoint_triples_replay_integer_winners_on_both_sides_of_the_common_pool() {
             assert_eq!(prior_stats.branch_evaluations + 3, stats.branch_evaluations);
         }
     }
-    let proposals = [(36, 19), (33, 21), (34, 18)].map(|(via, units)| exact_out::ExactOutProposal {
-        edges: path(via, true, units).edges,
-        amount_out: atoms(units),
-    });
     let caller = addr(51);
     let recipient = addr(52);
     let funds = Funds { sender: &caller, recipient: &recipient };
-    let basis = exact_out::evaluate_allocation(&pools, &proposals, &atoms(58), &atoms(200), funds).unwrap();
-    let (quote, stats) = shared_v2::quote_suffix_exact_out_with_stats(&pools, &basis, funds, &|| true);
-    let quote = quote.unwrap();
-    assert_eq!(quote.sell_amount, atoms(82));
-    assert!(stats.branch_evaluations <= shared_v2::BRANCH_EVALUATIONS);
-    assert_eq!(shared_v2::replay_suffix_exact_out(&pools, &basis, funds, &quote), Some(quote));
+    // Buying 100 or 126 requires the branches to produce 129 or 176 units.
+    // The previous 128-unit cutoff left their best inputs at 192 and 312.
+    for (target, shares, expected) in [
+        (58, [(36, 19), (33, 21), (34, 18)], 82),
+        (100, [(33, 44), (34, 30), (36, 26)], 191),
+        (126, [(33, 55), (36, 40), (34, 31)], 311),
+    ] {
+        let proposals = shares.map(|(via, units)| exact_out::ExactOutProposal {
+            edges: path(via, true, units).edges,
+            amount_out: atoms(units),
+        });
+        let basis = exact_out::evaluate_allocation(
+            &pools, &proposals, &atoms(target), &atoms(1000), funds,
+        ).unwrap();
+        let (quote, stats) =
+            shared_v2::quote_suffix_exact_out_with_stats(&pools, &basis, funds, &|| true);
+        let quote = quote.unwrap();
+        assert_eq!(quote.sell_amount, atoms(expected));
+        assert!(stats.branch_evaluations <= shared_v2::BRANCH_EVALUATIONS);
+        assert_eq!(shared_v2::replay_suffix_exact_out(&pools, &basis, funds, &quote), Some(quote));
+    }
 }
 
 #[test]

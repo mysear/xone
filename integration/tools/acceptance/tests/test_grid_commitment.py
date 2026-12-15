@@ -11,7 +11,7 @@ import bank_grid_parity as bank
 from enriched_grid_test import canonical, verify
 from grid_commitment import verify_search_policy
 from grid_parity import digest, read
-from joint_quote_window import (BRANCH_TRIPLE_LIMITS, PAIR_RESERVE_LIMITS,
+from joint_quote_window import (BRANCH_LIMITS_BY_POLICY, BRANCH_TRIPLE_LIMITS, PAIR_RESERVE_LIMITS,
                                 SHARED_TRIPLE_LIMITS, SHARED_V2_RETENTION_POLICIES,
                                 TRIPLE_NEIGHBORHOOD_LIMITS, TRIPLE_RESERVE_LIMITS)
 
@@ -165,7 +165,7 @@ class EvmCommitmentTest(unittest.TestCase):
         self.assertEqual(q, self.grid['rows'][0]['response'])
         original = limits['policyVersion']
         revision = int(original.split('/')[1])
-        versions = range(200, 218)
+        versions = range(200, 219)
         if revision in versions:
             if revision >= 217:
                 del limits['sharedV2BranchTripleSeed']
@@ -175,7 +175,7 @@ class EvmCommitmentTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'sharedV2BranchTripleSeed'):
                 verify(grid, self.cap, self.cap_sha, self.vm)
             if revision >= 217:
-                limits['sharedV2BranchTripleSeed'] = BRANCH_TRIPLE_LIMITS
+                limits['sharedV2BranchTripleSeed'] = BRANCH_LIMITS_BY_POLICY[original]
             else:
                 del limits['sharedV2BranchTripleSeed']
             if revision >= 216:
@@ -349,7 +349,7 @@ class EvmCommitmentTest(unittest.TestCase):
                     continue
                 limits['policyVersion'] = f'quote-search-policy/{other}'
                 if other >= 217:
-                    limits['sharedV2BranchTripleSeed'] = BRANCH_TRIPLE_LIMITS
+                    limits['sharedV2BranchTripleSeed'] = BRANCH_LIMITS_BY_POLICY[limits['policyVersion']]
                 else:
                     limits.pop('sharedV2BranchTripleSeed', None)
                 if other >= 216:

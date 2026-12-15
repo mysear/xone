@@ -441,7 +441,7 @@ async fn quotes_and_estimates_publish_the_same_policy_and_effective_request_limi
                 }
                 .unwrap();
                 let limits = &quote["searchPolicyLimits"];
-                assert_eq!(limits["policyVersion"], "quote-search-policy/217");
+                assert_eq!(limits["policyVersion"], "quote-search-policy/218");
                 assert_eq!(limits["exactInSharedTripleRefinement"], json!({
                     "scope": "THREE_SPLIT_ELIGIBLE_PATHS_WITH_SHARED_STATE_ABOVE_INTEGER_PLAN_LIMIT",
                     "policy": "NEAR_THIRDS_AND_TWO_QUARTERS_PLUS_ONE_ALL_ORDERS_AFTER_COMPLETE_GRID",
@@ -516,7 +516,8 @@ async fn quotes_and_estimates_publish_the_same_policy_and_effective_request_limi
                     "maxEvaluations":256, "largeBranchParts":32
                 }));
                 assert_eq!(limits["sharedV2BranchTripleSeed"], json!({
-                    "maxAtoms":128, "maxBranchHops":2, "maxEstimates":8001, "maxProposals":1
+                    "maxAtoms":128, "maxBranchHops":2, "maxEstimates":8001, "maxProposals":1,
+                    "maxExactOutAtoms":512, "maxExactOutEstimates":130305
                 }));
                 assert_eq!(limits["sharedV2DagIntegerSearch"]["maxReplays"], 64);
                 assert_eq!(limits["sharedV2DagRefinement"], json!({

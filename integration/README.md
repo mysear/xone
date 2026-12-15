@@ -864,7 +864,9 @@ python3 integration/tools/acceptance/multihop_commitment.py "$out/fixed_eth_mult
 
 ### 最佳兑换量本地交接验收
 
-`quote_handoff.py` 默认核对 `quote-search-policy/217`。复验旧报告须用 `--policy` 明确指定对应版本，支持 `quote-search-policy/207` 至 `quote-search-policy/216`。同一交接中的单池、双跳、拆单及共享池报价须使用同一策略。
+`quote_handoff.py` 默认核对 `quote-search-policy/218`。复验旧报告须用 `--policy` 明确指定对应版本，支持 `quote-search-policy/207` 至 `quote-search-policy/217`。同一交接中的单池、双跳、拆单及共享池报价须使用同一策略。
+
+`/218` 在 `sharedV2BranchTripleSeed` 中增加 `maxExactOutAtoms` 和 `maxExactOutEstimates`。三分支 ExactOut 的分配目标合计最多 512 原子，最多估算 130,305 种分配。共享后缀的目标是公共段所需的中间币输入。ExactIn 上限和正式复核预算保持不变。
 
 `/217` 沿用 `/216` 的路由策略，并用 `sharedV2BranchTripleSeed` 绑定共享前缀或后缀的三分支预选上限。三个完整 Uniswap V2 分支的池互斥、各最多两跳、分配总量最多 128 个原子单位时，最多估算 8,001 种正整数分配。原有预算允许时，最多追加一项正式复核。旧版本不得携带该字段。
 
@@ -2257,6 +2259,6 @@ Alternatively, a case can set `v2_oracle_snapshot` with `evidenceFile` and `evid
 
 For a shared V2 quote, the same pinned snapshot enables ordered replay of every step against the updated pool balances. Set `min_shared_v2_replays` to require replay coverage. The collector records these results in `sharedV2Oracle`. Missing paths, a missing pool digest or a different snapshot cannot earn coverage.
 
-Use `min_shared_v2_matches` and `max_shared_v2_gap_atoms` for the separate raw amount comparison. It keeps all selected branches active and exhausts positive integer splits on unpriced prefixes and suffixes with disjoint pools. It covers up to eight branches, 128 total branch input atoms for ExactIn or output atoms for ExactOut, and 10,000 allocations. Priced, overlapping, DAG and over-budget plans remain eligible for replay only. This comparison leaves ordinary oracle counts unchanged and makes no claim about other branch sets or global optimality.
+Use `min_shared_v2_matches` and `max_shared_v2_gap_atoms` for the separate raw amount comparison. It keeps all selected branches active and exhausts positive integer splits on unpriced prefixes and suffixes with disjoint pools. It covers up to eight branches. With exactly three ExactOut branches the oracle checks up to 512 total branch output atoms and 130,305 allocations. All other cases allow 128 total branch input atoms for ExactIn or output atoms for ExactOut, and 10,000 allocations. Priced, overlapping, DAG and over-budget plans remain eligible for replay only. This comparison leaves ordinary oracle counts unchanged and makes no claim about other branch sets or global optimality.
 
 For full-size split quotes, use `--grid` on the standalone oracle or set `grid: true` in the snapshot pin. The resulting `raw-grid` basis evaluates every admitted ordered allocation on the advertised grid within the oracle's work limit. The collector compares this basis only when the returned allocation is itself on the grid.

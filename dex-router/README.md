@@ -56,7 +56,7 @@ Make会使用本项目锁文件。`make check`包含格式、静态检查、测�
 
 ### 核对裁剪候选前的费用比较
 
-策略 `quote-search-policy/217` 在有地址报价的候选路径或每跳池数即将超限时，对同一快照下能独立完成整单的路径尝试比较执行费用。ExactIn 取买入量减费用后的最大值，ExactOut 取卖出量加费用后的最小值。费用用目标币的最小单位比较，不改变兑换数量、滑点或最大卖出量。拆单所需的容量路径仍受保护。
+策略 `quote-search-policy/218` 在有地址报价的候选路径或每跳池数即将超限时，对同一快照下能独立完成整单的路径尝试比较执行费用。ExactIn 取买入量减费用后的最大值，ExactOut 取卖出量加费用后的最小值。费用用目标币的最小单位比较，不改变兑换数量、滑点或最大卖出量。拆单所需的容量路径仍受保护。
 
 在 `quality.candidateSearch.executionFeePruning` 中，`reason` 为 `ALL_FULL_PATHS_PRICED` 表示该组完整路径均已计价。`observations` 按计划哈希列出费用，`simulationAttempts` 计入已有的仿真总预算。最终方案的费用依据仍见 `quality.costRanking` 和 `costs`，不能将预估费用再次扣除。
 
@@ -79,6 +79,8 @@ Make会使用本项目锁文件。`make check`包含格式、静态检查、测�
 `quote-search-policy/216` 使用正向 V45 和反向 V70。满足上述三条共享路径条件且开始预选时至少剩余 12 次评估额度，才会为 ExactIn 和 ExactOut 在三路候选之后追加两路候选。从三条路径中取两条，六种执行顺序各自检查全部正整数拆分。每组最多估算 762 种分配，每种顺序最多选一个候选。去重后按剩余预算逐跳复算，参数见 `searchPolicyLimits.sharedPairReserveSeeds`。预选不提高请求的评估上限。
 
 `quote-search-policy/217` 为共享前缀或后缀的三条互斥分支增加整数预选。分支均须使用完整 Uniswap V2 池，每条最多两跳。ExactIn 按分支输入总量、ExactOut 按分支输出总量分配，上限为 128 个原子单位。预算允许时，固定分支顺序，最多估算 8,001 种正整数分配，选出至多一个方案逐跳复算。复算占用原有的分支评估额度，参数见 `searchPolicyLimits.sharedV2BranchTripleSeed`。该比较只覆盖当前分支组合。
+
+`quote-search-policy/218` 单独设置 ExactOut 的分支输出总量上限。共享后缀需要的中间币可能超过最终买入量。以 `sharedV2BranchTripleSeed.maxExactOutAtoms` 和 `maxExactOutEstimates` 为准，最多分配 512 个分支输出原子单位，估算 130,305 种正整数分配。ExactIn 继续使用原有的 128 和 8,001 上限，两种方向都只追加至多一次完整复算，共用原有时间和分支评估预算。
 
 可在 `dex-router` 目录运行以下测试。默认对 38 至 80 个原子单位逐一复算七池三路双向报价。可用 `XONE_THREE_SWEEP_MIN` 和 `XONE_THREE_SWEEP_MAX` 指定 38 至 128 内的闭区间。前 43 个金额要求达到样本穷举最优，后续金额逐笔核对差距与披露。设置 `XONE_THREE_SWEEP_OUTPUT` 可将快照、请求、报价、穷举最优和实际值保存到新文件。此测试放宽了请求时限，用于核对金额和披露。
 

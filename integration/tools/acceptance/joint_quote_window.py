@@ -209,7 +209,10 @@ PAIR_RESERVE_LIMITS = dict(policy="UNISWAP_V2_COMPLETE_ORDERED_PAIR_BEST_PER_ORD
                            minRemainingEvaluations=12, exactIn=True, exactOut=True)
 BRANCH_TRIPLE_POLICY = "quote-search-policy/217"
 BRANCH_TRIPLE_LIMITS = dict(maxAtoms=128, maxBranchHops=2, maxEstimates=8001, maxProposals=1)
-PAIR_RESERVE_POLICIES = (PAIR_RESERVE_POLICY, BRANCH_TRIPLE_POLICY)
+BRANCH_OUTPUT_POLICY = "quote-search-policy/218"
+BRANCH_OUTPUT_LIMITS = dict(BRANCH_TRIPLE_LIMITS, maxExactOutAtoms=512, maxExactOutEstimates=130305)
+BRANCH_LIMITS_BY_POLICY = {BRANCH_TRIPLE_POLICY: BRANCH_TRIPLE_LIMITS, BRANCH_OUTPUT_POLICY: BRANCH_OUTPUT_LIMITS}
+PAIR_RESERVE_POLICIES = (PAIR_RESERVE_POLICY, *BRANCH_LIMITS_BY_POLICY)
 TRIPLE_RESERVE_POLICIES = (TRIPLE_RESERVE_POLICY, *PAIR_RESERVE_POLICIES)
 TRIPLE_NEIGHBORHOOD_POLICIES = (TRIPLE_NEIGHBORHOOD_POLICY, *TRIPLE_RESERVE_POLICIES)
 SHARED_TRIPLE_POLICIES = (SHARED_TRIPLE_POLICY, *TRIPLE_NEIGHBORHOOD_POLICIES)
@@ -324,8 +327,9 @@ def audit_bounded_search(quote):
     require(digest(limits.get("sharedPairReserveSeeds")) == digest(PAIR_RESERVE_LIMITS)
             if limits["policyVersion"] in PAIR_RESERVE_POLICIES else "sharedPairReserveSeeds" not in limits,
             "sharedPairReserveSeeds")
-    require(digest(limits.get("sharedV2BranchTripleSeed")) == digest(BRANCH_TRIPLE_LIMITS)
-            if limits["policyVersion"] == BRANCH_TRIPLE_POLICY else "sharedV2BranchTripleSeed" not in limits,
+    branch_limits = BRANCH_LIMITS_BY_POLICY.get(limits["policyVersion"])
+    require(digest(limits.get("sharedV2BranchTripleSeed")) == digest(branch_limits)
+            if branch_limits else "sharedV2BranchTripleSeed" not in limits,
             "sharedV2BranchTripleSeed")
     probe = quality["candidateSearch"].get("executionFeePruning", {})
     reasons = quality.get("budgetReasons", [])

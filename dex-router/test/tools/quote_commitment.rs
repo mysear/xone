@@ -180,9 +180,13 @@ fn shared_reserve_seeds_match(limits: &Value, version: u32) -> bool {
         "maxOrderAtoms":128,"maxHops":3,"maxEstimates":762,"maxProposals":6,
         "minRemainingEvaluations":12,"exactIn":true,"exactOut":true,
     });
-    let branch = json!({
+    let mut branch = json!({
         "maxAtoms":128,"maxBranchHops":2,"maxEstimates":8001,"maxProposals":1,
     });
+    if version >= 218 {
+        branch["maxExactOutAtoms"] = 512.into();
+        branch["maxExactOutEstimates"] = 130305.into();
+    }
     limits.get("sharedTripleReserveSeeds") == (version >= 215).then_some(&triple)
         && limits.get("sharedPairReserveSeeds") == (version >= 216).then_some(&pair)
         && limits.get("sharedV2BranchTripleSeed") == (version >= 217).then_some(&branch)
@@ -220,15 +224,23 @@ fn shared_reserve_seeds_are_complete_and_version_bound() {
     });
     assert!(shared_reserve_seeds_match(&limits, 217));
     assert!(!shared_reserve_seeds_match(&limits, 216));
-    for name in ["sharedTripleReserveSeeds", "sharedPairReserveSeeds", "sharedV2BranchTripleSeed"] {
-        for key in limits[name].as_object().unwrap().keys() {
-            let mut changed = limits.clone();
-            changed[name].as_object_mut().unwrap().remove(key);
-            assert!(!shared_reserve_seeds_match(&changed, 217));
+    assert!(!shared_reserve_seeds_match(&limits, 218));
+    let mut extended = limits.clone();
+    extended["sharedV2BranchTripleSeed"]["maxExactOutAtoms"] = 512.into();
+    extended["sharedV2BranchTripleSeed"]["maxExactOutEstimates"] = 130305.into();
+    assert!(shared_reserve_seeds_match(&extended, 218));
+    assert!(!shared_reserve_seeds_match(&extended, 217));
+    for (version, policy) in [(217, limits), (218, extended)] {
+        for name in ["sharedTripleReserveSeeds", "sharedPairReserveSeeds", "sharedV2BranchTripleSeed"] {
+            for key in policy[name].as_object().unwrap().keys() {
+                let mut changed = policy.clone();
+                changed[name].as_object_mut().unwrap().remove(key);
+                assert!(!shared_reserve_seeds_match(&changed, version));
+                changed[name][key.as_str()] = 0.into();
+                assert!(!shared_reserve_seeds_match(&changed, version));
+            }
         }
     }
-    limits["sharedV2BranchTripleSeed"]["maxEstimates"] = 8002.into();
-    assert!(!shared_reserve_seeds_match(&limits, 217));
 }
 
 fn shared_neighborhood_matches(limits: &Value, enabled: bool) -> bool {
@@ -382,6 +394,7 @@ fn verify(
             Some("quote-search-policy/215") => 215,
             Some("quote-search-policy/216") => 216,
             Some("quote-search-policy/217") => 217,
+            Some("quote-search-policy/218") => 218,
             _ => return Err("PROJECT_SEARCH_POLICY".into()),
         };
         let (forward, reverse) = if version >= 216 {

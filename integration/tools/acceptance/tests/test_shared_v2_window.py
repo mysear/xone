@@ -7,7 +7,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import joint_quote_window as joint
 
 
-def shared_case(prefix, exact_out, common, *arms, reuse=False):
+def shared_case(prefix, exact_out, common, *arms, reuse=False, common_reserves=(100, 100), branch_reserve=100):
     """Pin a shared graph with a reverse-oriented second pair."""
     reference = dict(block=dict(chain_key="evm:1", number_or_slot=51, hash="block-51", timestamp_ms=1000),
                      writer_epoch=2, canonical_epoch=4, online_generation=5)
@@ -15,7 +15,8 @@ def shared_case(prefix, exact_out, common, *arms, reuse=False):
 
     def edge(name, token_in, token_out, reverse=False):
         token0, token1 = (token_out, token_in) if reverse else (token_in, token_out)
-        pools.append([name, "evm:1", "uniswap-v2", token0, token1, "100", "100", 3, 1000, "v2", "standard"])
+        r0, r1 = common_reserves if name == "common" else (branch_reserve, branch_reserve)
+        pools.append([name, "evm:1", "uniswap-v2", token0, token1, str(r0), str(r1), 3, 1000, "v2", "standard"])
         return dict(pool_id=name, protocol="uniswap-v2", zero_for_one=not reverse, to=token_out)
 
     shared = edge("common", "A", "M") if prefix else edge("common", "M", "B")
@@ -38,7 +39,7 @@ def shared_case(prefix, exact_out, common, *arms, reuse=False):
     gross = sum(amount for _, amount in arms) if prefix else common[1]
     request = dict(chainKey="evm:1", sellToken="A", buyToken="B", verification="FAST")
     if exact_out:
-        request.update(kind="EXACT_OUT", buyAmount=str(gross), maxSellAmount="100")
+        request.update(kind="EXACT_OUT", buyAmount=str(gross), maxSellAmount=str(max(100, spent)))
     else:
         request.update(kind="EXACT_IN", sellAmount=str(spent))
     scope = dict(retainedAllocationScope=dict(pathCount=count, maxSplits=count, gridParts=8,
@@ -95,6 +96,19 @@ class SharedV2WindowTest(unittest.TestCase):
             self.assertIsNone(result["gap"])
             with self.subTest(prefix=prefix), self.assertRaises(ValueError):
                 joint.shared_v2_oracle(*shared_case(prefix, exact_out, common, first, stale, reuse=True))
+
+    def test_exact_out_triple_limit_applies_to_the_intermediate_target_only(self):
+        # Buying 100 from the common pair needs 512 or 513 intermediate atoms.
+        cases = [(510, 512, [(207, 171), (207, 171), (206, 170)], 130305),
+                 (511, 513, [(207, 171)] * 3, None),
+                 (510, 512, [(346, 256)] * 2, None)]
+        for reserve, target, arms, expected in cases:
+            inputs = shared_case(False, True, (target, 100), *arms,
+                                 common_reserves=(reserve, 200), branch_reserve=1000)
+            with self.subTest(target=target, branches=len(arms)):
+                result = joint.shared_v2_oracle(*inputs)
+                self.assertEqual(result["replayedSteps"], len(arms) + 1)
+                self.assertEqual(result["gap"] and result["gap"]["evaluations"], expected)
 
     def test_enumeration_limit_and_priced_quotes_still_require_replay(self):
         case, sample = shared_case(False, False, (57, 36), (3, 2), (125, 55))

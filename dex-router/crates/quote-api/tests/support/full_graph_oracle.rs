@@ -421,6 +421,18 @@ async fn measure_asymmetric(mode: Mode, output: std::ffi::OsString) {
         assert_eq!(batch.len(), cases.len() * 4);
         for row in &mut batch {
             row["profile"] = json!(name);
+            if mode == Mode::Asymmetric && row["from"] == 35 && row["request"]["kind"] == "EXACT_OUT" {
+                let expected = match (name, row["total"].as_u64().unwrap()) {
+                    ("uneven_depth", 112) => Some("203"),
+                    ("uneven_depth", 128) => Some("258"),
+                    ("shared_bottleneck", 96) => Some("181"),
+                    ("shared_bottleneck", 112) => Some("249"),
+                    _ => None,
+                };
+                if let Some(sell) = expected {
+                    assert_eq!(row["quote"]["quality"]["sharedSuffix"]["candidate"]["sellAmount"], sell);
+                }
+            }
         }
         let mut stats = distribution(&batch.iter().collect::<Vec<_>>());
         if let Mode::Load(width) = mode {
@@ -876,8 +888,26 @@ async fn run_cases(
                     if sweep {
                         assert_eq!(
                             q["searchPolicyLimits"]["policyVersion"],
-                            "quote-search-policy/217"
+                            "quote-search-policy/218"
                         );
+                        // The shared suffix needs more than 128 intermediate atoms.
+                        // Compare against independent positive splits on its fixed branches.
+                        if !asymmetric && from == 35 && out {
+                            let expected = match total {
+                                100 => Some("191"),
+                                105 => Some("211"),
+                                106 => Some("216"),
+                                107 => Some("219"),
+                                117 => Some("264"),
+                                118 => Some("269"),
+                                125 => Some("305"),
+                                126 => Some("311"),
+                                _ => None,
+                            };
+                            if let Some(sell) = expected {
+                                assert_eq!(quality[flow]["candidate"]["sellAmount"], sell);
+                            }
+                        }
                         if !performance && total <= 80 {
                             assert_eq!(gap, 0, "from={from} total={total} exact_out={out}");
                         }

@@ -10,7 +10,8 @@ pub mod dag;
 mod split;
 pub use split::{
     BRANCH_EVALUATIONS, LARGE_BRANCH_PARTS, MAX_BRANCH_TRIPLE_ATOMS, MAX_BRANCH_TRIPLE_ESTIMATES,
-    MAX_BRANCH_TRIPLE_HOPS, MAX_BRANCH_TRIPLE_PROPOSALS,
+    MAX_BRANCH_TRIPLE_HOPS, MAX_BRANCH_TRIPLE_OUTPUT_ATOMS, MAX_BRANCH_TRIPLE_OUTPUT_ESTIMATES,
+    MAX_BRANCH_TRIPLE_PROPOSALS,
 };
 
 /// Per-basis, per-template work. Counters include failed attempts and
@@ -552,7 +553,7 @@ fn select_split(
         &can_continue,
     );
     let exact_out = funds.is_some();
-    let total = split::triple_total(&amount.0, branches);
+    let total = split::triple_total(&amount.0, branches, exact_out);
     let mut best = basis;
     if let Some(shares) = &refined {
         if !can_continue() {

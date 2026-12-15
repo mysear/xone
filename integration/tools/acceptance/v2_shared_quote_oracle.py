@@ -10,6 +10,8 @@ from v2_small_quote_oracle import apply_path, pinned_state
 
 MAX_BRANCH_ATOMS = 128
 MAX_COMPOSITIONS = 10_000
+MAX_TRIPLE_OUTPUT_ATOMS = 512
+MAX_TRIPLE_OUTPUT_COMPOSITIONS = 130_305
 
 
 def branch_gap(sample, state, fees, exact_out):
@@ -33,20 +35,29 @@ def branch_gap(sample, state, fees, exact_out):
         if pair[0]["edges"] + pair[1]["edges"] not in paths:
             return None
     total = sum(atoms(branch["amountOut" if exact_out else "amountIn"]) for branch in branches)
-    if total > MAX_BRANCH_ATOMS or comb(total - 1, count - 1) > MAX_COMPOSITIONS:
+    max_atoms, max_compositions = MAX_BRANCH_ATOMS, MAX_COMPOSITIONS
+    if exact_out and count == 3:
+        max_atoms, max_compositions = MAX_TRIPLE_OUTPUT_ATOMS, MAX_TRIPLE_OUTPUT_COMPOSITIONS
+    if total > max_atoms or comb(total - 1, count - 1) > max_compositions:
         return None
 
-    @lru_cache(maxsize=512)
-    def price(index, units):
-        step = common if index == count else branches[index]
+    def price(step, units):
         result = apply_path(step["edges"], units, state, fees, exact_out)
         return result[0] if result else None
+
+    # At least one atom must remain for each other branch. Price each
+    # reachable amount once even when scanning all 130,305 triples.
+    prices = [[None] + [price(branch, n) for n in range(1, total - count + 2)] for branch in branches]
+
+    @lru_cache(maxsize=512)
+    def common_price(units):
+        return price(common, units)
 
     observed = atoms(sample["inputAtoms" if exact_out else "outputAtoms"])
     best, evaluations = None, 0
     for cuts in combinations(range(1, total), count - 1):
         evaluations += 1
-        values = [price(i, end - start) for i, (start, end) in
+        values = [prices[i][end - start] for i, (start, end) in
                   enumerate(zip((0, *cuts), (*cuts, total)))]
         if None in values:
             continue
@@ -54,7 +65,7 @@ def branch_gap(sample, state, fees, exact_out):
         # Prefix ExactIn and suffix ExactOut have a fixed common leg. For
         # the other modes a new split changes the common leg's amount.
         if prefix == exact_out:
-            value = price(count, value)
+            value = common_price(value)
             if value is None:
                 continue
         if best is None or (value < best if exact_out else value > best):
