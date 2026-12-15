@@ -1236,6 +1236,23 @@ python3.11 -B integration/tools/acceptance/parser_pool_witness.py \
 
 Slipstream 的固定用例核对配置窗口内的完整 ticks、所有观察数组位置、动态及 unstaked 费模块、逐 origin 费用和账本状态。LFJ 核对所有非空 bin、双向边界、费用参数及 Parser 发布的 Oracle 当前与下一条样本。报告保留观察条数，空环和未启用的样本可据此识别。若采集启用了专用 proof RPC，其主机指纹也用于检查见证来源。
 
+Avalanche 的 `avalanche-lfj-follow` 可将已固定摘要、包含解析器重启的双源归档直接交给 Go 验收进程和同一个 Router。下面的 `--parser-only` 选择原有的解析归档输入，`--follow-router-bin` 加入逐块报价检查。输出目录必须尚未创建。原始窗口未包含 V3 工厂代码。先按原归档中的区块哈希向两家固定来源补采 `eth_getCode`，将附录与原归档分别封存。离线复验时，`FACTORY_SHA256` 取自独立保存的附录摘要。Go 根据部署目录核验工厂代码后发布 V3 身份。
+
+```sh
+python3.11 -B integration/tools/acceptance/avalanche_factory_archive.py \
+  --replay-directory "$CAPTURE" --expected-capture-sha256 "$CAPTURE_SHA256" \
+  --output "$FACTORY_ARCHIVE"
+
+python3.11 -B integration/tools/acceptance/r02_public_factory_process.py \
+  --case avalanche-lfj-follow --parser-only --lfj-v21-state-proof \
+  --parser-acceptance-bin "$PARSER_ACCEPTANCE" --follow-router-bin "$ROUTER" \
+  --replay-directory "$CAPTURE" --expected-capture-sha256 "$CAPTURE_SHA256" \
+  --follow-factory-archive "$FACTORY_ARCHIVE" --follow-factory-sha256 "$FACTORY_SHA256" \
+  --capture-directory "$OUT"
+```
+
+每次推进归档链头前，等待 Router 的快照引用与 Go 当前提交完全一致。检查创建块、48 个后续块、原目录重启和两个后继块。空 LFJ 池应拒绝报价，注资后检查两个单池及混合路径。金额按独立整数公式复算，限于 V3 当前 tick 区间和 LFJ 当前活跃 bin。报告保存在 `report.json` 的 `router_follow`。历史时间使用测试配置的年龄上限，逐块等待不衡量持续追块吞吐。
+
 Base 的历史创池回补使用 finalized、原生完整性及 Slipstream 工厂配置。启用历史任务后，在 `history.evm_rpc_urls` 的 `evm:8453` 下配置两个独立运营方的归档 RPC。历史任务核验并封存旧创池证据，正常 owner 在当前锚点读取池状态，再通过常规池范围扩展提交。固定 `slipstream-swaps-follow` 窗口仍要求原窗口各锚点的状态证明。
 
 `slipstream_history_window.py` 单独验收历史发现与近期准入。使用 `chain-parser-acceptance`，传入已终局的 `--current-height` 和 `--current-hash`，以及两个 `--rpc`、两个 `--history-rpc`、一个 `--proof-rpc` 和两个与 owner、归档及 proof 来源独立的 `--witness-rpc`。脚本先确认池尚未准入，再由验收二进制调度旧创池块。随后检查近期状态发布、同锚重启、两块连续提交及末块目标池的双源状态。用同一组输入和 `--replay-directory` 从封存资料离线复验。若只完成了 owner 采集，可加 `--state-witness` 提供针对同一末块和目标池独立采集的 RPC 记录，离线复验后生成完整封存包。报告单独记录后继块中的目标池 Swap 数量，原固定窗口仍独立验收。

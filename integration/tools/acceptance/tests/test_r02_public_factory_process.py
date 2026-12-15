@@ -16,13 +16,78 @@ from urllib.request import Request, urlopen
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from configuration import rpc_operator_digest
 from r02_public_factory_process import (
-    CASES, SLIPSTREAM_SUCCESSOR_ARCHIVE, SLIPSTREAM_SWAP, archived_factory_sources, check_probe_audit,
+    CASES, LFJRouterFollower, SLIPSTREAM_SUCCESSOR_ARCHIVE, SLIPSTREAM_SWAP, archived_factory_sources, check_probe_audit,
     factory_receipt_logs, factory_source_hosts, load_slipstream_successors, prefetch_evm_block, prefetch_receipts,
     probe_archive_digests, proxy, rpc_host_digest, rpc_request_key, slipstream_reference, refresh_provider_at_head,
-    verify_probe_archive,
+    run, verify_probe_archive, with_follow_factory,
 )
 from public_evm_window import fact_decoder_base
 from parser_pool_witness import endpoint_ids
+
+
+class LFJRouterFollowerTests(unittest.TestCase):
+    def test_factory_requires_router_archive_and_separate_pin(self):
+        for missing in ('follow_router_binary', 'follow_factory_archive', 'follow_factory_sha256'):
+            options = dict(follow_router_binary=Path('router'), follow_factory_archive=Path('factory'),
+                           follow_factory_sha256='a' * 64)
+            del options[missing]
+            with self.subTest(missing=missing), self.assertRaisesRegex(ValueError, 'LFJ_FOLLOW_FACTORY_PIN'):
+                run(Path('.'), None, None, **options)
+
+    def test_factory_archive_enables_owner_validation_without_mutating_old_capture_settings(self):
+        case = CASES['avalanche-lfj-follow']
+        recorded, path, digest = {}, Path('factory'), 'a' * 64
+        pin = CASES['avalanche'].factory['factory_code_sha256']
+        with patch('avalanche_factory_archive.load_archive') as load:
+            updated = with_follow_factory(case, recorded, path, digest)
+            load.assert_called_once_with(path, digest, case, recorded, pin)
+            self.assertEqual(updated.static_pool['v3'], dict(case.static_pool['v3'], expected_factory_code_sha256=pin))
+            self.assertNotIn('expected_factory_code_sha256', case.static_pool['v3'])
+            load.side_effect = ValueError('invalid archive')
+            with self.assertRaisesRegex(ValueError, 'invalid archive'):
+                with_follow_factory(case, recorded, path, digest)
+
+    def setUp(self):
+        self.chain = 'evm:43114'
+        self.child = SimpleNamespace(pid=123, poll=lambda: None)
+        self.follower = LFJRouterFollower(self.child, 'router', 'token', self.chain)
+        self.snapshot = dict(reference=dict(block='block', journal_seq=5), pools=[{}, {}])
+        self.restored = dict(self.snapshot, reference=dict(block='block', journal_seq=8))
+        self.status = dict(ready=True, snapshot_ref=self.snapshot['reference'], chain_key=self.chain,
+                           quote_view_id='view', scope_pool_count=2)
+
+    def test_waits_for_restored_reference_even_when_block_matches(self):
+        statuses = [self.status, dict(self.status, snapshot_ref=self.restored['reference'], quote_view_id='after')]
+        with (patch('r02_public_factory_process.read_http',
+                    side_effect=[dict(status=200, body=state) for state in statuses]) as read,
+              patch('r02_public_factory_process.time.sleep'),
+              patch('avalanche_follow_quotes.check_snapshot',
+                    return_value=dict(reference=self.restored['reference'], view='after')) as check):
+            self.follower.observe(self.restored)
+            self.assertEqual(read.call_count, 2)
+            check.assert_called_once_with(self.restored, 'router', 'token')
+
+    def test_refuses_reused_view_and_reply_from_other_snapshot(self):
+        with (patch('r02_public_factory_process.wait', return_value=self.status),
+              patch('avalanche_follow_quotes.check_snapshot') as check):
+            check.return_value = dict(reference=self.restored['reference'], view='view')
+            with self.assertRaisesRegex(ValueError, 'LFJ_FOLLOW_ROUTER_VIEW'):
+                self.follower.observe(self.snapshot)
+            check.return_value = dict(reference=self.snapshot['reference'], view='view')
+            self.follower.observe(self.snapshot)
+            with self.assertRaisesRegex(ValueError, 'LFJ_FOLLOW_ROUTER_SCOPE'):
+                self.follower.observe(self.snapshot)
+
+    def test_requires_rejections_and_complete_ordered_history(self):
+        report = dict(created=self.snapshot, blocks=[], restart=dict(baseline=self.restored), successors=[])
+        self.follower.views = [dict(reference=s['reference']) for s in (self.snapshot, self.restored)]
+        with self.assertRaisesRegex(ValueError, 'LFJ_FOLLOW_ROUTER_COVERAGE'):
+            self.follower.evidence(report)
+        self.follower.withdrawn = [{}] * 4
+        self.assertEqual(self.follower.evidence(report)['pid'], 123)
+        self.follower.views.reverse()
+        with self.assertRaisesRegex(ValueError, 'LFJ_FOLLOW_ROUTER_COVERAGE'):
+            self.follower.evidence(report)
 
 
 class CapturedRPCProxyTests(unittest.TestCase):

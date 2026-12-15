@@ -2260,7 +2260,59 @@ def lfj_receipt_facts(recorded, case, block, pool):
     return decode_lfj_logs(logs, case.chain, case.new_pool, pool['token0'], pool['token1'])
 
 
-def follow_lfj_owner(case, prefix, token, scope, recorded, owner, set_head, restart):
+def with_follow_factory(case, recorded, archive, digest):
+    from avalanche_factory_archive import load_archive
+
+    deployment = CASES['avalanche'].factory
+    v3 = case.static_pool['v3']
+    require(v3['expected_factory'] == deployment['address'], 'LFJ_FOLLOW_FACTORY_ADDRESS')
+    expected = deployment['factory_code_sha256']
+    load_archive(archive, digest, case, recorded, expected)
+    # The owner must read and verify the dependency at every anchor itself.
+    static = dict(case.static_pool, v3=dict(v3, expected_factory_code_sha256=expected))
+    return replace(case, static_pool=static)
+
+
+class LFJRouterFollower:
+    """Observe each committed owner view before permitting another RPC head."""
+
+    def __init__(self, child, url, token, chain):
+        self.child, self.url, self.token, self.chain = child, url, token, chain
+        self.views = []
+        self.withdrawn = []
+        self.last_snapshot = None
+
+    def observe(self, snapshot):
+        from avalanche_follow_quotes import check_snapshot
+
+        ref = snapshot['reference']
+        status = wait(self.child, f'{self.url}/internal/chains/{self.chain}/status', self.token,
+                      lambda state: state['ready'] and state['snapshot_ref'] == ref, timeout=30)
+        require(status['chain_key'] == self.chain and status['scope_pool_count'] == len(snapshot['pools'])
+                and status['quote_view_id'] and all(v['view'] != status['quote_view_id'] for v in self.views),
+                'LFJ_FOLLOW_ROUTER_SCOPE')
+        result = check_snapshot(snapshot, self.url, self.token)
+        require(result['reference'] == ref and result['view'] == status['quote_view_id']
+                and self.child.poll() is None, 'LFJ_FOLLOW_ROUTER_VIEW')
+        self.views.append(result)
+        self.last_snapshot = snapshot
+
+    def unavailable(self):
+        from avalanche_follow_quotes import check_unavailable
+
+        wait(self.child, self.url + '/v1/quote-options', self.token,
+             lambda state: any(c['chainKey'] == self.chain and not c['ready'] for c in state['chains']),
+             timeout=30)
+        self.withdrawn = check_unavailable(self.last_snapshot, self.url, self.token)
+
+    def evidence(self, report):
+        expected = [report['created'], *report['blocks'], report['restart']['baseline'], *report['successors']]
+        require([v['reference'] for v in self.views] == [s['reference'] for s in expected]
+                and len(self.withdrawn) == 4 and self.child.poll() is None, 'LFJ_FOLLOW_ROUTER_COVERAGE')
+        return dict(pid=self.child.pid, views=self.views, withdrawn=self.withdrawn)
+
+
+def follow_lfj_owner(case, prefix, token, scope, recorded, owner, set_head, restart, *, follower=None):
     pool_protocols = {case.static_pool['id']: case.static_pool['protocol'], case.new_pool: 'lfj-lb-v21'}
     baseline_url = prefix + '/baseline'
 
@@ -2269,6 +2321,11 @@ def follow_lfj_owner(case, prefix, token, scope, recorded, owner, set_head, rest
                         lambda state: state['reference']['block']['hash'] == block_hash)
         require({pool['pool_id']: pool['protocol'] for pool in snapshot['pools']} == pool_protocols,
                 'LFJ_PARSER_POOL_SCOPE')
+        if follower:
+            v3 = next(p['v3'] for p in snapshot['pools'] if p['pool_id'] == case.static_pool['id'])
+            require(v3['factory'] == case.static_pool['v3']['expected_factory']
+                    and v3.get('factory_code_sha256') == case.static_pool['v3']['expected_factory_code_sha256'],
+                    'LFJ_FOLLOW_FACTORY_IDENTITY')
         pool = next(pool for pool in snapshot['pools'] if pool['pool_id'] == case.new_pool)
         state, block = pool['lfj'], snapshot['reference']['block']
         require(state['factory'] == case.factory['address']
@@ -2318,10 +2375,14 @@ def follow_lfj_owner(case, prefix, token, scope, recorded, owner, set_head, rest
             and pool['lfj']['raw_reserve0'] == pool['lfj']['raw_reserve1'] == '0', 'LFJ_PARSER_EMPTY_CREATION')
     previous = created['reference']
     report = dict(created=created, blocks=[])
+    if follower:
+        follower.observe(created)
     for height in range(case.creation_height + 1, case.quote_height + 1):
         expected = case.quote_hash if height == case.quote_height else None
         snapshot, pool, record = advance(previous, height, expected)
         report['blocks'].append(record)
+        if follower:
+            follower.observe(snapshot)
         previous = snapshot['reference']
     require(pool['lfj']['bins'] and int(pool['lfj']['raw_reserve0']) > 0
             and int(pool['lfj']['raw_reserve1']) > 0, 'LFJ_PARSER_FUNDED_STATE')
@@ -2332,9 +2393,13 @@ def follow_lfj_owner(case, prefix, token, scope, recorded, owner, set_head, rest
                 and restored['pools'] == snapshot['pools'], 'LFJ_PARSER_RESTORED_STATE')
         previous = restored['reference']
         report['restart'] = dict(recovery, baseline=restored)
+        if follower:
+            follower.observe(restored)
     report['successors'] = []
     for height, expected in enumerate(case.quote_successors, case.quote_height + 1):
         snapshot, _, record = advance(previous, height, expected)
+        if follower:
+            follower.observe(snapshot)
         previous = snapshot['reference']
         report['successors'].append(record)
     fact_blocks = [member for record in (*report['blocks'], *report['successors'])
@@ -2342,6 +2407,8 @@ def follow_lfj_owner(case, prefix, token, scope, recorded, owner, set_head, rest
     report['execution_blocks'] = len(fact_blocks)
     report['discovered_pool_swap_facts'] = sum(swap['pool_id'] == case.new_pool
                                               for member in fact_blocks for swap in member['swaps'])
+    if follower:
+        report['router_follow'] = follower.evidence(report)
     return report
 
 
@@ -2717,7 +2784,14 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
         op_stack_v2_state_proof=False, lfj_v21_state_proof=False, slipstream_state_proof=False,
         sushi_v2_state_proof=False, proof_rpc=None, proof_rpc_block_number=False, proof_rpc_storage_batch_size=0,
         parser_only=False, replay_directory=None, case_name=None, parser_acceptance_binary=None,
-        expected_capture_sha256=None, proof_archive_path=None, proof_archive_sha256=None):
+        expected_capture_sha256=None, proof_archive_path=None, proof_archive_sha256=None, follow_router_binary=None,
+        follow_factory_archive=None, follow_factory_sha256=None):
+    require((follow_router_binary is None) == (follow_factory_archive is None) == (follow_factory_sha256 is None),
+            'LFJ_FOLLOW_FACTORY_PIN')
+    if follow_router_binary:
+        require(case_name == 'avalanche-lfj-follow' and replay_directory is not None and expected_capture_sha256
+                and lfj_v21_state_proof and router_binary is None, 'LFJ_FOLLOW_REPLAY_OPTIONS')
+        router_digest = hashlib.sha256(follow_router_binary.read_bytes()).hexdigest()
     require(replay_directory is None or parser_only and parser_acceptance_binary, 'FACTORY_PROBE_REPLAY_BINARY')
     require(expected_capture_sha256 is None or replay_directory is not None, 'FACTORY_RPC_ARCHIVE_MANIFEST_PIN')
     require((proof_archive_path is None) == (proof_archive_sha256 is None), 'FACTORY_FIXED_PROOF_ARCHIVE_PIN')
@@ -2903,6 +2977,9 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
                         for source, blocks in sealed.items() for rows in blocks.values() for key, expected in rows.items()),
                     'SLIPSTREAM_SUCCESSOR_ARCHIVE_REPLAY')
         restart_owner = archived['restart_owner']
+        if follow_router_binary:
+            require(restart_owner is True, 'LFJ_FOLLOW_RESTART_REQUIRED')
+            case = with_follow_factory(case, recorded, follow_factory_archive, follow_factory_sha256)
         proof_rpc = 'http://127.0.0.1' if captured_proof['enabled'] else None
         proof_rpc_block_number = captured_proof['by_number']
         proof_rpc_storage_batch_size = captured_batch_size
@@ -2930,7 +3007,7 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
         parser_cfg['history']['enabled'] = False
         parser_cfg['startup']['max_tail_blocks'] = 8
         parser_cfg['journal'].update(
-            poll_interval_ms=4000, request_timeout_ms=60000,
+            poll_interval_ms=500 if follow_router_binary else 4000, request_timeout_ms=60000,
             raw_evidence=dict(max_bytes=256 << 20, max_records=5000, max_record_bytes=80 << 20),
         )
         parser_cfg['chains'] = [dict(
@@ -3064,9 +3141,19 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
                 'FACTORY_SCOPE_MISSING_COMMITTED_POOL')
 
         if parser_only:
+            follower = None
+            if follow_router_binary:
+                router_cfg = config_for('dex-router', out / 'router', token, router_port)
+                router_cfg['chains'] = [dict(base, rpc_urls=[], pools=[])]
+                router_cfg['journal'].update(source_urls=[parser], source_auth_tokens={parser: token})
+                child = start(stack, 'dex-router', router_cfg, out / 'router', follow_router_binary)
+                follower = LFJRouterFollower(child, router, token, case.chain)
+
             def restart_parser(previous):
                 nonlocal active_owner
                 stop(owner)
+                if follower:
+                    follower.unavailable()
                 restarted = start_parser('restart')
                 active_owner = restarted
                 qualified = wait(restarted, source_status, token, lambda state:
@@ -3088,8 +3175,17 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
                 report = follow_slipstream_owner(case, prefix, token, scope, recorded, owner, set_head, restart,
                                                  sealed_successors=sealed_successors_digest is not None)
             else:
-                report = follow_lfj_owner(case, prefix, token, scope, recorded, owner, set_head, restart)
+                report = follow_lfj_owner(case, prefix, token, scope, recorded, owner, set_head, restart,
+                                          follower=follower)
             stack.close()
+            if follower:
+                require(hashlib.sha256(follow_router_binary.read_bytes()).hexdigest() == router_digest,
+                        'LFJ_FOLLOW_ROUTER_BINARY_CHANGED')
+                report['router_follow'].update(router_sha256=router_digest, capture_sha256=expected_capture_sha256,
+                                               factory_archive_sha256=follow_factory_sha256,
+                                               factory_code_sha256=case.static_pool['v3']['expected_factory_code_sha256'],
+                                               parser_poll_ms=parser_cfg['journal']['poll_interval_ms'],
+                                               router_poll_ms=router_cfg['journal']['poll_interval_ms'])
             require(not offline_miss.is_set(), 'FACTORY_RPC_ARCHIVE_UNRECORDED_REQUEST')
             if parser_acceptance_binary:
                 probe_audits = {}
@@ -3448,8 +3544,12 @@ if __name__ == '__main__':
     args.add_argument('--parser-acceptance-bin', type=Path,
                       help='record or replay the normal owner capability challenges in parser-only mode')
     args.add_argument('--router-bin', type=Path)
+    args.add_argument('--follow-router-bin', type=Path,
+                      help='also verify every Avalanche owner view with this Router during pinned offline replay')
+    args.add_argument('--follow-factory-archive', type=Path, help='Avalanche per-block V3 factory code observations')
+    args.add_argument('--follow-factory-sha256', help='independent SHA-256 of the V3 factory archive')
     args.add_argument('--parser-only', action='store_true',
-                      help='verify supported fixed discovery windows through the normal Go Parser without a Router')
+                      help='verify supported fixed discovery windows through the Go Parser without live quote RPCs')
     args.add_argument('--restart-owner', action='store_true',
                       help='verify catalog replay and authenticated scope recovery after parser restart')
     args.add_argument('--capture-directory', type=Path, help='retain the report and raw evidence in a new directory')
@@ -3479,6 +3579,12 @@ if __name__ == '__main__':
     args.add_argument('--proof-rpc-storage-batch-size', type=int,
                       help='limit storage keys per request to a dedicated Avalanche LFJ proof RPC (1–256)')
     opts = args.parse_args()
+    if not ((opts.follow_router_bin is None) == (opts.follow_factory_archive is None)
+            == (opts.follow_factory_sha256 is None)):
+        args.error('--follow-router-bin, --follow-factory-archive and --follow-factory-sha256 must be used together')
+    if opts.follow_router_bin and not (opts.follow_router_bin.is_file() and opts.case == 'avalanche-lfj-follow'
+                                       and opts.parser_only and opts.replay_directory and opts.expected_capture_sha256):
+        args.error('--follow-router-bin requires a file and pinned avalanche-lfj-follow --parser-only replay')
     parser_only_cases = {'avalanche-lfj-follow': ('--lfj-v21-state-proof', opts.lfj_v21_state_proof),
                          'slipstream-swaps-follow': ('--slipstream-state-proof', opts.slipstream_state_proof)}
     if opts.parser_acceptance_bin and (not opts.parser_only or opts.parser_bin or not opts.parser_acceptance_bin.is_file()):
@@ -3606,5 +3712,7 @@ if __name__ == '__main__':
                 parser_only=opts.parser_only, replay_directory=opts.replay_directory, case_name=opts.case,
                 parser_acceptance_binary=parser_acceptance_binary,
                 expected_capture_sha256=opts.expected_capture_sha256, proof_archive_path=opts.fixed_proof_archive,
-                proof_archive_sha256=opts.fixed_proof_archive_sha256)
+                proof_archive_sha256=opts.fixed_proof_archive_sha256,
+                follow_router_binary=opts.follow_router_bin and opts.follow_router_bin.resolve(),
+                follow_factory_archive=opts.follow_factory_archive, follow_factory_sha256=opts.follow_factory_sha256)
     print(f'Passed public factory process acceptance for {opts.case}')
