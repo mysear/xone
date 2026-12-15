@@ -118,14 +118,31 @@ class TLSAuthorityFixture:
             require(result.returncode == 0, f'Docker {command[0]} could not prepare the TLS fixture: '
                     + result.stdout[-500:])
 
-    def _await(self, label, operation, timeout=45):
+    def _await(self, label, operation, *, timeout, attempt_timeout):
         deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            last = operation()
-            if last.returncode == 0:
-                return last.stdout
-            time.sleep(0.5)
-        raise RuntimeError(f'{label} did not become ready: {last.stdout[-450:]}')
+        detail = 'deadline elapsed before first probe'
+        while (remaining := deadline - time.monotonic()) > 0:
+            try:
+                last = operation(min(attempt_timeout, remaining))
+            except subprocess.TimeoutExpired as exc:
+                # A cold broker can outlast one CLI call. Retry only readiness
+                # probes, never a topic creation or an ACL change.
+                output = exc.stdout or b''
+                if isinstance(output, bytes):
+                    output = output.decode(errors='replace')
+                detail = f'probe timed out after {exc.timeout:.2f}s: {output[-450:]}'
+            else:
+                if last.returncode == 0:
+                    if time.monotonic() <= deadline:
+                        return last.stdout
+                    detail = 'probe completed after deadline'
+                    break
+                detail = f'exit {last.returncode}: {last.stdout[-450:]}'
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(0.5, remaining))
+        raise RuntimeError(f'{label} did not become ready within {timeout}s: {detail}')
 
     def _start_postgres(self, startup):
         private_file(self.directory / 'pg_hba.conf', 'local all all trust\n'
@@ -141,8 +158,9 @@ class TLSAuthorityFixture:
                          '-c hba_file=/fixture/pg_hba.conf'])
         # The official image starts a temporary Unix-socket server while initializing.
         # A successful TCP connection to SSL is the barrier for its final daemon.
-        self._await('PostgreSQL TLS', lambda: run(['docker', 'exec', self.pg, 'pg_isready', '-h', '127.0.0.1'],
-                                                check=False, timeout=5))
+        self._await('PostgreSQL TLS', lambda budget: run(
+            ['docker', 'exec', self.pg, 'pg_isready', '-h', '127.0.0.1'], check=False, timeout=budget),
+            timeout=45, attempt_timeout=5)
         schema = (ROOT / 'integration/postgres/schema.sql').read_text()
         role_sql = '\n'.join(f'CREATE ROLE {name} LOGIN;' for name in PG_ROLES.values())
         grants = ','.join(PG_ROLES.values())
@@ -169,6 +187,11 @@ class TLSAuthorityFixture:
                        f'ssl.keystore.certificate.chain={self._pem(role + ".pem")}\n')
         return output if broker else 'security.protocol=SSL\n' + output
 
+    def _await_kafka(self):
+        self._await('Kafka mutual TLS', lambda budget: self.kafka_cli(
+            'kafka-topics', 'admin', ['--list'], check=False, timeout=budget),
+            timeout=60, attempt_timeout=30)
+
     def _start_kafka(self, startup):
         for role in (*CHAINS, 'router', 'admin', 'ungranted'):
             private_file(self.directory / (role + '.properties'), self._tls_properties(role))
@@ -191,7 +214,7 @@ class TLSAuthorityFixture:
                          '-e', 'KAFKA_HEAP_OPTS=-Xms128m -Xmx512m', '-e', 'LOG_DIR=/tmp'],
                         ['-euc', 'cd /opt/kafka; bin/kafka-storage.sh format -t "$(bin/kafka-storage.sh random-uuid)" '
                          '-c /fixture/server.properties; exec bin/kafka-server-start.sh /fixture/server.properties'])
-        self._await('Kafka mutual TLS', lambda: self.kafka_cli('kafka-topics', 'admin', ['--list'], check=False), 60)
+        self._await_kafka()
         for role, topic in TOPICS.items():
             self.kafka_cli('kafka-topics', 'admin', ['--create', '--topic', topic, '--partitions', '1',
                                                      '--replication-factor', '1'])
@@ -207,11 +230,12 @@ class TLSAuthorityFixture:
         flags = [item for operation in operations for item in ('--operation', operation)]
         self.kafka_cli('kafka-acls', 'admin', ['--add', '--allow-principal', 'User:CN=' + role, *flags, *resource])
 
-    def kafka_cli(self, tool, role, args, *, host=None, data=None, check=True):
+    def kafka_cli(self, tool, role, args, *, host=None, data=None, check=True, timeout=30):
         flag = {'kafka-console-producer': '--producer.config', 'kafka-console-consumer': '--consumer.config'}.get(
             tool, '--command-config')
         return run(['docker', 'exec', '-i', self.kafka, '/opt/kafka/bin/' + tool + '.sh', '--bootstrap-server',
-                    host or self.broker, flag, f'/fixture/{role}.properties', *args], data=data, check=check, timeout=30)
+                    host or self.broker, flag, f'/fixture/{role}.properties', *args],
+                   data=data, check=check, timeout=timeout)
 
     def pg_query(self, role, *, identity=None, host='localhost', sslmode='verify-full'):
         cert = f' sslcert=/fixture/{identity}.pem sslkey=/fixture/{identity}.key' if identity else ''

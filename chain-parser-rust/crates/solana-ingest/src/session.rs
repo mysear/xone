@@ -23,6 +23,23 @@ pub struct Writer {
     renewed: Instant,
 }
 
+// Broker errors may include dynamic details. Only expose fixed labels.
+fn warm_fallback(error: xone_domain::Error) -> Result<(&'static str, &'static str)> {
+    Ok(match error.0.as_str() {
+        "KAFKA_TOPIC_ID_CHANGED" => return Err(error),
+        "STANDBY_PENDING" => ("eligibility", "PENDING_UNIT"),
+        "STANDBY_ANCHOR_READ" => ("anchor_read", "READ_OR_VALIDATION_FAILED"),
+        "STANDBY_ANCHOR_UNAVAILABLE" => ("anchor_read", "NO_ELIGIBLE_ANCHOR"),
+        "STANDBY_ANCHOR_EPOCH" => ("anchor_read", "WRITER_EPOCH"),
+        "STANDBY_STALE_FLOOR" => ("floor_check", "STALE_OR_CONFLICTING_FLOOR"),
+        "KAFKA_TAIL_DEADLINE" => ("anchor_replay", "TAIL_DEADLINE"),
+        "KAFKA_TOPIC_ID_DEADLINE" => ("anchor_replay", "TOPIC_ID_DEADLINE"),
+        "KAFKA_WARM_ANCHOR_CONFLICT" => ("anchor_replay", "ANCHOR_CONFLICT"),
+        "KAFKA_WARM_ANCHOR_RANGE" => ("anchor_replay", "ANCHOR_RANGE"),
+        _ => ("anchor_replay", "REPLAY_FAILED"),
+    })
+}
+
 fn warm_floor_is_current(
     lease: &Lease,
     previous: Option<&SnapshotRef>,
@@ -225,54 +242,44 @@ impl Writer {
                 )?;
                 let topic_id = producer.observe_topic_id()?;
                 let max_bytes = config.config.journal.max_payload_bytes;
-                let warm = mirror_store.map(|store| {
+                let warm = mirror_store.ok_or_else(|| err("STANDBY_PENDING")).and_then(|store| {
                     // The optimisation gets one shared deadline. The fallback
                     // retains its original independent full-tail budget.
                     let deadline = Instant::now() + (timeout / 4).min(Duration::from_secs(2));
-                    let Some(anchor) = read_warm_anchor(&store, &ch, topic, max_bytes, config.config.baseline_age_ms(&ch.key)).ok().flatten() else {
-                        return Ok(None);
-                    };
+                    let anchor = read_warm_anchor(&store, &ch, topic, max_bytes, config.config.baseline_age_ms(&ch.key))
+                        .map_err(|_| err("STANDBY_ANCHOR_READ"))?
+                        .ok_or_else(|| err("STANDBY_ANCHOR_UNAVAILABLE"))?;
                     if anchor.unit.snapshot.reference.writer_epoch >= replay_lease.writer_epoch {
-                        return Ok(None);
+                        return Err(err("STANDBY_ANCHOR_EPOCH"));
                     }
-                    let latest = match owner_replay_from_anchor_with_topic_id(&connection, topic, &anchor, max_bytes, k.max_tail_records, deadline, Some(&topic_id)) {
-                        Ok(latest) => latest,
-                        Err(error) if error.0 == "KAFKA_TOPIC_ID_CHANGED" => return Err(error),
-                        Err(_) => return Ok(None),
-                    };
-                    if !warm_floor_is_current(&replay_lease, replay_previous.as_ref(), &latest.unit.snapshot.reference) {
-                        return Ok(None);
-                    }
-                    let Some(position) = anchor.position else { return Ok(None) };
-                    Ok(Some((latest, (anchor.cursor.offset, position.begin_offset))))
-                }).transpose()?.flatten();
-                let (replay, warm_offsets) = if let Some((latest, offsets)) = warm {
-                    (
-                        OwnerTailReplay {
-                            latest: Some(latest),
-                            matched: None,
-                            fully_clipped: false,
-                        },
-                        Some(offsets),
-                    )
-                } else {
-                    let replay = owner_replay_tail_with_topic_id(
-                        &connection,
-                        topic,
-                        max_bytes,
-                        k.max_tail_records,
-                        timeout,
-                        prepared_sequence,
-                        Some(&topic_id),
+                    let latest = owner_replay_from_anchor_with_topic_id(
+                        &connection, topic, &anchor, max_bytes, k.max_tail_records, deadline, Some(&topic_id),
                     )?;
-                    (replay, None)
+                    if !warm_floor_is_current(&replay_lease, replay_previous.as_ref(), &latest.unit.snapshot.reference) {
+                        return Err(err("STANDBY_STALE_FLOOR"));
+                    }
+                    let position = anchor.position.ok_or_else(|| err("STANDBY_ANCHOR_UNAVAILABLE"))?;
+                    Ok((latest, (anchor.cursor.offset, position.begin_offset)))
+                });
+                let (replay, scan) = match warm {
+                    Ok((latest, offsets)) => (
+                        OwnerTailReplay { latest: Some(latest), matched: None, fully_clipped: false },
+                        Ok(offsets),
+                    ),
+                    Err(error) => {
+                        let fallback = warm_fallback(error)?;
+                        let replay = owner_replay_tail_with_topic_id(
+                            &connection, topic, max_bytes, k.max_tail_records, timeout, prepared_sequence, Some(&topic_id),
+                        )?;
+                        (replay, Err(fallback))
+                    }
                 };
                 producer.observe_topic_id()?;
-                Ok::<_, xone_domain::Error>((producer, replay, warm_offsets, topic_id))
+                Ok::<_, xone_domain::Error>((producer, replay, scan, topic_id))
             })
             .await
             .map_err(|_| err("KAFKA_INIT_TASK"))?;
-            let (producer, replay, warm, topic_id) = opened?;
+            let (producer, replay, scan, topic_id) = opened?;
             let OwnerTailReplay {
                 latest,
                 matched,
@@ -318,7 +325,7 @@ impl Writer {
             }
             let latest_progress = latest.as_ref().map(|row| (row.unit.snapshot.reference.journal_seq, row.cursor.offset));
             let (floor, pending, latest_current_assignment) = tokio::time::timeout(budget, async {
-                if warm.is_some() {
+                if scan.is_ok() {
                     pg.check(&lease, 0).await?;
                 }
                 if let Some(reference) = previous.as_ref().filter(|r| r.journal_seq != 0) {
@@ -477,15 +484,15 @@ impl Writer {
                 recovery = Some(writer.publish_revocation(pg, cfg, intent, &predecessor).await?);
             }
             if let (Some(standby), Some((journal_seq, offset))) = (standby, latest_progress) {
-                if let Some((anchor_offset, scan_start)) = warm {
-                    standby.logger.event("info", "standby_takeover_anchor_verified", json!({
+                match scan {
+                    Ok((anchor_offset, scan_start)) => standby.logger.event("info", "standby_takeover_anchor_verified", json!({
                         "chain_key": chain.key, "anchor_offset": anchor_offset, "journal_seq": journal_seq,
                         "offset": offset, "scan_start": scan_start,
-                    }));
-                } else {
-                    standby.logger.event("info", "standby_takeover_full_tail", json!({
+                    })),
+                    Err((stage, reason)) => standby.logger.event("info", "standby_takeover_full_tail", json!({
                         "chain_key": chain.key, "journal_seq": journal_seq, "offset": offset,
-                    }));
+                        "fallback_stage": stage, "fallback_reason": reason,
+                    })),
                 }
             }
             Ok((writer, recovery))
@@ -715,6 +722,22 @@ impl Writer {
         )
         .await;
     }
+}
+
+#[test]
+fn warm_replay_diagnostics_are_bounded_and_topic_replacement_is_fatal() {
+    for (code, stage, reason) in [
+        ("STANDBY_ANCHOR_READ", "anchor_read", "READ_OR_VALIDATION_FAILED"),
+        ("KAFKA_TOPIC_ID_DEADLINE", "anchor_replay", "TOPIC_ID_DEADLINE"),
+        ("KAFKA_WARM_ANCHOR_CONFLICT", "anchor_replay", "ANCHOR_CONFLICT"),
+        ("KAFKA_TAIL_FETCH:dynamic-details", "anchor_replay", "REPLAY_FAILED"),
+    ] {
+        assert_eq!(warm_fallback(err(code)).unwrap(), (stage, reason));
+    }
+    assert_eq!(
+        warm_fallback(err("KAFKA_TOPIC_ID_CHANGED")).unwrap_err().0,
+        "KAFKA_TOPIC_ID_CHANGED"
+    );
 }
 
 #[test]

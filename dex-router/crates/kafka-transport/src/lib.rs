@@ -1429,6 +1429,40 @@ struct TailRead {
     fully_clipped: bool,
 }
 
+fn tail_consumer_config(
+    connection: &BrokerConnection,
+    group: &str,
+    warm: bool,
+) -> rdkafka::ClientConfig {
+    let mut config = connection.client_config();
+    config
+        .set("group.id", group)
+        .set("isolation.level", "read_committed")
+        .set("enable.auto.commit", "false")
+        .set("enable.auto.offset.store", "false")
+        .set("enable.partition.eof", "true")
+        .set("auto.offset.reset", "error")
+        .set("allow.auto.create.topics", "false");
+    if warm {
+        // An outstanding long poll can queue the post-scan DescribeTopics
+        // behind another fetch. Leave room for both inside the warm deadline.
+        config.set("fetch.wait.max.ms", "50");
+    }
+    config
+}
+
+#[test]
+fn warm_tail_bounds_long_poll_without_changing_full_replay() {
+    let connection = BrokerConnection::plaintext(&["localhost:9092".into()]);
+    for warm in [true, false] {
+        let config = tail_consumer_config(&connection, "xone-owner-bootstrap-tail", warm);
+        assert_eq!(config.get("fetch.wait.max.ms"), warm.then_some("50"));
+        assert_eq!(config.get("isolation.level"), Some("read_committed"));
+        assert_eq!(config.get("enable.partition.eof"), Some("true"));
+        assert_eq!(config.get("enable.auto.commit"), Some("false"));
+    }
+}
+
 fn read_tail(
     connection: &BrokerConnection,
     topic: &str,
@@ -1463,15 +1497,7 @@ fn read_tail(
         TailPolicy::Consumer => "quote.peer-checkpoint",
         TailPolicy::Standby(group) => group,
     };
-    let consumer: BaseConsumer = connection
-        .client_config()
-        .set("group.id", group)
-        .set("isolation.level", "read_committed")
-        .set("enable.auto.commit", "false")
-        .set("enable.auto.offset.store", "false")
-        .set("enable.partition.eof", "true")
-        .set("auto.offset.reset", "error")
-        .set("allow.auto.create.topics", "false")
+    let consumer: BaseConsumer = tail_consumer_config(connection, group, warm.is_some())
         .create()
         .map_err(|_| err("KAFKA_CLIENT_CONFIG"))?;
     let verify_topic_id = || {

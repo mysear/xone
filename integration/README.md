@@ -1708,7 +1708,20 @@ XONE_PARSER_STANDBY_PROCESS_TEST=1 \
 
 ### Kafka 日志裁剪后的接管
 
-在隔离 PostgreSQL 和 Kafka 中启动正常 Go Parser，留存已提交检查点。停主后通过 `DeleteRecords` 完全裁剪原 topic。用空 KV 启动新主时，核对新主实际取得租约并报告 `JOURNAL_COMMITTED_FLOOR_MISSING`，同时确认 PostgreSQL 提交水位和 Kafka 尾端均未推进。随后从原 KV 重启并推进来源，接管须在同一 topic 上发布新基线。报告包含裁剪前后的 Topic ID、偏移、控制面水位和检查点。
+在隔离 PostgreSQL 和 Kafka 中启动正常 Go Parser，留存已提交检查点。停主后通过 `DeleteRecords` 完全裁剪原 topic。以下两案分别使用全新的输出目录，检查点通过 `--require-tail-tip --unit-out` 保存 v3 回执和原始 JournalUnit，并核对提交载荷摘要。
+
+保留完整的 PostgreSQL 恢复投影时，新主使用空 KV 从区块 280 重建基线，随后继续提交 281。逐次核对写者代次、历史缺口、提交序号和同一 Topic ID 的物理偏移。
+
+```sh
+XONE_PARSER_KAFKA_COLD_TEST=1 \
+  XONE_KAFKA_COLD_GO_PARSER=/path/to/chain-parser-go \
+  XONE_KAFKA_COLD_SOURCE_EVIDENCE=/path/to/source-evidence \
+  XONE_KAFKA_COLD_ARTIFACTS=/path/to/new-cold-artifacts \
+  python3.11 -B integration/tools/acceptance/tests/test_parser_kafka_loss_process.py \
+  -v ParserKafkaLossProcessTests.test_go_empty_owner_recovers_from_projected_floor_and_continues_after_full_retention
+```
+
+模拟旧库缺少完整恢复投影时，用空 KV 启动新主时，核对新主实际取得租约并报告 `JOURNAL_COMMITTED_FLOOR_MISSING`，同时确认 PostgreSQL 提交水位和 Kafka 尾端均未推进。随后从原 KV 重启并推进来源，接管须在同一 topic 上发布新基线。报告包含裁剪前后的 Topic ID、偏移、控制面水位和检查点。
 
 ```sh
 XONE_PARSER_KAFKA_LOSS_TEST=1 \

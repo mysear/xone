@@ -141,6 +141,11 @@ def keep_log(path, output, token, dsn):
 
 
 class ParserKafkaLossProcessTests(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get('XONE_PARSER_KAFKA_COLD_TEST') == '1', 'opt in to isolated Kafka cold recovery')
+    def test_go_empty_owner_recovers_from_projected_floor_and_continues_after_full_retention(self):
+        self.exercise_scenario(self.exercise_cold, 'COLD', 'go-kafka-projected-cold',
+                               'LOCAL_CONTROLLED_GO_OWNER_PROJECTED_COLD_RECOVERY')
+
     @unittest.skipUnless(os.environ.get('XONE_PARSER_KAFKA_LOSS_TEST') == '1', 'opt in to isolated Kafka retention')
     def test_go_legacy_cold_owner_fails_closed_but_same_kv_recovers_after_full_retention(self):
         self.exercise_scenario(self.exercise_go, 'LOSS', 'parser-round46/go-kafka-retention-cold',
@@ -177,9 +182,15 @@ class ParserKafkaLossProcessTests(unittest.TestCase):
         takeover.atomic_json(reference_path, reference)
         path = output / f'{label}-writer-checkpoint.json'
         observer = takeover.ParserFieldTakeoverProcessTests()
+        unit = output / f'{label}-writer-unit.pb'
         row = observer.read_writer_observation(auditor, 'checkpoint', path, '--config', str(config_path),
-                                               '--reference', str(reference_path), '--require-tail-tip')['report']
-        self.assertEqual((row['version'], row['reference'], row['partition']), (2, reference, 0))
+                                               '--reference', str(reference_path), '--require-tail-tip',
+                                               '--unit-out', str(unit))['report']
+        self.assertEqual((row['version'], row['reference'], row['partition']), (3, reference, 0))
+        self.assertEqual(row['scope'], 'PARSER_COMMITTED_CHECKPOINT')
+        self.assertEqual(row['commit_payload_sha256'], takeover.sha256(unit.read_bytes()))
+        if topic_id is not None:
+            self.assertEqual(row['topic_id'], topic_id)
         self.assertEqual(row['holder_sha256'], takeover.sha256(owner['control']['instance_id'].encode()))
         self.assertEqual(row['topic_sha256'], takeover.sha256(TOPIC.encode()))
         return row
@@ -275,7 +286,7 @@ class ParserKafkaLossProcessTests(unittest.TestCase):
         self.assertEqual(report['restart_pg_binding'], expected_binding)
         self.assertEqual(report['restart_kafka_watermark'], clipped, 'restarted owner appended to replacement topic')
 
-    def exercise_go(self, binary, auditor, infra, root, providers, output, report):
+    def trim_original(self, binary, auditor, infra, root, providers, output, report):
         chain = Chain()
         source = providers.enter_context(fixture_endpoint(chain.provider(False)))
         witness = providers.enter_context(fixture_endpoint(chain.provider(True)))
@@ -300,6 +311,69 @@ class ParserKafkaLossProcessTests(unittest.TestCase):
         retained = watermark(infra)
         self.assertEqual(retained, dict(topic_id=before['topic_id'], earliest=before['latest'], latest=before['latest']))
         report['after_retention'] = retained
+        return chain, source, witness, original
+
+    def exercise_cold(self, binary, auditor, infra, root, providers, output, report):
+        chain, source, witness, _ = self.trim_original(binary, auditor, infra, root, providers, output, report)
+        retained, lease = report['after_retention'], report['post_stop_lease']
+
+        def projection():
+            raw = pg_query(infra, "SELECT journal_recovery_floor FROM xone.chain_lease WHERE chain_key=:'chain';")
+            floor = json.loads(raw)
+            self.assertEqual(floor['topic_id'], retained['topic_id'])
+            return floor
+
+        prior = report['expired_projection'] = projection()
+        old = prior['reference']
+        self.assertEqual(old['block'], takeover.go_reference(chain))
+        for key in (*COUNTERS, 'writer_epoch'):
+            self.assertEqual(old[key], lease[key])
+        self.assertEqual(prior['next_offset'] + 1, retained['latest'])
+        gaps = [{'from': 1, 'to': chain.head - 1, 'reason': 'HEAD_FIRST_HISTORY_DECOUPLED'}]
+        self.assertEqual(prior['history_gaps'], gaps)
+        chain.head += 180
+        gaps.append({'from': old['block']['number_or_slot'] + 1, 'to': chain.head - 1,
+                     'reason': 'HEAD_FIRST_HISTORY_DECOUPLED'})
+        directory = root / 'cold'
+        config = takeover.go_owner_config(directory, infra, source, COLD_ID)
+        config['chains'][0]['rpc_urls'] = [source, witness]
+        self.assertFalse(Path(config['state']['path']).exists())
+        with ExitStack() as stack:
+            owner = takeover.start_owner(stack, binary, directory, config, ready=True)
+            status = owner['status_before']
+            begin = retained['latest']
+            for step, (label, kind) in enumerate((('recovered', 'ONLINE_BASELINE_COMMIT'), ('continued', 'BLOCK_COMMIT'))):
+                if step:
+                    chain.head += 1
+                    target = takeover.go_reference(chain)
+                    status = takeover.await_http(
+                        owner['process'], lambda: takeover.owner_read(owner, owner['status_path']),
+                        lambda reply: takeover.owner_ready(owner, reply)
+                        and reply['body']['snapshot_ref']['block'] == target,
+                        time.monotonic() + 25, label)
+                ref = status['snapshot_ref']
+                self.assertEqual(ref['block'], takeover.go_reference(chain))
+                self.assertEqual(ref['journal_seq'], old['journal_seq'] + 1 + step)
+                self.assertEqual(ref['online_generation'], old['online_generation'] + 1)
+                self.assertEqual(ref['canonical_epoch'], old['canonical_epoch'])
+                self.assertGreater(ref['writer_epoch'], old['writer_epoch'])
+                self.assertEqual(ref['writer_epoch'], owner['status_before']['snapshot_ref']['writer_epoch'])
+                self.assertEqual(status['history_gaps'], gaps)
+                point = self.checkpoint(auditor, root, output, label, owner, ref, topic_id=retained['topic_id'])
+                self.assertEqual((point['unit_kind'], point['begin_offset']), (kind, begin))
+                self.assertGreater(point['next_offset'], begin)
+                current = report[label] = projection()
+                self.assertEqual(current['reference'], ref)
+                self.assertEqual(current['kind'], kind)
+                self.assertEqual(current['next_offset'], point['next_offset'])
+                self.assertEqual(current['history_gaps'], gaps)
+                begin = point['next_offset'] + 1
+            report['after_continue'] = watermark(infra)
+            self.assertEqual(report['after_continue'], dict(retained, latest=begin))
+
+    def exercise_go(self, binary, auditor, infra, root, providers, output, report):
+        chain, source, witness, original = self.trim_original(binary, auditor, infra, root, providers, output, report)
+        retained, floor = report['after_retention'], report['post_stop_lease']
 
         # Model an upgraded legacy deployment with a committed sequence but no
         # exact projection from a writer that supports cold recovery.
