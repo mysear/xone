@@ -13,7 +13,7 @@ async function check(dir, kind) {
   const read = async file => JSON.parse(await readFile(join(dir, file), 'utf8'));
   const quote = parseQuoteResponse(await readFile(join(dir,'verified-quote.json'),'utf8'));
   const policy = quote.searchPolicyLimits?.policyVersion;
-  const gridEdges = policy === 'quote-search-policy/208';
+  const gridEdges = policy === 'quote-search-policy/208' || policy === 'quote-search-policy/209';
   const activeShared = gridEdges || policy === 'quote-search-policy/207';
   const seeds = quote.searchPolicyLimits?.sharedCurveSeeds;
   if (activeShared || seeds !== undefined) assert.equal(seeds?.maxProposalsPerPair, activeShared ? 8 : 4);
@@ -63,7 +63,8 @@ async function check(dir, kind) {
       maxReplays:32, policy:curveSeeded ?
         'CURVE_SEEDED_ROUND_ROBIN_ADAPTIVE_INTEGER_TRANSFERS' : 'ROUND_ROBIN_ADAPTIVE_INTEGER_TRANSFERS',
     });
-    assert.equal(quote.searchPolicyLimits.finalCandidateRetentionPolicy,
+    assert.equal(quote.searchPolicyLimits.finalCandidateRetentionPolicy, policy === 'quote-search-policy/209' ?
+      'FULL_COST_WHEN_COMPARABLE_WITH_GROSS_AND_SPLIT_FALLBACK' :
       'KEEP_FULL_FALLBACK_AND_SPLIT_COVER_THEN_BEST_FUNDABLE_FULL_DIRECT');
     assert.equal(quote.searchPolicyLimits.candidatePairProbePolicy, gridEdges ?
       'BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_GAPS_TAILS_AND_GRID_EDGES' :

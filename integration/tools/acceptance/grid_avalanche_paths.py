@@ -9,7 +9,7 @@ from pathlib import Path
 
 from enriched_grid_test import canonical
 from grid_parity import read, require
-from joint_quote_window import audit_search_policy
+from joint_quote_window import GRID_EDGE_POLICIES, audit_search_policy
 from r01_public_catalog_capture import write_new
 
 
@@ -206,8 +206,9 @@ def verify_commitment(row, settlement, ordered_pools):
     strategy, search = q['quality']['candidateSearch']['strategy'], q['searchPolicyHash']
     # Compare to the original /207 limits after checking the actual commitment.
     base = limits
-    if limits['policyVersion'] == 'quote-search-policy/208':
+    if limits['policyVersion'] in GRID_EDGE_POLICIES:
         base = dict(limits, policyVersion='quote-search-policy/207',
+                    finalCandidateRetentionPolicy='KEEP_FULL_FALLBACK_AND_SPLIT_COVER_THEN_BEST_FUNDABLE_FULL_DIRECT',
                     candidatePairProbePolicy='BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_GAPS_AND_TAILS')
     require(canonical(base) == LIMITS and q['engineVersion'] == engine, 'LFJ/V3 fixed search policy')
     amount_fields = {'sellAmount'} if exact_in else {'buyAmount', 'maxSellAmount'}

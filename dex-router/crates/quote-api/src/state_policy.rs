@@ -67,7 +67,7 @@ impl Api {
     }
 }
 
-const SEARCH_POLICY_VERSION: &str = "quote-search-policy/208";
+const SEARCH_POLICY_VERSION: &str = "quote-search-policy/209";
 const CANDIDATE_RESERVE_DIVISOR: u32 = 2;
 const ALLOCATION_RESERVE_DIVISOR: u32 = 4;
 const EVIDENCE_RESERVE_DIVISOR: u32 = 2;
@@ -150,7 +150,7 @@ pub(super) fn search_policy_limits(config: &xone_config::ConfigSnapshot) -> Valu
     limits["singleRouteCostSeedOrder"] =
         "BOUNDED_FEES_RESERVE_BEST_FUNDABLE_FULL_DIRECT_AFTER_GROSS_LEADER".into();
     limits["finalCandidateRetentionPolicy"] =
-        "KEEP_FULL_FALLBACK_AND_SPLIT_COVER_THEN_BEST_FUNDABLE_FULL_DIRECT".into();
+        "FULL_COST_WHEN_COMPARABLE_WITH_GROSS_AND_SPLIT_FALLBACK".into();
     let price = config.simulation.solana_compute_unit_price_micro_lamports;
     if price > 0 {
         limits["solanaComputeUnitPriceMicroLamports"] = price.to_string().into();
@@ -265,6 +265,7 @@ pub(super) fn can_reuse_quote(response: &Value) -> bool {
         return false;
     };
     quality["budgetExhausted"] == !reasons.is_empty()
+        && quality["candidateSearch"]["executionFeePruning"]["retryable"] != true
         && quality["candidateSearch"]["refinementDeadlineHit"] != true
         && quality["allocationSearch"]["refinementDeadlineHit"] != true
         && quality["optionalEvidenceDeadlineHit"] != true

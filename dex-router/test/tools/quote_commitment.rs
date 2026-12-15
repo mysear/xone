@@ -242,6 +242,7 @@ fn verify(
             Some("quote-search-policy/206") => 206,
             Some("quote-search-policy/207") => 207,
             Some("quote-search-policy/208") => 208,
+            Some("quote-search-policy/209") => 209,
             _ => return Err("PROJECT_SEARCH_POLICY".into()),
         };
         let (forward, reverse) = if version >= 208 {
@@ -264,7 +265,9 @@ fn verify(
             &json!({"version":limits["policyVersion"],"economicPolicyHash":policy,
             "limits":limits,"exactInStrategy":forward,"exactOutStrategy":reverse}),
         )?;
-        let direct = if version >= 198 {
+        let direct = if version >= 209 {
+            json!("FULL_COST_WHEN_COMPARABLE_WITH_GROSS_AND_SPLIT_FALLBACK")
+        } else if version >= 198 {
             json!("KEEP_FULL_FALLBACK_AND_SPLIT_COVER_THEN_BEST_FUNDABLE_FULL_DIRECT")
         } else {
             json!("KEEP_FULL_FALLBACK_AND_SPLIT_COVER_THEN_MISSING_FULL_DIRECT")

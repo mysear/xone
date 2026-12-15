@@ -187,7 +187,7 @@ def fetch_quote(base, token, quote, timeout):
         return response.code, value
 
 
-GRID_EDGE_POLICIES = ("quote-search-policy/208",)
+GRID_EDGE_POLICIES = ("quote-search-policy/208", "quote-search-policy/209")
 ACTIVE_SHARED_POLICIES = ("quote-search-policy/207", *GRID_EDGE_POLICIES)
 ACTIVE_ROUTE_POLICIES = ("quote-search-policy/206", *ACTIVE_SHARED_POLICIES)
 ACTIVE_CENTER_POLICIES = ("quote-search-policy/205", *ACTIVE_ROUTE_POLICIES)
@@ -269,9 +269,9 @@ def audit_search_policy(quote):
             strategies = {"EXACT_IN": "FORWARD_TOKEN_BEAM_V39", "EXACT_OUT": "REVERSE_TOKEN_BEAM_V64"}
         else:
             strategies = {"EXACT_IN": "FORWARD_TOKEN_BEAM_V38", "EXACT_OUT": "REVERSE_TOKEN_BEAM_V63"}
-        require(limits.get("finalCandidateRetentionPolicy") ==
-                "KEEP_FULL_FALLBACK_AND_SPLIT_COVER_THEN_BEST_FUNDABLE_FULL_DIRECT",
-                "invalid direct retention policy")
+        retention = ("FULL_COST_WHEN_COMPARABLE_WITH_GROSS_AND_SPLIT_FALLBACK" if version == "quote-search-policy/209"
+                     else "KEEP_FULL_FALLBACK_AND_SPLIT_COVER_THEN_BEST_FUNDABLE_FULL_DIRECT")
+        require(limits.get("finalCandidateRetentionPolicy") == retention, "invalid direct retention policy")
     elif version in ("quote-search-policy/196", "quote-search-policy/197"):
         strategies = {"EXACT_IN": "FORWARD_TOKEN_BEAM_V37", "EXACT_OUT": "REVERSE_TOKEN_BEAM_V62"}
         require(limits.get("finalCandidateRetentionPolicy") ==

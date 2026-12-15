@@ -966,7 +966,25 @@ impl Api {
                         allocation.routes.iter().map(|route| route.path.edges.as_slice()),
                     ))
                 };
-                let candidates = xone_routing::search_with_refinement_cutoff_and_exclusions(
+                // The same deadline participates in the plan hash for both stages.
+                let mut pinned_context = None;
+                let make_context = || -> Result<Context> {
+                    let expires = now_ms()
+                        .checked_add(routing.quote_ttl_ms)
+                        .ok_or_else(|| err("TIMESTAMP_OVERFLOW"))?;
+                    Ok(Context {
+                        chain_key: req.chain_key.clone(),
+                        caller: req.caller.clone(),
+                        recipient: req.recipient.clone(),
+                        sell_token: req.sell_token.clone(),
+                        buy_token: req.buy_token.clone(),
+                        slippage_bps: req.slippage_bps,
+                        deadline_ms: expires,
+                    })
+                };
+                let candidate_cutoff = crate::state_policy::candidate_refinement_cutoff(deadline);
+                let mut pruning = candidate_costs::Pruning::default();
+                let candidates = xone_routing::search_with_candidate_costs(
                     &worker_view.graph,
                     &worker_view.pools,
                     (&req.sell_token, &req.buy_token),
@@ -981,7 +999,7 @@ impl Api {
                         funds: Some(funds),
                     },
                     xone_routing::SplitRefinement {
-                        cutoff: state_policy::candidate_refinement_cutoff(deadline),
+                        cutoff: candidate_cutoff,
                         max_splits: allocation_limits.max_splits,
                     },
                     |pool| {
@@ -992,19 +1010,33 @@ impl Api {
                                 solana_verifier.as_deref(), solana_genesis, pool,
                             ))
                     },
+                    &mut |paths| pruning.prices(
+                        cost_model.as_mut(), paths, allocation_limits.max_splits, candidate_cutoff,
+                        |path| {
+                            let Some(allocation) = candidate_costs::Pruning::exact_in(path, &req.sell_amount) else {
+                                return Ok(None);
+                            };
+                            if !admits_ordered(&allocation) {
+                                return Ok(None);
+                            }
+                            let context = match &mut pinned_context {
+                                Some(context) => context,
+                                None => pinned_context.insert(make_context()?),
+                            };
+                            let Some(plan) = crate::admit_quote_plan(xone_execution_plan::build(
+                                context, &allocation, &worker_view.reference, &policy,
+                            ))? else {
+                                return Ok(None);
+                            };
+                            Ok(Some(candidate_costs::ordered_exact_in(worker_view.clone(), plan)))
+                        },
+                    ),
                 )?;
-                let expires = now_ms()
-                    .checked_add(routing.quote_ttl_ms)
-                    .ok_or_else(|| err("TIMESTAMP_OVERFLOW"))?;
-                let context = Context {
-                    chain_key: req.chain_key.clone(),
-                    caller: req.caller.clone(),
-                    recipient: req.recipient.clone(),
-                    sell_token: req.sell_token.clone(),
-                    buy_token: req.buy_token.clone(),
-                    slippage_bps: req.slippage_bps,
-                    deadline_ms: expires,
+                let context = match pinned_context {
+                    Some(context) => context,
+                    None => make_context()?,
                 };
+                let expires = context.deadline_ms;
                 let refine_until = state_policy::allocation_refinement_cutoff(deadline);
                 let mut gross_candidates = (worker_verifier.is_some() && cost_model.is_none())
                     .then(candidate_costs::GrossOrderedCandidates::new);
@@ -1171,6 +1203,7 @@ impl Api {
                 )?;
                 let candidate_search = json!({
                     "strategy": search_strategy,
+                    "executionFeePruning": pruning.disclosure(false),
                     "retainedPaths": candidates.candidates.len(),
                     "candidatePoolIds": candidates.candidates.iter()
                         .flat_map(|path| &path.edges)

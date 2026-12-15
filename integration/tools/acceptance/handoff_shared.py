@@ -5,7 +5,7 @@ from pathlib import Path
 from grid_parity import read, require
 from native_valuation_vectors import digest
 from ordered_split_http import audit_router_build, audit_verified_identity
-from joint_quote_window import quote_quality
+from joint_quote_window import GRID_EDGE_POLICIES, quote_quality
 
 
 def _words(values):
@@ -119,7 +119,7 @@ def verify_dag_allocation(quote):
     # The selected DAG consists of execution steps, not ordered grid legs.
     quality, limits = quote['quality'], quote['searchPolicyLimits']
     search = quality['allocationSearch']
-    if limits['policyVersion'] == 'quote-search-policy/208' or 'allocationLimitHit' in search:
+    if limits['policyVersion'] in GRID_EDGE_POLICIES or 'allocationLimitHit' in search:
         require(search.get('allocationLimitHit') is True, 'DAG allocation limit')
     require(search['evaluations'] == search['maxEvaluations'] == limits['maxAllocationEvaluations']
             == search['gridPlanCountLowerBound'] == 4

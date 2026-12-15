@@ -547,6 +547,83 @@ fn reverse_candidate_search_keeps_direct_and_shared_prefix_paths_and_full_fallba
 }
 
 #[test]
+fn full_cost_precedes_exact_out_pool_and_candidate_caps() {
+    let f = data();
+    let base: Pool = serde_json::from_value(f["cases"][0]["pools"][0].clone()).unwrap();
+    let pools = [10_000, 10_500, 11_000].map(|reserve| {
+        let mut p = base.clone();
+        p.pool_id = format!("0x{reserve:040x}");
+        p.reserve0 = reserve.to_string().parse().unwrap();
+        p.reserve1 = "10000".parse().unwrap();
+        let state = p.v2.as_mut().unwrap().swap.as_mut().unwrap();
+        state.raw_balance0 = p.reserve0.clone();
+        state.raw_balance1 = p.reserve1.clone();
+        p
+    });
+    let graph = Graph::build(&pools).unwrap();
+    let run = |max_candidates, max_pools_per_hop, max_input: &str, priced: bool| {
+        let target = "100".parse().unwrap();
+        let limit = max_input.parse().unwrap();
+        let mut calls = 0;
+        let result = xone_routing::exact_out::search_with_candidate_costs(
+            &graph,
+            &pools,
+            (&base.token0, &base.token1),
+            (&target, &limit),
+            Budget {
+                split_parts: 1,
+                max_hops: 1,
+                max_candidates,
+                max_expansions: 32,
+            },
+            SearchExecution {
+                max_pools_per_hop,
+                control: None,
+                funds: Some(Funds {
+                    sender: f["context"]["sender"].as_str().unwrap(),
+                    recipient: f["context"]["recipient"].as_str().unwrap(),
+                }),
+            },
+            Instant::now() + Duration::from_secs(5),
+            |_| None,
+            &mut |batch| {
+                calls += 1;
+                let fees = batch
+                    .iter()
+                    .map(|q| {
+                        assert_eq!(q.output_target(), &target);
+                        assert!(q.amount_in <= limit);
+                        let i = pools.iter().position(|p| p.pool_id == q.edges[0].pool_id).unwrap();
+                        ["50", "20", "1"][i].parse().unwrap()
+                    })
+                    .collect();
+                Ok(priced.then_some(fees))
+            },
+        )
+        .unwrap();
+        (result, calls)
+    };
+    // The cheapest swap needs 102 input atoms but pays 50 in fees. The
+    // third needs 112 plus one fee atom, without changing the swap input.
+    for (slots, per_hop) in [(1, None), (3, Some(1))] {
+        let (priced, calls) = run(slots, per_hop, "200", true);
+        assert_eq!(calls, 1);
+        assert_eq!(priced.candidates.len(), 1);
+        assert_eq!(priced.candidates[0].edges[0].pool_id, pools[2].pool_id);
+        assert_eq!(priced.candidates[0].amount_in.to_string(), "112");
+        let (raw, _) = run(slots, per_hop, "200", false);
+        assert_eq!(raw.candidates[0].edges[0].pool_id, pools[0].pool_id);
+    }
+    let (both, _) = run(2, None, "200", true);
+    assert_eq!(both.candidates.len(), 2);
+    assert!(both.candidates.iter().any(|q| q.edges[0].pool_id == pools[0].pool_id));
+    assert!(both.candidates.iter().any(|q| q.edges[0].pool_id == pools[2].pool_id));
+    let (fundable, _) = run(1, None, "110", true);
+    assert_eq!(fundable.candidates[0].edges[0].pool_id, pools[1].pool_id);
+    assert_eq!(run(3, None, "200", true).1, 0);
+}
+
+#[test]
 fn full_order_fallback_survives_an_infeasible_small_probe() {
     // A controlled state admitted by the complete Pair model. This does not
     // claim a public historical standard-Token deficit bank.

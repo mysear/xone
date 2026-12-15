@@ -1890,7 +1890,7 @@ pub fn search(
     execution: SearchExecution<'_>,
 ) -> Result<ExactOutSearchResult> {
     search_candidates(
-        graph, pools, (sell, buy), output, budget, execution, None, &|_| None,
+        graph, pools, (sell, buy), output, budget, execution, None, &|_| None, None,
     )
 }
 
@@ -1928,6 +1928,33 @@ pub fn search_with_refinement_cutoff_and_exclusions(
         execution,
         Some((refinement.into(), max_input)),
         &exclude,
+        None,
+    )
+}
+
+/// Compare complete, fundable paths in sell-token atoms before irreversible
+/// pool and candidate pruning. The callback prices one batch at one snapshot.
+pub fn search_with_candidate_costs(
+    graph: &Graph,
+    pools: &[Pool],
+    endpoints: (&str, &str),
+    (output, max_input): (&Amount, &Amount),
+    budget: Budget,
+    execution: SearchExecution<'_>,
+    refinement: impl Into<crate::SplitRefinement>,
+    exclude: impl Fn(&Pool) -> Option<&'static str>,
+    costs: &mut crate::CandidateCosts<'_, ExactOutPathQuote>,
+) -> Result<ExactOutSearchResult> {
+    search_candidates(
+        graph,
+        pools,
+        endpoints,
+        output,
+        budget,
+        execution,
+        Some((refinement.into(), max_input)),
+        &exclude,
+        Some(costs),
     )
 }
 
@@ -1940,6 +1967,7 @@ fn search_candidates(
     execution: SearchExecution<'_>,
     refinement: Option<(crate::SplitRefinement, &Amount)>,
     exclude: &dyn Fn(&Pool) -> Option<&'static str>,
+    costs: Option<&mut crate::CandidateCosts<'_, ExactOutPathQuote>>,
 ) -> Result<ExactOutSearchResult> {
     let (result, traversal) = crate::with_candidate_traversal_limit(|| {
         search_candidates_inner(
@@ -1951,6 +1979,7 @@ fn search_candidates(
             execution,
             refinement,
             exclude,
+            costs,
         )
     });
     result.map(|mut result| {
@@ -1973,6 +2002,7 @@ fn search_candidates_inner(
     execution: SearchExecution<'_>,
     refinement: Option<(crate::SplitRefinement, &Amount)>,
     exclude: &dyn Fn(&Pool) -> Option<&'static str>,
+    costs: Option<&mut crate::CandidateCosts<'_, ExactOutPathQuote>>,
 ) -> Result<ExactOutSearchResult> {
     let input_bits = refinement.map_or(0, |(_, max_input)| max_input.0.bits());
     let amount_bits = output.0.bits().max(input_bits);
@@ -2605,6 +2635,16 @@ fn search_candidates_inner(
         }
     }
     execution.check_deadline()?;
+    let mut ranking = crate::gas_ranking::Ranking::default();
+    if let Some(costs) = costs {
+        if !cutoff_reached(fallback.as_ref())
+            && crate::gas_ranking::would_prune(&candidates, budget, &execution, true, |p| &p.0.edges)?
+        {
+            let whole: Vec<_> = candidates.iter().filter_map(|(_, q, _)| q.as_ref()).collect();
+            ranking = crate::gas_ranking::rank(&whole, costs, |q| &q.edges, |q| &q.amount_in, true)?;
+            execution.check_deadline()?;
+        }
+    }
     if execution.max_pools_per_hop.is_some() {
         let fundable_probe = |candidate: &ExactOutPathQuote| {
             refinement.is_none_or(|(_, max_input)| &candidate.amount_in <= max_input)
@@ -2621,6 +2661,7 @@ fn search_candidates_inner(
                     compare_input_rates(a.2.as_ref().unwrap_or(&a.0), b.2.as_ref().unwrap_or(&b.0))
                 })
             },
+            &ranking,
         )?;
         fallback = candidates
             .iter()
@@ -2673,6 +2714,17 @@ fn search_candidates_inner(
         |candidate| &candidate.edges,
         |candidate| fundable(candidate).then(|| candidate.output_target()),
     );
+    // Reorder only full orders with a comparable cost. Split probes keep
+    // their original positions and compete on their actual output targets.
+    ranking.order_full(&mut candidates, |q| &q.edges);
+    if ranking.applied() && budget.max_candidates == 1 {
+        // Only a full route already within max_input can occupy the sole
+        // fallback slot. The native fee changes ranking, not the swap limit.
+        fallback = candidates.iter()
+            .filter(|q| q.output_target() == output && fundable(q))
+            .min_by(|a, b| ranking.compare(&a.edges, &b.edges).then_with(|| compare_input_rates(a, b)))
+            .cloned();
+    }
     let fallback_rank = fallback.as_ref().and_then(|full| {
         candidates
             .iter()
@@ -2872,8 +2924,9 @@ fn search_candidates_inner(
         &retained_cover,
         |path| &path.edges,
         |path| path.output_target() == output && fundable(path),
-        |a, b| a.amount_in.cmp(&b.amount_in),
+        |a, b| ranking.compare(&a.edges, &b.edges).then_with(|| a.amount_in.cmp(&b.amount_in)),
     );
+    ranking.reserve(&mut candidates, remaining, &retained_cover, |path| &path.edges);
     candidates.truncate(remaining);
     if let Some(full) = fallback {
         let rank = fallback_rank.map_or(candidates.len(), |rank| rank.min(candidates.len()));

@@ -356,7 +356,7 @@ async fn quotes_and_estimates_publish_the_same_policy_and_effective_request_limi
                 }
                 .unwrap();
                 let limits = &quote["searchPolicyLimits"];
-                assert_eq!(limits["policyVersion"], "quote-search-policy/208");
+                assert_eq!(limits["policyVersion"], "quote-search-policy/209");
                 assert_eq!(limits["v3ActiveSharedSplit"], json!({
                     "scope": "SHARED_PREFIX_OR_SUFFIX_WITH_UNISWAP_V3_OR_PANCAKE_V3",
                     "policy": "ACTIVE_LIQUIDITY_EQUAL_MARGINAL_BOTH_ORDERS_AND_NEIGHBORS_THEN_RESERVE_BOUND",
@@ -385,7 +385,7 @@ async fn quotes_and_estimates_publish_the_same_policy_and_effective_request_limi
                 assert_eq!(limits["singleRouteCostSeedOrder"],
                     "BOUNDED_FEES_RESERVE_BEST_FUNDABLE_FULL_DIRECT_AFTER_GROSS_LEADER");
                 assert_eq!(limits["finalCandidateRetentionPolicy"],
-                    "KEEP_FULL_FALLBACK_AND_SPLIT_COVER_THEN_BEST_FUNDABLE_FULL_DIRECT");
+                    "FULL_COST_WHEN_COMPARABLE_WITH_GROSS_AND_SPLIT_FALLBACK");
                 assert_eq!(limits["sharedV2BranchSearch"], json!({
                     "maxEvaluations":256, "largeBranchParts":32
                 }));

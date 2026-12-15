@@ -1,4 +1,5 @@
 mod bpt_wallets;
+mod gas_ranking;
 #[cfg(test)]
 mod graph_storage;
 mod storage;
@@ -463,6 +464,10 @@ pub struct PathQuote {
     pub tokens: Vec<String>,
     pub amount_out: Amount,
 }
+/// All fees must be bound to the same full request, view and price source,
+/// in buy atoms for ExactIn or sell atoms for ExactOut. Return None when
+/// even one path cannot be priced under those conditions.
+pub type CandidateCosts<'a, Q> = dyn FnMut(&[&Q]) -> Result<Option<Vec<Amount>>> + 'a;
 #[derive(Clone, Copy)]
 pub struct Budget {
     pub split_parts: usize,
@@ -1722,6 +1727,7 @@ fn retain_completed_pools<T, Q>(
     full: impl Fn(&T) -> Option<&Q>,
     compare_full: impl Fn(&Q, &Q) -> std::cmp::Ordering,
     compare_probe: impl Fn(&T, &T) -> std::cmp::Ordering,
+    ranking: &gas_ranking::Ranking,
 ) -> Result<bool> {
     let Some(limit) = execution.max_pools_per_hop else {
         return Ok(false);
@@ -1766,11 +1772,22 @@ fn retain_completed_pools<T, Q>(
                     .map(|row| row.1)
             };
             let mut selected = BTreeSet::new();
-            // Keep the best direct fallback, then the best whole order if
-            // it improves on that fallback. Remaining slots compete by rate.
-            selected.extend(best(true));
+            // If every full order was priced, protect the economic winner
+            // before the gross fallback. Otherwise keep the direct priority.
+            if ranking.applied() {
+                let priced = group.iter()
+                    .filter(|(i, _, _)| full(&candidates[*i]).is_some())
+                    .min_by(|a, b| ranking.compare(edges(&candidates[a.0]), edges(&candidates[b.0]))
+                        .then_with(|| b.2.cmp(&a.2)));
+                selected.extend(priced.map(|row| row.1));
+            } else {
+                selected.extend(best(true));
+            }
             if selected.len() < limit {
                 selected.extend(best(false));
+            }
+            if ranking.applied() && selected.len() < limit {
+                selected.extend(best(true));
             }
             if selected.len() < limit {
                 group.sort_by(|a, b| compare_probe(&candidates[a.0], &candidates[b.0]));
@@ -2679,7 +2696,7 @@ pub fn search_bounded_with_funds(
     execution: SearchExecution<'_>,
 ) -> Result<SearchResult> {
     search_candidates(
-        graph, pools, (sell, buy), input, budget, execution, None, &|_| None,
+        graph, pools, (sell, buy), input, budget, execution, None, &|_| None, None,
     )
 }
 
@@ -2732,6 +2749,24 @@ pub fn search_with_refinement_cutoff_and_exclusions(
         execution,
         Some(refinement.into()),
         &exclude,
+        None,
+    )
+}
+
+pub fn search_with_candidate_costs(
+    graph: &Graph,
+    pools: &[Pool],
+    endpoints: (&str, &str),
+    input: &Amount,
+    budget: Budget,
+    execution: SearchExecution<'_>,
+    refinement: impl Into<SplitRefinement>,
+    exclude: impl Fn(&Pool) -> Option<&'static str>,
+    costs: &mut CandidateCosts<'_, PathQuote>,
+) -> Result<SearchResult> {
+    search_candidates(
+        graph, pools, endpoints, input, budget, execution, Some(refinement.into()),
+        &exclude, Some(costs),
     )
 }
 
@@ -2818,6 +2853,7 @@ fn search_candidates(
     execution: SearchExecution<'_>,
     refinement: Option<SplitRefinement>,
     exclude: &dyn Fn(&Pool) -> Option<&'static str>,
+    costs: Option<&mut CandidateCosts<'_, PathQuote>>,
 ) -> Result<SearchResult> {
     let (result, traversal) = crate::with_candidate_traversal_limit(|| {
         search_candidates_inner(
@@ -2829,6 +2865,7 @@ fn search_candidates(
             execution,
             refinement,
             exclude,
+            costs,
         )
     });
     result.map(|mut result| {
@@ -2848,6 +2885,7 @@ fn search_candidates_inner(
     execution: SearchExecution<'_>,
     refinement: Option<SplitRefinement>,
     exclude: &dyn Fn(&Pool) -> Option<&'static str>,
+    costs: Option<&mut CandidateCosts<'_, PathQuote>>,
 ) -> Result<SearchResult> {
     let funds = execution.funds;
     if graph.chain_key.starts_with("solana:") && input.0.bits() > 64 {
@@ -3476,6 +3514,17 @@ fn search_candidates_inner(
         }
     }
     execution.check_deadline()?;
+    let mut ranking = gas_ranking::Ranking::default();
+    if let Some(costs) = costs {
+        if refinement.is_some_and(|limits| Instant::now() < limits.cutoff)
+            && gas_ranking::would_prune(&found, budget, &execution, false, |p| &p.0.edges)?
+        {
+            let full: Vec<_> = found.iter()
+                .filter(|p| p.0.amount_in == *input).map(|p| &p.0).collect();
+            ranking = gas_ranking::rank(&full, costs, |q| &q.edges, |q| &q.amount_out, false)?;
+            execution.check_deadline()?;
+        }
+    }
     pool_limit_hit |= retain_completed_pools(
         &mut found,
         &execution,
@@ -3484,6 +3533,7 @@ fn search_candidates_inner(
         |candidate| (candidate.0.amount_in == *input).then_some(&candidate.0),
         |a, b| b.amount_out.cmp(&a.amount_out),
         |a, b| compare_output_rates((&a.1, &a.2), (&b.1, &b.2)),
+        &ranking,
     )?;
     if found.is_empty() {
         execution.check_budget()?;
@@ -3507,6 +3557,7 @@ fn search_candidates_inner(
         |candidate| &candidate.0.edges,
         |candidate| Some(&candidate.0.amount_in),
     );
+    ranking.order_full(&mut found, |candidate| &candidate.0.edges);
     let mut search_work_limit_hit = exhausted || prefix_budget_exhausted;
     let candidate_limit_dropped = found.len().saturating_sub(budget.max_candidates);
     let truncated = candidate_limit_dropped > 0;
@@ -3522,7 +3573,14 @@ fn search_candidates_inner(
             .iter()
             .enumerate()
             .filter(|(_, p)| p.0.amount_in == *input)
-            .max_by(|(_, a), (_, b)| a.0.amount_out.cmp(&b.0.amount_out))
+            .max_by(|(_, a), (_, b)| {
+                let gross = a.0.amount_out.cmp(&b.0.amount_out);
+                if budget.max_candidates == 1 {
+                    ranking.compare(&b.0.edges, &a.0.edges).then(gross)
+                } else {
+                    gross
+                }
+            })
             .map(|(index, _)| index);
         let fallback = fallback_rank.map(|index| (index, found.remove(index)));
         let remaining = budget.max_candidates - usize::from(fallback.is_some());
@@ -3639,8 +3697,10 @@ fn search_candidates_inner(
             &retained_cover,
             |path| &path.0.edges,
             |path| path.0.amount_in == *input,
-            |a, b| b.0.amount_out.cmp(&a.0.amount_out),
+            |a, b| ranking.compare(&a.0.edges, &b.0.edges)
+                .then_with(|| b.0.amount_out.cmp(&a.0.amount_out)),
         );
+        ranking.reserve(&mut found, remaining, &retained_cover, |path| &path.0.edges);
         found.truncate(remaining);
         if let Some((rank, path)) = fallback {
             found.insert(rank.min(found.len()), path);

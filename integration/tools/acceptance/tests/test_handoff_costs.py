@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import handoff_costs as costs
+from joint_quote_window import GRID_EDGE_POLICIES
 
 
 @unittest.skipUnless(os.environ.get('XONE_HANDOFF_DAG_DIR'), 'requires a shared-geth-refresh dag')
@@ -56,7 +57,7 @@ class HandoffCosts(unittest.TestCase):
                                  ('offGridEvaluations', 1), ('refinementDeadlineHit', True)]:
                 with self.subTest(name=name, field=field):
                     self.reject(name, lambda q: q['quality']['allocationSearch'].update({field: value}))
-            if self.policy == 'quote-search-policy/208':
+            if self.policy in GRID_EDGE_POLICIES:
                 self.reject(name, lambda q: q['quality']['allocationSearch'].pop('allocationLimitHit'))
         self.reject('exact-in/verified-quote.json',
                     lambda q: q['quality']['verifiedExecutionSearch'].update(comparableOrderedCandidates=2))

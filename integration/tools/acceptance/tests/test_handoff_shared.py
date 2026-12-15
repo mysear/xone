@@ -19,9 +19,10 @@ class DagAllocationTest(unittest.TestCase):
         quality = dict(allocationSearch=search, budgetExhausted=True, budgetReasons=['ALLOCATION_LIMIT'])
         quote = dict(quality=quality, searchPolicyLimits=limits)
         verify_dag_allocation(quote)
-        limits['policyVersion'] = 'quote-search-policy/208'
-        with self.assertRaisesRegex(ValueError, 'DAG allocation limit'):
-            verify_dag_allocation(quote)
+        for version in (208, 209):
+            limits['policyVersion'] = f'quote-search-policy/{version}'
+            with self.subTest(version=version), self.assertRaisesRegex(ValueError, 'DAG allocation limit'):
+                verify_dag_allocation(quote)
         search['allocationLimitHit'] = True
         verify_dag_allocation(quote)
         for field, value in [('allocationLimitHit', False), ('selectedOutsideGrid', False),
@@ -41,7 +42,7 @@ class SharedHandoffTest(unittest.TestCase):
         cls.root = Path(os.environ['XONE_HANDOFF_DAG'])
         quote, _ = handoff_shared.read(cls.root / 'exact-in' / 'verified-quote.json')
         cls.policy = quote['searchPolicyLimits']['policyVersion']
-        cls.other, = (version for version in POLICIES if version != cls.policy)
+        cls.others = [version for version in POLICIES if version != cls.policy]
 
     def test_both_modes(self):
         result = self.mod.verify_shared(self.root, self.policy)
@@ -49,8 +50,9 @@ class SharedHandoffTest(unittest.TestCase):
         for mode in result['modes'].values():
             self.assertFalse(mode['ready'])
             self.assertEqual(mode['steps'], 5)
-        with self.assertRaises(ValueError):
-            self.mod.verify_shared(self.root, self.other)
+        for version in self.others:
+            with self.subTest(version=version), self.assertRaises(ValueError):
+                self.mod.verify_shared(self.root, version)
 
     def test_missing_or_altered_archive(self):
         original = self.mod.read

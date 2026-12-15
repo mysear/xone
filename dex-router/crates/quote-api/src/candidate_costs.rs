@@ -24,6 +24,8 @@ use xone_optimizer::cost_scoring::{fee_adjusted_objective, CandidateCost, CostRa
 use xone_state_replica::QuoteView;
 
 mod shared_baseline;
+mod pruning;
+pub(super) use pruning::Pruning;
 mod solana_baseline;
 #[cfg(test)]
 mod busy_regression;
@@ -177,6 +179,9 @@ pub(crate) struct Model {
     unavailable: BTreeMap<String, usize>,
     evidence: BTreeMap<String, Value>,
     assessed_plans: BTreeMap<String, CandidateCost>,
+    // Search-time observations only become optimizer candidates after the
+    // normal allocation replay has reproduced the very same plan hash.
+    pruning_fees: BTreeMap<String, (Amount, Value)>,
     retain_ordered: bool,
     require_solana_execution: bool,
     ordered: OrderedComparison,
@@ -238,6 +243,7 @@ impl Model {
             unavailable: BTreeMap::new(),
             evidence: BTreeMap::new(),
             assessed_plans: BTreeMap::new(),
+            pruning_fees: BTreeMap::new(),
             retain_ordered: verified_quote && !solana,
             require_solana_execution: verified_quote && solana,
             ordered: OrderedComparison::default(),
@@ -456,7 +462,10 @@ impl Model {
         // Do not spend a verification slot on it or rerun the simulation.
         let keep_single = single && self.backend.is_some() && self.solana_api.is_none();
         let alternate = (self.retain_ordered || keep_single).then(|| Arc::new(selection.clone()));
-        let assessment = if shared_basis_after_fee_budget {
+        let assessment = if let Some((fee, execution)) = self.pruning_fees.remove(&plan_hash) {
+            self.evidence.insert(plan_hash.clone(), execution);
+            CandidateCost::Priced(fee)
+        } else if shared_basis_after_fee_budget {
             CandidateCost::SharedBasisAfterFeeBudget
         } else {
             self.evaluate_plan(selection, &plan_hash, input, output, exact_out)?

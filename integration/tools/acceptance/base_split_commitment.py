@@ -1,5 +1,6 @@
 """Reconstruct ordered Base 63180533 FAST commitments independently of pool execution."""
 from grid_commitment import _amount, _hash, _require, _verify
+from joint_quote_window import GRID_EDGE_POLICIES
 
 
 # Both pool states are fixed before choosing a direction or an allocation.
@@ -86,14 +87,14 @@ def verify_base_budget(row):
              and search['budgetExhausted'] is limited and quality['budgetExhausted'] is limited
              and quality['budgetReasons'] == (['ALLOCATION_LIMIT'] if limited else [])
              and (not limited or search['evaluations'] == cap), 'Base allocation budget')
-    if limits['policyVersion'] == 'quote-search-policy/208' or 'allocationLimitHit' in search:
+    if limits['policyVersion'] in GRID_EDGE_POLICIES or 'allocationLimitHit' in search:
         _require(search.get('allocationLimitHit') is limited, 'Base allocation budget limit')
     _require(search.get('refinementDeadlineHit') is False
              and search.get('exhaustiveWithinGrid') is (not limited), 'Base grid coverage')
     out = req['kind'] == 'EXACT_OUT'
-    if limits['policyVersion'] == 'quote-search-policy/208':
+    if limits['policyVersion'] in GRID_EDGE_POLICIES:
         if limited:
-            # Fixed /208 snapshot and 12 evaluations. Only WETH ExactOut leaves three proposals.
+            # Fixed grid-edge snapshot and 12 evaluations. Only WETH ExactOut leaves three proposals.
             pending = 3 if out and req['sellToken'] == WETH else 2
             _require(type(search.get('offGridPending')) is int and search['offGridPending'] == pending,
                      'Base offGridPending count')

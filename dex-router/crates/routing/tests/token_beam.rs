@@ -73,6 +73,79 @@ fn final_limit_search(
     limited_route_search(&pools, 4, slots, parts, cap)
 }
 
+#[test]
+fn exact_in_before_pruning_prices_full_paths_only_and_keeps_gross_fallback() {
+    let mut pools = vec![
+        pool(10, SELL, BUY, 1_020_000),
+        pool(11, SELL, BUY, 1_010_000),
+        pool(12, SELL, BUY, 1_000_000),
+    ];
+    for (index, pool) in pools.iter_mut().enumerate() {
+        pool.v2.as_mut().unwrap().factory = format!("0x{:040x}", 250 + index);
+    }
+    let graph = Graph::build(&pools).unwrap();
+    let amount = Amount(10_000u64.into());
+    let run = |slots, limit, priced: bool| {
+        let mut called = false;
+        let result = xone_routing::search_with_candidate_costs(
+            &graph,
+            &pools,
+            (SELL, BUY),
+            &amount,
+            Budget {
+                max_candidates: slots,
+                split_parts: 1,
+                max_hops: 1,
+                max_expansions: 256,
+            },
+            SearchExecution {
+                max_pools_per_hop: limit,
+                control: None,
+                funds: Some(FUNDS),
+            },
+            Instant::now() + Duration::from_secs(10),
+            |_| None,
+            &mut |paths| {
+                assert!(!called);
+                called = true;
+                assert_eq!(paths.len(), 3);
+                assert!(paths.iter().all(|path| path.amount_in == amount));
+                // Even the cheapest outcome is negative. Clamping to zero
+                // would choose the gross leader instead of the third pool.
+                Ok(priced.then(|| {
+                    paths
+                        .iter()
+                        .map(|path| {
+                            let fee = if path.edges[0].pool_id == pools[2].pool_id {
+                                11_000u64
+                            } else {
+                                13_000
+                            };
+                            Amount(fee.into())
+                        })
+                        .collect()
+                }))
+            },
+        )
+        .unwrap();
+        assert_eq!(called, slots < 3 || limit.is_some_and(|n| n < 3));
+        result
+            .candidates
+            .into_iter()
+            .map(|p| p.edges[0].pool_id.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(run(1, None, false), vec![pools[0].pool_id.clone()]);
+    assert_eq!(run(1, None, true), vec![pools[2].pool_id.clone()]);
+    assert_eq!(run(3, Some(1), true), vec![pools[2].pool_id.clone()]);
+    let two = run(2, None, true);
+    assert_eq!(
+        two,
+        vec![pools[2].pool_id.clone(), pools[0].pool_id.clone()]
+    );
+    assert_eq!(run(3, None, true).len(), 3);
+}
+
 fn limited_route_search(
     pools: &[Pool],
     routes: usize,

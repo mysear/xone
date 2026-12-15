@@ -10,6 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from base_split_commitment import _outside_grid, verify_base_commitment
 from grid_base_split import bind_grid
+from joint_quote_window import GRID_EDGE_POLICIES
 from quote_handoff import check_budget
 from test_grid_commitment import rehash
 
@@ -88,7 +89,7 @@ class BaseSplitCommitments(unittest.TestCase):
             mutations = [('selectedOutsideGrid', not search.get('selectedOutsideGrid')),
                          ('allocationLimitHit', cap != 12), ('refinementDeadlineHit', True),
                          ('gridParts', 1), ('gridPlanCountLowerBound', 1), ('offGridEvaluations', 0)]
-            if q['searchPolicyLimits']['policyVersion'] == 'quote-search-policy/208':
+            if q['searchPolicyLimits']['policyVersion'] in GRID_EDGE_POLICIES:
                 mutations.append(('allocationLimitHit', None))
                 mutations.extend([('offGridPending', 1234), ('offGridPending', 0)])
                 if cap == 12:

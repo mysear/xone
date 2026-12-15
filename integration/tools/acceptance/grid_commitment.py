@@ -44,7 +44,7 @@ def verify_search_policy(req, q, *, profile='grid'):
     _require(req['kind'] in ('EXACT_IN', 'EXACT_OUT') and q['kind'] == req['kind'], 'quote direction')
     limits = q['searchPolicyLimits']
     version = limits['policyVersion']
-    _require(version in {f'quote-search-policy/{i}' for i in range(192, 209)}, 'search version')
+    _require(version in {f'quote-search-policy/{i}' for i in range(192, 210)}, 'search version')
     revision = int(version.split('/')[1])
     if revision >= 208:
         forward, reverse = 'FORWARD_TOKEN_BEAM_V42', 'REVERSE_TOKEN_BEAM_V67'
@@ -88,6 +88,7 @@ def verify_search_policy(req, q, *, profile='grid'):
             'ROUND_ROBIN_ADAPTIVE_INTEGER_TRANSFERS'))),
         (194, 'sharedV2BranchSearch', dict(maxEvaluations=256, largeBranchParts=32)),
         (196, 'finalCandidateRetentionPolicy',
+         'FULL_COST_WHEN_COMPARABLE_WITH_GROSS_AND_SPLIT_FALLBACK' if revision >= 209 else
          'KEEP_FULL_FALLBACK_AND_SPLIT_COVER_THEN_BEST_FUNDABLE_FULL_DIRECT' if revision >= 198 else
          'KEEP_FULL_FALLBACK_AND_SPLIT_COVER_THEN_MISSING_FULL_DIRECT'),
         (197, 'singleRouteCostSeedOrder', 'BOUNDED_FEES_RESERVE_BEST_FUNDABLE_FULL_DIRECT_AFTER_GROSS_LEADER'),

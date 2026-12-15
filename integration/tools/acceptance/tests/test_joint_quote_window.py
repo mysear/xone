@@ -289,9 +289,12 @@ class QuoteWindowTest(unittest.TestCase):
             self.assertEqual(joint.audit_shared_search(self.quote), rows)
         grid_strategies = ("FORWARD_TOKEN_BEAM_V42", "REVERSE_TOKEN_BEAM_V67")
         grid_probes = "BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_GAPS_TAILS_AND_GRID_EDGES"
+        gross = "KEEP_FULL_FALLBACK_AND_SPLIT_COVER_THEN_BEST_FUNDABLE_FULL_DIRECT"
+        priced = "FULL_COST_WHEN_COMPARABLE_WITH_GROSS_AND_SPLIT_FALLBACK"
         for revision, expected, probes, wrong, other in (
             (207, strategies, TAIL_PROBES, grid_strategies, grid_probes),
             (208, grid_strategies, grid_probes, strategies, TAIL_PROBES),
+            (209, grid_strategies, grid_probes, strategies, TAIL_PROBES),
         ):
             limits["policyVersion"] = f"quote-search-policy/{revision}"
             for direction, kind in enumerate(("EXACT_IN", "EXACT_OUT")):
@@ -302,6 +305,11 @@ class QuoteWindowTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "candidate pair probe"):
                     joint.audit_shared_search(self.quote)
                 limits["candidatePairProbePolicy"] = probes
+                limits["finalCandidateRetentionPolicy"] = gross if revision == 209 else priced
+                commit(*expected)
+                with self.assertRaisesRegex(ValueError, "invalid direct retention policy"):
+                    joint.audit_shared_search(self.quote)
+                limits["finalCandidateRetentionPolicy"] = priced if revision == 209 else gross
                 quality["candidateSearch"]["strategy"] = wrong[direction]
                 commit(*wrong)
                 with self.assertRaisesRegex(ValueError, "search policy commitment"):

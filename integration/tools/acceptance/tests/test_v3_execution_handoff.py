@@ -10,10 +10,11 @@ from v3_execution_handoff import ARB, OP, PORTABLE, check_row, load, verify
 
 class PolicyTest(unittest.TestCase):
     def test_rejects_mixed_policy_archive(self):
-        rows = [(PORTABLE, dict(quote=dict(searchPolicyLimits=dict(policyVersion=f'quote-search-policy/{v}'))))
-                for v in (207, 208)]
-        with self.assertRaisesRegex(ValueError, 'mixed V3 search policies'):
-            verify(rows)
+        for versions in ((207, 208), (208, 209), (207, 209)):
+            rows = [(PORTABLE, dict(quote=dict(searchPolicyLimits=dict(policyVersion=f'quote-search-policy/{v}'))))
+                    for v in versions]
+            with self.subTest(versions=versions), self.assertRaisesRegex(ValueError, 'mixed V3 search policies'):
+                verify(rows)
 
 
 @unittest.skipUnless(os.getenv('XONE_V3_HANDOFF_DIRS'), 'requires local V3 HTTP reports')

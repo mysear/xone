@@ -14,6 +14,7 @@ pub(super) fn attempt_timed_out(cost: &Value) -> bool {
 // its cap, a non-exhaustive heuristic or a missing price alone proves no cut.
 pub(super) fn publish(quality: &mut Value) {
     let search = &quality["candidateSearch"];
+    let probe_reason = &search["executionFeePruning"]["reason"];
     let allocation = &quality["allocationSearch"];
     let cost = &quality["costRanking"];
     let reserves = &cost["preSignatureFeeReserves"];
@@ -60,13 +61,15 @@ pub(super) fn publish(quality: &mut Value) {
         ),
         (
             "SIMULATION_LIMIT",
-            positive(&cost["unavailableReasons"]["MAX_SIMULATION_PLANS"])
+            probe_reason == "PROBE_PLAN_LIMIT"
+                || positive(&cost["unavailableReasons"]["MAX_SIMULATION_PLANS"])
                 || cost["sharedSimulationBudgetExhausted"] == true
                 || reserves["planLimitHit"] == true,
         ),
         (
             "SIMULATION_DEADLINE",
-            cost["simulationDeadlineHit"] == true || cost["sharedSimulationDeadlineHit"] == true,
+            probe_reason == "PROBE_DEADLINE"
+                || cost["simulationDeadlineHit"] == true || cost["sharedSimulationDeadlineHit"] == true,
         ),
         ("SIMULATION_ATTEMPT_DEADLINE", attempt_timed_out(cost)),
         (busy_reason, cost["simulationBusyCutoff"] == true),

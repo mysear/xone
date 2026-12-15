@@ -154,7 +154,7 @@ class EvmCommitmentTest(unittest.TestCase):
         self.assertEqual(q, self.grid['rows'][0]['response'])
         original = limits['policyVersion']
         revision = int(original.split('/')[1])
-        versions = range(200, 209)
+        versions = range(200, 210)
         if revision in versions:
             # Use valid limits for the other version to isolate the strategy
             # mismatch, even when all downstream commitments are rebuilt.
@@ -162,6 +162,13 @@ class EvmCommitmentTest(unittest.TestCase):
             legacy = 'BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_AND_GAPS'
             tails = 'BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_GAPS_AND_TAILS'
             edges = 'BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_GAPS_TAILS_AND_GRID_EDGES'
+            gross = 'KEEP_FULL_FALLBACK_AND_SPLIT_COVER_THEN_BEST_FUNDABLE_FULL_DIRECT'
+            priced = 'FULL_COST_WHEN_COMPARABLE_WITH_GROSS_AND_SPLIT_FALLBACK'
+            limits['finalCandidateRetentionPolicy'] = gross if revision >= 209 else priced
+            sign()
+            with self.assertRaisesRegex(ValueError, 'finalCandidateRetentionPolicy'):
+                verify(grid, self.cap, self.cap_sha, self.vm)
+            limits['finalCandidateRetentionPolicy'] = priced if revision >= 209 else gross
             mixed = dict(scope='BASE_SLIPSTREAM_CONTEXT_UNISWAP_V3_DIRECT_PAIR',
                          policy='ACTIVE_LIQUIDITY_EQUAL_MARGINAL_WITH_ORDERED_REPLAY',
                          maxLegs=32, maxPairs=32, maxBoundariesPerPair=4, maxProposalsPerPair=2)
@@ -248,10 +255,12 @@ class EvmCommitmentTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'baseMixedV3Split'):
                 verify(grid, self.cap, self.cap_sha, self.vm)
             for other in versions:
-                # /204 through /207 retain /203's search strategies.
-                if other == revision or (203 <= min(other, revision) and max(other, revision) <= 207):
+                # /203–207 share one strategy pair, /208–209 share the next.
+                if (other == revision or (203 <= other <= 207 and 203 <= revision <= 207)
+                        or (other >= 208 and revision >= 208)):
                     continue
                 limits['policyVersion'] = f'quote-search-policy/{other}'
+                limits['finalCandidateRetentionPolicy'] = priced if other >= 209 else gross
                 limits['candidatePairProbePolicy'] = edges if other >= 208 else tails if other >= 203 else legacy
                 limits['v3FeeRounding'] = active_rounding if other >= 205 else legacy_rounding
                 limits['sharedCurveSeeds']['maxProposalsPerPair'] = 8 if other >= 207 else 4
