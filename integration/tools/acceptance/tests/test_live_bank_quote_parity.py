@@ -27,6 +27,29 @@ def request(kind, sell, buy, hops):
 
 
 class LiveBankTests(unittest.TestCase):
+    def test_serial_quotes_may_reuse_a_head_but_never_go_back(self):
+        def evaluate(replayed):
+            def responses(sequences):
+                return dict(rows=[dict(snapshot_ref=dict(journal_seq=n)) for n in sequences])
+
+            stages = [responses([1] * 16), responses(replayed), dict(withdrawn=16),
+                      responses(list(range(20, 36)))]
+            with patch.object(live, 'Oracle'), \
+                    patch.object(live, 'read', return_value=([dict(owner_snapshot={})], 'digest')), \
+                    patch.object(live, 'pools_by_protocol', return_value=fixture()), \
+                    patch.object(live, 'stage', side_effect=stages):
+                return live.evaluate(Path('.'))
+
+        self.assertTrue(evaluate([2] * 8 + [3] * 8)['passed'])
+        self.assertTrue(evaluate(list(range(2, 18)))['passed'])
+        for sequences, message in [([2, 4, 3] + [5] * 13, 'regressed within serial quotes'),
+                                   ([1] + [2] * 15, 'no journal advance after recovery')]:
+            with self.subTest(sequences=sequences):
+                result = evaluate(sequences)
+                self.assertFalse(result['passed'])
+                self.assertIn('replayed:', result['errors'][0])
+                self.assertIn(message, result['errors'][0])
+
     def test_conflicting_full_records_at_same_sequence_are_rejected(self):
         expected = live.requests(fixture())
         for field in ('unused_pool', 'reference', 'graph'):

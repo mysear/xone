@@ -158,7 +158,11 @@ def evaluate(directory):
                 sequences = [case['snapshot_ref']['journal_seq'] for case in result['rows']]
                 require(all(type(n) is int and n > previous for n in sequences),
                         'no journal advance after recovery')
-                previous = max(sequences)
+                # check_routes awaits each request before issuing the next.
+                # Only the live capture has this ordering contract.
+                require(all(a <= b for a, b in zip(sequences, sequences[1:])),
+                        'journal sequence regressed within serial quotes')
+                previous = sequences[-1]
             report['stages'][phase] = result
         report['passed'] = True
     except FAILURES as exc:
