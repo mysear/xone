@@ -50,6 +50,15 @@ class SearchProfileTests(unittest.TestCase):
 
 
 class CaseTests(unittest.TestCase):
+    def test_estimate_identity_binds_direction_kind_and_amount_limits(self):
+        pool = dict(mint_a='a', mint_b='b')
+        rows = [bank.quote_grid_request(pool, forward, exact_out)
+                for forward in (True, False) for exact_out in (False, True)]
+        digests = {shared.estimate_request_hash(row) for row in rows}
+        self.assertEqual(len(digests), 4)
+        for field in ('maxSellAmount', 'buyAmount'):
+            self.assertNotIn(shared.estimate_request_hash(dict(rows[1], **{field: '12'})), digests)
+
     @patch('solana_bound_grid.recorded_http_body', lambda response: response['body'])
     def test_joint_quote_age_must_match_http_wall_clock(self):
         quote = dict(snapshotRef=dict(block=dict(timestamp_ms=100)), stateAgeMs=20)

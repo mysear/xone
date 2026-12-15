@@ -185,7 +185,7 @@ def rejected_quotes(case, router, token, *, before_quotes=None):
     return dict(ready=False, rejected=rejected)
 
 
-def grid_check(case, baseline, status, router, token, *, before_quotes=None):
+def grid_check(case, baseline, status, router, token, *, before_quotes=None, wave=None):
     ref = baseline['reference']
     key = ref['block']['chain_key']
     require(baseline == case['baseline'], 'ARCHIVED_BASELINE_MISMATCH:' + key)
@@ -193,6 +193,10 @@ def grid_check(case, baseline, status, router, token, *, before_quotes=None):
     if before_quotes:
         before_quotes()
     for request, proof in case['rows']:
+        if wave is not None:
+            # Keep the archived pool, direction and amounts. Only the recipient
+            # varies so each extra wave exercises a distinct bound quote.
+            request = dict(request, recipient=f'0x{0xbeef + wave:040x}')
         reply, timing = timed_quote(router, token, request)
         require(reply['status'] == 200, f'QUOTE:{key}:{reply}')
         quote = reply['body']
@@ -200,7 +204,14 @@ def grid_check(case, baseline, status, router, token, *, before_quotes=None):
                 and quote['executionBindingHash'] and quote['planHash'] and quote['quoteId']
                 and quote['verification']['level'] == 'INDICATIVE', 'QUOTE_IDENTITY:' + key)
         result = check_amounts(request, reply, case['sample'], proof)
-        rows.append(dict(result, quote_id=quote['quoteId'], plan_hash=quote['planHash'], **timing))
+        if wave is not None:
+            binding = quote['executionBinding']
+            require(binding['caller'] == request['caller'] and binding['recipient'] == request['recipient']
+                    and binding['requestHash'] == quote['requestHash'] and binding['quoteViewId'] == quote['quoteViewId'],
+                    'LOAD_BINDING:' + key)
+            result['recipient'] = request['recipient']
+        rows.append(dict(result, quote_id=quote['quoteId'], plan_hash=quote['planHash'],
+                         request_hash=quote['requestHash'], **timing))
     require({(r['kind'], r['zero_for_one']) for r in rows} == set(QUOTE_DIRECTIONS), 'QUOTE_DIRECTIONS')
     return rows
 
@@ -377,6 +388,35 @@ def replica_match(primary, replica, phase, scope=CHAINS):
                 f'REPLICA_MISMATCH:{phase}:{key}')
 
 
+def check_load(rebuild, recovered, scope):
+    batches = [rebuild['healthy_during'], *rebuild['healthy_extra']]
+    require(len(batches) == rebuild['load_waves'], 'REPLICA_LOAD_COUNT')
+    previous = rebuild['hold_started_ns']
+    end = previous + rebuild['hold_ns']
+    requests, quotes = set(), set()
+    for index, batch in enumerate(batches, 1):
+        replica_match(recovered, batch, 'load', scope)
+        latest = previous
+        for key, group in batch.items():
+            require(group['ready'] and group['view'] == recovered[key]['view']
+                    and len(group['rows']) == 4, 'REPLICA_LOAD_VIEW:' + key)
+            for row in group['rows']:
+                if key in CHAINS:
+                    require(row['request_hash'] and row['request_hash'] not in requests
+                            and row['quote_id'] not in quotes, 'REPLICA_LOAD_DUPLICATE')
+                    requests.add(row['request_hash'])
+                    quotes.add(row['quote_id'])
+                    timings = [row]
+                else:
+                    # Solana uses the fixed native payer/recipient on every wave.
+                    timings = [row, row['bound']]
+                for timing in timings:
+                    require(previous <= timing['started_ns'] < timing['finished_ns'] <= end,
+                            f'REPLICA_LOAD_TIME:{index}:{key}')
+                    latest = max(latest, timing['finished_ns'])
+        previous = latest
+
+
 def replay(cases, args):
     token = secrets.token_urlsafe(32)
     fault = args.fault_chain
@@ -429,7 +469,7 @@ def replay(cases, args):
                 identity.update(solana_pid=solana.pid, source_urls=[source_url, solana_url or solana.url])
             return (endpoint, proc), identity
 
-        def observe(key, phase, peer=None, *, immediate=False, before_quotes=None):
+        def observe(key, phase, peer=None, *, immediate=False, before_quotes=None, wave=None):
             endpoint, proc = peer or (router, consumer)
             if solana and key == solana.chain['key']:
                 if phase in ('initial', 'cold_restart') or (peer and phase == 'recovered'):
@@ -456,7 +496,8 @@ def replay(cases, args):
             require(status['scope_pool_count'] == 1 and status['chain_key'] == key, 'ROUTER_SCOPE')
             case = recovery_case(cases[key]) if phase == 'recovered' and key == fault else cases[key]
             return dict(ready=True, reference=status['snapshot_ref'], view=status['quote_view_id'],
-                        rows=grid_check(case, baseline['body'], status, endpoint, token, before_quotes=before_quotes))
+                        rows=grid_check(case, baseline['body'], status, endpoint, token,
+                                        before_quotes=before_quotes, wave=wave))
 
         result = dict(owner_pid=owner.pid, router_pid=consumer.pid, fault_chain=fault)
         scope = CHAINS
@@ -467,10 +508,10 @@ def replay(cases, args):
                                    quote_timeout_ms=JOINT_TIMEOUT_MS, quote_ttl_ms=JOINT_TTL_MS,
                                    fixed_archive_max_age_ms=FIXED_AGE_MS, windows={})
         with ThreadPoolExecutor(max_workers=len(scope)) as pool:
-            def observe_all(stage, peer=None, *, immediate=False, window=None):
+            def observe_all(stage, peer=None, *, immediate=False, window=None, wave=None):
                 if solana:
                     gate = threading.Barrier(len(scope), timeout=90)
-                    jobs = {k: pool.submit(observe, k, stage, peer, immediate=immediate, before_quotes=gate.wait)
+                    jobs = {k: pool.submit(observe, k, stage, peer, immediate=immediate, before_quotes=gate.wait, wave=wave)
                             for k in scope}
                     try:
                         for job in as_completed(jobs.values()):
@@ -559,6 +600,13 @@ def replay(cases, args):
                             if solana:
                                 rebuild['solana_cold_rejection'] = solana.rejected(rebuilt[0])
                             rebuild['healthy_during'] = observe_all(phase, immediate=True, window='replica.healthy_during')
+                            if args.replica_load_waves is not None:
+                                rebuild.update(load_waves=args.replica_load_waves, healthy_extra=[])
+                                for wave in range(2, args.replica_load_waves + 1):
+                                    require(time.monotonic() < deadline, 'REPLICA_HOLD_TIMEOUT')
+                                    window = f'replica.healthy_during.{wave}'
+                                    rebuild['healthy_extra'].append(
+                                        observe_all(phase, immediate=True, window=window, wave=wave))
                             require(rebuilt[1].poll() is None, 'REPLICA_EXIT_DURING_REBUILD')
                             require(time.monotonic() < deadline, 'REPLICA_HOLD_TIMEOUT')
                             rebuild['held_baselines'] = sorted(delivery.held_ns)
@@ -566,6 +614,8 @@ def replay(cases, args):
                             rebuild['hold_ns'] = time.monotonic_ns() - start_ns
                         finally:
                             delivery.release()
+                        if args.replica_load_waves is not None:
+                            check_load(rebuild, result[phase], scope)
                         delivery.wait_all(delivery.written_ns, 15)
                         rebuild['rebuilt'] = observe_all(phase, rebuilt, window='replica.rebuilt')
                         rebuild['healthy_after'] = observe_all(phase, immediate=True, window='replica.healthy_after')
@@ -629,6 +679,8 @@ def main():
                         help='restore two local endpoints of the same fixed archive before cold restart')
     parser.add_argument('--rebuild-replica', action='store_true',
                         help='rebuild a second Router from the recovered owner while the first serves quotes')
+    parser.add_argument('--replica-load-waves', type=int,
+                        help='total eight-chain batches during the original 15-second replica hold, including the first')
     args = parser.parse_args()
     if bool(args.solana_parser) != bool(args.solana_case):
         parser.error('--solana-parser and --solana-case must be specified together')
@@ -636,6 +688,9 @@ def main():
         parser.error('joint replay requires --recover-in-place')
     if args.rebuild_replica and not args.recover_in_place:
         parser.error('--rebuild-replica requires --recover-in-place')
+    if args.replica_load_waves is not None and (
+            args.replica_load_waves < 1 or not args.rebuild_replica or not args.solana_parser):
+        parser.error('--replica-load-waves requires a positive count, --rebuild-replica and --solana-parser')
     args.go_parser = args.go_parser.resolve(strict=True)
     args.router = args.router.resolve(strict=True)
     paths = [args.go_parser, args.router]
@@ -647,6 +702,8 @@ def main():
     cases, pins = inputs(args.reports, args.fault_chain if args.recover_in_place else None)
     binaries = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in paths}
     report = replay(cases, args)
+    if args.rebuild_replica:
+        report['replica']['primary_log_sha256'] = hashlib.sha256((args.out / 'dex-router.log').read_bytes()).hexdigest()
     require(all(hashlib.sha256(p.read_bytes()).hexdigest() == binaries[p.name] for p in paths),
             'BINARY_CHANGED')
     report.update(passed=True, production_ready=False, binaries=binaries, inputs=pins,

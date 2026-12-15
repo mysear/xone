@@ -1012,6 +1012,10 @@ python3 -B integration/tools/acceptance/shared_evm_replay.py \
 
 八链联验可再加 `--rebuild-replica`。原副本与健康副本分别核对初始和断联状态，随后停止原副本。双端恢复后，在空目录重建副本，分别暂缓交付 Go 和 Rust 的基线。重建副本必须在收到基线前拒绝故障 EVM 链和 Solana 的双向 ExactIn、ExactOut，健康副本同期须能服务八链。放行后，两个副本的快照引用须与各解析器一致。Solana 报价缓存按 Router 地址和进程号分别核对。报告 `joint.windows` 额外记录 `replica.initial`、`replica.offline`、`replica.healthy_during`、`replica.rebuilt` 和 `replica.healthy_after`。可用 `replica.hold_started_ns` 和 `replica.hold_ns` 复核拒绝请求及健康副本报价是否位于同一暂停交付时段。 `replica.delivery` 中八条链的 `held_ns` 须全部早于暂停期抽检，`release_ns` 之后逐链记录 `first_written_ns`，最后记录 `stopping_ns`。首次交付失败或停机前连接中断均导致验收失败。仅已成功写入且开始停机后取消的重复拉取可列入 `cancelled_polls`。
 
+在上述八链双副本命令中增加 `--replica-load-waves 3` 会在暂停交付期间连续执行三批，包含原有第一批。每批有 28 份 EVM 报价、4 份 Solana 估算和 4 份 Solana 绑定报价。后续批次仅改变 EVM 收款地址，保留原金额和验证依据。Solana 的付款和收款地址固定。每批须有八链请求同时在途，整个检查仍受原 15 秒上限约束。按机器速度及原生复算耗时选择批数。
+
+用 `python3.11 -B integration/tools/acceptance/shared_replay_latency.py "$OUT"` 检查本次 `--out` 指定的目录。工具按阶段核对健康主副本的服务端日志和请求标识，分别报告全程、暂停期间和每批的 P50、P95、P99 及重复请求和报价 ID 数量。全程及暂停期间的成功报价均要求 P95 ≤ 200 毫秒、P99 ≤ 500 毫秒。故障拒绝单列。统计包含缓存复用，重复请求数无法直接换算为命中率。这项验收限定在同机固定历史回放。
+
 `public-evm-window-test` 默认从 BNB Smart Chain 主网采集正常 Go owner 的启动快照和至少三个连续提交。验收检查同一 generation 内的父块、journal 序号和完整池状态，在第二个公开端点复核首末池状态。封存的 finalized 响应提供首末区块锚点。离线阶段用两个只读本地回放端点按编号解码，在空 Pebble 目录重建 journal，核对两份完整快照、每条记录的编号和状态摘要，以及包含交易事实的 staging 摘要。构建后可用 `python3 -B integration/tools/acceptance/public_evm_window.py --chain polygon --commits 3` 复验其他指定主网。结果记录区块与完整截面摘要，命令退出时清理本次归档和临时库。
 
 <a id="bsc-parlia-finality"></a>

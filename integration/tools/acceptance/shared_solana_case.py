@@ -17,6 +17,16 @@ BANK_DIRECTORY = bank.BASE / 'solana-rebuild/recapture-2026-11-28'
 CHAIN_PATH = '/internal/chains/' + bank.CHAIN
 
 
+def estimate_request_hash(request):
+    # The address-free response omits the flight digest sent to quote_trace.
+    amounts = (dict(ExactIn=dict(sell=request['sellAmount'])) if request['kind'] == 'EXACT_IN'
+               else dict(ExactOut=dict(buy=request['buyAmount'], max_sell=request['maxSellAmount'])))
+    return canonical([request['chainKey'], dict(
+        sell_token=request['sellToken'], buy_token=request['buyToken'], constraints=request.get('constraints'),
+        state_policy=request.get('statePolicy'), slippage_bps=request['slippageBps'],
+        verification=request['verification'], amounts=amounts)])
+
+
 def _summary(cell):
     """Only export checked public identities, quantities and request timings."""
     request, bound = cell['request'], cell['bound']
@@ -30,6 +40,7 @@ def _summary(cell):
         kind=request['kind'], zero_for_one=path['edges'][0]['zero_for_one'],
         sell_token=request['sellToken'], buy_token=request['buyToken'],
         quote_id=quote['quoteId'], plan_hash=quote['planHash'], request_hash=quote['requestHash'],
+        estimate_request_hash=estimate_request_hash(request),
         execution_binding_hash=quote['executionBindingHash'], quote_view_id=quote['quoteViewId'],
         graph_version=quote['graphVersion'], protocol_view_ids=quote['protocolViewIds'],
         search_policy_hash=quote['searchPolicyHash'], amount_in=quote['consumedIn'],

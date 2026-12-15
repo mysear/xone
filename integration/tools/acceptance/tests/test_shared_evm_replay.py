@@ -23,7 +23,7 @@ class SharedEVMReplayTest(unittest.TestCase):
         rows = []
         for quote in quotes(protocol=pool['protocol']):
             quote.update(quoteViewId='view', graphVersion=2, executionBindingHash='binding',
-                         planHash='plan', quoteId='id', verification={'level': 'INDICATIVE'})
+                         planHash='plan', quoteId='id', requestHash='request', verification={'level': 'INDICATIVE'})
             self.replies.append(dict(status=200, body=quote))
             path = quote['routes'][0]
             sold, bought = path.get('path', path)['tokens']
@@ -56,6 +56,25 @@ class SharedEVMReplayTest(unittest.TestCase):
                 altered[field]['block']['hash'] = 'other'
             with self.assertRaisesRegex(ValueError, 'ARCHIVED_BASELINE_MISMATCH'):
                 self.check(altered)
+
+    def test_load_changes_only_recipient_and_checks_execution_binding(self):
+        for request, _ in self.case['rows']:
+            request.update(caller='caller', recipient='original')
+        target = f'0x{0xbeef + 2:040x}'
+        for reply in self.replies:
+            reply['body']['executionBinding'] = dict(caller='caller', recipient=target,
+                                                     requestHash='request', quoteViewId='view')
+        with patch.object(replay, 'read_http', side_effect=self.replies) as read:
+            rows = replay.grid_check(self.case, self.baseline, self.status, 'router', 'token', wave=2)
+            self.assertEqual([call.args[2] for call in read.call_args_list],
+                             [dict(req, recipient=target) for req, _ in self.case['rows']])
+            self.assertTrue(all(row['recipient'] == target for row in rows))
+            self.assertTrue(all(req['recipient'] == 'original' for req, _ in self.case['rows']))
+        for field in ('caller', 'recipient', 'requestHash', 'quoteViewId'):
+            with patch.dict(self.replies[0]['body']['executionBinding'], {field: 'stale'}), \
+                    patch.object(replay, 'read_http', side_effect=self.replies), \
+                    self.assertRaisesRegex(ValueError, 'LOAD_BINDING'):
+                replay.grid_check(self.case, self.baseline, self.status, 'router', 'token', wave=2)
 
     def test_wrong_vm_amount_or_archive(self):
         proof = self.case['rows'][2][1]
@@ -267,6 +286,45 @@ class SharedEVMReplayTest(unittest.TestCase):
         with patch.object(sys, 'argv', argv + joint + ['--recover-in-place', '--rebuild-replica']), \
                 patch.object(Path, 'resolve', side_effect=FileNotFoundError), self.assertRaises(FileNotFoundError):
             replay.main()
+
+    def test_load_requires_joint_rebuild_and_positive_waves(self):
+        argv = ['replay', '--go-parser', 'p', '--router', 'r', '--reports', 'reports', '--out', 'out',
+                '--recover-in-place', '--replica-load-waves']
+        joint = ['--solana-parser', 'rust', '--solana-case', 'clmm']
+        for flags in [['2', '--rebuild-replica'], ['2'] + joint, ['0', '--rebuild-replica'] + joint]:
+            with patch.object(sys, 'argv', argv + flags), patch.object(sys, 'stderr', io.StringIO()) as err, \
+                    self.assertRaises(SystemExit):
+                replay.main()
+            self.assertIn('--replica-load-waves requires', err.getvalue())
+
+    def test_load_requires_stable_views_distinct_quotes_and_ordered_held_batches(self):
+        scope = (*replay.CHAINS, 'solana')
+        def batch(at):
+            result = {}
+            for chain in scope:
+                rows = []
+                for i in range(4):
+                    key = f'{chain}.{i}.{at}'
+                    row = dict(started_ns=at, finished_ns=at + 1, request_hash=key, quote_id=key)
+                    if chain == 'solana':
+                        row['bound'] = dict(started_ns=at + 1, finished_ns=at + 2)
+                    rows.append(row)
+                result[chain] = dict(ready=True, reference=chain, view='v', rows=rows)
+            return result
+
+        first, extra = batch(10), batch(12)
+        rebuild = dict(load_waves=2, healthy_during=first, healthy_extra=[extra], hold_started_ns=10, hold_ns=4)
+        replay.check_load(rebuild, batch(5), scope)
+        for target, change, error in [
+                (rebuild, dict(load_waves=3), 'LOAD_COUNT'),
+                (extra['evm:1'], dict(view='old'), 'LOAD_VIEW'),
+                (extra['solana'], dict(reference='changed'), 'REPLICA_MISMATCH'),
+                (extra['solana']['rows'][0]['bound'], dict(finished_ns=15), 'LOAD_TIME'),
+                (extra['evm:1']['rows'][0], dict(started_ns=11), 'LOAD_TIME'),
+                (extra['evm:1']['rows'][0], dict(quote_id='evm:1.0.10'), 'LOAD_DUPLICATE'),
+                (extra['evm:1']['rows'][0], dict(request_hash='evm:1.0.10'), 'LOAD_DUPLICATE')]:
+            with patch.dict(target, change), self.assertRaisesRegex(ValueError, error):
+                replay.check_load(rebuild, batch(5), scope)
 
     def test_joint_window_excludes_gaps_and_includes_rejected_requests(self):
         observations = {key: dict(ready=True, rows=[dict(started_ns=1, finished_ns=10)])
