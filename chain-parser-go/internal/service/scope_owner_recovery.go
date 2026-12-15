@@ -242,6 +242,7 @@ type currentOwnerRecoverySource struct {
 	buffer    string
 	data      map[string][]byte
 	candidate bootstrap.BaselineCandidate
+	aligned   scopeBaseline
 }
 
 func (r *currentOwnerRecoverySource) StartBuffer(ctx context.Context, j bootstrap.ScopeJob) (bootstrap.StreamBuffer, error) {
@@ -304,6 +305,12 @@ func (r *currentOwnerRecoverySource) AlignTail(ctx context.Context, j bootstrap.
 			return bootstrap.ScopeTail{}, bootstrap.ErrBudget
 		}
 		bytes += uint64(len(a.Data))
+	}
+	// The controller charges the complete aligned account image to its byte
+	// budget. Both anchors are identical, so none of it is incremental replay.
+	r.aligned = scopeBaseline{source: "CURRENT_CHAIN_STATE", anchor: c.Anchor, tailBytes: 0}
+	if r.service.source != nil {
+		r.aligned.source = "INJECTED_SNAPSHOT"
 	}
 	return bootstrap.ScopeTail{From: c.Anchor, To: j.Anchor, Complete: true, Events: 0, Bytes: bytes, Accounts: accounts}, ctx.Err()
 }
@@ -400,6 +407,7 @@ func (s *Service) publishRecoveredScope(ctx, owner context.Context, attempt *bas
 	if proof.Fence != fence || proof.Cursor != ref.JournalSeq {
 		return bootstrap.ErrScopeData
 	}
+	s.observeQualifiedScope(snapshot, source.aligned, attempt.initial.deferred...)
 	s.log.Event("info", "scope_owner_committed", map[string]any{"chain_key": chain.Key, "job_id": job.ID, "online_generation": ref.OnlineGeneration, "scope_pool_count": len(ids), "history_blocks_readiness": false, "source_kind": "fixed-current-EVM-state", "tail_events": 0})
 	return nil
 }

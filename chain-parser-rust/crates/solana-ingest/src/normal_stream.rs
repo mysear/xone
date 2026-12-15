@@ -1078,6 +1078,9 @@ impl Parser {
             let mut proofs = BTreeMap::<BankId, PendingBank>::new();
             let mut intermediate_manifests = Vec::<crate::owner_scope::NativeManifestRef>::new();
             let mut published_in_session = false;
+            // Count only projected receipt payloads, once in cursor order. Frames
+            // buffered during manifest I/O are counted on drain, not on capture.
+            let mut session_payload_bytes = Some(0u64);
             let mut archived_catalog_bytes = None;
             let mut replay_sufficient = false;
             let mut initial_parent = None;
@@ -1368,6 +1371,8 @@ impl Parser {
                 });
                 // The only projector input comes from a durable live ACK.
                 let event = project_yellowstone(&record, limits)?;
+                session_payload_bytes = session_payload_bytes
+                    .and_then(|n| n.checked_add(record.frame.protobuf.len() as u64));
                 if let YellowstoneEvent::Slot(notice) = &event {
                     if notice.status == SlotStatus::Finalized {
                         remember_finalized_notice(&mut finalized_notices, notice, max_notices)?;
@@ -1854,7 +1859,7 @@ impl Parser {
                         continue;
                     }
                     let full=Arc::new(committed);
-                    let material=ScopeMaterial{chain:admitted.clone(),bank:full,parent_account_state,receipt:record.clone(),timestamp_ms:proof.manifest.timestamp_ms,source:String::new()};
+                    let material=ScopeMaterial{chain:admitted.clone(),bank:full,parent_account_state,receipt:record.clone(),timestamp_ms:proof.manifest.timestamp_ms,source:String::new(),session_payload_bytes};
                     let subset=Self::bank_subset(&material,&target)?;
                     let mut snapshot = crate::manifest_recovery::restore_snapshot(
                         &target,

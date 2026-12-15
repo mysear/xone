@@ -1,6 +1,30 @@
 use super::{now_ms, Api, QuoteView};
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, fmt::Write, sync::Mutex};
+use xone_domain::SnapshotRef;
+
+pub(super) struct AppliedBaseline {
+    installed: SnapshotRef,
+    source: &'static str,
+    timestamp_ms: u64,
+    bytes: u64,
+}
+
+impl AppliedBaseline {
+    fn covers(&self, current: &SnapshotRef) -> bool {
+        let base = &self.installed;
+        // A normal child can change writer epoch without replacing the baseline.
+        base.block.chain_key == current.block.chain_key
+            && base.online_generation == current.online_generation
+            && base.canonical_epoch == current.canonical_epoch
+            && base.scope_hash == current.scope_hash
+            && base.adapter_set_hash == current.adapter_set_hash
+            && base.owner_service == current.owner_service
+            && base.owner_assignment_version == current.owner_assignment_version
+            && base.schema_version == current.schema_version
+            && (base.journal_seq < current.journal_seq || base == current)
+    }
+}
 
 #[derive(Clone, Default)]
 pub(crate) struct ScopeRecoveryTiming {
@@ -17,6 +41,34 @@ pub(crate) struct ScopeRecoveryTiming {
 }
 pub(crate) type RecoveryTimings = Mutex<BTreeMap<String, ScopeRecoveryTiming>>;
 impl Api {
+    pub(super) fn record_baseline(
+        &self,
+        installed: &SnapshotRef,
+        source: &'static str,
+        timestamp_ms: u64,
+        bytes: u64,
+    ) {
+        if let Some(sync) = self.chain_sync.get(&installed.block.chain_key) {
+            if let Ok(mut current) = sync.baseline.lock() {
+                *current = Some(AppliedBaseline {
+                    installed: installed.clone(),
+                    source,
+                    timestamp_ms,
+                    bytes,
+                });
+            }
+        }
+    }
+
+    fn baseline_metrics(&self, view: &QuoteView, now: u64) -> Option<(&'static str, u64, u64)> {
+        let sync = self.chain_sync.get(&view.reference.block.chain_key)?;
+        let current = sync.baseline.lock().ok()?;
+        let base = current.as_ref()?;
+        (view.is_valid() && base.covers(&view.reference)).then(|| {
+            (base.source, now.saturating_sub(base.timestamp_ms), base.bytes)
+        })
+    }
+
     fn recovery_elapsed_ms(&self) -> u64 {
         self.constructed_at
             .elapsed()
@@ -129,9 +181,15 @@ impl Api {
         }
         status["active_scope_pool_count"] = ready.map_or(0, |v| v.graph.active_pool_count()).into();
         if let Some(view) = ready {
-            status["online_state_age_ms"] = now_ms()
+            let now = now_ms();
+            status["online_state_age_ms"] = now
                 .saturating_sub(view.reference.block.timestamp_ms)
                 .into();
+            if let Some((source, age, bytes)) = self.baseline_metrics(view, now) {
+                status["baseline_source"] = source.into();
+                status["baseline_age_ms"] = age.into();
+                status["bounded_tail_bytes"] = bytes.into();
+            }
         }
         status
     }
@@ -154,7 +212,17 @@ impl Api {
                 ready.as_ref().map_or(0, |v| v.graph.active_pool_count())
             );
             if let Some(view) = ready {
-                let age = now_ms().saturating_sub(view.reference.block.timestamp_ms);
+                let now = now_ms();
+                let age = now.saturating_sub(view.reference.block.timestamp_ms);
+                if let Some((source, baseline_age, bytes)) = self.baseline_metrics(&view, now) {
+                    let _ = writeln!(
+                        result,
+                        "xone_baseline_source_info{{chain={chain:?},source={source:?}}} 1\n\
+                         xone_baseline_age_seconds{{chain={chain:?}}} {:.3}\n\
+                         xone_bounded_tail_bytes{{chain={chain:?}}} {bytes}",
+                        baseline_age as f64 / 1000.0
+                    );
+                }
                 let _ = writeln!(
                     result,
                     "xone_online_generation{{chain={chain:?}}} {}\n\

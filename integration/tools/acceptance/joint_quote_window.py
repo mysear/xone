@@ -187,10 +187,12 @@ def fetch_quote(base, token, quote, timeout):
         return response.code, value
 
 
-BOUNDED_SEARCH_POLICY = "quote-search-policy/210"
+CONNECTED_POLICY = "quote-search-policy/211"
+CONNECTED_RETENTION = "FULL_COST_GROSS_SPLIT_DIRECT_THEN_STABLE_AND_CONNECTED_INTERMEDIATE"
+BOUNDED_SEARCH_POLICIES = ("quote-search-policy/210", CONNECTED_POLICY)
 BOUNDED_SEARCH_LIMITS = dict(maxFeeProbePaths=32, feeProbePlanDivisor=2, feeProbeTimeDivisor=4,
                              maxIndependentGridParts=32, minIndependentGridEvaluations=3)
-PRICED_RETENTION_POLICIES = ("quote-search-policy/209", BOUNDED_SEARCH_POLICY)
+PRICED_RETENTION_POLICIES = ("quote-search-policy/209", *BOUNDED_SEARCH_POLICIES)
 GRID_EDGE_POLICIES = ("quote-search-policy/208", *PRICED_RETENTION_POLICIES)
 ACTIVE_SHARED_POLICIES = ("quote-search-policy/207", *GRID_EDGE_POLICIES)
 ACTIVE_ROUTE_POLICIES = ("quote-search-policy/206", *ACTIVE_SHARED_POLICIES)
@@ -207,7 +209,10 @@ COMPARISON_POLICIES = ("quote-search-policy/195", "quote-search-policy/196", *FE
 
 def audit_bounded_search(quote):
     limits, quality = quote["searchPolicyLimits"], quote["quality"]
-    bounded = limits["policyVersion"] == BOUNDED_SEARCH_POLICY
+    bounded = limits["policyVersion"] in BOUNDED_SEARCH_POLICIES
+    require(digest(limits.get("minIntermediateDegree")) == digest(3)
+            if limits["policyVersion"] == CONNECTED_POLICY else "minIntermediateDegree" not in limits,
+            "minIntermediateDegree")
     for key, value in BOUNDED_SEARCH_LIMITS.items():
         require(digest(limits.get(key)) == digest(value) if bounded else key not in limits, key)
     probe = quality["candidateSearch"].get("executionFeePruning", {})
@@ -289,7 +294,9 @@ def audit_search_policy(quote):
     else:
         require("singleRouteCostSeedOrder" not in limits, "legacy policy claims fee seed order")
     if version in FUNDABLE_DIRECT_POLICIES:
-        if version in GRID_EDGE_POLICIES:
+        if version == CONNECTED_POLICY:
+            strategies = {"EXACT_IN": "FORWARD_TOKEN_BEAM_V43", "EXACT_OUT": "REVERSE_TOKEN_BEAM_V68"}
+        elif version in GRID_EDGE_POLICIES:
             strategies = {"EXACT_IN": "FORWARD_TOKEN_BEAM_V42", "EXACT_OUT": "REVERSE_TOKEN_BEAM_V67"}
         elif version in TAIL_PROBE_POLICIES:
             strategies = {"EXACT_IN": "FORWARD_TOKEN_BEAM_V41", "EXACT_OUT": "REVERSE_TOKEN_BEAM_V66"}
@@ -299,7 +306,8 @@ def audit_search_policy(quote):
             strategies = {"EXACT_IN": "FORWARD_TOKEN_BEAM_V39", "EXACT_OUT": "REVERSE_TOKEN_BEAM_V64"}
         else:
             strategies = {"EXACT_IN": "FORWARD_TOKEN_BEAM_V38", "EXACT_OUT": "REVERSE_TOKEN_BEAM_V63"}
-        retention = ("FULL_COST_WHEN_COMPARABLE_WITH_GROSS_AND_SPLIT_FALLBACK" if version in PRICED_RETENTION_POLICIES
+        retention = (CONNECTED_RETENTION if version == CONNECTED_POLICY
+                     else "FULL_COST_WHEN_COMPARABLE_WITH_GROSS_AND_SPLIT_FALLBACK" if version in PRICED_RETENTION_POLICIES
                      else "KEEP_FULL_FALLBACK_AND_SPLIT_COVER_THEN_BEST_FUNDABLE_FULL_DIRECT")
         require(limits.get("finalCandidateRetentionPolicy") == retention, "invalid direct retention policy")
     elif version in ("quote-search-policy/196", "quote-search-policy/197"):

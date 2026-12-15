@@ -102,7 +102,12 @@ Router 通过 `api.checkpoint_peer` 发布同行检查点，配置独立的私�
 | `xone_startup_to_target_scope_ready_seconds` | 首次同时覆盖全部目标池 ID 的耗时。没有静态目标或尚未达标时省略。 |
 | `xone_active_scope_pool_count` | 当前本地可用的物理池数。Router 只计算具有可搜索方向的池，每池只计一次。 |
 | `xone_online_generation`、`xone_online_state_age_seconds` | 当前可用快照的代次及距区块或 Bank 时间的时长。 |
+| `xone_baseline_source_info{chain,source}` | 当前合格范围的恢复来源，值为 1。 |
+| `xone_baseline_age_seconds` | 当前时间距恢复基线锚点的时长。后续普通区块推进在线状态，基线时间保持原值。 |
+| `xone_bounded_tail_bytes` | 从基线锚点对齐到恢复边界所处理的增量字节数。同锚点恢复为 0，排除基线本身和后台历史下载。 |
 | `xone_startup_to_first_verified_quote_seconds` | Router 首次成功返回 VERIFIED 报价的耗时。 |
+
+恢复状态中的 `baseline_source`、`baseline_age_ms` 和 `bounded_tail_bytes` 对应当前合格范围。Solana 复用上一份已认证 Bank 时统计同一会话内两个游标之间投影的 Protobuf 载荷。Router 对齐 Kafka 时统计收到并校验的帧载荷，包括分片。对齐期间若提交新基线或完成重组，则从新锚点重新计数。恢复结束后普通区块不再增加该值。没有可核对的来源或字节数时省略相应字段。
 
 首次达标记录保留到进程退出。判断当前是否可服务时，请同时核对当前池数、状态年龄和链就绪结果。动态目录可能带来额外的池，两边数量相同也不能证明目标池齐全。解析器和 Router 的范围分别统计，解析器已发布的池仍需经过 Router 本地准入。
 

@@ -288,6 +288,8 @@ class QuoteWindowTest(unittest.TestCase):
             commit(*strategies)
             self.assertEqual(joint.audit_shared_search(self.quote), rows)
         grid_strategies = ("FORWARD_TOKEN_BEAM_V42", "REVERSE_TOKEN_BEAM_V67")
+        connected_strategies = ("FORWARD_TOKEN_BEAM_V43", "REVERSE_TOKEN_BEAM_V68")
+        connected = "FULL_COST_GROSS_SPLIT_DIRECT_THEN_STABLE_AND_CONNECTED_INTERMEDIATE"
         grid_probes = "BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_GAPS_TAILS_AND_GRID_EDGES"
         gross = "KEEP_FULL_FALLBACK_AND_SPLIT_COVER_THEN_BEST_FUNDABLE_FULL_DIRECT"
         priced = "FULL_COST_WHEN_COMPARABLE_WITH_GROSS_AND_SPLIT_FALLBACK"
@@ -296,9 +298,12 @@ class QuoteWindowTest(unittest.TestCase):
             (208, grid_strategies, grid_probes, strategies, TAIL_PROBES),
             (209, grid_strategies, grid_probes, strategies, TAIL_PROBES),
             (210, grid_strategies, grid_probes, strategies, TAIL_PROBES),
+            (211, connected_strategies, grid_probes, grid_strategies, TAIL_PROBES),
         ):
             limits["policyVersion"] = f"quote-search-policy/{revision}"
-            if revision == 210:
+            if revision == 211:
+                limits["minIntermediateDegree"] = 3
+            if revision >= 210:
                 limits.update(maxFeeProbePaths=32, feeProbePlanDivisor=2, feeProbeTimeDivisor=4,
                               maxIndependentGridParts=32, minIndependentGridEvaluations=3)
                 quality["candidateSearch"]["executionFeePruning"] = dict(
@@ -315,7 +320,7 @@ class QuoteWindowTest(unittest.TestCase):
                 commit(*expected)
                 with self.assertRaisesRegex(ValueError, "invalid direct retention policy"):
                     joint.audit_shared_search(self.quote)
-                limits["finalCandidateRetentionPolicy"] = priced if revision >= 209 else gross
+                limits["finalCandidateRetentionPolicy"] = connected if revision >= 211 else priced if revision >= 209 else gross
                 quality["candidateSearch"]["strategy"] = wrong[direction]
                 commit(*wrong)
                 with self.assertRaisesRegex(ValueError, "search policy commitment"):
@@ -324,7 +329,7 @@ class QuoteWindowTest(unittest.TestCase):
                 commit(*expected)
                 self.assertEqual(joint.audit_shared_search(self.quote), rows)
         del limits["finalCandidateRetentionPolicy"]
-        commit(*grid_strategies)
+        commit(*connected_strategies)
         with self.assertRaisesRegex(ValueError, "invalid direct retention policy"):
             joint.audit_shared_search(self.quote)
 
@@ -337,6 +342,14 @@ class QuoteWindowTest(unittest.TestCase):
                        budgetReasons=["FEE_PROBE_PATH_LIMIT"])
         quote = dict(searchPolicyLimits=limits, quality=quality)
         joint.audit_bounded_search(quote)
+        for invalid in (None, 2, 3.0, True):
+            newer = dict(limits, policyVersion="quote-search-policy/211")
+            if invalid is not None:
+                newer["minIntermediateDegree"] = invalid
+            with self.subTest(degree=invalid), self.assertRaisesRegex(ValueError, "minIntermediateDegree"):
+                joint.audit_bounded_search(dict(quote, searchPolicyLimits=newer))
+        with self.assertRaisesRegex(ValueError, "minIntermediateDegree"):
+            joint.audit_bounded_search(dict(quote, searchPolicyLimits=dict(limits, minIntermediateDegree=3)))
         for mutation in (dict(paths=32), dict(paths=34), dict(paths=33.0), dict(pathsLowerBound=False),
                          dict(pathsLowerBound=1), dict(simulationAttempts=1), dict(simulationAttempts=False),
                          dict(reason="NO_COMPARABLE_EXECUTION_MODEL")):

@@ -194,6 +194,11 @@ func TestStartupPriorityOwnerScopeExpansionAndRestart(t *testing.T) {
 				if !ready || !slices.Equal(got, expected) {
 					t.Fatalf("ready=%t, published %v, want %v", ready, got, expected)
 				}
+				status := owner.scopeRecoveryStatus(chain.Key)
+				if status["baseline_source"] != "CURRENT_CHAIN_STATE" || status["bounded_tail_bytes"] != uint64(0) ||
+					status["baseline_age_ms"] != status["online_state_age_ms"] || status["online_generation"] != current.Reference.OnlineGeneration {
+					t.Fatal("recovery metrics do not match the published scope", status)
+				}
 				return current.Reference
 			}
 			owner := start()

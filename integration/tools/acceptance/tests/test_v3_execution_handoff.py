@@ -11,7 +11,7 @@ from v3_execution_handoff import ARB, OP, PORTABLE, check_row, load, verify
 
 class PolicyTest(unittest.TestCase):
     def test_rejects_mixed_policy_archive(self):
-        for versions in combinations((207, 208, 209, 210), 2):
+        for versions in combinations((207, 208, 209, 210, 211), 2):
             rows = [(PORTABLE, dict(quote=dict(searchPolicyLimits=dict(policyVersion=f'quote-search-policy/{v}'))))
                     for v in versions]
             with self.subTest(versions=versions), self.assertRaisesRegex(ValueError, 'mixed V3 search policies'):

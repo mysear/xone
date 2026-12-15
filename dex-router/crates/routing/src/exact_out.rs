@@ -18,7 +18,7 @@ use xone_domain::{err, pancake_bsc_lm::PROFILE as BSC_LM, Amount, Pool, Result};
 use xone_domain::slipstream_context::PROFILE as SLIPSTREAM;
 use xone_domain::lfj::PROFILE as LFJ;
 
-pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V67";
+pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V68";
 pub const MAX_SHARED_CURVE_REPRICINGS: usize = 4;
 pub const SHARED_CURVE_REPRICING_LIMIT: &str = "EXACT_OUT_SHARED_CURVE_REPRICING_LIMIT";
 
@@ -1995,6 +1995,31 @@ fn search_candidates(
     })
 }
 
+// Reverse search caps each suffix list as it is built. Only two dropped
+// quotes can still win a diversity slot when the whole depth is known.
+#[derive(Default)]
+struct DroppedSuffixes {
+    stable: Option<(usize, ExactOutPathQuote)>,
+    connected: Option<(usize, ExactOutPathQuote)>,
+}
+
+impl DroppedSuffixes {
+    fn observe(&mut self, graph: &Graph, quote: ExactOutPathQuote) {
+        let (stable, degree) = graph.features(&quote.edges);
+        // A dropped stable suffix may be the only way to cover both
+        // features if the full, leading and native labels consume three slots.
+        let improves = |(old_degree, old): &(usize, ExactOutPathQuote)| {
+            degree > *old_degree || (degree == *old_degree && compare_input_rates(&quote, old).is_lt())
+        };
+        if stable && self.stable.as_ref().is_none_or(improves) {
+            self.stable = Some((degree, quote.clone()));
+        }
+        if degree > 0 && self.connected.as_ref().is_none_or(improves) {
+            self.connected = Some((degree, quote));
+        }
+    }
+}
+
 fn search_candidates_inner(
     graph: &Graph,
     pools: &[Pool],
@@ -2114,6 +2139,7 @@ fn search_candidates_inner(
     let mut queue = VecDeque::from([(buy.to_owned(), Vec::<Edge>::new(), vec![buy.to_owned()], false)]);
     let mut next_tokens = Vec::new();
     let mut next_labels = BTreeMap::<String, Vec<ExactOutPathQuote>>::new();
+    let mut alternatives = BTreeMap::<String, DroppedSuffixes>::new();
     let mut native_suffixes = BTreeMap::<String, Vec<(Vec<Edge>, Vec<String>)>>::new();
     let mut full_order_suffixes = BTreeMap::<String, ExactOutPathQuote>::new();
     let mut dropped_labels = 0;
@@ -2532,6 +2558,7 @@ fn search_candidates_inner(
         }
         let retained = execution.max_pools_per_hop.map(|limit| {
             let (retained, limited) = crate::retain_continuation_pools(
+                graph,
                 continuations.iter().map(|(from, edge, continuation)| {
                     let (full_amount, rate) = match continuation {
                         Continuation::Priced(label, full) => (
@@ -2542,6 +2569,7 @@ fn search_candidates_inner(
                     };
                     crate::ContinuationProbe {
                         token: from,
+                        stable: crate::diversity::stable(&edge.protocol),
                         pool: &edge.pool_id,
                         full_amount,
                         rate,
@@ -2577,13 +2605,14 @@ fn search_candidates_inner(
                     });
                     let position = labels
                         .partition_point(|existing| !compare_input_rates(existing, &label).is_gt());
-                    if position < label_limit {
+                    let dropped = if position < label_limit {
                         labels.insert(position, label);
-                        if labels.len() > label_limit {
-                            labels.pop();
-                            dropped_labels += 1;
-                        }
+                        if labels.len() > label_limit { labels.pop() } else { None }
                     } else {
+                        Some(label)
+                    };
+                    if let Some(quote) = dropped {
+                        alternatives.entry(from.clone()).or_default().observe(graph, quote);
                         dropped_labels += 1;
                     }
                 }
@@ -2614,16 +2643,31 @@ fn search_candidates_inner(
                 // as part of a native instruction. Keep one slot for it.
                 let priced_limit = label_limit - usize::from(!suffixes.is_empty());
                 dropped_labels += labels.len().saturating_sub(priced_limit);
-                labels.truncate(priced_limit);
+                let mut full_slot = None;
                 if let Some(full) = full_order_suffixes.remove(&token) {
-                    if !labels.iter().any(|label| label.edges == full.edges) {
-                        // This suffix was counted as dropped when its rate
-                        // probe lost a slot. Swapping it back for the last
-                        // probe keeps the number of dropped labels unchanged.
-                        labels.pop();
-                        labels.push(full);
+                    full_slot = labels.iter().take(priced_limit).position(|label| label.edges == full.edges);
+                    if full_slot.is_none() {
+                        // This suffix already counts as dropped. Swapping it
+                        // for another label leaves the drop count unchanged.
+                        labels.retain(|label| label.edges != full.edges);
+                        let index = (priced_limit - 1).min(labels.len());
+                        labels.insert(index, full);
+                        full_slot = Some(index);
                     }
                 }
+                if let Some(extra) = alternatives.remove(&token) {
+                    for (_, quote) in extra.stable.into_iter().chain(extra.connected) {
+                        if !labels.iter().any(|other| other.edges == quote.edges) {
+                            labels.push(quote);
+                        }
+                    }
+                }
+                crate::diversity::reserve(
+                    graph, &execution, &mut labels, priced_limit, None,
+                    |i, _| i == 0 || Some(i) == full_slot,
+                    |path| &path.edges, |_| true,
+                )?;
+                labels.truncate(priced_limit);
                 let remaining_labels = label_limit.saturating_sub(labels.len());
                 queue.extend(
                     labels
@@ -2657,6 +2701,7 @@ fn search_candidates_inner(
             refinement.is_none_or(|(_, max_input)| &candidate.amount_in <= max_input)
         };
         pool_limit_hit |= crate::retain_completed_pools(
+            graph,
             &mut candidates,
             &execution,
             true,
@@ -2933,7 +2978,13 @@ fn search_candidates_inner(
         |path| path.output_target() == output && fundable(path),
         |a, b| ranking.compare(&a.edges, &b.edges).then_with(|| a.amount_in.cmp(&b.amount_in)),
     );
-    ranking.reserve(&mut candidates, remaining, &retained_cover, direct_slot, |path| &path.edges);
+    let priced_slot = ranking.reserve(&mut candidates, remaining, &retained_cover, direct_slot, |path| &path.edges);
+    crate::diversity::reserve(
+        graph, &execution, &mut candidates, remaining,
+        fallback.as_ref().map(|full| full.edges.as_slice()),
+        |i, path| [direct_slot, priced_slot].contains(&Some(i)) || retained_cover.contains_key(&path.edges),
+        |path| &path.edges, |path| path.output_target() == output && fundable(path),
+    )?;
     candidates.truncate(remaining);
     if let Some(full) = fallback {
         let rank = fallback_rank.map_or(candidates.len(), |rank| rank.min(candidates.len()));

@@ -32,6 +32,10 @@ GET /internal/chains/{chain}/baseline、/status、/journal?after={seq} 提供own
 
 ## 环境配置与调试
 
+在单链 `/status` 的 `recovery` 中查看当前合格快照的 `baseline_source`、`baseline_age_ms` 和 `bounded_tail_bytes`。对应的 Prometheus 指标为 `xone_baseline_source_info{chain,source}`、`xone_baseline_age_seconds` 和 `xone_bounded_tail_bytes`。RPC 完整读取和直接使用当前 Bank 时来源为 `CURRENT_CHAIN_STATE`，增量为零。注入快照标记为 `INJECTED_SNAPSHOT`。
+
+同一会话使用已认证的父 Bank 对齐时，来源为 `RECENT_VERIFIED_SNAPSHOT`。年龄从父 Bank 时间计算。字节数统计父回执之后到本次提交回执为止的 Yellowstone protobuf 载荷，按 WAL 游标顺序计入，排除账户全量镜像、WAL 封装和历史重放。计数不可用时省略字节数。范围身份不匹配、会话授权失效、快照过期或暂停发布时隐藏对应指标。仅恢复检查点或对账已提交游标不会建立在线基线。
+
 在线 RPC 基线恢复失败时，认证接口 `/internal/chains/{chain}/status` 返回 `baseline_last_failure.error_code`。能确定阻塞池并核对配置时，附带 `pool_id` 和 `protocol`。共享账户或多池联合校验无法定位到单池时只保留错误码。多来源回退只报告最后一次失败。接口在没有可用快照时仍返回 503，已有合格快照时可同时查看当前引用和最近一次失败。
 
 基线恢复成功后清除诊断。同一槽位、相同状态通过完整复验也会清除诊断，此时无需重复提交。记录按链保存在内存中，不参与就绪判定。

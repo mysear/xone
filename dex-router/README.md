@@ -56,7 +56,7 @@ Make会使用本项目锁文件。`make check`包含格式、静态检查、测�
 
 ### 核对裁剪候选前的费用比较
 
-策略 `quote-search-policy/210` 在有地址报价的候选路径或每跳池数即将超限时，对同一快照下能独立完成整单的路径尝试比较执行费用。ExactIn 取买入量减费用后的最大值，ExactOut 取卖出量加费用后的最小值。费用用目标币的最小单位比较，不改变兑换数量、滑点或最大卖出量。拆单所需的容量路径仍受保护。
+策略 `quote-search-policy/211` 在有地址报价的候选路径或每跳池数即将超限时，对同一快照下能独立完成整单的路径尝试比较执行费用。ExactIn 取买入量减费用后的最大值，ExactOut 取卖出量加费用后的最小值。费用用目标币的最小单位比较，不改变兑换数量、滑点或最大卖出量。拆单所需的容量路径仍受保护。
 
 在 `quality.candidateSearch.executionFeePruning` 中，`reason` 为 `ALL_FULL_PATHS_PRICED` 表示该组完整路径均已计价。`observations` 按计划哈希列出费用，`simulationAttempts` 计入已有的仿真总预算。最终方案的费用依据仍见 `quality.costRanking` 和 `costs`，不能将预估费用再次扣除。
 
@@ -65,6 +65,8 @@ Make会使用本项目锁文件。`make check`包含格式、静态检查、测�
 `searchPolicyLimits` 披露去重整单路径上限 `maxFeeProbePaths=32`、仿真次数除数 `feeProbePlanDivisor=2` 和时间除数 `feeProbeTimeDivisor=4`。发现第 33 条不同的完整路径就停止收集，`paths=33`、`pathsLowerBound=true` 表示至少有 33 条。此时不调用费用预估，保留原有排序。若有可比模型，原因是 `PROBE_PATH_LIMIT`，预算原因含 `FEE_PROBE_PATH_LIMIT`。没有可比模型时仍显示 `NO_COMPARABLE_EXECUTION_MODEL`，不会因此增加预算原因。
 
 候选名额足够时，保留整单兜底、拆单种子和费用最优路径后，仍为可完成整单的直达路径留位。独立网格最多处理 `maxIndependentGridParts=32` 份，最低评估次数 `minIndependentGridEvaluations=3`。完整网格需要准入检查时，按 `independentGridAdmissionEvaluationDivisor=2` 预留至少 6 次评估。这些限制只针对该网格算法。
+
+策略 `quote-search-policy/211` 为稳定曲线池和连接多个币种的中间币保留候选。中间币以同一快照中有可用出边的不同目标币种数衡量，阈值为 `searchPolicyLimits.minIntermediateDegree=3`。同一币对有多个池只算一次。该指标用于候选选择，不能证明成交量、流动性或价格可靠性。名额不足时仍遵守请求预算。
 
 ### 核对最终选中的兑换方案
 

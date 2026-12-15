@@ -46,10 +46,11 @@ impl Graph {
             .saturating_add(strings(self.pool_order.iter()));
         emit(allocation(&self.pool_order, order));
 
-        // All four indexes have String keys and pointer-sized Arc values.
+        // Values are pointer-sized (Arc or a distinct neighbor count).
         let keys = self
             .adjacency
             .keys()
+            .chain(self.intermediate_degrees.keys())
             .chain(self.incoming.keys())
             .chain(self.topologies.keys())
             .chain(self.pool_sources.keys());

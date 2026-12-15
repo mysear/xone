@@ -154,16 +154,17 @@ class EvmCommitmentTest(unittest.TestCase):
         self.assertEqual(q, self.grid['rows'][0]['response'])
         original = limits['policyVersion']
         revision = int(original.split('/')[1])
-        versions = range(200, 211)
+        versions = range(200, 212)
         if revision in versions:
             bounded_limits = dict(maxFeeProbePaths=32, feeProbePlanDivisor=2, feeProbeTimeDivisor=4,
                                   maxIndependentGridParts=32, minIndependentGridEvaluations=3)
-            for key, value in bounded_limits.items():
-                limits[key] = value + 1 if revision >= 210 else value
+            for key, value in dict(bounded_limits, minIntermediateDegree=3).items():
+                introduced = 211 if key == 'minIntermediateDegree' else 210
+                limits[key] = value + 1 if revision >= introduced else value
                 sign()
                 with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
                     verify(grid, self.cap, self.cap_sha, self.vm)
-                if revision >= 210:
+                if revision >= introduced:
                     limits[key] = value
                 else:
                     del limits[key]
@@ -175,11 +176,12 @@ class EvmCommitmentTest(unittest.TestCase):
             edges = 'BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_GAPS_TAILS_AND_GRID_EDGES'
             gross = 'KEEP_FULL_FALLBACK_AND_SPLIT_COVER_THEN_BEST_FUNDABLE_FULL_DIRECT'
             priced = 'FULL_COST_WHEN_COMPARABLE_WITH_GROSS_AND_SPLIT_FALLBACK'
+            connected = 'FULL_COST_GROSS_SPLIT_DIRECT_THEN_STABLE_AND_CONNECTED_INTERMEDIATE'
             limits['finalCandidateRetentionPolicy'] = gross if revision >= 209 else priced
             sign()
             with self.assertRaisesRegex(ValueError, 'finalCandidateRetentionPolicy'):
                 verify(grid, self.cap, self.cap_sha, self.vm)
-            limits['finalCandidateRetentionPolicy'] = priced if revision >= 209 else gross
+            limits['finalCandidateRetentionPolicy'] = connected if revision >= 211 else priced if revision >= 209 else gross
             mixed = dict(scope='BASE_SLIPSTREAM_CONTEXT_UNISWAP_V3_DIRECT_PAIR',
                          policy='ACTIVE_LIQUIDITY_EQUAL_MARGINAL_WITH_ORDERED_REPLAY',
                          maxLegs=32, maxPairs=32, maxBoundariesPerPair=4, maxProposalsPerPair=2)
@@ -268,7 +270,7 @@ class EvmCommitmentTest(unittest.TestCase):
             for other in versions:
                 # /203–207 share one strategy pair, /208–210 share the next.
                 if (other == revision or (203 <= other <= 207 and 203 <= revision <= 207)
-                        or (other >= 208 and revision >= 208)):
+                        or (208 <= other <= 210 and 208 <= revision <= 210)):
                     continue
                 limits['policyVersion'] = f'quote-search-policy/{other}'
                 candidate = q['quality']['candidateSearch']
@@ -280,7 +282,11 @@ class EvmCommitmentTest(unittest.TestCase):
                     for key in bounded_limits:
                         limits.pop(key, None)
                     candidate.get('executionFeePruning', {}).pop('pathsLowerBound', None)
-                limits['finalCandidateRetentionPolicy'] = priced if other >= 209 else gross
+                if other >= 211:
+                    limits['minIntermediateDegree'] = 3
+                else:
+                    limits.pop('minIntermediateDegree', None)
+                limits['finalCandidateRetentionPolicy'] = connected if other >= 211 else priced if other >= 209 else gross
                 limits['candidatePairProbePolicy'] = edges if other >= 208 else tails if other >= 203 else legacy
                 limits['v3FeeRounding'] = active_rounding if other >= 205 else legacy_rounding
                 limits['sharedCurveSeeds']['maxProposalsPerPair'] = 8 if other >= 207 else 4

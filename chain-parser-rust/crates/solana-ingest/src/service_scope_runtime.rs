@@ -16,6 +16,7 @@ pub(super) struct ScopeMaterial {
     pub receipt: CapturedFrame,
     pub timestamp_ms: u64,
     pub source: String,
+    pub session_payload_bytes: Option<u64>,
 }
 struct PublishRequest {
     cancel: Cancellation,
@@ -395,6 +396,7 @@ impl Parser {
         )
         .map_err(scope_error)?;
         source.verify_complete(chain).map_err(scope_error)?;
+        let mut baseline = scope_timing::Baseline::Current;
         if let Some(base) = self
             .certified
             .lock()
@@ -403,7 +405,7 @@ impl Parser {
             .cloned()
         {
             if let Ok(bank) = Self::bank_subset(&base, chain) {
-                let _ = source.set_tail(
+                if source.set_tail(
                     chain,
                     crate::manifest_recovery::TailBaseline {
                         bank: &bank,
@@ -411,7 +413,16 @@ impl Parser {
                         timestamp_ms: base.timestamp_ms,
                     },
                     cfg.max_frame_bytes,
-                );
+                ).is_ok() {
+                    // set_tail proves a common session, generation and continuous
+                    // parent. Its byte budget includes a worst-case allowance and
+                    // final account image, neither of which is traffic consumed.
+                    baseline = scope_timing::Baseline::Recent {
+                        timestamp_ms: base.timestamp_ms,
+                        bytes: material.session_payload_bytes.zip(base.session_payload_bytes)
+                            .and_then(|(end, start)| end.checked_sub(start)),
+                    };
+                }
             }
         }
         let account_budgets = source.dependencies();
@@ -512,6 +523,7 @@ impl Parser {
                // Final I/O is followed by both real authority and original bank freshness.
                self.check_owner_authority(chain,lease.as_ref()).await?;
                self.validate_applied_stream_publication(chain,&unit.snapshot)?;
+               self.scope_timing.applied_bank(&unit.snapshot.reference, baseline);
                Ok::<_,xone_domain::Error>(())
               }.await;
               if result.is_err(){if let Ok(mut store)=self.stores[&chain.key].lock(){store.mark_uncertain();}}

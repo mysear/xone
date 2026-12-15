@@ -67,7 +67,7 @@ impl Api {
     }
 }
 
-const SEARCH_POLICY_VERSION: &str = "quote-search-policy/210";
+const SEARCH_POLICY_VERSION: &str = "quote-search-policy/211";
 const CANDIDATE_RESERVE_DIVISOR: u32 = 2;
 const ALLOCATION_RESERVE_DIVISOR: u32 = 4;
 const EVIDENCE_RESERVE_DIVISOR: u32 = 2;
@@ -152,8 +152,9 @@ pub(super) fn search_policy_limits(config: &xone_config::ConfigSnapshot) -> Valu
     });
     limits["singleRouteCostSeedOrder"] =
         "BOUNDED_FEES_RESERVE_BEST_FUNDABLE_FULL_DIRECT_AFTER_GROSS_LEADER".into();
+    limits["minIntermediateDegree"] = xone_routing::MIN_INTERMEDIATE_DEGREE.into();
     limits["finalCandidateRetentionPolicy"] =
-        "FULL_COST_WHEN_COMPARABLE_WITH_GROSS_AND_SPLIT_FALLBACK".into();
+        "FULL_COST_GROSS_SPLIT_DIRECT_THEN_STABLE_AND_CONNECTED_INTERMEDIATE".into();
     let price = config.simulation.solana_compute_unit_price_micro_lamports;
     if price > 0 {
         limits["solanaComputeUnitPriceMicroLamports"] = price.to_string().into();

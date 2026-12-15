@@ -243,6 +243,33 @@ fn limited_route_search(
 }
 
 #[test]
+fn both_directions_retain_the_connected_intermediate_at_pool_and_final_caps() {
+    let other = "0x0000000000000000000000000000000000000004";
+    let extra = "0x0000000000000000000000000000000000000005";
+    let pools = [
+        pool(10, SELL, BUY, 1_100_000),
+        pool(11, SELL, MID, 1_000_000),
+        pool(12, MID, BUY, 1_000_000),
+        pool(13, SELL, other, 950_000),
+        pool_with_reserves(14, BUY, other, 950_000, 1_000_000),
+        pool(15, other, extra, 1_000_000),
+    ];
+    for (forward, reverse) in [
+        limited_route_search(&pools, 3, 2, 1, 20_000),
+        capped_search(&pools, 2, 256, &[], 2),
+    ] {
+        for paths in [
+            forward.candidates.iter().map(|p| &p.edges).collect::<Vec<_>>(),
+            reverse.candidates.iter().map(|p| &p.edges).collect::<Vec<_>>(),
+        ] {
+            assert_eq!(paths.len(), 2);
+            assert!(paths.iter().any(|path| path[0].pool_id == pools[0].pool_id));
+            assert!(paths.iter().any(|path| path.len() == 2 && path[0].to == other));
+        }
+    }
+}
+
+#[test]
 fn whole_direct_beats_shard_leader_without_losing_the_best_split() {
     let mut pools = vec![
         pool_with_reserves(10, SELL, BUY, 100_000, 103_000),

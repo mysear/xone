@@ -11,6 +11,24 @@ fn pool(id: &str, from: &str, to: &str) -> Pool {
 }
 
 #[test]
+fn intermediate_degree_tracks_distinct_active_neighbors_across_updates() {
+    let mut pools = vec![
+        pool("ab", "A", "B"),
+        pool("ab2", "A", "B"),
+        pool("bc", "B", "C"),
+    ];
+    let first = Graph::build(&pools).unwrap();
+    assert_eq!(first.degree("B"), 0);
+    pools.push(pool("bd", "B", "D"));
+    let connected = first.update(&pools).unwrap().unwrap();
+    assert_eq!(connected.degree("B"), MIN_INTERMEDIATE_DEGREE);
+    assert_eq!(first.degree("B"), 0);
+    pools.pop();
+    let restored = connected.update(&pools).unwrap().unwrap();
+    assert_eq!(restored.intermediate_degrees, first.intermediate_degrees);
+}
+
+#[test]
 fn graph_storage_identifies_shared_allocations_not_equal_contents() {
     fn allocations(graph: &Graph) -> BTreeMap<usize, usize> {
         let estimate = graph.estimated_storage();

@@ -1,4 +1,6 @@
 mod bpt_wallets;
+mod diversity;
+pub use diversity::MIN_INTERMEDIATE_DEGREE;
 mod gas_ranking;
 pub use gas_ranking::MAX_FEE_PROBE_PATHS;
 #[cfg(test)]
@@ -113,6 +115,8 @@ pub fn validate_orca_two_hop_edges(edges: &[Edge]) -> Result<()> {
 #[derive(Clone, Debug, Default)]
 pub struct Graph {
     pub adjacency: OrdMap<String, Arc<Vec<Edge>>>,
+    // Distinct active outgoing assets, maintained only for affected buckets.
+    intermediate_degrees: OrdMap<String, usize>,
     incoming: OrdMap<String, Arc<Vec<(String, Edge)>>>,
     pub chain_key: String,
     /// Canonical pools retained in the source view but unavailable to this engine.
@@ -345,6 +349,7 @@ impl Graph {
         }
         let mut next = Self {
             adjacency: self.adjacency.clone(),
+            intermediate_degrees: self.intermediate_degrees.clone(),
             incoming: self.incoming.clone(),
             pool_sources: self.pool_sources.clone(),
             ..Self::default()
@@ -403,6 +408,7 @@ impl Graph {
             edges.extend(additions.remove(&from).unwrap_or_default());
             edges.sort_by_key(rank);
             if edges.is_empty() {
+                next.intermediate_degrees.remove(&from);
                 if next.adjacency.remove(&from).is_some() {
                     changed_sources.insert(from);
                 }
@@ -411,6 +417,12 @@ impl Graph {
                 .get(&from)
                 .is_none_or(|old| old.as_ref() != &edges)
             {
+                let degree = edges.iter().map(|edge| &edge.to).collect::<BTreeSet<_>>().len();
+                if degree >= MIN_INTERMEDIATE_DEGREE {
+                    next.intermediate_degrees.insert(from.clone(), degree);
+                } else {
+                    next.intermediate_degrees.remove(&from);
+                }
                 next.adjacency.insert(from.clone(), Arc::new(edges));
                 changed_sources.insert(from);
             }
@@ -511,7 +523,7 @@ pub struct SearchResult {
     pub max_labels_per_token: usize,
     pub dropped_labels: usize,
 }
-pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V42";
+pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V43";
 pub const MAX_CAPACITY_REFINEMENT_PROBES: usize = 4;
 pub const CANDIDATE_PAIR_PROBE_POLICY: &str = "BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_GAPS_TAILS_AND_GRID_EDGES";
 const CAPACITY_REFINEMENT_CUTOFF: &str = "CAPACITY_REFINEMENT_CUTOFF";
@@ -1705,6 +1717,7 @@ struct PrefixScore {
 
 struct ContinuationProbe<'a> {
     token: &'a str,
+    stable: bool,
     pool: &'a str,
     full_amount: Option<&'a Amount>,
     rate: Option<(&'a Amount, &'a Amount)>,
@@ -1724,6 +1737,7 @@ fn continuation_slots(limit: usize, terminals: usize, full_terminal: bool) -> us
 // Resolve deeper hops first so a discarded child cannot win its parent's
 // slot. Compare only end-to-end amounts, never different intermediate mints.
 fn retain_completed_pools<T, Q>(
+    graph: &Graph,
     candidates: &mut Vec<T>,
     execution: &SearchExecution<'_>,
     reverse: bool,
@@ -1802,6 +1816,32 @@ fn retain_completed_pools<T, Q>(
                     if let Some((_, pool, _)) = group.iter().find(|row| !row.2) {
                         selected.insert(*pool);
                     }
+                } else {
+                    // Preserve the leading marginal shard before considering
+                    // alternate full fills. Without any full fill, the existing
+                    // capacity search still needs the original probe order.
+                    if let Some(&(i, pool, _)) = group.first() {
+                        if full(&candidates[i]).is_none() {
+                            selected.insert(pool);
+                        }
+                    }
+                    if selected.len() < limit {
+                        let mut preferred = diversity::Preferred::default();
+                        for &(i, pool, _) in &group {
+                            execution.check_deadline()?;
+                            if full(&candidates[i]).is_none() { continue; }
+                            let path = edges(&candidates[i]);
+                            if selected.contains(pool) {
+                                preferred.cover(graph, path);
+                            } else {
+                                preferred.consider(graph, path, i);
+                            }
+                        }
+                        for i in preferred.slots(limit - selected.len()) {
+                            let path = edges(&candidates[i]);
+                            selected.insert(&path[if reverse { path.len() - 1 - depth } else { depth }].pool_id);
+                        }
+                    }
                 }
                 for &(_, pool, _) in &group {
                     if selected.len() == limit {
@@ -1822,6 +1862,7 @@ fn retain_completed_pools<T, Q>(
 }
 
 fn retain_continuation_pools<'a>(
+    graph: &Graph,
     probes: impl Iterator<Item = ContinuationProbe<'a>>,
     limit: usize,
     exact_out: bool,
@@ -1848,6 +1889,12 @@ fn retain_continuation_pools<'a>(
         };
         return (selected, truncated);
     }
+    // No cross-token amount comparison. Prefer distinct-neighbor reach
+    // when not all intermediate assets can be explored.
+    tokens.sort_by_cached_key(|token| std::cmp::Reverse((
+        graph.degree(token),
+        groups[token].iter().any(|p| p.stable),
+    )));
     let mut groups = tokens
         .into_iter()
         .map(|token| {
@@ -1880,6 +1927,14 @@ fn retain_continuation_pools<'a>(
                 .filter(|&index| index > 1)
             {
                 probes[1..=index].rotate_right(1);
+            }
+            let retained = if probes.get(1).is_some_and(|p| p.native_only || p.rate.is_some() && p.full_amount.is_none()) {
+                2
+            } else {
+                1
+            };
+            if let Some(index) = probes.iter().position(|p| p.stable).filter(|&i| i > retained) {
+                probes[retained..=index].rotate_right(1);
             }
             probes.into_iter()
         })
@@ -3400,6 +3455,7 @@ fn search_candidates_inner(
         }
         let retained = execution.max_pools_per_hop.map(|limit| {
             let (retained, limited) = retain_continuation_pools(
+                graph,
                 continuations.iter().map(|(edge, prefix)| {
                     let score = prefix.score.as_ref();
                     let rate = score.and_then(|score| {
@@ -3407,6 +3463,7 @@ fn search_candidates_inner(
                     });
                     ContinuationProbe {
                         token: &edge.to,
+                        stable: diversity::stable(&edge.protocol),
                         pool: &edge.pool_id,
                         full_amount: score.and_then(|score| score.full_order_output.as_ref()),
                         rate,
@@ -3507,6 +3564,11 @@ fn search_candidates_inner(
                             }
                         }
                     }
+                    diversity::reserve(
+                        graph, &execution, &mut scored, label_limit, None,
+                        |i, _| i == 0 || Some(i) == kept_full_order,
+                        |row| &row.0.edges, |row| row.1.is_some(),
+                    )?;
                 }
                 queue.extend(
                     scored
@@ -3534,6 +3596,7 @@ fn search_candidates_inner(
         }
     }
     pool_limit_hit |= retain_completed_pools(
+        graph,
         &mut found,
         &execution,
         false,
@@ -3708,7 +3771,13 @@ fn search_candidates_inner(
             |a, b| ranking.compare(&a.0.edges, &b.0.edges)
                 .then_with(|| b.0.amount_out.cmp(&a.0.amount_out)),
         );
-        ranking.reserve(&mut found, remaining, &retained_cover, direct_slot, |path| &path.0.edges);
+        let priced_slot = ranking.reserve(&mut found, remaining, &retained_cover, direct_slot, |path| &path.0.edges);
+        diversity::reserve(
+            graph, &execution, &mut found, remaining,
+            fallback.as_ref().map(|(_, full)| full.0.edges.as_slice()),
+            |i, path| [direct_slot, priced_slot].contains(&Some(i)) || retained_cover.contains_key(&path.0.edges),
+            |path| &path.0.edges, |path| path.0.amount_in == *input,
+        )?;
         found.truncate(remaining);
         if let Some((rank, path)) = fallback {
             found.insert(rank.min(found.len()), path);

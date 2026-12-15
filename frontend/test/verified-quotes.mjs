@@ -13,7 +13,9 @@ async function check(dir, kind) {
   const read = async file => JSON.parse(await readFile(join(dir, file), 'utf8'));
   const quote = parseQuoteResponse(await readFile(join(dir,'verified-quote.json'),'utf8'));
   const policy = quote.searchPolicyLimits?.policyVersion;
-  const bounded = policy === 'quote-search-policy/210';
+  const connected = policy === 'quote-search-policy/211';
+  assert.equal(quote.searchPolicyLimits?.minIntermediateDegree, connected ? 3 : undefined);
+  const bounded = connected || policy === 'quote-search-policy/210';
   const priced = bounded || policy === 'quote-search-policy/209';
   const gridEdges = priced || policy === 'quote-search-policy/208';
   const boundedLimits = {maxFeeProbePaths:32, feeProbePlanDivisor:2, feeProbeTimeDivisor:4,
@@ -87,13 +89,15 @@ async function check(dir, kind) {
       maxReplays:32, policy:curveSeeded ?
         'CURVE_SEEDED_ROUND_ROBIN_ADAPTIVE_INTEGER_TRANSFERS' : 'ROUND_ROBIN_ADAPTIVE_INTEGER_TRANSFERS',
     });
-    assert.equal(quote.searchPolicyLimits.finalCandidateRetentionPolicy, priced ?
-      'FULL_COST_WHEN_COMPARABLE_WITH_GROSS_AND_SPLIT_FALLBACK' :
+    assert.equal(quote.searchPolicyLimits.finalCandidateRetentionPolicy, connected ?
+      'FULL_COST_GROSS_SPLIT_DIRECT_THEN_STABLE_AND_CONNECTED_INTERMEDIATE' :
+      priced ? 'FULL_COST_WHEN_COMPARABLE_WITH_GROSS_AND_SPLIT_FALLBACK' :
       'KEEP_FULL_FALLBACK_AND_SPLIT_COVER_THEN_BEST_FUNDABLE_FULL_DIRECT');
     assert.equal(quote.searchPolicyLimits.candidatePairProbePolicy, gridEdges ?
       'BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_GAPS_TAILS_AND_GRID_EDGES' :
       tails ? 'BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_GAPS_AND_TAILS' : 'BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_AND_GAPS');
-    const [exactInStrategy,exactOutStrategy] = gridEdges ? ['FORWARD_TOKEN_BEAM_V42','REVERSE_TOKEN_BEAM_V67']
+    const [exactInStrategy,exactOutStrategy] = connected ? ['FORWARD_TOKEN_BEAM_V43','REVERSE_TOKEN_BEAM_V68']
+      : gridEdges ? ['FORWARD_TOKEN_BEAM_V42','REVERSE_TOKEN_BEAM_V67']
       : tails ? ['FORWARD_TOKEN_BEAM_V41','REVERSE_TOKEN_BEAM_V66']
       : compete ? ['FORWARD_TOKEN_BEAM_V40','REVERSE_TOKEN_BEAM_V65']
       : reachable ? ['FORWARD_TOKEN_BEAM_V39','REVERSE_TOKEN_BEAM_V64']

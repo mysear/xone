@@ -68,17 +68,14 @@ impl Ranking {
         cover: &BTreeMap<Vec<Edge>, Amount>,
         direct_slot: Option<usize>,
         edges: impl Fn(&T) -> &[Edge],
-    ) {
+    ) -> Option<usize> {
         if remaining == 0 || candidates.len() <= remaining || !self.applied() {
-            return;
+            return None;
         }
         let best = self.objectives.values().min();
-        let Some(index) = candidates
+        let index = candidates
             .iter()
-            .position(|candidate| self.objectives.get(edges(candidate)) == best)
-        else {
-            return;
-        };
+            .position(|candidate| self.objectives.get(edges(candidate)) == best)?;
         if index >= remaining {
             // Keep the best whole direct fill whenever another non-seed
             // slot exists. With only one free slot the fee winner wins.
@@ -89,10 +86,11 @@ impl Ranking {
                     Some(i) != direct_slot && !cover.contains_key(edges(candidate))
                 })
                 .or_else(|| direct_slot.filter(|&i| !cover.contains_key(edges(&candidates[i]))));
-            if let Some(slot) = slot {
-                candidates.swap(slot, index);
-            }
+            let slot = slot?;
+            candidates.swap(slot, index);
+            return Some(slot);
         }
+        Some(index)
     }
 }
 
@@ -248,7 +246,7 @@ mod tests {
                 |a, b| ranking.compare(a, b),
             );
             assert_eq!(slot, Some(1));
-            ranking.reserve(&mut rows, 2, &cover, slot, Vec::as_slice);
+            let _ = ranking.reserve(&mut rows, 2, &cover, slot, Vec::as_slice);
             assert!(rows[..2].contains(&winner));
             assert!(rows[..2].contains(if seed { &shard } else { &direct }));
         }

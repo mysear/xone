@@ -460,6 +460,9 @@ async fn scope_metrics_recheck_live_receipt_and_catalog_at_same_slot() {
         assert!(metrics.contains("xone_first_qualified_snapshot_seconds"));
         assert_eq!(metrics.contains("xone_online_generation"), visible);
         assert_eq!(metrics.contains("xone_online_state_age_seconds"), visible);
+        assert_eq!(metrics.contains("xone_baseline_source_info{chain=\"solana:localnet\",source=\"CURRENT_CHAIN_STATE\"} 1\n"), visible);
+        assert_eq!(metrics.contains("xone_baseline_age_seconds"), visible);
+        assert_eq!(metrics.contains("xone_bounded_tail_bytes{chain=\"solana:localnet\"} 0\n"), visible);
         assert_eq!(
             metrics.contains("xone_active_scope_pool_count{chain=\"solana:localnet\"} 0\n"),
             !visible

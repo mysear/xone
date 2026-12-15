@@ -285,11 +285,11 @@ async fn tight_candidate_limit_keeps_the_full_direct_route_alongside_the_best_tw
             request["kind"] = json!("EXACT_OUT");
             request["buyAmount"] = json!("10000");
             request["maxSellAmount"] = json!("11000");
-            ("/v1/quote-exact-out", "REVERSE_TOKEN_BEAM_V67", "requiredSellAmount", "10082")
+            ("/v1/quote-exact-out", "REVERSE_TOKEN_BEAM_V68", "requiredSellAmount", "10082")
         } else {
             request["kind"] = json!("EXACT_IN");
             request["sellAmount"] = json!("10000");
-            ("/v1/quote", "FORWARD_TOKEN_BEAM_V42", "grossBuyAmount", "9920")
+            ("/v1/quote", "FORWARD_TOKEN_BEAM_V43", "grossBuyAmount", "9920")
         };
         let quote = call(&api, Request::post(uri), Body::from(request.to_string())).await;
         assert_eq!(quote[field], amount);
@@ -416,7 +416,8 @@ async fn quotes_and_estimates_publish_the_same_policy_and_effective_request_limi
                 }
                 .unwrap();
                 let limits = &quote["searchPolicyLimits"];
-                assert_eq!(limits["policyVersion"], "quote-search-policy/210");
+                assert_eq!(limits["policyVersion"], "quote-search-policy/211");
+                assert_eq!(limits["minIntermediateDegree"], 3);
                 if !funded {
                     let probe = &quote["quality"]["candidateSearch"]["executionFeePruning"];
                     assert_eq!(probe["reason"], "NOT_PROBED");
@@ -463,7 +464,7 @@ async fn quotes_and_estimates_publish_the_same_policy_and_effective_request_limi
                 assert_eq!(limits["singleRouteCostSeedOrder"],
                     "BOUNDED_FEES_RESERVE_BEST_FUNDABLE_FULL_DIRECT_AFTER_GROSS_LEADER");
                 assert_eq!(limits["finalCandidateRetentionPolicy"],
-                    "FULL_COST_WHEN_COMPARABLE_WITH_GROSS_AND_SPLIT_FALLBACK");
+                    "FULL_COST_GROSS_SPLIT_DIRECT_THEN_STABLE_AND_CONNECTED_INTERMEDIATE");
                 assert_eq!(limits["sharedV2BranchSearch"], json!({
                     "maxEvaluations":256, "largeBranchParts":32
                 }));

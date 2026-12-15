@@ -62,12 +62,29 @@ type scopeRestoreStats struct {
 	targetPools, lastPools                int
 	generation                            uint64
 	scopeHash                             string
+	baseline                              scopeBaseline
 	configured                            map[string]struct{}
 	reachedTarget                         bool
 	targetElapsed                         time.Duration
 	websocket, subscribed                 bool
 	subscriptionElapsed                   time.Duration
 	liveBufferOverflows                   uint64
+}
+
+// Scope publication and the first qualified read share a generation. Later
+// block commits advance the online clock without changing the baseline clock.
+type scopeBaseline struct {
+	source    string
+	anchor    bootstrap.ScopeAnchor
+	tailBytes uint64
+}
+
+func (b scopeBaseline) age(ref domain.SnapshotRef, now uint64) (uint64, bool) {
+	if b.source == "" || b.anchor.TimestampMS == 0 || b.anchor.Cursor > ref.JournalSeq ||
+		(b.anchor.Cursor == ref.JournalSeq && b.anchor.Hash != ref.Block.Hash) {
+		return 0, false
+	}
+	return now - min(now, b.anchor.TimestampMS), true
 }
 
 func newScopeRestoreStats(chain config.Chain) *scopeRestoreStats {
@@ -107,7 +124,7 @@ func (s *Service) localScopeSample(chain string) (domain.SnapshotRef, uint64) {
 	if !ready || bootstrap.CheckTimestampMS(ref.Block.TimestampMS, now, s.cfg.Config.MaxBaselineAgeMS(chain)) != nil {
 		return domain.SnapshotRef{}, 0
 	}
-	return ref, now - min(now, ref.Block.TimestampMS)
+	return ref, now
 }
 
 func (stats *scopeRestoreStats) activePools(ref domain.SnapshotRef) int {
@@ -156,7 +173,7 @@ func (s *Service) setScopeTarget(chain string, count int) {
 		stats.mu.Unlock()
 	}
 }
-func (s *Service) observeQualifiedScope(snapshot domain.Snapshot, deferred ...recoveryFailure) {
+func (s *Service) observeQualifiedScope(snapshot domain.Snapshot, baseline scopeBaseline, deferred ...recoveryFailure) {
 	if len(snapshot.Pools) == 0 {
 		return
 	}
@@ -176,6 +193,7 @@ func (s *Service) observeQualifiedScope(snapshot domain.Snapshot, deferred ...re
 		stats.targetElapsed = elapsed
 	}
 	stats.scopeHash = snapshot.Reference.ScopeHash
+	stats.baseline = baseline
 	stats.lastPools = len(snapshot.Pools)
 	stats.initialDeferred = append(stats.initialDeferred, deferred...)
 	stats.initialDeferred = slices.DeleteFunc(stats.initialDeferred, func(f recoveryFailure) bool {
@@ -191,7 +209,7 @@ func (s *Service) scopeRecoveryStatus(chain string) map[string]any {
 	if stats == nil {
 		return map[string]any{"observed": false}
 	}
-	ref, age := s.localScopeSample(chain)
+	ref, now := s.localScopeSample(chain)
 	stats.mu.Lock()
 	defer stats.mu.Unlock()
 	status := map[string]any{"observed": stats.firstQualified, "restore_attempts": stats.attempts, "restore_successes": stats.success, "restore_failures": stats.failures, "old_write_rejections": stats.rejected, "last_restore_ms": stats.lastElapsed.Milliseconds(), "target_scope_pool_count": stats.targetPools, "last_qualified_pool_count": stats.lastPools, "online_generation": stats.generation, "history_blocks_readiness": false}
@@ -200,7 +218,12 @@ func (s *Service) scopeRecoveryStatus(chain string) map[string]any {
 	active := stats.activePools(ref)
 	status["active_scope_pool_count"] = active
 	if active > 0 {
-		status["online_state_age_ms"] = age
+		status["online_state_age_ms"] = now - min(now, ref.Block.TimestampMS)
+		if age, ok := stats.baseline.age(ref, now); ok {
+			status["baseline_source"] = stats.baseline.source
+			status["baseline_age_ms"] = age
+			status["bounded_tail_bytes"] = stats.baseline.tailBytes
+		}
 	}
 	if stats.reachedTarget {
 		status["startup_to_target_scope_ready_ms"] = stats.targetElapsed.Milliseconds()
@@ -224,14 +247,19 @@ func (s *Service) scopeRecoveryStatus(chain string) map[string]any {
 }
 func (s *Service) writeRecoveryMetrics(output io.Writer) {
 	for chain, stats := range s.scopeTimings {
-		ref, age := s.localScopeSample(chain)
+		ref, now := s.localScopeSample(chain)
 		// A slow scrape must not stall publication or the WS hint consumer.
 		w := &strings.Builder{}
 		stats.mu.Lock()
 		active := stats.activePools(ref)
 		fmt.Fprintf(w, "xone_configured_scope_pool_count{chain=%q} %d\nxone_active_scope_pool_count{chain=%q} %d\n", chain, len(stats.configured), chain, active)
 		if active > 0 {
+			age := now - min(now, ref.Block.TimestampMS)
 			fmt.Fprintf(w, "xone_online_generation{chain=%q} %d\nxone_online_state_age_seconds{chain=%q} %.3f\n", chain, ref.OnlineGeneration, chain, float64(age)/1000)
+			if baselineAge, ok := stats.baseline.age(ref, now); ok {
+				fmt.Fprintf(w, "xone_baseline_source_info{chain=%q,source=%q} 1\nxone_baseline_age_seconds{chain=%q} %.3f\nxone_bounded_tail_bytes{chain=%q} %d\n",
+					chain, stats.baseline.source, chain, float64(baselineAge)/1000, chain, stats.baseline.tailBytes)
+			}
 		}
 		if stats.reachedTarget {
 			fmt.Fprintf(w, "xone_startup_to_target_scope_ready_seconds{chain=%q} %.9f\n", chain, stats.targetElapsed.Seconds())

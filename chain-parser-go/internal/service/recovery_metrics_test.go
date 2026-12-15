@@ -7,9 +7,28 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"xone/chain-parser-go/internal/bootstrap"
 	"xone/chain-parser-go/internal/config"
 	"xone/chain-parser-go/internal/domain"
 )
+
+func TestBaselineClockTracksCommittedAnchorAcrossDeltas(t *testing.T) {
+	b := scopeBaseline{source: "CURRENT_CHAIN_STATE", anchor: bootstrap.ScopeAnchor{TimestampMS: 100, Cursor: 5, Hash: "first"}}
+	ref := domain.SnapshotRef{JournalSeq: 6, Block: domain.BlockRef{TimestampMS: 190, Hash: "next"}}
+	if age, ok := b.age(ref, 200); !ok || age != 100 {
+		t.Fatal("incremental publish reset baseline age", age)
+	}
+	for _, seq := range []uint64{4, 5} {
+		ref.JournalSeq = seq
+		if _, ok := b.age(ref, 200); ok {
+			t.Fatal("reported baseline against older or conflicting reference", seq)
+		}
+	}
+	ref.Block.Hash = "first"
+	if age, ok := b.age(ref, 99); !ok || age != 0 {
+		t.Fatal("negative baseline age", age)
+	}
+}
 
 func TestRecoveryMetricsRecordFirstQualifiedScopeAndDoNotWaitForHistory(t *testing.T) {
 	cfg, e := config.Load("../../config/config-test.yaml", "chain-parser-go")
@@ -83,13 +102,17 @@ func TestConfiguredScopeMembershipAndRestart(t *testing.T) {
 			return out.String()
 		}
 		const target = "xone_startup_to_target_scope_ready_seconds"
-		if body := scrape(); strings.Contains(body, target) || strings.Contains(body, "xone_online_state_age_seconds") {
+		if body := scrape(); strings.Contains(body, target) || strings.Contains(body, "xone_online_state_age_seconds") || strings.Contains(body, "xone_baseline_source_info") {
 			t.Fatal("a stored baseline cannot qualify the new process", body)
 		}
 		if err := s.Start(t.Context()); err != nil {
 			t.Fatal(err)
 		}
 		ready := s.scopeRecoveryStatus(chain.Key)
+		if ready["baseline_source"] != "INJECTED_SNAPSHOT" || ready["baseline_age_ms"] != ready["online_state_age_ms"] ||
+			ready["bounded_tail_bytes"] != uint64(0) || !strings.Contains(scrape(), `xone_bounded_tail_bytes{chain="evm:31337"} 0`) {
+			t.Fatal("same-anchor baseline must not charge the entire account image as tail replay", ready)
+		}
 		before := ready["startup_to_target_scope_ready_ms"]
 		if before == nil || ready["active_scope_pool_count"] != len(snapshot.Pools) ||
 			!strings.Contains(scrape(), target) {
@@ -98,12 +121,14 @@ func TestConfiguredScopeMembershipAndRestart(t *testing.T) {
 		store := s.stores[chain.Key]
 		store.SetAuthorityDeadline(time.Now().Add(-time.Second))
 		if body := scrape(); strings.Contains(body, "xone_online_generation") || strings.Contains(body, "xone_online_state_age_seconds") ||
+			strings.Contains(body, "xone_baseline_") || strings.Contains(body, "xone_bounded_tail_bytes") ||
 			!strings.Contains(body, `xone_active_scope_pool_count{chain="evm:31337"} 0`) || !strings.Contains(body, target) {
 			t.Fatal("expired authority must suppress only current metrics", body)
 		}
 		store.SetAuthorityDeadline(time.Time{})
 		store.Suspend()
 		if after := s.scopeRecoveryStatus(chain.Key); after["active_scope_pool_count"] != 0 ||
+			after["baseline_source"] != nil || after["baseline_age_ms"] != nil || after["bounded_tail_bytes"] != nil ||
 			after["online_state_age_ms"] != nil || after["startup_to_target_scope_ready_ms"] != before {
 			t.Fatal("suspension changed startup history or kept stale metrics", after)
 		}

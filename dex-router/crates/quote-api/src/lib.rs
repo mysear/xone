@@ -397,6 +397,7 @@ struct ChainSync {
     observed_revocation_seq: AtomicU64,
     kafka_topic_id: Mutex<Option<String>>,
     archive_recovery: Mutex<Option<remote_checkpoint::ArchiveRecoveryReceipt>>,
+    baseline: Mutex<Option<recovery_metrics::AppliedBaseline>>,
 }
 
 struct JournalBatchFence<'a>(&'a AtomicBool);
@@ -1655,6 +1656,11 @@ impl Api {
                 let mut ok = true;
                 for (u, cursor) in units {
                     let reference = u.snapshot.reference.clone();
+                    let anchor = match u.kind.as_str() {
+                        "ONLINE_BASELINE_COMMIT" => Some("KAFKA_BASELINE"),
+                        "REORG_COMMIT" => Some("KAFKA_REORG_COMMIT"),
+                        _ => None,
+                    };
                     let reanchor_or_barrier = u.kind != "BLOCK_COMMIT";
                     if let Err(e) = apply_kafka_unit(&self.replica, chain, u) {
                         ok = false;
@@ -1668,6 +1674,9 @@ impl Api {
                     if let Ok(mut applied) = self.applied_cursors.lock() {
                         if reanchor_or_barrier {
                             self.clear_archive_recovery(chain);
+                        }
+                        if let Some(source) = anchor {
+                            self.record_baseline(&reference, source, reference.block.timestamp_ms, 0);
                         }
                         applied.insert(chain.to_owned(), (reference, cursor));
                     } else {
@@ -1872,7 +1881,7 @@ impl Api {
         &self,
         chain: &str,
         boot: Bootstrap,
-        recovery_source: &str,
+        recovery_source: &'static str,
     ) -> Result<()> {
         self.restore_kafka_snapshot(chain, boot, recovery_source, false)
             .await
@@ -1882,7 +1891,7 @@ impl Api {
         &self,
         chain: &str,
         boot: Bootstrap,
-        recovery_source: &str,
+        recovery_source: &'static str,
         from_applied: bool,
     ) -> Result<()> {
         if boot.snapshot.reference.block.chain_key != chain
@@ -1906,8 +1915,8 @@ impl Api {
         &self,
         chain: &str,
         boot: Bootstrap,
-        reader: Reader,
-        recovery_source: &str,
+        mut reader: Reader,
+        recovery_source: &'static str,
         archive: Option<remote_checkpoint::ArchiveRecoveryAttempt>,
     ) -> Result<()> {
         if !self.baseline_is_fresh(chain, boot.snapshot.reference.block.timestamp_ms, now_ms()) {
@@ -1938,6 +1947,17 @@ impl Api {
             .map_err(|_| err("ARCHIVE_RECOVERY_EVIDENCE_UNAVAILABLE"))?;
         let applied_reference = boot.snapshot.reference.clone();
         self.replica.restore_owner_checkpoint(boot.snapshot)?;
+        if let Some((anchor, stamp, bytes)) = reader.take_startup_tail() {
+            use xone_kafka_transport::ReplayAnchor;
+            let source = match anchor {
+                ReplayAnchor::Checkpoint => recovery_source,
+                ReplayAnchor::Baseline => "KAFKA_BASELINE",
+                ReplayAnchor::Reorg => "KAFKA_REORG_COMMIT",
+            };
+            self.record_baseline(&applied_reference, source, stamp, bytes);
+        } else if let Ok(mut baseline) = state.baseline.lock() {
+            *baseline = None;
+        }
         *topic_id = reader.topic_id().map(str::to_owned);
         applied.insert(
             chain.into(),
@@ -2069,15 +2089,25 @@ impl Api {
         if !self.baseline_is_fresh(chain, snapshot.reference.block.timestamp_ms, now_ms()) {
             return Err(err("BASELINE_TOO_OLD"));
         }
+        let install = |snapshot: Snapshot, checkpoint: bool| {
+            let anchor = snapshot.reference.clone();
+            if checkpoint {
+                self.replica.restore_owner_checkpoint(snapshot)?;
+            } else {
+                self.replica.install_baseline(snapshot)?;
+            }
+            self.record_baseline(&anchor, "OWNER_HTTP_CHECKPOINT", anchor.block.timestamp_ms, 0);
+            Ok(())
+        };
         match self.replica.last_reference(chain)? {
             None => {
                 check_checkpoint_floor(&snapshot.reference)?;
-                self.replica.install_baseline(snapshot)
+                install(snapshot, false)
             }
             Some(reference) => {
                 if snapshot.reference.online_generation > reference.online_generation {
                     check_checkpoint_floor(&snapshot.reference)?;
-                    return self.replica.install_baseline(snapshot);
+                    return install(snapshot, false);
                 }
                 if snapshot.reference.online_generation < reference.online_generation
                     || snapshot.reference.journal_seq < reference.journal_seq
@@ -2086,6 +2116,9 @@ impl Api {
                 }
                 if snapshot.reference.journal_seq == reference.journal_seq {
                     check_checkpoint_floor(&snapshot.reference)?;
+                    if self.replica.view(chain).is_err() {
+                        return install(snapshot, true);
+                    }
                     return self.replica.restore_owner_checkpoint(snapshot);
                 }
                 let records: Vec<Record> = serde_json::from_value(
@@ -2135,6 +2168,7 @@ impl Api {
                         }
                     }
                     let at_checkpoint = record.reference.journal_seq == target;
+                    let reorg = (record.kind == "REORG_COMMIT").then(|| record.reference.clone());
                     let result = check_journal_quote_clock(&record.kind, record.reference.block.timestamp_ms)
                         .and_then(|()| self.replica.apply(record));
                     if let Err(e) = result {
@@ -2145,10 +2179,13 @@ impl Api {
                         if e.0 == "REANCHOR_REQUIRED" && fence.is_none() {
                             if let Some(snapshot) = checkpoint {
                                 check_checkpoint_floor(&snapshot.reference)?;
-                                return self.replica.restore_owner_checkpoint(snapshot);
+                                return install(snapshot, true);
                             }
                         }
                         return Err(e);
+                    }
+                    if let Some(anchor) = reorg {
+                        self.record_baseline(&anchor, "OWNER_HTTP_REORG_COMMIT", anchor.block.timestamp_ms, 0);
                     }
                     if at_checkpoint {
                         if let Some(snapshot) = checkpoint.take() {
@@ -4456,6 +4493,7 @@ mod recovery_tests {
         next.reference.online_generation = initial.reference.online_generation;
         next.reference.writer_epoch += 1;
         api.replica.install_baseline(initial.clone()).unwrap();
+        api.record_baseline(&initial.reference, "PEER_CHECKPOINT_AND_KAFKA", now_ms() - 5000, 173);
         let old = api.replica.view(chain).unwrap();
         api.replica
             .apply(xone_domain::Record {
@@ -4471,6 +4509,11 @@ mod recovery_tests {
         let current = api.replica.view(chain).unwrap();
         assert_ne!(current.view_id, old.view_id);
         assert_eq!(old.reference, initial.reference);
+        let report = api.recovery_status(chain, Some(&current));
+        assert_eq!(report["baseline_source"], "PEER_CHECKPOINT_AND_KAFKA");
+        assert_eq!(report["bounded_tail_bytes"], 173);
+        assert!(report["baseline_age_ms"].as_u64().unwrap() >= 5000);
+        assert!(api.recovery_prometheus().contains(&format!("xone_bounded_tail_bytes{{chain={chain:?}}} 173\n")));
 
         // An independently loaded checkpoint has the same metadata but no
         // journal continuity from this request's view.
@@ -4486,6 +4529,7 @@ mod recovery_tests {
         api.replica.restore_owner_checkpoint(next).unwrap();
         for view in [&old, &current] {
             assert_eq!(api.check_view(view).unwrap_err().0, "SNAPSHOT_REORGED");
+            assert!(api.recovery_status(chain, Some(view)).get("baseline_source").is_none());
         }
     }
 
@@ -4650,6 +4694,10 @@ mod recovery_tests {
                 .unwrap()
         };
         let cursor = publish("ONLINE_BASELINE_COMMIT", &s);
+        let recovery = || {
+            let view = api.replica.view("evm:31337").ok();
+            api.recovery_status("evm:31337", view.as_deref())
+        };
         api.replica.install_baseline(s.clone()).unwrap();
         let old = api.replica.view("evm:31337").unwrap();
         api.applied_cursors
@@ -4665,6 +4713,8 @@ mod recovery_tests {
         assert!(!old.is_valid());
 
         let old = api.replica.view("evm:31337").unwrap();
+        assert_eq!(recovery()["baseline_source"], "APPLIED_CHECKPOINT_AND_KAFKA");
+        assert_eq!(recovery()["bounded_tail_bytes"], 0);
         api.replica.suspend("evm:31337");
         api.readers.lock().unwrap().remove("evm:31337");
         s.reference.journal_seq += 1;
@@ -4673,6 +4723,14 @@ mod recovery_tests {
         s.reference.block.hash = format!("0x{:064x}", s.reference.block.number_or_slot);
         publish("BLOCK_COMMIT", &s);
         api.sync_kafka("evm:31337").await;
+        let unit = Unit {
+            normalized_facts: None,
+            kind: "BLOCK_COMMIT".into(),
+            snapshot: s.clone(),
+        };
+        let bytes: usize = xone_kafka_transport::encode(&unit, 1024).unwrap()
+            .iter().map(|frame| xone_kafka_transport::encode_frame(frame).unwrap().len()).sum();
+        assert_eq!(recovery()["bounded_tail_bytes"], bytes);
         assert_eq!(
             api.replica.view("evm:31337").unwrap().reference,
             s.reference
@@ -4700,6 +4758,7 @@ mod recovery_tests {
             .0
             .clone();
         assert_eq!(applied, s.reference);
+        assert!(recovery().get("baseline_source").is_none());
         // The same reset used after poll/check_lag failure. No checkpoint or
         // generation allocation is allowed to clear the pending barrier.
         api.replica.suspend("evm:31337");
@@ -4721,6 +4780,8 @@ mod recovery_tests {
         assert!(!old.is_valid());
 
         let old = api.replica.view("evm:31337").unwrap();
+        assert_eq!(recovery()["baseline_source"], "KAFKA_REORG_COMMIT");
+        assert_eq!(recovery()["bounded_tail_bytes"], 0);
         api.replica.suspend("evm:31337");
         api.readers.lock().unwrap().remove("evm:31337");
         s.reference.journal_seq += 3;
@@ -4728,6 +4789,8 @@ mod recovery_tests {
         s.reference.writer_epoch += 1;
         let new_cursor = publish("ONLINE_BASELINE_COMMIT", &s);
         api.sync_kafka("evm:31337").await;
+        assert_eq!(recovery()["baseline_source"], "KAFKA_BASELINE");
+        assert_eq!(recovery()["bounded_tail_bytes"], 0);
         assert_eq!(api.replica.view("evm:31337").unwrap().reference, s.reference);
         assert_eq!(
             api.applied_cursors.lock().unwrap().get("evm:31337"),

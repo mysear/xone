@@ -1182,9 +1182,9 @@ func TestRuntimeSourcesStatusMergesRecoveryAndHistoryWithoutQualifyingR02(t *tes
 	s.setScopeTarget(key, 32)
 	finish := s.startScopeMetrics(key)
 	finish(nil)
-	s.observeQualifiedScope(snapshot)
+	s.observeQualifiedScope(snapshot, scopeBaseline{})
 	before := s.providerRuntime[key].client.Providers()[0].Attempts
-	request := httptest.NewRequest("GET", "/internal/chains/"+key+"/source-evidence", nil)
+	request := httptest.NewRequest("GET", "/internal/chains/"+key+"/source-status", nil)
 	request.SetPathValue("chain", key)
 	response := httptest.NewRecorder()
 	s.runtimeSourceStatus(response, request)

@@ -801,6 +801,9 @@ async fn baseline_rpc_selection_uses_qualified_reads_and_can_recover() {
             StatusCode::UNAUTHORIZED
         );
         let report = observation().await;
+        assert_eq!(report["recovery"]["baseline_source"], "CURRENT_CHAIN_STATE");
+        assert_eq!(report["recovery"]["bounded_tail_bytes"], 0);
+        assert_eq!(report["recovery"]["baseline_age_ms"], report["recovery"]["online_state_age_ms"]);
         if budget.is_none() {
             assert_eq!(calls(), [4, 0]);
             assert!(report.get("baseline_rpc_selection").is_none());

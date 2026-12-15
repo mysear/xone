@@ -12,7 +12,23 @@ struct ChainTiming {
     configured: BTreeSet<String>,
     max_age_ms: u64,
     stream: bool,
+    injected: bool,
     state: Mutex<Milestones>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Baseline {
+    Current,
+    Recent {
+        timestamp_ms: u64,
+        bytes: Option<u64>,
+    },
+}
+
+struct BaselineMetrics {
+    source: &'static str,
+    age_ms: u64,
+    bytes: Option<u64>,
 }
 
 #[derive(Default)]
@@ -22,6 +38,7 @@ struct Milestones {
     subscribed: Option<Duration>,
     overflows: u64,
     last: Option<SnapshotRef>,
+    bank: Option<(SnapshotRef, Baseline)>,
 }
 
 impl Timings {
@@ -37,12 +54,23 @@ impl Timings {
                         configured: chain.pools.iter().map(|p| p.id.clone()).collect(),
                         max_age_ms: config.config.baseline_age_ms(&chain.key),
                         stream: online && config.config.yellowstone.contains_key(&chain.key),
+                        injected: !online,
                         state: Mutex::default(),
                     },
                 )
             })
             .collect();
         Self { start, chains }
+    }
+
+    pub(super) fn applied_bank(&self, reference: &SnapshotRef, baseline: Baseline) {
+        if let Some(timing) = self
+            .chains
+            .get(&reference.block.chain_key)
+            .filter(|t| t.stream)
+        {
+            timing.lock().bank = Some((reference.clone(), baseline));
+        }
     }
 
     pub(super) fn subscribed(&self, key: &str) {
@@ -83,6 +111,13 @@ impl Timings {
             report["active_scope_pool_count"] = snapshot.pools.len().into();
             report["online_generation"] = snapshot.reference.online_generation.into();
             report["online_state_age_ms"] = age.into();
+            if let Some(base) = timing.baseline(&state, snapshot, age) {
+                report["baseline_source"] = base.source.into();
+                report["baseline_age_ms"] = base.age_ms.into();
+                if let Some(bytes) = base.bytes {
+                    report["bounded_tail_bytes"] = bytes.into();
+                }
+            }
         }
         for (name, elapsed) in [
             ("first_qualified_snapshot_ms", state.first),
@@ -112,6 +147,7 @@ mod tests {
             configured: BTreeSet::from([snapshot.pools[0].pool_id.clone()]),
             max_age_ms: 60_000,
             stream: true,
+            injected: false,
             state: Mutex::default(),
         };
         let timings = Timings {
@@ -123,7 +159,11 @@ mod tests {
         partial.pools[0].pool_id = "different".into();
         partial.reference.scope_hash = xone_domain::scope_hash(&partial.pools).unwrap();
         timing.observe(&partial, Duration::from_millis(1));
+        timings.applied_bank(&partial.reference, Baseline::Current);
         let report = timings.status(&key, Some(&partial)).unwrap();
+        assert_eq!(report["baseline_source"], "CURRENT_CHAIN_STATE");
+        assert_eq!(report["bounded_tail_bytes"], 0);
+        assert_eq!(report["baseline_age_ms"], report["online_state_age_ms"]);
         assert_eq!(report["first_qualified_snapshot_ms"], 1);
         assert!(report.get("startup_to_target_scope_ready_ms").is_none());
         assert!(report.get("startup_to_live_subscription_ms").is_none());
@@ -136,8 +176,37 @@ mod tests {
         timings.stream_failure(&key, "STREAM_BUFFER_LIMIT");
         timings.stream_failure(&key, "WAL_SCOPE_TRANSITION_PARENT_LIMIT");
         timing.observe(&snapshot, Duration::from_millis(2));
+        // Never attach the previous scope's baseline at the same slot.
+        assert!(timings
+            .status(&key, Some(&snapshot))
+            .unwrap()
+            .get("baseline_source")
+            .is_none());
+        let timestamp_ms = snapshot.reference.block.timestamp_ms - 5000;
+        timings.applied_bank(
+            &snapshot.reference,
+            Baseline::Recent {
+                timestamp_ms,
+                bytes: Some(1729),
+            },
+        );
         timing.observe(&snapshot, Duration::from_millis(3));
         let report = timings.status(&key, Some(&snapshot)).unwrap();
+        assert_eq!(report["baseline_source"], "RECENT_VERIFIED_SNAPSHOT");
+        assert_eq!(report["bounded_tail_bytes"], 1729);
+        assert!(report["baseline_age_ms"].as_u64().unwrap() >= 5000);
+        timings.applied_bank(
+            &snapshot.reference,
+            Baseline::Recent {
+                timestamp_ms,
+                bytes: None,
+            },
+        );
+        assert!(timings
+            .status(&key, Some(&snapshot))
+            .unwrap()
+            .get("bounded_tail_bytes")
+            .is_none());
         assert_eq!(report["startup_to_target_scope_ready_ms"], 2);
         assert_eq!(report["first_qualified_snapshot_ms"], 1);
         assert_eq!(report["live_buffer_overflows"], 2);
@@ -163,6 +232,9 @@ mod tests {
         let mut output = String::new();
         parser.append_scope_metrics(&mut output);
         assert!(output.contains(&format!(
+            "xone_baseline_source_info{{chain={key:?},source=\"INJECTED_SNAPSHOT\"}} 1\n"
+        )));
+        assert!(output.contains(&format!(
             "xone_active_scope_pool_count{{chain={key:?}}} 1\n"
         )));
         assert!(!output.contains("xone_startup_to_target_scope_ready_seconds"));
@@ -177,6 +249,9 @@ mod tests {
         assert!(output.contains("xone_first_qualified_snapshot_seconds"));
         assert!(!output.contains("xone_online_state_age_seconds"));
         assert!(!output.contains("xone_online_generation"));
+        assert!(!output.contains("xone_baseline_source_info"));
+        assert!(!output.contains("xone_baseline_age_seconds"));
+        assert!(!output.contains("xone_bounded_tail_bytes"));
         let path = parser.config.resolve(&parser.config.config.state.path);
         parser.close().await;
         drop(parser);
@@ -185,6 +260,44 @@ mod tests {
 }
 
 impl ChainTiming {
+    fn baseline(
+        &self,
+        state: &Milestones,
+        snapshot: &Snapshot,
+        age_ms: u64,
+    ) -> Option<BaselineMetrics> {
+        // Reconciliation alone never publishes. Online RPC always reconstructs a
+        // whole anchor; only the certified Bank adapter can align a previous one.
+        let baseline = if self.stream {
+            let (reference, base) = state.bank.as_ref()?;
+            if reference != &snapshot.reference {
+                return None;
+            }
+            *base
+        } else {
+            Baseline::Current
+        };
+        Some(match baseline {
+            Baseline::Current => BaselineMetrics {
+                source: if self.injected {
+                    "INJECTED_SNAPSHOT"
+                } else {
+                    "CURRENT_CHAIN_STATE"
+                },
+                age_ms,
+                bytes: Some(0),
+            },
+            Baseline::Recent {
+                timestamp_ms,
+                bytes,
+            } => BaselineMetrics {
+                source: "RECENT_VERIFIED_SNAPSHOT",
+                age_ms: now_ms().saturating_sub(timestamp_ms),
+                bytes,
+            },
+        })
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Milestones> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -346,6 +459,24 @@ impl Parser {
                         "xone_online_state_age_seconds{{chain={key:?}}} {:.3}",
                         age as f64 / 1000.0
                     );
+                    if let Some(base) = timing.baseline(&state, snapshot, age) {
+                        let _ = writeln!(
+                            output,
+                            "xone_baseline_source_info{{chain={key:?},source={:?}}} 1",
+                            base.source
+                        );
+                        let _ = writeln!(
+                            output,
+                            "xone_baseline_age_seconds{{chain={key:?}}} {:.3}",
+                            base.age_ms as f64 / 1000.0
+                        );
+                        if let Some(bytes) = base.bytes {
+                            let _ = writeln!(
+                                output,
+                                "xone_bounded_tail_bytes{{chain={key:?}}} {bytes}"
+                            );
+                        }
+                    }
                 }
                 for (name, elapsed) in [
                     ("first_qualified_snapshot", state.first),

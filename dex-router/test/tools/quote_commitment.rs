@@ -38,8 +38,7 @@ fn current(q: &Value) -> bool {
     ]
     .iter()
     .any(|k| q.get(*k).is_some())
-        || q["quality"]["candidateSearch"]["strategy"] == xone_routing::EXACT_IN_SEARCH_STRATEGY
-        || q["quality"]["candidateSearch"]["strategy"] == xone_routing::exact_out::SEARCH_STRATEGY
+        || q["quality"]["candidateSearch"].get("strategy").is_some()
         || q["quality"].get("optionalEvidenceDeadlineHit").is_some()
 }
 
@@ -283,10 +282,13 @@ fn verify(
             Some("quote-search-policy/208") => 208,
             Some("quote-search-policy/209") => 209,
             Some("quote-search-policy/210") => 210,
+            Some("quote-search-policy/211") => 211,
             _ => return Err("PROJECT_SEARCH_POLICY".into()),
         };
-        let (forward, reverse) = if version >= 208 {
+        let (forward, reverse) = if version >= 211 {
             (xone_routing::EXACT_IN_SEARCH_STRATEGY, xone_routing::exact_out::SEARCH_STRATEGY)
+        } else if version >= 208 {
+            ("FORWARD_TOKEN_BEAM_V42", "REVERSE_TOKEN_BEAM_V67")
         } else if version >= 203 {
             ("FORWARD_TOKEN_BEAM_V41", "REVERSE_TOKEN_BEAM_V66")
         } else if version == 202 {
@@ -305,7 +307,9 @@ fn verify(
             &json!({"version":limits["policyVersion"],"economicPolicyHash":policy,
             "limits":limits,"exactInStrategy":forward,"exactOutStrategy":reverse}),
         )?;
-        let direct = if version >= 209 {
+        let direct = if version >= 211 {
+            json!("FULL_COST_GROSS_SPLIT_DIRECT_THEN_STABLE_AND_CONNECTED_INTERMEDIATE")
+        } else if version >= 209 {
             json!("FULL_COST_WHEN_COMPARABLE_WITH_GROSS_AND_SPLIT_FALLBACK")
         } else if version >= 198 {
             json!("KEEP_FULL_FALLBACK_AND_SPLIT_COVER_THEN_BEST_FUNDABLE_FULL_DIRECT")
@@ -355,6 +359,7 @@ fn verify(
         let shared_cap = if version >= 207 { 8 } else { 4 };
         if *announced != strategy
             || !bounded_search_matches(q, version >= 210)
+            || limits.get("minIntermediateDegree") != (version >= 211).then_some(&json!(3))
             || limits["candidatePairProbePolicy"] != probes
             || limits.get("baseMixedV3Split") != (version >= 204).then_some(&base_mixed_v3)
             || limits.get("v3FeeRounding") != (version >= 200).then_some(&rounding)

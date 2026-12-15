@@ -676,7 +676,6 @@ func (s *Service) reanchorAttempt(parent context.Context, chain config.Chain, fo
 	}
 	endCapture()
 	ctx = sidecarContext
-	s.observeQualifiedScope(snapshot, attempt.initial.deferred...)
 	s.recordHistoryBaseline(ctx, chain, snapshot)
 	if err := s.tickRuntimeSources(ctx, chain); err != nil {
 		s.log.Event("warn", "catalog_qualification_pending", map[string]any{"chain_key": chain.Key, "error_code": err.Error()})
