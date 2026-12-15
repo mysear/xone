@@ -30,7 +30,11 @@ impl StreamStatus {
         self.phase == "LIVE"
             && self.session_committed
             && self.last_error.is_empty()
-            && self.session_id == pending.session_id
+            && self.same_session(pending)
+    }
+
+    fn same_session(&self, pending: &Self) -> bool {
+        self.session_id == pending.session_id
             && self.source_id == pending.source_id
             && self.wal_generation == pending.wal_generation
             && self.catalog_identity == pending.catalog_identity
@@ -63,6 +67,7 @@ impl Parser {
         chain: &Chain,
         headers: &HeaderMap,
         deadline: Instant,
+        stage: &mut &'static str,
     ) -> Result<(SnapshotRef, BlockRef)> {
         let key = &chain.key;
         let max_age = self.config.config.baseline_age_ms(key);
@@ -77,13 +82,11 @@ impl Parser {
             }
             None => None,
         };
-        let before = if guard.is_some() {
-            self.checked_current(key).await?
-        } else {
-            self.current_after_bank(key, headers).await?
-        }.reference;
-        let head = self.rpc.quote_head(chain, &before.block, max_age, deadline).await?;
         let Some((signal, epoch, start)) = guard else {
+            let before = self.read_after_bank(key, headers, None, stage).await?.reference;
+            *stage = "first_rpc";
+            let head = self.rpc.quote_head(chain, &before.block, max_age, deadline).await?;
+            *stage = "final_check";
             if self.checked_current(key).await?.reference != before {
                 return Err(err("QUOTE_HEAD_UNAVAILABLE"));
             }
@@ -100,20 +103,60 @@ impl Parser {
             }
             Ok(())
         };
-        let after = self.current_after_bank(key, headers).await?.reference;
-        check_session(&after)?;
-        if start.published_bank_slot != Some(before.block.number_or_slot) {
+        // This untrusted reference is only a continuity constraint. Always
+        // perform the full owner and storage checks on the snapshot we use.
+        let parent = self.stores[key].lock().map_err(|_| err("STATE_LOCK_POISONED"))?
+            .current_ref().map(|s| s.reference.clone()).ok_or_else(|| err("CHAIN_NOT_READY"))?;
+        if start.published_bank_slot != Some(parent.block.number_or_slot) {
             return Err(err("QUOTE_HEAD_UNAVAILABLE"));
         }
+        let mut publishing = None;
+        let (before, advanced) = match self.checked_current_for_read(key, Some(&mut publishing)).await {
+            Ok(current) => {
+                let advanced = current.reference != parent;
+                (current.reference, advanced)
+            }
+            Err(error) => {
+                let Some(pending) = publishing else { return Err(error) };
+                if !pending.same_session(&start)
+                    || pending.published_bank_slot != start.published_bank_slot
+                    || pending.complete_bank_slot != parent.block.number_or_slot.checked_add(1)
+                    || *signal.borrow() != epoch
+                    || *self.stream_stop.borrow()
+                {
+                    return Err(error);
+                }
+                *stage = "first_wait";
+                (self.read_after_bank(key, headers, Some(&pending), stage).await?.reference, true)
+            }
+        };
+        if advanced {
+            if !direct_child(&parent, &before) {
+                return Err(err("QUOTE_HEAD_UNAVAILABLE"));
+            }
+            check_session(&before)?;
+        }
+        *stage = "first_rpc";
+        let head = self.rpc.quote_head(chain, &before.block, max_age, deadline).await?;
+        *stage = "post_rpc_check";
+        let after = if advanced {
+            // The first read already crossed the permitted publication.
+            self.checked_current(key).await?
+        } else {
+            self.read_after_bank(key, headers, None, stage).await?
+        }.reference;
+        check_session(&after)?;
         if before == after {
             return Ok((before, head));
         }
-        if !direct_child(&before, &after) {
+        if advanced || !direct_child(&before, &after) {
             return Err(err("QUOTE_HEAD_UNAVAILABLE"));
         }
         // Re-read the confirmed head against the actual child. A skipped
         // height cannot establish continuity from only these two headers.
+        *stage = "second_rpc";
         let fresh = self.rpc.quote_head(chain, &after.block, max_age, deadline).await?;
+        *stage = "final_check";
         if (fresh != head && (!fresh.extends(&head) || fresh.hash == head.hash))
             || self.checked_current(key).await?.reference != after
         {
@@ -130,6 +173,17 @@ impl Parser {
     }
 
     pub(super) async fn current_after_bank(&self, key: &str, headers: &HeaderMap) -> Result<Snapshot> {
+        let mut stage = "baseline";
+        self.read_after_bank(key, headers, None, &mut stage).await
+    }
+
+    async fn read_after_bank(
+        &self,
+        key: &str,
+        headers: &HeaderMap,
+        expected: Option<&StreamStatus>,
+        stage: &mut &'static str,
+    ) -> Result<Snapshot> {
         let Some((ms, signal)) = wait_ms(headers).zip(self.bank_signals.get(key))
             .filter(|_| self.source.is_none() && self.config.config.service.mode == "rpc")
         else {
@@ -141,12 +195,25 @@ impl Parser {
         let mut changed = signal.subscribe();
         let epoch = *changed.borrow_and_update();
         let pending = self.stream_status(key)?;
+        if let Some(target) = expected {
+            if pending.finished_bank(target) {
+                *stage = "after_wait_check";
+                return self.checked_current(key).await;
+            }
+            if !pending.publishing_bank() || !pending.same_session(target)
+                || pending.complete_bank_slot != target.complete_bank_slot
+                || pending.published_bank_slot != target.published_bank_slot
+            {
+                return Err(err("CHAIN_NOT_READY"));
+            }
+        }
         if !pending.publishing_bank() {
             return self.checked_current(key).await;
         }
         if *stop.borrow() {
             return Err(err("CHAIN_NOT_READY"));
         }
+        *stage = if *stage == "post_rpc_check" { "post_rpc_wait" } else { "first_wait" };
         tokio::select! {
             biased;
             _ = stop.changed() => return Err(err("CHAIN_NOT_READY")),
@@ -157,6 +224,7 @@ impl Parser {
         if Instant::now() >= deadline || revoked || !self.stream_status(key)?.finished_bank(&pending) {
             return Err(err("CHAIN_NOT_READY"));
         }
+        *stage = "after_wait_check";
         let snapshot = self.checked_current(key).await?;
         let revoked = *changed.borrow() != epoch || *stop.borrow();
         if revoked

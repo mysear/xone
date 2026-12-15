@@ -466,6 +466,11 @@ async fn quote_head_crossing_bank_publication_rebinds_once_and_rejects_regressio
     let key = "solana:localnet";
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     h.cfg.config.history.enabled = false;
+    // All seven durable Banks and confirmed RPC replies use one timestamp.
+    // Keep that fixture valid across the full sequence of 4 s publication
+    // barriers, independently of the request deadline and 1/100 ms waits.
+    h.cfg.config.startup.max_baseline_age_ms = 30_000;
+    h.cfg.config.yellowstone.get_mut(key).unwrap().idle_timeout_ms = 4_000;
     h.cfg.config.chains[0].rpc_urls = vec![format!("http://{}", listener.local_addr().unwrap())];
     let genesis = h.catalog.genesis_hash.clone();
     let time = xone_observability::now_ms() / 1000;
@@ -502,7 +507,7 @@ async fn quote_head_crossing_bank_publication_rebinds_once_and_rejects_regressio
     let parser = Parser::new(h.cfg.clone()).unwrap();
     parser.start().await.unwrap();
     let c = h.connection().await;
-    for slot in 100..=104 {
+    for slot in 100..=106 {
         let mut manifest = h.manifest(&c, slot);
         manifest.timestamp_ms = time * 1000;
         h.save_manifest(&manifest);
@@ -560,6 +565,74 @@ async fn quote_head_crossing_bank_publication_rebinds_once_and_rejects_regressio
         } else {
             assert_eq!(result.unwrap_err().1.0["error"], "QUOTE_HEAD_UNAVAILABLE");
         }
+        drop(actor);
+    }
+    // Pin the first owner read behind the writer mutex. Local publication
+    // commits via RocksDB, independently of this PostgreSQL lease reader.
+    // Hold the *notification* at the publication barrier, not the write,
+    // so the 100 ms budget does not depend on the speed of the test disk.
+    fork.store(false, Ordering::Release);
+    for (case, slot) in [
+        ("timeout", 105), ("revoke", 105), ("wrong_generation", 105),
+        ("skip", 105), ("advance", 105), ("second_bank", 106),
+    ] {
+        let mut headers = super::HeaderMap::new();
+        let budget = if case == "timeout" { "1" } else { "100" };
+        headers.insert("x-xone-wait-bank-ms", budget.parse().unwrap());
+        let writer = parser.writers[key].lock().await;
+        let mut request = Box::pin(super::quote_head(
+            super::State(parser.clone()), headers, super::Path(key.into()),
+        ));
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(request.as_mut().poll(&mut cx).is_pending());
+        let publish = matches!(case, "advance" | "second_bank");
+        if publish {
+            h.send_block(&c, slot, true).await;
+            wait(&parser, |s| s.phase == "LIVE" && s.published_bank_slot == Some(slot)).await;
+        }
+        let actor = parser.chain_actors[key].lock().await;
+        let live = parser.stream_status(key).unwrap();
+        parser.stream_update(key, |s| {
+            s.phase = "PUBLISHING_BANK".into();
+            s.published_bank_slot = Some(slot - 1);
+            s.complete_bank_slot = Some(slot + u64::from(case == "skip"));
+            if case == "wrong_generation" {
+                s.wal_generation += 1;
+            }
+        });
+        drop(writer);
+        if !matches!(case, "wrong_generation" | "skip") {
+            assert!(request.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(parser.bank_signals[key].receiver_count(), 1, "{case}");
+        }
+        if case == "revoke" {
+            parser.cancel_bank_wait(key);
+        }
+        if publish {
+            parser.stream_update(key, |s| *s = live.clone());
+            let first = tokio::select! {
+                result = &mut request => panic!("rejected before the first RPC: {result:?}"),
+                call = calls.recv() => call.unwrap(),
+            };
+            if case == "second_bank" {
+                parser.stream_update(key, |s| {
+                    s.phase = "PUBLISHING_BANK".into();
+                    s.complete_bank_slot = Some(slot + 1);
+                });
+            }
+            first.send(110).unwrap();
+        }
+        let result = request.await;
+        if case == "advance" {
+            let Json(body) = result.unwrap();
+            assert_eq!(body["snapshotRef"]["block"]["number_or_slot"], slot);
+            assert_eq!(body["observedHead"]["number_or_slot"], 110);
+        } else {
+            assert_eq!(result.unwrap_err().1.0["error"], "CHAIN_NOT_READY", "{case}");
+        }
+        assert!(calls.try_recv().is_err());
+        assert_eq!(parser.bank_signals[key].receiver_count(), 0);
+        parser.stream_update(key, |s| *s = live);
         drop(actor);
     }
     parser.close().await;

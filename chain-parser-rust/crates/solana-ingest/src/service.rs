@@ -1394,12 +1394,23 @@ impl Parser {
         Ok(())
     }
     fn current(&self, chain: &str) -> Result<Snapshot> {
+        self.current_for_read(chain, None)
+    }
+
+    fn current_for_read(
+        &self,
+        chain: &str,
+        publishing: Option<&mut Option<StreamStatus>>,
+    ) -> Result<Snapshot> {
         if *self.stream_stop.borrow() {
             return Err(err("CHAIN_NOT_READY"));
         }
         let stream = if self.source.is_none() && self.config.config.yellowstone.contains_key(chain) {
             let status = self.stream_status(chain)?;
             if status.phase != "LIVE" {
+                if let Some(marker) = publishing.filter(|_| status.publishing_bank()) {
+                    *marker = Some(status);
+                }
                 return Err(err("CHAIN_NOT_READY"));
             }
             let original = self
@@ -1755,8 +1766,9 @@ async fn quote_head(
     }
     let deadline =
         tokio::time::Instant::now() + Duration::from_millis(config.journal.request_timeout_ms);
+    let mut stage = "first_check";
     tokio::time::timeout_at(deadline, async {
-        let (reference, head) = s.observed_quote_head(chain, &headers, deadline).await?;
+        let (reference, head) = s.observed_quote_head(chain, &headers, deadline, &mut stage).await?;
         Ok(Json(json!({
             "snapshotRef": reference,
             "observedHead": head,
@@ -1764,8 +1776,25 @@ async fn quote_head(
         })))
     })
     .await
-    .map_err(|_| failure(err("QUOTE_HEAD_UNAVAILABLE")))?
-    .map_err(failure)
+    .unwrap_or_else(|_| {
+        stage = "deadline";
+        Err(err("QUOTE_HEAD_UNAVAILABLE"))
+    })
+    .map_err(|error| {
+        // Never include raw provider errors, request headers or untrusted
+        // route parameters in the failure event.
+        let code = match error.0.as_str() {
+            "CHAIN_NOT_READY" | "QUOTE_HEAD_UNAVAILABLE" | "BASELINE_TOO_OLD"
+            | "CONTROL_DEADLINE" | "CONTROL_SCOPE_FENCE_MISMATCH" | "LEASE_NOT_OWNED"
+            | "SCOPE_READY_REFERENCE_CHANGED" | "STREAM_OWNER_EVIDENCE_CHANGED"
+            | "STATE_LOCK_POISONED" | "STREAM_STATUS_LOCK" => error.0.as_str(),
+            _ => "OWNER_READ_FAILED",
+        };
+        s.logger.event("warn", "quote_head_failed", json!({
+            "chain_key":chain.key, "stage":stage, "error_code":code,
+        }));
+        failure(error)
+    })
 }
 
 #[derive(serde::Deserialize)]

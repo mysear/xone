@@ -529,14 +529,30 @@ impl Api {
         &self,
         chain: &str,
         until: Instant,
-        target: Option<&SnapshotRef>,
+        target: Option<(&SnapshotRef, &OwnerObservation)>,
     ) -> Result<Arc<QuoteView>> {
         // Subscribe before acquisition so publication between the failed read
         // and parking cannot lose a notification. Never wait on a later poll.
-        let retry = self.chain_sync.get(chain).and_then(ChainSync::subscribe_baseline_retry);
-        let (mut retry, unavailable) = match (retry, self.acquire_quote_view(chain)) {
-            (Some(retry), Err(error)) if error.0 == "CHAIN_NOT_READY" => (retry, error),
-            (_, result) => return result,
+        let (mut retry, unavailable, _hint) = {
+            let Some(attempt) = self.chain_sync.get(chain).and_then(ChainSync::active_retry) else {
+                return self.acquire_quote_view(chain);
+            };
+            let retry = attempt.published.subscribe();
+            let unavailable = match self.acquire_quote_view(chain) {
+                Err(error) if error.0 == "CHAIN_NOT_READY" => error,
+                result => return result,
+            };
+            let hint = target.and_then(|(parent, child)| {
+                self.child_sync(chain)?;
+                let max_age = self.config.config.state_age_ms(chain);
+                (until > Instant::now()
+                    && parent.online_generation.checked_add(1) == Some(child.snapshot_ref.online_generation)
+                    && child.direct_child_of(parent, now_ms(), max_age))
+                    .then(|| attempt.hints.hint_child(parent, until))
+            });
+            // Never hold the sender across the await. Cancellation of the
+            // background retry must immediately release its subscribers.
+            (retry, unavailable, hint)
         };
         if until <= Instant::now()
             || !matches!(tokio::time::timeout_at(until.into(), retry.changed()).await, Ok(Ok(())))
@@ -546,7 +562,7 @@ impl Api {
         }
         let view = self.acquire_quote_view(chain)?;
         if !retry.borrow().ptr_eq(&Arc::downgrade(&view))
-            || target.is_some_and(|child| child != &view.reference)
+            || target.is_some_and(|(_, child)| child.snapshot_ref != view.reference)
         {
             return Err(unavailable);
         }
@@ -693,7 +709,7 @@ impl Api {
                     let Some(child) = progress.owner_child.get() else {
                         return result;
                     };
-                    Some(&child.snapshot_ref)
+                    Some((&previous, child))
                 }
                 _ => return result,
             };
@@ -718,7 +734,7 @@ impl Api {
                     self.acquire_quote_view(chain)?
                 };
                 let changed = current.reference != previous;
-                if changed && target.is_some_and(|child| child != &current.reference) {
+                if changed && target.is_some_and(|(_, child)| child.snapshot_ref != current.reference) {
                     return result;
                 }
                 if changed
@@ -750,7 +766,7 @@ impl Api {
                     Ok(()) => {
                         if !changed && target.is_some() && hint.is_none() {
                             if let Some(state) = self.child_sync(chain) {
-                                hint = Some(state.hint_child(&previous, until));
+                                hint = Some(state.live_hints.hint_child(&previous, until));
                             }
                         }
                     }
@@ -1101,7 +1117,7 @@ mod tests {
                 tokio::select! {
                     result = &mut quote => panic!("did not join the active retry: {result:?}"),
                     _ = async {
-                        while attempt.receiver_count() == 0 {
+                        while attempt.published.receiver_count() == 0 {
                             tokio::task::yield_now().await;
                         }
                     } => {}
@@ -1110,13 +1126,13 @@ mod tests {
                     drop(attempt);
                     let later = api.chain_sync[CHAIN].begin_baseline_retry();
                     api.replica.install_baseline(next.clone()).unwrap();
-                    later.send_replace(Arc::downgrade(&api.replica.view(CHAIN).unwrap()));
+                    later.published.send_replace(Arc::downgrade(&api.replica.view(CHAIN).unwrap()));
                 } else {
                     if case == "wrong_retry" {
                         next.reference.block.hash = format!("0x{:064x}", 8);
                     }
                     api.replica.install_baseline(next.clone()).unwrap();
-                    attempt.send_replace(Arc::downgrade(&api.replica.view(CHAIN).unwrap()));
+                    attempt.published.send_replace(Arc::downgrade(&api.replica.view(CHAIN).unwrap()));
                 }
             } else if case == "different" {
                 next.reference.block.hash = format!("0x{:064x}", 8);
@@ -1316,6 +1332,104 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn suspended_solana_retry_only_advances_for_its_live_child_waiter() {
+        let chain = "solana:localnet";
+        let mut config = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
+        config.config.journal.source_urls.truncate(1);
+        let api = Api::new(config).unwrap();
+        let state = api.child_sync(chain).unwrap();
+        let bank: Snapshot = serde_json::from_str(
+            include_str!("../../../test/fixtures/solana/baseline.json")
+        ).unwrap();
+        let parent = bank.reference.clone();
+        api.replica.install_baseline(bank).unwrap();
+        api.replica.suspend(chain);
+        let mut next = parent.clone();
+        next.block.number_or_slot += 1;
+        next.block.parent_hash = parent.block.hash.clone();
+        next.block.hash = "11111111111111111111111111111114".into();
+        next.block.timestamp_ms = now_ms();
+        next.journal_seq += 1;
+        next.online_generation += 1;
+        let child = OwnerObservation {
+            observed_head: next.block.clone(), snapshot_ref: next, observed_at_ms: now_ms(),
+        };
+        let until = Instant::now() + Duration::from_secs(3);
+        let wake = tokio::time::Instant::now() + Duration::from_secs(30);
+        let attempt = state.begin_baseline_retry();
+        let mut timer = Box::pin(api.wait_for_retry(chain, state, &attempt, wake));
+        let mut initial = Box::pin(api.view_until_retry(chain, until, None));
+        assert_waiting(initial.as_mut());
+        assert_waiting(timer.as_mut());
+        let mut wrong = parent.clone();
+        wrong.writer_epoch += 1;
+        let mut other = Box::pin(api.view_until_retry(chain, until, Some((&wrong, &child))));
+        assert_waiting(other.as_mut());
+        assert_waiting(timer.as_mut());
+        for generation in [parent.online_generation, parent.online_generation + 2] {
+            let mut wrong_generation = child.clone();
+            wrong_generation.snapshot_ref.online_generation = generation;
+            let mut subscriber = Box::pin(api.view_until_retry(
+                chain, until, Some((&parent, &wrong_generation)),
+            ));
+            assert_waiting(subscriber.as_mut());
+            assert!(attempt.hints.current().is_none());
+            assert_waiting(timer.as_mut());
+        }
+        let wait = || Box::pin(api.view_until_retry(chain, until, Some((&parent, &child))));
+        let mut cancelled = wait();
+        assert_waiting(cancelled.as_mut());
+        drop(cancelled);
+        assert_waiting(timer.as_mut());
+        let mut first = wait();
+        let mut second = wait();
+        assert_waiting(first.as_mut());
+        assert_waiting(second.as_mut());
+        drop(first);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert_eq!(std::future::Future::poll(timer.as_mut(), &mut cx), std::task::Poll::Ready(true));
+        drop(timer);
+        assert!(state.live_hints.current().is_none());
+        assert_waiting(second.as_mut());
+        drop(attempt);
+        assert_eq!(second.await.err().unwrap().0, "CHAIN_NOT_READY");
+    }
+
+    #[tokio::test]
+    async fn suspended_retry_rechecks_parent_revocation_expiry_and_attempt() {
+        let chain = "solana:localnet";
+        let mut config = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
+        config.config.journal.source_urls.truncate(1);
+        let api = Api::new(config).unwrap();
+        let state = api.child_sync(chain).unwrap();
+        let bank: Snapshot = serde_json::from_str(
+            include_str!("../../../test/fixtures/solana/baseline.json")
+        ).unwrap();
+        let parent = bank.reference.clone();
+        api.replica.install_baseline(bank).unwrap();
+        api.replica.suspend(chain);
+        let until = Instant::now() + Duration::from_secs(3);
+        let wake = tokio::time::Instant::now() + Duration::from_secs(30);
+        for case in ["wrong", "chain", "expired", "barrier", "revoked", "replaced"] {
+            let attempt = state.begin_baseline_retry();
+            let mut reference = parent.clone();
+            if case == "wrong" {
+                reference.journal_seq += 1;
+            } else if case == "chain" {
+                reference.block.chain_key = "solana:other".into();
+            }
+            let expires = if case == "expired" { Instant::now() } else { until };
+            let _hint = attempt.hints.hint_child(&reference, expires);
+            state.applying_barrier.store(case == "barrier", Ordering::Release);
+            let floor = if case == "revoked" { parent.journal_seq } else { 0 };
+            state.observed_revocation_seq.store(floor, Ordering::Release);
+            let _replacement = (case == "replaced").then(|| state.begin_baseline_retry());
+            let mut timer = Box::pin(api.wait_for_retry(chain, state, &attempt, wake));
+            assert_waiting(timer.as_mut());
+        }
+    }
+
+    #[tokio::test]
     async fn initial_view_wait_is_shared_without_pinning_a_slot() {
         let api = single_view_api();
         api.replica.install_baseline(snapshot(1)).unwrap();
@@ -1327,10 +1441,10 @@ mod tests {
         tokio::pin!(a, b);
         assert_waiting(a.as_mut());
         assert_waiting(b.as_mut());
-        assert_eq!(retry.receiver_count(), 2);
+        assert_eq!(retry.published.receiver_count(), 2);
         api.replica.install_baseline(snapshot(2)).unwrap();
         let restored = api.replica.view(CHAIN).unwrap();
-        retry.send_replace(Arc::downgrade(&restored));
+        retry.published.send_replace(Arc::downgrade(&restored));
         drop(retry);
         assert!(Arc::ptr_eq(&a.await.unwrap(), &restored));
         assert!(Arc::ptr_eq(&b.await.unwrap(), &restored));
@@ -1353,7 +1467,7 @@ mod tests {
         tokio::pin!(second);
         assert_waiting(second.as_mut());
         api.replica.install_baseline(snapshot(2)).unwrap();
-        next.send_replace(Arc::downgrade(&api.replica.view(CHAIN).unwrap()));
+        next.published.send_replace(Arc::downgrade(&api.replica.view(CHAIN).unwrap()));
         assert_eq!(first.await.err().unwrap().0, "CHAIN_NOT_READY");
         api.replica.install_baseline(snapshot(3)).unwrap();
         assert_eq!(second.await.err().unwrap().0, "CHAIN_NOT_READY");
@@ -1369,11 +1483,11 @@ mod tests {
         let mut wait = Box::pin(api.initial_quote_view(CHAIN, deadline));
         assert_waiting(wait.as_mut());
         drop(wait);
-        assert_eq!(retry.receiver_count(), 0);
+        assert_eq!(retry.published.receiver_count(), 0);
         assert_eq!(api.initial_quote_view(CHAIN, Instant::now()).await.err().unwrap().0, "CHAIN_NOT_READY");
         let short = Instant::now() + Duration::from_millis(20);
         assert_eq!(api.initial_quote_view(CHAIN, short).await.err().unwrap().0, "CHAIN_NOT_READY");
-        assert_eq!(retry.receiver_count(), 0);
+        assert_eq!(retry.published.receiver_count(), 0);
     }
 
     #[tokio::test]

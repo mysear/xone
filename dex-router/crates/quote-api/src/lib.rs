@@ -398,7 +398,12 @@ pub struct Metrics {
 type AppliedCursors = Arc<Mutex<BTreeMap<String, (xone_domain::SnapshotRef, Cursor)>>>;
 // One channel per scheduled retry. Its owner is the background task alone:
 // cancellation or failure drops the sender and releases every waiter.
-type BaselineRetry = tokio::sync::watch::Sender<std::sync::Weak<QuoteView>>;
+struct BaselineRetry {
+    published: tokio::sync::watch::Sender<std::sync::Weak<QuoteView>>,
+    // Separate from the optional refresh on a live chain. A hint for a
+    // suspended retry must not schedule another read after this attempt.
+    hints: ChildHints,
+}
 
 // Waiters hold this hint, never the parent view. A queued wake without a
 // surviving waiter cannot cause an owner read.
@@ -410,8 +415,7 @@ struct ChildRefresh {
 #[derive(Default)]
 struct ChainSync {
     lock: AsyncMutex<()>,
-    child_wake: tokio::sync::Notify,
-    child_waiter: Mutex<std::sync::Weak<ChildRefresh>>,
+    live_hints: ChildHints,
     baseline_retry: Mutex<std::sync::Weak<BaselineRetry>>,
     applying_barrier: AtomicBool,
     observed_revocation_seq: AtomicU64,
@@ -420,9 +424,15 @@ struct ChainSync {
     baseline: Mutex<Option<recovery_metrics::AppliedBaseline>>,
 }
 
-impl ChainSync {
+#[derive(Default)]
+struct ChildHints {
+    wake: tokio::sync::Notify,
+    waiter: Mutex<std::sync::Weak<ChildRefresh>>,
+}
+
+impl ChildHints {
     fn hint_child(&self, parent: &xone_domain::SnapshotRef, until: Instant) -> Arc<ChildRefresh> {
-        let mut slot = self.child_waiter.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slot = self.waiter.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(active) = slot.upgrade() {
             if active.parent == *parent && active.until > Instant::now() {
                 return active;
@@ -430,20 +440,25 @@ impl ChainSync {
         }
         let waiter = Arc::new(ChildRefresh { parent: parent.clone(), until });
         *slot = Arc::downgrade(&waiter);
-        self.child_wake.notify_one();
+        self.wake.notify_one();
         waiter
     }
 
+    fn current(&self) -> Option<Arc<ChildRefresh>> {
+        self.waiter.lock().unwrap_or_else(|e| e.into_inner()).upgrade()
+    }
+}
+
+impl ChainSync {
     fn begin_baseline_retry(&self) -> Arc<BaselineRetry> {
-        let (sender, _) = tokio::sync::watch::channel(std::sync::Weak::new());
-        let attempt = Arc::new(sender);
+        let (published, _) = tokio::sync::watch::channel(std::sync::Weak::new());
+        let attempt = Arc::new(BaselineRetry { published, hints: ChildHints::default() });
         *self.baseline_retry.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&attempt);
         attempt
     }
 
-    fn subscribe_baseline_retry(&self) -> Option<tokio::sync::watch::Receiver<std::sync::Weak<QuoteView>>> {
-        let active = self.baseline_retry.lock().unwrap_or_else(|e| e.into_inner());
-        Some(active.upgrade()?.subscribe())
+    fn active_retry(&self) -> Option<Arc<BaselineRetry>> {
+        self.baseline_retry.lock().unwrap_or_else(|e| e.into_inner()).upgrade()
     }
 }
 
@@ -1691,8 +1706,7 @@ impl Api {
         cooldown: &mut Instant,
     ) {
         let Ok(_sync) = state.lock.try_lock() else { return };
-        let Some(waiter) = state.child_waiter.lock().unwrap_or_else(|e| e.into_inner()).upgrade()
-        else { return };
+        let Some(waiter) = state.live_hints.current() else { return };
         let Ok(view) = self.replica.view(chain) else { return };
         if view.reference != waiter.parent || self.check_view(&view).is_err() {
             return;
@@ -1765,8 +1779,19 @@ impl Api {
             return;
         }
         let attempt = state.begin_baseline_retry();
-        tokio::time::sleep_until(wake).await;
-        let Ok(_sync) = state.lock.try_lock() else { return };
+        let mut accelerated = self.wait_for_retry(chain, state, &attempt, wake).await;
+        let _sync = match state.lock.try_lock() {
+            Ok(guard) => guard,
+            Err(_) if accelerated => {
+                // A concurrent manual sync must not consume the scheduled
+                // retry merely because a quote tried to advance its timer.
+                accelerated = false;
+                tokio::time::sleep_until(wake).await;
+                let Ok(guard) = state.lock.try_lock() else { return };
+                guard
+            }
+            Err(_) => return,
+        };
         if tokio::time::Instant::now() >= deadline || self.replica.view(chain).is_ok() {
             return;
         }
@@ -1786,13 +1811,48 @@ impl Api {
         } else if let Ok(view) = self.replica.view(chain) {
             // Bind the signal to this exact publication without retaining a
             // quote slot or allowing a later retry to satisfy these waiters.
-            attempt.send_replace(Arc::downgrade(&view));
+            attempt.published.send_replace(Arc::downgrade(&view));
         }
         self.logger.event(
             "debug",
             "owner_baseline_retry",
-            json!({"chain_key":chain,"delay_ms":delay.as_millis(),"outcome":outcome}),
+            json!({"chain_key":chain,"delay_ms":delay.as_millis(),"accelerated":accelerated,"outcome":outcome}),
         );
+    }
+    async fn wait_for_retry(
+        &self,
+        chain: &str,
+        state: &ChainSync,
+        attempt: &Arc<BaselineRetry>,
+        wake: tokio::time::Instant,
+    ) -> bool {
+        // The suspended view supplies identity only. sync_source must still
+        // validate and install the owner's response under the chain lock.
+        if self.child_sync(chain).is_some_and(|s| std::ptr::eq(s, state)) {
+            while tokio::time::Instant::now() < wake {
+                tokio::select! {
+                    biased;
+                    _ = tokio::time::sleep_until(wake) => return false,
+                    _ = attempt.hints.wake.notified() => {}
+                }
+                let Some(hint) = attempt.hints.current() else { continue };
+                let floor = state.observed_revocation_seq.load(Ordering::Acquire);
+                if hint.parent.block.chain_key == chain
+                    && (floor == 0 || hint.parent.journal_seq > floor)
+                    && !state.applying_barrier.load(Ordering::Acquire)
+                    && matches!(self.replica.reorg_pending(chain), Ok(false))
+                    && self.replica.diagnostic_view(chain).is_ok_and(|view|
+                        !view.is_valid() && view.reference == hint.parent)
+                    && state.active_retry().is_some_and(|active| Arc::ptr_eq(&active, attempt))
+                    && Instant::now() < hint.until
+                    && Arc::strong_count(&hint) > 1
+                {
+                    return true;
+                }
+            }
+        }
+        tokio::time::sleep_until(wake).await;
+        false
     }
     async fn sync_kafka(&self, chain: &str) {
         let key = chain.to_owned();
@@ -4499,7 +4559,7 @@ pub(crate) async fn serve(
                 let next = tick + poll_interval;
                 sync.sync_chain(&key, Some(next)).await;
                 if let Some(state) = child {
-                    if tokio::time::timeout_at(next, state.child_wake.notified()).await.is_ok() {
+                    if tokio::time::timeout_at(next, state.live_hints.wake.notified()).await.is_ok() {
                         sync.sync_child_hint(&key, state, next, &mut cooldown).await;
                     }
                 }
@@ -4719,18 +4779,18 @@ mod recovery_tests {
         let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
         let state = api.child_sync(chain).unwrap();
         let until = Instant::now() + Duration::from_secs(3);
-        let waiter = state.hint_child(&bank.reference, until);
+        let waiter = state.live_hints.hint_child(&bank.reference, until);
         let mut cooldown = Instant::now();
         let tick = tokio::time::Instant::now() + Duration::from_millis(150);
         api.sync_child_hint(chain, state, tick, &mut cooldown).await;
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         assert!(original.ptr_eq(&Arc::downgrade(&api.replica.view(chain).unwrap())));
-        assert!(state.subscribe_baseline_retry().is_none());
+        assert!(state.active_retry().is_none());
         tokio::time::sleep_until(cooldown.into()).await;
         api.sync_child_hint(chain, state, until.into(), &mut cooldown).await;
         assert_eq!(calls.load(Ordering::Relaxed), 2);
         assert_eq!(api.replica.view(chain).err().unwrap().0, "CHAIN_NOT_READY");
-        assert!(state.subscribe_baseline_retry().is_none());
+        assert!(state.active_retry().is_none());
         drop(waiter);
         server.abort();
     }
@@ -4770,7 +4830,7 @@ mod recovery_tests {
         for (parent, expires, cancel) in [
             (&earlier, until, false), (&bank.reference, past, false), (&bank.reference, until, true)
         ] {
-            let mut waiter = Some(state.hint_child(parent, expires));
+            let mut waiter = Some(state.live_hints.hint_child(parent, expires));
             if cancel {
                 waiter.take();
             }
@@ -4778,11 +4838,11 @@ mod recovery_tests {
             drop(waiter);
             assert_eq!(calls.load(Ordering::Relaxed), 0);
         }
-        let first = state.hint_child(&bank.reference, until);
-        let second = state.hint_child(&bank.reference, until);
+        let first = state.live_hints.hint_child(&bank.reference, until);
+        let second = state.live_hints.hint_child(&bank.reference, until);
         assert!(Arc::ptr_eq(&first, &second));
         drop(first);
-        state.child_wake.notified().await;
+        state.live_hints.wake.notified().await;
         api.sync_child_hint(chain, state, until.into(), &mut cooldown).await;
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         assert!(cooldown > Instant::now());

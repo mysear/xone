@@ -193,6 +193,16 @@ impl Parser {
             })
     }
     pub(super) async fn checked_current(&self, key: &str) -> Result<Snapshot> {
+        self.checked_current_for_read(key, None).await
+    }
+
+    // Record the actual failing barrier. CHAIN_NOT_READY can also mean a
+    // stopped stream or an invisible store, neither of which permits retry.
+    pub(super) async fn checked_current_for_read(
+        &self,
+        key: &str,
+        mut publishing: Option<&mut Option<StreamStatus>>,
+    ) -> Result<Snapshot> {
         if self.source.is_some() {
             return self.current(key);
         }
@@ -210,7 +220,7 @@ impl Parser {
             .as_ref()
             .map(|w| w.lease.clone());
         self.check_owner_authority(chain, lease.as_ref()).await?;
-        let snapshot = self.current(key)?;
+        let snapshot = self.current_for_read(key, publishing.as_deref_mut())?;
         if let (Some(pg), Some(lease)) = (self.control.get(), lease.as_ref()) {
             tokio::time::timeout(
                 Duration::from_millis(self.config.config.control.renewal_ms),
@@ -241,7 +251,7 @@ impl Parser {
             .await
             .map_err(|_| err("CONTROL_DEADLINE"))??;
         }
-        let current = self.current(key)?;
+        let current = self.current_for_read(key, publishing.as_deref_mut())?;
         if current.reference != snapshot.reference {
             return Err(err("SCOPE_READY_REFERENCE_CHANGED"));
         }
@@ -286,7 +296,7 @@ impl Parser {
         }
         // No await follows this local read barrier. A finalized incomplete bank
         // or a new receipt session may have revoked visibility during PG I/O.
-        let current = self.current(key)?;
+        let current = self.current_for_read(key, publishing.as_deref_mut())?;
         if current.reference != snapshot.reference {
             return Err(err("SCOPE_READY_REFERENCE_CHANGED"));
         }
@@ -302,8 +312,13 @@ impl Parser {
             let db = self.stores[key]
                 .lock()
                 .map_err(|_| err("STATE_LOCK_POISONED"))?;
-            if status.phase != "LIVE"
-                || status.session_id != evidence.session_id
+            if status.phase != "LIVE" {
+                if let Some(marker) = publishing.filter(|_| status.publishing_bank()) {
+                    *marker = Some(status.clone());
+                }
+                return Err(err("CHAIN_NOT_READY"));
+            }
+            if status.session_id != evidence.session_id
                 || status.wal_generation != evidence.wal_generation
                 || status.catalog_identity != evidence.catalog_identity
                 || db
