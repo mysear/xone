@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Normal per-candidate local worker ranking with independent original execution."""
+import argparse
 import copy
 from decimal import Decimal, localcontext
 from fractions import Fraction
@@ -9,13 +10,12 @@ import os
 from pathlib import Path
 import signal
 import subprocess
-import sys
 import time
 import urllib.error
 import urllib.request
 from evm_dynamic_fee_http import ROOT, check_cached_quote, require, sha
 from native_valuation_http import prepare
-from native_valuation_vectors import sign
+from native_valuation_vectors import digest, sign
 
 
 def assert_objective_bound(quote, request, pools, exact):
@@ -121,19 +121,78 @@ def check_adjusted_quote(quote, request, base, fee, timestamp, applied):
             f'Wrong partial fee adjustment: {quote["feeAdjustedAmount"]} expected {expected}')
 
 
-def run(binary, output, corpus, *, exact=False, mode='priced', limit=16, legacy=False):
+def boundary_ttl_ms(now_seconds):
+    # Crossing a zero low byte of the encoded deadline changes calldata gas.
+    # Reserve 30s for startup and 4 x 15s for calibration and boundary quotes.
+    until_zero = (-(now_seconds + 60)) % 256
+    return 160_000 if until_zero <= 90 else 60_000
+
+
+def boundary_quotes(call, endpoint, request, case, initial, policy, output):
+    """Keep the fixture and request fixed while crossing the strict zero-fee bound."""
+    from candidate_fee_boundary import boundary_rate, check_boundary
+
+    def capture(label, path, body=None):
+        status, result = call(path, body)
+        (output / (label + '.json')).write_text(json.dumps(result, indent=2) + '\n')
+        require(status == 200, f'{label}: unexpected HTTP {status}')
+        return result
+
+    anchor = initial['prices'][0]['observation']['anchor']
+    active = Path(policy['observations_file'])
+    (output / 'calibration-book.json').write_bytes(active.read_bytes())
+    calibration = capture('calibration', endpoint, request)
+    require(calibration['quality']['costRanking']['priceBookHash'] == digest(initial),
+            'Calibration did not use the low price book')
+    previous = calibration
+    rows = []
+    for revision, delta in enumerate((-1, 0, 1), 1):
+        label = f'revision-{revision}'
+        rate = boundary_rate(case, request, calibration, delta)
+        book = dict(schema_version=1, prices=[
+            sign(p, anchor, *rate, revision=revision) for p in policy['policies']])
+        raw = json.dumps(book, indent=2) + '\n'
+        (output / (label + '-book.json')).write_text(raw)
+        pending = active.with_suffix('.tmp')
+        pending.write_text(raw)
+        pending.replace(active)
+        receipt = capture(label + '-reload', '/internal/native-valuation/reload', {})
+        require(receipt['changed'] is True and receipt['productionVerified'] is False
+                and receipt['publicationRevision'] == revision and receipt['priceBookHash'] == digest(book),
+                'Price change did not publish the signed revision')
+        q = capture(label + '-quote', endpoint, request)
+        require(q['quoteViewId'] == calibration['quoteViewId'] and q['snapshotRef'] == calibration['snapshotRef']
+                and q['quoteId'] != previous['quoteId'] and q['requestHash'] != previous['requestHash'],
+                'Boundary quote reused an identity or changed the pool snapshot')
+        summary = check_boundary(case, request, book, q, delta)
+        requested_ms = time.time_ns() // 1_000_000
+        cached = capture(label + '-cached', endpoint, request)
+        check_cached_quote(q, cached, requested_ms)
+        evidence = capture(label + '-evidence', '/internal/quotes/' + q['quoteId'] + '/evidence')
+        require(evidence['price_current'] is True and evidence['quote'] == q
+                and evidence['execution_plan']['plan_hash'] == q['planHash'], 'Boundary evidence detached')
+        rows.append(dict(kind=request['kind'], delta=delta, revision=revision, quote_id=q['quoteId'],
+                         price_book_hash=digest(book), result=summary))
+        previous = q
+    return rows
+
+
+def run(binary, output, corpus, *, exact=False, mode='priced', limit=16, legacy=False, quotes_only=False):
     output.mkdir(parents=True,exist_ok=False)
-    source=next(c for c in corpus['cases'] if c['id']==('EXACT_OUT-1-false' if exact else 'EXACT_IN-1-false'))
+    source=next(c for c in corpus['cases'] if c['id']==('EXACT_OUT-1-false' if exact and mode != 'boundary' else 'EXACT_IN-1-false'))
     timestamp = source['fixture']['execution_environment']['timestamp']
     pricing_source=dict(state_anchor=source['fixture']['state_anchor'],token_in=source['path'][0],token_out=source['path'][-1])
     config,book,policy=prepare(output/'oracle', mode if mode in ['stale','future','missing-buy','underflow','overflow'] else 'priced',pricing_source)
-    if mode=='priced':
-        for i,p in enumerate(policy['policies']):book['prices'][i]=sign(p,book['prices'][i]['observation']['anchor'],10000000,1)
+    if mode in ('priced', 'boundary'):
+        rate = 10_000 if mode == 'boundary' else 10_000_000
+        for i,p in enumerate(policy['policies']):book['prices'][i]=sign(p,book['prices'][i]['observation']['anchor'],rate,1)
         Path(policy['observations_file']).write_text(json.dumps(book)+'\n')
     info_path=output/'info.json';env=dict(os.environ)
     for key in ['XONE_OP_API_SOURCE','XONE_EVM_PREPARED_HTTP','XONE_EVM_COINBASE_ALIAS','XONE_EVM_LEGACY_FEE']:env.pop(key,None)
     env.update(XONE_NATIVE_VALUATION_CONFIG=str(config),XONE_CANDIDATE_COST_MAX_PLANS=str(limit),XONE_CANDIDATE_COST_CORPUS=str(corpus['_path']),XONE_EVM_PATH_CASE=source['id'])
     if legacy:env['XONE_EVM_LEGACY_FEE']='1'
+    if mode == 'boundary':
+        env['XONE_QUOTE_TTL_MS'] = str(boundary_ttl_ms(time.time_ns() // 1_000_000_000))
     with (output/'process.log').open('wb') as log:
         process=subprocess.Popen([str(binary),str(info_path)],cwd=ROOT,env=env,stdout=log,stderr=subprocess.STDOUT,start_new_session=True)
         try:
@@ -148,6 +207,9 @@ def run(binary, output, corpus, *, exact=False, mode='priced', limit=16, legacy=
                     with opener.open(request,timeout=20) as response:return response.status,json.load(response)
                 except urllib.error.HTTPError as e:return e.code,json.load(e)
             request=info['exactOutRequest'] if exact else info['request'];endpoint='/v1/quote-exact-out' if exact else '/v1/quote'
+            if mode == 'boundary':
+                require(request['kind'] == ('EXACT_OUT' if exact else 'EXACT_IN'), 'Unexpected boundary request')
+                return boundary_quotes(call, endpoint, request, source, book, policy, output)
             start=time.monotonic();status,q=call(endpoint,request);elapsed=time.monotonic()-start
             require(status==200,'Candidate quote failed: '+json.dumps(q));ranking=q['quality']['costRanking'];optimizer=ranking['optimizer']
             assert_objective_bound(q, request, source['pools'], exact)
@@ -213,7 +275,8 @@ def run(binary, output, corpus, *, exact=False, mode='priced', limit=16, legacy=
                 # ABI tail deadline must be the final quote deadline, never renewed.
                 calldata=execution['transaction']['data'];words=[calldata[10+i:10+i+64] for i in range(0,len(calldata)-10,64)]
                 require(int(words[4],16)==q['validity']['expiresAtMs']//1000,'Candidate/final deadline detached')
-                records.append(dict(id=output.name+'-'+h,plan_hash=h,fixture=json.loads(info_path.with_suffix('.state.json').read_bytes())['fixture'],execution=execution,sell_token=request['sellToken'],buy_token=request['buyToken'],recipient=request['recipient']))
+                if not quotes_only:
+                    records.append(dict(id=output.name+'-'+h,plan_hash=h,fixture=json.loads(info_path.with_suffix('.state.json').read_bytes())['fixture'],execution=execution,sell_token=request['sellToken'],buy_token=request['buyToken'],recipient=request['recipient']))
             if applied:
                 chosen=(min if exact else max)(scored)[1]
                 score, _, fee = next(row for row in scored if row[1] == chosen)
@@ -249,12 +312,17 @@ def run(binary, output, corpus, *, exact=False, mode='priced', limit=16, legacy=
                 require(status == 200, 'Cached candidate quote failed')
                 check_cached_quote(q, cached, requested_ms)
             status,evidence=call('/internal/quotes/'+q['quoteId']+'/evidence');require(status==200 and evidence['quote']==q and evidence['execution_plan']['plan_hash']==q['planHash'],'Selected quote cache/evidence binding lost')
-            if ranking['selectedExecution'] is not None:
+            if not quotes_only and ranking['selectedExecution'] is not None:
                 status,simulation=call('/v1/quotes/'+q['quoteId']+'/simulate',{})
                 require(status==200 and simulation['bindingHash']==ranking['selectedExecution']['bindingHash'] and simulation['transaction']==ranking['selectedExecution']['transaction'] and simulation['outcome']==ranking['selectedExecution']['outcome'],'Final selected simulation differs from scored calldata/outcome')
                 (output/'simulation.json').write_text(json.dumps(simulation,indent=2)+'\n')
             bad=copy.deepcopy(request);bad['candidateCosts']={'fee':'0'};status,rejected=call(endpoint,bad);require(status>=400,'Client cost override accepted')
-            for name,value in [('quote',q),('evidence',evidence),('rejected',rejected),('replay-input',dict(records=records))]:(output/(name+'.json')).write_text(json.dumps(value,indent=2)+'\n')
+            artifacts = dict(quote=q, evidence=evidence, rejected=rejected)
+            if quotes_only:
+                artifacts['repeat'] = cached
+            else:
+                artifacts['replay-input'] = dict(records=records)
+            for name,value in artifacts.items():(output/(name+'.json')).write_text(json.dumps(value,indent=2)+'\n')
             return dict(mode=mode,exact_out=exact,legacy=legacy,limit=limit,seconds=elapsed,records=records,cost_adjustment_applied=applied)
         finally:
             if process.poll() is None:
@@ -263,16 +331,36 @@ def run(binary, output, corpus, *, exact=False, mode='priced', limit=16, legacy=
                 except subprocess.TimeoutExpired:os.killpg(process.pid,signal.SIGKILL);process.wait()
 
 
-def main(binary,corpus_path,output):
+def main(binary,corpus_path,output,*,quotes_only=False):
     binary=Path(binary).resolve();output=Path(output).resolve();output.mkdir(parents=True,exist_ok=False)
     corpus_path=Path(corpus_path).resolve();corpus=json.loads(corpus_path.read_bytes());corpus['_path']=str(corpus_path);rows=[];records=[]
     for exact in [False,True]:
         for mode,limit,legacy in [('priced',16,False),('priced',16,True),('priced',1,False),('stale',16,False),('future',16,False),('missing-buy',16,False),('underflow',16,False),('overflow',16,False)]:
-            row=run(binary,output/(f'{int(exact)}-{mode}-{limit}-{int(legacy)}'),corpus,exact=exact,mode=mode,limit=limit,legacy=legacy)
+            row=run(binary,output/(f'{int(exact)}-{mode}-{limit}-{int(legacy)}'),corpus,exact=exact,mode=mode,limit=limit,legacy=legacy,quotes_only=quotes_only)
             records.extend(row.pop('records'));rows.append(row)
+    if quotes_only:
+        boundaries = []
+        for exact in (False, True):
+            boundaries.extend(run(binary, output / f'{int(exact)}-boundary', corpus,
+                                  exact=exact, mode='boundary', quotes_only=True))
+        report = dict(passed=True, quotes_only=True, cases=rows, boundaries=boundaries,
+                      independent_original_replays=0, production_ready=False,
+                      oracle_scope='PINNED_TEST_SIGNERS_SYNTHETIC_RATIO_NOT_LIVE_MARKET',
+                      harness_sha256=sha(binary), corpus_sha256=sha(corpus_path),
+                      artifacts={str(p.relative_to(output)):sha(p) for p in sorted(output.rglob('*')) if p.is_file()})
+        (output/'report.json').write_text(json.dumps(report, indent=2)+'\n')
+        print(json.dumps(dict(passed=True, cases=len(rows), boundaries=len(boundaries))))
+        return
     replay=output/'original-replay-input.json';replay.write_text(json.dumps(dict(records=records),indent=2)+'\n')
     result=subprocess.run(['node','integration/tools/ci/candidate-cost-original-replay.cjs',str(replay),str(output/'original-replay.json')],cwd=ROOT,capture_output=True,text=True,timeout=300)
     (output/'original-replay.log').write_text(result.stdout+result.stderr);require(result.returncode==0,'Original candidate execution replay failed: '+result.stdout+result.stderr)
     (output/'report.json').write_text(json.dumps(dict(passed=True,cases=rows,candidate_executions=len(records),independent_original_replays=len(records),oracle_scope='PINNED_TEST_SIGNERS_SYNTHETIC_RATIO_NOT_LIVE_MARKET',harness_sha256=sha(binary),corpus_sha256=sha(corpus_path),artifacts={str(p.relative_to(output)):sha(p) for p in sorted(output.rglob('*')) if p.is_file()},production_ready=False),indent=2)+'\n')
 
-if __name__=='__main__':main(*sys.argv[1:])
+if __name__=='__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('binary')
+    parser.add_argument('corpus_path')
+    parser.add_argument('output')
+    parser.add_argument('--quotes-only', action='store_true',
+                        help='Check quote pricing boundaries without final simulation or transaction replay')
+    main(**vars(parser.parse_args()))
