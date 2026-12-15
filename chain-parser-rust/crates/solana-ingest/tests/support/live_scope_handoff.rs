@@ -323,6 +323,55 @@ async fn verify_probes(
     );
 }
 
+#[derive(serde::Serialize)]
+struct PhaseSample {
+    elapsed_us: u64,
+    phase: Option<String>,
+    received_bank_slot: Option<u64>,
+    complete_bank_slot: Option<u64>,
+    published_bank_slot: Option<u64>,
+}
+
+fn phase_trace(
+    parser: &Parser,
+    chain: &str,
+    start: Instant,
+) -> (
+    std::sync::mpsc::Sender<()>,
+    std::thread::JoinHandle<Vec<PhaseSample>>,
+) {
+    let parser = parser.clone();
+    let chain = chain.to_owned();
+    let sample = move || {
+        let status = parser.stream_status(&chain).ok();
+        PhaseSample {
+            elapsed_us: start.elapsed().as_micros() as u64,
+            received_bank_slot: status.as_ref().and_then(|s| s.received_bank_slot),
+            complete_bank_slot: status.as_ref().and_then(|s| s.complete_bank_slot),
+            published_bank_slot: status.as_ref().and_then(|s| s.published_bank_slot),
+            phase: status.map(|s| s.phase),
+        }
+    };
+    let (stop, rx) = std::sync::mpsc::channel();
+    let first = sample();
+    // A dedicated sampler observes stalls on the async workers. Skip missed
+    // ticks instead of backfilling them with the latest status.
+    let thread = std::thread::spawn(move || {
+        let mut samples = Vec::with_capacity(28_000);
+        samples.push(first);
+        while samples.len() < 28_000 {
+            let next = (samples.last().unwrap().elapsed_us / 5_000 + 1) * 5_000;
+            let delay = Duration::from_micros(next).saturating_sub(start.elapsed());
+            match rx.recv_timeout(delay) {
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => samples.push(sample()),
+                _ => break,
+            }
+        }
+        samples
+    });
+    (stop, thread)
+}
+
 pub(super) async fn check(
     output: &Path,
     chain: &Chain,
@@ -365,6 +414,8 @@ pub(super) async fn check(
     let request = &initial_rows[0]["request"];
     let floor = router.scope_floor.clone().unwrap();
     let start = Instant::now();
+    let trace = (std::env::var("XONE_LIVE_YELLOWSTONE_PHASE_TRACE").as_deref() == Ok("1"))
+        .then(|| phase_trace(parser, &chain.key, start));
 
     // The initial Bank cannot attest the CLMM accounts. Requesting them must
     // register demand but may not return a proof from that smaller snapshot.
@@ -478,6 +529,10 @@ pub(super) async fn check(
         )
     });
     let promoted_ms = start.elapsed().as_millis();
+    let trace = trace.map(|(stop, thread)| {
+        drop(stop);
+        thread
+    });
     write_json(
         &output.join("prewarm.json"),
         &json!({
@@ -613,6 +668,11 @@ pub(super) async fn check(
             "ready_ms":ready_ms,"quotes_complete_ms":start.elapsed().as_millis()
         }),
     );
+    if let Some(thread) = trace {
+        let samples = thread.join().unwrap();
+        let path = output.join("phase-trace.json");
+        fs::write(path, serde_json::to_vec(&samples).unwrap()).unwrap();
+    }
     verify_probes(
         router, &base, chain, &rows, &floor, previous, promoted, output,
     )

@@ -1122,6 +1122,7 @@ impl Parser {
             // buffered during manifest I/O are counted on drain, not on capture.
             let mut session_payload_bytes = Some(0u64);
             let mut archived_catalog_bytes = None;
+            let mut synced_capture_dirs = None;
             let mut replay_sufficient = false;
             let mut initial_parent = None;
             let mut initial_scope_transition = None;
@@ -1759,6 +1760,7 @@ impl Parser {
                         record.frame.source.session_id, committed.bank.slot, committed.bank.bank_id
                     );
                     let (manifest_sha256, captured_bytes) = crate::wal_segments::persist_bank_manifest(
+                        &mut synced_capture_dirs,
                         &path,
                         &filename,
                         &proof.manifest,

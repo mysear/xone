@@ -308,3 +308,21 @@ probes both Routers concurrently. Match `prewarm.jsonl` to
 `prewarm-control.jsonl` by sample position and elapsed time. The second
 Router's quote files, journal evidence and logs are under `control/`.
 Swap binary assignments in a second run to check for startup order effects.
+
+To sample the Parser independently of HTTP requests, set
+`XONE_LIVE_YELLOWSTONE_PHASE_TRACE=1`. The expansion test records up to
+28,000 samples from just before the scope request to the first expanded
+baseline. After the follow-up quotes it writes `phase-trace.json`. Each
+entry includes elapsed microseconds, phase and received, complete and
+published slots. Weight observations by the actual time to the next entry.
+The sampler targets 5 ms and skips missed ticks. Short phases can be missed.
+A complete slot ahead of publication while `ASSEMBLING_UNCERTAIN` includes
+the local manifest write before the witness check.
+
+Within one Unix WAL session the writer keeps both directory handles for
+the active WAL and its captured manifests. After the first parent sync,
+the writer checks both directory identities around each installation.
+Each new file and its containing directory are still synced. Replacement,
+failure or a new session requires a fresh parent sync. This assumes the
+existing exclusive WAL writer. Archive and scope-parent writes retain
+their own syncs.

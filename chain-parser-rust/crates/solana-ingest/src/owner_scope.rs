@@ -144,10 +144,21 @@ fn db_lock(db: &Mutex<Store>) -> ScopeResult<MutexGuard<'_, Store>> {
 // transitions. Cache one bounded decode per open store, never a readiness
 // verdict. Every read still requires the exact current RocksDB bytes.
 #[derive(Default)]
-pub(crate) struct LedgerDecode(Mutex<Option<(Vec<u8>, Ledger)>>);
+pub(crate) struct LedgerDecode(Mutex<Option<(Vec<u8>, Arc<Ledger>)>>);
 const MAX_DECODE_INPUT_BYTES: usize = 1024 * 1024;
 
-fn load(db: &Store) -> ScopeResult<Option<Ledger>> {
+fn load(db: &Store) -> ScopeResult<Option<Arc<Ledger>>> {
+    read_ledger(db, true)
+}
+
+// A writer takes the matching decode out of the cache before any edits.
+// Existing readers keep their immutable copy. If the write aborts, the
+// next read decodes the unchanged durable state again.
+fn load_for_update(db: &Store) -> ScopeResult<Option<Ledger>> {
+    Ok(read_ledger(db, false)?.map(Arc::unwrap_or_clone))
+}
+
+fn read_ledger(db: &Store, cache_read: bool) -> ScopeResult<Option<Arc<Ledger>>> {
     if db.uncertain {
         return Err(ScopeError::StoreClosed);
     }
@@ -157,12 +168,14 @@ fn load(db: &Store) -> ScopeResult<Option<Ledger>> {
         *cached = None;
         return Ok(None);
     };
-    if let Some((bytes, ledger)) = cached.as_ref() {
+    if let Some((bytes, ledger)) = cached.take() {
         if bytes.as_slice() == &*raw {
-            return Ok(Some(ledger.clone()));
+            if cache_read {
+                *cached = Some((bytes, ledger.clone()));
+            }
+            return Ok(Some(ledger));
         }
     }
-    *cached = None;
     let ledger: Ledger = serde_json::from_slice(&raw).map_err(|_| ScopeError::StoreCorrupt)?;
     if ledger.version != 1
         || !crate::scope::valid_fence(&ledger.fence)
@@ -170,7 +183,8 @@ fn load(db: &Store) -> ScopeResult<Option<Ledger>> {
     {
         return Err(ScopeError::StoreCorrupt);
     }
-    if raw.len() <= MAX_DECODE_INPUT_BYTES {
+    let ledger = Arc::new(ledger);
+    if cache_read && raw.len() <= MAX_DECODE_INPUT_BYTES {
         *cached = Some((raw.to_vec(), ledger.clone()));
     }
     Ok(Some(ledger))
@@ -304,10 +318,9 @@ fn trim_ledger(
     l: &mut Ledger,
     limits: &FileScopeLimits,
     prepared: Option<&Unit>,
+    prepared_ref: Option<&SnapshotRef>,
 ) -> ScopeResult<Vec<u8>> {
     let current = db.persisted_snapshot().map_err(io)?.map(|s| s.reference);
-    let retained_prepared = db.prepared().map_err(io)?;
-    let prepared_ref = retained_prepared.as_ref().map(|u| &u.snapshot.reference);
     let protected = l
         .jobs
         .iter()
@@ -438,7 +451,7 @@ impl OwnerScopeStore {
                 "OWNER_PREPARED_RECONCILE_REQUIRED".into(),
             ));
         }
-        let mut l = match load(&db)? {
+        let mut l = match load_for_update(&db)? {
             Some(mut old) => {
                 if old.intent.is_some()
                     || !fence_advance(&old.fence, &fence)
@@ -481,7 +494,10 @@ impl OwnerScopeStore {
     }
     fn write(&self, db: &mut Store, l: &mut Ledger) -> ScopeResult<()> {
         let prepared = db.prepared().map_err(io)?;
-        let bytes = trim_ledger(db, l, &self.limits, prepared.as_ref())?;
+        let bytes = trim_ledger(
+            db, l, &self.limits, prepared.as_ref(),
+            prepared.as_ref().map(|u| &u.snapshot.reference),
+        )?;
         active(db, l, &l.fence, (self.now)())?;
         let mut batch = WriteBatch::default();
         batch.put(KEY, bytes);
@@ -494,7 +510,7 @@ impl OwnerScopeStore {
             let l = load(&db)?.ok_or(ScopeError::StoreConflict)?;
             active(&db, &l, &l.fence, (self.now)())?;
             let j = l.jobs.get(id).ok_or(ScopeError::StoreConflict)?.job.clone();
-            (l.fence, j)
+            (l.fence.clone(), j)
         };
         (self.check)(&f)?;
         if j.phase == ScopePhase::ScopedReady {
@@ -512,7 +528,7 @@ impl OwnerScopeStore {
         c.check()?;
         (self.check)(&j.fence)?;
         let mut db = db_lock(&self.db)?;
-        let mut l = load(&db)?.ok_or(ScopeError::StoreConflict)?;
+        let mut l = load_for_update(&db)?.ok_or(ScopeError::StoreConflict)?;
         let e = attempt(&db, &l, j, (self.now)())?;
         crate::scope::require_scope_fresh(j, (self.now)())?;
         if u.normalized_facts.is_some()
@@ -542,8 +558,9 @@ impl OwnerScopeStore {
                 return Err(ScopeError::StoreConflict);
             }
         }
-        if let Some(old) = db.prepared().map_err(io)? {
-            if hash(&old).map_err(io)? != unit_hash {
+        let retained = db.prepared().map_err(io)?;
+        if let Some(old) = &retained {
+            if hash(old).map_err(io)? != unit_hash {
                 return Err(ScopeError::StoreConflict);
             }
         }
@@ -556,7 +573,10 @@ impl OwnerScopeStore {
         });
         // Reserve the exact post-commit ledger shape BEFORE external publish.
         // A quota error must not first appear after Kafka has committed.
-        let bytes = trim_ledger(&db, &mut l, &self.limits, Some(u))?;
+        let bytes = trim_ledger(
+            &db, &mut l, &self.limits, Some(u),
+            retained.as_ref().map(|unit| &unit.snapshot.reference),
+        )?;
         let mut batch = WriteBatch::default();
         batch.put(KEY, bytes);
         batch.put(
@@ -635,7 +655,7 @@ impl ScopeStore for OwnerScopeStore {
             if l.fence.chain_key != chain {
                 return Err(ScopeError::FenceChanged);
             }
-            l.fence
+            l.fence.clone()
         };
         (self.check)(&f)?;
         {
@@ -656,7 +676,7 @@ impl ScopeStore for OwnerScopeStore {
             return Err(ScopeError::StoreConflict);
         }
         let mut db = db_lock(&self.db)?;
-        let mut l = load(&db)?.ok_or(ScopeError::StoreConflict)?;
+        let mut l = load_for_update(&db)?.ok_or(ScopeError::StoreConflict)?;
         active(&db, &l, &j.fence, (self.now)())?;
         if let Some(e) = l.jobs.get(&j.id) {
             if !same_identity(&e.job, &j) {
@@ -691,7 +711,7 @@ impl ScopeStore for OwnerScopeStore {
     fn claim(&self, id: &str, f: &Fence) -> ScopeResult<ScopeJob> {
         self.current(&f.chain_key)?;
         let mut db = db_lock(&self.db)?;
-        let mut l = load(&db)?.ok_or(ScopeError::StoreConflict)?;
+        let mut l = load_for_update(&db)?.ok_or(ScopeError::StoreConflict)?;
         active(&db, &l, f, (self.now)())?;
         let mut e = l.jobs.get(id).ok_or(ScopeError::StoreConflict)?.clone();
         if e.job.budget.max_jobs > self.limits.max_jobs
@@ -733,7 +753,7 @@ impl ScopeStore for OwnerScopeStore {
     fn checkpoint(&self, j: &ScopeJob) -> ScopeResult<()> {
         self.current(&j.fence.chain_key)?;
         let mut db = db_lock(&self.db)?;
-        let mut l = load(&db)?.ok_or(ScopeError::StoreConflict)?;
+        let mut l = load_for_update(&db)?.ok_or(ScopeError::StoreConflict)?;
         let e = attempt(&db, &l, j, (self.now)())?;
         if !phase_step(e.job.phase, j.phase) || j.restored_accounts > j.dependencies.len() as u64 {
             return Err(ScopeError::StoreConflict);
@@ -752,7 +772,7 @@ impl ScopeStore for OwnerScopeStore {
     fn fail(&self, j: &ScopeJob) -> ScopeResult<()> {
         // A cancelled waiter cannot erase a prepared/possibly committed owner intent.
         let mut db = db_lock(&self.db)?;
-        let mut l = load(&db)?.ok_or(ScopeError::StoreConflict)?;
+        let mut l = load_for_update(&db)?.ok_or(ScopeError::StoreConflict)?;
         attempt(&db, &l, j, (self.now)())?;
         if l.intent.as_ref().is_some_and(|i| i.job_id == j.id) {
             return Err(ScopeError::Storage(
@@ -852,7 +872,7 @@ pub(crate) fn apply_scope_batch(
     kind: &str,
     batch: &mut WriteBatch,
 ) -> xone_domain::Result<()> {
-    let Some(mut l) = load(db).map_err(|e| err(&e.to_string()))? else {
+    let Some(mut l) = load_for_update(db).map_err(|e| err(&e.to_string()))? else {
         return Ok(());
     };
     if kind == "ONLINE_SCOPE_REVOKED" {
@@ -975,7 +995,7 @@ pub(crate) fn after_apply(db: &Store, s: &Snapshot, kind: &str) -> xone_domain::
     Ok(true)
 }
 pub(crate) fn discard_scope_intent(db: &mut Store) -> xone_domain::Result<()> {
-    if let Some(mut l) = load(db).map_err(|e| err(&e.to_string()))? {
+    if let Some(mut l) = load_for_update(db).map_err(|e| err(&e.to_string()))? {
         if let Some(i) = l.intent.take() {
             if let Some(e) = l.jobs.get_mut(&i.job_id) {
                 e.job.phase = ScopePhase::Failed;
@@ -1302,7 +1322,7 @@ impl Store {
     pub(crate) fn scope_demands(&self) -> xone_domain::Result<Vec<String>> {
         Ok(load(self)
             .map_err(|e| err(&e.to_string()))?
-            .map(|l| l.demands.into_values().flatten().collect())
+            .map(|l| l.demands.values().flatten().cloned().collect())
             .unwrap_or_default())
     }
     pub(crate) fn request_scope(
@@ -1312,7 +1332,7 @@ impl Store {
         max_pools: usize,
         admitted: &std::collections::BTreeSet<&str>,
     ) -> xone_domain::Result<()> {
-        let mut l = load(self)
+        let mut l = load_for_update(self)
             .map_err(|e| err(&e.to_string()))?
             .ok_or_else(|| err("SCOPE_LEDGER_REQUIRED"))?;
         if l.fence.generation != expected
@@ -1541,7 +1561,7 @@ impl Store {
     // confirming that the active WAL directory is absent.
     pub(crate) fn defer_archive_handoff(&mut self, max_segments: usize) -> xone_domain::Result<usize> {
         let mut pending = self.archive_handoffs()?;
-        let Some(mut ledger) = load(self).map_err(|e| err(&e.to_string()))? else {
+        let Some(mut ledger) = load_for_update(self).map_err(|e| err(&e.to_string()))? else {
             return Ok(pending.len());
         };
         if ledger.manifests.is_empty() {
@@ -1588,14 +1608,14 @@ impl Store {
     pub(crate) fn active_manifest_refs(&self) -> xone_domain::Result<Vec<NativeManifestRef>> {
         Ok(load(self)
             .map_err(|e| err(&e.to_string()))?
-            .map(|l| l.manifests.into_values().collect())
+            .map(|l| l.manifests.values().cloned().collect())
             .unwrap_or_default())
     }
     pub(crate) fn release_manifest_refs(
         &mut self,
         archived: &[NativeManifestRef],
     ) -> xone_domain::Result<()> {
-        let Some(mut l) = load(self).map_err(|e| err(&e.to_string()))? else {
+        let Some(mut l) = load_for_update(self).map_err(|e| err(&e.to_string()))? else {
             return Ok(());
         };
         for item in archived {
@@ -1655,9 +1675,23 @@ mod budget_tests {
             db.db.put(KEY, serde_json::to_vec(value).unwrap()).unwrap();
         };
         save(&row);
-        let mut first = load(&db).unwrap().unwrap();
+        let first = load(&db).unwrap().unwrap();
         assert!(db.scope_decode.0.lock().unwrap().is_some());
-        first.demands.insert("new".into(), vec!["pool".into()]);
+        assert!(Arc::ptr_eq(&first, &load(&db).unwrap().unwrap()));
+
+        // A writer cannot modify a held reader or leak uncommitted edits.
+        let mut staged = load_for_update(&db).unwrap().unwrap();
+        assert!(db.scope_decode.0.lock().unwrap().is_none());
+        staged.demands.insert("new".into(), vec!["pool".into()]);
+        assert!(first.demands.is_empty());
+        assert!(load(&db).unwrap().unwrap().demands.is_empty());
+
+        // With only the cache remaining, move its allocations into the writer.
+        let previous = load(&db).unwrap().unwrap();
+        let allocation = previous.fence.chain_key.as_ptr();
+        drop(previous);
+        let exclusive = load_for_update(&db).unwrap().unwrap();
+        assert_eq!(exclusive.fence.chain_key.as_ptr(), allocation);
         assert!(load(&db).unwrap().unwrap().demands.is_empty());
 
         // Same length, different authority. A hit cannot skip the DB read.
@@ -2054,7 +2088,9 @@ mod budget_tests {
             attempt_lease_ms: 1000,
             max_authority_lease_ms: 5000,
         };
-        trim_ledger(&db, &mut l, &limits, None).unwrap();
+        let prepared = db.prepared().unwrap();
+        let prepared_ref = prepared.as_ref().map(|u| &u.snapshot.reference);
+        trim_ledger(&db, &mut l, &limits, None, prepared_ref).unwrap();
         assert_eq!(l.jobs.len(), 4);
         for id in ["current", "prepared", "active", "intent"] {
             assert!(l.jobs.contains_key(id));
@@ -2065,7 +2101,7 @@ mod budget_tests {
         limits.max_retained_jobs = 3;
         assert!(
             matches!(
-                trim_ledger(&db, &mut l, &limits, None),
+                trim_ledger(&db, &mut l, &limits, None, prepared_ref),
                 Err(ScopeError::Budget)
             ),
             "protected authority cannot be removed to make a quota pass"

@@ -1578,6 +1578,19 @@ pub struct CapturedFrame {
     pub wal_generation: u64,
     pub frame: RawFrame,
 }
+
+// A checkpoint needs the validated identity and digest, not another owned
+// copy of a potentially large protobuf. Only a replay reader copies it out.
+struct CheckedFrame<'a> {
+    cursor: WalCursor,
+    wal_generation: u64,
+    source: SourceSession,
+    source_sequence: u64,
+    receive_timestamp_ms: u64,
+    protobuf: &'a [u8],
+    previous_hash: String,
+}
+
 /// Append-only, synchronous durable evidence WAL. No rotation is performed; a full
 /// WAL rejects ingestion. Budgets count logical stored records (RocksDB physical
 /// amplification requires a separate disk quota). Every arrival is retained.
@@ -1716,18 +1729,15 @@ impl FrameWal {
         if let Some((seq, raw)) = record {
             batch.put(wal_key(seq), raw);
         }
-        batch.put(
-            WAL_META,
-            serde_json::to_vec(&self.metadata()).map_err(|_| err("STREAM_WAL_ENCODING"))?,
-        );
+        let mut head = self.metadata();
+        let metadata = serde_json::to_vec(&head).map_err(|_| err("STREAM_WAL_ENCODING"))?;
+        batch.put(WAL_META, &metadata);
         let mut options = WriteOptions::default();
         options.set_sync(true);
         self.db
             .write_opt(batch, &options)
             .map_err(|_| err("STREAM_WAL_WRITE"))?;
-        let mut head = self.metadata();
-        let checksum = digest(&serde_json::to_vec(&head).map_err(|_| corrupt())?);
-        head["checksum"] = json!(checksum);
+        head["checksum"] = json!(digest(&metadata));
         let raw = serde_json::to_vec(&head).map_err(|_| corrupt())?;
         let temp = self.path.join("STREAM_HEAD.tmp");
         let mut file = std::fs::OpenOptions::new()
@@ -1806,7 +1816,7 @@ impl FrameWal {
         }
         self.validate_cursor(&checkpoint)
     }
-    fn decode(&self, sequence: u64, raw: &[u8]) -> Result<(CapturedFrame, String)> {
+    fn decode<'a>(&self, sequence: u64, raw: &'a [u8]) -> Result<CheckedFrame<'a>> {
         if raw.len()
             > self
                 .limits
@@ -1846,22 +1856,18 @@ impl FrameWal {
         {
             return Err(corrupt());
         }
-        Ok((
-            CapturedFrame {
-                cursor: WalCursor {
-                    sequence,
-                    record_sha256: digest(raw),
-                },
-                wal_generation: generation,
-                frame: RawFrame {
-                    source,
-                    sequence: source_sequence,
-                    receive_timestamp_ms: number(&v, "receive_timestamp_ms")?,
-                    protobuf: protobuf.to_vec(),
-                },
+        Ok(CheckedFrame {
+            cursor: WalCursor {
+                sequence,
+                record_sha256: digest(raw),
             },
-            text(&v, "previous_hash")?,
-        ))
+            wal_generation: generation,
+            source,
+            source_sequence,
+            receive_timestamp_ms: number(&v, "receive_timestamp_ms")?,
+            protobuf,
+            previous_hash: text(&v, "previous_hash")?,
+        })
     }
     fn verify(&self, cancelled: &impl Fn() -> bool) -> Result<()> {
         if self.sequence > self.limits.max_records as u64
@@ -1883,8 +1889,8 @@ impl FrameWal {
             if count > self.sequence || key.as_ref() != wal_key(count).as_bytes() {
                 return Err(corrupt());
             }
-            let (record, previous) = self.decode(count, &raw)?;
-            if previous != hash || record.wal_generation < last_generation {
+            let record = self.decode(count, &raw)?;
+            if record.previous_hash != hash || record.wal_generation < last_generation {
                 return Err(corrupt());
             }
             last_generation = record.wal_generation;
@@ -1944,22 +1950,35 @@ impl FrameWal {
             record_sha256: self.last_hash.clone(),
         })
     }
-    pub fn read(&self, sequence: u64) -> Result<CapturedFrame> {
+    fn pinned_record(&self, sequence: u64) -> Result<rocksdb::DBPinnableSlice<'_>> {
         if sequence == 0 || sequence > self.sequence {
             return Err(err("STREAM_WAL_CURSOR"));
         }
-        let raw = self
-            .db
-            .get(wal_key(sequence))
+        self.db
+            .get_pinned(wal_key(sequence))
             .map_err(|_| corrupt())?
-            .ok_or_else(corrupt)?;
-        self.decode(sequence, &raw).map(|(record, _)| record)
+            .ok_or_else(corrupt)
+    }
+    pub fn read(&self, sequence: u64) -> Result<CapturedFrame> {
+        let raw = self.pinned_record(sequence)?;
+        let record = self.decode(sequence, &raw)?;
+        Ok(CapturedFrame {
+            cursor: record.cursor,
+            wal_generation: record.wal_generation,
+            frame: RawFrame {
+                source: record.source,
+                sequence: record.source_sequence,
+                receive_timestamp_ms: record.receive_timestamp_ms,
+                protobuf: record.protobuf.to_vec(),
+            },
+        })
     }
     fn validate_cursor(&self, cursor: &WalCursor) -> Result<()> {
         let expected = if cursor.sequence == 0 {
             ZERO_HASH.to_owned()
         } else {
-            self.read(cursor.sequence)?.cursor.record_sha256
+            let raw = self.pinned_record(cursor.sequence)?;
+            self.decode(cursor.sequence, &raw)?.cursor.record_sha256
         };
         if expected != cursor.record_sha256 {
             return Err(err("STREAM_WAL_CURSOR"));
@@ -1996,15 +2015,18 @@ impl FrameWal {
         if proof.chain != self.chain || proof.commit_id.is_empty() {
             return Err(err("STREAM_OWNER_COMMIT_REQUIRED"));
         }
-        let record = self.read(proof.cursor.sequence)?;
-        if record.cursor != proof.cursor
-            || record.wal_generation != proof.wal_generation
-            || record.frame.source.source_id != proof.source_id
-            || record.frame.source.session_id != proof.session_id
         {
-            return Err(err("STREAM_OWNER_WAL_BINDING"));
+            let raw = self.pinned_record(proof.cursor.sequence)?;
+            let record = self.decode(proof.cursor.sequence, &raw)?;
+            if record.cursor != proof.cursor
+                || record.wal_generation != proof.wal_generation
+                || record.source.source_id != proof.source_id
+                || record.source.session_id != proof.session_id
+            {
+                return Err(err("STREAM_OWNER_WAL_BINDING"));
+            }
         }
-        // read() already checked this non-zero sequence, decoded the frame
+        // Already checked the non-zero sequence, decoded the frame
         // and matched its full cursor above, under the same exclusive borrow.
         if self.poisoned {
             return Err(err("STREAM_WAL_REOPEN_REQUIRED"));
@@ -2027,28 +2049,96 @@ impl FrameWal {
     }
 }
 
-#[test]
-fn writable_empty_wal_recovers_missing_initial_head() {
-    struct Temp(PathBuf);
-    impl Drop for Temp {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
+#[cfg(test)]
+struct WalTestDir(PathBuf);
 
+#[cfg(test)]
+impl Drop for WalTestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(test)]
+fn wal_fixture(name: &str) -> (WalTestDir, FrameWalLimits) {
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let path = Temp(std::env::temp_dir().join(format!(
-        "xone-empty-wal-head-{}-{nonce}",
-        std::process::id()
-    )));
+    let path = WalTestDir(
+        std::env::temp_dir().join(format!("xone-{name}-{}-{nonce}", std::process::id())),
+    );
     let limits = FrameWalLimits {
         max_frame_bytes: 4096,
         max_total_bytes: 16_384,
         max_records: 8,
     };
+    (path, limits)
+}
+
+#[test]
+fn pinned_checkpoint_checks_payload_and_preserves_head_encoding() {
+    let (path, limits) = wal_fixture("pinned-wal");
+    let chain = "solana:test";
+    let mut wal = FrameWal::open(&path.0, chain, limits).unwrap();
+    let frame = RawFrame {
+        source: SourceSession {
+            source_id: "source".into(),
+            session_id: "session".into(),
+        },
+        sequence: 1,
+        receive_timestamp_ms: 1,
+        protobuf: vec![0xab; limits.max_frame_bytes],
+    };
+    let cursor = wal.capture(frame.clone()).unwrap();
+    assert_eq!(wal.read(1).unwrap().frame, frame);
+    wal.checkpoint(&cursor).unwrap();
+    let mut head = wal.metadata();
+    let bytes = serde_json::to_vec(&head).unwrap();
+    assert_eq!(wal.db.get(WAL_META).unwrap().unwrap(), bytes);
+    head["checksum"] = json!(digest(&bytes));
+    assert_eq!(
+        std::fs::read(path.0.join("STREAM_HEAD")).unwrap(),
+        serde_json::to_vec(&head).unwrap()
+    );
+
+    // Match the outer digest to the damaged record. Its embedded payload
+    // digest must still be verified even when no payload is copied out.
+    let mut raw = wal.db.get(wal_key(1)).unwrap().unwrap();
+    *raw.last_mut().unwrap() ^= 1;
+    wal.db.put(wal_key(1), &raw).unwrap();
+    let proof = crate::owner_scope::CommittedWal {
+        chain: chain.into(),
+        source_id: frame.source.source_id,
+        session_id: frame.source.session_id,
+        wal_generation: wal.generation(),
+        cursor: WalCursor {
+            sequence: 1,
+            record_sha256: digest(&raw),
+        },
+        bank: BankId {
+            slot: 1,
+            bank_id: 1,
+        },
+        blockhash: "bank".into(),
+        commit_id: "owner".into(),
+        finalized_witness: None,
+    };
+    assert_eq!(wal.read(1).unwrap_err().0, "STREAM_WAL_CORRUPT");
+    assert_eq!(
+        wal.checkpoint(&proof.cursor).unwrap_err().0,
+        "STREAM_WAL_CORRUPT"
+    );
+    assert_eq!(
+        wal.commit_checkpoint(&proof).unwrap_err().0,
+        "STREAM_WAL_CORRUPT"
+    );
+    assert_eq!(wal.recovery_cursor(), cursor);
+}
+
+#[test]
+fn writable_empty_wal_recovers_missing_initial_head() {
+    let (path, limits) = wal_fixture("empty-wal-head");
     let chain = "solana:test";
     let wal = FrameWal::open(&path.0, chain, limits).unwrap();
     assert_eq!(wal.generation(), 1);

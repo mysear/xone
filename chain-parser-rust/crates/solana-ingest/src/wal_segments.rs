@@ -396,14 +396,66 @@ pub(crate) fn manifest_filename_key(filename: &str) -> Option<(&str, BankId)> {
         .then_some((session, bank))
 }
 
+// A single writer owns the active WAL until it closes for rotation. Once the
+// CAPTURED_MANIFESTS entry is durable, new files only change the child directory.
+// Retaining both open handles prevents inode reuse after removal.
+pub(crate) struct CapturedDirectories {
+    active: std::fs::File,
+    captured: std::fs::File,
+}
+
+impl CapturedDirectories {
+    #[cfg(unix)]
+    fn matches(&self, active: &Path, directory: &Path) -> Result<bool> {
+        use std::os::unix::fs::MetadataExt;
+        for (path, handle) in [(active, &self.active), (directory, &self.captured)] {
+            let entry = std::fs::symlink_metadata(path).map_err(|_| err("WAL_SEGMENT_READ"))?;
+            if !entry.is_dir() {
+                return Err(err("WAL_SEGMENT_LAYOUT"));
+            }
+            let pinned = handle.metadata().map_err(|_| err("WAL_SEGMENT_READ"))?;
+            if pinned.dev() != entry.dev() || pinned.ino() != entry.ino() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn bind(previous: Option<Self>, active: &Path, directory: &Path) -> Result<(Self, bool)> {
+        #[cfg(unix)]
+        if let Some(handles) = previous {
+            if handles.matches(active, directory)? {
+                return Ok((handles, false));
+            }
+        }
+        #[cfg(not(unix))]
+        drop(previous);
+        let open = |path: &Path| {
+            std::fs::File::open(path).map_err(|_| err("WAL_NATIVE_ARCHIVE_WRITE"))
+        };
+        let handles = Self {
+            active: open(active)?,
+            captured: open(directory)?,
+        };
+        #[cfg(unix)]
+        if !handles.matches(active, directory)? {
+            return Err(err("WAL_SEGMENT_LAYOUT"));
+        }
+        Ok((handles, true))
+    }
+}
+
 /// Preserve the verified manifest before the owner can prepare a Unit referring to it.
 pub(crate) fn persist_bank_manifest(
+    synced: &mut Option<CapturedDirectories>,
     active: &Path,
     filename: &str,
     manifest: &BankManifest,
     max_manifest_bytes: usize,
     remaining_bytes: u64,
 ) -> Result<(String, u64)> {
+    // Every failure leaves the next call responsible for the parent sync.
+    let previous = synced.take();
     let (session, bank) = manifest_filename_key(filename)
         .ok_or_else(|| err("WAL_NATIVE_MANIFEST_PATH"))?;
     if manifest.session_id != session || manifest.bank.anchor().bank != bank {
@@ -412,27 +464,44 @@ pub(crate) fn persist_bank_manifest(
     let digest = xone_domain::hash(manifest)?;
     let directory = active.join(CAPTURED_MANIFESTS);
     let destination = directory.join(filename);
-    if destination.try_exists().map_err(|_| err("WAL_SEGMENT_READ"))? {
+    let data = if destination.try_exists().map_err(|_| err("WAL_SEGMENT_READ"))? {
+        None
+    } else {
+        let data = serde_json::to_vec(manifest).map_err(|_| err("WAL_NATIVE_MANIFEST_ENCODING"))?;
+        if data.len() > max_manifest_bytes {
+            return Err(err("WAL_NATIVE_MANIFEST_LIMIT"));
+        }
+        if data.len() as u64 > remaining_bytes {
+            return Err(err("WAL_NATIVE_CAPTURE_CAPACITY"));
+        }
+        std::fs::create_dir_all(&directory).map_err(|_| err("WAL_NATIVE_ARCHIVE_WRITE"))?;
+        Some(data)
+    };
+    let (handles, sync_parent) = CapturedDirectories::bind(previous, active, &directory)?;
+    let bytes = if let Some(data) = data {
+        install_native_manifest(&directory, filename, &data)?;
+        data.len() as u64
+    } else {
         let stored: BankManifest =
             crate::bank_manifest::read_bounded(&destination, max_manifest_bytes)?;
         if xone_domain::hash(&stored)? != digest {
             return Err(err("WAL_NATIVE_MANIFEST_DIGEST"));
         }
-        sync_native_directory(&directory)?;
-        sync_native_directory(active)?;
-        return Ok((digest, 0));
+        0
+    };
+    handles.captured.sync_all().map_err(|_| err("WAL_NATIVE_ARCHIVE_WRITE"))?;
+    if sync_parent {
+        handles.active.sync_all().map_err(|_| err("WAL_NATIVE_ARCHIVE_WRITE"))?;
     }
-    let data = serde_json::to_vec(manifest).map_err(|_| err("WAL_NATIVE_MANIFEST_ENCODING"))?;
-    if data.len() > max_manifest_bytes {
-        return Err(err("WAL_NATIVE_MANIFEST_LIMIT"));
+    #[cfg(unix)]
+    if !handles.matches(active, &directory)? {
+        return Err(err("WAL_SEGMENT_LAYOUT"));
     }
-    if data.len() as u64 > remaining_bytes {
-        return Err(err("WAL_NATIVE_CAPTURE_CAPACITY"));
+    #[cfg(unix)]
+    {
+        *synced = Some(handles);
     }
-    std::fs::create_dir_all(&directory).map_err(|_| err("WAL_NATIVE_ARCHIVE_WRITE"))?;
-    write_native_manifest(&directory, filename, &data)?;
-    sync_native_directory(active)?;
-    Ok((digest, data.len() as u64))
+    Ok((digest, bytes))
 }
 
 /// Call only with a reconciled owner ledger and an exclusive chain actor.
@@ -488,13 +557,17 @@ pub(crate) fn prune_captured_manifests(active: &Path, refs: &[NativeManifestRef]
 }
 
 fn write_native_manifest(directory: &Path, filename: &str, data: &[u8]) -> Result<()> {
+    install_native_manifest(directory, filename, data)?;
+    sync_native_directory(directory)
+}
+
+fn install_native_manifest(directory: &Path, filename: &str, data: &[u8]) -> Result<()> {
     let temp = directory.join(NATIVE_MANIFEST_TEMP);
     let mut file = std::fs::File::create(&temp).map_err(|_| err("WAL_NATIVE_ARCHIVE_WRITE"))?;
     file.write_all(data)
         .and_then(|_| file.sync_all())
         .map_err(|_| err("WAL_NATIVE_ARCHIVE_WRITE"))?;
-    std::fs::rename(&temp, directory.join(filename)).map_err(|_| err("WAL_NATIVE_ARCHIVE_WRITE"))?;
-    sync_native_directory(directory)
+    std::fs::rename(&temp, directory.join(filename)).map_err(|_| err("WAL_NATIVE_ARCHIVE_WRITE"))
 }
 
 fn sync_native_directory(directory: &Path) -> Result<()> {
@@ -1063,6 +1136,78 @@ mod tests {
         assert!(active.with_extension("archives").join("third-1").exists());
     }
 
+    fn next_manifest() -> BankManifest {
+        serde_json::from_value(serde_json::json!({
+            "version":1,"chain_key":"solana:localnet","genesis_hash":"localnet",
+            "source_id":"public","session_id":"next","catalog_identity":"",
+            "parent":{"slot":9,"bank_id":9,"blockhash":"parent"},
+            "bank":{"slot":10,"bank_id":10,"blockhash":"bank"},
+            "timestamp_ms":1000,"parent_accounts":[],"expected_account_updates":0,
+            "final_versions":[],"skipped_slots":[]
+        }))
+        .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parent_sync_is_reused_only_for_the_same_live_directory_pair() {
+        let dir = Temp::new();
+        let active = dir.0.join("active");
+        let child = active.join(CAPTURED_MANIFESTS);
+        std::fs::create_dir_all(&child).unwrap();
+        let bind = |prior| CapturedDirectories::bind(prior, &active, &child).unwrap();
+        let (first, required) = bind(None);
+        assert!(required);
+        let (same, required) = bind(Some(first));
+        assert!(!required);
+        assert!(bind(None).1);
+
+        std::fs::remove_dir(&child).unwrap();
+        std::fs::create_dir(&child).unwrap();
+        let (replaced, required) = bind(Some(same));
+        assert!(required);
+
+        // Move the same child into a replacement active WAL.
+        let old = dir.0.join("old");
+        std::fs::rename(&active, &old).unwrap();
+        std::fs::create_dir(&active).unwrap();
+        std::fs::rename(old.join(CAPTURED_MANIFESTS), &child).unwrap();
+        let (moved, required) = bind(Some(replaced));
+        assert!(required);
+        let target = dir.0.join("target");
+        std::fs::rename(&child, &target).unwrap();
+        std::os::unix::fs::symlink(&target, &child).unwrap();
+        assert_eq!(
+            moved.matches(&active, &child).unwrap_err().0,
+            "WAL_SEGMENT_LAYOUT"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn manifest_failure_forgets_the_synced_parent_until_success() {
+        let dir = Temp::new();
+        let active = dir.0.join("active");
+        let filename = "next-10-10.json";
+        let manifest = next_manifest();
+        let mut synced = None;
+        let persist = |cache: &mut Option<CapturedDirectories>, remaining| {
+            persist_bank_manifest(cache, &active, filename, &manifest, 8192, remaining)
+        };
+        let (digest, bytes) = persist(&mut synced, 8192).unwrap();
+        assert!(bytes > 0 && synced.is_some());
+        assert_eq!(persist(&mut synced, 0).unwrap(), (digest, 0));
+        let child = active.join(CAPTURED_MANIFESTS);
+        std::fs::remove_dir_all(&child).unwrap();
+        assert_eq!(
+            persist(&mut synced, 0).unwrap_err().0,
+            "WAL_NATIVE_CAPTURE_CAPACITY"
+        );
+        assert!(synced.is_none());
+        assert_eq!(persist(&mut synced, bytes).unwrap().1, bytes);
+        assert!(synced.unwrap().matches(&active, &child).unwrap());
+    }
+
     #[test]
     fn interrupted_seal_reuses_the_saved_manifest_without_a_source_directory() {
         let dir = Temp::new();
@@ -1074,15 +1219,9 @@ mod tests {
 
         let second = seal(&active, "next");
         let filename = "next-10-10.json";
-        let manifest: BankManifest = serde_json::from_value(serde_json::json!({
-            "version":1,"chain_key":"solana:localnet","genesis_hash":"localnet",
-            "source_id":"public","session_id":"next","catalog_identity":"",
-            "parent":{"slot":9,"bank_id":9,"blockhash":"parent"},
-            "bank":{"slot":10,"bank_id":10,"blockhash":"bank"},
-            "timestamp_ms":1000,"parent_accounts":[],"expected_account_updates":0,
-            "final_versions":[],"skipped_slots":[]
-        })).unwrap();
-        let (sha256, bytes) = persist_bank_manifest(&active, filename, &manifest, 8192, 8192).unwrap();
+        let manifest = next_manifest();
+        let (sha256, bytes) =
+            persist_bank_manifest(&mut None, &active, filename, &manifest, 8192, 8192).unwrap();
         let refs = [NativeManifestRef {
             filename: filename.into(),
             blockhash: "bank".into(),
