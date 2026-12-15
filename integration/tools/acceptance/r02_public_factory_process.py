@@ -24,9 +24,9 @@ import urllib.parse
 import urllib.request
 
 from configuration import ROOT, config_for, rpc_operator_digest, save_config, service_command
-from current_v2_evidence import pairs as unique_json_pairs, provider_id
+from current_v2_evidence import canonical, pairs as unique_json_pairs, provider_id
 from public_evm_window import V3_QUOTERS, fact_decoder_base
-from public_rpc_smoke import pool_amount_out, rpc, rpc_reply, volatile_minimum_input
+from public_rpc_smoke import abi_words, pool_amount_out, rpc, rpc_reply, volatile_minimum_input
 from r01_public_catalog import require
 from r01_public_catalog_evm_process import free_port, read_http
 
@@ -1157,6 +1157,71 @@ def volatile_required_input(call, pool, output, sell):
     require(pool_amount_out(call, pool['id'], gross - 1, sell) < output
             <= pool_amount_out(call, pool['id'], gross, sell), 'VOLATILE_EXACT_OUT_BOUNDARY')
     return gross
+
+
+def discovered_volatile_reference(case, endpoint):
+    anchor = dict(blockHash=case.quote_hash, requireCanonical=True)
+    address = case.new_pool
+    factory = case.factory['address']
+    token0, token1 = sorted((case.base_token, case.new_token))
+    actual_factory, = abi_words(endpoint, address, '0xc45a0155', anchor, 1, read=rpc)
+    _, _, _, _, stable, first, second = abi_words(endpoint, address, '0x392f37e9', anchor, 7, read=rpc)
+    require(actual_factory == int(factory, 16) and not stable
+            and (first, second) == (int(token0, 16), int(token1, 16)), 'DISCOVERED_VOLATILE_IDENTITY')
+    pool = dict(id=address, token0=token0, token1=token1, stable=dict(expected_factory=factory))
+
+    def call(to, data):
+        return rpc(endpoint, 'eth_call', [dict(to=to, data=data), anchor])
+
+    forward = pool_amount_out(call, address, int(case.sell_amount), case.base_token)
+    reverse = pool_amount_out(call, address, forward, case.new_token)
+    require((str(forward), str(reverse)) == (case.forward_amount, case.reverse_amount),
+            'DISCOVERED_VOLATILE_PINNED_QUOTE_CHANGED')
+    return (volatile_required_input(call, pool, forward, case.base_token),
+            volatile_required_input(call, pool, reverse, case.new_token))
+
+
+def check_discovered_volatile_quotes(case, report, required_inputs):
+    snapshot = report['scope']['snapshot_ref']
+    view = hashlib.sha256(canonical(snapshot).encode()).hexdigest()
+    require(snapshot['block']['hash'] == case.quote_hash and snapshot['block']['number_or_slot'] == case.quote_height
+            and snapshot['block']['chain_key'] == case.chain, 'DISCOVERED_VOLATILE_ANCHOR')
+    directions = (
+        (case.base_token, case.new_token, case.sell_amount, case.forward_amount, report['forward']),
+        (case.new_token, case.base_token, case.forward_amount, case.reverse_amount, report['reverse']),
+    )
+    for (sell, buy, given, target, incoming), required, outgoing in zip(
+            directions, required_inputs, report['exact_out'], strict=True):
+        for kind, amount, result in (('EXACT_IN', given, incoming), ('EXACT_OUT', str(required), outgoing)):
+            require(result.get('kind') == kind and result.get('estimateOnly') is True
+                    and result.get('sellToken') == sell and result.get('buyToken') == buy
+                    and result.get('chainKey') == case.chain and result.get('snapshotRef') == snapshot
+                    and result.get('quoteViewId') == view and result.get('grossBuyAmount') == target
+                    and result.get('refund') == '0', 'DISCOVERED_VOLATILE_BINDING')
+            route, = result['routes']
+            path = route['path'] if kind == 'EXACT_IN' else route
+            edge, = path['edges']
+            require(path.get('tokens') == [sell, buy] and edge.get('pool_id') == case.new_pool
+                    and edge.get('to') == buy and edge.get('zero_for_one') is (sell < buy)
+                    and edge.get('protocol') == case.factory['version'] + '-volatile'
+                    and route.get('amount_in') == amount and route.get('amount_out') == target,
+                    'DISCOVERED_VOLATILE_ROUTE')
+            if kind == 'EXACT_IN':
+                require(result.get('sellAmount') == result.get('consumedIn') == amount
+                        and path.get('amount_in') == amount and path.get('amount_out') == target,
+                        'DISCOVERED_VOLATILE_INPUT')
+                continue
+            require(result.get('inputBudget') == result.get('maxSellAmount') == str(required * 2)
+                    and result.get('requiredSellAmount') == result.get('unusedInputBudget') == amount
+                    and result.get('buyAmount') == result.get('minBuyAmount') == target
+                    and result.get('outputSurplus') == '0' and result.get('intermediateSurplus') == {}
+                    and route.get('amounts') == [amount, target] and route.get('factory') == case.factory['address'],
+                    'DISCOVERED_VOLATILE_BUDGET')
+            hop = dict(poolId=case.new_pool, tokenIn=sell, tokenOut=buy, amountIn=amount,
+                       amountDelivered=target, inputUnit='token-atom', outputUnit='token-atom')
+            require(result.get('routeSettlements') == [
+                dict(routeIndex=0, hops=[hop], targetOutput=target, outputSurplus='0')
+            ], 'DISCOVERED_VOLATILE_SETTLEMENT')
 
 
 def v3_direct_amounts(case, quoter):
@@ -2866,6 +2931,10 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
     successor_direct = {}
     if parser_only:
         mixed = None
+    elif case.factory['version'] in ('velodrome-v2', 'aerodrome-v2'):
+        require(len(set(factory_source_hosts(reference_sources))) >= 2, 'DISCOVERED_VOLATILE_REFERENCE_SOURCES')
+        exact_out = checked_reference(case, reference_sources, discovered_volatile_reference)
+        mixed = None
     elif case.lfj_quote_inputs:
         def mixed_lfj_reference(block_case, endpoint):
             return lfj_reference(endpoint, block_case, True, include_direct=True)
@@ -3494,6 +3563,10 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
             report['exact_out'] = check_direct_exact_out(
                 router, token, case, forward['snapshotRef'], forward_amount, reverse_amount, exact_out,
             )
+            if case.factory['version'] in ('velodrome-v2', 'aerodrome-v2'):
+                check_discovered_volatile_quotes(case, report, exact_out)
+                report['quote_reference_source_count'] = len(reference_sources)
+                report['quote_reference_hosts_sha256'] = factory_source_hosts(reference_sources)
         if mixed is not None:
             report['cross_dex'] = check_cross_dex(
                 router, token, case, forward['snapshotRef'], mixed, static_token, forward['grossBuyAmount'],
@@ -3522,6 +3595,8 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
                 report['restart']['exact_out'] = check_direct_exact_out(
                     router, token, case, current, forward_amount, reverse_amount, exact_out,
                 )
+                if case.factory['version'] in ('velodrome-v2', 'aerodrome-v2'):
+                    check_discovered_volatile_quotes(case, report['restart'], exact_out)
             if direct_static_reference is not None:
                 report['restart'][static_quote_field] = check_static_pool_quotes(
                     router, token, case, current, direct_static_reference,

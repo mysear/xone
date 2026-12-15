@@ -22,10 +22,119 @@ from r02_public_factory_process import (
     factory_receipt_logs, factory_source_hosts, load_slipstream_successors, prefetch_evm_block, prefetch_receipts,
     probe_archive_digests, proxy, rpc_host_digest, rpc_request_key, slipstream_reference, refresh_provider_at_head,
     run, verify_probe_archive, with_follow_factory, LFJ_LIQUIDITY_HASH, LFJ_POOL, LFJ_TREE_SOURCES, LFJ_STATE_METHODS,
-    lfj_recorded_state, run_lfj_quote,
+    lfj_recorded_state, run_lfj_quote, discovered_volatile_reference, check_discovered_volatile_quotes,
 )
 from public_evm_window import fact_decoder_base
 from parser_pool_witness import endpoint_ids
+
+
+class DiscoveredVolatileTests(unittest.TestCase):
+    def reference(self, name, fault=None):
+        case = replace(CASES[name], sell_amount='1000', forward_amount='998', reverse_amount='332')
+        token0, token1 = sorted((case.base_token, case.new_token))
+        reserves = (1000, 2000) if token0 == case.base_token else (2000, 1000)
+        factory = case.factory['address']
+
+        def words(*values):
+            return '0x' + ''.join(f'{n:064x}' for n in values)
+
+        def read(endpoint, method, params):
+            request, anchor = params
+            self.assertEqual((endpoint, method), (case.sources[0], 'eth_call'))
+            self.assertEqual(anchor, dict(blockHash=case.quote_hash, requireCanonical=True))
+            data = request['data']
+            if data.startswith('0xcc56b2c5'):
+                self.assertEqual(request['to'], factory)
+                self.assertEqual(data[10:], words(int(case.new_pool, 16), 0)[2:])
+                return words(30)
+            self.assertEqual(request['to'], case.new_pool)
+            if data == '0xc45a0155':
+                return words(int(factory, 16) + (fault == 'factory'))
+            if data == '0x392f37e9':
+                tokens = (int(token0, 16), int(token1, 16))
+                if fault == 'order':
+                    tokens = tokens[::-1]
+                return words(1, 1, *reserves, int(fault == 'stable'), *tokens)
+            if data == '0x0902f1ac':
+                return words(*reserves, 0)
+            self.assertEqual(data[:10], '0xf140a35a')
+            amount, sell = int(data[10:74], 16), int(data[74:], 16)
+            self.assertIn(sell, (int(token0, 16), int(token1, 16)))
+            if fault == 'boundary' and amount == 998 and sell == int(case.base_token, 16):
+                return words(998)
+            original, other = reserves if sell == int(token0, 16) else reserves[::-1]
+            net = amount - amount * 30 // 10000
+            return words(net * other // (original + net))
+
+        with patch('r02_public_factory_process.rpc', side_effect=read):
+            return discovered_volatile_reference(case, case.sources[0])
+
+    def test_both_token_orders_and_minimal_inputs(self):
+        for name in ('velodrome-v2', 'aerodrome-v2'):
+            with self.subTest(name=name):
+                self.assertEqual(self.reference(name), (999, 997))
+
+    def test_identity_and_lower_boundary_rejected(self):
+        for fault in ('factory', 'stable', 'order', 'boundary'):
+            reason = 'VOLATILE_EXACT_OUT_BOUNDARY' if fault == 'boundary' else 'DISCOVERED_VOLATILE_IDENTITY'
+            with self.subTest(fault=fault), self.assertRaisesRegex(ValueError, reason):
+                self.reference('velodrome-v2', fault)
+
+    def test_discovered_quotes_require_pinned_view_direction_and_accounting(self):
+        for name in ('velodrome-v2', 'aerodrome-v2'):
+            case = replace(CASES[name], sell_amount='1000', forward_amount='998', reverse_amount='332')
+            snapshot = dict(block=dict(hash=case.quote_hash, number_or_slot=case.quote_height, chain_key=case.chain),
+                            online_generation=2)
+            view = hashlib.sha256(json.dumps(snapshot, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+            report = dict(scope=dict(snapshot_ref=snapshot), exact_out=[])
+            for key, sell, buy, given, target, amount in (
+                    ('forward', case.base_token, case.new_token, '1000', '998', '999'),
+                    ('reverse', case.new_token, case.base_token, '998', '332', '997')):
+                binding = dict(chainKey=case.chain, snapshotRef=snapshot, quoteViewId=view, estimateOnly=True,
+                               sellToken=sell, buyToken=buy, grossBuyAmount=target, refund='0')
+                edge = dict(pool_id=case.new_pool, to=buy, zero_for_one=sell < buy, protocol=name + '-volatile')
+                path = dict(tokens=[sell, buy], edges=[edge], amount_in=given, amount_out=target)
+                report[key] = dict(binding, kind='EXACT_IN', sellAmount=given, consumedIn=given,
+                                   routes=[dict(path=path, amount_in=given, amount_out=target)])
+                hop = dict(tokenIn=sell, tokenOut=buy, poolId=case.new_pool, amountIn=amount, amountDelivered=target,
+                           inputUnit='token-atom', outputUnit='token-atom')
+                route = dict(path, amount_in=amount, factory=case.factory['address'], amounts=[amount, target],
+                             edges=[edge.copy()])
+                budget = str(int(amount) * 2)
+                report['exact_out'].append(dict(
+                    binding, kind='EXACT_OUT', requiredSellAmount=amount, inputBudget=budget, maxSellAmount=budget,
+                    unusedInputBudget=amount, buyAmount=target, minBuyAmount=target, outputSurplus='0',
+                    intermediateSurplus={}, routes=[route],
+                    routeSettlements=[dict(routeIndex=0, hops=[hop], targetOutput=target, outputSurplus='0')]))
+            check_discovered_volatile_quotes(case, report, (999, 997))
+            quotes = [report['forward'], report['reverse'], *report['exact_out']]
+            for index, quote in enumerate(quotes):
+                route = quote['routes'][0]
+                path = route.get('path', route)
+                changes = [(quote, key) for key in ('kind', 'sellToken', 'buyToken', 'quoteViewId', 'snapshotRef')]
+                changes.extend((path['edges'][0], key) for key in ('to', 'protocol', 'zero_for_one'))
+                changes.extend([(route, 'amount_in'), (path, 'amount_out')])
+                if index < 2:
+                    changes.append((quote, 'consumedIn'))
+                else:
+                    changes.extend([(route, 'amounts'), (quote, 'unusedInputBudget'),
+                                    (quote['routeSettlements'][0]['hops'][0], 'amountDelivered')])
+                for obj, key in changes:
+                    with self.subTest(name=name, index=index, key=key):
+                        value = obj.pop(key)
+                        with self.assertRaisesRegex(ValueError, 'DISCOVERED_VOLATILE_'):
+                            check_discovered_volatile_quotes(case, report, (999, 997))
+                        obj[key] = value
+            for quote in quotes:
+                quote['quoteViewId'] = 'a' * 64
+            with self.assertRaisesRegex(ValueError, 'DISCOVERED_VOLATILE_BINDING'):
+                check_discovered_volatile_quotes(case, report, (999, 997))
+            for quote in quotes:
+                quote['quoteViewId'] = view
+            for key in ('inputBudget', 'maxSellAmount', 'unusedInputBudget'):
+                del quotes[3][key]
+            with self.assertRaisesRegex(ValueError, 'DISCOVERED_VOLATILE_BUDGET'):
+                check_discovered_volatile_quotes(case, report, (999, 997))
 
 
 class LFJRouterFollowerTests(unittest.TestCase):

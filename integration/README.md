@@ -1210,6 +1210,37 @@ go test -count=1 -timeout=5m -v ./internal/service -run '^TestPublicPolygonFacto
 
 自定义来源的子测试名按顺序为 `source-1` 和 `source-2`。用 `-run` 过滤掉部分来源或协议只适合诊断。核对顶层测试明确显示 `PASS`，不能只检查进程退出码。两个不同主机也不能证明部署在独立故障域。 `XONE_LFJ_MIXED_WINDOW=1` 只检查 Avalanche 混合窗口状态，顶层工厂验收标为跳过。
 
+#### Ethereum 与 OP Mainnet 逐笔回执
+
+在 `chain-parser-go` 目录运行以下命令。仅显式指定的 Alchemy 公共入口和 OP 官方入口使用 `per-tx`。第二个来源仍使用 `bulk-auto`。首源逐笔下载完整回执集，保留交易顺序、原生承诺、固定块哈希及目录重启检查。日志中的 `discovery` 是发现阶段的耗时，不包含准入和重启。
+
+```bash
+XONE_PUBLIC_EVM_FACTORY=1 \
+XONE_PUBLIC_EVM_FACTORY_RPC_1=https://eth-mainnet.g.alchemy.com/public,https://eth.drpc.org \
+go test -count=1 -timeout=35m -v ./internal/service -run '^TestPublicEthereumFactoryAdmission$'
+
+XONE_PUBLIC_EVM_FACTORY=1 \
+XONE_PUBLIC_EVM_FACTORY_RPC_10=https://mainnet.optimism.io,https://optimism.gateway.tenderly.co \
+go test -count=1 -timeout=15m -v ./internal/service -run '^TestPublic(VelodromeV2|Optimism)FactoryAdmission$'
+```
+
+公开节点可能对并行任务限流。同链工厂验收和进程联验请分开运行。要复验新发现的波动池，在仓库根目录运行以下命令。两端原合约在固定哈希上读取工厂、代币顺序、储备和费率，分别检查目标输入和少一个原子单位的输出。进程报告还会检查解析器重启前后的报价视图、路径与输入预算。
+
+```bash
+(
+  set -e
+  mkdir -p integration/artifacts/local
+  run_dir=$(mktemp -d "$PWD/integration/artifacts/local/volatile.XXXXXX")
+  (cd chain-parser-go && go build -o "$run_dir/owner" ./cmd/chain-parser)
+  for sample in velodrome-v2 aerodrome-v2; do
+    python3.11 -B integration/tools/acceptance/r02_public_factory_process.py \
+      --case "$sample" --restart-owner --parser-bin "$run_dir/owner" \
+      --router-bin "$PWD/dex-router/target/release/dex-router" \
+      --capture-directory "$run_dir/$sample"
+  done
+)
+```
+
 #### Avalanche LFJ 固定块双向报价
 
 下面的命令在仓库根目录运行，使用已经构建的 `dex-router/target/release/dex-router`。为同一次采集和回放显式启用树索引。目录校验访问官方 RPC 与 Tenderly，采集文件只记录官方 RPC 在块 29155735 的状态请求。固定块上的池状态由两个本机代理共用一份原件，缺项拒绝回放。区块头、链身份和两端原合约报价仍需要联网。

@@ -481,6 +481,40 @@ func TestFactoryRPCLfjConcurrentReads(t *testing.T) {
 	}
 }
 
+// These public endpoints support individual receipts but reject block receipts.
+// Native receipt coverage shares one HTTP timeout across the entire block.
+// Keep the per-attempt timeout and rate limit in factoryRPCClient unchanged.
+func factoryReceiptBudget(chain, endpoint string, configured bool) time.Duration {
+	if configured {
+		switch {
+		case chain == "evm:10" && endpoint == "mainnet.optimism.io":
+			return 90 * time.Second
+		case chain == "evm:1" && endpoint == "eth-mainnet.g.alchemy.com/public":
+			return 10 * time.Minute
+		}
+	}
+	return 0
+}
+
+func TestFactoryRPCReceiptBudget(t *testing.T) {
+	for _, tc := range []struct {
+		chain, endpoint string
+		configured      bool
+		want            time.Duration
+	}{
+		{"evm:10", "mainnet.optimism.io", true, 90 * time.Second},
+		{"evm:1", "eth-mainnet.g.alchemy.com/public", true, 10 * time.Minute},
+		{"evm:10", "mainnet.optimism.io", false, 0},
+		{"evm:1", "mainnet.optimism.io", true, 0},
+		{"evm:1", "eth.drpc.org", true, 0},
+		{"evm:10", "optimism.gateway.tenderly.co", true, 0},
+	} {
+		if got := factoryReceiptBudget(tc.chain, tc.endpoint, tc.configured); got != tc.want {
+			t.Fatalf("receipt budget for %s configured=%t: got %s, want %s", tc.chain, tc.configured, got, tc.want)
+		}
+	}
+}
+
 func testPublicFactoryAdmission(t *testing.T, chain, genesis string, endpoints []string, samples []publicFactorySample) {
 	t.Helper()
 	key := "XONE_PUBLIC_EVM_FACTORY_RPC_" + strings.TrimPrefix(chain, "evm:")
@@ -504,6 +538,12 @@ func testPublicFactoryAdmission(t *testing.T, chain, genesis string, endpoints [
 					var restartDelay time.Duration
 					catalogTimeout, runTimeout := 30*time.Second, 2*time.Minute
 					rpcTimeout := 10 * time.Second
+					native := nativeServiceChain(chain, genesis)
+					if budget := factoryReceiptBudget(chain, endpoint, configured); budget > 0 {
+						native.ReceiptsMode = "per-tx"
+						catalogTimeout, rpcTimeout = budget, budget
+						runTimeout = budget + 2*time.Minute
+					}
 					if sample.deployment.Lfj != nil {
 						catalogTimeout, runTimeout = 4*time.Minute, 10*time.Minute
 						rpcTimeout = 3 * time.Minute
@@ -541,7 +581,7 @@ func testPublicFactoryAdmission(t *testing.T, chain, genesis string, endpoints [
 					}
 					defer archive.Close()
 					options := CatalogRuntimeOptions{
-						Path: filepath.Join(root, "catalog"), Chain: nativeServiceChain(chain, genesis),
+						Path: filepath.Join(root, "catalog"), Chain: native,
 						Client: client, Providers: providers, Archive: archive,
 						CheckFence: func(ctx context.Context, _ CatalogFence) error { return ctx.Err() },
 						Config: config.DynamicCatalogConfig{
@@ -557,11 +597,25 @@ func testPublicFactoryAdmission(t *testing.T, chain, genesis string, endpoints [
 					if err := runtime.Begin(ctx, anchor, fence); err != nil {
 						t.Fatal("begin:", err, providers.Snapshot())
 					}
+					started := time.Now()
 					candidates, err := runtime.DiscoverHeight(ctx, namespace, anchor.Height)
+					elapsed := time.Since(started)
 					if err != nil || len(candidates) != 1 {
 						t.Fatalf("discover: %v, %v", candidates, err)
 					}
 					candidate := candidates[0]
+					raw, err := archive.Read(candidate.Raw)
+					if err != nil {
+						t.Fatal(err)
+					}
+					var proof factoryHTTPProof
+					if err := json.Unmarshal(raw, &proof); err != nil {
+						t.Fatal(err)
+					}
+					if proof.Header.Hash != anchor.Hash || len(proof.Receipts) == 0 || len(proof.Header.Transactions) != len(proof.Receipts) {
+						t.Fatal("incomplete archived factory block")
+					}
+					t.Logf("block=%d mode=%s transactions=%d receipts=%d discovery=%s", anchor.Height, native.ReceiptsMode, len(proof.Header.Transactions), len(proof.Receipts), elapsed)
 					if candidate.Pool != sample.pool || candidate.TransactionHash != sample.tx || candidate.TransactionIndex != sample.txIndex || candidate.LogIndex != sample.logIndex || candidate.Ordinal != sample.ordinal || candidate.Fee != sample.fee || candidate.TickSpacing != sample.tickSpacing || candidate.BinStep != sample.binStep {
 						t.Fatalf("unexpected candidate: %+v", candidate)
 					}
