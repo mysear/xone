@@ -12,6 +12,7 @@ use xone_control::Lease;
 pub(super) struct ScopeMaterial {
     pub chain: Chain,
     pub bank: Arc<CommittedBank>,
+    pub intermediate_parents: Vec<crate::stream::BankAnchor>,
     pub parent_account_state: Option<BankAccountState>,
     pub receipt: CapturedFrame,
     pub timestamp_ms: u64,

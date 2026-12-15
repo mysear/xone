@@ -6,6 +6,7 @@ use xone_protocol_math::work_budget::{with_traversal_budget, with_traversal_dead
 struct QuoteProgress {
     traversal: Arc<AtomicU64>,
     minimum_height: AtomicU64,
+    published: AtomicBool,
 }
 
 tokio::task_local! {
@@ -14,6 +15,10 @@ tokio::task_local! {
 
 pub(super) fn quote_traversal_counter() -> Option<Arc<AtomicU64>> {
     QUOTE_PROGRESS.try_with(|p| p.traversal.clone()).ok()
+}
+
+pub(super) fn mark_plan_published() {
+    QUOTE_PROGRESS.with(|p| p.published.store(true, Ordering::Relaxed));
 }
 
 pub(super) fn calculate_quote_traversal<T>(
@@ -476,15 +481,55 @@ impl Api {
                     {
                         return Err(err(if truncated { "BUDGET_EXHAUSTED" } else { "CHAIN_NOT_READY" }));
                     }
-                    if result.is_ok() {
-                        if retained {
-                            self.check_view(&ready)?;
-                            if self.replica.view(chain)?.reference != ready.reference {
-                                return Err(err("CHAIN_NOT_READY"));
-                            }
+                    // Cache publication, retirement and response construction can
+                    // outlive the view or plan. Fence hits and estimates here too.
+                    // Consume the marker even if a forward refresh retries.
+                    let published = progress.published.swap(false, Ordering::Relaxed);
+                    let result = result.and_then(|mut response| {
+                        let plan = response.get("quoteId").is_some();
+                        if plan {
+                            self.check_quote_prices(&response)?;
+                        }
+                        // A checkpoint may change the source and gaps without
+                        // changing the reference or invalidating its graph.
+                        let (current, now) = self.checked_current_view(&ready)?;
+                        if !admission.allows_source(&current.source) {
+                            return Err(err("TENANT_POLICY_DENIED"));
+                        }
+                        if retained && current.reference != ready.reference {
+                            return Err(err("CHAIN_NOT_READY"));
+                        }
+                        if plan
+                            && response["validity"]["expiresAtMs"].as_u64().is_none_or(|t| t <= now)
+                        {
+                            return Err(err("QUOTE_EXPIRED"));
+                        }
+                        if let Some(age) = response.get_mut("stateAgeMs") {
+                            *age = now.saturating_sub(ready.reference.block.timestamp_ms).into();
                         }
                         if Instant::now() >= deadline {
                             return Err(err("BUDGET_EXHAUSTED"));
+                        }
+                        Ok(response)
+                    });
+                    if let Ok(response) = &result {
+                        if let Some(id) = response.get("quoteId") {
+                            self.observe_successful_quote(&ready, response);
+                            if published {
+                                let event = if response["kind"] == "EXACT_OUT" {
+                                    "exact_out_quote_completed"
+                                } else {
+                                    "quote_completed"
+                                };
+                                self.logger.event("info", event, json!({
+                                    "quote_id":id, "chain_key":chain, "quote_view_id":ready.view_id,
+                                    "graph_version":ready.graph_version,
+                                    "canonical_epoch":ready.reference.canonical_epoch,
+                                    "online_generation":ready.reference.online_generation,
+                                    "economic_policy_hash":self.config.economic_hash,
+                                    "verification":response["verification"]["level"],
+                                }));
+                            }
                         }
                         return result;
                     }
@@ -767,6 +812,108 @@ mod tests {
     #[tokio::test]
     async fn cached_quote_rejects_extended_max_block() {
         assert_eq!(cached_head_check(false).await, "QUOTE_EXECUTION_BINDING_MISMATCH");
+    }
+
+    #[tokio::test]
+    async fn completed_plan_is_fenced_before_first_quote_milestones() {
+        for (change, expected) in [
+            ("barrier", "CHAIN_NOT_READY"),
+            ("floor", "CHAIN_NOT_READY"),
+            ("revoked", "SNAPSHOT_REORGED"),
+            ("expired", "QUOTE_EXPIRED"),
+            ("price", "NATIVE_VALUATION_QUOTE_PRICE_CHANGED"),
+            ("deadline", "BUDGET_EXHAUSTED"),
+        ] {
+            let mut api = single_view_api();
+            if change == "deadline" {
+                Arc::make_mut(&mut api.config).config.api.quote_timeout_ms = 20;
+            }
+            api.replica.install_baseline(snapshot(1)).unwrap();
+            let sync = &api.chain_sync[CHAIN];
+            let result = api
+                .quote_with_current_view(CHAIN, Admission::Admin, None, |view, deadline, _| {
+                    let api = &api;
+                    async move {
+                        api.check_view(&view)?;
+                        mark_plan_published();
+                        let mut expires = now_ms() + 60_000;
+                        let mut ranking = Value::Null;
+                        match change {
+                            "barrier" => sync.applying_barrier.store(true, Ordering::Release),
+                            "floor" => sync.observed_revocation_seq.store(
+                                view.reference.journal_seq,
+                                Ordering::Release,
+                            ),
+                            "revoked" => api.replica.suspend(CHAIN),
+                            "expired" => expires = now_ms(),
+                            "price" => ranking = json!({"priceBookHash":"missing-revision"}),
+                            "deadline" => tokio::time::sleep_until(deadline.into()).await,
+                            _ => unreachable!(),
+                        }
+                        Ok(json!({
+                            "quoteId":"published", "validity":{"expiresAtMs":expires},
+                            "quality":{"costRanking":ranking},
+                            "verification":{"level":"VERIFIED","success":true}
+                        }))
+                    }
+                })
+                .await;
+            assert_eq!(result.unwrap_err().0, expected, "{change}");
+            let status = api.recovery_status(CHAIN, None);
+            assert!(status["first_successful_quote_ms"].is_null(), "{change}");
+            assert!(status["first_verified_quote_ms"].is_null(), "{change}");
+        }
+    }
+
+    #[tokio::test]
+    async fn same_reference_source_refresh_requires_current_tenant_permission() {
+        let api = single_view_api();
+        let mut next = snapshot(1);
+        api.replica.install_baseline(next.clone()).unwrap();
+        let policy = xone_config::TenantPolicy {
+            auth_token: "test".into(),
+            allowed_sources: vec![next.source.clone()],
+            allowed_chains: vec![CHAIN.into()],
+            allowed_liquidity_sources: vec!["local-amm".into()],
+            allowed_modes: vec!["EXACT_IN".into()],
+            allowed_verifications: vec!["FAST".into()],
+            quote_requests_per_minute: 1,
+            quote_mode_requests_per_minute: None,
+            simulation_requests_per_minute: 1,
+        };
+        let counters = Default::default();
+        let admission = Admission::Tenant(&counters, &policy);
+        next.source = "different-owner-source".into();
+        let result = api
+            .quote_with_current_view(CHAIN, admission, None, |view, _, _| {
+                api.replica.restore_owner_checkpoint(next.clone()).unwrap();
+                assert!(view.is_valid());
+                std::future::ready(Ok(json!({"estimateOnly":true})))
+            })
+            .await;
+        assert_eq!(result.unwrap_err().0, "TENANT_POLICY_DENIED");
+    }
+
+    #[tokio::test]
+    async fn final_check_counts_valid_cache_hits_but_not_estimates() {
+        let api = single_view_api();
+        api.replica.install_baseline(snapshot(1)).unwrap();
+        for estimate in [true, false] {
+            let result = api.quote_with_current_view(CHAIN, Admission::Admin, None, |_, _, _| {
+                std::future::ready(Ok(if estimate {
+                    json!({"estimateOnly":true,"stateAgeMs":u64::MAX})
+                } else {
+                    json!({"quoteId":"hit","stateAgeMs":u64::MAX,
+                        "validity":{"expiresAtMs":now_ms() + 60_000}})
+                }))
+            })
+            .await
+            .unwrap();
+            assert!(result["stateAgeMs"].as_u64().unwrap() < u64::MAX);
+            let status = api.recovery_status(CHAIN, None);
+            assert_eq!(status["first_successful_quote_ms"].is_null(), estimate);
+            assert!(status["first_verified_quote_ms"].is_null());
+        }
     }
 
     #[tokio::test]

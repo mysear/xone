@@ -354,7 +354,6 @@ impl Api {
             if Instant::now() >= deadline {
                 return Err(err("BUDGET_EXHAUSTED"));
             }
-            self.observe_successful_quote(&cached_view, &response);
             return Ok(response);
         }
         let verified_backend = self.prepare_verified_backend(
@@ -980,14 +979,12 @@ impl Api {
                 return Err(err("BUDGET_EXHAUSTED"));
             }
             cache_gc::insert_quote(
-                &mut cache, quote_id.clone(), cached, self.quote_cache_capacity(), &request.chain_key,
+                &mut cache, quote_id, cached, self.quote_cache_capacity(), &request.chain_key,
                 |entry| (&entry.view.reference.block.chain_key, entry.expires),
             )
         };
         drop(retired);
-        self.logger.event("info", "exact_out_quote_completed", json!({"quote_id": quote_id,
-            "chain_key": request.chain_key, "quote_view_id": view.view_id, "verification": response["verification"]["level"]}));
-        self.observe_successful_quote(&view, &response);
+        state_policy::mark_plan_published();
         Ok(response)
     }
     pub(super) fn exact_out_execution(&self, id: &str) -> Result<bool> {

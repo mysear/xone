@@ -38,6 +38,10 @@ GET /internal/chains/{chain}/baseline、/status、/journal?after={seq} 提供own
 
 ## 环境配置与调试
 
+Yellowstone 首次启动、回放窗口过期或接管其他节点的 Kafka 水位时，新建历史缺口只延伸到已验证 Bank 的父槽位。父槽位之后、当前槽位之前的跳槽已由流组装器逐一验证。例如已提交槽位 100，当前槽位 104，父槽位 101，则只登记缺口 101。若父槽位是 100 且哈希一致，便没有新增缺口。与已提交终局块冲突的父引用仍会阻止发布。没有新增缺口不能单独证明来源支持回放。
+
+若首次发布前已经组装多个 Bank，每段已证明的跳槽都从新增缺口中排除。首次启动时，若组装链为 99 → 101 → 102，101 仅作为中间 Bank 保存，首次发布 102 时登记 1–99 和 101 两段缺口。若已提交水位为 100，该组装链与终局记录冲突，拒绝发布。
+
 在单链 `/status` 的 `recovery` 中查看当前合格快照的 `baseline_source`、`baseline_age_ms` 和 `bounded_tail_bytes`。对应的 Prometheus 指标为 `xone_baseline_source_info{chain,source}`、`xone_baseline_age_seconds` 和 `xone_bounded_tail_bytes`。RPC 完整读取和直接使用当前 Bank 时来源为 `CURRENT_CHAIN_STATE`，增量为零。注入快照标记为 `INJECTED_SNAPSHOT`。
 
 同一会话使用已认证的父 Bank 对齐时，来源为 `RECENT_VERIFIED_SNAPSHOT`。年龄从父 Bank 时间计算。字节数统计父回执之后到本次提交回执为止的 Yellowstone protobuf 载荷，按 WAL 游标顺序计入，排除账户全量镜像、WAL 封装和历史重放。计数不可用时省略字节数。范围身份不匹配、会话授权失效、快照过期或暂停发布时隐藏对应指标。仅恢复检查点或对账已提交游标不会建立在线基线。

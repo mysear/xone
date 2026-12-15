@@ -115,14 +115,20 @@ pub struct StreamEvidence {
 pub(super) fn check_finalized_bank_position(
     block: &BlockRef,
     parent: &BankAnchor,
+    intermediate_parents: &[BankAnchor],
     previous: &BlockRef,
 ) -> Result<()> {
-    let parent_slot = parent.bank.slot;
-    if block.number_or_slot > previous.number_or_slot
-        && (parent_slot < previous.number_or_slot
-            || (parent_slot == previous.number_or_slot && parent.blockhash != previous.hash))
-    {
-        return Err(err("STREAM_FINALIZED_PARENT_CONFLICT"));
+    if block.number_or_slot > previous.number_or_slot {
+        // The latest assembled parent at or below the floor must be that
+        // exact Bank. Otherwise the stream skipped or replaced the floor.
+        let anchor = std::iter::once(parent)
+            .chain(intermediate_parents.iter().rev())
+            .find(|anchor| anchor.bank.slot <= previous.number_or_slot);
+        if anchor.is_some_and(|anchor| {
+            anchor.bank.slot != previous.number_or_slot || anchor.blockhash != previous.hash
+        }) {
+            return Err(err("STREAM_FINALIZED_PARENT_CONFLICT"));
+        }
     }
     if block.number_or_slot < previous.number_or_slot
         || (block.number_or_slot == previous.number_or_slot && block != previous)
@@ -154,6 +160,29 @@ fn check_finalized_bank_evidence(
     Ok(())
 }
 
+// StreamAssembler proves every jump between successive parents. Keep the
+// unobserved prefix and the actual intermediate Banks until history has
+// been archived, but never schedule work for proven skipped slots.
+fn append_stream_gaps(gaps: &mut Vec<Gap>, floor: u64, material: &ScopeMaterial, reason: &str) {
+    let old_len = gaps.len();
+    for (index, anchor) in material.intermediate_parents.iter()
+        .chain(std::iter::once(&material.bank.parent))
+        .enumerate()
+    {
+        let to = anchor.bank.slot;
+        if to <= floor {
+            continue;
+        }
+        if gaps.len() > old_len {
+            if let Some(last) = gaps.last_mut().filter(|last| last.to.checked_add(1) == Some(to)) {
+                last.to = to;
+                continue;
+            }
+        }
+        gaps.push(Gap { from: if index == 0 { floor + 1 } else { to }, to, reason: reason.into() });
+    }
+}
+
 pub(super) fn reconcile_finalized_bank_floor(
     snapshot: &mut Snapshot,
     material: &ScopeMaterial,
@@ -164,7 +193,6 @@ pub(super) fn reconcile_finalized_bank_floor(
     let evidence: StreamEvidence = serde_json::from_str(&snapshot.source)
         .map_err(|_| err("STREAM_EVIDENCE_ENCODING"))?;
     let parent = &material.bank.parent;
-    let mut parent_proves_continuity = false;
     if let Ok(previous) = serde_json::from_str::<StreamEvidence>(committed_source) {
         check_finalized_bank_evidence(
             evidence.catalog_revision,
@@ -179,7 +207,6 @@ pub(super) fn reconcile_finalized_bank_floor(
                 .filter(|(old, new)| old.scope_sha256 == new.scope_sha256)
             {
                 check_parent_state(Some(floor), Some(old), None, parent, new)?;
-                parent_proves_continuity = true;
             }
         }
     }
@@ -188,18 +215,14 @@ pub(super) fn reconcile_finalized_bank_floor(
     }
 
     // This candidate was built against a different disk watermark. Inherit
-    // canonical gaps from the verified Kafka Unit. A matching direct parent
-    // and its account state also prove continuity across skipped slots.
+    // canonical gaps from the verified Kafka Unit.
     snapshot.history_gaps = committed_gaps.to_vec();
-    let from = floor.block.number_or_slot.saturating_add(1);
-    let to = snapshot.reference.block.number_or_slot.saturating_sub(1);
-    if !parent_proves_continuity && from <= to {
-        snapshot.history_gaps.push(Gap {
-            from,
-            to,
-            reason: "HEAD_FIRST_SOURCE_SESSION_CONTINUITY_UNPROVEN".into(),
-        });
-    }
+    append_stream_gaps(
+        &mut snapshot.history_gaps,
+        floor.block.number_or_slot,
+        material,
+        "HEAD_FIRST_SOURCE_SESSION_CONTINUITY_UNPROVEN",
+    );
     Ok(())
 }
 
@@ -1093,6 +1116,7 @@ impl Parser {
             let mut assembly_scope = std::collections::BTreeSet::new();
             let mut proofs = BTreeMap::<BankId, PendingBank>::new();
             let mut intermediate_manifests = Vec::<crate::owner_scope::NativeManifestRef>::new();
+            let mut intermediate_parents = Vec::new();
             let mut published_in_session = false;
             // Count only projected receipt payloads, once in cursor order. Frames
             // buffered during manifest I/O are counted on drain, not on capture.
@@ -1756,6 +1780,7 @@ impl Parser {
                     if replay_waits_for_fresh_bank || !a.ready()
                         || finalized_notices.last_key_value().is_some_and(|(&slot, _)| slot > committed.bank.slot)
                     {
+                        intermediate_parents.push(committed.parent.clone());
                         intermediate_manifests.push(crate::owner_scope::NativeManifestRef {
                             filename,
                             blockhash: committed.blockhash,
@@ -1827,7 +1852,7 @@ impl Parser {
                         require_fresh(self, chain, block.timestamp_ms)?;
                         let state = bank_account_state(&committed.accounts, || check_account_state_stop(stop))?;
                         let opened = self.check_native_bank_floor(
-                            chain, &block, &committed.parent, |floor, source| {
+                            chain, &block, &committed.parent, &intermediate_parents, |floor, source| {
                                 if let Ok(previous) = serde_json::from_str::<StreamEvidence>(source) {
                                     check_finalized_bank_evidence(
                                         catalog.revision, &operator_identity, Some(&state), &previous,
@@ -1864,6 +1889,7 @@ impl Parser {
                                 }
                             }
                         }
+                        intermediate_parents.push(committed.parent.clone());
                         intermediate_manifests.push(crate::owner_scope::NativeManifestRef {
                             filename,
                             blockhash: committed.blockhash,
@@ -1883,7 +1909,9 @@ impl Parser {
                         continue;
                     }
                     let full=Arc::new(committed);
-                    let material=ScopeMaterial{chain:admitted.clone(),bank:full,parent_account_state,receipt:record.clone(),timestamp_ms:proof.manifest.timestamp_ms,source:String::new(),session_payload_bytes};
+                    let material=ScopeMaterial{chain:admitted.clone(),bank:full,
+                        intermediate_parents: std::mem::take(&mut intermediate_parents),
+                        parent_account_state,receipt:record.clone(),timestamp_ms:proof.manifest.timestamp_ms,source:String::new(),session_payload_bytes};
                     let subset=Self::bank_subset(&material,&target)?;
                     let mut snapshot = crate::manifest_recovery::restore_snapshot(
                         &target,
@@ -1930,7 +1958,9 @@ impl Parser {
                             .map_err(|_| err("STATE_LOCK_POISONED"))?;
                         let previous = store.previous();
                         if let Some(previous) = &previous {
-                            check_finalized_bank_position(&snapshot.reference.block, &material.bank.parent, &previous.block)?;
+                            check_finalized_bank_position(
+                                &snapshot.reference.block, &material.bank.parent, &material.intermediate_parents, &previous.block,
+                            )?;
                         }
                         let durable = store.persisted_snapshot()?;
                         let durable_evidence = durable.as_ref().and_then(|previous| {
@@ -1969,27 +1999,20 @@ impl Parser {
                                 // replay anchor, including complete intermediate
                                 // banks that could not reopen quotes by themselves.
                                 replay_sufficient = true;
-                            } else if let Some(old) = previous {
-                                let from = old.block.number_or_slot.saturating_add(1);
-                                let to = snapshot.reference.block.number_or_slot.saturating_sub(1);
-                                if from <= to {
-                                    snapshot.history_gaps.push(Gap {
-                                        from,
-                                        to,
-                                        reason: if replay_expired {
-                                            "HEAD_FIRST_YELLOWSTONE_REPLAY_EXPIRED"
-                                        } else {
-                                            "HEAD_FIRST_SOURCE_SESSION_CONTINUITY_UNPROVEN"
-                                        }
-                                        .into(),
-                                    });
-                                }
-                            } else if snapshot.reference.block.number_or_slot > 1 {
-                                snapshot.history_gaps.push(Gap {
-                                    from: 1,
-                                    to: snapshot.reference.block.number_or_slot - 1,
-                                    reason: "HEAD_FIRST_CURRENT_BANK_BASELINE".into(),
-                                });
+                            } else {
+                                let reason = if previous.is_none() {
+                                    "HEAD_FIRST_CURRENT_BANK_BASELINE"
+                                } else if replay_expired {
+                                    "HEAD_FIRST_YELLOWSTONE_REPLAY_EXPIRED"
+                                } else {
+                                    "HEAD_FIRST_SOURCE_SESSION_CONTINUITY_UNPROVEN"
+                                };
+                                append_stream_gaps(
+                                    &mut snapshot.history_gaps,
+                                    previous.as_ref().map_or(0, |old| old.block.number_or_slot),
+                                    &material,
+                                    reason,
+                                );
                             }
                         }
                     }
@@ -2376,6 +2399,49 @@ pub(super) fn read_optional_token(parser: &Parser, source: &YellowstoneSourceCon
         return Err(err("YELLOWSTONE_TOKEN_FILE"));
     }
     Ok(Some(value.into()))
+}
+
+#[cfg(test)]
+#[test]
+fn a_skip_proof_cannot_cross_or_replace_a_finalized_bank() {
+    let previous = BlockRef {
+        chain_key: "solana:localnet".into(),
+        number_or_slot: 100,
+        hash: "finalized".into(),
+        parent_hash: "earlier".into(),
+        timestamp_ms: 1000,
+    };
+    for (slot, hash) in [(99, "earlier"), (100, "fork"), (100, "finalized")] {
+        let parent = BankAnchor {
+            bank: BankId { slot, bank_id: 7 },
+            blockhash: hash.into(),
+        };
+        let block = BlockRef {
+            number_or_slot: 103,
+            hash: "next".into(),
+            parent_hash: parent.blockhash.clone(),
+            timestamp_ms: 2200,
+            ..previous.clone()
+        };
+        let result = check_finalized_bank_position(&block, &parent, &[], &previous);
+        let later = BankAnchor {
+            bank: BankId { slot: 102, bank_id: 9 },
+            blockhash: "later".into(),
+        };
+        let with_intermediate = check_finalized_bank_position(
+            &BlockRef { parent_hash: later.blockhash.clone(), ..block },
+            &later,
+            std::slice::from_ref(&parent),
+            &previous,
+        );
+        if hash == "finalized" {
+            result.unwrap();
+            with_intermediate.unwrap();
+        } else {
+            assert_eq!(result.unwrap_err().0, "STREAM_FINALIZED_PARENT_CONFLICT");
+            assert_eq!(with_intermediate.unwrap_err().0, "STREAM_FINALIZED_PARENT_CONFLICT");
+        }
+    }
 }
 
 #[cfg(test)]

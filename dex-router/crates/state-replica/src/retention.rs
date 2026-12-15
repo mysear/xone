@@ -127,7 +127,6 @@ impl QuoteView {
             &self.history_gaps,
             &self.history_gap_archive,
             &self.protocol_views,
-            &self.applied_fact_digest,
         ))?);
         Ok(Arc::new(self))
     }

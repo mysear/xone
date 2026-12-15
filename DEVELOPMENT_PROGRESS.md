@@ -10,9 +10,9 @@
 
 ### 开发、集中测试与真实兑换的顺序（2026-12-15）
 
-当前按[设计 §24.1](XONE_SYSTEM_DESIGN.md#241-阶段划分) 复核第 1、2 阶段，以代码缺口为先。解析第 148 轮后，首批八链中七条 EVM 链的 13 个组合已有主网解析窗口记录，Solana 三个组合待同节点现场验收。最佳兑换量第 86 轮补齐双向候选裁剪时对可合并 V2 首尾路线的保护，交接策略更新至 `/212`。两阶段均有历史测试记录，本轮尚未进行集中测试，均未通过完整设计验收。此前据本地交接提前开展的第 3 阶段工作保留为局部验证记录。
+当前按[设计 §24.1](XONE_SYSTEM_DESIGN.md#241-阶段划分) 复核第 1、2 阶段，已完成首批 8 链 16 组合的解析与计算主流程代码核对。解析第 149 轮后，首批八链中七条 EVM 链的 13 个组合已有主网解析窗口记录，Solana 三个组合待同节点现场验收。最佳兑换量第 87 轮复核报价返回前的视图、来源与有效期，交接沿用 `/212`。两阶段均有历史测试记录，进入同一提交的集中测试与修复阶段，均未通过完整设计验收。此前据本地交接提前开展的第 3 阶段工作保留为局部验证记录。
 
-1. 并行补齐区块解析和最佳兑换量计算的代码，逐轮清理无效逻辑，完成编译和静态复审，连同已有未提交改动提交并推送到 `origin/main`。此阶段不运行功能测试或回归。
+1. 已按首批范围并行补齐区块解析和最佳兑换量计算的代码，逐轮清理无效逻辑，完成编译和静态复审，连同已有未提交改动提交并推送到 `origin/main`。开发阶段未运行功能测试或回归。
 2. 两部分代码全部完成后，统一测试和修复。先核对解析快照、范围和恢复证据，再用同一版本复验报价、逐腿收付、小图穷举、共享池、预算及净成本排序。统一补齐主网原件、跨节点、独立故障域和八链同窗验收，缺失的历史报告重新生成。
 3. 前两部分测试通过后，使用计算结果完成真实兑换代码和测试。生产准入保持关闭。
 
@@ -27,6 +27,19 @@
 [`planned_protocols`](integration/config/chain-targets.json) 定义首批必须验收的 8 条链和 16 个组合。阶段退出同时要求完成设计中归属本阶段的工作包和验收项，共用工作包在首次依赖时完成当前阶段所需部分。 [设计工作包](XONE_SYSTEM_DESIGN.md#28-实施工作包与交付验收)
 
 下表阶段编号表示业务模块。开发优先级以上述顺序为准。开发期间由负责人协调并行开发和静态复审，进入集中测试后由验收工程师独立复验，现场使用同一发布构建。
+
+#### 前两阶段代码与验收对照（2026-12-15）
+
+按 §28.2 将共用工作包拆到实际调用路径。下表列出本轮核对的入口和仍需验证的行为，运行结果以同一提交的集中验收为准。
+
+| 工作包 | 生产代码入口 | 仍需取得的证据 |
+|---|---|---|
+| WP04–05、WP18 | [来源能力](chain-parser-go/internal/service/provider_runtime.go)、[完整块暂存](chain-parser-go/internal/service/staging.go)、[分链有序处理](chain-parser-go/internal/service/chain_actor.go) | 七链同版窗口、备用来源切换、整块失败隔离及历史原件 |
+| WP06–08、WP24 | [事务提交](chain-parser-go/internal/journal/kafka.go)、[状态应用](chain-parser-go/internal/reducer/store.go)、[重组屏障](chain-parser-go/internal/service/reorg.go)、[基线对齐](chain-parser-go/internal/service/committed_baseline.go) | 提交中断、旧主隔离、跨块复算、长停机与历史队列隔离 |
+| WP20、WP24 | [Solana 流与 Bank](chain-parser-rust/crates/solana-ingest/src/normal_stream.rs)、[持久化与接管](chain-parser-rust/crates/solana-ingest/src/service.rs) | 同节点 Bank、独立 finalized 见证、跳槽、范围交接及跨节点共享卷 |
+| WP09、WP17、WP23 | [Router 消费与恢复](dex-router/crates/quote-api/src/lib.rs)、[版本化副本](dex-router/crates/state-replica/src/lib.rs)、[双区清单](deploy/kubernetes/README.md) | 同序号冲突、撤权与恢复、慢请求持有旧图的内存上限及独立故障域演练 |
+| WP10–13、WP18、WP20 | [双向公式](dex-router/crates/protocol-math/src/lib.rs)、[候选图](dex-router/crates/routing/src/lib.rs)、[分配搜索](dex-router/crates/optimizer/src/search.rs)、[费用比较](dex-router/crates/quote-api/src/candidate_costs.rs) | 64 格原协议差分、逐腿复算、小图穷举、共享池顺序及含费用的路线排序 |
+| WP14、WP16 | [计划绑定](dex-router/crates/quote-api/src/execution_binding.rs)、[响应策略](dex-router/crates/quote-api/src/state_policy.rs)、[报价指标](dex-router/crates/quote-api/src/quote_metrics.rs) | 同一视图的调用者、收款者、限额、时效、缓存命中、价格更替与预算截断 |
 
 #### 解析代码复核（2026-12-12）
 
@@ -1378,6 +1391,12 @@ Router 统计检查点后的 Kafka 帧载荷。有限追赶遇到新基线提交
 
 [EVM 接管窗口](chain-parser-go/internal/chain/evm/recovery_window.go) 将按块解码的事实和解码版本交给[常规状态校验](chain-parser-go/internal/reducer/liquidity_transition.go)，以旧提交为父状态校验至当前基线。覆盖适用池的 V2 储备变化、累计价格和 V3 跨 tick 流动性。Trident 按区块顺序采用最后一次 Sync，避免跨块比较重新编号的日志序号。校验冲突阻止发布，中间块仍不作为补齐历史的证据。
 
+### 解析阶段第一百四十九轮（2026-12-15）
+
+[Solana 流恢复](chain-parser-rust/crates/solana-ingest/src/normal_stream.rs) 依据已验证的中间 Bank 和最终 Bank 的父锚点 确定历史缺口上界。首启、回放过期与 Kafka 水位接管均排除已经证明跳过的 slot，未观察到的父块保留在缺口内。发生终局父块冲突时仍拒绝发布。 例如首启 99→101→102 时只登记 1–99 和尚未归档的 101。若已提交终局水位为 100，这段跳槽证明与水位冲突，拒绝发布。
+
+[Router 副本](dex-router/crates/state-replica/src/lib.rs) 将提交类型和事实摘要保留在分链发布状态内。暂停后从同一游标恢复仍能识别冲突。冷检查点缺少原始事实，首次匹配的有效提交只绑定本次观察。冲突撤销旧视图，恢复需要更新的检查点。
+
 **最佳兑换量代码复核**　WP12 第 4 项的候选费用比较已接入可计价的本地 EVM 路径。§13.3 的费用预估路径上限和预算分配已纳入策略版本。后续集中验证需覆盖同跳数不同费用、价格缺失、拆单容量、预算耗尽及整单计划哈希复用。
 
 ### 最佳兑换量第一轮（2026-12-12）
@@ -2133,6 +2152,12 @@ Go 解析器、Rust 解析器及 Router 的生产入口均已本地编译通过�
 交接策略更新至 `/212`，使用 V44、V69。保留 `/211` 及更早已支持版本的独立校验规则。集中测试需覆盖首尾共享、直达兜底、保护位冲突、禁用拆单、过期和异版交接。
 
 本轮 Go 解析器和 Router 正常入口编译通过，8 份 Python 文件和前端交接脚本通过语法检查。独立代码复审与静态验收未发现本轮阻塞项。已新增回归用例源码，未运行功能测试或回放。
+
+### 最佳兑换量第八十七轮（2026-12-15）
+
+依 §15.5 统一[最终响应检查](dex-router/crates/quote-api/src/state_policy.rs)。新报价、缓存命中和免地址估算返回前都核对当前来源授权、快照、撤销水位、状态年龄与请求截止点。有报价编号的结果另核对价格发布身份和计划期限。首次成功报价指标只在带编号的报价通过检查后记录。ExactIn 响应复制移到缓存锁外。
+
+本轮 Rust 解析器与 Router 正常入口编译通过。独立复审核出首个发布时间点之前的中间 Bank 也需参与跳槽判断，已修复并由复审和静态验收双方确认。按 §24.1 和 §28.2 分别复核首批解析、报价代码后，进入同一提交的集中验证。现场原件及完整验收仍列为待办，真实兑换开发继续暂停。
 
 ### 真实兑换第一轮（2026-12-13）
 

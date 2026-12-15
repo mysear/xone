@@ -624,6 +624,9 @@ impl Api {
             && now.saturating_sub(timestamp) <= self.config.config.baseline_age_ms(chain)
     }
     fn check_view(&self, v: &QuoteView) -> Result<()> {
+        self.checked_current_view(v).map(drop)
+    }
+    fn checked_current_view(&self, v: &QuoteView) -> Result<(Arc<QuoteView>, u64)> {
         if !v.is_valid() {
             return Err(err("SNAPSHOT_REORGED"));
         }
@@ -664,7 +667,7 @@ impl Api {
         if current.reference == v.reference {
             self.observe_qualified_view(v);
         }
-        Ok(())
+        Ok((current, now))
     }
     fn cors_layer(&self) -> CorsLayer {
         let origins = if self.config.config.api.cors_allowed_origins.is_empty() {
@@ -928,7 +931,6 @@ impl Api {
             if Instant::now() >= deadline {
                 return Err(err("BUDGET_EXHAUSTED"));
             }
-            self.observe_successful_quote(&cached_view, &response);
             return Ok(response);
         }
         let verified_backend = self.prepare_verified_backend(
@@ -1489,23 +1491,22 @@ impl Api {
         if solana_costs {
             self.check_quote_prices(&cached.response)?;
         }
+        let response = cached.response.clone();
         let mut cache = self.cache.lock().map_err(|_| err("CACHE_LOCK"))?;
         self.check_view(&view)?;
         if expires <= now_ms() {
             return Err(err("QUOTE_EXPIRED"));
         }
-        let response = cached.response.clone();
         if Instant::now() >= deadline {
             return Err(err("BUDGET_EXHAUSTED"));
         }
         let retired = cache_gc::insert_quote(
-            &mut cache, quote_id.clone(), cached, self.quote_cache_capacity(), &request.chain_key,
+            &mut cache, quote_id, cached, self.quote_cache_capacity(), &request.chain_key,
             |entry| (&entry.view.reference.block.chain_key, entry.expires),
         );
         drop(cache);
         drop(retired);
-        self.logger.event("info","quote_completed",json!({"quote_id":quote_id,"chain_key":request.chain_key,"quote_view_id":view.view_id,"graph_version":view.graph_version,"canonical_epoch":view.reference.canonical_epoch,"online_generation":view.reference.online_generation,"economic_policy_hash":self.config.economic_hash,"verification":response["verification"]["level"]}));
-        self.observe_successful_quote(&view, &response);
+        state_policy::mark_plan_published();
         Ok(response)
     }
     pub async fn reload_native_prices(&self) -> Result<Value> {

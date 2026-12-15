@@ -29,7 +29,6 @@ pub struct QuoteView {
     pub protocol_views: BTreeMap<String, ProtocolQuoteView>,
     valid: Arc<AtomicBool>,
     journal_conflict: Arc<AtomicBool>,
-    applied_fact_digest: Option<String>,
     estimated: retention::ViewSize,
 }
 /// A reader can release its view budget while retaining proof of a continuous
@@ -117,9 +116,18 @@ struct Owner {
     assignment: u64,
     // Serialize writers (including suspension) per chain. Readers never
     // acquire this lock. Lock order: publisher, views, reorgs.
-    publisher: Mutex<Option<RecoveryFloor>>,
+    publisher: Mutex<Publisher>,
     #[cfg(test)]
     on_build: Option<Box<dyn Fn() -> Result<()> + Send + Sync>>,
+}
+
+#[derive(Default)]
+struct Publisher {
+    pending: Option<RecoveryFloor>,
+    // The checkpoint carries the pool bank, but not the journal kind or
+    // normalized facts. Remember the binding for this cursor across local
+    // suspensions without retaining a revoked QuoteView.
+    applied_fact_digest: Option<String>,
 }
 
 // The latest observed supersession is a lower bound on recovery, never a
@@ -212,7 +220,7 @@ impl Replica {
                         Owner {
                             service,
                             assignment,
-                            publisher: Mutex::new(None),
+                            publisher: Mutex::default(),
                             #[cfg(test)]
                             on_build: None,
                         },
@@ -383,11 +391,11 @@ impl Replica {
         self.validate_scope(&s.reference, &s.pools)?;
         let chain = &s.reference.block.chain_key;
         let owner = &self.owners[chain];
-        let mut pending = owner
+        let mut publisher = owner
             .publisher
             .lock()
             .map_err(|_| err("STATE_LOCK_POISONED"))?;
-        if let Some(floor) = pending.as_ref() {
+        if let Some(floor) = publisher.pending.as_ref() {
             floor.check(&s)?;
         }
         if let Some(begin) = self.barrier(chain)? {
@@ -452,13 +460,13 @@ impl Replica {
         // An authoritative baseline can supersede a branch or scope
         // without a preceding journal barrier. Once its ancestry checks
         // pass, the old handles must stay revoked even if staging fails.
-        if pending.is_some()
+        if publisher.pending.is_some()
             || previous.is_some_and(|old| {
                 s.reference.canonical_epoch > old.reference.canonical_epoch
                     || scope_changed(&old.reference, &s.reference)
             })
         {
-            RecoveryFloor::revoke(&mut pending, previous, &s)?;
+            RecoveryFloor::revoke(&mut publisher.pending, previous, &s)?;
         }
         #[cfg(test)]
         if let Some(hook) = &owner.on_build {
@@ -474,7 +482,7 @@ impl Replica {
         if graph.adjacency.is_empty() {
             // Even a first baseline can establish that an older funded
             // snapshot is no longer authoritative.
-            RecoveryFloor::revoke(&mut pending, previous, &s)?;
+            RecoveryFloor::revoke(&mut publisher.pending, previous, &s)?;
             return Err(err("NO_QUOTE_CAPABLE_SCOPE"));
         }
         let graph_version = previous
@@ -503,12 +511,14 @@ impl Replica {
             history_gap_archive: s.history_gap_archive,
             valid,
             journal_conflict: Arc::new(AtomicBool::new(false)),
-            applied_fact_digest: None,
             estimated: Default::default(),
         }
         .shared(previous)?;
         self.publish(view, true)?;
-        *pending = None;
+        if previous.is_none_or(|old| old.reference != s.reference) {
+            publisher.applied_fact_digest = None;
+        }
+        publisher.pending = None;
         Ok(())
     }
     pub fn apply(&self, r: Record) -> Result<()> {
@@ -528,11 +538,11 @@ impl Replica {
             .owners
             .get(chain)
             .ok_or_else(|| err("BASELINE_REQUIRED"))?;
-        let pending = owner
+        let mut publisher = owner
             .publisher
             .lock()
             .map_err(|_| err("STATE_LOCK_POISONED"))?;
-        if pending.is_some() {
+        if publisher.pending.is_some() {
             return Err(err("REANCHOR_REQUIRED"));
         }
         let head = self.head(chain)?.ok_or_else(|| err("BASELINE_REQUIRED"))?;
@@ -602,22 +612,29 @@ impl Replica {
                 }
             }
         } else {
-            if r.reference.journal_seq == old.reference.journal_seq
-                && (r.kind == "BLOCK_COMMIT" || r.kind == "REORG_COMMIT")
-            {
-                if r.reference != old.reference || r.pools != *old.pools {
+            if r.reference.journal_seq == old.reference.journal_seq {
+                if !matches!(r.kind.as_str(), "BLOCK_COMMIT" | "REORG_COMMIT")
+                    || r.reference != old.reference
+                    || r.pools != *old.pools
+                {
+                    old.fence_journal_conflict();
+                    return Err(err("DUPLICATE_CONTENT_CONFLICT"));
+                }
+                let digest = hash(&(&r.kind, &r.normalized_facts))?;
+                if publisher
+                    .applied_fact_digest
+                    .as_ref()
+                    .is_some_and(|expected| *expected != digest)
+                {
                     old.fence_journal_conflict();
                     return Err(err("DUPLICATE_CONTENT_CONFLICT"));
                 }
                 if !old.is_valid() {
                     return Err(err("REANCHOR_REQUIRED"));
                 }
-                if let Some(expected) = &old.applied_fact_digest {
-                    if hash(&(&r.kind, &r.normalized_facts))? != *expected {
-                        old.fence_journal_conflict();
-                        return Err(err("DUPLICATE_CONTENT_CONFLICT"));
-                    }
-                }
+                // Only a validated duplicate on a live checkpoint may bind
+                // an unknown digest. Suspended views still detect conflicts.
+                publisher.applied_fact_digest.get_or_insert(digest);
                 return Ok(());
             }
             if r.reference.journal_seq
@@ -731,10 +748,11 @@ impl Replica {
             history_gap_archive: old.history_gap_archive.clone(),
             valid,
             journal_conflict: Arc::new(AtomicBool::new(false)),
-            applied_fact_digest: Some(applied_fact_digest),
             estimated: Default::default(),
         }
         .shared(Some(old))?;
-        self.publish(next, invalidate_old)
+        self.publish(next, invalidate_old)?;
+        publisher.applied_fact_digest = Some(applied_fact_digest);
+        Ok(())
     }
 }

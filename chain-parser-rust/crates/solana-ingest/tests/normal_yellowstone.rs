@@ -2035,6 +2035,45 @@ async fn reconnect_rejects_conflicting_parent_accounts_even_with_matching_bank_h
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn head_first_excludes_proven_skips_but_keeps_an_unobserved_parent() {
+    let mut h = Harness::new().await;
+    let parser = Parser::new(h.cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    let (url, http) = api(&parser).await;
+    let mut expected = vec![json!({
+        "from": 1, "to": 99, "reason": "HEAD_FIRST_CURRENT_BANK_BASELINE"
+    })];
+    for (slot, parent) in [(101, 99), (103, 101), (106, 104)] {
+        let connection = h.connection().await;
+        assert_eq!(connection.request.from_slot, None);
+        let mut manifest = h.manifest(&connection, slot);
+        manifest.parent = h.manifest(&connection, parent + 1).parent;
+        manifest.skipped_slots = (parent + 1..slot).collect();
+        for account in &mut manifest.parent_accounts {
+            account.write_slot = parent;
+            account.write_bank_id = parent + 100;
+            account.write_version = parent - 98;
+        }
+        h.save_manifest(&manifest);
+        h.send_block_from(&connection, slot, parent, true).await;
+        wait(&parser, |s| s.phase == "LIVE" && s.published_bank_slot == Some(slot)).await;
+        let status = parser.stream_status("solana:localnet").unwrap();
+        assert!(!status.replay_sufficient);
+        if slot == 106 {
+            expected.push(json!({
+                "from": 104, "to": 104, "reason": "HEAD_FIRST_YELLOWSTONE_REPLAY_EXPIRED"
+            }));
+        }
+        let snapshot: Value = baseline(&url).await.json().await.unwrap();
+        assert_eq!(snapshot["history_gaps"], json!(expected));
+        // The server cannot replay from slot + 1 on the next connection.
+        h.replay_floor.store(slot + 2, Ordering::SeqCst);
+    }
+    parser.close().await;
+    http.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn later_skip_manifest_does_not_interrupt_a_pending_parent_bank() {
     let mut h = Harness::new().await;
     let parser = Parser::new(h.cfg.clone()).unwrap();
@@ -2470,6 +2509,12 @@ async fn head_first_keeps_the_session_through_expired_direct_and_buffered_banks(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn head_first_assembles_a_buffered_bank_while_the_latest_manifest_is_missing() {
+    for parent in [100, 99] {
+        check_buffered_head_first(parent).await;
+    }
+}
+
+async fn check_buffered_head_first(parent: u64) {
     let mut h = Harness::new().await;
     let cfg = h.cfg.config.yellowstone.get_mut("solana:localnet").unwrap();
     cfg.connect_timeout_ms = 2_000;
@@ -2480,13 +2525,18 @@ async fn head_first_assembles_a_buffered_bank_while_the_latest_manifest_is_missi
     let c = h.connection().await;
     assert_eq!(c.request.from_slot, None);
 
-    h.send_block(&c, 100, true).await;
+    h.send_block(&c, parent, true).await;
     wait(&parser, |s| s.phase == "AWAITING_NATIVE_MANIFEST").await;
-    h.send_block(&c, 101, true).await;
+    h.send_block_from(&c, 101, parent, true).await;
     h.send_block(&c, 102, true).await;
     wait(&parser, |s| s.captured_cursor == 6 && s.buffered_frames == 5).await;
 
-    h.save_manifest(&h.manifest(&c, 101));
+    let mut bank = h.manifest(&c, 101);
+    let anchor = h.manifest(&c, parent + 1);
+    bank.parent = anchor.parent;
+    bank.parent_accounts = anchor.parent_accounts;
+    bank.skipped_slots = (parent + 1..101).collect();
+    h.save_manifest(&bank);
     wait(&parser, |s| {
         s.complete_bank_slot == Some(101)
             && s.received_bank_slot == Some(102)
@@ -2510,6 +2560,16 @@ async fn head_first_assembles_a_buffered_bank_while_the_latest_manifest_is_missi
     let intermediate = evidence["intermediate_manifests"].as_array().unwrap();
     assert_eq!(intermediate.len(), 1);
     assert_eq!(intermediate[0]["blockhash"], blockhash(101));
+    let reason = "HEAD_FIRST_CURRENT_BANK_BASELINE";
+    let expected = if parent == 99 {
+        json!([
+            {"from": 1, "to": 99, "reason": reason},
+            {"from": 101, "to": 101, "reason": reason}
+        ])
+    } else {
+        json!([{"from": 1, "to": 101, "reason": reason}])
+    };
+    assert_eq!(snapshot["history_gaps"], expected);
     parser.close().await;
     http.close().await;
 }

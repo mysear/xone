@@ -844,6 +844,7 @@ impl Parser {
         chain: &Chain,
         block: &BlockRef,
         parent: &crate::stream::BankAnchor,
+        intermediate_parents: &[crate::stream::BankAnchor],
         verify_evidence: impl FnOnce(&SnapshotRef, &str) -> Result<()>,
     ) -> Result<bool> {
         let Some(pg) = self.control.get() else {
@@ -859,7 +860,7 @@ impl Parser {
             return Err(err("LEASE_EXPIRED_OR_FENCED"));
         }
         if let Some(floor) = active.committed_floor() {
-            normal_stream::check_finalized_bank_position(block, parent, &floor.block)?;
+            normal_stream::check_finalized_bank_position(block, parent, intermediate_parents, &floor.block)?;
             if let Some((source, _, archive)) = active.committed_floor_evidence() {
                 if let Some(archive) = archive {
                     self.stores[&chain.key]
@@ -992,7 +993,9 @@ impl Parser {
                 }
                 if let Some(material) = &scope {
                     let parent = &material.bank.parent;
-                    normal_stream::check_finalized_bank_position(&snapshot.reference.block, parent, &floor.block)?;
+                    normal_stream::check_finalized_bank_position(
+                        &snapshot.reference.block, parent, &material.intermediate_parents, &floor.block,
+                    )?;
                     if let Some((source, gaps, _)) = active.committed_floor_evidence() {
                         let local = self.stores[&chain.key]
                             .lock()

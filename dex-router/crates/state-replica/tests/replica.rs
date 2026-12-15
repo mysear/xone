@@ -165,6 +165,41 @@ fn writer_handoff_fences_old_records_but_revokes_ancestors_only_at_a_barrier() {
 }
 
 #[test]
+fn checkpoint_replay_binds_only_valid_deliveries_and_fences_kind_conflicts() {
+    let s = snapshot();
+    let chain = s.reference.block.chain_key.as_str();
+    for conflict in ["REORG_COMMIT", "REORG_BEGIN", "ONLINE_SCOPE_REVOKED"] {
+        let r = Replica::new(vec![(chain.into(), "chain-parser-go".into(), 1)]);
+        r.restore_owner_checkpoint(s.clone()).unwrap();
+        let old = r.view(chain).unwrap();
+        let mut malformed = record(&s, conflict);
+        malformed.payload_hash.clear();
+        assert_eq!(r.apply(malformed).unwrap_err().0, "PAYLOAD_HASH_MISMATCH");
+        assert!(old.is_valid());
+        r.suspend(chain);
+        assert_eq!(
+            r.apply(record(&s, "REORG_COMMIT")).unwrap_err().0,
+            "REANCHOR_REQUIRED"
+        );
+        r.restore_owner_checkpoint(s.clone()).unwrap();
+        let restored = r.view(chain).unwrap();
+        assert!(!old.is_valid());
+        r.apply(record(&s, "BLOCK_COMMIT")).unwrap();
+        r.apply(record(&s, "BLOCK_COMMIT")).unwrap();
+        assert_eq!(
+            r.apply(record(&s, conflict)).unwrap_err().0,
+            "DUPLICATE_CONTENT_CONFLICT"
+        );
+        assert!(!restored.is_valid());
+        assert!(restored.protocol_views.values().all(|v| !v.is_valid()));
+        assert_eq!(
+            r.restore_owner_checkpoint(s.clone()).unwrap_err().0,
+            "SNAPSHOT_CONTENT_CONFLICT"
+        );
+    }
+}
+
+#[test]
 fn journal_conflict_requires_a_newer_checkpoint() {
     let baseline = snapshot();
     let chain = baseline.reference.block.chain_key.clone();
@@ -255,6 +290,25 @@ fn avalanche_settlement_preserves_every_parent_and_advances_once() {
         "BLOCK_CONTINUITY"
     );
     let previous_facts = commit.normalized_facts.clone().unwrap();
+    for suspended in [false, true] {
+        let recovering = Replica::new(vec![(chain.into(), "chain-parser-go".into(), 1)]);
+        recovering.install_baseline(baseline.clone()).unwrap();
+        recovering.apply(commit.clone()).unwrap();
+        recovering.suspend(chain);
+        if !suspended {
+            recovering.restore_owner_checkpoint(next.clone()).unwrap();
+        }
+        // Same block, same pool bank, but the settlement facts disappeared.
+        assert_eq!(
+            recovering.apply(record(&next, "BLOCK_COMMIT")).unwrap_err().0,
+            "DUPLICATE_CONTENT_CONFLICT"
+        );
+        assert!(recovering.view(chain).is_err());
+        assert_eq!(
+            recovering.restore_owner_checkpoint(next.clone()).unwrap_err().0,
+            "SNAPSHOT_CONTENT_CONFLICT"
+        );
+    }
     replica.apply(commit).unwrap();
     let old = replica.view(chain).unwrap();
     assert_eq!(old.reference, next.reference);

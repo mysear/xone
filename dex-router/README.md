@@ -84,6 +84,8 @@ Make会使用本项目锁文件。`make check`包含格式、静态检查、测�
 
 在线报价和免地址估算的 `stateAgeMs` 表示响应时快照距离当前时间的毫秒数。缓存命中时重新计算，不能据此延长报价。没有独立最终性证明时，`finality` 为 `UNKNOWN`。即使独立执行仿真成功或观测到链头，也不能据此推断最终性。
 
+双向报价在返回前再次核对视图、撤销水位、状态年龄和请求时限。带地址的报价还要核对计划有效期。新计算和缓存命中都通过检查后才计入恢复后的首次成功报价，免地址估算不计入。
+
 省略 `statePolicy` 时，只核对本地视图。`observedHead`、`observedAtMs` 和 `stateAgeBlocks` 均为 `null`。要限制落后量，可传入 `"statePolicy": {"consistency":"HEAD","maxAgeBlocks":2}`。此时 Router 向该链的解析服务查询观测头，校验它与报价快照的绑定，并返回观测时间和实际落后量。填 0 要求与观测头一致。Solana 使用 slot 差，包含跳过的 slot。
 
 有地址报价的 `validity.expiresAtMs` 是时间截止点。`validity.maxBlock` 是允许观测到的最高区块或 slot，等于快照高度加上允许落后量，最大取 `u64::MAX`。未指定策略时此字段为 `null`。例如快照高度为 100 且允许落后 2 块时，观测到 102 仍在高度范围内，103 已超限。缓存命中不会顺延时间或高度上限。免地址估算不提供 `validity` 或可执行的报价编号。
@@ -771,6 +773,8 @@ Solana 双节点核账时，主节点初判过期后，系统会在同一超时�
 ## 已接通的Kafka开发通道
 
 配置完整的`control`与`journal.kafka`字段后，可选择`journal.transport=kafka`。两个解析器使用PG租约和Kafka stable transactional.id；本地prepared不可见，Kafka COMMIT成功后原子保存state/seq/cursor。路由器取owner `/internal/chains/{chain}/bootstrap` 的同批snapshot/cursor，使用独立replica identity读取完整固定分区，禁自动offset提交。超出有界尾窗时重新恢复当前checkpoint。
+
+同一链和游标的重复提交必须匹配区块引用、池状态、提交类型及规范化事实。副本暂停并从原游标恢复后保留已核对的摘要。冷启动检查点不携带原始事实，副本只在首次收到与当前有效视图一致且通过校验的提交时绑定摘要。随后出现冲突会撤销视图，重新加载相同游标不能解除冲突。
 
 开发配置使用显式明文连接，生产模板启用 Kafka mTLS。真实 ISR、多区故障和发布验收记录见上层进度文档。`VERIFIED` 仍需独立执行后端。
 
