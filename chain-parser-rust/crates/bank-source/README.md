@@ -161,6 +161,28 @@ cover the validator's finality lag plus receiver buffering. Initial manifest
 availability is not inferred from a slot notification: the Parser keeps old raw
 frames durable and waits for a qualified current manifest on the same session.
 
+For scope expansion, a receiver with a `scope-warm-` session ID and an
+explicit `from_slot` requests paced backfill. Each freeze normally publishes
+up to four new manifests per such session, oldest eligible transition first.
+Before evicting a Bank for count or byte limits, the observer extends that
+batch through the last transition that would lose either endpoint, including
+same-slot forks. Existing files do not count toward the batch. The session
+keeps this policy after promotion. Remaining work waits for another freeze.
+Legacy sessions and requests without a floor retain eager publication.
+Older observers can serve these sessions eagerly without a wire change.
+
+A reconnect can temporarily leave only the narrower subscription active.
+The observer keeps the extra warm accounts until the earlier of the last
+observed request expiry and five seconds from its last observation. A
+narrower owner cannot renew that grace period. Active accounts always
+take priority. If the remaining account budget cannot hold the entire
+carryover, the observer drops it. Only active requests receive manifests.
+When pending writes, transaction bytes or frozen state exceed the budget,
+the observer drops optional accounts and purges their pending writes before
+retrying active work. Re-registration starts a new observation generation.
+A transition cannot bridge two generations of the same account even if the
+final account bytes match.
+
 ## Same-process validator and parser acceptance
 
 Set `require_native_transaction_witness: true` in the Parser's Yellowstone
@@ -261,3 +283,11 @@ address-free estimates with their owner snapshots. Ordinary Bank publication
 can advance the generation within either scope. The same local validator
 provides the finalized RPC observations. Independent mainnet witnesses and
 cross-node storage need separate verification.
+
+Between the pending response and the first expanded baseline, the test
+samples the Parser baseline, Router readiness and an original CPMM quote
+at 500 ms intervals. Inspect `prewarm.jsonl` for completed samples,
+`prewarm.json` for availability and failures, and `prewarm-owner.json` for
+the journal evidence. Every successful observation must match its commit.
+The old scope must quote at two or more distinct slots. A passing handoff
+alone does not establish uninterrupted service.

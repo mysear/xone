@@ -73,6 +73,40 @@ fn request(directory: &Path, session: &str) -> PathBuf {
 }
 
 #[test]
+fn warm_observation_expires_without_owner_renewal_and_yields_to_active_keys() {
+    let fixture = Fixture::new();
+    let mut observer = fixture.observer();
+    observer.config.max_updates = 2;
+    let directory = &observer.config.manifest_directory;
+    let owner: SessionRequest =
+        serde_json::from_slice(&fs::read(request(directory, "owner")).unwrap()).unwrap();
+    let mut warm = owner.clone();
+    warm.session_id = format!("{}retry", super::SCOPE_WARM_PREFIX);
+    warm.from_slot = Some(11);
+    let extra = bs58::encode([2u8; 32]).into_string();
+    warm.scope_accounts.push(extra.clone());
+    for expiry in [1_500, u64::MAX] {
+        warm.expires_ms = expiry;
+        let limit = expiry.min(6_000);
+        observer.scope_from_requests(&[owner.clone(), warm.clone()], 1_000).unwrap();
+        observer.scope_from_requests(std::slice::from_ref(&owner), limit - 1).unwrap();
+        assert!(observer.scope.contains_key(&extra));
+        observer.scope_from_requests(&[], limit).unwrap();
+        assert!(!observer.scope.contains_key(&extra));
+        assert_eq!(observer.scope.len(), 1);
+    }
+
+    observer.scope_from_requests(&[owner.clone(), warm], 7_000).unwrap();
+    let mut expanded = owner;
+    let live = bs58::encode([3u8; 32]).into_string();
+    expanded.scope_accounts.push(live.clone());
+    observer.scope_from_requests(&[expanded], 7_001).unwrap();
+    assert!(observer.scope.contains_key(&live));
+    assert!(!observer.scope.contains_key(&extra));
+    assert_eq!(observer.scope_bytes.len(), 2);
+}
+
+#[test]
 fn unregister_between_enumeration_and_read_keeps_the_other_session() {
     let fixture = Fixture::new();
     let observer = fixture.observer();

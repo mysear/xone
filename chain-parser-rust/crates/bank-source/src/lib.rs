@@ -446,6 +446,12 @@ fn fingerprint(a: &ManifestAccount) -> Result<String> {
     Ok(format!("{:x}", h.finalize()))
 }
 pub const AGAVE_TAG: &str = "v4.3.0";
+/// Opt-in on the existing v1 session ID. Older observers simply export the
+/// full retained window, and older receivers never request paced replay.
+pub const SCOPE_WARM_PREFIX: &str = "scope-warm-";
+// Publish the oldest eligible transitions first. With a single new Bank per
+// freeze, a promoted session can drain three additional retained Banks.
+const WARM_EXPORT_BATCH: usize = 4;
 pub const YELLOWSTONE_PIN: &str = "10f0af69d150637d8e3eaaf83b179d640988dd3c";
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -514,16 +520,28 @@ pub struct SessionRequest {
     pub from_slot: Option<u64>,
     pub expires_ms: u64,
 }
+impl SessionRequest {
+    fn is_scope_warm(&self) -> bool {
+        self.from_slot.is_some() && self.session_id.starts_with(SCOPE_WARM_PREFIX)
+    }
+}
+#[derive(Default)]
+struct ScopeLease {
+    reconnect_until: u64,
+    warm_until: u64,
+    optional: bool,
+    generation: u64,
+}
 #[derive(Clone)]
 struct Frozen {
     writes: Vec<ManifestAccount>,
     identity: NativeIdentity,
-    rows: BTreeMap<String, ManifestAccount>,
+    rows: BTreeMap<String, (ManifestAccount, u64)>,
     complete_transition: bool,
     native_transactions: Option<NativeTransactionWitness>,
 }
 struct Writes {
-    rows: BTreeMap<(String, u64), ManifestAccount>,
+    rows: BTreeMap<(String, u64), (ManifestAccount, usize)>,
     bytes: usize,
 }
 struct CommittedTransactions {
@@ -552,9 +570,9 @@ struct SessionInventory {
 pub struct Observer {
     config: SourceConfig,
     catalog: Catalog,
-    scope: BTreeSet<String>,
+    scope: BTreeMap<String, ScopeLease>,
+    scope_generation: u64,
     scope_bytes: BTreeSet<[u8; 32]>,
-    scope_expires_ms: u64,
     genesis: Option<String>,
     notifier_live: bool,
     writes: BTreeMap<u64, Writes>,
@@ -579,13 +597,12 @@ impl Observer {
         {
             return Err(err("NATIVE_SOURCE_CHAIN"));
         }
-        let scope = BTreeSet::new();
         Ok(Self {
             config,
             catalog,
-            scope,
+            scope: BTreeMap::new(),
+            scope_generation: 0,
             scope_bytes: BTreeSet::new(),
-            scope_expires_ms: 0,
             genesis: None,
             notifier_live: false,
             writes: BTreeMap::new(),
@@ -608,7 +625,7 @@ impl Observer {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |t| t.as_millis() as u64);
         let _ = self.refresh_scope(now);
-        self.scope.iter().cloned().collect()
+        self.scope.keys().cloned().collect()
     }
     fn refresh_scope(&mut self, now: u64) -> Result<()> {
         // Keep explicit scope lookups able to recover an over-budget directory
@@ -618,32 +635,84 @@ impl Observer {
         self.scope_from_requests(&inventory.requests, now)
     }
     fn scope_from_requests(&mut self, requests: &[SessionRequest], now: u64) -> Result<()> {
-        // Keep observing the admitted accounts through a transport reconnect
-        // within the original lease. Only active requests receive manifests.
-        if requests.is_empty() && now < self.scope_expires_ms {
-            return Ok(());
-        }
-        let mut scope = BTreeSet::new();
+        self.scope_generation = self.scope_generation.checked_add(1)
+            .ok_or_else(|| err("NATIVE_SOURCE_SCOPE_BUDGET"))?;
+        let limit = now.saturating_add(5_000);
+        let reconnect_until = requests.iter().map(|r| r.expires_ms).min().unwrap_or(0).min(limit);
+        let mut scope = BTreeMap::<String, ScopeLease>::new();
         for r in requests {
+            let warm_until = if r.is_scope_warm() { r.expires_ms.min(limit) } else { 0 };
             for id in &r.scope_accounts {
                 key(id)?;
-                scope.insert(id.clone());
+                let lease = scope.entry(id.clone()).or_default();
+                lease.generation = self.scope.get(id).map_or(self.scope_generation, |old| old.generation);
+                lease.reconnect_until = reconnect_until;
+                lease.warm_until = lease.warm_until.max(warm_until);
                 if scope.len() > self.config.max_updates {
                     return self.poison("NATIVE_SOURCE_SCOPE_BUDGET");
                 }
             }
         }
+        // A failed prewarm can unregister while the narrower owner stays
+        // active. Preserve observation across the retry, never authorization
+        // to publish. Only a live warm request may extend its own deadline.
+        // Drop the optional carryover as a whole if live keys need the space.
+        let mut carry = Vec::new();
+        for (id, old) in &self.scope {
+            let reconnect_until = if requests.is_empty() { old.reconnect_until } else { 0 };
+            if now >= old.warm_until.max(reconnect_until) {
+                continue;
+            }
+            if let Some(active) = scope.get_mut(id) {
+                if active.warm_until == 0 {
+                    active.warm_until = old.warm_until;
+                }
+            } else {
+                carry.push((id, ScopeLease {
+                    reconnect_until,
+                    warm_until: old.warm_until,
+                    optional: old.warm_until > now,
+                    generation: old.generation,
+                }));
+            }
+        }
+        if carry.len() <= self.config.max_updates - scope.len() {
+            scope.extend(carry.into_iter().map(|(id, lease)| (id.clone(), lease)));
+        }
+        let removed = self.scope.keys().any(|id| !scope.contains_key(id));
         self.scope_bytes = scope
-            .iter()
+            .keys()
             .map(|id| key(id))
             .collect::<Result<BTreeSet<_>>>()?;
         self.scope = scope;
-        self.scope_expires_ms = requests
-            .iter()
-            .map(|r| r.expires_ms)
-            .min()
-            .map_or(0, |expires| expires.min(now.saturating_add(5_000)));
+        if removed {
+            self.prune_pending_writes();
+        }
         Ok(())
+    }
+    fn prune_pending_writes(&mut self) {
+        self.writes.retain(|_, writes| {
+            writes.rows.retain(|(key, _), (_, bytes)| {
+                if self.scope.contains_key(key) {
+                    return true;
+                }
+                writes.bytes -= *bytes;
+                false
+            });
+            !writes.rows.is_empty()
+        });
+    }
+    // A detached prewarm is opportunistic. Under pressure drop its pending
+    // evidence across all forks before retrying an active admission. A later
+    // registration gets a fresh generation, even if the final bytes match.
+    fn shed_optional_scope(&mut self) -> Result<()> {
+        self.scope.retain(|_, lease| !lease.optional);
+        self.scope_bytes = self.scope.keys().map(|id| key(id)).collect::<Result<_>>()?;
+        self.prune_pending_writes();
+        Ok(())
+    }
+    fn write_bytes(&self) -> usize {
+        self.writes.values().map(|writes| writes.bytes).sum()
     }
     pub fn observe(&mut self, row: ManifestAccount) -> Result<()> {
         self.notifier_live = true;
@@ -659,7 +728,7 @@ impl Observer {
         if self.banks.contains_key(&row.write_bank_id) {
             return self.poison("NATIVE_SOURCE_WRITE_AFTER_FREEZE");
         }
-        if !self.scope.contains(&row.pubkey) {
+        if !self.scope.contains_key(&row.pubkey) {
             return Ok(());
         }
         key(&row.pubkey)?;
@@ -667,21 +736,37 @@ impl Observer {
         // Agave starts its actual notifier counter at zero. Presence in this
         // callback, source/bank identity and conflict checks establish an
         // observed write; the numeric value is not a missing-metadata marker.
-        self.check_pending_bank(row.write_bank_id)?;
         let bytes = serde_json::to_vec(&row)
             .map_err(|_| err("NATIVE_SOURCE_ENCODING"))?
             .len();
-        let total = self
-            .writes
-            .values()
-            .map(|w| w.bytes)
-            .sum::<usize>()
-            .saturating_add(self.transaction_bytes);
-        if total
-            .checked_add(bytes)
-            .is_none_or(|n| n > self.config.max_bytes)
-        {
-            return self.poison("NATIVE_SOURCE_BYTE_BUDGET");
+        let id = (row.pubkey.clone(), row.write_version);
+        if let Some((old, _)) = self.writes.get(&row.write_bank_id).and_then(|w| w.rows.get(&id)) {
+            if serde_json::to_vec(old).ok() != serde_json::to_vec(&row).ok() {
+                return self.poison("NATIVE_SOURCE_WRITE_CONFLICT");
+            }
+            return Ok(());
+        }
+        let budget_error = |source: &Self| {
+            if source.pending_bank_full(row.write_bank_id) {
+                Some("NATIVE_SOURCE_BANK_BUDGET")
+            } else if source.write_bytes().saturating_add(source.transaction_bytes)
+                .saturating_add(bytes) > source.config.max_bytes {
+                Some("NATIVE_SOURCE_BYTE_BUDGET")
+            } else if source.writes.get(&row.write_bank_id)
+                .is_some_and(|w| w.rows.len() >= source.config.max_updates) {
+                Some("NATIVE_SOURCE_UPDATE_BUDGET")
+            } else {
+                None
+            }
+        };
+        if budget_error(self).is_some() {
+            self.shed_optional_scope()?;
+            if !self.scope.contains_key(&row.pubkey) {
+                return Ok(());
+            }
+            if let Some(reason) = budget_error(self) {
+                return self.poison(reason);
+            }
         }
         let w = self
             .writes
@@ -690,36 +775,24 @@ impl Observer {
                 rows: BTreeMap::new(),
                 bytes: 0,
             });
-        if let Some(old) = w.rows.get(&(row.pubkey.clone(), row.write_version)) {
-            if serde_json::to_vec(old).ok() != serde_json::to_vec(&row).ok() {
-                return self.poison("NATIVE_SOURCE_WRITE_CONFLICT");
-            }
-            return Ok(());
-        }
-        if w.rows.len() >= self.config.max_updates {
-            return self.poison("NATIVE_SOURCE_UPDATE_BUDGET");
-        }
         w.bytes += bytes;
-        w.rows.insert((row.pubkey.clone(), row.write_version), row);
+        w.rows.insert(id, (row, bytes));
         Ok(())
     }
     fn poison<T>(&mut self, reason: &str) -> Result<T> {
         self.failed = Some(reason.into());
         Err(err(reason))
     }
-    fn check_pending_bank(&mut self, bank_id: u64) -> Result<()> {
+    fn pending_bank_full(&self, bank_id: u64) -> bool {
         if self.writes.contains_key(&bank_id) || self.transactions.contains_key(&bank_id) {
-            return Ok(());
+            return false;
         }
         let transaction_only = self
             .transactions
             .keys()
             .filter(|id| !self.writes.contains_key(id))
             .count();
-        if self.writes.len() + transaction_only >= self.config.max_banks {
-            return self.poison("NATIVE_SOURCE_BANK_BUDGET");
-        }
-        Ok(())
+        self.writes.len() + transaction_only >= self.config.max_banks
     }
     pub fn observe_transactions<'a>(
         &mut self,
@@ -774,11 +847,7 @@ impl Observer {
         if let Some(reason) = self.failed.as_deref() {
             return Err(err(reason));
         }
-        let write_bytes = self
-            .writes
-            .values()
-            .map(|writes| writes.bytes)
-            .sum::<usize>();
+        let mut write_bytes = self.write_bytes();
         for (index, signature, receipt, details) in transactions {
             let Ok(signature) = <[u8; 64]>::try_from(signature) else {
                 return self.poison("NATIVE_SOURCE_TRANSACTION_SIGNATURE");
@@ -786,7 +855,13 @@ impl Observer {
             if index >= self.config.max_updates {
                 return self.poison("NATIVE_SOURCE_TRANSACTION_BUDGET");
             }
-            self.check_pending_bank(bank_id)?;
+            if self.pending_bank_full(bank_id) {
+                self.shed_optional_scope()?;
+                write_bytes = self.write_bytes();
+                if self.pending_bank_full(bank_id) {
+                    return self.poison("NATIVE_SOURCE_BANK_BUDGET");
+                }
+            }
             let bank = self
                 .transactions
                 .entry(bank_id)
@@ -808,9 +883,14 @@ impl Observer {
                 .transaction_bytes
                 .saturating_add(NATIVE_TRANSACTION_ROW_BYTES);
             if bytes.saturating_add(write_bytes) > self.config.max_bytes {
-                return self.poison("NATIVE_SOURCE_BYTE_BUDGET");
+                self.shed_optional_scope()?;
+                write_bytes = self.write_bytes();
+                if bytes.saturating_add(write_bytes) > self.config.max_bytes {
+                    return self.poison("NATIVE_SOURCE_BYTE_BUDGET");
+                }
             }
-            bank.rows.insert(index, row);
+            self.transactions.get_mut(&bank_id)
+                .ok_or_else(|| err("NATIVE_SOURCE_TRANSACTION_BANK"))?.rows.insert(index, row);
             self.transaction_bytes = bytes;
         }
         Ok(())
@@ -895,7 +975,10 @@ impl Observer {
             return Err(err("NATIVE_SOURCE_CATALOG_FENCE"));
         }
         if fresh.revision != self.catalog.revision {
-            self.scope_expires_ms = 0;
+            for lease in self.scope.values_mut() {
+                lease.reconnect_until = 0;
+                lease.warm_until = 0;
+            }
         }
         self.catalog = fresh;
         let control_now = std::time::SystemTime::now()
@@ -960,12 +1043,11 @@ impl Observer {
             })
         });
         let parent = id.parent_bank_id.and_then(|p| self.banks.get(&p)).cloned();
-        let updates = self.writes.remove(&id.bank_id).unwrap_or(Writes {
-            rows: BTreeMap::new(),
-            bytes: 0,
-        });
+        let updates = self.writes.get(&id.bank_id);
         let mut rows = BTreeMap::new();
         let mut bytes = 0usize;
+        let mut active_bytes = 0usize;
+        let mut drop_optional = false;
         let mut missing_writes = false;
         if parent.is_some() && native_transaction_count.is_some() && native_transactions.is_none() {
             eprintln!(
@@ -973,17 +1055,21 @@ impl Observer {
                 id.slot, id.bank_id
             );
         }
-        for pubkey in &self.scope {
+        // Check the mandatory baseline first. The optional tail can be
+        // discarded without re-reading any native account.
+        for (pubkey, lease) in self.scope.iter().filter(|(_, lease)| !lease.optional)
+            .chain(self.scope.iter().filter(|(_, lease)| lease.optional))
+        {
             let frozen = read(pubkey)?;
             if frozen.pubkey != *pubkey {
                 return Err(err("NATIVE_SOURCE_READ_KEY"));
             }
-            let latest = updates
-                .rows
-                .iter()
+            let latest = updates.and_then(|writes| writes.rows.iter()
                 .rfind(|((key, _), _)| key == pubkey)
-                .map(|(_, r)| r);
-            let previous = parent.as_ref().and_then(|p| p.rows.get(pubkey));
+                .map(|(_, (row, _))| row));
+            let previous = parent.as_ref().and_then(|p| p.rows.get(pubkey))
+                .filter(|(_, generation)| *generation == lease.generation)
+                .map(|(row, _)| row);
             let row = if let Some(row) = latest {
                 if !same_state(row, &frozen) {
                     return self.poison("NATIVE_SOURCE_FINAL_BYTES_MISMATCH");
@@ -994,6 +1080,10 @@ impl Observer {
             } else {
                 // A changed parent row without a callback proves the transition
                 // incomplete. The immutable read can still seed the next Bank.
+                if previous.is_some() && lease.optional {
+                    drop_optional = true;
+                    break;
+                }
                 missing_writes |= previous.is_some();
                 // Explicit frozen-bank baseline state, version 0; this is never presented
                 // as a historical native write. The consumer gets it only as parent state.
@@ -1018,10 +1108,26 @@ impl Observer {
                 )
                 .ok_or_else(|| err("NATIVE_SOURCE_BYTE_BUDGET"))?;
             if bytes > self.config.max_bytes {
+                if lease.optional {
+                    drop_optional = true;
+                    break;
+                }
                 return self.poison("NATIVE_SOURCE_BYTE_BUDGET");
             }
-            rows.insert(pubkey.clone(), row);
+            if !lease.optional {
+                active_bytes = bytes;
+            }
+            rows.insert(pubkey.clone(), (row, lease.generation));
         }
+        if drop_optional || bytes.saturating_add(updates.map_or(0, |w| w.bytes)) > self.config.max_bytes {
+            self.shed_optional_scope()?;
+            rows.retain(|key, _| self.scope.contains_key(key));
+            bytes = active_bytes;
+        }
+        let updates = self.writes.remove(&id.bank_id).unwrap_or(Writes {
+            rows: BTreeMap::new(),
+            bytes: 0,
+        });
         if missing_writes {
             eprintln!(
                 "xone native bank scope export skipped: incomplete account writes at slot {} bank {}",
@@ -1040,37 +1146,33 @@ impl Observer {
             rows,
             complete_transition,
             native_transactions,
-            writes: updates.rows.into_values().filter(|r| self.scope.contains(&r.pubkey)).collect(),
+            writes: updates.rows.into_values().map(|(row, _)| row).collect(),
         };
-        let exported = self.export_manifests(&inventory, parent.as_ref(), &frozen);
+        // The byte budget evicts the lowest old IDs before insertion. Walk
+        // from the newest ID once to find the exact suffix we can retain.
+        let mut available = self.config.max_bytes - cache_bytes;
+        let byte_cutoff = self.banks.iter().rev().find_map(|(&id, bank)| {
+            for row in bank.rows.values().map(|(row, _)| row).chain(&bank.writes) {
+                let cost = row.data_base64.len().saturating_add(512);
+                if cost > available {
+                    return Some(id);
+                }
+                available -= cost;
+            }
+            None
+        });
+        // If no bytes are evicted, insertion into a full window drops
+        // the lowest ID, which could also be the incoming Bank itself.
+        let cutoff = if byte_cutoff.is_none() && self.banks.len() == self.config.max_banks {
+            self.banks.first_key_value().map(|(&id, _)| id.min(frozen.identity.bank_id))
+        } else {
+            byte_cutoff
+        };
+        let exported = self.export_manifests(&inventory, parent.as_ref(), &frozen, cutoff);
         // The frozen state has already passed the native account and transaction
         // checks. Keep it as the next Bank's parent even if file delivery failed.
-        while !self.banks.is_empty()
-            && self
-                .banks
-                .values()
-                .map(|b| {
-                    b.rows
-                        .values()
-                        .map(|r| r.data_base64.len() + 512)
-                        .sum::<usize>()
-                        .saturating_add(
-                            b.writes
-                                .iter()
-                                .map(|r| r.data_base64.len() + 512)
-                                .sum::<usize>(),
-                        )
-                })
-                .sum::<usize>()
-                .saturating_add(cache_bytes)
-                > self.config.max_bytes
-        {
-            let old = *self
-                .banks
-                .keys()
-                .next()
-                .ok_or_else(|| err("NATIVE_SOURCE_BANK_BUDGET"))?;
-            self.banks.remove(&old);
+        if let Some(last) = byte_cutoff {
+            self.banks.retain(|&id, _| id > last);
         }
         self.banks.insert(frozen.identity.bank_id, frozen);
         while self.banks.len() > self.config.max_banks {
@@ -1088,6 +1190,7 @@ impl Observer {
         inventory: &SessionInventory,
         parent: Option<&Frozen>,
         frozen: &Frozen,
+        eviction_cutoff: Option<u64>,
     ) -> Result<Vec<BankManifest>> {
         let current_parent = parent.filter(|_| frozen.complete_transition);
         // An over-budget admission can already have completed the authorized
@@ -1115,10 +1218,26 @@ impl Observer {
             transitions.push((parent, frozen));
         }
         transitions.sort_unstable_by_key(|(_, bank)| (bank.identity.slot, bank.identity.bank_id));
+        // A transition needs both endpoints. Preserve slot order through
+        // the last endangered fork even when it exceeds the usual batch.
+        let required = eviction_cutoff
+            .and_then(|last| transitions.iter().rposition(|(parent, bank)| {
+                parent.identity.bank_id <= last || bank.identity.bank_id <= last
+            }))
+            .map_or(0, |index| index + 1);
         for request in &inventory.requests {
+            let paced = request.is_scope_warm();
+            let start = manifests.len();
             // A receiver may need an earlier Bank before it can commit a newer
             // one. Give its oldest eligible transition the first available slot.
-            for (parent, bank) in &transitions {
+            for (index, (parent, bank)) in transitions.iter().enumerate() {
+                // Count only new, durable publications. Existing files and
+                // Banks missing the wider account scope consume no allowance.
+                // Re-scan by (slot, bank ID) on the next freeze, so even a
+                // batch ending amid forks cannot advance past another Bank.
+                if paced && index >= required && manifests.len() - start >= WARM_EXPORT_BATCH {
+                    break;
+                }
                 if request.from_slot.is_some_and(|from| bank.identity.slot < from) {
                     continue;
                 }
@@ -1213,7 +1332,10 @@ impl Observer {
         if !bank.complete_transition
             || request.from_slot.is_some_and(|from| bank.identity.slot < from)
             || scope.is_empty()
-            || scope.iter().any(|id| !parent.rows.contains_key(*id) || !bank.rows.contains_key(*id))
+            || scope.iter().any(|id| {
+                !matches!((parent.rows.get(*id), bank.rows.get(*id)),
+                    (Some((_, a)), Some((_, b))) if a == b)
+            })
         {
             return Ok(None);
         }
@@ -1240,10 +1362,10 @@ impl Observer {
                 blockhash: bank.identity.blockhash.clone(),
             },
             timestamp_ms: bank.identity.timestamp_ms,
-            parent_accounts: scope.iter().map(|id| parent.rows[*id].clone()).collect(),
+            parent_accounts: scope.iter().map(|id| parent.rows[*id].0.clone()).collect(),
             expected_account_updates: native_writes.len() as u64,
             final_versions: scope.iter().map(|id| {
-                let row = &bank.rows[*id];
+                let row = &bank.rows[*id].0;
                 Ok(FinalVersion {
                     pubkey: row.pubkey.clone(),
                     write_version: row.write_version,
@@ -1749,6 +1871,10 @@ pub fn observe_account(n: AccountNotification<'_>) {
             }
             let pubkey = bs58::encode(n.pubkey).into_string();
             if n.data.len() > observer.config.max_bytes {
+                if observer.scope.get(&pubkey).is_some_and(|lease| lease.optional) {
+                    let _ = observer.shed_optional_scope();
+                    return;
+                }
                 let _ = observer.poison::<()>("NATIVE_SOURCE_BYTE_BUDGET");
                 return;
             }

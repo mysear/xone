@@ -1277,7 +1277,8 @@ impl Parser {
                             let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
                                 .map_err(|_| err("YELLOWSTONE_SESSION_CLOCK"))?.as_nanos();
                             let candidate_session = self.source_session_id(cfg, format!(
-                                "scope-{generation:016x}-{nonce:032x}-{:x}", std::process::id()
+                                "{}{generation:016x}-{nonce:032x}-{:x}",
+                                xone_bank_source::SCOPE_WARM_PREFIX, std::process::id()
                             ));
                             let parser = self.clone();
                             let owner_chain = chain.clone();

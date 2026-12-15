@@ -4,7 +4,12 @@
 use super::{snapshot_proof, write_json, Parser, Router, Rpc};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{fs, path::Path, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+    time::{Duration, Instant},
+};
 use xone_config::Chain;
 
 pub(super) fn check_advance(previous: &Value, next: &Value) {
@@ -140,6 +145,179 @@ async fn quotes(router: &mut Router, url: &str, chain: &Chain, snapshot: &Value)
     rows
 }
 
+// The first and last failed samples bound the observed run. They do not
+// establish continuous downtime between requests.
+fn availability(rows: &[Value], key: &str) -> Value {
+    let mut runs = Vec::new();
+    let mut failed = 0;
+    let mut first = None;
+    for (index, row) in rows.iter().enumerate() {
+        if row[key] == false {
+            failed += 1;
+            first.get_or_insert(index);
+        }
+        if row[key] == true || index + 1 == rows.len() {
+            if let Some(start) = first.take() {
+                let end = if row[key] == true { index - 1 } else { index };
+                runs.push(
+                    json!({"first_ms":rows[start]["elapsed_ms"],"last_ms":rows[end]["elapsed_ms"],
+                                 "samples":end-start+1}),
+                );
+            }
+        }
+    }
+    json!({"failed":failed,"samples":rows.len(),"failure_runs":runs})
+}
+
+async fn probe(router: &Router, request: &Value, row: &mut Value) {
+    let options: Value = router
+        .client
+        .get(format!("{}/v1/quote-options", router.url))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let state = &options["chains"][0];
+    row["router_ready"] = json!(state["ready"].as_bool().unwrap());
+    row["router_ref"] = state["snapshotRef"].clone();
+    let start = Instant::now();
+    let response = router
+        .client
+        .post(format!("{}/v1/quote", router.url))
+        .json(request)
+        .send()
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    let body: Value = response.json().await.unwrap();
+    match status {
+        200 => {
+            assert_eq!(body["estimateOnly"], true);
+            assert_eq!(body["kind"], "EXACT_IN");
+            assert_eq!(body["chainKey"], request["chainKey"]);
+        }
+        409 => super::record_conflict(&body, "prewarm", &mut BTreeMap::new()),
+        503 => {
+            assert_eq!(body["error"], "CHAIN_NOT_READY");
+            assert!(body.get("routes").is_none() && body.get("snapshotRef").is_none());
+        }
+        _ => panic!("unexpected prewarm quote: {status} {body}"),
+    }
+    row["quote_ms"] = json!(start.elapsed().as_millis());
+    row["http_status"] = json!(status);
+    row["quoted"] = json!(status == 200);
+    row["response"] = body;
+}
+
+// Fetch the bounded journal pages after the transition, outside the timed
+// sampling loop. Each successful observation must name its own real commit.
+async fn verify_probes(
+    router: &Router,
+    base: &str,
+    chain: &Chain,
+    rows: &[Value],
+    floor: &Value,
+    previous: &Value,
+    promoted: &Value,
+    output: &Path,
+) {
+    let mut after = floor["journal_seq"].as_u64().unwrap() - 1;
+    let mut records = BTreeMap::new();
+    let mut old_slots = BTreeSet::new();
+    let mut last = floor;
+    let pool = &chain.pools[0];
+    let route = super::ExpectedRoute {
+        sell: &pool.token0,
+        buy: &pool.token1,
+        pools: &[pool.id.as_str()],
+        exact_in: "1816",
+        target_buy: "100",
+        exact_out: "52",
+    };
+    for row in rows {
+        let quote = &row["response"];
+        for (role, reference) in [
+            ("parser_ready", &row["parser_ref"]),
+            ("router_ready", &row["router_ref"]),
+            ("quoted", &quote["snapshotRef"]),
+        ] {
+            if row[role] != true {
+                continue;
+            }
+            let seq = reference["journal_seq"].as_u64().unwrap();
+            let old = seq <= previous["journal_seq"].as_u64().unwrap();
+            if old {
+                check_advance(reference, previous);
+            } else {
+                check_advance(promoted, reference);
+            }
+            // Parser and Router progress independently. The Parser sequence
+            // was checked during sampling and can lead the Router.
+            if role != "parser_ready" {
+                if last["scope_hash"] == previous["scope_hash"] && !old {
+                    check_advance(last, previous);
+                } else {
+                    check_advance(last, reference);
+                }
+                last = reference;
+            }
+            while seq > after {
+                let page: Vec<xone_domain::Record> = router
+                    .client
+                    .get(format!("{base}/journal?after={after}"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .error_for_status()
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                assert!(
+                    !page.is_empty(),
+                    "{role}: empty journal page after {after}, target {seq}"
+                );
+                for record in page {
+                    let next = record.reference.journal_seq;
+                    assert!(
+                        next > after,
+                        "{role}: journal cursor stalled or regressed from {after} to {next}, target {seq}"
+                    );
+                    assert_eq!(
+                        next,
+                        after + 1,
+                        "{role}: journal gap after {after}, received {next}, target {seq}"
+                    );
+                    after = next;
+                    records.insert(after, record);
+                }
+            }
+            let owner = records.get(&seq).unwrap_or_else(|| {
+                panic!("{role}: journal missing sequence {seq} at cursor {after}")
+            });
+            assert_eq!(owner.kind, "ONLINE_BASELINE_COMMIT");
+            owner.validate_payload().unwrap();
+            assert_eq!(json!(owner.reference), *reference);
+            assert_eq!(owner.pools.len(), if old { 2 } else { 3 });
+            if role == "quoted" {
+                route.check_path(quote, &owner.pools, false);
+                if old {
+                    old_slots.insert(reference["block"]["number_or_slot"].as_u64().unwrap());
+                }
+            }
+        }
+    }
+    write_json(&output.join("prewarm-owner.json"), &records);
+    assert!(
+        old_slots.len() >= 2,
+        "no old-scope quote progress: {old_slots:?}"
+    );
+}
+
 pub(super) async fn check(
     output: &Path,
     chain: &Chain,
@@ -160,33 +338,80 @@ pub(super) async fn check(
         .iter()
         .all(|p| p["pool_id"] != extra.id));
     write_json(&output.join("before.json"), before);
-    write_json(
-        &output.join("before-quotes.json"),
-        &quotes(router, url, &initial, before).await,
-    );
+    let initial_rows = quotes(router, url, &initial, before).await;
+    write_json(&output.join("before-quotes.json"), &initial_rows);
+    let request = &initial_rows[0]["request"];
+    let floor = router.scope_floor.clone().unwrap();
+    let start = Instant::now();
 
     // The initial Bank cannot attest the CLMM accounts. Requesting them must
     // register demand but may not return a proof from that smaller snapshot.
     let pending = demand(parser, rpc, &base, &extra.id, old, 503).await;
+    let pending_ms = start.elapsed().as_millis();
     assert_eq!(pending["error"], "POOL_SCOPE_STREAM_RECOVERY_PENDING");
     write_json(&output.join("pending.json"), &pending);
     let cursor = old["journal_seq"].as_u64().unwrap();
+    let mut rows = Vec::new();
+    let mut parser_errors = BTreeMap::<String, usize>::new();
+    let mut samples = fs::File::create_new(output.join("prewarm.jsonl")).unwrap();
+    let mut last_parser = old.clone();
     let after = tokio::time::timeout(Duration::from_secs(120), async {
+        let mut interval = tokio::time::interval(Duration::from_millis(500));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
+            interval.tick().await;
+            let mut row = json!({"elapsed_ms":start.elapsed().as_millis()});
             let response = rpc
                 .http
                 .get(format!("{base}/baseline"))
                 .send()
                 .await
                 .unwrap();
-            if response.status().is_success() {
-                let snapshot: Value = response.json().await.unwrap();
+            let status = response.status().as_u16();
+            let snapshot: Value = response.json().await.unwrap();
+            row["parser_status"] = json!(status);
+            row["parser_ready"] = json!(status == 200);
+            if status == 200 {
                 if snapshot["reference"]["scope_hash"] != old["scope_hash"] {
                     return snapshot;
                 }
                 assert_eq!(snapshot["pools"].as_array().unwrap().len(), 2);
+                check_advance(&last_parser, &snapshot["reference"]);
+                last_parser = snapshot["reference"].clone();
+                row["parser_ref"] = last_parser.clone();
+            } else {
+                write_json(
+                    &output.join("last-parser-failure.json"),
+                    &json!({
+                        "sample":row, "response":snapshot
+                    }),
+                );
+                assert_eq!(status, 503, "{snapshot}");
+                // During replacement the owner's commit may no longer name
+                // a ready attempt. This is a failed read, never readiness.
+                assert!(
+                    matches!(
+                        snapshot["error"].as_str(),
+                        Some(
+                            "CHAIN_NOT_READY"
+                                | "SCOPE_COMMIT_ATTEMPT_CHANGED"
+                                | "STREAM_OWNER_EVIDENCE_CHANGED"
+                                | "SCOPE_READY_REFERENCE_CHANGED"
+                        )
+                    ),
+                    "{snapshot}"
+                );
+                *parser_errors
+                    .entry(snapshot["error"].as_str().unwrap().to_owned())
+                    .or_default() += 1;
+                row["parser_error"] = snapshot;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            probe(router, request, &mut row).await;
+            // Keep all completed samples even if a later HTTP request,
+            // invariant or the overall handoff deadline fails.
+            use std::io::Write;
+            writeln!(samples, "{row}").unwrap();
+            rows.push(row);
         }
     })
     .await
@@ -196,6 +421,17 @@ pub(super) async fn check(
             parser.stream_status(&chain.key)
         )
     });
+    let promoted_ms = start.elapsed().as_millis();
+    write_json(
+        &output.join("prewarm.json"),
+        &json!({
+            "pending_ms":pending_ms, "first_expanded_baseline_ms":promoted_ms,
+            "request":request, "parser":availability(&rows,"parser_ready"),
+            "parser_errors":parser_errors,
+            "router":availability(&rows,"router_ready"),"quotes":availability(&rows,"quoted"),
+            "samples":rows
+        }),
+    );
     write_json(&output.join("after.json"), &after);
     assert_eq!(after["pools"].as_array().unwrap().len(), 3);
     let current = &after["reference"];
@@ -203,6 +439,7 @@ pub(super) async fn check(
     assert_eq!(stale["error"], "POOL_SCOPE_GENERATION_CHANGED");
     write_json(&output.join("stale.json"), &stale);
     let ready = demand(parser, rpc, &base, &extra.id, current, 200).await;
+    let ready_ms = start.elapsed().as_millis();
     assert_eq!(ready["strict_historical_bank_proof"], true);
     check_advance(current, &ready["snapshot_ref"]);
     write_json(&output.join("ready.json"), &ready);
@@ -229,6 +466,7 @@ pub(super) async fn check(
     let previous = &observations[0]["snapshot_ref"];
     let promoted = &observations[1]["snapshot_ref"];
     check_advance(old, previous);
+    check_advance(&last_parser, previous);
     check_advance(promoted, current);
     assert!(
         promoted["online_generation"].as_u64().unwrap()
@@ -312,4 +550,15 @@ pub(super) async fn check(
         &output.join("after-quotes.json"),
         &quotes(router, url, chain, &after).await,
     );
+    write_json(
+        &output.join("timing.json"),
+        &json!({
+            "pending_ms":pending_ms,"first_expanded_baseline_ms":promoted_ms,
+            "ready_ms":ready_ms,"quotes_complete_ms":start.elapsed().as_millis()
+        }),
+    );
+    verify_probes(
+        router, &base, chain, &rows, &floor, previous, promoted, output,
+    )
+    .await;
 }

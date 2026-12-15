@@ -734,12 +734,7 @@ fn replay_request_exports_from_the_requested_slot_with_its_original_parent() {
         observer.observe(write(slot)).unwrap();
         frozen(&mut observer, slot);
     }
-    request(&dir.0, "replay");
-    let path = dir.0.join("replay.request");
-    let mut registration: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    registration["from_slot"] = json!(12);
-    std::fs::write(path, registration.to_string()).unwrap();
+    replay_request(&dir.0, "replay", 12);
 
     observer.observe(write(13)).unwrap();
     let exports = frozen(&mut observer, 13);
@@ -752,6 +747,245 @@ fn replay_request_exports_from_the_requested_slot_with_its_original_parent() {
     assert!(exports
         .iter()
         .any(|m| m.session_id == "replay" && m.bank.slot == 13));
+}
+
+fn replay_request(root: &Path, session: &str, from: u64) {
+    request(root, session);
+    let path = root.join(format!("{session}.request"));
+    let mut registration: SessionRequest =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    registration.from_slot = Some(from);
+    std::fs::write(path, serde_json::to_vec(&registration).unwrap()).unwrap();
+}
+
+fn session_slots(manifests: &[BankManifest], session: &str) -> Vec<u64> {
+    manifests
+        .iter()
+        .filter(|m| m.session_id == session)
+        .map(|m| m.bank.slot)
+        .collect()
+}
+
+#[test]
+fn warm_scope_drains_retained_window_without_pacing_ordinary_sessions() {
+    let dir = Temp::new();
+    let mut source = observer(&dir.0);
+    for slot in 10..=19 {
+        source.observe(write(slot)).unwrap();
+        frozen(&mut source, slot);
+    }
+    // An eight-Bank window now starts at 12. A missing parent for 12
+    // cannot be reconstructed for this new session, even with an earlier floor.
+    let warm = format!("{SCOPE_WARM_PREFIX}test-gc1");
+    replay_request(&dir.0, &warm, 11);
+    replay_request(&dir.0, "scope-legacy", 14);
+    request(&dir.0, "scope-warm-without-floor");
+    let mut received = Vec::new();
+    for slot in 20..=23 {
+        source.observe(write(slot)).unwrap();
+        let exports = frozen(&mut source, slot);
+        assert_eq!(session_slots(&exports, "first"), vec![slot]);
+        if slot == 20 {
+            assert_eq!(
+                session_slots(&exports, "scope-legacy"),
+                (14..=20).collect::<Vec<_>>()
+            );
+            assert_eq!(
+                session_slots(&exports, "scope-warm-without-floor"),
+                (13..=20).collect::<Vec<_>>()
+            );
+            assert!(!dir.0.join(format!("{warm}-17-17.json")).exists());
+        }
+        let batch = session_slots(&exports, &warm);
+        assert_eq!(batch.len(), [4, 4, 2, 1][(slot - 20) as usize]);
+        received.extend(batch);
+        for manifest in exports.iter().filter(|m| m.session_id == warm) {
+            assert_eq!(manifest.parent.slot + 1, manifest.bank.slot);
+            assert_eq!(manifest.native_writes[0].write_slot, manifest.bank.slot);
+        }
+    }
+    assert_eq!(received, (13..=23).collect::<Vec<_>>());
+    assert!(!dir.0.join(format!("{warm}-12-12.json")).exists());
+}
+
+#[test]
+fn warm_scope_preserves_same_slot_forks_across_batches() {
+    let dir = Temp::new();
+    let mut source = observer(&dir.0);
+    source.observe(write(10)).unwrap();
+    frozen(&mut source, 10);
+    for id in 11..=15 {
+        let mut fork = identity(id, Some(10));
+        fork.slot = 11;
+        source.frozen(fork, read_frozen_account).unwrap();
+    }
+    let warm = format!("{SCOPE_WARM_PREFIX}fork");
+    replay_request(&dir.0, &warm, 11);
+    let batch = |rows: Vec<BankManifest>| {
+        rows.iter()
+            .filter(|m| m.session_id == warm)
+            .map(|m| (m.bank.slot, m.bank.bank_id, m.parent.bank_id))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        batch(frozen(&mut source, 16)),
+        vec![(11, 11, 10), (11, 12, 10), (11, 13, 10), (11, 14, 10)]
+    );
+    assert_eq!(
+        batch(frozen(&mut source, 17)),
+        vec![(11, 15, 10), (16, 16, 15), (17, 17, 16)]
+    );
+}
+
+#[test]
+fn warm_scope_exports_every_fork_before_count_or_byte_eviction_of_parent() {
+    // Bank 10 has one row and a native write, the seven children only
+    // inherit that row. The second case fits exactly those nine charges.
+    for (max_banks, max_bytes) in [(8, 1_000_000), (16, 9 * (512 + 4))] {
+        let dir = Temp::new();
+        let mut cfg = source_config(&dir.0, max_banks, 4, None);
+        cfg.max_bytes = max_bytes;
+        request(&dir.0, "first");
+        let mut source = Observer::new(cfg).unwrap();
+        source.genesis("localnet").unwrap();
+        source.observe(write(10)).unwrap();
+        frozen(&mut source, 10);
+        for id in 11..=17 {
+            let mut fork = identity(id, Some(10));
+            fork.slot = 11;
+            source.frozen(fork, read_frozen_account).unwrap();
+        }
+        let warm = format!("{SCOPE_WARM_PREFIX}full");
+        replay_request(&dir.0, &warm, 11);
+        let exports = frozen(&mut source, 18);
+        let forks = exports
+            .iter()
+            .filter(|m| m.session_id == warm)
+            .map(|m| (m.bank.bank_id, m.parent.bank_id))
+            .collect::<Vec<_>>();
+        assert_eq!(forks, (11..=17).map(|id| (id, 10)).collect::<Vec<_>>());
+        assert_eq!(session_slots(&exports, "first"), vec![18]);
+
+        // A fresh session can no longer recover any of the seven siblings.
+        // The prewarmed one already has 17 and can continue through 18.
+        request(&dir.0, "late");
+        let next = frozen(&mut source, 19);
+        assert_eq!(session_slots(&next, "late"), vec![18, 19]);
+        assert_eq!(session_slots(&next, &warm), vec![18, 19]);
+        let retained = next.iter().find(|m| m.session_id == warm).unwrap();
+        assert_eq!(retained.parent.bank_id, 17);
+    }
+}
+
+fn register_wide(dir: &Path, suffix: &str) -> String {
+    let session = format!("{SCOPE_WARM_PREFIX}{suffix}");
+    replay_request(dir, &session, 11);
+    let path = dir.join(format!("{session}.request"));
+    let mut request: SessionRequest =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    request.scope_accounts.push(key(3));
+    std::fs::write(path, serde_json::to_vec(&request).unwrap()).unwrap();
+    session
+}
+
+fn detached_warm(dir: &Path, max_updates: usize, max_bytes: usize) -> Observer {
+    let mut cfg = source_config(dir, 8, 4, None);
+    cfg.max_updates = max_updates;
+    cfg.max_bytes = max_bytes;
+    request(dir, "first");
+    let mut source = Observer::new(cfg).unwrap();
+    source.genesis("localnet").unwrap();
+    let old = register_wide(dir, "old");
+    source.observe(write(10)).unwrap();
+    frozen(&mut source, 10);
+    std::fs::remove_file(dir.join(format!("{old}.request"))).unwrap();
+    assert!(source.keys().contains(&key(3)));
+    source
+}
+
+#[test]
+fn detached_warm_yields_write_versions_in_both_orders_and_fences_equal_final_bytes() {
+    for warm_first in [false, true] {
+        let dir = Temp::new();
+        let mut source = detached_warm(&dir.0, 2, 50_000);
+        let mut optional = write(11);
+        optional.pubkey = key(3);
+        let mut second = write(11);
+        second.write_version += 1;
+        let mut rows = vec![write(11), second];
+        rows.insert(if warm_first { 0 } else { 2 }, optional);
+        for row in rows {
+            source.observe(row).unwrap();
+        }
+        // Retry before freeze. Matching final bytes cannot attest the lost write.
+        let retry = register_wide(&dir.0, "retry");
+        let first = frozen(&mut source, 11);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].session_id, "first");
+        assert_eq!(first[0].native_writes.len(), 2);
+        assert_eq!(session_slots(&frozen(&mut source, 12), &retry), vec![12]);
+    }
+}
+
+#[test]
+fn optional_writes_yield_to_transaction_and_frozen_cache_byte_limits() {
+    for transaction_pressure in [false, true] {
+        let dir = Temp::new();
+        let mut optional = write(11);
+        optional.pubkey = key(3);
+        optional.data_base64 = "AAAA".repeat(1600);
+        let max_bytes = serde_json::to_vec(&optional).unwrap().len() + 100;
+        let mut source = detached_warm(&dir.0, 8, max_bytes);
+        source.observe(optional.clone()).unwrap();
+        let exports = if transaction_pressure {
+            source.observe_transactions(11, 11, [(0, &[1u8; 64][..])]).unwrap();
+            source.frozen_with_transactions(identity(11, Some(10)), 1, read_frozen_account).unwrap()
+        } else {
+            source.frozen(identity(11, Some(10)), |id| {
+                let mut account = read_frozen_account(id)?;
+                if id == optional.pubkey {
+                    account.data_base64 = optional.data_base64.clone();
+                }
+                Ok(account)
+            }).unwrap()
+        };
+        assert_eq!(exports.len(), 1);
+        assert_eq!(exports[0].session_id, "first");
+        assert_eq!(exports[0].native_transactions.is_some(), transaction_pressure);
+        assert_eq!(source.keys(), vec![key(1)]);
+        let retry = register_wide(&dir.0, "retry");
+        assert!(session_slots(&frozen(&mut source, 12), &retry).is_empty());
+        assert_eq!(session_slots(&frozen(&mut source, 13), &retry), vec![13]);
+    }
+}
+
+#[test]
+fn warm_retry_recovers_native_writes_while_narrow_owner_remains_registered() {
+    let dir = Temp::new();
+    let mut source = observer(&dir.0);
+    let old = register_wide(&dir.0, "old");
+    source.observe(write(10)).unwrap();
+    frozen(&mut source, 10);
+    assert_eq!(session_slots(&frozen(&mut source, 11), &old), vec![11]);
+    std::fs::remove_file(dir.0.join(format!("{old}.request"))).unwrap();
+    for slot in 12..=14 {
+        assert!(source.keys().contains(&key(3)));
+        let mut row = write(slot);
+        row.pubkey = key(3);
+        source.observe(row).unwrap();
+        let only_owner = frozen(&mut source, slot);
+        assert_eq!(only_owner.len(), 1);
+        assert_eq!(only_owner[0].session_id, "first");
+        assert!(only_owner[0].native_writes.is_empty());
+    }
+    let retry = register_wide(&dir.0, "retry");
+    let replay = frozen(&mut source, 15);
+    assert_eq!(session_slots(&replay, &retry), vec![11, 12, 13, 14]);
+    for manifest in replay.iter().filter(|m| m.session_id == retry && m.bank.slot > 11) {
+        assert_eq!(manifest.native_writes.len(), 1);
+        assert_eq!(manifest.native_writes[0].pubkey, key(3));
+        assert_eq!(manifest.native_writes[0].write_slot, manifest.bank.slot);
+    }
 }
 
 #[test]
