@@ -11,6 +11,28 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import fixed_quote_matrix as matrix
 import quote_handoff as handoff
 from quote_window_coverage import PROFILE_FAMILIES, SOLANA_FAMILIES
+from r01_public_catalog_solana_process import DEFAULT_LABELS, SPECS
+
+
+def attach_settlement(row):
+    label, = [name for name in DEFAULT_LABELS
+              if matrix.protocol_family(SPECS[name][1]) == matrix.protocol_family(row['protocol'])]
+    sell, buy = ('a', 'b') if row['direction'] == 'ZERO_FOR_ONE' else ('b', 'a')
+    out = row['kind'] == 'EXACT_OUT'
+    sold, bought = (100, 15000) if out else (1000000, 1000)
+    row.update(case=label, protocol=SPECS[label][1], sell=sell, buy=buy, amount_in=str(sold),
+               reference_amount_in=str(sold), amount_out=str(bought), reference_amount_out=str(bought))
+
+    def account(name, mint, delta):
+        return dict(address=label + name, owner=name, mint=mint, before='2000000',
+                    after=str(2000000 + delta), delta=str(delta))
+
+    row['controlled_spl_settlement'] = dict(
+        synthetic_local_funding=True, unit='token-atom', plan_hash=row['planHash'],
+        transaction_sha256=handoff.canonical(row), min_buy_amount='15000' if out else '995',
+        max_sell_amount='101' if out else None,
+        accounts=dict(payer=account('pay', sell, -sold), recipient=account('receive', buy, bought),
+                      input_vault=account(sell, sell, sold), output_vault=account(buy, buy, -bought)))
 
 
 def samples():
@@ -97,6 +119,7 @@ class ProcessCoverageTest(unittest.TestCase):
             row['policyVersion'] = handoff.POLICY
             row['splitEvaluationPolicy'] = 'RESERVE_GRID_AND_OFF_GRID_EVALUATIONS_V39'
             if row['chainKey'].startswith('solana:'):
+                attach_settlement(row)
                 self.solana.append(row)
                 continue
             if len(self.evm) % 4 == 0:
@@ -146,7 +169,10 @@ class ProcessCoverageTest(unittest.TestCase):
             pins.update({f'{name}/router-binary': 'router' for name in matrix.grid_parity.PINS})
             pins.update({f'{name}/parser-binary': 'parser' for name in matrix.grid_parity.PINS})
             source['evm_process'] = dict(process, inputs_sha256=pins)
-        solana = dict(binaries=dict(router='router'), fresh_original_SBF_execution=True, bound_cells=12)
+        solana = dict(binaries=dict(router='router'), fresh_original_SBF_execution=True, bound_cells=12,
+                      scope='FIXED_PUBLIC_ACCOUNTS_CONTROLLED_SBF', matched_cells=12, controlled_spl_settlement_cells=12,
+                      historical_original_bank_verified=False, production_router_instruction_execution_verified=False,
+                      current_mainnet_freshness_claimed=False)
         with patch.object(matrix, 'evm_plans', return_value=(evm, source)), \
                 patch.object(matrix, 'solana_plans', return_value=(self.solana, solana)):
             return matrix.run(args)
@@ -221,6 +247,40 @@ class ProcessCoverageTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             handoff.verify_matrix(report, 'router', require_evm_process=True)
         self.assertFalse(self.report(strict=True)['passed'])
+
+    def test_controlled_spl_replay_cannot_be_downgraded_or_reassigned(self):
+        original = self.report()
+        for mutation in ('omit', 'count', 'production', 'swap', 'direction', 'input', 'output',
+                         'payer', 'recipient', 'input_vault', 'output_vault', 'wire', 'max', 'min'):
+            report = deepcopy(original)
+            source = report['sources']['solana']
+            rows = [c['plans'][0] for c in report['cells'] if c['chain'].startswith('solana:')]
+            row = rows[0]
+            settlement = row['controlled_spl_settlement']
+            if mutation == 'omit':
+                del source['controlled_spl_settlement_cells']
+                for entry in rows:
+                    del entry['controlled_spl_settlement']
+            elif mutation == 'count':
+                source['controlled_spl_settlement_cells'] -= 1
+            elif mutation == 'production':
+                source['production_router_instruction_execution_verified'] = True
+            elif mutation == 'swap':
+                row['controlled_spl_settlement'] = rows[1]['controlled_spl_settlement']
+            elif mutation == 'direction':
+                row['direction'] = rows[1]['direction']
+            elif mutation in ('input', 'output'):
+                row['reference_amount_' + ('in' if mutation == 'input' else 'out')] = '1'
+            elif mutation == 'wire':
+                settlement['transaction_sha256'] = rows[1]['controlled_spl_settlement']['transaction_sha256']
+            elif mutation == 'max':
+                rows[2]['controlled_spl_settlement']['max_sell_amount'] = '1000000'
+            elif mutation == 'min':
+                settlement['min_buy_amount'] = '1'
+            else:
+                settlement['accounts'][mutation]['after'] = '0'
+            with self.subTest(field=mutation), self.assertRaises(ValueError):
+                handoff.verify_matrix(report, 'router')
 
     def test_split_policy_is_consistent_across_profiles_and_fixed_handoff(self):
         report = self.report()

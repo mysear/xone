@@ -62,7 +62,8 @@ class HandoffTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'plan policy mismatch'):
             gate.verify_matrix(matrix, 'router')
         plans[0]['policyVersion'] = new
-        self.assertEqual(len(gate.verify_matrix(matrix, 'router')), 68)
+        with self.assertRaisesRegex(ValueError, 'controlled Solana'):
+            gate.verify_matrix(matrix, 'router')
 
     def test_router_and_harness_have_distinct_capture_digests(self):
         with TemporaryDirectory() as tmp:
@@ -163,6 +164,25 @@ class CapturedHandoffTest(unittest.TestCase):
                 altered['sources']['solana']['fresh_original_SBF_execution'] = False
             with self.subTest(mutation=mutation), self.assertRaises(ValueError):
                 gate.verify_matrix(altered, router, policy=policy)
+
+    @unittest.skipUnless(os.environ.get('XONE_SOLANA_BOUND_RESULTS'), 'requires fixed Solana process results')
+    def test_matrix_binds_original_actors_limits_and_parser_vaults(self):
+        matrix, _ = read(Path(os.environ['XONE_GRID_CASE_DIR']) / 'matrix.json')
+        router = matrix['sources']['solana']['binaries']['router']
+        directory = Path(os.environ['XONE_SOLANA_BOUND_RESULTS'])
+        records = {case: read(directory / case / 'result.json')[0] for case in ('cpmm', 'clmm', 'orca')}
+        self.assertEqual(len(gate.verify_matrix(matrix, router, bound_records=records)), 68)
+        for case, record in records.items():
+            pool, = record['parser_baseline']['body']['pools']
+            state, = [v for v in pool.values() if isinstance(v, dict) and 'vault0' in v]
+            bound = record['address_free_exact_out_quotes'][1]['bound']
+            for target, key in [(state, 'vault0'), (state, 'raw_vault1'), (bound['request'], 'recipient'),
+                                (bound['response']['body'], 'maxSellAmount'), (bound['evidence'], 'body_sha256')]:
+                saved = target[key]
+                target[key] = 'wrong'
+                with self.subTest(case=case, field=key), self.assertRaisesRegex(ValueError, 'Solana bound'):
+                    gate.verify_matrix(matrix, router, bound_records=records)
+                target[key] = saved
 
     def test_base_profiles_are_not_interchangeable(self):
         normal, _ = read(Path(os.environ['XONE_GRID_CASE_DIR']) / 'base-grid.json')

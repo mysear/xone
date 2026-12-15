@@ -879,6 +879,19 @@ python3 integration/tools/acceptance/multihop_commitment.py "$out/fixed_eth_mult
 
 `quote_handoff.py` 默认核对 `quote-search-policy/219`。复验旧报告须用 `--policy` 明确指定对应版本，支持 `quote-search-policy/207` 至 `quote-search-policy/218`。同一交接中的单池、双跳、拆单及共享池报价须使用同一策略。
 
+前两阶段使用 `--quote-only`，采集和复验都必须显式选择。使用下文同一套输入和新的 `supplement` 目录，将共享池采集和交接两条命令分别替换为以下命令。保留下文的二进制摘要生成和前后核对步骤。
+
+```sh
+XONE_VERIFIED_BURST=1 python3.11 "$tools/ordered_split_http.py" --shared-geth-refresh dag --quote-only \
+  "$harness" "$supplement/shared-bank.json" "$supplement/dag" "$geth"
+# 核对二进制并按下文写入 router.sha256、harness.sha256 后执行
+python3.11 "$tools/quote_handoff.py" --quote-only --grid-dir "$grid" --supplement-dir "$supplement" \
+  --evm-reports "$XONE_GRID_REPORTS" --catalog "$catalog" --bank-directory "$bank_directory" \
+  --router "$router" --harness "$harness" --output "$supplement/handoff.json"
+```
+
+仅报价模式复核 FAST 和 VERIFIED 报价、候选费用、共享池逐步金额、本地节点模拟、缓存和重组失效。每个方向在 `unified-verification.json` 记录请求路径。报告标记 `quote_only=true`、`shared_build_verified=false`。该归档不能用于要求构造证据的默认验收。交接中的 `/219` 固定单池还要求 12 格 Solana 受控账户收付复验，核对原始请求、计划、槽、池金库和账户余额变化。三个独立槽的本地对照不能证明主网同节点 Bank。
+
 `/218` 在 `sharedV2BranchTripleSeed` 中增加 `maxExactOutAtoms` 和 `maxExactOutEstimates`。三分支 ExactOut 的分配目标合计最多 512 原子，最多估算 130,305 种分配。共享后缀的目标是公共段所需的中间币输入。ExactIn 上限和正式复核预算保持不变。
 
 `/219` 在策略哈希中绑定每个路径前缀按物理池计数的规则和跨快照仿真预算范围。交接时核对 `multiAssetPoolSlotPolicy` 和 `candidateSimulationBudgetScope`。同一请求重算时，前一视图的仿真次数仍占用额度，前一视图的报价不能替代当前视图的复算。

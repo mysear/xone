@@ -77,29 +77,35 @@ def _check_execution(quote, proof, simulation, build):
     outcome = simulation['outcome']
     execution, settlement = outcome['execution'], node['settlement']
     selection = quote['quality']['costRanking']['executionSelection']
-    audit_router_build(quote, build, True)
     evidence_id = digest(proof)
-    require(evidence_id == quote['verification']['evidenceId'] == build['quoteVerificationEvidenceId']
-            and all(build[k] == simulation[k] for k in (
+    require(evidence_id == quote['verification']['evidenceId'] == simulation['quoteVerificationEvidenceId']
+            and all(simulation[k] == quote[k] for k in ('quoteId', 'quoteViewId', 'snapshotRef', 'planHash',
+                                                        'executionSelectionHash'))
+            and simulation['quoteKind'] == quote['kind']
+            and simulation['sharedDagCandidateHash'] == selection['candidateHash']
+            and simulation['sharedBasisPlanHash'] == selection['sharedBasisPlanHash']
+            and simulation['executionSelectionHash'] == proof['executionSelectionHash']
+            == quote['verification']['executionSelectionHash']
+            and simulation['nodeSimulation'] == node
+            and simulation['bindingHash'] == node['bindingHash'] == selection['bindingHash']
+            and digest([simulation['transaction'], simulation['transactionContext']]) == proof['transactionCommitment']
+            and simulation['bundleHash'] == proof['bundleHash'] and simulation['workerHash'] == proof['workerHash']
+            and simulation['authority'] == 'PROVIDED_LOCAL_STATE' and simulation['verified'] is False,
+            'DAG simulation identity')
+    if build is not None:
+        audit_router_build(quote, build, True)
+        require(all(build[k] == simulation[k] for k in (
                 'quoteId', 'quoteKind', 'quoteViewId', 'snapshotRef', 'planHash', 'sharedBasisPlanHash',
                 'sharedDagCandidateHash', 'executionSelectionHash', 'bindingHash', 'bundleHash', 'transaction',
                 'transactionContext', 'quoteVerificationEvidenceId', 'nodeSimulation', 'costs', 'authority'))
-            and all(build[k] == quote[k] for k in ('quoteId', 'quoteViewId', 'snapshotRef', 'planHash',
-                                                    'executionSelectionHash'))
-            and build['sharedDagCandidateHash'] == selection['candidateHash']
-            and build['sharedBasisPlanHash'] == selection['sharedBasisPlanHash']
-            and build['executionSelectionHash'] == proof['executionSelectionHash']
-            == quote['verification']['executionSelectionHash']
-            and build['nodeSimulation'] == node and build['bindingHash'] == node['bindingHash'] == selection['bindingHash']
-            and build['transactionCommitment'] == proof['transactionCommitment']
-            and build['bundleHash'] == proof['bundleHash'] and simulation['workerHash'] == proof['workerHash']
-            and build['simulationEvidenceHash'] == digest(simulation)
-            and build['buildHash'] == digest({k: v for k, v in build.items() if k != 'buildHash'}),
-            'DAG build identity')
-    require(build['independentExecutionVerified'] is True and build['requiresSignature'] is True
-            and all(build[k] is False for k in ('ready', 'signed', 'submitted', 'verified'))
-            and build['blockers'] == ['LIVE_STATE_AND_COMPLETE_CHAIN_FEE_VALIDATION_REQUIRED'],
-            'DAG local build authority')
+                and build['transactionCommitment'] == proof['transactionCommitment']
+                and build['simulationEvidenceHash'] == digest(simulation)
+                and build['buildHash'] == digest({k: v for k, v in build.items() if k != 'buildHash'}),
+                'DAG build identity')
+        require(build['independentExecutionVerified'] is True and build['requiresSignature'] is True
+                and all(build[k] is False for k in ('ready', 'signed', 'submitted', 'verified'))
+                and build['blockers'] == ['LIVE_STATE_AND_COMPLETE_CHAIN_FEE_VALIDATION_REQUIRED'],
+                'DAG local build authority')
     require(simulation['verification']['success'] is True and outcome['matches_plan'] is True
             and execution['status'] == 'SUCCESS' and execution['gas_used'] == node['gasUsed']
             and execution['output'] == node['returnData'] and execution['logs_hash'] == node['logsHash']
@@ -180,14 +186,16 @@ def _check_cache(load, label, unified, quote, endpoint):
     require(min(ends) - max(starts) == integer(burst['overlapNs'], 1), 'DAG burst overlap')
 
 
-def _mode(load, label, policy):
+def _mode(load, label, policy, quote_only):
     exact = label == 'exact-out'
     prefix = 'exact-out-bank/' if exact else ''
     bank, headers = load(prefix + 'bank.json'), load(prefix + 'headers.json')
     source, execution = headers['source'], headers['execution']
     binding = bank['binding']
-    unified, quote, proof, simulation, build = (load(label + '/' + name + '.json') for name in (
-        'unified-verification', 'verified-quote', 'verified-evidence', 'verified-simulation', 'verified-build'))
+    unified, quote, proof, simulation = (load(label + '/' + name + '.json') for name in (
+        'unified-verification', 'verified-quote', 'verified-evidence', 'verified-simulation'))
+    require(unified.get('quoteOnly', False) is quote_only, 'DAG archive scope')
+    build = None if quote_only else load(label + '/verified-build.json')
     request = unified['request']
     block = quote['snapshotRef']['block']
     expires = quote['validity']['expiresAtMs']
@@ -224,17 +232,28 @@ def _mode(load, label, policy):
     _check_steps(bank, request, quote, simulation, tx_time)
     _check_execution(quote, proof, simulation, build)
     base = '/v1/quotes/' + quote['quoteId']
-    paths = ['/v1/quotes', '/v1/quote-exact-out' if exact else '/v1/quote', base + '/build', base + '/simulate']
+    paths = ['/v1/quotes', '/v1/quote-exact-out' if exact else '/v1/quote']
+    if quote_only:
+        fast = load(label + '/quote.json')
+        endpoints = set(paths)
+        for q in (fast, quote):
+            endpoints.update(('/v1/quotes/' + q['quoteId'] + '/simulate', '/internal/quotes/' + q['quoteId'] + '/evidence'))
+        require(fast['quoteId'] != quote['quoteId'] and fast['kind'] == quote['kind']
+                and set(unified['requestPaths']) == endpoints and unified['simulationHash'] == digest(simulation),
+                'DAG quote-only evidence')
+    else:
+        paths.append(base + '/build')
+    paths.append(base + '/simulate')
     _check_cache(load, label, unified, quote, paths[1])
     require(unified['rejections'] == [dict(path=p, status=409, response=dict(error='SNAPSHOT_REORGED'))
                                       for p in paths], 'DAG invalidation after rewind')
     return dict(quoteId=quote['quoteId'], planHash=quote['planHash'], executionBindingHash=quote['executionBindingHash'],
-                transactionCommitment=build['transactionCommitment'], buildHash=build['buildHash'],
+                transactionCommitment=proof['transactionCommitment'], **({} if quote_only else dict(buildHash=build['buildHash'])),
                 evidenceId=digest(proof), expiresAtMs=expires, sourceBlock=block['hash'],
                 executionBlock=execution['hash'], steps=len(quote['routes']), ready=False)
 
 
-def verify_shared(dag_dir: Path, policy: str) -> dict:
+def verify_shared(dag_dir: Path, policy: str, *, quote_only=False) -> dict:
     files = {}
 
     def load(name):
@@ -242,7 +261,10 @@ def verify_shared(dag_dir: Path, policy: str) -> dict:
         return data
 
     try:
-        modes = {label: _mode(load, label, policy) for label in ('exact-in', 'exact-out')}
+        if quote_only:
+            require(not any((dag_dir / label / name).exists() for label in ('exact-in', 'exact-out')
+                            for name in ('build.json', 'verified-build.json')), 'DAG unexpected build')
+        modes = {label: _mode(load, label, policy, quote_only) for label in ('exact-in', 'exact-out')}
     except (OSError, KeyError, TypeError, IndexError, RuntimeError, ValueError, ArithmeticError) as exc:
         raise ValueError(f'shared DAG: {exc}') from exc
-    return dict(policy=policy, modes=modes, files=files)
+    return dict(policy=policy, modes=modes, files=files, **({'quote_only': True} if quote_only else {}))

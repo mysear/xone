@@ -8,6 +8,7 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import re
 import select
 import socket
 import subprocess
@@ -708,8 +709,14 @@ def verified_burst(post, cached, unified, endpoint, legacy, output):
     return dict(overlapNs=overlap, samples=samples)
 
 
+def check_quote_path(path):
+    require(path in ('/v1/quote', '/v1/quote-exact-out', '/v1/quotes')
+            or re.fullmatch(r'/(?:v1/quotes/(?:xo-)?[0-9a-f]{64}/simulate|internal/quotes/(?:xo-)?[0-9a-f]{64}/evidence)', path),
+            'unexpected quote-only endpoint')
+
+
 def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suffix', exact_out=None,
-                         node=None, rewind=None, refresh=False, interrupted=False):
+                         node=None, rewind=None, refresh=False, interrupted=False, *, quote_only=False):
     output.mkdir(parents=True)
     info_path = output / 'ready.json'
     env = {key: value for key, value in os.environ.items() if not key.startswith('XONE_')}
@@ -726,6 +733,9 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
     mismatch = f'EXECUTION_SHARED_{flow.upper()}_HASH_MISMATCH'
     ttl_ms = 10000
     compare = 'orderedExecutor' in report['binding']
+    if quote_only:
+        require(refresh and node and rewind and compare and not interrupted and flow == 'dag' and mode == 'priced',
+                'quote-only requires a refreshed shared DAG comparison')
     if compare:
         tokens = report['binding']['cases'][0]['legs'][0]['tokens']
         config, _, _ = prepare(output / 'prices', 'stale' if mode == 'stale' else 'priced', source=dict(
@@ -746,7 +756,12 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
                 time.sleep(.05)
             info = json.loads(info_path.read_bytes())
 
+            paths = []
+
             def post(path, body=None, client=opener):
+                if quote_only:
+                    check_quote_path(path)
+                    paths.append(path)
                 data = None if body is None else json.dumps(body).encode()
                 request = urllib.request.Request(info['api'] + path, data=data,
                     headers={'Authorization': 'Bearer ' + info['token'], 'Content-Type': 'application/json'})
@@ -787,7 +802,8 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
                     require(len(steps) == 5 and len(final['inputFromSteps']) == 2 and
                             int(final['amountIn']) == sum(int(steps[i]['amountOut']) for i in final['inputFromSteps']),
                             'shared DAG join amount conservation')
-                for path in (f"/v1/quotes/{quote['quoteId']}/simulate", f"/v1/quotes/{quote['quoteId']}/build"):
+                for action in (('simulate',) if quote_only else ('simulate', 'build')):
+                    path = f"/v1/quotes/{quote['quoteId']}/{action}"
                     status, invalid = post(path, {candidate_field: candidate['candidateHash'],
                                                   'sharedSuffixCandidateHash': '0' * 64})
                     expected_error = 'INVALID_BUILD_REQUEST' if path.endswith('/build') else 'INVALID_SIMULATION_REQUEST'
@@ -944,12 +960,13 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
                     and replay['costs']['callerApproval']['status'] == 'SUFFICIENT',
                     'candidate evidence scope or allowance')
             build_path = f"/v1/quotes/{quote['quoteId']}/build"
+            destinations = (path,) if quote_only else (path, build_path)
             if node:
                 selection = quote['quality']['costRanking'].get('executionSelection') if compare else None
                 requests = [{candidate_field: candidate['candidateHash']}]
                 if selection:
                     requests.append({'executionSelectionHash': selection['selectionHash']})
-                if not quote.get('executionSelectionHash'):
+                if not quote_only and not quote.get('executionSelectionHash'):
                     status, invalid = post(build_path, {'checkEvmSimulation': True})
                     require(status == 400 and invalid['error'] == 'INVALID_BUILD_REQUEST', str(invalid))
                 for selected in requests:
@@ -987,34 +1004,36 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
                                 and selection['executionFeeNative'] == observed['executionFee']['amountWei']
                                 and selection['payerNetNativeDebit'] == checked['costs']['payerNetNativeDebit'],
                                 'Geth execution differs from the fee-ranked selection')
-                    status, built_checked = post(build_path, request)
-                    require(status == 200 and all(built_checked[key] == value for key, value in selected.items())
-                            and built_checked['nodeSimulation'] == observed
-                            and built_checked['transaction'] == checked['transaction']
-                            and built_checked['bindingHash'] == checked['bindingHash']
-                            and built_checked['simulationEvidenceHash'] == digest(checked)
-                            and built_checked['buildHash'] == digest({k: v for k, v in built_checked.items() if k != 'buildHash'})
-                            and not built_checked['ready'] and not built_checked['verified'], str(built_checked))
+                    if not quote_only:
+                        status, built_checked = post(build_path, request)
+                        require(status == 200 and all(built_checked[key] == value for key, value in selected.items())
+                                and built_checked['nodeSimulation'] == observed
+                                and built_checked['transaction'] == checked['transaction']
+                                and built_checked['bindingHash'] == checked['bindingHash']
+                                and built_checked['simulationEvidenceHash'] == digest(checked)
+                                and built_checked['buildHash'] == digest({k: v for k, v in built_checked.items() if k != 'buildHash'})
+                                and not built_checked['ready'] and not built_checked['verified'], str(built_checked))
                     filename = 'node-selection.json' if 'executionSelectionHash' in selected else 'node-simulation.json'
                     (output / filename).write_text(json.dumps(checked) + '\n')
             status, invalid = post(path, {candidate_field: '0' * 64})
             require(status == 422 and invalid['error'] == mismatch,
                     str(invalid))
-            build_request = {candidate_field: candidate['candidateHash']}
-            status, built = post(build_path, build_request)
-            require(status == 200, str(built))
-            audit_router_build(quote, built, False)
-            for field in ('quoteId', 'quoteViewId', 'planHash', 'snapshotRef', candidate_field,
-                          'bindingHash', 'bundleHash', 'transaction', 'transactionContext', 'costs', 'authority'):
-                require(built[field] == replay[field], 'build evidence mismatch for ' + field)
-            require(built['requiresSignature'] and not any(built[key] for key in ('signed', 'submitted', 'ready', 'verified')),
-                    'build authority or signing status')
-            require(built['simulationEvidenceHash'] == digest(replay) and
-                    built['buildHash'] == digest({key: value for key, value in built.items() if key != 'buildHash'}),
-                    'build or simulation evidence hash mismatch')
+            if not quote_only:
+                build_request = {candidate_field: candidate['candidateHash']}
+                status, built = post(build_path, build_request)
+                require(status == 200, str(built))
+                audit_router_build(quote, built, False)
+                for field in ('quoteId', 'quoteViewId', 'planHash', 'snapshotRef', candidate_field,
+                              'bindingHash', 'bundleHash', 'transaction', 'transactionContext', 'costs', 'authority'):
+                    require(built[field] == replay[field], 'build evidence mismatch for ' + field)
+                require(built['requiresSignature'] and not any(built[key] for key in ('signed', 'submitted', 'ready', 'verified')),
+                        'build authority or signing status')
+                require(built['simulationEvidenceHash'] == digest(replay) and
+                        built['buildHash'] == digest({key: value for key, value in built.items() if key != 'buildHash'}),
+                        'build or simulation evidence hash mismatch')
             if compare:
                 chosen = quote['quality']['costRanking'].get('executionSelection')
-                for destination in (path, build_path):
+                for destination in destinations:
                     status, invalid = post(destination, {'executionSelectionHash': '0' * 64})
                     require(status == 422 and invalid['error'] == 'EXECUTION_SELECTION_HASH_MISMATCH', str(invalid))
                 if chosen:
@@ -1023,23 +1042,27 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
                     require(status == 200 and selected_replay['executionSelectionHash'] == chosen['selectionHash']
                             and selected_replay['transaction'] == replay['transaction']
                             and selected_replay['bindingHash'] == chosen['bindingHash'], str(selected_replay))
-                    status, selected_build = post(build_path, selection_request)
-                    require(status == 200 and selected_build['executionSelectionHash'] == chosen['selectionHash']
-                            and selected_build['transaction'] == built['transaction']
-                            and selected_build['bindingHash'] == chosen['bindingHash']
-                            and selected_build['simulationEvidenceHash'] == digest(selected_replay), str(selected_build))
+                    if not quote_only:
+                        status, selected_build = post(build_path, selection_request)
+                        require(status == 200 and selected_build['executionSelectionHash'] == chosen['selectionHash']
+                                and selected_build['transaction'] == built['transaction']
+                                and selected_build['bindingHash'] == chosen['bindingHash']
+                                and selected_build['simulationEvidenceHash'] == digest(selected_replay), str(selected_build))
                     if quote.get('executionSelectionHash'):
-                        audit_router_build(quote, selected_build, True)
+                        if not quote_only:
+                            audit_router_build(quote, selected_build, True)
                         status, default_replay = post(path, {})
                         require(status == 200 and default_replay == selected_replay, str(default_replay))
-                        status, default_build = post(build_path, {})
-                        require(status == 200 and default_build == selected_build, str(default_build))
-            status, invalid = post(build_path, {candidate_field: '0' * 64})
-            require(status == 422 and invalid['error'] == mismatch, str(invalid))
-            if not quote.get('executionSelectionHash') and (not compare or flow == 'suffix'):
-                status, invalid = post(build_path, {})
-                default_error = 'EXECUTION_ADAPTER_UNSUPPORTED' if exact_out else 'INDEPENDENT_SIMULATION_UNAVAILABLE'
-                require(status == 422 and invalid['error'] == default_error, str(invalid))
+                        if not quote_only:
+                            status, default_build = post(build_path, {})
+                            require(status == 200 and default_build == selected_build, str(default_build))
+            if not quote_only:
+                status, invalid = post(build_path, {candidate_field: '0' * 64})
+                require(status == 422 and invalid['error'] == mismatch, str(invalid))
+                if not quote.get('executionSelectionHash') and (not compare or flow == 'suffix'):
+                    status, invalid = post(build_path, {})
+                    default_error = 'EXECUTION_ADAPTER_UNSUPPORTED' if exact_out else 'INDEPENDENT_SIMULATION_UNAVAILABLE'
+                    require(status == 422 and invalid['error'] == default_error, str(invalid))
             if not node:
                 expires = quote['validity']['expiresAtMs'] / 1000
                 time.sleep(max(0, expires - time.time()) + .05)
@@ -1085,20 +1108,21 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
                 if os.environ.get('XONE_VERIFIED_BURST') == '1':
                     burst = verified_burst(post, cached, unified_request, endpoint, verified_request, output)
                 verified_build_path = f"/v1/quotes/{verified['quoteId']}/build"
-                status, verified_build = post(verified_build_path, {})
-                require(status == 200 and verified_build['independentExecutionVerified']
-                        and verified_build['quoteVerificationEvidenceId'] == verified['verification']['evidenceId']
-                        and verified_build['nodeSimulation'] == baseline
-                        and verified_build['bindingHash'] == baseline['bindingHash']
-                        and verified_build['planHash'] == verified['planHash']
-                        and verified_build.get('routeLimits') == proof.get('routeLimits')
-                        and proof['transactionCommitment'] == digest([
-                            verified_build['transaction'], verified_build.get('transactionContext')
-                        ])
-                        and verified_build['requiresSignature']
-                        and not any(verified_build[field] for field in ('ready', 'signed', 'submitted')),
-                        str(verified_build))
-                audit_router_build(verified, verified_build, True)
+                if not quote_only:
+                    status, verified_build = post(verified_build_path, {})
+                    require(status == 200 and verified_build['independentExecutionVerified']
+                            and verified_build['quoteVerificationEvidenceId'] == verified['verification']['evidenceId']
+                            and verified_build['nodeSimulation'] == baseline
+                            and verified_build['bindingHash'] == baseline['bindingHash']
+                            and verified_build['planHash'] == verified['planHash']
+                            and verified_build.get('routeLimits') == proof.get('routeLimits')
+                            and proof['transactionCommitment'] == digest([
+                                verified_build['transaction'], verified_build.get('transactionContext')
+                            ])
+                            and verified_build['requiresSignature']
+                            and not any(verified_build[field] for field in ('ready', 'signed', 'submitted')),
+                            str(verified_build))
+                    audit_router_build(verified, verified_build, True)
                 verified_simulate_path = f"/v1/quotes/{verified['quoteId']}/simulate"
                 if flow == 'dag':
                     # Fetch the same node-backed fixture as VERIFIED pricing.
@@ -1126,9 +1150,13 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
                 require(status == 200 and verified_simulation.get('executionSelectionHash') == selection_hash
                         and verified_simulation['quoteVerificationEvidenceId'] == verified['verification']['evidenceId']
                         and verified_simulation['nodeSimulation'] == baseline
-                        and verified_build['simulationEvidenceHash'] == digest(verified_simulation)
-                        and verified_build['buildHash'] == digest({k: v for k, v in verified_build.items()
-                                                                  if k != 'buildHash'}), str(verified_simulation))
+                        and proof['transactionCommitment'] == digest([
+                            verified_simulation['transaction'], verified_simulation.get('transactionContext')
+                        ]), str(verified_simulation))
+                if not quote_only:
+                    require(verified_build['simulationEvidenceHash'] == digest(verified_simulation)
+                            and verified_build['buildHash'] == digest({k: v for k, v in verified_build.items()
+                                                                      if k != 'buildHash'}), str(verified_simulation))
                 if quote.get('executionSelectionHash'):
                     choice = verified['quality']['costRanking']['executionSelection']
                     require(selection_hash and choice['selectionHash'] == selection_hash
@@ -1136,7 +1164,7 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
                             and verified['routes'] == quote['routes']
                             and verified['consumedIn'] == quote['consumedIn']
                             and verified['grossBuyAmount'] == quote['grossBuyAmount']
-                            and verified_build['executionSelectionHash'] == selection_hash
+                            and (quote_only or verified_build['executionSelectionHash'] == selection_hash)
                             and baseline['bindingHash'] == choice['bindingHash'],
                             'verified quote did not promote the independently verified shared plan')
                 if selection_hash:
@@ -1151,15 +1179,17 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
                             and len(verification_search['attempts']) <= verification_search['eligibleAttempts']
                             <= verified['searchPolicyLimits']['maxVerifiedQuoteExecutions'],
                             'verification attempts do not bind the selected plan or exceed their cap')
-                    status, explicit_build = post(verified_build_path, {'executionSelectionHash': selection_hash})
-                    require(status == 200 and explicit_build == verified_build, str(explicit_build))
+                    if not quote_only:
+                        status, explicit_build = post(verified_build_path, {'executionSelectionHash': selection_hash})
+                        require(status == 200 and explicit_build == verified_build, str(explicit_build))
                 else:
                     ranking = verified['quality']['costRanking']
                     selected_execution = ranking.get('candidateExecutions', {}).get(verified['planHash']) or {}
                     reused = selected_execution.get('verification', {}).get('success', False)
                     require(verified['verification']['reusedLocalExecution'] == reused,
                             'the selected ordered execution must be reused when already completed')
-                (output / 'verified-build.json').write_text(json.dumps(verified_build) + '\n')
+                if not quote_only:
+                    (output / 'verified-build.json').write_text(json.dumps(verified_build) + '\n')
                 (output / 'verified-evidence.json').write_text(json.dumps(proof) + '\n')
                 (output / 'verified-simulation.json').write_text(json.dumps(verified_simulation) + '\n')
                 audit = dict(request=unified_request, legacyEndpoint='/v1/' + endpoint,
@@ -1170,13 +1200,15 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
             if rewind:
                 rewind()
                 if refresh and compare:
-                    for destination, body in (('/v1/quotes', unified_request), ('/v1/' + endpoint, verified_request),
-                                              (verified_build_path, {}), (verified_simulate_path, {})):
+                    probes = [('/v1/quotes', unified_request), ('/v1/' + endpoint, verified_request)]
+                    if not quote_only:
+                        probes.append((verified_build_path, {}))
+                    for destination, body in [*probes, (verified_simulate_path, {})]:
                         status, invalid = post(destination, body)
                         require(status == 409 and invalid['error'] == 'SNAPSHOT_REORGED'
                                 and 'quoteId' not in invalid and 'transaction' not in invalid, str(invalid))
                         audit['rejections'].append(dict(path=destination, status=status, response=invalid))
-                for destination in (path, build_path):
+                for destination in destinations:
                     for selected in requests:
                         status, invalid = post(destination, selected | {'checkEvmSimulation': True})
                         require(status == 409 and invalid['error'] == 'EVM_NODE_SIMULATION_REORGED', str(invalid))
@@ -1188,16 +1220,21 @@ def shared_flow_scenario(binary, bank, report, output, mode='priced', flow='suff
                                                      nodeSimulation=observed)
                 }, str(evidence))
             (output / 'simulation.json').write_text(json.dumps(replay) + '\n')
-            (output / 'build.json').write_text(json.dumps(built) + '\n')
+            if not quote_only:
+                (output / 'build.json').write_text(json.dumps(built) + '\n')
             if refresh and compare:
+                if quote_only:
+                    audit.update(quoteOnly=True, requestPaths=paths, simulationHash=digest(verified_simulation))
                 (output / 'unified-verification.json').write_text(json.dumps(audit, indent=2) + '\n')
-            (output / 'report.json').write_text(json.dumps(dict(passed=True, scenarios=7 if compare else 6)) + '\n')
+            summary = dict(passed=True, quoteOnly=True) if quote_only else dict(passed=True, scenarios=7 if compare else 6)
+            (output / 'report.json').write_text(json.dumps(summary) + '\n')
         finally:
             process.terminate()
             process.wait(timeout=10)
 
 
-def run_shared_geth(binary, source, output, node, flow, cancun, refresh, bank_dir, modes, interrupted=False):
+def run_shared_geth(binary, source, output, node, flow, cancun, refresh, bank_dir, modes, interrupted=False, *,
+                    quote_only=False):
     report = json.loads(source.read_bytes())
     if refresh:
         require('orderedExecutor' in report['binding'], 'VERIFIED comparison requires an ordered executor')
@@ -1210,20 +1247,24 @@ def run_shared_geth(binary, source, output, node, flow, cancun, refresh, bank_di
             key = 'exact-out' if exact_out else 'exact-in'
             shared_flow_scenario(binary, bank, report, output / key, flow=flow, exact_out=exact_out,
                                  node=(endpoint, state_root), rewind=rewind if refresh or exact_out else None,
-                                 refresh=refresh, interrupted=interrupted)
+                                 refresh=refresh, interrupted=interrupted, quote_only=quote_only)
 
 
 if __name__ == '__main__' and sys.argv[1:2] in (
         ['--shared-geth'], ['--shared-geth-cancun'], ['--shared-geth-refresh'], ['--shared-geth-interrupted']):
     flow = sys.argv[2]
     require(flow in ('prefix', 'suffix', 'dag'), 'Unsupported shared flow')
-    binary, bank, output, node = (Path(arg).resolve() for arg in sys.argv[3:])
+    quote_only = sys.argv[3:4] == ['--quote-only']
+    require(not quote_only or (sys.argv[1] == '--shared-geth-refresh' and flow == 'dag'),
+            '--quote-only requires --shared-geth-refresh dag')
+    binary, bank, output, node = (Path(arg).resolve() for arg in sys.argv[4 if quote_only else 3:])
     summary = dict(passed=True, amount_modes=2)
     interrupted = sys.argv[1] == '--shared-geth-interrupted'
     if sys.argv[1] == '--shared-geth-refresh' or interrupted:
         # Rewinding removes block 2. Start from the original input for each mode.
-        run_shared_geth(binary, bank, output, node, flow, True, True, output, (False,), interrupted)
-        run_shared_geth(binary, bank, output, node, flow, True, True, output / 'exact-out-bank', (True,), interrupted)
+        run_shared_geth(binary, bank, output, node, flow, True, True, output, (False,), interrupted, quote_only=quote_only)
+        run_shared_geth(binary, bank, output, node, flow, True, True, output / 'exact-out-bank', (True,), interrupted,
+                        quote_only=quote_only)
         summary['unified'] = {key: json.loads((output / key / 'unified-verification.json').read_bytes())
                               for key in ('exact-in', 'exact-out')}
     else:

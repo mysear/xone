@@ -12,6 +12,16 @@ sys.path.append(str(Path(__file__).resolve().parents[1]))
 
 
 class DagAllocationTest(unittest.TestCase):
+    def test_quote_only_endpoints(self):
+        from ordered_split_http import check_quote_path
+        for prefix in ('', 'xo-'):
+            quote = prefix + 'a' * 64
+            check_quote_path(f'/v1/quotes/{quote}/simulate')
+            check_quote_path(f'/internal/quotes/{quote}/evidence')
+            for action in ('build', 'prepare', 'submit', 'simulate/../build'):
+                with self.subTest(action=action), self.assertRaises(RuntimeError):
+                    check_quote_path(f'/v1/quotes/{quote}/{action}')
+
     def test_burst_latency_includes_request_clock_sample(self):
         import ordered_split_http as collector
 
@@ -72,20 +82,25 @@ class SharedHandoffTest(unittest.TestCase):
         quote, _ = handoff_shared.read(cls.root / 'exact-in' / 'verified-quote.json')
         cls.policy = quote['searchPolicyLimits']['policyVersion']
         cls.others = [version for version in POLICIES if version != cls.policy]
+        cls.quote_only = os.environ.get('XONE_HANDOFF_QUOTE_ONLY') == '1'
 
     def test_both_modes(self):
-        result = self.mod.verify_shared(self.root, self.policy)
+        result = self.mod.verify_shared(self.root, self.policy, quote_only=self.quote_only)
+        self.assertIs(result.get('quote_only', False), self.quote_only)
+        with self.assertRaises(ValueError):
+            self.mod.verify_shared(self.root, self.policy, quote_only=not self.quote_only)
         self.assertEqual(set(result['modes']), {'exact-in', 'exact-out'})
         for label in result['modes']:
             for name in ('legacy', 'cached', 'burst'):
                 filename = f'{label}/verified-{name}.json'
                 self.assertEqual(filename in result['files'], (self.root / filename).is_file())
         for mode in result['modes'].values():
+            self.assertEqual('buildHash' in mode, not self.quote_only)
             self.assertFalse(mode['ready'])
             self.assertEqual(mode['steps'], 5)
         for version in self.others:
             with self.subTest(version=version), self.assertRaises(ValueError):
-                self.mod.verify_shared(self.root, version)
+                self.mod.verify_shared(self.root, version, quote_only=self.quote_only)
 
     def test_missing_or_altered_archive(self):
         original = self.mod.read
@@ -114,7 +129,7 @@ class SharedHandoffTest(unittest.TestCase):
             ('exact-out/verified-evidence.json', lambda x: x['nodeSimulation'].update(gasUsed=1)),
         ]:
             with self.subTest(file=filename), patch.object(self.mod, 'read', altered), self.assertRaises(ValueError):
-                self.mod.verify_shared(self.root, self.policy)
+                self.mod.verify_shared(self.root, self.policy, quote_only=self.quote_only)
 
     def test_cache_and_optional_burst(self):
         for mode, endpoint in [('exact-in', '/v1/quote'), ('exact-out', '/v1/quote-exact-out')]:
@@ -178,6 +193,30 @@ class SharedHandoffTest(unittest.TestCase):
     def test_rehashed_build_and_simulation(self):
         original = self.mod.read
         digest = self.mod.digest
+        if self.quote_only:
+            for attack in ('build', 'scope', 'simulation', 'balance'):
+                audit, _ = original(self.root / 'exact-in/unified-verification.json')
+                simulation, _ = original(self.root / 'exact-in/verified-simulation.json')
+                if attack == 'build':
+                    audit['requestPaths'].append('/v1/quotes/' + audit['quoteId'] + '/build')
+                elif attack == 'scope':
+                    del audit['quoteOnly']
+                elif attack == 'simulation':
+                    simulation['planHash'] = 'f' * 64
+                else:
+                    simulation['outcome']['balances']['recipient_buy_after'] = '1'
+                audit['simulationHash'] = digest(simulation)
+
+                def altered(path):
+                    if path == self.root / 'exact-in/unified-verification.json':
+                        return audit, digest(audit)
+                    if path == self.root / 'exact-in/verified-simulation.json':
+                        return simulation, digest(simulation)
+                    return original(path)
+
+                with self.subTest(attack=attack), patch.object(self.mod, 'read', altered), self.assertRaises(ValueError):
+                    self.mod.verify_shared(self.root, self.policy, quote_only=True)
+            return
         for attack in ('transaction', 'reserves', 'authority', 'balance'):
             simulation, _ = original(self.root / 'exact-in/verified-simulation.json')
             build, _ = original(self.root / 'exact-in/verified-build.json')

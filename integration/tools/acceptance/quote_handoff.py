@@ -3,6 +3,7 @@
 import argparse
 import json
 from pathlib import Path
+import re
 import subprocess
 
 import fixed_quote_matrix
@@ -77,7 +78,102 @@ def check_process_rows(process, plans, router):
             'inconsistent process HTTP coverage')
 
 
-def verify_matrix(matrix, router, require_evm_process=False, *, policy=POLICY):
+def check_spl_source(row, evidence, record, profile, forward):
+    """Join the fresh replay to the HTTP bodies pinned before matrix assembly."""
+    pool, = record['parser_baseline']['body']['pools']
+    state = pool[profile]
+    exact_out = row['kind'] == 'EXACT_OUT'
+    group = 'address_free_exact_out_quotes' if exact_out else 'address_free_quotes'
+    original = record[group][int(not forward)]
+    bound = original['bound']
+    request, quote = bound['request'], bound['response']['body']
+    require(row['estimate_sha256'] == original['response']['body_sha256']
+            and row['evidence_body_sha256'] == bound['evidence']['body_sha256']
+            and row['pool'] == pool['pool_id'] and row['slot'] == record['sourcebank_slot']
+            and row['hash'] == record['block']['blockhash']
+            and all(row[key] == quote[key] for key in ('quoteId', 'planHash', 'executionBindingHash',
+                                                       'quoteViewId', 'kind', 'searchPolicyHash'))
+            and row['amount_in'] == quote['consumedIn'] and row['amount_out'] == quote['grossBuyAmount']
+            and evidence['min_buy_amount'] == quote['minBuyAmount']
+            and evidence['max_sell_amount'] == quote.get('maxSellAmount'), 'Solana bound plan mismatch')
+    accounts = evidence['accounts']
+    require(accounts['payer']['owner'] == request['caller']
+            and accounts['recipient']['owner'] == request['recipient'], 'Solana bound actor mismatch')
+    for role, i, token in [('input_vault', int(not forward), 'sell'), ('output_vault', int(forward), 'buy')]:
+        require(row[token] == pool[f'token{i}'] and accounts[role]['address'] == state[f'vault{i}']
+                and accounts[role]['before'] == str(state[f'raw_vault{i}'])
+                and accounts[role]['owner'] == state.get('authority', pool['pool_id']),
+                'Solana bound vault mismatch')
+
+
+def check_spl_settlements(matrix, records):
+    from r01_public_catalog_solana_process import CHAIN, DEFAULT_LABELS, SPECS, quote_grid_request
+
+    source = matrix['sources']['solana']
+    require(source.get('controlled_spl_settlement_cells') == source.get('matched_cells') == 12
+            and source['scope'] == 'FIXED_PUBLIC_ACCOUNTS_CONTROLLED_SBF'
+            and source['historical_original_bank_verified'] is False
+            and source['production_router_instruction_execution_verified'] is False
+            and source['current_mainnet_freshness_claimed'] is False
+            and matrix['solana_separate_slots'] is True and matrix['production'] is False,
+            'missing controlled Solana settlement coverage')
+    expected = {(case, kind, 'ZERO_FOR_ONE' if forward else 'ONE_FOR_ZERO')
+                for case in DEFAULT_LABELS for kind, forward in fixed_quote_matrix.QUOTE_DIRECTIONS}
+    wires, snapshots, identities = set(), {}, {}
+    for cell in matrix['cells']:
+        if cell['chain'] != CHAIN:
+            require(all(p['chainKey'] != CHAIN and 'controlled_spl_settlement' not in p for p in cell['plans']),
+                    'misplaced Solana evidence')
+            continue
+        row, = cell['plans']
+        key = case, kind, direction = row['case'], row['kind'], row['direction']
+        require(key in expected and row['chainKey'] == CHAIN and row['protocol'] == SPECS[case][1]
+                and cell['family'] == fixed_quote_matrix.protocol_family(row['protocol'])
+                and (cell['kind'], cell['direction']) == (kind, direction)
+                and cell['delta_in'] == cell['delta_out'] == '0', 'wrong Solana cell')
+        expected.remove(key)
+        forward = direction == 'ZERO_FOR_ONE'
+        mints = (row['sell'], row['buy']) if forward else (row['buy'], row['sell'])
+        snapshot = (row['pool'], row['slot'], row['hash'], row['quoteViewId'], mints)
+        require(mints[0] != mints[1] and snapshots.setdefault(case, snapshot) == snapshot,
+                'mixed Solana pool or direction')
+        evidence = row['controlled_spl_settlement']
+        wire = evidence['transaction_sha256']
+        require(evidence['synthetic_local_funding'] is True and evidence['unit'] == 'token-atom'
+                and evidence['plan_hash'] == row['planHash'] and re.fullmatch('[0-9a-f]{64}', wire)
+                and wire not in wires, 'wrong Solana settlement binding')
+        wires.add(wire)
+        sold, bought = int(row['amount_in']), int(row['amount_out'])
+        out = kind == 'EXACT_OUT'
+        request = quote_grid_request(dict(mint_a=mints[0], mint_b=mints[1]), forward, out)
+        bps = request['slippageBps']
+        minimum = request['buyAmount'] if out else str(bought * (10000 - bps) // 10000)
+        maximum = str(min(int(request['maxSellAmount']), (sold * (10000 + bps) + 9999) // 10000)) if out else None
+        require(row['amount_in'] == row['reference_amount_in'] == str(sold) and sold > 0
+                and row['amount_out'] == row['reference_amount_out'] == str(bought) and bought > 0
+                and (bought == int(minimum) and sold <= int(maximum) if out else sold == int(request['sellAmount']))
+                and evidence['min_buy_amount'] == minimum and evidence['max_sell_amount'] == maximum,
+                'wrong Solana plan amounts or limits')
+        accounts = evidence['accounts']
+        require(len(accounts) == len({a['address'] for a in accounts.values()}) == 4
+                and accounts['payer']['owner'] != accounts['recipient']['owner'], 'wrong Solana accounts')
+        for role, mint, delta in [('payer', row['sell'], -sold), ('recipient', row['buy'], bought),
+                                  ('input_vault', row['sell'], sold), ('output_vault', row['buy'], -bought)]:
+            account = accounts[role]
+            before, after = int(account['before']), int(account['after'])
+            identity = account['address'], account['owner'], before
+            index = case, mint if role.endswith('_vault') else role
+            require(all(identity[:2]) and identities.setdefault(index, identity) == identity
+                    and account['mint'] == mint and account['delta'] == str(delta)
+                    and 0 <= before < 2**64 and 0 <= after < 2**64 and after - before == delta
+                    and account['before'] == str(before) and account['after'] == str(after),
+                    'inconsistent Solana account settlement')
+        if records is not None:
+            check_spl_source(row, evidence, records[case], SPECS[case][2], forward)
+    require(not expected, 'incomplete Solana settlement inventory')
+
+
+def verify_matrix(matrix, router, require_evm_process=False, *, policy=POLICY, bound_records=None):
     require(policy in POLICIES, 'unsupported handoff policy')
     if require_evm_process:
         require(fixed_quote_matrix.process_complete(matrix.get('evm_process', {})),
@@ -97,6 +193,14 @@ def verify_matrix(matrix, router, require_evm_process=False, *, policy=POLICY):
     # matrix must carry it on every plan, including the Solana cells.
     if any('splitEvaluationPolicy' in plan for plan in plans):
         require(len({policy_key(plan) for plan in plans}) == 1, 'mixed fixed split evaluation policy')
+    # Historical policy fixtures may predate the controlled SPL replay. A
+    # new handoff always has the original records, even under an old policy.
+    if (bound_records is not None or policy == POLICY or 'controlled_spl_settlement_cells' in solana
+            or any('controlled_spl_settlement' in p for p in plans)):
+        try:
+            check_spl_settlements(matrix, bound_records)
+        except (KeyError, TypeError, AttributeError, IndexError) as exc:
+            raise ValueError('invalid Solana settlement evidence') from exc
     process = matrix.get('evm_process')
     if process is not None and process != dict(status='NOT_CHECKED', full_grid_complete=False):
         try:
@@ -139,6 +243,7 @@ def check_group_policies(groups, expected):
 
 def run(args, folder):
     policy = getattr(args, 'policy', POLICY)
+    quote_only = getattr(args, 'quote_only', False)
     require(policy in POLICIES, 'unsupported handoff policy')
     grid, extra = args.grid_dir, args.supplement_dir
     dag = extra / 'dag'
@@ -161,8 +266,8 @@ def run(args, folder):
     if canonical({r['archive_id']: r for r in addressed['derived_snapshots']}) != DERIVATIVES:
         for kind in ('pair', 'balance'):
             load(proof_path(args.evm_reports, kind))
-    for name in ('summary.json', 'cpmm/result.json', 'clmm/result.json', 'orca/result.json'):
-        load(grid / 'bound' / name)
+    load(grid / 'bound' / 'summary.json')
+    records = {case: load(grid / 'bound' / case / 'result.json') for case in ('cpmm', 'clmm', 'orca')}
     load(args.catalog)
     hop_path = grid / 'fixed_eth_multihop_grid.json'
     hops = load(hop_path)
@@ -183,7 +288,8 @@ def run(args, folder):
         for name in ('ready.json', 'alternative-1.json', 'verified-alternative-1.json',
                      'verified-simulation.json'):
             load(dag / mode / name)
-    shared = verify_shared(dag, policy)
+    shared = verify_shared(dag, policy, quote_only=quote_only)
+    require(shared.get('quote_only', False) is quote_only, 'shared handoff mode mismatch')
     costs = verify_costs(dag, policy)
     check_shared(dag, quotes, shared, costs, policy=policy)
     for name, sha in shared['files'].items():
@@ -197,7 +303,7 @@ def run(args, folder):
     matrix = fixed_quote_matrix.run(matrix_args)
     write(matrix_path, matrix)
     groups['single_pool'] = verify_matrix(matrix, builds['router'], getattr(args, 'require_evm_process', False),
-                                          policy=policy)
+                                          policy=policy, bound_records=records)
     require(all(policy_key(p) == expected for p in groups['single_pool']), 'mixed fixed matrix policy')
     process = matrix['evm_process']
     require(process.get('inputs_sha256', {}) == process_pins, 'process inputs changed during matrix replay')
@@ -219,7 +325,10 @@ def run(args, folder):
     require(fixed_quote_matrix.process_inputs(args) == process_pins, 'process inputs changed during handoff')
     for path, sha in files.items():
         require(digest(path.read_bytes()) == sha, f'input changed during replay: {path}')
+    settlements = [p['controlled_spl_settlement'] for p in groups['single_pool'] if 'controlled_spl_settlement' in p]
     return dict(policy=policy, router_sha256=builds['router'], harness_sha256=builds['harness'],
+                quote_only=quote_only, shared_build_verified=not quote_only,
+                controlled_spl_settlement_cells=len(settlements), controlled_spl_settlements_sha256=canonical(settlements),
                 binary_scope=dict(router='SOLANA_BOUND_GRID_ARCHIVED_PROCESS',
                                   evm_process='ROUTER_HTTP_FIXED_REPLAY' if process_pins else 'NOT_CHECKED',
                                   harness='SHARED_GETH_DAG_CAPTURE_DIGEST',
@@ -236,6 +345,8 @@ def run(args, folder):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     fixed_quote_matrix.add_process_args(parser)
+    parser.add_argument('--quote-only', action='store_true',
+                        help='verify the shared DAG quotes and simulations without a Router build claim')
     parser.add_argument('--policy', choices=POLICIES, default=POLICY, help='require a single policy across all groups')
     for name in ('grid-dir', 'supplement-dir', 'evm-reports', 'catalog', 'bank-directory',
                  'router', 'harness', 'output'):
@@ -245,7 +356,7 @@ def main():
     if args.output.exists() or folder.exists():
         parser.error('use a new output path')
     folder.mkdir()
-    report = dict(scope='LOCAL_QUOTE_PLAN_HANDOFF', production=False, field_admission=False,
+    report = dict(scope='LOCAL_QUOTE_PLAN_HANDOFF', quote_only=args.quote_only, production=False, field_admission=False,
                   live_execution_authorized=False, freshness_claimed=False, passed=False, errors=[])
     try:
         report.update(run(args, folder))
