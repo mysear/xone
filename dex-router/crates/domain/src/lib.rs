@@ -112,6 +112,8 @@ pub mod orca;
 pub mod orca_adaptive_state;
 pub mod orca_math;
 pub mod orca_token_2022;
+mod pool_encoding;
+pub use pool_encoding::PoolEncoding;
 pub mod protocols;
 pub mod rayclmm_math;
 pub mod raydium;
@@ -209,14 +211,17 @@ pub fn hash_and_json_len<T: Serialize>(v: &T) -> Result<(String, usize)> {
     let value = serde_json::to_value(v).map_err(|_| err("HASH_ENCODING"))?;
     let b = serde_json::to_vec(&value).map_err(|_| err("HASH_ENCODING"))?;
     let json_len = b.len();
-    let canonical = String::from_utf8(b)
-        .map_err(|_| err("HASH_ENCODING"))?
+    let canonical = escape_json(std::str::from_utf8(&b).map_err(|_| err("HASH_ENCODING"))?);
+    Ok((hex::encode(Sha256::digest(canonical.as_bytes())), json_len))
+}
+
+fn escape_json(json: &str) -> String {
+    json
         .replace('<', "\\u003c")
         .replace('>', "\\u003e")
         .replace('&', "\\u0026")
         .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029");
-    Ok((hex::encode(Sha256::digest(canonical.as_bytes())), json_len))
+        .replace('\u{2029}', "\\u2029")
 }
 pub fn validate_chain(s: &str) -> Result<()> {
     let (family, id) = s.split_once(':').ok_or_else(|| err("INVALID_CHAIN_KEY"))?;
@@ -961,7 +966,11 @@ pub struct Record {
 }
 impl Record {
     pub fn validate_payload(&self) -> Result<()> {
-        if hash(&self.pools)? != self.payload_hash {
+        self.check_payload(&hash(&self.pools)?)
+    }
+
+    fn check_payload(&self, digest: &str) -> Result<()> {
+        if digest != self.payload_hash {
             return Err(err("PAYLOAD_HASH_MISMATCH"));
         }
         if let Some(facts) = &self.normalized_facts {

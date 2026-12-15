@@ -7,7 +7,7 @@ use std::{
         Arc,
     },
 };
-use xone_domain::{hash, Pool, Result, SnapshotRef};
+use xone_domain::{hash, PoolEncoding, Result, SnapshotRef};
 use xone_protocol_math::capabilities::{describe, ProtocolCapabilities};
 use xone_routing::Graph;
 #[derive(Clone, Debug, Serialize)]
@@ -33,36 +33,37 @@ impl ProtocolQuoteView {
     }
 }
 pub(super) fn partition(
-    pools: &[Pool],
+    encoded: PoolEncoding<'_>,
     graph: &Graph,
     reference: &SnapshotRef,
     graph_version: u64,
     parent_view_id: &str,
     valid: Arc<AtomicBool>,
 ) -> Result<BTreeMap<String, ProtocolQuoteView>> {
-    let mut groups: BTreeMap<(&str, &str), Vec<&Pool>> = BTreeMap::new();
-    for pool in pools {
+    let pools = encoded.pools();
+    let mut groups: BTreeMap<(&str, &str), Vec<usize>> = BTreeMap::new();
+    for (index, pool) in pools.iter().enumerate() {
         groups
             .entry((&pool.protocol, &pool.adapter_version))
             .or_default()
-            .push(pool);
+            .push(index);
     }
     let mut output = BTreeMap::new();
-    for ((protocol, adapter), mut selected) in groups {
-        selected.sort_by(|a, b| a.pool_id.cmp(&b.pool_id));
-        let capabilities = describe(selected[0])?;
-        let state_hash = hash(&selected)?;
+    for ((protocol, adapter), mut indices) in groups {
+        indices.sort_by_key(|&i| &pools[i].pool_id);
+        let capabilities = describe(&pools[indices[0]])?;
+        let state_hash = encoded.selection_hash(&indices)?;
         let view_id = hash(
             &serde_json::json!({"schemaVersion":1,"parentViewId":parent_view_id,"reference":reference,"protocol":protocol,"adapterVersion":adapter,"stateHash":state_hash,"graphVersion":graph_version,"capabilities":capabilities}),
         )?;
-        let pool_ids = selected.iter().map(|p| p.pool_id.clone()).collect();
+        let selected = indices.iter().map(|&i| &pools[i]);
+        let pool_ids = selected.clone().map(|p| p.pool_id.clone()).collect();
         let available_pool_ids = selected
-            .iter()
+            .clone()
             .filter(|p| graph.has_pool_edges(&p.pool_id))
             .map(|p| p.pool_id.clone())
             .collect();
         let excluded_pools = selected
-            .iter()
             .filter_map(|p| {
                 graph
                     .excluded_pools

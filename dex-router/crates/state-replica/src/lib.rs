@@ -492,7 +492,7 @@ impl Replica {
         let view_id = hash(&s.reference)?;
         let valid = Arc::new(AtomicBool::new(true));
         let protocol_views = protocol_view::partition(
-            &s.pools,
+            xone_domain::PoolEncoding::new(&s.pools)?,
             &graph,
             &s.reference,
             graph_version,
@@ -532,7 +532,7 @@ impl Replica {
         {
             return Err(err("RECORD_KIND_NOT_ONLINE"));
         }
-        r.validate_payload()?;
+        let encoded = r.validated_pool_encoding()?;
         let chain = &r.reference.block.chain_key;
         let owner = self
             .owners
@@ -728,7 +728,7 @@ impl Replica {
             .checked_add(u64::from(changed))
             .ok_or_else(|| err("GRAPH_VERSION_OVERFLOW"))?;
         let protocol_views = protocol_view::partition(
-            &r.pools,
+            encoded,
             &graph,
             &r.reference,
             graph_version,

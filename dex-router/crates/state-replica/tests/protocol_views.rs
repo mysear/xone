@@ -8,6 +8,33 @@ fn replica() -> Replica {
 }
 
 #[test]
+fn canonical_selection_matches_json_hash_in_physical_and_protocol_orders() {
+    let mut s = snapshot();
+    s.pools[0].token0 = "<>&\u{2028}\u{2029}\"\\\n€".into();
+    let unit = Record {
+        reference: s.reference,
+        kind: "BLOCK_COMMIT".into(),
+        normalized_facts: None,
+        record_id: "next".into(),
+        payload_hash: hash(&s.pools).unwrap(),
+        pools: s.pools,
+    };
+    let encoded = unit.validated_pool_encoding().unwrap();
+    let original = (0..unit.pools.len()).collect::<Vec<_>>();
+    for indices in [original, vec![2, 0, 1], vec![0], vec![1, 1], vec![]] {
+        let selected = indices.iter().map(|&i| &unit.pools[i]).collect::<Vec<_>>();
+        assert_eq!(
+            encoded.selection_hash(&indices).unwrap(),
+            hash(&selected).unwrap()
+        );
+    }
+    assert_eq!(
+        encoded.selection_hash(&[unit.pools.len()]).unwrap_err().0,
+        "MISSING_POOL"
+    );
+}
+
+#[test]
 fn bindings_use_physical_order_and_sorted_protocol_membership() {
     let mut s = snapshot();
     s.pools.reverse();
@@ -68,7 +95,13 @@ fn protocol_partitions_are_deterministic_state_bound_and_reorg_revoked() {
         payload_hash: hash(&s.pools).unwrap(),
         pools: s.pools.clone(),
     };
-    r.apply(unit).unwrap();
+    let mut tampered = unit.clone();
+    tampered.pools[0].reserve0 = "1000100".parse().unwrap();
+    assert_eq!(r.apply(tampered).unwrap_err().0, "PAYLOAD_HASH_MISMATCH");
+    assert_eq!(r.view("evm:31337").unwrap().view_id, first.view_id);
+    // Ensure equality does not depend on sharing the previous view's storage.
+    let detached = serde_json::from_slice(&serde_json::to_vec(&unit).unwrap()).unwrap();
+    r.apply(detached).unwrap();
     let next = r.view("evm:31337").unwrap();
     assert_ne!(
         old.view_id,
@@ -103,8 +136,33 @@ fn unsupported_pool_is_visible_without_disabling_qualified_protocol_scope() {
     adapters.dedup();
     s.reference.adapter_set_hash = hash(&adapters).unwrap();
     let r = replica();
-    r.install_baseline(s).unwrap();
+    r.install_baseline(s.clone()).unwrap();
+    s.pools.reverse();
+    s.reference.block.number_or_slot += 1;
+    s.reference.journal_seq += 1;
+    s.reference.block.parent_hash = s.reference.block.hash.clone();
+    s.reference.block.hash = "next".into();
+    r.apply(Record {
+        reference: s.reference,
+        kind: "BLOCK_COMMIT".into(),
+        normalized_facts: None,
+        record_id: "next".into(),
+        payload_hash: hash(&s.pools).unwrap(),
+        pools: s.pools,
+    })
+    .unwrap();
     let view = r.view("evm:31337").unwrap();
+    for projection in view.protocol_views.values() {
+        let mut group = view
+            .pools
+            .iter()
+            .filter(|p| {
+                p.protocol == projection.protocol && p.adapter_version == projection.adapter_version
+            })
+            .collect::<Vec<_>>();
+        group.sort_by_key(|p| &p.pool_id);
+        assert_eq!(projection.state_hash, hash(&group).unwrap());
+    }
     let unknown = view
         .protocol_views
         .values()
