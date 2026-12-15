@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory
 
 from grid_parity import digest, parse_json, read, require
 from grid_parser_process import original_reports
+from r01_fixed_evm_replay import DEPLOYMENTS
 from r01_public_catalog_capture import MAX_BYTES, request, write_new
 
 
@@ -73,9 +74,26 @@ def requests_for(fields):
     return list(groups.values())
 
 
-def split_response(group, response):
+def transport_requests(group, single_slot, by_number):
+    """Keep the hash-bound logical request even when the wire selector is numeric."""
     req = group['request']
     address, keys, anchor = req['params']
+    if not single_slot and not by_number:
+        return [req]
+    if by_number:
+        heights = {entry.name: entry.height for entry in DEPLOYMENTS}
+        selected = {heights[name] for name in group['archive_ids']}
+        require(len(selected) == 1, 'inconsistent factory archive heights')
+        anchor = hex(selected.pop())
+    # Distinct IDs keep the original, numbered and per-slot files unambiguous.
+    base = req['id'] * 100 + (10 if by_number else 0)
+    if single_slot:
+        return [dict(req, id=base + i, params=[address, [key], anchor]) for i, key in enumerate(keys, 1)]
+    return [dict(req, id=base, params=[address, keys, anchor])]
+
+
+def checked_proof(chain, req, response):
+    address, keys, _ = req['params']
     require(isinstance(response, dict) and response.get('jsonrpc') == '2.0'
             and type(response.get('id')) is int and response['id'] == req['id'],
             'factory RPC response mismatch')
@@ -85,7 +103,7 @@ def split_response(group, response):
                 and type(error.get('code')) is int and isinstance(error.get('message'), str),
                 'factory RPC response mismatch')
         # A provider may echo its full endpoint in message or data.
-        raise ValueError(f"{group['chain_key']}: factory RPC error code {error['code']}")
+        raise ValueError(f"{chain}: factory RPC error code {error['code']}")
     require(set(response) == {'jsonrpc', 'id', 'result'}, 'factory RPC response mismatch')
     proof = response['result']
     require(isinstance(proof, dict) and isinstance(proof.get('address'), str)
@@ -99,13 +117,50 @@ def split_response(group, response):
         require(key not in entries and key in keys, 'duplicate or unrelated mapping slot')
         entries[key] = slot
     require(len(entries) == len(keys), 'missing mapping slot')
+    return dict(proof, storageProof=[entries[key] for key in keys])
+
+
+def split_response(group, response):
+    req = group['request']
+    proof = checked_proof(group['chain_key'], req, response)
+    anchor = req['params'][2]
     return [dict(archive_id=name, block_hash=anchor['blockHash'],
-                 proof=dict(proof, storageProof=[entries[k] for k in keys[2*i:2*i+2]]))
+                 proof=dict(proof, storageProof=proof['storageProof'][2*i:2*i+2]))
             for i, name in enumerate(group['archive_ids'])]
 
 
 def encode(value):
     return (json.dumps(value, indent=2, allow_nan=False) + '\n').encode()
+
+
+def collect_group(group, local, endpoints, out):
+    chain = group['chain_key']
+    account, slots, source = None, [], None
+    for req in group.get('wire_requests', [group['request']]):
+        key = req['id']
+        if key in local:
+            with local[key].open('rb') as stream:
+                raw = stream.read(MAX_BYTES + 1)
+            require(len(raw) <= MAX_BYTES, 'factory response size limit')
+        else:
+            try:
+                status, raw, final_url = request(os.environ[endpoints[chain]], encode(req), MAX_BYTES)
+            except (OSError, ValueError):
+                raise ValueError(f'{chain}: factory request failed') from None
+            require(status == 200, 'factory request failed')
+            require(source is None or source == final_url, 'factory response source changed')
+            source = final_url
+        proof = checked_proof(chain, req, parse_json(raw))
+        if account is None:
+            account = proof
+        else:
+            require(dict(proof, storageProof=[]) == dict(account, storageProof=[]),
+                    'inconsistent factory account proofs')
+        slots.extend(proof['storageProof'])
+        write_new(out / 'responses' / f'{key}.json', raw)
+    # Validate the assembled key set and split only against the original hash.
+    return split_response(group, dict(jsonrpc='2.0', id=group['request']['id'],
+                                      result=dict(account, storageProof=slots)))
 
 
 def main(argv=None):
@@ -115,6 +170,10 @@ def main(argv=None):
     cli.add_argument('output', type=Path)
     cli.add_argument('--responses', type=Path, help='Directory of <request id>.json RPC responses')
     cli.add_argument('--rpc', action='append', nargs=2, metavar=('CHAIN_KEY', 'HTTPS_URL_ENV'))
+    cli.add_argument('--single-slot', action='append', default=[], metavar='CHAIN_KEY',
+                     help='Request one proof per factory mapping slot on this chain')
+    cli.add_argument('--by-number', action='append', default=[], metavar='CHAIN_KEY',
+                     help='Use the pinned archive height on the wire, still verify the original state root')
     cli.add_argument('--partial', action='store_true', help='Allow a nonempty verified subset')
     args = cli.parse_args(argv)
     if args.from_archives != (args.reports is None):
@@ -128,34 +187,33 @@ def main(argv=None):
     out.mkdir(parents=True)
     fields = generate_fields(args.reports, out / ('archive-fields.json' if args.from_archives else 'parser-fields.json'))
     groups = requests_for(fields)
+    for selection in (args.single_slot, args.by_number):
+        require(len(selection) == len(set(selection)) and set(selection) <= {g['chain_key'] for g in groups},
+                'unknown or duplicate factory transport chain')
+    for group in groups:
+        chain = group['chain_key']
+        if chain in args.single_slot or chain in args.by_number:
+            group['wire_requests'] = transport_requests(group, chain in args.single_slot, chain in args.by_number)
     write_new(out / 'requests.json', encode(dict(groups=groups)))
     local = {}
     if args.responses:
+        files = {path.name: path for path in args.responses.iterdir() if re.fullmatch(r'[0-9]+\.json', path.name)}
         for group in groups:
-            key = group['request']['id']
-            path = args.responses / f'{key}.json'
-            if path.is_file():
+            ids = [req['id'] for req in group.get('wire_requests', [group['request']])]
+            if any(f'{key}.json' in files for key in ids):
                 require(group['chain_key'] not in endpoints, 'duplicate factory response source')
-                local[key] = path
+                for key in ids:
+                    path = files.pop(f'{key}.json', None)
+                    require(path is not None and path.is_file(), 'incomplete factory response group')
+                    local[key] = path
+        require(not files, 'unexpected factory response file')
     rows, missing = [], []
     for group in groups:
-        chain, req = group['chain_key'], group['request']
-        file = f"{req['id']}.json"
-        if req['id'] in local:
-            with local[req['id']].open('rb') as stream:
-                raw = stream.read(MAX_BYTES + 1)
-            require(len(raw) <= MAX_BYTES, 'factory response size limit')
-        elif chain in endpoints:
-            try:
-                status, raw, _ = request(os.environ[endpoints[chain]], encode(req), MAX_BYTES)
-            except (OSError, ValueError):
-                raise ValueError(f'{chain}: factory request failed') from None
-            require(status == 200, 'factory request failed')
-        else:
+        first = group.get('wire_requests', [group['request']])[0]
+        if first['id'] not in local and group['chain_key'] not in endpoints:
             missing.extend(group['archive_ids'])
             continue
-        rows.extend(split_response(group, parse_json(raw)))
-        write_new(out / 'responses' / file, raw)
+        rows.extend(collect_group(group, local, endpoints, out))
     verified = [row['archive_id'] for row in rows]
     if rows:
         data = encode(dict(rows=rows))

@@ -42,6 +42,66 @@ def response(group):
 
 
 class FactoryProofTests(unittest.TestCase):
+    def test_single_slot_and_number_preserve_the_original_anchor(self):
+        eth, bsc = factory.requests_for(parser_fields())
+        for group, height in ((eth, 26511767), (bsc, 136159243)):
+            original = deepcopy(group)
+            address, keys, anchor = original['request']['params']
+            for by_number in (False, True):
+                for single in (False, True):
+                    requests = factory.transport_requests(group, single, by_number)
+                    self.assertEqual(len({req['id'] for req in requests}), len(requests))
+                    self.assertEqual([req['params'] for req in requests],
+                                     [[address, part, hex(height) if by_number else anchor]
+                                      for part in ([[key] for key in keys] if single else [keys])])
+                    self.assertEqual(group, original)
+
+    def test_single_slot_rejects_mixed_or_incomplete_files_before_network(self):
+        with TemporaryDirectory() as tmp, patch.object(factory, 'generate_fields', return_value=parser_fields()), \
+                patch.dict(os.environ, GRID_TEST_ENDPOINT='https://archive.example'), \
+                patch.object(factory, 'request') as rpc:
+            root = Path(tmp)
+            inputs = root / 'inputs'
+            inputs.mkdir()
+            (inputs / '211.json').write_bytes(b'{}')
+            args = ['--responses', str(inputs), '--by-number', 'evm:56', '--single-slot', 'evm:56', '--partial']
+            with self.assertRaisesRegex(ValueError, 'incomplete factory response group'):
+                factory.main(['--from-archives', str(root / 'missing'), *args])
+            with self.assertRaisesRegex(ValueError, 'duplicate factory response source'):
+                factory.main(['--from-archives', str(root / 'mixed'), *args, '--rpc', 'evm:56', 'GRID_TEST_ENDPOINT'])
+            (inputs / '212.json').write_bytes(b'{}')
+            (inputs / '2.json').write_bytes(b'{}')
+            with self.assertRaisesRegex(ValueError, 'unexpected factory response file'):
+                factory.main(['--from-archives', str(root / 'extra'), *args])
+            rpc.assert_not_called()
+
+    def test_single_slot_rejects_changed_account_source_key_or_id(self):
+        _, bsc = factory.requests_for(parser_fields())
+        first, second = factory.transport_requests(bsc, True, True)
+        url = 'https://archive.example/private'
+        for change in ('accountProof', 'storageHash', 'id', 'key', 'endpoint', 'error'):
+            a, b = response(dict(request=first)), response(dict(request=second))
+            if change in ('accountProof', 'storageHash'):
+                b['result'][change] = ['0xcd'] if change == 'accountProof' else '0x' + 'c' * 64
+            elif change == 'id':
+                b['id'] = a['id']
+            elif change == 'key':
+                b['result']['storageProof'] = a['result']['storageProof']
+            elif change == 'error':
+                del b['result']
+                b['error'] = dict(code=-32005, message=url)
+            replies = [(200, factory.encode(a), url), (200, factory.encode(b), url + '/2' if change == 'endpoint' else url)]
+            with self.subTest(change=change), TemporaryDirectory() as tmp, \
+                    patch.object(factory, 'generate_fields', return_value=parser_fields()), \
+                    patch.dict(os.environ, GRID_TEST_ENDPOINT=url), patch.object(factory, 'request', side_effect=replies):
+                out = Path(tmp) / 'result'
+                with self.assertRaises(ValueError) as error:
+                    factory.main(['--from-archives', str(out), '--by-number', 'evm:56', '--single-slot', 'evm:56',
+                                  '--rpc', 'evm:56', 'GRID_TEST_ENDPOINT', '--partial'])
+                self.assertNotIn(url, str(error.exception))
+                self.assertFalse((out / 'supplement.json').exists())
+                self.assertFalse((out / 'responses/212.json').exists())
+
     def test_group_by_chain_factory_and_anchor_then_split_by_key(self):
         fields = parser_fields()
         eth, bsc = factory.requests_for(fields)
@@ -191,6 +251,48 @@ class FactoryProofTests(unittest.TestCase):
 
 
 class ArchiveProofTests(unittest.TestCase):
+    def test_numbered_single_slot_archive_round_trip_and_invalid_witness(self):
+        proof = json.loads((ETH_RESPONSES / '1.json').read_text())['result']
+        slots = {row['key']: row for row in proof['storageProof']}
+        url = 'https://archive.example/private'
+        replies = {}
+
+        def send(endpoint, body, _budget):
+            req = json.loads(body)
+            self.assertEqual(endpoint, url)
+            address, keys, height = req['params']
+            key, = keys
+            self.assertEqual((address, height), (proof['address'].lower(), hex(26511767)))
+            raw = factory.encode(dict(jsonrpc='2.0', id=req['id'], result=dict(proof, storageProof=[slots[key]])))
+            replies[req['id']] = req, raw
+            return 200, raw, endpoint
+
+        with TemporaryDirectory() as tmp, patch.dict(os.environ, GRID_TEST_ENDPOINT=url):
+            root = Path(tmp)
+            args = ['--single-slot', 'evm:1', '--by-number', 'evm:1', '--partial']
+            with patch.object(factory, 'request', side_effect=send):
+                self.assertEqual(factory.main(['--from-archives', str(root / 'capture'), *args,
+                                               '--rpc', 'evm:1', 'GRID_TEST_ENDPOINT']), 0)
+            plan = json.loads((root / 'capture/requests.json').read_text())['groups'][0]
+            self.assertEqual(plan['wire_requests'], [req for req, _ in replies.values()])
+            self.assertEqual(list(replies), [111, 112, 113, 114])
+            inputs = root / 'capture/responses'
+            for key, (_, raw) in replies.items():
+                self.assertEqual((inputs / f'{key}.json').read_bytes(), raw)
+            with patch.object(factory, 'request') as rpc:
+                offline = [*args, '--responses', str(inputs)]
+                self.assertEqual(factory.main(['--from-archives', str(root / 'offline'), *offline]), 0)
+                self.assertEqual((root / 'capture/supplement.json').read_bytes(),
+                                 (root / 'offline/supplement.json').read_bytes())
+                path = inputs / '114.json'
+                bad = json.loads(path.read_bytes())
+                bad['result']['storageProof'][0]['proof'].pop()
+                path.write_bytes(factory.encode(bad))
+                with self.assertRaises(subprocess.CalledProcessError):
+                    factory.main(['--from-archives', str(root / 'bad'), *offline])
+                self.assertFalse((root / 'bad/supplement.json').exists())
+                rpc.assert_not_called()
+
     def test_archive_mode_rejects_report_arguments(self):
         with TemporaryDirectory() as tmp:
             out = Path(tmp) / 'result'

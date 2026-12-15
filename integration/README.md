@@ -435,6 +435,10 @@ python3.11 -B "$tools/grid_factory_proofs.py" --from-archives "$proof_out/verifi
 
 查看 `summary.json` 的 `complete` 和 `missing`。仅导入 Ethereum 时仍缺 BSC。可将 `requests.json` 中 BSC 的原始请求交给历史节点，把返回的 `2.json` 和已入库的 `1.json` 放在同一个新目录，通过 `--responses` 离线导入。同一请求只能选文件或 RPC 其中一种来源。核验通过后将 `supplement.json` 交给正常进程复验。补件本身不能证明正常进程已完成解析或报价。
 
+当历史节点只接受数字高度时，增加 `--by-number evm:56`。只允许从固定归档推导高度，BSC 为 136159243。若单次只能读取一个存储槽，再增加 `--single-slot evm:56`。两项可独立使用。默认的 `request` 保留区块哈希和双向映射键，非默认模式另在 `wire_requests` 记录实际请求。按编号逐槽请求 BSC 时，两个响应分别为 `211.json`、`212.json`。离线导入时使用相同选项和完整的同组原件。先核对每个响应的请求 ID、键、账户证明和存储根，再用归档状态根验证合并后的证明并执行两个方向的 `getPair`。
+
+已有七链固定回放报告和对应 V3 参考时，可单独验证 BSC 缺槽隔离。运行 `python3.11 -B "$tools/grid_bsc_rejection.py" --reports "$XONE_GRID_REPORTS" --go-parser "$PARSER" --router "$ROUTER" --out "$proof_out/rejection"`。本地 RPC 为 BSC 的双向工厂请求返回同一块上仅含代理槽的原始证明。Go 重试须报告 `STATE_STORAGE_REQUEST_COVERAGE`，BSC 不得就绪，四种报价均应返回 503。Ethereum V3 作为健康对照在检查前后均须通过四种报价。该报告的 `strict_coverage_added` 固定为 0。
+
 如果已经生成五池进程原始报告，可使用下列入口同时核对报告。将响应按请求 ID 存为 `1.json`、`2.json`，再导入到新目录。
 
 ```sh
