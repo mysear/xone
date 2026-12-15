@@ -199,7 +199,12 @@ TRIPLE_NEIGHBORHOOD_POLICY = "quote-search-policy/214"
 TRIPLE_NEIGHBORHOOD_LIMITS = dict(policy="NEAREST_THIRD_FIRST_TWO_ALL_ORDERS_AFTER_COMPLETE_GRID",
                                   maxOrderAtoms=128, maxIntegerPlans=4096, radiusAtoms=3,
                                   maxProposals=294, exactIn=True, exactOut=True)
-SHARED_TRIPLE_POLICIES = (SHARED_TRIPLE_POLICY, TRIPLE_NEIGHBORHOOD_POLICY)
+TRIPLE_RESERVE_POLICY = "quote-search-policy/215"
+TRIPLE_RESERVE_LIMITS = dict(policy="UNISWAP_V2_COMPLETE_AGGREGATE_PRIOR_FLOW_BEST_PER_ORDER",
+                             maxOrderAtoms=128, maxHops=3, maxEstimates=48006, maxProposals=6,
+                             minRemainingEvaluations=6, exactIn=True, exactOut=True)
+TRIPLE_NEIGHBORHOOD_POLICIES = (TRIPLE_NEIGHBORHOOD_POLICY, TRIPLE_RESERVE_POLICY)
+SHARED_TRIPLE_POLICIES = (SHARED_TRIPLE_POLICY, *TRIPLE_NEIGHBORHOOD_POLICIES)
 SHARED_V2_RETENTION_POLICIES = (SHARED_V2_RETENTION_POLICY, *SHARED_TRIPLE_POLICIES)
 CONNECTED_POLICIES = (CONNECTED_POLICY, *SHARED_V2_RETENTION_POLICIES)
 BOUNDED_SEARCH_POLICIES = ("quote-search-policy/210", *CONNECTED_POLICIES)
@@ -303,8 +308,11 @@ def audit_bounded_search(quote):
     else:
         require("exactInSharedTripleRefinement" not in limits, "legacy policy claims exactInSharedTripleRefinement")
     require(digest(limits.get("sharedTripleNeighborhood")) == digest(TRIPLE_NEIGHBORHOOD_LIMITS)
-            if limits["policyVersion"] == TRIPLE_NEIGHBORHOOD_POLICY else "sharedTripleNeighborhood" not in limits,
+            if limits["policyVersion"] in TRIPLE_NEIGHBORHOOD_POLICIES else "sharedTripleNeighborhood" not in limits,
             "sharedTripleNeighborhood")
+    require(digest(limits.get("sharedTripleReserveSeeds")) == digest(TRIPLE_RESERVE_LIMITS)
+            if limits["policyVersion"] == TRIPLE_RESERVE_POLICY else "sharedTripleReserveSeeds" not in limits,
+            "sharedTripleReserveSeeds")
     probe = quality["candidateSearch"].get("executionFeePruning", {})
     reasons = quality.get("budgetReasons", [])
     require(isinstance(probe, dict) and isinstance(reasons, list), "invalid fee probe disclosure")

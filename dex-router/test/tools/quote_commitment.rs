@@ -169,6 +169,36 @@ pub fn exact_out(
     verify(snapshot, &json!(req), &p.context, &json!(p), q, settlements)
 }
 
+fn shared_reserve_seeds_match(limits: &Value, enabled: bool) -> bool {
+    let seeds = json!({
+        "policy":"UNISWAP_V2_COMPLETE_AGGREGATE_PRIOR_FLOW_BEST_PER_ORDER",
+        "maxOrderAtoms":128,"maxHops":3,"maxEstimates":48006,"maxProposals":6,
+        "minRemainingEvaluations":6,"exactIn":true,"exactOut":true,
+    });
+    limits.get("sharedTripleReserveSeeds") == enabled.then_some(&seeds)
+}
+
+#[test]
+fn shared_reserve_seeds_are_complete_and_version_bound() {
+    let mut limits = json!({});
+    assert!(shared_reserve_seeds_match(&limits, false));
+    assert!(!shared_reserve_seeds_match(&limits, true));
+    limits["sharedTripleReserveSeeds"] = json!({
+        "policy":"UNISWAP_V2_COMPLETE_AGGREGATE_PRIOR_FLOW_BEST_PER_ORDER",
+        "maxOrderAtoms":128,"maxHops":3,"maxEstimates":48006,"maxProposals":6,
+        "minRemainingEvaluations":6,"exactIn":true,"exactOut":true,
+    });
+    assert!(shared_reserve_seeds_match(&limits, true));
+    assert!(!shared_reserve_seeds_match(&limits, false));
+    for key in limits["sharedTripleReserveSeeds"].as_object().unwrap().keys() {
+        let mut changed = limits.clone();
+        changed["sharedTripleReserveSeeds"].as_object_mut().unwrap().remove(key);
+        assert!(!shared_reserve_seeds_match(&changed, true));
+    }
+    limits["sharedTripleReserveSeeds"]["maxEstimates"] = 48007.into();
+    assert!(!shared_reserve_seeds_match(&limits, true));
+}
+
 fn shared_neighborhood_matches(limits: &Value, enabled: bool) -> bool {
     let neighborhood = json!({
         "policy":"NEAREST_THIRD_FIRST_TWO_ALL_ORDERS_AFTER_COMPLETE_GRID",
@@ -317,6 +347,7 @@ fn verify(
             Some("quote-search-policy/212") => 212,
             Some("quote-search-policy/213") => 213,
             Some("quote-search-policy/214") => 214,
+            Some("quote-search-policy/215") => 215,
             _ => return Err("PROJECT_SEARCH_POLICY".into()),
         };
         let (forward, reverse) = if version >= 212 {
@@ -405,6 +436,7 @@ fn verify(
             || limits.get("exactInSharedTripleRefinement") != (version >= 213).then_some(&triple)
             || (version >= 213 && limits["maxSharedIntegerPlans"] != triple["maxIntegerPlans"])
             || !shared_neighborhood_matches(limits, version >= 214)
+            || !shared_reserve_seeds_match(limits, version >= 215)
             || limits.get("minIntermediateDegree") != (version >= 211).then_some(&json!(3))
             || limits["candidatePairProbePolicy"] != probes
             || limits.get("baseMixedV3Split") != (version >= 204).then_some(&base_mixed_v3)

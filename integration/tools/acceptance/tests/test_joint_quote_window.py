@@ -304,6 +304,7 @@ class QuoteWindowTest(unittest.TestCase):
             (212, shared_strategies, grid_probes, connected_strategies, TAIL_PROBES),
             (213, shared_strategies, grid_probes, connected_strategies, TAIL_PROBES),
             (214, shared_strategies, grid_probes, connected_strategies, TAIL_PROBES),
+            (215, shared_strategies, grid_probes, connected_strategies, TAIL_PROBES),
         ):
             limits["policyVersion"] = f"quote-search-policy/{revision}"
             if revision >= 211:
@@ -312,8 +313,10 @@ class QuoteWindowTest(unittest.TestCase):
                 limits["maxSharedIntegerPlans"] = 4096
                 if revision >= 213:
                     limits["exactInSharedTripleRefinement"] = joint.SHARED_TRIPLE_LIMITS
-                if revision == 214:
+                if revision >= 214:
                     limits["sharedTripleNeighborhood"] = joint.TRIPLE_NEIGHBORHOOD_LIMITS
+                if revision >= 215:
+                    limits["sharedTripleReserveSeeds"] = joint.TRIPLE_RESERVE_LIMITS
                 quality.update(costRanking=dict(version="xone-cost-unavailable-ranking/1",
                                                 costAdjustmentApplied=False), allocationSearch={})
                 quality["candidateSearch"].update(candidateLimitDropped=1, droppedLabels=0,
@@ -379,7 +382,7 @@ class QuoteWindowTest(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "sharedTripleNeighborhood"):
                         joint.audit_shared_search(self.quote)
                     del limits["sharedTripleNeighborhood"]
-                if revision == 214:
+                if revision >= 214:
                     neighborhood = limits.pop("sharedTripleNeighborhood")
                     commit(*expected)
                     with self.assertRaisesRegex(ValueError, "sharedTripleNeighborhood"):
@@ -391,6 +394,25 @@ class QuoteWindowTest(unittest.TestCase):
                         with self.subTest(field=key), self.assertRaisesRegex(ValueError, "sharedTripleNeighborhood"):
                             joint.audit_shared_search(self.quote)
                     limits["sharedTripleNeighborhood"] = neighborhood
+                if revision == 214:
+                    limits["sharedTripleReserveSeeds"] = joint.TRIPLE_RESERVE_LIMITS
+                    commit(*expected)
+                    with self.assertRaisesRegex(ValueError, "sharedTripleReserveSeeds"):
+                        joint.audit_shared_search(self.quote)
+                    del limits["sharedTripleReserveSeeds"]
+                if revision == 215:
+                    seeds = limits.pop("sharedTripleReserveSeeds")
+                    commit(*expected)
+                    with self.assertRaisesRegex(ValueError, "sharedTripleReserveSeeds"):
+                        joint.audit_shared_search(self.quote)
+                    for key, value in dict(policy="ANY", maxOrderAtoms=129, maxHops=4, maxEstimates=48007,
+                                           maxProposals=7, minRemainingEvaluations=6.0, exactIn=1,
+                                           exactOut=False, extra=True).items():
+                        limits["sharedTripleReserveSeeds"] = dict(seeds, **{key: value})
+                        commit(*expected)
+                        with self.subTest(field=key), self.assertRaisesRegex(ValueError, "sharedTripleReserveSeeds"):
+                            joint.audit_shared_search(self.quote)
+                    limits["sharedTripleReserveSeeds"] = seeds
         del limits["finalCandidateRetentionPolicy"]
         commit(*shared_strategies)
         with self.assertRaisesRegex(ValueError, "invalid direct retention policy"):
@@ -489,7 +511,7 @@ class QuoteWindowTest(unittest.TestCase):
                        budgetReasons=["FEE_PROBE_PATH_LIMIT"])
         quote = dict(searchPolicyLimits=limits, quality=quality)
         joint.audit_bounded_search(quote)
-        for version in range(211, 215):
+        for version in range(211, 216):
             for invalid in (None, 2, 3.0, True):
                 newer = dict(limits, policyVersion=f"quote-search-policy/{version}")
                 if invalid is not None:

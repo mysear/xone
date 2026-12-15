@@ -17,7 +17,11 @@ use std::{
 use xone_domain::{err, Amount, Pool, Result};
 use xone_routing::{Edge, PathQuote};
 
+mod shared_v2_triples;
 mod v3_rounding;
+pub use shared_v2_triples::{
+    MAX_SHARED_V2_TRIPLE_ESTIMATES, MAX_SHARED_V2_TRIPLE_HOPS, MAX_SHARED_V2_TRIPLE_PROPOSALS,
+};
 
 pub const MAX_BASE_MIXED_V3_PROPOSALS: usize = 2;
 pub const MAX_V3_ACTIVE_ROUTE_PROPOSALS: usize = 2;
@@ -249,7 +253,7 @@ pub(super) fn remaining_shared_splits<'a>(
         return Ok(Vec::new());
     }
     let can_pair = |a: usize, b: usize| !restricted(eligible[a]) || !restricted(eligible[b]);
-    if shared_pool_pairs(pools, edges.into_iter(), 1, can_pair, &check)?.is_empty() {
+    if shared_pool_pairs(pools, edges.iter().copied(), 1, can_pair, &check)?.is_empty() {
         return Ok(Vec::new());
     }
 
@@ -268,6 +272,20 @@ pub(super) fn remaining_shared_splits<'a>(
     if oversized {
         visit_shared_triples([eligible[0], eligible[1], eligible[2]], n, quantity, enqueue)?;
         debug_assert!(plans.len() <= MAX_SHARED_TRIPLE_PROPOSALS + MAX_SHARED_TRIPLE_NEIGHBORS);
+        if remaining.max_evaluations.saturating_sub(plans.len()) >= MAX_SHARED_V2_TRIPLE_PROPOSALS {
+            let estimates = shared_v2_triples::propose(
+                pools, [edges[0], edges[1], edges[2]], n, quantity, &check,
+            )?;
+            for estimate in estimates {
+                let candidate = estimate.map(|(i, amount)| (eligible[i], BigUint::from(amount)));
+                if !seen.contains(candidate.as_slice())
+                    && !on_grid(total, remaining.parts, candidate.iter().map(|(_, amount)| amount))
+                    && !plans.iter().any(|plan| plan.as_slice() == candidate.as_slice())
+                {
+                    plans.push(candidate.to_vec());
+                }
+            }
+        }
         return Ok(plans);
     }
     let mut plan = Vec::with_capacity(depth);

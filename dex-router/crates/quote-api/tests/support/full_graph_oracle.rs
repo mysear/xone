@@ -249,14 +249,18 @@ async fn three_branches_replay_each_shared_pool_update_in_both_directions() {
 }
 
 #[tokio::test]
-#[ignore = "opt-in exhaustive three-branch integer sweep with XONE_THREE_SWEEP_MAX"]
+#[ignore = "opt-in exhaustive three-branch integer sweep with XONE_THREE_SWEEP_MIN and XONE_THREE_SWEEP_MAX"]
 async fn three_branch_integer_quality_sweep() {
     // 38 is the first total with more than 4096 ordered integer plans.
-    let end = std::env::var_os("XONE_THREE_SWEEP_MAX")
-        .map(|s| s.to_str().unwrap().parse::<u64>().unwrap())
-        .unwrap_or(64);
-    assert!((38..=128).contains(&end));
-    let cases: Vec<_> = (38..=end).map(|total| (3, total)).collect();
+    let bound = |name: &str, default| {
+        std::env::var_os(name)
+            .map(|s| s.to_str().unwrap().parse::<u64>().unwrap())
+            .unwrap_or(default)
+    };
+    let start = bound("XONE_THREE_SWEEP_MIN", 38);
+    let end = bound("XONE_THREE_SWEEP_MAX", 80);
+    assert!((38..=128).contains(&start) && (start..=128).contains(&end));
+    let cases: Vec<_> = (start..=end).map(|total| (3, total)).collect();
     check_graph(&three_branches(), &cases, "XONE_THREE_SWEEP_OUTPUT", true).await;
 }
 
@@ -409,12 +413,15 @@ async fn check_graph(pairs: &[Pair], cases: &[(usize, u64)], variable: &str, swe
                     if sweep {
                         assert_eq!(
                             q["searchPolicyLimits"]["policyVersion"],
-                            "quote-search-policy/214"
+                            "quote-search-policy/215"
                         );
-                        // ExactIn at 42 still misses a two-route optimum.
+                        if total <= 80 {
+                            assert_eq!(gap, 0, "from={from} total={total} exact_out={out}");
+                        }
+                        // Policy /214 returned 31 at 42 despite a 32-atom three-way fill.
                         // Policy /213 needed 58 input at 42 and returned 35 at 47.
                         match (from, total, out) {
-                            (31, 42, false) => assert_eq!((best, actual), (32, 31)),
+                            (31, 42, false) => assert_eq!((best, actual), (32, 32)),
                             (31, 42, true) => assert_eq!((best, actual), (55, 55)),
                             (31, 47, false) => assert_eq!((best, actual), (36, 36)),
                             _ => {}
@@ -509,7 +516,9 @@ async fn check_graph(pairs: &[Pair], cases: &[(usize, u64)], variable: &str, swe
             }
         }
     }
-    assert!(used_all, "no quote exercised every shared branch");
+    if !sweep {
+        assert!(used_all, "no quote exercised every shared branch");
+    }
     if let Some(path) = output {
         serde_json::to_writer(std::fs::File::create_new(path).unwrap(), &records).unwrap();
     }

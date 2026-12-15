@@ -441,7 +441,7 @@ async fn quotes_and_estimates_publish_the_same_policy_and_effective_request_limi
                 }
                 .unwrap();
                 let limits = &quote["searchPolicyLimits"];
-                assert_eq!(limits["policyVersion"], "quote-search-policy/214");
+                assert_eq!(limits["policyVersion"], "quote-search-policy/215");
                 assert_eq!(limits["exactInSharedTripleRefinement"], json!({
                     "scope": "THREE_SPLIT_ELIGIBLE_PATHS_WITH_SHARED_STATE_ABOVE_INTEGER_PLAN_LIMIT",
                     "policy": "NEAR_THIRDS_AND_TWO_QUARTERS_PLUS_ONE_ALL_ORDERS_AFTER_COMPLETE_GRID",
@@ -451,6 +451,12 @@ async fn quotes_and_estimates_publish_the_same_policy_and_effective_request_limi
                     "policy": "NEAREST_THIRD_FIRST_TWO_ALL_ORDERS_AFTER_COMPLETE_GRID",
                     "maxOrderAtoms": 128, "maxIntegerPlans": 4096, "radiusAtoms": 3,
                     "maxProposals": 294, "exactIn": true, "exactOut": true,
+                }));
+                assert_eq!(limits["sharedTripleReserveSeeds"], json!({
+                    "policy": "UNISWAP_V2_COMPLETE_AGGREGATE_PRIOR_FLOW_BEST_PER_ORDER",
+                    "maxOrderAtoms": 128, "maxHops": 3, "maxEstimates": 48006,
+                    "maxProposals": 6, "minRemainingEvaluations": 6,
+                    "exactIn": true, "exactOut": true,
                 }));
                 assert_eq!(limits["minIntermediateDegree"], 3);
                 if !funded {
