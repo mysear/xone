@@ -10,6 +10,7 @@ from avalanche_follow_quotes import verify_fills
 from current_v2_evidence import canonical, provider_id
 from grid_parity import digest, read, require
 from parser_pool_witness import WitnessRPC
+from public_evm_window import V2_SWAP_TOPIC
 from public_rpc_smoke import rpc
 from r01_public_catalog_evm_process import read_http
 from r02_public_factory_process import CASES
@@ -19,6 +20,8 @@ CASE = CASES['bsc-single-source']
 PAIR = CASE.static_pool
 ROUTER = '0x10ed43c718714eb63d5aa57b78b54704e256024e'
 SOURCES = ('https://bsc-rpc.publicnode.com', 'https://bnb-mainnet.g.alchemy.com/public')
+SYNC = '0x1c411e9a96e071241c2f21f7726b17ae89e3cab4c78be50e062b03a9fffbbad1'
+AMOUNTS = ('amount0_in', 'amount1_in', 'amount0_out', 'amount1_out')
 
 
 def _pool(snapshot):
@@ -82,6 +85,79 @@ def check(snapshot, router, token):
     return rows
 
 
+def _swaps(receipts, block):
+    result = []
+    index = 0
+    require(isinstance(receipts, list) and receipts, 'BSC_RECENT_RECEIPTS')
+    for tx, receipt in enumerate(receipts):
+        tx_hash = receipt['transactionHash']
+        require(receipt['blockHash'] == block['hash'] and receipt['blockNumber'] == hex(block['number_or_slot'])
+                and receipt['transactionIndex'] == hex(tx) and re.fullmatch('0x[0-9a-f]{64}', tx_hash),
+                'BSC_RECENT_RECEIPT')
+        sync = None
+        for log in receipt['logs']:
+            require(log['logIndex'] == hex(index), 'BSC_RECENT_LOG_ORDER')
+            index += 1
+            if log['address'] != PAIR['id']:
+                continue
+            topics = log['topics']
+            if not topics or topics[0] not in (SYNC, V2_SWAP_TOPIC):
+                continue
+            require(receipt['status'] == '0x1' and log['removed'] is False and all(
+                log[k] == receipt[k] for k in ('blockHash', 'blockNumber', 'transactionHash', 'transactionIndex')),
+                'BSC_RECENT_LOG')
+            if topics[0] == SYNC:
+                require(sync is None and len(topics) == 1 and re.fullmatch('0x[0-9a-f]{128}', log['data']),
+                        'BSC_RECENT_SYNC')
+                sync = (index, int(log['data'][2:66], 16), int(log['data'][66:], 16))
+                continue
+            require(sync is not None and sync[0] == index - 1 and len(topics) == 3
+                    and all(re.fullmatch('0x0{24}[0-9a-f]{40}', t) for t in topics[1:])
+                    and re.fullmatch('0x[0-9a-f]{256}', log['data']), 'BSC_RECENT_SWAP')
+            amounts = [str(int(log['data'][i:i+64], 16)) for i in range(2, 258, 64)]
+            result.append(dict(tx_hash=tx_hash, tx_index=tx, log_index=index - 1,
+                               sender='0x' + topics[1][-40:], recipient='0x' + topics[2][-40:],
+                               reserve0=str(sync[1]), reserve1=str(sync[2]), **dict(zip(AMOUNTS, amounts, strict=True))))
+            sync = None
+        # The test requires a swap-only window. A liquidity change needs separate accounting.
+        require(sync is None, 'BSC_RECENT_UNPAIRED_SYNC')
+    return result
+
+
+def _transition(previous, current, swaps):
+    prior, pool = (_pool(view['snapshot']) for view in (previous, current))
+    before, after = (p['v2']['swap'] for p in (prior, pool))
+    x, y = int(prior['reserve0']), int(prior['reserve1'])
+    stamp = before['block_timestamp_last']
+    prices = [int(before[f'price{i}_cumulative_last']) for i in range(2)]
+    if swaps:
+        stamp = after['bank_unix_timestamp'] % 2**32
+        elapsed = (stamp - before['block_timestamp_last']) % 2**32
+        # Only the first Sync in a block advances the time-weighted accumulators.
+        for i, rate in enumerate(((y << 112) // x, (x << 112) // y)):
+            prices[i] = (prices[i] + rate * elapsed) % 2**256
+    for event in swaps:
+        a, b, c, d = (int(event[k]) for k in AMOUNTS)
+        require(min(a, b, c, d) >= 0 and a + b > 0 and c + d > 0 and c < x and d < y, 'BSC_RECENT_SWAP_AMOUNTS')
+        u, v = x + a - c, y + b - d
+        require(max(u, v) < 2**112 and (str(u), str(v)) == (event['reserve0'], event['reserve1'])
+                and (10000 * u - 25 * a) * (10000 * v - 25 * b) >= 10000**2 * x * y, 'BSC_RECENT_SWAP_SYNC')
+        x, y = u, v
+    require((str(x), str(y)) == (pool['reserve0'], pool['reserve1']) and stamp == after['block_timestamp_last']
+            and all(str(prices[i]) == after[f'price{i}_cumulative_last'] for i in range(2)), 'BSC_RECENT_SWAP_STATE')
+    def amounts(view):
+        return [(r['quote']['consumedIn'], r['quote']['grossBuyAmount']) for r in view['rows']]
+
+    return dict(swaps=swaps, changed=amounts(previous) != amounts(current))
+
+
+def transition(previous, current, receipts):
+    block = current['snapshot']['reference']['block']
+    first, second = (_swaps(rows, block) for rows in receipts)
+    require(first == second, 'BSC_RECENT_SWAP_SOURCES')
+    return _transition(previous, current, first)
+
+
 def _word(value):
     return f'{int(value, 16) if isinstance(value, str) and value.startswith("0x") else int(value):064x}'
 
@@ -134,31 +210,47 @@ def _source(url, block, pool, records):
     return witness.records if records is None else records
 
 
+def _series(url, views, retained):
+    records = []
+    for i, view in enumerate(views):
+        snapshot = view['snapshot']
+        part = None if retained is None else retained[i * 17:(i + 1) * 17]
+        records.extend(_source(url, snapshot['reference']['block'], _pool(snapshot), part))
+    return records
+
+
 def compare(report, report_hash, archive=None):
     from bsc_recent_follow import validate_restart, validate_snapshot
-    require(report['case'] == 'bsc-recent-pancake-v2' and report['passed'] is True
+    window = report['case'] == 'bsc-recent-pancake-v2-window'
+    require((window or report['case'] == 'bsc-recent-pancake-v2') and report['passed'] is True
             and re.fullmatch('[0-9a-f]{64}', report['archive_sha256']), 'BSC_RECENT_REPORT')
-    first, second = report['views']
-    validate_restart(first, second)
-    before = first['snapshot']['reference']
-    pool = _pool(first['snapshot'])
-    require(canonical(pool) == canonical(_pool(second['snapshot'])), 'BSC_RECENT_RESTART')
-    for view in (first, second):
-        validate_snapshot(view['snapshot'], before['block'])
+    views = report['views']
+    require(len(views) == (4 if window else 2), 'BSC_RECENT_VIEWS')
+    if window:
+        from bsc_recent_follow import validate_window
+        validate_window(views, report['transitions'], report['units'])
+        for a, b, evidence in zip(views[:2], views[1:3], report['transitions'], strict=True):
+            require(canonical(evidence) == canonical(_transition(a, b, evidence['swaps'])), 'BSC_RECENT_TRANSITION')
+    else:
+        validate_restart(*views)
+    require(canonical(views[-2]['snapshot']['pools']) == canonical(views[-1]['snapshot']['pools']), 'BSC_RECENT_RESTART')
+    for view in views:
+        pool = _pool(view['snapshot'])
+        validate_snapshot(view['snapshot'], view['snapshot']['reference']['block'])
         rows = view['rows']
         require(len(rows) == 4 and all(row['quote']['quoteViewId'] == view['view'] for row in rows), 'BSC_RECENT_VIEW')
         for (_, request), row in zip(_requests(), rows, strict=True):
             require(canonical(row['request']) == canonical(request), 'BSC_RECENT_REQUEST')
             _verify(view['snapshot'], pool, request, row['quote'])
-    meta = dict(version=1, report_sha256=report_hash, sources=list(map(provider_id, SOURCES)))
+    meta = dict(version=2 if window else 1, report_sha256=report_hash, sources=list(map(provider_id, SOURCES)))
     retained = [None, None]
     if archive is not None:
         retained = archive['records']
         require(canonical(archive) == canonical(dict(meta, records=retained)) and isinstance(retained, list)
-                and len(retained) == 2 and all(isinstance(r, list) and len(r) == 17 for r in retained),
+                and len(retained) == 2 and all(isinstance(r, list) and len(r) == 17 * (len(views) - 1) for r in retained),
                 'BSC_RECENT_ARCHIVE')
     with ThreadPoolExecutor(max_workers=2) as executor:
-        records = list(executor.map(_source, SOURCES, [before['block']] * 2, [pool] * 2, retained))
+        records = list(executor.map(_series, SOURCES, [views[:-1]] * 2, retained))
     return dict(meta, records=records)
 
 

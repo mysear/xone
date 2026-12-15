@@ -23,6 +23,45 @@ def sample(generation):
 
 
 class RecentFollowTest(unittest.TestCase):
+    def test_window_checks_every_commit_and_receipt_fact(self):
+        views = [sample(i) for i in range(1, 5)]
+        swap = dict(tx_hash='0x' + '4' * 64, tx_index=7, log_index=19, amount0_in='1', amount1_in='0',
+                    amount0_out='0', amount1_out='2', reserve0='101', reserve1='198')
+        changes = [dict(swaps=[swap], changed=True), dict(swaps=[], changed=False)]
+        units = []
+        for i, view in enumerate(views[1:3], 1):
+            snapshot = view['snapshot']
+            ref = snapshot['reference']
+            ref['online_generation'] = 1
+            block = ref['block']
+            block.update(parent_hash=views[i - 1]['snapshot']['reference']['block']['hash'],
+                         hash='0x' + str(i) * 64, number_or_slot=140000001 + i)
+            trades, syncs = follow._events(block, changes[i - 1]['swaps'])
+            facts = dict(schema_version=1, decoder_version='evm-v2-swap/2' + ('+pair-liquidity/1' if i == 1 else ''),
+                         blocks=[dict(block=block, swaps=trades, liquidity=syncs)], reverted_blocks=[])
+            units.append(dict(reference=ref, kind='BLOCK_COMMIT', pools=snapshot['pools'], normalized_facts=facts))
+        views[3]['snapshot']['reference']['block'] = deepcopy(views[2]['snapshot']['reference']['block'])
+        follow.validate_window(views, changes, units)
+        for path, value in [(('kind',), 'BASELINE'), (('reference', 'journal_seq'), 9),
+                            (('normalized_facts', 'decoder_version'), 'bsc-pancake-swaps/1+pair-liquidity/1'),
+                            (('normalized_facts', 'blocks', 0, 'swaps', 0, 'amount0_in'), '3'),
+                            (('normalized_facts', 'blocks', 0, 'liquidity', 0, 'log_index'), 19),
+                            (('normalized_facts', 'blocks', 0, 'liquidity', 0, 'amount1'), '0')]:
+            bad = deepcopy(units)
+            target = bad[0]
+            for field in path[:-1]:
+                target = target[field]
+            target[path[-1]] = value
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, 'BSC_RECENT_(COMMIT|EVENTS)'):
+                follow.validate_window(views, changes, bad)
+        changes[0]['changed'] = False
+        with self.assertRaisesRegex(ValueError, 'BSC_RECENT_ACTIVITY'):
+            follow.validate_window(views, changes, units)
+        changes[0]['changed'] = True
+        views[1]['snapshot']['reference']['block']['parent_hash'] = 'wrong'
+        with self.assertRaisesRegex(ValueError, 'BSC_RECENT_SUCCESSOR'):
+            follow.validate_window(views, changes, units)
+
     def test_complete_proof_scope(self):
         urls = ['http://127.0.0.1:1234', 'http://localhost:2345']
         chain = follow.parser_chain(urls)

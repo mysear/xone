@@ -8,7 +8,7 @@ import secrets
 
 from configuration import config_for
 from current_v2_evidence import require, sha
-from r02_public_factory_process import CASES, free_port, start, stop, wait
+from r02_public_factory_process import CASES, free_port, read_http, start, stop, wait
 from shared_evm_replay import rejected_quotes
 
 
@@ -56,6 +56,45 @@ def validate_restart(first, second):
             'BSC_RECENT_QUOTE_IDS')
 
 
+def _events(block, swaps):
+    pair = CASE.static_pool
+    trades, syncs = [], []
+    for swap in swaps:
+        tx, index = swap['tx_index'], swap['log_index']
+        require(index > 0, 'BSC_RECENT_SYNC_ORDER')
+        prefix = f"{CASE.chain}/{block['hash']}/{tx}/"
+        common = dict(tx_hash=swap['tx_hash'], tx_index=tx, pool_id=pair['id'],
+                      token0=pair['token0'], token1=pair['token1'])
+        trades.append(dict(common, event_id=prefix + str(index), log_index=index,
+                           **{k: swap[k] for k in ('amount0_in', 'amount1_in', 'amount0_out', 'amount1_out')}))
+        syncs.append(dict(common, event_id=prefix + str(index - 1), log_index=index - 1,
+                          amount_unit='token-atom', kind='SYNC', amount0=swap['reserve0'], amount1=swap['reserve1']))
+    return trades, syncs
+
+
+def validate_window(views, transitions, units):
+    require(len(views) == 4 and len({v['view'] for v in views}) == 4
+            and len({r['quote']['quoteId'] for v in views for r in v['rows']}) == 16
+            and len(transitions) == len(units) == 2, 'BSC_RECENT_WINDOW')
+    require(transitions[0]['swaps'] and transitions[0]['changed'] is True, 'BSC_RECENT_ACTIVITY')
+    for old, new, change, unit in zip(views[:2], views[1:3], transitions, units, strict=True):
+        before, after = (v['snapshot']['reference'] for v in (old, new))
+        block = after['block']
+        require(after == dict(before, block=block, journal_seq=before['journal_seq'] + 1)
+                and block['parent_hash'] == before['block']['hash']
+                and block['number_or_slot'] == before['block']['number_or_slot'] + 1, 'BSC_RECENT_SUCCESSOR')
+        facts = unit['normalized_facts']
+        require(unit['kind'] == 'BLOCK_COMMIT' and unit['reference'] == after
+                and unit['pools'] == new['snapshot']['pools'] and facts['schema_version'] == 1
+                and not facts['reverted_blocks'] and len(facts['blocks']) == 1, 'BSC_RECENT_COMMIT')
+        projected, = facts['blocks']
+        trades, syncs = _events(block, change['swaps'])
+        decoder = 'evm-v2-swap/2' + ('+pair-liquidity/1' if syncs else '')
+        require(facts['decoder_version'] == decoder and projected['block'] == block
+                and projected['swaps'] == trades and projected.get('liquidity', []) == syncs, 'BSC_RECENT_EVENTS')
+    validate_restart(*views[-2:])
+
+
 def observe(owner, parser, consumer, router, token, block):
     snapshot = wait(owner, parser + PREFIX + '/baseline', token, lambda s: s['reference']['block'] == block)
     validate_snapshot(snapshot, block)
@@ -71,11 +110,13 @@ def observe(owner, parser, consumer, router, token, block):
     return dict(snapshot=snapshot, rows=rows, view=view)
 
 
-def run(parser_bin, router_bin, out, archive, digest):
+def run(parser_bin, router_bin, out, archive, digest, *, window=False):
+    from bsc_recent_quotes import transition
     from bsc_recent_rpc import RecentRPC
     binaries = [parser_bin, router_bin]
     hashes = [sha(p.read_bytes()) for p in binaries]
-    rpc = RecentRPC(archive, digest)
+    rpc = RecentRPC(archive, digest, window=window)
+    views, units, transitions = [], [], []
     token = secrets.token_hex(32)
     with ExitStack() as stack:
         cfg = config_for('chain-parser-go', out / 'parser', token, free_port())
@@ -89,7 +130,19 @@ def run(parser_bin, router_bin, out, archive, digest):
         routing['journal'].update(source_urls=[parser], source_auth_tokens={parser: token})
         router = 'http://' + routing['api']['listen']
         consumer = start(stack, 'dex-router', routing, out / 'router', router_bin)
-        first = observe(owner, parser, consumer, router, token, rpc.block)
+        for block in rpc.blocks:
+            if views:
+                rpc.advance()
+            current = observe(owner, parser, consumer, router, token, block)
+            if views:
+                previous = views[-1]
+                seq = previous['snapshot']['reference']['journal_seq']
+                journal = read_http(parser + PREFIX + '/journal?after=' + str(seq), token)
+                require(journal['status'] == 200 and len(journal['body']) == 1, 'BSC_RECENT_JOURNAL')
+                units.append(journal['body'][0])
+                transitions.append(transition(previous, current, rpc.receipts(block)))
+            views.append(current)
+        first = views[-1]
         require(owner.poll() is None, 'BSC_RECENT_OWNER_EXIT')
         stop(owner)
         wait(consumer, router + '/v1/quote-options', token,
@@ -98,13 +151,18 @@ def run(parser_bin, router_bin, out, archive, digest):
                                                                          for r in first['rows']]), router, token)
         restored = start(stack, 'chain-parser-go', cfg, out / 'parser', parser_bin)
         second = observe(restored, parser, consumer, router, token, rpc.block)
-        validate_restart(first, second)
+        views.append(second)
+        if window:
+            validate_window(views, transitions, units)
+        else:
+            validate_restart(first, second)
         require(owner.pid != restored.pid and restored.poll() is None and consumer.poll() is None,
                 'BSC_RECENT_PROCESSES')
     require(hashes == [sha(p.read_bytes()) for p in binaries], 'BSC_RECENT_BINARY_CHANGED')
-    return dict(case='bsc-recent-pancake-v2', passed=True, archive_sha256=rpc.finish(),
+    extra = dict(transitions=transitions, units=units) if window else {}
+    return dict(case='bsc-recent-pancake-v2' + ('-window' if window else ''), passed=True, archive_sha256=rpc.finish(),
                 parser_sha256=hashes[0], router_sha256=hashes[1], parser_pids=[owner.pid, restored.pid],
-                router_pid=consumer.pid, views=[first, second], withdrawn=withdrawn)
+                router_pid=consumer.pid, views=views, withdrawn=withdrawn, **extra)
 
 
 def main():
@@ -112,10 +170,11 @@ def main():
     for name in ('parser-bin', 'router-bin', 'out', 'archive'):
         cli.add_argument('--' + name, type=Path, required=True)
     cli.add_argument('--sha256', help='verify and replay a retained RPC archive without network access')
+    cli.add_argument('--window', action='store_true', help='follow three consecutive blocks around an active swap')
     args = cli.parse_args()
     out = args.out.resolve()
     out.mkdir(mode=0o700, parents=True, exist_ok=False)
-    report = run(args.parser_bin.resolve(), args.router_bin.resolve(), out, args.archive, args.sha256)
+    report = run(args.parser_bin.resolve(), args.router_bin.resolve(), out, args.archive, args.sha256, window=args.window)
     with (out / 'report.json').open('x') as stream:
         json.dump(report, stream, sort_keys=True)
     print('archive SHA256', report['archive_sha256'])
