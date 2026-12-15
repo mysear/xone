@@ -2068,6 +2068,10 @@ XONE_PARSER_STANDBY_PROCESS_TEST=1 \
 
 保留完整的 PostgreSQL 恢复投影时，新主使用空 KV 从区块 280 重建基线，随后继续提交 281。逐次核对写者代次、历史缺口、提交序号和同一 Topic ID 的物理偏移。
 
+同一命令增加 `XONE_KAFKA_COLD_ROUTER=/path/to/dex-router` 可复验 Parser 和 Router 同时空盘。先启动 Router，检查缺少源时的健康、私有 mTLS 副本回执和报价均不可用，再启动 Parser。对两个提交逐一核对物理 Topic、图、视图和历史缺口，从第二个受控 RPC 按区块哈希读取储备并复算双向 ExactIn。仅有储备时要求 ExactOut 返回 `NO_ROUTE`，单列为拒绝样本。
+
+同时增加 `XONE_KAFKA_COLD_PAIR_IDENTITY=1`，使用固定 Ethereum DAI/WETH 归档的池代码、工厂和币种身份，在本地 `evm:31337` 上复验双向 ExactIn 和 ExactOut。两份 RPC 同用测试链，区块、回执和储备均为合成数据。每次运行使用新的输出目录，查看 `summary.json` 的 `router`。时间从启动新 Parser 或推进下一块前开始，包含轮询与 HTTP 检查。
+
 ```sh
 XONE_PARSER_KAFKA_COLD_TEST=1 \
   XONE_KAFKA_COLD_GO_PARSER=/path/to/chain-parser-go \

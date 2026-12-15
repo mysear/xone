@@ -2,10 +2,12 @@
 
 import base64
 from contextlib import ExitStack
+import gzip
 import json
 import os
 from pathlib import Path
 import re
+import secrets
 import sys
 import tempfile
 import time
@@ -15,14 +17,16 @@ import unittest
 TESTS = Path(__file__).resolve().parent
 TOOLS = TESTS.parent
 sys.path[:0] = [str(TOOLS), str(TESTS)]
-from configuration import ROOT
-from infrastructure import Infrastructure, KAFKA, KAFKA_TOOL_HEAP, PG, command
+from configuration import ROOT, config_for
+import current_v2_evidence as v2
+from infrastructure import Infrastructure, KAFKA, KAFKA_TOOL_HEAP, PG, command, port
 from parser_build_manifest import file_identity
 from parser_tls_process import origin
 from r01_r04_recovery_process import expire_owner_cursor, topic_offset
 from r01_public_catalog_solana_process import read_http
 from r04_solana_head_first_recovery import running
-from reorg_smoke import Chain
+from r01_public_catalog_solana_rebuild import canonical_json_digest
+from reorg_smoke import Chain, RouterConsumptionEvidence
 import test_parser_field_takeover_process as takeover
 from test_parser_field_process import fixture_endpoint
 from test_parser_standby_process import recent_status_errors
@@ -138,6 +142,66 @@ def keep_log(path, output, token, dsn):
         if secret:
             tail = tail.replace(secret, b'[redacted fixture credential]')
     output.write_bytes(tail)
+
+
+class ArchivedPairChain(Chain):
+    """Only pair identity is from Ethereum. Blocks, receipts and reserves remain local."""
+    pool_address = v2.POOL['id']
+    bundle_sha = '818cda73d42cb9be55303d90f789a19d6dee36b29865ffb0f98c0bfe83d0bf5c'
+    block_hash = '0xf70886a3ca08bbf7297b0df0e0b8418420bd6ee39fb0db9b81b52cd638bbd1c9'
+
+    def __init__(self, root):
+        super().__init__()
+        path = (ROOT / 'integration/test/source/deployment-catalog/evidence'
+                / 'ethereum-historical-current-v2/current-v2-public/responses.json.gz')
+        bundle = path.read_bytes()
+        v2.require(v2.sha(bundle) == self.bundle_sha, 'PAIR_ARCHIVE_CHANGED')
+        wanted = {'eth_getCode': None, '0xc45a0155': v2.POOL['v2']['expected_factory'],
+                  '0x0dfe1681': v2.POOL['token0'], '0xd21220a7': v2.POOL['token1']}
+        anchor = dict(blockHash=self.block_hash, requireCanonical=True)
+        self.pair_identity = {}
+        for row in json.loads(gzip.decompress(bundle))['records']:
+            raw = base64.b64decode(row['data'], validate=True)
+            entry = json.loads(base64.b64decode(json.loads(raw)['Payload']['Data'], validate=True))
+            method, params = entry.get('method'), entry.get('params')
+            if method not in ('eth_getCode', 'eth_call') or params[1] != anchor:
+                continue
+            key = method if method == 'eth_getCode' else params[0]['data']
+            target = params[0] if method == 'eth_getCode' else params[0]['to']
+            if target != self.pool_address or key not in wanted:
+                continue
+            record = root / row['name']
+            record.write_bytes(raw)
+            value = json.loads(v2.sealed_record(record)[3])['result']
+            if key == 'eth_getCode':
+                v2.require(v2.sha(bytes.fromhex(value[2:])) == v2.POOL['v2']['expected_code_sha256'],
+                           'PAIR_RUNTIME_CHANGED')
+            else:
+                v2.require(value == '0x' + wanted[key][2:].zfill(64), 'PAIR_ADDRESS_CHANGED')
+            self.pair_identity[key] = value
+        v2.require(self.pair_identity.keys() == wanted.keys(), 'PAIR_IDENTITY_INCOMPLETE')
+
+
+def cold_requests(pool):
+    # ExactIn crosses an integer rounding boundary between fixture blocks 280 and 281
+    # in both directions. A stale pool cannot pass by returning the new reference alone.
+    for sell, buy in ((pool['token0'], pool['token1']), (pool['token1'], pool['token0'])):
+        pair = dict(chainKey=CHAIN, sellToken=sell, buyToken=buy, slippageBps=50,
+                    verification='FAST', constraints=dict(maxHops=1))
+        yield '/v1/quote', dict(pair, kind='EXACT_IN', sellAmount='201085')
+        yield '/v1/quote-exact-out', dict(pair, kind='EXACT_OUT', buyAmount='200015', maxSellAmount='500000')
+
+
+def cold_amounts(request, reserves, forward):
+    x, y = reserves if forward else reserves[::-1]
+    if request['kind'] == 'EXACT_IN':
+        sold = int(request['sellAmount'])
+        bought = sold * 997 * y // (1000 * x + sold * 997)
+    else:
+        bought = int(request['buyAmount'])
+        denominator = 997 * (y - bought)
+        sold = (1000 * x * bought + denominator - 1) // denominator
+    return str(sold), str(bought)
 
 
 class ParserKafkaLossProcessTests(unittest.TestCase):
@@ -287,11 +351,13 @@ class ParserKafkaLossProcessTests(unittest.TestCase):
         self.assertEqual(report['restart_kafka_watermark'], clipped, 'restarted owner appended to replacement topic')
 
     def trim_original(self, binary, auditor, infra, root, providers, output, report):
-        chain = Chain()
+        chain = ArchivedPairChain(root) if 'pair_identity' in report else Chain()
         source = providers.enter_context(fixture_endpoint(chain.provider(False)))
         witness = providers.enter_context(fixture_endpoint(chain.provider(True)))
         old_dir = root / 'original'
         original = takeover.go_owner_config(old_dir, infra, source, 'r46-committed-owner')
+        if chain.pair_identity is not None:
+            original['chains'][0]['pools'][0].update(v2.POOL, protocol='uniswap-v2')
         original['chains'][0]['rpc_urls'] = [source, witness]
         with ExitStack() as original_owner:
             old = takeover.start_owner(original_owner, binary, old_dir, original, ready=True)
@@ -313,7 +379,104 @@ class ParserKafkaLossProcessTests(unittest.TestCase):
         report['after_retention'] = retained
         return chain, source, witness, original
 
+    def cold_router(self, stack, root, infra, owner, binary, evidence):
+        directory = root / 'cold-router'
+        listen = port()
+        self.assertNotEqual(str(listen), owner['api']['listen'].split(':')[-1])
+        config = config_for('dex-router', directory, secrets.token_urlsafe(32), listen)
+        config['chains'] = [dict(owner['chains'][0], pools=[], rpc_urls=[])]
+        config['journal'].update(transport='kafka', source_urls=[origin(owner)], poll_interval_ms=100,
+                                 request_timeout_ms=10000, source_auth_tokens={origin(owner): owner['api']['auth_token']})
+        config['journal']['kafka'].update(brokers=[infra.broker], topics={CHAIN: TOPIC},
+                                           replica_id='cold-router', transaction_timeout_ms=4000)
+        config['routing'].update(max_state_age_ms=120000, quote_ttl_ms=60000, route_activation_cost='0')
+        peer = RouterConsumptionEvidence(root, [listen, int(owner['api']['listen'].split(':')[-1])])
+        peer.configure('router', config)
+        self.assertFalse(Path(config['state']['path']).exists())
+        process = stack.enter_context(running(str(binary), directory, config))
+
+        def request(path, body=None):
+            return read_http(origin(config) + path, config['api']['auth_token'], body)
+
+        takeover.await_http(process, lambda: request('/health/live'), lambda r: r['http_status'] == 200,
+                            time.monotonic() + 25, 'cold-router-live')
+        evidence['before_owner'] = before = dict(health=request('/health/ready'), quotes=[])
+        self.assertEqual(before['health']['http_status'], 503)
+        peer.unavailable('router', 'before_owner')
+        pool, = owner['chains'][0]['pools']
+        for path, body in cold_requests(pool):
+            response = request(path, body)
+            before['quotes'].append(dict(request=body, response=response))
+            self.assertEqual(response['http_status'], 503)
+            self.assertEqual(response['body']['error'], 'CHAIN_NOT_READY')
+            self.assertTrue({'quoteId', 'snapshotRef', 'routes'}.isdisjoint(response['body']))
+        return peer, request, pool
+
+    def router_quotes(self, router, label, ref, witness, gaps, evidence, start):
+        peer, request, pool = router
+
+        def public(_, path):
+            response = request(path)
+            return response['http_status'], response.get('body')
+
+        peer.ready('router', label, ref, public)
+        head = peer.latest['router']
+        evidence[label] = result = dict(replica_observed_ns=time.monotonic_ns() - start, quotes=[],
+                                        exact_out_rejections=[])
+        self.assertEqual(head['history_gaps'], gaps)
+        self.assertEqual(head['scope_pool_count'], 1)
+        self.assertEqual(head['quote_view_id'], canonical_json_digest(ref))
+        self.assertEqual(request('/health/ready')['http_status'], 200)
+        for path, body in cold_requests(pool):
+            response = request(path, body)
+            row = dict(request=body, response=response, elapsed_ns=time.monotonic_ns() - start)
+            if body['kind'] == 'EXACT_OUT' and 'v2' not in pool:
+                # The local evm:31337 reserve-only pair has no admitted ExactOut
+                # deployment. Do not count a refusal as an amount comparison.
+                result['exact_out_rejections'].append(row)
+                self.assertEqual(response['http_status'], 404)
+                self.assertEqual(response['body'], {'error': 'NO_ROUTE'})
+                continue
+            result['quotes'].append(row)
+            self.assertEqual(response['http_status'], 200, response.get('body'))
+        # Read reserves independently of the Router and Parser at the exact committed hash.
+        params = [dict(to=pool['id'], data='0x0902f1ac'), dict(blockHash=ref['block']['hash'], requireCanonical=True)]
+        rpc = dict(jsonrpc='2.0', id=1, method='eth_call', params=params)
+        result['reserves'] = read_http(witness, '', rpc)
+        result['rpc_request'] = rpc
+        self.assertEqual(result['reserves']['http_status'], 200)
+        raw = result['reserves']['body']['result']
+        self.assertRegex(raw, r'^0x[0-9a-f]{192}$')
+        reserves = (int(raw[2:66], 16), int(raw[66:130], 16))
+        for row in result['quotes']:
+            body, q = row['request'], row['response']['body']
+            self.assertTrue(q['estimateOnly'])
+            self.assertNotIn('quoteId', q)
+            for key in ('chainKey', 'kind', 'sellToken', 'buyToken'):
+                self.assertEqual(q[key], body[key])
+            self.assertEqual(q['snapshotRef'], ref)
+            self.assertEqual(q['quoteViewId'], head['quote_view_id'])
+            self.assertEqual(q['graphVersion'], head['graph_version'])
+            route, = q['routes']
+            out = body['kind'] == 'EXACT_OUT'
+            forward = body['sellToken'] == pool['token0']
+            path = route if out else route['path']
+            self.assertEqual(path['tokens'], [body['sellToken'], body['buyToken']])
+            self.assertEqual(path['edges'], [dict(pool_id=pool['id'], protocol='uniswap-v2',
+                                                   zero_for_one=forward, to=body['buyToken'])])
+            sold, bought = cold_amounts(body, reserves, forward)
+            self.assertEqual(q['requiredSellAmount' if out else 'consumedIn'], sold)
+            if out:
+                self.assertEqual(route['factory'], pool['v2']['expected_factory'])
+            self.assertEqual(q['grossBuyAmount'], bought)
+            self.assertEqual((route['amount_in'], route['amount_out']), (sold, bought))
+
     def exercise_cold(self, binary, auditor, infra, root, providers, output, report):
+        if os.environ.get('XONE_KAFKA_COLD_PAIR_IDENTITY') == '1':
+            self.assertIn('XONE_KAFKA_COLD_ROUTER', os.environ)
+            report['pair_identity'] = dict(bundle_sha256=ArchivedPairChain.bundle_sha,
+                                           identity_block_hash=ArchivedPairChain.block_hash,
+                                           pair=ArchivedPairChain.pool_address, synthetic_reserves=True)
         chain, source, witness, _ = self.trim_original(binary, auditor, infra, root, providers, output, report)
         retained, lease = report['after_retention'], report['post_stop_lease']
 
@@ -336,14 +499,25 @@ class ParserKafkaLossProcessTests(unittest.TestCase):
                      'reason': 'HEAD_FIRST_HISTORY_DECOUPLED'})
         directory = root / 'cold'
         config = takeover.go_owner_config(directory, infra, source, COLD_ID)
+        if chain.pair_identity is not None:
+            config['chains'][0]['pools'][0].update(v2.POOL, protocol='uniswap-v2')
         config['chains'][0]['rpc_urls'] = [source, witness]
         self.assertFalse(Path(config['state']['path']).exists())
         with ExitStack() as stack:
+            router = None
+            if 'XONE_KAFKA_COLD_ROUTER' in os.environ:
+                router_bin = Path(os.environ['XONE_KAFKA_COLD_ROUTER']).resolve(strict=True)
+                report['router'] = evidence = dict(binary=file_identity(router_bin))
+                router = self.cold_router(stack, root, infra, config, router_bin, evidence)
+                self.assertEqual(projection(), prior)
+                self.assertEqual(watermark(infra), retained)
+            start = time.monotonic_ns()
             owner = takeover.start_owner(stack, binary, directory, config, ready=True)
             status = owner['status_before']
             begin = retained['latest']
             for step, (label, kind) in enumerate((('recovered', 'ONLINE_BASELINE_COMMIT'), ('continued', 'BLOCK_COMMIT'))):
                 if step:
+                    start = time.monotonic_ns()
                     chain.head += 1
                     target = takeover.go_reference(chain)
                     status = takeover.await_http(
@@ -359,7 +533,14 @@ class ParserKafkaLossProcessTests(unittest.TestCase):
                 self.assertGreater(ref['writer_epoch'], old['writer_epoch'])
                 self.assertEqual(ref['writer_epoch'], owner['status_before']['snapshot_ref']['writer_epoch'])
                 self.assertEqual(status['history_gaps'], gaps)
+                if router:
+                    observed = time.monotonic_ns() - start
+                    self.router_quotes(router, label, ref, witness, gaps, evidence, start)
+                    evidence[label]['owner_observed_ns'] = observed
                 point = self.checkpoint(auditor, root, output, label, owner, ref, topic_id=retained['topic_id'])
+                if router:
+                    self.assertEqual(router[0].latest['router']['topic_id'], point['topic_id'])
+                    self.assertEqual(router[0].latest['router']['cursor']['offset'], point['next_offset'])
                 self.assertEqual((point['unit_kind'], point['begin_offset']), (kind, begin))
                 self.assertGreater(point['next_offset'], begin)
                 current = report[label] = projection()
@@ -370,6 +551,9 @@ class ParserKafkaLossProcessTests(unittest.TestCase):
                 begin = point['next_offset'] + 1
             report['after_continue'] = watermark(infra)
             self.assertEqual(report['after_continue'], dict(retained, latest=begin))
+            if router:
+                evidence['replica'] = router[0].report()
+                self.assertEqual(evidence['binary'], file_identity(router_bin))
 
     def exercise_go(self, binary, auditor, infra, root, providers, output, report):
         chain, source, witness, original = self.trim_original(binary, auditor, infra, root, providers, output, report)

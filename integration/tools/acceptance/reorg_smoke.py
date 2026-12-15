@@ -50,6 +50,9 @@ def process_binary_digests(commands):
 
 
 class Chain:
+    pool_address = POOL
+    pair_identity = None
+
     def __init__(self):
         self.head = 100
         self.branch = 0
@@ -81,7 +84,7 @@ class Chain:
         if branch != 2:
             price = (20 if number == 101 else 100) if branch == 0 else (30 if number == 101 else 40)
             logs = [{'blockHash': block['hash'], 'transactionHash': block['transactions'][0], 'transactionIndex': '0x0',
-                     'logIndex': '0x0', 'removed': False, 'address': POOL,
+                     'logIndex': '0x0', 'removed': False, 'address': self.pool_address,
                      'topics': ['0xd78ad95fa46c994b6551d0da85fc275fe613ce37657fb8d5e3d130840159d822', '0x' + '00' * 32, '0x' + '00' * 32],
                      'data': '0x' + f'{1:064x}{(1 if self.complex_block == number else 0):064x}{0:064x}{price:064x}'}]
         root, receipts = seal_receipts([{'blockHash': block['hash'], 'transactionHash': block['transactions'][0], 'transactionIndex': '0x0', 'logs': logs}])
@@ -111,11 +114,18 @@ class Chain:
                     block = next((b for b in known if params[0] in b['transactions']), None)
                     if block is not None:
                         result = chain.receipt(block)[1]
-                elif method == 'eth_call':
+                elif method == 'eth_call' or (method == 'eth_getCode' and chain.pair_identity is not None):
                     anchor = params[1]
                     canonical = {chain.block(n)['hash']: n for n in range(chain.head + 1)}
                     if anchor.get('requireCanonical') is not True or anchor.get('blockHash') not in canonical:
                         error = {'code': -32000, 'message': 'not canonical'}
+                    elif chain.pair_identity is not None and (method == 'eth_getCode' or params[0]['data'] != '0x0902f1ac'):
+                        target = params[0] if method == 'eth_getCode' else params[0]['to']
+                        selector = method if method == 'eth_getCode' else params[0]['data']
+                        if target == chain.pool_address and selector in chain.pair_identity:
+                            result = chain.pair_identity[selector]
+                        else:
+                            error = {'code': -32602, 'message': 'unrecorded pair identity request'}
                     else:
                         selector = params[0]['data']
                         if selector in ['0x0dfe1681', '0xd21220a7']:
