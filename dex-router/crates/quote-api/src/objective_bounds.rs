@@ -4,7 +4,7 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::Instant,
 };
-use xone_domain::{hash, Amount, Result};
+use xone_domain::{hash, v2_swap, Amount, Result};
 use xone_optimizer::{
     constant_product_bound::{
         Bound, GraphBoundEvaluation, GraphBoundUnavailable, Objective, PoolIndex, BOUND_MISMATCH,
@@ -242,7 +242,7 @@ pub(super) fn evaluate<'a>(
         && paths.iter().flat_map(|path| path.iter()).all(|edge| {
             matches!(
                 edge.protocol.as_str(),
-                "uniswap-v2" | "pancake-v1" | "pancake-v2" | "sushiswap-v2"
+                "uniswap-v2" | v2_swap::PROFILE | "pancake-v1" | "pancake-v2" | "sushiswap-v2"
             )
         })
     {
@@ -274,7 +274,10 @@ pub(super) fn evaluate<'a>(
                 )
             })
             .collect();
-        if pools.iter().any(|pool| pool.has_pancake_v2_swap()) {
+        if pools
+            .iter()
+            .any(|pool| pool.protocol == v2_swap::PROFILE || pool.has_pancake_v2_swap())
+        {
             Some(hash(&("xone-retained-v2-pool-state/2", pools))?)
         } else {
             Some(hash(&("xone-retained-v2-pool-state/1", rows))?)

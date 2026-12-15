@@ -2102,15 +2102,15 @@ For quotes with up to 16 retained paths, Router includes `quality.retainedAlloca
 
 `tools/acceptance/v2_small_quote_oracle.py` accepts a quote request, one joint sample, and an independently pinned Parser snapshot for standard Uniswap V2, SushiSwap V2, and Pancake V2 pools. It compares up to eight retained routes at full supported atomic amounts when the quote permits one route per allocation. With splits enabled, it exhausts up to 32 ordered atoms, including off-grid splits and ordered shared-pool depletion. The raw oracle artifact records the best allocation and can be pinned in a later run at the same snapshot.
 
-When a retained BSC Pancake V2 pool includes complete swap state, the oracle verifies the `xone-retained-v2-pool-state/2` digest over every retained pool in pool ID order. Pricing uses reserves. Settlement uses the actual token balances and checks the fee-adjusted invariant before updating shared reserves. A failed full-state digest cannot fall back to the reserve-only digest.
+When a retained pool uses `uniswap-v2-complete` or includes complete BSC Pancake V2 swap state, the oracle verifies the `xone-retained-v2-pool-state/2` digest over every retained pool in pool ID order. Pricing uses reserves. Settlement uses the actual token balances and checks the fee-adjusted invariant before updating shared reserves. A failed full-state digest cannot fall back to the reserve-only digest.
 
-The independent five-pool test enumerates paths before Router candidate selection. It compares both directions and both quote modes with one or two candidates. Set the optional output paths to new files to retain the requests, snapshots, responses and independently calculated amounts. Run from the repository root.
+The independent five-pool test enumerates paths before Router candidate selection. It compares both directions and both quote modes with one or two candidates. The seven-pool test also compares three branches sharing a prefix or suffix. Its independent enumerator checks all ordered splits of 32 and 53 atoms. The larger case measures the difference between heuristic selection and exhaustive search. The Python oracle's 32-atom limit for exhaustive split checks still applies. Set the optional output paths to new files to retain the requests, snapshots, responses and independently calculated amounts. Run from the repository root.
 
 ```sh
 out=$(mktemp -d "$PWD/integration/artifacts/local/graph.XXXXXX")
 (
   cd dex-router || exit 1
-  XONE_SMALL_GRAPH_OUTPUT="$out/full.json" XONE_PANCAKE_ORACLE_OUTPUT="$out/pancake.json" \
+  XONE_SMALL_GRAPH_OUTPUT="$out/full.json" XONE_THREE_GRAPH_OUTPUT="$out/three.json" XONE_PANCAKE_ORACLE_OUTPUT="$out/pancake.json" \
     cargo test --locked -p xone-quote-api --test search_policy --test pancake_v2_swap -- --nocapture
 )
 ```
