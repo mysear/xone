@@ -13,7 +13,49 @@ async function check(dir, kind) {
   const read = async file => JSON.parse(await readFile(join(dir, file), 'utf8'));
   const quote = parseQuoteResponse(await readFile(join(dir,'verified-quote.json'),'utf8'));
   const policy = quote.searchPolicyLimits?.policyVersion;
-  const branchOutput = policy === 'quote-search-policy/218';
+  const requestBudget = policy === 'quote-search-policy/219';
+  assert.equal(quote.searchPolicyLimits?.multiAssetPoolSlotPolicy,
+    requestBudget ? 'ONE_SLOT_PER_PHYSICAL_POOL_PER_PREFIX' : undefined);
+  assert.equal(quote.searchPolicyLimits?.candidateSimulationBudgetScope,
+    requestBudget ? 'REQUEST_ACROSS_REFRESH_ORDINARY_AND_SHARED_OP_TEMPLATES_SEPARATE' : undefined);
+  const cap = requestBudget && (quote.chainKey.startsWith('solana:') ? quote.searchPolicyLimits.solanaCandidateCostMaxPlans
+    : quote.searchPolicyLimits.evmCandidateCostMaxPlans);
+  function checkAttempts(costRanking) {
+    const attempts = costRanking?.requestAttempts;
+    if (!requestBudget) {
+      assert.equal(attempts, undefined);
+      return;
+    }
+    if (!['requestAttempts','simulationAttempts','sharedSimulationAttempts','preSignatureFeeReserves']
+      .some(key => costRanking?.[key] !== undefined)) return;
+    assert.ok(Number.isSafeInteger(cap) && cap >= 0);
+    const boundedCount = value => {
+      assert.ok(Number.isSafeInteger(value) && value >= 0 && value <= cap);
+      return value;
+    };
+    const {simulationAttempts=0,sharedSimulationAttempts=0,preSignatureFeeReserves={attemptedPlans:0}} = costRanking;
+    const current = boundedCount(boundedCount(simulationAttempts) + boundedCount(sharedSimulationAttempts));
+    const currentOp = boundedCount(preSignatureFeeReserves.attemptedPlans);
+    if (attempts === undefined) return;
+    assert.deepEqual(Object.keys(attempts).sort(),
+      ['opTemplates','previousOpTemplates','previousSimulationPlans','reused','simulationPlans']);
+    assert.equal(typeof attempts.reused, 'boolean');
+    assert.ok(attempts.previousSimulationPlans > 0 || attempts.previousOpTemplates > 0);
+    assert.equal(boundedCount(attempts.simulationPlans),
+      boundedCount(attempts.previousSimulationPlans) + (attempts.reused ? 0 : current));
+    assert.equal(boundedCount(attempts.opTemplates),
+      boundedCount(attempts.previousOpTemplates) + (attempts.reused ? 0 : currentOp));
+  }
+  checkAttempts(quote.quality?.costRanking);
+  if (requestBudget) {
+    checkAttempts({simulationAttempts:cap,preSignatureFeeReserves:{attemptedPlans:cap}});
+    for (const requestAttempts of [undefined, {previousSimulationPlans:1,simulationPlans:1,
+      previousOpTemplates:0,opTemplates:0,reused:true}]) {
+      assert.throws(() => checkAttempts({simulationAttempts:cap,sharedSimulationAttempts:1,requestAttempts}));
+      assert.throws(() => checkAttempts({preSignatureFeeReserves:{attemptedPlans:cap+1},requestAttempts}));
+    }
+  }
+  const branchOutput = requestBudget || policy === 'quote-search-policy/218';
   const branchTriple = branchOutput || policy === 'quote-search-policy/217';
   assert.deepEqual(quote.searchPolicyLimits?.sharedV2BranchTripleSeed, branchTriple ? {
     maxAtoms:128, maxBranchHops:2, maxEstimates:8001, maxProposals:1,
@@ -129,7 +171,8 @@ async function check(dir, kind) {
     assert.equal(quote.searchPolicyLimits.candidatePairProbePolicy, gridEdges ?
       'BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_GAPS_TAILS_AND_GRID_EDGES' :
       tails ? 'BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_GAPS_AND_TAILS' : 'BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_AND_GAPS');
-    const [exactInStrategy,exactOutStrategy] = pairSeeds ? ['FORWARD_TOKEN_BEAM_V45','REVERSE_TOKEN_BEAM_V70']
+    const [exactInStrategy,exactOutStrategy] = requestBudget ? ['FORWARD_TOKEN_BEAM_V46','REVERSE_TOKEN_BEAM_V71']
+      : pairSeeds ? ['FORWARD_TOKEN_BEAM_V45','REVERSE_TOKEN_BEAM_V70']
       : sharedV2 ? ['FORWARD_TOKEN_BEAM_V44','REVERSE_TOKEN_BEAM_V69']
       : connected ? ['FORWARD_TOKEN_BEAM_V43','REVERSE_TOKEN_BEAM_V68']
       : gridEdges ? ['FORWARD_TOKEN_BEAM_V42','REVERSE_TOKEN_BEAM_V67']

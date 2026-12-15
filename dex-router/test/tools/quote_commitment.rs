@@ -274,6 +274,100 @@ fn shared_neighborhood_is_complete_and_version_bound() {
     assert!(!shared_neighborhood_matches(&limits, true));
 }
 
+fn request_budget_matches(q: &Value, version: u32) -> bool {
+    let limits = &q["searchPolicyLimits"];
+    for (key, value) in [
+        ("multiAssetPoolSlotPolicy", "ONE_SLOT_PER_PHYSICAL_POOL_PER_PREFIX"),
+        (
+            "candidateSimulationBudgetScope",
+            "REQUEST_ACROSS_REFRESH_ORDINARY_AND_SHARED_OP_TEMPLATES_SEPARATE",
+        ),
+    ] {
+        if limits.get(key) != (version >= 219).then_some(&json!(value)) {
+            return false;
+        }
+    }
+    let ranking = &q["quality"]["costRanking"];
+    if version < 219 {
+        return ranking.get("requestAttempts").is_none();
+    }
+    if ["requestAttempts", "simulationAttempts", "sharedSimulationAttempts", "preSignatureFeeReserves"]
+        .iter()
+        .all(|key| ranking.get(*key).is_none())
+    {
+        return true;
+    }
+    let cap_key = if q["chainKey"].as_str().is_some_and(|key| key.starts_with("solana:")) {
+        "solanaCandidateCostMaxPlans"
+    } else {
+        "evmCandidateCostMaxPlans"
+    };
+    let count = |key: &str| ranking.get(key).map_or(Some(0), Value::as_u64);
+    let current = count("simulationAttempts")
+        .and_then(|ordinary| ordinary.checked_add(count("sharedSimulationAttempts")?));
+    let current_op = ranking
+        .get("preSignatureFeeReserves")
+        .map_or(Some(0), |r| r["attemptedPlans"].as_u64());
+    let (Some(cap), Some(current), Some(current_op)) = (limits[cap_key].as_u64(), current, current_op) else {
+        return false;
+    };
+    if current > cap || current_op > cap {
+        return false;
+    }
+    let Some(attempts) = ranking.get("requestAttempts") else {
+        return true;
+    };
+    if !attempts.as_object().is_some_and(|fields| fields.len() == 5) {
+        return false;
+    }
+    let (Some(reused), Some(previous), Some(previous_op)) = (
+        attempts["reused"].as_bool(),
+        attempts["previousSimulationPlans"].as_u64(),
+        attempts["previousOpTemplates"].as_u64(),
+    ) else {
+        return false;
+    };
+    let matches = |key: &str, prior: u64, view: u64| {
+        attempts[key].as_u64().is_some_and(|total| {
+            total <= cap && total.checked_sub(prior) == Some(if reused { 0 } else { view })
+        })
+    };
+    (previous > 0 || previous_op > 0)
+        && matches("simulationPlans", previous, current)
+        && matches("opTemplates", previous_op, current_op)
+}
+
+#[test]
+fn request_budget_is_version_bound_and_counts_only_fresh_attempts() {
+    let mut q = json!({"chainKey":"evm:1","searchPolicyLimits":{"evmCandidateCostMaxPlans":3},
+        "quality":{"costRanking":{"simulationAttempts":1,"sharedSimulationAttempts":1,
+            "preSignatureFeeReserves":{"attemptedPlans":2}}}});
+    assert!(request_budget_matches(&q, 218));
+    assert!(!request_budget_matches(&q, 219));
+    q["searchPolicyLimits"]["multiAssetPoolSlotPolicy"] = "ONE_SLOT_PER_PHYSICAL_POOL_PER_PREFIX".into();
+    q["searchPolicyLimits"]["candidateSimulationBudgetScope"] =
+        "REQUEST_ACROSS_REFRESH_ORDINARY_AND_SHARED_OP_TEMPLATES_SEPARATE".into();
+    assert!(request_budget_matches(&q, 219));
+    assert!(!request_budget_matches(&q, 218));
+    q["quality"]["costRanking"]["sharedSimulationAttempts"] = 3.into();
+    assert!(!request_budget_matches(&q, 219));
+    q["quality"]["costRanking"]["sharedSimulationAttempts"] = 1.into();
+    q["quality"]["costRanking"]["preSignatureFeeReserves"]["attemptedPlans"] = 4.into();
+    assert!(!request_budget_matches(&q, 219));
+    q["quality"]["costRanking"]["preSignatureFeeReserves"]["attemptedPlans"] = 2.into();
+    q["quality"]["costRanking"]["requestAttempts"] = json!({
+        "previousSimulationPlans":1,"simulationPlans":3,"previousOpTemplates":1,"opTemplates":3,"reused":false
+    });
+    assert!(request_budget_matches(&q, 219));
+    q["quality"]["costRanking"]["requestAttempts"]["reused"] = true.into();
+    assert!(!request_budget_matches(&q, 219));
+    q["quality"]["costRanking"]["requestAttempts"]["simulationPlans"] = 1.into();
+    q["quality"]["costRanking"]["requestAttempts"]["opTemplates"] = 1.into();
+    assert!(request_budget_matches(&q, 219));
+    q["quality"]["costRanking"]["simulationAttempts"] = u64::MAX.into();
+    assert!(!request_budget_matches(&q, 219));
+}
+
 fn bounded_search_matches(q: &Value, bounded: bool) -> bool {
     let limits = &q["searchPolicyLimits"];
     for (key, value) in [
@@ -395,10 +489,13 @@ fn verify(
             Some("quote-search-policy/216") => 216,
             Some("quote-search-policy/217") => 217,
             Some("quote-search-policy/218") => 218,
+            Some("quote-search-policy/219") => 219,
             _ => return Err("PROJECT_SEARCH_POLICY".into()),
         };
-        let (forward, reverse) = if version >= 216 {
+        let (forward, reverse) = if version >= 219 {
             (xone_routing::EXACT_IN_SEARCH_STRATEGY, xone_routing::exact_out::SEARCH_STRATEGY)
+        } else if version >= 216 {
+            ("FORWARD_TOKEN_BEAM_V45", "REVERSE_TOKEN_BEAM_V70")
         } else if version >= 212 {
             ("FORWARD_TOKEN_BEAM_V44", "REVERSE_TOKEN_BEAM_V69")
         } else if version == 211 {
@@ -486,6 +583,7 @@ fn verify(
             || (version >= 213 && limits["maxSharedIntegerPlans"] != triple["maxIntegerPlans"])
             || !shared_neighborhood_matches(limits, version >= 214)
             || !shared_reserve_seeds_match(limits, version)
+            || !request_budget_matches(q, version)
             || limits.get("minIntermediateDegree") != (version >= 211).then_some(&json!(3))
             || limits["candidatePairProbePolicy"] != probes
             || limits.get("baseMixedV3Split") != (version >= 204).then_some(&base_mixed_v3)

@@ -864,9 +864,11 @@ python3 integration/tools/acceptance/multihop_commitment.py "$out/fixed_eth_mult
 
 ### 最佳兑换量本地交接验收
 
-`quote_handoff.py` 默认核对 `quote-search-policy/218`。复验旧报告须用 `--policy` 明确指定对应版本，支持 `quote-search-policy/207` 至 `quote-search-policy/217`。同一交接中的单池、双跳、拆单及共享池报价须使用同一策略。
+`quote_handoff.py` 默认核对 `quote-search-policy/219`。复验旧报告须用 `--policy` 明确指定对应版本，支持 `quote-search-policy/207` 至 `quote-search-policy/218`。同一交接中的单池、双跳、拆单及共享池报价须使用同一策略。
 
 `/218` 在 `sharedV2BranchTripleSeed` 中增加 `maxExactOutAtoms` 和 `maxExactOutEstimates`。三分支 ExactOut 的分配目标合计最多 512 原子，最多估算 130,305 种分配。共享后缀的目标是公共段所需的中间币输入。ExactIn 上限和正式复核预算保持不变。
+
+`/219` 在策略哈希中绑定每个路径前缀按物理池计数的规则和跨快照仿真预算范围。交接时核对 `multiAssetPoolSlotPolicy` 和 `candidateSimulationBudgetScope`。同一请求重算时，前一视图的仿真次数仍占用额度，前一视图的报价不能替代当前视图的复算。
 
 `/217` 沿用 `/216` 的路由策略，并用 `sharedV2BranchTripleSeed` 绑定共享前缀或后缀的三分支预选上限。三个完整 Uniswap V2 分支的池互斥、各最多两跳、分配总量最多 128 个原子单位时，最多估算 8,001 种正整数分配。原有预算允许时，最多追加一项正式复核。旧版本不得携带该字段。
 

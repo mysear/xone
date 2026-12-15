@@ -136,10 +136,11 @@ impl Direction {
         let ranking = &quality["costRanking"];
         let ordinary = ranking["simulationAttempts"].as_u64();
         let shared = ranking["sharedSimulationAttempts"].as_u64();
-        if ordinary.is_some() || shared.is_some() {
+        let cumulative = ranking["requestAttempts"]["simulationPlans"].as_u64();
+        if cumulative.is_some() || ordinary.is_some() || shared.is_some() {
             self.simulation_samples.fetch_add(1, Relaxed);
             self.simulation_attempts
-                .fetch_add(ordinary.unwrap_or(0) + shared.unwrap_or(0), Relaxed);
+                .fetch_add(cumulative.unwrap_or_else(|| ordinary.unwrap_or(0) + shared.unwrap_or(0)), Relaxed);
         }
         let optimizer = &ranking["optimizer"];
         if let (Some(n), Some(rejected)) = (
@@ -354,6 +355,19 @@ mod tests {
         let text = quality.prometheus();
         assert!(text.contains(r#"xone_quote_protocol_total{chain="evm:1",adapter="pool-v1@v1"} 2"#));
         assert!(!text.contains("secret-pool"));
+    }
+
+    #[test]
+    fn refreshed_quote_counts_request_work_instead_of_cached_evidence() {
+        let quality = Quality::default();
+        quality.observe(&json!({
+            "kind":"EXACT_IN", "chainKey":"evm:1",
+            "quality":{"costRanking":{
+                "simulationAttempts":3,"sharedSimulationAttempts":1,
+                "requestAttempts":{"previousSimulationPlans":2,"simulationPlans":2,"reused":true}
+            }}
+        }));
+        assert_eq!(quality.directions[0].simulation_attempts.load(Relaxed), 2);
     }
 
     #[test]

@@ -524,7 +524,7 @@ pub struct SearchResult {
     pub max_labels_per_token: usize,
     pub dropped_labels: usize,
 }
-pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V45";
+pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V46";
 pub const MAX_CAPACITY_REFINEMENT_PROBES: usize = 4;
 pub const CANDIDATE_PAIR_PROBE_POLICY: &str = "BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_GAPS_TAILS_AND_GRID_EDGES";
 const CAPACITY_REFINEMENT_CUTOFF: &str = "CAPACITY_REFINEMENT_CUTOFF";
@@ -1865,13 +1865,22 @@ fn retain_completed_pools<T, Q>(
 fn retain_continuation_pools<'a>(
     graph: &Graph,
     probes: impl Iterator<Item = ContinuationProbe<'a>>,
+    terminal_pools: &BTreeSet<&str>,
     limit: usize,
     exact_out: bool,
 ) -> (BTreeSet<String>, bool) {
     let mut groups = BTreeMap::<&str, Vec<_>>::new();
     let mut tokens = Vec::new();
     let mut pools = BTreeSet::new();
+    let mut selected = BTreeSet::new();
     for probe in probes {
+        // A multi-asset pool may also reach an intermediate token. Its
+        // terminal edge already occupies the physical slot at this prefix.
+        // All completed routes still compete in retain_completed_pools.
+        if terminal_pools.contains(probe.pool) {
+            selected.insert(probe.pool);
+            continue;
+        }
         pools.insert(probe.pool);
         groups
             .entry(probe.token)
@@ -1883,12 +1892,10 @@ fn retain_continuation_pools<'a>(
     }
     let truncated = pools.len() > limit;
     if !truncated || limit == 0 {
-        let selected = if limit == 0 {
-            BTreeSet::new()
-        } else {
-            pools.into_iter().map(str::to_owned).collect()
-        };
-        return (selected, truncated);
+        if !truncated {
+            selected.extend(pools);
+        }
+        return (selected.into_iter().map(str::to_owned).collect(), truncated);
     }
     // No cross-token amount comparison. Prefer distinct-neighbor reach
     // when not all intermediate assets can be explored.
@@ -1940,17 +1947,17 @@ fn retain_continuation_pools<'a>(
             probes.into_iter()
         })
         .collect::<VecDeque<_>>();
-    let mut selected = BTreeSet::new();
+    let capacity = selected.len() + limit;
     while let Some(mut group) = groups.pop_front() {
         if let Some(probe) = group.find(|probe| !selected.contains(probe.pool)) {
-            selected.insert(probe.pool.to_owned());
-            if selected.len() == limit {
+            selected.insert(probe.pool);
+            if selected.len() == capacity {
                 break;
             }
             groups.push_back(group);
         }
     }
-    (selected, true)
+    (selected.into_iter().map(str::to_owned).collect(), true)
 }
 
 pub fn compare_output_rates(
@@ -3181,7 +3188,11 @@ fn search_candidates_inner(
             if tokens.contains(&e.to) || edges.iter().any(|p| p.pool_id == e.pool_id) {
                 continue;
             }
-            if execution.max_pools_per_hop == Some(1) && e.to != buy && full_terminal {
+            if execution.max_pools_per_hop == Some(1)
+                && e.to != buy
+                && full_terminal
+                && !terminal_pools.contains(e.pool_id.as_str())
+            {
                 pool_limit_hit = true;
                 continue;
             }
@@ -3473,6 +3484,7 @@ fn search_candidates_inner(
                             && can_continue_as_native_pair(&prefix.edges, &edge.to),
                     }
                 }),
+                &terminal_pools,
                 continuation_slots(limit, terminal_pools.len(), full_terminal),
                 false,
             );

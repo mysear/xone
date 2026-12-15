@@ -292,6 +292,7 @@ class QuoteWindowTest(unittest.TestCase):
         connected = "FULL_COST_GROSS_SPLIT_DIRECT_THEN_STABLE_AND_CONNECTED_INTERMEDIATE"
         shared_strategies = ("FORWARD_TOKEN_BEAM_V44", "REVERSE_TOKEN_BEAM_V69")
         pair_strategies = ("FORWARD_TOKEN_BEAM_V45", "REVERSE_TOKEN_BEAM_V70")
+        request_strategies = ("FORWARD_TOKEN_BEAM_V46", "REVERSE_TOKEN_BEAM_V71")
         shared_v2 = "FULL_COST_GROSS_SPLIT_DIRECT_THEN_STABLE_CONNECTED_AND_SHARED_V2"
         grid_probes = "BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_GAPS_TAILS_AND_GRID_EDGES"
         gross = "KEEP_FULL_FALLBACK_AND_SPLIT_COVER_THEN_BEST_FUNDABLE_FULL_DIRECT"
@@ -308,7 +309,8 @@ class QuoteWindowTest(unittest.TestCase):
             (215, shared_strategies, grid_probes, pair_strategies, TAIL_PROBES),
             (216, pair_strategies, grid_probes, shared_strategies, TAIL_PROBES),
             (217, pair_strategies, grid_probes, shared_strategies, TAIL_PROBES),
-            (218, pair_strategies, grid_probes, shared_strategies, TAIL_PROBES),
+            (218, pair_strategies, grid_probes, request_strategies, TAIL_PROBES),
+            (219, request_strategies, grid_probes, pair_strategies, TAIL_PROBES),
         ):
             limits["policyVersion"] = f"quote-search-policy/{revision}"
             if revision >= 211:
@@ -325,6 +327,8 @@ class QuoteWindowTest(unittest.TestCase):
                     limits["sharedPairReserveSeeds"] = joint.PAIR_RESERVE_LIMITS
                 if revision >= 217:
                     limits["sharedV2BranchTripleSeed"] = joint.BRANCH_LIMITS_BY_POLICY[limits["policyVersion"]]
+                if revision >= 219:
+                    limits.update(joint.REQUEST_BUDGET_LIMITS)
                 quality.update(costRanking=dict(version="xone-cost-unavailable-ranking/1",
                                                 costAdjustmentApplied=False), allocationSearch={})
                 quality["candidateSearch"].update(candidateLimitDropped=1, droppedLabels=0,
@@ -458,16 +462,81 @@ class QuoteWindowTest(unittest.TestCase):
                         commit(*expected)
                         with self.subTest(field=key), self.assertRaisesRegex(ValueError, "sharedV2BranchTripleSeed"):
                             joint.audit_shared_search(self.quote)
-                    limits["sharedV2BranchTripleSeed"] = (joint.BRANCH_TRIPLE_LIMITS if revision == 218
+                    limits["sharedV2BranchTripleSeed"] = (joint.BRANCH_TRIPLE_LIMITS if revision >= 218
                                                           else joint.BRANCH_OUTPUT_LIMITS)
                     commit(*expected)
                     with self.assertRaisesRegex(ValueError, "sharedV2BranchTripleSeed"):
                         joint.audit_shared_search(self.quote)
                     limits["sharedV2BranchTripleSeed"] = seed
+                if revision >= 218:
+                    for key, value in joint.REQUEST_BUDGET_LIMITS.items():
+                        for invalid in (None, "INVALID", value if revision == 218 else ""):
+                            if invalid == "":
+                                del limits[key]
+                            else:
+                                limits[key] = invalid
+                            commit(*expected)
+                            with self.assertRaisesRegex(ValueError, key):
+                                joint.audit_shared_search(self.quote)
+                        if revision == 218:
+                            del limits[key]
+                        else:
+                            limits[key] = value
         del limits["finalCandidateRetentionPolicy"]
-        commit(*pair_strategies)
+        commit(*request_strategies)
         with self.assertRaisesRegex(ValueError, "invalid direct retention policy"):
             joint.audit_shared_search(self.quote)
+
+    def test_single_view_attempts_bounded_even_without_refresh_or_when_reused(self):
+        limits = dict(policyVersion=joint.REQUEST_BUDGET_POLICY, evmCandidateCostMaxPlans=3)
+        quality = {}
+        quote = dict(chainKey="evm:1", searchPolicyLimits=limits, quality=quality)
+        reused = dict(previousSimulationPlans=1, simulationPlans=1, previousOpTemplates=0,
+                      opTemplates=0, reused=True)
+        for fields in ({}, dict(requestAttempts=reused)):
+            valid = dict(simulationAttempts=1, sharedSimulationAttempts=2,
+                         preSignatureFeeReserves=dict(attemptedPlans=3), **fields)
+            quality["costRanking"] = valid
+            joint.audit_request_attempts(quote)
+            for patch in (dict(sharedSimulationAttempts=3), dict(simulationAttempts=2),
+                          dict(sharedSimulationAttempts=False), dict(simulationAttempts=None),
+                          dict(preSignatureFeeReserves=dict(attemptedPlans=4))):
+                quality["costRanking"] = dict(valid, **patch)
+                with self.subTest(fields=fields, patch=patch), self.assertRaises(ValueError):
+                    joint.audit_request_attempts(quote)
+        limits["policyVersion"] = joint.BRANCH_OUTPUT_POLICY
+        quality["costRanking"] = dict(simulationAttempts=4)
+        joint.audit_request_attempts(quote)
+
+    def test_request_attempts_count_refresh_and_cached_views_separately(self):
+        limits = dict(policyVersion=joint.REQUEST_BUDGET_POLICY, evmCandidateCostMaxPlans=4,
+                      solanaCandidateCostMaxPlans=2)
+        valid = dict(previousSimulationPlans=2, simulationPlans=4, previousOpTemplates=1,
+                     opTemplates=4, reused=False)
+        ranking = dict(simulationAttempts=1, sharedSimulationAttempts=1, requestAttempts=valid,
+                       preSignatureFeeReserves=dict(attemptedPlans=3))
+        quote = dict(chainKey="evm:1", searchPolicyLimits=limits, quality=dict(costRanking=ranking))
+        joint.audit_request_attempts(quote)
+        for patch in (dict(reused=True), dict(reused=0), dict(extra=0), dict(previousSimulationPlans=True),
+                      dict(previousSimulationPlans=3, simulationPlans=5), dict(simulationPlans=3),
+                      dict(previousOpTemplates=2, opTemplates=5), dict(opTemplates=3),
+                      dict(previousSimulationPlans=0, previousOpTemplates=0, simulationPlans=2, opTemplates=3)):
+            ranking["requestAttempts"] = dict(valid, **patch)
+            with self.subTest(patch=patch), self.assertRaises(ValueError):
+                joint.audit_request_attempts(quote)
+        ranking["requestAttempts"] = dict(valid, reused=True, simulationPlans=2, opTemplates=1)
+        joint.audit_request_attempts(quote)
+        quote["chainKey"] = "solana:mainnet"
+        del ranking["preSignatureFeeReserves"]
+        del ranking["simulationAttempts"]
+        ranking["requestAttempts"] = dict(valid, previousOpTemplates=0, opTemplates=0, simulationPlans=3)
+        with self.assertRaises(ValueError):
+            joint.audit_request_attempts(quote)
+        ranking["requestAttempts"].update(previousSimulationPlans=1, simulationPlans=2)
+        joint.audit_request_attempts(quote)
+        limits["policyVersion"] = joint.BRANCH_OUTPUT_POLICY
+        with self.assertRaisesRegex(ValueError, "requestAttempts"):
+            joint.audit_request_attempts(quote)
 
     def test_candidate_cuts_must_match_disclosure_even_for_estimates(self):
         limits = dict(joint.BOUNDED_SEARCH_LIMITS, policyVersion=joint.SHARED_V2_RETENTION_POLICY,
@@ -562,7 +631,7 @@ class QuoteWindowTest(unittest.TestCase):
                        budgetReasons=["FEE_PROBE_PATH_LIMIT"])
         quote = dict(searchPolicyLimits=limits, quality=quality)
         joint.audit_bounded_search(quote)
-        for version in range(211, 219):
+        for version in range(211, 220):
             for invalid in (None, 2, 3.0, True):
                 newer = dict(limits, policyVersion=f"quote-search-policy/{version}")
                 if invalid is not None:

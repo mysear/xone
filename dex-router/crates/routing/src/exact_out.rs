@@ -18,7 +18,7 @@ use xone_domain::{err, pancake_bsc_lm::PROFILE as BSC_LM, Amount, Pool, Result};
 use xone_domain::slipstream_context::PROFILE as SLIPSTREAM;
 use xone_domain::lfj::PROFILE as LFJ;
 
-pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V70";
+pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V71";
 pub const MAX_SHARED_CURVE_REPRICINGS: usize = 4;
 pub const SHARED_CURVE_REPRICING_LIMIT: &str = "EXACT_OUT_SHARED_CURVE_REPRICING_LIMIT";
 
@@ -2265,7 +2265,11 @@ fn search_candidates_inner(
             if requires_native_pair && !can_pair {
                 continue;
             }
-            if execution.max_pools_per_hop == Some(1) && from != sell && full_terminal {
+            if execution.max_pools_per_hop == Some(1)
+                && from != sell
+                && full_terminal
+                && !terminal_pools.contains(edge.pool_id.as_str())
+            {
                 pool_limit_hit = true;
                 continue;
             }
@@ -2590,6 +2594,7 @@ fn search_candidates_inner(
                         native_only: rate.is_none(),
                     }
                 }),
+                &terminal_pools,
                 crate::continuation_slots(limit, terminal_pools.len(), full_terminal),
                 true,
             );

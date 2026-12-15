@@ -109,7 +109,7 @@ impl Pruning {
             return Ok(None);
         };
         if paths.len() < 2
-            || paths.len() > capacity(model.max_plans, splits).saturating_sub(model.attempts)
+            || paths.len() > capacity(model.plan_limit(), splits).saturating_sub(model.attempts)
         {
             self.reason = "PROBE_PLAN_LIMIT";
             return Ok(None);

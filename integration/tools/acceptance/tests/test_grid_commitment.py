@@ -11,7 +11,7 @@ import bank_grid_parity as bank
 from enriched_grid_test import canonical, verify
 from grid_commitment import verify_search_policy
 from grid_parity import digest, read
-from joint_quote_window import (BRANCH_LIMITS_BY_POLICY, BRANCH_TRIPLE_LIMITS, PAIR_RESERVE_LIMITS,
+from joint_quote_window import (BRANCH_LIMITS_BY_POLICY, BRANCH_TRIPLE_LIMITS, PAIR_RESERVE_LIMITS, REQUEST_BUDGET_LIMITS,
                                 SHARED_TRIPLE_LIMITS, SHARED_V2_RETENTION_POLICIES,
                                 TRIPLE_NEIGHBORHOOD_LIMITS, TRIPLE_RESERVE_LIMITS)
 
@@ -165,8 +165,20 @@ class EvmCommitmentTest(unittest.TestCase):
         self.assertEqual(q, self.grid['rows'][0]['response'])
         original = limits['policyVersion']
         revision = int(original.split('/')[1])
-        versions = range(200, 219)
+        versions = range(200, 220)
         if revision in versions:
+            for key, value in REQUEST_BUDGET_LIMITS.items():
+                if revision >= 219:
+                    del limits[key]
+                else:
+                    limits[key] = value
+                sign()
+                with self.assertRaisesRegex(ValueError, key):
+                    verify(grid, self.cap, self.cap_sha, self.vm)
+                if revision >= 219:
+                    limits[key] = value
+                else:
+                    del limits[key]
             if revision >= 217:
                 del limits['sharedV2BranchTripleSeed']
             else:
@@ -345,9 +357,14 @@ class EvmCommitmentTest(unittest.TestCase):
                 if (other == revision or (203 <= other <= 207 and 203 <= revision <= 207)
                         or (208 <= other <= 210 and 208 <= revision <= 210)
                         or (212 <= other <= 215 and 212 <= revision <= 215)
-                        or (other >= 216 and revision >= 216)):
+                        or (216 <= other <= 218 and 216 <= revision <= 218)):
                     continue
                 limits['policyVersion'] = f'quote-search-policy/{other}'
+                for key, value in REQUEST_BUDGET_LIMITS.items():
+                    if other >= 219:
+                        limits[key] = value
+                    else:
+                        limits.pop(key, None)
                 if other >= 217:
                     limits['sharedV2BranchTripleSeed'] = BRANCH_LIMITS_BY_POLICY[limits['policyVersion']]
                 else:

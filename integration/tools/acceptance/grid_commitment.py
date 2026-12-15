@@ -7,7 +7,8 @@ from hashlib import sha256
 import json
 import re
 
-from joint_quote_window import BOUNDED_SEARCH_LIMITS, CONNECTED_RETENTION, SHARED_V2_RETENTION, audit_bounded_search
+from joint_quote_window import (BOUNDED_SEARCH_LIMITS, CONNECTED_RETENTION, REQUEST_BUDGET_LIMITS,
+                                SHARED_V2_RETENTION, audit_bounded_search)
 
 
 def _hash(value):
@@ -46,9 +47,11 @@ def verify_search_policy(req, q, *, profile='grid'):
     _require(req['kind'] in ('EXACT_IN', 'EXACT_OUT') and q['kind'] == req['kind'], 'quote direction')
     limits = q['searchPolicyLimits']
     version = limits['policyVersion']
-    _require(version in {f'quote-search-policy/{i}' for i in range(192, 219)}, 'search version')
+    _require(version in {f'quote-search-policy/{i}' for i in range(192, 220)}, 'search version')
     revision = int(version.split('/')[1])
-    if revision >= 216:
+    if revision >= 219:
+        forward, reverse = 'FORWARD_TOKEN_BEAM_V46', 'REVERSE_TOKEN_BEAM_V71'
+    elif revision >= 216:
         forward, reverse = 'FORWARD_TOKEN_BEAM_V45', 'REVERSE_TOKEN_BEAM_V70'
     elif revision >= 212:
         forward, reverse = 'FORWARD_TOKEN_BEAM_V44', 'REVERSE_TOKEN_BEAM_V69'
@@ -78,6 +81,9 @@ def verify_search_policy(req, q, *, profile='grid'):
                  'joint Solana timeout')
         base['quoteTimeoutMs'] = 10000
     audit_bounded_search(q)
+    if revision >= 219:
+        for key in REQUEST_BUDGET_LIMITS:
+            del base[key]
     if revision >= 217:
         del base['sharedV2BranchTripleSeed']
     if revision >= 216:

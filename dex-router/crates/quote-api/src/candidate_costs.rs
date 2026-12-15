@@ -12,7 +12,7 @@ use std::{
     cmp::Ordering as RankOrder,
     collections::{BTreeMap, BTreeSet},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     },
     time::{Duration, Instant},
@@ -29,6 +29,8 @@ pub(super) use pruning::{Pruning, FEE_PROBE_PLAN_DIVISOR, FEE_PROBE_TIME_DIVISOR
 mod solana_baseline;
 #[cfg(test)]
 mod busy_regression;
+#[cfg(test)]
+mod refresh_budget;
 pub(super) use shared_baseline::{
     publish_ordered as publish_ordered_baseline, verify as verify_shared_baseline,
     verify_ordered as verify_ordered_baseline,
@@ -159,12 +161,42 @@ fn zero_fee_bounds_preserve_exact_amount_ties_and_the_single_route_baseline() {
     assert!(!exact_out.dominates(&amount(103), true, true));
 }
 
+// Only counters survive a view change. In particular, a retry must construct
+// fresh plan bindings, simulation evidence and OP templates.
+#[derive(Default)]
+pub(super) struct FeeAttempts {
+    simulations: AtomicUsize,
+    op_templates: AtomicUsize,
+}
+
+impl FeeAttempts {
+    pub(super) fn snapshot(&self) -> (usize, usize) {
+        (self.simulations.load(Ordering::Relaxed), self.op_templates.load(Ordering::Relaxed))
+    }
+
+    fn claim(counter: &AtomicUsize, limit: usize) -> bool {
+        counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+            (used < limit).then(|| used + 1)
+        }).is_ok()
+    }
+
+    fn claim_simulation(&self, limit: usize) -> bool {
+        Self::claim(&self.simulations, limit)
+    }
+
+    fn claim_op_template(&self, limit: usize) -> bool {
+        Self::claim(&self.op_templates, limit)
+    }
+}
+
 pub(crate) struct Model {
     config: Arc<ConfigSnapshot>,
     backend: Option<Arc<LocalSimulation>>,
     solana_api: Option<crate::Api>,
     solana_price: Option<Result<crate::solana_valuation::QuotePrice>>,
     max_plans: usize,
+    request_attempts: Arc<FeeAttempts>,
+    previous_attempts: usize,
     shared_plan_reserve: usize,
     shared_candidates_available: bool,
     ordinary_fee_cutoff_reason: Option<&'static str>,
@@ -223,12 +255,17 @@ impl Model {
             .as_ref()
             .filter(|backend| backend.has_op_source())
             .map(|_| OpFeeReserves::default());
+        // Capture the request here, before moving this model to the blocking worker.
+        let request_attempts = crate::state_policy::quote_fee_attempts().unwrap_or_default();
+        let (simulations, templates) = request_attempts.snapshot();
         Self {
             config: api.config.clone(),
             backend,
             solana_api: solana.then(|| api.clone()),
             solana_price: None,
             max_plans,
+            request_attempts,
+            previous_attempts: if op_fee_reserves.is_some() { templates } else { simulations },
             shared_plan_reserve: 0,
             shared_candidates_available: false,
             ordinary_fee_cutoff_reason: None,
@@ -312,9 +349,10 @@ impl Model {
                 .any(|edge| !all_edges.insert((edge.pool_id.as_str(), edge.zero_for_one)));
             if backend.has_shared_executor(prefix, suffix, dag) {
                 self.shared_candidates_available = true;
-                if self.max_plans >= SHARED_FEE_RESERVE_DIVISOR {
-                    self.shared_plan_reserve = self.max_plans.div_ceil(SHARED_FEE_RESERVE_DIVISOR)
-                        .min(self.max_plans - MIN_ORDINARY_FEE_PLANS)
+                let limit = self.plan_limit();
+                if limit >= SHARED_FEE_RESERVE_DIVISOR {
+                    self.shared_plan_reserve = limit.div_ceil(SHARED_FEE_RESERVE_DIVISOR)
+                        .min(limit - MIN_ORDINARY_FEE_PLANS)
                         .min(xone_optimizer::MAX_SPLIT_REFINEMENT_STARTS);
                 }
                 return;
@@ -322,8 +360,20 @@ impl Model {
         }
     }
 
+    fn plan_limit(&self) -> usize {
+        self.max_plans.saturating_sub(self.previous_attempts)
+    }
+
     pub(crate) fn ordinary_plan_budget(&self) -> usize {
-        self.max_plans - self.shared_plan_reserve
+        self.plan_limit().saturating_sub(self.shared_plan_reserve)
+    }
+
+    fn charge_execution(&mut self) -> bool {
+        if !self.request_attempts.claim_simulation(self.max_plans) {
+            return false;
+        }
+        self.attempts += 1;
+        true
     }
 
     fn next_fee_deadline(&self, attempts_before: usize) -> Instant {
@@ -586,7 +636,7 @@ impl Model {
             (&mut self.op_fee_reserves, template_deadline)
         {
             if !reserves.by_plan.contains_key(plan_hash) {
-                if reserves.attempts >= self.max_plans {
+                if !self.request_attempts.claim_op_template(self.max_plans) {
                     reserves.exhausted = true;
                 } else {
                     reserves.attempts += 1;
@@ -622,8 +672,10 @@ impl Model {
         if Instant::now() >= self.fee_cutoff {
             return self.budget_exhausted("SIMULATION_DEADLINE_EXHAUSTED");
         }
+        if !self.charge_execution() {
+            return self.budget_exhausted("MAX_SIMULATION_PLANS");
+        }
         let _simulation = crate::quote_metrics::Stage::Simulation.start();
-        self.attempts += 1;
         let context = selection.context().clone();
         let config = self.config.clone();
         let cancelled = self.cancelled.clone();
@@ -670,15 +722,17 @@ impl Model {
         let context = selection.context().clone();
         let token = cost_token(&context, exact_out);
         let needs_price = !solana_fee_uses_native_units(token);
-        if self.attempts >= self.max_plans {
+        if self.attempts >= self.plan_limit() {
             return self.budget_exhausted("MAX_SIMULATION_PLANS");
         }
         let until = self.next_fee_deadline(self.attempts);
         if Instant::now() >= self.fee_cutoff {
             return self.budget_exhausted("SIMULATION_DEADLINE_EXHAUSTED");
         }
+        if !self.charge_execution() {
+            return self.budget_exhausted("MAX_SIMULATION_PLANS");
+        }
         let _simulation = crate::quote_metrics::Stage::Simulation.start();
-        self.attempts += 1;
         let evidence = self.runtime.block_on(await_execution(
             async move {
                 tokio::time::timeout_at(
@@ -801,7 +855,9 @@ impl Model {
         let deadline_hit = self
             .unavailable
             .contains_key("SIMULATION_DEADLINE_EXHAUSTED");
-        let retryable = self
+        // Another request gets its full search allowance. Do not reuse
+        // a ranking computed with a reduced allowance after a refresh.
+        let retryable = self.previous_attempts > 0 || self
             .unavailable
             .keys()
             .any(|code| retryable_worker_absence(code));
@@ -2008,8 +2064,11 @@ async fn compare_shared(
     }
     let prior_attempts = ranking["simulationAttempts"].as_u64()
         .unwrap_or(if ordered_available { u64::MAX } else { 0 });
-    let remaining_attempts = (config.config.simulation.candidate_cost_max_plans as u64)
-        .saturating_sub(prior_attempts.saturating_add(additional_attempts));
+    let request_attempts = crate::state_policy::quote_fee_attempts();
+    let limit = config.config.simulation.candidate_cost_max_plans;
+    let used = request_attempts.as_ref().map_or(0, |fees| fees.snapshot().0);
+    let remaining_attempts = (limit as u64)
+        .saturating_sub(prior_attempts.saturating_add(additional_attempts).max(used as u64));
     if remaining_attempts == 0 {
         return Ok(Some(status("SIMULATION_BUDGET_EXHAUSTED")));
     }
@@ -2082,6 +2141,9 @@ async fn compare_shared(
         SharedFlow::Suffix => SharedCandidate::Suffix(candidate_hash.into()),
         SharedFlow::Dag => SharedCandidate::Dag(candidate_hash.into()),
     };
+    if request_attempts.as_ref().is_some_and(|fees| !fees.claim_simulation(limit)) {
+        return Ok(Some(status("SIMULATION_BUDGET_EXHAUSTED")));
+    }
     let shared = match backend
         .clone()
         .execute_shared(

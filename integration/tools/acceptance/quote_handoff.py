@@ -15,8 +15,8 @@ from handoff_shared import verify_shared
 import multihop_commitment
 
 
-POLICY = 'quote-search-policy/218'
-POLICIES = (POLICY, *(f'quote-search-policy/{revision}' for revision in range(217, 206, -1)))
+POLICY = 'quote-search-policy/219'
+POLICIES = (POLICY, *(f'quote-search-policy/{revision}' for revision in range(218, 206, -1)))
 
 
 def write(path, data):

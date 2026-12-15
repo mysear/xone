@@ -114,16 +114,23 @@ async fn sbf_busy_cannot_hide_an_unpriced_candidate() {
 
 #[tokio::test]
 async fn busy_after_pricing_preserves_the_better_net_order_and_stops_work() {
-    check_priced_order(false, true);
+    check_priced_order(false, true, false);
 }
 
 #[tokio::test]
 async fn sbf_busy_after_pricing_preserves_net_order_with_or_without_timeout() {
-    check_priced_order(true, false);
-    check_priced_order(true, true);
+    check_priced_order(true, false, false);
+    check_priced_order(true, true, false);
 }
 
-fn check_priced_order(solana: bool, timeout: bool) {
+#[tokio::test]
+async fn refreshed_fee_limit_preserves_priced_order() {
+    for solana in [false, true] {
+        check_priced_order(solana, false, true);
+    }
+}
+
+fn check_priced_order(solana: bool, timeout: bool, refreshed: bool) {
     let (busy, timed_out) = if solana {
         ("SBF_SIMULATION_BUSY", "SBF_SIMULATION_TIMEOUT")
     } else {
@@ -131,6 +138,13 @@ fn check_priced_order(solana: bool, timeout: bool) {
     };
     for exact_out in [false, true] {
         let mut model = model(false, solana);
+        if refreshed {
+            for _ in 0..model.max_plans - 2 {
+                assert!(model.request_attempts.claim_simulation(model.max_plans));
+            }
+            model.previous_attempts = model.request_attempts.snapshot().0;
+            assert_eq!(model.ordinary_plan_budget(), 2);
+        }
         // Reproduce the two competing gross amounts with direct constant
         // product quotes. With 3M in, the net input equals reserve0. With
         // 3M out, the required input is floor(reserve0 / 997) + 1.
@@ -183,7 +197,9 @@ fn check_priced_order(solana: bool, timeout: bool) {
         };
         let mut check = |value: &Amount| {
             let i = model.attempts;
-            model.attempts += 1;
+            if !model.charge_execution() {
+                return model.budget_exhausted("MAX_SIMULATION_PLANS");
+            }
             assert_eq!(value, &amount(gross[i]));
             match i {
                 0 | 1 => {
@@ -249,7 +265,7 @@ fn check_priced_order(solana: bool, timeout: bool) {
             )
         };
         assert_eq!(selected, amount(gross[1]));
-        assert_eq!(model.attempts, 3 + usize::from(timeout));
+        assert_eq!(model.attempts, if refreshed { 2 } else { 3 + usize::from(timeout) });
         assert!(ranking.cost_adjustment_applied);
         assert_eq!(ranking.priced_candidates, 2);
         assert_eq!(ranking.interrupted_candidates, 1 + usize::from(timeout));
@@ -259,11 +275,11 @@ fn check_priced_order(solana: bool, timeout: bool) {
             Some(if exact_out { "3010810" } else { "2989259" })
         );
         let (cost, _) = model.finish(&ranking, "selected");
-        assert_eq!(cost["simulationBusyCutoff"], true);
+        assert_eq!(cost["simulationBusyCutoff"] == true, !refreshed);
         assert_eq!(cost["simulationBudgetExhausted"], true);
         assert_eq!(cost["simulationRetryable"], true);
-        let mut unavailable = json!({(busy):1});
-        let mut reasons = vec![busy, "PRICING_INTERRUPTED"];
+        let mut unavailable = if refreshed { json!({"MAX_SIMULATION_PLANS":1}) } else { json!({(busy):1}) };
+        let mut reasons = vec![if refreshed { "SIMULATION_LIMIT" } else { busy }, "PRICING_INTERRUPTED"];
         if timeout {
             unavailable["SIMULATION_ATTEMPT_DEADLINE"] = 1.into();
             reasons.insert(0, "SIMULATION_ATTEMPT_DEADLINE");

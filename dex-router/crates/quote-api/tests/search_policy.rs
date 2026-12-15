@@ -310,11 +310,11 @@ async fn tight_candidate_limit_keeps_the_full_direct_route_alongside_the_best_tw
             request["kind"] = json!("EXACT_OUT");
             request["buyAmount"] = json!("10000");
             request["maxSellAmount"] = json!("11000");
-            ("/v1/quote-exact-out", "REVERSE_TOKEN_BEAM_V70", "requiredSellAmount", "10082")
+            ("/v1/quote-exact-out", "REVERSE_TOKEN_BEAM_V71", "requiredSellAmount", "10082")
         } else {
             request["kind"] = json!("EXACT_IN");
             request["sellAmount"] = json!("10000");
-            ("/v1/quote", "FORWARD_TOKEN_BEAM_V45", "grossBuyAmount", "9920")
+            ("/v1/quote", "FORWARD_TOKEN_BEAM_V46", "grossBuyAmount", "9920")
         };
         let quote = call(&api, Request::post(uri), Body::from(request.to_string())).await;
         assert_eq!(quote[field], amount);
@@ -441,7 +441,12 @@ async fn quotes_and_estimates_publish_the_same_policy_and_effective_request_limi
                 }
                 .unwrap();
                 let limits = &quote["searchPolicyLimits"];
-                assert_eq!(limits["policyVersion"], "quote-search-policy/218");
+                assert_eq!(limits["policyVersion"], "quote-search-policy/219");
+                assert_eq!(limits["multiAssetPoolSlotPolicy"], "ONE_SLOT_PER_PHYSICAL_POOL_PER_PREFIX");
+                assert_eq!(
+                    limits["candidateSimulationBudgetScope"],
+                    "REQUEST_ACROSS_REFRESH_ORDINARY_AND_SHARED_OP_TEMPLATES_SEPARATE"
+                );
                 assert_eq!(limits["exactInSharedTripleRefinement"], json!({
                     "scope": "THREE_SPLIT_ELIGIBLE_PATHS_WITH_SHARED_STATE_ABOVE_INTEGER_PLAN_LIMIT",
                     "policy": "NEAR_THIRDS_AND_TWO_QUARTERS_PLUS_ONE_ALL_ORDERS_AFTER_COMPLETE_GRID",

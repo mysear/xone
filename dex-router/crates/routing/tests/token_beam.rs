@@ -51,6 +51,130 @@ fn pool_with_reserves(id: u8, token0: &str, token1: &str, reserve0: u64, reserve
     .unwrap()
 }
 
+fn shared_terminal_pools(reverse: bool) -> Vec<Pool> {
+    let doc: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../test/contracts/multi-asset-state.json"
+    ))
+    .unwrap();
+    let mut p: Pool = serde_json::from_value(doc["pools"][0].clone()).unwrap();
+    let via = &p.multi_asset.as_ref().unwrap().assets[2].token;
+    let small = 5_000_000_000_000_000_000;
+    let large = 15_000_000_000_000_000_000;
+    // P(A,B) and P(A,C) -> Q(C,B) share the first pool. In reverse,
+    // Q(A,C) -> P(C,B) and P(A,B) instead share the last pool.
+    let mut q = if reverse {
+        pool_with_reserves(10, &p.token0, via, small, large)
+    } else {
+        pool_with_reserves(10, &p.token1, via, large, small)
+    };
+    p.chain_key = "evm:1".into();
+    q.chain_key = p.chain_key.clone();
+    vec![p, q]
+}
+
+fn shared_terminal_search(
+    pools: &[Pool],
+    reverse: bool,
+    slots: usize,
+    max_expansions: usize,
+) -> (BTreeMap<Vec<String>, Amount>, bool) {
+    let graph = Graph::build(pools).unwrap();
+    let budget = Budget { max_hops: 2, max_expansions, max_candidates: 8, split_parts: 1 };
+    let execution = SearchExecution {
+        max_pools_per_hop: Some(slots),
+        control: None,
+        funds: None,
+    };
+    let endpoints = (pools[0].token0.as_str(), pools[0].token1.as_str());
+    let amount = Amount(10_000_000_000_000_000u64.into());
+    let cutoff = Instant::now() + Duration::from_secs(10);
+    let ids = |edges: Vec<xone_routing::Edge>| {
+        edges.into_iter().map(|e| e.pool_id).collect::<Vec<_>>()
+    };
+    if reverse {
+        let cap = Amount(100_000_000_000_000_000u64.into());
+        let result = exact_out::search_with_refinement_cutoff(
+            &graph, pools, endpoints, (&amount, &cap), budget, execution, cutoff,
+        ).unwrap();
+        assert!(result.expansions <= max_expansions);
+        let routes = result.candidates.into_iter().map(|p| {
+            assert_eq!(p.output_target(), &amount);
+            (ids(p.edges), p.amount_in)
+        }).collect();
+        (routes, result.pool_limit_hit)
+    } else {
+        let result = xone_routing::search_with_refinement_cutoff(
+            &graph, pools, endpoints, &amount, budget, execution, cutoff,
+        ).unwrap();
+        assert!(result.expansions <= max_expansions);
+        let routes = result.candidates.into_iter().map(|p| {
+            assert_eq!(p.amount_in, amount);
+            (ids(p.edges), p.amount_out)
+        }).collect();
+        (routes, result.pool_limit_hit)
+    }
+}
+
+#[test]
+fn shared_terminal_edges_do_not_consume_another_physical_pool_slot() {
+    for reverse in [false, true] {
+        let mut pools = shared_terminal_pools(reverse);
+        let (single, limited) = shared_terminal_search(&pools, reverse, 1, 64);
+        assert!(!limited);
+        assert_eq!(single.len(), 2);
+        let direct = vec![pools[0].pool_id.clone()];
+        let mut via = vec![pools[0].pool_id.clone(), pools[1].pool_id.clone()];
+        if reverse {
+            via.reverse();
+            assert!(single[&via] < single[&direct]);
+        } else {
+            assert!(single[&via] > single[&direct]);
+        }
+        assert_eq!(shared_terminal_search(&pools, reverse, 2, 64).0, single);
+
+        // A distinct physical continuation requires a second slot.
+        let token = format!("0x{:040x}", 4);
+        for (id, endpoint) in [(11, pools[0].token0.clone()), (12, pools[0].token1.clone())] {
+            let reserve = 5_000_000_000_000_000_000;
+            let mut extra = pool_with_reserves(id, &endpoint, &token, reserve, reserve);
+            extra.chain_key = pools[0].chain_key.clone();
+            pools.push(extra);
+        }
+        assert_eq!(shared_terminal_search(&pools, reverse, 1, 64), (single.clone(), true));
+        let (mut two, limited) = shared_terminal_search(&pools, reverse, 2, 64);
+        assert!(!limited);
+        assert!(two.remove(&vec![pools[2].pool_id.clone(), pools[3].pool_id.clone()]).is_some());
+        assert_eq!(two, single);
+    }
+}
+
+#[test]
+fn competing_multi_asset_pools_still_share_the_expansion_and_final_slot_limits() {
+    for reverse in [false, true] {
+        let mut pools = shared_terminal_pools(reverse);
+        let mut other = pools[0].clone();
+        other.pool_id = format!("0x{:040x}", 6);
+        // Vault pool ID = 20-byte address, 2-byte specialization, 10-byte nonce.
+        other.multi_asset.as_mut().unwrap().pool_id = format!("{}0001{:020x}", other.pool_id, 2);
+        pools.push(other);
+
+        // Both direct edges must be priced before any continuation.
+        let (direct, limited) = shared_terminal_search(&pools, reverse, 2, 2);
+        assert!(!limited);
+        assert_eq!(direct.len(), 2);
+        assert!(direct.keys().all(|ids| ids.len() == 1));
+
+        let (single, limited) = shared_terminal_search(&pools, reverse, 1, 64);
+        assert!(limited);
+        assert_eq!(single.len(), 2);
+        let winner = single.keys().find(|ids| ids.len() == 1).unwrap();
+        assert!(direct.contains_key(winner));
+        let via = single.keys().find(|ids| ids.len() == 2).unwrap();
+        assert_eq!(via[usize::from(reverse)], winner[0]);
+        assert_eq!(via[usize::from(!reverse)], pools[1].pool_id);
+    }
+}
+
 // Each intermediate token has its own pair on either side. The three
 // indirect routes beat the direct pool on gross amounts in both modes.
 fn final_limit_search(

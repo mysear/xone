@@ -211,7 +211,12 @@ BRANCH_TRIPLE_POLICY = "quote-search-policy/217"
 BRANCH_TRIPLE_LIMITS = dict(maxAtoms=128, maxBranchHops=2, maxEstimates=8001, maxProposals=1)
 BRANCH_OUTPUT_POLICY = "quote-search-policy/218"
 BRANCH_OUTPUT_LIMITS = dict(BRANCH_TRIPLE_LIMITS, maxExactOutAtoms=512, maxExactOutEstimates=130305)
-BRANCH_LIMITS_BY_POLICY = {BRANCH_TRIPLE_POLICY: BRANCH_TRIPLE_LIMITS, BRANCH_OUTPUT_POLICY: BRANCH_OUTPUT_LIMITS}
+REQUEST_BUDGET_POLICY = "quote-search-policy/219"
+REQUEST_BUDGET_LIMITS = dict(
+    multiAssetPoolSlotPolicy="ONE_SLOT_PER_PHYSICAL_POOL_PER_PREFIX",
+    candidateSimulationBudgetScope="REQUEST_ACROSS_REFRESH_ORDINARY_AND_SHARED_OP_TEMPLATES_SEPARATE")
+BRANCH_LIMITS_BY_POLICY = {BRANCH_TRIPLE_POLICY: BRANCH_TRIPLE_LIMITS, BRANCH_OUTPUT_POLICY: BRANCH_OUTPUT_LIMITS,
+                           REQUEST_BUDGET_POLICY: BRANCH_OUTPUT_LIMITS}
 PAIR_RESERVE_POLICIES = (PAIR_RESERVE_POLICY, *BRANCH_LIMITS_BY_POLICY)
 TRIPLE_RESERVE_POLICIES = (TRIPLE_RESERVE_POLICY, *PAIR_RESERVE_POLICIES)
 TRIPLE_NEIGHBORHOOD_POLICIES = (TRIPLE_NEIGHBORHOOD_POLICY, *TRIPLE_RESERVE_POLICIES)
@@ -304,6 +309,39 @@ def audit_optimality_claim(quote):
     require(claim == expected, "invalid optimality claim")
 
 
+def audit_request_attempts(quote):
+    ranking = quote["quality"].get("costRanking")
+    if not isinstance(ranking, dict):
+        return
+    limits = quote["searchPolicyLimits"]
+    if limits["policyVersion"] != REQUEST_BUDGET_POLICY:
+        require("requestAttempts" not in ranking, "invalid requestAttempts")
+        return
+    if not ranking.keys() & {"requestAttempts", "simulationAttempts", "sharedSimulationAttempts",
+                             "preSignatureFeeReserves"}:
+        return
+    cap = integer(limits.get("solanaCandidateCostMaxPlans" if quote["chainKey"].startswith("solana:")
+                             else "evmCandidateCostMaxPlans"))
+    current = integer(ranking.get("simulationAttempts", 0)) + integer(ranking.get("sharedSimulationAttempts", 0))
+    require(current <= cap, "candidate simulation budget exceeded")
+    reserves = ranking.get("preSignatureFeeReserves", {"attemptedPlans": 0})
+    require(isinstance(reserves, dict), "invalid preSignatureFeeReserves")
+    current_op = integer(reserves.get("attemptedPlans"), 0, cap)
+    if "requestAttempts" not in ranking:
+        return
+    attempts = ranking["requestAttempts"]
+    require(isinstance(attempts, dict)
+            and set(attempts) == {"previousSimulationPlans", "simulationPlans", "previousOpTemplates",
+                                  "opTemplates", "reused"} and type(attempts["reused"]) is bool,
+            "invalid requestAttempts")
+    previous = integer(attempts["previousSimulationPlans"], 0, cap)
+    previous_op = integer(attempts["previousOpTemplates"], 0, cap)
+    require((previous or previous_op)
+            and integer(attempts["simulationPlans"], 0, cap) == previous + (0 if attempts["reused"] else current)
+            and integer(attempts["opTemplates"], 0, cap) == previous_op + (0 if attempts["reused"] else current_op),
+            "requestAttempts mismatch")
+
+
 def audit_bounded_search(quote):
     limits, quality = quote["searchPolicyLimits"], quote["quality"]
     bounded = limits["policyVersion"] in BOUNDED_SEARCH_POLICIES
@@ -331,6 +369,10 @@ def audit_bounded_search(quote):
     require(digest(limits.get("sharedV2BranchTripleSeed")) == digest(branch_limits)
             if branch_limits else "sharedV2BranchTripleSeed" not in limits,
             "sharedV2BranchTripleSeed")
+    for key, value in REQUEST_BUDGET_LIMITS.items():
+        require(limits.get(key) == value if limits["policyVersion"] == REQUEST_BUDGET_POLICY
+                else key not in limits, key)
+    audit_request_attempts(quote)
     probe = quality["candidateSearch"].get("executionFeePruning", {})
     reasons = quality.get("budgetReasons", [])
     require(isinstance(probe, dict) and isinstance(reasons, list), "invalid fee probe disclosure")
@@ -412,7 +454,9 @@ def audit_search_policy(quote):
     else:
         require("singleRouteCostSeedOrder" not in limits, "legacy policy claims fee seed order")
     if version in FUNDABLE_DIRECT_POLICIES:
-        if version in PAIR_RESERVE_POLICIES:
+        if version == REQUEST_BUDGET_POLICY:
+            strategies = {"EXACT_IN": "FORWARD_TOKEN_BEAM_V46", "EXACT_OUT": "REVERSE_TOKEN_BEAM_V71"}
+        elif version in PAIR_RESERVE_POLICIES:
             strategies = {"EXACT_IN": "FORWARD_TOKEN_BEAM_V45", "EXACT_OUT": "REVERSE_TOKEN_BEAM_V70"}
         elif version in SHARED_V2_RETENTION_POLICIES:
             strategies = {"EXACT_IN": "FORWARD_TOKEN_BEAM_V44", "EXACT_OUT": "REVERSE_TOKEN_BEAM_V69"}

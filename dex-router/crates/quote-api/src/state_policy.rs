@@ -5,6 +5,7 @@ use xone_protocol_math::work_budget::{with_traversal_budget, with_traversal_dead
 #[derive(Default)]
 struct QuoteProgress {
     traversal: Arc<AtomicU64>,
+    fees: Arc<candidate_costs::FeeAttempts>,
     minimum_height: AtomicU64,
     // A hint to wait for one exact publication. Never an observation
     // for the old quote or a substitute for reading HEAD on the retry.
@@ -18,6 +19,10 @@ tokio::task_local! {
 
 pub(super) fn quote_traversal_counter() -> Option<Arc<AtomicU64>> {
     QUOTE_PROGRESS.try_with(|p| p.traversal.clone()).ok()
+}
+
+pub(super) fn quote_fee_attempts() -> Option<Arc<candidate_costs::FeeAttempts>> {
+    QUOTE_PROGRESS.try_with(|p| p.fees.clone()).ok()
 }
 
 pub(super) fn mark_plan_published() {
@@ -75,7 +80,7 @@ impl Api {
     }
 }
 
-const SEARCH_POLICY_VERSION: &str = "quote-search-policy/218";
+const SEARCH_POLICY_VERSION: &str = "quote-search-policy/219";
 const CANDIDATE_RESERVE_DIVISOR: u32 = 2;
 const ALLOCATION_RESERVE_DIVISOR: u32 = 4;
 const EVIDENCE_RESERVE_DIVISOR: u32 = 2;
@@ -127,6 +132,9 @@ pub(super) fn search_policy_limits(config: &xone_config::ConfigSnapshot) -> Valu
         "solanaCandidateCostAttemptTimeoutMs": candidate_costs::fee_attempt_timeout_ms(&config.simulation, true),
     });
     limits["policyVersion"] = SEARCH_POLICY_VERSION.into();
+    limits["multiAssetPoolSlotPolicy"] = "ONE_SLOT_PER_PHYSICAL_POOL_PER_PREFIX".into();
+    limits["candidateSimulationBudgetScope"] =
+        "REQUEST_ACROSS_REFRESH_ORDINARY_AND_SHARED_OP_TEMPLATES_SEPARATE".into();
     limits["maxFeeProbePaths"] = xone_routing::MAX_FEE_PROBE_PATHS.into();
     limits["feeProbePlanDivisor"] = candidate_costs::FEE_PROBE_PLAN_DIVISOR.into();
     limits["feeProbeTimeDivisor"] = candidate_costs::FEE_PROBE_TIME_DIVISOR.into();
@@ -611,6 +619,7 @@ impl Api {
                     }
                     let retained = scope.retained();
                     let truncated = scope.truncated;
+                    let previous = progress.fees.snapshot();
                     let result = QUOTE_PROGRESS
                         .scope(progress.clone(), quote(ready.clone(), deadline, scope))
                         .await;
@@ -651,6 +660,22 @@ impl Api {
                         }
                         if Instant::now() >= deadline {
                             return Err(err("BUDGET_EXHAUSTED"));
+                        }
+                        // Only annotate the returned copy. A cache hit retains its
+                        // producer's view-specific evidence without spending again.
+                        if previous != (0, 0) {
+                            if let Some(ranking) = response.pointer_mut("/quality/costRanking")
+                                .filter(|ranking| ranking.is_object())
+                            {
+                                let (simulations, templates) = progress.fees.snapshot();
+                                ranking["requestAttempts"] = json!({
+                                    "previousSimulationPlans": previous.0,
+                                    "simulationPlans": simulations,
+                                    "previousOpTemplates": previous.1,
+                                    "opTemplates": templates,
+                                    "reused": !published,
+                                });
+                            }
                         }
                         Ok(response)
                     });

@@ -888,7 +888,7 @@ async fn run_cases(
                     if sweep {
                         assert_eq!(
                             q["searchPolicyLimits"]["policyVersion"],
-                            "quote-search-policy/218"
+                            "quote-search-policy/219"
                         );
                         // The shared suffix needs more than 128 intermediate atoms.
                         // Compare against independent positive splits on its fixed branches.
