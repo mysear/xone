@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Replay seven pinned V3 archives and optionally one Solana archive through one Router."""
+"""Replay seven pinned V3 archives and optionally one Solana archive through one or two Routers."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack, contextmanager
@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 import secrets
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -92,7 +93,7 @@ def inputs(reports, dual_chain=None):
 
 
 @contextmanager
-def service(binary, name, chains, root, out, token, parser=None, *, instance=None, solana=None):
+def service(binary, name, chains, root, out, token, parser=None, *, instance=None, solana=None, solana_url=None):
     directory = root / name
     cfg = config_for(name, directory, token, free_port())
     cfg['service']['mode'] = 'rpc'
@@ -104,9 +105,9 @@ def service(binary, name, chains, root, out, token, parser=None, *, instance=Non
                           poll_interval_ms=250, request_timeout_ms=10000, max_payload_bytes=16 << 20)
     if parser:
         if solana:
-            require(parser != solana.url, 'SHARED_PARSER_ENDPOINT')
+            urls = [parser, solana_url or solana.url]
+            require(urls[0] != urls[1], 'SHARED_PARSER_ENDPOINT')
             cfg['chains'].append(deepcopy(solana.chain))
-            urls = [parser, solana.url]
             cfg['journal'].update(source_urls=urls, source_auth_tokens=dict.fromkeys(urls, token),
                                   request_timeout_ms=15000, max_payload_bytes=32 << 20)
             cfg['startup']['max_baseline_age_ms'] = FIXED_AGE_MS
@@ -254,51 +255,121 @@ def phase_evidence(phase, sources, offsets):
     return dict(primary=primary, secondary=secondary)
 
 
+class BaselineDelivery:
+    """Keep both owner relays behind one gate and surface handler failures to the test."""
+
+    def __init__(self, scope):
+        self.scope = set(scope)
+        self.changed = threading.Condition()
+        self.released = threading.Event()
+        self.refs = {}
+        self.held_ns = {}
+        self.written_ns = {}
+        self.release_ns = None
+        self.stopping_ns = None
+        self.cancelled = []
+        self.errors = []
+
+    def hold(self, key, reference):
+        with self.changed:
+            require(key in self.scope and self.refs.setdefault(key, reference) == reference,
+                    'REPLICA_BASELINE_CHANGED:' + key)
+            if not self.released.is_set():
+                self.held_ns.setdefault(key, time.monotonic_ns())
+                self.changed.notify_all()
+        require(self.released.wait(15), 'REPLICA_RELAY_TIMEOUT:' + key)
+
+    def release(self):
+        with self.changed:
+            if not self.released.is_set():
+                self.release_ns = time.monotonic_ns()
+                self.released.set()
+
+    def written(self, key):
+        with self.changed:
+            self.written_ns.setdefault(key, time.monotonic_ns())
+            self.changed.notify_all()
+
+    def stopping(self):
+        with self.changed:
+            self.stopping_ns = time.monotonic_ns()
+
+    def failed(self, key, error):
+        at = time.monotonic_ns()
+        with self.changed:
+            event = dict(chain=key, at_ns=at, error=type(error).__name__)
+            if (isinstance(error, (BrokenPipeError, ConnectionResetError))
+                    and key in self.written_ns and self.stopping_ns is not None
+                    and self.written_ns[key] <= self.stopping_ns <= at):
+                self.cancelled.append(event)
+            else:
+                self.errors.append(event)
+            self.changed.notify_all()
+
+    def wait_all(self, times, timeout):
+        with self.changed:
+            self.changed.wait_for(lambda: self.errors or times.keys() == self.scope, timeout)
+            require(not self.errors, f'REPLICA_RELAY_FAILURE:{self.errors}')
+            require(times.keys() == self.scope, f'MISSING_REPLICA_BASELINES:{sorted(self.scope - times.keys())}')
+
+    def evidence(self):
+        # Called after the replica exits and both servers have joined their request threads.
+        self.wait_all(self.held_ns, 0)
+        self.wait_all(self.written_ns, 0)
+        require(max(self.held_ns.values()) <= self.release_ns <= min(self.written_ns.values())
+                and max(self.written_ns.values()) <= self.stopping_ns, 'REPLICA_DELIVERY_ORDER')
+        return dict(held_ns=self.held_ns, release_ns=self.release_ns, first_written_ns=self.written_ns,
+                    stopping_ns=self.stopping_ns, cancelled_polls=self.cancelled)
+
+
 @contextmanager
-def held_baselines(parser, token):
-    # This replacement starts after recovery, while all seven blocks are fixed.
-    # Hold actual owner responses until the healthy peer has served quotes.
-    paths = {'/internal/chains/' + key + '/baseline': key for key in CHAINS}
-    pending, release = threading.Event(), threading.Event()
-    refs = {}
+def held_baselines(parser, token, delivery, chains=CHAINS):
+    # Reject other owners' paths immediately so serial source fallback can
+    # reach the right relay. Hold only authenticated, successful baselines.
+    paths = {'/internal/chains/' + key + '/baseline': key for key in chains}
+
+    class Server(ThreadingHTTPServer):
+        daemon_threads = False
+
+        def handle_error(self, request, client_address):
+            delivery.failed(None, sys.exc_info()[1])
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
 
         def do_GET(self):
-            if self.path not in paths or self.headers.get('Authorization') != 'Bearer ' + token:
-                self.send_error(403)
-                return
-            reply = read_http(parser + self.path, token)
-            if reply['status'] != 200:
-                self.send_error(502)
-                return
-            refs.setdefault(paths[self.path], reply['body']['reference'])
-            pending.set()
-            if not release.wait(15):
-                self.send_error(504)
-                return
-            data = json.dumps(reply['body']).encode()
-            self.send_response(200)
-            self.send_header('Content-Type', 'application/json')
-            self.send_header('Content-Length', str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
+            key = paths.get(self.path)
+            try:
+                if key is None or self.headers.get('Authorization') != 'Bearer ' + token:
+                    self.send_error(403)
+                    return
+                reply = read_http(parser + self.path, token)
+                require(reply['status'] == 200, 'REPLICA_OWNER_UNAVAILABLE:' + key)
+                delivery.hold(key, reply['body']['reference'])
+                data = json.dumps(reply['body']).encode()
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                delivery.written(key)
+            except (BrokenPipeError, ConnectionResetError) as error:
+                delivery.failed(key, error)
 
-    with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
+    with Server(('127.0.0.1', 0), Handler) as server:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            yield f'http://127.0.0.1:{server.server_port}', pending, release, refs
+            yield f'http://127.0.0.1:{server.server_port}'
         finally:
-            release.set()
+            delivery.release()
             server.shutdown()
             thread.join()
 
 
-def replica_match(primary, replica, phase):
-    require(set(primary) == set(replica) == set(CHAINS), 'INCOMPLETE_REPLICA_SCOPE')
+def replica_match(primary, replica, phase, scope=CHAINS):
+    require(set(primary) == set(replica) == set(scope), 'INCOMPLETE_REPLICA_SCOPE')
     for key, row in primary.items():
         other = replica[key]
         require(row['ready'] == other['ready'] and
@@ -343,24 +414,27 @@ def replay(cases, args):
 
         processes, parser, owner, router, consumer, root, solana = start(args.out)
 
-        def start_peer(lifetime, label, source_url):
+        def start_peer(lifetime, label, source_url, solana_url=None):
             out = args.out / label
             out.mkdir()
             directory = Path(lifetime.enter_context(tempfile.TemporaryDirectory(prefix='xone-replica-')))
             require(not any(directory.iterdir()), 'REPLICA_STATE_NOT_EMPTY')
             endpoint, proc = lifetime.enter_context(service(
-                args.router, 'dex-router', chains, directory, out, token, source_url, instance=label))
+                args.router, 'dex-router', chains, directory, out, token, source_url, instance=label,
+                solana=solana, solana_url=solana_url))
             require(endpoint != router and proc.pid != consumer.pid, 'SHARED_REPLICA')
             identity = dict(owner_pid=owner.pid, router_pid=proc.pid, state_directory=directory.name,
                             started_empty=True, instance=label, log=label + '/dex-router.log')
+            if solana:
+                identity.update(solana_pid=solana.pid, source_urls=[source_url, solana_url or solana.url])
             return (endpoint, proc), identity
 
         def observe(key, phase, peer=None, *, immediate=False, before_quotes=None):
             endpoint, proc = peer or (router, consumer)
             if solana and key == solana.chain['key']:
-                if phase in ('initial', 'cold_restart'):
-                    solana.ready(endpoint)
-                row = solana.observe(endpoint, before_quotes=before_quotes)
+                if phase in ('initial', 'cold_restart') or (peer and phase == 'recovered'):
+                    solana.ready(endpoint, router_pid=proc.pid)
+                row = solana.observe(endpoint, before_quotes=before_quotes, router_pid=proc.pid)
                 require(row['ready'] and row['parser_pid'] == solana.pid and len(row['rows']) == 4,
                         'SOLANA_OBSERVATION:' + phase)
                 return row
@@ -393,17 +467,21 @@ def replay(cases, args):
                                    quote_timeout_ms=JOINT_TIMEOUT_MS, quote_ttl_ms=JOINT_TTL_MS,
                                    fixed_archive_max_age_ms=FIXED_AGE_MS, windows={})
         with ThreadPoolExecutor(max_workers=len(scope)) as pool:
-            def observe_all(stage, peer=None, *, immediate=False):
+            def observe_all(stage, peer=None, *, immediate=False, window=None):
                 if solana:
                     gate = threading.Barrier(len(scope), timeout=90)
-                    jobs = {k: pool.submit(observe, k, stage, before_quotes=gate.wait) for k in scope}
+                    jobs = {k: pool.submit(observe, k, stage, peer, immediate=immediate, before_quotes=gate.wait)
+                            for k in scope}
                     try:
                         for job in as_completed(jobs.values()):
                             job.result()
                     finally:
                         gate.abort()
                     observations = {key: job.result() for key, job in jobs.items()}
-                    result['joint']['windows'][stage] = common_window(observations)
+                    windows = result['joint']['windows']
+                    label = window or stage
+                    require(label not in windows, 'DUPLICATE_WINDOW:' + label)
+                    windows[label] = common_window(observations)
                     return observations
                 return dict(zip(CHAINS, pool.map(lambda key: observe(key, stage, peer, immediate=immediate), CHAINS)))
 
@@ -454,34 +532,48 @@ def replay(cases, args):
                 if phase in ('offline', 'single_source'):
                     observe(fault, phase)
                 if args.rebuild_replica and phase in ('initial', 'offline'):
-                    rebuild[phase] = observe_all(phase, peer)
-                    replica_match(result[phase], rebuild[phase], phase)
+                    rebuild[phase] = observe_all(phase, peer, window='replica.' + phase)
+                    replica_match(result[phase], rebuild[phase], phase, scope)
                     if phase == 'offline':
                         lifetime.close()
                         require(peer[1].poll() is not None, 'REPLICA_NOT_STOPPED')
                         original['exit_code'] = peer[1].returncode
                 if args.rebuild_replica and phase == 'recovered':
-                    with held_baselines(parser, token) as (relay, pending, release, refs), ExitStack() as replacement:
-                        rebuilt, identity = start_peer(replacement, 'replica-rebuilt', relay)
+                    delivery = BaselineDelivery(scope)
+                    with ExitStack() as replacement:
+                        relay = replacement.enter_context(held_baselines(parser, token, delivery))
+                        sol_relay = None
+                        if solana:
+                            sol_relay = replacement.enter_context(
+                                held_baselines(solana.url, token, delivery, (solana.chain['key'],)))
+                        rebuilt, identity = start_peer(replacement, 'replica-rebuilt', relay, sol_relay)
+                        replacement.callback(delivery.stopping)
                         require(identity['router_pid'] != original['router_pid'] and
                                 identity['state_directory'] != original['state_directory'], 'REUSED_REPLICA')
                         rebuild['replacement'] = identity
-                        require(pending.wait(15), 'NO_REPLICA_BASELINE_REQUEST')
-                        start_ns = time.monotonic_ns()
+                        deadline = time.monotonic() + 15
                         try:
+                            delivery.wait_all(delivery.held_ns, 15)
+                            start_ns = time.monotonic_ns()
                             rebuild['cold_rejection'] = rejected_quotes(cases[fault], rebuilt[0], token)
-                            rebuild['healthy_during'] = observe_all(phase, immediate=True)
+                            if solana:
+                                rebuild['solana_cold_rejection'] = solana.rejected(rebuilt[0])
+                            rebuild['healthy_during'] = observe_all(phase, immediate=True, window='replica.healthy_during')
                             require(rebuilt[1].poll() is None, 'REPLICA_EXIT_DURING_REBUILD')
-                            rebuild['held_baselines'] = sorted(refs)
+                            require(time.monotonic() < deadline, 'REPLICA_HOLD_TIMEOUT')
+                            rebuild['held_baselines'] = sorted(delivery.held_ns)
+                            rebuild['hold_started_ns'] = start_ns
                             rebuild['hold_ns'] = time.monotonic_ns() - start_ns
                         finally:
-                            release.set()
-                        rebuild['rebuilt'] = observe_all(phase, rebuilt)
-                        rebuild['healthy_after'] = observe_all(phase, immediate=True)
-                        replica_match(rebuild['healthy_after'], rebuild['rebuilt'], phase)
-                        require(refs == {k: v['reference'] for k, v in rebuild['rebuilt'].items()},
-                                'REPLICA_SOURCE_MISMATCH')
-                        rebuild['owner_references'] = refs.copy()
+                            delivery.release()
+                        delivery.wait_all(delivery.written_ns, 15)
+                        rebuild['rebuilt'] = observe_all(phase, rebuilt, window='replica.rebuilt')
+                        rebuild['healthy_after'] = observe_all(phase, immediate=True, window='replica.healthy_after')
+                        replica_match(rebuild['healthy_after'], rebuild['rebuilt'], phase, scope)
+                    rebuild['delivery'] = delivery.evidence()
+                    require(delivery.refs == {k: v['reference'] for k, v in rebuild['rebuilt'].items()},
+                            'REPLICA_SOURCE_MISMATCH')
+                    rebuild['owner_references'] = delivery.refs
                 if args.recover_in_place:
                     require(owner.poll() is None and consumer.poll() is None, 'PROCESS_EXIT:' + phase)
                     evidence = phase_evidence(phase, sources, offsets)
@@ -531,7 +623,7 @@ def main():
         parser.add_argument('--' + name, type=Path, required=True)
     parser.add_argument('--fault-chain', choices=CHAINS, default='evm:8453')
     parser.add_argument('--solana-parser', type=Path,
-                        help='run a Rust Solana owner alongside Go in the single Router recovery window')
+                        help='run a Rust Solana owner alongside Go in the recovery window')
     parser.add_argument('--solana-case', choices=('cpmm', 'clmm', 'orca'))
     parser.add_argument('--recover-in-place', action='store_true',
                         help='restore two local endpoints of the same fixed archive before cold restart')
@@ -540,8 +632,8 @@ def main():
     args = parser.parse_args()
     if bool(args.solana_parser) != bool(args.solana_case):
         parser.error('--solana-parser and --solana-case must be specified together')
-    if args.solana_parser and (not args.recover_in_place or args.rebuild_replica):
-        parser.error('joint replay requires --recover-in-place and a single Router without --rebuild-replica')
+    if args.solana_parser and not args.recover_in_place:
+        parser.error('joint replay requires --recover-in-place')
     if args.rebuild_replica and not args.recover_in_place:
         parser.error('--rebuild-replica requires --recover-in-place')
     args.go_parser = args.go_parser.resolve(strict=True)

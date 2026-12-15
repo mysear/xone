@@ -46,11 +46,12 @@ class SolanaCase:
         self.fixture, self.native = fixture, native
         self.process, self.pid = process, process.pid
         self.chain, self.url, self._token = chain, url, token
-        self._identity = None
+        self._baseline_hash = None
+        self._views = {}
         self._prior_quotes = {}
         self.forward_elapsed_ns = forward_elapsed_ns
 
-    def _snapshot(self, router):
+    def _snapshot(self, router, router_pid):
         require(self.process.poll() is None, 'shared-solana-parser-exited')
         response = bank.read_http(self.url + CHAIN_PATH + '/baseline', self._token)
         if response.get('http_status') != 200:
@@ -60,25 +61,47 @@ class SolanaCase:
         block = reference['block']
         require(block['number_or_slot'] == self.fixture.slot and block['hash'] == self.fixture.block['blockhash'],
                 'shared-solana-fixed-block')
+        baseline_hash = canonical(baseline)
+        require(self._baseline_hash in (None, baseline_hash), 'shared-solana-baseline-changed')
+        self._baseline_hash = baseline_hash
         state = bank.read_http(router + CHAIN_PATH + '/status', self._token)
         if not bank.router_scope_ready(state, reference):
             return None
         status = bank.recorded_http_body(state)
         require(status['chain_key'] == bank.CHAIN and status['scope_pool_count'] == 1,
                 'shared-solana-router-scope')
-        identity = (reference, status['quote_view_id'], status['graph_version'])
-        require(self._identity in (None, identity), 'shared-solana-view-changed')
-        self._identity = identity
+        identity = (status['quote_view_id'], status['graph_version'])
+        require(self._views.setdefault((router, router_pid), identity) == identity, 'shared-solana-view-changed')
         return baseline, status
 
-    def ready(self, router):
+    def ready(self, router, *, router_pid):
         deadline = time.monotonic() + 60
-        while self._snapshot(router) is None:
+        while self._snapshot(router, router_pid) is None:
             require(time.monotonic() < deadline, 'shared-solana-startup-timeout')
             time.sleep(.25)
 
-    def observe(self, router, before_quotes=None):
-        snapshot = self._snapshot(router)
+    def rejected(self, router):
+        """Probe both directions before the replacement receives the fixed baseline."""
+        pool = self.fixture.manifest['pool']
+        rejected = []
+        for exact_out, endpoint in ((False, '/v1/quote'), (True, '/v1/quote-exact-out')):
+            for forward in (True, False):
+                request = bank.quote_grid_request(pool, forward, exact_out)
+                start = time.monotonic_ns()
+                response = bank.read_http(router + endpoint, self._token, request)
+                end = time.monotonic_ns()
+                body = response.get('body')
+                require(response.get('http_status') == 503 and isinstance(body, dict)
+                        and body.get('error') == 'CHAIN_NOT_READY', 'shared-solana-cold-quote')
+                rejected.append(dict(kind=request['kind'], zero_for_one=forward,
+                                     sell_token=request['sellToken'], buy_token=request['buyToken'],
+                                     started_ns=start, finished_ns=end, elapsed_ns=end - start,
+                                     reply=dict(status=response['http_status'], body=dict(error=body['error']))))
+        require(len({(r['kind'], r['sell_token']) for r in rejected}) == 4, 'shared-solana-rejection-coverage')
+        return dict(ready=False, rejected=rejected)
+
+    def observe(self, router, *, router_pid, before_quotes=None):
+        snapshot = self._snapshot(router, router_pid)
         require(snapshot is not None, 'shared-solana-unavailable')
         baseline, status = snapshot
         scope = bank.observe_window_scope(self.fixture, baseline)
@@ -97,12 +120,14 @@ class SolanaCase:
                                       requested_ms=requested_ms, received_ms=received_ms)
             return response
 
+        # A replacement can reuse the stopped process's listening port, but never its evidence.
+        prior_quotes = self._prior_quotes.setdefault((router, router_pid), {})
         grid = bank.quote_grid_rows(self.fixture, baseline, self.native, CATALOG, status=status,
                                     bound_grid=True, profile='solana_joint', router_url=router,
                                     token=self._token, quote_http=timed_quote, forward_elapsed_ns=self.forward_elapsed_ns,
-                                    prior_quotes=self._prior_quotes)
+                                    prior_quotes=prior_quotes)
         rows = [_summary(cell) for group in grid.values() for cell in group]
-        require(self._snapshot(router) is not None, 'shared-solana-lost-after-quotes')
+        require(self._snapshot(router, router_pid) is not None, 'shared-solana-lost-after-quotes')
         with self.fixture.lock:
             calls = len(self.fixture.trace)
             require(calls and all(item['error'] is None for item in self.fixture.trace), 'shared-solana-rpc')
@@ -110,9 +135,9 @@ class SolanaCase:
             for cell in group:
                 bound = cell['bound']
                 quote = bound['response']['body']
-                self._prior_quotes[quote['quoteId']] = (canonical(bound['evidence']['body']['quote']), quote['stateAgeMs'])
+                prior_quotes[quote['quoteId']] = (canonical(bound['evidence']['body']['quote']), quote['stateAgeMs'])
         return dict(ready=True, reference=baseline['reference'], view=status['quote_view_id'],
-                    graph_version=status['graph_version'], parser_pid=self.pid, slot=self.fixture.slot,
+                    graph_version=status['graph_version'], parser_pid=self.pid, router_pid=router_pid, slot=self.fixture.slot,
                     label=self.fixture.label, scope=scope, rpc_calls=calls, rows=rows,
                     elapsed_ns=sum(r['elapsed_ns'] + r['bound']['elapsed_ns'] for r in rows))
 

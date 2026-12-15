@@ -149,18 +149,101 @@ class SharedEVMReplayTest(unittest.TestCase):
         path = '/internal/chains/evm:1/baseline'
         journal = '/internal/chains/evm:1/journal?after=3'
         reply = dict(status=200, body=self.baseline)
+        delivery = replay.BaselineDelivery(('evm:1',))
         with patch.object(replay, 'read_http', return_value=reply) as owner, ThreadPoolExecutor(1) as pool:
-            with replay.held_baselines('owner', 'token') as (relay, pending, release, refs):
+            with replay.held_baselines('owner', 'token', delivery) as relay:
                 self.assertEqual(get(relay + path, 'wrong')['status'], 403)
                 self.assertEqual(get(relay + journal, 'token')['status'], 403)
                 owner.assert_not_called()
                 future = pool.submit(get, relay + path, 'token')
-                self.assertTrue(pending.wait(3))
+                delivery.wait_all(delivery.held_ns, 3)
                 owner.assert_called_once_with('owner' + path, 'token')
-                self.assertEqual(refs, {'evm:1': self.baseline['reference']})
+                self.assertEqual(delivery.refs, {'evm:1': self.baseline['reference']})
                 self.assertFalse(future.done())
-                release.set()
+                delivery.release()
                 self.assertEqual(future.result(timeout=3), reply)
+                delivery.wait_all(delivery.written_ns, 3)
+                delivery.stopping()
+        self.assertEqual(delivery.evidence()['cancelled_polls'], [])
+
+    def test_two_relays_hold_only_their_own_chains_and_wait_for_every_delivery(self):
+        get = replay.read_http
+        sol = 'solana:mainnet-beta'
+        sol_path = '/internal/chains/' + sol + '/baseline'
+        fault_path = '/internal/chains/evm:1/baseline'
+        other_path = '/internal/chains/evm:56/baseline'
+
+        def fetch(url, token):
+            return dict(status=200, body=dict(reference=url))
+
+        delivery = replay.BaselineDelivery(('evm:1', 'evm:56', sol))
+        with patch.object(replay, 'read_http', side_effect=fetch), ThreadPoolExecutor(3) as pool, \
+                replay.held_baselines('go', 'token', delivery) as go, \
+                replay.held_baselines('rust', 'token', delivery, (sol,)) as rust:
+            self.assertEqual(get(go + sol_path, 'token')['status'], 403)
+            self.assertEqual(get(rust + fault_path, 'token')['status'], 403)
+            self.assertEqual(get(rust + sol_path, 'wrong')['status'], 403)
+            other = pool.submit(get, go + other_path, 'token')
+            bank = pool.submit(get, rust + sol_path, 'token')
+            with self.assertRaisesRegex(ValueError, 'MISSING_REPLICA_BASELINES.*evm:1'):
+                delivery.wait_all(delivery.held_ns, 0)
+            evm = pool.submit(get, go + fault_path, 'token')
+            delivery.wait_all(delivery.held_ns, 3)
+            self.assertFalse(bank.done() or evm.done() or other.done())
+            self.assertEqual(delivery.refs[sol], 'rust' + sol_path)
+            self.assertEqual(delivery.refs['evm:1'], 'go' + fault_path)
+            self.assertFalse(delivery.written_ns)
+            delivery.release()
+            delivery.wait_all(delivery.written_ns, 3)
+            self.assertEqual(evm.result(timeout=3), fetch('go' + fault_path, 'token'))
+            self.assertEqual(other.result(timeout=3), fetch('go' + other_path, 'token'))
+            self.assertEqual(bank.result(timeout=3), fetch('rust' + sol_path, 'token'))
+            delivery.stopping()
+        self.assertEqual(set(delivery.evidence()['first_written_ns']), delivery.scope)
+
+    def test_relay_rejects_initial_or_midrun_disconnect_and_records_only_exit_cancellation(self):
+        key = 'evm:1'
+        for written, stopping, error in [(False, True, BrokenPipeError()), (True, False, BrokenPipeError()),
+                                         (True, True, ValueError())]:
+            delivery = replay.BaselineDelivery((key,))
+            if written:
+                delivery.written(key)
+            if stopping:
+                delivery.stopping()
+            delivery.failed(key, error)
+            with self.assertRaisesRegex(ValueError, 'REPLICA_RELAY_FAILURE'):
+                delivery.wait_all(delivery.written_ns, 0)
+        delivery = replay.BaselineDelivery((key,))
+        delivery.held_ns[key] = 1
+        delivery.release()
+        delivery.written(key)
+        delivery.stopping()
+        delivery.failed(key, BrokenPipeError())
+        event, = delivery.evidence()['cancelled_polls']
+        self.assertEqual(event['chain'], key)
+        self.assertGreaterEqual(event['at_ns'], delivery.stopping_ns)
+
+    def test_relay_reports_handler_errors_instead_of_silently_retrying(self):
+        delivery = replay.BaselineDelivery(('evm:1',))
+        get = replay.read_http
+        with patch.object(replay, 'read_http', return_value=dict(status=503)), \
+                replay.held_baselines('go', 'token', delivery) as relay:
+            get(relay + '/internal/chains/evm:1/baseline', 'token')
+            with self.assertRaisesRegex(ValueError, 'REPLICA_RELAY_FAILURE'):
+                delivery.wait_all(delivery.held_ns, 3)
+
+    def test_joint_replica_requires_matching_solana_reference(self):
+        sol = 'solana:mainnet-beta'
+        scope = replay.CHAINS + (sol,)
+        primary = {key: dict(ready=True, reference=dict(journal_seq=1)) for key in scope}
+        peer = deepcopy(primary)
+        replay.replica_match(primary, peer, 'recovered', scope)
+        peer[sol]['reference']['journal_seq'] = 2
+        with self.assertRaisesRegex(ValueError, 'REPLICA_MISMATCH:recovered:solana'):
+            replay.replica_match(primary, peer, 'recovered', scope)
+        del primary[sol], peer[sol]
+        with self.assertRaisesRegex(ValueError, 'INCOMPLETE_REPLICA_SCOPE'):
+            replay.replica_match(primary, peer, 'recovered', scope)
 
     def test_replica_rebuild_requires_recovery(self):
         argv = ['replay', '--go-parser', 'p', '--router', 'r', '--reports', 'reports', '--out', 'out',
@@ -170,17 +253,20 @@ class SharedEVMReplayTest(unittest.TestCase):
                 replay.main()
             self.assertIn('--rebuild-replica requires --recover-in-place', err.getvalue())
 
-    def test_joint_replay_requires_single_router_recovery_and_paired_options(self):
+    def test_joint_replay_requires_recovery_and_paired_options(self):
         argv = ['replay', '--go-parser', 'p', '--router', 'r', '--reports', 'reports', '--out', 'out']
         joint = ['--solana-parser', 'rust', '--solana-case', 'clmm']
         for flags, message in [(joint[:2], 'specified together'), (joint[2:], 'specified together'),
                                (joint, 'requires --recover-in-place'),
-                               (joint + ['--recover-in-place', '--rebuild-replica'], 'single Router')]:
+                               (joint + ['--rebuild-replica'], 'requires --recover-in-place')]:
             with self.subTest(flags=flags), patch.object(sys, 'argv', argv + flags), \
                     patch.object(sys, 'stderr', io.StringIO()) as err:
                 with self.assertRaises(SystemExit):
                     replay.main()
                 self.assertIn(message, err.getvalue())
+        with patch.object(sys, 'argv', argv + joint + ['--recover-in-place', '--rebuild-replica']), \
+                patch.object(Path, 'resolve', side_effect=FileNotFoundError), self.assertRaises(FileNotFoundError):
+            replay.main()
 
     def test_joint_window_excludes_gaps_and_includes_rejected_requests(self):
         observations = {key: dict(ready=True, rows=[dict(started_ns=1, finished_ns=10)])

@@ -87,6 +87,7 @@ class CaseTests(unittest.TestCase):
         proc = Mock(pid=42)
         proc.poll.return_value = None
         fixture = SimpleNamespace(slot=123, block=dict(blockhash='hash'), label='cpmm',
+                                  manifest=dict(pool=dict(mint_a='a', mint_b='b')),
                                   lock=Lock(), trace=[dict(error=None)])
         self.case = shared.SolanaCase(fixture, {}, proc, {}, 'parser', 'private-token', 7)
         self.ref = dict(block=dict(number_or_slot=123, hash='hash'))
@@ -99,13 +100,57 @@ class CaseTests(unittest.TestCase):
     @patch.object(bank, 'recorded_http_body', lambda response: response['body'])
     def test_fixed_slot_and_view_cannot_drift(self):
         with patch.object(bank, 'read_http', self.http):
-            self.case.ready('router')
+            self.case.ready('router', router_pid=10)
             self.status['graph_version'] += 1
             with self.assertRaisesRegex(bank.VerificationError, 'view-changed'):
-                self.case.observe('router')
+                self.case.observe('router', router_pid=10)
             self.ref['block']['number_or_slot'] += 1
             with self.assertRaisesRegex(bank.VerificationError, 'fixed-block'):
-                self.case.observe('router')
+                self.case.observe('router', router_pid=10)
+
+    @patch.object(bank, 'recorded_http_body', lambda response: response['body'])
+    @patch.object(bank, 'observe_window_scope', return_value={})
+    def test_replacement_has_own_view_and_cache_but_same_baseline(self, _scope):
+        caches = []
+
+        def grid(*args, prior_quotes, **kwargs):
+            caches.append(prior_quotes)
+            raise bank.VerificationError('observed-cache')
+
+        with patch.object(bank, 'read_http', self.http), patch.object(bank, 'quote_grid_rows', grid):
+            for pid in (10, 20, 10):
+                self.status['graph_version'] = pid
+                with self.assertRaisesRegex(bank.VerificationError, 'observed-cache'):
+                    self.case.observe('same-port', router_pid=pid)
+            self.assertIsNot(caches[0], caches[1])
+            self.assertIs(caches[0], caches[2])
+            self.ref['journal_seq'] = 2
+            with self.assertRaisesRegex(bank.VerificationError, 'baseline-changed'):
+                self.case.ready('third-router', router_pid=30)
+
+    def test_cold_rejections_cover_both_directions_and_exclude_private_details(self):
+        response = dict(http_status=503, body=dict(error='CHAIN_NOT_READY', detail='private-token'))
+        with patch.object(bank, 'read_http', return_value=response) as http, \
+                patch.object(shared.time, 'monotonic_ns', side_effect=range(8)):
+            result = self.case.rejected('router')
+        self.assertFalse(result['ready'])
+        self.assertNotIn('private-token', str(result))
+        self.assertEqual([c.args[0] for c in http.call_args_list],
+                         ['router/v1/quote'] * 2 + ['router/v1/quote-exact-out'] * 2)
+        rows = result['rejected']
+        self.assertEqual([(r['kind'], r['sell_token'], r['buy_token']) for r in rows],
+                         [(kind, sell, buy) for kind in ('EXACT_IN', 'EXACT_OUT')
+                          for sell, buy in [('a', 'b'), ('b', 'a')]])
+        for i, row in enumerate(rows):
+            self.assertEqual(row['reply'], dict(status=503, body=dict(error='CHAIN_NOT_READY')))
+            self.assertEqual((row['started_ns'], row['finished_ns'], row['elapsed_ns']), (i*2, i*2+1, 1))
+
+    def test_cold_rejection_must_be_chain_not_ready_for_every_cell(self):
+        rejected = dict(http_status=503, body=dict(error='CHAIN_NOT_READY'))
+        for bad in (dict(rejected, http_status=200), dict(rejected, body=dict(error='OTHER')), {}):
+            with patch.object(bank, 'read_http', side_effect=[rejected] * 3 + [bad]):
+                with self.assertRaisesRegex(bank.VerificationError, 'cold-quote'):
+                    self.case.rejected('router')
 
     @patch.object(bank, 'recorded_http_body', lambda response: response['body'])
     @patch.object(bank, 'observe_window_scope', return_value={})
@@ -123,5 +168,5 @@ class CaseTests(unittest.TestCase):
         with patch.object(bank, 'read_http', self.http), patch.object(bank, 'quote_grid_rows', grid), \
                 patch.object(shared.time, 'monotonic_ns', side_effect=[10, 13, 100, 105]):
             with self.assertRaisesRegex(bank.VerificationError, 'native-amount-mismatch'):
-                self.case.observe('router', before_quotes=lambda: events.append('wait'))
+                self.case.observe('router', router_pid=10, before_quotes=lambda: events.append('wait'))
         self.assertEqual(events, ['wait', 3, 5])
