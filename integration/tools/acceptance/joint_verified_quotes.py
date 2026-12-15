@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[3]
 PROVIDER = 'solana_route_economics::joint_verified_bank_provider'
 ENGINES = ('evm', 'solana')
 KINDS = ('EXACT_IN', 'EXACT_OUT')
+EVM_MAX_PLANS = 16
 RPC_FIELDS = ('calls', 'success', 'missing', 'failed', 'cancelled', 'elapsed_us',
               'accounts', 'storage_slots', 'found_accounts')
 
@@ -87,6 +88,61 @@ def dag_fee(costs, shared, binding_hash, run, exact_out):
             and costs['gasNative'] == costs['payerNetNativeDebit'] == str(native)
             and shared['feeAtoms'] == str(fee), 'JOINT_DAG_FEE')
     return fee
+
+
+def check_concurrency(info, expected):
+    actual = info.get('evmConcurrency')
+    require(type(actual) is int and actual in (1, 2) and actual == expected, 'JOINT_EVM_CONCURRENCY')
+    return actual
+
+
+def check_dag_pair(quote):
+    """Audit the controlled equal-gross DAG pair, including the losing candidate."""
+    from ordered_split_http import digest as commitment, shared_candidate_version
+
+    quality = quote['quality']
+    ranking = quality['costRanking']
+    ordinary, shared, limit = (ranking.get(k) for k in
+                               ('simulationAttempts', 'sharedSimulationAttempts', 'maxSimulationPlans'))
+    require(all(type(n) is int for n in (ordinary, shared, limit))
+            and limit == EVM_MAX_PLANS and ordinary > 0 and shared == 2 and ordinary + shared <= limit,
+            'JOINT_EVM_BUDGET')
+    primary = ranking['sharedDagComparison']
+    rows = [primary, ranking['sharedPrefixComparison'], ranking['sharedSuffixComparison'],
+            *ranking['sharedAlternativeComparisons']]
+    compared = [row for row in rows if row.get('status') == 'COMPARED']
+    require(len(compared) == shared and compared[0] is primary and compared[1].get('flow') == 'sharedDag'
+            and all(type(row.get('attempts')) is int and row['attempts'] == int(row.get('status') == 'COMPARED')
+                    for row in rows), 'JOINT_DAG_ATTEMPTS')
+    exact_out = quote['kind'] == 'EXACT_OUT'
+    gross = int(quote['consumedIn' if exact_out else 'grossBuyAmount'])
+    entries = [quality['sharedDag'], *(entry for entry in quality['sharedExecutionCandidates']
+                                      if entry['flow'] == 'sharedDag')]
+    require(len(entries) == 2, 'JOINT_DAG_ENTRIES')
+    domain = 'xone-shared-v2-' + shared_candidate_version('dag', quote)
+    candidates = []
+    for row, entry in zip(compared, entries):
+        key, dag = row['candidateHash'], row['shared']
+        candidate = entry['candidate']
+        require(entry['executionSupported'] is True and row['sharedBasisPlanHash'] == entry['basisPlanHash']
+                and key == entry['candidateHash'] == commitment([domain, entry['basisPlanHash'], candidate])
+                and dag['input'] == candidate['sellAmount'] == quote['consumedIn']
+                and dag['output'] == candidate['buyAmount'] == quote['grossBuyAmount']
+                and re.fullmatch('[0-9a-f]{64}', dag.get('bindingHash', '')), 'JOINT_DAG_PAIR')
+        fee = int(dag['feeAtoms'])
+        objective = gross + fee if exact_out else gross - fee
+        require(fee > 0 and dag['feeAtoms'] == str(fee) and dag['objectiveAtoms'] == str(objective),
+                'JOINT_DAG_PAIR_OBJECTIVE')
+        candidates.append(dict(candidate_hash=key, binding_hash=dag['bindingHash'], fee_atoms=str(fee),
+                               objective_atoms=str(objective),
+                               applied=row.get('appliedToQuote') is True))
+    require(all(candidates[0][k] != candidates[1][k] for k in ('candidate_hash', 'binding_hash', 'fee_atoms')),
+            'JOINT_DAG_DUPLICATE')
+    winner = [c for c in candidates if c['applied']]
+    best = (min if exact_out else max)(int(c['objective_atoms']) for c in candidates)
+    require(len(winner) == 1 and winner[0]['objective_atoms'] == str(best), 'JOINT_DAG_SUBOPTIMAL')
+    return dict(ordinary_attempts=ordinary, shared_attempts=shared, max_simulation_plans=limit,
+                total_attempts=ordinary + shared, candidates=candidates)
 
 
 def check_selected_dag(quote, request, report):
@@ -353,6 +409,7 @@ def exercise(info, source, report, state_root, kind, out, worker_sha256):
     audit_shared_window(evm, fast['evm'])
     audit_execution_binding(evm, fast['evm'], report['binding']['pools'])
     for quotes, observed in waves:
+        observed['evm_dag_pair'] = check_dag_pair(quotes['evm'])
         observed['evm_selected_dag'] = check_selected_dag(quotes['evm'], evm, report)
     proof = http(info, f"/internal/quotes/{verified['quoteId']}/evidence")['quote_verification_evidence']
     save(out / 'evm-proof.json', proof)
@@ -398,15 +455,17 @@ def run_kind(args, kind, out):
                     state_anchor=report['executionBank']['state_anchor'], token_in=tokens[0], token_out=tokens[-1]))
                 config = dict(env, XONE_SHARED_DAG_BANK=str(bank), XONE_SHARED_NODE_RPC=endpoint,
                               XONE_SHARED_RPC_REFRESH='1', XONE_ALLOCATION_EVALUATIONS='4',
-                              XONE_NATIVE_VALUATION_CONFIG=str(prices), XONE_CANDIDATE_COST_MAX_PLANS='16',
+                              XONE_NATIVE_VALUATION_CONFIG=str(prices), XONE_CANDIDATE_COST_MAX_PLANS=str(EVM_MAX_PLANS),
+                              XONE_JOINT_EVM_CONCURRENCY=str(args.evm_concurrency),
                               XONE_QUOTE_TTL_MS='60000')
                 if args.worker_sha256 is not None:
                     config['XONE_JOINT_EVM_WORKER_SHA256'] = args.worker_sha256
                 ready = root / 'info.json'
                 with started([args.harness, ready], ROOT, config, ready, out / 'router.log') as (router, info):
+                    concurrency = check_concurrency(info, args.evm_concurrency)
                     result, quote = exercise(info, source, report, state_root, kind, out, args.worker_sha256)
                     require(router.poll() is None and proc.poll() is None, 'JOINT_EARLY_EXIT')
-                    result.update(router_pid=router.pid, provider_pid=proc.pid)
+                    result.update(router_pid=router.pid, provider_pid=proc.pid, evm_concurrency=concurrency)
                     save(provider / 'quote.json', quote)
                     (provider / 'release').touch()
                     require(proc.wait(timeout=20) == 0, 'JOINT_PROVIDER_FAILED')
@@ -420,6 +479,7 @@ def main():
     for flag in ('harness', 'node', 'bank', 'provider', 'output'):
         parser.add_argument('--' + flag, type=lambda s: Path(s).resolve(), required=True)
     parser.add_argument('--worker-sha256', help='Expected SHA-256 of xone-evm-worker beside the harness')
+    parser.add_argument('--evm-concurrency', type=int, choices=(1, 2), default=1)
     args = parser.parse_args()
     out = args.output
     out.mkdir(mode=0o700, parents=True, exist_ok=False)
@@ -429,7 +489,7 @@ def main():
         check_worker_file(args.harness, args.worker_sha256)
         hashes['evm_worker'] = args.worker_sha256
     result = dict(scope='LOCAL_CONTROLLED_GETH_SBF_QUOTES', mainnet_verified=False, production_ready=False,
-                  passed=False, input_sha256=hashes, cases=[])
+                  requested_evm_concurrency=args.evm_concurrency, passed=False, input_sha256=hashes, cases=[])
     save(out / 'report.json', result)
     for kind in KINDS:
         result['cases'].append(run_kind(args, kind, out / kind.lower()))

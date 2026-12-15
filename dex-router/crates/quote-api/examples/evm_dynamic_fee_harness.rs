@@ -465,6 +465,7 @@ async fn main() {
     let handler = if let Some(bank) = joint_bank {
         api.replica.install_baseline(bank.snapshot).unwrap();
         info["solanaRequest"] = bank.request;
+        info["evmConcurrency"] = json!(api.config.config.simulation.concurrency);
         api.handler()
             .layer(axum::middleware::from_fn(joint::quotes_only))
     } else {

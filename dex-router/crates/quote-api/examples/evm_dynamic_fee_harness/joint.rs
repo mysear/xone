@@ -66,6 +66,11 @@ impl Bank {
         assert_eq!(evm.rpc_urls.len(), 1);
         require_local(&evm.rpc_urls[0]);
         let sim = &mut cfg.simulation;
+        sim.concurrency = match std::env::var("XONE_JOINT_EVM_CONCURRENCY").as_deref() {
+            Err(std::env::VarError::NotPresent) | Ok("1") => 1,
+            Ok("2") => 2,
+            _ => panic!("XONE_JOINT_EVM_CONCURRENCY must be 1 or 2"),
+        };
         if let Some(pin) = std::env::var_os("XONE_JOINT_EVM_WORKER_SHA256") {
             sim.evm_worker_sha256 = Some(pin.into_string().expect("UTF-8 worker SHA-256"));
         }

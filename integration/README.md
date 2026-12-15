@@ -939,6 +939,8 @@ ExactIn 和 ExactOut 分别启动一个 Router，每个进程都加载本地 Get
 
 每波的 `evm_selected_dag` 记录最终共享路径的候选和绑定摘要、调用数据摘要、字节数、零字节数、gas 与费用。工具从报价的最终步骤和当次 Geth Bank 的池状态重建五步调用，核对费用证据中的绑定，再按样本价格换算。首次 VERIFIED 还要匹配节点仿真的绑定和 gas。跨轮比较时，截止秒数会改变编码中的零字节数及相应费用。
 
+用同一份优化构建和不同输出目录分别运行 `--evm-concurrency 1`（默认）与 `--evm-concurrency 2`。`cases[].evm_concurrency` 记录 Router 实际配置。每波 `evm_dag_pair` 记录两个等毛额候选的费用、目标和选中状态，并核对普通及共享仿真合计不超过 16 次。并发配置本身不能证明两个仿真进程在时间上重叠。
+
 每个方向在三波请求后依次保留 `metrics-cold.txt`、`metrics-repeat.txt` 和 `metrics.txt`。报告中每波的 `rpc_delta.by_chain` 记录本波调用结果、账户和存储槽请求数量及累计微秒数。工具按模式核对分链与全局总数，检查调用结果计数守恒，并要求首次 VERIFIED 有实际账户读取。重复报价或 FAST 是否查询由实测结果确定。
 
 对照独立 EVM 仿真程序时，先在 `dex-router` 目录执行 `cargo +1.90.0 build --locked -p xone-simulation --bin xone-evm-worker`，将生成的 `target/debug/xone-evm-worker` 复制到上述 harness 所在目录。给联合报价命令追加 `--worker-sha256` 和构建产物的 SHA-256 小写十六进制摘要，并指定新输出目录。工具核对文件、候选、选中执行、费用与验证证据中的程序身份。对比耗时应使用优化构建，将示例中 harness 和独立程序均用 `--release` 构建，路径中相应的 `debug` 改为 `release`。

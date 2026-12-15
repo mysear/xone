@@ -16,7 +16,7 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     process::Command,
-    sync::Semaphore,
+    sync::{OwnedSemaphorePermit, Semaphore},
 };
 use xone_config::ConfigSnapshot;
 use xone_domain::{err, hash, Amount, Result};
@@ -2317,11 +2317,23 @@ impl LocalSimulation {
         candidate: SharedCandidate,
         signed: Option<SignedOpRequest>,
     ) -> std::result::Result<Value, Failure> {
+        self.execute_shared_reserved(config, cached, deadline, candidate, signed, None)
+            .await
+    }
+    pub(super) async fn execute_shared_reserved(
+        self: Arc<Self>,
+        config: Arc<ConfigSnapshot>,
+        cached: Selection,
+        deadline: Instant,
+        candidate: SharedCandidate,
+        signed: Option<SignedOpRequest>,
+        reservation: Option<OwnedSemaphorePermit>,
+    ) -> std::result::Result<Value, Failure> {
         let state = self
             .pin_prices()
             .map_err(|e| Failure::new(&e.0, "transaction_economics"))?;
         state
-            .execute_pinned(config, cached, deadline, None, signed, None, Some(candidate))
+            .execute_pinned(config, cached, deadline, None, signed, None, Some(candidate), reservation)
             .await
     }
     pub async fn execute_signed_op(
@@ -2345,7 +2357,7 @@ impl LocalSimulation {
             .pin_prices()
             .map_err(|e| Failure::new(&e.0, "transaction_economics"))?;
         state
-            .execute_pinned(config, cached, deadline, None, None, Some(signed), None)
+            .execute_pinned(config, cached, deadline, None, None, Some(signed), None, None)
             .await
     }
     async fn execute_inner(
@@ -2363,7 +2375,7 @@ impl LocalSimulation {
                 .map_err(|e| Failure::new(&e.0, "transaction_economics"))?
         };
         state
-            .execute_pinned(config, cached, deadline, prepared, signed, None, None)
+            .execute_pinned(config, cached, deadline, prepared, signed, None, None, None)
             .await
     }
     #[allow(clippy::too_many_arguments)]
@@ -2376,6 +2388,7 @@ impl LocalSimulation {
         signed: Option<SignedOpRequest>,
         signed_evm: Option<SignedEvmTransaction>,
         shared_candidate: Option<SharedCandidate>,
+        reservation: Option<OwnedSemaphorePermit>,
     ) -> std::result::Result<Value, Failure> {
         if self
             .fixture()
@@ -2400,11 +2413,16 @@ impl LocalSimulation {
                 "op_authentication",
             ));
         }
-        let permit = self
-            .permits
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Failure::new("SIMULATION_BUSY", "admission"))?;
+        let permit = match reservation {
+            Some(permit) if Arc::ptr_eq(permit.semaphore(), &self.permits)
+                && permit.num_permits() == 1 => permit,
+            Some(_) => return Err(Failure::new("SIMULATION_INVALID_RESERVATION", "admission")),
+            None => self
+                .permits
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| Failure::new("SIMULATION_BUSY", "admission"))?,
+        };
         let cancellation = Arc::new(AtomicBool::new(false));
         let _cancel_on_drop = CancelOnDrop(cancellation.clone());
         // This task owns the permit until all child cleanup is complete. Dropping the

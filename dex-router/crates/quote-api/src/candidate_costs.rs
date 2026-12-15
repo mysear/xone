@@ -17,6 +17,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use xone_config::ConfigSnapshot;
 use xone_domain::{err, Amount, Result};
 use xone_execution_plan::{exact_out::ExactOutPlan, Context, Plan};
@@ -1561,30 +1562,83 @@ pub(super) async fn disclose_shared_comparisons(
     })?;
     let mut alternative_comparisons = Vec::new();
     let mut shared_attempt_deadline_hits = 0;
+    let mut pending = None;
+    let mut staged = None;
     for (index, candidate) in flows.iter().enumerate() {
-        let has_alternative = flows[index + 1..].iter().any(|candidate| candidate.supported);
         let dominated = verified_limit.is_none()
             && candidate.supported
             && result.ranked.first().is_some_and(|current| {
                 candidate.optimistic.compare(&current.score, exact_out).is_lt()
             });
-        let comparison = if dominated {
+        let comparison = if let Some(next) = pending.take() {
+            next?
+        } else if dominated {
             Some(json!({"status":"SHARED_ZERO_FEE_BOUND_DOMINATED",
                         "candidateHash":candidate.evidence["candidateHash"],"attempts":0}))
         } else {
-            compare_shared(
-                config,
-                backend,
-                &selected,
-                candidate,
-                SharedFeeBudget {
-                    deadline,
-                    additional_attempts,
-                    has_alternative,
-                },
-                verified_limit.is_some(),
+            let remaining = shared_attempts_remaining(
+                &selected.response()["quality"]["costRanking"],
                 ordered_available,
-            ).await?
+                additional_attempts,
+                crate::state_policy::quote_fee_attempts().map_or(0, |fees| fees.snapshot().0),
+                config.config.simulation.candidate_cost_max_plans,
+            );
+            let prepare = |i: usize| {
+                prepare_shared(
+                    config,
+                    backend,
+                    &selected,
+                    &flows[i],
+                    deadline,
+                    remaining,
+                    verified_limit.is_some(),
+                    ordered_available,
+                )
+            };
+            let current = staged
+                .take()
+                .filter(|_| remaining > 0 && Instant::now() < deadline)
+                .unwrap_or_else(|| prepare(index))?;
+            let compare = |i: usize, prepared, reservation| {
+                compare_shared(
+                    config,
+                    backend,
+                    &selected,
+                    prepared,
+                    deadline,
+                    remaining > (i - index) as u64 + 1
+                        && flows[i + 1..].iter().any(|c| c.supported),
+                    reservation,
+                )
+            };
+            let pair = reserve_shared_pair(
+                &flows[index..],
+                exact_out,
+                remaining,
+                deadline,
+                &backend.permits,
+                || {
+                    if !matches!(current, SharedPreflight::Ready(_)) {
+                        return false;
+                    }
+                    // Retain skips and errors for the next iteration. A lost
+                    // permit race must not repeat binding or valuation either.
+                    staged = Some(prepare(index + 1));
+                    matches!(staged, Some(Ok(SharedPreflight::Ready(_))))
+                },
+            );
+            if let Some((first, second)) = pair {
+                let next = staged.take().expect("second preflight passed")?;
+                let (current, next) = tokio::join!(
+                    biased;
+                    Box::pin(compare(index, current, Some(first))),
+                    Box::pin(compare(index + 1, next, Some(second))),
+                );
+                pending = Some(next);
+                current?
+            } else {
+                compare(index, current, None).await?
+            }
         };
         if let Some(mut comparison) = comparison {
             additional_attempts += comparison["attempts"].as_u64().unwrap_or(0);
@@ -1957,10 +2011,61 @@ fn shared_fee_order(
     Ok(candidates)
 }
 
-struct SharedFeeBudget {
-    deadline: Instant,
+fn shared_attempts_remaining(
+    ranking: &Value,
+    ordered_available: bool,
     additional_attempts: u64,
-    has_alternative: bool,
+    used: usize,
+    limit: usize,
+) -> u64 {
+    let prior_attempts = ranking["simulationAttempts"].as_u64()
+        .unwrap_or(if ordered_available { u64::MAX } else { 0 });
+    (limit as u64)
+        .saturating_sub(prior_attempts.saturating_add(additional_attempts).max(used as u64))
+}
+
+fn reserve_shared_pair(
+    queue: &[SharedFeeCandidate<'_>],
+    exact_out: bool,
+    remaining: u64,
+    deadline: Instant,
+    permits: &Arc<Semaphore>,
+    prepare_next: impl FnOnce() -> bool,
+) -> Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)> {
+    let [first, second, ..] = queue else { return None };
+    // Non-negative fees cannot make the first score strictly dominate an
+    // equal bound. Unequal bounds must wait for FAST pruning after execution.
+    if remaining < 2
+        || !first.supported
+        || !second.supported
+        || !first.optimistic.compare(&second.optimistic, exact_out).is_eq()
+        || permits.available_permits() < 2
+        || Instant::now() >= deadline
+        || !prepare_next()
+        || Instant::now() >= deadline
+    {
+        return None;
+    }
+    // All or nothing: competing requests can still take a lone free slot.
+    let mut pair = permits.clone().try_acquire_many_owned(2).ok()?;
+    Some((pair.split(1)?, pair))
+}
+
+enum SharedPreflight<'a> {
+    Skip(Option<Value>),
+    Ready(Box<PreparedShared<'a>>),
+}
+
+struct PreparedShared<'a> {
+    flow: SharedFlow,
+    candidate_hash: &'a str,
+    candidate_basis_hash: &'a str,
+    binding: SharedBinding,
+    valuation: Value,
+    baseline: Option<(String, Amount, SharedObjective)>,
+    ordered_input: &'a Amount,
+    ordered_output: &'a Amount,
+    exact_out: bool,
 }
 
 fn shared_kind(flow: SharedFlow) -> &'static str {
@@ -2025,25 +2130,24 @@ fn shared_binding_outside_scope(code: &str) -> bool {
 
 const SHARED_ONLY_FEE_SCOPE: &str = "LOCAL_EVM_SHARED_EXECUTION_FEES";
 
-async fn compare_shared(
-    config: &Arc<ConfigSnapshot>,
-    backend: &Arc<LocalSimulation>,
-    selected: &Selection,
-    ranked: &SharedFeeCandidate<'_>,
-    SharedFeeBudget {
-        deadline,
-        additional_attempts,
-        has_alternative,
-    }: SharedFeeBudget,
+#[allow(clippy::too_many_arguments)]
+fn prepare_shared<'a>(
+    config: &ConfigSnapshot,
+    backend: &LocalSimulation,
+    selected: &'a Selection,
+    ranked: &SharedFeeCandidate<'a>,
+    deadline: Instant,
+    remaining_attempts: u64,
     compare_below_ordered: bool,
     ordered_available: bool,
-) -> Result<Option<Value>> {
+) -> Result<SharedPreflight<'a>> {
+    use SharedPreflight::Skip;
     let quote = selected.response();
     let flow = ranked.flow;
     let preferred_shared = shared_kind(flow);
     let candidate = ranked.evidence;
     let Some(candidate_hash) = candidate["candidateHash"].as_str() else {
-        return Ok(None);
+        return Ok(Skip(None));
     };
     let candidate_basis_hash = candidate["basisPlanHash"]
         .as_str()
@@ -2051,45 +2155,39 @@ async fn compare_shared(
     let ranking = &quote["quality"]["costRanking"];
     let ordered = &ranking["selectedExecution"];
     let status = |code: &str| json!({"status":code,"candidateHash":candidate_hash,"attempts":0});
+    let skip = |code: &str| Skip(Some(status(code)));
     if ordered_available && ordered["verification"]["success"] != true {
-        return Ok(Some(status("ORDERED_EXECUTION_UNAVAILABLE")));
+        return Ok(skip("ORDERED_EXECUTION_UNAVAILABLE"));
     }
     if !ranked.supported {
-        return Ok(Some(status(&format!(
+        return Ok(skip(&format!(
             "{preferred_shared}_EXECUTOR_UNAVAILABLE"
-        ))));
+        )));
     }
     if Instant::now() >= deadline {
-        return Ok(Some(status("SIMULATION_DEADLINE_EXHAUSTED")));
+        return Ok(skip("SIMULATION_DEADLINE_EXHAUSTED"));
     }
-    let prior_attempts = ranking["simulationAttempts"].as_u64()
-        .unwrap_or(if ordered_available { u64::MAX } else { 0 });
-    let request_attempts = crate::state_policy::quote_fee_attempts();
-    let limit = config.config.simulation.candidate_cost_max_plans;
-    let used = request_attempts.as_ref().map_or(0, |fees| fees.snapshot().0);
-    let remaining_attempts = (limit as u64)
-        .saturating_sub(prior_attempts.saturating_add(additional_attempts).max(used as u64));
     if remaining_attempts == 0 {
-        return Ok(Some(status("SIMULATION_BUDGET_EXHAUSTED")));
+        return Ok(skip("SIMULATION_BUDGET_EXHAUSTED"));
     }
     let binding = shared_binding(config, backend, selected, flow, candidate_hash);
-    let SharedBinding { hash: shared_hash, input: shared_input, output: shared_output, max_sell, min_buy } = match binding {
+    let binding = match binding {
         Ok(Some(binding)) => binding,
         Ok(None) => {
-            return Ok(Some(status(&format!(
+            return Ok(skip(&format!(
                 "{preferred_shared}_EXECUTOR_UNAVAILABLE"
-            ))))
+            )))
         }
         Err(e) if executor_outside_scope(&e.0)
             || (ranked.alternative_index.is_some() && shared_binding_outside_scope(&e.0)) => {
             let mut unavailable = status(&format!("{preferred_shared}_EXECUTOR_UNAVAILABLE"));
             unavailable["reason"] = e.0.into();
-            return Ok(Some(unavailable));
+            return Ok(Skip(Some(unavailable)));
         }
         Err(e) => return Err(e),
     };
     if ordered_available && ordered["costs"]["scope"] != "DECLARED_LOCAL_EVM_TRANSACTION" {
-        return Ok(Some(status("ORDERED_FEE_SCOPE_UNSUPPORTED")));
+        return Ok(skip("ORDERED_FEE_SCOPE_UNSUPPORTED"));
     }
     let context = selected.context();
     let (ordered_input, ordered_output, exact_out) = match selected {
@@ -2105,13 +2203,13 @@ async fn compare_shared(
         ),
     };
     let Some((price_book, revision)) = backend.price_identity() else {
-        return Ok(Some(status(&format!("{preferred_shared}_VALUATION_UNAVAILABLE"))));
+        return Ok(skip(&format!("{preferred_shared}_VALUATION_UNAVAILABLE")));
     };
     let valuation = json!({"priceBookHash":price_book,"publicationRevision":revision});
     let baseline = if ordered_available {
         let hash = backend.candidate_binding(config, selected)?;
         let Some(fee) = audited_cost(ordered, &hash, context, ordered_input, ordered_output, exact_out)? else {
-            return Ok(Some(status("ORDERED_VALUATION_UNAVAILABLE")));
+            return Ok(skip("ORDERED_VALUATION_UNAVAILABLE"));
         };
         if !valuation_matches(&valuation, ranking)
             || !valuation_matches(&valuation, &ordered["costs"]["transactionEconomics"])
@@ -2119,19 +2217,71 @@ async fn compare_shared(
             return Err(err("CANDIDATE_COST_VALUATION_BINDING"));
         }
         let objective = SharedObjective::new(ordered_input.clone(), ordered_output.clone(), &fee, exact_out);
-        let upper_bound = SharedObjective::new(shared_input.clone(), shared_output.clone(), &Amount::zero(), exact_out);
+        let upper_bound = SharedObjective::new(binding.input.clone(), binding.output.clone(), &Amount::zero(), exact_out);
         if !compare_below_ordered && upper_bound.compare(&objective, exact_out).is_lt() {
-            return Ok(Some(status("SHARED_ZERO_FEE_BOUND_DOMINATED")));
+            return Ok(skip("SHARED_ZERO_FEE_BOUND_DOMINATED"));
         }
         Some((hash, fee, objective))
     } else {
         None
     };
+    Ok(SharedPreflight::Ready(Box::new(PreparedShared {
+        flow,
+        candidate_hash,
+        candidate_basis_hash,
+        binding,
+        valuation,
+        baseline,
+        ordered_input,
+        ordered_output,
+        exact_out,
+    })))
+}
+
+async fn compare_shared(
+    config: &Arc<ConfigSnapshot>,
+    backend: &Arc<LocalSimulation>,
+    selected: &Selection,
+    prepared: SharedPreflight<'_>,
+    deadline: Instant,
+    has_alternative: bool,
+    reservation: Option<OwnedSemaphorePermit>,
+) -> Result<Option<Value>> {
+    let ready = match prepared {
+        SharedPreflight::Skip(result) => return Ok(result),
+        SharedPreflight::Ready(ready) => ready,
+    };
+    let PreparedShared {
+        flow,
+        candidate_hash,
+        candidate_basis_hash,
+        binding: SharedBinding {
+            hash: shared_hash,
+            input: shared_input,
+            output: shared_output,
+            max_sell,
+            min_buy,
+        },
+        valuation,
+        baseline,
+        ordered_input,
+        ordered_output,
+        exact_out,
+    } = *ready;
+    let quote = selected.response();
+    let context = selected.context();
+    let preferred_shared = shared_kind(flow);
+    let ordered_available = baseline.is_some();
+    let price_book = &valuation["priceBookHash"];
+    let revision = &valuation["publicationRevision"];
+    let status = |code: &str| json!({"status":code,"candidateHash":candidate_hash,"attempts":0});
+    let request_attempts = crate::state_policy::quote_fee_attempts();
+    let limit = config.config.simulation.candidate_cost_max_plans;
     let execution_deadline = fee_attempt_deadline(
         Instant::now(),
         deadline,
         Duration::from_millis(fee_attempt_timeout_ms(&config.config.simulation, false)),
-        has_alternative && remaining_attempts > 1,
+        has_alternative,
     );
     if Instant::now() >= deadline {
         return Ok(Some(status("SIMULATION_DEADLINE_EXHAUSTED")));
@@ -2146,12 +2296,13 @@ async fn compare_shared(
     }
     let shared = match backend
         .clone()
-        .execute_shared(
+        .execute_shared_reserved(
             config.clone(),
             selected.clone(),
             execution_deadline,
             candidate,
             None,
+            reservation,
         )
         .await
     {
@@ -3157,6 +3308,66 @@ mod tests {
         retain_fee_and_gross_candidates(&mut fee_ranked, &mut gross, 3);
         assert_eq!(fee_ranked, ["first"]);
         assert_eq!(gross, ["alternative", "second alternative"]);
+    }
+
+    #[test]
+    fn shared_pair_requires_equal_supported_bounds_and_two_free_slots() {
+        let quality = json!({
+            "sharedSuffix":{"candidateHash":"suffix","candidate":{"sellAmount":"90","buyAmount":"100"}},
+            "sharedPrefix":{"candidateHash":"prefix","candidate":{"sellAmount":"90","buyAmount":"100"}},
+            "sharedDag":{"candidateHash":"dag","candidate":{"sellAmount":"91","buyAmount":"99"}}
+        });
+        for exact_out in [false, true] {
+            let mut queue = shared_fee_order(&quality, exact_out, |_| true).unwrap();
+            let slots = Arc::new(Semaphore::new(2));
+            let deadline = Instant::now() + Duration::from_secs(10);
+            assert!(reserve_shared_pair(&queue, exact_out, 1, deadline, &slots, || true).is_none());
+            assert!(reserve_shared_pair(&queue, exact_out, 2, Instant::now(), &slots, || true).is_none());
+            assert!(reserve_shared_pair(&queue[1..], exact_out, 2, deadline, &slots, || true).is_none());
+            assert!(queue[1].optimistic.compare(&queue[2].optimistic, exact_out).is_gt());
+
+            let competing = slots.try_acquire().unwrap();
+            assert!(reserve_shared_pair(&queue, exact_out, 2, deadline, &slots, || true).is_none());
+            assert_eq!(slots.available_permits(), 1);
+            drop(competing);
+            let (first, second) = reserve_shared_pair(&queue, exact_out, 2, deadline, &slots, || true).unwrap();
+            assert!(slots.try_acquire().is_err());
+            drop(second);
+            assert_eq!(slots.available_permits(), 1);
+            drop(first);
+            assert_eq!(slots.available_permits(), 2);
+            queue[1].supported = false;
+            assert!(reserve_shared_pair(&queue, exact_out, 2, deadline, &slots, || true).is_none());
+        }
+    }
+
+    #[test]
+    fn rejected_shared_preflight_never_reserves_slots() {
+        let quality = json!({
+            "sharedSuffix":{"candidateHash":"suffix","candidate":{"sellAmount":"90","buyAmount":"100"}},
+            "sharedPrefix":{"candidateHash":"prefix","candidate":{"sellAmount":"90","buyAmount":"100"}}
+        });
+        let queue = shared_fee_order(&quality, false, |_| true).unwrap();
+        let slots = Arc::new(Semaphore::new(2));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut checked = false;
+        let reserved = reserve_shared_pair(&queue, false, 2, deadline, &slots, || {
+            checked = true;
+            let _competitor = slots.try_acquire_many(2).unwrap();
+            false
+        });
+        assert!(checked && reserved.is_none());
+        assert_eq!(slots.available_permits(), 2);
+    }
+
+    #[test]
+    fn shared_pair_respects_both_request_and_disclosed_attempts() {
+        let ranking = json!({"simulationAttempts":2});
+        assert_eq!(shared_attempts_remaining(&ranking, true, 1, 3, 5), 2);
+        assert_eq!(shared_attempts_remaining(&ranking, true, 2, 3, 5), 1);
+        assert_eq!(shared_attempts_remaining(&ranking, true, 1, 4, 5), 1);
+        assert_eq!(shared_attempts_remaining(&Value::Null, true, 1, 0, 5), 0);
+        assert_eq!(shared_attempts_remaining(&Value::Null, false, 1, 3, 5), 2);
     }
 
     #[test]

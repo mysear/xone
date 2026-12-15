@@ -8,6 +8,66 @@ import joint_verified_quotes as joint
 
 
 class JointVerifiedQuotesTest(unittest.TestCase):
+    def test_joint_requires_effective_evm_concurrency(self):
+        for n in (1, 2):
+            self.assertEqual(joint.check_concurrency(dict(evmConcurrency=n), n), n)
+            for info in ({}, dict(evmConcurrency=3-n), dict(evmConcurrency=True)):
+                with self.assertRaisesRegex(ValueError, 'JOINT_EVM_CONCURRENCY'):
+                    joint.check_concurrency(info, n)
+
+    def test_equal_gross_pair_requires_two_distinct_simulations_and_best_objective(self):
+        from ordered_split_http import digest as commitment
+
+        for kind in joint.KINDS:
+            def entry(key):
+                candidate = dict(sellAmount='100', buyAmount='80', steps=[key])
+                return dict(candidateHash=commitment(['xone-shared-v2-dag/5', key * 64, candidate]),
+                            basisPlanHash=key * 64, executionSupported=True, candidate=candidate)
+
+            def row(source, binding, fee, applied):
+                objective = 100 + fee if kind == 'EXACT_OUT' else 80 - fee
+                return dict(candidateHash=source['candidateHash'], sharedBasisPlanHash=source['basisPlanHash'],
+                            status='COMPARED', attempts=1, appliedToQuote=applied,
+                            shared=dict(input='100', output='80', feeAtoms=str(fee), bindingHash=binding * 64,
+                                        objectiveAtoms=str(objective), execution={'private': True}))
+
+            primary, alternative = entry('a'), dict(entry('b'), flow='sharedDag')
+            a, b = row(primary, 'c', 3, False), dict(row(alternative, 'd', 2, True), flow='sharedDag')
+            skipped = dict(status='SHARED_PREFIX_EXECUTOR_UNAVAILABLE', attempts=0)
+            ranking = dict(simulationAttempts=14, sharedSimulationAttempts=2, maxSimulationPlans=16,
+                           sharedDagComparison=a, sharedAlternativeComparisons=[b, skipped],
+                           sharedPrefixComparison=skipped, sharedSuffixComparison=skipped)
+
+            def audit(**changes):
+                return joint.check_dag_pair(dict(kind=kind, consumedIn='100', grossBuyAmount='80',
+                                                 searchPolicyLimits=dict(policyVersion='quote-search-policy/192'),
+                                                 quality=dict(costRanking=ranking | changes, sharedDag=primary,
+                                                              sharedExecutionCandidates=[dict(flow='sharedPrefix'),
+                                                                                         alternative])))
+
+            observed = audit()
+            self.assertEqual(observed['total_attempts'], 16)
+            self.assertEqual(observed['candidates'][1], dict(candidate_hash=b['candidateHash'], fee_atoms='2',
+                                                             binding_hash='d' * 64,
+                                                             objective_atoms=b['shared']['objectiveAtoms'],
+                                                             applied=True))
+            for change in (dict(simulationAttempts=15), dict(sharedSimulationAttempts=1),
+                           dict(maxSimulationPlans=17), dict(simulationAttempts=True),
+                           dict(sharedAlternativeComparisons=[skipped]),
+                           dict(sharedPrefixComparison=dict(skipped, attempts=1)),
+                           dict(sharedDagComparison=dict(a, attempts=0)),
+                           dict(sharedDagComparison=dict(a, candidateHash=b['candidateHash'])),
+                           dict(sharedAlternativeComparisons=[dict(b, candidateHash='e' * 64)]),
+                           dict(sharedDagComparison=dict(a, shared=dict(a['shared'], bindingHash='d' * 64))),
+                           dict(sharedDagComparison=dict(a, shared=dict(a['shared'], feeAtoms='2',
+                                                                        objectiveAtoms=b['shared']['objectiveAtoms']))),
+                           dict(sharedDagComparison=dict(a, shared=dict(a['shared'], objectiveAtoms='0'))),
+                           dict(sharedDagComparison=dict(a, shared=dict(a['shared'], output='81'))),
+                           dict(sharedDagComparison=dict(a, appliedToQuote=True),
+                                sharedAlternativeComparisons=[dict(b, appliedToQuote=False)])):
+                with self.subTest(kind=kind, change=change), self.assertRaises(ValueError):
+                    audit(**change)
+
     def test_selected_dag_deadline_changes_calldata_gas(self):
         sell, buy = '0x01', '0x02'
         edge = dict(pool_id='p', zero_for_one=True, to=buy)
