@@ -1740,12 +1740,15 @@ impl FrameWal {
         head["checksum"] = json!(digest(&metadata));
         let raw = serde_json::to_vec(&head).map_err(|_| corrupt())?;
         let temp = self.path.join("STREAM_HEAD.tmp");
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&temp)
-            .map_err(|_| err("STREAM_WAL_WRITE"))?;
+        // A leftover temporary name can alias the last durable head.
+        // Under the exclusive WAL lock, replace only the name, never truncate.
+        let mut file = match std::fs::File::create_new(&temp) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                std::fs::remove_file(&temp).and_then(|_| std::fs::File::create_new(&temp))
+            }
+            other => other,
+        }
+        .map_err(|_| err("STREAM_WAL_WRITE"))?;
         file.write_all(&raw)
             .and_then(|_| file.sync_all())
             .map_err(|_| err("STREAM_WAL_WRITE"))?;
@@ -2074,6 +2077,72 @@ fn wal_fixture(name: &str) -> (WalTestDir, FrameWalLimits) {
         max_records: 8,
     };
     (path, limits)
+}
+
+#[test]
+fn replacing_linked_wal_temp_preserves_previous_head_bytes() {
+    let replace = |link: fn(&Path, &Path) -> std::io::Result<()>| {
+        let (path, limits) = wal_fixture("linked-wal-head");
+        let chain = "solana:test";
+        let mut wal = FrameWal::open(&path.0, chain, limits).unwrap();
+        let head = path.0.join("STREAM_HEAD");
+        let temp = path.0.join("STREAM_HEAD.tmp");
+        let previous = std::fs::read(&head).unwrap();
+        let mut handle = std::fs::File::open(&head).unwrap();
+        link(&head, &temp).unwrap();
+        let cursor = wal.capture(wal_test_frame()).unwrap();
+        let mut retained = Vec::new();
+        handle.read_to_end(&mut retained).unwrap();
+        assert_eq!(retained, previous);
+        assert_ne!(std::fs::read(&head).unwrap(), previous);
+        assert!(head.symlink_metadata().unwrap().is_file());
+        assert!(temp
+            .symlink_metadata()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound));
+        drop(wal);
+        let reopened = FrameWal::open(&path.0, chain, limits).unwrap();
+        assert_eq!(reopened.read(1).unwrap().cursor, cursor);
+    };
+    replace(|old, new| std::fs::hard_link(old, new));
+    #[cfg(unix)]
+    replace(|old, new| std::os::unix::fs::symlink(old, new));
+}
+
+#[cfg(test)]
+fn wal_test_frame() -> RawFrame {
+    RawFrame {
+        source: SourceSession {
+            source_id: "source".into(),
+            session_id: "session".into(),
+        },
+        sequence: 1,
+        receive_timestamp_ms: 1,
+        protobuf: b"frame".to_vec(),
+    }
+}
+
+#[test]
+fn checkpoint_temp_directory_failure_requires_verified_reopen() {
+    let (path, limits) = wal_fixture("checkpoint-temp-directory");
+    let chain = "solana:test";
+    let mut wal = FrameWal::open(&path.0, chain, limits).unwrap();
+    let cursor = wal.capture(wal_test_frame()).unwrap();
+    let head = path.0.join("STREAM_HEAD");
+    let temp = path.0.join("STREAM_HEAD.tmp");
+    let previous = std::fs::read(&head).unwrap();
+    std::fs::create_dir(&temp).unwrap();
+    assert_eq!(wal.checkpoint(&cursor).unwrap_err().0, "STREAM_WAL_WRITE");
+    assert_eq!(std::fs::read(&head).unwrap(), previous);
+    assert_eq!(
+        wal.capture(wal_test_frame()).unwrap_err().0,
+        "STREAM_WAL_REOPEN_REQUIRED"
+    );
+    drop(wal);
+    std::fs::remove_dir(temp).unwrap();
+    // The DB sync preceded the head error. Recover only after checking both.
+    let reopened = FrameWal::open(&path.0, chain, limits).unwrap();
+    assert_eq!(reopened.recovery_cursor(), cursor);
+    assert_eq!(reopened.read(1).unwrap().cursor, cursor);
 }
 
 #[test]
