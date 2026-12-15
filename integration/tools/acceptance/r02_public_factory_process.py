@@ -787,7 +787,10 @@ def prefetch_receipts(case, *, sealed=None):
 
 def proxy(stack, source, current_height, recorded=None, *, record_state=False, retain_all=False, offline=False,
           offline_miss=None, available=None, allowed_methods=None, proof_archive=None, supplement=None,
-          offline_methods=()):
+          offline_methods=(), replay_proof_error=None):
+    if replay_proof_error is not None:
+        require(offline and recorded is not None and proof_archive is None and supplement is None,
+                'RPC_PROOF_ERROR_REPLAY_ONLY')
     class Server(ThreadingHTTPServer):
         request_queue_size = 128
 
@@ -878,7 +881,11 @@ def proxy(stack, source, current_height, recorded=None, *, record_state=False, r
                 replies = []
                 for request, key in zip(requests, keys, strict=True):
                     reply = dict(jsonrpc='2.0', id=request['id'])
-                    if key in recorded:
+                    error = (replay_proof_error(request['params']) if replay_proof_error is not None
+                             and key in recorded and request['method'] == 'eth_getProof' else None)
+                    if error is not None:
+                        reply['error'] = error
+                    elif key in recorded:
                         reply['result'] = recorded[key]
                     else:
                         reply['error'] = recorded_errors[key]

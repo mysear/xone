@@ -6,18 +6,116 @@ from pathlib import Path
 import tempfile
 import threading
 import unittest
-from unittest.mock import call, patch
+from unittest.mock import Mock, call, patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from current_v2_evidence import provider_id
 from r02_public_factory_process import proxy, rpc_request_key, slipstream_event_identity
 from slipstream_history_window import (
-    ACTIVE, ACTIVE_HEIGHT, LEGACY, READ_ONLY_METHODS, audit_state, capture_cached_blocks, history_job, verify_follow,
+    ACTIVE, ACTIVE_HEIGHT, LEGACY, READ_ONLY_METHODS, ProofWindowOutage,
+    audit_state, capture_cached_blocks, history_job, main, verify_follow,
 )
 
 
 class SlipstreamHistoryWindowTests(unittest.TestCase):
+    def test_proof_outage_capture_cannot_replace_normal_or_other_fault_replay(self):
+        for captured, replay in ((-32602, None), (-32602, -32603), (None, -32602)):
+            with self.subTest(captured=captured, replay=replay), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory)
+                manifest = {} if captured is None else dict(proof_window_outage=captured)
+                data = json.dumps(manifest).encode()
+                (path / 'capture.json').write_bytes(data)
+                sources = dict(rpc=['https://mainnet.base.org', 'https://base.gateway.tenderly.co'],
+                               history_rpc=['https://mainnet.base.org', 'https://base.gateway.tenderly.co'],
+                               proof_rpc='https://base-mainnet.g.alchemy.com',
+                               witness_rpc=['https://base.quiknode.pro', 'https://base.sentio.xyz'])
+                (path / 'sources.json').write_text(json.dumps(sources))
+                args = ['test', '--case', ACTIVE.name, '--parser-acceptance-bin', 'unused',
+                        '--output', str(path / 'out'), '--sources-file', str(path / 'sources.json'),
+                        '--replay-directory', directory, '--expected-capture-sha256', hashlib.sha256(data).hexdigest()]
+                if replay is not None:
+                    args.extend(['--proof-window-outage', str(replay)])
+                with patch('sys.argv', args), patch('slipstream_history_window.validate_sources'):
+                    with self.assertRaisesRegex(ValueError, 'SLIPSTREAM_OUTAGE_CAPTURE'):
+                        main()
+
+    def test_outage_scope_only_retries_actor_contention_and_requires_explicit_absence(self):
+        outage = ProofWindowOutage(-32602, None)
+        owner = Mock()
+        owner.poll.return_value = None
+        busy = dict(status=429, body=dict(error='CHAIN_ACTOR_BUSY', ready=False))
+        absent = dict(status=404, body=dict(error='POOL_NOT_IN_ADMITTED_CATALOG', ready=False))
+        first = dict(online_generation=1)
+        with patch('slipstream_history_window.read_http', side_effect=[busy, absent]), \
+                patch('slipstream_history_window.time.sleep'):
+            self.assertEqual(outage.check_absent(owner, 'owner', 'token', first), (absent, 1))
+        invalid = [dict(status=429, body=dict(error='RATE_LIMIT', ready=False)), dict(status=None),
+                   dict(status=404, body=dict(error='POOL_NOT_IN_ADMITTED_CATALOG', ready=True)),
+                   dict(status=200, body=dict(ready=True))]
+        for row in invalid:
+            with patch('slipstream_history_window.read_http', return_value=row):
+                with self.assertRaisesRegex(ValueError, 'SLIPSTREAM_OUTAGE_SCOPE'):
+                    outage.check_absent(owner, 'owner', 'token', first)
+        with patch('slipstream_history_window.read_http', return_value=busy), \
+                patch('slipstream_history_window.time.monotonic', side_effect=[1, 32]):
+            with self.assertRaisesRegex(ValueError, 'SLIPSTREAM_OUTAGE_SCOPE:429'):
+                outage.check_absent(owner, 'owner', 'token', first)
+
+    def test_proof_window_fault_is_offline_exact_and_restores_original_reply(self):
+        for code in (-32602, -32603):
+            with self.subTest(code=code), ExitStack() as stack:
+                log = stack.enter_context(tempfile.NamedTemporaryFile())
+                outage = ProofWindowOutage(code, Path(log.name))
+                with self.assertRaisesRegex(ValueError, 'RPC_PROOF_ERROR_REPLAY_ONLY'):
+                    proxy(stack, 'https://one.example', lambda: 0, {}, replay_proof_error=outage)
+                target = [ACTIVE.case.new_pool, ['0x00'], dict(blockHash=ACTIVE.current_hashes[0], requireCanonical=True)]
+                other = ['other', *target[1:]]
+                later = [*target[:2], dict(blockHash=ACTIVE.current_hashes[1], requireCanonical=True)]
+                proof = dict(accountProof=['raw'])
+                rows = {rpc_request_key('eth_getProof', p): proof for p in (target, other, later)}
+                rows[rpc_request_key('eth_call', target)] = '0x00'
+                miss = threading.Event()
+                url = proxy(stack, 'https://one.example', lambda: 0, rows, offline=True, offline_miss=miss,
+                            replay_proof_error=outage)
+
+                def read(params, method='eth_getProof'):
+                    query = dict(jsonrpc='2.0', method=method, params=params, id=41)
+                    with urlopen(Request(url, json.dumps(query).encode()), timeout=3) as response:
+                        return json.load(response)
+
+                self.assertEqual(read(target), dict(jsonrpc='2.0', id=41, error=dict(
+                    code=code, message='distance to target block exceeds maximum proof window')))
+                self.assertEqual(read(other)['result'], proof)
+                self.assertEqual(read(later)['result'], proof)
+                self.assertEqual(read(target, 'eth_call')['result'], '0x00')
+                missing = [target[0], ['0x01'], target[2]]
+                with self.assertRaises(HTTPError) as failure:
+                    read(missing)
+                self.assertEqual(failure.exception.code, 502)
+                self.assertTrue(miss.is_set())
+                outage.released = True
+                with self.assertRaisesRegex(ValueError, 'SLIPSTREAM_OUTAGE_RETRY'):
+                    outage.recovery()
+                self.assertEqual(read(target)['result'], proof)
+                self.assertEqual(outage.recovery(), [hashlib.sha256(rpc_request_key('eth_getProof', target).encode()).hexdigest()])
+
+    def test_proof_window_evidence_requires_owner_classification_after_injection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / 'service.log'
+            outage = ProofWindowOutage(-32602, log)
+            event = dict(event='historical_factory_admission_pending',
+                         fields=dict(chain_key=ACTIVE.case.chain, error_code='RPC_PROOF_WINDOW_UNAVAILABLE'))
+            log.write_text(json.dumps(event) + '\n')
+            self.assertIsNone(outage.pending())
+            outage([ACTIVE.case.new_pool, [], dict(blockHash=ACTIVE.current_hashes[0], requireCanonical=True)])
+            self.assertIsNone(outage.pending())
+            log.write_text((json.dumps(event) + '\n') * 2)
+            self.assertEqual(outage.pending(), event)
+            event['fields']['error_code'] = 'RPC_NETWORK'
+            log.write_text(log.read_text().splitlines()[0] + '\n' + json.dumps(event) + '\n')
+            self.assertIsNone(outage.pending())
+
     def test_active_receipt_cache_keeps_exact_methods_and_original_provider_replies(self):
         url, height = 'https://one.example', 12
         header = dict(number=hex(height), hash='block', parentHash='parent', transactions=['tx'],

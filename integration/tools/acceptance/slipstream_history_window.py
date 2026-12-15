@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import secrets
 import threading
+import time
 from urllib.parse import urlsplit
 
 from configuration import config_for
@@ -391,7 +392,90 @@ def parser_config(out, token, port, live_urls, history_urls, proof_url, probe, w
     return cfg
 
 
-def run_owner(out, binary, endpoints, recorded, probe, blocks, retained, probe_digests, window=LEGACY):
+class ProofWindowOutage:
+    """Withhold only retained first-head target pool proofs until the owner rejects admission."""
+
+    def __init__(self, code, log):
+        require(code in (-32602, -32603), 'SLIPSTREAM_OUTAGE_CODE')
+        self.error = dict(code=code, message='distance to target block exceeds maximum proof window')
+        self.lock = threading.Lock()
+        self.log = log
+        self.offset = None
+        self.blocked = set()
+        self.restored = set()
+        self.released = False
+
+    def __call__(self, params):
+        if not (len(params) == 3 and params[0] == ACTIVE_NEW_POOL
+                and params[2] == dict(blockHash=ACTIVE.current_hashes[0], requireCanonical=True)):
+            return None
+        digest = hashlib.sha256(rpc_request_key('eth_getProof', params).encode()).hexdigest()
+        with self.lock:
+            if self.released:
+                self.restored.add(digest)
+                return None
+            if self.offset is None:
+                self.offset = self.log.stat().st_size
+            self.blocked.add(digest)
+            return self.error
+
+    def pending(self):
+        with self.lock:
+            offset = self.offset
+            if offset is None:
+                return None
+        with self.log.open('rb') as stream:
+            stream.seek(offset)
+            for line in stream:
+                if not line.endswith(b'\n'):
+                    break
+                event = json.loads(line)
+                fields = event.get('fields', {})
+                if (event.get('event') == 'historical_factory_admission_pending'
+                        and fields.get('chain_key') == ACTIVE.case.chain
+                        and fields.get('error_code') == 'RPC_PROOF_WINDOW_UNAVAILABLE'):
+                    return event
+        return None
+
+    def check_absent(self, owner, prefix, token, first):
+        busy = 0
+        deadline = time.monotonic() + 30
+        while True:
+            reply = read_http(prefix + '/ensure-pool-scope', token, dict(
+                pool_ids=[ACTIVE_NEW_POOL], expected_online_generation=first['online_generation']))
+            status, body = reply['status'], reply.get('body', {})
+            if status == 404 and body.get('error') == 'POOL_NOT_IN_ADMITTED_CATALOG' and body.get('ready') is False:
+                return reply, busy
+            require(status == 429 and body.get('error') == 'CHAIN_ACTOR_BUSY' and body.get('ready') is False
+                    and owner.poll() is None and time.monotonic() < deadline, f'SLIPSTREAM_OUTAGE_SCOPE:{status}')
+            busy += 1
+            time.sleep(.05)
+
+    def release(self, owner, prefix, token, old, initial):
+        first = initial['reference']
+
+        def rejected(state):
+            require(state['catalog']['pool_count'] == 0, 'SLIPSTREAM_OUTAGE_PREMATURE_ADMISSION')
+            return history_job(state, old, first) is not None and self.pending() is not None
+
+        status = wait(owner, prefix + '/source-status', token, rejected, timeout=150)
+        baseline = read_http(prefix + '/baseline', token)
+        require(baseline['status'] == 200 and baseline['body'] == initial, 'SLIPSTREAM_OUTAGE_BASELINE')
+        absent, busy = self.check_absent(owner, prefix, token, first)
+        evidence = dict(error=self.error, event=self.pending(), history_job=history_job(status, old, first),
+                        catalog=status['catalog'], baseline=baseline['body'], absent=absent, actor_busy=busy)
+        with self.lock:
+            self.released = True
+        return evidence
+
+    def recovery(self):
+        with self.lock:
+            require(self.released and self.blocked and self.blocked <= self.restored, 'SLIPSTREAM_OUTAGE_RETRY')
+            return sorted(self.blocked)
+
+
+def run_owner(out, binary, endpoints, recorded, probe, blocks, retained, probe_digests, window=LEGACY, *,
+              proof_window_outage=None):
     case = window.case
     height = blocks[0]['number_or_slot']
     miss, release_history = threading.Event(), threading.Event()
@@ -401,10 +485,16 @@ def run_owner(out, binary, endpoints, recorded, probe, blocks, retained, probe_d
     initial_ids = {case.static_pool['id']}
     pool_ids = initial_ids | {case.new_pool}
     processes = {}
+    outage = None
+    if proof_window_outage is not None:
+        require(window is ACTIVE, 'SLIPSTREAM_OUTAGE_ACTIVE_ONLY')
+        outage = ProofWindowOutage(proof_window_outage, out / 'process-startup/service.log')
     with ExitStack() as stack:
         urls = [proxy(stack, endpoint, lambda: height, rows, retain_all=retained is None,
-                      offline=retained is not None, offline_miss=miss, allowed_methods=READ_ONLY_METHODS,
-                      available=release_history if 2 <= index < 4 else None)
+                      offline=retained is not None or (outage is not None and index == 4),
+                      offline_miss=miss, allowed_methods=READ_ONLY_METHODS,
+                      available=release_history if 2 <= index < 4 else None,
+                      replay_proof_error=outage if index == 4 else None)
                 for index, (endpoint, rows) in enumerate(zip(endpoints, recorded, strict=True))]
         cfg = parser_config(out, token, port, urls[:2], urls[2:4], urls[4], probe, window)
 
@@ -427,17 +517,23 @@ def run_owner(out, binary, endpoints, recorded, probe, blocks, retained, probe_d
 
         owner = start_phase('startup')
         try:
-            first = wait_for_snapshot(owner, prefix, token, blocks[0], initial_ids)['reference']
+            initial = wait_for_snapshot(owner, prefix, token, blocks[0], initial_ids)
+            first = initial['reference']
             absent = read_http(scope_url, token, dict(pool_ids=[case.new_pool], expected_online_generation=first['online_generation']))
             require(absent['status'] == 404 and absent['body']['error'] == 'POOL_NOT_IN_ADMITTED_CATALOG',
                     'SLIPSTREAM_HISTORY_PRE_ADMISSION')
         finally:
             release_history.set()
         old, _ = check_old_anchor(recorded[2:4], window)
+        extra = {}
+        if outage:
+            extra['proof_window_outage'] = outage.release(owner, prefix, token, old, initial)
         admission = wait(owner, status_url, token, lambda status:
                          history_job(status, old, first) is not None and status.get('catalog', {}).get('ready') is True
                          and status['catalog']['pool_count'] == 1 and status['catalog']['anchor']['Hash'] == blocks[0]['hash'],
                          timeout=210)
+        if outage:
+            extra['proof_window_outage']['retried_request_sha256'] = outage.recovery()
         scope = ensure_scope(scope_url, token, admission['catalog']['fence']['Generation'], pool_ids)
         created = wait_for_snapshot(owner, prefix, token, blocks[0], pool_ids)
         require(created['reference'] == scope['snapshot_ref'] and created['reference']['online_generation'] > first['online_generation'],
@@ -476,7 +572,7 @@ def run_owner(out, binary, endpoints, recorded, probe, blocks, retained, probe_d
         probe_digests[phase] = digest
     return dict(initial=first, absent=absent, history_job=history_job(admission, old, first), admission=admission['catalog'],
                 scope=scope, created=created, restart=restored, successors=successors, discovered_pool_swap_facts=swaps,
-                probe_controls_sha256=probe_digests, probe_control_audits=audits)
+                probe_controls_sha256=probe_digests, probe_control_audits=audits, **extra)
 
 
 def main():
@@ -492,6 +588,8 @@ def main():
     parser.add_argument('--sources-file', type=Path, help='JSON containing rpc, history_rpc, proof_rpc and witness_rpc')
     parser.add_argument('--output', required=True, type=Path)
     parser.add_argument('--replay-directory', type=Path)
+    parser.add_argument('--proof-window-outage', type=int, choices=(-32602, -32603),
+                        help='Require a target pool proof outage and recovery on the active window')
     parser.add_argument('--expected-capture-sha256', help='independent SHA-256 of the complete replay capture.json')
     parser.add_argument('--current-rpc-cache', type=Path, help='reuse captured recent RPC responses during live collection')
     parser.add_argument('--active-evidence-directory', type=Path,
@@ -512,6 +610,9 @@ def main():
         if re.fullmatch(r'[0-9a-f]{64}', args.expected_capture_sha256) is None:
             parser.error('--expected-capture-sha256 must be a lowercase SHA-256 digest')
     window = WINDOWS[args.case]
+    if args.proof_window_outage is not None and (window is not ACTIVE or not (
+            args.expected_capture_sha256 or args.active_evidence_directory)):
+        parser.error('--proof-window-outage requires active evidence or a pinned active replay')
     case = window.case
     height, block_hash = args.current_height, args.current_hash
     if window is ACTIVE:
@@ -520,6 +621,8 @@ def main():
         height, block_hash = ACTIVE_HEIGHT, window.current_hashes[0]
     ensure_manifest = dict(scope=SCOPE, case=window.name, current_height=height, current_hash=block_hash,
                            restart_owner=True, probe_refresh_schedule=PROBE_HEAD_STEP_SCHEDULE)
+    if args.proof_window_outage is not None:
+        ensure_manifest['proof_window_outage'] = args.proof_window_outage
     require(height is not None and height > case.creation_height + 8
             and isinstance(block_hash, str) and re.fullmatch(r'0x[0-9a-f]{64}', block_hash),
             'SLIPSTREAM_HISTORY_CURRENT_PIN')
@@ -546,6 +649,7 @@ def main():
     witness_digest = None
     if retained:
         source_ids, archive_digests = manifest.get('source_ids'), manifest.get('rpc_sha256')
+        require(manifest.get('proof_window_outage') == args.proof_window_outage, 'SLIPSTREAM_OUTAGE_CAPTURE')
         require(all(manifest.get(key) == value for key, value in ensure_manifest.items() if key != 'source_ids')
                 and isinstance(source_ids, list) and source_ids[:len(endpoints)] == ensure_manifest['source_ids']
                 and isinstance(archive_digests, list) and len(archive_digests) == len(endpoints)
@@ -589,7 +693,8 @@ def main():
                 recorded[index] = recent_cache.get(endpoints[index], {}) | recorded[index]
     probe, blocks = check_current_anchors(recorded[:2], height, block_hash, window)
     old, creation = check_old_anchor(recorded[2:4], window)
-    report = run_owner(out, args.parser_acceptance_bin.resolve(), endpoints, recorded, probe, blocks, retained, probes, window)
+    report = run_owner(out, args.parser_acceptance_bin.resolve(), endpoints, recorded, probe, blocks, retained, probes,
+                       window, proof_window_outage=args.proof_window_outage)
     check_old_factory_code(recorded[2:4], old, window)
     report.update(scope_type=SCOPE, case=window.name, old_creation_block=old, old_creation=creation,
                   replayed_rpc_evidence=bool(retained))
