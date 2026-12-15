@@ -1,4 +1,4 @@
-//! Configured local-state diagnostics, isolated in the current executable's worker mode.
+//! Configured local-state diagnostics, isolated in a one-request worker process.
 use crate::exact_out::ExactOutCached;
 use crate::{Cached, CancelOnDrop};
 use serde_json::{json, Value};
@@ -951,6 +951,36 @@ impl PreparedExecution {
 
 pub(crate) const MAX_FIXTURE_SLOTS: usize = 65_536;
 
+fn worker_digest(path: &Path, pin: Option<&str>) -> Result<String> {
+    if pin.is_some() {
+        let unavailable = || err("SIMULATION_WORKER_IDENTITY_UNAVAILABLE");
+        let metadata = path.symlink_metadata().map_err(|_| unavailable())?;
+        if !metadata.is_file() {
+            return Err(unavailable());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if metadata.permissions().mode() & 0o111 == 0 {
+                return Err(unavailable());
+            }
+        }
+    }
+    let digest = executable_sha256(path)?;
+    if pin.is_some_and(|expected| digest != expected) {
+        return Err(err("SIMULATION_WORKER_IDENTITY"));
+    }
+    Ok(digest)
+}
+
+fn resolve_worker(mut executable: PathBuf, pin: Option<&str>) -> Result<(PathBuf, String)> {
+    if pin.is_some() {
+        executable.set_file_name(format!("xone-evm-worker{}", std::env::consts::EXE_SUFFIX));
+    }
+    let digest = worker_digest(&executable, pin)?;
+    Ok((executable, digest))
+}
+
 impl LocalSimulation {
     pub(crate) fn with_verified_fixture(
         &self,
@@ -1201,9 +1231,10 @@ impl LocalSimulation {
         if sim.backend != "revm-fixture" {
             return Ok(ConfiguredSimulations::default());
         }
-        let worker_path =
+        let executable =
             std::env::current_exe().map_err(|_| err("SIMULATION_WORKER_IDENTITY_UNAVAILABLE"))?;
-        let worker_sha256 = executable_sha256(&worker_path)?;
+        let (worker_path, worker_sha256) =
+            resolve_worker(executable, sim.evm_worker_sha256.as_deref())?;
         if sim.evm_profiles.is_empty() {
             return Ok(ConfiguredSimulations {
                 legacy: Some(Self::load_file(config, &sim.state_file, None, &worker_path, &worker_sha256)?),
@@ -2406,8 +2437,11 @@ impl LocalSimulation {
                 }
                 let prepared =
                     PreparedExecution::from_source(request, state.wrap_source.as_deref())?;
-                let identity = executable_sha256(&state.worker_path)
-                    .map_err(|_| Failure::new("SIMULATION_WORKER_IDENTITY", "identity"))?;
+                let identity = worker_digest(
+                    &state.worker_path,
+                    config.config.simulation.evm_worker_sha256.as_deref(),
+                )
+                .map_err(|_| Failure::new("SIMULATION_WORKER_IDENTITY", "identity"))?;
                 if identity != state.worker_sha256 {
                     return Err(Failure::new("SIMULATION_WORKER_IDENTITY", "identity"));
                 }
@@ -3227,6 +3261,42 @@ mod execution_source;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_worker_requires_the_pinned_sibling_without_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let router = dir.path().join("dex-router");
+        std::fs::write(&router, b"router image").unwrap();
+        let default = resolve_worker(router.clone(), None).unwrap();
+        assert_eq!(
+            default,
+            (router.clone(), executable_sha256(&router).unwrap())
+        );
+        let worker = dir
+            .path()
+            .join(format!("xone-evm-worker{}", std::env::consts::EXE_SUFFIX));
+        let resolve = |pin: &str| resolve_worker(router.clone(), Some(pin));
+        assert!(resolve(&default.1).is_err());
+        std::fs::write(&worker, b"worker image").unwrap();
+        let digest = executable_sha256(&worker).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert!(resolve(&digest).is_err());
+            std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        assert!(resolve(&default.1).is_err());
+        assert_eq!(resolve(&digest).unwrap(), (worker.clone(), digest.clone()));
+        std::fs::write(&worker, b"changed image").unwrap();
+        assert!(worker_digest(&worker, Some(&digest)).is_err());
+        #[cfg(unix)]
+        {
+            let target = dir.path().join("other");
+            std::fs::rename(&worker, &target).unwrap();
+            std::os::unix::fs::symlink(&target, &worker).unwrap();
+            assert!(resolve(&executable_sha256(&target).unwrap()).is_err());
+        }
+    }
 
     #[tokio::test]
     async fn supervisor_hard_deadline_reaps_child() {

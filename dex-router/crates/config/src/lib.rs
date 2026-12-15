@@ -397,6 +397,12 @@ impl Routing {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Simulation {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "xone_domain::managed_v2_state::deserialize_present"
+    )]
+    pub evm_worker_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arbitrum_fee_rpc_url: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -456,6 +462,16 @@ pub struct EvmSimulationProfile {
     pub native_valuation: Option<xone_domain::native_valuation::NativeValuationConfig>,
 }
 impl Simulation {
+    fn valid_evm_worker(&self) -> bool {
+        self.evm_worker_sha256.as_ref().is_none_or(|digest| {
+            self.backend == "revm-fixture"
+                && digest.len() == 64
+                && digest
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+    }
+
     pub fn evm_fork_verified(&self, chain: &str, fork: &str) -> bool {
         match fork {
             "cancun" => self.evm_cancun_verified(chain),
@@ -1456,14 +1472,16 @@ fn check_role_schema(value: &serde_json::Value, expected: &str) -> Result<()> {
                     "max_pools_per_hop",
                     "max_allocation_evaluations",
                 ],
-            ) || has_key(&value["simulation"], &["arbitrum_fee_rpc_url"])
-                || value["simulation"]["evm_profiles"]
-                    .as_object()
-                    .is_some_and(|profiles| {
-                        profiles
-                            .values()
-                            .any(|profile| has_key(profile, &["pancake_prepared_rpc"]))
-                    })
+            ) || has_key(
+                &value["simulation"],
+                &["arbitrum_fee_rpc_url", "evm_worker_sha256"],
+            ) || value["simulation"]["evm_profiles"]
+                .as_object()
+                .is_some_and(|profiles| {
+                    profiles
+                        .values()
+                        .any(|profile| has_key(profile, &["pancake_prepared_rpc"]))
+                })
         }
         "dex-router" => {
             has_key(
@@ -1504,6 +1522,35 @@ fn check_role_schema(value: &serde_json::Value, expected: &str) -> Result<()> {
 mod role_schema_tests {
     use super::check_role_schema;
     use serde_json::json;
+
+    #[test]
+    fn evm_worker_requires_an_explicit_digest_and_local_backend() {
+        let mut sim = super::Simulation {
+            backend: "revm-fixture".into(),
+            ..Default::default()
+        };
+        let mut doc = serde_json::to_value(&sim).unwrap();
+        assert!(doc.get("evm_worker_sha256").is_none());
+        assert!(sim.valid_evm_worker());
+        for invalid in [json!(null), json!(1), json!(false)] {
+            doc["evm_worker_sha256"] = invalid;
+            assert!(serde_json::from_value::<super::Simulation>(doc.clone()).is_err());
+        }
+        for invalid in [
+            String::new(),
+            "0".repeat(63),
+            "0".repeat(65),
+            "A".repeat(64),
+            "g".repeat(64),
+        ] {
+            sim.evm_worker_sha256 = Some(invalid);
+            assert!(!sim.valid_evm_worker());
+        }
+        sim.evm_worker_sha256 = Some("af02".repeat(16));
+        assert!(sim.valid_evm_worker());
+        sim.backend = "disabled".into();
+        assert!(!sim.valid_evm_worker());
+    }
 
     #[test]
     fn trace_sampling_keeps_legacy_encoding_and_requires_a_bounded_integer() {
@@ -1581,6 +1628,11 @@ mod role_schema_tests {
             ),
             (
                 json!({"simulation": {"arbitrum_fee_rpc_url": null}}),
+                "chain-parser-rust",
+                "dex-router",
+            ),
+            (
+                json!({"simulation": {"evm_worker_sha256": null}}),
                 "chain-parser-rust",
                 "dex-router",
             ),
@@ -2364,6 +2416,9 @@ impl Config {
             || r.max_pools_per_hop.is_some()
             || r.max_allocation_evaluations.is_some()
         {
+            return Err(fail());
+        }
+        if !sim.valid_evm_worker() {
             return Err(fail());
         }
         if let Some(endpoint) = &sim.arbitrum_fee_rpc_url {

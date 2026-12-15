@@ -143,6 +143,7 @@ type Routing struct {
 	TTL                      uint64        `json:"quote_ttl_ms"`
 }
 type Simulation struct {
+	EVMWorkerSHA256             *string                         `json:"evm_worker_sha256,omitempty"`
 	EVMProfiles                 map[string]EVMSimulationProfile `json:"evm_profiles,omitempty"`
 	EVMCancunVerifiedChain      string                          `json:"evm_cancun_verified_chain,omitempty"`
 	EVMCancunVerifiedRPCState   bool                            `json:"evm_cancun_verified_rpc_state,omitempty"`
@@ -803,6 +804,14 @@ func (c Config) Validate(expected string) error {
 		return invalid()
 	}
 	sim := c.Simulation
+	if pin := sim.EVMWorkerSHA256; pin != nil {
+		if expected != "dex-router" || sim.Backend != "revm-fixture" || len(*pin) != 64 || *pin != strings.ToLower(*pin) {
+			return invalid()
+		}
+		if _, err := hex.DecodeString(*pin); err != nil {
+			return invalid()
+		}
+	}
 	hasEVMValuation := sim.NativeValuation != nil
 	if len(sim.EVMProfiles) > 0 {
 		if expected != "dex-router" || sim.Backend != "revm-fixture" || len(sim.EVMProfiles) > 8 || sim.StateFile != "" || len(sim.AllowedTargets) != 0 || sim.EVMCancunVerifiedChain != "" || sim.EVMCancunVerifiedRPCState || sim.NativeValuation != nil {
@@ -1674,6 +1683,14 @@ func requireConfigFields(doc map[string]any) error {
 		}
 		if section != "chains" && strings.EqualFold(section, "chains") {
 			return errors.New("CONFIG_CHAINS_TYPE")
+		}
+		if strings.EqualFold(section, "simulation") {
+			sim, _ := doc[section].(map[string]any)
+			for key, value := range sim {
+				if strings.EqualFold(key, "evm_worker_sha256") && (section != "simulation" || key != "evm_worker_sha256" || value == nil) {
+					return errors.New("CONFIG_SCHEMA_MISMATCH")
+				}
+			}
 		}
 	}
 	for key, value := range doc["logging"].(map[string]any) {

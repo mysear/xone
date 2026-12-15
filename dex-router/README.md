@@ -597,6 +597,16 @@ node frontend/test/verified-quotes.mjs "$out/refresh"
 
 一个 Router 可在 `simulation.evm_profiles` 中按 `chainKey` 配置最多八个 EVM 仿真配置。每条链填写 `state_file`、`allowed_targets`，并可设置独立的 `native_valuation`。`cancun_verified` 启用该链的 Cancun 报价验证，`cancun_rpc_state` 启用同链 RPC 状态刷新。使用多链配置时，将顶层 `allowed_targets` 设为空数组，其余单链仿真字段留空。报价、仿真、构建及费用排序沿用报价所属链的配置。配置多条链后，原生币估值发布和重载的内部接口需要查询参数 `chainKey`，例如 `?chainKey=evm%3A1`。
 
+本地 `revm-fixture` 可以使用单独的 EVM 仿真进程入口，减少每次校验可执行文件时读取的字节数。默认省略 `simulation.evm_worker_sha256`，继续由 Router 自身处理单次仿真。启用时在 `dex-router` 目录运行以下命令。
+
+```sh
+cargo +1.90.0 build --release --locked -p dex-router --bin dex-router \
+  -p xone-simulation --bin xone-evm-worker
+shasum -a 256 target/release/xone-evm-worker
+```
+
+将同一版本的两个文件放在受信任的部署目录，只允许发布方写入。在 Router 配置中把 `simulation.evm_worker_sha256` 设为上述构建产物的 64 位小写十六进制摘要字符串。构建目标组合变化时，即使源码相同，程序摘要也可能变化。请从实际发布的文件计算摘要。该字段作用于所有本地 EVM 配置。文件名固定为 `xone-evm-worker`，与 Router 可执行文件同目录。显式配置后，缺少文件、符号链接、无执行位或摘要不一致均会阻止加载。更新程序时同步更新摘要并重启。每次执行仍核对程序摘要、子进程返回的身份和执行结果。
+
 开启 RPC 状态刷新时，Router 对模板外的付款人、收款人和后继块手续费接收方按源块哈希请求账户证明，并校验所用字节码的哈希。报价、复核和构建使用同一源块状态根。状态文件仍需覆盖执行实际读到的合约存储，包括代币余额、授权与池状态的相应槽位。
 
 Arbitrum One 可在 `simulation.backend` 为 `revm-fixture` 时设置 `simulation.arbitrum_fee_rpc_url`。地址须在 `evm:42161` 的 `rpc_urls` 中，多链模式还需该链对应的仿真配置。启用候选比较时配置该链的 `native_valuation` 和正数 `candidate_cost_max_plans`。节点会收到候选的调用方、目标和交易数据，请选用获准处理这些信息的节点。默认不发送这类费用请求。

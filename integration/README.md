@@ -937,6 +937,8 @@ python3.11 -B integration/tools/acceptance/joint_verified_quotes.py \
 
 ExactIn 和 ExactOut 分别启动一个 Router，每个进程都加载本地 Geth 与受控 Solana Bank。每轮同时向两条链发送请求，先取首次 VERIFIED，再重复相同请求，最后取 FAST。EVM 重复报价仅允许状态年龄变化，Solana 按当前 Bank 重新仿真。检查 `results/report.json` 的通过标记及两个方向目录中的报价、证据和逐链指标。客户端 HTTP 请求时间重叠只能证明请求同时在途。该小样本不用于认定主网验收或生产延迟达标。
 
+对照独立 EVM 仿真程序时，先在 `dex-router` 目录执行 `cargo +1.90.0 build --locked -p xone-simulation --bin xone-evm-worker`，将生成的 `target/debug/xone-evm-worker` 复制到上述 harness 所在目录。给联合报价命令追加 `--worker-sha256` 和构建产物的 SHA-256 小写十六进制摘要，并指定新输出目录。工具核对文件、候选、选中执行、费用与验证证据中的程序身份。对比耗时应使用优化构建，将示例中 harness 和独立程序均用 `--release` 构建，路径中相应的 `debug` 改为 `release`。
+
 ### 固定快照报价与执行计划回放
 
 从仓库根目录运行。需要本地 Rust 依赖缓存和 Python 3。第一次运行生成新样本，第二次直接用编译好的工具复核同一批输入。

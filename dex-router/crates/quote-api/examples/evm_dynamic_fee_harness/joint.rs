@@ -66,6 +66,9 @@ impl Bank {
         assert_eq!(evm.rpc_urls.len(), 1);
         require_local(&evm.rpc_urls[0]);
         let sim = &mut cfg.simulation;
+        if let Some(pin) = std::env::var_os("XONE_JOINT_EVM_WORKER_SHA256") {
+            sim.evm_worker_sha256 = Some(pin.into_string().expect("UTF-8 worker SHA-256"));
+        }
         assert_eq!(sim.evm_cancun_verified_chain, evm.key);
         assert!(sim.evm_cancun_verified_rpc_state && sim.evm_profiles.is_empty());
         // Move the single-bank harness settings into the production per-chain profile.

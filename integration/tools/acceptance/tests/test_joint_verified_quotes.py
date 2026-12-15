@@ -1,5 +1,6 @@
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -7,6 +8,44 @@ import joint_verified_quotes as joint
 
 
 class JointVerifiedQuotesTest(unittest.TestCase):
+    def test_worker_file_requires_pinned_executable_sibling(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            harness = Path(tmp) / 'router'
+            worker = Path(tmp) / 'xone-evm-worker'
+            pin = joint.digest(b'original')
+            with self.assertRaisesRegex(ValueError, 'WORKER_FILE'):
+                joint.check_worker_file(harness, pin)
+            worker.write_bytes(b'original')
+            worker.chmod(0o700)
+            joint.check_worker_file(harness, pin)
+            worker.write_bytes(b'changed')
+            with self.assertRaisesRegex(ValueError, 'WORKER_FILE'):
+                joint.check_worker_file(harness, pin)
+            worker.unlink()
+            harness.write_bytes(b'original')
+            harness.chmod(0o700)
+            worker.symlink_to(harness)
+            with self.assertRaisesRegex(ValueError, 'WORKER_FILE'):
+                joint.check_worker_file(harness, pin)
+
+    def test_worker_hash_binds_costs_selection_and_candidates(self):
+        pin = 'a' * 64
+        selected, winner, other, cost, ordered, shared = records = [dict(workerHash=pin) for _ in range(6)]
+        ranking = dict(selectedExecution=selected, selectedPlanHash='p',
+                       candidateExecutions=dict(p=winner, q=other),
+                       sharedDagComparison=dict(shared=dict(execution=shared)))
+        quote = dict(planHash='p', costs=dict(sourceEvidence=cost),
+                     quality=dict(costRanking=ranking, orderedExecution=dict(costs=dict(sourceEvidence=ordered))))
+        joint.check_worker_quote(quote, pin)
+        for record in records:
+            record['workerHash'] = 'b' * 64
+            with self.assertRaisesRegex(ValueError, 'JOINT_WORKER'):
+                joint.check_worker_quote(quote, pin)
+            record['workerHash'] = pin
+        del ranking['candidateExecutions']['p']
+        with self.assertRaisesRegex(ValueError, 'WORKER_SELECTION'):
+            joint.check_worker_quote(quote, pin)
+
     def test_one_instant_or_one_engine_is_not_concurrency(self):
         timing = dict(evm=dict(start_ns=1, end_ns=10), solana=dict(start_ns=9, end_ns=15))
         self.assertEqual(joint.check_window(timing), 1)

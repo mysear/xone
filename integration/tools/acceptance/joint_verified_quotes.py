@@ -27,6 +27,24 @@ def save(path, obj):
     path.write_text(json.dumps(obj, sort_keys=True, allow_nan=False) + '\n')
 
 
+def check_worker_file(harness, pin):
+    worker = harness.with_name('xone-evm-worker')
+    require(not worker.is_symlink() and worker.is_file() and os.access(worker, os.X_OK)
+            and digest(worker.read_bytes()) == pin, 'JOINT_WORKER_FILE')
+
+
+def check_worker_quote(quote, pin):
+    quality = quote['quality']
+    ranking = quality['costRanking']
+    selected = ranking['selectedExecution']
+    candidates = ranking['candidateExecutions']
+    require(quote['planHash'] == ranking['selectedPlanHash'] and candidates.get(quote['planHash']) == selected,
+            'JOINT_WORKER_SELECTION')
+    records = [selected, quote['costs']['sourceEvidence'], quality['orderedExecution']['costs']['sourceEvidence'],
+               ranking['sharedDagComparison']['shared']['execution'], *candidates.values()]
+    require(all(record.get('workerHash') == pin for record in records), 'JOINT_WORKER_EVIDENCE')
+
+
 @contextmanager
 def started(command, cwd, env, ready, log):
     with log.open('xb') as stream, subprocess.Popen(command, cwd=cwd, env=env,
@@ -171,7 +189,7 @@ def check_sbf_pair(cold, repeat, reference):
             and cold['verification']['evidenceId'] != repeat['verification']['evidenceId'], 'JOINT_SBF_REUSE')
 
 
-def exercise(info, source, report, state_root, kind, out):
+def exercise(info, source, report, state_root, kind, out, worker_sha256):
     from ordered_split_http import (audit_execution_binding, audit_shared_window, audit_verified_identity,
                                     check_cached_quote, digest as commitment)
 
@@ -197,6 +215,10 @@ def exercise(info, source, report, state_root, kind, out):
     audit_execution_binding(evm, fast['evm'], report['binding']['pools'])
     proof = http(info, f"/internal/quotes/{verified['quoteId']}/evidence")['quote_verification_evidence']
     save(out / 'evm-proof.json', proof)
+    if worker_sha256 is not None:
+        require(proof.get('workerHash') == worker_sha256, 'JOINT_WORKER_PROOF')
+        for wave_quotes in (cold, repeat, fast):
+            check_worker_quote(wave_quotes['evm'], worker_sha256)
     unified = requests['evm'].copy()
     unified['mode'] = unified.pop('kind')
     audit_verified_identity(unified, verified, proof, report)
@@ -237,9 +259,11 @@ def run_kind(args, kind, out):
                               XONE_SHARED_RPC_REFRESH='1', XONE_ALLOCATION_EVALUATIONS='4',
                               XONE_NATIVE_VALUATION_CONFIG=str(prices), XONE_CANDIDATE_COST_MAX_PLANS='16',
                               XONE_QUOTE_TTL_MS='60000')
+                if args.worker_sha256 is not None:
+                    config['XONE_JOINT_EVM_WORKER_SHA256'] = args.worker_sha256
                 ready = root / 'info.json'
                 with started([args.harness, ready], ROOT, config, ready, out / 'router.log') as (router, info):
-                    result, quote = exercise(info, source, report, state_root, kind, out)
+                    result, quote = exercise(info, source, report, state_root, kind, out, args.worker_sha256)
                     require(router.poll() is None and proc.poll() is None, 'JOINT_EARLY_EXIT')
                     result.update(router_pid=router.pid, provider_pid=proc.pid)
                     save(provider / 'quote.json', quote)
@@ -254,11 +278,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for flag in ('harness', 'node', 'bank', 'provider', 'output'):
         parser.add_argument('--' + flag, type=lambda s: Path(s).resolve(), required=True)
+    parser.add_argument('--worker-sha256', help='Expected SHA-256 of xone-evm-worker beside the harness')
     args = parser.parse_args()
     out = args.output
     out.mkdir(mode=0o700, parents=True, exist_ok=False)
     sources = {k: getattr(args, k) for k in ('harness', 'node', 'bank', 'provider')}
     hashes = {name: digest(path.read_bytes()) for name, path in sources.items()}
+    if args.worker_sha256 is not None:
+        check_worker_file(args.harness, args.worker_sha256)
+        hashes['evm_worker'] = args.worker_sha256
     result = dict(scope='LOCAL_CONTROLLED_GETH_SBF_QUOTES', mainnet_verified=False, production_ready=False,
                   passed=False, input_sha256=hashes, cases=[])
     save(out / 'report.json', result)
@@ -266,6 +294,8 @@ def main():
         result['cases'].append(run_kind(args, kind, out / kind.lower()))
         save(out / 'report.json', result)
     require(all(digest(path.read_bytes()) == hashes[k] for k, path in sources.items()), 'JOINT_INPUT_CHANGED')
+    if args.worker_sha256 is not None:
+        check_worker_file(args.harness, args.worker_sha256)
     result['latency_ns'] = {}
     for phase in ('cold', 'repeat', 'fast'):
         times = sorted(t['elapsed_ns'] for c in result['cases'] for t in c[phase]['timing'].values())
