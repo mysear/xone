@@ -21,7 +21,7 @@ import urllib.request
 import managed_v2_scheduled_shared_projection as projection
 import managed_v2_scheduled_smoke as single
 import managed_v2_multi_smoke as multi
-from bank_grid_parity import CALLER as SOLANA_CALLER, RECIPIENT as SOLANA_RECIPIENT
+from smoke import fixture_quote_request
 
 ROOT=projection.ROOT
 OUT=ROOT/'integration/artifacts/local'
@@ -180,9 +180,7 @@ def request_for(order):
 
 
 def unrelated_solana_quote(http,actor,reference):
-    # A/B are the local fixture's mint labels. Wallets must be Solana public keys.
-    request=dict(chainKey='solana:localnet',kind='EXACT_IN',sellToken='A',buyToken='B',sellAmount='10003',
-                 caller=SOLANA_CALLER,recipient=SOLANA_RECIPIENT,slippageBps=50,verification='FAST',constraints={'maxHops':1})
+    request=fixture_quote_request('solana:localnet',max_hops=1)
     code,q=http(actor,'/v1/quote',request)
     require(code==200,('unrelated Solana quote failed',code,q))
     require(q['chainKey']==request['chainKey'] and q['snapshotRef']==reference and not q.get('estimateOnly')

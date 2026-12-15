@@ -19,6 +19,7 @@ from pathlib import Path
 
 import managed_v2_projection as projection
 import curve_crypto_smoke as base
+from smoke import fixture_quote_request
 
 ROOT = projection.ROOT
 OUT = ROOT / 'integration/artifacts/local'
@@ -407,9 +408,7 @@ def run():
                     for actor in ('router1', 'router2'):
                         base.await_condition(lambda: status(actor)[0] == 503, 'invalid Managed source stayed ready: ' + fault)
                         projection.require(status(actor, 'solana:localnet')[0] == 200, 'unrelated Solana scope withdrawn')
-                        code, unrelated = base.http(url(actor) + '/v1/quote', token, dict(chainKey='solana:localnet',
-                            kind='EXACT_IN', sellToken='A', buyToken='B', sellAmount='10003', caller='A', recipient='B',
-                            slippageBps=50, verification='FAST'))
+                        code, unrelated = base.http(url(actor) + '/v1/quote', token, fixture_quote_request('solana:localnet'))
                         projection.require(code == 200 and unrelated['verification']['level'] == 'INDICATIVE'
                                            and int(unrelated['grossBuyAmount']) > 0, 'unrelated Solana quote failed')
                     chain.select(1)

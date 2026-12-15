@@ -5,23 +5,38 @@ import json
 from pathlib import Path
 import sys
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 ROOT=Path(__file__).resolve().parents[4]
 sys.path.insert(0,str(ROOT/'integration/tools/acceptance'))
 
 
+SOLANA_WALLETS=('9SNtBf6xU8NtKksWQcw4pHqhNguzuc5jvjg68gzTQmso','4pKpaEbYfLmCba11Zz9o1V2Ter2FR1mdoeaQ1abjqXxE')
+
+
+class FixtureQuoteTests(unittest.TestCase):
+    def test_local_wallets_are_distinct_from_fixture_tokens(self):
+        import smoke
+        for chain,actor,recipient in [('evm:31337',f'0x{1:040x}',f'0x{2:040x}'),
+                                      ('solana:localnet',*SOLANA_WALLETS)]:
+            with self.subTest(chain=chain):
+                expected=dict(chainKey=chain,kind='EXACT_IN',sellToken='A',buyToken='B',sellAmount='10003',
+                              caller=actor,recipient=recipient,slippageBps=50,verification='FAST')
+                limited=smoke.fixture_quote_request(chain,max_hops=1)
+                self.assertEqual(limited,dict(expected,constraints={'maxHops':1}))
+                self.assertEqual(smoke.fixture_quote_request(chain),expected)
+        self.assertEqual(smoke.fixture_quote_request('evm:31337','C')['buyToken'],'C')
+
+
 class SolanaIsolationTests(unittest.TestCase):
     def test_fault_probe_uses_addressed_localnet_quote_for_the_ready_snapshot(self):
-        import smoke
         from managed_v2_scheduled_shared_smoke import unrelated_solana_quote
         baseline=json.loads((ROOT/'integration/test/solana/baseline.json').read_bytes())
         reference=baseline['reference']
         pool=baseline['pools'][0]
-        with patch.object(smoke,'http',return_value=(200,{})):
-            request,_=smoke.quote('http://localhost','token','solana:localnet',pool['token1'])
-        self.assertEqual(request['sellToken'],pool['token0'])
-        request['constraints']={'maxHops':1}
+        request=dict(chainKey=reference['block']['chain_key'],kind='EXACT_IN',sellToken=pool['token0'],
+                     buyToken=pool['token1'],sellAmount='10003',caller=SOLANA_WALLETS[0],recipient=SOLANA_WALLETS[1],
+                     slippageBps=50,verification='FAST',constraints={'maxHops':1})
         quote=dict(chainKey='solana:localnet',snapshotRef=reference,verification={'level':'INDICATIVE'},
                    grossBuyAmount='42',quoteId='solana-quote')
         http=Mock(return_value=(200,quote))

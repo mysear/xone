@@ -13,10 +13,7 @@ CHECKS=['normal-finalized-rpc-postgres-kafka-two-routers','complete-original-pac
 def require(ok,message):
  if not ok:raise ValueError(message)
 def sha(b):return hashlib.sha256(b).hexdigest()
-def b58(raw):
- alphabet='123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';n=int.from_bytes(raw,'big');out=''
- while n:out=alphabet[n%58]+out;n//=58
- return '1'*(len(raw)-len(raw.lstrip(b'\0')))+out
+from orca_adaptive_smoke import AdaptiveBankRPC,adaptive_quote_request,b58,wire
 def initial():return {'passed':False,'state':'RUNNING','verified':False,'production_ready':False,'all_requested_features_complete':False,'trust':'SYNTHETIC_RPC_ORIGINAL_PACK_NOT_SBF_TRANSACTION','checks':[]}
 def write(v):
  OUT.mkdir(parents=True,exist_ok=True);tmp=TARGET.with_name(TARGET.name+'.'+secrets.token_hex(6)+'.tmp')
@@ -27,7 +24,7 @@ from infrastructure import Infrastructure,port
 from configuration import config_for,save_config,service_command,sample_for
 from kafka_smoke import wait
 from reorg_smoke import await_condition
-from smoke import wait_scope
+from smoke import fixture_quote_request,wait_scope
 def http(url,token,body=None):
  request=urllib.request.Request(url,data=None if body is None else json.dumps(body).encode(),headers={'Authorization':'Bearer '+token,'Content-Type':'application/json'})
  try:
@@ -36,10 +33,10 @@ def http(url,token,body=None):
 from curve_ng_smoke import bootstrap_snapshot
 from weighted_evidence import runtime_fingerprint,snapshot_inputs
 from orca_adaptive_dynamic_fixture import corpus,clean_config,pool,CLOCK
-spec=importlib.util.spec_from_file_location('adaptive_wire',ROOT/'integration/tools/ci/orca-adaptive-dynamic-wire-golden.py');wire=importlib.util.module_from_spec(spec);spec.loader.exec_module(wire)
-class Chain:
+class Chain(AdaptiveBankRPC):
  def __init__(self):
-  self.document=corpus();self.scenarios=[self.document['scenarios'][0],self.document['scenarios'][3]];self.lock=threading.RLock();self.head=900000;self.phase=0;self.bad=None;self.reads=0;self.blocks=0;self.advance(0)
+  super().__init__()
+  self.document=corpus();self.scenarios=[self.document['scenarios'][0],self.document['scenarios'][3]];self.phase=0;self.bad=None;self.advance(0)
  def advance(self,phase=None,fault=None):
   with self.lock:
    phase=self.phase if phase is None else phase;require(0<=phase<5,'unknown replay phase');require(fault is None or fault in FAULTS,'unknown fault');self.head+=1;self.phase=phase;self.bad=fault;self.items=[];self.accounts={}
@@ -52,40 +49,37 @@ class Chain:
      if key in self.accounts:require(self.accounts[key]==a,'shared account conflicts between pools')
      self.accounts[key]=a
    times={i['pool']['orca_whirlpool']['bank_unix_timestamp']for i in self.items};require(len(times)==1,'bank timestamps differ');self.timestamp=times.pop()
- def advance_recovery(self):
-  self.advance(4)
+   self.record_block()
+ def advance_recovery(self,fault=None):
+  self.advance(4,fault)
   for item in self.items:
    params=copy.deepcopy(item['trade']['params']);params.update(amount='200',sqrt_price_limit='0')
    item['trade']={'params':params,'expected':{'status':'fulfilled'}}
- def block(self,slot):return {'blockTime':self.timestamp,'blockhash':b58(hashlib.sha256(f'adaptive/{slot}'.encode()).digest()),'previousBlockhash':b58(hashlib.sha256(f'adaptive/{slot-1}'.encode()).digest()),'parentSlot':slot-1}
- def rpc(self,method,args):
-  with self.lock:
-   if method=='getGenesisHash':return 'localnet'
-   if method=='getBlock':require(args[0]==self.head and args[1]['commitment']=='finalized','unfinalized/wrong slot block');self.blocks+=1;return self.block(self.head)
-   require(method=='getMultipleAccounts','unexpected RPC '+method);require(args[1]['commitment']=='finalized'and args[1]['encoding']=='base64'and 'minContextSlot'not in args[1],'account read is not original finalized current bank');require(set(args[0])==set().union(*[self.required(i)for i in self.items]),'account source set differs');values=[]
-   for key in args[0]:
-    a=copy.deepcopy(self.accounts.get(key));require(a is not None,'missing required account');d=bytearray(base64.b64decode(a['data'][0]));s=self.items[0]['pool']['orca_whirlpool'];p=self.items[0]['pool'];bad=self.bad
-    if key==s['oracle']:
-     if bad=='oracle-owner':a['owner']='11111111111111111111111111111111'
-     elif bad=='oracle-binding':d[8:40]=wire.pubkey(p['token0'])
-     elif bad=='oracle-length':d.pop()
-     elif bad=='trade-gate':d[40:48]=(self.timestamp+1).to_bytes(8,'little')
-     elif bad=='future-reference':d[82:90]=(self.timestamp+1).to_bytes(8,'little')
-    if key==p['pool_id']:
-     if bad=='tier-seed':d[43:45]=s['tick_spacing'].to_bytes(2,'little')
-     elif bad=='reward-control':d[269+128+64]=1
-     elif bad=='reward-vault':d[301:333]=bytes(32)
-     elif bad=='uninitialized-reward-growth':d[269+256+112:269+256+128]=(1).to_bytes(16,'little')
-    if key==s['programdata']and bad=='program-code':d[-1]^=1
-    if key=='TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA'and bad=='token-code':d[-1]^=1
-    if key==s['tick_arrays'][0]['address']:
-     if bad=='dynamic-bitmap':d[44]^=1
-     elif bad=='dynamic-truncated':d.pop()
-     elif bad=='dynamic-trailing':d.append(1)
-     elif bad=='array-discriminator':d[:8]=hashlib.sha256(b'account:unknown-array').digest()[:8]
-    if key==CLOCK and bad=='clock-slot':d[:8]=(self.head+1).to_bytes(8,'little')
-    a['data'][0]=base64.b64encode(d).decode();values.append(a)
-   self.reads+=1;return {'context':{'slot':self.head},'value':values}
+ def account_values(self,keys):
+  values=[]
+  for key in keys:
+   a=copy.deepcopy(self.accounts.get(key));require(a is not None,'missing required account');d=bytearray(base64.b64decode(a['data'][0]));s=self.items[0]['pool']['orca_whirlpool'];p=self.items[0]['pool'];bad=self.bad
+   if key==s['oracle']:
+    if bad=='oracle-owner':a['owner']='11111111111111111111111111111111'
+    elif bad=='oracle-binding':d[8:40]=wire.pubkey(p['token0'])
+    elif bad=='oracle-length':d.pop()
+    elif bad=='trade-gate':d[40:48]=(self.timestamp+1).to_bytes(8,'little')
+    elif bad=='future-reference':d[82:90]=(self.timestamp+1).to_bytes(8,'little')
+   if key==p['pool_id']:
+    if bad=='tier-seed':d[43:45]=s['tick_spacing'].to_bytes(2,'little')
+    elif bad=='reward-control':d[269+128+64]=1
+    elif bad=='reward-vault':d[301:333]=bytes(32)
+    elif bad=='uninitialized-reward-growth':d[269+256+112:269+256+128]=(1).to_bytes(16,'little')
+   if key==s['programdata']and bad=='program-code':d[-1]^=1
+   if key=='TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA'and bad=='token-code':d[-1]^=1
+   if key==s['tick_arrays'][0]['address']:
+    if bad=='dynamic-bitmap':d[44]^=1
+    elif bad=='dynamic-truncated':d.pop()
+    elif bad=='dynamic-trailing':d.append(1)
+    elif bad=='array-discriminator':d[:8]=hashlib.sha256(b'account:unknown-array').digest()[:8]
+   if key==CLOCK and bad=='clock-slot':d[:8]=(self.head+1).to_bytes(8,'little')
+   a['data'][0]=base64.b64encode(d).decode();values.append(a)
+  return values
  def required(self,item):
   p=item['pool'];s=p['orca_whirlpool'];return set(item['config']['accounts'])|{s['program_id'],s['programdata'],s['oracle'],CLOCK,'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA'}|{a['address']for a in s['tick_arrays']}
  def provider(self):
@@ -143,7 +137,7 @@ def run():
     expected=subprocess.run(['protoc','-I',str(ROOT/'common/protoc/proto'),'--encode=dex.v1.OnlineSnapshot',str(ROOT/'common/protoc/proto/dex/v1/state.proto')],input=wire.encode(s).encode(),capture_output=True,check=True).stdout;require(bootstrap_snapshot(raw)==expected,'live independent protobuf changed Oracle/reserved/ticks');return s
    def quote(actor,item):
     nonlocal native_steps
-    p=item['pool'];t=item['trade'];left=t['params']['a_to_b'];request={'chainKey':'solana:localnet','kind':'EXACT_IN','sellToken':p['token0'if left else'token1'],'buyToken':p['token1'if left else'token0'],'sellAmount':t['params']['amount'],'caller':p['token0'],'recipient':p['token1'],'slippageBps':50,'verification':'FAST'};code,q=http(base(actor)+'/v1/quote',token,request)
+    t=item['trade'];request=adaptive_quote_request(item);code,q=http(base(actor)+'/v1/quote',token,request)
     if t['expected']['status']=='native_rejected':require(code in [400,404]and 'quoteId'not in q,('native failure produced quote',code,q));return None,request
     require(code==200,('adaptive quote failed',code,q,item['original_slot']));native_steps+=replay_plan(q,request,chain.items,native);require(q['snapshotRef']==owner()['reference']and q['verification']['level']=='INDICATIVE','adaptive stale or overstated');require(set(q['quality']['candidateScope'])=={i['pool']['pool_id']for i in chain.items},'adaptive candidate scope incomplete');return q,request
    try:
@@ -160,9 +154,10 @@ def run():
        else:success+=1
     report['checks']+=CHECKS[:5];chain.advance_recovery();old=complete()['reference']['online_generation']
     for fault in FAULTS:
-     chain.advance_recovery();chain.bad=fault
+     chain.advance_recovery(fault)
      for actor in ['router1','router2']:
-      await_condition(lambda:status(actor)[0]==503,'bad adaptive scope stayed ready');code,q=http(base(actor)+'/v1/quote',token,{'chainKey':'evm:31337','kind':'EXACT_IN','sellToken':'A','buyToken':'B','sellAmount':'10003','caller':'A','recipient':'B','slippageBps':50,'verification':'FAST'});require(code==200 and q['verification']['level']=='INDICATIVE'and int(q['grossBuyAmount'])>0,'unrelated EVM quote failed')
+      await_condition(lambda:status(actor)[0]==503,'bad adaptive scope stayed ready');code,q=http(base(actor)+'/v1/quote',token,fixture_quote_request('evm:31337'));require(code==200 and q['verification']['level']=='INDICATIVE'and int(q['grossBuyAmount'])>0,'unrelated EVM quote failed')
+     require(chain.last_fault_read==(chain.head,fault),'fault did not return a corrupted account: '+fault)
      chain.advance_recovery();s=complete();require(s['reference']['online_generation']>old,'adaptive recovery reused generation');old=s['reference']['online_generation'];quote('router1',chain.items[0]);report['checks'].append('scope-withdraw-and-new-generation:'+fault)
     report['checks'].append('unrelated-evm-quotes-remain-ready');stop('router2');start('router2');wait(base('router2')+'/health/live');wait_scope(base('router2'),token,'solana:localnet');complete();quote('router2',chain.items[0]);report['checks'].append('router-restart-restores-complete-adaptive-bank')
     for actor in ['router1','router2']:

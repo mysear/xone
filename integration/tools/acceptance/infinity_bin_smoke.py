@@ -24,7 +24,7 @@ from configuration import config_for,save_config,service_command,sample_for
 from receipt_reference import EMPTY_ROOT,SINGLE_EMPTY_ROOT,SINGLE_EMPTY_FIELDS
 from kafka_smoke import wait
 from reorg_smoke import await_condition
-from smoke import wait_scope
+from smoke import fixture_quote_request,wait_scope
 from curve_ng_smoke import bootstrap_snapshot
 from weighted_evidence import runtime_fingerprint,snapshot_inputs
 from infinity_bin_fixture import corpus,project
@@ -147,7 +147,7 @@ def run():
     for fault in FAULTS:
      chain.advance(fault=fault)
      for actor in ['router1','router2']:
-      await_condition(lambda:status(actor)[0]==503,'bad Bin source remained ready');code,v=http(base(actor)+'/v1/quote',token,{'chainKey':'solana:localnet','kind':'EXACT_IN','sellToken':'A','buyToken':'B','sellAmount':'10003','caller':'A','recipient':'B','slippageBps':50,'verification':'FAST'});require(code==200 and v['verification']['level']=='INDICATIVE'and int(v['grossBuyAmount'])>0,'unrelated Solana quote failed')
+      await_condition(lambda:status(actor)[0]==503,'bad Bin source remained ready');code,v=http(base(actor)+'/v1/quote',token,fixture_quote_request('solana:localnet'));require(code==200 and v['verification']['level']=='INDICATIVE'and int(v['grossBuyAmount'])>0,'unrelated Solana quote failed')
      chain.advance(fault=None);s=complete();require(s['reference']['online_generation']>old,'Bin recovery reused generation');old=s['reference']['online_generation'];quote('router1','10000',True);report['checks'].append('scope-withdraw-and-new-generation:'+fault)
     report['checks'].append('unrelated-solana-quote-remains-ready');stop('router2');start('router2');wait(base('router2')+'/health/live');wait_scope(base('router2'),token,'evm:31337');complete();quote('router2','10000',False);report['checks'].append('router-restart-restores-bin-tree-bank')
     for actor in ['router1','router2']:

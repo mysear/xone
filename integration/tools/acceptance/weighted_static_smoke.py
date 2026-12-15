@@ -8,11 +8,12 @@ from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 import copy,hashlib,json,secrets,subprocess,tempfile,threading,time
 from infrastructure import ROOT,Infrastructure,port
 from configuration import config_for,save_config,service_command,sample_for
-from receipt_reference import EMPTY_ROOT,SINGLE_EMPTY_ROOT,SINGLE_EMPTY_FIELDS
+from receipt_reference import SINGLE_EMPTY_FIELDS
+from weighted_smoke import GENESIS,WeightedHeaders
 from kafka_smoke import wait
 from reorg_smoke import await_condition
-from smoke import http,wait_scope
-OUT=ROOT/'integration/artifacts/local';E=10**18;GENESIS='0x'+'99'*32
+from smoke import fixture_quote_request,http,wait_scope
+OUT=ROOT/'integration/artifacts/local';E=10**18
 NAMES=['static-99-1','static-80-20','static-37-63','static-thirds','static-min-plus-one','static-equal']
 DECIMALS=[(18,18),(18,6),(6,18),(18,18),(18,6),(6,18)]
 WEIGHTS=[990000000000000000,800000000000000000,370000000000000000,333333333333333333,10000000000000001,500000000000000000]
@@ -33,13 +34,9 @@ def reference_case(index,zero):
  c=next(c for c in load_golden()['cases'] if c['pool']['weighted']['weight0']==p['weighted']['weight0'] and c['pool']['reserve0']==p['reserve0'] and c['pool']['reserve1']==p['reserve1'] and c['pool']['weighted']['scaling0']==p['weighted']['scaling0'] and c['pool']['weighted']['scaling1']==p['weighted']['scaling1'] and c['pool']['fee_numerator']==p['fee_numerator'] and c['input']==amount and c['zero_for_one']==zero)
  return amount,c['expected']['amount_out']
 
-class Chain:
+class Chain(WeightedHeaders):
  def __init__(self):
-  self.head=100;self.timestamp=int(time.time());self.branch=0;self.fork_at=101;self.bad=None;self.pinned=0;self.receipts=0;self.catalog=[profile(n)[0] for n in NAMES];self.original=copy.deepcopy(self.catalog)
- def advance(self,bad=None):self.bad=bad;self.head+=1;self.timestamp=int(time.time())
- def block(self,n):
-  def h(v):return '0x'+hashlib.sha256(f'weighted/{self.branch if v>=self.fork_at else 0}/{v}'.encode()).hexdigest()
-  return {'number':hex(n),'hash':GENESIS if n==0 else h(n),'parentHash':h(max(0,n-1)),'timestamp':hex(self.timestamp),'receiptsRoot':SINGLE_EMPTY_ROOT if n else EMPTY_ROOT,'transactions':[] if n==0 else ['0x'+hashlib.sha256(('tx/'+h(n)).encode()).hexdigest()]}
+  super().__init__();self.pinned=0;self.receipts=0;self.catalog=[profile(n)[0] for n in NAMES];self.original=copy.deepcopy(self.catalog)
  def provider(self):
   chain=self
   class Handler(BaseHTTPRequestHandler):
@@ -89,11 +86,12 @@ def validate_quote(status,value,p,amount,expected,reference,ids):
 PROCESS_CHECKS=['six-static-pools-asymmetric-endpoint-fractional-equal-weights-both-directions-in-two-replicas','typed-weight-scale-vault-token-identity-cross-public-wire','sequential-shared-pool-both-direction-complete-postbalances-match-original-onSwap','reorg-republishes-whole-weighted-scope','memory-router-restart-restores-exact-full-owner-snapshot']+['unsupported-'+b+'-revokes-whole-evm-and-restores-new-generation' for b in ['weight','scale','decimals','manager','managed','cash','specialization','registration','pool-pause','vault-pause','token-code']]+['large-head-gap-invalid-weighted-dependency-revokes-old-scope-before-reanchor','static-profile-refuses-verified-and-build-api-in-both-replicas']
 
 def run():
- chain=Chain();servers=[chain.provider(),chain.provider()];processes={};logs={};report={'passed':False,'production_ready':False,'protocol':'balancer-v2-weighted2-static','trust':'SYNTHETIC_RPC_NOT_DEPLOYMENT_PROOF','checks':[]}
+ servers=[];processes={};logs={};report={'passed':False,'production_ready':False,'protocol':'balancer-v2-weighted2-static','trust':'SYNTHETIC_RPC_NOT_DEPLOYMENT_PROOF','checks':[]}
  try:
   with Infrastructure() as infra,tempfile.TemporaryDirectory(prefix='xone-weighted-static-') as folder:
    root=Path(folder);token=secrets.token_urlsafe(32);names={'go':'chain-parser-go','rust':'chain-parser-rust','router1':'dex-router','router2':'dex-router'};ports={a:port() for a in names};configs={};sources=[f'http://127.0.0.1:{ports[a]}' for a in ['go','rust']]
-   chain.timestamp=int(time.time())
+   chain=Chain()
+   for _ in range(2):servers.append(chain.provider())
    for a,name in names.items():
     c=config_for(name,root/a,token,ports[a]);c['journal'].update(transport='kafka',source_urls=sources,poll_interval_ms=100,request_timeout_ms=15000);c['journal']['kafka'].update(brokers=[infra.broker],topics={'evm:31337':'canonical.evm-31337.v1','solana:localnet':'canonical.solana-localnet.v1'},replica_id=a,transaction_timeout_ms=4000);c['control'].update(backend='disabled' if name=='dex-router' else 'postgres',dsn_file='' if name=='dex-router' else str(infra.dsnfile),instance_id=a,lease_ttl_ms=30000,renewal_ms=1000,min_commit_remaining_ms=7000);c['startup']['max_baseline_age_ms']=180000
     if a=='go':c['chains'][0].update(genesis_hash=GENESIS,confirmation_tag='latest',auto_reorg_window=4,rpc_urls=[f'http://127.0.0.1:{s.server_port}' for s in servers],pools=[profile(n)[1] for n in NAMES])
@@ -121,7 +119,7 @@ def run():
     ref=owner()['reference']
     for a in ['router1','router2']:await_condition(lambda:status(a)[1].get('snapshot_ref')==ref,'replica bank not synchronized')
    def solana_healthy(a):
-    c,v=http(base(a)+'/v1/quote',token,{'chainKey':'solana:localnet','kind':'EXACT_IN','sellToken':'A','buyToken':'B','sellAmount':'10003','caller':'A','recipient':'B','slippageBps':50,'verification':'FAST'})
+    c,v=http(base(a)+'/v1/quote',token,fixture_quote_request('solana:localnet'))
     require(c==200 and v['verification']['level']=='INDICATIVE' and v['consumedIn']=='10003' and int(v['grossBuyAmount'])>0,'unaffected solana scope unhealthy')
    try:
     for a in ['go','rust']:start(a);wait(base(a)+'/health/ready')
@@ -147,7 +145,7 @@ def run():
      await_condition(lambda:status('go')[1].get('snapshot_ref',{}).get('online_generation',0)>old['onlineGeneration'],'qualified recovery generation');synced()
      for a in ['router1','router2']:check(a,0)
      report['checks'].append('unsupported-'+fault+'-revokes-whole-evm-and-restores-new-generation')
-    old=check('router1',0);chain.head+=200;chain.bad='manager';chain.timestamp=int(time.time())
+    old=check('router1',0);chain.advance('manager',count=200)
     for a in ['router1','router2']:await_condition(lambda:status(a)[0]==503,'large-gap failed reanchor left remote scope ready');solana_healthy(a)
     chain.bad=None
     await_condition(lambda:status('go')[1].get('snapshot_ref',{}).get('online_generation',0)>old['onlineGeneration'],'large-gap qualified generation');synced()

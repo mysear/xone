@@ -24,7 +24,7 @@ from infrastructure import Infrastructure,port
 from configuration import config_for,save_config,service_command,sample_for
 from kafka_smoke import wait
 from reorg_smoke import await_condition
-from smoke import http,wait_scope
+from smoke import fixture_quote_request,http,wait_scope
 from weighted_evidence import runtime_fingerprint,snapshot_inputs
 from curve_ng_smoke import bootstrap_snapshot
 spec=importlib.util.spec_from_file_location('wire',ROOT/'integration/tools/ci/curve-crypto-wire-golden.py');wire=importlib.util.module_from_spec(spec);spec.loader.exec_module(wire)
@@ -169,7 +169,7 @@ def run(bank_factory=NativeBank,on_simulation=None):
                     for actor in ['router1','router2']:
                         await_condition(lambda:status(actor)[0]==503,'corrupt native source remained ready')
                         code,result=http(base(actor)+'/v1/quotes/'+quotes[actor]['quoteId']+'/simulate',token,{},timeout=35);require(code==409 and result.get('error')=='SNAPSHOT_REORGED',('revoked quote rejection differs',code,result))
-                        code,sol=http(base(actor)+'/v1/quote',token,dict(chainKey='solana:localnet',kind='EXACT_IN',sellToken='A',buyToken='B',sellAmount='10003',caller='A',recipient='B',slippageBps=50,verification='FAST'));require(code==200 and sol['verification']['level']=='INDICATIVE','unrelated Solana quote withdrawn')
+                        code,sol=http(base(actor)+'/v1/quote',token,fixture_quote_request('solana:localnet'));require(code==200 and sol['verification']['level']=='INDICATIVE','unrelated Solana quote withdrawn')
                     bank.set_fault(None)
                     await_condition(lambda:status('go')[1].get('ready')is True,'native owner did not recover')
                     source=synced();require(source['reference']['online_generation']>generation,'native recovery reused generation');generation=source['reference']['online_generation']

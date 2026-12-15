@@ -36,12 +36,17 @@ def wait_scope(base,token,chain):
   if status==200 and body.get('ready'):return
   time.sleep(.05)
  raise RuntimeError('Chain quote scope was not ready: '+chain)
-def quote(base,token,chain='evm:31337',buy='C'):
+def fixture_quote_request(chain,buy='B',*,max_hops=None):
+ # A/B/C label fixture tokens. The caller and recipient are chain-specific wallets.
  if chain.startswith('solana:'):
   caller,recipient='9SNtBf6xU8NtKksWQcw4pHqhNguzuc5jvjg68gzTQmso','4pKpaEbYfLmCba11Zz9o1V2Ter2FR1mdoeaQ1abjqXxE'
  else:
   caller,recipient='0x0000000000000000000000000000000000000001','0x0000000000000000000000000000000000000002'
  body={'chainKey':chain,'kind':'EXACT_IN','sellToken':'A','buyToken':buy,'sellAmount':'10003','caller':caller,'recipient':recipient,'slippageBps':50,'verification':'FAST'}
+ if max_hops is not None:body['constraints']={'maxHops':max_hops}
+ return body
+def quote(base,token,chain='evm:31337',buy='C'):
+ body=fixture_quote_request(chain,buy)
  status,result=http(base+'/v1/quote',token,body)
  assert status==200,(chain,status,result)
  return body,result

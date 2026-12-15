@@ -21,7 +21,7 @@ from configuration import config_for,save_config,service_command,sample_for
 from receipt_reference import EMPTY_ROOT,SINGLE_EMPTY_ROOT,SINGLE_EMPTY_FIELDS
 from kafka_smoke import wait
 from reorg_smoke import await_condition
-from smoke import http,wait_scope
+from smoke import fixture_quote_request,http,wait_scope
 from curve_ng_smoke import bootstrap_snapshot
 from weighted_evidence import runtime_fingerprint,snapshot_inputs
 spec=importlib.util.spec_from_file_location('crypto_wire',ROOT/'integration/tools/ci/curve-crypto-wire-golden.py');wire=importlib.util.module_from_spec(spec);spec.loader.exec_module(wire)
@@ -137,7 +137,7 @@ def run(chain_factory=Chain,faults=FAULTS,log_prefix="curve-crypto",recovery_pha
     for fault in faults:
      chain.advance(fault=fault)
      for actor in ['router1','router2']:
-      await_condition(lambda:status(actor)[0]==503,'invalid Crypto source stayed ready');require(status(actor,'solana:localnet')[0]==200,'unrelated Solana scope withdrawn');code,sol=http(base(actor)+'/v1/quote',token,{'chainKey':'solana:localnet','kind':'EXACT_IN','sellToken':'A','buyToken':'B','sellAmount':'10003','caller':'A','recipient':'B','slippageBps':50,'verification':'FAST'});require(code==200 and sol['verification']['level']=='INDICATIVE' and int(sol['grossBuyAmount'])>0,'unrelated Solana quote failed')
+      await_condition(lambda:status(actor)[0]==503,'invalid Crypto source stayed ready');require(status(actor,'solana:localnet')[0]==200,'unrelated Solana scope withdrawn');code,sol=http(base(actor)+'/v1/quote',token,fixture_quote_request('solana:localnet'));require(code==200 and sol['verification']['level']=='INDICATIVE' and int(sol['grossBuyAmount'])>0,'unrelated Solana quote failed')
      chain.advance(fault=None);s=complete_bank();require(s['reference']['online_generation']>before,'recovery reused old generation');before=s['reference']['online_generation'];quote('router1',chain.items[0]);report['checks'].append('scope-withdraw-and-new-generation:'+fault)
     report['checks'].append('unrelated-solana-quotes-survive-crypto-withdrawal')
     stop('router2');start('router2');wait(base('router2')+'/health/live');wait_scope(base('router2'),token,'evm:31337');complete_bank();quote('router2',chain.items[0]);report['checks'].append('router-restart-restores-complete-crypto-bank')

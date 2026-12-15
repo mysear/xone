@@ -24,6 +24,7 @@ import urllib.request
 sys.dont_write_bytecode = True
 import managed_v2_catalog as catalog
 import managed_v2_smoke as single
+from smoke import fixture_quote_request
 
 base = single.base
 projection = single.projection
@@ -494,8 +495,7 @@ def run_scope(scope, report):
 
             def solana_still_quotes(actor):
                 require(status(actor, 'solana:localnet')[0] == 200, 'unrelated Solana readiness withdrawn')
-                code, q = http(actor, '/v1/quote', dict(chainKey='solana:localnet', kind='EXACT_IN', sellToken='A', buyToken='B',
-                    sellAmount='10003', caller='A', recipient='B', slippageBps=50, verification='FAST', constraints={'maxHops': 1}))
+                code, q = http(actor, '/v1/quote', fixture_quote_request('solana:localnet', max_hops=1))
                 require(code == 200 and q['verification']['level'] == 'INDICATIVE' and int(q['grossBuyAmount']) > 0,
                         'unrelated Solana actual API quote failed')
                 return dict(actor=actor, request_chain='solana:localnet', quote=q)
