@@ -59,6 +59,7 @@ pub(super) fn publish(quality: &mut Value) {
             "SHARED_REFINEMENT_DEADLINE",
             quality["sharedRefinementDeadlineHit"] == true,
         ),
+        ("FEE_PROBE_PATH_LIMIT", probe_reason == "PROBE_PATH_LIMIT"),
         (
             "SIMULATION_LIMIT",
             probe_reason == "PROBE_PLAN_LIMIT"

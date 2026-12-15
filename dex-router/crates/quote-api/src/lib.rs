@@ -987,7 +987,7 @@ impl Api {
                     })
                 };
                 let candidate_cutoff = crate::state_policy::candidate_refinement_cutoff(deadline);
-                let mut pruning = candidate_costs::Pruning::default();
+                let mut pruning = candidate_costs::Pruning::for_model(cost_model.as_ref());
                 let candidates = xone_routing::search_with_candidate_costs(
                     &worker_view.graph,
                     &worker_view.pools,
@@ -1036,6 +1036,10 @@ impl Api {
                         },
                     ),
                 )?;
+                pruning.observe_search_limits(
+                    candidates.fee_probe_path_limit_hit,
+                    candidates.fee_probe_deadline_hit,
+                );
                 let context = match pinned_context {
                     Some(context) => context,
                     None => make_context()?,

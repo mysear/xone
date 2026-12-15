@@ -300,6 +300,7 @@ fn calculate_inner(
                     "optionalEvidenceDeadlineHit": evidence_deadline_hit,
                     "candidateSearch": {
                         "strategy": xone_routing::EXACT_IN_SEARCH_STRATEGY,
+                        "executionFeePruning": candidate_costs::Pruning::default().disclosure(false),
                         "retainedPaths": candidates.candidates.len(),
                         "budgetExhausted": candidates.budget_exhausted,
                         "poolLimitHit": candidates.pool_limit_hit,
@@ -437,6 +438,7 @@ fn calculate_inner(
                     "optionalEvidenceDeadlineHit": evidence_deadline_hit,
                     "candidateSearch": {
                         "strategy": xone_routing::exact_out::SEARCH_STRATEGY,
+                        "executionFeePruning": candidate_costs::Pruning::default().disclosure(true),
                         "retainedPaths": candidates.candidates.len(),
                         "budgetExhausted": candidates.budget_exhausted,
                         "poolLimitHit": candidates.pool_limit_hit,

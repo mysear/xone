@@ -67,7 +67,7 @@ impl Api {
     }
 }
 
-const SEARCH_POLICY_VERSION: &str = "quote-search-policy/209";
+const SEARCH_POLICY_VERSION: &str = "quote-search-policy/210";
 const CANDIDATE_RESERVE_DIVISOR: u32 = 2;
 const ALLOCATION_RESERVE_DIVISOR: u32 = 4;
 const EVIDENCE_RESERVE_DIVISOR: u32 = 2;
@@ -119,6 +119,9 @@ pub(super) fn search_policy_limits(config: &xone_config::ConfigSnapshot) -> Valu
         "solanaCandidateCostAttemptTimeoutMs": candidate_costs::fee_attempt_timeout_ms(&config.simulation, true),
     });
     limits["policyVersion"] = SEARCH_POLICY_VERSION.into();
+    limits["maxFeeProbePaths"] = xone_routing::MAX_FEE_PROBE_PATHS.into();
+    limits["feeProbePlanDivisor"] = candidate_costs::FEE_PROBE_PLAN_DIVISOR.into();
+    limits["feeProbeTimeDivisor"] = candidate_costs::FEE_PROBE_TIME_DIVISOR.into();
     limits["v3ActiveSharedSplit"] = json!({
         "scope": "SHARED_PREFIX_OR_SUFFIX_WITH_UNISWAP_V3_OR_PANCAKE_V3",
         "policy": "ACTIVE_LIQUIDITY_EQUAL_MARGINAL_BOTH_ORDERS_AND_NEIGHBORS_THEN_RESERVE_BOUND",
@@ -182,6 +185,8 @@ pub(super) fn search_policy_limits(config: &xone_config::ConfigSnapshot) -> Valu
     });
     limits["offGridPendingScope"] = "QUEUED_UNEVALUATED_PLANS_ONLY".into();
     limits["capacityOrderPolicy"] = "ONE_REJECTED_EQUAL_PAIR_RETRY_PRESERVING_GRID_BUDGET".into();
+    limits["maxIndependentGridParts"] = xone_optimizer::MAX_INDEPENDENT_GRID_PARTS.into();
+    limits["minIndependentGridEvaluations"] = xone_optimizer::MIN_INDEPENDENT_GRID_EVALUATIONS.into();
     limits["maxIndependentGridReplays"] = xone_optimizer::MAX_INDEPENDENT_GRID_REPLAYS.into();
     limits["independentGridReplayPolicy"] = xone_optimizer::INDEPENDENT_GRID_REPLAY_POLICY.into();
     limits["solanaAtomicPacketAdmission"] =

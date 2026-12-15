@@ -25,7 +25,7 @@ use xone_state_replica::QuoteView;
 
 mod shared_baseline;
 mod pruning;
-pub(super) use pruning::Pruning;
+pub(super) use pruning::{Pruning, FEE_PROBE_PLAN_DIVISOR, FEE_PROBE_TIME_DIVISOR};
 mod solana_baseline;
 #[cfg(test)]
 mod busy_regression;

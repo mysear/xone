@@ -295,8 +295,14 @@ class QuoteWindowTest(unittest.TestCase):
             (207, strategies, TAIL_PROBES, grid_strategies, grid_probes),
             (208, grid_strategies, grid_probes, strategies, TAIL_PROBES),
             (209, grid_strategies, grid_probes, strategies, TAIL_PROBES),
+            (210, grid_strategies, grid_probes, strategies, TAIL_PROBES),
         ):
             limits["policyVersion"] = f"quote-search-policy/{revision}"
+            if revision == 210:
+                limits.update(maxFeeProbePaths=32, feeProbePlanDivisor=2, feeProbeTimeDivisor=4,
+                              maxIndependentGridParts=32, minIndependentGridEvaluations=3)
+                quality["candidateSearch"]["executionFeePruning"] = dict(
+                    reason="NO_COMPARABLE_EXECUTION_MODEL", paths=32, pathsLowerBound=False, simulationAttempts=0)
             for direction, kind in enumerate(("EXACT_IN", "EXACT_OUT")):
                 self.quote["kind"] = kind
                 quality["candidateSearch"]["strategy"] = expected[direction]
@@ -305,11 +311,11 @@ class QuoteWindowTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "candidate pair probe"):
                     joint.audit_shared_search(self.quote)
                 limits["candidatePairProbePolicy"] = probes
-                limits["finalCandidateRetentionPolicy"] = gross if revision == 209 else priced
+                limits["finalCandidateRetentionPolicy"] = gross if revision >= 209 else priced
                 commit(*expected)
                 with self.assertRaisesRegex(ValueError, "invalid direct retention policy"):
                     joint.audit_shared_search(self.quote)
-                limits["finalCandidateRetentionPolicy"] = priced if revision == 209 else gross
+                limits["finalCandidateRetentionPolicy"] = priced if revision >= 209 else gross
                 quality["candidateSearch"]["strategy"] = wrong[direction]
                 commit(*wrong)
                 with self.assertRaisesRegex(ValueError, "search policy commitment"):
@@ -321,6 +327,36 @@ class QuoteWindowTest(unittest.TestCase):
         commit(*grid_strategies)
         with self.assertRaisesRegex(ValueError, "invalid direct retention policy"):
             joint.audit_shared_search(self.quote)
+
+    def test_bounded_fee_probe_disclosure(self):
+        limits = dict(policyVersion="quote-search-policy/210", maxFeeProbePaths=32,
+                      feeProbePlanDivisor=2, feeProbeTimeDivisor=4,
+                      maxIndependentGridParts=32, minIndependentGridEvaluations=3)
+        probe = dict(reason="PROBE_PATH_LIMIT", paths=33, pathsLowerBound=True, simulationAttempts=0)
+        quality = dict(candidateSearch=dict(executionFeePruning=probe), budgetExhausted=True,
+                       budgetReasons=["FEE_PROBE_PATH_LIMIT"])
+        quote = dict(searchPolicyLimits=limits, quality=quality)
+        joint.audit_bounded_search(quote)
+        for mutation in (dict(paths=32), dict(paths=34), dict(paths=33.0), dict(pathsLowerBound=False),
+                         dict(pathsLowerBound=1), dict(simulationAttempts=1), dict(simulationAttempts=False),
+                         dict(reason="NO_COMPARABLE_EXECUTION_MODEL")):
+            quality["candidateSearch"]["executionFeePruning"] = {**probe, **mutation}
+            with self.subTest(mutation=mutation), self.assertRaises(ValueError):
+                joint.audit_bounded_search(quote)
+        quality["candidateSearch"]["executionFeePruning"] = probe
+        quality["budgetReasons"] = []
+        quality["budgetExhausted"] = False
+        with self.assertRaisesRegex(ValueError, "budget mismatch"):
+            joint.audit_bounded_search(quote)
+        probe["reason"] = "NO_COMPARABLE_EXECUTION_MODEL"
+        joint.audit_bounded_search(quote)
+        for key in limits.keys() - {"policyVersion"}:
+            for version in (209, 210):
+                changed = dict(policyVersion=f"quote-search-policy/{version}", **{key: limits[key]})
+                if version == 210:
+                    changed = {k: v for k, v in limits.items() if k != key}
+                with self.subTest(key=key, version=version), self.assertRaisesRegex(ValueError, key):
+                    joint.audit_bounded_search(dict(quote, searchPolicyLimits=changed))
 
     def test_verified_alternate_on_large_graph_without_published_paths(self):
         request = dict(chainKey="evm:1", caller="alice", recipient="bob", sellToken="A", buyToken="B",

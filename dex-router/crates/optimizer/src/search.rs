@@ -25,7 +25,7 @@ pub const MAX_V3_ACTIVE_SHARED_PROPOSALS: usize = 4;
 pub const MAX_V3_ROUNDING_BOUNDARIES: usize = 4;
 pub const MAX_V3_ROUNDING_PROPOSALS: usize = 2;
 pub const MAX_SPLITS: usize = xone_routing::MAX_SPLIT_PATHS;
-pub(super) const MAX_INDEPENDENT_GRID_PARTS: usize = 32;
+pub const MAX_INDEPENDENT_GRID_PARTS: usize = 32;
 pub const EXACT_IN_GRID_PREFIXES_PER_CELL: usize = 4;
 pub const MAX_LOCAL_SPLIT_ROUTE_REPLACEMENTS: usize = 32;
 pub const MAX_LOCAL_SPLIT_ORDER_SWAPS: usize = MAX_SPLITS * (MAX_SPLITS - 1) / 2;
@@ -40,7 +40,7 @@ pub const MAX_SHARED_CURVE_PAIRS: usize = 4;
 pub const MAX_SHARED_INTEGER_PLANS: usize = 4096;
 pub const EARLY_SPLIT_REFINEMENT_EVALUATION_DIVISOR: usize = 4;
 // A grid split needs at least two shard probes and one complete replay.
-pub(super) const MIN_INDEPENDENT_GRID_EVALUATIONS: usize = 3;
+pub const MIN_INDEPENDENT_GRID_EVALUATIONS: usize = 3;
 pub const GRID_ADMISSION_EVALUATION_DIVISOR: usize = 2;
 pub const MAX_INDEPENDENT_GRID_REPLAYS: usize = 4;
 pub const INDEPENDENT_GRID_REPLAY_POLICY: &str = "UNTRIED_ORDERED_PLANS_WITH_ADMISSION_ALTERNATIVES";

@@ -74,6 +74,53 @@ fn final_limit_search(
 }
 
 #[test]
+fn oversized_fee_batch_preserves_gross_winners_in_both_directions() {
+    let pools: Vec<_> = (0..=xone_routing::MAX_FEE_PROBE_PATHS)
+        .map(|i| {
+            let mut p = pool(u8::try_from(10 + i).unwrap(), SELL, BUY, 1_000_000 + i as u64 * 1000);
+            p.v2.as_mut().unwrap().factory = format!("0x{:040x}", 250 + i);
+            p
+        })
+        .collect();
+    let graph = Graph::build(&pools).unwrap();
+    let budget = Budget {
+        max_candidates: 1,
+        split_parts: 1,
+        max_hops: 1,
+        max_expansions: 256,
+    };
+    let execution = || SearchExecution {
+        max_pools_per_hop: None,
+        control: None,
+        funds: Some(FUNDS),
+    };
+    let cutoff = Instant::now() + Duration::from_secs(10);
+    let amount = Amount(10_000u64.into());
+    let sell = xone_routing::search_with_candidate_costs(
+        &graph, &pools, (SELL, BUY), &amount, budget, execution(), cutoff, |_| None,
+        &mut |_| panic!("oversized ExactIn fee batch"),
+    )
+    .unwrap();
+    let buy = exact_out::search_with_candidate_costs(
+        &graph, &pools, (SELL, BUY), (&amount, &Amount(20_000u64.into())),
+        budget, execution(), cutoff, |_| None,
+        &mut |_| panic!("oversized ExactOut fee batch"),
+    )
+    .unwrap();
+    assert!(sell.fee_probe_path_limit_hit && !sell.fee_probe_deadline_hit);
+    assert!(buy.fee_probe_path_limit_hit && !buy.fee_probe_deadline_hit);
+    let best = &pools.last().unwrap().pool_id;
+    assert_eq!(&sell.candidates[0].edges[0].pool_id, best);
+    assert_eq!(&buy.candidates[0].edges[0].pool_id, best);
+
+    let plain = xone_routing::search_with_refinement_cutoff(
+        &graph, &pools, (SELL, BUY), &amount, budget, execution(), cutoff,
+    )
+    .unwrap();
+    assert!(!plain.fee_probe_path_limit_hit && !plain.fee_probe_deadline_hit);
+}
+
+#[test]
 fn exact_in_before_pruning_prices_full_paths_only_and_keeps_gross_fallback() {
     let mut pools = vec![
         pool(10, SELL, BUY, 1_020_000),

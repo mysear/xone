@@ -154,8 +154,19 @@ class EvmCommitmentTest(unittest.TestCase):
         self.assertEqual(q, self.grid['rows'][0]['response'])
         original = limits['policyVersion']
         revision = int(original.split('/')[1])
-        versions = range(200, 210)
+        versions = range(200, 211)
         if revision in versions:
+            bounded_limits = dict(maxFeeProbePaths=32, feeProbePlanDivisor=2, feeProbeTimeDivisor=4,
+                                  maxIndependentGridParts=32, minIndependentGridEvaluations=3)
+            for key, value in bounded_limits.items():
+                limits[key] = value + 1 if revision >= 210 else value
+                sign()
+                with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
+                    verify(grid, self.cap, self.cap_sha, self.vm)
+                if revision >= 210:
+                    limits[key] = value
+                else:
+                    del limits[key]
             # Use valid limits for the other version to isolate the strategy
             # mismatch, even when all downstream commitments are rebuilt.
             probes = limits['candidatePairProbePolicy']
@@ -255,11 +266,20 @@ class EvmCommitmentTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'baseMixedV3Split'):
                 verify(grid, self.cap, self.cap_sha, self.vm)
             for other in versions:
-                # /203–207 share one strategy pair, /208–209 share the next.
+                # /203–207 share one strategy pair, /208–210 share the next.
                 if (other == revision or (203 <= other <= 207 and 203 <= revision <= 207)
                         or (other >= 208 and revision >= 208)):
                     continue
                 limits['policyVersion'] = f'quote-search-policy/{other}'
+                candidate = q['quality']['candidateSearch']
+                if other >= 210:
+                    limits.update(bounded_limits)
+                    candidate['executionFeePruning'] = dict(reason='NOT_PROBED', paths=0, pathsLowerBound=False,
+                                                             simulationAttempts=0)
+                else:
+                    for key in bounded_limits:
+                        limits.pop(key, None)
+                    candidate.get('executionFeePruning', {}).pop('pathsLowerBound', None)
                 limits['finalCandidateRetentionPolicy'] = priced if other >= 209 else gross
                 limits['candidatePairProbePolicy'] = edges if other >= 208 else tails if other >= 203 else legacy
                 limits['v3FeeRounding'] = active_rounding if other >= 205 else legacy_rounding
@@ -280,6 +300,7 @@ class EvmCommitmentTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'search policy'):
                     verify(grid, self.cap, self.cap_sha, self.vm)
             limits.clear()
+            q['quality'] = deepcopy(self.grid['rows'][0]['response']['quality'])
             limits.update(self.grid['rows'][0]['response']['searchPolicyLimits'])
             limits['candidatePairProbePolicy'] = edges if probes == tails else tails
             sign()

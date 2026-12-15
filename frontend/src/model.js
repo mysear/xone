@@ -40,6 +40,7 @@ const budgetLabels = new Map([
   ['SHARED_BRANCH_LIMIT', '共享分支评估上限'],
   ['SHARED_DAG_INTEGER_LIMIT', '共享路径图整数枚举上限'],
   ['SHARED_DAG_REFINEMENT_LIMIT', '共享路径图精调上限'],
+  ['FEE_PROBE_PATH_LIMIT', '费用探测路线数量上限'],
   ['SIMULATION_LIMIT', '成本模拟次数上限'],
   ['SIMULATION_BUSY', '成本模拟资源繁忙'],
   ['SBF_SIMULATION_BUSY', 'Solana 成本模拟资源繁忙'],

@@ -13,6 +13,14 @@ test('quote budgets preserve Router order, unknown codes and candidate counts', 
   assert.equal(quoteBudgetText(undefined), '');
 });
 
+test('fee probe overflow reports a route limit without claiming a simulation attempt', () => {
+  const quality = {
+    budgetExhausted:true, budgetReasons:['FEE_PROBE_PATH_LIMIT'],
+    candidateSearch:{executionFeePruning:{reason:'PROBE_PATH_LIMIT', paths:33, pathsLowerBound:true, simulationAttempts:0}},
+  };
+  assert.equal(quoteBudgetText(quality), '费用探测路线数量上限');
+});
+
 for (const [code, label] of [
   ['SIMULATION_BUSY', '成本模拟资源繁忙'],
   ['SBF_SIMULATION_BUSY', 'Solana 成本模拟资源繁忙'],

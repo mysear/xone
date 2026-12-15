@@ -1,5 +1,6 @@
 mod bpt_wallets;
 mod gas_ranking;
+pub use gas_ranking::MAX_FEE_PROBE_PATHS;
 #[cfg(test)]
 mod graph_storage;
 mod storage;
@@ -491,6 +492,8 @@ impl Budget {
     }
 }
 pub struct SearchResult {
+    pub fee_probe_path_limit_hit: bool,
+    pub fee_probe_deadline_hit: bool,
     pub excluded_pools: BTreeMap<String, String>,
     pub candidate_limit_dropped: usize,
     pub search_work_limit_hit: bool,
@@ -1432,26 +1435,23 @@ fn reserve_direct_fill<T>(
     edges: impl Fn(&T) -> &[Edge],
     full: impl Fn(&T) -> bool,
     compare: impl Fn(&T, &T) -> std::cmp::Ordering,
-) {
+) -> Option<usize> {
     if remaining == 0
         || candidates.len() <= remaining
         || fallback.is_none_or(|path| path.len() == 1)
     {
-        return;
+        return None;
     }
     let direct = |candidate: &T| edges(candidate).len() == 1 && full(candidate);
     // Shard ranking can put a shallow direct pool ahead of a better whole
     // fill. Prefer the first ranked direct on equal whole-order amounts.
-    let Some((best, _)) = candidates
+    let (best, _) = candidates
         .iter()
         .enumerate()
         .filter(|(_, candidate)| direct(candidate))
-        .min_by(|(_, a), (_, b)| compare(a, b))
-    else {
-        return;
-    };
+        .min_by(|(_, a), (_, b)| compare(a, b))?;
     if best < remaining {
-        return;
+        return Some(best);
     }
     let kept = &candidates[..remaining];
     let replaceable = |candidate: &T| !cover.contains_key(edges(candidate));
@@ -1463,10 +1463,9 @@ fn reserve_direct_fill<T>(
         .filter(|(_, candidate)| direct(candidate) && replaceable(candidate))
         .max_by(|(_, a), (_, b)| compare(a, b))
         .map(|(index, _)| index)
-        .or_else(|| kept.iter().rposition(replaceable));
-    if let Some(slot) = slot {
-        candidates.swap(slot, best);
-    }
+        .or_else(|| kept.iter().rposition(replaceable))?;
+    candidates.swap(slot, best);
+    Some(slot)
 }
 
 #[test]
@@ -1491,7 +1490,7 @@ fn direct_reservation_preserves_seed_and_ignores_unfundable_probes() {
     let cover = BTreeMap::from([(candidates[2].0.clone(), "40".parse().unwrap())]);
     let reserve = |remaining: usize, whole: &[Edge]| {
         let mut rows = candidates.clone();
-        reserve_direct_fill(
+        let _ = reserve_direct_fill(
             &mut rows,
             remaining,
             Some(whole),
@@ -1517,7 +1516,7 @@ fn direct_reservation_preserves_seed_and_ignores_unfundable_probes() {
     let reserve_two = |second_cost, cover: &BTreeMap<Vec<Edge>, Amount>| {
         let mut rows = [candidates[4].clone(), candidates[0].clone(), candidates[5].clone()];
         rows[2].1 = Some(second_cost);
-        reserve_direct_fill(
+        let _ = reserve_direct_fill(
             &mut rows,
             2,
             Some(&fallback),
@@ -3520,13 +3519,17 @@ fn search_candidates_inner(
     }
     execution.check_deadline()?;
     let mut ranking = gas_ranking::Ranking::default();
-    if let Some(costs) = costs {
-        if refinement.is_some_and(|limits| Instant::now() < limits.cutoff)
-            && gas_ranking::would_prune(&found, budget, &execution, false, |p| &p.0.edges)?
-        {
-            let full: Vec<_> = found.iter()
-                .filter(|p| p.0.amount_in == *input).map(|p| &p.0).collect();
-            ranking = gas_ranking::rank(&full, costs, |q| &q.edges, |q| &q.amount_out, false)?;
+    if let (Some(costs), Some(limits)) = (costs, refinement) {
+        if gas_ranking::would_prune(&found, budget, &execution, false, |p| &p.0.edges)? {
+            ranking = gas_ranking::rank(
+                found.iter().map(|p| (p.0.amount_in == *input).then_some(&p.0)),
+                costs,
+                |q| &q.edges,
+                |q| &q.amount_out,
+                false,
+                &execution,
+                limits.cutoff,
+            )?;
             execution.check_deadline()?;
         }
     }
@@ -3695,7 +3698,7 @@ fn search_candidates_inner(
                 }
             }
         }
-        reserve_direct_fill(
+        let direct_slot = reserve_direct_fill(
             &mut found,
             remaining,
             fallback.as_ref().map(|(_, full)| full.0.edges.as_slice()),
@@ -3705,7 +3708,7 @@ fn search_candidates_inner(
             |a, b| ranking.compare(&a.0.edges, &b.0.edges)
                 .then_with(|| b.0.amount_out.cmp(&a.0.amount_out)),
         );
-        ranking.reserve(&mut found, remaining, &retained_cover, |path| &path.0.edges);
+        ranking.reserve(&mut found, remaining, &retained_cover, direct_slot, |path| &path.0.edges);
         found.truncate(remaining);
         if let Some((rank, path)) = fallback {
             found.insert(rank.min(found.len()), path);
@@ -3717,6 +3720,8 @@ fn search_candidates_inner(
         retained_cover.remove(&candidate.0.edges).map(|amount| (index, amount))
     }).collect();
     Ok(SearchResult {
+        fee_probe_path_limit_hit: ranking.path_limit_hit,
+        fee_probe_deadline_hit: ranking.deadline_hit,
         excluded_pools: blocked,
         candidate_limit_dropped,
         search_work_limit_hit,

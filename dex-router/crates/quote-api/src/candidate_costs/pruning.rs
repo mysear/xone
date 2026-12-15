@@ -5,8 +5,11 @@ use xone_optimizer::{exact_out::ExactOutAllocation, AllocatedRoute, Allocation};
 use xone_routing::{exact_out::ExactOutPathQuote, PathQuote};
 
 const GROSS: &str = "GROSS_AMOUNT";
+pub(crate) const FEE_PROBE_PLAN_DIVISOR: usize = 2;
+pub(crate) const FEE_PROBE_TIME_DIVISOR: u32 = 4;
 
 pub(crate) struct Pruning {
+    comparable: bool,
     reason: &'static str,
     paths: usize,
     attempts: usize,
@@ -17,6 +20,7 @@ pub(crate) struct Pruning {
 impl Default for Pruning {
     fn default() -> Self {
         Self {
+            comparable: false,
             reason: "NOT_PROBED",
             paths: 0,
             attempts: 0,
@@ -36,10 +40,36 @@ fn capacity(max: usize, splits: usize) -> usize {
     } else {
         0
     };
-    (max / 2).min(max.saturating_sub(shared + 1))
+    (max / FEE_PROBE_PLAN_DIVISOR).min(max.saturating_sub(shared + 1))
 }
 
 impl Pruning {
+    pub(crate) fn for_model(model: Option<&Model>) -> Self {
+        Self {
+            comparable: model.is_some_and(|m| {
+                m.backend.is_some() && m.solana_api.is_none() && m.op_fee_reserves.is_none()
+            }),
+            ..Self::default()
+        }
+    }
+
+    // Routing may skip the pricing callback entirely. Only a comparable model
+    // would have spent simulation budget or benefited from retrying a timeout.
+    pub(crate) fn observe_search_limits(&mut self, path_limit_hit: bool, deadline_hit: bool) {
+        if path_limit_hit {
+            self.paths = xone_routing::MAX_FEE_PROBE_PATHS + 1;
+        }
+        if path_limit_hit || deadline_hit {
+            self.reason = if !self.comparable {
+                "NO_COMPARABLE_EXECUTION_MODEL"
+            } else if path_limit_hit {
+                "PROBE_PATH_LIMIT"
+            } else {
+                "PROBE_DEADLINE"
+            };
+        }
+    }
+
     fn observe_failure(&mut self, reason: &str) {
         self.retryable |=
             retryable_worker_absence(reason) || reason == "SIMULATION_DEADLINE_EXHAUSTED";
@@ -57,6 +87,7 @@ impl Pruning {
         json!({
             "scope":"FULL_ORDER_PATHS_BEFORE_PRUNING", "objective":objective,
             "reason":self.reason, "paths":self.paths, "simulationAttempts":self.attempts,
+            "pathsLowerBound":self.paths > xone_routing::MAX_FEE_PROBE_PATHS,
             "retryable":self.retryable || self.reason == "PROBE_DEADLINE",
             "feeUnit":if exact_out { "SELL_TOKEN_ATOMS" } else { "BUY_TOKEN_ATOMS" },
             "observations": self.fees.iter().map(|(hash, fee)|
@@ -74,9 +105,7 @@ impl Pruning {
     ) -> Result<Option<Vec<Amount>>> {
         self.paths = paths.len();
         self.reason = "NO_COMPARABLE_EXECUTION_MODEL";
-        let Some(model) = model.filter(|m| {
-            m.backend.is_some() && m.solana_api.is_none() && m.op_fee_reserves.is_none()
-        }) else {
+        let Some(model) = model.filter(|_| self.comparable) else {
             return Ok(None);
         };
         if paths.len() < 2
@@ -86,7 +115,8 @@ impl Pruning {
             return Ok(None);
         }
         let now = Instant::now();
-        let until = now + cutoff.min(model.deadline).saturating_duration_since(now) / 4;
+        let until = now
+            + cutoff.min(model.deadline).saturating_duration_since(now) / FEE_PROBE_TIME_DIVISOR;
         let mut fees = Vec::with_capacity(paths.len());
         for path in paths {
             model.check_request()?;
@@ -335,13 +365,84 @@ mod tests {
     }
 
     #[test]
+    fn skipped_fee_probes_distinguish_budget_cuts_from_ineligible_models() {
+        for exact_out in [false, true] {
+            for (comparable, limit, deadline, reason, budgets, retryable) in [
+                (
+                    true,
+                    true,
+                    false,
+                    "PROBE_PATH_LIMIT",
+                    json!(["FEE_PROBE_PATH_LIMIT"]),
+                    false,
+                ),
+                (
+                    true,
+                    false,
+                    true,
+                    "PROBE_DEADLINE",
+                    json!(["SIMULATION_DEADLINE"]),
+                    true,
+                ),
+                (
+                    false,
+                    true,
+                    false,
+                    "NO_COMPARABLE_EXECUTION_MODEL",
+                    json!([]),
+                    false,
+                ),
+                (
+                    false,
+                    false,
+                    true,
+                    "NO_COMPARABLE_EXECUTION_MODEL",
+                    json!([]),
+                    false,
+                ),
+                (true, false, false, "NOT_PROBED", json!([]), false),
+                (false, false, false, "NOT_PROBED", json!([]), false),
+            ] {
+                let mut pruning = Pruning {
+                    comparable,
+                    ..Pruning::default()
+                };
+                pruning.observe_search_limits(limit, deadline);
+                let disclosure = pruning.disclosure(exact_out);
+                assert_eq!(disclosure["reason"], reason);
+                assert_eq!(disclosure["paths"], if limit { 33 } else { 0 });
+                assert_eq!(disclosure["pathsLowerBound"], limit);
+                assert_eq!(disclosure["simulationAttempts"], 0);
+                assert_eq!(disclosure["observations"], json!([]));
+                assert_eq!(disclosure["objective"], GROSS);
+                assert_eq!(disclosure["retryable"], retryable);
+                let mut quote = json!({"quality":{
+                    "candidateSearch":{"executionFeePruning":disclosure}
+                }});
+                crate::quote_budget::publish(&mut quote["quality"]);
+                assert_eq!(quote["quality"]["budgetReasons"], budgets);
+                assert_eq!(
+                    quote["quality"]["budgetExhausted"],
+                    comparable && (limit || deadline)
+                );
+                assert_eq!(crate::state_policy::can_reuse_quote(&quote), !retryable);
+            }
+        }
+    }
+
+    #[test]
     fn absent_model_leaves_full_paths_in_gross_order() {
-        let mut pruning = Pruning::default();
+        let mut pruning = Pruning::for_model(None);
         assert!(pruning
             .prices(None, &[&1, &2], 1, Instant::now(), |_| unreachable!())
             .unwrap()
             .is_none());
         assert_eq!(pruning.disclosure(false)["objective"], GROSS);
+        assert_eq!(
+            pruning.disclosure(false)["reason"],
+            "NO_COMPARABLE_EXECUTION_MODEL"
+        );
+        assert_eq!(pruning.disclosure(false)["pathsLowerBound"], false);
         assert_eq!(pruning.disclosure(true)["simulationAttempts"], 0);
     }
 }

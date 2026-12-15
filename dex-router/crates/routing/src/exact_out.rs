@@ -70,6 +70,8 @@ impl ExactOutPathQuote {
 }
 #[derive(Clone, Debug)]
 pub struct ExactOutSearchResult {
+    pub fee_probe_path_limit_hit: bool,
+    pub fee_probe_deadline_hit: bool,
     /// Only populated when the same missing evidence blocks every possible
     /// final edge, all of which must be direct pairs of the requested tokens.
     pub missing_direct_state: Option<&'static str>,
@@ -2636,12 +2638,17 @@ fn search_candidates_inner(
     }
     execution.check_deadline()?;
     let mut ranking = crate::gas_ranking::Ranking::default();
-    if let Some(costs) = costs {
-        if !cutoff_reached(fallback.as_ref())
-            && crate::gas_ranking::would_prune(&candidates, budget, &execution, true, |p| &p.0.edges)?
-        {
-            let whole: Vec<_> = candidates.iter().filter_map(|(_, q, _)| q.as_ref()).collect();
-            ranking = crate::gas_ranking::rank(&whole, costs, |q| &q.edges, |q| &q.amount_in, true)?;
+    if let (Some(costs), Some((limits, _))) = (costs, refinement) {
+        if crate::gas_ranking::would_prune(&candidates, budget, &execution, true, |p| &p.0.edges)? {
+            ranking = crate::gas_ranking::rank(
+                candidates.iter().map(|(_, q, _)| q.as_ref()),
+                costs,
+                |q| &q.edges,
+                |q| &q.amount_in,
+                true,
+                &execution,
+                limits.cutoff,
+            )?;
             execution.check_deadline()?;
         }
     }
@@ -2917,7 +2924,7 @@ fn search_candidates_inner(
             }
         }
     }
-    crate::reserve_direct_fill(
+    let direct_slot = crate::reserve_direct_fill(
         &mut candidates,
         remaining,
         fallback.as_ref().map(|full| full.edges.as_slice()),
@@ -2926,7 +2933,7 @@ fn search_candidates_inner(
         |path| path.output_target() == output && fundable(path),
         |a, b| ranking.compare(&a.edges, &b.edges).then_with(|| a.amount_in.cmp(&b.amount_in)),
     );
-    ranking.reserve(&mut candidates, remaining, &retained_cover, |path| &path.edges);
+    ranking.reserve(&mut candidates, remaining, &retained_cover, direct_slot, |path| &path.edges);
     candidates.truncate(remaining);
     if let Some(full) = fallback {
         let rank = fallback_rank.map_or(candidates.len(), |rank| rank.min(candidates.len()));
@@ -2937,6 +2944,8 @@ fn search_candidates_inner(
     }
     execution.check_deadline()?;
     Ok(ExactOutSearchResult {
+        fee_probe_path_limit_hit: ranking.path_limit_hit,
+        fee_probe_deadline_hit: ranking.deadline_hit,
         missing_direct_state: missing_direct_state.filter(|_| {
             !conflicting_pair
                 && candidates.is_empty()

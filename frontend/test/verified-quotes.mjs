@@ -13,7 +13,31 @@ async function check(dir, kind) {
   const read = async file => JSON.parse(await readFile(join(dir, file), 'utf8'));
   const quote = parseQuoteResponse(await readFile(join(dir,'verified-quote.json'),'utf8'));
   const policy = quote.searchPolicyLimits?.policyVersion;
-  const gridEdges = policy === 'quote-search-policy/208' || policy === 'quote-search-policy/209';
+  const bounded = policy === 'quote-search-policy/210';
+  const priced = bounded || policy === 'quote-search-policy/209';
+  const gridEdges = priced || policy === 'quote-search-policy/208';
+  const boundedLimits = {maxFeeProbePaths:32, feeProbePlanDivisor:2, feeProbeTimeDivisor:4,
+    maxIndependentGridParts:32, minIndependentGridEvaluations:3};
+  for (const [key, value] of Object.entries(boundedLimits)) {
+    assert.equal(quote.searchPolicyLimits?.[key], bounded ? value : undefined, key);
+  }
+  const probe = quote.quality.candidateSearch?.executionFeePruning;
+  const hit = probe?.reason === 'PROBE_PATH_LIMIT';
+  const reasons = bounded ? quote.quality.budgetReasons : (quote.quality.budgetReasons ?? []);
+  assert.ok(Array.isArray(reasons));
+  assert.equal(hit, reasons.includes('FEE_PROBE_PATH_LIMIT'));
+  if (bounded) {
+    assert.equal(quote.quality.budgetExhausted, reasons.length > 0);
+    assert.ok(Number.isInteger(probe.paths) && probe.paths >= 0 && probe.paths <= 33);
+    assert.equal(probe.pathsLowerBound, probe.paths === 33);
+    if (probe.pathsLowerBound) {
+      assert.ok(hit || probe.reason === 'NO_COMPARABLE_EXECUTION_MODEL');
+      assert.equal(probe.simulationAttempts, 0);
+    } else assert.ok(!hit);
+  } else {
+    assert.equal(probe?.pathsLowerBound, undefined);
+    assert.ok(!hit);
+  }
   const activeShared = gridEdges || policy === 'quote-search-policy/207';
   const seeds = quote.searchPolicyLimits?.sharedCurveSeeds;
   if (activeShared || seeds !== undefined) assert.equal(seeds?.maxProposalsPerPair, activeShared ? 8 : 4);
@@ -63,7 +87,7 @@ async function check(dir, kind) {
       maxReplays:32, policy:curveSeeded ?
         'CURVE_SEEDED_ROUND_ROBIN_ADAPTIVE_INTEGER_TRANSFERS' : 'ROUND_ROBIN_ADAPTIVE_INTEGER_TRANSFERS',
     });
-    assert.equal(quote.searchPolicyLimits.finalCandidateRetentionPolicy, policy === 'quote-search-policy/209' ?
+    assert.equal(quote.searchPolicyLimits.finalCandidateRetentionPolicy, priced ?
       'FULL_COST_WHEN_COMPARABLE_WITH_GROSS_AND_SPLIT_FALLBACK' :
       'KEEP_FULL_FALLBACK_AND_SPLIT_COVER_THEN_BEST_FUNDABLE_FULL_DIRECT');
     assert.equal(quote.searchPolicyLimits.candidatePairProbePolicy, gridEdges ?
@@ -208,9 +232,12 @@ async function check(dir, kind) {
   return policy;
 }
 
+const batchPolicies = new Set();
 for (const root of roots) {
   const exactInPolicy = await check(join(root, 'exact-in'), 'EXACT_IN');
   const exactOutPolicy = await check(join(root, 'exact-out'), 'EXACT_OUT');
   assert.equal(exactInPolicy, exactOutPolicy, `mixed search policies in ${root}`);
+  batchPolicies.add(exactInPolicy);
+  assert.equal(batchPolicies.size, 1, 'mixed search policies across quote directories');
 }
 console.log(JSON.stringify(totals));

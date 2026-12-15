@@ -170,6 +170,45 @@ pub fn exact_out(
     verify(snapshot, &json!(req), &p.context, &json!(p), q, settlements)
 }
 
+fn bounded_search_matches(q: &Value, bounded: bool) -> bool {
+    let limits = &q["searchPolicyLimits"];
+    for (key, value) in [
+        ("maxFeeProbePaths", 32),
+        ("feeProbePlanDivisor", 2),
+        ("feeProbeTimeDivisor", 4),
+        ("maxIndependentGridParts", 32),
+        ("minIndependentGridEvaluations", 3),
+    ] {
+        if limits.get(key) != bounded.then_some(&json!(value)) {
+            return false;
+        }
+    }
+    let quality = &q["quality"];
+    let probe = &quality["candidateSearch"]["executionFeePruning"];
+    let hit = probe["reason"] == "PROBE_PATH_LIMIT";
+    let reasons = quality["budgetReasons"].as_array();
+    let reported =
+        reasons.is_some_and(|rows| rows.iter().any(|code| code == "FEE_PROBE_PATH_LIMIT"));
+    if hit != reported {
+        return false;
+    }
+    if !bounded {
+        return !hit && probe.get("pathsLowerBound").is_none();
+    }
+    if !reasons.is_some_and(|rows| quality["budgetExhausted"] == !rows.is_empty()) {
+        return false;
+    }
+    match probe["paths"].as_u64() {
+        Some(0..=32) => !hit && probe["pathsLowerBound"] == false,
+        Some(33) => {
+            probe["pathsLowerBound"] == true
+                && probe["simulationAttempts"].as_u64() == Some(0)
+                && (hit || probe["reason"] == "NO_COMPARABLE_EXECUTION_MODEL")
+        }
+        _ => false,
+    }
+}
+
 fn verify(
     snapshot: &Snapshot,
     req: &Value,
@@ -243,6 +282,7 @@ fn verify(
             Some("quote-search-policy/207") => 207,
             Some("quote-search-policy/208") => 208,
             Some("quote-search-policy/209") => 209,
+            Some("quote-search-policy/210") => 210,
             _ => return Err("PROJECT_SEARCH_POLICY".into()),
         };
         let (forward, reverse) = if version >= 208 {
@@ -314,6 +354,7 @@ fn verify(
         };
         let shared_cap = if version >= 207 { 8 } else { 4 };
         if *announced != strategy
+            || !bounded_search_matches(q, version >= 210)
             || limits["candidatePairProbePolicy"] != probes
             || limits.get("baseMixedV3Split") != (version >= 204).then_some(&base_mixed_v3)
             || limits.get("v3FeeRounding") != (version >= 200).then_some(&rounding)

@@ -187,7 +187,11 @@ def fetch_quote(base, token, quote, timeout):
         return response.code, value
 
 
-GRID_EDGE_POLICIES = ("quote-search-policy/208", "quote-search-policy/209")
+BOUNDED_SEARCH_POLICY = "quote-search-policy/210"
+BOUNDED_SEARCH_LIMITS = dict(maxFeeProbePaths=32, feeProbePlanDivisor=2, feeProbeTimeDivisor=4,
+                             maxIndependentGridParts=32, minIndependentGridEvaluations=3)
+PRICED_RETENTION_POLICIES = ("quote-search-policy/209", BOUNDED_SEARCH_POLICY)
+GRID_EDGE_POLICIES = ("quote-search-policy/208", *PRICED_RETENTION_POLICIES)
 ACTIVE_SHARED_POLICIES = ("quote-search-policy/207", *GRID_EDGE_POLICIES)
 ACTIVE_ROUTE_POLICIES = ("quote-search-policy/206", *ACTIVE_SHARED_POLICIES)
 ACTIVE_CENTER_POLICIES = ("quote-search-policy/205", *ACTIVE_ROUTE_POLICIES)
@@ -201,10 +205,36 @@ FEE_SEED_POLICIES = ("quote-search-policy/197", *FUNDABLE_DIRECT_POLICIES)
 COMPARISON_POLICIES = ("quote-search-policy/195", "quote-search-policy/196", *FEE_SEED_POLICIES)
 
 
+def audit_bounded_search(quote):
+    limits, quality = quote["searchPolicyLimits"], quote["quality"]
+    bounded = limits["policyVersion"] == BOUNDED_SEARCH_POLICY
+    for key, value in BOUNDED_SEARCH_LIMITS.items():
+        require(digest(limits.get(key)) == digest(value) if bounded else key not in limits, key)
+    probe = quality["candidateSearch"].get("executionFeePruning", {})
+    reasons = quality.get("budgetReasons", [])
+    require(isinstance(probe, dict) and isinstance(reasons, list), "invalid fee probe disclosure")
+    hit = probe.get("reason") == "PROBE_PATH_LIMIT"
+    require(hit == ("FEE_PROBE_PATH_LIMIT" in reasons), "fee probe budget mismatch")
+    if not bounded:
+        require(not hit and "pathsLowerBound" not in probe, "legacy fee probe limit")
+        return
+    require("budgetReasons" in quality and quality.get("budgetExhausted") is bool(reasons),
+            "fee probe budget mismatch")
+    cap = BOUNDED_SEARCH_LIMITS["maxFeeProbePaths"]
+    paths = integer(probe.get("paths"), 0, cap + 1)
+    overflow = paths > cap
+    require(probe.get("pathsLowerBound") is overflow and (not hit or overflow),
+            "invalid fee probe path lower bound")
+    if overflow:
+        require((hit or probe.get("reason") == "NO_COMPARABLE_EXECUTION_MODEL")
+                and integer(probe.get("simulationAttempts")) == 0, "invalid fee probe overflow")
+
+
 def audit_search_policy(quote):
     """Bind the revision, probe schedule and both directional strategy identifiers."""
     quality, limits = quote["quality"], quote["searchPolicyLimits"]
     version = limits["policyVersion"]
+    audit_bounded_search(quote)
     probes = ("BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_GAPS_TAILS_AND_GRID_EDGES" if version in GRID_EDGE_POLICIES
               else "BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_GAPS_AND_TAILS" if version in TAIL_PROBE_POLICIES
               else "BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_AND_GAPS")
@@ -269,7 +299,7 @@ def audit_search_policy(quote):
             strategies = {"EXACT_IN": "FORWARD_TOKEN_BEAM_V39", "EXACT_OUT": "REVERSE_TOKEN_BEAM_V64"}
         else:
             strategies = {"EXACT_IN": "FORWARD_TOKEN_BEAM_V38", "EXACT_OUT": "REVERSE_TOKEN_BEAM_V63"}
-        retention = ("FULL_COST_WHEN_COMPARABLE_WITH_GROSS_AND_SPLIT_FALLBACK" if version == "quote-search-policy/209"
+        retention = ("FULL_COST_WHEN_COMPARABLE_WITH_GROSS_AND_SPLIT_FALLBACK" if version in PRICED_RETENTION_POLICIES
                      else "KEEP_FULL_FALLBACK_AND_SPLIT_COVER_THEN_BEST_FUNDABLE_FULL_DIRECT")
         require(limits.get("finalCandidateRetentionPolicy") == retention, "invalid direct retention policy")
     elif version in ("quote-search-policy/196", "quote-search-policy/197"):

@@ -311,6 +311,66 @@ async fn tight_candidate_limit_keeps_the_full_direct_route_alongside_the_best_tw
 }
 
 #[tokio::test]
+async fn funded_quotes_disclose_capped_path_counts_without_a_simulator() {
+    let address = |n: usize| format!("0x{n:040x}");
+    for count in [32usize, 34] {
+        let mut cfg = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
+        cfg.token = "explicit-search-policy-test-credential".into();
+        cfg.config.api.quote_timeout_ms = 5000;
+        cfg.config.routing.max_candidates = 1;
+        cfg.config.routing.max_hops = 1;
+        cfg.config.routing.max_splits = 1;
+        cfg.config.routing.split_parts = 1;
+        cfg.config.routing.max_pools_per_hop = None;
+        cfg.config.routing.max_expansions = 1024;
+        let api = Api::new(cfg).unwrap();
+        let mut snapshot: Snapshot =
+            serde_json::from_str(include_str!("../../../test/fixtures/evm/baseline.json")).unwrap();
+        let mut pool = snapshot.pools[0].clone();
+        pool.token0 = address(31);
+        pool.token1 = address(32);
+        pool.reserve0 = Amount(1_000_000u64.into());
+        pool.reserve1 = pool.reserve0.clone();
+        snapshot.pools = (0..count)
+            .map(|i| {
+                let mut path = pool.clone();
+                path.pool_id = address(100 + i);
+                path
+            })
+            .collect();
+        bound_v2_snapshot::bind(&mut snapshot);
+        api.replica.install_baseline(snapshot).unwrap();
+        for exact_out in [false, true] {
+            let mut request = json!({
+                "chainKey":"evm:31337", "sellToken":address(31), "buyToken":address(32),
+                "caller":address(51), "recipient":address(52), "verification":"FAST","slippageBps":0,
+            });
+            let uri = if exact_out {
+                request["kind"] = "EXACT_OUT".into();
+                request["buyAmount"] = "100".into();
+                request["maxSellAmount"] = "1000".into();
+                "/v1/quote-exact-out"
+            } else {
+                request["kind"] = "EXACT_IN".into();
+                request["sellAmount"] = "100".into();
+                "/v1/quote"
+            };
+            let quote = call(&api, Request::post(uri), Body::from(request.to_string())).await;
+            let quality = &quote["quality"];
+            let probe = &quality["candidateSearch"]["executionFeePruning"];
+            assert_eq!(probe["reason"], "NO_COMPARABLE_EXECUTION_MODEL");
+            assert_eq!(probe["paths"], count.min(33));
+            assert_eq!(probe["pathsLowerBound"], count > 32);
+            assert_eq!(probe["simulationAttempts"], 0);
+            assert_eq!(probe["retryable"], false);
+            let reasons = quality["budgetReasons"].as_array().unwrap();
+            assert!(reasons.contains(&json!("CANDIDATE_LIMIT")));
+            assert!(!reasons.contains(&json!("FEE_PROBE_PATH_LIMIT")));
+        }
+    }
+}
+
+#[tokio::test]
 async fn quotes_and_estimates_publish_the_same_policy_and_effective_request_limits() {
     let mut config = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
     config.token = "explicit-search-policy-test-credential".into();
@@ -356,7 +416,25 @@ async fn quotes_and_estimates_publish_the_same_policy_and_effective_request_limi
                 }
                 .unwrap();
                 let limits = &quote["searchPolicyLimits"];
-                assert_eq!(limits["policyVersion"], "quote-search-policy/209");
+                assert_eq!(limits["policyVersion"], "quote-search-policy/210");
+                if !funded {
+                    let probe = &quote["quality"]["candidateSearch"]["executionFeePruning"];
+                    assert_eq!(probe["reason"], "NOT_PROBED");
+                    assert_eq!(probe["objective"], "GROSS_AMOUNT");
+                    assert_eq!(probe["paths"], 0);
+                    assert_eq!(probe["pathsLowerBound"], false);
+                    assert_eq!(probe["simulationAttempts"], 0);
+                    assert_eq!(probe["retryable"], false);
+                    assert_eq!(probe["observations"], json!([]));
+                    let unit = if exact_out { "SELL_TOKEN_ATOMS" } else { "BUY_TOKEN_ATOMS" };
+                    assert_eq!(probe["feeUnit"], unit);
+                }
+                assert_eq!(limits["maxFeeProbePaths"], 32);
+                assert_eq!(limits["feeProbePlanDivisor"], 2);
+                assert_eq!(limits["feeProbeTimeDivisor"], 4);
+                assert_eq!(limits["maxIndependentGridParts"], 32);
+                assert_eq!(limits["minIndependentGridEvaluations"], 3);
+                assert_eq!(limits["independentGridAdmissionEvaluationDivisor"], 2);
                 assert_eq!(limits["v3ActiveSharedSplit"], json!({
                     "scope": "SHARED_PREFIX_OR_SUFFIX_WITH_UNISWAP_V3_OR_PANCAKE_V3",
                     "policy": "ACTIVE_LIQUIDITY_EQUAL_MARGINAL_BOTH_ORDERS_AND_NEIGHBORS_THEN_RESERVE_BOUND",

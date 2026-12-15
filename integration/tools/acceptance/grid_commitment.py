@@ -7,6 +7,8 @@ from hashlib import sha256
 import json
 import re
 
+from joint_quote_window import BOUNDED_SEARCH_LIMITS, audit_bounded_search
+
 
 def _hash(value):
     data = json.dumps(value, sort_keys=True, separators=(',', ':'), ensure_ascii=False, allow_nan=False)
@@ -44,7 +46,7 @@ def verify_search_policy(req, q, *, profile='grid'):
     _require(req['kind'] in ('EXACT_IN', 'EXACT_OUT') and q['kind'] == req['kind'], 'quote direction')
     limits = q['searchPolicyLimits']
     version = limits['policyVersion']
-    _require(version in {f'quote-search-policy/{i}' for i in range(192, 210)}, 'search version')
+    _require(version in {f'quote-search-policy/{i}' for i in range(192, 211)}, 'search version')
     revision = int(version.split('/')[1])
     if revision >= 208:
         forward, reverse = 'FORWARD_TOKEN_BEAM_V42', 'REVERSE_TOKEN_BEAM_V67'
@@ -63,6 +65,10 @@ def verify_search_policy(req, q, *, profile='grid'):
     strategy = reverse if req['kind'] == 'EXACT_OUT' else forward
     base = dict(limits)
     del base['policyVersion']
+    audit_bounded_search(q)
+    if revision >= 210:
+        for key in BOUNDED_SEARCH_LIMITS:
+            del base[key]
     if revision >= 207:
         seeds = limits.get('sharedCurveSeeds')
         _require(isinstance(seeds, dict) and _hash(seeds.get('maxProposalsPerPair')) == _hash(8),
