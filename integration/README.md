@@ -88,6 +88,23 @@ python3.11 -B integration/tools/acceptance/live_bank_quote_parity.py "$XONE_LOCA
 
 逐请求核验读取 `initial`、`replayed`、`withdrawn`、`restarted` 四组报价。每组有三个池的 12 种单池请求和 CPMM 与 Orca 间的 4 种双跳请求。成功响应按各自的解析记录复算，停机时检查撤权。独立的重启回放把同一批请求放在一份重启快照上重算，原报价可能出自更晚的槽，只有引用完全相同才与旧 Router 对照。新入口不补造缺失请求，原固定槽 296 入口保持独立。两种本地验证均不证明主网覆盖或实际成交。
 
+对上述两个回放文件做同一 Bank 的金额和计划复验时，使用采集阶段保留的两个原始摘要。复验从归档请求各自的解析快照和指定的重启快照分别计算原生金额，核对同版本的估算与带地址计划，逐跳校验双跳路径及结算。输出文件须为新路径。
+
+```sh
+python3.11 -B integration/tools/acceptance/captured_bank_parity.py \
+  --directory "$XONE_LOCAL_BANK_REPORTS" \
+  --snapshot-sha256 "$XONE_LOCAL_BANK_SNAPSHOT_SHA256" \
+  --quotes-sha256 "$XONE_LOCAL_BANK_QUOTES_SHA256" \
+  --estimates "$out/captured_bank_grid.json" \
+  --plans "$out/captured_bank_plan_grid.json" \
+  --output "$out/captured-check.json"
+
+XONE_CAPTURED_BANK_REPORTS="$XONE_LOCAL_BANK_REPORTS" XONE_CAPTURED_BANK_GRID_DIR="$out" \
+  python3.11 -B -m unittest discover -s integration/tools/acceptance/tests -p test_captured_bank_parity.py
+```
+
+新回放测试通过单独的环境变量选择输入。运行整组测试时，`XONE_GRID_CASE_DIR` 和 `XONE_LOCAL_BANK_REPORTS` 同时设置仍会启用原固定槽 296 的计划检查。
+
 ### Solana 报价与账户采集区块核对
 
 使用本地执行 Bank 的受控 RPC。单次准备绑定同一节点，按父槽逐块核对哈希。测试对照实际读块顺序，覆盖跳槽、同秒、32 条父链接、超限、重复哈希、跨过报价槽、分叉和缺块后整次切换来源。前端用 HTTP 返回的同槽、直接父子和跨多块样本复算准备摘要，并在修改父哈希且重算外层摘要后检查拒绝行为。
