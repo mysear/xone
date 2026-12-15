@@ -169,6 +169,37 @@ pub fn exact_out(
     verify(snapshot, &json!(req), &p.context, &json!(p), q, settlements)
 }
 
+fn shared_neighborhood_matches(limits: &Value, enabled: bool) -> bool {
+    let neighborhood = json!({
+        "policy":"NEAREST_THIRD_FIRST_TWO_ALL_ORDERS_AFTER_COMPLETE_GRID",
+        "maxOrderAtoms":128,"maxIntegerPlans":4096,"radiusAtoms":3,
+        "maxProposals":294,"exactIn":true,"exactOut":true,
+    });
+    limits.get("sharedTripleNeighborhood") == enabled.then_some(&neighborhood)
+}
+
+#[test]
+fn shared_neighborhood_is_complete_and_version_bound() {
+    let mut limits = json!({});
+    assert!(shared_neighborhood_matches(&limits, false));
+    assert!(!shared_neighborhood_matches(&limits, true));
+    limits["sharedTripleNeighborhood"] = json!({
+        "policy":"NEAREST_THIRD_FIRST_TWO_ALL_ORDERS_AFTER_COMPLETE_GRID",
+        "maxOrderAtoms":128,"maxIntegerPlans":4096,"radiusAtoms":3,
+        "maxProposals":294,"exactIn":true,"exactOut":true,
+    });
+    assert!(shared_neighborhood_matches(&limits, true));
+    assert!(!shared_neighborhood_matches(&limits, false));
+    for key in limits["sharedTripleNeighborhood"].as_object().unwrap().keys() {
+        let mut changed = limits.clone();
+        let fields = changed["sharedTripleNeighborhood"].as_object_mut().unwrap();
+        fields.remove(key);
+        assert!(!shared_neighborhood_matches(&changed, true));
+    }
+    limits["sharedTripleNeighborhood"]["exactOut"] = false.into();
+    assert!(!shared_neighborhood_matches(&limits, true));
+}
+
 fn bounded_search_matches(q: &Value, bounded: bool) -> bool {
     let limits = &q["searchPolicyLimits"];
     for (key, value) in [
@@ -285,6 +316,7 @@ fn verify(
             Some("quote-search-policy/211") => 211,
             Some("quote-search-policy/212") => 212,
             Some("quote-search-policy/213") => 213,
+            Some("quote-search-policy/214") => 214,
             _ => return Err("PROJECT_SEARCH_POLICY".into()),
         };
         let (forward, reverse) = if version >= 212 {
@@ -372,6 +404,7 @@ fn verify(
             || !bounded_search_matches(q, version >= 210)
             || limits.get("exactInSharedTripleRefinement") != (version >= 213).then_some(&triple)
             || (version >= 213 && limits["maxSharedIntegerPlans"] != triple["maxIntegerPlans"])
+            || !shared_neighborhood_matches(limits, version >= 214)
             || limits.get("minIntermediateDegree") != (version >= 211).then_some(&json!(3))
             || limits["candidatePairProbePolicy"] != probes
             || limits.get("baseMixedV3Split") != (version >= 204).then_some(&base_mixed_v3)

@@ -120,7 +120,7 @@ fn splits(
     }
 }
 
-fn exhaustive(initial: &[(u64, u64)], paths: &[Path], out: bool, total: u64) -> u64 {
+fn exhaustive(initial: &[(u64, u64)], paths: &[Path], out: bool, total: u64) -> (u64, u64) {
     let mut values = Vec::new();
     let mut counts = vec![0; paths.len()];
     splits(paths, total, &mut Vec::new(), &mut |plan| {
@@ -142,16 +142,15 @@ fn exhaustive(initial: &[(u64, u64)], paths: &[Path], out: bool, total: u64) -> 
     // Ordered choices of k paths times C(total - 1, k - 1), before feasibility.
     if paths.len() == 2 {
         assert_eq!(counts, [2, 104]);
-    } else if total == 32 {
-        assert_eq!(counts, [3, 186, 2790]);
     } else {
-        assert_eq!(counts, [3, 312, 7956]);
+        assert_eq!(counts, [3, 6 * (total - 1), 3 * (total - 1) * (total - 2)]);
     }
-    if out {
+    let best = if out {
         values.into_iter().filter(|&n| n <= 1000).min().unwrap()
     } else {
         values.into_iter().max().unwrap()
-    }
+    };
+    (best, counts.iter().sum())
 }
 
 fn atoms(value: &Value) -> u64 {
@@ -223,14 +222,42 @@ fn replay(q: &Value, initial: &[(u64, u64)], paths: &[Path], out: bool, total: u
 
 #[tokio::test]
 async fn complete_diamond_exposes_candidate_loss_in_both_directions() {
-    check_graph(&PAIRS, &[(1, 53), (2, 53)], "XONE_SMALL_GRAPH_OUTPUT").await;
+    check_graph(
+        &PAIRS,
+        &[(1, 53), (2, 53)],
+        "XONE_SMALL_GRAPH_OUTPUT",
+        false,
+    )
+    .await;
+}
+
+fn three_branches() -> Vec<Pair> {
+    let mut pairs = PAIRS.to_vec();
+    pairs.extend([(32, 36, 275), (35, 36, 275)]);
+    pairs
 }
 
 #[tokio::test]
 async fn three_branches_replay_each_shared_pool_update_in_both_directions() {
-    let mut pairs = PAIRS.to_vec();
-    pairs.extend([(32, 36, 275), (35, 36, 275)]);
-    check_graph(&pairs, &[(3, 53), (3, 32)], "XONE_THREE_GRAPH_OUTPUT").await;
+    check_graph(
+        &three_branches(),
+        &[(3, 53), (3, 32)],
+        "XONE_THREE_GRAPH_OUTPUT",
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "opt-in exhaustive three-branch integer sweep with XONE_THREE_SWEEP_MAX"]
+async fn three_branch_integer_quality_sweep() {
+    // 38 is the first total with more than 4096 ordered integer plans.
+    let end = std::env::var_os("XONE_THREE_SWEEP_MAX")
+        .map(|s| s.to_str().unwrap().parse::<u64>().unwrap())
+        .unwrap_or(64);
+    assert!((38..=128).contains(&end));
+    let cases: Vec<_> = (38..=end).map(|total| (3, total)).collect();
+    check_graph(&three_branches(), &cases, "XONE_THREE_SWEEP_OUTPUT", true).await;
 }
 
 async fn timed_quote(api: &Api, uri: &str, req: &Value) -> (Value, u128) {
@@ -240,7 +267,7 @@ async fn timed_quote(api: &Api, uri: &str, req: &Value) -> (Value, u128) {
     (quote, start.elapsed().as_micros())
 }
 
-async fn check_graph(pairs: &[Pair], cases: &[(usize, u64)], variable: &str) {
+async fn check_graph(pairs: &[Pair], cases: &[(usize, u64)], variable: &str, sweep: bool) {
     let output = std::env::var_os(variable);
     let initial: Vec<_> = pairs.iter().map(|&(_, _, r)| (r, r)).collect();
     let branches = (pairs.len() - 1) / 2;
@@ -267,8 +294,8 @@ async fn check_graph(pairs: &[Pair], cases: &[(usize, u64)], variable: &str) {
     for &(cap, total) in cases {
         let mut cfg = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
         cfg.token = "explicit-full-graph-test-credential".into();
-        cfg.config.api.quote_timeout_ms = if total == 32 { 60000 } else { 10000 };
-        if total == 32 {
+        cfg.config.api.quote_timeout_ms = if total == 32 || sweep { 60000 } else { 10000 };
+        if total == 32 || sweep {
             cfg.config.routing.quote_ttl_ms = 60000;
         }
         cfg.config.routing.max_hops = 3;
@@ -279,7 +306,7 @@ async fn check_graph(pairs: &[Pair], cases: &[(usize, u64)], variable: &str) {
         // The previous search stopped at 102/103 evaluations. Leave room
         // for only a few extra probes and require explicit truncation.
         const TIGHT: usize = 105;
-        let limited = (branches == 3 && total == 53).then(|| {
+        let limited = (!sweep && branches == 3 && total == 53).then(|| {
             let mut tight = cfg.clone();
             tight.config.routing.max_allocation_evaluations = Some(TIGHT);
             let api = Api::new(tight).unwrap();
@@ -316,7 +343,7 @@ async fn check_graph(pairs: &[Pair], cases: &[(usize, u64)], variable: &str) {
                     "/v1/quote"
                 };
                 let (q, elapsed_us) = timed_quote(&api, uri, &req).await;
-                let best = exhaustive(&initial, &paths, out, total);
+                let (best, plans) = exhaustive(&initial, &paths, out, total);
                 let actual = replay(&q, &initial, &paths, out, total);
                 let used = q["routes"].as_array().unwrap().len();
                 assert!((1..=cap).contains(&used));
@@ -379,10 +406,45 @@ async fn check_graph(pairs: &[Pair], cases: &[(usize, u64)], variable: &str) {
                             json!([])
                         }
                     );
-                    assert_eq!(cut, total == 53 || (out && from == 31));
+                    if sweep {
+                        assert_eq!(
+                            q["searchPolicyLimits"]["policyVersion"],
+                            "quote-search-policy/214"
+                        );
+                        // ExactIn at 42 still misses a two-route optimum.
+                        // Policy /213 needed 58 input at 42 and returned 35 at 47.
+                        match (from, total, out) {
+                            (31, 42, false) => assert_eq!((best, actual), (32, 31)),
+                            (31, 42, true) => assert_eq!((best, actual), (55, 55)),
+                            (31, 47, false) => assert_eq!((best, actual), (36, 36)),
+                            _ => {}
+                        }
+                        let allocation = &quality["allocationSearch"];
+                        assert_eq!(allocation["maxEvaluations"], 1500);
+                        assert!(allocation["evaluations"].as_u64().unwrap() <= 1500);
+                        let claim = quality["optimalityClaim"].as_str().unwrap();
+                        let scoped = if out {
+                            matches!(
+                                claim,
+                                "MINIMUM_RAW_INPUT_WITHIN_EVALUATED_ALLOCATIONS"
+                                    | "MINIMUM_RAW_INPUT_WITHIN_EVALUATED_ORDERED_GRID"
+                            )
+                        } else {
+                            matches!(
+                                claim,
+                                "HEURISTIC_WITHIN_SCOPE"
+                                    | "MAXIMUM_RAW_OUTPUT_WITHIN_EVALUATED_ALLOCATIONS"
+                                    | "MAXIMUM_RAW_OUTPUT_WITHIN_EVALUATED_ORDERED_GRID"
+                            )
+                        };
+                        assert!(scoped, "gap={gap} claim={claim}");
+                        println!("plans={plans} claim={claim}");
+                    } else {
+                        assert_eq!(cut, total == 53 || (out && from == 31));
+                    }
                     if total == 32 {
                         assert_eq!(quality["allocationSearch"]["evaluations"], 2979);
-                    } else if !out {
+                    } else if !sweep && !out {
                         assert_eq!((best, actual, used), (40, 40, 3));
                         let (limited_q, elapsed_us) =
                             timed_quote(limited.as_ref().unwrap(), uri, &req).await;

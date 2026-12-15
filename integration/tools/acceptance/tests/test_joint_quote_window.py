@@ -303,14 +303,17 @@ class QuoteWindowTest(unittest.TestCase):
             (211, connected_strategies, grid_probes, grid_strategies, TAIL_PROBES),
             (212, shared_strategies, grid_probes, connected_strategies, TAIL_PROBES),
             (213, shared_strategies, grid_probes, connected_strategies, TAIL_PROBES),
+            (214, shared_strategies, grid_probes, connected_strategies, TAIL_PROBES),
         ):
             limits["policyVersion"] = f"quote-search-policy/{revision}"
             if revision >= 211:
                 limits["minIntermediateDegree"] = 3
             if revision >= 212:
                 limits["maxSharedIntegerPlans"] = 4096
-                if revision == 213:
+                if revision >= 213:
                     limits["exactInSharedTripleRefinement"] = joint.SHARED_TRIPLE_LIMITS
+                if revision == 214:
+                    limits["sharedTripleNeighborhood"] = joint.TRIPLE_NEIGHBORHOOD_LIMITS
                 quality.update(costRanking=dict(version="xone-cost-unavailable-ranking/1",
                                                 costAdjustmentApplied=False), allocationSearch={})
                 quality["candidateSearch"].update(candidateLimitDropped=1, droppedLabels=0,
@@ -352,7 +355,7 @@ class QuoteWindowTest(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "legacy policy claims exactInSharedTripleRefinement"):
                         joint.audit_shared_search(self.quote)
                     del limits["exactInSharedTripleRefinement"]
-                if revision == 213:
+                if revision >= 213:
                     triple = limits.pop("exactInSharedTripleRefinement")
                     commit(*expected)
                     with self.assertRaisesRegex(ValueError, "exactInSharedTripleRefinement"):
@@ -370,6 +373,24 @@ class QuoteWindowTest(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "exactInSharedTripleRefinement"):
                         joint.audit_shared_search(self.quote)
                     limits["maxSharedIntegerPlans"] = 4096
+                if revision == 213:
+                    limits["sharedTripleNeighborhood"] = joint.TRIPLE_NEIGHBORHOOD_LIMITS
+                    commit(*expected)
+                    with self.assertRaisesRegex(ValueError, "sharedTripleNeighborhood"):
+                        joint.audit_shared_search(self.quote)
+                    del limits["sharedTripleNeighborhood"]
+                if revision == 214:
+                    neighborhood = limits.pop("sharedTripleNeighborhood")
+                    commit(*expected)
+                    with self.assertRaisesRegex(ValueError, "sharedTripleNeighborhood"):
+                        joint.audit_shared_search(self.quote)
+                    for key, value in dict(policy="ANY", maxOrderAtoms=129, maxIntegerPlans=4095,
+                                           radiusAtoms=3.0, maxProposals=295, exactIn=False, exactOut=1).items():
+                        limits["sharedTripleNeighborhood"] = dict(neighborhood, **{key: value})
+                        commit(*expected)
+                        with self.subTest(field=key), self.assertRaisesRegex(ValueError, "sharedTripleNeighborhood"):
+                            joint.audit_shared_search(self.quote)
+                    limits["sharedTripleNeighborhood"] = neighborhood
         del limits["finalCandidateRetentionPolicy"]
         commit(*shared_strategies)
         with self.assertRaisesRegex(ValueError, "invalid direct retention policy"):
@@ -468,7 +489,7 @@ class QuoteWindowTest(unittest.TestCase):
                        budgetReasons=["FEE_PROBE_PATH_LIMIT"])
         quote = dict(searchPolicyLimits=limits, quality=quality)
         joint.audit_bounded_search(quote)
-        for version in (211, 212, 213):
+        for version in range(211, 215):
             for invalid in (None, 2, 3.0, True):
                 newer = dict(limits, policyVersion=f"quote-search-policy/{version}")
                 if invalid is not None:

@@ -40,6 +40,8 @@ pub const MAX_SHARED_CURVE_PAIRS: usize = 4;
 pub const MAX_SHARED_INTEGER_PLANS: usize = 4096;
 /// Two allocations, three positions for the remainder and six physical orders.
 pub const MAX_SHARED_TRIPLE_PROPOSALS: usize = 2 * 3 * 6;
+pub const SHARED_TRIPLE_RADIUS: usize = 3;
+pub const MAX_SHARED_TRIPLE_NEIGHBORS: usize = (2 * SHARED_TRIPLE_RADIUS + 1).pow(2) * 6;
 pub const EARLY_SPLIT_REFINEMENT_EVALUATION_DIVISOR: usize = 4;
 // A grid split needs at least two shard probes and one complete replay.
 pub const MIN_INDEPENDENT_GRID_EVALUATIONS: usize = 3;
@@ -158,24 +160,52 @@ fn visit_integer_splits(
 }
 
 /// Integer rounding can make a three-way split profitable even when every
-/// two-way starting point resists local improvement. Try equal thirds and
-/// move one atom into each smaller share of a 1:1:2 split. Vary the order
+/// two-way starting point resists local improvement. Vary the order
 /// independently of the amounts because earlier fills change the shared pool.
 fn visit_shared_triples(
     paths: [usize; 3],
     total: usize,
+    quantity: Quantity,
     mut visit: impl FnMut(&[(usize, BigUint)]) -> Result<bool>,
 ) -> Result<()> {
     let [a, b, c] = paths;
     let orders = [[a, b, c], [a, c, b], [b, a, c], [b, c, a], [c, a, b], [c, b, a]];
-    for share in [(total + 1) / 3, total / 4 + 1] {
-        let rest = total - 2 * share;
-        let positions = if rest == share { 1 } else { 3 };
-        for position in 0..positions {
-            for order in orders {
-                let mut plan = order.map(|index| (index, BigUint::from(share)));
-                plan[position].1 = BigUint::from(rest);
-                if !visit(&plan)? {
+    let center = (total + 1) / 3;
+    let mut tried = BTreeSet::new();
+    let mut all_orders = |amounts: [usize; 3]| -> Result<bool> {
+        if amounts.contains(&0) || !tried.insert(amounts) {
+            return Ok(true);
+        }
+        for order in orders {
+            let plan = std::array::from_fn::<_, 3, _>(|i| (order[i], BigUint::from(amounts[i])));
+            if !visit(&plan)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    };
+    // Preserve the ExactIn proposal prefix for requests with little budget.
+    if matches!(quantity, Quantity::Input) {
+        for share in [center, total / 4 + 1] {
+            for position in 0..3 {
+                let mut amounts = [share; 3];
+                amounts[position] = total - 2 * share;
+                if !all_orders(amounts)? {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    // Walk concentric squares so smaller corrections run first. The third
+    // fill receives the exact remainder, never a rounded approximation.
+    for radius in 0..=SHARED_TRIPLE_RADIUS {
+        let range = center.saturating_sub(radius)..=center + radius;
+        for first in range.clone() {
+            for second in range.clone() {
+                if first.abs_diff(center).max(second.abs_diff(center)) != radius {
+                    continue;
+                }
+                if first + second < total && !all_orders([first, second, total - first - second])? {
                     return Ok(());
                 }
             }
@@ -214,7 +244,7 @@ pub(super) fn remaining_shared_splits<'a>(
     }
     let oversized = proposal_count(count, count - following.len(), n, depth, MAX_SHARED_INTEGER_PLANS)
         > MAX_SHARED_INTEGER_PLANS;
-    if oversized && !(matches!(quantity, Quantity::Input) && count == 3 && depth == 3
+    if oversized && !(count == 3 && depth == 3
         && following.len() == 3 && n <= MAX_SHARED_PAIR_ATOMS) {
         return Ok(Vec::new());
     }
@@ -236,8 +266,8 @@ pub(super) fn remaining_shared_splits<'a>(
         Ok(plans.len() <= remaining.max_evaluations)
     };
     if oversized {
-        visit_shared_triples([eligible[0], eligible[1], eligible[2]], n, enqueue)?;
-        debug_assert!(plans.len() <= MAX_SHARED_TRIPLE_PROPOSALS);
+        visit_shared_triples([eligible[0], eligible[1], eligible[2]], n, quantity, enqueue)?;
+        debug_assert!(plans.len() <= MAX_SHARED_TRIPLE_PROPOSALS + MAX_SHARED_TRIPLE_NEIGHBORS);
         return Ok(plans);
     }
     let mut plan = Vec::with_capacity(depth);
@@ -263,7 +293,7 @@ fn shared_integer_path() -> [Edge; 1] {
 }
 
 #[test]
-fn oversized_shared_triples_refine_only_unseen_exact_input_amounts() {
+fn oversized_shared_triples_preserve_seeds_and_refine_both_quantities() {
     let shared = shared_integer_path();
     let generate = |atoms: usize, parts, quantity, budget, seen: &BTreeSet<_>| {
         remaining_shared_splits(
@@ -275,22 +305,40 @@ fn oversized_shared_triples_refine_only_unseen_exact_input_amounts() {
         ).unwrap()
     };
     let mut seen = BTreeSet::new();
-    let plans = generate(53, 4, Quantity::Input, 100, &seen);
-    assert_eq!(plans.len(), MAX_SHARED_TRIPLE_PROPOSALS);
+    let plans = generate(53, 4, Quantity::Input, 500, &seen);
+    let output = generate(53, 4, Quantity::Output, 500, &seen);
+    // The equal-third seeds overlap the square; the 1:1:2 seeds do not.
+    assert_eq!(plans.len(), MAX_SHARED_TRIPLE_NEIGHBORS + 18);
     assert_eq!(plans.iter().collect::<BTreeSet<_>>().len(), plans.len());
-    for plan in &plans {
+    for plan in &plans[..MAX_SHARED_TRIPLE_PROPOSALS] {
         assert_eq!(plan.iter().map(|p| p.0).collect::<BTreeSet<_>>(), BTreeSet::from([0, 2, 3]));
         let mut amounts = plan.iter().map(|p| p.1.to_usize().unwrap()).collect::<Vec<_>>();
         amounts.sort_unstable();
         assert!(amounts == [17, 18, 18] || amounts == [14, 14, 25]);
     }
-    assert!(generate(53, 4, Quantity::Output, 100, &seen).is_empty());
+    assert_eq!(output.len(), 294);
+    assert_eq!(output.iter().collect::<BTreeSet<_>>().len(), output.len());
+    let mut previous_radius = 0;
+    for plan in &output {
+        assert!(plans.contains(plan));
+        let amounts: Vec<_> = plan.iter().map(|p| p.1.to_usize().unwrap()).collect();
+        let radius = amounts[0].abs_diff(18).max(amounts[1].abs_diff(18));
+        assert!((previous_radius..=3).contains(&radius));
+        previous_radius = radius;
+        assert_eq!(amounts.iter().sum::<usize>(), 53);
+        assert!(amounts.iter().all(|&amount| amount > 0));
+        assert_eq!(plan.iter().map(|p| p.0).collect::<BTreeSet<_>>(), BTreeSet::from([0, 2, 3]));
+    }
     assert!(generate(MAX_SHARED_PAIR_ATOMS + 1, 4, Quantity::Input, 100, &seen).is_empty());
-    // Even thirds already appeared in the grid, leaving only the 1:1:2 refinement.
-    assert_eq!(generate(54, 3, Quantity::Input, 100, &seen).len(), 18);
+    assert!(generate(MAX_SHARED_PAIR_ATOMS + 1, 4, Quantity::Output, 100, &seen).is_empty());
+    // Exact thirds already appeared in the grid in all six orders.
+    assert_eq!(generate(54, 3, Quantity::Output, 500, &seen).len(), 288);
+    assert_eq!(generate(54, 3, Quantity::Input, 500, &seen).len(), 306);
     seen.insert(plans[0].clone());
     // Keep one pending candidate beyond the remaining evaluation budget.
     assert_eq!(generate(53, 4, Quantity::Input, 2, &seen), plans[1..4]);
+    seen.insert(output[0].clone());
+    assert_eq!(generate(53, 4, Quantity::Output, 2, &seen), output[1..4]);
 }
 
 #[test]

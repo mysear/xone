@@ -195,7 +195,12 @@ SHARED_TRIPLE_POLICY = "quote-search-policy/213"
 SHARED_TRIPLE_LIMITS = dict(scope="THREE_SPLIT_ELIGIBLE_PATHS_WITH_SHARED_STATE_ABOVE_INTEGER_PLAN_LIMIT",
                             policy="NEAR_THIRDS_AND_TWO_QUARTERS_PLUS_ONE_ALL_ORDERS_AFTER_COMPLETE_GRID",
                             maxOrderAtoms=128, maxIntegerPlans=4096, maxProposals=36)
-SHARED_V2_RETENTION_POLICIES = (SHARED_V2_RETENTION_POLICY, SHARED_TRIPLE_POLICY)
+TRIPLE_NEIGHBORHOOD_POLICY = "quote-search-policy/214"
+TRIPLE_NEIGHBORHOOD_LIMITS = dict(policy="NEAREST_THIRD_FIRST_TWO_ALL_ORDERS_AFTER_COMPLETE_GRID",
+                                  maxOrderAtoms=128, maxIntegerPlans=4096, radiusAtoms=3,
+                                  maxProposals=294, exactIn=True, exactOut=True)
+SHARED_TRIPLE_POLICIES = (SHARED_TRIPLE_POLICY, TRIPLE_NEIGHBORHOOD_POLICY)
+SHARED_V2_RETENTION_POLICIES = (SHARED_V2_RETENTION_POLICY, *SHARED_TRIPLE_POLICIES)
 CONNECTED_POLICIES = (CONNECTED_POLICY, *SHARED_V2_RETENTION_POLICIES)
 BOUNDED_SEARCH_POLICIES = ("quote-search-policy/210", *CONNECTED_POLICIES)
 BOUNDED_SEARCH_LIMITS = dict(maxFeeProbePaths=32, feeProbePlanDivisor=2, feeProbeTimeDivisor=4,
@@ -291,12 +296,15 @@ def audit_bounded_search(quote):
             "minIntermediateDegree")
     for key, value in BOUNDED_SEARCH_LIMITS.items():
         require(digest(limits.get(key)) == digest(value) if bounded else key not in limits, key)
-    if limits["policyVersion"] == SHARED_TRIPLE_POLICY:
+    if limits["policyVersion"] in SHARED_TRIPLE_POLICIES:
         require(digest(limits.get("exactInSharedTripleRefinement")) == digest(SHARED_TRIPLE_LIMITS)
                 and digest(limits.get("maxSharedIntegerPlans")) == digest(SHARED_TRIPLE_LIMITS["maxIntegerPlans"]),
                 "exactInSharedTripleRefinement")
     else:
         require("exactInSharedTripleRefinement" not in limits, "legacy policy claims exactInSharedTripleRefinement")
+    require(digest(limits.get("sharedTripleNeighborhood")) == digest(TRIPLE_NEIGHBORHOOD_LIMITS)
+            if limits["policyVersion"] == TRIPLE_NEIGHBORHOOD_POLICY else "sharedTripleNeighborhood" not in limits,
+            "sharedTripleNeighborhood")
     probe = quality["candidateSearch"].get("executionFeePruning", {})
     reasons = quality.get("budgetReasons", [])
     require(isinstance(probe, dict) and isinstance(reasons, list), "invalid fee probe disclosure")

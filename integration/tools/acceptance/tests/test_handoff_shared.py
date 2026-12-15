@@ -48,7 +48,7 @@ class DagAllocationTest(unittest.TestCase):
         quality = dict(allocationSearch=search, budgetExhausted=True, budgetReasons=['ALLOCATION_LIMIT'])
         quote = dict(quality=quality, searchPolicyLimits=limits)
         verify_dag_allocation(quote)
-        for version in (208, 209, 210, 211, 212, 213):
+        for version in range(208, 215):
             limits['policyVersion'] = f'quote-search-policy/{version}'
             with self.subTest(version=version), self.assertRaisesRegex(ValueError, 'DAG allocation limit'):
                 verify_dag_allocation(quote)

@@ -56,7 +56,7 @@ Make会使用本项目锁文件。`make check`包含格式、静态检查、测�
 
 ### 核对裁剪候选前的费用比较
 
-策略 `quote-search-policy/213` 在有地址报价的候选路径或每跳池数即将超限时，对同一快照下能独立完成整单的路径尝试比较执行费用。ExactIn 取买入量减费用后的最大值，ExactOut 取卖出量加费用后的最小值。费用用目标币的最小单位比较，不改变兑换数量、滑点或最大卖出量。拆单所需的容量路径仍受保护。
+策略 `quote-search-policy/214` 在有地址报价的候选路径或每跳池数即将超限时，对同一快照下能独立完成整单的路径尝试比较执行费用。ExactIn 取买入量减费用后的最大值，ExactOut 取卖出量加费用后的最小值。费用用目标币的最小单位比较，不改变兑换数量、滑点或最大卖出量。拆单所需的容量路径仍受保护。
 
 在 `quality.candidateSearch.executionFeePruning` 中，`reason` 为 `ALL_FULL_PATHS_PRICED` 表示该组完整路径均已计价。`observations` 按计划哈希列出费用，`simulationAttempts` 计入已有的仿真总预算。最终方案的费用依据仍见 `quality.costRanking` 和 `costs`，不能将预估费用再次扣除。
 
@@ -71,6 +71,14 @@ Make会使用本项目锁文件。`make check`包含格式、静态检查、测�
 `quote-search-policy/212` 使用正向 V44 和反向 V69。允许拆单且最终候选需要裁剪时，检查整单路径中可共用首段或尾段的 `uniswap-v2-complete` 路线。共享边必须是同一物理池、同一方向。先保护已有的整单兜底、费用优选、容量、直达、稳定池和高连接中间币，再利用剩余名额保留共享路线。即使整单兜底是直达路径，也可以保留另一对共享路线。最终金额仍须按物理池的实际执行顺序复算。
 
 `quote-search-policy/213` 沿用上述候选规则。ExactIn 完成网格和局部搜索后，若恰有三条可拆路径、允许三路执行、至少两条共享池、输入不超过 128 个原子单位，且有序整数分配数超过 4,096，优化器会在剩余预算中补试两种分配。第一种尽量均分，第二种给两路各分配输入的四分之一向下取整再加一，第三路取得余量。轮换余量位置和物理执行顺序，最多生成 36 个方案。每个新方案逐跳更新池状态，受原有评估次数和时间限制。参数见 `searchPolicyLimits.exactInSharedTripleRefinement`。该搜索不保证全局最优。
+
+`quote-search-policy/214` 保留上述 ExactIn 提案的顺序，在相同三路共享池条件下为 ExactIn 和 ExactOut 增加整数搜索。以指定数量的三分之一取最近整数为中心，前两份分别向两侧最多调整 3 个原子单位，第三份取余量。先试较小的调整，逐个检查六种执行顺序，跳过非正数、已有网格和重复分配。每个兼容结算分组最多新增 7 × 7 × 6 = 294 个候选。所有分组共用请求剩余的评估次数和时间，参数见 `searchPolicyLimits.sharedTripleNeighborhood`。该范围未覆盖所有两路和三路分配。
+
+可在 `dex-router` 目录运行以下测试。默认对 38 至 64 个原子单位逐一复算七池三路双向报价。以 `XONE_THREE_SWEEP_MAX` 指定结束金额，最高 128。设置 `XONE_THREE_SWEEP_OUTPUT` 可将快照、请求、报价、穷举最优和实际值保存到新文件。此测试放宽了请求时限，用于核对金额和披露。
+
+```sh
+cargo +1.90.0 test --offline --locked -p xone-quote-api --test search_policy three_branch_integer_quality_sweep -- --ignored --nocapture
+```
 
 ### 核对最终选中的兑换方案
 

@@ -13,7 +13,13 @@ async function check(dir, kind) {
   const read = async file => JSON.parse(await readFile(join(dir, file), 'utf8'));
   const quote = parseQuoteResponse(await readFile(join(dir,'verified-quote.json'),'utf8'));
   const policy = quote.searchPolicyLimits?.policyVersion;
-  const triple = policy === 'quote-search-policy/213';
+  const neighborhood = policy === 'quote-search-policy/214';
+  assert.deepEqual(quote.searchPolicyLimits?.sharedTripleNeighborhood, neighborhood ? {
+    policy:'NEAREST_THIRD_FIRST_TWO_ALL_ORDERS_AFTER_COMPLETE_GRID',
+    maxOrderAtoms:128, maxIntegerPlans:4096, radiusAtoms:3,
+    maxProposals:294, exactIn:true, exactOut:true,
+  } : undefined);
+  const triple = neighborhood || policy === 'quote-search-policy/213';
   if (triple) assert.equal(quote.searchPolicyLimits.maxSharedIntegerPlans, 4096);
   assert.deepEqual(quote.searchPolicyLimits?.exactInSharedTripleRefinement, triple ? {
     scope:'THREE_SPLIT_ELIGIBLE_PATHS_WITH_SHARED_STATE_ABOVE_INTEGER_PLAN_LIMIT',
