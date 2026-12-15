@@ -1191,6 +1191,25 @@ python3.11 -O -B integration/tools/acceptance/public_evm_window.py \
   --quote-binary dex-router/target/debug/dex-router
 ```
 
+### EVM 工厂双源准入与重启
+
+在 `chain-parser-go` 目录运行下面的命令。每组使用固定的主网高度、区块哈希和池创建事件。两台 RPC 分别验证候选、代码和状态，再重开本地目录复验。仅有一份成功结果时不能计入双源通过。
+
+```bash
+XONE_LFJ_MIXED_WINDOW=0 XONE_PUBLIC_EVM_FACTORY=1 go test -count=1 -timeout=45m -v ./internal/service \
+  -run '^TestPublic.*FactoryAdmission$'
+```
+
+默认来源不可用时，可用 `XONE_PUBLIC_EVM_FACTORY_RPC_<十进制链ID>` 为该链指定两个已列入测试的公开 HTTPS 地址。两个地址必须使用不同主机，以逗号分隔。可用来源见 [Go 测试](../chain-parser-go/internal/service/catalog_runtime_public_test.go) 的各用例默认值及 `factoryRPCAlternatives`。不要传入私有凭据。例如，单独复验 Polygon 时可运行以下命令。
+
+```bash
+XONE_PUBLIC_EVM_FACTORY=1 \
+XONE_PUBLIC_EVM_FACTORY_RPC_137=https://polygon.drpc.org,https://polygon.gateway.tenderly.co \
+go test -count=1 -timeout=5m -v ./internal/service -run '^TestPublicPolygonFactoryAdmission$'
+```
+
+自定义来源的子测试名按顺序为 `source-1` 和 `source-2`。用 `-run` 过滤掉部分来源或协议只适合诊断。核对顶层测试明确显示 `PASS`，不能只检查进程退出码。两个不同主机也不能证明部署在独立故障域。 `XONE_LFJ_MIXED_WINDOW=1` 只检查 Avalanche 混合窗口状态，顶层工厂验收标为跳过。
+
 ### 首批链区块解析窗口
 
 Go Parser 的 `--parser-only` 可使用下表中的固定窗口采集和重放。每次采集保留两个公开 RPC 来源的响应，核对创池回执、已发布池范围、连续提交及交易事实。V3 窗口还核对新池初始化和流动性事件。传入 `--restart-owner` 会在目标块重启 Parser、复核恢复的快照并继续处理后继块。

@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -593,12 +594,18 @@ func testCatalogPancakeLmRouter(t *testing.T, binary string, svc *Service, candi
 		case <-ticker.C:
 		}
 	}
+	var view string
 	quote := func(sell, buy, amount string) string {
+		t.Helper()
 		code, raw, err := request(router+"/v1/quote", map[string]any{
 			"chainKey": chain, "kind": "EXACT_IN", "sellToken": sell, "buyToken": buy, "sellAmount": amount,
 			"slippageBps": 50, "verification": "FAST", "constraints": map[string]int{"maxHops": 1},
 		}, true)
 		var result struct {
+			Kind     string             `json:"kind"`
+			View     string             `json:"quoteViewId"`
+			Sold     string             `json:"consumedIn"`
+			Refund   string             `json:"refund"`
 			Amount   string             `json:"grossBuyAmount"`
 			Estimate bool               `json:"estimateOnly"`
 			Ref      domain.SnapshotRef `json:"snapshotRef"`
@@ -612,11 +619,14 @@ func testCatalogPancakeLmRouter(t *testing.T, binary string, svc *Service, candi
 			} `json:"routes"`
 		}
 		if err != nil || code != http.StatusOK || json.Unmarshal(raw, &result) != nil ||
+			result.Kind != "EXACT_IN" || result.Sold != amount || result.Refund != "0" ||
+			result.View == "" || (view != "" && result.View != view) ||
 			result.Ref != snapshot || !result.Estimate || result.Amount == "" || result.Amount == "0" ||
 			len(result.Routes) != 1 || !reflect.DeepEqual(result.Routes[0].Path.Tokens, []string{sell, buy}) ||
 			len(result.Routes[0].Path.Edges) != 1 || result.Routes[0].Path.Edges[0].Pool != candidate.Pool {
 			t.Fatalf("invalid router quote %s to %s: %d %.4000s (%v)", sell, buy, code, raw, err)
 		}
+		view = result.View
 		return result.Amount
 	}
 	forward := quote(candidate.Token1, candidate.Token0, "100000000000000")
@@ -628,4 +638,51 @@ func testCatalogPancakeLmRouter(t *testing.T, binary string, svc *Service, candi
 		t.Fatalf("unexpected reverse quote: %s", reverse)
 	}
 	t.Logf("fixed block forward output %s, reverse output %s", forward, reverse)
+
+	// Independent single-tick V3 integer vectors from the fixed getters:
+	// sqrtPriceX96=3361103556515260990738334189, liquidity=1478232592574509220581187,
+	// fee=500 ppm. Round the input delta up, then gross it up by 1e6/999500
+	// with ceiling. The reverse target lies on a plateau of integer outputs.
+	checkExactOut := func(sell, buy, target string, minimum uint64, below string) {
+		t.Helper()
+		required := strconv.FormatUint(minimum, 10)
+		code, raw, err := request(router+"/v1/quote-exact-out", map[string]any{
+			"chainKey": chain, "kind": "EXACT_OUT", "sellToken": sell, "buyToken": buy,
+			"buyAmount": target, "maxSellAmount": required, "slippageBps": 0,
+			"verification": "FAST", "constraints": map[string]int{"maxHops": 1},
+		}, true)
+		var result struct {
+			Kind, SellToken, BuyToken, BuyAmount, GrossBuyAmount, MinBuyAmount string
+			RequiredSellAmount, UnusedInputBudget, OutputSurplus, QuoteViewID  string
+			EstimateOnly                                                       bool
+			SnapshotRef                                                        domain.SnapshotRef
+			Routes                                                             []struct {
+				Tokens, Amounts []string
+				Edges           []struct {
+					Pool       string `json:"pool_id"`
+					ZeroForOne *bool  `json:"zero_for_one"`
+				}
+			}
+		}
+		if err != nil || code != http.StatusOK || json.Unmarshal(raw, &result) != nil ||
+			!result.EstimateOnly || result.Kind != "EXACT_OUT" || result.SnapshotRef != snapshot ||
+			result.QuoteViewID != view || result.SellToken != sell || result.BuyToken != buy ||
+			result.BuyAmount != target || result.GrossBuyAmount != target || result.MinBuyAmount != target ||
+			result.RequiredSellAmount != required || result.UnusedInputBudget != "0" || result.OutputSurplus != "0" ||
+			len(result.Routes) != 1 || !reflect.DeepEqual(result.Routes[0].Tokens, []string{sell, buy}) ||
+			!reflect.DeepEqual(result.Routes[0].Amounts, []string{required, target}) ||
+			len(result.Routes[0].Edges) != 1 || result.Routes[0].Edges[0].Pool != candidate.Pool ||
+			result.Routes[0].Edges[0].ZeroForOne == nil || *result.Routes[0].Edges[0].ZeroForOne != (sell == candidate.Token0) {
+			t.Fatalf("invalid exact-out estimate %s to %s: %d %.4000s (%v)", sell, buy, code, raw, err)
+		}
+		if got := quote(sell, buy, required); got != target {
+			t.Fatalf("minimum input %s produced %s, want %s", required, got, target)
+		}
+		if got := quote(sell, buy, strconv.FormatUint(minimum-1, 10)); got != below {
+			t.Fatalf("one atom below minimum produced %s, want %s", got, below)
+		}
+		t.Logf("fixed block exact-out target %s requires %s, one atom less produces %s", target, required, below)
+	}
+	checkExactOut(candidate.Token1, candidate.Token0, forward, 100000000000000, "55536458068511962")
+	checkExactOut(candidate.Token0, candidate.Token1, reverse, 55536458068512276, "99900024681634")
 }

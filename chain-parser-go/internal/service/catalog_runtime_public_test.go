@@ -4,9 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -241,13 +246,179 @@ func TestPublicAvalancheLfjV21FactoryAdmission(t *testing.T) {
 			}
 			t.Logf("block=%d pool=%s bins=%d state=%s", height, pool.ID, len(pools[0].Lfj.Bins), state)
 		})
+		if !t.Failed() {
+			t.Skip("mixed-window diagnostic only, no dual-source factory validation")
+		}
 		return
 	}
 	testPublicFactoryAdmission(t, chain, genesis, endpoints, []publicFactorySample{sample})
 }
 
+type factoryRPCSource struct {
+	name, endpoint string
+}
+
+// Public alternatives to the defaults in each chain's fixed samples.
+// Match the full endpoint so credentials in path segments are never accepted.
+var factoryRPCAlternatives = map[string][]string{
+	"evm:1":     {"1rpc.io/eth", "eth-mainnet.g.alchemy.com/public"},
+	"evm:10":    {"mainnet.optimism.io", "optimism-rpc.publicnode.com"},
+	"evm:137":   {"polygon-bor-rpc.publicnode.com", "polygon.gateway.tenderly.co"},
+	"evm:8453":  {"base.drpc.org", "docs-demo.base-mainnet.quiknode.pro"},
+	"evm:43114": {"public.1rpc.io/avax/c", "avalanche-c-chain-rpc.publicnode.com", "avalanche-mainnet.gateway.tenderly.co"},
+}
+
+// Only anonymous public RPCs belong in this test. Keep custom URLs out of
+// subtest names and diagnostics, including errors from parsing the setting.
+func factoryRPCSources(chain string, defaults []string, value string, configured bool) ([2]factoryRPCSource, error) {
+	var pair [2]factoryRPCSource
+	if !configured {
+		if len(defaults) != len(pair) {
+			return pair, fmt.Errorf("expected two default RPCs")
+		}
+		for i, endpoint := range defaults {
+			pair[i] = factoryRPCSource{endpoint, endpoint}
+		}
+		return pair, nil
+	}
+	parts := strings.Split(value, ",")
+	if len(parts) != len(pair) {
+		return pair, fmt.Errorf("expected two comma-separated public HTTPS RPCs")
+	}
+	var first string
+	for i, raw := range parts {
+		endpoint, ok := strings.CutPrefix(strings.TrimSpace(raw), "https://")
+		if !ok || (!slices.Contains(defaults, endpoint) && !slices.Contains(factoryRPCAlternatives[chain], endpoint)) {
+			return pair, fmt.Errorf("unrecognized public HTTPS RPC %d for %s", i+1, chain)
+		}
+		host, _, _ := strings.Cut(endpoint, "/")
+		if host == first {
+			return pair, fmt.Errorf("RPCs must have distinct hostnames")
+		}
+		first = host
+		pair[i] = factoryRPCSource{fmt.Sprintf("source-%d", i+1), endpoint}
+	}
+	return pair, nil
+}
+
+func TestFactoryRPCSources(t *testing.T) {
+	defaults := []string{"ethereum-rpc.publicnode.com", "eth.drpc.org"}
+	pair, err := factoryRPCSources("evm:1", defaults, "", false)
+	if err != nil || pair[0].name != defaults[0] || pair[1].endpoint != defaults[1] {
+		t.Fatal("default RPCs changed")
+	}
+	pair, err = factoryRPCSources("evm:1", defaults, "https://eth.drpc.org, https://eth-mainnet.g.alchemy.com/public", true)
+	if err != nil || pair != [2]factoryRPCSource{{"source-1", "eth.drpc.org"}, {"source-2", "eth-mainnet.g.alchemy.com/public"}} {
+		t.Fatal("custom RPCs not selected correctly")
+	}
+	const first = "https://eth.drpc.org"
+	for _, value := range []string{
+		"", first, first + ",", "," + first, first + ",https://b.org,https://c.org",
+		first + "," + first, first + ",https://ETH.drpc.org:443/rpc", first + ",https://base.drpc.org",
+		first + ",http://b.org", first + ",https://127.0.0.1", first + ",https://[::1]",
+		first + ",https://localhost", first + ",https://rpc.local", first + ",https://bad..org",
+		first + ",https://b.org:1234", first + ",https://user:secret@b.org",
+		first + ",https://b.org/v2/secret", first + ",https://b.org?secret", first + ",https://b.org#secret",
+		first + ",https://b.org/%zzsecret",
+	} {
+		if _, err := factoryRPCSources("evm:1", defaults, value, true); err == nil || strings.Contains(err.Error(), "secret") || strings.Contains(err.Error(), "https://") {
+			t.Fatal("accepted invalid RPCs or disclosed an endpoint")
+		}
+	}
+}
+
+func factoryRPCClient(t *testing.T, endpoint string, timeout time.Duration, configured, lfj bool) *rpc.Client {
+	t.Helper()
+	client := rpc.New([]string{endpoint}, timeout, 16<<20)
+	if configured {
+		// Pace the probe and subsequent reads on the same endpoint budget.
+		// Retry at the RPC layer only, never replay a failed admission.
+		policy := rpc.Policy{
+			RequestsPerSecond: 3, Burst: 1, MaxRateWait: 5 * time.Second,
+			MaxAttempts: 3, AttemptTimeout: 8 * time.Second,
+			BaseBackoff: 500 * time.Millisecond, MaxBackoff: 2 * time.Second,
+		}
+		if lfj {
+			// The 121-bin anchor has up to eight competing single-call readers.
+			// Match the mixed-window rate and allow for uneven token acquisition.
+			policy.RequestsPerSecond, policy.Burst = 6, 3
+			policy.MaxRateWait, policy.AttemptTimeout = time.Minute, 30*time.Second
+		}
+		if err := client.SetPolicy(policy); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return client
+}
+
+func TestFactoryRPCPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		configured bool
+		status     int
+		attempts   int32
+		class      rpc.ErrorClass
+	}{
+		{"default", false, http.StatusTooManyRequests, 1, rpc.RateLimited},
+		{"throttled", true, http.StatusTooManyRequests, 3, rpc.RateLimited},
+		{"transient", true, http.StatusBadGateway, 3, rpc.Transient},
+		{"invalid-envelope", true, http.StatusOK, 1, rpc.InvalidResponse},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				calls.Add(1)
+				w.WriteHeader(tc.status)
+			}))
+			defer server.Close()
+			client := factoryRPCClient(t, server.URL, 10*time.Second, tc.configured, false)
+			var height string
+			err := client.Call(t.Context(), "eth_blockNumber", []any{}, &height)
+			obs := client.Providers()[0]
+			if rpc.Classify(err) != tc.class || calls.Load() != tc.attempts ||
+				tc.configured && (obs.RequestsPerSecond != 3 || obs.Burst != 1) {
+				t.Fatalf("calls=%d provider=%+v err=%v", calls.Load(), obs, err)
+			}
+		})
+	}
+}
+
+func TestFactoryRPCLfjConcurrentReads(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, `{"jsonrpc":"2.0","id":1,"result":"0x1"}`)
+	}))
+	defer server.Close()
+	client := factoryRPCClient(t, server.URL, 3*time.Minute, true, true)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	var readers sync.WaitGroup
+	for range 8 {
+		readers.Go(func() {
+			for range 3 {
+				var result string
+				if err := client.Call(ctx, "eth_call", []any{}, &result); err != nil || result != "0x1" {
+					t.Errorf("concurrent read: %s %v", result, err)
+					return
+				}
+			}
+		})
+	}
+	readers.Wait()
+	obs := client.Providers()[0]
+	if obs.Attempts != 24 || obs.BudgetRejections != 0 || obs.RequestsPerSecond != 6 || obs.Burst != 3 {
+		t.Fatalf("unexpected LFJ request budget: %+v", obs)
+	}
+}
+
 func testPublicFactoryAdmission(t *testing.T, chain, genesis string, endpoints []string, samples []publicFactorySample) {
 	t.Helper()
+	key := "XONE_PUBLIC_EVM_FACTORY_RPC_" + strings.TrimPrefix(chain, "evm:")
+	value, configured := os.LookupEnv(key)
+	sources, err := factoryRPCSources(chain, endpoints, value, configured)
+	if err != nil {
+		t.Fatalf("%s: %v", key, err)
+	}
+	completed := 0
 	for _, sample := range samples {
 		t.Run(sample.deployment.Version, func(t *testing.T) {
 			anchor := ingest.CatalogAnchor{Chain: chain, Height: sample.height, Hash: sample.block, Generation: 1}
@@ -255,8 +426,10 @@ func testPublicFactoryAdmission(t *testing.T, chain, genesis string, endpoints [
 			namespace := ingest.CatalogOnline
 			var firstAdmission [3]string
 			var firstLiquidityDigest string
-			for _, endpoint := range endpoints {
-				t.Run(endpoint, func(t *testing.T) {
+			validated := 0
+			for _, source := range sources {
+				t.Run(source.name, func(t *testing.T) {
+					endpoint := source.endpoint
 					var restartDelay time.Duration
 					catalogTimeout, runTimeout := 30*time.Second, 2*time.Minute
 					rpcTimeout := 10 * time.Second
@@ -270,13 +443,18 @@ func testPublicFactoryAdmission(t *testing.T, chain, genesis string, endpoints [
 					}
 					ctx, cancel := context.WithTimeout(context.Background(), runTimeout+restartDelay)
 					defer cancel()
-					client := rpc.New([]string{"https://" + endpoint}, rpcTimeout, 16<<20)
+					client := factoryRPCClient(t, "https://"+endpoint, rpcTimeout, configured, sample.deployment.Lfj != nil)
 					if sample.liquidity != nil && endpoint == "api.avax.network/ext/bc/C/rpc" {
 						recordPublicLfjRPC(t, client, sample.liquidity.hash)
 					}
 					probe := config.ProviderProbeConfig{
 						HistoricalHeight: anchor.Height, HistoricalHash: anchor.Hash, Account: catalogAddr(1 << 16),
 						TimeoutMS: 30000, IntervalMS: 1000, MaxBackoffMS: 4000, MaxAgeMS: uint64(runTimeout.Milliseconds()), MaxProviders: 1,
+					}
+					if configured && sample.deployment.Lfj != nil {
+						// Refresh gives the historical probe half its budget. Allow
+						// two 30s reads plus the remaining capability checks.
+						probe.TimeoutMS = uint64((3 * time.Minute).Milliseconds())
 					}
 					providers, err := NewProviderRuntime(client, chain, genesis, probe)
 					if err != nil {
@@ -428,9 +606,17 @@ func testPublicFactoryAdmission(t *testing.T, chain, genesis string, endpoints [
 						}
 						t.Logf("liquid pool=%s block=%d bins=%d state=%s", sample.pool, liquid.height, len(state.Bins), digest)
 					}
+					validated++
 				})
 			}
+			if !t.Failed() && validated != len(sources) {
+				t.Skip("filtered RPC diagnostic only, missing dual-source validation")
+			}
+			completed++
 		})
+	}
+	if !t.Failed() && completed != len(samples) {
+		t.Skip("filtered factory diagnostic only, missing full sample coverage")
 	}
 }
 
