@@ -864,7 +864,9 @@ python3 integration/tools/acceptance/multihop_commitment.py "$out/fixed_eth_mult
 
 ### 最佳兑换量本地交接验收
 
-`quote_handoff.py` 默认核对 `quote-search-policy/216`。复验整批旧报告可明确指定 `--policy quote-search-policy/215`、 `--policy quote-search-policy/214`、`--policy quote-search-policy/213`、`--policy quote-search-policy/212`、`--policy quote-search-policy/211`、`--policy quote-search-policy/210`、 `--policy quote-search-policy/209`、 `--policy quote-search-policy/208` 或 `--policy quote-search-policy/207`。同一交接中的单池、双跳、拆单及共享池报价须使用同一策略。
+`quote_handoff.py` 默认核对 `quote-search-policy/217`。复验旧报告须用 `--policy` 明确指定对应版本，支持 `quote-search-policy/207` 至 `quote-search-policy/216`。同一交接中的单池、双跳、拆单及共享池报价须使用同一策略。
+
+`/217` 沿用 `/216` 的路由策略，并用 `sharedV2BranchTripleSeed` 绑定共享前缀或后缀的三分支预选上限。三个完整 Uniswap V2 分支的池互斥、各最多两跳、分配总量最多 128 个原子单位时，最多估算 8,001 种正整数分配。原有预算允许时，最多追加一项正式复核。旧版本不得携带该字段。
 
 从仓库根目录运行。使用同一源码构建的 Router 和报价测试。将前述八链固定网格的两个 EVM 文件、Solana 的 `bound/`、Ethereum 的 `fixed_eth_multihop_grid.json` 和 Base 常规档 `base-grid.json` 放在 `$grid` 下，沿用 `XONE_GRID_REPORTS`、`XONE_BASE_PRESTATE`、`catalog`、`bank_directory` 和 `RUST_MIN_STACK`。用 `(cd integration/tools/reference/singleton-advanced/receipt-node && go build -o "$grid/receipt-node" .)` 构建本地 Geth 测试节点，设置 `geth="$grid/receipt-node"`。这里的 `grid` 使用绝对路径。以下流程使用受控节点，勿传入已有节点数据目录。
 

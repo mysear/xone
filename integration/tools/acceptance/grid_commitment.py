@@ -46,7 +46,7 @@ def verify_search_policy(req, q, *, profile='grid'):
     _require(req['kind'] in ('EXACT_IN', 'EXACT_OUT') and q['kind'] == req['kind'], 'quote direction')
     limits = q['searchPolicyLimits']
     version = limits['policyVersion']
-    _require(version in {f'quote-search-policy/{i}' for i in range(192, 217)}, 'search version')
+    _require(version in {f'quote-search-policy/{i}' for i in range(192, 218)}, 'search version')
     revision = int(version.split('/')[1])
     if revision >= 216:
         forward, reverse = 'FORWARD_TOKEN_BEAM_V45', 'REVERSE_TOKEN_BEAM_V70'
@@ -78,6 +78,8 @@ def verify_search_policy(req, q, *, profile='grid'):
                  'joint Solana timeout')
         base['quoteTimeoutMs'] = 10000
     audit_bounded_search(q)
+    if revision >= 217:
+        del base['sharedV2BranchTripleSeed']
     if revision >= 216:
         del base['sharedPairReserveSeeds']
     if revision >= 215:

@@ -180,8 +180,12 @@ fn shared_reserve_seeds_match(limits: &Value, version: u32) -> bool {
         "maxOrderAtoms":128,"maxHops":3,"maxEstimates":762,"maxProposals":6,
         "minRemainingEvaluations":12,"exactIn":true,"exactOut":true,
     });
+    let branch = json!({
+        "maxAtoms":128,"maxBranchHops":2,"maxEstimates":8001,"maxProposals":1,
+    });
     limits.get("sharedTripleReserveSeeds") == (version >= 215).then_some(&triple)
         && limits.get("sharedPairReserveSeeds") == (version >= 216).then_some(&pair)
+        && limits.get("sharedV2BranchTripleSeed") == (version >= 217).then_some(&branch)
 }
 
 #[test]
@@ -207,15 +211,24 @@ fn shared_reserve_seeds_are_complete_and_version_bound() {
     });
     assert!(shared_reserve_seeds_match(&limits, 216));
     assert!(!shared_reserve_seeds_match(&limits, 215));
-    for name in ["sharedTripleReserveSeeds", "sharedPairReserveSeeds"] {
+    assert!(!shared_reserve_seeds_match(&limits, 217));
+    let mut old = limits.clone();
+    old["sharedPairReserveSeeds"]["minRemainingEvaluations"] = 6.into();
+    assert!(!shared_reserve_seeds_match(&old, 216));
+    limits["sharedV2BranchTripleSeed"] = json!({
+        "maxAtoms":128,"maxBranchHops":2,"maxEstimates":8001,"maxProposals":1,
+    });
+    assert!(shared_reserve_seeds_match(&limits, 217));
+    assert!(!shared_reserve_seeds_match(&limits, 216));
+    for name in ["sharedTripleReserveSeeds", "sharedPairReserveSeeds", "sharedV2BranchTripleSeed"] {
         for key in limits[name].as_object().unwrap().keys() {
             let mut changed = limits.clone();
             changed[name].as_object_mut().unwrap().remove(key);
-            assert!(!shared_reserve_seeds_match(&changed, 216));
+            assert!(!shared_reserve_seeds_match(&changed, 217));
         }
     }
-    limits["sharedPairReserveSeeds"]["minRemainingEvaluations"] = 6.into();
-    assert!(!shared_reserve_seeds_match(&limits, 216));
+    limits["sharedV2BranchTripleSeed"]["maxEstimates"] = 8002.into();
+    assert!(!shared_reserve_seeds_match(&limits, 217));
 }
 
 fn shared_neighborhood_matches(limits: &Value, enabled: bool) -> bool {
@@ -368,6 +381,7 @@ fn verify(
             Some("quote-search-policy/214") => 214,
             Some("quote-search-policy/215") => 215,
             Some("quote-search-policy/216") => 216,
+            Some("quote-search-policy/217") => 217,
             _ => return Err("PROJECT_SEARCH_POLICY".into()),
         };
         let (forward, reverse) = if version >= 216 {

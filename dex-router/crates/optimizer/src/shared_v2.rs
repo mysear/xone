@@ -8,7 +8,10 @@ use xone_routing::{evaluate_path, exact_out, Edge, Funds};
 
 pub mod dag;
 mod split;
-pub use split::{BRANCH_EVALUATIONS, LARGE_BRANCH_PARTS};
+pub use split::{
+    BRANCH_EVALUATIONS, LARGE_BRANCH_PARTS, MAX_BRANCH_TRIPLE_ATOMS, MAX_BRANCH_TRIPLE_ESTIMATES,
+    MAX_BRANCH_TRIPLE_HOPS, MAX_BRANCH_TRIPLE_PROPOSALS,
+};
 
 /// Per-basis, per-template work. Counters include failed attempts and
 /// partial integer decision prefixes. A limit flag indicates skipped work,
@@ -539,7 +542,7 @@ fn select_split(
         return None;
     }
     let basis = replay(state.clone(), original);
-    let Some(refined) = split::refine(
+    let refined = split::refine(
         &amount.0,
         original,
         branches,
@@ -547,14 +550,34 @@ fn select_split(
         funds,
         stats,
         &can_continue,
-    ) else {
-        return basis;
-    };
-    if !can_continue() {
-        return basis;
+    );
+    let exact_out = funds.is_some();
+    let total = split::triple_total(&amount.0, branches);
+    let mut best = basis;
+    if let Some(shares) = &refined {
+        if !can_continue() {
+            return best;
+        }
+        if total.is_none() {
+            return preferred_flow(best, replay(state, shares), exact_out);
+        }
+        best = preferred_flow(best, replay(state.clone(), shares), exact_out);
     }
-    let adjusted = replay(state, &refined);
-    preferred_flow(basis, adjusted, funds.is_some())
+    let Some(total) = total else { return best };
+    if BRANCH_EVALUATIONS - stats.branch_evaluations < branches.len() {
+        stats.branch_truncated = true;
+        return best;
+    }
+    let Some(seed) = split::triple_seed(total, branches, &state, exact_out, can_continue) else {
+        return best;
+    };
+    if seed == original || refined.as_ref() == Some(&seed) || !can_continue() {
+        return best;
+    }
+    // The reserve estimate can only nominate a candidate. Charge all three
+    // branches and compare the complete replay, including the common leg.
+    stats.branch_evaluations += branches.len();
+    preferred_flow(best, replay(state, &seed), exact_out)
 }
 
 fn preferred_flow(

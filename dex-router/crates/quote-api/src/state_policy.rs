@@ -72,7 +72,7 @@ impl Api {
     }
 }
 
-const SEARCH_POLICY_VERSION: &str = "quote-search-policy/216";
+const SEARCH_POLICY_VERSION: &str = "quote-search-policy/217";
 const CANDIDATE_RESERVE_DIVISOR: u32 = 2;
 const ALLOCATION_RESERVE_DIVISOR: u32 = 4;
 const EVIDENCE_RESERVE_DIVISOR: u32 = 2;
@@ -263,6 +263,12 @@ pub(super) fn search_policy_limits(config: &xone_config::ConfigSnapshot) -> Valu
     limits["sharedV2BranchSearch"] = json!({
         "maxEvaluations": xone_optimizer::shared_v2::BRANCH_EVALUATIONS,
         "largeBranchParts": xone_optimizer::shared_v2::LARGE_BRANCH_PARTS,
+    });
+    limits["sharedV2BranchTripleSeed"] = json!({
+        "maxAtoms": xone_optimizer::shared_v2::MAX_BRANCH_TRIPLE_ATOMS,
+        "maxBranchHops": xone_optimizer::shared_v2::MAX_BRANCH_TRIPLE_HOPS,
+        "maxEstimates": xone_optimizer::shared_v2::MAX_BRANCH_TRIPLE_ESTIMATES,
+        "maxProposals": xone_optimizer::shared_v2::MAX_BRANCH_TRIPLE_PROPOSALS,
     });
     limits["sharedV2DagIntegerSearch"] = json!({
         "maxOrderAtoms": xone_optimizer::shared_v2::dag::MAX_INTEGER_FLOW_ATOMS,

@@ -876,18 +876,22 @@ async fn run_cases(
                     if sweep {
                         assert_eq!(
                             q["searchPolicyLimits"]["policyVersion"],
-                            "quote-search-policy/216"
+                            "quote-search-policy/217"
                         );
                         if !performance && total <= 80 {
                             assert_eq!(gap, 0, "from={from} total={total} exact_out={out}");
                         }
-                        // Policy /214 returned 31 at 42 despite a 32-atom three-way fill.
-                        // Policy /213 needed 58 input at 42 and returned 35 at 47.
                         if !performance {
+                            let candidate = &quality[flow]["candidate"];
                             match (from, total, out) {
+                                // Policies /213 and /214 missed ordinary three-way fills.
                                 (31, 42, false) => assert_eq!((best, actual), (32, 32)),
                                 (31, 42, true) => assert_eq!((best, actual), (55, 55)),
                                 (31, 47, false) => assert_eq!((best, actual), (36, 36)),
+                                // Prior shared candidates missed these fixed splits by one atom.
+                                (31, 63, false) => assert_eq!(candidate["buyAmount"], "47"),
+                                (35, 82, false) => assert_eq!(candidate["buyAmount"], "58"),
+                                (35, 58, true) => assert_eq!(candidate["sellAmount"], "82"),
                                 _ => {}
                             }
                             let allocation = &quality["allocationSearch"];

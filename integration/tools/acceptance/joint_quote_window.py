@@ -207,7 +207,10 @@ PAIR_RESERVE_POLICY = "quote-search-policy/216"
 PAIR_RESERVE_LIMITS = dict(policy="UNISWAP_V2_COMPLETE_ORDERED_PAIR_BEST_PER_ORDER",
                            maxOrderAtoms=128, maxHops=3, maxEstimates=762, maxProposals=6,
                            minRemainingEvaluations=12, exactIn=True, exactOut=True)
-TRIPLE_RESERVE_POLICIES = (TRIPLE_RESERVE_POLICY, PAIR_RESERVE_POLICY)
+BRANCH_TRIPLE_POLICY = "quote-search-policy/217"
+BRANCH_TRIPLE_LIMITS = dict(maxAtoms=128, maxBranchHops=2, maxEstimates=8001, maxProposals=1)
+PAIR_RESERVE_POLICIES = (PAIR_RESERVE_POLICY, BRANCH_TRIPLE_POLICY)
+TRIPLE_RESERVE_POLICIES = (TRIPLE_RESERVE_POLICY, *PAIR_RESERVE_POLICIES)
 TRIPLE_NEIGHBORHOOD_POLICIES = (TRIPLE_NEIGHBORHOOD_POLICY, *TRIPLE_RESERVE_POLICIES)
 SHARED_TRIPLE_POLICIES = (SHARED_TRIPLE_POLICY, *TRIPLE_NEIGHBORHOOD_POLICIES)
 SHARED_V2_RETENTION_POLICIES = (SHARED_V2_RETENTION_POLICY, *SHARED_TRIPLE_POLICIES)
@@ -319,8 +322,11 @@ def audit_bounded_search(quote):
             if limits["policyVersion"] in TRIPLE_RESERVE_POLICIES else "sharedTripleReserveSeeds" not in limits,
             "sharedTripleReserveSeeds")
     require(digest(limits.get("sharedPairReserveSeeds")) == digest(PAIR_RESERVE_LIMITS)
-            if limits["policyVersion"] == PAIR_RESERVE_POLICY else "sharedPairReserveSeeds" not in limits,
+            if limits["policyVersion"] in PAIR_RESERVE_POLICIES else "sharedPairReserveSeeds" not in limits,
             "sharedPairReserveSeeds")
+    require(digest(limits.get("sharedV2BranchTripleSeed")) == digest(BRANCH_TRIPLE_LIMITS)
+            if limits["policyVersion"] == BRANCH_TRIPLE_POLICY else "sharedV2BranchTripleSeed" not in limits,
+            "sharedV2BranchTripleSeed")
     probe = quality["candidateSearch"].get("executionFeePruning", {})
     reasons = quality.get("budgetReasons", [])
     require(isinstance(probe, dict) and isinstance(reasons, list), "invalid fee probe disclosure")
@@ -402,7 +408,7 @@ def audit_search_policy(quote):
     else:
         require("singleRouteCostSeedOrder" not in limits, "legacy policy claims fee seed order")
     if version in FUNDABLE_DIRECT_POLICIES:
-        if version == PAIR_RESERVE_POLICY:
+        if version in PAIR_RESERVE_POLICIES:
             strategies = {"EXACT_IN": "FORWARD_TOKEN_BEAM_V45", "EXACT_OUT": "REVERSE_TOKEN_BEAM_V70"}
         elif version in SHARED_V2_RETENTION_POLICIES:
             strategies = {"EXACT_IN": "FORWARD_TOKEN_BEAM_V44", "EXACT_OUT": "REVERSE_TOKEN_BEAM_V69"}

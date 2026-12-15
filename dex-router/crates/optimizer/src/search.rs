@@ -19,6 +19,7 @@ use xone_routing::{Edge, PathQuote};
 
 mod shared_v2_triples;
 mod v3_rounding;
+pub(crate) use shared_v2_triples::independent_v2_prices;
 pub use shared_v2_triples::{
     MAX_SHARED_V2_PAIR_ESTIMATES, MAX_SHARED_V2_PAIR_PROPOSALS,
     MAX_SHARED_V2_TRIPLE_ESTIMATES, MAX_SHARED_V2_TRIPLE_HOPS, MAX_SHARED_V2_TRIPLE_PROPOSALS,

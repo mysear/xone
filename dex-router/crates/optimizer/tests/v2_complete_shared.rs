@@ -127,6 +127,90 @@ fn both_amount_directions_retain_a_shared_basis_when_ordered_execution_is_unavai
     }
 }
 #[test]
+fn disjoint_triples_replay_integer_winners_on_both_sides_of_the_common_pool() {
+    use xone_optimizer::{exact_out, shared_v2};
+    use xone_routing::Funds;
+
+    let template: Pool = serde_json::from_value(native()["sequences"][0]["steps"][0]["pool"].clone()).unwrap();
+    let addr = |n: u8| format!("0x{n:040x}");
+    let atoms = |n: u32| Amount(n.into());
+    let pools: Vec<_> = [
+        (1, 31, 32, 450), (2, 32, 33, 300), (3, 33, 35, 300),
+        (4, 32, 34, 250), (5, 34, 35, 250), (6, 32, 36, 275), (7, 35, 36, 275),
+    ].into_iter().map(|(id, first, second, reserve)| {
+        let mut pool = template.clone();
+        pool.pool_id = addr(id);
+        pool.token0 = addr(first);
+        pool.token1 = addr(second);
+        pool.reserve0 = atoms(reserve);
+        pool.reserve1 = atoms(reserve);
+        let swap = pool.v2.as_mut().unwrap().swap.as_mut().unwrap();
+        swap.raw_balance0 = atoms(reserve);
+        swap.raw_balance1 = atoms(reserve);
+        pool
+    }).collect();
+    let graph = Graph::build(&pools).unwrap();
+    let path = |via, reverse, units| {
+        let mut tokens = vec![addr(31), addr(32), addr(via), addr(35)];
+        if reverse {
+            tokens.reverse();
+        }
+        let edges = tokens.windows(2).map(|pair| {
+            graph.adjacency[&pair[0]].iter().find(|e| e.to == pair[1]).unwrap().clone()
+        }).collect();
+        PathQuote { edges, tokens, amount_in: atoms(units), amount_out: Amount::zero() }
+    };
+    // Fixed-branch optima from independent exhaustive replay on the seven-pool graph.
+    for (reverse, shares, expected) in [(false, [39, 35, 36], 71), (true, [28, 27, 27], 58)] {
+        let routes = [33, 34, 36].into_iter().zip(shares).map(|(via, units)| AllocatedRoute {
+            path: path(via, reverse, units),
+            amount_in: atoms(units),
+            amount_out: Amount::zero(),
+        }).collect::<Vec<_>>();
+        let basis = evaluate_allocation(&pools, &routes, &Amount::zero()).unwrap();
+        let checks = std::cell::Cell::new(0usize);
+        let count = || {
+            checks.set(checks.get() + 1);
+            true
+        };
+        let (quote, stats) = if reverse {
+            shared_v2::quote_suffix_with_stats(&pools, &basis, &|| true)
+        } else {
+            shared_v2::quote_prefix_with_stats(&pools, &basis, &count)
+        };
+        let quote = quote.unwrap();
+        assert_eq!(quote.buy_amount, atoms(expected));
+        assert!(stats.branch_evaluations <= shared_v2::BRANCH_EVALUATIONS);
+        let replay = if reverse { shared_v2::replay_suffix } else { shared_v2::replay_prefix };
+        assert_eq!(replay(&pools, &basis, &quote), Some(quote));
+        if !reverse {
+            // Cancel during the reserve scan. Keep the completed previous
+            // winner without charging the three extra branch evaluations.
+            let remaining = std::cell::Cell::new(checks.get() - 3);
+            let (prior, prior_stats) = shared_v2::quote_prefix_with_stats(&pools, &basis, &|| {
+                remaining.set(remaining.get().saturating_sub(1));
+                remaining.get() > 0
+            });
+            assert_eq!(prior.unwrap().buy_amount, atoms(70));
+            assert_eq!(prior_stats.branch_evaluations + 3, stats.branch_evaluations);
+        }
+    }
+    let proposals = [(36, 19), (33, 21), (34, 18)].map(|(via, units)| exact_out::ExactOutProposal {
+        edges: path(via, true, units).edges,
+        amount_out: atoms(units),
+    });
+    let caller = addr(51);
+    let recipient = addr(52);
+    let funds = Funds { sender: &caller, recipient: &recipient };
+    let basis = exact_out::evaluate_allocation(&pools, &proposals, &atoms(58), &atoms(200), funds).unwrap();
+    let (quote, stats) = shared_v2::quote_suffix_exact_out_with_stats(&pools, &basis, funds, &|| true);
+    let quote = quote.unwrap();
+    assert_eq!(quote.sell_amount, atoms(82));
+    assert!(stats.branch_evaluations <= shared_v2::BRANCH_EVALUATIONS);
+    assert_eq!(shared_v2::replay_suffix_exact_out(&pools, &basis, funds, &quote), Some(quote));
+}
+
+#[test]
 fn original_same_order_chunks_reuse_complete_donation_state_in_shared_allocation() {
     let sequence = &native()["sequences"][0];
     let steps = sequence["steps"].as_array().unwrap();

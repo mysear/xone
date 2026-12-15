@@ -8,6 +8,11 @@ use xone_routing::{evaluate_path, exact_out, Edge, Funds};
 
 pub const BRANCH_EVALUATIONS: usize = 256;
 pub const LARGE_BRANCH_PARTS: usize = 32;
+pub const MAX_BRANCH_TRIPLE_ATOMS: usize = crate::MAX_SHARED_PAIR_ATOMS;
+pub const MAX_BRANCH_TRIPLE_HOPS: usize = 2;
+pub const MAX_BRANCH_TRIPLE_ESTIMATES: usize =
+    (MAX_BRANCH_TRIPLE_ATOMS - 1) * (MAX_BRANCH_TRIPLE_ATOMS - 2) / 2;
+pub const MAX_BRANCH_TRIPLE_PROPOSALS: usize = 1;
 
 fn split_count(parts: usize, branches: usize) -> usize {
     (1..branches).fold(1usize, |count, i| count.saturating_mul(parts - i) / i)
@@ -101,6 +106,53 @@ pub(super) fn branches_share_pool(branches: &[&[Edge]]) -> bool {
         .iter()
         .flat_map(|path| path.iter())
         .any(|edge| !physical.insert(edge.pool_id.as_str()))
+}
+
+/// Only called for a disjoint fork after the ordinary branch search. Avoid
+/// repeating its exhaustive integer grid when every positive split fit.
+pub(super) fn triple_total(amount: &BigUint, branches: &[&[Edge]]) -> Option<usize> {
+    let total = amount.to_usize()?;
+    (branches.len() == 3
+        && (3..=MAX_BRANCH_TRIPLE_ATOMS).contains(&total)
+        && split_count(total, 3) > BRANCH_EVALUATIONS / 3 - 1
+        && branches.iter().all(|path| (1..=MAX_BRANCH_TRIPLE_HOPS).contains(&path.len())))
+        .then_some(total)
+}
+
+pub(super) fn triple_seed(
+    total: usize,
+    branches: &[&[Edge]],
+    state: &BTreeMap<String, Pool>,
+    exact_out: bool,
+    can_continue: &dyn Fn() -> bool,
+) -> Option<Vec<BigUint>> {
+    let quantity = if exact_out { Quantity::Output } else { Quantity::Input };
+    let mut prices = Vec::with_capacity(3);
+    for branch in branches {
+        if !can_continue() {
+            return None;
+        }
+        prices.push(crate::search::independent_v2_prices(state, branch, quantity, total - 2)?);
+    }
+    let mut best = None;
+    for a in 1..total - 1 {
+        if !can_continue() {
+            return None;
+        }
+        let Some(first) = prices[0][a] else { continue };
+        for b in 1..total - a {
+            let c = total - a - b;
+            let (Some(second), Some(third)) = (prices[1][b], prices[2][c]) else { continue };
+            let Some(sum) = first.checked_add(second).and_then(|n| n.checked_add(third)) else {
+                continue;
+            };
+            let cost = if exact_out { sum } else { u128::MAX - sum };
+            if best.is_none_or(|(old, _)| cost < old) {
+                best = Some((cost, [a, b, c]));
+            }
+        }
+    }
+    best.map(|(_, shares)| shares.into_iter().map(BigUint::from).collect())
 }
 
 pub(super) fn branch_curve(state: &BTreeMap<String, Pool>, edges: &[Edge]) -> Option<Curve> {

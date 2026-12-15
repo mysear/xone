@@ -13,7 +13,11 @@ async function check(dir, kind) {
   const read = async file => JSON.parse(await readFile(join(dir, file), 'utf8'));
   const quote = parseQuoteResponse(await readFile(join(dir,'verified-quote.json'),'utf8'));
   const policy = quote.searchPolicyLimits?.policyVersion;
-  const pairSeeds = policy === 'quote-search-policy/216';
+  const branchTriple = policy === 'quote-search-policy/217';
+  assert.deepEqual(quote.searchPolicyLimits?.sharedV2BranchTripleSeed, branchTriple ? {
+    maxAtoms:128, maxBranchHops:2, maxEstimates:8001, maxProposals:1,
+  } : undefined);
+  const pairSeeds = branchTriple || policy === 'quote-search-policy/216';
   assert.deepEqual(quote.searchPolicyLimits?.sharedPairReserveSeeds, pairSeeds ? {
     policy:'UNISWAP_V2_COMPLETE_ORDERED_PAIR_BEST_PER_ORDER',
     maxOrderAtoms:128, maxHops:3, maxEstimates:762, maxProposals:6,

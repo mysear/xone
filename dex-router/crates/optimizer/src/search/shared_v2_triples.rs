@@ -29,6 +29,24 @@ struct Step {
 }
 
 impl Step {
+    fn from_pool(pool: &Pool, edge: &Edge, shared: bool) -> Option<Self> {
+        let state = pool.v2.as_ref()?.swap.as_ref()?;
+        if pool.protocol != v2_swap::PROFILE
+            || pool.token_behavior != "standard"
+            || state.raw_balance0 != pool.reserve0
+            || state.raw_balance1 != pool.reserve1
+            || pool.fee_numerator != 3
+            || pool.fee_denominator != 1000
+            || !state.unlocked
+        {
+            return None;
+        }
+        let a = pool.reserve0.0.to_u128()?;
+        let b = pool.reserve1.0.to_u128()?;
+        let (x, y) = if edge.zero_for_one { (a, b) } else { (b, a) };
+        Some(Self { x, y, shared })
+    }
+
     fn exchange(self, n: u128, quantity: Quantity) -> Option<u128> {
         let value = match quantity {
             Quantity::Input => {
@@ -92,28 +110,32 @@ fn branches(
             } else if !used.insert(&edge.pool_id) {
                 return None;
             }
-            let pool = pools.get(edge.pool_id.as_str())?;
-            let state = pool.v2.as_ref()?.swap.as_ref()?;
-            if pool.protocol != v2_swap::PROFILE
-                || pool.token_behavior != "standard"
-                || state.raw_balance0 != pool.reserve0
-                || state.raw_balance1 != pool.reserve1
-                || pool.fee_numerator != 3
-                || pool.fee_denominator != 1000
-                || !state.unlocked
-            {
-                return None;
-            }
-            let a = pool.reserve0.0.to_u128()?;
-            let b = pool.reserve1.0.to_u128()?;
-            let (x, y) = if edge.zero_for_one { (a, b) } else { (b, a) };
-            route.push(Step { x, y, shared });
+            route.push(Step::from_pool(pools.get(edge.pool_id.as_str())?, edge, shared)?);
         }
         if matches!(quantity, Quantity::Output) {
             route.reverse();
         }
     }
     Some(routes)
+}
+
+/// For disjoint paths below a merged prefix or above a merged suffix, each
+/// branch amount can be priced once. Missing entries never seed a replay.
+pub(crate) fn independent_v2_prices(
+    pools: &BTreeMap<String, Pool>,
+    path: &[Edge],
+    quantity: Quantity,
+    max_units: usize,
+) -> Option<Vec<Option<u128>>> {
+    let mut steps = path.iter()
+        .map(|edge| Step::from_pool(pools.get(&edge.pool_id)?, edge, false))
+        .collect::<Option<Vec<_>>>()?;
+    if matches!(quantity, Quantity::Output) {
+        steps.reverse();
+    }
+    Some((0..=max_units)
+        .map(|units| steps.iter().try_fold(units as u128, |n, step| step.exchange(n, quantity)))
+        .collect())
 }
 
 fn rank<const N: usize>(
