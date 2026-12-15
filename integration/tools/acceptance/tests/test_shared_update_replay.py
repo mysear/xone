@@ -1,8 +1,9 @@
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 import json
 from pathlib import Path
 import sys
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -36,10 +37,59 @@ class UpdateReplayTest(unittest.TestCase):
 
         replay.verify_step(observations([0, 0, 1, 1]), blocks, 'updating', 1)
         replay.verify_step(observations([2] * 4), blocks, 'restored', 2)
+        replay.verify_step(observations([2] * 4), blocks, 'rebuilding', 2)
         for indices, stage, step in [([1, 2, 1, 2], 'updating', 2), ([0, 1, 1, 2], 'updating', 2),
+                                     ([1, 2, 2, 2], 'rebuilding', 2),
                                      ([0, 1, 1, 1], 'stable', 1), ([2] * 3, 'restored', 2)]:
             with self.assertRaisesRegex(ValueError, 'UPDATE_ORDER'):
                 replay.verify_step(observations(indices), blocks, stage, step)
+
+    def test_rebuild_waits_for_all_chains_while_primary_keeps_serving(self):
+        report = dict(waves=[], rebuilt_ns=10)
+        pending = Future()
+
+        def batch(router, stage, step):
+            self.assertEqual((router, stage, step), ('primary', 'rebuilding', 2))
+            start = 11 + len(report['waves']) * 2
+            report['waves'].append(dict(window=dict(started_ns=start, finished_ns=start + 1)))
+            if len(report['waves']) == 2:
+                pending.set_result(14)
+
+        replay.rebuild_load(batch, None, report, SimpleNamespace(submit=lambda _: pending))
+        self.assertEqual(len(report['waves']), 2)
+        self.assertEqual(report['rebuild_ready_ns'], 14)
+
+    def test_rebuild_rejects_boundary_contact_and_propagates_probe_failure(self):
+        for start, finish in [(5, 10), (20, 21)]:
+            pending = Future()
+            report = dict(waves=[dict(window=dict(started_ns=11, finished_ns=19))], rebuilt_ns=10)
+
+            def batch(*args):
+                report['waves'].append(dict(window=dict(started_ns=start, finished_ns=finish)))
+                pending.set_result(20)
+
+            with self.assertRaisesRegex(ValueError, 'UPDATE_NO_REBUILD_OVERLAP'):
+                replay.rebuild_load(batch, None, report, SimpleNamespace(submit=lambda _: pending))
+        failed = Future()
+        failed.set_exception(ValueError('bad baseline'))
+        with self.assertRaisesRegex(ValueError, 'bad baseline'):
+            replay.rebuild_load(self.fail, None, report, SimpleNamespace(submit=lambda _: failed))
+
+    def test_rebuild_joins_probe_even_if_quotes_fail(self):
+        release, joined = threading.Event(), threading.Event()
+
+        def ready():
+            self.assertTrue(release.wait(5))
+            joined.set()
+
+        def batch(*args):
+            release.set()
+            raise ValueError('batch failed')
+
+        with ThreadPoolExecutor(max_workers=1) as waiter:
+            with self.assertRaisesRegex(ValueError, 'batch failed'):
+                replay.rebuild_load(batch, ready, dict(waves=[], rebuilt_ns=1), waiter)
+            self.assertTrue(joined.is_set())
 
     def test_before_barrier_failure_does_not_advance(self):
         advanced = []

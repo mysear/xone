@@ -67,6 +67,25 @@ def verify_step(observations, blocks, stage, step):
                 'UPDATE_ORDER:' + key)
 
 
+def rebuild_load(batch, wait_ready, report, pool):
+    """Keep the primary serving all chains until the replacement has caught up."""
+    def ready():
+        wait_ready()
+        return time.monotonic_ns()
+
+    first = len(report['waves'])
+    pending = pool.submit(ready)
+    try:
+        while not pending.done():
+            batch('primary', 'rebuilding', 2)
+    finally:
+        # Do not tear down either Router while the readiness probe is in flight.
+        end = pending.result()
+    report['rebuild_ready_ns'] = end
+    require(any(max(w['window']['started_ns'], report['rebuilt_ns']) < min(w['window']['finished_ns'], end)
+                for w in report['waves'][first:]), 'UPDATE_NO_REBUILD_OVERLAP')
+
+
 def run(args, cases):
     from shared_update_active import Active
     token = secrets.token_urlsafe(32)
@@ -115,7 +134,7 @@ def run(args, cases):
         targets = [{k: c[k] for k in ('key', 'genesis_hash', 'owner_service', 'assignment_version',
                                         'confirmation_tag', 'auto_reorg_window')} for c in chains]
 
-        def start(lifetime, name):
+        def start(lifetime, name, *, load=False):
             out = args.out if name == 'primary' else args.out / name
             if out != args.out:
                 out.mkdir()
@@ -129,14 +148,23 @@ def run(args, cases):
             routers[name] = (router, proc)
             report['logs'][name] = dict(path=str((out / 'dex-router.log').relative_to(args.out)),
                                         pid=proc.pid, state_directory=state.name)
+            if load:
+                # Only this thread manages the process lifetime and SolanaCase
+                # caches. The waiter reads status and baselines over HTTP.
+                def wait_ready():
+                    for key in scope:
+                        baseline(key, router, proc, True)
+
+                rebuild_load(batch, wait_ready, report, waiter)
             bank.ready(router, router_pid=proc.pid)
 
         def baseline(key, router, proc, startup):
             path = '/internal/chains/' + key
+            source = bank.url if key == bank.chain['key'] else parser
             deadline = time.monotonic() + 80
             while True:
                 require(owner.poll() is None and proc.poll() is None, 'UPDATE_SERVICE_EXIT:' + key)
-                base = read_http(parser + path + '/baseline', token)
+                base = read_http(source + path + '/baseline', token)
                 state = read_http(router + path + '/status', token)
                 if base['status'] == state['status'] == 200:
                     status = state['body']
@@ -197,7 +225,7 @@ def run(args, cases):
         finally:
             cancelled.set()
         report['rebuilt_ns'] = time.monotonic_ns()
-        start(stack, 'rebuilt')
+        start(stack, 'rebuilt', load=args.rebuild_load)
         replica_match(batch('primary', 'restored', 2), batch('rebuilt', 'restored', 2), 'restored', scope)
         sample('restored')
         sample_router('primary')
@@ -222,6 +250,8 @@ def main():
     cli.add_argument('--pebble', action='store_true', help='sample Go parser storage metrics after each stable phase')
     cli.add_argument('--rocksdb', action='store_true', help='sample Rust parser storage metrics after each stable phase')
     cli.add_argument('--quote-metrics', action='store_true', help='sample each Router after its last quote wave')
+    cli.add_argument('--rebuild-load', action='store_true',
+                     help='continue eight-chain primary quotes until the replacement has all eight baselines')
     for name in ('bsc-sha256', 'word-sha256'):
         cli.add_argument('--' + name, required=True)
     args = cli.parse_args()

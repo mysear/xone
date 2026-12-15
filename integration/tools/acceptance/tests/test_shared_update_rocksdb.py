@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -59,6 +60,57 @@ class RocksDBTests(unittest.TestCase):
         scrape.assert_called_once_with(bank.url, 'initial', 'rocksdb')
         with self.assertRaisesRegex(ValueError, 'ROCKSDB_PARSER_EXIT'):
             rocks.collect(bank, 'initial')
+
+    @patch('shared_update_rocksdb.time.sleep')
+    @patch('shared_update_rocksdb.collect_metrics')
+    def test_only_single_busy_marker_retries_and_keeps_each_attempt(self, scrape, sleep):
+        bank = SimpleNamespace(url='http://127.0.0.1:10001', process=Mock(pid=27))
+        bank.process.poll.return_value = None
+        busy = lines(metrics_available=0)[:1]
+        attempts = [dict(lines=busy, start_ns=n) for n in range(3)]
+        scrape.side_effect = [*attempts[:2], dict(lines=lines())]
+        result = rocks.collect(bank, 'stable_2')
+        self.assertEqual(result['unavailable_samples'], [dict(a, parser_pid=27) for a in attempts[:2]])
+        self.assertEqual(scrape.call_count, 3)
+        self.assertEqual(sleep.call_count, 2)
+        sleep.assert_called_with(.02)
+        scrape.reset_mock()
+        sleep.reset_mock()
+        scrape.side_effect = attempts
+        with self.assertRaisesRegex(ValueError, 'ROCKSDB_UNAVAILABLE') as failure:
+            rocks.collect(bank, 'stable_2')
+        self.assertEqual(json.loads(str(failure.exception).split(':', 1)[1]),
+                         [dict(a, parser_pid=27) for a in attempts])
+        self.assertEqual(sleep.call_count, 2)
+        for bad in [[], busy * 2, lines(metrics_available=0), lines()[:-1], [busy[0] + '0'],
+                    [busy[0].replace(rocks.SOLANA, 'evm:56')]]:
+            scrape.side_effect = [dict(lines=bad)]
+            with self.assertRaises(ValueError):
+                rocks.collect(bank, 'stable_2')
+        self.assertEqual(sleep.call_count, 2)
+        bank.process.poll.side_effect = [None, None, 0]
+        scrape.side_effect = attempts
+        with self.assertRaisesRegex(ValueError, 'ROCKSDB_PARSER_EXIT'):
+            rocks.collect(bank, 'stable_2')
+
+    def test_retries_must_match_parser_phase_clock_and_minimum_spacing(self):
+        sample = self.samples[-1]
+
+        def record(n):
+            return dict(phase='restored', parser_pid=27, start_ns=n, wall_ns=n+500,
+                        clock_end_ns=n+1, finished_ns=n+2, lines=lines(metrics_available=0)[:1])
+
+        first = record(40)
+        second = record(first['finished_ns'] + rocks.RETRY_NS)
+        sample.update(record(second['finished_ns'] + rocks.RETRY_NS))
+        sample.update(lines=lines(), unavailable_samples=[first, second])
+        self.assertEqual(rocks.check_samples(self.report, self.timing)[1], (499, 500))
+        for attempts in [[second, first], [first, second, second], [record(38)], [record(second['start_ns'] + 1)],
+                         [dict(first, phase='stable_2')], [dict(first, parser_pid=28)],
+                         [dict(first, wall_ns=4_000_000)], [dict(first, lines=[])],
+                         [dict(first, lines=lines(metrics_available=0))], None]:
+            with patch.dict(sample, unavailable_samples=attempts), self.assertRaises(ValueError):
+                rocks.check_samples(self.report, self.timing)
 
 
 if __name__ == '__main__':

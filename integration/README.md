@@ -1101,6 +1101,8 @@ python3.11 -B integration/tools/acceptance/shared_update_resources.py "$OUT" \
 
 依次选择 `cpmm`、`clmm` 和 `orca`。两个 Router 初始均须通过八链报价。停止一个副本后，同时推进 BSC Pancake V2 和 Base Slipstream 的历史区块两次，再用空目录重建副本。每批八链请求必须同时在途。允许同批请求分属更新前后的两个视图，每笔按其快照核对金额，已切到新引用后不得回退。其余五条 EVM 链和 Solana 使用固定状态。
 
+给回放命令加 `--rebuild-load` 后，存活副本在空目录副本启动期间持续接收完整八链请求，直到轮询确认新副本八条链的状态均就绪并与对应解析器基线一致。随后再次核对两个副本。延迟报告的 `recovery.rebuild_start_to_ready_ns` 包含进程启动、HTTP 检查及轮询间隔。`recovery.common_waves` 至少为 1，要求一批八条链同时在途的公共时间段与重建窗口严格重叠。`recovery.actual_overlap` 只计入实际重叠的请求，按服务端日志计算各链延迟。此窗口无法区分内部构图时间和等待轮询的时间。
+
 `quality` 逐条核对带地址报价。Base 和 BSC 按每条响应对应的快照重算，核对请求、计划和执行绑定。其余五条 EVM 链和 Solana 与保留的参考金额比对，离线审计不会重新启动原合约或原程序。Solana 估算另计入延迟统计。
 
 `--record` 在本机用 `ps` 采集本次运行的解析器与 Router 子进程，默认每次采样后等待约 250 毫秒。短时副本可在命令分隔符 `--` 之前加 `--interval-ms 50`，允许 10–1000 毫秒。实际采样间隔还包括执行 `ps` 的耗时。`resources.json` 按进程和阶段列出 RSS、可观测的 CPU 累计增量及日志字节数。短于采样间隔的阶段可能没有完整样本，不能把空值当作零消耗。报告中的最大 RSS 只代表采样期间的观测值。
@@ -1113,7 +1115,7 @@ python3.11 -B integration/tools/acceptance/shared_update_resources.py "$OUT" \
 
 可为八链回放增加 `--quote-metrics`，在原副本、主副本和重建副本各自完成最后一批报价后采集指标。运行 `python3.11 -B integration/tools/acceptance/shared_update_quote_metrics.py "$OUT" --output "$OUT/quotes.json"`，按进程与链核对 FAST 请求、结果、两种方向的响应数，并用日志原始计时复算各个耗时桶与总和。此回放要求所有报价成功，限流、取消与 VERIFIED 另由 API 测试覆盖。
 
-给 `shared_update_replay.py` 增加 `--rocksdb` 可同时核对 Solana 固定 Bank 使用的在线库。回放完成后运行 `python3.11 -B integration/tools/acceptance/shared_update_rocksdb.py "$OUT" --output "$OUT/rocksdb.json"`。初始、两次更新稳定后、重建后的采样都须来自同一 Rust 解析进程，指标可用且 WAL 已写入，累计计数不得回退。固定 Bank 允许计数不变，不能据此推断持续写入能力。该选项可与 `--pebble` 同时使用。
+给 `shared_update_replay.py` 增加 `--rocksdb` 可同时核对 Solana 固定 Bank 使用的在线库。回放完成后运行 `python3.11 -B integration/tools/acceptance/shared_update_rocksdb.py "$OUT" --output "$OUT/rocksdb.json"`。初始、两次更新稳定后、重建后的采样都须来自同一 Rust 解析进程，指标可用且 WAL 已写入，累计计数不得回退。固定 Bank 允许计数不变，不能据此推断持续写入能力。该选项可与 `--pebble` 同时使用。 仅当该链的 RocksDB 指标只有一行 `metrics_available=0` 时，采集器才会间隔 20 毫秒重采，最多尝试三次。失败采样保存在 `unavailable_samples`，离线检查会核对进程、时间间隔和阶段。连续不可用、返回不完整或 HTTP 失败都会中止本次验收。
 
 为上面的 `shared_update_replay.py` 增加 `--pebble`，可在初始、两次更新稳定后和重建后采集七条 EVM 链的在线状态库指标。普通构建保留 Pebble 默认参数。先运行以下第一条命令复核普通构建的报告。
 

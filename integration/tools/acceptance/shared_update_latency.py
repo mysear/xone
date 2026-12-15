@@ -141,6 +141,9 @@ def _stages(waves):
         for _ in range(count):
             yield 'primary', 'updating', step
         yield 'primary', 'stable', step
+    for wave in waves:
+        if wave['stage'] == 'rebuilding':
+            yield 'primary', 'rebuilding', 2
     yield 'primary', 'restored', 2
     yield 'rebuilt', 'restored', 2
 
@@ -158,6 +161,10 @@ def audit(directory):
     require(all(type(t) is int and t >= 0 for t in (stopped, first, consumed1, second, consumed2, rebuilt))
             and stopped < first < consumed1 < second < consumed2 < rebuilt, 'UPDATE_ADVANCES')
     waves = report['waves']
+    loaded = 'rebuild_ready_ns' in report
+    ready = report.get('rebuild_ready_ns', rebuilt)
+    require(loaded == any(w['stage'] == 'rebuilding' for w in waves)
+            and (not loaded or type(ready) is int and rebuilt < ready), 'UPDATE_REBUILD_WINDOW')
     stages = list(_stages(waves))
     require(len(waves) == len(stages), 'UPDATE_WAVE_COUNT')
     prior_end = 0
@@ -165,15 +172,22 @@ def audit(directory):
     positions = dict.fromkeys(ACTIVE, 0)
     all_rows, updating, results = [], [], []
     overlaps = [[], []]
+    rebuild_rows = []
+    common_waves = 0
     for wave, (router, stage, step) in zip(waves, stages, strict=True):
-        require(wave['stage'] == stage and wave['router'] == router and wave['step'] == step, 'UPDATE_STAGE')
+        require(wave['stage'] == stage and wave['router'] == router
+                and type(wave['step']) is int and wave['step'] == step, 'UPDATE_STAGE')
         expected, start, end, mixed = _expected(wave, refs, report['active']['views'], step, positions, fixed)
         require(prior_end <= start, 'UPDATE_WAVE_ORDER')
-        prior_end = end
         if stage == 'initial':
             require(end <= stopped, 'UPDATE_INITIAL')
+        elif stage == 'rebuilding':
+            # The last dispatched batch may straddle readiness. Only count
+            # waves with all eight clients in flight together before readiness.
+            require(start >= rebuilt and prior_end < ready, 'UPDATE_REBUILD_ORDER')
+            common_waves += wave['window']['started_ns'] < ready
         elif stage == 'restored':
-            require(start >= rebuilt, 'UPDATE_RESTORED')
+            require(start >= ready, 'UPDATE_RESTORED')
         else:
             require(stopped <= start < end <= rebuilt, 'UPDATE_OUTAGE')
             if stage == 'stable':
@@ -185,6 +199,7 @@ def audit(directory):
                             require(row['reference'] == refs[key][step - 1], 'UPDATE_PREMATURE_REFERENCE')
                         if row['started_ns'] >= report['consumed_ns'][step - 1]:
                             require(row['reference'] == refs[key][step], 'UPDATE_LATE_REFERENCE')
+        prior_end = end
         # Within a wave concurrent clients can finish in any order. Consume
         # exactly one trace per request, including estimates and cache hits.
         rows = []
@@ -194,6 +209,8 @@ def audit(directory):
             trace = identity(r['snapshot_ref'], r['quote_view_id'], r['kind'], r['requestHash'], r.get('quote_id'))
             require(trace in expected, 'UPDATE_TRACE_MISMATCH')
             left, right = expected.pop(trace)
+            if stage == 'rebuilding' and left < ready and rebuilt < right:
+                rebuild_rows.append(r)
             # Select by the client's HTTP interval, but report the matched
             # server duration. Touching endpoints do not count as overlap.
             for i, (advance, consumed) in enumerate(zip(report['advances_ns'], report['consumed_ns'], strict=True)):
@@ -232,6 +249,12 @@ def audit(directory):
     passed = (overall['passed'] and during['passed'] and actual['passed']
               and all(s['passed'] for s in actual['steps'])
               and all(s['passed'] for s in per_chain.values()) and quality['passed'] is True)
+    if loaded:
+        require(common_waves > 0, 'UPDATE_REBUILD_OVERLAP')
+        overlap = _overlap_summary(rebuild_rows)
+        recovery.update(rebuild_ready_ns=ready, rebuild_start_to_ready_ns=ready - rebuilt,
+                        common_waves=common_waves, actual_overlap=overlap)
+        passed = passed and overlap['passed']
     return dict(report_sha256=report_hash, overall=overall, during=during, during_scope='whole_updating_waves',
                 actual_overlap=actual, per_chain=per_chain, state_age_ms=state_age,
                 recovery=recovery, quality=quality, production_ready=False,

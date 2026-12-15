@@ -1,5 +1,6 @@
 import hashlib
 import json
+from copy import deepcopy
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -91,6 +92,87 @@ class UpdateLatencyTests(unittest.TestCase):
                          rebuilt_wave_start_ns=100, rebuilt_wave_end_ns=108,
                          rebuild_start_to_wave_end_ns=19, stopped_to_wave_end_ns=79))
         self.assertEqual([s['advance_to_consumption_ns'] for s in result['actual_overlap']['steps']], [3, 3])
+
+    def add_rebuild_load(self, count=1):
+        self.report['rebuild_ready_ns'] = 92
+        waves = self.report['waves']
+        for _ in range(count):
+            wave = deepcopy(waves[-2])
+            wave['stage'] = 'rebuilding'
+            for restored in waves[-2:]:
+                for state in restored['observations'].values():
+                    for row in state['rows']:
+                        for timing in [row, row['bound']] if 'bound' in row else [row]:
+                            timing['started_ns'] += 10
+                            timing['finished_ns'] += 10
+                restored['window'] = latency.common_window(restored['observations'])
+            waves.insert(-2, wave)
+            log = self.logs['primary']
+            for trace in log[-36:]:
+                log.append(dict(trace, request_id=str(len(log))))
+
+    def test_rebuild_filters_by_http_intersection_and_checks_each_chain(self):
+        self.add_rebuild_load()
+        result = self.audit()
+        self.assertTrue(result['passed'])
+        self.assertEqual(result['overall']['count'], 396)
+        self.assertEqual(result['during']['count'], 144)
+        recovery = result['recovery']
+        self.assertEqual(recovery['rebuild_start_to_ready_ns'], 3)
+        self.assertEqual(recovery['common_waves'], 1)
+        overlap = recovery['actual_overlap']
+        self.assertEqual(overlap['overall']['count'], 16)
+        self.assertEqual(overlap['solana_estimate']['count'], 1)
+        self.assertEqual(overlap['solana_bound']['count'], 1)
+        self.assertTrue(all(s['count'] == 2 for s in overlap['per_chain'].values()))
+        batch = self.logs['primary'][-72:-36]
+        # The first overlapping trace can be anywhere in the log slice.
+        batch[0]['duration_ns'] = dict(total=201_000_000)
+        self.logs['primary'][-72:-36] = reversed(batch)
+        result = self.audit()
+        chain = batch[0]['snapshot_ref']['block']['chain_key']
+        self.assertTrue(result['per_chain'][chain]['passed'])
+        self.assertFalse(result['recovery']['actual_overlap']['per_chain'][chain]['passed'])
+        self.assertFalse(result['passed'])
+
+    def test_rebuild_rejects_missing_or_invalid_ready_boundary(self):
+        self.report['rebuild_ready_ns'] = 90
+        with self.assertRaisesRegex(ValueError, 'UPDATE_REBUILD_WINDOW'):
+            self.audit()
+        self.add_rebuild_load()
+        del self.report['rebuild_ready_ns']
+        with self.assertRaisesRegex(ValueError, 'UPDATE_REBUILD_WINDOW'):
+            self.audit()
+        for ready in (None, False, 89, 91.0, 90, 101):
+            self.report['rebuild_ready_ns'] = ready
+            with self.subTest(ready=ready), self.assertRaisesRegex(ValueError, 'UPDATE_REBUILD|UPDATE_RESTORED'):
+                self.audit()
+
+    def test_rebuild_requires_common_window_and_stable_primary(self):
+        self.add_rebuild_load()
+        wave = self.report['waves'][-3]
+        wave['router'] = 'rebuilt'
+        with self.assertRaisesRegex(ValueError, 'UPDATE_STAGE'):
+            self.audit()
+        wave['router'] = 'primary'
+        row = wave['observations']['evm:56']['rows'][0]
+        row['reference'] = self.ref('evm:56', 1)
+        with self.assertRaisesRegex(ValueError, 'UPDATE_REFERENCE_ORDER'):
+            self.audit()
+
+    def test_rebuild_rejects_extra_post_ready_batches(self):
+        self.add_rebuild_load(2)
+        with self.assertRaisesRegex(ValueError, 'UPDATE_REBUILD_ORDER'):
+            self.audit()
+        # The last batch could have been dispatched just before readiness.
+        self.report['rebuild_ready_ns'] = 99
+        recovery = self.audit()['recovery']
+        self.assertEqual(recovery['common_waves'], 1)
+        self.assertEqual(recovery['actual_overlap']['overall']['count'], 36)
+        self.report['rebuild_ready_ns'] = 101
+        recovery = self.audit()['recovery']
+        self.assertEqual(recovery['common_waves'], 2)
+        self.assertEqual(recovery['actual_overlap']['overall']['count'], 44)
 
     def test_state_age_uses_archived_block_and_trace_wall_clock(self):
         result = self.audit()['state_age_ms']
