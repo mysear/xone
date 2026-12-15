@@ -809,6 +809,16 @@ Solana 双节点核账时，主节点初判过期后，系统会在同一超时�
 
 超限时 API 清理已过期或已撤销的缓存，有回收才重试一次。仍超限返回 HTTP 503 和 `QUOTE_VIEW_BUDGET_EXHAUSTED`。按链观察 `xone_quote_view_versions`、`xone_quote_view_estimated_bytes` 和 `xone_quote_view_rejected_total`。最后一项统计副本拒绝次数，包含清理后重试成功的首次拒绝。可用 `Replica::quote_view_stats` 同时查看单链和全链用量。
 
+在 `dex-router` 目录运行双副本规模测试。两个副本按相同顺序更新，每个区块只改变一个池的余额。测试检查旧视图占用、超限拒绝、释放恢复和重组后的旧视图失效。
+
+```bash
+XONE_PRESSURE_POOLS=4096 XONE_PRESSURE_BLOCKS=20 \
+  cargo +1.90.0 test --locked --release -p xone-state-replica \
+  --test large_graph_pressure scaled_dual_replica_publication -- --ignored --exact --nocapture
+```
+
+输出的微秒分位只统计 `Replica::apply`，不含构造记录和报价搜索。测量进程峰值时可先用 `--no-run` 构建，在 macOS 上用 `/usr/bin/time -l` 直接运行测试二进制并保留上述过滤参数，避免把编译器内存计入结果。
+
 ## 环境配置与调试
 
 `routing.max_pools_per_hop` 与 `routing.max_touched_ticks` 可分别设置每次路径扩展的不同物理池上限和单笔报价累计遍历步数上限，取值为正整数。省略字段时，对应上限不启用。候选搜索最多使用剩余遍历步数的一半，其余供拆单分配及重算使用。遍历计数包括 tick、bin、bitmap 扫描和失败探测。

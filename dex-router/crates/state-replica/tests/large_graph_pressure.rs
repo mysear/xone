@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Instant;
 use xone_domain::{hash, scope_hash, Amount, Record, Snapshot};
 use xone_routing::{search, Budget};
 use xone_state_replica::{QuoteView, QuoteViewBudget, Replica};
@@ -8,10 +9,14 @@ const OTHER: &str = "evm:31338";
 const POOLS: usize = 1024;
 
 fn replica(byte_limit: usize) -> (Replica, Snapshot) {
+    replica_with_pools(POOLS, byte_limit)
+}
+
+fn replica_with_pools(count: usize, byte_limit: usize) -> (Replica, Snapshot) {
     let mut bank: Snapshot =
         serde_json::from_str(include_str!("../../../test/fixtures/evm/baseline.json")).unwrap();
     let template = bank.pools[0].clone();
-    bank.pools = (0..POOLS)
+    bank.pools = (0..count)
         .map(|i| {
             let mut pool = template.clone();
             pool.pool_id = format!("0x{:040x}", i + 1);
@@ -36,8 +41,12 @@ fn replica(byte_limit: usize) -> (Replica, Snapshot) {
 }
 
 fn commit(r: &Replica, bank: &mut Snapshot, reserve: u64, drain_last: bool) {
+    r.apply(next_block(bank, reserve, drain_last)).unwrap();
+}
+
+fn next_block(bank: &mut Snapshot, reserve: u64, drain_last: bool) -> Record {
     bank.pools[0].reserve1 = reserve.to_string().parse().unwrap();
-    bank.pools[POOLS - 1].reserve0 = if drain_last {
+    bank.pools.last_mut().unwrap().reserve0 = if drain_last {
         Amount::zero()
     } else {
         "1000000".parse().unwrap()
@@ -48,15 +57,18 @@ fn commit(r: &Replica, bank: &mut Snapshot, reserve: u64, drain_last: bool) {
     block.parent_hash = block.hash.clone();
     block.hash = format!("0x{:064x}", block.number_or_slot);
     block.timestamp_ms += 1000;
-    r.apply(Record {
+    record(bank, "BLOCK_COMMIT")
+}
+
+fn record(bank: &Snapshot, kind: &str) -> Record {
+    Record {
         reference: bank.reference.clone(),
-        kind: "BLOCK_COMMIT".into(),
+        kind: kind.into(),
         record_id: hash(&bank.reference).unwrap(),
         payload_hash: hash(&bank.pools).unwrap(),
         pools: bank.pools.clone(),
         normalized_facts: None,
-    })
-    .unwrap();
+    }
 }
 
 fn check_quote(view: &QuoteView, reserve: u64) {
@@ -159,6 +171,131 @@ fn pinned_large_graph_exhausts_only_its_own_replica_until_readers_release() {
     let recovered = slow.quote_view(CHAIN).unwrap();
     assert_eq!(recovered.reference, bank.reference);
     check_quote(&recovered, 1_400_000);
+}
+
+fn pressure_size(name: &str, default: usize, max: usize) -> usize {
+    let value = match std::env::var(name) {
+        Ok(raw) => raw.parse().unwrap_or_else(|_| panic!("invalid {name}")),
+        Err(std::env::VarError::NotPresent) => default,
+        Err(error) => panic!("{name}: {error}"),
+    };
+    assert!((2..=max).contains(&value), "{name} outside 2..={max}");
+    value
+}
+
+// Time only Replica::apply, excluding fixture construction and the quote checks.
+fn publish_us(replica: &Replica, block: Record) -> u128 {
+    let started = Instant::now();
+    replica.apply(block).unwrap();
+    started.elapsed().as_micros()
+}
+
+fn distribution(mut samples: Vec<u128>) -> serde_json::Value {
+    samples.sort_unstable();
+    let rank = |percent: usize| samples[(samples.len() * percent).div_ceil(100) - 1];
+    serde_json::json!({"p50": rank(50), "p95": rank(95), "p99": rank(99), "max": rank(100)})
+}
+
+// Run the single test binary under /usr/bin/time -l for process peak RSS.
+// Retention charges below are logical bytes for quote readers only.
+#[test]
+#[ignore = "opt-in publication pressure with XONE_PRESSURE_POOLS and XONE_PRESSURE_BLOCKS"]
+fn scaled_dual_replica_publication() {
+    let count = pressure_size("XONE_PRESSURE_POOLS", 4096, 65536);
+    let blocks = pressure_size("XONE_PRESSURE_BLOCKS", 20, 1024);
+    let (peer, mut independent) = replica_with_pools(count, usize::MAX);
+    let limit = {
+        let _parent = peer.quote_view(CHAIN).unwrap();
+        commit(&peer, &mut independent, 1_100_000, false);
+        let _child = peer.quote_view(CHAIN).unwrap();
+        peer.quote_view_stats(CHAIN).unwrap().chain_bytes
+    };
+    let (slow, mut bank) = replica_with_pools(count, limit);
+    let parent = slow.quote_view(CHAIN).unwrap();
+    let initial_bytes = slow.quote_view_stats(CHAIN).unwrap().chain_bytes;
+    commit(&slow, &mut bank, 1_100_000, false);
+    let child = slow.quote_view(CHAIN).unwrap();
+    assert!(Arc::ptr_eq(&parent.graph, &child.graph));
+    assert!(parent.pools[1].shares_storage(&child.pools[1]));
+    assert!(!parent.pools[0].shares_storage(&child.pools[0]));
+    assert!(limit > initial_bytes);
+
+    let mut pinned_us = Vec::with_capacity(blocks);
+    let mut peer_us = Vec::with_capacity(blocks);
+    for i in 0..blocks {
+        let reserve = 1_200_000 + i as u64;
+        pinned_us.push(publish_us(&slow, next_block(&mut bank, reserve, false)));
+        peer_us.push(publish_us(
+            &peer,
+            next_block(&mut independent, reserve, false),
+        ));
+        assert_eq!(
+            slow.quote_view(CHAIN).unwrap_err().0,
+            "QUOTE_VIEW_BUDGET_EXHAUSTED"
+        );
+        let stats = slow.quote_view_stats(CHAIN).unwrap();
+        assert_eq!((stats.chain_bytes, stats.chain_views), (limit, 2));
+        let head = slow.view(CHAIN).unwrap();
+        let served = peer.quote_view(CHAIN).unwrap();
+        assert_eq!(head.reference, bank.reference);
+        assert_eq!(served.view_id, head.view_id);
+        assert_eq!(served.pools.len(), count);
+        assert!(!Arc::ptr_eq(&served.graph, &head.graph));
+        check_direction(&served, "T0", "T1", 1_000_000, reserve);
+        check_direction(&served, "T1", "T0", reserve, 1_000_000);
+    }
+    assert!(parent.is_valid() && child.is_valid());
+    check_direction(&parent, "T0", "T1", 1_000_000, 1_000_000);
+    check_direction(&child, "T0", "T1", 1_000_000, 1_100_000);
+
+    // Deliver the epoch barrier to the two consumers at different times.
+    let prior = peer.quote_view(CHAIN).unwrap();
+    bank.reference.journal_seq += 1;
+    bank.reference.canonical_epoch += 1;
+    slow.apply(record(&bank, "REORG_BEGIN")).unwrap();
+    assert!(!parent.is_valid() && !child.is_valid());
+    assert_eq!(slow.quote_view(CHAIN).unwrap_err().0, "CHAIN_NOT_READY");
+    assert!(prior.is_valid());
+    independent.reference = bank.reference.clone();
+    peer.apply(record(&independent, "REORG_BEGIN")).unwrap();
+    assert!(!prior.is_valid());
+    drop(prior);
+    bank.reference.journal_seq += 1;
+    bank.reference.block.hash = format!("0x{:064x}", u64::MAX);
+    independent.reference = bank.reference.clone();
+    slow.apply(record(&bank, "REORG_COMMIT")).unwrap();
+    peer.apply(record(&independent, "REORG_COMMIT")).unwrap();
+    assert_eq!(
+        slow.quote_view(CHAIN).unwrap_err().0,
+        "QUOTE_VIEW_BUDGET_EXHAUSTED"
+    );
+    let retained = slow.quote_view_stats(CHAIN).unwrap();
+    assert_eq!(retained.chain_rejected, blocks + 1);
+    assert_eq!(retained.chain_bytes, limit);
+    drop((parent, child));
+    let released = slow.quote_view_stats(CHAIN).unwrap();
+    assert_eq!((released.chain_views, released.chain_bytes), (0, 0));
+    let recovered = slow.quote_view(CHAIN).unwrap();
+    assert_eq!(recovered.reference, bank.reference);
+    assert_eq!(recovered.view_id, peer.quote_view(CHAIN).unwrap().view_id);
+    check_direction(
+        &recovered,
+        "T0",
+        "T1",
+        1_000_000,
+        1_200_000 + blocks as u64 - 1,
+    );
+    assert_eq!(peer.quote_view_stats(CHAIN).unwrap().chain_rejected, 0);
+    println!(
+        "{}",
+        serde_json::json!({
+            "pools": count, "blocks_per_replica": blocks,
+            "pinned_apply_us": distribution(pinned_us), "peer_apply_us": distribution(peer_us),
+            "initial_bytes": initial_bytes, "limit_bytes": limit,
+            "retained_bytes": retained.chain_bytes, "released_bytes": released.chain_bytes,
+            "budget_rejections": retained.chain_rejected,
+        })
+    );
 }
 
 #[test]

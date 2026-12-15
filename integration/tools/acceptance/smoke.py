@@ -37,10 +37,47 @@ def wait_scope(base,token,chain):
   time.sleep(.05)
  raise RuntimeError('Chain quote scope was not ready: '+chain)
 def quote(base,token,chain='evm:31337',buy='C'):
- body={'chainKey':chain,'kind':'EXACT_IN','sellToken':'A','buyToken':buy,'sellAmount':'10003','caller':'0x0000000000000000000000000000000000000001','recipient':'0x0000000000000000000000000000000000000002','slippageBps':50,'verification':'FAST'}
+ if chain.startswith('solana:'):
+  caller,recipient='9SNtBf6xU8NtKksWQcw4pHqhNguzuc5jvjg68gzTQmso','4pKpaEbYfLmCba11Zz9o1V2Ter2FR1mdoeaQ1abjqXxE'
+ else:
+  caller,recipient='0x0000000000000000000000000000000000000001','0x0000000000000000000000000000000000000002'
+ body={'chainKey':chain,'kind':'EXACT_IN','sellToken':'A','buyToken':buy,'sellAmount':'10003','caller':caller,'recipient':recipient,'slippageBps':50,'verification':'FAST'}
  status,result=http(base+'/v1/quote',token,body)
- assert status==200,(status,result)
+ assert status==200,(chain,status,result)
  return body,result
+def cached_quote(base,token,q):
+ status,record=http(base+'/internal/quotes/'+q['quoteId']+'/evidence',token)
+ assert status==200 and record['snapshot_valid'] is True and record['expired'] is False,(status,q['quoteId'])
+ assert all(record['quote'][key]==q[key] for key in ('quoteId','quoteViewId','snapshotRef','planHash'))
+ return {'id':q['quoteId'],'snapshot_valid':record['snapshot_valid'],'expires_ms':q['validity']['expiresAtMs']}
+def reclaimed_quote(base,token,old,new,log,offset):
+ assert old['id']!=new['quoteId']
+ build=base+'/v1/quotes/'+old['id']+'/build'
+ evidence=base+'/internal/quotes/'+old['id']+'/evidence'
+ status,body=http(build,token,{},'POST')
+ first=(status,body.get('error'))
+ assert first in ((409,'SNAPSHOT_REORGED'),(400,'UNKNOWN_QUOTE')),first
+ deadline=time.monotonic()+4
+ while True:
+  status,record=http(evidence,token)
+  if status==400 and record.get('error')=='UNKNOWN_QUOTE':break
+  assert first==(409,'SNAPSHOT_REORGED') and status==200 and record['snapshot_valid'] is False and record['expired'] is False,(first,status)
+  assert time.monotonic()<deadline,'Revoked quote was not reclaimed'
+  time.sleep(.1)
+ status,body=http(build,token,{},'POST')
+ assert status==400 and body.get('error')=='UNKNOWN_QUOTE',(status,body)
+ with log.open('rb') as stream:
+  stream.seek(offset)
+  while time.monotonic()<deadline:
+   line=stream.readline()
+   if not line.endswith(b'\n'):
+    stream.seek(-len(line),1);time.sleep(.05);continue
+   if b'"quote_cache_reclaimed"' not in line:continue
+   event=json.loads(line)
+   if event.get('event')=='quote_cache_reclaimed' and event['fields']['exact_in']>0:break
+  else:raise AssertionError('Missing exact-in cache reclamation event')
+ assert event['timestamp_ms']<=int(time.time()*1000)<old['expires_ms'],'Old quote expired during takeover'
+ return {'before':old,'first_build':first,'reclaimed_at_ms':event['timestamp_ms'],'after_build':[status,body['error']],'replacement':cached_quote(base,token,new)}
 def oracle(snapshot,result):
  pools={p['pool_id']:p.copy() for p in snapshot['pools']};total=0;inputs=0
  for route in result['routes']:
@@ -113,6 +150,8 @@ def main():
    bad=request.copy();bad['verification']='VERIFIED';assert http(router+'/v1/quote',token,bad)[0]==422
    report['checks'].append('auth-amount-string-and-no-false-verified')
    _,sol=quote(router,token,'solana:localnet','B');assert sol['chainKey']=='solana:localnet';report['checks'].append('both-parser-sources-and-chain-isolation')
+   prior=cached_quote(router,token,q)
+   router_log=OUTPUT/'dex-router.log';offset=router_log.stat().st_size
    started=time.monotonic();old=q['onlineGeneration'];stop('chain-parser-go');launch('chain-parser-go');wait(go+'/health/ready')
    deadline=time.monotonic()+10
    while True:
@@ -120,8 +159,9 @@ def main():
     _,new=quote(router,token)
     if new['onlineGeneration']>old:break
     assert time.monotonic()<deadline;time.sleep(.05)
-   old_status,old_error=http(router+f'/v1/quotes/{q["quoteId"]}/build',token,{},'POST');assert old_status==409 and old_error['error']=='SNAPSHOT_REORGED',(old_status,old_error)
-   report['checks'].append('parser-restart-new-generation-and-old-quote-invalidation');report['parser_restart_ms']=round((time.monotonic()-started)*1000)
+   report['parser_restart_ms']=round((time.monotonic()-started)*1000)
+   report['quote_revocation']=reclaimed_quote(router,token,prior,new,router_log,offset)
+   report['checks'].append('parser-restart-new-generation-and-old-quote-invalidation')
    stop('chain-parser-rust');quote(router,token);launch('chain-parser-rust');wait(f'http://127.0.0.1:{ports["chain-parser-rust"]}/health/ready');deadline=time.monotonic()+10
    while True:
     wait_scope(router,token,'solana:localnet')

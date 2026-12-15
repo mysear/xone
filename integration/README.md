@@ -1942,6 +1942,18 @@ make -C integration durable-journal-test
 
 测试使用专用回环地址实例与临时凭据。基础设施工具沿用现有路径。PostgreSQL 13 位于 `/usr/local/opt/postgresql@13/bin`，JDK 11 位于 `/Library/Java/JavaVirtualMachines/jdk-11.jdk/Contents/Home`，Kafka 3.9.1 位于 `integration/.runtime/deps/kafka_2.13-3.9.1`。数据库使用 `integration/postgres/schema.sql` 初始化。测试退出时关闭本次实例，删除容器及其匿名卷，并清除 `integration/.runtime/infrastructure/` 下本次生成的数据、凭据和日志。
 
+`kafka-smoke-test` 使用两套解析主备和两个独立 Router。停止第一个 Router，换到空状态目录重启，在停机和重建期间向第二个 Router 查询 EVM 和 Solana。每次采样核对本进程就绪状态、夹具池数、报价视图与图版本。恢复后比较两端完整快照引用（`snapshotRef`）、消耗量、退款、输出和最低输出。报告保留采样阶段、进程号、时间和二进制摘要。离散采样只能证明采样时刻的可用性。
+
+从仓库根目录复用已构建的夹具时，可指定独立产物和一个尚不存在的输出目录。默认报告位于 `integration/artifacts/local/kafka-three-service-smoke.json`。
+
+```bash
+python3 -B integration/tools/acceptance/kafka_smoke.py \
+  --go-parser chain-parser-go/bin/fixture-parser-go \
+  --rust-parser chain-parser-rust/target/debug/fixture-parser-rust \
+  --router dex-router/target/debug/dex-router \
+  --out integration/artifacts/local/router-rebuild
+```
+
 ### 生产连接本地复验
 
 先构建三份正常服务二进制。在仓库根目录使用 Python 3 运行以下命令。需要 Docker、OpenSSL 及所用 PostgreSQL 和 Kafka 镜像。夹具为每个角色生成独立临时证书，服务仅在宿主回环地址可达。
