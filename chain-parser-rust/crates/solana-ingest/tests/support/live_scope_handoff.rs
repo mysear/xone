@@ -1,4 +1,4 @@
-//! Native localnet scope change with a single continuously running Router.
+//! Native localnet scope change with an optional second Router for paired probes.
 //! The validator's own finalized RPC is a consistency check, not an
 //! independent mainnet witness.
 use super::{snapshot_proof, write_json, Parser, Router, Rpc};
@@ -343,7 +343,24 @@ pub(super) async fn check(
         .iter()
         .all(|p| p["pool_id"] != extra.id));
     write_json(&output.join("before.json"), before);
-    let initial_rows = quotes(router, url, &initial, before).await;
+    let control_dir = output.join("control");
+    let mut control = std::env::var_os("XONE_LIVE_YELLOWSTONE_CONTROL_ROUTER").map(|binary| {
+        fs::create_dir(&control_dir).unwrap();
+        let peer = Router::start(Path::new(&binary), &control_dir, url, chain);
+        assert_ne!(router.url, peer.url);
+        let file = fs::File::create_new(output.join("prewarm-control.jsonl")).unwrap();
+        (peer, file, Vec::<Value>::new())
+    });
+    let initial_rows = if let Some((peer, _, _)) = &mut control {
+        let (primary, secondary) = tokio::join!(
+            quotes(router, url, &initial, before),
+            quotes(peer, url, &initial, before)
+        );
+        write_json(&control_dir.join("before-quotes.json"), &secondary);
+        primary
+    } else {
+        quotes(router, url, &initial, before).await
+    };
     write_json(&output.join("before-quotes.json"), &initial_rows);
     let request = &initial_rows[0]["request"];
     let floor = router.scope_floor.clone().unwrap();
@@ -433,10 +450,22 @@ pub(super) async fn check(
                     .or_default() += 1;
                 row["parser_error"] = snapshot;
             }
-            probe(router, request, &mut row, &stream).await;
             // Keep all completed samples even if a later HTTP request,
             // invariant or the overall handoff deadline fails.
             use std::io::Write;
+            if let Some((peer, file, secondary)) = &mut control {
+                // Share one Parser observation and start both Router probes
+                // on this same tick, with independent request timings.
+                let mut other = row.clone();
+                tokio::join!(
+                    probe(router, request, &mut row, &stream),
+                    probe(peer, request, &mut other, &stream)
+                );
+                writeln!(file, "{other}").unwrap();
+                secondary.push(other);
+            } else {
+                probe(router, request, &mut row, &stream).await;
+            }
             writeln!(samples, "{row}").unwrap();
             rows.push(row);
         }
@@ -588,4 +617,32 @@ pub(super) async fn check(
         router, &base, chain, &rows, &floor, previous, promoted, output,
     )
     .await;
+    if let Some((mut peer, _, secondary)) = control {
+        assert_eq!(rows.len(), secondary.len());
+        write_json(
+            &control_dir.join("prewarm.json"),
+            &json!({
+                "pending_ms":pending_ms, "first_expanded_baseline_ms":promoted_ms,
+                "request":request, "parser":availability(&secondary,"parser_ready"),
+                "parser_errors":parser_errors,
+                "router":availability(&secondary,"router_ready"),
+                "quotes":availability(&secondary,"quoted"),"samples":secondary
+            }),
+        );
+        verify_probes(
+            &peer,
+            &base,
+            chain,
+            &secondary,
+            peer.scope_floor.as_ref().unwrap(),
+            previous,
+            promoted,
+            &control_dir,
+        )
+        .await;
+        write_json(
+            &control_dir.join("after-quotes.json"),
+            &quotes(&mut peer, url, chain, &after).await,
+        );
+    }
 }

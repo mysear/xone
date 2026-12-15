@@ -446,7 +446,14 @@ pub struct Api {
 
 enum StateEndpoint<'a> {
     Owner(&'a str),
+    OwnerBaseline(&'a str),
     Peer(&'a str),
+}
+
+// One recovery opportunity per lost ready view, never per failed poll.
+fn recovery_delay(interval: Duration, jitter: u8) -> Duration {
+    let low = (interval / 4).min(Duration::from_millis(50));
+    low + low * u32::from(jitter) / 255
 }
 
 fn state_url_in_scope(path: &str, base: &str) -> bool {
@@ -1591,12 +1598,12 @@ impl Api {
     }
     pub async fn sync_sources(&self) {
         stream::iter(self.config.config.chains.iter())
-            .map(|chain| self.sync_chain(&chain.key))
+            .map(|chain| self.sync_chain(&chain.key, None))
             .buffer_unordered(8)
             .for_each(|()| async {})
             .await;
     }
-    async fn sync_chain(&self, chain: &str) {
+    async fn sync_chain(&self, chain: &str, next_tick: Option<tokio::time::Instant>) {
         let Some(state) = self.chain_sync.get(chain) else {
             return;
         };
@@ -1606,7 +1613,13 @@ impl Api {
         if self.config.config.journal.transport == "kafka" {
             self.sync_kafka(chain).await;
         } else {
-            self.sync_http(chain).await;
+            if self.sync_http(chain).await {
+                if let Some(deadline) = next_tick {
+                    // Manual syncs must not wait for this background timer.
+                    drop(_sync);
+                    self.retry_suspended_owner(chain, state, deadline).await;
+                }
+            }
         }
         self.observe_ready_view(chain);
     }
@@ -1622,11 +1635,15 @@ impl Api {
         state.applying_barrier.store(true, Ordering::Release);
         Some(JournalBatchFence(&state.applying_barrier))
     }
-    async fn sync_http(&self, chain: &str) {
-        for source in &self.config.config.journal.source_urls {
+    async fn sync_http(&self, chain: &str) -> bool {
+        let sources = &self.config.config.journal.source_urls;
+        let mut retry = false;
+        for source in sources {
             match self.sync_source(source, chain).await {
-                Ok(()) => return,
+                Ok(()) => return false,
                 Err(e) => {
+                    retry = sources.len() == 1 && e.0 == "OWNER_BASELINE_503"
+                        && self.replica.view(chain).is_ok_and(|view| self.check_view(&view).is_ok());
                     self.logger.event(
                         "debug",
                         "state_source_unavailable",
@@ -1636,6 +1653,47 @@ impl Api {
             }
         }
         self.replica.suspend(chain);
+        retry
+    }
+    async fn retry_suspended_owner(
+        &self,
+        chain: &str,
+        state: &ChainSync,
+        deadline: tokio::time::Instant,
+    ) {
+        use ring::rand::{SecureRandom, SystemRandom};
+        let journal = &self.config.config.journal;
+        let [source] = journal.source_urls.as_slice() else { return };
+        let mut jitter = [0u8];
+        if SystemRandom::new().fill(&mut jitter).is_err() {
+            return;
+        }
+        let delay = recovery_delay(Duration::from_millis(journal.poll_interval_ms), jitter[0]);
+        let wake = tokio::time::Instant::now() + delay;
+        if wake >= deadline {
+            return;
+        }
+        tokio::time::sleep_until(wake).await;
+        let Ok(_sync) = state.lock.try_lock() else { return };
+        if tokio::time::Instant::now() >= deadline || self.replica.view(chain).is_ok() {
+            return;
+        }
+        // sync_source awaits only HTTP reads, before the synchronous journal
+        // application. Cancellation never splits a publication or a barrier.
+        let result = tokio::time::timeout_at(deadline, self.sync_source(source, chain)).await;
+        let outcome = match result {
+            Ok(Ok(())) => "synced",
+            Ok(Err(_)) => "unavailable",
+            Err(_) => "deadline",
+        };
+        if !matches!(result, Ok(Ok(()))) {
+            self.replica.suspend(chain);
+        }
+        self.logger.event(
+            "debug",
+            "owner_baseline_retry",
+            json!({"chain_key":chain,"delay_ms":delay.as_millis(),"outcome":outcome}),
+        );
     }
     async fn sync_kafka(&self, chain: &str) {
         let key = chain.to_owned();
@@ -1994,8 +2052,9 @@ impl Api {
         );
         Ok(())
     }
-    async fn fetch(&self, source: &str, path: &str) -> Result<Value> {
-        serde_json::from_slice(&self.fetch_raw(source, path).await?)
+    async fn fetch(&self, endpoint: StateEndpoint<'_>, path: &str) -> Result<Value> {
+        let raw = self.fetch_raw_limited(endpoint, path, self.config.config.journal.max_payload_bytes).await?;
+        serde_json::from_slice(&raw)
             .map_err(|_| err("STATE_SOURCE_JSON"))
     }
     async fn fetch_raw(&self, source: &str, path: &str) -> Result<Vec<u8>> {
@@ -2013,8 +2072,9 @@ impl Api {
         limit: usize,
     ) -> Result<Vec<u8>> {
         let journal = &self.config.config.journal;
+        let baseline = matches!(endpoint, StateEndpoint::OwnerBaseline(_));
         let (client, token) = match endpoint {
-            StateEndpoint::Owner(base) if self.owner_tls_client.is_some() => {
+            StateEndpoint::Owner(base) | StateEndpoint::OwnerBaseline(base) if self.owner_tls_client.is_some() => {
                 if !journal.source_urls.iter().any(|url| url == base)
                     || !state_url_in_scope(path, base)
                 {
@@ -2039,7 +2099,7 @@ impl Api {
                     None => (None, journal.source_auth_tokens.get(base)),
                 }
             }
-            StateEndpoint::Owner(_) => {
+            StateEndpoint::Owner(_) | StateEndpoint::OwnerBaseline(_) => {
                 let token = journal
                     .source_auth_tokens
                     .iter()
@@ -2070,6 +2130,9 @@ impl Api {
             .send()
             .await
             .map_err(|_| err("STATE_SOURCE_NETWORK"))?;
+        if baseline && response.status() == StatusCode::SERVICE_UNAVAILABLE {
+            return Err(err("OWNER_BASELINE_503"));
+        }
         if !response.status().is_success() {
             return Err(err("STATE_SOURCE_STATUS"));
         }
@@ -2091,7 +2154,7 @@ impl Api {
     }
     async fn sync_source(&self, source: &str, chain: &str) -> Result<()> {
         let snapshot: Snapshot = serde_json::from_value(
-            self.fetch(source, &format!("{source}/internal/chains/{chain}/baseline"))
+            self.fetch(StateEndpoint::OwnerBaseline(source), &format!("{source}/internal/chains/{chain}/baseline"))
                 .await?,
         )
         .map_err(|_| err("BASELINE_SCHEMA"))?;
@@ -2142,7 +2205,7 @@ impl Api {
                     return self.replica.restore_owner_checkpoint(snapshot);
                 }
                 let records: Vec<Record> = serde_json::from_value(
-                    self.fetch(source, &format!(
+                    self.fetch(StateEndpoint::Owner(source), &format!(
                         "{source}/internal/chains/{chain}/journal?after={}",
                         reference.journal_seq
                     ))
@@ -4314,8 +4377,8 @@ pub(crate) async fn serve(
             let mut ticker = tokio::time::interval(poll_interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
-                ticker.tick().await;
-                sync.sync_chain(&key).await;
+                let tick = ticker.tick().await;
+                sync.sync_chain(&key, Some(tick + poll_interval)).await;
             }
         }));
     }
@@ -4499,6 +4562,62 @@ mod recovery_tests {
     use super::*;
     use crate::evm_snapshot::snapshot;
     use xone_kafka_transport::{KafkaProducer, Unit};
+
+    #[test]
+    fn baseline_retry_jitter_leaves_room_for_the_regular_tick() {
+        for ms in [1, 10, 200, 60_000] {
+            let interval = Duration::from_millis(ms);
+            let first = recovery_delay(interval, 0);
+            let last = recovery_delay(interval, u8::MAX);
+            assert!(first > Duration::ZERO && first < last);
+            assert!(last <= interval / 2 && last <= Duration::from_millis(100));
+        }
+    }
+
+    #[tokio::test]
+    async fn baseline_retry_excludes_journal_503_manual_sync_and_missed_ticks() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let source = format!("http://{}", listener.local_addr().unwrap());
+        let mut config = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
+        config.config.journal.source_urls = vec![source.clone()];
+        let api = Api::new(config).unwrap();
+        let first = snapshot(1);
+        let chain = &first.reference.block.chain_key;
+        let mut next = snapshot(2);
+        next.reference.online_generation = first.reference.online_generation;
+        let calls = Arc::new(AtomicU64::new(0));
+        let counter = calls.clone();
+        let routes = Router::new().route(
+            &format!("/internal/chains/{chain}/baseline"),
+            get(move || {
+                let body = next.clone();
+                let index = counter.fetch_add(1, Ordering::Relaxed);
+                async move {
+                    if index == 0 {
+                        Json(body).into_response()
+                    } else {
+                        StatusCode::SERVICE_UNAVAILABLE.into_response()
+                    }
+                }
+            }),
+        ).route(
+            &format!("/internal/chains/{chain}/journal"),
+            get(|| async { StatusCode::SERVICE_UNAVAILABLE }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        api.replica.install_baseline(first.clone()).unwrap();
+        assert_eq!(api.sync_source(&source, chain).await.unwrap_err().0, "STATE_SOURCE_STATUS");
+        assert!(api.replica.view(chain).is_ok());
+
+        api.sync_chain(chain, None).await;
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert!(api.replica.view(chain).is_err());
+        api.replica.restore_owner_checkpoint(first.clone()).unwrap();
+        api.sync_chain(chain, Some(tokio::time::Instant::now())).await;
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+        assert!(api.replica.view(chain).is_err());
+        server.abort();
+    }
 
     #[tokio::test]
     async fn quote_survives_a_continuous_writer_handoff_but_not_a_checkpoint_jump() {

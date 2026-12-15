@@ -300,3 +300,11 @@ During normal publication, `VALIDATING_BANK`, `PUBLISHING_BANK` and
 `CHECKPOINTING_BANK` distinguish local work from the finalized witness RPC.
 The first planned handoff keeps its existing readiness checks while the
 incoming subscription prepares its first publication.
+
+Set `XONE_LIVE_YELLOWSTONE_CONTROL_ROUTER` to the absolute path of another
+Router binary for a paired run. Both Routers use the same Parser and separate
+listeners, state and logs. Each tick shares one baseline observation and
+probes both Routers concurrently. Match `prewarm.jsonl` to
+`prewarm-control.jsonl` by sample position and elapsed time. The second
+Router's quote files, journal evidence and logs are under `control/`.
+Swap binary assignments in a second run to check for startup order effects.
