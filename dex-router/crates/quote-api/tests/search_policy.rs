@@ -122,14 +122,37 @@ async fn http_replays_two_shared_routes_beyond_the_four_part_grid() {
         (false, [(538, 701), (526, 788), (467, 760)], "101"),
         (true, [(300, 336), (501, 441), (650, 761)], "52"),
     ] {
-        let quote = shared_pair_quote(exact_out, exact_out, reserves, 53, 1000, 106).await;
-        let field = if exact_out { "requiredSellAmount" } else { "grossBuyAmount" };
-        let search = &quote["quality"]["allocationSearch"];
-        assert_eq!(quote[field], expected, "{search}");
-        assert_eq!(search["evaluations"], 106, "{search}");
-        assert_eq!(search["offGridEvaluations"], 98, "{search}");
-        assert_eq!(search["selectedOutsideGrid"], true);
-        assert_eq!(search["budgetExhausted"], false);
+        // Two singles plus 52 positive integer splits in both orders.
+        // Both limits complete the eight grid plans, only 106 finishes refinement.
+        for cap in [105, 106] {
+            let quote = shared_pair_quote(exact_out, exact_out, reserves, 53, 1000, cap).await;
+            assert_eq!(quote["estimateOnly"], true);
+            let quality = &quote["quality"];
+            let search = &quality["allocationSearch"];
+            let cut = cap < 106;
+            assert_eq!(search["evaluations"], cap, "{search}");
+            assert_eq!(search["offGridEvaluations"], cap - 8, "{search}");
+            assert_eq!(search["exhaustiveWithinGrid"], true, "{search}");
+            assert_eq!(search["allocationLimitHit"], cut, "{search}");
+            assert_eq!(search["budgetExhausted"], cut, "{search}");
+            assert_eq!(quality["budgetExhausted"], cut, "{quality}");
+            let reasons = if cut {
+                json!(["ALLOCATION_LIMIT"])
+            } else {
+                json!([])
+            };
+            assert_eq!(quality["budgetReasons"], reasons, "{quality}");
+            assert_eq!(quality["optimalityClaim"], "HEURISTIC_WITHIN_SCOPE");
+            if !cut {
+                let field = if exact_out {
+                    "requiredSellAmount"
+                } else {
+                    "grossBuyAmount"
+                };
+                assert_eq!(quote[field], expected, "{search}");
+                assert_eq!(search["selectedOutsideGrid"], true);
+            }
+        }
     }
 }
 
