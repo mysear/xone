@@ -150,7 +150,7 @@ pub(crate) mod tests {
         populated_with_budget(QuoteViewBudget::default()).await
     }
 
-    async fn populated_with_budget(budget: QuoteViewBudget) -> (Api, Snapshot, String, String) {
+    pub(crate) fn direct_v2_fixture() -> (ConfigSnapshot, Snapshot, Value) {
         let data: Value =
             serde_json::from_str(include_str!("../../../test/contracts/v2-exact-out.json"))
                 .unwrap();
@@ -188,12 +188,17 @@ pub(crate) mod tests {
         // the entire quote TTL before the first cache entry is available.
         config.config.routing.max_hops = 1;
         config.config.routing.max_splits = 1;
-        let api = Api::with_quote_view_budget(config, budget).unwrap();
-        api.replica.install_baseline(snapshot.clone()).unwrap();
         let request = json!({"chainKey":"evm:31337", "kind":"EXACT_OUT", "sellToken":data["grid"]["paths"][0][0],
             "buyToken":data["grid"]["paths"][0][1], "buyAmount":data["grid"]["target_output"],
             "maxSellAmount":data["grid"]["max_input"], "caller":data["context"]["sender"],
             "recipient":data["context"]["recipient"], "slippageBps":50, "verification":"FAST"});
+        (config, snapshot, request)
+    }
+
+    async fn populated_with_budget(budget: QuoteViewBudget) -> (Api, Snapshot, String, String) {
+        let (config, snapshot, request) = direct_v2_fixture();
+        let api = Api::with_quote_view_budget(config, budget).unwrap();
+        api.replica.install_baseline(snapshot.clone()).unwrap();
         let exact_out = api
             .quote_exact_out(serde_json::from_value(request.clone()).unwrap())
             .await

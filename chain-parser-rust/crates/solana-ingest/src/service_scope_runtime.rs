@@ -85,11 +85,13 @@ impl Parser {
             transactions: bank.transactions.clone(),
         })
     }
-    pub(super) async fn restore_cached_scope(
+    pub(super) fn prepare_cached_scope(
         &self,
         original: &Chain,
         ids: &[String],
-    ) -> Result<()> {
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<(Chain, Snapshot, ScopeMaterial)> {
+        super::check_scope_budget(deadline)?;
         let material = self
             .certified
             .lock()
@@ -142,9 +144,27 @@ impl Parser {
         snapshot.source = material.source.clone();
         snapshot.history_gaps = published.history_gaps;
         snapshot.history_gap_archive = published.history_gap_archive;
-        self.commit_snapshot(&target, snapshot, false, Some(material))
-            .await?;
-        Ok(())
+        Ok((target, snapshot, material))
+    }
+
+    // Called under the original actor and only before a publication starts.
+    // Durable demands are allowed, an unresolved publication or stream handoff
+    // precludes certifying that the old scope remains usable.
+    pub(super) async fn retained_scope_ready(&self, key: &str, expected: &SnapshotRef) -> bool {
+        if !self.stores[key]
+            .lock()
+            .is_ok_and(|db| db.settled_scope(expected).is_ok())
+        {
+            return false;
+        }
+        self.checked_current(key)
+            .await
+            .is_ok_and(|snapshot| snapshot.reference == *expected)
+            && self.stream_status(key).is_ok_and(|status| {
+                status.phase == "LIVE"
+                    && status.session_committed
+                    && status.pending_scope_session.is_none()
+            })
     }
     pub(super) async fn checked_current(&self, key: &str) -> Result<Snapshot> {
         if self.source.is_some() {

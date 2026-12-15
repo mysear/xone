@@ -215,7 +215,7 @@ pub(super) struct ExactOutCached {
     pub(super) quote_verification_evidence: Option<Value>,
     pub(super) evm_preparation: Option<evm_preparation::Prepared>,
 }
-fn missing_state(error: &xone_domain::Error) -> bool {
+pub(super) fn missing_state(error: &xone_domain::Error) -> bool {
     use xone_routing::exact_out::{MISSING_RAW_BALANCES, MISSING_V2_SWAP_STATE};
     matches!(
         error.0.as_str(),
@@ -241,10 +241,12 @@ impl Api {
     async fn quote_exact_out_detailed(&self, request: ExactOutRequest, admission: Admission<'_>) -> Result<Value> {
         admission.check_request(&request.chain_key, &request.kind, &request.verification, request.constraints.as_ref())?;
         request.validate()?;
+        let (budget, _) = estimate::routing_limits(&self.config.config.routing, request.constraints.as_ref())?;
+        let pair = Some((request.sell_token.as_str(), request.buy_token.as_str(), budget));
         if request.caller.is_empty() {
             return self
-                .quote_with_current_view(&request.chain_key, admission, |view, deadline| {
-                    self.estimate(request.clone().into(), view, deadline)
+                .quote_with_current_view(&request.chain_key, admission, pair, |view, deadline, scope| {
+                    self.estimate(request.clone().into(), view, deadline, scope)
                 })
                 .await;
         }
@@ -254,8 +256,8 @@ impl Api {
             &request.sell_token,
             &request.buy_token,
         )?;
-        self.quote_with_current_view(&request.chain_key, admission, |view, deadline| {
-            self.quote_exact_out_at(&request, view, verified_backend.clone(), deadline)
+        self.quote_with_current_view(&request.chain_key, admission, pair, |view, deadline, scope| {
+            self.quote_exact_out_at(&request, view, verified_backend.clone(), deadline, scope)
         })
         .await
     }
@@ -266,6 +268,7 @@ impl Api {
         view: Arc<QuoteView>,
         verified_backend: Option<Arc<local_simulation::LocalSimulation>>,
         deadline: Instant,
+        scope: scope_recovery::Quality,
     ) -> Result<Value> {
         self.check_view(&view)?;
         let solana_costs = candidate_costs::solana_enabled(&self.config, &request.chain_key);
@@ -293,6 +296,7 @@ impl Api {
         if let Some(price) = price_identity {
             identity["candidate_price_book"] = json!(price);
         }
+        scope.bind(&mut identity);
         let request_hash = hash(&identity)?;
         let (existing, quote_permit) = self.admit_quote(
             &request.chain_key,
@@ -904,6 +908,7 @@ impl Api {
         }
         cost_fallback::publish_amount(&mut cached.response, &cached.plan.context.sell_token)?;
         super::quote_budget::publish(&mut cached.response["quality"]);
+        scope.publish(&mut cached.response["quality"]);
         identity["plan_hash"] = cached.plan.plan_hash.clone().into();
         super::execution_binding::publish(&view, &cached.plan.context, &mut cached.response)?;
         let quote_id = super::quote_verification::bind_quote_id(identity, &mut cached.response)?;

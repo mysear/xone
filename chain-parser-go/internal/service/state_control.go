@@ -128,10 +128,39 @@ func (c *stateControl) EnsurePoolScope(ctx context.Context, request *pb.StateSco
 	if _, err := c.chainStore(key); err != nil {
 		return nil, err
 	}
-	result, fail := c.owner.admitPoolScope(ctx, key, poolScopeRequest{
+	scope := poolScopeRequest{
 		PoolIDs: slices.Clone(request.GetPoolIds()), ExpectedGeneration: request.GetExpectedOnlineGeneration(),
-	})
+	}
+	var accepted *pb.SnapshotRef
+	if budget := request.GetBudgetMs(); budget != 0 || request.GetExpectedReference() != nil {
+		if budget == 0 || budget > c.owner.cfg.Config.Journal.TimeoutMS || request.GetExpectedReference() == nil {
+			return nil, status.Error(codes.InvalidArgument, "INVALID_POOL_SCOPE_BUDGET")
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, time.Duration(budget)*time.Millisecond)
+		defer cancel()
+		ref, err := domain.RefFromProto(request.GetExpectedReference())
+		if err != nil {
+			return nil, status.Error(codes.InvalidArgument, "INVALID_POOL_SCOPE_REFERENCE")
+		}
+		scope.expectedReference = &ref
+		// Re-encode the checked fields instead of reflecting unknown wire data.
+		accepted, err = domain.RefToProto(ref)
+		if err != nil {
+			return nil, status.Error(codes.InvalidArgument, "INVALID_POOL_SCOPE_REFERENCE")
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
+	result, fail := c.owner.admitPoolScope(ctx, key, scope)
+	if err := ctx.Err(); err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
 	if fail != nil {
+		if scope.expectedReference != nil && fail.retainedScopeReady != nil && *fail.retainedScopeReady {
+			return nil, status.Error(codes.Unavailable, "POOL_SCOPE_RETAINED")
+		}
 		switch fail.status {
 		case http.StatusBadRequest:
 			return nil, status.Error(codes.InvalidArgument, fail.reason)
@@ -149,6 +178,7 @@ func (c *stateControl) EnsurePoolScope(ctx context.Context, request *pb.StateSco
 	}
 	return &pb.StateScopeResult{
 		Reference: wireRef, PoolIds: result.PoolIDs, StrictHistoricalBankProof: result.StrictHistoricalBankProof,
+		AcceptedReference: accepted,
 	}, nil
 }
 

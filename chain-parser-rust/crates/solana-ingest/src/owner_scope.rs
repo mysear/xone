@@ -1033,6 +1033,20 @@ impl Store {
     }
 }
 impl Store {
+    pub(crate) fn settled_scope(&self, reference: &SnapshotRef) -> xone_domain::Result<()> {
+        let ledger = load(self)
+            .map_err(|e| err(&e.to_string()))?
+            .ok_or_else(|| err("SCOPE_LEDGER_REQUIRED"))?;
+        if ledger.intent.is_some()
+            || self.prepared()?.is_some()
+            || self.previous().as_ref() != Some(reference)
+        {
+            return Err(err("SCOPE_READY_REFERENCE_CHANGED"));
+        }
+        self.checked_scope_commit(&ledger, reference)?;
+        Ok(())
+    }
+
     pub(crate) fn check_scope_snapshot(&self, reference: &SnapshotRef) -> xone_domain::Result<()> {
         let l = load(self)
             .map_err(|e| err(&e.to_string()))?

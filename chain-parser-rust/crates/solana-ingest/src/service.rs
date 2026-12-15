@@ -537,6 +537,7 @@ impl Parser {
         })
         .await
         .map_err(|_| err("PARSER_REANCHOR_TASK"))?
+        .map(drop)
     }
     async fn reanchor_locked(&self, chain: &Chain, startup: bool) -> Result<()> {
         let mut failed_pool = None;
@@ -2325,13 +2326,15 @@ mod readiness_tests {
 fn spawn_owned_scope_recovery<F>(
     actor: tokio::sync::OwnedMutexGuard<()>,
     work: F,
-) -> tokio::task::JoinHandle<Result<()>>
+) -> tokio::task::JoinHandle<Result<tokio::sync::OwnedMutexGuard<()>>>
 where
     F: std::future::Future<Output = Result<()>> + Send + 'static,
 {
     tokio::spawn(async move {
-        let _actor = actor;
-        work.await
+        // Keep exclusive ownership through the caller's post-commit checks.
+        // A cancelled waiter still leaves the guard with the settling task.
+        work.await?;
+        Ok(actor)
     })
 }
 
@@ -2340,6 +2343,36 @@ where
 struct EnsureScopeRequest {
     pool_ids: Vec<String>,
     expected_online_generation: u64,
+}
+
+// Only private StateControl accepts a pinned reference and a request budget.
+// Keep the legacy HTTP schema generation-only.
+struct ScopeAdmission {
+    expected: SnapshotRef,
+    deadline: tokio::time::Instant,
+}
+
+impl ScopeAdmission {
+    fn permits_receipt(&self, result: &SnapshotRef) -> bool {
+        let anchor = &self.expected;
+        result == anchor
+            || (result.block == anchor.block
+                && result.writer_epoch == anchor.writer_epoch
+                && result.canonical_epoch == anchor.canonical_epoch
+                && result.owner_service == anchor.owner_service
+                && result.owner_assignment_version == anchor.owner_assignment_version
+                && result.schema_version == anchor.schema_version
+                && result.online_generation > anchor.online_generation
+                && result.journal_seq > anchor.journal_seq
+                && result.scope_hash != anchor.scope_hash)
+    }
+}
+
+fn check_scope_budget(deadline: Option<tokio::time::Instant>) -> Result<()> {
+    if deadline.is_some_and(|end| tokio::time::Instant::now() >= end) {
+        return Err(err("POOL_SCOPE_DEADLINE"));
+    }
+    Ok(())
 }
 
 struct EnsureScopeOutcome {
@@ -2370,7 +2403,7 @@ async fn ensure_pool_scope(
         Ok(v) => v,
         Err(_) => return failure(StatusCode::BAD_REQUEST, "INVALID_POOL_SCOPE"),
     };
-    match ensure_scope(&s, chain, requested).await {
+    match ensure_scope(&s, chain, requested, None).await {
         Ok(outcome) => (
             StatusCode::OK,
             Json(json!({"ready":true,"scope":"PARSER_STATE_SCOPE","pool_ids":outcome.pool_ids,"snapshot_ref":outcome.reference,"history_blocks_readiness":false,"strict_historical_bank_proof":outcome.strict_historical_bank_proof})),
@@ -2383,6 +2416,7 @@ async fn ensure_scope(
     s: &Parser,
     chain: String,
     mut requested: EnsureScopeRequest,
+    admission: Option<&ScopeAdmission>,
 ) -> std::result::Result<EnsureScopeOutcome, (StatusCode, xone_domain::Error)> {
     let failure = |code, reason: &str| Err((code, err(reason)));
     if !s.started.load(Ordering::Acquire) {
@@ -2427,26 +2461,36 @@ async fn ensure_scope(
             "SCOPE_VERSIONED_SOURCE_REQUIRED",
         );
     }
-    let Ok(actor) = s.chain_actors[&chain].clone().try_lock_owned() else {
+    let Ok(mut actor) = s.chain_actors[&chain].clone().try_lock_owned() else {
         return failure(StatusCode::TOO_MANY_REQUESTS, "CHAIN_ACTOR_BUSY");
     };
     if *s.stream_stop.borrow() {
         return failure(StatusCode::SERVICE_UNAVAILABLE, "PARSER_NOT_STARTED");
     }
-    let mut actor = Some(actor);
-    let generation = match s
+    let previous = s
         .stores
         .get(&chain)
         .and_then(|store| store.lock().ok())
-        .and_then(|store| store.previous())
-    {
-        Some(r) => r.online_generation,
-        None => 0,
-    };
+        .and_then(|store| store.previous());
+    let generation = previous.as_ref().map_or(0, |r| r.online_generation);
     if requested.expected_online_generation == 0
         || requested.expected_online_generation != generation
     {
         return failure(StatusCode::CONFLICT, "POOL_SCOPE_GENERATION_CHANGED");
+    }
+    let deadline = admission.map(|a| a.deadline);
+    if let Some(admission) = admission {
+        // A new slot or writer may advance within one generation. Check the
+        // full durable and serving references under the same actor as demand.
+        let expected = &admission.expected;
+        if previous.as_ref() != Some(expected)
+            || expected.owner_service != config.owner_service
+            || expected.owner_assignment_version != config.assignment_version
+            || !s.current(&chain).is_ok_and(|v| v.reference == *expected)
+        {
+            return failure(StatusCode::CONFLICT, "POOL_SCOPE_REFERENCE_CHANGED");
+        }
+        check_scope_budget(deadline).map_err(|e| (StatusCode::GATEWAY_TIMEOUT, e))?;
     }
     if s.source.is_none() && s.config.config.yellowstone.contains_key(&chain) {
         let lease = s.writers[&chain]
@@ -2461,6 +2505,9 @@ async fn ensure_scope(
             return failure(StatusCode::SERVICE_UNAVAILABLE, "PARSER_NOT_STARTED");
         }
         let current = s.current(&chain).ok();
+        if admission.is_some_and(|a| current.as_ref().is_none_or(|v| v.reference != a.expected)) {
+            return failure(StatusCode::CONFLICT, "POOL_SCOPE_REFERENCE_CHANGED");
+        }
         let missing: Vec<_> = requested
             .pool_ids
             .iter()
@@ -2476,26 +2523,51 @@ async fn ensure_scope(
             if let Err(error) = s.stores[&chain]
                 .lock()
                 .map_err(|_| err("STATE_LOCK_POISONED"))
-                .and_then(|mut db| db.request_scope(&missing, generation, max_pools, &admitted_ids))
+                .and_then(|mut db| {
+                    check_scope_budget(deadline)?;
+                    db.request_scope(&missing, generation, max_pools, &admitted_ids)
+                })
             {
                 return failure(StatusCode::SERVICE_UNAVAILABLE, &error.0);
             }
         }
         if current.is_some() && !missing.is_empty() {
+            let prepared = s.prepare_cached_scope(&config, &missing, deadline);
+            let (target, snapshot, material) = match prepared {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    // Only a dependency gap before commit may fall back to a
+                    // freshly requalified old view. A failed commit is ambiguous.
+                    if error.0 == "SCOPE_DEPENDENCIES_INCOMPLETE" {
+                        if let Some(a) = admission {
+                            if s.retained_scope_ready(&chain, &a.expected).await {
+                                return failure(
+                                    StatusCode::FAILED_DEPENDENCY,
+                                    "POOL_SCOPE_RETAINED",
+                                );
+                            }
+                        }
+                    }
+                    return failure(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "POOL_SCOPE_STREAM_RECOVERY_PENDING",
+                    );
+                }
+            };
             let recovery = s.clone();
-            let recovery_chain = config.clone();
-            let task = spawn_owned_scope_recovery(actor.take().expect("scope actor"), async move {
-                recovery.restore_cached_scope(&recovery_chain, &missing).await
+            let task = spawn_owned_scope_recovery(actor, async move {
+                check_scope_budget(deadline)?;
+                recovery
+                    .commit_snapshot(&target, snapshot, false, Some(material))
+                    .await?;
+                Ok(())
             });
-            if !matches!(task.await, Ok(Ok(()))) {
-                return failure(
+            actor = match task.await {
+                Ok(Ok(guard)) => guard,
+                _ => return failure(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "POOL_SCOPE_STREAM_RECOVERY_PENDING",
-                );
-            }
-            actor = match s.chain_actors[&chain].clone().try_lock_owned() {
-                Ok(g) => Some(g),
-                Err(_) => return failure(StatusCode::TOO_MANY_REQUESTS, "CHAIN_ACTOR_BUSY"),
+                ),
             };
         }
     }
@@ -2506,6 +2578,9 @@ async fn ensure_scope(
                 <= s.config.config.baseline_age_ms(&chain)
     };
     if !s.current(&chain).is_ok_and(|snapshot| fresh(&snapshot)) {
+        if admission.is_some() {
+            return failure(StatusCode::SERVICE_UNAVAILABLE, "POOL_SCOPE_NOT_READY");
+        }
         if s.source.is_none() && s.config.config.yellowstone.contains_key(&chain) {
             return failure(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -2517,7 +2592,7 @@ async fn ensure_scope(
         // when the request waiter is dropped. Never timeout/drop a publish future.
         let recovery = s.clone();
         let recovery_chain = config.clone();
-        let task = spawn_owned_scope_recovery(actor.take().expect("scope actor"), async move {
+        let task = spawn_owned_scope_recovery(actor, async move {
             let result = recovery.reanchor_locked(&recovery_chain, false).await;
             if result.is_err() {
                 if let Err(error) = recovery.revoke_scope(&recovery_chain).await {
@@ -2537,18 +2612,18 @@ async fn ensure_scope(
             }
             result
         });
-        if !matches!(task.await, Ok(Ok(()))) {
-            return failure(StatusCode::SERVICE_UNAVAILABLE, "POOL_SCOPE_RESTORE_FAILED");
-        }
-        actor = match s.chain_actors[&chain].clone().try_lock_owned() {
-            Ok(v) => Some(v),
-            Err(_) => return failure(StatusCode::TOO_MANY_REQUESTS, "CHAIN_ACTOR_BUSY"),
+        actor = match task.await {
+            Ok(Ok(guard)) => guard,
+            _ => return failure(StatusCode::SERVICE_UNAVAILABLE, "POOL_SCOPE_RESTORE_FAILED"),
         };
     }
     let snapshot = match s.checked_current(&chain).await {
         Ok(v) if fresh(&v) => v,
         _ => return failure(StatusCode::SERVICE_UNAVAILABLE, "POOL_SCOPE_NOT_READY"),
     };
+    if admission.is_some_and(|a| !a.permits_receipt(&snapshot.reference)) {
+        return failure(StatusCode::CONFLICT, "POOL_SCOPE_REFERENCE_CHANGED");
+    }
     if requested
         .pool_ids
         .iter()

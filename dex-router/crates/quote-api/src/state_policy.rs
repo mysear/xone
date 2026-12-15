@@ -427,7 +427,8 @@ impl Api {
         &self,
         chain: &str,
         admission: Admission<'_>,
-        mut quote: impl FnMut(Arc<QuoteView>, Instant) -> F,
+        pair: Option<(&str, &str, xone_routing::Budget)>,
+        mut quote: impl FnMut(Arc<QuoteView>, Instant, scope_recovery::Quality) -> F,
     ) -> Result<Value>
     where
         F: std::future::Future<Output = Result<Value>>,
@@ -443,20 +444,53 @@ impl Api {
             if !admission.allows_source(&view.source) {
                 return Err(err("TENANT_POLICY_DENIED"));
             }
-            let result = QUOTE_PROGRESS
-                .scope(progress.clone(), quote(view.clone(), deadline))
-                .await;
-            if result.is_ok() && Instant::now() >= deadline {
-                return Err(err("BUDGET_EXHAUSTED"));
-            }
+            // Recovery can advance the view or race a normal journal update.
+            // Keep a lightweight fence for the same one-retry policy in either
+            // case, without pinning the old bank while the owner is publishing.
+            let prepared = match pair.filter(|_| self.scope_recovery.contains_key(chain)) {
+                Some(pair) => {
+                    let fence = (view.reference.clone(), view.writer_continuity());
+                    self.ensure_quote_scope(view, pair, deadline).await.map_err(|e| (e, fence))
+                }
+                None => Ok((view, scope_recovery::Quality::default())),
+            };
+            let (result, (previous, lineage)) = match prepared {
+                Ok((ready, scope)) => {
+                    if !admission.allows_source(&ready.source) {
+                        return Err(err("TENANT_POLICY_DENIED"));
+                    }
+                    let retained = scope.retained();
+                    let truncated = scope.truncated;
+                    let result = QUOTE_PROGRESS
+                        .scope(progress.clone(), quote(ready.clone(), deadline, scope))
+                        .await;
+                    if (retained || truncated) && matches!(&result, Err(error)
+                        if error.0 == "NO_ROUTE" || exact_out::missing_state(error))
+                    {
+                        return Err(err(if truncated { "BUDGET_EXHAUSTED" } else { "CHAIN_NOT_READY" }));
+                    }
+                    if result.is_ok() {
+                        if retained {
+                            self.check_view(&ready)?;
+                            if self.replica.view(chain)?.reference != ready.reference {
+                                return Err(err("CHAIN_NOT_READY"));
+                            }
+                        }
+                        if Instant::now() >= deadline {
+                            return Err(err("BUDGET_EXHAUSTED"));
+                        }
+                        return result;
+                    }
+                    (result, (ready.reference.clone(), ready.writer_continuity()))
+                }
+                Err((error, fence)) => (Err(error), fence),
+            };
             if !refresh_retried
                 && matches!(&result, Err(error)
                     if matches!(error.0.as_str(), "SNAPSHOT_REORGED" | "QUOTE_STATE_CHANGED"))
             {
                 // Release our failed attempt before requesting another version,
                 // including when the configured budget allows a single view.
-                let previous = view.reference.clone();
-                drop(view);
                 let current = match self.acquire_quote_view(chain) {
                     Ok(current) => current,
                     Err(error) if error.0 == "CHAIN_NOT_READY" => return result,
@@ -475,9 +509,6 @@ impl Api {
             if refresh_retried || !matches!(&result, Err(error) if error.0 == "STATE_TOO_OLD") {
                 return result;
             }
-            let previous = view.reference.clone();
-            let lineage = view.writer_continuity();
-            drop(view);
             let interval =
                 Duration::from_millis(self.config.config.journal.poll_interval_ms.clamp(25, 100));
             loop {
@@ -738,7 +769,7 @@ mod tests {
         let next = snapshot(2);
         let mut attempts = 0;
         let result = api
-            .quote_with_current_view(CHAIN, Admission::Admin, |view, _| {
+            .quote_with_current_view(CHAIN, Admission::Admin, None, |view, _, _| {
                 attempts += 1;
                 std::future::ready(if attempts == 1 {
                     api.replica.install_baseline(next.clone()).unwrap();
@@ -762,7 +793,7 @@ mod tests {
         let api = Api::new(config).unwrap();
         api.replica.install_baseline(snapshot(1)).unwrap();
         let next = snapshot(2);
-        let quote = api.quote_with_current_view(CHAIN, Admission::Admin, |view, _| {
+        let quote = api.quote_with_current_view(CHAIN, Admission::Admin, None, |view, _, _| {
             std::future::ready(if view.reference.journal_seq == 1 {
                 Err(err("STATE_TOO_OLD"))
             } else {
@@ -789,7 +820,7 @@ mod tests {
             let sync = &api.chain_sync[CHAIN];
             let mut attempts = 0;
             let result = api
-                .quote_with_current_view(CHAIN, Admission::Admin, |_, _| {
+                .quote_with_current_view(CHAIN, Admission::Admin, None, |_, _, _| {
                     attempts += 1;
                     assert_eq!(attempts, 1, "{change}");
                     match change {
@@ -829,7 +860,7 @@ mod tests {
         api.replica.install_baseline(old).unwrap();
         let mut cutoff = None;
         let result = api
-            .quote_with_current_view(CHAIN, Admission::Admin, |view, deadline| {
+            .quote_with_current_view(CHAIN, Admission::Admin, None, |view, deadline, _| {
                 assert!(cutoff.replace(deadline).is_none());
                 std::future::ready(api.check_view(&view).map(|_| json!(view.reference)))
             })
@@ -864,7 +895,7 @@ mod tests {
                 "buyToken":initial.pools[0].token1,"slippageBps":50,"verification":"FAST"});
             let mut attempts = Vec::new();
             let result = api
-                .quote_with_current_view(CHAIN, Admission::Admin, |view, deadline| {
+                .quote_with_current_view(CHAIN, Admission::Admin, None, |view, deadline, scope| {
                     if attempts.is_empty() {
                         api.replica.install_baseline(current.clone()).unwrap();
                     }
@@ -881,7 +912,7 @@ mod tests {
                             .unwrap()
                             .into()
                     };
-                    api.estimate(request, view, deadline)
+                    api.estimate(request, view, deadline, scope)
                 })
                 .await
                 .unwrap();
@@ -935,7 +966,7 @@ mod tests {
             api.replica.install_baseline(initial).unwrap();
             let mut attempts = 0;
             let result = api
-                .quote_with_current_view(CHAIN, Admission::Admin, |view, _| {
+                .quote_with_current_view(CHAIN, Admission::Admin, None, |view, _, _| {
                     attempts += 1;
                     if attempts == 1 {
                         if changed == "revoked" {
@@ -959,7 +990,7 @@ mod tests {
         api.replica.install_baseline(snapshot(1)).unwrap();
         let mut attempts = 0;
         let result = api
-            .quote_with_current_view(CHAIN, Admission::Admin, |view, _| {
+            .quote_with_current_view(CHAIN, Admission::Admin, None, |view, _, _| {
                 attempts += 1;
                 api.replica
                     .install_baseline(snapshot(attempts + 1))

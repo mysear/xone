@@ -1,9 +1,9 @@
 use super::*;
-fn fixture() -> Parser {
+pub(super) async fn fixture(label: &str) -> Parser {
     let mut cfg = xone_config::load("../../config/config-test.yaml", "chain-parser-rust").unwrap();
     cfg.config.state.path = std::env::temp_dir()
         .join(format!(
-            "xone-scope-http-{}-{}",
+            "xone-scope-{label}-{}-{}",
             std::process::id(),
             now_ms()
         ))
@@ -12,20 +12,18 @@ fn fixture() -> Parser {
     cfg.token = "unit-test-explicit-api-token-12345".into();
     let snapshot = crate::owner_baseline::snapshot(now_ms());
     let source = Arc::new(move |_: &Chain| Ok(snapshot.clone()));
-    Parser::with_source(cfg, Some(source)).unwrap()
+    let mut parser = Parser::with_source(cfg, Some(source)).unwrap();
+    parser.start().await.unwrap();
+    let (catalog, _) = crate::owner_baseline::normal_bank::archive();
+    Arc::make_mut(&mut parser.config).config.chains[0].pools = catalog.pools;
+    parser
 }
 #[tokio::test]
 async fn authenticated_scope_control_uses_current_complete_generation() {
-    let mut parser = fixture();
-    parser.start().await.unwrap();
+    let parser = fixture("http").await;
     let chain = parser.config.config.chains[0].key.clone();
     let snapshot = parser.current(&chain).unwrap();
     let id = snapshot.pools[0].pool_id.clone();
-    let mut c = parser.config.as_ref().clone();
-    let mut p: xone_config::PoolConfig=serde_json::from_value(json!({"id":id,"protocol":"raydium-cpmm","token0":"A","token1":"B","fee_numerator":25,"fee_denominator":10000,"program_id":"program","accounts":[]})).unwrap();
-    p.id = id.clone();
-    c.config.chains[0].pools = vec![p];
-    parser.config = Arc::new(c);
     let request = |body: String| {
         axum::http::Request::builder()
             .method("POST")
@@ -65,6 +63,34 @@ async fn authenticated_scope_control_uses_current_complete_generation() {
     let directory = std::path::PathBuf::from(&parser.config.config.state.path);
     drop(parser);
     std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
+async fn scope_receipt_keeps_actor_and_rejects_later_banks_or_writers() {
+    let actor = Arc::new(tokio::sync::Mutex::new(()));
+    let guard = actor.clone().try_lock_owned().unwrap();
+    let held = spawn_owned_scope_recovery(guard, async { Ok(()) })
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(actor.try_lock().is_err());
+    let admission = ScopeAdmission {
+        expected: crate::owner_baseline::snapshot(now_ms()).reference,
+        deadline: tokio::time::Instant::now() + Duration::from_secs(1),
+    };
+    let mut expanded = admission.expected.clone();
+    assert!(admission.permits_receipt(&expanded));
+    expanded.online_generation += 1;
+    expanded.journal_seq += 1;
+    expanded.scope_hash = xone_domain::hash(&"expanded").unwrap();
+    assert!(admission.permits_receipt(&expanded));
+    let mut later = expanded.clone();
+    later.block.number_or_slot += 1;
+    assert!(!admission.permits_receipt(&later));
+    expanded.writer_epoch += 1;
+    assert!(!admission.permits_receipt(&expanded));
+    drop(held);
+    assert!(actor.try_lock().is_ok());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -521,6 +521,9 @@ func (s *Service) reanchorAttempt(parent context.Context, chain config.Chain, fo
 		if snapshot.Reference.Block.ChainKey != chain.Key {
 			return errors.New("BASELINE_WRONG_CHAIN")
 		}
+		if fixed != nil && snapshot.Reference.Block != *fixed {
+			return ingest.ErrFactoryStale
+		}
 	} else {
 		base := s.adapters[chain.Key]
 		a := base.CopyWithChain(chain)
@@ -624,6 +627,12 @@ func (s *Service) reanchorAttempt(parent context.Context, chain config.Chain, fo
 	}
 	snapshot.Reference.OnlineGeneration = old.OnlineGeneration + 1
 	snapshot.Reference.WriterEpoch = old.WriterEpoch + 1
+	// Expanding at the current block changes scope, not the writer. The
+	// development transport has no lease allocator to supply this epoch.
+	sameBlockExpansion := !fork && fixed != nil && len(requested) != 0 && *fixed == old.Block
+	if sameBlockExpansion {
+		snapshot.Reference.WriterEpoch = old.WriterEpoch
+	}
 	snapshot.Reference.JournalSeq = old.JournalSeq + 1
 	if old.CanonicalEpoch > snapshot.Reference.CanonicalEpoch {
 		snapshot.Reference.CanonicalEpoch = old.CanonicalEpoch
@@ -652,6 +661,9 @@ func (s *Service) reanchorAttempt(parent context.Context, chain config.Chain, fo
 		if e := attempt.check(ctx); e != nil {
 			return e
 		}
+	}
+	if sameBlockExpansion && (snapshot.Reference.WriterEpoch != old.WriterEpoch || snapshot.Reference.CanonicalEpoch != old.CanonicalEpoch) {
+		return errors.New("POOL_SCOPE_REFERENCE_CHANGED")
 	}
 	if e := s.bindParliaSnapshot(ctx, &snapshot); e != nil {
 		return e

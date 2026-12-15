@@ -2,13 +2,16 @@ package service
 
 import (
 	"context"
+	"net/http"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	"xone/chain-parser-go/internal/config"
 	"xone/chain-parser-go/internal/domain"
 	"xone/chain-parser-go/internal/journal"
@@ -77,7 +80,7 @@ func TestStateControlRequiresCurrentCommittedOwnerState(t *testing.T) {
 	assertStatus(err, codes.FailedPrecondition, "POOL_SCOPE_GENERATION_CHANGED")
 	scope.ExpectedOnlineGeneration--
 	result, err := control.EnsurePoolScope(ctx, scope)
-	if err != nil || !slices.Equal(result.GetPoolIds(), []string{id}) || result.GetStrictHistoricalBankProof() {
+	if err != nil || !slices.Equal(result.GetPoolIds(), []string{id}) || result.GetStrictHistoricalBankProof() || result.GetAcceptedReference() != nil {
 		t.Fatalf("scope result %v, %v", result, err)
 	}
 	current.Reference.OnlineGeneration++
@@ -111,4 +114,127 @@ func TestStateControlRequiresCurrentCommittedOwnerState(t *testing.T) {
 	assertStatus(err, codes.Unavailable, "CHAIN_NOT_READY")
 	_, err = control.GetCheckpoint(ctx, request)
 	assertStatus(err, codes.Unavailable, "BOOTSTRAP_NOT_READY")
+}
+
+func TestStateControlAnchoredPoolScope(t *testing.T) {
+	cfg := startupIsolationConfig(t)
+	cfg.Config.Journal.TimeoutMS = 30000
+	cfg.Config.History.Enabled = false
+	chain, node := startupRPCChain(t, cfg.Config.Chains[0], 31337, "pool-state")
+	node.broken.Store(false)
+	for i := 0; i < initialOwnerPoolLimit; i++ {
+		pool := chain.Pools[0]
+		pool.ID = catalogAddr(100 + i)
+		chain.Pools = append(chain.Pools, pool)
+	}
+	cfg.Config.Chains = []config.Chain{chain}
+	s, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	client := s.adapters[chain.Key].Client.HTTP
+	upstream := client.Transport
+	var stallNext atomic.Bool
+	client.Transport = runtimeTestTransport(func(req *http.Request) (*http.Response, error) {
+		if stallNext.Swap(false) {
+			defer req.Body.Close()
+			select {
+			case <-req.Context().Done():
+				return nil, req.Context().Err()
+			case <-time.After(3 * time.Second):
+				t.Error("scope budget did not reach RPC")
+				return nil, context.DeadlineExceeded
+			}
+		}
+		return upstream.RoundTrip(req)
+	})
+	ctx := context.Background()
+	if err := s.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	control := &stateControl{owner: s}
+	store := s.stores[chain.Key]
+	before := store.DurableRef()
+	anchor, err := domain.RefToProto(before)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := &pb.StateScopeRequest{
+		ChainKey: chain.Key, PoolIds: []string{chain.Pools[initialOwnerPoolLimit].ID},
+		ExpectedOnlineGeneration: before.OnlineGeneration, ExpectedReference: anchor,
+		BudgetMs: cfg.Config.Journal.TimeoutMS,
+	}
+	reads := node.identityReads.Load()
+	for _, tc := range []struct {
+		name string
+		code codes.Code
+		edit func(*pb.StateScopeRequest)
+	}{
+		{"missing budget", codes.InvalidArgument, func(r *pb.StateScopeRequest) { r.BudgetMs = 0 }},
+		{"excess budget", codes.InvalidArgument, func(r *pb.StateScopeRequest) { r.BudgetMs++ }},
+		{"missing anchor", codes.InvalidArgument, func(r *pb.StateScopeRequest) { r.ExpectedReference = nil }},
+		{"malformed anchor", codes.InvalidArgument, func(r *pb.StateScopeRequest) { r.ExpectedReference.Block.Hash = nil }},
+		{"different block", codes.FailedPrecondition, func(r *pb.StateScopeRequest) { r.ExpectedReference.Block.Hash[0] ^= 1 }},
+		{"new assignment", codes.FailedPrecondition, func(r *pb.StateScopeRequest) { r.ExpectedReference.OwnerAssignmentVersion++ }},
+		{"other writer", codes.FailedPrecondition, func(r *pb.StateScopeRequest) { r.ExpectedReference.WriterEpoch++ }},
+		{"other cursor", codes.FailedPrecondition, func(r *pb.StateScopeRequest) { r.ExpectedReference.JournalSeq++ }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			invalid := proto.Clone(request).(*pb.StateScopeRequest)
+			tc.edit(invalid)
+			if _, err := control.EnsurePoolScope(ctx, invalid); status.Code(err) != tc.code {
+				t.Fatalf("expected %v, got %v", tc.code, err)
+			}
+		})
+	}
+	if reads != node.identityReads.Load() || before != store.DurableRef() {
+		t.Fatal("rejected anchor triggered acquisition")
+	}
+	stallNext.Store(true)
+	short := proto.Clone(request).(*pb.StateScopeRequest)
+	short.BudgetMs = 200
+	if _, err := control.EnsurePoolScope(ctx, short); status.Code(err) != codes.DeadlineExceeded || stallNext.Load() {
+		t.Fatalf("expected RPC deadline, got %v", err)
+	}
+	if current, ready := store.CurrentReference(); !ready || current != before {
+		t.Fatal("timeout changed original scope")
+	}
+	node.broken.Store(true)
+	legacy := proto.Clone(request).(*pb.StateScopeRequest)
+	legacy.ExpectedReference, legacy.BudgetMs = nil, 0
+	for _, tc := range []struct {
+		req     *pb.StateScopeRequest
+		message string
+	}{
+		{legacy, "POOL_SCOPE_RESTORE_FAILED"},
+		{request, "POOL_SCOPE_RETAINED"},
+	} {
+		_, err := control.EnsurePoolScope(ctx, tc.req)
+		if status.Code(err) != codes.Unavailable || status.Convert(err).Message() != tc.message {
+			t.Fatalf("expected unavailable %s, got %v", tc.message, err)
+		}
+		if current, ready := store.CurrentReference(); !ready || current != before {
+			t.Fatal("failed expansion changed original scope")
+		}
+	}
+	node.broken.Store(false)
+	// A moving head must not redirect an anchored request to a new block.
+	node.nextLatest.Store(before.Block.Number + 1)
+	result, err := control.EnsurePoolScope(ctx, request)
+	if err != nil || !proto.Equal(result.GetAcceptedReference(), anchor) || !slices.Equal(result.GetPoolIds(), request.PoolIds) {
+		t.Fatalf("missing accepted reference or pool: %v, %v", result, err)
+	}
+	after, err := domain.RefFromProto(result.Reference)
+	if err != nil || after != store.DurableRef() || after.OnlineGeneration <= before.OnlineGeneration ||
+		after.Block != before.Block || after.WriterEpoch != before.WriterEpoch || after.CanonicalEpoch != before.CanonicalEpoch {
+		t.Fatalf("expanded reference mismatch: %+v, %v", after, err)
+	}
+	store.Suspend()
+	request.ExpectedReference = result.Reference
+	request.ExpectedOnlineGeneration = after.OnlineGeneration
+	_, err = control.EnsurePoolScope(ctx, request)
+	if status.Code(err) != codes.Unavailable || status.Convert(err).Message() != "POOL_SCOPE_NOT_READY" {
+		t.Fatalf("suspended scope incorrectly qualified: %v", err)
+	}
 }

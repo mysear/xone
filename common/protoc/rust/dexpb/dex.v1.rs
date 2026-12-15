@@ -2202,6 +2202,12 @@ pub struct StateScopeRequest {
     pub pool_ids: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
     #[prost(uint64, tag = "3")]
     pub expected_online_generation: u64,
+    /// Supply both fields to bind admission to the exact owner watermark.
+    /// Missing reference and zero budget preserve generation-only clients.
+    #[prost(message, optional, tag = "4")]
+    pub expected_reference: ::core::option::Option<SnapshotRef>,
+    #[prost(uint64, tag = "5")]
+    pub budget_ms: u64,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct StateScopeResult {
@@ -2211,6 +2217,9 @@ pub struct StateScopeResult {
     pub pool_ids: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
     #[prost(bool, tag = "3")]
     pub strict_historical_bank_proof: bool,
+    /// Pre-admission watermark. The resulting watermark is in reference.
+    #[prost(message, optional, tag = "4")]
+    pub accepted_reference: ::core::option::Option<SnapshotRef>,
 }
 /// Generated client implementations.
 pub mod state_control_client {

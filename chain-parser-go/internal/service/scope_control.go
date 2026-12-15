@@ -3,18 +3,23 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"sort"
 	"time"
 	"xone/chain-parser-go/internal/bootstrap"
+	"xone/chain-parser-go/internal/chain/evm"
 	"xone/chain-parser-go/internal/config"
 	"xone/chain-parser-go/internal/domain"
+	"xone/chain-parser-go/internal/ingest"
 )
 
 type poolScopeRequest struct {
 	PoolIDs            []string `json:"pool_ids"`
 	ExpectedGeneration uint64   `json:"expected_online_generation"`
+	// Only the private gRPC operation accepts a full watermark.
+	expectedReference *domain.SnapshotRef
 }
 
 type poolScopeResult struct {
@@ -101,6 +106,21 @@ func (s *Service) admitPoolScope(parent context.Context, key string, request poo
 	if request.ExpectedGeneration == 0 || request.ExpectedGeneration != reference.OnlineGeneration {
 		return fail(409, "POOL_SCOPE_GENERATION_CHANGED")
 	}
+	var fixed *domain.BlockRef
+	if expected := request.expectedReference; expected != nil {
+		// Generation alone does not fence a later block or a writer handoff.
+		// Qualify the durable pre-admission watermark under the same actor
+		// that may publish the expanded scope.
+		if *expected != reference || reference.OwnerService != selected.Owner ||
+			reference.OwnerAssignmentVersion != selected.Assignment {
+			return fail(409, "POOL_SCOPE_REFERENCE_CHANGED")
+		}
+		owner := s.captureRuntimeOwner(*selected)
+		if !owner.Valid || owner.Ref != reference || !s.canServeReference(ctx, reference) {
+			return fail(503, "POOL_SCOPE_NOT_READY")
+		}
+		fixed = &expected.Block
+	}
 	// Resolve dynamic admissions only after fencing the expected generation.
 	catalog := map[string]bool{}
 	for _, pool := range s.runtimeCatalogChain(*selected).Pools {
@@ -114,7 +134,9 @@ func (s *Service) admitPoolScope(parent context.Context, key string, request poo
 	current, ready := store.Current()
 	previousRef := current.Reference
 	hadFreshScope := ready && bootstrap.CheckFresh(current, uint64(time.Now().UnixMilli()), s.cfg.Config.MaxBaselineAgeMS(key)) == nil
-	production := s.cfg.Config.Journal.Transport == "kafka"
+	if fixed != nil && (!hadFreshScope || previousRef != reference) {
+		return fail(503, "POOL_SCOPE_NOT_READY")
+	}
 	missing := false
 	present := map[string]bool{}
 	for _, pool := range current.Pools {
@@ -128,12 +150,16 @@ func (s *Service) admitPoolScope(parent context.Context, key string, request poo
 	if missing || !hadFreshScope {
 		restoreCtx, cancel := context.WithTimeout(ctx, time.Duration(s.cfg.Config.Journal.TimeoutMS)*time.Millisecond)
 		defer cancel()
-		if err := s.reanchorScope(restoreCtx, *selected, false, request.PoolIDs); err != nil {
+		if err := s.reanchorScopeAt(restoreCtx, *selected, false, request.PoolIDs, fixed); err != nil {
 			retained, live := store.Current()
 			pending, pendingErr := store.Prepared()
 			owner := s.captureRuntimeOwner(*selected)
-			if hadFreshScope && live && owner.Valid && retained.Reference == previousRef && pendingErr == nil && pending == nil && !store.NeedsReopen() && bootstrap.CheckFresh(retained, uint64(time.Now().UnixMilli()), s.cfg.Config.MaxBaselineAgeMS(key)) == nil {
-				retainedReady := !production || s.canServeReference(ctx, retained.Reference)
+			if hadFreshScope && live && owner.Valid && owner.Ref == previousRef && retained.Reference == previousRef && pendingErr == nil && pending == nil && !store.NeedsReopen() && bootstrap.CheckFresh(retained, uint64(time.Now().UnixMilli()), s.cfg.Config.MaxBaselineAgeMS(key)) == nil {
+				// An unchanged local cursor cannot qualify a contradicted anchor.
+				conflict := fixed != nil && (errors.Is(err, evm.ErrPinnedBlockMismatch) ||
+					errors.Is(err, ingest.ErrFactoryStale) || err.Error() == "ANCHOR_REORGED")
+				requireAuthority := fixed != nil || s.cfg.Config.Journal.Transport == "kafka"
+				retainedReady := !conflict && (!requireAuthority || s.canServeReference(ctx, retained.Reference))
 				return poolScopeResult{}, &poolScopeFailure{status: 503, reason: "POOL_SCOPE_RESTORE_FAILED", retainedScopeReady: &retainedReady}
 			}
 			if old, ok := store.Current(); ok {

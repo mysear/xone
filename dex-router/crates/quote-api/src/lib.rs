@@ -46,6 +46,8 @@ mod quote_flight;
 mod quote_verification;
 mod recovery_metrics;
 mod state_control;
+mod scope_recovery;
+mod scope_paths;
 mod state_policy;
 mod tenant;
 use tenant::{Admission, Bucket};
@@ -414,6 +416,7 @@ pub struct Api {
     owner_tls_client: Option<reqwest::Client>,
     checkpoint_peer_tls_client: Option<reqwest::Client>,
     owner_state_control: BTreeMap<String, tonic::transport::Endpoint>,
+    scope_recovery: Arc<scope_recovery::Catalog>,
     pub replica: Arc<Replica>,
     pub logger: Logger,
     cache: Arc<Mutex<BTreeMap<String, Cached>>>,
@@ -546,6 +549,7 @@ impl Api {
         let logger = Logger::new(&config);
         Ok(Self {
             quotas: Arc::new(tenant::Quotas::new(&config)),
+            scope_recovery: Arc::new(scope_recovery::catalog(&config)),
             constructed_at: Instant::now(),
             readers: Arc::new(Mutex::new(BTreeMap::new())),
             chain_sync: Arc::new(chain_sync),
@@ -793,10 +797,12 @@ impl Api {
     async fn quote_for(&self, request: QuoteRequest, admission: Admission<'_>) -> Result<Value> {
         admission.check_request(&request.chain_key, &request.kind, &request.verification, request.constraints.as_ref())?;
         request.validate()?;
+        let (budget, _) = estimate::routing_limits(&self.config.config.routing, request.constraints.as_ref())?;
+        let pair = Some((request.sell_token.as_str(), request.buy_token.as_str(), budget));
         if request.caller.is_empty() {
             return self
-                .quote_with_current_view(&request.chain_key, admission, |view, deadline| {
-                    self.estimate(request.clone().into(), view, deadline)
+                .quote_with_current_view(&request.chain_key, admission, pair, |view, deadline, scope| {
+                    self.estimate(request.clone().into(), view, deadline, scope)
                 })
                 .await;
         }
@@ -806,8 +812,8 @@ impl Api {
             &request.sell_token,
             &request.buy_token,
         )?;
-        self.quote_with_current_view(&request.chain_key, admission, |view, deadline| {
-            self.quote_exact_in_at(&request, view, verified_backend.clone(), deadline)
+        self.quote_with_current_view(&request.chain_key, admission, pair, |view, deadline, scope| {
+            self.quote_exact_in_at(&request, view, verified_backend.clone(), deadline, scope)
         })
         .await
     }
@@ -818,6 +824,7 @@ impl Api {
         view: Arc<QuoteView>,
         verified_backend: Option<Arc<local_simulation::LocalSimulation>>,
         deadline: Instant,
+        scope: scope_recovery::Quality,
     ) -> Result<Value> {
         self.check_view(&view)?;
         let solana_costs = candidate_costs::solana_enabled(&self.config, &request.chain_key);
@@ -845,6 +852,7 @@ impl Api {
         if let Some(price) = price_identity {
             identity["candidate_price_book"] = json!(price);
         }
+        scope.bind(&mut identity);
         let request_hash = hash(&identity)?;
         let (existing, quote_permit) = self.admit_quote(
             &request.chain_key,
@@ -1404,6 +1412,7 @@ impl Api {
         }
         cost_fallback::publish_amount(&mut cached.response, &cached.plan.context.buy_token)?;
         quote_budget::publish(&mut cached.response["quality"]);
+        scope.publish(&mut cached.response["quality"]);
         identity["plan_hash"] = cached.plan.plan_hash.clone().into();
         execution_binding::publish(&view, &cached.plan.context, &mut cached.response)?;
         let quote_id = quote_verification::bind_quote_id(identity, &mut cached.response)?;

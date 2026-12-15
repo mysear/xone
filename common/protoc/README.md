@@ -27,6 +27,10 @@ make -C common/protoc check
 
 Go 服务通过 go.mod 的 replace 引用 `golang`，两个 Rust 服务的 domain crate 引用 `rust` 并重新导出为 `wire`。服务不需要 protoc 或 prost-build。协议升级需同时提交源码、Go/Rust 生成物及适用的测试向量。
 
+私有 mTLS 接口 `StateControl.EnsurePoolScope` 接收链、已准入的池 ID 和预期在线代次。Router 还须同时发送 `expected_reference` 和 `budget_ms`。前者包含解析权归属、分配版本、写入纪元、区块和日志位置等完整快照信息。后者必须在 1 至解析器的 `journal.request_timeout_ms` 之间。解析器在同一条链的写入锁内核对快照。旧客户端可同时省略这两个字段，沿用代次校验。
+
+成功时，`accepted_reference` 回显准入前的锚点，`reference` 给出发布后的水位。Router 必须核对两者和池清单，并等待本地状态消费完成。部署时先升级解析器，再升级 Router。旧解析器无法回显锚点，Router 会拒绝使用这类扩池回执。
+
 LFJ Liquidity Book v2.1.0 uses independent `PoolState.lfj` field31. The model
 retains packed fee/volatility/oracle parameters, raw uint128 reserves and protocol
 fees, a complete bounded ordered bin set with shares, source identities, the

@@ -27,10 +27,16 @@ message StateScopeRequest {
   string chain_key = 1;
   repeated string pool_ids = 2;
   uint64 expected_online_generation = 3;
+  // Supply both fields to bind admission to the exact owner watermark.
+  // Missing reference and zero budget preserve generation-only clients.
+  SnapshotRef expected_reference = 4;
+  uint64 budget_ms = 5;
 }
 
 message StateScopeResult {
   SnapshotRef reference = 1;
   repeated string pool_ids = 2;
   bool strict_historical_bank_proof = 3;
+  // Pre-admission watermark. The resulting watermark is in reference.
+  SnapshotRef accepted_reference = 4;
 }

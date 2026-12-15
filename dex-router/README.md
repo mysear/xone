@@ -72,6 +72,16 @@ Make会使用本项目锁文件。`make check`包含格式、静态检查、测�
 
 有地址报价的 `validity.expiresAtMs` 是时间截止点。`validity.maxBlock` 是允许观测到的最高区块或 slot，等于快照高度加上允许落后量，最大取 `u64::MAX`。未指定策略时此字段为 `null`。例如快照高度为 100 且允许落后 2 块时，观测到 102 仍在高度范围内，103 已超限。缓存命中不会顺延时间或高度上限。免地址估算不提供 `validity` 或可执行的报价编号。
 
+### 报价时补齐已知池
+
+在 Kafka 模式下配置 `journal.source_tls`、`journal.source_auth_tokens` 和 `journal.state_control_sources`。后两项以 `source_urls` 中的解析服务地址为键，分别提供对应的访问令牌和私有 gRPC 地址。先升级两端解析器，确保其支持[完整快照校验](../common/protoc/README.md)。在 Router 的 `chains[].pools` 填写已知池的静态配置。未配置控制端点或池清单的链沿用本地视图。
+
+ExactIn、ExactOut 和免地址估算共用按需补池逻辑。Router 通过只读水位查找与本地快照完全匹配的解析器，只向一个匹配端点提交缺池清单。同一条链上锚点与缺池集合都相同的并发请求共享这次补读。解析器仍会核对目录准入和写入权限。报价、补读与等待本地视图更新共用请求截止时间。
+
+解析器成功发布后，Router 还要从日志或检查点取得符合回执水位的本地视图，并核实池已进入路由图。控制接口不传池状态。用 `integration/tools/acceptance/quote_scope_tls_process.py --go <Go解析器> --router <Router> --output <新报告路径>` 可在安装了验收镜像的本机复验从 32 池到 33 池的过程。
+
+补池固定在本次请求的区块或 Bank。补读失败时，只有解析器明确确认原范围仍有效、复查水位未变且本地仍有新鲜可用路径，才可继续用原范围报价。此时 `quality.scopeRecovery.status` 为 `POOL_SCOPE_RETAINED`，`excludedPoolIds` 列出未能加入的池。缺池搜索触及限制时，`quality.scopeRecovery.searchTruncated` 为真，`quality.budgetReasons` 包含 `SCOPE_SEARCH_LIMIT`。
+
 ### 链未就绪与快照过期
 
 统一报价和旧版 ExactIn、ExactOut 接口（含免地址估算）在链未就绪时返回 HTTP 503 和 `CHAIN_NOT_READY`。如果快照过期，Router 会在本次报价剩余时间内等待可用的新快照，即使请求省略了 `statePolicy`。等待和重算共用同一截止时间。没有等到足够新的快照时返回 HTTP 503 和 `STATE_TOO_OLD`，不自动降级为过期估算。

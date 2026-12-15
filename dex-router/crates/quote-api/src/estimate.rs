@@ -87,6 +87,7 @@ impl Api {
         mut request: Estimate,
         view: Arc<QuoteView>,
         deadline: Instant,
+        scope: scope_recovery::Quality,
     ) -> Result<Value> {
         self.check_view(&view)?;
         let config = self.config.clone();
@@ -119,6 +120,7 @@ impl Api {
         response["searchPolicyLimits"] = self.search_policy_limits();
         response["configRelease"] = json!(self.config.release);
         response["quality"]["quoteTimeoutMs"] = self.config.config.api.quote_timeout_ms.into();
+        scope.publish(&mut response["quality"]);
         self.apply_state_policy(&view, policy.as_ref(), deadline, &mut response)
             .await?;
         if Instant::now() >= deadline {
