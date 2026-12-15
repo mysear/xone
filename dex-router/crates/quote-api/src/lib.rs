@@ -197,14 +197,12 @@ fn apply_kafka_unit(replica: &Replica, chain: &str, unit: Unit) -> Result<()> {
     if unit.kind != "ONLINE_SCOPE_REVOKED" && unit.snapshot.history_gap_archive.is_some() {
         return Err(err("HISTORY_GAP_ARCHIVE_REQUIRES_BASELINE"));
     }
-    replica.apply(Record {
-        reference: unit.snapshot.reference,
-        kind: unit.kind,
-        normalized_facts: unit.normalized_facts,
-        record_id: String::new(),
-        payload_hash: hash(&unit.snapshot.pools)?,
-        pools: unit.snapshot.pools,
-    })
+    replica.apply_journal(
+        unit.kind,
+        unit.snapshot.reference,
+        unit.snapshot.pools,
+        unit.normalized_facts,
+    )
 }
 
 fn align_kafka_checkpoint(

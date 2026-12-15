@@ -45,6 +45,11 @@ fn commit(r: &Replica, bank: &mut Snapshot, reserve: u64, drain_last: bool) {
 }
 
 fn next_block(bank: &mut Snapshot, reserve: u64, drain_last: bool) -> Record {
+    advance_bank(bank, reserve, drain_last);
+    record(bank, "BLOCK_COMMIT")
+}
+
+fn advance_bank(bank: &mut Snapshot, reserve: u64, drain_last: bool) {
     bank.pools[0].reserve1 = reserve.to_string().parse().unwrap();
     bank.pools.last_mut().unwrap().reserve0 = if drain_last {
         Amount::zero()
@@ -57,7 +62,6 @@ fn next_block(bank: &mut Snapshot, reserve: u64, drain_last: bool) -> Record {
     block.parent_hash = block.hash.clone();
     block.hash = format!("0x{:064x}", block.number_or_slot);
     block.timestamp_ms += 1000;
-    record(bank, "BLOCK_COMMIT")
 }
 
 fn record(bank: &Snapshot, kind: &str) -> Record {
@@ -194,6 +198,79 @@ fn distribution(mut samples: Vec<u128>) -> serde_json::Value {
     samples.sort_unstable();
     let rank = |percent: usize| samples[(samples.len() * percent).div_ceil(100) - 1];
     serde_json::json!({"p50": rank(50), "p95": rank(95), "p99": rank(99), "max": rank(100)})
+}
+
+// Start with the same decoded inputs. Only the old adapter synthesizes a
+// payload hash before handing the record to the replica for verification.
+fn journal_us(replica: &Replica, bank: &Snapshot, explicit_record: bool) -> u128 {
+    let kind = "BLOCK_COMMIT".to_owned();
+    let reference = bank.reference.clone();
+    let pools = bank.pools.clone();
+    let started = Instant::now();
+    if explicit_record {
+        replica
+            .apply(Record {
+                kind,
+                reference,
+                record_id: String::new(),
+                payload_hash: hash(&pools).unwrap(),
+                pools,
+                normalized_facts: None,
+            })
+            .unwrap();
+    } else {
+        replica.apply_journal(kind, reference, pools, None).unwrap();
+    }
+    started.elapsed().as_micros()
+}
+
+#[test]
+#[ignore = "opt-in decoded journal comparison with XONE_PRESSURE_POOLS and XONE_PRESSURE_BLOCKS"]
+fn scaled_journal_publication() {
+    let count = pressure_size("XONE_PRESSURE_POOLS", 4096, 65536);
+    let blocks = pressure_size("XONE_PRESSURE_BLOCKS", 20, 1024);
+    let (old, mut bank) = replica_with_pools(count, usize::MAX);
+    let (new, _) = replica_with_pools(count, usize::MAX);
+    let mut explicit = Vec::with_capacity(blocks);
+    let mut journal = Vec::with_capacity(blocks);
+    for i in 0..blocks {
+        let reserve = 1_200_000 + i as u64;
+        advance_bank(&mut bank, reserve, false);
+        if i % 2 == 0 {
+            explicit.push(journal_us(&old, &bank, true));
+            journal.push(journal_us(&new, &bank, false));
+        } else {
+            journal.push(journal_us(&new, &bank, false));
+            explicit.push(journal_us(&old, &bank, true));
+        }
+        let a = old.quote_view(CHAIN).unwrap();
+        let b = new.quote_view(CHAIN).unwrap();
+        assert_eq!(a.reference, bank.reference);
+        assert_eq!(a.reference, b.reference);
+        assert_eq!(a.view_id, b.view_id);
+        assert_eq!(a.graph_version, b.graph_version);
+        assert_eq!(a.pools.as_ref(), &bank.pools);
+        assert_eq!(a.pools, b.pools);
+        assert_eq!(a.protocol_views.len(), 1);
+        assert_eq!(a.protocol_views.len(), b.protocol_views.len());
+        for (key, state) in &a.protocol_views {
+            let other = &b.protocol_views[key];
+            assert!(state.is_valid() && other.is_valid());
+            assert_eq!(state.state_hash, other.state_hash);
+            assert_eq!(state.view_id, other.view_id);
+        }
+        check_direction(&a, "T0", "T1", 1_000_000, reserve);
+        check_direction(&b, "T0", "T1", 1_000_000, reserve);
+    }
+    println!(
+        "{}",
+        serde_json::json!({
+            "pools": count,
+            "blocks_per_replica": blocks,
+            "explicit_record_us": distribution(explicit),
+            "apply_journal_us": distribution(journal),
+        })
+    );
 }
 
 // Run the single test binary under /usr/bin/time -l for process peak RSS.

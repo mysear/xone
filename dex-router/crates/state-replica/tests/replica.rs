@@ -105,6 +105,70 @@ fn record(s: &Snapshot, kind: &str) -> Record {
 }
 
 #[test]
+fn journal_and_external_records_share_validation_and_reorg_state() {
+    let mut s = snapshot();
+    let chain = s.reference.block.chain_key.clone();
+    let replica = Replica::new(vec![(chain.clone(), "chain-parser-go".into(), 1)]);
+    replica.install_baseline(s.clone()).unwrap();
+    let parent = replica.view(&chain).unwrap();
+    let journal = |kind: &str, state: &Snapshot, facts| {
+        replica.apply_journal(
+            kind.into(),
+            state.reference.clone(),
+            state.pools.clone(),
+            facts,
+        )
+    };
+    s.reference.journal_seq += 1;
+    s.reference.block.number_or_slot += 1;
+    s.reference.block.parent_hash = s.reference.block.hash.clone();
+    s.reference.block.hash = "next".into();
+    s.pools.reverse();
+    let mut external = record(&s, "BLOCK_COMMIT");
+    external.payload_hash.clear();
+    assert_eq!(
+        replica.apply(external).unwrap_err().0,
+        "PAYLOAD_HASH_MISMATCH"
+    );
+    let malformed = facts::FactBatch {
+        schema_version: 0,
+        decoder_version: "uniswap-v2/1".into(),
+        blocks: vec![],
+        reverted_blocks: vec![],
+    };
+    assert_eq!(
+        journal("BLOCK_COMMIT", &s, Some(malformed)).unwrap_err().0,
+        "FACT_SCHEMA_OR_LIMIT"
+    );
+    let mut wrong = s.clone();
+    wrong.reference.scope_hash.clear();
+    assert_eq!(
+        journal("BLOCK_COMMIT", &wrong, None).unwrap_err().0,
+        "SCOPE_HASH_MISMATCH"
+    );
+    assert_eq!(replica.view(&chain).unwrap().view_id, parent.view_id);
+    journal("BLOCK_COMMIT", &s, None).unwrap();
+    replica.apply(record(&s, "BLOCK_COMMIT")).unwrap();
+    let head = replica.view(&chain).unwrap();
+    assert_eq!(head.reference, s.reference);
+    assert_eq!(*head.pools, s.pools);
+    s.reference.canonical_epoch += 1;
+    s.reference.journal_seq += 1;
+    journal("REORG_BEGIN", &s, None).unwrap();
+    replica.apply(record(&s, "REORG_BEGIN")).unwrap();
+    assert!(!head.is_valid() && !parent.is_valid());
+    s.reference.journal_seq += 1;
+    s.reference.block.hash = "replacement".into();
+    assert_eq!(
+        journal("BLOCK_COMMIT", &s, None).unwrap_err().0,
+        "REORG_COMMIT_MISMATCH"
+    );
+    journal("REORG_COMMIT", &s, None).unwrap();
+    replica.apply(record(&s, "REORG_COMMIT")).unwrap();
+    assert_eq!(replica.view(&chain).unwrap().reference, s.reference);
+}
+
+#[test]
 fn writer_handoff_fences_old_records_but_revokes_ancestors_only_at_a_barrier() {
     let mut s = snapshot();
     let chain = s.reference.block.chain_key.clone();

@@ -195,6 +195,11 @@ impl RecoveryFloor {
     }
 }
 
+enum PayloadSource {
+    ExternalRecord,
+    JournalUnit,
+}
+
 #[derive(Default)]
 pub struct Replica {
     owners: BTreeMap<String, Owner>,
@@ -522,6 +527,32 @@ impl Replica {
         Ok(())
     }
     pub fn apply(&self, r: Record) -> Result<()> {
+        self.apply_record(r, PayloadSource::ExternalRecord)
+    }
+
+    /// Apply a decoded journal unit after transport integrity checks. Units
+    /// carry no Record payload hash; derive it from the actual ordered pools.
+    pub fn apply_journal(
+        &self,
+        kind: String,
+        reference: SnapshotRef,
+        pools: Vec<Pool>,
+        normalized_facts: Option<xone_domain::facts::FactBatch>,
+    ) -> Result<()> {
+        self.apply_record(
+            Record {
+                reference,
+                kind,
+                normalized_facts,
+                pools,
+                record_id: String::new(),
+                payload_hash: String::new(),
+            },
+            PayloadSource::JournalUnit,
+        )
+    }
+
+    fn apply_record(&self, mut r: Record, source: PayloadSource) -> Result<()> {
         if ![
             "BLOCK_COMMIT",
             "REORG_COMMIT",
@@ -532,7 +563,15 @@ impl Replica {
         {
             return Err(err("RECORD_KIND_NOT_ONLINE"));
         }
-        let encoded = r.validated_pool_encoding()?;
+        let encoded = match source {
+            PayloadSource::ExternalRecord => r.validated_pool_encoding()?,
+            PayloadSource::JournalUnit => {
+                let encoded = xone_domain::PoolEncoding::new(&r.pools)?;
+                r.payload_hash = encoded.digest().to_owned();
+                r.validate_facts()?;
+                encoded
+            }
+        };
         let chain = &r.reference.block.chain_key;
         let owner = self
             .owners

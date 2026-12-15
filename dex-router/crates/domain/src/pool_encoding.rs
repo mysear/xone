@@ -1,6 +1,6 @@
 use crate::{err, escape_json, Pool, Record, Result};
 use sha2::{Digest, Sha256};
-use std::ops::Range;
+use std::{ops::Range, sync::OnceLock};
 
 /// Short-lived canonical JSON for a single publication. The borrowed slice
 /// binds every range to the exact pool and position that produced its bytes.
@@ -8,16 +8,15 @@ pub struct PoolEncoding<'a> {
     pools: &'a [Pool],
     json: Vec<u8>,
     ranges: Vec<Range<usize>>,
-    verified_digest: Option<&'a str>,
+    digest: OnceLock<String>,
 }
 
 impl Record {
     /// Check the same payload and facts as validate_payload, retaining the
     /// canonical pool bytes for subsequent protocol projections.
     pub fn validated_pool_encoding(&self) -> Result<PoolEncoding<'_>> {
-        let mut encoded = PoolEncoding::new(&self.pools)?;
-        self.check_payload(&hex::encode(Sha256::digest(&encoded.json)))?;
-        encoded.verified_digest = Some(&self.payload_hash);
+        let encoded = PoolEncoding::new(&self.pools)?;
+        self.check_payload(encoded.digest())?;
         Ok(encoded)
     }
 }
@@ -50,7 +49,7 @@ impl<'a> PoolEncoding<'a> {
             pools,
             json,
             ranges,
-            verified_digest: None,
+            digest: OnceLock::new(),
         })
     }
 
@@ -58,13 +57,16 @@ impl<'a> PoolEncoding<'a> {
         self.pools
     }
 
+    /// Digest of the complete array in original journal order.
+    pub fn digest(&self) -> &str {
+        self.digest
+            .get_or_init(|| hex::encode(Sha256::digest(&self.json)))
+    }
+
     /// Digest the JSON array in the requested order, including its framing.
     pub fn selection_hash(&self, indices: &[usize]) -> Result<String> {
         if indices.iter().copied().eq(0..self.pools.len()) {
-            return Ok(match self.verified_digest {
-                Some(digest) => digest.to_owned(),
-                None => hex::encode(Sha256::digest(&self.json)),
-            });
+            return Ok(self.digest().to_owned());
         }
         let mut digest = Sha256::new();
         digest.update(b"[");

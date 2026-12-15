@@ -515,14 +515,12 @@ impl Api {
                         if unit.kind == "ONLINE_BASELINE_COMMIT" {
                             staged.install_baseline(unit.snapshot.clone())?;
                         } else {
-                            staged.apply(xone_domain::Record {
-                                reference: unit.snapshot.reference.clone(),
-                                kind: unit.kind,
-                                normalized_facts: unit.normalized_facts,
-                                record_id: String::new(),
-                                payload_hash: xone_domain::hash(&unit.snapshot.pools)?,
-                                pools: unit.snapshot.pools.clone(),
-                            })?;
+                            staged.apply_journal(
+                                unit.kind,
+                                unit.snapshot.reference.clone(),
+                                unit.snapshot.pools.clone(),
+                                unit.normalized_facts,
+                            )?;
                         }
                         final_boot = Bootstrap {
                             snapshot: unit.snapshot,

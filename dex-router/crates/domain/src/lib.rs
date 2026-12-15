@@ -973,6 +973,10 @@ impl Record {
         if digest != self.payload_hash {
             return Err(err("PAYLOAD_HASH_MISMATCH"));
         }
+        self.validate_facts()
+    }
+
+    pub fn validate_facts(&self) -> Result<()> {
         if let Some(facts) = &self.normalized_facts {
             facts.validate_scope(&self.kind, &self.reference.block, &self.pools)?;
         }
