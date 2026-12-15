@@ -2,7 +2,6 @@
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::{
     cell::RefCell,
     collections::BTreeMap,
@@ -59,7 +58,7 @@ pub struct Engine {
     permits: Arc<Semaphore>,
 }
 fn digest(raw: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(raw))
+    hex::encode(ring::digest::digest(&ring::digest::SHA256, raw))
 }
 fn read(path: &Path, limit: u64) -> Result<Vec<u8>> {
     let f = std::fs::File::open(path).map_err(|_| err("SBF_FILE_UNREADABLE"))?;
@@ -929,6 +928,16 @@ async fn limited_with_progress(
 #[cfg(test)]
 mod worker_io_tests {
     use super::*;
+
+    #[test]
+    fn sbf_digest_matches_sha2_across_padding_and_block_boundaries() {
+        use sha2::{Digest, Sha256};
+
+        let worker = WORKER.as_bytes();
+        for data in [&[][..], &[0; 55], &[1; 56], &[2; 64], &[3; 65], worker] {
+            assert_eq!(digest(data), format!("{:x}", Sha256::digest(data)));
+        }
+    }
 
     #[test]
     fn captured_instruction_rejection_binds_the_wire_and_execution() {

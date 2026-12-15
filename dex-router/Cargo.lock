@@ -4267,6 +4267,7 @@ dependencies = [
  "hex",
  "reqwest",
  "revm",
+ "ring",
  "secp256k1",
  "serde",
  "serde_json",

@@ -8,8 +8,8 @@ use crate::prepared_evm::{
     PreparedSimulation,
 };
 use crate::revm_backend::ExecutionControl;
+use ring::digest;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     io::{Read, Write},
@@ -590,7 +590,7 @@ pub struct WorkerResponse {
 pub fn executable_sha256(path: &std::path::Path) -> Result<String> {
     let mut file =
         std::fs::File::open(path).map_err(|_| err("SIMULATION_WORKER_IDENTITY_UNAVAILABLE"))?;
-    let mut hash = Sha256::new();
+    let mut hash = digest::Context::new(&digest::SHA256);
     let mut buffer = [0u8; 65536];
     loop {
         let size = file
@@ -601,7 +601,7 @@ pub fn executable_sha256(path: &std::path::Path) -> Result<String> {
         }
         hash.update(&buffer[..size]);
     }
-    Ok(hex::encode(hash.finalize()))
+    Ok(hex::encode(hash.finish()))
 }
 pub fn run_stdio() -> Result<()> {
     let mut input = Vec::new();
@@ -906,4 +906,36 @@ pub fn run_stdio() -> Result<()> {
         .write_all(&output)
         .map_err(|_| err("SIMULATION_WORKER_OUTPUT"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::executable_sha256;
+    use sha2::{Digest, Sha256};
+
+    #[test]
+    fn executable_sha256_reads_every_byte_on_each_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker");
+        let mut bytes: Vec<u8> = (0..131_073).map(|i| (i % 251) as u8).collect();
+        let check = |data: &[u8]| {
+            std::fs::write(&path, data).unwrap();
+            assert_eq!(
+                executable_sha256(&path).unwrap(),
+                hex::encode(Sha256::digest(data))
+            );
+        };
+        for size in [0, 1, 64, 65_535, 65_536, 65_537, bytes.len()] {
+            check(&bytes[..size]);
+        }
+        bytes[65_536] ^= 1;
+        check(&bytes);
+        std::fs::remove_file(&path).unwrap();
+        for unavailable in [path.as_path(), dir.path()] {
+            assert_eq!(
+                executable_sha256(unavailable).unwrap_err().0,
+                "SIMULATION_WORKER_IDENTITY_UNAVAILABLE"
+            );
+        }
+    }
 }
