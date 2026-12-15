@@ -20,7 +20,7 @@ Make会使用本项目锁文件。`make check`包含格式、静态检查、测�
 
 GET /internal/chains/{chain}/baseline、/status、/journal?after={seq} 提供owner池状态和版本；链ID包含冒号，例如 evm:1。历史与在线namespace分离；本地旧cursor不能直接使服务ready。解析服务不生成路由/用户兑换量。
 
-`GET /internal/chains/{chain}/source-status` 的 `recovery` 在当前范围合格时提供 `baseline_source`、`baseline_age_ms` 和 `bounded_tail_bytes`。正常 owner 从链上固定块读取，来源为 `CURRENT_CHAIN_STATE`。测试注入的快照标为 `INJECTED_SNAPSHOT`。基线年龄从该代基线区块时间算起，后续增量只更新在线状态年龄。当前发布锚点与读取锚点相同，追赶增量为零。完整账户载荷、历史回补和写入前恢复日志游标的读取均不计入。对应指标为 `xone_baseline_source_info`、`xone_baseline_age_seconds`、`xone_bounded_tail_bytes`，在授权过期、停用或范围不匹配时隐藏。
+`GET /internal/chains/{chain}/source-status` 的 `recovery` 在当前范围合格时提供 `baseline_source`、`baseline_age_ms` 和 `bounded_tail_bytes`。正常 owner 从链上固定块读取，来源为 `CURRENT_CHAIN_STATE`。测试注入的快照标为 `INJECTED_SNAPSHOT`。基线年龄从该代基线区块时间算起，后续增量只更新在线状态年龄。发布锚点与基线相同时，追赶增量为零。完整账户载荷、历史回补和写入前恢复日志游标的读取均不计入。对应指标为 `xone_baseline_source_info`、`xone_baseline_age_seconds`、`xone_bounded_tail_bytes`，在授权过期、停用或范围不匹配时隐藏。
 
 可在 Go Parser 的 `history.evm_rpc_urls` 为指定链配置专用历史来源。每链使用 2 至 8 个 HTTP 或 HTTPS 地址，历史地址的主机和端口须彼此区分，并与该链在线和状态证明 RPC 区分。回补使用独立连接、限流和来源资格，继续核对链 ID、创世块、区块与完整回执。来源不足或见证不一致时，任务进入队列重试。必要见证来源返回含有效 `Retry-After` 的 HTTP 429 或 503 时，队列将截止时间并入重试退避，状态显示 `HISTORY_SOURCE_RATE_LIMITED`。来源冷却上限为一分钟。未配置专用来源的链继续复用在线端点和先前的限流设置。
 
@@ -86,7 +86,11 @@ startup_priority:
 
 Kafka 新主接管时，完成物理 Topic 绑定、旧主隔离和已提交序号核对后，优先使用备用副本锚定扫描取得的最新完整提交（`STANDBY_CHECKPOINT_AND_KAFKA`），也可使用完整尾窗扫描取得的近期快照（`RECENT_VERIFIED_SNAPSHOT`）。两者都从事务日志读取池状态，本地镜像只提供扫描起点。新写入的 COMMIT 头 `XONE_EVM_RECOVERY_V1` 绑定本次 Unit 载荷和冻结的链及池配置摘要。新主仍要获取当前区块并核验身份、终局、收据、依赖与固定锚点。只有完整区块引用相同且配置、版本和范围一致才可省去重复的池读取。
 
-候选本地核验使用剩余读取预算的四分之一作为截止点，同时受当前 RPC 的预计完成时间约束。超时、旧记录缺头、配置变化、锚点不符、重组、撤销或要求完整 HTTP 离线重放的 `raw_maintenance` 模式使用正常链上读取。强制见证失败仍拒绝发布。每次接管最多尝试一次，成功后按新代发布，追赶增量为零。
+同块候选本地核验使用剩余读取预算的四分之一作为截止点，同时受当前 RPC 的预计完成时间约束。旧记录缺头、配置变化、已知重组、撤销或要求完整 HTTP 离线重放的 `raw_maintenance` 模式使用正常链上读取。每次接管最多尝试一次。
+
+若旧提交略早于当前锚点，原生承诺模式可在基线年龄和 `startup.max_tail_blocks` 内核对跨块状态。新主复用已取得的终块收据和当前完整池状态，沿父哈希固定中间块，核验逐块收据、协议事件及适用的父子状态跃迁。相邻块无需额外 RPC。旧池状态不会因缺少事件而直接沿用。探测最多使用扣除租约提交保留时间后剩余预算的四分之一。超时、历史源不可用、缺少逐块完整事件覆盖或超过 `journal.max_payload_bytes` 时沿用本次正常链上读取。强制见证失败、父链断裂或状态冲突则拒绝发布。
+
+跨块核验通过后，基线来源和年龄按旧提交计算。`bounded_tail_bytes` 累加旧提交之后至终块（含）逐块引用及收据的规范化 JSON 字节数。`scope_owner_committed` 记录该值和核验块数 `tail_events`。仅终块按新代提交，历史缺口仍由回补流程处理。
 
 启用 `raw_evidence` 时，正常采集当前 RPC 原件，另将实际采用的 Kafka Unit 原始 Protobuf 写入同链归档。事件 `baseline_unit_archived` 记录原件 ID、SHA256 和来源位置 `kafka-unit/物理TopicID/分区/BEGIN偏移/COMMIT后偏移/配置摘要`。单条超出原件大小限制时改用链上读取，归档写入失败时停止发布。动态目录启动时在内部固定的链头仍可使用同块候选，指定区块补池保持独立读取。
 

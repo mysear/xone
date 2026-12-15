@@ -1,4 +1,5 @@
 mod bpt_wallets;
+pub mod path_time;
 mod diversity;
 pub use diversity::MIN_INTERMEDIATE_DEGREE;
 mod gas_ranking;
@@ -2297,6 +2298,7 @@ fn evaluate_path_in_place(
     funds: Option<Funds<'_>>,
     mut trace: Option<&mut ExactInAmountTrace>,
 ) -> Result<Amount> {
+    let _math = path_time::start();
     if let Some(funds) = funds {
         validate_funded_trident_path(pools, path, funds)?;
     }

@@ -94,7 +94,7 @@ impl Flights {
         };
         drop(active);
         metrics.estimate_started.fetch_add(1, Ordering::Relaxed);
-        tokio::task::spawn_blocking(move || {
+        quote_metrics::spawn(move || {
             let response = calculate(&cancelled, &consumed);
             drop(registration);
             sender.send_replace(Some(Arc::new(Outcome {

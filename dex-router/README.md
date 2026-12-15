@@ -144,6 +144,43 @@ ExactIn、ExactOut 和免地址估算都在 `quality.budgetReasons` 列出本次
 
 新请求会在访问缓存前校验策略。用报价编号构建或仿真时，原报价和当前视图的来源都须获准。无效凭据返回 HTTP 401，已认证但不允许的操作返回 HTTP 403 和 `TENANT_POLICY_DENIED`。没有指定链的池查询只在可见视图中查找和判断重名。
 
+### 报价阶段耗时
+
+`xone_quote_stage_duration_seconds` 是按 `verification` 和 `stage` 分组的直方图。每次 HTTP 报价只为实际发生的阶段分别记录一次样本，同一请求中的重试和多次候选执行按阶段累计。
+
+| stage | 计时范围 |
+| --- | --- |
+| queue | 等待相同请求的在途结果或执行权，以及阻塞任务从提交到开始运行的时间 |
+| search | 双向候选搜索，包含裁剪前的费用试算 |
+| math | 报价计算线程内的逐跳金额计算与池状态重算，包含反向路径校验与重定价 |
+| allocation | 整数分配优化，带地址报价还包括计划生成与共享路径细化 |
+| simulation | 候选费用仿真、验证环境准备、最终执行比较和验证，以及验证缓存的证据复核 |
+
+搜索和分配包含其间的路径计算与候选仿真，阶段耗时不能相加。端到端统计使用 `xone_quote_mode_duration_seconds`。快速缓存命中不会再产生搜索或分配样本。合并计算归最初提交工作的请求，后续请求只记录自身等待和额外执行。超时或取消时先结束 HTTP 统计，已启动的计算任务退出后再汇总其阶段耗时。
+
+`xone_quote_worker_traversal_visits_total` 按验证级别累计报价计算线程实际进入的 tick、bin 和位图循环次数。未配置 `max_touched_ticks` 时也统计，包含最终未被选中的路径和失败试算。预算拒绝而未进入的下一次循环不计，相同位置重复访问逐次计数。
+
+### 报价质量指标
+
+`xone_quote_quality_*_total` 按报价方向 `kind` 汇总成功返回的报价和估算。缓存命中会沿用原报价的计算证据。要衡量实际计算工作量，请使用上面的阶段计时和计算线程访问量。
+
+| 需要观察的量 | 同一窗口内的增量口径 |
+| --- | --- |
+| 预算耗尽率 | `budget_exhausted` 除以 `responses` |
+| 平均保留路径数和成交池数 | `retained_paths` 或 `selected_pools` 除以 `responses` |
+| 遍历预算用量 | `traversal_steps` 除以 `traversal_samples`。仅统计有预算记录的响应，包含重复访问和失败探测 |
+| 候选仿真次数 | `simulation_attempts` 除以 `simulation_samples`，包括普通与共享候选 |
+| 优化器执行拒绝率 | `execution_rejections` 除以 `evaluated_candidates`，与最终验证结果分开统计 |
+| 输入守恒 | 对照 `input_violations` 和 `input_checks`。处理器返回的守恒或金额差异错误另计入 `conservation_errors` 和 `amount_mismatches` |
+
+分母为零时没有可用比率。`xone_quote_comparison_total` 按方向和 `comparison` 记录互斥的基点区间。与单路径相比，ExactIn 取增加的到账量，ExactOut 取节省的支出量。`gross` 使用毛额，`net` 使用费用可比的净目标，两者均除以相应单路径基准的绝对值。`fee` 是折算到目标币种的费用占所选毛额的比例。基准缺失或分母为零时跳过该项。
+
+`xone_quote_protocol_total` 按链及协议适配器版本计数，每个响应内去重。最多维护 512 组，超出部分累计到 `xone_quote_quality_omitted_protocols_total`。池和代币地址不作为标签。
+
+`xone_quote_final_verifications_total{engine,result}` 按 EVM 和 Solana 分别统计最终验证尝试。每个进入最终验证的方案计一次，同一请求改试其他方案时分别计数。EVM 可以复用本地执行结果再与节点比较，Solana 核对已选方案的独立仿真证据。缓存命中后的证据复核和单纯的候选费用估算不计入。这一计数不能用作仿真进程启动次数。
+
+对同一引擎和时间窗口，用 `rejected` 的增量除以 `success` 和 `rejected` 的合计增量得到有明确结论的拒绝率，分母为零时无样本。`rejected` 包含仿真结算、余额方向或执行证据绑定不一致。`unavailable` 表示缺少独立证据、状态失效、工作进程异常或其他未能形成明确结论的情况。超时 `timeout` 与取消 `cancelled` 单列。
+
 ### 带地址报价的并发与缓存
 
 同链带地址 ExactIn 和 ExactOut 报价使用完整请求哈希协调正在进行的计算。哈希绑定请求、报价视图、经济与搜索策略以及适用的价格簿。相同请求等待已有计算退出后，在自己的截止时间内重新查询缓存。没有可复用结果时重新申请计算名额。

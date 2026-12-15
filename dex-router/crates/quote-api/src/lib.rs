@@ -44,6 +44,7 @@ mod peer_checkpoint;
 mod quote_budget;
 mod quote_flight;
 mod quote_metrics;
+mod quality_metrics;
 mod quote_verification;
 mod recovery_metrics;
 mod state_control;
@@ -375,6 +376,8 @@ struct Cached {
 #[derive(Default)]
 pub struct Metrics {
     modes: quote_metrics::Modes,
+    final_checks: quote_metrics::FinalChecks,
+    quality: quality_metrics::Quality,
     pub(crate) recovery: recovery_metrics::RecoveryTimings,
     pub requests: AtomicU64,
     pub succeeded: AtomicU64,
@@ -948,7 +951,7 @@ impl Api {
                 req.verification == "VERIFIED",
             )
         });
-        let task = tokio::task::spawn_blocking(move || {
+        let task = quote_metrics::spawn(move || {
             let traversal_limit = routing.max_touched_ticks;
             let calculate = || {
                 let _permit = worker_permit;
@@ -991,6 +994,7 @@ impl Api {
                 };
                 let candidate_cutoff = crate::state_policy::candidate_refinement_cutoff(deadline);
                 let mut pruning = candidate_costs::Pruning::for_model(cost_model.as_ref());
+                let search_time = quote_metrics::Stage::Search.start();
                 let candidates = xone_routing::search_with_candidate_costs(
                     &worker_view.graph,
                     &worker_view.pools,
@@ -1039,6 +1043,7 @@ impl Api {
                         },
                     ),
                 )?;
+                drop(search_time);
                 pruning.observe_search_limits(
                     candidates.fee_probe_path_limit_hit,
                     candidates.fee_probe_deadline_hit,
@@ -1051,6 +1056,7 @@ impl Api {
                 let refine_until = state_policy::allocation_refinement_cutoff(deadline);
                 let mut gross_candidates = (worker_verifier.is_some() && cost_model.is_none())
                     .then(candidate_costs::GrossOrderedCandidates::new);
+                let allocation_time = quote_metrics::Stage::Allocation.start();
                 let (optimized, cost_ranking, ordered_alternatives) = if cost_model.is_some() || gross_candidates.is_some() {
                     let mut model = cost_model.take();
                     let plan_budget = model.as_mut().map(|model| {
@@ -1182,6 +1188,7 @@ impl Api {
                     &worker_view.pools, &plan, &optimized.shared_split_candidates,
                     evidence_cutoff, &can_refine_shared,
                 )?;
+                drop(allocation_time);
                 let objective_bounds = objective_bounds::evaluate(
                     &worker_view,
                     (&req.sell_token, &req.buy_token),
@@ -4237,7 +4244,8 @@ async fn ready(State(api): State<Api>) -> impl IntoResponse {
     )
 }
 async fn metrics(State(api): State<Api>) -> String {
-    let modes = api.metrics.modes.prometheus();
+    let modes = api.metrics.modes.prometheus() + &api.metrics.quality.prometheus()
+        + &api.metrics.final_checks.prometheus();
     let simulation = format!("xone_simulation_started_total {}\nxone_simulation_success_total {}\nxone_simulation_failed_total {}\nxone_simulation_busy_total {}\n", api.metrics.simulation_started.load(Ordering::Relaxed),api.metrics.simulation_success.load(Ordering::Relaxed),api.metrics.simulation_failed.load(Ordering::Relaxed),api.metrics.simulation_busy.load(Ordering::Relaxed));
     let capacity = format!(
         "xone_quote_compute_capacity_rejected_total{{scope=\"chain\"}} {}\n\

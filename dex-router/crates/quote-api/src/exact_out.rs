@@ -387,7 +387,7 @@ impl Api {
                 req.verification == "VERIFIED",
             )
         });
-        let task = tokio::task::spawn_blocking(move || {
+        let task = quote_metrics::spawn(move || {
             let traversal_limit = routing.max_touched_ticks;
             let calculate = || {
                 let _permit = worker_permit;
@@ -428,6 +428,7 @@ impl Api {
                 };
                 let candidate_cutoff = crate::state_policy::candidate_refinement_cutoff(deadline);
                 let mut pruning = candidate_costs::Pruning::for_model(cost_model.as_ref());
+                let search_time = quote_metrics::Stage::Search.start();
                 let candidates = xone_routing::exact_out::search_with_candidate_costs(
                     &worker_view.graph,
                     &worker_view.pools,
@@ -480,6 +481,7 @@ impl Api {
                 if let Some(reason) = candidates.missing_direct_state {
                     return Err(err(reason));
                 }
+                drop(search_time);
                 pruning.observe_search_limits(
                     candidates.fee_probe_path_limit_hit,
                     candidates.fee_probe_deadline_hit,
@@ -492,6 +494,7 @@ impl Api {
                 let refine_until = crate::state_policy::allocation_refinement_cutoff(deadline);
                 let mut gross_candidates = (worker_verifier.is_some() && cost_model.is_none())
                     .then(candidate_costs::GrossOrderedCandidates::new);
+                let allocation_time = quote_metrics::Stage::Allocation.start();
                 let (optimized, cost_ranking, ordered_alternatives) = if cost_model.is_some() || gross_candidates.is_some() {
                     let mut model = cost_model.take();
                     let plan_budget = model.as_mut().map(|model| {
@@ -640,6 +643,7 @@ impl Api {
                         "EXACT_OUT_MAX_INPUT"
                     }));
                 }
+                drop(allocation_time);
                 let objective_bounds = crate::objective_bounds::evaluate(
                     &worker_view,
                     (&req.sell_token, &req.buy_token),

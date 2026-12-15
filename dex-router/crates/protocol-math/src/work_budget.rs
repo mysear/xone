@@ -12,8 +12,24 @@ pub struct TraversalUsage {
 }
 
 thread_local! {
+    static VISITS: Cell<Option<u64>> = const { Cell::new(None) };
     static ACTIVE: Cell<Option<TraversalUsage>> = const { Cell::new(None) };
     static DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// Count actual charged steps, independently of any optional traversal cap.
+/// A rejected charge does not run the next loop iteration.
+pub fn count_visits<T>(work: impl FnOnce() -> T, report: impl FnOnce(u64)) -> T {
+    struct Scope<F: FnOnce(u64)>(Option<u64>, Option<F>);
+    impl<F: FnOnce(u64)> Drop for Scope<F> {
+        fn drop(&mut self) {
+            if let (Some(count), Some(report)) = (VISITS.replace(self.0), self.1.take()) {
+                report(count);
+            }
+        }
+    }
+    let _scope = Scope(VISITS.replace(Some(0)), Some(report));
+    work()
 }
 
 /// Bound a synchronous quote's math loops even when its step limit is disabled.
@@ -83,7 +99,11 @@ pub(crate) fn charge_traversal() -> Result<()> {
         usage.consumed += 1;
         active.set(Some(usage));
         Ok(())
-    })
+    })?;
+    if let Some(count) = VISITS.get() {
+        VISITS.set(Some(count.saturating_add(1)));
+    }
+    Ok(())
 }
 
 pub fn traversal_usage() -> Option<TraversalUsage> {
@@ -137,6 +157,27 @@ pub fn check_traversal_budget() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn visits_ignore_optional_budget_configuration_and_exclude_denied_work() {
+        let mut measured = 0;
+        count_visits(
+            || {
+                charge_traversal().unwrap();
+                let (result, usage) = with_traversal_budget(1, || {
+                    charge_traversal()?;
+                    charge_traversal()
+                })
+                .unwrap();
+                assert_eq!(result.unwrap_err().0, "TRAVERSAL_BUDGET_EXHAUSTED");
+                assert_eq!(usage.consumed, 1);
+                charge_traversal().unwrap();
+            },
+            |n| measured = n,
+        );
+        assert_eq!(measured, 3);
+        assert!(VISITS.get().is_none());
+    }
 
     #[test]
     fn search_cutoff_leaves_reserved_work_for_allocation() {

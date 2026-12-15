@@ -86,9 +86,10 @@ impl QuoteView {
         let mut bindings = BTreeMap::new();
         for id in pool_ids {
             let p = self
-                .pools
-                .iter()
-                .find(|p| p.pool_id == id)
+                .graph
+                .pool_position(id)
+                .and_then(|index| self.pools.get(index))
+                .filter(|pool| pool.pool_id == id && pool.chain_key == self.reference.block.chain_key)
                 .ok_or_else(|| err("MISSING_POOL"))?;
             let key = format!("{}@{}", p.protocol, p.adapter_version);
             let view = self
@@ -96,10 +97,13 @@ impl QuoteView {
                 .get(&key)
                 .ok_or_else(|| err("PROTOCOL_VIEW_MISSING"))?;
             if !view.is_valid()
-                || !view
+                || view.parent_view_id != self.view_id
+                || view.snapshot_ref != self.reference
+                // partition sorts by pool ID before filtering disabled pools.
+                || view
                     .available_pool_ids
-                    .iter()
-                    .any(|available| available == id)
+                    .binary_search_by(|available| available.as_str().cmp(id))
+                    .is_err()
             {
                 return Err(err("QUOTE_STATE_CHANGED"));
             }

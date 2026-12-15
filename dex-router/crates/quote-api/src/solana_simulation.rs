@@ -36,6 +36,18 @@ pub(super) fn verify_quote(
     expires: u64,
     quote: &mut Value,
 ) -> Result<Value> {
+    let _simulation = crate::quote_metrics::Stage::Simulation.start();
+    let attempt = api.metrics.final_checks.solana.begin();
+    attempt.finish(verify_selected_execution(api, view, context, expires, quote))
+}
+
+fn verify_selected_execution(
+    api: &Api,
+    view: &QuoteView,
+    context: &Context,
+    expires: u64,
+    quote: &mut Value,
+) -> Result<Value> {
     api.check_view(view)?;
     if api.replica.view(&context.chain_key)?.view_id != view.view_id {
         return Err(err("QUOTE_STATE_CHANGED"));

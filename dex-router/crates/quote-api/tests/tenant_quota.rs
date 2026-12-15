@@ -146,6 +146,39 @@ async fn limited(api: &Api, id: &str, path: &str, body: Value, start: u64) {
 }
 
 #[tokio::test]
+async fn stage_counts_follow_work_not_fast_cache_hits() {
+    let api = api();
+    for out in [false, true] {
+        let uri = if out {
+            "/v1/quote-exact-out"
+        } else {
+            "/v1/quote"
+        };
+        let original = ok(&api, "b", uri, quote(out, false, false)).await;
+        let cached = ok(&api, "b", "/v1/quotes", quote(out, true, false)).await;
+        assert_eq!(original["quoteId"], cached["quoteId"]);
+    }
+    let response = api
+        .handler()
+        .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let text = String::from_utf8(
+        to_bytes(response.into_body(), 2 << 20)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    for stage in ["queue", "search", "allocation", "math"] {
+        assert!(text.contains(&format!(
+            "xone_quote_stage_duration_seconds_count{{verification=\"FAST\",stage=\"{stage}\"}} 2\n"
+        )));
+    }
+    assert!(text.contains("xone_quote_mode_duration_seconds_count{verification=\"FAST\"} 4\n"));
+}
+
+#[tokio::test]
 async fn split_limits_isolate_verification_modes_across_all_quote_routes() {
     for process in [false, true] {
         let api = configured(|cfg| {
@@ -196,7 +229,8 @@ async fn split_limits_isolate_verification_modes_across_all_quote_routes() {
             ("VERIFIED", "rate_limited"),
             ("INVALID", "invalid"),
         ] {
-            assert!(text.lines().any(|line| line == format!(
+            assert!(text.lines().any(|line| line
+                == format!(
                 "xone_quote_mode_results_total{{verification=\"{mode}\",result=\"{result}\"}} 1"
             )));
         }

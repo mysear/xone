@@ -331,10 +331,17 @@ func (a *Adapter) ReadBaselineState(ctx context.Context, tag string) (domain.Blo
 	return a.ReadBaselineStateFrom(ctx, tag, nil)
 }
 
+// Cross-block verification always runs on the freshly read terminal state.
+// Only an exact block match can supply the pool image directly.
+type BaselineLookup struct {
+	SameBlock func(context.Context, domain.BlockRef) []domain.Pool
+	Align     func(context.Context, domain.BlockRef, []domain.Pool, []Receipt) error
+}
+
 // The committed-state option is evaluated only after acquiring the native
 // block, receipt and origin witnesses. It must match this exact block. All
 // post-state validation and canonical rechecks remain mandatory.
-func (a *Adapter) ReadBaselineStateFrom(ctx context.Context, tag string, committed func(context.Context, domain.BlockRef) []domain.Pool) (domain.BlockRef, []domain.Pool, int, error) {
+func (a *Adapter) ReadBaselineStateFrom(ctx context.Context, tag string, committed *BaselineLookup) (domain.BlockRef, []domain.Pool, int, error) {
 	failed := -1
 	b, p, _, err := a.readStateFrom(ctx, tag, false, nil, &failed, committed)
 	return b, p, failed, err
@@ -407,7 +414,7 @@ func (a *Adapter) readState(ctx context.Context, tag string, completeBlock bool,
 	return a.readStateFrom(ctx, tag, completeBlock, stateRoot, failedPool, nil)
 }
 
-func (a *Adapter) readStateFrom(ctx context.Context, tag string, completeBlock bool, stateRoot *string, failedPool *int, committed func(context.Context, domain.BlockRef) []domain.Pool) (domain.BlockRef, []domain.Pool, domain.FactBlock, error) {
+func (a *Adapter) readStateFrom(ctx context.Context, tag string, completeBlock bool, stateRoot *string, failedPool *int, committed *BaselineLookup) (domain.BlockRef, []domain.Pool, domain.FactBlock, error) {
 	ctx, cancel := context.WithTimeout(ctx, a.Client.HTTP.Timeout)
 	defer cancel()
 	b, e := a.readBlock(ctx, tag, true)
@@ -451,9 +458,10 @@ func (a *Adapter) readStateFrom(ctx context.Context, tag string, completeBlock b
 		}
 	}
 	var pools []domain.Pool
-	if committed != nil {
-		pools = committed(ctx, ref)
+	if committed != nil && committed.SameBlock != nil {
+		pools = committed.SameBlock(ctx, ref)
 	}
+	fromSnapshot := pools != nil
 	index := -1
 	var stateErr error
 	if pools == nil {
@@ -517,6 +525,14 @@ func (a *Adapter) readStateFrom(ctx context.Context, tag string, completeBlock b
 		}
 		if e = verifyTridentReserveEvents(liquidity, pools); e != nil {
 			return ref, nil, domain.FactBlock{}, e
+		}
+	}
+	if stateErr == nil && !fromSnapshot && committed != nil && committed.Align != nil && a.Chain.BlockIntegrity == ChainNativeCommitmentsV2 {
+		if b.NativeCoverage != nil && b.NativeCoverage.RequireWholeBlockEvents() == nil &&
+			b.NativeCoverage.WindowStart == ref.Number && b.NativeCoverage.WindowEnd == ref.Number {
+			if e = committed.Align(ctx, ref, pools, completedReceipts); e != nil {
+				return ref, nil, domain.FactBlock{}, e
+			}
 		}
 	}
 	// The anchor must still be canonical after all state calls; unsupported EIP-1898 is a hard failure.

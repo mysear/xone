@@ -381,6 +381,7 @@ func (s *Service) reanchorAttempt(parent context.Context, chain config.Chain, fo
 	ctx, cancel := attempt.limit(parent)
 	defer cancel()
 	attempt.recoveredFrom = ""
+	attempt.alignment = nil
 	var blocked *config.PoolConfig
 	defer func() {
 		if !attempt.publishing && attempt.check(parent) == errBaselineAttemptBudget {
@@ -557,7 +558,7 @@ func (s *Service) reanchorAttempt(parent context.Context, chain config.Chain, fo
 				}
 			}()
 		}
-		var committed func(context.Context, domain.BlockRef) []domain.Pool
+		var committed *evm.BaselineLookup
 		var chosen *committedBaseline
 		raw := s.rawSources[chain.Key]
 		if w := s.session(chain.Key); w != nil {
@@ -570,18 +571,24 @@ func (s *Service) reanchorAttempt(parent context.Context, chain config.Chain, fo
 			if candidate != nil && w.takeover && !fork && currentHeadRequest && !revoked &&
 				w.reorgUnresolved == "" && !store.ReorgPending() && s.rawMaintenance == nil &&
 				(raw == nil || int64(len(candidate.evidence.Payload)) <= raw.archive.Limits().MaxRecordBytes) {
-				committed = func(read context.Context, ref domain.BlockRef) []domain.Pool {
+				committed = &evm.BaselineLookup{}
+				committed.SameBlock = func(read context.Context, ref domain.BlockRef) []domain.Pool {
 					if !candidate.available(read, chain, ref, digest, s.cfg.Config.MaxBaselineAgeMS(chain.Key), a.Client.MaxBytes, sample) {
 						return nil
 					}
 					chosen = candidate
-					attempt.recoveredFrom = "RECENT_VERIFIED_SNAPSHOT"
-					if candidate.standby {
-						attempt.recoveredFrom = "STANDBY_CHECKPOINT_AND_KAFKA"
-					}
+					attempt.recoveredFrom = candidate.source()
 					// The provider supplied witnesses, not the complete pool read.
 					sample = nil
 					return candidate.snapshot.Pools
+				}
+				committed.Align = func(read context.Context, ref domain.BlockRef, pools []domain.Pool, receipts []evm.Receipt) error {
+					aligned, err := s.alignCommittedTail(read, a, candidate, digest, ref, pools, receipts)
+					if err == nil && aligned != nil {
+						chosen, sample = candidate, nil
+						attempt.alignment = aligned
+					}
+					return err
 				}
 			}
 		}

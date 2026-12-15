@@ -1249,6 +1249,7 @@ fn replay_exact_out(
     output: &Amount,
     funds: Option<Funds<'_>>,
 ) -> Result<(ExactOutPathQuote, BTreeMap<String, Pool>)> {
+    let _math = crate::path_time::start();
     let shared_curve = chain == Some("evm:1")
         && funds.is_none()
         && reprices_shared_curve_base(edges);

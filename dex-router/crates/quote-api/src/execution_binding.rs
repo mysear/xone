@@ -127,10 +127,10 @@ fn manifest(view: &QuoteView, context: &Context, q: &Value) -> Result<Value> {
             let protocol = view.protocol_views.get(&key).ok_or_else(mismatch)?;
             if !pools.contains(&id) {
                 if !protocol.is_valid()
-                    || !protocol
+                    || protocol
                         .available_pool_ids
-                        .iter()
-                        .any(|pool_id| pool_id == id)
+                        .binary_search_by(|pool_id| pool_id.as_str().cmp(id))
+                        .is_err()
                 {
                     return Err(err("QUOTE_STATE_CHANGED"));
                 }

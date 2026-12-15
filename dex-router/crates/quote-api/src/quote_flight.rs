@@ -94,6 +94,7 @@ impl Api {
             }
         };
 
+        let _queue = quote_metrics::Stage::Queue.start();
         // Tokio's FIFO mutex transfers a cancelled waiter's turn to the next
         // live waiter, including cancellation between wakeup and polling.
         let turn = tokio::time::timeout_at(deadline.into(), queue.turn.clone().lock_owned())

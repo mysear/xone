@@ -96,10 +96,14 @@ impl Api {
         let key = flight::Key::new(&request, &view, &config, traversal.as_deref())?;
         let worker_view = view.clone();
         let policy = request.state_policy.take();
+        let mut joined = true;
         let flight = self.estimate_flights.subscribe(
             key,
             &self.metrics,
-            || self.acquire_quote_capacity(&view.reference.block.chain_key),
+            || {
+                joined = false;
+                self.acquire_quote_capacity(&view.reference.block.chain_key)
+            },
             move |cancelled, consumed| {
                 calculate_with_limits(
                     request,
@@ -113,7 +117,9 @@ impl Api {
                 )
             },
         )?;
+        let queue = joined.then(|| quote_metrics::Stage::Queue.start());
         let mut response = flight.wait(deadline, traversal.as_deref()).await?;
+        drop(queue);
         self.check_view(&view)?;
         response["economicPolicyHash"] = json!(self.config.economic_hash);
         response["searchPolicyHash"] = json!(self.search_policy_hash()?);
@@ -228,6 +234,7 @@ fn calculate_inner(
     let endpoints = (request.sell_token.as_str(), request.buy_token.as_str());
     let (mut response, objective_bounds, single_route_baseline) = match request.amounts {
         Amounts::ExactIn { sell } => {
+            let search_time = quote_metrics::Stage::Search.start();
             let candidates = xone_routing::search_with_refinement_cutoff(
                 &view.graph,
                 &view.pools,
@@ -240,6 +247,8 @@ fn calculate_inner(
                     max_splits: limits.max_splits,
                 },
             )?;
+            drop(search_time);
+            let allocation_time = quote_metrics::Stage::Allocation.start();
             let result = xone_optimizer::optimize_with_refinement_cutoff(
                 &view.pools,
                 xone_optimizer::ExactInCandidates::from_search(&candidates),
@@ -256,6 +265,7 @@ fn calculate_inner(
                     candidates.traversal_limit_hit,
                 )
             })?;
+            drop(allocation_time);
             let allocation = result.allocation;
             let evidence_cutoff = super::state_policy::optional_evidence_cutoff(deadline);
             let route_settlements = super::exact_in_settlements(&allocation, &allocation.route_amounts)?;
@@ -363,6 +373,7 @@ fn calculate_inner(
             )
         }
         Amounts::ExactOut { buy, max_sell } => {
+            let search_time = quote_metrics::Stage::Search.start();
             let candidates = xone_routing::exact_out::search_with_refinement_cutoff(
                 &view.graph,
                 &view.pools,
@@ -375,6 +386,8 @@ fn calculate_inner(
                     max_splits: limits.max_splits,
                 },
             )?;
+            drop(search_time);
+            let allocation_time = quote_metrics::Stage::Allocation.start();
             let result = xone_optimizer::exact_out::optimize_with_refinement_cutoff(
                 &view.pools,
                 &candidates.candidates,
@@ -391,6 +404,7 @@ fn calculate_inner(
                     candidates.traversal_limit_hit,
                 )
             })?;
+            drop(allocation_time);
             let allocation = result.allocation;
             let evidence_cutoff = super::state_policy::optional_evidence_cutoff(deadline);
             let bounds = objective_bounds::evaluate(

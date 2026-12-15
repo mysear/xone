@@ -6,6 +6,39 @@ fn snapshot() -> Snapshot {
 fn replica() -> Replica {
     Replica::new(vec![("evm:31337".into(), "chain-parser-go".into(), 1)])
 }
+
+#[test]
+fn bindings_use_physical_order_and_sorted_protocol_membership() {
+    let mut s = snapshot();
+    s.pools.reverse();
+    s.reference.scope_hash = scope_hash(&s.pools).unwrap();
+    let r = replica();
+    r.install_baseline(s).unwrap();
+    let view = r.view("evm:31337").unwrap();
+    for (i, p) in view.pools.iter().enumerate() {
+        assert_eq!(view.graph.pool_position(&p.pool_id), Some(i));
+        let key = format!("{}@{}", p.protocol, p.adapter_version);
+        let bindings = view.protocol_bindings([p.pool_id.as_str(); 2]).unwrap();
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[&key], view.protocol_views[&key].view_id);
+    }
+    let id = view.pools[0].pool_id.as_str();
+    let mut detached = (*view).clone();
+    std::sync::Arc::make_mut(&mut detached.pools).swap(0, 1);
+    assert_eq!(
+        detached.protocol_bindings([id]).unwrap_err().0,
+        "MISSING_POOL"
+    );
+    assert_eq!(
+        view.protocol_bindings(["missing"]).unwrap_err().0,
+        "MISSING_POOL"
+    );
+    r.suspend("evm:31337");
+    assert_eq!(
+        view.protocol_bindings([id]).unwrap_err().0,
+        "QUOTE_STATE_CHANGED"
+    );
+}
 #[test]
 fn protocol_partitions_are_deterministic_state_bound_and_reorg_revoked() {
     let mut s = snapshot();
@@ -78,6 +111,12 @@ fn unsupported_pool_is_visible_without_disabling_qualified_protocol_scope() {
         .find(|p| p.protocol == "unknown-v4-hook")
         .unwrap();
     assert!(unknown.available_pool_ids.is_empty());
+    assert_eq!(
+        view.protocol_bindings([unknown.pool_ids[0].as_str()])
+            .unwrap_err()
+            .0,
+        "QUOTE_STATE_CHANGED"
+    );
     assert!(unknown.capabilities.quote_modes.is_empty());
     assert!(!unknown.capabilities.unsigned_transaction);
     assert_eq!(unknown.excluded_pools.len(), 1);

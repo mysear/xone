@@ -349,6 +349,7 @@ impl Api {
         response: &mut Value,
         deadline: Instant,
     ) -> Result<(Option<Value>, Option<local_simulation::Selection>)> {
+        let _simulation = crate::quote_metrics::Stage::Simulation.start();
         let mut comparison = if let Some(backend) = cost_backend.filter(|_| {
             ordered_execution_available
                 && (verified_backend.is_none()
@@ -483,6 +484,7 @@ impl Api {
         let Some(backend) = verified_backend else {
             return Ok(None);
         };
+        let _simulation = crate::quote_metrics::Stage::Simulation.start();
         let backend = cost_backend.cloned().unwrap_or(backend);
         let block = &view.reference.block;
         let chain = self.config.config.chains.iter()
@@ -648,6 +650,22 @@ impl Api {
         shared_replay: Option<&Value>,
         deadline: Instant,
     ) -> Result<Value> {
+        let mut attempt = self.metrics.final_checks.evm.begin();
+        let result = self.verify_execution_attempt(
+            backend, selected, quote, shared_replay, deadline, &mut attempt,
+        ).await;
+        attempt.finish(result)
+    }
+
+    async fn verify_execution_attempt(
+        &self,
+        backend: &Arc<local_simulation::LocalSimulation>,
+        selected: &local_simulation::Selection,
+        quote: &mut Value,
+        shared_replay: Option<&Value>,
+        deadline: Instant,
+        attempt: &mut crate::quote_metrics::FinalCheck<'_>,
+    ) -> Result<Value> {
         self.check_verified_view(selected.view(), selected.expires())?;
         let execution_selection = quote["executionSelectionHash"].as_str();
         let ranking = &quote["quality"]["costRanking"];
@@ -683,6 +701,7 @@ impl Api {
                         .clone()
                         .execute_shared(self.config.clone(), selected.clone(), deadline, shared, None)
                         .await
+                        .inspect_err(|error| attempt.worker_error(&error.code))
                         .map_err(verification_error)?,
                 )
             };
@@ -716,6 +735,7 @@ impl Api {
                         .clone()
                         .execute(self.config.clone(), selected.clone(), deadline)
                         .await
+                        .inspect_err(|error| attempt.worker_error(&error.code))
                         .map_err(verification_error)?,
                 )
             };
@@ -732,6 +752,7 @@ impl Api {
             deadline,
         )
         .await
+        .inspect_err(|error| attempt.worker_error(&error.code))
         .map_err(verification_error)?;
         let verified_execution_block = &backend.fixture().execution_environment.block_hash;
         let env = &backend.fixture().execution_environment;
@@ -797,6 +818,7 @@ impl Api {
         expires: u64,
         deadline: Instant,
     ) -> Result<()> {
+        let _simulation = crate::quote_metrics::Stage::Simulation.start();
         self.check_verified_view(view, expires)?;
         let source = &view.reference.block;
         let evidence = evidence.ok_or_else(|| err("SIMULATION_FAILED"))?;

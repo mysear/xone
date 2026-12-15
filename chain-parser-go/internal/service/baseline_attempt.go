@@ -16,6 +16,7 @@ var errBaselineAttemptBudget = errors.New("BASELINE_ATTEMPT_BUDGET_EXCEEDED")
 // parent rather than restarting the clock or detaching the capture.
 type baselineAttempt struct {
 	recoveredFrom string
+	alignment     *scopeBaseline
 	deadline      time.Time
 	publishing    bool
 	initial       initialDeferrals

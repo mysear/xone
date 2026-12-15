@@ -622,6 +622,7 @@ impl Model {
         if Instant::now() >= self.fee_cutoff {
             return self.budget_exhausted("SIMULATION_DEADLINE_EXHAUSTED");
         }
+        let _simulation = crate::quote_metrics::Stage::Simulation.start();
         self.attempts += 1;
         let context = selection.context().clone();
         let config = self.config.clone();
@@ -676,6 +677,7 @@ impl Model {
         if Instant::now() >= self.fee_cutoff {
             return self.budget_exhausted("SIMULATION_DEADLINE_EXHAUSTED");
         }
+        let _simulation = crate::quote_metrics::Stage::Simulation.start();
         self.attempts += 1;
         let evidence = self.runtime.block_on(await_execution(
             async move {

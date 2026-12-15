@@ -5,14 +5,17 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
 	"xone/chain-parser-go/internal/bootstrap"
+	"xone/chain-parser-go/internal/chain/evm"
 	"xone/chain-parser-go/internal/config"
 	"xone/chain-parser-go/internal/domain"
 	"xone/chain-parser-go/internal/ingest"
 	"xone/chain-parser-go/internal/journal"
+	"xone/chain-parser-go/internal/rpc"
 )
 
 // A policy is issued for the actual frozen scope, not the startup catalog.
@@ -53,6 +56,65 @@ type committedBaseline struct {
 	snapshot domain.Snapshot
 	evidence journal.RecoveryEvidence
 	standby  bool
+}
+
+func (b *committedBaseline) source() string {
+	if b.standby {
+		return "STANDBY_CHECKPOINT_AND_KAFKA"
+	}
+	return "RECENT_VERIFIED_SNAPSHOT"
+}
+
+// The terminal state and receipt set are already qualified. Reserve most of
+// the remaining deadline for its final canonical and authority checks. A lack
+// of optional history is not a reason to lose the direct HEAD_FIRST path.
+func (s *Service) alignCommittedTail(ctx context.Context, a *evm.Adapter, base *committedBaseline, policy string, head domain.BlockRef, pools []domain.Pool, terminal []evm.Receipt) (*scopeBaseline, error) {
+	ref := base.snapshot.Reference
+	parent := ref.Block
+	cfg := s.cfg.Config
+	if head.Number <= parent.Number || head.Number-parent.Number > cfg.Startup.MaxTail ||
+		head.TimestampMS < parent.TimestampMS || head.TimestampMS-parent.TimestampMS > cfg.MaxBaselineAgeMS(head.ChainKey) {
+		return nil, nil
+	}
+	end, ok := ctx.Deadline()
+	if !ok {
+		return nil, nil
+	}
+	if w := s.session(head.ChainKey); w != nil {
+		reserve := w.renewed.Add(time.Duration(cfg.Control.LeaseTTLMS-cfg.Control.MinCommitMS) * time.Millisecond)
+		if reserve.Before(end) {
+			end = reserve
+		}
+	}
+	probe, cancel := context.WithTimeout(ctx, time.Until(end)/4)
+	defer cancel()
+	if !base.available(probe, a.Chain, parent, policy, cfg.MaxBaselineAgeMS(head.ChainKey), a.Client.MaxBytes, nil) {
+		return nil, nil
+	}
+	tail, err := s.readObservedTail(probe, a.Chain, a, parent, head)
+	var used uint64
+	if err == nil {
+		used, err = a.VerifyRecoveryWindow(probe, base.snapshot, head, pools, terminal, tail, uint64(cfg.Journal.MaxBytes))
+	}
+	if err != nil {
+		if ctx.Err() != nil || errors.Is(err, rpc.ErrRecordingFailed) {
+			return nil, err
+		}
+		if errors.Is(err, evm.ErrCommittedReceiptLimit) || errors.Is(err, rpc.ErrResponseLimit) {
+			return nil, nil
+		}
+		switch rpc.Classify(err) {
+		case rpc.Unavailable, rpc.RateLimited, rpc.Transient, rpc.Unsupported, rpc.Deadline, rpc.BudgetExceeded:
+			return nil, nil
+		}
+		return nil, err
+	}
+	if probe.Err() != nil || bootstrap.CheckFresh(base.snapshot, uint64(time.Now().UnixMilli()), cfg.MaxBaselineAgeMS(head.ChainKey)) != nil {
+		return nil, nil
+	}
+	return &scopeBaseline{source: base.source(), anchor: bootstrap.ScopeAnchor{
+		Height: parent.Number, Hash: parent.Hash, TimestampMS: parent.TimestampMS, Cursor: ref.JournalSeq,
+	}, tailBytes: used}, nil
 }
 
 // The authoritatively fenced tail scan already paid the download cost.
