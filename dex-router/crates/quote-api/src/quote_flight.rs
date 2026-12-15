@@ -202,3 +202,6 @@ mod tests {
 
 #[cfg(test)]
 mod contention;
+
+#[cfg(test)]
+mod concurrent_quote_evidence;

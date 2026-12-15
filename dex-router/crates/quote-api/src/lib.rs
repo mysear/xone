@@ -1490,7 +1490,7 @@ impl Api {
             self.check_quote_prices(&cached.response)?;
         }
         let response = cached.response.clone();
-        let mut cache = self.cache.lock().map_err(|_| err("CACHE_LOCK"))?;
+        let cache = self.cache.lock().map_err(|_| err("CACHE_LOCK"))?;
         self.check_view(&view)?;
         if expires <= now_ms() {
             return Err(err("QUOTE_EXPIRED"));
@@ -1499,10 +1499,9 @@ impl Api {
             return Err(err("BUDGET_EXHAUSTED"));
         }
         let retired = cache_gc::insert_quote(
-            &mut cache, quote_id, cached, self.quote_cache_capacity(), &request.chain_key,
+            cache, quote_id, cached, self.quote_cache_capacity(), &request.chain_key,
             |entry| (&entry.view.reference.block.chain_key, entry.expires),
-        );
-        drop(cache);
+        )?;
         drop(retired);
         state_policy::mark_plan_published();
         Ok(response)
@@ -2293,6 +2292,7 @@ fn failure(e: xone_domain::Error) -> HttpError {
         | "PRICE_PUBLICATION_JOURNAL_REPLACED" => StatusCode::SERVICE_UNAVAILABLE,
         "BUDGET_EXHAUSTED" | "TRAVERSAL_BUDGET_EXHAUSTED" => StatusCode::GATEWAY_TIMEOUT,
         "SNAPSHOT_REORGED"
+        | "QUOTE_EVIDENCE_CONFLICT"
         | "RECEIPT_JOURNAL_CONFLICT"
         | "POOL_ID_AMBIGUOUS"
         | "QUOTE_EXPIRED"

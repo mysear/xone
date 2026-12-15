@@ -53,15 +53,22 @@ fn reclaim<T>(cache: &Mutex<BTreeMap<String, T>>, keep: impl Fn(&T) -> bool) -> 
 }
 
 pub(super) fn insert_quote<T>(
-    cache: &mut BTreeMap<String, T>,
+    mut cache: std::sync::MutexGuard<'_, BTreeMap<String, T>>,
     key: String,
     value: T,
     (global_capacity, chain_capacity): (usize, usize),
     chain: &str,
     metadata: impl Fn(&T) -> (&str, u64),
-) -> Option<T> {
-    if cache.len() < chain_capacity || cache.contains_key(&key) {
-        return cache.insert(key, value);
+) -> Result<Option<T>> {
+    // A retry can recompute the same economic commitment within one clock
+    // tick. Its ID does not bind every observation or attached evidence.
+    // Never replace a published entry or turn a rejected reuse into a hit.
+    if cache.contains_key(&key) {
+        drop(cache);
+        return Err(err("QUOTE_EVIDENCE_CONFLICT"));
+    }
+    if cache.len() < chain_capacity {
+        return Ok(cache.insert(key, value));
     }
     let mut chain_entries = 0;
     let mut oldest_chain = None;
@@ -85,7 +92,7 @@ pub(super) fn insert_quote<T>(
     .map(|(_, id)| id.clone());
     let retired = victim.and_then(|id| cache.remove(&id));
     cache.insert(key, value);
-    retired
+    Ok(retired)
 }
 
 impl Api {

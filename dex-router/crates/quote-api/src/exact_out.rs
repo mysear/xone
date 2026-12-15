@@ -970,7 +970,7 @@ impl Api {
         }
         let response = cached.response.clone();
         let retired = {
-            let mut cache = self.exact_out_cache.lock().map_err(|_| err("CACHE_LOCK"))?;
+            let cache = self.exact_out_cache.lock().map_err(|_| err("CACHE_LOCK"))?;
             self.check_view(&view)?;
             if expires <= now_ms() {
                 return Err(err("QUOTE_EXPIRED"));
@@ -979,9 +979,9 @@ impl Api {
                 return Err(err("BUDGET_EXHAUSTED"));
             }
             cache_gc::insert_quote(
-                &mut cache, quote_id, cached, self.quote_cache_capacity(), &request.chain_key,
+                cache, quote_id, cached, self.quote_cache_capacity(), &request.chain_key,
                 |entry| (&entry.view.reference.block.chain_key, entry.expires),
-            )
+            )?
         };
         drop(retired);
         state_policy::mark_plan_published();

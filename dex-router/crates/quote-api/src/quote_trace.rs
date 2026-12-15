@@ -187,6 +187,7 @@ fn error_code(body: &Value) -> Option<&'static str> {
         "QUOTE_HEAD_UNAVAILABLE",
         "QUOTE_EXPIRED",
         "SNAPSHOT_REORGED",
+        "QUOTE_EVIDENCE_CONFLICT",
         "QUOTE_STATE_CHANGED",
         "QUOTE_CLOCK_CHANGED",
         "NO_ROUTE",

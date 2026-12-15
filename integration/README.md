@@ -1932,6 +1932,19 @@ Ethereum 连续窗口使用 `make -C integration public-signed-window-test`。�
 
 各服务单独构建和测试仍使用 `make -C <service> build/check/contract-test`。integration 不复制 Go/Cargo 的构建实现，也不是服务编译依赖。
 
+## 并发报价与存证核对
+
+在仓库根目录使用已构建的 Go 解析夹具和 Router。输出目录须尚未创建。
+
+```bash
+python3 -B integration/tools/acceptance/concurrent_quote_evidence.py \
+  --go-parser chain-parser-go/bin/fixture-parser-go \
+  --router dex-router/target/debug/dex-router \
+  --out integration/artifacts/local/concurrent-quote-evidence
+```
+
+脚本在回环地址启动两个进程，使用固定 V2 单池数据。ExactIn 和 ExactOut 各并发请求 8 次，再更换调用者并重查原请求。脚本核对金额、调用者隔离、状态年龄刷新和首次报价存证。用 `report.json` 中的 `request_to_quote` 关联响应头 `x-request-id`、`dex-router.log` 中的 `quote_trace` 和报价发布事件。成功时共 20 条请求追踪、4 次发布。该测试不需要主网或签名。
+
 ## PostgreSQL / Kafka 集成
 
 ```bash
