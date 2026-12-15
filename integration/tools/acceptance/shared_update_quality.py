@@ -97,12 +97,14 @@ def audit_quality(report):
     """Count addressed quotes only. Compact fixed rows retain references, not raw VM outputs."""
     require(report['production_ready'] is False and report['waves'], 'UPDATE_QUALITY_SCOPE')
     window = report['active']
+    exact_out_first = report.get('exact_out_first', False)
+    require(type(exact_out_first) is bool, 'UPDATE_QUALITY_ORDER')
     cases = {}
     for key in MOVING:
         snapshots, views = window['snapshots'][key], window['views'][key]
         require(len(snapshots) == 3 and views == [digest(s['reference']) for s in snapshots],
                 'UPDATE_QUALITY_VIEWS')
-        requests = active._requests(key, snapshots[0])
+        requests = active._requests(key, snapshots[0], exact_out_first=exact_out_first)
         cases[key] = snapshots, views, requests, [active._fills(key, s, requests) for s in snapshots]
 
     bank = _bank(report['solana_case'])
@@ -118,6 +120,9 @@ def audit_quality(report):
                     and all(type(r['zero_for_one']) is bool for r in rows)
                     and {(r['kind'], r['zero_for_one']) for r in rows} == set(QUOTE_DIRECTIONS),
                     'UPDATE_QUALITY_GRID')
+            if exact_out_first:
+                require([r['kind'] for r in rows] == ['EXACT_OUT'] * 2 + ['EXACT_IN'] * 2,
+                        'UPDATE_QUALITY_ORDER')
             if key in cases:
                 _active_rows(rows, *cases[key])
             else:

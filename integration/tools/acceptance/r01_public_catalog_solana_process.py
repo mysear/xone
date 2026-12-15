@@ -404,7 +404,7 @@ def check_grid_estimate(request, quote, reference, pool, protocol, program, a_to
 
 def quote_grid_rows(fixture, baseline, forward, catalog, *, status, bound_grid, recorded=None, router_url=None,
                     token=None, profile='solana', quote_http=None, forward_elapsed_ns=None, prior_quotes=None,
-                    startup_native=None):
+                    startup_native=None, exact_out_first=False):
     """Use a fixed request inventory for both normal HTTP and retained-body replay."""
     if startup_native is not None:
         require(recorded is None and profile == 'solana_joint' and bound_grid, 'grid-startup-native-scope')
@@ -424,8 +424,9 @@ def quote_grid_rows(fixture, baseline, forward, catalog, *, status, bound_grid, 
     adapter = protocol + '@' + baseline['pools'][0]['adapter_version']
     protocol_view = None
     rows = {}
-    for exact_out, key, endpoint in ((False, 'address_free_quotes', '/v1/quote'),
-                                     (True, 'address_free_exact_out_quotes', '/v1/quote-exact-out')):
+    endpoints = ((False, 'address_free_quotes', '/v1/quote'),
+                 (True, 'address_free_exact_out_quotes', '/v1/quote-exact-out'))
+    for exact_out, key, endpoint in (reversed(endpoints) if exact_out_first else endpoints):
         rows[key] = []
         if recorded is not None:
             require(isinstance(recorded[key], list) and len(recorded[key]) == 2, 'grid-direction-count')

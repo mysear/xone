@@ -8,6 +8,13 @@ import shared_update_active as active
 
 
 class ActiveChecks(unittest.TestCase):
+    def test_exact_out_first_keeps_both_directions_and_amounts(self):
+        original = active._requests(active.BSC, {})
+        ordered = active._requests(active.BSC, {}, exact_out_first=True)
+        self.assertEqual([r['kind'] for r in ordered], ['EXACT_OUT'] * 2 + ['EXACT_IN'] * 2)
+        self.assertEqual(ordered, original[1::2] + original[::2])
+        self.assertEqual(original, active._requests(active.BSC, {}))
+
     def setUp(self):
         self.snapshots = [dict(reference=dict(height=i), pools=[dict(token0='a')]) for i in range(2)]
         self.views = ['previous', 'new']

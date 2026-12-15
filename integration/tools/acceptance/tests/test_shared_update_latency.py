@@ -66,7 +66,7 @@ class UpdateLatencyTests(unittest.TestCase):
         return dict(block=dict(chain_key=key, hash=str(n), parent_hash=str(n-1), number_or_slot=n,
                                timestamp_ms=1000+n), journal_seq=n)
 
-    def audit(self):
+    def audit(self, **options):
         for pid, (router, rows) in enumerate(self.logs.items(), 1):
             path = latency.LOGS[router]
             data = b''.join(json.dumps(dict(event='quote_trace', timestamp_ms=self.observed,
@@ -76,7 +76,92 @@ class UpdateLatencyTests(unittest.TestCase):
             self.report['logs'][router] = dict(path=path, pid=pid, state_directory=router,
                                                sha256=hashlib.sha256(data).hexdigest())
         (self.path / 'report.json').write_text(json.dumps(self.report))
-        return latency.audit(self.path)
+        return latency.audit(self.path, **options)
+
+    def test_strict_updates_and_rebuild_match_single_requests(self):
+        self.add_rebuild_load()
+        self.logs['primary'][-72:-36] = reversed(self.logs['primary'][-72:-36])
+        result = self.audit(require_eight_chain_overlap=True)
+        self.assertTrue(result['passed'])
+        eight = result['eight_chain_overlap']
+        self.assertTrue(eight['required'])
+        self.assertFalse(eight['server_concurrency_verified'])
+        for group, index in zip([*eight['steps'], eight['rebuild']], [3, 6, 8], strict=True):
+            self.assertEqual(group['interval_count'], 2)
+            self.assertEqual(group['elapsed_ns'], 2)
+            self.assertEqual(group['overall']['count'], 16)
+            self.assertEqual(group['per_kind']['EXACT_IN']['count'], 16)
+            self.assertIsNone(group['per_kind']['EXACT_OUT']['passed'])
+            self.assertEqual(group['solana_bound']['count'], 1)
+            self.assertEqual(group['solana_estimate']['count'], 1)
+            for span in group['intervals']:
+                self.assertEqual(span['wave_index'], index)
+                self.assertEqual(span['request_ids'].keys(), latency.SCOPE)
+
+    def test_touching_boundary_and_common_wave_outside_advance(self):
+        # Seven chains start at 40, the last starts exactly at consumption.
+        # The first common HTTP interval for this wave is too late.
+        self.report['consumed_ns'][0] = 41
+        wave = self.report['waves'][3]
+        key = next(iter(latency.SCOPE - latency.ACTIVE - {latency.SOLANA}))
+        for row in wave['observations'][key]['rows']:
+            row['started_ns'] += 1
+            row['finished_ns'] += 1
+        wave['window'] = latency.common_window(wave['observations'])
+        result = self.audit()
+        self.assertTrue(result['passed'])
+        self.assertFalse(result['eight_chain_overlap']['passed'])
+        first, second = result['eight_chain_overlap']['steps']
+        self.assertEqual(first['interval_count'], 0)
+        self.assertEqual(first['overall']['count'], 0)
+        self.assertTrue(second['passed'])
+        self.assertFalse(self.audit(require_eight_chain_overlap=True)['passed'])
+
+    def test_common_kind_requires_all_eight_even_in_rebuild(self):
+        self.add_rebuild_load()
+        result = self.audit(require_common_kind='EXACT_IN')
+        self.assertTrue(result['passed'])
+        self.assertTrue(result['eight_chain_overlap']['required'])
+        self.assertEqual(result['eight_chain_overlap']['common_kind']['rebuild']['overall']['count'], 16)
+        self.assertFalse(self.audit(require_common_kind='EXACT_OUT')['passed'])
+        # One passive chain starts with ExactOut during rebuild. Both kinds
+        # participate in an intersection, but neither covers all eight chains.
+        key = next(iter(latency.SCOPE - latency.ACTIVE - {latency.SOLANA}))
+        rows = self.report['waves'][-3]['observations'][key]['rows']
+        for row, source in zip(rows[:2], rows[2:], strict=True):
+            for field in ('kind', 'quote_id', 'request_hash'):
+                row[field], source[field] = source[field], row[field]
+        result = self.audit(require_common_kind='EXACT_IN')
+        self.assertFalse(result['passed'])
+        eight = result['eight_chain_overlap']
+        self.assertTrue(eight['rebuild']['passed'])
+        self.assertTrue(all(s['passed'] for s in eight['common_kind']['steps']))
+        self.assertEqual(eight['common_kind']['rebuild']['interval_count'], 0)
+
+    @staticmethod
+    def call(key, start, end, kind='EXACT_IN', ns=10):
+        uid = f'{key}-{start}'
+        return (0, start, end, dict(snapshot_ref=UpdateLatencyTests.ref(key, 1), kind=kind, request_id=uid,
+                                    requestHash=uid, quote_id=uid, estimate=False, duration_ns=dict(total=ns)))
+
+    def test_disjoint_intervals_clip_and_deduplicate_long_requests(self):
+        calls = [self.call(k, 0, 10) for k in latency.SCOPE - {latency.SOLANA}]
+        calls += [self.call(latency.SOLANA, 0, 3), self.call(latency.SOLANA, 6, 10, 'EXACT_OUT')]
+        group = latency._eight_chain_overlap(calls, 1, 8)
+        self.assertEqual(group['elapsed_ns'], 4)
+        self.assertEqual(group['overall']['count'], 9)
+        self.assertEqual(group['per_chain_kind'][latency.SOLANA]['EXACT_OUT']['count'], 1)
+        self.assertEqual([(w['started_ns'], w['finished_ns']) for w in group['intervals']], [(1, 3), (6, 8)])
+
+    def test_individual_direction_cannot_hide_under_fast_chain_percentile(self):
+        calls = [self.call(k, i, i + 1) for k in latency.SCOPE for i in range(19)]
+        calls += [self.call(k, 19, 20, 'EXACT_OUT', ns=201_000_000 if k == 'evm:56' else 1)
+                  for k in latency.SCOPE]
+        group = latency._eight_chain_overlap(calls, 0, 20)
+        self.assertTrue(group['overall']['passed'])
+        self.assertTrue(group['per_chain']['evm:56']['passed'])
+        self.assertFalse(group['per_chain_kind']['evm:56']['EXACT_OUT']['passed'])
+        self.assertFalse(group['passed'])
 
     def test_mixed_waves_and_repeated_requests(self):
         self.logs['primary'][:36] = reversed(self.logs['primary'][:36])

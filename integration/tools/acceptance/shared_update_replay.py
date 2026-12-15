@@ -91,6 +91,8 @@ def run(args, cases):
     token = secrets.token_urlsafe(32)
     report = dict(waves=[], logs={}, advances_ns=[], consumed_ns=[], solana_case=args.solana_case, debug=args.debug,
                   router_requests_per_minute=ROUTER_REQUESTS_PER_MINUTE)
+    if args.exact_out_first:
+        report['exact_out_first'] = True
 
     def sample(phase):
         if args.pebble:
@@ -113,6 +115,9 @@ def run(args, cases):
         for chain in chains:
             chain['rpc_retry']['attempt_timeout_ms'] = 9000
         fixed = {k: v for k, v in cases.items() if k not in MOVING}
+        if args.exact_out_first:
+            fixed = {key: dict(case, rows=sorted(case['rows'], key=lambda pair: pair[0]['kind'] != 'EXACT_OUT'))
+                     for key, case in fixed.items()}
         for key, case in fixed.items():
             rpc = case['source']
             server = rpc.serve()
@@ -192,7 +197,8 @@ def run(args, cases):
 
             def observe(key, before):
                 if key == bank.chain['key']:
-                    return bank.observe(router, router_pid=proc.pid, before_quotes=before)
+                    return bank.observe(router, router_pid=proc.pid, before_quotes=before,
+                                        exact_out_first=args.exact_out_first)
                 if key in MOVING:
                     if startup:
                         baseline(key, router, proc, True)
@@ -246,6 +252,8 @@ def main():
                  'base-directory', 'word-archive'):
         cli.add_argument('--' + name, type=Path, required=True)
     cli.add_argument('--solana-case', choices=('cpmm', 'clmm', 'orca'), required=True)
+    cli.add_argument('--exact-out-first', action='store_true',
+                     help='issue both ExactOut directions before ExactIn on all eight chains')
     cli.add_argument('--debug', action='store_true', help='enable Go and Router source diagnostics')
     cli.add_argument('--pebble', action='store_true', help='sample Go parser storage metrics after each stable phase')
     cli.add_argument('--rocksdb', action='store_true', help='sample Rust parser storage metrics after each stable phase')

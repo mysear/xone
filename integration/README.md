@@ -1159,6 +1159,10 @@ python3.11 -B integration/tools/acceptance/shared_update_resources.py "$OUT" \
 
 给回放命令加 `--rebuild-load` 后，存活副本在空目录副本启动期间持续接收完整八链请求，直到轮询确认新副本八条链的状态均就绪并与对应解析器基线一致。随后再次核对两个副本。延迟报告的 `recovery.rebuild_start_to_ready_ns` 包含进程启动、HTTP 检查及轮询间隔。`recovery.common_waves` 至少为 1，要求一批八条链同时在途的公共时间段与重建窗口严格重叠。`recovery.actual_overlap` 只计入实际重叠的请求，按服务端日志计算各链延迟。此窗口无法区分内部构图时间和等待轮询的时间。
 
+要逐次确认八条链同时有 HTTP 请求在途，给 `shared_update_latency.py` 添加 `--require-eight-chain-overlap`。两次区块推进分别从发起推进到观测到消费完成计时，启用 `--rebuild-load` 时另检查副本重建窗口。`eight_chain_overlap` 保留每段交集的起止时间及请求 ID。同一请求跨越多个交集时，在该窗口的统计中只计一次。分位数取自匹配的服务端 FAST 日志，客户端区间相交不能证明服务端同时在执行八次计算。
+
+同一组输入分两个新目录运行。第一组按默认顺序采集，离线检查加 `--require-common-kind EXACT_IN`。第二组给回放命令加 `--exact-out-first`，离线检查加 `--require-common-kind EXACT_OUT`。两组都保留双向 ExactIn、ExactOut 及金额校验。检查 `eight_chain_overlap.common_kind`，每个窗口都须有八链同种请求的正时长交集。
+
 `quality` 逐条核对带地址报价。Base 和 BSC 按每条响应对应的快照重算，核对请求、计划和执行绑定。其余五条 EVM 链和 Solana 与保留的参考金额比对，离线审计不会重新启动原合约或原程序。Solana 估算另计入延迟统计。
 
 `--record` 在本机用 `ps` 采集本次运行的解析器与 Router 子进程，默认每次采样后等待约 250 毫秒。短时副本可在命令分隔符 `--` 之前加 `--interval-ms 50`，允许 10–1000 毫秒。实际采样间隔还包括执行 `ps` 的耗时。`resources.json` 按进程和阶段列出 RSS、可观测的 CPU 累计增量及日志字节数。短于采样间隔的阶段可能没有完整样本，不能把空值当作零消耗。报告中的最大 RSS 只代表采样期间的观测值。

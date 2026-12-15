@@ -13,6 +13,7 @@ from shared_update_quality import audit_quality
 
 
 ACTIVE = {'evm:56', 'evm:8453'}
+KINDS = ('EXACT_IN', 'EXACT_OUT')
 LOGS = dict(primary='dex-router.log', original='original/dex-router.log', rebuilt='rebuilt/dex-router.log')
 
 
@@ -110,26 +111,66 @@ def _expected(wave, refs, views, step, positions, fixed):
     return expected, min(starts), max(ends), mixed
 
 
-def _overlap_summary(rows):
-    def stats(samples):
-        if not samples:
-            return dict(count=0, p50_ns=None, p95_ns=None, p99_ns=None, passed=None,
-                        repeated_requests=0, repeated_quote_ids=0)
-        return summary(samples)
+def _stats(samples):
+    if not samples:
+        return dict(count=0, p50_ns=None, p95_ns=None, p99_ns=None, passed=None,
+                    repeated_requests=0, repeated_quote_ids=0)
+    return summary(samples)
 
+
+def _overlap_summary(rows):
     groups = {key: [] for key in SCOPE}
     for row in rows:
         groups[row['snapshot_ref']['block']['chain_key']].append(row)
-    overall = stats(rows)
-    per_chain = {k: stats(v) for k, v in groups.items()}
-    estimate = stats([r for r in groups[SOLANA] if r['estimate']])
-    bound = stats([r for r in groups[SOLANA] if not r['estimate']])
+    overall = _stats(rows)
+    per_chain = {k: _stats(v) for k, v in groups.items()}
+    estimate = _stats([r for r in groups[SOLANA] if r['estimate']])
+    bound = _stats([r for r in groups[SOLANA] if not r['estimate']])
     # No samples means no claim for that subgroup. Each advance itself
     # must overlap at least one request.
     passed = overall['passed'] is True and all(
         s['passed'] for s in (*per_chain.values(), estimate, bound) if s['count'])
     return dict(overall=overall, per_chain=per_chain, solana_estimate=estimate, solana_bound=bound,
                 passed=passed)
+
+
+def _eight_chain_overlap(calls, start, end):
+    # Calls belong to the primary Router. Each chain issues serial requests
+    # within a wave and _expected plus audit exclude overlap between waves.
+    # A request can span multiple consecutive or disjoint eight-way intervals.
+    events = []
+    for i, (_, left, right, _) in enumerate(calls):
+        if left < end and start < right:
+            events.extend(((max(start, left), True, i), (min(end, right), False, i)))
+    active, matched, intervals = {}, {}, []
+    previous = start
+    # Process finishes before starts at identical timestamps for [left, right).
+    for now, entering, i in sorted(events):
+        if previous < now and active.keys() == SCOPE:
+            matched.update((r['request_id'], r) for r in active.values())
+            intervals.append(dict(wave_index=calls[i][0], started_ns=previous, finished_ns=now,
+                                  request_ids={k: r['request_id'] for k, r in active.items()}))
+        _, _, _, row = calls[i]
+        key = row['snapshot_ref']['block']['chain_key']
+        if entering:
+            require(key not in active, 'UPDATE_CHAIN_CONCURRENCY')
+            active[key] = row
+        else:
+            del active[key]
+        previous = now
+
+    def by_kind(rows):
+        return {kind: _stats([r for r in rows if r['kind'] == kind]) for kind in KINDS}
+
+    rows = list(matched.values())
+    stats = _overlap_summary(rows)
+    kinds = by_kind(rows)
+    cells = {k: by_kind([r for r in rows if r['snapshot_ref']['block']['chain_key'] == k]) for k in SCOPE}
+    groups = [*kinds.values(), *(v for group in cells.values() for v in group.values())]
+    stats['passed'] = stats['passed'] and all(g['passed'] for g in groups if g['count'])
+    return dict(started_ns=start, finished_ns=end, intervals=intervals, interval_count=len(intervals),
+                elapsed_ns=sum(w['finished_ns'] - w['started_ns'] for w in intervals),
+                per_kind=kinds, per_chain_kind=cells, **stats)
 
 
 def _stages(waves):
@@ -148,7 +189,7 @@ def _stages(waves):
     yield 'rebuilt', 'restored', 2
 
 
-def audit(directory):
+def audit(directory, *, require_eight_chain_overlap=False, require_common_kind=None):
     report, report_hash = read(directory / 'report.json')
     logs = report['logs']
     require(report['passed'] is True and logs.keys() == LOGS.keys() and
@@ -173,6 +214,7 @@ def audit(directory):
     all_rows, updating, results = [], [], []
     overlaps = [[], []]
     rebuild_rows = []
+    calls = []
     common_waves = 0
     for wave, (router, stage, step) in zip(waves, stages, strict=True):
         require(wave['stage'] == stage and wave['router'] == router
@@ -209,6 +251,8 @@ def audit(directory):
             trace = identity(r['snapshot_ref'], r['quote_view_id'], r['kind'], r['requestHash'], r.get('quote_id'))
             require(trace in expected, 'UPDATE_TRACE_MISMATCH')
             left, right = expected.pop(trace)
+            if stage in ('updating', 'rebuilding'):
+                calls.append((len(results), left, right, r))
             if stage == 'rebuilding' and left < ready and rebuilt < right:
                 rebuild_rows.append(r)
             # Select by the client's HTTP interval, but report the matched
@@ -255,8 +299,30 @@ def audit(directory):
         recovery.update(rebuild_ready_ns=ready, rebuild_start_to_ready_ns=ready - rebuilt,
                         common_waves=common_waves, actual_overlap=overlap)
         passed = passed and overlap['passed']
+
+    def windows(samples):
+        steps = [dict(step=i, **_eight_chain_overlap(samples, start, finish))
+                 for i, (start, finish) in enumerate(((first, consumed1), (second, consumed2)), 1)]
+        result = dict(steps=steps, passed=all(s['passed'] for s in steps))
+        if loaded:
+            result['rebuild'] = _eight_chain_overlap(samples, rebuilt, ready)
+            result['passed'] = result['passed'] and result['rebuild']['passed']
+        return result
+
+    eight = dict(scope='SIMULTANEOUS_CLIENT_HTTP_INTERVALS', server_concurrency_verified=False,
+                 latency_source='MATCHED_ROUTER_TRACE', required=require_eight_chain_overlap or require_common_kind is not None,
+                 **windows(calls))
+    if require_common_kind is not None:
+        require(require_common_kind in KINDS, 'UPDATE_COMMON_KIND')
+        # Mixed-kind intersections may contain requests of both kinds without
+        # all eight chains ever having the same kind in flight simultaneously.
+        selected = [call for call in calls if call[3]['kind'] == require_common_kind]
+        eight['common_kind'] = dict(kind=require_common_kind, **windows(selected))
+        eight['passed'] = eight['passed'] and eight['common_kind']['passed']
+    if eight['required']:
+        passed = passed and eight['passed']
     return dict(report_sha256=report_hash, overall=overall, during=during, during_scope='whole_updating_waves',
-                actual_overlap=actual, per_chain=per_chain, state_age_ms=state_age,
+                actual_overlap=actual, eight_chain_overlap=eight, per_chain=per_chain, state_age_ms=state_age,
                 recovery=recovery, quality=quality, production_ready=False,
                 waves=results, passed=passed)
 
@@ -267,8 +333,15 @@ def main():
     directory.add_argument('directory', nargs='?', type=Path)
     directory.add_argument('--directory', dest='root', type=Path)
     parser.add_argument('--output', type=Path)
+    parser.add_argument('--require-eight-chain-overlap', action='store_true',
+                        help='Require simultaneous HTTP calls on all eight chains during each advance and '
+                             'any loaded rebuild, and passing FAST latency for the matched requests.')
+    parser.add_argument('--require-common-kind', choices=KINDS,
+                        help='Also require eight-chain overlap for this kind alone in each window. '
+                             'Implies --require-eight-chain-overlap.')
     args = parser.parse_args()
-    result = audit(args.root or args.directory)
+    result = audit(args.root or args.directory, require_eight_chain_overlap=args.require_eight_chain_overlap,
+                   require_common_kind=args.require_common_kind)
     raw = json.dumps(result, sort_keys=True)
     if args.output:
         with args.output.open('x') as stream:

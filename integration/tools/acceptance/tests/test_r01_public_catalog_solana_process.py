@@ -1096,6 +1096,18 @@ class QuoteGridTests(unittest.TestCase):
             self.assertEqual([(call.kwargs['a_to_b'], call.kwargs['exact_out']) for call in replay.call_args_list],
                              [(False, None), (True, 15000), (False, 15000)])
 
+    def test_exact_out_first_calls_both_directions_before_exact_in(self):
+        groups = ('address_free_exact_out_quotes', 'address_free_quotes')
+        rows = [row for key in groups for row in self.rows[key]]
+        http = MagicMock(side_effect=[row['response'] for row in rows])
+        with patch.object(process, 'run_native', return_value=self.native):
+            grid = process.quote_grid_rows(self.fixture, self.baseline, self.native, None, status=self.status,
+                                           bound_grid=False, router_url='router', quote_http=http, exact_out_first=True)
+        self.assertEqual(tuple(grid), groups)
+        self.assertEqual([call.args[2] for call in http.call_args_list], [row['request'] for row in rows])
+        self.assertEqual([call.args[0] for call in http.call_args_list],
+                         ['router/v1/quote-exact-out'] * 2 + ['router/v1/quote'] * 2)
+
     def test_shared_bank_reuses_only_local_native_executions(self):
         import shared_solana_case as shared
 

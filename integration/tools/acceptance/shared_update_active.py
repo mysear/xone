@@ -18,12 +18,16 @@ from shared_evm_replay import timed_quote
 BASE, BSC = base.CASE.chain, bsc.CASE.chain
 
 
-def _requests(key, snapshot):
+def _requests(key, snapshot, *, exact_out_first=False):
     if key == BSC:
-        return [request for _, request in pancake._requests()]
-    pool, = snapshot['pools']
-    fee = slip._fee(pool['slipstream_context'])
-    return [request for name, _, request in slip._requests(pool, fee, cross_words=True) if name == 'multi']
+        requests = [request for _, request in pancake._requests()]
+    else:
+        pool, = snapshot['pools']
+        fee = slip._fee(pool['slipstream_context'])
+        requests = [request for name, _, request in slip._requests(pool, fee, cross_words=True) if name == 'multi']
+    if exact_out_first:
+        requests.sort(key=lambda request: request['kind'] != 'EXACT_OUT')
+    return requests
 
 
 def _fills(key, snapshot, requests):
@@ -73,6 +77,7 @@ class Active:
         self.units = {k: [] for k in self.blocks}
         self.observations = {k: [] for k in self.blocks}
         self.requests = {}
+        self.exact_out_first = args.exact_out_first
         self.missed = threading.Event()
         urls = [base.proxy(stack, source, lambda: blocks[self.index]['number_or_slot'], self.recorded[source],
                            offline=True, offline_miss=self.missed, allowed_methods=base.READ_ONLY_METHODS,
@@ -127,7 +132,7 @@ class Active:
                 base.verify_logs(self.logs, unit)
             self.units[key].append(unit)
         else:
-            self.requests[key] = _requests(key, snapshot)
+            self.requests[key] = _requests(key, snapshot, exact_out_first=self.exact_out_first)
         self.snapshots[key].append(snapshot)
         self.views[key].append(status['quote_view_id'])
 
