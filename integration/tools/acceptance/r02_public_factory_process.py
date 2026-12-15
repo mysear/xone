@@ -23,6 +23,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+import base_fixed_prefix
 from configuration import ROOT, config_for, rpc_operator_digest, save_config, service_command
 from current_v2_evidence import canonical, pairs as unique_json_pairs, provider_id
 from public_evm_window import V3_QUOTERS, fact_decoder_base
@@ -687,6 +688,51 @@ def load_slipstream_successors(case):
     return records
 
 
+def load_slipstream_prefix(case):
+    require(case == CASES['slipstream-swaps-follow']
+            and case.sources == tuple(SLIPSTREAM_SUCCESSOR_SOURCES.values()), 'SLIPSTREAM_PREFIX_ARCHIVE_SCOPE')
+    packed = base_fixed_prefix.verify_archive(base_fixed_prefix.ARCHIVE, base_fixed_prefix.ARCHIVE_SHA256)
+    anchors = ((case.probe_height, case.probe_hash), (case.creation_height, case.creation_hash))
+    require(packed.keys() == {(source, height) for source in case.sources for height, _ in anchors},
+            'SLIPSTREAM_PREFIX_ARCHIVE_SOURCES')
+    records = {source: {} for source in case.sources}
+    for source in case.sources:
+        for height, block_hash in anchors:
+            block, receipts = packed[source, height]
+            require(block['hash'] == block_hash and block['number'] == hex(height)
+                    and (height == case.probe_height or block['parentHash'] == case.probe_hash),
+                    'SLIPSTREAM_PREFIX_ARCHIVE_ANCHOR')
+            records[source][height] = {
+                rpc_request_key('eth_getBlockByHash', [block_hash, True]): block,
+                rpc_request_key('eth_getBlockReceipts', [block_hash]): receipts,
+            }
+    return records
+
+
+def check_sealed_header(block, full, sealed):
+    body_key = rpc_request_key('eth_getBlockByHash', [block['hash'], True])
+    receipt_key = rpc_request_key('eth_getBlockReceipts', [block['hash']])
+    require(sealed.keys() == {body_key, receipt_key}, 'SLIPSTREAM_SUCCESSOR_PREFETCH_HASH')
+    sealed_body = sealed[body_key]
+    require(all(block[name] == full[name] == sealed_body[name]
+                for name in ('number', 'hash', 'parentHash', 'timestamp', 'stateRoot', 'receiptsRoot',
+                             'transactionsRoot', 'withdrawalsRoot'))
+            and block['transactions'] == [tx['hash'] for tx in full['transactions']]
+            == [tx['hash'] for tx in sealed_body['transactions']], 'SLIPSTREAM_SUCCESSOR_PREFETCH_HEADER')
+
+
+def check_sealed_prefix(case, recorded, digest, successors_digest):
+    require(digest == base_fixed_prefix.ARCHIVE_SHA256 and successors_digest == SLIPSTREAM_SUCCESSOR_ARCHIVE_SHA256,
+            'SLIPSTREAM_PREFIX_ARCHIVE_BINDING')
+    for source, blocks in load_slipstream_prefix(case).items():
+        archive = recorded[source]
+        for height, sealed in blocks.items():
+            require(all(canonical(archive.get(key)) == canonical(value) for key, value in sealed.items()),
+                    'SLIPSTREAM_PREFIX_ARCHIVE_REPLAY')
+            check_sealed_header(archive[rpc_request_key('eth_getBlockByNumber', [hex(height), False])],
+                                archive[rpc_request_key('eth_getBlockByNumber', [hex(height), True])], sealed)
+
+
 def prefetch_evm_block(endpoint, height, bulk_receipts, *, sealed=None):
     block_calls = [('eth_getBlockByNumber', [hex(height), full]) for full in (False, True)]
     block, full = capture_rpc_batch(endpoint, block_calls)
@@ -694,14 +740,8 @@ def prefetch_evm_block(endpoint, height, bulk_receipts, *, sealed=None):
     require(block['number'] == full['number'] == hex(height) and block['hash'] == full['hash']
             and txs == [tx['hash'] for tx in full['transactions']], 'FACTORY_BLOCK_CAPTURE_IDENTITY')
     if sealed is not None:
-        body_key = rpc_request_key('eth_getBlockByHash', [block['hash'], True])
-        receipt_key = rpc_request_key('eth_getBlockReceipts', [block['hash']])
-        require(bulk_receipts and sealed.keys() == {body_key, receipt_key}, 'SLIPSTREAM_SUCCESSOR_PREFETCH_HASH')
-        sealed_body = sealed[body_key]
-        require(all(block[name] == full[name] == sealed_body[name]
-                    for name in ('number', 'hash', 'parentHash', 'timestamp', 'stateRoot', 'receiptsRoot',
-                                 'transactionsRoot', 'withdrawalsRoot'))
-                and txs == [tx['hash'] for tx in sealed_body['transactions']], 'SLIPSTREAM_SUCCESSOR_PREFETCH_HEADER')
+        require(bulk_receipts, 'SLIPSTREAM_SUCCESSOR_PREFETCH_HASH')
+        check_sealed_header(block, full, sealed)
         # Height queries are live inputs. The original hash queries stay in their own RPC keys.
         return {**sealed, **{rpc_request_key(method, params): value
                             for (method, params), value in zip(block_calls, (block, full), strict=True)}}
@@ -2331,7 +2371,7 @@ def refresh_provider_at_head(owner, prefix, token, chain, height, recorded):
                     for head in qualified_heads), 'FACTORY_PROBE_REFRESH_HEAD')
 
 
-def factory_receipt_logs(recorded, block, topics_by_address, *, sealed_successors=False):
+def factory_receipt_logs(recorded, block, topics_by_address, *, sealed_successors=False, sealed_prefix=False):
     number = block['number_or_slot']
     header = recorded[rpc_request_key('eth_getBlockByNumber', [hex(number), False])]
     require(header['number'] == hex(number) and header['hash'] == block['hash']
@@ -2339,11 +2379,17 @@ def factory_receipt_logs(recorded, block, topics_by_address, *, sealed_successor
             'FACTORY_RECEIPT_BLOCK_IDENTITY')
     transactions = header['transactions']
     tx_keys = [rpc_request_key('eth_getTransactionReceipt', [transaction]) for transaction in transactions]
-    if (block.get('chain_key') == 'evm:8453' and block['hash'] in CASES['slipstream-swaps-follow'].quote_successors
+    if sealed_prefix:
+        case = CASES['slipstream-swaps-follow']
+        require(block.get('chain_key') == case.chain and number == case.creation_height
+                and block['hash'] == case.creation_hash, 'SLIPSTREAM_PREFIX_RECEIPT_SCOPE')
+        receipts = recorded[rpc_request_key('eth_getBlockReceipts', [block['hash']])]
+    elif (block.get('chain_key') == 'evm:8453' and block['hash'] in CASES['slipstream-swaps-follow'].quote_successors
             and any(key not in recorded for key in tx_keys)):
         require(sealed_successors, 'SLIPSTREAM_SUCCESSOR_RECEIPT_SOURCE_UNBOUND')
         receipts = recorded[rpc_request_key('eth_getBlockReceipts', [block['hash']])]
     else:
+        require(all(key in recorded for key in tx_keys), 'FACTORY_TRANSACTION_RECEIPTS_MISSING')
         receipts = [recorded[key] for key in tx_keys]
     logs = []
     for index, (transaction, receipt) in enumerate(zip(transactions, receipts, strict=True)):
@@ -2558,10 +2604,12 @@ def slipstream_receipt_swaps(logs, case, block):
     return swaps
 
 
-def slipstream_creation_facts(case, block, recorded, *, tick_spacing=SLIPSTREAM_DISCOVERY_TICK_SPACING):
+def slipstream_creation_facts(case, block, recorded, *, tick_spacing=SLIPSTREAM_DISCOVERY_TICK_SPACING,
+                              sealed_prefix=False):
     word = lambda address: '0x' + address[2:].zfill(64)
     logs = factory_receipt_logs(recorded, block, {case.factory['address']: (SLIPSTREAM_POOL_CREATED,),
-                                                 case.new_pool: (SLIPSTREAM_INITIALIZE, SLIPSTREAM_SWAP)})
+                                                 case.new_pool: (SLIPSTREAM_INITIALIZE, SLIPSTREAM_SWAP)},
+                                sealed_prefix=sealed_prefix)
     creations = [log for log in logs if log['topics'][0] == SLIPSTREAM_POOL_CREATED
                  and log['data'] == word(case.new_pool)]
     initializations = [log for log in logs if log['topics'][0] == SLIPSTREAM_INITIALIZE]
@@ -2580,7 +2628,8 @@ def slipstream_creation_facts(case, block, recorded, *, tick_spacing=SLIPSTREAM_
                 swaps=slipstream_receipt_swaps(logs, case, block))
 
 
-def follow_slipstream_owner(case, prefix, token, scope, recorded, owner, set_head, restart, *, sealed_successors=False):
+def follow_slipstream_owner(case, prefix, token, scope, recorded, owner, set_head, restart, *,
+                            sealed_successors=False, sealed_prefix=False):
     protocols = {case.static_pool['id']: case.static_pool['protocol'], case.new_pool: 'aerodrome-slipstream-context'}
 
     def read_baseline(block_hash):
@@ -2607,7 +2656,8 @@ def follow_slipstream_owner(case, prefix, token, scope, recorded, owner, set_hea
     block = previous['block']
     require(previous == scope['snapshot_ref'] and block['number_or_slot'] == case.creation_height
             and block['parent_hash'] == case.probe_hash, 'SLIPSTREAM_PARSER_CREATION_SCOPE')
-    creation = [slipstream_creation_facts(case, block, source) for source in recorded.values()]
+    creation = [slipstream_creation_facts(case, block, source, sealed_prefix=sealed_prefix)
+                for source in recorded.values()]
     require(all(facts == creation[0] for facts in creation), 'SLIPSTREAM_CREATION_RECEIPT_DISAGREEMENT')
     # Mint and Burn can change liquidity, while price and tick follow the most recent Swap or Initialize.
     last_price = creation[0]['swaps'][-1]['concentrated'] if creation[0]['swaps'] else creation[0]['initialization']
@@ -3002,6 +3052,7 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
                 'FACTORY_FIXED_PROOF_ARCHIVE_OPTIONS')
         proof_archive = fixed_proof_archive(proof_archive_path, proof_archive_sha256, case)
     sealed_successors_digest = None
+    sealed_prefix_digest = None
     archive_family, archive_scope = ('slipstream', SLIPSTREAM_PARSER_ARCHIVE) if slipstream else ('lfj', LFJ_PARSER_ARCHIVE)
     if factory_decoder:
         archive_family, archive_scope = 'factory', V3_FACTORY_PARSER_ARCHIVE
@@ -3084,6 +3135,9 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
             require(all(recorded[source].get(key) == expected
                         for source, blocks in sealed.items() for rows in blocks.values() for key, expected in rows.items()),
                     'SLIPSTREAM_SUCCESSOR_ARCHIVE_REPLAY')
+        if 'sealed_prefix_archive_sha256' in archived:
+            sealed_prefix_digest = archived['sealed_prefix_archive_sha256']
+            check_sealed_prefix(case, recorded, sealed_prefix_digest, sealed_successors_digest)
         restart_owner = archived['restart_owner']
         if follow_router_binary:
             require(restart_owner is True, 'LFJ_FOLLOW_RESTART_REQUIRED')
@@ -3098,6 +3152,9 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
         sealed = load_slipstream_successors(case) if sealed_successors_case else None
         if sealed is not None:
             sealed_successors_digest = SLIPSTREAM_SUCCESSOR_ARCHIVE_SHA256
+            sealed_prefix_digest = base_fixed_prefix.ARCHIVE_SHA256
+            for source, blocks in load_slipstream_prefix(case).items():
+                sealed[source].update(blocks)
         recorded = (prefetch_receipts(replace(case, quote_height=case.quote_height + successor_count), sealed=sealed)
                     if case.prefetch_bulk_receipts else {})
     if factory_decoder:
@@ -3281,7 +3338,8 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
                 report = follow_v3_factory_owner(case, factory_decoder, prefix, token, scope, recorded, owner, set_head, restart)
             elif slipstream:
                 report = follow_slipstream_owner(case, prefix, token, scope, recorded, owner, set_head, restart,
-                                                 sealed_successors=sealed_successors_digest is not None)
+                                                 sealed_successors=sealed_successors_digest is not None,
+                                                 sealed_prefix=sealed_prefix_digest is not None)
             else:
                 report = follow_lfj_owner(case, prefix, token, scope, recorded, owner, set_head, restart,
                                           follower=follower)
@@ -3314,6 +3372,8 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
                                           for pool in report['created']['pools']])
             if sealed_successors_digest is not None:
                 report['sealed_successors_archive_sha256'] = sealed_successors_digest
+            if sealed_prefix_digest is not None:
+                report['sealed_prefix_archive_sha256'] = sealed_prefix_digest
             if proof_archive is not None:
                 report.update(fixed_proof_archive_sha256=proof_archive.sha256,
                               fixed_proof_archive_source_host_sha256=proof_archive.source_host_sha256,
@@ -3340,6 +3400,8 @@ def run(out, parser_binary, router_binary, case=CASES['ethereum'], *, restart_ow
                     bundle['parser_flags'] = factory_flags
                 if sealed_successors_digest is not None:
                     bundle['sealed_successors_archive_sha256'] = sealed_successors_digest
+                if sealed_prefix_digest is not None:
+                    bundle['sealed_prefix_archive_sha256'] = sealed_prefix_digest
                 if probe_digests:
                     bundle['probe_controls_sha256'] = probe_digests
                     bundle['probe_refresh_schedule'] = probe_refresh_schedule

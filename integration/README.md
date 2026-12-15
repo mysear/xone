@@ -2146,7 +2146,7 @@ python3.11 -B integration/tools/acceptance/r02_public_factory_process.py \
 
 固定块回归核对双源原生回执、交易事实和历史重放。工厂用例核对创建块的准入边界、Router 撤价和恢复、四个连续子块的同代提交及固定块双向报价，并逐项核对 `48157130` 的 Swap。
 
-`slipstream-swaps-follow --slipstream-state-proof --parser-only` 复用两条原始来源在 `48157127–48157130` 的整块回执，按来源、原请求和区块哈希匹配。按高度读取的区块仍核对封存区块的父哈希、有序交易和承诺根。新采集记录封存包摘要，离线从同一封存包重验复用响应。历史状态证明可通过归档 RPC 或下方的固定窗口证明包取得。 [后继块封存包](test/source/deployment-catalog/README.md#base-slipstream-固定后继块)
+`slipstream-swaps-follow --slipstream-state-proof --parser-only` 复用两条原始来源在 `48157125–48157130` 的整块回执，按来源、原请求和区块哈希匹配。按高度读取的区块仍核对封存区块的父哈希、有序交易和承诺根。新采集分别记录前两块和后四块的封存包摘要，离线从同一封存包重验复用响应。历史状态证明可通过归档 RPC 或下方的固定窗口证明包取得。 [六块封存包与独立校验](test/source/deployment-catalog/README.md#base-slipstream-固定后继块)
 
 区块解析阶段可单独采集和重放 `48157125–48157130` 的工厂窗口。采集保留双源原始 JSON-RPC 响应、能力探测记录和摘要，重放用验收二进制中的正常 Go Parser 验证准入前拒绝、原生创池和初始化、重启后恢复、连续提交及 Swap 事实。
 

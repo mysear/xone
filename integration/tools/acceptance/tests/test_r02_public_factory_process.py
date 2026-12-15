@@ -17,7 +17,9 @@ from urllib.request import Request, urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from configuration import rpc_operator_digest
+import base_fixed_prefix
 from r02_public_factory_process import (
+    SLIPSTREAM_SUCCESSOR_ARCHIVE_SHA256, check_sealed_prefix, load_slipstream_prefix, slipstream_creation_facts,
     CASES, LFJRouterFollower, SLIPSTREAM_SUCCESSOR_ARCHIVE, SLIPSTREAM_SWAP, archived_factory_sources, check_probe_audit,
     factory_receipt_logs, factory_source_hosts, load_slipstream_successors, prefetch_evm_block, prefetch_receipts,
     probe_archive_digests, proxy, rpc_host_digest, rpc_request_key, slipstream_reference, refresh_provider_at_head,
@@ -521,6 +523,62 @@ class CapturedRPCProxyTests(unittest.TestCase):
             self.assertEqual(send(requests[1:]), expected[1:])
             self.assertEqual(send(requests[0]), expected[0])
             upstream.assert_not_called()
+
+
+class SealedSlipstreamPrefixTests(unittest.TestCase):
+    def setUp(self):
+        self.case = CASES['slipstream-swaps-follow']
+        self.sealed = load_slipstream_prefix(self.case)
+
+        def by_number(source, calls):
+            if calls[0][0] == 'eth_chainId':
+                return ['0x2105', {'hash': self.case.genesis}]
+            height = int(calls[0][1][0], 16)
+            block_hash = self.case.probe_hash if height == self.case.probe_height else self.case.creation_hash
+            full = self.sealed[source][height][rpc_request_key('eth_getBlockByHash', [block_hash, True])]
+            return [dict(full, transactions=[tx['hash'] for tx in full['transactions']]), dict(full)]
+
+        with (patch('r02_public_factory_process.capture_rpc_batch', side_effect=by_number),
+              patch('r02_public_factory_process.capture_rpc_reply') as upstream):
+            self.recorded = prefetch_receipts(self.case, sealed=self.sealed)
+            upstream.assert_not_called()
+
+    def test_exact_bulk_keys_and_bound_creation_facts(self):
+        check_sealed_prefix(self.case, self.recorded, base_fixed_prefix.ARCHIVE_SHA256,
+                            SLIPSTREAM_SUCCESSOR_ARCHIVE_SHA256)
+        results = []
+        for source, data in self.recorded.items():
+            for height, block_hash in ((self.case.probe_height, self.case.probe_hash),
+                                       (self.case.creation_height, self.case.creation_hash)):
+                self.assertEqual(self.sealed[source][height].keys(), {
+                    rpc_request_key('eth_getBlockByHash', [block_hash, True]),
+                    rpc_request_key('eth_getBlockReceipts', [block_hash]),
+                })
+            self.assertFalse(any('eth_getTransactionReceipt' in key for key in data))
+            full = data[rpc_request_key('eth_getBlockByHash', [self.case.creation_hash, True])]
+            block = dict(chain_key=self.case.chain, number_or_slot=self.case.creation_height,
+                         hash=self.case.creation_hash, parent_hash=self.case.probe_hash,
+                         timestamp_ms=int(full['timestamp'], 16) * 1000)
+            with self.assertRaisesRegex(ValueError, 'FACTORY_TRANSACTION_RECEIPTS_MISSING'):
+                slipstream_creation_facts(self.case, block, data)
+            results.append(slipstream_creation_facts(self.case, block, data, sealed_prefix=True))
+        self.assertEqual(results[0], results[1])
+        self.assertLess(results[0]['initialization']['log_index'], results[0]['creation']['log_index'])
+
+    def test_reject_detached_digest_changed_header_and_body(self):
+        digest = base_fixed_prefix.ARCHIVE_SHA256
+        successors = SLIPSTREAM_SUCCESSOR_ARCHIVE_SHA256
+        for args in ((None, successors), ('0' * 64, successors), (digest, None)):
+            with self.assertRaisesRegex(ValueError, 'SLIPSTREAM_PREFIX_ARCHIVE_BINDING'):
+                check_sealed_prefix(self.case, self.recorded, *args)
+        records = self.recorded[self.case.sources[1]]
+        header = records[rpc_request_key('eth_getBlockByNumber', [hex(self.case.probe_height), False])]
+        with (patch.dict(header, stateRoot='0x' + '0' * 64),
+              self.assertRaisesRegex(ValueError, 'SLIPSTREAM_SUCCESSOR_PREFETCH_HEADER')):
+            check_sealed_prefix(self.case, self.recorded, digest, successors)
+        records[rpc_request_key('eth_getBlockReceipts', [self.case.creation_hash])].pop()
+        with self.assertRaisesRegex(ValueError, 'SLIPSTREAM_PREFIX_ARCHIVE_REPLAY'):
+            check_sealed_prefix(self.case, self.recorded, digest, successors)
 
 
 class SealedSlipstreamSuccessorTests(unittest.TestCase):

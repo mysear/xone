@@ -57,13 +57,21 @@ XONE_PUBLIC_V2_EXECUTION_OUTPUT="$execution_output" \
 
 [后继块归档](evidence/base-slipstream-fixed-successors-48157127-48157130.tar.gz)保存 Base 与 Tenderly 在 `48157127–48157130` 的 16 份原始块体和回执响应。两源分别复算区块头哈希、交易及回执 trie，并核对父块、日志 Bloom 和末块原池的 Swap。原固定窗口的 MessagePasser 与池依赖历史状态证明及正常 Parser 重启另行验收。
 
-归档 SHA-256 为 `55434947a2c0bbfafe6fe8cf7cbbd2a8d5812457bf508118f854e4577e4bb101`。按本页开头安装两套 Node 参考依赖，从仓库根目录离线执行。
+[前两块归档](evidence/base-slipstream-fixed-prefix-48157125-48157126.tar.gz)保存准入前和创池时的双源原件，覆盖 `48157125–48157126` 的 247 份回执。SHA-256 为 `fe8f97bf4575b5791dd112913997c5da259d326bf3f8fde0f642cf65bc4cba8a`。六块合计 822 份回执、2,747 条日志，包含创池块 10 笔 Swap 和末块 1 笔 Swap。离线校验不会访问远端，也不确认历史账户和存储证明。
+
+后继块归档 SHA-256 为 `55434947a2c0bbfafe6fe8cf7cbbd2a8d5812457bf508118f854e4577e4bb101`。按本页开头安装两套 Node 参考依赖，从仓库根目录离线执行。
 
 ```sh
 base_evidence_dir=$(mktemp -d)
 tar -xzf integration/test/source/deployment-catalog/evidence/base-slipstream-fixed-successors-48157127-48157130.tar.gz \
   -C "$base_evidence_dir"
 node "$base_evidence_dir/verify.cjs"
+prefix_dir=$(mktemp -d)
+prefix_archive=integration/test/source/deployment-catalog/evidence/base-slipstream-fixed-prefix-48157125-48157126.tar.gz
+python3.11 -B integration/tools/acceptance/base_fixed_prefix.py verify "$prefix_archive" \
+  fe8f97bf4575b5791dd112913997c5da259d326bf3f8fde0f642cf65bc4cba8a
+tar -xzf "$prefix_archive" -C "$prefix_dir"
+node integration/tools/acceptance/base_fixed_commitments.cjs "$prefix_dir" "$base_evidence_dir"
 ```
 
 ### 采集新的固定块
