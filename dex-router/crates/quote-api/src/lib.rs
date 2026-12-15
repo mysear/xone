@@ -486,6 +486,8 @@ pub struct Api {
     permits: Arc<Semaphore>,
     chain_quote_permits: Arc<BTreeMap<String, Arc<Semaphore>>>,
     local_simulation: Option<Arc<local_simulation::LocalSimulation>>,
+    #[cfg(test)]
+    refresh_fixture: Option<(xone_domain::SnapshotRef, Arc<local_simulation::LocalSimulation>)>,
     evm_simulations: Arc<BTreeMap<String, Arc<local_simulation::LocalSimulation>>>,
     pancake_rpc: Option<local_simulation::PancakeRpc>,
     solana_sbf: Option<Arc<xone_simulation::solana_sbf::Engine>>,
@@ -642,6 +644,8 @@ impl Api {
             permits: Arc::new(Semaphore::new(concurrency)),
             chain_quote_permits: Arc::new(chain_quote_permits),
             local_simulation: local_simulation.legacy,
+            #[cfg(test)]
+            refresh_fixture: None,
             evm_simulations: Arc::new(local_simulation.by_chain),
             pancake_rpc: local_simulation.pancake_rpc,
             solana_sbf,
@@ -658,6 +662,14 @@ impl Api {
     }
 
     fn evm_simulation_for(&self, chain: &str) -> Option<&Arc<local_simulation::LocalSimulation>> {
+        // The loopback refresh replay has a second immutable, independently
+        // priced fixture. Only the replica can make that fixture current.
+        #[cfg(test)]
+        if let Some((reference, backend)) = &self.refresh_fixture {
+            if self.replica.view(chain).is_ok_and(|view| view.reference == *reference) {
+                return Some(backend);
+            }
+        }
         self.evm_simulations.get(chain).or_else(|| {
             self.local_simulation.as_ref()
                 .filter(|backend| backend.fixture().state_anchor.chain_key == chain)

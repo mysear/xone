@@ -1,6 +1,6 @@
-//! Loopback driver for the Arbitrum contention replay. Only the competing
-//! permit holder is synthetic. Quotes, admission, workers and fees run normally.
-use super::{arbitrum_fixture, executable_sha256};
+//! Loopback driver for Arbitrum contention and baseline refresh replays.
+//! Quotes, admission, workers and fees run normally.
+use super::{arbitrum_fixture, LocalSimulation};
 use axum::{extract::Path, http::StatusCode, routing::post};
 use futures_util::{future::BoxFuture, FutureExt};
 use std::{
@@ -47,7 +47,7 @@ impl Gate {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires the Arbitrum busy fixture and example worker"]
+#[ignore = "requires the Arbitrum busy or refresh fixture and example worker"]
 async fn serve() {
     let dir = PathBuf::from(env::var_os("XONE_ARB_BUSY_DIR").expect("fixture directory"));
     let worker = PathBuf::from(env::var_os("XONE_ARB_BUSY_WORKER").expect("example binary"))
@@ -57,19 +57,63 @@ async fn serve() {
     assert_eq!(config.config.simulation.concurrency, 1);
     let mut api = crate::Api::new(config).unwrap();
     let backend = Arc::get_mut(api.local_simulation.as_mut().unwrap()).unwrap();
-    backend.worker_sha256 = executable_sha256(&worker).unwrap();
-    backend.worker_path = worker;
+    backend.set_test_worker(worker);
     let permits = backend.permits.clone();
     assert_eq!(permits.available_permits(), 1);
+    let next = dir.join("next");
+    let child = if next.is_dir() {
+        let (config, mut child) = arbitrum_fixture::load(&next, None);
+        let parent = &snapshot.reference;
+        assert_eq!(child.reference.block.parent_hash, parent.block.hash);
+        assert_eq!(
+            child.reference.block.number_or_slot,
+            parent.block.number_or_slot + 1
+        );
+        assert_eq!(child.reference.scope_hash, parent.scope_hash);
+        child.reference.journal_seq = parent.journal_seq + 1;
+        child.reference.online_generation = parent.online_generation + 1;
+        let mut fixture = LocalSimulation::load_file(
+            &config,
+            &config.config.simulation.state_file,
+            None,
+            &backend.worker_path,
+            &backend.worker_sha256,
+        )
+        .unwrap();
+        assert!(fixture.matches_snapshot(
+            &child.reference,
+            &backend.fixture().state_anchor.genesis_hash
+        ));
+        Arc::get_mut(&mut fixture).unwrap().permits = permits.clone();
+        api.refresh_fixture = Some((child.reference.clone(), fixture));
+        Some(child)
+    } else {
+        None
+    };
     api.replica.install_baseline(snapshot).unwrap();
 
-    let gate = Arc::new(Mutex::new(Gate::Idle));
+    let replica = api.replica.clone();
+    let gate = Arc::new(Mutex::new((Gate::Idle, child)));
     let shutdown = Arc::new(Notify::new());
     let stop = shutdown.clone();
     let app = api.handler().route(
         "/test/{action}",
         post(move |Path(action): Path<String>| async move {
-            gate.lock().unwrap().apply(&action, permits, &stop)
+            let mut control = gate.lock().unwrap();
+            let (gate, child) = &mut *control;
+            if action == "refresh" {
+                // The parent fee RPC holds the permit until this POST returns.
+                // Invalidate that view once, without changing the request or cache.
+                if !matches!(gate, Gate::Idle) || permits.available_permits() != 0 {
+                    return StatusCode::CONFLICT;
+                }
+                let Some(child) = child.take() else {
+                    return StatusCode::CONFLICT;
+                };
+                replica.install_baseline(child).unwrap();
+                return StatusCode::NO_CONTENT;
+            }
+            gate.apply(&action, permits, &stop)
         }),
     );
     let listener = arbitrum_fixture::listen(&dir).await;

@@ -695,9 +695,12 @@ print(binary)
 PY
 )
 node integration/tools/acceptance/arbitrum_v3.cjs "$out/busy" dex-router/target/debug/examples/arbitrum_v3_harness --busy "$driver"
+node integration/tools/acceptance/arbitrum_v3.cjs "$out/refresh" dex-router/target/debug/examples/arbitrum_v3_harness --refresh "$driver"
 ```
 
 测试程序在第三次费用查询返回前排队占用唯一仿真名额。第四次尝试遇到繁忙时，报价要保留已计价候选中净额最优的方案。释放名额后，在原报价有效期内向同一服务重发相同请求，核对请求摘要、快照视图、报价标识以及重新发出的询费。查看 `$out/busy/report.json` 中的 `busy` 和 `recovered` 两组记录。恢复后仍有六次仿真上限。此场景单独验证名额争用，未要求后台任务先超时。
+
+`--refresh` 模式从本地 Ganache 连续采集父块和空子块，在第 2 次父块询费返回前安装子块基线。每个方向的 ExactIn、ExactOut 各启动一次独立服务。单次请求最多仿真 3 次，父块已用 2 次，子块只能再用 1 次。向同一服务立即重发请求时应重新比较子块的两个池，再次重发应命中缓存且没有新增询费。`$out/refresh/report.json` 保留费用查询轨迹和报价标识，原始报价另存于同目录。该模式使用仅在测试构建中启用的后端切换和模拟的 Arbitrum 费用。
 
 状态文件可用 `v3_executor` 绑定原版 Uniswap V3 SwapRouter。填写 `target`、`code_sha256`、`factory`、`factory_code_sha256` 和按代币地址索引的 `token_code_sha256`，并将 `target` 列入所属链的 `allowed_targets`。状态文件需覆盖调用方、收款结算涉及的账户、执行块费用接收方以及 Router、工厂、池和代币的相关代码与存储。该入口在支持的 Cancun、Prague 或 Osaka 后继块上执行标准 ERC-20 的同工厂 ExactIn 和 ExactOut。拆单使用原版 `multicall`，各腿按计划顺序执行，最多八腿且每腿最多八跳。`routeLimits` 按腿列出整数化的最大输入和最低输出。调用方需要现有授权，`VERIFIED` 报价还需规范节点复算同一笔交易的结算、日志和费用。 [SwapRouter 接口](https://github.com/Uniswap/v3-periphery/blob/main/contracts/interfaces/ISwapRouter.sol) · [Multicall 实现](https://github.com/Uniswap/v3-periphery/blob/main/contracts/base/Multicall.sol)
 

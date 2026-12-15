@@ -18,11 +18,14 @@ const {defaultAbiCoder: abi, keccak256, sha256, hexZeroPad} = ethers.utils;
 const dir = require.main===module ? path.resolve(process.argv[2]) : null;
 const binary = require.main===module ? path.resolve(process.argv[3]) : null;
 const contentionTest=process.argv[4]==='--busy';
+const refreshTest=process.argv[4]==='--refresh';
+const controlled=contentionTest||refreshTest;
 const liveBuild=['--live-build','--live-build-split'].includes(process.argv[4]);
 const checkBuild=liveBuild||['--build','--build-split'].includes(process.argv[4]);
 const split = ['--split','--build-split','--live-build-split'].includes(process.argv[4])||contentionTest;
-if(require.main===module) assert(process.argv.length===4 || ((split||checkBuild) && process.argv.length===(contentionTest?6:5)),'unexpected arguments');
+if(require.main===module) assert(process.argv.length===4 || ((split||checkBuild||refreshTest) && process.argv.length===(controlled?6:5)),'unexpected arguments');
 const busyPlans=6;
+const refreshPlans=3;
 const save = (name, data) => fs.writeFileSync(path.join(dir, name), JSON.stringify(data)+'\n', {flag:'wx'});
 const artifact = (pkg, name, digest) => {
   const raw = fs.readFileSync(path.join(sdk,pkg,'artifacts/contracts',name+'.sol',name+'.json'));
@@ -134,17 +137,17 @@ ${tokenBase}
   }
 
   const deployed={from,recipient,tokens,router,sell,buy,pools,factory,beneficiary,archive};
-  const recapture=async output=>({...await captureBank(provider,deployed,output),
+  const recapture=async (output,height)=>({...await captureBank(provider,deployed,output,height),
     from,recipient,tokens,router,sell,buy,pools,recapture});
   return recapture(write);
 }
 
 // Re-read the deployed ledger after an approval rather than altering a saved
 // allowance or nonce. All values belong to one canonical Ganache block.
-async function captureBank(provider,{from,recipient,router,sell,buy,pools,factory,beneficiary,archive},write){
+async function captureBank(provider,{from,recipient,router,sell,buy,pools,factory,beneficiary,archive},write,height=528150485){
   const state = await provider.send('eth_getBlockByNumber',['latest',false]);
   const blockTag=state.number;
-  const h = {chain_key:chain,genesis_hash:genesis,block_number:528150485,block_hash:state.hash,
+  const h = {chain_key:chain,genesis_hash:genesis,block_number:height,block_hash:state.hash,
     parent_hash:state.parentHash,timestamp:Number(state.timestamp),state_root:state.stateRoot,
     base_fee_per_gas:String(sourceFee)};
   const accounts = [];
@@ -247,12 +250,15 @@ async function control(ready,action) {
   assert.equal(response.status,204,action+' '+await response.text());
 }
 
-function feeServer({h,from,router,context}, scenario) {
+function feeServer({h:parent,from,router,context}, scenario) {
   const iface = new ethers.utils.Interface(['function gasEstimateL1Component(address,bool,bytes) view returns(uint64,uint256,uint256)']);
   async function respond(req,res) {
     let raw='';
     for await (const data of req) raw+=data;
     const {id,method,params}=JSON.parse(raw);
+    const child=scenario.child;
+    const h=child && ((method==='eth_getBlockByNumber' && params[0]===hex(child.block_number))
+      || (method==='eth_call' && params[1]?.blockHash===child.block_hash)) ? child : parent;
     let result;
     if(method==='eth_chainId') result='0xa4b1';
     else if(method==='eth_getBlockByNumber'){
@@ -278,6 +284,15 @@ function feeServer({h,from,router,context}, scenario) {
         if(!split && legs[0].fee===500) gas=250000n;
       }
       scenario.calls.set(calldata,{legs,gas:String(gas)});
+      if(refreshTest) {
+        // Count RPCs, not unique calldata. Both heights can price the same plan.
+        scenario.trace.push({blockHash:h.block_hash,fee:legs[0].fee,calldataHash:keccak256(calldata)});
+        if(scenario.refresh && scenario.trace.length===2) {
+          assert.equal(h,parent);
+          await control(scenario.refresh,'refresh');
+          scenario.refresh=null;
+        }
+      }
       // The current worker still owns the sole permit until we return the fee.
       // Queue a competing permit holder before the next candidate can start.
       if(scenario.arm && scenario.calls.size===3) {
@@ -719,26 +734,80 @@ async function quotePair(setup,scenario,ready,exactOut,reverse) {
   return [first,next];
 }
 
-async function main(){
-  fs.mkdirSync(dir);
-  const g=ganache.provider({chain:{chainId:42161,hardfork:'shanghai'},
-    miner:{blockGasLimit:30000000,timestampIncrement:0},wallet:{deterministic:true},logging:{quiet:true}});
-  const provider=new ethers.providers.Web3Provider(g);
-  let node;
-  try {
-    const setup=await bank(provider);
-    const {h,sell,buy,router}=setup;
-    const scenario={calls:new Map()};
-    node=feeServer(setup,scenario);
-    await new Promise(resolve=>node.listen(0,'127.0.0.1',resolve));
-    const rpc='http://127.0.0.1:'+node.address().port;
-    const config=JSON.parse(fs.readFileSync(path.join(root,'dex-router/config/config-test.yaml')));
-    config.chains=[{...config.chains[0],key:chain,genesis_hash:genesis,rpc_urls:[rpc]}];
-    config.api.quote_timeout_ms=60000;
-    const fixtureLifetimeMs=split?600000:300000;
-    Object.assign(config.routing,{quote_ttl_ms:60000,max_splits:1,max_state_age_ms:fixtureLifetimeMs});
-    if(split) Object.assign(config.routing,{max_splits:2,split_parts:4});
-    const prices=JSON.parse(execFileSync('python3.11',['-c',`
+async function refreshQuotes(setup,scenario,ready,exactOut,reverse) {
+  // Two ordinary candidates per view. The second parent inquiry advances
+  // the replica before the worker returns, leaving one of three attempts.
+  scenario.refresh=ready;
+  const child=scenario.child;
+  const workerHash=scenario.workerHash;
+  const quote=async phase=>{
+    scenario.trace=[];
+    const record=await captureQuote(setup,scenario,ready,exactOut,reverse,phase);
+    const {q}=record;
+    const ranking=q.quality.costRanking;
+    assert.equal(q.snapshotRef.block.hash,child.block_hash);
+    assert.equal(q.snapshotRef.block.number_or_slot,child.block_number);
+    assert.equal(q.snapshotRef.block.parent_hash,setup.h.block_hash);
+    assert.equal(q.snapshotRef.journal_seq,2);
+    assert.equal(q.snapshotRef.online_generation,2);
+    assert.equal(q.searchPolicyLimits.evmCandidateCostMaxPlans,refreshPlans);
+    assert.equal(ranking.maxSimulationPlans,refreshPlans);
+    assert.equal(ranking.costAdjustmentApplied,true);
+    assert.equal(ranking.simulationAttempts,phase==='refresh'?1:2);
+    assert.equal(ranking.simulationRetryable,phase==='refresh');
+    assert.equal(ranking.simulationBudgetExhausted,phase==='refresh');
+    assert.equal(q.quality.budgetReasons.includes('SIMULATION_LIMIT'),phase==='refresh');
+    assert.deepEqual(ranking.unavailableReasons,phase==='refresh'?{MAX_SIMULATION_PLANS:1}:{});
+    const attempts=ranking.requestAttempts;
+    if(phase==='refresh') {
+      assert.equal(scenario.refresh,null);
+      assert.deepEqual(attempts,{previousSimulationPlans:2,simulationPlans:3,
+        previousOpTemplates:0,opTemplates:0,reused:false});
+      assert.deepEqual(scenario.trace.slice(0,2).map(t=>t.blockHash),[setup.h.block_hash,setup.h.block_hash]);
+      assert.deepEqual(scenario.trace.slice(0,2).map(t=>t.fee).sort((a,b)=>a-b),[500,3000]);
+    } else assert.equal(attempts,undefined);
+    const trace=scenario.trace.slice(phase==='refresh'?2:0);
+    assert(trace.every(t=>t.blockHash===child.block_hash));
+    const candidates=Object.values(ranking.candidateExecutions);
+    assert.equal(candidates.length,ranking.simulationAttempts);
+    for(const c of candidates) {
+      assert.equal(c.workerHash,workerHash);
+      assert.equal(c.outcome.simulator_version,ready.simulator);
+      assert.deepEqual(c.costs.arbitrumFeeEstimate.anchor,child);
+    }
+    if(phase==='cached') assert.equal(trace.length,0);
+    else assert.deepEqual(trace.map(t=>t.calldataHash).sort(),
+      candidates.map(c=>keccak256(c.transaction.data)).sort());
+    assert.deepEqual(ranking.selectedExecution,ranking.candidateExecutions[q.planHash]);
+    assert.equal(ranking.selectedExecution.outcome.actual_buy_amount,q.grossBuyAmount);
+    assert.equal(ranking.selectedExecution.outcome.actual_input_consumed,q.consumedIn);
+    return {...record,trace:scenario.trace};
+  };
+  const refreshed=await quote('refresh');
+  const fresh=await quote('fresh');
+  const cached=await quote('cached');
+  for(const r of [fresh,cached]) {
+    assert.deepEqual(r.req,refreshed.req);
+    assert.equal(r.q.requestHash,refreshed.q.requestHash);
+    assert.equal(r.q.quoteViewId,refreshed.q.quoteViewId);
+    assert(r.startedAtMs<refreshed.q.validity.expiresAtMs);
+  }
+  assert.notEqual(fresh.q.quoteId,refreshed.q.quoteId);
+  assert.equal(cached.q.quoteId,fresh.q.quoteId);
+  assert.deepEqual(cached.q.quality.costRanking,fresh.q.quality.costRanking);
+  return [refreshed,fresh,cached].map(({q,direction,mode,prefix,trace})=>({
+    direction,mode,prefix,trace,workerHash,quoteId:q.quoteId,planHash:q.planHash,
+    attempts:q.quality.costRanking.simulationAttempts,requestAttempts:q.quality.costRanking.requestAttempts}));
+}
+
+function configure({h,sell,buy,router},rpc,folder,write) {
+  const config=JSON.parse(fs.readFileSync(path.join(root,'dex-router/config/config-test.yaml')));
+  config.chains=[{...config.chains[0],key:chain,genesis_hash:genesis,rpc_urls:[rpc]}];
+  config.api.quote_timeout_ms=60000;
+  const fixtureLifetimeMs=split?600000:300000;
+  Object.assign(config.routing,{quote_ttl_ms:60000,max_splits:1,max_state_age_ms:fixtureLifetimeMs});
+  if(split) Object.assign(config.routing,{max_splits:2,split_parts:4});
+  const prices=JSON.parse(execFileSync('python3.11',['-c',`
 from native_valuation_vectors import policy,sign
 import json,sys
 h,tokens,lifetime=json.load(sys.stdin)
@@ -748,16 +817,44 @@ p=[policy(h['chain_key'],h['genesis_hash'],t) for t in tokens]
 for i in p: i.update(max_age_ms=lifetime,max_validity_ms=lifetime)
 print(json.dumps([p,[sign(i,a,1,10**10,until=a['timestamp_ms']+lifetime) for i in p]]))
 `],{cwd:__dirname,input:JSON.stringify([h,[sell,buy],fixtureLifetimeMs])}));
-    save('prices.json',{schema_version:1,prices:prices[1]});
-    Object.assign(config.simulation,{backend:'revm-fixture',state_file:path.join(dir,'bundle.json'),
-      allowed_targets:[addr(router)],max_state_bytes:8388608,max_state_reads:8192,
-      max_instructions:2000000,max_memory_bytes:67108864,timeout_ms:30000,concurrency:1,
-      candidate_cost_max_plans:contentionTest?busyPlans:split?16:4,arbitrum_fee_rpc_url:rpc,
-      native_valuation:{observations_file:path.join(dir,'prices.json'),policies:prices[0]}});
-    save('config-test.yaml',config);
+  write('prices.json',{schema_version:1,prices:prices[1]});
+  Object.assign(config.simulation,{backend:'revm-fixture',state_file:path.join(folder,'bundle.json'),
+    allowed_targets:[addr(router)],max_state_bytes:8388608,max_state_reads:8192,
+    max_instructions:2000000,max_memory_bytes:67108864,timeout_ms:30000,concurrency:1,
+    candidate_cost_max_plans:refreshTest?refreshPlans:contentionTest?busyPlans:split?16:4,arbitrum_fee_rpc_url:rpc,
+    native_valuation:{observations_file:path.join(folder,'prices.json'),policies:prices[0]}});
+  write('config-test.yaml',config);
+  return config;
+}
+
+async function main(){
+  fs.mkdirSync(dir);
+  const g=ganache.provider({chain:{chainId:42161,hardfork:'shanghai'},
+    miner:{blockGasLimit:30000000,timestampIncrement:0},wallet:{deterministic:true},logging:{quiet:true}});
+  const provider=new ethers.providers.Web3Provider(g);
+  let node;
+  try {
+    const setup=await bank(provider);
+    const scenario={calls:new Map()};
+    node=feeServer(setup,scenario);
+    await new Promise(resolve=>node.listen(0,'127.0.0.1',resolve));
+    const rpc='http://127.0.0.1:'+node.address().port;
+    const config=configure(setup,rpc,dir,save);
+    if(refreshTest) {
+      fs.mkdirSync(path.join(dir,'next'));
+      const write=(name,data)=>save(path.join('next',name),data);
+      await provider.send('evm_mine',[]);
+      const next=await setup.recapture(write,setup.h.block_number+1);
+      assert.equal(next.h.parent_hash,setup.h.block_hash);
+      scenario.child=next.h;
+      scenario.workerHash=require('node:crypto').createHash('sha256').update(fs.readFileSync(binary)).digest('hex');
+      configure(next,rpc,path.join(dir,'next'),write);
+    }
     const rows=[];
     const scenarios=checkBuild?[split?'split':'single']:contentionTest?['expensive']:split?['split','expensive','budget']:['single','equal','expensive'];
-    for(const name of scenarios) {
+    const modes=[false,true].flatMap(reverse=>[false,true].map(exactOut=>({reverse,exactOut})));
+    const runs=refreshTest?modes.map((mode,i)=>({name:'refresh-'+i,modes:[mode]})):scenarios.map(name=>({name,modes}));
+    for(const {name,modes:cases} of runs) {
       // Restart the API between fee schedules to avoid cross-schedule cache hits.
       Object.assign(scenario,{name,single:name==='single',expensive:name==='expensive',budget:name==='budget'});
       if(scenario.budget) {
@@ -765,7 +862,7 @@ print(json.dumps([p,[sign(i,a,1,10**10,until=a['timestamp_ms']+lifetime) for i i
         config.simulation.candidate_cost_max_plans=1;
         save('config-test.yaml',config);
       }
-      const child=contentionTest
+      const child=controlled
         ?spawn(path.resolve(process.argv[5]),['--ignored','--exact','local_simulation::arbitrum_busy::serve','--nocapture'],
           {stdio:'inherit',env:{...process.env,XONE_ARB_BUSY_DIR:dir,XONE_ARB_BUSY_WORKER:binary}})
         :spawn(binary,scenario.single?[dir,'3000']:[dir],{stdio:'inherit'});
@@ -789,13 +886,15 @@ print(json.dumps([p,[sign(i,a,1,10**10,until=a['timestamp_ms']+lifetime) for i i
           ready.view=parseQuoteResponse(raw).chains.find(c=>c.chainKey===chain);
           assert(ready.view?.ready);
         }
-        for(const reverse of [false,true]) {
-          for(const exactOut of [false,true]) {
+        for(const {reverse,exactOut} of cases) {
+          if(refreshTest) {
+            rows.push(...await refreshQuotes(setup,scenario,ready,exactOut,reverse));
+          } else {
             const records=await quotePair(setup,scenario,ready,exactOut,reverse);
             for(const record of records) rows.push(await replay(provider,setup,scenario,ready,record));
           }
         }
-        if(contentionTest) {
+        if(controlled) {
           const [exit]=await Promise.all([
             once(child,'exit',{signal:AbortSignal.timeout(15000)}), control(ready,'shutdown')
           ]);
