@@ -52,6 +52,67 @@ def reply(url, request, method):
 
 
 class BaseActiveQuoterTest(unittest.TestCase):
+    def test_negative_bitmap_positions_and_boundary_tick(self):
+        core = dict(tick=-203537, tick_spacing=100, ticks=[dict(tick=t) for t in (-203600, -203500)])
+        self.assertEqual(q.quoter_count(core, -203537), 1)
+        self.assertEqual(q.quoter_count(core, -203600), 1)
+        self.assertEqual(q.quoter_count(core, -203601), 2)
+        self.assertEqual(q.quoter_count(core, -203500), 1)
+        steps = [dict(crossed=True, target_tick=-203600, sqrt_after=10),
+                 dict(crossed=False, target_tick=-203700, sqrt_after=10)]
+        self.assertEqual(q.tick_after(dict(sqrt_after=10, steps=steps), True), -203601)
+
+    def test_crossing_calls_and_replay(self):
+        self.report['case'] = 'base-active-static-cross-ticks'
+        amounts = dict(before=10, boundary=11, after=12, multi=25)
+        def compute(pool, fee, zero, exact_in, amount):
+            return dict(paid=amount, delivered=amount, fee_amount=1, sqrt_after=20,
+                        steps=[dict(crossed=True, sqrt_after=20, target_tick=-203600 if zero else -203500)])
+
+        def crossing_reply(url, request, method):
+            data = request['params'][0]['data']
+            if data[:10] not in q.SELECTORS.values():
+                return reply(url, request, method)
+            value = int(data[138:202], 16)
+            count = 2 if data[10:74] == q.word(q.ACTIVE_WETH) else 1
+            return dict(jsonrpc='2.0', id=request['id'], result=f'0x{value:064x}{20:064x}{count:064x}{1:064x}')
+
+        with patch.object(q, '_fee', return_value=255), patch.object(q, 'compute', side_effect=compute), \
+                patch('base_active_quotes.scenarios', return_value=amounts), \
+                patch.object(q, 'capture_rpc_reply', side_effect=crossing_reply) as fetch:
+            for view in self.report['views']:
+                pool, = view['pools']
+                pool['slipstream_context']['core'].update(
+                    tick=-203537, ticks=[dict(tick=t) for t in (-203600, -203500)])
+                old, view['rows'] = view['rows'], []
+                for name, _, req in q._requests(pool, 255):
+                    v = deepcopy(next(r for r in old if r['request']['kind'] == req['kind'] and
+                                      r['request']['sellToken'] == req['sellToken']))
+                    amount = str(amounts[name])
+                    v['quote'].update(quoteId=v['quote']['quoteId'] + name, consumedIn=amount,
+                                      grossBuyAmount=amount, requiredSellAmount=amount, buyAmount=amount)
+                    result = compute(pool, 255, req['sellToken'] == q.ACTIVE_WETH, True, int(amount))
+                    v.update(request=req, scenario=name, tick_math=result,
+                             swap_fee=255, fee_amount='1')
+                    view['rows'].append(v)
+            archive = q.compare(self.report, 'hash', q.DEFAULT_RPC)
+            q.compare(self.report, 'hash', q.DEFAULT_RPC, archive)
+            self.assertEqual(fetch.call_count, 108)
+            for pos in (0, 1, 2):
+                bad = deepcopy(archive)
+                response = bad['rows'][2]['response']
+                offset = 2 + pos * 64
+                response['result'] = response['result'][:offset] + '0'*64 + response['result'][offset+64:]
+                with self.assertRaisesRegex(ValueError, 'QUOTER_MISMATCH'):
+                    q.compare(self.report, 'hash', q.DEFAULT_RPC, bad)
+            for mutate in (lambda rows: rows.pop(), lambda rows: rows.reverse(),
+                           lambda rows: rows[0]['request'].update(sellAmount='99'),
+                           lambda rows: rows[1]['tick_math'].update(sqrt_after=1)):
+                changed = deepcopy(self.report)
+                mutate(changed['views'][-1]['rows'])
+                with self.assertRaises(ValueError):
+                    q.compare(changed, 'hash', q.DEFAULT_RPC, archive)
+
     def setUp(self):
         self.report = fixture()
         with patch.object(q, 'capture_rpc_reply', side_effect=reply):

@@ -3,12 +3,25 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import base_active_follow as follow
 
 
 class BaseActiveFollowTest(unittest.TestCase):
+    def test_crossing_is_opt_in(self):
+        with tempfile.TemporaryDirectory() as temp:
+            for enabled in (False, True):
+                out = Path(temp) / str(enabled)
+                argv = ['follow', '--replay-directory', temp, '--out', str(out),
+                        '--parser-bin', __file__, '--router-bin', __file__]
+                if enabled:
+                    argv.append('--cross-ticks')
+                with patch.object(sys, 'argv', argv), patch.object(follow, 'run', return_value={}) as run:
+                    follow.main()
+                self.assertIs(run.call_args.kwargs['cross_ticks'], enabled)
+
     def test_static_proof_scope(self):
         pool = follow.static_pool()
         params = pool['slipstream_context']

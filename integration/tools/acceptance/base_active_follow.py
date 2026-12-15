@@ -86,8 +86,9 @@ def verify_restart(previous, current):
             'BASE_ACTIVE_RESTART')
 
 
-def run(directory, out, parser_bin, router_bin):
+def run(directory, out, parser_bin, router_bin, *, cross_ticks=False):
     from base_active_quotes import check_snapshot, check_unavailable
+    rows_per_view = 16 if cross_ticks else 4
 
     recorded, blocks, logs = inputs(directory)
     missed = threading.Event()
@@ -128,9 +129,9 @@ def run(directory, out, parser_bin, router_bin):
                     and len(state['ticks']) == len(state['core']['ticks']), 'BASE_ACTIVE_STATE')
             status = wait(consumer, router + prefix + '/status', token,
                           lambda s: s['ready'] and s['snapshot_ref'] == ref, timeout=30)
-            row = check_snapshot(snapshot, router, token)
+            row = check_snapshot(snapshot, router, token, cross_ticks=cross_ticks)
             require(row['reference'] == ref and row['view'] == status['quote_view_id']
-                    and status['scope_pool_count'] == 1 and row['view'] and len(row['rows']) == 4
+                    and status['scope_pool_count'] == 1 and row['view'] and len(row['rows']) == rows_per_view
                     and all(v['view'] != row['view'] for v in views), 'BASE_ACTIVE_QUOTE_VIEW')
             views.append(dict(row, pools=snapshot['pools']))
             print('checked', height, ref['journal_seq'], flush=True)
@@ -150,18 +151,19 @@ def run(directory, out, parser_bin, router_bin):
         stop(child)
         wait(consumer, router + '/v1/quote-options', token,
              lambda s: any(c['chainKey'] == CASE.chain and not c['ready'] for c in s['chains']), timeout=30)
-        withdrawn = check_unavailable(previous, router, token)
+        withdrawn = check_unavailable(previous, router, token, cross_ticks=cross_ticks)
         child = start(stack, 'chain-parser-go', cfg, out / 'parser', parser_bin)
         restored = wait_for_snapshot(child, owner + prefix, token, blocks[-1], {CASE.new_pool})
         verify_restart(previous, restored)
         observe(restored)
         require(child.pid != initial_pid and child.poll() is None and consumer.poll() is None
-                and len(withdrawn) == 4, 'BASE_ACTIVE_PROCESSES')
+                and len(withdrawn) == rows_per_view, 'BASE_ACTIVE_PROCESSES')
     require(not missed.is_set() and digests == [sha(path.read_bytes()) for path in binaries],
             'BASE_ACTIVE_INPUTS_CHANGED_OR_MISSING')
     witness_sha, fields = audit_state(WITNESSES, restored, out, None, None, window=ACTIVE, active_evidence=directory)
     require(witness_sha == WITNESS_SHA, 'BASE_ACTIVE_WITNESS_DIGEST')
-    return dict(passed=True, case='base-active-static-follow', rpc_sha256=RPC_SHA, sentio_sha256=LOG_SHA,
+    case = 'base-active-static-cross-ticks' if cross_ticks else 'base-active-static-follow'
+    return dict(passed=True, case=case, rpc_sha256=RPC_SHA, sentio_sha256=LOG_SHA,
                 witness_sha256=witness_sha, witness_fields=fields,
                 parser_sha256=digests[0], router_sha256=digests[1], parser_pids=[initial_pid, child.pid],
                 router_pid=consumer.pid, views=views, units=units, withdrawn=withdrawn)
@@ -171,10 +173,13 @@ def main():
     cli = argparse.ArgumentParser(description=__doc__)
     for name in ('replay-directory', 'parser-bin', 'router-bin', 'out'):
         cli.add_argument('--' + name, type=Path, required=True)
+    cli.add_argument('--cross-ticks', action='store_true',
+                     help='check first-tick boundaries and three-tick swaps on each published view')
     args = cli.parse_args()
     out = args.out.resolve()
     out.mkdir(mode=0o700)
-    report = run(args.replay_directory, out, args.parser_bin.resolve(strict=True), args.router_bin.resolve(strict=True))
+    report = run(args.replay_directory, out, args.parser_bin.resolve(strict=True), args.router_bin.resolve(strict=True),
+                 cross_ticks=args.cross_ticks)
     (out / 'report.json').write_text(json.dumps(report, separators=(',', ':')) + '\n')
 
 

@@ -53,3 +53,29 @@ class BaseActiveQuotesTest(unittest.TestCase):
         with patch.object(follow, 'read_http', side_effect=[unavailable] * 3 + [dict(status=200)]):
             with self.assertRaisesRegex(ValueError, 'BASE_ACTIVE_STALE_QUOTE'):
                 follow.check_unavailable(snapshot, 'router', 'token')
+
+    def test_crossing_grid_and_outage_use_the_same_amounts(self):
+        pool = dict(token0='A', token1='B', slipstream_context=self.state)
+        amounts = dict(before=99, boundary=100, after=101, multi=1000)
+        unavailable = dict(status=503, body=dict(error='CHAIN_NOT_READY'))
+        with patch.object(follow, 'scenarios', return_value=amounts), \
+                patch.object(follow, 'read_http', return_value=unavailable):
+            rows = list(follow._requests(pool, 255))
+            rejected = follow.check_unavailable(dict(pools=[pool]), 'router', 'token', cross_ticks=True)
+        self.assertEqual(len(rows), 16)
+        self.assertEqual([r['request'] for r in rejected], [req for _, _, req in rows])
+        self.assertEqual({(req['kind'], req['sellToken'], name) for name, _, req in rows},
+                         {(kind, sell, name) for kind in ('EXACT_IN', 'EXACT_OUT')
+                          for sell in ('A', 'B') for name in amounts})
+        for name, endpoint, req in rows:
+            exact_in = req['kind'] == 'EXACT_IN'
+            self.assertEqual(endpoint, '/v1/quote' if exact_in else '/v1/quote-exact-out')
+            self.assertEqual(req['sellAmount' if exact_in else 'buyAmount'], str(amounts[name]))
+            if not exact_in:
+                self.assertEqual(req['maxSellAmount'], str(10**24))
+
+    def test_crossing_grid_rejects_duplicate_amounts_or_missing_boundary(self):
+        for amounts in (dict(before=1, boundary=2, after=2, multi=4), dict(before=1, after=3, multi=4)):
+            with patch.object(follow, 'scenarios', return_value=amounts), \
+                    self.assertRaisesRegex(ValueError, 'BASE_ACTIVE_SCENARIOS'):
+                list(follow._requests(dict(token0='A', token1='B'), 255))

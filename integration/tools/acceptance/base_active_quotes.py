@@ -1,5 +1,6 @@
-"""Check the active Base Slipstream window against its oracle and one Q96 interval."""
+"""Check the active Base Slipstream window against its oracle and Q96 liquidity intervals."""
 from avalanche_follow_quotes import verify_fills
+from base_active_ticks import compute, scenarios
 from grid_avalanche_paths import ceil, v3_step
 from grid_parity import require
 from r01_public_catalog_evm_process import read_http
@@ -9,14 +10,25 @@ CALLER = '0x' + '11' * 20
 RECIPIENT = '0x' + '22' * 20
 
 
-def _requests(pool):
+def _requests(pool, crossing_fee=None):
     for zero, payment, target in ((True, 10**15, 10**6), (False, 10**6, 10**15)):
         common = dict(chainKey='evm:8453', caller=CALLER, recipient=RECIPIENT, verification='FAST',
                       sellToken=pool['token0' if zero else 'token1'], buyToken=pool['token1' if zero else 'token0'],
                       constraints=dict(maxHops=1))
-        yield '/v1/quote', dict(common, kind='EXACT_IN', sellAmount=str(payment), slippageBps=50)
-        yield '/v1/quote-exact-out', dict(common, kind='EXACT_OUT', buyAmount=str(target),
-                                          maxSellAmount=str(10**18), slippageBps=0)
+        for exact_in in (True, False):
+            if crossing_fee is None:
+                amounts = {None: payment if exact_in else target}
+            else:
+                amounts = scenarios(pool, crossing_fee, zero, exact_in)
+                require(set(amounts) == {'before', 'boundary', 'after', 'multi'}
+                        and len(set(amounts.values())) == 4, 'BASE_ACTIVE_SCENARIOS')
+            for name, amount in amounts.items():
+                if exact_in:
+                    yield name, '/v1/quote', dict(common, kind='EXACT_IN', sellAmount=str(amount), slippageBps=50)
+                else:
+                    budget = 10**18 if crossing_fee is None else 10**24
+                    yield name, '/v1/quote-exact-out', dict(common, kind='EXACT_OUT', buyAmount=str(amount),
+                                                           maxSellAmount=str(budget), slippageBps=0)
 
 
 def _fee(state):
@@ -49,7 +61,7 @@ def _fee(state):
     return fee
 
 
-def check_snapshot(snapshot, router_url, token):
+def check_snapshot(snapshot, router_url, token, *, cross_ticks=False):
     pool, = snapshot['pools']
     ref = snapshot['reference']
     block = ref['block']
@@ -62,23 +74,31 @@ def check_snapshot(snapshot, router_url, token):
     fee = _fee(state)
     curve = dict(v3=state['core'], fee_numerator=fee, fee_denominator=10**6)
     rows = []
-    for endpoint, request in _requests(pool):
+    for name, endpoint, request in _requests(pool, fee if cross_ticks else None):
         zero = request['sellToken'] == pool['token0']
         exact_in = request['kind'] == 'EXACT_IN'
         specified = int(request['sellAmount' if exact_in else 'buyAmount'])
-        paid, delivered, cost = v3_step(curve, zero, specified, exact_in=exact_in)
+        if cross_ticks:
+            result = compute(pool, fee, zero, exact_in, specified)
+            paid, delivered, cost = result['paid'], result['delivered'], result['fee_amount']
+        else:
+            paid, delivered, cost = v3_step(curve, zero, specified, exact_in=exact_in)
         response = read_http(router_url + endpoint, token, request)
-        require(response['status'] == 200, f'BASE_ACTIVE_QUOTE: {str(response)[:280]}')
+        require(response['status'] == 200,
+                f'BASE_ACTIVE_QUOTE: {name} {zero=} {exact_in=} {specified=} {str(response)[:280]}')
         row = verify_fills(ref, [(pool, zero)], request, response['body'], [(paid, delivered)])
+        if cross_ticks:
+            row.update(scenario=name, tick_math=result)
         rows.append(dict(row, swap_fee=fee, fee_amount=str(cost)))
     view, = {row['quote']['quoteViewId'] for row in rows}
     return dict(reference=ref, view=view, rows=rows)
 
 
-def check_unavailable(snapshot, router_url, token):
+def check_unavailable(snapshot, router_url, token, *, cross_ticks=False):
     pool, = snapshot['pools']
     rejected = []
-    for endpoint, request in _requests(pool):
+    fee = _fee(pool['slipstream_context']) if cross_ticks else None
+    for _, endpoint, request in _requests(pool, fee):
         reply = read_http(router_url + endpoint, token, request)
         require(reply['status'] == 503 and reply['body']['error'] == 'CHAIN_NOT_READY', 'BASE_ACTIVE_STALE_QUOTE')
         rejected.append(dict(request=request, reply=reply))

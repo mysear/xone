@@ -1361,6 +1361,10 @@ python3.11 -B integration/tools/acceptance/base_active_quoter.py \
 
 第二条命令按区块哈希向 QuickNode 和 PublicNode 调用链上 Quoter，输出独立保存的附录摘要。第三条使用该摘要离线复验。自定义来源时两次均须按相同顺序传入 `--rpc-urls URL_A URL_B`。`parser_operator_overlap` 只列与解析及证明来源的重合。默认 QuickNode 同时参与末块状态见证。该静态窗口不涵盖旧创池回补或动态准入。
 
+在上面的 `base_active_follow.py` 命令后加 `--cross-ticks`，并指定新的输出目录，可复验跨 tick 的报价。每个方向分别按指定输入和指定输出计算到下一个已初始化 tick 的门槛，选取门槛前后各一个最小单位、门槛本身和跨越三个 tick 的大额样本。每个视图 16 份，逐步记录流动性、输入、输出、费用及 Q96 价格。检查限定在归档覆盖的同一个位图字内。
+
+`base_active_quoter.py` 自动识别该报告。版本 2 附录按原区块哈希和调用数据去重，同高重启须得到一致的预期值。每个来源有 48 次金额、终价和计数检查，另有 6 次工厂和池地址检查。合约按 [PoolTicksCounter](https://github.com/aerodrome-finance/slipstream/blob/f8717faaae6e6717db3c8e3850149c01a79c0603/contracts/periphery/libraries/PoolTicksCounter.sol) 计算位图计数，负数除法向零截断。实际跨越的初始化边界数记录在 `tick_math.crossed` 中。校验失败的 `.unverified` 文件只供排查。
+
 将活跃窗口交给首批矩阵时，使用 `launch_parser_windows.py --base-slipstream-active-capture DIR SOURCES_JSON --capture-sha256 DIR SHA256`，并提供本次使用的 `--parser-acceptance-bin` 或候选构建清单。来源文件含数组 `rpc`、`history_rpc`、`witness_rpc` 和字符串 `proof_rpc`，顺序与原采集相同。汇总器从空目录重启正常 owner，从原响应重新检验历史准入、三块状态、三个 Swap、同锚重启和末块独立状态，只给该池记录 Base Slipstream 覆盖。`fixed_slipstream_regression` 继续单列原 `48157125–48157130` 窗口的证明和重启验收。
 
 Go 的历史 OP 与 Beacon 回归夹具可用 `python3.11 -B integration/tools/acceptance/restore_parser_source_fixtures.py` 从固定 Git 提交还原到 Go 测试目录和 integration 源目录。integration 下的 `unit`、`check` 和 `contract-test` 会先执行此步骤。还原使用本地 Git 对象，需要检出历史包含固定提交。发现两份内容不同或同名文件已被修改时停止。旧数据需满足当前原生验证器要求的全部承诺和字段。
