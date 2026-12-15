@@ -457,6 +457,115 @@ async fn bank_wait_binds_one_publication_and_rechecks_the_owner() {
     parser.close().await;
 }
 
+#[tokio::test]
+async fn quote_head_crossing_bank_publication_rebinds_once_and_rejects_regression() {
+    use axum::{routing::post, Json, Router};
+    use serde_json::Value;
+    use tokio::sync::{mpsc, oneshot};
+    let mut h = Harness::new().await;
+    let key = "solana:localnet";
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    h.cfg.config.history.enabled = false;
+    h.cfg.config.chains[0].rpc_urls = vec![format!("http://{}", listener.local_addr().unwrap())];
+    let genesis = h.catalog.genesis_hash.clone();
+    let time = xone_observability::now_ms() / 1000;
+    // The test drives each getSlot separately. No timing assumptions about
+    // when the RPC lands relative to the next durable publication.
+    let (send, mut calls) = mpsc::channel::<oneshot::Sender<u64>>(1);
+    let fork = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fork_rpc = fork.clone();
+    let handler = Router::new().route("/", post(move |Json(body): Json<Value>| {
+        let send = send.clone();
+        let genesis = genesis.clone();
+        let fork = fork_rpc.clone();
+        async move {
+            let result = match body["method"].as_str().unwrap() {
+                "getGenesisHash" => json!(genesis),
+                "getSlot" => {
+                    assert_eq!(body["params"][0]["commitment"], "confirmed");
+                    let (reply, rx) = oneshot::channel();
+                    send.send(reply).await.unwrap();
+                    json!(rx.await.unwrap())
+                }
+                "getBlock" => {
+                    let n = body["params"][0].as_u64().unwrap();
+                    let hash = if n == 110 && fork.load(Ordering::Acquire) { blockhash(200) } else { blockhash(n) };
+                    json!({"blockhash":hash, "previousBlockhash":blockhash(n-1),
+                           "parentSlot":n-1, "blockTime":time})
+                }
+                _ => panic!("unexpected request {body}"),
+            };
+            Json(json!({"id":1,"jsonrpc":"2.0","result":result}))
+        }
+    }));
+    let server = tokio::spawn(async move { axum::serve(listener, handler).await.unwrap() });
+    let parser = Parser::new(h.cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    let c = h.connection().await;
+    for slot in 100..=104 {
+        let mut manifest = h.manifest(&c, slot);
+        manifest.timestamp_ms = time * 1000;
+        h.save_manifest(&manifest);
+    }
+    h.send_block(&c, 100, true).await;
+    wait(&parser, |s| s.phase == "LIVE").await;
+    for (case, slot, budget) in [
+        ("timeout", 101, "1"), ("advance", 101, "100"), ("regress", 102, "100"),
+        ("revoked", 103, "100"), ("fork", 104, "100"),
+    ] {
+        let mut headers = super::HeaderMap::new();
+        headers.insert("x-xone-wait-bank-ms", budget.parse().unwrap());
+        let request = tokio::spawn(super::quote_head(
+            super::State(parser.clone()), headers, super::Path(key.into()),
+        ));
+        let first = tokio::time::timeout(Duration::from_secs(2), calls.recv()).await.unwrap().unwrap();
+        if case != "timeout" {
+            h.send_block(&c, slot, true).await;
+            wait(&parser, |s| s.phase == "LIVE" && s.published_bank_slot == Some(slot)).await;
+        }
+        let actor = parser.chain_actors[key].lock().await;
+        let live = parser.stream_status(key).unwrap();
+        parser.stream_update(key, |s| {
+            s.phase = "ASSEMBLING_UNCERTAIN".into();
+            s.published_bank_slot = Some(slot - 1);
+            s.complete_bank_slot = Some(slot);
+        });
+        first.send(110).unwrap();
+        if case == "timeout" {
+            assert_eq!(request.await.unwrap().unwrap_err().1.0["error"], "CHAIN_NOT_READY");
+            parser.stream_update(key, |s| *s = live);
+            continue;
+        }
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while parser.bank_signals[key].receiver_count() == 0 {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        parser.stream_update(key, |s| *s = live);
+        let second = tokio::time::timeout(Duration::from_secs(1), calls.recv()).await.unwrap().unwrap();
+        if case == "revoked" {
+            parser.cancel_bank_wait(key);
+        }
+        fork.store(case == "fork", Ordering::Release);
+        second.send(match case {
+            "advance" => 111,
+            "regress" => 109,
+            _ => 110,
+        }).unwrap();
+        let result = request.await.unwrap();
+        if case == "advance" {
+            let Json(body) = result.unwrap();
+            assert_eq!(body["snapshotRef"]["block"]["number_or_slot"], slot);
+            assert_eq!(body["observedHead"]["number_or_slot"], 111);
+        } else {
+            assert_eq!(result.unwrap_err().1.0["error"], "QUOTE_HEAD_UNAVAILABLE");
+        }
+        drop(actor);
+    }
+    parser.close().await;
+    server.abort();
+}
+
 async fn read_race(change_phase: bool) {
     let mut h = Harness::new().await;
     let parser = Parser::new(h.cfg.clone()).unwrap();

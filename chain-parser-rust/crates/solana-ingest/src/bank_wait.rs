@@ -26,7 +26,7 @@ impl StreamStatus {
             )
     }
 
-    fn finished_bank(&self, pending: &Self) -> bool {
+    fn same_publication_session(&self, pending: &Self) -> bool {
         self.phase == "LIVE"
             && self.session_committed
             && self.last_error.is_empty()
@@ -34,12 +34,95 @@ impl StreamStatus {
             && self.source_id == pending.source_id
             && self.wal_generation == pending.wal_generation
             && self.catalog_identity == pending.catalog_identity
+    }
+
+    fn finished_bank(&self, pending: &Self) -> bool {
+        self.same_publication_session(pending)
             && self.complete_bank_slot == pending.complete_bank_slot
             && self.published_bank_slot == pending.complete_bank_slot
     }
 }
 
+fn direct_child(parent: &SnapshotRef, next: &SnapshotRef) -> bool {
+    next.block.extends(&parent.block)
+        && next.block.hash != parent.block.hash
+        && parent.journal_seq.checked_add(1) == Some(next.journal_seq)
+        && parent.online_generation.checked_add(1) == Some(next.online_generation)
+        && next.writer_epoch == parent.writer_epoch
+        && next.canonical_epoch == parent.canonical_epoch
+        && next.owner_assignment_version == parent.owner_assignment_version
+        && next.owner_service == parent.owner_service
+        && next.scope_hash == parent.scope_hash
+        && next.adapter_set_hash == parent.adapter_set_hash
+        && next.schema_version == parent.schema_version
+}
+
 impl Parser {
+    pub(super) async fn observed_quote_head(
+        &self,
+        chain: &Chain,
+        headers: &HeaderMap,
+        deadline: Instant,
+    ) -> Result<(SnapshotRef, BlockRef)> {
+        let key = &chain.key;
+        let max_age = self.config.config.baseline_age_ms(key);
+        // A read which starts LIVE has not spent its one notification wait.
+        // Pin the session and revocation counter across both RPC calls.
+        let guard = match wait_ms(headers).zip(self.bank_signals.get(key)) {
+            Some((_, signal)) => {
+                let epoch = *signal.borrow();
+                let start = self.stream_status(key)?;
+                (start.phase == "LIVE" && start.session_committed && start.last_error.is_empty())
+                    .then_some((signal, epoch, start))
+            }
+            None => None,
+        };
+        let before = if guard.is_some() {
+            self.checked_current(key).await?
+        } else {
+            self.current_after_bank(key, headers).await?
+        }.reference;
+        let head = self.rpc.quote_head(chain, &before.block, max_age, deadline).await?;
+        let Some((signal, epoch, start)) = guard else {
+            if self.checked_current(key).await?.reference != before {
+                return Err(err("QUOTE_HEAD_UNAVAILABLE"));
+            }
+            return Ok((before, head));
+        };
+        let check_session = |reference: &SnapshotRef| -> Result<()> {
+            let status = self.stream_status(key)?;
+            if !status.same_publication_session(&start)
+                || status.published_bank_slot != Some(reference.block.number_or_slot)
+                || *signal.borrow() != epoch
+                || *self.stream_stop.borrow()
+            {
+                return Err(err("QUOTE_HEAD_UNAVAILABLE"));
+            }
+            Ok(())
+        };
+        let after = self.current_after_bank(key, headers).await?.reference;
+        check_session(&after)?;
+        if start.published_bank_slot != Some(before.block.number_or_slot) {
+            return Err(err("QUOTE_HEAD_UNAVAILABLE"));
+        }
+        if before == after {
+            return Ok((before, head));
+        }
+        if !direct_child(&before, &after) {
+            return Err(err("QUOTE_HEAD_UNAVAILABLE"));
+        }
+        // Re-read the confirmed head against the actual child. A skipped
+        // height cannot establish continuity from only these two headers.
+        let fresh = self.rpc.quote_head(chain, &after.block, max_age, deadline).await?;
+        if (fresh != head && (!fresh.extends(&head) || fresh.hash == head.hash))
+            || self.checked_current(key).await?.reference != after
+        {
+            return Err(err("QUOTE_HEAD_UNAVAILABLE"));
+        }
+        check_session(&after)?;
+        Ok((after, fresh))
+    }
+
     pub(super) fn cancel_bank_wait(&self, key: &str) {
         if let Some(signal) = self.bank_signals.get(key) {
             signal.send_modify(|epoch| *epoch = epoch.wrapping_add(1));
@@ -89,6 +172,42 @@ impl Parser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_child_must_advance_one_generation_in_the_same_scope() {
+        let parent = SnapshotRef {
+            block: BlockRef {
+                chain_key: "solana:localnet".into(),
+                number_or_slot: 100,
+                hash: "a".into(),
+                parent_hash: "z".into(),
+                timestamp_ms: 1000,
+            },
+            canonical_epoch: 1,
+            journal_seq: 4,
+            schema_version: 1,
+            adapter_set_hash: "adapters".into(),
+            online_generation: 9,
+            scope_hash: "pools".into(),
+            writer_epoch: 1,
+            owner_service: "parser".into(),
+            owner_assignment_version: 1,
+        };
+        let mut child = parent.clone();
+        child.block.number_or_slot += 1;
+        child.block.parent_hash = parent.block.hash.clone();
+        child.block.hash = "b".into();
+        child.journal_seq += 1;
+        child.online_generation += 1;
+        assert!(direct_child(&parent, &child));
+        for generation in [8, 9, 11] {
+            child.online_generation = generation;
+            assert!(!direct_child(&parent, &child));
+        }
+        child.online_generation = 10;
+        child.scope_hash.push('x');
+        assert!(!direct_child(&parent, &child));
+    }
 
     #[test]
     fn bank_wait_requires_one_bounded_decimal_header() {

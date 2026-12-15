@@ -1756,16 +1756,9 @@ async fn quote_head(
     let deadline =
         tokio::time::Instant::now() + Duration::from_millis(config.journal.request_timeout_ms);
     tokio::time::timeout_at(deadline, async {
-        let before = s.current_after_bank(&key, &headers).await?.reference;
-        let head = s
-            .rpc
-            .quote_head(chain, &before.block, config.baseline_age_ms(&key), deadline)
-            .await?;
-        if s.checked_current(&key).await?.reference != before {
-            return Err(err("QUOTE_HEAD_UNAVAILABLE"));
-        }
+        let (reference, head) = s.observed_quote_head(chain, &headers, deadline).await?;
         Ok(Json(json!({
-            "snapshotRef": before,
+            "snapshotRef": reference,
             "observedHead": head,
             "observedAtMs": now_ms(),
         })))
