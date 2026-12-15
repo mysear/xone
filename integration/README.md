@@ -1379,6 +1379,16 @@ python3.11 -B integration/tools/acceptance/base_active_follow.py \
 
 两侧边界为 -204800 和 -179300。每个方向、每种报价分别检查边界前后一个最小单位、恰好到达边界和进入相邻字的较大金额。完整回放再以单字状态重跑，检查超出覆盖的请求均被拒绝。原末块独立见证仅覆盖中间字，新增相邻字由 Go 解析器按区块状态根验证。
 
+对同一份三字报告追加独立状态核对，使用 QuickNode 和 PublicNode 按高度读取区块头，按固定哈希读取 slot0、流动性、间距和位图，并核对 Multicall 运行码及每个初始化 tick 的十个字段。末块重启复用同一份链上状态，要求重启前后池数据完全相同。离线复验请保留原报告、附录和采集时输出的可信摘要。两家节点也用于 Quoter 比对。
+
+```sh
+python3.11 -B integration/tools/acceptance/base_active_word_witness.py \
+  --report "$OUT/report.json" --output "$OUT/word-witness.json"
+
+python3.11 -B integration/tools/acceptance/base_active_word_witness.py \
+  --report "$OUT/report.json" --replay "$OUT/word-witness.json" --expected-sha256 "$WITNESS_SHA256"
+```
+
 将活跃窗口交给首批矩阵时，使用 `launch_parser_windows.py --base-slipstream-active-capture DIR SOURCES_JSON --capture-sha256 DIR SHA256`，并提供本次使用的 `--parser-acceptance-bin` 或候选构建清单。来源文件含数组 `rpc`、`history_rpc`、`witness_rpc` 和字符串 `proof_rpc`，顺序与原采集相同。汇总器从空目录重启正常 owner，从原响应重新检验历史准入、三块状态、三个 Swap、同锚重启和末块独立状态，只给该池记录 Base Slipstream 覆盖。`fixed_slipstream_regression` 继续单列原 `48157125–48157130` 窗口的证明和重启验收。
 
 Go 的历史 OP 与 Beacon 回归夹具可用 `python3.11 -B integration/tools/acceptance/restore_parser_source_fixtures.py` 从固定 Git 提交还原到 Go 测试目录和 integration 源目录。integration 下的 `unit`、`check` 和 `contract-test` 会先执行此步骤。还原使用本地 Git 对象，需要检出历史包含固定提交。发现两份内容不同或同名文件已被修改时停止。旧数据需满足当前原生验证器要求的全部承诺和字段。
