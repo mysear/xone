@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"xone/chain-parser-go/internal/bootstrap"
+	"xone/chain-parser-go/internal/config"
 	"xone/chain-parser-go/internal/domain"
 )
 
@@ -59,6 +61,60 @@ type scopeRestoreStats struct {
 	firstElapsed, lastElapsed             time.Duration
 	targetPools, lastPools                int
 	generation                            uint64
+	scopeHash                             string
+	configured                            map[string]struct{}
+	reachedTarget                         bool
+	targetElapsed                         time.Duration
+	websocket, subscribed                 bool
+	subscriptionElapsed                   time.Duration
+	liveBufferOverflows                   uint64
+}
+
+func newScopeRestoreStats(chain config.Chain) *scopeRestoreStats {
+	// Freeze the configured identities before startup priority selection,
+	// deferrals and admitted catalog entries can change the attempted scope.
+	stats := &scopeRestoreStats{configured: make(map[string]struct{}, len(chain.Pools)), websocket: chain.Websocket != nil}
+	for _, pool := range chain.Pools {
+		stats.configured[pool.ID] = struct{}{}
+	}
+	return stats
+}
+
+func (stats *scopeRestoreStats) coversTarget(pools []domain.Pool) bool {
+	if len(stats.configured) == 0 || len(pools) < len(stats.configured) {
+		return false
+	}
+	// Published snapshots have already rejected duplicate pool IDs.
+	matched := 0
+	for _, pool := range pools {
+		if _, ok := stats.configured[pool.PoolID]; ok {
+			matched++
+		}
+	}
+	return matched == len(stats.configured)
+}
+
+// Read the local serving barrier (including authority expiry) and the same
+// per-chain freshness limit as online reads. Scrapes never renew a lease,
+// fetch a head, or clone the snapshot. Owner authorization stays on the API.
+func (s *Service) localScopeSample(chain string) (domain.SnapshotRef, uint64) {
+	store := s.stores[chain]
+	if store == nil || s.closed.Load() {
+		return domain.SnapshotRef{}, 0
+	}
+	ref, ready := store.CurrentReference()
+	now := uint64(time.Now().UnixMilli())
+	if !ready || bootstrap.CheckTimestampMS(ref.Block.TimestampMS, now, s.cfg.Config.MaxBaselineAgeMS(chain)) != nil {
+		return domain.SnapshotRef{}, 0
+	}
+	return ref, now - min(now, ref.Block.TimestampMS)
+}
+
+func (stats *scopeRestoreStats) activePools(ref domain.SnapshotRef) int {
+	if !stats.firstQualified || ref.OnlineGeneration == 0 || ref.OnlineGeneration != stats.generation || ref.ScopeHash != stats.scopeHash {
+		return 0
+	}
+	return stats.lastPools
 }
 
 func (s *Service) observeExpiredTail(chain string) {
@@ -108,12 +164,18 @@ func (s *Service) observeQualifiedScope(snapshot domain.Snapshot, deferred ...re
 	if stats == nil {
 		return
 	}
+	elapsed := time.Since(s.constructedAt)
 	stats.mu.Lock()
 	defer stats.mu.Unlock()
 	if !stats.firstQualified {
 		stats.firstQualified = true
-		stats.firstElapsed = time.Since(s.constructedAt)
+		stats.firstElapsed = elapsed
 	}
+	if !stats.reachedTarget && stats.coversTarget(snapshot.Pools) {
+		stats.reachedTarget = true
+		stats.targetElapsed = elapsed
+	}
+	stats.scopeHash = snapshot.Reference.ScopeHash
 	stats.lastPools = len(snapshot.Pools)
 	stats.initialDeferred = append(stats.initialDeferred, deferred...)
 	stats.initialDeferred = slices.DeleteFunc(stats.initialDeferred, func(f recoveryFailure) bool {
@@ -129,10 +191,26 @@ func (s *Service) scopeRecoveryStatus(chain string) map[string]any {
 	if stats == nil {
 		return map[string]any{"observed": false}
 	}
+	ref, age := s.localScopeSample(chain)
 	stats.mu.Lock()
 	defer stats.mu.Unlock()
 	status := map[string]any{"observed": stats.firstQualified, "restore_attempts": stats.attempts, "restore_successes": stats.success, "restore_failures": stats.failures, "old_write_rejections": stats.rejected, "last_restore_ms": stats.lastElapsed.Milliseconds(), "target_scope_pool_count": stats.targetPools, "last_qualified_pool_count": stats.lastPools, "online_generation": stats.generation, "history_blocks_readiness": false}
 	status["expired_tail_reanchor_attempts"] = stats.expiredTailReanchors
+	status["configured_scope_pool_count"] = len(stats.configured)
+	active := stats.activePools(ref)
+	status["active_scope_pool_count"] = active
+	if active > 0 {
+		status["online_state_age_ms"] = age
+	}
+	if stats.reachedTarget {
+		status["startup_to_target_scope_ready_ms"] = stats.targetElapsed.Milliseconds()
+	}
+	if stats.websocket {
+		status["live_buffer_overflows"] = stats.liveBufferOverflows
+	}
+	if stats.subscribed {
+		status["startup_to_live_subscription_ms"] = stats.subscriptionElapsed.Milliseconds()
+	}
 	if stats.lastFailure.Code != "" {
 		status["last_failure"] = stats.lastFailure
 	}
@@ -144,14 +222,32 @@ func (s *Service) scopeRecoveryStatus(chain string) map[string]any {
 	}
 	return status
 }
-func (s *Service) writeRecoveryMetrics(w io.Writer) {
+func (s *Service) writeRecoveryMetrics(output io.Writer) {
 	for chain, stats := range s.scopeTimings {
+		ref, age := s.localScopeSample(chain)
+		// A slow scrape must not stall publication or the WS hint consumer.
+		w := &strings.Builder{}
 		stats.mu.Lock()
+		active := stats.activePools(ref)
+		fmt.Fprintf(w, "xone_configured_scope_pool_count{chain=%q} %d\nxone_active_scope_pool_count{chain=%q} %d\n", chain, len(stats.configured), chain, active)
+		if active > 0 {
+			fmt.Fprintf(w, "xone_online_generation{chain=%q} %d\nxone_online_state_age_seconds{chain=%q} %.3f\n", chain, ref.OnlineGeneration, chain, float64(age)/1000)
+		}
+		if stats.reachedTarget {
+			fmt.Fprintf(w, "xone_startup_to_target_scope_ready_seconds{chain=%q} %.9f\n", chain, stats.targetElapsed.Seconds())
+		}
+		if stats.websocket {
+			fmt.Fprintf(w, "xone_live_buffer_overflow_total{chain=%q} %d\n", chain, stats.liveBufferOverflows)
+		}
+		if stats.subscribed {
+			fmt.Fprintf(w, "xone_startup_to_live_subscription_seconds{chain=%q} %.9f\n", chain, stats.subscriptionElapsed.Seconds())
+		}
 		fmt.Fprintf(w, "xone_expired_tail_reanchor_attempts_total{chain=%q} %d\n", chain, stats.expiredTailReanchors)
 		fmt.Fprintf(w, "xone_scope_restore_attempts_total{chain=%q} %d\nxone_scope_restore_success_total{chain=%q} %d\nxone_scope_restore_failures_total{chain=%q} %d\nxone_old_scope_write_rejected_total{chain=%q} %d\nxone_target_scope_pool_count{chain=%q} %d\nxone_last_scope_restore_seconds{chain=%q} %.9f\n", chain, stats.attempts, chain, stats.success, chain, stats.failures, chain, stats.rejected, chain, stats.targetPools, chain, stats.lastElapsed.Seconds())
 		if stats.firstQualified {
 			fmt.Fprintf(w, "xone_first_qualified_snapshot_seconds{chain=%q} %.9f\n", chain, stats.firstElapsed.Seconds())
 		}
 		stats.mu.Unlock()
+		_, _ = io.WriteString(output, w.String())
 	}
 }

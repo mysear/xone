@@ -39,6 +39,9 @@ func TestRecoveryMetricsRecordFirstQualifiedScopeAndDoNotWaitForHistory(t *testi
 		t.Fatal(e)
 	}
 	body := scrape()
+	if strings.Contains(body, "xone_startup_to_target_scope_ready_seconds") || strings.Contains(body, "xone_startup_to_live_subscription_seconds") {
+		t.Fatal("empty target or HTTP polling counted as a startup milestone", body)
+	}
 	expectedSnapshot, err := testSnapshotSource(t)(context.Background(), cfg.Config.Chains[0])
 	if err != nil {
 		t.Fatal(err)
@@ -47,5 +50,63 @@ func TestRecoveryMetricsRecordFirstQualifiedScopeAndDoNotWaitForHistory(t *testi
 		if !strings.Contains(body, expected) {
 			t.Fatal("missing actual recovery metric", expected, body)
 		}
+	}
+}
+
+func TestConfiguredScopeMembershipAndRestart(t *testing.T) {
+	cfg := startupIsolationConfig(t)
+	cfg.Config.History.Enabled = false
+	source := testSnapshotSource(t)
+	chain := &cfg.Config.Chains[0]
+	snapshot, err := source(t.Context(), *chain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, pool := range snapshot.Pools {
+		chain.Pools = append(chain.Pools, config.PoolConfig{ID: pool.PoolID, Protocol: pool.Protocol, Token0: pool.Token0, Token1: pool.Token1})
+	}
+	stats := newScopeRestoreStats(*chain)
+	wrong := append([]domain.Pool(nil), snapshot.Pools...)
+	wrong[0].PoolID = "other"
+	if stats.coversTarget(wrong) || !stats.coversTarget(append(wrong, snapshot.Pools[0])) {
+		t.Fatal("target coverage must be based on membership, not just a count")
+	}
+	for range 2 {
+		s, err := NewWithSource(cfg, source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(s.Close)
+		scrape := func() string {
+			var out strings.Builder
+			s.writeRecoveryMetrics(&out)
+			return out.String()
+		}
+		const target = "xone_startup_to_target_scope_ready_seconds"
+		if body := scrape(); strings.Contains(body, target) || strings.Contains(body, "xone_online_state_age_seconds") {
+			t.Fatal("a stored baseline cannot qualify the new process", body)
+		}
+		if err := s.Start(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		ready := s.scopeRecoveryStatus(chain.Key)
+		before := ready["startup_to_target_scope_ready_ms"]
+		if before == nil || ready["active_scope_pool_count"] != len(snapshot.Pools) ||
+			!strings.Contains(scrape(), target) {
+			t.Fatal("missing configured scope milestone", ready)
+		}
+		store := s.stores[chain.Key]
+		store.SetAuthorityDeadline(time.Now().Add(-time.Second))
+		if body := scrape(); strings.Contains(body, "xone_online_generation") || strings.Contains(body, "xone_online_state_age_seconds") ||
+			!strings.Contains(body, `xone_active_scope_pool_count{chain="evm:31337"} 0`) || !strings.Contains(body, target) {
+			t.Fatal("expired authority must suppress only current metrics", body)
+		}
+		store.SetAuthorityDeadline(time.Time{})
+		store.Suspend()
+		if after := s.scopeRecoveryStatus(chain.Key); after["active_scope_pool_count"] != 0 ||
+			after["online_state_age_ms"] != nil || after["startup_to_target_scope_ready_ms"] != before {
+			t.Fatal("suspension changed startup history or kept stale metrics", after)
+		}
+		s.Close()
 	}
 }

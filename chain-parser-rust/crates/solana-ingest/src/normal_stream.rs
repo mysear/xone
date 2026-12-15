@@ -351,22 +351,32 @@ impl Parser {
         Ok(runtime)
     }
 
-    pub(super) fn check_serving_receipt(&self, chain: &Chain, snapshot: &Snapshot, status: &StreamStatus) -> Result<()> {
+    pub(super) fn authorized_receipt(&self, chain: &Chain, source: &str) -> Result<StreamEvidence> {
         let cfg = &self.config.config.yellowstone[&chain.key];
-        let evidence: StreamEvidence = serde_json::from_str(&snapshot.source)
+        let evidence: StreamEvidence = serde_json::from_str(source)
             .map_err(|_| err("STREAM_OWNER_EVIDENCE_REQUIRED"))?;
         let authorized = AdmittedCatalog::load(&self.config.resolve(&cfg.catalog_file), chain, cfg)?;
+        if evidence.operator_catalog_identity.as_ref().unwrap_or(&evidence.catalog_identity) != &authorized.identity()? {
+            return Err(err("STREAM_OWNER_EVIDENCE_CHANGED"));
+        }
+        Ok(evidence)
+    }
+
+    pub(super) fn check_receipt_session(evidence: &StreamEvidence, status: &StreamStatus) -> Result<()> {
         if !status.session_committed
             || status.session_id != evidence.session_id
             || status.source_id != evidence.source_id
             || status.wal_generation != evidence.wal_generation
             || status.committed_cursor != evidence.wal_cursor
             || status.catalog_identity != evidence.catalog_identity
-            || evidence.operator_catalog_identity.as_ref().unwrap_or(&evidence.catalog_identity) != &authorized.identity()?
         {
             return Err(err("STREAM_OWNER_EVIDENCE_CHANGED"));
         }
         Ok(())
+    }
+
+    pub(super) fn check_serving_receipt(&self, chain: &Chain, snapshot: &Snapshot, status: &StreamStatus) -> Result<()> {
+        Self::check_receipt_session(&self.authorized_receipt(chain, &snapshot.source)?, status)
     }
 
     fn pending_scope_replay(&self, chain: &Chain, cfg: &YellowstoneConfig) -> Result<bool> {
@@ -1053,6 +1063,9 @@ impl Parser {
                 };
                 (subscription, registration.ok_or_else(|| err("NATIVE_SOURCE_REQUEST_IO"))?, VecDeque::new())
             };
+            // Subscribe has returned a gRPC response. Dialing or replaying
+            // the local WAL alone cannot advance this milestone.
+            self.scope_timing.subscribed(&chain.key);
             let (effective_from, first_available) = subscription.replay_window();
             let replay_expired = from.is_some() && effective_from.is_none();
             let from = effective_from;
@@ -2012,6 +2025,7 @@ impl Parser {
                     if should_rotate {
                         rotation=Some(committed_wal);return Err(err("STREAM_WAL_SEGMENT_ROTATED"));
                     }
+                    self.observe_published_scope(&chain.key);
                 }
                 if a.pending_barrier() {
                     // A ping keeps the transport open but cannot complete the pending Bank.
@@ -2032,6 +2046,9 @@ impl Parser {
                 s.phase = "DRAIN_AND_MARK_UNCERTAIN".into();
                 s.buffered_frames = 0;
             });
+        }
+        if let Err(error) = &result {
+            self.scope_timing.stream_failure(&chain.key, &error.0);
         }
         // Never open a replacement while the previous worker still owns RocksDB.
         writer.close().await?;

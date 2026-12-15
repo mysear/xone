@@ -178,7 +178,7 @@ func newService(cfg *config.Snapshot, source SnapshotSource, controls rpc.BlockH
 		s.actorLocked(chain.Key)
 	}
 	for _, chain := range cfg.Config.Chains {
-		s.scopeTimings[chain.Key] = &scopeRestoreStats{}
+		s.scopeTimings[chain.Key] = newScopeRestoreStats(chain)
 		store, e := reducer.OpenWithLogger(filepath.Join(cfg.Resolve(cfg.Config.State.Path), strings.ReplaceAll(chain.Key, ":", "-")), chain.Owner, chain.Assignment, chain.ReorgWindow, observability.PebbleLogger{Log: s.log})
 		if e != nil {
 			s.Close()

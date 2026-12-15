@@ -89,6 +89,23 @@ Router 通过 `api.checkpoint_peer` 发布同行检查点，配置独立的私�
 
 路由器访问受保护的解析器时，在 `journal.source_auth_tokens` 中按 owner HTTP 基地址配置上游 token；它与路由器自身的 `api.auth_token` 独立。未配置的上游请求不发送 Authorization。集成工具会显式填入本次临时凭据。
 
+## 查看单链恢复进度
+
+三个服务通过 `/metrics` 按 `chain` 区分恢复进度。Go 解析器可在 `/internal/chains/{chain}/source-status` 查看 `recovery`，Solana 解析器与 Router 使用 `/internal/chains/{chain}/status`。内部接口按部署配置鉴权。状态接口用毫秒，Prometheus 用秒。
+
+| 指标 | 含义 |
+| --- | --- |
+| `xone_startup_to_live_subscription_seconds` | 解析器本次启动到首次确认订阅的耗时。仅轮询或尚未成功订阅时没有该值。 |
+| `xone_live_buffer_overflow_total` | Go 的 WebSocket 提示队列溢出次数，或 Solana 实时流缓冲及 WAL 容量超限次数。正常轮转不计入。 |
+| `xone_first_qualified_snapshot_seconds` | 本实例首次取得合格快照或可报价视图的耗时。 |
+| `xone_configured_scope_pool_count` | 该服务为此链配置的静态目标池数量。 |
+| `xone_startup_to_target_scope_ready_seconds` | 首次同时覆盖全部目标池 ID 的耗时。没有静态目标或尚未达标时省略。 |
+| `xone_active_scope_pool_count` | 当前本地可用的物理池数。Router 只计算具有可搜索方向的池，每池只计一次。 |
+| `xone_online_generation`、`xone_online_state_age_seconds` | 当前可用快照的代次及距区块或 Bank 时间的时长。 |
+| `xone_startup_to_first_verified_quote_seconds` | Router 首次成功返回 VERIFIED 报价的耗时。 |
+
+首次达标记录保留到进程退出。判断当前是否可服务时，请同时核对当前池数、状态年龄和链就绪结果。动态目录可能带来额外的池，两边数量相同也不能证明目标池齐全。解析器和 Router 的范围分别统计，解析器已发布的池仍需经过 Router 本地准入。
+
 ## 优先区块解析与兑换量：标准V3有界报价
 
 Go解析器现可在同一blockHash下验证标准Uniswap V3的runtime code SHA256、factory/token/fee、slot0/liquidity、连续bitmap及每个initialized tick；Rust计算器使用独立V3整数内核，支持双方向、跨tick和空流动性段。证明范围之外拒绝计算完整结果，不套V2公式。

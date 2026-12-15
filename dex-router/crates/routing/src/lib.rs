@@ -239,6 +239,11 @@ impl Graph {
         self.pool_sources.contains_key(pool_id)
     }
 
+    /// Count physical pools, not directions, pairs, or excluded source rows.
+    pub fn active_pool_count(&self) -> usize {
+        self.pool_sources.len()
+    }
+
     /// Direct edges from one token to another in the graph's pool order.
     pub fn edges_between(&self, from: &str, to: &str) -> impl Iterator<Item = &Edge> {
         self.edges_between_entries(from, to)

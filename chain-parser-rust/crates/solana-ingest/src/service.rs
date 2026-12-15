@@ -42,6 +42,8 @@ pub(crate) mod standby;
 mod startup_isolation;
 #[path = "service_state_control.rs"]
 mod state_control;
+#[path = "scope_timing.rs"]
+mod scope_timing;
 
 #[path = "service_chain_workers.rs"]
 mod chain_workers;
@@ -208,6 +210,7 @@ fn process_history_gap_archive(
 
 #[derive(Clone)]
 pub struct Parser {
+    scope_timing: Arc<scope_timing::Timings>,
     checkpoint_task: Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
     checkpoint_metrics: Arc<checkpoint::Metrics>,
     checkpoint_gate: Arc<tokio::sync::Mutex<()>>,
@@ -241,6 +244,7 @@ impl Parser {
         Self::with_source(config, None)
     }
     pub fn with_source(config: ConfigSnapshot, source: Option<SnapshotSource>) -> Result<Self> {
+        let constructed_at = std::time::Instant::now();
         config.config.validate("chain-parser-rust")?;
         if config.config.service.role != "online" {
             return Err(err("ANALYTICS_ROLE_NOT_ENABLED"));
@@ -340,6 +344,7 @@ impl Parser {
             pending_starts: Arc::new(Mutex::new(BTreeMap::new())),
             standby: Arc::new(standby),
             started: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            scope_timing: Arc::new(scope_timing::Timings::new(constructed_at, &config, source.is_none())),
             control: Arc::new(tokio::sync::OnceCell::new()),
             writers: Arc::new(writers),
             config: Arc::new(config),
@@ -685,6 +690,7 @@ impl Parser {
         // Once admitted, never drop a commit future on an acquisition timeout.
         deadline.check_attempt()?;
         self.commit_snapshot(chain, snapshot, startup, None).await?;
+        self.observe_published_scope(&chain.key);
         Ok(())
     }
 
@@ -1836,12 +1842,16 @@ async fn status(
         .cloned();
     let snapshot = current.map_err(|error| {
         let (code, Json(mut body)) = failure(error);
+        if let Some(report) = s.scope_timing.status(&chain, None) {
+            body["recovery"] = report;
+        }
         if let Some(report) = &diagnostic {
             body["baseline_last_failure"] = report.clone();
         }
         (code, Json(body))
     })?;
     let mut status = json!({"ready":true,"snapshot_ref":snapshot.reference,"history_gaps":snapshot.history_gaps,"readiness_scope":"PARSER_STATE_SCOPE"});
+    status["recovery"] = s.scope_timing.status(&chain, Some(&snapshot)).unwrap_or(Value::Null);
     if let Some(report) = diagnostic {
         status["baseline_last_failure"] = report;
     }
@@ -2116,10 +2126,10 @@ async fn metrics(State(s): State<Parser>) -> String {
         s.checkpoint_metrics.cycles.load(Ordering::Relaxed),
         s.checkpoint_metrics.errors.load(Ordering::Relaxed)
     );
-    let history = s.history.clone();
     if let Ok(backlog) = tokio::task::spawn_blocking(move || {
         let mut backlog = String::new();
-        history.append_backlog_metrics(&mut backlog);
+        s.append_scope_metrics(&mut backlog);
+        s.history.append_backlog_metrics(&mut backlog);
         backlog
     })
     .await
@@ -2560,6 +2570,7 @@ async fn ensure_scope(
                 recovery
                     .commit_snapshot(&target, snapshot, false, Some(material))
                     .await?;
+                recovery.observe_published_scope(&target.key);
                 Ok(())
             });
             actor = match task.await {

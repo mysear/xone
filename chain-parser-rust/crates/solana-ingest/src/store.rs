@@ -106,6 +106,9 @@ impl Store {
         })
     }
     pub fn current(&self) -> Option<Snapshot> {
+        self.current_ref().cloned()
+    }
+    pub(crate) fn current_ref(&self) -> Option<&Snapshot> {
         if self.uncertain {
             return None;
         }
@@ -115,7 +118,7 @@ impl Store {
         {
             None
         } else {
-            self.current.clone()
+            self.current.as_ref()
         }
     }
     pub fn reopen(&mut self) -> Result<()> {

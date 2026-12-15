@@ -440,3 +440,50 @@ async fn last_authority_io_rechecks_ingress_visibility() {
 async fn last_authority_io_rechecks_receipt_session() {
     read_race(false).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scope_metrics_recheck_live_receipt_and_catalog_at_same_slot() {
+    let mut h = Harness::new().await;
+    let parser = Parser::new(h.cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    let c = h.connection().await;
+    h.save_manifest(&h.manifest(&c, 100));
+    h.send_block(&c, 100, true).await;
+    wait(&parser, |s| s.phase == "LIVE").await;
+    let key = "solana:localnet";
+    // Wait for the publication hook after the live gate opens.
+    let actor = parser.chain_actors[key].lock().await;
+    let inspect = |visible: bool| {
+        let mut metrics = String::new();
+        parser.append_scope_metrics(&mut metrics);
+        assert!(metrics.contains("xone_startup_to_live_subscription_seconds"));
+        assert!(metrics.contains("xone_first_qualified_snapshot_seconds"));
+        assert_eq!(metrics.contains("xone_online_generation"), visible);
+        assert_eq!(metrics.contains("xone_online_state_age_seconds"), visible);
+        assert_eq!(
+            metrics.contains("xone_active_scope_pool_count{chain=\"solana:localnet\"} 0\n"),
+            !visible
+        );
+    };
+    inspect(true);
+    let old = parser.stream_status(key).unwrap();
+    for mismatch in 0..5 {
+        let mut changed = old.clone();
+        match mismatch {
+            0 => changed.session_id.push('x'),
+            1 => changed.source_id.push('x'),
+            2 => changed.wal_generation += 1,
+            3 => changed.committed_cursor += 1,
+            _ => changed.catalog_identity.push('x'),
+        }
+        *parser.stream_statuses[key].lock().unwrap() = changed;
+        inspect(false);
+    }
+    *parser.stream_statuses[key].lock().unwrap() = old;
+    inspect(true);
+    h.catalog.revision += 1;
+    write_json(&h.directory.0.join("catalog.json"), &h.catalog);
+    inspect(false);
+    drop(actor);
+    parser.close().await;
+}

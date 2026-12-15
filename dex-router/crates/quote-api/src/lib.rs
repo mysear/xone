@@ -649,7 +649,11 @@ impl Api {
         if !v.is_valid() {
             return Err(err("SNAPSHOT_REORGED"));
         }
-        self.observe_qualified_view(v);
+        // A pinned quote can outlive multiple ordinary block commits. Only the
+        // actual current publication may advance the local recovery milestones.
+        if current.reference == v.reference {
+            self.observe_qualified_view(v);
+        }
         Ok(())
     }
     fn cors_layer(&self) -> CorsLayer {
@@ -4144,7 +4148,7 @@ async fn chain_status(
     let view = api.replica.view(&chain).map_err(failure)?;
     let ready = api.check_view(&view).is_ok();
     Ok(Json(
-        json!({"chain_key":chain,"ready":ready,"readiness_scope":"LOCAL_QUOTE_SCOPE","snapshot_ref":view.reference,"quote_view_id":view.view_id,"graph_version":view.graph_version,"scope_pool_count":view.pools.len(),"recovery":api.recovery_status(&chain)}),
+        json!({"chain_key":chain,"ready":ready,"readiness_scope":"LOCAL_QUOTE_SCOPE","snapshot_ref":view.reference,"quote_view_id":view.view_id,"graph_version":view.graph_version,"scope_pool_count":view.pools.len(),"recovery":api.recovery_status(&chain, ready.then_some(&*view))}),
     ))
 }
 async fn config(
@@ -4202,7 +4206,6 @@ async fn ready(State(api): State<Api>) -> impl IntoResponse {
     )
 }
 async fn metrics(State(api): State<Api>) -> String {
-    api.observe_ready_views();
     let simulation = format!("xone_simulation_started_total {}\nxone_simulation_success_total {}\nxone_simulation_failed_total {}\nxone_simulation_busy_total {}\n", api.metrics.simulation_started.load(Ordering::Relaxed),api.metrics.simulation_success.load(Ordering::Relaxed),api.metrics.simulation_failed.load(Ordering::Relaxed),api.metrics.simulation_busy.load(Ordering::Relaxed));
     let capacity = format!(
         "xone_quote_compute_capacity_rejected_total{{scope=\"chain\"}} {}\n\

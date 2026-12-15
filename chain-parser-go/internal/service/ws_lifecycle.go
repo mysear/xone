@@ -71,14 +71,30 @@ func (s *Service) startWebsockets(ctx context.Context) error {
 
 func (s *Service) followWebsocketSessions(ctx context.Context, chain, endpoint string, limits rpc.WSLimits, stream *rpc.HeadStream) {
 	defer s.wsWG.Done()
+	stats := s.scopeTimings[chain]
 	cooldown := max(limits.MaxBackoff, time.Duration(s.cfg.Config.Journal.PollMS)*time.Millisecond)
 	for {
 		for hint := range stream.Hints {
+			if hint.Kind == rpc.WSConnected && stats != nil {
+				// The watcher emits WSConnected only after eth_subscribe
+				// succeeds. Neither a dial nor an HTTP poll is a subscription.
+				stats.mu.Lock()
+				if !stats.subscribed {
+					stats.subscriptionElapsed = time.Since(s.constructedAt)
+					stats.subscribed = true
+				}
+				stats.mu.Unlock()
+			}
 			if hint.Kind == rpc.WSConnected || hint.Kind == rpc.WSHeadAvailable {
 				s.recordWebsocketWake(chain)
 			}
 		}
 		err := <-stream.Done
+		if errors.Is(err, rpc.ErrWSQueueBudget) && stats != nil {
+			stats.mu.Lock()
+			stats.liveBufferOverflows++
+			stats.mu.Unlock()
+		}
 		if ctx.Err() != nil {
 			return
 		}

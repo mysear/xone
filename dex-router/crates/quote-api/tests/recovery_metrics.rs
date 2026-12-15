@@ -42,6 +42,7 @@ async fn recovery_metrics_require_qualified_scope_and_a_real_successful_quote() 
         .unwrap();
     assert_eq!(ready.status(), StatusCode::OK);
     let scoped = text(&api, "/metrics").await;
+    assert!(!scoped.contains("xone_startup_to_target_scope_ready_seconds"));
     assert!(
         scoped.contains("xone_first_qualified_snapshot_seconds{chain=\"evm:31337\"}"),
         "{scoped}"

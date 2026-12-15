@@ -128,12 +128,20 @@ func TestInitialPoolDeferralHTTP(t *testing.T) {
 				handler.ServeHTTP(response, req)
 				var status struct {
 					Recovery struct {
-						Deferred []recoveryFailure `json:"initial_deferred_pools"`
+						Deferred   []recoveryFailure `json:"initial_deferred_pools"`
+						Configured int               `json:"configured_scope_pool_count"`
+						Active     int               `json:"active_scope_pool_count"`
+						TargetMS   *int64            `json:"startup_to_target_scope_ready_ms"`
+						AgeMS      *uint64           `json:"online_state_age_ms"`
 					} `json:"recovery"`
 				}
 				if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &status) != nil ||
 					!slices.Equal(status.Recovery.Deferred, expected) || strings.Contains(response.Body.String(), "private failure detail") {
 					t.Fatalf("unexpected deferral status %d %+v", response.Code, status.Recovery.Deferred)
+				}
+				if rec := status.Recovery; rec.Configured != 3 || rec.Active != 3-len(expected) ||
+					rec.AgeMS == nil || (rec.TargetMS != nil) != (len(expected) == 0) {
+					t.Fatalf("incorrect scope milestone: %+v", rec)
 				}
 			}
 			reason := recoveryFailure{Code: "RPC_TRANSIENT", PoolID: ch.Pools[1].ID, Protocol: ch.Pools[1].Protocol}
