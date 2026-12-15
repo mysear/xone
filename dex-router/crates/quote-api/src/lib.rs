@@ -464,8 +464,16 @@ pub struct Api {
 
 enum StateEndpoint<'a> {
     Owner(&'a str),
-    OwnerBaseline(&'a str),
+    OwnerBaseline(&'a str, Option<Instant>),
+    OwnerHead(&'a str, Instant),
     Peer(&'a str),
+}
+
+// Only a suspended retry or a HEAD observation may briefly wait on a Bank.
+// Reserve at least half of both the HTTP and caller budgets for the response.
+fn bank_wait_ms(remaining: Duration, request_timeout_ms: u64) -> u64 {
+    let budget = remaining.min(Duration::from_millis(request_timeout_ms));
+    (budget / 2).min(Duration::from_millis(100)).as_millis() as u64
 }
 
 // One recovery opportunity per lost ready view, never per failed poll.
@@ -1657,7 +1665,7 @@ impl Api {
         let sources = &self.config.config.journal.source_urls;
         let mut retry = false;
         for source in sources {
-            match self.sync_source(source, chain).await {
+            match self.sync_source(source, chain, None).await {
                 Ok(()) => return false,
                 Err(e) => {
                     retry = sources.len() == 1 && e.0 == "OWNER_BASELINE_503"
@@ -1699,7 +1707,10 @@ impl Api {
         }
         // sync_source awaits only HTTP reads, before the synchronous journal
         // application. Cancellation never splits a publication or a barrier.
-        let result = tokio::time::timeout_at(deadline, self.sync_source(source, chain)).await;
+        let result = tokio::time::timeout_at(
+            deadline,
+            self.sync_source(source, chain, Some(deadline.into_std())),
+        ).await;
         let outcome = match result {
             Ok(Ok(())) => "synced",
             Ok(Err(_)) => "unavailable",
@@ -2095,9 +2106,18 @@ impl Api {
         limit: usize,
     ) -> Result<Vec<u8>> {
         let journal = &self.config.config.journal;
-        let baseline = matches!(endpoint, StateEndpoint::OwnerBaseline(_));
+        let baseline = matches!(endpoint, StateEndpoint::OwnerBaseline(..));
+        let bank_deadline = match endpoint {
+            StateEndpoint::OwnerBaseline(base, Some(deadline)) | StateEndpoint::OwnerHead(base, deadline)
+                if (!baseline || journal.transport == "http-development")
+                    && journal.source_urls.len() == 1 && journal.source_urls[0] == base
+                    && path.strip_prefix(base.trim_end_matches('/')).is_some_and(|suffix|
+                        suffix.starts_with("/internal/chains/solana:")) => Some(deadline),
+            _ => None,
+        };
         let (client, token) = match endpoint {
-            StateEndpoint::Owner(base) | StateEndpoint::OwnerBaseline(base) if self.owner_tls_client.is_some() => {
+            StateEndpoint::Owner(base) | StateEndpoint::OwnerBaseline(base, _) | StateEndpoint::OwnerHead(base, _)
+                if self.owner_tls_client.is_some() => {
                 if !journal.source_urls.iter().any(|url| url == base)
                     || !state_url_in_scope(path, base)
                 {
@@ -2122,7 +2142,7 @@ impl Api {
                     None => (None, journal.source_auth_tokens.get(base)),
                 }
             }
-            StateEndpoint::Owner(_) | StateEndpoint::OwnerBaseline(_) => {
+            StateEndpoint::Owner(_) | StateEndpoint::OwnerBaseline(..) | StateEndpoint::OwnerHead(..) => {
                 let token = journal
                     .source_auth_tokens
                     .iter()
@@ -2144,7 +2164,13 @@ impl Api {
                 .build()
                 .map_err(|_| err("STATE_CLIENT_CONFIG"))?,
         };
-        let request = client.get(path);
+        let mut request = client.get(path);
+        if let Some(deadline) = bank_deadline {
+            let ms = bank_wait_ms(deadline.saturating_duration_since(Instant::now()), journal.request_timeout_ms);
+            if ms > 0 {
+                request = request.header("x-xone-wait-bank-ms", ms.to_string());
+            }
+        }
         let request = match token {
             Some(token) if !token.is_empty() => request.bearer_auth(token),
             _ => request,
@@ -2175,10 +2201,12 @@ impl Api {
         }
         Ok(b)
     }
-    async fn sync_source(&self, source: &str, chain: &str) -> Result<()> {
+    async fn sync_source(&self, source: &str, chain: &str, retry_deadline: Option<Instant>) -> Result<()> {
         let snapshot: Snapshot = serde_json::from_value(
-            self.fetch(StateEndpoint::OwnerBaseline(source), &format!("{source}/internal/chains/{chain}/baseline"))
-                .await?,
+            self.fetch(
+                StateEndpoint::OwnerBaseline(source, retry_deadline),
+                &format!("{source}/internal/chains/{chain}/baseline"),
+            ).await?,
         )
         .map_err(|_| err("BASELINE_SCHEMA"))?;
         if snapshot.reference.block.chain_key != chain {
@@ -4598,6 +4626,62 @@ mod recovery_tests {
     }
 
     #[tokio::test]
+    async fn bank_wait_is_limited_to_suspended_solana_retry_and_single_owner_head() {
+        assert_eq!(bank_wait_ms(Duration::from_micros(1999), 2000), 0);
+        assert_eq!(bank_wait_ms(Duration::from_millis(49), 2000), 24);
+        assert_eq!(bank_wait_ms(Duration::from_secs(1), 65), 32);
+        assert_eq!(bank_wait_ms(Duration::from_secs(1), 2000), 100);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let source = format!("http://{}", listener.local_addr().unwrap());
+        let mut config = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
+        config.config.journal.source_urls = vec![source.clone()];
+        let mut api = Api::new(config).unwrap();
+        let (send, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let routes = Router::new().fallback(move |headers: HeaderMap| {
+            let wait = headers.get("x-xone-wait-bank-ms")
+                .map(|v| v.to_str().unwrap().parse::<u64>().unwrap());
+            send.send(wait).unwrap();
+            async { StatusCode::SERVICE_UNAVAILABLE }
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let chain = "solana:localnet";
+        api.sync_chain(chain, None).await;
+        assert_eq!(received.try_recv().unwrap(), None);
+        api.retry_suspended_owner(
+            chain, &api.chain_sync[chain], tokio::time::Instant::now() + Duration::from_secs(2),
+        ).await;
+        assert_eq!(received.try_recv().unwrap(), Some(100));
+        let head = format!("{source}/internal/chains/{chain}/quote-head");
+        let deadline = || Instant::now() + Duration::from_secs(2);
+        for (endpoint, path, expected) in [
+            (StateEndpoint::OwnerHead(&source, deadline()), head.clone(), Some(100)),
+            (StateEndpoint::OwnerHead(&source, Instant::now()), head.clone(), None),
+            (StateEndpoint::OwnerHead(&source, deadline()), head.replace(chain, "evm:1"), None),
+            (StateEndpoint::Owner(&source), head.replace("quote-head", "journal"), None),
+        ] {
+            let error = api.fetch_raw_limited(endpoint, &path, 4096).await.unwrap_err();
+            assert_eq!(error.0, "STATE_SOURCE_STATUS");
+            assert_eq!(received.try_recv().unwrap(), expected);
+        }
+        for (transport, count, expected) in [
+            ("http-development", 2, None), ("kafka", 2, None), ("kafka", 1, Some(100)),
+        ] {
+            let journal = &mut Arc::make_mut(&mut api.config).config.journal;
+            journal.source_urls = vec![source.clone(); count];
+            journal.transport = transport.into();
+            let endpoint = StateEndpoint::OwnerHead(&source, deadline());
+            api.fetch_raw_limited(endpoint, &head, 4096).await.unwrap_err();
+            assert_eq!(received.try_recv().unwrap(), expected);
+            let error = api.sync_source(&source, chain, Some(deadline())).await.unwrap_err();
+            assert_eq!(error.0, "OWNER_BASELINE_503");
+            assert_eq!(received.try_recv().unwrap(), None);
+        }
+        assert!(received.try_recv().is_err());
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn baseline_retry_excludes_journal_503_manual_sync_and_missed_ticks() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let source = format!("http://{}", listener.local_addr().unwrap());
@@ -4629,7 +4713,7 @@ mod recovery_tests {
         );
         let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
         api.replica.install_baseline(first.clone()).unwrap();
-        assert_eq!(api.sync_source(&source, chain).await.unwrap_err().0, "STATE_SOURCE_STATUS");
+        assert_eq!(api.sync_source(&source, chain, None).await.unwrap_err().0, "STATE_SOURCE_STATUS");
         assert!(api.replica.view(chain).is_ok());
 
         api.sync_chain(chain, None).await;

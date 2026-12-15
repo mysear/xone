@@ -379,6 +379,84 @@ async fn baseline(url: &str) -> reqwest::Response {
         .unwrap()
 }
 
+#[tokio::test]
+async fn bank_wait_binds_one_publication_and_rechecks_the_owner() {
+    let mut h = Harness::new().await;
+    let parser = Parser::new(h.cfg.clone()).unwrap();
+    parser.start().await.unwrap();
+    let c = h.connection().await;
+    h.save_manifest(&h.manifest(&c, 100));
+    h.send_block(&c, 100, true).await;
+    wait(&parser, |s| s.phase == "LIVE").await;
+    let key = "solana:localnet";
+    let actor = parser.chain_actors[key].lock().await;
+    let live = parser.stream_status(key).unwrap();
+    let signal = &parser.bank_signals[key];
+    let mut headers = super::HeaderMap::new();
+    headers.insert("x-xone-wait-bank-ms", "100".parse().unwrap());
+    let begin = || parser.stream_update(key, |s| {
+        *s = live.clone();
+        s.phase = "PUBLISHING_BANK".into();
+        s.published_bank_slot = Some(99);
+        s.pending_scope_session = Some("warming".into());
+    });
+    fn poll_wait<F: Future>(future: Pin<&mut F>) {
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(future.poll(&mut cx).is_pending());
+    }
+    begin();
+    let mut cancelled = Box::pin(parser.current_after_bank(key, &headers));
+    poll_wait(cancelled.as_mut());
+    assert_eq!(signal.receiver_count(), 1);
+    drop(cancelled);
+    assert_eq!(signal.receiver_count(), 0);
+    let mut short = super::HeaderMap::new();
+    short.insert("x-xone-wait-bank-ms", "1".parse().unwrap());
+    assert_eq!(parser.current_after_bank(key, &short).await.err().unwrap().0, "CHAIN_NOT_READY");
+    for case in ["publish", "disconnect", "revoked", "generation", "session", "source", "catalog", "later"] {
+        begin();
+        let mut read = Box::pin(parser.current_after_bank(key, &headers));
+        poll_wait(read.as_mut());
+        if case == "disconnect" {
+            parser.stream_update(key, |s| s.phase = "HEAD_FIRST_REQUIRED".into());
+        }
+        if case == "revoked" {
+            parser.cancel_bank_wait(key);
+        }
+        parser.stream_update(key, |s| {
+            *s = live.clone();
+            match case {
+                "generation" => s.wal_generation += 1,
+                "session" => s.session_id.push('x'),
+                "source" => s.source_id.push('x'),
+                "catalog" => s.catalog_identity.push('x'),
+                "later" => s.published_bank_slot = Some(101),
+                _ => {}
+            }
+        });
+        let result = read.await;
+        if case == "publish" {
+            assert_eq!(result.unwrap().reference.block.number_or_slot, 100);
+        } else {
+            assert_eq!(result.err().unwrap().0, "CHAIN_NOT_READY", "{case}");
+        }
+    }
+    begin();
+    let mut read = Box::pin(parser.current_after_bank(key, &headers));
+    poll_wait(read.as_mut());
+    h.catalog.revision += 1;
+    write_json(&h.directory.0.join("catalog.json"), &h.catalog);
+    parser.stream_update(key, |s| *s = live.clone());
+    assert_eq!(read.await.err().unwrap().0, "STREAM_OWNER_EVIDENCE_CHANGED");
+    begin();
+    let mut stopped = Box::pin(parser.current_after_bank(key, &headers));
+    poll_wait(stopped.as_mut());
+    parser.stream_stop.send_replace(true);
+    assert_eq!(stopped.await.err().unwrap().0, "CHAIN_NOT_READY");
+    drop(actor);
+    parser.close().await;
+}
+
 async fn read_race(change_phase: bool) {
     let mut h = Harness::new().await;
     let parser = Parser::new(h.cfg.clone()).unwrap();

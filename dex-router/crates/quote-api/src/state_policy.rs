@@ -863,7 +863,7 @@ impl Api {
             let mut attempts = stream::iter(paths)
                 .map(|(source, path)| async move {
                     let bytes = self
-                        .fetch_raw_limited(super::StateEndpoint::Owner(&source), &path, 4096)
+                        .fetch_raw_limited(super::StateEndpoint::OwnerHead(&source, deadline), &path, 4096)
                         .await
                         .ok()?;
                     serde_json::from_slice::<OwnerObservation>(&bytes).ok()

@@ -352,13 +352,21 @@ impl Parser {
             .map(|status| status.clone())
             .map_err(|_| err("STREAM_STATUS_LOCK"))
     }
-    fn stream_update(&self, chain: &str, update: impl FnOnce(&mut StreamStatus)) {
+    pub(super) fn stream_update(&self, chain: &str, update: impl FnOnce(&mut StreamStatus)) {
         if let Some(mut status) = self
             .stream_statuses
             .get(chain)
             .and_then(|slot| slot.lock().ok())
         {
+            let waiting = status.publishing_bank();
             update(&mut status);
+            if waiting && !status.publishing_bank() {
+                if status.phase == "LIVE" {
+                    self.bank_signals[chain].send_modify(|_| {});
+                } else {
+                    self.cancel_bank_wait(chain);
+                }
+            }
         }
     }
     pub(super) fn admitted_chain(&self, chain: &Chain) -> Result<(Chain, Option<String>, BTreeMap<String, u64>)> {

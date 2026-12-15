@@ -24,6 +24,8 @@ use xone_observability::{now_ms, Logger};
 mod pipeline_trace;
 #[path = "normal_stream.rs"]
 mod normal_stream;
+#[path = "bank_wait.rs"]
+mod bank_wait;
 #[path = "scope_prewarm.rs"]
 mod scope_prewarm;
 pub use normal_stream::{StreamEvidence, StreamStatus};
@@ -221,6 +223,7 @@ pub struct Parser {
     ingest_refs: Arc<BTreeMap<String, Mutex<BTreeSet<String>>>>,
     certified: Arc<Mutex<BTreeMap<String, ScopeMaterial>>>,
     stream_statuses: Arc<BTreeMap<String, Mutex<StreamStatus>>>,
+    bank_signals: Arc<BTreeMap<String, tokio::sync::watch::Sender<u64>>>,
     stream_stop: tokio::sync::watch::Sender<bool>,
     stream_tasks: Arc<tokio::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     lifecycle: Arc<tokio::sync::Mutex<()>>,
@@ -323,6 +326,11 @@ impl Parser {
                     .collect(),
             ),
             certified: Arc::new(Mutex::new(BTreeMap::new())),
+            bank_signals: Arc::new(
+                config.config.yellowstone.keys()
+                    .map(|key| (key.clone(), tokio::sync::watch::channel(0).0))
+                    .collect(),
+            ),
             stream_statuses: Arc::new(
                 config
                     .config
@@ -1118,6 +1126,7 @@ impl Parser {
         Ok(false)
     }
     async fn revoke_scope(&self, chain: &Chain) -> Result<()> {
+        self.cancel_bank_wait(&chain.key);
         let old = {
             let mut store = self.stores[&chain.key]
                 .lock()
@@ -1726,7 +1735,7 @@ async fn baseline(
     Path(chain): Path<String>,
 ) -> std::result::Result<Json<Snapshot>, (StatusCode, Json<Value>)> {
     s.authorize(&headers).map_err(failure)?;
-    Ok(Json(s.checked_current(&chain).await.map_err(failure)?))
+    Ok(Json(s.current_after_bank(&chain, &headers).await.map_err(failure)?))
 }
 
 async fn quote_head(
@@ -1747,7 +1756,7 @@ async fn quote_head(
     let deadline =
         tokio::time::Instant::now() + Duration::from_millis(config.journal.request_timeout_ms);
     tokio::time::timeout_at(deadline, async {
-        let before = s.checked_current(&key).await?.reference;
+        let before = s.current_after_bank(&key, &headers).await?.reference;
         let head = s
             .rpc
             .quote_head(chain, &before.block, config.baseline_age_ms(&key), deadline)
