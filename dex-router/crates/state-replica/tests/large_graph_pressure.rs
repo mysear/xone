@@ -82,6 +82,17 @@ fn check_quote(view: &QuoteView, reserve: u64) {
     check_direction(view, "T1", "T0", reserve, 1_000_000);
 }
 
+fn install_other_chain(r: &Replica, bank: &Snapshot) -> Snapshot {
+    let mut other = bank.clone();
+    other.reference.block.chain_key = OTHER.into();
+    for pool in &mut other.pools {
+        pool.chain_key = OTHER.into();
+    }
+    other.reference.scope_hash = scope_hash(&other.pools).unwrap();
+    r.install_baseline(other.clone()).unwrap();
+    other
+}
+
 fn check_direction(view: &QuoteView, from: &str, to: &str, reserve_in: u64, reserve_out: u64) {
     let quote = search(
         &view.graph,
@@ -175,6 +186,118 @@ fn pinned_large_graph_exhausts_only_its_own_replica_until_readers_release() {
     let recovered = slow.quote_view(CHAIN).unwrap();
     assert_eq!(recovered.reference, bank.reference);
     check_quote(&recovered, 1_400_000);
+}
+
+#[test]
+fn slow_readers_release_and_reenter_across_repeated_publications_and_reorgs() {
+    let cycles = pressure_size("XONE_PRESSURE_CYCLES", 4, 128);
+    // Leave room for growing sequence numbers but less than a second pool vector.
+    let limit = {
+        let (probe, _) = replica(usize::MAX);
+        let held = probe.quote_view(CHAIN).unwrap();
+        probe.quote_view_stats(CHAIN).unwrap().chain_bytes
+            + std::mem::size_of_val(held.pools.as_slice()) / 2
+    };
+    assert!(QuoteViewBudget::default().per_chain_views > 1);
+    let (r, mut bank) = replica(limit);
+    let mut other = install_other_chain(&r, &bank);
+    let mut peer = r.quote_view(OTHER).unwrap();
+    let mut peer_bytes = r.quote_view_stats(OTHER).unwrap().chain_bytes;
+    let mut peak = 0;
+    let mut reserve = 1_000_000;
+    for cycle in 0..cycles {
+        let held = r.quote_view(CHAIN).unwrap();
+        assert_eq!(held.reference, bank.reference);
+        let pinned = r.quote_view_stats(CHAIN).unwrap();
+        assert_eq!((pinned.chain_views, pinned.total_views), (1, 2));
+        assert_eq!(pinned.total_bytes, pinned.chain_bytes + peer_bytes);
+        assert!(pinned.chain_bytes <= limit);
+        peak = peak.max(pinned.chain_bytes);
+
+        // Even at cycle 128 a 1,000-unit step changes both integer quotes.
+        let middle = reserve + 1_000;
+        let next = middle + 1_000;
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                for amount in [middle, next] {
+                    commit(&r, &mut bank, amount, false);
+                    let head = r.view(CHAIN).unwrap();
+                    assert_eq!(head.reference, bank.reference);
+                    assert_eq!(head.pools[0].reserve1.to_string(), amount.to_string());
+                    assert_ne!(head.pools[0].reserve1, held.pools[0].reserve1);
+                    assert_eq!(
+                        r.quote_view(CHAIN).unwrap_err().0,
+                        "QUOTE_VIEW_BUDGET_EXHAUSTED"
+                    );
+                }
+            });
+            check_quote(&held, reserve);
+            writer.join().unwrap();
+        });
+        assert_eq!(held.pools[0].reserve1.to_string(), reserve.to_string());
+        check_quote(&held, reserve);
+
+        // Force a fresh admission on the other chain while this one is full.
+        let peer_reserve = 1_500_000 + 1_000 * cycle as u64;
+        commit(&r, &mut other, peer_reserve, false);
+        assert_ne!(peer.reference, other.reference);
+        drop(peer);
+        peer = r.quote_view(OTHER).unwrap();
+        assert_eq!(peer.reference, other.reference);
+        check_quote(&peer, peer_reserve);
+        let peer_stats = r.quote_view_stats(OTHER).unwrap();
+        assert_eq!((peer_stats.chain_views, peer_stats.chain_rejected), (1, 0));
+        peer_bytes = peer_stats.chain_bytes;
+        if cycle % 2 == 1 {
+            bank.reference.journal_seq += 1;
+            bank.reference.canonical_epoch += 1;
+            r.apply(record(&bank, "REORG_BEGIN")).unwrap();
+            assert_eq!(r.quote_view(CHAIN).unwrap_err().0, "CHAIN_NOT_READY");
+            assert!(!held.is_valid());
+            assert!(held.protocol_views.values().all(|v| !v.is_valid()));
+            bank.reference.journal_seq += 1;
+            bank.reference.block.hash = format!("0x{:064x}", u64::MAX - cycle as u64);
+            r.apply(record(&bank, "REORG_COMMIT")).unwrap();
+            assert!(!held.is_valid());
+        }
+        check_quote(&peer, peer_reserve);
+        let denied = r.quote_view_stats(CHAIN).unwrap();
+        assert_eq!(denied.chain_bytes, pinned.chain_bytes);
+        assert_eq!(denied.total_bytes, pinned.chain_bytes + peer_bytes);
+        assert_eq!(denied.chain_rejected, 2 * (cycle + 1));
+        assert_eq!(denied.total_rejected, denied.chain_rejected);
+        drop(held);
+        // Stats sweep dead handles too. Exercise direct retry after both
+        // ordinary publication and reorg without an intervening scrape.
+        if matches!(cycle % 4, 0 | 3) {
+            let released = r.quote_view_stats(CHAIN).unwrap();
+            assert_eq!(
+                (released.chain_bytes, released.total_bytes),
+                (0, peer_bytes)
+            );
+        }
+        reserve = next;
+        let recovered = r.quote_view(CHAIN).unwrap();
+        assert_eq!(recovered.reference, bank.reference);
+        assert_eq!(recovered.pools[0].reserve1, bank.pools[0].reserve1);
+        check_quote(&recovered, reserve);
+        let admitted = r.quote_view_stats(CHAIN).unwrap();
+        assert_eq!((admitted.chain_views, admitted.total_views), (1, 2));
+        assert_eq!(admitted.total_bytes, admitted.chain_bytes + peer_bytes);
+        peak = peak.max(admitted.chain_bytes);
+    }
+    assert!(peak <= limit);
+    drop(peer);
+    let end = r.quote_view_stats(CHAIN).unwrap();
+    assert_eq!((end.total_bytes, end.total_views), (0, 0));
+    println!(
+        "{}",
+        serde_json::json!({
+            "pools_per_chain": POOLS, "cycles": cycles, "reorgs": cycles / 2,
+            "limit_bytes": limit, "peak_chain_bytes": peak, "peer_bytes": peer_bytes,
+            "budget_rejections": end.chain_rejected, "released_bytes": end.total_bytes,
+        })
+    );
 }
 
 fn pressure_size(name: &str, default: usize, max: usize) -> usize {
@@ -423,13 +546,7 @@ fn pinned_graph_shares_unchanged_lists_but_cannot_subsidize_a_full_replacement()
     assert_eq!(probe.quote_view_stats(CHAIN).unwrap().chain_bytes, 0);
 
     let (r, mut bank) = replica(limit);
-    let mut other = bank.clone();
-    other.reference.block.chain_key = OTHER.into();
-    for pool in &mut other.pools {
-        pool.chain_key = OTHER.into();
-    }
-    other.reference.scope_hash = scope_hash(&other.pools).unwrap();
-    r.install_baseline(other).unwrap();
+    install_other_chain(&r, &bank);
     let peer = r.quote_view(OTHER).unwrap();
     let peer_bytes = r.quote_view_stats(OTHER).unwrap().chain_bytes;
     let old = r.quote_view(CHAIN).unwrap();
