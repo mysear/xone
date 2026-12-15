@@ -38,7 +38,7 @@ class Source(StageFixedRPC):
         return super().dispatch(method, params)
 
 
-def inputs(reports):
+def inputs(reports, dual_chain=None):
     grid, grid_hash = read(reports.parent / 'fixed_evm_capability_grid.json')
     oracle, oracle_hash = read(reports.parent / 'matrix.json.evidence/v3.json')
     require(not oracle['errors'] and oracle['grid_sha256'] == grid_hash, 'VM_GRID_BINDING')
@@ -66,6 +66,8 @@ def inputs(reports):
         cases[key] = dict(source=source, pool=capture['pool_config'], baseline=snapshot, rows=[],
                           sample=(entry.name, digest, pool, snapshot['reference'],
                                   report['quote_request'], entry.amount))
+        if key == dual_chain:
+            cases[key]['secondary'] = Source((ROOT / report['capture']['path']).parent, capture, probe)
         recorded = [dict(request=report['quote_request'], reply=report['quote']),
                     report['process_reverse_exact_in'], *report['process_exact_out']]
         for proof in oracle['rows']:
@@ -171,28 +173,76 @@ def grid_check(case, baseline, status, router, token):
     return rows
 
 
+def recovery_case(case):
+    # The development journal revokes once, then commits a new baseline at
+    # the same fixed block. Everything else, including canonical epoch, is pinned.
+    baseline = deepcopy(case['baseline'])
+    ref = baseline['reference']
+    ref['journal_seq'] += 2
+    ref['online_generation'] += 1
+    ref['writer_epoch'] += 1
+    sample = case['sample']
+    return dict(case, baseline=baseline, sample=(*sample[:3], ref, *sample[4:]))
+
+
+def phase_evidence(phase, sources, offsets):
+    evidence = []
+    for rpc, offset in zip(sources, offsets, strict=True):
+        rows = rpc.trace[offset:]
+        errors = [r['error']['message'] for r in rows if r['error']]
+        require(all(m == OUTAGE for m in errors), 'UNEXPECTED_RPC_ERROR:' + phase)
+        pinned = sum(r['method'] == 'eth_getBlockByNumber' and r['params'] == [hex(rpc.height), False]
+                     and not r['error'] for r in rows)
+        evidence.append(dict(requests=len(rows), injected_errors=len(errors), pinned_headers=pinned,
+                             identity_ok=sum(r['method'] == 'eth_chainId' and not r['error'] for r in rows),
+                             identity_failed=sum(r['method'] == 'eth_chainId' and bool(r['error']) for r in rows)))
+    primary, secondary = evidence
+    if phase == 'offline':
+        require(all(e['identity_failed'] for e in evidence), 'BOTH_OUTAGES_REQUIRED')
+    elif phase == 'single_source':
+        # A failed eth_chainId quarantines the secondary before confirmEVMBlock.
+        require(primary['identity_ok'] and primary['pinned_headers'] and secondary['identity_failed']
+                and secondary['requests'] == secondary['injected_errors'],
+                'SINGLE_SOURCE_NOT_ISOLATED')
+    elif phase == 'recovered':
+        # confirmEVMBlock checks both the candidate and the prior anchor.
+        require(all(e['identity_ok'] and e['pinned_headers'] >= 2 for e in evidence), 'MISSING_DUAL_CONFIRMATION')
+    else:
+        require(all(e['identity_ok'] for e in evidence), 'MISSING_DUAL_IDENTITY')
+    return dict(primary=primary, secondary=secondary)
+
+
 def replay(cases, args):
     token = secrets.token_urlsafe(32)
+    fault = args.fault_chain
+    source = cases[fault]['source']
+    sources = [source]
+    if args.recover_in_place:
+        sources.append(cases[fault]['secondary'])
     with ExitStack() as stack:
         chains = []
         for key, case in cases.items():
             rpc = case['source']
-            server = rpc.serve()
-            stack.callback(server.server_close)
-            stack.callback(server.shutdown)
+            urls = []
+            for endpoint in sources if key == fault else [rpc]:
+                server = endpoint.serve()
+                stack.callback(server.server_close)
+                stack.callback(server.shutdown)
+                urls.append(f'http://127.0.0.1:{server.server_port}')
+            if key == fault:
+                require(len(set(urls)) == len(sources), 'FAULT_ENDPOINT_COUNT')
+                fault_urls = urls
             chains.append(dict(key=key, owner_service='chain-parser-go', assignment_version=1,
-                               genesis_hash=rpc.genesis['hash'], rpc_urls=[f'http://127.0.0.1:{server.server_port}'],
+                               genesis_hash=rpc.genesis['hash'], rpc_urls=urls,
                                pools=[case['pool']], confirmation_tag='finalized', auto_reorg_window=128))
         def start(out):
             processes = stack.enter_context(ExitStack())
             root = Path(processes.enter_context(tempfile.TemporaryDirectory(prefix='xone-shared-evm-')))
             parser, owner = processes.enter_context(service(args.go_parser, 'chain-parser-go', chains, root, out, token))
             router, consumer = processes.enter_context(service(args.router, 'dex-router', chains, root, out, token, parser))
-            return processes, parser, owner, router, consumer
+            return processes, parser, owner, router, consumer, root
 
-        processes, parser, owner, router, consumer = start(args.out)
-        fault = args.fault_chain
-        source = cases[fault]['source']
+        processes, parser, owner, router, consumer, root = start(args.out)
 
         def observe(key, phase):
             path = '/internal/chains/' + key
@@ -211,29 +261,57 @@ def replay(cases, args):
                 time.sleep(.25)
             status = state['body']
             require(status['scope_pool_count'] == 1 and status['chain_key'] == key, 'ROUTER_SCOPE')
+            case = recovery_case(cases[key]) if phase == 'recovered' and key == fault else cases[key]
             return dict(ready=True, reference=status['snapshot_ref'], view=status['quote_view_id'],
-                        rows=grid_check(cases[key], baseline['body'], status, router, token))
+                        rows=grid_check(case, baseline['body'], status, router, token))
 
         result = dict(owner_pid=owner.pid, router_pid=consumer.pid, fault_chain=fault)
         with ThreadPoolExecutor(max_workers=len(cases)) as pool:
-            for phase in ('initial', 'offline', 'single_source', 'cold_restart'):
+            phases = ['initial', 'offline', 'single_source']
+            if args.recover_in_place:
+                phases.append('recovered')
+                result['recovery'] = dict(scope='two local endpoints, same fixed-height archive',
+                                          independent_providers=False, rpc_urls=fault_urls, phases={})
+            for phase in [*phases, 'cold_restart']:
+                offsets = [0 if phase == 'initial' else len(rpc.trace) for rpc in sources]
                 if phase == 'offline':
-                    source.offline.set()
-                    check_rejection(cases[fault], parser, router, token, wait_for_outage=True)
+                    with (args.out / 'chain-parser-go.log').open() as log:
+                        log.seek(0, 2)
+                        for rpc in sources:
+                            rpc.offline.set()
+                        check_rejection(cases[fault], parser, router, token, wait_for_outage=True)
+                        if args.recover_in_place:
+                            result['outage_error'] = wait_rejection(
+                                log, fault, expected='RPC_IDENTITY_NO_HEALTHY_PROVIDER',
+                                check_unavailable=lambda: observe(fault, 'offline'))
                 if phase == 'single_source':
                     with (args.out / 'chain-parser-go.log').open() as log:
                         log.seek(0, 2)
                         source.offline.clear()
-                        result['reanchor_error'] = wait_rejection(log, fault)
+                        result['reanchor_error'] = wait_rejection(
+                            log, fault,
+                            check_unavailable=lambda: observe(fault, 'single_source'))
+                if phase == 'recovered':
+                    sources[1].offline.clear()
                 if phase == 'cold_restart':
                     processes.close()
                     cold = args.out / phase
                     cold.mkdir()
-                    processes, parser, owner, router, consumer = start(cold)
+                    processes, parser, owner, router, consumer, root = start(cold)
                     result.update(cold_owner_pid=owner.pid, cold_router_pid=consumer.pid)
                 result[phase] = dict(zip(CHAINS, pool.map(lambda key: observe(key, phase), CHAINS)))
                 if phase in ('offline', 'single_source'):
                     observe(fault, phase)
+                if args.recover_in_place:
+                    require(owner.poll() is None and consumer.poll() is None, 'PROCESS_EXIT:' + phase)
+                    evidence = phase_evidence(phase, sources, offsets)
+                    identity = dict(owner_pid=owner.pid, router_pid=consumer.pid, state_directory=root.name)
+                    records = result['recovery']['phases']
+                    if phase in ('offline', 'single_source', 'recovered'):
+                        require(identity == records['initial']['processes'], 'RESTART_DURING_RECOVERY')
+                    if phase == 'cold_restart':
+                        require(root.name != records['initial']['processes']['state_directory'], 'REUSED_COLD_STATE')
+                    records[phase] = dict(processes=identity, endpoints=evidence)
                 print(phase, 'passed', flush=True)
         result['rpc'] = {}
         for key, case in cases.items():
@@ -245,19 +323,24 @@ def replay(cases, args):
         return result
 
 
-def wait_rejection(log, key):
+def wait_rejection(log, key, *, expected='FORK_INDEPENDENT_PROVIDER_REQUIRED', check_unavailable=None):
     deadline = time.monotonic() + 60
     while time.monotonic() < deadline:
         pos = log.tell()
         line = log.readline()
         if not line.endswith('\n'):
             log.seek(pos)
-            time.sleep(.1)
+            if check_unavailable:
+                check_unavailable()
+            time.sleep(.25)
             continue
-        fields = json.loads(line).get('fields', {})
-        if fields.get('chain_key') == key and fields.get('error_code') == 'FORK_INDEPENDENT_PROVIDER_REQUIRED':
+        event = json.loads(line)
+        fields = event.get('fields', {})
+        if event.get('event') != 'chain_sync_failed':
+            continue
+        if fields.get('chain_key') == key and fields.get('error_code') == expected:
             return fields['error_code']
-    raise RuntimeError('MISSING_SINGLE_PROVIDER_REJECTION:' + key)
+    raise RuntimeError(f'MISSING_REJECTION:{key}:{expected}')
 
 
 def main():
@@ -265,11 +348,13 @@ def main():
     for name in ('go-parser', 'router', 'reports', 'out'):
         parser.add_argument('--' + name, type=Path, required=True)
     parser.add_argument('--fault-chain', choices=CHAINS, default='evm:8453')
+    parser.add_argument('--recover-in-place', action='store_true',
+                        help='restore two local endpoints of the same fixed archive before cold restart')
     args = parser.parse_args()
     args.go_parser = args.go_parser.resolve(strict=True)
     args.router = args.router.resolve(strict=True)
     args.out.mkdir(mode=0o700, parents=True, exist_ok=False)
-    cases, pins = inputs(args.reports)
+    cases, pins = inputs(args.reports, args.fault_chain if args.recover_in_place else None)
     binaries = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in (args.go_parser, args.router)}
     report = replay(cases, args)
     require(all(hashlib.sha256(p.read_bytes()).hexdigest() == binaries[p.name] for p in (args.go_parser, args.router)),

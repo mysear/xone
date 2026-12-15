@@ -3,6 +3,7 @@ import io
 import json
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -61,6 +62,66 @@ class SharedEVMReplayTest(unittest.TestCase):
             with patch.dict(proof, {key: '999'}), self.assertRaises(ValueError):
                 self.check()
 
+    def test_recovery_pins_state_and_advances_only_journal_generation_and_writer(self):
+        restored = replay.recovery_case(self.case)
+        expected = deepcopy(self.baseline)
+        expected['reference'].update(journal_seq=3, online_generation=2, writer_epoch=2)
+        self.assertEqual(restored['baseline'], expected)
+        self.assertEqual(self.baseline['reference']['journal_seq'], 1)
+        for reply in self.replies:
+            reply['body']['snapshotRef'] = deepcopy(expected['reference'])
+
+        def check(baseline):
+            with patch.object(replay, 'read_http', side_effect=self.replies):
+                return replay.grid_check(restored, baseline, self.status, 'url', 'token')
+
+        self.assertEqual(len(check(expected)), 4)
+        for field in ('journal_seq', 'online_generation', 'writer_epoch', 'canonical_epoch'):
+            altered = deepcopy(expected)
+            altered['reference'][field] += 1
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, 'ARCHIVED_BASELINE_MISMATCH'):
+                check(altered)
+        self.replies[-1]['body']['snapshotRef'] = self.baseline['reference']
+        with self.assertRaisesRegex(ValueError, 'snapshot or pool mismatch'):
+            check(expected)
+
+    def test_dual_endpoint_evidence_is_phase_and_height_specific(self):
+        pinned = dict(method='eth_getBlockByNumber', params=['0xa', False], error=None)
+        identity = dict(method='eth_chainId', params=[], error=None)
+        failed = dict(identity, error=dict(message=replay.OUTAGE))
+        sources = [SimpleNamespace(height=10, trace=[failed]) for _ in range(2)]
+        replay.phase_evidence('offline', sources, [0, 0])
+        sources[0].trace.extend([identity, pinned])
+        sources[1].trace.append(dict(pinned, error=failed['error']))
+        with self.assertRaisesRegex(ValueError, 'SINGLE_SOURCE_NOT_ISOLATED'):
+            replay.phase_evidence('single_source', sources, [1, 1])
+        sources[1].trace[-1] = failed
+        replay.phase_evidence('single_source', sources, [1, 1])
+        sources[1].trace.append(pinned)
+        with self.assertRaisesRegex(ValueError, 'SINGLE_SOURCE_NOT_ISOLATED'):
+            replay.phase_evidence('single_source', sources, [1, 1])
+        sources[0].trace.extend([identity, pinned, pinned])
+        sources[1].trace.extend([identity, dict(pinned, params=['latest', False]), pinned])
+        with self.assertRaisesRegex(ValueError, 'MISSING_DUAL_CONFIRMATION'):
+            replay.phase_evidence('recovered', sources, [3, 3])
+        sources[1].trace.append(pinned)
+        with self.assertRaisesRegex(ValueError, 'MISSING_DUAL_CONFIRMATION'):
+            replay.phase_evidence('recovered', sources, [3, 4])
+        result = replay.phase_evidence('recovered', sources, [3, 3])
+        self.assertEqual(result['secondary']['pinned_headers'], 2)
+
+    def test_dual_endpoint_rejection_requires_matching_new_sync_failure(self):
+        error = 'FORK_INDEPENDENT_PROVIDER_REQUIRED'
+        def event(name='chain_sync_failed', code=error, key='evm:1'):
+            return json.dumps(dict(event=name, fields=dict(chain_key=key, error_code=code))) + '\n'
+        prefix = event('unrelated') + event(key='evm:56') + event(code='FORK_CONFIRMATION_UNAVAILABLE')
+        log = io.StringIO(prefix + event())
+        self.assertEqual(replay.wait_rejection(log, 'evm:1'), error)
+        self.assertEqual(log.read(), '')
+        with patch.object(replay.time, 'monotonic', side_effect=[0, 1, 61]), patch.object(replay.time, 'sleep'):
+            with self.assertRaisesRegex(RuntimeError, 'MISSING_REJECTION'):
+                replay.wait_rejection(log, 'evm:1')
+
     def test_stale_quote_rejected(self):
         self.replies[-1]['body']['snapshotRef']['online_generation'] += 1
         with self.assertRaisesRegex(ValueError, 'snapshot or pool mismatch'):
@@ -94,7 +155,8 @@ class SharedEVMReplayTest(unittest.TestCase):
 
     def test_reanchor_error_must_belong_to_fault_chain(self):
         error = 'FORK_INDEPENDENT_PROVIDER_REQUIRED'
-        log = io.StringIO(json.dumps(dict(fields=dict(chain_key='evm:1', error_code=error))) + '\n')
+        log = io.StringIO(json.dumps(dict(event='chain_sync_failed',
+                                         fields=dict(chain_key='evm:1', error_code=error))) + '\n')
         self.assertEqual(replay.wait_rejection(log, 'evm:1'), error)
         log.seek(0)
         with patch.object(replay.time, 'monotonic', side_effect=[0, 1, 61]), self.assertRaises(RuntimeError):

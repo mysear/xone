@@ -998,7 +998,9 @@ python3 -B integration/tools/acceptance/shared_evm_replay.py \
   --fault-chain evm:8453 --out "$OUT"
 ```
 
-可将故障链换为七条 EVM 链中的任一条。检查初始双向 ExactIn、ExactOut，断联和单来源恢复期间其余六链的报价，以及新状态目录冷启动后的七链报价。故障链在独立见证缺失时须拒绝服务。报告仅用于本机固定归档验证，无法证明原进程双来源恢复、跨节点切换或主网同窗通过。
+可将故障链换为七条 EVM 链中的任一条。默认使用单端点，检查初始双向 ExactIn、ExactOut，断联和单来源恢复期间其余六链的报价，以及新状态目录冷启动后的七链报价。故障链缺少第二端点确认时须拒绝服务。
+
+增加 `--recover-in-place` 并指定新的输出目录，可让故障链使用两个本地端点。双端断联须记录 `RPC_IDENTITY_NO_HEALTHY_PROVIDER`。只恢复主端点后，次端点身份检查须失败，解析器须记录 `FORK_INDEPENDENT_PROVIDER_REQUIRED`。这两个阶段都检查故障链四种报价返回 503。双端恢复时，检查原进程和状态目录、两端身份及固定高度区块头请求、撤销和重新提交后的引用，以及四种报价与 VM 证据的一致性。最后再验证冷启动。`report.json` 中的 `recovery.phases` 记录各阶段进程与端点证据。两个端点共用一份固定高度归档，其他六链按阶段抽检。该结果无法证明提供商独立、跨节点切换或主网同窗通过。
 
 `public-evm-window-test` 默认从 BNB Smart Chain 主网采集正常 Go owner 的启动快照和至少三个连续提交。验收检查同一 generation 内的父块、journal 序号和完整池状态，在第二个公开端点复核首末池状态。封存的 finalized 响应提供首末区块锚点。离线阶段用两个只读本地回放端点按编号解码，在空 Pebble 目录重建 journal，核对两份完整快照、每条记录的编号和状态摘要，以及包含交易事实的 staging 摘要。构建后可用 `python3 -B integration/tools/acceptance/public_evm_window.py --chain polygon --commits 3` 复验其他指定主网。结果记录区块与完整截面摘要，命令退出时清理本次归档和临时库。
 
