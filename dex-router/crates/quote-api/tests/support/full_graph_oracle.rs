@@ -324,7 +324,11 @@ enum Mode {
     Sweep,
     Performance,
     Asymmetric,
+    Load(usize),
 }
+
+#[path = "concurrent_graph.rs"]
+mod concurrent_graph;
 
 fn check_release_defaults() {
     assert!(!cfg!(debug_assertions), "use cargo test --release");
@@ -354,6 +358,20 @@ async fn three_branch_release_performance() {
 async fn three_branch_asymmetric_release() {
     check_release_defaults();
     let output = std::env::var_os("XONE_ASYM_OUTPUT").expect("set XONE_ASYM_OUTPUT");
+    measure_asymmetric(Mode::Asymmetric, output).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 16)]
+#[ignore = "run alone in release mode with XONE_LOAD_WIDTH and a new XONE_LOAD_OUTPUT"]
+async fn three_branch_concurrent_release() {
+    check_release_defaults();
+    let output = std::env::var_os("XONE_LOAD_OUTPUT").expect("set XONE_LOAD_OUTPUT");
+    let width: usize = std::env::var("XONE_LOAD_WIDTH").unwrap().parse().unwrap();
+    assert!(matches!(width, 1 | 4 | 8 | 15 | 16));
+    measure_asymmetric(Mode::Load(width), output).await;
+}
+
+async fn measure_asymmetric(mode: Mode, output: std::ffi::OsString) {
     let pairs = three_branches();
     let cases = [38, 42, 47, 53, 64, 80, 96, 112, 128].map(|amount| (3, amount));
     // Initial reserves are in token0/token1 order; the last edge is
@@ -399,13 +417,15 @@ async fn three_branch_asymmetric_release() {
     let mut rows = Vec::new();
     let mut groups = Vec::new();
     for (name, reserves) in profiles {
-        let (snapshot, mut batch) =
-            run_cases(&pairs, &reserves, &cases, Mode::Asymmetric, true).await;
+        let (snapshot, mut batch) = run_cases(&pairs, &reserves, &cases, mode, true).await;
         assert_eq!(batch.len(), cases.len() * 4);
         for row in &mut batch {
             row["profile"] = json!(name);
         }
-        let stats = distribution(&batch.iter().collect::<Vec<_>>());
+        let mut stats = distribution(&batch.iter().collect::<Vec<_>>());
+        if let Mode::Load(width) = mode {
+            concurrent_graph::summarize(&batch, width, &mut stats);
+        }
         groups.push(json!({"profile":name,"snapshot":snapshot,"summary":stats}));
         rows.extend(batch);
     }
@@ -417,13 +437,22 @@ async fn three_branch_asymmetric_release() {
     let passed = single_ok
         && overall["passed"] == true
         && groups.iter().all(|g| g["summary"]["passed"] == true);
-    let summary = json!({
+    let mut summary = json!({
         "scope":"local sequential in-process FAST HTTP, asymmetric V2 reserves, fresh API per amount",
         "quote_timeout_ms":1500,"quote_ttl_ms":5000,"max_evaluations":1500,
         "single_baseline":"best feasible path, null if none within the source budget",
         "best_plan_format":"ordered [path index, specified amount] pairs, zero-based paths",
         "single_ok":single_ok,"overall":overall,"passed":passed
     });
+    if let Mode::Load(width) = mode {
+        summary["scope"] = json!("local in-process FAST HTTP, one API per reserve profile, synchronized waves, final wave may be partial");
+        summary["width"] = json!(width);
+        summary["quote_concurrency"] = json!(16);
+        summary["total_window_ns"] = json!(groups
+            .iter()
+            .map(|g| g["summary"]["window_ns"].as_u64().unwrap())
+            .sum::<u64>());
+    }
     serde_json::to_writer(
         std::fs::File::create_new(output).unwrap(),
         &json!({"summary":summary,"profiles":groups,"rows":rows}),
@@ -437,14 +466,37 @@ async fn three_branch_asymmetric_release() {
     assert!(passed, "{summary}");
 }
 
-async fn measure_http(api: &Api, uri: &str, req: &Value) -> (Value, u64, u16) {
-    use super::{to_bytes, ServiceExt};
-    let handler = api.handler();
-    let request = Request::post(uri)
+fn quote_request(from: u8, to: u8, total: u64, out: bool) -> (&'static str, Value) {
+    let mut req = json!({
+        "chainKey":"evm:31337", "sellToken":address(from), "buyToken":address(to),
+        "caller":address(51), "recipient":address(52), "verification":"FAST",
+        "slippageBps":0, "constraints":{"maxHops":3}
+    });
+    let uri = if out {
+        req["kind"] = json!("EXACT_OUT");
+        req["buyAmount"] = json!(total.to_string());
+        req["maxSellAmount"] = json!("1000");
+        "/v1/quote-exact-out"
+    } else {
+        req["kind"] = json!("EXACT_IN");
+        req["sellAmount"] = json!(total.to_string());
+        "/v1/quote"
+    };
+    (uri, req)
+}
+
+fn http_request(api: &Api, uri: &str, req: &Value) -> Request<Body> {
+    Request::post(uri)
         .header("authorization", format!("Bearer {}", api.config.token))
         .header("content-type", "application/json")
         .body(Body::from(req.to_string()))
-        .unwrap();
+        .unwrap()
+}
+
+async fn measure_http(api: &Api, uri: &str, req: &Value) -> (Value, u64, u16) {
+    use super::{to_bytes, ServiceExt};
+    let handler = api.handler();
+    let request = http_request(api, uri, req);
     let start = std::time::Instant::now();
     let response = handler.oneshot(request).await.unwrap();
     let status = response.status().as_u16();
@@ -622,7 +674,10 @@ async fn run_cases(
 ) -> (Snapshot, Vec<Value>) {
     assert_eq!(initial.len(), pairs.len());
     let sweep = mode != Mode::Fixed;
-    let performance = matches!(mode, Mode::Performance | Mode::Asymmetric);
+    let asymmetric = matches!(mode, Mode::Asymmetric | Mode::Load(_));
+    let performance = mode == Mode::Performance || asymmetric;
+    let mut shared = None;
+    let mut responses = std::collections::VecDeque::new();
     let branches = (pairs.len() - 1) / 2;
     let mut used_all = false;
     let mut records = Vec::new();
@@ -671,8 +726,21 @@ async fn run_cases(
             api.replica.install_baseline(bank.clone()).unwrap();
             api
         });
-        let api = Api::new(cfg).unwrap();
-        api.replica.install_baseline(bank.clone()).unwrap();
+        let make_api = || {
+            let api = Api::new(cfg).unwrap();
+            api.replica.install_baseline(bank.clone()).unwrap();
+            api
+        };
+        let api = if let Mode::Load(width) = mode {
+            if shared.is_none() {
+                let api = make_api();
+                responses = concurrent_graph::measure(&api, cases, width).await;
+                shared = Some(api);
+            }
+            shared.as_ref().unwrap().clone()
+        } else {
+            make_api()
+        };
         for (from, to) in [(31, 35), (35, 31)] {
             let mut paths = Vec::new();
             enumerate(
@@ -685,22 +753,14 @@ async fn run_cases(
             );
             assert_eq!(paths.len(), branches);
             for out in [false, true] {
-                let mut req = json!({
-                    "chainKey":"evm:31337", "sellToken":address(from), "buyToken":address(to),
-                    "caller":address(51), "recipient":address(52), "verification":"FAST",
-                    "slippageBps":0, "constraints":{"maxHops":3}
-                });
-                let uri = if out {
-                    req["kind"] = json!("EXACT_OUT");
-                    req["buyAmount"] = json!(total.to_string());
-                    req["maxSellAmount"] = json!("1000");
-                    "/v1/quote-exact-out"
-                } else {
-                    req["kind"] = json!("EXACT_IN");
-                    req["sellAmount"] = json!(total.to_string());
-                    "/v1/quote"
-                };
-                let (q, elapsed_ns, status) = if performance {
+                let (uri, req) = quote_request(from, to, total, out);
+                let mut timing = None;
+                let (q, elapsed_ns, status) = if matches!(mode, Mode::Load(_)) {
+                    let response = responses.pop_front().unwrap();
+                    assert_eq!(response.request, req);
+                    timing = Some(response.timing);
+                    (response.quote, response.elapsed_ns, response.status)
+                } else if performance {
                     measure_http(&api, uri, &req).await
                 } else {
                     let (q, us) = timed_quote(&api, uri, &req).await;
@@ -712,8 +772,11 @@ async fn run_cases(
                 if performance {
                     records.push(json!({"from":from,"to":to,"total":total,"request":req,"quote":q,
                                         "status":status,"elapsed_ns":elapsed_ns,"best":best.to_string(),"plans":plans}));
-                    if mode == Mode::Asymmetric {
+                    if asymmetric {
                         let row = records.last_mut().unwrap();
+                        if let Some(timing) = timing {
+                            row["timing"] = timing;
+                        }
                         row["paths"] = json!(paths);
                         row["best_plan"] = json!(oracle.plan);
                         row["single"] = json!(oracle.single.map(|(value, index)| {
@@ -748,7 +811,7 @@ async fn run_cases(
                     req["kind"]
                 );
                 let quality = &q["quality"];
-                if mode == Mode::Asymmetric {
+                if asymmetric {
                     let row = records.last_mut().unwrap();
                     row["gap_atoms"] = json!(gap);
                     row["evaluations"] = quality["allocationSearch"]["evaluations"].clone();
@@ -918,6 +981,7 @@ async fn run_cases(
             }
         }
     }
+    assert!(responses.is_empty());
     if !sweep {
         assert!(used_all, "no quote exercised every shared branch");
     }

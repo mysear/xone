@@ -44,7 +44,7 @@ pub fn with_traversal_deadline<T>(deadline: Instant, calculate: impl FnOnce() ->
         let previous = current.get();
         let _restore = RestoreDeadline(previous);
         current.set(Some(previous.map_or(deadline, |outer| outer.min(deadline))));
-        calculate()
+        crate::v2_complete::with_swap_cache(calculate)
     })
 }
 

@@ -295,13 +295,7 @@ pub fn quote_exact_out(pool: &Pool, output: &Amount, zero: bool) -> Result<Exact
     if pool.protocol != v2_swap::PROFILE && !pool.has_pancake_v2_swap() {
         return Err(err("EXACT_OUT_PROTOCOL_UNSUPPORTED"));
     }
-    let source = pool
-        .v2
-        .as_ref()
-        .and_then(|s| s.swap.as_ref())
-        .ok_or_else(|| err("V2_SWAP_STATE_REQUIRED"))?;
-    let settled =
-        crate::v2_complete::quote_exact_out(pool, output, zero, source.bank_unix_timestamp)?;
+    let settled = crate::v2_complete::quote_bank_exact_out(pool, output, zero)?;
     Ok(ExactOutSwap {
         amount_in: settled.consumed_in,
         amount_out: settled.amount_out,

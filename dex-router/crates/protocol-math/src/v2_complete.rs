@@ -10,7 +10,9 @@ use xone_domain::{
     Amount, Pool, Result,
 };
 
+mod memo;
 mod receipt;
+pub(crate) use memo::with_swap_cache;
 pub use receipt::validate_parent_receipts;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -201,7 +203,24 @@ pub fn quote_transition(
     )
 }
 pub fn quote_exact_in(pool: &Pool, input: &Amount, zero_for_one: bool) -> Result<Swap> {
-    quote_exact_in_with_clock(pool, input, zero_for_one, None)
+    memo::settle(pool, input, zero_for_one, memo::Kind::ExactIn, || {
+        quote_exact_in_with_clock(pool, input, zero_for_one, None)
+    })
+}
+
+pub(crate) fn quote_bank_exact_out(
+    pool: &Pool,
+    output: &Amount,
+    zero_for_one: bool,
+) -> Result<Swap> {
+    let source = pool
+        .v2
+        .as_ref()
+        .and_then(|s| s.swap.as_ref())
+        .ok_or_else(|| err("V2_SWAP_STATE_REQUIRED"))?;
+    memo::settle(pool, output, zero_for_one, memo::Kind::ExactOut, || {
+        quote_exact_out(pool, output, zero_for_one, source.bank_unix_timestamp)
+    })
 }
 
 pub fn quote_exact_in_at(
