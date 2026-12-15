@@ -990,7 +990,7 @@ Raydium CLMM 的参考数据按 Static、Token Fee、Bitmap、Seed、Dynamic 顺
 
 七链共享进程可运行 `python3 -B integration/tools/acceptance/public_rpc_smoke.py --go-binary "$PARSER" --evm-replay --shared-owner`。各链首次可读时并行核对同高度状态，在同一临时卷用硬链接保留当时可见的全部已封存原件，待解析器退出后再严格回放。若启动重试时同一来源给相同请求返回不同结果，包括移动的 finalized 标签，本次回放失败。
 
-七链固定高度 V3 故障测试需要已生成的七个 V3 报告及其引用的原件。`REPORTS` 为包含各部署子目录的报告目录，其上一级须有 `fixed_evm_capability_grid.json` 和 `matrix.json.evidence/v3.json`。以下命令使用本机构建的 Go 解析器和 Router，输出目录必须尚不存在。
+七链固定高度 V3 故障测试需要已生成的七个 V3 报告及其引用的原件。`REPORTS` 为包含各部署子目录的报告目录，其上一级须有 `fixed_evm_capability_grid.json` 和 `matrix.json.evidence/v3.json`。仅当后者不存在时，改读 `final-matrix.json.evidence/v3.json`，仍核对网格摘要和 VM 证据。以下命令使用本机构建的 Go 解析器和 Router，输出目录必须尚不存在。
 
 ```sh
 python3 -B integration/tools/acceptance/shared_evm_replay.py \
@@ -1003,6 +1003,8 @@ python3 -B integration/tools/acceptance/shared_evm_replay.py \
 增加 `--recover-in-place` 并指定新的输出目录，可让故障链使用两个本地端点。双端断联须记录 `RPC_IDENTITY_NO_HEALTHY_PROVIDER`。只恢复主端点后，次端点身份检查须失败，解析器须记录 `FORK_INDEPENDENT_PROVIDER_REQUIRED`。这两个阶段都检查故障链四种报价返回 503。双端恢复时，检查原进程和状态目录、两端身份及固定高度区块头请求、撤销和重新提交后的引用，以及四种报价与 VM 证据的一致性。最后再验证冷启动。`report.json` 中的 `recovery.phases` 记录各阶段进程与端点证据。两个端点共用一份固定高度归档，其他六链按阶段抽检。该结果无法证明提供商独立、跨节点切换或主网同窗通过。
 
 同时增加 `--recover-in-place --rebuild-replica` 可验收两个 Router 进程独立读取同一 Go 解析器的七链基线。故障链断联后两台均须拒绝旧报价，随后停止第二台。原进程双端恢复后，从新空目录启动替代副本。测试中继暂缓交付解析器的基线响应，此时替代副本须拒绝故障链四种报价，健康副本须立即通过七链 28 种报价。放行后，两台各复验 28 种报价及七链快照引用。结果见 `report.json` 的 `replica`，独立日志见 `replica-original/` 和 `replica-rebuilt/`。这是同机 HTTP 开发日志测试，Kafka 消费与跨故障域切换须另验。
+
+八链联验在上述单 Router 命令中增加 `--recover-in-place --solana-parser "$RUST_PARSER" --solana-case cpmm`，可将 `cpmm` 换为 `clmm` 或 `orca`，每次使用新输出目录。此模式与 `--rebuild-replica` 互斥。需准备 2026-11-28 的 Solana 回采目录和原生复算依赖，具体路径见 [shared_solana_case.py](tools/acceptance/shared_solana_case.py)。Router 同时读取 Go 和 Rust 两个解析器的日志。初始、双端断联、单端恢复、双端恢复及冷启动各阶段，都要求八条链的客户端报价请求有共同在途时间，见 `report.json` 的 `joint.windows`。复算耗时单列。联合模式使用 1500 毫秒报价超时和 5000 毫秒有效期。历史状态允许离线回放，不能据此判定主网新鲜度或持续负载下的性能。
 
 `public-evm-window-test` 默认从 BNB Smart Chain 主网采集正常 Go owner 的启动快照和至少三个连续提交。验收检查同一 generation 内的父块、journal 序号和完整池状态，在第二个公开端点复核首末池状态。封存的 finalized 响应提供首末区块锚点。离线阶段用两个只读本地回放端点按编号解码，在空 Pebble 目录重建 journal，核对两份完整快照、每条记录的编号和状态摘要，以及包含交易事实的 staging 摘要。构建后可用 `python3 -B integration/tools/acceptance/public_evm_window.py --chain polygon --commits 3` 复验其他指定主网。结果记录区块与完整截面摘要，命令退出时清理本次归档和临时库。
 

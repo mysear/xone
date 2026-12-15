@@ -170,6 +170,43 @@ class SharedEVMReplayTest(unittest.TestCase):
                 replay.main()
             self.assertIn('--rebuild-replica requires --recover-in-place', err.getvalue())
 
+    def test_joint_replay_requires_single_router_recovery_and_paired_options(self):
+        argv = ['replay', '--go-parser', 'p', '--router', 'r', '--reports', 'reports', '--out', 'out']
+        joint = ['--solana-parser', 'rust', '--solana-case', 'clmm']
+        for flags, message in [(joint[:2], 'specified together'), (joint[2:], 'specified together'),
+                               (joint, 'requires --recover-in-place'),
+                               (joint + ['--recover-in-place', '--rebuild-replica'], 'single Router')]:
+            with self.subTest(flags=flags), patch.object(sys, 'argv', argv + flags), \
+                    patch.object(sys, 'stderr', io.StringIO()) as err:
+                with self.assertRaises(SystemExit):
+                    replay.main()
+                self.assertIn(message, err.getvalue())
+
+    def test_joint_window_excludes_gaps_and_includes_rejected_requests(self):
+        observations = {key: dict(ready=True, rows=[dict(started_ns=1, finished_ns=10)])
+                        for key in replay.CHAINS}
+        observations['solana'] = dict(ready=True, rows=[dict(started_ns=1, finished_ns=3),
+                                                        dict(started_ns=6, finished_ns=12)])
+        rejection = dict(started_ns=3, finished_ns=6)
+        observations['evm:1'] = dict(ready=False, rejected=[rejection])
+        with self.assertRaisesRegex(ValueError, 'NO_COMMON_QUOTE_WINDOW'):
+            replay.common_window(observations)
+        rejection.update(finished_ns=9)
+        self.assertEqual(replay.common_window(observations), dict(started_ns=6, finished_ns=9, elapsed_ns=3))
+
+    def test_quote_gate_after_readiness_before_http(self):
+        with patch.object(replay, 'read_http', side_effect=self.replies) as read:
+            starts = []
+            rows = replay.grid_check(self.case, self.baseline, self.status, 'router', 'token',
+                                     before_quotes=lambda: starts.append(read.call_count))
+            self.assertEqual(starts, [0])
+        with patch.object(replay, 'read_http', return_value=self.unavailable) as read:
+            rejected = replay.check_rejection(self.case, 'parser', 'router', 'token',
+                                              before_quotes=lambda: starts.append(read.call_count))
+            self.assertEqual(starts, [0, 2])
+        for row in rows + rejected['rejected']:
+            self.assertEqual(row['elapsed_ns'], row['finished_ns'] - row['started_ns'])
+
     def test_initial_outage_waits_then_checks_all_four_quotes(self):
         responses = [dict(status=200)] * 2 + [self.unavailable] * 6
         with patch.object(replay, 'read_http', side_effect=responses) as read, patch.object(replay.time, 'sleep'):

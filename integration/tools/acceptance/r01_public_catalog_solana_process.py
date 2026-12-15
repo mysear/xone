@@ -402,7 +402,8 @@ def check_grid_estimate(request, quote, reference, pool, protocol, program, a_to
     return {'native_amount_out': swap['net_recipient_raw_delta']}
 
 
-def quote_grid_rows(fixture, baseline, forward, catalog, *, status, bound_grid, recorded=None, router_url=None, token=None):
+def quote_grid_rows(fixture, baseline, forward, catalog, *, status, bound_grid, recorded=None, router_url=None,
+                    token=None, profile='solana', quote_http=None, forward_elapsed_ns=None, prior_quotes=None):
     """Use a fixed request inventory for both normal HTTP and retained-body replay."""
     pool = fixture.manifest['pool']
     reference = baseline['reference']
@@ -428,7 +429,8 @@ def quote_grid_rows(fixture, baseline, forward, catalog, *, status, bound_grid, 
         for index, a_to_b in enumerate((True, False)):
             request = quote_grid_request(pool, a_to_b, exact_out)
             if recorded is None:
-                row = {'request': request, 'response': read_http(router_url + endpoint, token, request, timeout=15)}
+                row = {'request': request, 'response': (quote_http or read_http)(
+                    router_url + endpoint, token, request, timeout=15)}
             else:
                 row = recorded[key][index]
                 require(canonical_json_digest(row['request']) == canonical_json_digest(request)
@@ -442,8 +444,15 @@ def quote_grid_rows(fixture, baseline, forward, catalog, *, status, bound_grid, 
                     and protocol_view in (None, bindings[adapter]), 'grid-protocol-view')
             protocol_view = bindings[adapter]
             # verify_saved_execution has already re-executed the forward ExactIn.
-            native = forward if a_to_b and not exact_out else run_native(
-                fixture.manifest, amount=1000000, a_to_b=a_to_b, exact_out=15000 if exact_out else None, catalog=catalog)
+            if a_to_b and not exact_out:
+                native, elapsed = forward, forward_elapsed_ns
+            else:
+                start = time.monotonic_ns()
+                native = run_native(fixture.manifest, amount=1000000, a_to_b=a_to_b,
+                                    exact_out=15000 if exact_out else None, catalog=catalog)
+                elapsed = time.monotonic_ns() - start
+            if recorded is None and forward_elapsed_ns is not None:
+                row['native_elapsed_ns'] = elapsed
             expected = check_grid_estimate(request, quote, reference, pool, protocol,
                                            fixture.manifest['catalog_row']['address'], a_to_b, native)
             if recorded is not None:
@@ -454,10 +463,13 @@ def quote_grid_rows(fixture, baseline, forward, catalog, *, status, bound_grid, 
             if bound_grid:
                 from solana_bound_grid import check_bound_cell
                 if recorded is None:
-                    row['bound'] = check_bound_cell(fixture, native, request, quote, router_url=router_url, token=token)
+                    row['bound'] = check_bound_cell(fixture, native, request, quote, router_url=router_url,
+                                                    token=token, profile=profile, quote_http=quote_http,
+                                                    prior_quotes=prior_quotes)
                 else:
                     require(isinstance(row['bound'], dict), 'grid-bound-cell-missing')
-                    check_bound_cell(fixture, native, request, quote, recorded=row['bound'])
+                    check_bound_cell(fixture, native, request, quote, recorded=row['bound'], profile=profile,
+                                     prior_quotes=prior_quotes)
             rows[key].append(row)
     return rows
 

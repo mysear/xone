@@ -38,10 +38,10 @@ BASE_LIMITED_LIMITS = 'ab13d28ac1f5156959f85fd322555051a9f8c29a0e4ae0177eddf5c03
 
 def verify_search_policy(req, q, *, profile='grid'):
     """Check the fixed search policy even on address-free estimates lacking a request hash."""
-    fingerprints = dict(grid=GRID_LIMITS, process=PROCESS_LIMITS, solana=PROCESS_LIMITS,
+    fingerprints = dict(grid=GRID_LIMITS, process=PROCESS_LIMITS, solana=PROCESS_LIMITS, solana_joint=PROCESS_LIMITS,
                         base_split=BASE_SPLIT_LIMITS, base_limited=BASE_LIMITED_LIMITS)
     _require(profile in fingerprints, 'unknown search profile')
-    if profile == 'solana':
+    if profile in ('solana', 'solana_joint'):
         _require(req['chainKey'] == q['chainKey'] == 'solana:mainnet-beta', 'Solana archive chain')
     _require(req['kind'] in ('EXACT_IN', 'EXACT_OUT') and q['kind'] == req['kind'], 'quote direction')
     limits = q['searchPolicyLimits']
@@ -69,6 +69,12 @@ def verify_search_policy(req, q, *, profile='grid'):
     strategy = reverse if req['kind'] == 'EXACT_OUT' else forward
     base = dict(limits)
     del base['policyVersion']
+    if profile == 'solana_joint':
+        # The shared Router uses a shorter deadline. Normalize the fingerprint
+        # copy only, keeping the actual limits for the policy hash below.
+        _require(type(base.get('quoteTimeoutMs')) is int and base['quoteTimeoutMs'] == 1500,
+                 'joint Solana timeout')
+        base['quoteTimeoutMs'] = 10000
     audit_bounded_search(q)
     if revision >= 215:
         del base['sharedTripleReserveSeeds']

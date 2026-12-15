@@ -3,7 +3,7 @@ import re
 
 from bank_grid_parity import amounts, bind_plan, canonical
 from grid_commitment import verify_search_policy
-from r01_public_catalog_solana_process import CHAIN, SPECS, read_http, recorded_http_body
+from r01_public_catalog_solana_process import CHAIN, FRESHNESS, SPECS, read_http, recorded_http_body
 from r01_public_catalog_solana_rebuild import VerificationError, require
 
 
@@ -45,10 +45,29 @@ def _verify_binding(q, req, protocol, pool_id):
     require(q['quoteId'] == ('xo-' if out else '') + canonical(identity), 'bound-grid-quote-id')
 
 
-def _verify_plan(fixture, native, req, estimate, q, evidence):
+def _verify_cached_quote(q, evidence, profile, prior_quotes=None):
     require(evidence['expired'] is False and evidence['snapshot_valid'] is True
-            and evidence['price_current'] is True and canonical(evidence['quote']) == canonical(q),
+            and evidence['price_current'] is True,
             'bound-grid-cached-quote')
+    original = evidence['quote']
+    if profile == 'solana_joint':
+        # Repeated requests refresh the returned age while preserving the
+        # first published evidence for the same ID. All other fields are pinned.
+        first, current = original['stateAgeMs'], q['stateAgeMs']
+        timestamp = original['snapshotRef']['block']['timestamp_ms']
+        expires = original['validity']['expiresAtMs']
+        require(all(type(value) is int for value in (first, current, timestamp, expires))
+                and 0 <= first <= current <= FRESHNESS and 0 < timestamp <= timestamp + current < expires,
+                'bound-grid-cached-age')
+        if prior_quotes is not None and q['quoteId'] in prior_quotes:
+            pin, last_age = prior_quotes[q['quoteId']]
+            require(canonical(original) == pin and last_age <= current, 'bound-grid-cache-pin')
+            original = dict(original, stateAgeMs=current)
+    require(canonical(original) == canonical(q), 'bound-grid-cached-quote')
+
+
+def _verify_plan(fixture, native, req, estimate, q, evidence, *, profile='solana', prior_quotes=None):
+    _verify_cached_quote(q, evidence, profile, prior_quotes)
     require(q.get('estimateOnly', False) is False and estimate['estimateOnly'] is True
             and q['verification']['level'] == 'INDICATIVE' and q['verification']['success'] is False
             and q['chainKey'] == req['chainKey'] == CHAIN and q['kind'] == req['kind'],
@@ -56,7 +75,7 @@ def _verify_plan(fixture, native, req, estimate, q, evidence):
     # Reconstruct each policy, including the effective limits disclosed for
     # this request. Matching two unverified hashes cannot establish those limits.
     for response in (q, estimate):
-        verify_search_policy(req, response, profile='solana')
+        verify_search_policy(req, response, profile=profile)
     # Bound quotes need not repeat the execution binding's mint pair at the
     # top level. When present, those fields must agree with the fixed request.
     for key in ('sellToken', 'buyToken'):
@@ -95,14 +114,16 @@ def _verify_plan(fixture, native, req, estimate, q, evidence):
     _verify_binding(q, req, protocol, pool['pool'])
 
 
-def check_bound_cell(fixture, native, request, estimate, *, router_url=None, token=None, recorded=None):
+def check_bound_cell(fixture, native, request, estimate, *, router_url=None, token=None, recorded=None,
+                     profile='solana', quote_http=None, prior_quotes=None):
     """Bind one prevalidated address-free cell to its native payer and distinct recipient."""
+    require(profile in ('solana', 'solana_joint'), 'bound-grid-profile')
     req = dict(request, caller=native['payer'], recipient=native['recipient'])
     require(req['caller'] and req['recipient'] and req['caller'] != req['recipient'], 'bound-grid-addresses')
     if recorded is None:
         require(router_url and token, 'bound-grid-missing-record')
         endpoint = '/v1/quote-exact-out' if req['kind'] == 'EXACT_OUT' else '/v1/quote'
-        response = read_http(router_url + endpoint, token, req, timeout=15)
+        response = (quote_http or read_http)(router_url + endpoint, token, req, timeout=15)
         require(response['http_status'] == 200, f'bound-grid-quote-failed:{fixture.label}:{response.get("body")}')
         quote_id = response['body']['quoteId']
         require(re.fullmatch(r'(?:xo-)?[0-9a-f]{64}', quote_id), 'bound-grid-invalid-quote-id')
@@ -112,7 +133,13 @@ def check_bound_cell(fixture, native, request, estimate, *, router_url=None, tok
         require(canonical(recorded['request']) == canonical(req), 'bound-grid-request')
         quote = recorded_http_body(recorded['response'])
         proof = recorded_http_body(recorded['evidence'])
-        _verify_plan(fixture, native, req, estimate, quote, proof)
+        if profile == 'solana_joint':
+            timing = recorded['response']['timing']
+            start, end = timing['requested_ms'], timing['received_ms']
+            timestamp, age = quote['snapshotRef']['block']['timestamp_ms'], quote['stateAgeMs']
+            require(all(type(v) is int for v in (start, end, timestamp, age))
+                    and start <= timestamp + age <= end, 'bound-grid-response-age')
+        _verify_plan(fixture, native, req, estimate, quote, proof, profile=profile, prior_quotes=prior_quotes)
     except VerificationError:
         raise
     except (KeyError, TypeError, IndexError, AttributeError, ValueError) as error:

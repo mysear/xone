@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Replay seven pinned V3 archives in one Go owner and one Router, with a chain outage."""
+"""Replay seven pinned V3 archives and optionally one Solana archive through one Router."""
 import argparse
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 import hashlib
@@ -24,6 +24,9 @@ from r01_public_catalog_evm_process import captured_calls, free_port, read_http
 
 CHAINS = ('evm:1', 'evm:56', 'evm:10', 'evm:137', 'evm:8453', 'evm:42161', 'evm:43114')
 OUTAGE = 'CONTROLLED_SOURCE_OUTAGE'
+FIXED_AGE_MS = 315360000000
+JOINT_TIMEOUT_MS = 1500
+JOINT_TTL_MS = 5000
 
 
 class Source(StageFixedRPC):
@@ -41,7 +44,10 @@ class Source(StageFixedRPC):
 
 def inputs(reports, dual_chain=None):
     grid, grid_hash = read(reports.parent / 'fixed_evm_capability_grid.json')
-    oracle, oracle_hash = read(reports.parent / 'matrix.json.evidence/v3.json')
+    oracle_path = reports.parent / 'matrix.json.evidence/v3.json'
+    if not oracle_path.exists():
+        oracle_path = reports.parent / 'final-matrix.json.evidence/v3.json'
+    oracle, oracle_hash = read(oracle_path)
     require(not oracle['errors'] and oracle['grid_sha256'] == grid_hash, 'VM_GRID_BINDING')
     cases = {}
     for entry in DEPLOYMENTS:
@@ -82,11 +88,11 @@ def inputs(reports, dual_chain=None):
                 cases[key]['rows'].append((request, proof))
         require(not recorded and len(cases[key]['rows']) == 4, 'VM_COVERAGE:' + key)
     require(set(cases) == set(CHAINS), 'SEVEN_CHAIN_SCOPE')
-    return cases, dict(grid=grid_hash, oracle=oracle_hash)
+    return cases, dict(grid=grid_hash, oracle=oracle_hash, oracle_path=str(oracle_path.relative_to(reports.parent)))
 
 
 @contextmanager
-def service(binary, name, chains, root, out, token, parser=None, *, instance=None):
+def service(binary, name, chains, root, out, token, parser=None, *, instance=None, solana=None):
     directory = root / name
     cfg = config_for(name, directory, token, free_port())
     cfg['service']['mode'] = 'rpc'
@@ -97,11 +103,19 @@ def service(binary, name, chains, root, out, token, parser=None, *, instance=Non
     cfg['journal'].update(transport='http-development', source_urls=[parser or url],
                           poll_interval_ms=250, request_timeout_ms=10000, max_payload_bytes=16 << 20)
     if parser:
+        if solana:
+            require(parser != solana.url, 'SHARED_PARSER_ENDPOINT')
+            cfg['chains'].append(deepcopy(solana.chain))
+            urls = [parser, solana.url]
+            cfg['journal'].update(source_urls=urls, source_auth_tokens=dict.fromkeys(urls, token),
+                                  request_timeout_ms=15000, max_payload_bytes=32 << 20)
+            cfg['startup']['max_baseline_age_ms'] = FIXED_AGE_MS
         for chain in cfg['chains']:
             chain.update(rpc_urls=[], pools=[])
         cfg['routing'].update(max_hops=1, max_splits=1, max_state_age_ms=cfg['startup']['max_baseline_age_ms'],
-                              quote_ttl_ms=60000, route_activation_cost='0')
-        cfg['api'].update(quote_timeout_ms=10000, quote_concurrency=len(chains))
+                              quote_ttl_ms=JOINT_TTL_MS if solana else 60000, route_activation_cost='0')
+        cfg['api'].update(quote_timeout_ms=JOINT_TIMEOUT_MS if solana else 10000,
+                          quote_concurrency=len(cfg['chains']))
     path = save_config(directory / 'config', cfg)
     with (out / (name + '.log')).open('xb') as log:
         proc = subprocess.Popen([binary, '--config', path], cwd=ROOT / name, stdout=log, stderr=subprocess.STDOUT)
@@ -132,7 +146,14 @@ def quote_reply(router, token, request):
     return read_http(router + path, token, request)
 
 
-def check_rejection(case, parser, router, token, *, wait_for_outage=False):
+def timed_quote(router, token, request):
+    started = time.monotonic_ns()
+    reply = quote_reply(router, token, request)
+    finished = time.monotonic_ns()
+    return reply, dict(started_ns=started, finished_ns=finished, elapsed_ns=finished - started)
+
+
+def check_rejection(case, parser, router, token, *, wait_for_outage=False, before_quotes=None):
     key = case['baseline']['reference']['block']['chain_key']
     path = '/internal/chains/' + key
     deadline = time.monotonic() + 60
@@ -146,37 +167,52 @@ def check_rejection(case, parser, router, token, *, wait_for_outage=False):
         require(wait_for_outage and time.monotonic() < deadline,
                 f'EXPECTED_REJECTION:{key} parser={baseline["status"]} router={state["status"]}')
         time.sleep(.25)
-    return rejected_quotes(case, router, token)
+    return rejected_quotes(case, router, token, before_quotes=before_quotes)
 
 
-def rejected_quotes(case, router, token):
+def rejected_quotes(case, router, token, *, before_quotes=None):
     key = case['baseline']['reference']['block']['chain_key']
     rejected = []
+    if before_quotes:
+        before_quotes()
     for request, _ in case['rows']:
-        reply = quote_reply(router, token, request)
+        reply, timing = timed_quote(router, token, request)
         require(reply['status'] == 503 and reply['body']['error'] == 'CHAIN_NOT_READY',
                 f'STALE_QUOTE_ACCEPTED:{key}:{request["kind"]}:{request["sellToken"]}')
-        rejected.append(dict(kind=request['kind'], sell_token=request['sellToken'], reply=reply))
+        rejected.append(dict(kind=request['kind'], sell_token=request['sellToken'], reply=reply, **timing))
     require(len({(r['kind'], r['sell_token']) for r in rejected}) == 4, 'REJECTION_COVERAGE')
     return dict(ready=False, rejected=rejected)
 
 
-def grid_check(case, baseline, status, router, token):
+def grid_check(case, baseline, status, router, token, *, before_quotes=None):
     ref = baseline['reference']
     key = ref['block']['chain_key']
     require(baseline == case['baseline'], 'ARCHIVED_BASELINE_MISMATCH:' + key)
     rows = []
+    if before_quotes:
+        before_quotes()
     for request, proof in case['rows']:
-        reply = quote_reply(router, token, request)
+        reply, timing = timed_quote(router, token, request)
         require(reply['status'] == 200, f'QUOTE:{key}:{reply}')
         quote = reply['body']
         require(quote['quoteViewId'] == status['quote_view_id'] and quote['graphVersion'] == status['graph_version']
                 and quote['executionBindingHash'] and quote['planHash'] and quote['quoteId']
                 and quote['verification']['level'] == 'INDICATIVE', 'QUOTE_IDENTITY:' + key)
         result = check_amounts(request, reply, case['sample'], proof)
-        rows.append(dict(result, quote_id=quote['quoteId'], plan_hash=quote['planHash']))
+        rows.append(dict(result, quote_id=quote['quoteId'], plan_hash=quote['planHash'], **timing))
     require({(r['kind'], r['zero_for_one']) for r in rows} == set(QUOTE_DIRECTIONS), 'QUOTE_DIRECTIONS')
     return rows
+
+
+def common_window(observations):
+    # Only count simultaneous HTTP requests, excluding gaps between cells and VM work.
+    groups = [obs['rows'] if obs['ready'] else obs['rejected'] for obs in observations.values()]
+    for start in sorted({row['started_ns'] for rows in groups for row in rows}):
+        finish = min(max((r['finished_ns'] for r in rows if r['started_ns'] <= start), default=0)
+                     for rows in groups)
+        if finish > start:
+            return dict(started_ns=start, finished_ns=finish, elapsed_ns=finish - start)
+    raise ValueError('NO_COMMON_QUOTE_WINDOW')
 
 
 def recovery_case(case):
@@ -297,10 +333,15 @@ def replay(cases, args):
             processes = stack.enter_context(ExitStack())
             root = Path(processes.enter_context(tempfile.TemporaryDirectory(prefix='xone-shared-evm-')))
             parser, owner = processes.enter_context(service(args.go_parser, 'chain-parser-go', chains, root, out, token))
-            router, consumer = processes.enter_context(service(args.router, 'dex-router', chains, root, out, token, parser))
-            return processes, parser, owner, router, consumer, root
+            solana = None
+            if args.solana_parser:
+                from shared_solana_case import solana_case
+                solana = processes.enter_context(solana_case(args.solana_parser, args.solana_case, root, out, token))
+            router, consumer = processes.enter_context(service(
+                args.router, 'dex-router', chains, root, out, token, parser, solana=solana))
+            return processes, parser, owner, router, consumer, root, solana
 
-        processes, parser, owner, router, consumer, root = start(args.out)
+        processes, parser, owner, router, consumer, root, solana = start(args.out)
 
         def start_peer(lifetime, label, source_url):
             out = args.out / label
@@ -314,14 +355,21 @@ def replay(cases, args):
                             started_empty=True, instance=label, log=label + '/dex-router.log')
             return (endpoint, proc), identity
 
-        def observe(key, phase, peer=None, *, immediate=False):
+        def observe(key, phase, peer=None, *, immediate=False, before_quotes=None):
             endpoint, proc = peer or (router, consumer)
+            if solana and key == solana.chain['key']:
+                if phase in ('initial', 'cold_restart'):
+                    solana.ready(endpoint)
+                row = solana.observe(endpoint, before_quotes=before_quotes)
+                require(row['ready'] and row['parser_pid'] == solana.pid and len(row['rows']) == 4,
+                        'SOLANA_OBSERVATION:' + phase)
+                return row
             path = '/internal/chains/' + key
             deadline = time.monotonic() + 60
             while True:
                 require(owner.poll() is None and proc.poll() is None, 'PROCESS_EXIT:' + key)
                 if phase in ('offline', 'single_source') and key == fault:
-                    return check_rejection(cases[key], parser, endpoint, token)
+                    return check_rejection(cases[key], parser, endpoint, token, before_quotes=before_quotes)
                 baseline = read_http(parser + path + '/baseline', token)
                 state = read_http(endpoint + path + '/status', token)
                 if baseline['status'] == state['status'] == 200 and state['body']['ready']:
@@ -334,11 +382,29 @@ def replay(cases, args):
             require(status['scope_pool_count'] == 1 and status['chain_key'] == key, 'ROUTER_SCOPE')
             case = recovery_case(cases[key]) if phase == 'recovered' and key == fault else cases[key]
             return dict(ready=True, reference=status['snapshot_ref'], view=status['quote_view_id'],
-                        rows=grid_check(case, baseline['body'], status, endpoint, token))
+                        rows=grid_check(case, baseline['body'], status, endpoint, token, before_quotes=before_quotes))
 
         result = dict(owner_pid=owner.pid, router_pid=consumer.pid, fault_chain=fault)
-        with ThreadPoolExecutor(max_workers=len(cases)) as pool:
+        scope = CHAINS
+        if solana:
+            scope += (solana.chain['key'],)
+            require(len(set(scope)) == 8, 'JOINT_SCOPE')
+            result['joint'] = dict(solana_case=args.solana_case, solana_pid=solana.pid,
+                                   quote_timeout_ms=JOINT_TIMEOUT_MS, quote_ttl_ms=JOINT_TTL_MS,
+                                   fixed_archive_max_age_ms=FIXED_AGE_MS, windows={})
+        with ThreadPoolExecutor(max_workers=len(scope)) as pool:
             def observe_all(stage, peer=None, *, immediate=False):
+                if solana:
+                    gate = threading.Barrier(len(scope), timeout=90)
+                    jobs = {k: pool.submit(observe, k, stage, before_quotes=gate.wait) for k in scope}
+                    try:
+                        for job in as_completed(jobs.values()):
+                            job.result()
+                    finally:
+                        gate.abort()
+                    observations = {key: job.result() for key, job in jobs.items()}
+                    result['joint']['windows'][stage] = common_window(observations)
+                    return observations
                 return dict(zip(CHAINS, pool.map(lambda key: observe(key, stage, peer, immediate=immediate), CHAINS)))
 
             if args.rebuild_replica:
@@ -378,7 +444,11 @@ def replay(cases, args):
                     processes.close()
                     cold = args.out / phase
                     cold.mkdir()
-                    processes, parser, owner, router, consumer, root = start(cold)
+                    processes, parser, owner, router, consumer, root, solana = start(cold)
+                    if solana:
+                        require(solana.pid != result['joint']['solana_pid'] and solana.chain['key'] == scope[-1],
+                                'INVALID_SOLANA_RESTART')
+                        result['joint']['cold_solana_pid'] = solana.pid
                     result.update(cold_owner_pid=owner.pid, cold_router_pid=consumer.pid)
                 result[phase] = observe_all(phase)
                 if phase in ('offline', 'single_source'):
@@ -416,6 +486,8 @@ def replay(cases, args):
                     require(owner.poll() is None and consumer.poll() is None, 'PROCESS_EXIT:' + phase)
                     evidence = phase_evidence(phase, sources, offsets)
                     identity = dict(owner_pid=owner.pid, router_pid=consumer.pid, state_directory=root.name)
+                    if solana:
+                        identity.update(solana_pid=solana.pid, source_urls=[parser, solana.url])
                     records = result['recovery']['phases']
                     if phase in ('offline', 'single_source', 'recovered'):
                         require(identity == records['initial']['processes'], 'RESTART_DURING_RECOVERY')
@@ -458,24 +530,40 @@ def main():
     for name in ('go-parser', 'router', 'reports', 'out'):
         parser.add_argument('--' + name, type=Path, required=True)
     parser.add_argument('--fault-chain', choices=CHAINS, default='evm:8453')
+    parser.add_argument('--solana-parser', type=Path,
+                        help='run a Rust Solana owner alongside Go in the single Router recovery window')
+    parser.add_argument('--solana-case', choices=('cpmm', 'clmm', 'orca'))
     parser.add_argument('--recover-in-place', action='store_true',
                         help='restore two local endpoints of the same fixed archive before cold restart')
     parser.add_argument('--rebuild-replica', action='store_true',
                         help='rebuild a second Router from the recovered owner while the first serves quotes')
     args = parser.parse_args()
+    if bool(args.solana_parser) != bool(args.solana_case):
+        parser.error('--solana-parser and --solana-case must be specified together')
+    if args.solana_parser and (not args.recover_in_place or args.rebuild_replica):
+        parser.error('joint replay requires --recover-in-place and a single Router without --rebuild-replica')
     if args.rebuild_replica and not args.recover_in_place:
         parser.error('--rebuild-replica requires --recover-in-place')
     args.go_parser = args.go_parser.resolve(strict=True)
     args.router = args.router.resolve(strict=True)
+    paths = [args.go_parser, args.router]
+    if args.solana_parser:
+        args.solana_parser = args.solana_parser.resolve(strict=True)
+        paths.append(args.solana_parser)
+        require(len({p.name for p in paths}) == len(paths), 'DUPLICATE_BINARY_NAME')
     args.out.mkdir(mode=0o700, parents=True, exist_ok=False)
     cases, pins = inputs(args.reports, args.fault_chain if args.recover_in_place else None)
-    binaries = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in (args.go_parser, args.router)}
+    binaries = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in paths}
     report = replay(cases, args)
-    require(all(hashlib.sha256(p.read_bytes()).hexdigest() == binaries[p.name] for p in (args.go_parser, args.router)),
+    require(all(hashlib.sha256(p.read_bytes()).hexdigest() == binaries[p.name] for p in paths),
             'BINARY_CHANGED')
     report.update(passed=True, production_ready=False, binaries=binaries, inputs=pins,
                   scope='offline fixed V3 blocks with retained getter and VM evidence, HTTP development journal',
                   tool_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest())
+    if args.solana_parser:
+        report['scope'] += ', one fixed Solana archive and local native quote comparison'
+        solana_tool = Path(__file__).with_name('shared_solana_case.py')
+        report['solana_tool_sha256'] = hashlib.sha256(solana_tool.read_bytes()).hexdigest()
     (args.out / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
 
 
