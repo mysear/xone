@@ -5182,8 +5182,12 @@ async fn v2_target_proof_projects_native_count_and_replays_scope_expansion() {
     h.wire_versions.clear();
     let mut replayed = native_manifest(&h, &next, 103);
     replayed.timestamp_ms = competing.timestamp_ms;
-    h.save_manifest(&replayed);
     h.send_block(&next, 103, true).await;
+    // A complete child block can arrive before the new session's first
+    // manifest. The child must be persisted in order after promotion and
+    // cannot make the smaller scope ready for the expanded request.
+    h.send_block(&next, 104, false).await;
+    h.save_manifest(&replayed);
     wait(&parser, |s| {
         s.session_id == next.session
             && s.phase == "LIVE"
@@ -5225,7 +5229,7 @@ async fn v2_target_proof_projects_native_count_and_replays_scope_expansion() {
 
     let ordinary = native_manifest(&h, &next, 104);
     h.save_manifest(&ordinary);
-    h.send_block(&next, 104, true).await;
+    next.send.send(Ok(finalized_bank(104, 103, 204))).await.unwrap();
     wait(&parser, |s| s.phase == "LIVE" && s.published_bank_slot == Some(104)).await;
     let ordinary_snapshot: Value = read_baseline()
         .await

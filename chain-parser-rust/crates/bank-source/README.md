@@ -229,18 +229,35 @@ To include the public quote API, set `XONE_LIVE_YELLOWSTONE_ROUTER` to the
 absolute path of a `dex-router` binary built from the same checkout and
 `XONE_LIVE_YELLOWSTONE_ROUTER_CONFIG` to the absolute path of its
 `config/config-test.yaml`. The Router reads the Parser's HTTP development
-journal. The test checks eight address-free quotes at each stage of initial streaming, retained replay,
+journal. The test checks 12 address-free quotes at each stage of initial streaming, retained replay,
 and validator restart. It verifies ExactIn and ExactOut in both directions on
-Raydium CPMM and across both DEXs, checks the committed Parser reference, and
+Raydium CPMM, Orca Whirlpools and two-hop paths across both DEXs, checks the committed Parser reference, and
 requires `NO_ROUTE` for the cross-DEX pair with a one-hop limit. During the
-validator outage, all eight requests must return HTTP 503 with `CHAIN_NOT_READY`.
+validator outage, all 12 requests must return HTTP 503 with `CHAIN_NOT_READY`.
 The test writes temporary quote responses to `XONE_LIVE_YELLOWSTONE_OUTPUT`.
 
 With both Router variables set, use the same command with the filter
 `live_validator::native_validator_publishes_three_protocol_quotes` to verify
 Raydium CPMM, Raydium CLMM and Orca Whirlpools in the same graph. The test
 checks three consecutive native Banks, an account write, retained replay and
-restart from the same ledger. Each live stage checks 12 address-free quotes.
-The four CLMM quotes cover both directions for ExactIn and ExactOut. All 12
+restart from the same ledger. Each live stage checks 16 address-free quotes.
+The four CLMM quotes cover both directions for ExactIn and ExactOut. All 16
 requests return `CHAIN_NOT_READY` while the validator is stopped. The account
 fixtures use the local genesis epoch and the shared SPL Token program.
+
+For a live scope change, use the same environment and a fresh output directory
+with the filter `live_validator::native_validator_expands_two_to_three_protocol_quotes`.
+Keep both Router variables set. The local catalog admits all three pools.
+The Parser subscribes to CPMM and Whirlpools first, then requests CLMM through
+`ensure-pool-scope`. This case connects directly to the local Yellowstone
+listener so both subscriptions can run concurrently.
+
+The initial request must return 503 while the extra accounts are unavailable.
+The original generation must return 409 after promotion, and the current one
+must return a receipt bound to its exact snapshot. Inspect `handoff.json`
+for the committed pair and `handoff-rpc.json` for the validator's finalized
+blocks. `before-quotes.json` and `after-quotes.json` contain 12 and 16
+address-free estimates with their owner snapshots. Ordinary Bank publication
+can advance the generation within either scope. The same local validator
+provides the finalized RPC observations. Independent mainnet witnesses and
+cross-node storage need separate verification.

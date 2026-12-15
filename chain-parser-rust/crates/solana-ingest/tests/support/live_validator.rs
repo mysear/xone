@@ -214,6 +214,7 @@ pub(super) struct Router {
     process: TestProcess,
     url: String,
     client: reqwest::Client,
+    scope_floor: Option<Value>,
 }
 
 impl Router {
@@ -260,6 +261,7 @@ impl Router {
         );
         Self {
             process,
+            scope_floor: None,
             url: format!("http://{address}"),
             client: reqwest::Client::builder()
                 .no_proxy()
@@ -439,6 +441,10 @@ impl Router {
                             } else {
                                 assert_eq!(status, reqwest::StatusCode::OK, "{body}");
                                 let seq = body["snapshotRef"]["journal_seq"].as_u64().unwrap();
+                                if let Some(floor) = &mut self.scope_floor {
+                                    live_scope_handoff::check_advance(floor, &body["snapshotRef"]);
+                                    *floor = body["snapshotRef"].clone();
+                                }
                                 latest_seq = Some(seq);
                                 if min_seq.is_some_and(|minimum| seq >= minimum) {
                                     let Some(one_hop) = &one_hop else {
@@ -774,17 +780,33 @@ fn add_raydium_clmm_fixture(fixture: &mut Fixture) -> xone_config::PoolConfig {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires the pinned patched Agave validator and matching Yellowstone plugin"]
 async fn native_validator_stream_publishes_consecutive_frozen_banks() {
-    run_native_validator(false).await;
+    run_native_validator(NativeCase::TwoPools).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires the pinned patched Agave validator, Yellowstone plugin and Router"]
 async fn native_validator_publishes_three_protocol_quotes() {
     assert!(std::env::var_os("XONE_LIVE_YELLOWSTONE_ROUTER").is_some());
-    run_native_validator(true).await;
+    run_native_validator(NativeCase::ThreePools).await;
 }
 
-async fn run_native_validator(three_protocol_quotes: bool) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the pinned patched Agave validator, Yellowstone plugin and Router"]
+async fn native_validator_expands_two_to_three_protocol_quotes() {
+    assert!(std::env::var_os("XONE_LIVE_YELLOWSTONE_ROUTER").is_some());
+    run_native_validator(NativeCase::Expand).await;
+}
+
+enum NativeCase {
+    TwoPools,
+    ThreePools,
+    Expand,
+}
+
+#[path = "live_scope_handoff.rs"]
+mod live_scope_handoff;
+
+async fn run_native_validator(case: NativeCase) {
     let output = PathBuf::from(std::env::var_os("XONE_LIVE_YELLOWSTONE_OUTPUT").unwrap());
     let binary = PathBuf::from(std::env::var_os("XONE_LIVE_YELLOWSTONE_VALIDATOR").unwrap());
     let plugin = PathBuf::from(std::env::var_os("XONE_LIVE_YELLOWSTONE_PLUGIN").unwrap());
@@ -817,7 +839,7 @@ async fn run_native_validator(three_protocol_quotes: bool) {
     for (key, account) in orca.accounts {
         fixture.accounts.entry(key).or_insert(account);
     }
-    let clmm = three_protocol_quotes.then(|| add_raydium_clmm_fixture(&mut fixture));
+    let clmm = (!matches!(case, NativeCase::TwoPools)).then(|| add_raydium_clmm_fixture(&mut fixture));
     fixture.accounts.remove(CLOCK).unwrap();
     let mut chain = fixture.chain;
     chain.key = "solana:localnet".into();
@@ -899,12 +921,18 @@ async fn run_native_validator(three_protocol_quotes: bool) {
     cfg.config.startup.max_baseline_age_ms = 180_000;
     cfg.config.control.lease_ttl_ms = 20_000;
     cfg.config.chains = vec![chain.clone()];
-    let relay = GrpcRelay::start(grpc_address).await;
+    // The disconnect fixture intentionally forwards a single connection.
+    // Scope expansion needs simultaneous owner and candidate subscriptions.
+    let relay = match case {
+        NativeCase::Expand => None,
+        _ => Some(GrpcRelay::start(grpc_address).await),
+    };
+    let endpoint = relay.as_ref().map_or(grpc_address, |relay| relay.address);
     // Budget for staged Clock writes and the finalized backlog on reconnect.
     cfg.config.yellowstone.insert(
         chain.key.clone(),
         serde_json::from_value(json!({
-            "endpoint":format!("http://{}", relay.address), "source_id":"local-agave-geyser",
+            "endpoint":format!("http://{endpoint}"), "source_id":"local-agave-geyser",
             "proto_commit":PROJECTION_SCHEMA_COMMIT, "allow_loopback_plaintext":true,
             "connect_timeout_ms":3000, "idle_timeout_ms":45000, "wal_ack_timeout_ms":3000,
             "reconnect_delay_ms":100, "max_frame_bytes":4194304, "max_wal_bytes":67108864,
@@ -917,6 +945,13 @@ async fn run_native_validator(three_protocol_quotes: bool) {
         .unwrap(),
     );
     cfg.config.logging.level = "info".into();
+    if matches!(case, NativeCase::Expand) {
+        // The catalog admits all three pools, but the startup scope subscribes
+        // to only two. This witness is local to the validator, not independent.
+        cfg.config.chains[0].pools.truncate(2);
+        cfg.config.yellowstone.get_mut(&chain.key).unwrap().finalized_witness_rpc_urls =
+            vec![rpc_url.clone()];
+    }
     write_json(&output.join("parser-config.json"), &json!(&cfg.config));
     let mut parser = Parser::new(cfg.clone()).unwrap();
     parser.logger = xone_observability::Logger::with_writer(
@@ -963,6 +998,16 @@ async fn run_native_validator(three_protocol_quotes: bool) {
         )
     });
 
+    if matches!(case, NativeCase::Expand) {
+        live_scope_handoff::check(
+            &output, &chain, &parser, &url, &rpc, router.as_mut().unwrap(), snapshots.last().unwrap(),
+        ).await;
+        parser.close().await;
+        http.close().await;
+        return;
+    }
+
+    let relay = relay.unwrap();
     let mut previous_cursor = 0;
     let mut session = None;
     let mut blocks = Vec::with_capacity(slots.len());
