@@ -326,6 +326,11 @@ async fn normal_rust_remote_checkpoint_half_upload_retry_and_current_catalog_are
     let (status, _) = f.publish().await;
     assert_eq!(status, reqwest::StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(f.objects.lock().unwrap().data.len(), 1);
+    let at = before.snapshot.reference.block.timestamp_ms + 5111;
+    assert_eq!(
+        super::tests::ages(&f.parser, at),
+        format!("xone_checkpoint_observed{{chain={:?}}} 0\n", f.key)
+    );
     assert_eq!(
         f.catalog().await.0,
         reqwest::StatusCode::SERVICE_UNAVAILABLE
@@ -336,6 +341,10 @@ async fn normal_rust_remote_checkpoint_half_upload_retry_and_current_catalog_are
     let remote: Vec<RemotePublication> =
         serde_json::from_value(response["remote_checkpoints"].clone()).unwrap();
     assert_eq!(remote.len(), 1);
+    let label = format!("{{chain={:?}}}", f.key);
+    let expected =
+        format!("xone_checkpoint_observed{label} 1\nxone_checkpoint_age_seconds{label} 5.111\n");
+    assert_eq!(super::tests::ages(&f.parser, at), expected);
     assert!(remote[0]
         .manifest_url
         .starts_with(&format!("{}/public-v2/", f.base)));
@@ -347,6 +356,7 @@ async fn normal_rust_remote_checkpoint_half_upload_retry_and_current_catalog_are
     let (status, again) = f.publish().await;
     assert_eq!(status, reqwest::StatusCode::OK);
     assert_eq!(response, again);
+    assert_eq!(super::tests::ages(&f.parser, at), expected);
     {
         let state = f.objects.lock().unwrap();
         assert_eq!(state.data.len(), 2);

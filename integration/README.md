@@ -1076,6 +1076,8 @@ python3.11 -B integration/tools/acceptance/shared_update_resources.py "$OUT" \
 
 八链回放仅给临时 Router 设置每分钟 10,000 次请求的本地额度，报告记录 `router_requests_per_minute`。该配置也将八链时每链报价缓存容量从 125 提高到 1,250。触发限流时直接失败。Solana 固定 Bank 的四个原生参考在启动时计算，按同一案例和请求复用。各批仍通过 HTTP 获取并核对报价。`native_startup_elapsed_ns` 是启动时的参考计算耗时，不能按请求累加。
 
+给 `shared_update_replay.py` 增加 `--rocksdb` 可同时核对 Solana 固定 Bank 使用的在线库。回放完成后运行 `python3.11 -B integration/tools/acceptance/shared_update_rocksdb.py "$OUT" --output "$OUT/rocksdb.json"`。初始、两次更新稳定后、重建后的采样都须来自同一 Rust 解析进程，指标可用且 WAL 已写入，累计计数不得回退。固定 Bank 允许计数不变，不能据此推断持续写入能力。该选项可与 `--pebble` 同时使用。
+
 为上面的 `shared_update_replay.py` 增加 `--pebble`，可在初始、两次更新稳定后和重建后采集七条 EVM 链的在线状态库指标。普通构建保留 Pebble 默认参数。先运行以下第一条命令复核普通构建的报告。
 
 ```sh

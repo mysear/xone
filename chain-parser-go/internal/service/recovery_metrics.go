@@ -13,6 +13,22 @@ import (
 	"xone/chain-parser-go/internal/domain"
 )
 
+func (s *Service) writeCheckpointAgeMetrics(w io.Writer, nowMS uint64) {
+	for chain := range s.stores {
+		value, observed := s.checkpointBlockMS.Load(chain)
+		if !observed {
+			fmt.Fprintf(w, "xone_checkpoint_observed{chain=%q} 0\n", chain)
+			continue
+		}
+		var ageMS uint64
+		if blockMS := value.(uint64); nowMS > blockMS {
+			ageMS = nowMS - blockMS
+		}
+		fmt.Fprintf(w, "xone_checkpoint_observed{chain=%q} 1\nxone_checkpoint_age_seconds{chain=%q} %d.%03d\n",
+			chain, chain, ageMS/1000, ageMS%1000)
+	}
+}
+
 // These are per-open online stores, independent of chain readiness. Snapshot
 // each store before writing so a slow scrape cannot hold a reducer lock.
 func (s *Service) writeStorageMetrics(w io.Writer) {

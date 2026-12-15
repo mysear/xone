@@ -26,6 +26,7 @@ pub(crate) use scope_handoff::NativeCommitPair;
 #[cfg(test)]
 #[path = "store_scope_handoff_tests.rs"]
 mod scope_handoff_tests;
+mod storage_metrics;
 
 fn journal_key(sequence: u64) -> String {
     format!("journal/{sequence:020}")
@@ -35,6 +36,8 @@ pub struct Store {
     pub(crate) history_registration: Option<crate::history_queue::HistoryRegistration>,
     pub(crate) history_uncertain: bool,
     pub(crate) db: OwnerDb,
+    // The Rust ticker API reads the statistics object shared with this DB via Options.
+    statistics: Options,
     path: PathBuf,
     pub(crate) scope_session: u64,
     pub(crate) scope_decode: crate::owner_scope::LedgerDecode,
@@ -53,6 +56,9 @@ impl Store {
     pub fn open(path: &Path, owner: &str, assignment: u64) -> Result<Self> {
         let mut options = Options::default();
         options.create_if_missing(true);
+        options.enable_statistics();
+        options.set_statistics_level(rocksdb::statistics::StatsLevel::ExceptHistogramOrTimers);
+        options.set_stats_persist_period_sec(0);
         let db = DB::open(&options, path).map_err(|_| err("ROCKSDB_OPEN"))?;
         let (previous, previous_history_gaps, previous_history_gap_archive) =
             match db.get(b"online/current").map_err(|_| err("ROCKSDB_READ"))? {
@@ -98,6 +104,7 @@ impl Store {
             cursor,
             authority_deadline: None,
             db: OwnerDb(Some(db)),
+            statistics: options,
             path: path.to_path_buf(),
             owner: owner.into(),
             assignment,

@@ -77,6 +77,9 @@ def run(args, cases):
         if args.pebble:
             from shared_update_pebble import collect
             report.setdefault('pebble', []).append(collect(parser, phase))
+        if args.rocksdb:
+            from shared_update_rocksdb import collect as collect_rocksdb
+            report.setdefault('rocksdb', []).append(collect_rocksdb(bank, phase))
 
     with ExitStack() as stack:
         active = Active(stack, args)
@@ -209,6 +212,7 @@ def main():
     cli.add_argument('--solana-case', choices=('cpmm', 'clmm', 'orca'), required=True)
     cli.add_argument('--debug', action='store_true', help='enable Go and Router source diagnostics')
     cli.add_argument('--pebble', action='store_true', help='sample Go parser storage metrics after each stable phase')
+    cli.add_argument('--rocksdb', action='store_true', help='sample Rust parser storage metrics after each stable phase')
     for name in ('bsc-sha256', 'word-sha256'):
         cli.add_argument('--' + name, required=True)
     args = cli.parse_args()

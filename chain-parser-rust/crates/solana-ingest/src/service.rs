@@ -309,7 +309,7 @@ impl Parser {
         let history = crate::history_runtime::HistoryRuntime::new(&config, &stores)?;
         Ok(Self {
             checkpoint_task: Arc::new(tokio::sync::Mutex::new(None)),
-            checkpoint_metrics: Arc::new(checkpoint::Metrics::default()),
+            checkpoint_metrics: Arc::new(checkpoint::Metrics::new(stores.keys().cloned())),
             checkpoint_gate: Arc::new(tokio::sync::Mutex::new(())),
             archived_bank_reads: Arc::new(
                 config.config.yellowstone.keys()
@@ -2164,6 +2164,23 @@ async fn source_evidence(
     Ok(Json(recorder.status().map_err(failure)?))
 }
 
+fn append_storage_metrics(parser: &Parser, output: &mut String) {
+    use std::fmt::Write;
+
+    for (chain, store) in parser.stores.iter() {
+        // A scrape must not queue another wait behind a commit or a reopen.
+        match store.try_lock() {
+            Ok(store) => store.append_storage_metrics(output, chain),
+            Err(_) => {
+                let _ = writeln!(
+                    output,
+                    "xone_rocksdb_metrics_available{{chain={chain:?}}} 0"
+                );
+            }
+        }
+    }
+}
+
 async fn metrics(State(s): State<Parser>) -> String {
     let mut output = format!(
         "xone_log_dropped_total {}\nxone_log_write_errors_total {}\nxone_checkpoint_cycles_total {}\nxone_checkpoint_failures_total {}\n",
@@ -2172,8 +2189,10 @@ async fn metrics(State(s): State<Parser>) -> String {
         s.checkpoint_metrics.cycles.load(Ordering::Relaxed),
         s.checkpoint_metrics.errors.load(Ordering::Relaxed)
     );
+    s.checkpoint_metrics.append_ages(&mut output, now_ms());
     if let Ok(backlog) = tokio::task::spawn_blocking(move || {
         let mut backlog = String::new();
+        append_storage_metrics(&s, &mut backlog);
         s.append_scope_metrics(&mut backlog);
         s.history.append_backlog_metrics(&mut backlog);
         backlog
@@ -2313,6 +2332,10 @@ async fn shutdown() {
     }
     let _ = tokio::signal::ctrl_c().await;
 }
+
+#[cfg(test)]
+#[path = "service_storage_metrics_tests.rs"]
+mod storage_metrics_tests;
 
 #[cfg(test)]
 mod readiness_tests {

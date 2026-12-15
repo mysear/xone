@@ -39,6 +39,7 @@ type Service struct {
 	checkpointStop            context.CancelFunc
 	checkpointGate            chan struct{}
 	checkpointNotices         sync.Map // chain key -> *journal.CheckpointNotice
+	checkpointBlockMS         sync.Map // chain key -> uint64, last successfully published source block
 	checkpointLifecycle       sync.Mutex
 	checkpointCancel          context.CancelFunc
 	checkpointWG              sync.WaitGroup
@@ -1245,6 +1246,7 @@ func (s *Service) Handler() http.Handler {
 		fmt.Fprintf(w, "xone_checkpoint_auto_attempts_total %d\nxone_checkpoint_auto_failures_total %d\nxone_checkpoint_auto_completions_total %d\nxone_checkpoint_auto_noop_total %d\n", s.checkpointAutoAttempts.Load(), s.checkpointAutoFailures.Load(), s.checkpointAutoCompletions.Load(), s.checkpointAutoNoop.Load())
 		fmt.Fprintf(w, "xone_log_dropped_total %d\nxone_log_write_errors_total %d\nxone_chain_sync_errors_total %d\n", s.log.Dropped.Load(), s.log.WriteErrors.Load(), s.lastError.Load())
 		s.writeRecoveryMetrics(w)
+		s.writeCheckpointAgeMetrics(w, uint64(time.Now().UnixMilli()))
 		s.writeStorageMetrics(w)
 		s.writeHistoryMetrics(r.Context(), w)
 	})

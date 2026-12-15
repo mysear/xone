@@ -25,7 +25,7 @@ type checkpointObjects struct {
 	failedSHA                              string
 	mu                                     sync.Mutex
 	objects                                map[string][]byte
-	fail, hold                             bool
+	fail, failPut, hold                    bool
 	entered                                chan struct{}
 	active, maxActive, cancelled, requests int
 	failedDigestRequests                   int
@@ -52,7 +52,7 @@ func checkpointWorkerServiceConfigured(t *testing.T, interval uint64, parent con
 		if rejectDigest {
 			objects.failedDigestRequests++
 		}
-		hold, fail := objects.hold, objects.fail || rejectDigest
+		hold, fail := objects.hold, objects.fail || rejectDigest || (objects.failPut && r.Method == "PUT")
 		objects.mu.Unlock()
 		defer func() { objects.mu.Lock(); objects.active--; objects.mu.Unlock() }()
 		if hold {
@@ -175,6 +175,72 @@ func workerRequest(s *Service, ctx context.Context, method, path string) *httpte
 	s.Handler().ServeHTTP(response, request)
 	return response
 }
+func TestCheckpointAgeMetricsFollowPublicBootstrap(t *testing.T) {
+	const observed = "xone_checkpoint_observed{chain=\"evm:31337\"} "
+	const age = "xone_checkpoint_age_seconds{chain=\"evm:31337\"} "
+	ctx := context.Background()
+	for _, remote := range []bool{false, true} {
+		name := "local"
+		if remote {
+			name = "remote"
+		}
+		t.Run(name, func(t *testing.T) {
+			s, objects := checkpointWorkerServiceConfigured(t, 0, ctx, func(cfg *config.Snapshot) {
+				if !remote {
+					cfg.Config.Journal.CheckpointStore = nil
+				}
+			}, nil)
+			assertUnobserved := func() {
+				t.Helper()
+				w := workerRequest(s, ctx, "GET", "/metrics")
+				if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), observed+"0\n") || strings.Contains(w.Body.String(), age) {
+					t.Fatal("unpublished checkpoint reported an age", w.Code, w.Body.String())
+				}
+			}
+			assertUnobserved()
+			boot := workerBootstrap(t, s, 9007199254741234)
+			blockMS := boot.Snapshot.Reference.Block.TimestampMS
+			assertAge := func(nowMS uint64, want string) {
+				t.Helper()
+				var output strings.Builder
+				s.writeCheckpointAgeMetrics(&output, nowMS)
+				if !strings.Contains(output.String(), observed+"1\n"+age+want+"\n") {
+					t.Fatalf("want age %s, got %s", want, output.String())
+				}
+			}
+			rejectUpload := func() {
+				t.Helper()
+				objects.mu.Lock()
+				objects.failPut = true
+				objects.mu.Unlock()
+				if _, code := s.publishCheckpoints(ctx); code != "CHECKPOINT_REMOTE_PUBLICATION_FAILED" {
+					t.Fatalf("expected failed upload, got %q", code)
+				}
+				objects.mu.Lock()
+				objects.failPut = false
+				objects.mu.Unlock()
+			}
+			if remote {
+				rejectUpload()
+				assertUnobserved()
+			}
+			for i := uint64(0); i < 2; i++ {
+				result, code := s.publishCheckpoints(ctx)
+				if code != "" || len(result.Public) != 1 || (len(result.Remote) == 1) != remote {
+					t.Fatal("publication failed", code, result)
+				}
+				assertAge(blockMS-1, "0.000")
+				assertAge(blockMS+12123+i*1000, []string{"12.123", "13.123"}[i])
+			}
+			if remote {
+				workerBootstrap(t, s, 9007199254741245)
+				rejectUpload()
+				assertAge(blockMS+15007, "15.007")
+			}
+		})
+	}
+}
+
 func TestCheckpointWorkerPublishesWithoutManualPOSTAndRecoversFailedUpload(t *testing.T) {
 	s, objects := checkpointWorkerService(t, 100)
 	workerWait(t, func() bool { return s.checkpointCycles.Load() > 0 })

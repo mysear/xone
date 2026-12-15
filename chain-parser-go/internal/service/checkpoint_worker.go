@@ -157,6 +157,9 @@ func (s *Service) publishCheckpointChains(parent context.Context, chains []confi
 			})
 			result.Remote = append(result.Remote, published)
 		}
+		// A configured remote is part of publication. Re-uploading the same
+		// bootstrap must not make its source state appear any newer.
+		s.checkpointBlockMS.Store(chain.Key, boot.Snapshot.Reference.Block.TimestampMS)
 	}
 	return result, ""
 }

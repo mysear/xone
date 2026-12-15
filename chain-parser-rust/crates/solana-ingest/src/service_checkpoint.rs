@@ -1,5 +1,6 @@
 use super::{failure, Duration, HeaderMap, Json, Ordering, Parser, State, StatusCode, Value};
 use crate::checkpoint_remote::{Remote, RemotePublication};
+use std::collections::BTreeMap;
 use std::sync::{
     atomic::{AtomicBool, AtomicU64},
     Arc,
@@ -26,10 +27,56 @@ impl Drop for CancelOnDrop {
     }
 }
 #[derive(Default)]
+struct ObservedCheckpoint {
+    observed: AtomicBool,
+    source_ms: AtomicU64,
+}
+#[derive(Default)]
 pub(super) struct Metrics {
     active: AtomicBool,
     pub(super) cycles: AtomicU64,
     pub(super) errors: AtomicU64,
+    checkpoints: BTreeMap<String, ObservedCheckpoint>,
+}
+impl Metrics {
+    pub(super) fn new(chains: impl Iterator<Item = String>) -> Self {
+        Self {
+            checkpoints: chains
+                .map(|key| (key, ObservedCheckpoint::default()))
+                .collect(),
+            ..Self::default()
+        }
+    }
+
+    fn record(&self, chain: &str, source_ms: u64) {
+        let checkpoint = &self.checkpoints[chain];
+        // Publication is serialized by checkpoint_gate. Keep timestamp zero distinct
+        // from a process which has not completed its first publication.
+        checkpoint.source_ms.store(source_ms, Ordering::Relaxed);
+        checkpoint.observed.store(true, Ordering::Release);
+    }
+
+    pub(super) fn append_ages(&self, output: &mut String, now_ms: u64) {
+        use std::fmt::Write;
+
+        for (chain, checkpoint) in &self.checkpoints {
+            let observed = checkpoint.observed.load(Ordering::Acquire);
+            let _ = writeln!(
+                output,
+                "xone_checkpoint_observed{{chain={chain:?}}} {}",
+                u8::from(observed)
+            );
+            if observed {
+                let age = now_ms.saturating_sub(checkpoint.source_ms.load(Ordering::Relaxed));
+                let _ = writeln!(
+                    output,
+                    "xone_checkpoint_age_seconds{{chain={chain:?}}} {}.{:03}",
+                    age / 1000,
+                    age % 1000
+                );
+            }
+        }
+    }
 }
 struct Active(Arc<Metrics>);
 impl Drop for Active {
@@ -501,6 +548,10 @@ impl Parser {
                 }
                 remote_publications.push(published);
             }
+            // The current head may have advanced in the same era during upload.
+            // Only the source snapshot in the certified publication determines age.
+            self.checkpoint_metrics
+                .record(&chain.key, before.reference.block.timestamp_ms);
             publications.push(publication);
         }
         Ok(

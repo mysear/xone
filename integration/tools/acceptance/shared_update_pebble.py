@@ -36,10 +36,10 @@ def parse_metrics(lines):
     return values
 
 
-def collect(parser, phase):
+def collect_metrics(parser, phase, engine):
     # Only talk to the local process, without proxies or redirects.
     url = urlsplit(parser)
-    require(url.scheme == 'http' and url.hostname == '127.0.0.1' and url.port, 'PEBBLE_LOCAL')
+    require(url.scheme == 'http' and url.hostname == '127.0.0.1' and url.port, engine.upper() + '_LOCAL')
     conn = HTTPConnection(url.hostname, url.port, timeout=5)
     start = time.monotonic_ns()
     wall = time.time_ns()
@@ -48,27 +48,40 @@ def collect(parser, phase):
         conn.request('GET', '/metrics')
         response = conn.getresponse()
         raw = response.read(2**20 + 1)
-        require(response.status == 200 and len(raw) <= 2**20, 'PEBBLE_HTTP')
+        require(response.status == 200 and len(raw) <= 2**20, engine.upper() + '_HTTP')
     finally:
         conn.close()
     finished = time.monotonic_ns()
-    lines = [line for line in raw.decode().splitlines() if line.startswith('xone_pebble_')]
-    parse_metrics(lines)
+    lines = [line for line in raw.decode().splitlines() if line.startswith(f'xone_{engine}_')]
     return dict(phase=phase, start_ns=start, wall_ns=wall, clock_end_ns=end, finished_ns=finished, lines=lines)
 
 
-def check_samples(samples, timing):
-    require([s['phase'] for s in samples] == list(PHASES), 'PEBBLE_SAMPLE_COUNT')
+def collect(parser, phase):
+    sample = collect_metrics(parser, phase, 'pebble')
+    parse_metrics(sample['lines'])
+    return sample
+
+
+def sample_offsets(samples, timing, engine):
+    require([s['phase'] for s in samples] == list(PHASES), engine.upper() + '_SAMPLE_COUNT')
     waves = [w for w in timing['waves'] if w['stage'] == 'stable' or w['router'] in ('original', 'rebuilt')]
     steps = timing['actual_overlap']['steps']
     until = [timing['recovery']['original_stopped_ns'], steps[1]['advance_ns'],
              timing['recovery']['rebuild_start_ns'], 1 << 63]
-    snapshots, offsets = [], []
+    offsets = []
     for sample, wave, latest in zip(samples, waves, until, strict=True):
         start, wall, end, finished = (sample[k] for k in ('start_ns', 'wall_ns', 'clock_end_ns', 'finished_ns'))
         require(all(type(i) is int and i > 0 for i in (start, wall, end, finished))
-                and wave['finished_ns'] <= start <= end <= finished <= latest, 'PEBBLE_SAMPLE_ORDER')
+                and wave['finished_ns'] <= start <= end <= finished <= latest, engine.upper() + '_SAMPLE_ORDER')
         offsets.extend((wall - end, wall - start))
+    require(max(offsets) - min(offsets) <= 2_000_000, engine.upper() + '_CLOCK_DRIFT')
+    return min(offsets), max(offsets)
+
+
+def check_samples(samples, timing):
+    offsets = sample_offsets(samples, timing, 'pebble')
+    snapshots = []
+    for sample in samples:
         values = parse_metrics(sample['lines'])
         if snapshots:
             prev = snapshots[-1]
@@ -78,8 +91,7 @@ def check_samples(samples, timing):
                     require(row['wal_written_bytes_total'] > prev[chain]['wal_written_bytes_total'],
                             'PEBBLE_NO_UPDATE')
         snapshots.append(values)
-    require(max(offsets) - min(offsets) <= 2_000_000, 'PEBBLE_CLOCK_DRIFT')
-    return snapshots, (min(offsets), max(offsets))
+    return snapshots, offsets
 
 
 def requests(report, step):

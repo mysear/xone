@@ -47,25 +47,37 @@ func TestBaselineAttemptSharedDeadlineAndEarlierParent(t *testing.T) {
 
 func TestBaselineAttemptLateSourceCannotCommitAndRetryStartsFresh(t *testing.T) {
 	cfg := startupIsolationConfig(t)
-	ms := uint64(500)
+	// Expire the first acquisition through its own deadline. Give both
+	// attempts the same budget for on-disk staging as the RPC recovery test.
+	const budget = 4 * time.Second
+	ms := uint64(budget.Milliseconds())
 	ch := &cfg.Config.Chains[0]
 	ch.BaselineAttemptBudgetMS = &ms
 	base := testSnapshotSource(t)
-	var first time.Time
+	var first, retryDeadline time.Time
+	var lateSnapshot domain.Snapshot
+	var lateErr error
 	s, err := NewWithSource(cfg, func(ctx context.Context, chain config.Chain) (domain.Snapshot, error) {
 		end, ok := ctx.Deadline()
 		if !ok {
 			return domain.Snapshot{}, errors.New("unbounded baseline")
 		}
-		if first.IsZero() {
+		late := first.IsZero()
+		if late {
 			first = end
 			<-ctx.Done()
-		} else if !end.After(first) {
-			return domain.Snapshot{}, errors.New("stale attempt deadline")
+			if cause := context.Cause(ctx); !errors.Is(cause, errBaselineAttemptBudget) {
+				t.Errorf("unexpected source cancellation: %v", cause)
+			}
+		} else {
+			retryDeadline = end
 		}
 		// Deliberately return a valid, fresh snapshot after the timeout.
 		snapshot, err := base(ctx, chain)
 		snapshot.Reference.Block.TimestampMS = uint64(time.Now().UnixMilli())
+		if late {
+			lateSnapshot, lateErr = snapshot, err
+		}
 		return snapshot, err
 	})
 	if err != nil {
@@ -75,12 +87,29 @@ func TestBaselineAttemptLateSourceCannotCommitAndRetryStartsFresh(t *testing.T) 
 	if err := s.Start(context.Background()); !errors.Is(err, errBaselineAttemptBudget) {
 		t.Fatalf("late baseline: %v", err)
 	}
+	if first.IsZero() || !retryDeadline.IsZero() {
+		t.Fatal("expected exactly one late source call")
+	}
+	// A budget error can mask a source error in reanchorAttempt.
+	if lateErr != nil {
+		t.Fatalf("late source returned an error: %v", lateErr)
+	}
+	if err := lateSnapshot.Validate(ch.Owner, ch.Assignment); err != nil {
+		t.Fatalf("invalid late snapshot: %v", err)
+	}
+	if lateSnapshot.Reference.Block.ChainKey != ch.Key {
+		t.Fatalf("unexpected late chain: %s", lateSnapshot.Reference.Block.ChainKey)
+	}
 	store := s.stores[ch.Key]
 	if _, ready := store.Current(); ready || store.DurableRef().JournalSeq != 0 {
 		t.Fatal("expired acquisition changed durable or readable state")
 	}
+	retryStarted := time.Now()
 	if err := s.Start(context.Background()); err != nil {
 		t.Fatal(err)
+	}
+	if !retryDeadline.After(first) || retryDeadline.Before(retryStarted.Add(budget)) {
+		t.Fatalf("retry did not receive a fresh budget: deadline %v, started %v", retryDeadline, retryStarted)
 	}
 	assertStartupBaselineHTTP(t, s, ch.Key, http.StatusOK)
 	if store.DurableRef().JournalSeq != 1 {

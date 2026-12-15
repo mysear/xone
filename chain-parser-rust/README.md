@@ -18,6 +18,10 @@ Make会使用本项目锁文件。`make check`包含格式、静态检查、测�
 
 公开诊断：GET /health/live、/health/startup、/health/ready、/metrics。配置了 `api.auth_token` 时，内部接口要求 Authorization: Bearer 凭据。可选凭据通过 `api.auth_token` 显式配置；为空时不启用该认证，不生成开发凭据文件。
 
+`/metrics` 按链报告本进程最后一次成功发布的公开检查点。`xone_checkpoint_observed` 在首次成功前为 0，此时没有年龄样本。成功后为 1，`xone_checkpoint_age_seconds` 按当前时间减去检查点来源区块时间计算，精确到毫秒，负值按零处理。配置远端时须完成远端发布流程。失败保留上次记录，重复发布同一快照不会重置年龄。重启后重新统计，指标不证明检查点当前仍可恢复。
+
+`xone_rocksdb_metrics_available` 表明当前能否读取在线库统计。锁忙、库关闭或属性不可用时输出 0，并省略其余存储样本。读取成功时输出 1 和按链统计的 WAL 写入、刷盘写入、压缩读写累计字节数，以及进行中的刷盘数、压缩数、SST 文件字节数和预估待压缩字节数。累计值从每次打开数据库开始计数。SST 空间不包含 WAL。
+
 GET /internal/chains/{chain}/baseline、/status、/journal?after={seq} 提供owner池状态和版本；链ID包含冒号，例如 solana:mainnet-beta。历史与在线namespace分离；本地旧cursor不能直接使服务ready。解析服务不生成路由/用户兑换量。
 
 ## 范围与证据

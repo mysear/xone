@@ -1,6 +1,30 @@
 use super::*;
 use xone_kafka_transport::{Cursor, Unit};
 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(super) fn ages(parser: &Parser, now_ms: u64) -> String {
+    let mut output = String::new();
+    parser.checkpoint_metrics.append_ages(&mut output, now_ms);
+    output
+}
+
+#[test]
+fn checkpoint_age_distinguishes_epoch_zero_future_and_unpublished_chains() {
+    let metrics = Metrics::new(["a", "b", "c"].into_iter().map(String::from));
+    metrics.record("a", 0);
+    metrics.record("b", u64::MAX);
+    let mut output = String::new();
+    metrics.append_ages(&mut output, 5111);
+    assert_eq!(
+        output,
+        "xone_checkpoint_observed{chain=\"a\"} 1\n\
+         xone_checkpoint_age_seconds{chain=\"a\"} 5.111\n\
+         xone_checkpoint_observed{chain=\"b\"} 1\n\
+         xone_checkpoint_age_seconds{chain=\"b\"} 0.000\n\
+         xone_checkpoint_observed{chain=\"c\"} 0\n"
+    );
+}
+
 pub(super) fn fixture() -> Parser {
     fixture_configured(|_| {})
 }
@@ -76,6 +100,9 @@ async fn normal_rust_checkpoint_endpoint_requires_auth_and_committed_cursor() {
     );
     let Json(initial) = publish(State(parser.clone()), headers()).await.unwrap();
     assert_eq!(initial["public_checkpoints"], serde_json::json!([]));
+    let metrics = super::super::metrics(State(parser.clone())).await;
+    assert!(metrics.contains(&format!("xone_checkpoint_observed{{chain={key:?}}} 0\n")));
+    assert!(!metrics.contains("xone_checkpoint_age_seconds"));
     let mut current = parser.current(&key).unwrap();
     current.reference.online_generation += 1;
     current.reference.journal_seq += 1;
@@ -115,12 +142,21 @@ async fn normal_rust_checkpoint_endpoint_requires_auth_and_committed_cursor() {
     .unwrap();
     assert_eq!(got.cursor, cursor);
     assert_eq!(got.snapshot.reference, current.reference);
+    let source_ms = got.snapshot.reference.block.timestamp_ms;
+    let metrics = super::super::metrics(State(parser.clone())).await;
+    assert!(metrics.contains(&format!("xone_checkpoint_observed{{chain={key:?}}} 1\n")));
+    assert!(metrics.contains(&format!("xone_checkpoint_age_seconds{{chain={key:?}}} ")));
+    let expected = format!(
+        "xone_checkpoint_observed{{chain={key:?}}} 1\nxone_checkpoint_age_seconds{{chain={key:?}}} 10.001\n"
+    );
+    assert_eq!(ages(&parser, source_ms + 10001), expected);
     if let Ok(directory) = std::env::var("XONE_RUST_OWNER_CHECKPOINT_OUTPUT") {
         std::fs::create_dir_all(&directory).unwrap();
         std::fs::write(std::path::Path::new(&directory).join("normal-rust-checkpoint-http.json"),serde_json::to_vec_pretty(&serde_json::json!({"response":response,"manifest_raw":std::fs::read_to_string(&p.manifest_path).unwrap(),"payload_hex":hex::encode(std::fs::read(p.manifest_path.with_file_name("bootstrap.pb")).unwrap()),"reference":current.reference,"cursor":cursor,"http_status":200,"verification_scope":"NORMAL_RUST_PARSER_CONTROLLED_SOURCE_COMMITTED_CURSOR_HTTP"})).unwrap()).unwrap();
     }
     let Json(again) = publish(State(parser.clone()), headers()).await.unwrap();
     assert_eq!(response, again);
+    assert_eq!(ages(&parser, source_ms + 10001), expected);
     parser.close().await;
     assert_eq!(
         publish(State(parser.clone()), headers())
@@ -129,6 +165,7 @@ async fn normal_rust_checkpoint_endpoint_requires_auth_and_committed_cursor() {
             .0,
         StatusCode::SERVICE_UNAVAILABLE
     );
+    assert_eq!(ages(&parser, source_ms + 10001), expected);
     server.abort();
     let _ = server.await;
     drop(parser);
