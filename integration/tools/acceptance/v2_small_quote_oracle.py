@@ -144,7 +144,7 @@ def apply_path(path, amount, state, fees, exact_out):
     return amount, next_state
 
 
-def prove(request, sample, snapshot, *, grid=False):
+def pinned_state(request, sample, snapshot, *, max_paths):
     scope = sample["scopeBinding"]
     retained = scope["retainedAllocationScope"]
     paths = sample["retainedAllocationPaths"]
@@ -153,7 +153,7 @@ def prove(request, sample, snapshot, *, grid=False):
             and snapshot["reference"]["block"]["chain_key"] == request["chainKey"]
             and sample["scopeSha256"] == digest(scope)
             and retained_path_binding(paths) == retained["pathOrderSha256"]
-            and len(paths) == retained["pathCount"] <= 8,
+            and len(paths) == retained["pathCount"] <= max_paths,
             "oracle inputs are not pinned to the same request scope and snapshot")
     pools = {pool["pool_id"]: pool for pool in snapshot["pools"]}
     require(len(pools) == len(snapshot["pools"]), "duplicate oracle pool")
@@ -189,6 +189,13 @@ def prove(request, sample, snapshot, *, grid=False):
         fees[pool_id] = (integer(pool["fee_numerator"], 0, denominator - 1),
                          denominator, pool["protocol"] in ("pancake-v2", "uniswap-v2-complete"))
     require(request["kind"] in ("EXACT_IN", "EXACT_OUT"), "unknown quote mode")
+    return state, fees
+
+
+def prove(request, sample, snapshot, *, grid=False):
+    state, fees = pinned_state(request, sample, snapshot, max_paths=8)
+    retained = sample["scopeBinding"]["retainedAllocationScope"]
+    paths = sample["retainedAllocationPaths"]
     exact_out = request["kind"] == "EXACT_OUT"
     total = atoms(request["buyAmount" if exact_out else "sellAmount"])
     max_input = atoms(request["maxSellAmount"]) if exact_out else None

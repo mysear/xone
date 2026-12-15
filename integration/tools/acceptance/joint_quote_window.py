@@ -915,11 +915,24 @@ def quote_quality(request, quote, rule, observed_ms):
             "retainedAllocationPaths": retained_paths,
             "allocationOnGrid": allocation_on_grid,
             "sharedSearch": search, "sharedRouteKind": quote.get("routeKind"),
+            "sharedSteps": routes if shared else None,
             "sharedRetainedEdgeMembership": (None if not shared else
                 "CHECKED" if retained_paths is not None else "UNAVAILABLE_PATHS_NOT_PUBLISHED"),
             "budgetExhausted": quality["budgetExhausted"],
             "singleRouteBaselineBasis": baseline_basis,
             "singleRouteImprovementAtoms": None if improvement is None else str(improvement)}
+
+
+def shared_v2_oracle(case, sample):
+    snapshot = case.get("v2OracleSnapshot")
+    scope = sample.get("scopeBinding")
+    if (not sample.get("sharedRouteKind") or not scope or not sample.get("retainedAllocationPaths")
+            or "retainedAllocationV2PoolStateSha256" not in scope
+            or snapshot is None or snapshot["reference"] != sample["snapshotRef"]):
+        return None
+    from v2_shared_quote_oracle import replay
+
+    return replay(case["request"], sample, snapshot)
 
 
 def oracle_gap(case, sample):
@@ -987,6 +1000,7 @@ def sample_quote(base, token, case_id, case, rule, timeout, phase_start):
         if status == 200:
             sample.update(quote_quality(case["request"], quote, rule, time.time_ns() // 1_000_000))
             sample["oracle"] = oracle_gap(case, sample)
+            sample["sharedV2Oracle"] = shared_v2_oracle(case, sample)
             sample["outcome"] = "served"
         else:
             error = quote.get("error")
@@ -1059,6 +1073,8 @@ def measure_case(samples, rule, previous_snapshot=None):
     served = [sample for sample in samples if sample["outcome"] == "served"]
     valid_rejections = [sample for sample in samples if sample["outcome"] == "rejected"]
     oracle = [sample["oracle"] for sample in served if sample["oracle"] is not None]
+    shared = [sample["sharedV2Oracle"] for sample in served if sample.get("sharedV2Oracle")]
+    branch_gaps = [gap_atoms(row["gap"]["gapAtoms"]) for row in shared if row["gap"] is not None]
     baseline_matches = sum(sample["singleRouteImprovementAtoms"] is not None for sample in served)
     shared_deltas = [int(sample["singleRouteImprovementAtoms"]) for sample in served
                      if sample.get("singleRouteBaselineBasis") == "shared-vs-evaluated-local-single"]
@@ -1073,6 +1089,10 @@ def measure_case(samples, rule, previous_snapshot=None):
         if rule["availability"] == "recover":
             passed &= first_ready is not None and first_ready <= rule["max_recovery_ms"]
     passed &= len(oracle) >= rule.get("min_oracle_matches", 0)
+    passed &= len(shared) >= rule.get("min_shared_v2_replays", 0)
+    passed &= len(branch_gaps) >= rule.get("min_shared_v2_matches", 0)
+    if "max_shared_v2_gap_atoms" in rule:
+        passed &= bool(branch_gaps) and max(branch_gaps) <= gap_atoms(rule["max_shared_v2_gap_atoms"])
     passed &= baseline_matches >= rule.get("min_baseline_matches", 0)
     max_gap = rule.get("max_oracle_gap_atoms")
     if max_gap is not None:
@@ -1092,6 +1112,10 @@ def measure_case(samples, rule, previous_snapshot=None):
             "snapshotAgeMs": quantiles([sample["ageMs"] for sample in served]),
             "truncatedQuotes": sum(sample["budgetExhausted"] for sample in served),
             "singleRouteBaselineMatches": baseline_matches, "oracleMatches": len(oracle),
+            "sharedV2Oracle": {
+                "replays": len(shared), "matches": len(branch_gaps),
+                "gapAtoms": {k: str(v) for k, v in quantiles(branch_gaps).items()} if branch_gaps else None,
+            },
             "sharedVsEvaluatedLocalSingle": {
                 "matches": len(shared_deltas), "worse": sum(delta < 0 for delta in shared_deltas),
                 "improvementAtoms": {k: str(v) for k, v in quantiles(shared_deltas).items()} if shared_deltas else None,
@@ -1173,12 +1197,14 @@ def validate_plan(plan):
                 require(type(ratio) in (int, float) and 0 < ratio <= 1, "invalid minimum success ratio")
             if rule["availability"] == "recover":
                 integer(rule["max_recovery_ms"], 1)
-            for field in ("min_oracle_matches", "min_baseline_matches", "min_snapshot_advances"):
+            for field in ("min_oracle_matches", "min_baseline_matches", "min_snapshot_advances",
+                          "min_shared_v2_replays", "min_shared_v2_matches"):
                 integer(rule.get(field, 0))
             if rule["availability"] == "withdrawn":
                 require(rule.get("min_snapshot_advances", 0) == 0, "withdrawn case cannot require snapshot advances")
-            if "max_oracle_gap_atoms" in rule:
-                gap_atoms(rule["max_oracle_gap_atoms"])
+            for field in ("max_oracle_gap_atoms", "max_shared_v2_gap_atoms"):
+                if field in rule:
+                    gap_atoms(rule[field])
             for key, floor in rule.get("snapshot_floor", {}).items():
                 require(key in {"canonical_epoch", "writer_epoch", "online_generation", "number_or_slot"},
                         "invalid snapshot floor")

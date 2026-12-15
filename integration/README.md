@@ -2253,4 +2253,8 @@ The five-pool comparison measures the loss from pruning a path in this fixture. 
 
 Alternatively, a case can set `v2_oracle_snapshot` with `evidenceFile` and `evidenceSha256` for the independently pinned Parser snapshot. The collector runs the oracle when the unpriced quote matches that snapshot and the case has no matching precomputed evidence. Local oracle time is excluded from the measured request latency.
 
+For a shared V2 quote, the same pinned snapshot enables ordered replay of every step against the updated pool balances. Set `min_shared_v2_replays` to require replay coverage. The collector records these results in `sharedV2Oracle`. Missing paths, a missing pool digest or a different snapshot cannot earn coverage.
+
+Use `min_shared_v2_matches` and `max_shared_v2_gap_atoms` for the separate raw amount comparison. It keeps all selected branches active and exhausts positive integer splits on unpriced prefixes and suffixes with disjoint pools. It covers up to eight branches, 128 total branch input atoms for ExactIn or output atoms for ExactOut, and 10,000 allocations. Priced, overlapping, DAG and over-budget plans remain eligible for replay only. This comparison leaves ordinary oracle counts unchanged and makes no claim about other branch sets or global optimality.
+
 For full-size split quotes, use `--grid` on the standalone oracle or set `grid: true` in the snapshot pin. The resulting `raw-grid` basis evaluates every admitted ordered allocation on the advertised grid within the oracle's work limit. The collector compares this basis only when the returned allocation is itself on the grid.
