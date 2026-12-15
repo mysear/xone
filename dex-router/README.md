@@ -965,6 +965,8 @@ Solana 交易准备返回 `ready=true` 前，从采集执行账户的同一 RPC 
 
 对于 FAST 报价，如果已有候选成功计价，随后 SBF 仿真名额用尽，系统会停止继续计价，在已计价候选中按净额选案。此时 `quality.costRanking` 的 `simulationBusyCutoff`、`simulationBudgetExhausted` 和 `simulationRetryable` 均为真，`quality.budgetReasons` 包含 `SBF_SIMULATION_BUSY` 和 `PRICING_INTERRUPTED`。单次仿真超时会另外列出 `SIMULATION_ATTEMPT_DEADLINE`。重发相同请求会重新评估候选。首笔即繁忙或已有候选缺价时，仍按毛额比较。VERIFIED 报价继续要求独立执行证据。
 
+在有版本证明的 Bank 上计算 Solana 候选费用时，若 SBF 至少有两个空闲名额，且候选剩余预算不超过运行时超时，Router 可在读取账户前启动一个独立进程加载 Python 运行库。此时保留一个名额给其他仿真。只有准备结果、账户快照和 Bank 证明均通过校验，才向该进程发送本次输入。进程只服务一个候选，取消时终止并回收。并发上限为 1 或没有多余容量时，仍在取证后启动。
+
 #### Solana 多跳与拆单的费用复核
 
 多跳和拆单都在一笔签名交易内执行。对使用调用方中间代币账户的路线，签名前的独立执行和提交前的 RPC 模拟都要核对准备时的起始余额及模拟后的余额。实际结算按该笔交易的执行前后差额核账。回执的 `settlement.intermediateAccounts` 按账户列出地址、代币 mint、代币余额净增加量 `creditedTokenAmount` 和新增租金 `rentDepositNative`。这些增量与收款人的最终到账分列。已有余额不计入兑换所得，新增租金也不重复计入网络费。

@@ -481,12 +481,14 @@ pub(super) async fn candidate_preparation(
     api: &Api,
     candidate: &local_simulation::Selection,
     deadline: Instant,
+    before_capture: impl FnOnce(&Pool) -> Result<()>,
 ) -> Result<(Pool, xone_execution_preparation::SolanaPreparation)> {
     let selection = match candidate {
         local_simulation::Selection::ExactIn(c) => select_exact_in(c)?,
         local_simulation::Selection::ExactOut(c) => select_exact_out(c)?,
     };
     current(api, &selection)?;
+    before_capture(&selection.pool)?;
     let preparation = prepare_inner(api, &selection, Request::default(), deadline).await?;
     current(api, &selection)?;
     Ok((selection.pool, preparation))

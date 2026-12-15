@@ -8,6 +8,43 @@ import joint_verified_quotes as joint
 
 
 class JointVerifiedQuotesTest(unittest.TestCase):
+    def test_selected_dag_deadline_changes_calldata_gas(self):
+        sell, buy = '0x01', '0x02'
+        edge = dict(pool_id='p', zero_for_one=True, to=buy)
+        step = dict(amountIn='10', amountOut='8', edges=[edge])
+        pools = {'p': dict(token0=sell, token1=buy)}
+
+        def encode(deadline):
+            e = dict(recipient='0x03', sellToken=sell, buyToken=buy, expiresAtMs=deadline,
+                     maxSellAmount='11', minBuyAmount='8')
+            quote = dict(kind='EXACT_OUT', routes=[step] * 5, executionBinding=e,
+                         validity=dict(expiresAtMs=deadline))
+            return joint.dag_calldata(quote, pools)[0]
+
+        before, after = encode(0x6b21aa46 * 1000), encode(0x6b21ac00 * 1000)
+        self.assertEqual(len(before), 932)
+        self.assertEqual(before[:196] + before[228:], after[:196] + after[228:])
+        self.assertEqual(after.count(0), before.count(0) + 1)
+        edge['to'] = sell
+        with self.assertRaisesRegex(ValueError, 'JOINT_DAG_EDGE'):
+            encode(1000)
+
+    def test_selected_dag_rejects_another_binding_or_incorrect_fee(self):
+        run = dict(transaction_context=dict(gas_limit=20, gas_price='9', max_priority_fee_per_gas='2'),
+                   execution_environment=dict(base_fee='3'))
+        costs = dict(sourceEvidence=dict(bindingHash='winner'), bindingHash='winner', gasUnits='10',
+                     gasPriceNativePerUnit='5', gasNative='50', payerNetNativeDebit='50')
+        shared = dict(bindingHash='winner', feeAtoms='17')
+        self.assertEqual(joint.dag_fee(costs, shared, 'winner', run, True), 17)
+        with self.assertRaisesRegex(ValueError, 'JOINT_DAG_BINDING'):
+            joint.dag_fee(costs, shared, 'ordered', run, True)
+        with self.assertRaisesRegex(ValueError, 'JOINT_DAG_FEE'):
+            joint.dag_fee(costs, shared, 'winner', run, False)
+        shared['feeAtoms'] = '75'
+        self.assertEqual(joint.dag_fee(costs, shared, 'winner', run, False), 75)
+        with self.assertRaisesRegex(ValueError, 'JOINT_DAG_FEE'):
+            joint.dag_fee(dict(costs, gasUnits='9'), shared, 'winner', run, False)
+
     def test_worker_file_requires_pinned_executable_sibling(self):
         with tempfile.TemporaryDirectory() as tmp:
             harness = Path(tmp) / 'router'

@@ -526,16 +526,17 @@ pub(super) async fn candidate_execution(
     if !has_versioned_bank(view) {
         return Err(err("SOLANA_CANDIDATE_BANK_UNAVAILABLE"));
     }
+    let chain = api
+        .config
+        .config
+        .chains
+        .iter()
+        .find(|chain| chain.key == context.chain_key)
+        .ok_or_else(|| err("UNKNOWN_CHAIN"))?;
+    let mut worker = None;
     let mut pools = Vec::new();
     let (pool, prepared) = if let Some(route) = preparation::candidate_route(selection)? {
         api.check_view(view)?;
-        let chain = api
-            .config
-            .config
-            .chains
-            .iter()
-            .find(|chain| chain.key == context.chain_key)
-            .ok_or_else(|| err("UNKNOWN_CHAIN"))?;
         if route
             .legs
             .iter()
@@ -543,6 +544,7 @@ pub(super) async fn candidate_execution(
         {
             return Err(err("SBF_BANK_NOT_COVERED"));
         }
+        worker = engine.prestart_candidate(deadline)?;
         let prepared = preparation::prepare_route(api, &route, deadline).await?;
         pools = route.legs.into_iter().map(|leg| leg.pool).collect();
         let first = pools
@@ -550,7 +552,14 @@ pub(super) async fn candidate_execution(
             .ok_or_else(|| err("SBF_PREPARATION_INVALID"))?;
         (first.clone(), prepared)
     } else {
-        preparation::candidate_preparation(api, selection, deadline).await?
+        preparation::candidate_preparation(api, selection, deadline, |pool| {
+            if !engine.available(pool, &chain.genesis_hash) {
+                return Err(err("SBF_BANK_NOT_COVERED"));
+            }
+            worker = engine.prestart_candidate(deadline)?;
+            Ok(())
+        })
+        .await?
     };
     if prepared.result["ready"] != true {
         return Err(err("SOLANA_CANDIDATE_PREPARATION_UNAVAILABLE"));
@@ -586,7 +595,7 @@ pub(super) async fn candidate_execution(
     )
     .map_err(|_| err("SBF_CAPTURE_BINDING_INVALID"))?;
     let replay = engine
-        .simulate_candidate_captured(&p.pool, &p.route, context, &p.result, &capture)
+        .simulate_candidate_with_worker(&p.pool, &p.route, context, &p.result, &capture, worker)
         .await?;
     current(api, &p)?;
     if replay["bankSha256"] != fee_bank["accountSnapshotHash"]

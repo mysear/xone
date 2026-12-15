@@ -15,8 +15,8 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
-    process::Command,
-    sync::Semaphore,
+    process::{Child, Command},
+    sync::{OwnedSemaphorePermit, Semaphore},
 };
 use xone_domain::{err, hash, Pool, Result};
 use xone_execution_plan::solana_signed::verify;
@@ -56,6 +56,51 @@ pub struct Engine {
     runtime: Arc<tempfile::TempDir>,
     banks: Vec<Bank>,
     permits: Arc<Semaphore>,
+    admission: std::sync::Mutex<()>,
+}
+
+/// A single candidate owns this interpreter until validation and execution
+/// finish. No request is written during the speculative import phase.
+pub struct CandidateWorker {
+    process: Option<(Child, OwnedSemaphorePermit)>,
+    deadline: Instant,
+}
+
+impl CandidateWorker {
+    fn validated_child(&mut self, engine: &Engine) -> Result<(&mut Child, Duration)> {
+        let (child, permit) = self
+            .process
+            .as_mut()
+            .ok_or_else(|| err("SBF_WORKER_START_FAILED"))?;
+        if !Arc::ptr_eq(permit.semaphore(), &engine.permits) {
+            return Err(err("SBF_CAPTURE_BINDING_INVALID"));
+        }
+        let budget = self
+            .deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| err("SBF_SIMULATION_TIMEOUT"))?;
+        Ok((child, budget))
+    }
+}
+
+impl Drop for CandidateWorker {
+    fn drop(&mut self) {
+        let Some((mut child, permit)) = self.process.take() else {
+            return;
+        };
+        if child.id().is_some() {
+            // Capture may fail or be cancelled before the first write. Keep
+            // admission until wait completes, including when kill races exit.
+            let _ = child.start_kill();
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn(async move {
+                    let _permit = permit;
+                    let _ = child.wait().await;
+                });
+            }
+        }
+    }
 }
 fn digest(raw: &[u8]) -> String {
     hex::encode(ring::digest::digest(&ring::digest::SHA256, raw))
@@ -278,6 +323,7 @@ impl Engine {
             runtime,
             banks,
             permits,
+            admission: std::sync::Mutex::new(()),
         })
     }
     pub fn available(&self, pool: &Pool, genesis: &str) -> bool {
@@ -297,6 +343,64 @@ impl Engine {
     }
     pub fn uses_rpc_capture(&self) -> bool {
         self.manifest.rpc_capture
+    }
+
+    fn verify_interpreter(&self) -> Result<()> {
+        if digest(&read(&self.python, 16 * 1024 * 1024)?) != self.manifest.python_executable.sha256
+        {
+            return Err(err("SBF_PYTHON_CHANGED"));
+        }
+        Ok(())
+    }
+
+    fn spawn_worker(&self) -> Result<Child> {
+        Command::new(&self.python)
+            .args(["-I", "-S", "-B"])
+            .arg(self.runtime.path().join("worker.py"))
+            .arg(self.runtime.path())
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|_| err("SBF_WORKER_START_FAILED"))
+    }
+
+    // All admission shares the engine's lock. Never take the last permit
+    // speculatively, even transiently. Releases can only increase capacity.
+    fn try_admit(&self, speculative: bool) -> Option<OwnedSemaphorePermit> {
+        // The mutex serializes only the check and acquisition. The semaphore
+        // owns all state and remains consistent after a poisoned lock.
+        let _guard = self.admission.lock().unwrap_or_else(|e| e.into_inner());
+        if speculative && self.permits.available_permits() < 2 {
+            return None;
+        }
+        self.permits.clone().try_acquire_owned().ok()
+    }
+
+    /// The caller bounds the whole candidate (including capture) by deadline.
+    /// Keep the normal launch path for longer budgets and leave one permit
+    /// available for a simulation that already has a validated bank.
+    pub fn prestart_candidate(&self, deadline: Instant) -> Result<Option<CandidateWorker>> {
+        let now = Instant::now();
+        if deadline <= now {
+            return Err(err("SIMULATION_TIMEOUT"));
+        }
+        if !self.manifest.rpc_capture
+            || deadline - now > Duration::from_millis(self.manifest.timeout_ms)
+        {
+            return Ok(None);
+        }
+        let Some(permit) = self.try_admit(true) else {
+            return Ok(None);
+        };
+        self.verify_interpreter()?;
+        Ok(Some(CandidateWorker {
+            process: Some((self.spawn_worker()?, permit)),
+            deadline,
+        }))
     }
     pub fn available_for_allocation(&self, pool: &Pool, route: &[Pool], genesis: &str) -> bool {
         if route.is_empty() {
@@ -327,6 +431,7 @@ impl Engine {
             None,
             &[],
             false,
+            None,
         )
         .await
     }
@@ -355,6 +460,7 @@ impl Engine {
             None,
             &[],
             false,
+            None,
         )
         .await
     }
@@ -379,6 +485,7 @@ impl Engine {
             signed,
             pools,
             false,
+            None,
         )
         .await
     }
@@ -392,6 +499,19 @@ impl Engine {
         context: &xone_execution_plan::Context,
         preparation: &Value,
         capture: &Value,
+    ) -> Result<Value> {
+        self.simulate_candidate_with_worker(pool, route, context, preparation, capture, None)
+            .await
+    }
+
+    pub async fn simulate_candidate_with_worker(
+        &self,
+        pool: &Pool,
+        route: &[Pool],
+        context: &xone_execution_plan::Context,
+        preparation: &Value,
+        capture: &Value,
+        worker: Option<CandidateWorker>,
     ) -> Result<Value> {
         if !self.manifest.rpc_capture {
             return Err(err("SBF_CAPTURE_NOT_ENABLED"));
@@ -413,6 +533,7 @@ impl Engine {
             None,
             route,
             true,
+            worker,
         )
         .await
     }
@@ -485,6 +606,7 @@ impl Engine {
             Some(signed),
             &[],
             false,
+            None,
         )
         .await
     }
@@ -501,16 +623,17 @@ impl Engine {
         signed: Option<&str>,
         route: &[Pool],
         return_rejection: bool,
+        mut worker: Option<CandidateWorker>,
     ) -> Result<Value> {
-        let _permit = self
-            .permits
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| err("SBF_SIMULATION_BUSY"))?;
-        if digest(&read(&self.python, 16 * 1024 * 1024)?) != self.manifest.python_executable.sha256
-        {
-            return Err(err("SBF_PYTHON_CHANGED"));
-        }
+        let _permit = if worker.is_none() {
+            Some(
+                self.try_admit(false)
+                    .ok_or_else(|| err("SBF_SIMULATION_BUSY"))?,
+            )
+        } else {
+            None
+        };
+        self.verify_interpreter()?;
         let mut commitment = preparation.clone();
         commitment
             .as_object_mut()
@@ -658,18 +781,13 @@ impl Engine {
         if bytes.len() > 16 * 1024 * 1024 {
             return Err(err("SBF_WORKER_INPUT_LIMIT"));
         }
-        let mut child = Command::new(&self.python)
-            .args(["-I", "-S", "-B"])
-            .arg(self.runtime.path().join("worker.py"))
-            .arg(self.runtime.path())
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|_| err("SBF_WORKER_START_FAILED"))?;
+        let mut late;
+        let (child, budget) = if let Some(worker) = worker.as_mut() {
+            worker.validated_child(self)?
+        } else {
+            late = self.spawn_worker()?;
+            (&mut late, Duration::from_millis(self.manifest.timeout_ms))
+        };
         let mut input = child
             .stdin
             .take()
@@ -710,8 +828,7 @@ impl Engine {
             }
             serde_json::from_slice::<Value>(&output).map_err(|_| err("SBF_WORKER_RESPONSE"))
         };
-        let value =
-            tokio::time::timeout(Duration::from_millis(self.manifest.timeout_ms), operation).await;
+        let value = tokio::time::timeout(budget, operation).await;
         let mut result = match value {
             Ok(Ok(value)) => value,
             Ok(Err(error)) => {
@@ -1038,6 +1155,97 @@ mod worker_io_tests {
         std::fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
         (directory, path)
     }
+    #[test]
+    fn candidate_prestart_never_borrows_the_last_permit_during_admission() {
+        let (_directory, path) = controlled_manifest();
+        let mut spec: RuntimeManifest =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        spec.concurrency = 2;
+        std::fs::write(&path, serde_json::to_vec(&spec).unwrap()).unwrap();
+        let engine = Engine::load(&path).unwrap();
+        let gate = std::sync::Barrier::new(2);
+        let compete = |speculative| {
+            let mut admitted = 0;
+            for _ in 0..256 {
+                gate.wait();
+                let permit = engine.try_admit(speculative);
+                admitted += usize::from(permit.is_some());
+                gate.wait();
+                drop(permit);
+            }
+            admitted
+        };
+        std::thread::scope(|scope| {
+            let early = scope.spawn(|| compete(true));
+            let normal = compete(false);
+            early.join().unwrap();
+            assert_eq!(normal, 256);
+        });
+        let early = engine.try_admit(true).unwrap();
+        assert!(engine.try_admit(true).is_none());
+        let normal = engine.try_admit(false).unwrap();
+        assert!(engine.try_admit(false).is_none());
+        drop((early, normal));
+        assert_eq!(engine.permits.available_permits(), 2);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn candidate_prestart_respects_capacity_identity_and_cancellation() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_directory, path) = controlled_manifest();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let single = Engine::load(&path).unwrap();
+        assert!(single.prestart_candidate(deadline).unwrap().is_none());
+        let mut spec = single.manifest.clone();
+        let launcher = b"#!/bin/sh\nexec /bin/cat\n";
+        std::fs::write(&single.python, launcher).unwrap();
+        std::fs::set_permissions(&single.python, std::fs::Permissions::from_mode(0o700)).unwrap();
+        spec.python_executable.sha256 = digest(launcher);
+        spec.concurrency = 2;
+        std::fs::write(&path, serde_json::to_vec(&spec).unwrap()).unwrap();
+        let engine = Engine::load(&path).unwrap();
+        let other = Engine::load(&path).unwrap();
+        assert!(engine
+            .prestart_candidate(Instant::now() + Duration::from_secs(60))
+            .unwrap()
+            .is_none());
+        assert!(engine.prestart_candidate(Instant::now()).is_err());
+        let mut worker = engine.prestart_candidate(deadline).unwrap().unwrap();
+        assert_eq!(engine.permits.available_permits(), 1);
+        assert!(engine.prestart_candidate(deadline).unwrap().is_none());
+        assert_eq!(
+            worker.validated_child(&other).unwrap_err().0,
+            "SBF_CAPTURE_BINDING_INVALID"
+        );
+        let (child, budget) = worker.validated_child(&engine).unwrap();
+        assert!(budget <= Duration::from_secs(10));
+        assert!(child.try_wait().unwrap().is_none());
+        worker.deadline = Instant::now();
+        assert_eq!(
+            worker.validated_child(&engine).unwrap_err().0,
+            "SBF_SIMULATION_TIMEOUT"
+        );
+        // Abort while the child is still waiting for the first input byte.
+        let task = tokio::spawn(async move {
+            let _worker = worker;
+            std::future::pending::<()>().await;
+        });
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        let both = tokio::time::timeout(Duration::from_secs(3), engine.permits.acquire_many(2))
+            .await
+            .unwrap()
+            .unwrap();
+        drop(both);
+        std::fs::write(&engine.python, b"changed").unwrap();
+        assert!(matches!(
+            engine.prestart_candidate(deadline),
+            Err(error) if error.0 == "SBF_PYTHON_CHANGED"
+        ));
+        assert_eq!(engine.permits.available_permits(), 2);
+    }
+
     #[test]
     fn verified_runtime_code_is_reused_but_engine_limits_remain_distinct() {
         let (_directory, path) = controlled_manifest();

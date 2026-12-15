@@ -47,6 +47,86 @@ def check_worker_quote(quote, pin):
     require(all(record.get('workerHash') == pin for record in records), 'JOINT_WORKER_EVIDENCE')
 
 
+def dag_calldata(quote, pools):
+    """Encode the winning five-step DAG, including the quote-specific deadline."""
+    exact_out = quote['kind'] == 'EXACT_OUT'
+    e = quote['executionBinding']
+    maximum = e['maxSellAmount'] if exact_out else quote['consumedIn']
+    steps = quote['routes']
+    require(len(steps) == 5 and e['expiresAtMs'] == quote['validity']['expiresAtMs'], 'JOINT_DAG_WINDOW')
+    words = [int(exact_out), e['recipient'], e['sellToken'], e['buyToken'], maximum,
+             e['minBuyAmount'], e['expiresAtMs'] // 1000, 256, len(steps)]
+    pool_ids, intermediates = [], set()
+    for step in steps:
+        edge, = step['edges']
+        pool = pools[edge['pool_id']]
+        sell, buy = (pool['token0'], pool['token1']) if edge['zero_for_one'] else (pool['token1'], pool['token0'])
+        require(edge['to'] == buy, 'JOINT_DAG_EDGE')
+        pool_ids.append([edge['pool_id']])
+        if buy != e['buyToken']:
+            intermediates.add(buy)
+        words.extend([sell, buy, step['amountIn'], step['amountOut'] if exact_out or buy != e['buyToken'] else 0])
+
+    def word(value):
+        return (int(value, 16) if str(value).startswith('0x') else int(value)).to_bytes(32, 'big')
+
+    return bytes.fromhex('6dce4fca') + b''.join(map(word, words)), pool_ids, sorted(intermediates)
+
+
+def dag_fee(costs, shared, binding_hash, run, exact_out):
+    require(costs['sourceEvidence']['bindingHash'] == costs['bindingHash']
+            == shared['bindingHash'] == binding_hash, 'JOINT_DAG_BINDING')
+    context = run['transaction_context']
+    gas = int(costs['gasUnits'])
+    price = min(int(context['gas_price']), int(run['execution_environment']['base_fee'])
+                + int(context['max_priority_fee_per_gas']))
+    native = gas * price
+    # The controlled price book values one native atom at 1/3 sell or 3/2 buy atoms.
+    fee = (native + 2) // 3 if exact_out else (native * 3 + 1) // 2
+    require(0 < gas <= context['gas_limit'] and costs['gasPriceNativePerUnit'] == str(price)
+            and costs['gasNative'] == costs['payerNetNativeDebit'] == str(native)
+            and shared['feeAtoms'] == str(fee), 'JOINT_DAG_FEE')
+    return fee
+
+
+def check_selected_dag(quote, request, report):
+    from ordered_split_http import check_adjusted_quote, digest as commitment, shared_candidate_version
+
+    quality, costs = quote['quality'], quote['costs']
+    ranking = quality['costRanking']
+    source = costs['sourceEvidence']
+    # selectedExecution belongs to the ordered baseline. An alternative DAG
+    # may win and expose only its commitment rather than its transaction.
+    comparisons = [ranking['sharedDagComparison'], *ranking['sharedAlternativeComparisons']]
+    applied = [row for row in comparisons if row.get('appliedToQuote')]
+    require(len(applied) == 1 and applied[0]['preferred'] == 'SHARED_DAG', 'JOINT_DAG_WINNER')
+    shared = applied[0]['shared']
+    candidate = dict(sellAmount=quote['consumedIn'], buyAmount=quote['grossBuyAmount'], steps=quote['routes'])
+    candidate_hash = commitment(['xone-shared-v2-' + shared_candidate_version('dag', quote),
+                                 source['sharedBasisPlanHash'], candidate])
+    require(source['candidateHash'] == applied[0]['candidateHash'] == candidate_hash
+            and shared['input'] == quote['consumedIn'] and shared['output'] == quote['grossBuyAmount'],
+            'JOINT_DAG_CANDIDATE')
+    binding = report['binding']
+    pools = {p['pool_id']: p for p in binding['pools']}
+    require(len(pools) == len(binding['pools']), 'JOINT_DAG_POOLS')
+    data, ids, intermediate = dag_calldata(quote, pools)
+    executor = binding['executor']
+    tx = dict(chain_key=request['chainKey'], **{'from': request['caller']}, to=executor['target'],
+              value='0', data='0x' + data.hex())
+    pool_hash = commitment([pools[key] for key in sorted(pools)])
+    bound = commitment(['xone-bound-shared-v2-dag/1', candidate_hash, executor, pool_hash, tx, ids, intermediate])
+    run = report['executionBank']['runs'][0]
+    exact_out = quote['kind'] == 'EXACT_OUT'
+    fee = dag_fee(costs, shared, bound, run, exact_out)
+    base = quote['consumedIn' if exact_out else 'grossBuyAmount']
+    check_adjusted_quote(quote, request, base, fee, run['execution_environment']['timestamp'], True)
+    require(shared['objectiveAtoms'] == quote['feeAdjustedAmount']['signedAmountAtoms'], 'JOINT_DAG_OBJECTIVE')
+    return dict(candidate_hash=candidate_hash, binding_hash=bound, calldata_sha256=digest(data),
+                calldata_bytes=len(data), zero_bytes=data.count(0), gas_units=costs['gasUnits'],
+                gas_native=costs['gasNative'], fee_atoms=str(fee))
+
+
 @contextmanager
 def started(command, cwd, env, ready, log):
     with log.open('xb') as stream, subprocess.Popen(command, cwd=cwd, env=env,
@@ -272,6 +352,8 @@ def exercise(info, source, report, state_root, kind, out, worker_sha256):
     audit_shared_window(requests['evm'], verified)
     audit_shared_window(evm, fast['evm'])
     audit_execution_binding(evm, fast['evm'], report['binding']['pools'])
+    for quotes, observed in waves:
+        observed['evm_selected_dag'] = check_selected_dag(quotes['evm'], evm, report)
     proof = http(info, f"/internal/quotes/{verified['quoteId']}/evidence")['quote_verification_evidence']
     save(out / 'evm-proof.json', proof)
     if worker_sha256 is not None:
@@ -283,6 +365,8 @@ def exercise(info, source, report, state_root, kind, out, worker_sha256):
     audit_verified_identity(unified, verified, proof, report)
     node = proof['nodeSimulation']
     require(node['sourceStateRoot'] == state_root and verified['verification']['evidenceId'] == commitment(proof)
+            and node['bindingHash'] == first['evm_selected_dag']['binding_hash']
+            and str(node['gasUsed']) == first['evm_selected_dag']['gas_units']
             and node['settlement']['actualInputConsumed'] == verified['consumedIn']
             and node['settlement']['actualBuyAmount'] == verified['grossBuyAmount'], 'JOINT_GETH')
     check_metrics(metrics, requests)
