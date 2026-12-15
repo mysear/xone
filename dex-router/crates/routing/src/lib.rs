@@ -524,7 +524,7 @@ pub struct SearchResult {
     pub max_labels_per_token: usize,
     pub dropped_labels: usize,
 }
-pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V43";
+pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V44";
 pub const MAX_CAPACITY_REFINEMENT_PROBES: usize = 4;
 pub const CANDIDATE_PAIR_PROBE_POLICY: &str = "BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_GAPS_TAILS_AND_GRID_EDGES";
 const CAPACITY_REFINEMENT_CUTOFF: &str = "CAPACITY_REFINEMENT_CUTOFF";
@@ -3774,12 +3774,19 @@ fn search_candidates_inner(
                 .then_with(|| b.0.amount_out.cmp(&a.0.amount_out)),
         );
         let priced_slot = ranking.reserve(&mut found, remaining, &retained_cover, direct_slot, |path| &path.0.edges);
-        diversity::reserve(
+        let available = diversity::reserve(
             graph, &execution, &mut found, remaining,
             fallback.as_ref().map(|(_, full)| full.0.edges.as_slice()),
             |i, path| [direct_slot, priced_slot].contains(&Some(i)) || retained_cover.contains_key(&path.0.edges),
             |path| &path.0.edges, |path| path.0.amount_in == *input,
         )?;
+        if split_enabled {
+            diversity::reserve_shared(
+                &execution, &mut found, remaining, available,
+                fallback.as_ref().map(|(_, full)| full.0.edges.as_slice()),
+                |path| &path.0.edges, |path| path.0.amount_in == *input,
+            )?;
+        }
         found.truncate(remaining);
         if let Some((rank, path)) = fallback {
             found.insert(rank.min(found.len()), path);

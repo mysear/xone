@@ -26,13 +26,13 @@ class HandoffTest(unittest.TestCase):
             with self.subTest(mutation=mutation), self.assertRaisesRegex(ValueError, 'router binary mismatch'):
                 gate.check_process_build(bad, 'router')
 
-    def test_matrix_defaults_to_connected_routes_and_requires_explicit_archive_policy(self):
-        for revision in (207, 208, 209, 210):
+    def test_matrix_defaults_to_shared_v2_retention_and_requires_explicit_archive_policy(self):
+        for revision in (207, 208, 209, 210, 211):
             with self.subTest(revision=revision):
                 self.check_archive_policy(f'quote-search-policy/{revision}')
 
     def check_archive_policy(self, old):
-        new = 'quote-search-policy/211'
+        new = 'quote-search-policy/212'
         plans = [dict(policyVersion=old) for _ in range(68)]
         cells = [dict(plans=[p]) for p in plans[:64]]
         cells[0]['plans'].extend(plans[64:])

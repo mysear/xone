@@ -154,7 +154,7 @@ class EvmCommitmentTest(unittest.TestCase):
         self.assertEqual(q, self.grid['rows'][0]['response'])
         original = limits['policyVersion']
         revision = int(original.split('/')[1])
-        versions = range(200, 212)
+        versions = range(200, 213)
         if revision in versions:
             bounded_limits = dict(maxFeeProbePaths=32, feeProbePlanDivisor=2, feeProbeTimeDivisor=4,
                                   maxIndependentGridParts=32, minIndependentGridEvaluations=3)
@@ -177,11 +177,18 @@ class EvmCommitmentTest(unittest.TestCase):
             gross = 'KEEP_FULL_FALLBACK_AND_SPLIT_COVER_THEN_BEST_FUNDABLE_FULL_DIRECT'
             priced = 'FULL_COST_WHEN_COMPARABLE_WITH_GROSS_AND_SPLIT_FALLBACK'
             connected = 'FULL_COST_GROSS_SPLIT_DIRECT_THEN_STABLE_AND_CONNECTED_INTERMEDIATE'
-            limits['finalCandidateRetentionPolicy'] = gross if revision >= 209 else priced
+            shared_v2 = 'FULL_COST_GROSS_SPLIT_DIRECT_THEN_STABLE_CONNECTED_AND_SHARED_V2'
+
+            def retention(version):
+                if version >= 211:
+                    return shared_v2 if version == 212 else connected
+                return priced if version >= 209 else gross
+
+            limits['finalCandidateRetentionPolicy'] = connected if revision == 212 else gross if revision >= 209 else priced
             sign()
             with self.assertRaisesRegex(ValueError, 'finalCandidateRetentionPolicy'):
                 verify(grid, self.cap, self.cap_sha, self.vm)
-            limits['finalCandidateRetentionPolicy'] = connected if revision >= 211 else priced if revision >= 209 else gross
+            limits['finalCandidateRetentionPolicy'] = retention(revision)
             mixed = dict(scope='BASE_SLIPSTREAM_CONTEXT_UNISWAP_V3_DIRECT_PAIR',
                          policy='ACTIVE_LIQUIDITY_EQUAL_MARGINAL_WITH_ORDERED_REPLAY',
                          maxLegs=32, maxPairs=32, maxBoundariesPerPair=4, maxProposalsPerPair=2)
@@ -286,7 +293,7 @@ class EvmCommitmentTest(unittest.TestCase):
                     limits['minIntermediateDegree'] = 3
                 else:
                     limits.pop('minIntermediateDegree', None)
-                limits['finalCandidateRetentionPolicy'] = connected if other >= 211 else priced if other >= 209 else gross
+                limits['finalCandidateRetentionPolicy'] = retention(other)
                 limits['candidatePairProbePolicy'] = edges if other >= 208 else tails if other >= 203 else legacy
                 limits['v3FeeRounding'] = active_rounding if other >= 205 else legacy_rounding
                 limits['sharedCurveSeeds']['maxProposalsPerPair'] = 8 if other >= 207 else 4

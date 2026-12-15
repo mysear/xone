@@ -7,6 +7,15 @@ import (
 	"xone/chain-parser-go/internal/domain"
 )
 
+// ValidateRecoveryTransition checks a pinned receipt window against the last
+// committed parent before an independent head read becomes a new baseline.
+// No intermediate block is published and the recovery does not advance the
+// journal or fill an existing history gap.
+func ValidateRecoveryTransition(parent domain.Snapshot, head domain.BlockRef, pools []domain.Pool, blocks []domain.FactBlock, decoder string) error {
+	child := domain.Snapshot{Reference: domain.SnapshotRef{Block: head}, Pools: pools}
+	return validateLiquidityTransition(parent, child, blocks, decoder)
+}
+
 // For pools without a swap in the interval, the committed parent supplies
 // both the price and the initial active liquidity for position changes.
 func validateLiquidityTransition(parent, child domain.Snapshot, blocks []domain.FactBlock, decoder string) error {

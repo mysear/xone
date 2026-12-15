@@ -283,10 +283,13 @@ fn verify(
             Some("quote-search-policy/209") => 209,
             Some("quote-search-policy/210") => 210,
             Some("quote-search-policy/211") => 211,
+            Some("quote-search-policy/212") => 212,
             _ => return Err("PROJECT_SEARCH_POLICY".into()),
         };
-        let (forward, reverse) = if version >= 211 {
+        let (forward, reverse) = if version == 212 {
             (xone_routing::EXACT_IN_SEARCH_STRATEGY, xone_routing::exact_out::SEARCH_STRATEGY)
+        } else if version == 211 {
+            ("FORWARD_TOKEN_BEAM_V43", "REVERSE_TOKEN_BEAM_V68")
         } else if version >= 208 {
             ("FORWARD_TOKEN_BEAM_V42", "REVERSE_TOKEN_BEAM_V67")
         } else if version >= 203 {
@@ -307,7 +310,9 @@ fn verify(
             &json!({"version":limits["policyVersion"],"economicPolicyHash":policy,
             "limits":limits,"exactInStrategy":forward,"exactOutStrategy":reverse}),
         )?;
-        let direct = if version >= 211 {
+        let direct = if version == 212 {
+            json!("FULL_COST_GROSS_SPLIT_DIRECT_THEN_STABLE_CONNECTED_AND_SHARED_V2")
+        } else if version == 211 {
             json!("FULL_COST_GROSS_SPLIT_DIRECT_THEN_STABLE_AND_CONNECTED_INTERMEDIATE")
         } else if version >= 209 {
             json!("FULL_COST_WHEN_COMPARABLE_WITH_GROSS_AND_SPLIT_FALLBACK")

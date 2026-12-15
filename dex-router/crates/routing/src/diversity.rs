@@ -1,4 +1,5 @@
 use super::{Edge, Graph, Result, SearchExecution};
+use std::collections::BTreeMap;
 
 /// Two neighbors alone may be just the request's endpoints.
 pub const MIN_INTERMEDIATE_DEGREE: usize = 3;
@@ -94,9 +95,9 @@ pub(super) fn reserve<T>(
     protected: impl Fn(usize, &T) -> bool,
     edges: impl Fn(&T) -> &[Edge],
     full: impl Fn(&T) -> bool,
-) -> Result<()> {
+) -> Result<Vec<usize>> {
     if remaining == 0 || remaining >= rows.len() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let mut preferred = Preferred::default();
     if let Some(path) = fallback {
@@ -129,6 +130,93 @@ pub(super) fn reserve<T>(
             rows.swap(slot, index);
         }
     }
+    // Only these whole-order slots may still be replaced at the final cut.
+    Ok(available)
+}
+
+// The shared-flow optimizer requires complete V2 paths. Match the entire
+// directed edge, not just the pool id. Quotes are already deduplicated and
+// in execution order in both search directions. None denotes the separately
+// retained gross fallback, which can itself provide one branch.
+pub(super) fn reserve_shared<T>(
+    execution: &SearchExecution<'_>,
+    rows: &mut [T],
+    remaining: usize,
+    mut available: Vec<usize>,
+    fallback: Option<&[Edge]>,
+    edges: impl Fn(&T) -> &[Edge],
+    full: impl Fn(&T) -> bool,
+) -> Result<()> {
+    if available.is_empty() {
+        return Ok(());
+    }
+    let mut ends = [BTreeMap::new(), BTreeMap::new()];
+    let mut pairs = [None, None];
+    let paths = fallback.into_iter().map(|path| (None, path)).chain(
+        rows.iter()
+            .enumerate()
+            .filter(|(_, row)| full(row))
+            .map(|(i, row)| (Some(i), edges(row))),
+    );
+    for (i, path) in paths {
+        execution.check_deadline()?;
+        if path.len() < 2
+            || !path.iter().all(|edge| {
+                edge.protocol == xone_domain::v2_swap::PROFILE
+                    && edge.from_token.is_none()
+                    && !edge.orca_two_hop
+            })
+        {
+            continue;
+        }
+        for (side, edge) in [&path[0], &path[path.len() - 1]].into_iter().enumerate() {
+            let first = *ends[side].entry(edge).or_insert(i);
+            if first == i {
+                continue;
+            }
+            let branches = [first, i];
+            let slots = branches
+                .iter()
+                .flatten()
+                .filter(|&&j| j >= remaining || available.binary_search(&j).is_ok())
+                .count();
+            if slots > available.len() {
+                continue;
+            }
+            // Keep existing pairs first, then prefer the best-ranked
+            // completion. No pairwise path enumeration or extra probes.
+            let missing = branches
+                .iter()
+                .flatten()
+                .filter(|&&j| j >= remaining)
+                .count();
+            let candidate = (missing, i, first);
+            if pairs[side].is_none_or(|best| candidate < best) {
+                pairs[side] = Some(candidate);
+            }
+        }
+    }
+    pairs.sort_unstable();
+    let mut reserve = Vec::new();
+    for (_, second, first) in pairs.into_iter().flatten() {
+        let mut next = reserve.clone();
+        for i in [first, second].into_iter().flatten() {
+            if !next.contains(&i) && (i >= remaining || available.binary_search(&i).is_ok()) {
+                next.push(i);
+            }
+        }
+        if next.len() <= available.len() {
+            reserve = next;
+        }
+    }
+    available.retain(|i| !reserve.contains(i));
+    for (slot, index) in available
+        .into_iter()
+        .rev()
+        .zip(reserve.into_iter().filter(|&i| i >= remaining))
+    {
+        rows.swap(slot, index);
+    }
     Ok(())
 }
 
@@ -148,6 +236,68 @@ mod tests {
                 orca_two_hop: false,
             })
             .collect()
+    }
+
+    #[test]
+    fn shared_slots_require_matching_direction_complete_paths_and_replaceable_rows() {
+        let execution = SearchExecution {
+            max_pools_per_hop: None,
+            control: None,
+            funds: None,
+        };
+        let v2 = xone_domain::v2_swap::PROFILE;
+        let base = route("base", v2, Some("middle"));
+        let mut sibling = route("branch", v2, Some("middle"));
+        sibling[0] = base[0].clone();
+        let mut wrong_direction = sibling.clone();
+        wrong_direction[0].zero_for_one = false;
+        let mut mixed = sibling.clone();
+        mixed[1].protocol = "uniswap-v3".into();
+        let original = vec![
+            route("priced", v2, None),
+            route("extra", v2, None),
+            wrong_direction,
+            mixed,
+            sibling.clone(),
+        ];
+        for available in [vec![], vec![1]] {
+            let mut rows = original.clone();
+            reserve_shared(
+                &execution,
+                &mut rows,
+                2,
+                available.clone(),
+                Some(&base),
+                Vec::as_slice,
+                |_| true,
+            )
+            .unwrap();
+            assert_eq!(rows[0], original[0]);
+            assert_eq!(rows[1] == sibling, !available.is_empty());
+        }
+        let mut rows = vec![original[0].clone(), original[1].clone(), base, sibling];
+        reserve_shared(
+            &execution,
+            &mut rows,
+            2,
+            vec![1],
+            None,
+            Vec::as_slice,
+            |_| true,
+        )
+        .unwrap();
+        assert_eq!(rows[..2], original[..2]);
+        reserve_shared(
+            &execution,
+            &mut rows,
+            2,
+            vec![0, 1],
+            None,
+            Vec::as_slice,
+            |_| true,
+        )
+        .unwrap();
+        assert_eq!(rows[0][0], rows[1][0]);
     }
 
     #[test]

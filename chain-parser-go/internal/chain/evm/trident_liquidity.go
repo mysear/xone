@@ -68,11 +68,13 @@ func DecodeTridentLiquidityFacts(ctx context.Context, block domain.BlockRef, rec
 	return facts, ctx.Err()
 }
 
-func verifyTridentReserveEvents(facts []domain.LiquidityFact, pools []domain.Pool) error {
+func verifyTridentReserveEvents(blocks []domain.FactBlock, pools []domain.Pool) error {
 	last := make(map[string]domain.LiquidityFact)
-	for _, fact := range facts {
-		if fact.Kind == "SYNC" && fact.AmountUnit == domain.BentoBoxShareAmountUnit {
-			if previous, ok := last[fact.PoolID]; !ok || previous.LogIndex < fact.LogIndex {
+	// Both decoders return facts in log order. Log indices restart in each
+	// block, so a later block's first Sync supersedes any earlier index.
+	for _, block := range blocks {
+		for _, fact := range block.Liquidity {
+			if fact.Kind == "SYNC" && fact.AmountUnit == domain.BentoBoxShareAmountUnit {
 				last[fact.PoolID] = fact
 			}
 		}

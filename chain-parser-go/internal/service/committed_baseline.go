@@ -15,6 +15,7 @@ import (
 	"xone/chain-parser-go/internal/domain"
 	"xone/chain-parser-go/internal/ingest"
 	"xone/chain-parser-go/internal/journal"
+	"xone/chain-parser-go/internal/reducer"
 	"xone/chain-parser-go/internal/rpc"
 )
 
@@ -92,9 +93,9 @@ func (s *Service) alignCommittedTail(ctx context.Context, a *evm.Adapter, base *
 		return nil, nil
 	}
 	tail, err := s.readObservedTail(probe, a.Chain, a, parent, head)
-	var used uint64
+	var window *evm.RecoveryWindow
 	if err == nil {
-		used, err = a.VerifyRecoveryWindow(probe, base.snapshot, head, pools, terminal, tail, uint64(cfg.Journal.MaxBytes))
+		window, err = a.VerifyRecoveryWindow(probe, base.snapshot, head, pools, terminal, tail, uint64(cfg.Journal.MaxBytes))
 	}
 	if err != nil {
 		if ctx.Err() != nil || errors.Is(err, rpc.ErrRecordingFailed) {
@@ -109,12 +110,17 @@ func (s *Service) alignCommittedTail(ctx context.Context, a *evm.Adapter, base *
 		}
 		return nil, err
 	}
+	// A transition conflict is a consistency error, never a transient RPC
+	// failure. The baseline commit does not otherwise run the block reducer.
+	if err := reducer.ValidateRecoveryTransition(base.snapshot, head, pools, window.Blocks, window.DecoderVersion); err != nil {
+		return nil, err
+	}
 	if probe.Err() != nil || bootstrap.CheckFresh(base.snapshot, uint64(time.Now().UnixMilli()), cfg.MaxBaselineAgeMS(head.ChainKey)) != nil {
 		return nil, nil
 	}
 	return &scopeBaseline{source: base.source(), anchor: bootstrap.ScopeAnchor{
 		Height: parent.Number, Hash: parent.Hash, TimestampMS: parent.TimestampMS, Cursor: ref.JournalSeq,
-	}, tailBytes: used}, nil
+	}, tailBytes: window.Bytes}, nil
 }
 
 // The authoritatively fenced tail scan already paid the download cost.

@@ -523,7 +523,7 @@ func (a *Adapter) readStateFrom(ctx context.Context, tag string, completeBlock b
 				return ref, nil, domain.FactBlock{}, e
 			}
 		}
-		if e = verifyTridentReserveEvents(liquidity, pools); e != nil {
+		if e = verifyTridentReserveEvents([]domain.FactBlock{{Liquidity: liquidity}}, pools); e != nil {
 			return ref, nil, domain.FactBlock{}, e
 		}
 	}

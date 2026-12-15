@@ -18,7 +18,7 @@ use xone_domain::{err, pancake_bsc_lm::PROFILE as BSC_LM, Amount, Pool, Result};
 use xone_domain::slipstream_context::PROFILE as SLIPSTREAM;
 use xone_domain::lfj::PROFILE as LFJ;
 
-pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V68";
+pub const SEARCH_STRATEGY: &str = "REVERSE_TOKEN_BEAM_V69";
 pub const MAX_SHARED_CURVE_REPRICINGS: usize = 4;
 pub const SHARED_CURVE_REPRICING_LIMIT: &str = "EXACT_OUT_SHARED_CURVE_REPRICING_LIMIT";
 
@@ -2980,12 +2980,19 @@ fn search_candidates_inner(
         |a, b| ranking.compare(&a.edges, &b.edges).then_with(|| a.amount_in.cmp(&b.amount_in)),
     );
     let priced_slot = ranking.reserve(&mut candidates, remaining, &retained_cover, direct_slot, |path| &path.edges);
-    crate::diversity::reserve(
+    let available = crate::diversity::reserve(
         graph, &execution, &mut candidates, remaining,
         fallback.as_ref().map(|full| full.edges.as_slice()),
         |i, path| [direct_slot, priced_slot].contains(&Some(i)) || retained_cover.contains_key(&path.edges),
         |path| &path.edges, |path| path.output_target() == output && fundable(path),
     )?;
+    if split_enabled {
+        crate::diversity::reserve_shared(
+            &execution, &mut candidates, remaining, available,
+            fallback.as_ref().map(|full| full.edges.as_slice()),
+            |path| &path.edges, |path| path.output_target() == output && fundable(path),
+        )?;
+    }
     candidates.truncate(remaining);
     if let Some(full) = fallback {
         let rank = fallback_rank.map_or(candidates.len(), |rank| rank.min(candidates.len()));

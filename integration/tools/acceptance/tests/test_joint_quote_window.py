@@ -290,6 +290,8 @@ class QuoteWindowTest(unittest.TestCase):
         grid_strategies = ("FORWARD_TOKEN_BEAM_V42", "REVERSE_TOKEN_BEAM_V67")
         connected_strategies = ("FORWARD_TOKEN_BEAM_V43", "REVERSE_TOKEN_BEAM_V68")
         connected = "FULL_COST_GROSS_SPLIT_DIRECT_THEN_STABLE_AND_CONNECTED_INTERMEDIATE"
+        shared_strategies = ("FORWARD_TOKEN_BEAM_V44", "REVERSE_TOKEN_BEAM_V69")
+        shared_v2 = "FULL_COST_GROSS_SPLIT_DIRECT_THEN_STABLE_CONNECTED_AND_SHARED_V2"
         grid_probes = "BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_GAPS_TAILS_AND_GRID_EDGES"
         gross = "KEEP_FULL_FALLBACK_AND_SPLIT_COVER_THEN_BEST_FUNDABLE_FULL_DIRECT"
         priced = "FULL_COST_WHEN_COMPARABLE_WITH_GROSS_AND_SPLIT_FALLBACK"
@@ -299,9 +301,10 @@ class QuoteWindowTest(unittest.TestCase):
             (209, grid_strategies, grid_probes, strategies, TAIL_PROBES),
             (210, grid_strategies, grid_probes, strategies, TAIL_PROBES),
             (211, connected_strategies, grid_probes, grid_strategies, TAIL_PROBES),
+            (212, shared_strategies, grid_probes, connected_strategies, TAIL_PROBES),
         ):
             limits["policyVersion"] = f"quote-search-policy/{revision}"
-            if revision == 211:
+            if revision >= 211:
                 limits["minIntermediateDegree"] = 3
             if revision >= 210:
                 limits.update(maxFeeProbePaths=32, feeProbePlanDivisor=2, feeProbeTimeDivisor=4,
@@ -316,11 +319,13 @@ class QuoteWindowTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "candidate pair probe"):
                     joint.audit_shared_search(self.quote)
                 limits["candidatePairProbePolicy"] = probes
-                limits["finalCandidateRetentionPolicy"] = gross if revision >= 209 else priced
+                limits["finalCandidateRetentionPolicy"] = (connected if revision == 212 else shared_v2 if revision == 211
+                                                            else gross if revision >= 209 else priced)
                 commit(*expected)
                 with self.assertRaisesRegex(ValueError, "invalid direct retention policy"):
                     joint.audit_shared_search(self.quote)
-                limits["finalCandidateRetentionPolicy"] = connected if revision >= 211 else priced if revision >= 209 else gross
+                limits["finalCandidateRetentionPolicy"] = (shared_v2 if revision == 212 else connected if revision == 211
+                                                            else priced if revision >= 209 else gross)
                 quality["candidateSearch"]["strategy"] = wrong[direction]
                 commit(*wrong)
                 with self.assertRaisesRegex(ValueError, "search policy commitment"):
@@ -329,7 +334,7 @@ class QuoteWindowTest(unittest.TestCase):
                 commit(*expected)
                 self.assertEqual(joint.audit_shared_search(self.quote), rows)
         del limits["finalCandidateRetentionPolicy"]
-        commit(*connected_strategies)
+        commit(*shared_strategies)
         with self.assertRaisesRegex(ValueError, "invalid direct retention policy"):
             joint.audit_shared_search(self.quote)
 
@@ -342,12 +347,13 @@ class QuoteWindowTest(unittest.TestCase):
                        budgetReasons=["FEE_PROBE_PATH_LIMIT"])
         quote = dict(searchPolicyLimits=limits, quality=quality)
         joint.audit_bounded_search(quote)
-        for invalid in (None, 2, 3.0, True):
-            newer = dict(limits, policyVersion="quote-search-policy/211")
-            if invalid is not None:
-                newer["minIntermediateDegree"] = invalid
-            with self.subTest(degree=invalid), self.assertRaisesRegex(ValueError, "minIntermediateDegree"):
-                joint.audit_bounded_search(dict(quote, searchPolicyLimits=newer))
+        for version in (211, 212):
+            for invalid in (None, 2, 3.0, True):
+                newer = dict(limits, policyVersion=f"quote-search-policy/{version}")
+                if invalid is not None:
+                    newer["minIntermediateDegree"] = invalid
+                with self.subTest(version=version, degree=invalid), self.assertRaisesRegex(ValueError, "minIntermediateDegree"):
+                    joint.audit_bounded_search(dict(quote, searchPolicyLimits=newer))
         with self.assertRaisesRegex(ValueError, "minIntermediateDegree"):
             joint.audit_bounded_search(dict(quote, searchPolicyLimits=dict(limits, minIntermediateDegree=3)))
         for mutation in (dict(paths=32), dict(paths=34), dict(paths=33.0), dict(pathsLowerBound=False),

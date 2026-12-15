@@ -104,6 +104,45 @@ func TestPancakeV2ParentTransitionsUseCoveredDecoderAndNativeFee(t *testing.T) {
 	}
 }
 
+func TestRecoveryReplaysFirstSwapAndClockAcrossQuietHead(t *testing.T) {
+	base := domain.BlockRef{ChainKey: "evm:1", Number: 5, Hash: "parent", TimestampMS: 1000}
+	middle := domain.BlockRef{ChainKey: base.ChainKey, Number: 6, ParentHash: base.Hash, Hash: "middle", TimestampMS: 2000}
+	head := domain.BlockRef{ChainKey: base.ChainKey, Number: 7, ParentHash: middle.Hash, Hash: "head", TimestampMS: 3000}
+	pair := func(x, y, price domain.Amount, stamp uint32) domain.Pool {
+		return domain.Pool{PoolID: "pair", Protocol: domain.V2CompleteProtocol, Reserve0: x, Reserve1: y,
+			V2: &domain.V2State{CodeSHA256: domain.V2CompletePairCodeSHA256,
+				Swap: &domain.V2SwapState{BlockTimestampLast: stamp, Price0CumulativeLast: price, Price1CumulativeLast: price}}}
+	}
+	parent := domain.Snapshot{Reference: domain.SnapshotRef{Block: base}, Pools: []domain.Pool{pair("1000", "1000", "0", 1)}}
+	price := domain.Amount(new(big.Int).Lsh(big.NewInt(1), 112).String())
+	child := []domain.Pool{pair("1100", "910", price, 2)}
+	blocks := []domain.FactBlock{{
+		Block:     middle,
+		Liquidity: []domain.LiquidityFact{{PoolID: "pair", Kind: "SYNC", LogIndex: 5, Amount0: "1100", Amount1: "910"}},
+		Swaps:     []domain.SwapFact{{PoolID: "pair", LogIndex: 6, Amount0In: "100", Amount1In: "0", Amount0Out: "0", Amount1Out: "90"}},
+	}, {Block: head}}
+	verify := func() error {
+		return ValidateRecoveryTransition(parent, head, child, blocks, domain.LegacyV2SwapDecoder+domain.PairLiquidityDecoderSuffix)
+	}
+	if err := verify(); err != nil {
+		t.Fatal(err)
+	}
+	child[0].V2.Swap.BlockTimestampLast = 3
+	if err := verify(); err == nil || err.Error() != "FACT_V2_COMPLETE_POST_CLOCK" {
+		t.Fatalf("quiet head rewrote last Sync timestamp: %v", err)
+	}
+	child[0].V2.Swap.BlockTimestampLast = 2
+	blocks[0].Swaps[0].Amount0In = "101"
+	if err := verify(); err == nil || err.Error() != "V2_COMPLETE_SWAP_RESERVE_DELTA" {
+		t.Fatalf("accepted swap inconsistent with parent: %v", err)
+	}
+	blocks[0].Swaps[0].Amount0In, blocks[0].Swaps[0].Amount1Out = "100", "91"
+	child[0].Reserve1, blocks[0].Liquidity[0].Amount1 = "909", "909"
+	if err := verify(); err == nil || err.Error() != "V2_COMPLETE_SWAP_INVARIANT" {
+		t.Fatalf("accepted overpayment: %v", err)
+	}
+}
+
 func TestCompleteV2CommitBindsFirstSwapAndAccumulatorToParent(t *testing.T) {
 	address := func(digit string) string { return "0x" + strings.Repeat(digit, 40) }
 	parent := baseline(t)

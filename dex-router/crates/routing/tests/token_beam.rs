@@ -200,11 +200,22 @@ fn limited_route_search(
     parts: usize,
     cap: u64,
 ) -> (xone_routing::SearchResult, exact_out::ExactOutSearchResult) {
+    limited_route_search_hops(pools, routes, slots, parts, cap, 2)
+}
+
+fn limited_route_search_hops(
+    pools: &[Pool],
+    routes: usize,
+    slots: usize,
+    parts: usize,
+    cap: u64,
+    max_hops: usize,
+) -> (xone_routing::SearchResult, exact_out::ExactOutSearchResult) {
     let graph = Graph::build(pools).unwrap();
     let budget = Budget {
         max_candidates: slots,
         split_parts: parts,
-        max_hops: 2,
+        max_hops,
         max_expansions: 256,
     };
     let execution = || SearchExecution {
@@ -240,6 +251,40 @@ fn limited_route_search(
     assert_eq!(forward.candidates.len(), slots);
     assert_eq!(reverse.candidates.len(), slots);
     (forward, reverse)
+}
+
+#[test]
+fn final_cut_preserves_v2_branches_even_when_the_whole_order_winner_is_direct() {
+    let independent = "0x0000000000000000000000000000000000000004";
+    let branch = "0x0000000000000000000000000000000000000005";
+    for prefix in [true, false] {
+        // Direct wins, followed by an independent route and two branches
+        // with a common first or last pool. All pools have distinct pairs.
+        let pools = [
+            pool(10, SELL, BUY, 1_500_000),
+            pool(11, SELL, independent, 1_100_000),
+            pool(12, BUY, independent, 1_000_000),
+            pool(13, SELL, MID, 1_000_000),
+            pool(14, MID, BUY, 1_000_000),
+            pool(15, if prefix { MID } else { SELL }, branch, 800_000),
+            pool(16, if prefix { BUY } else { MID }, branch, 1_000_000),
+        ];
+        for parts in [1, 2] {
+            let (forward, reverse) = limited_route_search_hops(&pools, 4, 3, parts, 20_000, 3);
+            for paths in [
+                forward.candidates.iter().map(|p| &p.edges).collect::<Vec<_>>(),
+                reverse.candidates.iter().map(|p| &p.edges).collect::<Vec<_>>(),
+            ] {
+                assert!(paths.iter().any(|path| path[0].pool_id == pools[0].pool_id));
+                let shared = &pools[if prefix { 3 } else { 4 }].pool_id;
+                assert_eq!(
+                    paths.iter().filter(|path| path.iter().any(|e| &e.pool_id == shared)).count(),
+                    parts
+                );
+                assert_eq!(paths.iter().any(|path| path.len() == 3), parts == 2);
+            }
+        }
+    }
 }
 
 #[test]
