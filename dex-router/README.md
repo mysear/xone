@@ -58,6 +58,8 @@ Make会使用本项目锁文件。`make check`包含格式、静态检查、测�
 
 策略 `quote-search-policy/219` 在有地址报价的候选路径或每跳池数即将超限时，对同一快照下能独立完成整单的路径尝试比较执行费用。ExactIn 取买入量减费用后的最大值，ExactOut 取卖出量加费用后的最小值。费用用目标币的最小单位比较，不改变兑换数量、滑点或最大卖出量。拆单所需的容量路径仍受保护。
 
+`searchPolicyLimits.splitEvaluationPolicy` 升至 `RESERVE_GRID_AND_OFF_GRID_EVALUATIONS_V39`，参与 `searchPolicyHash` 计算。对符合条件的 EVM ExactOut FAST 共享池等分拆单，两个执行顺序分别重放，优先对所需输入较少的方案计费。若其含费输入严格低于另一方案的零费用输入，可省去后者的普通费用仿真。两个顺序仍计入网格求值次数，共享路径继续独立比较。外层策略版本沿用 `quote-search-policy/219`，复核新旧报价时应比较完整策略摘要。
+
 在 `quality.candidateSearch.executionFeePruning` 中，`reason` 为 `ALL_FULL_PATHS_PRICED` 表示该组完整路径均已计价。`observations` 按计划哈希列出费用，`simulationAttempts` 计入已有的仿真总预算。最终方案的费用依据仍见 `quality.costRanking` 和 `costs`，不能将预估费用再次扣除。
 
 比较范围限于 2 至 32 条去重后的完整路径，还要满足本地 EVM 执行能力、同一价格依据、仿真次数与时间限制。若有一条无法计价，保留原有排序。临时失败或超时时，`retryable` 为真，后续请求不会复用本次报价。预估次数不足和预估超时分别在 `quality.budgetReasons` 中列为 `SIMULATION_LIMIT` 和 `SIMULATION_DEADLINE`。无地址估算、Solana 报价和仅有签名前费用预留的 OP 链路径不使用这项 EVM 费用比较。

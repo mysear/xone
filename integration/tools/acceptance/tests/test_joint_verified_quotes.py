@@ -8,6 +8,55 @@ import joint_verified_quotes as joint
 
 
 class JointVerifiedQuotesTest(unittest.TestCase):
+    def test_exact_out_pruning_preserves_both_orders_and_strict_fee_bound(self):
+        grid = {115: ((0,), [115]), 120: ((1,), [120]),
+                110: ((0, 1), [54, 56]), 100: ((1, 0), [49, 51])}
+        allocation = dict(exhaustiveWithinGrid=True, gridPlanCountExact=True, singleRouteEvaluations=2,
+                          gridRefinementEvaluations=2, gridPlanCountLowerBound=4, evaluations=4)
+        routes = [dict(edges=k, amount_in=n, amount_out='40') for k, n in [('b', '49'), ('a', '51')]]
+        ordered = dict(planHash='100', requiredSellAmount='100', consumedIn='100', routes=routes,
+                       costs=dict(payerNetNativeDebit='15'))
+
+        def audit(priced, fast=True, fee=5, version=39, **changes):
+            rows = {}
+            for n in priced:
+                rows[str(n)] = dict(outcome=dict(actual_input_consumed=str(n), actual_buy_amount='80'),
+                                    costs=dict(transactionEconomics=dict(sellTokenFee=str(fee))))
+                if len(grid[n][0]) == 2:
+                    rows[str(n)]['splitExecutor'] = {}
+            optimizer = dict(evaluated_candidates=4, priced_candidates=len(rows), unavailable_candidates=0,
+                             interrupted_candidates=0, execution_rejected_candidates=0,
+                             selected_cost_token_units=str(fee), signed_objective_token_units=str(100 + fee),
+                             zero_fee_dominated_candidates=4 - len(rows))
+            ranking = dict(optimizer=optimizer | changes, simulationAttempts=len(rows), candidateExecutions=rows,
+                           simulationBudgetExhausted=False, unavailableReasons={}, selectedPlanHash='100')
+            quality = dict(allocationSearch=allocation, costRanking=ranking, retainedAllocationPaths=['a', 'b'],
+                           orderedExecution=dict(ordered, costs=dict(payerNetNativeDebit=str(fee * 3))))
+            limits = dict(splitEvaluationPolicy=f'RESERVE_GRID_AND_OFF_GRID_EVALUATIONS_V{version}')
+            quote = dict(quality=quality, planHash='100', buyAmount='80', searchPolicyLimits=limits)
+            return joint.check_ordered_pruning(quote, grid, fast)
+
+        self.assertEqual(audit(grid, fast=False)['zero_fee_dominated'], 0)
+        self.assertEqual(audit(grid, fast=False, version=38)['zero_fee_dominated'], 0)
+        self.assertEqual(audit([115, 110, 100], version=38)['zero_fee_dominated'], 1)
+        self.assertEqual(audit([115, 100])['zero_fee_dominated'], 2)
+        with self.assertRaisesRegex(ValueError, 'JOINT_ORDERED_POLICY'):
+            audit([115, 100], version=0)
+        with self.assertRaisesRegex(ValueError, 'JOINT_ORDERED_ACCOUNTING'):
+            audit([115, 110, 100])
+        with self.assertRaisesRegex(ValueError, 'JOINT_ORDERED_ACCOUNTING'):
+            audit([115, 100], version=38)
+        for kwargs in (dict(fast=False), dict(zero_fee_dominated_candidates=1), dict(interrupted_candidates=1)):
+            with self.assertRaisesRegex(ValueError, 'JOINT_ORDERED_ACCOUNTING'):
+                audit([115, 100], **kwargs)
+        with self.assertRaisesRegex(ValueError, 'JOINT_ORDERED_BOUND'):
+            audit([115, 100], fee=10)
+        with self.assertRaisesRegex(ValueError, 'JOINT_ORDERED_EXECUTIONS'):
+            audit([120, 100])
+        routes.reverse()
+        with self.assertRaisesRegex(ValueError, 'JOINT_ORDERED_WINNER'):
+            audit([115, 100])
+
     def test_joint_requires_effective_evm_concurrency(self):
         for n in (1, 2):
             self.assertEqual(joint.check_concurrency(dict(evmConcurrency=n), n), n)

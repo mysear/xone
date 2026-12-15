@@ -442,6 +442,10 @@ async fn quotes_and_estimates_publish_the_same_policy_and_effective_request_limi
                 .unwrap();
                 let limits = &quote["searchPolicyLimits"];
                 assert_eq!(limits["policyVersion"], "quote-search-policy/219");
+                assert_eq!(
+                    limits["splitEvaluationPolicy"],
+                    "RESERVE_GRID_AND_OFF_GRID_EVALUATIONS_V39"
+                );
                 assert_eq!(limits["multiAssetPoolSlotPolicy"], "ONE_SLOT_PER_PHYSICAL_POOL_PER_PREFIX");
                 assert_eq!(
                     limits["candidateSimulationBudgetScope"],
@@ -552,12 +556,16 @@ async fn quotes_and_estimates_publish_the_same_policy_and_effective_request_limi
                     limits["feeTopologySeed"]["attemptExclusions"],
                     json!(["SHARED_BASIS_ONLY", "ZERO_FEE_BOUND_DOMINATED"])
                 );
-                let expected = hash(&json!({
+                let mut policy = json!({
                     "version":limits["policyVersion"], "economicPolicyHash":quote["economicPolicyHash"],
                     "limits":limits, "exactInStrategy":xone_routing::EXACT_IN_SEARCH_STRATEGY,
                     "exactOutStrategy":xone_routing::exact_out::SEARCH_STRATEGY,
-                })).unwrap();
+                });
+                let expected = hash(&policy).unwrap();
                 assert_eq!(quote["searchPolicyHash"], expected);
+                policy["limits"]["splitEvaluationPolicy"] =
+                    "RESERVE_GRID_AND_OFF_GRID_EVALUATIONS_V38".into();
+                assert_ne!(quote["searchPolicyHash"], hash(&policy).unwrap());
                 assert_eq!(*digest.get_or_insert(expected.clone()), expected);
                 let quality = &quote["quality"];
                 assert_eq!(quality["candidateSearch"]["maxHops"], hops);

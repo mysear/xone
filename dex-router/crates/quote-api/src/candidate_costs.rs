@@ -369,6 +369,14 @@ impl Model {
         self.plan_limit().saturating_sub(self.shared_plan_reserve)
     }
 
+    pub(crate) fn can_prioritize_exact_out_input(&self, evaluations: usize) -> bool {
+        self.ordinary_fee_bounds.is_some()
+            && self.shared_candidates_available
+            && self.unavailable.is_empty()
+            && self.ordinary_plan_budget().saturating_sub(self.attempts) >= evaluations
+            && Instant::now() < self.fee_cutoff
+    }
+
     fn charge_execution(&mut self) -> bool {
         if !self.request_attempts.claim_simulation(self.max_plans) {
             return false;

@@ -145,6 +145,96 @@ def check_dag_pair(quote):
                 total_attempts=ordinary + shared, candidates=candidates)
 
 
+def exact_out_grid(quote, request, binding):
+    """Replay both singles and both orders of the fixed equal split against Geth reserves."""
+    from joint_quote_window import digest as commitment, scope_binding
+    from v2_small_quote_oracle import apply_path, pinned_state
+
+    quality = quote['quality']
+    paths = quality['retainedAllocationPaths']
+    scope = scope_binding(quote)
+    retained = scope['retainedAllocationScope']
+    target = int(request['buyAmount'])
+    require(quote['snapshotRef']['block'] == binding['block'] and target % 2 == 0
+            and len(paths) == retained['gridParts'] == retained['maxSplits'] == 2
+            and retained['gridPlanCountExact'] is True and retained['gridPlanCountLowerBound'] == 4,
+            'JOINT_ORDERED_SCOPE')
+    sample = dict(scopeBinding=scope, scopeSha256=commitment(scope), requestSha256=commitment(request),
+                  snapshotRef=quote['snapshotRef'], retainedAllocationPaths=paths)
+    state, fees = pinned_state(request, sample, dict(reference=quote['snapshotRef'], pools=binding['pools']),
+                               max_paths=2)
+    grid = {}
+    for order in ((0,), (1,), (0, 1), (1, 0)):
+        current, amounts = state, []
+        for index in order:
+            leg = apply_path(paths[index], target // len(order), current, fees, True)
+            require(leg is not None, 'JOINT_ORDERED_LEG')
+            amount, current = leg
+            amounts.append(amount)
+        total = sum(amounts)
+        require(total <= int(request['maxSellAmount']) and total not in grid, 'JOINT_ORDERED_GRID')
+        grid[total] = (order, amounts)
+    return grid
+
+
+def check_ordered_pruning(quote, grid, fast):
+    quality = quote['quality']
+    allocation, ranking = quality['allocationSearch'], quality['costRanking']
+    optimizer, executions = ranking['optimizer'], ranking['candidateExecutions']
+    attempts = ranking['simulationAttempts']
+    dominated = optimizer.get('zero_fee_dominated_candidates', 0)
+    policy = quote['searchPolicyLimits'].get('splitEvaluationPolicy')
+    # Expected ordinary simulations only for this controlled four-plan grid.
+    fast_attempts = {'RESERVE_GRID_AND_OFF_GRID_EVALUATIONS_V38': 3,
+                     'RESERVE_GRID_AND_OFF_GRID_EVALUATIONS_V39': 2}
+    require(isinstance(policy, str) and policy in fast_attempts, 'JOINT_ORDERED_POLICY')
+    require(allocation['exhaustiveWithinGrid'] is True and allocation['gridPlanCountExact'] is True
+            and allocation['singleRouteEvaluations'] == allocation['gridRefinementEvaluations'] == 2
+            and allocation['gridPlanCountLowerBound'] == allocation['evaluations']
+            == optimizer['evaluated_candidates'] == attempts + dominated == 4
+            and type(dominated) is int and attempts == optimizer['priced_candidates'] == len(executions)
+            and attempts == (fast_attempts[policy] if fast else 4)
+            and optimizer['unavailable_candidates'] == optimizer['interrupted_candidates']
+            == optimizer['execution_rejected_candidates'] == 0
+            and ranking['simulationBudgetExhausted'] is False and not ranking['unavailableReasons'],
+            'JOINT_ORDERED_ACCOUNTING')
+    ordered = quality['orderedExecution']
+    winner = min(grid)
+    order, amounts = grid[winner]
+    paths = quality['retainedAllocationPaths']
+    routes = ordered['routes']
+    require(ordered['planHash'] == ranking['selectedPlanHash'] == quote['planHash']
+            and ordered['consumedIn'] == ordered['requiredSellAmount'] == str(winner)
+            and len(routes) == len(order) == 2
+            and all(route['edges'] == paths[i] and route['amount_in'] == str(amount)
+                    and int(route['amount_out']) * 2 == int(quote['buyAmount'])
+                    for route, i, amount in zip(routes, order, amounts)), 'JOINT_ORDERED_WINNER')
+    seen = set()
+    for plan, row in executions.items():
+        actual = row['outcome']
+        amount = int(actual['actual_input_consumed'])
+        require(amount in grid and amount not in seen and actual['actual_buy_amount'] == quote['buyAmount']
+                and ('splitExecutor' in row) == (len(grid[amount][0]) == 2)
+                and (amount == winner) == (plan == ordered['planHash']), 'JOINT_ORDERED_EXECUTIONS')
+        seen.add(amount)
+    single = min(k for k in grid if len(grid[k][0]) == 1)
+    expected = {single, winner} if fast else set(grid)
+    if fast and attempts == 3:
+        expected.update(k for k in grid if len(grid[k][0]) == 2)
+    require(seen == expected, 'JOINT_ORDERED_EXECUTIONS')
+    # In this fixture the winner beats even a zero-fee execution of every other grid plan.
+    fee = (int(ordered['costs']['payerNetNativeDebit']) + 2) // 3
+    objective = winner + fee
+    require(0 < fee and objective < min(set(grid) - {winner})
+            and optimizer['selected_cost_token_units'] == str(fee)
+            and optimizer['signed_objective_token_units'] == str(objective)
+            and executions[ordered['planHash']]['costs']['transactionEconomics']['sellTokenFee'] == str(fee),
+            'JOINT_ORDERED_BOUND')
+    return dict(split_policy=policy, ordered_input=str(winner), objective=str(objective), zero_fee_dominated=dominated,
+                grid=[dict(path_indices=list(order), required_input=str(k), priced=k in seen)
+                      for k, (order, _) in grid.items()])
+
+
 def check_selected_dag(quote, request, report):
     from ordered_split_http import check_adjusted_quote, digest as commitment, shared_candidate_version
 
@@ -411,6 +501,9 @@ def exercise(info, source, report, state_root, kind, out, worker_sha256):
     for quotes, observed in waves:
         observed['evm_dag_pair'] = check_dag_pair(quotes['evm'])
         observed['evm_selected_dag'] = check_selected_dag(quotes['evm'], evm, report)
+        if kind == 'EXACT_OUT':
+            grid = exact_out_grid(quotes['evm'], evm, report['binding'])
+            observed['evm_ordered_grid'] = check_ordered_pruning(quotes['evm'], grid, quotes is fast)
     proof = http(info, f"/internal/quotes/{verified['quoteId']}/evidence")['quote_verification_evidence']
     save(out / 'evm-proof.json', proof)
     if worker_sha256 is not None:

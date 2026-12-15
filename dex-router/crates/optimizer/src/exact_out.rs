@@ -467,6 +467,13 @@ struct OverBudgetSplit {
     shares: Vec<(usize, BigUint)>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum SplitPricing {
+    InOrder,
+    SharedOverBudget,
+    LowerInputFirst,
+}
+
 struct Solver<'a, 's, 'e> {
     pools: &'a [Pool],
     paths: &'a [ExactOutPathQuote],
@@ -647,8 +654,17 @@ impl Solver<'_, '_, '_> {
         proposals: &[ExactOutProposal],
         target: &Amount,
     ) -> Result<Option<ExactOutAllocation>> {
-        let complete = target == self.output;
-        match self.replay_candidate(proposals, target)? {
+        let replay = self.replay_candidate(proposals, target)?;
+        self.offer_replay(proposals, target == self.output, replay)
+    }
+
+    fn offer_replay(
+        &mut self,
+        proposals: &[ExactOutProposal],
+        complete: bool,
+        replay: Option<AllocationEvaluation>,
+    ) -> Result<Option<ExactOutAllocation>> {
+        match replay {
             Some(AllocationEvaluation::Affordable(candidate)) if !complete => Ok(Some(candidate)),
             Some(AllocationEvaluation::Affordable(candidate)) => {
                 self.offer_affordable(candidate)?;
@@ -1309,12 +1325,59 @@ impl Solver<'_, '_, '_> {
         Ok(())
     }
 
+    // Both orderings are members of this grid. Replay their mutations separately
+    // and let the fee evaluator decide whether the second still needs pricing.
+    fn offer_grid_pair(
+        &mut self,
+        plan: &[(usize, usize)],
+        completed: &mut GridReplays,
+    ) -> Result<bool> {
+        let &[(a, mid), (b, end)] = plan else {
+            return Ok(false);
+        };
+        let reverse = [(b, mid), (a, end)];
+        if mid * 2 != end
+            || self.requires_first_route[a]
+            || self.evaluations + 2 > self.limits.max_evaluations
+            || completed.contains(&reverse)
+            || !crate::shared_v2::shares_pool(
+                [a, b].into_iter().map(|i| self.paths[i].edges.as_slice()),
+            )
+        {
+            return Ok(false);
+        }
+        let Some((first, target)) = self.grid_proposals(plan)? else {
+            return Ok(false);
+        };
+        let Some((second, _)) = self.grid_proposals(&reverse)? else {
+            return Ok(false);
+        };
+        let left = self.replay_candidate(&first, &target)?;
+        let right = self.replay_candidate(&second, &target)?;
+        let mut pair = [(&first, left), (&second, right)];
+        if matches!(
+            (&pair[0].1, &pair[1].1),
+            (Some(AllocationEvaluation::Affordable(x)), Some(AllocationEvaluation::Affordable(y)))
+                if y.required_input < x.required_input
+        ) {
+            pair.swap(0, 1);
+        }
+        for (proposals, replay) in pair {
+            self.check()?;
+            self.offer_replay(proposals, true, replay)?;
+        }
+        completed.insert(plan);
+        completed.insert(&reverse);
+        Ok(true)
+    }
+
     fn enumerate(
         &mut self,
         plan: &mut Vec<(usize, usize)>,
         start: usize,
         routes_remaining: usize,
         completed: &mut GridReplays,
+        pair_orders: bool,
     ) -> Result<()> {
         self.check()?;
         let remaining = self.limits.parts - start;
@@ -1341,8 +1404,10 @@ impl Solver<'_, '_, '_> {
                 }
                 plan.push((index, end));
                 if routes_remaining > 1 {
-                    self.enumerate(plan, end, routes_remaining - 1, completed)?;
-                } else if !completed.contains(plan) {
+                    self.enumerate(plan, end, routes_remaining - 1, completed, pair_orders)?;
+                } else if !(completed.contains(plan)
+                    || pair_orders && self.offer_grid_pair(plan, completed)?)
+                {
                     let before = self.evaluations;
                     self.evaluate_grid_plan(plan)?;
                     if self.evaluations != before {
@@ -1478,7 +1543,7 @@ pub fn optimize_with_limits(
             refinement_until: None,
         },
         None,
-        false,
+        SplitPricing::InOrder,
     )
 }
 
@@ -1503,7 +1568,7 @@ pub fn optimize_with_refinement_cutoff(
             refinement_until: Some(refine_until),
         },
         None,
-        false,
+        SplitPricing::InOrder,
     )
 }
 
@@ -1532,7 +1597,7 @@ pub fn optimize_with_costs(
             evaluate: &mut |allocation| evaluator(allocation).map(CandidateCost::from),
             max_plans: None,
         },
-        false,
+        SplitPricing::InOrder,
     )
 }
 
@@ -1599,7 +1664,33 @@ pub fn optimize_with_budgeted_candidate_checks(
             refinement_until: Some(refinement.refine_until),
         },
         checks,
-        false,
+        SplitPricing::InOrder,
+    )
+}
+
+/// Opt in only when the evaluator can use a cheaper complete allocation to
+/// bound later fees. Every affordable replay still reaches the evaluator.
+pub fn optimize_with_input_ordered_candidate_checks(
+    pools: &[Pool],
+    paths: &[ExactOutPathQuote],
+    output: &Amount,
+    max_input: &Amount,
+    limits: OptimizationLimits,
+    refinement: RefinementExecution<'_>,
+    checks: CandidateChecks<'_, ExactOutAllocation>,
+) -> Result<CostOptimization<ExactOutOptimization>> {
+    optimize_costed(
+        pools,
+        paths,
+        output,
+        max_input,
+        limits,
+        AllocationExecution {
+            runtime: refinement.execution,
+            refinement_until: Some(refinement.refine_until),
+        },
+        checks,
+        SplitPricing::LowerInputFirst,
     )
 }
 
@@ -1620,7 +1711,7 @@ pub fn optimize_with_shared_candidate_checks(
             runtime: refinement.execution,
             refinement_until: Some(refinement.refine_until),
         },
-        checks, true,
+        checks, SplitPricing::SharedOverBudget,
     )
 }
 
@@ -1646,7 +1737,7 @@ pub fn optimize_with_admission(
             refinement_until: Some(refinement.refine_until),
         },
         Some(&mut scorer),
-        false,
+        SplitPricing::InOrder,
     )
 }
 
@@ -1658,7 +1749,7 @@ fn optimize_costed(
     limits: OptimizationLimits,
     execution: AllocationExecution<'_>,
     checks: CandidateChecks<'_, ExactOutAllocation>,
-    shared_over_budget: bool,
+    split_pricing: SplitPricing,
 ) -> Result<CostOptimization<ExactOutOptimization>> {
     let mut scorer = Scorer::new(checks);
     let mut optimized = optimize_inner(
@@ -1669,7 +1760,7 @@ fn optimize_costed(
         limits,
         execution,
         Some(&mut scorer),
-        shared_over_budget,
+        split_pricing,
     )?;
     let (allocation, ranking) =
         scorer.finish(optimized.allocation, optimized.off_grid_evaluations > 0);
@@ -1697,7 +1788,7 @@ fn optimize_inner<'a>(
     limits: OptimizationLimits,
     execution: AllocationExecution<'a>,
     scorer: Option<&mut Scorer<'_, ExactOutAllocation>>,
-    shared_over_budget: bool,
+    split_pricing: SplitPricing,
 ) -> Result<ExactOutOptimization> {
     let funds = execution.runtime.funds;
     if pools
@@ -1761,7 +1852,8 @@ fn optimize_inner<'a>(
         best: None,
         best_splits: SplitLeaders::new(),
         shared_splits: SplitLeaders::new(),
-        over_budget_shared_splits: shared_over_budget.then(SplitLeaders::new),
+        over_budget_shared_splits: (split_pricing == SplitPricing::SharedOverBudget)
+            .then(SplitLeaders::new),
         over_budget_splits: SplitLeaders::new(),
         single_route_baseline: None,
         exhausted: false,
@@ -2049,11 +2141,27 @@ fn optimize_inner<'a>(
                     }
                 }
             }
+            // Keep seeded and budget-limited searches in their original order.
+            let work = count + solver.off_grid_evaluations + fee_seed_overhead;
+            let pair_orders = split_pricing == SplitPricing::LowerInputFirst
+                && !seed_limited
+                && work <= limits.max_evaluations
+                && solver
+                    .scorer
+                    .as_ref()
+                    .and_then(|s| s.max_plans())
+                    .is_some_and(|n| n >= work);
             for depth in 2..=grid_splits {
                 if solver.exhausted {
                     break;
                 }
-                solver.enumerate(&mut Vec::new(), 0, depth, &mut completed)?;
+                solver.enumerate(
+                    &mut Vec::new(),
+                    0,
+                    depth,
+                    &mut completed,
+                    pair_orders && depth == 2,
+                )?;
             }
         }
         let split_grid_exhaustive = !solver.exhausted;

@@ -511,6 +511,10 @@ impl Api {
                     });
                     let optimize = if worker_verifier.as_ref().is_some_and(|verifier| verifier.has_shared_executor(true, true, true)) {
                         xone_optimizer::exact_out::optimize_with_shared_candidate_checks
+                    } else if model.as_ref().is_some_and(|m| {
+                        m.can_prioritize_exact_out_input(allocation_limits.max_evaluations)
+                    }) {
+                        xone_optimizer::exact_out::optimize_with_input_ordered_candidate_checks
                     } else {
                         xone_optimizer::exact_out::optimize_with_budgeted_candidate_checks
                     };

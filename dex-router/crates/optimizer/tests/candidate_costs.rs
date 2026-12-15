@@ -400,6 +400,145 @@ fn whole_direct_pricing_matches_all_four_routes_despite_a_better_shard_rate() {
 }
 
 #[test]
+fn exact_out_shared_orders_use_gross_input_only_to_schedule_pricing() {
+    use xone_domain::v2_swap;
+    use xone_optimizer::exact_out::{
+        optimize_with_budgeted_candidate_checks, optimize_with_input_ordered_candidate_checks,
+    };
+
+    let block =
+        serde_json::from_str::<Snapshot>(include_str!("../../../test/fixtures/evm/baseline.json"))
+            .unwrap()
+            .reference
+            .block;
+    for second_reserve in [1000, 1500] {
+        let mut pools = [
+            bound_pool(1, 1000, 2000),
+            bound_pool(2, second_reserve, 2000),
+            bound_pool(3, 1000, 2000),
+            // An extra branch hop avoids duplicate factory pairs. For all q
+            // here, floor(q * 10^9 / (10^9 + 1000 - q)) + 1 == q.
+            bound_pool(4, 997_000_000, 1_000_001_000),
+        ];
+        let branch = "0x0000000000000000000000000000000000000012";
+        let middle = "0x0000000000000000000000000000000000000013";
+        pools[0].token1 = middle.into();
+        pools[1].token0 = branch.into();
+        pools[1].token1 = middle.into();
+        pools[2].token0 = middle.into();
+        pools[3].token1 = branch.into();
+        for p in &mut pools {
+            p.protocol = v2_swap::PROFILE.into();
+            p.adapter_version = v2_swap::ADAPTER.into();
+            let swap = v2_swap::V2SwapState {
+                raw_balance0: p.reserve0.clone(),
+                raw_balance1: p.reserve1.clone(),
+                block_timestamp_last: 0,
+                price0_cumulative_last: Amount::zero(),
+                price1_cumulative_last: Amount::zero(),
+                unlocked: true,
+                factory_code_sha256: v2_swap::FACTORY_CODE_SHA256.into(),
+                bank_block_number: block.number_or_slot,
+                bank_block_hash: block.hash.clone(),
+                bank_unix_timestamp: block.timestamp_ms / 1000,
+            };
+            let v2 = p.v2.as_mut().unwrap();
+            v2.code_sha256 = v2_swap::PAIR_CODE_SHA256.into();
+            v2.swap = Some(swap);
+            p.validate().unwrap();
+        }
+        let output = amount(500);
+        let mut paths = xone_routing::exact_out::search(
+            &Graph::build(&pools).unwrap(),
+            &pools,
+            SELL,
+            BUY,
+            &output,
+            Budget {
+                split_parts: 2,
+                max_hops: 3,
+                max_candidates: 2,
+                max_expansions: 32,
+            },
+            xone_routing::SearchExecution {
+                max_pools_per_hop: None,
+                control: None,
+                funds: None,
+            },
+        )
+        .unwrap()
+        .candidates;
+        assert_eq!(paths.len(), 2);
+        for _ in 0..2 {
+            paths.reverse();
+            let run = |prioritize: bool, slots: usize, stop: bool| {
+                let optimize = if prioritize {
+                    optimize_with_input_ordered_candidate_checks
+                } else {
+                    optimize_with_budgeted_candidate_checks
+                };
+                let mut seen = Vec::new();
+                let result = optimize(
+                    &pools,
+                    &paths,
+                    &output,
+                    &amount(2000),
+                    limits(2, 2, 4),
+                    RefinementExecution {
+                        execution: execution(),
+                        refine_until: Instant::now() + Duration::from_secs(10),
+                    },
+                    CandidateChecks {
+                        max_plans: Some(slots),
+                        evaluate: &mut |plan| {
+                            if plan.routes.len() == 1 {
+                                return Ok(CandidateCost::Priced(amount(1000)));
+                            }
+                            let first = &plan.routes[0].edges[0].pool_id;
+                            seen.push((plan.required_input.clone(), first.clone()));
+                            if stop && seen.len() == 2 {
+                                return Ok(CandidateCost::BudgetExhausted);
+                            }
+                            // Putting the expensive prefix first saves gross input,
+                            // but its fee more than cancels that saving.
+                            let fee = if first == &pools[3].pool_id { 100 } else { 1 };
+                            Ok(CandidateCost::Priced(amount(fee)))
+                        },
+                    },
+                )
+                .unwrap();
+                (seen, result)
+            };
+            let (mut expected, baseline) = run(false, 4, false);
+            assert_eq!(expected.len(), 2);
+            assert_eq!(run(true, 3, false).0, expected);
+            expected.sort_by(|x, y| x.0.cmp(&y.0));
+            let (seen, priced) = run(true, 4, false);
+            assert_eq!(seen, expected);
+            if second_reserve != 1000 {
+                assert!(seen[0].0 < seen[1].0);
+                assert_eq!(seen[0].1, pools[3].pool_id);
+            }
+            let opt = priced.optimization;
+            assert_eq!(opt.evaluations, 4);
+            assert!(opt.grid_exhaustive);
+            assert_eq!(opt.shared_split_candidates.len(), 2);
+            assert_eq!(opt.allocation.routes[0].edges[0].pool_id, pools[0].pool_id);
+            assert_eq!(
+                opt.allocation.required_input,
+                baseline.optimization.allocation.required_input
+            );
+            assert_eq!(priced.ranking.priced_candidates, 4);
+            assert!(priced.ranking.best_single_route.is_some());
+            let (_, stopped) = run(true, 4, true);
+            assert!(!stopped.optimization.grid_exhaustive);
+            assert_eq!(stopped.ranking.interrupted_candidates, 1);
+            assert_eq!(stopped.ranking.priced_candidates, 3);
+        }
+    }
+}
+
+#[test]
 fn two_fee_attempts_compare_a_single_route_and_a_split_in_both_directions() {
     let pools = [bound_pool(1, 1000, 2000), bound_pool(2, 1000, 2000)];
     let input = amount(400);
