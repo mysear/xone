@@ -1,0 +1,280 @@
+#!/usr/bin/env python3
+"""Exercise one local Router with independent Geth and Solana SBF quote engines."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from http.client import HTTPConnection
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+from threading import Barrier
+import time
+from urllib.parse import urlsplit
+
+from grid_parity import digest, parse_json, read, require
+
+
+ROOT = Path(__file__).resolve().parents[3]
+PROVIDER = 'solana_route_economics::joint_verified_bank_provider'
+ENGINES = ('evm', 'solana')
+KINDS = ('EXACT_IN', 'EXACT_OUT')
+
+
+def save(path, obj):
+    path.write_text(json.dumps(obj, sort_keys=True, allow_nan=False) + '\n')
+
+
+@contextmanager
+def started(command, cwd, env, ready, log):
+    with log.open('xb') as stream, subprocess.Popen(command, cwd=cwd, env=env,
+                                                    stdout=stream, stderr=subprocess.STDOUT) as proc:
+        try:
+            deadline = time.monotonic() + 35
+            while not ready.is_file():
+                require(proc.poll() is None and time.monotonic() < deadline, 'JOINT_START_' + log.stem)
+                time.sleep(.05)
+            yield proc, read(ready)[0]
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+
+
+def http(info, path, body=None):
+    url = urlsplit(info['api'])
+    require(url.scheme == 'http' and url.hostname == '127.0.0.1' and url.port, 'JOINT_ENDPOINT')
+    conn = HTTPConnection(url.hostname, url.port, timeout=65)
+    try:
+        conn.request('GET' if body is None else 'POST', path, None if body is None else json.dumps(body),
+                     {'Content-Type': 'application/json', 'Authorization': 'Bearer ' + info['token']})
+        response = conn.getresponse()
+        raw = response.read((16 << 20) + 1)
+        require(len(raw) <= 16 << 20, 'JOINT_RESPONSE_SIZE')
+        if response.status != 200:
+            raise RuntimeError(f'JOINT_HTTP_{response.status}_{parse_json(raw).get("error")}')
+        return raw.decode() if path == '/metrics' else parse_json(raw)
+    finally:
+        conn.close()
+
+
+def check_window(timing):
+    require(timing.keys() == set(ENGINES), 'JOINT_ENGINES')
+    overlap = min(t['end_ns'] for t in timing.values()) - max(t['start_ns'] for t in timing.values())
+    require(overlap > 0, 'JOINT_NO_HTTP_OVERLAP')
+    return overlap
+
+
+def observation(quote):
+    quality = quote['quality']
+    ranking = quality['costRanking']
+    return dict(quote_id=quote['quoteId'], evidence_id=quote['verification'].get('evidenceId'),
+                state_age_ms=quote['stateAgeMs'], consumed_in=quote['consumedIn'],
+                gross_out=quote['grossBuyAmount'], simulation_attempts=ranking.get('simulationAttempts'),
+                shared_attempts=ranking.get('sharedSimulationAttempts'), request_attempts=ranking.get('requestAttempts'),
+                budget_exhausted=quality.get('budgetExhausted'), budget_reasons=quality.get('budgetReasons'))
+
+
+def wave(info, kind, requests, mode, path):
+    gate = Barrier(2, timeout=10)
+    endpoint = '/v1/quote' if kind == 'EXACT_IN' else '/v1/quote-exact-out'
+
+    def send(engine):
+        body = dict(requests[engine], verification=mode)
+        gate.wait()
+        requested_ms = time.time_ns() // 1_000_000
+        start = time.monotonic_ns()
+        quote = http(info, endpoint, body)
+        end = time.monotonic_ns()
+        return quote, dict(start_ns=start, end_ns=end, elapsed_ns=end - start, requested_ms=requested_ms)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        jobs = {engine: pool.submit(send, engine) for engine in ENGINES}
+        quotes, times = {}, {}
+        for engine, job in jobs.items():
+            quotes[engine], times[engine] = job.result()
+    save(path, dict(quotes=quotes, timing=times))
+    return quotes, dict(timing=times, overlap_ns=check_window(times), window_scope='CLIENT_HTTP',
+                        observations={key: observation(q) for key, q in quotes.items()})
+
+
+def check_response(request, quote, mode):
+    kind = request['kind']
+    require(kind in KINDS and quote['kind'] == kind and quote['chainKey'] == request['chainKey']
+            == quote['snapshotRef']['block']['chain_key'], 'JOINT_BINDING')
+    verification = quote['verification']
+    if mode == 'VERIFIED':
+        require(verification['level'] == mode and verification['success'] is True
+                and verification['planHash'] == quote['planHash']
+                and verification['evidenceId'], 'JOINT_VERIFICATION')
+    else:
+        require(verification['level'] == 'INDICATIVE' and verification['success'] is False, 'JOINT_FAST')
+    amount_in, amount_out = quote['consumedIn'], quote['grossBuyAmount']
+    require(all(isinstance(n, str) and re.fullmatch('[1-9][0-9]*', n) for n in (amount_in, amount_out)),
+            'JOINT_AMOUNTS')
+    if kind == 'EXACT_IN':
+        require(amount_in == request['sellAmount'], 'JOINT_INPUT')
+    else:
+        require(amount_out == request['buyAmount'] and int(amount_in) <= int(request['maxSellAmount']),
+                'JOINT_OUTPUT')
+
+
+def check_metrics(text, requests):
+    counters = {}
+    for line in text.splitlines():
+        if not line.startswith('xone_quote_chain_'):
+            continue
+        label, raw = line.rsplit(' ', 1)
+        require(label not in counters, 'JOINT_DUPLICATE_METRIC')
+        counters[label] = raw
+    for engine, request in requests.items():
+        for mode, count in [('FAST', 1), ('VERIFIED', 2)]:
+            key = f'chain="{request["chainKey"]}",verification="{mode}"'
+            for name, suffix in [('mode_requests_total', ''), ('mode_results_total', ',result="success"'),
+                                 ('mode_duration_seconds_count', ''),
+                                 ('quality_responses_total', f',kind="{request["kind"]}"')]:
+                require(counters.get(f'xone_quote_chain_{name}{{{key}{suffix}}}') == str(count),
+                        'JOINT_METRIC_' + name)
+            for measured in ENGINES:
+                for verdict in ('success', 'rejected', 'unavailable', 'timeout', 'cancelled'):
+                    name = f'xone_quote_chain_final_verifications_total{{{key},engine="{measured}",result="{verdict}"}}'
+                    expected = 0
+                    if measured == engine and mode == 'VERIFIED' and verdict == 'success':
+                        expected = 2 if engine == 'solana' else 1
+                    require(counters.get(name) == str(expected), 'JOINT_FINAL_ENGINE')
+
+
+def check_sbf_pair(cold, repeat, reference):
+    from ordered_split_http import digest as commitment
+
+    for quote in (cold, repeat):
+        ranking = quote['quality']['costRanking']
+        selected = ranking['selectedExecution']
+        require(ranking['quoteCachePolicy'] == 'RESIMULATE_MESSAGE_AT_CURRENT_BANK'
+                and ranking['simulationAttempts'] > 0, 'JOINT_SBF_POLICY')
+        require(quote['snapshotRef'] == reference == selected['snapshotRef']
+                and quote['verification']['executionContextBlockHash'] == reference['block']['hash']
+                and selected['planHash'] == quote['planHash'] == ranking['selectedPlanHash']
+                and quote['verification']['evidenceId'] == commitment(selected)
+                and selected['actualInput'] == quote['consumedIn']
+                and selected['actualOutput'] == quote['grossBuyAmount'], 'JOINT_SBF')
+    require(all(cold[k] == repeat[k] for k in ('requestHash', 'quoteViewId', 'consumedIn', 'grossBuyAmount',
+                                               'feeAdjustedAmount', 'routes', 'routeSettlements')),
+            'JOINT_SBF_ECONOMICS')
+    require(cold['validity']['expiresAtMs'] < repeat['validity']['expiresAtMs']
+            and cold['quoteId'] != repeat['quoteId'] and cold['planHash'] != repeat['planHash']
+            and cold['verification']['evidenceId'] != repeat['verification']['evidenceId'], 'JOINT_SBF_REUSE')
+
+
+def exercise(info, source, report, state_root, kind, out):
+    from ordered_split_http import (audit_execution_binding, audit_shared_window, audit_verified_identity,
+                                    check_cached_quote, digest as commitment)
+
+    evm = info['request' if kind == 'EXACT_IN' else 'exactOutRequest']
+    requests = dict(evm=dict(evm, verification='VERIFIED'), solana=info['solanaRequest'])
+    require(requests['solana'] == source['request'] and all(r['kind'] == kind for r in requests.values()),
+            'JOINT_INPUT_REQUEST')
+    save(out / 'requests.json', requests)
+    cold, first = wave(info, kind, requests, 'VERIFIED', out / 'cold.json')
+    repeat, second = wave(info, kind, requests, 'VERIFIED', out / 'repeat.json')
+    fast, last = wave(info, kind, requests, 'FAST', out / 'fast.json')
+    for engine, request in requests.items():
+        for quotes, mode in [(cold, 'VERIFIED'), (repeat, 'VERIFIED'), (fast, 'FAST')]:
+            check_response(request, quotes[engine], mode)
+        require(cold[engine]['snapshotRef'] == fast[engine]['snapshotRef']
+                and cold[engine]['quoteId'] != fast[engine]['quoteId']
+                and cold[engine]['requestHash'] != fast[engine]['requestHash'], 'JOINT_MODE_ISOLATION')
+    verified = cold['evm']
+    check_cached_quote(verified, repeat['evm'], second['timing']['evm']['requested_ms'])
+    check_sbf_pair(cold['solana'], repeat['solana'], source['snapshot']['reference'])
+    audit_shared_window(requests['evm'], verified)
+    audit_shared_window(evm, fast['evm'])
+    audit_execution_binding(evm, fast['evm'], report['binding']['pools'])
+    proof = http(info, f"/internal/quotes/{verified['quoteId']}/evidence")['quote_verification_evidence']
+    save(out / 'evm-proof.json', proof)
+    unified = requests['evm'].copy()
+    unified['mode'] = unified.pop('kind')
+    audit_verified_identity(unified, verified, proof, report)
+    node = proof['nodeSimulation']
+    require(node['sourceStateRoot'] == state_root and verified['verification']['evidenceId'] == commitment(proof)
+            and node['settlement']['actualInputConsumed'] == verified['consumedIn']
+            and node['settlement']['actualBuyAmount'] == verified['grossBuyAmount'], 'JOINT_GETH')
+    metrics = http(info, '/metrics')
+    (out / 'metrics.txt').write_text(metrics)
+    check_metrics(metrics, requests)
+    second['reuse_basis'] = dict(evm='IDENTICAL_VERIFIED_QUOTE_AND_EVIDENCE_EXCEPT_STATE_AGE',
+                                 solana='RESIMULATE_MESSAGE_AT_CURRENT_BANK')
+    second['reused'] = dict(evm=True, solana=False)
+    return dict(kind=kind, cold=first, repeat=second, fast=last, verified_requests=4, fast_requests=2), cold['solana']
+
+
+def run_kind(args, kind, out):
+    from ordered_split_http import prepare, shared_geth_bank
+
+    out.mkdir()
+    report = read(args.bank)[0]
+    require('orderedExecutor' in report['binding'], 'JOINT_ORDERED_EXECUTOR')
+    with tempfile.TemporaryDirectory(prefix='xone-joint-') as temp:
+        root = Path(temp)
+        provider = root / 'provider'
+        provider.mkdir()
+        env = {k: v for k, v in os.environ.items() if not k.startswith('XONE_')}
+        env.update(XONE_JOINT_SOLANA_DIR=str(provider), XONE_JOINT_KIND=kind)
+        command = [args.provider, '--ignored', '--exact', PROVIDER]
+        log = out / 'provider.log'
+        with started(command, ROOT / 'dex-router/crates/quote-api', env, provider / 'ready.json', log) as (proc, source):
+            save(out / 'solana-snapshot.json', source['snapshot'])
+            with shared_geth_bank(args.node, report, out / 'geth', True, True) as (bank, endpoint, state_root, _):
+                tokens = report['binding']['cases'][0]['legs'][0]['tokens']
+                prices, _, _ = prepare(out / 'prices', 'priced', source=dict(
+                    state_anchor=report['executionBank']['state_anchor'], token_in=tokens[0], token_out=tokens[-1]))
+                config = dict(env, XONE_SHARED_DAG_BANK=str(bank), XONE_SHARED_NODE_RPC=endpoint,
+                              XONE_SHARED_RPC_REFRESH='1', XONE_ALLOCATION_EVALUATIONS='4',
+                              XONE_NATIVE_VALUATION_CONFIG=str(prices), XONE_CANDIDATE_COST_MAX_PLANS='16',
+                              XONE_QUOTE_TTL_MS='60000')
+                ready = root / 'info.json'
+                with started([args.harness, ready], ROOT, config, ready, out / 'router.log') as (router, info):
+                    result, quote = exercise(info, source, report, state_root, kind, out)
+                    require(router.poll() is None and proc.poll() is None, 'JOINT_EARLY_EXIT')
+                    result.update(router_pid=router.pid, provider_pid=proc.pid)
+                    save(provider / 'quote.json', quote)
+                    (provider / 'release').touch()
+                    require(proc.wait(timeout=20) == 0, 'JOINT_PROVIDER_FAILED')
+        require(log.read_text().splitlines().count('test ' + PROVIDER + ' ... ok') == 1,
+                'JOINT_PROVIDER_SKIPPED')
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for flag in ('harness', 'node', 'bank', 'provider', 'output'):
+        parser.add_argument('--' + flag, type=lambda s: Path(s).resolve(), required=True)
+    args = parser.parse_args()
+    out = args.output
+    out.mkdir(mode=0o700, parents=True, exist_ok=False)
+    sources = {k: getattr(args, k) for k in ('harness', 'node', 'bank', 'provider')}
+    hashes = {name: digest(path.read_bytes()) for name, path in sources.items()}
+    result = dict(scope='LOCAL_CONTROLLED_GETH_SBF_QUOTES', mainnet_verified=False, production_ready=False,
+                  passed=False, input_sha256=hashes, cases=[])
+    save(out / 'report.json', result)
+    for kind in KINDS:
+        result['cases'].append(run_kind(args, kind, out / kind.lower()))
+        save(out / 'report.json', result)
+    require(all(digest(path.read_bytes()) == hashes[k] for k, path in sources.items()), 'JOINT_INPUT_CHANGED')
+    result['latency_ns'] = {}
+    for phase in ('cold', 'repeat', 'fast'):
+        times = sorted(t['elapsed_ns'] for c in result['cases'] for t in c[phase]['timing'].values())
+        result['latency_ns'][phase] = dict(count=len(times), p95_ns=times[(95 * len(times) - 1) // 100])
+    result.update(passed=True, artifacts={str(p.relative_to(out)): digest(p.read_bytes())
+                                         for p in sorted(out.rglob('*')) if p.is_file() and p != out / 'report.json'})
+    save(out / 'report.json', result)
+    print(out / 'report.json')
+
+
+if __name__ == '__main__':
+    main()

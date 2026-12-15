@@ -124,6 +124,112 @@ fn make_pair(split: bool, exact_out: bool) -> (Bank, Pool, Value) {
     (bank, second, req)
 }
 
+// The joint driver runs the actual quote handlers in a separate, dual-chain
+// process. This process owns only the controlled Bank and its account witness.
+#[tokio::test]
+#[ignore = "requires the joint EVM/Solana quote driver and its release signal"]
+async fn joint_verified_bank_provider() {
+    use std::{env, fs, path::PathBuf, time::Duration};
+
+    assert!(env::var_os("XONE_TEST_SUBMISSION_DIR").is_none());
+    let dir = PathBuf::from(env::var_os("XONE_JOINT_SOLANA_DIR").unwrap());
+    let exact_out = match env::var("XONE_JOINT_KIND").unwrap().as_str() {
+        "EXACT_IN" => false,
+        "EXACT_OUT" => true,
+        _ => panic!("unexpected joint quote kind"),
+    };
+    let release = dir.join("release");
+    let response = dir.join("quote.json");
+    assert!(!release.exists() && !response.exists());
+    let (mut bank, second, mut request) = make_pair(false, exact_out);
+    request["verification"] = "VERIFIED".into();
+    let (api, snapshot, rpc, owner) = same_bank(&mut bank, Some(second), 1).await;
+    let config = &api.config.config;
+    assert!(!config.api.transaction_submission_enabled);
+    let chain = config
+        .chains
+        .iter()
+        .find(|chain| chain.key == snapshot.reference.block.chain_key)
+        .unwrap();
+    let mut ready = tempfile::NamedTempFile::new_in(&dir).unwrap();
+    serde_json::to_writer(
+        &mut ready,
+        &json!({
+            "snapshot":snapshot, "request":request, "rpc_url":chain.rpc_urls[0],
+            "owner_url":config.journal.source_urls[0], "genesis_hash":chain.genesis_hash,
+        }),
+    )
+    .unwrap();
+    ready.persist_noclobber(dir.join("ready.json")).unwrap();
+    let released = tokio::time::timeout(Duration::from_secs(180), async {
+        while !release.is_file() {
+            assert!(!rpc.is_finished() && !owner.is_finished());
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await;
+    for task in [rpc, owner] {
+        task.abort();
+        let _ = task.await;
+    }
+    released.expect("joint quote driver did not release the Bank");
+    let quote: Value = serde_json::from_slice(&fs::read(response).unwrap()).unwrap();
+    check_joint_quote(&quote, &request, &snapshot);
+}
+
+fn check_joint_quote(quote: &Value, request: &Value, snapshot: &xone_domain::Snapshot) {
+    let verification = &quote["verification"];
+    assert_eq!(verification["level"], "VERIFIED");
+    assert_eq!(verification["success"], true);
+    assert_eq!(
+        verification["simulatorVersion"],
+        "xone-solana-sbf-versioned-bank/1"
+    );
+    assert_eq!(
+        verification["executionContextBlockHash"],
+        snapshot.reference.block.hash
+    );
+    assert_eq!(quote["snapshotRef"], json!(snapshot.reference));
+    assert_eq!(quote["kind"], request["kind"]);
+    let ranking = &quote["quality"]["costRanking"];
+    assert_eq!(ranking["costAdjustmentApplied"], true);
+    let selected = &ranking["selectedExecution"];
+    assert_eq!(
+        verification["evidenceId"],
+        xone_domain::hash(selected).unwrap()
+    );
+    assert_eq!(selected["snapshotRef"], quote["snapshotRef"]);
+    assert_eq!(selected["planHash"], quote["planHash"]);
+    assert_eq!(selected["quoteViewId"], quote["quoteViewId"]);
+    for field in ["caller", "recipient", "sellToken", "buyToken"] {
+        assert_eq!(selected[field], request[field]);
+    }
+    assert_eq!(selected["routePathEnds"], json!([2]));
+    assert_eq!(selected["routeIntermediateBalancesReconciled"], true);
+    let legs = selected["routeLegs"].as_array().unwrap();
+    assert_eq!(legs.len(), 2);
+    assert_ne!(legs[0]["poolId"], legs[1]["poolId"]);
+    assert_eq!(legs[0]["input"], quote["consumedIn"]);
+    assert_eq!(legs[0]["output"], legs[1]["input"]);
+    assert_eq!(legs[1]["output"], quote["grossBuyAmount"]);
+    assert_eq!(selected["feeBank"]["priorityFeeLamports"], "1");
+    assert_eq!(selected["feeAtoms"], "5001");
+    assert_eq!(quote["costs"]["networkFeeNative"], "5001");
+    let objective = if request["kind"] == "EXACT_OUT" {
+        assert_eq!(quote["grossBuyAmount"], request["buyAmount"]);
+        assert!(number(quote, "consumedIn") <= number(request, "maxSellAmount"));
+        number(quote, "consumedIn") + 5001
+    } else {
+        assert_eq!(quote["consumedIn"], request["sellAmount"]);
+        number(quote, "grossBuyAmount") - 5001
+    };
+    assert_eq!(
+        quote["feeAdjustedAmount"]["signedAmountAtoms"],
+        objective.to_string()
+    );
+    single_comparison::verify(quote, request, false, 1);
+}
+
 #[tokio::test]
 async fn verified_quote_chain_metrics_follow_original_program_checks() {
     use axum::{

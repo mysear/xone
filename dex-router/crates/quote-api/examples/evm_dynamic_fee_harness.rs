@@ -3,6 +3,8 @@
 //! No external RPC, signing, or transaction submission.
 #[path = "../../execution-preparation/tests/support/evm_rpc_fixture.rs"]
 mod bank;
+#[path = "evm_dynamic_fee_harness/joint.rs"]
+mod joint;
 use serde_json::{json, Value};
 use xone_domain::{hash, Snapshot};
 use xone_simulation::{evm_fixture::*, worker::LocalSimulationBundle};
@@ -326,6 +328,10 @@ async fn main() {
     )
     .unwrap();
     config.token = "dynamic-fee-http-local-test-20261117".into();
+    let joint_bank = std::env::var_os("XONE_JOINT_SOLANA_DIR").map(|directory| {
+        assert!(dag.is_some() && prepared_http.is_none() && args.len() == 2);
+        joint::Bank::read(std::path::Path::new(&directory), &config)
+    });
     if bundle.op_attributes_calldata.is_some() || use_split_bank {
         let mut chain = config
             .config
@@ -440,6 +446,9 @@ async fn main() {
     if args.len() == 3 {
         config.config.api.cors_allowed_origins = vec![args[2].clone()];
     }
+    if let Some(bank) = &joint_bank {
+        bank.configure(&mut config);
+    }
     let api = xone_quote_api::Api::new(config).unwrap();
     api.replica.install_baseline(snapshot).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -453,11 +462,19 @@ async fn main() {
         info["pathCase"] = json!({"id":case["id"],"kind":case["kind"],
             "path":case["path"],"syntheticHeader":approval_state.is_none()});
     }
+    let handler = if let Some(bank) = joint_bank {
+        api.replica.install_baseline(bank.snapshot).unwrap();
+        info["solanaRequest"] = bank.request;
+        api.handler()
+            .layer(axum::middleware::from_fn(joint::quotes_only))
+    } else {
+        api.handler()
+    };
     // Readers use the presence of info_path as the startup signal.
     let mut ready = tempfile::NamedTempFile::new_in(info_path.parent().unwrap()).unwrap();
     serde_json::to_writer_pretty(ready.as_file_mut(), &info).unwrap();
     ready.persist(info_path).unwrap();
-    axum::serve(listener, api.handler())
+    axum::serve(listener, handler)
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
         })

@@ -912,6 +912,31 @@ python3 integration/tools/acceptance/multihop_commitment.py "$out/fixed_eth_mult
 
 报告只覆盖离线固定样本。Solana 仍使用三个不同槽位，Base 沿用前述代币模型、回调和缺失费用累计槽限制。共享池在本地 Geth 上核对计划、执行、费用和预算。采集前后的 Router 摘要可与 Solana 归档对照，Rust 测试生成的 EVM 样本按策略与原件逐笔核对。该结果不授予生产准入，未签名或广播主网交易。
 
+### 同一 Router 的 EVM 和 Solana 联合报价
+
+在仓库根目录执行，沿用上文的共享池 Node 依赖和 Solana SBF 运行时、程序及固定账户样本。使用默认 Cargo 输出目录。每次运行需指定新的结果目录。
+
+```sh
+set -e
+export RUST_MIN_STACK=17477216
+out=$(mktemp -d "$PWD/integration/artifacts/local/joint.XXXXXX")
+(cd integration/tools/reference/singleton-advanced/receipt-node && go build -o "$out/receipt-node" .)
+node integration/tools/ci/ordered-v2-split-replay.cjs "$out/dag.json" --compare-dag
+(cd dex-router && cargo +1.90.0 build --locked -p xone-quote-api --example evm_dynamic_fee_harness &&
+  cargo +1.90.0 test --locked -p xone-quote-api --test solana_native_economics \
+    --no-run --message-format=json >"$out/build.jsonl")
+provider=$(python3.11 -c '
+import json, sys
+[path] = [a["executable"] for line in sys.stdin if (a := json.loads(line)).get("executable")
+          and a["target"]["name"] == "solana_native_economics"]
+print(path)' <"$out/build.jsonl")
+python3.11 -B integration/tools/acceptance/joint_verified_quotes.py \
+  --harness "$PWD/dex-router/target/debug/examples/evm_dynamic_fee_harness" \
+  --node "$out/receipt-node" --bank "$out/dag.json" --provider "$provider" --output "$out/results"
+```
+
+ExactIn 和 ExactOut 分别启动一个 Router，每个进程都加载本地 Geth 与受控 Solana Bank。每轮同时向两条链发送请求，先取首次 VERIFIED，再重复相同请求，最后取 FAST。EVM 重复报价仅允许状态年龄变化，Solana 按当前 Bank 重新仿真。检查 `results/report.json` 的通过标记及两个方向目录中的报价、证据和逐链指标。客户端 HTTP 请求时间重叠只能证明请求同时在途。该小样本不用于认定主网验收或生产延迟达标。
+
 ### 固定快照报价与执行计划回放
 
 从仓库根目录运行。需要本地 Rust 依赖缓存和 Python 3。第一次运行生成新样本，第二次直接用编译好的工具复核同一批输入。
