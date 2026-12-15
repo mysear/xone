@@ -472,6 +472,30 @@ fn is_forward_refresh(
 }
 
 impl Api {
+    async fn initial_quote_view(&self, chain: &str, deadline: Instant) -> Result<Arc<QuoteView>> {
+        // Subscribe before acquisition so publication between the failed read
+        // and parking cannot lose a notification. Never wait on a later poll.
+        let retry = self.chain_sync.get(chain).and_then(ChainSync::subscribe_baseline_retry);
+        let (mut retry, unavailable) = match (retry, self.acquire_quote_view(chain)) {
+            (Some(retry), Err(error)) if error.0 == "CHAIN_NOT_READY" => (retry, error),
+            (_, result) => return result,
+        };
+        let now = Instant::now();
+        let until = now + (deadline.saturating_duration_since(now) / 2).min(Duration::from_millis(150));
+        if until <= now
+            || !matches!(tokio::time::timeout_at(until.into(), retry.changed()).await, Ok(Ok(())))
+            || Instant::now() >= until
+        {
+            return Err(unavailable);
+        }
+        let view = self.acquire_quote_view(chain)?;
+        if !retry.borrow().ptr_eq(&Arc::downgrade(&view)) {
+            return Err(unavailable);
+        }
+        self.check_view(&view)?;
+        Ok(view)
+    }
+
     pub(super) async fn quote_with_current_view<F>(
         &self,
         chain: &str,
@@ -484,7 +508,7 @@ impl Api {
     {
         let deadline =
             Instant::now() + Duration::from_millis(self.config.config.api.quote_timeout_ms);
-        let mut view = self.acquire_quote_view(chain)?;
+        let mut view = self.initial_quote_view(chain, deadline).await?;
         let mut refresh_retried = false;
         let progress = Arc::new(QuoteProgress::default());
         loop {
@@ -977,6 +1001,72 @@ mod tests {
             assert_eq!(status["first_successful_quote_ms"].is_null(), estimate);
             assert!(status["first_verified_quote_ms"].is_null());
         }
+    }
+
+    fn assert_waiting<F: std::future::Future>(future: std::pin::Pin<&mut F>) {
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(future.poll(&mut context).is_pending());
+    }
+
+    #[tokio::test]
+    async fn initial_view_wait_is_shared_without_pinning_a_slot() {
+        let api = single_view_api();
+        api.replica.install_baseline(snapshot(1)).unwrap();
+        api.replica.suspend(CHAIN);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let retry = api.chain_sync[CHAIN].begin_baseline_retry();
+        let a = api.initial_quote_view(CHAIN, deadline);
+        let b = api.initial_quote_view(CHAIN, deadline);
+        tokio::pin!(a, b);
+        assert_waiting(a.as_mut());
+        assert_waiting(b.as_mut());
+        assert_eq!(retry.receiver_count(), 2);
+        api.replica.install_baseline(snapshot(2)).unwrap();
+        let restored = api.replica.view(CHAIN).unwrap();
+        retry.send_replace(Arc::downgrade(&restored));
+        drop(retry);
+        assert!(Arc::ptr_eq(&a.await.unwrap(), &restored));
+        assert!(Arc::ptr_eq(&b.await.unwrap(), &restored));
+        assert_eq!(api.replica.quote_view_stats(CHAIN).unwrap().chain_rejected, 0);
+    }
+
+    #[tokio::test]
+    async fn initial_view_wait_rejects_later_attempts_and_superseded_publications() {
+        let api = single_view_api();
+        api.replica.install_baseline(snapshot(1)).unwrap();
+        api.replica.suspend(CHAIN);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let failed = api.chain_sync[CHAIN].begin_baseline_retry();
+        let first = api.initial_quote_view(CHAIN, deadline);
+        tokio::pin!(first);
+        assert_waiting(first.as_mut());
+        drop(failed);
+        let next = api.chain_sync[CHAIN].begin_baseline_retry();
+        let second = api.initial_quote_view(CHAIN, deadline);
+        tokio::pin!(second);
+        assert_waiting(second.as_mut());
+        api.replica.install_baseline(snapshot(2)).unwrap();
+        next.send_replace(Arc::downgrade(&api.replica.view(CHAIN).unwrap()));
+        assert_eq!(first.await.err().unwrap().0, "CHAIN_NOT_READY");
+        api.replica.install_baseline(snapshot(3)).unwrap();
+        assert_eq!(second.await.err().unwrap().0, "CHAIN_NOT_READY");
+    }
+
+    #[tokio::test]
+    async fn initial_view_wait_respects_budget_and_drops_cancelled_subscribers() {
+        let api = single_view_api();
+        api.replica.install_baseline(snapshot(1)).unwrap();
+        api.replica.suspend(CHAIN);
+        let retry = api.chain_sync[CHAIN].begin_baseline_retry();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut wait = Box::pin(api.initial_quote_view(CHAIN, deadline));
+        assert_waiting(wait.as_mut());
+        drop(wait);
+        assert_eq!(retry.receiver_count(), 0);
+        assert_eq!(api.initial_quote_view(CHAIN, Instant::now()).await.err().unwrap().0, "CHAIN_NOT_READY");
+        let short = Instant::now() + Duration::from_millis(20);
+        assert_eq!(api.initial_quote_view(CHAIN, short).await.err().unwrap().0, "CHAIN_NOT_READY");
+        assert_eq!(retry.receiver_count(), 0);
     }
 
     #[tokio::test]

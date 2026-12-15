@@ -7,6 +7,10 @@ use tokio::{
     sync::{mpsc, oneshot},
     time::{sleep, timeout, Instant},
 };
+use xone_domain::Snapshot;
+
+#[path = "support/bound_v2_snapshot.rs"]
+mod bound_v2_snapshot;
 
 const POLL: Duration = Duration::from_millis(1600);
 const TOKEN: &str = "http-baseline-recovery-local-test";
@@ -16,29 +20,37 @@ async fn next_request(requests: &mut mpsc::UnboundedReceiver<Reply>) -> Reply {
     timeout(POLL * 2, requests.recv()).await.unwrap().unwrap()
 }
 
-async fn quote(client: &Client, url: &str, expected: StatusCode) -> Value {
-    // A received retry already proves that the view should be withdrawn.
-    // Never poll through an unexpected success while checking suspension.
-    if expected == StatusCode::OK {
-        loop {
-            let ready = client
-                .get(format!("{url}/health/ready"))
-                .send()
-                .await
-                .unwrap();
-            if ready.status() == expected {
-                break;
-            }
-            sleep(Duration::from_millis(10)).await;
+async fn ready(client: &Client, url: &str) -> StatusCode {
+    client
+        .get(format!("{url}/health/ready"))
+        .send()
+        .await
+        .unwrap()
+        .status()
+}
+
+async fn quote(client: &Client, url: &str, expected: StatusCode, kind: &str) -> Value {
+    let mut request = json!({
+        "chainKey":"evm:31337","kind":kind,
+        "sellToken": format!("0x{:040x}", 31), "buyToken": format!("0x{:040x}", 33),
+        "slippageBps":50,"verification":"FAST"
+    });
+    let path = match kind {
+        "EXACT_IN" => {
+            request["sellAmount"] = json!("10003");
+            "quote"
         }
-    }
+        "EXACT_OUT" => {
+            request["buyAmount"] = json!("10003");
+            request["maxSellAmount"] = json!("20000");
+            "quote-exact-out"
+        }
+        _ => unreachable!(),
+    };
     let response = client
-        .post(format!("{url}/v1/quote"))
+        .post(format!("{url}/v1/{path}"))
         .bearer_auth(TOKEN)
-        .json(&json!({
-            "chainKey":"evm:31337","kind":"EXACT_IN","sellToken":"A","buyToken":"C",
-            "sellAmount":"10003","slippageBps":50,"verification":"FAST"
-        }))
+        .json(&request)
         .send()
         .await
         .unwrap();
@@ -47,11 +59,49 @@ async fn quote(client: &Client, url: &str, expected: StatusCode) -> Value {
     assert_eq!(status, expected, "{body}");
     if status == StatusCode::OK {
         assert_eq!(body["estimateOnly"], true);
+        assert_eq!(body["kind"], kind);
     } else {
         assert_eq!(body["error"], "CHAIN_NOT_READY");
         assert!(body.get("routes").is_none() && body.get("snapshotRef").is_none());
     }
     body
+}
+
+async fn estimates(client: &Client, url: &str, expected: StatusCode) -> (Value, Value) {
+    tokio::join!(
+        quote(client, url, expected, "EXACT_IN"),
+        quote(client, url, expected, "EXACT_OUT")
+    )
+}
+
+// Release the owner only after both new requests have reached the Router.
+// Merely spawning two client futures would race the recovery publication.
+async fn wait_for_admission(client: &Client, url: &str) {
+    loop {
+        let metrics = client
+            .get(format!("{url}/metrics"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        if metrics
+            .lines()
+            .any(|line| line == "xone_quote_requests_total 4")
+        {
+            assert!(metrics
+                .lines()
+                .any(|line| line == "xone_quote_success_total 2"));
+            assert!(metrics
+                .lines()
+                .any(|line| line == "xone_quote_failed_total 0"));
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
 }
 
 async fn exercise() {
@@ -84,8 +134,18 @@ async fn exercise() {
     let url = format!("http://{address}");
     let router_task = tokio::spawn(xone_quote_api::run(cfg));
     let client = Client::builder().no_proxy().build().unwrap();
-    let mut snapshot: Value =
+    let mut bank: Snapshot =
         serde_json::from_str(include_str!("../../../test/fixtures/evm/baseline.json")).unwrap();
+    for (pool, (left, right)) in bank
+        .pools
+        .iter_mut()
+        .zip([(31, 32), (32, 33), (31, 33), (31, 33)])
+    {
+        pool.token0 = format!("0x{left:040x}");
+        pool.token1 = format!("0x{right:040x}");
+    }
+    bound_v2_snapshot::bind(&mut bank);
+    let initial = json!(bank);
     let unavailable = || {
         (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -94,28 +154,45 @@ async fn exercise() {
     };
     next_request(&mut requests)
         .await
-        .send((StatusCode::OK, Json(snapshot.clone())))
+        .send((StatusCode::OK, Json(initial.clone())))
         .unwrap();
-    let initial = quote(&client, &url, StatusCode::OK).await;
-    assert_eq!(initial["snapshotRef"], snapshot["reference"]);
+    while ready(&client, &url).await != StatusCode::OK {
+        sleep(Duration::from_millis(10)).await;
+    }
+    let (initial_in, initial_out) = estimates(&client, &url, StatusCode::OK).await;
+    assert_eq!(initial_in["snapshotRef"], initial["reference"]);
+    assert_eq!(initial_out["snapshotRef"], initial["reference"]);
 
     let failed = next_request(&mut requests).await;
     let start = Instant::now();
     failed.send(unavailable()).unwrap();
     let retry = next_request(&mut requests).await;
-    quote(&client, &url, StatusCode::SERVICE_UNAVAILABLE).await;
-    snapshot["reference"]["online_generation"] = json!(2);
-    snapshot["reference"]["journal_seq"] = json!(2);
-    snapshot["reference"]["block"]["number_or_slot"] = json!(101);
-    snapshot["reference"]["block"]["parent_hash"] = snapshot["reference"]["block"]["hash"].clone();
-    snapshot["reference"]["block"]["hash"] = json!(format!("0x{}", "cd".repeat(32)));
-    snapshot["pools"][2]["reserve1"] = json!("3000000");
+    assert_eq!(ready(&client, &url).await, StatusCode::SERVICE_UNAVAILABLE);
+    let waiting = estimates(&client, &url, StatusCode::OK);
+    tokio::pin!(waiting);
+    tokio::select! {
+        _ = &mut waiting => panic!("quotes returned before recovery"),
+        _ = wait_for_admission(&client, &url) => {}
+    }
+    bank.reference.online_generation = 2;
+    bank.reference.journal_seq = 2;
+    bank.reference.block.number_or_slot = 101;
+    bank.reference.block.parent_hash = bank.reference.block.hash.clone();
+    bank.reference.block.hash = format!("0x{}", "cd".repeat(32));
+    bank.pools[2].reserve1 = xone_domain::Amount(3_000_000u64.into());
+    bound_v2_snapshot::bind(&mut bank);
+    let snapshot = json!(bank);
     retry
         .send((StatusCode::OK, Json(snapshot.clone())))
         .unwrap();
-    let recovered = quote(&client, &url, StatusCode::OK).await;
-    assert_eq!(recovered["snapshotRef"], snapshot["reference"]);
-    assert_ne!(initial["grossBuyAmount"], recovered["grossBuyAmount"]);
+    let (recovered_in, recovered_out) = waiting.await;
+    assert_eq!(recovered_in["snapshotRef"], snapshot["reference"]);
+    assert_eq!(recovered_out["snapshotRef"], snapshot["reference"]);
+    assert_ne!(initial_in["grossBuyAmount"], recovered_in["grossBuyAmount"]);
+    assert_ne!(
+        initial_out["requiredSellAmount"],
+        recovered_out["requiredSellAmount"]
+    );
     assert!(
         start.elapsed() < POLL * 3 / 4,
         "missed recovery before the next tick"
@@ -128,14 +205,19 @@ async fn exercise() {
     failed.send(unavailable()).unwrap();
     let late = next_request(&mut requests).await;
     assert!(last_poll.elapsed() < POLL * 3 / 4);
-    quote(&client, &url, StatusCode::SERVICE_UNAVAILABLE).await;
+    timeout(
+        POLL / 2,
+        estimates(&client, &url, StatusCode::SERVICE_UNAVAILABLE),
+    )
+    .await
+    .expect("quotes waited for the next normal poll");
     let regular = next_request(&mut requests).await;
     assert!((POLL * 3 / 4..POLL * 3 / 2).contains(&last_poll.elapsed()));
     last_poll = Instant::now();
     // The connection may already have been cancelled. Even if the HTTP
     // server accepts this valid reply, it is too late to reopen the view.
     let _ = late.send((StatusCode::OK, Json(snapshot)));
-    quote(&client, &url, StatusCode::SERVICE_UNAVAILABLE).await;
+    estimates(&client, &url, StatusCode::SERVICE_UNAVAILABLE).await;
     regular.send(unavailable()).unwrap();
 
     // A timed-out retry and subsequent offline polls must not cause more
@@ -147,7 +229,7 @@ async fn exercise() {
             "unexpected extra retry"
         );
         last_poll = Instant::now();
-        quote(&client, &url, StatusCode::SERVICE_UNAVAILABLE).await;
+        estimates(&client, &url, StatusCode::SERVICE_UNAVAILABLE).await;
         regular.send(unavailable()).unwrap();
     }
     router_task.abort();

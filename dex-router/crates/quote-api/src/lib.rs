@@ -396,15 +396,33 @@ pub struct Metrics {
     pub simulation_busy: AtomicU64,
 }
 type AppliedCursors = Arc<Mutex<BTreeMap<String, (xone_domain::SnapshotRef, Cursor)>>>;
+// One channel per scheduled retry. Its owner is the background task alone:
+// cancellation or failure drops the sender and releases every waiter.
+type BaselineRetry = tokio::sync::watch::Sender<std::sync::Weak<QuoteView>>;
 
 #[derive(Default)]
 struct ChainSync {
     lock: AsyncMutex<()>,
+    baseline_retry: Mutex<std::sync::Weak<BaselineRetry>>,
     applying_barrier: AtomicBool,
     observed_revocation_seq: AtomicU64,
     kafka_topic_id: Mutex<Option<String>>,
     archive_recovery: Mutex<Option<remote_checkpoint::ArchiveRecoveryReceipt>>,
     baseline: Mutex<Option<recovery_metrics::AppliedBaseline>>,
+}
+
+impl ChainSync {
+    fn begin_baseline_retry(&self) -> Arc<BaselineRetry> {
+        let (sender, _) = tokio::sync::watch::channel(std::sync::Weak::new());
+        let attempt = Arc::new(sender);
+        *self.baseline_retry.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&attempt);
+        attempt
+    }
+
+    fn subscribe_baseline_retry(&self) -> Option<tokio::sync::watch::Receiver<std::sync::Weak<QuoteView>>> {
+        let active = self.baseline_retry.lock().unwrap_or_else(|e| e.into_inner());
+        Some(active.upgrade()?.subscribe())
+    }
 }
 
 struct JournalBatchFence<'a>(&'a AtomicBool);
@@ -1673,6 +1691,7 @@ impl Api {
         if wake >= deadline {
             return;
         }
+        let attempt = state.begin_baseline_retry();
         tokio::time::sleep_until(wake).await;
         let Ok(_sync) = state.lock.try_lock() else { return };
         if tokio::time::Instant::now() >= deadline || self.replica.view(chain).is_ok() {
@@ -1688,6 +1707,10 @@ impl Api {
         };
         if !matches!(result, Ok(Ok(()))) {
             self.replica.suspend(chain);
+        } else if let Ok(view) = self.replica.view(chain) {
+            // Bind the signal to this exact publication without retaining a
+            // quote slot or allowing a later retry to satisfy these waiters.
+            attempt.send_replace(Arc::downgrade(&view));
         }
         self.logger.event(
             "debug",
