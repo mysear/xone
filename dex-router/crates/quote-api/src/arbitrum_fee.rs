@@ -75,6 +75,22 @@ async fn rpc(
     params: Value,
     limit: usize,
 ) -> Result<Value> {
+    let attempt = xone_execution_preparation::rpc_meter::start(method, &params);
+    let result = read_fee(client, url, id, method, params, limit).await;
+    if let Some(attempt) = attempt {
+        attempt.finish(result.as_ref().ok());
+    }
+    result
+}
+
+async fn read_fee(
+    client: &Client,
+    url: &str,
+    id: u64,
+    method: &str,
+    params: Value,
+    limit: usize,
+) -> Result<Value> {
     let unavailable = |_| err("ARBITRUM_FEE_RPC_UNAVAILABLE");
     let mut response = client
         .post(url)

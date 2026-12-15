@@ -114,7 +114,8 @@ async fn rpc_at_with_budget(
     params: Value,
     remaining: Option<&mut usize>,
 ) -> Result<Value> {
-    read_rpc(&rpc_client(api)?, url, method, params, remaining).await
+    let client = quote_metrics::rpc_client(|| rpc_client(api))?;
+    read_rpc(&client, url, method, params, remaining).await
 }
 
 fn rpc_client(api: &Api) -> Result<reqwest::Client> {
@@ -128,6 +129,21 @@ fn rpc_client(api: &Api) -> Result<reqwest::Client> {
 }
 
 async fn read_rpc(
+    client: &reqwest::Client,
+    url: &str,
+    method: &str,
+    params: Value,
+    remaining: Option<&mut usize>,
+) -> Result<Value> {
+    let attempt = xone_execution_preparation::rpc_meter::start(method, &params);
+    let result = read_rpc_inner(client, url, method, params, remaining).await;
+    if let Some(attempt) = attempt {
+        attempt.finish(result.as_ref().ok());
+    }
+    result
+}
+
+async fn read_rpc_inner(
     client: &reqwest::Client,
     url: &str,
     method: &str,

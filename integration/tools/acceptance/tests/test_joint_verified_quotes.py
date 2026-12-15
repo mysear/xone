@@ -96,6 +96,47 @@ class JointVerifiedQuotesTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'SBF_POLICY'):
             joint.check_sbf_pair(cold, repeat, ref)
 
+    def test_rpc_waves_reconcile_chains_modes_and_read_coverage(self):
+        requests = {engine: dict(chainKey=f'{engine}:local') for engine in joint.ENGINES}
+        evm = dict(calls=2, success=2, elapsed_us=40, accounts=2, found_accounts=2, storage_slots=3)
+        solana = dict(calls=3, success=2, missing=1, elapsed_us=60, accounts=8, found_accounts=6)
+
+        def sample(evm_counts=evm, solana_counts=solana, fast=False):
+            lines = []
+            for mode in ('VERIFIED', 'FAST', 'INVALID'):
+                for field in joint.RPC_FIELDS:
+                    total = 0
+                    if mode == 'VERIFIED' or mode == 'FAST' and fast:
+                        for engine, counts in [('evm', evm_counts), ('solana', solana_counts)]:
+                            labels = f'chain="{engine}:local",verification="{mode}"'
+                            n = counts.get(field, 0) if mode == 'VERIFIED' else 0
+                            lines.append(f'xone_quote_chain_rpc_{field}_total{{{labels}}} {n}')
+                            total += n
+                    lines.append(f'xone_quote_rpc_{field}_total{{verification="{mode}"}} {total}')
+            return '\n'.join(lines)
+
+        cold, first = joint.rpc_delta(sample(), requests, 'cold', {})
+        self.assertEqual(first['by_chain']['solana:local']['found_accounts'], 6)
+        twice = {k: v * 2 for k, v in solana.items()}
+        repeat, second = joint.rpc_delta(sample(solana_counts=twice), requests, 'repeat', cold)
+        self.assertEqual(second['by_chain']['evm:local']['calls'], 0)
+        self.assertEqual(second['by_chain']['solana:local']['calls'], 3)
+        _, last = joint.rpc_delta(sample(solana_counts=twice, fast=True), requests, 'fast', repeat)
+        self.assertEqual(last['verification'], 'FAST')
+        self.assertEqual(last['by_chain']['solana:local']['calls'], 0)
+        with self.assertRaisesRegex(ValueError, 'JOINT_RPC_MODE'):
+            joint.rpc_delta(sample(fast=True), requests, 'fast', repeat)
+        with self.assertRaisesRegex(ValueError, 'JOINT_RPC_REGRESSION'):
+            joint.rpc_delta(sample(evm | dict(elapsed_us=39)), requests, 'repeat', cold)
+        for change in [dict(calls=3), dict(success=1, failed=1), dict(success=1, cancelled=1),
+                       dict(elapsed_us=-1), dict(found_accounts=3), dict(storage_slots=0)]:
+            with self.assertRaises(ValueError):
+                joint.rpc_delta(sample(evm | change), requests, 'cold', {})
+        lines = sample().splitlines()
+        for invalid in [lines[1:], lines + lines[:1], lines[:-1], lines[:2] + [lines[2]+'1'] + lines[3:]]:
+            with self.assertRaises(ValueError):
+                joint.rpc_delta('\n'.join(invalid), requests, 'cold', {})
+
     def test_per_mode_metrics_reject_missing_duplicate_and_wrong_engine(self):
         requests = {e: dict(chainKey=f'{e}:local', kind='EXACT_IN') for e in joint.ENGINES}
         lines = []

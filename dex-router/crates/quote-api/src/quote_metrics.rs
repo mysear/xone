@@ -1,6 +1,7 @@
 //! One observation per authenticated HTTP request across all quote routes.
 use super::*;
 use std::{fmt::Write, future::Future, sync::OnceLock};
+use xone_execution_preparation::rpc_meter;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -87,7 +88,22 @@ struct Series {
     results: [AtomicU64; OUTCOMES.len()],
     total: Histogram,
     visits: AtomicU64,
+    rpc: rpc_meter::Counts,
     stages: [Histogram; STAGES.len()],
+}
+
+fn rpc_fields(c: &rpc_meter::Counts) -> [(&'static str, &AtomicU64); 9] {
+    [
+        ("calls", &c.calls),
+        ("success", &c.success),
+        ("missing", &c.missing),
+        ("failed", &c.failed),
+        ("cancelled", &c.cancelled),
+        ("elapsed_us", &c.elapsed_us),
+        ("accounts", &c.accounts),
+        ("storage_slots", &c.storage_slots),
+        ("found_accounts", &c.found_accounts),
+    ]
 }
 
 #[derive(Default)]
@@ -128,6 +144,13 @@ impl Histogram {
 
 impl Series {
     fn publish(&self, output: &mut String, prefix: &str, key: &str) {
+        for (field, value) in rpc_fields(&self.rpc) {
+            let _ = writeln!(
+                output,
+                "{prefix}rpc_{field}_total{{{key}}} {}",
+                value.load(Ordering::Relaxed)
+            );
+        }
         let _ = writeln!(
             output,
             "{prefix}worker_traversal_visits_total{{{key}}} {}",
@@ -357,10 +380,19 @@ struct Timings {
     chain: Arc<ChainSeries>,
     trace: Option<Arc<quote_trace::Trace>>,
     mode: Mode,
+    rpc: Arc<rpc_meter::Counts>,
+    client: OnceLock<Result<reqwest::Client>>,
     nanos: [AtomicU64; STAGES.len()],
 }
 
 impl Timings {
+    async fn scope<F: Future>(self: Arc<Self>, work: F) -> F::Output {
+        let rpc = self.rpc.clone();
+        TIMINGS
+            .scope(self, rpc_meter::ACTIVE.scope(rpc, work))
+            .await
+    }
+
     fn series(&self) -> [&Series; 2] {
         [
             &self.metrics.modes.totals[self.mode as usize],
@@ -378,6 +410,16 @@ impl Timings {
 
 impl Drop for Timings {
     fn drop(&mut self) {
+        if self.rpc.calls.load(Ordering::Relaxed) != 0 {
+            for series in self.series() {
+                for ((_, target), (_, source)) in rpc_fields(&series.rpc)
+                    .into_iter()
+                    .zip(rpc_fields(&self.rpc))
+                {
+                    target.fetch_add(source.load(Ordering::Relaxed), Ordering::Relaxed);
+                }
+            }
+        }
         if let Some(trace) = &self.trace {
             trace.stages(STAGES.into_iter().zip(&self.nanos));
         }
@@ -408,6 +450,28 @@ impl Stage {
     }
 }
 
+// Keep connections only for the lifetime of this quote. Each read still
+// sends its own request and checks the response against its own budget.
+pub(super) fn rpc_client(
+    build: impl FnOnce() -> Result<reqwest::Client>,
+) -> Result<reqwest::Client> {
+    match TIMINGS.try_with(Arc::clone) {
+        Ok(timing) => timing.client.get_or_init(build).clone(),
+        Err(_) => build(),
+    }
+}
+
+// Tokio does not propagate task locals when spawning a new future.
+pub(super) fn inherit<F: Future>(work: F) -> impl Future<Output = F::Output> {
+    let timing = TIMINGS.try_with(Arc::clone).ok();
+    async move {
+        match timing {
+            Some(timing) => timing.scope(work).await,
+            None => work.await,
+        }
+    }
+}
+
 pub(super) fn spawn<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> tokio::task::JoinHandle<T> {
@@ -417,14 +481,16 @@ pub(super) fn spawn<T: Send + 'static>(
         drop(queue);
         let Some(timing) = timing else { return work() };
         TIMINGS.sync_scope(timing.clone(), || {
-            xone_protocol_math::work_budget::count_visits(
-                || xone_routing::path_time::measure(work, |d| timing.add(Stage::Math, d)),
-                |visits| {
-                    for series in timing.series() {
-                        series.visits.fetch_add(visits, Ordering::Relaxed);
-                    }
-                },
-            )
+            rpc_meter::ACTIVE.sync_scope(timing.rpc.clone(), || {
+                xone_protocol_math::work_budget::count_visits(
+                    || xone_routing::path_time::measure(work, |d| timing.add(Stage::Math, d)),
+                    |visits| {
+                        for series in timing.series() {
+                            series.visits.fetch_add(visits, Ordering::Relaxed);
+                        }
+                    },
+                )
+            })
         })
     })
 }
@@ -520,9 +586,11 @@ pub(super) async fn respond<'a, T: serde::de::DeserializeOwned, F: Future<Output
                 chain: chain.clone(),
                 trace: quote_trace::current(),
                 mode,
+                rpc: Arc::default(),
+                client: OnceLock::new(),
                 nanos: Default::default(),
             });
-            TIMINGS.scope(timing, execute(value, admission)).await
+            timing.scope(execute(value, admission)).await
         }
         Err(_) => Err(failure(err(invalid))),
     };
@@ -561,6 +629,88 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn quote_rpc_is_scoped_to_one_request_across_spawn_and_cancellation() {
+        let metrics = Arc::new(Metrics {
+            modes: Modes::new(["evm:1".into(), "evm:56".into()].into_iter()),
+            ..Metrics::default()
+        });
+        let scope = |chain: &str| {
+            Arc::new(Timings {
+                metrics: metrics.clone(),
+                chain: metrics.modes.chain(chain, Mode::Fast).clone(),
+                trace: None,
+                mode: Mode::Fast,
+                rpc: Arc::default(),
+                client: OnceLock::new(),
+                nanos: Default::default(),
+            })
+        };
+        let builds = AtomicU64::new(0);
+        let client = || {
+            rpc_client(|| {
+                builds.fetch_add(1, Ordering::Relaxed);
+                Ok(reqwest::Client::new())
+            })
+            .unwrap()
+        };
+        let (pending, ready) = scope("evm:1")
+            .scope(async {
+                let _first = client();
+                spawn(|| {
+                    let _shared = rpc_client(|| panic!("unexpected client build")).unwrap();
+                    tokio::runtime::Handle::current().block_on(async {
+                        rpc_meter::start("eth_getProof", &json!(["owner", ["slot"]]))
+                            .unwrap()
+                            .finish(Some(&json!({})));
+                    });
+                })
+                .await
+                .unwrap();
+                let (started, ready) = tokio::sync::oneshot::channel();
+                let pending = tokio::spawn(inherit(async move {
+                    let _call = rpc_meter::start("eth_getBalance", &json!([])).unwrap();
+                    started.send(()).unwrap();
+                    std::future::pending::<()>().await;
+                }));
+                (pending, ready)
+            })
+            .await;
+        ready.await.unwrap();
+        scope("evm:56")
+            .scope(async {
+                let _second = client();
+                rpc_meter::start("eth_getCode", &json!([]))
+                    .unwrap()
+                    .finish(None);
+                pending.abort();
+                assert!(pending.await.unwrap_err().is_cancelled());
+            })
+            .await;
+        assert_eq!(builds.load(Ordering::Relaxed), 2);
+        assert!(rpc_meter::start("eth_getBalance", &json!([])).is_none());
+        let text = metrics.modes.prometheus();
+        for (name, first, second) in [
+            ("calls", 2, 1),
+            ("success", 1, 0),
+            ("cancelled", 1, 0),
+            ("failed", 0, 1),
+            ("accounts", 1, 0),
+            ("storage_slots", 1, 0),
+            ("found_accounts", 1, 0),
+        ] {
+            assert!(text.contains(&format!(
+                "xone_quote_rpc_{name}_total{{verification=\"FAST\"}} {}\n",
+                first + second
+            )));
+            for (chain, expected) in [("evm:1", first), ("evm:56", second)] {
+                assert!(text.contains(&format!(
+                    "xone_quote_chain_rpc_{name}_total{{chain=\"{chain}\",verification=\"FAST\"}} {expected}\n"
+                )));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn completed_and_detached_work_preserve_the_originating_mode() {
         let metrics = Arc::new(Metrics {
             modes: Modes::new(["evm:1".into(), "evm:56".into()].into_iter()),
@@ -572,20 +722,20 @@ mod tests {
                 chain: metrics.modes.chain(chain, mode).clone(),
                 trace: None,
                 mode,
+                rpc: Arc::default(),
+                client: OnceLock::new(),
                 nanos: Default::default(),
             })
         };
         let (release, gate) = std::sync::mpsc::channel();
-        let handle = TIMINGS
-            .scope(start("evm:1", Mode::Fast), async move {
-                spawn(move || {
-                    gate.recv().unwrap();
-                    for _ in 0..2 {
-                        let _timer = Stage::Search.start();
-                    }
-                })
+        let handle = TIMINGS.sync_scope(start("evm:1", Mode::Fast), move || {
+            spawn(move || {
+                gate.recv().unwrap();
+                for _ in 0..2 {
+                    let _timer = Stage::Search.start();
+                }
             })
-            .await;
+        });
         TIMINGS
             .scope(start("evm:56", Mode::Verified), async {
                 let _timer = Stage::Simulation.start();
@@ -624,6 +774,8 @@ mod tests {
             chain: metrics.modes.chain("evm:1", Mode::Verified).clone(),
             trace: None,
             mode: Mode::Verified,
+            rpc: Arc::default(),
+            client: OnceLock::new(),
             nanos: Default::default(),
         });
         let pending = TIMINGS

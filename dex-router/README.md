@@ -220,6 +220,12 @@ ExactIn、ExactOut 和免地址估算都在 `quality.budgetReasons` 列出本次
 - `xone_quote_chain_stage_duration_seconds`、`xone_quote_chain_worker_traversal_visits_total`、`xone_quote_chain_quality_*`、`xone_quote_chain_comparison_total` 沿用下述聚合口径。后台任务晚于请求结束时，阶段样本也会晚到。
 - `xone_quote_chain_final_verifications_total` 按 HTTP 报价所属链、验证模式、引擎和验证结果统计尝试次数。没有 HTTP 报价上下文的直接验证只计入进程总量。
 
+报价的 JSON-RPC 计数按模式发布为 `xone_quote_rpc_*`，按链和模式发布为 `xone_quote_chain_rpc_*`。同一报价内，经主 RPC 读取函数进行的请求复用同一 HTTP 客户端，仍逐次向节点查询。报价工作结束后计数才汇总，取消后仍在收尾的任务可能延后计入。对同一组标签使用同一观测窗口的增量。
+
+- `calls_total` 是启动的逻辑调用数。`success_total` 表示得到非空结果，`missing_total` 表示客户端成功返回 JSON null，`failed_total` 表示调用报错（含客户端拒绝的不合规 null），`cancelled_total` 表示调用结束前被丢弃。四项合计应与调用数一致。调用数大于零时，用非空结果数除以调用数计算非空响应率。这个比例不能表示缓存命中率或证明校验成功率。
+- `accounts_total` 统计 Solana `getMultipleAccounts` 请求的地址数和 EVM `eth_getProof` 请求的账户数。`storage_slots_total` 统计后者请求的存储槽数。重复读取重复计入。`found_accounts_total` 统计前者返回的非空账户项和后者返回的证明对象数。证明也可表明账户不存在。
+- `elapsed_us_total` 累加每次逻辑调用的微秒耗时。并发调用的时间可重叠。统计范围包括报价使用的节点 JSON-RPC，独立的版本化 Bank 见证 HTTP 读取、进程内状态访问和节点内部重试均不计入。
+
 例如，按链和模式查看最近五分钟的报价 P99 可用以下 PromQL。
 
 ```promql

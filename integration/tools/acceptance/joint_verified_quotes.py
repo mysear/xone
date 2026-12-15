@@ -21,6 +21,8 @@ ROOT = Path(__file__).resolve().parents[3]
 PROVIDER = 'solana_route_economics::joint_verified_bank_provider'
 ENGINES = ('evm', 'solana')
 KINDS = ('EXACT_IN', 'EXACT_OUT')
+RPC_FIELDS = ('calls', 'success', 'missing', 'failed', 'cancelled', 'elapsed_us',
+              'accounts', 'storage_slots', 'found_accounts')
 
 
 def save(path, obj):
@@ -142,14 +144,64 @@ def check_response(request, quote, mode):
                 'JOINT_OUTPUT')
 
 
-def check_metrics(text, requests):
+def metric_values(text, prefixes):
     counters = {}
     for line in text.splitlines():
-        if not line.startswith('xone_quote_chain_'):
+        if not line.startswith(prefixes):
             continue
         label, raw = line.rsplit(' ', 1)
         require(label not in counters, 'JOINT_DUPLICATE_METRIC')
         counters[label] = raw
+    return counters
+
+
+def rpc_delta(text, requests, phase, previous):
+    """Each direction uses a fresh Router. Only the active mode may advance."""
+    mode = 'FAST' if phase == 'fast' else 'VERIFIED'
+    counters = metric_values(text, ('xone_quote_rpc_', 'xone_quote_chain_rpc_'))
+    active = ('VERIFIED', 'FAST') if phase == 'fast' else ('VERIFIED',)
+    current = {}
+    for verification in ('VERIFIED', 'FAST', 'INVALID'):
+        totals = dict.fromkeys(RPC_FIELDS, 0)
+        if verification in active:
+            current[verification] = {}
+            for request in requests.values():
+                chain = request['chainKey']
+                labels = f'chain="{chain}",verification="{verification}"'
+                values = {}
+                for field in RPC_FIELDS:
+                    raw = counters.pop(f'xone_quote_chain_rpc_{field}_total{{{labels}}}', '')
+                    require(re.fullmatch(r'[0-9]+', raw) and int(raw) < 2**64, 'JOINT_RPC_COUNTER')
+                    values[field] = int(raw)
+                    totals[field] += values[field]
+                current[verification][chain] = values
+        for field, total in totals.items():
+            label = f'xone_quote_rpc_{field}_total{{verification="{verification}"}}'
+            require(counters.pop(label, None) == str(total), 'JOINT_RPC_TOTAL')
+    require(not counters, 'JOINT_RPC_UNEXPECTED')
+    if phase == 'fast':
+        require(current['VERIFIED'] == previous['VERIFIED'], 'JOINT_RPC_MODE')
+
+    changes = {}
+    for engine, request in requests.items():
+        chain = request['chainKey']
+        old = previous[mode][chain] if phase == 'repeat' else dict.fromkeys(RPC_FIELDS, 0)
+        delta = {key: value - old[key] for key, value in current[mode][chain].items()}
+        require(min(delta.values()) >= 0, 'JOINT_RPC_REGRESSION')
+        require(delta['calls'] == delta['success'] + delta['missing'] + delta['failed'] + delta['cancelled']
+                and delta['failed'] == delta['cancelled'] == 0, 'JOINT_RPC_RESULTS')
+        require(delta['found_accounts'] <= delta['accounts']
+                and (delta['calls'] or not any(delta.values()))
+                and (engine == 'evm' or not delta['storage_slots']), 'JOINT_RPC_READS')
+        if phase == 'cold':
+            require(delta['success'] and delta['found_accounts']
+                    and (engine != 'evm' or delta['storage_slots']), 'JOINT_RPC_COLD')
+        changes[chain] = delta
+    return current, dict(verification=mode, by_chain=changes)
+
+
+def check_metrics(text, requests):
+    counters = metric_values(text, 'xone_quote_chain_')
     for engine, request in requests.items():
         for mode, count in [('FAST', 1), ('VERIFIED', 2)]:
             key = f'chain="{request["chainKey"]}",verification="{mode}"'
@@ -198,9 +250,16 @@ def exercise(info, source, report, state_root, kind, out, worker_sha256):
     require(requests['solana'] == source['request'] and all(r['kind'] == kind for r in requests.values()),
             'JOINT_INPUT_REQUEST')
     save(out / 'requests.json', requests)
-    cold, first = wave(info, kind, requests, 'VERIFIED', out / 'cold.json')
-    repeat, second = wave(info, kind, requests, 'VERIFIED', out / 'repeat.json')
-    fast, last = wave(info, kind, requests, 'FAST', out / 'fast.json')
+    previous = {}
+    waves = []
+    for phase in ('cold', 'repeat', 'fast'):
+        mode = 'FAST' if phase == 'fast' else 'VERIFIED'
+        quotes, observed = wave(info, kind, requests, mode, out / f'{phase}.json')
+        metrics = http(info, '/metrics')
+        (out / ('metrics.txt' if phase == 'fast' else f'metrics-{phase}.txt')).write_text(metrics)
+        previous, observed['rpc_delta'] = rpc_delta(metrics, requests, phase, previous)
+        waves.append((quotes, observed))
+    (cold, first), (repeat, second), (fast, last) = waves
     for engine, request in requests.items():
         for quotes, mode in [(cold, 'VERIFIED'), (repeat, 'VERIFIED'), (fast, 'FAST')]:
             check_response(request, quotes[engine], mode)
@@ -226,8 +285,6 @@ def exercise(info, source, report, state_root, kind, out, worker_sha256):
     require(node['sourceStateRoot'] == state_root and verified['verification']['evidenceId'] == commitment(proof)
             and node['settlement']['actualInputConsumed'] == verified['consumedIn']
             and node['settlement']['actualBuyAmount'] == verified['grossBuyAmount'], 'JOINT_GETH')
-    metrics = http(info, '/metrics')
-    (out / 'metrics.txt').write_text(metrics)
     check_metrics(metrics, requests)
     second['reuse_basis'] = dict(evm='IDENTICAL_VERIFIED_QUOTE_AND_EVIDENCE_EXCEPT_STATE_AGE',
                                  solana='RESIMULATE_MESSAGE_AT_CURRENT_BANK')

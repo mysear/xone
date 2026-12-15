@@ -921,6 +921,19 @@ impl Rpc {
         if self.observations.len() >= self.max_calls {
             return Err(err("EVM_RPC_CALL_BUDGET"));
         }
+        let attempt = crate::rpc_meter::start(method, &params);
+        let result = self.send_rpc(method, params).await;
+        if let Some(attempt) = attempt {
+            attempt.finish(result.as_ref().ok().and_then(|reply| reply.as_ref().ok()));
+        }
+        result
+    }
+
+    async fn send_rpc(
+        &mut self,
+        method: &str,
+        params: Value,
+    ) -> Result<std::result::Result<Value, RpcFailure>> {
         let id = self.observations.len() + 1;
         let mut response = self
             .client

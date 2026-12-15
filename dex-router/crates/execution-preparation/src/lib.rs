@@ -9,6 +9,7 @@ pub mod native_valuation;
 pub mod op_chain_cost;
 pub mod op_l1_cost;
 pub mod op_packed_cost;
+pub mod rpc_meter;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -741,6 +742,15 @@ impl Rpc {
             serde_json::to_vec(&json!({"jsonrpc":"2.0","id":1,"method":method,"params":&params}))
                 .map_err(|_| err("PREPARATION_RPC_INVALID"))?;
         self.capture.charge_rpc(request.len())?;
+        let attempt = rpc_meter::start(method, &params);
+        let result = self.send_rpc(method, params, request).await;
+        if let Some(attempt) = attempt {
+            attempt.finish(result.as_ref().ok());
+        }
+        result
+    }
+
+    async fn send_rpc(&self, method: &str, params: Value, request: Vec<u8>) -> Result<Value> {
         let response = self
             .client
             .post(&self.url)

@@ -2410,7 +2410,7 @@ impl LocalSimulation {
         // This task owns the permit until all child cleanup is complete. Dropping the
         // HTTP handler only signals cancellation; it cannot detach an unowned child.
         let job_cancellation = cancellation.clone();
-        let mut job = tokio::spawn(async move {
+        let mut job = tokio::spawn(crate::quote_metrics::inherit(async move {
             let cancellation = job_cancellation;
             let _permit = permit;
             let state = self.clone();
@@ -2558,7 +2558,7 @@ impl LocalSimulation {
                 return Err(Failure::new("SIMULATION_TIMEOUT", "response"));
             }
             Ok(response)
-        });
+        }));
         tokio::select! {
             result = &mut job => result.map_err(|_| Failure::new("SIMULATION_SUPERVISOR_FAILED", "supervisor"))?,
             _ = tokio::time::sleep_until(deadline.into()) => {

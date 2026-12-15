@@ -104,14 +104,14 @@ pub(super) async fn verified_wires(
             let params = json!([hash]);
             let chain = chain.to_owned();
             let api = api.clone();
-            running.spawn(async move {
+            running.spawn(crate::quote_metrics::inherit(async move {
                 let raw = rpc(&api, &chain, "eth_getRawTransactionByHash", params).await?;
                 let wire = hex::decode(receipt_hex(&raw)?).map_err(|_| mismatch())?;
                 if wire.is_empty() || keccak256(&wire) != expected {
                     return Err(mismatch());
                 }
                 Ok((index, wire))
-            });
+            }));
         }
         let Some(result) = running.join_next().await else {
             break;
