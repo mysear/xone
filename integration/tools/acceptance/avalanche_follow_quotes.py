@@ -47,6 +47,10 @@ def _fills(path, request):
 
 
 def _verify(ref, path, request, quote):
+    return verify_fills(ref, path, request, quote, _fills(path, request))
+
+
+def verify_fills(ref, path, request, quote, fills):
     binding = quote['executionBinding']
     require(quote['snapshotRef'] == ref and quote['scopeHash'] == ref['scope_hash']
             and quote['chainKey'] == request['chainKey'] == ref['block']['chain_key']
@@ -54,7 +58,6 @@ def _verify(ref, path, request, quote):
             and quote['executionBindingHash'] and binding['caller'] == request['caller']
             and binding['recipient'] == request['recipient'] and binding['requestHash'] == quote['requestHash']
             and binding['quoteViewId'] == quote['quoteViewId'] and quote['quoteViewId'], 'FOLLOW_BINDING')
-    fills = _fills(path, request)
     amounts = [str(paid) for paid, _ in fills] + [str(fills[-1][1])]
     paid, gross = amounts[0], amounts[-1]
     edges = [dict(pool_id=p['pool_id'], protocol=p['protocol'], zero_for_one=zero,

@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 import re
+from functools import lru_cache
 from pathlib import Path
 
 from enriched_grid_test import canonical
@@ -31,7 +32,14 @@ def ceil(n, d):
     return -(-n // d)
 
 
-def v3_swap(pool, zero, amount, *, exact_in=False):
+@lru_cache(maxsize=16)
+def _tick_price(tick):
+    require(-887272 <= tick <= 887272, 'V3 tick bound')
+    numerator, denominator = (10001, 10000) if tick >= 0 else (10000, 10001)
+    return numerator**abs(tick) << 192, denominator**abs(tick)
+
+
+def v3_step(pool, zero, amount, *, exact_in=False):
     """One initialized-tick interval, prices in Q96."""
     core = pool['v3']
     scale = 1 << 96
@@ -60,11 +68,21 @@ def v3_swap(pool, zero, amount, *, exact_in=False):
     ticks = [t['tick'] for t in core['ticks']]
     low = max(t for t in ticks if t <= core['tick'])
     high = min(t for t in ticks if t > core['tick'])
-    # This pinned interval has positive tick indices. Compare the squared
-    # Q96 price to exact rational tick prices, leaving a rounding margin.
-    require(0 <= low and (end - 1)**2 * 10000**low > scale**2 * 10001**low
-            and end**2 * 10000**high < scale**2 * 10001**high, 'V3 tick crossing')
+    # Compare squared Q96 prices to exact rational tick prices.
+    lower, lower_den = _tick_price(low)
+    upper, upper_den = _tick_price(high)
+    require(end > 1 and (end - 1)**2 * lower_den > lower
+            and end**2 * upper_den < upper, 'V3 tick crossing')
     require(paid > 0 and out > 0, 'V3 empty fill')
+    # A partial ExactIn step charges any rounding residue as fee.
+    consumed = (ceil(liquidity * scale * (p - end), p * end) if zero
+                else ceil(liquidity * (end - p), scale))
+    require(0 < consumed <= paid, 'V3 input conservation')
+    return paid, out, paid - consumed
+
+
+def v3_swap(pool, zero, amount, *, exact_in=False):
+    paid, out, _ = v3_step(pool, zero, amount, exact_in=exact_in)
     return paid, out
 
 

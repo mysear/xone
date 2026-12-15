@@ -1346,6 +1346,21 @@ source-evidence --observe-solana-source-tips --config "$observer_config" \
 
 使用 `--case slipstream-active-history-follow --active-evidence-directory DIR` 可复用活跃 WETH/USDC 窗口的留存响应，检查固定旧创池、近期动态准入、重启及三个指定 Swap。`DIR` 包含 `recorded-rpc.json.gz`、两份 `active-witness-*.json`、两份 `oracle-witness-*.json.gz` 和可选的 `ticks-witness-*.json.gz`。脚本核对固定哈希、Multicall 代码、执行高度、原始调用和返回值，并把见证绑定到新封存。离线运行使用同一用例、验收二进制和来源参数，加 `--replay-directory` 及新的输出目录。完整封存可通过 `--expected-capture-sha256` 核对原清单。早期封存若缺工厂代码的固定哈希负控，需要由原历史来源补录。
 
+同一窗口可用静态 WETH/USDC 池和普通 Go 二进制逐块联验报价。输入目录须包含上面的固定 RPC 和状态见证文件、`ticks-witness-Sentio.json.gz` 和 `swap-Sentio.json`。从空目录启动，逐块核对两份回执来源和 Sentio 日志，检查解析器停机拒绝、同盘重启、末块状态以及四个报价视图。动态费率核对限定在本窗口的完整观察环、480 秒边界样本和指定调用者，金额复算限定在当前初始化 tick 区间。
+
+```sh
+python3.11 -B integration/tools/acceptance/base_active_follow.py \
+  --replay-directory "$DIR" --parser-bin "$GO_PARSER" --router-bin "$ROUTER" --out "$OUT"
+
+python3.11 -B integration/tools/acceptance/base_active_quoter.py \
+  --report "$OUT/report.json" --output "$OUT/quoter.json"
+
+python3.11 -B integration/tools/acceptance/base_active_quoter.py \
+  --report "$OUT/report.json" --replay "$OUT/quoter.json" --expected-sha256 "$QUOTER_SHA256"
+```
+
+第二条命令按区块哈希向 QuickNode 和 PublicNode 调用链上 Quoter，输出独立保存的附录摘要。第三条使用该摘要离线复验。自定义来源时两次均须按相同顺序传入 `--rpc-urls URL_A URL_B`。`parser_operator_overlap` 只列与解析及证明来源的重合。默认 QuickNode 同时参与末块状态见证。该静态窗口不涵盖旧创池回补或动态准入。
+
 将活跃窗口交给首批矩阵时，使用 `launch_parser_windows.py --base-slipstream-active-capture DIR SOURCES_JSON --capture-sha256 DIR SHA256`，并提供本次使用的 `--parser-acceptance-bin` 或候选构建清单。来源文件含数组 `rpc`、`history_rpc`、`witness_rpc` 和字符串 `proof_rpc`，顺序与原采集相同。汇总器从空目录重启正常 owner，从原响应重新检验历史准入、三块状态、三个 Swap、同锚重启和末块独立状态，只给该池记录 Base Slipstream 覆盖。`fixed_slipstream_regression` 继续单列原 `48157125–48157130` 窗口的证明和重启验收。
 
 Go 的历史 OP 与 Beacon 回归夹具可用 `python3.11 -B integration/tools/acceptance/restore_parser_source_fixtures.py` 从固定 Git 提交还原到 Go 测试目录和 integration 源目录。integration 下的 `unit`、`check` 和 `contract-test` 会先执行此步骤。还原使用本地 Git 对象，需要检出历史包含固定提交。发现两份内容不同或同名文件已被修改时停止。旧数据需满足当前原生验证器要求的全部承诺和字段。

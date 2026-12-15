@@ -1,0 +1,55 @@
+from pathlib import Path
+import sys
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import base_active_quotes as follow
+
+
+class BaseActiveQuotesTest(unittest.TestCase):
+    def setUp(self):
+        # Prices and cumulative ticks at 67579267 immediately before the first Swap.
+        self.core = dict(tick=-203537, liquidity='82521712175360379', sqrt_price_x96='3015517305518848076321589',
+                         ticks=[dict(tick=-203600), dict(tick=-203500)])
+        oracle = [dict(block_timestamp=i, initialized=True, tick_cumulative='0') for i in range(238)]
+        oracle.extend([dict(block_timestamp=1796705749, tick_cumulative='-16219247916729', initialized=True),
+                       dict(block_timestamp=1796706222, tick_cumulative='-16219344199475', initialized=True)])
+        params = dict(seconds_ago=480, scaling_factor=7750000, base_fee=100, fee_cap=2000, initial_fee_enabled=False)
+        self.state = dict(core=self.core, timestamp=1796706229, observations=oracle,
+                          observation_index=239, observation_cardinality=240, view_origin=follow.CALLER,
+                          voter_gauge_alive=False, view_unstaked_fee=0, view_swap_fee=255,
+                          swap_fee_module=dict(kind='dynamic', dynamic=params),
+                          origins=[dict(origin=follow.CALLER, view_swap_fee=255, view_unstaked_fee=0, discount=0)])
+
+    def test_negative_tick_and_swap_before_second_anchor(self):
+        fee = follow._fee(self.state)
+        self.assertEqual(fee, 255)
+        curve = dict(v3=self.core, fee_numerator=fee, fee_denominator=10**6)
+        amount = 6613773934524880
+        paid, delivered, cost = follow.v3_step(curve, True, amount, exact_in=True)
+        self.assertEqual((paid, delivered), (amount, 9578593))
+        self.assertEqual(cost, follow.ceil(amount * fee, 10**6))
+        with self.assertRaisesRegex(ValueError, 'V3 tick crossing'):
+            follow.v3_step(curve, True, 10**20, exact_in=True)
+        with self.assertRaisesRegex(ValueError, 'V3 tick crossing'):
+            follow.v3_step(curve, False, 10**20)
+
+    def test_fee_rejects_stale_view_or_origin(self):
+        self.state['observations'][-2]['tick_cumulative'] = '-16219247917209'
+        with self.assertRaisesRegex(ValueError, 'BASE_ACTIVE_FEE'):
+            follow._fee(self.state)
+        self.state['origins'][0]['origin'] = follow.RECIPIENT
+        with self.assertRaisesRegex(ValueError, 'BASE_ACTIVE_ORIGIN'):
+            follow._fee(self.state)
+
+    def test_stale_quote_rejected_in_both_directions(self):
+        snapshot = dict(pools=[dict(token0='A', token1='B')])
+        unavailable = dict(status=503, body=dict(error='CHAIN_NOT_READY'))
+        with patch.object(follow, 'read_http', return_value=unavailable):
+            results = follow.check_unavailable(snapshot, 'router', 'token')
+        self.assertEqual({(r['request']['kind'], r['request']['sellToken']) for r in results},
+                         {(kind, sell) for kind in ('EXACT_IN', 'EXACT_OUT') for sell in ('A', 'B')})
+        with patch.object(follow, 'read_http', side_effect=[unavailable] * 3 + [dict(status=200)]):
+            with self.assertRaisesRegex(ValueError, 'BASE_ACTIVE_STALE_QUOTE'):
+                follow.check_unavailable(snapshot, 'router', 'token')
