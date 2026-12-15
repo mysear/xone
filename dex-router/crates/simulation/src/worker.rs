@@ -620,18 +620,76 @@ pub fn run_stdio() -> Result<()> {
     {
         return Err(err("SIMULATION_WORKER_BINDING"));
     }
-    let identity = executable_sha256(
-        &std::env::current_exe().map_err(|_| err("SIMULATION_WORKER_IDENTITY_UNAVAILABLE"))?,
-    )?;
+    let path =
+        std::env::current_exe().map_err(|_| err("SIMULATION_WORKER_IDENTITY_UNAVAILABLE"))?;
+    let quote = request.prepared.is_none()
+        && request.op_user.is_none()
+        && request.pancake_v3.is_none()
+        && request
+            .singleton
+            .as_ref()
+            .is_none_or(|s| s.signed_transaction.is_none());
+    let (identity, result) = with_worker_identity(&path, quote, || execute(&request))?;
+    let (outcome, prepared, error) = match result {
+        Ok(Completed::Plain(value)) => (Some(value), None, None),
+        Ok(Completed::Prepared(value)) => (None, Some(value), None),
+        Err(error) => (None, None, Some(error)),
+    };
+    let response = WorkerResponse {
+        protocol: WORKER_PROTOCOL.into(),
+        worker_binary_sha256: identity,
+        outcome,
+        prepared,
+        error,
+    };
+    let output = serde_json::to_vec(&response).map_err(|_| err("SIMULATION_WORKER_OUTPUT"))?;
+    if output.len() > MAX_WORKER_OUTPUT_BYTES {
+        return Err(err("SIMULATION_WORKER_OUTPUT_LIMIT"));
+    }
+    std::io::stdout()
+        .write_all(&output)
+        .map_err(|_| err("SIMULATION_WORKER_OUTPUT"))?;
+    Ok(())
+}
+
+fn with_worker_identity<T>(
+    path: &std::path::Path,
+    overlap: bool,
+    simulate: impl FnOnce() -> Result<T>,
+) -> Result<(String, T)> {
+    // The parent verifies the file before spawn. The child must also hash it
+    // independently and join before returning even a simulation error.
+    std::thread::scope(|scope| {
+        if overlap {
+            // Leave room for the 64 KiB read buffer without inheriting the
+            // simulation's potentially much larger RUST_MIN_STACK.
+            if let Ok(reader) = std::thread::Builder::new()
+                .stack_size(512 * 1024)
+                .spawn_scoped(scope, || executable_sha256(path))
+            {
+                let result = simulate();
+                let identity = reader
+                    .join()
+                    .map_err(|_| err("SIMULATION_WORKER_IDENTITY_UNAVAILABLE"))??;
+                return Ok((identity, result?));
+            }
+        }
+        // Keep the serial path when a helper thread cannot be created.
+        Ok((executable_sha256(path)?, simulate()?))
+    })
+}
+
+enum Completed {
+    Plain(SimulationOutcome),
+    Prepared(PreparedSimulation),
+}
+
+fn execute(request: &WorkerRequest) -> Result<evm_fixture::Result<Completed>> {
     let control = ExecutionControl {
         cancellation: Arc::default(),
         deadline: Some(Instant::now() + Duration::from_millis(request.timeout_ms)),
         progress: None,
     };
-    enum Completed {
-        Plain(SimulationOutcome),
-        Prepared(PreparedSimulation),
-    }
     let mixed = request.check_mixed_binding()?;
     let v3 = request.check_v3_binding()?;
     let shared = request.shared_source()?;
@@ -756,7 +814,7 @@ pub fn run_stdio() -> Result<()> {
         if request.prepared.is_some() || request.split.is_some() || op_context.is_some() {
             return Err(err("SIMULATION_WORKER_BINDING"));
         }
-        evm_fixture::simulate_wrapped_direct(&request, wrap, control).map(Completed::Plain)
+        evm_fixture::simulate_wrapped_direct(request, wrap, control).map(Completed::Plain)
     } else if let Some(split) = &request.split {
         if request.bound.is_some()
             || request.exact_out_bound.is_some()
@@ -886,32 +944,42 @@ pub fn run_stdio() -> Result<()> {
             _ => return Err(err("SIMULATION_WORKER_BINDING")),
         }
     };
-    let (outcome, prepared, error) = match result {
-        Ok(Completed::Plain(value)) => (Some(value), None, None),
-        Ok(Completed::Prepared(value)) => (None, Some(value), None),
-        Err(error) => (None, None, Some(error)),
-    };
-    let response = WorkerResponse {
-        protocol: WORKER_PROTOCOL.into(),
-        worker_binary_sha256: identity,
-        outcome,
-        prepared,
-        error,
-    };
-    let output = serde_json::to_vec(&response).map_err(|_| err("SIMULATION_WORKER_OUTPUT"))?;
-    if output.len() > MAX_WORKER_OUTPUT_BYTES {
-        return Err(err("SIMULATION_WORKER_OUTPUT_LIMIT"));
-    }
-    std::io::stdout()
-        .write_all(&output)
-        .map_err(|_| err("SIMULATION_WORKER_OUTPUT"))?;
-    Ok(())
+    Ok(result)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::executable_sha256;
+    use super::{executable_sha256, with_worker_identity};
     use sha2::{Digest, Sha256};
+
+    #[test]
+    fn worker_identity_precedes_results_and_errors_in_both_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker");
+        for overlap in [false, true] {
+            let bytes = [u8::from(overlap); 4096];
+            std::fs::write(&path, bytes).unwrap();
+            let (identity, value) = with_worker_identity(&path, overlap, || Ok(42)).unwrap();
+            assert_eq!(identity, hex::encode(Sha256::digest(bytes)));
+            assert_eq!(value, 42);
+            let failure = || Err::<(), _>(xone_domain::err("SIMULATION_WORKER_BINDING"));
+            assert_eq!(
+                with_worker_identity(&path, overlap, failure).unwrap_err().0,
+                "SIMULATION_WORKER_BINDING"
+            );
+            std::fs::remove_file(&path).unwrap();
+            assert_eq!(
+                with_worker_identity(&path, overlap, failure).unwrap_err().0,
+                "SIMULATION_WORKER_IDENTITY_UNAVAILABLE"
+            );
+            assert_eq!(
+                with_worker_identity(&path, overlap, || Ok(42))
+                    .unwrap_err()
+                    .0,
+                "SIMULATION_WORKER_IDENTITY_UNAVAILABLE"
+            );
+        }
+    }
 
     #[test]
     fn executable_sha256_reads_every_byte_on_each_call() {

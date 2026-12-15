@@ -951,8 +951,8 @@ impl PreparedExecution {
 
 pub(crate) const MAX_FIXTURE_SLOTS: usize = 65_536;
 
-fn worker_digest(path: &Path, pin: Option<&str>) -> Result<String> {
-    if pin.is_some() {
+fn worker_digest(path: &Path, pin: Option<&str>) -> Result<(String, Option<std::fs::Metadata>)> {
+    let stamp = if pin.is_some() {
         let unavailable = || err("SIMULATION_WORKER_IDENTITY_UNAVAILABLE");
         let metadata = path.symlink_metadata().map_err(|_| unavailable())?;
         if !metadata.is_file() {
@@ -965,23 +965,38 @@ fn worker_digest(path: &Path, pin: Option<&str>) -> Result<String> {
                 return Err(unavailable());
             }
         }
-    }
+        Some(metadata)
+    } else {
+        None
+    };
     let digest = executable_sha256(path)?;
     if pin.is_some_and(|expected| digest != expected) {
         return Err(err("SIMULATION_WORKER_IDENTITY"));
     }
-    Ok(digest)
+    Ok((digest, stamp))
 }
 
 fn resolve_worker(mut executable: PathBuf, pin: Option<&str>) -> Result<(PathBuf, String)> {
     if pin.is_some() {
         executable.set_file_name(format!("xone-evm-worker{}", std::env::consts::EXE_SUFFIX));
     }
-    let digest = worker_digest(&executable, pin)?;
+    let (digest, _) = worker_digest(&executable, pin)?;
     Ok((executable, digest))
 }
 
 impl LocalSimulation {
+    fn check_worker(
+        &self,
+        pin: Option<&str>,
+    ) -> std::result::Result<Option<std::fs::Metadata>, Failure> {
+        let invalid = || Failure::new("SIMULATION_WORKER_IDENTITY", "identity");
+        let (digest, stamp) = worker_digest(&self.worker_path, pin).map_err(|_| invalid())?;
+        if digest != self.worker_sha256 {
+            return Err(invalid());
+        }
+        Ok(stamp)
+    }
+
     pub(crate) fn with_verified_fixture(
         &self,
         fixture: FixtureState,
@@ -2435,6 +2450,11 @@ impl LocalSimulation {
             let economic_context = cached.context().clone();
             let fee_config = config.clone();
             let timeout_ms = config.config.simulation.timeout_ms.min(60_000);
+            let parallel = cfg!(unix)
+                && config.config.simulation.evm_worker_sha256.is_some()
+                && prepared.is_none()
+                && signed.is_none()
+                && signed_evm.is_none();
             let prepared = tokio::task::spawn_blocking(move || {
                 let mut request = state.worker_request(
                     &config,
@@ -2455,21 +2475,27 @@ impl LocalSimulation {
                 }
                 let prepared =
                     PreparedExecution::from_source(request, state.wrap_source.as_deref())?;
-                let identity = worker_digest(
-                    &state.worker_path,
-                    config.config.simulation.evm_worker_sha256.as_deref(),
-                )
-                .map_err(|_| Failure::new("SIMULATION_WORKER_IDENTITY", "identity"))?;
-                if identity != state.worker_sha256 {
-                    return Err(Failure::new("SIMULATION_WORKER_IDENTITY", "identity"));
+                if !parallel {
+                    state.check_worker(config.config.simulation.evm_worker_sha256.as_deref())?;
                 }
-                Ok(prepared)
+                Ok::<_, Failure>(prepared)
             });
-            // The HTTP future has its own deadline; this owned job retains
-            // admission while non-interruptible blocking preparation finishes.
-            let PreparedExecution { input, commitment } = prepared
-                .await
-                .map_err(|_| Failure::new("SIMULATION_PREPARE_FAILED", "prepare"))??;
+            // Join both blocking jobs even on error or HTTP cancellation. The
+            // permit remains owned here, and preparation errors take precedence.
+            let check = async {
+                if !parallel {
+                    return Ok(None);
+                }
+                let state = self.clone();
+                let pin = fee_config.config.simulation.evm_worker_sha256.clone();
+                tokio::task::spawn_blocking(move || state.check_worker(pin.as_deref()))
+                    .await
+                    .map_err(|_| Failure::new("SIMULATION_PREPARE_FAILED", "prepare"))?
+            };
+            let (prepared, checked) = tokio::join!(prepared, check);
+            let PreparedExecution { input, commitment } =
+                prepared.map_err(|_| Failure::new("SIMULATION_PREPARE_FAILED", "prepare"))??;
+            let stamp = checked?;
             if cancellation.load(Ordering::Acquire) {
                 return Err(Failure::new("SIMULATION_CANCELLED", "spawn"));
             }
@@ -2482,7 +2508,7 @@ impl LocalSimulation {
             if let Some(launch) = &self.test_launch {
                 command = launch.command();
             }
-            let output = run_process(command, input, deadline, cancellation.clone()).await?;
+            let output = run_process(command, input, deadline, cancellation.clone(), stamp).await?;
             let worker_hash = self.worker_sha256.clone();
             let parsed =
                 tokio::task::spawn_blocking(move || decode_response(&output, &worker_hash));
@@ -3111,6 +3137,7 @@ async fn run_process(
     input: Vec<u8>,
     deadline: Instant,
     cancellation: Arc<AtomicBool>,
+    stamp: Option<std::fs::Metadata>,
 ) -> std::result::Result<Vec<u8>, Failure> {
     if input.len() > MAX_WORKER_INPUT_BYTES {
         return Err(Failure::new("SIMULATION_WORKER_INPUT_LIMIT", "write"));
@@ -3118,7 +3145,39 @@ async fn run_process(
     // OS process creation can block (for example while validating a large image
     // on macOS). Keep it off the reactor. The owned job still awaits this handle,
     // and checks its cancellation/deadline immediately after the child exists.
+    #[cfg(unix)]
+    let spawn_cancelled = cancellation.clone();
     let mut child = tokio::task::spawn_blocking(move || {
+        // A concurrent digest may finish before request preparation. Reject
+        // changes since the start of that full-file read, just before spawn.
+        #[cfg(unix)]
+        if let Some(before) = stamp {
+            use std::os::unix::fs::MetadataExt;
+            let key = |m: &std::fs::Metadata| {
+                (
+                    m.dev(),
+                    m.ino(),
+                    m.mode(),
+                    m.len(),
+                    m.ctime(),
+                    m.ctime_nsec(),
+                    m.mtime(),
+                    m.mtime_nsec(),
+                )
+            };
+            let current = std::fs::symlink_metadata(command.as_std().get_program());
+            if !current.is_ok_and(|m| key(&m) == key(&before)) {
+                return Err(Failure::new("SIMULATION_WORKER_IDENTITY", "identity"));
+            }
+            if spawn_cancelled.load(Ordering::Acquire) {
+                return Err(Failure::new("SIMULATION_CANCELLED", "spawn"));
+            }
+            if Instant::now() >= deadline {
+                return Err(Failure::new("SIMULATION_TIMEOUT", "spawn"));
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = stamp;
         command
             .kill_on_drop(true)
             .stdin(Stdio::piped())
@@ -3317,6 +3376,44 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(unix)]
+    async fn explicit_worker_rechecks_the_hashed_file_and_cancellation_at_spawn() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let worker = dir.path().join("worker");
+        let replacement = dir.path().join("replacement");
+        let marker = dir.path().join("started");
+        let script = b"#!/bin/sh\n: > \"$1\"\n";
+        for path in [&worker, &replacement] {
+            std::fs::write(path, script).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let digest = executable_sha256(&worker).unwrap();
+        let (_, stamp) = worker_digest(&worker, Some(&digest)).unwrap();
+        let run = |cancelled| {
+            let mut command = Command::new(&worker);
+            command.arg(&marker);
+            run_process(
+                command,
+                Vec::new(),
+                Instant::now() + Duration::from_secs(5),
+                Arc::new(AtomicBool::new(cancelled)),
+                stamp.clone(),
+            )
+        };
+        assert_eq!(run(true).await.unwrap_err().code, "SIMULATION_CANCELLED");
+        assert!(!marker.exists());
+        run(false).await.unwrap();
+        std::fs::remove_file(&marker).unwrap();
+        std::fs::rename(&replacement, &worker).unwrap();
+        assert_eq!(
+            run(false).await.unwrap_err().code,
+            "SIMULATION_WORKER_IDENTITY"
+        );
+        assert!(!marker.exists());
+    }
+
+    #[tokio::test]
     async fn supervisor_hard_deadline_reaps_child() {
         // Measure termination/reap, not macOS validation of a large newly linked
         // test executable. Lifecycle probes use tiny owned children; the
@@ -3336,6 +3433,7 @@ mod tests {
             Vec::new(),
             started + std::time::Duration::from_millis(50),
             std::sync::Arc::default(),
+            None,
         )
         .await
         .unwrap_err();
@@ -3395,6 +3493,7 @@ mod tests {
                 Vec::new(),
                 Instant::now() + Duration::from_secs(10),
                 Arc::default(),
+                None,
             )
             .await
             .unwrap_err();
@@ -3416,6 +3515,7 @@ mod tests {
             vec![0; 1024 * 1024],
             Instant::now() + Duration::from_secs(10),
             flag,
+            None,
         ));
         let deadline = Instant::now() + Duration::from_secs(8);
         while !pid.exists() && Instant::now() < deadline {
