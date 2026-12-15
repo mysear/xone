@@ -4,6 +4,7 @@
 import argparse
 import json
 from pathlib import Path
+import re
 
 from joint_quote_window import RESPONSE_BYTES, atoms, digest, integer, require, retained_path_binding
 
@@ -11,6 +12,9 @@ from joint_quote_window import RESPONSE_BYTES, atoms, digest, integer, require, 
 PROFILES = {"uniswap-v2", "pancake-v2", "sushiswap-v2"}
 MAX_RESERVE = (1 << 112) - 1
 MAX_EVALUATIONS = 200_000
+PANCAKE_FACTORY = "0xca143ce32fe78f1f7019d7d551a6402fc5350c73"
+PANCAKE_FACTORY_CODE = "74aa65f879c1865d63680e869d990a43a151431b52836929dd0d166e4f056f7f"
+PANCAKE_PAIR_CODE = "ab89a0244c7e5a86aa8e1673b4c5b825db93bc406c7934e923ebb0a7c4548ac7"
 
 
 def read_object(path):
@@ -31,12 +35,12 @@ def v2_output(amount, reserve_in, reserve_out, fee, denominator):
     return numerator // divisor
 
 
-def v2_input(target, reserve_in, reserve_out, fee, denominator, strict):
+def v2_input(target, reserve_in, reserve_out, fee, denominator, strict, balance_in):
     if target >= reserve_out:
         return None
     # Search the invariant directly. Pancake Router02 requires a strictly
     # larger input when the inverse is an exact rational division.
-    left, right = 1, MAX_RESERVE - reserve_in
+    left, right = 1, MAX_RESERVE - balance_in
     threshold = reserve_in * denominator * target
     multiplier = (denominator - fee) * (reserve_out - target)
     if right * multiplier < threshold or (strict and right * multiplier == threshold):
@@ -48,7 +52,30 @@ def v2_input(target, reserve_in, reserve_out, fee, denominator, strict):
             right = middle - 1
         else:
             left = middle + 1
-    return left if left <= MAX_RESERVE - reserve_in else None
+    return left if left <= MAX_RESERVE - balance_in else None
+
+
+def pancake_balances(pool, block):
+    pair = pool["v2"]
+    swap = pair["swap"]
+    addresses = (pool["pool_id"], pool["token0"], pool["token1"], pair["factory"])
+    require(pool["protocol"] == "pancake-v2" and pool["chain_key"] == "evm:56"
+            and pool["adapter_version"] == "pancake-v2/core-1"
+            and (pool["fee_numerator"], pool["fee_denominator"]) == (25, 10000)
+            and len(set(addresses)) == 4 and pool["token0"] < pool["token1"]
+            and all(re.fullmatch("0x[0-9a-f]{40}", a) and int(a, 16) for a in addresses)
+            and pair["factory"] == PANCAKE_FACTORY and pair["code_sha256"] == PANCAKE_PAIR_CODE
+            and swap["factory_code_sha256"] == PANCAKE_FACTORY_CODE and swap["unlocked"] is True,
+            "invalid complete Pancake V2 pair")
+    require(integer(swap["bank_block_number"]) == integer(block["number_or_slot"])
+            and swap["bank_block_hash"] == block["hash"]
+            and re.fullmatch("0x[0-9a-f]{64}", block["hash"]) and int(block["hash"], 16)
+            and integer(swap["bank_unix_timestamp"]) * 1000 == integer(block["timestamp_ms"]),
+            "Pancake V2 swap state belongs to a different block")
+    integer(swap["block_timestamp_last"], 0, 2**32 - 1)
+    for key in ("price0_cumulative_last", "price1_cumulative_last"):
+        atoms(swap[key])
+    return atoms(swap["raw_balance0"]), atoms(swap["raw_balance1"])
 
 
 def validate_paths(request, paths, pools):
@@ -76,19 +103,32 @@ def apply_path(path, amount, state, fees, exact_out):
     for edge in reversed(path) if exact_out else path:
         pool_id = edge["pool_id"]
         zero = edge["zero_for_one"]
-        reserve0, reserve1 = state[pool_id]
-        reserve_in, reserve_out = (reserve0, reserve1) if zero else (reserve1, reserve0)
+        reserves, balances = state[pool_id]
+        reserve_in, reserve_out = reserves if zero else reserves[::-1]
+        balance_in, balance_out = balances if zero else balances[::-1]
         fee, denominator, strict = fees[pool_id]
         if exact_out:
             output = amount
-            input_ = v2_input(output, reserve_in, reserve_out, fee, denominator, strict)
+            input_ = v2_input(output, reserve_in, reserve_out, fee, denominator, strict, balance_in)
         else:
             input_ = amount
             output = v2_output(input_, reserve_in, reserve_out, fee, denominator)
-        if input_ is None or reserve_in + input_ > MAX_RESERVE or not output:
+        if input_ is None or not output:
             return None
-        updated = (reserve_in + input_, reserve_out - output)
-        next_state[pool_id] = updated if zero else updated[::-1]
+        # Router prices from stored reserves. Pair settles against actual token
+        # balances, including donations on either side, then synchronizes both.
+        after_in, after_out = balance_in + input_, balance_out - output
+        if not (0 < after_in <= MAX_RESERVE and 0 < after_out <= MAX_RESERVE):
+            return None
+        incoming_in = max(0, after_in - reserve_in)
+        incoming_out = max(0, balance_out - reserve_out)
+        adjusted_in = after_in * denominator - incoming_in * fee
+        adjusted_out = after_out * denominator - incoming_out * fee
+        if (not (incoming_in or incoming_out)
+                or adjusted_in * adjusted_out < reserve_in * reserve_out * denominator**2):
+            return None
+        updated = (after_in, after_out) if zero else (after_out, after_in)
+        next_state[pool_id] = (updated, updated)
         amount = input_ if exact_out else output
     return amount, next_state
 
@@ -110,15 +150,32 @@ def prove(request, sample, snapshot, *, grid=False):
     pool_ids = sorted({edge["pool_id"] for path in paths for edge in path})
     fields = ("pool_id", "chain_key", "protocol", "token0", "token1", "reserve0", "reserve1",
               "fee_numerator", "fee_denominator", "adapter_version", "token_behavior")
-    rows = [[pools[pool_id][field] for field in fields] for pool_id in pool_ids]
-    require(digest(["xone-retained-v2-pool-state/1", rows])
+    selected = [pools[pool_id] for pool_id in pool_ids]
+    complete = []
+    for pool in selected:
+        pair = pool.get("v2")
+        require(pair is None or isinstance(pair, dict), "invalid V2 pair state")
+        if pair and pair.get("swap") is not None:
+            swap = pair["swap"]
+            require(isinstance(swap, dict), "invalid V2 swap state")
+            require(pool["protocol"] == "pancake-v2" and pool["chain_key"] == "evm:56",
+                    "unsupported complete V2 profile")
+            complete.append(pool)
+    # Match objective_bounds.rs: one complete Pancake pair commits every
+    # retained pool in full. Never retry a failed /2 digest with reserve rows.
+    version = 2 if complete else 1
+    rows = selected if complete else [[pool[field] for field in fields] for pool in selected]
+    require(digest([f"xone-retained-v2-pool-state/{version}", rows])
             == scope.get("retainedAllocationV2PoolStateSha256"),
             "oracle reserves or fees differ from the quote's pinned pool state")
+    raw = {pool["pool_id"]: pancake_balances(pool, snapshot["reference"]["block"])
+           for pool in complete}
     state, fees = {}, {}
     for pool_id in pool_ids:
         pool = pools[pool_id]
-        state[pool_id] = tuple(atoms(pool[key]) for key in ("reserve0", "reserve1"))
-        require(all(0 < reserve <= MAX_RESERVE for reserve in state[pool_id]), "invalid V2 reserves")
+        reserves = tuple(atoms(pool[key]) for key in ("reserve0", "reserve1"))
+        require(all(0 < reserve <= MAX_RESERVE for reserve in reserves), "invalid V2 reserves")
+        state[pool_id] = (reserves, raw.get(pool_id, reserves))
         denominator = integer(pool["fee_denominator"], 1)
         fees[pool_id] = (integer(pool["fee_numerator"], 0, denominator - 1),
                          denominator, pool["protocol"] == "pancake-v2")

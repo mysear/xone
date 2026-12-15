@@ -210,6 +210,74 @@ FEE_SEED_POLICIES = ("quote-search-policy/197", *FUNDABLE_DIRECT_POLICIES)
 COMPARISON_POLICIES = ("quote-search-policy/195", "quote-search-policy/196", *FEE_SEED_POLICIES)
 
 
+def audit_candidate_budget(quote):
+    quality = quote["quality"]
+    search = quality["candidateSearch"]
+    reasons = quality["budgetReasons"]
+    dropped = integer(search.get("candidateLimitDropped")) + integer(search.get("droppedLabels"))
+    cuts = {"CANDIDATE_LIMIT": dropped > 0, "POOL_LIMIT": search.get("poolLimitHit"),
+            "SEARCH_WORK_LIMIT": search.get("searchWorkLimitHit"),
+            "CANDIDATE_DEADLINE": search.get("refinementDeadlineHit"),
+            "TRAVERSAL_LIMIT": search.get("traversalLimitHit")}
+    require(all(type(hit) is bool for hit in cuts.values())
+            and search.get("budgetExhausted") is any(cuts.values()), "candidate budget mismatch")
+    # Traversal can also run out after candidate selection, during allocation.
+    for row in (search, quality):
+        traversal = row.get("traversalBudget")
+        if traversal is not None:
+            require(isinstance(traversal, dict) and type(traversal.get("budgetExhausted")) is bool,
+                    "invalid traversal budget")
+            if row is search:
+                require(not traversal["budgetExhausted"] or cuts["TRAVERSAL_LIMIT"],
+                        "candidate traversal mismatch")
+            cuts["TRAVERSAL_LIMIT"] |= traversal["budgetExhausted"]
+    for reason, hit in cuts.items():
+        require(reasons.count(reason) == int(hit), "candidate reason mismatch: " + reason)
+
+    audit_optimality_claim(quote)
+
+
+def audit_optimality_claim(quote):
+    quality = quote["quality"]
+    claim = quality.get("optimalityClaim")
+    ranking, costs = quality.get("costRanking", {}), quote.get("costs", {})
+    verification = quote.get("verification", {})
+    verified = verification.get("level") == "VERIFIED"
+    require(verification.get("success") is verified, "inconsistent verification result")
+    if quote.get("estimateOnly") is True:
+        require(claim == "HEURISTIC_WITHIN_SCOPE" and not verified
+                and not ranking.get("costAdjustmentApplied") and not costs.get("quoteRankingApplied"),
+                "invalid estimate optimality claim")
+        return
+
+    priced = ranking.get("costAdjustmentApplied")
+    require(type(priced) is bool and costs.get("quoteRankingApplied", False) is priced
+            and isinstance(costs.get("rankingObjective"), dict) is priced, "inconsistent fee ranking")
+    shared = quote.get("executionSelectionHash") is not None
+    promoted = "primaryOrderedPlan" in quality
+    # Verification of the original winner leaves its original objective intact.
+    # Only a promoted ordered alternative or a gross shared winner uses the
+    # independently verified candidate claim.
+    if promoted or (shared and not priced):
+        require(verified and not (promoted and shared) and isinstance(quality.get("verifiedExecutionSearch"), dict),
+                "missing independent candidate verification")
+        expected = ("FEE" if priced else "GROSS") + "_RANKED_INDEPENDENTLY_VERIFIED_CANDIDATES"
+    elif (quote["kind"] == "EXACT_IN" and not priced
+          and ranking.get("version") == "xone-cost-unavailable-ranking/1"):
+        expected = "HEURISTIC_WITHIN_SCOPE"
+    else:
+        off_grid = integer(quality["allocationSearch"].get("offGridEvaluations", 0)) > 0
+        scope = "ALLOCATIONS" if shared or off_grid else "ORDERED_GRID"
+        if priced:
+            completeness = costs.get("chainFeeCompleteness") if shared else ranking.get("chainFeeCompleteness")
+            objective = ("ARBITRUM_ESTIMATED_FEE_OBJECTIVE" if completeness == "LOCAL_EVM_WITH_ARBITRUM_L1_ESTIMATE"
+                         else "LOCAL_EXECUTION_FEE_OBJECTIVE")
+        else:
+            objective = "MINIMUM_RAW_INPUT" if quote["kind"] == "EXACT_OUT" else "MAXIMUM_RAW_OUTPUT"
+        expected = f"{objective}_WITHIN_EVALUATED_{scope}"
+    require(claim == expected, "invalid optimality claim")
+
+
 def audit_bounded_search(quote):
     limits, quality = quote["searchPolicyLimits"], quote["quality"]
     bounded = limits["policyVersion"] in BOUNDED_SEARCH_POLICIES
@@ -228,6 +296,8 @@ def audit_bounded_search(quote):
         return
     require("budgetReasons" in quality and quality.get("budgetExhausted") is bool(reasons),
             "fee probe budget mismatch")
+    if limits["policyVersion"] == SHARED_V2_RETENTION_POLICY:
+        audit_candidate_budget(quote)
     cap = BOUNDED_SEARCH_LIMITS["maxFeeProbePaths"]
     paths = integer(probe.get("paths"), 0, cap + 1)
     overflow = paths > cap
@@ -703,6 +773,9 @@ def quote_quality(request, quote, rule, observed_ms):
             and ("sharedV2BranchSearch" in limits or limits.get("policyVersion") in
                  ("quote-search-policy/194", *COMPARISON_POLICIES)))):
         search = audit_shared_search(quote)
+    elif limits.get("policyVersion") == SHARED_V2_RETENTION_POLICY:
+        # Addressless estimates have candidate evidence but no shared search.
+        audit_search_policy(quote)
     if not shared:
         require("sharedSingleRouteComparison" not in quality, "shared comparison on ordinary quote")
         require(sum(atoms(route["amount_out"]) for route in routes) == gross, "route outputs do not add up")

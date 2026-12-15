@@ -2102,6 +2102,21 @@ For quotes with up to 16 retained paths, Router includes `quality.retainedAlloca
 
 `tools/acceptance/v2_small_quote_oracle.py` accepts a quote request, one joint sample, and an independently pinned Parser snapshot for standard Uniswap V2, SushiSwap V2, and Pancake V2 pools. It compares up to eight retained routes at full supported atomic amounts when the quote permits one route per allocation. With splits enabled, it exhausts up to 32 ordered atoms, including off-grid splits and ordered shared-pool depletion. The raw oracle artifact records the best allocation and can be pinned in a later run at the same snapshot.
 
+When a retained BSC Pancake V2 pool includes complete swap state, the oracle verifies the `xone-retained-v2-pool-state/2` digest over every retained pool in pool ID order. Pricing uses reserves. Settlement uses the actual token balances and checks the fee-adjusted invariant before updating shared reserves. A failed full-state digest cannot fall back to the reserve-only digest.
+
+The independent five-pool test enumerates paths before Router candidate selection. It compares both directions and both quote modes with one or two candidates. Set the optional output paths to new files to retain the requests, snapshots, responses and independently calculated amounts. Run from the repository root.
+
+```sh
+out=$(mktemp -d "$PWD/integration/artifacts/local/graph.XXXXXX")
+(
+  cd dex-router || exit 1
+  XONE_SMALL_GRAPH_OUTPUT="$out/full.json" XONE_PANCAKE_ORACLE_OUTPUT="$out/pancake.json" \
+    cargo test --locked -p xone-quote-api --test search_policy --test pancake_v2_swap -- --nocapture
+)
+```
+
+The five-pool comparison measures the loss from pruning a path in this fixture. The Pancake cases compare ordered allocations within the retained paths. Neither result establishes global optimality on other graphs.
+
 Alternatively, a case can set `v2_oracle_snapshot` with `evidenceFile` and `evidenceSha256` for the independently pinned Parser snapshot. The collector runs the oracle when the unpriced quote matches that snapshot and the case has no matching precomputed evidence. Local oracle time is excluded from the measured request latency.
 
 For full-size split quotes, use `--grid` on the standalone oracle or set `grid: true` in the snapshot pin. The resulting `raw-grid` basis evaluates every admitted ordered allocation on the advertised grid within the oracle's work limit. The collector compares this basis only when the returned allocation is itself on the grid.

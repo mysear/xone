@@ -306,6 +306,12 @@ class QuoteWindowTest(unittest.TestCase):
             limits["policyVersion"] = f"quote-search-policy/{revision}"
             if revision >= 211:
                 limits["minIntermediateDegree"] = 3
+            if revision == 212:
+                quality.update(costRanking=dict(version="xone-cost-unavailable-ranking/1",
+                                                costAdjustmentApplied=False), allocationSearch={})
+                quality["candidateSearch"].update(candidateLimitDropped=1, droppedLabels=0,
+                    budgetExhausted=True, poolLimitHit=False, searchWorkLimitHit=False,
+                    traversalLimitHit=False, refinementDeadlineHit=False)
             if revision >= 210:
                 limits.update(maxFeeProbePaths=32, feeProbePlanDivisor=2, feeProbeTimeDivisor=4,
                               maxIndependentGridParts=32, minIndependentGridEvaluations=3)
@@ -313,6 +319,9 @@ class QuoteWindowTest(unittest.TestCase):
                     reason="NO_COMPARABLE_EXECUTION_MODEL", paths=32, pathsLowerBound=False, simulationAttempts=0)
             for direction, kind in enumerate(("EXACT_IN", "EXACT_OUT")):
                 self.quote["kind"] = kind
+                if revision == 212:
+                    quality["optimalityClaim"] = ("HEURISTIC_WITHIN_SCOPE" if kind == "EXACT_IN"
+                                                  else "MINIMUM_RAW_INPUT_WITHIN_EVALUATED_ORDERED_GRID")
                 quality["candidateSearch"]["strategy"] = expected[direction]
                 limits["candidatePairProbePolicy"] = other
                 commit(*expected)
@@ -337,6 +346,90 @@ class QuoteWindowTest(unittest.TestCase):
         commit(*shared_strategies)
         with self.assertRaisesRegex(ValueError, "invalid direct retention policy"):
             joint.audit_shared_search(self.quote)
+
+    def test_candidate_cuts_must_match_disclosure_even_for_estimates(self):
+        limits = dict(joint.BOUNDED_SEARCH_LIMITS, policyVersion=joint.SHARED_V2_RETENTION_POLICY,
+                      minIntermediateDegree=3)
+        search = dict(candidateLimitDropped=0, droppedLabels=0, poolLimitHit=False,
+                      traversalLimitHit=False, searchWorkLimitHit=False, refinementDeadlineHit=False,
+                      executionFeePruning=dict(paths=0, pathsLowerBound=False, reason="NOT_PROBED"))
+        for counter in ("candidateLimitDropped", "droppedLabels"):
+            candidate = dict(search, budgetExhausted=True, **{counter: 1})
+            quality = dict(candidateSearch=candidate, budgetReasons=["CANDIDATE_LIMIT"],
+                           budgetExhausted=True, optimalityClaim="HEURISTIC_WITHIN_SCOPE")
+            quote = dict(kind="EXACT_OUT", searchPolicyLimits=limits, quality=quality,
+                         estimateOnly=True, verification=self.quote["verification"])
+            joint.audit_bounded_search(quote)
+            for invalid in (dict(quality, budgetReasons=[], budgetExhausted=False),
+                            dict(quality, budgetReasons=["ALLOCATION_LIMIT"]),
+                            dict(quality, budgetExhausted=False),
+                            dict(quality, candidateSearch=dict(candidate, budgetExhausted=False)),
+                            dict(quality, candidateSearch=dict(candidate, **{counter: True})),
+                            dict(quality, optimalityClaim="GLOBAL_OPTIMUM")):
+                with self.subTest(counter=counter, quality=invalid), self.assertRaises(ValueError):
+                    joint.audit_bounded_search(dict(quote, quality=invalid))
+
+            # Exercise the ordinary estimate entry point without a shared-search record.
+            estimate = dict(self.quote, searchPolicyLimits=limits, estimateOnly=True)
+            estimate["quality"].update(quality, budgetReasons=[], budgetExhausted=False)
+            with self.assertRaisesRegex(ValueError, "candidate reason mismatch"):
+                joint.quote_quality(self.request, estimate, self.rule, 1100)
+
+    def test_allocation_or_traversal_cut_does_not_imply_candidate_pruning(self):
+        search = dict(candidateLimitDropped=0, droppedLabels=0, poolLimitHit=False,
+                      traversalLimitHit=False, searchWorkLimitHit=False, refinementDeadlineHit=False,
+                      budgetExhausted=False)
+        quality = dict(candidateSearch=search, budgetReasons=["ALLOCATION_LIMIT", "TRAVERSAL_LIMIT"],
+                       traversalBudget=dict(budgetExhausted=True), budgetExhausted=True,
+                       optimalityClaim="MINIMUM_RAW_INPUT_WITHIN_EVALUATED_ALLOCATIONS")
+        quality.update(costRanking=dict(costAdjustmentApplied=False), allocationSearch=dict(offGridEvaluations=2))
+        quote = dict(kind="EXACT_OUT", quality=quality, verification=self.quote["verification"])
+        joint.audit_candidate_budget(quote)
+        quality["budgetReasons"].append("CANDIDATE_LIMIT")
+        with self.assertRaisesRegex(ValueError, "candidate reason mismatch"):
+            joint.audit_candidate_budget(quote)
+        quality["budgetReasons"].pop()
+        search.update(traversalLimitHit=True, budgetExhausted=True)
+        joint.audit_candidate_budget(quote)
+        with self.assertRaisesRegex(ValueError, "estimate optimality"):
+            joint.audit_candidate_budget(dict(quote, estimateOnly=True))
+
+    def test_optimality_claim_tracks_fee_verification_and_route_selection(self):
+        raw = "MINIMUM_RAW_INPUT_WITHIN_EVALUATED_ORDERED_GRID"
+        local = "LOCAL_EXECUTION_FEE_OBJECTIVE_WITHIN_EVALUATED_ALLOCATIONS"
+        arbitrum = "ARBITRUM_ESTIMATED_FEE_OBJECTIVE_WITHIN_EVALUATED_ALLOCATIONS"
+        fee_verified = "FEE_RANKED_INDEPENDENTLY_VERIFIED_CANDIDATES"
+        gross_verified = "GROSS_RANKED_INDEPENDENTLY_VERIFIED_CANDIDATES"
+        for priced, verified, shared, promoted, claim in (
+                (False, False, False, False, raw), (False, True, False, False, raw),
+                (True, False, False, False, local), (True, True, False, True, fee_verified),
+                (False, True, False, True, gross_verified), (False, True, True, False, gross_verified),
+                (True, False, True, False, local), (True, True, True, False, arbitrum)):
+            completeness = "LOCAL_EVM_WITH_ARBITRUM_L1_ESTIMATE" if claim == arbitrum else "LOCAL_EVM_ONLY"
+            quality = dict(optimalityClaim=claim, allocationSearch={},
+                           costRanking=dict(costAdjustmentApplied=priced, chainFeeCompleteness=completeness))
+            quote = dict(kind="EXACT_OUT", quality=quality,
+                         verification=dict(level="VERIFIED" if verified else "INDICATIVE", success=verified),
+                         costs=dict(quoteRankingApplied=priced, chainFeeCompleteness=completeness))
+            if priced:
+                quote["costs"]["rankingObjective"] = {"feeAtoms": "7"}
+                if not shared:
+                    quality["allocationSearch"]["offGridEvaluations"] = 2
+            if verified:
+                quality["verifiedExecutionSearch"] = {}
+            if promoted:
+                quality["primaryOrderedPlan"] = {"planHash": "original"}
+            if shared:
+                quote["executionSelectionHash"] = "shared"
+            joint.audit_optimality_claim(quote)
+            for alternate in {raw, local, arbitrum, fee_verified, gross_verified} - {claim}:
+                with self.subTest(claim=claim, alternate=alternate), self.assertRaises(ValueError):
+                    joint.audit_optimality_claim(dict(quote, quality=dict(quality, optimalityClaim=alternate)))
+            if promoted or (shared and not priced):
+                with self.assertRaisesRegex(ValueError, "independent candidate verification"):
+                    joint.audit_optimality_claim(dict(quote, verification=self.quote["verification"]))
+            with self.assertRaisesRegex(ValueError, "fee ranking"):
+                joint.audit_optimality_claim(dict(quote, costs=dict(quote["costs"], quoteRankingApplied=not priced)))
 
     def test_bounded_fee_probe_disclosure(self):
         limits = dict(policyVersion="quote-search-policy/210", maxFeeProbePaths=32,

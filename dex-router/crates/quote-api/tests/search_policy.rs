@@ -8,6 +8,8 @@ use xone_domain::{hash, Amount, Snapshot};
 use xone_quote_api::Api;
 #[path = "support/bound_v2_snapshot.rs"]
 mod bound_v2_snapshot;
+#[path = "support/full_graph_oracle.rs"]
+mod full_graph_oracle;
 
 async fn call(api: &Api, request: axum::http::request::Builder, body: Body) -> Value {
     let response = api

@@ -476,8 +476,11 @@ fn replay_split(legs: &[(bool, u64)], shared: bool, reverse: bool) -> (u64, Vec<
 
 #[tokio::test]
 async fn pancake_ordered_splits_match_every_integer_partition_and_both_orders() {
+    let output = std::env::var_os("XONE_PANCAKE_ORACLE_OUTPUT");
+    let mut records = Vec::new();
     for (shared, reverse) in [(true, false), (true, true), (false, false)] {
-        let api = api(split_snapshot(shared));
+        let snapshot = split_snapshot(shared);
+        let api = api(snapshot.clone());
         let mut best = u64::MAX;
         let mut single = u64::MAX;
         for long in [false, true] {
@@ -535,6 +538,10 @@ async fn pancake_ordered_splits_match_every_integer_partition_and_both_orders() 
         if shared {
             check_pancake_plan(&req, &quote);
         }
+        if output.is_some() {
+            records.push(json!({"snapshot":snapshot,"request":req,"quote":quote,
+                                "best":best.to_string(),"actual":required.to_string()}));
+        }
         req["maxSellAmount"] = json!((best - 1).to_string());
         assert_eq!(
             api.quote_exact_out(serde_json::from_value(req).unwrap())
@@ -543,6 +550,9 @@ async fn pancake_ordered_splits_match_every_integer_partition_and_both_orders() 
                 .0,
             "EXACT_OUT_MAX_INPUT"
         );
+    }
+    if let Some(path) = output {
+        serde_json::to_writer(std::fs::File::create_new(path).unwrap(), &records).unwrap();
     }
 }
 
