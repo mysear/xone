@@ -1,7 +1,10 @@
 """Mutation checks against a recorded two-mode Geth shared DAG run."""
+from copy import deepcopy
 import os
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
+from threading import local
 import unittest
 from unittest.mock import patch
 
@@ -9,6 +12,32 @@ sys.path.append(str(Path(__file__).resolve().parents[1]))
 
 
 class DagAllocationTest(unittest.TestCase):
+    def test_burst_latency_includes_request_clock_sample(self):
+        import ordered_split_http as collector
+
+        worker = local()
+
+        def monotonic():
+            worker.tick = getattr(worker, 'tick', 0) + 1
+            return worker.tick
+
+        def wall_time():
+            self.assertEqual(worker.tick, 1)
+            worker.sampled = True
+            return 100_000_000
+
+        def post(path, body, client):
+            self.assertTrue(worker.sampled)
+            return 200, {}
+
+        with TemporaryDirectory() as tmp, patch.object(collector, 'time') as clock, \
+                patch.object(collector, 'check_cached_quote'):
+            clock.monotonic_ns.side_effect = monotonic
+            clock.time_ns.side_effect = wall_time
+            burst = collector.verified_burst(post, {}, {}, 'quote', {}, Path(tmp))
+        self.assertEqual(burst['overlapNs'], 1)
+        self.assertEqual([row['requestedAtMs'] for row in burst['samples']], [100] * 4)
+
     def test_exhaustive_grid_with_pending_off_grid_plans(self):
         from handoff_shared import verify_dag_allocation
         limits = dict(policyVersion='quote-search-policy/207', maxAllocationEvaluations=4, splitParts=2)
@@ -47,6 +76,10 @@ class SharedHandoffTest(unittest.TestCase):
     def test_both_modes(self):
         result = self.mod.verify_shared(self.root, self.policy)
         self.assertEqual(set(result['modes']), {'exact-in', 'exact-out'})
+        for label in result['modes']:
+            for name in ('legacy', 'cached', 'burst'):
+                filename = f'{label}/verified-{name}.json'
+                self.assertEqual(filename in result['files'], (self.root / filename).is_file())
         for mode in result['modes'].values():
             self.assertFalse(mode['ready'])
             self.assertEqual(mode['steps'], 5)
@@ -70,6 +103,9 @@ class SharedHandoffTest(unittest.TestCase):
             bank['binding']['pools'][0]['reserve1'] = '100'
 
         for filename, change in [
+            ('exact-out/verified-legacy.json', None),
+            ('exact-in/verified-cached.json', None),
+            ('exact-in/unified-verification.json', lambda x: x.update(legacyEndpoint='/v1/quote-exact-out')),
             ('exact-in/verified-evidence.json', None),
             ('exact-out-bank/bank.json', mutate_state),
             ('headers.json', lambda x: x['source'].update(stateRoot='0x00')),
@@ -79,6 +115,65 @@ class SharedHandoffTest(unittest.TestCase):
         ]:
             with self.subTest(file=filename), patch.object(self.mod, 'read', altered), self.assertRaises(ValueError):
                 self.mod.verify_shared(self.root, self.policy)
+
+    def test_cache_and_optional_burst(self):
+        for mode, endpoint in [('exact-in', '/v1/quote'), ('exact-out', '/v1/quote-exact-out')]:
+            def read(name):
+                return self.mod.read(self.root / mode / (name + '.json'))[0]
+
+            quote = read('verified-quote')
+            audit = read('unified-verification')
+            audit.pop('verifiedBurst', None)
+            legacy, cached = read('verified-legacy'), read('verified-cached')
+            timestamp = quote['snapshotRef']['block']['timestamp_ms']
+            requested = timestamp + cached['stateAgeMs']
+            files = {mode + '/verified-legacy.json': legacy, mode + '/verified-cached.json': cached}
+
+            def load(name):
+                if name not in files:
+                    raise FileNotFoundError(name)
+                return files[name]
+
+            check = self.mod._check_cache
+            check(load, mode, audit, quote, endpoint)
+            for name, pin in [('legacy', 'legacyHash'), ('cached', 'cachedHash')]:
+                key = f'{mode}/verified-{name}.json'
+                bad = dict(files[key], grossBuyAmount='0')
+                with self.subTest(mode=mode, file=name), patch.dict(files, {key: bad}), self.assertRaises(ValueError):
+                    check(load, mode, audit | {pin: self.mod.digest(bad)}, quote, endpoint)
+
+            # Construct a control burst even for an old archive without that option.
+            key = mode + '/verified-burst.json'
+            files[key] = [deepcopy(cached) for _ in range(4)]
+            with self.assertRaisesRegex(ValueError, 'undeclared'):
+                check(load, mode, audit, quote, endpoint)
+            audit['verifiedBurst'] = dict(overlapNs=10, samples=[
+                dict(path=path, quoteHash=self.mod.digest(cached), status=200, requestedAtMs=requested,
+                     startNs=1, endNs=11, latencyNs=10) for path in ['/v1/quotes', endpoint] * 2])
+            check(load, mode, audit, quote, endpoint)
+            for attack in ('amount', 'expiry', 'overlap', 'latency', 'endpoint', 'response_time', 'missing'):
+                changed = deepcopy(audit)
+                sample = changed['verifiedBurst']['samples'][0]
+                with self.subTest(mode=mode, attack=attack), patch.dict(files, {key: deepcopy(files[key])}):
+                    reply = files[key][0]
+                    if attack == 'amount':
+                        reply['grossBuyAmount'] = '0'
+                    elif attack == 'expiry':
+                        sample['requestedAtMs'] = quote['validity']['expiresAtMs']
+                        reply['stateAgeMs'] = sample['requestedAtMs'] - timestamp
+                    elif attack == 'overlap':
+                        sample.update(startNs=11, endNs=21)
+                    elif attack == 'latency':
+                        sample['latencyNs'] += 1
+                    elif attack == 'endpoint':
+                        sample['path'] = endpoint
+                    elif attack == 'response_time':
+                        reply['stateAgeMs'] += 2
+                    else:
+                        del files[key]
+                    sample['quoteHash'] = self.mod.digest(reply)
+                    with self.assertRaises(ValueError):
+                        check(load, mode, changed, quote, endpoint)
 
     def test_rehashed_build_and_simulation(self):
         original = self.mod.read

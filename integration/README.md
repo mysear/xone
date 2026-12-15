@@ -871,6 +871,8 @@ python3 integration/tools/acceptance/multihop_commitment.py "$out/fixed_eth_mult
 
 为 `fixed_quote_matrix.py` 或 `quote_handoff.py` 增加 `--process-grid "$out/process-plans.json" --process-reports "$XONE_GRID_PROCESS_REPORTS"` 可同时核对正常解析进程。使用补件时还须提供同一份 `--factory-supplement "$out/verified/supplement.json"`。查看 `evm_process` 区分未检查、部分覆盖和完整覆盖。加 `--require-evm-process` 后，缺少完整进程证明时即使 64 格固定金额全部匹配也返回非零。
 
+共享池复验同时读取 `verified-legacy.json` 和 `verified-cached.json`，按归档区块时间、报价年龄和截止时间核对旧接口与统一接口返回的报价。除 `stateAgeMs` 外，两份响应必须与首次 VERIFIED 报价一致。启用 `XONE_VERIFIED_BURST=1` 时，保留 `verified-burst.json` 中的四份响应及 `unified-verification.json` 中的 `verifiedBurst` 记录。复验核对请求端点、响应摘要、耗时和四个请求的共同时间窗口。未采集并发样本的归档应同时省略这两项。
+
 `evm_process.http_quotes` 统计已核验的正常进程 HTTP 报价。`strict_http_quotes` 只统计四种报价齐全的池。14 个池最多 56 份报价，两个 Ethereum V2 池属于同一协议组合，按链、协议、方向、模式去重后共 52 格。正常进程报价与固定网格是同一组请求的两种复验方式，不能相加计算交接总数。
 
 报告只覆盖离线固定样本。Solana 仍使用三个不同槽位，Base 沿用前述代币模型、回调和缺失费用累计槽限制。共享池在本地 Geth 上核对计划、执行、费用和预算。采集前后的 Router 摘要可与 Solana 归档对照，Rust 测试生成的 EVM 样本按策略与原件逐笔核对。该结果不授予生产准入，未签名或广播主网交易。

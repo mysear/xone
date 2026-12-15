@@ -5,7 +5,7 @@ from pathlib import Path
 from grid_parity import read, require
 from native_valuation_vectors import digest
 from ordered_split_http import audit_router_build, audit_verified_identity
-from joint_quote_window import GRID_EDGE_POLICIES, quote_quality
+from joint_quote_window import GRID_EDGE_POLICIES, integer, quote_quality
 
 
 def _words(values):
@@ -133,6 +133,53 @@ def verify_dag_allocation(quote):
             'DAG allocation coverage')
 
 
+def _check_cache(load, label, unified, quote, endpoint):
+    # The collector's live check uses the current clock. For a replay, bind the
+    # age to the archived response and its deadline instead. Only age may vary.
+    timestamp = integer(quote['snapshotRef']['block']['timestamp_ms'])
+    expires = integer(quote['validity']['expiresAtMs'])
+    age = integer(quote['stateAgeMs'])
+    require(unified['legacyEndpoint'] == endpoint and quote['finality'] == 'UNKNOWN'
+            and quote['validity']['maxBlock'] is None
+            and all(quote[key] is None for key in ('observedHead', 'observedAtMs', 'stateAgeBlocks')),
+            'DAG cache endpoint or finality')
+
+    def observed(response, pin, earliest):
+        at = timestamp + integer(response['stateAgeMs'])
+        require(earliest <= at < expires and pin == digest(response)
+                and digest(response | {'stateAgeMs': age}) == unified['quoteHash'],
+                'DAG cache identity or age')
+        return at
+
+    carried = load(label + '/verified-legacy.json')
+    cached = load(label + '/verified-cached.json')
+    legacy_at = observed(carried, unified['legacyHash'], timestamp + age)
+    cached_at = observed(cached, unified['cachedHash'], legacy_at)
+    try:
+        responses = load(label + '/verified-burst.json')
+    except FileNotFoundError:
+        require('verifiedBurst' not in unified, 'missing DAG burst responses')
+        return
+    require('verifiedBurst' in unified, 'undeclared DAG burst responses')
+    burst = unified['verifiedBurst']
+    samples = burst['samples']
+    require(isinstance(responses, list) and isinstance(samples, list)
+            and len(responses) == len(samples) == 4, 'DAG burst count')
+    starts, ends = [], []
+    for path, sample, response in zip(['/v1/quotes', endpoint] * 2, samples, responses, strict=True):
+        start, end = integer(sample['startNs']), integer(sample['endNs'])
+        latency = integer(sample['latencyNs'], 1)
+        requested = integer(sample['requestedAtMs'], cached_at)
+        require(sample['path'] == path and integer(sample['status']) == 200 and end - start == latency,
+                'DAG burst endpoint or timing')
+        at = observed(response, sample['quoteHash'], requested)
+        # The request timestamp is truncated to whole milliseconds.
+        require(at - requested <= (latency + 999_999) // 1_000_000, 'DAG burst response time')
+        starts.append(start)
+        ends.append(end)
+    require(min(ends) - max(starts) == integer(burst['overlapNs'], 1), 'DAG burst overlap')
+
+
 def _mode(load, label, policy):
     exact = label == 'exact-out'
     prefix = 'exact-out-bank/' if exact else ''
@@ -178,6 +225,7 @@ def _mode(load, label, policy):
     _check_execution(quote, proof, simulation, build)
     base = '/v1/quotes/' + quote['quoteId']
     paths = ['/v1/quotes', '/v1/quote-exact-out' if exact else '/v1/quote', base + '/build', base + '/simulate']
+    _check_cache(load, label, unified, quote, paths[1])
     require(unified['rejections'] == [dict(path=p, status=409, response=dict(error='SNAPSHOT_REORGED'))
                                       for p in paths], 'DAG invalidation after rewind')
     return dict(quoteId=quote['quoteId'], planHash=quote['planHash'], executionBindingHash=quote['executionBindingHash'],

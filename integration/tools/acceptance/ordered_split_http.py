@@ -690,8 +690,8 @@ def verified_burst(post, cached, unified, endpoint, legacy, output):
         path, body = call
         client = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         gate.wait()
-        requested_ms = time.time_ns() // 1_000_000
         started = time.monotonic_ns() - origin
+        requested_ms = time.time_ns() // 1_000_000
         status, quote = post(path, body, client)
         finished = time.monotonic_ns() - origin
         require(status == 200, str(quote))
