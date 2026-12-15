@@ -869,6 +869,7 @@ async fn finalized_rpc_committed_history_gap_pages_survive_restart() {
             "repaired_archive_tail": repaired["pin"],
             "online_archive_restored_without_revocation": true,
             "online_page_retry_verified": true,
+            "online_repair_reference": current.reference,
             "continued_after_online_repair": published.reference,
             "continued_archive_tail": after_post["pin"],
         })

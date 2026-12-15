@@ -15,6 +15,83 @@ def result(test):
 
 
 class AuthorityMatrixTests(unittest.TestCase):
+    def test_writer_names_and_isolated_topic_sets(self):
+        self.assertEqual(len(matrix.WRITER_TOPICS), 7)
+        self.assertEqual(len({t for topics in matrix.WRITER_TOPICS.values() for t in topics}), 10)
+        with TemporaryDirectory() as tmp, patch.object(matrix, 'Infrastructure') as factory, \
+                patch.object(matrix.subprocess, 'run') as run:
+            infra = factory.return_value.__enter__.return_value
+            infra.broker, infra.dsnfile, infra.pg_container = 'local', 'dsn', None
+            run.return_value.returncode = 1
+            for test, topics in matrix.WRITER_TOPICS.items():
+                row = matrix.scenario(test, dict(writer_binary='writer'), Path(tmp))
+                self.assertFalse(row['passed'])
+                factory.assert_called_with(topics=topics)
+                self.assertEqual(run.call_args.args[0][:4], ['writer', '--exact', test, '--include-ignored'])
+                self.assertNotIn('XONE_GO_SOURCE_EVIDENCE', run.call_args.kwargs['env'])
+            self.assertEqual(factory.call_count, 7)
+
+    def test_missing_wrong_or_duplicate_writer_receipts_fail(self):
+        for test in (matrix.LEDGER, matrix.CAPACITY, matrix.EXPIRED, matrix.TAKEOVER):
+            with self.assertRaises(ValueError):
+                matrix.check_log(test, result(test))
+        row = dict(scope='LOCAL_CONTROLLED_BASELINE_PAYLOAD_CAPACITY', max_bytes=1000,
+                   unchanged_seq=1, unchanged_generation=3, next_seq=2, next_generation=4)
+        text = json.dumps(row) + '\n' + result(matrix.CAPACITY)
+        self.assertEqual(matrix.check_log(matrix.CAPACITY, text)['next_seq'], 2)
+        for invalid in (text.replace('1 passed', '0 passed'), text.replace('0 ignored', '1 ignored'),
+                        text.replace(matrix.WRITER, ''), json.dumps(row) + '\n' + text,
+                        text.replace('BASELINE_PAYLOAD_CAPACITY', 'OTHER'),
+                        text.replace('"next_seq": 2', '"next_seq": 3')):
+            with self.assertRaises(ValueError):
+                matrix.check_log(matrix.CAPACITY, invalid)
+
+    def test_writer_ledger_cannot_hide_missing_online_repair(self):
+        row = dict(scope='LOCAL_CONTROLLED_COMMITTED_SOLANA_HISTORY_GAP_LEDGER',
+                   topic_id='1' * 32, prepared_only_excluded=True, same_disk_reopen_verified=True,
+                   partial_archive_hidden=True, altered_page_rejected=True, cold_owner_recovered_exact_pin=True,
+                   next_gap_extends_restored_pin=True, incomplete_seal_kept_inline_gaps=True,
+                   unavailable_archive_kept_owner_ready=True, unavailable_archive_pending_survived_reopen=True,
+                   pending_archival_inputs_replayed_once=True, online_page_retry_verified=True)
+        with self.assertRaisesRegex(ValueError, 'Incomplete history recovery'):
+            matrix.check_log(matrix.LEDGER, json.dumps(row) + '\n' + result(matrix.LEDGER))
+
+        def ref(slot, seq, writer):
+            return dict(block=dict(number_or_slot=slot), journal_seq=seq, writer_epoch=writer)
+
+        def pin(n):
+            return dict(ordinal=n, sha256=str(n) * 64)
+
+        records = [dict(**pin(i), reference=ref(103 + 3*i, i, 1), gap=matrix.gap(101 + 3*i),
+                        cursor=dict(topic=matrix.WRITER_TOPICS[matrix.LEDGER][0])) for i in (1, 2, 3)]
+        row.update(online_archive_restored_without_revocation=True,
+                   latest_page=dict(records=records, pending=False, next_after=None, pin=pin(3)),
+                   older_pin=pin(2), extended_pin=pin(5), repaired_archive_tail=pin(6),
+                   continued_archive_tail=pin(7), sealed_archive=dict(through=3, sha256=pin(3)['sha256']),
+                   sealed_inline_gaps=[matrix.gap(113)], cold_continued_inline_gaps=[matrix.gap(113), matrix.gap(116)],
+                   sealed_reference=ref(115, 11, 4), cold_continued_reference=ref(118, 14, 5),
+                   pending_recovery_reference=ref(121, 19, 7), online_repair_reference=ref(121, 21, 8),
+                   continued_after_online_repair=ref(124, 22, 8))
+        self.assertEqual(matrix.check_ledger(row)['archive_ordinals'], [2, 3, 5, 6, 7])
+        for invalid in (ref(121, 20, 8), ref(121, 21, 7), ref(121, 21, 9), ref(120, 21, 8)):
+            with patch.dict(row, online_repair_reference=invalid), self.assertRaisesRegex(ValueError, 'sequence'):
+                matrix.check_ledger(row)
+
+    def test_expiry_requires_successor_and_both_gaps(self):
+        row = dict(topic_id='a' * 32, expired_through=12,
+                   previous=dict(block=dict(number_or_slot=106), journal_seq=3, writer_epoch=1),
+                   resumed=dict(block=dict(number_or_slot=109), journal_seq=4, writer_epoch=2),
+                   history_gaps=[matrix.gap(104), matrix.gap(107, 'HEAD_FIRST_HISTORY_DECOUPLED')])
+
+        def check():
+            return matrix.check_log(matrix.EXPIRED, json.dumps(row) + '\n' + result(matrix.EXPIRED))
+
+        self.assertEqual(check()['resumed_seq'], 4)
+        for obj, changes in ((row, dict(topic_id='0' * 32)), (row, dict(history_gaps=[matrix.gap(104)])),
+                             (row['resumed'], dict(journal_seq=5)), (row['resumed'], dict(writer_epoch=1))):
+            with patch.dict(obj, changes), self.assertRaises(ValueError):
+                check()
+
     def test_bank_identity_and_pool_digest_come_from_independent_archives(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
