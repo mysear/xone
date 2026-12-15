@@ -119,7 +119,13 @@ async fn pool_and_quote_share_quota_and_expose_retry_to_allowed_origin() {
     assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
     let headers = limited.headers();
     assert_eq!(headers["access-control-allow-origin"], origin);
-    assert_eq!(headers["access-control-expose-headers"], "retry-after");
+    assert_eq!(
+        headers["access-control-expose-headers"],
+        "retry-after,x-request-id"
+    );
+    let request_id = headers["x-request-id"].to_str().unwrap();
+    assert_eq!(request_id.len(), 32);
+    assert!(request_id.bytes().all(|b| b.is_ascii_hexdigit()));
     let retry = headers["retry-after"].to_str().unwrap();
     assert!((1..=60).contains(&retry.parse::<u64>().unwrap()));
     let body: Value = serde_json::from_str(&limited.text().await.unwrap()).unwrap();

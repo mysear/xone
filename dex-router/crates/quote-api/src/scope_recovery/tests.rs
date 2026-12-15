@@ -147,6 +147,7 @@ async fn fixture_with_scope(healthy_direct: bool, modify: impl FnOnce(&mut Owner
             .unwrap()
     });
 
+    let pair = pool.v2.as_ref().unwrap();
     config
         .config
         .chains
@@ -155,7 +156,9 @@ async fn fixture_with_scope(healthy_direct: bool, modify: impl FnOnce(&mut Owner
         .unwrap()
         .pools = vec![
         serde_json::from_value(json!({"id":missing,"protocol":pool.protocol,
-            "token0":pool.token0,"token1":pool.token1,"fee_numerator":3,"fee_denominator":1000,
+            "token0":pool.token0,"token1":pool.token1,
+            "fee_numerator":pool.fee_numerator,"fee_denominator":pool.fee_denominator,
+            "v2":{"expected_factory":pair.factory,"expected_code_sha256":pair.code_sha256},
             "program_id":"","accounts":[]}))
         .unwrap(),
     ];

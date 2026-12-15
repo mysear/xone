@@ -555,9 +555,10 @@ fn full_cost_precedes_exact_out_pool_and_candidate_caps() {
         p.pool_id = format!("0x{reserve:040x}");
         p.reserve0 = reserve.to_string().parse().unwrap();
         p.reserve1 = "10000".parse().unwrap();
-        let state = p.v2.as_mut().unwrap().swap.as_mut().unwrap();
-        state.raw_balance0 = p.reserve0.clone();
-        state.raw_balance1 = p.reserve1.clone();
+        let data = &mut *p;
+        let state = data.v2.as_mut().unwrap().swap.as_mut().unwrap();
+        state.raw_balance0 = data.reserve0.clone();
+        state.raw_balance1 = data.reserve1.clone();
         p
     });
     let graph = Graph::build(&pools).unwrap();
