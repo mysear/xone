@@ -52,6 +52,12 @@ def reply(url, request, method):
 
 
 class BaseActiveQuoterTest(unittest.TestCase):
+    def test_uninitialized_word_endpoint(self):
+        steps = [dict(crossed=False, reached=True, target_tick=-179300, sqrt_after=30),
+                 dict(crossed=False, reached=False, target_tick=-179200, sqrt_after=30)]
+        self.assertEqual(q.tick_after(dict(sqrt_after=30, steps=steps), False), -179300)
+        self.assertEqual(q.tick_after(dict(sqrt_after=30, steps=steps), True), -179301)
+
     def test_negative_bitmap_positions_and_boundary_tick(self):
         core = dict(tick=-203537, tick_spacing=100, ticks=[dict(tick=t) for t in (-203600, -203500)])
         self.assertEqual(q.quoter_count(core, -203537), 1)

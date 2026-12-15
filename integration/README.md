@@ -1365,6 +1365,20 @@ python3.11 -B integration/tools/acceptance/base_active_quoter.py \
 
 `base_active_quoter.py` 自动识别该报告。版本 2 附录按原区块哈希和调用数据去重，同高重启须得到一致的预期值。每个来源有 48 次金额、终价和计数检查，另有 6 次工厂和池地址检查。合约按 [PoolTicksCounter](https://github.com/aerodrome-finance/slipstream/blob/f8717faaae6e6717db3c8e3850149c01a79c0603/contracts/periphery/libraries/PoolTicksCounter.sol) 计算位图计数，负数除法向零截断。实际跨越的初始化边界数记录在 `tick_math.crossed` 中。校验失败的 `.unverified` 文件只供排查。
 
+使用 `--cross-words` 将静态窗口扩到位图字 -9、-8、-7。先采集缺失的 Tenderly 读取和 Alchemy 存储证明，再按采集输出的 SHA256 离线回放。中断后可用原附录和新输出目录续采。采集只运行解析器，完整验收需执行第二条命令，并按上面的 Quoter 命令复核版本 3 附录。
+
+```sh
+python3.11 -B integration/tools/acceptance/base_active_follow.py \
+  --replay-directory "$DIR" --parser-bin "$GO_PARSER" --router-bin "$ROUTER" \
+  --out "$CAPTURE" --cross-words --capture-word-archive "$WORDS"
+
+python3.11 -B integration/tools/acceptance/base_active_follow.py \
+  --replay-directory "$DIR" --parser-bin "$GO_PARSER" --router-bin "$ROUTER" \
+  --out "$OUT" --cross-words --word-archive "$WORDS" --word-sha256 "$WORD_SHA256"
+```
+
+两侧边界为 -204800 和 -179300。每个方向、每种报价分别检查边界前后一个最小单位、恰好到达边界和进入相邻字的较大金额。完整回放再以单字状态重跑，检查超出覆盖的请求均被拒绝。原末块独立见证仅覆盖中间字，新增相邻字由 Go 解析器按区块状态根验证。
+
 将活跃窗口交给首批矩阵时，使用 `launch_parser_windows.py --base-slipstream-active-capture DIR SOURCES_JSON --capture-sha256 DIR SHA256`，并提供本次使用的 `--parser-acceptance-bin` 或候选构建清单。来源文件含数组 `rpc`、`history_rpc`、`witness_rpc` 和字符串 `proof_rpc`，顺序与原采集相同。汇总器从空目录重启正常 owner，从原响应重新检验历史准入、三块状态、三个 Swap、同锚重启和末块独立状态，只给该池记录 Base Slipstream 覆盖。`fixed_slipstream_regression` 继续单列原 `48157125–48157130` 窗口的证明和重启验收。
 
 Go 的历史 OP 与 Beacon 回归夹具可用 `python3.11 -B integration/tools/acceptance/restore_parser_source_fixtures.py` 从固定 Git 提交还原到 Go 测试目录和 integration 源目录。integration 下的 `unit`、`check` 和 `contract-test` 会先执行此步骤。还原使用本地 Git 对象，需要检出历史包含固定提交。发现两份内容不同或同名文件已被修改时停止。旧数据需满足当前原生验证器要求的全部承诺和字段。

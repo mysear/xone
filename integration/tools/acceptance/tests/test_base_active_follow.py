@@ -2,6 +2,7 @@ from copy import deepcopy
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -10,6 +11,42 @@ import base_active_follow as follow
 
 
 class BaseActiveFollowTest(unittest.TestCase):
+    def test_word_mode_requires_pinned_archive_or_explicit_capture(self):
+        for flags in (['--cross-words'], ['--word-archive', 'path'], ['--cross-words', '--word-archive', 'path'],
+                      ['--cross-words', '--capture-word-archive', 'path', '--word-sha256', 'f' * 64],
+                      ['--cross-words', '--cross-ticks', '--capture-word-archive', 'path']):
+            argv = ['follow', '--replay-directory', '.', '--out', 'unused', '--parser-bin', __file__,
+                    '--router-bin', __file__, *flags]
+            with self.subTest(flags=flags), patch.object(sys, 'argv', argv), patch('sys.stderr'), \
+                    self.assertRaises(SystemExit) as failed:
+                follow.main()
+            self.assertEqual(failed.exception.code, 2)
+
+    def test_witness_projection_is_exact_and_non_mutating(self):
+        ticks = [dict(tick=t) for t in (-204900, -204800, -203500, -179300, -179200)]
+        core = dict(tick=-203537, tick_spacing=100, ticks=ticks,
+                    tick_words=[dict(word_pos=n) for n in (-9, -8, -7)])
+        state = dict(core=core, ticks=[dict(t, initialized=True) for t in ticks], fee=255)
+        snapshot = dict(reference=dict(identity=1), pools=[dict(slipstream_context=state)])
+        original = deepcopy(snapshot)
+        result = follow.central_word(snapshot)
+        self.assertEqual(original, snapshot)
+        self.assertEqual(result['reference'], snapshot['reference'])
+        short = result['pools'][0]['slipstream_context']
+        self.assertEqual(short['fee'], 255)
+        self.assertEqual(short['core']['tick_words'], [dict(word_pos=-8)])
+        self.assertEqual(short['core']['ticks'], ticks[1:-1])
+        self.assertEqual(short['ticks'], state['ticks'][1:-1])
+        core['tick_words'].pop()
+        with self.assertRaisesRegex(ValueError, 'BASE_ACTIVE_WORD_SCOPE'):
+            follow.central_word(snapshot)
+
+    def test_owner_wait_stops_on_missing_input(self):
+        missing = threading.Event()
+        missing.set()
+        with self.assertRaisesRegex(ValueError, 'BASE_ACTIVE_MISSING_RPC'):
+            follow.baseline(None, None, None, {}, missing)
+
     def test_crossing_is_opt_in(self):
         with tempfile.TemporaryDirectory() as temp:
             for enabled in (False, True):

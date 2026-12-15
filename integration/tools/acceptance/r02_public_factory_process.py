@@ -744,7 +744,7 @@ def prefetch_receipts(case, *, sealed=None):
 
 
 def proxy(stack, source, current_height, recorded=None, *, record_state=False, retain_all=False, offline=False,
-          offline_miss=None, available=None, allowed_methods=None, proof_archive=None):
+          offline_miss=None, available=None, allowed_methods=None, proof_archive=None, supplement=None):
     class Server(ThreadingHTTPServer):
         request_queue_size = 128
 
@@ -795,6 +795,16 @@ def proxy(stack, source, current_height, recorded=None, *, record_state=False, r
                         and request['params'][0] in ('latest', 'safe', 'finalized')):
                     request['params'][0] = hex(height)
             keys = [rpc_request_key(request['method'], request.get('params', [])) for request in requests]
+            if supplement is not None:
+                try:
+                    require(offline and recorded is not None and offline_miss is not None, 'RPC_SUPPLEMENT_MODE')
+                    supplement.fill(source, requests)
+                except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
+                    if offline_miss is not None:
+                        offline_miss.set()
+                    print(f'RPC supplement: {str(exc)[:240]}', file=sys.stderr, flush=True)
+                    self.send_error(502, 'Supplemental RPC verification failed')
+                    return
             if proof_archive is not None and any(request['method'] == 'eth_getProof' for request in requests):
                 if not all(request['method'] == 'eth_getProof' for request in requests):
                     if offline_miss is not None:

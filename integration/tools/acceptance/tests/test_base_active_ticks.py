@@ -3,7 +3,8 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from base_active_ticks import compute, scenarios
+from base_active_ticks import _sqrt, compute, scenarios
+from grid_avalanche_paths import _tick_price
 
 
 class ActiveTicksTest(unittest.TestCase):
@@ -51,6 +52,43 @@ class ActiveTicksTest(unittest.TestCase):
         self.core['max_steps'] = 3
         with self.assertRaisesRegex(ValueError, 'BASE_TICK_STEPS'):
             compute(self.pool, 255, True, True, amount)
+
+    def test_multiple_words_and_uninitialized_edge(self):
+        words = self.core['tick_words']
+        with self.assertRaisesRegex(ValueError, 'BASE_WORD_SCOPE'):
+            scenarios(self.pool, 255, True, True, cross_words=True)
+        words[0]['bitmap'] = str(int(words[0]['bitmap']) | 1)
+        words.insert(0, dict(word_pos=-9, bitmap='0'))
+        words.append(dict(word_pos=-7, bitmap='0'))
+        edge = dict(tick=-204800, liquidity_net='123', liquidity_gross='123')
+        self.core['ticks'].insert(0, edge)
+        self.pool['slipstream_context']['ticks'].insert(0, dict(edge, initialized=True))
+        for zero in (False, True):
+            for exact_in in (False, True):
+                cases = scenarios(self.pool, 255, zero, exact_in, cross_words=True)
+                for name, value in cases.items():
+                    result = compute(self.pool, 255, zero, exact_in, value)
+                    steps = result['steps']
+                    crossing = steps[4]
+                    self.assertEqual(crossing['target_tick'], -204800 if zero else -179300)
+                    self.assertEqual(crossing['reached'], name != 'before')
+                    self.assertEqual(crossing['crossed'], zero and name != 'before')
+                    self.assertEqual(crossing['liquidity'] - crossing['liquidity_after'],
+                                     123 if crossing['crossed'] else 0)
+                    if name in ('after', 'multi'):
+                        self.assertEqual(len(steps), 6)
+                        self.assertEqual(steps[-1]['target_tick'] // 25600, -9 if zero else -7)
+                        self.assertEqual(steps[-1]['sqrt_before'], crossing['sqrt_after'])
+        words[0]['word_pos'] = -10
+        with self.assertRaisesRegex(ValueError, 'BASE_TICK_SCOPE'):
+            scenarios(self.pool, 255, True, True, cross_words=True)
+
+    def test_price_bounds_against_exact_rational(self):
+        for tick in (-204800, -179300):
+            numerator, denominator = _tick_price(tick)
+            price = _sqrt(tick)
+            self.assertLess((price - 1)**2 * denominator, numerator)
+            self.assertGreaterEqual(price**2 * denominator, numerator)
 
     def test_missing_tick_or_wrong_liquidity(self):
         self.core['ticks'][3]['liquidity_net'] = '0'

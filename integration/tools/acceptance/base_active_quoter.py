@@ -31,7 +31,7 @@ def tick_after(result, zero):
     # Even if the last input atom was entirely taken as a fee, the preceding
     # crossing has already set the pool's tick on the new side of the boundary.
     for step in reversed(result['steps']):
-        if step['crossed'] and step['sqrt_after'] == price:
+        if step.get('reached', step['crossed']) and step['sqrt_after'] == price:
             return step['target_tick'] - int(zero)
     # Estimate only. The exact Q96 comparisons decide the tick.
     tick = floor(2 * log(price / Q96) / log(1.0001))
@@ -55,10 +55,10 @@ def quoter_count(core, after):
     return count - int(before != after and min(before, after) in ticks)
 
 
-def tick_checks(view, pool):
+def tick_checks(view, pool, *, cross_words=False):
     core = pool['slipstream_context']['core']
     fee = _fee(pool['slipstream_context'])
-    expected = list(_requests(pool, fee))
+    expected = list(_requests(pool, fee, cross_words=cross_words))
     require(len(view['rows']) == len(expected) == 16, 'QUOTER_SCENARIOS')
     results = []
     for row, (name, _, req) in zip(view['rows'], expected, strict=True):
@@ -69,12 +69,20 @@ def tick_checks(view, pool):
                 and row['fee_amount'] == str(result['fee_amount'])
                 and row['quote']['consumedIn'] == str(result['paid'])
                 and row['quote']['grossBuyAmount'] == str(result['delivered']), 'QUOTER_TICK_MATH')
+        if cross_words:
+            edge = -204800 if zero else -179300
+            passed = [s for s in result['steps'] if s['target_tick'] == edge and s['reached']]
+            entered = result['steps'][-1]['target_tick'] // core['tick_spacing'] // 256
+            require(bool(passed) == (name != 'before') and
+                    entered == ((-9 if zero else -7) if name in ('after', 'multi') else -8),
+                    'QUOTER_WORD_BOUNDARY')
         results.append((result['sqrt_after'], quoter_count(core, tick_after(result, zero))))
     return results
 
 
 def checks(report):
-    crossing = report.get('case') == 'base-active-static-cross-ticks'
+    cross_words = report.get('case') == 'base-active-static-cross-words'
+    crossing = cross_words or report.get('case') == 'base-active-static-cross-ticks'
     views = report['views']
     require(len(views) == 4 and len({v['view'] for v in views}) == 4, 'QUOTER_VIEWS')
     ids = set()
@@ -98,7 +106,7 @@ def checks(report):
         pair = word(ACTIVE_WETH) + word(ACTIVE_USDC) + f'{ACTIVE.spacing:064x}'
         yield block_hash, SLIPSTREAM_FACTORY, '0x28af8d0b' + pair, ACTIVE_NEW_POOL
         cells = set()
-        ticks = tick_checks(view, pool) if crossing else None
+        ticks = tick_checks(view, pool, cross_words=cross_words) if crossing else None
         for index_in_view, row in enumerate(view['rows']):
             request, quote = row['request'], row['quote']
             kind, sell, buy = request['kind'], request['sellToken'], request['buyToken']
@@ -141,8 +149,8 @@ def compare(report, report_hash, urls, archive=None, *, unverified=None):
     meta = dict(version=1, report_sha256=report_hash, parser_operator_overlap=overlap,
                 sources=[digest(url.encode()) for url in urls])
     calls = list(checks(report))
-    if report.get('case') == 'base-active-static-cross-ticks':
-        meta.update(version=2)
+    if report.get('case') in ('base-active-static-cross-ticks', 'base-active-static-cross-words'):
+        meta.update(version=3 if report['case'] == 'base-active-static-cross-words' else 2)
         # The final view after restart has the same block and calldata.
         unique = {}
         for block, to, data, expected in calls:

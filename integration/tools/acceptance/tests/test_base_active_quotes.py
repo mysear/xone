@@ -8,6 +8,28 @@ import base_active_quotes as follow
 
 
 class BaseActiveQuotesTest(unittest.TestCase):
+    def test_uncovered_requests_never_accept_a_partial_quote(self):
+        pool = dict(token0='A', token1='B', slipstream_context=self.state)
+        amounts = dict(before=99, boundary=100, after=101, multi=1000)
+        snapshot = dict(pools=[pool])
+        no_allocation = dict(status=400, body=dict(error='NO_EXECUTABLE_ALLOCATION'))
+        no_route = dict(status=404, body=dict(error='NO_ROUTE'))
+
+        def reject(url, token, request):
+            return no_allocation if request['kind'] == 'EXACT_IN' else no_route
+
+        with patch.object(follow, 'scenarios', return_value=amounts), \
+                patch.object(follow, 'read_http', side_effect=reject) as read:
+            rejected = follow.check_uncovered(snapshot, 'router', 'token')
+            self.assertEqual({r['scenario'] for r in rejected}, {'after', 'multi'})
+            self.assertEqual(len(rejected), 8)
+            read.side_effect = None
+            for reply in (no_route, no_allocation, dict(status=200, body=dict(refund='1')),
+                          dict(status=400, body=dict(error='NO_EXECUTABLE_ALLOCATION', refund='1'))):
+                read.return_value = reply
+                with self.subTest(reply=reply), self.assertRaisesRegex(ValueError, 'BASE_WORD_TRUNCATED_QUOTE'):
+                    follow.check_uncovered(snapshot, 'router', 'token')
+
     def setUp(self):
         # Prices and cumulative ticks at 67579267 immediately before the first Swap.
         self.core = dict(tick=-203537, liquidity='82521712175360379', sqrt_price_x96='3015517305518848076321589',

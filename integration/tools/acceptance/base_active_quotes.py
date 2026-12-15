@@ -10,7 +10,7 @@ CALLER = '0x' + '11' * 20
 RECIPIENT = '0x' + '22' * 20
 
 
-def _requests(pool, crossing_fee=None):
+def _requests(pool, crossing_fee=None, *, cross_words=False):
     for zero, payment, target in ((True, 10**15, 10**6), (False, 10**6, 10**15)):
         common = dict(chainKey='evm:8453', caller=CALLER, recipient=RECIPIENT, verification='FAST',
                       sellToken=pool['token0' if zero else 'token1'], buyToken=pool['token1' if zero else 'token0'],
@@ -19,7 +19,7 @@ def _requests(pool, crossing_fee=None):
             if crossing_fee is None:
                 amounts = {None: payment if exact_in else target}
             else:
-                amounts = scenarios(pool, crossing_fee, zero, exact_in)
+                amounts = scenarios(pool, crossing_fee, zero, exact_in, cross_words=cross_words)
                 require(set(amounts) == {'before', 'boundary', 'after', 'multi'}
                         and len(set(amounts.values())) == 4, 'BASE_ACTIVE_SCENARIOS')
             for name, amount in amounts.items():
@@ -61,7 +61,7 @@ def _fee(state):
     return fee
 
 
-def check_snapshot(snapshot, router_url, token, *, cross_ticks=False):
+def check_snapshot(snapshot, router_url, token, *, cross_ticks=False, cross_words=False):
     pool, = snapshot['pools']
     ref = snapshot['reference']
     block = ref['block']
@@ -74,11 +74,11 @@ def check_snapshot(snapshot, router_url, token, *, cross_ticks=False):
     fee = _fee(state)
     curve = dict(v3=state['core'], fee_numerator=fee, fee_denominator=10**6)
     rows = []
-    for name, endpoint, request in _requests(pool, fee if cross_ticks else None):
+    for name, endpoint, request in _requests(pool, fee if cross_ticks or cross_words else None, cross_words=cross_words):
         zero = request['sellToken'] == pool['token0']
         exact_in = request['kind'] == 'EXACT_IN'
         specified = int(request['sellAmount' if exact_in else 'buyAmount'])
-        if cross_ticks:
+        if cross_ticks or cross_words:
             result = compute(pool, fee, zero, exact_in, specified)
             paid, delivered, cost = result['paid'], result['delivered'], result['fee_amount']
         else:
@@ -87,19 +87,37 @@ def check_snapshot(snapshot, router_url, token, *, cross_ticks=False):
         require(response['status'] == 200,
                 f'BASE_ACTIVE_QUOTE: {name} {zero=} {exact_in=} {specified=} {str(response)[:280]}')
         row = verify_fills(ref, [(pool, zero)], request, response['body'], [(paid, delivered)])
-        if cross_ticks:
+        if cross_ticks or cross_words:
             row.update(scenario=name, tick_math=result)
         rows.append(dict(row, swap_fee=fee, fee_amount=str(cost)))
     view, = {row['quote']['quoteViewId'] for row in rows}
     return dict(reference=ref, view=view, rows=rows)
 
 
-def check_unavailable(snapshot, router_url, token, *, cross_ticks=False):
+def check_unavailable(snapshot, router_url, token, *, cross_ticks=False, cross_words=False):
     pool, = snapshot['pools']
     rejected = []
-    fee = _fee(pool['slipstream_context']) if cross_ticks else None
-    for _, endpoint, request in _requests(pool, fee):
+    fee = _fee(pool['slipstream_context']) if cross_ticks or cross_words else None
+    for _, endpoint, request in _requests(pool, fee, cross_words=cross_words):
         reply = read_http(router_url + endpoint, token, request)
         require(reply['status'] == 503 and reply['body']['error'] == 'CHAIN_NOT_READY', 'BASE_ACTIVE_STALE_QUOTE')
         rejected.append(dict(request=request, reply=reply))
+    return rejected
+
+
+def check_uncovered(snapshot, router_url, token):
+    """Ask the one-word Router to price the same beyond-edge amounts."""
+    pool, = snapshot['pools']
+    rejected = []
+    for name, endpoint, request in _requests(pool, _fee(pool['slipstream_context']), cross_words=True):
+        if name in ('after', 'multi'):
+            reply = read_http(router_url + endpoint, token, request)
+            status, error = {
+                'EXACT_IN': (400, 'NO_EXECUTABLE_ALLOCATION'),
+                'EXACT_OUT': (404, 'NO_ROUTE'),
+            }[request['kind']]
+            require(reply['status'] == status and reply['body'] == dict(error=error),
+                    f'BASE_WORD_TRUNCATED_QUOTE: {name} {request["kind"]} {str(reply)[:180]}')
+            rejected.append(dict(request=request, reply=reply, scenario=name))
+    require(len(rejected) == 8, 'BASE_WORD_REJECTION_COVERAGE')
     return rejected
