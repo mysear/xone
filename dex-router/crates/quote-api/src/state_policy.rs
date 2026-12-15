@@ -520,6 +520,17 @@ fn is_forward_refresh(
 
 impl Api {
     async fn initial_quote_view(&self, chain: &str, deadline: Instant) -> Result<Arc<QuoteView>> {
+        let now = Instant::now();
+        let until = now + (deadline.saturating_duration_since(now) / 2).min(Duration::from_millis(150));
+        self.view_until_retry(chain, until, None).await
+    }
+
+    async fn view_until_retry(
+        &self,
+        chain: &str,
+        until: Instant,
+        target: Option<&SnapshotRef>,
+    ) -> Result<Arc<QuoteView>> {
         // Subscribe before acquisition so publication between the failed read
         // and parking cannot lose a notification. Never wait on a later poll.
         let retry = self.chain_sync.get(chain).and_then(ChainSync::subscribe_baseline_retry);
@@ -527,16 +538,16 @@ impl Api {
             (Some(retry), Err(error)) if error.0 == "CHAIN_NOT_READY" => (retry, error),
             (_, result) => return result,
         };
-        let now = Instant::now();
-        let until = now + (deadline.saturating_duration_since(now) / 2).min(Duration::from_millis(150));
-        if until <= now
+        if until <= Instant::now()
             || !matches!(tokio::time::timeout_at(until.into(), retry.changed()).await, Ok(Ok(())))
             || Instant::now() >= until
         {
             return Err(unavailable);
         }
         let view = self.acquire_quote_view(chain)?;
-        if !retry.borrow().ptr_eq(&Arc::downgrade(&view)) {
+        if !retry.borrow().ptr_eq(&Arc::downgrade(&view))
+            || target.is_some_and(|child| child != &view.reference)
+        {
             return Err(unavailable);
         }
         self.check_view(&view)?;
@@ -695,12 +706,17 @@ impl Api {
             } else {
                 (deadline, Duration::from_millis(self.config.config.journal.poll_interval_ms.clamp(25, 100)))
             };
+            let mut hint = None;
             loop {
                 let now = Instant::now();
                 if now >= until {
                     return result;
                 }
-                let current = self.acquire_quote_view(chain)?;
+                let current = if target.is_some() {
+                    self.view_until_retry(chain, until, target).await?
+                } else {
+                    self.acquire_quote_view(chain)?
+                };
                 let changed = current.reference != previous;
                 if changed && target.is_some_and(|child| child != &current.reference) {
                     return result;
@@ -731,7 +747,13 @@ impl Api {
                         view = current;
                         break;
                     }
-                    Ok(()) => {}
+                    Ok(()) => {
+                        if !changed && target.is_some() && hint.is_none() {
+                            if let Some(state) = self.child_sync(chain) {
+                                hint = Some(state.hint_child(&previous, until));
+                            }
+                        }
+                    }
                     Err(error) if error.0 == "STATE_TOO_OLD" => {}
                     Err(error) => return Err(error),
                 }
@@ -999,7 +1021,7 @@ mod tests {
     async fn owner_child_wait_releases_view_and_rechecks_head_once() {
         for case in [
             "success", "different", "cancel", "timeout", "advanced", "missing",
-            "regression", "fork", "forward",
+            "regression", "fork", "forward", "suspended", "failed_retry", "wrong_retry",
         ] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let mut api = single_view_api();
@@ -1073,15 +1095,40 @@ mod tests {
                     _ = observed.notified() => {}
                 }
             }
-            if case == "different" {
+            if matches!(case, "suspended" | "failed_retry" | "wrong_retry") {
+                api.replica.suspend(CHAIN);
+                let attempt = api.chain_sync[CHAIN].begin_baseline_retry();
+                tokio::select! {
+                    result = &mut quote => panic!("did not join the active retry: {result:?}"),
+                    _ = async {
+                        while attempt.receiver_count() == 0 {
+                            tokio::task::yield_now().await;
+                        }
+                    } => {}
+                }
+                if case == "failed_retry" {
+                    drop(attempt);
+                    let later = api.chain_sync[CHAIN].begin_baseline_retry();
+                    api.replica.install_baseline(next.clone()).unwrap();
+                    later.send_replace(Arc::downgrade(&api.replica.view(CHAIN).unwrap()));
+                } else {
+                    if case == "wrong_retry" {
+                        next.reference.block.hash = format!("0x{:064x}", 8);
+                    }
+                    api.replica.install_baseline(next.clone()).unwrap();
+                    attempt.send_replace(Arc::downgrade(&api.replica.view(CHAIN).unwrap()));
+                }
+            } else if case == "different" {
                 next.reference.block.hash = format!("0x{:064x}", 8);
-            }
-            if !matches!(case, "missing" | "timeout") {
+                api.replica.install_baseline(next.clone()).unwrap();
+            } else if !matches!(case, "missing" | "timeout") {
                 api.replica.install_baseline(next.clone()).unwrap();
             }
             if case == "cancel" {
                 drop(quote);
-            } else if matches!(case, "success" | "forward") {
+            } else if matches!(case, "failed_retry" | "wrong_retry") {
+                assert_eq!(quote.await.unwrap_err().0, "CHAIN_NOT_READY");
+            } else if matches!(case, "success" | "forward" | "suspended") {
                 let body = quote.await.unwrap();
                 assert_eq!(body["snapshotRef"], json!(next.reference));
                 if case == "forward" {
@@ -1096,7 +1143,7 @@ mod tests {
             }
             server.abort();
             let retries = u64::from(matches!(
-                case, "success" | "advanced" | "regression" | "fork" | "forward"
+                case, "success" | "advanced" | "regression" | "fork" | "forward" | "suspended"
             ));
             assert_eq!(calls.load(Ordering::Relaxed), 1 + retries, "{case}");
             assert_eq!(api.metrics.refresh_retries.load(Ordering::Relaxed), retries);

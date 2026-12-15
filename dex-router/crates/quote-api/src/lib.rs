@@ -400,9 +400,18 @@ type AppliedCursors = Arc<Mutex<BTreeMap<String, (xone_domain::SnapshotRef, Curs
 // cancellation or failure drops the sender and releases every waiter.
 type BaselineRetry = tokio::sync::watch::Sender<std::sync::Weak<QuoteView>>;
 
+// Waiters hold this hint, never the parent view. A queued wake without a
+// surviving waiter cannot cause an owner read.
+struct ChildRefresh {
+    parent: xone_domain::SnapshotRef,
+    until: Instant,
+}
+
 #[derive(Default)]
 struct ChainSync {
     lock: AsyncMutex<()>,
+    child_wake: tokio::sync::Notify,
+    child_waiter: Mutex<std::sync::Weak<ChildRefresh>>,
     baseline_retry: Mutex<std::sync::Weak<BaselineRetry>>,
     applying_barrier: AtomicBool,
     observed_revocation_seq: AtomicU64,
@@ -412,6 +421,19 @@ struct ChainSync {
 }
 
 impl ChainSync {
+    fn hint_child(&self, parent: &xone_domain::SnapshotRef, until: Instant) -> Arc<ChildRefresh> {
+        let mut slot = self.child_waiter.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(active) = slot.upgrade() {
+            if active.parent == *parent && active.until > Instant::now() {
+                return active;
+            }
+        }
+        let waiter = Arc::new(ChildRefresh { parent: parent.clone(), until });
+        *slot = Arc::downgrade(&waiter);
+        self.child_wake.notify_one();
+        waiter
+    }
+
     fn begin_baseline_retry(&self) -> Arc<BaselineRetry> {
         let (sender, _) = tokio::sync::watch::channel(std::sync::Weak::new());
         let attempt = Arc::new(sender);
@@ -1646,6 +1668,49 @@ impl Api {
                     self.retry_suspended_owner(chain, state, deadline).await;
                 }
             }
+        }
+        self.observe_ready_view(chain);
+    }
+
+    fn child_sync(&self, chain: &str) -> Option<&ChainSync> {
+        let journal = &self.config.config.journal;
+        if chain.starts_with("solana:") && journal.transport == "http-development"
+            && journal.source_urls.len() == 1
+        {
+            self.chain_sync.get(chain)
+        } else {
+            None
+        }
+    }
+
+    async fn sync_child_hint(
+        &self,
+        chain: &str,
+        state: &ChainSync,
+        next_tick: tokio::time::Instant,
+        cooldown: &mut Instant,
+    ) {
+        let Ok(_sync) = state.lock.try_lock() else { return };
+        let Some(waiter) = state.child_waiter.lock().unwrap_or_else(|e| e.into_inner()).upgrade()
+        else { return };
+        let Ok(view) = self.replica.view(chain) else { return };
+        if view.reference != waiter.parent || self.check_view(&view).is_err() {
+            return;
+        }
+        drop(view);
+        let now = Instant::now();
+        if now < *cooldown || now >= waiter.until || now >= next_tick.into_std()
+            || Arc::strong_count(&waiter) == 1
+        {
+            return;
+        }
+        *cooldown = now + Duration::from_millis(self.config.config.journal.poll_interval_ms);
+        drop(waiter);
+        // The scheduled poll takes priority. The single-source sync awaits
+        // HTTP only before publication. Cancelling an optional read at the tick
+        // says nothing about readiness. Actual failures suspend in sync_http.
+        if tokio::time::timeout_at(next_tick, self.sync_http(chain)).await.is_err() {
+            return;
         }
         self.observe_ready_view(chain);
     }
@@ -4427,9 +4492,17 @@ pub(crate) async fn serve(
         tasks.0.push(tokio::spawn(async move {
             let mut ticker = tokio::time::interval(poll_interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let child = sync.child_sync(&key);
+            let mut cooldown = Instant::now();
             loop {
                 let tick = ticker.tick().await;
-                sync.sync_chain(&key, Some(tick + poll_interval)).await;
+                let next = tick + poll_interval;
+                sync.sync_chain(&key, Some(next)).await;
+                if let Some(state) = child {
+                    if tokio::time::timeout_at(next, state.child_wake.notified()).await.is_ok() {
+                        sync.sync_child_hint(&key, state, next, &mut cooldown).await;
+                    }
+                }
             }
         }));
     }
@@ -4613,6 +4686,121 @@ mod recovery_tests {
     use super::*;
     use crate::evm_snapshot::snapshot;
     use xone_kafka_transport::{KafkaProducer, Unit};
+
+    #[tokio::test]
+    async fn baseline_retry_child_tick_cancels_optional_read_but_real_503_suspends() {
+        let chain = "solana:localnet";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
+        config.config.journal.source_urls = vec![format!("http://{}", listener.local_addr().unwrap())];
+        config.config.journal.request_timeout_ms = 2_000;
+        let api = Api::new(config).unwrap();
+        let bank: Snapshot = serde_json::from_str(
+            include_str!("../../../test/fixtures/solana/baseline.json")
+        ).unwrap();
+        api.replica.install_baseline(bank.clone()).unwrap();
+        let original = Arc::downgrade(&api.replica.view(chain).unwrap());
+        let calls = Arc::new(AtomicU64::new(0));
+        let routes = Router::new().route(
+            "/internal/chains/solana:localnet/baseline",
+            axum::routing::get({
+                let calls = calls.clone();
+                move || {
+                    let first = calls.fetch_add(1, Ordering::Relaxed) == 0;
+                    async move {
+                        if first {
+                            std::future::pending::<()>().await;
+                        }
+                        StatusCode::SERVICE_UNAVAILABLE
+                    }
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let state = api.child_sync(chain).unwrap();
+        let until = Instant::now() + Duration::from_secs(3);
+        let waiter = state.hint_child(&bank.reference, until);
+        let mut cooldown = Instant::now();
+        let tick = tokio::time::Instant::now() + Duration::from_millis(150);
+        api.sync_child_hint(chain, state, tick, &mut cooldown).await;
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert!(original.ptr_eq(&Arc::downgrade(&api.replica.view(chain).unwrap())));
+        assert!(state.subscribe_baseline_retry().is_none());
+        tokio::time::sleep_until(cooldown.into()).await;
+        api.sync_child_hint(chain, state, until.into(), &mut cooldown).await;
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert_eq!(api.replica.view(chain).err().unwrap().0, "CHAIN_NOT_READY");
+        assert!(state.subscribe_baseline_retry().is_none());
+        drop(waiter);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn baseline_retry_child_hints_coalesce_and_only_wake_for_a_live_parent() {
+        let chain = "solana:localnet";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let source = format!("http://{}", listener.local_addr().unwrap());
+        let mut config = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
+        config.config.journal.source_urls = vec![source.clone()];
+        let mut api = Api::new(config).unwrap();
+        let bank: Snapshot = serde_json::from_str(
+            include_str!("../../../test/fixtures/solana/baseline.json")
+        ).unwrap();
+        let calls = Arc::new(AtomicU64::new(0));
+        let routes = Router::new().route(
+            "/internal/chains/solana:localnet/baseline",
+            axum::routing::get({
+                let calls = calls.clone();
+                let bank = bank.clone();
+                move || {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    std::future::ready(axum::Json(bank.clone()))
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        assert!(api.child_sync("evm:1").is_none());
+        api.replica.install_baseline(bank.clone()).unwrap();
+        let state = api.child_sync(chain).unwrap();
+        let until = Instant::now() + Duration::from_secs(3);
+        let mut cooldown = Instant::now();
+        let mut earlier = bank.reference.clone();
+        earlier.block.number_or_slot -= 1;
+        let past = Instant::now();
+        for (parent, expires, cancel) in [
+            (&earlier, until, false), (&bank.reference, past, false), (&bank.reference, until, true)
+        ] {
+            let mut waiter = Some(state.hint_child(parent, expires));
+            if cancel {
+                waiter.take();
+            }
+            api.sync_child_hint(chain, state, until.into(), &mut cooldown).await;
+            drop(waiter);
+            assert_eq!(calls.load(Ordering::Relaxed), 0);
+        }
+        let first = state.hint_child(&bank.reference, until);
+        let second = state.hint_child(&bank.reference, until);
+        assert!(Arc::ptr_eq(&first, &second));
+        drop(first);
+        state.child_wake.notified().await;
+        api.sync_child_hint(chain, state, until.into(), &mut cooldown).await;
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert!(cooldown > Instant::now());
+        api.sync_child_hint(chain, state, until.into(), &mut cooldown).await;
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        api.replica.suspend(chain);
+        cooldown = Instant::now();
+        api.sync_child_hint(chain, state, until.into(), &mut cooldown).await;
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        drop(second);
+        Arc::make_mut(&mut api.config).config.journal.source_urls.push(source);
+        assert!(api.child_sync(chain).is_none());
+        let journal = &mut Arc::make_mut(&mut api.config).config.journal;
+        journal.source_urls.pop();
+        journal.transport = "kafka".into();
+        assert!(api.child_sync(chain).is_none());
+        server.abort();
+    }
 
     #[test]
     fn baseline_retry_jitter_leaves_room_for_the_regular_tick() {
