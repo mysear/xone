@@ -84,6 +84,10 @@ def verify_search_policy(req, q, *, profile='grid'):
     if revision >= 219:
         for key in REQUEST_BUDGET_LIMITS:
             del base[key]
+    # /219 also shipped with input-ordered ExactOut pricing. Normalize only
+    # the fixed-profile copy, so the original V39 limits still bind the hash.
+    if revision == 219 and base.get('splitEvaluationPolicy') == 'RESERVE_GRID_AND_OFF_GRID_EVALUATIONS_V39':
+        base['splitEvaluationPolicy'] = 'RESERVE_GRID_AND_OFF_GRID_EVALUATIONS_V38'
     if revision >= 217:
         del base['sharedV2BranchTripleSeed']
     if revision >= 216:

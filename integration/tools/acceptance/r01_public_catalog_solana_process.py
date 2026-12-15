@@ -681,6 +681,7 @@ def verify_quote_grid(directory, *, bank_directory=BANK_DIRECTORY, catalog=CATAL
                     exact_out = q['kind'] == 'EXACT_OUT'
                     cells[-1].update(
                         policyVersion=quote['searchPolicyLimits']['policyVersion'],
+                        splitEvaluationPolicy=quote['searchPolicyLimits']['splitEvaluationPolicy'],
                         protocol=SPECS[label][1],
                         direction='ZERO_FOR_ONE' if q['sellToken'] == fixture.manifest['pool']['mint_a']
                         else 'ONE_FOR_ZERO',

@@ -160,6 +160,9 @@ def evm_plans(directory, reports, output, args=None):
     vm = grid_parity.evaluate(cap_path, reports, output, [])
     require(not vm['errors'], f"offline VM failed: {vm['errors'][:3]}")
     enriched_grid_test.verify(plans, cap, cap_sha, vm, archives=reports)
+    require(len({grid_parser_plans.policy_key(row['response']['searchPolicyLimits'])
+                 for data in (cap, plans) for row in data.get('rows', [])}) <= 1,
+            'mixed search policies across capability and plan grids')
     cells = []
     for row, ref in zip(plans['rows'], vm['rows'], strict=True):
         q = row['response']
@@ -173,6 +176,7 @@ def evm_plans(directory, reports, output, args=None):
             amount_in=q['consumedIn'], amount_out=q['grossBuyAmount'],
             reference_amount_in=ref['reference_amount_in'], reference_amount_out=ref['reference_amount_out'],
             policyVersion=q['searchPolicyLimits']['policyVersion'], searchPolicyHash=q['searchPolicyHash'],
+            splitEvaluationPolicy=q['searchPolicyLimits']['splitEvaluationPolicy'],
             quoteId=q['quoteId'], planHash=q['planHash'], executionBindingHash=q['executionBindingHash'],
             derived_snapshot=row['derived_snapshot'], report_sha256=ref['report_sha256']))
     source = dict(scope=vm['scope'], plan_grid_sha256=sha, capability_grid_sha256=cap_sha,
@@ -214,7 +218,7 @@ def assemble(samples, sources, errors):
         require(pair in pairs and key in directions, 'unplanned chain, profile or direction')
         require(row['planHash'] not in plans, 'duplicate plan')
         plans.add(row['planHash'])
-        policies.add(row['policyVersion'])
+        policies.add(grid_parser_plans.policy_key(row))
         for field in ('amount_in', 'amount_out'):
             require(row[field] == row['reference_' + field] and int(row[field]) > 0, 'nonzero amount gap')
         height = row['slot'] if row['chainKey'].startswith('solana:') else row['height']
@@ -246,7 +250,7 @@ def assemble(samples, sources, errors):
     return dict(scope='FIXED_OFFLINE_ADDRESSED_PLANS', production=False, freshness_claimed=False,
                 historical_original_bank_verified=False, field_admission=False, solana_separate_slots=True,
                 chain_targets_sha256=sha, expected_cells=len(pairs) * len(directions), matched_cells=len(matched),
-                checked_plans=len(plans), policy_versions=sorted(policies), sources=sources,
+                checked_plans=len(plans), policy_versions=sorted({v for v, _ in policies}), sources=sources,
                 cells=matched, missing=missing, errors=errors, passed=not errors and not missing)
 
 

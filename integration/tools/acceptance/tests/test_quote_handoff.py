@@ -12,6 +12,20 @@ import quote_handoff as gate
 
 
 class HandoffTest(unittest.TestCase):
+    def test_group_policies_compare_split_order_without_conflating_budget_profiles(self):
+        split = 'RESERVE_GRID_AND_OFF_GRID_EVALUATIONS_V39'
+        limits = dict(policyVersion=gate.POLICY, splitEvaluationPolicy=split)
+        groups = {name: [dict(searchPolicyLimits=dict(limits, maxAllocationEvaluations=cap))]
+                  for name, cap in [('base', 1000), ('base_limited', 12), ('shared', 4)]}
+        gate.check_group_policies(groups, (gate.POLICY, split))
+        shared = groups['shared'][0]['searchPolicyLimits']
+        shared['splitEvaluationPolicy'] = 'RESERVE_GRID_AND_OFF_GRID_EVALUATIONS_V38'
+        with self.assertRaisesRegex(ValueError, 'mixed search policy: shared'):
+            gate.check_group_policies(groups, (gate.POLICY, split))
+        del shared['splitEvaluationPolicy']
+        with self.assertRaisesRegex(ValueError, 'invalid split'):
+            gate.check_group_policies(groups, (gate.POLICY, split))
+
     def test_process_router_digest_must_cover_each_deployment_once(self):
         pins = {f'original/{case}/router-binary': 'router' for case in gate.PINS}
         gate.check_process_build(pins, 'router')

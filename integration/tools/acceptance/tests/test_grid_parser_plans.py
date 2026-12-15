@@ -18,6 +18,18 @@ from test_grid_commitment import rehash
 
 
 class ProbeInventoryTest(unittest.TestCase):
+    def test_live_probe_cannot_use_an_older_split_order_with_the_same_outer_policy(self):
+        limits = dict(policyVersion='quote-search-policy/219',
+                      splitEvaluationPolicy='RESERVE_GRID_AND_OFF_GRID_EVALUATIONS_V39')
+        row = dict(response=dict(searchPolicyLimits=limits))
+        for split in ('RESERVE_GRID_AND_OFF_GRID_EVALUATIONS_V38', None):
+            old = dict(policyVersion=limits['policyVersion'])
+            if split:
+                old['splitEvaluationPolicy'] = split
+            probe = dict(reply=dict(body=dict(searchPolicyLimits=old)))
+            with self.subTest(split=split), self.assertRaisesRegex(ValueError, 'policy'):
+                check_process_quote(probe, row, dict(archive_id='case'), {}, set())
+
     def test_only_explicit_partial_reports_can_omit_exact_out(self):
         report = dict(quote_request='request', quote='reply', process_reverse_exact_in={'side': 'reverse'})
         first = dict(request='request', reply='reply')

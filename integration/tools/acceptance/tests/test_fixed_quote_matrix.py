@@ -95,6 +95,7 @@ class ProcessCoverageTest(unittest.TestCase):
                             'optimism-velodrome-v2', 'polygon-uniswap-v3', 'avalanche-uniswap-v3', 'avalanche-lfj-v21'))
         for row in samples():
             row['policyVersion'] = handoff.POLICY
+            row['splitEvaluationPolicy'] = 'RESERVE_GRID_AND_OFF_GRID_EVALUATIONS_V39'
             if row['chainKey'].startswith('solana:'):
                 self.solana.append(row)
                 continue
@@ -156,6 +157,21 @@ class ProcessCoverageTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             handoff.verify_matrix(report, 'router', require_evm_process=True)
         self.assertFalse(self.report(strict=True)['passed'])
+
+    def test_split_policy_is_consistent_across_profiles_and_fixed_handoff(self):
+        report = self.report()
+        for row in self.solana:
+            row['splitEvaluationPolicy'] = 'RESERVE_GRID_AND_OFF_GRID_EVALUATIONS_V38'
+        self.assertIn('mixed search policy versions', self.report()['errors'])
+        plan = report['cells'][0]['plans'][0]
+        plan['splitEvaluationPolicy'] = self.solana[0]['splitEvaluationPolicy']
+        with self.assertRaisesRegex(ValueError, 'mixed fixed split'):
+            handoff.verify_matrix(report, 'router')
+        del plan['splitEvaluationPolicy']
+        with self.assertRaisesRegex(ValueError, 'invalid split'):
+            handoff.verify_matrix(report, 'router')
+        del self.solana[0]['splitEvaluationPolicy']
+        self.assertFalse(self.report()['passed'])
 
     def test_partial_process_coverage_keeps_duplicate_ethereum_deployments_separate(self):
         report = self.report(self.gaps)

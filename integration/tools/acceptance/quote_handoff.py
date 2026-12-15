@@ -10,6 +10,7 @@ import grid_base_split
 from base_split_commitment import verify_base_budget
 from enriched_grid_test import DERIVATIVES, canonical, proof_path
 from grid_parity import INVALID, PINS, digest, read, require
+from grid_parser_plans import policy_key
 from handoff_costs import verify_costs
 from handoff_shared import verify_shared
 import multihop_commitment
@@ -92,6 +93,10 @@ def verify_matrix(matrix, router, require_evm_process=False, *, policy=POLICY):
     plans = [p for cell in matrix['cells'] for p in cell['plans']]
     require(len(plans) == 68 and all(p['policyVersion'] == policy for p in plans),
             'fixed plan policy mismatch')
+    # Archived matrices did not export the split policy. A newly replayed
+    # matrix must carry it on every plan, including the Solana cells.
+    if any('splitEvaluationPolicy' in plan for plan in plans):
+        require(len({policy_key(plan) for plan in plans}) == 1, 'mixed fixed split evaluation policy')
     process = matrix.get('evm_process')
     if process is not None and process != dict(status='NOT_CHECKED', full_grid_complete=False):
         try:
@@ -124,6 +129,12 @@ def check_shared(dag, quotes, shared, costs, *, policy=POLICY):
                 proof = shared['modes'][mode]
                 require(all(q[k] == proof[k] for k in ('quoteId', 'planHash', 'executionBindingHash')),
                         'verified execution plan mismatch')
+
+
+def check_group_policies(groups, expected):
+    for name, group in groups.items():
+        require(all(policy_key(q['searchPolicyLimits']) == expected for q in group),
+                'mixed search policy: ' + name)
 
 
 def run(args, folder):
@@ -164,11 +175,10 @@ def run(args, folder):
     groups = dict(ethereum=[r['response'] for r in hops['rows'] + hops['protection_rows']],
                   base=[r['response'] for r in base['rows']],
                   base_limited=[r['response'] for r in limited['rows']], shared=list(quotes.values()))
-    for row in cap['rows'] + addressed['rows']:
-        require(row['response']['searchPolicyLimits']['policyVersion'] == policy, 'mixed EVM policy')
-    for name, group in groups.items():
-        require(all(q['searchPolicyLimits']['policyVersion'] == policy for q in group),
-                'mixed search policy: ' + name)
+    expected = policy_key(addressed['rows'][0]['response']['searchPolicyLimits'])
+    require(expected[0] == policy and all(policy_key(row['response']['searchPolicyLimits']) == expected
+                                          for row in cap['rows'] + addressed['rows']), 'mixed EVM policy')
+    check_group_policies(groups, expected)
     for mode in ('exact-in', 'exact-out'):
         for name in ('ready.json', 'alternative-1.json', 'verified-alternative-1.json',
                      'verified-simulation.json'):
@@ -188,6 +198,7 @@ def run(args, folder):
     write(matrix_path, matrix)
     groups['single_pool'] = verify_matrix(matrix, builds['router'], getattr(args, 'require_evm_process', False),
                                           policy=policy)
+    require(all(policy_key(p) == expected for p in groups['single_pool']), 'mixed fixed matrix policy')
     process = matrix['evm_process']
     require(process.get('inputs_sha256', {}) == process_pins, 'process inputs changed during matrix replay')
     identities = check_identities(groups)

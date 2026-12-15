@@ -213,13 +213,24 @@ def process_probes(report, partial):
     return forward, out[0], reverse, out[1]
 
 
+def policy_key(limits):
+    # The V39 pricing order shares its outer revision with archived V38.
+    # Full limits still differ between the grid and process configurations.
+    version = limits['policyVersion']
+    split = limits.get('splitEvaluationPolicy')
+    if version == 'quote-search-policy/219':
+        require(split in ('RESERVE_GRID_AND_OFF_GRID_EVALUATIONS_V38',
+                          'RESERVE_GRID_AND_OFF_GRID_EVALUATIONS_V39'), 'invalid split evaluation policy')
+    return version, split
+
+
 def check_process_quote(probe, row, case, report, seen):
     """Rebuild the live binding from the independent allocation and the process deadline."""
     name = case['archive_id']
     live = probe['reply']
     expected, q = row['response'], live['body']
     policy = q['searchPolicyLimits']['policyVersion']
-    require(policy == expected['searchPolicyLimits']['policyVersion']
+    require(policy_key(q['searchPolicyLimits']) == policy_key(expected['searchPolicyLimits'])
             and q['searchPolicyHash'] == report['quote']['body']['searchPolicyHash'],
             f'{name}: mixed process search policy')
     require(type(live['status']) is int and live['status'] == 200
@@ -294,7 +305,7 @@ def verify(grid, root, archives, cap, cap_sha, enriched, vm, supplement=None):
                     f'{name}: only explicit evidence gaps can be skipped')
         check_process_run(archives / name, name, original, builds)
         reports[name] = original, sha
-    policies = {row['response']['searchPolicyLimits']['policyVersion']
+    policies = {policy_key(row['response']['searchPolicyLimits'])
                 for data in (cap, enriched, grid) for row in data['rows']}
     require(len(policies) == 1, 'mixed search policies across parser and reference grids')
     probes = {name: process_probes(report, name in missing) for name, (report, _) in reports.items()}

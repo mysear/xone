@@ -70,6 +70,42 @@ class EvmCommitmentTest(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, 'effective search limits'):
                         verify_search_policy(req, changed)
 
+    def test_input_ordered_split_policy_binds_the_actual_limits(self):
+        row = next(r for r in self.grid['rows'] if r['request']['kind'] == 'EXACT_OUT')
+        req, q = row['request'], deepcopy(row['response'])
+        limits = q['searchPolicyLimits']
+        if limits['policyVersion'] != 'quote-search-policy/219':
+            self.skipTest('requires /219 limits')
+
+        def commit(split, forward='FORWARD_TOKEN_BEAM_V46', reverse='REVERSE_TOKEN_BEAM_V71'):
+            limits['splitEvaluationPolicy'] = split
+            q['searchPolicyHash'] = canonical(dict(
+                version=limits['policyVersion'], economicPolicyHash=q['economicPolicyHash'],
+                limits=limits, exactInStrategy=forward, exactOutStrategy=reverse))
+
+        previous = 'RESERVE_GRID_AND_OFF_GRID_EVALUATIONS_V38'
+        current = 'RESERVE_GRID_AND_OFF_GRID_EVALUATIONS_V39'
+        commit(previous)
+        old_hash = verify_search_policy(req, q)
+        commit(current)
+        self.assertNotEqual(verify_search_policy(req, q), old_hash)
+        self.assertEqual(limits['splitEvaluationPolicy'], current)
+        q['searchPolicyHash'] = old_hash
+        with self.assertRaisesRegex(ValueError, 'search policy'):
+            verify_search_policy(req, q)
+        commit('RESERVE_GRID_AND_OFF_GRID_EVALUATIONS_V40')
+        with self.assertRaisesRegex(ValueError, 'fixed search limits'):
+            verify_search_policy(req, q)
+        limits['policyVersion'] = 'quote-search-policy/218'
+        for key in REQUEST_BUDGET_LIMITS:
+            del limits[key]
+        q['quality']['candidateSearch']['strategy'] = 'REVERSE_TOKEN_BEAM_V70'
+        commit(previous, 'FORWARD_TOKEN_BEAM_V45', 'REVERSE_TOKEN_BEAM_V70')
+        self.assertEqual(verify_search_policy(req, q), q['searchPolicyHash'])
+        commit(current, 'FORWARD_TOKEN_BEAM_V45', 'REVERSE_TOKEN_BEAM_V70')
+        with self.assertRaisesRegex(ValueError, 'fixed search limits'):
+            verify_search_policy(req, q)
+
     def test_fixed_quote_ids_and_rehashed_bindings(self):
         for kind in ('EXACT_IN', 'EXACT_OUT'):
             index = next(i for i, r in enumerate(self.grid['rows']) if r['request']['kind'] == kind)
@@ -360,6 +396,8 @@ class EvmCommitmentTest(unittest.TestCase):
                         or (216 <= other <= 218 and 216 <= revision <= 218)):
                     continue
                 limits['policyVersion'] = f'quote-search-policy/{other}'
+                if other < 219:
+                    limits['splitEvaluationPolicy'] = 'RESERVE_GRID_AND_OFF_GRID_EVALUATIONS_V38'
                 for key, value in REQUEST_BUDGET_LIMITS.items():
                     if other >= 219:
                         limits[key] = value
