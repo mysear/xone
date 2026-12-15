@@ -448,6 +448,23 @@ python3.11 "$tools/grid_factory_proofs.py" "$XONE_GRID_REPORTS" "$out/verified" 
 
 也可将第二条命令的 `--responses "$out/responses"` 换为 `--rpc evm:1 ETH_RPC_URL --rpc evm:56 BSC_RPC_URL`，两个环境变量分别指定 HTTPS 历史节点。只具备一条链时可只传对应节点并加 `--partial`。核验双向注册槽和状态根后，将 `$out/verified/supplement.json` 作为上述 `--supplement` 参数，重新生成进程报告和计划。跨次回放校验固定输入，每次运行内核对完整报告摘要，勿混用不同批次的报告和派生文件。
 
+### BSC Pancake V2 已终局单池对照
+
+以下命令为 USDT/WBNB 池另取已终局区块。单独记录结果，原固定网格仍须补齐高度 136159243 的两条注册证明。使用普通 Go 解析器和 Release Router，指定新目录和新归档路径。
+
+```sh
+python3.11 -B "$tools/bsc_recent_follow.py" --parser-bin "$PARSER" --router-bin "$ROUTER" \
+  --archive "$out/source.json.gz" --out "$out/online"
+python3.11 -B "$tools/bsc_recent_follow.py" --parser-bin "$PARSER" --router-bin "$ROUTER" \
+  --archive "$out/source.json.gz" --sha256 "$SOURCE_SHA256" --out "$out/offline"
+
+python3.11 -B "$tools/bsc_recent_quotes.py" --report "$out/online/report.json" --output "$out/quotes.json"
+python3.11 -B "$tools/bsc_recent_quotes.py" --report "$out/online/report.json" \
+  --replay "$out/quotes.json" --expected-sha256 "$QUOTES_SHA256"
+```
+
+第一条从 QuickNode 和 BNB Chain 官方节点读取已终局高度，取较低者并核对区块与回执。QuickNode 提供证明。第二条使用第一条输出的摘要离线复验。两次均检查带调用者和接收方的双向报价、停机拒绝及同盘恢复。第三条使用 PublicNode 和 Alchemy 按区块哈希读取原合约。第四条使用第三条输出的摘要和同一份进程报告离线复核。
+
 ### Base 同块双池拆单对照
 
 使用 Base 63,180,533 的 Aerodrome Slipstream 和 Uniswap V3 固定池，按归档中的调用者计算 Slipstream 费率。在仓库根目录沿用上文的 `XONE_GRID_REPORTS` 和离线 VM 依赖。两组均使用 20 份网格，分别允许 1,000 次和 12 次分配评估。
