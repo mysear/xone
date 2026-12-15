@@ -6,7 +6,7 @@ use axum::{
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     env,
     fs::{self, File},
     io::Write,
@@ -96,6 +96,16 @@ fn replay_config(
 
 fn install(body: &Value, solana: bool) -> Check<Api> {
     let snapshot: Snapshot = serde_json::from_value(body.clone()).map_err(|e| e.to_string())?;
+    if solana
+        && (snapshot.reference.block.number_or_slot != 296
+            || snapshot.reference.block.hash != "21HfgWbzcL2GzN4inGgFBFYS5t6t1vgqaWyJx1RUcdNE")
+    {
+        return Err("expected the fixed localnet Bank at slot 296".into());
+    }
+    install_snapshot(snapshot, solana)
+}
+
+fn install_snapshot(snapshot: Snapshot, solana: bool) -> Check<Api> {
     let chain = &snapshot.reference.block.chain_key;
     if !solana && snapshot.source == multihop::SOURCE {
         multihop::validate(&snapshot)?;
@@ -115,9 +125,7 @@ fn install(body: &Value, solana: bool) -> Check<Api> {
             .iter()
             .map(|p| &p.pool_id)
             .collect::<BTreeSet<_>>();
-        if snapshot.reference.block.number_or_slot != 296
-            || snapshot.reference.block.hash != "21HfgWbzcL2GzN4inGgFBFYS5t6t1vgqaWyJx1RUcdNE"
-            || snapshot.pools.len() != 3
+        if snapshot.pools.len() != 3
             || ids.len() != 3
             || profiles
                 != BTreeSet::from([
@@ -326,6 +334,7 @@ fn missing_exact_out_state(id: &str, pool: &Value) -> Option<&'static str> {
 #[derive(Default)]
 struct Replay {
     mode: Mode,
+    captured_bank: Option<BankPins>,
     gaps: Vec<Value>,
     derived: Vec<Value>,
     balances: Option<volatile::Evidence>,
@@ -451,6 +460,10 @@ impl Replay {
             "expected_requests":expected, "rows":self.rows, "errors":self.errors,
             "single_pool_cells":self.cells.len(),"mixed_routes":self.mixed.len()
         });
+        if let Some(pins) = &self.captured_bank {
+            report["snapshot_sha256"] = json!(pins.snapshot);
+            report["quotes_sha256"] = json!(pins.quotes);
+        }
         if self.mode == Mode::Process {
             report["missing_process_reports"] = json!(self.gaps);
             report["full_grid_complete"] = (self.errors.is_empty()
@@ -621,7 +634,12 @@ impl Replay {
                              "reference_kind":evidence});
         if self.mode != Mode::Quotes {
             let plan = Self::plan(api, &body).await?;
-            verify::check(request, &body, snapshot, &plan)?;
+            if self.captured_bank.is_some() {
+                // The default verifier reinstalls the fixed slot-296 archive.
+                verify::check_with_api(api, request, &body, &plan)?;
+            } else {
+                verify::check(request, &body, snapshot, &plan)?;
+            }
             row["execution_plan"] = plan;
         }
         self.claim(snapshot, request, &body)?;
@@ -973,29 +991,245 @@ async fn replay_evm(mode: Mode) {
     replay.finish(source, pools * 4);
 }
 
-async fn replay_local_bank(directory: &Path, replay: &mut Replay) -> Check<()> {
-    let snapshot = load(&directory.join("restarted-snapshot.json"))?;
-    let api = install(&snapshot, true)?;
-    let cases = load(&directory.join("restarted-quotes.json"))?;
-    for (index, case) in cases
-        .as_array()
-        .ok_or("expected quote array")?
-        .iter()
-        .enumerate()
+// Validate archived paths separately, before the new Router can replace a bad
+// route with a good one. Only the historical grid lacks all four Orca singles.
+fn needs_orca_replay(snapshot: &Value, cases: &[Value]) -> Check<bool> {
+    let pools = snapshot["pools"].as_array().ok_or("missing pools")?;
+    if pools.len() != 3 {
+        return Err("expected one restarted pool per protocol".into());
+    }
+    let mut archived = Replay::default();
+    for (index, case) in cases.iter().enumerate() {
+        let request = &case["request"];
+        let response = &case["response"];
+        if case["http_status"] != 200
+            || request["chainKey"] != "solana:localnet"
+            || response["snapshotRef"]["block"]["chain_key"] != request["chainKey"]
+            || ["kind", "chainKey", "sellToken", "buyToken"]
+                .iter()
+                .any(|&key| request[key] != response[key])
+            || !matches!(request["constraints"]["maxHops"].as_u64(), Some(1 | 2))
+        {
+            return Err(format!("invalid localnet request or response at {index}"));
+        }
+        archived
+            .claim(snapshot, request, response)
+            .map_err(|e| format!("archived route {index}: {e}"))?;
+        if request["kind"] == "EXACT_IN" {
+            if request["sellAmount"] != "1000" || response["consumedIn"] != "1000" {
+                return Err(format!("wrong archived ExactIn amount at {index}"));
+            }
+        } else {
+            let clmm = response["routes"][0]["edges"][0]["protocol"] == "raydium-clmm-static";
+            let target = if clmm { "17" } else { "100" };
+            if request["buyAmount"] != target
+                || request["maxSellAmount"] != "1000"
+                || response["buyAmount"] != target
+                || response["grossBuyAmount"] != target
+            {
+                return Err(format!("wrong archived ExactOut amount at {index}"));
+            }
+        }
+    }
+    let count = |protocol: &str| {
+        archived
+            .cells
+            .iter()
+            .filter(|(_, p, ..)| p == protocol)
+            .count()
+    };
+    if archived.mixed.len() != 4
+        || count("raydium-cpmm-creator") != 4
+        || count("raydium-clmm-static") != 4
     {
-        if case["http_status"] != 200 {
-            replay
-                .errors
-                .push(json!({"index":index,"error":"archived request failed"}));
+        return Err("incomplete archived Raydium or mixed routes".into());
+    }
+    match (cases.len(), count("orca-whirlpools-static")) {
+        (12, 0) => Ok(true),
+        (16, 4) => Ok(false),
+        _ => Err("incomplete or unexpected archived Orca routes".into()),
+    }
+}
+
+#[test]
+fn only_historical_bank_grids_can_add_synthetic_orca_requests() {
+    let chain = "solana:localnet";
+    let cpmm = "raydium-cpmm-creator";
+    let clmm = "raydium-clmm-static";
+    let orca = "orca-whirlpools-static";
+    let snapshot = json!({"pools":[
+        {"chain_key":chain,"pool_id":"p","protocol":cpmm,"token0":"a","token1":"b"},
+        {"chain_key":chain,"pool_id":"q","protocol":clmm,"token0":"d","token1":"e"},
+        {"chain_key":chain,"pool_id":"r","protocol":orca,"token0":"b","token1":"c"}
+    ]});
+    let mut cases = Vec::new();
+    for ids in [vec![0usize], vec![1], vec![0, 2], vec![2]] {
+        for zero in [true, false] {
+            let mut pools = ids.clone();
+            if !zero {
+                pools.reverse();
+            }
+            let mut tokens = Vec::new();
+            let mut edges = Vec::new();
+            for id in pools {
+                let pool = &snapshot["pools"][id];
+                if tokens.is_empty() {
+                    tokens.push(&pool[if zero { "token0" } else { "token1" }]);
+                }
+                let to = &pool[if zero { "token1" } else { "token0" }];
+                tokens.push(to);
+                edges.push(
+                    json!({"pool_id":pool["pool_id"],"protocol":pool["protocol"],
+                                  "to":to,"zero_for_one":zero}),
+                );
+            }
+            let path = json!({"tokens":tokens,"edges":edges});
+            for kind in ["EXACT_IN", "EXACT_OUT"] {
+                let mut request = json!({"chainKey":chain,"kind":kind,"sellToken":tokens[0],
+                    "buyToken":tokens.last(),"constraints":{"maxHops":ids.len()}});
+                let mut response = request.clone();
+                response["snapshotRef"] = json!({"block":{"chain_key":chain}});
+                if kind == "EXACT_IN" {
+                    request["sellAmount"] = json!("1000");
+                    response["consumedIn"] = json!("1000");
+                    response["routes"] = json!([{"path":path}]);
+                } else {
+                    let target = if ids == [1] { "17" } else { "100" };
+                    request["buyAmount"] = json!(target);
+                    request["maxSellAmount"] = json!("1000");
+                    response["buyAmount"] = json!(target);
+                    response["grossBuyAmount"] = json!(target);
+                    response["routes"] = json!([path]);
+                }
+                cases.push(json!({"http_status":200,"request":request,"response":response}));
+            }
+        }
+    }
+    assert!(needs_orca_replay(&snapshot, &cases[..12]).unwrap());
+    assert!(!needs_orca_replay(&snapshot, &cases).unwrap());
+    for end in 13..16 {
+        assert!(needs_orca_replay(&snapshot, &cases[..end]).is_err());
+    }
+    let mut duplicate = cases.clone();
+    duplicate[15] = cases[13].clone();
+    assert!(needs_orca_replay(&snapshot, &duplicate).is_err());
+    for (pointer, value) in [
+        ("/request/buyAmount", json!("101")),
+        ("/response/sellToken", json!("b")),
+        ("/response/routes/0/edges/0/zero_for_one", json!(true)),
+        ("/response/routes/0/edges/0/pool_id", json!("p")),
+    ] {
+        let mut altered = cases.clone();
+        *altered[15].pointer_mut(pointer).unwrap() = value;
+        assert!(needs_orca_replay(&snapshot, &altered).is_err());
+    }
+}
+
+struct BankPins {
+    snapshot: String,
+    quotes: String,
+}
+
+fn pinned_json(path: &Path, expected: &str) -> Check<Value> {
+    let raw = fs::read(path).map_err(|e| e.to_string())?;
+    if hex::encode(Sha256::digest(&raw)) != expected {
+        return Err(format!("SHA-256 mismatch for {}", path.display()));
+    }
+    serde_json::from_slice(&raw).map_err(|e| e.to_string())
+}
+
+#[test]
+fn captured_bank_pins_bind_raw_bytes_before_parsing() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let pin = hex::encode(Sha256::digest(b"[]"));
+    fs::write(file.path(), b"[]").unwrap();
+    assert_eq!(pinned_json(file.path(), &pin).unwrap(), json!([]));
+    fs::write(file.path(), b"[]\n").unwrap();
+    assert!(pinned_json(file.path(), &pin).is_err());
+    assert!(pinned_json(file.path(), "").is_err());
+}
+
+fn check_captured_sources(bank: &Snapshot, cases: &[Value]) -> Check<()> {
+    let mut owners = BTreeMap::new();
+    let base = &bank.reference;
+    for case in cases {
+        // The live owner can advance while the Router serves the grid, but
+        // every use of one journal sequence must attest the exact same state.
+        let owner = &case["owner_snapshot"];
+        let reference = &case["response"]["snapshotRef"];
+        if owner["reference"] != *reference {
+            return Err("quoted reference does not match owner snapshot".into());
+        }
+        let source: xone_domain::SnapshotRef =
+            serde_json::from_value(reference.clone()).map_err(|e| e.to_string())?;
+        if let Some(previous) = owners.insert(source.journal_seq, owner) {
+            if previous != owner {
+                return Err("conflicting owner snapshots at one journal sequence".into());
+            }
             continue;
         }
+        let pools: Vec<xone_domain::Pool> =
+            serde_json::from_value(owner["pools"].clone()).map_err(|e| e.to_string())?;
+        Snapshot::validate_scope(
+            &source,
+            &pools,
+            &base.owner_service,
+            base.owner_assignment_version,
+        )
+        .map_err(|e| e.0)?;
+        if source.block.chain_key != base.block.chain_key
+            || source.scope_hash != base.scope_hash
+            || source.adapter_set_hash != base.adapter_set_hash
+            || source.journal_seq < base.journal_seq
+            || source.block.number_or_slot < base.block.number_or_slot
+            || (source.journal_seq == base.journal_seq && (&source != base || pools != bank.pools))
+        {
+            return Err("incompatible restarted quote source".into());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn captured_quotes_require_one_owner_state_per_journal_sequence() {
+    let bank: Snapshot =
+        serde_json::from_str(include_str!("../../../test/fixtures/evm/baseline.json")).unwrap();
+    let mut next = bank.reference.clone();
+    next.journal_seq += 1;
+    let row = json!({"response":{"snapshotRef":next},
+                     "owner_snapshot":{"reference":next,"pools":bank.pools}});
+    check_captured_sources(&bank, &[row.clone(), row.clone()]).unwrap();
+    let mut altered = row.clone();
+    altered["owner_snapshot"]["reference"]["block"]["hash"] = json!("other");
+    assert!(check_captured_sources(&bank, std::slice::from_ref(&altered)).is_err());
+    altered["response"]["snapshotRef"] = altered["owner_snapshot"]["reference"].clone();
+    assert!(check_captured_sources(&bank, &[row.clone(), altered]).is_err());
+    let mut changed = row.clone();
+    changed["owner_snapshot"]["pools"][0]["reserve0"] = json!("123");
+    assert!(check_captured_sources(&bank, &[row, changed]).is_err());
+}
+
+async fn replay_local_bank(directory: &Path, replay: &mut Replay) -> Check<()> {
+    let state = directory.join("restarted-snapshot.json");
+    let quotes = directory.join("restarted-quotes.json");
+    let (snapshot, cases, api) = if let Some(pins) = &replay.captured_bank {
+        let snapshot = pinned_json(&state, &pins.snapshot)?;
+        let cases = pinned_json(&quotes, &pins.quotes)?;
+        let bank: Snapshot = serde_json::from_value(snapshot.clone()).map_err(|e| e.to_string())?;
+        check_captured_sources(&bank, cases.as_array().ok_or("expected quote array")?)?;
+        (snapshot, cases, install_snapshot(bank, true)?)
+    } else {
+        let snapshot = load(&state)?;
+        let api = install(&snapshot, true)?;
+        (snapshot, load(&quotes)?, api)
+    };
+    let cases = cases.as_array().ok_or("expected quote array")?;
+    let historical = needs_orca_replay(&snapshot, cases)?;
+    if historical && replay.captured_bank.is_some() {
+        return Err("captured Bank requires all 16 archived requests".into());
+    }
+    for (index, case) in cases.iter().enumerate() {
         let original = &case["response"]["snapshotRef"];
-        if original["block"]["chain_key"] != "solana:localnet" {
-            replay
-                .errors
-                .push(json!({"index":index,"error":"missing localnet request source"}));
-            continue;
-        }
         let same_bank = original == &snapshot["reference"];
         let request = replay.local_request(case["request"].clone());
         if let Err(error) = replay
@@ -1019,13 +1253,22 @@ async fn replay_local_bank(directory: &Path, replay: &mut Replay) -> Check<()> {
             replay.rows.last_mut().unwrap()["request_source_ref"] = original.clone();
         }
     }
-    // Historical CPMM -> Orca paths contribute no direct Orca cells.
+    if historical {
+        replay_missing_orca(&api, &snapshot, replay).await?;
+    }
+    if replay.cells.len() != 12 || replay.mixed.len() != 4 {
+        return Err("expected 12 direct cells and four mixed paths".into());
+    }
+    Ok(())
+}
+
+async fn replay_missing_orca(api: &Api, snapshot: &Value, replay: &mut Replay) -> Check<()> {
     let orca = snapshot["pools"]
         .as_array()
-        .unwrap()
+        .ok_or("missing pools")?
         .iter()
         .find(|p| p["protocol"] == "orca-whirlpools-static")
-        .unwrap();
+        .ok_or("missing Orca pool")?;
     for zero in [true, false] {
         let (sell, buy) = if zero {
             (&orca["token0"], &orca["token1"])
@@ -1044,15 +1287,12 @@ async fn replay_local_bank(directory: &Path, replay: &mut Replay) -> Check<()> {
             }
             let request = replay.local_request(request);
             if let Err(error) = replay
-                .quote(&api, &request, &snapshot, "ROUTER_ONLY", None)
+                .quote(api, &request, snapshot, "ROUTER_ONLY", None)
                 .await
             {
                 replay.errors.push(json!({"protocol":"orca-whirlpools-static","kind":kind,"zero":zero,"request":request,"error":error}));
             }
         }
-    }
-    if replay.cells.len() != 12 || replay.mixed.len() != 4 {
-        return Err("expected 12 direct cells and four mixed paths".into());
     }
     Ok(())
 }
@@ -1060,26 +1300,51 @@ async fn replay_local_bank(directory: &Path, replay: &mut Replay) -> Check<()> {
 #[tokio::test]
 #[ignore = "requires localnet restarted Bank and historical Router responses"]
 async fn local_bank_grid() {
-    run_local_bank(Mode::Quotes).await;
+    run_local_bank(Mode::Quotes, None).await;
 }
 
 #[tokio::test]
 #[ignore = "requires localnet restarted Bank and a new plan output path"]
 async fn local_bank_plan_grid() {
-    run_local_bank(Mode::Plans).await;
+    run_local_bank(Mode::Plans, None).await;
 }
 
-async fn run_local_bank(mode: Mode) {
+fn capture_pins() -> BankPins {
+    BankPins {
+        snapshot: env::var("XONE_LOCAL_BANK_SNAPSHOT_SHA256").expect("snapshot SHA-256"),
+        quotes: env::var("XONE_LOCAL_BANK_QUOTES_SHA256").expect("quotes SHA-256"),
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires pinned restarted Bank and all 16 captured localnet quotes"]
+async fn captured_bank_grid() {
+    run_local_bank(Mode::Quotes, Some(capture_pins())).await;
+}
+
+#[tokio::test]
+#[ignore = "requires pinned restarted Bank, 16 captured quotes and a new plan output path"]
+async fn captured_bank_plan_grid() {
+    run_local_bank(Mode::Plans, Some(capture_pins())).await;
+}
+
+async fn run_local_bank(mode: Mode, captured_bank: Option<BankPins>) {
     let directory =
         PathBuf::from(env::var_os("XONE_LOCAL_BANK_REPORTS").expect("local Bank reports"));
+    let source = if captured_bank.is_some() {
+        "SOLANA_LOCALNET_CAPTURED_BANK"
+    } else {
+        "SOLANA_LOCALNET_RESTARTED_BANK"
+    };
     let mut replay = Replay {
         mode,
+        captured_bank,
         ..Replay::default()
     };
     if let Err(error) = replay_local_bank(&directory, &mut replay).await {
         replay.errors.push(json!({"error":error}));
     }
-    replay.finish("SOLANA_LOCALNET_RESTARTED_BANK", 16);
+    replay.finish(source, 16);
 }
 
 #[test]

@@ -25,6 +25,18 @@ use xone_solana_ingest::{
 
 struct TestProcess(Child);
 
+// A publication can revoke a view during either request. Only the Router's
+// two error-only state conflicts may be retried within the original deadline.
+fn record_conflict(body: &Value, probe: &str, counts: &mut BTreeMap<String, usize>) {
+    let code = body["error"].as_str().unwrap();
+    assert!(
+        matches!(code, "SNAPSHOT_REORGED" | "QUOTE_STATE_CHANGED"),
+        "{body}"
+    );
+    assert_eq!(*body, json!({"error":code}));
+    *counts.entry(format!("{probe}.{code}")).or_default() += 1;
+}
+
 pub(super) struct ExpectedRoute<'a> {
     pub sell: &'a str,
     pub buy: &'a str,
@@ -32,6 +44,57 @@ pub(super) struct ExpectedRoute<'a> {
     pub exact_in: &'a str,
     pub target_buy: &'a str,
     pub exact_out: &'a str,
+}
+
+impl ExpectedRoute<'_> {
+    fn check_path(&self, quote: &Value, pools: &[xone_domain::Pool], exact_out: bool) {
+        assert_eq!(quote["sellToken"], self.sell);
+        assert_eq!(quote["buyToken"], self.buy);
+        let routes = quote["routes"].as_array().unwrap();
+        assert_eq!(routes.len(), 1);
+        let leg = &routes[0];
+        let (path, input, output) = if exact_out {
+            assert_eq!(quote["buyAmount"], self.target_buy);
+            assert_eq!(quote["maxSellAmount"], "1000");
+            assert_eq!(quote["requiredSellAmount"], self.exact_out);
+            let amounts = leg["amounts"].as_array().unwrap();
+            assert_eq!(amounts.len(), self.pools.len() + 1);
+            assert_eq!(amounts[0], self.exact_out);
+            assert_eq!(amounts[self.pools.len()], self.target_buy);
+            (leg, self.exact_out, self.target_buy)
+        } else {
+            assert_eq!(quote["sellAmount"], "1000");
+            assert_eq!(quote["consumedIn"], "1000");
+            (&leg["path"], "1000", self.exact_in)
+        };
+        assert_eq!(quote["grossBuyAmount"], output);
+        assert_eq!(leg["amount_in"], input);
+        assert_eq!(leg["amount_out"], output);
+        assert_eq!(path["amount_in"], input);
+        assert_eq!(path["amount_out"], output);
+
+        // Symmetric pools may quote the same amounts in both directions.
+        // Derive every hop from the Parser record bound to this response.
+        let edges = path["edges"].as_array().unwrap();
+        let tokens = path["tokens"].as_array().unwrap();
+        assert_eq!(edges.len(), self.pools.len());
+        assert_eq!(tokens.len(), edges.len() + 1);
+        assert_eq!(tokens[0], self.sell);
+        for (i, (edge, &id)) in edges.iter().zip(self.pools).enumerate() {
+            let pool = pools.iter().find(|pool| pool.pool_id == id).unwrap();
+            assert_eq!(edge["pool_id"], id);
+            assert_eq!(edge["protocol"], pool.protocol);
+            let (from, to) = if edge["zero_for_one"].as_bool().unwrap() {
+                (&pool.token0, &pool.token1)
+            } else {
+                (&pool.token1, &pool.token0)
+            };
+            assert_eq!(tokens[i], from.as_str());
+            assert_eq!(tokens[i + 1], to.as_str());
+            assert_eq!(edge["to"], to.as_str());
+        }
+        assert_eq!(tokens[edges.len()], self.buy);
+    }
 }
 
 // Hold the existing socket open while the validator finalizes blocks, then
@@ -215,6 +278,7 @@ impl Router {
         let pool = &chain.pools[0];
         let pools = [pool.id.as_str()];
         let orca = &chain.pools[1];
+        let orca_path = [orca.id.as_str()];
         let forward = [pool.id.as_str(), orca.id.as_str()];
         let reverse = [orca.id.as_str(), pool.id.as_str()];
         let clmm = chain.pools.get(2);
@@ -253,6 +317,19 @@ impl Router {
                 exact_out: "206",
             },
         ];
+        // Static Whirlpool at price 1, L = 1,000,000, 3,000 ppm, no tick crossed.
+        // Both directions yield floor(997 L / (L + 997)) = 996. For output
+        // 100 the pool needs ceil(100 L / (L - 100)) = 101 plus one fee unit.
+        for (sell, buy) in [(&orca.token0, &orca.token1), (&orca.token1, &orca.token0)] {
+            expected.push(ExpectedRoute {
+                sell,
+                buy,
+                pools: &orca_path,
+                exact_in: "996",
+                target_buy: "100",
+                exact_out: "102",
+            });
+        }
         if let (Some(clmm), Some(path)) = (clmm, clmm_path.as_ref()) {
             expected.extend([
                 ExpectedRoute {
@@ -312,18 +389,11 @@ impl Router {
     ) -> Vec<Value> {
         let mut results = Vec::new();
         for route in expected {
-            for (path, mut request, amount_field, expected) in [
-                (
-                    "/v1/quote",
-                    json!({"kind":"EXACT_IN", "sellAmount":"1000"}),
-                    "grossBuyAmount",
-                    route.exact_in,
-                ),
+            for (path, mut request) in [
+                ("/v1/quote", json!({"kind":"EXACT_IN", "sellAmount":"1000"})),
                 (
                     "/v1/quote-exact-out",
                     json!({"kind":"EXACT_OUT", "buyAmount":route.target_buy, "maxSellAmount":"1000"}),
-                    "requiredSellAmount",
-                    route.exact_out,
                 ),
             ] {
                 request["chainKey"] = json!(chain_key);
@@ -338,6 +408,7 @@ impl Router {
                     restricted
                 });
                 let mut outcomes = BTreeMap::new();
+                let mut conflicts = BTreeMap::new();
                 let mut latest_seq = None;
                 let attempt = tokio::time::timeout(Duration::from_secs(30), async {
                     loop {
@@ -363,9 +434,9 @@ impl Router {
                                 if min_seq.is_none() {
                                     break body;
                                 }
-                            } else if status != reqwest::StatusCode::CONFLICT
-                                || body["error"] != "QUOTE_STATE_CHANGED"
-                            {
+                            } else if status == reqwest::StatusCode::CONFLICT {
+                                record_conflict(&body, "quote", &mut conflicts);
+                            } else {
                                 assert_eq!(status, reqwest::StatusCode::OK, "{body}");
                                 let seq = body["snapshotRef"]["journal_seq"].as_u64().unwrap();
                                 latest_seq = Some(seq);
@@ -389,11 +460,10 @@ impl Router {
                                         (
                                             reqwest::StatusCode::SERVICE_UNAVAILABLE,
                                             Some("CHAIN_NOT_READY"),
-                                        )
-                                        | (
-                                            reqwest::StatusCode::CONFLICT,
-                                            Some("QUOTE_STATE_CHANGED"),
                                         ) => {}
+                                        (reqwest::StatusCode::CONFLICT, _) => {
+                                            record_conflict(&restricted, "one_hop", &mut conflicts);
+                                        }
                                         _ => panic!(
                                             "unexpected one-hop quote: {status} {restricted}"
                                         ),
@@ -410,28 +480,16 @@ impl Router {
                 let quote = attempt.unwrap_or_else(|_| {
                     panic!(
                         "Router quote did not reach expected state: {request}; minimum journal \
-                         sequence {min_seq:?}, latest observed {latest_seq:?}, outcomes {outcomes:?}"
+                         sequence {min_seq:?}, latest observed {latest_seq:?}, outcomes {outcomes:?}, \
+                         conflicts {conflicts:?}"
                     )
                 });
+                assert_eq!(quote["chainKey"], chain_key);
+                let status = if min_seq.is_some() { 200 } else { 503 };
+                let mut case = json!({"request":request,"http_status":status,"conflicts":conflicts});
                 if min_seq.is_some() {
                     assert_eq!(quote["estimateOnly"], true);
-                    assert_eq!(quote[amount_field], expected);
-                    let routes = quote["routes"].as_array().unwrap();
-                    assert_eq!(routes.len(), 1);
-                    let edges = if path == "/v1/quote-exact-out" {
-                        assert_eq!(quote["buyAmount"], route.target_buy);
-                        &routes[0]["edges"]
-                    } else {
-                        assert_eq!(quote["consumedIn"], "1000");
-                        &routes[0]["path"]["edges"]
-                    };
-                    let pools = edges
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .map(|edge| edge["pool_id"].as_str().unwrap())
-                        .collect::<Vec<_>>();
-                    assert_eq!(pools, route.pools);
+                    assert_eq!(quote["kind"], request["kind"]);
                     let reference = &quote["snapshotRef"];
                     let seq = reference["journal_seq"].as_u64().unwrap();
                     let journal: Vec<xone_domain::Record> = self
@@ -449,11 +507,21 @@ impl Router {
                         .json()
                         .await
                         .unwrap();
-                    assert_eq!(journal[0].kind, "ONLINE_BASELINE_COMMIT");
-                    assert_eq!(*reference, json!(journal[0].reference));
+                    let owner = journal.first().expect("missing quoted Parser record");
+                    assert_eq!(owner.kind, "ONLINE_BASELINE_COMMIT");
+                    assert_eq!(*reference, json!(owner.reference));
+                    owner.validate_payload().unwrap();
+                    route.check_path(&quote, &owner.pools, path == "/v1/quote-exact-out");
+                    case["owner_snapshot"] = json!({
+                        "reference": owner.reference,
+                        "pools": owner.pools,
+                    });
+                } else {
+                    assert!(quote.get("routes").is_none());
+                    assert!(quote.get("snapshotRef").is_none());
                 }
-                let status = if min_seq.is_some() { 200 } else { 503 };
-                results.push(json!({"request":request,"http_status":status,"response":quote}));
+                case["response"] = quote;
+                results.push(case);
             }
         }
         results

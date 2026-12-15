@@ -69,6 +69,25 @@ python3.11 integration/tools/acceptance/bank_grid_test.py "$out/bank.json" \
 
 固定请求、快照和视图通过摘要绑定。ExactIn 从输入逐跳向后计算，ExactOut 从目标输出逐跳反推。报告保存参考程序和调用输入、结果的摘要，核对 12 个单池格与 4 条双跳路径的各段金额和模拟金库增减。检查 `matched_cells` 为 12，按 `single_pool_cells` 查看每个池、方向、模式的金额和差值。`mixed_route_indices` 单列双跳路径，不用其中的单跳补格。覆盖 Raydium CPMM、Raydium CLMM 和 Orca Whirlpools。仅验证本地原生数学，未执行 SBF、CPI 或代币程序，不计入主网 64 格。
 
+### Agave 新采集的逐请求金额对照与重启回放
+
+运行 `live_validator::native_validator_publishes_three_protocol_quotes` 后，将 `XONE_LOCAL_BANK_REPORTS` 设为该次输出目录的绝对路径。需要上节的三个原生数学程序。先保留采集时 `restarted-snapshot.json` 和 `restarted-quotes.json` 的原始字节 SHA-256，分别导出为 `XONE_LOCAL_BANK_SNAPSHOT_SHA256` 和 `XONE_LOCAL_BANK_QUOTES_SHA256`。复验沿用这两个值。下列命令从仓库根目录运行。
+
+```sh
+export RUST_MIN_STACK=16777216
+out=$(mktemp -d "$PWD/integration/artifacts/local/agave-grid.XXXXXX")
+python3.11 -B integration/tools/acceptance/live_bank_quote_parity.py "$XONE_LOCAL_BANK_REPORTS" "$out/native.json" &&
+(
+  cd dex-router || exit 1
+  for test in captured_bank_grid captured_bank_plan_grid
+  do
+    XONE_GRID_OUTPUT="$out/$test.json" cargo test --locked -p xone-quote-api --test launch_grid -- --exact "$test" --ignored || exit 1
+  done
+)
+```
+
+逐请求核验读取 `initial`、`replayed`、`withdrawn`、`restarted` 四组报价。每组有三个池的 12 种单池请求和 CPMM 与 Orca 间的 4 种双跳请求。成功响应按各自的解析记录复算，停机时检查撤权。独立的重启回放把同一批请求放在一份重启快照上重算，原报价可能出自更晚的槽，只有引用完全相同才与旧 Router 对照。新入口不补造缺失请求，原固定槽 296 入口保持独立。两种本地验证均不证明主网覆盖或实际成交。
+
 ### Solana 报价与账户采集区块核对
 
 使用本地执行 Bank 的受控 RPC。单次准备绑定同一节点，按父槽逐块核对哈希。测试对照实际读块顺序，覆盖跳槽、同秒、32 条父链接、超限、重复哈希、跨过报价槽、分叉和缺块后整次切换来源。前端用 HTTP 返回的同槽、直接父子和跨多块样本复算准备摘要，并在修改父哈希且重算外层摘要后检查拒绝行为。
