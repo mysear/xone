@@ -106,6 +106,7 @@ func (s *Service) syncStagedRuntime(ctx context.Context, ch config.Chain, curren
 		}
 		end := current.Reference.Block.Number + min(uint64(workers), target-current.Reference.Block.Number)
 		base := current
+		windowStarted := time.Now()
 		windowReader := reader
 		var bodyReads sync.Map
 		if s.rawMaintenance != nil {
@@ -191,6 +192,7 @@ func (s *Service) syncStagedRuntime(ctx context.Context, ch config.Chain, curren
 				} else if e := s.stores[ch.Key].ApplyLocalGuard(unit, s.runtimeScopeGate(ctx, selection, next)); e != nil {
 					return e
 				}
+				s.traceBlock(ch.Key, "staged", windowStarted, next.Reference.Block, &next.Reference, false, nil)
 				current = next
 				return nil
 			},

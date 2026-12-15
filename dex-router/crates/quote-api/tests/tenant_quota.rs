@@ -146,6 +146,102 @@ async fn limited(api: &Api, id: &str, path: &str, body: Value, start: u64) {
 }
 
 #[tokio::test]
+async fn traces_link_server_requests_to_the_selected_snapshot_without_user_fields() {
+    use std::sync::{Arc, Mutex};
+    #[derive(Clone, Default)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Capture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut api = api();
+    let log = Capture::default();
+    let cfg = Arc::make_mut(&mut api.config);
+    cfg.config.logging.level = "info".into();
+    cfg.config.logging.trace_sample_every = Some(2);
+    api.logger = xone_observability::Logger::with_writer(cfg, Box::new(log.clone()));
+    let mut ids = Vec::new();
+    let mut replies = Vec::new();
+    for (path, id, body) in [
+        ("/v1/quote", "b", quote(false, false, false)),
+        ("/v1/quotes", "b", quote(false, true, false)),
+        ("/v1/quote-exact-out", "b", quote(true, false, true)),
+        ("/v1/quotes", "unauthorized", quote(false, true, false)),
+        ("/v1/quote", "b", json!({"unknown":"do_not_log"})),
+        ("/v1/quote", "b", json!({"padding":"x".repeat(4097)})),
+        ("/v1/quotes", "chain", quote(false, true, false)),
+    ] {
+        let req = Request::post(path)
+            .header("authorization", format!("Bearer {}", credential(id)))
+            .header("x-request-id", "forged")
+            .header(
+                "traceparent",
+                "00-11111111111111111111111111111111-1111111111111111-01",
+            )
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let response = api.handler().oneshot(req).await.unwrap();
+        assert_eq!(response.status().is_success(), ids.len() < 3);
+        let id = response.headers()["x-request-id"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert!(id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(id, "1".repeat(32));
+        assert!(!ids.contains(&id));
+        ids.push(id);
+        let bytes = to_bytes(response.into_body(), 2 << 20).await.unwrap();
+        if replies.len() < 3 {
+            replies.push(serde_json::from_slice::<Value>(&bytes).unwrap());
+        }
+    }
+    api.logger.flush();
+    let data = log.0.lock().unwrap();
+    let traces = std::str::from_utf8(&data)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|event| event["event"] == "quote_trace")
+        .map(|event| event["fields"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(traces.len(), 6);
+    let get = |i: usize| traces.iter().find(|v| v["request_id"] == ids[i]).unwrap();
+    assert_eq!(get(0)["requestHash"], replies[0]["requestHash"]);
+    assert_eq!(get(0)["quote_id"], replies[0]["quoteId"]);
+    assert_eq!(get(0)["snapshot_ref"], replies[0]["snapshotRef"]);
+    assert_eq!(get(0)["trace_id"], ids[0]);
+    assert!(get(0)["duration_ns"]["search"].is_number());
+    assert!(get(0)["adapter_versions"].as_array().unwrap().len() > 0);
+    assert!(!traces.iter().any(|v| v["request_id"] == ids[1]));
+    assert_eq!(get(2)["estimate"], true);
+    assert_eq!(get(2)["kind"], "EXACT_OUT");
+    assert_eq!(get(2)["snapshot_trace_id"], get(0)["snapshot_trace_id"]);
+    assert_eq!(get(3)["outcome"], "denied");
+    assert_eq!(get(3)["error_code"], "UNAUTHORIZED");
+    assert_eq!(get(4)["outcome"], "invalid");
+    assert_eq!(
+        get(4)["error_code"],
+        "INVALID_REQUEST_AMOUNT_MUST_BE_STRING"
+    );
+    assert_eq!(get(5)["error_code"], "PAYLOAD_TOO_LARGE");
+    assert_eq!(get(6)["error_code"], "TENANT_POLICY_DENIED");
+    assert!(get(0).get("error_code").is_none());
+    for forbidden in [
+        "do_not_log",
+        "forged",
+        &credential("b"),
+        &format!("0x{:040x}", 51),
+    ] {
+        assert!(!json!(traces).to_string().contains(forbidden));
+    }
+}
+
+#[tokio::test]
 async fn stage_counts_follow_work_not_fast_cache_hits() {
     let api = api();
     for out in [false, true] {

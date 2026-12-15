@@ -181,6 +181,16 @@ ExactIn、ExactOut 和免地址估算都在 `quality.budgetReasons` 列出本次
 
 对同一引擎和时间窗口，用 `rejected` 的增量除以 `success` 和 `rejected` 的合计增量得到有明确结论的拒绝率，分母为零时无样本。`rejected` 包含仿真结算、余额方向或执行证据绑定不一致。`unavailable` 表示缺少独立证据、状态失效、工作进程异常或其他未能形成明确结论的情况。超时 `timeout` 与取消 `cancelled` 单列。
 
+### 报价请求追踪
+
+`/v1/quote`、`/v1/quote-exact-out` 和 `/v1/quotes` 由服务端生成 32 位十六进制 `X-Request-Id`，鉴权或请求体校验失败也返回。公共调用方不能指定内部追踪上下文。每次请求以该 ID 作为根 `trace_id`，另生成 `span_id`。请求 ID 不参与报价哈希或缓存键。
+
+日志级别为 `info` 或 `debug` 时，异步日志队列接收 `quote_trace` 请求摘要。可选 `logging.trace_sample_every` 取 1 到 1000000，默认 1。进程内从第一次成功开始每 N 次成功采一条，失败和取消均保留。采样计数见 `xone_quote_trace_attempted_total` 与 `xone_quote_trace_sampled_out_total`。前者统计尝试入队，事件超过 `max_event_bytes` 或队列已满时仍可能丢弃。可用 `xone_log_dropped_total` 和 `xone_log_write_errors_total` 监测日志损失。
+
+在确定报价视图后，摘要包含请求哈希 `requestHash`、`snapshot_ref`、视图 ID、图和搜索版本。带地址报价使用报价身份哈希，无地址估算使用链与规范化估算参数的合并请求哈希。取链标识、换行符和块哈希的 SHA-256 前 32 个十六进制字符作为 `snapshot_trace_id`，关联解析器的区块追踪。成功时附实际选用的协议与适配器版本，已验证报价另附 `evidenceId`。不记录客户端凭据、地址、原始请求或执行载荷。
+
+`duration_ns.total` 记录 HTTP 处理时长。排队、搜索、路径计算、分配和仿真只记录实际发生的阶段。缓存命中或合并等待不会复制其他请求的计算时长。超时和取消保留原请求的结果，脱离 HTTP 请求的计算线程结束后再发出这一条摘要。失败时 `error_code` 仅允许预定义错误码。请求体过大记录 `PAYLOAD_TOO_LARGE`，其他未识别错误仅记录 `HTTP_<状态码>`，请求取消记录 `REQUEST_CANCELLED`。
+
 ### 带地址报价的并发与缓存
 
 同链带地址 ExactIn 和 ExactOut 报价使用完整请求哈希协调正在进行的计算。哈希绑定请求、报价视图、经济与搜索策略以及适用的价格簿。相同请求等待已有计算退出后，在自己的截止时间内重新查询缓存。没有可复用结果时重新申请计算名额。

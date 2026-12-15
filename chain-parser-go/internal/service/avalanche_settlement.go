@@ -58,10 +58,12 @@ func (r *avalancheHeadReader) withSuccessors(ctx context.Context) context.Contex
 
 func (s *Service) syncAvalancheSettlement(ctx context.Context, chain config.Chain, current domain.Snapshot, head domain.BlockRef, adapter *evm.Adapter, selection *RuntimeScopeSelection, tail map[uint64]domain.BlockRef) error {
 	for current.Reference.Block.Number < head.Number {
+		started := time.Now()
 		next, err := s.publishAvalancheSettlement(ctx, chain, current, head, adapter, selection, tail)
 		if err != nil {
 			return err
 		}
+		s.traceBlock(chain.Key, "settlement", started, next.Reference.Block, &next.Reference, false, nil)
 		current = next
 	}
 	return ctx.Err()

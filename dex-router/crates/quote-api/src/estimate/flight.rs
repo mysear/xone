@@ -24,7 +24,16 @@ impl Key {
         Ok(Self {
             view: Arc::as_ptr(view) as usize,
             config: Arc::as_ptr(config) as usize,
-            request: hash(&(&view.reference.block.chain_key, request))?,
+            request: {
+                let digest = hash(&(&view.reference.block.chain_key, request))?;
+                quote_trace::bind(
+                    view,
+                    &digest,
+                    matches!(request.amounts, Amounts::ExactOut { .. }),
+                    true,
+                );
+                digest
+            },
             previous: traversal.map_or(0, |counter| counter.load(Ordering::Relaxed)),
         })
     }

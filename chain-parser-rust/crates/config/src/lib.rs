@@ -68,12 +68,26 @@ pub struct History {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub solana_archive_offload: bool,
 }
-config_struct!(Logging {
-    level: String,
-    format: String,
-    queue_capacity: usize,
-    max_event_bytes: usize
-});
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Logging {
+    pub level: String,
+    pub format: String,
+    pub queue_capacity: usize,
+    pub max_event_bytes: usize,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "xone_domain::managed_v2_state::deserialize_present"
+    )]
+    pub trace_sample_every: Option<u32>,
+}
+
+impl Logging {
+    fn valid_trace_sampling(&self) -> bool {
+        self.trace_sample_every.is_none_or(|n| (1..=1_000_000).contains(&n))
+    }
+}
 config_struct!(Control {
     backend: String,
     dsn_file: String,
@@ -1492,6 +1506,26 @@ mod role_schema_tests {
     use serde_json::json;
 
     #[test]
+    fn trace_sampling_keeps_legacy_encoding_and_requires_a_bounded_integer() {
+        let mut value = json!({
+            "level":"info", "format":"json", "queue_capacity":64, "max_event_bytes":4096
+        });
+        let decode = |v| serde_json::from_value::<super::Logging>(v);
+        let original = decode(value.clone()).unwrap();
+        assert_eq!(original.trace_sample_every, None);
+        assert_eq!(serde_json::to_value(original).unwrap(), value);
+        for invalid in [json!(null), json!(-1), json!(1.0), json!("1"), json!(true)] {
+            value["trace_sample_every"] = invalid;
+            assert!(decode(value.clone()).is_err());
+        }
+        for n in [0, 1, 1_000_000, 1_000_001] {
+            value["trace_sample_every"] = json!(n);
+            let logging = decode(value.clone()).unwrap();
+            assert_eq!(logging.valid_trace_sampling(), (1..=1_000_000).contains(&n));
+        }
+    }
+
+    #[test]
     fn baseline_attempt_budget_requires_an_unsigned_integer() {
         for value in [json!(null), json!("1"), json!(-1), json!(1.0), json!(true)] {
             let document = json!({"chains": [{}, {"baseline_attempt_budget_ms": value}]});
@@ -2097,6 +2131,7 @@ impl Config {
             || !["debug", "info", "warn", "error"].contains(&l.level.as_str())
             || !(1..=65536).contains(&l.queue_capacity)
             || !(512..=65536).contains(&l.max_event_bytes)
+            || !l.valid_trace_sampling()
         {
             return Err(fail());
         }

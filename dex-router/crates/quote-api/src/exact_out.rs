@@ -298,6 +298,7 @@ impl Api {
         }
         scope.bind(&mut identity);
         let request_hash = hash(&identity)?;
+        quote_trace::bind(&view, &request_hash, true, false);
         let (existing, quote_permit) = self.admit_quote(
             &request.chain_key,
             &request_hash,

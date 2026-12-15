@@ -24,6 +24,12 @@ GET /internal/chains/{chain}/baseline、/status、/journal?after={seq} 提供own
 
 完整功能与未完成条件记录于上层 DEVELOPMENT_PROGRESS.md（唯一项目进度记录）。HTTP日志、重启和合成数据只能证明本地实现，不能替代Kafka事务、PG租约、真实链/协议数学、独立执行、多区HA及容量验收。
 
+## 区块追踪
+
+`logging.trace_sample_every` 可设为 1 至 1000000 的整数，解析器默认 100。普通区块按 `SHA256(chain_key + "\n" + block_hash)` 前 8 字节的大端整数对该值取余，结果为零时输出 `block_pipeline_trace`。同一区块重试沿用相同的 `trace_id`，每次观测有独立的 `span_id`。失败和重组不受这一比例限制，仍受日志级别、单事件大小及异步队列限制。
+
+`stage=baseline` 的 `duration_us` 覆盖一次基线恢复。`stage=yellowstone` 从连接开始或上次 Bank 处理结束计时，包含等待数据的时间。仅为连续性保留的 Bank 标记为 `intermediate`。已完成的基线或 Bank 在可立即读取匹配快照时附带代次和日志序号。没有合格区块哈希时省略哈希，无法确定 slot 时省略 `block_number`。分叉失败记录 `outcome=error` 和 `reorg=true`。追踪不输出原始帧、账户地址、节点 URL 或自由文本错误。
+
 ## 已接通的Kafka开发通道
 
 配置完整的`control`与`journal.kafka`字段后，可选择`journal.transport=kafka`。两个解析器使用PG租约和Kafka stable transactional.id；本地prepared不可见，Kafka COMMIT成功后原子保存state/seq/cursor。路由器取owner `/internal/chains/{chain}/bootstrap` 的同批snapshot/cursor，使用独立replica identity读取完整固定分区，禁自动offset提交。超出有界尾窗时重新恢复当前checkpoint。

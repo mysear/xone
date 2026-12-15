@@ -14,6 +14,12 @@ make run
 
 Make会使用本项目锁文件。`make check`包含格式、静态检查、测试、契约和二进制构建；Go包含race检测。RocksDB需要C++与libclang；Rust固定1.90.0。配置校验失败在外部写入前终止；配置了 API 认证时，显式 token 至少24字符。PG DSN等部署凭据仍保留文件引用。
 
+## 区块追踪
+
+可选的 `logging.trace_sample_every` 取 1 至 1000000 的整数，省略时为 100。普通成功块取 SHA-256(`chain_key`、换行、`block_hash` 拼接) 的前 8 字节大端整数，对配置值取余，余数为零才记录。错误和重组跳过采样过滤。异步日志仍受级别、单条大小和队列容量限制，可用 `xone_log_dropped_total` 观察丢弃。
+
+`block_pipeline_trace` 按基线、顺序块、并行窗口中的每个提交块、Avalanche 结算边界及重组记录。并行块的 `duration_us` 从窗口开始计至该块提交，失败的同步尝试计入恢复所耗时间。失败和恢复可各有一条记录。已知块的 `trace_id` 取上面摘要的前 16 字节，`span_id` 用阶段和开始时间区分本次尝试。只有已发布快照附带版本和序号。无法确定块哈希时省略哈希，按链、阶段和时间生成独立追踪标识。只记录错误分类，省略原始错误、请求及池地址。
+
 ## 接口
 
 公开诊断：GET /health/live、/health/startup、/health/ready、/metrics。配置了 `api.auth_token` 时，内部接口要求 Authorization: Bearer 凭据。可选凭据通过 `api.auth_token` 显式配置；为空时不启用该认证，不生成开发凭据文件。

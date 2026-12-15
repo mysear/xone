@@ -43,7 +43,14 @@ func (s *Service) recoverFork(ctx context.Context, ch config.Chain, old domain.S
 
 // recoverForkFrom publishes a revocation barrier before doing bounded rollback and
 // replacement reads. Intermediate branch states never become Current/Bootstrap.
-func (s *Service) recoverForkFrom(ctx context.Context, ch config.Chain, old domain.Snapshot, a forkReader, observation *forkObservation) error {
+func (s *Service) recoverForkFrom(ctx context.Context, ch config.Chain, old domain.Snapshot, a forkReader, observation *forkObservation) (result error) {
+	started := time.Now()
+	var head domain.BlockRef
+	if observation != nil {
+		head = observation.head
+	}
+	var committed *domain.SnapshotRef
+	defer func() { s.traceBlock(ch.Key, "reorg", started, head, committed, true, result) }()
 	if ch.BeaconFinality != nil {
 		return errors.Join(errors.New("BEACON_FINALITY_PARENT_CONFLICT"), s.revokeScope(ctx, ch, old))
 	}
@@ -115,12 +122,11 @@ func (s *Service) recoverForkFrom(ctx context.Context, ch config.Chain, old doma
 		ctx, endCapture = captured, finish
 		defer finish()
 	}
-	var head domain.BlockRef
 	var tail map[uint64]domain.BlockRef
 	var e error
 	var avalancheHead *avalancheHeadReader
 	if observation != nil {
-		head, tail = observation.head, maps.Clone(observation.tail)
+		tail = maps.Clone(observation.tail)
 	} else {
 		headReader, _ := a.(forkHeaderReader)
 		if adapter, ok := a.(*evm.Adapter); settlement != nil && ok {
@@ -390,6 +396,7 @@ func (s *Service) recoverForkFrom(ctx context.Context, ch config.Chain, old doma
 	if e != nil {
 		return e
 	}
+	committed = &next.Reference
 	if s.rawMaintenance != nil && len(records) > 0 {
 		if e = s.rawMaintenance.AcknowledgeOwnerRecords(unit, records); e != nil {
 			return e

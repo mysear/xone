@@ -378,6 +378,14 @@ func (s *Service) reanchorScopeAt(ctx context.Context, chain config.Chain, fork 
 }
 
 func (s *Service) reanchorAttempt(parent context.Context, chain config.Chain, fork bool, requested []string, fixed *domain.BlockRef, attempt *baselineAttempt) (result error) {
+	started := time.Now()
+	var observed domain.BlockRef
+	var publishedRef *domain.SnapshotRef
+	defer func() {
+		if result != nil || publishedRef != nil {
+			s.traceBlock(chain.Key, "baseline", started, observed, publishedRef, fork, result)
+		}
+	}()
 	ctx, cancel := attempt.limit(parent)
 	defer cancel()
 	attempt.recoveredFrom = ""
@@ -433,6 +441,7 @@ func (s *Service) reanchorAttempt(parent context.Context, chain config.Chain, fo
 	if len(chain.Pools) == 0 && s.source == nil {
 		s.setScopeTarget(chain.Key, 0)
 		head, err := s.observeChainHeader(ctx, chain, anchorTag)
+		observed = head
 		if err != nil {
 			return err
 		}
@@ -515,6 +524,7 @@ func (s *Service) reanchorAttempt(parent context.Context, chain config.Chain, fo
 			return e
 		}
 		snapshot, e = s.source(ctx, chain)
+		observed = snapshot.Reference.Block
 		<-s.sourceGate
 		if e != nil {
 			return e
@@ -593,6 +603,7 @@ func (s *Service) reanchorAttempt(parent context.Context, chain config.Chain, fo
 			}
 		}
 		block, pools, failedPool, e := a.ReadBaselineStateFrom(stateCtx, anchorTag, committed)
+		observed = block
 		if e != nil {
 			if failedPool >= 0 {
 				blocked = &chain.Pools[failedPool]
@@ -722,6 +733,7 @@ func (s *Service) reanchorAttempt(parent context.Context, chain config.Chain, fo
 	if e := s.publishRecoveredScope(ctx, owner, attempt, chain, snapshot, buffer, old, selection); e != nil {
 		return e
 	}
+	publishedRef = &snapshot.Reference
 	if sample != nil {
 		sample.commit()
 	}
@@ -808,12 +820,24 @@ func (s *Service) tickChain(ctx context.Context, chain config.Chain, actor *chai
 		s.log.Event("warn", "catalog_qualification_pending", map[string]any{"chain_key": chain.Key, "error_code": e.Error()})
 	}
 }
-func (s *Service) syncChain(ctx context.Context, ch config.Chain) error {
+func (s *Service) syncChain(ctx context.Context, ch config.Chain) (result error) {
 	store, a := s.stores[ch.Key], s.adapters[ch.Key]
 	current, ready := store.Current()
 	if !ready {
 		return s.reanchor(ctx, ch, false)
 	}
+	started, stage := time.Now(), "head"
+	var observed domain.BlockRef
+	var readFailure error
+	defer func() {
+		// An alternate read or a successful reanchor can mask a failed
+		// block. Keep its observation distinct from the recovery span.
+		if readFailure != nil {
+			s.traceBlock(ch.Key, stage, started, observed, nil, false, readFailure)
+		} else if result != nil {
+			s.traceBlock(ch.Key, stage, started, observed, nil, false, result)
+		}
+	}()
 	ctx, beaconView, e := s.beaconContext(ctx, ch)
 	if e != nil {
 		return e
@@ -841,6 +865,7 @@ func (s *Service) syncChain(ctx context.Context, ch config.Chain) error {
 		reader = evm.OPCurrentHeaderReader{Adapter: a, Current: current.Reference.Block}
 	}
 	head, e := s.readObservedHeader(ctx, ch, reader, tag)
+	observed = head
 	if e != nil {
 		return e
 	}
@@ -954,6 +979,7 @@ func (s *Service) syncChain(ctx context.Context, ch config.Chain) error {
 		return s.recoverForkFrom(stateCtx, ch, current, nil, &forkObservation{head: head})
 	}
 	tail := map[uint64]domain.BlockRef{head.Number: head}
+	stage = "ancestry"
 	var tailErr error
 	if beaconView == nil && parliaView == nil {
 		// A directory qualification can fail before pool state is read.
@@ -984,6 +1010,7 @@ func (s *Service) syncChain(ctx context.Context, ch config.Chain) error {
 			return reanchorHead()
 		}
 	}
+	stage = "scope"
 	a, selection, err := s.runtimeScopeAdapter(ctx, ch, current)
 	if err != nil {
 		if errors.Is(err, errHistoricalFactoryRequalificationPending) && tailErr == nil {
@@ -1011,6 +1038,7 @@ func (s *Service) syncChain(ctx context.Context, ch config.Chain) error {
 		return err
 	}
 	recoverRead := func(cause error) error {
+		readFailure = cause
 		if errors.Is(cause, bootstrap.ErrBaselineTooOld) && head.Number > current.Reference.Block.Number {
 			return reanchorHead()
 		}
@@ -1031,6 +1059,7 @@ func (s *Service) syncChain(ctx context.Context, ch config.Chain) error {
 		return s.recoverCatalogPancakeLm(ctx, ch, current, head, selection, cause)
 	}
 	if tailErr != nil {
+		stage = "ancestry"
 		return recoverRead(tailErr)
 	}
 	readCtx := evm.WithBlockReferenceCheck(stateCtx, func(ref domain.BlockRef) error {
@@ -1049,12 +1078,24 @@ func (s *Service) syncChain(ctx context.Context, ch config.Chain) error {
 		return evm.ErrPinnedBlockMismatch
 	})
 	if settlement || s.rawSources[ch.Key] != nil {
+		// The target may be many heights beyond the failing worker.
+		started, observed = time.Now(), domain.BlockRef{}
 		if settlement {
+			stage = "settlement"
 			err = s.syncAvalancheSettlement(readCtx, ch, current, head, a, selection, tail)
 		} else {
+			stage = "staged"
 			err = s.syncStagedRuntime(readCtx, ch, current, head.Number, a, evm.TailHeaderReader{Adapter: a}, selection, tail)
 		}
 		if err != nil {
+			readFailure = err
+			var failed *ingest.StageError
+			if errors.As(err, &failed) {
+				observed = tail[failed.Height]
+				if observed.ChainKey == "" {
+					observed = domain.BlockRef{ChainKey: ch.Key, Number: failed.Height}
+				}
+			}
 			applied, ok := store.Current()
 			if ok {
 				current = applied
@@ -1068,6 +1109,8 @@ func (s *Service) syncChain(ctx context.Context, ch config.Chain) error {
 	}
 	for current.Reference.Block.Number < head.Number {
 		h := current.Reference.Block.Number + 1
+		started, stage = time.Now(), "sequential"
+		observed = domain.BlockRef{ChainKey: ch.Key, Number: h}
 		block, pools, facts, e := readCompleteWithLease(readCtx, a, s.session(ch.Key), fmt.Sprintf("0x%x", h))
 		if e != nil {
 			return recoverRead(e)
@@ -1075,6 +1118,7 @@ func (s *Service) syncChain(ctx context.Context, ch config.Chain) error {
 		if block.Number != h {
 			return recoverRead(errors.New("INGEST_BLOCK_HEIGHT_MISMATCH"))
 		}
+		observed = block
 		if block.ParentHash != current.Reference.Block.Hash {
 			return s.recoverFork(ctx, ch, current, a)
 		}
@@ -1109,6 +1153,7 @@ func (s *Service) syncChain(ctx context.Context, ch config.Chain) error {
 		if e = applyError; e != nil {
 			return e
 		}
+		s.traceBlock(ch.Key, stage, started, block, &next.Reference, false, nil)
 		current = next
 	}
 	return nil

@@ -44,6 +44,7 @@ mod peer_checkpoint;
 mod quote_budget;
 mod quote_flight;
 mod quote_metrics;
+mod quote_trace;
 mod quality_metrics;
 mod quote_verification;
 mod recovery_metrics;
@@ -375,6 +376,9 @@ struct Cached {
 }
 #[derive(Default)]
 pub struct Metrics {
+    trace_successes: AtomicU64,
+    trace_skipped: AtomicU64,
+    trace_attempted: AtomicU64,
     modes: quote_metrics::Modes,
     final_checks: quote_metrics::FinalChecks,
     quality: quality_metrics::Quality,
@@ -683,18 +687,22 @@ impl Api {
                 axum::http::header::AUTHORIZATION,
                 axum::http::header::CONTENT_TYPE,
             ])
-            .expose_headers([axum::http::header::RETRY_AFTER])
+            .expose_headers([axum::http::header::RETRY_AFTER, axum::http::HeaderName::from_static("x-request-id")])
             .max_age(Duration::from_secs(600))
     }
     pub fn handler(&self) -> Router {
         let routes = Router::new()
+            .route("/v1/quote", post(quote))
+            .route("/v1/quote-exact-out", post(exact_out::quote))
+            .route("/v1/quotes", post(unified_quote::quote))
+            .route_layer(axum::middleware::from_fn_with_state(
+                quote_trace::Policy::new(self),
+                quote_trace::http,
+            ))
             .route("/health/live", get(|| async { Json(json!({"live":true})) }))
             .route("/health/startup", get(ready))
             .route("/health/ready", get(ready))
             .route("/metrics", get(metrics))
-            .route("/v1/quote", post(quote))
-            .route("/v1/quote-exact-out", post(exact_out::quote))
-            .route("/v1/quotes", post(unified_quote::quote))
             .route("/v1/chains", get(chain_capabilities::chains))
             .route("/v1/pools/{id}", get(pool_state::get_pool))
             .route("/v1/quote-options", get(quote_options))
@@ -864,6 +872,7 @@ impl Api {
         }
         scope.bind(&mut identity);
         let request_hash = hash(&identity)?;
+        quote_trace::bind(&view, &request_hash, false, false);
         let (existing, quote_permit) = self.admit_quote(
             &request.chain_key,
             &request_hash,
@@ -2248,6 +2257,7 @@ impl HttpError {
 
 impl IntoResponse for HttpError {
     fn into_response(self) -> axum::response::Response {
+        quote_trace::record_error(&self.body);
         let mut response = (self.status, Json(self.body)).into_response();
         if self.status == StatusCode::TOO_MANY_REQUESTS {
             // Busy workers and permits have no fixed reset time.
@@ -4248,10 +4258,16 @@ async fn metrics(State(api): State<Api>) -> String {
         + &api.metrics.final_checks.prometheus();
     let simulation = format!("xone_simulation_started_total {}\nxone_simulation_success_total {}\nxone_simulation_failed_total {}\nxone_simulation_busy_total {}\n", api.metrics.simulation_started.load(Ordering::Relaxed),api.metrics.simulation_success.load(Ordering::Relaxed),api.metrics.simulation_failed.load(Ordering::Relaxed),api.metrics.simulation_busy.load(Ordering::Relaxed));
     let capacity = format!(
-        "xone_quote_compute_capacity_rejected_total{{scope=\"chain\"}} {}\n\
+        "xone_log_write_errors_total {}\n\
+         xone_quote_trace_attempted_total {}\n\
+         xone_quote_trace_sampled_out_total {}\n\
+         xone_quote_compute_capacity_rejected_total{{scope=\"chain\"}} {}\n\
          xone_quote_compute_capacity_rejected_total{{scope=\"process\"}} {}\n\
          xone_quote_estimate_started_total {}\n\
          xone_quote_estimate_joined_total {}\n",
+        api.logger.counters.write_errors.load(Ordering::Relaxed),
+        api.metrics.trace_attempted.load(Ordering::Relaxed),
+        api.metrics.trace_skipped.load(Ordering::Relaxed),
         api.metrics.quote_chain_capacity_rejected.load(Ordering::Relaxed),
         api.metrics.quote_global_capacity_rejected.load(Ordering::Relaxed),
         api.metrics.estimate_started.load(Ordering::Relaxed),

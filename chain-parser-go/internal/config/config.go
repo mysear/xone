@@ -42,11 +42,22 @@ type History struct {
 	EVMRPCURLs  map[string][]string `json:"evm_rpc_urls,omitempty"`
 }
 type Logging struct {
-	Level    string `json:"level"`
-	Format   string `json:"format"`
-	Queue    int    `json:"queue_capacity"`
-	MaxBytes int    `json:"max_event_bytes"`
+	Level            string `json:"level"`
+	Format           string `json:"format"`
+	Queue            int    `json:"queue_capacity"`
+	MaxBytes         int    `json:"max_event_bytes"`
+	TraceSampleEvery uint64 `json:"trace_sample_every,omitempty"`
 }
+
+const maxTraceSampleEvery = 1_000_000
+
+func (l Logging) TraceInterval() uint64 {
+	if l.TraceSampleEvery == 0 {
+		return 100
+	}
+	return l.TraceSampleEvery
+}
+
 type Control struct {
 	Backend        string `json:"backend"`
 	DSNFile        string `json:"dsn_file"`
@@ -715,7 +726,7 @@ func (c Config) Validate(expected string) error {
 	if err := c.validateEVMHistoryRPC(expected); err != nil {
 		return err
 	}
-	if c.Logging.Format != "json" || (c.Logging.Level != "debug" && c.Logging.Level != "info" && c.Logging.Level != "warn" && c.Logging.Level != "error") || c.Logging.Queue <= 0 || c.Logging.Queue > 65536 || c.Logging.MaxBytes < 512 || c.Logging.MaxBytes > 65536 {
+	if c.Logging.Format != "json" || (c.Logging.Level != "debug" && c.Logging.Level != "info" && c.Logging.Level != "warn" && c.Logging.Level != "error") || c.Logging.Queue <= 0 || c.Logging.Queue > 65536 || c.Logging.MaxBytes < 512 || c.Logging.MaxBytes > 65536 || c.Logging.TraceSampleEvery > maxTraceSampleEvery {
 		return invalid()
 	}
 	if (c.Journal.Transport != "http-development" && c.Journal.Transport != "kafka") || c.Journal.PollMS == 0 || c.Journal.TimeoutMS == 0 || c.Journal.MaxBytes < 1024 || c.Journal.MaxBytes > 67108864 {
@@ -1658,8 +1669,19 @@ func requireConfigFields(doc map[string]any) error {
 	// encoding/json matches keys case-insensitively. A second spelling must
 	// not replace a validated chain list or clear a configured limit.
 	for section := range doc {
+		if section != "logging" && strings.EqualFold(section, "logging") {
+			return errors.New("CONFIG_LOGGING_TYPE")
+		}
 		if section != "chains" && strings.EqualFold(section, "chains") {
 			return errors.New("CONFIG_CHAINS_TYPE")
+		}
+	}
+	for key, value := range doc["logging"].(map[string]any) {
+		if strings.EqualFold(key, "trace_sample_every") {
+			interval, ok := value.(int)
+			if key != "trace_sample_every" || !ok || interval < 1 || interval > maxTraceSampleEvery {
+				return errors.New("CONFIG_TRACE_SAMPLE_EVERY_INVALID")
+			}
 		}
 	}
 	chains, ok := doc["chains"].([]any)

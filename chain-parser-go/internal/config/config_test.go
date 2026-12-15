@@ -23,6 +23,37 @@ func TestValidSingleFileAndInvalidYAML(t *testing.T) {
 		}
 	}
 }
+func TestTraceSampleEvery(t *testing.T) {
+	raw, err := os.ReadFile("../../config/config-test.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "sampling.yaml")
+	load := func(extra string) (*Snapshot, error) {
+		t.Helper()
+		data := strings.Replace(string(raw), `"logging": {`, `"logging": {`+extra, 1)
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return Load(path, "chain-parser-go")
+	}
+	for extra, want := range map[string]uint64{"": 100, `"trace_sample_every":1,`: 1, `"trace_sample_every":1000000,`: 1000000} {
+		s, err := load(extra)
+		if err != nil || s.Config.Logging.TraceInterval() != want {
+			t.Fatal(extra, err)
+		}
+		encoded, err := json.Marshal(s.Config.Logging)
+		if err != nil || strings.Contains(string(encoded), "trace_sample_every") != (extra != "") {
+			t.Fatal("sampling field presence changed", extra, err)
+		}
+	}
+	for _, bad := range []string{"0", "-1", "1000001", "1.0", "null", "true", `"1"`, `1,"TRACE_SAMPLE_EVERY":2`} {
+		if _, err := load(`"trace_sample_every":` + bad + ","); err == nil {
+			t.Fatal("accepted", bad)
+		}
+	}
+}
+
 func TestChainMaxStateAgeMS(t *testing.T) {
 	const fixture = "../../config/config-test.yaml"
 	original, err := Load(fixture, "chain-parser-go")

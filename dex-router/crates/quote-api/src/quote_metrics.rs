@@ -281,6 +281,7 @@ tokio::task_local! {
 // owner publishes a single accumulated sample per stage actually entered.
 struct Timings {
     metrics: Arc<Metrics>,
+    trace: Option<Arc<quote_trace::Trace>>,
     mode: Mode,
     nanos: [AtomicU64; STAGES.len()],
 }
@@ -300,6 +301,9 @@ impl Timings {
 
 impl Drop for Timings {
     fn drop(&mut self) {
+        if let Some(trace) = &self.trace {
+            trace.stages(STAGES.into_iter().zip(&self.nanos));
+        }
         for (nanos, histogram) in self.nanos.iter().zip(&self.series().stages) {
             let elapsed = nanos.load(Ordering::Relaxed);
             if elapsed != 0 {
@@ -358,6 +362,10 @@ impl Drop for Observation<'_> {
         let series = &self.metrics.modes.0[self.mode as usize];
         series.results[self.outcome as usize].fetch_add(1, Ordering::Relaxed);
         series.total.observe(elapsed);
+        quote_trace::outcome(
+            ["FAST", "VERIFIED", "INVALID"][self.mode as usize],
+            OUTCOMES[self.outcome as usize],
+        );
         if self.admitted {
             let counter = if self.outcome == Outcome::Success {
                 &self.metrics.succeeded
@@ -419,6 +427,7 @@ pub(super) async fn respond<'a, T: serde::de::DeserializeOwned, F: Future<Output
         Ok(value) => {
             let timing = Arc::new(Timings {
                 metrics: api.metrics.clone(),
+                trace: quote_trace::current(),
                 mode,
                 nanos: Default::default(),
             });
@@ -446,6 +455,7 @@ pub(super) async fn respond<'a, T: serde::de::DeserializeOwned, F: Future<Output
         }
         Ok(Json(value)) => {
             api.metrics.quality.observe(value);
+            quote_trace::success(value);
             Outcome::Success
         }
     };
@@ -462,6 +472,7 @@ mod tests {
         let start = |mode| {
             Arc::new(Timings {
                 metrics: metrics.clone(),
+                trace: None,
                 mode,
                 nanos: Default::default(),
             })

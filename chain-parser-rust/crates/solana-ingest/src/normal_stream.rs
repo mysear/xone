@@ -669,6 +669,7 @@ impl Parser {
                 });
             }
             let defer_expired_replay = sources.len() > 1 && !replay_peers_exhausted;
+            let mut trace = pipeline_trace::Attempt::new("yellowstone");
             let result = self
                 .stream_connection(
                     chain,
@@ -679,8 +680,12 @@ impl Parser {
                     defer_expired_replay,
                     &mut prewarmed,
                     (&mut order, source_index),
+                    &mut trace,
                 )
                 .await;
+            if let Err(error) = &result {
+                trace.failure(self, &chain.key, &error.0);
+            }
             if prewarmed.is_some() && result.as_ref().is_err_and(|e| e.0 == "STREAM_SCOPE_PREWARMED") && !*stop.borrow() {
                 try_replay = true;
                 continue;
@@ -875,6 +880,7 @@ impl Parser {
         defer_expired_replay: bool,
         next_connection: &mut Option<PrewarmedScope>,
         (order, source_index): (&mut bank_source_order::SourceOrder, usize),
+        trace: &mut pipeline_trace::Attempt,
     ) -> Result<()> {
         let mut first_qualification = Some(std::time::Instant::now());
         let prewarmed = next_connection.take();
@@ -1187,6 +1193,8 @@ impl Parser {
                 Ok::<_, xone_domain::Error>((assembler, (proof.parent.anchor.clone(), parent_state), scope_transition))
             };
             'receive_session: loop {
+                // Do not attribute a new transport or projection failure to the last frame.
+                trace.slot = None;
                 if *stop.borrow() {
                     return Ok(());
                 }
@@ -1381,6 +1389,7 @@ impl Parser {
                 });
                 // The only projector input comes from a durable live ACK.
                 let event = project_yellowstone(&record, limits)?;
+                trace.slot = event.bank().map(|bank| bank.slot);
                 session_payload_bytes = session_payload_bytes
                     .and_then(|n| n.checked_add(record.frame.protobuf.len() as u64));
                 if let YellowstoneEvent::Slot(notice) = &event {
@@ -1637,7 +1646,9 @@ impl Parser {
                                 match buffered_control_event(&captured, limits)? {
                                     Some(YellowstoneEvent::Heartbeat) => subscription.respond_to_ping(&captured)?,
                                     Some(YellowstoneEvent::Slot(slot)) if slot.status == SlotStatus::Finalized => {
+                                        trace.slot = Some(slot.bank.slot);
                                         remember_finalized_notice(&mut finalized_notices, &slot, max_notices)?;
+                                        trace.slot = Some(bank.slot);
                                         if slot.bank.slot > bank.slot {
                                             let boundary = *finalized_block_deadline.get_or_insert_with(|| {
                                                 tokio::time::Instant::now() + Duration::from_millis(cfg.idle_timeout_ms)
@@ -1711,6 +1722,7 @@ impl Parser {
                     self.stream_update(&chain.key, |s| s.phase = "ASSEMBLING_UNCERTAIN".into());
                 }
                 while let Some(committed) = a.commit_next()? {
+                    trace.bank(committed.bank.slot, &committed.blockhash);
                     let PendingBank { proof, receive_timestamp_ms } = proofs
                         .remove(&committed.bank)
                         .ok_or_else(|| err("BANK_MANIFEST_REQUIRED"))?;
@@ -1754,6 +1766,7 @@ impl Parser {
                             catalog_identity: identity.clone(),
                             scope_transition: None,
                         });
+                        trace.complete(self, &chain.key, false);
                         continue;
                     }
                     let finalized_witness = if cfg.finalized_witness_rpc_urls.is_empty() {
@@ -1866,6 +1879,7 @@ impl Parser {
                         self.stream_update(&chain.key, |s| {
                             s.phase = "AWAITING_STATIC_WINDOW".into();
                         });
+                        trace.complete(self, &chain.key, false);
                         continue;
                     }
                     let full=Arc::new(committed);
@@ -2037,6 +2051,7 @@ impl Parser {
                         s.receive_to_publish_ms = publish_timestamp_ms.checked_sub(receive_timestamp_ms);
                         s.catalog_identity = identity.clone();
                     });
+                    trace.complete(self, &chain.key, true);
                     if should_rotate {
                         rotation=Some(committed_wal);return Err(err("STREAM_WAL_SEGMENT_ROTATED"));
                     }
@@ -2070,6 +2085,8 @@ impl Parser {
             });
         }
         if let Err(error) = &result {
+            // WAL close or rotation may replace the original fork or block error.
+            trace.failure(self, &chain.key, &error.0);
             self.scope_timing.stream_failure(&chain.key, &error.0);
         }
         // Never open a replacement while the previous worker still owns RocksDB.

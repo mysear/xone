@@ -20,6 +20,8 @@ use xone_control::Postgres;
 use xone_domain::{err, BlockRef, Gap, HistoryGapArchiveRef, Result, Snapshot, SnapshotRef};
 use xone_kafka_transport::Unit;
 use xone_observability::{now_ms, Logger};
+#[path = "pipeline_trace.rs"]
+mod pipeline_trace;
 #[path = "normal_stream.rs"]
 mod normal_stream;
 #[path = "scope_prewarm.rs"]
@@ -546,9 +548,14 @@ impl Parser {
     }
     async fn reanchor_locked(&self, chain: &Chain, startup: bool) -> Result<()> {
         let mut failed_pool = None;
+        let mut trace = pipeline_trace::Attempt::new("baseline");
         let result = self
-            .recover_baseline(chain, startup, &mut failed_pool)
+            .recover_baseline(chain, startup, &mut failed_pool, &mut trace)
             .await;
+        match &result {
+            Ok(()) => trace.complete(self, &chain.key, true),
+            Err(error) => trace.failure(self, &chain.key, &error.0),
+        }
         if self.source_wals.contains_key(&chain.key) {
             let report = result.as_ref().err().map(|error| {
                 let configured = self
@@ -579,6 +586,7 @@ impl Parser {
         chain: &Chain,
         startup: bool,
         failed_pool: &mut Option<usize>,
+        trace: &mut pipeline_trace::Attempt,
     ) -> Result<()> {
         self.check_startup_open()?;
         if self.source.is_none() && self.config.config.yellowstone.contains_key(&chain.key) {
@@ -638,6 +646,7 @@ impl Parser {
             )
             .await?
         };
+        trace.baseline(&snapshot.reference.block, previous.as_ref());
         self.check_startup_open()?;
         deadline.check_attempt()?;
         snapshot.validate(&chain.owner_service, chain.assignment_version)?;
@@ -647,7 +656,7 @@ impl Parser {
         self.check_rpc_baseline(&snapshot, previous.as_ref().filter(|_| finalized), None)?;
         deadline.check_attempt()?;
         if let Some(pg) = authority {
-            self.confirm_rpc_takeover_anchor(
+            let confirmation = self.confirm_rpc_takeover_anchor(
                 pg,
                 chain,
                 &mut previous,
@@ -655,7 +664,9 @@ impl Parser {
                 deadline,
                 failed_pool,
             )
-            .await?;
+            .await;
+            trace.baseline(&snapshot.reference.block, previous.as_ref());
+            confirmation?;
         }
         // A new finalized snapshot does not establish the history between old anchors.
         // Reconciliation can commit a prepared snapshot with additional durable gaps.
