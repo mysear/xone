@@ -524,7 +524,177 @@ impl ReaderFence {
     }
 }
 
+// EndTxn can return before the committed end seen by a new reader catches
+// up to the published cursor. Recheck only this one-sided race; a missing
+// prefix, a regressing end, or excessive tail always requires a new anchor.
+fn startup_high(
+    offset: i64,
+    max_tail: usize,
+    (mut low, mut high): (i64, i64),
+    anchored_topic: Option<&str>,
+    mut recheck: impl FnMut(&str, Duration) -> Result<(i64, i64)>,
+) -> Result<i64> {
+    let mut delays = [5, 15, 30, 50].into_iter();
+    loop {
+        if low < 0 || low > high || offset < low || high.saturating_sub(offset) > max_tail as i64 {
+            return Err(err("KAFKA_REANCHOR_REQUIRED"));
+        }
+        if offset <= high {
+            return Ok(high);
+        }
+        let Some((id, delay)) = anchored_topic.zip(delays.next()) else {
+            return Err(err("KAFKA_REANCHOR_REQUIRED"));
+        };
+        let (next_low, next_high) = recheck(id, Duration::from_millis(delay))?;
+        if next_high < high || next_low < low {
+            return Err(err("KAFKA_REANCHOR_REQUIRED"));
+        }
+        (low, high) = (next_low, next_high);
+    }
+}
+
+fn reader_startup_high(
+    consumer: &BaseConsumer,
+    cursor: &Cursor,
+    max_tail: usize,
+    anchored_topic: Option<&str>,
+    deadline: Instant,
+    mut wait: impl FnMut(Duration),
+) -> Result<i64> {
+    let watermarks = || {
+        consumer
+            .fetch_watermarks(&cursor.topic, 0, Timeout::After(topic_remaining(deadline)?))
+            .map_err(|_| err("KAFKA_WATERMARKS"))
+    };
+    startup_high(
+        cursor.offset,
+        max_tail,
+        watermarks()?,
+        anchored_topic,
+        |id, delay| {
+            if deadline.saturating_duration_since(Instant::now()) <= delay {
+                return Err(err("KAFKA_REANCHOR_REQUIRED"));
+            }
+            wait(delay);
+            topic_identity::verify(
+                consumer.client(),
+                &cursor.topic,
+                id,
+                topic_remaining(deadline)?,
+            )?;
+            watermarks()
+        },
+    )
+}
+
+#[test]
+fn startup_high_only_waits_for_a_lagging_bound_committed_end() {
+    let mut observations = [(0, 0), (0, 4)].into_iter();
+    let high = startup_high(3, 8, (0, 0), Some("bound"), |id, _| {
+        assert_eq!(id, "bound");
+        Ok(observations.next().unwrap())
+    });
+    assert_eq!(high.unwrap(), 4);
+    assert_eq!(observations.next(), None);
+    let never = |_: &str, _: Duration| -> Result<(i64, i64)> { panic!("unexpected recheck") };
+    assert_eq!(startup_high(3, 8, (0, 3), Some("bound"), never).unwrap(), 3);
+    assert!(startup_high(3, 8, (0, 0), None, never).is_err());
+    assert!(startup_high(3, 8, (4, 4), Some("bound"), never).is_err());
+    assert!(startup_high(3, 8, (0, 12), Some("bound"), never).is_err());
+    for invalid in [(4, 4), (0, 12), (0, 1), (2, 1)] {
+        assert!(startup_high(3, 8, (0, 2), Some("bound"), |_, _| Ok(invalid)).is_err());
+    }
+    let mut total = Duration::ZERO;
+    assert!(startup_high(3, 8, (0, 0), Some("bound"), |_, delay| {
+        total += delay;
+        Ok((0, 0))
+    })
+    .is_err());
+    assert_eq!(total, Duration::from_millis(100));
+    for failure in ["KAFKA_TOPIC_ID_CHANGED", "KAFKA_TOPIC_ID_DEADLINE"] {
+        let result = startup_high(3, 8, (0, 0), Some("bound"), |_, _| Err(err(failure)));
+        assert_eq!(result.unwrap_err().0, failure);
+    }
+}
+
+#[cfg(all(test, feature = "external-authority-tests"))]
+mod startup_tests;
+
 impl Reader {
+    /// Only an independently attested cold checkpoint may bridge a lagging
+    /// committed end. Resuming a local cursor must not accept replacement
+    /// records at the same offsets after truncation on the same topic UUID.
+    pub fn open_cold_checkpoint(
+        connection: &BrokerConnection,
+        group: &str,
+        boot: &Bootstrap,
+        max_bytes: usize,
+        max_tail: usize,
+        timeout: Duration,
+        expected_topic_id: Option<&str>,
+    ) -> Result<Self> {
+        if boot.snapshot.reference.journal_seq == 0 || boot.cursor.offset < 1 {
+            return Err(err("JOURNAL_CURSOR_INVALID"));
+        }
+        if let Some(id) = expected_topic_id {
+            topic_identity::validate(id)?;
+        }
+        let deadline = topic_deadline(timeout)?;
+        let reader = Self::open_for_fence(
+            connection,
+            group,
+            &boot.cursor,
+            ReaderFence::Anchored(boot.snapshot.reference.clone()),
+            max_bytes,
+            max_tail,
+            topic_remaining(deadline)?,
+            expected_topic_id,
+            true,
+        )?;
+        reader.attest_checkpoint(
+            connection,
+            boot,
+            max_bytes,
+            max_tail,
+            topic_remaining(deadline)?,
+        )?;
+        Ok(reader)
+    }
+
+    pub fn attest_checkpoint(
+        &self,
+        connection: &BrokerConnection,
+        boot: &Bootstrap,
+        max_bytes: usize,
+        max_tail: usize,
+        timeout: Duration,
+    ) -> Result<()> {
+        if self.cursor() != boot.cursor || self.reference() != Some(&boot.snapshot.reference) {
+            return Err(err("KAFKA_CHECKPOINT_CURSOR_MISMATCH"));
+        }
+        let Some(topic_id) = self.topic_id() else {
+            // Legacy development brokers never qualify for a watermark wait.
+            return Ok(());
+        };
+        let unit = consumer_checkpoint_at_with_expected_topic_id(
+            connection,
+            &boot.cursor,
+            max_bytes,
+            max_tail,
+            timeout,
+            topic_id,
+        )?;
+        if unit.snapshot != boot.snapshot
+            || !matches!(
+                unit.kind.as_str(),
+                "ONLINE_BASELINE_COMMIT" | "BLOCK_COMMIT" | "REORG_COMMIT"
+            )
+        {
+            return Err(err("KAFKA_CHECKPOINT_SNAPSHOT_UNATTESTED"));
+        }
+        Ok(())
+    }
+
     /// Read a replica's journal from its already qualified snapshot and cursor.
     pub fn open(
         brokers: &[String],
@@ -606,6 +776,7 @@ impl Reader {
             max_tail,
             timeout,
             expected_topic_id,
+            false,
         )
     }
 
@@ -632,6 +803,7 @@ impl Reader {
             max_tail,
             timeout,
             None,
+            false,
         )
     }
 
@@ -653,6 +825,7 @@ impl Reader {
             max_tail,
             timeout,
             None,
+            false,
         )
     }
 
@@ -665,6 +838,7 @@ impl Reader {
         max_tail: usize,
         timeout: Duration,
         expected_topic_id: Option<&str>,
+        cold_checkpoint: bool,
     ) -> Result<Self> {
         if cursor.partition != 0 || cursor.offset < 0 {
             return Err(err("JOURNAL_CURSOR_INVALID"));
@@ -701,12 +875,14 @@ impl Reader {
         if topic_id.is_none() {
             validate_topic(consumer.client(), &cursor.topic, topic_remaining(deadline)?)?;
         }
-        let (low, high) = consumer
-            .fetch_watermarks(&cursor.topic, 0, Timeout::After(topic_remaining(deadline)?))
-            .map_err(|_| err("KAFKA_WATERMARKS"))?;
-        if cursor.offset < low || cursor.offset > high || high - cursor.offset > max_tail as i64 {
-            return Err(err("KAFKA_REANCHOR_REQUIRED"));
-        }
+        let high = reader_startup_high(
+            &consumer,
+            cursor,
+            max_tail,
+            topic_id.as_deref().filter(|_| cold_checkpoint),
+            deadline,
+            std::thread::sleep,
+        )?;
         let mut assignment = TopicPartitionList::new();
         assignment
             .add_partition_offset(&cursor.topic, 0, Offset::Offset(cursor.offset))

@@ -401,8 +401,15 @@ async fn remote_checkpoint_normal_router_cold_restore_and_quote_with_actual_kafk
         config.chains.retain(|c| c.key == "evm:31337");
         config.journal.transport = "kafka".into();
         config.journal.kafka.brokers = vec![broker];
+        config.logging.level = "debug".into();
     }
+    // sync_sources deliberately hides errors from a failed recovery source.
+    // Preserve the reason in the real-broker test log if the chain stays down.
+    f.api.logger = xone_observability::Logger::new(&f.api.config);
+    assert!(f.api.replica.view("evm:31337").is_err());
+    assert!(f.api.applied_cursors.lock().unwrap().is_empty());
     f.api.sync_sources().await;
+    f.api.logger.flush();
     assert_eq!(
         f.api.replica.view("evm:31337").unwrap().reference,
         boot.snapshot.reference
@@ -417,7 +424,14 @@ async fn remote_checkpoint_normal_router_cold_restore_and_quote_with_actual_kafk
             .1,
         boot.cursor
     );
-    assert_eq!(f.state.lock().unwrap().catalog_reads, 2);
+    {
+        let capture = f.state.lock().unwrap();
+        assert_eq!(capture.catalog_reads, 2);
+        assert!(!capture
+            .requests
+            .iter()
+            .any(|path| path.ends_with("/bootstrap")));
+    }
     use tower::ServiceExt;
     let request = QuoteRequest {
         chain_key: "evm:31337".into(),
@@ -433,40 +447,80 @@ async fn remote_checkpoint_normal_router_cold_restore_and_quote_with_actual_kafk
         constraints: None,
     };
     let token = f.api.config.token.clone();
-    let response = f
-        .api
-        .handler()
-        .oneshot(
-            axum::http::Request::builder()
-                .method("POST")
-                .uri("/v1/quote")
-                .header("authorization", format!("Bearer {token}"))
-                .header("content-type", "application/json")
-                .body(Body::from(serde_json::to_vec(&request).unwrap()))
+    let submit = || async {
+        let response = f
+            .api
+            .handler()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/v1/quote")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&request).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
                 .unwrap(),
         )
-        .await
         .unwrap();
-    let status = response.status();
-    let quote: Value = serde_json::from_slice(
-        &axum::body::to_bytes(response.into_body(), 1 << 20)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(status, StatusCode::OK, "{quote}");
-    if let Ok(directory) = std::env::var("XONE_REMOTE_CHECKPOINT_OUTPUT") {
-        std::fs::create_dir_all(&directory).unwrap();
-        std::fs::write(std::path::Path::new(&directory).join("kafka-cold-recovery.json"),serde_json::to_vec_pretty(&json!({"snapshot_ref":boot.snapshot.reference,"cursor":boot.cursor,"quote":quote,"requests":f.state.lock().unwrap().requests,"owner_bootstrap_used":false,"empty_router_memory_at_start":true,"verification_scope":"LOCAL_API_REAL_KAFKA_CONFIGURED_HTTP_OBJECTS"})).unwrap()).unwrap();
-    }
-    assert_eq!(
-        quote["snapshotRef"]["journal_seq"],
-        json!(boot.snapshot.reference.journal_seq)
-    );
+        (status, body)
+    };
+    let check_quote = |(status, quote): (StatusCode, Value)| {
+        assert_eq!(status, StatusCode::OK, "{quote}");
+        assert_eq!(quote["snapshotRef"], json!(boot.snapshot.reference));
+        assert_eq!(quote["consumedIn"], "1000");
+        assert_eq!(quote["grossBuyAmount"], "996");
+        quote
+    };
+    let quote = check_quote(submit().await);
+    let requests = f.state.lock().unwrap().requests.clone();
+    let first = f.api.replica.view("evm:31337").unwrap();
+    let topic_id = f.api.kafka_topic_id("evm:31337").unwrap().unwrap();
+
     f.state.lock().unwrap().mode = "corrupt".into();
     f.api.replica.suspend("evm:31337");
     f.api.readers.lock().unwrap().clear();
     f.api.applied_cursors.lock().unwrap().clear();
     f.api.sync_sources().await;
     assert!(f.api.replica.view("evm:31337").is_err());
+    assert!(f.api.applied_cursors.lock().unwrap().is_empty());
+    assert!(f.api.readers.lock().unwrap().is_empty());
+    let (status, denied) = submit().await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{denied}");
+    assert_eq!(denied["error"], "CHAIN_NOT_READY");
+    assert!(denied.get("routes").is_none());
+
+    // Requalify the identical checkpoint. The suspended handle must stay
+    // invalid even after a fresh view was installed for the same generation.
+    f.state.lock().unwrap().mode.clear();
+    f.api.sync_sources().await;
+    assert!(!first.is_valid());
+    assert_eq!(
+        f.api.kafka_topic_id("evm:31337").unwrap().unwrap(),
+        topic_id
+    );
+    assert_eq!(
+        f.api.applied_cursors.lock().unwrap().get("evm:31337"),
+        Some(&(boot.snapshot.reference.clone(), boot.cursor.clone()))
+    );
+    check_quote(submit().await);
+    if let Ok(directory) = std::env::var("XONE_REMOTE_CHECKPOINT_OUTPUT") {
+        std::fs::create_dir_all(&directory).unwrap();
+        let evidence = json!({
+            "snapshot_ref": boot.snapshot.reference, "cursor": boot.cursor, "quote": quote,
+            "requests": requests, "owner_bootstrap_used": false, "empty_router_memory_at_start": true,
+            "verification_scope": "LOCAL_API_REAL_KAFKA_CONFIGURED_HTTP_OBJECTS",
+        });
+        std::fs::write(
+            std::path::Path::new(&directory).join("kafka-cold-recovery.json"),
+            serde_json::to_vec_pretty(&evidence).unwrap(),
+        )
+        .unwrap();
+    }
 }

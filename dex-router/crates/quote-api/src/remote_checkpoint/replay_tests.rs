@@ -505,10 +505,10 @@ async fn older_remote_checkpoint_replays_actual_kafka_privately_then_publishes_o
     )
     .unwrap();
     assert_eq!(status, axum::http::StatusCode::OK, "{quote}");
-    assert_eq!(
-        quote["snapshotRef"]["journal_seq"],
-        json!(final_snapshot.reference.journal_seq)
-    );
+    assert_eq!(quote["snapshotRef"], json!(final_snapshot.reference));
+    assert_eq!(quote["consumedIn"], "1000");
+    // The replayed reserve change must affect the integer quote (996 at base).
+    assert_eq!(quote["grossBuyAmount"], "995");
     if let Ok(directory) = std::env::var("XONE_REMOTE_CHECKPOINT_OUTPUT") {
         std::fs::create_dir_all(&directory).unwrap();
         std::fs::write(std::path::Path::new(&directory).join("bounded-kafka-replay.json"),serde_json::to_vec_pretty(&json!({"checkpoint_ref":base.snapshot.reference,"checkpoint_cursor":base.cursor,"target_ref":final_snapshot.reference,"target_cursor":target,"quote":quote,"store":store_base,"checks":["private_stage_no_public_view","revoked_final_catalog_rejected","partial_unit_boundary_rejected","normal_sync_and_http_quote"]})).unwrap()).unwrap();

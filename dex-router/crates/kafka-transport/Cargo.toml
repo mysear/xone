@@ -3,6 +3,9 @@ name = "xone-kafka-transport"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+[features]
+external-authority-tests = []
+
 [dependencies]
 xone-domain = { path = "../domain" }
 serde.workspace = true

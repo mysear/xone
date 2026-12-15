@@ -215,17 +215,30 @@ fn align_kafka_checkpoint(
     let kafka = &cfg.config.journal.kafka;
     let timeout = Duration::from_millis(cfg.config.journal.request_timeout_ms);
     let deadline = Instant::now() + timeout;
-    let reader = open_kafka_reader(
-        cfg,
-        chain,
-        &boot.cursor,
-        &boot.snapshot.reference,
-        expected_topic_id,
-        timeout,
-    )?;
-    if !from_applied || expected_topic_id.is_none() {
-        attest_kafka_snapshot(cfg, &boot, &reader, deadline)?;
-    }
+    let reader = if from_applied {
+        let reader = open_kafka_reader(
+            cfg,
+            chain,
+            &boot.cursor,
+            &boot.snapshot.reference,
+            expected_topic_id,
+            timeout,
+        )?;
+        if expected_topic_id.is_none() {
+            attest_kafka_snapshot(cfg, &boot, &reader, deadline)?;
+        }
+        reader
+    } else {
+        Reader::open_cold_checkpoint(
+            &kafka.connection(&cfg.root)?,
+            &format!("quote.{}.{}", chain, kafka.replica_id),
+            &boot,
+            cfg.config.journal.max_payload_bytes,
+            kafka.max_tail_records,
+            kafka_recovery_remaining(deadline)?,
+            expected_topic_id,
+        )?
+    };
     align_kafka_reader(cfg, chain, boot, reader, deadline, kafka.max_tail_records)
 }
 
@@ -277,28 +290,14 @@ fn attest_kafka_snapshot(
     reader: &Reader,
     deadline: Instant,
 ) -> Result<()> {
-    let Some(topic_id) = reader.topic_id() else {
-        // Compatibility for the explicitly allowed old development broker.
-        return Ok(());
-    };
     let journal = &cfg.config.journal;
-    let unit = xone_kafka_transport::consumer_checkpoint_at_with_expected_topic_id(
+    reader.attest_checkpoint(
         &journal.kafka.connection(&cfg.root)?,
-        &boot.cursor,
+        boot,
         journal.max_payload_bytes,
         journal.kafka.max_tail_records,
         kafka_recovery_remaining(deadline)?,
-        topic_id,
-    )?;
-    if unit.snapshot != boot.snapshot
-        || !matches!(
-            unit.kind.as_str(),
-            "ONLINE_BASELINE_COMMIT" | "BLOCK_COMMIT" | "REORG_COMMIT"
-        )
-    {
-        return Err(err("KAFKA_CHECKPOINT_SNAPSHOT_UNATTESTED"));
-    }
-    Ok(())
+    )
 }
 
 fn align_kafka_reader(
