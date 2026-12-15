@@ -110,3 +110,11 @@ opt-level = 3
 
 [profile.test.package.sha2]
 opt-level = 3
+
+# Optional standalone worker build to reduce bytes hashed per simulation.
+[profile.evm-worker-size]
+inherits = "release"
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
