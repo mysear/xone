@@ -1074,6 +1074,26 @@ python3.11 -B integration/tools/acceptance/shared_update_resources.py "$OUT" \
 
 `state_age_ms` 按逐条报价日志时间减对应区块时间统计。历史窗口的年龄包含归档至回放之间的时间，不能据此判断实时新鲜度。`actual_overlap.steps` 分别报告两次推进至主副本观察到消费完成的时长，按链核对有样本的重叠请求。`recovery.rebuild_start_to_wave_end_ns` 从开始重建计至重建副本完成首批请求，期间还包含主副本的一批恢复报价。
 
+八链回放仅给临时 Router 设置每分钟 10,000 次请求的本地额度，报告记录 `router_requests_per_minute`。该配置也将八链时每链报价缓存容量从 125 提高到 1,250。触发限流时直接失败。Solana 固定 Bank 的四个原生参考在启动时计算，按同一案例和请求复用。各批仍通过 HTTP 获取并核对报价。`native_startup_elapsed_ns` 是启动时的参考计算耗时，不能按请求累加。
+
+为上面的 `shared_update_replay.py` 增加 `--pebble`，可在初始、两次更新稳定后和重建后采集七条 EVM 链的在线状态库指标。普通构建保留 Pebble 默认参数。先运行以下第一条命令复核普通构建的报告。
+
+```sh
+python3.11 -B integration/tools/acceptance/shared_update_pebble.py "$OUT" --output "$OUT/pebble.json"
+
+replay=$(mktemp -d)
+mkdir "$replay/events"
+(cd chain-parser-go && go build -trimpath -tags=xone_compaction_replay -o "$replay/chain-parser-go" ./cmd/chain-parser)
+```
+
+压缩对照使用新的 `OUT`，将 `PARSER` 指向 `"$replay/chain-parser-go"`，设置 `export XONE_COMPACTION_REPLAY_DIR="$replay/events"` 后重新运行带 `--pebble` 的八链回放。仅此测试构建对临时新库使用 64 KiB 内存表和 L0 压缩阈值 1。它保留正常的区块写入，在关闭时按链保存 Pebble 的压缩事件。随后运行以下命令。
+
+```sh
+python3.11 -B integration/tools/acceptance/shared_update_pebble.py "$OUT" \
+  --events "$replay/events" --output "$OUT/pebble.json"
+unset XONE_COMPACTION_REPLAY_DIR
+```
+
 `public-evm-window-test` 默认从 BNB Smart Chain 主网采集正常 Go owner 的启动快照和至少三个连续提交。验收检查同一 generation 内的父块、journal 序号和完整池状态，在第二个公开端点复核首末池状态。封存的 finalized 响应提供首末区块锚点。离线阶段用两个只读本地回放端点按编号解码，在空 Pebble 目录重建 journal，核对两份完整快照、每条记录的编号和状态摘要，以及包含交易事实的 staging 摘要。构建后可用 `python3 -B integration/tools/acceptance/public_evm_window.py --chain polygon --commits 3` 复验其他指定主网。结果记录区块与完整截面摘要，命令退出时清理本次归档和临时库。
 
 <a id="bsc-parlia-finality"></a>

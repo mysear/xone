@@ -27,6 +27,27 @@ def estimate_request_hash(request):
         verification=request['verification'], amounts=amounts)])
 
 
+def _startup_native(fixture, catalog):
+    """Pin the three additional executions to this single fixed Bank instance."""
+    references = {}
+    for forward, exact_out in ((False, False), (True, True), (False, True)):
+        request = bank.quote_grid_request(fixture.manifest['pool'], forward, exact_out)
+        start = time.monotonic_ns()
+        native = bank.run_native(fixture.manifest, amount=int(request['maxSellAmount' if exact_out else 'sellAmount']),
+                                 a_to_b=forward, exact_out=int(request['buyAmount']) if exact_out else None,
+                                 catalog=catalog)
+        elapsed = time.monotonic_ns() - start
+        require(native['controlled_net_recipient_verified'] is True, 'shared-solana-native-execution')
+        references[canonical(request)] = native, elapsed
+
+    def lookup(current, source, request):
+        key = canonical(request)
+        require(current is fixture and source == catalog and key in references, 'shared-solana-native-case')
+        return references[key]
+
+    return lookup
+
+
 def _summary(cell):
     """Only export checked public identities, quantities and request timings."""
     request, bound = cell['request'], cell['bound']
@@ -45,15 +66,14 @@ def _summary(cell):
         graph_version=quote['graphVersion'], protocol_view_ids=quote['protocolViewIds'],
         search_policy_hash=quote['searchPolicyHash'], amount_in=quote['consumedIn'],
         amount_out=quote['grossBuyAmount'], native_amount_in=sold, native_amount_out=bought,
-        native_elapsed_ns=cell['native_elapsed_ns'],
-        native_verified_at_startup=request['kind'] == 'EXACT_IN' and path['edges'][0]['zero_for_one'],
+        native_startup_elapsed_ns=cell['native_startup_elapsed_ns'], native_verified_at_startup=True,
         estimate_sha256=cell['response']['body_sha256'], **cell['response']['timing'],
         bound=dict(quote_sha256=bound['response']['body_sha256'], evidence_sha256=bound['evidence']['body_sha256'],
                    **bound['response']['timing']))
 
 
 class SolanaCase:
-    def __init__(self, fixture, native, process, chain, url, token, forward_elapsed_ns):
+    def __init__(self, fixture, native, process, chain, url, token, forward_elapsed_ns, startup_native):
         self.fixture, self.native = fixture, native
         self.process, self.pid = process, process.pid
         self.chain, self.url, self._token = chain, url, token
@@ -61,6 +81,7 @@ class SolanaCase:
         self._views = {}
         self._prior_quotes = {}
         self.forward_elapsed_ns = forward_elapsed_ns
+        self._startup_native = startup_native
 
     def _snapshot(self, router, router_pid):
         require(self.process.poll() is None, 'shared-solana-parser-exited')
@@ -136,7 +157,7 @@ class SolanaCase:
         grid = bank.quote_grid_rows(self.fixture, baseline, self.native, CATALOG, status=status,
                                     bound_grid=True, profile='solana_joint', router_url=router,
                                     token=self._token, quote_http=timed_quote, forward_elapsed_ns=self.forward_elapsed_ns,
-                                    prior_quotes=prior_quotes)
+                                    prior_quotes=prior_quotes, startup_native=self._startup_native)
         rows = [_summary(cell) for group in grid.values() for cell in group]
         require(self._snapshot(router, router_pid) is not None, 'shared-solana-lost-after-quotes')
         with self.fixture.lock:
@@ -161,6 +182,7 @@ def solana_case(binary, label, root, out, token):
     start = time.monotonic_ns()
     bank.verify_saved_execution(fixture.manifest, native, catalog=CATALOG)
     forward_elapsed_ns = time.monotonic_ns() - start
+    startup_native = _startup_native(fixture, CATALOG)
     with ExitStack() as stack:
         directory = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=root, prefix='solana-'))).resolve()
         server = fixture.serve()
@@ -175,7 +197,7 @@ def solana_case(binary, label, root, out, token):
                                 stdout=log, stderr=subprocess.STDOUT)
         try:
             yield SolanaCase(fixture, native, proc, configs['router']['chains'][0], f'http://127.0.0.1:{port}',
-                             token, forward_elapsed_ns)
+                             token, forward_elapsed_ns, startup_native)
             require(proc.poll() is None, 'shared-solana-parser-exited')
         finally:
             if proc.poll() is None:

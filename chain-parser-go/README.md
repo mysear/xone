@@ -24,6 +24,8 @@ Make会使用本项目锁文件。`make check`包含格式、静态检查、测�
 
 公开诊断：GET /health/live、/health/startup、/health/ready、/metrics。配置了 `api.auth_token` 时，内部接口要求 Authorization: Bearer 凭据。可选凭据通过 `api.auth_token` 显式配置；为空时不启用该认证，不生成开发凭据文件。
 
+`GET /metrics` 按 `chain` 标签报告在线状态库的 Pebble 统计。`xone_pebble_wal_written_bytes_total` 为累计写入量，`xone_pebble_wal_disk_bytes` 包括在用和待清理的 WAL 文件，`xone_pebble_disk_bytes` 是 Pebble 估算的总占用。`xone_pebble_flushes_total` 与 `xone_pebble_compactions_total` 分别统计刷盘与压缩次数，同时输出 `xone_pebble_flushes_in_progress` 和 `xone_pebble_compactions_in_progress`。`xone_pebble_compaction_seconds_total` 包含进行中压缩已用的时间，`xone_pebble_compaction_debt_bytes` 是估计待压缩量。累计指标按本次打开的库计数。暂停报价期间仍可采样，库关闭后不再输出。
+
 GET /internal/chains/{chain}/baseline、/status、/journal?after={seq} 提供owner池状态和版本；链ID包含冒号，例如 evm:1。历史与在线namespace分离；本地旧cursor不能直接使服务ready。解析服务不生成路由/用户兑换量。
 
 `GET /internal/chains/{chain}/source-status` 的 `recovery` 在当前范围合格时提供 `baseline_source`、`baseline_age_ms` 和 `bounded_tail_bytes`。正常 owner 从链上固定块读取，来源为 `CURRENT_CHAIN_STATE`。测试注入的快照标为 `INJECTED_SNAPSHOT`。基线年龄从该代基线区块时间算起，后续增量只更新在线状态年龄。发布锚点与基线相同时，追赶增量为零。完整账户载荷、历史回补和写入前恢复日志游标的读取均不计入。对应指标为 `xone_baseline_source_info`、`xone_baseline_age_seconds`、`xone_bounded_tail_bytes`，在授权过期、停用或范围不匹配时隐藏。

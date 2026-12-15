@@ -94,9 +94,13 @@ def inputs(reports, dual_chain=None):
 
 @contextmanager
 def service(binary, name, chains, root, out, token, parser=None, *, instance=None, solana=None, solana_url=None,
-            debug=False):
+            debug=False, requests_per_minute=None):
     directory = root / name
     cfg = config_for(name, directory, token, free_port())
+    if requests_per_minute is not None:
+        require(name == 'dex-router' and type(requests_per_minute) is int and requests_per_minute > 0,
+                'SHARED_ROUTER_RATE_LIMIT')
+        cfg['api']['requests_per_minute'] = requests_per_minute
     if debug:
         cfg['logging']['level'] = 'debug'
     cfg['service']['mode'] = 'rpc'

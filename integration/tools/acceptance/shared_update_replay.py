@@ -18,6 +18,7 @@ from shared_solana_case import solana_case
 
 
 MOVING = ('evm:8453', 'evm:56')
+ROUTER_REQUESTS_PER_MINUTE = 10000
 
 
 def digest(path):
@@ -69,7 +70,14 @@ def verify_step(observations, blocks, stage, step):
 def run(args, cases):
     from shared_update_active import Active
     token = secrets.token_urlsafe(32)
-    report = dict(waves=[], logs={}, advances_ns=[], consumed_ns=[], solana_case=args.solana_case, debug=args.debug)
+    report = dict(waves=[], logs={}, advances_ns=[], consumed_ns=[], solana_case=args.solana_case, debug=args.debug,
+                  router_requests_per_minute=ROUTER_REQUESTS_PER_MINUTE)
+
+    def sample(phase):
+        if args.pebble:
+            from shared_update_pebble import collect
+            report.setdefault('pebble', []).append(collect(parser, phase))
+
     with ExitStack() as stack:
         active = Active(stack, args)
         chains = list(active.chains)
@@ -107,7 +115,8 @@ def run(args, cases):
             require(not any(state.iterdir()) and all(state.name != row['state_directory']
                     for row in report['logs'].values()), 'UPDATE_REUSED_STATE')
             router, proc = lifetime.enter_context(service(args.router, 'dex-router', targets, state, out, token,
-                                                         parser, instance=name, solana=bank, debug=args.debug))
+                                                         parser, instance=name, solana=bank, debug=args.debug,
+                                                         requests_per_minute=ROUTER_REQUESTS_PER_MINUTE))
             require(proc.pid not in {p.pid for _, p in routers.values()}, 'UPDATE_REUSED_PID')
             routers[name] = (router, proc)
             report['logs'][name] = dict(path=str((out / 'dex-router.log').relative_to(args.out)),
@@ -169,16 +178,19 @@ def run(args, cases):
             start(original, 'original')
             wait()
             replica_match(batch('primary', 'initial', 0), batch('original', 'initial', 0), 'initial', scope)
+            sample('initial')
         require(routers['original'][1].poll() is not None, 'UPDATE_ORIGINAL_STILL_RUNNING')
         report['stopped_ns'] = time.monotonic_ns()
         try:
             for step in (1, 2):
                 update(step, batch, active, wait, report, waiter)
+                sample(f'stable_{step}')
         finally:
             cancelled.set()
         report['rebuilt_ns'] = time.monotonic_ns()
         start(stack, 'rebuilt')
         replica_match(batch('primary', 'restored', 2), batch('rebuilt', 'restored', 2), 'restored', scope)
+        sample('restored')
     report['active'] = active.finish()
     for case in fixed.values():
         trace = case['source'].trace
@@ -196,6 +208,7 @@ def main():
         cli.add_argument('--' + name, type=Path, required=True)
     cli.add_argument('--solana-case', choices=('cpmm', 'clmm', 'orca'), required=True)
     cli.add_argument('--debug', action='store_true', help='enable Go and Router source diagnostics')
+    cli.add_argument('--pebble', action='store_true', help='sample Go parser storage metrics after each stable phase')
     for name in ('bsc-sha256', 'word-sha256'):
         cli.add_argument('--' + name, required=True)
     args = cli.parse_args()

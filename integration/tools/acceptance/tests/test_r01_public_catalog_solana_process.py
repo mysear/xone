@@ -1096,6 +1096,42 @@ class QuoteGridTests(unittest.TestCase):
             self.assertEqual([(call.kwargs['a_to_b'], call.kwargs['exact_out']) for call in replay.call_args_list],
                              [(False, None), (True, 15000), (False, 15000)])
 
+    def test_shared_bank_reuses_only_local_native_executions(self):
+        import shared_solana_case as shared
+
+        responses = [r['response'] for group in self.rows.values() for r in group]
+        with patch.object(process, 'run_native', return_value=self.native) as execute, \
+                patch('solana_bound_grid.check_bound_cell') as bound:
+            lookup = shared._startup_native(self.fixture, shared.CATALOG)
+            self.assertEqual([(c.kwargs['a_to_b'], c.kwargs['exact_out']) for c in execute.call_args_list],
+                             [(False, None), (True, 15000), (False, 15000)])
+            request = self.rows['address_free_quotes'][1]['request']
+            for fixture, req in [(copy.deepcopy(self.fixture), request), (self.fixture, dict(request, sellAmount='1'))]:
+                with self.assertRaisesRegex(VerificationError, 'shared-solana-native-case'):
+                    lookup(fixture, shared.CATALOG, req)
+
+            def wave(replies):
+                return process.quote_grid_rows(self.fixture, self.baseline, self.native, shared.CATALOG,
+                                               status=self.status, bound_grid=True, profile='solana_joint',
+                                               router_url='router', quote_http=MagicMock(side_effect=replies),
+                                               startup_native=lookup, forward_elapsed_ns=7)
+
+            first = wave(responses)
+            second = wave(responses)
+            self.assertEqual(bound.call_count, 8)
+            for group in first:
+                for a, b in zip(first[group], second[group]):
+                    self.assertEqual(a['native_startup_elapsed_ns'], b['native_startup_elapsed_ns'])
+                    self.assertNotIn('native_elapsed_ns', b)
+            for change in [dict(quoteViewId='bad'), dict(grossBuyAmount='14999')]:
+                bad = self.http(dict(responses[1]['body'], **change))
+                with self.assertRaises(VerificationError):
+                    wave([responses[0], bad])
+            bound.side_effect = VerificationError('bound-mismatch')
+            with self.assertRaisesRegex(VerificationError, 'bound-mismatch'):
+                wave(responses)
+            self.assertEqual(execute.call_count, 3)
+
     def test_rechecks_raw_http_inventory_and_native_execution(self):
         self.verify(self.rows)
         for change in (lambda pair: pair.pop(), lambda pair: pair.reverse(),

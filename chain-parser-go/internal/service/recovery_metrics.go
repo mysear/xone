@@ -13,6 +13,28 @@ import (
 	"xone/chain-parser-go/internal/domain"
 )
 
+// These are per-open online stores, independent of chain readiness. Snapshot
+// each store before writing so a slow scrape cannot hold a reducer lock.
+func (s *Service) writeStorageMetrics(w io.Writer) {
+	for chain, store := range s.stores {
+		if s.closed.Load() {
+			return
+		}
+		m, ok := store.StorageMetrics()
+		if !ok {
+			continue
+		}
+		fmt.Fprintf(w, "xone_pebble_wal_written_bytes_total{chain=%q} %d\nxone_pebble_wal_disk_bytes{chain=%q} %d\nxone_pebble_disk_bytes{chain=%q} %d\n",
+			chain, m.WALBytesWritten, chain, m.WALDiskBytes, chain, m.DiskBytes)
+		fmt.Fprintf(w, "xone_pebble_flushes_total{chain=%q} %d\nxone_pebble_flushes_in_progress{chain=%q} %d\n",
+			chain, m.FlushCount, chain, m.FlushInProgress)
+		fmt.Fprintf(w, "xone_pebble_compactions_total{chain=%q} %d\nxone_pebble_compactions_in_progress{chain=%q} %d\n",
+			chain, m.CompactionCount, chain, m.CompactionInProgress)
+		fmt.Fprintf(w, "xone_pebble_compaction_seconds_total{chain=%q} %.9f\nxone_pebble_compaction_debt_bytes{chain=%q} %d\n",
+			chain, m.CompactionDuration.Seconds(), chain, m.CompactionDebtBytes)
+	}
+}
+
 func (s *Service) writeHistoryMetrics(ctx context.Context, w io.Writer) {
 	s.historyMu.Lock()
 	runtimes := make(map[string]*HistoryRuntime, len(s.historyRuntime))

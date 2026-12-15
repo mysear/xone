@@ -19,7 +19,7 @@ type Store struct {
 	failed            bool
 	commitFault       func(*pebble.Batch) error // test-only ambiguous I/O injection
 	mu                sync.RWMutex
-	db                *pebble.DB
+	db                *onlineDB
 	owner             string
 	assignment        uint64
 	window            uint64
@@ -36,7 +36,7 @@ func Open(path, owner string, assignment, window uint64) (*Store, error) {
 	return OpenWithLogger(path, owner, assignment, window, nil)
 }
 func OpenWithLogger(path, owner string, assignment, window uint64, logger pebble.Logger) (*Store, error) {
-	db, e := pebble.Open(filepath.Clean(path), &pebble.Options{Logger: logger})
+	db, e := openOnlineDB(filepath.Clean(path), logger)
 	if e != nil {
 		return nil, e
 	}

@@ -98,7 +98,7 @@ class CaseTests(unittest.TestCase):
         fixture = SimpleNamespace(slot=123, block=dict(blockhash='hash'), label='cpmm',
                                   manifest=dict(pool=dict(mint_a='a', mint_b='b')),
                                   lock=Lock(), trace=[dict(error=None)])
-        self.case = shared.SolanaCase(fixture, {}, proc, {}, 'parser', 'private-token', 7)
+        self.case = shared.SolanaCase(fixture, {}, proc, {}, 'parser', 'private-token', 7, Mock())
         self.ref = dict(block=dict(number_or_slot=123, hash='hash'))
         self.status = dict(ready=True, snapshot_ref=self.ref, quote_view_id='view', graph_version=1,
                            chain_key=bank.CHAIN, scope_pool_count=1)
