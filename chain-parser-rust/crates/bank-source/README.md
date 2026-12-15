@@ -292,6 +292,22 @@ the journal evidence. Every successful observation must match its commit.
 The old scope must quote at two or more distinct slots. A passing handoff
 alone does not establish uninterrupted service.
 
+For the expansion test, set `XONE_LIVE_YELLOWSTONE_STRICT_HEAD=1` to request
+`statePolicy.consistency=HEAD` for both amount modes and the handoff samples.
+The local fixture allows up to 64 slots between the confirmed head and
+the finalized snapshot. It sets the Router age limit to 90 seconds and
+caps the FAST request timeout at 200 ms so a rejected request can finish
+before the next snapshot arrives. Use the repository Router test template.
+These limits apply only to this local test.
+
+Check `timing` and the response age fields against the snapshot timestamp
+and `observedAtMs`. The first estimate on each side includes a
+`zero_slot_probe` with the same request except for a zero-slot limit.
+It must return 503 `STATE_TOO_OLD` at the same diagnostic watermark.
+The test rereads the observed headers from the local validator into
+`confirmed-heads.json`. The validator supplies both confirmation levels,
+so this comparison cannot establish independent finality.
+
 Each sample records the Parser phase, WAL generation, cursors and Bank slots
 around the baseline, options and quote requests. Compare `before_baseline`
 and `after_baseline` with `before_quote` and `after_quote`. These are separate

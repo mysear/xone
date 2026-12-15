@@ -6,6 +6,9 @@ use xone_protocol_math::work_budget::{with_traversal_budget, with_traversal_dead
 struct QuoteProgress {
     traversal: Arc<AtomicU64>,
     minimum_height: AtomicU64,
+    // A hint to wait for one exact publication. Never an observation
+    // for the old quote or a substitute for reading HEAD on the retry.
+    owner_child: std::sync::OnceLock<OwnerObservation>,
     published: AtomicBool,
 }
 
@@ -414,7 +417,7 @@ pub enum Consistency {
     Head,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct OwnerObservation {
     snapshot_ref: SnapshotRef,
@@ -423,6 +426,41 @@ struct OwnerObservation {
 }
 
 impl OwnerObservation {
+    // All providers must agree on the child and each reported height.
+    // When HEAD moves, require the observable parent links. The floor is
+    // evidence from the previous attempt, never a result for this one.
+    fn strongest(mut replies: Vec<Self>, floor: Option<&Self>) -> Option<Self> {
+        replies.sort_unstable_by_key(|r| (r.observed_head.number_or_slot, r.observed_at_ms));
+        let mut previous = floor;
+        for reply in &replies {
+            if let Some(last) = previous {
+                let prior = &last.observed_head;
+                let next = &reply.observed_head;
+                if reply.snapshot_ref != last.snapshot_ref
+                    || (next != prior
+                        && (prior.number_or_slot.checked_add(1) != Some(next.number_or_slot)
+                            || next.parent_hash != prior.hash
+                            || next.hash == prior.hash
+                            || next.timestamp_ms < prior.timestamp_ms))
+                {
+                    return None;
+                }
+            }
+            previous = Some(reply);
+        }
+        replies.pop()
+    }
+
+    fn direct_child_of(&self, previous: &SnapshotRef, now: u64, max_age_ms: u64) -> bool {
+        let child = &self.snapshot_ref;
+        previous.block.number_or_slot.checked_add(1) == Some(child.block.number_or_slot)
+            && previous.journal_seq.checked_add(1) == Some(child.journal_seq)
+            && is_forward_refresh(previous, child, false)
+            && now.saturating_sub(child.block.timestamp_ms) <= max_age_ms
+            && check_live_quote_clock(child.block.timestamp_ms, now).is_ok()
+            && self.covers(child, now, max_age_ms)
+    }
+
     fn covers(&self, snapshot: &SnapshotRef, now: u64, max_age_ms: u64) -> bool {
         let owner = &self.snapshot_ref;
         let head = &self.observed_head;
@@ -438,6 +476,7 @@ impl OwnerObservation {
         };
         owner == snapshot
             && head.chain_key == owner.block.chain_key
+            && hash_valid(&owner.block.hash)
             && hash_valid(&head.hash)
             && hash_valid(&head.parent_hash)
             && head.number_or_slot >= owner.block.number_or_slot
@@ -540,6 +579,9 @@ impl Api {
                     if !admission.allows_source(&ready.source) {
                         return Err(err("TENANT_POLICY_DENIED"));
                     }
+                    if progress.owner_child.get().is_some_and(|child| child.snapshot_ref != ready.reference) {
+                        return Err(err("QUOTE_HEAD_UNAVAILABLE"));
+                    }
                     let retained = scope.retained();
                     let truncated = scope.truncated;
                     let result = QUOTE_PROGRESS
@@ -631,18 +673,38 @@ impl Api {
                 view = current;
                 continue;
             }
-            if refresh_retried || !matches!(&result, Err(error) if error.0 == "STATE_TOO_OLD") {
+            if refresh_retried {
                 return result;
             }
-            let interval =
-                Duration::from_millis(self.config.config.journal.poll_interval_ms.clamp(25, 100));
+            let target = match &result {
+                Err(error) if error.0 == "STATE_TOO_OLD" => None,
+                Err(error) if error.0 == "QUOTE_HEAD_UNAVAILABLE" => {
+                    let Some(child) = progress.owner_child.get() else {
+                        return result;
+                    };
+                    Some(&child.snapshot_ref)
+                }
+                _ => return result,
+            };
+            // Allow at most half the remaining time for a locally lagging
+            // replica. No owner polling and no view pinned during the wait.
+            let (until, interval) = if target.is_some() {
+                let now = Instant::now();
+                let wait = (deadline.saturating_duration_since(now) / 2).min(Duration::from_millis(150));
+                (now + wait, Duration::from_millis(10))
+            } else {
+                (deadline, Duration::from_millis(self.config.config.journal.poll_interval_ms.clamp(25, 100)))
+            };
             loop {
                 let now = Instant::now();
-                if now >= deadline {
+                if now >= until {
                     return result;
                 }
                 let current = self.acquire_quote_view(chain)?;
                 let changed = current.reference != previous;
+                if changed && target.is_some_and(|child| child != &current.reference) {
+                    return result;
+                }
                 if changed
                     && !is_forward_refresh(
                         &previous,
@@ -661,7 +723,7 @@ impl Api {
                             && current.reference.block.number_or_slot
                                 >= progress.minimum_height.load(Ordering::Relaxed) =>
                     {
-                        if Instant::now() >= deadline {
+                        if Instant::now() >= until {
                             return result;
                         }
                         refresh_retried = true;
@@ -677,9 +739,9 @@ impl Api {
                 // Leave room for another observation and calculation even if
                 // the remaining budget is shorter than the journal interval.
                 let now = Instant::now();
-                let remaining = deadline.saturating_duration_since(now);
+                let remaining = until.saturating_duration_since(now);
                 let delay = (remaining / 4).clamp(Duration::from_millis(1), interval);
-                tokio::time::sleep_until((now + delay).min(deadline).into()).await;
+                tokio::time::sleep_until((now + delay).min(until).into()).await;
             }
         }
     }
@@ -807,11 +869,27 @@ impl Api {
                     serde_json::from_slice::<OwnerObservation>(&bytes).ok()
                 })
                 .buffer_unordered(4);
+            let floor = QUOTE_PROGRESS.try_with(|p| p.owner_child.get().cloned()).ok().flatten();
+            let mut replies = Vec::new();
             while let Some(result) = attempts.next().await {
-                if let Some(observation) =
-                    result.filter(|head| head.covers(&view.reference, now_ms(), max_age_ms))
-                {
-                    return Ok(observation);
+                let Some(observation) = result else { continue };
+                let now = now_ms();
+                if observation.covers(&view.reference, now, max_age_ms) {
+                    if floor.is_none() {
+                        return Ok(observation);
+                    }
+                    replies.push(observation);
+                } else if observation.direct_child_of(&view.reference, now, max_age_ms) {
+                    replies.push(observation);
+                }
+            }
+            if let Some(next) = OwnerObservation::strongest(replies, floor.as_ref()) {
+                let now = now_ms();
+                if floor.is_some() && next.covers(&view.reference, now, max_age_ms) {
+                    return Ok(next);
+                }
+                if floor.is_none() && next.direct_child_of(&view.reference, now, max_age_ms) {
+                    let _ = QUOTE_PROGRESS.try_with(|p| p.owner_child.set(next));
                 }
             }
             Err(err("QUOTE_HEAD_UNAVAILABLE"))
@@ -885,6 +963,180 @@ mod tests {
     #[tokio::test]
     async fn cached_quote_rejects_extended_max_block() {
         assert_eq!(cached_head_check(false).await, "QUOTE_EXECUTION_BINDING_MISMATCH");
+    }
+
+    #[test]
+    fn owner_refresh_requires_a_fresh_direct_child_in_the_same_lineage() {
+        let parent = snapshot(1).reference;
+        let mut next = snapshot(2).reference;
+        next.block.number_or_slot = parent.block.number_or_slot + 1;
+        let now = now_ms();
+        let valid = |child: SnapshotRef| OwnerObservation {
+            observed_head: child.block.clone(),
+            snapshot_ref: child,
+            observed_at_ms: now,
+        }.direct_child_of(&parent, now, 60_000);
+        assert!(valid(next.clone()));
+        for change in ["slot", "seq", "parent", "scope", "epoch", "writer", "owner", "clock", "hash"] {
+            let mut child = next.clone();
+            match change {
+                "slot" => child.block.number_or_slot += 1,
+                "seq" => child.journal_seq += 1,
+                "parent" => child.block.parent_hash = format!("0x{:064x}", 9),
+                "scope" => child.scope_hash = "12".repeat(32),
+                "epoch" => child.canonical_epoch += 1,
+                "writer" => child.writer_epoch += 1,
+                "owner" => child.owner_assignment_version += 1,
+                "clock" => child.block.timestamp_ms = now + 30_001,
+                "hash" => child.block.hash.clear(),
+                _ => unreachable!(),
+            }
+            assert!(!valid(child), "{change}");
+        }
+    }
+
+    #[tokio::test]
+    async fn owner_child_wait_releases_view_and_rechecks_head_once() {
+        for case in [
+            "success", "different", "cancel", "timeout", "advanced", "missing",
+            "regression", "fork", "forward",
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut api = single_view_api();
+            Arc::make_mut(&mut api.config).config.journal.source_urls =
+                vec![format!("http://{}", listener.local_addr().unwrap())];
+            let old = snapshot(1);
+            let mut next = snapshot(2);
+            next.reference.block.number_or_slot = old.reference.block.number_or_slot + 1;
+            api.replica.install_baseline(old).unwrap();
+            let calls = Arc::new(AtomicU64::new(0));
+            let owner = axum::Router::new().route(
+                &format!("/internal/chains/{CHAIN}/quote-head"),
+                axum::routing::get({
+                    let calls = calls.clone();
+                    let reference = next.reference.clone();
+                    move || {
+                        let count = calls.fetch_add(1, Ordering::Relaxed);
+                        let mut reference = reference.clone();
+                        async move {
+                            if case == "missing" {
+                                return axum::Json(json!({"error":"QUOTE_HEAD_UNAVAILABLE"}));
+                            }
+                            if count > 0 && case == "advanced" {
+                                reference.journal_seq += 1;
+                                reference.block.number_or_slot += 1;
+                                reference.block.parent_hash = reference.block.hash.clone();
+                                reference.block.hash = format!("0x{:064x}", 7);
+                            }
+                            let mut head = reference.block.clone();
+                            if case == "fork"
+                                || (case == "regression" && count == 0)
+                                || (case == "forward" && count > 0)
+                            {
+                                head.number_or_slot += 1;
+                                head.parent_hash = reference.block.hash.clone();
+                                let hash = if case == "fork" && count > 0 { 9 } else { 8 };
+                                head.hash = format!("0x{hash:064x}");
+                            }
+                            axum::Json(json!({"snapshotRef":reference, "observedHead":head,
+                                             "observedAtMs":now_ms()}))
+                        }
+                    }
+                }),
+            );
+            let server = tokio::spawn(async move { axum::serve(listener, owner).await.unwrap() });
+            let api = &api;
+            let mut deadline = None;
+            let observed = tokio::sync::Notify::new();
+            let signal = &observed;
+            let mut quote = Box::pin(api.quote_with_current_view(
+                CHAIN, Admission::Admin, None, |view, until, _| {
+                    if let Some(first) = deadline.replace(until) {
+                        assert_eq!(until, first);
+                    }
+                    async move {
+                        let mut body = json!({"snapshotRef":view.reference});
+                        let policy = StatePolicy {
+                            consistency: Consistency::Head,
+                            max_age_blocks: u64::from(matches!(case, "forward" | "fork")),
+                        };
+                        let result = api.apply_state_policy(&view, Some(&policy), until, &mut body).await;
+                        signal.notify_one();
+                        result.map(|_| body)
+                    }
+                },
+            ));
+            if case != "missing" {
+                tokio::select! {
+                    biased;
+                    result = &mut quote => panic!("{case}: expected pending quote: {result:?}"),
+                    _ = observed.notified() => {}
+                }
+            }
+            if case == "different" {
+                next.reference.block.hash = format!("0x{:064x}", 8);
+            }
+            if !matches!(case, "missing" | "timeout") {
+                api.replica.install_baseline(next.clone()).unwrap();
+            }
+            if case == "cancel" {
+                drop(quote);
+            } else if matches!(case, "success" | "forward") {
+                let body = quote.await.unwrap();
+                assert_eq!(body["snapshotRef"], json!(next.reference));
+                if case == "forward" {
+                    assert_eq!(body["observedHead"]["parent_hash"], next.reference.block.hash);
+                    assert_eq!(body["stateAgeBlocks"], 1);
+                } else {
+                    assert_eq!(body["observedHead"], json!(next.reference.block));
+                    assert_eq!(body["stateAgeBlocks"], 0);
+                }
+            } else {
+                assert_eq!(quote.await.unwrap_err().0, "QUOTE_HEAD_UNAVAILABLE", "{case}");
+            }
+            server.abort();
+            let retries = u64::from(matches!(
+                case, "success" | "advanced" | "regression" | "fork" | "forward"
+            ));
+            assert_eq!(calls.load(Ordering::Relaxed), 1 + retries, "{case}");
+            assert_eq!(api.metrics.refresh_retries.load(Ordering::Relaxed), retries);
+            assert_eq!(api.replica.quote_view_stats(CHAIN).unwrap().chain_rejected, 0);
+        }
+    }
+
+    #[test]
+    fn child_head_selection_checks_all_sources_and_keeps_the_highest_binding() {
+        let reference = snapshot(2).reference;
+        let low = OwnerObservation {
+            observed_head: reference.block.clone(),
+            snapshot_ref: reference,
+            observed_at_ms: now_ms(),
+        };
+        let mut high = low.clone();
+        high.observed_head.number_or_slot += 1;
+        high.observed_head.parent_hash = low.observed_head.hash.clone();
+        high.observed_head.hash = format!("0x{:064x}", 7);
+        for replies in [
+            vec![high.clone(), low.clone()],
+            vec![low.clone(), high.clone()],
+            vec![high.clone(), high.clone()],
+        ] {
+            let selected = OwnerObservation::strongest(replies, None).unwrap();
+            assert_eq!(selected.observed_head, high.observed_head);
+            assert!(OwnerObservation::strongest(vec![low.clone()], Some(&selected)).is_none());
+            assert!(OwnerObservation::strongest(Vec::new(), Some(&selected)).is_none());
+            assert!(OwnerObservation::strongest(vec![high.clone()], Some(&selected)).is_some());
+        }
+        let mut fork = high.clone();
+        fork.observed_head.hash = format!("0x{:064x}", 8);
+        let mut other = high.clone();
+        other.snapshot_ref.writer_epoch += 1;
+        for conflict in [fork, other] {
+            assert!(OwnerObservation::strongest(vec![high.clone(), conflict.clone()], None).is_none());
+            assert!(OwnerObservation::strongest(vec![high.clone(), conflict], Some(&low)).is_none());
+        }
+        high.observed_head.parent_hash = format!("0x{:064x}", 9);
+        assert!(OwnerObservation::strongest(vec![low, high], None).is_none());
     }
 
     #[tokio::test]

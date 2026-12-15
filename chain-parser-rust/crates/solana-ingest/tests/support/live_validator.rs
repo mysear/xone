@@ -215,6 +215,7 @@ pub(super) struct Router {
     url: String,
     client: reqwest::Client,
     scope_floor: Option<Value>,
+    strict_head: bool,
 }
 
 impl Router {
@@ -223,6 +224,16 @@ impl Router {
         output: &Path,
         parser_url: &str,
         chain: &xone_config::Chain,
+    ) -> Self {
+        Self::start_with_policy(binary, output, parser_url, chain, false)
+    }
+
+    fn start_with_policy(
+        binary: &Path,
+        output: &Path,
+        parser_url: &str,
+        chain: &xone_config::Chain,
+        strict_head: bool,
     ) -> Self {
         assert!(binary.is_absolute());
         let template = std::env::var_os("XONE_LIVE_YELLOWSTONE_ROUTER_CONFIG")
@@ -241,6 +252,15 @@ impl Router {
         owner.rpc_urls.clear();
         owner.pools.clear();
         config["chains"] = json!([owner]);
+        if strict_head {
+            let age = &mut config["routing"]["max_state_age_ms"];
+            assert!(age.as_u64().unwrap() >= live_scope_handoff::MAX_AGE_MS);
+            *age = json!(live_scope_handoff::MAX_AGE_MS);
+            // Leave room for a zero-slot refusal on the same Bank before
+            // the next local publication changes its diagnostic watermark.
+            let timeout = &mut config["api"]["quote_timeout_ms"];
+            *timeout = json!(timeout.as_u64().unwrap().min(200));
+        }
         config["journal"]["source_urls"] = json!([parser_url]);
         config["api"]["listen"] = json!(address.to_string());
         config["api"]["requests_per_minute"] = json!(600);
@@ -262,6 +282,7 @@ impl Router {
         Self {
             process,
             scope_floor: None,
+            strict_head,
             url: format!("http://{address}"),
             client: reqwest::Client::builder()
                 .no_proxy()
@@ -403,6 +424,9 @@ impl Router {
                 request["buyToken"] = json!(route.buy);
                 request["slippageBps"] = json!(50);
                 request["verification"] = json!("FAST");
+                if self.strict_head {
+                    request["statePolicy"] = live_scope_handoff::policy();
+                }
                 request["constraints"] = json!({"maxHops":route.pools.len()});
                 let one_hop = (route.pools.len() == 2).then(|| {
                     let mut restricted = request.clone();
@@ -412,12 +436,15 @@ impl Router {
                 let mut outcomes = BTreeMap::new();
                 let mut conflicts = BTreeMap::new();
                 let mut latest_seq = None;
+                let mut timing = Value::Null;
+                let mut refusal = None;
                 let attempt = tokio::time::timeout(Duration::from_secs(30), async {
                     loop {
                         assert!(
                             self.process.0.try_wait().unwrap().is_none(),
                             "Router exited, see router.log"
                         );
+                        let sent = xone_observability::now_ms();
                         let result = self
                             .client
                             .post(format!("{}{path}", self.url))
@@ -432,7 +459,11 @@ impl Router {
                                 .entry((status.as_u16(), code.to_owned()))
                                 .or_insert(0) += 1;
                             if status == reqwest::StatusCode::SERVICE_UNAVAILABLE {
-                                assert_eq!(body["error"], "CHAIN_NOT_READY");
+                                if self.strict_head {
+                                    live_scope_handoff::check_unavailable(&body);
+                                } else {
+                                    assert_eq!(body["error"], "CHAIN_NOT_READY");
+                                }
                                 if min_seq.is_none() {
                                     break body;
                                 }
@@ -440,6 +471,9 @@ impl Router {
                                 record_conflict(&body, "quote", &mut conflicts);
                             } else {
                                 assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+                                if self.strict_head {
+                                    timing = live_scope_handoff::check_head(&body, sent);
+                                }
                                 let seq = body["snapshotRef"]["journal_seq"].as_u64().unwrap();
                                 if let Some(floor) = &mut self.scope_floor {
                                     live_scope_handoff::check_advance(floor, &body["snapshotRef"]);
@@ -447,6 +481,13 @@ impl Router {
                                 }
                                 latest_seq = Some(seq);
                                 if min_seq.is_some_and(|minimum| seq >= minimum) {
+                                    if self.strict_head && results.is_empty() {
+                                        refusal = live_scope_handoff::zero_slot_probe(self, &request, &body).await;
+                                        if refusal.is_none() {
+                                            tokio::time::sleep(Duration::from_millis(50)).await;
+                                            continue;
+                                        }
+                                    }
                                     let Some(one_hop) = &one_hop else {
                                         break body;
                                     };
@@ -493,6 +534,12 @@ impl Router {
                 assert_eq!(quote["chainKey"], chain_key);
                 let status = if min_seq.is_some() { 200 } else { 503 };
                 let mut case = json!({"request":request,"http_status":status,"conflicts":conflicts});
+                if self.strict_head {
+                    case["timing"] = timing;
+                    if let Some(rejection) = refusal {
+                        case["zero_slot_probe"] = rejection;
+                    }
+                }
                 if min_seq.is_some() {
                     assert_eq!(quote["estimateOnly"], true);
                     assert_eq!(quote["kind"], request["kind"]);
@@ -963,7 +1010,11 @@ async fn run_native_validator(case: NativeCase) {
     let baseline_url = format!("{url}/internal/chains/{}/baseline", chain.key);
     let baseline = || async { rpc.http.get(&baseline_url).send().await.unwrap() };
     let mut router = std::env::var_os("XONE_LIVE_YELLOWSTONE_ROUTER")
-        .map(|binary| Router::start(Path::new(&binary), &output, &url, &chain));
+        .map(|binary| {
+            let strict_head = matches!(case, NativeCase::Expand)
+                && std::env::var("XONE_LIVE_YELLOWSTONE_STRICT_HEAD").as_deref() == Ok("1");
+            Router::start_with_policy(Path::new(&binary), &output, &url, &chain, strict_head)
+        });
 
     let mut snapshots: Vec<Value> = Vec::new();
     let slots = tokio::time::timeout(Duration::from_secs(90), async {

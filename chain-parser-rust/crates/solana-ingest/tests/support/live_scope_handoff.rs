@@ -11,6 +11,87 @@ use std::{
     time::{Duration, Instant},
 };
 use xone_config::Chain;
+use xone_observability::now_ms;
+
+// Fixture bounds for the local confirmed head versus a finalized Bank.
+pub(super) const MAX_AGE_MS: u64 = 90_000;
+const MAX_AGE_SLOTS: u64 = 64;
+
+pub(super) fn policy() -> Value {
+    json!({"consistency":"HEAD", "maxAgeBlocks":MAX_AGE_SLOTS})
+}
+
+pub(super) fn check_head(body: &Value, sent: u64) -> Value {
+    let received = now_ms();
+    let bank = &body["snapshotRef"]["block"];
+    let head = &body["observedHead"];
+    let observed = body["observedAtMs"].as_u64().unwrap();
+    let timestamp = bank["timestamp_ms"].as_u64().unwrap();
+    let age = body["stateAgeMs"].as_u64().unwrap();
+    let slots = head["number_or_slot"].as_u64().unwrap()
+        .checked_sub(bank["number_or_slot"].as_u64().unwrap()).unwrap();
+    assert_eq!(body["statePolicy"], policy());
+    assert_eq!(body["finality"], "UNKNOWN");
+    assert_eq!(head["chain_key"], bank["chain_key"]);
+    assert_eq!(body["stateAgeBlocks"], slots);
+    assert!(slots <= MAX_AGE_SLOTS && age <= MAX_AGE_MS);
+    assert!((sent..=received).contains(&observed));
+    assert!((observed.saturating_sub(timestamp)..=received.saturating_sub(timestamp)).contains(&age));
+    assert!((timestamp..=observed + 30_000).contains(&head["timestamp_ms"].as_u64().unwrap()));
+    if slots == 0 {
+        assert_eq!(bank, head);
+    }
+    json!({"sent_ms":sent, "received_ms":received})
+}
+
+pub(super) fn check_unavailable(body: &Value) {
+    assert!(matches!(body["error"].as_str(), Some("QUOTE_HEAD_UNAVAILABLE" | "CHAIN_NOT_READY")), "{body}");
+    assert!(body.get("routes").is_none() && body.get("snapshotRef").is_none());
+}
+
+// Repeat the first single-hop quote with only the slot limit changed.
+// A watermark is diagnostic, so discard the pair if publication raced us.
+pub(super) async fn zero_slot_probe(router: &Router, request: &Value, accepted: &Value) -> Option<Value> {
+    if accepted["stateAgeBlocks"] == 0 {
+        return None;
+    }
+    let mut tight = request.clone();
+    tight["statePolicy"]["maxAgeBlocks"] = json!(0);
+    let sent = now_ms();
+    let response = router.client.post(format!("{}/v1/quote", router.url))
+        .json(&tight).send().await.unwrap();
+    let status = response.status().as_u16();
+    let body: Value = response.json().await.unwrap();
+    let received = now_ms();
+    match status {
+        503 if body["error"] == "STATE_TOO_OLD" => {}
+        503 => {
+            check_unavailable(&body);
+            return None;
+        }
+        409 => {
+            super::record_conflict(&body, "zero_slot", &mut BTreeMap::new());
+            return None;
+        }
+        _ => panic!("unexpected zero-slot result: {status} {body}"),
+    }
+    assert!(body.get("routes").is_none() && body.get("snapshotRef").is_none());
+    assert_eq!(body["chainKey"], request["chainKey"]);
+    let watermark = &body["stateWatermark"];
+    let reference = &accepted["snapshotRef"];
+    let block = &reference["block"];
+    if watermark["journalSeq"] != reference["journal_seq"].to_string() {
+        return None;
+    }
+    assert_eq!(watermark["numberOrSlot"], block["number_or_slot"].to_string());
+    assert_eq!(watermark["blockHash"], block["hash"]);
+    assert_eq!(watermark["timestampMs"], block["timestamp_ms"].to_string());
+    assert_eq!(watermark["canonicalEpoch"], reference["canonical_epoch"].to_string());
+    assert_eq!(watermark["onlineGeneration"], reference["online_generation"].to_string());
+    assert!(received.saturating_sub(block["timestamp_ms"].as_u64().unwrap()) <= MAX_AGE_MS);
+    Some(json!({"request":tight, "http_status":status, "response":body,
+                "sent_ms":sent, "received_ms":received}))
+}
 
 pub(super) fn check_advance(previous: &Value, next: &Value) {
     for key in [
@@ -31,6 +112,32 @@ pub(super) fn check_advance(previous: &Value, next: &Value) {
                 < next["online_generation"].as_u64().unwrap()
         );
     }
+}
+
+// Re-read the confirmed headers outside the timed interval. The journal
+// independently binds each snapshot to its committed pool state.
+async fn verify_heads(output: &Path, rpc: &Rpc, chain: &Chain, samples: &[Value]) {
+    let mut headers = BTreeMap::<u64, Value>::new();
+    let mut rows = samples.to_vec();
+    for file in ["before-quotes.json", "after-quotes.json"] {
+        rows.extend(serde_json::from_slice::<Vec<Value>>(&fs::read(output.join(file)).unwrap()).unwrap());
+    }
+    for row in rows.iter().filter(|row| row["http_status"] == 200) {
+        let head = &row["response"]["observedHead"];
+        let slot = head["number_or_slot"].as_u64().unwrap();
+        if let std::collections::btree_map::Entry::Vacant(entry) = headers.entry(slot) {
+            let header = rpc.call(&chain.rpc_urls[0], "getBlock", json!([slot, {
+                "commitment":"confirmed", "transactionDetails":"none", "rewards":false,
+                "maxSupportedTransactionVersion":0
+            }])).await.unwrap();
+            entry.insert(header);
+        }
+        let header = &headers[&slot];
+        assert_eq!(header["blockhash"], head["hash"]);
+        assert_eq!(header["previousBlockhash"], head["parent_hash"]);
+        assert_eq!(header["blockTime"].as_u64().unwrap() * 1000, head["timestamp_ms"]);
+    }
+    write_json(&output.join("confirmed-heads.json"), &headers);
 }
 
 async fn demand(
@@ -188,6 +295,7 @@ async fn probe(router: &Router, request: &Value, row: &mut Value, stream: impl F
     row["router_ready"] = json!(state["ready"].as_bool().unwrap());
     row["router_ref"] = state["snapshotRef"].clone();
     row["before_quote"] = stream();
+    let sent = now_ms();
     let start = Instant::now();
     let response = router
         .client
@@ -202,11 +310,15 @@ async fn probe(router: &Router, request: &Value, row: &mut Value, stream: impl F
     row["after_quote"] = stream();
     match status {
         200 => {
+            if router.strict_head {
+                row["timing"] = check_head(&body, sent);
+            }
             assert_eq!(body["estimateOnly"], true);
             assert_eq!(body["kind"], "EXACT_IN");
             assert_eq!(body["chainKey"], request["chainKey"]);
         }
         409 => super::record_conflict(&body, "prewarm", &mut BTreeMap::new()),
+        503 if router.strict_head => check_unavailable(&body),
         503 => {
             assert_eq!(body["error"], "CHAIN_NOT_READY");
             assert!(body.get("routes").is_none() && body.get("snapshotRef").is_none());
@@ -395,7 +507,7 @@ pub(super) async fn check(
     let control_dir = output.join("control");
     let mut control = std::env::var_os("XONE_LIVE_YELLOWSTONE_CONTROL_ROUTER").map(|binary| {
         fs::create_dir(&control_dir).unwrap();
-        let peer = Router::start(Path::new(&binary), &control_dir, url, chain);
+        let peer = Router::start_with_policy(Path::new(&binary), &control_dir, url, chain, router.strict_head);
         assert_ne!(router.url, peer.url);
         let file = fs::File::create_new(output.join("prewarm-control.jsonl")).unwrap();
         (peer, file, Vec::<Value>::new())
@@ -704,5 +816,11 @@ pub(super) async fn check(
             &control_dir.join("after-quotes.json"),
             &quotes(&mut peer, url, chain, &after).await,
         );
+        if peer.strict_head {
+            verify_heads(&control_dir, rpc, chain, &secondary).await;
+        }
+    }
+    if router.strict_head {
+        verify_heads(output, rpc, chain, &rows).await;
     }
 }

@@ -133,6 +133,8 @@ XONE_LOAD_WIDTH=8 XONE_LOAD_OUTPUT="$PWD/load-8.json" cargo +1.90.0 test --relea
 
 省略 `statePolicy` 时，只核对本地视图。`observedHead`、`observedAtMs` 和 `stateAgeBlocks` 均为 `null`。要限制落后量，可传入 `"statePolicy": {"consistency":"HEAD","maxAgeBlocks":2}`。此时 Router 向该链的解析服务查询观测头，校验它与报价快照的绑定，并返回观测时间和实际落后量。填 0 要求与观测头一致。Solana 使用 slot 差，包含跳过的 slot。
 
+启用 HEAD 策略后，如果解析器已经发布当前快照的直接子块，而本地副本还未应用，Router 最多用剩余时间的一半等待该快照，上限 150 毫秒。子块必须与原快照的链、范围、写入授权和规范分支一致，高度与日志序号都须连续。等待时只检查本地副本。追上后重新计算并再次读取观测头，与其他刷新共用一次重试和原截止时间。重算时拒绝观测头回退、同高度哈希冲突或无法验证的跳跃。没有合格观测头时不会退回只看本地年龄的报价。
+
 有地址报价的 `validity.expiresAtMs` 是时间截止点。`validity.maxBlock` 是允许观测到的最高区块或 slot，等于快照高度加上允许落后量，最大取 `u64::MAX`。未指定策略时此字段为 `null`。例如快照高度为 100 且允许落后 2 块时，观测到 102 仍在高度范围内，103 已超限。缓存命中不会顺延时间或高度上限。免地址估算不提供 `validity` 或可执行的报价编号。
 
 ### 报价时补齐已知池
