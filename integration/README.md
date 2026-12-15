@@ -1068,13 +1068,15 @@ python3.11 -B integration/tools/acceptance/shared_update_resources.py "$OUT" \
 
 `quality` 逐条核对带地址报价。Base 和 BSC 按每条响应对应的快照重算，核对请求、计划和执行绑定。其余五条 EVM 链和 Solana 与保留的参考金额比对，离线审计不会重新启动原合约或原程序。Solana 估算另计入延迟统计。
 
-`--record` 在本机用 `ps` 采集本次运行的解析器与 Router 子进程，每次采样后等待约 250 毫秒。`resources.json` 按进程和阶段列出 RSS、可观测的 CPU 累计增量及日志字节数。短于采样间隔的阶段可能没有完整样本，不能把空值当作零消耗。报告中的最大 RSS 只代表采样期间的观测值。
+`--record` 在本机用 `ps` 采集本次运行的解析器与 Router 子进程，默认每次采样后等待约 250 毫秒。短时副本可在命令分隔符 `--` 之前加 `--interval-ms 50`，允许 10–1000 毫秒。实际采样间隔还包括执行 `ps` 的耗时。`resources.json` 按进程和阶段列出 RSS、可观测的 CPU 累计增量及日志字节数。短于采样间隔的阶段可能没有完整样本，不能把空值当作零消耗。报告中的最大 RSS 只代表采样期间的观测值。
 
 `during` 统计整个更新阶段的批次。`actual_overlap` 按各次 HTTP 请求的起止时间筛选与区块推进到消费完成之间有交集的请求，用匹配的服务端日志计算延迟。Solana 估算与绑定报价分别计数。重复请求和缓存复用保留在统计中。此用例使用本机 HTTP 开发日志，不能替代主网同窗、Kafka、独立故障域或生产容量验收。
 
 `state_age_ms` 按逐条报价日志时间减对应区块时间统计。历史窗口的年龄包含归档至回放之间的时间，不能据此判断实时新鲜度。`actual_overlap.steps` 分别报告两次推进至主副本观察到消费完成的时长，按链核对有样本的重叠请求。`recovery.rebuild_start_to_wave_end_ns` 从开始重建计至重建副本完成首批请求，期间还包含主副本的一批恢复报价。
 
 八链回放仅给临时 Router 设置每分钟 10,000 次请求的本地额度，报告记录 `router_requests_per_minute`。该配置也将八链时每链报价缓存容量从 125 提高到 1,250。触发限流时直接失败。Solana 固定 Bank 的四个原生参考在启动时计算，按同一案例和请求复用。各批仍通过 HTTP 获取并核对报价。`native_startup_elapsed_ns` 是启动时的参考计算耗时，不能按请求累加。
+
+可为八链回放增加 `--quote-metrics`，在原副本、主副本和重建副本各自完成最后一批报价后采集指标。运行 `python3.11 -B integration/tools/acceptance/shared_update_quote_metrics.py "$OUT" --output "$OUT/quotes.json"`，按进程与链核对 FAST 请求、结果、两种方向的响应数，并用日志原始计时复算各个耗时桶与总和。此回放要求所有报价成功，限流、取消与 VERIFIED 另由 API 测试覆盖。
 
 给 `shared_update_replay.py` 增加 `--rocksdb` 可同时核对 Solana 固定 Bank 使用的在线库。回放完成后运行 `python3.11 -B integration/tools/acceptance/shared_update_rocksdb.py "$OUT" --output "$OUT/rocksdb.json"`。初始、两次更新稳定后、重建后的采样都须来自同一 Rust 解析进程，指标可用且 WAL 已写入，累计计数不得回退。固定 Bank 允许计数不变，不能据此推断持续写入能力。该选项可与 `--pebble` 同时使用。
 

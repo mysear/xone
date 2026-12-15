@@ -43,7 +43,7 @@ def descendants(root, listing):
     return found
 
 
-def record(target, command):
+def record(target, command, interval_ms=250):
     require(command, 'RESOURCE_COMMAND')
     with target.open('x') as out, subprocess.Popen(command) as child:
         try:
@@ -52,7 +52,7 @@ def record(target, command):
                 listing = subprocess.check_output(['ps', '-axo', 'ppid=,pid=,time=,rss=,comm='],
                                                   text=True, errors='replace')
                 print(json.dumps([stamp, descendants(child.pid, listing)]), file=out, flush=True)
-                time.sleep(.25)
+                time.sleep(interval_ms / 1000)
         finally:
             if child.poll() is None:
                 child.terminate()
@@ -169,11 +169,15 @@ def audit(directory, sample_path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    if sys.argv[1:2] == ['--record']:
+    if sys.argv[1:2] and sys.argv[1].split('=', 1)[0] in ('--record', '--interval-ms'):
         parser.add_argument('--record', type=Path, required=True)
+        parser.add_argument('--interval-ms', type=int, default=250,
+                            help='pause between process samples in milliseconds (10–1000, default 250)')
         parser.add_argument('command', nargs='+')
         args = parser.parse_args()
-        return record(args.record, args.command)
+        if not 10 <= args.interval_ms <= 1000:
+            parser.error('--interval-ms must be between 10 and 1000')
+        return record(args.record, args.command, args.interval_ms)
     parser.add_argument('directory', type=Path)
     parser.add_argument('--samples', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)

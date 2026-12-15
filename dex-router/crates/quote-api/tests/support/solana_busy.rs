@@ -86,6 +86,68 @@ exec "$dir/python" "$@"
 }
 
 #[cfg(unix)]
+async fn check_contention_metrics(
+    api: &xone_quote_api::Api,
+    chain: &str,
+    exact_out: bool,
+    quotes: [&Value; 3],
+) {
+    use axum::{
+        body::{to_bytes, Body},
+        http::Request,
+    };
+    use tower::ServiceExt;
+
+    let kind = if exact_out { "EXACT_OUT" } else { "EXACT_IN" };
+    let mut attempts = 0;
+    let mut exhausted = 0;
+    for quote in quotes {
+        assert_eq!(quote["chainKey"], chain);
+        assert_eq!(quote["kind"], kind);
+        let quality = &quote["quality"];
+        let ranking = &quality["costRanking"];
+        // All three requests use the same Bank without a cross-view retry.
+        assert!(ranking.get("requestAttempts").is_none());
+        attempts += ranking["simulationAttempts"].as_u64().unwrap()
+            + ranking["sharedSimulationAttempts"].as_u64().unwrap_or(0);
+        exhausted += u64::from(quality["budgetExhausted"].as_bool().unwrap());
+    }
+    assert!(exhausted > 0);
+    let response = api
+        .handler()
+        .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert!(response.status().is_success());
+    let text = String::from_utf8(
+        to_bytes(response.into_body(), 2 << 20)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    let key = format!("chain={chain:?},verification=\"FAST\"");
+    assert!(text.contains(&format!(
+        "xone_quote_chain_mode_results_total{{{key},result=\"success\"}} 3\n"
+    )));
+    for (name, count) in [
+        ("responses", 3),
+        ("simulation_samples", 3),
+        ("simulation_attempts", attempts),
+        ("budget_exhausted", exhausted),
+    ] {
+        for (prefix, labels) in [
+            ("xone_quote", String::new()),
+            ("xone_quote_chain", format!("{key},")),
+        ] {
+            let expected =
+                format!("{prefix}_quality_{name}_total{{{labels}kind={kind:?}}} {count}");
+            assert!(text.lines().any(|line| line == expected), "{expected}");
+        }
+    }
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn fast_retains_the_priced_single_during_sbf_contention_then_reprices_on_the_same_bank() {
     for exact_out in [false, true] {
@@ -106,6 +168,7 @@ async fn fast_retains_the_priced_single_during_sbf_contention_then_reprices_on_t
         other_request["slippageBps"] = json!(51);
         let dir = gate.directory.get().unwrap().path();
         let busy = call(&api, path, request.clone());
+        let mut other_task = None;
         let contention = async {
             gate.compete.notified().await;
             fs::write(dir.join("arm"), []).unwrap();
@@ -117,21 +180,28 @@ async fn fast_retains_the_priced_single_during_sbf_contention_then_reprices_on_t
                 );
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
+            other_task = Some(other);
             gate.resume.notify_one();
-            other
         };
-        let (busy, other) = tokio::time::timeout(Duration::from_secs(12), async {
+        let (busy, ()) = tokio::time::timeout(Duration::from_secs(12), async {
             tokio::join!(busy, contention)
         })
         .await
         .expect("fourth candidate must reach the occupied worker");
         fs::write(dir.join("release"), []).unwrap();
-        let competing = other.await.unwrap();
+        let competing = other_task.unwrap().await.unwrap();
         assert_eq!(
             competing["quality"]["costRanking"]["costAdjustmentApplied"],
             true
         );
         let recovered = call(&api, path, request).await;
+        check_contention_metrics(
+            &api,
+            &snapshot.reference.block.chain_key,
+            exact_out,
+            [&busy, &competing, &recovered],
+        )
+        .await;
         for (quote, interrupted) in [(&busy, true), (&recovered, false)] {
             let quality = &quote["quality"];
             let ranking = &quality["costRanking"];

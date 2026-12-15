@@ -32,7 +32,7 @@ const RANGES: [&str; 10] = [
 struct Distribution([AtomicU64; RANGES.len()]);
 
 impl Distribution {
-    fn record(&self, change: BigInt, base: BigInt) {
+    fn record(&self, chain: &Self, change: BigInt, base: BigInt) {
         if base.is_zero() {
             return;
         }
@@ -52,6 +52,7 @@ impl Distribution {
                 .count()
         };
         self.0[index].fetch_add(1, Relaxed);
+        chain.0[index].fetch_add(1, Relaxed);
     }
 }
 
@@ -116,44 +117,51 @@ fn selected_pools(q: &Value, out: bool) -> u64 {
 }
 
 impl Direction {
-    fn observe(&self, q: &Value, out: bool) {
+    fn observe(&self, chain: &Self, q: &Value, out: bool) {
+        // Decode each response once, including the pool set and full-width
+        // token arithmetic. Both series must count the same evidence.
+        let add = |counter: fn(&Self) -> &AtomicU64, n| {
+            counter(self).fetch_add(n, Relaxed);
+            counter(chain).fetch_add(n, Relaxed);
+        };
         let quality = &q["quality"];
-        self.responses.fetch_add(1, Relaxed);
+        add(|d| &d.responses, 1);
         if quality["budgetExhausted"] == true {
-            self.budget_exhausted.fetch_add(1, Relaxed);
+            add(|d| &d.budget_exhausted, 1);
         }
         if let Some(n) = quality["candidateSearch"]["retainedPaths"].as_u64() {
-            self.retained_paths.fetch_add(n, Relaxed);
+            add(|d| &d.retained_paths, n);
         }
-        self.selected_pools
-            .fetch_add(selected_pools(q, out), Relaxed);
+        add(|d| &d.selected_pools, selected_pools(q, out));
         // Top-level traversal already includes the candidate phase and prior
         // retries. An inactive budget has no sample, even for a V2-only path.
         if let Some(n) = quality["traversalBudget"]["consumedSteps"].as_u64() {
-            self.traversal_samples.fetch_add(1, Relaxed);
-            self.traversal_steps.fetch_add(n, Relaxed);
+            add(|d| &d.traversal_samples, 1);
+            add(|d| &d.traversal_steps, n);
         }
         let ranking = &quality["costRanking"];
         let ordinary = ranking["simulationAttempts"].as_u64();
         let shared = ranking["sharedSimulationAttempts"].as_u64();
         let cumulative = ranking["requestAttempts"]["simulationPlans"].as_u64();
         if cumulative.is_some() || ordinary.is_some() || shared.is_some() {
-            self.simulation_samples.fetch_add(1, Relaxed);
-            self.simulation_attempts
-                .fetch_add(cumulative.unwrap_or_else(|| ordinary.unwrap_or(0) + shared.unwrap_or(0)), Relaxed);
+            add(|d| &d.simulation_samples, 1);
+            add(
+                |d| &d.simulation_attempts,
+                cumulative.unwrap_or_else(|| ordinary.unwrap_or(0) + shared.unwrap_or(0)),
+            );
         }
         let optimizer = &ranking["optimizer"];
         if let (Some(n), Some(rejected)) = (
             optimizer["evaluated_candidates"].as_u64(),
             optimizer["execution_rejected_candidates"].as_u64(),
         ) {
-            self.evaluated_candidates.fetch_add(n, Relaxed);
-            self.execution_rejections.fetch_add(rejected, Relaxed);
+            add(|d| &d.evaluated_candidates, n);
+            add(|d| &d.execution_rejections, rejected);
         }
         if let Some(ok) = conserved(q, out) {
-            self.input_checks.fetch_add(1, Relaxed);
+            add(|d| &d.input_checks, 1);
             if !ok {
-                self.input_violations.fetch_add(1, Relaxed);
+                add(|d| &d.input_violations, 1);
             }
         }
 
@@ -169,13 +177,13 @@ impl Direction {
             } else {
                 selected - &single
             };
-            self.gross.record(gain, single);
+            self.gross.record(&chain.gross, gain, single);
         }
         // Use the actual selected plan's cost. A late shared execution may
         // replace the optimizer's preferred ordered allocation.
         let objective = &q["costs"]["rankingObjective"];
         if let (Some(fee), Some(gross)) = (atoms(&objective["feeAtoms"]), atoms(&q[amount])) {
-            self.fee.record(fee, gross);
+            self.fee.record(&chain.fee, fee, gross);
         }
         if ranking["costAdjustmentApplied"] == true && optimizer["cost_adjustment_applied"] == true
         {
@@ -188,7 +196,7 @@ impl Direction {
                 } else {
                     selected - &single
                 };
-                self.net.record(gain, single);
+                self.net.record(&chain.net, gain, single);
             }
         }
     }
@@ -196,21 +204,26 @@ impl Direction {
 
 #[derive(Default)]
 pub(super) struct Quality {
-    directions: [Direction; 2],
+    total: ChainQuality,
     protocols: Mutex<BTreeMap<(String, String), u64>>,
     omitted_protocols: AtomicU64,
+}
+
+#[derive(Default)]
+pub(super) struct ChainQuality {
+    directions: [Direction; 2],
     conservation_errors: AtomicU64,
     amount_mismatches: AtomicU64,
 }
 
 impl Quality {
-    pub(super) fn observe(&self, q: &Value) {
+    pub(super) fn observe_with_chain(&self, q: &Value, chain: &ChainQuality) {
         let out = match q["kind"].as_str() {
             Some("EXACT_IN") => false,
             Some("EXACT_OUT") => true,
             _ => return,
         };
-        self.directions[out as usize].observe(q, out);
+        self.total.directions[out as usize].observe(&chain.directions[out as usize], q, out);
         let (Some(chain), Some(versions)) =
             (q["chainKey"].as_str(), q["protocolViewIds"].as_object())
         else {
@@ -231,6 +244,12 @@ impl Quality {
     }
 
     pub(super) fn failure(&self, code: &str) {
+        self.total.failure(code);
+    }
+}
+
+impl ChainQuality {
+    pub(super) fn failure(&self, code: &str) {
         let counter = match code {
             "INPUT_CONSERVATION" | "EXACT_OUT_TARGET_NOT_CONSERVED" => &self.conservation_errors,
             "SBF_AMOUNT_MISMATCH" | "PREPARATION_SIMULATION_AMOUNT_MISMATCH" => {
@@ -241,8 +260,16 @@ impl Quality {
         counter.fetch_add(1, Relaxed);
     }
 
-    pub(super) fn prometheus(&self) -> String {
-        let mut text = String::new();
+    pub(super) fn publish(&self, text: &mut String, key: &str) {
+        self.publish_series(
+            text,
+            "xone_quote_chain",
+            &format!("{key},"),
+            &format!("{{{key}}}"),
+        );
+    }
+
+    fn publish_series(&self, text: &mut String, prefix: &str, labels: &str, scope: &str) {
         for (kind, d) in ["EXACT_IN", "EXACT_OUT"].into_iter().zip(&self.directions) {
             for (key, counter) in [
                 ("responses", &d.responses),
@@ -260,27 +287,38 @@ impl Quality {
             ] {
                 let _ = writeln!(
                     text,
-                    "xone_quote_quality_{key}_total{{kind={kind:?}}} {}",
+                    "{prefix}_quality_{key}_total{{{labels}kind={kind:?}}} {}",
                     counter.load(Relaxed)
                 );
             }
             for (comparison, dist) in [("gross", &d.gross), ("net", &d.net), ("fee", &d.fee)] {
                 for (range, count) in RANGES.into_iter().zip(&dist.0) {
-                    let _ = writeln!(text, "xone_quote_comparison_total{{kind={kind:?},comparison={comparison:?},range_bps={range:?}}} {}", count.load(Relaxed));
+                    let _ = writeln!(text, "{prefix}_comparison_total{{{labels}kind={kind:?},comparison={comparison:?},range_bps={range:?}}} {}", count.load(Relaxed));
                 }
             }
         }
         for (key, count) in [
             ("conservation_errors", &self.conservation_errors),
             ("amount_mismatches", &self.amount_mismatches),
-            ("omitted_protocols", &self.omitted_protocols),
         ] {
             let _ = writeln!(
                 text,
-                "xone_quote_quality_{key}_total {}",
+                "{prefix}_quality_{key}_total{scope} {}",
                 count.load(Relaxed)
             );
         }
+    }
+}
+
+impl Quality {
+    pub(super) fn prometheus(&self) -> String {
+        let mut text = String::new();
+        self.total.publish_series(&mut text, "xone_quote", "", "");
+        let _ = writeln!(
+            text,
+            "xone_quote_quality_omitted_protocols_total {}",
+            self.omitted_protocols.load(Relaxed)
+        );
         let protocols = self
             .protocols
             .lock()
@@ -304,6 +342,8 @@ mod tests {
     #[test]
     fn direction_and_full_width_signed_comparisons() {
         let quality = Quality::default();
+        let fast = ChainQuality::default();
+        let verified = ChainQuality::default();
         let mut q = json!({
             "kind":"EXACT_IN","chainKey":"evm:1",
             "protocolViewIds":{"pool-v1@v1":"view"},
@@ -323,8 +363,8 @@ mod tests {
             },
             "costs":{"rankingObjective":{"feeAtoms":"108","signedAmountAtoms":"-9"}}
         });
-        quality.observe(&q);
-        let d = &quality.directions[0];
+        quality.observe_with_chain(&q, &fast);
+        let d = &quality.total.directions[0];
         assert_eq!(d.gross.0[1].load(Relaxed), 1);
         assert_eq!(d.net.0[9].load(Relaxed), 1);
         assert_eq!(d.fee.0[9].load(Relaxed), 1);
@@ -347,47 +387,74 @@ mod tests {
             json!({"feeAtoms":"1","signedAmountAtoms":(&large+1u32).to_string()});
         q["quality"]["costRanking"]["optimizer"]["best_single_route"]
             ["signed_objective_token_units"] = large.to_string().into();
-        quality.observe(&q);
-        let d = &quality.directions[1];
+        quality.observe_with_chain(&q, &verified);
+        let d = &quality.total.directions[1];
         assert_eq!(d.gross.0[5].load(Relaxed), 1);
         assert_eq!(d.net.0[3].load(Relaxed), 1);
         assert_eq!(d.input_violations.load(Relaxed), 1);
         let text = quality.prometheus();
         assert!(text.contains(r#"xone_quote_protocol_total{chain="evm:1",adapter="pool-v1@v1"} 2"#));
         assert!(!text.contains("secret-pool"));
+        assert!(text.contains(r#"xone_quote_quality_responses_total{kind="EXACT_IN"} 1"#));
+        assert!(text.contains(r#"xone_quote_quality_responses_total{kind="EXACT_OUT"} 1"#));
+        assert_eq!(fast.directions[0].gross.0[1].load(Relaxed), 1);
+        assert_eq!(fast.directions[0].fee.0[9].load(Relaxed), 1);
+        assert_eq!(fast.directions[0].budget_exhausted.load(Relaxed), 1);
+        assert_eq!(fast.directions[1].responses.load(Relaxed), 0);
+        assert_eq!(verified.directions[0].responses.load(Relaxed), 0);
+        assert_eq!(verified.directions[1].input_violations.load(Relaxed), 1);
+        verified.failure("SBF_AMOUNT_MISMATCH");
+        let mut series = String::new();
+        verified.publish(&mut series, r#"chain="evm:1",verification="VERIFIED""#);
+        assert!(series.contains(r#"xone_quote_chain_comparison_total{chain="evm:1",verification="VERIFIED",kind="EXACT_OUT",comparison="net",range_bps="-1_to_0"} 1"#));
+        assert!(series.contains(r#"xone_quote_chain_quality_amount_mismatches_total{chain="evm:1",verification="VERIFIED"} 1"#));
+        assert!(!series.contains("secret-pool"));
+        assert!(!series.contains("pool-v1"));
     }
 
     #[test]
     fn refreshed_quote_counts_request_work_instead_of_cached_evidence() {
         let quality = Quality::default();
-        quality.observe(&json!({
+        let chain = ChainQuality::default();
+        quality.observe_with_chain(&json!({
             "kind":"EXACT_IN", "chainKey":"evm:1",
             "quality":{"costRanking":{
                 "simulationAttempts":3,"sharedSimulationAttempts":1,
                 "requestAttempts":{"previousSimulationPlans":2,"simulationPlans":2,"reused":true}
             }}
-        }));
-        assert_eq!(quality.directions[0].simulation_attempts.load(Relaxed), 2);
+        }), &chain);
+        assert_eq!(
+            quality.total.directions[0]
+                .simulation_attempts
+                .load(Relaxed),
+            2
+        );
+        assert_eq!(chain.directions[0].simulation_attempts.load(Relaxed), 2);
     }
 
     #[test]
     fn estimates_without_evidence_are_not_counted_as_zero_cost_or_zero_work() {
         let quality = Quality::default();
-        quality.observe(&json!({
-            "kind":"EXACT_OUT", "estimateOnly":true, "requiredSellAmount":"4",
-            "inputBudget":"10", "unusedInputBudget":"6",
-            "routes":[{"edges":[{"pool_id":"a"},{"pool_id":"b"}]},{"edges":[{"pool_id":"b"}]}],
-            "quality":{"singleRouteBaseline":{"requiredSellAmount":"0"}}
-        }));
-        let d = &quality.directions[1];
+        let chain = ChainQuality::default();
+        quality.observe_with_chain(
+            &json!({
+                "kind":"EXACT_OUT", "estimateOnly":true, "requiredSellAmount":"4",
+                "inputBudget":"10", "unusedInputBudget":"6",
+                "routes":[{"edges":[{"pool_id":"a"},{"pool_id":"b"}]},{"edges":[{"pool_id":"b"}]}],
+                "quality":{"singleRouteBaseline":{"requiredSellAmount":"0"}}
+            }),
+            &chain,
+        );
+        let d = &quality.total.directions[1];
         assert_eq!(d.selected_pools.load(Relaxed), 2);
         assert_eq!(d.traversal_samples.load(Relaxed), 0);
         assert_eq!(d.simulation_samples.load(Relaxed), 0);
         assert_eq!(d.input_checks.load(Relaxed), 1);
         assert_eq!(d.input_violations.load(Relaxed), 0);
-        quality.observe(
+        quality.observe_with_chain(
             &json!({"kind":"EXACT_OUT", "estimateOnly":true, "requiredSellAmount":"4",
             "inputBudget":"10", "unusedInputBudget":"5"}),
+            &chain,
         );
         assert_eq!(d.input_violations.load(Relaxed), 1);
         for distribution in [&d.fee, &d.gross, &d.net] {
@@ -399,7 +466,7 @@ mod tests {
         quality.failure("INPUT_CONSERVATION");
         quality.failure("SBF_AMOUNT_MISMATCH");
         quality.failure("NO_ROUTE");
-        assert_eq!(quality.conservation_errors.load(Relaxed), 1);
-        assert_eq!(quality.amount_mismatches.load(Relaxed), 1);
+        assert_eq!(quality.total.conservation_errors.load(Relaxed), 1);
+        assert_eq!(quality.total.amount_mismatches.load(Relaxed), 1);
     }
 }

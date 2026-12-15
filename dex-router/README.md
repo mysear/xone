@@ -211,6 +211,21 @@ ExactIn、ExactOut 和免地址估算都在 `quality.budgetReasons` 列出本次
 
 新请求会在访问缓存前校验策略。用报价编号构建或仿真时，原报价和当前视图的来源都须获准。无效凭据返回 HTTP 401，已认证但不允许的操作返回 HTTP 403 和 `TENANT_POLICY_DENIED`。没有指定链的池查询只在可见视图中查找和判断重名。
 
+### 分链查看报价结果
+
+`/metrics` 保留进程汇总，并按已配置的 `chain` 和 `verification` 细分。只有通过身份验证、实际出现过的组合才会生成序列。未配置链统一归入 `__other__`，无法解码的请求归入 `__other__` 和 `INVALID`。链标签不直接使用请求中的任意文本。
+
+- 用 `xone_quote_chain_mode_results_total` 的 `result="success"` 增量除以相同链和模式下全部结果增量，可得已结束请求的成功率。请求开始时先计入 `xone_quote_chain_mode_requests_total`，在途请求可能尚无结果。
+- `xone_quote_chain_mode_duration_seconds` 统计处理器耗时。日志 `metered_duration_ns` 使用相同计时样本，外层 `duration_ns.total` 还包含 HTTP 处理开销。分桶使用原始耗时，求和前逐次截断到微秒。
+- `xone_quote_chain_stage_duration_seconds`、`xone_quote_chain_worker_traversal_visits_total`、`xone_quote_chain_quality_*`、`xone_quote_chain_comparison_total` 沿用下述聚合口径。后台任务晚于请求结束时，阶段样本也会晚到。
+- `xone_quote_chain_final_verifications_total` 按 HTTP 报价所属链、验证模式、引擎和验证结果统计尝试次数。没有 HTTP 报价上下文的直接验证只计入进程总量。
+
+例如，按链和模式查看最近五分钟的报价 P99 可用以下 PromQL。
+
+```promql
+histogram_quantile(0.99, sum by (chain, verification, le) (rate(xone_quote_chain_mode_duration_seconds_bucket[5m])))
+```
+
 ### 报价阶段耗时
 
 `xone_quote_stage_duration_seconds` 是按 `verification` 和 `stage` 分组的直方图。每次 HTTP 报价只为实际发生的阶段分别记录一次样本，同一请求中的重试和多次候选执行按阶段累计。

@@ -212,11 +212,15 @@ pub(super) fn record_error(body: &Value) {
     });
 }
 
-pub(super) fn outcome(mode: &'static str, result: &'static str) {
+pub(super) fn outcome(mode: &'static str, result: &'static str, elapsed: Duration) {
     let _ = ACTIVE.try_with(|trace| {
         trace.update(|fields| {
             fields["verification"] = mode.into();
             fields["outcome"] = result.into();
+            // Same sample as both Prometheus histograms. The outer HTTP span
+            // additionally includes body extraction and response handling.
+            fields["metered_duration_ns"] =
+                (elapsed.as_nanos().min(u64::MAX as u128) as u64).into();
         })
     });
 }

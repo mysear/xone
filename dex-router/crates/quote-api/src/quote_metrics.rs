@@ -1,6 +1,6 @@
 //! One observation per authenticated HTTP request across all quote routes.
 use super::*;
-use std::{fmt::Write, future::Future};
+use std::{fmt::Write, future::Future, sync::OnceLock};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -126,41 +126,93 @@ impl Histogram {
     }
 }
 
+impl Series {
+    fn publish(&self, output: &mut String, prefix: &str, key: &str) {
+        let _ = writeln!(
+            output,
+            "{prefix}worker_traversal_visits_total{{{key}}} {}",
+            self.visits.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            output,
+            "{prefix}mode_requests_total{{{key}}} {}",
+            self.requests.load(Ordering::Relaxed)
+        );
+        for (counter, result) in self.results.iter().zip(OUTCOMES) {
+            let _ = writeln!(
+                output,
+                "{prefix}mode_results_total{{{key},result=\"{result}\"}} {}",
+                counter.load(Ordering::Relaxed)
+            );
+        }
+        self.total
+            .publish(output, &format!("{prefix}mode_duration_seconds"), key);
+        let stage_name = format!("{prefix}stage_duration_seconds");
+        for (timer, stage) in self.stages.iter().zip(STAGES) {
+            timer.publish(output, &stage_name, &format!("{key},stage=\"{stage}\""));
+        }
+    }
+}
+
+const MODES: [&str; 3] = ["FAST", "VERIFIED", "INVALID"];
+
 #[derive(Default)]
-pub(super) struct Modes([Series; 3]);
+struct ChainSeries {
+    series: Series,
+    quality: quality_metrics::ChainQuality,
+    final_checks: FinalChecks,
+}
+
+type ChainModes = [OnceLock<Arc<ChainSeries>>; MODES.len()];
+
+#[derive(Default)]
+pub(super) struct Modes {
+    totals: [Series; MODES.len()],
+    chains: BTreeMap<String, ChainModes>,
+    other: ChainModes,
+}
 
 impl Modes {
+    pub(super) fn new(chains: impl Iterator<Item = String>) -> Self {
+        Self {
+            chains: chains.map(|chain| (chain, ChainModes::default())).collect(),
+            ..Self::default()
+        }
+    }
+
+    // Never retain a chain supplied by a client. Allocate histograms only for
+    // combinations observed by this process, including a single fallback chain.
+    fn chain(&self, chain: &str, mode: Mode) -> &Arc<ChainSeries> {
+        let modes = self.chains.get(chain).unwrap_or(&self.other);
+        modes[mode as usize].get_or_init(Arc::default)
+    }
+
     pub(super) fn prometheus(&self) -> String {
         let mut output = String::from("# TYPE xone_quote_mode_duration_seconds histogram\n");
         output.push_str("# TYPE xone_quote_stage_duration_seconds histogram\n");
-        for (series, label) in self.0.iter().zip(["FAST", "VERIFIED", "INVALID"]) {
-            let key = format!("verification=\"{label}\"");
-            let _ = writeln!(
-                output,
-                "xone_quote_worker_traversal_visits_total{{{key}}} {}",
-                series.visits.load(Ordering::Relaxed)
+        for (series, label) in self.totals.iter().zip(MODES) {
+            series.publish(
+                &mut output,
+                "xone_quote_",
+                &format!("verification=\"{label}\""),
             );
-            let _ = writeln!(
-                output,
-                "xone_quote_mode_requests_total{{{key}}} {}",
-                series.requests.load(Ordering::Relaxed)
-            );
-            for (counter, result) in series.results.iter().zip(OUTCOMES) {
-                let _ = writeln!(
-                    output,
-                    "xone_quote_mode_results_total{{{key},result=\"{result}\"}} {}",
-                    counter.load(Ordering::Relaxed)
-                );
-            }
-            series
-                .total
-                .publish(&mut output, "xone_quote_mode_duration_seconds", &key);
-            for (timer, stage) in series.stages.iter().zip(STAGES) {
-                timer.publish(
-                    &mut output,
-                    "xone_quote_stage_duration_seconds",
-                    &format!("{key},stage=\"{stage}\""),
-                );
+        }
+        output.push_str("# TYPE xone_quote_chain_mode_duration_seconds histogram\n");
+        output.push_str("# TYPE xone_quote_chain_stage_duration_seconds histogram\n");
+        output.push_str("# TYPE xone_quote_chain_final_verifications_total counter\n");
+        let chains = self.chains.iter().map(|(key, value)| (key.as_str(), value));
+        for (chain, modes) in chains.chain([("__other__", &self.other)]) {
+            for (cell, label) in modes.iter().zip(MODES) {
+                if let Some(entry) = cell.get() {
+                    let key = format!("chain={chain:?},verification=\"{label}\"");
+                    entry.series.publish(&mut output, "xone_quote_chain_", &key);
+                    entry.quality.publish(&mut output, &key);
+                    entry.final_checks.publish(
+                        &mut output,
+                        "xone_quote_chain_final_verifications_total",
+                        &format!("{key},"),
+                    );
+                }
             }
         }
         output
@@ -201,39 +253,57 @@ impl Verdict {
 
 #[derive(Default)]
 pub(super) struct FinalChecks {
-    pub(super) evm: CheckCounts,
-    pub(super) solana: CheckCounts,
+    evm: Arc<CheckCounts>,
+    solana: Arc<CheckCounts>,
 }
 
 impl FinalChecks {
     pub(super) fn prometheus(&self) -> String {
         let mut output = String::from("# TYPE xone_quote_final_verifications_total counter\n");
-        for (engine, counts) in [("evm", &self.evm), ("solana", &self.solana)] {
-            for (result, count) in VERDICTS.iter().zip(&counts.0) {
-                let _ = writeln!(output,
-                    "xone_quote_final_verifications_total{{engine=\"{engine}\",result=\"{result}\"}} {}",
-                    count.load(Ordering::Relaxed));
-            }
-        }
+        self.publish(&mut output, "xone_quote_final_verifications_total", "");
         output
     }
-}
 
-#[derive(Default)]
-pub(super) struct CheckCounts([AtomicU64; VERDICTS.len()]);
+    fn publish(&self, output: &mut String, name: &str, labels: &str) {
+        for (engine, counts) in [("evm", &self.evm), ("solana", &self.solana)] {
+            for (result, count) in VERDICTS.iter().zip(&counts.0) {
+                let _ = writeln!(
+                    output,
+                    "{name}{{{labels}engine=\"{engine}\",result=\"{result}\"}} {}",
+                    count.load(Ordering::Relaxed)
+                );
+            }
+        }
+    }
 
-impl CheckCounts {
-    pub(super) fn begin(&self) -> FinalCheck<'_> {
+    pub(super) fn begin_evm(&self) -> FinalCheck<'_> {
+        self.begin(|checks| &checks.evm)
+    }
+
+    pub(super) fn begin_solana(&self) -> FinalCheck<'_> {
+        self.begin(|checks| &checks.solana)
+    }
+
+    fn begin(&self, select: fn(&Self) -> &Arc<CheckCounts>) -> FinalCheck<'_> {
         FinalCheck {
-            counts: self,
+            counts: select(self),
+            // Capture the HTTP origin now, since a cancelled future may be
+            // dropped outside the task-local scope.
+            chain: TIMINGS
+                .try_with(|t| select(&t.chain.final_checks).clone())
+                .ok(),
             original: None,
             verdict: Verdict::Cancelled,
         }
     }
 }
 
+#[derive(Default)]
+struct CheckCounts([AtomicU64; VERDICTS.len()]);
+
 pub(super) struct FinalCheck<'a> {
     counts: &'a CheckCounts,
+    chain: Option<Arc<CheckCounts>>,
     original: Option<Verdict>,
     verdict: Verdict,
 }
@@ -259,6 +329,9 @@ impl FinalCheck<'_> {
 impl Drop for FinalCheck<'_> {
     fn drop(&mut self) {
         self.counts.0[self.verdict as usize].fetch_add(1, Ordering::Relaxed);
+        if let Some(chain) = &self.chain {
+            chain.0[self.verdict as usize].fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -281,14 +354,18 @@ tokio::task_local! {
 // owner publishes a single accumulated sample per stage actually entered.
 struct Timings {
     metrics: Arc<Metrics>,
+    chain: Arc<ChainSeries>,
     trace: Option<Arc<quote_trace::Trace>>,
     mode: Mode,
     nanos: [AtomicU64; STAGES.len()],
 }
 
 impl Timings {
-    fn series(&self) -> &Series {
-        &self.metrics.modes.0[self.mode as usize]
+    fn series(&self) -> [&Series; 2] {
+        [
+            &self.metrics.modes.totals[self.mode as usize],
+            &self.chain.series,
+        ]
     }
 
     fn add(&self, stage: Stage, elapsed: Duration) {
@@ -304,10 +381,12 @@ impl Drop for Timings {
         if let Some(trace) = &self.trace {
             trace.stages(STAGES.into_iter().zip(&self.nanos));
         }
-        for (nanos, histogram) in self.nanos.iter().zip(&self.series().stages) {
+        for (stage, nanos) in self.nanos.iter().enumerate() {
             let elapsed = nanos.load(Ordering::Relaxed);
             if elapsed != 0 {
-                histogram.observe(Duration::from_nanos(elapsed));
+                for series in self.series() {
+                    series.stages[stage].observe(Duration::from_nanos(elapsed));
+                }
             }
         }
     }
@@ -341,7 +420,9 @@ pub(super) fn spawn<T: Send + 'static>(
             xone_protocol_math::work_budget::count_visits(
                 || xone_routing::path_time::measure(work, |d| timing.add(Stage::Math, d)),
                 |visits| {
-                    timing.series().visits.fetch_add(visits, Ordering::Relaxed);
+                    for series in timing.series() {
+                        series.visits.fetch_add(visits, Ordering::Relaxed);
+                    }
                 },
             )
         })
@@ -350,6 +431,7 @@ pub(super) fn spawn<T: Send + 'static>(
 
 struct Observation<'a> {
     metrics: &'a Metrics,
+    chain: &'a ChainSeries,
     mode: Mode,
     start: Instant,
     admitted: bool,
@@ -359,12 +441,17 @@ struct Observation<'a> {
 impl Drop for Observation<'_> {
     fn drop(&mut self) {
         let elapsed = self.start.elapsed();
-        let series = &self.metrics.modes.0[self.mode as usize];
-        series.results[self.outcome as usize].fetch_add(1, Ordering::Relaxed);
-        series.total.observe(elapsed);
+        for series in [
+            &self.metrics.modes.totals[self.mode as usize],
+            &self.chain.series,
+        ] {
+            series.results[self.outcome as usize].fetch_add(1, Ordering::Relaxed);
+            series.total.observe(elapsed);
+        }
         quote_trace::outcome(
-            ["FAST", "VERIFIED", "INVALID"][self.mode as usize],
+            MODES[self.mode as usize],
             OUTCOMES[self.outcome as usize],
+            elapsed,
         );
         if self.admitted {
             let counter = if self.outcome == Outcome::Success {
@@ -392,28 +479,31 @@ pub(super) async fn respond<'a, T: serde::de::DeserializeOwned, F: Future<Output
     // Decode the bounded body once. Do not meter a lossy projection that
     // might disagree with the executed request on duplicate fields.
     let request = serde_json::from_slice::<T>(body);
-    let (mode, allowed) = match &request {
+    let (chain, mode, allowed) = match &request {
         Ok(value) => {
             let (chain, kind, verification, constraints) = fields(value);
             (
+                chain,
                 Mode::parse(verification),
                 admission
                     .check_request(chain, kind, verification, constraints)
                     .is_ok(),
             )
         }
-        Err(_) => (Mode::Invalid, false),
+        Err(_) => ("", Mode::Invalid, false),
     };
+    let chain = api.metrics.modes.chain(chain, mode);
     let mut observation = Observation {
         metrics: &api.metrics,
+        chain,
         mode,
         start,
         admitted: false,
         outcome: Outcome::Cancelled,
     };
-    api.metrics.modes.0[mode as usize]
-        .requests
-        .fetch_add(1, Ordering::Relaxed);
+    for series in [&api.metrics.modes.totals[mode as usize], &chain.series] {
+        series.requests.fetch_add(1, Ordering::Relaxed);
+    }
     // Malformed and out-of-scope calls still cost the principal its normal
     // allowance. They cannot drain another tenant's verification capacity.
     let charge = (allowed && mode != Mode::Invalid).then_some(mode);
@@ -427,6 +517,7 @@ pub(super) async fn respond<'a, T: serde::de::DeserializeOwned, F: Future<Output
         Ok(value) => {
             let timing = Arc::new(Timings {
                 metrics: api.metrics.clone(),
+                chain: chain.clone(),
                 trace: quote_trace::current(),
                 mode,
                 nanos: Default::default(),
@@ -437,9 +528,9 @@ pub(super) async fn respond<'a, T: serde::de::DeserializeOwned, F: Future<Output
     };
     observation.outcome = match &reply {
         Err(error) => {
-            api.metrics
-                .quality
-                .failure(error.body["error"].as_str().unwrap_or_default());
+            let code = error.body["error"].as_str().unwrap_or_default();
+            api.metrics.quality.failure(code);
+            chain.quality.failure(code);
             Outcome::error(error)
         }
         Ok(Json(value))
@@ -451,10 +542,13 @@ pub(super) async fn respond<'a, T: serde::de::DeserializeOwned, F: Future<Output
             api.metrics
                 .quality
                 .failure("INDEPENDENT_SIMULATION_UNAVAILABLE");
+            chain.quality.failure("INDEPENDENT_SIMULATION_UNAVAILABLE");
             return Err(failure(err("INDEPENDENT_SIMULATION_UNAVAILABLE")));
         }
         Ok(Json(value)) => {
-            api.metrics.quality.observe(value);
+            api.metrics
+                .quality
+                .observe_with_chain(value, &chain.quality);
             quote_trace::success(value);
             Outcome::Success
         }
@@ -468,10 +562,14 @@ mod tests {
 
     #[tokio::test]
     async fn completed_and_detached_work_preserve_the_originating_mode() {
-        let metrics = Arc::new(Metrics::default());
-        let start = |mode| {
+        let metrics = Arc::new(Metrics {
+            modes: Modes::new(["evm:1".into(), "evm:56".into()].into_iter()),
+            ..Metrics::default()
+        });
+        let start = |chain: &str, mode| {
             Arc::new(Timings {
                 metrics: metrics.clone(),
+                chain: metrics.modes.chain(chain, mode).clone(),
                 trace: None,
                 mode,
                 nanos: Default::default(),
@@ -479,7 +577,7 @@ mod tests {
         };
         let (release, gate) = std::sync::mpsc::channel();
         let handle = TIMINGS
-            .scope(start(Mode::Fast), async move {
+            .scope(start("evm:1", Mode::Fast), async move {
                 spawn(move || {
                     gate.recv().unwrap();
                     for _ in 0..2 {
@@ -489,7 +587,7 @@ mod tests {
             })
             .await;
         TIMINGS
-            .scope(start(Mode::Verified), async {
+            .scope(start("evm:56", Mode::Verified), async {
                 let _timer = Stage::Simulation.start();
                 release.send(()).unwrap();
                 handle.await.unwrap();
@@ -507,30 +605,67 @@ mod tests {
             assert!(text.contains(&format!(
                 "xone_quote_stage_duration_seconds_count{{verification=\"{mode}\",stage=\"{stage}\"}} {expected}\n"
             )));
+            let chain = if mode == "FAST" { "evm:1" } else { "evm:56" };
+            assert!(text.contains(&format!(
+                "xone_quote_chain_stage_duration_seconds_count{{chain=\"{chain}\",verification=\"{mode}\",stage=\"{stage}\"}} {expected}\n"
+            )));
         }
+        assert!(!text.contains("chain=\"evm:56\",verification=\"FAST\""));
     }
+
+    #[tokio::test]
+    async fn final_checks_keep_the_http_origin_after_leaving_the_scope() {
+        let metrics = Arc::new(Metrics {
+            modes: Modes::new(["evm:1".into()].into_iter()),
+            ..Metrics::default()
+        });
+        let timing = Arc::new(Timings {
+            metrics: metrics.clone(),
+            chain: metrics.modes.chain("evm:1", Mode::Verified).clone(),
+            trace: None,
+            mode: Mode::Verified,
+            nanos: Default::default(),
+        });
+        let pending = TIMINGS
+            .scope(timing, async {
+                metrics.final_checks.begin_evm().finish(Ok(())).unwrap();
+                metrics.final_checks.begin_evm()
+            })
+            .await;
+        drop(pending);
+        // Direct calls without HTTP context update only the process total.
+        drop(metrics.final_checks.begin_evm());
+        let text = metrics.modes.prometheus();
+        for result in ["success", "cancelled"] {
+            assert!(text.contains(&format!(
+                "xone_quote_chain_final_verifications_total{{chain=\"evm:1\",verification=\"VERIFIED\",engine=\"evm\",result=\"{result}\"}} 1\n"
+            )));
+        }
+        assert!(metrics.final_checks.prometheus().contains(
+            "xone_quote_final_verifications_total{engine=\"evm\",result=\"cancelled\"} 2\n"
+        ));
+    }
+
     #[test]
     fn final_verdicts_count_each_attempt_and_preserve_worker_failures() {
         let checks = FinalChecks::default();
-        let mut outage = checks.evm.begin();
+        let mut outage = checks.begin_evm();
         outage.worker_error("SIMULATION_WORKER_IO");
         let failure: Result<()> = outage.finish(Err(err("SIMULATION_FAILED")));
         assert_eq!(failure.unwrap_err().0, "SIMULATION_FAILED");
-        let mut rejected = checks.evm.begin();
+        let mut rejected = checks.begin_evm();
         rejected.worker_error("EVM_NODE_SIMULATION_MISMATCH");
         rejected
             .finish::<()>(Err(err("SIMULATION_FAILED")))
             .unwrap_err();
-        checks.evm.begin().finish(Ok(())).unwrap();
-        drop(checks.evm.begin());
+        checks.begin_evm().finish(Ok(())).unwrap();
+        drop(checks.begin_evm());
         checks
-            .solana
-            .begin()
+            .begin_solana()
             .finish::<()>(Err(err("BUDGET_EXHAUSTED")))
             .unwrap_err();
         checks
-            .solana
-            .begin()
+            .begin_solana()
             .finish::<()>(Err(err("SOLANA_CANDIDATE_ROUTE_BINDING")))
             .unwrap_err();
         assert_eq!(
@@ -552,6 +687,7 @@ mod tests {
         let metrics = Metrics::default();
         drop(Observation {
             metrics: &metrics,
+            chain: metrics.modes.chain("unknown", Mode::Verified),
             mode: Mode::Verified,
             start: Instant::now(),
             admitted: true,
@@ -567,5 +703,11 @@ mod tests {
             text.contains("xone_quote_mode_duration_seconds_count{verification=\"VERIFIED\"} 1\n")
         );
         assert!(text.contains("xone_quote_mode_duration_seconds_count{verification=\"FAST\"} 0\n"));
+        assert!(text.contains(
+            "xone_quote_chain_mode_results_total{chain=\"__other__\",verification=\"VERIFIED\",result=\"cancelled\"} 1\n"
+        ));
+        assert!(text.contains(
+            "xone_quote_chain_mode_duration_seconds_count{chain=\"__other__\",verification=\"VERIFIED\"} 1\n"
+        ));
     }
 }

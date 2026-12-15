@@ -650,7 +650,7 @@ impl Api {
         shared_replay: Option<&Value>,
         deadline: Instant,
     ) -> Result<Value> {
-        let mut attempt = self.metrics.final_checks.evm.begin();
+        let mut attempt = self.metrics.final_checks.begin_evm();
         let result = self.verify_execution_attempt(
             backend, selected, quote, shared_replay, deadline, &mut attempt,
         ).await;

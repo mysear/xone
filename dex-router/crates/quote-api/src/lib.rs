@@ -626,6 +626,10 @@ impl Api {
             BTreeMap::new()
         };
         let logger = Logger::new(&config);
+        let metrics = Metrics {
+            modes: quote_metrics::Modes::new(config.config.chains.iter().map(|c| c.key.clone())),
+            ..Metrics::default()
+        };
         Ok(Self {
             quotas: Arc::new(tenant::Quotas::new(&config)),
             scope_recovery: Arc::new(scope_recovery::catalog(&config)),
@@ -654,7 +658,7 @@ impl Api {
             receipts,
             flights: Arc::new(flights),
             estimate_flights: Arc::default(),
-            metrics: Arc::new(Metrics::default()),
+            metrics: Arc::new(metrics),
         })
     }
     fn has_evm_simulation(&self) -> bool {

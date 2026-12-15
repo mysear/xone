@@ -81,6 +81,11 @@ def run(args, cases):
             from shared_update_rocksdb import collect as collect_rocksdb
             report.setdefault('rocksdb', []).append(collect_rocksdb(bank, phase))
 
+    def sample_router(name):
+        if args.quote_metrics:
+            from shared_update_quote_metrics import collect
+            report.setdefault('quote_metrics', {})[name] = collect(name, *routers[name])
+
     with ExitStack() as stack:
         active = Active(stack, args)
         chains = list(active.chains)
@@ -182,6 +187,7 @@ def run(args, cases):
             wait()
             replica_match(batch('primary', 'initial', 0), batch('original', 'initial', 0), 'initial', scope)
             sample('initial')
+            sample_router('original')
         require(routers['original'][1].poll() is not None, 'UPDATE_ORIGINAL_STILL_RUNNING')
         report['stopped_ns'] = time.monotonic_ns()
         try:
@@ -194,6 +200,8 @@ def run(args, cases):
         start(stack, 'rebuilt')
         replica_match(batch('primary', 'restored', 2), batch('rebuilt', 'restored', 2), 'restored', scope)
         sample('restored')
+        sample_router('primary')
+        sample_router('rebuilt')
     report['active'] = active.finish()
     for case in fixed.values():
         trace = case['source'].trace
@@ -213,6 +221,7 @@ def main():
     cli.add_argument('--debug', action='store_true', help='enable Go and Router source diagnostics')
     cli.add_argument('--pebble', action='store_true', help='sample Go parser storage metrics after each stable phase')
     cli.add_argument('--rocksdb', action='store_true', help='sample Rust parser storage metrics after each stable phase')
+    cli.add_argument('--quote-metrics', action='store_true', help='sample each Router after its last quote wave')
     for name in ('bsc-sha256', 'word-sha256'):
         cli.add_argument('--' + name, required=True)
     args = cli.parse_args()

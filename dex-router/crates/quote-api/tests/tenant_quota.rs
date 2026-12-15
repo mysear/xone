@@ -241,6 +241,22 @@ async fn traces_link_server_requests_to_the_selected_snapshot_without_user_field
     }
 }
 
+async fn metrics(api: &Api) -> String {
+    let response = api
+        .handler()
+        .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    String::from_utf8(
+        to_bytes(response.into_body(), 2 << 20)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap()
+}
+
 #[tokio::test]
 async fn stage_counts_follow_work_not_fast_cache_hits() {
     let api = api();
@@ -254,24 +270,100 @@ async fn stage_counts_follow_work_not_fast_cache_hits() {
         let cached = ok(&api, "b", "/v1/quotes", quote(out, true, false)).await;
         assert_eq!(original["quoteId"], cached["quoteId"]);
     }
-    let response = api
-        .handler()
-        .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
-        .await
-        .unwrap();
-    let text = String::from_utf8(
-        to_bytes(response.into_body(), 2 << 20)
-            .await
-            .unwrap()
-            .to_vec(),
-    )
-    .unwrap();
+    let text = metrics(&api).await;
+    let key = format!("chain={CHAIN:?},verification=\"FAST\"");
     for stage in ["queue", "search", "allocation", "math"] {
         assert!(text.contains(&format!(
             "xone_quote_stage_duration_seconds_count{{verification=\"FAST\",stage=\"{stage}\"}} 2\n"
         )));
+        assert!(text.contains(&format!(
+            "xone_quote_chain_stage_duration_seconds_count{{{key},stage=\"{stage}\"}} 2\n"
+        )));
+    }
+    for kind in ["EXACT_IN", "EXACT_OUT"] {
+        assert!(text.contains(&format!(
+            "xone_quote_chain_quality_responses_total{{{key},kind={kind:?}}} 2\n"
+        )));
     }
     assert!(text.contains("xone_quote_mode_duration_seconds_count{verification=\"FAST\"} 4\n"));
+    assert!(text.contains(&format!(
+        "xone_quote_chain_mode_duration_seconds_count{{{key}}} 4\n"
+    )));
+}
+
+#[tokio::test]
+async fn chain_mode_histograms_partition_authenticated_requests_without_user_labels() {
+    const OTHER: &str = "evm:31338";
+    let mut cfg = api().config.as_ref().clone();
+    let mut second = cfg.config.chains[0].clone();
+    second.key = OTHER.into();
+    cfg.config.chains.push(second);
+    let policy = cfg.config.api.tenants.get_mut("b").unwrap();
+    policy.allowed_chains.push(OTHER.into());
+    policy.allowed_verifications.push("VERIFIED".into());
+    let api = Api::new(cfg).unwrap();
+    for chain in [CHAIN, OTHER] {
+        let mut snapshot = baseline();
+        snapshot.reference.block.chain_key = chain.into();
+        snapshot.pools[0].chain_key = chain.into();
+        bound_v2_snapshot::bind(&mut snapshot);
+        api.replica.install_baseline(snapshot).unwrap();
+    }
+    let path = "/v1/quotes";
+    let mut body = quote(false, true, false);
+    let (status, _) = call(&api, "unauthorized", path, body.clone()).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    ok(&api, "b", path, body.clone()).await;
+    body["chainKey"] = OTHER.into();
+    ok(&api, "b", path, body.clone()).await;
+    denied(&api, "a", path, body.clone()).await;
+    let mut verified = body.clone();
+    verified["verification"] = "VERIFIED".into();
+    let (_, error) = call(&api, "b", path, verified).await;
+    assert_eq!(error["error"], "INDEPENDENT_SIMULATION_UNAVAILABLE");
+    for chain in ["evm:900001", "evm:900002\",user_label=\"secret"] {
+        body["chainKey"] = chain.into();
+        denied(&api, "b", path, body.clone()).await;
+    }
+    let text = metrics(&api).await;
+    assert!(!text.contains("evm:90000"));
+    assert!(!text.contains("user_label"));
+    for (chain, mode, count, success, denied, verification) in [
+        (CHAIN, "FAST", 1, 1, 0, 0),
+        (OTHER, "FAST", 2, 1, 1, 0),
+        ("__other__", "FAST", 2, 0, 2, 0),
+        (OTHER, "VERIFIED", 1, 0, 0, 1),
+    ] {
+        let key = format!("chain={chain:?},verification={mode:?}");
+        for (name, extra, expected) in [
+            ("mode_requests_total", "", count),
+            ("mode_duration_seconds_count", "", count),
+            ("mode_duration_seconds_bucket", ",le=\"+Inf\"", count),
+            ("mode_results_total", ",result=\"success\"", success),
+            ("mode_results_total", ",result=\"denied\"", denied),
+            (
+                "mode_results_total",
+                ",result=\"verification\"",
+                verification,
+            ),
+            ("quality_responses_total", ",kind=\"EXACT_IN\"", success),
+        ] {
+            let sample = format!("xone_quote_chain_{name}{{{key}{extra}}} {expected}");
+            assert_eq!(
+                text.lines().filter(|line| *line == sample).count(),
+                1,
+                "{sample}"
+            );
+        }
+    }
+    for (mode, expected) in [("FAST", 5), ("VERIFIED", 1)] {
+        for name in ["mode_requests_total", "mode_duration_seconds_count"] {
+            assert!(text.contains(&format!(
+                "xone_quote_{name}{{verification={mode:?}}} {expected}\n"
+            )));
+        }
+    }
+    assert!(text.contains("xone_quote_quality_responses_total{kind=\"EXACT_IN\"} 2\n"));
 }
 
 #[tokio::test]
@@ -308,18 +400,7 @@ async fn split_limits_isolate_verification_modes_across_all_quote_routes() {
         }
         let (status, _) = call(&api, "b", "/v1/quotes", json!({})).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        let response = api
-            .handler()
-            .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        let text = String::from_utf8(
-            to_bytes(response.into_body(), 2 << 20)
-                .await
-                .unwrap()
-                .to_vec(),
-        )
-        .unwrap();
+        let text = metrics(&api).await;
         for (mode, result) in [
             ("FAST", "rate_limited"),
             ("VERIFIED", "rate_limited"),
@@ -328,6 +409,14 @@ async fn split_limits_isolate_verification_modes_across_all_quote_routes() {
             assert!(text.lines().any(|line| line
                 == format!(
                 "xone_quote_mode_results_total{{verification=\"{mode}\",result=\"{result}\"}} 1"
+            )));
+            let chain = if mode == "INVALID" {
+                "__other__"
+            } else {
+                CHAIN
+            };
+            assert!(text.contains(&format!(
+                "xone_quote_chain_mode_results_total{{chain={chain:?},verification={mode:?},result={result:?}}} 1\n"
             )));
         }
         assert!(text.contains(

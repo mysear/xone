@@ -37,7 +37,7 @@ pub(super) fn verify_quote(
     quote: &mut Value,
 ) -> Result<Value> {
     let _simulation = crate::quote_metrics::Stage::Simulation.start();
-    let attempt = api.metrics.final_checks.solana.begin();
+    let attempt = api.metrics.final_checks.begin_solana();
     attempt.finish(verify_selected_execution(api, view, context, expires, quote))
 }
 

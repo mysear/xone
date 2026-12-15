@@ -124,6 +124,54 @@ fn make_pair(split: bool, exact_out: bool) -> (Bank, Pool, Value) {
     (bank, second, req)
 }
 
+#[tokio::test]
+async fn verified_quote_chain_metrics_follow_original_program_checks() {
+    use axum::{
+        body::{to_bytes, Body},
+        http::Request,
+    };
+    use tower::ServiceExt;
+
+    // Quote only. Each direction uses its own Bank and original CPMM programs.
+    for (exact_out, path) in [(false, "/v1/quote"), (true, "/v1/quote-exact-out")] {
+        let (mut bank, second, mut req) = make_pair(false, exact_out);
+        req["verification"] = "VERIFIED".into();
+        let (api, snapshot, rpc, owner) = same_bank(&mut bank, Some(second), 1).await;
+        let quote = call(&api, path, req.clone()).await;
+        assert_eq!(quote["verification"]["level"], "VERIFIED");
+        assert_eq!(quote["verification"]["success"], true);
+        single_comparison::verify(&quote, &req, false, 1);
+        let response = api
+            .handler()
+            .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert!(response.status().is_success());
+        let text = String::from_utf8(
+            to_bytes(response.into_body(), 2 << 20)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        let chain = snapshot.reference.block.chain_key;
+        let key = format!("chain={chain:?},verification=\"VERIFIED\"");
+        let kind = if exact_out { "EXACT_OUT" } else { "EXACT_IN" };
+        for sample in [
+            format!("xone_quote_chain_mode_results_total{{{key},result=\"success\"}} 1"),
+            format!("xone_quote_chain_quality_responses_total{{{key},kind={kind:?}}} 1"),
+            format!("xone_quote_chain_final_verifications_total{{{key},engine=\"solana\",result=\"success\"}} 1"),
+            format!("xone_quote_chain_stage_duration_seconds_count{{{key},stage=\"simulation\"}} 1"),
+        ] {
+            assert!(text.lines().any(|line| line == sample), "{sample}");
+        }
+        for task in [rpc, owner] {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+}
+
 async fn quote_pair(split: bool, exact_out: bool, price: u64) -> Value {
     let (mut bank, second, mut req) = make_pair(split, exact_out);
     if !split || price > 0 {

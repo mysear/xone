@@ -38,6 +38,24 @@ class UpdateResourcesTests(unittest.TestCase):
         self.samples.write_text(''.join(json.dumps(row) + '\n' for row in self.rows))
         return resources.audit(self.root, self.samples)
 
+    def test_record_sampling_interval(self):
+        for interval in (None, 10, 50, 1000):
+            argv = ['resources', '--record', str(self.samples)]
+            if interval is not None:
+                argv += ['--interval-ms', str(interval)]
+            with patch.object(sys, 'argv', argv + ['--', 'run', '--flag']), patch.object(resources, 'record') as record:
+                resources.main()
+                record.assert_called_once_with(self.samples, ['run', '--flag'], interval or 250)
+
+    def test_invalid_sampling_intervals_rejected_before_launch(self):
+        for value in ('-1', '0', '9', '1001', '1.5', 'invalid'):
+            argv = ['resources', '--interval-ms', value, '--record', str(self.samples), '--', 'run']
+            with patch.object(sys, 'argv', argv), patch.object(sys, 'stderr'), patch.object(resources, 'record') as record:
+                with self.assertRaises(SystemExit) as error:
+                    resources.main()
+                self.assertEqual(error.exception.code, 2)
+                record.assert_not_called()
+
     def test_observed_distributions_and_incomplete_phases(self):
         result = self.audit()
         self.assertFalse(result['production_ready'])
