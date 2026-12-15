@@ -2190,8 +2190,9 @@ fn optimize_inner<'a>(
         if grid_exhaustive && off_grid.len() == 0 && solver.execution.refinement_until.is_some() {
             let remaining = limits.max_evaluations - solver.evaluations;
             let mut pending = Vec::new();
+            let mut deferred = Vec::new();
             for family in split_families(&solver.family) {
-                let proposals = super::search::remaining_shared_splits(
+                let (proposals, triple) = super::search::remaining_shared_splits(
                     pools, paths.iter().enumerate().filter_map(|(i, path)| {
                         family.accepts(solver.family[i]).then_some((i, path.edges.as_slice()))
                     }),
@@ -2200,6 +2201,7 @@ fn optimize_inner<'a>(
                 )?;
                 off_grid_seeds.extend(proposals.iter().cloned());
                 pending.extend(proposals);
+                deferred.extend(triple);
                 // Keep the extra candidate as a truncation witness across families.
                 if pending.len() > remaining {
                     break;
@@ -2207,6 +2209,13 @@ fn optimize_inner<'a>(
             }
             off_grid = pending.into_iter();
             solver.evaluate_off_grid(&mut off_grid, limits.max_evaluations)?;
+            // Drain every family's integer plans before spending time on
+            // estimates. Score each batch before scanning the next family.
+            for triple in deferred {
+                triple.queue(&mut off_grid, limits.max_evaluations - solver.evaluations,
+                    &mut off_grid_seeds, || solver.check())?;
+                solver.evaluate_off_grid(&mut off_grid, limits.max_evaluations)?;
+            }
         }
         // The next finer step or order change need not have been queued at
         // handoff. Check for an actual missed neighbor after all backfills.

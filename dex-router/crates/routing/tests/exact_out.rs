@@ -369,6 +369,47 @@ fn reserve_only_v2_uses_the_minimum_whole_input_without_funds() {
 }
 
 #[test]
+fn complete_v2_reverse_quotes_match_per_hop_repricing_on_each_fill() {
+    let f = data();
+    let c = f["cases"].as_array().unwrap().iter().find(|case| {
+        case["path"].as_array().unwrap().len() == 4 && case["amount_out"] == "1000000000000000000"
+    }).unwrap();
+    let pools: Vec<Pool> = serde_json::from_value(c["pools"].clone()).unwrap();
+    let path = edges(&pools, c["path"].as_array().unwrap());
+    assert!(path.iter().all(|edge| edge.protocol == xone_domain::v2_swap::PROFILE));
+    let funds = Funds {
+        sender: f["context"]["sender"].as_str().unwrap(),
+        recipient: f["context"]["recipient"].as_str().unwrap(),
+    };
+    let output: Amount = c["amount_out"].as_str().unwrap().parse().unwrap();
+    let mut state: BTreeMap<_, _> = pools.into_iter().map(|p| (p.pool_id.clone(), p)).collect();
+    let mut previous = None;
+    for _ in 0..2 {
+        let mut expected = state.clone();
+        let mut amounts = vec![output.clone()];
+        for edge in path.iter().rev() {
+            let q = xone_protocol_math::exact_out::quote_exact_out(
+                &expected[&edge.pool_id], amounts.last().unwrap(), edge.zero_for_one,
+            ).unwrap();
+            amounts.push(q.amount_in);
+        }
+        amounts.reverse();
+        for (edge, pair) in path.iter().zip(amounts.windows(2)) {
+            let q = xone_protocol_math::exact_out::quote_exact_out(
+                &expected[&edge.pool_id], &pair[1], edge.zero_for_one,
+            ).unwrap();
+            assert_eq!(q.amount_in, pair[0]);
+            expected.insert(edge.pool_id.clone(), q.next_pool);
+        }
+        let q = xone_routing::exact_out::evaluate_path(&mut state, &path, &output, funds).unwrap();
+        assert_eq!(q.amounts, amounts);
+        assert_eq!(state, expected);
+        assert_ne!(previous.as_ref(), Some(&q.amount_in));
+        previous = Some(q.amount_in);
+    }
+}
+
+#[test]
 fn reverse_targets_then_forward_state_replay_match_every_original_router_path() {
     let f = data();
     let sender = f["context"]["sender"].as_str().unwrap();

@@ -226,7 +226,7 @@ async fn complete_diamond_exposes_candidate_loss_in_both_directions() {
         &PAIRS,
         &[(1, 53), (2, 53)],
         "XONE_SMALL_GRAPH_OUTPUT",
-        false,
+        Mode::Fixed,
     )
     .await;
 }
@@ -243,7 +243,7 @@ async fn three_branches_replay_each_shared_pool_update_in_both_directions() {
         &three_branches(),
         &[(3, 53), (3, 32)],
         "XONE_THREE_GRAPH_OUTPUT",
-        false,
+        Mode::Fixed,
     )
     .await;
 }
@@ -261,7 +261,188 @@ async fn three_branch_integer_quality_sweep() {
     let end = bound("XONE_THREE_SWEEP_MAX", 80);
     assert!((38..=128).contains(&start) && (start..=128).contains(&end));
     let cases: Vec<_> = (start..=end).map(|total| (3, total)).collect();
-    check_graph(&three_branches(), &cases, "XONE_THREE_SWEEP_OUTPUT", true).await;
+    check_graph(
+        &three_branches(),
+        &cases,
+        "XONE_THREE_SWEEP_OUTPUT",
+        Mode::Sweep,
+    )
+    .await;
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Fixed,
+    Sweep,
+    Performance,
+}
+
+#[tokio::test]
+#[ignore = "run in release mode without concurrent load, optionally set XONE_THREE_PERF_OUTPUT"]
+async fn three_branch_release_performance() {
+    assert!(!cfg!(debug_assertions), "use cargo test --release");
+    // Read only the checked-in timing defaults, without resolving production secrets.
+    let prod: Value =
+        serde_json::from_slice(&std::fs::read("../../config/config-prod.yaml").unwrap()).unwrap();
+    assert_eq!(prod["api"]["quote_timeout_ms"], 1500);
+    assert_eq!(prod["routing"]["quote_ttl_ms"], 5000);
+    let cases: Vec<_> = (38..=128).map(|total| (3, total)).collect();
+    check_graph(
+        &three_branches(),
+        &cases,
+        "XONE_THREE_PERF_OUTPUT",
+        Mode::Performance,
+    )
+    .await;
+}
+
+async fn measure_http(api: &Api, uri: &str, req: &Value) -> (Value, u64, u16) {
+    use super::{to_bytes, ServiceExt};
+    let handler = api.handler();
+    let request = Request::post(uri)
+        .header("authorization", format!("Bearer {}", api.config.token))
+        .header("content-type", "application/json")
+        .body(Body::from(req.to_string()))
+        .unwrap();
+    let start = std::time::Instant::now();
+    let response = handler.oneshot(request).await.unwrap();
+    let status = response.status().as_u16();
+    let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    let elapsed_ns = u64::try_from(start.elapsed().as_nanos()).unwrap();
+    (serde_json::from_slice(&bytes).unwrap(), elapsed_ns, status)
+}
+
+fn performance_budget_ok(quality: &Value, flow: &str) -> bool {
+    let Some(cut) = quality["sharedSearch"][flow]["branchTruncated"].as_bool() else {
+        return false;
+    };
+    let reasons = if cut {
+        json!(["SHARED_BRANCH_LIMIT"])
+    } else {
+        json!([])
+    };
+    let search = &quality["candidateSearch"];
+    let allocation = &quality["allocationSearch"];
+    quality["budgetExhausted"] == cut
+        && quality["budgetReasons"] == reasons
+        && search["retainedPaths"] == 3
+        && search["candidateLimitDropped"] == 0
+        && search["budgetExhausted"] == false
+        && search["refinementDeadlineHit"] == false
+        && allocation["maxEvaluations"] == 1500
+        && allocation["evaluations"]
+            .as_u64()
+            .is_some_and(|n| n <= 1500)
+        && allocation["exhaustiveWithinGrid"] == true
+        && allocation["allocationLimitHit"] == false
+        && allocation["refinementDeadlineHit"] == false
+        && allocation["budgetExhausted"] == false
+}
+
+fn distribution(rows: &[&Value]) -> Value {
+    let mut ns: Vec<_> = rows
+        .iter()
+        .map(|r| r["elapsed_ns"].as_u64().unwrap())
+        .collect();
+    ns.sort_unstable();
+    let rank = |percent: usize| ns[(percent * ns.len()).div_ceil(100) - 1];
+    let count = |predicate: fn(&Value) -> bool| rows.iter().filter(|r| predicate(r)).count();
+    let misses = count(|r| r["status"] == 200 && r["actual"] != r["best"]);
+    let errors = count(|r| r["status"] != 200);
+    let budget_failures = count(|r| r["status"] == 200 && r["budget_ok"] != true);
+    let timeouts = count(|r| {
+        r["status"] == 504
+            || r["status"] == 408
+            || r["elapsed_ns"].as_u64().unwrap() > 1_500_000_000
+    });
+    json!({
+        "count":rows.len(),"p50_ns":rank(50),"p95_ns":rank(95),"p99_ns":rank(99),
+        "errors":errors,"timeouts":timeouts,"suboptimal":misses,
+        "budget_failures":budget_failures,
+        "budget_exhausted":count(|r| r["quote"]["quality"]["budgetExhausted"] == true),
+        "passed":errors == 0 && timeouts == 0 && misses == 0 && budget_failures == 0 && rank(95) <= 200_000_000 && rank(99) <= 500_000_000
+    })
+}
+
+fn performance_report(rows: &[Value]) -> Value {
+    assert_eq!(rows.len(), 364);
+    let overall = distribution(&rows.iter().collect::<Vec<_>>());
+    let mut groups = Vec::new();
+    for from in [31, 35] {
+        for kind in ["EXACT_IN", "EXACT_OUT"] {
+            let group: Vec<_> = rows
+                .iter()
+                .filter(|r| r["from"] == from && r["request"]["kind"] == kind)
+                .collect();
+            assert_eq!(group.len(), 91);
+            for (amount, row) in (38..=128).zip(&group) {
+                assert_eq!(row["total"], amount);
+            }
+            groups.push(json!({"from":from,"kind":kind,"summary":distribution(&group)}));
+        }
+    }
+    let passed = overall["passed"] == true && groups.iter().all(|g| g["summary"]["passed"] == true);
+    json!({"scope":"local sequential in-process FAST HTTP, seven fixed pools, fresh API per amount",
+           "quote_timeout_ms":1500,"quote_ttl_ms":5000,"max_evaluations":1500,
+           "overall":overall,"groups":groups,"passed":passed})
+}
+
+#[test]
+fn latency_gate_uses_nearest_rank_and_keeps_failed_requests() {
+    let mut rows: Vec<_> = (1..=100)
+        .map(|n| json!({"status":200,"elapsed_ns":n * 1_000_000,"best":"2","actual":"2","budget_ok":true}))
+        .collect();
+    let summary = |rows: &[Value]| distribution(&rows.iter().collect::<Vec<_>>());
+    let good = summary(&rows);
+    assert_eq!(good["p50_ns"], 50_000_000);
+    assert_eq!(good["p95_ns"], 95_000_000);
+    assert_eq!(good["p99_ns"], 99_000_000);
+    assert_eq!(good["passed"], true);
+    rows[99]["actual"] = json!("1");
+    rows[98]["status"] = json!(504);
+    let failed = summary(&rows);
+    assert_eq!(failed["errors"], 1);
+    assert_eq!(failed["timeouts"], 1);
+    assert_eq!(failed["suboptimal"], 1);
+    assert_eq!(failed["passed"], false);
+    for row in &mut rows[94..] {
+        row["elapsed_ns"] = json!(200_000_001);
+    }
+    assert_eq!(summary(&rows)["p95_ns"], 200_000_001);
+}
+
+#[test]
+fn unexpected_budget_reasons_fail_even_with_optimal_amounts() {
+    let mut quality = json!({
+        "sharedSearch":{"sharedPrefix":{"branchTruncated":true}},
+        "budgetExhausted":true,"budgetReasons":["SHARED_BRANCH_LIMIT"],
+        "candidateSearch":{"retainedPaths":3,"candidateLimitDropped":0,
+            "budgetExhausted":false,"refinementDeadlineHit":false},
+        "allocationSearch":{"maxEvaluations":1500,"evaluations":500,
+            "exhaustiveWithinGrid":true,"allocationLimitHit":false,
+            "budgetExhausted":false,"refinementDeadlineHit":false}
+    });
+    let summary = |quality: &Value| {
+        distribution(&[&json!({
+            "status":200,"elapsed_ns":10,"actual":"42","best":"42",
+            "budget_ok":performance_budget_ok(quality,"sharedPrefix"),"quote":{"quality":quality}
+        })])
+    };
+    assert_eq!(summary(&quality)["passed"], true);
+    quality["budgetReasons"] = json!(["ALLOCATION_LIMIT", "SHARED_BRANCH_LIMIT"]);
+    let report = summary(&quality);
+    assert_eq!(report["budget_failures"], 1);
+    assert_eq!(report["passed"], false);
+    quality["budgetReasons"] = json!(["SHARED_BRANCH_LIMIT"]);
+    for (key, value) in [
+        ("exhaustiveWithinGrid", false),
+        ("allocationLimitHit", true),
+        ("refinementDeadlineHit", true),
+    ] {
+        quality["allocationSearch"][key] = json!(value);
+        assert_eq!(summary(&quality)["passed"], false);
+        quality["allocationSearch"][key] = json!(!value);
+    }
 }
 
 async fn timed_quote(api: &Api, uri: &str, req: &Value) -> (Value, u128) {
@@ -271,7 +452,9 @@ async fn timed_quote(api: &Api, uri: &str, req: &Value) -> (Value, u128) {
     (quote, start.elapsed().as_micros())
 }
 
-async fn check_graph(pairs: &[Pair], cases: &[(usize, u64)], variable: &str, sweep: bool) {
+async fn check_graph(pairs: &[Pair], cases: &[(usize, u64)], variable: &str, mode: Mode) {
+    let sweep = mode != Mode::Fixed;
+    let performance = mode == Mode::Performance;
     let output = std::env::var_os(variable);
     let initial: Vec<_> = pairs.iter().map(|&(_, _, r)| (r, r)).collect();
     let branches = (pairs.len() - 1) / 2;
@@ -298,9 +481,14 @@ async fn check_graph(pairs: &[Pair], cases: &[(usize, u64)], variable: &str, swe
     for &(cap, total) in cases {
         let mut cfg = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
         cfg.token = "explicit-full-graph-test-credential".into();
-        cfg.config.api.quote_timeout_ms = if total == 32 || sweep { 60000 } else { 10000 };
-        if total == 32 || sweep {
+        if performance {
+            assert_eq!(cfg.config.api.quote_timeout_ms, 1500);
+            assert_eq!(cfg.config.routing.quote_ttl_ms, 5000);
+        } else if total == 32 || sweep {
+            cfg.config.api.quote_timeout_ms = 60000;
             cfg.config.routing.quote_ttl_ms = 60000;
+        } else {
+            cfg.config.api.quote_timeout_ms = 10000;
         }
         cfg.config.routing.max_hops = 3;
         cfg.config.routing.max_candidates = cap;
@@ -346,8 +534,21 @@ async fn check_graph(pairs: &[Pair], cases: &[(usize, u64)], variable: &str, swe
                     req["sellAmount"] = json!(total.to_string());
                     "/v1/quote"
                 };
-                let (q, elapsed_us) = timed_quote(&api, uri, &req).await;
+                let (q, elapsed_ns, status) = if performance {
+                    measure_http(&api, uri, &req).await
+                } else {
+                    let (q, us) = timed_quote(&api, uri, &req).await;
+                    (q, u64::try_from(us * 1000).unwrap(), 200)
+                };
+                let elapsed_us = elapsed_ns / 1000;
                 let (best, plans) = exhaustive(&initial, &paths, out, total);
+                if performance {
+                    records.push(json!({"from":from,"to":to,"total":total,"request":req,"quote":q,
+                                        "status":status,"elapsed_ns":elapsed_ns,"best":best.to_string(),"plans":plans}));
+                    if status != 200 {
+                        continue;
+                    }
+                }
                 let actual = replay(&q, &initial, &paths, out, total);
                 let used = q["routes"].as_array().unwrap().len();
                 assert!((1..=cap).contains(&used));
@@ -355,7 +556,9 @@ async fn check_graph(pairs: &[Pair], cases: &[(usize, u64)], variable: &str, swe
                 if branches == 2 {
                     assert_eq!(used, cap);
                 }
-                if output.is_some() {
+                if performance {
+                    records.last_mut().unwrap()["actual"] = json!(actual.to_string());
+                } else if output.is_some() {
                     records.push(json!({"snapshot":bank,"request":req,"quote":q,
                                         "best":best.to_string(),"actual":actual.to_string()}));
                 }
@@ -376,8 +579,10 @@ async fn check_graph(pairs: &[Pair], cases: &[(usize, u64)], variable: &str, swe
                 assert_eq!(digest.len(), 64);
                 assert!(digest.bytes().all(|b| b.is_ascii_hexdigit()));
                 let search = &quality["candidateSearch"];
-                assert_eq!(search["retainedPaths"], cap);
-                assert_eq!(search["candidateLimitDropped"], branches - cap);
+                if !performance {
+                    assert_eq!(search["retainedPaths"], cap);
+                    assert_eq!(search["candidateLimitDropped"], branches - cap);
+                }
                 println!(
                     "reasons={} evaluations={}",
                     quality["budgetReasons"], quality["allocationSearch"]["evaluations"]
@@ -398,37 +603,47 @@ async fn check_graph(pairs: &[Pair], cases: &[(usize, u64)], variable: &str, swe
                     } else {
                         "sharedSuffix"
                     };
-                    let cut = quality["sharedSearch"][flow]["branchTruncated"]
-                        .as_bool()
-                        .unwrap();
-                    assert_eq!(quality["budgetExhausted"], cut);
-                    assert_eq!(
-                        quality["budgetReasons"],
-                        if cut {
-                            json!(["SHARED_BRANCH_LIMIT"])
-                        } else {
-                            json!([])
+                    if performance {
+                        records.last_mut().unwrap()["budget_ok"] =
+                            json!(performance_budget_ok(quality, flow));
+                    } else {
+                        let cut = quality["sharedSearch"][flow]["branchTruncated"]
+                            .as_bool()
+                            .unwrap();
+                        assert_eq!(quality["budgetExhausted"], cut);
+                        assert_eq!(
+                            quality["budgetReasons"],
+                            if cut {
+                                json!(["SHARED_BRANCH_LIMIT"])
+                            } else {
+                                json!([])
+                            }
+                        );
+                        if !sweep {
+                            assert_eq!(cut, total == 53 || (out && from == 31));
                         }
-                    );
+                    }
                     if sweep {
                         assert_eq!(
                             q["searchPolicyLimits"]["policyVersion"],
                             "quote-search-policy/215"
                         );
-                        if total <= 80 {
+                        if !performance && total <= 80 {
                             assert_eq!(gap, 0, "from={from} total={total} exact_out={out}");
                         }
                         // Policy /214 returned 31 at 42 despite a 32-atom three-way fill.
                         // Policy /213 needed 58 input at 42 and returned 35 at 47.
-                        match (from, total, out) {
-                            (31, 42, false) => assert_eq!((best, actual), (32, 32)),
-                            (31, 42, true) => assert_eq!((best, actual), (55, 55)),
-                            (31, 47, false) => assert_eq!((best, actual), (36, 36)),
-                            _ => {}
+                        if !performance {
+                            match (from, total, out) {
+                                (31, 42, false) => assert_eq!((best, actual), (32, 32)),
+                                (31, 42, true) => assert_eq!((best, actual), (55, 55)),
+                                (31, 47, false) => assert_eq!((best, actual), (36, 36)),
+                                _ => {}
+                            }
+                            let allocation = &quality["allocationSearch"];
+                            assert_eq!(allocation["maxEvaluations"], 1500);
+                            assert!(allocation["evaluations"].as_u64().unwrap() <= 1500);
                         }
-                        let allocation = &quality["allocationSearch"];
-                        assert_eq!(allocation["maxEvaluations"], 1500);
-                        assert!(allocation["evaluations"].as_u64().unwrap() <= 1500);
                         let claim = quality["optimalityClaim"].as_str().unwrap();
                         let scoped = if out {
                             matches!(
@@ -446,8 +661,6 @@ async fn check_graph(pairs: &[Pair], cases: &[(usize, u64)], variable: &str, swe
                         };
                         assert!(scoped, "gap={gap} claim={claim}");
                         println!("plans={plans} claim={claim}");
-                    } else {
-                        assert_eq!(cut, total == 53 || (out && from == 31));
                     }
                     if total == 32 {
                         assert_eq!(quality["allocationSearch"]["evaluations"], 2979);
@@ -483,8 +696,10 @@ async fn check_graph(pairs: &[Pair], cases: &[(usize, u64)], variable: &str, swe
                         );
                     }
                 }
-                assert_eq!(quality["allocationSearch"]["exhaustiveWithinGrid"], true);
-                assert_eq!(quality["allocationSearch"]["budgetExhausted"], false);
+                if !performance {
+                    assert_eq!(quality["allocationSearch"]["exhaustiveWithinGrid"], true);
+                    assert_eq!(quality["allocationSearch"]["budgetExhausted"], false);
+                }
                 assert_eq!(
                     quality["objectiveBound"]["candidatePaths"], cap,
                     "{quality}"
@@ -519,7 +734,18 @@ async fn check_graph(pairs: &[Pair], cases: &[(usize, u64)], variable: &str, swe
     if !sweep {
         assert!(used_all, "no quote exercised every shared branch");
     }
-    if let Some(path) = output {
+    if performance {
+        let report = performance_report(&records);
+        println!("{report}");
+        if let Some(path) = output {
+            serde_json::to_writer(
+                std::fs::File::create_new(path).unwrap(),
+                &json!({"summary":report,"snapshot":bank,"rows":records}),
+            )
+            .unwrap();
+        }
+        assert_eq!(report["passed"], true, "{report}");
+    } else if let Some(path) = output {
         serde_json::to_writer(std::fs::File::create_new(path).unwrap(), &records).unwrap();
     }
 }

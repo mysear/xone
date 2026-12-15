@@ -218,6 +218,46 @@ fn visit_shared_triples(
     Ok(())
 }
 
+/// Keep only path references until the cheaper integer plans have actually
+/// been scored. A soft deadline in the reserve scan must preserve their best.
+pub(super) struct DeferredTriple<'a> {
+    pools: &'a [Pool],
+    paths: [&'a [Edge]; 3],
+    eligible: [usize; 3],
+    atoms: usize,
+    parts: usize,
+    quantity: Quantity,
+}
+
+impl DeferredTriple<'_> {
+    pub(super) fn queue(
+        self,
+        pending: &mut std::vec::IntoIter<Vec<(usize, BigUint)>>,
+        remaining: usize,
+        seen: &mut BTreeSet<Vec<(usize, BigUint)>>,
+        check: impl Fn() -> Result<()>,
+    ) -> Result<()> {
+        // Never replace the pending candidate that witnesses an allocation limit.
+        if pending.len() != 0 || remaining < MAX_SHARED_V2_TRIPLE_PROPOSALS {
+            return Ok(());
+        }
+        check()?;
+        let estimates = shared_v2_triples::propose(self.pools, self.paths, self.atoms, self.quantity, check)?;
+        let total = Amount(BigUint::from(self.atoms));
+        let mut plans = Vec::new();
+        for estimate in estimates {
+            let candidate = estimate.map(|(i, amount)| (self.eligible[i], BigUint::from(amount)));
+            if !on_grid(&total, self.parts, candidate.iter().map(|(_, amount)| amount))
+                && seen.insert(candidate.to_vec())
+            {
+                plans.push(candidate.to_vec());
+            }
+        }
+        *pending = plans.into_iter();
+        Ok(())
+    }
+}
+
 /// Shared fills depend on the rounded state left by earlier legs. After
 /// ordinary refinement and grid replay, cover the remaining integer plans
 /// even when no grid split beat a whole order. The search space is bounded
@@ -231,12 +271,12 @@ pub(super) fn remaining_shared_splits<'a>(
     first_only: &[bool],
     seen: &BTreeSet<Vec<(usize, BigUint)>>,
     check: impl Fn() -> Result<()>,
-) -> Result<Vec<Vec<(usize, BigUint)>>> {
+) -> Result<(Vec<Vec<(usize, BigUint)>>, Option<DeferredTriple<'a>>)> {
     let Some(n) = total.0.to_usize() else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     };
     if n <= remaining.parts || n > MAX_SHARED_INTEGER_PLANS || remaining.max_splits < 2 {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     }
     let (eligible, edges): (Vec<_>, Vec<_>) = paths.unzip();
     let restricted = |index: usize| first_only.get(index) == Some(&true);
@@ -244,17 +284,17 @@ pub(super) fn remaining_shared_splits<'a>(
     let count = eligible.len();
     let depth = remaining.off_grid_split_limit(total, count).min(following.len() + 1);
     if depth < 2 || (count == 2 && n > MAX_SHARED_PAIR_ATOMS) {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     }
     let oversized = proposal_count(count, count - following.len(), n, depth, MAX_SHARED_INTEGER_PLANS)
         > MAX_SHARED_INTEGER_PLANS;
     if oversized && !(count == 3 && depth == 3
         && following.len() == 3 && n <= MAX_SHARED_PAIR_ATOMS) {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     }
     let can_pair = |a: usize, b: usize| !restricted(eligible[a]) || !restricted(eligible[b]);
     if shared_pool_pairs(pools, edges.iter().copied(), 1, can_pair, &check)?.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     }
 
     // The caller drained previous queues. Keep one extra proposal so a
@@ -270,23 +310,12 @@ pub(super) fn remaining_shared_splits<'a>(
         Ok(plans.len() <= remaining.max_evaluations)
     };
     if oversized {
-        visit_shared_triples([eligible[0], eligible[1], eligible[2]], n, quantity, enqueue)?;
+        let eligible = [eligible[0], eligible[1], eligible[2]];
+        visit_shared_triples(eligible, n, quantity, enqueue)?;
         debug_assert!(plans.len() <= MAX_SHARED_TRIPLE_PROPOSALS + MAX_SHARED_TRIPLE_NEIGHBORS);
-        if remaining.max_evaluations.saturating_sub(plans.len()) >= MAX_SHARED_V2_TRIPLE_PROPOSALS {
-            let estimates = shared_v2_triples::propose(
-                pools, [edges[0], edges[1], edges[2]], n, quantity, &check,
-            )?;
-            for estimate in estimates {
-                let candidate = estimate.map(|(i, amount)| (eligible[i], BigUint::from(amount)));
-                if !seen.contains(candidate.as_slice())
-                    && !on_grid(total, remaining.parts, candidate.iter().map(|(_, amount)| amount))
-                    && !plans.iter().any(|plan| plan.as_slice() == candidate.as_slice())
-                {
-                    plans.push(candidate.to_vec());
-                }
-            }
-        }
-        return Ok(plans);
+        return Ok((plans, Some(DeferredTriple {
+            pools, paths: [edges[0], edges[1], edges[2]], eligible, atoms: n, parts: remaining.parts, quantity,
+        })));
     }
     let mut plan = Vec::with_capacity(depth);
     for size in 2..=depth {
@@ -295,7 +324,7 @@ pub(super) fn remaining_shared_splits<'a>(
             break;
         }
     }
-    Ok(plans)
+    Ok((plans, None))
 }
 
 #[cfg(test)]
@@ -320,7 +349,7 @@ fn oversized_shared_triples_preserve_seeds_and_refine_both_quantities() {
             &Amount(BigUint::from(atoms)),
             OptimizationLimits { parts, max_splits: 3, max_evaluations: budget },
             quantity, &[], seen, || Ok(()),
-        ).unwrap()
+        ).unwrap().0
     };
     let mut seen = BTreeSet::new();
     let plans = generate(53, 4, Quantity::Input, 500, &seen);
@@ -360,6 +389,47 @@ fn oversized_shared_triples_preserve_seeds_and_refine_both_quantities() {
 }
 
 #[test]
+fn reserve_scan_respects_queued_neighbors_and_propagates_deadlines() {
+    use std::sync::atomic::AtomicBool;
+
+    let shared = shared_integer_path();
+    for quantity in [Quantity::Input, Quantity::Output] {
+        let mut seen = BTreeSet::new();
+        let batch = || remaining_shared_splits(
+            &[],
+            [0, 2, 3].into_iter().map(|i| (i, shared.as_slice())),
+            &Amount(BigUint::from(53usize)),
+            OptimizationLimits { parts: 4, max_splits: 3, max_evaluations: 500 },
+            quantity, &[], &BTreeSet::new(), || Ok(()),
+        ).unwrap();
+        let (plans, deferred) = batch();
+        let mut pending = plans.into_iter();
+        let count = pending.len();
+        assert!(count >= MAX_SHARED_TRIPLE_NEIGHBORS);
+        deferred.unwrap().queue(&mut pending, 500, &mut seen, || panic!("early scan")).unwrap();
+        assert_eq!(pending.len(), count);
+        seen.extend(pending.by_ref());
+        assert_eq!(seen.len(), count);
+        batch().1.unwrap().queue(&mut pending, 5, &mut seen, || panic!("insufficient budget")).unwrap();
+
+        let cancelled = AtomicBool::new(false);
+        let execution = AllocationExecution {
+            runtime: OptimizationExecution {
+                budget: Some((&cancelled, Instant::now() + std::time::Duration::from_secs(60))),
+                funds: None,
+            },
+            refinement_until: Some(Instant::now()),
+        };
+        let mut refine = || batch().1.unwrap().queue(&mut pending, 6, &mut seen, || execution.check(true));
+        // A soft cutoff preserves the scored incumbent and reports the deadline.
+        assert_eq!(execution.finish_allocation(refine(), true).unwrap(), (true, false));
+        cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(execution.finish_allocation(refine(), true).unwrap_err().0, "BUDGET_EXHAUSTED");
+        assert_eq!(seen.len(), count);
+    }
+}
+
+#[test]
 fn shared_integer_completion_bounds_work_and_preserves_route_restrictions() {
     let shared = shared_integer_path();
     // Index 1 is a single-route-only path omitted by the caller.
@@ -372,7 +442,7 @@ fn shared_integer_completion_bounds_work_and_preserves_route_restrictions() {
             Quantity::Input, first_only,
             seen,
             || Ok(()),
-        ).unwrap()
+        ).unwrap().0
     };
     let mut seen = BTreeSet::new();
     // At eleven atoms, 4,084 ordered plans include 52 grid points. The
@@ -3536,15 +3606,21 @@ fn optimize_inner<'a>(
             solver.evaluate_integer_candidates(&mut off_grid, limits.max_evaluations, Some(&mut completed))?;
         }
         if grid_exhaustive && off_grid.len() == 0 && solver.execution.refinement_until.is_some() {
-            off_grid = remaining_shared_splits(
+            let (plans, deferred) = remaining_shared_splits(
                 pools, paths.iter().enumerate().filter_map(|(i, path)| solver.can_split[i].then_some((i, path.edges.as_slice()))),
                 input, OptimizationLimits { max_evaluations: limits.max_evaluations - solver.evaluations, ..limits },
                 Quantity::Input, &[], &off_grid_seeds, || solver.check_time(),
-            )?.into_iter();
-            if !paused.is_empty() {
+            )?;
+            off_grid = plans.into_iter();
+            if deferred.is_some() || !paused.is_empty() {
                 off_grid_seeds.extend(off_grid.as_slice().iter().cloned());
             }
             solver.evaluate_off_grid(&mut off_grid, limits.max_evaluations)?;
+            if let Some(triple) = deferred {
+                triple.queue(&mut off_grid, limits.max_evaluations - solver.evaluations,
+                    &mut off_grid_seeds, || solver.check_time())?;
+                solver.evaluate_off_grid(&mut off_grid, limits.max_evaluations)?;
+            }
         }
         // The next finer step or order change need not have been queued at
         // handoff. Check for an actual missed neighbor after all backfills.

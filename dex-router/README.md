@@ -74,13 +74,22 @@ Make会使用本项目锁文件。`make check`包含格式、静态检查、测�
 
 `quote-search-policy/214` 保留上述 ExactIn 提案的顺序，在相同三路共享池条件下为 ExactIn 和 ExactOut 增加整数搜索。以指定数量的三分之一取最近整数为中心，前两份分别向两侧最多调整 3 个原子单位，第三份取余量。先试较小的调整，逐个检查六种执行顺序，跳过非正数、已有网格和重复分配。每个兼容结算分组最多新增 7 × 7 × 6 = 294 个候选。所有分组共用请求剩余的评估次数和时间，参数见 `searchPolicyLimits.sharedTripleNeighborhood`。该范围未覆盖所有两路和三路分配。
 
-`quote-search-policy/215` 在上述候选之后增加共享池储备估算。只考虑三条由标准 `uniswap-v2-complete` 池组成的路径，每条 2 至 3 跳，共用同方向的首池或尾池，其他池互不重叠。若原有候选排队后仍有至少 6 次评估额度，每个兼容结算分组按六种执行顺序分别预选。估算时，将先前经过共享池的指定侧数量合并成一笔，估计当前储备。合并会改变整数舍入，最终报价必须按实际顺序逐跳重算。每组最多估算 48,006 种分配，每个顺序最多选出一个候选，去重后按请求预算评估，参数见 `searchPolicyLimits.sharedTripleReserveSeeds`。预选也受请求时限约束。
+`quote-search-policy/215` 在上述候选之后增加共享池储备估算。只考虑三条由标准 `uniswap-v2-complete` 池组成的路径，每条 2 至 3 跳，共用同方向的首池或尾池，其他池互不重叠。先评估全部兼容分组的原有候选，再按分组顺序检查剩余预算。若仍有至少 6 次评估额度，每个兼容结算分组按六种执行顺序分别预选。估算时，将先前经过共享池的指定侧数量合并成一笔，估计当前储备。合并会改变整数舍入，最终报价必须按实际顺序逐跳重算。每组最多估算 48,006 种分配，每个顺序最多选出一个候选，去重后按请求预算评估，参数见 `searchPolicyLimits.sharedTripleReserveSeeds`。预选也受请求时限约束。
 
 可在 `dex-router` 目录运行以下测试。默认对 38 至 80 个原子单位逐一复算七池三路双向报价。可用 `XONE_THREE_SWEEP_MIN` 和 `XONE_THREE_SWEEP_MAX` 指定 38 至 128 内的闭区间。前 43 个金额要求达到样本穷举最优，后续金额逐笔核对差距与披露。设置 `XONE_THREE_SWEEP_OUTPUT` 可将快照、请求、报价、穷举最优和实际值保存到新文件。此测试放宽了请求时限，用于核对金额和披露。
 
 ```sh
 cargo +1.90.0 test --offline --locked -p xone-quote-api --test search_policy three_branch_integer_quality_sweep -- --ignored --nocapture
 ```
+
+使用下列命令按设计 §2.5 草案单独测量七池 FAST 报价。运行时避免其他压测或编译任务。输出文件须尚不存在。
+
+```sh
+XONE_THREE_PERF_OUTPUT="$PWD/three-perf.json" cargo +1.90.0 test --release --offline --locked \
+  -p xone-quote-api --test search_policy three_branch_release_performance -- --ignored --nocapture
+```
+
+测试使用原配置的 1,500 毫秒请求超时和 5 秒报价有效期，限制三跳、三候选、三路拆分、四份网格和 1,500 次分配评估。每个金额重建一次 API，串行请求两个方向的 ExactIn 和 ExactOut，共 364 笔。计时从调用进程内 HTTP 服务到收齐响应正文，排除建图、客户端网络和独立穷举。按最近秩计算整体与四组分位数，要求 P95 ≤ 200 毫秒、P99 ≤ 500 毫秒，且无错误、超时或未达穷举最优的结果。报告中共享分支被裁剪的次数可与金额结果同时核对。未覆盖生产并发、跨节点网络或多链追块负载。
 
 ### 核对最终选中的兑换方案
 

@@ -1428,6 +1428,7 @@ fn replay_exact_out_attempt(
     let mut pancake_bank = None;
     let mut mixed_timestamp = None;
     let mut volatile_identity = None;
+    let mut independent_v2 = edges.len() > 1;
     for edge in edges {
         if !seen.insert(&edge.pool_id) {
             return Err(err("EXACT_OUT_REPEATED_PHYSICAL_POOL"));
@@ -1439,6 +1440,8 @@ fn replay_exact_out_attempt(
             .get(&edge.pool_id)
             .ok_or_else(|| err("MISSING_POOL"))?;
         pool.validate()?;
+        independent_v2 &= pool.protocol == xone_domain::v2_swap::PROFILE
+            && pool.token_behavior == "standard";
         if mixed_v2_v3 && pool.token_behavior != "standard" {
             return Err(err("EXACT_OUT_PROTOCOL_UNSUPPORTED"));
         }
@@ -1729,6 +1732,12 @@ fn replay_exact_out_attempt(
             },
         })
     };
+    // Repeated physical pools were rejected above. Standard V2 pairs do not
+    // share reserves, but a token can still belong to a managed BPT wallet.
+    // Keep transitions local to this attempt, never across split fills.
+    let mut v2_tail = (independent_v2 && !tokens.iter().any(|token| {
+        pools.get(token).and_then(|p| p.multi_asset.as_ref()).is_some_and(|s| s.managed_v2.is_some())
+    })).then(|| Vec::with_capacity(edges.len() - 1));
     let mut first_quote = None;
     let mut first_pair = None;
     let mut i = edges.len();
@@ -1750,6 +1759,8 @@ fn replay_exact_out_attempt(
             if i == 0 {
                 // Forward settlement has made no changes before the first hop.
                 first_quote = Some(quote);
+            } else if let Some(tail) = &mut v2_tail {
+                tail.push(quote);
             }
         }
         if let Some(target) = curve.as_ref().and_then(|repair| repair.targets.get(&i)) {
@@ -1797,6 +1808,8 @@ fn replay_exact_out_attempt(
             }
         } else if let Some(first) = first_quote.take() {
             first
+        } else if let Some(quote) = v2_tail.as_mut().and_then(Vec::pop) {
+            quote
         } else {
             quote_edge(p, edge, &amounts[i + 1], hop_funds)?
         };
