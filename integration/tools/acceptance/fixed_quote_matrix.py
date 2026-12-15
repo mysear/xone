@@ -270,7 +270,8 @@ def solana_plans(directory, catalog, bank_directory):
                                bank_directory=bank_directory.resolve(), bound_grid=True)
     require(replay['scope'] == 'FIXED_PUBLIC_ACCOUNTS_CONTROLLED_SBF'
             and replay['fresh_original_SBF_execution'] is True
-            and replay['bound_cells'] == replay['matched_cells'] == len(replay['cells']) == 12,
+            and replay['controlled_spl_settlement_cells'] == replay['bound_cells']
+            == replay['matched_cells'] == len(replay['cells']) == 12,
             'expected twelve addressed original-program comparisons')
     return replay.pop('cells'), replay
 

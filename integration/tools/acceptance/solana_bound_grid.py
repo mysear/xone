@@ -1,10 +1,83 @@
 """Addressed plans on isolated captured RPC slots, never a common historical Bank."""
+import base64
 import re
+import struct
 
 from bank_grid_parity import amounts, bind_plan, canonical
 from grid_commitment import verify_search_policy
 from r01_public_catalog_solana_process import CHAIN, FRESHNESS, SPECS, read_http, recorded_http_body
-from r01_public_catalog_solana_rebuild import VerificationError, require
+from r01_public_catalog_solana_bank import decode_token_account, run_native_accounts
+from r01_public_catalog_solana_rebuild import VerificationError, digest, require, token_delta
+
+
+def _check_wire(fixture, swap, context, exact_out, forward, amount, limit):
+    # run_native_accounts loaded the pinned solders runtime. Read the actual
+    # instruction in the local transaction, not the encoder's summary fields.
+    from solders.transaction import Transaction
+
+    wire = base64.b64decode(swap['transaction_base64'], validate=True)
+    message = Transaction.from_bytes(wire).message
+    instruction, = message.instructions
+    keys = [str(key) for key in message.account_keys]
+    data = bytes(instruction.data)
+    require(keys[0] == context['caller'] and message.header.num_required_signatures == 1
+            and keys[instruction.program_id_index] == fixture.manifest['catalog_row']['address']
+            and [keys[i] for i in instruction.accounts] == [m['address'] for m in swap['accounts']]
+            and data == base64.b64decode(swap['instruction_data_base64'], validate=True),
+            'bound-grid-native-wire')
+    if fixture.label == 'cpmm':
+        name = 'swap_base_output' if exact_out else 'swap_base_input'
+        if exact_out:
+            amount, limit = limit, amount
+        flags = b''
+        size = 24
+    else:
+        name = 'swap_v2' if fixture.label == 'clmm' else 'swap'
+        flags = bytes([not exact_out]) + (bytes([forward]) if name == 'swap' else b'')
+        size = 40 + len(flags)
+    require(len(data) == size and data[:8].hex() == digest(('global:' + name).encode())[:16]
+            and struct.unpack_from('<QQ', data, 8) == (amount, limit) and data[40:] == flags,
+            'bound-grid-native-limits')
+    return digest(wire)
+
+
+def replay_bound_settlement(fixture, bound):
+    """Re-execute a checked single-pool plan with its own limits, on synthetic SPL accounts."""
+    plan = bound['evidence']['body']['execution_plan']
+    context, allocation = plan['context'], plan['allocation']
+    quote = bound['response']['body']
+    pool = fixture.manifest['pool']
+    forward = context['sell_token'] == pool['mint_a']
+    exact_out = quote['kind'] == 'EXACT_OUT'
+    amount = int(allocation['target_output' if exact_out else 'sell_amount'])
+    limit = int(plan['max_sell_amount' if exact_out else 'min_buy_amount'])
+    native = run_native_accounts(
+        fixture.manifest, fixture.accounts, fixture.binding, fixture.clock, a_to_b=forward,
+        amount=limit if exact_out else amount, minimum_amount_out=int(plan['min_buy_amount']),
+        exact_out=amount if exact_out else None)
+    swap = native['cases'][1]
+    require(native['controlled_net_recipient_verified'] is True and swap['success'] is True
+            and native['payer'] == context['caller'] != context['recipient'] == native['recipient'],
+            'bound-grid-native-identity')
+    wire_sha = _check_wire(fixture, swap, context, exact_out, forward, amount, limit)
+    source, destination = [entry['address'] for entry in native['local_overrides']]
+    vault_in, vault_out = (pool['vault_a'], pool['vault_b']) if forward else (pool['vault_b'], pool['vault_a'])
+    sold, bought = int(quote['consumedIn']), int(quote['grossBuyAmount'])
+    accounts = {}
+    for role, address, mint, owner, expected in (
+        ('payer', source, context['sell_token'], context['caller'], -sold),
+        ('recipient', destination, context['buy_token'], context['recipient'], bought),
+        ('input_vault', vault_in, context['sell_token'], None, sold),
+        ('output_vault', vault_out, context['buy_token'], None, -bought),
+    ):
+        before, after = (decode_token_account(swap[side][address]) for side in ('before', 'after'))
+        delta = token_delta(before, after, mint, owner or before['owner'])
+        require(delta == expected, 'bound-grid-native-balance:' + role)
+        accounts[role] = dict(address=address, mint=mint, owner=before['owner'], before=str(before['amount']),
+                              after=str(after['amount']), delta=str(delta))
+    return dict(synthetic_local_funding=True, unit='token-atom', plan_hash=plan['plan_hash'],
+                transaction_sha256=wire_sha, min_buy_amount=plan['min_buy_amount'],
+                max_sell_amount=plan.get('max_sell_amount'), accounts=accounts)
 
 
 def _verify_binding(q, req, protocol, pool_id):

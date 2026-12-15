@@ -218,6 +218,15 @@ python3.11 "$tool" verify-quote-grid --catalog "$catalog" --bank-directory "$ban
   --bound-grid --input "$out/bound" > "$out/verified.json"
 ```
 
+带地址的复验先核对报价与计划绑定，再用原程序和本地合成 SPL 账户按计划限额重新计算。查看 `verified.json` 的 `controlled_spl_settlement_cells` 和每格 `controlled_spl_settlement`，核对最低收款量、最高付款量、付款方、收款方及两个金库的代币原子单位变化。采集命令自身不执行这项复验，证据以 `verify-quote-grid` 输出为准。该结果不证明生产指令、链费净额或真实用户结算。
+
+以下测试逐格核对实际金额恰好满足限额时原程序成功，限额再收紧一个原子单位时拒绝，五个跟踪账户保持原状态。
+
+```sh
+XONE_SOLANA_BOUND_RESULTS="$out/bound" python3.11 -B -m unittest discover \
+  -s integration/tools/acceptance/tests -p 'test_solana_bound*.py' -v
+```
+
 仅核对免地址估算时，两条命令均去掉 `--bound-grid`，使用新的输出目录。三个池分别使用各自的 finalized slot。分槽复验只能证明对应固定输入下的单池金额，不能证明三池同属一个冻结 Bank、跨池最优性或现场时效。
 
 ### 带调用者和收款人的计划回放
