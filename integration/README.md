@@ -1052,18 +1052,27 @@ python3 -B integration/tools/acceptance/shared_evm_replay.py \
 使用上面的七链原件和 Solana 目录，另提供已验收的 [BSC 三块窗口](#bsc-pancake-v2-已终局单池对照)、Base 活跃窗口目录及三字附录。每次使用新输出目录。日志默认 INFO，增加 `--debug` 可对 Go 解析器与 Router 启用 DEBUG。
 
 ```sh
-python3.11 -B integration/tools/acceptance/shared_update_replay.py \
+python3.11 -B integration/tools/acceptance/shared_update_resources.py --record "$OUT-samples.jsonl" -- \
+  python3.11 -B integration/tools/acceptance/shared_update_replay.py \
   --go-parser "$PARSER" --router "$ROUTER" --reports "$REPORTS" \
   --solana-parser "$RUST_PARSER" --solana-case cpmm --out "$OUT" \
   --bsc-archive "$BSC_SOURCE" --bsc-sha256 "$BSC_SHA256" \
   --base-directory "$BASE_DIR" --word-archive "$WORDS" --word-sha256 "$WORD_SHA256"
 
 python3.11 -B integration/tools/acceptance/shared_update_latency.py "$OUT" --output "$OUT/latency.json"
+python3.11 -B integration/tools/acceptance/shared_update_resources.py "$OUT" \
+  --samples "$OUT-samples.jsonl" --output "$OUT/resources.json"
 ```
 
 依次选择 `cpmm`、`clmm` 和 `orca`。两个 Router 初始均须通过八链报价。停止一个副本后，同时推进 BSC Pancake V2 和 Base Slipstream 的历史区块两次，再用空目录重建副本。每批八链请求必须同时在途。允许同批请求分属更新前后的两个视图，每笔按其快照核对金额，已切到新引用后不得回退。其余五条 EVM 链和 Solana 使用固定状态。
 
+`quality` 逐条核对带地址报价。Base 和 BSC 按每条响应对应的快照重算，核对请求、计划和执行绑定。其余五条 EVM 链和 Solana 与保留的参考金额比对，离线审计不会重新启动原合约或原程序。Solana 估算另计入延迟统计。
+
+`--record` 在本机用 `ps` 采集本次运行的解析器与 Router 子进程，每次采样后等待约 250 毫秒。`resources.json` 按进程和阶段列出 RSS、可观测的 CPU 累计增量及日志字节数。短于采样间隔的阶段可能没有完整样本，不能把空值当作零消耗。报告中的最大 RSS 只代表采样期间的观测值。
+
 `during` 统计整个更新阶段的批次。`actual_overlap` 按各次 HTTP 请求的起止时间筛选与区块推进到消费完成之间有交集的请求，用匹配的服务端日志计算延迟。Solana 估算与绑定报价分别计数。重复请求和缓存复用保留在统计中。此用例使用本机 HTTP 开发日志，不能替代主网同窗、Kafka、独立故障域或生产容量验收。
+
+`state_age_ms` 按逐条报价日志时间减对应区块时间统计。历史窗口的年龄包含归档至回放之间的时间，不能据此判断实时新鲜度。`actual_overlap.steps` 分别报告两次推进至主副本观察到消费完成的时长，按链核对有样本的重叠请求。`recovery.rebuild_start_to_wave_end_ns` 从开始重建计至重建副本完成首批请求，期间还包含主副本的一批恢复报价。
 
 `public-evm-window-test` 默认从 BNB Smart Chain 主网采集正常 Go owner 的启动快照和至少三个连续提交。验收检查同一 generation 内的父块、journal 序号和完整池状态，在第二个公开端点复核首末池状态。封存的 finalized 响应提供首末区块锚点。离线阶段用两个只读本地回放端点按编号解码，在空 Pebble 目录重建 journal，核对两份完整快照、每条记录的编号和状态摘要，以及包含交易事实的 staging 摘要。构建后可用 `python3 -B integration/tools/acceptance/public_evm_window.py --chain polygon --commits 3` 复验其他指定主网。结果记录区块与完整截面摘要，命令退出时清理本次归档和临时库。
 

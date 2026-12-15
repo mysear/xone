@@ -4,6 +4,7 @@ from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import shared_update_latency as latency
@@ -11,6 +12,12 @@ import shared_update_latency as latency
 
 class UpdateLatencyTests(unittest.TestCase):
     def setUp(self):
+        # Timing fixtures include identities only. Full quote replay is
+        # exercised by the independent quality suite.
+        quality = patch.object(latency, 'audit_quality', return_value=dict(passed=True))
+        self.quality = quality.start()
+        self.addCleanup(quality.stop)
+        self.observed = 1100
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.path = Path(temp.name)
@@ -55,12 +62,14 @@ class UpdateLatencyTests(unittest.TestCase):
 
     @staticmethod
     def ref(key, n):
-        return dict(block=dict(chain_key=key, hash=str(n), parent_hash=str(n-1), number_or_slot=n), journal_seq=n)
+        return dict(block=dict(chain_key=key, hash=str(n), parent_hash=str(n-1), number_or_slot=n,
+                               timestamp_ms=1000+n), journal_seq=n)
 
     def audit(self):
         for pid, (router, rows) in enumerate(self.logs.items(), 1):
             path = latency.LOGS[router]
-            data = b''.join(json.dumps(dict(event='quote_trace', fields=r)).encode() + b'\n' for r in rows)
+            data = b''.join(json.dumps(dict(event='quote_trace', timestamp_ms=self.observed,
+                                            fields=r)).encode() + b'\n' for r in rows)
             (self.path / path).parent.mkdir(exist_ok=True)
             (self.path / path).write_bytes(data)
             self.report['logs'][router] = dict(path=path, pid=pid, state_directory=router,
@@ -76,6 +85,49 @@ class UpdateLatencyTests(unittest.TestCase):
         self.assertEqual(result['during']['count'], 144)
         self.assertEqual(result['per_chain'][latency.SOLANA]['count'], 80)
         self.assertEqual(set(result['waves'][3]['mixed_chains']), latency.ACTIVE)
+        self.quality.assert_called_once_with(self.report)
+        self.assertFalse(result['production_ready'])
+        self.assertEqual(result['recovery'], dict(original_stopped_ns=29, rebuild_start_ns=89,
+                         rebuilt_wave_start_ns=100, rebuilt_wave_end_ns=108,
+                         rebuild_start_to_wave_end_ns=19, stopped_to_wave_end_ns=79))
+        self.assertEqual([s['advance_to_consumption_ns'] for s in result['actual_overlap']['steps']], [3, 3])
+
+    def test_state_age_uses_archived_block_and_trace_wall_clock(self):
+        result = self.audit()['state_age_ms']
+        self.assertFalse(result['live_freshness_verified'])
+        self.assertEqual(result['per_chain']['evm:56'],
+                         dict(count=40, p50_ms=99, p95_ms=100, p99_ms=100, max_ms=100))
+        self.assertEqual(result['per_chain'][latency.SOLANA],
+                         dict(count=80, p50_ms=100, p95_ms=100, p99_ms=100, max_ms=100))
+        for self.observed in (1001, False, None, 1100.0):
+            with self.subTest(timestamp=self.observed), self.assertRaisesRegex(ValueError, 'UPDATE_TRACE_TIME'):
+                self.audit()
+
+    def test_failed_quality_blocks_fast_replay(self):
+        self.quality.return_value = dict(passed=False)
+        result = self.audit()
+        self.assertTrue(result['overall']['passed'])
+        self.assertFalse(result['passed'])
+
+    def test_slow_chain_during_one_advance_cannot_hide_in_aggregate(self):
+        # One of two overlapping requests on this chain takes 201 ms.
+        # The aggregate and the full 40-request chain series still pass.
+        row = next(r for r in self.logs['primary'][72:108] if r['snapshot_ref']['block']['chain_key'] == 'evm:56')
+        row['duration_ns'] = dict(total=201_000_000)
+        result = self.audit()
+        self.assertTrue(result['actual_overlap']['overall']['passed'])
+        self.assertTrue(result['per_chain']['evm:56']['passed'])
+        self.assertFalse(result['actual_overlap']['steps'][0]['per_chain']['evm:56']['passed'])
+        self.assertFalse(result['passed'])
+
+    def test_per_step_slow_group_fails_even_if_combined_group_passes(self):
+        def sample(ns):
+            return dict(snapshot_ref=self.ref('evm:56', 0), duration_ns=dict(total=ns),
+                        estimate=False, requestHash='r', quote_id='id')
+        slow = [sample(201_000_000)]
+        self.assertTrue(latency._overlap_summary(slow + [sample(1)] * 19)['passed'])
+        self.assertFalse(latency._overlap_summary(slow)['passed'])
+        self.assertFalse(latency._overlap_summary([])['passed'])
 
     def test_per_chain_budget(self):
         self.logs['original'][0]['duration_ns']['total'] = 500_000_001

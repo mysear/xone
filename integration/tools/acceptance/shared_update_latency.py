@@ -9,6 +9,7 @@ from grid_parity import parse_json, read, require
 from quote_window_coverage import QUOTE_DIRECTIONS
 from shared_evm_replay import common_window
 from shared_replay_latency import SCOPE, SOLANA, identity, summary
+from shared_update_quality import audit_quality
 
 
 ACTIVE = {'evm:56', 'evm:8453'}
@@ -31,7 +32,19 @@ def _traces(directory, router, descriptor):
         require(type(duration) is int and duration > 0 and row['http_status'] == 200
                 and row['verification'] == 'FAST' and row['outcome'] == 'success'
                 and row['estimate'] is (row.get('quote_id') is None), 'UPDATE_TRACE_FAILURE')
-        yield row
+        # Same wall-clock units. Never subtract the monotonic client
+        # request times from an archived block timestamp.
+        observed = event.get('timestamp_ms')
+        block_time = row['snapshot_ref']['block'].get('timestamp_ms')
+        require(type(observed) is type(block_time) is int and 0 < block_time <= observed < 1 << 64,
+                'UPDATE_TRACE_TIME')
+        yield dict(row, age_at_trace_ms=observed - block_time)
+
+
+def _age_summary(rows):
+    ages = sorted(row['age_at_trace_ms'] for row in rows)
+    p50, p95, p99 = (ages[(len(ages) * p - 1) // 100] for p in (50, 95, 99))
+    return dict(count=len(ages), p50_ms=p50, p95_ms=p95, p99_ms=p99, max_ms=ages[-1])
 
 
 def _references(report):
@@ -107,9 +120,16 @@ def _overlap_summary(rows):
     groups = {key: [] for key in SCOPE}
     for row in rows:
         groups[row['snapshot_ref']['block']['chain_key']].append(row)
-    return dict(overall=stats(rows), per_chain={k: stats(v) for k, v in groups.items()},
-                solana_estimate=stats([r for r in groups[SOLANA] if r['estimate']]),
-                solana_bound=stats([r for r in groups[SOLANA] if not r['estimate']]))
+    overall = stats(rows)
+    per_chain = {k: stats(v) for k, v in groups.items()}
+    estimate = stats([r for r in groups[SOLANA] if r['estimate']])
+    bound = stats([r for r in groups[SOLANA] if not r['estimate']])
+    # No samples means no claim for that subgroup. Each advance itself
+    # must overlap at least one request.
+    passed = overall['passed'] is True and all(
+        s['passed'] for s in (*per_chain.values(), estimate, bound) if s['count'])
+    return dict(overall=overall, per_chain=per_chain, solana_estimate=estimate, solana_bound=bound,
+                passed=passed)
 
 
 def _stages(waves):
@@ -135,7 +155,8 @@ def audit(directory):
     stopped, rebuilt = report['stopped_ns'], report['rebuilt_ns']
     first, second = report['advances_ns']
     consumed1, consumed2 = report['consumed_ns']
-    require(stopped < first < consumed1 < second < consumed2 < rebuilt, 'UPDATE_ADVANCES')
+    require(all(type(t) is int and t >= 0 for t in (stopped, first, consumed1, second, consumed2, rebuilt))
+            and stopped < first < consumed1 < second < consumed2 < rebuilt, 'UPDATE_ADVANCES')
     waves = report['waves']
     stages = list(_stages(waves))
     require(len(waves) == len(stages), 'UPDATE_WAVE_COUNT')
@@ -190,16 +211,30 @@ def audit(directory):
         require(group[0]['finished_ns'] <= advance <= group[1]['started_ns']
                 < report['consumed_ns'][step - 1], 'UPDATE_LOAD_SPAN')
     overall, during = summary(all_rows), summary(updating)
-    per_chain = {k: summary([r for r in all_rows if r['snapshot_ref']['block']['chain_key'] == k])
-                 for k in sorted(SCOPE)}
+    groups = {k: [r for r in all_rows if r['snapshot_ref']['block']['chain_key'] == k]
+              for k in sorted(SCOPE)}
+    per_chain = {k: summary(rows) for k, rows in groups.items()}
+    state_age = dict(scope='ARCHIVE_BLOCK_TO_QUOTE_TRACE', live_freshness_verified=False,
+                     per_chain={k: _age_summary(rows) for k, rows in groups.items()})
     actual = _overlap_summary(overlaps[0] + overlaps[1])
     actual['steps'] = [dict(step=i + 1, advance_ns=report['advances_ns'][i],
-                            consumed_ns=report['consumed_ns'][i], **_overlap_summary(group))
+                            consumed_ns=report['consumed_ns'][i],
+                            advance_to_consumption_ns=report['consumed_ns'][i] - report['advances_ns'][i],
+                            **_overlap_summary(group))
                        for i, group in enumerate(overlaps)]
-    passed = (overall['passed'] and during['passed'] and actual['overall']['passed']
-              and all(s['passed'] for s in per_chain.values()))
+    # rebuilt_ns precedes start(). The primary restored wave runs before
+    # the rebuilt replica's first wave, so this is not process startup time.
+    recovery = dict(original_stopped_ns=stopped, rebuild_start_ns=rebuilt,
+                    rebuilt_wave_start_ns=results[-1]['started_ns'], rebuilt_wave_end_ns=prior_end,
+                    rebuild_start_to_wave_end_ns=prior_end - rebuilt,
+                    stopped_to_wave_end_ns=prior_end - stopped)
+    quality = audit_quality(report)
+    passed = (overall['passed'] and during['passed'] and actual['passed']
+              and all(s['passed'] for s in actual['steps'])
+              and all(s['passed'] for s in per_chain.values()) and quality['passed'] is True)
     return dict(report_sha256=report_hash, overall=overall, during=during, during_scope='whole_updating_waves',
-                actual_overlap=actual, per_chain=per_chain,
+                actual_overlap=actual, per_chain=per_chain, state_age_ms=state_age,
+                recovery=recovery, quality=quality, production_ready=False,
                 waves=results, passed=passed)
 
 
