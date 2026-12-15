@@ -1442,18 +1442,12 @@ async fn archive_reclaims_a_new_page_while_a_following_history_read_is_held() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn fresh_history_archives_upload_together_and_reclaim_in_slot_order() {
+async fn fresh_history_archives_reclaim_later_pages_while_an_earlier_manifest_waits() {
     use std::sync::Arc;
 
     let (mut h, source, server) = setup(58).await;
     h.cfg.config.history.solana_parallel_pages = Some(3);
     h.cfg.config.journal.request_timeout_ms = 5000;
-    h.cfg
-        .config
-        .yellowstone
-        .get_mut("solana:localnet")
-        .unwrap()
-        .idle_timeout_ms = 10000;
     let store = Arc::new(ArchiveStore::default());
     store.manifest_writable.store(true, Ordering::SeqCst);
     let (started, mut earlier_manifest) = tokio::sync::watch::channel(false);
@@ -1464,6 +1458,12 @@ async fn fresh_history_archives_upload_together_and_reclaim_in_slot_order() {
         started,
     });
     let objects = serve_history_archive(&mut h.cfg, store.clone(), 4).await;
+    h.cfg
+        .config
+        .yellowstone
+        .get_mut("solana:localnet")
+        .unwrap()
+        .idle_timeout_ms = 10000;
     let parser = Parser::new(h.cfg.clone()).unwrap();
     parser.start().await.unwrap();
     let c = h.connection().await;
@@ -1479,38 +1479,42 @@ async fn fresh_history_archives_upload_together_and_reclaim_in_slot_order() {
     .await
     .expect("the first newly committed manifest reaches the upload hold")
     .unwrap();
+    let online: Value = baseline(&url).await.json().await.unwrap();
     source.release_first_page.add_permits(1);
-    tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            if store.objects.lock().unwrap().iter().any(|(key, raw)| {
-                key.ends_with("/manifest.json")
-                    && serde_json::from_slice::<Value>(raw).unwrap()["from"] == 3
-            }) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the later newly committed manifest uploads before the held one finishes");
+    let published = |from: u64| {
+        store.objects.lock().unwrap().iter().any(|(key, raw)| {
+            key.ends_with("/manifest.json")
+                && serde_json::from_slice::<Value>(raw).unwrap()["from"] == from
+        })
+    };
+    // The read wave can commit more pages after slot 3. Only the page whose
+    // manifest is still held must occupy local quota once the others settle.
     let held = wait_history_within(&url, Duration::from_secs(2), |status| {
-        status["queue"]["archived_records"] == 1
-            && status["queue"]["covered_ranges"][0]["to"]
-            .as_u64()
-            .is_some_and(|end| end >= 3)
+        let queue = &status["queue"];
+        queue["local_records"] == 1
+            && queue["covered_ranges"][0]["to"]
+                .as_u64()
+                .is_some_and(|end| end >= 3)
+            && published(3)
     })
     .await;
-    assert_eq!(held["queue"]["archived_records"], 1);
-    assert!(held["queue"]["local_records"].as_u64().unwrap() >= 2);
+    let committed = held["queue"]["records"].as_u64().unwrap();
+    assert!(committed >= 3);
+    assert_eq!(held["queue"]["archived_records"], committed - 1);
+    assert!(published(1));
+    assert!(!published(2));
     assert!(baseline(&url).await.status().is_success());
     release.add_permits(1);
-    wait_history(&url, |status| {
-        status["queue"]["archived_records"]
-            .as_u64()
-            .is_some_and(|count| count >= 3)
+    let archived = wait_history(&url, |status| {
+        status["queue"]["local_records"] == 0 && published(2)
     })
     .await;
-    assert!(store.payload_puts.load(Ordering::SeqCst) >= 3);
+    let total = archived["queue"]["records"].as_u64().unwrap();
+    assert!(total >= committed);
+    assert_eq!(archived["queue"]["archived_records"], total);
+    assert!(store.payload_puts.load(Ordering::SeqCst) >= total);
+    let after: Value = baseline(&url).await.json().await.unwrap();
+    assert_eq!(after["reference"], online["reference"]);
 
     parser.close().await;
     http.abort();
