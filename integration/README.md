@@ -950,6 +950,18 @@ Raydium CLMM 的参考数据按 Static、Token Fee、Bitmap、Seed、Dynamic 顺
 
 `public-evm-replay-test` 从七条 EVM 主网逐链采集正式解析器使用的原始 RPC 响应，按端点封存请求和响应，包含完整的 JSON-RPC 批次。随后用本地回放端点和空状态目录重启解析器，检查每个来源均参与，所需请求均有记录，并比较完整发布快照。输出包含快照 SHA-256、各来源回放请求数以及归档和实际重放的批次数。构建后可用 `python3 -B integration/tools/acceptance/public_rpc_smoke.py --evm-replay --chain arbitrum` 单链复验。
 
+七链共享进程可运行 `python3 -B integration/tools/acceptance/public_rpc_smoke.py --go-binary "$PARSER" --evm-replay --shared-owner`。各链首次可读时并行核对同高度状态，在同一临时卷用硬链接保留当时可见的全部已封存原件，待解析器退出后再严格回放。若启动重试时同一来源给相同请求返回不同结果，包括移动的 finalized 标签，本次回放失败。
+
+七链固定高度 V3 故障测试需要已生成的七个 V3 报告及其引用的原件。`REPORTS` 为包含各部署子目录的报告目录，其上一级须有 `fixed_evm_capability_grid.json` 和 `matrix.json.evidence/v3.json`。以下命令使用本机构建的 Go 解析器和 Router，输出目录必须尚不存在。
+
+```sh
+python3 -B integration/tools/acceptance/shared_evm_replay.py \
+  --go-parser "$PARSER" --router "$ROUTER" --reports "$REPORTS" \
+  --fault-chain evm:8453 --out "$OUT"
+```
+
+可将故障链换为七条 EVM 链中的任一条。检查初始双向 ExactIn、ExactOut，断联和单来源恢复期间其余六链的报价，以及新状态目录冷启动后的七链报价。故障链在独立见证缺失时须拒绝服务。报告仅用于本机固定归档验证，无法证明原进程双来源恢复、跨节点切换或主网同窗通过。
+
 `public-evm-window-test` 默认从 BNB Smart Chain 主网采集正常 Go owner 的启动快照和至少三个连续提交。验收检查同一 generation 内的父块、journal 序号和完整池状态，在第二个公开端点复核首末池状态。封存的 finalized 响应提供首末区块锚点。离线阶段用两个只读本地回放端点按编号解码，在空 Pebble 目录重建 journal，核对两份完整快照、每条记录的编号和状态摘要，以及包含交易事实的 staging 摘要。构建后可用 `python3 -B integration/tools/acceptance/public_evm_window.py --chain polygon --commits 3` 复验其他指定主网。结果记录区块与完整截面摘要，命令退出时清理本次归档和临时库。
 
 <a id="bsc-parlia-finality"></a>

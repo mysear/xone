@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Read finalized mainnet pool state and cross-check normal development parsers."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import copy
 from contextlib import contextmanager, ExitStack
 from functools import partial
@@ -351,13 +352,13 @@ def owner_process(binary, config, directory):
                     proc.wait()
 
 
-def parser_baselines(binary, config, directory):
+def parser_baselines(binary, config, directory, *, on_ready=None):
     keys = [chain["key"] for chain in config["chains"]]
     snapshots = {}
-    poll_interval = max(0.5, 60 * len(keys) / config["api"]["requests_per_minute"])
     with owner_process(binary, config, directory) as (proc, read, log):
         deadline = time.monotonic() + 150
         while proc.poll() is None and time.monotonic() < deadline:
+            poll_interval = max(0.5, 60 * (len(keys) - len(snapshots)) / config["api"]["requests_per_minute"])
             for key in keys:
                 if key in snapshots:
                     continue
@@ -365,6 +366,8 @@ def parser_baselines(binary, config, directory):
                     snapshots[key] = read(f"/internal/chains/{key}/baseline")
                 except (urllib.error.URLError, TimeoutError, ConnectionError):
                     continue
+                if on_ready is not None:
+                    on_ready(key, snapshots[key])
             if len(snapshots) == len(keys):
                 return snapshots
             time.sleep(min(poll_interval, max(0, deadline - time.monotonic())))
@@ -406,11 +409,26 @@ def probe_owner_chain(base, target):
     return chain
 
 
-def replay_evm_baselines(binary, live_config, snapshots, directory):
+def freeze_evm_window(config, key, archive):
+    # The owner keeps following fast chains while slow chains are starting.
+    # Pin every sealed file visible now, including failures and conflicting
+    # replies. The normal replay reader verifies all of them after shutdown.
+    name = key.replace(":", "-")
+    source = Path(config["state"]["path"]) / "raw-evidence" / name
+    records = [p for p in source.iterdir() if p.name.endswith(".raw")]
+    destination = archive / name
+    destination.mkdir(parents=True)
+    for record in records:
+        require(not record.is_symlink() and record.is_file(), "REGULAR_CAPTURE_REQUIRED")
+        os.link(record, destination / record.name, follow_symlinks=False)
+
+
+def replay_evm_baselines(binary, live_config, snapshots, directory, *, archive=None):
     from replay_beacon_window import BATCH_METHOD, provider_id, read_window
 
     config = copy.deepcopy(live_config)
-    archive = Path(config["state"]["path"]) / "raw-evidence"
+    if archive is None:
+        archive = Path(config["state"]["path"]) / "raw-evidence"
     by_chain = {}
     with ExitStack() as servers:
         for chain in config["chains"]:
@@ -471,13 +489,32 @@ def check_owners(targets, binary, evm_replay=False):
         config["journal"]["raw_evidence"] = dict(max_bytes=512 << 20, max_records=8192,
                                                  max_record_bytes=4 * config["journal"]["max_payload_bytes"] + 16384)
     with tempfile.TemporaryDirectory(prefix="xone-public-rpc-") as tmp:
-        snapshots = parser_baselines(binary, config, Path(tmp))
-        rows = [check_snapshot(target, chain, snapshots[chain["key"]], config["startup"]["max_baseline_age_ms"])
-                for target, chain in zip(targets, chains)]
+        max_age = config["startup"]["max_baseline_age_ms"]
+        archive = None
+        if len(chains) > 1 and project == "chain-parser-go":
+            # Recent-state RPCs may prune an early finalized block before
+            # the last chain starts. Check each first baseline immediately.
+            by_key = {chain["key"]: (target, chain) for target, chain in zip(targets, chains)}
+            checks = {}
+            if evm_replay:
+                archive = Path(tmp) / "first-baselines"
+            with ThreadPoolExecutor(max_workers=min(7, len(chains))) as workers:
+                def on_ready(key, snapshot):
+                    target, chain = by_key[key]
+                    checks[key] = workers.submit(check_snapshot, target, chain, snapshot, max_age)
+                    if archive is not None:
+                        freeze_evm_window(config, key, archive)
+
+                snapshots = parser_baselines(binary, config, Path(tmp), on_ready=on_ready)
+                rows = [checks[chain["key"]].result() for chain in chains]
+        else:
+            snapshots = parser_baselines(binary, config, Path(tmp))
+            rows = [check_snapshot(target, chain, snapshots[chain["key"]], max_age)
+                    for target, chain in zip(targets, chains)]
         if evm_replay:
             offline = Path(tmp) / "offline"
             offline.mkdir()
-            replays = replay_evm_baselines(binary, config, snapshots, offline)
+            replays = replay_evm_baselines(binary, config, snapshots, offline, archive=archive)
             for row, chain in zip(rows, chains):
                 row["offline_replay"] = replays[chain["key"]]
         return rows

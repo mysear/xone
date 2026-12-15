@@ -1,9 +1,13 @@
 import copy
+from contextlib import contextmanager
 import hashlib
+import json
 import sys
+import tempfile
+import threading
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import public_rpc_smoke as smoke
@@ -292,6 +296,86 @@ class PublicPoolProbe(unittest.TestCase):
                              (replay["snapshot"], dict(pools=[dict(reserve0="35")]))]:
             with self.subTest(changes=changes), patch.dict(obj, changes), self.assertRaises(ValueError):
                 smoke.check_replayed_snapshot(live, replay, "provider", False)
+
+    def test_shared_first_baselines_are_checked_and_frozen_without_waiting_for_slow_chains(self):
+        configured = json.loads((smoke.ROOT / "integration/config/chain-targets.json").read_bytes())["targets"]
+        targets = [configured["ethereum"], configured["optimism"]]
+        slow, fast = [t["chain_key"] for t in targets]
+        started, other_checked = threading.Event(), threading.Event()
+        snapshots = {key: {"key": key} for key in (slow, fast)}
+        first_poll = True
+
+        @contextmanager
+        def owner(binary, config, directory):
+            root = directory / "state"
+            config["state"]["path"] = str(root)
+            folders = {k: root / "raw-evidence" / k.replace(":", "-") for k in snapshots}
+            for folder in folders.values():
+                folder.mkdir(parents=True)
+                (folder / "first.raw").write_bytes(b"first")
+
+            def read(path):
+                nonlocal first_poll
+                if path == f"/internal/chains/{slow}/baseline":
+                    if first_poll:
+                        first_poll = False
+                        raise TimeoutError
+                    self.assertTrue(started.wait(3))
+                    (folders[fast] / "later.raw").write_bytes(b"second finalized")
+                    return snapshots[slow]
+                self.assertEqual(path, f"/internal/chains/{fast}/baseline")
+                return snapshots[fast]
+
+            yield Mock(**{"poll.return_value": None}), read, None
+
+        def check(target, chain, snapshot, age):
+            key = chain["key"]
+            self.assertEqual(key, target["chain_key"])
+            self.assertIs(snapshot, snapshots[key])
+            if key == fast:
+                started.set()
+                self.assertTrue(other_checked.wait(3))
+            else:
+                other_checked.set()
+            return {"chain": key}
+
+        def replay(binary, cfg, live, folder, *, archive):
+            self.assertEqual(snapshots, live)
+            for key in live:
+                pinned = archive / key.replace(":", "-")
+                self.assertEqual([p.name for p in pinned.iterdir()], ["first.raw"])
+                self.assertEqual((pinned / "first.raw").read_bytes(), b"first")
+            return {key: {"digest": key} for key in live}
+
+        with patch.object(smoke, "owner_process", owner), patch.object(smoke.time, "sleep"), \
+                patch.object(smoke, "check_snapshot", side_effect=check) as checks, \
+                patch.object(smoke, "replay_evm_baselines", side_effect=replay):
+            rows = smoke.check_owners(targets, Path("parser"), evm_replay=True)
+        self.assertEqual(checks.call_count, 2)
+        self.assertEqual(rows, [{"chain": key, "offline_replay": {"digest": key}} for key in (slow, fast)])
+
+    def test_frozen_window_keeps_conflicts_and_rejects_bad_seals(self):
+        from replay_beacon_window import provider_id, read_window
+
+        url = "https://example.invalid"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            folder = root / "raw-evidence/evm-1"
+            folder.mkdir(parents=True)
+            for name in ("a.raw", "b.raw", "unfinished.tmp"):
+                (folder / name).write_bytes(b"{}")
+            smoke.freeze_evm_window({"state": {"path": tmp}}, "evm:1", root / "pin")
+            frozen = root / "pin/evm-1"
+            self.assertEqual({p.name for p in frozen.iterdir()}, {"a.raw", "b.raw"})
+            with self.assertRaisesRegex(ValueError, "CAPTURE_ENVELOPE"):
+                read_window(frozen, [url])
+            replies = [("eth_getBlockByNumber", ["finalized", False],
+                        json.dumps({"jsonrpc": "2.0", "id": 1, "result": number}).encode(), 200)
+                       for number in ("0x10", "0x11")]
+            with patch("replay_beacon_window.sealed_payload", return_value=({"ProviderID": provider_id(url)}, b"", {})), \
+                    patch("replay_beacon_window.rpc_observation", side_effect=replies), \
+                    self.assertRaisesRegex(ValueError, "AMBIGUOUS_CAPTURE_RESULT"):
+                read_window(frozen, [url])
 
     def test_evm_replay_remaps_proof_provider_and_requires_every_source(self):
         from replay_beacon_window import ArchiveRPC, provider_id

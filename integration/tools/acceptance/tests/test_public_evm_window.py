@@ -394,14 +394,24 @@ class PublicWindow(unittest.TestCase):
             base = dict(chainKey='evm:1', snapshotRef=ref, estimateOnly=True)
             edges = [dict(pool_id='pool', protocol=probe['protocol'],
                           zero_for_one=forward, to='b' if forward else 'a')]
-            quotes.append(dict(base, kind='EXACT_IN', routes=[dict(path=dict(edges=edges))],
+            tokens = ['a', 'b'] if forward else ['b', 'a']
+            path = dict(edges=edges, tokens=tokens, amount_in=str(10**18), amount_out=buy)
+            exact_in = dict(path=path, amount_in=str(10**18), amount_out=buy)
+            exact_out = dict(edges=edges, tokens=tokens, amount_in=sell, amount_out=str(10**18))
+            quotes.append(dict(base, kind='EXACT_IN', routes=[exact_in],
                                consumedIn=str(10**18), grossBuyAmount=buy, refund='0'))
-            quotes.append(dict(base, kind='EXACT_OUT', routes=[dict(edges=edges)], buyAmount=str(10**18),
+            quotes.append(dict(base, kind='EXACT_OUT', routes=[exact_out], buyAmount=str(10**18),
+                               inputBudget=str(10**30), maxSellAmount=str(10**30),
+                               unusedInputBudget=str(10**30 - int(sell)), refund='0',
                                requiredSellAmount=sell, grossBuyAmount=str(10**18)))
         verify_quotes(target, record, quotes)
         for code, index, replacement in (
                 ('AMOUNT', 3, dict(requiredSellAmount=str(4 * 10**18))),
                 ('ROUTE', 2, dict(routes=quotes[0]['routes'])),
+                ('ROUTE', 1, dict(routes=[dict(quotes[1]['routes'][0], tokens=['b', 'a'])])),
+                ('ROUTE_AMOUNT', 0, dict(routes=[dict(quotes[0]['routes'][0], amount_out='0')])),
+                ('ROUTE_AMOUNT', 3, dict(routes=[dict(quotes[3]['routes'][0], amount_in=str(4 * 10**18))])),
+                ('INPUT_BUDGET', 1, dict(unusedInputBudget='0')),
                 ('SNAPSHOT', 0, dict(snapshotRef=dict(ref, journal_seq=2)))):
             with self.subTest(code=code), self.assertRaisesRegex(ValueError, f'PUBLIC_WINDOW_QUOTE_{code}'):
                 changed = list(quotes)
