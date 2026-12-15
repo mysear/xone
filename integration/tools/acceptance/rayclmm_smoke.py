@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Actual Raydium CLMM RPC decoder, synthetic finalized accounts, PG/Kafka replicas."""
 from pathlib import Path
-from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
-import json,hashlib,copy,secrets,subprocess,tempfile,time,threading,base64
+import json,hashlib,copy,secrets,subprocess,tempfile,time,base64
+from solana_fixture_rpc import SolanaFixtureRPC, check_single_pool_route
 from infrastructure import ROOT,Infrastructure,port
 from configuration import config_for,save_config,service_command,sample_for
 from kafka_smoke import wait
@@ -19,8 +19,10 @@ def keybytes(s):
  n=0
  for c in s:n=n*58+ALPHABET.index(c)
  return b'\0'*(len(s)-len(s.lstrip('1')))+n.to_bytes((n.bit_length()+7)//8,'big')
-class Chain:
- def __init__(self):self.head=123456;self.timestamp=int(time.time());self.bad=None;self.reads=0;self.block_reads=0;self.fees_changed=False
+class Chain(SolanaFixtureRPC):
+ def __init__(self):
+  self.head=123456;self.timestamp=int(time.time());self.bad=None;self.fees_changed=False
+  super().__init__(set(BASE['rpc_request_accounts']))
  def pool(self):
   p=copy.deepcopy(BASE['pool'])
   if self.fees_changed:
@@ -56,20 +58,7 @@ class Chain:
    out[address]={'owner':a['owner'],'data':[base64.b64encode(d).decode(),'base64'],'executable':a['executable'],'lamports':a['lamports'],'rentEpoch':0}
   if self.bad=='missing-array':out[s['tick_arrays'][0]['address']]=None
   return out
- def block(self,n):return {'blockhash':b58(hashlib.sha256(f'rayclmm/{n}'.encode()).digest()),'previousBlockhash':b58(hashlib.sha256(f'rayclmm/{n-1}'.encode()).digest()),'parentSlot':n-1,'blockTime':self.timestamp,'blockHeight':n}
- def provider(self):
-  chain=self;required=set(BASE['rpc_request_accounts'])
-  class Handler(BaseHTTPRequestHandler):
-   def log_message(self,*args):pass
-   def do_POST(self):
-    q=json.loads(self.rfile.read(int(self.headers['Content-Length'])));method=q['method'];params=q['params'];result=None;error=None
-    if method=='getGenesisHash':result='localnet'
-    elif method=='getMultipleAccounts':
-     assert set(params[0])==required and len(params[0])==len(required);assert params[1]['commitment']=='finalized'and params[1]['encoding']=='base64'and'minContextSlot'not in params[1];acc=chain.accounts();chain.reads+=1;result={'context':{'slot':chain.head},'value':[acc[k]for k in params[0]]}
-    elif method=='getBlock':assert params[1]['commitment']=='finalized';result=chain.block(params[0]);chain.block_reads+=1
-    else:error={'code':-32601,'message':method}
-    body={'jsonrpc':'2.0','id':q['id']};body.update({'error':error}if error else{'result':result});raw=json.dumps(body).encode();self.send_response(200);self.send_header('Content-Type','application/json');self.send_header('Content-Length',str(len(raw)));self.end_headers();self.wfile.write(raw)
-  server=ThreadingHTTPServer(('127.0.0.1',0),Handler);threading.Thread(target=server.serve_forever,daemon=True).start();return server
+ def make_block(self,n):return {'blockhash':b58(hashlib.sha256(f'rayclmm/{n}'.encode()).digest()),'previousBlockhash':b58(hashlib.sha256(f'rayclmm/{n-1}'.encode()).digest()),'parentSlot':n-1,'blockTime':self.timestamp,'blockHeight':n}
 
 def expected(chain,amount,zero):return next(c['expected']['amount_out']for c in GOLDEN['cases']if c['pool']==chain.pool()and c['input']==amount and c['zero_for_one']==zero)
 
@@ -104,14 +93,12 @@ def check_exact_out(router, token, chain, cases, target='15000'):
         code, result = http(router + '/v1/quote-exact-out', token, request)
         if code != 200:
             raise RuntimeError(f'{router}: address-free CLMM ExactOut returned {code}: {result}')
-        routes = result['routes']
         block = result['snapshotRef']['block']
         if (result.get('estimateOnly') is not True or result['requiredSellAmount'] != required
             or result['buyAmount'] != target or block['number_or_slot'] != chain.head
-            or block['hash'] != chain.block(chain.head)['blockhash']
-            or len(routes) != 1 or routes[0]['amounts'] != [required, target]
-            or [edge['pool_id'] for edge in routes[0]['edges']] != [pool['pool_id']]):
+            or block['hash'] != chain.block(chain.head)['blockhash']):
             raise RuntimeError(f'{router}: CLMM ExactOut differs from native input {required}: {result}')
+        check_single_pool_route(router, result, pool, zero_for_one, required, target)
 
 
 def run():
@@ -144,14 +131,22 @@ def run():
     code,result=http(base(a)+'/v1/quote',token,request)
     if code!=200:
      raise RuntimeError(f'{a}: address-free CLMM quote returned {code}: {result}')
+    block=result['snapshotRef']['block']
+    if block['number_or_slot']!=chain.head or block['hash']!=chain.block(chain.head)['blockhash']:
+     raise RuntimeError(f'{a}: stale CLMM quote for slot {chain.head}: {block}')
     expected_out=expected(chain,amount,zero)
     if result['grossBuyAmount']!=expected_out:
      raise RuntimeError(f'{a}: expected CLMM output {expected_out}, got {result["grossBuyAmount"]}')
     if (result['consumedIn']!=amount or result['refund']!='0' or result.get('estimateOnly') is not True
         or result['verification']['level']!='INDICATIVE'):
      raise RuntimeError(f'{a}: invalid CLMM quote accounting: {result}')
+    check_single_pool_route(a,result,p,zero,amount,expected_out,exact_in=True)
     return result
-   def current(a):return status(a)[1].get('snapshot_ref',{}).get('block',{}).get('number_or_slot')==chain.head
+   def current(a,after=None):
+    code,result=status(a)
+    ref=result.get('snapshot_ref',{})
+    return (code==200 and ref.get('block',{}).get('number_or_slot')==chain.head
+            and (after is None or ref.get('online_generation',0)>after))
    try:
     for a in ['go','rust']:start(a);wait(base(a)+'/health/ready')
     for a in ['router1','router2']:start(a);wait(base(a)+'/health/live');wait_scope(base(a),token,'solana:localnet')
@@ -162,7 +157,7 @@ def run():
     snap=http(base('rust')+'/internal/chains/solana:localnet/baseline',token)[1];p=snap['pools'][0];s=p['raydium_clmm'];assert len(s['bitmap'])==16 and len(s['observations'])==100 and len(s['tick_arrays'])==7 and s['bank_slot']==chain.head and not p.get('orca_whirlpool') and not p.get('v3')
     report['checks'].append('independent-q64-base-bitmap-sixty-tick-arrays-and-observation-cross-protobuf')
     previous_amounts={a:check(a)['grossBuyAmount']for a in ['router1','router2']}
-    chain.fees_changed=True;chain.head+=1
+    chain.advance(fees_changed=True)
     for a in ['router1','router2']:
      await_condition(lambda:current(a),'new CLMM bank not published')
      updated=check(a);assert updated['grossBuyAmount']!=previous_amounts[a],'stale CLMM quote after config fee change'
@@ -172,11 +167,13 @@ def run():
      assert decoded['fee_numerator']==0 and all(decoded['raydium_clmm'][k]==0 for k in ['trade_fee_rate','protocol_fee_rate','fund_fee_rate'])
     report['checks'].append('sequential-finalized-config-fee-change-updates-both-replica-state-and-native-matched-amounts')
     for fault in ['program-code','program-slot','token-code','clock-slot','pool-pause','fee-on-output','custom-seed','dynamic-fee','not-open','reward','vault-authority','limit-order','tick-net','missing-array','observation-index']:
-     old={a:check(a)['snapshotRef']['online_generation'] for a in ['router1','router2']};chain.bad=fault;chain.head+=1
+     old={a:check(a)['snapshotRef']['online_generation'] for a in ['router1','router2']}
+     chain.advance(fault)
      for a in old:await_condition(lambda:status(a)[0]==503,f'{a}: invalid CLMM dependency {fault} not revoked');quote(base(a),token,'evm:31337','B')
-     chain.bad=None
+     chain.require_fault_read()
+     chain.advance()
      for a,generation in old.items():
-      await_condition(lambda:status(a)[1].get('snapshot_ref',{}).get('online_generation',0)>generation,
+      await_condition(lambda:current(a,generation),
                       f'{a}: CLMM scope did not recover after {fault}')
       check(a)
      report['checks'].append('unsupported-'+fault+'-revokes-solana-only-and-qualified-baseline-restores')
@@ -186,6 +183,7 @@ def run():
     report['address_free_bidirectional_exact_in'] = True
     report['address_free_bidirectional_exact_out'] = True
     report['passed']=True;report['atomic_account_batches']=chain.reads;report['finalized_block_reads']=chain.block_reads
+    report['confirmed_block_reads']=chain.confirmed_block_reads
    finally:
     for a in list(processes):stop(a)
  finally:
