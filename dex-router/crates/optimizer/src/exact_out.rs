@@ -2196,7 +2196,7 @@ fn optimize_inner<'a>(
                         family.accepts(solver.family[i]).then_some((i, path.edges.as_slice()))
                     }),
                     output, OptimizationLimits { max_evaluations: remaining - pending.len(), ..limits },
-                    &solver.requires_first_route, &off_grid_seeds, || solver.check(),
+                    Quantity::Output, &solver.requires_first_route, &off_grid_seeds, || solver.check(),
                 )?;
                 off_grid_seeds.extend(proposals.iter().cloned());
                 pending.extend(proposals);

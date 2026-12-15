@@ -191,7 +191,12 @@ CONNECTED_POLICY = "quote-search-policy/211"
 CONNECTED_RETENTION = "FULL_COST_GROSS_SPLIT_DIRECT_THEN_STABLE_AND_CONNECTED_INTERMEDIATE"
 SHARED_V2_RETENTION_POLICY = "quote-search-policy/212"
 SHARED_V2_RETENTION = "FULL_COST_GROSS_SPLIT_DIRECT_THEN_STABLE_CONNECTED_AND_SHARED_V2"
-CONNECTED_POLICIES = (CONNECTED_POLICY, SHARED_V2_RETENTION_POLICY)
+SHARED_TRIPLE_POLICY = "quote-search-policy/213"
+SHARED_TRIPLE_LIMITS = dict(scope="THREE_SPLIT_ELIGIBLE_PATHS_WITH_SHARED_STATE_ABOVE_INTEGER_PLAN_LIMIT",
+                            policy="NEAR_THIRDS_AND_TWO_QUARTERS_PLUS_ONE_ALL_ORDERS_AFTER_COMPLETE_GRID",
+                            maxOrderAtoms=128, maxIntegerPlans=4096, maxProposals=36)
+SHARED_V2_RETENTION_POLICIES = (SHARED_V2_RETENTION_POLICY, SHARED_TRIPLE_POLICY)
+CONNECTED_POLICIES = (CONNECTED_POLICY, *SHARED_V2_RETENTION_POLICIES)
 BOUNDED_SEARCH_POLICIES = ("quote-search-policy/210", *CONNECTED_POLICIES)
 BOUNDED_SEARCH_LIMITS = dict(maxFeeProbePaths=32, feeProbePlanDivisor=2, feeProbeTimeDivisor=4,
                              maxIndependentGridParts=32, minIndependentGridEvaluations=3)
@@ -286,6 +291,12 @@ def audit_bounded_search(quote):
             "minIntermediateDegree")
     for key, value in BOUNDED_SEARCH_LIMITS.items():
         require(digest(limits.get(key)) == digest(value) if bounded else key not in limits, key)
+    if limits["policyVersion"] == SHARED_TRIPLE_POLICY:
+        require(digest(limits.get("exactInSharedTripleRefinement")) == digest(SHARED_TRIPLE_LIMITS)
+                and digest(limits.get("maxSharedIntegerPlans")) == digest(SHARED_TRIPLE_LIMITS["maxIntegerPlans"]),
+                "exactInSharedTripleRefinement")
+    else:
+        require("exactInSharedTripleRefinement" not in limits, "legacy policy claims exactInSharedTripleRefinement")
     probe = quality["candidateSearch"].get("executionFeePruning", {})
     reasons = quality.get("budgetReasons", [])
     require(isinstance(probe, dict) and isinstance(reasons, list), "invalid fee probe disclosure")
@@ -296,7 +307,7 @@ def audit_bounded_search(quote):
         return
     require("budgetReasons" in quality and quality.get("budgetExhausted") is bool(reasons),
             "fee probe budget mismatch")
-    if limits["policyVersion"] == SHARED_V2_RETENTION_POLICY:
+    if limits["policyVersion"] in SHARED_V2_RETENTION_POLICIES:
         audit_candidate_budget(quote)
     cap = BOUNDED_SEARCH_LIMITS["maxFeeProbePaths"]
     paths = integer(probe.get("paths"), 0, cap + 1)
@@ -367,7 +378,7 @@ def audit_search_policy(quote):
     else:
         require("singleRouteCostSeedOrder" not in limits, "legacy policy claims fee seed order")
     if version in FUNDABLE_DIRECT_POLICIES:
-        if version == SHARED_V2_RETENTION_POLICY:
+        if version in SHARED_V2_RETENTION_POLICIES:
             strategies = {"EXACT_IN": "FORWARD_TOKEN_BEAM_V44", "EXACT_OUT": "REVERSE_TOKEN_BEAM_V69"}
         elif version == CONNECTED_POLICY:
             strategies = {"EXACT_IN": "FORWARD_TOKEN_BEAM_V43", "EXACT_OUT": "REVERSE_TOKEN_BEAM_V68"}
@@ -381,7 +392,7 @@ def audit_search_policy(quote):
             strategies = {"EXACT_IN": "FORWARD_TOKEN_BEAM_V39", "EXACT_OUT": "REVERSE_TOKEN_BEAM_V64"}
         else:
             strategies = {"EXACT_IN": "FORWARD_TOKEN_BEAM_V38", "EXACT_OUT": "REVERSE_TOKEN_BEAM_V63"}
-        retention = (SHARED_V2_RETENTION if version == SHARED_V2_RETENTION_POLICY
+        retention = (SHARED_V2_RETENTION if version in SHARED_V2_RETENTION_POLICIES
                      else CONNECTED_RETENTION if version == CONNECTED_POLICY
                      else "FULL_COST_WHEN_COMPARABLE_WITH_GROSS_AND_SPLIT_FALLBACK" if version in PRICED_RETENTION_POLICIES
                      else "KEEP_FULL_FALLBACK_AND_SPLIT_COVER_THEN_BEST_FUNDABLE_FULL_DIRECT")
@@ -773,7 +784,7 @@ def quote_quality(request, quote, rule, observed_ms):
             and ("sharedV2BranchSearch" in limits or limits.get("policyVersion") in
                  ("quote-search-policy/194", *COMPARISON_POLICIES)))):
         search = audit_shared_search(quote)
-    elif limits.get("policyVersion") == SHARED_V2_RETENTION_POLICY:
+    elif limits.get("policyVersion") in SHARED_V2_RETENTION_POLICIES:
         # Addressless estimates have candidate evidence but no shared search.
         audit_search_policy(quote)
     if not shared:

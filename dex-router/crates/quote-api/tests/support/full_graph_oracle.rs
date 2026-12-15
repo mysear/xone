@@ -233,6 +233,13 @@ async fn three_branches_replay_each_shared_pool_update_in_both_directions() {
     check_graph(&pairs, &[(3, 53), (3, 32)], "XONE_THREE_GRAPH_OUTPUT").await;
 }
 
+async fn timed_quote(api: &Api, uri: &str, req: &Value) -> (Value, u128) {
+    let body = Body::from(req.to_string());
+    let start = std::time::Instant::now();
+    let quote = call(api, Request::post(uri), body).await;
+    (quote, start.elapsed().as_micros())
+}
+
 async fn check_graph(pairs: &[Pair], cases: &[(usize, u64)], variable: &str) {
     let output = std::env::var_os(variable);
     let initial: Vec<_> = pairs.iter().map(|&(_, _, r)| (r, r)).collect();
@@ -269,6 +276,16 @@ async fn check_graph(pairs: &[Pair], cases: &[(usize, u64)], variable: &str) {
         cfg.config.routing.max_splits = branches;
         cfg.config.routing.split_parts = 4;
         cfg.config.routing.max_allocation_evaluations = Some(if total == 32 { 4096 } else { 1500 });
+        // The previous search stopped at 102/103 evaluations. Leave room
+        // for only a few extra probes and require explicit truncation.
+        const TIGHT: usize = 105;
+        let limited = (branches == 3 && total == 53).then(|| {
+            let mut tight = cfg.clone();
+            tight.config.routing.max_allocation_evaluations = Some(TIGHT);
+            let api = Api::new(tight).unwrap();
+            api.replica.install_baseline(bank.clone()).unwrap();
+            api
+        });
         let api = Api::new(cfg).unwrap();
         api.replica.install_baseline(bank.clone()).unwrap();
         for (from, to) in [(31, 35), (35, 31)] {
@@ -298,7 +315,7 @@ async fn check_graph(pairs: &[Pair], cases: &[(usize, u64)], variable: &str) {
                     req["sellAmount"] = json!(total.to_string());
                     "/v1/quote"
                 };
-                let q = call(&api, Request::post(uri), Body::from(req.to_string())).await;
+                let (q, elapsed_us) = timed_quote(&api, uri, &req).await;
                 let best = exhaustive(&initial, &paths, out, total);
                 let actual = replay(&q, &initial, &paths, out, total);
                 let used = q["routes"].as_array().unwrap().len();
@@ -318,7 +335,7 @@ async fn check_graph(pairs: &[Pair], cases: &[(usize, u64)], variable: &str) {
                 }
                 .unwrap();
                 println!(
-                    "{} {from}->{to} total={total} cap={cap} used={used} best={best} actual={actual} gap={gap}",
+                    "{} {from}->{to} total={total} cap={cap} used={used} best={best} actual={actual} gap={gap} elapsed_us={elapsed_us}",
                     req["kind"]
                 );
                 let quality = &q["quality"];
@@ -362,9 +379,39 @@ async fn check_graph(pairs: &[Pair], cases: &[(usize, u64)], variable: &str) {
                             json!([])
                         }
                     );
-                    assert_eq!(cut, out && (total == 53 || from == 31));
+                    assert_eq!(cut, total == 53 || (out && from == 31));
                     if total == 32 {
                         assert_eq!(quality["allocationSearch"]["evaluations"], 2979);
+                    } else if !out {
+                        assert_eq!((best, actual, used), (40, 40, 3));
+                        let (limited_q, elapsed_us) =
+                            timed_quote(limited.as_ref().unwrap(), uri, &req).await;
+                        let received = replay(&limited_q, &initial, &paths, out, total);
+                        assert!((1..=best).contains(&received));
+                        let limited_quality = &limited_q["quality"];
+                        let allocation = &limited_quality["allocationSearch"];
+                        assert_eq!(allocation["maxEvaluations"], TIGHT);
+                        assert_eq!(allocation["evaluations"], TIGHT);
+                        assert_eq!(allocation["exhaustiveWithinGrid"], true);
+                        assert_eq!(allocation["allocationLimitHit"], true);
+                        assert_eq!(allocation["budgetExhausted"], true);
+                        assert_eq!(limited_quality["budgetExhausted"], true);
+                        let three_routes = limited_q["routes"].as_array().unwrap().len() == 3;
+                        assert_eq!(
+                            limited_quality["sharedSearch"][flow]["branchTruncated"],
+                            three_routes
+                        );
+                        assert_eq!(
+                            limited_quality["budgetReasons"],
+                            if three_routes {
+                                json!(["ALLOCATION_LIMIT", "SHARED_BRANCH_LIMIT"])
+                            } else {
+                                json!(["ALLOCATION_LIMIT"])
+                            }
+                        );
+                        println!(
+                            "EXACT_IN {from}->{to} total={total} budget={TIGHT} actual={received} elapsed_us={elapsed_us}"
+                        );
                     }
                 }
                 assert_eq!(quality["allocationSearch"]["exhaustiveWithinGrid"], true);

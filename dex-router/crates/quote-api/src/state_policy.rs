@@ -72,7 +72,7 @@ impl Api {
     }
 }
 
-const SEARCH_POLICY_VERSION: &str = "quote-search-policy/212";
+const SEARCH_POLICY_VERSION: &str = "quote-search-policy/213";
 const CANDIDATE_RESERVE_DIVISOR: u32 = 2;
 const ALLOCATION_RESERVE_DIVISOR: u32 = 4;
 const EVIDENCE_RESERVE_DIVISOR: u32 = 2;
@@ -175,6 +175,13 @@ pub(super) fn search_policy_limits(config: &xone_config::ConfigSnapshot) -> Valu
     limits["maxSharedIntegerPlans"] = xone_optimizer::MAX_SHARED_INTEGER_PLANS.into();
     limits["sharedIntegerRefinementPolicy"] =
         "AFTER_COMPLETE_GRID_WITHIN_REMAINING_EVALUATION_AND_TIME_BUDGET".into();
+    limits["exactInSharedTripleRefinement"] = json!({
+        "scope": "THREE_SPLIT_ELIGIBLE_PATHS_WITH_SHARED_STATE_ABOVE_INTEGER_PLAN_LIMIT",
+        "policy": "NEAR_THIRDS_AND_TWO_QUARTERS_PLUS_ONE_ALL_ORDERS_AFTER_COMPLETE_GRID",
+        "maxOrderAtoms": xone_optimizer::MAX_SHARED_PAIR_ATOMS,
+        "maxIntegerPlans": xone_optimizer::MAX_SHARED_INTEGER_PLANS,
+        "maxProposals": xone_optimizer::MAX_SHARED_TRIPLE_PROPOSALS,
+    });
     limits["sharedCurveSeeds"] = json!({
         "policy": "EQUAL_MARGINAL_BRANCHES_BOTH_ORDERS_WITH_ORDERED_REPLAY",
         "exactIn": "SHARED_SUFFIX",

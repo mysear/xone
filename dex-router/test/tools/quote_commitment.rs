@@ -284,9 +284,10 @@ fn verify(
             Some("quote-search-policy/210") => 210,
             Some("quote-search-policy/211") => 211,
             Some("quote-search-policy/212") => 212,
+            Some("quote-search-policy/213") => 213,
             _ => return Err("PROJECT_SEARCH_POLICY".into()),
         };
-        let (forward, reverse) = if version == 212 {
+        let (forward, reverse) = if version >= 212 {
             (xone_routing::EXACT_IN_SEARCH_STRATEGY, xone_routing::exact_out::SEARCH_STRATEGY)
         } else if version == 211 {
             ("FORWARD_TOKEN_BEAM_V43", "REVERSE_TOKEN_BEAM_V68")
@@ -310,7 +311,7 @@ fn verify(
             &json!({"version":limits["policyVersion"],"economicPolicyHash":policy,
             "limits":limits,"exactInStrategy":forward,"exactOutStrategy":reverse}),
         )?;
-        let direct = if version == 212 {
+        let direct = if version >= 212 {
             json!("FULL_COST_GROSS_SPLIT_DIRECT_THEN_STABLE_CONNECTED_AND_SHARED_V2")
         } else if version == 211 {
             json!("FULL_COST_GROSS_SPLIT_DIRECT_THEN_STABLE_AND_CONNECTED_INTERMEDIATE")
@@ -362,8 +363,15 @@ fn verify(
             "BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_AND_GAPS"
         };
         let shared_cap = if version >= 207 { 8 } else { 4 };
+        let triple = json!({
+            "scope":"THREE_SPLIT_ELIGIBLE_PATHS_WITH_SHARED_STATE_ABOVE_INTEGER_PLAN_LIMIT",
+            "policy":"NEAR_THIRDS_AND_TWO_QUARTERS_PLUS_ONE_ALL_ORDERS_AFTER_COMPLETE_GRID",
+            "maxOrderAtoms":128,"maxIntegerPlans":4096,"maxProposals":36,
+        });
         if *announced != strategy
             || !bounded_search_matches(q, version >= 210)
+            || limits.get("exactInSharedTripleRefinement") != (version >= 213).then_some(&triple)
+            || (version >= 213 && limits["maxSharedIntegerPlans"] != triple["maxIntegerPlans"])
             || limits.get("minIntermediateDegree") != (version >= 211).then_some(&json!(3))
             || limits["candidatePairProbePolicy"] != probes
             || limits.get("baseMixedV3Split") != (version >= 204).then_some(&base_mixed_v3)

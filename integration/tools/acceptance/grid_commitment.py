@@ -46,9 +46,9 @@ def verify_search_policy(req, q, *, profile='grid'):
     _require(req['kind'] in ('EXACT_IN', 'EXACT_OUT') and q['kind'] == req['kind'], 'quote direction')
     limits = q['searchPolicyLimits']
     version = limits['policyVersion']
-    _require(version in {f'quote-search-policy/{i}' for i in range(192, 213)}, 'search version')
+    _require(version in {f'quote-search-policy/{i}' for i in range(192, 214)}, 'search version')
     revision = int(version.split('/')[1])
-    if revision == 212:
+    if revision >= 212:
         forward, reverse = 'FORWARD_TOKEN_BEAM_V44', 'REVERSE_TOKEN_BEAM_V69'
     elif revision == 211:
         forward, reverse = 'FORWARD_TOKEN_BEAM_V43', 'REVERSE_TOKEN_BEAM_V68'
@@ -70,6 +70,8 @@ def verify_search_policy(req, q, *, profile='grid'):
     base = dict(limits)
     del base['policyVersion']
     audit_bounded_search(q)
+    if revision >= 213:
+        del base['exactInSharedTripleRefinement']
     if revision >= 211:
         del base['minIntermediateDegree']
     if revision >= 210:
@@ -100,7 +102,7 @@ def verify_search_policy(req, q, *, profile='grid'):
             'ROUND_ROBIN_ADAPTIVE_INTEGER_TRANSFERS'))),
         (194, 'sharedV2BranchSearch', dict(maxEvaluations=256, largeBranchParts=32)),
         (196, 'finalCandidateRetentionPolicy',
-         SHARED_V2_RETENTION if revision == 212 else
+         SHARED_V2_RETENTION if revision >= 212 else
          CONNECTED_RETENTION if revision == 211 else
          'FULL_COST_WHEN_COMPARABLE_WITH_GROSS_AND_SPLIT_FALLBACK' if revision >= 209 else
          'KEEP_FULL_FALLBACK_AND_SPLIT_COVER_THEN_BEST_FUNDABLE_FULL_DIRECT' if revision >= 198 else

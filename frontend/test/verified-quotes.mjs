@@ -13,7 +13,14 @@ async function check(dir, kind) {
   const read = async file => JSON.parse(await readFile(join(dir, file), 'utf8'));
   const quote = parseQuoteResponse(await readFile(join(dir,'verified-quote.json'),'utf8'));
   const policy = quote.searchPolicyLimits?.policyVersion;
-  const sharedV2 = policy === 'quote-search-policy/212';
+  const triple = policy === 'quote-search-policy/213';
+  if (triple) assert.equal(quote.searchPolicyLimits.maxSharedIntegerPlans, 4096);
+  assert.deepEqual(quote.searchPolicyLimits?.exactInSharedTripleRefinement, triple ? {
+    scope:'THREE_SPLIT_ELIGIBLE_PATHS_WITH_SHARED_STATE_ABOVE_INTEGER_PLAN_LIMIT',
+    policy:'NEAR_THIRDS_AND_TWO_QUARTERS_PLUS_ONE_ALL_ORDERS_AFTER_COMPLETE_GRID',
+    maxOrderAtoms:128, maxIntegerPlans:4096, maxProposals:36,
+  } : undefined);
+  const sharedV2 = triple || policy === 'quote-search-policy/212';
   const connected = sharedV2 || policy === 'quote-search-policy/211';
   assert.equal(quote.searchPolicyLimits?.minIntermediateDegree, connected ? 3 : undefined);
   const bounded = connected || policy === 'quote-search-policy/210';
