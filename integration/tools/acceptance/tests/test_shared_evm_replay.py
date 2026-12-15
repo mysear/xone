@@ -1,4 +1,5 @@
 from copy import deepcopy
+from concurrent.futures import ThreadPoolExecutor
 import io
 import json
 from pathlib import Path
@@ -126,6 +127,48 @@ class SharedEVMReplayTest(unittest.TestCase):
         self.replies[-1]['body']['snapshotRef']['online_generation'] += 1
         with self.assertRaisesRegex(ValueError, 'snapshot or pool mismatch'):
             self.check()
+
+    def test_replica_requires_full_scope_and_matching_current_references(self):
+        primary = {k: dict(ready=True, reference=dict(journal_seq=3)) for k in replay.CHAINS}
+        secondary = deepcopy(primary)
+        replay.replica_match(primary, secondary, 'recovered')
+        secondary['evm:1']['reference']['journal_seq'] = 1
+        with self.assertRaisesRegex(ValueError, 'REPLICA_MISMATCH:recovered:evm:1'):
+            replay.replica_match(primary, secondary, 'recovered')
+        secondary['evm:1'] = dict(ready=False)
+        with self.assertRaisesRegex(ValueError, 'REPLICA_MISMATCH'):
+            replay.replica_match(primary, secondary, 'offline')
+        primary['evm:1'] = dict(ready=False)
+        replay.replica_match(primary, secondary, 'offline')
+        secondary.pop('evm:10')
+        with self.assertRaisesRegex(ValueError, 'INCOMPLETE_REPLICA_SCOPE'):
+            replay.replica_match(primary, secondary, 'offline')
+
+    def test_rebuild_holds_owner_baseline_until_explicit_release(self):
+        get = replay.read_http
+        path = '/internal/chains/evm:1/baseline'
+        journal = '/internal/chains/evm:1/journal?after=3'
+        reply = dict(status=200, body=self.baseline)
+        with patch.object(replay, 'read_http', return_value=reply) as owner, ThreadPoolExecutor(1) as pool:
+            with replay.held_baselines('owner', 'token') as (relay, pending, release, refs):
+                self.assertEqual(get(relay + path, 'wrong')['status'], 403)
+                self.assertEqual(get(relay + journal, 'token')['status'], 403)
+                owner.assert_not_called()
+                future = pool.submit(get, relay + path, 'token')
+                self.assertTrue(pending.wait(3))
+                owner.assert_called_once_with('owner' + path, 'token')
+                self.assertEqual(refs, {'evm:1': self.baseline['reference']})
+                self.assertFalse(future.done())
+                release.set()
+                self.assertEqual(future.result(timeout=3), reply)
+
+    def test_replica_rebuild_requires_recovery(self):
+        argv = ['replay', '--go-parser', 'p', '--router', 'r', '--reports', 'reports', '--out', 'out',
+                '--rebuild-replica']
+        with patch.object(sys, 'argv', argv), patch.object(sys, 'stderr', io.StringIO()) as err:
+            with self.assertRaises(SystemExit):
+                replay.main()
+            self.assertIn('--rebuild-replica requires --recover-in-place', err.getvalue())
 
     def test_initial_outage_waits_then_checks_all_four_quotes(self):
         responses = [dict(status=200)] * 2 + [self.unavailable] * 6

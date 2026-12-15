@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import secrets
@@ -85,13 +86,13 @@ def inputs(reports, dual_chain=None):
 
 
 @contextmanager
-def service(binary, name, chains, root, out, token, parser=None):
+def service(binary, name, chains, root, out, token, parser=None, *, instance=None):
     directory = root / name
     cfg = config_for(name, directory, token, free_port())
     cfg['service']['mode'] = 'rpc'
     cfg['chains'] = deepcopy(chains)
     cfg['history']['enabled'] = False
-    cfg['control'].update(backend='disabled', dsn_file='', instance_id='shared-' + name)
+    cfg['control'].update(backend='disabled', dsn_file='', instance_id=instance or 'shared-' + name)
     url = 'http://' + cfg['api']['listen']
     cfg['journal'].update(transport='http-development', source_urls=[parser or url],
                           poll_interval_ms=250, request_timeout_ms=10000, max_payload_bytes=16 << 20)
@@ -145,6 +146,11 @@ def check_rejection(case, parser, router, token, *, wait_for_outage=False):
         require(wait_for_outage and time.monotonic() < deadline,
                 f'EXPECTED_REJECTION:{key} parser={baseline["status"]} router={state["status"]}')
         time.sleep(.25)
+    return rejected_quotes(case, router, token)
+
+
+def rejected_quotes(case, router, token):
+    key = case['baseline']['reference']['block']['chain_key']
     rejected = []
     for request, _ in case['rows']:
         reply = quote_reply(router, token, request)
@@ -212,6 +218,58 @@ def phase_evidence(phase, sources, offsets):
     return dict(primary=primary, secondary=secondary)
 
 
+@contextmanager
+def held_baselines(parser, token):
+    # This replacement starts after recovery, while all seven blocks are fixed.
+    # Hold actual owner responses until the healthy peer has served quotes.
+    paths = {'/internal/chains/' + key + '/baseline': key for key in CHAINS}
+    pending, release = threading.Event(), threading.Event()
+    refs = {}
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            if self.path not in paths or self.headers.get('Authorization') != 'Bearer ' + token:
+                self.send_error(403)
+                return
+            reply = read_http(parser + self.path, token)
+            if reply['status'] != 200:
+                self.send_error(502)
+                return
+            refs.setdefault(paths[self.path], reply['body']['reference'])
+            pending.set()
+            if not release.wait(15):
+                self.send_error(504)
+                return
+            data = json.dumps(reply['body']).encode()
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f'http://127.0.0.1:{server.server_port}', pending, release, refs
+        finally:
+            release.set()
+            server.shutdown()
+            thread.join()
+
+
+def replica_match(primary, replica, phase):
+    require(set(primary) == set(replica) == set(CHAINS), 'INCOMPLETE_REPLICA_SCOPE')
+    for key, row in primary.items():
+        other = replica[key]
+        require(row['ready'] == other['ready'] and
+                (not row['ready'] or row['reference'] == other['reference']),
+                f'REPLICA_MISMATCH:{phase}:{key}')
+
+
 def replay(cases, args):
     token = secrets.token_urlsafe(32)
     fault = args.fault_chain
@@ -244,29 +302,50 @@ def replay(cases, args):
 
         processes, parser, owner, router, consumer, root = start(args.out)
 
-        def observe(key, phase):
+        def start_peer(lifetime, label, source_url):
+            out = args.out / label
+            out.mkdir()
+            directory = Path(lifetime.enter_context(tempfile.TemporaryDirectory(prefix='xone-replica-')))
+            require(not any(directory.iterdir()), 'REPLICA_STATE_NOT_EMPTY')
+            endpoint, proc = lifetime.enter_context(service(
+                args.router, 'dex-router', chains, directory, out, token, source_url, instance=label))
+            require(endpoint != router and proc.pid != consumer.pid, 'SHARED_REPLICA')
+            identity = dict(owner_pid=owner.pid, router_pid=proc.pid, state_directory=directory.name,
+                            started_empty=True, instance=label, log=label + '/dex-router.log')
+            return (endpoint, proc), identity
+
+        def observe(key, phase, peer=None, *, immediate=False):
+            endpoint, proc = peer or (router, consumer)
             path = '/internal/chains/' + key
             deadline = time.monotonic() + 60
             while True:
-                require(owner.poll() is None and consumer.poll() is None, 'PROCESS_EXIT:' + key)
+                require(owner.poll() is None and proc.poll() is None, 'PROCESS_EXIT:' + key)
                 if phase in ('offline', 'single_source') and key == fault:
-                    return check_rejection(cases[key], parser, router, token)
+                    return check_rejection(cases[key], parser, endpoint, token)
                 baseline = read_http(parser + path + '/baseline', token)
-                state = read_http(router + path + '/status', token)
+                state = read_http(endpoint + path + '/status', token)
                 if baseline['status'] == state['status'] == 200 and state['body']['ready']:
                     if state['body']['snapshot_ref'] == baseline['body']['reference']:
                         break
-                if time.monotonic() >= deadline:
+                if immediate or time.monotonic() >= deadline:
                     raise RuntimeError(f'{phase}:{key} baseline={baseline["status"]} router={str(state)[:450]}')
                 time.sleep(.25)
             status = state['body']
             require(status['scope_pool_count'] == 1 and status['chain_key'] == key, 'ROUTER_SCOPE')
             case = recovery_case(cases[key]) if phase == 'recovered' and key == fault else cases[key]
             return dict(ready=True, reference=status['snapshot_ref'], view=status['quote_view_id'],
-                        rows=grid_check(case, baseline['body'], status, router, token))
+                        rows=grid_check(case, baseline['body'], status, endpoint, token))
 
         result = dict(owner_pid=owner.pid, router_pid=consumer.pid, fault_chain=fault)
         with ThreadPoolExecutor(max_workers=len(cases)) as pool:
+            def observe_all(stage, peer=None, *, immediate=False):
+                return dict(zip(CHAINS, pool.map(lambda key: observe(key, stage, peer, immediate=immediate), CHAINS)))
+
+            if args.rebuild_replica:
+                lifetime = processes.enter_context(ExitStack())
+                peer, original = start_peer(lifetime, 'replica-original', parser)
+                rebuild = result['replica'] = dict(scope='local HTTP development journal', original=original)
+
             phases = ['initial', 'offline', 'single_source']
             if args.recover_in_place:
                 phases.append('recovered')
@@ -280,6 +359,8 @@ def replay(cases, args):
                         for rpc in sources:
                             rpc.offline.set()
                         check_rejection(cases[fault], parser, router, token, wait_for_outage=True)
+                        if args.rebuild_replica:
+                            check_rejection(cases[fault], parser, peer[0], token, wait_for_outage=True)
                         if args.recover_in_place:
                             result['outage_error'] = wait_rejection(
                                 log, fault, expected='RPC_IDENTITY_NO_HEALTHY_PROVIDER',
@@ -299,9 +380,38 @@ def replay(cases, args):
                     cold.mkdir()
                     processes, parser, owner, router, consumer, root = start(cold)
                     result.update(cold_owner_pid=owner.pid, cold_router_pid=consumer.pid)
-                result[phase] = dict(zip(CHAINS, pool.map(lambda key: observe(key, phase), CHAINS)))
+                result[phase] = observe_all(phase)
                 if phase in ('offline', 'single_source'):
                     observe(fault, phase)
+                if args.rebuild_replica and phase in ('initial', 'offline'):
+                    rebuild[phase] = observe_all(phase, peer)
+                    replica_match(result[phase], rebuild[phase], phase)
+                    if phase == 'offline':
+                        lifetime.close()
+                        require(peer[1].poll() is not None, 'REPLICA_NOT_STOPPED')
+                        original['exit_code'] = peer[1].returncode
+                if args.rebuild_replica and phase == 'recovered':
+                    with held_baselines(parser, token) as (relay, pending, release, refs), ExitStack() as replacement:
+                        rebuilt, identity = start_peer(replacement, 'replica-rebuilt', relay)
+                        require(identity['router_pid'] != original['router_pid'] and
+                                identity['state_directory'] != original['state_directory'], 'REUSED_REPLICA')
+                        rebuild['replacement'] = identity
+                        require(pending.wait(15), 'NO_REPLICA_BASELINE_REQUEST')
+                        start_ns = time.monotonic_ns()
+                        try:
+                            rebuild['cold_rejection'] = rejected_quotes(cases[fault], rebuilt[0], token)
+                            rebuild['healthy_during'] = observe_all(phase, immediate=True)
+                            require(rebuilt[1].poll() is None, 'REPLICA_EXIT_DURING_REBUILD')
+                            rebuild['held_baselines'] = sorted(refs)
+                            rebuild['hold_ns'] = time.monotonic_ns() - start_ns
+                        finally:
+                            release.set()
+                        rebuild['rebuilt'] = observe_all(phase, rebuilt)
+                        rebuild['healthy_after'] = observe_all(phase, immediate=True)
+                        replica_match(rebuild['healthy_after'], rebuild['rebuilt'], phase)
+                        require(refs == {k: v['reference'] for k, v in rebuild['rebuilt'].items()},
+                                'REPLICA_SOURCE_MISMATCH')
+                        rebuild['owner_references'] = refs.copy()
                 if args.recover_in_place:
                     require(owner.poll() is None and consumer.poll() is None, 'PROCESS_EXIT:' + phase)
                     evidence = phase_evidence(phase, sources, offsets)
@@ -350,7 +460,11 @@ def main():
     parser.add_argument('--fault-chain', choices=CHAINS, default='evm:8453')
     parser.add_argument('--recover-in-place', action='store_true',
                         help='restore two local endpoints of the same fixed archive before cold restart')
+    parser.add_argument('--rebuild-replica', action='store_true',
+                        help='rebuild a second Router from the recovered owner while the first serves quotes')
     args = parser.parse_args()
+    if args.rebuild_replica and not args.recover_in_place:
+        parser.error('--rebuild-replica requires --recover-in-place')
     args.go_parser = args.go_parser.resolve(strict=True)
     args.router = args.router.resolve(strict=True)
     args.out.mkdir(mode=0o700, parents=True, exist_ok=False)
