@@ -2122,7 +2122,16 @@ make -C integration kafka-smoke-test
 make -C integration durable-journal-test
 ```
 
-测试使用专用回环地址实例与临时凭据。基础设施工具沿用现有路径。PostgreSQL 13 位于 `/usr/local/opt/postgresql@13/bin`，JDK 11 位于 `/Library/Java/JavaVirtualMachines/jdk-11.jdk/Contents/Home`，Kafka 3.9.1 位于 `integration/.runtime/deps/kafka_2.13-3.9.1`。数据库使用 `integration/postgres/schema.sql` 初始化。测试退出时关闭本次实例，删除容器及其匿名卷，并清除 `integration/.runtime/infrastructure/` 下本次生成的数据、凭据和日志。
+`journal-integration-test` 依次运行 Go 的 control、journal、reducer 和 service 四组检查。service 同时连接本轮的 PostgreSQL 和 Kafka，检查链间故障隔离、在线读撤权、启动失败释放租约和提交前失租。四项均须在 Go 事件流中明确通过，跳过或缺项会使报告失败。默认报告为 `integration/artifacts/local/journal-integration.json`。从仓库根目录运行 `python3 -B integration/tools/acceptance/journal_integration.py --out integration/artifacts/local/journal-run` 可指定新的独立目录。
+
+Rust 写入恢复矩阵使用 `xone-solana-ingest` 的库测试二进制。先在 `chain-parser-rust` 下运行 `cargo test --locked -p xone-solana-ingest --lib --no-run`，将输出的测试可执行文件绝对路径设为 `WRITER_BINARY`。从仓库根目录运行以下命令，八个场景分别使用独立的 PostgreSQL 和 Kafka 实例。提交前失租用例使用专用主题 `test.rust-final-gate-fence`。
+
+```bash
+python3 -B integration/tools/acceptance/solana_authority_matrix.py \
+  --writer-binary "$WRITER_BINARY" --output integration/artifacts/local/writer-recovery --jobs 2
+```
+
+测试使用专用回环地址实例与临时凭据。基础设施工具默认查找 `/usr/local/opt/postgresql@13/bin`、`/Library/Java/JavaVirtualMachines/jdk-11.jdk/Contents/Home` 和 `integration/.runtime/deps/kafka_2.13-3.9.1`。可用 `XONE_AUTHORITY_PG_BIN`、`XONE_AUTHORITY_KAFKA_JAVA_HOME` 和 `XONE_AUTHORITY_KAFKA_HOME` 指定本机安装。缺少本地 PostgreSQL 或 Kafka 时工具会为对应服务启动 Docker 容器。数据库使用 `integration/postgres/schema.sql` 初始化。测试退出时关闭本次实例，删除容器及其匿名卷，并清除 `integration/.runtime/infrastructure/` 下本次生成的数据、凭据和日志。
 
 `kafka-smoke-test` 使用两套解析主备和两个独立 Router。停止第一个 Router，换到空状态目录重启，在停机和重建期间向第二个 Router 查询 EVM 和 Solana。每次采样核对本进程就绪状态、夹具池数、报价视图与图版本。恢复后比较两端完整快照引用（`snapshotRef`）、消耗量、退款、输出和最低输出。报告保留采样阶段、进程号、时间和二进制摘要。离散采样只能证明采样时刻的可用性。
 

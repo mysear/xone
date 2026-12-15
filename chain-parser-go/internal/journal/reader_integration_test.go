@@ -29,10 +29,11 @@ func TestReadOnlyAnalyticsReaderDoesNotFenceOwner(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer reader.Close()
+	waitForStableOffset(t, ctx, reader.k, cursor.Offset)
 	count := 0
 	if e = reader.Consume(ctx, Cursor{Topic: "test.analytics"}, func(u Unit, c Cursor) error {
 		count++
-		if c != cursor {
+		if c != cursor || u.Snapshot.Reference != s.Reference {
 			t.Fatal(c, cursor)
 		}
 		return nil
@@ -41,11 +42,19 @@ func TestReadOnlyAnalyticsReaderDoesNotFenceOwner(t *testing.T) {
 	}
 	s.Reference.OnlineGeneration++
 	s.Reference.JournalSeq++
-	if _, e = owner.Publish(ctx, Unit{Kind: "ONLINE_BASELINE_COMMIT", Snapshot: s}, nil); e != nil {
+	next, e := owner.Publish(ctx, Unit{Kind: "ONLINE_BASELINE_COMMIT", Snapshot: s}, nil)
+	if e != nil {
 		t.Fatal("reader fenced owner", e)
 	}
+	waitForStableOffset(t, ctx, reader.k, next.Offset)
 	count = 0
-	if e = reader.Consume(ctx, cursor, func(u Unit, c Cursor) error { count++; return nil }); e != nil || count != 1 {
+	if e = reader.Consume(ctx, cursor, func(u Unit, c Cursor) error {
+		count++
+		if c != next || u.Snapshot.Reference != s.Reference {
+			t.Fatal(c, next)
+		}
+		return nil
+	}); e != nil || count != 1 {
 		t.Fatal(count, e)
 	}
 }

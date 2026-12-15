@@ -616,7 +616,7 @@ impl Writer {
         cfg: &Arc<ConfigSnapshot>,
         unit: Unit,
     ) -> Result<Cursor> {
-        self.publish_guarded(pg, cfg, unit, |_| Ok(())).await
+        self.publish_guarded(pg, cfg, unit, |_| Ok(()), |_| Ok(())).await
     }
 
     pub(super) async fn publish_guarded(
@@ -625,12 +625,13 @@ impl Writer {
         cfg: &Arc<ConfigSnapshot>,
         unit: Unit,
         gate: impl Fn(&Snapshot) -> Result<()> + Send + 'static,
+        ready: impl Fn(&Snapshot) -> Result<()> + Send + 'static,
     ) -> Result<Cursor> {
         let reference = &unit.snapshot.reference;
         if reference.writer_epoch != self.lease.writer_epoch || unit.kind == "ONLINE_SCOPE_REVOKED" {
             return Err(err("CONTROL_COMMIT_FENCE_MISMATCH"));
         }
-        self.publish_unit(pg, cfg, unit, None, gate).await
+        self.publish_unit(pg, cfg, unit, None, gate, ready).await
     }
 
     pub(super) async fn publish_revocation(
@@ -646,7 +647,7 @@ impl Writer {
         {
             return Err(err("REVOCATION_FLOOR_MISMATCH"));
         }
-        self.publish_unit(pg, cfg, unit, Some(predecessor.reference.clone()), |_| Ok(()))
+        self.publish_unit(pg, cfg, unit, Some(predecessor.reference.clone()), |_| Ok(()), |_| Ok(()))
             .await
     }
 
@@ -657,6 +658,7 @@ impl Writer {
         unit: Unit,
         predecessor: Option<SnapshotRef>,
         gate: impl Fn(&Snapshot) -> Result<()> + Send + 'static,
+        ready: impl Fn(&Snapshot) -> Result<()> + Send + 'static,
     ) -> Result<Cursor> {
         let mut producer = self
             .producer
@@ -671,9 +673,14 @@ impl Writer {
         let notice = self.checkpoint_notice.take();
         let (producer, result) = tokio::task::spawn_blocking(move || {
             let result = producer.publish_with_checkpoint(&work_unit, notice.as_ref(), || {
+                // Catalog and persisted state validation can block on storage.
+                // Check the PG fence after that work on both Kafka callbacks.
+                gate(&work_unit.snapshot)?;
+                let started = Instant::now();
+                let budget = Duration::from_millis(config.config.control.renewal_ms);
                 handle.block_on(async {
                     tokio::time::timeout(
-                        Duration::from_millis(config.config.control.renewal_ms),
+                        budget,
                         async {
                             let remaining = config.config.control.min_commit_remaining_ms;
                             if let Some(predecessor) = &committed_predecessor {
@@ -686,7 +693,12 @@ impl Writer {
                     .await
                     .map_err(|_| err("CONTROL_DEADLINE"))?
                 })?;
-                gate(&work_unit.snapshot)
+                // Only cancellation and clock checks may follow the fence.
+                ready(&work_unit.snapshot)?;
+                if started.elapsed() >= budget {
+                    return Err(err("CONTROL_DEADLINE"));
+                }
+                Ok(())
             });
             (producer, result)
         })

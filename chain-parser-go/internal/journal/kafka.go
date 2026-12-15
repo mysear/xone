@@ -126,12 +126,14 @@ func (k *Kafka) Publish(ctx context.Context, unit Unit, beforeCommit func(contex
 	return k.PublishWithCheckpoint(ctx, unit, nil, beforeCommit)
 }
 func (k *Kafka) PublishWithCheckpoint(ctx context.Context, unit Unit, notice *CheckpointNotice, beforeCommit func(context.Context) error) (Cursor, error) {
-	return k.PublishWithRecoveryPolicy(ctx, unit, notice, "", beforeCommit)
+	return k.PublishWithRecoveryPolicy(ctx, unit, notice, "", beforeCommit, nil)
 }
 
 // The optional policy travels with the closing frame. It cannot change the
 // canonical Unit, the prepared transaction's identity or any reader offset.
-func (k *Kafka) PublishWithRecoveryPolicy(ctx context.Context, unit Unit, notice *CheckpointNotice, policy string, beforeCommit func(context.Context) error) (Cursor, error) {
+// finalCheck runs after the final scope and topic checks, within the original
+// transaction deadline. A failed check leaves the prepare for reconciliation.
+func (k *Kafka) PublishWithRecoveryPolicy(ctx context.Context, unit Unit, notice *CheckpointNotice, policy string, beforeCommit, finalCheck func(context.Context) error) (Cursor, error) {
 	if k.sealed {
 		return Cursor{}, errors.New("KAFKA_SESSION_SEALED")
 	}
@@ -186,6 +188,13 @@ func (k *Kafka) PublishWithRecoveryPolicy(ctx context.Context, unit Unit, notice
 	}
 	if k.requireTopicID {
 		if _, e = k.leader(ctx); e != nil {
+			k.sealed = true
+			k.client.Close()
+			return Cursor{}, e
+		}
+	}
+	if finalCheck != nil {
+		if e = finalCheck(ctx); e != nil {
 			k.sealed = true
 			k.client.Close()
 			return Cursor{}, e

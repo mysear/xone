@@ -334,7 +334,7 @@ func (w *writerSession) publishOwner(ctx context.Context, unit journal.Unit, pre
 		value, _ := w.checkpointNotices.Load(w.chain.Key)
 		notice, _ = value.(*journal.CheckpointNotice)
 	}
-	cursor, e := w.kafka.PublishWithRecoveryPolicy(ctx, unit, notice, w.policy.forUnit(unit), func(ctx context.Context) error {
+	checkAuthority := func(ctx context.Context) error {
 		if err := w.pg.Check(ctx, w.lease, w.cfg.Config.Control.MinCommitMS); err != nil {
 			return err
 		}
@@ -344,14 +344,19 @@ func (w *writerSession) publishOwner(ctx context.Context, unit journal.Unit, pre
 				return err
 			}
 		}
-		if err := ctx.Err(); err != nil {
+		return ctx.Err()
+	}
+	// The scope gate and topic metadata round trip can outlive the lease.
+	// Recheck authority and snapshot age after both, without repeating the gate.
+	cursor, e := w.kafka.PublishWithRecoveryPolicy(ctx, unit, notice, w.policy.forUnit(unit), func(ctx context.Context) error {
+		if err := checkAuthority(ctx); err != nil {
 			return err
 		}
 		if gate != nil {
 			return gate()
 		}
 		return nil
-	})
+	}, checkAuthority)
 	if e != nil {
 		return e
 	}

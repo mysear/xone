@@ -62,6 +62,87 @@ async fn finalized_takeover_tail(parser: &Parser) -> SnapshotRef {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated PostgreSQL and Kafka with test.rust-final-gate-fence"]
+async fn final_gate_lease_loss_prevents_visible_kafka_commit() {
+    const TOPIC: &str = "test.rust-final-gate-fence";
+    let unique = format!("final-gate-{}", std::process::id());
+    let (chain, source, rpc) = provider(&unique, 0, 70).await;
+    let (mut cfg, old_path) = configuration(vec![chain.clone()]);
+    configure_authority(&mut cfg, format!("{unique}-first"), &[(&chain, TOPIC)]);
+    cfg.config.journal.request_timeout_ms = 30_000;
+    cfg.config.startup.max_baseline_age_ms = 120_000;
+    source.slot.store(103, Ordering::Release);
+    let owner = Parser::new(cfg.clone()).unwrap();
+    owner.start().await.unwrap();
+    let mut next = owner.current(&chain.key).unwrap();
+    let committed = next.reference.clone();
+    assert_eq!(takeover_tail(&owner, TOPIC).await, Some(committed.clone()));
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let result = {
+        let _actor = owner.chain_actors[&chain.key].lock().await;
+        let mut writers = owner.writers[&chain.key].lock().await;
+        let writer = writers.as_mut().unwrap();
+        let pg = owner.control.get().unwrap();
+        writer.baseline(pg, &owner.config, &mut next).await.unwrap();
+        let unit = Unit {
+            kind: "ONLINE_BASELINE_COMMIT".into(),
+            snapshot: next,
+            normalized_facts: None,
+        };
+        owner.stores[&chain.key].lock().unwrap().prepare(&unit).unwrap();
+        let control = pg.clone();
+        let lease = writer.lease.clone();
+        let seen = calls.clone();
+        let runtime = tokio::runtime::Handle::current();
+        writer.publish_guarded(
+            pg, &owner.config, unit,
+            move |_| {
+                // The second gate runs after delivery and before EndTxn.
+                if seen.fetch_add(1, Ordering::SeqCst) == 1 {
+                    runtime.block_on(control.release(&lease))?;
+                }
+                Ok(())
+            },
+            |_| Ok(()),
+        ).await
+    };
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    owner.close().await;
+    drop(owner);
+
+    // Reopen the transactional producer to resolve the abandoned transaction.
+    // A stale source prevents the successor from writing a new baseline yet.
+    let (_, new_path) = configuration(vec![chain.clone()]);
+    cfg.config.state.path = new_path.to_string_lossy().into();
+    cfg.config.control.instance_id = format!("{unique}-second");
+    let successor = Parser::new(cfg).unwrap();
+    source.slot.store(100, Ordering::Release);
+    assert_eq!(successor.start().await.unwrap_err().0, "ACCOUNT_CONTEXT_BEFORE_FINALIZED");
+    let reopened = takeover_tail(&successor, TOPIC).await.unwrap();
+    assert_eq!(reopened, committed, "lost lease advanced the committed Kafka tail");
+    assert_eq!(result.unwrap_err().0, "CONTROL_SCOPE_FENCE_CHANGED");
+    source.slot.store(106, Ordering::Release);
+    successor.start().await.unwrap();
+    let continued = successor.current(&chain.key).unwrap().reference;
+    assert!(continued.writer_epoch > committed.writer_epoch);
+    assert!(continued.journal_seq > committed.journal_seq);
+    assert_eq!(continued.block.number_or_slot, 106);
+    assert_eq!(takeover_tail(&successor, TOPIC).await, Some(continued.clone()));
+    successor.close().await;
+    drop(successor);
+    rpc.abort();
+    std::fs::remove_dir_all(old_path).unwrap();
+    std::fs::remove_dir_all(new_path).unwrap();
+    println!("{}", serde_json::json!({
+        "scope": "LOCAL_CONTROLLED_FINAL_GATE_LEASE_LOSS",
+        "topic": TOPIC,
+        "before_seq": committed.journal_seq,
+        "reopened_seq": reopened.journal_seq,
+        "continued_seq": continued.journal_seq,
+    }));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires isolated PostgreSQL and Kafka with test.rust-expired-committed-floor"]
 async fn finalized_rpc_cold_fully_expired_journal_recovers_exact_floor() {
     use rdkafka::{admin::{AdminClient, AdminOptions}, client::DefaultClientContext, Offset, TopicPartitionList};

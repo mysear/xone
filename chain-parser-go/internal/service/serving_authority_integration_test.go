@@ -56,15 +56,7 @@ func TestParserGETsFenceAnUnexpiredOwnerWhenPostgresAssignmentChanges(t *testing
 	cfg.Config.Journal.Kafka.Topics = map[string]string{
 		old.Key: startupIntegrationTopic(t, ctx), healthy.Key: startupIntegrationTopic(t, ctx),
 	}
-	t.Cleanup(func() {
-		cleanup, finish := context.WithTimeout(context.Background(), 5*time.Second)
-		defer finish()
-		for _, table := range []string{"control_audit", "chain_journal_binding", "chain_lease", "chain_registry"} {
-			if _, err := pg.Exec(cleanup, "DELETE FROM xone."+table+" WHERE chain_key=$1 OR chain_key=$2", old.Key, healthy.Key); err != nil {
-				t.Error("isolated read-fence PG cleanup failed", err)
-			}
-		}
-	})
+	cleanupIntegrationChains(t, pg, old.Key, healthy.Key)
 	parser, err := New(cfg)
 	if err != nil {
 		t.Fatal(err)

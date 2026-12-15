@@ -173,15 +173,7 @@ func TestChainActorsKeepHealthyKafkaWriterAndLeaseWhilePeerRPCBlocked(t *testing
 	slow, _, _ := actorIntegrationRPC(t, cfg.Config.Chains[0], id, gate)
 	healthy, head, requests := actorIntegrationRPC(t, cfg.Config.Chains[0], id+1, nil)
 	cfg.Config.Chains = []config.Chain{slow, healthy}
-	t.Cleanup(func() {
-		cleanup, finish := context.WithTimeout(context.Background(), 5*time.Second)
-		defer finish()
-		for _, table := range []string{"control_audit", "chain_lease", "chain_registry"} {
-			if _, err := pg.Exec(cleanup, "DELETE FROM xone."+table+" WHERE chain_key=$1 OR chain_key=$2", slow.Key, healthy.Key); err != nil {
-				t.Error("isolated actor PG cleanup failed", err)
-			}
-		}
-	})
+	cleanupIntegrationChains(t, pg, slow.Key, healthy.Key)
 	badTopic, goodTopic := startupIntegrationTopic(t, ctx), startupIntegrationTopic(t, ctx)
 	cfg.Config.Journal.Kafka.Brokers = []string{*startupBroker}
 	cfg.Config.Journal.Kafka.Topics = map[string]string{slow.Key: badTopic, healthy.Key: goodTopic}

@@ -16,8 +16,10 @@ def result(test):
 
 class AuthorityMatrixTests(unittest.TestCase):
     def test_writer_names_and_isolated_topic_sets(self):
-        self.assertEqual(len(matrix.WRITER_TOPICS), 7)
-        self.assertEqual(len({t for topics in matrix.WRITER_TOPICS.values() for t in topics}), 10)
+        self.assertEqual(len(matrix.WRITER_TOPICS), 8)
+        topics = [t for group in matrix.WRITER_TOPICS.values() for t in group]
+        self.assertEqual(len(topics), 11)
+        self.assertEqual(len(set(topics)), len(topics))
         with TemporaryDirectory() as tmp, patch.object(matrix, 'Infrastructure') as factory, \
                 patch.object(matrix.subprocess, 'run') as run:
             infra = factory.return_value.__enter__.return_value
@@ -29,10 +31,21 @@ class AuthorityMatrixTests(unittest.TestCase):
                 factory.assert_called_with(topics=topics)
                 self.assertEqual(run.call_args.args[0][:4], ['writer', '--exact', test, '--include-ignored'])
                 self.assertNotIn('XONE_GO_SOURCE_EVIDENCE', run.call_args.kwargs['env'])
-            self.assertEqual(factory.call_count, 7)
+            self.assertEqual(factory.call_count, len(matrix.WRITER_TOPICS))
+
+    def test_final_gate_receipt_requires_unchanged_reopen_and_progress(self):
+        row = dict(scope='LOCAL_CONTROLLED_FINAL_GATE_LEASE_LOSS', topic='test.rust-final-gate-fence',
+                   before_seq=3, reopened_seq=3, continued_seq=5)
+        text = json.dumps(row) + '\n' + result(matrix.FINAL_GATE)
+        self.assertEqual(matrix.check_log(matrix.FINAL_GATE, text)['continued_seq'], 5)
+        for key, value in (('scope', 'other'), ('topic', 'other'), ('before_seq', True),
+                           ('reopened_seq', 4), ('continued_seq', 3)):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                invalid = json.dumps(dict(row, **{key: value})) + '\n' + result(matrix.FINAL_GATE)
+                matrix.check_log(matrix.FINAL_GATE, invalid)
 
     def test_missing_wrong_or_duplicate_writer_receipts_fail(self):
-        for test in (matrix.LEDGER, matrix.CAPACITY, matrix.EXPIRED, matrix.TAKEOVER):
+        for test in (matrix.LEDGER, matrix.CAPACITY, matrix.EXPIRED, matrix.TAKEOVER, matrix.FINAL_GATE):
             with self.assertRaises(ValueError):
                 matrix.check_log(test, result(test))
         row = dict(scope='LOCAL_CONTROLLED_BASELINE_PAYLOAD_CAPACITY', max_bytes=1000,

@@ -1,12 +1,84 @@
 #!/usr/bin/env python3
-from infrastructure import Infrastructure,ROOT
-import json,subprocess,time
-out=ROOT/'integration/artifacts/local';out.mkdir(parents=True,exist_ok=True)
-report={'profile':'real-local-postgres13-kafka3.9','production_ready':False,'commands':[]}
-with Infrastructure() as infra:
- commands=[['go','test','-tags=integration','./internal/control','-count=1','-v','-args','--control-test-dsn-file',str(infra.dsnfile)],['go','test','-tags=integration','./internal/journal','-count=1','-v','-args','--kafka-test-broker',infra.broker],['go','test','-tags=integration','./internal/reducer','-count=1','-v','-args','--reducer-kafka-broker',infra.broker]]
- for index,cmd in enumerate(commands):
-  print('Running dedicated integration test '+str(index+1),flush=True);started=time.monotonic();p=subprocess.run(cmd,cwd=ROOT/'chain-parser-go',capture_output=True,text=True,timeout=90);(out/f'journal-integration-{index}.log').write_text(p.stdout+p.stderr);report['commands'].append({'index':index,'exit_code':p.returncode,'elapsed_ms':round((time.monotonic()-started)*1000),'log':f'journal-integration-{index}.log'});print((p.stdout+p.stderr)[-7000:]);
-  if p.returncode:break
-report['measured_at_unix_ms']=int(time.time()*1000)
-report['passed']=len(report['commands'])==3 and all(c['exit_code']==0 for c in report['commands']);(out/'journal-integration.json').write_text(json.dumps(report,indent=2)+'\n');print(json.dumps(report,indent=2));raise SystemExit(0 if report['passed'] else 1)
+"""Run the Go journal suites against one isolated PostgreSQL and Kafka fixture."""
+import argparse
+import json
+from pathlib import Path
+import subprocess
+import time
+
+from infrastructure import Infrastructure, ROOT
+
+
+SERVICE_TESTS = (
+    'TestChainActorsKeepHealthyKafkaWriterAndLeaseWhilePeerRPCBlocked',
+    'TestParserGETsFenceAnUnexpiredOwnerWhenPostgresAssignmentChanges',
+    'TestStartupSessionFailureReleasesAcquiredLease',
+    'TestWriterRechecksScopeBeforeKafkaCommit',
+)
+
+
+def service_results(stdout):
+    # Go exits with status zero for skipped tests and empty selections.
+    results = dict.fromkeys(SERVICE_TESTS, 'missing')
+    for line in stdout.splitlines():
+        event = json.loads(line)
+        name = event.get('Test')
+        if (event.get('Package') == 'xone/chain-parser-go/internal/service'
+                and name in results and event['Action'] in ('pass', 'skip', 'fail')):
+            results[name] = event['Action']
+    return results
+
+
+def run_suites(infra, out):
+    pg = ['--control-test-dsn-file', str(infra.dsnfile)]
+    kafka = ['--kafka-test-broker', infra.broker]
+    suites = [
+        ('control', pg),
+        ('journal', kafka),
+        ('reducer', ['--reducer-kafka-broker', infra.broker]),
+        ('service', pg + kafka),
+    ]
+    report = {'profile': 'real-local-postgres-kafka', 'production_ready': False, 'commands': []}
+    for index, (package, flags) in enumerate(suites):
+        cmd = ['go', 'test', '-tags=integration', './internal/' + package, '-count=1']
+        if package == 'service':
+            cmd.extend(['-json', '-run', '^(' + '|'.join(SERVICE_TESTS) + ')$'])
+        else:
+            cmd.append('-v')
+        print(f'Running dedicated integration test {index + 1} ({package})', flush=True)
+        started = time.monotonic()
+        process = subprocess.run([*cmd, '-args', *flags], cwd=ROOT / 'chain-parser-go',
+                                 capture_output=True, text=True, timeout=90)
+        log = out / f'journal-integration-{index}.log'
+        log.write_text(process.stdout + process.stderr)
+        result = dict(index=index, package=package, exit_code=process.returncode,
+                      elapsed_ms=round((time.monotonic() - started) * 1000), log=log.name,
+                      passed=process.returncode == 0)
+        if package == 'service':
+            result['tests'] = service_results(process.stdout)
+            result['passed'] &= all(status == 'pass' for status in result['tests'].values())
+        report['commands'].append(result)
+        print((process.stdout + process.stderr)[-4000:])
+        if not result['passed']:
+            break
+    report['measured_at_unix_ms'] = int(time.time() * 1000)
+    report['passed'] = len(report['commands']) == len(suites) and all(c['passed'] for c in report['commands'])
+    return report
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--out', type=Path, help='new directory for this run')
+    args = parser.parse_args()
+    out = args.out or ROOT / 'integration/artifacts/local'
+    out.mkdir(parents=True, exist_ok=args.out is None)
+    with Infrastructure() as infra:
+        report = run_suites(infra, out)
+    rendered = json.dumps(report, indent=2)
+    (out / 'journal-integration.json').write_text(rendered + '\n')
+    print(rendered)
+    return 0 if report['passed'] else 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

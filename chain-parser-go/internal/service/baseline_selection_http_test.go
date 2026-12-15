@@ -127,6 +127,9 @@ type selectionHTTPReport struct {
 
 func TestBaselineRPCSelectionQualifiedReadsAndFallback(t *testing.T) {
 	cfg := startupIsolationConfig(t)
+	// History independently verifies both RPCs on the same fixture once its
+	// scheduler admits backfill. Count only startup and online baseline reads.
+	cfg.Config.History.Enabled = false
 	cfg.Token = "selection-test"
 	cfg.Config.Journal.TimeoutMS = 15000
 	ms := uint64(10000)

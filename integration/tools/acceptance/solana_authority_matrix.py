@@ -33,7 +33,9 @@ EXPIRED = WRITER + 'finalized_rpc_cold_fully_expired_journal_recovers_exact_floo
 LEDGER = WRITER + 'finalized_rpc_committed_history_gap_pages_survive_restart'
 CAPACITY = WRITER + 'oversized_baseline_leaves_authority_and_prepared_state_unchanged'
 TAKEOVER = WRITER + 'finalized_rpc_takeover_rejects_stale_and_conflicting_source_at_the_kafka_tip'
+FINAL_GATE = WRITER + 'final_gate_lease_loss_prevents_visible_kafka_commit'
 WRITER_TOPICS = {
+    FINAL_GATE: ['test.rust-final-gate-fence'],
     LEDGER: ['test.rust-committed-history-gaps'],
     EXPIRED: ['test.rust-expired-committed-floor'],
     CAPACITY: ['test.rust-baseline-payload-capacity'],
@@ -102,6 +104,14 @@ def check_writer(test, text):
     rows = [row for row in rows if 'scope' in row or 'expired_through' in row]
     require(len(rows) == 1, 'Expected one writer receipt')
     row = rows[0]
+    if test == FINAL_GATE:
+        fields = ('before_seq', 'reopened_seq', 'continued_seq')
+        require(row.get('scope') == 'LOCAL_CONTROLLED_FINAL_GATE_LEASE_LOSS'
+                and row.get('topic') == WRITER_TOPICS[FINAL_GATE][0]
+                and all(type(row.get(k)) is int and 0 < row[k] < 2**64 for k in fields)
+                and row['before_seq'] == row['reopened_seq'] < row['continued_seq'],
+                'Wrong final gate recovery')
+        return {key: row[key] for key in fields}
     if test in (EXPIRED, LEDGER):
         require(re.fullmatch('[0-9a-f]{32}', row['topic_id']) and row['topic_id'] != '0' * 32,
                 'Missing physical topic')
@@ -136,7 +146,7 @@ def check_log(test, text):
     require(passed == [test] and len(summaries) == 1 and
             summaries[0].startswith('test result: ok. 1 passed; 0 failed; 0 ignored;'),
             'Expected exactly one successful authority test')
-    if test in (EXPIRED, LEDGER, TAKEOVER, CAPACITY):
+    if test in (EXPIRED, LEDGER, TAKEOVER, CAPACITY, FINAL_GATE):
         return check_writer(test, text)
     if test != RECOVERY:
         return {}

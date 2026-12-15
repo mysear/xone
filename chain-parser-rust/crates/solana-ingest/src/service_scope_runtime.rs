@@ -521,12 +521,20 @@ impl Parser {
                let cursor = if let Some(active) = writer.as_deref_mut() {
                    let pg = self.control.get().ok_or_else(|| err("CONTROL_REQUIRED"))?;
                    let parser = self.clone();
-                   let chain = chain.clone();
+                   let chain = Arc::new(chain.clone());
                    let cancel = request.cancel.clone();
+                   let (ready_parser, ready_chain, ready_cancel) = (parser.clone(), chain.clone(), cancel.clone());
                    active.publish_guarded(pg, &self.config, unit.clone(), move |snapshot| {
                        parser.check_startup_open()?;
                        cancel.check().map_err(scope_error)?;
                        parser.validate_stream_publication(&chain, snapshot)
+                   }, move |snapshot| {
+                       ready_parser.check_startup_open()?;
+                       ready_cancel.check().map_err(scope_error)?;
+                       if ready_parser.source.is_some() || !ready_parser.config.config.yellowstone.contains_key(&ready_chain.key) {
+                           return Ok(());
+                       }
+                       normal_stream::require_fresh(&ready_parser, &ready_chain, snapshot.reference.block.timestamp_ms)
                    }).await?
                } else {
                    xone_kafka_transport::Cursor {
