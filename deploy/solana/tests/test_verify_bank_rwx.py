@@ -56,6 +56,13 @@ class BankRwxProbe(unittest.TestCase):
             self.assertEqual(len(volume['pairs']), 12)
             self.assertTrue(all(not pair['cross_node'] for pair in volume['pairs']))
             self.assertTrue(volume['removed'])
+            events = [(event['actor'], event['operation']) for event in volume['events']]
+            roles = ('parser-a', 'parser-b', 'exporter')
+            cleanup = events.index(('parser-a', 'cleanup'))
+            self.assertEqual(events[cleanup - 3:cleanup], [(role, 'detach') for role in roles])
+            # Preparing the backup revalidates the primary roots after cleanup.
+            self.assertEqual(events[cleanup + 1:],
+                             [(role, 'attest') for role in roles] if name == 'primary' else [])
             self.assertEqual(list((self.root / name / 'probes').iterdir()), [])
             self.assertEqual((self.root / name / 'manifests' / 'old.bank').read_bytes(), b'production sentinel')
 
@@ -95,19 +102,82 @@ class BankRwxProbe(unittest.TestCase):
             self.assertEqual(list((self.root / name / 'probes').iterdir()), [])
             self.assertEqual(set(path.name for path in (self.root / name / 'manifests').iterdir()), {'old.bank'})
 
-    def test_created_probe_cleanup_after_setgid_cleared_by_filesystem(self):
+    def creator(self, stack):
         spec = importlib.util.spec_from_file_location('verify_bank_rwx', SCRIPT)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
-        chmod = os.fchmod
         root = self.root / 'primary'
+        peer = module.Peer(stack)
+        name = '.xone-rwx-probe-' + '0' * 32
+        peer.configure(str(root / 'manifests'), str(root / 'probes'), name, os.getegid())
+        return peer, root / 'probes' / name
+
+    def test_detach_closes_only_the_file_and_rejects_replacement(self):
         with ExitStack() as stack:
-            peer = module.Peer(stack)
-            name = '.xone-rwx-probe-' + '0' * 32
-            peer.configure(str(root / 'manifests'), str(root / 'probes'), name, os.getegid())
-            with patch.object(module.os, 'fchmod', side_effect=lambda fd, mode: chmod(fd, mode & ~0o2000)):
+            peer, directory = self.creator(stack)
+            original = peer.attach(create=True)
+            fd = peer.file
+            self.assertEqual(peer.detach(), original)
+            with self.assertRaises(OSError):
+                os.fstat(fd)
+            self.assertEqual(os.fstat(peer.directory).st_ino, directory.stat().st_ino)
+            lock = directory / 'lock'
+            lock.rename(directory / 'retained')
+            lock.write_bytes(b'other file')
+            lock.chmod(0o660)
+            with self.assertRaisesRegex(ValueError, 'cleanup probe file replaced'):
+                peer.cleanup()
+            self.assertEqual(lock.read_bytes(), b'other file')
+
+    def test_cleanup_refuses_changed_directory_after_detach(self):
+        with ExitStack() as stack:
+            peer, directory = self.creator(stack)
+            peer.attach(create=True)
+            peer.detach()
+            retained = directory.rename(directory.with_name('retained'))
+            directory.mkdir()
+            with self.assertRaisesRegex(ValueError, 'probe inode replaced'):
+                peer.cleanup()
+            self.assertTrue(directory.exists())
+            self.assertTrue((retained / 'lock').is_file())
+
+    def test_interrupted_holder_closes_before_unlink_and_rejects_extra_links(self):
+        with ExitStack() as stack:
+            peer, directory = self.creator(stack)
+            peer.attach(create=True)
+            peer.hold('exclusive', 'a' * 64)
+            with self.assertRaisesRegex(ValueError, 'held probe'):
+                peer.detach()
+            os.link(directory / 'lock', self.root / 'alias')
+            with self.assertRaisesRegex(ValueError, 'link count'):
+                peer.cleanup()
+            self.assertIsNone(peer.file)
+            self.assertTrue((directory / 'lock').samefile(self.root / 'alias'))
+
+    def test_interrupted_holder_cleanup_releases_file_before_unlink(self):
+        with ExitStack() as stack:
+            peer, directory = self.creator(stack)
+            peer.attach(create=True)
+            peer.hold('exclusive', 'a' * 64)
+            fd = peer.file
+            unlink = os.unlink
+
+            def checked_unlink(*args, **kwargs):
+                with self.assertRaises(OSError):
+                    os.fstat(fd)
+                return unlink(*args, **kwargs)
+
+            with patch.object(os, 'unlink', side_effect=checked_unlink):
+                self.assertEqual(peer.cleanup(), {'removed': True})
+            self.assertFalse(directory.exists())
+
+    def test_created_probe_cleanup_after_setgid_cleared_by_filesystem(self):
+        chmod = os.fchmod
+        with ExitStack() as stack:
+            peer, directory = self.creator(stack)
+            with patch.object(os, 'fchmod', side_effect=lambda fd, mode: chmod(fd, mode & ~0o2000)):
                 with self.assertRaisesRegex(ValueError, 'invalid probe directory permissions'):
                     peer.attach(create=True)
-            self.assertTrue((root / 'probes' / name).is_dir())
+            self.assertTrue(directory.is_dir())
             self.assertEqual(peer.cleanup(), {'removed': True})
-            self.assertEqual(list((root / 'probes').iterdir()), [])
+            self.assertEqual(list(directory.parent.iterdir()), [])

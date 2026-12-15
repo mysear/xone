@@ -1304,7 +1304,7 @@ Base 的历史创池回补使用 finalized、原生完整性及 Slipstream 工�
 
 #### 解析阶段统一验收
 
-`--stage1-solana-rwx-plan APPROVAL SHA256` 复验 Solana 两份 Bank 交换卷的现场互斥证据。缺少该证据时，严格封版列出 `solana_bank_exchange_cross_node_locks_and_physical_storage`；普通窗口回放和本地锁探针仍可单独运行。先按[部署说明](../deploy/solana/README.md)使用现场模式采集，固定采集计划与完整报告，包括新增的 UTC 与单调钟观察区间。旧报告仍可诊断，严格封版需补采观察区间。
+`--stage1-solana-rwx-plan APPROVAL SHA256` 复验 Solana 两份 Bank 交换卷的现场互斥证据。缺少该证据时，严格封版列出 `solana_bank_exchange_cross_node_locks_and_physical_storage`。普通窗口回放和本地锁探针仍可单独运行。先按[部署说明](../deploy/solana/README.md)使用现场模式采集，固定采集计划与完整报告，包含 UTC 与单调钟观察区间。主卷三个角色完成配置后才能配置备卷。同一内核上打开同一探针目录的角色须观察到一致的锁文件设备号与 inode。每卷交接完成后，三个角色依次以 `detach` 确认已关闭锁文件，随后创建者才能清理。缺少这些记录的旧报告可用于诊断，严格封版需重新采集。
 
 独立批准文件为 JSON，使用 `version: 1`、`scope: STAGE1_SOLANA_BANK_RWX`、候选 `manifest_sha256`、首批链 `targets_sha256`，并固定同次 Solana 现场可用区中断案例的 `case`、`event_id` 和 `capture_sha256`。`preflight_window_unix_ns` 是该案例之前独立批准的采集区间，`clock_uncertainty_ms` 是控制端 UTC 不确定度。`rwx_plan`、`lock_report`、`kubernetes`、`provider` 四项均为相对批准文件的 `{path, sha256}`。计划中每份卷的 `volume_id` 使用对应 PVC UID。
 

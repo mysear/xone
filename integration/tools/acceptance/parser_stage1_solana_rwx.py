@@ -52,6 +52,7 @@ class Transcript:
         require(isinstance(self.events, list) and 1 <= len(self.events) <= 250, 'STAGE1_SOLANA_RWX_EVENTS')
         self.tokens = set()
         self.inodes = {}
+        self.roots = {}
         self.index = 0
         low, high = clock
         previous = low
@@ -61,6 +62,10 @@ class Transcript:
                     and event['finished_ns'] - event['started_ns'] <= row['timeout_seconds'] * 1_000_000_000,
                     'STAGE1_SOLANA_RWX_EVENT_ORDER')
             previous = event['finished_ns']
+
+    def expect_after(self, previous, error):
+        require(self.index < len(self.events), 'STAGE1_SOLANA_RWX_SHORT_TRANSCRIPT')
+        require(self.events[self.index]['started_ns'] >= previous, error)
 
     def token(self, width):
         require(width == 32 and self.index < len(self.events), 'STAGE1_SOLANA_RWX_NONCE')
@@ -80,10 +85,20 @@ class Transcript:
         require(fields(reply, {'ok', 'result'}) and reply['ok'] is True and isinstance(reply['result'], dict),
                 'STAGE1_SOLANA_RWX_EVENT_RESPONSE')
         result = reply['result']
-        if operation not in ('configure', 'attest', 'cleanup'):
+        if operation == 'configure':
+            root = result['probe_root_inode']
+            require(isinstance(root, list) and len(root) == 2 and all(uint(n) for n in root),
+                    'STAGE1_SOLANA_RWX_ACTOR_MOUNT')
+            # Only compare file identities for the same kernel and the same
+            # open probe directory. Other clients may use different st_dev.
+            self.roots[role] = (result['boot_id'], *root)
+        elif operation not in ('attest', 'cleanup'):
+            if operation == 'detach':
+                require(fields(result, {'inode', 'sha256', 'held'}) and result['held'] is None,
+                        'STAGE1_SOLANA_RWX_DETACH')
             inode = result.get('inode')
             require(isinstance(inode, list) and len(inode) == 2 and uint(inode[0]) and uint(inode[1], 1)
-                    and self.inodes.setdefault(role, inode) == inode, 'STAGE1_SOLANA_RWX_PROBE_INODE')
+                    and self.inodes.setdefault(self.roots[role], inode) == inode, 'STAGE1_SOLANA_RWX_PROBE_INODE')
         return result
 
 
@@ -117,6 +132,7 @@ def replay_locks(plan_path, plan_pin, report, clock):
     plan = collector.read_plan(plan_path, plan_pin)
     require(plan['scope'] == 'site' and fields(report['volumes'], set(SOURCES)), 'STAGE1_SOLANA_RWX_SITE_PLAN')
     transcripts, peers = {}, {}
+    last = clock[0]
     for source in SOURCES:
         row, approved = report['volumes'][source], plan['volumes'][source]
         require(fields(row, {'volume_id', 'name', 'timeout_seconds', 'events', 'pairs', 'removed',
@@ -129,6 +145,7 @@ def replay_locks(plan_path, plan_pin, report, clock):
                                   for role, actor in actors.items()}, 'STAGE1_SOLANA_RWX_ACTORS')
         transcript = transcripts[source] = Transcript(row, clock)
         peers[source] = {role: ReplayPeer(transcript, role) for role in ROLES}
+        transcript.expect_after(last, 'STAGE1_SOLANA_RWX_CONFIGURE_ORDER')
         for role in ROLES:
             actor = actors[role]
             result = transcript.ask(role, 'configure', manifest_dir=actor['manifest_dir'],
@@ -139,19 +156,19 @@ def replay_locks(plan_path, plan_pin, report, clock):
                     and all(uint(result[key], 0, 0o7777) and result[key] & 0o2070 == 0o2070
                             for key in ('manifest_mode', 'probe_root_mode'))
                     and result['manifest_inode'] != result['probe_root_inode'], 'STAGE1_SOLANA_RWX_ACTOR_MOUNT')
+        last = transcript.events[transcript.index - 1]['finished_ns']
     require(report['volumes']['primary']['name'] != report['volumes']['backup']['name'], 'STAGE1_SOLANA_RWX_PROBE_REUSED')
     collector.check_volume_aliases(report['volumes'])
-    last = max(t.events[t.index - 1]['finished_ns'] for t in transcripts.values())
     for source in SOURCES:
         for exchange in SOURCES:
             transcript = transcripts[exchange]
             for role in ROLES:
-                require(transcript.events[transcript.index]['started_ns'] >= last, 'STAGE1_SOLANA_RWX_PREFLIGHT_ORDER')
+                transcript.expect_after(last, 'STAGE1_SOLANA_RWX_PREFLIGHT_ORDER')
                 require(transcript.ask(role, 'attest') == report['volumes'][exchange]['actor_observations'][role],
                         'STAGE1_SOLANA_RWX_MOUNT_CHANGED')
                 last = transcript.events[transcript.index - 1]['finished_ns']
         approved, row, transcript = plan['volumes'][source], report['volumes'][source], transcripts[source]
-        require(transcript.events[transcript.index]['started_ns'] >= last, 'STAGE1_SOLANA_RWX_PROBE_ORDER')
+        transcript.expect_after(last, 'STAGE1_SOLANA_RWX_PROBE_ORDER')
         replayed = dict(pairs=[], removed=False)
         collector.exercise(approved['actors'], peers[source], replayed, token=transcript.token)
         require(replayed == {key: row[key] for key in ('removed', 'pairs')}, 'STAGE1_SOLANA_RWX_PAIRS')

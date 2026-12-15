@@ -168,6 +168,7 @@ class Peer:
     def __init__(self, stack):
         self.stack = stack
         self.parent = self.directory = self.file = self.held = None
+        self.detached = None
         self.created = False
 
     def observe_roots(self, files):
@@ -225,7 +226,7 @@ class Peer:
         if create:
             flags |= os.O_CREAT | os.O_EXCL
         self.file = os.open('lock', flags, 0o660, dir_fd=self.directory)
-        self.stack.callback(os.close, self.file)
+        self.stack.callback(self.close_file)
         if create:
             os.fchmod(self.file, 0o660)
         return self.inspect()
@@ -236,6 +237,7 @@ class Peer:
 
     def inspect(self, fd=None):
         self.check_directory()
+        require(self.file is not None, 'probe file not attached')
         fd = self.file if fd is None else fd
         st = require_named_fd(fd, self.directory, 'lock')
         require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_gid == self.gid
@@ -277,14 +279,35 @@ class Peer:
         self.held = None
         return self.inspect()
 
+    def close_file(self):
+        if self.file is not None:
+            fd, self.file = self.file, None
+            self.held = None
+            os.close(fd)
+
+    def detach(self):
+        require(self.held is None, 'cannot detach a held probe')
+        result = self.inspect()
+        self.detached = os.fstat(self.file)
+        self.close_file()
+        return result
+
     def cleanup(self):
         require(self.created and self.directory is not None, 'cleanup requires the created directory handle')
         st = require_named_fd(self.directory, self.parent, self.name)
         require(stat.S_ISDIR(st.st_mode) and st.st_uid == os.geteuid(), 'cleanup directory owner or type mismatch')
         if self.file is not None:
-            st = require_named_fd(self.file, self.directory, 'lock')
-            require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_uid == os.geteuid(),
-                    'cleanup file owner, type or link count mismatch')
+            # An interrupted exercise can still have the creator holding a lock.
+            self.detached = os.fstat(self.file)
+            self.close_file()
+        if self.detached is not None:
+            self.check_directory()
+            st = os.stat('lock', dir_fd=self.directory, follow_symlinks=False)
+            require(inode(st) == inode(self.detached) and st.st_ctime_ns == self.detached.st_ctime_ns,
+                    'cleanup probe file replaced or changed')
+            require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_uid == os.geteuid()
+                    and st.st_gid == self.gid and stat.S_IMODE(st.st_mode) == 0o660,
+                    'cleanup file owner, type, permissions or link count mismatch')
             os.unlink('lock', dir_fd=self.directory)
         os.rmdir(self.name, dir_fd=self.parent)
         self.created = False
@@ -297,7 +320,7 @@ def peer_loop():
     with ExitStack() as stack:
         peer = Peer(stack)
         operations = {key: getattr(peer, key) for key in (
-            'configure', 'attest', 'attach', 'inspect', 'hold', 'probe', 'update', 'release', 'cleanup')}
+            'configure', 'attest', 'attach', 'inspect', 'hold', 'probe', 'update', 'release', 'detach', 'cleanup')}
         while True:
             # No held flock can survive an idle lost launcher indefinitely.
             signal.alarm(45 if peer.held else 0)
@@ -443,6 +466,9 @@ def exercise(actors, peers, volume_report, token=secrets.token_hex):
                     check(peer.ask('probe', mode='shared'), current, expected_result='acquired')
                 volume_report['pairs'].append(dict(holder=holder_role, contender=contender_role, mode=mode,
                                                    cross_node=actors[holder_role]['boot_id'] != actors[contender_role]['boot_id']))
+        # NFS can leave a .nfs* entry if the creating client unlinks an open file.
+        for role in ROLES:
+            check(peers[role].ask('detach'), current)
         complete = True
     finally:
         if not complete:

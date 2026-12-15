@@ -47,7 +47,8 @@ class FixturePeer:
                                     else 'acquired')
             elif operation == 'update':
                 self.effects['value'] = args['value'].encode()
-            result.update(sha256=hashlib.sha256(self.effects['value']).hexdigest(), held=self.held, inode=[1, 99])
+            result.update(sha256=hashlib.sha256(self.effects['value']).hexdigest(), held=self.held,
+                          inode=[self.observed['probe_root_inode'][0], 99])
         self.clock[0] += 2
         self.transcript.append(dict(actor=self.role, operation=operation, args=args, started_ns=self.clock[0],
                                     finished_ns=self.clock[0] + 1, response=dict(ok=True, result=copy.deepcopy(result))))
@@ -219,6 +220,54 @@ class SolanaBankRwx(unittest.TestCase):
 
     def test_site_replays_approved_raw_topology_and_locks(self):
         self.assertEqual(self.verify()['verdict'], 'PASS')
+
+    def repin_lock_evidence(self):
+        for runtime in self.runtimes.values():
+            runtime.pop('lock_report_sha256', None)
+        self.write_approval()
+
+    def test_backup_configure_cannot_overlap_primary_configure(self):
+        primary = self.report['volumes']['primary']['events']
+        backup = self.report['volumes']['backup']['events']
+        boundary = primary[len(ROLES) - 1]['finished_ns']
+        backup[0]['started_ns'] = boundary - 1
+        self.repin_lock_evidence()
+        with self.assertRaisesRegex(ValueError, 'STAGE1_SOLANA_RWX_CONFIGURE_ORDER'):
+            self.verify()
+        backup[0]['started_ns'] = boundary
+        self.repin_lock_evidence()
+        self.assertEqual(self.verify()['verdict'], 'PASS')
+
+    def test_probe_identity_is_shared_only_on_the_same_kernel_and_directory(self):
+        events = self.report['volumes']['primary']['events']
+        for role in ('parser-b', 'exporter'):
+            for event in events:
+                result = event['response']['result']
+                if event['actor'] == role and 'inode' in result:
+                    result['inode'][1] += 1
+            self.repin_lock_evidence()
+            if role == 'parser-b':
+                self.assertEqual(self.verify()['verdict'], 'PASS')
+            else:
+                with self.assertRaisesRegex(ValueError, 'STAGE1_SOLANA_RWX_PROBE_INODE'):
+                    self.verify()
+
+    def test_cleanup_requires_all_three_detach_events(self):
+        events = self.report['volumes']['backup']['events']
+        self.assertEqual([(e['actor'], e['operation']) for e in events[-4:]],
+                         [(role, 'detach') for role in ROLES] + [('parser-a', 'cleanup')])
+        for role in ROLES:
+            with self.subTest(role=role):
+                index = next(i for i, e in enumerate(events) if e['actor'] == role and e['operation'] == 'detach')
+                detached = events.pop(index)
+                self.repin_lock_evidence()
+                with self.assertRaisesRegex(ValueError, 'STAGE1_SOLANA_RWX_EVENT_REQUEST'):
+                    self.verify()
+                events.insert(index, detached)
+        del events[-2]['response']['result']['held']
+        self.repin_lock_evidence()
+        with self.assertRaisesRegex(ValueError, 'STAGE1_SOLANA_RWX_DETACH'):
+            self.verify()
 
     def test_nested_mount_cannot_replace_exchange_data_or_locks(self):
         for pod_name, path in (
