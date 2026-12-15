@@ -5,9 +5,33 @@ import json
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import Mock, patch
 
 ROOT=Path(__file__).resolve().parents[4]
 sys.path.insert(0,str(ROOT/'integration/tools/acceptance'))
+
+
+class SolanaIsolationTests(unittest.TestCase):
+    def test_fault_probe_uses_addressed_localnet_quote_for_the_ready_snapshot(self):
+        import smoke
+        from managed_v2_scheduled_shared_smoke import unrelated_solana_quote
+        baseline=json.loads((ROOT/'integration/test/solana/baseline.json').read_bytes())
+        reference=baseline['reference']
+        pool=baseline['pools'][0]
+        with patch.object(smoke,'http',return_value=(200,{})):
+            request,_=smoke.quote('http://localhost','token','solana:localnet',pool['token1'])
+        self.assertEqual(request['sellToken'],pool['token0'])
+        request['constraints']={'maxHops':1}
+        quote=dict(chainKey='solana:localnet',snapshotRef=reference,verification={'level':'INDICATIVE'},
+                   grossBuyAmount='42',quoteId='solana-quote')
+        http=Mock(return_value=(200,quote))
+        self.assertEqual(unrelated_solana_quote(http,'router1',reference),'solana-quote')
+        http.assert_called_once_with('router1','/v1/quote',request)
+        for code,changes in [(400,{}),(200,dict(estimateOnly=True)),(200,dict(chainKey='evm:31337')),
+                             (200,dict(snapshotRef={})),(200,dict(grossBuyAmount='0'))]:
+            http.return_value=(code,dict(quote,**changes))
+            with self.subTest(code=code,changes=changes),self.assertRaises(ValueError):
+                unrelated_solana_quote(http,'router2',reference)
 
 
 class SharedReplayTests(unittest.TestCase):

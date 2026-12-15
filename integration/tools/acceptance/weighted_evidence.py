@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Fail-closed Weighted local evidence with pre-execution inputs and binaries."""
 from pathlib import Path
-import hashlib,json,os,secrets,shutil,time
+import hashlib,json,os,re,secrets,shutil,time
 ROOT=Path(__file__).resolve().parents[3];OUT=ROOT/'integration/artifacts/local'
 BINARIES=['chain-parser-go/bin/chain-parser-go','chain-parser-go/bin/fixture-parser-go','chain-parser-rust/target/debug/chain-parser-rust','chain-parser-rust/target/debug/fixture-parser-rust','dex-router/target/debug/dex-router']
 SCOPES=['three-service-smoke.json','stable-three-service-smoke.json','weighted-three-service-smoke.json']
@@ -24,7 +24,37 @@ def source_hash():
   for p in sorted(files):h.update(str(p.relative_to(ROOT)).encode());h.update(p.read_bytes())
  return h.hexdigest()
 
+def _ramp_input(path,inventory,pins):
+ # Only derived CPython caches in this inventory have a pinned source fallback.
+ if (path.parent.name=='__pycache__' and re.fullmatch(r'[^.]+\.cpython-3[0-9]+(?:\.opt-[12])?\.pyc',path.name)
+     and not os.path.lexists(path)):
+  source=path.parent.parent/(path.name.split('.')[0]+'.py')
+  require(source.is_file() and not source.is_symlink() and str(source) in inventory,'missing pinned Curve compiler source')
+  pins[source]=inventory[str(source)]
+  return source
+ return path
+
+def _node_input(path,digest,pins):
+ # Preserve the recorded path when present. A relocated binary must match
+ # every producer pin, and the snapshot must name the file actually hashed.
+ if path==Path('/usr/local/bin/node') and not os.path.lexists(path):
+  executable=shutil.which('node')
+  require(executable is not None,'missing pinned Node runtime')
+  path=Path(executable).resolve(strict=True)
+ require(pins.setdefault(path,digest)==digest,'conflicting Node runtime pins')
+ return path
+
+def _snapshot_hashes(paths,pins):
+ result={}
+ for path in sorted(paths):
+  digest=sha(path)
+  if path in pins:require(digest==pins[path],'reference input hash mismatch: '+str(path))
+  key=str(path.relative_to(ROOT)) if path.is_relative_to(ROOT) else str(path)
+  result[key]=digest
+ return result
+
 def snapshot_inputs():
+ runtime_pins={}
  paths={ROOT/'integration/Makefile',ROOT/'integration/postgres/schema.sql',ROOT/'integration/tools/progress_document.py'}
  for folder in ['integration/tools/acceptance','integration/tools/ci','integration/tools/reference/weighted-model','integration/test']:
   for p in (ROOT/folder).rglob('*'):
@@ -80,7 +110,9 @@ def snapshot_inputs():
   if metadata.is_file():
    reference=json.loads(metadata.read_text())
    for entry in reference.get('loaded_dependencies',[])+reference.get('binary_dependencies',[]):
-    path=Path(entry['path']);paths.add(path if path.is_absolute()else ROOT/path)
+    path=Path(entry['path'])
+    if path==Path('/usr/local/bin/node'):path=_node_input(path,entry['sha256'],runtime_pins)
+    paths.add(path if path.is_absolute()else ROOT/path)
    manifest=ROOT/'integration/.runtime/singleton-reference/package-lock.json'
    if manifest.is_file():paths.add(manifest)
    for entry in reference.get('files',[]):paths.add(ROOT/'integration/.runtime/singleton-reference/sources'/entry['local'])
@@ -88,7 +120,8 @@ def snapshot_inputs():
  ramp_metadata=ROOT/'integration/tools/reference/curve-crypto-ramp/runtime-metadata.json'
  if ramp_metadata.is_file():
   reference=json.loads(ramp_metadata.read_text())
-  for path in reference.get('input_inventory',{}):paths.add(Path(path))
+  inventory=reference.get('input_inventory',{})
+  for path in inventory:paths.add(_ramp_input(Path(path),inventory,runtime_pins))
  # Published original V2 artifacts, native execution scripts and exact Node closure.
  evm_fixture=ROOT/'integration/test/contracts/evm-execution.json'
  if evm_fixture.is_file():
@@ -109,7 +142,8 @@ def snapshot_inputs():
   paths.update(ROOT/service/'test/contracts/v2-complete.json' for service in ['chain-parser-go','dex-router'])
   for item in complete['reference']['scripts']+complete['reference']['loaded_dependencies']:
    declared=Path(item['path']);paths.add(declared if declared.is_absolute() else ROOT/declared)
-  paths.add(Path(complete['reference']['node']['executable']))
+  node=complete['reference']['node']
+  paths.add(_node_input(Path(node['executable']),node['sha256'],runtime_pins))
   for transaction in complete['reference']['transactions']:
    filename=transaction['trace']['file']
    require(Path(filename).name==filename and filename.endswith('.json.gz'),'invalid complete V2 trace input path')
@@ -211,10 +245,7 @@ def snapshot_inputs():
   if native.is_file():paths.add(native)
  for path in [ROOT/'integration/tools/reference/orca-whirlpools/target/release/solana-advanced-orca-reference',Path('/tmp/xone-solana-advanced-ray/debug/solana-advanced-raydium-clmm-reference')]:
   if path.is_file():paths.add(path)
- def key(path):
-  try:return str(path.relative_to(ROOT))
-  except ValueError:return str(path)
- return {key(p):sha(p) for p in sorted(paths)}
+ return _snapshot_hashes(paths,runtime_pins)
 def oracle_runtime_hash():
  h=hashlib.sha256();base=ROOT/'integration/.runtime/stable-reference/node_modules'
  def walk(folder):

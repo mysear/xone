@@ -21,6 +21,7 @@ import urllib.request
 import managed_v2_scheduled_shared_projection as projection
 import managed_v2_scheduled_smoke as single
 import managed_v2_multi_smoke as multi
+from bank_grid_parity import CALLER as SOLANA_CALLER, RECIPIENT as SOLANA_RECIPIENT
 
 ROOT=projection.ROOT
 OUT=ROOT/'integration/artifacts/local'
@@ -178,6 +179,18 @@ def request_for(order):
         verification='FAST',constraints={'maxHops':1})
 
 
+def unrelated_solana_quote(http,actor,reference):
+    # A/B are the local fixture's mint labels. Wallets must be Solana public keys.
+    request=dict(chainKey='solana:localnet',kind='EXACT_IN',sellToken='A',buyToken='B',sellAmount='10003',
+                 caller=SOLANA_CALLER,recipient=SOLANA_RECIPIENT,slippageBps=50,verification='FAST',constraints={'maxHops':1})
+    code,q=http(actor,'/v1/quote',request)
+    require(code==200,('unrelated Solana quote failed',code,q))
+    require(q['chainKey']==request['chainKey'] and q['snapshotRef']==reference and not q.get('estimateOnly')
+            and q['verification']['level']=='INDICATIVE' and int(q['grossBuyAmount'])>0 and q['quoteId'],
+            'unrelated Solana quote mismatch')
+    return q['quoteId']
+
+
 def check_quote(code,q,request,reference,pools):
     require(code==200,('shared scheduled quote failed',code,q))
     single.validate_quote_reference(q,reference)
@@ -286,10 +299,10 @@ def run_mode(raw,thin,mode,report):
                 base.await_condition(lambda:status(actor)[0]==503,'faulted shared scheduled bank remained ready: '+fault)
                 code,rejected=http(actor,'/v1/quote',warm)
                 single.validate_withdrawn_quote(code,rejected)
-                require(status(actor,'solana:localnet')[0]==200,'shared source failure revoked unrelated Solana')
-                solana_code,solana=http(actor,'/v1/quote',dict(chainKey='solana:localnet',kind='EXACT_IN',sellToken='A',buyToken='B',sellAmount='10003',caller='A',recipient='B',slippageBps=50,verification='FAST',constraints={'maxHops':1}))
-                require(solana_code==200 and solana['verification']['level']=='INDICATIVE' and int(solana['grossBuyAmount'])>0,'unrelated actual Solana quote failed')
-                withdrawals[actor]=dict(evm_status=503,fast_quote_status=code,fast_quote_response=rejected,solana_status=200,solana_quote_id=solana['quoteId'])
+                solana_code,solana=status(actor,'solana:localnet')
+                require(solana_code==200 and solana['ready'],'shared source failure revoked unrelated Solana')
+                quote_id=unrelated_solana_quote(http,actor,solana['snapshot_ref'])
+                withdrawals[actor]=dict(evm_status=503,fast_quote_status=code,fast_quote_response=rejected,solana_status=solana_code,solana_quote_id=quote_id)
             require(chain.fault_hits>0,'declared source poison was not read')
             hits=chain.fault_hits
             poison=copy.deepcopy(chain.fault_evidence)
