@@ -105,6 +105,28 @@ XONE_CAPTURED_BANK_REPORTS="$XONE_LOCAL_BANK_REPORTS" XONE_CAPTURED_BANK_GRID_DI
 
 新回放测试通过单独的环境变量选择输入。运行整组测试时，`XONE_GRID_CASE_DIR` 和 `XONE_LOCAL_BANK_REPORTS` 同时设置仍会启用原固定槽 296 的计划检查。
 
+### Solana 原生 Bank 与 Router 联合空盘恢复
+
+使用上节三协议采集目录作为模板，只取归一化校验过的初始账户和配置。按[本机验证器说明](../chain-parser-rust/crates/bank-source/README.md)准备配套的 Agave 和 Yellowstone，设置 `XONE_LIVE_YELLOWSTONE_VALIDATOR` 和 `XONE_LIVE_YELLOWSTONE_PLUGIN`。需要 Python 3.11、protoc、上述三个原生数学程序，以及可供 `infrastructure.py` 创建独立 PostgreSQL 和 Kafka 的环境。命令从仓库根目录运行。
+
+```sh
+(
+  set -e
+  out=$(mktemp -d "$PWD/integration/artifacts/local/native-cold.XXXXXX")
+  (cd chain-parser-go && go build -trimpath -o "$out/source-evidence" ./cmd/source-evidence)
+  (cd chain-parser-rust && cargo build --release --locked --bin chain-parser-rust --bin source-evidence-rust)
+  (cd dex-router && cargo build --release --locked -p dex-router --bin dex-router)
+  python3.11 -B integration/tools/acceptance/native_cold_recovery.py \
+    --parser chain-parser-rust/target/release/chain-parser-rust \
+    --router dex-router/target/release/dex-router --auditor "$out/source-evidence" \
+    --bank-auditor chain-parser-rust/target/release/source-evidence-rust \
+    --template "$XONE_LOCAL_BANK_REPORTS" --validator "$XONE_LIVE_YELLOWSTONE_VALIDATOR" \
+    --plugin "$XONE_LIVE_YELLOWSTONE_PLUGIN" --output "$out/recovery"
+)
+```
+
+测试创建新账本，停止原解析器和 Router，等租约过期后仅裁剪测试创建的 Topic。空盘 Router 先检查无源时拒绝报价，再启动空盘解析器，检查接管后的相邻 Bank、私有副本回执、历史缺口和报价金额。每个 Bank 复算 12 个单池请求和 4 个双跳请求。对照使用本地节点的 finalized RPC 与独立协议数学，不能用作主网独立见证或实际结算证明。
+
 ### Solana 报价与账户采集区块核对
 
 使用本地执行 Bank 的受控 RPC。单次准备绑定同一节点，按父槽逐块核对哈希。测试对照实际读块顺序，覆盖跳槽、同秒、32 条父链接、超限、重复哈希、跨过报价槽、分叉和缺块后整次切换来源。前端用 HTTP 返回的同槽、直接父子和跨多块样本复算准备摘要，并在修改父哈希且重算外层摘要后检查拒绝行为。

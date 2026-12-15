@@ -27,8 +27,7 @@ def pools_by_protocol(snapshot):
     return {p['protocol']: p for p in pools}
 
 
-def requests(pools):
-    expected = {}
+def request_cases(pools):
     for path in [(CPMM,), (ORCA,), (CLMM,), (CPMM, ORCA)]:
         for zero in (True, False):
             legs = path if zero else path[::-1]
@@ -41,7 +40,11 @@ def requests(pools):
                     req['sellAmount'] = '1000'
                 else:
                     req.update(buyAmount='17' if path == (CLMM,) else '100', maxSellAmount='1000')
-                expected[canonical(req)] = (legs, zero, tokens)
+                yield req, (legs, zero, tokens)
+
+
+def requests(pools):
+    expected = {canonical(req): spec for req, spec in request_cases(pools)}
     require(len(expected) == 16, 'ambiguous local pool paths')
     return expected
 
