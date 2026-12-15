@@ -504,8 +504,12 @@ impl Api {
                         {
                             return Err(err("QUOTE_EXPIRED"));
                         }
-                        if let Some(age) = response.get_mut("stateAgeMs") {
-                            *age = now.saturating_sub(ready.reference.block.timestamp_ms).into();
+                        // Newly published plans already recorded the age in their
+                        // evidence. Only refresh estimates and reused responses.
+                        if !published {
+                            if let Some(age) = response.get_mut("stateAgeMs") {
+                                *age = now.saturating_sub(ready.reference.block.timestamp_ms).into();
+                            }
                         }
                         if Instant::now() >= deadline {
                             return Err(err("BUDGET_EXHAUSTED"));
@@ -892,6 +896,28 @@ mod tests {
             })
             .await;
         assert_eq!(result.unwrap_err().0, "TENANT_POLICY_DENIED");
+    }
+
+    #[tokio::test]
+    async fn final_check_preserves_the_published_quote_observation() {
+        let api = single_view_api();
+        let mut bank = snapshot(1);
+        bank.reference.block.timestamp_ms -= 5_000;
+        api.replica.install_baseline(bank).unwrap();
+        for kind in ["EXACT_IN", "EXACT_OUT"] {
+            let recorded = json!({
+                "kind":kind, "quoteId":"published", "stateAgeMs":4_999,
+                "validity":{"expiresAtMs":now_ms() + 60_000}
+            });
+            let result = api
+                .quote_with_current_view(CHAIN, Admission::Admin, None, |_, _, _| async {
+                    mark_plan_published();
+                    Ok(recorded.clone())
+                })
+                .await
+                .unwrap();
+            assert_eq!(result, recorded);
+        }
     }
 
     #[tokio::test]
