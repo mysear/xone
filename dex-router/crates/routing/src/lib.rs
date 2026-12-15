@@ -524,7 +524,7 @@ pub struct SearchResult {
     pub max_labels_per_token: usize,
     pub dropped_labels: usize,
 }
-pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V44";
+pub const EXACT_IN_SEARCH_STRATEGY: &str = "FORWARD_TOKEN_BEAM_V45";
 pub const MAX_CAPACITY_REFINEMENT_PROBES: usize = 4;
 pub const CANDIDATE_PAIR_PROBE_POLICY: &str = "BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_GAPS_TAILS_AND_GRID_EDGES";
 const CAPACITY_REFINEMENT_CUTOFF: &str = "CAPACITY_REFINEMENT_CUTOFF";

@@ -11,7 +11,7 @@ import bank_grid_parity as bank
 from enriched_grid_test import canonical, verify
 from grid_commitment import verify_search_policy
 from grid_parity import digest, read
-from joint_quote_window import (SHARED_TRIPLE_LIMITS, SHARED_V2_RETENTION_POLICIES,
+from joint_quote_window import (PAIR_RESERVE_LIMITS, SHARED_TRIPLE_LIMITS, SHARED_V2_RETENTION_POLICIES,
                                 TRIPLE_NEIGHBORHOOD_LIMITS, TRIPLE_RESERVE_LIMITS)
 
 
@@ -164,8 +164,19 @@ class EvmCommitmentTest(unittest.TestCase):
         self.assertEqual(q, self.grid['rows'][0]['response'])
         original = limits['policyVersion']
         revision = int(original.split('/')[1])
-        versions = range(200, 216)
+        versions = range(200, 217)
         if revision in versions:
+            if revision >= 216:
+                del limits['sharedPairReserveSeeds']
+            else:
+                limits['sharedPairReserveSeeds'] = PAIR_RESERVE_LIMITS
+            sign()
+            with self.assertRaisesRegex(ValueError, 'sharedPairReserveSeeds'):
+                verify(grid, self.cap, self.cap_sha, self.vm)
+            if revision >= 216:
+                limits['sharedPairReserveSeeds'] = PAIR_RESERVE_LIMITS
+            else:
+                del limits['sharedPairReserveSeeds']
             if revision >= 215:
                 del limits['sharedTripleReserveSeeds']
             else:
@@ -321,9 +332,13 @@ class EvmCommitmentTest(unittest.TestCase):
                 # /212 through /215 also share the same pair of routing strategies.
                 if (other == revision or (203 <= other <= 207 and 203 <= revision <= 207)
                         or (208 <= other <= 210 and 208 <= revision <= 210)
-                        or (other >= 212 and revision >= 212)):
+                        or (212 <= other <= 215 and 212 <= revision <= 215)):
                     continue
                 limits['policyVersion'] = f'quote-search-policy/{other}'
+                if other >= 216:
+                    limits['sharedPairReserveSeeds'] = PAIR_RESERVE_LIMITS
+                else:
+                    limits.pop('sharedPairReserveSeeds', None)
                 if other >= 215:
                     limits['sharedTripleReserveSeeds'] = TRIPLE_RESERVE_LIMITS
                 else:

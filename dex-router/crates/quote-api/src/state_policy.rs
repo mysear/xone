@@ -72,7 +72,7 @@ impl Api {
     }
 }
 
-const SEARCH_POLICY_VERSION: &str = "quote-search-policy/215";
+const SEARCH_POLICY_VERSION: &str = "quote-search-policy/216";
 const CANDIDATE_RESERVE_DIVISOR: u32 = 2;
 const ALLOCATION_RESERVE_DIVISOR: u32 = 4;
 const EVIDENCE_RESERVE_DIVISOR: u32 = 2;
@@ -198,6 +198,17 @@ pub(super) fn search_policy_limits(config: &xone_config::ConfigSnapshot) -> Valu
         "maxEstimates": xone_optimizer::MAX_SHARED_V2_TRIPLE_ESTIMATES,
         "maxProposals": xone_optimizer::MAX_SHARED_V2_TRIPLE_PROPOSALS,
         "minRemainingEvaluations": xone_optimizer::MAX_SHARED_V2_TRIPLE_PROPOSALS,
+        "exactIn": true,
+        "exactOut": true,
+    });
+    limits["sharedPairReserveSeeds"] = json!({
+        "policy": "UNISWAP_V2_COMPLETE_ORDERED_PAIR_BEST_PER_ORDER",
+        "maxOrderAtoms": xone_optimizer::MAX_SHARED_PAIR_ATOMS,
+        "maxHops": xone_optimizer::MAX_SHARED_V2_TRIPLE_HOPS,
+        "maxEstimates": xone_optimizer::MAX_SHARED_V2_PAIR_ESTIMATES,
+        "maxProposals": xone_optimizer::MAX_SHARED_V2_PAIR_PROPOSALS,
+        "minRemainingEvaluations": xone_optimizer::MAX_SHARED_V2_TRIPLE_PROPOSALS
+            + xone_optimizer::MAX_SHARED_V2_PAIR_PROPOSALS,
         "exactIn": true,
         "exactOut": true,
     });

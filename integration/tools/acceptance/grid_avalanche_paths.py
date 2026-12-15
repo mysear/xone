@@ -211,7 +211,7 @@ def verify_commitment(row, settlement, ordered_pools):
                     finalCandidateRetentionPolicy='KEEP_FULL_FALLBACK_AND_SPLIT_COVER_THEN_BEST_FUNDABLE_FULL_DIRECT',
                     candidatePairProbePolicy='BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_GAPS_AND_TAILS')
         for key in (*BOUNDED_SEARCH_LIMITS, 'minIntermediateDegree', 'exactInSharedTripleRefinement',
-                    'sharedTripleNeighborhood', 'sharedTripleReserveSeeds'):
+                    'sharedTripleNeighborhood', 'sharedTripleReserveSeeds', 'sharedPairReserveSeeds'):
             base.pop(key, None)
     require(canonical(base) == LIMITS and q['engineVersion'] == engine, 'LFJ/V3 fixed search policy')
     amount_fields = {'sellAmount'} if exact_in else {'buyAmount', 'maxSellAmount'}

@@ -13,7 +13,13 @@ async function check(dir, kind) {
   const read = async file => JSON.parse(await readFile(join(dir, file), 'utf8'));
   const quote = parseQuoteResponse(await readFile(join(dir,'verified-quote.json'),'utf8'));
   const policy = quote.searchPolicyLimits?.policyVersion;
-  const reserveSeeds = policy === 'quote-search-policy/215';
+  const pairSeeds = policy === 'quote-search-policy/216';
+  assert.deepEqual(quote.searchPolicyLimits?.sharedPairReserveSeeds, pairSeeds ? {
+    policy:'UNISWAP_V2_COMPLETE_ORDERED_PAIR_BEST_PER_ORDER',
+    maxOrderAtoms:128, maxHops:3, maxEstimates:762, maxProposals:6,
+    minRemainingEvaluations:12, exactIn:true, exactOut:true,
+  } : undefined);
+  const reserveSeeds = pairSeeds || policy === 'quote-search-policy/215';
   assert.deepEqual(quote.searchPolicyLimits?.sharedTripleReserveSeeds, reserveSeeds ? {
     policy:'UNISWAP_V2_COMPLETE_AGGREGATE_PRIOR_FLOW_BEST_PER_ORDER',
     maxOrderAtoms:128, maxHops:3, maxEstimates:48006, maxProposals:6,
@@ -117,7 +123,8 @@ async function check(dir, kind) {
     assert.equal(quote.searchPolicyLimits.candidatePairProbePolicy, gridEdges ?
       'BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_GAPS_TAILS_AND_GRID_EDGES' :
       tails ? 'BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_GAPS_AND_TAILS' : 'BALANCED_THEN_CAPACITY_QUARTILES_BOUNDS_AND_GAPS');
-    const [exactInStrategy,exactOutStrategy] = sharedV2 ? ['FORWARD_TOKEN_BEAM_V44','REVERSE_TOKEN_BEAM_V69']
+    const [exactInStrategy,exactOutStrategy] = pairSeeds ? ['FORWARD_TOKEN_BEAM_V45','REVERSE_TOKEN_BEAM_V70']
+      : sharedV2 ? ['FORWARD_TOKEN_BEAM_V44','REVERSE_TOKEN_BEAM_V69']
       : connected ? ['FORWARD_TOKEN_BEAM_V43','REVERSE_TOKEN_BEAM_V68']
       : gridEdges ? ['FORWARD_TOKEN_BEAM_V42','REVERSE_TOKEN_BEAM_V67']
       : tails ? ['FORWARD_TOKEN_BEAM_V41','REVERSE_TOKEN_BEAM_V66']

@@ -169,34 +169,53 @@ pub fn exact_out(
     verify(snapshot, &json!(req), &p.context, &json!(p), q, settlements)
 }
 
-fn shared_reserve_seeds_match(limits: &Value, enabled: bool) -> bool {
-    let seeds = json!({
+fn shared_reserve_seeds_match(limits: &Value, version: u32) -> bool {
+    let triple = json!({
         "policy":"UNISWAP_V2_COMPLETE_AGGREGATE_PRIOR_FLOW_BEST_PER_ORDER",
         "maxOrderAtoms":128,"maxHops":3,"maxEstimates":48006,"maxProposals":6,
         "minRemainingEvaluations":6,"exactIn":true,"exactOut":true,
     });
-    limits.get("sharedTripleReserveSeeds") == enabled.then_some(&seeds)
+    let pair = json!({
+        "policy":"UNISWAP_V2_COMPLETE_ORDERED_PAIR_BEST_PER_ORDER",
+        "maxOrderAtoms":128,"maxHops":3,"maxEstimates":762,"maxProposals":6,
+        "minRemainingEvaluations":12,"exactIn":true,"exactOut":true,
+    });
+    limits.get("sharedTripleReserveSeeds") == (version >= 215).then_some(&triple)
+        && limits.get("sharedPairReserveSeeds") == (version >= 216).then_some(&pair)
 }
 
 #[test]
 fn shared_reserve_seeds_are_complete_and_version_bound() {
     let mut limits = json!({});
-    assert!(shared_reserve_seeds_match(&limits, false));
-    assert!(!shared_reserve_seeds_match(&limits, true));
+    assert!(shared_reserve_seeds_match(&limits, 214));
+    assert!(!shared_reserve_seeds_match(&limits, 215));
     limits["sharedTripleReserveSeeds"] = json!({
         "policy":"UNISWAP_V2_COMPLETE_AGGREGATE_PRIOR_FLOW_BEST_PER_ORDER",
         "maxOrderAtoms":128,"maxHops":3,"maxEstimates":48006,"maxProposals":6,
         "minRemainingEvaluations":6,"exactIn":true,"exactOut":true,
     });
-    assert!(shared_reserve_seeds_match(&limits, true));
-    assert!(!shared_reserve_seeds_match(&limits, false));
-    for key in limits["sharedTripleReserveSeeds"].as_object().unwrap().keys() {
-        let mut changed = limits.clone();
-        changed["sharedTripleReserveSeeds"].as_object_mut().unwrap().remove(key);
-        assert!(!shared_reserve_seeds_match(&changed, true));
+    assert!(shared_reserve_seeds_match(&limits, 215));
+    assert!(!shared_reserve_seeds_match(&limits, 214));
+    assert!(!shared_reserve_seeds_match(&limits, 216));
+    let mut old = limits.clone();
+    old["sharedTripleReserveSeeds"]["maxEstimates"] = 48007.into();
+    assert!(!shared_reserve_seeds_match(&old, 215));
+    limits["sharedPairReserveSeeds"] = json!({
+        "policy":"UNISWAP_V2_COMPLETE_ORDERED_PAIR_BEST_PER_ORDER",
+        "maxOrderAtoms":128,"maxHops":3,"maxEstimates":762,"maxProposals":6,
+        "minRemainingEvaluations":12,"exactIn":true,"exactOut":true,
+    });
+    assert!(shared_reserve_seeds_match(&limits, 216));
+    assert!(!shared_reserve_seeds_match(&limits, 215));
+    for name in ["sharedTripleReserveSeeds", "sharedPairReserveSeeds"] {
+        for key in limits[name].as_object().unwrap().keys() {
+            let mut changed = limits.clone();
+            changed[name].as_object_mut().unwrap().remove(key);
+            assert!(!shared_reserve_seeds_match(&changed, 216));
+        }
     }
-    limits["sharedTripleReserveSeeds"]["maxEstimates"] = 48007.into();
-    assert!(!shared_reserve_seeds_match(&limits, true));
+    limits["sharedPairReserveSeeds"]["minRemainingEvaluations"] = 6.into();
+    assert!(!shared_reserve_seeds_match(&limits, 216));
 }
 
 fn shared_neighborhood_matches(limits: &Value, enabled: bool) -> bool {
@@ -348,10 +367,13 @@ fn verify(
             Some("quote-search-policy/213") => 213,
             Some("quote-search-policy/214") => 214,
             Some("quote-search-policy/215") => 215,
+            Some("quote-search-policy/216") => 216,
             _ => return Err("PROJECT_SEARCH_POLICY".into()),
         };
-        let (forward, reverse) = if version >= 212 {
+        let (forward, reverse) = if version >= 216 {
             (xone_routing::EXACT_IN_SEARCH_STRATEGY, xone_routing::exact_out::SEARCH_STRATEGY)
+        } else if version >= 212 {
+            ("FORWARD_TOKEN_BEAM_V44", "REVERSE_TOKEN_BEAM_V69")
         } else if version == 211 {
             ("FORWARD_TOKEN_BEAM_V43", "REVERSE_TOKEN_BEAM_V68")
         } else if version >= 208 {
@@ -436,7 +458,7 @@ fn verify(
             || limits.get("exactInSharedTripleRefinement") != (version >= 213).then_some(&triple)
             || (version >= 213 && limits["maxSharedIntegerPlans"] != triple["maxIntegerPlans"])
             || !shared_neighborhood_matches(limits, version >= 214)
-            || !shared_reserve_seeds_match(limits, version >= 215)
+            || !shared_reserve_seeds_match(limits, version)
             || limits.get("minIntermediateDegree") != (version >= 211).then_some(&json!(3))
             || limits["candidatePairProbePolicy"] != probes
             || limits.get("baseMixedV3Split") != (version >= 204).then_some(&base_mixed_v3)

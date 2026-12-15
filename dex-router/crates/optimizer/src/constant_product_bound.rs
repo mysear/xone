@@ -1452,11 +1452,11 @@ fn meteora_rate(state: &meteora::MeteoraState, zero_for_one: bool) -> Option<(Bi
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::{json, to_value};
 
-    fn pool() -> Pool {
+    pub(crate) fn pool() -> Pool {
         serde_json::from_value(json!({
             "chain_key": "evm:31337",
             "pool_id": "pool",
@@ -1489,7 +1489,7 @@ mod tests {
         .unwrap()
     }
 
-    fn edge(pool: &Pool, zero_for_one: bool) -> Edge {
+    pub(crate) fn edge(pool: &Pool, zero_for_one: bool) -> Edge {
         Edge {
             orca_two_hop: false,
             from_token: None,

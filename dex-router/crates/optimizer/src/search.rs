@@ -20,6 +20,7 @@ use xone_routing::{Edge, PathQuote};
 mod shared_v2_triples;
 mod v3_rounding;
 pub use shared_v2_triples::{
+    MAX_SHARED_V2_PAIR_ESTIMATES, MAX_SHARED_V2_PAIR_PROPOSALS,
     MAX_SHARED_V2_TRIPLE_ESTIMATES, MAX_SHARED_V2_TRIPLE_HOPS, MAX_SHARED_V2_TRIPLE_PROPOSALS,
 };
 
@@ -242,15 +243,18 @@ impl DeferredTriple<'_> {
             return Ok(());
         }
         check()?;
-        let estimates = shared_v2_triples::propose(self.pools, self.paths, self.atoms, self.quantity, check)?;
+        // Keep all existing triple slots ahead of any extra two-route seeds.
+        let pairs = remaining >= MAX_SHARED_V2_TRIPLE_PROPOSALS + MAX_SHARED_V2_PAIR_PROPOSALS;
+        let estimates = shared_v2_triples::propose(self.pools, self.paths, self.atoms, self.quantity, pairs, check)?;
         let total = Amount(BigUint::from(self.atoms));
         let mut plans = Vec::new();
         for estimate in estimates {
-            let candidate = estimate.map(|(i, amount)| (self.eligible[i], BigUint::from(amount)));
+            let candidate: Vec<_> = estimate.into_iter()
+                .map(|(i, amount)| (self.eligible[i], BigUint::from(amount))).collect();
             if !on_grid(&total, self.parts, candidate.iter().map(|(_, amount)| amount))
-                && seen.insert(candidate.to_vec())
+                && seen.insert(candidate.clone())
             {
-                plans.push(candidate.to_vec());
+                plans.push(candidate);
             }
         }
         *pending = plans.into_iter();

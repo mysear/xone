@@ -18,6 +18,8 @@ pub const MAX_SHARED_V2_TRIPLE_HOPS: usize = 3;
 pub const MAX_SHARED_V2_TRIPLE_PROPOSALS: usize = ORDERS.len();
 pub const MAX_SHARED_V2_TRIPLE_ESTIMATES: usize =
     ORDERS.len() * (MAX_SHARED_PAIR_ATOMS - 1) * (MAX_SHARED_PAIR_ATOMS - 2) / 2;
+pub const MAX_SHARED_V2_PAIR_PROPOSALS: usize = ORDERS.len();
+pub const MAX_SHARED_V2_PAIR_ESTIMATES: usize = ORDERS.len() * (MAX_SHARED_PAIR_ATOMS - 1);
 
 #[derive(Clone, Copy)]
 struct Step {
@@ -114,7 +116,11 @@ fn branches(
     Some(routes)
 }
 
-fn rank(routes: &Branches, plan: Proposal, quantity: Quantity) -> Option<(u128, usize, Proposal)> {
+fn rank<const N: usize>(
+    routes: &Branches,
+    plan: [(usize, usize); N],
+    quantity: Quantity,
+) -> Option<(u128, usize, [(usize, usize); N])> {
     let mut prior = 0;
     let mut sum = 0u128;
     let mut squares = 0;
@@ -137,8 +143,9 @@ pub(super) fn propose(
     paths: [&[Edge]; 3],
     total: usize,
     quantity: Quantity,
+    include_pairs: bool,
     check: impl Fn() -> Result<()>,
-) -> Result<Vec<Proposal>> {
+) -> Result<Vec<Vec<(usize, usize)>>> {
     if !(3..=MAX_SHARED_PAIR_ATOMS).contains(&total)
         || paths.iter().any(|p| {
             !(2..=MAX_SHARED_V2_TRIPLE_HOPS).contains(&p.len())
@@ -164,9 +171,45 @@ pub(super) fn propose(
     let Some(routes) = branches(paths, &selected, quantity) else {
         return Ok(Vec::new());
     };
-    let (proposals, count) = scan(&routes, total, quantity, check)?;
+    let (triples, count) = scan(&routes, total, quantity, &check)?;
     debug_assert!(count <= MAX_SHARED_V2_TRIPLE_ESTIMATES);
+    let mut proposals: Vec<_> = triples.into_iter().map(Vec::from).collect();
+    if include_pairs {
+        let (pairs, count) = scan_pairs(&routes, total, quantity, check)?;
+        debug_assert!(count <= MAX_SHARED_V2_PAIR_ESTIMATES);
+        proposals.extend(pairs.into_iter().map(Vec::from));
+    }
     Ok(proposals)
+}
+
+// Each two-element prefix of ORDERS is a distinct ordered pair. Its second
+// branch only has one earlier fill, so the shared reserve update is exact.
+fn scan_pairs(
+    routes: &Branches,
+    total: usize,
+    quantity: Quantity,
+    check: impl Fn() -> Result<()>,
+) -> Result<(Vec<[(usize, usize); 2]>, usize)> {
+    let mut proposals = Vec::with_capacity(MAX_SHARED_V2_PAIR_PROPOSALS);
+    let mut count = 0;
+    for [a, b, _] in ORDERS {
+        check()?;
+        let mut best = None;
+        for first in 1..total {
+            count += 1;
+            let plan = [(a, first), (b, total - first)];
+            if let Some(candidate) = rank(routes, plan, quantity) {
+                if best.is_none_or(|old| candidate < old) {
+                    best = Some(candidate);
+                }
+            }
+        }
+        if let Some((_, _, plan)) = best {
+            proposals.push(plan);
+        }
+    }
+    check()?;
+    Ok((proposals, count))
 }
 
 fn scan(
@@ -246,6 +289,132 @@ mod tests {
         })
         .is_err());
         assert_eq!(checks.get(), 3);
+    }
+
+    #[test]
+    fn deferred_pair_threshold_preserves_the_triple_queue() {
+        use crate::constant_product_bound::tests::{edge, pool};
+        use crate::search::DeferredTriple;
+
+        let shared = pool();
+        let branches = ["a", "b", "c"].map(|id| {
+            let mut branch = pool();
+            branch.pool_id = id.into();
+            branch.token0 = shared.token1.clone();
+            branch.token1 = "target".into();
+            branch
+        });
+        let paths = branches
+            .each_ref()
+            .map(|branch| [edge(&shared, true), edge(branch, true)]);
+        let pools = [shared].into_iter().chain(branches).collect::<Vec<_>>();
+        for quantity in [Quantity::Input, Quantity::Output] {
+            let queued = |remaining| {
+                let mut pending = Vec::new().into_iter();
+                DeferredTriple {
+                    pools: &pools,
+                    paths: paths.each_ref().map(|path| path.as_slice()),
+                    eligible: [0, 2, 3],
+                    atoms: 53,
+                    parts: 5,
+                    quantity,
+                }
+                .queue(&mut pending, remaining, &mut BTreeSet::new(), || Ok(()))
+                .unwrap();
+                pending.collect::<Vec<_>>()
+            };
+            let old = queued(11);
+            let extended = queued(12);
+            assert_eq!(old.len(), 6);
+            assert!(old.iter().all(|plan| plan.len() == 3));
+            assert_eq!(extended.len(), 12);
+            assert_eq!(extended[..6], old);
+            for (plan, [a, b, _]) in extended[6..].iter().zip(ORDERS) {
+                assert_eq!(plan.len(), 2);
+                assert_eq!([plan[0].0, plan[1].0], [[0, 2, 3][a], [0, 2, 3][b]]);
+            }
+        }
+    }
+
+    #[test]
+    fn all_six_pair_orders_are_bounded_and_cancellable() {
+        let routes = routes();
+        let (plans, count) = scan_pairs(&routes, 128, Quantity::Input, || Ok(())).unwrap();
+        assert_eq!(count, 762);
+        assert_eq!(count, MAX_SHARED_V2_PAIR_ESTIMATES);
+        assert_eq!(plans.len(), MAX_SHARED_V2_PAIR_PROPOSALS);
+        for (plan, [a, b, _]) in plans.iter().zip(ORDERS) {
+            assert_eq!([plan[0].0, plan[1].0], [a, b]);
+            assert_eq!(plan[0].1 + plan[1].1, 128);
+        }
+        let checks = Cell::new(0);
+        assert!(scan_pairs(&routes, 128, Quantity::Output, || {
+            checks.set(checks.get() + 1);
+            if checks.get() == 4 {
+                return Err(xone_domain::err("CANCELLED"));
+            }
+            Ok(())
+        })
+        .is_err());
+        assert_eq!(checks.get(), 4);
+    }
+
+    #[test]
+    fn two_branch_seeds_recover_asymmetric_reverse_quotes() {
+        // Reverse direction of the seven-pool API oracle, in traversal order.
+        let reverse = |[(shared_x, shared_y), a, b, c, d, e, f]: [(u128, u128); 7]| {
+            [[b, a], [d, c], [f, e]].map(|hops| {
+                let mut route: Vec<_> = hops
+                    .into_iter()
+                    .map(|(x, y)| Step {
+                        x,
+                        y,
+                        shared: false,
+                    })
+                    .collect();
+                route.push(Step {
+                    x: shared_x,
+                    y: shared_y,
+                    shared: true,
+                });
+                route
+            })
+        };
+        let price = reverse([
+            (468, 450),
+            (346, 300),
+            (292, 330),
+            (240, 298),
+            (280, 238),
+            (307, 268),
+            (294, 282),
+        ]);
+        let bottleneck = reverse([
+            (235, 245),
+            (755, 730),
+            (710, 745),
+            (705, 675),
+            (690, 695),
+            (816, 830),
+            (840, 810),
+        ]);
+        for (mut routes, total, quantity, best) in [
+            (price.clone(), 38, Quantity::Output, 52),
+            (price, 47, Quantity::Input, u128::MAX - 35),
+            (bottleneck, 42, Quantity::Output, 54),
+        ] {
+            if matches!(quantity, Quantity::Output) {
+                for route in &mut routes {
+                    route.reverse();
+                }
+            }
+            let (plans, _) = scan_pairs(&routes, total, quantity, || Ok(())).unwrap();
+            let score = plans
+                .into_iter()
+                .map(|p| rank(&routes, p, quantity).unwrap().0)
+                .min();
+            assert_eq!(score, Some(best));
+        }
     }
 
     #[test]

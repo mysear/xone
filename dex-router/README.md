@@ -56,7 +56,7 @@ Make会使用本项目锁文件。`make check`包含格式、静态检查、测�
 
 ### 核对裁剪候选前的费用比较
 
-策略 `quote-search-policy/215` 在有地址报价的候选路径或每跳池数即将超限时，对同一快照下能独立完成整单的路径尝试比较执行费用。ExactIn 取买入量减费用后的最大值，ExactOut 取卖出量加费用后的最小值。费用用目标币的最小单位比较，不改变兑换数量、滑点或最大卖出量。拆单所需的容量路径仍受保护。
+策略 `quote-search-policy/216` 在有地址报价的候选路径或每跳池数即将超限时，对同一快照下能独立完成整单的路径尝试比较执行费用。ExactIn 取买入量减费用后的最大值，ExactOut 取卖出量加费用后的最小值。费用用目标币的最小单位比较，不改变兑换数量、滑点或最大卖出量。拆单所需的容量路径仍受保护。
 
 在 `quality.candidateSearch.executionFeePruning` 中，`reason` 为 `ALL_FULL_PATHS_PRICED` 表示该组完整路径均已计价。`observations` 按计划哈希列出费用，`simulationAttempts` 计入已有的仿真总预算。最终方案的费用依据仍见 `quality.costRanking` 和 `costs`，不能将预估费用再次扣除。
 
@@ -76,6 +76,8 @@ Make会使用本项目锁文件。`make check`包含格式、静态检查、测�
 
 `quote-search-policy/215` 在上述候选之后增加共享池储备估算。只考虑三条由标准 `uniswap-v2-complete` 池组成的路径，每条 2 至 3 跳，共用同方向的首池或尾池，其他池互不重叠。先评估全部兼容分组的原有候选，再按分组顺序检查剩余预算。若仍有至少 6 次评估额度，每个兼容结算分组按六种执行顺序分别预选。估算时，将先前经过共享池的指定侧数量合并成一笔，估计当前储备。合并会改变整数舍入，最终报价必须按实际顺序逐跳重算。每组最多估算 48,006 种分配，每个顺序最多选出一个候选，去重后按请求预算评估，参数见 `searchPolicyLimits.sharedTripleReserveSeeds`。预选也受请求时限约束。
 
+`quote-search-policy/216` 使用正向 V45 和反向 V70。满足上述三条共享路径条件且开始预选时至少剩余 12 次评估额度，才会为 ExactIn 和 ExactOut 在三路候选之后追加两路候选。从三条路径中取两条，六种执行顺序各自检查全部正整数拆分。每组最多估算 762 种分配，每种顺序最多选一个候选。去重后按剩余预算逐跳复算，参数见 `searchPolicyLimits.sharedPairReserveSeeds`。预选不提高请求的评估上限。
+
 可在 `dex-router` 目录运行以下测试。默认对 38 至 80 个原子单位逐一复算七池三路双向报价。可用 `XONE_THREE_SWEEP_MIN` 和 `XONE_THREE_SWEEP_MAX` 指定 38 至 128 内的闭区间。前 43 个金额要求达到样本穷举最优，后续金额逐笔核对差距与披露。设置 `XONE_THREE_SWEEP_OUTPUT` 可将快照、请求、报价、穷举最优和实际值保存到新文件。此测试放宽了请求时限，用于核对金额和披露。
 
 ```sh
@@ -89,7 +91,14 @@ XONE_THREE_PERF_OUTPUT="$PWD/three-perf.json" cargo +1.90.0 test --release --off
   -p xone-quote-api --test search_policy three_branch_release_performance -- --ignored --nocapture
 ```
 
-测试使用原配置的 1,500 毫秒请求超时和 5 秒报价有效期，限制三跳、三候选、三路拆分、四份网格和 1,500 次分配评估。每个金额重建一次 API，串行请求两个方向的 ExactIn 和 ExactOut，共 364 笔。计时从调用进程内 HTTP 服务到收齐响应正文，排除建图、客户端网络和独立穷举。按最近秩计算整体与四组分位数，要求 P95 ≤ 200 毫秒、P99 ≤ 500 毫秒，且无错误、超时或未达穷举最优的结果。报告中共享分支被裁剪的次数可与金额结果同时核对。未覆盖生产并发、跨节点网络或多链追块负载。
+非对称储备另测相对价格偏移、深浅池混合、共享池流动性受限三组。每组 9 个金额，双向 ExactIn 和 ExactOut 共 108 笔。报告记录可行的最佳单路径、全部有序拆分的穷举最优、实际报价与两项差值。ExactOut 的最大卖出量只约束总输入，中间币数量独立计算。
+
+```sh
+XONE_ASYM_OUTPUT="$PWD/asymmetric.json" cargo +1.90.0 test --release --offline --locked \
+  -p xone-quote-api --test search_policy three_branch_asymmetric_release -- --ignored --nocapture
+```
+
+两项 Release 测试均使用原配置的 1,500 毫秒请求超时和 5 秒报价有效期，限制三跳、三候选、三路拆分、四份网格和 1,500 次分配评估。每个金额重建一次 API，串行请求两个方向的 ExactIn 和 ExactOut。计时从调用进程内 HTTP 服务到收齐响应正文，排除建图、客户端网络和独立穷举。对称储备共 364 笔，按方向和模式分为四组，非对称储备按储备场景分为三组。按最近秩计算各测试整体与分组分位数，要求 P95 ≤ 200 毫秒、P99 ≤ 500 毫秒，且无错误、超时或未达穷举最优的结果。报告中共享分支被裁剪的次数可与金额结果同时核对。未覆盖生产并发、跨节点网络或多链追块负载。
 
 ### 核对最终选中的兑换方案
 

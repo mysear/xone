@@ -15,8 +15,8 @@ from handoff_shared import verify_shared
 import multihop_commitment
 
 
-POLICY = 'quote-search-policy/215'
-POLICIES = (POLICY, 'quote-search-policy/214', 'quote-search-policy/213', 'quote-search-policy/212',
+POLICY = 'quote-search-policy/216'
+POLICIES = (POLICY, 'quote-search-policy/215', 'quote-search-policy/214', 'quote-search-policy/213', 'quote-search-policy/212',
             'quote-search-policy/211', 'quote-search-policy/210', 'quote-search-policy/209',
             'quote-search-policy/208', 'quote-search-policy/207')
 

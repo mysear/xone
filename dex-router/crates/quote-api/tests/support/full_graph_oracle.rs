@@ -58,16 +58,30 @@ fn fill(state: &mut [(u64, u64)], path: &Path, amount: u64, out: bool) -> Option
         let specified = *trace.last().unwrap();
         // ExactOut specifies floor(input) + 1 even at exact divisibility.
         // ExactIn may deliver the last atom that preserves equality.
-        let invariant = *x * 1000 * *y;
-        let adjusted = |sold: u64, bought: u64| (*x * 1000 + sold * 997) * (*y - bought);
+        let invariant = u128::from(*x) * 1000 * u128::from(*y);
+        let adjusted = |sold: u64, bought: u64| {
+            (u128::from(*x) * 1000 + u128::from(sold) * 997) * u128::from(*y - bought)
+        };
         let (sold, bought) = if out {
             if specified >= *y {
                 return None;
             }
-            (
-                (1..=1000).find(|&n| adjusted(n, specified) > invariant)?,
-                specified,
-            )
+            // Only the total source-token spend is capped. Intermediate
+            // quantities can be larger, so bracket each leg independently.
+            let mut high = 1_u64;
+            while adjusted(high, specified) <= invariant {
+                high = high.checked_mul(2).unwrap();
+            }
+            let mut low = 0;
+            while high - low > 1 {
+                let mid = low + (high - low) / 2;
+                if adjusted(mid, specified) > invariant {
+                    high = mid;
+                } else {
+                    low = mid;
+                }
+            }
+            (high, specified)
         } else {
             (
                 specified,
@@ -91,6 +105,18 @@ fn exact_division_adds_an_atom_only_for_exact_out() {
     let path = vec![(0, true)];
     assert_eq!(fill(&mut [(997, 3)], &path, 1, true), Some(vec![501, 1]));
     assert_eq!(fill(&mut [(997, 3)], &path, 500, false), Some(vec![500, 1]));
+}
+
+#[test]
+fn intermediate_exact_out_quantity_may_exceed_the_source_budget() {
+    let trace = fill(
+        &mut [(100, 3000), (1100, 2)],
+        &vec![(0, true), (1, true)],
+        1,
+        true,
+    )
+    .unwrap();
+    assert_eq!(trace, [59, 1104, 1]);
 }
 
 fn splits(
@@ -120,8 +146,19 @@ fn splits(
     }
 }
 
-fn exhaustive(initial: &[(u64, u64)], paths: &[Path], out: bool, total: u64) -> (u64, u64) {
-    let mut values = Vec::new();
+type Plan = Vec<(usize, u64)>;
+
+struct Oracle {
+    best: u64,
+    plan: Plan,
+    single: Option<(u64, usize)>,
+    count: u64,
+}
+
+fn exhaustive(initial: &[(u64, u64)], paths: &[Path], out: bool, total: u64) -> Oracle {
+    let mut best = None;
+    let mut winner = Vec::new();
+    let mut single: Option<(u64, usize)> = None;
     let mut counts = vec![0; paths.len()];
     splits(paths, total, &mut Vec::new(), &mut |plan| {
         counts[plan.len() - 1] += 1;
@@ -137,7 +174,18 @@ fn exhaustive(initial: &[(u64, u64)], paths: &[Path], out: bool, total: u64) -> 
                 trace[trace.len() - 1]
             };
         }
-        values.push(value);
+        if out && value > 1000 {
+            return;
+        }
+        let improves = |old| if out { value < old } else { value > old };
+        if plan.len() == 1 && single.is_none_or(|(old, _)| improves(old)) {
+            single = Some((value, plan[0].0));
+        }
+        if best.is_none_or(improves) {
+            best = Some(value);
+            winner.clear();
+            winner.extend_from_slice(plan);
+        }
     });
     // Ordered choices of k paths times C(total - 1, k - 1), before feasibility.
     if paths.len() == 2 {
@@ -145,12 +193,12 @@ fn exhaustive(initial: &[(u64, u64)], paths: &[Path], out: bool, total: u64) -> 
     } else {
         assert_eq!(counts, [3, 6 * (total - 1), 3 * (total - 1) * (total - 2)]);
     }
-    let best = if out {
-        values.into_iter().filter(|&n| n <= 1000).min().unwrap()
-    } else {
-        values.into_iter().max().unwrap()
-    };
-    (best, counts.iter().sum())
+    Oracle {
+        best: best.expect("no feasible ordered allocation"),
+        plan: winner,
+        single,
+        count: counts.iter().sum(),
+    }
 }
 
 fn atoms(value: &Value) -> u64 {
@@ -275,17 +323,22 @@ enum Mode {
     Fixed,
     Sweep,
     Performance,
+    Asymmetric,
 }
 
-#[tokio::test]
-#[ignore = "run in release mode without concurrent load, optionally set XONE_THREE_PERF_OUTPUT"]
-async fn three_branch_release_performance() {
+fn check_release_defaults() {
     assert!(!cfg!(debug_assertions), "use cargo test --release");
     // Read only the checked-in timing defaults, without resolving production secrets.
     let prod: Value =
         serde_json::from_slice(&std::fs::read("../../config/config-prod.yaml").unwrap()).unwrap();
     assert_eq!(prod["api"]["quote_timeout_ms"], 1500);
     assert_eq!(prod["routing"]["quote_ttl_ms"], 5000);
+}
+
+#[tokio::test]
+#[ignore = "run in release mode without concurrent load, optionally set XONE_THREE_PERF_OUTPUT"]
+async fn three_branch_release_performance() {
+    check_release_defaults();
     let cases: Vec<_> = (38..=128).map(|total| (3, total)).collect();
     check_graph(
         &three_branches(),
@@ -294,6 +347,94 @@ async fn three_branch_release_performance() {
         Mode::Performance,
     )
     .await;
+}
+
+#[tokio::test]
+#[ignore = "run alone in release mode with XONE_ASYM_OUTPUT set to a new JSON file"]
+async fn three_branch_asymmetric_release() {
+    check_release_defaults();
+    let output = std::env::var_os("XONE_ASYM_OUTPUT").expect("set XONE_ASYM_OUTPUT");
+    let pairs = three_branches();
+    let cases = [38, 42, 47, 53, 64, 80, 96, 112, 128].map(|amount| (3, amount));
+    // Initial reserves are in token0/token1 order; the last edge is
+    // traversed backwards in the 31 -> 35 direction.
+    let profiles = [
+        (
+            "relative_price",
+            [
+                (450, 468),
+                (300, 346),
+                (330, 292),
+                (298, 240),
+                (238, 280),
+                (268, 307),
+                (294, 282),
+            ],
+        ),
+        (
+            "uneven_depth",
+            [
+                (550, 570),
+                (130, 145),
+                (153, 124),
+                (315, 306),
+                (320, 338),
+                (630, 660),
+                (615, 648),
+            ],
+        ),
+        (
+            "shared_bottleneck",
+            [
+                (245, 235),
+                (730, 755),
+                (745, 710),
+                (675, 705),
+                (695, 690),
+                (830, 816),
+                (840, 810),
+            ],
+        ),
+    ];
+    let mut rows = Vec::new();
+    let mut groups = Vec::new();
+    for (name, reserves) in profiles {
+        let (snapshot, mut batch) =
+            run_cases(&pairs, &reserves, &cases, Mode::Asymmetric, true).await;
+        assert_eq!(batch.len(), cases.len() * 4);
+        for row in &mut batch {
+            row["profile"] = json!(name);
+        }
+        let stats = distribution(&batch.iter().collect::<Vec<_>>());
+        groups.push(json!({"profile":name,"snapshot":snapshot,"summary":stats}));
+        rows.extend(batch);
+    }
+    let overall = distribution(&rows.iter().collect::<Vec<_>>());
+    let single_ok = rows.iter().all(|r| {
+        r["status"] == 200
+            && (r["single"].is_null() || r["gain_vs_single_atoms"].as_i64().is_some_and(|n| n >= 0))
+    });
+    let passed = single_ok
+        && overall["passed"] == true
+        && groups.iter().all(|g| g["summary"]["passed"] == true);
+    let summary = json!({
+        "scope":"local sequential in-process FAST HTTP, asymmetric V2 reserves, fresh API per amount",
+        "quote_timeout_ms":1500,"quote_ttl_ms":5000,"max_evaluations":1500,
+        "single_baseline":"best feasible path, null if none within the source budget",
+        "best_plan_format":"ordered [path index, specified amount] pairs, zero-based paths",
+        "single_ok":single_ok,"overall":overall,"passed":passed
+    });
+    serde_json::to_writer(
+        std::fs::File::create_new(output).unwrap(),
+        &json!({"summary":summary,"profiles":groups,"rows":rows}),
+    )
+    .unwrap();
+    println!("{summary}");
+    assert!(
+        single_ok,
+        "quote worse than best feasible single path or HTTP failure"
+    );
+    assert!(passed, "{summary}");
 }
 
 async fn measure_http(api: &Api, uri: &str, req: &Value) -> (Value, u64, u16) {
@@ -453,10 +594,35 @@ async fn timed_quote(api: &Api, uri: &str, req: &Value) -> (Value, u128) {
 }
 
 async fn check_graph(pairs: &[Pair], cases: &[(usize, u64)], variable: &str, mode: Mode) {
-    let sweep = mode != Mode::Fixed;
-    let performance = mode == Mode::Performance;
     let output = std::env::var_os(variable);
     let initial: Vec<_> = pairs.iter().map(|&(_, _, r)| (r, r)).collect();
+    let (bank, records) = run_cases(pairs, &initial, cases, mode, output.is_some()).await;
+    if mode == Mode::Performance {
+        let report = performance_report(&records);
+        println!("{report}");
+        if let Some(path) = output {
+            serde_json::to_writer(
+                std::fs::File::create_new(path).unwrap(),
+                &json!({"summary":report,"snapshot":bank,"rows":records}),
+            )
+            .unwrap();
+        }
+        assert_eq!(report["passed"], true, "{report}");
+    } else if let Some(path) = output {
+        serde_json::to_writer(std::fs::File::create_new(path).unwrap(), &records).unwrap();
+    }
+}
+
+async fn run_cases(
+    pairs: &[Pair],
+    initial: &[(u64, u64)],
+    cases: &[(usize, u64)],
+    mode: Mode,
+    record: bool,
+) -> (Snapshot, Vec<Value>) {
+    assert_eq!(initial.len(), pairs.len());
+    let sweep = mode != Mode::Fixed;
+    let performance = matches!(mode, Mode::Performance | Mode::Asymmetric);
     let branches = (pairs.len() - 1) / 2;
     let mut used_all = false;
     let mut records = Vec::new();
@@ -467,13 +633,13 @@ async fn check_graph(pairs: &[Pair], cases: &[(usize, u64)], variable: &str, mod
         .iter()
         .copied()
         .enumerate()
-        .map(|(i, (a, b, reserve))| {
+        .map(|(i, (a, b, _))| {
             let mut pool = template.clone();
             pool.pool_id = address(i as u8 + 1);
             pool.token0 = address(a);
             pool.token1 = address(b);
-            pool.reserve0 = Amount(reserve.into());
-            pool.reserve1 = Amount(reserve.into());
+            pool.reserve0 = Amount(initial[i].0.into());
+            pool.reserve1 = Amount(initial[i].1.into());
             pool
         })
         .collect();
@@ -541,15 +707,24 @@ async fn check_graph(pairs: &[Pair], cases: &[(usize, u64)], variable: &str, mod
                     (q, u64::try_from(us * 1000).unwrap(), 200)
                 };
                 let elapsed_us = elapsed_ns / 1000;
-                let (best, plans) = exhaustive(&initial, &paths, out, total);
+                let oracle = exhaustive(initial, &paths, out, total);
+                let (best, plans) = (oracle.best, oracle.count);
                 if performance {
                     records.push(json!({"from":from,"to":to,"total":total,"request":req,"quote":q,
                                         "status":status,"elapsed_ns":elapsed_ns,"best":best.to_string(),"plans":plans}));
+                    if mode == Mode::Asymmetric {
+                        let row = records.last_mut().unwrap();
+                        row["paths"] = json!(paths);
+                        row["best_plan"] = json!(oracle.plan);
+                        row["single"] = json!(oracle.single.map(|(value, index)| {
+                            json!({"path_index":index,"value":value.to_string()})
+                        }));
+                    }
                     if status != 200 {
                         continue;
                     }
                 }
-                let actual = replay(&q, &initial, &paths, out, total);
+                let actual = replay(&q, initial, &paths, out, total);
                 let used = q["routes"].as_array().unwrap().len();
                 assert!((1..=cap).contains(&used));
                 used_all |= used == branches;
@@ -558,7 +733,7 @@ async fn check_graph(pairs: &[Pair], cases: &[(usize, u64)], variable: &str, mod
                 }
                 if performance {
                     records.last_mut().unwrap()["actual"] = json!(actual.to_string());
-                } else if output.is_some() {
+                } else if record {
                     records.push(json!({"snapshot":bank,"request":req,"quote":q,
                                         "best":best.to_string(),"actual":actual.to_string()}));
                 }
@@ -573,6 +748,18 @@ async fn check_graph(pairs: &[Pair], cases: &[(usize, u64)], variable: &str, mod
                     req["kind"]
                 );
                 let quality = &q["quality"];
+                if mode == Mode::Asymmetric {
+                    let row = records.last_mut().unwrap();
+                    row["gap_atoms"] = json!(gap);
+                    row["evaluations"] = quality["allocationSearch"]["evaluations"].clone();
+                    row["gain_vs_single_atoms"] = json!(oracle.single.map(|(single, _)| {
+                        if out {
+                            i128::from(single) - i128::from(actual)
+                        } else {
+                            i128::from(actual) - i128::from(single)
+                        }
+                    }));
+                }
                 let digest = quality["retainedAllocationV2PoolStateSha256"]
                     .as_str()
                     .expect("missing retained V2 state digest");
@@ -626,7 +813,7 @@ async fn check_graph(pairs: &[Pair], cases: &[(usize, u64)], variable: &str, mod
                     if sweep {
                         assert_eq!(
                             q["searchPolicyLimits"]["policyVersion"],
-                            "quote-search-policy/215"
+                            "quote-search-policy/216"
                         );
                         if !performance && total <= 80 {
                             assert_eq!(gap, 0, "from={from} total={total} exact_out={out}");
@@ -668,7 +855,7 @@ async fn check_graph(pairs: &[Pair], cases: &[(usize, u64)], variable: &str, mod
                         assert_eq!((best, actual, used), (40, 40, 3));
                         let (limited_q, elapsed_us) =
                             timed_quote(limited.as_ref().unwrap(), uri, &req).await;
-                        let received = replay(&limited_q, &initial, &paths, out, total);
+                        let received = replay(&limited_q, initial, &paths, out, total);
                         assert!((1..=best).contains(&received));
                         let limited_quality = &limited_q["quality"];
                         let allocation = &limited_quality["allocationSearch"];
@@ -734,18 +921,5 @@ async fn check_graph(pairs: &[Pair], cases: &[(usize, u64)], variable: &str, mod
     if !sweep {
         assert!(used_all, "no quote exercised every shared branch");
     }
-    if performance {
-        let report = performance_report(&records);
-        println!("{report}");
-        if let Some(path) = output {
-            serde_json::to_writer(
-                std::fs::File::create_new(path).unwrap(),
-                &json!({"summary":report,"snapshot":bank,"rows":records}),
-            )
-            .unwrap();
-        }
-        assert_eq!(report["passed"], true, "{report}");
-    } else if let Some(path) = output {
-        serde_json::to_writer(std::fs::File::create_new(path).unwrap(), &records).unwrap();
-    }
+    (bank, records)
 }
