@@ -396,6 +396,9 @@ impl Parser {
         )
         .map_err(scope_error)?;
         source.verify_complete(chain).map_err(scope_error)?;
+        source.estimates = self.scope_timing.restore_estimates(
+            &snapshot.reference, &material.receipt.frame.source.source_id,
+        );
         let mut baseline = scope_timing::Baseline::Current;
         if let Some(base) = self
             .certified
@@ -489,7 +492,7 @@ impl Parser {
             let cancel = Cancellation::new();
             let job = controller.ensure_pool_scope(&cancel, request)?;
             controller.recover(&cancel, &job.id, &mut source)?;
-            Ok::<_, ScopeError>(job.id)
+            Ok::<_, ScopeError>(source.selected)
         });
         tokio::pin!(task);
         loop {
@@ -523,7 +526,6 @@ impl Parser {
                // Final I/O is followed by both real authority and original bank freshness.
                self.check_owner_authority(chain,lease.as_ref()).await?;
                self.validate_applied_stream_publication(chain,&unit.snapshot)?;
-               self.scope_timing.applied_bank(&unit.snapshot.reference, baseline);
                Ok::<_,xone_domain::Error>(())
               }.await;
               if result.is_err(){if let Ok(mut store)=self.stores[&chain.key].lock(){store.mark_uncertain();}}
@@ -531,7 +533,12 @@ impl Parser {
              }
              result=&mut task=>{
               let result=match result {Ok(result)=>result.map_err(scope_error),Err(_)=>Err(err("SCOPE_WORKER_JOIN"))};
-              if let Err(error)=result {
+              if let Ok(Some((kind, elapsed))) = result {
+               let reference = &unit.snapshot.reference;
+               self.scope_timing.record_restore(reference, kind, elapsed);
+               let chosen = if kind == BaselineKind::RecentSnapshot { baseline } else { scope_timing::Baseline::Current };
+               self.scope_timing.applied_bank(reference, chosen);
+              } else if let Err(error)=result {
                // The actor remains held while reopening and reconciling the exact intent.
                if let Some(active)=writer.as_deref_mut(){self.reconcile_scope_writer(chain,active).await?;}
                else {self.reconcile_local_scope(chain)?;}

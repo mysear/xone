@@ -76,6 +76,7 @@ impl ScopeStore for Store {
     }
 }
 struct Source {
+    estimates: BTreeMap<BaselineKind, std::time::Duration>,
     store: Arc<Store>,
     candidates: Vec<BaselineCandidate>,
     data: BTreeMap<String, Vec<u8>>,
@@ -90,6 +91,9 @@ struct Source {
     tail_kind: Option<&'static str>,
 }
 impl RecoverySource for Source {
+    fn estimated_restore(&self, kind: BaselineKind) -> Option<std::time::Duration> {
+        self.estimates.get(&kind).copied()
+    }
     fn start_buffer(&mut self, _: &Cancellation, _: &ScopeJob) -> ScopeResult<StreamBuffer> {
         self.order.push("buffer".into());
         Ok(StreamBuffer {
@@ -279,6 +283,7 @@ fn fixture() -> (
     };
     b.content_hash = baseline_hash(&b);
     let source = Source {
+        estimates: BTreeMap::new(),
         store: store.clone(),
         candidates: vec![b],
         data,
@@ -340,6 +345,38 @@ fn recovery_buffers_restores_and_publishes_the_entire_scope() {
     c.recover(&token, &job.id, &mut source).unwrap();
     assert_eq!(source.order.len(), 6)
 }
+#[test]
+fn measured_recovery_cost_ranks_only_authorized_candidates() {
+    for trusted in [true, false] {
+        let (controller, store, mut source, request, _) = fixture();
+        let token = Cancellation::new();
+        let job = controller.ensure_pool_scope(&token, request).unwrap();
+        let mut faster = source.candidates[0].clone();
+        faster.kind = BaselineKind::CurrentChainState;
+        faster.anchor = job.anchor.clone();
+        if !trusted {
+            faster.source = "untrusted".into();
+        }
+        faster.content_hash = baseline_hash(&faster);
+        source.candidates.push(faster);
+        source.estimates.insert(
+            BaselineKind::HealthyPeer,
+            std::time::Duration::from_millis(20),
+        );
+        source.estimates.insert(
+            BaselineKind::CurrentChainState,
+            std::time::Duration::from_millis(1),
+        );
+        source.tail_events = Some(if trusted { 0 } else { 1 });
+        controller.recover(&token, &job.id, &mut source).unwrap();
+        let state = store.0.lock().unwrap();
+        assert_eq!(
+            state.published.as_ref().unwrap().baseline_hash,
+            source.candidates[usize::from(trusted)].content_hash
+        );
+    }
+}
+
 #[test]
 fn failures_cancellation_and_epoch_changes_never_publish() {
     for kind in ["shard", "hash", "gap", "cancel", "epoch", "publish"] {

@@ -1,6 +1,7 @@
 //! Publication milestones are process-local. A scrape never establishes
 //! readiness, contacts authority, or clones a Bank's account payload.
 use super::*;
+use crate::scope::BaselineKind;
 use std::{fmt::Write, time::Instant};
 
 pub(super) struct Timings {
@@ -39,6 +40,9 @@ struct Milestones {
     overflows: u64,
     last: Option<SnapshotRef>,
     bank: Option<(SnapshotRef, Baseline)>,
+    costs: BTreeMap<BaselineKind, (Instant, Duration)>,
+    cost_source: String,
+    cost_scope: String,
 }
 
 impl Timings {
@@ -61,6 +65,46 @@ impl Timings {
             })
             .collect();
         Self { start, chains }
+    }
+
+    pub(super) fn restore_estimates(
+        &self,
+        reference: &SnapshotRef,
+        source: &str,
+    ) -> BTreeMap<BaselineKind, Duration> {
+        let Some(timing) = self.chains.get(&reference.block.chain_key) else {
+            return BTreeMap::new();
+        };
+        let mut state = timing.lock();
+        if state.cost_source != source || state.cost_scope != reference.scope_hash {
+            state.cost_source = source.to_owned();
+            state.cost_scope = reference.scope_hash.clone();
+            state.costs.clear();
+        }
+        state
+            .costs
+            .retain(|_, (time, _)| time.elapsed() < Duration::from_secs(300));
+        state
+            .costs
+            .iter()
+            .map(|(&kind, &(_, elapsed))| (kind, elapsed))
+            .collect()
+    }
+
+    pub(super) fn record_restore(
+        &self,
+        reference: &SnapshotRef,
+        kind: BaselineKind,
+        cost: Duration,
+    ) {
+        if let Some(timing) = self.chains.get(&reference.block.chain_key) {
+            let mut state = timing.lock();
+            let estimate = state
+                .costs
+                .get(&kind)
+                .map_or(cost, |(_, old)| *old / 2 + cost / 2);
+            state.costs.insert(kind, (Instant::now(), estimate));
+        }
     }
 
     pub(super) fn applied_bank(&self, reference: &SnapshotRef, baseline: Baseline) {

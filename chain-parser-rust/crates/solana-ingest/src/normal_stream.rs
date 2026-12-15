@@ -18,6 +18,9 @@ use std::{collections::VecDeque, ops::Bound::{Excluded, Unbounded}};
 use xone_config::{YellowstoneConfig, YellowstoneSourceConfig};
 use xone_domain::{BlockRef, SnapshotRef};
 
+#[path = "bank_source_order.rs"]
+mod bank_source_order;
+
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct StreamStatus {
     pub phase: String,
@@ -646,6 +649,7 @@ impl Parser {
         let primary = cfg.primary_source();
         let sources: Vec<_> = std::iter::once(&primary).chain(&cfg.failover_sources).collect();
         let mut source_index = 0;
+        let mut order = bank_source_order::SourceOrder::new(sources.len());
         let mut source_failures = 0;
         let mut head_first_source = None;
         let mut replay_peers_exhausted = false;
@@ -674,6 +678,7 @@ impl Parser {
                     try_replay,
                     defer_expired_replay,
                     &mut prewarmed,
+                    (&mut order, source_index),
                 )
                 .await;
             if prewarmed.is_some() && result.as_ref().is_err_and(|e| e.0 == "STREAM_SCOPE_PREWARMED") && !*stop.borrow() {
@@ -735,8 +740,11 @@ impl Parser {
             {
                 // Visit each remaining source at most once during this search.
                 // Returning to the first expired source enables HEAD_FIRST there.
-                head_first_source.get_or_insert(source_index);
-                source_index = (source_index + 1) % sources.len();
+                if head_first_source.is_none() {
+                    order.reset();
+                    head_first_source = Some(source_index);
+                }
+                source_index = order.next(source_index, head_first_source);
                 replay_peers_exhausted = head_first_source == Some(source_index);
                 source_failures = 0;
                 try_replay = true;
@@ -769,7 +777,7 @@ impl Parser {
             if sources.len() > 1 && code.is_some_and(failover_eligible) {
                 source_failures = if was_live { 1 } else { source_failures + 1 };
                 if source_failures >= 2 {
-                    source_index = (source_index + 1) % sources.len();
+                    source_index = order.next(source_index, None);
                     source_failures = 0;
                     try_replay = previous_replay;
                     self.stream_update(&chain.key, |s| {
@@ -866,7 +874,9 @@ impl Parser {
         try_replay: bool,
         defer_expired_replay: bool,
         next_connection: &mut Option<PrewarmedScope>,
+        (order, source_index): (&mut bank_source_order::SourceOrder, usize),
     ) -> Result<()> {
+        let mut first_qualification = Some(std::time::Instant::now());
         let prewarmed = next_connection.take();
         let planned_handoff = prewarmed.is_some();
         let path = crate::wal_segments::configured_wal_path(&self.config, &chain.key);
@@ -2029,6 +2039,13 @@ impl Parser {
                     });
                     if should_rotate {
                         rotation=Some(committed_wal);return Err(err("STREAM_WAL_SEGMENT_ROTATED"));
+                    }
+                    if let Some(start) = first_qualification.take() {
+                        if planned_handoff {
+                            order.reset();
+                        } else {
+                            order.qualified(source_index, start.elapsed());
+                        }
                     }
                     self.observe_published_scope(&chain.key);
                 }

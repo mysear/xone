@@ -119,18 +119,38 @@ fn nonzero_native_bank_tail_requires_same_session_and_real_ancestry() {
     };
     let cancel = Cancellation::new();
     let buffer = source.start_buffer(&cancel, &job).unwrap();
-    let base = source
-        .candidates(&cancel, &job, &job.anchor)
-        .unwrap()
-        .remove(0);
+    let candidates = source.candidates(&cancel, &job, &job.anchor).unwrap();
+    let [base, current] = candidates.as_slice() else {
+        panic!("expected parent and current")
+    };
     assert_eq!(base.anchor.cursor, 1);
-    let rows = source.restore_shard(&cancel, &job, &base, &[key]).unwrap();
+    let rows = source
+        .restore_shard(&cancel, &job, base, std::slice::from_ref(&key))
+        .unwrap();
     let tail = source
-        .align_tail(&cancel, &job, &buffer, &base, &rows)
+        .align_tail(&cancel, &job, &buffer, base, &rows)
         .unwrap();
     assert_eq!(tail.events, 2);
     assert_eq!(tail.to.cursor, 3);
     assert_ne!(tail.accounts[0].data, rows[0].data);
+    assert_eq!(current.kind, BaselineKind::CurrentChainState);
+    let mut limited = job.clone();
+    limited.budget.max_tail_events = 1;
+    let fallback = source.candidates(&cancel, &limited, &job.anchor).unwrap();
+    assert_eq!(fallback.len(), 1);
+    assert_eq!(fallback[0].content_hash, current.content_hash);
+    assert!(source
+        .restore_shard(&cancel, &limited, base, std::slice::from_ref(&key))
+        .is_err());
+    let rows = source
+        .restore_shard(&cancel, &limited, current, &[key])
+        .unwrap();
+    let aligned = source
+        .align_tail(&cancel, &limited, &buffer, current, &rows)
+        .unwrap();
+    assert_eq!(aligned.from, aligned.to);
+    assert_eq!(aligned.events, 0);
+    assert_eq!(aligned.accounts[0].data, tail.accounts[0].data);
     let wrong = receipt(1, "other-session");
     assert!(source
         .set_tail(

@@ -194,12 +194,28 @@ pub struct Api {
     pub tenants: BTreeMap<String, TenantPolicy>,
     pub max_body_bytes: usize,
     pub requests_per_minute: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote_mode_requests_per_minute: Option<QuoteModeLimits>,
     #[serde(default)]
     pub quote_timeout_ms: u64,
     #[serde(default)]
     pub quote_concurrency: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quote_view_budget: Option<QuoteViewBudgetConfig>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuoteModeLimits {
+    pub fast: u64,
+    pub verified: u64,
+}
+
+impl QuoteModeLimits {
+    fn fits(self, total: u64) -> bool {
+        self.fast > 0 && self.verified > 0
+            && self.fast.checked_add(self.verified).is_some_and(|sum| sum <= total)
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -213,6 +229,8 @@ pub struct TenantPolicy {
     pub allowed_modes: Vec<String>,
     pub allowed_verifications: Vec<String>,
     pub quote_requests_per_minute: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote_mode_requests_per_minute: Option<QuoteModeLimits>,
     pub simulation_requests_per_minute: u64,
 }
 
@@ -229,6 +247,7 @@ impl std::fmt::Debug for TenantPolicy {
             .field("allowed_modes", &self.allowed_modes)
             .field("allowed_verifications", &self.allowed_verifications)
             .field("quote_requests_per_minute", &self.quote_requests_per_minute)
+            .field("quote_mode_requests_per_minute", &self.quote_mode_requests_per_minute)
             .field(
                 "simulation_requests_per_minute",
                 &self.simulation_requests_per_minute,
@@ -245,6 +264,11 @@ impl Config {
     fn validate_tenants(&self, expected: &str) -> Result<()> {
         use std::collections::BTreeSet;
         let api = &self.api;
+        if api.quote_mode_requests_per_minute.is_some_and(|limits| {
+            expected != "dex-router" || !limits.fits(api.requests_per_minute)
+        }) {
+            return Err(err("QUOTE_MODE_LIMIT_INVALID"));
+        }
         if api.tenants.is_empty() {
             return Ok(());
         }
@@ -274,6 +298,8 @@ impl Config {
                 || !valid_state_token(&policy.auth_token)
                 || !tokens.insert(&policy.auth_token)
                 || policy.quote_requests_per_minute == 0
+                || policy.quote_mode_requests_per_minute
+                    .is_some_and(|limits| !limits.fits(policy.quote_requests_per_minute))
                 || policy.simulation_requests_per_minute == 0
                 || !allowed(&policy.allowed_chains, |v| chains.contains(v))
                 || !sources(&policy.allowed_sources)

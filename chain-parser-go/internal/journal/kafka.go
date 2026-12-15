@@ -126,6 +126,12 @@ func (k *Kafka) Publish(ctx context.Context, unit Unit, beforeCommit func(contex
 	return k.PublishWithCheckpoint(ctx, unit, nil, beforeCommit)
 }
 func (k *Kafka) PublishWithCheckpoint(ctx context.Context, unit Unit, notice *CheckpointNotice, beforeCommit func(context.Context) error) (Cursor, error) {
+	return k.PublishWithRecoveryPolicy(ctx, unit, notice, "", beforeCommit)
+}
+
+// The optional policy travels with the closing frame. It cannot change the
+// canonical Unit, the prepared transaction's identity or any reader offset.
+func (k *Kafka) PublishWithRecoveryPolicy(ctx context.Context, unit Unit, notice *CheckpointNotice, policy string, beforeCommit func(context.Context) error) (Cursor, error) {
 	if k.sealed {
 		return Cursor{}, errors.New("KAFKA_SESSION_SEALED")
 	}
@@ -161,6 +167,9 @@ func (k *Kafka) PublishWithCheckpoint(ctx context.Context, unit Unit, notice *Ch
 			return Cursor{}, errors.New("CHECKPOINT_DECLARATION_INVALID")
 		}
 		records[0].Headers = []kgo.RecordHeader{{Key: checkpointHeader, Value: value}}
+	}
+	if policy != "" {
+		records[len(records)-1].Headers = []kgo.RecordHeader{{Key: recoveryHeader, Value: []byte(frames[0].PayloadSHA256 + policy)}}
 	}
 	results := k.client.ProduceSync(ctx, records...)
 	if results.FirstErr() != nil {
@@ -301,7 +310,18 @@ type TailMatch struct {
 	Cursor Cursor
 }
 
+// RecoveryEvidence holds the exact committed protobuf, never a re-encoding.
+// Only the last complete policy-bound Unit is retained for takeover.
+type RecoveryEvidence struct {
+	Policy        string
+	TopicID       string
+	Position      UnitPosition
+	Payload       []byte
+	PayloadSHA256 string
+}
+
 type RecoveryTail struct {
+	Evidence     RecoveryEvidence
 	Latest       *Unit
 	Cursor       Cursor
 	Prepared     *TailMatch
@@ -318,31 +338,52 @@ func (k *Kafka) TailWithSequence(ctx context.Context, sequence uint64) (*Unit, C
 // ReadRecoveryTail also distinguishes verified empty prefixes from an empty
 // bounded window whose prefix is no longer retained.
 func (k *Kafka) ReadRecoveryTail(ctx context.Context, sequence uint64) (RecoveryTail, error) {
+	return k.ReadBoundRecoveryTail(ctx, sequence, nil)
+}
+
+const recoveryHeader = "XONE_EVM_RECOVERY_V1"
+
+func recoveryPolicy(record *kgo.Record, digest string) string {
+	var policy string
+	for _, header := range record.Headers {
+		if header.Key != recoveryHeader {
+			continue
+		}
+		if policy != "" || len(header.Value) != 128 || string(header.Value[:64]) != digest {
+			return ""
+		}
+		policy = string(header.Value[64:])
+	}
+	return policy
+}
+
+func (k *Kafka) ReadBoundRecoveryTail(ctx context.Context, sequence uint64, anchor *TailAnchor) (RecoveryTail, error) {
 	var match *TailMatch
 	var start int64
-	latest, cursor, err := k.tail(ctx, func(unit *Unit, position UnitPosition) error {
+	var evidence RecoveryEvidence
+	latest, cursor, err := k.tailPayloads(ctx, func(unit *Unit, position UnitPosition, _ []byte, _ string) error {
 		if unit.Snapshot.Reference.JournalSeq != sequence {
 			return nil
 		}
 		match = &TailMatch{Unit: *unit, Cursor: position.Cursor}
 		return nil
-	}, &start, nil)
+	}, &start, anchor, true, &evidence)
 	if err != nil {
 		return RecoveryTail{}, err
 	}
-	return RecoveryTail{Latest: latest, Cursor: cursor, Prepared: match, FullyExpired: latest == nil && start > 0}, nil
+	return RecoveryTail{Evidence: evidence, Latest: latest, Cursor: cursor, Prepared: match, FullyExpired: latest == nil && start > 0}, nil
 }
 
 func (k *Kafka) tail(ctx context.Context, observe func(*Unit, UnitPosition) error, windowStart *int64, anchor *TailAnchor) (*Unit, Cursor, error) {
 	if observe == nil {
-		return k.tailPayloads(ctx, nil, windowStart, anchor, false)
+		return k.tailPayloads(ctx, nil, windowStart, anchor, false, nil)
 	}
 	return k.tailPayloads(ctx, func(unit *Unit, position UnitPosition, _ []byte, _ string) error {
 		return observe(unit, position)
-	}, windowStart, anchor, false)
+	}, windowStart, anchor, false, nil)
 }
 
-func (k *Kafka) tailPayloads(ctx context.Context, observe func(*Unit, UnitPosition, []byte, string) error, windowStart *int64, anchor *TailAnchor, transactional bool) (*Unit, Cursor, error) {
+func (k *Kafka) tailPayloads(ctx context.Context, observe func(*Unit, UnitPosition, []byte, string) error, windowStart *int64, anchor *TailAnchor, transactional bool, evidence *RecoveryEvidence) (*Unit, Cursor, error) {
 	leader, e := k.leader(ctx)
 	if e != nil {
 		return nil, Cursor{}, e
@@ -454,6 +495,13 @@ func (k *Kafka) tailPayloads(ctx context.Context, observe func(*Unit, UnitPositi
 					return nil, Cursor{}, err
 				}
 				latest = unit
+				if evidence != nil {
+					*evidence = RecoveryEvidence{}
+					if policy := recoveryPolicy(record, frame.PayloadSHA256); policy != "" {
+						// Push transferred the backing storage when it reset.
+						*evidence = RecoveryEvidence{Policy: policy, TopicID: k.TopicID(), Position: position, Payload: payload, PayloadSHA256: frame.PayloadSHA256}
+					}
+				}
 				if observe != nil {
 					if err := observe(unit, position, payload, frame.PayloadSHA256); err != nil {
 						return nil, Cursor{}, err

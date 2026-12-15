@@ -1,3 +1,4 @@
+use super::quote_metrics::Mode;
 use super::*;
 use sha2::{Digest, Sha256};
 use xone_config::TenantPolicy;
@@ -13,15 +14,52 @@ pub(super) enum Bucket {
 pub(super) struct Quotas {
     admin: Counters,
     tenants: BTreeMap<[u8; 32], (String, Counters)>,
+    process_modes: Mutex<Window>,
 }
 
 // Only configured principals occupy memory. Cloned API handles share the
 // counters, but unrelated tenants never wait for the same lock.
-type Counters = [Mutex<(u64, u64)>; 4];
+type Counters = [Mutex<Window>; 4];
+
+#[derive(Default)]
+pub(super) struct Window {
+    minute: u64,
+    used: u64,
+    fast: u64,
+    verified: u64,
+}
+
+impl Window {
+    fn reset(&mut self, minute: u64) {
+        if self.minute != minute {
+            *self = Self {
+                minute,
+                ..Self::default()
+            };
+        }
+    }
+
+    fn full(&self, mode: Mode, limits: xone_config::QuoteModeLimits) -> bool {
+        match mode {
+            Mode::Fast => self.fast >= limits.fast,
+            Mode::Verified => self.verified >= limits.verified,
+            Mode::Invalid => false,
+        }
+    }
+
+    fn record(&mut self, mode: Mode) {
+        match mode {
+            Mode::Fast => self.fast += 1,
+            Mode::Verified => self.verified += 1,
+            Mode::Invalid => {}
+        }
+    }
+}
 
 impl Quotas {
     pub(super) fn new(config: &ConfigSnapshot) -> Self {
         Self {
+            process_modes: Mutex::default(),
             admin: Counters::default(),
             tenants: config
                 .config
@@ -142,7 +180,7 @@ impl Admission<'_> {
 }
 
 impl Api {
-    fn principal(&self, headers: &HeaderMap) -> Result<Admission<'_>> {
+    pub(super) fn principal(&self, headers: &HeaderMap) -> Result<Admission<'_>> {
         let tenants = &self.config.config.api.tenants;
         if self.config.token.is_empty() && tenants.is_empty() {
             return Ok(Admission::Admin);
@@ -208,6 +246,15 @@ impl Api {
         principal: Admission<'_>,
         bucket: Bucket,
     ) -> std::result::Result<(), HttpError> {
+        self.charge_with_mode(principal, bucket, None)
+    }
+
+    pub(super) fn charge_with_mode(
+        &self,
+        principal: Admission<'_>,
+        bucket: Bucket,
+        mode: Option<Mode>,
+    ) -> std::result::Result<(), HttpError> {
         let (counters, limit) = match principal {
             Admission::Admin => (
                 &self.quotas.admin,
@@ -227,19 +274,46 @@ impl Api {
         let mut rate = counters[bucket as usize]
             .lock()
             .map_err(|_| failure(err("RATE_LOCK")))?;
+        // Always acquire the principal first. Check every applicable limit
+        // before consuming any quota, including the shared legacy allowance.
+        let process_limits = self.config.config.api.quote_mode_requests_per_minute;
+        let mut process = mode
+            .zip(process_limits)
+            .map(|(mode, limits)| {
+                self.quotas
+                    .process_modes
+                    .lock()
+                    .map(|window| (window, mode, limits))
+                    .map_err(|_| failure(err("RATE_LOCK")))
+            })
+            .transpose()?;
         let now = now_ms();
         let window = now / RATE_WINDOW_MS;
-        if rate.0 != window {
-            *rate = (window, 0);
-        }
-        if rate.1 >= limit {
+        rate.reset(window);
+        let tenant_full = match principal {
+            Admission::Admin => false,
+            Admission::Tenant(_, policy) => mode
+                .zip(policy.quote_mode_requests_per_minute)
+                .is_some_and(|(mode, limits)| rate.full(mode, limits)),
+        };
+        let process_full = process.as_mut().is_some_and(|(counter, mode, limits)| {
+            counter.reset(window);
+            counter.full(*mode, *limits)
+        });
+        if rate.used >= limit || tenant_full || process_full {
             self.metrics.rate_limited.fetch_add(1, Ordering::Relaxed);
             return Err(HttpError {
                 quota_retry_after_secs: Some(quota_retry_after_secs(now)),
                 ..failure(err("RATE_LIMITED"))
             });
         }
-        rate.1 += 1;
+        rate.used += 1;
+        if let Some(mode) = mode {
+            rate.record(mode);
+        }
+        if let Some((mut counter, mode, _)) = process {
+            counter.record(mode);
+        }
         Ok(())
     }
 }

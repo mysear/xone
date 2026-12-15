@@ -75,7 +75,7 @@ func (r *Reader) ObserveTailPayloads(ctx context.Context, observe func(*Unit, Un
 	unit, _, err := r.k.tailPayloads(ctx, func(unit *Unit, position UnitPosition, payload []byte, sha string) error {
 		latest = position
 		return observe(unit, position, payload, sha)
-	}, &start, nil, true)
+	}, &start, nil, true, nil)
 	return unit, latest, start, err
 }
 

@@ -328,8 +328,15 @@ func (a *Adapter) ReadState(ctx context.Context, tag string, complete bool) (dom
 // read, or -1 for a successful read or a failure outside an individual pool.
 // Keep diagnostics separate from the original error (including sentinels).
 func (a *Adapter) ReadBaselineState(ctx context.Context, tag string) (domain.BlockRef, []domain.Pool, int, error) {
+	return a.ReadBaselineStateFrom(ctx, tag, nil)
+}
+
+// The committed-state option is evaluated only after acquiring the native
+// block, receipt and origin witnesses. It must match this exact block. All
+// post-state validation and canonical rechecks remain mandatory.
+func (a *Adapter) ReadBaselineStateFrom(ctx context.Context, tag string, committed func(context.Context, domain.BlockRef) []domain.Pool) (domain.BlockRef, []domain.Pool, int, error) {
 	failed := -1
-	b, p, _, err := a.readState(ctx, tag, false, nil, &failed)
+	b, p, _, err := a.readStateFrom(ctx, tag, false, nil, &failed, committed)
 	return b, p, failed, err
 }
 
@@ -397,6 +404,10 @@ func (a *Adapter) ReadCommittedReceipts(ctx context.Context, expected domain.Blo
 }
 
 func (a *Adapter) readState(ctx context.Context, tag string, completeBlock bool, stateRoot *string, failedPool *int) (domain.BlockRef, []domain.Pool, domain.FactBlock, error) {
+	return a.readStateFrom(ctx, tag, completeBlock, stateRoot, failedPool, nil)
+}
+
+func (a *Adapter) readStateFrom(ctx context.Context, tag string, completeBlock bool, stateRoot *string, failedPool *int, committed func(context.Context, domain.BlockRef) []domain.Pool) (domain.BlockRef, []domain.Pool, domain.FactBlock, error) {
 	ctx, cancel := context.WithTimeout(ctx, a.Client.HTTP.Timeout)
 	defer cancel()
 	b, e := a.readBlock(ctx, tag, true)
@@ -439,7 +450,28 @@ func (a *Adapter) readState(ctx context.Context, tag string, completeBlock bool,
 			return ref, nil, domain.FactBlock{}, e
 		}
 	}
-	pools, index, stateErr := a.readPoolsAt(ctx, b, ref)
+	var pools []domain.Pool
+	if committed != nil {
+		pools = committed(ctx, ref)
+	}
+	index := -1
+	var stateErr error
+	if pools == nil {
+		pools, index, stateErr = a.readPoolsAt(ctx, b, ref)
+	} else if b.nativeSession != nil {
+		if _, err := a.nativeStateReader(ctx, b); err != nil {
+			return ref, nil, domain.FactBlock{}, err
+		}
+		for _, pool := range pools {
+			raw, err := json.Marshal(pool)
+			if err != nil {
+				return ref, nil, domain.FactBlock{}, err
+			}
+			if err := b.nativeSession.retainPool(raw); err != nil {
+				return ref, nil, domain.FactBlock{}, err
+			}
+		}
+	}
 	if stateErr != nil && !errors.Is(stateErr, ErrV3PoolUninitialized) {
 		if failedPool != nil {
 			*failedPool = index

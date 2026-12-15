@@ -7,6 +7,23 @@ import (
 	"testing"
 )
 
+func TestRecoveryPolicyMustBindExactlyOneCommittedDigest(t *testing.T) {
+	digest, policy := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	record := &kgo.Record{}
+	if recoveryPolicy(record, digest) != "" {
+		t.Fatal("legacy unit carried policy")
+	}
+	header := kgo.RecordHeader{Key: recoveryHeader, Value: []byte(digest + policy)}
+	record.Headers = []kgo.RecordHeader{header}
+	if recoveryPolicy(record, digest) != policy || recoveryPolicy(record, policy) != "" {
+		t.Fatal("wrong unit binding")
+	}
+	record.Headers = append(record.Headers, header)
+	if recoveryPolicy(record, digest) != "" {
+		t.Fatal("duplicate policy accepted")
+	}
+}
+
 func TestNoticeRequiresSameEraAndEarlierOffset(t *testing.T) {
 	old := fixture(t).Reference
 	next := old

@@ -39,7 +39,29 @@ pub(super) async fn quote(
     headers: HeaderMap,
     body: Bytes,
 ) -> std::result::Result<Json<Value>, HttpError> {
-    let admission = begin_quote(&api, &headers)?;
+    quote_metrics::respond(
+        &api,
+        &headers,
+        &body,
+        "INVALID_REQUEST",
+        |r: &Candidate| {
+            (
+                &r.chain_key,
+                &r.mode,
+                &r.verification,
+                r.constraints.as_ref(),
+            )
+        },
+        |request, admission| dispatch(&api, request, admission),
+    )
+    .await
+}
+
+async fn dispatch(
+    api: &Api,
+    request: Candidate,
+    admission: Admission<'_>,
+) -> std::result::Result<Json<Value>, HttpError> {
     let Candidate {
         mode,
         chain_key,
@@ -52,7 +74,7 @@ pub(super) async fn quote(
         state_policy,
         constraints,
         amounts,
-    } = serde_json::from_slice(&body).map_err(|_| failure(err("INVALID_REQUEST")))?;
+    } = request;
     // Never fall through to the addressless estimate branch on this endpoint.
     for address in [&caller, &recipient] {
         if address.trim().is_empty() {
@@ -80,7 +102,7 @@ pub(super) async fn quote(
                 state_policy,
                 constraints,
             };
-            respond_exact_in(&api, request, admission).await
+            respond_exact_in(api, request, admission).await
         }
         (
             "EXACT_OUT",
@@ -103,7 +125,7 @@ pub(super) async fn quote(
                 state_policy,
                 constraints,
             };
-            exact_out::respond_exact_out(&api, request, admission).await
+            exact_out::respond_exact_out(api, request, admission).await
         }
         _ => Err(failure(err("INVALID_REQUEST"))),
     }

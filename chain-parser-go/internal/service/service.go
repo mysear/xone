@@ -380,6 +380,7 @@ func (s *Service) reanchorScopeAt(ctx context.Context, chain config.Chain, fork 
 func (s *Service) reanchorAttempt(parent context.Context, chain config.Chain, fork bool, requested []string, fixed *domain.BlockRef, attempt *baselineAttempt) (result error) {
 	ctx, cancel := attempt.limit(parent)
 	defer cancel()
+	attempt.recoveredFrom = ""
 	var blocked *config.PoolConfig
 	defer func() {
 		if !attempt.publishing && attempt.check(parent) == errBaselineAttemptBudget {
@@ -427,6 +428,7 @@ func (s *Service) reanchorAttempt(parent context.Context, chain config.Chain, fo
 		anchorTag = fmt.Sprintf("0x%x", fixed.Number)
 	}
 	var selection *RuntimeScopeSelection
+	currentHeadRequest := fixed == nil && len(requested) == 0
 	if len(chain.Pools) == 0 && s.source == nil {
 		s.setScopeTarget(chain.Key, 0)
 		head, err := s.observeChainHeader(ctx, chain, anchorTag)
@@ -498,6 +500,7 @@ func (s *Service) reanchorAttempt(parent context.Context, chain config.Chain, fo
 		}
 	}
 	var snapshot domain.Snapshot
+	var digest string
 	var sample *baselineSample
 	if s.source != nil {
 		var e error
@@ -554,7 +557,35 @@ func (s *Service) reanchorAttempt(parent context.Context, chain config.Chain, fo
 				}
 			}()
 		}
-		block, pools, failedPool, e := a.ReadBaselineState(stateCtx, anchorTag)
+		var committed func(context.Context, domain.BlockRef) []domain.Pool
+		var chosen *committedBaseline
+		raw := s.rawSources[chain.Key]
+		if w := s.session(chain.Key); w != nil {
+			digest, err = recoveryDigest(chain)
+			if err != nil {
+				return err
+			}
+			candidate := w.recovery
+			w.recovery = nil
+			if candidate != nil && w.takeover && !fork && currentHeadRequest && !revoked &&
+				w.reorgUnresolved == "" && !store.ReorgPending() && s.rawMaintenance == nil &&
+				(raw == nil || int64(len(candidate.evidence.Payload)) <= raw.archive.Limits().MaxRecordBytes) {
+				committed = func(read context.Context, ref domain.BlockRef) []domain.Pool {
+					if !candidate.available(read, chain, ref, digest, s.cfg.Config.MaxBaselineAgeMS(chain.Key), a.Client.MaxBytes, sample) {
+						return nil
+					}
+					chosen = candidate
+					attempt.recoveredFrom = "RECENT_VERIFIED_SNAPSHOT"
+					if candidate.standby {
+						attempt.recoveredFrom = "STANDBY_CHECKPOINT_AND_KAFKA"
+					}
+					// The provider supplied witnesses, not the complete pool read.
+					sample = nil
+					return candidate.snapshot.Pools
+				}
+			}
+		}
+		block, pools, failedPool, e := a.ReadBaselineStateFrom(stateCtx, anchorTag, committed)
 		if e != nil {
 			if failedPool >= 0 {
 				blocked = &chain.Pools[failedPool]
@@ -566,6 +597,16 @@ func (s *Service) reanchorAttempt(parent context.Context, chain config.Chain, fo
 		}
 		if fixed != nil && block != *fixed {
 			return ingest.ErrFactoryStale
+		}
+		if chosen != nil && raw != nil {
+			receipt, err := chosen.retain(raw)
+			if err != nil {
+				return errors.Join(rpc.ErrRecordingFailed, err)
+			}
+			s.log.Event("info", "baseline_unit_archived", map[string]any{
+				"chain_key": chain.Key, "journal_seq": chosen.snapshot.Reference.JournalSeq, "raw_id": receipt.ID,
+				"source": receipt.Owner.ProviderID, "payload_sha256": receipt.Digest, "bytes": receipt.Bytes,
+			})
 		}
 		if old.Block.ChainKey == block.ChainKey && old.Block.Hash == block.Hash && old.Block != block {
 			return errors.New("BASELINE_BLOCK_METADATA_CONFLICT")
@@ -667,6 +708,9 @@ func (s *Service) reanchorAttempt(parent context.Context, chain config.Chain, fo
 	}
 	if e := s.bindParliaSnapshot(ctx, &snapshot); e != nil {
 		return e
+	}
+	if w := s.session(chain.Key); w != nil && s.source == nil {
+		w.policy = scopePolicy{ref: snapshot.Reference, digest: digest}
 	}
 	if e := s.publishRecoveredScope(ctx, owner, attempt, chain, snapshot, buffer, old, selection); e != nil {
 		return e

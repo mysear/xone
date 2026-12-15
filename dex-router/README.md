@@ -131,11 +131,16 @@ ExactIn、ExactOut 和免地址估算都在 `quality.budgetReasons` 列出本次
 | `allowed_modes` | 允许的金额方向，取值为 `EXACT_IN`、`EXACT_OUT` |
 | `allowed_verifications` | 允许的验证级别，取值为 `FAST`、`VERIFIED` |
 | `quote_requests_per_minute` | 报价、免地址估算、链和池查询共用的每分钟请求数 |
+| `quote_mode_requests_per_minute` | 可选的 FAST 与 VERIFIED 分项上限，两个正整数之和不超过本租户的报价总额 |
 | `simulation_requests_per_minute` | `simulate` 与 `build` 共用的每分钟请求数，构建可能触发完整仿真 |
 
 计数按 Router 实例和租户独立维护，每分钟重置。统一报价与旧版接口共用额度，缓存命中也计数。一个租户用完仿真额度后，仍可在自己的报价额度内请求报价。链和池查询只展示符合租户策略的视图。内部管理、交易准备、签名与提交接口不向报价租户开放。
 
 管理端的普通请求、仿真与构建、内部接口分别使用独立计数，私有副本的检查点和证据查询另行计数。各自的每分钟上限均为 `api.requests_per_minute`。管理端的 `/v1/chains` 和 `/v1/quote-options` 延续原有免计数行为。公开健康检查和指标不受租户配额影响。
+
+可在 `api` 或 `api.tenants.<租户名>` 中加入 `"quote_mode_requests_per_minute": {"fast": 90, "verified": 30}`。前者约束本实例所有身份的报价量，两个值之和不超过 `api.requests_per_minute`，后者只约束本租户。两层可分别启用，缺省保留各自原有共享配额。两层均配置时须同时满足两层和原有总额。分项超限返回 429 和 `Retry-After`，不扣其他额度。目录查询和无法解析的请求仍可能用完身份的总额，分项上限不保证最低吞吐量。
+
+`/metrics` 的 `xone_quote_mode_requests_total` 按 `verification` 统计进入三个报价处理器并通过身份验证的请求。免地址估算计入 FAST，无法按请求结构解码或无法识别验证级别时计入 INVALID。按同一个 `verification` 汇总 `xone_quote_mode_results_total`，用 `result="success"` 的增量除以全部结果增量得到完成请求的业务成功率。VERIFIED 仅在同级验证成功时计入成功。限流、取消、过期状态、无路径、验证错误等单列，原有请求、成功和失败计数仅统计通过限流的请求。总耗时直方图 `xone_quote_mode_duration_seconds` 从 HTTP 处理器收到已缓冲的请求体开始，到返回结果或取消为止。
 
 新请求会在访问缓存前校验策略。用报价编号构建或仿真时，原报价和当前视图的来源都须获准。无效凭据返回 HTTP 401，已认证但不允许的操作返回 HTTP 403 和 `TENANT_POLICY_DENIED`。没有指定链的池查询只在可见视图中查找和判断重名。
 

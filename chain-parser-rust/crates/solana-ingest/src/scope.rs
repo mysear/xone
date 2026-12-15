@@ -284,6 +284,11 @@ pub struct Publication {
 /// align_tail returns the complete final scope, not partial deltas. release_buffer
 /// releases the attempt handle, never committed generation's durable journal.
 pub trait RecoverySource {
+    /// Estimates rank otherwise eligible candidates only. Unknown costs receive
+    /// one opportunity to collect a sample, in the configured kind order.
+    fn estimated_restore(&self, _kind: BaselineKind) -> Option<std::time::Duration> {
+        None
+    }
     fn start_buffer(&mut self, cancel: &Cancellation, job: &ScopeJob) -> ScopeResult<StreamBuffer>;
     fn fix_anchor(
         &mut self,
@@ -538,7 +543,9 @@ impl ScopeController {
         };
         require_scope_fresh(j, (self.now)())?;
         let candidates = source.candidates(cancel, j, &anchor)?;
-        let mut baseline = select_scope_baseline(j, &candidates, &self.config, (self.now)())?;
+        let mut baseline = select_estimated(j, &candidates, &self.config, (self.now)(), |kind| {
+            source.estimated_restore(kind)
+        })?;
         j.baseline_hash = baseline.content_hash.clone();
         j.cursor = baseline.anchor.cursor;
         if buffer.first_cursor.saturating_sub(baseline.anchor.cursor) > 1 {
@@ -549,8 +556,10 @@ impl ScopeController {
                 })
                 .cloned()
                 .collect();
-            baseline = select_scope_baseline(j, &available, &self.config, (self.now)())
-                .map_err(|_| ScopeError::HeadFirst)?;
+            baseline = select_estimated(j, &available, &self.config, (self.now)(), |kind| {
+                source.estimated_restore(kind)
+            })
+            .map_err(|_| ScopeError::HeadFirst)?;
             j.baseline_hash = baseline.content_hash.clone();
             j.cursor = baseline.anchor.cursor;
         }
@@ -752,6 +761,16 @@ pub fn select_scope_baseline(
     config: &ScopeConfig,
     now: u64,
 ) -> ScopeResult<BaselineCandidate> {
+    select_estimated(j, candidates, config, now, |_| None)
+}
+
+fn select_estimated(
+    j: &ScopeJob,
+    candidates: &[BaselineCandidate],
+    config: &ScopeConfig,
+    now: u64,
+    estimate: impl Fn(BaselineKind) -> Option<std::time::Duration>,
+) -> ScopeResult<BaselineCandidate> {
     let mut best: Option<&BaselineCandidate> = None;
     let mut insufficient = false;
     for b in candidates {
@@ -789,7 +808,7 @@ pub fn select_scope_baseline(
             continue;
         }
         if best.is_none_or(|old| {
-            b.kind < old.kind
+            (estimate(b.kind), b.kind) < (estimate(old.kind), old.kind)
                 || (b.kind == old.kind
                     && (b.anchor.cursor > old.anchor.cursor
                         || (b.anchor.cursor == old.anchor.cursor

@@ -7,6 +7,7 @@ use crate::{
     stream::{CapturedFrame, CommittedBank},
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
 use xone_config::{Chain, YellowstoneConfig};
 use xone_domain::{err, Result, Snapshot};
 
@@ -22,6 +23,9 @@ struct VerifiedTail {
     bytes: u64,
 }
 pub struct ManifestRecoverySource {
+    pub(crate) estimates: BTreeMap<BaselineKind, Duration>,
+    started: Option<Instant>,
+    pub(crate) selected: Option<(BaselineKind, Duration)>,
     tail: Option<VerifiedTail>,
     source_session: crate::stream::SourceSession,
     wal_generation: u64,
@@ -100,6 +104,9 @@ impl ManifestRecoverySource {
             );
         }
         Ok(Self {
+            estimates: BTreeMap::new(),
+            started: None,
+            selected: None,
             tail: None,
             source_session: receipt.frame.source.clone(),
             wal_generation: receipt.wal_generation,
@@ -187,6 +194,34 @@ impl ManifestRecoverySource {
     pub fn anchor(&self) -> ScopeAnchor {
         self.anchor.clone()
     }
+    fn image(
+        &self,
+        j: &ScopeJob,
+        b: &BaselineCandidate,
+    ) -> ScopeResult<&BTreeMap<String, ScopeAccount>> {
+        if b.fence != j.fence
+            || b.source != self.source
+            || b.content_hash != baseline_hash(b)
+            || b.dependencies != j.dependencies
+            || b.pool_ids != j.pool_ids
+        {
+            return Err(ScopeError::Data);
+        }
+        match b.kind {
+            BaselineKind::CurrentChainState if b.anchor == self.anchor => Ok(&self.accounts),
+            BaselineKind::RecentSnapshot => self
+                .tail
+                .as_ref()
+                .filter(|t| {
+                    t.anchor == b.anchor
+                        && t.events <= j.budget.max_tail_events
+                        && t.bytes <= j.budget.max_tail_bytes
+                })
+                .map(|t| &t.accounts)
+                .ok_or(ScopeError::HeadFirst),
+            _ => Err(ScopeError::Data),
+        }
+    }
     pub fn dependencies(&self) -> BTreeMap<String, ScopeDependency> {
         self.accounts
             .iter()
@@ -273,6 +308,9 @@ impl ManifestRecoverySource {
     }
 }
 impl RecoverySource for ManifestRecoverySource {
+    fn estimated_restore(&self, kind: BaselineKind) -> Option<Duration> {
+        self.estimates.get(&kind).copied()
+    }
     fn start_buffer(&mut self, c: &Cancellation, j: &ScopeJob) -> ScopeResult<StreamBuffer> {
         self.check(c, j)?;
         Ok(self.buffer.clone())
@@ -299,27 +337,47 @@ impl RecoverySource for ManifestRecoverySource {
         if *a != self.anchor {
             return Err(ScopeError::Data);
         }
-        let baseline_anchor = self.tail.as_ref().map_or(&self.anchor, |t| &t.anchor);
-        let baseline_accounts = self.tail.as_ref().map_or(&self.accounts, |t| &t.accounts);
-        let mut b = BaselineCandidate {
-            fence: j.fence.clone(),
-            anchor: baseline_anchor.clone(),
-            source: self.source.clone(),
-            kind: if self.tail.is_some() {
-                BaselineKind::RecentSnapshot
-            } else {
-                BaselineKind::CurrentChainState
-            },
-            pool_ids: j.pool_ids.clone(),
-            dependencies: j.dependencies.clone(),
-            account_hashes: baseline_accounts
-                .iter()
-                .map(|(k, a)| (k.clone(), account_hash(&a.data)))
-                .collect(),
-            content_hash: String::new(),
+        let candidate = |kind, anchor: &ScopeAnchor, accounts: &BTreeMap<String, ScopeAccount>| {
+            let mut b = BaselineCandidate {
+                fence: j.fence.clone(),
+                anchor: anchor.clone(),
+                source: self.source.clone(),
+                kind,
+                pool_ids: j.pool_ids.clone(),
+                dependencies: j.dependencies.clone(),
+                account_hashes: accounts
+                    .iter()
+                    .map(|(k, a)| (k.clone(), account_hash(&a.data)))
+                    .collect(),
+                content_hash: String::new(),
+            };
+            b.content_hash = baseline_hash(&b);
+            b
         };
-        b.content_hash = baseline_hash(&b);
-        Ok(vec![b])
+        // These are immutable, already certified images. Eliminate an
+        // unaffordable predecessor before any recovery checkpoint is written.
+        let mut candidates = Vec::with_capacity(2);
+        if let Some(tail) = self.tail.as_ref().filter(|t| {
+            t.events <= j.budget.max_tail_events
+                && t.bytes <= j.budget.max_tail_bytes
+                && j.dependencies.iter().all(|d| {
+                    t.accounts
+                        .get(&d.id)
+                        .is_some_and(|a| a.data.len() as u64 <= d.max_bytes)
+                })
+        }) {
+            candidates.push(candidate(
+                BaselineKind::RecentSnapshot,
+                &tail.anchor,
+                &tail.accounts,
+            ));
+        }
+        candidates.push(candidate(
+            BaselineKind::CurrentChainState,
+            &self.anchor,
+            &self.accounts,
+        ));
+        Ok(candidates)
     }
     fn restore_shard(
         &mut self,
@@ -332,15 +390,8 @@ impl RecoverySource for ManifestRecoverySource {
         if ids.len() as u64 > self.max_shard || ids.len() as u64 > j.budget.shard_accounts {
             return Err(ScopeError::Budget);
         }
-        let baseline_anchor = self.tail.as_ref().map_or(&self.anchor, |t| &t.anchor);
-        let baseline_accounts = self.tail.as_ref().map_or(&self.accounts, |t| &t.accounts);
-        if b.anchor != *baseline_anchor
-            || b.fence != j.fence
-            || b.source != self.source
-            || b.content_hash != baseline_hash(b)
-        {
-            return Err(ScopeError::Data);
-        }
+        self.started.get_or_insert_with(Instant::now);
+        let baseline_accounts = self.image(j, b)?;
         let mut seen = BTreeSet::new();
         ids.iter()
             .map(|id| {
@@ -364,13 +415,8 @@ impl RecoverySource for ManifestRecoverySource {
         accounts: &[ScopeAccount],
     ) -> ScopeResult<ScopeTail> {
         self.check(c, j)?;
-        let baseline_anchor = self.tail.as_ref().map_or(&self.anchor, |t| &t.anchor);
-        let baseline_accounts = self.tail.as_ref().map_or(&self.accounts, |t| &t.accounts);
-        if buffer.id != self.buffer.id
-            || b.anchor != *baseline_anchor
-            || b.content_hash != baseline_hash(b)
-            || accounts.len() != self.accounts.len()
-        {
+        let baseline_accounts = self.image(j, b)?;
+        if buffer.id != self.buffer.id || accounts.len() != self.accounts.len() {
             return Err(ScopeError::HeadFirst);
         }
         let mut seen = BTreeSet::new();
@@ -385,18 +431,24 @@ impl RecoverySource for ManifestRecoverySource {
             }
             bytes += a.data.len() as u64;
         }
-        Ok(ScopeTail {
-            from: baseline_anchor.clone(),
+        let prior = self
+            .tail
+            .as_ref()
+            .filter(|_| b.kind == BaselineKind::RecentSnapshot);
+        let tail = ScopeTail {
+            from: b.anchor.clone(),
             to: self.anchor.clone(),
             complete: true,
-            events: self.tail.as_ref().map_or(0, |t| t.events),
-            bytes: self.tail.as_ref().map_or(bytes, |t| t.bytes),
-            accounts: if self.tail.is_some() {
+            events: prior.map_or(0, |t| t.events),
+            bytes: prior.map_or(bytes, |t| t.bytes),
+            accounts: if prior.is_some() {
                 self.accounts.values().cloned().collect()
             } else {
                 accounts.to_vec()
             },
-        })
+        };
+        self.selected = self.started.take().map(|start| (b.kind, start.elapsed()));
+        Ok(tail)
     }
     fn release_buffer(&mut self, b: &StreamBuffer) -> ScopeResult<()> {
         if b.id != self.buffer.id {

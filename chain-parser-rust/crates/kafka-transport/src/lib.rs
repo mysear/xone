@@ -465,6 +465,13 @@ fn validate_topic<C: rdkafka::client::ClientContext>(
     }
     Ok(())
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplayAnchor {
+    Checkpoint,
+    Baseline,
+    Reorg,
+}
+
 pub struct Reader {
     consumer: BaseConsumer,
     topic: String,
@@ -476,6 +483,7 @@ pub struct Reader {
     max_tail: i64,
     fence: ReaderFence,
     position: Option<UnitPosition>,
+    startup_tail: Option<(ReplayAnchor, u64, u64)>,
 }
 
 enum ReaderFence {
@@ -723,6 +731,10 @@ impl Reader {
             next_offset: cursor.offset,
             startup_high: high,
             max_tail: max_tail as i64,
+            startup_tail: match &fence {
+                ReaderFence::Anchored(reference) => Some((ReplayAnchor::Checkpoint, reference.block.timestamp_ms, 0)),
+                _ => None,
+            },
             fence,
             position: None,
         })
@@ -760,7 +772,27 @@ impl Reader {
         if let Some(unit) = &unit {
             self.fence.advance(unit)?;
         }
+        // Include BEGIN, every CHUNK and COMMIT. Offsets may also span aborted
+        // transactions and control records, which have no delivered payload.
+        self.startup_tail = self.startup_tail.and_then(|(anchor, stamp, bytes)| {
+            // A complete replacement supersedes the previous anchor and all
+            // traffic through its own COMMIT, including its BEGIN and CHUNKs.
+            if let Some(unit) = &unit {
+                let time = unit.snapshot.reference.block.timestamp_ms;
+                match unit.kind.as_str() {
+                    "ONLINE_BASELINE_COMMIT" => return Some((ReplayAnchor::Baseline, time, 0)),
+                    "REORG_COMMIT" => return Some((ReplayAnchor::Reorg, time, 0)),
+                    _ => {}
+                }
+            }
+            bytes.checked_add(payload.len() as u64).map(|sum| (anchor, stamp, sum))
+        });
         Ok(unit)
+    }
+    /// Latest anchor and accepted Kafka payload bytes after it across all
+    /// recovery phases. Finish only after verifying the committed boundary.
+    pub fn take_startup_tail(&mut self) -> Option<(ReplayAnchor, u64, u64)> {
+        self.startup_tail.take()
     }
     pub fn reference(&self) -> Option<&SnapshotRef> {
         match &self.fence {

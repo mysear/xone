@@ -25,6 +25,8 @@ type writerAuthority interface {
 	Release(context.Context, control.Lease) error
 }
 type writerSession struct {
+	recovery          *committedBaseline
+	policy            scopePolicy
 	checkpointNotices *sync.Map
 	pg                writerAuthority
 	lease             control.Lease
@@ -100,9 +102,13 @@ func (s *Service) openSession(ctx context.Context, ch config.Chain) (*writerSess
 	var tailCursor journal.Cursor
 	var matched *journal.TailMatch
 	var anchor *standbyTakeoverProof
+	var evidence journal.RecoveryEvidence
 	fullyExpired := false
 	if pending == nil {
 		latest, tailCursor, anchor = session.standbyTail(kctx)
+		if anchor != nil {
+			evidence = anchor.evidence
+		}
 	}
 	if latest == nil {
 		var sequence uint64
@@ -114,6 +120,7 @@ func (s *Service) openSession(ctx context.Context, ch config.Chain) (*writerSess
 			return nil, err
 		}
 		latest, tailCursor, matched, fullyExpired = recovery.Latest, recovery.Cursor, recovery.Prepared, recovery.FullyExpired
+		evidence = recovery.Evidence
 	}
 	local := session.store.DurableRef()
 	if local.JournalSeq != 0 {
@@ -193,6 +200,11 @@ func (s *Service) openSession(ctx context.Context, ch config.Chain) (*writerSess
 	}
 	initialized = true
 	if latest != nil {
+		if evidence.Policy != "" && evidence.Position.Cursor == tailCursor && evidence.TopicID == producer.TopicID() &&
+			(latest.Kind == "BLOCK_COMMIT" || latest.Kind == "ONLINE_BASELINE_COMMIT") &&
+			standbyOwnsReference(ch, tail) && tail == session.floor && standbyTailCoversFloor(tail, local, lease) {
+			session.recovery = &committedBaseline{snapshot: latest.Snapshot, evidence: evidence, standby: anchor != nil}
+		}
 		fields := map[string]any{"chain_key": ch.Key, "journal_seq": latest.Snapshot.Reference.JournalSeq, "offset": tailCursor.Offset}
 		if anchor != nil {
 			fields["anchor_offset"], fields["scan_start"] = anchor.anchorOffset, anchor.scanStart
@@ -322,7 +334,7 @@ func (w *writerSession) publishOwner(ctx context.Context, unit journal.Unit, pre
 		value, _ := w.checkpointNotices.Load(w.chain.Key)
 		notice, _ = value.(*journal.CheckpointNotice)
 	}
-	cursor, e := w.kafka.PublishWithCheckpoint(ctx, unit, notice, func(ctx context.Context) error {
+	cursor, e := w.kafka.PublishWithRecoveryPolicy(ctx, unit, notice, w.policy.forUnit(unit), func(ctx context.Context) error {
 		if err := w.pg.Check(ctx, w.lease, w.cfg.Config.Control.MinCommitMS); err != nil {
 			return err
 		}

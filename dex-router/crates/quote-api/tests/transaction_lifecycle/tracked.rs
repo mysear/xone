@@ -271,6 +271,7 @@ async fn restart_pages_isolate_failed_reads_and_ignore_late_refreshes() {
             allowed_modes: vec!["EXACT_OUT".into()],
             allowed_verifications: vec!["FAST".into()],
             quote_requests_per_minute: 60,
+            quote_mode_requests_per_minute: None,
             simulation_requests_per_minute: 30,
         },
     );

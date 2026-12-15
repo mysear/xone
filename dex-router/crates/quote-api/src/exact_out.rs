@@ -1018,10 +1018,11 @@ pub(super) async fn quote(
     headers: HeaderMap,
     body: Bytes,
 ) -> std::result::Result<Json<Value>, HttpError> {
-    let admission = begin_quote(&api, &headers)?;
-    let request: ExactOutRequest = serde_json::from_slice(&body)
-        .map_err(|_| failure(err("INVALID_REQUEST_AMOUNT_MUST_BE_STRING")))?;
-    respond_exact_out(&api, request, admission).await
+    quote_metrics::respond(
+        &api, &headers, &body, "INVALID_REQUEST_AMOUNT_MUST_BE_STRING",
+        |r: &ExactOutRequest| (&r.chain_key, &r.kind, &r.verification, r.constraints.as_ref()),
+        |request, admission| respond_exact_out(&api, request, admission),
+    ).await
 }
 
 pub(super) async fn respond_exact_out(
@@ -1031,12 +1032,8 @@ pub(super) async fn respond_exact_out(
 ) -> std::result::Result<Json<Value>, HttpError> {
     let chain = request.chain_key.clone();
     match api.quote_exact_out_detailed(request, admission).await {
-        Ok(value) => {
-            api.metrics.succeeded.fetch_add(1, Ordering::Relaxed);
-            Ok(Json(value))
-        }
+        Ok(value) => Ok(Json(value)),
         Err(error) => {
-            api.metrics.failed.fetch_add(1, Ordering::Relaxed);
             if missing_state(&error) {
                 Err(HttpError::new(
                     StatusCode::NOT_FOUND,

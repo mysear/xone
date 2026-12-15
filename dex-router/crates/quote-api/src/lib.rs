@@ -43,6 +43,7 @@ mod local_simulation;
 mod peer_checkpoint;
 mod quote_budget;
 mod quote_flight;
+mod quote_metrics;
 mod quote_verification;
 mod recovery_metrics;
 mod state_control;
@@ -373,6 +374,7 @@ struct Cached {
 }
 #[derive(Default)]
 pub struct Metrics {
+    modes: quote_metrics::Modes,
     pub(crate) recovery: recovery_metrics::RecoveryTimings,
     pub requests: AtomicU64,
     pub succeeded: AtomicU64,
@@ -2364,21 +2366,16 @@ fn failure(e: xone_domain::Error) -> HttpError {
     };
     HttpError::new(status, json!({"error":e.0}))
 }
-fn begin_quote<'a>(api: &'a Api, headers: &HeaderMap) -> std::result::Result<Admission<'a>, HttpError> {
-    let admission = api.admit(headers, Bucket::Quote)?;
-    api.metrics.requests.fetch_add(1, Ordering::Relaxed);
-    Ok(admission)
-}
-
 async fn quote(
     State(api): State<Api>,
     headers: HeaderMap,
     body: Bytes,
 ) -> std::result::Result<Json<Value>, HttpError> {
-    let admission = begin_quote(&api, &headers)?;
-    let request: QuoteRequest = serde_json::from_slice(&body)
-        .map_err(|_| failure(err("INVALID_REQUEST_AMOUNT_MUST_BE_STRING")))?;
-    respond_exact_in(&api, request, admission).await
+    quote_metrics::respond(
+        &api, &headers, &body, "INVALID_REQUEST_AMOUNT_MUST_BE_STRING",
+        |r: &QuoteRequest| (&r.chain_key, &r.kind, &r.verification, r.constraints.as_ref()),
+        |request, admission| respond_exact_in(&api, request, admission),
+    ).await
 }
 
 fn quote_failure(
@@ -2424,16 +2421,9 @@ async fn respond_exact_in(
     admission: Admission<'_>,
 ) -> std::result::Result<Json<Value>, HttpError> {
     let chain = request.chain_key.clone();
-    match api.quote_for(request, admission).await {
-        Ok(v) => {
-            api.metrics.succeeded.fetch_add(1, Ordering::Relaxed);
-            Ok(Json(v))
-        }
-        Err(e) => {
-            api.metrics.failed.fetch_add(1, Ordering::Relaxed);
-            Err(quote_failure(api, &chain, admission, e))
-        }
-    }
+    api.quote_for(request, admission).await
+        .map(Json)
+        .map_err(|e| quote_failure(api, &chain, admission, e))
 }
 fn exact_in_settlement_hash(plan_hash: &str, settlements: &Value) -> Result<String> {
     hash(&("exact-in-route-settlement/v1", plan_hash, settlements))
@@ -4247,6 +4237,7 @@ async fn ready(State(api): State<Api>) -> impl IntoResponse {
     )
 }
 async fn metrics(State(api): State<Api>) -> String {
+    let modes = api.metrics.modes.prometheus();
     let simulation = format!("xone_simulation_started_total {}\nxone_simulation_success_total {}\nxone_simulation_failed_total {}\nxone_simulation_busy_total {}\n", api.metrics.simulation_started.load(Ordering::Relaxed),api.metrics.simulation_success.load(Ordering::Relaxed),api.metrics.simulation_failed.load(Ordering::Relaxed),api.metrics.simulation_busy.load(Ordering::Relaxed));
     let capacity = format!(
         "xone_quote_compute_capacity_rejected_total{{scope=\"chain\"}} {}\n\
@@ -4258,7 +4249,7 @@ async fn metrics(State(api): State<Api>) -> String {
         api.metrics.estimate_started.load(Ordering::Relaxed),
         api.metrics.estimate_joined.load(Ordering::Relaxed),
     );
-    api.recovery_prometheus() + &simulation + &capacity + &format!("xone_quote_requests_total {}\nxone_quote_success_total {}\nxone_quote_failed_total {}\nxone_quote_rate_limited_total {}\nxone_quote_refresh_retries_total {}\nxone_log_dropped_total {}\n",api.metrics.requests.load(Ordering::Relaxed),api.metrics.succeeded.load(Ordering::Relaxed),api.metrics.failed.load(Ordering::Relaxed),api.metrics.rate_limited.load(Ordering::Relaxed),api.metrics.refresh_retries.load(Ordering::Relaxed),api.logger.counters.dropped.load(Ordering::Relaxed))
+    api.recovery_prometheus() + &modes + &simulation + &capacity + &format!("xone_quote_requests_total {}\nxone_quote_success_total {}\nxone_quote_failed_total {}\nxone_quote_rate_limited_total {}\nxone_quote_refresh_retries_total {}\nxone_log_dropped_total {}\n",api.metrics.requests.load(Ordering::Relaxed),api.metrics.succeeded.load(Ordering::Relaxed),api.metrics.failed.load(Ordering::Relaxed),api.metrics.rate_limited.load(Ordering::Relaxed),api.metrics.refresh_retries.load(Ordering::Relaxed),api.logger.counters.dropped.load(Ordering::Relaxed))
 }
 pub async fn run(config: ConfigSnapshot) -> Result<()> {
     let api = Api::new(config)?;

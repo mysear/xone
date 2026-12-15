@@ -17,6 +17,31 @@ fn tenant_document() -> serde_json::Value {
 }
 
 #[test]
+fn quote_mode_limits_fit_the_parent_allowance() {
+    use serde_json::json;
+    let mut doc = tenant_document();
+    let key = "quote_mode_requests_per_minute";
+    doc["api"][key] = json!({"fast": 90, "verified":30});
+    doc["api"]["tenants"]["desk-a"][key] = json!({"fast": 40, "verified":20});
+    let load = |doc| serde_json::from_value::<Config>(doc).unwrap().validate("dex-router");
+    load(doc.clone()).unwrap();
+    for invalid in [
+        json!({"fast":90,"verified":31}),
+        json!({"fast":0,"verified":30}),
+        json!({"fast":1,"verified":u64::MAX}),
+    ] {
+        let mut bad = doc.clone();
+        bad["api"][key] = invalid.clone();
+        assert_eq!(load(bad).unwrap_err().0, "QUOTE_MODE_LIMIT_INVALID");
+        let mut bad = doc.clone();
+        bad["api"]["tenants"]["desk-a"][key] = invalid;
+        assert_eq!(load(bad).unwrap_err().0, "TENANT_POLICY_INVALID");
+    }
+    doc["api"][key] = json!({"verified":1});
+    assert!(serde_json::from_value::<Config>(doc).is_err());
+}
+
+#[test]
 fn tenant_identity_covers_policy_but_excludes_credentials() {
     let mut doc = tenant_document();
     let dir = std::env::temp_dir().join(format!("xone-tenant-config-{}", std::process::id()));

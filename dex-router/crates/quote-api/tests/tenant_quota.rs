@@ -19,6 +19,10 @@ fn credential(id: &str) -> String {
 }
 
 fn api() -> Api {
+    configured(|_| {})
+}
+
+fn configured(customize: impl FnOnce(&mut xone_config::Api)) -> Api {
     let mut cfg = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
     cfg.token = credential("operator");
     cfg.config.api.auth_token = cfg.token.clone();
@@ -34,6 +38,7 @@ fn api() -> Api {
             allowed_modes: vec!["EXACT_IN".into(), "EXACT_OUT".into()],
             allowed_verifications: vec!["FAST".into()],
             quote_requests_per_minute: 60,
+            quote_mode_requests_per_minute: None,
             simulation_requests_per_minute: 30,
         };
         match id {
@@ -50,6 +55,7 @@ fn api() -> Api {
         }
         cfg.config.api.tenants.insert(id.into(), policy);
     }
+    customize(&mut cfg.config.api);
     let api = Api::new(cfg).unwrap();
     api.replica.install_baseline(baseline()).unwrap();
     api
@@ -137,6 +143,77 @@ async fn limited(api: &Api, id: &str, path: &str, body: Value, start: u64) {
         status = call(api, id, path, body).await.0;
     }
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{id} {path}");
+}
+
+#[tokio::test]
+async fn split_limits_isolate_verification_modes_across_all_quote_routes() {
+    for process in [false, true] {
+        let api = configured(|cfg| {
+            let limits = xone_config::QuoteModeLimits {
+                fast: 1,
+                verified: 1,
+            };
+            cfg.requests_per_minute = 10;
+            let tenant = cfg.tenants.get_mut("b").unwrap();
+            tenant.allowed_verifications.push("VERIFIED".into());
+            if process {
+                cfg.quote_mode_requests_per_minute = Some(limits);
+            } else {
+                tenant.quote_mode_requests_per_minute = Some(limits);
+            }
+        });
+        let start = xone_observability::now_ms();
+        let other = if process { "operator" } else { "b" };
+        ok(&api, "b", "/v1/quote", quote(false, false, true)).await;
+        limited(&api, other, "/v1/quotes", quote(false, true, false), start).await;
+        let mut verified = quote(true, false, false);
+        verified["verification"] = "VERIFIED".into();
+        let start = xone_observability::now_ms();
+        let (_, error) = call(&api, "b", "/v1/quote-exact-out", verified).await;
+        assert_eq!(error["error"], "INDEPENDENT_SIMULATION_UNAVAILABLE");
+        let mut unified = quote(false, true, false);
+        unified["verification"] = "VERIFIED".into();
+        limited(&api, other, "/v1/quotes", unified, start).await;
+        if !process {
+            ok(&api, "operator", "/v1/quotes", quote(false, true, false)).await;
+        }
+        let (status, _) = call(&api, "b", "/v1/quotes", json!({})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let response = api
+            .handler()
+            .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let text = String::from_utf8(
+            to_bytes(response.into_body(), 2 << 20)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        for (mode, result) in [
+            ("FAST", "rate_limited"),
+            ("VERIFIED", "rate_limited"),
+            ("INVALID", "invalid"),
+        ] {
+            assert!(text.lines().any(|line| line == format!(
+                "xone_quote_mode_results_total{{verification=\"{mode}\",result=\"{result}\"}} 1"
+            )));
+        }
+        assert!(text.contains(
+            "xone_quote_mode_results_total{verification=\"VERIFIED\",result=\"success\"} 0\n"
+        ));
+        assert!(
+            text.contains("xone_quote_mode_duration_seconds_count{verification=\"INVALID\"} 1\n")
+        );
+        let count = |counter: &std::sync::atomic::AtomicU64| {
+            counter.load(std::sync::atomic::Ordering::Relaxed)
+        };
+        assert_eq!(
+            count(&api.metrics.requests),
+            count(&api.metrics.failed) + count(&api.metrics.succeeded)
+        );
+    }
 }
 
 #[tokio::test]

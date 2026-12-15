@@ -15,9 +15,10 @@ var errBaselineAttemptBudget = errors.New("BASELINE_ATTEMPT_BUDGET_EXCEEDED")
 // own cancellation authority, so derive each read context from its immediate
 // parent rather than restarting the clock or detaching the capture.
 type baselineAttempt struct {
-	deadline   time.Time
-	publishing bool
-	initial    initialDeferrals
+	recoveredFrom string
+	deadline      time.Time
+	publishing    bool
+	initial       initialDeferrals
 }
 
 func newBaselineAttempt(chain config.Chain) *baselineAttempt {
