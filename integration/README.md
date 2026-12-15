@@ -910,6 +910,18 @@ python3 integration/tools/acceptance/multihop_commitment.py "$out/fixed_eth_mult
 
 `evm_process.http_quotes` 统计已核验的正常进程 HTTP 报价。`strict_http_quotes` 只统计四种报价齐全的池。14 个池最多 56 份报价，两个 Ethereum V2 池属于同一协议组合，按链、协议、方向、模式去重后共 52 格。正常进程报价与固定网格是同一组请求的两种复验方式，不能相加计算交接总数。
 
+如需单独核对 BSC Pancake V2 在高度 139490144 的四向报价，可在上述 `fixed_quote_matrix.py` 的部分进程复验命令后附加以下参数。`recent` 指向使用本轮同一份 Go 解析器和 Router 二进制重新执行 `bsc_recent_follow.py` 的输出目录，`prior` 指向原始单块双源记录目录。
+
+```bash
+  --bsc-report "$recent/report.json" \
+  --bsc-baseline-report "$prior/second/report.json" \
+  --bsc-replay "$prior/quotes.json" \
+  --bsc-expected-sha256 d3f3e51dc8a7c1d5b531de733f13d3b09041b0c35d1907881a2aa8c414b67998 \
+  --bsc-archive "$prior/source.json.gz"
+```
+
+仅当原固定进程唯一缺项为高度 136159243 的 Pancake V2 时适用。`cross_height_evm_process` 单独统计其他组合的 48 格和新高度的 4 格，核对双源原合约报价、快照和重启前后金额。新高度无法证明旧块状态，原 `evm_process` 和 `--require-evm-process` 判定保持不变。
+
 报告只覆盖离线固定样本。Solana 仍使用三个不同槽位，Base 沿用前述代币模型、回调和缺失费用累计槽限制。共享池在本地 Geth 上核对计划、执行、费用和预算。采集前后的 Router 摘要可与 Solana 归档对照，Rust 测试生成的 EVM 样本按策略与原件逐笔核对。该结果不授予生产准入，未签名或广播主网交易。
 
 ### 同一 Router 的 EVM 和 Solana 联合报价

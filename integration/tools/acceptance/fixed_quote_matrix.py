@@ -16,6 +16,12 @@ from grid_parity import read, require
 from quote_window_coverage import QUOTE_DIRECTIONS, protocol_family
 
 
+# The dual-source recording pins the baseline report, which in turn pins the
+# proof archive. This is a distinct sample, never a proof for block 136159243.
+BSC_CALLS_SHA256 = 'd3f3e51dc8a7c1d5b531de733f13d3b09041b0c35d1907881a2aa8c414b67998'
+BSC_OPTIONS = ('bsc_report', 'bsc_baseline_report', 'bsc_replay', 'bsc_expected_sha256', 'bsc_archive')
+
+
 def targets():
     config, sha = read(ROOT / 'integration/config/chain-targets.json')
     chains = config['targets'].values()
@@ -66,11 +72,16 @@ def process_evidence(row):
     return {field: row[field] for field in fields}
 
 
-def process_summary(cells, verification):
-    """Join verified Parser plans to amount samples without substituting derived plans."""
+def evm_targets():
     directions = {(kind, 'ZERO_FOR_ONE' if zero else 'ONE_FOR_ZERO') for kind, zero in QUOTE_DIRECTIONS}
     expected = {(chain, family, kind, direction) for chain, family in targets()[0] if chain.startswith('evm:')
                 for kind, direction in directions}
+    return directions, expected
+
+
+def process_summary(cells, verification):
+    """Join verified Parser plans to amount samples without substituting derived plans."""
+    directions, expected = evm_targets()
     require(len(cells) == verification['expected_requests'] == 56
             and verification['production'] is False and verification['freshness_claimed'] is False,
             'wrong EVM process inventory or scope')
@@ -147,6 +158,63 @@ def process_complete(summary):
             and summary.get('strict_http_quotes') == summary.get('http_quotes') == 56
             and summary.get('strict_plans') == summary.get('matched_plans') == 56
             and summary.get('strict_cells') == summary.get('matched_cells') == 52)
+
+
+def cross_height_process(args, samples, process):
+    """Count complete process groups only. Never merge requests from two BSC blocks."""
+    from bsc_recent_quotes import recheck
+    from bsc_recent_rpc import RecentRPC
+
+    require(all(getattr(args, key, None) for key in BSC_OPTIONS), 'supply all five BSC evidence arguments')
+    case = 'bsc-pancake-v2'
+    require(process.get('missing_process_reports') == [case] and process['strict_cells'] == 48
+            and process['strict_plans'] == 52 and process['full_grid_complete'] is False,
+            'expected only the fixed BSC Pancake V2 process gap')
+    calls, calls_sha = read(args.bsc_replay)
+    require(calls_sha == args.bsc_expected_sha256 == BSC_CALLS_SHA256, 'unexpected BSC call archive')
+    baseline, baseline_sha = read(args.bsc_baseline_report)
+    report, report_sha = read(args.bsc_report)
+    recheck(baseline, baseline_sha, report, report_sha, calls)
+    for name in ('parser', 'router'):
+        builds = {sha for path, sha in process['inputs_sha256'].items() if Path(path).name == name + '-binary'}
+        require(builds == {report[name + '_sha256']}, f'BSC {name} build mismatch')
+    block = RecentRPC(args.bsc_archive, report['archive_sha256']).block
+    view, restart = report['views']
+    pool, = view['snapshot']['pools']
+    require(view['snapshot']['reference']['block'] == block and block['number_or_slot'] == 139490144,
+            'unexpected BSC replay block')
+
+    directions, expected = evm_targets()
+    fixed = {(r['chain'], r['family'], r['kind'], r['direction']) for r in process['requests']
+             if r['source'] in ('PROCESS_REPLAY', 'ORIGINAL_COMPLETE')}
+    original = [s for s in samples if s['case'] == case]
+    require(len(original) == len(directions) and all(
+        s['height'] == 136159243 and s['pool'] == pool['pool_id'] and s['protocol'] == pool['protocol']
+        and s['chainKey'] == block['chain_key'] for s in original), 'wrong fixed BSC pool')
+    policies = {grid_parser_plans.policy_key(s) for s in original}
+    current = {grid_parser_plans.policy_key(row['quote']['searchPolicyLimits'])
+               for v in (view, restart) for row in v['rows']}
+    require(len(policies) == 1 and current == policies, 'BSC process search policy mismatch')
+    extra = {}
+    for row in view['rows']:
+        q = row['quote']
+        direction = 'ZERO_FOR_ONE' if row['request']['sellToken'] == pool['token0'] else 'ONE_FOR_ZERO'
+        key = q['chainKey'], protocol_family(pool['protocol']), q['kind'], direction
+        require(key not in extra, 'duplicate BSC direction')
+        extra[key] = dict(chain=key[0], family=key[1], kind=q['kind'], direction=direction,
+                          sold=q['consumedIn'], bought=q['grossBuyAmount'], process_quote_id=q['quoteId'],
+                          process_plan_hash=q['planHash'], process_execution_binding_hash=q['executionBindingHash'])
+    require(len(fixed) == 48 and len(extra) == 4 and fixed | extra.keys() == expected,
+            'incomplete cross-height EVM process coverage')
+    return dict(scope='CROSS_HEIGHT_EVM_PROCESS', production=False, freshness_claimed=False,
+                fixed_grid_complete=False, expected_cells=len(expected), matched_cells=len(fixed) + len(extra),
+                fixed_strict_cells=len(fixed), fixed_requests_sha256=process['requests_sha256'],
+                excluded_fixed_case=case, excluded_fixed_height=original[0]['height'],
+                supplement=dict(block=block, pool=pool['pool_id'], quote_view_id=view['view'],
+                                parser_sha256=report['parser_sha256'], router_sha256=report['router_sha256'],
+                                report_sha256=report_sha, baseline_sha256=baseline_sha,
+                                calls_sha256=calls_sha, archive_sha256=report['archive_sha256'],
+                                requests=list(extra.values())))
 
 
 def evm_plans(directory, reports, output, args=None):
@@ -277,12 +345,21 @@ def run(args):
         report = assemble(samples, sources, errors)
     except (KeyError, TypeError, ValueError) as exc:
         report = assemble([], sources, [*errors, f'invalid combined inventory: {exc}'])
+    if any(getattr(args, key, None) is not None for key in BSC_OPTIONS):
+        try:
+            report['cross_height_evm_process'] = cross_height_process(args, samples, process)
+        except (*grid_parity.INVALID, StopIteration) as exc:
+            report['errors'].append(f'cross-height EVM process: {exc}')
+            report['passed'] = False
     return dict(report, evm_process=process)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     add_process_args(parser)
+    group = parser.add_argument_group('Optional separate BSC 139490144 coverage (never satisfies --require-evm-process)')
+    for name in BSC_OPTIONS:
+        group.add_argument('--' + name.replace('_', '-'), type=str if name == 'bsc_expected_sha256' else Path)
     for name in ('evm-grid-dir', 'evm-reports', 'solana-bound', 'catalog', 'bank-directory', 'output'):
         parser.add_argument('--' + name, type=Path, required=True)
     args = parser.parse_args()

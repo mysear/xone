@@ -129,13 +129,13 @@ class ProcessCoverageTest(unittest.TestCase):
                     process_manifest_sha256='c' * 64, missing_process_reports=sorted(gaps),
                     production=False, freshness_claimed=False, full_grid_complete=not gaps)
 
-    def report(self, gaps=None, strict=False):
+    def report(self, gaps=None, strict=False, **extra):
         paths = gaps is not None
         args = matrix.argparse.Namespace(evm_grid_dir=None, evm_reports=None, output=None,
                                          solana_bound=None, catalog=None, bank_directory=None,
                                          process_grid=Path('plans.json') if paths else None,
                                          process_reports=Path('process') if paths else None,
-                                         factory_supplement=None, require_evm_process=strict)
+                                         factory_supplement=None, require_evm_process=strict, **extra)
         source, evm = {}, deepcopy(self.evm)
         if paths:
             verification = self.verification(gaps)
@@ -144,11 +144,75 @@ class ProcessCoverageTest(unittest.TestCase):
                 cell['process_evidence'] = matrix.process_evidence(request)
             pins = {f"{r['case']}/report.json": r['report_sha256'] for r in self.evm}
             pins.update({f'{name}/router-binary': 'router' for name in matrix.grid_parity.PINS})
+            pins.update({f'{name}/parser-binary': 'parser' for name in matrix.grid_parity.PINS})
             source['evm_process'] = dict(process, inputs_sha256=pins)
         solana = dict(binaries=dict(router='router'), fresh_original_SBF_execution=True, bound_cells=12)
         with patch.object(matrix, 'evm_plans', return_value=(evm, source)), \
                 patch.object(matrix, 'solana_plans', return_value=(self.solana, solana)):
             return matrix.run(args)
+
+    def supplement(self):
+        block = dict(chain_key='evm:56', number_or_slot=139490144)
+        rows = []
+        for cell in self.evm:
+            if cell['case'] != 'bsc-pancake-v2':
+                continue
+            cell['height'] = 136159243
+            limits = {k: cell[k] for k in ('policyVersion', 'splitEvaluationPolicy')}
+            rows.append(dict(request=dict(sellToken=cell['direction']),
+                             quote=dict(chainKey=cell['chainKey'], kind=cell['kind'], searchPolicyLimits=limits,
+                                        consumedIn='19', grossBuyAmount='27', quoteId=cell['planHash'],
+                                        planHash=cell['planHash'], executionBindingHash=cell['planHash'])))
+        pool = dict(pool_id='0', protocol='pancake-v2', token0='ZERO_FOR_ONE')
+        view = dict(view='new', rows=rows, snapshot=dict(reference=dict(block=block), pools=[pool]))
+        return dict(views=[view, deepcopy(view)], parser_sha256='parser', router_sha256='router', archive_sha256='sha')
+
+    def supplemented(self, report, strict=False, **kwargs):
+        opts = {k: k for k in matrix.BSC_OPTIONS}
+        opts.update(bsc_expected_sha256=matrix.BSC_CALLS_SHA256)
+        opts.update(kwargs)
+        files = {'bsc_report': (report, 'report'), 'bsc_baseline_report': ({}, 'baseline'),
+                 'bsc_replay': ({}, matrix.BSC_CALLS_SHA256)}
+        with patch.object(matrix, 'read', side_effect=lambda p: files[p] if p in files else self.read_config(p)), \
+                patch('bsc_recent_quotes.recheck') as check, patch('bsc_recent_rpc.RecentRPC') as rpc:
+            rpc.return_value.block = dict(chain_key='evm:56', number_or_slot=139490144)
+            result = self.report({'bsc-pancake-v2'}, strict=strict, **opts)
+            if result['passed']:
+                check.assert_called_once_with({}, 'baseline', report, 'report', {})
+                rpc.assert_called_once_with('bsc_archive', 'sha')
+            return result
+
+    read_config = staticmethod(matrix.read)
+
+    def test_cross_height_coverage_preserves_fixed_process_gap(self):
+        report = self.supplement()
+        result = self.supplemented(report)
+        self.assertTrue(result['passed'], result['errors'])
+        self.assertEqual(result['evm_process'], self.report({'bsc-pancake-v2'})['evm_process'])
+        coverage = result['cross_height_evm_process']
+        self.assertEqual((coverage['fixed_strict_cells'], coverage['matched_cells']), (48, 52))
+        self.assertEqual([r['sold'] for r in coverage['supplement']['requests']], ['19'] * 4)
+        self.assertFalse(coverage['fixed_grid_complete'])
+        self.assertFalse(self.supplemented(report, strict=True)['passed'])
+
+    def test_cross_height_requires_matching_evidence_builds_policy_and_four_directions(self):
+        report = self.supplement()
+        for option in matrix.BSC_OPTIONS:
+            with self.subTest(option=option):
+                self.assertFalse(self.supplemented(report, **{option: None})['passed'])
+        self.assertFalse(self.supplemented(report, bsc_expected_sha256='other')['passed'])
+        for key in ('parser_sha256', 'router_sha256'):
+            self.assertFalse(self.supplemented(dict(report, **{key: 'other'}))['passed'])
+        view, restart = report['views']
+        restart['rows'][0]['quote']['searchPolicyLimits']['splitEvaluationPolicy'] = (
+            'RESERVE_GRID_AND_OFF_GRID_EVALUATIONS_V38')
+        self.assertFalse(self.supplemented(report)['passed'])
+        report = self.supplement()
+        rows = report['views'][0]['rows']
+        rows[0] = rows[1]
+        self.assertFalse(self.supplemented(report)['passed'])
+        rows.pop()
+        self.assertFalse(self.supplemented(report)['passed'])
 
     def test_legacy_amount_report_does_not_authorize_process_handoff(self):
         report = self.report()
