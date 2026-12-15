@@ -120,6 +120,131 @@ class RecentQuotes(unittest.TestCase):
                 quotes._read(replay, 'eth_chainId', [])
             sleep.assert_not_called()
 
+    def test_rehashed_binding_must_match_pinned_pool_amounts_and_deadline(self):
+        from joint_quote_window import digest
+        req = next(quotes._requests())[1]
+        ref = dict(block=self.block, canonical_epoch=1)
+        self.pool['adapter_version'] = 'v2'
+        snapshot = dict(reference=ref, pools=[self.pool])
+        edge = dict(protocol=self.pool['protocol'], pool_id=self.pool['pool_id'])
+        routes = [dict(path=dict(edges=[edge]))]
+        ctx = dict(chain_key=req['chainKey'], caller=req['caller'], recipient=req['recipient'],
+                   sell_token=req['sellToken'], buy_token=req['buyToken'], deadline_ms=10000, slippage_bps=50)
+        allocation = dict(routes=routes, sell_amount=req['sellAmount'], gross_buy_amount='20',
+                          net_buy_amount='20', refund='0')
+        plan = digest(dict(context=ctx, snapshot=ref, economic_policy_hash='policy',
+                           min_buy_amount='19', allocation=allocation))
+        request_hash = digest(dict(request=req, view_id=digest(ref), policy='policy', engine='engine',
+                                   candidate_search='strategy', search_policy_hash='search'))
+        q = dict(kind='EXACT_IN', requestHash=request_hash, quoteViewId=digest(ref), economicPolicyHash='policy',
+                 engineVersion='engine', searchPolicyHash='search', quality=dict(candidateSearch=dict(strategy='strategy')),
+                 planHash=plan, routes=routes, consumedIn=req['sellAmount'], grossBuyAmount='20', minBuyAmount='19',
+                 refund='0', costs={}, protocolViewIds={'pancake-v2@v2': 'view'},
+                 validity=dict(expiresAtMs=10000, canonicalEpoch=1, maxBlock=None))
+        step = dict(routeIndex=0, hopIndex=0, poolId=edge['pool_id'], protocol=edge['protocol'],
+                    adapterVersion='v2', protocolViewId='view')
+        q['executionBinding'] = dict(version='xone-execution-binding/1', mode='EXACT_IN', chainKey=req['chainKey'],
+            caller=req['caller'], recipient=req['recipient'], sellToken=req['sellToken'], buyToken=req['buyToken'],
+            planHash=plan, requestHash=request_hash, quoteViewId=digest(ref), consumedIn=req['sellAmount'],
+            grossBuyAmount='20', minBuyAmount='19', maxSellAmount=None, refund='0', executionSelectionHash=None,
+            expiresAtMs=10000, steps=[step], allowedProtocols=['pancake-v2'], touchedPoolIds=[edge['pool_id']],
+            routesHash=digest(routes), costsHash=digest({}))
+
+        def rehash(value):
+            value['executionBindingHash'] = digest(value['executionBinding'])
+            value['quoteId'] = digest(dict(request_hash=value['requestHash'], plan_hash=value['planHash'],
+                                           execution_binding_hash=value['executionBindingHash'],
+                                           expires=value['validity']['expiresAtMs']))
+
+        rehash(q)
+        self.assertEqual(quotes._binding(req, q, snapshot), q['executionBindingHash'])
+        altered = deepcopy(q)
+        altered['requestHash'] = altered['executionBinding']['requestHash'] = '0' * 64
+        rehash(altered)
+        with self.assertRaisesRegex(ValueError, 'REQUEST_HASH'):
+            quotes._binding(req, altered, snapshot)
+        for key, value in [('expiresAtMs', 0), ('steps', [dict(step, poolId='bad')]), ('planHash', 'bad'),
+                           ('routesHash', 'bad'), ('costsHash', 'bad'), ('minBuyAmount', '18'), ('consumedIn', '5')]:
+            altered = deepcopy(q)
+            altered['executionBinding'][key] = value
+            rehash(altered)
+            with self.subTest(key=key), self.assertRaisesRegex(RuntimeError, 'Execution binding'):
+                quotes._binding(req, altered, snapshot)
+        q['validity']['expiresAtMs'] = 0
+        rehash(q)
+        with self.assertRaisesRegex(ValueError, 'DEADLINE'):
+            quotes._binding(req, q, snapshot)
+        q['validity']['expiresAtMs'] = q['executionBinding']['expiresAtMs'] = 11000
+        rehash(q)
+        with self.assertRaisesRegex(ValueError, 'PLAN'):
+            quotes._binding(req, q, snapshot)
+
+    def test_cross_run_requires_original_digest_and_replays_both_sources_without_network(self):
+        from joint_quote_window import digest
+
+        def run(start):
+            views = []
+            for gen in (1, 2):
+                ref = dict(block=self.block, owner_service='chain-parser-go', online_generation=gen,
+                           journal_seq=gen, canonical_epoch=1, scope_hash='scope')
+                rows = []
+                for i, (_, req) in enumerate(quotes._requests()):
+                    paid, received = quotes._fill(self.pool, req)
+                    identity = dict(request_hash=digest(req), plan_hash=digest([start, gen, i]),
+                                    execution_binding_hash=digest({}), expires=start)
+                    prefix = 'xo-' if req['kind'] == 'EXACT_OUT' else ''
+                    q = dict(kind=req['kind'], quoteId=prefix + digest(identity), quoteViewId=digest(ref),
+                             requestHash=identity['request_hash'], executionBinding={}, executionBindingHash=digest({}),
+                             planHash=identity['plan_hash'], validity=dict(expiresAtMs=start), searchPolicyHash='policy',
+                             consumedIn=str(paid), grossBuyAmount=str(received))
+                    rows.append(dict(request=req, quote=q))
+                views.append(dict(snapshot=dict(reference=ref, pools=[deepcopy(self.pool)], source='CURRENT_CHAIN_STATE'),
+                                  view=digest(ref), rows=rows))
+            mark = dict(blockHash=self.block['hash'], numberOrSlot='101', timestampMs='9000', canonicalEpoch='1',
+                        journalSeq='1', onlineGeneration='1')
+            reply = dict(status=503, body=dict(chainKey='evm:56', error='CHAIN_NOT_READY', stateWatermark=mark))
+            rejected = [dict(kind=req['kind'], sell_token=req['sellToken'], reply=reply) for _, req in quotes._requests()]
+            return dict(case='bsc-recent-pancake-v2', passed=True, archive_sha256='a' * 64, views=views,
+                        parser_pids=[1, 2], router_pid=3, parser_sha256='b' * 64, router_sha256='c' * 64,
+                        withdrawn=dict(ready=False, rejected=rejected))
+
+        header = dict(number='0x65', timestamp='0x9', hash=self.block['hash'], parentHash=self.block['parent_hash'])
+        replies = ['0x38', header] + ['0x' + result for _, _, result in quotes._calls(self.pool)]
+        answers = {url: iter(replies) for url in quotes.SOURCES}
+        old, new = run(10000), run(11000)
+        # Stub unrelated quote internals only. The source records, old-report
+        # binding, process, identities and cross-run checks are exercised here.
+        with patch.object(quotes, 'verify_fills'), patch.object(quotes, '_binding', return_value=digest({})), \
+                patch('joint_quote_window.audit_search_policy') as audit:
+            with patch('parser_pool_witness.rpc_wire', side_effect=lambda url, *_: quotes.canonical(
+                    dict(jsonrpc='2.0', id=1, result=next(answers[url]))).encode()):
+                archive = quotes.compare(old, digest(old))
+            original = deepcopy(archive)
+            with patch('parser_pool_witness.rpc_wire', side_effect=AssertionError('unexpected network')):
+                quotes.recheck(old, digest(old), new, digest(new), archive)
+                self.assertEqual(audit.call_count, 16)
+                self.assertEqual(archive, original)
+                with self.assertRaisesRegex(ValueError, 'BASELINE_REQUIRED'):
+                    quotes.recheck(old, digest(old), old, digest(old), archive)
+                with self.assertRaisesRegex(ValueError, 'RECENT_ARCHIVE'):
+                    quotes.recheck(old, 'e' * 64, new, digest(new), archive)
+                for path, value, code in [
+                    (('archive_sha256',), 'd' * 64, 'BASELINE_ARCHIVE'),
+                    (('units',), [{}], 'BASELINE_UNITS'),
+                    (('views', 0, 'snapshot', 'reference', 'owner_service'), 'bad', 'BASELINE'),
+                    (('views', 0, 'rows', 0, 'quote', 'quoteId'), 'bad', 'QUOTE_ID'),
+                    (('views', 0, 'rows', 0, 'quote', 'searchPolicyHash'), 'bad', 'MIXED_POLICIES'),
+                    (('withdrawn', 'rejected', 0, 'reply', 'status'), 200, 'WITHDRAWN'),
+                    (('withdrawn', 'rejected', 0, 'reply', 'body', 'stateWatermark', 'journalSeq'), '2', 'WITHDRAWN'),
+                ]:
+                    bad = deepcopy(new)
+                    obj = bad
+                    for k in path[:-1]:
+                        obj = obj[k]
+                    obj[path[-1]] = value
+                    with self.subTest(path=path), self.assertRaisesRegex(ValueError, code):
+                        quotes.recheck(old, digest(old), bad, digest(bad), archive)
+
     def test_offline_source_recomputes_expected_amount_and_anchor(self):
         header = dict(number='0x65', timestamp='0x9', hash=self.block['hash'], parentHash=self.block['parent_hash'])
         answers = iter(['0x38', header] + ['0x' + result for _, _, result in quotes._calls(self.pool)])

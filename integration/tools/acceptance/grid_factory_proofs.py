@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Prepare or verify same-block V2 getPair proofs for the normal Parser replay."""
 import argparse
+from http.client import HTTPException
 import json
 import os
 from pathlib import Path
@@ -8,6 +9,7 @@ import re
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from urllib.error import HTTPError, URLError
 
 from grid_parity import digest, parse_json, read, require
 from grid_parser_process import original_reports
@@ -94,29 +96,30 @@ def transport_requests(group, single_slot, by_number):
 
 def checked_proof(chain, req, response):
     address, keys, _ = req['params']
+    context = f"{chain}: factory wire id {req['id']}"
     require(isinstance(response, dict) and response.get('jsonrpc') == '2.0'
             and type(response.get('id')) is int and response['id'] == req['id'],
-            'factory RPC response mismatch')
+            f'{context}: factory RPC response mismatch')
     if set(response) == {'jsonrpc', 'id', 'error'}:
         error = response['error']
         require(isinstance(error, dict) and set(error) <= {'code', 'message', 'data'}
                 and type(error.get('code')) is int and isinstance(error.get('message'), str),
-                'factory RPC response mismatch')
+                f'{context}: factory RPC response mismatch')
         # A provider may echo its full endpoint in message or data.
         raise ValueError(f"{chain}: factory RPC error code {error['code']}")
-    require(set(response) == {'jsonrpc', 'id', 'result'}, 'factory RPC response mismatch')
+    require(set(response) == {'jsonrpc', 'id', 'result'}, f'{context}: factory RPC response mismatch')
     proof = response['result']
     require(isinstance(proof, dict) and isinstance(proof.get('address'), str)
             and proof['address'].lower() == address and isinstance(proof.get('storageProof'), list),
-            'wrong factory account')
+            f'{context}: wrong factory account')
     entries = {}
     for slot in proof['storageProof']:
         require(isinstance(slot, dict) and isinstance(slot.get('key'), str)
-                and re.fullmatch('0x[0-9a-fA-F]{1,64}', slot['key']), 'invalid mapping slot')
+                and re.fullmatch('0x[0-9a-fA-F]{1,64}', slot['key']), f'{context}: invalid mapping slot')
         key = f"0x{int(slot['key'], 16):064x}"
-        require(key not in entries and key in keys, 'duplicate or unrelated mapping slot')
+        require(key not in entries and key in keys, f'{context}: duplicate or unrelated mapping slot')
         entries[key] = slot
-    require(len(entries) == len(keys), 'missing mapping slot')
+    require(len(entries) == len(keys), f'{context}: missing mapping slot')
     return dict(proof, storageProof=[entries[key] for key in keys])
 
 
@@ -133,29 +136,51 @@ def encode(value):
     return (json.dumps(value, indent=2, allow_nan=False) + '\n').encode()
 
 
+def fetch_response(context, endpoint, req):
+    # Only emit the derived wire ID and bounded status. Even exception reasons
+    # and redirect errors can include a provider URL or echoed request data.
+    try:
+        status, raw, final_url = request(endpoint, encode(req), MAX_BYTES)
+    except HTTPError as error:
+        with error:
+            status = error.code
+    except (OSError, HTTPException) as error:
+        cause = error.reason if isinstance(error, URLError) else error
+        reason = 'timeout' if isinstance(cause, TimeoutError) else 'connection failed'
+        raise ValueError(f'{context}: {reason}') from None
+    except ValueError:
+        raise ValueError(f'{context}: request validation failed') from None
+    else:
+        if status == 200:
+            return raw, final_url
+    label = f'HTTP {status}' if type(status) is int and 100 <= status <= 599 else 'invalid HTTP status'
+    raise ValueError(f'{context}: {label}')
+
+
 def collect_group(group, local, endpoints, out):
     chain = group['chain_key']
     account, slots, source = None, [], None
     for req in group.get('wire_requests', [group['request']]):
         key = req['id']
+        context = f'{chain}: factory wire id {key}'
         if key in local:
             with local[key].open('rb') as stream:
                 raw = stream.read(MAX_BYTES + 1)
             require(len(raw) <= MAX_BYTES, 'factory response size limit')
         else:
-            try:
-                status, raw, final_url = request(os.environ[endpoints[chain]], encode(req), MAX_BYTES)
-            except (OSError, ValueError):
-                raise ValueError(f'{chain}: factory request failed') from None
-            require(status == 200, 'factory request failed')
-            require(source is None or source == final_url, 'factory response source changed')
+            raw, final_url = fetch_response(context, os.environ[endpoints[chain]], req)
+            require(source is None or source == final_url, f'{context}: factory response source changed')
             source = final_url
-        proof = checked_proof(chain, req, parse_json(raw))
+        try:
+            response = parse_json(raw)
+        except (ValueError, RecursionError):
+            raise ValueError(f'{context}: invalid factory response JSON') from None
+        proof = checked_proof(chain, req, response)
         if account is None:
             account = proof
         else:
             require(dict(proof, storageProof=[]) == dict(account, storageProof=[]),
-                    'inconsistent factory account proofs')
+                    f'{context}: inconsistent factory account proofs')
         slots.extend(proof['storageProof'])
         write_new(out / 'responses' / f'{key}.json', raw)
     # Validate the assembled key set and split only against the original hash.

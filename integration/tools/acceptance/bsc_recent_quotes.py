@@ -219,7 +219,7 @@ def _series(url, views, retained):
     return records
 
 
-def compare(report, report_hash, archive=None):
+def _validate_report(report):
     from bsc_recent_follow import validate_restart, validate_snapshot
     window = report['case'] == 'bsc-recent-pancake-v2-window'
     require((window or report['case'] == 'bsc-recent-pancake-v2') and report['passed'] is True
@@ -242,6 +242,12 @@ def compare(report, report_hash, archive=None):
         for (_, request), row in zip(_requests(), rows, strict=True):
             require(canonical(row['request']) == canonical(request), 'BSC_RECENT_REQUEST')
             _verify(view['snapshot'], pool, request, row['quote'])
+    return window
+
+
+def compare(report, report_hash, archive=None):
+    window = _validate_report(report)
+    views = report['views']
     meta = dict(version=2 if window else 1, report_sha256=report_hash, sources=list(map(provider_id, SOURCES)))
     retained = [None, None]
     if archive is not None:
@@ -254,6 +260,89 @@ def compare(report, report_hash, archive=None):
     return dict(meta, records=records)
 
 
+def _binding(request, q, snapshot):
+    from joint_quote_window import digest as commitment
+    from ordered_split_http import audit_execution_binding
+    ref = snapshot['reference']
+    deadline = q['validity']['expiresAtMs']
+    require(type(deadline) is int and ref['block']['timestamp_ms'] < deadline < 1 << 64
+            and q['validity']['canonicalEpoch'] == ref['canonical_epoch'] and q['validity']['maxBlock'] is None,
+            'BSC_RECENT_DEADLINE')
+    # All requests here explicitly set maxHops and omit statePolicy.
+    request_hash = commitment(dict(request=request, view_id=q['quoteViewId'], policy=q['economicPolicyHash'],
+                                   engine=q['engineVersion'], candidate_search=q['quality']['candidateSearch']['strategy'],
+                                   search_policy_hash=q['searchPolicyHash']))
+    require(q['requestHash'] == request_hash, 'BSC_RECENT_REQUEST_HASH')
+    context = dict(chain_key=request['chainKey'], caller=request['caller'], recipient=request['recipient'],
+                   sell_token=request['sellToken'], buy_token=request['buyToken'], deadline_ms=deadline,
+                   slippage_bps=request['slippageBps'])
+    plan = dict(context=context, snapshot=ref, economic_policy_hash=q['economicPolicyHash'],
+                min_buy_amount=q['minBuyAmount'])
+    if request['kind'] == 'EXACT_OUT':
+        plan.update(engine=q['engineVersion'], max_sell_amount=q['maxSellAmount'], allocation=dict(
+            routes=q['routes'], input_budget=request['maxSellAmount'], required_input=q['consumedIn'],
+            unused_input_budget=q['unusedInputBudget'], target_output=request['buyAmount']))
+    else:
+        plan['allocation'] = dict(routes=q['routes'], sell_amount=request['sellAmount'],
+                                  gross_buy_amount=q['grossBuyAmount'], net_buy_amount=q['grossBuyAmount'], refund='0')
+    require(q['planHash'] == commitment(plan), 'BSC_RECENT_PLAN')
+    return audit_execution_binding(request, q, snapshot['pools'])
+
+
+def _check_process(report):
+    from joint_quote_window import audit_search_policy, digest as commitment
+    pids = [*report['parser_pids'], report['router_pid']]
+    require(len(pids) == len(set(pids)) == 3 and all(type(pid) is int and pid > 0 for pid in pids)
+            and all(re.fullmatch('[0-9a-f]{64}', report[k]) for k in ('parser_sha256', 'router_sha256')),
+            'BSC_RECENT_PROCESSES')
+    withdrawn = report['withdrawn']
+    ref = report['views'][-2]['snapshot']['reference']
+    block = ref['block']
+    watermark = dict(blockHash=block['hash'], numberOrSlot=str(block['number_or_slot']),
+                     timestampMs=str(block['timestamp_ms']), canonicalEpoch=str(ref['canonical_epoch']),
+                     journalSeq=str(ref['journal_seq']), onlineGeneration=str(ref['online_generation']))
+    expected = dict(status=503, body=dict(chainKey=CASE.chain, error='CHAIN_NOT_READY', stateWatermark=watermark))
+    require(withdrawn['ready'] is False and len(withdrawn['rejected']) == 4, 'BSC_RECENT_WITHDRAWN')
+    for (_, request), row in zip(_requests(), withdrawn['rejected'], strict=True):
+        require(row['sell_token'] == request['sellToken'] and row['kind'] == request['kind']
+                and canonical(row['reply']) == canonical(expected), 'BSC_RECENT_WITHDRAWN')
+    policies = set()
+    for view in report['views']:
+        require(view['view'] == commitment(view['snapshot']['reference']), 'BSC_RECENT_VIEW')
+        for row in view['rows']:
+            q = row['quote']
+            audit_search_policy(q)
+            policies.add(q['searchPolicyHash'])
+            identity = dict(request_hash=q['requestHash'], plan_hash=q['planHash'],
+                            execution_binding_hash=_binding(row['request'], q, view['snapshot']),
+                            expires=q['validity']['expiresAtMs'])
+            if 'routeSettlementHash' in q:
+                identity['route_settlement_hash'] = q['routeSettlementHash']
+            prefix = 'xo-' if q['kind'] == 'EXACT_OUT' else ''
+            require(q['quoteId'] == prefix + commitment(identity), 'BSC_RECENT_QUOTE_ID')
+    require(len(policies) == 1, 'BSC_RECENT_MIXED_POLICIES')
+
+
+def recheck(baseline, baseline_hash, report, report_hash, archive):
+    # The archive must authenticate the original report, never a rewritten
+    # report digest. Only the original read results are reusable across runs.
+    require(archive is not None and report_hash != baseline_hash, 'BSC_RECENT_BASELINE_REQUIRED')
+    evidence = compare(baseline, baseline_hash, archive)
+    _check_process(baseline)
+    _validate_report(report)
+    _check_process(report)
+    for key in ('case', 'archive_sha256', 'units', 'transitions'):
+        require(canonical(report.get(key)) == canonical(baseline.get(key)), 'BSC_RECENT_BASELINE_' + key.upper())
+    for old, new in zip(baseline['views'], report['views'], strict=True):
+        require(canonical(old['snapshot']) == canonical(new['snapshot']), 'BSC_RECENT_BASELINE_SNAPSHOT')
+        for a, b in zip(old['rows'], new['rows'], strict=True):
+            require(a['quote']['quoteId'] != b['quote']['quoteId']
+                    and all(a['quote'][k] == b['quote'][k] for k in ('kind', 'consumedIn', 'grossBuyAmount')),
+                    'BSC_RECENT_BASELINE_QUOTE')
+    for url, retained in zip(SOURCES, evidence['records'], strict=True):
+        _series(url, report['views'][:-1], retained)
+
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument('--report', type=Path, required=True)
@@ -261,9 +350,12 @@ def main():
     mode.add_argument('--output', type=Path)
     mode.add_argument('--replay', type=Path)
     cli.add_argument('--expected-sha256')
+    cli.add_argument('--baseline-report', type=Path, help='original report bound by --replay, for offline comparison')
     args = cli.parse_args()
     if bool(args.replay) != (args.expected_sha256 is not None):
         cli.error('--expected-sha256 is required only with --replay')
+    if args.baseline_report and not args.replay:
+        cli.error('--baseline-report requires --replay')
     if args.output and args.output.exists():
         cli.error('output already exists')
     report, report_hash = read(args.report)
@@ -271,6 +363,11 @@ def main():
     if args.replay:
         archive, sha = read(args.replay)
         require(sha == args.expected_sha256 and isinstance(archive, dict), 'BSC_RECENT_DIGEST')
+    if args.baseline_report:
+        baseline, baseline_hash = read(args.baseline_report)
+        recheck(baseline, baseline_hash, report, report_hash, archive)
+        print(sha, 'baseline', baseline_hash, 'report', report_hash, 'replayed calls', sum(map(len, archive['records'])))
+        return
     result = compare(report, report_hash, archive)
     if args.output:
         raw = canonical(result).encode()

@@ -435,6 +435,8 @@ python3.11 -B "$tools/grid_factory_proofs.py" --from-archives "$proof_out/verifi
 
 查看 `summary.json` 的 `complete` 和 `missing`。仅导入 Ethereum 时仍缺 BSC。可将 `requests.json` 中 BSC 的原始请求交给历史节点，把返回的 `2.json` 和已入库的 `1.json` 放在同一个新目录，通过 `--responses` 离线导入。同一请求只能选文件或 RPC 其中一种来源。核验通过后将 `supplement.json` 交给正常进程复验。补件本身不能证明正常进程已完成解析或报价。
 
+若按数值高度逐槽读取，可添加 `--by-number evm:56 --single-slot evm:56`。传输失败时用报错中的链和 `wire id` 定位 `requests.json` 内的分槽请求。HTTP 状态、超时及连接错误与节点返回的 RPC 错误码分开报告，诊断不打印端点或响应正文。即使按高度请求，最终仍按原块的状态根验证。
+
 当历史节点只接受数字高度时，增加 `--by-number evm:56`。只允许从固定归档推导高度，BSC 为 136159243。若单次只能读取一个存储槽，再增加 `--single-slot evm:56`。两项可独立使用。默认的 `request` 保留区块哈希和双向映射键，非默认模式另在 `wire_requests` 记录实际请求。按编号逐槽请求 BSC 时，两个响应分别为 `211.json`、`212.json`。离线导入时使用相同选项和完整的同组原件。先核对每个响应的请求 ID、键、账户证明和存储根，再用归档状态根验证合并后的证明并执行两个方向的 `getPair`。
 
 已有七链固定回放报告和对应 V3 参考时，可单独验证 BSC 缺槽隔离。运行 `python3.11 -B "$tools/grid_bsc_rejection.py" --reports "$XONE_GRID_REPORTS" --go-parser "$PARSER" --router "$ROUTER" --out "$proof_out/rejection"`。本地 RPC 为 BSC 的双向工厂请求返回同一块上仅含代理槽的原始证明。Go 重试须报告 `STATE_STORAGE_REQUEST_COVERAGE`，BSC 不得就绪，四种报价均应返回 503。Ethereum V3 作为健康对照在检查前后均须通过四种报价。该报告的 `strict_coverage_added` 固定为 0。
@@ -461,11 +463,13 @@ python3.11 -B "$tools/bsc_recent_follow.py" --parser-bin "$PARSER" --router-bin 
 python3.11 -B "$tools/bsc_recent_quotes.py" --report "$out/online/report.json" --output "$out/quotes.json"
 python3.11 -B "$tools/bsc_recent_quotes.py" --report "$out/online/report.json" \
   --replay "$out/quotes.json" --expected-sha256 "$QUOTES_SHA256"
+python3.11 -B "$tools/bsc_recent_quotes.py" --report "$out/offline/report.json" \
+  --baseline-report "$out/online/report.json" --replay "$out/quotes.json" --expected-sha256 "$QUOTES_SHA256"
 ```
 
-第一条从 QuickNode 和 BNB Chain 官方节点读取已终局高度，取较低者并核对区块与回执。QuickNode 提供证明。第二条使用第一条输出的摘要离线复验。两次均检查带调用者和接收方的双向报价、停机拒绝及同盘恢复。第三条使用 PublicNode 和 Alchemy 按区块哈希读取原合约。第四条使用第三条输出的摘要和同一份进程报告离线复核。
+第一条从 QuickNode 和 BNB Chain 官方节点读取已终局高度，取较低者并核对区块与回执。QuickNode 提供证明。第二条使用第一条输出的摘要离线复验。两次均检查带调用者和接收方的双向报价、停机拒绝及同盘恢复。第三条使用 PublicNode 和 Alchemy 按区块哈希读取原合约。第四条使用第三条输出的摘要和同一份进程报告离线复核。第五条先用原始进程报告验证合约读数归档，再用同一份证据核对新进程的区块、池状态和报价。保留原始报告和归档的摘要，跨版本复验无需重新访问节点。
 
-连续窗口验收需要在前两条 `bsc_recent_follow.py` 命令中都加 `--window`，并使用新归档与输出目录。两条 `bsc_recent_quotes.py` 命令自动识别报告。采集器查询较低已终局高度之前的 80 个区块，选取最近一次该池成交所在块及前后各一块，逐块读取双源回执。范围内的两个增量块只支持 Sync 和 Swap 配对的成交，不支持同时发生增减流动性。
+连续窗口验收需要在前两条 `bsc_recent_follow.py` 命令中都加 `--window`，并使用新归档与输出目录。三条 `bsc_recent_quotes.py` 命令自动识别报告。采集器查询较低已终局高度之前的 80 个区块，选取最近一次该池成交所在块及前后各一块，逐块读取双源回执。范围内的两个增量块只支持 Sync 和 Swap 配对的成交，不支持同时发生增减流动性。
 
 每个增量核对父块、提交序号、解析器日志中的事件编号和金额、储备、手续费不变量、累计价格与当前报价。中间块必须有成交且报价变化。末块重启使用同一状态核验新视图。独立原合约附录按源和高度保留 17 次调用，三块两源共 102 次。
 

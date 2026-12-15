@@ -1,6 +1,8 @@
 """Check grouped factory reads and supplement publication independently of RPC availability."""
 from copy import deepcopy
 from hashlib import sha256
+from http.client import IncompleteRead
+from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -9,6 +11,7 @@ import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError, URLError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import grid_factory_proofs as factory
@@ -99,8 +102,44 @@ class FactoryProofTests(unittest.TestCase):
                     factory.main(['--from-archives', str(out), '--by-number', 'evm:56', '--single-slot', 'evm:56',
                                   '--rpc', 'evm:56', 'GRID_TEST_ENDPOINT', '--partial'])
                 self.assertNotIn(url, str(error.exception))
+                if change == 'error':
+                    self.assertEqual(str(error.exception), 'evm:56: factory RPC error code -32005')
+                else:
+                    self.assertIn('evm:56: factory wire id 212', str(error.exception))
                 self.assertFalse((out / 'supplement.json').exists())
                 self.assertFalse((out / 'responses/212.json').exists())
+
+    def test_transport_diagnostics_identify_second_slot_without_exposing_provider(self):
+        url = 'https://archive.example/private'
+        _, bsc = factory.requests_for(parser_fields())
+        first, _ = factory.transport_requests(bsc, True, True)
+        ok = 200, factory.encode(response(dict(request=first))), url
+        failures = [
+            (HTTPError(url, 403, url, {}, BytesIO(url.encode())), 'HTTP 403'),
+            (HTTPError(url, 429, url, {}, BytesIO(url.encode())), 'HTTP 429'),
+            ((503, url.encode(), url), 'HTTP 503'),
+            ((url, url.encode(), url), 'invalid HTTP status'),
+            (TimeoutError(url), 'timeout'),
+            (URLError(TimeoutError(url)), 'timeout'),
+            (URLError(url), 'connection failed'),
+            (ConnectionResetError(url), 'connection failed'),
+            (IncompleteRead(url.encode()), 'connection failed'),
+            (ValueError(url), 'request validation failed'),
+            ((200, url.encode(), url), 'invalid factory response JSON'),
+        ]
+        for failure, label in failures:
+            with self.subTest(label=label), TemporaryDirectory() as tmp, \
+                    patch.object(factory, 'generate_fields', return_value=parser_fields()), \
+                    patch.dict(os.environ, GRID_TEST_ENDPOINT=url), \
+                    patch.object(factory, 'request', side_effect=[ok, failure]):
+                out = Path(tmp) / 'result'
+                with self.assertRaises(ValueError) as error:
+                    factory.main(['--from-archives', str(out), '--by-number', 'evm:56', '--single-slot', 'evm:56',
+                                  '--rpc', 'evm:56', 'GRID_TEST_ENDPOINT', '--partial'])
+                self.assertEqual(str(error.exception), f'evm:56: factory wire id 212: {label}')
+                self.assertEqual((out / 'responses/211.json').read_bytes(), ok[1])
+                self.assertFalse((out / 'responses/212.json').exists())
+                self.assertFalse((out / 'supplement.json').exists())
 
     def test_group_by_chain_factory_and_anchor_then_split_by_key(self):
         fields = parser_fields()
