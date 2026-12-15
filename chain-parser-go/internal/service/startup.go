@@ -72,6 +72,7 @@ func (s *Service) initializeChain(ctx context.Context, chain config.Chain, actor
 // Reanchor verifies identity again before state collection, so Tick can repair a
 // source rejected at startup without ever publishing from an unverified source.
 func (s *Service) failChain(ctx context.Context, chain config.Chain, cause error, event string) {
+	stopping := (event == "chain_sync_failed" || event == "chain_start_failed") && s.traceResult(ctx, cause) == errShutdownCancelled
 	if ctx.Err() != nil {
 		cleanup, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
@@ -93,10 +94,14 @@ func (s *Service) failChain(ctx context.Context, chain config.Chain, cause error
 			s.log.Event("error", "source_dlq_failed", map[string]any{"chain_key": chain.Key, "error_code": "SOURCE_DLQ_WRITE"})
 		}
 	}
-	s.lastError.Add(1)
 	if w := s.takeSession(chain.Key); w != nil {
 		w.close()
 	}
+	if stopping {
+		s.log.Event("info", "chain_sync_cancelled", map[string]any{"chain_key": chain.Key, "reason": "shutdown"})
+		return
+	}
+	s.lastError.Add(1)
 	fields := map[string]any{"chain_key": chain.Key, "error_code": cause.Error()}
 	var witness *evm.NativeWitnessError
 	if errors.As(cause, &witness) {

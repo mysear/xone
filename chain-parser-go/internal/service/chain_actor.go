@@ -25,9 +25,12 @@ type chainActor struct {
 }
 
 type startupAttempt struct {
-	done chan struct{}
-	err  error
+	done     chan struct{}
+	err      error
+	lifetime context.Context
 }
+
+type independentCaller struct{}
 
 type chainStartResult struct {
 	index  int
@@ -115,6 +118,11 @@ func (s *Service) beginOperation(parent context.Context) (context.Context, func(
 	run := s.activeContext
 	if run == nil {
 		run = s.runContext
+	}
+	// A caller-specific cancel can race shutdown. Keep its original signal
+	// distinct from the service lifetime used by the periodic owner poll.
+	if s.startup != nil && parent.Done() != nil && parent.Done() != run.Done() && parent.Done() != s.startup.lifetime.Done() {
+		parent = context.WithValue(parent, independentCaller{}, parent)
 	}
 	s.lifecycleMu.Unlock()
 	ctx, cancel := context.WithCancel(parent)

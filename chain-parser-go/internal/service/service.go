@@ -267,7 +267,7 @@ func (s *Service) Start(ctx context.Context) (result error) {
 			return completed()
 		}
 	}
-	attempt := &startupAttempt{done: make(chan struct{})}
+	attempt := &startupAttempt{done: make(chan struct{}), lifetime: parent}
 	s.startup = attempt
 	run, cancelRun := context.WithCancel(s.runContext)
 	stopParent := context.AfterFunc(parent, cancelRun)
@@ -383,7 +383,7 @@ func (s *Service) reanchorAttempt(parent context.Context, chain config.Chain, fo
 	var publishedRef *domain.SnapshotRef
 	defer func() {
 		if result != nil || publishedRef != nil {
-			s.traceBlock(chain.Key, "baseline", started, observed, publishedRef, fork, result)
+			s.traceBlock(chain.Key, "baseline", started, observed, publishedRef, fork, s.traceResult(parent, result))
 		}
 	}()
 	ctx, cancel := attempt.limit(parent)
@@ -833,9 +833,9 @@ func (s *Service) syncChain(ctx context.Context, ch config.Chain) (result error)
 		// An alternate read or a successful reanchor can mask a failed
 		// block. Keep its observation distinct from the recovery span.
 		if readFailure != nil {
-			s.traceBlock(ch.Key, stage, started, observed, nil, false, readFailure)
+			s.traceBlock(ch.Key, stage, started, observed, nil, false, s.traceResult(ctx, readFailure))
 		} else if result != nil {
-			s.traceBlock(ch.Key, stage, started, observed, nil, false, result)
+			s.traceBlock(ch.Key, stage, started, observed, nil, false, s.traceResult(ctx, result))
 		}
 	}()
 	ctx, beaconView, e := s.beaconContext(ctx, ch)

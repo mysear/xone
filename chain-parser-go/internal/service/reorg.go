@@ -50,7 +50,9 @@ func (s *Service) recoverForkFrom(ctx context.Context, ch config.Chain, old doma
 		head = observation.head
 	}
 	var committed *domain.SnapshotRef
-	defer func() { s.traceBlock(ch.Key, "reorg", started, head, committed, true, result) }()
+	defer func(parent context.Context) {
+		s.traceBlock(ch.Key, "reorg", started, head, committed, true, s.traceResult(parent, result))
+	}(ctx)
 	if ch.BeaconFinality != nil {
 		return errors.Join(errors.New("BEACON_FINALITY_PARENT_CONFLICT"), s.revokeScope(ctx, ch, old))
 	}

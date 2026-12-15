@@ -12,7 +12,38 @@ import (
 
 	"xone/chain-parser-go/internal/domain"
 	"xone/chain-parser-go/internal/ingest"
+	"xone/chain-parser-go/internal/rpc"
 )
+
+var errShutdownCancelled = errors.New("SERVICE_SHUTDOWN_CANCELLED")
+
+// Only classify bare cancellation or its exact RPC envelope at shutdown.
+// An individual request, deadline, joined failure or startup rollback must
+// still be reported as an error. Never replace the error returned to callers.
+func (s *Service) traceResult(ctx context.Context, err error) error {
+	call, rpcError := err.(*rpc.CallError)
+	if err != context.Canceled && !(rpcError && call.Class == rpc.Canceled && call.Cause == context.Canceled && call.Code == context.Canceled.Error()) {
+		return err
+	}
+	if ctx.Err() != context.Canceled {
+		return err
+	}
+	if caller, ok := ctx.Value(independentCaller{}).(context.Context); ok && caller.Err() != nil {
+		return err
+	}
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+	if s.startup != nil && s.startup.lifetime.Err() != nil {
+		if s.startup.lifetime.Err() == context.Canceled {
+			return errShutdownCancelled
+		}
+		return err
+	}
+	if s.closed.Load() {
+		return errShutdownCancelled
+	}
+	return err
+}
 
 // Sample by block identity so duplicate observations and retries agree.
 // Only published references can supply snapshot fields. In particular a
@@ -61,7 +92,9 @@ func (s *Service) traceBlock(chain, stage string, start time.Time, block domain.
 	if reorg {
 		level, fields["outcome"], fields["reorg"] = "warn", "reorg", true
 	}
-	if err != nil {
+	if err == errShutdownCancelled {
+		fields["outcome"], fields["reason"] = "cancelled", "shutdown"
+	} else if err != nil {
 		level, fields["outcome"] = "error", "error"
 		// Provider errors can contain raw URLs, addresses and request data.
 		var staged *ingest.StageError

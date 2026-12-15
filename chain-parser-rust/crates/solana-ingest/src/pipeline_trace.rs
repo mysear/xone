@@ -6,6 +6,23 @@ use std::hash::{BuildHasher, RandomState};
 use std::time::Instant;
 use xone_domain::BlockRef;
 
+#[derive(Clone, Copy)]
+enum Failure<'a> {
+    Shutdown,
+    Error(&'a str),
+}
+
+impl<'a> Failure<'a> {
+    fn classify(stage: &str, code: &'a str, stopping: bool) -> Self {
+        // A shutdown can race a real source or commit error. Only the
+        // baseline cancellation path returns this lifecycle error on stop.
+        match (stage, code, stopping) {
+            ("baseline", "PARSER_ALREADY_STARTED_OR_CLOSED", true) => Self::Shutdown,
+            _ => Self::Error(code),
+        }
+    }
+}
+
 pub(super) struct Attempt {
     pipeline: &'static str,
     started: Instant,
@@ -60,17 +77,18 @@ impl Attempt {
             return;
         }
         self.reported = true;
-        self.emit(parser, chain, false, Some(code));
+        let failure = Failure::classify(self.pipeline, code, *parser.stream_stop.borrow());
+        self.emit(parser, chain, false, Some(failure));
     }
 
-    fn emit(&self, parser: &Parser, chain: &str, published: bool, error: Option<&str>) {
+    fn emit(&self, parser: &Parser, chain: &str, published: bool, failure: Option<Failure<'_>>) {
         let every = parser
             .config
             .config
             .logging
             .trace_sample_every
             .unwrap_or(100);
-        let Some(mut fields) = self.fields(chain, published, error, every) else {
+        let Some(mut fields) = self.fields(chain, published, failure, every) else {
             return;
         };
         // Only correlate a matching visible image. Never block the owner on diagnostics.
@@ -89,7 +107,7 @@ impl Attempt {
                 }
             }
         }
-        let level = if error.is_some() {
+        let level = if matches!(failure, Some(Failure::Error(_))) {
             "error"
         } else if self.reorg {
             "warn"
@@ -103,9 +121,13 @@ impl Attempt {
         &self,
         chain: &str,
         published: bool,
-        error: Option<&str>,
+        failure: Option<Failure<'_>>,
         every: u32,
     ) -> Option<Value> {
+        let error = match failure {
+            Some(Failure::Error(code)) => Some(code),
+            _ => None,
+        };
         let fork = error.is_some_and(|code| {
             matches!(
                 code,
@@ -134,10 +156,13 @@ impl Attempt {
         let id = digest.finalize();
         let mut prefix = [0; 8];
         prefix.copy_from_slice(&id[..8]);
-        if !reorg && error.is_none() && u64::from_be_bytes(prefix) % u64::from(every.max(1)) != 0 {
+        if !reorg && failure.is_none() && u64::from_be_bytes(prefix) % u64::from(every.max(1)) != 0
+        {
             return None;
         }
-        let outcome = if error.is_some() {
+        let outcome = if matches!(failure, Some(Failure::Shutdown)) {
+            "cancelled"
+        } else if error.is_some() {
             "error"
         } else if reorg {
             "reorg"
@@ -164,6 +189,8 @@ impl Attempt {
         // Never serialize arbitrary error text or provider input.
         if let Some(code) = error {
             fields["error_code"] = json!(if fork { code } else { "PIPELINE_FAILED" });
+        } else if matches!(failure, Some(Failure::Shutdown)) {
+            fields["reason"] = json!("shutdown");
         }
         Some(fields)
     }
@@ -172,6 +199,35 @@ impl Attempt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_stopped_baseline_lifecycle_errors_are_cancellations() {
+        let closed = "PARSER_ALREADY_STARTED_OR_CLOSED";
+        let observe = |stage, code, stopping| {
+            let failure = Failure::classify(stage, code, stopping);
+            Attempt::new(stage)
+                .fields("solana", false, Some(failure), 1_000_000)
+                .unwrap()
+        };
+        let cancelled = observe("baseline", closed, true);
+        assert_eq!(cancelled["outcome"], "cancelled");
+        assert_eq!(cancelled["reason"], "shutdown");
+        assert!(cancelled.get("error_code").is_none());
+        for fields in [
+            observe("baseline", closed, false),
+            observe("yellowstone", closed, true),
+            observe("baseline", "BASELINE_DEADLINE", true),
+            observe("baseline", "BASELINE_DEADLINE", false),
+        ] {
+            assert_eq!(fields["outcome"], "error");
+            assert_eq!(fields["error_code"], "PIPELINE_FAILED");
+            assert!(fields.get("reason").is_none());
+        }
+        let fork = observe("baseline", "FINALIZED_BASELINE_CONFLICT", true);
+        assert_eq!(fork["outcome"], "error");
+        assert_eq!(fork["error_code"], "FINALIZED_BASELINE_CONFLICT");
+        assert_eq!(fork["reorg"], true);
+    }
 
     #[test]
     fn samples_by_block_and_preserves_all_forks_and_failures() {
@@ -189,7 +245,12 @@ mod tests {
                 assert_eq!(fields["trace_id"], other["trace_id"]);
             }
             let error = trace
-                .fields("solana", false, Some("STREAM_FINALIZED_FORK"), 1_000_000)
+                .fields(
+                    "solana",
+                    false,
+                    Some(Failure::Error("STREAM_FINALIZED_FORK")),
+                    1_000_000,
+                )
                 .unwrap();
             assert_eq!(error["reorg"], true);
             assert_eq!(error["block_number"], slot);
@@ -219,7 +280,12 @@ mod tests {
             "reorg"
         );
         let error = Attempt::new("baseline")
-            .fields("solana", false, Some(&block.hash), 1_000_000)
+            .fields(
+                "solana",
+                false,
+                Some(Failure::Error(&block.hash)),
+                1_000_000,
+            )
             .unwrap();
         assert!(error.get("block_number").is_none());
         assert!(error.get("block_hash").is_none());
