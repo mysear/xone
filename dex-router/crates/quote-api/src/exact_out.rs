@@ -306,13 +306,17 @@ impl Api {
             verified_backend.is_some(),
             &self.exact_out_cache,
             |cache| {
-                let clock_ms = now_ms();
+                let cutoff = crate::quote_flight::reuse_cutoff(
+                    now_ms(),
+                    self.config.config.api.quote_timeout_ms,
+                    self.config.config.routing.quote_ttl_ms,
+                );
                 cache
                     .iter()
                     .find(|(_, c)| {
                         c.request_hash == request_hash
                             && c.view.source == view.source
-                            && c.expires > clock_ms
+                            && c.expires > cutoff
                             && c.view.is_valid()
                             && crate::state_policy::can_reuse_quote(&c.response)
                     })

@@ -1037,6 +1037,24 @@ python3 -B integration/tools/acceptance/shared_evm_replay.py \
 
 用 `python3.11 -B integration/tools/acceptance/shared_replay_latency.py "$OUT"` 检查本次 `--out` 指定的目录。工具按阶段核对健康主副本的服务端日志和请求标识，分别报告全程、暂停期间和每批的 P50、P95、P99 及重复请求和报价 ID 数量。全程及暂停期间的成功报价均要求 P95 ≤ 200 毫秒、P99 ≤ 500 毫秒。故障拒绝单列。统计包含缓存复用，重复请求数无法直接换算为命中率。这项验收限定在同机固定历史回放。
 
+### 八链并发报价与两条链连续更新
+
+使用上面的七链原件和 Solana 目录，另提供已验收的 [BSC 三块窗口](#bsc-pancake-v2-已终局单池对照)、Base 活跃窗口目录及三字附录。每次使用新输出目录。日志默认 INFO，增加 `--debug` 可对 Go 解析器与 Router 启用 DEBUG。
+
+```sh
+python3.11 -B integration/tools/acceptance/shared_update_replay.py \
+  --go-parser "$PARSER" --router "$ROUTER" --reports "$REPORTS" \
+  --solana-parser "$RUST_PARSER" --solana-case cpmm --out "$OUT" \
+  --bsc-archive "$BSC_SOURCE" --bsc-sha256 "$BSC_SHA256" \
+  --base-directory "$BASE_DIR" --word-archive "$WORDS" --word-sha256 "$WORD_SHA256"
+
+python3.11 -B integration/tools/acceptance/shared_update_latency.py "$OUT" --output "$OUT/latency.json"
+```
+
+依次选择 `cpmm`、`clmm` 和 `orca`。两个 Router 初始均须通过八链报价。停止一个副本后，同时推进 BSC Pancake V2 和 Base Slipstream 的历史区块两次，再用空目录重建副本。每批八链请求必须同时在途。允许同批请求分属更新前后的两个视图，每笔按其快照核对金额，已切到新引用后不得回退。其余五条 EVM 链和 Solana 使用固定状态。
+
+`during` 统计整个更新阶段的批次。`actual_overlap` 按各次 HTTP 请求的起止时间筛选与区块推进到消费完成之间有交集的请求，用匹配的服务端日志计算延迟。Solana 估算与绑定报价分别计数。重复请求和缓存复用保留在统计中。此用例使用本机 HTTP 开发日志，不能替代主网同窗、Kafka、独立故障域或生产容量验收。
+
 `public-evm-window-test` 默认从 BNB Smart Chain 主网采集正常 Go owner 的启动快照和至少三个连续提交。验收检查同一 generation 内的父块、journal 序号和完整池状态，在第二个公开端点复核首末池状态。封存的 finalized 响应提供首末区块锚点。离线阶段用两个只读本地回放端点按编号解码，在空 Pebble 目录重建 journal，核对两份完整快照、每条记录的编号和状态摘要，以及包含交易事实的 staging 摘要。构建后可用 `python3 -B integration/tools/acceptance/public_evm_window.py --chain polygon --commits 3` 复验其他指定主网。结果记录区块与完整截面摘要，命令退出时清理本次归档和临时库。
 
 <a id="bsc-parlia-finality"></a>

@@ -21,19 +21,24 @@ func (s *Service) currentBootstrap(store *reducer.Store) (journal.Bootstrap, boo
 	return boot, err == nil && s.currentReferenceFresh(boot.Snapshot.Reference)
 }
 
-// Check the committed control-plane projection without reading the chain
-// actor's mutable lease or holding a reducer lock across I/O.
 func (s *Service) canServeReference(ctx context.Context, ref domain.SnapshotRef) bool {
+	current, ok := s.checkedHead(ctx, ref)
+	return ok && current == ref
+}
+
+// Check the committed control-plane projection of ref without holding a reducer
+// lock across I/O. A different head is only a retry hint, never authorization.
+func (s *Service) checkedHead(ctx context.Context, ref domain.SnapshotRef) (domain.SnapshotRef, bool) {
 	store := s.stores[ref.Block.ChainKey]
 	if s.closed.Load() || store == nil || !s.currentReferenceFresh(ref) {
-		return false
+		return domain.SnapshotRef{}, false
 	}
 	if s.cfg.Config.Journal.Transport == "kafka" {
 		s.lifecycleMu.Lock()
 		pg := s.control
 		s.lifecycleMu.Unlock()
 		if pg == nil {
-			return false
+			return domain.SnapshotRef{}, false
 		}
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, time.Duration(s.cfg.Config.Control.RenewalMS)*time.Millisecond)
@@ -46,13 +51,36 @@ func (s *Service) canServeReference(ctx context.Context, ref domain.SnapshotRef)
 			WriterEpoch: ref.WriterEpoch,
 		}
 		if pg.CheckCommittedReference(ctx, lease, ref) != nil {
-			return false
+			return domain.SnapshotRef{}, false
 		}
 	}
 	// The chain may have advanced, revoked its scope, or expired while the
 	// control plane was checked.
 	current, ready := store.CurrentReference()
-	return ready && current == ref && ctx.Err() == nil && !s.closed.Load() && s.currentReferenceFresh(ref)
+	return current, ready && ctx.Err() == nil && !s.closed.Load() && s.currentReferenceFresh(ref)
+}
+
+// A queued writer can commit a child between Current's pool copy and the
+// readiness check. Retry once, only for that exact child under the same fences.
+func (s *Service) checkedSnapshot(ctx context.Context, snapshot domain.Snapshot) (domain.Snapshot, bool) {
+	ref := snapshot.Reference
+	head, ok := s.checkedHead(ctx, ref)
+	if !ok || head == ref {
+		return snapshot, ok
+	}
+	if !head.Block.Extends(ref.Block) || head.JournalSeq <= ref.JournalSeq {
+		return snapshot, false
+	}
+	ref.Block = head.Block
+	ref.JournalSeq++
+	if head != ref {
+		return snapshot, false
+	}
+	next, ready := s.stores[head.Block.ChainKey].Current()
+	if !ready || next.Reference != head || !s.canServeReference(ctx, head) {
+		return snapshot, false
+	}
+	return next, true
 }
 
 func (s *Service) hasReadyChain(ctx context.Context) bool {

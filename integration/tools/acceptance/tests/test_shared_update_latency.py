@@ -1,0 +1,127 @@
+import hashlib
+import json
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import shared_update_latency as latency
+
+
+class UpdateLatencyTests(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.path = Path(temp.name)
+        active = dict(snapshots={}, views={})
+        for key in latency.ACTIVE:
+            active['snapshots'][key] = [dict(reference=self.ref(key, i)) for i in range(3)]
+            active['views'][key] = ['v0', 'v1', 'v2']
+        self.logs = {k: [] for k in latency.LOGS}
+        self.report = dict(passed=True, active=active, logs={}, waves=[], stopped_ns=29, rebuilt_ns=89,
+                           advances_ns=[39, 69], consumed_ns=[42, 72])
+        updates = [dict(stage='updating', step=step) for step in (1, 1, 2, 2)]
+        for i, (router, stage, step) in enumerate(latency._stages(updates), 1):
+            group = {}
+            for key in latency.SCOPE:
+                rows = []
+                for pos, (kind, direction) in enumerate(latency.QUOTE_DIRECTIONS):
+                    version = step if key in latency.ACTIVE else 0
+                    if key in latency.ACTIVE and (i in (3, 6) or (i in (4, 7) and pos == 0)):
+                        version -= 1
+                    ref = self.ref(key, version)
+                    view = f'v{version}'
+                    uid = f'{key}-{pos}'
+                    start = i * 10 + pos
+                    row = dict(kind=kind, zero_for_one=direction, request_hash=uid, quote_id=uid,
+                               started_ns=start, finished_ns=start + 1, elapsed_ns=1)
+                    if key in latency.ACTIVE:
+                        row.update(reference=ref, view=view, quote=dict(quoteId=uid, requestHash=uid,
+                                   snapshotRef=ref, quoteViewId=view, kind=kind))
+                    trace = dict(verification='FAST', outcome='success', http_status=200, duration_ns=dict(total=10),
+                                 kind=kind, snapshot_ref=ref, quote_view_id=view)
+                    log = self.logs[router]
+                    if key == latency.SOLANA:
+                        # Each Solana cell has an estimate followed by a bound quote.
+                        row.update(estimate_request_hash='e' + uid, started_ns=start+pos, finished_ns=start+pos+1,
+                                   bound=dict(started_ns=start+pos+1, finished_ns=start+pos+2, elapsed_ns=1))
+                        log.append(dict(trace, estimate=True, requestHash='e'+uid, request_id=str(len(log))))
+                    log.append(dict(trace, estimate=False, requestHash=uid, quote_id=uid, request_id=str(len(log))))
+                    rows.append(row)
+                group[key] = dict(ready=True, rows=rows, reference=ref, view=view)
+            self.report['waves'].append(dict(router=router, stage=stage, step=step, observations=group,
+                                              window=latency.common_window(group)))
+
+    @staticmethod
+    def ref(key, n):
+        return dict(block=dict(chain_key=key, hash=str(n), parent_hash=str(n-1), number_or_slot=n), journal_seq=n)
+
+    def audit(self):
+        for pid, (router, rows) in enumerate(self.logs.items(), 1):
+            path = latency.LOGS[router]
+            data = b''.join(json.dumps(dict(event='quote_trace', fields=r)).encode() + b'\n' for r in rows)
+            (self.path / path).parent.mkdir(exist_ok=True)
+            (self.path / path).write_bytes(data)
+            self.report['logs'][router] = dict(path=path, pid=pid, state_directory=router,
+                                               sha256=hashlib.sha256(data).hexdigest())
+        (self.path / 'report.json').write_text(json.dumps(self.report))
+        return latency.audit(self.path)
+
+    def test_mixed_waves_and_repeated_requests(self):
+        self.logs['primary'][:36] = reversed(self.logs['primary'][:36])
+        result = self.audit()
+        self.assertTrue(result['passed'])
+        self.assertEqual(result['overall']['count'], 360)
+        self.assertEqual(result['during']['count'], 144)
+        self.assertEqual(result['per_chain'][latency.SOLANA]['count'], 80)
+        self.assertEqual(set(result['waves'][3]['mixed_chains']), latency.ACTIVE)
+
+    def test_per_chain_budget(self):
+        self.logs['original'][0]['duration_ns']['total'] = 500_000_001
+        result = self.audit()
+        self.assertTrue(result['overall']['passed'])
+        self.assertFalse(result['passed'])
+
+    def test_only_http_intervals_that_intersect_the_update(self):
+        self.report['consumed_ns'][0] = 41
+        actual = self.audit()['actual_overlap']
+        first, second = actual['steps']
+        self.assertEqual(actual['overall']['count'], 24)
+        self.assertEqual(first['overall']['count'], 8)
+        self.assertEqual(first['solana_estimate']['count'], 1)
+        self.assertEqual(first['solana_bound']['count'], 0)
+        self.assertIsNone(first['solana_bound']['p99_ns'])
+        self.assertEqual(second['overall']['count'], 16)
+        self.assertEqual(second['solana_bound']['count'], 1)
+        self.assertEqual(actual['per_chain']['evm:56']['count'], 3)
+
+    def test_overlap_latency_uses_identity_not_log_order(self):
+        # The third primary wave is the first one after advance. Move a
+        # slow first request to the end of the log slice.
+        batch = self.logs['primary'][72:108]
+        batch[0]['duration_ns'] = dict(total=123456)
+        self.logs['primary'][72:108] = reversed(batch)
+        result = self.audit()
+        self.assertEqual(result['actual_overlap']['overall']['p99_ns'], 123456)
+        self.assertEqual(result['during']['p99_ns'], 10)
+
+    def test_missing_trace(self):
+        self.logs['rebuilt'].pop()
+        with self.assertRaisesRegex(ValueError, 'UPDATE_TRACE_MISMATCH'):
+            self.audit()
+
+    def test_double_consumption(self):
+        self.logs['primary'][1]['request_id'] = self.logs['primary'][0]['request_id']
+        with self.assertRaisesRegex(ValueError, 'UPDATE_TRACE_DUPLICATE'):
+            self.audit()
+
+    def test_timing_or_reference_mismatch(self):
+        self.report['advances_ns'][0] = 41
+        with self.assertRaisesRegex(ValueError, 'UPDATE_LOAD_SPAN'):
+            self.audit()
+        self.report['advances_ns'][0] = 39
+        state = self.report['waves'][3]['observations']['evm:56']
+        state['rows'][2]['reference'] = state['rows'][0]['reference']
+        with self.assertRaisesRegex(ValueError, 'UPDATE_REFERENCE_ORDER'):
+            self.audit()

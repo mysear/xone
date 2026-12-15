@@ -1281,7 +1281,10 @@ func (s *Service) Handler() http.Handler {
 			return
 		}
 		snapshot, ok := store.Current()
-		if !ok || !s.canServeReference(r.Context(), snapshot.Reference) {
+		if ok {
+			snapshot, ok = s.checkedSnapshot(r.Context(), snapshot)
+		}
+		if !ok {
 			write(w, 503, map[string]string{"error": "CHAIN_NOT_READY"})
 			return
 		}
@@ -1294,7 +1297,9 @@ func (s *Service) Handler() http.Handler {
 			return
 		}
 		snapshot, ready := store.Current()
-		ready = ready && s.canServeReference(r.Context(), snapshot.Reference)
+		if ready {
+			snapshot, ready = s.checkedSnapshot(r.Context(), snapshot)
+		}
 		report := map[string]any{"ready": ready, "snapshot_ref": snapshot.Reference, "history_gaps": snapshot.HistoryGaps, "readiness_scope": "PARSER_STATE_SCOPE"}
 		if selector := s.baselineRouting[r.PathValue("chain")]; selector != nil {
 			report["baseline_rpc_selection"] = selector.status()

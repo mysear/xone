@@ -4,6 +4,13 @@ use super::*;
 use std::sync::Weak;
 use tokio::sync::OwnedMutexGuard;
 
+// Leave one request budget for using a cache hit (e.g. reading its evidence).
+// Keep the first half of short-lived quotes eligible even for longer budgets.
+// This cutoff only selects hits; evidence remains valid until its original expiry.
+pub(super) fn reuse_cutoff(clock_ms: u64, timeout_ms: u64, ttl_ms: u64) -> u64 {
+    clock_ms.saturating_add(timeout_ms.min(ttl_ms / 2))
+}
+
 #[derive(Default)]
 pub(super) struct Flights(Mutex<BTreeMap<String, Weak<Queue>>>);
 
@@ -131,6 +138,70 @@ mod tests {
 
     fn deadline() -> Instant {
         Instant::now() + Duration::from_secs(5)
+    }
+
+    #[test]
+    fn reuse_budget_preserves_half_of_short_ttls_and_cannot_wrap() {
+        assert_eq!(reuse_cutoff(3_499, 1_500, 5_000), 4_999);
+        assert_eq!(reuse_cutoff(3_500, 1_500, 5_000), 5_000);
+        assert_eq!(reuse_cutoff(4_998, 1_500, 5_000), 6_498);
+        assert_eq!(reuse_cutoff(20, 1_500, 101), 70);
+        assert_eq!(reuse_cutoff(20, 1_500, 1), 20);
+        assert_eq!(reuse_cutoff(u64::MAX - 1, 1_500, 5_000), u64::MAX);
+    }
+
+    #[tokio::test]
+    async fn both_modes_refresh_near_expiry_and_reuse_the_new_entry() {
+        let (mut config, snapshot, mut request) = cache_gc::tests::direct_v2_fixture();
+        config.config.routing.quote_ttl_ms = 60_000;
+        let api = Api::new(config).unwrap();
+        api.replica.install_baseline(snapshot).unwrap();
+        let quote = |input: Value| {
+            let api = &api;
+            async move {
+                if input["kind"] == "EXACT_OUT" {
+                    api.quote_exact_out(serde_json::from_value(input).unwrap())
+                        .await
+                        .unwrap()
+                } else {
+                    api.quote(serde_json::from_value(input).unwrap())
+                        .await
+                        .unwrap()
+                }
+            }
+        };
+        for exact_out in [true, false] {
+            let first = quote(request.clone()).await;
+            let id = first["quoteId"].as_str().unwrap();
+            // Advance only the lookup metadata to the refresh boundary. Leave
+            // the original response untouched and ensure it remains retrievable.
+            let boundary = now_ms() + api.config.config.api.quote_timeout_ms;
+            if exact_out {
+                api.exact_out_cache
+                    .lock()
+                    .unwrap()
+                    .get_mut(id)
+                    .unwrap()
+                    .expires = boundary;
+            } else {
+                api.cache.lock().unwrap().get_mut(id).unwrap().expires = boundary;
+            }
+            // The plan identity includes millisecond time. Avoid a same-tick collision.
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            let next = quote(request.clone()).await;
+            assert_ne!(next["quoteId"], first["quoteId"]);
+            assert_eq!(next["requestHash"], first["requestHash"]);
+            assert_eq!(quote(request.clone()).await["quoteId"], next["quoteId"]);
+            if exact_out {
+                assert_eq!(api.exact_out_evidence(id).unwrap()["quote"], first);
+                request["kind"] = "EXACT_IN".into();
+                request["sellAmount"] = first["requiredSellAmount"].clone();
+                request.as_object_mut().unwrap().remove("buyAmount");
+                request.as_object_mut().unwrap().remove("maxSellAmount");
+            } else {
+                assert_eq!(api.cache.lock().unwrap()[id].response, first);
+            }
+        }
     }
 
     #[tokio::test]

@@ -1,0 +1,220 @@
+#!/usr/bin/env python3
+"""Check eight-chain FAST quotes during two owner updates without a second Router."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import ExitStack
+import hashlib
+import json
+from pathlib import Path
+import secrets
+import tempfile
+import threading
+import time
+
+from grid_parity import require
+from r01_public_catalog_evm_process import read_http
+from shared_evm_replay import CHAINS, common_window, grid_check, inputs, replica_match, service
+from shared_solana_case import solana_case
+
+
+MOVING = ('evm:8453', 'evm:56')
+
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def synced(pool, scope, observe, action):
+    gate = threading.Barrier(len(scope), action=action, timeout=90)
+    jobs = {key: pool.submit(observe, key, gate.wait) for key in scope}
+    try:
+        for job in as_completed(jobs.values()):
+            job.result()
+    finally:
+        gate.abort()
+    return {key: job.result() for key, job in jobs.items()}
+
+
+def update(step, batch, active, wait, report, pool):
+    batch('primary', 'updating', step)
+
+    def consume():
+        wait()
+        return time.monotonic_ns()
+
+    def release():
+        nonlocal pending
+        report['advances_ns'].append(time.monotonic_ns())
+        active.advance()
+        pending = pool.submit(consume)
+
+    pending = None
+    # Advance exactly once, when all eight clients reach the second wave.
+    batch('primary', 'updating', step, release)
+    while not pending.done():
+        batch('primary', 'updating', step)
+    report['consumed_ns'].append(pending.result())
+    return batch('primary', 'stable', step)
+
+
+def verify_step(observations, blocks, stage, step):
+    for key in MOVING:
+        rows = observations[key]['rows']
+        heights = [blocks[key].index(row['reference']['block']) for row in rows]
+        allowed = (step - 1, step) if stage == 'updating' else (step,)
+        require(len(rows) == 4 and all(n in allowed for n in heights) and heights == sorted(heights),
+                'UPDATE_ORDER:' + key)
+
+
+def run(args, cases):
+    from shared_update_active import Active
+    token = secrets.token_urlsafe(32)
+    report = dict(waves=[], logs={}, advances_ns=[], consumed_ns=[], solana_case=args.solana_case, debug=args.debug)
+    with ExitStack() as stack:
+        active = Active(stack, args)
+        chains = list(active.chains)
+        require({c['key'] for c in chains} == set(MOVING), 'UPDATE_SOURCES')
+        # Both sources replay locally. Each attempt must fit in the shared 10 s journal timeout.
+        for chain in chains:
+            chain['rpc_retry']['attempt_timeout_ms'] = 9000
+        fixed = {k: v for k, v in cases.items() if k not in MOVING}
+        for key, case in fixed.items():
+            rpc = case['source']
+            server = rpc.serve()
+            stack.callback(server.server_close)
+            stack.callback(server.shutdown)
+            chains.append(dict(key=key, owner_service='chain-parser-go', assignment_version=1,
+                               genesis_hash=rpc.genesis['hash'], rpc_urls=[f'http://127.0.0.1:{server.server_port}'],
+                               pools=[case['pool']], confirmation_tag='finalized', auto_reorg_window=128))
+        root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='xone-update-')))
+        parser, owner = stack.enter_context(service(args.go_parser, 'chain-parser-go', chains, root, args.out, token,
+                                                    debug=args.debug))
+        bank = stack.enter_context(solana_case(args.solana_parser, args.solana_case, root, args.out, token))
+        report.update(owner_pid=owner.pid, solana_pid=bank.pid)
+        scope = (*CHAINS, bank.chain['key'])
+        require(len(set(scope)) == 8 and len(fixed) == 5, 'UPDATE_SCOPE')
+        clients = stack.enter_context(ThreadPoolExecutor(max_workers=len(scope)))
+        waiter = stack.enter_context(ThreadPoolExecutor(max_workers=1))
+        routers = {}
+        targets = [{k: c[k] for k in ('key', 'genesis_hash', 'owner_service', 'assignment_version',
+                                        'confirmation_tag', 'auto_reorg_window')} for c in chains]
+
+        def start(lifetime, name):
+            out = args.out if name == 'primary' else args.out / name
+            if out != args.out:
+                out.mkdir()
+            state = Path(lifetime.enter_context(tempfile.TemporaryDirectory(prefix='xone-update-router-')))
+            require(not any(state.iterdir()) and all(state.name != row['state_directory']
+                    for row in report['logs'].values()), 'UPDATE_REUSED_STATE')
+            router, proc = lifetime.enter_context(service(args.router, 'dex-router', targets, state, out, token,
+                                                         parser, instance=name, solana=bank, debug=args.debug))
+            require(proc.pid not in {p.pid for _, p in routers.values()}, 'UPDATE_REUSED_PID')
+            routers[name] = (router, proc)
+            report['logs'][name] = dict(path=str((out / 'dex-router.log').relative_to(args.out)),
+                                        pid=proc.pid, state_directory=state.name)
+            bank.ready(router, router_pid=proc.pid)
+
+        def baseline(key, router, proc, startup):
+            path = '/internal/chains/' + key
+            deadline = time.monotonic() + 80
+            while True:
+                require(owner.poll() is None and proc.poll() is None, 'UPDATE_SERVICE_EXIT:' + key)
+                base = read_http(parser + path + '/baseline', token)
+                state = read_http(router + path + '/status', token)
+                if base['status'] == state['status'] == 200:
+                    status = state['body']
+                    if status['ready'] and status['snapshot_ref'] == base['body']['reference']:
+                        require(status['scope_pool_count'] == 1 and status['chain_key'] == key, 'UPDATE_SCOPE:' + key)
+                        return base['body'], status
+                require(startup and time.monotonic() < deadline, 'UPDATE_NOT_READY:' + key)
+                time.sleep(.2)
+
+        cancelled = threading.Event()
+
+        def wait():
+            router, proc = routers['primary']
+
+            def alive():
+                require(not cancelled.is_set(), 'UPDATE_CANCELLED')
+                require(all(p.poll() is None for p in (owner, proc, bank.process)), 'UPDATE_PROCESS_EXIT')
+
+            active.wait(parser, router, token, alive=alive)
+
+        def batch(name, stage, step, action=None):
+            router, proc = routers[name]
+            number = len(report['waves'])
+            startup = (stage in ('initial', 'restored') and name != 'primary') or number == 0
+
+            def observe(key, before):
+                if key == bank.chain['key']:
+                    return bank.observe(router, router_pid=proc.pid, before_quotes=before)
+                if key in MOVING:
+                    if startup:
+                        baseline(key, router, proc, True)
+                    return active.observe(key, router, token, before)
+                snapshot, status = baseline(key, router, proc, startup)
+                return dict(ready=True, reference=status['snapshot_ref'], view=status['quote_view_id'],
+                            rows=grid_check(fixed[key], snapshot, status, router, token,
+                                            before_quotes=before, wave=number))
+
+            observations = synced(clients, scope, observe, action)
+            verify_step(observations, active.blocks, stage, step)
+            report['waves'].append(dict(router=name, stage=stage, step=step, observations=observations,
+                                        window=common_window(observations)))
+            print(number, name, stage, step, flush=True)
+            return observations
+
+        start(stack, 'primary')
+        with ExitStack() as original:
+            start(original, 'original')
+            wait()
+            replica_match(batch('primary', 'initial', 0), batch('original', 'initial', 0), 'initial', scope)
+        require(routers['original'][1].poll() is not None, 'UPDATE_ORIGINAL_STILL_RUNNING')
+        report['stopped_ns'] = time.monotonic_ns()
+        try:
+            for step in (1, 2):
+                update(step, batch, active, wait, report, waiter)
+        finally:
+            cancelled.set()
+        report['rebuilt_ns'] = time.monotonic_ns()
+        start(stack, 'rebuilt')
+        replica_match(batch('primary', 'restored', 2), batch('rebuilt', 'restored', 2), 'restored', scope)
+    report['active'] = active.finish()
+    for case in fixed.values():
+        trace = case['source'].trace
+        require(any(r['method'] == 'eth_call' for r in trace) and all(not r['error'] for r in trace),
+                'UPDATE_STATIC_RPC')
+    for entry in report['logs'].values():
+        entry['sha256'] = digest(args.out / entry['path'])
+    return report
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    for name in ('reports', 'go-parser', 'router', 'solana-parser', 'out', 'bsc-archive',
+                 'base-directory', 'word-archive'):
+        cli.add_argument('--' + name, type=Path, required=True)
+    cli.add_argument('--solana-case', choices=('cpmm', 'clmm', 'orca'), required=True)
+    cli.add_argument('--debug', action='store_true', help='enable Go and Router source diagnostics')
+    for name in ('bsc-sha256', 'word-sha256'):
+        cli.add_argument('--' + name, required=True)
+    args = cli.parse_args()
+    args.go_parser = args.go_parser.resolve(strict=True)
+    args.router = args.router.resolve(strict=True)
+    args.solana_parser = args.solana_parser.resolve(strict=True)
+    paths = [args.go_parser, args.router, args.solana_parser]
+    binaries = {p.name: digest(p) for p in paths}
+    require(len(binaries) == 3, 'DUPLICATE_BINARY_NAME')
+    args.out.mkdir(mode=0o700, parents=True, exist_ok=False)
+    cases, pins = inputs(args.reports)
+    report = run(args, cases)
+    require(all(digest(p) == binaries[p.name] for p in paths), 'UPDATE_BINARY_CHANGED')
+    report.update(passed=True, production_ready=False, inputs=pins, binaries=binaries,
+                  scope='Local eight-chain archive replay with Base and BSC updates via HTTP development journal',
+                  tool_sha256=digest(Path(__file__)))
+    with (args.out / 'report.json').open('x') as stream:
+        json.dump(report, stream, sort_keys=True)
+
+
+if __name__ == '__main__':
+    main()

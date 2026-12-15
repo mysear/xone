@@ -93,9 +93,12 @@ def inputs(reports, dual_chain=None):
 
 
 @contextmanager
-def service(binary, name, chains, root, out, token, parser=None, *, instance=None, solana=None, solana_url=None):
+def service(binary, name, chains, root, out, token, parser=None, *, instance=None, solana=None, solana_url=None,
+            debug=False):
     directory = root / name
     cfg = config_for(name, directory, token, free_port())
+    if debug:
+        cfg['logging']['level'] = 'debug'
     cfg['service']['mode'] = 'rpc'
     cfg['chains'] = deepcopy(chains)
     cfg['history']['enabled'] = False
