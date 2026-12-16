@@ -944,7 +944,7 @@ impl Api {
             .with_state(self.clone())
     }
     pub async fn quote(&self, request: QuoteRequest) -> Result<Value> {
-        self.quote_for(request, Admission::Admin).await
+        self.quote_for(request, Admission::Admin).await.map_err(public_quote_error)
     }
     async fn quote_for(&self, request: QuoteRequest, admission: Admission<'_>) -> Result<Value> {
         admission.check_request(&request.chain_key, &request.kind, &request.verification, request.constraints.as_ref())?;
@@ -1271,6 +1271,7 @@ impl Api {
                             error,
                             candidates.budget_exhausted,
                             candidates.traversal_limit_hit,
+                            candidates.insufficient_tick_data,
                         )
                     })?;
                     let (ranking, ordered) = if let Some(model) = model {
@@ -1315,6 +1316,7 @@ impl Api {
                             error,
                             candidates.budget_exhausted,
                             candidates.traversal_limit_hit,
+                            candidates.insufficient_tick_data,
                         )
                     })?;
                     (optimized, None, candidate_costs::OrderedComparison::default())
@@ -2916,12 +2918,26 @@ async fn quote(
     ).await
 }
 
+fn public_quote_error(error: xone_domain::Error) -> xone_domain::Error {
+    if exact_out::missing_state(&error) {
+        err("NO_ROUTE")
+    } else {
+        error
+    }
+}
+
 fn quote_failure(
     api: &Api,
     chain: &str,
     admission: Admission<'_>,
     error: xone_domain::Error,
 ) -> HttpError {
+    if exact_out::missing_state(&error) {
+        return HttpError::new(
+            StatusCode::NOT_FOUND,
+            json!({"error":"NO_ROUTE", "reason":error.0}),
+        );
+    }
     if !matches!(error.0.as_str(), "CHAIN_NOT_READY" | "STATE_TOO_OLD") {
         return failure(error);
     }
@@ -4630,6 +4646,7 @@ fn allocation_search_error(
     error: xone_domain::Error,
     search_truncated: bool,
     traversal_truncated: bool,
+    insufficient_tick_data: bool,
 ) -> xone_domain::Error {
     // Allocation can also reach its evaluation cap after candidate search
     // ran out of traversal work. Keep the specific reason in that case.
@@ -4648,26 +4665,39 @@ fn allocation_search_error(
             "BUDGET_EXHAUSTED"
         });
     }
+    if insufficient_tick_data && error.0 == "NO_ROUTE" {
+        return err("INSUFFICIENT_TICK_DATA");
+    }
     error
+}
+
+#[test]
+fn missing_tick_evidence_does_not_override_budget_or_max_input() {
+    assert_eq!(allocation_search_error(err("NO_ROUTE"), false, false, false).0, "NO_ROUTE");
+    assert_eq!(allocation_search_error(err("NO_ROUTE"), false, false, true).0, "INSUFFICIENT_TICK_DATA");
+    assert_eq!(allocation_search_error(err("NO_ROUTE"), true, false, true).0, "BUDGET_EXHAUSTED");
+    for reason in ["EXACT_OUT_MAX_INPUT", "NO_EXECUTABLE_ALLOCATION"] {
+        assert_eq!(allocation_search_error(err(reason), false, false, true).0, reason);
+    }
 }
 
 #[test]
 fn truncated_candidate_search_cannot_conclude_that_every_route_reverts() {
     let failure = || err("SIMULATION_FAILED");
     assert_eq!(
-        allocation_search_error(failure(), true, false).0,
+        allocation_search_error(failure(), true, false, true).0,
         "BUDGET_EXHAUSTED"
     );
     assert_eq!(
-        allocation_search_error(failure(), false, false).0,
+        allocation_search_error(failure(), false, false, true).0,
         "SIMULATION_FAILED"
     );
     assert_eq!(
-        allocation_search_error(err("CANDIDATE_COST_BINDING"), true, true).0,
+        allocation_search_error(err("CANDIDATE_COST_BINDING"), true, true, true).0,
         "CANDIDATE_COST_BINDING"
     );
     assert_eq!(
-        allocation_search_error(err("BUDGET_EXHAUSTED"), true, true).0,
+        allocation_search_error(err("BUDGET_EXHAUSTED"), true, true, true).0,
         "TRAVERSAL_BUDGET_EXHAUSTED"
     );
 }

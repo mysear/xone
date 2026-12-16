@@ -81,6 +81,17 @@ func (e *DecodeError) Error() string {
 }
 func (e *DecodeError) Unwrap() error { return e.Err }
 
+// GuardDecode isolates only decoder code. A panic value can contain raw input
+// and must never be formatted into a durable incident or a service log.
+func GuardDecode[T any](decode func() (T, error)) (output T, err error) {
+	defer func() {
+		if recover() != nil {
+			err = &DecodeError{Code: "DECODER_PANIC"}
+		}
+	}()
+	return decode()
+}
+
 // StageError preserves the durable raw location even if the DLQ itself is full
 // or its write fails. errors.Is still exposes the decode/validation/storage cause.
 type StageError struct {
@@ -158,7 +169,7 @@ func (p *Pipeline) stage(ctx context.Context, height uint64) staged {
 		result.err = ctx.Err()
 		return result
 	}
-	decoded, err := p.Decode(ctx, raw)
+	decoded, err := GuardDecode(func() ([]byte, error) { return p.Decode(ctx, raw) })
 	if err != nil {
 		return fail("decode", "DECODE_FAILED", err)
 	}

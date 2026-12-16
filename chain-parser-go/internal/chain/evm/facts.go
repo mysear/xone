@@ -11,6 +11,7 @@ import (
 	"strings"
 	"xone/chain-parser-go/internal/config"
 	"xone/chain-parser-go/internal/domain"
+	"xone/chain-parser-go/internal/ingest"
 )
 
 // keccak256("Swap(address,uint256,uint256,uint256,uint256,address)").
@@ -432,6 +433,13 @@ func decodeSwapFacts(block domain.BlockRef, receipts []Receipt, pools []config.P
 }
 
 func decodeBlockFacts(ctx context.Context, block domain.BlockRef, receipts []Receipt, pools []config.PoolConfig, version string) (domain.FactBlock, error) {
+	// Online reads decode qualified receipts during Fetch, before Pipeline.Decode.
+	return ingest.GuardDecode(func() (domain.FactBlock, error) {
+		return decodeQualifiedFacts(ctx, block, receipts, pools, version)
+	})
+}
+
+func decodeQualifiedFacts(ctx context.Context, block domain.BlockRef, receipts []Receipt, pools []config.PoolConfig, version string) (domain.FactBlock, error) {
 	facts := domain.FactBlock{Block: block}
 	var err error
 	verifySingleton := strings.HasSuffix(version, domain.SingletonHistoryTransitionsSuffix)

@@ -263,6 +263,7 @@ fn calculate_inner(
                     error,
                     candidates.budget_exhausted,
                     candidates.traversal_limit_hit,
+                    candidates.insufficient_tick_data,
                 )
             })?;
             drop(allocation_time);
@@ -402,6 +403,7 @@ fn calculate_inner(
                     error,
                     candidates.budget_exhausted,
                     candidates.traversal_limit_hit,
+                    candidates.insufficient_tick_data,
                 )
             })?;
             drop(allocation_time);

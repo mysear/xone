@@ -285,6 +285,25 @@ func TestStageDeadlineDoesNotCancelCommit(t *testing.T) {
 	}
 }
 
+func TestDecodePanicQuarantinesRawWithoutCommitting(t *testing.T) {
+	p, a := fixture(t)
+	p.Decode = func(context.Context, Fetched) ([]byte, error) { panic("private input") }
+	p.Commit = func(context.Context, Cursor, Block) error { t.Error("failed decoder committed"); return nil }
+	start := Cursor{Hash: "0"}
+	cursor, err := p.Run(t.Context(), start, 1)
+	var stage *StageError
+	if cursor != start || !errors.As(err, &stage) || stage.Stage != "decode" || stage.Code != "DECODER_PANIC" {
+		t.Fatal(cursor, err)
+	}
+	entries, err := a.DeadLetters()
+	if err != nil || len(entries) != 1 || entries[0].Raw != stage.Raw || entries[0].Message != "DECODER_PANIC" {
+		t.Fatal(entries, err)
+	}
+	if raw, err := a.Read(stage.Raw); err != nil || string(raw) != "1" {
+		t.Fatal(raw, err)
+	}
+}
+
 func TestDecodeFailurePreservesPoolScope(t *testing.T) {
 	p, a := fixture(t)
 	p.Decode = func(context.Context, Fetched) ([]byte, error) {

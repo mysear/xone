@@ -127,6 +127,29 @@ XONE_CAPTURED_BANK_REPORTS="$XONE_LOCAL_BANK_REPORTS" XONE_CAPTURED_BANK_GRID_DI
 
 测试创建新账本，停止原解析器和 Router，等租约过期后仅裁剪测试创建的 Topic。空盘 Router 先检查无源时拒绝报价，再启动空盘解析器，检查接管后的相邻 Bank、私有副本回执、历史缺口和报价金额。每个 Bank 复算 12 个单池请求和 4 个双跳请求。对照使用本地节点的 finalized RPC 与独立协议数学，不能用作主网独立见证或实际结算证明。
 
+### 同一候选版本的空盘恢复联验
+
+沿用上节的 Agave、Yellowstone、初始账户模板和原生数学程序。另需本机 Kafka 4.2、兼容的 JDK，以及 Docker 中的 `apache/kafka:3.9.1`。运行前将 `XONE_AUTHORITY_KAFKA_HOME` 和 `XONE_AUTHORITY_KAFKA_JAVA_HOME` 分别指向 Kafka 和 JDK 安装目录。从同一个干净检出目录构建一次，三次演练共用 Router 和 Go 检查程序。
+
+```sh
+(
+  set -eu
+  out=$(mktemp -d "$PWD/integration/artifacts/local/candidate-cold.XXXXXX")
+  (cd chain-parser-go && go build -trimpath -o "$out/" ./cmd/chain-parser ./cmd/source-evidence)
+  mv "$out/chain-parser" "$out/chain-parser-go"
+  (cd chain-parser-rust && cargo build --release --locked --bin chain-parser-rust --bin source-evidence-rust)
+  (cd dex-router && cargo build --release --locked -p dex-router --bin dex-router)
+  cp chain-parser-rust/target/release/chain-parser-rust chain-parser-rust/target/release/source-evidence-rust \
+    dex-router/target/release/dex-router "$out/"
+  python3.11 -B integration/tools/acceptance/candidate_cold_recovery.py \
+    --bin-dir "$out" --template "$XONE_LOCAL_BANK_REPORTS" \
+    --validator "$XONE_LIVE_YELLOWSTONE_VALIDATOR" --plugin "$XONE_LIVE_YELLOWSTONE_PLUGIN" \
+    --output "$out/joint"
+)
+```
+
+两次 Go 演练使用[本地 EVM 测试链和合成储备](#kafka-日志裁剪后的接管)，Rust 演练使用新建的本地 Agave 账本。各次演练都在独立环境中裁剪自己的测试日志。通过仅证明这组程序在受控环境中能恢复并继续报价。主网窗口、独立见证和跨故障域恢复仍需现场验收。
+
 ### Solana 报价与账户采集区块核对
 
 使用本地执行 Bank 的受控 RPC。单次准备绑定同一节点，按父槽逐块核对哈希。测试对照实际读块顺序，覆盖跳槽、同秒、32 条父链接、超限、重复哈希、跨过报价槽、分叉和缺块后整次切换来源。前端用 HTTP 返回的同槽、直接父子和跨多块样本复算准备摘要，并在修改父哈希且重算外层摘要后检查拒绝行为。

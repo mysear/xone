@@ -70,6 +70,8 @@ impl ExactOutPathQuote {
 }
 #[derive(Clone, Debug)]
 pub struct ExactOutSearchResult {
+    /// Every full-order probe of a complete path lacked tick evidence.
+    pub insufficient_tick_data: bool,
     /// Best retained fundable full order when every full-order fee was available.
     pub priced_seed: Option<usize>,
     pub fee_probe_path_limit_hit: bool,
@@ -2181,6 +2183,7 @@ fn search_candidates_inner(
     };
     let mut full_quote_over_input_limit = false;
     let mut signed_limit_hit = false;
+    let mut ticks = crate::TickCoverage::default();
     let mut split_rate_budget = crate::SplitRateProbeBudget::default();
     enum Continuation {
         Priced(ExactOutPathQuote, Option<ExactOutPathQuote>),
@@ -2310,7 +2313,11 @@ fn search_candidates_inner(
                     && uses_singleton_signed_execution(&next_edges);
                 let probe = |amount: &Amount| probe_path(&next_edges, amount, signed);
                 let mut capacity_limit: Option<&Amount> = None;
-                let full = match probe(output) {
+                let full_probe = probe(output);
+                if from == sell {
+                    ticks.observe(&full_probe);
+                }
+                let full = match full_probe {
                     Ok(quote) => Some(quote),
                     Err(error) if error.0 == "TRAVERSAL_BUDGET_EXHAUSTED" => continue,
                     Err(error) => {
@@ -3023,6 +3030,9 @@ fn search_candidates_inner(
     }
     execution.check_deadline()?;
     Ok(ExactOutSearchResult {
+        // Missing funded pair state is excluded before probing. Its absence
+        // still makes a tick-only explanation of the failed request unsafe.
+        insufficient_tick_data: missing_edges == 0 && ticks.insufficient(),
         priced_seed: ranking.best_retained(candidates.iter().map(|path| {
             (path.output_target() == output && fundable(path)).then_some(path.edges.as_slice())
         })),

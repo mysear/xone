@@ -505,6 +505,8 @@ impl Budget {
     }
 }
 pub struct SearchResult {
+    /// Every full-order probe of a complete path lacked tick evidence.
+    pub insufficient_tick_data: bool,
     /// Best retained full order when every full-order fee was available.
     pub priced_seed: Option<usize>,
     pub fee_probe_path_limit_hit: bool,
@@ -1582,27 +1584,55 @@ enum CapacityProbe<T> {
     Stop,
 }
 
-fn capacity_limited(error: &xone_domain::Error) -> bool {
+// Only complete routes at the requested amount can establish the reason.
+// Smaller probes remain useful for splits, regardless of this diagnostic.
+#[derive(Default)]
+struct TickCoverage {
+    missing: bool,
+    other: bool,
+}
+
+impl TickCoverage {
+    fn observe<T>(&mut self, probe: &Result<T>) {
+        if matches!(probe, Err(error) if missing_ticks(error)) {
+            self.missing = true;
+        } else {
+            self.other = true;
+        }
+    }
+
+    fn insufficient(&self) -> bool {
+        self.missing && !self.other
+    }
+}
+
+fn missing_ticks(error: &xone_domain::Error) -> bool {
     matches!(
         error.0.as_str(),
         "V3_TICK_RANGE_INCOMPLETE"
-            | "V3_MAX_STEPS"
+            | "SINGLETON_TICK_RANGE_INCOMPLETE"
+            | "ORCA_ARRAY_PROOF_EXHAUSTED"
+            | "ORCA_ADAPTIVE_SWAP_PROOF_EXHAUSTED"
+            | "RAYCLMM_ARRAY_UNPROVEN"
+            | "RAYCLMM_BITMAP_EXTENSION_REQUIRED"
+    )
+}
+
+fn capacity_limited(error: &xone_domain::Error) -> bool {
+    missing_ticks(error) || matches!(
+        error.0.as_str(),
+        "V3_MAX_STEPS"
             | "V3_PRICE_LIMIT_REACHED"
             | "V3_INPUT_INT256_RANGE"
-            | "ORCA_ARRAY_PROOF_EXHAUSTED"
             | "ORCA_PARTIAL_FILL"
             | "ORCA_STEP_BUDGET"
             | "ORCA_ADAPTIVE_SWAP_STEP_BUDGET"
-            | "ORCA_ADAPTIVE_SWAP_PROOF_EXHAUSTED"
             | "ORCA_ADAPTIVE_PARTIAL_FILL_UNSUPPORTED"
             | "ORCA_TWO_HOP_PARTIAL_FILL"
-            | "RAYCLMM_ARRAY_UNPROVEN"
-            | "RAYCLMM_BITMAP_EXTENSION_REQUIRED"
             | "RAYCLMM_INSUFFICIENT_LIQUIDITY"
             | "RAYCLMM_LIMIT_ORDER_PARTIAL"
             | "RAYCLMM_PARTIAL_FILL"
             | "RAYCLMM_STEP_BUDGET"
-            | "SINGLETON_TICK_RANGE_INCOMPLETE"
             | "SINGLETON_MAX_STEPS"
             | "SINGLETON_PRICE_LIMIT_REACHED"
             | "SINGLETON_INPUT_INT256_RANGE"
@@ -3032,6 +3062,7 @@ fn search_candidates_inner(
     let mut has_full_path = false;
     let mut refinement_deadline_hit = false;
     let mut signed_limit_hit = false;
+    let mut ticks = TickCoverage::default();
     // Split probes can share pool liquidity. Only a proven full order is
     // sufficient to hand off early from search to allocation.
     let cutoff_reached = |has_full_path| {
@@ -3254,6 +3285,9 @@ fn search_candidates_inner(
                         } else {
                             quote()
                         };
+                        if probe_index == 0 {
+                            ticks.observe(&result);
+                        }
                         match result {
                             Ok(out) => {
                                 has_full_path |= amount == input;
@@ -3812,6 +3846,7 @@ fn search_candidates_inner(
         retained_cover.remove(&candidate.0.edges).map(|amount| (index, amount))
     }).collect();
     Ok(SearchResult {
+        insufficient_tick_data: ticks.insufficient(),
         priced_seed: ranking.best_retained(found.iter().map(|(path, ..)| {
             (path.amount_in == *input).then_some(path.edges.as_slice())
         })),

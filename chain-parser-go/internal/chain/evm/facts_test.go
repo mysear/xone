@@ -16,6 +16,20 @@ import (
 	"xone/chain-parser-go/internal/domain"
 )
 
+type panicDecoderContext struct{ context.Context }
+
+func (panicDecoderContext) Err() error { panic("private input") }
+
+func TestBlockDecoderPanicDiscardsPartialFacts(t *testing.T) {
+	block := domain.BlockRef{ChainKey: "evm:1", Number: 100}
+	pools := []config.PoolConfig{{Protocol: "uniswap-v2"}}
+	facts, err := decodeBlockFacts(panicDecoderContext{t.Context()}, block, nil, pools, domain.LegacyV2SwapDecoder)
+	if err == nil || err.Error() != "DECODER_PANIC" || facts.Block != (domain.BlockRef{}) ||
+		facts.Swaps != nil || facts.Liquidity != nil || facts.NativeV3 != nil {
+		t.Fatal(facts, err)
+	}
+}
+
 func TestSwapFactsUseFullReceiptPositionAndRawIntegerAmounts(t *testing.T) {
 	b := domain.BlockRef{ChainKey: "evm:31337", Number: 100, Hash: "0x" + strings.Repeat("1", 64), ParentHash: "0x" + strings.Repeat("0", 64), TimestampMS: 1000}
 	pool := config.PoolConfig{ID: "0x" + strings.Repeat("3", 40), Protocol: "uniswap-v2", Token0: "A", Token1: "B"}

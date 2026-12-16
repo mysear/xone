@@ -219,7 +219,7 @@ pub(super) fn missing_state(error: &xone_domain::Error) -> bool {
     use xone_routing::exact_out::{MISSING_RAW_BALANCES, MISSING_V2_SWAP_STATE};
     matches!(
         error.0.as_str(),
-        MISSING_V2_SWAP_STATE | MISSING_RAW_BALANCES
+        MISSING_V2_SWAP_STATE | MISSING_RAW_BALANCES | "INSUFFICIENT_TICK_DATA"
     )
 }
 
@@ -229,13 +229,7 @@ impl Api {
         // the reason from the very same search, without a second state read.
         self.quote_exact_out_detailed(request, Admission::Admin)
             .await
-            .map_err(|error| {
-                if missing_state(&error) {
-                    err("NO_ROUTE")
-                } else {
-                    error
-                }
-            })
+            .map_err(super::public_quote_error)
     }
 
     async fn quote_exact_out_detailed(&self, request: ExactOutRequest, admission: Admission<'_>) -> Result<Value> {
@@ -577,6 +571,7 @@ impl Api {
                             error,
                             candidates.budget_exhausted,
                             candidates.traversal_limit_hit,
+                            candidates.insufficient_tick_data,
                         )
                     })?;
                     let (ranking, ordered) = if let Some(model) = model {
@@ -624,6 +619,7 @@ impl Api {
                             error,
                             candidates.budget_exhausted,
                             candidates.traversal_limit_hit,
+                            candidates.insufficient_tick_data,
                         )
                     })?;
                     (optimized, None, candidate_costs::OrderedComparison::default())
@@ -1051,17 +1047,7 @@ pub(super) async fn respond_exact_out(
     admission: Admission<'_>,
 ) -> std::result::Result<Json<Value>, HttpError> {
     let chain = request.chain_key.clone();
-    match api.quote_exact_out_detailed(request, admission).await {
-        Ok(value) => Ok(Json(value)),
-        Err(error) => {
-            if missing_state(&error) {
-                Err(HttpError::new(
-                    StatusCode::NOT_FOUND,
-                    json!({"error":"NO_ROUTE", "reason":error.0}),
-                ))
-            } else {
-                Err(quote_failure(api, &chain, admission, error))
-            }
-        }
-    }
+    api.quote_exact_out_detailed(request, admission).await
+        .map(Json)
+        .map_err(|error| quote_failure(api, &chain, admission, error))
 }

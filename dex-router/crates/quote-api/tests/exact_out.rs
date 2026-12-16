@@ -137,6 +137,55 @@ fn assert_unpriced(quote: &Value, reason: &str) {
     assert_eq!(quote["unavailableReason"], reason);
 }
 
+fn tick_word_pair() -> (xone_domain::Pool, xone_domain::Pool) {
+    let corpus: Value =
+        serde_json::from_str(include_str!("../../../test/contracts/v3-exact-out.json")).unwrap();
+    let vector = corpus["cases"].as_array().unwrap().iter()
+        .find(|case| case["name"] == "balanced" && case["protocol"] == "uniswap-v3")
+        .unwrap();
+    let full: xone_domain::Pool = serde_json::from_value(vector["pool"].clone()).unwrap();
+    let mut limited = full.clone();
+    limited.pool_id = "0x1111111111111111111111111111111111111111".into();
+    // Tick zero is proven. Selling token0 needs the adjacent negative word.
+    let state = limited.v3.as_mut().unwrap();
+    state.tick_words.retain(|word| word.word_pos >= 0);
+    state.ticks.retain(|tick| tick.tick >= 0);
+    (limited, full)
+}
+
+#[tokio::test]
+async fn missing_tick_word_explains_no_route_without_blocking_an_alternative() {
+    let f = data();
+    let (limited, full) = tick_word_pair();
+    let install = |pools| {
+        let mut snapshot = source(&f);
+        snapshot.pools = pools;
+        snapshot.reference.scope_hash = scope_hash(&snapshot.pools).unwrap();
+        snapshot.reference.adapter_set_hash = hash(&[&full.adapter_version]).unwrap();
+        api(&snapshot)
+    };
+    let missing = install(vec![limited.clone()]);
+    let fallback = install(vec![limited, full.clone()]);
+    for (url, mut body) in both_modes(&f) {
+        body["sellToken"] = json!(full.token0);
+        body["buyToken"] = json!(full.token1);
+        if body["kind"] == "EXACT_IN" {
+            body["sellAmount"] = json!("1000");
+        } else {
+            body["buyAmount"] = json!("1000");
+            body["maxSellAmount"] = json!("2000");
+        }
+        for (path, request) in [(url, body.clone()), ("/v1/quotes", unified(body))] {
+            assert_eq!(
+                call(&missing, "POST", path, request.clone(), true).await,
+                (StatusCode::NOT_FOUND, json!({"error":"NO_ROUTE","reason":"INSUFFICIENT_TICK_DATA"}))
+            );
+            let (status, response) = call(&fallback, "POST", path, request, true).await;
+            assert_eq!(status, StatusCode::OK, "{response}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn unified_quotes_share_legacy_plans_but_never_downgrade_verification() {
     let f = data();
@@ -334,6 +383,24 @@ async fn missing_swap_evidence_is_specific_to_the_direct_funded_pair() {
     assert!(quote.get("quoteId").is_none());
 
     let generic = (StatusCode::NOT_FOUND, json!({"error":"NO_ROUTE"}));
+    // A reserve-only V2 pool is not probed in funded mode. A parallel
+    // V3 pool with an incomplete bitmap must not hide that separate gap.
+    let mut mixed = bank.clone();
+    let (mut limited, _) = tick_word_pair();
+    let pair = &mixed.pools[0];
+    limited.chain_key.clone_from(&pair.chain_key);
+    limited.token0.clone_from(&pair.token0);
+    limited.token1.clone_from(&pair.token1);
+    let state = limited.v3.as_mut().unwrap();
+    state.factory = "0x1f98431c8ad98523631ae4a59f267346ea31f984".into();
+    state.factory_code_sha256 =
+        "fd5e0ec0633afeb92b2f6b6cac36e13a9732bd1914f8158a78f127d51d54a572".into();
+    mixed.reference.adapter_set_hash = hash(&[&pair.adapter_version, &limited.adapter_version]).unwrap();
+    mixed.pools.push(limited);
+    let mixed_api = setup(mixed);
+    for (path, body) in [(url, req.clone()), ("/v1/quotes", unified(req.clone()))] {
+        assert_eq!(call(&mixed_api, "POST", path, body, true).await, generic);
+    }
     for (key, value) in [
         ("sellToken", json!(format!("0x{:040x}", 33))),
         ("recipient", req["buyToken"].clone()),

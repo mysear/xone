@@ -191,6 +191,30 @@ func TestDLQDurabilityFailureBeforeAndAfterCommit(t *testing.T) {
 		})
 	}
 }
+func TestReplayDecoderPanicKeepsIncidentOpen(t *testing.T) {
+	a, d, s := repairFixture(t)
+	cb := ReplayCallbacks{
+		Decode: func(context.Context, ReplaySpec, []byte, int64) ([]byte, error) { panic("private input") },
+		CommitOnline: func(context.Context, ReplayIntent, []byte) (CommitReceipt, error) {
+			t.Fatal("published failed replay")
+			return CommitReceipt{}, nil
+		},
+	}
+	r, err := a.Replay(t.Context(), s, replayLimits(), cb)
+	if err == nil || r.Status != Failed || r.Message != "DECODER_PANIC" {
+		t.Fatal(r, err)
+	}
+	if q, err := a.IsQuarantined(d.Raw); err != nil || !q {
+		t.Fatal(q, err)
+	}
+	s.Attempt++
+	cb.Decode = decoded
+	cb.CommitOnline = func(c context.Context, i ReplayIntent, _ []byte) (CommitReceipt, error) { return confirmed(c, i) }
+	if r, err = a.Replay(t.Context(), s, replayLimits(), cb); err != nil || r.Status != Resolved {
+		t.Fatal(r, err)
+	}
+}
+
 func TestDLQRetryAndHistoryDoNotEraseOriginalFailure(t *testing.T) {
 	a, d, s := repairFixture(t)
 	cb := ReplayCallbacks{Decode: func(context.Context, ReplaySpec, []byte, int64) ([]byte, error) {

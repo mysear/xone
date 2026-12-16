@@ -919,6 +919,8 @@ Solana 双节点核账时，主节点初判过期后，系统会在同一超时�
 
 已识别的 V2 池若只能估算 ExactOut，`estimateOnlyExactOutReason` 可指明缺完整交换状态（`MISSING_V2_SWAP_STATE`）或缺实测余额（`MISSING_RAW_BALANCES`）。带地址请求没有候选、所有目标入边均为同一原因受限的直连池且搜索未截断时，HTTP 404 的 `NO_ROUTE` 响应附加对应 `reason`。多种原因并存时不作单一归因。无地址估算不能用于执行。
 
+ExactIn 和 ExactOut 无法成交时，若搜索未截断且完整路径的整单探测均缺少 tick 数据，HTTP 404 返回 `{"error":"NO_ROUTE","reason":"INSUFFICIENT_TICK_DATA"}`。可用的备选路线和拆单仍参与计算。预算耗尽、普通容量不足或同时出现不同失败原因时，不据此推断 tick 数据不足。
+
 ## 报价视图预算
 
 启动时从路由配置的 `api.quote_view_budget` 加载预算。升级旧版手写配置时，需在 `api` 下加入以下字段。四项均为正整数，单链上限不得超过对应总量。解析服务配置不能带该字段。

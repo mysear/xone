@@ -521,7 +521,9 @@ func (a *Archive) Replay(ctx context.Context, s ReplaySpec, l ReplayLimits, cb R
 		if err != nil {
 			return finish(Failed, err, nil)
 		}
-		output, err := cb.Decode(ctx, s, raw, l.MaxDecodedBytes)
+		output, err := GuardDecode(func() ([]byte, error) {
+			return cb.Decode(ctx, s, raw, l.MaxDecodedBytes)
+		})
 		if ctx.Err() != nil {
 			return finish(Retry, errors.Join(err, ctx.Err()), nil)
 		}
