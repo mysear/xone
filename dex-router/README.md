@@ -127,6 +127,13 @@ XONE_LOAD_WIDTH=8 XONE_LOAD_OUTPUT="$PWD/load-8.json" cargo +1.90.0 test --relea
   -p xone-quote-api --test search_policy three_branch_concurrent_release -- --ignored --nocapture
 ```
 
+验证第 16 个名额能否留给另一条链时，运行以下双链测试。两条本地 EVM 链复用相同的池地址，储备不同。先阻塞计算线程，让第一条链占用 15 个名额，确认同链新增请求触发单链限流。第二条链随后获准一笔，再发一笔触发全局限流。分别核对两种 429 的计数，放行后按各自快照逐跳复算，与整数穷举结果比较。两个方向的 ExactIn 和 ExactOut 均检查 47 个最小单位的同额请求在两条链得到不同结果。该测试人为等待线程，仅用于验收并发准入和报价隔离。
+
+```sh
+cargo +1.90.0 test --release --offline --locked -p xone-quote-api --test search_policy \
+  -- --exact full_graph_oracle::reserved_slot::two_chain_three_branch_capacity --ignored --test-threads=1 --nocapture
+```
+
 普通代币、余额与储备一致的 Uniswap V2 完整结算可在一次同步计算中复用。每个作用域最多保留 8 个源池，每池最多 64 个成功结果，按输入或输出模式、方向和金额区分。只有共享同一底层状态的池才会命中。共享路径改写储备后重新计算，作用域结束即释放。
 
 ### 核对最终选中的兑换方案

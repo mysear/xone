@@ -330,6 +330,19 @@ enum Mode {
 #[path = "concurrent_graph.rs"]
 mod concurrent_graph;
 
+#[path = "reserved_slot.rs"]
+mod reserved_slot;
+
+const RELATIVE_PRICE: [(u64, u64); 7] = [
+    (450, 468),
+    (300, 346),
+    (330, 292),
+    (298, 240),
+    (238, 280),
+    (268, 307),
+    (294, 282),
+];
+
 fn check_release_defaults() {
     assert!(!cfg!(debug_assertions), "use cargo test --release");
     // Read only the checked-in timing defaults, without resolving production secrets.
@@ -377,18 +390,7 @@ async fn measure_asymmetric(mode: Mode, output: std::ffi::OsString) {
     // Initial reserves are in token0/token1 order; the last edge is
     // traversed backwards in the 31 -> 35 direction.
     let profiles = [
-        (
-            "relative_price",
-            [
-                (450, 468),
-                (300, 346),
-                (330, 292),
-                (298, 240),
-                (238, 280),
-                (268, 307),
-                (294, 282),
-            ],
-        ),
+        ("relative_price", RELATIVE_PRICE),
         (
             "uneven_depth",
             [
@@ -677,6 +679,30 @@ async fn check_graph(pairs: &[Pair], cases: &[(usize, u64)], variable: &str, mod
     }
 }
 
+fn graph_snapshot(pairs: &[Pair], initial: &[(u64, u64)], chain: &str) -> Snapshot {
+    let mut bank: Snapshot =
+        serde_json::from_str(include_str!("../../../../test/fixtures/evm/baseline.json")).unwrap();
+    bank.reference.block.chain_key = chain.into();
+    let template = bank.pools[0].clone();
+    bank.pools = pairs
+        .iter()
+        .copied()
+        .enumerate()
+        .map(|(i, (a, b, _))| {
+            let mut pool = template.clone();
+            pool.chain_key = chain.into();
+            pool.pool_id = address(i as u8 + 1);
+            pool.token0 = address(a);
+            pool.token1 = address(b);
+            pool.reserve0 = Amount(initial[i].0.into());
+            pool.reserve1 = Amount(initial[i].1.into());
+            pool
+        })
+        .collect();
+    bound_v2_snapshot::bind(&mut bank);
+    bank
+}
+
 async fn run_cases(
     pairs: &[Pair],
     initial: &[(u64, u64)],
@@ -693,24 +719,7 @@ async fn run_cases(
     let branches = (pairs.len() - 1) / 2;
     let mut used_all = false;
     let mut records = Vec::new();
-    let mut bank: Snapshot =
-        serde_json::from_str(include_str!("../../../../test/fixtures/evm/baseline.json")).unwrap();
-    let template = bank.pools[0].clone();
-    bank.pools = pairs
-        .iter()
-        .copied()
-        .enumerate()
-        .map(|(i, (a, b, _))| {
-            let mut pool = template.clone();
-            pool.pool_id = address(i as u8 + 1);
-            pool.token0 = address(a);
-            pool.token1 = address(b);
-            pool.reserve0 = Amount(initial[i].0.into());
-            pool.reserve1 = Amount(initial[i].1.into());
-            pool
-        })
-        .collect();
-    bound_v2_snapshot::bind(&mut bank);
+    let bank = graph_snapshot(pairs, initial, "evm:31337");
     for &(cap, total) in cases {
         let mut cfg = xone_config::load("../../config/config-test.yaml", "dex-router").unwrap();
         cfg.token = "explicit-full-graph-test-credential".into();
