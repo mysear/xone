@@ -18,7 +18,8 @@ const {defaultAbiCoder: abi, keccak256, sha256, hexZeroPad} = ethers.utils;
 const dir = require.main===module ? path.resolve(process.argv[2]) : null;
 const binary = require.main===module ? path.resolve(process.argv[3]) : null;
 const contentionTest=process.argv[4]==='--busy';
-const refreshTest=process.argv[4]==='--refresh';
+const reprice=process.argv[4]==='--refresh-reprice';
+const refreshTest=process.argv[4]==='--refresh'||reprice;
 const controlled=contentionTest||refreshTest;
 const liveBuild=['--live-build','--live-build-split'].includes(process.argv[4]);
 const checkBuild=liveBuild||['--build','--build-split'].includes(process.argv[4]);
@@ -279,14 +280,15 @@ function feeServer({h:parent,from,router,context}, scenario) {
       assert.equal(creation,false);
       const legs=decodePlan(router,calldata);
       let gas=posterGas;
-      if(scenario.expensive) {
+      if(scenario.expensive || (reprice && h===child)) {
         if(split && legs.length===2) gas=1200000n;
         if(!split && legs[0].fee===500) gas=250000n;
       }
       scenario.calls.set(calldata,{legs,gas:String(gas)});
       if(refreshTest) {
         // Count RPCs, not unique calldata. Both heights can price the same plan.
-        scenario.trace.push({blockHash:h.block_hash,fee:legs[0].fee,calldataHash:keccak256(calldata)});
+        scenario.trace.push({blockHash:h.block_hash,fee:legs[0].fee,calldataHash:keccak256(calldata),
+          ...(reprice?{posterGas:String(gas)}:{})});
         if(scenario.refresh && scenario.trace.length===2) {
           assert.equal(h,parent);
           await control(scenario.refresh,'refresh');
@@ -734,7 +736,53 @@ async function quotePair(setup,scenario,ready,exactOut,reverse) {
   return [first,next];
 }
 
-async function refreshQuotes(setup,scenario,ready,exactOut,reverse) {
+async function checkRepricedRefresh(provider,setup,refreshed,fresh,cached) {
+  assert.deepEqual(refreshed.trace.map(t=>t.posterGas),['321','321','250000']);
+  assert.equal(refreshed.trace[2].fee,500);
+  assert.notEqual(refreshed.q.planHash,fresh.q.planHash);
+  assert.equal(cached.q.planHash,fresh.q.planHash);
+  assert.deepEqual(cached.q.feeAdjustedAmount,fresh.q.feeAdjustedAmount);
+  assert.deepEqual(cached.q.costs,fresh.q.costs);
+  assert.deepEqual(cached.q.routes,fresh.q.routes);
+  for(const record of [refreshed,fresh]) {
+    const {q,req,reverse,exactOut,amount,tokens,inquiries}=record;
+    const {selectedExecution,candidateExecutions}=q.quality.costRanking;
+    const baseline=new Map();
+    for(const candidate of Object.values(candidateExecutions)) {
+      const {legs,gas}=inquiries.get(candidate.transaction.data);
+      const fee=legs[0].fee;
+      assert.deepEqual(legs,[{fee,exactOut,amount,sell:req.sellToken,buy:req.buyToken,recipient:req.recipient}]);
+      assert.equal(gas,fee===500?'250000':'321');
+      const {costs}=candidate;
+      assert.equal(costs.arbitrumFeeEstimate.baseFee,String(sourceFee));
+      assert.equal(costs.arbitrumFeeEstimate.gasEstimateForL1,gas);
+      const receipt=await executeCandidate(provider,setup,tokens,candidate,legs);
+      const posterWei=sourceFee*BigInt(gas);
+      const total=BigInt(receipt.debit)+posterWei;
+      assert.equal(costs.l1DataNative,String(posterWei));
+      assert.equal(costs.estimatedPayerNetNativeDebit,String(total));
+      baseline.set(fee,receipt.debit);
+      if(candidate===candidateExecutions[q.planHash]) {
+        record.fee=fee;
+        assert.equal(fee,record===refreshed?500:3000);
+        assert.deepEqual(q.routes.map(r=>(r.path??r).edges.map(e=>e.pool_id)),[[receipt.pool]]);
+        assert.deepEqual(q.costs.arbitrumFeeEstimate,costs.arbitrumFeeEstimate);
+        assert.equal(q.costs.estimatedPayerNetNativeDebit,String(total));
+        const atoms=(total+10n**10n-1n)/(10n**10n);
+        const gross=BigInt(exactOut?receipt.input:receipt.output);
+        assert.equal(q.feeAdjustedAmount.baseAtoms,String(gross));
+        assert.equal(q.feeAdjustedAmount.feeAtoms,String(atoms));
+        assert.equal(q.feeAdjustedAmount.signedAmountAtoms,String(exactOut?gross+atoms:gross-atoms));
+      }
+    }
+    if(record===fresh) record.ranking=checkRanking({q,sim:selectedExecution,req,reverse,
+      fee:record.fee,expensive:true,sourceFee,baseline});
+  }
+  assert.equal(refreshed.q.feeAdjustedAmount.baseAtoms,fresh.ranking.candidates[0].gross);
+  cached.fee=fresh.fee;
+}
+
+async function refreshQuotes(provider,setup,scenario,ready,exactOut,reverse) {
   // Two ordinary candidates per view. The second parent inquiry advances
   // the replica before the worker returns, leaving one of three attempts.
   scenario.refresh=ready;
@@ -795,8 +843,10 @@ async function refreshQuotes(setup,scenario,ready,exactOut,reverse) {
   assert.notEqual(fresh.q.quoteId,refreshed.q.quoteId);
   assert.equal(cached.q.quoteId,fresh.q.quoteId);
   assert.deepEqual(cached.q.quality.costRanking,fresh.q.quality.costRanking);
-  return [refreshed,fresh,cached].map(({q,direction,mode,prefix,trace})=>({
-    direction,mode,prefix,trace,workerHash,quoteId:q.quoteId,planHash:q.planHash,
+  // Keep independent contract replay outside the timed three-request sequence.
+  if(reprice) await checkRepricedRefresh(provider,setup,refreshed,fresh,cached);
+  return [refreshed,fresh,cached].map(({q,direction,mode,prefix,trace,fee,ranking})=>({
+    direction,mode,prefix,trace,workerHash,quoteId:q.quoteId,planHash:q.planHash,fee,ranking,
     attempts:q.quality.costRanking.simulationAttempts,requestAttempts:q.quality.costRanking.requestAttempts}));
 }
 
@@ -888,7 +938,7 @@ async function main(){
         }
         for(const {reverse,exactOut} of cases) {
           if(refreshTest) {
-            rows.push(...await refreshQuotes(setup,scenario,ready,exactOut,reverse));
+            rows.push(...await refreshQuotes(provider,setup,scenario,ready,exactOut,reverse));
           } else {
             const records=await quotePair(setup,scenario,ready,exactOut,reverse);
             for(const record of records) rows.push(await replay(provider,setup,scenario,ready,record));

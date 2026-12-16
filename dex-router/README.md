@@ -780,9 +780,12 @@ PY
 )
 node integration/tools/acceptance/arbitrum_v3.cjs "$out/busy" dex-router/target/debug/examples/arbitrum_v3_harness --busy "$driver"
 node integration/tools/acceptance/arbitrum_v3.cjs "$out/refresh" dex-router/target/debug/examples/arbitrum_v3_harness --refresh "$driver"
+node integration/tools/acceptance/arbitrum_v3.cjs "$out/reprice" dex-router/target/debug/examples/arbitrum_v3_harness --refresh-reprice "$driver"
 ```
 
 测试程序在第三次费用查询返回前排队占用唯一仿真名额。第四次尝试遇到繁忙时，报价要保留已计价候选中净额最优的方案。释放名额后，在原报价有效期内向同一服务重发相同请求，核对请求摘要、快照视图、报价标识以及重新发出的询费。查看 `$out/busy/report.json` 中的 `busy` 和 `recovered` 两组记录。恢复后仍有六次仿真上限。此场景单独验证名额争用，未要求后台任务先超时。
+
+在 `--refresh-reprice` 场景中，两个池在父块的模拟 L1 发布费用均按 321 个 gas 计算。切换到子块后，500 费率池改按 250,000 个 gas 计算。首次请求只剩一次仿真，返回 500 池的临时报价。第二次请求完整比较两个池后应改选 3000 池，第三次应复用第二次的报价。三次请求结束后再用本地合约回放核对费用及整数金额。`$out/reprice/report.json` 的 `fresh` 记录列出两个候选的毛额、费用和净额。
 
 `--refresh` 模式从本地 Ganache 连续采集父块和空子块，在第 2 次父块询费返回前安装子块基线。每个方向的 ExactIn、ExactOut 各启动一次独立服务。单次请求最多仿真 3 次，父块已用 2 次，子块只能再用 1 次。向同一服务立即重发请求时应重新比较子块的两个池，再次重发应命中缓存且没有新增询费。`$out/refresh/report.json` 保留费用查询轨迹和报价标识，原始报价另存于同目录。该模式使用仅在测试构建中启用的后端切换和模拟的 Arbitrum 费用。
 
