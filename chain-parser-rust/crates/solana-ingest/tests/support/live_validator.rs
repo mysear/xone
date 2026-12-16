@@ -993,6 +993,9 @@ async fn run_native_validator(case: NativeCase) {
     );
     cfg.config.logging.level = "info".into();
     if matches!(case, NativeCase::Expand) {
+        if std::env::var("XONE_LIVE_YELLOWSTONE_PHASE_TRACE").as_deref() == Ok("1") {
+            cfg.config.logging.trace_sample_every = Some(1);
+        }
         // The catalog admits all three pools, but the startup scope subscribes
         // to only two. This witness is local to the validator, not independent.
         cfg.config.chains[0].pools.truncate(2);

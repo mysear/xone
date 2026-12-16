@@ -23,6 +23,28 @@ impl<'a> Failure<'a> {
     }
 }
 
+// A guard also records a failed step when the stream exits via `?`. Only
+// sampled attempts build a JSON object, and unstarted steps stay absent.
+#[derive(Default)]
+pub(super) struct Step(Option<u64>);
+
+impl Step {
+    pub(super) fn start(&mut self) -> Timer<'_> {
+        Timer { elapsed_us: &mut self.0, started: Instant::now() }
+    }
+}
+
+pub(super) struct Timer<'a> {
+    elapsed_us: &'a mut Option<u64>,
+    started: Instant,
+}
+
+impl Drop for Timer<'_> {
+    fn drop(&mut self) {
+        *self.elapsed_us = Some(self.started.elapsed().as_micros().min(u64::MAX as u128) as u64);
+    }
+}
+
 pub(super) struct Attempt {
     pipeline: &'static str,
     started: Instant,
@@ -30,6 +52,10 @@ pub(super) struct Attempt {
     hash: Option<String>,
     reorg: bool,
     reported: bool,
+    pub(super) commit_snapshot: Step,
+    pub(super) committed_wal: Step,
+    pub(super) checkpoint_committed: Step,
+    pub(super) finalize_publication: Step,
 }
 
 impl Attempt {
@@ -41,6 +67,10 @@ impl Attempt {
             hash: None,
             reorg: false,
             reported: false,
+            commit_snapshot: Step::default(),
+            committed_wal: Step::default(),
+            checkpoint_committed: Step::default(),
+            finalize_publication: Step::default(),
         }
     }
 
@@ -180,6 +210,16 @@ impl Attempt {
             "span_id": format!("{:016x}", RandomState::new().hash_one(self.started)),
             "duration_us": self.started.elapsed().as_micros().min(u64::MAX as u128) as u64,
         });
+        for (name, step) in [
+            ("commit_snapshot", &self.commit_snapshot),
+            ("committed_wal", &self.committed_wal),
+            ("checkpoint_committed", &self.checkpoint_committed),
+            ("finalize_publication", &self.finalize_publication),
+        ] {
+            if let Some(us) = step.0 {
+                fields["publication_us"][name] = json!(us);
+            }
+        }
         if let Some(slot) = self.slot {
             fields["block_number"] = json!(slot);
         }
@@ -199,6 +239,30 @@ impl Attempt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn publication_steps_are_bounded_by_attempt_and_include_failed_step() {
+        let mut trace = Attempt::new("yellowstone");
+        assert!(trace.fields("solana", false, None, 1).unwrap().get("publication_us").is_none());
+        drop(trace.commit_snapshot.start());
+        drop(trace.committed_wal.start());
+        let fail_checkpoint = |trace: &mut Attempt| -> Result<(), ()> {
+            let _timer = trace.checkpoint_committed.start();
+            Err(())?;
+            Ok(())
+        };
+        assert!(fail_checkpoint(&mut trace).is_err());
+        let failed = trace.fields("solana", false, Some(Failure::Error("failed")), 1).unwrap();
+        assert_eq!(failed["error_code"], "PIPELINE_FAILED");
+        assert_eq!(failed["publication_us"].as_object().unwrap().len(), 3);
+        assert!(failed["publication_us"].get("finalize_publication").is_none());
+        drop(trace.finalize_publication.start());
+        let complete = trace.fields("solana", true, None, 1).unwrap();
+        let steps = &complete["publication_us"];
+        let sum: u64 = ["commit_snapshot", "committed_wal", "checkpoint_committed", "finalize_publication"]
+            .iter().map(|name| steps[*name].as_u64().unwrap()).sum();
+        assert!(sum <= complete["duration_us"].as_u64().unwrap());
+    }
 
     #[test]
     fn only_stopped_baseline_lifecycle_errors_are_cancellations() {

@@ -34,6 +34,10 @@ GET /internal/chains/{chain}/baseline、/status、/journal?after={seq} 提供own
 
 `stage=baseline` 的 `duration_us` 覆盖一次基线恢复。`stage=yellowstone` 从连接开始或上次 Bank 处理结束计时，包含等待数据的时间。仅为连续性保留的 Bank 标记为 `intermediate`。已完成的基线或 Bank 在可立即读取匹配快照时附带代次和日志序号。没有合格区块哈希时省略哈希，无法确定 slot 时省略 `block_number`。分叉失败记录 `outcome=error` 和 `reorg=true`。追踪不输出原始帧、账户地址、节点 URL 或自由文本错误。
 
+Yellowstone 进入发布流程后，`publication_us` 按微秒列出快照提交 `commit_snapshot`、读取及校验 WAL 提交凭据 `committed_wal`、写检查点 `checkpoint_committed` 和轮换判断及状态更新 `finalize_publication`。发生错误时只列出已经开始的步骤。四段计时不含等待数据及发布前验证，不能代替整个区块的 `duration_us`。
+
+范围控制器在常规任务写入和准备提交时，只有同步写入成功才会将已验证的账本和精确编码一起放入当前存储的解码缓存。编码上限为 1 MiB。读取时仍从 RocksDB 逐字节比对，单独校验会话、授权与时效。
+
 ## 已接通的Kafka开发通道
 
 配置完整的`control`与`journal.kafka`字段后，可选择`journal.transport=kafka`。两个解析器使用PG租约和Kafka stable transactional.id；本地prepared不可见，Kafka COMMIT成功后原子保存state/seq/cursor。路由器取owner `/internal/chains/{chain}/bootstrap` 的同批snapshot/cursor，使用独立replica identity读取完整固定分区，禁自动offset提交。超出有界尾窗时重新恢复当前checkpoint。

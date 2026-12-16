@@ -2039,22 +2039,29 @@ impl Parser {
                     if !planned_handoff || published_in_session {
                         self.stream_update(&chain.key, |s| s.phase = "PUBLISHING_BANK".into());
                     }
+                    let commit_timer = trace.commit_snapshot.start();
                     if self.commit_snapshot(&target, snapshot, false, Some(verified)).await? {
                         replay_sufficient = false;
                     }
+                    drop(commit_timer);
                     *self.ingest_refs[&chain.key].lock().map_err(|_|err("SOURCE_REFS_LOCK"))? = proofs.values().flat_map(|pending|[pending.proof.manifest.bank.blockhash.clone(),pending.proof.manifest.parent.blockhash.clone()]).collect();
                     // Checkpoint belongs to the committed owner state. Failed or
                     // ambiguous checkpoints force revocation and a new session.
                     if !planned_handoff || published_in_session {
                         self.stream_update(&chain.key, |s| s.phase = "CHECKPOINTING_BANK".into());
                     }
+                    let receipt_timer = trace.committed_wal.start();
                     let committed_wal=self.stores[&chain.key].lock().map_err(|_|err("STATE_LOCK_POISONED"))?.committed_wal()?;
                     if committed_wal.wal_generation != record.wal_generation
                         || committed_wal.session_id != record.frame.source.session_id
                     {
                         return Err(err("STREAM_WAL_COMMIT_SESSION_MISMATCH"));
                     }
+                    drop(receipt_timer);
+                    let checkpoint_timer = trace.checkpoint_committed.start();
                     writer.checkpoint_committed(committed_wal.clone()).await?;
+                    drop(checkpoint_timer);
+                    let finalize_timer = trace.finalize_publication.start();
                     finalized_notices.retain(|&slot, _| slot >= committed_wal.bank.slot);
                     if committed_wal.cursor == record.cursor {
                         self.certified
@@ -2102,6 +2109,7 @@ impl Parser {
                             self.publish_handoff_head(&chain.key, pending, s, published);
                         }
                     });
+                    drop(finalize_timer);
                     trace.complete(self, &chain.key, true);
                     if should_rotate {
                         rotation=Some(committed_wal);return Err(err("STREAM_WAL_SEGMENT_ROTATED"));

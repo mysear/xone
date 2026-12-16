@@ -177,17 +177,36 @@ fn read_ledger(db: &Store, cache_read: bool) -> ScopeResult<Option<Arc<Ledger>>>
         }
     }
     let ledger: Ledger = serde_json::from_slice(&raw).map_err(|_| ScopeError::StoreCorrupt)?;
+    validate_ledger(&ledger)?;
+    let ledger = Arc::new(ledger);
+    if cache_read && raw.len() <= MAX_DECODE_INPUT_BYTES {
+        *cached = Some((raw.to_vec(), ledger.clone()));
+    }
+    Ok(Some(ledger))
+}
+
+fn validate_ledger(ledger: &Ledger) -> ScopeResult<()> {
     if ledger.version != 1
         || !crate::scope::valid_fence(&ledger.fence)
         || ledger.jobs.iter().any(|(id, e)| *id != e.job.id || !valid_job_shape(&e.job))
     {
         return Err(ScopeError::StoreCorrupt);
     }
-    let ledger = Arc::new(ledger);
-    if cache_read && raw.len() <= MAX_DECODE_INPUT_BYTES {
-        *cached = Some((raw.to_vec(), ledger.clone()));
+    Ok(())
+}
+
+// Only the final, trimmed ledger and the exact bytes written in the synced
+// batch may be retained. The next reader still checks the pinned DB value.
+fn remember_written(db: &mut Store, ledger: Ledger, bytes: Vec<u8>) -> ScopeResult<()> {
+    let cached = db.scope_decode.0.get_mut().map_err(|_| ScopeError::StoreClosed)?;
+    *cached = None;
+    if db.uncertain {
+        return Err(ScopeError::StoreClosed);
     }
-    Ok(Some(ledger))
+    if bytes.len() <= MAX_DECODE_INPUT_BYTES {
+        *cached = Some((bytes, Arc::new(ledger)));
+    }
+    Ok(())
 }
 fn encoded(l: &Ledger, max: u64) -> ScopeResult<Vec<u8>> {
     let b = serde_json::to_vec(l).map_err(|_| ScopeError::StoreCorrupt)?;
@@ -451,7 +470,7 @@ impl OwnerScopeStore {
                 "OWNER_PREPARED_RECONCILE_REQUIRED".into(),
             ));
         }
-        let mut l = match load_for_update(&db)? {
+        let l = match load_for_update(&db)? {
             Some(mut old) => {
                 if old.intent.is_some()
                     || !fence_advance(&old.fence, &fence)
@@ -488,21 +507,23 @@ impl OwnerScopeStore {
                 manifests: BTreeMap::new(),
             },
         };
-        self.write(&mut db, &mut l)?;
+        self.write(&mut db, l)?;
         drop(db);
         (self.check)(&fence)
     }
-    fn write(&self, db: &mut Store, l: &mut Ledger) -> ScopeResult<()> {
+    fn write(&self, db: &mut Store, mut l: Ledger) -> ScopeResult<()> {
         let prepared = db.prepared().map_err(io)?;
         let bytes = trim_ledger(
-            db, l, &self.limits, prepared.as_ref(),
+            db, &mut l, &self.limits, prepared.as_ref(),
             prepared.as_ref().map(|u| &u.snapshot.reference),
         )?;
-        active(db, l, &l.fence, (self.now)())?;
+        validate_ledger(&l)?;
+        active(db, &l, &l.fence, (self.now)())?;
         let mut batch = WriteBatch::default();
-        batch.put(KEY, bytes);
+        batch.put(KEY, &bytes);
         db.owner_write(batch).map_err(io)?;
-        active(db, l, &l.fence, (self.now)())
+        active(db, &l, &l.fence, (self.now)())?;
+        remember_written(db, l, bytes)
     }
     pub fn job(&self, id: &str) -> ScopeResult<ScopeJob> {
         let (f, j) = {
@@ -577,8 +598,9 @@ impl OwnerScopeStore {
             &db, &mut l, &self.limits, Some(u),
             retained.as_ref().map(|unit| &unit.snapshot.reference),
         )?;
+        validate_ledger(&l)?;
         let mut batch = WriteBatch::default();
-        batch.put(KEY, bytes);
+        batch.put(KEY, &bytes);
         batch.put(
             b"online/prepared",
             serde_json::to_vec(u).map_err(|_| ScopeError::Data)?,
@@ -586,6 +608,7 @@ impl OwnerScopeStore {
         c.check()?;
         crate::scope::require_scope_fresh(j, (self.now)())?;
         db.owner_write(batch).map_err(io)?;
+        remember_written(&mut db, l, bytes)?;
         drop(db);
         (self.check)(&j.fence)?;
         crate::scope::require_scope_fresh(j, (self.now)())?;
@@ -703,7 +726,7 @@ impl ScopeStore for OwnerScopeStore {
                 deadline: 0,
             },
         );
-        self.write(&mut db, &mut l)?;
+        self.write(&mut db, l)?;
         drop(db);
         self.current(&j.fence.chain_key)?;
         Ok(j)
@@ -747,7 +770,7 @@ impl ScopeStore for OwnerScopeStore {
         l.jobs.insert(id.into(), e.clone());
         l.data.remove(id);
         l.commits.remove(id);
-        self.write(&mut db, &mut l)?;
+        self.write(&mut db, l)?;
         Ok(e.job)
     }
     fn checkpoint(&self, j: &ScopeJob) -> ScopeResult<()> {
@@ -767,7 +790,7 @@ impl ScopeStore for OwnerScopeStore {
                 deadline,
             },
         );
-        self.write(&mut db, &mut l)
+        self.write(&mut db, l)
     }
     fn fail(&self, j: &ScopeJob) -> ScopeResult<()> {
         // A cancelled waiter cannot erase a prepared/possibly committed owner intent.
@@ -791,7 +814,7 @@ impl ScopeStore for OwnerScopeStore {
             },
         );
         l.data.remove(&j.id);
-        self.write(&mut db, &mut l)
+        self.write(&mut db, l)
     }
     fn publish(&self, c: &Cancellation, j: &ScopeJob, p: Publication) -> ScopeResult<()> {
         c.check()?;
@@ -1652,6 +1675,81 @@ impl Store {
 #[cfg(test)]
 mod budget_tests {
     use super::*;
+
+    #[test]
+    fn synced_ledger_moves_into_the_decode_cache_only_after_a_valid_write() {
+        let path = std::env::temp_dir().join(format!(
+            "xone-ledger-write-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        let owner = OwnerScopeStore::new(
+            Arc::new(Mutex::new(Store::open(&path, "chain-parser-rust", 1).unwrap())),
+            FileScopeLimits {
+                max_jobs: 4,
+                max_account_bytes: 10000,
+                max_retained_jobs: 4,
+                max_snapshot_bytes: 2_000_000,
+                attempt_lease_ms: 1000,
+                max_authority_lease_ms: 5000,
+            },
+            Arc::new(|| 1000),
+            Arc::new(|_| Ok(())),
+            None,
+        ).unwrap();
+        let fence = Fence {
+            chain_key: "solana:localnet".into(),
+            chain_identity: "localnet".into(),
+            owner: "chain-parser-rust".into(),
+            assignment: 1,
+            generation: 1,
+            canonical_epoch: 1,
+            writer_epoch: 1,
+            adapter_version: "adapter".into(),
+            schema_version: "1".into(),
+        };
+        owner.begin(fence, 5000).unwrap();
+        let mut db = owner.db.lock().unwrap();
+        assert!(db.scope_decode.0.lock().unwrap().is_some());
+        let mut ledger = load_for_update(&db).unwrap().unwrap();
+        ledger.demands.insert("new".into(), vec!["pool".into()]);
+        let allocation = ledger.fence.chain_key.as_ptr();
+        owner.write(&mut db, ledger).unwrap();
+        let saved = load(&db).unwrap().unwrap();
+        assert_eq!(saved.fence.chain_key.as_ptr(), allocation);
+        let raw = db.db.get(KEY).unwrap().unwrap();
+        assert_eq!(serde_json::to_vec(saved.as_ref()).unwrap(), raw);
+        let decoded: Ledger = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(decoded.demands, saved.demands);
+
+        // Equal-length replacement must supersede even a writer-supplied hit.
+        let mut replacement = decoded;
+        replacement.until = 4000;
+        let changed = serde_json::to_vec(&replacement).unwrap();
+        assert_eq!(raw.len(), changed.len());
+        db.db.put(KEY, &changed).unwrap();
+        let mut invalid = load_for_update(&db).unwrap().unwrap();
+        assert_eq!(invalid.until, 4000);
+        assert_eq!(saved.until, 5000);
+        invalid.version = 2;
+        assert_eq!(owner.write(&mut db, invalid), Err(ScopeError::StoreCorrupt));
+        assert!(db.scope_decode.0.lock().unwrap().is_none());
+        assert_eq!(db.db.get(KEY).unwrap().unwrap(), changed);
+
+        let mut large = load_for_update(&db).unwrap().unwrap();
+        large.demands.insert("large".into(), vec!["x".repeat(MAX_DECODE_INPUT_BYTES)]);
+        owner.write(&mut db, large).unwrap();
+        assert!(db.scope_decode.0.lock().unwrap().is_none());
+        let mut staged = load_for_update(&db).unwrap().unwrap();
+        staged.demands.clear();
+        db.mark_uncertain();
+        assert!(owner.write(&mut db, staged).is_err());
+        assert!(db.scope_decode.0.lock().unwrap().is_none());
+        assert!(matches!(load(&db), Err(ScopeError::StoreClosed)));
+        drop(db);
+        drop(owner);
+        std::fs::remove_dir_all(path).unwrap();
+    }
 
     #[test]
     fn ledger_decode_requires_exact_current_bytes_and_an_open_store() {
