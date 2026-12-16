@@ -13,6 +13,26 @@ import shared_update_replay as replay
 
 
 class UpdateReplayTest(unittest.TestCase):
+    def test_distinct_capture_cannot_publish_before_trace_check(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            argv = ['shared_update_replay.py', '--distinct-requests', '--solana-case', 'cpmm',
+                    '--word-sha256', 'a', '--bsc-sha256', 'b']
+            for name in ('go-parser', 'router', 'solana-parser', 'reports', 'bsc-archive',
+                         'base-directory', 'word-archive'):
+                (root / name).touch()
+                argv.extend(['--' + name, str(root / name)])
+            out = root / 'capture'
+            argv.extend(['--out', str(out)])
+            with patch.object(sys, 'argv', argv), patch.object(replay, 'inputs', return_value=({}, {})), \
+                    patch.object(replay, 'run', return_value={'distinct_requests': True}) as run, \
+                    patch('shared_update_latency.audit_capture', side_effect=ValueError('bad trace')) as check:
+                with self.assertRaisesRegex(ValueError, 'bad trace'):
+                    replay.main()
+            self.assertTrue(run.call_args.args[0].distinct_requests)
+            check.assert_called_once_with(out, run.return_value, require_distinct_requests=True)
+            self.assertFalse((out / 'report.json').exists())
+
     @patch('shared_evm_replay.free_port', return_value=19001)
     @patch('shared_evm_replay.subprocess.Popen')
     def test_only_update_router_gets_the_higher_local_limit(self, popen, _port):

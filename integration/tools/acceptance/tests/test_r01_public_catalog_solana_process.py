@@ -1122,11 +1122,11 @@ class QuoteGridTests(unittest.TestCase):
                 with self.assertRaisesRegex(VerificationError, 'shared-solana-native-case'):
                     lookup(fixture, shared.CATALOG, req)
 
-            def wave(replies):
+            def wave(replies, number=None):
                 return process.quote_grid_rows(self.fixture, self.baseline, self.native, shared.CATALOG,
                                                status=self.status, bound_grid=True, profile='solana_joint',
                                                router_url='router', quote_http=MagicMock(side_effect=replies),
-                                               startup_native=lookup, forward_elapsed_ns=7)
+                                               startup_native=lookup, forward_elapsed_ns=7, wave=number)
 
             first = wave(responses)
             second = wave(responses)
@@ -1135,6 +1135,14 @@ class QuoteGridTests(unittest.TestCase):
                 for a, b in zip(first[group], second[group]):
                     self.assertEqual(a['native_startup_elapsed_ns'], b['native_startup_elapsed_ns'])
                     self.assertNotIn('native_elapsed_ns', b)
+            distinct = wave(responses, 17)
+            varied = [row['request'] for group in distinct.values() for row in group]
+            self.assertEqual(varied, [dict(row['request'], slippageBps=17)
+                                      for group in first.values() for row in group])
+            self.assertEqual([c.args[2] for c in bound.call_args_list[-4:]], varied)
+            with self.assertRaisesRegex(VerificationError, 'grid-wave-scope'):
+                process.quote_grid_rows(self.fixture, self.baseline, self.native, shared.CATALOG,
+                                        status=self.status, bound_grid=False, recorded=self.rows, wave=17)
             for change in [dict(quoteViewId='bad'), dict(grossBuyAmount='14999')]:
                 bad = self.http(dict(responses[1]['body'], **change))
                 with self.assertRaises(VerificationError):

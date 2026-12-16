@@ -15,6 +15,35 @@ class ActiveChecks(unittest.TestCase):
         self.assertEqual(ordered, original[1::2] + original[::2])
         self.assertEqual(original, active._requests(active.BSC, {}))
 
+    def test_distinct_recipients_keep_the_four_archived_trades(self):
+        requests = active._requests(active.BSC, {}, exact_out_first=True)
+        for wave in (0, 1, 50):
+            self.assertEqual(active.wave_requests(requests, wave),
+                             [dict(req, recipient=f'0x{0xbeef + wave:040x}') for req in requests])
+        self.assertEqual(active.wave_requests(requests), active._requests(active.BSC, {}, exact_out_first=True))
+        for invalid in (False, -1, 1 << 160):
+            with self.assertRaisesRegex(ValueError, 'ACTIVE_WAVE'):
+                active.wave_requests(requests, invalid)
+
+    @patch.object(active, 'timed_quote')
+    def test_moving_chains_bind_each_observation_to_its_wave(self, timed):
+        driver = active.Active.__new__(active.Active)
+        driver.primary = 'router'
+        keys = (active.BASE, active.BSC)
+        driver.requests = {key: self.requests for key in keys}
+        driver.snapshots = {key: self.snapshots for key in keys}
+        driver.views = {key: self.views for key in keys}
+        driver.observations = {key: [] for key in keys}
+        timed.return_value = (dict(status=200, body=dict(snapshotRef=self.snapshots[0]['reference'],
+                                  quoteViewId='previous', quoteId='q', requestHash='r', planHash='p')), {})
+        for key in keys:
+            for wave in (None, 0, 1):
+                result = driver.observe(key, 'router', 'token', None, wave=wave)
+                requests = active.wave_requests(self.requests, wave)
+                self.assertEqual([c.args[2] for c in timed.call_args_list[-4:]], requests)
+                self.assertEqual([r['request'] for r in result['rows']], requests)
+                self.assertEqual(driver.observations[key][-1][2], wave)
+
     def setUp(self):
         self.snapshots = [dict(reference=dict(height=i), pools=[dict(token0='a')]) for i in range(2)]
         self.views = ['previous', 'new']

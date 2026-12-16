@@ -17,11 +17,12 @@ KINDS = ('EXACT_IN', 'EXACT_OUT')
 LOGS = dict(primary='dex-router.log', original='original/dex-router.log', rebuilt='rebuilt/dex-router.log')
 
 
-def _traces(directory, router, descriptor):
+def _traces(directory, router, descriptor, *, distinct=False):
     require(descriptor['path'] == LOGS[router], 'UPDATE_LOG_PATH')
     data = (directory / LOGS[router]).read_bytes()
     require(hashlib.sha256(data).hexdigest() == descriptor['sha256'], 'UPDATE_LOG_DIGEST')
     ids = set()
+    requests, quotes = set(), set()
     for raw in data.splitlines():
         event = parse_json(raw)
         if event['event'] != 'quote_trace':
@@ -33,6 +34,22 @@ def _traces(directory, router, descriptor):
         require(type(duration) is int and duration > 0 and row['http_status'] == 200
                 and row['verification'] == 'FAST' and row['outcome'] == 'success'
                 and row['estimate'] is (row.get('quote_id') is None), 'UPDATE_TRACE_FAILURE')
+        if distinct:
+            # The request digest is bound before cache lookup or single-flight
+            # joining. Also require actual work, not just distinct identities.
+            request = row.get('requestHash')
+            require(isinstance(request, str) and request and request not in requests,
+                    'UPDATE_REPEATED_REQUEST')
+            requests.add(request)
+            if not row['estimate']:
+                quote = row['quote_id']
+                require(isinstance(quote, str) and quote and quote not in quotes,
+                        'UPDATE_REPEATED_QUOTE')
+                quotes.add(quote)
+            # Math is nested in search/allocation. These times are not additive.
+            for stage in ('search', 'math', 'allocation'):
+                elapsed = row['duration_ns'].get(stage)
+                require(type(elapsed) is int and 0 < elapsed <= duration, 'UPDATE_TRACE_WORK:' + stage)
         # Same wall-clock units. Never subtract the monotonic client
         # request times from an archived block timestamp.
         observed = event.get('timestamp_ms')
@@ -189,13 +206,24 @@ def _stages(waves):
     yield 'rebuilt', 'restored', 2
 
 
-def audit(directory, *, require_eight_chain_overlap=False, require_common_kind=None):
+def audit(directory, *, require_eight_chain_overlap=False, require_common_kind=None,
+          require_distinct_requests=False):
     report, report_hash = read(directory / 'report.json')
+    result = audit_capture(directory, report, require_eight_chain_overlap=require_eight_chain_overlap,
+                           require_common_kind=require_common_kind,
+                           require_distinct_requests=require_distinct_requests)
+    return dict(report_sha256=report_hash, **result)
+
+
+def audit_capture(directory, report, *, require_eight_chain_overlap=False, require_common_kind=None,
+                  require_distinct_requests=False):
+    distinct = report.get('distinct_requests', False)
+    require(type(distinct) is bool and (not require_distinct_requests or distinct), 'UPDATE_DISTINCT_REQUESTS')
     logs = report['logs']
     require(report['passed'] is True and logs.keys() == LOGS.keys() and
             len({item['pid'] for item in logs.values()}) == 3 and
             len({item['state_directory'] for item in logs.values()}) == 3, 'UPDATE_REPORT')
-    traces = {router: _traces(directory, router, item) for router, item in logs.items()}
+    traces = {router: _traces(directory, router, item, distinct=distinct) for router, item in logs.items()}
     stopped, rebuilt = report['stopped_ns'], report['rebuilt_ns']
     first, second = report['advances_ns']
     consumed1, consumed2 = report['consumed_ns']
@@ -321,7 +349,7 @@ def audit(directory, *, require_eight_chain_overlap=False, require_common_kind=N
         eight['passed'] = eight['passed'] and eight['common_kind']['passed']
     if eight['required']:
         passed = passed and eight['passed']
-    return dict(report_sha256=report_hash, overall=overall, during=during, during_scope='whole_updating_waves',
+    return dict(distinct_requests=distinct, overall=overall, during=during, during_scope='whole_updating_waves',
                 actual_overlap=actual, eight_chain_overlap=eight, per_chain=per_chain, state_age_ms=state_age,
                 recovery=recovery, quality=quality, production_ready=False,
                 waves=results, passed=passed)
@@ -333,6 +361,8 @@ def main():
     directory.add_argument('directory', nargs='?', type=Path)
     directory.add_argument('--directory', dest='root', type=Path)
     parser.add_argument('--output', type=Path)
+    parser.add_argument('--require-distinct-requests', action='store_true',
+                        help='Require a distinct-request capture with fresh search, math and allocation per call.')
     parser.add_argument('--require-eight-chain-overlap', action='store_true',
                         help='Require simultaneous HTTP calls on all eight chains during each advance and '
                              'any loaded rebuild, and passing FAST latency for the matched requests.')
@@ -341,7 +371,7 @@ def main():
                              'Implies --require-eight-chain-overlap.')
     args = parser.parse_args()
     result = audit(args.root or args.directory, require_eight_chain_overlap=args.require_eight_chain_overlap,
-                   require_common_kind=args.require_common_kind)
+                   require_common_kind=args.require_common_kind, require_distinct_requests=args.require_distinct_requests)
     raw = json.dumps(result, sort_keys=True)
     if args.output:
         with args.output.open('x') as stream:

@@ -132,7 +132,7 @@ class SolanaCase:
         require(len({(r['kind'], r['sell_token']) for r in rejected}) == 4, 'shared-solana-rejection-coverage')
         return dict(ready=False, rejected=rejected)
 
-    def observe(self, router, *, router_pid, before_quotes=None, exact_out_first=False):
+    def observe(self, router, *, router_pid, before_quotes=None, exact_out_first=False, wave=None):
         snapshot = self._snapshot(router, router_pid)
         require(snapshot is not None, 'shared-solana-unavailable')
         baseline, status = snapshot
@@ -158,7 +158,7 @@ class SolanaCase:
                                     bound_grid=True, profile='solana_joint', router_url=router,
                                     token=self._token, quote_http=timed_quote, forward_elapsed_ns=self.forward_elapsed_ns,
                                     prior_quotes=prior_quotes, startup_native=self._startup_native,
-                                    exact_out_first=exact_out_first)
+                                    exact_out_first=exact_out_first, wave=wave)
         rows = [_summary(cell) for group in grid.values() for cell in group]
         require(self._snapshot(router, router_pid) is not None, 'shared-solana-lost-after-quotes')
         with self.fixture.lock:

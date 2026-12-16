@@ -1163,6 +1163,10 @@ python3.11 -B integration/tools/acceptance/shared_update_resources.py "$OUT" \
 
 同一组输入分两个新目录运行。第一组按默认顺序采集，离线检查加 `--require-common-kind EXACT_IN`。第二组给回放命令加 `--exact-out-first`，离线检查加 `--require-common-kind EXACT_OUT`。两组都保留双向 ExactIn、ExactOut 及金额校验。检查 `eight_chain_overlap.common_kind`，每个窗口都须有八链同种请求的正时长交集。
 
+要单独测量每笔都经过搜索、数学计算和分配的 FAST 请求，在采集端加 `--distinct-requests`，离线运行 `shared_update_latency.py` 时加 `--require-distinct-requests`。可以与上述同种请求交集检查和重建负载一起使用。七条 EVM 链按批次更换本地收款人，Solana 按批次调整 `slippageBps`，保持原币对、指定数量和原生参考账户不变。只用于本地报价，不提交交易。
+
+复验按副本核对请求摘要和报价编号是否重复，逐条检查 Router 日志中搜索、数学计算及分配的耗时。旧报告仍可用原命令复验。独立请求不代表池数据、索引或底层存储缓存为空，HTTP 在途交集也不能证明八条链在同一时刻都占用 CPU。
+
 `quality` 逐条核对带地址报价。Base 和 BSC 按每条响应对应的快照重算，核对请求、计划和执行绑定。其余五条 EVM 链和 Solana 与保留的参考金额比对，离线审计不会重新启动原合约或原程序。Solana 估算另计入延迟统计。
 
 `--record` 在本机用 `ps` 采集本次运行的解析器与 Router 子进程，默认每次采样后等待约 250 毫秒。短时副本可在命令分隔符 `--` 之前加 `--interval-ms 50`，允许 10–1000 毫秒。实际采样间隔还包括执行 `ps` 的耗时。`resources.json` 按进程和阶段列出 RSS、可观测的 CPU 累计增量及日志字节数。短于采样间隔的阶段可能没有完整样本，不能把空值当作零消耗。报告中的最大 RSS 只代表采样期间的观测值。

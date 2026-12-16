@@ -30,6 +30,15 @@ def _requests(key, snapshot, *, exact_out_first=False):
     return requests
 
 
+def wave_requests(requests, wave=None):
+    if wave is None:
+        return requests
+    require(type(wave) is int and 0 <= wave < (1 << 160) - 0xbeef, 'ACTIVE_WAVE')
+    # Match grid_check on the fixed chains. The recipient binds the quote
+    # to this wave without changing any input to the pool math.
+    return [dict(request, recipient=f'0x{0xbeef + wave:040x}') for request in requests]
+
+
 def _fills(key, snapshot, requests):
     pool, = snapshot['pools']
     if key == BSC:
@@ -142,8 +151,8 @@ class Active:
         with ThreadPoolExecutor(max_workers=2) as workers:
             list(workers.map(lambda k: self._wait(k, parser, router, token, alive), self.blocks))
 
-    def observe(self, key, router, token, before_quotes):
-        requests = self.requests[key]
+    def observe(self, key, router, token, before_quotes, wave=None):
+        requests = wave_requests(self.requests[key], wave)
         rows = []
         views = self.views[key]
         if router != self.primary:
@@ -164,7 +173,7 @@ class Active:
             rows.append(dict(reference=quote['snapshotRef'], view=quote['quoteViewId'], request=request,
                              quote=quote, kind=request['kind'], zero_for_one=zero, quote_id=quote['quoteId'],
                              request_hash=quote['requestHash'], plan_hash=quote['planHash'], **timing))
-        self.observations[key].append((rows, views))
+        self.observations[key].append((rows, views, wave))
         return dict(ready=True, reference=rows[-1]['reference'], view=rows[-1]['view'], rows=rows)
 
     def finish(self):
@@ -175,8 +184,8 @@ class Active:
             requests = self.requests[key]
             fills = [_fills(key, snapshot, requests) for snapshot in snapshots]
             complete[key] = {}
-            for rows, views in self.observations[key]:
-                indices = verify_rows(rows, snapshots, views, requests, fills)
+            for rows, views, wave in self.observations[key]:
+                indices = verify_rows(rows, snapshots, views, wave_requests(requests, wave), fills)
                 if views is self.views[key] and len(set(indices)) == 1:
                     complete[key][indices[0]] = dict(snapshot=snapshots[indices[0]], rows=rows)
             require(set(complete[key]) == {0, 1, 2}, 'ACTIVE_STABLE_COVERAGE:' + key)

@@ -93,6 +93,8 @@ def run(args, cases):
                   router_requests_per_minute=ROUTER_REQUESTS_PER_MINUTE)
     if args.exact_out_first:
         report['exact_out_first'] = True
+    if args.distinct_requests:
+        report['distinct_requests'] = True
 
     def sample(phase):
         if args.pebble:
@@ -193,16 +195,17 @@ def run(args, cases):
         def batch(name, stage, step, action=None):
             router, proc = routers[name]
             number = len(report['waves'])
+            wave = number if args.distinct_requests else None
             startup = (stage in ('initial', 'restored') and name != 'primary') or number == 0
 
             def observe(key, before):
                 if key == bank.chain['key']:
                     return bank.observe(router, router_pid=proc.pid, before_quotes=before,
-                                        exact_out_first=args.exact_out_first)
+                                        exact_out_first=args.exact_out_first, wave=wave)
                 if key in MOVING:
                     if startup:
                         baseline(key, router, proc, True)
-                    return active.observe(key, router, token, before)
+                    return active.observe(key, router, token, before, wave=wave)
                 snapshot, status = baseline(key, router, proc, startup)
                 return dict(ready=True, reference=status['snapshot_ref'], view=status['quote_view_id'],
                             rows=grid_check(fixed[key], snapshot, status, router, token,
@@ -254,6 +257,8 @@ def main():
     cli.add_argument('--solana-case', choices=('cpmm', 'clmm', 'orca'), required=True)
     cli.add_argument('--exact-out-first', action='store_true',
                      help='issue both ExactOut directions before ExactIn on all eight chains')
+    cli.add_argument('--distinct-requests', action='store_true',
+                     help='vary requests by wave and require independent computation in every Router trace')
     cli.add_argument('--debug', action='store_true', help='enable Go and Router source diagnostics')
     cli.add_argument('--pebble', action='store_true', help='sample Go parser storage metrics after each stable phase')
     cli.add_argument('--rocksdb', action='store_true', help='sample Rust parser storage metrics after each stable phase')
@@ -276,6 +281,11 @@ def main():
     report.update(passed=True, production_ready=False, inputs=pins, binaries=binaries,
                   scope='Local eight-chain archive replay with Base and BSC updates via HTTP development journal',
                   tool_sha256=digest(Path(__file__)))
+    if args.distinct_requests:
+        # Check identities and actual computation after the timed window, before
+        # publishing the capture. SLO thresholds remain a separate offline gate.
+        from shared_update_latency import audit_capture
+        audit_capture(args.out, report, require_distinct_requests=True)
     with (args.out / 'report.json').open('x') as stream:
         json.dump(report, stream, sort_keys=True)
 

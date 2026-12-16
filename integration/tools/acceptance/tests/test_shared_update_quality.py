@@ -8,6 +8,10 @@ import shared_update_quality as quality
 
 
 class QualityChecks(unittest.TestCase):
+    def test_distinct_mode_requires_a_boolean(self):
+        with self.assertRaisesRegex(ValueError, 'QUALITY_DISTINCT'):
+            quality.audit_quality(dict(production_ready=False, waves=[{}], active={}, distinct_requests=1))
+
     def test_fixed_v3_matches_both_reference_legs_and_direction(self):
         state = dict(reference=dict(block=dict(number_or_slot=26511767), scope_hash=quality.digest(['pool'])))
         row = dict(chain='evm:1', archive_id='ethereum-uniswap-v3', family='Uniswap V3',
@@ -34,6 +38,10 @@ class QualityChecks(unittest.TestCase):
                    native_amount_in=1059, native_amount_out=15000,
                    estimate_request_hash=quality.estimate_request_hash(request))
         self.assertEqual(quality._solana(bank, state, row), (1059, 15000))
+        distinct = dict(row, estimate_request_hash=quality.estimate_request_hash(dict(request, slippageBps=0)))
+        self.assertEqual(quality._solana(bank, state, distinct, wave=0), (1059, 15000))
+        with self.assertRaisesRegex(ValueError, 'SOLANA_REQUEST'):
+            quality._solana(bank, state, distinct, wave=1)
         with self.assertRaisesRegex(ValueError, 'SOLANA_VIEW'):
             quality._solana(quality._bank('orca'), dict(state, label='orca'), row)
         with self.assertRaisesRegex(ValueError, 'SOLANA_VIEW'):
@@ -79,6 +87,15 @@ class QualityChecks(unittest.TestCase):
             self.assertEqual([c.args[2] for c in binding.call_args_list], snapshots)
             with self.assertRaisesRegex(ValueError, 'FOLLOW_ROUTE_AMOUNTS'):
                 quality._active_rows(rows, snapshots, ['0', '1'], requests, [fills[0]] * 2)
+            for row in rows:
+                row['request'] = dict(row['request'], recipient=f'0x{0xbeef:040x}')
+            with self.assertRaisesRegex(ValueError, 'FOLLOW_BINDING'):
+                quality._active_rows(rows, snapshots, ['0', '1'], requests, fills, wave=0)
+            for row in rows:
+                row['quote']['executionBinding']['recipient'] = row['request']['recipient']
+            quality._active_rows(rows, snapshots, ['0', '1'], requests, fills, wave=0)
+            with self.assertRaisesRegex(ValueError, 'ACTIVE_VIEW'):
+                quality._active_rows(rows, snapshots, ['0', '1'], requests, fills, wave=1)
             rows[1]['plan_hash'] = 'different'
             with self.assertRaisesRegex(ValueError, 'QUALITY_IDENTITY'):
-                quality._active_rows(rows, snapshots, ['0', '1'], requests, fills)
+                quality._active_rows(rows, snapshots, ['0', '1'], requests, fills, wave=0)

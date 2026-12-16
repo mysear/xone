@@ -178,6 +178,62 @@ class UpdateLatencyTests(unittest.TestCase):
                          rebuild_start_to_wave_end_ns=19, stopped_to_wave_end_ns=79))
         self.assertEqual([s['advance_to_consumption_ns'] for s in result['actual_overlap']['steps']], [3, 3])
 
+    def distinct_capture(self):
+        self.report['distinct_requests'] = True
+        streams = {router: iter(log) for router, log in self.logs.items()}
+        for number, wave in enumerate(self.report['waves']):
+            stream = streams[wave['router']]
+            for key, state in wave['observations'].items():
+                for row in state['rows']:
+                    if key == latency.SOLANA:
+                        estimate = next(stream)
+                        estimate['requestHash'] = row['estimate_request_hash'] = f'e-{number}-{row["request_hash"]}'
+                    trace = next(stream)
+                    uid = f'{number}-{row["request_hash"]}'
+                    trace['requestHash'] = row['request_hash'] = uid
+                    trace['quote_id'] = row['quote_id'] = 'q-' + uid
+                    if key in latency.ACTIVE:
+                        row['quote'].update(requestHash=uid, quoteId='q-' + uid)
+        for log in self.logs.values():
+            for row in log:
+                row['duration_ns'] = dict(total=10, search=6, math=7, allocation=4)
+
+    def test_distinct_requires_opt_in_and_checks_each_router(self):
+        for value in [False, 1, 'true', None]:
+            self.report['distinct_requests'] = value
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, 'UPDATE_DISTINCT_REQUESTS'):
+                self.audit(require_distinct_requests=True)
+        self.distinct_capture()
+        result = self.audit(require_distinct_requests=True, require_eight_chain_overlap=True)
+        self.assertTrue(result['passed'])
+        self.assertTrue(result['distinct_requests'])
+        self.assertEqual(result['overall']['repeated_requests'], 0)
+        self.assertEqual(result['overall']['repeated_quote_ids'], 0)
+        for router, rows in self.logs.items():
+            for stage in ('search', 'math', 'allocation'):
+                for bad in [True, 0, 11, '1', None]:
+                    with self.subTest(router=router, stage=stage, bad=bad):
+                        timing = rows[-1]['duration_ns']
+                        with patch.dict(timing):
+                            if bad is None:
+                                del timing[stage]
+                            else:
+                                timing[stage] = bad
+                            with self.assertRaisesRegex(ValueError, 'UPDATE_TRACE_WORK:' + stage):
+                                self.audit()
+
+    def test_distinct_rejects_repeated_estimates_and_bound_requests_across_waves(self):
+        self.distinct_capture()
+        stream = self.logs['primary']
+        for estimate, field, code in [(True, 'requestHash', 'REQUEST'),
+                                      (False, 'requestHash', 'REQUEST'),
+                                      (False, 'quote_id', 'QUOTE')]:
+            first = next(r for r in stream if r['estimate'] is estimate)
+            last = next(r for r in reversed(stream) if r['estimate'] is estimate)
+            with self.subTest(estimate=estimate, field=field), patch.dict(last, {field: first[field]}):
+                with self.assertRaisesRegex(ValueError, 'UPDATE_REPEATED_' + code):
+                    self.audit()
+
     def add_rebuild_load(self, count=1):
         self.report['rebuild_ready_ns'] = 92
         waves = self.report['waves']

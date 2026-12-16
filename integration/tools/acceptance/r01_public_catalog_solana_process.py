@@ -372,6 +372,15 @@ def quote_grid_request(pool, a_to_b, exact_out):
             'verification': 'FAST', 'constraints': {'maxHops': 1}}
 
 
+def quote_grid_wave_request(request, wave):
+    if wave is None:
+        return request
+    # Both estimate and bound identities include the limit. Never wrap it or
+    # change the mints, specified amount or the native payer/recipient pair.
+    require(type(wave) is int and 0 <= wave < 10000, 'grid-wave-range')
+    return dict(request, slippageBps=wave)
+
+
 def check_grid_estimate(request, quote, reference, pool, protocol, program, a_to_b, native):
     from bank_grid_parity import amounts
 
@@ -404,8 +413,10 @@ def check_grid_estimate(request, quote, reference, pool, protocol, program, a_to
 
 def quote_grid_rows(fixture, baseline, forward, catalog, *, status, bound_grid, recorded=None, router_url=None,
                     token=None, profile='solana', quote_http=None, forward_elapsed_ns=None, prior_quotes=None,
-                    startup_native=None, exact_out_first=False):
+                    startup_native=None, exact_out_first=False, wave=None):
     """Use a fixed request inventory for both normal HTTP and retained-body replay."""
+    if wave is not None:
+        require(startup_native is not None, 'grid-wave-scope')
     if startup_native is not None:
         require(recorded is None and profile == 'solana_joint' and bound_grid, 'grid-startup-native-scope')
     pool = fixture.manifest['pool']
@@ -431,7 +442,8 @@ def quote_grid_rows(fixture, baseline, forward, catalog, *, status, bound_grid, 
         if recorded is not None:
             require(isinstance(recorded[key], list) and len(recorded[key]) == 2, 'grid-direction-count')
         for index, a_to_b in enumerate((True, False)):
-            request = quote_grid_request(pool, a_to_b, exact_out)
+            native_request = quote_grid_request(pool, a_to_b, exact_out)
+            request = quote_grid_wave_request(native_request, wave)
             if recorded is None:
                 row = {'request': request, 'response': (quote_http or read_http)(
                     router_url + endpoint, token, request, timeout=15)}
@@ -451,7 +463,9 @@ def quote_grid_rows(fixture, baseline, forward, catalog, *, status, bound_grid, 
             if a_to_b and not exact_out:
                 native, elapsed = forward, forward_elapsed_ns
             elif startup_native is not None:
-                native, elapsed = startup_native(fixture, catalog, request)
+                # The native oracle checks raw amounts. The HTTP quote's
+                # actual slippage limit is checked separately by check_bound_cell.
+                native, elapsed = startup_native(fixture, catalog, native_request)
             else:
                 start = time.monotonic_ns()
                 native = run_native(fixture.manifest, amount=1000000, a_to_b=a_to_b,

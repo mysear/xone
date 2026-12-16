@@ -6,7 +6,7 @@ from joint_quote_window import atoms, audit_search_policy, digest
 from quote_window_coverage import QUOTE_DIRECTIONS
 from r01_fixed_evm_replay import DEPLOYMENTS
 from r01_public_catalog_solana_process import (DEFAULT_LABELS, SPECS, FixedBankRPC, archived_live_bank_inputs,
-                                               quote_grid_request)
+                                               quote_grid_request, quote_grid_wave_request)
 from shared_replay_latency import SCOPE, SOLANA
 from shared_solana_case import estimate_request_hash
 import shared_update_active as active
@@ -20,10 +20,10 @@ FIXED = {'evm:1': ('ethereum', False), 'evm:10': ('optimism', False),
 V3 = {entry.chain: entry for entry in DEPLOYMENTS if entry.name.endswith('-uniswap-v3')}
 
 
-def _active_rows(rows, snapshots, views, requests, fills):
+def _active_rows(rows, snapshots, views, requests, fills, *, wave=None):
     # verify_rows selects the snapshot per response, including mixed-height
     # waves, and checks the route settlements against independent pool math.
-    indices = active.verify_rows(rows, snapshots, views, requests, fills)
+    indices = active.verify_rows(rows, snapshots, views, active.wave_requests(requests, wave), fills)
     for row, index in zip(rows, indices, strict=True):
         q = row['quote']
         require(q['kind'] == row['kind'] and q['planHash'] == row['plan_hash']
@@ -68,7 +68,7 @@ def _bank(case):
         return case, block, fixture.manifest['pool']
 
 
-def _solana(bank, state, row):
+def _solana(bank, state, row, *, wave=None):
     case, block, pool = bank
     require(state['label'] == case and state['slot'] == block['number_or_slot']
             and state['reference']['block'] == block and state['reference']['scope_hash'] == digest([pool['pool']])
@@ -81,7 +81,7 @@ def _solana(bank, state, row):
     require(profile == SPECS[case][1] and version and state['reference']['adapter_set_hash'] == digest([version])
             and isinstance(view, str) and re.fullmatch('[0-9a-f]{64}', view),
             'UPDATE_QUALITY_SOLANA_PROTOCOL')
-    req = quote_grid_request(pool, row['zero_for_one'], row['kind'] == 'EXACT_OUT')
+    req = quote_grid_wave_request(quote_grid_request(pool, row['zero_for_one'], row['kind'] == 'EXACT_OUT'), wave)
     require(row['sell_token'] == req['sellToken'] and row['buy_token'] == req['buyToken']
             and row['estimate_request_hash'] == estimate_request_hash(req), 'UPDATE_QUALITY_SOLANA_REQUEST')
     paid, received = row['native_amount_in'], row['native_amount_out']
@@ -99,6 +99,8 @@ def audit_quality(report):
     window = report['active']
     exact_out_first = report.get('exact_out_first', False)
     require(type(exact_out_first) is bool, 'UPDATE_QUALITY_ORDER')
+    distinct = report.get('distinct_requests', False)
+    require(type(distinct) is bool, 'UPDATE_QUALITY_DISTINCT')
     cases = {}
     for key in MOVING:
         snapshots, views = window['snapshots'][key], window['views'][key]
@@ -111,6 +113,7 @@ def audit_quality(report):
     counts = dict.fromkeys(sorted(SCOPE), 0)
     retained = {}
     for number, wave in enumerate(report['waves']):
+        request_wave = number if distinct else None
         observations = wave['observations']
         require(observations.keys() == SCOPE, 'UPDATE_QUALITY_CHAINS')
         for key, state in observations.items():
@@ -124,11 +127,11 @@ def audit_quality(report):
                 require([r['kind'] for r in rows] == ['EXACT_OUT'] * 2 + ['EXACT_IN'] * 2,
                         'UPDATE_QUALITY_ORDER')
             if key in cases:
-                _active_rows(rows, *cases[key])
+                _active_rows(rows, *cases[key], wave=request_wave)
             else:
                 for row in rows:
                     cell = key, row['kind'], row['zero_for_one']
-                    value = (_solana(bank, state, row) if key == SOLANA
+                    value = (_solana(bank, state, row, wave=request_wave) if key == SOLANA
                              else _fixed_evm(key, state, number, row))
                     require(retained.setdefault(cell, value) == value, 'UPDATE_QUALITY_REFERENCE_DRIFT')
             counts[key] += len(rows)

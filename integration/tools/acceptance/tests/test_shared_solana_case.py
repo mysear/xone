@@ -50,6 +50,23 @@ class SearchProfileTests(unittest.TestCase):
 
 
 class CaseTests(unittest.TestCase):
+    def test_distinct_waves_change_only_the_slippage_and_never_wrap(self):
+        pool = dict(mint_a='a', mint_b='b')
+        identities = set()
+        for forward in (True, False):
+            for exact_out in (False, True):
+                base = bank.quote_grid_request(pool, forward, exact_out)
+                self.assertEqual(bank.quote_grid_wave_request(base, None), base)
+                for wave in (0, 1, 50, 9999):
+                    req = bank.quote_grid_wave_request(base, wave)
+                    self.assertEqual(req, dict(base, slippageBps=wave))
+                    identities.add(shared.estimate_request_hash(req))
+                self.assertEqual(base['slippageBps'], 50)
+        self.assertEqual(len(identities), 16)
+        for wave in (-1, 10000, 0.0, True, '1'):
+            with self.assertRaisesRegex(bank.VerificationError, 'grid-wave-range'):
+                bank.quote_grid_wave_request(base, wave)
+
     def test_estimate_identity_binds_direction_kind_and_amount_limits(self):
         pool = dict(mint_a='a', mint_b='b')
         rows = [bank.quote_grid_request(pool, forward, exact_out)
