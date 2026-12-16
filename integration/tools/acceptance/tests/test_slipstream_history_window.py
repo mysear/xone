@@ -14,11 +14,120 @@ from current_v2_evidence import provider_id
 from r02_public_factory_process import proxy, rpc_request_key, slipstream_event_identity
 from slipstream_history_window import (
     ACTIVE, ACTIVE_HEIGHT, LEGACY, READ_ONLY_METHODS, ProofWindowOutage,
-    audit_state, capture_cached_blocks, history_job, main, verify_follow,
+    audit_outage_startup, audit_state, capture_cached_blocks, check_outage_capture, history_job, main, verify_follow,
 )
 
 
 class SlipstreamHistoryWindowTests(unittest.TestCase):
+    def test_outage_audit_checks_late_errors_after_scope_publication(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            log = path / 'process-startup/service.log'
+            log.parent.mkdir()
+
+            def event(name, **fields):
+                return dict(event=name, fields=dict(chain_key=ACTIVE.case.chain, **fields))
+
+            def save(*events):
+                raw = b''.join(json.dumps(row).encode() + b'\n' for row in events)
+                log.write_bytes(raw)
+                return hashlib.sha256(raw).hexdigest()
+
+            initial = event('scope_owner_committed', scope_pool_count=1)
+            restored = event('scope_owner_committed', scope_pool_count=2)
+            pending = event('historical_factory_admission_pending', error_code='RPC_PROOF_WINDOW_UNAVAILABLE')
+            digest = save(initial, pending, pending, restored, event('baseline_committed'))
+            self.assertEqual(audit_outage_startup(path, [pending, pending]), digest)
+            self.assertEqual(check_outage_capture(path, dict(outage_startup_log_sha256=digest)), digest)
+            for manifest in ({}, dict(outage_startup_log_sha256='0' * 64)):
+                with self.assertRaisesRegex(ValueError, 'SLIPSTREAM_OUTAGE_LOG_DIGEST'):
+                    check_outage_capture(path, manifest)
+            with self.assertRaisesRegex(ValueError, 'SLIPSTREAM_OUTAGE_LOG_EVENTS'):
+                audit_outage_startup(path, [pending])
+            one = save(initial, pending, restored)
+            with self.assertRaisesRegex(ValueError, 'SLIPSTREAM_OUTAGE_LOG_EVENTS'):
+                check_outage_capture(path, dict(outage_startup_log_sha256=one))
+            self.assertEqual(audit_outage_startup(path, [pending], recording=False), one)
+            for name in ('catalog_qualification_pending', 'chain_sync_failed', 'chain_start_failed',
+                         'historical_factory_seal_pending', 'writer_lease_lost'):
+                save(initial, pending, pending, restored, event(name))
+                with self.assertRaisesRegex(ValueError, 'SLIPSTREAM_OUTAGE_UNEXPECTED_ERROR'):
+                    audit_outage_startup(path)
+            for code in ('PROVIDER_CAPABILITY_NOT_READY', 'RPC_RECORDING_FAILED', 'RPC_HTTP_502'):
+                save(initial, pending, pending, restored, event('historical_factory_admission_pending', error_code=code))
+                with self.assertRaisesRegex(ValueError, 'SLIPSTREAM_OUTAGE_UNEXPECTED_ERROR'):
+                    audit_outage_startup(path)
+            save(initial, pending, restored, pending)
+            with self.assertRaisesRegex(ValueError, 'SLIPSTREAM_OUTAGE_EVENT_ORDER'):
+                audit_outage_startup(path)
+            save(initial, restored)
+            with self.assertRaisesRegex(ValueError, 'SLIPSTREAM_OUTAGE_LOG_EVENTS'):
+                audit_outage_startup(path)
+
+    def test_proof_outage_wakes_on_injection_and_requires_all_checks_before_restoring(self):
+        old = dict(number_or_slot=1, hash='old')
+        first = dict(online_generation=1, block=dict(hash='current'), canonical_epoch=1)
+        initial = dict(reference=first, pools=[dict(pool_id='static')])
+        event = dict(event='historical_factory_admission_pending', fields=dict(
+            chain_key=ACTIVE.case.chain, error_code='RPC_PROOF_WINDOW_UNAVAILABLE'))
+        job = dict(Reason='ACCEPTANCE_FIXED_HISTORY_GAP', Done=True, From=1, To=1, Next=2,
+                   LastHash='old', Baseline=first['block'], CanonicalEpoch=1)
+        status = dict(catalog=dict(pool_count=0),
+                      history=dict(Queue=dict(Jobs=[job], AcceptanceFixedHeight=1, Complete=False)))
+        pending = deepcopy(status)
+        pending['history']['Queue']['Jobs'][0]['Done'] = False
+        owner = Mock()
+        owner.poll.return_value = None
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / 'service.log'
+            log.touch()
+            for changed in ('none', 'record', 'baseline', 'catalog'):
+                with self.subTest(changed=changed):
+                    outage = ProofWindowOutage(-32602, log)
+                    params = [ACTIVE.case.new_pool, [], dict(blockHash=ACTIVE.current_hashes[0], requireCanonical=True)]
+                    outage(params)
+                    self.assertTrue(outage.injected.is_set())
+                    with log.open('a') as stream:
+                        stream.write(json.dumps(event) + '\n')
+                    final = deepcopy(status)
+                    if changed == 'catalog':
+                        final['catalog']['pool_count'] = 1
+                    responses = iter([
+                        ('ensure-pool-scope', 404, dict(error='POOL_NOT_IN_ADMITTED_CATALOG', ready=False)),
+                        ('baseline', 200, {} if changed == 'baseline' else initial),
+                        ('source-status', 200, pending),
+                        ('source-status', 200, final),
+                    ])
+
+                    def reply(url, *_):
+                        self.assertFalse(outage.released)
+                        path, code, body = next(responses)
+                        self.assertEqual(url, 'owner/' + path)
+                        return dict(status=code, body=body)
+
+                    def retry(delay):
+                        if delay == .005:
+                            self.assertEqual(changed, 'record')
+                            with log.open('a') as stream:
+                                stream.write(json.dumps(dict(event, timestamp_ms=2)) + '\n')
+
+                    with patch('slipstream_history_window.read_http', side_effect=reply), \
+                            patch('slipstream_history_window.time.sleep', side_effect=retry) as sleep:
+                        if changed in ('none', 'record'):
+                            recording = changed == 'record'
+                            evidence = outage.release(owner, 'owner', 'token', old, initial, recording=recording)
+                            self.assertEqual(evidence['event'], event)
+                            self.assertEqual(evidence['history_job'], job)
+                            self.assertTrue(outage.released)
+                            self.assertEqual(evidence['pending_count'], 2 if recording else 1)
+                            self.assertEqual(evidence['pending_events'],
+                                             [event, dict(event, timestamp_ms=2)] if recording else [event])
+                            self.assertEqual(sleep.call_args_list, [call(.005), call(.05)] if recording else [call(.05)])
+                        else:
+                            with self.assertRaisesRegex(ValueError, 'SLIPSTREAM_OUTAGE_(BASELINE|PREMATURE_ADMISSION)'):
+                                outage.release(owner, 'owner', 'token', old, initial, recording=False)
+                            self.assertFalse(outage.released)
+
     def test_proof_outage_capture_cannot_replace_normal_or_other_fault_replay(self):
         for captured, replay in ((-32602, None), (-32602, -32603), (None, -32602)):
             with self.subTest(captured=captured, replay=replay), tempfile.TemporaryDirectory() as directory:
@@ -107,14 +216,14 @@ class SlipstreamHistoryWindowTests(unittest.TestCase):
             event = dict(event='historical_factory_admission_pending',
                          fields=dict(chain_key=ACTIVE.case.chain, error_code='RPC_PROOF_WINDOW_UNAVAILABLE'))
             log.write_text(json.dumps(event) + '\n')
-            self.assertIsNone(outage.pending())
+            self.assertEqual(outage.pending_events(), [])
             outage([ACTIVE.case.new_pool, [], dict(blockHash=ACTIVE.current_hashes[0], requireCanonical=True)])
-            self.assertIsNone(outage.pending())
+            self.assertEqual(outage.pending_events(), [])
             log.write_text((json.dumps(event) + '\n') * 2)
-            self.assertEqual(outage.pending(), event)
+            self.assertEqual(outage.pending_events(), [event])
             event['fields']['error_code'] = 'RPC_NETWORK'
             log.write_text(log.read_text().splitlines()[0] + '\n' + json.dumps(event) + '\n')
-            self.assertIsNone(outage.pending())
+            self.assertEqual(outage.pending_events(), [])
 
     def test_active_receipt_cache_keeps_exact_methods_and_original_provider_replies(self):
         url, height = 'https://one.example', 12

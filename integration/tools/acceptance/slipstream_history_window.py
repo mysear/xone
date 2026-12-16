@@ -392,6 +392,41 @@ def parser_config(out, token, port, live_urls, history_urls, proof_url, probe, w
     return cfg
 
 
+def audit_outage_startup(directory, expected=None, *, recording=True):
+    # Expansion can publish its snapshot before the last admission check.
+    # Inspect the entire closed startup log, not just the first rejection.
+    path = directory / 'process-startup/service.log'
+    require(path.is_file() and not path.is_symlink() and 0 < path.stat().st_size <= 4 << 20,
+            'SLIPSTREAM_OUTAGE_LOG')
+    raw = path.read_bytes()
+    events, scopes = [], []
+    for line in raw.splitlines():
+        row = json.loads(line, object_pairs_hook=pairs)
+        if row['event'] != 'historical_factory_admission_pending':
+            require(row.get('level') != 'error' and not row['event'].endswith(('_failed', '_pending'))
+                    and row['event'] != 'writer_lease_lost' and not row.get('fields', {}).get('error_code'),
+                    'SLIPSTREAM_OUTAGE_UNEXPECTED_ERROR')
+        if row['event'] not in ('historical_factory_admission_pending', 'scope_owner_committed'):
+            continue
+        fields = row['fields']
+        require(fields['chain_key'] == ACTIVE.case.chain, 'SLIPSTREAM_OUTAGE_CHAIN')
+        if row['event'] == 'scope_owner_committed':
+            scopes.append(fields['scope_pool_count'])
+        else:
+            require(fields['error_code'] == 'RPC_PROOF_WINDOW_UNAVAILABLE', 'SLIPSTREAM_OUTAGE_UNEXPECTED_ERROR')
+            require(scopes == [1], 'SLIPSTREAM_OUTAGE_EVENT_ORDER')
+            events.append(row)
+    require(scopes == [1, 2] and len(events) >= (2 if recording else 1)
+            and (expected is None or events == expected), 'SLIPSTREAM_OUTAGE_LOG_EVENTS')
+    return hashlib.sha256(raw).hexdigest()
+
+
+def check_outage_capture(directory, manifest):
+    digest = audit_outage_startup(directory)
+    require(manifest.get('outage_startup_log_sha256') == digest, 'SLIPSTREAM_OUTAGE_LOG_DIGEST')
+    return digest
+
+
 class ProofWindowOutage:
     """Withhold only retained first-head target pool proofs until the owner rejects admission."""
 
@@ -399,6 +434,7 @@ class ProofWindowOutage:
         require(code in (-32602, -32603), 'SLIPSTREAM_OUTAGE_CODE')
         self.error = dict(code=code, message='distance to target block exceeds maximum proof window')
         self.lock = threading.Lock()
+        self.injected = threading.Event()
         self.log = log
         self.offset = None
         self.blocked = set()
@@ -417,13 +453,15 @@ class ProofWindowOutage:
             if self.offset is None:
                 self.offset = self.log.stat().st_size
             self.blocked.add(digest)
+            self.injected.set()
             return self.error
 
-    def pending(self):
+    def pending_events(self):
         with self.lock:
             offset = self.offset
             if offset is None:
-                return None
+                return []
+        events = []
         with self.log.open('rb') as stream:
             stream.seek(offset)
             for line in stream:
@@ -434,8 +472,8 @@ class ProofWindowOutage:
                 if (event.get('event') == 'historical_factory_admission_pending'
                         and fields.get('chain_key') == ACTIVE.case.chain
                         and fields.get('error_code') == 'RPC_PROOF_WINDOW_UNAVAILABLE'):
-                    return event
-        return None
+                    events.append(event)
+        return events
 
     def check_absent(self, owner, prefix, token, first):
         busy = 0
@@ -449,24 +487,45 @@ class ProofWindowOutage:
             require(status == 429 and body.get('error') == 'CHAIN_ACTOR_BUSY' and body.get('ready') is False
                     and owner.poll() is None and time.monotonic() < deadline, f'SLIPSTREAM_OUTAGE_SCOPE:{status}')
             busy += 1
-            time.sleep(.05)
+            time.sleep(.01)
 
-    def release(self, owner, prefix, token, old, initial):
+    def release(self, owner, prefix, token, old, initial, *, recording):
         first = initial['reference']
-
-        def rejected(state):
-            require(state['catalog']['pool_count'] == 0, 'SLIPSTREAM_OUTAGE_PREMATURE_ADMISSION')
-            return history_job(state, old, first) is not None and self.pending() is not None
-
-        status = wait(owner, prefix + '/source-status', token, rejected, timeout=150)
+        deadline = time.monotonic() + 150
+        # A slow catalog poll can miss the actor's idle interval and force
+        # another full admission attempt, consuming extra probe controls.
+        # Wake on injection, then require the real owner classification.
+        while not self.injected.wait(.6):
+            require(owner.poll() is None and time.monotonic() < deadline, 'SLIPSTREAM_OUTAGE_NOT_INJECTED')
+            status = read_http(prefix + '/source-status', token)
+            if status['status'] == 200:
+                require(status['body']['catalog']['pool_count'] == 0, 'SLIPSTREAM_OUTAGE_PREMATURE_ADMISSION')
+        # A buffered wake can start a second admission before the actor
+        # accepts the scope check. Record real probe draws for both attempts.
+        # Replay consumes them in order, including the second if needed.
+        minimum = 2 if recording else 1
+        while len(self.pending_events()) < minimum:
+            require(owner.poll() is None and time.monotonic() < deadline, 'SLIPSTREAM_OUTAGE_NOT_CLASSIFIED')
+            time.sleep(.005)
+        absent, busy = self.check_absent(owner, prefix, token, first)
         baseline = read_http(prefix + '/baseline', token)
         require(baseline['status'] == 200 and baseline['body'] == initial, 'SLIPSTREAM_OUTAGE_BASELINE')
-        absent, busy = self.check_absent(owner, prefix, token, first)
-        evidence = dict(error=self.error, event=self.pending(), history_job=history_job(status, old, first),
-                        catalog=status['catalog'], baseline=baseline['body'], absent=absent, actor_busy=busy)
+        while True:
+            status = read_http(prefix + '/source-status', token)
+            if status['status'] == 200:
+                catalog = status['body']['catalog']
+                require(catalog['pool_count'] == 0, 'SLIPSTREAM_OUTAGE_PREMATURE_ADMISSION')
+                job = history_job(status['body'], old, first)
+                if job is not None:
+                    break
+            require(owner.poll() is None and time.monotonic() < deadline, 'SLIPSTREAM_OUTAGE_HISTORY')
+            time.sleep(.05)
         with self.lock:
             self.released = True
-        return evidence
+        events = self.pending_events()
+        require(len(events) >= minimum, 'SLIPSTREAM_OUTAGE_EVENTS')
+        return dict(error=self.error, event=events[0], pending_events=events, pending_count=len(events),
+                    history_job=job, catalog=catalog, baseline=baseline['body'], absent=absent, actor_busy=busy)
 
     def recovery(self):
         with self.lock:
@@ -527,7 +586,7 @@ def run_owner(out, binary, endpoints, recorded, probe, blocks, retained, probe_d
         old, _ = check_old_anchor(recorded[2:4], window)
         extra = {}
         if outage:
-            extra['proof_window_outage'] = outage.release(owner, prefix, token, old, initial)
+            extra['proof_window_outage'] = outage.release(owner, prefix, token, old, initial, recording=retained is None)
         admission = wait(owner, status_url, token, lambda status:
                          history_job(status, old, first) is not None and status.get('catalog', {}).get('ready') is True
                          and status['catalog']['pool_count'] == 1 and status['catalog']['anchor']['Hash'] == blocks[0]['hash'],
@@ -540,6 +599,9 @@ def run_owner(out, binary, endpoints, recorded, probe, blocks, retained, probe_d
                 'SLIPSTREAM_HISTORY_CURRENT_ADMISSION')
         slipstream_pool(created, window)
         stop(owner)
+        if outage:
+            fault = extra['proof_window_outage']
+            fault['startup_log_sha256'] = audit_outage_startup(out, fault['pending_events'], recording=retained is None)
         owner = start_phase('restart')
         restart_catalog = wait(owner, status_url, token, lambda status:
                                status.get('catalog', {}).get('ready') is True and status['catalog']['pool_count'] == 1
@@ -667,6 +729,8 @@ def main():
         probes = probe_archive_digests(manifest)
         recorded = [factory_rpc_archive(retained, window.name, i, expected=digest)
                     for i, digest in enumerate(archive_digests)]
+        if args.proof_window_outage is not None:
+            log_digest = check_outage_capture(retained, manifest)
     else:
         recent_cache, history_cache = {}, {}
         if active_evidence is not None:
@@ -698,6 +762,11 @@ def main():
     check_old_factory_code(recorded[2:4], old, window)
     report.update(scope_type=SCOPE, case=window.name, old_creation_block=old, old_creation=creation,
                   replayed_rpc_evidence=bool(retained))
+    if args.proof_window_outage is not None:
+        if retained:
+            report['proof_window_outage']['capture_log_sha256'] = log_digest
+        else:
+            ensure_manifest['outage_startup_log_sha256'] = report['proof_window_outage']['startup_log_sha256']
     (out / 'owner-report.json').write_text(json.dumps(report, indent=2) + '\n')
     if not retained or args.state_witness:
         ensure_manifest.update(probe_controls_sha256=probes,

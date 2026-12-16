@@ -742,7 +742,7 @@ func (s *Service) reanchorAttempt(parent context.Context, chain config.Chain, fo
 	ctx = sidecarContext
 	s.recordHistoryBaseline(ctx, chain, snapshot)
 	if err := s.tickRuntimeSources(ctx, chain); err != nil {
-		s.log.Event("warn", "catalog_qualification_pending", map[string]any{"chain_key": chain.Key, "error_code": err.Error()})
+		s.log.Event("warn", "catalog_qualification_pending", chainFailureFields(chain.Key, err))
 	}
 	s.log.Event("info", "baseline_committed", map[string]any{"chain_key": chain.Key, "online_generation": snapshot.Reference.OnlineGeneration, "journal_seq": snapshot.Reference.JournalSeq, "history_gap_count": len(snapshot.HistoryGaps)})
 	return nil
@@ -818,7 +818,7 @@ func (s *Service) tickChain(ctx context.Context, chain config.Chain, actor *chai
 	if e := s.syncChain(ctx, chain); e != nil {
 		s.failChain(ctx, chain, e, "chain_sync_failed")
 	} else if e := s.tickRuntimeSources(ctx, chain); e != nil {
-		s.log.Event("warn", "catalog_qualification_pending", map[string]any{"chain_key": chain.Key, "error_code": e.Error()})
+		s.log.Event("warn", "catalog_qualification_pending", chainFailureFields(chain.Key, e))
 	}
 }
 func (s *Service) syncChain(ctx context.Context, ch config.Chain) (result error) {

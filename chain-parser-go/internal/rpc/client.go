@@ -72,7 +72,8 @@ func (c *Client) callURL(ctx context.Context, url, method string, params any, ou
 	req.Header.Set("Content-Type", "application/json")
 	res, e := c.HTTP.Do(req)
 	if e != nil {
-		if res == nil {
+		gated := errors.Is(e, ErrProviderGate)
+		if res == nil && !gated {
 			if err := c.recordTransportFailure(ctx, endpointID(url), method, b, "request", e); err != nil {
 				return err
 			}
@@ -83,7 +84,12 @@ func (c *Client) callURL(ctx context.Context, url, method string, params any, ou
 		if errors.Is(e, context.DeadlineExceeded) {
 			return context.DeadlineExceeded
 		}
-		return errors.New("RPC_NETWORK")
+		if gated {
+			// This endpoint was filtered locally. Keep the existing retry and
+			// failover policy without publishing the HTTP wrapper or its URL.
+			return &CallError{Class: Transient, Code: ErrProviderGate.Error(), Cause: ErrProviderGate}
+		}
+		return newNetworkFailure("request", e)
 	}
 	defer res.Body.Close()
 	if res.StatusCode == http.StatusTooManyRequests || res.StatusCode == http.StatusServiceUnavailable {
@@ -112,7 +118,7 @@ func (c *Client) callURL(ctx context.Context, url, method string, params any, ou
 		return ctx.Err()
 	}
 	if e != nil {
-		return errors.New("RPC_NETWORK")
+		return newNetworkFailure("body", e)
 	}
 	if len(b) > c.MaxBytes {
 		return ErrResponseLimit

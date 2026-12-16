@@ -68,6 +68,14 @@ func (s *Service) initializeChain(ctx context.Context, chain config.Chain, actor
 	return true, s.initialBaseline(ctx, chain, attempt)
 }
 
+func chainFailureFields(key string, cause error) map[string]any {
+	fields := map[string]any{"chain_key": key, "error_code": cause.Error()}
+	if phase, reason, ok := rpc.NetworkFailureDetails(cause); ok {
+		fields["rpc_phase"], fields["rpc_reason"] = phase, reason
+	}
+	return fields
+}
+
 // Revocation and writer cleanup are shared by startup and ordinary polling.
 // Reanchor verifies identity again before state collection, so Tick can repair a
 // source rejected at startup without ever publishing from an unverified source.
@@ -102,7 +110,7 @@ func (s *Service) failChain(ctx context.Context, chain config.Chain, cause error
 		return
 	}
 	s.lastError.Add(1)
-	fields := map[string]any{"chain_key": chain.Key, "error_code": cause.Error()}
+	fields := chainFailureFields(chain.Key, cause)
 	var witness *evm.NativeWitnessError
 	if errors.As(cause, &witness) {
 		fields["witness_phase"], fields["witness_index"] = witness.Phase, witness.WitnessIndex

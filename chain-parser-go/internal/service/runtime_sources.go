@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -400,7 +401,7 @@ func (s *Service) tickRuntimeSourcesObserved(ctx context.Context, ch config.Chai
 		s.log.Event("warn", "settlement_discovery_repair_pending", map[string]any{"chain_key": ch.Key, "error_code": repairErr.Error()})
 	}
 	if err := s.drainHistoricalFactory(ctx, ch, owner.Ref); err != nil {
-		s.log.Event("warn", "historical_factory_admission_pending", map[string]any{"chain_key": ch.Key, "error_code": err.Error()})
+		s.log.Event("warn", "historical_factory_admission_pending", chainFailureFields(ch.Key, err))
 	}
 	return finish(nil)
 }
@@ -948,6 +949,89 @@ type runtimeRPCTransport struct {
 	ids      map[string]string
 }
 
+// Skip the call data and block reference without materializing either.
+type runtimeBatchParams struct{}
+
+func (*runtimeBatchParams) UnmarshalJSON(raw []byte) error {
+	if len(raw) == 0 || raw[0] != '[' {
+		return ErrProviderGate
+	}
+	return nil
+}
+
+func runtimeBatchMember(dec *json.Decoder, expectedID int) bool {
+	if first, err := dec.Token(); err != nil || first != json.Delim('{') {
+		return false
+	}
+	var id int
+	var version, method string
+	var params runtimeBatchParams
+	seen := make(map[string]bool, 4)
+	for dec.More() {
+		key, err := dec.Token()
+		name, ok := key.(string)
+		if err != nil || !ok || seen[name] {
+			return false
+		}
+		seen[name] = true
+		switch name {
+		case "id":
+			err = dec.Decode(&id)
+		case "jsonrpc":
+			err = dec.Decode(&version)
+		case "method":
+			err = dec.Decode(&method)
+		case "params":
+			err = dec.Decode(&params)
+		default:
+			return false
+		}
+		if err != nil {
+			return false
+		}
+	}
+	end, err := dec.Token()
+	return err == nil && end == json.Delim('}') && len(seen) == 4 && id == expectedID && version == "2.0" && method == "eth_call"
+}
+
+// The RPC client generates only homogeneous eth_call batches. Check every
+// envelope before using one capability observation for the entire request.
+func runtimeRPCMethod(body io.Reader, maxBytes int) (string, error) {
+	raw, err := io.ReadAll(io.LimitReader(body, int64(maxBytes)+1))
+	if err != nil {
+		return "", err
+	}
+	if len(raw) > maxBytes {
+		return "", ErrProviderGate
+	}
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 {
+		return "", ErrProviderGate
+	}
+	if raw[0] != '[' {
+		var single struct{ Method string }
+		if json.Unmarshal(raw, &single) != nil || single.Method == "" {
+			return "", ErrProviderGate
+		}
+		return single.Method, nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if _, err := dec.Token(); err != nil {
+		return "", ErrProviderGate
+	}
+	count := 0
+	for dec.More() {
+		count++
+		if count > rpc.MaxEthCallBatch || !runtimeBatchMember(dec, count) {
+			return "", ErrProviderGate
+		}
+	}
+	if end, err := dec.Token(); count == 0 || err != nil || end != json.Delim(']') || dec.InputOffset() != int64(len(raw)) {
+		return "", ErrProviderGate
+	}
+	return "eth_call", nil
+}
+
 func (t *runtimeRPCTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	if t.provider.normal != nil && t.provider.normal.closed.Load() {
 		return nil, ingest.ErrClosed
@@ -963,19 +1047,17 @@ func (t *runtimeRPCTransport) RoundTrip(r *http.Request) (*http.Response, error)
 		return nil, err
 	}
 	defer body.Close()
-	var request struct {
-		Method string `json:"method"`
-	}
-	if err = json.NewDecoder(io.LimitReader(body, int64(t.provider.client.MaxBytes)+1)).Decode(&request); err != nil {
+	method, err := runtimeRPCMethod(body, t.provider.client.MaxBytes)
+	if err != nil {
 		return nil, err
 	}
-	switch request.Method {
+	switch method {
 	case "eth_call", "eth_getCode", "eth_getBalance", "eth_getStorageAt":
 		allowed := false
 		id := t.ids[r.URL.String()]
 		for _, state := range t.provider.Snapshot().Providers {
 			if state.ProviderID == id && providerQualified(state) && time.Since(state.CheckedAt) <= time.Duration(t.provider.cfg.MaxAgeMS)*time.Millisecond {
-				allowed = request.Method != "eth_getStorageAt" || state.CurrentStoragePinned.Status == rpc.Supported
+				allowed = method != "eth_getStorageAt" || state.CurrentStoragePinned.Status == rpc.Supported
 				break
 			}
 		}

@@ -17,7 +17,7 @@ import (
 	"xone/chain-parser-go/internal/rpc"
 )
 
-var ErrProviderGate = errors.New("PROVIDER_CAPABILITY_NOT_READY")
+var ErrProviderGate = rpc.ErrProviderGate
 var ErrProviderBackoff = errors.New("PROVIDER_PROBE_BACKOFF")
 
 type ProviderRuntimeStatus struct {

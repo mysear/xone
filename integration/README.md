@@ -1602,7 +1602,7 @@ source-evidence --observe-solana-source-tips --config "$observer_config" \
 
 使用 `--case slipstream-active-history-follow --active-evidence-directory DIR` 可复用活跃 WETH/USDC 窗口的留存响应，检查固定旧创池、近期动态准入、重启及三个指定 Swap。`DIR` 包含 `recorded-rpc.json.gz`、两份 `active-witness-*.json`、两份 `oracle-witness-*.json.gz` 和可选的 `ticks-witness-*.json.gz`。脚本核对固定哈希、Multicall 代码、执行高度、原始调用和返回值，并把见证绑定到新封存。离线运行使用同一用例、验收二进制和来源参数，加 `--replay-directory` 及新的输出目录。完整封存可通过 `--expected-capture-sha256` 核对原清单。早期封存若缺工厂代码的固定哈希负控，需要由原历史来源补录。
 
-对活跃窗口增加 `--proof-window-outage=-32602` 或 `--proof-window-outage=-32603` 可验证历史池准入遇到证明窗口限制时的恢复。每种故障须单独采集，完整保留重试产生的探测记录。专用证明代理全程离线，仅在首个近期块对已留存的目标池证明请求返回指定错误。解析器须记录证明窗口不可用，保留单池基线并明确拒绝目标池。释放后要求重新请求被拦截的证明，完成准入、同盘重启、跟块与独立末态复核。仅在本机代理模拟故障。该模式不补足 `48157125–48157130` 的原始历史证明。
+对活跃窗口增加 `--proof-window-outage=-32602` 或 `--proof-window-outage=-32603` 可验证历史池准入遇到证明窗口限制时的恢复。每种故障须单独采集，采集时至少观察两次真实准入失败，完整保留重试产生的探测记录。离线回放至少要观察一次同类失败。两者都须确认新池被拒绝、旧快照未变、历史任务已完成，才可释放证明。专用证明代理全程离线，仅在首个近期块对已留存的目标池证明请求返回指定错误。解析器须记录证明窗口不可用，保留单池基线并明确拒绝目标池。释放后要求重新请求被拦截的证明，完成准入、同盘重启、跟块与独立末态复核。仅在本机代理模拟故障。该模式不补足 `48157125–48157130` 的原始历史证明。
 
 ```sh
 python3.11 -B integration/tools/acceptance/slipstream_history_window.py \
@@ -1616,6 +1616,8 @@ python3.11 -B integration/tools/acceptance/slipstream_history_window.py \
 ```
 
 使用独立核对的故障采集清单摘要。故障回放须使用录制时的错误码，不能把故障采集当作正常窗口。
+
+故障验收只接受预定的证明窗口拒绝。如果采集期间另有节点能力过期或探测记录缺失，请核对源端和本机负载后重新采集。不能用另一份响应代替缺失的探测记录。 采集清单必须包含 `outage_startup_log_sha256`，回放同时复核 `process-startup/service.log` 的原始字节和事件顺序。缺少摘要的早期故障录制需重新采集。
 
 同一窗口可用静态 WETH/USDC 池和普通 Go 二进制逐块联验报价。输入目录须包含上面的固定 RPC 和状态见证文件、`ticks-witness-Sentio.json.gz` 和 `swap-Sentio.json`。从空目录启动，逐块核对两份回执来源和 Sentio 日志，检查解析器停机拒绝、同盘重启、末块状态以及四个报价视图。动态费率核对限定在本窗口的完整观察环、480 秒边界样本和指定调用者，金额复算限定在当前初始化 tick 区间。
 

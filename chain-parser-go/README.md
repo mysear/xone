@@ -86,6 +86,10 @@ startup_priority:
 
 认证接口 `/internal/chains/{chain}/source-status` 中的 `recovery.last_failure` 记录最近一次基线恢复失败的 `error_code`。能确定在哪个池读取失败时，同时返回 `pool_id` 和 `protocol`。例如，读取第二个池时节点返回 503，状态会标明该池及 `RPC_TRANSIENT`，这不能单独证明池已失效。之后若区块头读取失败，新的链级原因会替换旧记录，不再列出该池。新基线发布成功后清除记录。诊断按链保存在内存中，不参与就绪判定。
 
+节点能力检查未通过或结果过期时，状态请求在本地返回 `PROVIDER_CAPABILITY_NOT_READY`，允许在原有重试预算内切换到具备相应能力的节点。单次 `eth_call` 和 V3 tick 批量读取使用相同的能力检查。生产实例自动刷新探测。使用 `head-step-v1` 的验收实例按指定区块推进刷新，长时间停在同一高度时，已有能力结果仍会到期。
+
+启动、同步和目录准入日志保留 `error_code`。RPC 客户端能识别传输故障时还会记录 `rpc_phase`（发送请求或读取响应体）和 `rpc_reason`（如 `connection_refused`、`truncated`）。这两个字段不包含节点 URL、请求参数或底层错误原文。历史证明超出节点可用窗口时应单独检查 `RPC_PROOF_WINDOW_UNAVAILABLE`。
+
 即使落后块数在 `startup.max_tail_blocks` 以内，逐块追赶也要求每个待提交块满足该链的时效限制。解析器核验整段父子关系后，如果首个待提交的中间块已经过期，会直接按已观测的链头重建基线，把跳过的区间登记为历史缺口。仅旧游标过期时仍可逐块追赶。Avalanche 原子结算继续按整组的终块判断时效。
 
 在 `/internal/chains/{chain}/source-status` 查看 `recovery.expired_tail_reanchor_attempts`，或查询 `xone_expired_tail_reanchor_attempts_total`。计数表示因中间块过期而尝试重锚的次数，恢复结果需结合最新发布高度和就绪状态核对。
