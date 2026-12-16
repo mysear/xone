@@ -242,3 +242,31 @@ class CaseTests(unittest.TestCase):
             with self.assertRaisesRegex(bank.VerificationError, 'native-amount-mismatch'):
                 self.case.observe('router', router_pid=10, before_quotes=lambda: events.append('wait'))
         self.assertEqual(events, ['wait', 3, 5])
+
+    @patch.object(bank, 'recorded_http_body', lambda response: response['body'])
+    @patch.object(bank, 'observe_window_scope', return_value={})
+    def test_bound_gate_keeps_estimate_and_excludes_wait_from_both_intervals(self, _scope):
+        events = []
+
+        def grid(*args, quote_http, **kwargs):
+            for request in ({}, dict(caller='a', recipient='b'), {}, dict(caller='a', recipient='b')):
+                reply = quote_http('router/v1/quote-exact-out', 'private-token', request)
+                events.append(reply['timing']['elapsed_ns'])
+            raise bank.VerificationError('end-grid')
+
+        with patch.object(bank, 'read_http', self.http), patch.object(bank, 'quote_grid_rows', grid), \
+                patch.object(shared.time, 'monotonic_ns', side_effect=[1, 3, 10, 13, 20, 24, 30, 35]):
+            with self.assertRaisesRegex(bank.VerificationError, 'end-grid'):
+                self.case.observe('router', router_pid=10, before_quotes=lambda: events.append('wait'),
+                                  sync_bound_start=True, exact_out_first=True)
+        self.assertEqual(events, [2, 'wait', 3, 4, 5])
+
+    def test_bound_window_excludes_estimate_and_touching_endpoints(self):
+        row = dict(started_ns=1, finished_ns=6, bound=dict(started_ns=9, finished_ns=15))
+        evm = dict(started_ns=2, finished_ns=9)
+        observations = {bank.CHAIN: dict(ready=True, rows=[row]), 'evm:1': dict(ready=True, rows=[evm])}
+        with self.assertRaisesRegex(ValueError, 'NO_COMMON_QUOTE_WINDOW'):
+            shared.bound_window(observations)
+        evm['finished_ns'] = 12
+        self.assertEqual(shared.bound_window(observations), dict(started_ns=9, finished_ns=12, elapsed_ns=3))
+        self.assertEqual(row['started_ns'], 1)

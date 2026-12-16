@@ -139,6 +139,69 @@ class UpdateLatencyTests(unittest.TestCase):
         self.assertTrue(all(s['passed'] for s in eight['common_kind']['steps']))
         self.assertEqual(eight['common_kind']['rebuild']['interval_count'], 0)
 
+    def test_sync_bound_start_places_advance_between_estimate_and_quotes(self):
+        from shared_solana_case import bound_window
+        self.report['sync_bound_start'] = True
+        for index, wave in enumerate(self.report['waves']):
+            obs = wave['observations']
+            estimate = obs[latency.SOLANA]['rows'][0]
+            shift = 2 if index in (3, 6) else 1
+            estimate['started_ns'] -= shift
+            estimate['finished_ns'] -= shift
+            wave['window'] = bound_window(obs)
+        result = self.audit(require_bound_overlap=True, require_common_kind='EXACT_IN')
+        self.assertTrue(result['passed'])
+        release = result['waves'][3]
+        self.assertEqual((release['started_ns'], release['estimate_finished_ns'],
+                          release['bound_started_ns']), (38, 39, 40))
+        self.report['advances_ns'][0] = 38
+        with self.assertRaisesRegex(ValueError, 'UPDATE_BOUND_ADVANCE'):
+            self.audit()
+        self.report['advances_ns'][0] = 39
+        wave = self.report['waves'][3]
+        wave['window']['started_ns'] -= 1
+        with self.assertRaisesRegex(ValueError, 'UPDATE_WINDOW'):
+            self.audit()
+
+    def test_sync_bound_start_requires_boolean_and_estimate_before_release(self):
+        for bad in (1, 'false', None):
+            self.report['sync_bound_start'] = bad
+            with self.assertRaisesRegex(ValueError, 'UPDATE_SYNC_BOUND_START'):
+                self.audit()
+        self.report['sync_bound_start'] = True
+        self.report['waves'][0]['window'] = dict(started_ns=11, finished_ns=12, elapsed_ns=1)
+        with self.assertRaisesRegex(ValueError, 'UPDATE_BOUND_ORDER'):
+            self.audit()
+
+    def test_estimates_alone_cannot_prove_bound_rebuild_overlap(self):
+        self.add_rebuild_load()
+        self.report['rebuild_ready_ns'] = 91
+        legacy = self.audit(require_common_kind='EXACT_IN')
+        self.assertTrue(legacy['passed'])
+        self.assertNotIn('bound', legacy['eight_chain_overlap'])
+        result = self.audit(require_bound_overlap=True)
+        self.assertFalse(result['passed'])
+        eight = result['eight_chain_overlap']
+        self.assertTrue(eight['required'])
+        self.assertTrue(eight['rebuild']['passed'])
+        self.assertEqual(eight['bound']['rebuild']['interval_count'], 0)
+
+    def test_common_kind_needs_bound_intersection_not_mixed_calls(self):
+        self.add_rebuild_load()
+        key = next(iter(latency.SCOPE - latency.ACTIVE - {latency.SOLANA}))
+        rows = self.report['waves'][-3]['observations'][key]['rows']
+        # [90,91) has all ExactIn but only the Solana estimate. In [91,92)
+        # Solana has a quote while one other chain switches to ExactOut.
+        for field in ('kind', 'zero_for_one', 'quote_id', 'request_hash'):
+            rows[1][field], rows[2][field] = rows[2][field], rows[1][field]
+        self.assertTrue(self.audit(require_bound_overlap=True)['passed'])
+        result = self.audit(require_bound_overlap=True, require_common_kind='EXACT_IN')
+        self.assertFalse(result['passed'])
+        eight = result['eight_chain_overlap']
+        self.assertTrue(eight['common_kind']['passed'])
+        self.assertTrue(eight['bound']['rebuild']['passed'])
+        self.assertEqual(eight['bound']['common_kind']['rebuild']['interval_count'], 0)
+
     @staticmethod
     def call(key, start, end, kind='EXACT_IN', ns=10):
         uid = f'{key}-{start}'
@@ -355,6 +418,32 @@ class UpdateLatencyTests(unittest.TestCase):
         del self.report['crash']
         with self.assertRaisesRegex(ValueError, 'UPDATE_ADVANCES'):
             self.audit()
+
+    def test_bound_calls_must_start_after_exit_even_for_common_kind(self):
+        self.crash_capture()
+        opts = dict(require_bound_overlap=True, require_common_kind='EXACT_IN')
+        result = self.audit(**opts)
+        self.assertTrue(result['passed'])
+        bound = result['eight_chain_overlap']['bound']['common_kind']
+        self.assertEqual(bound['after_stop']['intervals'][0]['started_ns'], 410)
+        self.assertEqual(bound['after_stop']['solana_estimate']['count'], 0)
+        self.assertEqual(bound['after_stop']['overall']['count'], 8)
+        # [410,420) now straddles exit, [420,430) includes an estimate.
+        self.report.update(stopped_ns=411, consumed_ns=[430, 720])
+        result = self.audit(require_bound_overlap=True)
+        self.assertFalse(result['passed'])
+        self.assertTrue(result['recovery']['crash']['after_stop']['passed'])
+        bound = result['eight_chain_overlap']['bound']
+        self.assertTrue(bound['steps'][0]['passed'])
+        self.assertEqual(bound['after_stop']['interval_count'], 0)
+        # The next bound intersection [430,440) mixes both kinds.
+        self.report['consumed_ns'][0] = 440
+        self.assertTrue(self.audit(require_bound_overlap=True)['passed'])
+        result = self.audit(**opts)
+        self.assertFalse(result['passed'])
+        bound = result['eight_chain_overlap']['bound']['common_kind']
+        self.assertTrue(bound['steps'][0]['passed'])
+        self.assertEqual(bound['after_stop']['interval_count'], 0)
 
     def test_crash_cannot_move_to_a_later_batch_before_consumption(self):
         self.crash_capture()

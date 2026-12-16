@@ -15,7 +15,7 @@ import time
 from grid_parity import require
 from r01_public_catalog_evm_process import read_http
 from shared_evm_replay import CHAINS, common_window, grid_check, inputs, replica_match, service
-from shared_solana_case import solana_case
+from shared_solana_case import bound_window, solana_case
 
 
 MOVING = ('evm:8453', 'evm:56')
@@ -128,6 +128,8 @@ def run(args, cases):
         report['exact_out_first'] = True
     if args.distinct_requests:
         report['distinct_requests'] = True
+    if args.sync_bound_start:
+        report['sync_bound_start'] = True
 
     def sample(phase):
         if args.pebble:
@@ -240,7 +242,8 @@ def run(args, cases):
                         before()
                         return bank.rejected(router, capture_request_id=True, exact_out_first=args.exact_out_first)
                     return bank.observe(router, router_pid=proc.pid, before_quotes=before,
-                                        exact_out_first=args.exact_out_first, wave=wave)
+                                        exact_out_first=args.exact_out_first, wave=wave,
+                                        sync_bound_start=args.sync_bound_start)
                 if key in MOVING:
                     if startup:
                         baseline(key, router, proc, True)
@@ -256,7 +259,8 @@ def run(args, cases):
             # seven healthy chains must still have overlapping HTTP calls.
             window_rows = ({key: observations[key] for key in CHAINS} if stage == 'paused' else observations)
             report['waves'].append(dict(router=name, stage=stage, step=step, observations=observations,
-                                        window=common_window(window_rows)))
+                                        window=bound_window(window_rows) if args.sync_bound_start
+                                        else common_window(window_rows)))
             print(number, name, stage, step, flush=True)
             return observations
 
@@ -312,6 +316,8 @@ def main():
     cli.add_argument('--solana-case', choices=('cpmm', 'clmm', 'orca'), required=True)
     cli.add_argument('--exact-out-first', action='store_true',
                      help='issue both ExactOut directions before ExactIn on all eight chains')
+    cli.add_argument('--sync-bound-start', action='store_true',
+                     help='align EVM requests with the first bound Solana quote after its estimate')
     cli.add_argument('--distinct-requests', action='store_true',
                      help='vary requests by wave and require independent computation in every Router trace')
     cli.add_argument('--debug', action='store_true', help='enable Go and Router source diagnostics')
@@ -335,6 +341,8 @@ def main():
     if args.pause_during_rpc and not args.owner_pause:
         cli.error('--pause-during-rpc requires --owner-pause')
     if args.owner_pause:
+        if args.sync_bound_start:
+            cli.error('--sync-bound-start requires a healthy Solana owner throughout the capture')
         if args.rebuild_load or args.pebble or args.rocksdb or args.quote_metrics:
             cli.error('--owner-pause cannot use update/rebuild metrics or --rebuild-load')
         args.distinct_requests = True

@@ -1207,6 +1207,10 @@ python3.11 -B integration/tools/acceptance/shared_update_latency.py "$OUT" \
 
 同一组输入分两个新目录运行。第一组按默认顺序采集，离线检查加 `--require-common-kind EXACT_IN`。第二组给回放命令加 `--exact-out-first`，离线检查加 `--require-common-kind EXACT_OUT`。两组都保留双向 ExactIn、ExactOut 及金额校验。检查 `eight_chain_overlap.common_kind`，每个窗口都须有八链同种请求的正时长交集。
 
+若要求八条链同时有带地址的报价在途，采集时加 `--sync-bound-start`，上面的离线审计命令加 `--require-bound-overlap`。采集时先完成 Solana 本批首个免地址估算，再让它的首个有地址请求和七条 EVM 链一起出发。估算仍参与完整批次的金额、时序及日志检查。该启动方式不能与 `--owner-pause` 合用。
+
+离线检查也接受旧报告。它从匹配的 Router 日志中排除估算，按实际 HTTP 时间重新计算 `eight_chain_overlap.bound`。与 `--require-common-kind` 合用时，另查 `bound.common_kind` 中的两个推进窗口及采集到的重建窗口。强制终止原副本时，还要求 `after_stop` 中有八链同种有地址请求的交集，所有请求均须在确认退出后发起。任一所需窗口缺少正时长交集即失败。
+
 要单独测量每笔都经过搜索、数学计算和分配的 FAST 请求，在采集端加 `--distinct-requests`，离线运行 `shared_update_latency.py` 时加 `--require-distinct-requests`。可以与上述同种请求交集检查和重建负载一起使用。七条 EVM 链按批次更换本地收款人，Solana 按批次调整 `slippageBps`，保持原币对、指定数量和原生参考账户不变。只用于本地报价，不提交交易。
 
 复验按副本核对请求摘要和报价编号是否重复，逐条检查 Router 日志中搜索、数学计算及分配的耗时。旧报告仍可用原命令复验。独立请求不代表池数据、索引或底层存储缓存为空，HTTP 在途交集也不能证明八条链在同一时刻都占用 CPU。

@@ -18,6 +18,13 @@ BANK_DIRECTORY = bank.BASE / 'solana-rebuild/recapture-2026-11-28'
 CHAIN_PATH = '/internal/chains/' + bank.CHAIN
 
 
+def bound_window(observations):
+    from shared_evm_replay import common_window
+    solana = observations[bank.CHAIN]
+    return common_window({**observations, bank.CHAIN: dict(
+        solana, rows=[row['bound'] for row in solana['rows']])})
+
+
 def estimate_request_hash(request):
     # The address-free response omits the flight digest sent to quote_trace.
     amounts = (dict(ExactIn=dict(sell=request['sellAmount'])) if request['kind'] == 'EXACT_IN'
@@ -200,20 +207,24 @@ class SolanaCase:
         require(len({(r['kind'], r['sell_token']) for r in rejected}) == 4, 'shared-solana-rejection-coverage')
         return dict(ready=False, rejected=rejected)
 
-    def observe(self, router, *, router_pid, before_quotes=None, exact_out_first=False, wave=None):
+    def observe(self, router, *, router_pid, before_quotes=None, exact_out_first=False, wave=None,
+                sync_bound_start=False):
         snapshot = self._snapshot(router, router_pid)
         require(snapshot is not None, 'shared-solana-unavailable')
         baseline, status = snapshot
         scope = bank.observe_window_scope(self.fixture, baseline)
 
-        def timed_quote(*args, **kwargs):
+        def timed_quote(url, token, body=None, **kwargs):
             nonlocal before_quotes
-            if before_quotes is not None:
+            # Keep the estimate and its checks in the capture, but release
+            # the other chains only when the first funded request is ready.
+            if before_quotes is not None and (
+                    not sync_bound_start or body and body.get('caller') and body.get('recipient')):
                 before_quotes()
                 before_quotes = None
             requested_ms = time.time_ns() // 1_000_000
             start = time.monotonic_ns()
-            response = bank.read_http(*args, **kwargs)
+            response = bank.read_http(url, token, body, **kwargs)
             end = time.monotonic_ns()
             received_ms = time.time_ns() // 1_000_000
             response['timing'] = dict(started_ns=start, finished_ns=end, elapsed_ns=end - start,

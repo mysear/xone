@@ -124,9 +124,15 @@ def _references(report):
     return refs
 
 
-def _expected(wave, refs, views, step, positions, fixed):
+def _expected(wave, refs, views, step, positions, fixed, *, sync_bound_start=False):
     observations = wave['observations']
-    require(observations.keys() == SCOPE and wave['window'] == common_window(observations), 'UPDATE_WINDOW')
+    require(observations.keys() == SCOPE, 'UPDATE_WINDOW')
+    if sync_bound_start:
+        from shared_solana_case import bound_window
+        window = bound_window(observations)
+    else:
+        window = common_window(observations)
+    require(wave['window'] == window, 'UPDATE_WINDOW')
     expected, mixed = {}, []
     for key, state in observations.items():
         rows = state['rows']
@@ -251,10 +257,12 @@ def _stages(waves):
 
 
 def audit(directory, *, require_eight_chain_overlap=False, require_common_kind=None,
+          require_bound_overlap=False,
           require_distinct_requests=False, require_stage_timings=False, require_crash_during_update=False):
     report, report_hash = read(directory / 'report.json')
     result = audit_capture(directory, report, require_eight_chain_overlap=require_eight_chain_overlap,
                            require_common_kind=require_common_kind,
+                           require_bound_overlap=require_bound_overlap,
                            require_distinct_requests=require_distinct_requests,
                            require_stage_timings=require_stage_timings,
                            require_crash_during_update=require_crash_during_update)
@@ -262,9 +270,12 @@ def audit(directory, *, require_eight_chain_overlap=False, require_common_kind=N
 
 
 def audit_capture(directory, report, *, require_eight_chain_overlap=False, require_common_kind=None,
+                  require_bound_overlap=False,
                   require_distinct_requests=False, require_stage_timings=False, require_crash_during_update=False):
     crashed = 'crash' in report
     require(not require_crash_during_update or crashed, 'UPDATE_CRASH_REQUIRED')
+    sync_bound_start = report.get('sync_bound_start', False)
+    require(type(sync_bound_start) is bool, 'UPDATE_SYNC_BOUND_START')
     distinct = report.get('distinct_requests', False)
     require(type(distinct) is bool and (not (crashed or require_distinct_requests or require_stage_timings) or distinct),
             'UPDATE_DISTINCT_REQUESTS')
@@ -304,7 +315,16 @@ def audit_capture(directory, report, *, require_eight_chain_overlap=False, requi
     for wave, (router, stage, step) in zip(waves, stages, strict=True):
         require(wave['stage'] == stage and wave['router'] == router
                 and type(wave['step']) is int and wave['step'] == step, 'UPDATE_STAGE')
-        expected, start, end, mixed = _expected(wave, refs, report['active']['views'], step, positions, fixed)
+        expected, start, end, mixed = _expected(wave, refs, report['active']['views'], step, positions, fixed,
+                                               sync_bound_start=sync_bound_start)
+        if sync_bound_start:
+            # The first Solana estimate finishes before release of the
+            # eight bound clients. Keep it in the full wave for ordering.
+            first_rows = {key: obs['rows'][0] for key, obs in wave['observations'].items()}
+            bound_start = min((row['bound'] if key == SOLANA else row)['started_ns']
+                              for key, row in first_rows.items())
+            estimate_end = wave['observations'][SOLANA]['rows'][0]['finished_ns']
+            require(estimate_end <= bound_start, 'UPDATE_BOUND_ORDER')
         require(prior_end <= start, 'UPDATE_WAVE_ORDER')
         if stage == 'initial':
             require(end <= stopped, 'UPDATE_INITIAL')
@@ -352,16 +372,21 @@ def audit_capture(directory, report, *, require_eight_chain_overlap=False, requi
             updating.extend(rows)
         results.append(dict(router=router, stage=stage, step=step, started_ns=start, finished_ns=end,
                             mixed_chains=mixed, latency=summary(rows)))
+        if sync_bound_start:
+            results[-1].update(bound_started_ns=bound_start, estimate_finished_ns=estimate_end)
     require(all(next(stream, None) is None for stream in traces.values()), 'UPDATE_EXTRA_TRACE')
     for step, advance in enumerate((first, second), 1):
         group = [r for r in results if r['stage'] == 'updating' and r['step'] == step]
-        require(group[0]['finished_ns'] <= advance <= group[1]['started_ns']
+        if sync_bound_start:
+            require(group[1]['estimate_finished_ns'] <= advance, 'UPDATE_BOUND_ADVANCE')
+        release_start = group[1].get('bound_started_ns', group[1]['started_ns'])
+        require(group[0]['finished_ns'] <= advance <= release_start
                 < report['consumed_ns'][step - 1], 'UPDATE_LOAD_SPAN')
         if crashed and step == 1:
             # The second batch releases the kill task, then joins it before
             # another batch can start. Validate that exact batch even when a
             # later batch also overlaps the first consumption window.
-            require(group[1]['started_ns'] < crash['signal_ns'] < group[1]['finished_ns']
+            require(release_start < crash['signal_ns'] < group[1]['finished_ns']
                     and (len(group) == 2 or stopped <= group[2]['started_ns']), 'UPDATE_CRASH_WAVE')
     overall, during = summary(all_rows), summary(updating)
     groups = {k: [r for r in all_rows if r['snapshot_ref']['block']['chain_key'] == k]
@@ -391,38 +416,53 @@ def audit_capture(directory, report, *, require_eight_chain_overlap=False, requi
         recovery.update(rebuild_ready_ns=ready, rebuild_start_to_ready_ns=ready - rebuilt,
                         common_waves=common_waves, actual_overlap=overlap)
         passed = passed and overlap['passed']
+    def fresh_overlap(samples):
+        # A call straddling SIGKILL proves traffic at the signal, not a new
+        # request after exit. Select by start time before clipping intervals.
+        fresh = [call for call in samples if call[1] >= stopped]
+        return _eight_chain_overlap(fresh, stopped, consumed1)
+
     if crashed:
-        # Only matched primary requests are in calls. A call straddling
-        # SIGKILL proves traffic at the signal, not a new request after exit.
         in_flight = [r for _, left, right, r in calls if left < crash['signal_ns'] < right]
         require(in_flight, 'UPDATE_CRASH_IN_FLIGHT')
-        fresh = [call for call in calls if call[1] >= stopped]
-        after_stop = _eight_chain_overlap(fresh, stopped, consumed1)
+        after_stop = fresh_overlap(calls)
         require(after_stop['interval_count'] > 0, 'UPDATE_CRASH_AFTER_STOP')
         recovery['crash'] = dict(**crash, in_flight_request_ids=[r['request_id'] for r in in_flight],
                                  in_flight=_overlap_summary(in_flight), after_stop=after_stop)
         passed = passed and recovery['crash']['in_flight']['passed'] and after_stop['passed']
 
-    def windows(samples):
+    def windows(samples, *, bound=False):
         steps = [dict(step=i, **_eight_chain_overlap(samples, start, finish))
                  for i, (start, finish) in enumerate(((first, consumed1), (second, consumed2)), 1)]
         result = dict(steps=steps, passed=all(s['passed'] for s in steps))
         if loaded:
             result['rebuild'] = _eight_chain_overlap(samples, rebuilt, ready)
             result['passed'] = result['passed'] and result['rebuild']['passed']
+        if bound and crashed:
+            result['after_stop'] = fresh_overlap(samples)
+            result['passed'] = result['passed'] and result['after_stop']['passed']
+        return result
+
+    if require_common_kind is not None:
+        require(require_common_kind in KINDS, 'UPDATE_COMMON_KIND')
+
+    def coverage(samples, *, bound=False):
+        result = windows(samples, bound=bound)
+        if require_common_kind is not None:
+            # Recompute intersections after filtering. Per-kind counts in a
+            # mixed intersection cannot establish a simultaneous common kind.
+            selected = [call for call in samples if call[3]['kind'] == require_common_kind]
+            result['common_kind'] = dict(kind=require_common_kind, **windows(selected, bound=bound))
+            result['passed'] = result['passed'] and result['common_kind']['passed']
         return result
 
     eight = dict(scope='SIMULTANEOUS_CLIENT_HTTP_INTERVALS', server_concurrency_verified=False,
                  latency_source='MATCHED_ROUTER_TRACE',
-                 required=crashed or require_eight_chain_overlap or require_common_kind is not None,
-                 **windows(calls))
-    if require_common_kind is not None:
-        require(require_common_kind in KINDS, 'UPDATE_COMMON_KIND')
-        # Mixed-kind intersections may contain requests of both kinds without
-        # all eight chains ever having the same kind in flight simultaneously.
-        selected = [call for call in calls if call[3]['kind'] == require_common_kind]
-        eight['common_kind'] = dict(kind=require_common_kind, **windows(selected))
-        eight['passed'] = eight['passed'] and eight['common_kind']['passed']
+                 required=crashed or require_eight_chain_overlap or require_bound_overlap or require_common_kind is not None,
+                 **coverage(calls))
+    if require_bound_overlap:
+        eight['bound'] = coverage([call for call in calls if not call[3]['estimate']], bound=True)
+        eight['passed'] = eight['passed'] and eight['bound']['passed']
     if eight['required']:
         passed = passed and eight['passed']
     result = dict(distinct_requests=distinct, overall=overall, during=during, during_scope='whole_updating_waves',
@@ -454,10 +494,15 @@ def main():
     parser.add_argument('--require-common-kind', choices=KINDS,
                         help='Also require eight-chain overlap for this kind alone in each window. '
                              'Implies --require-eight-chain-overlap.')
+    parser.add_argument('--require-bound-overlap', action='store_true',
+                        help='Require eight-chain HTTP overlap without estimates during each advance, '
+                             'any loaded rebuild and fresh traffic after a crash before consumption. '
+                             'Also applies to --require-common-kind when selected.')
     args = parser.parse_args()
     result = audit(args.root or args.directory, require_eight_chain_overlap=args.require_eight_chain_overlap,
                    require_common_kind=args.require_common_kind, require_distinct_requests=args.require_distinct_requests,
                    require_stage_timings=args.require_stage_timings,
+                   require_bound_overlap=args.require_bound_overlap,
                    require_crash_during_update=args.require_crash_during_update)
     raw = json.dumps(result, sort_keys=True)
     if args.output:
