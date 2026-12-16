@@ -587,6 +587,7 @@ impl Scope {
 struct PathRates {
     output: BigUint,
     input: BigUint,
+    best_index: usize,
     scope: Scope,
     v2_v3_only: bool,
     effective_input_reserve: Option<BigUint>,
@@ -716,10 +717,14 @@ fn evaluate_index<'a>(
     coverage: Coverage,
     can_continue: impl Fn() -> bool,
 ) -> Result<Option<Bound>> {
-    let mut candidate_paths = 0;
+    let mut first_hops = Vec::new();
     let Some(rates) = max_path_rate(
         pools,
-        paths.into_iter().inspect(|_| candidate_paths += 1),
+        paths.into_iter().inspect(|path| {
+            if matches!(objective, Objective::ExactOut { .. }) {
+                first_hops.extend(path.first());
+            }
+        }),
         &can_continue,
     ) else {
         return Ok(None);
@@ -727,11 +732,13 @@ fn evaluate_index<'a>(
     let PathRates {
         output: output_rate,
         input: input_rate,
+        best_index,
         scope,
         v2_v3_only,
         effective_input_reserve,
         curves,
     } = rates;
+    let candidate_paths = curves.len();
     if !can_continue() {
         return Ok(None);
     }
@@ -785,6 +792,20 @@ fn evaluate_index<'a>(
                 &can_continue,
             ) {
                 limit = limit.max(tighter);
+            }
+            if scope <= Scope::WithSupportedV2
+                && limit <= selected_input.0
+                && excludes_first_hop_input(
+                    pools,
+                    &first_hops,
+                    &curves,
+                    best_index,
+                    &limit,
+                    &output.0,
+                    &can_continue,
+                )
+            {
+                limit += 1u8;
             }
             if limit > selected_input.0 {
                 return Err(err(BOUND_MISMATCH));
@@ -860,13 +881,62 @@ fn evaluate_index<'a>(
     }))
 }
 
+// The continuous path envelope relaxes rounding between hops. Rule out its
+// integer lower endpoint only if neither kind of V2 allocation can reach
+// the target there. No selected quote amount is assumed to be feasible.
+fn excludes_first_hop_input(
+    pools: &BTreeMap<&str, &Pool>,
+    first_hops: &[&Edge],
+    curves: &[Curve],
+    best_index: usize,
+    input: &BigUint,
+    target: &BigUint,
+    can_continue: impl Fn() -> bool,
+) -> bool {
+    if input.is_zero() || !can_continue() {
+        return false;
+    }
+    let first = first_hops[best_index];
+    let best = &curves[best_index];
+    let Some((output_rate, input_rate, _)) = pools
+        .get(first.pool_id.as_str())
+        .and_then(|pool| step_rate(pool, first))
+    else {
+        return false;
+    };
+    if input_rate.is_zero() || output_rate.is_zero() {
+        return false;
+    }
+    // All input through this first pool, even with repeated fills or a
+    // merged prefix, yields at most this many whole intermediate atoms.
+    // The best suffix slope is the best full slope divided by the first.
+    let intermediate = input * &output_rate / &input_rate;
+    let scaled_target = target * &best.input;
+    if intermediate * &best.output * input_rate >= &scaled_target * output_rate {
+        return false;
+    }
+    // Otherwise at least one input atom takes another first hop. Price all
+    // other atoms at the best slope and check every alternative, including
+    // ties, without rounding their rational rates.
+    let rest = (input - 1u8) * &best.output;
+    if rest >= scaled_target {
+        return false;
+    }
+    let missing = scaled_target - rest;
+    first_hops.iter().zip(curves).all(|(edge, curve)| {
+        can_continue()
+            && (edge.pool_id == first.pool_id
+                || &missing * &curve.input > &curve.output * &best.input)
+    })
+}
+
 fn max_path_rate<'a>(
     by_id: &BTreeMap<&str, &Pool>,
     paths: impl IntoIterator<Item = &'a [Edge]>,
     can_continue: impl Fn() -> bool,
 ) -> Option<PathRates> {
     let mut rates: BTreeMap<&str, (&Edge, Curve, Scope)> = BTreeMap::new();
-    let mut best: Option<(BigUint, BigUint)> = None;
+    let mut best: Option<(BigUint, BigUint, usize)> = None;
     let mut scope = Scope::StandardUniswapV2;
     let mut effective_input_reserve = Some(BigUint::zero());
     let mut curves = Vec::new();
@@ -932,9 +1002,9 @@ fn max_path_rate<'a>(
         });
         if best
             .as_ref()
-            .is_none_or(|(out, input)| &output_rate * input > out * &input_rate)
+            .is_none_or(|(out, input, _)| &output_rate * input > out * &input_rate)
         {
-            best = Some((output_rate, input_rate));
+            best = Some((output_rate, input_rate, curves.len() - 1));
         }
     }
     if scope == Scope::WithPancakeV2
@@ -944,9 +1014,10 @@ fn max_path_rate<'a>(
     {
         scope = Scope::WithSupportedV2;
     }
-    best.map(|(output, input)| PathRates {
+    best.map(|(output, input, best_index)| PathRates {
         output,
         input,
+        best_index,
         scope,
         v2_v3_only: rates.values().all(|(_, _, scope)| {
             *scope <= Scope::WithSupportedV2 || *scope == Scope::WithConcentratedPools

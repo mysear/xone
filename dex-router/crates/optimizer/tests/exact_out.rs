@@ -1131,6 +1131,99 @@ fn exact_out_compares_larger_shared_pool_splits_within_the_work_budget() {
     assert_eq!(tiny_result.ranking.evaluated_candidates, 6 + 2 * 6 * 5);
 }
 #[test]
+fn exact_out_shared_first_hop_rounding_proves_the_winning_input_before_grid_search() {
+    let g = &data()["grid"];
+    let pools: Vec<Pool> = serde_json::from_value(g["pools"].clone()).unwrap();
+    let target: Amount = "9000".parse().unwrap();
+    let funds = Funds {
+        sender: g["context"]["sender"].as_str().unwrap(),
+        recipient: g["context"]["recipient"].as_str().unwrap(),
+    };
+    let search = xone_routing::exact_out::search(
+        &Graph::build(&pools).unwrap(),
+        &pools,
+        g["paths"][0][0].as_str().unwrap(),
+        g["paths"][0][1].as_str().unwrap(),
+        &target,
+        Budget {
+            split_parts: 16,
+            max_hops: 3,
+            max_candidates: 16,
+            max_expansions: 1000,
+        },
+        SearchExecution {
+            max_pools_per_hop: None,
+            control: None,
+            funds: Some(funds),
+        },
+    )
+    .unwrap();
+    assert_eq!(search.candidates.len(), 3);
+    let result = optimize_with_refinement_cutoff(
+        &pools,
+        &search.candidates,
+        &target,
+        &"20000".parse().unwrap(),
+        OptimizationLimits {
+            parts: 16,
+            max_splits: 3,
+            max_evaluations: 64,
+        },
+        OptimizationExecution {
+            budget: None,
+            funds: Some(funds),
+        },
+        Instant::now() + Duration::from_secs(10),
+    )
+    .unwrap();
+    assert_eq!(result.allocation.required_input.to_string(), "3785");
+    assert_eq!(result.allocation.gross_output(), &target);
+    assert_eq!(result.allocation.routes.len(), 1);
+    assert!(!result.budget_exhausted && !result.grid_exhaustive);
+    assert!(result.evaluations < 64);
+    let proof = serde_json::to_value(result.attained_amount_bound.unwrap()).unwrap();
+    assert_eq!(proof["limitAtoms"], "3785");
+    assert_eq!(proof["gapAtoms"], "0");
+}
+
+#[test]
+fn first_hop_bound_respects_other_pools_with_equal_rates_and_rejects_underquotes() {
+    use xone_optimizer::constant_product_bound::{evaluate, Objective, BOUND_MISMATCH};
+    let g = &data()["grid"];
+    let mut pools: Vec<Pool> = serde_json::from_value(g["pools"].clone()).unwrap();
+    // Both paths have slope 2.4 * 0.997^2. Three atoms on the first
+    // pool produce just one intermediate atom, while the direct path
+    // can deliver all seven target atoms for the same input.
+    pools[0] = with_reserves(&pools[0], 1_000_000, 600_000);
+    pools[1] = with_reserves(&pools[1], 1_000_000, 4_000_000);
+    pools[3] = with_reserves(&pools[3], 1_000_000, 2_392_800);
+    let two = path_edges(&pools, &g["paths"][1]);
+    let direct = path_edges(&pools, &g["paths"][0]);
+    let check = |paths: [&[Edge]; 2], input: u32| {
+        evaluate(
+            &pools,
+            paths,
+            Objective::ExactOut {
+                output: &Amount(7u32.into()),
+                selected_input: &Amount(input.into()),
+            },
+        )
+    };
+    for paths in [
+        [two.as_slice(), direct.as_slice()],
+        [direct.as_slice(), two.as_slice()],
+    ] {
+        let proof = serde_json::to_value(check(paths, 4).unwrap().unwrap()).unwrap();
+        assert_eq!(proof["limitAtoms"], "3");
+        assert_eq!(proof["gapAtoms"], "1");
+    }
+    let repeated = [two.as_slice(), two.as_slice()];
+    assert_eq!(check(repeated, 3).unwrap_err().0, BOUND_MISMATCH);
+    let proof = serde_json::to_value(check(repeated, 4).unwrap().unwrap()).unwrap();
+    assert_eq!(proof["limitAtoms"], "4");
+}
+
+#[test]
 fn exact_out_solver_matches_exhaustive_original_grid_and_preserves_a_bounded_fallback() {
     let f = data();
     let g = &f["grid"];

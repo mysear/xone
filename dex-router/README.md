@@ -544,6 +544,8 @@ Solana 的 finalized RPC 快照会保留已记录的停机缺口。历史交易�
 
 整单候选的毛输出或所需输入达到保留路径的金额界，并且完整整数枚举超过评估额度时，纯金额排序可提前结束。`quality.allocationSearch.stoppedAtAmountBound` 标记此情形，`quality.objectiveBound` 给出该金额界和零差距。费用评分仍继续比较可行方案。
 
+对同向使用已核对储备的标准 V2 池，ExactOut 会检查连续模型给出的整数输入下界。若全部输入都经过最优初始汇率路径的首池，先把首跳可得的中间币上限向下取整，再按最佳后续汇率估算输出上限。若有输入经过其他首池，则至少有一个最小单位要按其他首池中最好的路径汇率计算，包括并列最优的路径。两种上限都严格低于目标时，输入下界增加一个最小单位。证明只覆盖 `objectiveBound.scope` 指定的路径，提前结束时仍如实报告网格覆盖情况。
+
 对具备有限流动性模型的独立路径，限时求解器按共同边际价格生成网格外整数分配，再逐跳复算实际成交并评估费用。模型涵盖原有储备型 V2，以及使用已验证 tick 窗口流动性上限的 Uniswap V3 和 Pancake V3。`quality.allocationSearch.offGridEvaluations` 报告已评估的网格外分配数量，`selectedOutsideGrid` 标记最终选中方案的位置。`exhaustiveWithinGrid` 仍表示配置网格的覆盖情况。
 
 当报价带有 `selectedOutsideGrid` 且最终改选另一份有序方案时，原标记保留在 `quality.primaryOrderedPlan`，新标记按最终各路的卖出量或目标买入量重新计算。共享池合并后的执行步骤不适用有序拆单网格，此时从 `allocationSearch` 移除该标记，原标记随有序方案保留在 `quality.orderedExecution`。仅有共享执行可用时，原标记随数学基础保留在 `quality.sharedBasis`。
