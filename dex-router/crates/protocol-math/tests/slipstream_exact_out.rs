@@ -1,5 +1,6 @@
 //! Negative amountSpecified through fixed original Slipstream modules and complete ledgers.
 use serde_json::Value;
+use std::sync::Arc;
 use xone_domain::{Amount, Pool};
 fn data() -> Value {
     serde_json::from_str(include_str!(
@@ -11,6 +12,7 @@ fn data() -> Value {
 fn original_slipstream_exact_output_preserves_all_ledgers_and_rejects_partial_targets() {
     let f = data();
     let (mut complete, mut partial, mut rejected) = (0, 0, 0);
+    let (mut shared, mut detached) = (0, 0);
     for c in f["cases"].as_array().unwrap() {
         let p: Pool = serde_json::from_value(c["pool"].clone()).unwrap();
         let saved = p.clone();
@@ -34,6 +36,21 @@ fn original_slipstream_exact_output_preserves_all_ledgers_and_rejects_partial_ta
             }
         } else {
             let q = result.unwrap_or_else(|e| panic!("case {}: {e}", c["index"]));
+            let parent = p.slipstream_context.as_ref().unwrap();
+            let sibling = saved.slipstream_context.as_ref().unwrap().clone();
+            let next = q.next_pool.slipstream_context.as_ref().unwrap();
+            assert!(Arc::ptr_eq(&parent.observations, &sibling.observations));
+            if parent.observations == next.observations {
+                assert!(Arc::ptr_eq(&parent.observations, &next.observations));
+                shared += 1;
+            } else {
+                assert!(!Arc::ptr_eq(&parent.observations, &next.observations));
+                detached += 1;
+            }
+            assert_eq!(
+                serde_json::to_value(&sibling.observations[..]).unwrap(),
+                c["pool"]["slipstream_context"]["observations"]
+            );
             assert_eq!(q.amount_out, output);
             assert_eq!(
                 q.amount_in.to_string(),
@@ -50,6 +67,7 @@ fn original_slipstream_exact_output_preserves_all_ledgers_and_rejects_partial_ta
         assert_eq!(p, saved);
     }
     assert_eq!((complete, partial, rejected), (90, 18, 0));
+    assert_eq!((shared, detached), (18, 72));
 }
 #[test]
 fn original_slipstream_exact_output_sequences_carry_fee_reward_and_oracle() {

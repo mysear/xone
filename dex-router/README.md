@@ -433,6 +433,8 @@ Avalanche 单笔查询或批量复查可指定 `"checkAllowance":true`，同时�
 
 Base 的 `aerodrome-slipstream-context` 池可与表中的 Base 池组合。动态费用按调用者的原始地址计算，缺少相应费用记录时该池不能参与报价。共享池按执行顺序更新价格、奖励和预言机观测。组合报价在 `quality.pathPolicy` 中标为 `BASE_SLIPSTREAM_SINGLE_ROUTE_ORIGIN_BOUND_EXTERNAL_CALLBACK_FUNDING` 或 `BASE_SLIPSTREAM_ORDERED_ROUTES_ORIGIN_BOUND_EXTERNAL_CALLBACK_FUNDING`。
 
+在 Rust 中，`SlipstreamState.observations` 使用 `Arc<[SlipstreamObservation]>`。从原有向量构造时使用 `observations.into()`，修改独立分支时通过 `Arc::make_mut(&mut state.observations)` 取得可写切片。读取和克隆候选池时共享观测记录，写入时保留父快照和其他候选的内容。JSON 数组、Protobuf 字段及顺序保持不变。副本内存预算仍按完整序列化大小计量。
+
 其中 Base WETH/USDC 的指定 Slipstream 和 Uniswap V3 两条直达路线可用 [base_v3_split](crates/execution-plan/src/base_v3_split.rs) 生成 [BaseV3Split](evm/BaseV3Split.sol) 的未签名交易和授权额度。仅限普通账户本人调用，使用计划指定的收款人和顺序。合约按秒检查期限，编码最后一个严格早于报价到期毫秒的整秒。
 
 指定 Slipstream 池也支持独立单跳 ExactIn 和 ExactOut。为 `evm:8453` 单独配置 `api.base_slipstream_execution` 下的 `target` 和运行时代码 `code_sha256`，将 [BaseSlipstream](evm/BaseSlipstream.sol) 地址加入模拟目标白名单。单池和拆单必须使用不同地址。该配置默认关闭。[本地单池回放](../integration/README.md#base-slipstream-单池执行回放) 仅使用隔离环境的地址与运行码。

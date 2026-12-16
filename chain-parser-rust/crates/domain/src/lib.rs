@@ -275,7 +275,8 @@ pub struct SnapshotRef {
     pub owner_assignment_version: u64,
 }
 /// A pool snapshot shared across immutable views. The first write through
-/// a cloned handle detaches the entire state, including protocol payloads.
+/// a cloned handle detaches the pool data. Shared protocol buffers detach
+/// separately when written.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pool(Arc<PoolData>);
 

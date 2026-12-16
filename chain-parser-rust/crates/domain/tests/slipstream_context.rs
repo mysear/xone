@@ -10,6 +10,34 @@ fn data() -> serde_json::Value {
     ))
     .unwrap()
 }
+
+#[test]
+fn signed56_accepts_only_canonical_decimal_within_bounds() {
+    use xone_domain::slipstream_context::signed56;
+
+    for n in [-(1i64 << 55), -1, 0, 1, (1i64 << 55) - 1] {
+        assert_eq!(signed56(&n.to_string()).unwrap(), n);
+    }
+    for s in [
+        "-36028797018963969",
+        "36028797018963968",
+        "-0",
+        "+0",
+        "00",
+        "01",
+        "-01",
+        "+1",
+        " 1",
+        "1 ",
+        "",
+        "-",
+        "1.0",
+        "9223372036854775808",
+    ] {
+        assert_eq!(signed56(s).unwrap_err().0, "SLIPSTREAM_SIGNED56", "{s}");
+    }
+}
+
 #[test]
 fn independent_contextual_cpp_wire_preserves_every_origin_ledger_and_explicit_zero() {
     let file: serde_json::Value = serde_json::from_str(include_str!(

@@ -1,6 +1,7 @@
 //! Fixed-version Slipstream curve, fee/gauge/reward ledger and Oracle updates.
 use num_bigint::BigUint;
 use num_traits::{One, Zero};
+use std::sync::Arc;
 use xone_domain::{
     err,
     slipstream_context::{policy, signed56, SlipstreamState},
@@ -215,12 +216,13 @@ fn settle_state(
                 before.observation_cardinality
             };
             let index = (before.observation_index + 1) % cardinality;
-            next.observations[index as usize] = policy::transform(
+            let observation = policy::transform(
                 last,
                 before.timestamp as u32,
                 before.core.tick,
                 &before.core.liquidity,
             )?;
+            Arc::make_mut(&mut next.observations)[index as usize] = observation;
             next.observation_index = index;
             next.observation_cardinality = cardinality;
         }

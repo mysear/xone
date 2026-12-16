@@ -1,5 +1,6 @@
 use crate::{err, v3::V3State, wire, Amount, Pool, Result};
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 pub const PROFILE: &str = "aerodrome-slipstream-context";
 pub const ADAPTER: &str = "aerodrome-slipstream/f8717faa-module-1";
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -61,6 +62,22 @@ pub struct SlipstreamObservation {
     pub seconds_per_liquidity_cumulative_x128: Amount,
     pub initialized: bool,
 }
+
+// Keep the observation ring a plain array on the wire. Most candidate pool
+// states never write an observation, so they can share the snapshot's ring.
+fn serialize_ring<S: serde::Serializer>(
+    ring: &[SlipstreamObservation],
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    ring.serialize(serializer)
+}
+
+fn deserialize_ring<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Arc<[SlipstreamObservation]>, D::Error> {
+    Vec::<SlipstreamObservation>::deserialize(deserializer).map(Arc::from)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct SlipstreamState {
@@ -104,7 +121,11 @@ pub struct SlipstreamState {
     pub observation_cardinality_next: u32,
     pub unlocked: bool,
     pub ticks: Vec<SlipstreamTick>,
-    pub observations: Vec<SlipstreamObservation>,
+    #[serde(
+        serialize_with = "serialize_ring",
+        deserialize_with = "deserialize_ring"
+    )]
+    pub observations: Arc<[SlipstreamObservation]>,
     pub block_hash: String,
     pub block_number: u64,
     pub timestamp: u64,
@@ -143,7 +164,13 @@ fn address(s: &str, nonzero: bool) -> Result<()> {
 }
 pub fn signed56(s: &str) -> Result<i64> {
     let n = s.parse::<i64>().map_err(|_| err("SLIPSTREAM_SIGNED56"))?;
-    if !(-(1i64 << 55)..1i64 << 55).contains(&n) || n.to_string() != s {
+    // Integer parsing accepts a leading plus and padded zeros (including
+    // negative zero). Reject those spellings without formatting every tick.
+    if !(-(1i64 << 55)..1i64 << 55).contains(&n)
+        || s.starts_with('+')
+        || s.starts_with("-0")
+        || (s.len() > 1 && s.starts_with('0'))
+    {
         return Err(err("SLIPSTREAM_SIGNED56"));
     }
     Ok(n)
@@ -446,7 +473,7 @@ impl SlipstreamState {
         {
             return Err(err("SLIPSTREAM_OBSERVATION_SCOPE"));
         }
-        for o in &self.observations {
+        for o in self.observations.iter() {
             o.validate_wire()?;
         }
         if !self.observations[self.observation_index as usize].initialized {
@@ -928,7 +955,8 @@ impl SlipstreamState {
                 .observations
                 .into_iter()
                 .map(SlipstreamObservation::from_proto)
-                .collect::<Result<Vec<_>>>()?,
+                .collect::<Result<Vec<_>>>()?
+                .into(),
             block_hash: wire_decode_digest(s.block_hash, true)?,
             block_number: s
                 .block_number
